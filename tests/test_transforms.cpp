@@ -23,7 +23,8 @@
 // a gradient entry in ULP of the largest entry, as the corpus replay
 // measures gradients. The cases whose elements all have an infinite bound
 // keep Stan Math's arithmetic and its bitwise check. Each bound is the
-// largest distance that we measured on macOS arm64.
+// largest distance that CI measured over macOS, Linux and Windows on x86-64
+// and arm64.
 struct LuCaseTruth {
   const char* tag;
   double lp, lp_scale;
@@ -496,8 +497,8 @@ static void run_zero_size_cumsum() {
 // the log Jacobian log(ub - lb) + log(il) + log(1 - il), and the partials
 // d value / dx = (ub - lb) il (1 - il), d value / dlb = 1 - il,
 // d value / dub = il and d jac / dx = 1 - 2 il, computed with mpmath at 80
-// digits. Each bound is the largest distance that we measured on macOS
-// arm64.
+// digits. Each bound is the largest distance that CI measured over macOS,
+// Linux and Windows on x86-64 and arm64.
 struct LuTruth {
   double x, lb, ub, value, jac, dvalue_dx, dvalue_dlb, dvalue_dub, djac_dx;
 };
@@ -944,7 +945,9 @@ static void test_lu_true_values() {
   const char* names[kKinds] = {"value",  "subnormal", "crossing zero",
                                "jac",    "dvalue/dx", "dvalue/dbound",
                                "djac/dx"};
-  const double bounds[kKinds] = {1, 9, 1.25, 1.25, 2, 1, 0};
+  // The subnormal bound is Windows x86-64's; the other platforms of CI
+  // measured 9.
+  const double bounds[kKinds] = {1, 11, 1.25, 1.25, 2, 1, 0};
   double worst[kKinds] = {};
   for (const LuTruth& c : kLuTruth) {
     const std::string tag = "lu true x=" + std::to_string(c.x) + " (" +
@@ -1016,7 +1019,8 @@ static void test_lu_true_values() {
 // Each case compares the summed Jacobian with the exact sum of the terms
 // that the same kernel forms for one element at a time, except the first,
 // whose true value -4000 log(2) needs no per-term reference. Each bound is
-// the distance that we measured on macOS arm64.
+// the largest distance that CI measured over macOS, Linux and Windows on
+// x86-64 and arm64.
 static double kernel_jacobian(uint16_t opcode, const std::vector<double>& x,
                               std::vector<double> b1, std::vector<double> b2) {
   using namespace stanli;

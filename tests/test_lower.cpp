@@ -2823,9 +2823,9 @@ int main() {
 
     // The true lp and its derivative, with p = inv_logit(0.3): binomial
     // (2 | 5, p) + bernoulli(0 | p) + binomial(1 | 5, p) + log(p (1 - p)),
-    // computed with mpmath at 80 digits. The bounds are the distances that
-    // we measured on macOS arm64; Stan Math's arithmetic is 2 ULP away from
-    // both.
+    // computed with mpmath at 80 digits. The bounds are the largest
+    // distances that CI measured over macOS, Linux and Windows on x86-64 and
+    // arm64; Stan Math's arithmetic is 2 ULP away from both.
     expect_true_lp("staticif lp", lp, -5.99459517266270644747111, 2);
     expect_true_lp("staticif dp", g, -3.467752718551566797694504, 2);
   }
