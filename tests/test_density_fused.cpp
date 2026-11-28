@@ -87,6 +87,9 @@ struct Tally {
   long cases = 0, rejected = 0;
   double worst = 0;
   double worst_by_mask[16] = {};
+  // The largest distance of a summed value from the exact sum of its terms,
+  // as a fraction of the distance that the check allows.
+  double summed_worst = 0;
 };
 
 // `describe` prints the case after "FAIL <name> ".
@@ -455,7 +458,9 @@ struct Runner {
     const double bound =
         slack + (2 + std::ceil(std::log2((double)n))) * spacing(terms) +
         4 * spacing(parts);
-    return std::abs(got - want) <= bound ? Summed::Within : Summed::Outside;
+    const double used = std::abs(got - want) / bound;
+    tally.summed_worst = std::max(tally.summed_worst, used);
+    return used <= 1 ? Summed::Within : Summed::Outside;
   }
 
   void one_case(const Args& args, unsigned variant, int64_t n_out) {
@@ -740,7 +745,8 @@ bool cut_points_within_sum_bound(const std::vector<int>& y,
 bool value_within_sum_bound(const std::vector<int>& y,
                             const std::vector<double>& lambda,
                             const std::vector<double>& cuts, unsigned variant,
-                            const Outcome& stan, const Outcome& fused) {
+                            const Outcome& stan, const Outcome& fused,
+                            Tally& tally) {
   const size_t n = y.size();
   if (n < 2 || !std::isfinite(fused.out[0]) || !std::isfinite(stan.out[0]))
     return false;
@@ -757,7 +763,10 @@ bool value_within_sum_bound(const std::vector<int>& y,
   const double spacing = std::nextafter(terms, kInf) - terms;
   const double bound = std::abs(stan.out[0] - want) +
                        (2 + std::ceil(std::log2((double)n))) * spacing;
-  return std::abs(fused.out[0] - want) <= bound;
+  const double used = std::abs(fused.out[0] - want) / bound;
+  if (fused.out[0] != want)
+    tally.summed_worst = std::max(tally.summed_worst, used);
+  return fused.out[0] == want || used <= 1;
 }
 
 // A shared cutpoint vector with scalar and vector locations, cutpoint counts
@@ -790,7 +799,7 @@ void ordered_logistic_cases(Tally& tally) {
           s.scratch.begin() + static_cast<std::ptrdiff_t>(first));
     }
     if (!s.threw && !f.threw && y.size() == lambda.size() &&
-        value_within_sum_bound(y, lambda, cuts, variant, s, f))
+        value_within_sum_bound(y, lambda, cuts, variant, s, f, tally))
       s.out[0] = f.out[0];
     compare("ordered_logistic_lpmf", tally, variant & 1u, s, f, 0, describe);
   };
@@ -853,6 +862,9 @@ void print_tally(const char* name, const Tally& tally, int masks) {
   for (int m = 0; m < masks; ++m) std::printf(" %g", tally.worst_by_mask[m]);
   std::printf("\n%s: %ld cases, %ld rejected, max ULP %g\n", name, tally.cases,
               tally.rejected, tally.worst);
+  print_ulp_measure("test_density_fused",
+                    std::string(name) + " summed value, fraction of bound",
+                    tally.summed_worst, 1);
 }
 
 template <class Run>

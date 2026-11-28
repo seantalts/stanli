@@ -69,6 +69,29 @@ inline void expect_ulp(const std::string& what, double got, double want,
     report_mismatch(what, got, want, "over ulp budget");
 }
 
+// One line on every run, pass or fail, for a bound that was measured on one
+// platform, so that the CTest log of each platform shows the distance there:
+// ULP_MEASURE <test> <case> measured=<x> bound=<y>. Spaces in the case become
+// underscores.
+inline void print_ulp_measure(const char* test, std::string what,
+                              double measured, double bound) {
+  std::replace(what.begin(), what.end(), ' ', '_');
+  std::printf("ULP_MEASURE %s %s measured=%.6g bound=%.6g\n", test,
+              what.c_str(), measured, bound);
+}
+
+// expect_ulp, with its ULP_MEASURE line.
+inline void expect_ulp_measured(const char* test, const std::string& what,
+                                double got, double want, uint64_t max_ulp) {
+  const uint64_t d = ulp_distance(got, want);
+  print_ulp_measure(test, what,
+                    d == std::numeric_limits<uint64_t>::max()
+                        ? std::numeric_limits<double>::infinity()
+                        : static_cast<double>(d),
+                    static_cast<double>(max_ulp));
+  expect_ulp(what, got, want, max_ulp);
+}
+
 // A reference for long sums: hi + lo carries the running sum to about 2^-106
 // relative, far below one ULP of the result.
 struct ExactSum {

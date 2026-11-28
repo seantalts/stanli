@@ -577,7 +577,8 @@ static void check_softmax(int N) {
   // value is held to the 60-digit mpmath value: 1.2 ULP away, where Stan
   // Math's is 3.0.
   if (N == 4)
-    expect_ulp("softmax[" + n + "] value", val, -1.249844581371590163694266, 2);
+    expect_ulp_measured("test_mixture", "softmax[" + n + "] value", val,
+                        -1.249844581371590163694266, 2);
   else
     expect_eq("softmax[" + n + "] value", val, vlp.val());
   for (int i = 0; i < N; ++i)

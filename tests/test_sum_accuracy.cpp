@@ -534,8 +534,9 @@ void test_summed_density_true_values() {
     const auto mask = (uint8_t)((1u << args.size()) - 1);
     const testutil::RunResult r = testutil::run_one_op(
         c.opcode, args, params, idata, DensityMode{mask, false, false}.byte());
-    expect_ulp(name + " N=" + std::to_string(n) + " summed value", r.value,
-               c.want, c.max_ulp);
+    expect_ulp_measured("test_sum_accuracy",
+                        name + " N=" + std::to_string(n) + " summed value",
+                        r.value, c.want, c.max_ulp);
   }
 }
 
@@ -581,7 +582,8 @@ void test_summed_density_overflow() {
     if (std::isinf(c.want))
       expect_eq(std::string(c.name) + " value", r.value, c.want);
     else
-      expect_ulp(std::string(c.name) + " value", r.value, c.want, 1);
+      expect_ulp_measured("test_sum_accuracy", std::string(c.name) + " value",
+                          r.value, c.want, 1);
   }
 }
 

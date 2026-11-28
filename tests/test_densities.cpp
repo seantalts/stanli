@@ -222,7 +222,8 @@ static void check_density(const std::string& tag, uint16_t opcode,
   stan::math::var lp = ref(args);
   lp.grad();
   if (truth != nullptr)
-    expect_ulp(tag + " value", r.value, truth->value, truth->max_ulp);
+    expect_ulp_measured("test_densities", tag + " value", r.value, truth->value,
+                        truth->max_ulp);
   else
     expect_eq(tag + " value", r.value, lp.val());
   size_t g = 0;
@@ -403,7 +404,8 @@ static void check_bernoulli_run(const std::string& tag, uint16_t opcode,
   const auto want =
       run_bernoulli_reference(opcode, variant, y, theta, scalar_outcome);
   if (true_value != nullptr)
-    expect_ulp(tag + " value", got.value, *true_value, 1);
+    expect_ulp_measured("test_densities", tag + " value", got.value,
+                        *true_value, 1);
   else
     expect_eq(tag + " value", got.value, want.value);
   expect_true(tag + " grad size", got.grad.size() == want.grad.size());
@@ -1415,11 +1417,12 @@ static void check_neg_binomial_2_zero_count() {
     const std::string tag = tag_buf;
     const auto r = stanli::testutil::run_density(
         OP_NEG_BINOMIAL_2_LPMF, {{c.mu}, {c.phi}}, {true, true}, {0});
-    expect_ulp(tag + " value", r.value, c.value, 2);
-    expect_ulp(tag + " dmu", r.grad[0], c.dmu, 2);
+    expect_ulp_measured("test_densities", tag + " value", r.value, c.value, 2);
+    expect_ulp_measured("test_densities", tag + " dmu", r.grad[0], c.dmu, 2);
     const auto v = stanli::testutil::run_density(
         OP_NEG_BINOMIAL_2_LPMF, {{c.mu, c.mu}, {c.phi}}, {false, true}, {0, 0});
-    expect_ulp(tag + " vector value", v.value, 2 * c.value, 2);
+    expect_ulp_measured("test_densities", tag + " vector value", v.value,
+                        2 * c.value, 2);
   }
 }
 
@@ -1476,22 +1479,26 @@ static void check_bernoulli_logit_tails() {
   for (size_t i = 0; i < n; ++i) {
     const auto one =
         run_bernoulli_variant(OP_BERNOULLI_LOGIT_LPMF, 1, {ys[i]}, {thetas[i]});
-    expect_ulp(tag("scalar", i) + " value", one.value, values[i], 1);
-    expect_ulp(tag("scalar", i) + " partial", one.grad[0], partials[i], 1);
+    expect_ulp_measured("test_densities", tag("scalar", i) + " value",
+                        one.value, values[i], 1);
+    expect_ulp_measured("test_densities", tag("scalar", i) + " partial",
+                        one.grad[0], partials[i], 1);
   }
   ExactSum total;
   for (double v : values) total.add(v);
   const auto summed =
       run_bernoulli_variant(OP_BERNOULLI_LOGIT_LPMF, 1, ys, thetas);
-  expect_ulp("bernoulli_logit summed tails value", summed.value, total.value(),
-             1);
+  expect_ulp_measured("test_densities", "bernoulli_logit summed tails value",
+                      summed.value, total.value(), 1);
   const EltRun lanes = run_elt_fused(OP_BERNOULLI_LOGIT_LPMF, 0x01, (int64_t)n,
                                      {thetas}, {true}, ys);
   for (size_t i = 0; i < n; ++i) {
-    expect_ulp(tag("summed", i) + " partial", summed.grad[i], partials[i], 1);
-    expect_ulp(tag("elementwise", i) + " value", lanes.out[i], values[i], 1);
-    expect_ulp(tag("elementwise", i) + " partial", lanes.grad[i], partials[i],
-               1);
+    expect_ulp_measured("test_densities", tag("summed", i) + " partial",
+                        summed.grad[i], partials[i], 1);
+    expect_ulp_measured("test_densities", tag("elementwise", i) + " value",
+                        lanes.out[i], values[i], 1);
+    expect_ulp_measured("test_densities", tag("elementwise", i) + " partial",
+                        lanes.grad[i], partials[i], 1);
   }
   // One theta for several outcomes: z is theta for y = 1 and -theta for 0,
   // so this takes the tails whose mirror image is also in the table.
@@ -1508,9 +1515,10 @@ static void check_bernoulli_logit_tails() {
           run_bernoulli_variant(OP_BERNOULLI_LOGIT_LPMF, 1, y, {up.z});
       char buf[64];
       std::snprintf(buf, sizeof buf, "bernoulli_logit shared theta=%g", up.z);
-      expect_ulp(std::string(buf) + " value", shared.value, value.value(), 1);
-      expect_ulp(std::string(buf) + " partial", shared.grad[0], partial.value(),
-                 1);
+      expect_ulp_measured("test_densities", std::string(buf) + " value",
+                          shared.value, value.value(), 1);
+      expect_ulp_measured("test_densities", std::string(buf) + " partial",
+                          shared.grad[0], partial.value(), 1);
     }
 }
 

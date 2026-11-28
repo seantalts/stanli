@@ -66,6 +66,18 @@ static void expect_ulp(const std::string& what, double got, double want,
                 got, want, (long long)d);
   }
 }
+// expect_ulp against a true value, with one line on every run, pass or
+// fail, so that the CTest log of each platform shows the distance there:
+// ULP_MEASURE test_lower <case> measured=<x> bound=<y>.
+static void expect_true_lp(std::string what, double got, double want,
+                           int64_t max_ulp) {
+  const int64_t d = std::llabs(ulp_key(got) - ulp_key(want));
+  std::string name = what;
+  std::replace(name.begin(), name.end(), ' ', '_');
+  std::printf("ULP_MEASURE test_lower %s measured=%lld bound=%lld\n",
+              name.c_str(), (long long)d, (long long)max_ulp);
+  expect_ulp(what, got, want, max_ulp);
+}
 static std::string slurp(const std::string& path) {
   std::ifstream f(path);
   std::ostringstream ss;
@@ -2676,7 +2688,7 @@ int main() {
                                       -8.735135707332917716334213,
                                       -9.035468508196934746240045};
     (void)lp_ref;
-    expect_ulp(tag + " lp", lp, kTrueLp[c], 1);
+    expect_true_lp(tag + " lp", lp, kTrueLp[c], 1);
     // mu's adjoint sums eight contributions; the graph and the reference
     // reverse pass reach it in different orders.
     for (int i = 0; i < 10; ++i)
@@ -3221,7 +3233,7 @@ int main() {
     var t3 = stan::math::normal_lpdf<false>(s / 2.0, 0.0, 1.0);
     var acc = ((t1 + t2) + t3);
     acc.grad();
-    expect_ulp("udflp lp", lp, -9.700069732432709007055063, 1);
+    expect_true_lp("udflp lp", lp, -9.700069732432709007055063, 1);
     expect_eq("udflp gmu", grad[0], mu.adj());
     for (int i = 0; i < 3; ++i)
       expect_eq("udflp gd" + std::to_string(i), grad[1 + i], dv(i).adj());
@@ -4362,7 +4374,7 @@ int main() {
     var t2 = stan::math::normal_lpdf<false>(Sf, 0.0, 2.0);
     var acc = (t1 + t2);
     acc.grad();
-    expect_ulp("repm lp", lp, -16.20364548181574482087251, 1);
+    expect_true_lp("repm lp", lp, -16.20364548181574482087251, 1);
     for (int i = 0; i < 3; ++i)
       expect_eq("repm ga" + std::to_string(i), grad[i], a(i).adj());
     expect_eq("repm gs", grad[3], s.adj());
@@ -4402,7 +4414,7 @@ int main() {
     var acc = stan::math::normal_lpdf<false>(S, 0.0, 1.0) +
               stan::math::normal_lpdf<false>(T, 0.0, 2.0);
     acc.grad();
-    expect_ulp("aprow lp", lp, -16.9298954818157448786041, 1);
+    expect_true_lp("aprow lp", lp, -16.9298954818157448786041, 1);
     for (int i = 0; i < 8; ++i)
       expect_eq("aprow g" + std::to_string(i), grad[i], p(i).adj());
     stan::math::recover_memory();
@@ -5010,7 +5022,7 @@ int main() {
         stan::math::normal_lpdf<true>(stan::math::to_vector(b2), 0.0, 1.0) +
         b1(0, 0) + b2(0, 0);
     acc.grad();
-    expect_ulp("idxarray3d lp", lp, -0.4200000000000001132427485, 1);
+    expect_true_lp("idxarray3d lp", lp, -0.4200000000000001132427485, 1);
     Eigen::Matrix<var, -1, -1> both[2] = {b1, b2};
     for (int e = 0, k = 0; e < 2; ++e)
       for (int j = 0; j < 2; ++j)
@@ -8316,7 +8328,7 @@ int main() {
     for (int i = 0; i < 3; ++i) mu(i) = stan::math::fma(k(i), t(i), c(i));
     var acc = stan::math::normal_lpdf<false>(mu, 0, 1);
     acc.grad();
-    expect_ulp("vector fma: lp", lp, -5.332715599614018379029163, 1);
+    expect_true_lp("vector fma: lp", lp, -5.332715599614018379029163, 1);
     bool g_ok = true;
     for (int i = 0; i < 3; ++i)
       if (grad[i] != k(i).adj() || grad[3 + i] != c(i).adj()) g_ok = false;
