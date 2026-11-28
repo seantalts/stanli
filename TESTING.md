@@ -90,29 +90,31 @@ platform that runs the check.
 
 ### Where CI enforces the rule
 
-CI enforces the 10 ULP rule only on macOS arm64, because the ledger has
-measurements only from that platform. macOS arm64 runs after a merge to
-`main`. Pull requests run on Linux x86-64, where CI enforces two other limits:
+A run checks a model's values against CmdStan in ULP only on the platform
+that recorded the model's CmdStan reference. Most references come from macOS
+arm64. Linux x86-64 has its own recording of the <!--gen:testing_brms_models-->124<!--/gen--> brms models,
+with Clang and with GCC. So pull requests, which run on Linux x86-64, check
+the brms models in ULP. The `fixtures` corpus is checked in ULP on every
+platform, against its macOS arm64 recording.
 
-- The relative error `|a - b| / max(|a|, |b|, 1)` of every value must be below
-  1e-9. Every platform enforces this limit.
-- Every value of the <!--gen:testing_brms_limited-->124<!--/gen--> brms models and of the
-  `fixtures` corpus must be within 10 ULP of CmdStan. This limit counts plain
-  ULP for each element and does not use the ledger. Linux x86-64 has its own
-  CmdStan recording of the brms models for it.
+The exceptions for a platform are that platform's section of the ledger. A
+platform without a section has no exceptions. An entry for Linux x86-64 must
+hold for both compilers.
+
+On every platform, the relative error `|a - b| / max(|a|, |b|, 1)` of every
+value must be below 1e-9.
 
 | limit | applies to | macOS arm64 | Linux x86-64 | other platforms |
 | --- | --- | --- | --- | --- |
 | 10 ULP or the ledger bound, from the true value | the values whose ledger entries store true values | yes | yes | yes |
-| 10 ULP or the ledger bound, from CmdStan | every other value of every model | yes | no | no |
-| 10 ULP for each element | brms models and the `fixtures` corpus | yes | yes | `fixtures` only |
+| 10 ULP or the ledger bound, from CmdStan | every other value | every model | brms models and the `fixtures` corpus | the `fixtures` corpus |
 | 1e-9 relative error | every value of every model | yes | yes | yes |
 | rejections and non-finite values match | every point | yes | yes | yes |
 
 The check against the true values runs on every platform, because the true
 values do not depend on the platform. The three points are the same
 parameter values on every platform. The replay in WebAssembly and the replay
-in fast mode do not run this check.
+in fast mode do not run the checks in ULP.
 
 Windows runs the `fixtures` corpus and the other local corpora in CTest. It
 does not run the main corpus.
@@ -127,8 +129,7 @@ that lists its exceptions.
 | a model's values against CmdStan | 10 ULP | [`tests/ulp_ledger.json`](tests/ulp_ledger.json) |
 | a model's values against their true values, where the ledger stores them | 10 ULP | the bounds of `true_values` in [`tests/ulp_ledger.json`](tests/ulp_ledger.json) |
 | the same, on every platform | 1e-9 relative error | `ILL_CONDITIONED` and `MISMATCH_OUTPUTS` in [`tools/verify_refs.py`](tools/verify_refs.py). They name <!--gen:testing_floored_models-->6<!--/gen--> models, which the table below marks. |
-| brms models against CmdStan on the same platform | 10 ULP for each element | `ULP_LIMITS` and `GRADIENT_AGAINST_LARGEST` in `tools/verify_refs.py`. The table below marks the models. |
-| the `fixtures` corpus against CmdStan | 10 ULP for each element | `VALUE_ULP_LIMITS` (2 models), `GRADIENT_AGAINST_LARGEST_OFF_PLATFORM` (3 models) and `WRITE_ARRAY_AGAINST_LARGEST_OFF_PLATFORM` (1 model) in `tools/verify_refs.py` |
+| two gradient entries of the `fixtures` corpus against a value computed from the model's outputs | 2 ULP | none (`INDEPENDENT_VALUES` in `tools/verify_refs.py`) |
 | a model in [fast mode](#fast-mode) against CmdStan | 1e-12 relative error | `FAST_HP_CHECKED` in `tools/verify_refs.py` (1 model) |
 | stanli's execution paths against each other | every bit | [`tests/cross_path_ledger.json`](tests/cross_path_ledger.json) |
 | one kernel against the Stan Math call that it replaces | every bit | the budget written at the assertion |
@@ -231,12 +232,9 @@ commit <!--gen:testing_accuracy_source-->`c2f6db4b`<!--/gen-->. CI does not meas
   value. The ledger gives the cause of each bound. A limit marked "from the
   true value" is for the values whose entries store true values. It says how
   far stanli may be from the true value, on every platform.
-- **also** lists other limits on the model. "brms limit 10" is the limit for
-  each element from the table above. Some brms models say "gradient against
-  its largest entry". For those, we count a gradient entry in ULP of the
-  largest gradient entry, because the gradient entries of mean-centred
-  predictors cancel. An ill-conditioned model and a known mismatch have their
-  own relative-error limit for the values that the cell names.
+- **also** lists other limits on the model. An ill-conditioned model and a
+  known mismatch have their own relative-error limit for the values that the
+  cell names.
 
 `python3 tools/gen_docs.py` writes the table. It reads the CmdStan references,
 the ledger, `tools/verify_refs.py` and the recorded measurements in
@@ -378,130 +376,130 @@ table and those files disagree.
 | `aalto_lin_std_t` | educational | 4 | 30 | 1.20 | 1.20 | 2.56 | 2.52 | 2.33 | 2.33 | 10 |  |
 | `aalto_poisson_hurdle` | educational | 2 | 1002 | 13.8 | 0.64 | 13.2 | 0.39 | 0.26 | 0.26 | lp 10 from the true value, gradient 10 from the true value |  |
 | `aalto_poisson_simple` | educational | 1 | 1001 | 1.08 | 1.08 | 1.63 | 1.63 | 0.29 | 0.29 | 10 |  |
-| `i319_gauss_re` | brms | 66 | 127 | 0.79 | 0.79 | 0.02 | 0.02 | 0.03 | 0.03 | 10 | brms limit 10, gradient against its largest entry |
-| `i319_negbin_fixed` | brms | 6 | 8 | 9.87 | 9.87 | 0.49 | 0.49 | 0.21 | 0.21 | 10 | brms limit 10, gradient against its largest entry |
-| `i319_negbin_re` | brms | 66 | 127 | 9.29 | 9.29 | 0.08 | 0.07 | 0.02 | 0.02 | 10 | brms limit 10, gradient against its largest entry |
-| `i319_pois_fixed` | brms | 5 | 7 | 3.04 | 3.04 | 0.37 | 0.37 | 0.09 | 0.09 | 10 | brms limit 10, gradient against its largest entry |
-| `i319_pois_re` | brms | 65 | 126 | 2.10 | 2.10 | 0.06 | 0.04 | 0.10 | 0.10 | 10 | brms limit 10, gradient against its largest entry |
-| `i319_pois_re2` | brms | 302 | 599 | 1.21 | 1.54 |  |  | 0.08 | 0.08 | 10 | brms limit 10, gradient against its largest entry |
-| `i320_gp_expquad` | brms | 34 | 36 | 36,641 | 36,641 | 34,870 | 34,870 | 0.06 | 0.06 | 10 | ill-conditioned, so the 1e-9 limit is 1.5e-6 for the gradient. brms limit 10 |
-| `i320_gp_matern32` | brms | 34 | 36 | 1.53 | 0.98 | 0.66 | 0.66 | 0.06 | 0.06 | 10 | brms limit 10 |
-| `i320_mi_nhanes` | brms | 27 | 30 | 0.68 | 1.07 | 0.06 | 0.06 | 0.06 | 0.06 | 10 | brms limit 10 |
-| `i320_pois_trunc_both` | brms | 4 | 6 | 4.94 | 4.94 | 2.61 | 0.63 | 0.12 | 0.12 | gradient 10 from the true value | brms limit 16, gradient against its largest entry |
-| `i320_pois_trunc_ub` | brms | 4 | 6 | 4.94 | 4.94 | 2.61 | 0.63 | 0.12 | 0.12 | gradient 10 from the true value | brms limit 16, gradient against its largest entry |
-| `i320_sratio_cs` | brms | 8 | 13 | 8.10 | 8.10 | 3.32 | 3.32 | 0.08 | 0.08 | 10 | brms limit 10, gradient against its largest entry |
-| `i320_sratio_plain` | brms | 6 | 11 | 4.73 | 4.73 | 2.43 | 2.43 | 0.07 | 0.07 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_ar_cov` | brms | 4 | 70 | 0.61 | 0.61 | 0.76 | 0.67 | 0.07 | 0.06 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_beta_binomial` | brms | 3 | 5 | 4.19 | 4.19 | 1.19 | 0.84 | 0.39 | 0.30 | 10 | brms limit 10 |
-| `s2_car` | brms | 10 | 12 | 0.66 | 0.85 | 0.35 | 0.29 | 0.10 | 0.06 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_car_esicar` | brms | 8 | 15 | 0.71 | 0.38 | 0.31 | 0.33 | 0.07 | 0.04 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_car_icar` | brms | 9 | 16 | 1.15 | 1.15 | 14.8 | 14.8 | 0.12 | 0.09 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_categorical_re` | brms | 16 | 29 | 1.29 | 1.63 | 0.61 | 0.64 | 0.17 | 0.15 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_cens_interval` | brms | 3 | 5 | 2.04 | 1.04 | 5.0e10 | 5.0e10 | 0.20 | 0.12 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_com_poisson` | brms | 3 | 5 | 1.38 | 1.38 | 1.4e15 | 1.4e15 | 0.39 | 0.39 | 10 | brms limit 10 |
-| `s2_cosy` | brms | 4 | 70 | 0.87 | 0.60 | 0.79 | 0.77 | 0.07 | 0.07 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_cox` | brms | 6 | 9 | 0.94 | 0.26 | 0.50 | 0.17 | 0.57 | 0.53 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_cox_cens` | brms | 6 | 9 | 0.35 | 0.35 | 0.86 | 0.63 | 0.57 | 0.53 | 10 | brms limit 10 |
-| `s2_cumulative_cauchit` | brms | 4 | 9 | 1.42 | 1.06 | 0.71 | 0.44 | 0.08 | 0.08 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_cumulative_cloglog` | brms | 4 | 9 | 11.8 | 11.8 | 173 | 173 | 0.08 | 0.08 | 10 | brms limit 10 |
-| `s2_cumulative_probit` | brms | 4 | 9 | 0.83 | 0.83 | 5.3e9 | 5.3e9 | 0.08 | 0.08 | 10 | brms limit 10 |
-| `s2_custom_vint` | brms | 3 | 5 | 3.52 | 3.52 | 1.08 | 1.06 | 0.39 | 0.30 | 10 | brms limit 10 |
-| `s2_custom_vreal` | brms | 3 | 5 | 1.18 | 0.85 | 0.55 | 0.39 | 0.21 | 0.13 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_dirichlet` | brms | 5 | 8 | 0.13 | 0.65 | 0.31 | 0.29 | 0.25 | 0.19 | 10 | brms limit 10 |
-| `s2_discrete_weibull` | brms | 3 | 5 | 0.70 | 0.70 | 0.80 | 0.64 | 0.39 | 0.30 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_dist_sigma_re` | brms | 9 | 17 | 0.33 | 0.33 | 0.47 | 0.36 | 0.11 | 0.08 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_fcor` | brms | 3 | 5 | 0.78 | 0.78 | 0.61 | 1.57 | 0.21 | 0.13 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_frechet` | brms | 3 | 5 | 0.92 | 0.92 | 2.00 | 1.91 | 0.20 | 0.12 | 10 | brms limit 10 |
-| `s2_gev` | brms | 4 | 6 | 0.29 | 0.29 | 1.32 | 1.43 | 0.19 | 0.11 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_gp_approx` | brms | 9 | 11 | 0.30 | 0.63 | 0.33 | 0.29 | 0.08 | 0.08 | 10 | brms limit 10 |
-| `s2_gp_by_approx` | brms | 16 | 18 | 0.43 | 0.45 | 0.15 | 0.14 | 0.11 | 0.11 | 10 | brms limit 10 |
-| `s2_gp_by_gr` | brms | 52 | 54 | 1.7e6 | 1.7e6 | 1.9e7 | 1.9e7 | 0.04 | 0.04 | 10 | ill-conditioned, so the 1e-9 limit is 1.5e-6 for the gradient. brms limit 10 |
-| `s2_gr_by` | brms | 10 | 17 | 0.39 | 0.37 | 0.28 | 0.25 | 0.14 | 0.12 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_gr_student` | brms | 15 | 27 | 0.83 | 1.17 | 0.31 | 0.36 | 0.20 | 0.18 | 10 | brms limit 10 |
-| `s2_hurdle_cumulative` | brms | 4 | 8 | 1.44 | 1.60 | 0.96 | 0.63 | 0.06 | 0.06 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_hurdle_negbin` | brms | 4 | 6 | 1.10 | 1.10 | 1.70 | 1.66 | 0.25 | 0.18 | 10 | brms limit 10 |
-| `s2_index_mi` | brms | 9 | 12 | 0.30 | 0.35 | 0.36 | 0.37 | 0.08 | 0.08 | 10 | brms limit 10, gradient against its largest entry |
+| `i319_gauss_re` | brms | 66 | 127 | 0.79 | 0.79 | 0.02 | 0.02 | 0.03 | 0.03 | 10 |  |
+| `i319_negbin_fixed` | brms | 6 | 8 | 9.87 | 9.87 | 0.49 | 0.49 | 0.21 | 0.21 | 10 |  |
+| `i319_negbin_re` | brms | 66 | 127 | 9.29 | 9.29 | 0.08 | 0.07 | 0.02 | 0.02 | 10 |  |
+| `i319_pois_fixed` | brms | 5 | 7 | 3.04 | 3.04 | 0.37 | 0.37 | 0.09 | 0.09 | 10 |  |
+| `i319_pois_re` | brms | 65 | 126 | 2.10 | 2.10 | 0.06 | 0.04 | 0.10 | 0.10 | 10 |  |
+| `i319_pois_re2` | brms | 302 | 599 | 1.21 | 1.54 |  |  | 0.08 | 0.08 | 10 |  |
+| `i320_gp_expquad` | brms | 34 | 36 | 36,641 | 36,641 | 34,870 | 34,870 | 0.06 | 0.06 | 10 | ill-conditioned, so the 1e-9 limit is 1.5e-6 for the gradient |
+| `i320_gp_matern32` | brms | 34 | 36 | 1.53 | 0.98 | 0.66 | 0.66 | 0.06 | 0.06 | 10 |  |
+| `i320_mi_nhanes` | brms | 27 | 30 | 0.68 | 1.07 | 0.06 | 0.06 | 0.06 | 0.06 | 10 |  |
+| `i320_pois_trunc_both` | brms | 4 | 6 | 4.94 | 4.94 | 2.61 | 0.63 | 0.12 | 0.12 | gradient 10 from the true value |  |
+| `i320_pois_trunc_ub` | brms | 4 | 6 | 4.94 | 4.94 | 2.61 | 0.63 | 0.12 | 0.12 | gradient 10 from the true value |  |
+| `i320_sratio_cs` | brms | 8 | 13 | 8.10 | 8.10 | 3.32 | 3.32 | 0.08 | 0.08 | 10 |  |
+| `i320_sratio_plain` | brms | 6 | 11 | 4.73 | 4.73 | 2.43 | 2.43 | 0.07 | 0.07 | 10 |  |
+| `s2_ar_cov` | brms | 4 | 70 | 0.61 | 0.61 | 0.76 | 0.67 | 0.07 | 0.06 | 10 |  |
+| `s2_beta_binomial` | brms | 3 | 5 | 4.19 | 4.19 | 1.19 | 0.84 | 0.39 | 0.30 | 10 |  |
+| `s2_car` | brms | 10 | 12 | 0.66 | 0.85 | 0.35 | 0.29 | 0.10 | 0.06 | 10 |  |
+| `s2_car_esicar` | brms | 8 | 15 | 0.71 | 0.38 | 0.31 | 0.33 | 0.07 | 0.04 | 10 |  |
+| `s2_car_icar` | brms | 9 | 16 | 1.15 | 1.15 | 14.8 | 14.8 | 0.12 | 0.09 | 10 |  |
+| `s2_categorical_re` | brms | 16 | 29 | 1.29 | 1.63 | 0.61 | 0.64 | 0.17 | 0.15 | 10 |  |
+| `s2_cens_interval` | brms | 3 | 5 | 2.04 | 1.04 | 5.0e10 | 5.0e10 | 0.20 | 0.12 | 10 |  |
+| `s2_com_poisson` | brms | 3 | 5 | 1.38 | 1.38 | 1.4e15 | 1.4e15 | 0.39 | 0.39 | 10 |  |
+| `s2_cosy` | brms | 4 | 70 | 0.87 | 0.60 | 0.79 | 0.77 | 0.07 | 0.07 | 10 |  |
+| `s2_cox` | brms | 6 | 9 | 0.94 | 0.26 | 0.50 | 0.17 | 0.57 | 0.53 | 10 |  |
+| `s2_cox_cens` | brms | 6 | 9 | 0.35 | 0.35 | 0.86 | 0.63 | 0.57 | 0.53 | 10 |  |
+| `s2_cumulative_cauchit` | brms | 4 | 9 | 1.42 | 1.06 | 0.71 | 0.44 | 0.08 | 0.08 | 10 |  |
+| `s2_cumulative_cloglog` | brms | 4 | 9 | 11.8 | 11.8 | 173 | 173 | 0.08 | 0.08 | 10 |  |
+| `s2_cumulative_probit` | brms | 4 | 9 | 0.83 | 0.83 | 5.3e9 | 5.3e9 | 0.08 | 0.08 | 10 |  |
+| `s2_custom_vint` | brms | 3 | 5 | 3.52 | 3.52 | 1.08 | 1.06 | 0.39 | 0.30 | 10 |  |
+| `s2_custom_vreal` | brms | 3 | 5 | 1.18 | 0.85 | 0.55 | 0.39 | 0.21 | 0.13 | 10 |  |
+| `s2_dirichlet` | brms | 5 | 8 | 0.13 | 0.65 | 0.31 | 0.29 | 0.25 | 0.19 | 10 |  |
+| `s2_discrete_weibull` | brms | 3 | 5 | 0.70 | 0.70 | 0.80 | 0.64 | 0.39 | 0.30 | 10 |  |
+| `s2_dist_sigma_re` | brms | 9 | 17 | 0.33 | 0.33 | 0.47 | 0.36 | 0.11 | 0.08 | 10 |  |
+| `s2_fcor` | brms | 3 | 5 | 0.78 | 0.78 | 0.61 | 1.57 | 0.21 | 0.13 | 10 |  |
+| `s2_frechet` | brms | 3 | 5 | 0.92 | 0.92 | 2.00 | 1.91 | 0.20 | 0.12 | 10 |  |
+| `s2_gev` | brms | 4 | 6 | 0.29 | 0.29 | 1.32 | 1.43 | 0.19 | 0.11 | 10 |  |
+| `s2_gp_approx` | brms | 9 | 11 | 0.30 | 0.63 | 0.33 | 0.29 | 0.08 | 0.08 | 10 |  |
+| `s2_gp_by_approx` | brms | 16 | 18 | 0.43 | 0.45 | 0.15 | 0.14 | 0.11 | 0.11 | 10 |  |
+| `s2_gp_by_gr` | brms | 52 | 54 | 1.7e6 | 1.7e6 | 1.9e7 | 1.9e7 | 0.04 | 0.04 | 10 | ill-conditioned, so the 1e-9 limit is 1.5e-6 for the gradient |
+| `s2_gr_by` | brms | 10 | 17 | 0.39 | 0.37 | 0.28 | 0.25 | 0.14 | 0.12 | 10 |  |
+| `s2_gr_student` | brms | 15 | 27 | 0.83 | 1.17 | 0.31 | 0.36 | 0.20 | 0.18 | 10 |  |
+| `s2_hurdle_cumulative` | brms | 4 | 8 | 1.44 | 1.60 | 0.96 | 0.63 | 0.06 | 0.06 | 10 |  |
+| `s2_hurdle_negbin` | brms | 4 | 6 | 1.10 | 1.10 | 1.70 | 1.66 | 0.25 | 0.18 | 10 |  |
+| `s2_index_mi` | brms | 9 | 12 | 0.30 | 0.35 | 0.36 | 0.37 | 0.08 | 0.08 | 10 |  |
 | `s2_invgaussian` | brms |  |  |  |  |  |  |  |  |  | CmdStan rejects every point, and stanli must too |
-| `s2_logistic_normal` | brms | 7 | 18 | 1.57 | 1.90 | 0.65 | 0.69 | 0.10 | 0.07 | 10 | brms limit 10 |
-| `s2_me2` | brms | 89 | 259 | 0.45 | 0.71 | 0.05 | 0.06 | 0.10 | 0.10 | 10 | brms limit 10 |
-| `s2_me2_nomecor` | brms | 88 | 170 | 0.61 | 0.61 | 0.06 | 0.05 | 0.06 | 0.06 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_mi_lognormal` | brms | 9 | 12 | 0.36 | 0.39 | 0.59 | 0.58 | 2.53 | 0.29 | outputs 10 from the true value | brms limit 64 |
-| `s2_mi_trunc_lb` | brms | 9 | 12 | 0.75 | 0.75 | 1.2e8 | 1.2e8 | 2.53 | 0.29 | outputs 10 from the true value | brms limit 64 |
-| `s2_mixture_theta` | brms | 8 | 14 | 0.54 | 0.63 | 0.39 | 0.32 | 0.14 | 0.14 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_mm` | brms | 9 | 16 | 0.51 | 0.51 | 0.50 | 0.48 | 0.10 | 0.07 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_mm_weights` | brms | 9 | 16 | 0.53 | 0.53 | 0.36 | 0.32 | 0.10 | 0.07 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_mmc` | brms | 16 | 46 | 0.22 | 0.89 | 0.23 | 0.27 | 0.13 | 0.12 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_mo_simo_prior` | brms | 5 | 8 | 0.59 | 0.77 | 1.00 | 0.88 | 0.27 | 0.27 | 10 | brms limit 10 |
-| `s2_multinomial` | brms | 4 | 7 | 1.03 | 1.03 | 0.92 | 0.46 | 0.23 | 0.16 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_mv_shared_re` | brms | 19 | 50 | 0.51 | 1.42 | 0.40 | 0.38 | 0.09 | 0.08 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_mv_subset` | brms | 6 | 9 | 0.37 | 0.49 | 0.74 | 0.74 | 0.41 | 0.41 | 10 | brms limit 10 |
-| `s2_nl_noloop` | brms | 5 | 6 | 0.81 | 0.81 | 1.07 | 1.07 | 0.17 | 0.17 | 10 | brms limit 10 |
-| `s2_nlf` | brms | 3 | 4 | 1.84 | 1.84 | 0.62 | 0.62 | 0.20 | 0.20 | 10 | CmdStan rejects point 1 and 2, and stanli must too. brms limit 10 |
-| `s2_rate` | brms | 2 | 4 | 1.75 | 0.62 | 2.71 | 2.22 | 0.27 | 0.16 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_s_by` | brms | 52 | 94 | 1.73 | 1.73 | 0.10 | 0.09 | 0.07 | 0.07 | 10 | brms limit 10 |
-| `s2_s_cc` | brms | 11 | 21 | 0.30 | 0.30 | 0.21 | 0.21 | 0.11 | 0.11 | 10 | brms limit 10 |
-| `s2_sar` | brms | 4 | 6 | 1.45 | 1.45 | 2.90 | 2.80 | 7.5e13 | 7.5e13 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_sar_error` | brms | 4 | 6 | 1.81 | 1.81 | 2.22 | 2.64 | 7.5e13 | 7.5e13 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_shifted_lognormal` | brms | 4 | 6 | 0.86 | 0.86 | 0.82 | 0.69 | 0.27 | 0.20 | 10 | brms limit 10 |
-| `s2_t2_by` | brms | 56 | 100 | 0.51 | 0.18 | 0.09 | 0.09 | 0.08 | 0.08 | 10 | brms limit 10 |
-| `s2_threading` | brms | 4 | 6 | 0.41 | 0.41 | 1.84 | 1.95 | 0.31 | 0.23 | 10 | brms limit 10 |
-| `s2_unstr` | brms | 31 | 161 | 0.99 | 0.99 | 0.27 | 0.25 | 0.17 | 0.15 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_weights_trunc` | brms | 3 | 5 | 1.14 | 1.48 | 5.0e8 | 5.0e8 | 0.20 | 0.12 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_wiener` | brms | 5 | 7 |  |  |  |  |  |  | 10 | brms limit 10, gradient against its largest entry |
-| `s2_zi_asymlaplace` | brms | 5 | 7 | 1.62 | 1.62 | 1.02 | 1.03 | 0.23 | 0.17 | 10 | brms limit 10 |
-| `s2_zi_beta` | brms | 4 | 6 | 0.94 | 0.94 | 0.78 | 0.39 | 0.35 | 0.28 | 10 | brms limit 10, gradient against its largest entry |
-| `s2_zoi_beta` | brms | 5 | 7 | 1.01 | 1.68 | 0.60 | 0.20 | 0.34 | 0.29 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_acat` | brms | 4 | 9 | 15.2 | 15.2 | 9.35 | 9.35 | 0.05 | 0.05 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_acat_cs` | brms | 7 | 12 | 21.9 | 21.9 | 6.54 | 6.54 | 0.03 | 0.03 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_ar` | brms | 4 | 6 | 0.93 | 0.93 | 0.68 | 0.74 | 0.37 | 0.19 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_arma` | brms | 5 | 7 | 0.48 | 0.48 | 0.64 | 0.59 | 0.30 | 0.15 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_asymlaplace` | brms | 4 | 6 | 0.37 | 0.71 | 0.96 | 1.02 | 0.32 | 0.17 | 10 | brms limit 10 |
-| `sw_bernoulli` | brms | 3 | 5 | 0.59 | 0.59 | 1.74 | 1.12 | 0.27 | 0.15 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_beta` | brms | 3 | 5 | 2.20 | 2.20 | 1.27 | 0.38 | 0.53 | 0.34 | 10 | brms limit 10 |
-| `sw_binomial` | brms | 2 | 4 | 4.55 | 5.89 | 0.60 | 0.48 | 0.49 | 0.24 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_categorical` | brms | 4 | 7 | 3.64 | 0.97 | 1.55 | 1.08 | 0.37 | 0.19 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_cens` | brms | 3 | 5 | 0.57 | 0.57 | 1.8e9 | 1.8e9 | 0.35 | 0.16 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_cratio` | brms | 4 | 9 | 16.7 | 16.7 | 8.09 | 8.09 | 0.05 | 0.05 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_cratio_cs` | brms | 7 | 12 | 3.18 | 3.18 | 4.86 | 4.86 | 0.03 | 0.03 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_cumulative` | brms | 5 | 10 | 21.3 | 21.3 | 7.79 | 7.79 | 0.12 | 0.12 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_cumulative_cs` | brms | 7 | 12 | 19.2 | 19.2 | 7.95 | 7.95 | 0.05 | 0.05 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_dist_sigma` | brms | 4 | 7 | 0.65 | 0.65 | 0.78 | 0.64 | 0.26 | 0.10 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_exgaussian` | brms | 4 | 6 | 0.57 | 0.57 | 0.48 | 0.65 | 0.30 | 0.15 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_gamma` | brms | 3 | 5 | 0.83 | 0.92 | 0.89 | 0.81 | 0.51 | 0.32 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_gaussian` | brms | 4 | 6 | 0.71 | 0.71 | 0.63 | 0.59 | 0.19 | 0.10 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_gp` | brms | 44 | 46 | 2.0e5 | 2.0e5 | 1.6e6 | 1.6e6 | 0.02 | 0.02 | 10 | ill-conditioned, so the 1e-9 limit is 1.5e-6 for the gradient. brms limit 10 |
-| `sw_hurdle_gamma` | brms | 4 | 6 | 0.91 | 1.25 | 0.96 | 0.39 | 0.44 | 0.29 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_hurdle_lognormal` | brms | 4 | 6 | 0.80 | 0.46 | 1.02 | 0.39 | 0.32 | 0.17 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_hurdle_pois` | brms | 3 | 5 | 1.95 | 0.16 | 0.35 | 0.17 | 0.39 | 0.20 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_lognormal` | brms | 3 | 5 | 0.51 | 0.51 | 0.79 | 0.85 | 0.35 | 0.16 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_ma` | brms | 4 | 6 | 1.08 | 1.08 | 0.73 | 0.78 | 0.37 | 0.19 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_me` | brms | 45 | 87 | 0.67 | 0.94 | 0.08 | 0.08 | 0.17 | 0.17 | 10 | brms limit 10 |
-| `sw_mi` | brms | 9 | 12 | 0.68 | 0.39 | 0.72 | 0.72 | 0.20 | 0.17 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_mixture` | brms | 7 | 15 | 0.93 | 1.42 | 0.95 | 0.70 | 0.24 | 0.19 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_mono` | brms | 5 | 8 | 0.51 | 0.51 | 0.63 | 0.70 | 0.21 | 0.21 | 10 | brms limit 10 |
-| `sw_mv_norescor` | brms | 6 | 9 | 0.43 | 0.72 | 0.64 | 0.48 | 0.30 | 0.14 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_mv_rescor` | brms | 7 | 18 | 0.57 | 0.44 | 0.57 | 0.44 | 0.16 | 0.09 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_negbinomial` | brms | 4 | 6 | 2.61 | 2.61 | 0.48 | 0.57 | 0.22 | 0.14 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_nonlinear` | brms | 3 | 4 | 0.59 | 0.59 | 0.76 | 0.76 | 0.12 | 0.12 | 10 | brms limit 10 |
-| `sw_poisson` | brms | 3 | 5 | 0.21 | 0.21 | 0.21 | 0.23 | 0.29 | 0.18 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_re_bern` | brms | 8 | 15 | 0.20 | 0.20 | 0.45 | 0.30 | 0.21 | 0.14 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_re_gauss` | brms | 9 | 16 | 0.49 | 0.49 | 0.64 | 0.66 | 0.17 | 0.10 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_re_negbin` | brms | 9 | 16 | 1.70 | 1.70 | 0.27 | 0.26 | 0.15 | 0.09 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_re_pois` | brms | 8 | 15 | 0.42 | 0.42 | 0.13 | 0.10 | 0.17 | 0.10 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_re_slope` | brms | 16 | 46 | 0.52 | 0.85 | 0.49 | 0.46 | 0.16 | 0.13 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_se` | brms | 2 | 5 | 0.43 | 0.43 | 1.22 | 1.10 | 0.41 | 0.16 | 10 | brms limit 10 |
-| `sw_skewnormal` | brms | 4 | 6 | 1.29 | 1.29 | 1.91 | 1.55 | 0.30 | 0.13 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_spline_s` | brms | 12 | 22 | 0.92 | 0.92 | 0.11 | 0.13 | 0.12 | 0.12 | 10 | brms limit 10 |
-| `sw_spline_t2` | brms | 29 | 52 | 0.61 | 0.61 | 0.13 | 0.14 | 0.07 | 0.07 | 10 | brms limit 10 |
-| `sw_sratio` | brms | 4 | 9 | 16.7 | 16.7 | 8.09 | 8.09 | 0.05 | 0.05 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_student` | brms | 5 | 7 | 0.33 | 0.33 | 0.31 | 0.44 | 0.33 | 0.26 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_trunc` | brms | 3 | 5 | 0.31 | 0.31 | 1.1e9 | 1.1e9 | 0.35 | 0.16 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_vonmises` | brms | 3 | 5 | 0.91 | 0.91 | 0.54 | 0.44 | 0.38 | 0.19 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_weibull` | brms | 3 | 5 | 1.11 | 1.11 | 0.38 | 0.40 | 0.51 | 0.32 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_weights` | brms | 3 | 5 | 1.62 | 0.50 | 2.17 | 1.38 | 0.35 | 0.16 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_zi_binomial` | brms | 3 | 5 | 4.43 | 5.10 | 0.56 | 0.37 | 0.42 | 0.23 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_zi_negbin` | brms | 4 | 6 | 0.83 | 0.50 | 0.92 | 0.68 | 0.36 | 0.21 | 10 | brms limit 10, gradient against its largest entry |
-| `sw_zi_poisson` | brms | 3 | 5 | 1.00 | 0.52 | 0.32 | 0.34 | 0.39 | 0.20 | 10 | brms limit 10, gradient against its largest entry |
+| `s2_logistic_normal` | brms | 7 | 18 | 1.57 | 1.90 | 0.65 | 0.69 | 0.10 | 0.07 | 10 |  |
+| `s2_me2` | brms | 89 | 259 | 0.45 | 0.71 | 0.05 | 0.06 | 0.10 | 0.10 | 10 |  |
+| `s2_me2_nomecor` | brms | 88 | 170 | 0.61 | 0.61 | 0.06 | 0.05 | 0.06 | 0.06 | 10 |  |
+| `s2_mi_lognormal` | brms | 9 | 12 | 0.36 | 0.39 | 0.59 | 0.58 | 2.53 | 0.29 | outputs 10 from the true value |  |
+| `s2_mi_trunc_lb` | brms | 9 | 12 | 0.75 | 0.75 | 1.2e8 | 1.2e8 | 2.53 | 0.29 | outputs 10 from the true value |  |
+| `s2_mixture_theta` | brms | 8 | 14 | 0.54 | 0.63 | 0.39 | 0.32 | 0.14 | 0.14 | 10 |  |
+| `s2_mm` | brms | 9 | 16 | 0.51 | 0.51 | 0.50 | 0.48 | 0.10 | 0.07 | 10 |  |
+| `s2_mm_weights` | brms | 9 | 16 | 0.53 | 0.53 | 0.36 | 0.32 | 0.10 | 0.07 | 10 |  |
+| `s2_mmc` | brms | 16 | 46 | 0.22 | 0.89 | 0.23 | 0.27 | 0.13 | 0.12 | 10 |  |
+| `s2_mo_simo_prior` | brms | 5 | 8 | 0.59 | 0.77 | 1.00 | 0.88 | 0.27 | 0.27 | 10 |  |
+| `s2_multinomial` | brms | 4 | 7 | 1.03 | 1.03 | 0.92 | 0.46 | 0.23 | 0.16 | 10 |  |
+| `s2_mv_shared_re` | brms | 19 | 50 | 0.51 | 1.42 | 0.40 | 0.38 | 0.09 | 0.08 | 10 |  |
+| `s2_mv_subset` | brms | 6 | 9 | 0.37 | 0.49 | 0.74 | 0.74 | 0.41 | 0.41 | 10 |  |
+| `s2_nl_noloop` | brms | 5 | 6 | 0.81 | 0.81 | 1.07 | 1.07 | 0.17 | 0.17 | 10 |  |
+| `s2_nlf` | brms | 3 | 4 | 1.84 | 1.84 | 0.62 | 0.62 | 0.20 | 0.20 | 10 | CmdStan rejects point 1 and 2, and stanli must too |
+| `s2_rate` | brms | 2 | 4 | 1.75 | 0.62 | 2.71 | 2.22 | 0.27 | 0.16 | 10 |  |
+| `s2_s_by` | brms | 52 | 94 | 1.73 | 1.73 | 0.10 | 0.09 | 0.07 | 0.07 | 10 |  |
+| `s2_s_cc` | brms | 11 | 21 | 0.30 | 0.30 | 0.21 | 0.21 | 0.11 | 0.11 | 10 |  |
+| `s2_sar` | brms | 4 | 6 | 1.45 | 1.45 | 2.90 | 2.80 | 7.5e13 | 7.5e13 | 10 |  |
+| `s2_sar_error` | brms | 4 | 6 | 1.81 | 1.81 | 2.22 | 2.64 | 7.5e13 | 7.5e13 | 10 |  |
+| `s2_shifted_lognormal` | brms | 4 | 6 | 0.86 | 0.86 | 0.82 | 0.69 | 0.27 | 0.20 | 10 |  |
+| `s2_t2_by` | brms | 56 | 100 | 0.51 | 0.18 | 0.09 | 0.09 | 0.08 | 0.08 | 10 |  |
+| `s2_threading` | brms | 4 | 6 | 0.41 | 0.41 | 1.84 | 1.95 | 0.31 | 0.23 | 10 |  |
+| `s2_unstr` | brms | 31 | 161 | 0.99 | 0.99 | 0.27 | 0.25 | 0.17 | 0.15 | 10 |  |
+| `s2_weights_trunc` | brms | 3 | 5 | 1.14 | 1.48 | 5.0e8 | 5.0e8 | 0.20 | 0.12 | 10 |  |
+| `s2_wiener` | brms | 5 | 7 |  |  |  |  |  |  | 10 |  |
+| `s2_zi_asymlaplace` | brms | 5 | 7 | 1.62 | 1.62 | 1.02 | 1.03 | 0.23 | 0.17 | 10 |  |
+| `s2_zi_beta` | brms | 4 | 6 | 0.94 | 0.94 | 0.78 | 0.39 | 0.35 | 0.28 | 10 |  |
+| `s2_zoi_beta` | brms | 5 | 7 | 1.01 | 1.68 | 0.60 | 0.20 | 0.34 | 0.29 | 10 |  |
+| `sw_acat` | brms | 4 | 9 | 15.2 | 15.2 | 9.35 | 9.35 | 0.05 | 0.05 | 10 |  |
+| `sw_acat_cs` | brms | 7 | 12 | 21.9 | 21.9 | 6.54 | 6.54 | 0.03 | 0.03 | 10 |  |
+| `sw_ar` | brms | 4 | 6 | 0.93 | 0.93 | 0.68 | 0.74 | 0.37 | 0.19 | 10 |  |
+| `sw_arma` | brms | 5 | 7 | 0.48 | 0.48 | 0.64 | 0.59 | 0.30 | 0.15 | 10 |  |
+| `sw_asymlaplace` | brms | 4 | 6 | 0.37 | 0.71 | 0.96 | 1.02 | 0.32 | 0.17 | 10 |  |
+| `sw_bernoulli` | brms | 3 | 5 | 0.59 | 0.59 | 1.74 | 1.12 | 0.27 | 0.15 | 10 |  |
+| `sw_beta` | brms | 3 | 5 | 2.20 | 2.20 | 1.27 | 0.38 | 0.53 | 0.34 | 10 |  |
+| `sw_binomial` | brms | 2 | 4 | 4.55 | 5.89 | 0.60 | 0.48 | 0.49 | 0.24 | 10 |  |
+| `sw_categorical` | brms | 4 | 7 | 3.64 | 0.97 | 1.55 | 1.08 | 0.37 | 0.19 | 10 |  |
+| `sw_cens` | brms | 3 | 5 | 0.57 | 0.57 | 1.8e9 | 1.8e9 | 0.35 | 0.16 | 10 |  |
+| `sw_cratio` | brms | 4 | 9 | 16.7 | 16.7 | 8.09 | 8.09 | 0.05 | 0.05 | 10 |  |
+| `sw_cratio_cs` | brms | 7 | 12 | 3.18 | 3.18 | 4.86 | 4.86 | 0.03 | 0.03 | 10 |  |
+| `sw_cumulative` | brms | 5 | 10 | 21.3 | 21.3 | 7.79 | 7.79 | 0.12 | 0.12 | 10 |  |
+| `sw_cumulative_cs` | brms | 7 | 12 | 19.2 | 19.2 | 7.95 | 7.95 | 0.05 | 0.05 | 10 |  |
+| `sw_dist_sigma` | brms | 4 | 7 | 0.65 | 0.65 | 0.78 | 0.64 | 0.26 | 0.10 | 10 |  |
+| `sw_exgaussian` | brms | 4 | 6 | 0.57 | 0.57 | 0.48 | 0.65 | 0.30 | 0.15 | 10 |  |
+| `sw_gamma` | brms | 3 | 5 | 0.83 | 0.92 | 0.89 | 0.81 | 0.51 | 0.32 | 10 |  |
+| `sw_gaussian` | brms | 4 | 6 | 0.71 | 0.71 | 0.63 | 0.59 | 0.19 | 0.10 | 10 |  |
+| `sw_gp` | brms | 44 | 46 | 2.0e5 | 2.0e5 | 1.6e6 | 1.6e6 | 0.02 | 0.02 | 10 | ill-conditioned, so the 1e-9 limit is 1.5e-6 for the gradient |
+| `sw_hurdle_gamma` | brms | 4 | 6 | 0.91 | 1.25 | 0.96 | 0.39 | 0.44 | 0.29 | 10 |  |
+| `sw_hurdle_lognormal` | brms | 4 | 6 | 0.80 | 0.46 | 1.02 | 0.39 | 0.32 | 0.17 | 10 |  |
+| `sw_hurdle_pois` | brms | 3 | 5 | 1.95 | 0.16 | 0.35 | 0.17 | 0.39 | 0.20 | 10 |  |
+| `sw_lognormal` | brms | 3 | 5 | 0.51 | 0.51 | 0.79 | 0.85 | 0.35 | 0.16 | 10 |  |
+| `sw_ma` | brms | 4 | 6 | 1.08 | 1.08 | 0.73 | 0.78 | 0.37 | 0.19 | 10 |  |
+| `sw_me` | brms | 45 | 87 | 0.67 | 0.94 | 0.08 | 0.08 | 0.17 | 0.17 | 10 |  |
+| `sw_mi` | brms | 9 | 12 | 0.68 | 0.39 | 0.72 | 0.72 | 0.20 | 0.17 | 10 |  |
+| `sw_mixture` | brms | 7 | 15 | 0.93 | 1.42 | 0.95 | 0.70 | 0.24 | 0.19 | 10 |  |
+| `sw_mono` | brms | 5 | 8 | 0.51 | 0.51 | 0.63 | 0.70 | 0.21 | 0.21 | 10 |  |
+| `sw_mv_norescor` | brms | 6 | 9 | 0.43 | 0.72 | 0.64 | 0.48 | 0.30 | 0.14 | 10 |  |
+| `sw_mv_rescor` | brms | 7 | 18 | 0.57 | 0.44 | 0.57 | 0.44 | 0.16 | 0.09 | 10 |  |
+| `sw_negbinomial` | brms | 4 | 6 | 2.61 | 2.61 | 0.48 | 0.57 | 0.22 | 0.14 | 10 |  |
+| `sw_nonlinear` | brms | 3 | 4 | 0.59 | 0.59 | 0.76 | 0.76 | 0.12 | 0.12 | 10 |  |
+| `sw_poisson` | brms | 3 | 5 | 0.21 | 0.21 | 0.21 | 0.23 | 0.29 | 0.18 | 10 |  |
+| `sw_re_bern` | brms | 8 | 15 | 0.20 | 0.20 | 0.45 | 0.30 | 0.21 | 0.14 | 10 |  |
+| `sw_re_gauss` | brms | 9 | 16 | 0.49 | 0.49 | 0.64 | 0.66 | 0.17 | 0.10 | 10 |  |
+| `sw_re_negbin` | brms | 9 | 16 | 1.70 | 1.70 | 0.27 | 0.26 | 0.15 | 0.09 | 10 |  |
+| `sw_re_pois` | brms | 8 | 15 | 0.42 | 0.42 | 0.13 | 0.10 | 0.17 | 0.10 | 10 |  |
+| `sw_re_slope` | brms | 16 | 46 | 0.52 | 0.85 | 0.49 | 0.46 | 0.16 | 0.13 | 10 |  |
+| `sw_se` | brms | 2 | 5 | 0.43 | 0.43 | 1.22 | 1.10 | 0.41 | 0.16 | 10 |  |
+| `sw_skewnormal` | brms | 4 | 6 | 1.29 | 1.29 | 1.91 | 1.55 | 0.30 | 0.13 | 10 |  |
+| `sw_spline_s` | brms | 12 | 22 | 0.92 | 0.92 | 0.11 | 0.13 | 0.12 | 0.12 | 10 |  |
+| `sw_spline_t2` | brms | 29 | 52 | 0.61 | 0.61 | 0.13 | 0.14 | 0.07 | 0.07 | 10 |  |
+| `sw_sratio` | brms | 4 | 9 | 16.7 | 16.7 | 8.09 | 8.09 | 0.05 | 0.05 | 10 |  |
+| `sw_student` | brms | 5 | 7 | 0.33 | 0.33 | 0.31 | 0.44 | 0.33 | 0.26 | 10 |  |
+| `sw_trunc` | brms | 3 | 5 | 0.31 | 0.31 | 1.1e9 | 1.1e9 | 0.35 | 0.16 | 10 |  |
+| `sw_vonmises` | brms | 3 | 5 | 0.91 | 0.91 | 0.54 | 0.44 | 0.38 | 0.19 | 10 |  |
+| `sw_weibull` | brms | 3 | 5 | 1.11 | 1.11 | 0.38 | 0.40 | 0.51 | 0.32 | 10 |  |
+| `sw_weights` | brms | 3 | 5 | 1.62 | 0.50 | 2.17 | 1.38 | 0.35 | 0.16 | 10 |  |
+| `sw_zi_binomial` | brms | 3 | 5 | 4.43 | 5.10 | 0.56 | 0.37 | 0.42 | 0.23 | 10 |  |
+| `sw_zi_negbin` | brms | 4 | 6 | 0.83 | 0.50 | 0.92 | 0.68 | 0.36 | 0.21 | 10 |  |
+| `sw_zi_poisson` | brms | 3 | 5 | 1.00 | 0.52 | 0.32 | 0.34 | 0.39 | 0.20 | 10 |  |
 | `ch09_m5_8s` | rethinking | 4 | 4 | 0.57 | 0.57 | 0.52 | 0.34 | 0.07 | 0.07 | 10 |  |
 | `ch09_m5_8s2` | rethinking | 4 | 4 | 0.70 | 0.70 | 1.02 | 0.66 | 0.09 | 0.09 | 10 |  |
 | `ch09_m9_1` | rethinking | 5 | 5 | 0.22 | 0.22 | 0.43 | 0.19 | 0.05 | 0.05 | 10 |  |
@@ -687,16 +685,16 @@ stock stanc's O1 does. Those are the `_fixture_passes` CTests and the
 These are all the values in the local corpora that have a ledger entry:
 
 <!--gen:testing_local_ledger-->
-| corpus | model | value | limit |
-| --- | --- | --- | --- |
-| `container_flow` | `container_flow_rt_fn_amm` | `lp` | 17 (stanli closer) |
-| `container_flow --fixture-passes` | `container_flow_rt_fn_amm` | `lp` | 17 (stanli closer) |
-| `fixtures` | `nested_callback_contexts` | `grad[2]` | 16 (undecided) |
-| `fixtures` | `nested_callback_contexts_fallback` | `grad[2]` | 16 (undecided) |
-| `oncobayes2` | `oncobayes2_blrm_exnex_combo3` | `wa beta_EX_prob.2.2` | 14 (undecided) |
-| `oncobayes2 --fixture-passes` | `oncobayes2_blrm_exnex_combo3` | `wa beta_EX_prob.2.2` | 14 (undecided) |
-| `signatures` | `builtin_signatures_20` | `lp` | 20 (stanli closer) |
-| `signatures` | `builtin_signatures_24` | `lp` | 38 (stanli closer) |
+| corpus | model | value | limit | platforms |
+| --- | --- | --- | --- | --- |
+| `container_flow` | `container_flow_rt_fn_amm` | `lp` | 17 (stanli closer) | Darwin arm64 |
+| `container_flow --fixture-passes` | `container_flow_rt_fn_amm` | `lp` | 17 (stanli closer) | Darwin arm64 |
+| `fixtures` | `nested_callback_contexts` | `grad[2]` | 16 (undecided) | Darwin arm64, Darwin x86_64, Linux aarch64, Linux x86_64, Windows AMD64, Windows ARM64 |
+| `fixtures` | `nested_callback_contexts_fallback` | `grad[2]` | 16 (undecided) | Darwin arm64, Darwin x86_64, Linux aarch64, Linux x86_64, Windows AMD64, Windows ARM64 |
+| `oncobayes2` | `oncobayes2_blrm_exnex_combo3` | `wa beta_EX_prob.2.2` | 14 (undecided) | Darwin arm64 |
+| `oncobayes2 --fixture-passes` | `oncobayes2_blrm_exnex_combo3` | `wa beta_EX_prob.2.2` | 14 (undecided) | Darwin arm64 |
+| `signatures` | `builtin_signatures_20` | `lp` | 20 (stanli closer) | Darwin arm64 |
+| `signatures` | `builtin_signatures_24` | `lp` | 38 (stanli closer) | Darwin arm64 |
 <!--/gen-->
 
 We compare a signature model's log density with the exact sum of its recorded
@@ -1040,12 +1038,13 @@ the tests.
 
 ## Known limits
 
-### CI enforces the 10 ULP rule on one platform, after merge
+### CI enforces the 10 ULP rule for most models on one platform, after merge
 
-The ledger has measurements for macOS arm64 only. A pull request can move a
-value by more than 10 ULP and still merge, if the value stays within 1e-9 and
-is not in a brms model or the `fixtures` corpus. The macOS run after the merge
-then fails.
+Most CmdStan references come from macOS arm64, and the run checks a model in
+ULP only on the platform that recorded its reference. A pull request can move
+a value by more than 10 ULP and still merge, if the value stays within 1e-9
+and is not in a brms model or the `fixtures` corpus. The macOS run after the
+merge then fails.
 
 The values with true values are the exception: Linux x86-64 checks them in
 pull requests. We measured their bounds on macOS arm64 only, so a bound near
@@ -1056,8 +1055,8 @@ so the check against the true value allows more than the CmdStan bound did.
 In the largest case, `epinow2_estimate_infections` grad[17], both engines
 are about 8,400 ULP from the true value.
 
-To close this gap, someone needs to record a ledger section on Linux x86-64.
-After that, the separate brms limit is no longer needed.
+To close this gap, someone needs to record CmdStan references for the other
+models on Linux x86-64.
 
 ### stanli is less accurate than CmdStan for some values
 

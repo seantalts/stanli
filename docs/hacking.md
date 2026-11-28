@@ -979,7 +979,8 @@ one graph dump per stage for diffing.
 ### Updating the ULP ledger
 
 [`tests/ulp_ledger.json`](../tests/ulp_ledger.json) lists every value that is
-more than 10 ULP from CmdStan ([TESTING.md](../TESTING.md#the-rule)). Its keys
+more than 10 ULP from CmdStan ([TESTING.md](../TESTING.md#the-rule)). It is
+the only place that allows a value to be farther from CmdStan. Its keys
 are the platform, then the corpus, then the model. The corpus is `main` or the
 name of a local corpus, with ` --fixture-passes` added for a replay that
 compiles with the O1 passes of the MIR fixtures.
@@ -1030,11 +1031,15 @@ true-value gate lists every failing value of all three points, one per line,
 with stanli's value, the reference, the measured distance and the bound, so
 one run gives every number that the entries need. If more than 50 values
 fail, it lists the 50 worst and gives the largest distance of each entry.
-On a platform or corpus with no section yet,
-the gate is off, and the run creates the section with an entry for every
-value over 10. Such a generated entry's reason says only where it was
-measured; a person replaces it with the cause. A replay that measures half
-the bound or less prints a `ULP LEDGER` note asking for a rerun to tighten it.
+A replay that measures half the bound or less prints a `ULP LEDGER` note
+asking for a rerun to tighten it.
+
+The gate holds a model on the platform that recorded its CmdStan reference,
+and holds the `fixtures` corpus on every platform. A platform or corpus with
+no section has no exceptions, and the runs above write entries only for the
+models that the gate holds there. On Linux x86-64 one entry must hold for
+the Clang and the GCC references, so a run there never lowers or deletes an
+entry: run both builds and keep the larger bound.
 
 The run does not hold a value with a true value to CmdStan, so it never
 lowers, deletes or adds a platform entry for that value. It lowers the bound
@@ -1047,7 +1052,7 @@ results, run
 
 on macOS arm64 ([tools/hp](../tools/hp/README.md#the-ulp-ledger)).
 
-Inside a section, a value over 10 that no entry covers fails the gate, so a
+A value over 10 that no entry covers fails the gate, so a
 model that is new to the corpus, or a value that moved for a known reason,
 gets its entries from a separate run:
 
@@ -1068,9 +1073,10 @@ lists the values that need one.
 plain string means `closer` is `unknown`. Score an entry against the 80-digit
 value with [`tools/hp/ledger_accuracy.py`](../tools/hp/README.md).
 
-Linux and Windows have no section yet, so the 10 ULP rule against CmdStan is
-not enforced there. The check against true values runs there. Record a
-section by running the commands above on that platform.
+On Linux x86-64 the 10 ULP rule against CmdStan holds for the brms models,
+which have CmdStan references recorded there, and for the `fixtures` corpus.
+Other platforms check only the `fixtures` corpus in ULP.
+The check against true values runs on every platform.
 
 ### Tests that need developer switches
 

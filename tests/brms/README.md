@@ -18,10 +18,12 @@ log density and full gradient in `docs/internal/artifacts/corpus-refs.json.gz`, 
 [`tools/verify_refs.py`](../../tools/verify_refs.py) in CI on every push.
 The shared [inventory](../../tools/corpus_inventory.py) resolves model names,
 source/data paths and provenance for numerical replay and benchmarks.
-The shared replay enforces **10 ULP** against same-platform CmdStan recordings
-on Darwin arm64 and Linux x86_64 for every finite log density, gradient, and
-recorded per-draw output at all three reference points. Other platforms keep
-the documented scaled-error checks. Rejections and non-finite classifications
+Darwin arm64 and Linux x86_64 each have a CmdStan recording of these models,
+and on those two platforms the shared replay holds every log density,
+gradient entry and recorded per-draw output at all three reference points to
+**10 ULP** of it, or to the bound of its entry in the
+[ULP ledger](../../TESTING.md#the-rule). Other platforms keep the documented
+scaled-error checks. Rejections and non-finite classifications
 must agree everywhere. This is a recorded regression contract, not a bound for
 every possible data set or parameter value.
 
@@ -78,6 +80,37 @@ a nonlinear formula with `loop = FALSE` whose parameters multiply a
 covariate makes it write `nlp_b * C_1` with both sides vectors, which
 stanc3 rejects on types; and `te()` is not implemented in brms. Nothing
 stanli does is involved in any of the three.
+
+## Gradient entries of centred predictors
+
+brms centres each predictor column on its mean in transformed data. The
+gradient entry of a centred predictor's coefficient is a sum over rows of the
+centred column times a residual, and that sum cancels. stanli adds a mean of
+more than 32 values with compensation and CmdStan does not, so stanli's
+centred data is closer to the exact centring than CmdStan's. The cancelling
+sum turns that small difference into several to hundreds of ULP of the
+entry's own size, and each platform's own rounding of the sum does the same.
+In 14 models the vectorized random-effect loops also add the adjoint sums in
+a different order, with the same effect. The ULP gate counts a gradient
+entry in ULP of the largest gradient entry
+([TESTING.md](../../TESTING.md#the-ulp-gate)). Counted that way, every such
+entry is within 10 ULP of CmdStan.
+
+Against the largest entry, stanli is at most 7 ULP from CmdStan on macOS
+arm64. Where the 80-digit gradient decides (64 fixtures that centre), stanli
+is closer to it than CmdStan in 21, farther in 6 (by at most 3.5 ULP, in
+`s2_fcor`) and the same in 37. In four censored or truncated fixtures
+(`s2_cens_interval`, `s2_weights_trunc`, `sw_cens`, `sw_trunc`) both engines
+are 1e9 ULP or more from it, because Stan Math's `normal_lcdf` and
+`normal_lccdf` form their partials from Abramowitz and Stegun's
+approximation 7.1.26. `tools/hp` has no Wiener density, so for `s2_wiener`
+only the centred data was checked: stanli's column mean is 0.10 ULP from the
+exact mean and CmdStan's is 1.90 ULP from it.
+
+On Linux x86-64, `sw_mv_rescor` grad[4] at point 1 and `sw_student` grad[1]
+at point 0 were 14 and 16 ULP of their own size from CmdStan. stanli was 4.9
+and 9.1 ULP and CmdStan 9.1 and 6.9 ULP from the 80-digit value, and both
+were within 0.6 ULP of it against the largest entry.
 
 ## The data
 

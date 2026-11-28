@@ -11,8 +11,9 @@ the project run in CI on every push, on every platform.
 The primary references were generated on macOS arm64 with Apple's libm.
 Other platforms' libm implementations round transcendentals differently,
 so the cross-platform gate is deliberately looser than the 1e-10 the
-generating rig holds itself to: 1e-9 relative. Same-platform recordings
-also enforce the ULP limits below. Every bug class that has actually reached the
+generating rig holds itself to: 1e-9 relative. On the platform that
+recorded a reference, the ULP gate (TESTING.md, "The rule") also holds every
+value to it. Every bug class that has actually reached the
 corpus (silent in-place corruption at 1.7e+05 relative, quadratic
 recompute, dropped tape links) sits many orders of magnitude above it,
 and honest cross-libm drift sits well below.
@@ -165,7 +166,7 @@ NONFINITE_GRAD_OK = {}
 # machine precision. Moving the GP covariates by one ulp on arm64 moves the
 # latent-GP gradients at point 2 by 1.9e-7 and 4.7e-8 relative. stanli
 # matches the arm64 recording to 4.4e-16 on arm64, and the Linux x86-64
-# recording within the 10-ULP brms gate there.
+# recording within the ULP gate there.
 ILL_CONDITIONED = {
     "i320_gp_expquad": "cholesky_decompose of a jittered exp-quad "
                        "covariance whose smallest pivot is 3.7e-12",
@@ -257,112 +258,10 @@ def floored_outputs(model, pt, default):
     return None
 
 
-# These cancellation regressions used to pass the scaled-error gate despite
-# hundreds or thousands of ULP of error. Reuse the same three-point corpus
-# replay to enforce the tighter contract against a same-platform CmdStan
-# recording, without another model/CI sweep. Cross-platform libm differences
-# are still held to the scaled-error gate above.
-ULP_LIMITS = {source.stem: 10 for source in (REPO / "tests" / "brms").glob("*.stan")}
-# Raised limits, each measured against the 80-digit evaluator in tools/hp.
-# The truncated Poisson's grad[4] sums its terms pairwise: at point 0 stanli
-# is 0.0 and CmdStan 16.0 scaled ULP from the true value.
-ULP_LIMITS.update(dict.fromkeys(("i320_pois_trunc_both", "i320_pois_trunc_ub"),
-                                16))
-# b_x_Intercept = Intercept - dot_product(means_X, b) takes the column mean of
-# 40 values, which stanli adds with compensation: at point 0 stanli is 3.9
-# and CmdStan 67.9 ULP from the 80-digit value, and stanli is 64 ULP from
-# CmdStan.
-ULP_LIMITS.update(dict.fromkeys(("s2_mi_lognormal", "s2_mi_trunc_lb"), 64))
-# Gradient ULP is measured against the largest gradient entry for these
-# fixtures; lp and write_array outputs keep per-element ULP.
-_REGROUPED_ADJOINT = ("adjoint sums regrouped by vectorized random-effect "
-                      "loops; checked against a 60-digit reference")
-# brms centres each predictor column on its mean in transformed data. The
-# gradient entry of a centred predictor's coefficient is a sum over rows of
-# the centred column times a residual, which cancels. Stanli's compensated
-# mean gives centred data closer to the exact centring than CmdStan's (whose
-# mean and centred column are those of stanli without compensation, checked
-# with CmdStan on sw_negbinomial), and the entries then move by several to
-# hundreds of their own ULP either way, as each platform's own rounding of
-# the cancelling sum also does.
-#
-# The rule: a brms fixture whose transformed data centres a predictor on a
-# mean of more than 32 rows (which stanli adds with compensation) measures its
-# gradient against the largest entry when, at point 0 or 1, the entry of a
-# centred coefficient cancels so far that one rounding per term is at least 5
-# ULP of the entry, half the per-element limit. The 50-digit interpreter
-# measures it from d lp / d Xc[i, j] = b[j] * s[i] (point 2 has b = 0 and is
-# not measured): of the 105 fixtures that centre, 79 have this property, with
-# terms that add up to 6.7 to 17,951 times the entry and one rounding per
-# term 5.2 to 12,904 ULP of it. Ten of them were already measured this way
-# for their regrouped adjoints, and s2_wiener (below) cannot be measured.
-# The others that centre stay per element: 21 cancel less, s2_invgaussian
-# has no 50-digit measure, and three centre fewer than 33 rows, where the
-# mean is unchanged.
-#
-# sw_mv_rescor and sw_student show why the rule cannot be "failed on macOS":
-# both stayed within 10 ULP there, and on Linux x86-64 grad[4] at point 1 and
-# grad[1] at point 0 (terms 10.6 and 21.8 times the entry, 8.9 and 15.1 ULP
-# per rounding) were 14 and 16 ULP from CmdStan, while stanli was 4.9 and 9.1
-# and CmdStan 9.1 and 6.9 ULP from the 80-digit value, and both were within
-# 0.6 ULP of it against the largest entry.
-#
-# Against the largest entry, stanli is at most 7 ULP from CmdStan on macOS.
-# Where the 80-digit gradient decides (64 of these fixtures), stanli is
-# closer to it than CmdStan in 21, farther in 6 (by at most 3.5 ULP, in
-# s2_fcor) and the same in 37. In four censored or truncated fixtures
-# (s2_cens_interval, s2_weights_trunc, sw_cens, sw_trunc) both engines are
-# 1e9 ULP or more from it: Stan Math's normal_lcdf and normal_lccdf form their
-# partials from Abramowitz and Stegun's approximation 7.1.26. i319_pois_re2
-# has only directional 80-digit derivatives.
-_CENTRED_GRADIENT = ("gradient entries of mean-centred predictors cancel; "
-                     "checked against an 80-digit reference")
-GRADIENT_AGAINST_LARGEST = {
-    name: _REGROUPED_ADJOINT for name in (
-        "i320_pois_trunc_both", "i320_pois_trunc_ub", "s2_car",
-        "s2_car_esicar", "s2_gr_by", "s2_me2_nomecor", "s2_mm",
-        "s2_mm_weights", "s2_mmc", "s2_multinomial", "sw_gamma",
-        "sw_re_bern", "sw_skewnormal", "sw_weibull")
-}
-GRADIENT_AGAINST_LARGEST.update({
-    name: _CENTRED_GRADIENT for name in (
-        "i319_gauss_re", "i319_negbin_fixed", "i319_negbin_re",
-        "i319_pois_fixed", "i319_pois_re", "i319_pois_re2", "i320_sratio_cs",
-        "i320_sratio_plain", "s2_ar_cov", "s2_car_icar", "s2_categorical_re",
-        "s2_cens_interval", "s2_cosy", "s2_cox", "s2_cumulative_cauchit",
-        "s2_custom_vreal", "s2_discrete_weibull", "s2_dist_sigma_re",
-        "s2_fcor", "s2_gev", "s2_hurdle_cumulative", "s2_index_mi",
-        "s2_mixture_theta", "s2_mv_shared_re", "s2_rate", "s2_sar",
-        "s2_sar_error", "s2_unstr", "s2_weights_trunc", "s2_zi_beta",
-        "s2_zoi_beta", "sw_acat", "sw_acat_cs", "sw_ar", "sw_arma",
-        "sw_bernoulli", "sw_binomial", "sw_categorical", "sw_cratio",
-        "sw_cratio_cs", "sw_cumulative", "sw_cumulative_cs", "sw_dist_sigma",
-        "sw_exgaussian", "sw_gaussian", "sw_hurdle_gamma",
-        "sw_hurdle_lognormal", "sw_hurdle_pois", "sw_lognormal", "sw_ma",
-        "sw_mi", "sw_mixture", "sw_mv_norescor", "sw_mv_rescor",
-        "sw_negbinomial", "sw_poisson", "sw_re_gauss", "sw_re_negbin",
-        "sw_re_pois", "sw_re_slope", "sw_sratio", "sw_student", "sw_trunc",
-        "sw_vonmises", "sw_weights", "sw_zi_binomial", "sw_zi_negbin",
-        "sw_zi_poisson")
-})
-# The same centring, in two models that the 80-digit reference cannot judge.
-# s2_wiener: tools/hp has no wiener density, so only the part that changed is
-# measured: stanli's column mean is 0.10 ULP from the exact mean and CmdStan's
-# 1.90, and stanli's centred column is at most 0.55 ULP from the exact
-# centring, CmdStan's 1.90. The gradient is not checked against a true
-# value; against its largest entry stanli is 1 ULP from CmdStan.
-# sw_cens: Stan Math's normal_lcdf and normal_lccdf form their partials from
-# Abramowitz and Stegun's approximation 7.1.26, so both engines' gradients
-# are 2e-7 to 6e-7 relative from the true derivative of their own lp, which
-# itself agrees with the 80-digit value to 2e-16. Against its largest entry
-# stanli is 1 ULP from CmdStan.
-GRADIENT_AGAINST_LARGEST["s2_wiener"] = (
-    "gradient entries of mean-centred predictors cancel; no 80-digit "
-    "reference for wiener, the centred data is checked instead")
-GRADIENT_AGAINST_LARGEST["sw_cens"] = (
-    "gradient entries of mean-centred predictors cancel; Stan Math's "
-    "censored-normal partials are approximations to 2e-7, so the 80-digit "
-    "reference cannot decide")
+# The brms fixtures. Each platform in PLATFORM_REFS has its own CmdStan
+# recording of every one of them, so the ULP gate holds them there too.
+BRMS_FIXTURES = frozenset(source.stem
+                          for source in (REPO / "tests" / "brms").glob("*.stan"))
 PLATFORM_REFS = {
     "Linux x86_64": REPO / "docs" / "internal" / "artifacts" / "corpus-refs-linux-x86_64.json.gz",
 }
@@ -409,10 +308,10 @@ def replay_refs(target_platform, compiler=None):
     """Select independently recorded answers for the runtime's platform.
 
     The primary recording remains the cross-platform fallback. A platform
-    supplement covers every ULP-gated fixture; compiler supplements replace
+    supplement covers every brms fixture; compiler supplements replace
     the few answers where independent CmdStan builds differ. All use the
-    same dependency pins and unchanged ULP limits. Sparse platform supplements
-    preserve the original gates and output coverage for their declared models.
+    same dependency pins. Sparse platform supplements preserve the original
+    gates and output coverage for their declared models.
     Select before evaluation,
     never by proximity to the candidate. Keep this out of load_refs, which
     also serves the recorder.
@@ -432,13 +331,13 @@ def replay_refs(target_platform, compiler=None):
         sources.append((path, False, models))
     for path, complete, sparse_models in sources:
         extra, rig = load_refs(path)
-        if complete and set(extra) != set(ULP_LIMITS):
-            raise SystemExit("platform references must cover every ULP-gated fixture")
+        if complete and set(extra) != BRMS_FIXTURES:
+            raise SystemExit("platform references must cover every brms fixture")
         if sparse_models is not None:
             if set(extra) != sparse_models or not set(extra) <= set(refs):
                 raise SystemExit("sparse platform references must cover their declared fixtures")
-        elif not extra or not set(extra) <= set(ULP_LIMITS):
-            raise SystemExit("compiler references must contain ULP-gated fixtures")
+        elif not extra or not set(extra) <= BRMS_FIXTURES:
+            raise SystemExit("compiler references must contain brms fixtures")
         for name, ref in extra.items():
             provenance = ref.get("recorded", rig)
             if provenance.get("platform") != target_platform:
@@ -487,10 +386,31 @@ def runtime_compiler(check_bin):
     return compiler
 
 
-def ulp_limit_for(model, ref, target_platform):
-    if ref.get("recorded", {}).get("platform") == target_platform:
-        return ULP_LIMITS.get(model)
-    return None
+def recording_platform(ref):
+    """The platform that recorded ref, as native_platform() names it.
+    Imported references keep their rig's platform.platform() name, such as
+    macOS-26.6.2-arm64-arm-64bit."""
+    name = ref.get("recorded", {}).get("platform") or ""
+    match = re.fullmatch(r"macOS-[\d.]+-(arm64|x86_64)-.*", name)
+    return f"Darwin {match[1]}" if match else name
+
+
+def ulp_gated(model, ref, target_platform, everywhere=False):
+    """Whether the ULP gate holds this model to its CmdStan reference.
+
+    It does on the platform that recorded the reference, and on every
+    platform for a corpus that says so (Corpus.ulp_everywhere). A sparse
+    platform reference (SPARSE_PLATFORM_REFS) leaves the gates as they were
+    and does not turn the ULP gate on.
+    """
+    sparse = SPARSE_PLATFORM_REFS.get(target_platform, ((), (), ()))[2]
+    return everywhere or (model not in sparse
+                          and recording_platform(ref) == target_platform)
+
+
+def gated_models(refs, target_platform, everywhere=False):
+    return {model for model, ref in refs.items()
+            if ulp_gated(model, ref, target_platform, everywhere)}
 
 
 def default_check_bin():
@@ -559,21 +479,11 @@ def pair_dev(a, b, floor=1.0):
     return (abs(a - b) / scale, ulp_distance(a, b))
 
 
-def gradient_ulp(rv, gv):
-    """Largest |a-b| over the gradient, in ULPs of its largest entry."""
-    if not all(math.isfinite(x) for x in rv + gv):
-        return worst_pair(rv, gv)[1]
-    scale = max([abs(x) for x in rv + gv] or [0.0])
-    diff = max([abs(a - b) for a, b in zip(rv, gv)] or [0.0])
-    return math.ceil(diff / math.ulp(scale)) if diff else 0
-
-
 # The ULP gate (TESTING.md, "The rule"). Every value is held to
 # DEFAULT_ULP_BOUND, counted by scaled_ulp, unless the ledger lists a
-# larger bound measured for that model, output and platform. It is an
-# extra condition: the scaled-error gate and the per-element ULP_LIMITS
-# still apply. A value with a stored true value is held to that instead
-# (truth_gate, below).
+# larger bound measured for that model, output and platform. It applies
+# where ulp_gated says, as well as the scaled-error gate. A value with a
+# stored true value is held to that instead (truth_gate, below).
 ULP_LEDGER_PATH = REPO / "tests" / "ulp_ledger.json"
 ULP_LEDGER_SCHEMA = 3
 # Each entry's "closer" says which engine is closer to the high-precision
@@ -897,9 +807,23 @@ def load_ulp_ledger(path=ULP_LEDGER_PATH):
 
 
 def ulp_section(ledger, target_platform, corpus):
-    """{model: entries} for this platform and corpus, or None when the
-    ledger has never been measured there and the ULP gate is off."""
-    return ledger["platforms"].get(target_platform, {}).get(corpus)
+    """{model: entries} for this platform and corpus. A platform or corpus
+    with no section has no exceptions."""
+    return ledger["platforms"].get(target_platform, {}).get(corpus, {})
+
+
+def keep_larger_bounds(target_platform, old, new):
+    """A model's entries `new` after a run, with every entry of `old` that is
+    larger or that `new` lacks, on a platform with compiler-specific
+    references (COMPILER_REFS). An entry there must hold for every compiler,
+    and one run sees only one of them."""
+    if all(platform != target_platform for platform, _ in COMPILER_REFS):
+        return new
+    merged = {label: dict(entry) for label, entry in old.items()}
+    for label, entry in new.items():
+        if label not in merged or entry["bound"] > merged[label]["bound"]:
+            merged[label] = entry
+    return merged
 
 
 def ledger_notes(model, entries, measured, truth=None, truth_measured=None):
@@ -928,45 +852,40 @@ def ledger_notes(model, entries, measured, truth=None, truth_measured=None):
     return notes
 
 
-def updated_entries(old, measured, reason, truth=frozenset()):
+def updated_entries(old, measured, truth=frozenset()):
     """The ledger entries for one model after a replay that passed.
 
-    Existing entries keep their reason and closer and can only go down: to
-    the new measurement, or away once it is within the default. A value over
-    the default that no entry covers gets a new entry with `reason` and
-    closer "unknown". A value over its bound is an error: the gate fails it
-    before this runs.
+    Entries keep their reason and closer and can only go down: to the new
+    measurement, or away once it is within the default. A value over its
+    bound, or over the default with no entry, is an error: the gate fails
+    it before this runs.
 
     truth is truth_labels() of the model. The gate does not hold those
-    values to CmdStan, so their entries stay as they are, and they get no
-    new entries.
+    values to CmdStan, so their entries stay as they are.
     """
     new = {label: dict(entry) for label, entry in old.items() if label in truth}
     measured = {label: got for label, got in measured.items()
                 if label not in truth}
+    for label, got in measured.items():
+        if got > ulp_bound(old, label)[0]:
+            raise ValueError(f"{label} measured {got} over its bound")
     for label, entry in old.items():
         if label in truth:
             continue
         got = entry_measured(label, old, measured)
-        if got > entry["bound"]:
-            raise ValueError(f"{label} measured {got} over bound {entry['bound']}")
         if got > DEFAULT_ULP_BOUND:
             new[label] = {"bound": int(got), "reason": entry["reason"],
                           "closer": entry["closer"]}
-    for label, (bound, count) in uncovered_bounds(old, measured).items():
-        new[label] = {"bound": bound, "reason": reason + count,
-                      "closer": "unknown"}
     return new
 
 
-def uncovered_bounds(old, measured):
-    """{label: (bound, count note)} for the values over the default that no
-    entry in `old` covers: one per value, or one per output kind when a
-    kind has more than LEDGER_VALUE_ENTRIES_MAX of them."""
+def uncovered_bounds(measured):
+    """{label: (bound, count note)} for the values over the default: one per
+    value, or one per output kind when a kind has more than
+    LEDGER_VALUE_ENTRIES_MAX of them."""
     over = collections.defaultdict(dict)
     for label, got in measured.items():
-        if got > DEFAULT_ULP_BOUND and label not in old \
-                and output_kind(label) not in old:
+        if got > DEFAULT_ULP_BOUND:
             over[output_kind(label)][label] = got
     bounds = {}
     for kind, values in over.items():
@@ -1004,8 +923,8 @@ def first_entries(measured, reasons, target_platform, old=None,
     given = {label: why if isinstance(why, dict)
              else {"reason": why, "closer": "unknown"}
              for label, why in reasons.items()}
-    bounds = uncovered_bounds({}, {label: got for label, got in measured.items()
-                                   if label not in truth})
+    bounds = uncovered_bounds({label: got for label, got in measured.items()
+                               if label not in truth})
     kept = {label: {"bound": bound, "reason": old[label]["reason"],
                     "closer": old[label]["closer"]}
             for label, (bound, _) in bounds.items()
@@ -1025,13 +944,13 @@ def first_entries(measured, reasons, target_platform, old=None,
     return {**kept, **entries}, problems
 
 
-def first_entry_models(reasons, section, models):
-    """Why the models named for first entries cannot have them, if any."""
-    if section is None:
-        return ["the ledger has no section here; record it with "
-                "--update-ulp-ledger"]
-    return [f"{model} is not in this replay"
-            for model in sorted(set(reasons) - set(models))]
+def first_entry_models(reasons, models, gated):
+    """Why the models named for first entries cannot have them, if any.
+    gated is the set of models that the ULP gate holds on this platform."""
+    return [f"{model} is not in this replay" if model not in models
+            else f"{model} is not under the ULP gate here: its reference was "
+                 f"recorded on another platform"
+            for model in sorted(reasons) if model not in gated]
 
 
 def first_entry_reason(why):
@@ -1064,7 +983,8 @@ def add_first_entries(ledger, target_platform, corpus, measured, reasons,
 
     Returns the problems that stopped the write, if any.
     """
-    section = ledger["platforms"][target_platform][corpus]
+    section = ledger["platforms"].setdefault(target_platform, {}).setdefault(
+        corpus, {})
     truth = truth_section(ledger, corpus)
     problems, added = [], {}
     for model, labels in sorted(reasons.items()):
@@ -1072,6 +992,8 @@ def add_first_entries(ledger, target_platform, corpus, measured, reasons,
                                      target_platform, section.get(model),
                                      truth_labels(truth.get(model)))
         problems += [f"{model}: {problem}" for problem in bad]
+        entries = keep_larger_bounds(target_platform, section.get(model, {}),
+                                     entries)
         added[model] = dict(sorted(entries.items()))
     if problems:
         return problems
@@ -1085,8 +1007,9 @@ def add_first_entries(ledger, target_platform, corpus, measured, reasons,
 
 
 def write_ulp_ledger(ledger, target_platform, corpus, measured, ran,
-                     provenance, path=ULP_LEDGER_PATH, truth_measured=None):
-    """Ratchet this platform's section for the models that ran.
+                     path=ULP_LEDGER_PATH, truth_measured=None):
+    """Ratchet this platform's section for the models that ran, which are
+    the models that the ULP gate holds here.
 
     measured is {model: {label: worst scaled ULP over the points}}.
     truth_measured is {model: {entry label: worst distance from the true
@@ -1102,13 +1025,10 @@ def write_ulp_ledger(ledger, target_platform, corpus, measured, ran,
             if got is not None and entry["platform"] == target_platform:
                 entry["bound"] = min(entry["bound"], math.ceil(got))
         old = section.get(model, {})
-        recorded_on = provenance.get(model)
-        reason = (f"measured on {target_platform}"
-                  + (f" against a reference recorded on {recorded_on}"
-                     if recorded_on and recorded_on != target_platform else "")
-                  + "; cause not yet explained")
-        entries = updated_entries(old, measured.get(model, {}), reason,
-                                  truth_labels(truth.get(model)))
+        entries = keep_larger_bounds(
+            target_platform, old,
+            updated_entries(old, measured.get(model, {}),
+                            truth_labels(truth.get(model))))
         if entries:
             section[model] = dict(sorted(entries.items()))
         else:
@@ -1426,9 +1346,9 @@ def density_interpreted(status):
 
 
 def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
-                strict=False, fast_math=False, opts=None, off_platform=False,
-                ulp_entries=None, measured=None, floored=None, notes=None,
-                wa_gap=False, truth=None, truth_measured=None, failed=None):
+                strict=False, fast_math=False, opts=None, ulp_entries=None,
+                measured=None, floored=None, notes=None, wa_gap=False,
+                truth=None, truth_measured=None, failed=None):
     """Replay one recorded point. (status, worst, worst_ulp, n, detail).
 
     The values that fail the ULP or the true-value gate do not stop the
@@ -1519,7 +1439,6 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     if strict and not all(math.isfinite(x) for x in rv + gv):
         return ("NONFINITE", 0.0, 0, 0, f"point {point}: lp/gradient is nonfinite")
     floor = opts.scale_floor if opts else 1.0
-    own = opts.value_limits if opts else {}
     ulps = density_ulps(rv, gv)
     record_ulps(measured, ulps)
     held = truth_labels(truth, point)
@@ -1557,28 +1476,12 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         worst, worst_ulp = fast_dev(rv, scored)[0], fast_dev(rv, gv)[1]
     else:
         worst, worst_ulp = worst_pair(rv, scored, floor)[0], worst_pair(rv, gv, floor)[1]
-        if own:
-            worst_ulp = worst_pair(*([v for i, v in enumerate(side)
-                                      if i not in own] for side in (rv, gv)),
-                                   floor)[1]
-        if model in GRADIENT_AGAINST_LARGEST or (
-                off_platform and model in GRADIENT_AGAINST_LARGEST_OFF_PLATFORM):
-            worst_ulp = max(worst_pair(rv[:1], gv[:1])[1],
-                            gradient_ulp(rv[1:], gv[1:]))
-    where = (worst_values(rv, scored, floor, own,
+    where = (worst_values(rv, scored, floor,
                           lambda i: density_label(i, opts))[0],
-             worst_values(rv, gv, floor, own,
+             worst_values(rv, gv, floor,
                           lambda i: density_label(i, opts))[1])
-    for i, (limit, reason, expected) in own.items():
+    for i, expected in (opts.independent if opts else {}).items():
         label = density_label(i, opts)
-        ulp = pair_dev(rv[i], gv[i], floor)[1]
-        if ulp > limit:
-            failed.append(GateFailure(
-                "ULP_GATE", ulp, label,
-                f"point {point}: {label} {ulp} ULP, allowed {limit} "
-                f"({reason})"))
-            continue
-        # The wider limit holds only while an independent value agrees.
         wa = parse_wa(proc.stdout)
         want = expected([float(x) for x in wa[1]]) if wa else None
         apart = math.inf if want is None else pair_dev(want, gv[i])[1]
@@ -1586,7 +1489,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
             failed.append(GateFailure(
                 "ULP_GATE", apart, label,
                 f"point {point}: {label} {gv[i]!r} is not within 2 ULP "
-                f"of {want!r}"))
+                f"of {want!r}, the value computed from the outputs"))
     n = len(rv)
     if want_wa:
         # The write_array reference: column names must match exactly, and
@@ -1628,13 +1531,6 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         n += len(wref)
         columns = names.split(",")
         wulps = write_array_ulps(columns, wref, wgot)
-        against = (WRITE_ARRAY_AGAINST_LARGEST_OFF_PLATFORM.get(model)
-                   if off_platform else None)
-        if against:
-            wulp = max([wulps.get(f"wa {c}", 0)
-                        if re.split(r"[.:]", c, maxsplit=1)[0] in against[0]
-                        else pair_dev(a, b, floor)[1]
-                        for c, a, b in zip(columns, wref, wgot)], default=0)
         record_ulps(measured, wulps)
         if ulp_entries is not None:
             labels = {f"wa {c}": (a, b) for c, a, b in zip(columns, wref, wgot)}
@@ -1647,7 +1543,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                         f"point {point}: write_array {wworst:.2e}, "
                         f"allowed {WA_MAX_REL:.1e}")
         else:
-            wwhere = worst_values(wref, wgot, floor, {},
+            wwhere = worst_values(wref, wgot, floor,
                                   lambda i: column_label(columns[i], opts))
             where = tuple(b if dev > a_dev else a for a, b, a_dev, dev in
                           zip(where, wwhere, (worst, worst_ulp), (wworst, wulp)))
@@ -1667,12 +1563,11 @@ def column_label(name, opts):
     return name + (f" {case}" if case else "")
 
 
-def worst_values(rv, gv, floor, skip, label):
+def worst_values(rv, gv, floor, label):
     """The values with the worst scaled error and worst ULP, each named
     and shown on both sides, so a failure on a platform nobody can run
     locally carries the numbers needed to diagnose it."""
-    devs = [(pair_dev(a, b, floor), i) for i, (a, b) in enumerate(zip(rv, gv))
-            if i not in skip]
+    devs = [(pair_dev(a, b, floor), i) for i, (a, b) in enumerate(zip(rv, gv))]
     if not devs:
         return ("", "")
     rel = max(devs, key=lambda d: d[0][0])[1]
@@ -1682,16 +1577,15 @@ def worst_values(rv, gv, floor, skip, label):
 
 
 def check_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
-                no_wa=False, target_platform=None,
-                fast_math=False, opts=None, ulp_entries=None, measured=None,
-                truth=None, truth_measured=None):
+                no_wa=False, fast_math=False, opts=None, ulp_entries=None,
+                measured=None, truth=None, truth_measured=None):
     """Replay one model, under whatever KNOWN_GAPS says about it.
 
     A WRITE_ARRAY gap replays lp and the gradient first, without the
     write_array, and any failure there is the model's result.
     """
     args = (model, ref, pdb, check_bin, tmp, timeout, max_rel)
-    rest = (target_platform, fast_math, opts, ulp_entries, measured)
+    rest = (fast_math, opts, ulp_entries, measured)
     held = {"truth": truth, "truth_measured": truth_measured}
     gap = KNOWN_GAPS.get(model)
     density = None
@@ -1716,9 +1610,8 @@ def check_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
 
 
 def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
-                 no_wa=False, target_platform=None,
-                 fast_math=False, opts=None, ulp_entries=None, measured=None,
-                 wa_gap=False, truth=None, truth_measured=None):
+                 no_wa=False, fast_math=False, opts=None, ulp_entries=None,
+                 measured=None, wa_gap=False, truth=None, truth_measured=None):
     """Replay every point of one model.
 
     ulp_entries, measured, wa_gap, truth and truth_measured are as in
@@ -1748,22 +1641,13 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
     for key, path in (("source_sha256", stan), ("data_sha256", dj)):
         if key in ref and ref[key] != source_digest(path):
             return (model, "INPUT_HASH_FAIL", 0.0, 0, 0, key, [])
-    if model in ULP_LIMITS and not ref.get("recorded", {}).get("platform"):
+    if model in BRMS_FIXTURES and not recording_platform(ref):
         return (model, "REFERENCE_INCOMPLETE", 0.0, 0, 0,
-                "ULP-gated fixtures require recording platform provenance", [])
+                "brms fixtures require recording platform provenance", [])
     if (ref.get("seed", 1234), ref.get("chain", 0)) != (1234, 0):
         return (model, "REFERENCE_INCOMPLETE", 0.0, 0, 0,
                 "recorded with another RNG seed or chain than stanli_check's",
                 [])
-    # Fast mode is not held to the same-platform ULP limits.
-    if opts and opts.ulp is not None:
-        ulp_limit = opts.ulp
-    else:
-        ulp_limit = None if fast_math else ulp_limit_for(
-            model, ref, target_platform or native_platform())
-    recorded_on = ref.get("recorded", {}).get("platform")
-    off_platform = recorded_on is not None and recorded_on != (
-        target_platform or native_platform())
     strict = ref.get("strict", False) or bool(opts and opts.strict)
     if strict:
         if set(ref.get("points", {})) != {str(p) for p in POINTS}:
@@ -1803,7 +1687,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
             done = {point: pool.submit(
                         check_point, model, stan, dj, check_bin, point,
                         ref["points"][str(point)], timeout, no_wa, strict,
-                        fast_math, opts, off_platform, ulp_entries,
+                        fast_math, opts, ulp_entries,
                         point_measured[point], floored[point], notes, wa_gap,
                         truth, point_truth[point], point_failed[point])
                     for point in POINTS if str(point) in ref["points"]
@@ -1840,7 +1724,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
         else:
             status, rel, ulp, n, detail = check_point(
                 model, stan, dj, check_bin, point, pt, timeout, no_wa, strict,
-                fast_math, off_platform=off_platform, ulp_entries=ulp_entries,
+                fast_math, ulp_entries=ulp_entries,
                 measured=measured, floored=floored[point], notes=notes,
                 wa_gap=wa_gap, truth=truth, truth_measured=truth_measured,
                 failed=point_failed[point])
@@ -1862,11 +1746,6 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                 return stop("GATE", f"point {point}: {rel:.2e} ({ulp} ulp) "
                                     f"over {n} values, allowed {gate:.1e}, "
                                     f"worst at {detail[0]}")
-            if ulp_limit is not None and ulp > ulp_limit:
-                failures.append(GateFailure(
-                    "ULP_GATE", ulp, "the model's ULP limit",
-                    f"point {point}: {ulp} ULP over {n} values, allowed "
-                    f"{ulp_limit}, worst at {detail[1]}"))
         if floored[point] is None:
             worst, worst_ulp = max(worst, rel), max(worst_ulp, ulp)
     if failures:
@@ -2021,49 +1900,15 @@ def nested_rate_gradient(outputs):
     return 3.96 * (2 if gate > 0 else 1) - rate
 
 
-# Values held to their own ULP limit: {model: {value index: (limit, cause,
-# independent value computed from the outputs, which must agree to 2 ULP)}}.
-VALUE_ULP_LIMITS = {
-    name: {2: (16, "the adjoint ODE sensitivity in the combined rate "
-                   "gradient differs by 14-16 ULP; both callback engines "
-                   "agree", nested_rate_gradient)}
-    for name in ("nested_callback_contexts",
-                 "nested_callback_contexts_fallback")}
-
-
-# Fixtures whose gradient is measured against its largest entry when replayed
-# on a platform other than the one the reference was recorded on. Their
-# covariance comes from Eigen's matrix product, whose arm64 kernel fuses each
-# multiply-add; x86-64 and MSVC builds round the product first. Gradient
-# entries that cancel to a hundredth of the largest one amplify that last
-# bit: stanli on Linux and Windows is up to 507 ULP per element from the
-# arm64 CmdStan reference, and 4 ULP of the largest entry. Against an
-# 80-digit reference the Linux values are farther from the true gradient at
-# five of the six largest gaps (propto_multi_gp grad[95]: 166 vs 70 ULP) and
-# closer at one (multi_gp_rectangular grad[19]: 222 vs 285). CmdStan built on
-# arm64 with Eigen's kernel changed to round each product gives the same value
-# as stanli on Linux at each of those entries and is within 2 ULP elsewhere,
-# and the largest gradient error relative to the largest entry is the same on
-# both platforms.
-GRADIENT_AGAINST_LARGEST_OFF_PLATFORM = dict.fromkeys(
-    ("multi_gp_rectangular", "propto_data_arguments", "propto_multi_gp"),
-    "cancelling covariance gradient; Eigen's product fuses on arm64 only")
-
-# write_array variables that are measured in ULP of the variable's largest
-# CmdStan value, as the ULP ledger measures them, when replayed on a platform
-# other than the one the reference was recorded on. lkj_corr_rng draws each
-# correlation as 2 * beta - 1, and Boost's gamma sampler under beta_rng calls
-# tan. At one draw of this fixture macOS's tan is 0.97 ULP from the true
-# value, while Linux and Windows return the correctly rounded value. The
-# subtraction of 1 turns the 2 ULP that the beta draw then moves into 16 ULP
-# of a correlation near 0.25. Stan Math with a correctly rounded tan, run on macOS,
-# gives the Linux value exactly. Its lk values are then at most 3 ULP from
-# the macOS reference, counted in ULP of 1, the largest entry, and no other
-# output moves.
-WRITE_ARRAY_AGAINST_LARGEST_OFF_PLATFORM = {
-    "gq_library_rng": (("lk",), "lkj_corr_rng correlations depend on the "
-                                "platform's tan"),
-}
+# Gradient entries that must be within 2 ULP of a value computed from the
+# model's own outputs: {model: {value index: function of the write_array
+# row}}. This is a check against a true value. The ledger holds the same
+# entries to CmdStan, which differs by 14 to 16 ULP in the adjoint ODE
+# sensitivity of the combined rate gradient, while both callback engines
+# agree.
+INDEPENDENT_VALUES = {name: {2: nested_rate_gradient}
+                      for name in ("nested_callback_contexts",
+                                   "nested_callback_contexts_fallback")}
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -2073,12 +1918,11 @@ class Replay:
     data: pathlib.Path
     args: tuple = ()
     interpreted: bool = False
-    ulp: object = None
     scale_floor: float = 1.0
     strict: bool = False
     grad_labels: tuple = ()
     column_labels: dict = dataclasses.field(default_factory=dict)
-    value_limits: dict = dataclasses.field(default_factory=dict)
+    independent: dict = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2088,7 +1932,9 @@ class Corpus:
     # labels[, manifest source hash]); None takes the models from the archive.
     models: object
     mir: bool = False
-    ulp: object = None
+    # The ULP gate holds the models to their references on every platform,
+    # and not only on the platform that recorded them.
+    ulp_everywhere: bool = False
     scale_floor: float = 1.0
     strict: bool = True
     case_labels: bool = False
@@ -2096,8 +1942,10 @@ class Corpus:
     # against, or None for the recorded one.
     reference: object = None
     # Recorded before references carried provenance; nothing ties them to
-    # a pin until they are re-recorded.
+    # a pin until they are re-recorded. recorded_on is the platform that
+    # recorded them.
     unpinned: bool = False
+    recorded_on: str = None
 
 
 def own_data(stan, suffix=".json"):
@@ -2200,13 +2048,13 @@ CORPORA = {
                          signature_models, case_labels=True,
                          reference=signature_exact_lp),
     "fixtures": Corpus(FIXTURES / "references.json.gz", None, mir=True,
-                       ulp=10),
+                       ulp_everywhere=True),
     # Lowering rewrites that only inlined O1 MIR reaches, so these also run
     # with --fixture-passes. isclose(rel 1e-9, abs 1e-12): the scaled
     # error with values below 1e-3 held to an absolute 1e-12.
     "cmdstan_replay": Corpus(FIXTURES / "cmdstan_replay" / "references.json.gz",
                              replay_models, scale_floor=1e-3, strict=False,
-                             unpinned=True),
+                             unpinned=True, recorded_on="Darwin arm64"),
     "oncobayes2": Corpus(REFS_PATH, collection_models("oncobayes2"),
                          strict=False),
 }
@@ -2214,6 +2062,8 @@ CORPORA = {
 
 def load_corpus_refs(corpus):
     models, recorded = load_refs(corpus.refs)
+    if corpus.recorded_on:
+        recorded = {"platform": corpus.recorded_on, **recorded}
     return ({model: {**ref, "recorded": ref.get("recorded", recorded)}
              for model, ref in models.items()}, recorded)
 
@@ -2271,17 +2121,23 @@ def replay_corpus(name, selected, check_bin, passes, jobs, timeout,
         if passes and corpus.mir:
             print(f"the {name} corpus replays its build-generated MIR")
             return 2
-        if section is not None and set(section) - set(models):
-            print("ULP ledger entries for models the corpus no longer has: "
-                  + " ".join(sorted(set(section) - set(models))))
+        gated = gated_models({m: refs[m] for m in models}, target_platform,
+                             corpus.ulp_everywhere)
+        if set(section) - gated:
+            print("ULP ledger entries for models that this replay does not "
+                  "gate: " + " ".join(sorted(set(section) - gated)))
+            return 2
+        if update_ledger and not gated:
+            print(f"nothing in the {name} corpus is under the ULP gate on "
+                  f"{target_platform}")
             return 2
         if first_reasons is not None:
-            problems = first_entry_models(first_reasons, section,
-                                          selected or sorted(models))
+            problems = first_entry_models(first_reasons,
+                                          selected or sorted(models), gated)
             if problems:
                 print("\n".join(problems))
                 return 2
-        print(ulp_gate_banner(section, target_platform, ledger_key))
+        print(ulp_gate_banner(len(gated), section, target_platform, ledger_key))
         failures, values = [], 0
 
         def one(model):
@@ -2313,14 +2169,14 @@ def replay_corpus(name, selected, check_bin, passes, jobs, timeout,
                 columns = {f"generated_quantities_result.{k}": case
                            for k, case in enumerate(labels, 1)}
             opts = Replay(source, data, args, model in INTERPRETED,
-                          corpus.ulp, corpus.scale_floor, corpus.strict,
-                          labels, columns, VALUE_ULP_LIMITS.get(model, {}))
+                          corpus.scale_floor, corpus.strict, labels, columns,
+                          INDEPENDENT_VALUES.get(model, {}))
             return check_model(model, ref, None, check_bin, work, timeout,
-                               1e-9, target_platform=target_platform,
-                               opts=opts,
-                               ulp_entries=(None if section is None
-                                            or model in (first_reasons or {})
-                                            else section.get(model, {})),
+                               1e-9, opts=opts,
+                               ulp_entries=(section.get(model, {})
+                                            if model in gated
+                                            and model not in (first_reasons or {})
+                                            else None),
                                measured=measured[model])
 
         leg = " with the fixture passes" if passes else ""
@@ -2346,8 +2202,7 @@ def replay_corpus(name, selected, check_bin, passes, jobs, timeout,
         return 1
     if update_ledger:
         write_ulp_ledger(ledger, target_platform, ledger_key, measured,
-                         selected or sorted(models),
-                         {m: refs[m]["recorded"].get("platform") for m in refs})
+                         [m for m in selected or sorted(models) if m in gated])
         print(f"updated {ULP_LEDGER_PATH.relative_to(REPO)} for "
               f"{target_platform}, {ledger_key}")
     if first_reasons is not None:
@@ -2369,13 +2224,13 @@ def report_first_entries(ledger, target_platform, corpus, measured, reasons):
     return 0
 
 
-def ulp_gate_banner(section, target_platform, corpus):
-    if section is None:
-        return (f"ULP gate off: {ULP_LEDGER_PATH.name} has no {corpus} section "
-                f"for {target_platform}")
-    return (f"ULP gate: every value within {DEFAULT_ULP_BOUND} scaled ULP of "
-            f"CmdStan, {len(section)} models with measured exceptions on "
-            f"{target_platform}")
+def ulp_gate_banner(gated, section, target_platform, corpus):
+    if not gated:
+        return (f"ULP gate off: no {corpus} reference was recorded on "
+                f"{target_platform}")
+    return (f"ULP gate: every value of {gated} {corpus} models within "
+            f"{DEFAULT_ULP_BOUND} scaled ULP of CmdStan, {len(section)} models "
+            f"with measured exceptions on {target_platform}")
 
 
 def truth_gate_banner(truth):
@@ -2404,8 +2259,8 @@ def main():
     ap.add_argument("--fast-math", action="store_true",
                     help="replay with stanli_check --fast-math under the "
                          "fast-mode gate (TESTING.md): the gradient is "
-                         "scored against its largest entry and the "
-                         "same-platform ULP limits do not apply")
+                         "scored against its largest entry and the ULP "
+                         "gate does not apply")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--target-platform", default=native_platform(),
                     help="runtime platform for reference selection (default: "
@@ -2515,33 +2370,33 @@ def main():
     if args.fast_math:
         print(f"fast mode: lp and gradient (against its largest entry) "
               f"within {args.max_rel:.0e}; other outputs within "
-              f"{WA_MAX_REL:.0e}; no same-platform ULP limits")
-    else:
-        tight = sum(ulp_limit_for(m, refs[m], args.target_platform) is not None
-                    for m in models)
-        print(f"same-platform ULP limits: {tight} models on "
-              f"{args.target_platform}; all models retain their "
-              "scaled-error and structural checks")
+              f"{WA_MAX_REL:.0e}")
     if compiler:
         print(f"runtime compiler: {compiler}; references selected before evaluation")
-    # Fast mode has its own gate, and the wasm driver has no write_array.
     ledger = load_ulp_ledger()
-    section = (None if args.fast_math or args.no_wa
-               else ulp_section(ledger, args.target_platform, "main"))
-    if section is not None and not args.models and set(section) - set(refs):
-        print("ULP ledger entries for models with no reference: "
-              + " ".join(sorted(set(section) - set(refs))))
+    section = ulp_section(ledger, args.target_platform, "main")
+    stale = set(section) - gated_models(refs, args.target_platform)
+    if stale:
+        print("ULP ledger entries for models that this replay does not gate: "
+              + " ".join(sorted(stale)))
+        return 2
+    # Fast mode has its own gate, and the wasm driver has no write_array.
+    gated = (set() if args.fast_math or args.no_wa
+             else gated_models({m: refs[m] for m in models}, args.target_platform))
+    if args.update_ulp_ledger and not gated:
+        print(f"no model of this replay is under the ULP gate on "
+              f"{args.target_platform}")
         return 2
     if first_reasons is not None:
-        problems = first_entry_models(first_reasons, section, models)
+        problems = first_entry_models(first_reasons, models, gated)
         if problems:
             print("\n".join(problems))
             return 2
     print("ULP gate off: fast mode and --no-wa replays keep their own gates"
           if args.fast_math or args.no_wa
-          else ulp_gate_banner(section, args.target_platform, "main"))
+          else ulp_gate_banner(len(gated), section, args.target_platform, "main"))
     # The true values do not depend on the platform, so they hold on every
-    # platform, also where the ledger has no section.
+    # platform, also for the models that the ULP gate does not hold there.
     truth = ({} if args.fast_math or args.no_wa
              else truth_section(ledger, "main"))
     if not args.models and set(truth) - set(refs):
@@ -2558,9 +2413,9 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         futs = [pool.submit(check_model, m, refs[m], pdb, check_bin, tmp,
                             args.timeout, args.max_rel, args.no_wa,
-                            args.target_platform, args.fast_math, None,
-                            None if section is None or m in (first_reasons or {})
-                            else section.get(m, {}),
+                            args.fast_math, None,
+                            section.get(m, {}) if m in gated
+                            and m not in (first_reasons or {}) else None,
                             measured[m], truth.get(m), truth_measured[m])
                 for m in models]
         for fut in concurrent.futures.as_completed(futs):
@@ -2590,8 +2445,8 @@ def main():
             print("ULP ledger not updated: every model must pass first")
         return 1
     if args.update_ulp_ledger:
-        write_ulp_ledger(ledger, args.target_platform, "main", measured, models,
-                         {m: refs[m]["recorded"].get("platform") for m in models},
+        write_ulp_ledger(ledger, args.target_platform, "main", measured,
+                         [m for m in models if m in gated],
                          truth_measured=truth_measured)
         print(f"updated {ULP_LEDGER_PATH.relative_to(REPO)} for "
               f"{args.target_platform}, main")

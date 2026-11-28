@@ -26,10 +26,10 @@ log density and full gradient in `docs/internal/artifacts/corpus-refs.json.gz`,
 replayed by [`tools/verify_refs.py`](../../tools/verify_refs.py) in CI on
 every push. The shared [inventory](../../tools/corpus_inventory.py) resolves
 model names, source/data paths and provenance for numerical replay and
-benchmarks. Unlike `tests/brms`, these points are held to the 1e-9
-scaled-error gate rather than a same-platform ULP limit: there is no Linux
-x86_64 recording for this collection, so every platform keeps the
-documented scaled-error checks. Rejections and non-finite classifications
+benchmarks. Their references come from macOS arm64, so the ULP gate holds
+them there, and other platforms check them only against the 1e-9
+scaled-error gate. Unlike `tests/brms`, this collection has no Linux x86_64
+recording. Rejections and non-finite classifications
 must agree everywhere. This is a recorded regression contract, not a bound
 for every possible data set or parameter value.
 

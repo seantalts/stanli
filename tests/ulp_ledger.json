@@ -26,14 +26,14 @@
      "grad[2]": {
       "bound": 16,
       "closer": "unknown",
-      "reason": "measured on Darwin arm64; the adjoint ODE sensitivity in the combined rate gradient, as VALUE_ULP_LIMITS records; both callback engines agree"
+      "reason": "measured on Darwin arm64; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
      }
     },
     "nested_callback_contexts_fallback": {
      "grad[2]": {
       "bound": 16,
       "closer": "unknown",
-      "reason": "measured on Darwin arm64; the adjoint ODE sensitivity in the combined rate gradient, as VALUE_ULP_LIMITS records; both callback engines agree"
+      "reason": "measured on Darwin arm64; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
      }
     }
    },
@@ -1248,6 +1248,96 @@
     }
    },
    "sized_functions": {}
+  },
+  "Darwin x86_64": {
+   "fixtures": {
+    "nested_callback_contexts": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    },
+    "nested_callback_contexts_fallback": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    }
+   }
+  },
+  "Linux aarch64": {
+   "fixtures": {
+    "nested_callback_contexts": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    },
+    "nested_callback_contexts_fallback": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    }
+   }
+  },
+  "Linux x86_64": {
+   "fixtures": {
+    "nested_callback_contexts": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    },
+    "nested_callback_contexts_fallback": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    }
+   }
+  },
+  "Windows AMD64": {
+   "fixtures": {
+    "nested_callback_contexts": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    },
+    "nested_callback_contexts_fallback": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    }
+   }
+  },
+  "Windows ARM64": {
+   "fixtures": {
+    "nested_callback_contexts": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    },
+    "nested_callback_contexts_fallback": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    }
+   }
   }
  },
  "schema": 3,

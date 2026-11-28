@@ -85,15 +85,6 @@ def _by_kind(entries):
     return kinds
 
 
-def _brms_limit(model):
-    limit = v.ULP_LIMITS.get(model)
-    if limit is None:
-        return None
-    if model in v.GRADIENT_AGAINST_LARGEST:
-        return f"brms limit {limit}, gradient against its largest entry"
-    return f"brms limit {limit}"
-
-
 def _note(model, ref):
     notes = []
     points = ref["points"]
@@ -114,9 +105,6 @@ def _note(model, ref):
         notes.append("known mismatch in "
                      + ", ".join(f"grad[{i}]" for i in indices)
                      + ", which have their own relative limit")
-    limit = _brms_limit(model)
-    if limit and len(rejected) < len(points):
-        notes.append(limit)
     return ". ".join(notes)
 
 
@@ -218,15 +206,19 @@ def render_collections(rows):
 
 
 def render_local_ledger():
-    """The local-corpus values with a ledger entry."""
-    ledger = v.load_ulp_ledger()["platforms"][LEDGER_PLATFORM]
-    lines = ["| corpus | model | value | limit |",
-             "| --- | --- | --- | --- |"]
-    for corpus in sorted(c for c in ledger if c != "main"):
-        for model, entries in sorted(ledger[corpus].items()):
-            for label, entry in sorted(entries.items()):
-                lines.append(f"| `{corpus}` | `{model}` | `{label}` | "
-                             f"{_cell([entry])} |")
+    """The local-corpus values with a ledger entry, on every platform."""
+    platforms = v.load_ulp_ledger()["platforms"]
+    rows = collections.defaultdict(list)
+    for name, ledger in platforms.items():
+        for corpus in (c for c in ledger if c != "main"):
+            for model, entries in ledger[corpus].items():
+                for label, entry in entries.items():
+                    rows[corpus, model, label, _cell([entry])].append(name)
+    lines = ["| corpus | model | value | limit | platforms |",
+             "| --- | --- | --- | --- | --- |"]
+    for (corpus, model, label, cell), names in sorted(rows.items()):
+        lines.append(f"| `{corpus}` | `{model}` | `{label}` | {cell} | "
+                     f"{', '.join(sorted(names))} |")
     return "\n".join(lines)
 
 
@@ -271,7 +263,5 @@ def stats():
         "testing_accuracy_source": f"`{recorded['stanli_source'][:8]}`",
         "testing_floored_models": str(len(set(v.ILL_CONDITIONED)
                                           | set(v.MISMATCH_OUTPUTS))),
-        "testing_brms_limited": str(sum(m in refs for m in v.ULP_LIMITS)),
-        "testing_brms_largest": str(sum(m in refs
-                                        for m in v.GRADIENT_AGAINST_LARGEST)),
+        "testing_brms_models": str(len(v.BRMS_FIXTURES & set(refs))),
     }
