@@ -65,8 +65,8 @@ within the entry's own bound if that is larger.**
   entry also needs a full finite-difference gradient from the 80-digit
   evaluation at every point that CmdStan accepts. The distances that the
   entry's reason gives must agree with those that the tool measures again.
-- <!--gen:testing_truth_entries-->136<!--/gen--> entries of <!--gen:testing_truth_models-->82<!--/gen--> models store true
-  values. The bounds of <!--gen:testing_truth_over-->9<!--/gen--> of them are over 10.
+- <!--gen:testing_truth_entries-->435<!--/gen--> entries of <!--gen:testing_truth_models-->89<!--/gen--> models store true
+  values. The bounds of <!--gen:testing_truth_over-->16<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` writes them
   ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)).
 
@@ -166,27 +166,27 @@ answers at 3 points for each model. That makes <!--gen:testing_points-->1248<!--
 and <!--gen:testing_values-->1,504,551<!--/gen--> values. CmdStan rejects <!--gen:testing_rejected_points-->9<!--/gen-->
 of the points.
 
-In <!--gen:testing_models_within-->312<!--/gen--> models, every value is within 10 ULP of
-CmdStan. The other <!--gen:testing_models_over-->104<!--/gen--> models have <!--gen:testing_entries-->231<!--/gen-->
-ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->181<!--/gen-->
-of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->18<!--/gen-->. We
-cannot tell for the other <!--gen:testing_entries_unknown-->32<!--/gen-->. Of the entries where
-stanli is closer, <!--gen:testing_truth_entries-->136<!--/gen--> store true values, and the run
+In <!--gen:testing_models_within-->302<!--/gen--> models, every value is within 10 ULP of
+CmdStan. The other <!--gen:testing_models_over-->114<!--/gen--> models have <!--gen:testing_entries-->567<!--/gen-->
+ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->490<!--/gen-->
+of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->22<!--/gen-->. We
+cannot tell for the other <!--gen:testing_entries_unknown-->55<!--/gen-->. Of the entries where
+stanli is closer, <!--gen:testing_truth_entries-->435<!--/gen--> store true values, and the run
 checks those values against the [true values](#true-values).
 
 <!--gen:testing_collections-->
 | source | models | models with a value over 10 ULP |
 | --- | ---: | ---: |
-| posteriordb | 120 | 46 |
+| posteriordb | 120 | 49 |
 | educational | 13 | 1 |
-| brms | 124 | 4 |
+| brms | 124 | 5 |
 | rethinking | 62 | 22 |
 | cogmod | 22 | 12 |
 | ctsem | 3 | 1 |
-| examplemodels | 23 | 7 |
+| examplemodels | 23 | 10 |
 | stanguide | 6 | 1 |
 | oncobayes2 | 3 | 1 |
-| rstanarm | 4 | 0 |
+| rstanarm | 4 | 1 |
 | multinma | 2 | 0 |
 | epinow2 | 2 | 2 |
 | mlumr | 2 | 2 |
@@ -197,9 +197,9 @@ checks those values against the [true values](#true-values).
 | hbayesdm | 4 | 2 |
 | bmgarch | 2 | 0 |
 | walker | 2 | 0 |
-| bayesdfa | 2 | 0 |
-| regressions | 14 | 0 |
-| all | 416 | 104 |
+| bayesdfa | 2 | 1 |
+| regressions | 14 | 1 |
+| all | 416 | 114 |
 <!--/gen-->
 
 The models come from posteriordb, brms formulas, the code of Statistical
@@ -222,17 +222,17 @@ This table counts the models where one engine has the smaller mean:
 
 | values | models scored | stanli closer | CmdStan closer | the same |
 | --- | ---: | ---: | ---: | ---: |
-| log density | <!--gen:testing_scored_lp-->370<!--/gen--> | <!--gen:testing_scored_lp_stanli-->175<!--/gen--> | <!--gen:testing_scored_lp_cmdstan-->82<!--/gen--> | <!--gen:testing_scored_lp_same-->113<!--/gen--> |
-| gradient | <!--gen:testing_scored_grad-->337<!--/gen--> | <!--gen:testing_scored_grad_stanli-->221<!--/gen--> | <!--gen:testing_scored_grad_cmdstan-->54<!--/gen--> | <!--gen:testing_scored_grad_same-->62<!--/gen--> |
-| outputs | <!--gen:testing_scored_wa-->367<!--/gen--> | <!--gen:testing_scored_wa_stanli-->112<!--/gen--> | <!--gen:testing_scored_wa_cmdstan-->16<!--/gen--> | <!--gen:testing_scored_wa_same-->239<!--/gen--> |
+| log density | <!--gen:testing_scored_lp-->370<!--/gen--> | <!--gen:testing_scored_lp_stanli-->176<!--/gen--> | <!--gen:testing_scored_lp_cmdstan-->82<!--/gen--> | <!--gen:testing_scored_lp_same-->112<!--/gen--> |
+| gradient | <!--gen:testing_scored_grad-->337<!--/gen--> | <!--gen:testing_scored_grad_stanli-->225<!--/gen--> | <!--gen:testing_scored_grad_cmdstan-->52<!--/gen--> | <!--gen:testing_scored_grad_same-->60<!--/gen--> |
+| outputs | <!--gen:testing_scored_wa-->367<!--/gen--> | <!--gen:testing_scored_wa_stanli-->125<!--/gen--> | <!--gen:testing_scored_wa_cmdstan-->16<!--/gen--> | <!--gen:testing_scored_wa_same-->226<!--/gen--> |
 
 We scored <!--gen:testing_scored_values-->826,207<!--/gen--> values in total. stanli is closer to
-the true value in <!--gen:testing_values_stanli_closer-->17,290<!--/gen--> of them and CmdStan is
-closer in <!--gen:testing_values_cmdstan_closer-->16,943<!--/gen-->. The two engines are the same
+the true value in <!--gen:testing_values_stanli_closer-->26,941<!--/gen--> of them and CmdStan is
+closer in <!--gen:testing_values_cmdstan_closer-->17,688<!--/gen-->. The two engines are the same
 distance away in the rest.
 
 We measured these numbers on macOS arm64 on <!--gen:testing_accuracy_date-->2026-11-28<!--/gen-->, at
-commit <!--gen:testing_accuracy_source-->`2787af9e`<!--/gen-->. CI does not measure them again.
+commit <!--gen:testing_accuracy_source-->`155f31c1`<!--/gen-->. CI does not measure them again.
 
 ### How to read the table
 
@@ -285,11 +285,11 @@ table and those files disagree.
 | `eight_schools_centered` | posteriordb | 10 | 10 | 0.70 | 0.30 | 0.06 | 0.06 | <0.01 | <0.01 | 10 |  |
 | `eight_schools_noncentered` | posteriordb | 10 | 18 | 0.56 | 0.23 | 0.10 | 0.10 | 0.86 | 0.86 | 10 |  |
 | `election88_full` | posteriordb | 90 | 11656 | 255 | 0.82 | 1.96 | 0.04 | 0.49 | 0.49 | lp 10 from the true value, gradient 10 from the true value |  |
-| `garch11` | posteriordb | 4 | 4 | 0.45 | 0.27 | 3.02 | 3.02 | 0.15 | 0.15 | 10 |  |
+| `garch11` | posteriordb | 4 | 4 | 0.45 | 0.27 | 3.02 | 3.25 | 0.15 | 0.15 | 10 |  |
 | `GLM_Binomial_model` | posteriordb | 3 | 83 | 2.52 | 0.23 | 0.46 | 0.16 | 0.29 | 0.29 | 10 |  |
-| `GLM_Poisson_model` | posteriordb | 4 | 84 | 14.5 | 14.7 | 0.51 | 0.54 | 1.1e305 | 1.1e305 | 10 |  |
+| `GLM_Poisson_model` | posteriordb | 4 | 84 | 14.5 | 0.51 | 0.51 | 0.21 | 1.1e305 | 7.2e270 | lp 10 from the true value, outputs 78 from the true value |  |
 | `GLMM1_model` | posteriordb | 237 | 2395 | 16.9 | 0.52 | 0.07 | 0.07 | <0.01 | <0.01 | lp 10 from the true value |  |
-| `GLMM_Poisson_model` | posteriordb | 45 | 125 | 13.2 | 12.8 | 1.03 | 1.05 | 7.5e304 | 7.5e304 | 10 |  |
+| `GLMM_Poisson_model` | posteriordb | 45 | 125 | 13.2 | 10.2 | 1.03 | 0.55 | 7.5e304 | 4.8e270 | lp 19, gradient 16 from the true value, outputs 31, outputs 19 from the true value |  |
 | `gp_pois_regr` | posteriordb | 13 | 24 | 0.73 | 0.73 | 0.21 | 0.21 | 0.28 | 0.28 | 10 |  |
 | `gp_regr` | posteriordb | 3 | 3 | 0.80 | 0.80 | 0.69 | 0.69 | 0.17 | 0.17 | 10 |  |
 | `gpcm_latent_reg_irt` | posteriordb | 530 | 550 | 56.2 | 0.94 |  |  | 0.03 | 0.04 | lp 10 from the true value, gradient 55 |  |
@@ -328,25 +328,25 @@ table and those files disagree.
 | `logmesquite_logvolume` | posteriordb | 3 | 3 | 0.93 | 0.97 | 0.37 | 0.39 | 0.04 | 0.04 | 10 |  |
 | `losscurve_sislob` | posteriordb | 15 | 384 | 0.86 | 0.42 | 0.10 | 0.08 | 0.38 | 0.38 | 10 |  |
 | `lotka_volterra` | posteriordb | 8 | 90 |  |  |  |  |  |  | 10 |  |
-| `low_dim_gauss_mix` | posteriordb | 5 | 5 | 6.35 | 0.08 | 1.80 | 0.60 | 0.19 | 0.19 | lp 10 from the true value, gradient 10 from the true value |  |
-| `low_dim_gauss_mix_collapse` | posteriordb | 5 | 5 | 7.00 | 0.33 | 1.52 | 0.56 | 0.12 | 0.12 | 10 |  |
+| `low_dim_gauss_mix` | posteriordb | 5 | 5 | 6.35 | 0.08 | 1.80 | 0.68 | 0.19 | 0.18 | lp 10 from the true value, gradient 10 from the true value |  |
+| `low_dim_gauss_mix_collapse` | posteriordb | 5 | 5 | 7.00 | 0.33 | 1.52 | 0.60 | 0.12 | 0.11 | 10 |  |
 | `lsat_model` | posteriordb | 1006 | 1012 | 55.7 | 0.58 |  |  | <0.01 | <0.01 | lp 10 from the true value, gradient 70 |  |
 | `M0_model` | posteriordb | 2 | 4 | 49.0 | 0.29 | 73.2 | 3.78 | 0.69 | 0.69 | lp 10 from the true value, gradient 10 from the true value |  |
 | `Mb_model` | posteriordb | 3 | 1596 | 27.8 | 0.47 | 21.0 | 6.74 | 0.21 | 0.21 | lp 10 from the true value, gradient 22 from the true value |  |
 | `mesquite` | posteriordb | 8 | 8 | 0.91 | 0.58 | 0.12 | 0.12 | <0.01 | <0.01 | 10 |  |
 | `Mh_model` | posteriordb | 388 | 1159 | 24.2 | 2.43 |  |  | 2.6e13 | 2.6e13 | lp 10 from the true value, gradient 43 |  |
-| `Mt_model` | posteriordb | 4 | 7 | 15.7 | 0.99 | 11.9 | 0.45 | 0.53 | 0.53 | lp 10 from the true value, gradient 10 from the true value |  |
-| `Mtbh_model` | posteriordb | 154 | 1912 | 21.3 | 0.10 | 0.08 | 0.05 | 1.1e303 | 1.1e303 | lp 10 from the true value, outputs 896 |  |
-| `Mth_model` | posteriordb | 394 | 5044 | 19.1 | 0.23 |  |  | 4.0e302 | 4.0e302 | lp 10 from the true value, gradient 28, outputs 7,168 |  |
-| `multi_occupancy` | posteriordb | 106 | 312 | 14.2 | 2.44 | 0.02 | 0.01 | 0.07 | 0.07 | lp 10 from the true value |  |
+| `Mt_model` | posteriordb | 4 | 7 | 15.7 | 0.99 | 11.9 | 0.54 | 0.53 | 0.39 | lp 10 from the true value, gradient 10 from the true value |  |
+| `Mtbh_model` | posteriordb | 154 | 1912 | 21.3 | 0.10 | 0.08 | 0.05 | 1.1e303 | 1.1e303 | lp 10 from the true value, outputs 244 |  |
+| `Mth_model` | posteriordb | 394 | 5044 | 19.1 | 0.56 |  |  | 4.0e302 | 4.0e302 | lp 10 from the true value, gradient 28, outputs 244 |  |
+| `multi_occupancy` | posteriordb | 106 | 312 | 14.2 | 2.44 | 0.02 | 0.01 | 0.07 | 0.03 | lp 10 from the true value, outputs 10 from the true value |  |
 | `nes` | posteriordb | 10 | 10 | 2.64 | 0.97 | 1.51 | 0.21 | <0.01 | <0.01 | 10 |  |
 | `nes_logit_model` | posteriordb | 2 | 2 | 17.8 | 17.8 | 4.04 | 4.04 | <0.01 | <0.01 | 10 |  |
 | `nn_rbm1bJ10` | posteriordb | 7951 | 7951 | 21.1 | 16.1 |  |  | <0.01 | <0.01 | lp 15 |  |
 | `nn_rbm1bJ100` | posteriordb | 79411 | 79411 |  |  |  |  |  |  | lp 3,982 |  |
 | `normal_mixture` | posteriordb | 3 | 3 | 4.11 | 0.26 | 7.44 | 6.98 | 0.11 | 0.11 | 10 |  |
-| `normal_mixture_k` | posteriordb | 14 | 15 | 7.20 | 6.53 | 14.9 | 15.0 | 0.21 | 0.20 | gradient 15 |  |
+| `normal_mixture_k` | posteriordb | 14 | 15 | 7.20 | 6.53 | 14.9 | 15.3 | 0.21 | 0.21 | gradient 15 |  |
 | `one_comp_mm_elim_abs` | posteriordb | 4 | 44 |  |  |  |  |  |  | outputs 245 |  |
-| `pilots` | posteriordb | 18 | 58 | 0.69 | 0.64 | 0.05 | 0.05 | 0.05 | 0.05 | 10 |  |
+| `pilots` | posteriordb | 18 | 58 | 0.69 | 0.64 | 0.05 | 0.06 | 0.05 | 0.05 | 10 |  |
 | `prophet` | posteriordb | 62 | 62 | 0.78 | 0.53 | 0.41 | 0.37 | <0.01 | <0.01 | 10 |  |
 | `radon_county` | posteriordb | 389 | 389 | 0.38 | 0.42 |  |  | <0.01 | <0.01 | 10 |  |
 | `radon_county_intercept` | posteriordb | 388 | 388 | 53.8 | 0.29 |  |  | <0.01 | <0.01 | lp 10 from the true value, gradient 213 |  |
@@ -372,8 +372,8 @@ table and those files disagree.
 | `seeds_stanified_model` | posteriordb | 26 | 26 | 0.38 | 0.66 | 0.21 | 0.20 | 0.01 | 0.01 | 10 |  |
 | `sesame_one_pred_a` | posteriordb | 3 | 3 | 6.58 | 0.58 | 7.17 | 0.64 | 0.04 | 0.04 | gradient 10 from the true value |  |
 | `sir` | posteriordb |  |  |  |  |  |  |  |  |  | CmdStan rejects every point, and stanli must too |
-| `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | 10 |  |
-| `state_space_stochastic_level_stochastic_seasonal` | posteriordb | 389 | 581 | 6.01 | 4.67 |  |  | 0.16 | 0.16 | 10 |  |
+| `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | lp 13, gradient 12, outputs 32 |  |
+| `state_space_stochastic_level_stochastic_seasonal` | posteriordb | 389 | 581 | 6.01 | 1.01 |  |  | 0.16 | 0.16 | 10 |  |
 | `surgical_model` | posteriordb | 14 | 28 | 0.37 | 0.32 | 0.09 | 0.09 | 0.12 | 0.12 | 10 |  |
 | `Survey_model` | posteriordb | 1 | 1002 | 2.58 | 2.58 | 57.9 | 72.2 | 85.1 | 85.1 | gradient 69 |  |
 | `wells_daae_c_model` | posteriordb | 6 | 6 | 1.82 | 1.49 | 1.40 | 0.97 | <0.01 | <0.01 | 10 |  |
@@ -411,7 +411,7 @@ table and those files disagree.
 | `i320_pois_trunc_ub` | brms | 4 | 6 | 4.94 | 4.94 | 2.61 | 0.63 | 0.09 | 0.09 | gradient 10 from the true value |  |
 | `i320_sratio_cs` | brms | 8 | 13 | 8.10 | 8.10 | 3.32 | 3.32 | 0.07 | 0.06 | 10 |  |
 | `i320_sratio_plain` | brms | 6 | 11 | 4.73 | 4.73 | 2.43 | 2.43 | 0.06 | 0.08 | 10 |  |
-| `s2_ar_cov` | brms | 4 | 70 | 0.61 | 0.61 | 0.76 | 0.67 | 3.06 | 3.05 | 10 |  |
+| `s2_ar_cov` | brms | 4 | 70 | 0.61 | 0.61 | 0.76 | 0.57 | 3.06 | 0.10 | outputs 10 from the true value |  |
 | `s2_beta_binomial` | brms | 3 | 5 | 4.19 | 4.19 | 1.19 | 0.84 | 0.31 | 0.24 | 10 |  |
 | `s2_car` | brms | 10 | 12 | 0.66 | 0.52 | 0.35 | 0.29 | 0.07 | 0.05 | 10 |  |
 | `s2_car_esicar` | brms | 8 | 15 | 0.71 | 0.05 | 0.31 | 0.33 | 0.05 | 0.03 | 10 |  |
@@ -438,8 +438,8 @@ table and those files disagree.
 | `s2_gp_by_gr` | brms | 52 | 54 | 1.7e6 | 1.7e6 | 1.9e7 | 1.9e7 | 0.04 | 0.04 | 10 | ill-conditioned, so the 1e-9 limit is 1.5e-6 for the gradient |
 | `s2_gr_by` | brms | 10 | 17 | 0.39 | 0.37 | 0.28 | 0.25 | 0.14 | 0.12 | 10 |  |
 | `s2_gr_student` | brms | 15 | 27 | 0.83 | 1.17 | 0.31 | 0.36 | 0.20 | 0.19 | 10 |  |
-| `s2_hurdle_cumulative` | brms | 4 | 8 | 1.44 | 1.60 | 0.96 | 0.63 | 0.11 | 0.18 | 10 |  |
-| `s2_hurdle_negbin` | brms | 4 | 6 | 1.10 | 1.10 | 1.70 | 1.66 | 0.21 | 0.15 | 10 |  |
+| `s2_hurdle_cumulative` | brms | 4 | 8 | 1.44 | 1.60 | 0.96 | 0.76 | 0.11 | 0.20 | 10 |  |
+| `s2_hurdle_negbin` | brms | 4 | 6 | 1.10 | 1.10 | 1.70 | 1.58 | 0.21 | 0.17 | 10 |  |
 | `s2_index_mi` | brms | 9 | 12 | 0.30 | 0.35 | 0.36 | 0.37 | 0.06 | 0.06 | 10 |  |
 | `s2_invgaussian` | brms |  |  |  |  |  |  |  |  |  | CmdStan rejects every point, and stanli must too |
 | `s2_logistic_normal` | brms | 7 | 18 | 1.57 | 1.90 | 0.65 | 0.69 | 0.11 | 0.09 | 10 |  |
@@ -462,20 +462,20 @@ table and those files disagree.
 | `s2_s_cc` | brms | 11 | 21 | 0.30 | 0.30 | 0.21 | 0.21 | 0.11 | 0.11 | 10 |  |
 | `s2_sar` | brms | 4 | 6 | 1.45 | 1.45 | 2.90 | 2.80 | 6.3e13 | 6.3e13 | 10 |  |
 | `s2_sar_error` | brms | 4 | 6 | 1.81 | 1.81 | 2.22 | 2.64 | 6.3e13 | 6.3e13 | 10 |  |
-| `s2_shifted_lognormal` | brms | 4 | 6 | 0.86 | 0.23 | 0.82 | 0.69 | 0.23 | 0.17 | 10 |  |
+| `s2_shifted_lognormal` | brms | 4 | 6 | 0.86 | 0.23 | 0.82 | 0.49 | 0.23 | 0.18 | 10 |  |
 | `s2_t2_by` | brms | 56 | 100 | 0.51 | 0.51 | 0.09 | 0.09 | 0.09 | 0.09 | 10 |  |
 | `s2_threading` | brms | 4 | 6 | 0.41 | 0.41 | 1.84 | 1.95 | 0.23 | 0.17 | 10 |  |
 | `s2_unstr` | brms | 31 | 161 | 0.99 | 0.99 | 0.27 | 0.25 | 0.50 | 0.37 | 10 |  |
 | `s2_weights_trunc` | brms | 3 | 5 | 1.14 | 1.48 | 5.0e8 | 5.0e8 | 0.16 | 0.10 | 10 |  |
 | `s2_wiener` | brms | 5 | 7 |  |  |  |  |  |  | 10 |  |
-| `s2_zi_asymlaplace` | brms | 5 | 7 | 1.62 | 1.62 | 1.02 | 1.03 | 0.20 | 0.15 | 10 |  |
-| `s2_zi_beta` | brms | 4 | 6 | 0.94 | 0.94 | 0.78 | 0.39 | 0.29 | 0.23 | 10 |  |
-| `s2_zoi_beta` | brms | 5 | 7 | 1.01 | 1.68 | 0.60 | 0.20 | 0.29 | 0.25 | 10 |  |
+| `s2_zi_asymlaplace` | brms | 5 | 7 | 1.62 | 1.26 | 1.02 | 1.19 | 0.20 | 0.15 | 10 |  |
+| `s2_zi_beta` | brms | 4 | 6 | 0.94 | 1.32 | 0.78 | 0.50 | 0.29 | 0.26 | 10 |  |
+| `s2_zoi_beta` | brms | 5 | 7 | 1.01 | 1.01 | 0.60 | 0.22 | 0.29 | 0.25 | 10 |  |
 | `sw_acat` | brms | 4 | 9 | 15.2 | 15.2 | 9.35 | 9.35 | 0.03 | 0.01 | 10 |  |
 | `sw_acat_cs` | brms | 7 | 12 | 21.9 | 21.9 | 6.54 | 6.54 | 0.03 | 0.01 | 10 |  |
 | `sw_ar` | brms | 4 | 6 | 0.93 | 0.87 | 0.68 | 0.74 | 0.27 | 0.14 | 10 |  |
 | `sw_arma` | brms | 5 | 7 | 0.48 | 0.48 | 0.64 | 0.59 | 0.21 | 0.10 | 10 |  |
-| `sw_asymlaplace` | brms | 4 | 6 | 0.37 | 0.71 | 0.96 | 1.02 | 0.27 | 0.14 | 10 |  |
+| `sw_asymlaplace` | brms | 4 | 6 | 0.37 | 0.71 | 0.96 | 0.91 | 0.27 | 0.16 | 10 |  |
 | `sw_bernoulli` | brms | 3 | 5 | 0.59 | 0.59 | 1.74 | 1.12 | 0.18 | 0.10 | 10 |  |
 | `sw_beta` | brms | 3 | 5 | 2.20 | 0.95 | 1.27 | 0.38 | 0.43 | 0.27 | 10 |  |
 | `sw_binomial` | brms | 2 | 4 | 4.55 | 4.89 | 0.60 | 0.48 | 0.37 | 0.18 | 10 |  |
@@ -490,8 +490,8 @@ table and those files disagree.
 | `sw_gamma` | brms | 3 | 5 | 0.83 | 0.83 | 0.89 | 0.81 | 0.40 | 0.25 | 10 |  |
 | `sw_gaussian` | brms | 4 | 6 | 0.71 | 0.71 | 0.63 | 0.59 | 0.14 | 0.07 | 10 |  |
 | `sw_gp` | brms | 44 | 46 | 2.0e5 | 2.0e5 | 1.6e6 | 1.6e6 | 0.02 | 0.02 | 10 | ill-conditioned, so the 1e-9 limit is 1.5e-6 for the gradient |
-| `sw_hurdle_gamma` | brms | 4 | 6 | 0.91 | 1.25 | 0.96 | 0.39 | 0.37 | 0.24 | 10 |  |
-| `sw_hurdle_lognormal` | brms | 4 | 6 | 0.80 | 0.46 | 1.02 | 0.39 | 0.27 | 0.14 | 10 |  |
+| `sw_hurdle_gamma` | brms | 4 | 6 | 0.91 | 1.25 | 0.96 | 0.47 | 0.37 | 0.26 | 10 |  |
+| `sw_hurdle_lognormal` | brms | 4 | 6 | 0.80 | 0.13 | 1.02 | 0.48 | 0.27 | 0.16 | 10 |  |
 | `sw_hurdle_pois` | brms | 3 | 5 | 1.95 | 0.16 | 0.35 | 0.17 | 0.31 | 0.16 | 10 |  |
 | `sw_lognormal` | brms | 3 | 5 | 0.51 | 0.37 | 0.79 | 0.85 | 0.28 | 0.13 | 10 |  |
 | `sw_ma` | brms | 4 | 6 | 1.08 | 1.02 | 0.73 | 0.78 | 0.27 | 0.14 | 10 |  |
@@ -520,7 +520,7 @@ table and those files disagree.
 | `sw_weibull` | brms | 3 | 5 | 1.11 | 1.11 | 0.38 | 0.40 | 0.40 | 0.25 | 10 |  |
 | `sw_weights` | brms | 3 | 5 | 1.62 | 0.50 | 2.17 | 1.38 | 0.28 | 0.13 | 10 |  |
 | `sw_zi_binomial` | brms | 3 | 5 | 4.43 | 5.10 | 0.56 | 0.37 | 0.33 | 0.18 | 10 |  |
-| `sw_zi_negbin` | brms | 4 | 6 | 0.83 | 0.50 | 0.92 | 0.68 | 0.30 | 0.18 | 10 |  |
+| `sw_zi_negbin` | brms | 4 | 6 | 0.83 | 0.50 | 0.92 | 0.68 | 0.30 | 0.20 | 10 |  |
 | `sw_zi_poisson` | brms | 3 | 5 | 1.00 | 0.52 | 0.32 | 0.34 | 0.31 | 0.16 | 10 |  |
 | `ch09_m5_8s` | rethinking | 4 | 4 | 0.57 | 0.43 | 0.52 | 0.34 | 0.05 | 0.05 | 10 |  |
 | `ch09_m5_8s2` | rethinking | 4 | 4 | 0.70 | 0.68 | 1.02 | 0.66 | 0.07 | 0.07 | 10 |  |
@@ -612,28 +612,28 @@ table and those files disagree.
 | `examplemodels_arch1` | examplemodels | 3 | 3 | 0.72 | 0.72 | 0.34 | 0.34 | 0.13 | 0.13 | 10 |  |
 | `examplemodels_cjs_cov_raneff` | examplemodels | 23 | 16574 | 3.20 | 0.42 | 2.27 | 1.77 | 1.1e302 | 1.1e302 | gradient 10 from the true value |  |
 | `examplemodels_cjs_mnl_ran` | examplemodels | 21 | 0 | 0.29 | 0.94 | 0.47 | 0.24 |  |  | 10 |  |
-| `examplemodels_covid_sens_spec` | examplemodels | 23 | 41 | 1.31 | 0.64 | 0.05 | 0.05 | 0.38 | 0.23 | outputs 10 from the true value |  |
-| `examplemodels_dlm_fx_equicorr` | examplemodels | 7 | 25 |  |  |  |  |  |  | 10 |  |
+| `examplemodels_covid_sens_spec` | examplemodels | 23 | 41 | 1.31 | 0.64 | 0.05 | 0.06 | 0.38 | 0.23 | outputs 10 from the true value |  |
+| `examplemodels_dlm_fx_equicorr` | examplemodels | 7 | 25 |  |  |  |  |  |  | outputs 26 |  |
 | `examplemodels_dlm_fx_factor` | examplemodels | 7 | 10 |  |  |  |  |  |  | 10 |  |
 | `examplemodels_dlm_nile` | examplemodels | 2 | 2 |  |  |  |  |  |  | 10 |  |
 | `examplemodels_gp_fit_multi_output` | examplemodels | 311 | 326 | 1.8e7 | 1.4e6 |  |  | 0.02 | 0.01 | lp 5.2e07, gradient 4.2e08 | ill-conditioned, so the 1e-9 limit is 1.5e-6 for the gradient and 5e-8 for lp |
 | `examplemodels_hmm_marginal` | examplemodels | 10 | 0 |  |  |  |  |  |  | 10 |  |
 | `examplemodels_irt_1pl_hier` | examplemodels | 33 | 33 | 0.89 | 0.89 | 0.08 | 0.07 | 0.01 | 0.01 | 10 |  |
-| `examplemodels_irt_multilevel` | examplemodels | 55 | 55 | 6.15 | 0.82 | 0.09 | 0.07 | 0.04 | 0.04 | 10 |  |
+| `examplemodels_irt_multilevel` | examplemodels | 55 | 55 | 6.15 | 0.82 | 0.09 | 0.07 | 0.04 | 0.03 | 10 |  |
 | `examplemodels_kidney` | examplemodels | 46 | 51 | 1.07 | 1.07 | 0.08 | 0.08 | <0.01 | <0.01 | 10 |  |
 | `examplemodels_mr_ss` | examplemodels | 2 | 19602 | 14.7 | 14.4 | 277 | 110 | 0.14 | 0.14 | gradient 233 from the true value |  |
-| `examplemodels_ms` | examplemodels | 6 | 72036 | 7.19 | 1.01 | 36.4 | 13.3 | 0.18 | 0.20 | gradient 53 from the true value |  |
+| `examplemodels_ms` | examplemodels | 6 | 72036 | 7.19 | 1.01 | 36.4 | 13.2 | 0.18 | 0.19 | gradient 53 from the true value |  |
 | `examplemodels_ode_one_comp_mm` | examplemodels | 4 | 44 |  |  |  |  |  |  | gradient 30, outputs 19 |  |
-| `examplemodels_probit_multi_good` | examplemodels | 2038 | 2064 | 87.8 | 61.1 |  |  | 0.23 | 0.23 | lp 75 |  |
-| `examplemodels_radon_group` | examplemodels | 92 | 92 | 4.99 | 4.33 | 0.09 | 0.08 | 0.92 | 0.97 | 10 |  |
+| `examplemodels_probit_multi_good` | examplemodels | 2038 | 2064 | 87.8 | 0.57 |  |  | 0.23 | 0.22 | lp 10 from the true value |  |
+| `examplemodels_radon_group` | examplemodels | 92 | 92 | 4.99 | 4.33 | 0.09 | 0.07 | 0.92 | 0.97 | 10 |  |
 | `examplemodels_roaches_overdispersion` | examplemodels | 267 | 267 | 3.05 | 3.05 | 0.01 | 0.01 | 0.41 | 0.41 | 10 |  |
 | `examplemodels_ssm` | examplemodels | 28 | 55 | 1.92 | 2.17 | 1.13 | 1.13 | 0.33 | 0.33 | 10 |  |
-| `examplemodels_stagnant2` | examplemodels | 5 | 5 | 0.26 | 0.60 | 0.52 | 0.52 | 46.1 | 46.1 | 10 |  |
-| `examplemodels_stochvol_optimized` | examplemodels | 503 | 1003 | 1.05 | 0.71 |  |  | 9.3e302 | 9.3e302 | 10 |  |
+| `examplemodels_stagnant2` | examplemodels | 5 | 5 | 0.26 | 0.93 | 0.52 | 0.36 | 46.1 | 25.5 | outputs 356 from the true value |  |
+| `examplemodels_stochvol_optimized` | examplemodels | 503 | 1003 | 1.05 | 0.71 |  |  | 9.3e302 | 6.0e268 | outputs 10 from the true value |  |
 | `examplemodels_sum_to_zero_binomial` | examplemodels | 19 | 833 | 1.35 | 0.34 | 0.53 | 0.14 | 0.33 | 0.33 | 10 |  |
 | `examplemodels_sur` | examplemodels | 27 | 33 | 0.29 | 0.29 | 0.22 | 0.22 | 0.05 | 0.04 | 10 |  |
 | `stanguide_changepoint` | stanguide | 2 | 114 | 3.37 | 3.37 | 138 | 138 | 3.15 | 3.15 | 10 |  |
-| `stanguide_cjs_history` | stanguide | 5 | 8 | 0.57 | 0.24 | 1.02 | 1.04 | 0.22 | 0.24 | 10 |  |
+| `stanguide_cjs_history` | stanguide | 5 | 8 | 0.57 | 0.90 | 1.02 | 1.07 | 0.22 | 0.23 | 10 |  |
 | `stanguide_copula` | stanguide | 6 | 21 |  |  |  |  |  |  | 10 |  |
 | `stanguide_integrate_1d_normal` | stanguide | 3 | 3 |  |  |  |  |  |  | 10 |  |
 | `stanguide_map_rect_logistic` | stanguide | 2 | 2 |  |  |  |  |  |  | 10 |  |
@@ -642,7 +642,7 @@ table and those files disagree.
 | `oncobayes2_blrm_exnex_combo3` | oncobayes2 | 99 | 271 | 1.37 | 1.07 | 0.53 | 0.49 | 0.41 | 0.35 | outputs 14, outputs 14 from the true value |  |
 | `oncobayes2_blrm_exnex_sa` | oncobayes2 | 9 | 23 |  |  |  |  |  |  | 10 |  |
 | `rstanarm_glm_gaussian` | rstanarm | 4 | 9 |  |  |  |  |  |  | 10 |  |
-| `rstanarm_glmer_bernoulli` | rstanarm | 71 | 142 |  |  |  |  |  |  | 10 |  |
+| `rstanarm_glmer_bernoulli` | rstanarm | 71 | 142 |  |  |  |  |  |  | outputs 5,120 |  |
 | `rstanarm_glmer_nb_count` | rstanarm | 25 | 51 |  |  |  |  |  |  | 10 |  |
 | `rstanarm_polr` | rstanarm | 9 | 113 |  |  |  |  |  |  | 10 | CmdStan rejects point 2, and stanli must too |
 | `multinma_ndmm_mspline` | multinma | 62 | 956 |  |  |  |  |  |  | 10 |  |
@@ -655,8 +655,8 @@ table and those files disagree.
 | `beeguts_guts_sd` | beeguts | 4 | 540 |  |  |  |  |  |  | outputs 28 |  |
 | `hdbayes_lm_npp` | hdbayes | 6 | 6 |  |  |  |  |  |  | 10 |  |
 | `hdbayes_pwe_npp` | hdbayes | 8 | 64 |  |  |  |  |  |  | 10 |  |
-| `ecoensemble_hierarchical_withdrivers` | ecoensemble | 63 | 612 |  |  |  |  |  |  | outputs 16 |  |
-| `ecoensemble_hierarchical_withdrivers_conj` | ecoensemble | 63 | 612 |  |  |  |  |  |  | outputs 16 |  |
+| `ecoensemble_hierarchical_withdrivers` | ecoensemble | 63 | 612 |  |  |  |  |  |  | outputs 64 |  |
+| `ecoensemble_hierarchical_withdrivers_conj` | ecoensemble | 63 | 612 |  |  |  |  |  |  | outputs 64 |  |
 | `hbayesdm_dd_hyperbolic` | hbayesdm | 44 | 2266 | 42,015 | 0.37 | 39,048 | 0.03 | 8,537 | 0.42 | lp 10 from the true value, gradient 10 from the true value, outputs 154,970 |  |
 | `hbayesdm_gng_m4` | hbayesdm | 72 | 14548 | 9.66 | 9.66 | 0.18 | 0.16 | 1.32 | 2.55 | outputs 45,056 |  |
 | `hbayesdm_igt_pvl_delta` | hbayesdm | 24 | 448 | 1.81 | 1.81 | 0.32 | 0.31 | 0.27 | 0.29 | 10 |  |
@@ -665,13 +665,13 @@ table and those files disagree.
 | `bmgarch_ccc` | bmgarch | 22 | 0 |  |  |  |  |  |  | 10 |  |
 | `walker_rw1_model` | walker | 4 | 410 |  |  |  |  |  |  | 10 |  |
 | `walker_rw1_model_naive` | walker | 304 | 607 |  |  |  |  |  |  | 10 |  |
-| `bayesdfa_dfa` | bayesdfa | 25 | 416 | 1.04 | 1.04 | 0.40 | 0.40 | 3.30 | 3.30 | 10 |  |
-| `bayesdfa_dfa_gp` | bayesdfa | 13 | 0 | 0.57 | 0.91 | 0.71 | 0.71 |  |  | 10 |  |
+| `bayesdfa_dfa` | bayesdfa | 25 | 416 | 1.04 | 1.04 | 0.40 | 0.32 | 3.30 | 0.25 | outputs 10 from the true value |  |
+| `bayesdfa_dfa_gp` | bayesdfa | 13 | 0 | 0.57 | 0.91 | 0.71 | 0.55 |  |  | 10 |  |
 | `empty_return_shape` | regressions | 3 | 4 |  |  |  |  |  |  | 10 |  |
 | `partition_shared_store` | regressions | 2 | 18 |  |  |  |  |  |  | 10 |  |
 | `rbmi_mmrm` | regressions | 4 | 15 |  |  |  |  |  |  | 10 |  |
 | `reject_udf_data_size` | regressions | 1 | 1 | 0.31 | 0.31 | 0.32 | 0.32 | <0.01 | <0.01 | 10 |  |
-| `tuple_array_params` | regressions | 54 | 109 |  |  |  |  |  |  | 10 |  |
+| `tuple_array_params` | regressions | 54 | 109 |  |  |  |  |  |  | outputs 34 |  |
 | `tuple_coef_cont` | regressions | 40 | 49 |  |  |  |  |  |  | 10 |  |
 | `tuple_decompositions` | regressions | 9 | 30 |  |  |  |  |  |  | 10 |  |
 | `tuple_decompositions_more` | regressions | 3 | 68 |  |  |  |  |  |  | 10 |  |
@@ -715,6 +715,8 @@ These are all the values in the local corpora that have a ledger entry:
 | `fixtures` | `gq_library_rng` | `wa lk.2.1` | 16 (undecided) | Linux aarch64, Linux x86_64, Windows AMD64, Windows ARM64 |
 | `fixtures` | `nested_callback_contexts` | `grad[2]` | 16 (undecided) | Darwin arm64, Darwin x86_64, Linux aarch64, Linux x86_64, Windows AMD64, Windows ARM64 |
 | `fixtures` | `nested_callback_contexts_fallback` | `grad[2]` | 16 (undecided) | Darwin arm64, Darwin x86_64, Linux aarch64, Linux x86_64, Windows AMD64, Windows ARM64 |
+| `functions` | `scalar_1` | `wa observed.31` | 544 (stanli closer) | Darwin arm64 |
+| `functions` | `scalar_2` | `wa observed.31` | 128 (stanli closer) | Darwin arm64 |
 | `oncobayes2` | `oncobayes2_blrm_exnex_combo3` | `wa beta_EX_prob.2.1` | 65 (stanli closer) | Darwin arm64 |
 | `oncobayes2` | `oncobayes2_blrm_exnex_combo3` | `wa beta_EX_prob.2.2` | 14 (CmdStan closer) | Darwin arm64 |
 | `oncobayes2 --fixture-passes` | `oncobayes2_blrm_exnex_combo3` | `wa beta_EX_prob.2.1` | 65 (stanli closer) | Darwin arm64 |
@@ -1093,7 +1095,7 @@ models on Linux x86-64.
 
 ### stanli is less accurate than CmdStan for some values
 
-In <!--gen:testing_worse_models-->34<!--/gen--> models, <!--gen:testing_worse_values-->449<!--/gen--> values are
+In <!--gen:testing_worse_models-->34<!--/gen--> models, <!--gen:testing_worse_values-->872<!--/gen--> values are
 more than 10 ULP from the true value in stanli and farther from it than in
 CmdStan.
 
