@@ -428,10 +428,16 @@ void test_summed_densities() {
 // the sum of the per-element densities, computed with mpmath at 60 digits.
 // A kernel that adds the parts of the density as separate sums, which then
 // cancel, or that adds the terms in one running sum, is up to 22,000 ULP off
-// on these cases. Each bound is the distance measured with the terms added
-// pairwise. Where it is over 2, the parts of each element's own term cancel
-// (n * log(lambda) - lambda - lgamma(n + 1) is about -6 from parts near
-// 6900), and Stan Math's scalar call rounds those parts in the same way.
+// on these cases. Each bound is the largest distance measured over the CI
+// platforms on 2026-11-28, with the terms added pairwise. Where it is over
+// 2, the parts of each element's own term cancel (n * log(lambda) - lambda -
+// lgamma(n + 1) is about -6 from parts near 6900), and Stan Math's scalar
+// call rounds those parts in the same way. Gamma's arguments take only 13
+// values of alpha and 7 of beta near 1e10, so the rounding of each log(beta)
+// and lgamma(alpha) is repeated over about 200 elements and multiplied by
+// alpha: correctly rounded, they leave 47 ULP; Eigen's packet log without
+// FMA (x86-64) adds about 230, and other libms' lgamma the rest of the 543
+// measured on Windows x86-64 (75 on arm64).
 double arg_a(int64_t i) { return (double)((i * 37) % 201 - 100); }
 double arg_b(int64_t i) { return (double)((i * 29) % 101 - 50); }
 double arg_c(int64_t i) { return (double)(i % 13); }
@@ -452,17 +458,17 @@ void test_summed_density_true_values() {
       {"poisson", OP_POISSON_LPMF, 2000, -12138.5576428057824963355, 52},
       {"poisson_log", OP_POISSON_LOG_LPMF, 8, -918.9020299469392449477898, 7},
       {"poisson_log", OP_POISSON_LOG_LPMF, 2000, -255798.662049096999934148, 6},
-      {"binomial", OP_BINOMIAL_LPMF, 2000, -24039.95423138169612303532, 31},
+      {"binomial", OP_BINOMIAL_LPMF, 2000, -24039.95423138169612303532, 32},
       {"binomial_logit", OP_BINOMIAL_LOGIT_LPMF, 2000,
-       -24027.18022987672436365123, 37},
+       -24027.18022987672436365123, 38},
       {"normal", OP_NORMAL_LPDF, 2000, -25434.95698719421373080841, 2},
       {"normal scalar sigma", OP_NORMAL_LPDF, 2000, -11254.79760653776499509325,
        2},
       {"cauchy", OP_CAUCHY_LPDF, 2000, -6880.483840063965535740378, 2},
       {"lognormal", OP_LOGNORMAL_LPDF, 2000, -5099.158547518417448360643, 2},
-      {"beta", OP_BETA_LPDF, 2000, -73061611.0649074969871897, 6},
-      {"gamma", OP_GAMMA_LPDF, 2000, -843974276743.0969954383133, 75},
-      {"student_t", OP_STUDENT_T_LPDF, 2000, -6741.132884509917714056672, 2},
+      {"beta", OP_BETA_LPDF, 2000, -73061611.0649074969871897, 17},
+      {"gamma", OP_GAMMA_LPDF, 2000, -843974276743.0969954383133, 543},
+      {"student_t", OP_STUDENT_T_LPDF, 2000, -6741.132884509917714056672, 4},
       {"ordered_logistic", OP_ORDERED_LOGISTIC_LPMF, 2000,
        -3034.779849964640484988596, 2},
   };

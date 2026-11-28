@@ -1,6 +1,8 @@
 // Eight schools (non-centered): graph log_prob + full 10-dim gradient vs a
 // var reference coded with the same formulas in the same op order, at three
-// fixed parameter vectors. Bitwise.
+// fixed parameter vectors. The gradient is bitwise. The lp is held to its
+// true value: the normal_lpdf kernel adds its elements' terms pairwise,
+// where Stan Math adds each part over the elements first.
 #include "expect.hpp"
 #include "models.hpp"
 
@@ -71,8 +73,17 @@ int main() {
     const double lp = ex.gradient(grad);
     reference(qs[c], &lp_ref, grad_ref);
 
+    // 60-digit mpmath values of the model at these points. The bound is the
+    // largest distance measured over the CI platforms on 2026-11-28: case2
+    // was -48.990225273553179 on arm64 (0.17 ULP from its true value) and
+    // -48.990225273553172 on x86-64 (1.17 ULP, one double away); case0 and
+    // case1 are one double away on arm64, as Stan Math's values are.
+    static const double kTrueLp[3] = {-43.24526430174645290638866,
+                                      -48.68989247268916308476778,
+                                      -48.99022527355318011467361};
+    (void)lp_ref;
     const std::string tag = "case" + std::to_string(c);
-    expect_eq(tag + " lp", lp, lp_ref);
+    expect_ulp_measured("test_eight_schools", tag + " lp", lp, kTrueLp[c], 1);
     for (int i = 0; i < NP; ++i)
       expect_eq(tag + " g" + std::to_string(i), grad[i], grad_ref[i]);
   }
