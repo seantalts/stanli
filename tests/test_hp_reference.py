@@ -384,6 +384,15 @@ class Builtins(unittest.TestCase):
         self.assertIsInstance(r, Mat)
         self.assertEqual([[float(x) for x in row] for row in r], [[1.0, 3.0], [2.0, 4.0]])
 
+    def test_csr_matrix_times_vector(self):
+        # [[1, 0, 2], [0, 3, 0]] in compressed rows: values w, 1-based
+        # column indices v and row starts u.
+        w = Vec([mpf(1), mpf(2), mpf(3)])
+        r = mpextra.F["csr_matrix_times_vector"](
+            2, 3, w, [1, 3, 2], [1, 3, 4], Vec([mpf(5), mpf(7), mpf(11)]))
+        self.assertIsInstance(r, Vec)
+        self.assertEqual([float(x) for x in r], [27.0, 21.0])
+
     def test_sort_and_rank(self):
         x = Vec([mpf(2), mpf(-1), mpf(7), mpf(0)])
         self.assertIsInstance(mpfun.F["sort_asc"](x), Vec)
