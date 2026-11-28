@@ -292,14 +292,59 @@ def cmdstan_value(name, rv, cw):
     return cw.get(name[3:]) if name.startswith("wa ") else rv[0 if name == "lp" else int(name[5:-1])]
 
 
-# Models that get no true value, each with the reason. Their entries keep
-# the limit on the distance from CmdStan.
+# Models, or values of a model, that get no true value, each with the
+# reason. Their entries keep the limit on the distance from CmdStan. A model
+# maps to one reason for all its values, or to {label: reason}, where a label
+# that ends in "*" stands for every label that starts with the rest.
+_CH14 = ("the gradient goes through the inverse of a 151 x 151 covariance, and "
+         "its distance from the true value changes with the machine: one value "
+         "measured at 8 scaled ULP on one Mac was 15 on Linux x86-64, and another "
+         "measured at 12 was 16 on a second Mac and 28 on Linux aarch64")
+# One rounding of an input moves these values by more than 1.5 ULP of their
+# scale (measured with the 80-digit evaluator: the derivative of the value
+# with respect to a bounded parameter, times one ULP of that parameter), so
+# their distance from the true value depends on the platform's libm. On
+# Linux, glibc's tanh(-0.05) and tanh(0.125) are one ULP below macOS's, which
+# moved GLM_Poisson log_lambda.11 from 78 to 590 ULP of its own size.
+_LIBM = ("this value amplifies one rounding of {inputs} by up to {amp} ULP of "
+         "its scale, so its distance from the true value depends on the "
+         "platform's libm")
 NO_TRUE_VALUE = {
-    m: "the gradient goes through the inverse of a 151 x 151 covariance, and "
-       "its distance from the true value changes with the machine: one value "
-       "measured at 8 scaled ULP on one Mac was 15 on Linux x86-64, and another "
-       "measured at 12 was 16 on a second Mac and 28 on Linux aarch64"
-    for m in ("ch14_m14_10", "ch14_m14_11")}
+    "ch14_m14_10": _CH14,
+    "ch14_m14_11": _CH14,
+    "GLM_Poisson_model": {
+        "wa log_lambda.*": _LIBM.format(inputs="alpha, beta2 or beta3", amp=550),
+        "wa lambda.*": _LIBM.format(inputs="alpha, beta2 or beta3", amp=8)},
+    "GLMM_Poisson_model": {
+        "wa log_lambda.*": _LIBM.format(inputs="alpha, beta2 or beta3", amp=23),
+        "wa lambda.*": _LIBM.format(inputs="alpha, beta2 or beta3", amp=18),
+        "grad[*": "this gradient entry cancels: on Linux, where glibc's tanh "
+                  "rounds beta3 to its other neighbour, grad[3] and grad[4] "
+                  "are 31.5 and 36.7 scaled ULP from the true value, against "
+                  "13 and 16 on macOS"},
+    "examplemodels_stochvol_optimized": {
+        "wa h.*": _LIBM.format(inputs="sigma", amp=326)},
+    "bayesdfa_dfa": {
+        "wa log_lik.*": _LIBM.format(inputs="z or sigma", amp=4),
+        "wa pred.*": _LIBM.format(inputs="z", amp=1.6)},
+    "s2_ar_cov": {"wa Lcortime.*": _LIBM.format(inputs="ar", amp=7)},
+    "examplemodels_stagnant2": {
+        "wa x_change": "x_change crosses zero inside its bounds (-1.39, "
+                       "1.19), where lb + (ub - lb) * q is the difference of "
+                       "terms 350 times its size, so one rounding of exp moves "
+                       "it by hundreds of ULP of its own size"},
+}
+
+
+def no_true_value(model, label):
+    """Why `label` of `model` gets no true value, or None."""
+    why = NO_TRUE_VALUE.get(model)
+    if why is None or isinstance(why, str):
+        return why
+    for key, reason in why.items():
+        if key == label or (key.endswith("*") and label.startswith(key[:-1])):
+            return reason
+    return None
 
 
 def truth_entry(model, label, entries, h, ref, got):
@@ -310,8 +355,9 @@ def truth_entry(model, label, entries, h, ref, got):
     the CmdStan gate keeps it there. An output that is exactly 0 in CmdStan
     only is scaled by its true value.
     """
-    if model in NO_TRUE_VALUE:
-        return None, NO_TRUE_VALUE[model]
+    excluded = no_true_value(model, label)
+    if excluded is not None:
+        return None, excluded
     if h is None:
         return None, "no 80-digit run"
     if h.get("error"):

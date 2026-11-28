@@ -10,6 +10,7 @@ import os
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools" / "hp"))
@@ -156,10 +157,28 @@ class LedgerTrueValues(unittest.TestCase):
     def test_a_model_on_the_exclusion_list_gets_no_true_value(self):
         entries = {"grad[2]": {"bound": 30, "closer": "stanli",
                                "reason": "at point 0: stanli 29, CmdStan 0 scaled ULP"}}
-        model = sorted(self.la.NO_TRUE_VALUE)[0]
+        model = [m for m, why in self.la.NO_TRUE_VALUE.items()
+                 if isinstance(why, str)][0]
         entry, why = self.la.truth_entry(model, "grad[2]", entries, self.h, self.ref, self.got)
         self.assertIsNone(entry)
         self.assertEqual(why, self.la.NO_TRUE_VALUE[model])
+
+    def test_single_labels_of_a_model_can_be_excluded(self):
+        # A pattern names the values that get no true value; the model's
+        # other values still get theirs.
+        entries = {"grad[2]": {"bound": 30, "closer": "stanli",
+                               "reason": "at point 0: stanli 1, CmdStan 30"}}
+        excluded = {"m": {"grad[*": "amplifies a libm rounding"}}
+        with mock.patch.dict(self.la.NO_TRUE_VALUE, excluded):
+            entry, why = self.la.truth_entry("m", "grad[2]", entries, self.h,
+                                             self.ref, self.got)
+            self.assertIsNone(entry)
+            self.assertEqual(why, "amplifies a libm rounding")
+        with mock.patch.dict(self.la.NO_TRUE_VALUE, {"m": {"wa *": "other"}}):
+            entry, why = self.la.truth_entry("m", "grad[2]", entries, self.h,
+                                             self.ref, self.got)
+            self.assertIsNone(why)
+            self.assertEqual(entry["bound"], 1)
 
     def test_reasons_state_their_distances_in_four_phrasings(self):
         stated = self.la.stated
