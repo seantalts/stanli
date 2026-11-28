@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -63,12 +64,14 @@ def expression(value, context):
     return visit(ast.parse(value, mode="eval").body)
 
 
-def enabled(item, event, heavy="true", ref="refs/heads/main"):
+def enabled(item, event, heavy="true", ref="refs/heads/main",
+            mac_replay="false"):
     return expression(item.get("if", "true"), {
         "github.event_name": event,
         "github.ref": ref,
         "needs.changes.outputs.heavy": heavy,
         "needs.changes.outputs.artifact_run": "",
+        "needs.changes.outputs.mac_replay": mac_replay,
         "matrix.runtime": "linux-x86_64",
         "matrix.plat": "manylinux_2_28_x86_64",
         "steps.bs-models.outputs.cache-hit": "true",
@@ -170,8 +173,108 @@ class CiPolicyTest(unittest.TestCase):
         self.assertEqual(workflow("rethinking.yml")["on"]["push"]["branches"], ["main"])
         self.assertNotIn("pull_request", workflow("dev-setup-windows.yml")["on"])
 
+    def test_differential_tests_run_in_their_own_job(self):
+        # The oracle build has its own job, on exactly the events and
+        # scopes of the build job. The gate and the release jobs need it.
+        build, oracle = self.jobs["build"], self.jobs["oracle"]
+        self.assertIn("changes", oracle["needs"])
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            for heavy in ("true", "false"):
+                with self.subTest(event=event, heavy=heavy):
+                    self.assertEqual(enabled(oracle, event, heavy),
+                                     enabled(build, event, heavy))
+        self.assertTrue(enabled(oracle, "push", ref="refs/tags/v1.0.0"))
+        self.assertEqual(oracle["container"]["image"],
+                         "ghcr.io/seantalts/stanli-manylinux:2_28-x86_64")
+        names = [step.get("name") for step in build["steps"]]
+        self.assertNotIn("Differential tests against Stan Math", names)
+        self.assertNotIn("build-oracle", json.dumps(build))
+        step = self.step("oracle", "Differential tests against Stan Math")
+        self.assertTrue(enabled(step, "pull_request"))
+        self.assertIn("-L '^(debug_switches|stan_math_oracle)$'", step["run"])
+        self.assertIn("ccache -s", self.jobs["oracle"]["steps"][-1]["run"])
+        self.assertEqual(self.jobs["oracle"]["steps"][-1]["if"], "always()")
+        for job in ("pr-gate", "publish", "runtime-release",
+                    "dev-runtime-release"):
+            with self.subTest(job=job):
+                self.assertIn("oracle", self.jobs[job]["needs"])
+
+    def test_sanitizers_need_only_the_jobs_whose_artifacts_they_use(self):
+        # A matrix need waits for every leg, and the sanitizers use only
+        # the stock stanc and the portable compiler.
+        uploads = [name for name, job in self.jobs.items()
+                   for step in job.get("steps", [])
+                   if "upload-artifact" in step.get("uses", "")
+                   and step.get("with", {}).get("name") == "stanc-linux-x86_64"]
+        self.assertEqual(uploads, ["stanc-linux"])
+        producer = self.jobs["stanc-linux"]
+        self.assertEqual(producer["container"]["image"],
+                         self.jobs["oracle"]["container"]["image"])
+        for name in ("asan", "tsan"):
+            job = self.jobs[name]
+            with self.subTest(job=name):
+                self.assertEqual(sorted(job["needs"]),
+                                 ["browser-compiler", "stanc-linux"])
+                for event in ("pull_request", "push", "schedule",
+                              "workflow_dispatch"):
+                    for ref in ("refs/heads/main", "refs/tags/v1.0.0"):
+                        if enabled(job, event, ref=ref):
+                            self.assertTrue(enabled(producer, event, ref=ref))
+                            self.assertTrue(enabled(self.jobs["browser-compiler"],
+                                                    event, ref=ref))
+        # The nightly fuzz job downloads the same artifact from a main push.
+        for event in ("push", "schedule"):
+            self.assertTrue(enabled(producer, event))
+
+    @staticmethod
+    def render(text, context):
+        """A key with its expressions evaluated and its hashes named."""
+        context = dict({"steps.toolchain.outputs.id": "FP",
+                        "matrix.plat": "manylinux_2_28_x86_64"}, **context)
+
+        def value(match):
+            inner = re.sub(r"hashFiles\(([^)]*)\)",
+                           lambda call: repr("HASH(" + re.sub(r"\s+", "", call[1])
+                                             .replace("'", "") + ")"),
+                           match[1])
+            return str(expression(inner, context))
+        return re.sub(r"\$\{\{(.*?)\}\}", value, text).strip()
+
+    def cache_step(self, steps, name):
+        return next(step for step in steps if step.get("name") == name)
+
+    def test_oracle_objects_have_their_own_cache_that_the_seed_fills(self):
+        restore = self.cache_step(self.jobs["oracle"]["steps"],
+                                  "Restore the oracle compiler cache")
+        build = self.cache_step(self.jobs["build"]["steps"],
+                                "Restore the compiler cache")
+        seed_steps = workflow("clang-ccache-seed.yml")["jobs"]["seed"]["steps"]
+        seed = self.cache_step(seed_steps, "Restore the oracle compiler cache")
+        seed_rel = self.cache_step(seed_steps, "Restore the PR compiler cache")
+        # The path is part of the cache version, so the seed and the job
+        # must name the same directory, and it must not be build-rel's.
+        self.assertEqual(restore["with"]["path"], seed["with"]["path"])
+        self.assertNotEqual(restore["with"]["path"], build["with"]["path"])
+        self.assertEqual(seed_rel["with"]["path"], build["with"]["path"])
+        pr = {"github.event_name": "pull_request"}
+        push = {"github.event_name": "push"}
+
+        render = self.render
+
+        # The PR key of the job is the key that the seed saves.
+        self.assertEqual(render(restore["with"]["key"], pr),
+                         render(seed["with"]["key"], pr))
+        prefixes = [render(item["with"]["restore-keys"], context)
+                    for item in (restore, build) for context in (pr, push)]
+        for oracle in prefixes[:2]:
+            for rel in prefixes[2:]:
+                self.assertFalse(oracle.startswith(rel) or rel.startswith(oracle),
+                                 (oracle, rel))
+        self.assertEqual(render(seed_rel["with"]["key"], pr),
+                         render(build["with"]["key"], pr))
+
     def scope(self, paths, main_diff=(), gh_fails=False,
-              jobs="build (manylinux_2_28_x86_64)|portable browser compiler",
+              jobs="build (manylinux_2_28_x86_64)|differential tests against Stan Math|portable browser compiler",
               artifacts="runtime-linux-x86_64 r-oracle-cli-linux-x86_64 browser-compilers"):
         """Run the classifier with git and gh replaced by fixtures.
 
@@ -210,28 +313,56 @@ class CiPolicyTest(unittest.TestCase):
             return dict(line.split("=", 1) for line in output.read_text().split())
 
     def test_changed_files_select_the_correct_validation_path(self):
+        # (paths, heavy, mac_replay)
         cases = [
-            ([], "false"),
-            (["AGENTS.md", "README.md", "docs/design.md"], "false"),
-            (["notes/performance/results.json", "notes/probe.patch"], "false"),
-            (["docs/internal/archive/plans/plan.md", "web/index.html"], "false"),
-            (["runtime/src/executor.cpp"], "true"),
-            (["compiler/ocaml/portable_mir.ml"], "true"),
-            (["r/inst/js/stanc.js"], "true"),
-            (["r/R/fit.R", "tests/fixtures/example.stan"], "true"),
-            (["tests/fixtures/example.stan"], "true"),
-            (["docs/internal/artifacts/corpus-refs.json.gz"], "true"),
-            ([".github/workflows/wheels.yml"], "true"),
-            (["README.md", "unknown/new-file"], "true"),
+            ([], "false", "false"),
+            (["AGENTS.md", "README.md", "docs/design.md"], "false", "false"),
+            (["notes/performance/results.json", "notes/probe.patch"], "false", "false"),
+            (["docs/internal/archive/plans/plan.md", "web/index.html"], "false", "false"),
+            (["runtime/src/executor.cpp"], "true", "true"),
+            (["compiler/ocaml/portable_mir.ml"], "true", "true"),
+            (["r/inst/js/stanc.js"], "true", "false"),
+            (["r/R/fit.R", "tests/fixtures/example.stan"], "true", "false"),
+            (["tests/fixtures/example.stan"], "true", "false"),
+            (["docs/internal/artifacts/corpus-refs.json.gz"], "true", "true"),
+            ([".github/workflows/wheels.yml"], "true", "true"),
+            (["README.md", "unknown/new-file"], "true", "false"),
+            (["python/stanli/__init__.py", "tests/test_python.py"], "true", "false"),
         ]
-        for paths, expected in cases:
+        # Every path that can change a value of the macOS arm64 replay, or
+        # the replay itself.
+        for path in ("runtime/include/stanli/capi.h", "compiler/native/dune",
+                     "CMakeLists.txt", "cmake/StanliEmbed.cmake",
+                     "deps/pins.env", "deps/fetch.sh",
+                     "tools/stanc_embed/install_overlay.sh",
+                     "tools/stanli_check.cpp", "tools/stanc_process.cpp",
+                     "tools/interp_oracle.hpp", "tests/cross_path.hpp",
+                     "tests/env_helpers.hpp", "tests/tbb_stub.cpp",
+                     "tools/verify_refs.py", "tools/corpus_inventory.py",
+                     "tools/check_status.py", "tools/toolchain.py",
+                     "tools/gen_fixtures.py", "tools/hp/metrics.py",
+                     "tests/ulp_ledger.json",
+                     "docs/internal/artifacts/corpus-refs-darwin-x86_64.json.gz",
+                     ".github/macos/build-ocaml-zstd.sh",
+                     ".github/actions/stanc-embed/action.yml",
+                     ".github/workflows/wheels.yml", "tools/dev_setup.sh",
+                     "harnesses/conformance/build_stanc.sh"):
+            cases.append(([path], "true", "true"))
+        # The replay reads every local corpus as well as posteriordb, and
+        # only some of their references store the hashes of their inputs.
+        sys.path.insert(0, str(ROOT / "tools"))
+        from corpus_inventory import LOCAL_COLLECTIONS
+        for collection in LOCAL_COLLECTIONS + ("educational", "regressions"):
+            cases.append(([f"tests/{collection}/model.stan"], "true", "true"))
+        for paths, heavy, mac_replay in cases:
             with self.subTest(paths=paths):
                 self.assertEqual(self.scope(paths, main_diff=paths),
-                                 {"heavy": expected, "artifact_run": ""})
+                                 {"heavy": heavy, "artifact_run": "",
+                                  "mac_replay": mac_replay})
 
     def test_r_only_changes_reuse_a_matching_main_run(self):
-        reuse = {"heavy": "false", "artifact_run": "101"}
-        full = {"heavy": "true", "artifact_run": ""}
+        reuse = {"heavy": "false", "artifact_run": "101", "mac_replay": "false"}
+        full = {"heavy": "true", "artifact_run": "", "mac_replay": "false"}
         for paths in (["r/R/fit.R"], ["r/R/fit.R", "README.md", "r/tests/t.R"]):
             with self.subTest(paths=paths):
                 self.assertEqual(self.scope(paths, main_diff=paths + ["docs/x.md"]),
@@ -240,8 +371,9 @@ class CiPolicyTest(unittest.TestCase):
             "main differs outside r/": {"main_diff": ["r/R/fit.R", "runtime/src/a.cpp"]},
             "main differs in the bundled compiler": {"main_diff": ["r/inst/js/stanc.js"]},
             "lookup fails": {"gh_fails": True},
-            "main build failed": {"jobs": "portable browser compiler"},
-            "main compiler failed": {"jobs": "build (manylinux_2_28_x86_64)"},
+            "main build failed": {"jobs": "differential tests against Stan Math|portable browser compiler"},
+            "main differential tests failed": {"jobs": "build (manylinux_2_28_x86_64)|portable browser compiler"},
+            "main compiler failed": {"jobs": "build (manylinux_2_28_x86_64)|differential tests against Stan Math"},
             "artifact expired": {"artifacts": "runtime-linux-x86_64 browser-compilers"},
         }.items():
             with self.subTest(name):
@@ -259,7 +391,7 @@ class CiPolicyTest(unittest.TestCase):
                     "needs.build.result": build,
                     "needs.browser-compiler.result": build}), expected)
 
-    def gate(self, heavy, results, artifact_run=""):
+    def gate(self, heavy, results, artifact_run="", mac_replay="false"):
         job = self.jobs["pr-gate"]
         # Every dependency belongs to this required status, including Windows,
         # R, and producer parity; a failed prerequisite still schedules it.
@@ -267,7 +399,8 @@ class CiPolicyTest(unittest.TestCase):
         self.assertIn("always()", job["if"])
         step = job["steps"][0]
         context = {"needs.changes.outputs.heavy": heavy,
-                   "needs.changes.outputs.artifact_run": artifact_run}
+                   "needs.changes.outputs.artifact_run": artifact_run,
+                   "needs.changes.outputs.mac_replay": mac_replay}
         context.update({"needs." + key + ".result": value
                         for key, value in results.items()})
         env = dict(os.environ)
@@ -279,6 +412,8 @@ class CiPolicyTest(unittest.TestCase):
         for heavy in ("true", "false"):
             expected = {"changes": "success", "static_checks": "success",
                         "build": "success" if heavy == "true" else "skipped",
+                        "oracle": "success" if heavy == "true" else "skipped",
+                        "mac-replay": "skipped",
                         "windows": "success" if heavy == "true" else "skipped",
                         "browser-compiler": "success" if heavy == "true" else "skipped",
                         "r-tests": "success" if heavy == "true" else "skipped",
@@ -295,9 +430,67 @@ class CiPolicyTest(unittest.TestCase):
             for invalid_scope in ("", "unknown"):
                 self.assertNotEqual(self.gate(invalid_scope, expected), 0)
 
+    def test_required_gate_needs_the_mac_replay_when_it_was_selected(self):
+        heavy = {"changes": "success", "static_checks": "success",
+                 "build": "success", "oracle": "success",
+                 "mac-replay": "success", "windows": "success",
+                 "browser-compiler": "success", "r-tests": "success",
+                 "stanc-windows": "success", "windows-compiler": "success",
+                 "stanc-embed-windows": "success"}
+        self.assertEqual(self.gate("true", heavy, mac_replay="true"), 0)
+        for result in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(result=result):
+                self.assertNotEqual(self.gate(
+                    "true", dict(heavy, **{"mac-replay": result}),
+                    mac_replay="true"), 0)
+        # A replay that ran although nothing selected it, a scope that
+        # claims a replay without the full build, or no answer at all.
+        self.assertNotEqual(self.gate("true", heavy, mac_replay="false"), 0)
+        for invalid in ("", "unknown"):
+            self.assertNotEqual(self.gate("true", heavy, mac_replay=invalid), 0)
+        docs = dict({name: "skipped" for name in heavy},
+                    changes="success", static_checks="success")
+        self.assertNotEqual(self.gate("false", docs, mac_replay="true"), 0)
+
+    def test_mac_replay_runs_on_selected_pull_requests_only(self):
+        job = self.jobs["mac-replay"]
+        self.assertIn("changes", job["needs"])
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            for selected in ("true", "false"):
+                with self.subTest(event=event, selected=selected):
+                    self.assertEqual(
+                        enabled(job, event, mac_replay=selected),
+                        event == "pull_request" and selected == "true")
+        build_leg = json.loads(re.search(
+            r"\|\| '(\[.*?\])'", self.jobs["build"]["strategy"]["matrix"]["include"])[1])
+        arm64 = next(leg for leg in build_leg if leg["plat"] == "macosx_11_0_arm64")
+        self.assertEqual(job["runs-on"], arm64["os"])
+        self.assertEqual(job["env"]["MACOSX_DEPLOYMENT_TARGET"], arm64["macos_target"])
+        replay = self.step("mac-replay", "Corpus verification against CmdStan references")
+        self.assertIn("python3 tools/verify_refs.py deps/posteriordb \\\n"
+                      "  --check build-rel/stanli_check --jobs 4",
+                      self.step("build", "Corpus verification against CmdStan references")["run"])
+        self.assertEqual(replay["run"].strip(),
+                         "python3 tools/verify_refs.py deps/posteriordb "
+                         "--check build-rel/stanli_check --jobs 4")
+        # main's arm64 cache, read and never written.
+        uses = [step.get("uses", "") for step in job["steps"]]
+        self.assertFalse(any(use.startswith("actions/cache/save") for use in uses))
+        restore = self.cache_step(job["steps"], "Restore the compiler cache")
+        self.assertTrue(restore["uses"].startswith("actions/cache/restore@"))
+        build = self.cache_step(self.jobs["build"]["steps"], "Restore the compiler cache")
+        self.assertEqual(restore["with"]["path"], build["with"]["path"])
+        render = self.render
+        main_context = {"github.event_name": "push", "matrix.plat": "macosx_11_0_arm64"}
+        pr_context = {"github.event_name": "pull_request"}
+        for field in ("key", "restore-keys"):
+            self.assertEqual(render(restore["with"][field], pr_context),
+                             render(build["with"][field], main_context))
+
     def test_required_gate_for_r_only_needs_the_r_tests(self):
         expected = {"changes": "success", "static_checks": "success",
-                    "build": "skipped", "windows": "skipped",
+                    "build": "skipped", "oracle": "skipped",
+                    "mac-replay": "skipped", "windows": "skipped",
                     "browser-compiler": "skipped", "r-tests": "success",
                     "stanc-windows": "skipped", "windows-compiler": "skipped",
                     "stanc-embed-windows": "skipped"}
@@ -485,7 +678,7 @@ class DevRuntimeReleaseTest(unittest.TestCase):
         # A skipped need would skip the release too.
         needs = self.job["needs"]
         self.assertNotIn("stanr", needs)
-        for name in ("static_checks", "build", "windows", "wasm-webr",
+        for name in ("static_checks", "build", "oracle", "windows", "wasm-webr",
                      "r-tests", "r-platform-tests"):
             with self.subTest(need=name):
                 self.assertIn(name, needs)

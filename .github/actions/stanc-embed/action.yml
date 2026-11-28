@@ -1,0 +1,195 @@
+name: Embedded stanc3
+description: >-
+  Restore the embedded stanc3 object and the stock stanc beside it, or build
+  them from the pinned source when the cache misses, then check their
+  provenance. Several jobs embed the compiler, and they share these steps so
+  that their cache keys and checks cannot drift apart.
+inputs:
+  plat:
+    description: The platform tag of the build, such as manylinux_2_28_x86_64.
+    required: true
+  opam-arch:
+    description: The architecture name of the opam release binary, such as x86_64-linux.
+    required: true
+  key:
+    description: The stanc-embed cache key, which the caller computes with hashFiles.
+    required: true
+  setup-hash:
+    description: hashFiles of the files that define the OCaml toolchain build.
+    required: true
+  overlay-hash:
+    description: hashFiles of stanli's compiler overlay.
+    required: true
+outputs:
+  cache-hit:
+    description: Whether the finished object came from the cache.
+    value: ${{ steps.stanc-cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    # The caller restores the vendored dependencies first. The order is a
+    # second line of defense in addition to giving deps/stanc3 exactly one
+    # cache owner. A hit skips the expensive opam/source build below; the
+    # caml headers accompany it because no opam switch then exists.
+    - name: Restore the embedded stanc3 object
+      id: stanc-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          deps/stanc3/embed
+          deps/stanc3/stanc
+          deps/stanc3/stanc.src
+        key: ${{ inputs.key }}
+
+    # Finished artifacts remain exact-keyed. On a miss, reuse the expensive
+    # OCaml switch independently of edits to our compiler overlay. Use an
+    # explicit root: HOME differs between container shells and JS actions.
+    - name: Identify the stanc3 build toolchain
+      id: stanc-toolchain
+      shell: bash
+      env:
+        PLAT: ${{ inputs.plat }}
+        SETUP_HASH: ${{ inputs.setup-hash }}
+        OVERLAY_HASH: ${{ inputs.overlay-hash }}
+        HIT: ${{ steps.stanc-cache.outputs.cache-hit }}
+      run: |
+        echo "os=$RUNNER_OS" >> "$GITHUB_OUTPUT"
+        echo "logs=$RUNNER_TEMP/stanli-ocaml-build.log" >> "$GITHUB_OUTPUT"
+        if [ "$HIT" = true ] || [ "$RUNNER_OS" != Linux ]; then exit 0; fi
+        echo "OPAMROOT=$GITHUB_WORKSPACE/.ci-opam" >> "$GITHUB_ENV"
+        fingerprint=$({ cc --version; ld --version; ldd --version; } | sha256sum | cut -d' ' -f1)
+        toolchain="$PLAT-$fingerprint-$STANC3_SRC_SHA-ocaml$OCAML_VERSION-opam$OPAM_VERSION-$SETUP_HASH"
+        echo "opam-key=stanc-toolchain-v1-$toolchain" >> "$GITHUB_OUTPUT"
+        echo "dune-prefix=stanc-dune-v1-$toolchain-" >> "$GITHUB_OUTPUT"
+        echo "dune-key=stanc-dune-v1-$toolchain-$OVERLAY_HASH" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the OCaml toolchain
+      if: steps.stanc-cache.outputs.cache-hit != 'true' && steps.stanc-toolchain.outputs.os == 'Linux'
+      id: opam-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: .ci-opam
+        key: ${{ steps.stanc-toolchain.outputs.opam-key }}
+
+    # Dune validates changed inputs itself. A prefix hit can reuse compiled
+    # upstream modules after an overlay edit, but never supplies final artifacts.
+    - name: Restore the incremental stanc3 build
+      if: steps.stanc-cache.outputs.cache-hit != 'true' && steps.stanc-toolchain.outputs.os == 'Linux'
+      id: stanc-build-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: deps/stanc3-src
+        key: ${{ steps.stanc-toolchain.outputs.dune-key }}
+        restore-keys: ${{ steps.stanc-toolchain.outputs.dune-prefix }}
+
+    # The pinned release binary, not install.sh: the installer prompts for
+    # its target directory and takes no positional argument, so it is not
+    # usable unattended. A warm artifact cache does not need opam at all.
+    #
+    # This runs inside manylinux, whose curl predates --retry-all-errors.
+    # Use a portable outer retry loop so connection resets are retried too.
+    - name: Install opam
+      if: steps.stanc-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        OPAM_ARCH: ${{ inputs.opam-arch }}
+      run: |
+        url=https://github.com/ocaml/opam/releases/download
+        for attempt in 1 2 3 4 5; do
+          if curl -fsSL -o /tmp/opam \
+            "$url/$OPAM_VERSION/opam-$OPAM_VERSION-$OPAM_ARCH"; then
+            break
+          fi
+          [ "$attempt" -lt 5 ] || exit 1
+          sleep $((attempt * 2))
+        done
+        chmod +x /tmp/opam
+        sudo install -m 755 /tmp/opam /usr/local/bin/opam 2>/dev/null ||
+          install -m 755 /tmp/opam /usr/local/bin/opam
+        opam --version
+
+    - name: Build deployment-compatible zstd for OCaml tools
+      if: steps.stanc-toolchain.outputs.os == 'macOS' && steps.stanc-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        prefix="$RUNNER_TEMP/stanli-ocaml-zstd"
+        bash .github/macos/build-ocaml-zstd.sh "$prefix"
+        echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+
+    - name: Build the embedded stanc3 object
+      if: steps.stanc-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        OPAMYES: '1'
+      run: |
+        # The stanc-embed cache missed, so any object on disk came from
+        # another cache and is stale by definition.
+        rm -rf deps/stanc3/embed
+        rm -f deps/stanc3/stanc deps/stanc3/stanc.src
+        # Remove old untracked overlay sources (including deleted modules),
+        # retaining Dune's dependency-checked build state. The builder resets
+        # tracked sources to the exact pin before applying this overlay.
+        if [ -d deps/stanc3-src/.git ]; then
+          git -C deps/stanc3-src clean -ffd -e _build
+        fi
+        if [ "$(uname -s)" = Darwin ]; then
+          # OPAMKEEPLOGS does not prevent successful package logs from
+          # being deleted. Stream their complete output into the retained
+          # setup log; the hostdeps-v2 key forces this diagnostic rebuild.
+          export OPAMVERBOSE=1
+        fi
+        opam init --bare --disable-sandboxing --no-setup -y
+        ./tools/dev_setup.sh --embed --no-build 2>&1 | tee "$RUNNER_TEMP/stanli-ocaml-build.log"
+        if [ "$(uname -s)" = Darwin ]; then
+          config="$(opam var lib --switch=$OPAM_SWITCH)/ocaml/Makefile.config"
+          grep '^ZSTD_LIBS=' "$config" | grep -F -- "$RUNNER_TEMP/stanli-ocaml-zstd/lib"
+        fi
+
+    - name: Retain macOS OCaml build logs
+      if: always() && steps.stanc-toolchain.outputs.os == 'macOS' && steps.stanc-cache.outputs.cache-hit != 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: macos-ocaml-build-logs-${{ inputs.plat }}
+        path: |
+          ~/.opam/log/*.out
+          ${{ steps.stanc-toolchain.outputs.logs }}
+        if-no-files-found: error
+        include-hidden-files: true
+
+    - name: Validate the embedded stanc3 object
+      shell: bash
+      run: |
+        source tools/stanc_embed/provenance.sh
+        embed_dir=$(stanc_embed_dir)
+        stanc_embed_artifact_matches "$embed_dir/stanc_embed.o" \
+          "$STANC3_SRC_SHA" "$OPAM_SWITCH"
+        test -x "$embed_dir/stanli-vectorize-probe"
+        stanc_embed_artifact_matches \
+          "$embed_dir/stanli-vectorize-probe" \
+          "$STANC3_SRC_SHA" "$OPAM_SWITCH"
+        for symbol in caml_c_thread_register caml_c_thread_unregister; do
+          nm -g "$embed_dir/stanc_embed.o" | awk -v wanted="$symbol" '
+            ($NF == wanted || $NF == "_" wanted) &&
+                $(NF - 1) ~ /^[Tt]$/ { found = 1 }
+            END { exit found ? 0 : 1 }
+          ' || {
+            echo "embedded compiler lacks ${symbol}" >&2
+            exit 1
+          }
+        done
+
+    # Save as soon as compiler validation succeeds, even if later runtime
+    # tests fail or the job is cancelled. PR writes stay scoped to that PR.
+    - name: Save the OCaml toolchain
+      if: steps.stanc-cache.outputs.cache-hit != 'true' && steps.stanc-toolchain.outputs.os == 'Linux' && steps.opam-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: .ci-opam
+        key: ${{ steps.opam-cache.outputs.cache-primary-key }}
+
+    - name: Save the incremental stanc3 build
+      if: steps.stanc-cache.outputs.cache-hit != 'true' && steps.stanc-toolchain.outputs.os == 'Linux' && steps.stanc-build-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: deps/stanc3-src
+        key: ${{ steps.stanc-build-cache.outputs.cache-primary-key }}

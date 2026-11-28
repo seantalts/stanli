@@ -375,5 +375,22 @@ class LedgerTest(unittest.TestCase):
                          {"e.stan": {"status": "unsupported", "cause": "no"}})
 
 
+
+class ShardTest(unittest.TestCase):
+    def test_the_shards_select_every_model_exactly_once(self):
+        models = [f"dir{i % 7}/model_{i}.stan" for i in range(1390)]
+        for count in (1, 2, 16, 17):
+            with self.subTest(count=count):
+                shards = [g.shard_models(models, f"{index}/{count}")
+                          for index in range(count)]
+                chosen = [model for shard in shards for model in shard]
+                self.assertEqual(sorted(chosen), sorted(models))
+                sizes = [len(shard) for shard in shards]
+                self.assertLessEqual(max(sizes) - min(sizes), 1)
+
+    def test_no_shard_selects_every_model(self):
+        self.assertEqual(g.shard_models(["a", "b"], ""), ["a", "b"])
+
+
 if __name__ == "__main__":
     unittest.main()

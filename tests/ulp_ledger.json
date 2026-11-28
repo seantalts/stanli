@@ -26,14 +26,14 @@
      "grad[2]": {
       "bound": 16,
       "closer": "unknown",
-      "reason": "measured on Darwin arm64; the adjoint ODE sensitivity in the combined rate gradient, as VALUE_ULP_LIMITS records; both callback engines agree"
+      "reason": "measured on Darwin arm64; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
      }
     },
     "nested_callback_contexts_fallback": {
      "grad[2]": {
       "bound": 16,
       "closer": "unknown",
-      "reason": "measured on Darwin arm64; the adjoint ODE sensitivity in the combined rate gradient, as VALUE_ULP_LIMITS records; both callback engines agree"
+      "reason": "measured on Darwin arm64; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
      }
     }
    },
@@ -137,10 +137,10 @@
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 2, CmdStan 28 scaled ULP from the true value; stanli is at least as close to it"
      },
-     "wa alpha.4": {
-      "bound": 14,
+     "wa": {
+      "bound": 896,
       "closer": "cmdstan",
-      "reason": "measured on Darwin arm64; 80-digit value at point 0: stanli 11, CmdStan 3 scaled ULP from it; logit of the constrained probability, which equals the parameter; stanli's e/(1+e) puts p 0.64 ULP from the true value and CmdStan's 1/(1+exp(-x)) 0.36 ULP, and logit multiplies that by about 16; neither formula is closer over a wider range of inputs"
+      "reason": "measured on Darwin arm64; logit_p is the logit of probabilities with a lower and upper bound; stanli's lower and upper bound transform uses e/(1+e) for a container in write_array, where CmdStan's double code uses the inverse logit that branches on the sign; a fix is planned, and logit multiplies the difference; at point 0 logit_p.16.4 is 733.5 (stanli) and 162.5 (CmdStan) ULP of its own size from the 80-digit value, and over the 59 logit_p values over 10 the median is 11.5 (stanli) and 3.8 (CmdStan); the generated quantities depend on bernoulli_rng, so the entry has no true value; 60 wa values over 10"
      }
     },
     "Mth_model": {
@@ -154,10 +154,10 @@
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 3, CmdStan 24 scaled ULP from the true value; stanli is at least as close to it"
      },
-     "wa mean_lp.4": {
-      "bound": 14,
+     "wa": {
+      "bound": 7168,
       "closer": "cmdstan",
-      "reason": "measured on Darwin arm64; 80-digit value at point 0: stanli 11, CmdStan 3 scaled ULP from it; logit of the constrained probability, which equals the parameter; stanli's e/(1+e) puts p 0.64 ULP from the true value and CmdStan's 1/(1+exp(-x)) 0.36 ULP, and logit multiplies that by about 16; neither formula is closer over a wider range of inputs"
+      "reason": "measured on Darwin arm64; logit_p is the logit of probabilities with a lower and upper bound; stanli's lower and upper bound transform uses e/(1+e) for a container in write_array, where CmdStan's double code uses the inverse logit that branches on the sign; a fix is planned, and logit multiplies the difference; at point 0 logit_p.1.4 is 5206.4 (stanli) and 1961.6 (CmdStan) ULP of its own size from the 80-digit value, and over the 92 logit_p values over 10 the median is 11.0 (stanli) and 4.7 (CmdStan); the generated quantities depend on bernoulli_rng, so the entry has no true value; 93 wa values over 10"
      }
     },
     "Survey_model": {
@@ -177,6 +177,13 @@
       "bound": 19,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 1, CmdStan 20 scaled ULP from the true value; stanli is at least as close to it"
+     }
+    },
+    "beeguts_guts_sd": {
+     "wa": {
+      "bound": 22,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64; log_lik is binomial_lpmf of survival probabilities from ode_rk45_tol at tolerances of 1e-8, and the engines' solutions differ in the last digits; the 80-digit evaluator does not implement ode_rk45_tol, so there is no true value; 22 wa values over 10"
      }
     },
     "ch11_m11_5": {
@@ -203,9 +210,9 @@
       "reason": "measured on Darwin arm64; stanli's neg_binomial_2_lpmf folds n * log(mu) - n * log(mu + phi) into -n * log1p(phi / mu) and computes the mu partial without cancellation, where Stan Math's forms lose bits; 80-digit reference at point 0: stanli 0.2, CmdStan 20.2 scaled ULP from the true value"
      },
      "wa": {
-      "bound": 44,
+      "bound": 56,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; log_lik is neg_binomial_2_lpmf, which stanli computes as -n * log1p(phi / mu) where Stan Math cancels n * log(mu) against n * log(mu + phi); 80-digit reference at point 0: log_lik.9 is 0.6 (stanli) and 43.4 (CmdStan) scaled ULP from the true value, and every log_lik value is within 1.1 in stanli; 10 wa values over 10"
+      "reason": "measured on Darwin arm64; log_lik is neg_binomial_2_lpmf, which stanli computes as -n * log1p(phi / mu) where Stan Math cancels n * log(mu) against n * log(mu + phi); at point 1 log_lik.3 is 1.3 (stanli) and 54.7 (CmdStan) ULP of its own size from the 80-digit value; 10 wa values over 10"
      }
     },
     "ch12_m12_3": {
@@ -481,6 +488,11 @@
       "bound": 22,
       "closer": "unknown",
       "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit run timed out"
+     },
+     "wa": {
+      "bound": 393,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64; popcov is crossprod(x) / (rows(x) - 1) of normal_rng draws, and its off-diagonal elements are sums whose terms cancel; the value depends on normal_rng, so there is no true value; 40 wa values over 10"
      }
     },
     "diamonds": {
@@ -522,17 +534,47 @@
      }
     },
     "ecoensemble_hierarchical_withdrivers": {
+     "wa AR_params.13": {
+      "bound": 16,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; ind_st_ar_param, ind_st_ar_param_dri and AR_params are 2 * raw - 1, where raw has a lower and upper bound; stanli's lower and upper bound transform uses e/(1+e) for a container in write_array, where CmdStan's double code uses the inverse logit that branches on the sign; a fix is planned; the subtraction cancels about 3 bits; the 80-digit evaluator has no cov_matrix transform, so the true value tanh(u / 2) was computed with mpmath from the point's coordinate u = 0.15000000000000005: at point 0 AR_params.13 is 10.3 (stanli) and 5.7 (CmdStan) ULP of its own size from it"
+     },
+     "wa AR_params.6": {
+      "bound": 16,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; ind_st_ar_param, ind_st_ar_param_dri and AR_params are 2 * raw - 1, where raw has a lower and upper bound; stanli's lower and upper bound transform uses e/(1+e) for a container in write_array, where CmdStan's double code uses the inverse logit that branches on the sign; a fix is planned; the subtraction cancels about 3 bits; the 80-digit evaluator has no cov_matrix transform, so the true value tanh(u / 2) was computed with mpmath from the point's coordinate u = 0.15000000000000005: at point 0 AR_params.6 is 10.3 (stanli) and 5.7 (CmdStan) ULP of its own size from it"
+     },
+     "wa ind_st_ar_param.1.2": {
+      "bound": 16,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; ind_st_ar_param, ind_st_ar_param_dri and AR_params are 2 * raw - 1, where raw has a lower and upper bound; stanli's lower and upper bound transform uses e/(1+e) for a container in write_array, where CmdStan's double code uses the inverse logit that branches on the sign; a fix is planned; the subtraction cancels about 3 bits; the 80-digit evaluator has no cov_matrix transform, so the true value tanh(u / 2) was computed with mpmath from the point's coordinate u = 0.15000000000000005: at point 0 ind_st_ar_param.1.2 is 10.3 (stanli) and 5.7 (CmdStan) ULP of its own size from it"
+     },
      "wa ind_st_ar_param_dri.3.1": {
       "bound": 16,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit evaluator covers lp and gradient only"
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; ind_st_ar_param, ind_st_ar_param_dri and AR_params are 2 * raw - 1, where raw has a lower and upper bound; stanli's lower and upper bound transform uses e/(1+e) for a container in write_array, where CmdStan's double code uses the inverse logit that branches on the sign; a fix is planned; the subtraction cancels about 3 bits; the 80-digit evaluator has no cov_matrix transform, so the true value tanh(u / 2) was computed with mpmath from the point's coordinate u = 0.15000000000000005: at point 0 ind_st_ar_param_dri.3.1 is 10.3 (stanli) and 5.7 (CmdStan) ULP of its own size from it"
      }
     },
     "ecoensemble_hierarchical_withdrivers_conj": {
+     "wa AR_params.13": {
+      "bound": 16,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; ind_st_ar_param, ind_st_ar_param_dri and AR_params are 2 * raw - 1, where raw has a lower and upper bound; stanli's lower and upper bound transform uses e/(1+e) for a container in write_array, where CmdStan's double code uses the inverse logit that branches on the sign; a fix is planned; the subtraction cancels about 3 bits; the 80-digit evaluator has no cov_matrix transform, so the true value tanh(u / 2) was computed with mpmath from the point's coordinate u = 0.15000000000000005: at point 0 AR_params.13 is 10.3 (stanli) and 5.7 (CmdStan) ULP of its own size from it"
+     },
+     "wa AR_params.6": {
+      "bound": 16,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; ind_st_ar_param, ind_st_ar_param_dri and AR_params are 2 * raw - 1, where raw has a lower and upper bound; stanli's lower and upper bound transform uses e/(1+e) for a container in write_array, where CmdStan's double code uses the inverse logit that branches on the sign; a fix is planned; the subtraction cancels about 3 bits; the 80-digit evaluator has no cov_matrix transform, so the true value tanh(u / 2) was computed with mpmath from the point's coordinate u = 0.15000000000000005: at point 0 AR_params.6 is 10.3 (stanli) and 5.7 (CmdStan) ULP of its own size from it"
+     },
+     "wa ind_st_ar_param.1.2": {
+      "bound": 16,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; ind_st_ar_param, ind_st_ar_param_dri and AR_params are 2 * raw - 1, where raw has a lower and upper bound; stanli's lower and upper bound transform uses e/(1+e) for a container in write_array, where CmdStan's double code uses the inverse logit that branches on the sign; a fix is planned; the subtraction cancels about 3 bits; the 80-digit evaluator has no cov_matrix transform, so the true value tanh(u / 2) was computed with mpmath from the point's coordinate u = 0.15000000000000005: at point 0 ind_st_ar_param.1.2 is 10.3 (stanli) and 5.7 (CmdStan) ULP of its own size from it"
+     },
      "wa ind_st_ar_param_dri.3.1": {
       "bound": 16,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit evaluator covers lp and gradient only"
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; ind_st_ar_param, ind_st_ar_param_dri and AR_params are 2 * raw - 1, where raw has a lower and upper bound; stanli's lower and upper bound transform uses e/(1+e) for a container in write_array, where CmdStan's double code uses the inverse logit that branches on the sign; a fix is planned; the subtraction cancels about 3 bits; the 80-digit evaluator has no cov_matrix transform, so the true value tanh(u / 2) was computed with mpmath from the point's coordinate u = 0.15000000000000005: at point 0 ind_st_ar_param_dri.3.1 is 10.3 (stanli) and 5.7 (CmdStan) ULP of its own size from it"
      }
     },
     "election88_full": {
@@ -569,9 +611,9 @@
       "reason": "measured on Darwin arm64; the 14-day generation-time PMF tail loses 7 digits in double (FAST_HP_CHECKED in tools/verify_refs.py); both engines are 2.0e+07 (stanli) and 2.0e+07 (CmdStan) scaled ULP from the 80-digit gradient at point 0; stanli moved 17 scaled ULP from CmdStan when the mean of 35 log Rt terms began to be added with compensation"
      },
      "wa": {
-      "bound": 24,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; the 14-day generation-time PMF tail loses 7 digits in double and the renewal recursion carries the error to infections; at point 0 infections.56 is 61660779 (stanli) and 61660798 (CmdStan) scaled ULP from the 80-digit value, so stanli is 19 closer; R centres log Rt on its mean over 35 values, which stanli adds with compensation, and is at most 2.4 (stanli) and 3.1 (CmdStan) scaled ULP from the 80-digit value; 9 wa values over 10"
+      "bound": 128,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; the 14-day generation-time PMF comes from differences of CDF values, which put gt_rev_pmf about 2.7e6 ULP from the 80-digit value in both engines, and the renewal recursion carries the error to infections, reports, obs_reports and r; at point 1 r.16 is 2449.6 (stanli) and 2577.6 (CmdStan) ULP of its own size from the 80-digit value; at point 0 both engines are more than 1e6 ULP from it in those variables; imputed_reports depends on poisson_rng, so the entry has no true value; 138 wa values over 10"
      }
     },
     "epinow2_estimate_secondary": {
@@ -596,6 +638,13 @@
       "bound": 19,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 2, CmdStan 21 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+     }
+    },
+    "examplemodels_covid_sens_spec": {
+     "wa logit_sens.3": {
+      "bound": 16,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; logit_sens is mu + sigma * x, which stanli rounds once and CmdStan twice; at point 1 logit_sens.3 is 2.7 (stanli) and 18.7 (CmdStan) ULP of its own size from the 80-digit value"
      }
     },
     "examplemodels_gp_fit_multi_output": {
@@ -650,45 +699,10 @@
       "closer": "unknown",
       "reason": "measured on Darwin arm64; cause not yet explained; the value comes from ode_bdf_tol at tolerances of 1e-8, which the 80-digit evaluator does not support"
      },
-     "wa C_ppc.18": {
-      "bound": 11,
+     "wa": {
+      "bound": 19,
       "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the value comes from ode_bdf_tol at tolerances of 1e-8; the 80-digit evaluator covers lp and gradient only"
-     },
-     "wa mu_C.10.1": {
-      "bound": 12,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the value comes from ode_bdf_tol at tolerances of 1e-8; the 80-digit evaluator covers lp and gradient only"
-     },
-     "wa mu_C.11.1": {
-      "bound": 13,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the value comes from ode_bdf_tol at tolerances of 1e-8; the 80-digit evaluator covers lp and gradient only"
-     },
-     "wa mu_C.15.1": {
-      "bound": 11,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the value comes from ode_bdf_tol at tolerances of 1e-8; the 80-digit evaluator covers lp and gradient only"
-     },
-     "wa mu_C.16.1": {
-      "bound": 13,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the value comes from ode_bdf_tol at tolerances of 1e-8; the 80-digit evaluator covers lp and gradient only"
-     },
-     "wa mu_C.18.1": {
-      "bound": 11,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the value comes from ode_bdf_tol at tolerances of 1e-8; the 80-digit evaluator covers lp and gradient only"
-     },
-     "wa mu_C.19.1": {
-      "bound": 11,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the value comes from ode_bdf_tol at tolerances of 1e-8; the 80-digit evaluator covers lp and gradient only"
-     },
-     "wa mu_C.20.1": {
-      "bound": 12,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the value comes from ode_bdf_tol at tolerances of 1e-8; the 80-digit evaluator covers lp and gradient only"
+      "reason": "measured on Darwin arm64; mu_C comes from ode_bdf_tol at tolerances of 1e-8, and C_ppc from lognormal_rng draws around it; the engines' ODE solutions differ in the last digits; the 80-digit evaluator does not implement ode_bdf_tol, so there is no true value; 18 wa values over 10"
      }
     },
     "examplemodels_probit_multi_good": {
@@ -745,6 +759,23 @@
       "bound": 493,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 8, CmdStan 485 scaled ULP from the true value; stanli is at least as close to it"
+     }
+    },
+    "hbayesdm_gng_m4": {
+     "wa Wgo.6.112": {
+      "bound": 45056,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; Wgo is qv_g + b + pi * sv, a sum whose terms cancel, and the learning rule that updates qv_g and sv reads rhoRew.6; stanli's rhoRew.6 is closer to the 80-digit value (0.2 against 0.8 ULP), and the cancellation amplifies the difference, so CmdStan is closer here by chance; at point 0 Wgo.6.112 is 76598.3 (stanli) and 31542.3 (CmdStan) ULP of its own size from the 80-digit value"
+     },
+     "wa Wgo.6.156": {
+      "bound": 16,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; Wgo is qv_g + b + pi * sv, a sum whose terms cancel, and the learning rule that updates qv_g and sv reads rhoRew.6; stanli's rhoRew.6 is closer to the 80-digit value (0.2 against 0.8 ULP), and the cancellation amplifies the difference, so CmdStan is closer here by chance; at point 0 Wgo.6.156 is 29.2 (stanli) and 13.2 (CmdStan) ULP of its own size from the 80-digit value"
+     },
+     "wa Wgo.6.201": {
+      "bound": 24,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; Wgo is qv_g + b + pi * sv, a sum whose terms cancel, and the learning rule that updates qv_g and sv reads rhoRew.6; stanli's rhoRew.6 is closer to the 80-digit value (0.2 against 0.8 ULP), and the cancellation amplifies the difference, so CmdStan is closer here by chance; at point 0 Wgo.6.201 is 34.6 (stanli) and 10.6 (CmdStan) ULP of its own size from the 80-digit value"
      }
     },
     "hier_2pl": {
@@ -921,9 +952,9 @@
     },
     "mlumr_survival_mspline_relaxed": {
      "wa": {
-      "bound": 128,
+      "bound": 256,
       "closer": "cmdstan",
-      "reason": "measured on Darwin arm64; 80-digit value at point 1: stanli 69.2, CmdStan 58.8 scaled ULP from it; loghr is the difference of two log hazards near 4.3, so one ULP of a log hazard is 64 scaled ULP; the log hazards come from dot products that stanli sums in packets and CmdStan in order, and stanli's are closer (0.42 vs 0.50 mean ULP over 600 dots); a correctly rounded log hazard still leaves up to 60 scaled ULP"
+      "reason": "measured on Darwin arm64; loghr is the difference of two log hazards near 4.3, so one ULP of a log hazard is many ULP of loghr; the log hazards come from dot products that stanli sums in packets and CmdStan in order, and stanli's are closer (0.42 against 0.50 mean ULP over 600 dots); at point 1 loghr_comparator.24 is 138.5 (stanli) and 117.5 (CmdStan) ULP of its own size from the 80-digit value; the cumhaz values and log_lik_agd.68 come from inputs that differ by 1 to 4 ULP and then cancel, and stanli is closer on 8 of the 10 of them; 47 wa values over 10"
      }
     },
     "mlumr_survival_relaxed": {
@@ -955,17 +986,22 @@
      }
     },
     "oncobayes2_blrm_exnex_combo3": {
+     "wa beta_EX_prob.2.1": {
+      "bound": 65,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; beta_EX_prob.2.1 is computed from log_norm, which is 0.3 ULP (stanli) and 2.3 ULP (CmdStan) from its 80-digit value, and a later subtraction cancels; at point 0 beta_EX_prob.2.1 is 8.4 (stanli) and 56.6 (CmdStan) ULP of its own size from the 80-digit value"
+     },
      "wa beta_EX_prob.2.2": {
       "bound": 14,
       "closer": "cmdstan",
-      "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit evaluator covers lp and gradient only; 80-digit value on 2026-11-23, at point 0: stanli 7.6, CmdStan 6.4 scaled ULP from it"
+      "reason": "measured on Darwin arm64; cause not yet explained; at point 0 beta_EX_prob.2.2 is 7.6 (stanli) and 6.4 (CmdStan) ULP of its own size from the 80-digit value"
      }
     },
     "one_comp_mm_elim_abs": {
      "wa": {
       "bound": 245,
       "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit evaluator covers lp and gradient only"
+      "reason": "measured on Darwin arm64; C comes from integrate_ode_bdf at its default tolerances, and C_ppc from lognormal_rng draws around it; the engines' ODE solutions differ in the last digits; the 80-digit evaluator does not implement integrate_ode_bdf, so there is no true value; 40 wa values over 10"
      }
     },
     "radon_county_intercept": {
@@ -1215,19 +1251,29 @@
    },
    "oncobayes2": {
     "oncobayes2_blrm_exnex_combo3": {
+     "wa beta_EX_prob.2.1": {
+      "bound": 65,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; beta_EX_prob.2.1 is computed from log_norm, which is 0.3 ULP (stanli) and 2.3 ULP (CmdStan) from its 80-digit value, and a later subtraction cancels; at point 0 beta_EX_prob.2.1 is 8.4 (stanli) and 56.6 (CmdStan) ULP of its own size from the 80-digit value"
+     },
      "wa beta_EX_prob.2.2": {
       "bound": 14,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained"
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; cause not yet explained; at point 0 beta_EX_prob.2.2 is 7.6 (stanli) and 6.4 (CmdStan) ULP of its own size from the 80-digit value"
      }
     }
    },
    "oncobayes2 --fixture-passes": {
     "oncobayes2_blrm_exnex_combo3": {
+     "wa beta_EX_prob.2.1": {
+      "bound": 65,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; beta_EX_prob.2.1 is computed from log_norm, which is 0.3 ULP (stanli) and 2.3 ULP (CmdStan) from its 80-digit value, and a later subtraction cancels; at point 0 beta_EX_prob.2.1 is 8.4 (stanli) and 56.6 (CmdStan) ULP of its own size from the 80-digit value"
+     },
      "wa beta_EX_prob.2.2": {
       "bound": 14,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; cause not yet explained"
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; cause not yet explained; at point 0 beta_EX_prob.2.2 is 7.6 (stanli) and 6.4 (CmdStan) ULP of its own size from the 80-digit value"
      }
     }
    },
@@ -1245,9 +1291,184 @@
       "closer": "stanli",
       "reason": "measured on Darwin arm64; the lp is checked against the exact lp of the recorded probe and case values, and at point 0 it cancels: its parts add up to 21 times |lp|, and a plain sum of std_normal's 360 squares alone rounds by 80.1 ULP of lp; stanli is 37.7 and CmdStan's recorded lp 45.7 ULP from that exact value"
      }
+    },
+    "density_signatures_04": {
+     "wa generated_quantities_result.318": {
+      "bound": 512,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; case 318 is beta_proportion_lpdf(y | mu, 2) with y = [inv_logit(0.01 seed), inv_logit(0.02 seed)] and mu = y[1]; y is near 0.5, where the density is near 0, so terms of about 1e-6 to 1e-4 cancel to a result of 1e-7 to 1e-5, and the two engines' results differ by less than 0.01 ULP of 0.25; the true value computed with mpmath at 80 digits from the point's seed: at point 0 generated_quantities_result.318 is 384.3 (stanli) and 127.7 (CmdStan) ULP of its own size from it"
+     },
+     "wa generated_quantities_result.355": {
+      "bound": 512,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; case 355 is beta_proportion_lpdf(y | mu, 2) with y = [inv_logit(0.01 seed), inv_logit(0.02 seed)] and mu = y; y is near 0.5, where the density is near 0, so terms of about 1e-6 to 1e-4 cancel to a result of 1e-7 to 1e-5, and the two engines' results differ by less than 0.01 ULP of 0.25; the true value computed with mpmath at 80 digits from the point's seed: at point 0 generated_quantities_result.355 is 1041.7 (stanli) and 529.7 (CmdStan) ULP of its own size from it"
+     },
+     "wa generated_quantities_result.465": {
+      "bound": 2048,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; case 465 is beta_proportion_lpdf(y | mu, 2) with y = [inv_logit(0.01 seed), inv_logit(0.02 seed)] and mu = y; y is near 0.5, where the density is near 0, so terms of about 1e-6 to 1e-4 cancel to a result of 1e-7 to 1e-5, and the two engines' results differ by less than 0.01 ULP of 0.25; the true value computed with mpmath at 80 digits from the point's seed: at point 0 generated_quantities_result.465 is 243738.8 (stanli) and 241690.8 (CmdStan) ULP of its own size from it"
+     },
+     "wa generated_quantities_result.472": {
+      "bound": 1024,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; case 472 is beta_proportion_lpdf(y | mu, 2) with y = [inv_logit(0.01 seed), inv_logit(0.02 seed)] and mu = y; y is near 0.5, where the density is near 0, so terms of about 1e-6 to 1e-4 cancel to a result of 1e-7 to 1e-5, and the two engines' results differ by less than 0.01 ULP of 0.25; the true value computed with mpmath at 80 digits from the point's seed: at point 0 generated_quantities_result.472 is 745.4 (stanli) and 1769.4 (CmdStan) ULP of its own size from it"
+     },
+     "wa generated_quantities_result.553": {
+      "bound": 256,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; case 553 is beta_proportion_lpdf(y | mu, 2) with y = [inv_logit(0.01 seed), inv_logit(0.02 seed)] and mu = y; y is near 0.5, where the density is near 0, so terms of about 1e-6 to 1e-4 cancel to a result of 1e-7 to 1e-5, and the two engines' results differ by less than 0.01 ULP of 0.25; the true value computed with mpmath at 80 digits from the point's seed: at point 0 generated_quantities_result.553 is 648.4 (stanli) and 392.4 (CmdStan) ULP of its own size from it"
+     },
+     "wa generated_quantities_result.582": {
+      "bound": 512,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; case 582 is beta_proportion_lpdf(y | mu, 2) with y = [inv_logit(0.01 seed), inv_logit(0.02 seed)] and mu = y[1]; y is near 0.5, where the density is near 0, so terms of about 1e-6 to 1e-4 cancel to a result of 1e-7 to 1e-5, and the two engines' results differ by less than 0.01 ULP of 0.25; the true value computed with mpmath at 80 digits from the point's seed: at point 0 generated_quantities_result.582 is 61113.8 (stanli) and 60601.8 (CmdStan) ULP of its own size from it"
+     },
+     "wa generated_quantities_result.619": {
+      "bound": 1024,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; case 619 is beta_proportion_lpdf(y | mu, 2) with y = [inv_logit(0.01 seed), inv_logit(0.02 seed)] and mu = y; y is near 0.5, where the density is near 0, so terms of about 1e-6 to 1e-4 cancel to a result of 1e-7 to 1e-5, and the two engines' results differ by less than 0.01 ULP of 0.25; the true value computed with mpmath at 80 digits from the point's seed: at point 0 generated_quantities_result.619 is 745.4 (stanli) and 1769.4 (CmdStan) ULP of its own size from it"
+     }
     }
    },
    "sized_functions": {}
+  },
+  "Darwin x86_64": {
+   "fixtures": {
+    "nested_callback_contexts": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    },
+    "nested_callback_contexts_fallback": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    }
+   }
+  },
+  "Linux aarch64": {
+   "fixtures": {
+    "gq_library_rng": {
+     "wa lk.1.2": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     },
+     "wa lk.2.1": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     }
+    },
+    "nested_callback_contexts": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    },
+    "nested_callback_contexts_fallback": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    }
+   }
+  },
+  "Linux x86_64": {
+   "fixtures": {
+    "gq_library_rng": {
+     "wa lk.1.2": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     },
+     "wa lk.2.1": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     }
+    },
+    "nested_callback_contexts": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    },
+    "nested_callback_contexts_fallback": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    }
+   }
+  },
+  "Windows AMD64": {
+   "fixtures": {
+    "gq_library_rng": {
+     "wa lk.1.2": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     },
+     "wa lk.2.1": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     }
+    },
+    "nested_callback_contexts": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    },
+    "nested_callback_contexts_fallback": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    }
+   }
+  },
+  "Windows ARM64": {
+   "fixtures": {
+    "gq_library_rng": {
+     "wa lk.1.2": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     },
+     "wa lk.2.1": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     }
+    },
+    "nested_callback_contexts": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    },
+    "nested_callback_contexts_fallback": {
+     "grad[2]": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
+     }
+    }
+   }
   }
  },
  "schema": 3,
@@ -1654,11 +1875,11 @@
         "value": "0.1000000000000000055511151231257827021181583404541015625"
        },
        "wa a.2": {
-        "scale": 0.1,
+        "scale": 2.7755575615628914e-17,
         "value": "0.0000000000000000277555756156289135105907917022705078125"
        },
        "wa b.1": {
-        "scale": 1.2840254166877414,
+        "scale": 0.9048374180359596,
         "value": "0.9048374180359595932556757603644410035618247014702098329"
        },
        "wa b.2": {
@@ -1670,39 +1891,39 @@
         "value": "1.161834242728283180661900932700931476366653279392033702"
        },
        "wa lambda.1": {
-        "scale": 241559.72482216154,
+        "scale": 537.3424861681884,
         "value": "537.3424861681882674308349913499270465226134570285496641"
        },
        "wa lambda.10": {
-        "scale": 241559.72482216154,
+        "scale": 79432.27960563274,
         "value": "79432.27960563269483123114606593515176526978180369317902"
        },
        "wa lambda.2": {
-        "scale": 241559.72482216154,
+        "scale": 711.4288784949712,
         "value": "711.428878494970974643718835129136787872216592069045768"
        },
        "wa lambda.3": {
-        "scale": 241559.72482216154,
+        "scale": 1570.944523008575,
         "value": "1570.944523008574664490301664993308299643772289563714517"
        },
        "wa lambda.4": {
-        "scale": 241559.72482216154,
+        "scale": 45773.75864433651,
         "value": "45773.75864433655269533512099589304317737070087432800136"
        },
        "wa lambda.5": {
-        "scale": 241559.72482216154,
+        "scale": 79992.21062547536,
         "value": "79992.21062547543793275620012492027790534258600056728032"
        },
        "wa lambda.6": {
-        "scale": 241559.72482216154,
+        "scale": 88414.31257747585,
         "value": "88414.31257747593065832160365879148751434537546806223109"
        },
        "wa lambda.7": {
-        "scale": 241559.72482216154,
+        "scale": 105793.78235841756,
         "value": "105793.7823584176657097517468404264112602335713544588554"
        },
        "wa lambda.8": {
-        "scale": 241559.72482216154,
+        "scale": 5020.3634228576975,
         "value": "5020.363422857697007040289072782380841905326837226806012"
        },
        "wa lambda.9": {
@@ -1710,39 +1931,39 @@
         "value": "241559.724822161755132712690298342558616250671262895223"
        },
        "wa log_lik.1": {
-        "scale": 12.744617715139384,
+        "scale": 6.422821938244482,
         "value": "-6.422821938244493811429181572317526074982293966948383913"
        },
        "wa log_lik.10": {
-        "scale": 12.744617715139384,
+        "scale": 11.563108976720173,
         "value": "-11.56310897672022180841842006663402355869128537748993623"
        },
        "wa log_lik.2": {
-        "scale": 12.744617715139384,
+        "scale": 6.698280224735726,
         "value": "-6.698280224735728039552330067056632763560678040107322428"
        },
        "wa log_lik.3": {
-        "scale": 12.744617715139384,
+        "scale": 7.509412275481509,
         "value": "-7.509412275481490601791406456749782418970523876080049496"
        },
        "wa log_lik.4": {
-        "scale": 12.744617715139384,
+        "scale": 11.009178870918504,
         "value": "-11.00917887091852600770393264143894856255137011575658434"
        },
        "wa log_lik.5": {
-        "scale": 12.744617715139384,
+        "scale": 11.608836451714922,
         "value": "-11.60883645171494816153932726966045992823353533227662538"
        },
        "wa log_lik.6": {
-        "scale": 12.744617715139384,
+        "scale": 11.741576982687548,
         "value": "-11.74157698268755249538276272111080691517167497212829615"
        },
        "wa log_lik.7": {
-        "scale": 12.744617715139384,
+        "scale": 11.892971182317297,
         "value": "-11.89297118231732428165401371905592460406458804301708313"
        },
        "wa log_lik.8": {
-        "scale": 12.744617715139384,
+        "scale": 8.712384395196977,
         "value": "-8.712384395196955856464700406888629361209401868395755888"
        },
        "wa log_lik.9": {
@@ -1760,11 +1981,11 @@
         "value": "-0.04000000000000000083266726846886740531772375106811523438"
        },
        "wa a.2": {
-        "scale": 0.04,
+        "scale": 0.02,
         "value": "-0.02000000000000000041633363423443370265886187553405761719"
        },
        "wa b.1": {
-        "scale": 1.0202013400267558,
+        "scale": 1.0,
         "value": "1.0"
        },
        "wa b.2": {
@@ -1776,7 +1997,7 @@
         "value": "1.040810774192388227623693822256597802735261505163739427"
        },
        "wa lambda.1": {
-        "scale": 253856.99525632482,
+        "scale": 1015.4279810252993,
         "value": "1015.427981025299359510808547955241811007154883422852381"
        },
        "wa lambda.10": {
@@ -1784,39 +2005,39 @@
         "value": "253856.9952563248398777021369888104527517887208557130952"
        },
        "wa lambda.2": {
-        "scale": 253856.99525632482,
+        "scale": 1384.6745195799538,
         "value": "1384.674519579953672060193474484420651373393022849344155"
        },
        "wa lambda.3": {
-        "scale": 253856.99525632482,
+        "scale": 3323.2188469918888,
         "value": "3323.218846991888812944464338762609563296143254838425973"
        },
        "wa lambda.4": {
-        "scale": 253856.99525632482,
+        "scale": 5354.489144921601,
         "value": "5354.48914492160342053301495223142950657475200547217124"
        },
        "wa lambda.5": {
-        "scale": 253856.99525632482,
+        "scale": 8343.297245890608,
         "value": "8343.2972458906112532677305831451476604982105889435136"
        },
        "wa lambda.6": {
-        "scale": 253856.99525632482,
+        "scale": 9033.997500373802,
         "value": "9033.997500373804704293985861134976288759110379848257979"
        },
        "wa lambda.7": {
-        "scale": 253856.99525632482,
+        "scale": 10418.470926269985,
         "value": "10418.4709262699884939989015729126593517388174889505397"
        },
        "wa lambda.8": {
-        "scale": 253856.99525632482,
+        "scale": 12000.512503026264,
         "value": "12000.51250302626515785501011219831231190273953136098268"
        },
        "wa lambda.9": {
-        "scale": 253856.99525632482,
+        "scale": 20076.843522296756,
         "value": "20076.84352229676336723861082196733951729627862643230302"
        },
        "wa log_lik.1": {
-        "scale": 12.186602529226548,
+        "scale": 6.829170280646807,
         "value": "-6.829170280646788105408507952331402059261791420975640235"
        },
        "wa log_lik.10": {
@@ -1824,35 +2045,35 @@
         "value": "-12.18660252922654026439477179488042215514119113338219185"
        },
        "wa log_lik.2": {
-        "scale": 12.186602529226548,
+        "scale": 7.1499337120266375,
         "value": "-7.149933712026619849459257524365990980128392678928105099"
        },
        "wa log_lik.3": {
-        "scale": 12.186602529226548,
+        "scale": 7.985705307172765,
         "value": "-7.985705307172716231503112309265221041971638661507951759"
        },
        "wa log_lik.4": {
-        "scale": 12.186602529226548,
+        "scale": 8.46719740728139,
         "value": "-8.467197407281413217489771990867163736597477445789459707"
        },
        "wa log_lik.5": {
-        "scale": 12.186602529226548,
+        "scale": 8.879105859671427,
         "value": "-8.879105859671401643441407562122409119559764819426136145"
        },
        "wa log_lik.6": {
-        "scale": 12.186602529226548,
+        "scale": 8.932504134490983,
         "value": "-8.93250413449100991316641500809814023605980353542572482"
        },
        "wa log_lik.7": {
-        "scale": 12.186602529226548,
+        "scale": 9.099828721760787,
         "value": "-9.099828721760795818256715159954023946020224521272842546"
        },
        "wa log_lik.8": {
-        "scale": 12.186602529226548,
+        "scale": 9.220410501734307,
         "value": "-9.220410501734276735184898251011859116385800051748922498"
        },
        "wa log_lik.9": {
-        "scale": 12.186602529226548,
+        "scale": 9.741353839429053,
         "value": "-9.74135383942903334356254480059674410095130877476293011"
        },
        "wa phi": {
@@ -1874,7 +2095,7 @@
         "value": "1.0"
        },
        "wa lambda.1": {
-        "scale": 275000.0,
+        "scale": 1100.0,
         "value": "1100.0"
        },
        "wa lambda.10": {
@@ -1882,39 +2103,39 @@
         "value": "275000.0"
        },
        "wa lambda.2": {
-        "scale": 275000.0,
+        "scale": 1500.0,
         "value": "1500.0"
        },
        "wa lambda.3": {
-        "scale": 275000.0,
+        "scale": 3600.0,
         "value": "3600.0"
        },
        "wa lambda.4": {
-        "scale": 275000.0,
+        "scale": 4791.0,
         "value": "4791.0"
        },
        "wa lambda.5": {
-        "scale": 275000.0,
+        "scale": 7400.0,
         "value": "7400.0"
        },
        "wa lambda.6": {
-        "scale": 275000.0,
+        "scale": 8000.0,
         "value": "8000.0"
        },
        "wa lambda.7": {
-        "scale": 275000.0,
+        "scale": 9200.0,
         "value": "9200.0"
        },
        "wa lambda.8": {
-        "scale": 275000.0,
+        "scale": 13000.0,
         "value": "13000.0"
        },
        "wa lambda.9": {
-        "scale": 275000.0,
+        "scale": 17500.0,
         "value": "17500.0"
        },
        "wa log_lik.1": {
-        "scale": 12.524788194354528,
+        "scale": 7.01578694989351,
         "value": "-7.015786949893514624932436129793217887169370094167767365"
        },
        "wa log_lik.10": {
@@ -1922,35 +2143,35 @@
         "value": "-12.52478819435449462330076562520787627259344496283311731"
        },
        "wa log_lik.2": {
-        "scale": 12.524788194354528,
+        "scale": 7.328548611582988,
         "value": "-7.328548611582993397481653838109363860194683605926095445"
        },
        "wa log_lik.3": {
-        "scale": 12.524788194354528,
+        "scale": 8.195632604561098,
         "value": "-8.195632604561048026209621750125045043650772634346622138"
        },
        "wa log_lik.4": {
-        "scale": 12.524788194354528,
+        "scale": 8.483677365018309,
         "value": "-8.483677365018300806942790336097550701168752391515075527"
        },
        "wa log_lik.5": {
-        "scale": 12.524788194354528,
+        "scale": 8.913829563369234,
         "value": "-8.913829563369240236604366331720943226502463834767341312"
        },
        "wa log_lik.6": {
-        "scale": 12.524788194354528,
+        "scale": 8.989696664425026,
         "value": "-8.989696664424992593057936659965646462553206872694307978"
        },
        "wa log_lik.7": {
-        "scale": 12.524788194354528,
+        "scale": 9.131415042591527,
         "value": "-9.131415042591543139820065954552474450099305168324336061"
        },
        "wa log_lik.8": {
-        "scale": 12.524788194354528,
+        "scale": 9.47493531987999,
         "value": "-9.474935319880026136313504728313714315793138012873027908"
        },
        "wa log_lik.9": {
-        "scale": 12.524788194354528,
+        "scale": 9.773156068486514,
         "value": "-9.773156068486516837704391131640127645754582209545748088"
        },
        "wa phi": {
@@ -4430,6 +4651,27 @@
      }
     }
    },
+   "examplemodels_covid_sens_spec": {
+    "wa logit_sens.3": {
+     "bound": 3,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa logit_sens.3": {
+        "scale": 0.36618342427282835,
+        "value": "0.3661834242728283245156657286444573420992524616714791293"
+       }
+      },
+      "1": {
+       "wa logit_sens.3": {
+        "scale": 0.0008162154838477625,
+        "value": "-0.0008162154838477645694647743805697829023931592761492611037"
+       }
+      }
+     }
+    }
+   },
    "examplemodels_mr_ss": {
     "grad[1]": {
      "bound": 233,
@@ -5095,6 +5337,33 @@
        "lp": {
         "scale": 2591.357701831107,
         "value": "-2591.357701831103616657264717321250451054127613186890884"
+       }
+      }
+     }
+    }
+   },
+   "oncobayes2_blrm_exnex_combo3": {
+    "wa beta_EX_prob.2.1": {
+     "bound": 14,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa beta_EX_prob.2.1": {
+        "scale": 0.007828584916391337,
+        "value": "0.00782858491639143555319815765812430176142462281219888243"
+       }
+      },
+      "1": {
+       "wa beta_EX_prob.2.1": {
+        "scale": 0.9617122459516435,
+        "value": "0.9617122459516420175691612305163813372952180667819367859"
+       }
+      },
+      "2": {
+       "wa beta_EX_prob.2.1": {
+        "scale": 0.8999999999999999,
+        "value": "0.90000000000000002220446049250313080847263336181640625"
        }
       }
      }

@@ -37,7 +37,7 @@ import verify_sample  # noqa: E402
 import toolchain  # noqa: E402
 import verify_refs  # noqa: E402
 import check_status  # noqa: E402
-from corpus_inventory import local_cases, source_digest
+from corpus_inventory import corpus_cases, local_cases, source_digest
 from verify_sample import evaluate, record_wa, write_refs  # noqa: E402
 
 # A model that exists under tests/regressions, so model_files resolves real
@@ -194,11 +194,12 @@ class CheckModelPointsTest(unittest.TestCase):
 
     REF = REF
 
-    def run_check(self, body, ref=None, model=MODEL, wa=True):
+    def run_check(self, body, ref=None, model=MODEL, wa=True, ulp_entries=None):
         with tempfile.TemporaryDirectory() as tmp:
             return check_model(model, ref or self.REF,
                                REPO / "nonexistent-pdb", stub(tmp, body, wa),
-                               pathlib.Path(tmp), 60, 1e-9)
+                               pathlib.Path(tmp), 60, 1e-9,
+                               ulp_entries=ulp_entries)
 
     def test_agreeing_at_every_point_passes(self):
         self.assertEqual(self.run_check('echo "OK -3.5 1 -2"')[1], "OK")
@@ -213,52 +214,49 @@ class CheckModelPointsTest(unittest.TestCase):
                              "INTERPRETER")
 
     def test_tight_ulp_gate_catches_small_scaled_error(self):
-        ref = {**REF, "recorded": {"platform": verify_refs.native_platform()}}
-        with unittest.mock.patch.dict(verify_refs.ULP_LIMITS, {MODEL: 10}):
-            for distance, verdict in ((10, "OK"), (11, "ULP_GATE"),
-                                      (256, "ULP_GATE")):
-                value = 1.0
-                for _ in range(distance):
-                    value = math.nextafter(value, math.inf)
-                result = self.run_check(f'echo "OK -3.5 {value!r} -2"', ref)
-                self.assertEqual(result[1], verdict, distance)
-                if verdict == "ULP_GATE":
-                    self.assertLess(result[2], 1e-9)
-                    self.assertEqual(result[3], distance)
+        pt = {**VALUES, "values": ["-3.5", "1", "0.5"]}
+        ref = {"primary": 0, "points": {str(p): pt for p in POINTS}}
+        for distance, verdict in ((10, "OK"), (11, "ULP_GATE"),
+                                  (256, "ULP_GATE")):
+            value = 1.0
+            for _ in range(distance):
+                value = math.nextafter(value, math.inf)
+            result = self.run_check(f'echo "OK -3.5 {value!r} 0.5"', ref,
+                                    ulp_entries={})
+            self.assertEqual(result[1], verdict, distance)
+            if verdict == "ULP_GATE":
+                self.assertLess(result[2], 1e-9)
+                self.assertEqual(result[3], distance)
 
     def test_cross_platform_rounding_keeps_the_scaled_error_gate(self):
         ref = {**REF, "recorded": {"platform": "another platform"}}
-        with unittest.mock.patch.dict(verify_refs.ULP_LIMITS, {MODEL: 10}):
-            rounded = 1.0 + 256 * math.ulp(1.0)
-            result = self.run_check(f'echo "OK -3.5 {rounded!r} -2"', ref)
-            self.assertEqual(result[1], "OK")
-            self.assertEqual(result[3], 256)
-            self.assertEqual(self.run_check('echo "OK -3.5 1.000001 -2"', ref)[1],
-                             "GATE")
-            self.assertEqual(self.run_check('echo "OK -3.5 nan -2"', ref)[1],
-                             "GATE")
+        self.assertFalse(verify_refs.ulp_gated(MODEL, ref,
+                                               verify_refs.native_platform()))
+        rounded = 1.0 + 256 * math.ulp(1.0)
+        result = self.run_check(f'echo "OK -3.5 {rounded!r} -2"', ref)
+        self.assertEqual(result[1], "OK")
+        self.assertEqual(result[3], 256)
+        self.assertEqual(self.run_check('echo "OK -3.5 1.000001 -2"', ref)[1],
+                         "GATE")
+        self.assertEqual(self.run_check('echo "OK -3.5 nan -2"', ref)[1],
+                         "GATE")
 
-    def test_gradient_against_largest_entry_replaces_per_element_ulp(self):
+    def test_gradient_entries_are_measured_against_the_largest_entry(self):
         wide = {"values": ["-3.5", "1000", "0"], "status": "VERIFIED",
                 "max_rel": 0.0, "max_ulp": 0}
-        ref = {"primary": 0, "points": {str(p): wide for p in POINTS},
-               "recorded": {"platform": verify_refs.native_platform()}}
+        ref = {"primary": 0, "points": {str(p): wide for p in POINTS}}
         step = math.ulp(1000.0)
         small = f'echo "OK -3.5 1000 {5 * step!r}"'
         large = f'echo "OK -3.5 1000 {11 * step!r}"'
         lp = f'echo "OK {-3.5 + 11 * math.ulp(3.5)!r} 1000 0"'
-        with unittest.mock.patch.dict(verify_refs.ULP_LIMITS, {MODEL: 10}):
-            self.assertEqual(self.run_check(small, ref)[1], "ULP_GATE")
-            with unittest.mock.patch.dict(verify_refs.GRADIENT_AGAINST_LARGEST,
-                                          {MODEL: "a test"}):
-                result = self.run_check(small, ref)
-                self.assertEqual(result[1], "OK")
-                self.assertEqual(result[3], 5)
-                self.assertEqual(self.run_check(large, ref)[1], "ULP_GATE")
-                self.assertEqual(self.run_check(lp, ref)[1], "ULP_GATE")
+        self.assertEqual(self.run_check(small, ref, ulp_entries={})[1], "OK")
+        self.assertEqual(self.run_check(large, ref, ulp_entries={})[1],
+                         "ULP_GATE")
+        self.assertEqual(self.run_check(lp, ref, ulp_entries={})[1], "ULP_GATE")
 
     def test_missing_ulp_reference_provenance_fails(self):
-        with unittest.mock.patch.dict(verify_refs.ULP_LIMITS, {MODEL: 10}):
+        with unittest.mock.patch.object(verify_refs, "BRMS_FIXTURES",
+                                        frozenset({MODEL})):
             self.assertEqual(self.run_check('echo "OK -3.5 1 -2"')[1],
                              "REFERENCE_INCOMPLETE")
 
@@ -571,15 +569,31 @@ class ScaledUlpTest(unittest.TestCase):
         ulps = verify_refs.density_ulps([lp, 1e6], [lp * (1 + 1e-12), 1e6])
         self.assertGreater(ulps["lp"], 1000)
 
-    def test_write_array_columns_are_scored_within_their_variable(self):
-        names = ["mu", "theta.1", "theta.2", "z.1"]
-        ref = [100.0, 1.0, 0.0, 0.0]
-        got = [100.0, 1.0, 2 * math.ulp(1.0), 2 * math.ulp(1.0)]
+    def test_a_write_array_value_is_scored_on_its_own_magnitude(self):
+        # theta.2 is 11 of its own ULP from CmdStan, and much less than one
+        # ULP of the largest value of its variable.
+        names = ["mu", "theta.1", "theta.2"]
+        ref = [100.0, 1e6, 1.0]
+        got = [100.0, 1e6, 1.0 + 11 * math.ulp(1.0)]
         ulps = verify_refs.write_array_ulps(names, ref, got)
-        self.assertEqual(ulps["wa theta.2"], 2)
-        # z has no other entry, so its zero gets no floor.
-        self.assertGreater(ulps["wa z.1"], 1e18)
-        self.assertNotIn("wa mu", ulps)
+        self.assertEqual(ulps, {"wa theta.2": 11})
+        self.assertGreater(ulps["wa theta.2"], verify_refs.DEFAULT_ULP_BOUND)
+
+    def test_a_write_array_value_against_an_exact_zero_counts_doubles(self):
+        tiny = 5e-324
+        ulps = verify_refs.write_array_ulps(
+            ["a", "b", "c", "d"], [0.0, 0.0, 0.0, 0.0],
+            [1e-300, 3 * tiny, -0.0, -tiny])
+        self.assertGreater(ulps["wa a"], 1e17)
+        self.assertEqual(ulps["wa b"], 3)
+        self.assertNotIn("wa c", ulps)
+        self.assertEqual(ulps["wa d"], 1)
+
+    def test_nonfinite_write_array_values(self):
+        nan, inf = float("nan"), float("inf")
+        ulps = verify_refs.write_array_ulps(
+            ["a", "b", "c", "d"], [nan, inf, inf, 1.0], [nan, inf, 1.0, nan])
+        self.assertEqual(ulps, {"wa c": math.inf, "wa d": math.inf})
 
 
 class UlpLedgerTest(unittest.TestCase):
@@ -601,40 +615,35 @@ class UlpLedgerTest(unittest.TestCase):
         self.assertEqual(bound({}, "grad[1]")[0], verify_refs.DEFAULT_ULP_BOUND)
 
     def test_the_gate_names_the_value_and_the_reason(self):
-        failed = verify_refs.ulp_gate(self.ENTRIES, {"grad[7]": 31}, 1,
-                                      {"grad[7]": (1.0, 1.5)})
-        self.assertEqual(failed[0], "ULP_GATE")
-        self.assertIn("point 1: grad[7] (stanli 1.5, CmdStan 1.0) is 31", failed[1])
-        self.assertIn("allowed 30 (kind test)", failed[1])
-        self.assertIsNone(verify_refs.ulp_gate(self.ENTRIES, {"grad[2]": 500}, 0))
-        self.assertIsNone(verify_refs.ulp_gate({}, {"grad[2]": 10}, 0))
-        self.assertEqual(verify_refs.ulp_gate({}, {"grad[2]": 11}, 0)[0],
+        [failed] = verify_refs.ulp_gate(self.ENTRIES, {"grad[7]": 31}, 1,
+                                        {"grad[7]": (1.0, 1.5)})
+        self.assertEqual(failed.status, "ULP_GATE")
+        self.assertIn("point 1: grad[7] (stanli 1.5, CmdStan 1.0) is 31", failed.line)
+        self.assertIn("allowed 30 (kind test)", failed.line)
+        self.assertEqual(verify_refs.ulp_gate(self.ENTRIES, {"grad[2]": 500}, 0), [])
+        self.assertEqual(verify_refs.ulp_gate({}, {"grad[2]": 10}, 0), [])
+        self.assertEqual(verify_refs.ulp_gate({}, {"grad[2]": 11}, 0)[0].status,
                          "ULP_GATE")
+
+    def test_the_gate_returns_every_value_over_its_bound(self):
+        failed = verify_refs.ulp_gate(
+            self.ENTRIES, {"lp": 41, "grad[1]": 31, "grad[2]": 500, "grad[3]": 40,
+                           "wa mu": 11}, 2)
+        self.assertEqual([(f.ulps, f.entry) for f in failed],
+                         [(41, "lp"), (31, "grad"), (40, "grad"), (11, "wa")])
+        self.assertTrue(all(f.line.startswith("point 2: ") for f in failed))
+        self.assertIn("grad[3] is 40 scaled ULP from CmdStan, allowed 30",
+                      failed[2].line)
 
     def test_entries_only_go_down(self):
         new = verify_refs.updated_entries(
-            self.ENTRIES, {"lp": 12, "grad[2]": 9, "grad[5]": 25}, "new")
+            self.ENTRIES, {"lp": 12, "grad[2]": 9, "grad[5]": 25})
         self.assertEqual(new, {
             "lp": {"bound": 12, "reason": "lp test", "closer": "stanli"},
             "grad": {"bound": 25, "reason": "kind test", "closer": "cmdstan"}})
-        with self.assertRaises(ValueError):
-            verify_refs.updated_entries(self.ENTRIES, {"lp": 41}, "new")
-
-    def test_new_values_get_generated_entries(self):
-        measured = {"lp": 518, "grad[1]": 11, "grad[3]": 10, "wa mu": 12}
-        new = verify_refs.updated_entries({}, measured, "measured here")
-        self.assertEqual(new, {
-            "lp": {"bound": 518, "reason": "measured here", "closer": "unknown"},
-            "grad[1]": {"bound": 11, "reason": "measured here",
-                        "closer": "unknown"},
-            "wa mu": {"bound": 12, "reason": "measured here",
-                      "closer": "unknown"}})
-        many = {f"grad[{i}]": 20 + i for i in range(1, 11)}
-        new = verify_refs.updated_entries({}, many, "measured here")
-        self.assertEqual(list(new), ["grad"])
-        self.assertEqual(new["grad"]["bound"], 30)
-        self.assertIn("10 grad values over 10", new["grad"]["reason"])
-        self.assertEqual(new["grad"]["closer"], "unknown")
+        for over in ({"lp": 41}, {"wa mu": 11}):
+            with self.subTest(over=over), self.assertRaises(ValueError):
+                verify_refs.updated_entries(self.ENTRIES, over)
 
     def test_a_wide_margin_is_reported(self):
         notes = verify_refs.ledger_notes("m", self.ENTRIES,
@@ -668,7 +677,7 @@ class UlpLedgerTest(unittest.TestCase):
                 verify_refs.load_ulp_ledger(path)
             path.unlink()
             empty = verify_refs.load_ulp_ledger(path)
-            self.assertIsNone(verify_refs.ulp_section(empty, "P", "main"))
+            self.assertEqual(verify_refs.ulp_section(empty, "P", "main"), {})
 
     def test_writing_a_section_ratchets_only_the_models_that_ran(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -679,17 +688,15 @@ class UlpLedgerTest(unittest.TestCase):
                 "ran": {"lp": {"bound": 99, "reason": "why",
                                "closer": "stanli"}}}}}}
             verify_refs.write_ulp_ledger(
-                ledger, "P", "main", {"ran": {"lp": 50, "grad[1]": 20},
+                ledger, "P", "main", {"ran": {"lp": 50, "grad[1]": 8},
                                       "clean": {"lp": 3}},
-                ["ran", "clean"], {"ran": "Q"}, path)
+                ["ran", "clean"], path)
             written = verify_refs.load_ulp_ledger(path)
             section = verify_refs.ulp_section(written, "P", "main")
             self.assertEqual(section["kept"]["lp"]["bound"], 99)
-            self.assertEqual(section["ran"]["lp"],
-                             {"bound": 50, "reason": "why", "closer": "stanli"})
-            self.assertIn("against a reference recorded on Q",
-                          section["ran"]["grad[1]"]["reason"])
-            self.assertEqual(section["ran"]["grad[1]"]["closer"], "unknown")
+            self.assertEqual(section["ran"],
+                             {"lp": {"bound": 50, "reason": "why",
+                                     "closer": "stanli"}})
             self.assertNotIn("clean", section)
 
     def test_first_entries_need_a_reason_for_every_value(self):
@@ -746,13 +753,51 @@ class UlpLedgerTest(unittest.TestCase):
         section = {"old": {"lp": {"bound": 20, "reason": "why",
                                   "closer": "unknown"}}}
         check = verify_refs.first_entry_models
-        self.assertEqual(check({"new": {}}, section, ["new", "old"]), [])
-        self.assertEqual(check({"old": {"lp": "why"}}, section, ["old"]), [])
-        self.assertEqual(check({"new": {}}, section, ["old"]),
+        self.assertEqual(check({"new": {}}, ["new", "old"], {"new", "old"}), [])
+        self.assertEqual(check({"old": {"lp": "why"}}, ["old"], {"old"}), [])
+        self.assertEqual(check({"new": {}}, ["old"], {"old"}),
                          ["new is not in this replay"])
-        self.assertEqual(check({"new": {}}, None, ["new"]),
-                         ["the ledger has no section here; record it with "
-                          "--update-ulp-ledger"])
+        self.assertEqual(check({"new": {}}, ["new"], set()),
+                         ["new is not under the ULP gate here: its reference "
+                          "was recorded on another platform"])
+
+    def test_a_platform_with_two_compilers_keeps_the_larger_bounds(self):
+        # One run sees one compiler, and an entry must hold for both.
+        platform = next(iter(verify_refs.COMPILER_REFS))[0]
+        old = {"m": {"lp": {"bound": 40, "reason": "why", "closer": "stanli"},
+                     "grad[1]": {"bound": 30, "reason": "why",
+                                 "closer": "unknown"}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "ledger.json"
+            ledger = {"schema": 3, "platforms": {platform: {"main": copy.deepcopy(old)}}}
+            verify_refs.write_ulp_ledger(ledger, platform, "main",
+                                         {"m": {"lp": 20}}, ["m"], path)
+            self.assertEqual(verify_refs.ulp_section(
+                verify_refs.load_ulp_ledger(path), platform, "main"), old)
+            problems = verify_refs.add_first_entries(
+                ledger, platform, "main", {"m": {"lp": 50, "grad[1]": 12}},
+                {"m": {"lp": "moved"}}, path)
+            self.assertEqual(problems, [])
+            entries = verify_refs.ulp_section(
+                verify_refs.load_ulp_ledger(path), platform, "main")["m"]
+            self.assertEqual(entries["lp"]["bound"], 50)
+            self.assertEqual(entries["grad[1]"]["bound"], 30)
+            ledger = {"schema": 3, "platforms": {"P": {"main": copy.deepcopy(old)}}}
+            verify_refs.write_ulp_ledger(ledger, "P", "main",
+                                         {"m": {"lp": 20}}, ["m"], path)
+            self.assertEqual(verify_refs.ulp_section(
+                verify_refs.load_ulp_ledger(path), "P", "main"),
+                {"m": {"lp": {"bound": 20, "reason": "why", "closer": "stanli"}}})
+
+    def test_first_entries_may_start_a_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "ledger.json"
+            ledger = {"schema": 3, "platforms": {}}
+            self.assertEqual(verify_refs.add_first_entries(
+                ledger, "P", "main", {"m": {"lp": 30}}, {"m": {"lp": "why"}},
+                path), [])
+            self.assertEqual(verify_refs.ulp_section(
+                verify_refs.load_ulp_ledger(path), "P", "main")["m"]["lp"]["bound"], 30)
 
     def test_adding_first_entries_writes_only_the_named_models(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -847,42 +892,59 @@ class TrueValueGateTest(unittest.TestCase):
 
     def test_a_move_toward_the_true_value_passes(self):
         # 30 ULP from CmdStan, over its bound of 29, and 0 from the truth.
-        self.assertEqual(self.gates(self.TRUE), (None, None))
+        self.assertEqual(self.gates(self.TRUE), ([], []))
         self.assertEqual(verify_refs.ulp_gate(
-            self.ENTRIES, {"grad[2]": 30}, 0)[0], "ULP_GATE")
+            self.ENTRIES, {"grad[2]": 30}, 0)[0].status, "ULP_GATE")
 
     def test_a_move_away_from_the_true_value_fails(self):
         # 19 ULP from CmdStan, within its bound, and 11 from the truth.
-        cmdstan, truth = self.gates(near(2.0, 19))
-        self.assertIsNone(cmdstan)
-        self.assertEqual(truth[0], "TRUTH_GATE")
-        self.assertIn("grad[2] (stanli", truth[1])
+        cmdstan, [truth] = self.gates(near(2.0, 19))
+        self.assertEqual(cmdstan, [])
+        self.assertEqual(truth.status, "TRUTH_GATE")
+        self.assertIn("grad[2] (stanli", truth.line)
         self.assertIn("is 11.0 scaled ULP from the true value, allowed 10",
-                      truth[1])
-        self.assertIn("the bound of grad[2] is 1, measured on P", truth[1])
-        self.assertIsNone(self.gates(near(2.0, 20))[1])
+                      truth.line)
+        self.assertIn("the bound of grad[2] is 1, measured on P", truth.line)
+        self.assertEqual(self.gates(near(2.0, 20))[1], [])
 
     def test_a_value_equal_to_cmdstan_is_still_held_to_the_truth(self):
-        self.assertEqual(self.gates(self.CMDSTAN)[1][0], "TRUTH_GATE")
+        self.assertEqual(self.gates(self.CMDSTAN)[1][0].status, "TRUTH_GATE")
 
     def test_the_bound_counts_when_it_is_over_the_default(self):
         truth = {"lp": true_entry("lp", {"lp": (-3.5, 3.5)}, 40)}
         measured = {}
-        self.assertIsNone(verify_refs.truth_gate(
-            truth, 1, {"lp": near(-3.5, 40)}, measured))
+        self.assertEqual(verify_refs.truth_gate(
+            truth, 1, {"lp": near(-3.5, 40)}, measured), [])
         self.assertEqual(measured, {"lp": 40.0})
         self.assertEqual(verify_refs.truth_gate(
-            truth, 1, {"lp": near(-3.5, 41)})[0], "TRUTH_GATE")
+            truth, 1, {"lp": near(-3.5, 41)})[0].status, "TRUTH_GATE")
         self.assertIn("lp has a true value and stanli gave no value",
-                      verify_refs.truth_gate(truth, 1, {})[1])
+                      verify_refs.truth_gate(truth, 1, {})[0].line)
+
+    def test_the_gate_returns_every_value_too_far_from_its_true_value(self):
+        truth = {"lp": true_entry("lp", {"lp": (-3.5, 3.5)}, 0),
+                 "grad": true_entry("grad", {"grad[1]": (1.0, 1.0),
+                                             "grad[2]": (2.0, 2.0),
+                                             "grad[3]": (3.0, 4.0)}, 12)}
+        measured = {}
+        failed = verify_refs.truth_gate(
+            truth, 1, {"lp": near(-3.5, 11), "grad[1]": near(1.0, 13),
+                       "grad[2]": near(2.0, 5)}, measured)
+        self.assertEqual([(f.entry, f.ulps) for f in failed],
+                         [("grad", 13.0), ("grad", math.inf), ("lp", 11.0)])
+        self.assertIn("point 1: grad[3] has a true value and stanli gave no "
+                      "value for it, allowed 12", failed[1].line)
+        self.assertIn("point 1: lp (stanli", failed[2].line)
+        self.assertEqual(measured, {"lp": 11.0, "grad": 13.0})
 
     def test_values_without_a_true_value_keep_the_cmdstan_gate(self):
         held = verify_refs.truth_labels(self.TRUTH, 0)
         self.assertEqual(held, {"grad[2]"})
-        failed = verify_refs.ulp_gate(self.ENTRIES, {"grad[1]": 11, "grad[2]": 99},
-                                      0, skip=held)
-        self.assertIn("grad[1]", failed[1])
-        self.assertIn("allowed 10 (default)", failed[1])
+        [failed] = verify_refs.ulp_gate(self.ENTRIES,
+                                        {"grad[1]": 11, "grad[2]": 99},
+                                        0, skip=held)
+        self.assertIn("grad[1]", failed.line)
+        self.assertIn("allowed 10 (default)", failed.line)
 
     def test_a_kind_entry_holds_the_values_that_it_lists(self):
         truth = {"grad": {"bound": 2, "platform": "P", "method": "fd",
@@ -891,8 +953,8 @@ class TrueValueGateTest(unittest.TestCase):
         self.assertEqual(verify_refs.truth_labels(truth, 0), {"grad[1]"})
         self.assertEqual(verify_refs.truth_labels(truth),
                          {"grad", "grad[1]", "grad[3]"})
-        self.assertIsNone(verify_refs.truth_gate(truth, 0, {"grad[1]": 1.0,
-                                                            "grad[3]": 9.0}))
+        self.assertEqual(verify_refs.truth_gate(truth, 0, {"grad[1]": 1.0,
+                                                           "grad[3]": 9.0}), [])
 
     def test_the_measure_is_ledger_accuracys(self):
         from decimal import Decimal
@@ -971,12 +1033,12 @@ class TrueValueLedgerTest(unittest.TestCase):
         for got in (15, 3):
             with self.subTest(got=got):
                 new = verify_refs.updated_entries(
-                    old, {"grad[2]": got, "lp": 12}, "new", held)
+                    old, {"grad[2]": got, "lp": 12}, held)
                 self.assertEqual(new["grad[2]"], old["grad[2]"])
                 self.assertEqual(new["lp"]["bound"], 12)
         with self.assertRaises(ValueError):
-            verify_refs.updated_entries(old, {"grad[2]": 15}, "new")
-        new = verify_refs.updated_entries({}, {"grad[2]": 50}, "new", held)
+            verify_refs.updated_entries(old, {"grad[2]": 15})
+        new = verify_refs.updated_entries({}, {"grad[2]": 50}, held)
         self.assertEqual(new, {})
 
     def test_first_entries_need_no_reason_for_values_with_true_values(self):
@@ -1000,7 +1062,7 @@ class TrueValueLedgerTest(unittest.TestCase):
                 path = pathlib.Path(tmp) / "ledger.json"
                 ledger = copy.deepcopy(self.ledger(truth))
                 verify_refs.write_ulp_ledger(
-                    ledger, platform, "main", {"m": {"lp": 25}}, ["m"], {},
+                    ledger, platform, "main", {"m": {"lp": 25}}, ["m"],
                     path, {"m": {"lp": got}})
                 written = verify_refs.load_ulp_ledger(path)
                 self.assertEqual(
@@ -1097,6 +1159,21 @@ class UlpGateReplayTest(unittest.TestCase):
                                      60, 1e-9, ulp_entries={}, truth=truth)
             self.assertEqual(result[1], status, result[5])
 
+    def test_a_floored_model_holds_outputs_to_their_true_value(self):
+        # wa a is 30 ULP from CmdStan and 0 from its true value.
+        body = ('echo "OK -3.5 1e-4 2"\n'
+                'if [ -n "$wa" ]; then echo "WANAMES a"; '
+                f'echo "WAVALS {near(1.0, 30)!r}"; fi')
+        ref = {"primary": 0, "points": {str(p): {
+            **self.PT, "wa": {"names": "a", "values": ["1"]}} for p in POINTS}}
+        truth = {"wa a": true_entry("wa a", {"wa a": (near(1.0, 30), 1.0)}, 2)}
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(
+                ILL_CONDITIONED, {MODEL: "test"}):
+            result = check_model(MODEL, ref, REPO / "nonexistent-pdb",
+                                 stub(tmp, body, wa=False), pathlib.Path(tmp),
+                                 60, 1e-9, ulp_entries={}, truth=truth)
+        self.assertEqual(result[1], "OK", result[5])
+
     def test_write_array_values_are_gated(self):
         body = ('echo "OK -3.5 1e-4 2"\n'
                 'if [ -n "$wa" ]; then echo "WANAMES a"; '
@@ -1109,6 +1186,128 @@ class UlpGateReplayTest(unittest.TestCase):
                                  60, 1e-9, ulp_entries={})
         self.assertEqual(result[1], "ULP_GATE")
         self.assertIn("wa a", result[5])
+
+    def test_each_value_has_one_ulp_rule(self):
+        # grad[1] is thousands of ULP from CmdStan on its own and 1 ULP of
+        # the largest entry. grad[2] has a true value 50 ULP from CmdStan.
+        truth = {"grad[2]": true_entry("grad[2]", {"grad[2]": (near(2.0, 50), 2.0)}, 3)}
+        ref = {**self.REF, "recorded": {"platform": verify_refs.native_platform()}}
+        source = REPO / "tests" / "regressions" / f"{MODEL}.stan"
+        replays = (None, verify_refs.Replay(source, source.with_suffix(".json")))
+
+        def run(grad2, opts):
+            body = f'echo "OK -3.5 {near(1e-4, 1, 2.0)!r} {grad2!r}"'
+            with tempfile.TemporaryDirectory() as tmp, \
+                    unittest.mock.patch.object(verify_refs, "BRMS_FIXTURES",
+                                               frozenset({MODEL})):
+                return check_model(MODEL, ref, REPO / "nonexistent-pdb",
+                                   stub(tmp, body), pathlib.Path(tmp), 60, 1e-9,
+                                   opts=opts, ulp_entries={}, truth=truth)
+        for opts in replays:
+            with self.subTest(local_corpus=opts is not None):
+                self.assertEqual(run(near(2.0, 50), opts)[1:2], ("OK",))
+                result = run(near(2.0, 36), opts)
+                self.assertEqual(result[1], "TRUTH_GATE")
+                lines = result[5].split("\n")
+                self.assertEqual(len(lines), len(POINTS), result[5])
+                for point, line in zip(POINTS, lines):
+                    self.assertIn(f"point {point}: grad[2]", line)
+                    self.assertIn("from the true value", line)
+
+
+class EveryFailureTest(unittest.TestCase):
+    """One replay reports every value that fails the ULP or true-value gate,
+    over lp, gradient and write_array and over all points."""
+
+    SOURCE = REPO / "tests" / "regressions" / f"{MODEL}.stan"
+    PT = {"values": ["-3.5", "1", "2"], "status": "VERIFIED", "max_rel": 0.0,
+          "wa": {"names": "a", "values": ["1"]}}
+    REF = {"primary": 0, "points": dict.fromkeys(map(str, POINTS), PT)}
+
+    def body(self, rows):
+        """A stub body that prints rows[point] = (lp, grad[1], grad[2], wa a)."""
+        cases = "".join(
+            f'  {p}) echo "OK {lp!r} {g1!r} {g2!r}"; '
+            f'v={wa!r} ;;\n' for p, (lp, g1, g2, wa) in rows.items())
+        return (f'case "$point" in\n{cases}esac\n'
+                'if [ -n "$wa" ]; then echo "WANAMES a"; echo "WAVALS $v"; fi')
+
+    def run_check(self, body, opts=None, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            return check_model(MODEL, kwargs.pop("ref", self.REF),
+                               REPO / "nonexistent-pdb",
+                               stub(tmp, body, wa=False), pathlib.Path(tmp),
+                               60, 1e-9, opts=opts, **kwargs)
+
+    def replay(self, **options):
+        return verify_refs.Replay(self.SOURCE, self.SOURCE.with_suffix(".json"),
+                                  **options)
+
+    def test_every_failing_value_at_every_point_is_listed(self):
+        rows = {0: (near(-3.5, 20), 1.0, 2.0, 1.0),
+                1: (-3.5, 1.0, near(2.0, 15), near(1.0, 12)),
+                2: (-3.5, near(1.0, 30), 2.0, 1.0)}
+        for opts in (None, self.replay()):
+            with self.subTest(local_corpus=opts is not None):
+                result = self.run_check(self.body(rows), opts, ulp_entries={})
+                self.assertEqual(result[1], "ULP_GATE", result[5])
+                lines = result[5].split("\n")
+                self.assertEqual(len(lines), 4, result[5])
+                for line, want in zip(lines, (
+                        "point 0: lp (stanli -3.499999999999991, CmdStan -3.5) "
+                        "is 20 scaled ULP from CmdStan, allowed 10 (default)",
+                        "point 1: grad[2]", "point 1: wa a", "point 2: grad[1]")):
+                    self.assertTrue(line.strip().startswith(want), line)
+                self.assertTrue(lines[1].startswith("    "))
+
+    def test_true_value_failures_are_listed_with_the_ulp_failures(self):
+        rows = {0: (-3.5, near(1.0, 30), 2.0, 1.0),
+                1: (-3.5, 1.0, 2.0, 1.0),
+                2: (-3.5, 1.0, near(2.0, 20), 1.0)}
+        truth = {"grad[2]": true_entry("grad[2]", {"grad[2]": (2.0, 2.0)}, 3)}
+        result = self.run_check(self.body(rows), ulp_entries={}, truth=truth)
+        self.assertEqual(result[1], "TRUTH_GATE", result[5])
+        lines = result[5].split("\n")
+        self.assertEqual(len(lines), 2, result[5])
+        self.assertIn("point 0: grad[1]", lines[0])
+        self.assertIn("point 2: grad[2] (stanli", lines[1])
+        self.assertIn("from the true value, allowed 10", lines[1])
+
+    def test_an_independent_value_does_not_hide_write_array_failures(self):
+        rows = {p: (-3.5, near(1.0, 30), 2.0, near(1.0, 12)) for p in POINTS}
+        entries = {"grad[1]": {"bound": 30, "reason": "r", "closer": "unknown"}}
+        result = self.run_check(self.body(rows),
+                                self.replay(independent={1: lambda wa: 1.0}),
+                                ulp_entries=entries)
+        self.assertEqual(result[1], "ULP_GATE", result[5])
+        for point in POINTS:
+            self.assertIn(f"point {point}: grad[1] {near(1.0, 30)!r} is not "
+                          f"within 2 ULP of 1.0", result[5])
+            self.assertIn(f"point {point}: wa a (stanli", result[5])
+
+    def test_another_failure_still_stops_the_replay_and_keeps_the_list(self):
+        rows = {0: (near(-3.5, 20), 1.0, 2.0, 1.0)}
+        body = self.body(rows) + '\n[ "$point" = 1 ] && kill -SEGV $$'
+        result = self.run_check(body, ulp_entries={})
+        self.assertEqual(result[1], "CRASH", result[5])
+        self.assertIn("point 0: lp (stanli", result[5])
+
+    def test_more_than_50_failures_show_the_worst_and_count_the_rest(self):
+        n = 60
+        pt = {"values": ["-3.5"] + ["1"] * n, "status": "VERIFIED",
+              "max_rel": 0.0, "wa": {"names": "a", "values": ["1"]}}
+        ref = {"primary": 0, "points": {str(p): pt for p in POINTS}}
+        grads = " ".join(repr(near(1.0, 11 + i)) for i in range(n))
+        body = (f'echo "OK -3.5 {grads}"\n'
+                'if [ -n "$wa" ]; then echo "WANAMES a"; echo "WAVALS 1"; fi')
+        result = self.run_check(body, ulp_entries={}, ref=ref)
+        self.assertEqual(result[1], "ULP_GATE")
+        lines = result[5].split("\n")
+        self.assertEqual(sum("scaled ULP from CmdStan" in x for x in lines), 50)
+        self.assertNotIn("grad[1] ", result[5])
+        self.assertIn("grad[60] ", result[5])
+        self.assertIn("130 more failing values are not shown", lines[-1])
+        self.assertIn("grad 70 from CmdStan", lines[-1])
 
 
 class FastModeGateTest(unittest.TestCase):
@@ -1151,10 +1350,6 @@ class FastModeGateTest(unittest.TestCase):
         self.assertEqual(result[1], "OK")
         self.assertLess(result[2], 1e-15)
         self.assertGreater(result[3], 1000)
-        with unittest.mock.patch.dict(verify_refs.ULP_LIMITS, {MODEL: 10}):
-            self.assertEqual(self.run_check(body, self.WIDE)[1], "OK")
-            self.assertEqual(self.run_check(body, self.WIDE, fast=False)[1],
-                             "ULP_GATE")
 
     def test_the_gradient_gate_is_tighter_than_the_default(self):
         body = 'echo "OK -3.5 1000.00000001 1e-13"'  # 1e-11 of the largest
@@ -1212,13 +1407,14 @@ class CorpusOptionsTest(unittest.TestCase):
     SOURCE = REPO / "tests" / "regressions" / f"{MODEL}.stan"
     WA = {**VALUES, "wa": {"names": "a,b", "values": ["1", "2"]}}
 
-    def run_check(self, body, pt=None, wa=True, **options):
+    def run_check(self, body, pt=None, wa=True, ulp_entries=None, **options):
         ref = {"points": {str(p): pt or self.WA for p in POINTS}}
         opts = verify_refs.Replay(self.SOURCE, self.SOURCE.with_suffix(".json"),
                                   **options)
         with tempfile.TemporaryDirectory() as tmp:
             return check_model(MODEL, ref, None, stub(tmp, body, wa),
-                               pathlib.Path(tmp), 60, 1e-9, opts=opts)
+                               pathlib.Path(tmp), 60, 1e-9, opts=opts,
+                               ulp_entries=ulp_entries)
 
     def row(self, values, extra=""):
         return ('if [ -n "$wa" ]; then echo "WANAMES a,b"; '
@@ -1263,75 +1459,55 @@ class CorpusOptionsTest(unittest.TestCase):
         self.assertEqual(self.run_check(body, pt)[1], "OK")
         self.assertEqual(self.run_check(body, pt, scale_floor=1e-3)[1], "GATE")
 
-    def test_the_ulp_limit_applies_on_every_platform(self):
-        body = f'echo "OK -3.5 {1.0 + 11 * math.ulp(1.0)!r} -2"'
-        self.assertEqual(self.run_check(body, VALUES)[1], "OK")
-        result = self.run_check(body, VALUES, ulp=10)
-        self.assertEqual(result[1], "ULP_GATE")
-        self.assertIn("grad[1] (stanli 1.0000000000000024, CmdStan 1.0)",
-                      result[5])
-
-    def test_cancelling_fixtures_use_the_largest_entry_off_platform(self):
+    def test_cancelling_gradient_entries_use_the_largest_entry(self):
         # 11 ULP of a gradient entry of 1, 1 ULP of the largest entry (8).
         pt = {"values": ["-3.5", "1", "8"]}
         body = f'echo "OK -3.5 {1.0 + 11 * math.ulp(1.0)!r} 8"'
-        listed = {MODEL: "cause"}
+        self.assertEqual(self.run_check(body, pt, ulp_entries={})[1], "OK")
+        body = f'echo "OK -3.5 {1.0 + 11 * math.ulp(8.0)!r} 8"'
+        result = self.run_check(body, pt, ulp_entries={})
+        self.assertEqual(result[1], "ULP_GATE")
+        self.assertIn("grad[1] (stanli 1.0000000000000195, CmdStan 1.0)",
+                      result[5])
 
-        def run(platform):
-            ref = {"recorded": {"platform": platform},
-                   "points": {str(p): pt for p in POINTS}}
-            opts = verify_refs.Replay(self.SOURCE,
-                                      self.SOURCE.with_suffix(".json"), ulp=10)
-            with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(
-                    verify_refs.GRADIENT_AGAINST_LARGEST_OFF_PLATFORM, listed):
-                return check_model(MODEL, ref, None, stub(tmp, body),
-                                   pathlib.Path(tmp), 60, 1e-9, opts=opts)[1]
-
-        here = verify_refs.native_platform()
-        self.assertEqual(run(here), "ULP_GATE")
-        self.assertEqual(run("Elsewhere x"), "OK")
-        listed.clear()
-        self.assertEqual(run("Elsewhere x"), "ULP_GATE")
-
-    def test_listed_write_array_variables_use_their_largest_entry_off_platform(self):
-        # m.1 is 16 ULP from 0.25 and 4 ULP of m's largest entry, 1; s is a
-        # scalar with no larger entry to be measured against.
+    def test_write_array_values_are_scored_on_their_own_magnitude(self):
+        # m.1 is 16 ULP from 0.25 and 4 ULP of m's largest entry, 1. It
+        # fails on its own magnitude.
         near = 0.25 + 16 * math.ulp(0.25)
         pt = {**VALUES, "wa": {"names": "m.1,m.2,s",
                                "values": ["0.25", "1", "0.25"]}}
-        listed = {MODEL: (("m",), "cause")}
 
-        def run(platform, s=0.25):
-            ref = {"recorded": {"platform": platform},
-                   "points": {str(p): pt for p in POINTS}}
+        def run(m1=0.25):
             body = ('if [ -n "$wa" ]; then echo "WANAMES m.1,m.2,s"; '
-                    f'echo "WAVALS {near!r} 1 {s!r}"; fi\necho "OK -3.5 1 -2"')
-            opts = verify_refs.Replay(self.SOURCE,
-                                      self.SOURCE.with_suffix(".json"), ulp=10)
-            with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(
-                    verify_refs.WRITE_ARRAY_AGAINST_LARGEST_OFF_PLATFORM, listed):
-                return check_model(MODEL, ref, None, stub(tmp, body, wa=False),
-                                   pathlib.Path(tmp), 60, 1e-9, opts=opts)[1]
+                    f'echo "WAVALS {m1!r} 1 0.25"; fi\necho "OK -3.5 1 -2"')
+            return self.run_check(body, pt, wa=False, ulp_entries={})
 
-        self.assertEqual(run(verify_refs.native_platform()), "ULP_GATE")
-        self.assertEqual(run("Elsewhere x"), "OK")
-        self.assertEqual(run("Elsewhere x", s=near), "ULP_GATE")
-        listed.clear()
-        self.assertEqual(run("Elsewhere x"), "ULP_GATE")
+        self.assertEqual(run()[1], "OK")
+        status = run(m1=near)
+        self.assertEqual(status[1], "ULP_GATE")
+        self.assertIn("wa m.1", status[5])
 
-    def test_a_wider_value_limit_needs_its_independent_value(self):
+    def test_an_independent_value_holds_a_value_as_well_as_its_entry(self):
         near = 1.0 + 12 * math.ulp(1.0)
-        body = f'echo "OK -3.5 {near!r} -2"'
-        limits = {1: (16, "a test", lambda outputs: near)}
-        self.assertEqual(self.run_check(body, VALUES, ulp=10)[1], "ULP_GATE")
-        self.assertEqual(self.run_check(body, VALUES, ulp=10,
-                                        value_limits=limits)[1], "OK")
-        far = {1: (16, "a test", lambda outputs: 1.0)}
-        self.assertEqual(self.run_check(body, VALUES, ulp=10,
-                                        value_limits=far)[1], "ULP_GATE")
-        wide = f'echo "OK -3.5 {1.0 + 17 * math.ulp(1.0)!r} -2"'
-        self.assertEqual(self.run_check(wide, VALUES, ulp=10,
-                                        value_limits=limits)[1], "ULP_GATE")
+        body = f'echo "OK -3.5 {near!r} 0.5"'
+        VALUES = {"values": ["-3.5", "1", "0.5"]}
+        entries = {"grad[1]": {"bound": 16, "reason": "r", "closer": "unknown"}}
+        agrees = {1: lambda outputs: near}
+        self.assertEqual(self.run_check(body, VALUES, ulp_entries={},
+                                        independent=agrees)[1], "ULP_GATE")
+        self.assertEqual(self.run_check(body, VALUES, ulp_entries=entries,
+                                        independent=agrees)[1], "OK")
+        far = {1: lambda outputs: 1.0}
+        self.assertEqual(self.run_check(body, VALUES, ulp_entries=entries,
+                                        independent=far)[1], "ULP_GATE")
+        wide = 1.0 + 17 * math.ulp(1.0)
+        self.assertEqual(self.run_check(f'echo "OK -3.5 {wide!r} 0.5"', VALUES,
+                                        ulp_entries=entries,
+                                        independent={1: lambda outputs: wide})[1],
+                         "ULP_GATE")
+        # The independent value holds also where the ledger gate is off.
+        self.assertEqual(self.run_check(body, VALUES, independent=far)[1],
+                         "ULP_GATE")
 
 
 class LocalCorpusTest(unittest.TestCase):
@@ -1552,6 +1728,19 @@ class SchemaTest(unittest.TestCase):
         models = load_refs()[0]
         self.assertFalse(set(local_cases()) - set(models))
 
+    def test_the_main_replay_runs_every_corpus_case(self):
+        # A posteriordb case with no reference used to be left out of the
+        # replay without a word, as sir was.
+        cases = {"a": None, "b": None}
+        self.assertEqual(verify_refs.main_models({"a": {}, "c": {}}, cases),
+                         ["a", "b", "c"])
+
+    @unittest.skipUnless((REPO / "deps" / "posteriordb" / "posterior_database").is_dir(),
+                         "needs the posteriordb checkout")
+    def test_every_posteriordb_case_carries_a_reference(self):
+        cases = corpus_cases(REPO / "deps" / "posteriordb", include_language=True)
+        self.assertFalse(set(cases) - set(load_refs()[0]))
+
     def test_imported_references_retain_identity_outputs_and_original_rig(self):
         models, _ = load_refs()
         imported = [case for case in local_cases().values()
@@ -1632,7 +1821,8 @@ class PlatformReferenceTest(unittest.TestCase):
         if compiler == "gcc":
             recordings.append((compiler_refs if compiler_refs is not None else {MODEL: self.entry},
                                compiler_rig or {**self.rig, "compiler_family": "gcc"}))
-        with unittest.mock.patch.dict(verify_refs.ULP_LIMITS, {MODEL: 10}, clear=True), \
+        with unittest.mock.patch.object(verify_refs, "BRMS_FIXTURES",
+                                        frozenset({MODEL})), \
              unittest.mock.patch("verify_refs.load_refs", side_effect=recordings):
             return verify_refs.replay_refs(target, compiler)[0]
 
@@ -1646,7 +1836,7 @@ class PlatformReferenceTest(unittest.TestCase):
         selected = self.select(target="WebAssembly wasm32")[MODEL]
         self.assertEqual(selected["points"], REF["points"])
         self.assertEqual(selected["recorded"], self.primary)
-        self.assertIsNone(verify_refs.ulp_limit_for(MODEL, selected, "WebAssembly wasm32"))
+        self.assertFalse(verify_refs.ulp_gated(MODEL, selected, "WebAssembly wasm32"))
 
     def test_missing_fixture_fails_instead_of_falling_back(self):
         with self.assertRaisesRegex(SystemExit, "cover every"):
@@ -1661,13 +1851,13 @@ class PlatformReferenceTest(unittest.TestCase):
             pt["values"] = ["-3.5", str(rounded), "-2"]
         selected = self.select(compiler="gcc", compiler_refs={MODEL: entry})[MODEL]
         self.assertEqual(selected["recorded"]["compiler_family"], "gcc")
-        with tempfile.TemporaryDirectory() as tmp, \
-             unittest.mock.patch.dict(verify_refs.ULP_LIMITS, {MODEL: 10}):
+        self.assertTrue(verify_refs.ulp_gated(MODEL, selected, "Linux x86_64"))
+        with tempfile.TemporaryDirectory() as tmp:
             for value, verdict in ((rounded, "OK"), (1.0, "ULP_GATE")):
                 result = check_model(MODEL, selected, REPO / "nonexistent-pdb",
                                      stub(tmp, f'echo "OK -3.5 {value!r} -2"'),
                                      pathlib.Path(tmp), 60, 1e-9,
-                                     target_platform="Linux x86_64")
+                                     ulp_entries={})
                 self.assertEqual(result[1], verdict)
 
     def test_empty_or_wrong_compiler_recording_fails(self):
@@ -1703,6 +1893,65 @@ class PlatformReferenceTest(unittest.TestCase):
                 self.select(supplement={MODEL: entry})
 
 
+class UlpGateScopeTest(unittest.TestCase):
+    """Which models the ULP gate holds to CmdStan on each platform."""
+
+    def test_a_model_is_gated_where_its_reference_was_recorded(self):
+        gated = verify_refs.ulp_gated
+        ref = {"recorded": {"platform": "Linux x86_64"}}
+        self.assertTrue(gated(MODEL, ref, "Linux x86_64"))
+        self.assertFalse(gated(MODEL, ref, "Darwin arm64"))
+        self.assertTrue(gated(MODEL, ref, "Darwin arm64", everywhere=True))
+        self.assertFalse(gated(MODEL, {}, "Darwin arm64"))
+        imported = {"recorded": {"platform": "macOS-26.6.2-arm64-arm-64bit"}}
+        self.assertTrue(gated(MODEL, imported, "Darwin arm64"))
+        self.assertFalse(gated(MODEL, imported, "Darwin x86_64"))
+
+    def gated(self, target, compiler=None):
+        """(gated main models, local corpora gated in full) on target."""
+        refs = verify_refs.replay_refs(target, compiler)[0]
+        local = set()
+        for name, corpus in verify_refs.CORPORA.items():
+            models = verify_refs.load_corpus_refs(corpus)[0]
+            held = verify_refs.gated_models(models, target, corpus.ulp_everywhere)
+            self.assertIn(held, (set(), set(models)), (name, target))
+            if held:
+                local.add(name)
+        return verify_refs.gated_models(refs, target), local
+
+    def test_the_checked_in_references_are_gated_where_they_were_recorded(self):
+        refs = verify_refs.load_refs()[0]
+        self.assertEqual(self.gated("Darwin arm64"),
+                         (set(refs), set(verify_refs.CORPORA)))
+        for compiler in ("clang", "gcc"):
+            with self.subTest(compiler=compiler):
+                self.assertEqual(self.gated("Linux x86_64", compiler),
+                                 (set(verify_refs.BRMS_FIXTURES), {"fixtures"}))
+        for target, compiler in (("Darwin x86_64", "clang"),
+                                 ("Linux aarch64", None),
+                                 ("Windows AMD64", None),
+                                 ("Windows ARM64", None)):
+            with self.subTest(target=target):
+                self.assertEqual(self.gated(target, compiler), (set(), {"fixtures"}))
+
+    def test_ledger_entries_are_for_models_that_are_gated_there(self):
+        ledger = verify_refs.load_ulp_ledger()
+        for target, corpora in ledger["platforms"].items():
+            compiler = "clang" if target in verify_refs.SPARSE_PLATFORM_REFS else None
+            for key, models in corpora.items():
+                name = key.split()[0]
+                if name == "main":
+                    held = verify_refs.gated_models(
+                        verify_refs.replay_refs(target, compiler)[0], target)
+                else:
+                    corpus = verify_refs.CORPORA[name]
+                    held = verify_refs.gated_models(
+                        verify_refs.load_corpus_refs(corpus)[0], target,
+                        corpus.ulp_everywhere)
+                with self.subTest(target=target, corpus=key):
+                    self.assertLessEqual(set(models), held)
+
+
 class SparsePlatformReferenceTest(unittest.TestCase):
     """A platform correction must preserve the existing measured contract."""
 
@@ -1721,12 +1970,16 @@ class SparsePlatformReferenceTest(unittest.TestCase):
         for pt in self.entry["points"].values():
             pt["values"] = ["-3.5", "1.01", "-2"]
 
+    def sparse(self, models=None):
+        return unittest.mock.patch.dict(verify_refs.SPARSE_PLATFORM_REFS, {
+            "Darwin x86_64": (pathlib.Path("sparse.json.gz"), "clang",
+                              frozenset({MODEL} if models is None else models))},
+            clear=True)
+
     def select(self, entry=None, rig=None, compiler="clang", models=None):
         extra = {MODEL: self.entry if entry is None else entry}
-        with unittest.mock.patch.dict(verify_refs.SPARSE_PLATFORM_REFS, {
-                "Darwin x86_64": (pathlib.Path("sparse.json.gz"), "clang",
-                                  frozenset({MODEL} if models is None else models))},
-                clear=True), unittest.mock.patch("verify_refs.load_refs", side_effect=[
+        with self.sparse(models), unittest.mock.patch(
+                "verify_refs.load_refs", side_effect=[
                     ({MODEL: self.original}, self.primary), (extra, rig or self.rig)]):
             return verify_refs.replay_refs("Darwin x86_64", compiler)[0][MODEL]
 
@@ -1742,7 +1995,8 @@ class SparsePlatformReferenceTest(unittest.TestCase):
                     MODEL: verify_refs.Mismatch((1,), "a test")}):
                 self.assertEqual(verify_refs.gate_for(MODEL, before, 1e-9),
                                  verify_refs.gate_for(MODEL, after, 1e-9))
-        self.assertIsNone(verify_refs.ulp_limit_for(MODEL, selected, "Darwin x86_64"))
+        with self.sparse():
+            self.assertFalse(verify_refs.ulp_gated(MODEL, selected, "Darwin x86_64"))
 
     def test_platform_compiler_and_dependency_provenance_fail_closed(self):
         for key in ("platform", "compiler_family", "cmdstan", "stan", "math", "stanc3"):
@@ -1787,15 +2041,13 @@ class SparsePlatformReferenceTest(unittest.TestCase):
             for value, verdict in (("1.01", "OK"), ("99", "GATE")):
                 result = check_model(MODEL, selected, REPO / "nonexistent-pdb",
                                      stub(tmp, f'echo "OK -3.5 {value} -2"'),
-                                     pathlib.Path(tmp), 60, 1e-9,
-                                     target_platform="Darwin x86_64")
+                                     pathlib.Path(tmp), 60, 1e-9)
                 self.assertEqual(result[1], verdict)
             for key in ("source_sha256", "data_sha256"):
                 changed = {**selected, key: "wrong"}
                 result = check_model(MODEL, changed, REPO / "nonexistent-pdb",
                                      stub(tmp, 'echo "OK -3.5 1.01 -2"'),
-                                     pathlib.Path(tmp), 60, 1e-9,
-                                     target_platform="Darwin x86_64")
+                                     pathlib.Path(tmp), 60, 1e-9)
                 self.assertEqual(result[1], "INPUT_HASH_FAIL")
 
 
