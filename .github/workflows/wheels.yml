@@ -484,6 +484,12 @@ jobs:
           echo "runner: $cores cores, testing -j$cores"
           ctest --test-dir build-rel --timeout 600 --parallel "$cores" --output-on-failure
 
+      # ctest hides the output of a passing test. These lines give the distance
+      # that each ULP bound measured on this platform.
+      - name: Measured ULP distances
+        if: always()
+        run: grep -h '^ULP_MEASURE' build-rel/Testing/Temporary/LastTest.log || true
+
       # The models and data the corpus check reads: ~24 MB out of
       # posteriordb's 2 GB, via sparse checkout, cached on the pinned SHA.
       - name: Restore posteriordb (models and data only)
@@ -907,6 +913,12 @@ jobs:
           cores=$(nproc 2>/dev/null || echo 2)
           ctest --test-dir build-oracle --timeout 600 --parallel "$cores" \
             --output-on-failure -L '^(debug_switches|stan_math_oracle)$'
+
+      # ctest hides the output of a passing test. These lines give the distance
+      # that each ULP bound measured on this platform.
+      - name: Measured ULP distances
+        if: always()
+        run: grep -h '^ULP_MEASURE' build-oracle/Testing/Temporary/LastTest.log || true
 
       # The hit rate shows whether the restored cache was any use.
       - name: Compiler cache statistics
@@ -1646,6 +1658,12 @@ jobs:
           cmake --build build-rel -j4
           ccache -s
           ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure
+
+      # ctest hides the output of a passing test. These lines give the distance
+      # that each ULP bound measured on this platform.
+      - name: Measured ULP distances
+        if: always()
+        run: grep -h '^ULP_MEASURE' build-rel/Testing/Temporary/LastTest.log || true
 
       - name: Build the wheel
         run: |
