@@ -83,11 +83,6 @@ class GateAgreement(unittest.TestCase):
 
 
 class WriteArrayScale(unittest.TestCase):
-    def test_scale_is_the_largest_finite_value_of_each_variable(self):
-        names = ["y.1", "y.2", "y.3", "m", "M.1.2"]
-        values = [-4.0, math.inf, 2.0, 0.5, -3.0]
-        self.assertEqual(metrics.wa_scales(names, values), {"y": 4.0, "m": 0.5, "M": 3.0})
-
     def test_distance_from_truth_in_ulps_of_the_scale(self):
         from fractions import Fraction
         # One ULP of 2**54 is 4, and one ULP of 1 is 2**-52.
@@ -115,13 +110,13 @@ class LedgerWriteArray(unittest.TestCase):
         self.assertEqual(cols, ["y.1", "y.2"])
         self.assertEqual(self.la.wa_columns("wa m", {}, self.la.wa_ref(self.ref[0])), ["m"])
 
-    def test_picks_the_column_farthest_from_cmdstan_in_ulps_of_its_variable(self):
+    def test_picks_the_column_farthest_from_cmdstan_in_its_own_ulps(self):
         got = {0: [0.0, {"y.1": 100.0, "y.2": 1.0 + 2 ** -45, "m": 3.0}],
                1: [0.0, {"y.1": 100.0 + 2 ** -40, "y.2": 2.0, "m": 3.0 + 2 ** -40}]}
         u, p, c, sc = self.la.pick_wa("wa", {"wa": {}, "wa m": {}}, self.ref, got)
-        # One ULP of 100 is 2**-46: y.1 at point 1 is 64 of them away and
-        # y.2 at point 0 only 2, though it is 128 of its own ULPs away.
-        self.assertEqual((u, p, c, sc), (64, 1, "y.1", 100.0))
+        # One ULP of 100 is 2**-46, so y.1 at point 1 is 64 of its ULPs
+        # away. y.2 at point 0 is 128 of its own.
+        self.assertEqual((u, p, c, sc), (128, 0, "y.2", 1.0))
 
     def test_nonfinite_truth_is_not_scored(self):
         self.assertIsNone(metrics.exact("nan"))
@@ -214,6 +209,18 @@ class LedgerTrueValues(unittest.TestCase):
             del o["grad"]
         _, why = self.entry("grad[2]", "at point 0: stanli 1, CmdStan 30", h)
         self.assertEqual(why, "directional derivatives only")
+
+    def test_a_write_array_true_value_uses_the_value_s_own_scale(self):
+        ref = {"points": {p: {**rp, "wa": {"names": "y.1,y.2", "values": ["1000", "0.5"]}}
+                          for p, rp in self.ref["points"].items() if "values" in rp}}
+        hp = {p: {**o, "wa": {"names": ["y.1", "y.2"], "values": ["1000", "0.5"]}}
+              for p, o in self.h["points"].items()}
+        got = {p: row[:3] + [{"y.1": 1000.0, "y.2": 0.5}] for p, row in self.got.items()}
+        entries = {"wa y.2": {"bound": 30, "closer": "stanli",
+                              "reason": "at point 0 y.2 is 0.0 (stanli) and 0.0 (CmdStan)"}}
+        entry, why = self.la.truth_entry("m", "wa y.2", entries, {"points": hp}, ref, got)
+        self.assertIsNone(why)
+        self.assertEqual(entry["points"]["0"]["wa y.2"]["scale"], 0.5)
 
     def test_an_output_with_zero_scale_keeps_the_cmdstan_gate_at_that_point(self):
         entry, why = self.entry("wa a", "at point 0 a is 0.0 (stanli) and 0.0 (CmdStan)")

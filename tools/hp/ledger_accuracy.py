@@ -10,8 +10,8 @@ each ledger entry that has a reference,
 the script runs stanli_check at each recorded point and reports, at the
 point and index where stanli is farthest from CmdStan, how many ULPs of the
 scale (|lp| for lp, the largest CmdStan gradient entry for a gradient, the
-largest CmdStan value of the variable for a write_array column) each
-engine is from the true value. It is the measure that the ledger's reason
+magnitude of CmdStan's value for a write_array value) each engine is from
+the true value. It is the measure that the ledger's reason
 strings record.
 
 An entry whose value is more than 1e6 scaled ULP from both engines is
@@ -105,9 +105,8 @@ def pick_wa(label, entries, ref, got):
         gw = gv[-1] if gv else None
         if not cw or not gw:
             continue
-        scale = metrics.wa_scales(list(cw), list(cw.values()))
         for c in wa_columns(label, entries, cw):
-            sc = scale.get(c.split(".")[0].split(":")[0], 0.0)
+            sc = abs(cw[c])
             if c in gw:
                 u = v.scaled_ulp(cw[c], gw[c], sc)
                 if best is None or u > best[0]:
@@ -149,8 +148,7 @@ def wa_row(model, lab, entries, ref_points, got, configs, pts, all_points):
         for q, rq in ref.items():
             cw = wa_ref(rq)
             if c in cw:
-                scale = metrics.wa_scales(list(cw), list(cw.values()))[c.split(".")[0]]
-                r = score_wa(q, c, scale, rq, got["default"].get(q), pts.get(str(q)))
+                r = score_wa(q, c, abs(cw[c]), rq, got["default"].get(q), pts.get(str(q)))
                 if r:
                     row["all"].append(r)
     return row
@@ -266,8 +264,7 @@ def true_value(name, hpt, rv, cw):
             return None, ("depends on " + refused[var] if var in refused else
                           hpt.get("wa_error") or "no 80-digit write_array")
         text = w["values"][w["names"].index(column)]
-        scale = metrics.wa_scales(list(cw), list(cw.values())).get(
-            column.split(".")[0].split(":")[0], 0.0)
+        scale = abs(cw.get(column, 0.0))
     if metrics.exact(text) is None:
         return None, "the true value is not finite"
     if not math.isfinite(scale):

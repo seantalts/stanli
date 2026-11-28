@@ -93,6 +93,18 @@ def corpus_models(corpus=CORPUS):
     return stanc3_good_models(corpus)
 
 
+def shard_models(models, shard):
+    """The models of shard "index/count", or all of them for "".
+
+    The shards take every count-th model. The slowest models are a few
+    neighbours in the sorted list, so this puts them in different shards.
+    """
+    if not shard:
+        return list(models)
+    index, count = (int(x) for x in shard.split("/"))
+    return list(models)[index::count]
+
+
 def model_input(path, overrides, data, corpus=CORPUS):
     """(source path, data object or None) for one model."""
     override = overrides.get(path, {})
@@ -775,10 +787,8 @@ def main(argv=None):
            "timeout": args.timeout, "seconds": {}, "results": {},
            "refs": (load_gz(REFERENCES) if REFERENCES.exists()
                     else {"models": {}})}
-    selected = [m for m in models if args.filter in m]
-    if args.shard:
-        index, count = (int(x) for x in args.shard.split("/"))
-        selected = selected[index::count]
+    selected = shard_models([m for m in models if args.filter in m],
+                            args.shard)
 
     if args.record:
         args.cmdstan, args.stanc = args.cmdstan.resolve(), args.stanc.resolve()

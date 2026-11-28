@@ -2,8 +2,8 @@
 #
 # GitHub scopes caches written by pull_request runs to the synthetic merge ref,
 # so a warm PR helps later pushes to that same PR but cannot help the next PR.
-# This trusted main-only build fills the identical Clang/Release cache without
-# running tests or producing artifacts. The normal wheels workflow remains the
+# This trusted main-only build fills the Clang/Release caches of the build and
+# oracle jobs without running tests or producing artifacts. The normal wheels workflow remains the
 # authority for behavior, numerics, packaging, sanitizers, and shipped GCC
 # runtime performance.
 name: seed PR Clang ccache
@@ -50,7 +50,7 @@ jobs:
     # must not publish a cache that looks like the trusted main seed.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 110
     container:
       image: ghcr.io/seantalts/stanli-manylinux:2_28-x86_64
       credentials:
@@ -87,6 +87,19 @@ jobs:
             ccache-manylinux_2_28_x86_64-release-clang-v6-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', '.github/manylinux/**', '.github/workflows/clang-ccache-seed.yml', '.github/workflows/wheels.yml', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: >-
             ccache-manylinux_2_28_x86_64-release-clang-v6-${{ steps.toolchain.outputs.id }}-
+
+      # The oracle job of wheels.yml keeps the objects of build-oracle in a
+      # cache family of its own, with the same hash inputs. This one job
+      # fills both archives, which is simpler than a second seed job.
+      - name: Restore the oracle compiler cache
+        id: oracle-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-oracle
+          key: >-
+            ccache-manylinux_2_28_x86_64-oracle-clang-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', '.github/manylinux/**', '.github/workflows/clang-ccache-seed.yml', '.github/workflows/wheels.yml', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: >-
+            ccache-manylinux_2_28_x86_64-oracle-clang-v1-${{ steps.toolchain.outputs.id }}-
 
       - name: Restore the vendored dependencies
         uses: actions/cache@v4
@@ -224,7 +237,7 @@ jobs:
         id: build
         # Fail the step rather than hit the job limit, so the partial cache
         # below still saves.
-        timeout-minutes: 80
+        timeout-minutes: 45
         shell: bash
         run: |
           export CC=clang CXX=clang++
@@ -240,18 +253,6 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTANLI_EMBED_STANC=ON
           cmake --build build-rel -j3
-          # The PR job's differential step rebuilds everything with Stan
-          # Math's own density kernels and the developer switches kept; seed
-          # those objects too.
-          cmake -B build-oracle -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=ON \
-            -DSTANLI_DEBUG_SWITCHES=ON \
-            -DCMAKE_C_COMPILER="$CC" \
-            -DCMAKE_CXX_COMPILER="$CXX" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DSTANLI_EMBED_STANC=ON
-          cmake --build build-oracle -j3
           ccache -s
 
       - name: Save the completed PR compiler cache
@@ -271,3 +272,42 @@ jobs:
         with:
           path: .ccache
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}-partial-${{ github.run_id }}
+
+      # The oracle job rebuilds everything with Stan Math's own density
+      # kernels and the developer switches kept. Its build directory has the
+      # same name as there, because ccache hashes absolute paths.
+      - name: Compile the oracle target graph
+        id: build-oracle
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          export CC=clang CXX=clang++
+          export CCACHE_DIR="$PWD/.ccache-oracle" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+          ccache -z
+          cmake -B build-oracle -DCMAKE_BUILD_TYPE=Release \
+            -DSTANLI_STAN_DENSITY_ORACLE=ON \
+            -DSTANLI_DEBUG_SWITCHES=ON \
+            -DCMAKE_C_COMPILER="$CC" \
+            -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSTANLI_EMBED_STANC=ON
+          cmake --build build-oracle -j3
+          ccache -s
+
+      - name: Save the completed oracle compiler cache
+        if: steps.oracle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-oracle
+          key: ${{ steps.oracle-cache.outputs.cache-primary-key }}
+
+      - name: Save the partial oracle compiler cache
+        if: >-
+          failure() && steps.build-oracle.outcome == 'failure' &&
+          steps.oracle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-oracle
+          key: ${{ steps.oracle-cache.outputs.cache-primary-key }}-partial-${{ github.run_id }}

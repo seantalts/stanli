@@ -69,9 +69,19 @@ instructions, and the default x86-64 build does not use them, so the two
 platforms can differ by a few ULP in matrix products, reductions and vectorized
 `exp` and `log`. The cause is in Eigen, which CmdStan also uses, so a CmdStan
 reference that one platform recorded can differ from stanli on the other.
-`GRADIENT_AGAINST_LARGEST_OFF_PLATFORM` in
-[`tools/verify_refs.py`](../tools/verify_refs.py) describes how the matrix
-product case is handled. The second is between stanli and Stan Math. In the graph kernel
+In the `fixtures` models `multi_gp_rectangular`, `propto_data_arguments` and
+`propto_multi_gp`, some gradient entries of a covariance cancel to a
+hundredth of the largest entry. On Linux and Windows those entries are up to
+507 ULP of their own size from the arm64 CmdStan reference, and 4 ULP of the
+largest entry. CmdStan built on arm64 with Eigen's kernel changed to round
+each product gives the same values as stanli on Linux. The ULP gate counts a
+gradient entry in ULP of the largest entry
+([TESTING.md](../TESTING.md#the-ulp-gate)), so these entries pass.
+`lkj_corr_rng` in `gq_library_rng` depends on the platform's `tan` through
+Boost's gamma sampler. The macOS `tan` is 0.97 ULP from the true value at one
+draw, and Linux and Windows round it correctly, which moves a correlation near
+0.25 by 16 ULP of its own size. The gate counts an output in ULP of its own
+size, so these values need ledger entries on Linux and Windows. The second difference is between stanli and Stan Math. In the graph kernel
 for `logit`, stanli divides the incoming adjoint by `x * (1 - x)` where Stan
 Math multiplies it by `1 / (x - x * x)`. Near `x = 1` the second form loses
 digits to cancellation. Against exact arithmetic stanli is within one ULP at

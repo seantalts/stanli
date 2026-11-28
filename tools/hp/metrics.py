@@ -6,7 +6,6 @@ full finite differences.
 """
 import math
 import random
-import re
 from decimal import Decimal
 from fractions import Fraction
 
@@ -58,17 +57,6 @@ def exact(text):
     finite."""
     d = Decimal(text)
     return Fraction(d) if d.is_finite() else None
-
-
-def wa_scales(names, values):
-    """{variable: largest finite |value|} of one write_array row, the scale
-    that the replay gate scores each column of the variable against."""
-    out = {}
-    for name, x in zip(names, values):
-        var = re.split(r"[.:]", name, maxsplit=1)[0]
-        if finite(x):
-            out[var] = max(out.get(var, 0.0), abs(x))
-    return out
 
 
 def l2(x):

@@ -64,6 +64,21 @@ ENTRIES = [
     # Tags are left alone.
     entry(24, f"ccache-asan-{H3}-{H1}", "2026-11-01T00:00:00Z",
           ref="refs/tags/v0.28.1"),
+    # setup-msys2 ends its keys in files:<hash>, with a colon before the hash.
+    entry(25, f"msys2-pkgs-upd:true-conf:6cbf1072-files:{H1}",
+          "2026-11-17T00:00:00Z"),
+    entry(26, f"msys2-pkgs-upd:true-conf:6cbf1072-files:{H2}",
+          "2026-11-18T00:00:00Z"),
+    # Another package set (conf) or update setting is another family.
+    entry(27, f"msys2-pkgs-upd:false-conf:6cbf1072-files:{H1}",
+          "2026-11-16T00:00:00Z"),
+    entry(28, f"msys2-pkgs-upd:true-conf:a29871b4-files:{H1}",
+          "2026-11-16T00:00:00Z"),
+    # A job that still restores the older entry keeps it.
+    entry(29, f"msys2-pkgs-upd:true-conf:d9db5492-files:{H1}",
+          "2026-11-17T00:00:00Z", accessed="2026-11-18T06:00:00Z"),
+    entry(30, f"msys2-pkgs-upd:true-conf:d9db5492-files:{H2}",
+          "2026-11-18T00:00:00Z"),
 ]
 PR_STATES = {"568": "closed", "576": "open"}
 BRANCHES = {"feature": True, "fix/merged": False}
@@ -90,10 +105,10 @@ class PrunePlanTest(unittest.TestCase):
     def test_deletes_exactly_the_superseded_and_dead_entries(self):
         deleted = {int(line.split()[1]) for line in self.plan().splitlines()
                    if line.startswith("delete ")}
-        self.assertEqual(deleted, {1, 13, 15, 19, 21, 23})
+        self.assertEqual(deleted, {1, 13, 15, 19, 21, 23, 25})
 
     def test_reports_the_total_freed(self):
-        self.assertIn("would free 92.0 MB", self.plan())
+        self.assertIn("would free 117.0 MB", self.plan())
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ stores the whole write_array row, with CmdStan's column names, under `wa` in
 the point's entry. A variable whose value depends on an `_rng` call is left
 out and listed under `wa_refused` with the function. For each named column,
 or every column of a named variable, it prints the 80-digit value and each
-arm's distance from it in ULPs of the variable's largest CmdStan value, the
+arm's distance from it in ULPs of the magnitude of CmdStan's value, the
 scale that the replay gate uses for write_array. With no names it only
 stores the row, which `ledger_accuracy.py` reads.
 
@@ -78,7 +78,9 @@ mirror image.
 It scores every log density, gradient entry and write_array value that has an
 80-digit value. It scores CmdStan's recorded value and the value that
 `stanli_check` gives now. A score is the distance from the 80-digit value in
-ULP, with the same scale as the replay gate.
+ULP, with the same scale as the replay gate. For a log density or
+write_array value that is exactly 0 in CmdStan, the score counts the
+doubles between the value and the 80-digit value, as the gate does.
 
 For each model and kind of value, the record has:
 
