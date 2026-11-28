@@ -188,7 +188,7 @@
      "wa": {
       "bound": 28,
       "closer": "unknown",
-      "reason": "measured on Darwin arm64; log_lik is binomial_lpmf of survival probabilities from ode_rk45_tol at tolerances of 1e-8, and the engines' solutions differ in the last digits; stanli adds the binomial terms pairwise; the 80-digit evaluator does not implement ode_rk45_tol, so there is no true value; 22 wa values over 22; 22 wa values over 10"
+      "reason": "measured on Darwin arm64; log_lik is binomial_lpmf of survival probabilities from ode_rk45_tol at tolerances of 1e-8, and the engines' ODE solutions differ in the last digits; the 80-digit evaluator does not implement ode_rk45_tol, so there is no true value; stanli adds the 11 binomial terms of each group pairwise, and its survival probabilities are the same bits as before that change; against the exact sum of each engine's own 11 terms (mpmath), log_lik.23 at point 0 is 3.1 scaled ULP off for stanli (9.1 before the change) and 9.5 for CmdStan, and over the 18 group sums of the three points stanli is at most 4.9 off (9.9 before) and CmdStan at most 9.9; 22 wa values over 10"
      }
     },
     "ch11_m11_4": {
