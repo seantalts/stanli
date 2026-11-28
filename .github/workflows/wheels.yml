@@ -356,21 +356,6 @@ jobs:
           setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
-      # The ASan build intentionally does not embed stanc, but its CTest suite
-      # includes the source-level lit cases. Hand it the exact executable this
-      # job built from the shared source pin instead of rebuilding OCaml there.
-      - name: Publish the pinned compiler for ASan
-        if: >-
-          matrix.plat == 'manylinux_2_28_x86_64' &&
-          github.event_name != 'pull_request' &&
-          startsWith(github.ref, 'refs/tags/') == false
-        uses: actions/upload-artifact@v4
-        with:
-          name: stanc-linux-x86_64
-          path: |
-            deps/stanc3/stanc
-            deps/stanc3/stanc.src
-
       - name: Configure and build
         run: |
           # $PWD, not github.workspace: inside the manylinux containers the
@@ -1608,6 +1593,59 @@ jobs:
           name: r-oracle-cli-windows-x86_64
           path: r-oracle-cli/
 
+  # The sanitizer builds do not embed stanc, but their CTest suites include
+  # the source-level lit cases, which need the stock stanc of the shared
+  # source pin. This job restores or builds it in the manylinux container,
+  # from the same cache entry as the Linux x86-64 build leg, and hands it on.
+  # The sanitizer jobs need this job rather than build: a need on a matrix
+  # job waits for every leg, macOS included. The build job does not need it,
+  # so on a cache miss both jobs build OCaml at the same time.
+  stanc-linux:
+    name: stock stanc for the sanitizer jobs
+    if: >-
+      github.event_name != 'pull_request' &&
+      startsWith(github.ref, 'refs/tags/') == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/seantalts/stanli-manylinux:2_28-x86_64
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/pins
+
+      - name: Restore the vendored dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+
+      - name: Vendored dependencies
+        run: ./deps/fetch.sh
+
+      - name: Restore or build the embedded stanc3 object
+        uses: ./.github/actions/stanc-embed
+        with:
+          plat: manylinux_2_28_x86_64
+          opam-arch: x86_64-linux
+          key: >-
+            stanc-embed-v3-manylinux_2_28_x86_64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
+          setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
+          overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stanc-linux-x86_64
+          if-no-files-found: error
+          path: |
+            deps/stanc3/stanc
+            deps/stanc3/stanc.src
+
   # The test suite with AddressSanitizer's shadow map on, and UBSan's
   # signed-integer-overflow check, which catches a size product such as
   # n * k that wraps and lets a short array pass a length check (#693).
@@ -1628,7 +1666,7 @@ jobs:
   # not paying for instrumentation, and the CTest suite is the target.
   asan:
     name: ctest under AddressSanitizer and UBSan signed overflow
-    needs: [build, browser-compiler]
+    needs: [stanc-linux, browser-compiler]
     if: >-
       github.event_name != 'pull_request' &&
       startsWith(github.ref, 'refs/tags/') == false
@@ -1830,7 +1868,7 @@ jobs:
   # cache the build alone took 26-28 minutes at -j2.
   tsan:
     name: threaded tests under ThreadSanitizer
-    needs: [build, browser-compiler]
+    needs: [stanc-linux, browser-compiler]
     if: >-
       github.event_name != 'pull_request' &&
       startsWith(github.ref, 'refs/tags/') == false

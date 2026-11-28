@@ -171,10 +171,8 @@ class CiPolicyTest(unittest.TestCase):
         self.assertNotIn("pull_request", workflow("dev-setup-windows.yml")["on"])
 
     def test_differential_tests_run_in_their_own_job(self):
-        # The oracle build used to run after the build and tests in the
-        # build job. It has its own job now, on exactly the events and
-        # scopes of the build job, and every job that waited for those
-        # tests through build waits for it.
+        # The oracle build has its own job, on exactly the events and
+        # scopes of the build job. The gate and the release jobs need it.
         build, oracle = self.jobs["build"], self.jobs["oracle"]
         self.assertIn("changes", oracle["needs"])
         for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
@@ -197,6 +195,33 @@ class CiPolicyTest(unittest.TestCase):
                     "dev-runtime-release"):
             with self.subTest(job=job):
                 self.assertIn("oracle", self.jobs[job]["needs"])
+
+    def test_sanitizers_need_only_the_jobs_whose_artifacts_they_use(self):
+        # A matrix need waits for every leg, and the sanitizers use only
+        # the stock stanc and the portable compiler.
+        uploads = [name for name, job in self.jobs.items()
+                   for step in job.get("steps", [])
+                   if "upload-artifact" in step.get("uses", "")
+                   and step.get("with", {}).get("name") == "stanc-linux-x86_64"]
+        self.assertEqual(uploads, ["stanc-linux"])
+        producer = self.jobs["stanc-linux"]
+        self.assertEqual(producer["container"]["image"],
+                         self.jobs["oracle"]["container"]["image"])
+        for name in ("asan", "tsan"):
+            job = self.jobs[name]
+            with self.subTest(job=name):
+                self.assertEqual(sorted(job["needs"]),
+                                 ["browser-compiler", "stanc-linux"])
+                for event in ("pull_request", "push", "schedule",
+                              "workflow_dispatch"):
+                    for ref in ("refs/heads/main", "refs/tags/v1.0.0"):
+                        if enabled(job, event, ref=ref):
+                            self.assertTrue(enabled(producer, event, ref=ref))
+                            self.assertTrue(enabled(self.jobs["browser-compiler"],
+                                                    event, ref=ref))
+        # The nightly fuzz job downloads the same artifact from a main push.
+        for event in ("push", "schedule"):
+            self.assertTrue(enabled(producer, event))
 
     def cache_step(self, steps, name):
         return next(step for step in steps if step.get("name") == name)
