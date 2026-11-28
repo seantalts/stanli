@@ -1079,11 +1079,6 @@ The values with true values are the exception: Linux x86-64 checks them in
 pull requests. We measured their bounds on macOS arm64 only, so a bound near
 10 leaves little room for another platform's libm.
 
-For a few entries, stanli is farther from the true value than from CmdStan,
-so the check against the true value allows more than the CmdStan bound did.
-In the largest case, `epinow2_estimate_infections` grad[17], both engines
-are about 8,400 ULP from the true value.
-
 To close this gap, someone needs to record CmdStan references for the other
 models on Linux x86-64.
 
