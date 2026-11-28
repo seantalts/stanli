@@ -678,10 +678,18 @@ def ulp_bound(entries, label):
     return entry["bound"], entry["reason"]
 
 
+# One value that fails the ULP gate or the true-value gate. status is
+# "ULP_GATE" or "TRUTH_GATE", ulps the measured distance, entry the label of
+# the ledger entry that holds the value, and line the whole report of it.
+GateFailure = collections.namedtuple("GateFailure", "status ulps entry line")
+# A failing model lists at most this many of its failing values.
+GATE_FAILURES_SHOWN = 50
+
+
 def ulp_gate(entries, ulps, point, values=None, skip=()):
-    """A ("ULP_GATE", detail) failure for the first value over its bound,
-    or None. The values in `skip` have a true value, and truth_gate holds
-    them instead."""
+    """A GateFailure for every value over its bound. The values in `skip`
+    have a true value, and truth_gate holds them instead."""
+    failed = []
     for label, ulps_here in ulps.items():
         if label in skip:
             continue
@@ -690,10 +698,39 @@ def ulp_gate(entries, ulps, point, values=None, skip=()):
             shown = ""
             if values and label in values:
                 shown = f" (stanli {values[label][1]!r}, CmdStan {values[label][0]!r})"
-            return ("ULP_GATE", f"point {point}: {label}{shown} is {ulps_here} "
-                                f"scaled ULP from CmdStan, allowed {bound} "
-                                f"({reason})")
-    return None
+            entry = label if label in entries else output_kind(label)
+            failed.append(GateFailure(
+                "ULP_GATE", ulps_here, entry,
+                f"point {point}: {label}{shown} is {ulps_here} scaled ULP "
+                f"from CmdStan, allowed {bound} ({reason})"))
+    return failed
+
+
+def gate_status(failures):
+    """TRUTH_GATE if any value is too far from its true value, else ULP_GATE."""
+    return ("TRUTH_GATE" if any(f.status == "TRUTH_GATE" for f in failures)
+            else "ULP_GATE")
+
+
+def gate_detail(failures):
+    """One line per failing value, in the order the replay found them. Of
+    more than GATE_FAILURES_SHOWN values, the worst are listed, and the
+    last line counts the others and gives the largest distance of each
+    ledger entry over all the values."""
+    worst = sorted(range(len(failures)), key=lambda i: failures[i].ulps,
+                   reverse=True)[:GATE_FAILURES_SHOWN]
+    lines = [failures[i].line for i in sorted(worst)]
+    if len(failures) > len(lines):
+        largest = {}
+        for f in failures:
+            key = (f.entry, "CmdStan" if f.status == "ULP_GATE"
+                   else "the true value")
+            largest[key] = max(largest.get(key, 0), f.ulps)
+        lines.append(f"{len(failures) - len(lines)} more failing values are "
+                     f"not shown. The largest distance of each entry: "
+                     + ", ".join(f"{entry} {ulps} from {against}"
+                                 for (entry, against), ulps in largest.items()))
+    return "\n    ".join(lines)
 
 
 # True values (TESTING.md, "The rule"). The ledger's "true_values" maps
@@ -741,30 +778,35 @@ def truth_bound(entry):
 
 
 def truth_gate(truth, point, got, measured=None):
-    """A ("TRUTH_GATE", detail) failure for the first value at `point` that
-    is farther from its true value than its entry allows, or None.
+    """A GateFailure for every value at `point` that is farther from its
+    true value than its entry allows, or that stanli gave no value for.
 
     got maps value labels to stanli's values. Every value with a true value
     at this point is checked, also one that equals CmdStan's. measured, when
     given, keeps the largest distance seen for each entry label.
     """
+    failed = []
     for label, entry in sorted((truth or {}).items()):
         for name, stored in sorted(entry["points"].get(str(point), {}).items()):
             if name not in got:
-                return ("TRUTH_GATE", f"point {point}: {name} has a true value "
-                                      f"and stanli gave no value for it")
+                failed.append(GateFailure(
+                    "TRUTH_GATE", math.inf, label,
+                    f"point {point}: {name} has a true value and stanli gave "
+                    f"no value for it, allowed {truth_bound(entry)}"))
+                continue
             x = got[name]
             ulps = truth_ulps(x, stored["value"], stored["scale"])
             if measured is not None:
                 measured[label] = max(measured.get(label, 0.0), ulps)
             if ulps > truth_bound(entry):
-                return ("TRUTH_GATE",
-                        f"point {point}: {name} (stanli {x!r}, true value "
-                        f"{stored['value'][:22]}) is {ulps:.1f} scaled ULP "
-                        f"from the true value, allowed {truth_bound(entry)} "
-                        f"(the bound of {label} is {entry['bound']}, measured "
-                        f"on {entry['platform']})")
-    return None
+                failed.append(GateFailure(
+                    "TRUTH_GATE", ulps, label,
+                    f"point {point}: {name} (stanli {x!r}, true value "
+                    f"{stored['value'][:22]}) is {ulps:.1f} scaled ULP "
+                    f"from the true value, allowed {truth_bound(entry)} "
+                    f"(the bound of {label} is {entry['bound']}, measured "
+                    f"on {entry['platform']})"))
+    return failed
 
 
 def truth_problems(ledger):
@@ -1386,8 +1428,12 @@ def density_interpreted(status):
 def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                 strict=False, fast_math=False, opts=None, off_platform=False,
                 ulp_entries=None, measured=None, floored=None, notes=None,
-                wa_gap=False, truth=None, truth_measured=None):
+                wa_gap=False, truth=None, truth_measured=None, failed=None):
     """Replay one recorded point. (status, worst, worst_ulp, n, detail).
+
+    The values that fail the ULP or the true-value gate do not stop the
+    replay of the point. Each one is added to the list `failed` as a
+    GateFailure, and the point goes on to its other checks.
 
     truth, when given, is the model's entries in the ledger's true_values.
     Their values are held to the true value (truth_gate) and not to CmdStan
@@ -1480,25 +1526,20 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     labels = {("lp" if i == 0 else f"grad[{i}]"): (a, b)
               for i, (a, b) in enumerate(zip(rv, gv))}
     if ulp_entries is not None:
-        failed = ulp_gate(ulp_entries, ulps, point, labels, held)
-        if failed:
-            return (failed[0], 0.0, max(ulps.values()), len(rv), failed[1])
+        failed += ulp_gate(ulp_entries, ulps, point, labels, held)
     if truth:
-        failed = truth_gate({label: entry for label, entry in truth.items()
-                             if entry_kind(label) != "wa"}, point,
-                            {label: b for label, (_, b) in labels.items()},
-                            truth_measured)
-        if failed:
-            return (failed[0], 0.0, max(ulps.values(), default=0), len(rv),
-                    failed[1])
+        failed += truth_gate({label: entry for label, entry in truth.items()
+                              if entry_kind(label) != "wa"}, point,
+                             {label: b for label, (_, b) in labels.items()},
+                             truth_measured)
     # The scaled-error gate reads `scored`, in which the values that have
     # their own floor (floored_outputs) are set to CmdStan's after being
     # held to that floor here. Every ULP check still reads gv.
     scored = gv
     if floored:
-        held = [i for i in floored.indices if i < len(rv)]
-        fworst = max([pair_dev(rv[i], gv[i])[0] for i in held] or [0.0])
-        for i in held:
+        kept = [i for i in floored.indices if i < len(rv)]
+        fworst = max([pair_dev(rv[i], gv[i])[0] for i in kept] or [0.0])
+        for i in kept:
             dev = pair_dev(rv[i], gv[i])[0]
             if dev >= floored.gate_of(i):
                 return ("GATE", dev, 0, len(rv),
@@ -1509,7 +1550,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
             lp_gate = (f", lp {floored.lp_gate:.1e}" if floored.lp_gate
                        else "")
             notes.append(f"FLOORED {model} point {point}: {fworst:.2e} over "
-                         f"{len(held)} values allowed {floored.gate:.1e}"
+                         f"{len(kept)} values allowed {floored.gate:.1e}"
                          f"{lp_gate} ({floored.reason})")
         scored = [rv[i] if i in floored.indices else v for i, v in enumerate(gv)]
     if fast_math:
@@ -1532,16 +1573,20 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         label = density_label(i, opts)
         ulp = pair_dev(rv[i], gv[i], floor)[1]
         if ulp > limit:
-            return ("ULP_GATE", worst, ulp, len(rv),
-                    f"point {point}: {label} {ulp} ULP, allowed {limit} "
-                    f"({reason})")
+            failed.append(GateFailure(
+                "ULP_GATE", ulp, label,
+                f"point {point}: {label} {ulp} ULP, allowed {limit} "
+                f"({reason})"))
+            continue
         # The wider limit holds only while an independent value agrees.
         wa = parse_wa(proc.stdout)
         want = expected([float(x) for x in wa[1]]) if wa else None
-        if want is None or pair_dev(want, gv[i])[1] > 2:
-            return ("ULP_GATE", worst, ulp, len(rv),
-                    f"point {point}: {label} {gv[i]!r} is not within 2 ULP "
-                    f"of {want!r}")
+        apart = math.inf if want is None else pair_dev(want, gv[i])[1]
+        if apart > 2:
+            failed.append(GateFailure(
+                "ULP_GATE", apart, label,
+                f"point {point}: {label} {gv[i]!r} is not within 2 ULP "
+                f"of {want!r}"))
     n = len(rv)
     if want_wa:
         # The write_array reference: column names must match exactly, and
@@ -1559,13 +1604,11 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
             return ("WA_FAIL", worst, worst_ulp, n,
                     f"point {point}: no or failed write_array output")
         if truth:
-            failed = truth_gate({label: entry for label, entry in truth.items()
-                                 if entry_kind(label) == "wa"}, point,
-                                {f"wa {c}": float(x) for c, x in
-                                 zip(wa[0].split(","), wa[1])},
-                                truth_measured)
-            if failed:
-                return (failed[0], worst, worst_ulp, n, failed[1])
+            failed += truth_gate({label: entry for label, entry in truth.items()
+                                  if entry_kind(label) == "wa"}, point,
+                                 {f"wa {c}": float(x) for c, x in
+                                  zip(wa[0].split(","), wa[1])},
+                                 truth_measured)
         if "wa" not in pt:
             return ("OK", worst, worst_ulp, n, where)
         names, vals = wa
@@ -1595,9 +1638,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         record_ulps(measured, wulps)
         if ulp_entries is not None:
             labels = {f"wa {c}": (a, b) for c, a, b in zip(columns, wref, wgot)}
-            failed = ulp_gate(ulp_entries, wulps, point, labels, held)
-            if failed:
-                return (failed[0], worst, max(wulps.values()), n, failed[1])
+            failed += ulp_gate(ulp_entries, wulps, point, labels, held)
         if fast_math:
             # These outputs keep the default gate, so they are judged here
             # and kept out of the deviation the fast gate reads.
@@ -1683,6 +1724,12 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
     ulp_entries, measured, wa_gap, truth and truth_measured are as in
     check_point, over all points.
 
+    A value that fails the ULP or the true-value gate does not stop the
+    replay: the model fails with ULP_GATE, or TRUTH_GATE if any value is
+    too far from its true value, and the detail lists every failing value
+    of every point (gate_detail). Any other failure stops the replay at
+    once, and its detail also lists the values that failed before it.
+
     Returns (model, status, max_rel, max_ulp, n_values, detail, notes).
     The deviation reported is the worst over the values held to the clean
     gate. The values that floored_outputs names are gated against their
@@ -1739,6 +1786,14 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                 f"values that disagree in MISMATCH_OUTPUTS", [])
     floored = {int(p): floored_outputs(model, pt, max_rel)
                for p, pt in ref["points"].items()}
+    point_failed = {point: [] for point in POINTS}
+    failures = []
+
+    def stop(status, detail):
+        if failures:
+            detail += "\n    " + gate_detail(failures)
+        return (model, status, worst, worst_ulp, total, detail, notes)
+
     done = {}
     if opts:
         # One dict per point: the workers would race on a shared one.
@@ -1750,7 +1805,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                         ref["points"][str(point)], timeout, no_wa, strict,
                         fast_math, opts, off_platform, ulp_entries,
                         point_measured[point], floored[point], notes, wa_gap,
-                        truth, point_truth[point])
+                        truth, point_truth[point], point_failed[point])
                     for point in POINTS if str(point) in ref["points"]
                     and (model, point) not in QUARANTINED}
     for point in POINTS:
@@ -1766,15 +1821,13 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
             status, detail = probe_point(model, stan, dj, check_bin, point,
                                          timeout, fast_math, opts)
             if status != "OK":
-                return (model, status, worst, worst_ulp, total,
-                        f"point {point}: {detail}", notes)
+                return stop(status, f"point {point}: {detail}")
             continue
         if pt is None:
             status, detail = probe_point(model, stan, dj, check_bin, point,
                                          timeout, fast_math, opts)
             if status != "OK":
-                return (model, status, worst, worst_ulp, total,
-                        f"point {point}: {detail}", notes)
+                return stop(status, f"point {point}: {detail}")
             notes.append(f"UNREFERENCED {model} point {point}: ran clean, "
                          f"but nothing compared it against CmdStan")
             continue
@@ -1789,26 +1842,36 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                 model, stan, dj, check_bin, point, pt, timeout, no_wa, strict,
                 fast_math, off_platform=off_platform, ulp_entries=ulp_entries,
                 measured=measured, floored=floored[point], notes=notes,
-                wa_gap=wa_gap, truth=truth, truth_measured=truth_measured)
+                wa_gap=wa_gap, truth=truth, truth_measured=truth_measured,
+                failed=point_failed[point])
         total += n
+        failures += point_failed[point]
         if status != "OK":
-            return (model, status, worst, worst_ulp, total, detail, notes)
-        # The values of a documented model that keep the clean gate get
-        # the default-mode one in fast mode too.
-        gate = (max(max_rel, WA_MAX_REL) if fast_math and floored[point]
-                else max_rel)
-        if fast_math and model in FAST_HP_CHECKED:
-            gate = max(gate, FAST_HP_CHECKED[model][0])
-        if rel >= gate:
-            return (model, "GATE", rel, ulp, total,
-                    f"point {point}: {rel:.2e} ({ulp} ulp) over {n} "
-                    f"values, allowed {gate:.1e}, worst at {detail[0]}", notes)
-        if ulp_limit is not None and ulp > ulp_limit:
-            return (model, "ULP_GATE", rel, ulp, total,
-                    f"point {point}: {ulp} ULP over {n} values, "
-                    f"allowed {ulp_limit}, worst at {detail[1]}", notes)
+            return stop(status, detail)
+        # A point with failing values skips the checks below: the scaled
+        # error of such a value would stop the replay and hide the others.
+        if not point_failed[point]:
+            # The values of a documented model that keep the clean gate get
+            # the default-mode one in fast mode too.
+            gate = (max(max_rel, WA_MAX_REL) if fast_math and floored[point]
+                    else max_rel)
+            if fast_math and model in FAST_HP_CHECKED:
+                gate = max(gate, FAST_HP_CHECKED[model][0])
+            if rel >= gate:
+                worst, worst_ulp = rel, ulp
+                return stop("GATE", f"point {point}: {rel:.2e} ({ulp} ulp) "
+                                    f"over {n} values, allowed {gate:.1e}, "
+                                    f"worst at {detail[0]}")
+            if ulp_limit is not None and ulp > ulp_limit:
+                failures.append(GateFailure(
+                    "ULP_GATE", ulp, "the model's ULP limit",
+                    f"point {point}: {ulp} ULP over {n} values, allowed "
+                    f"{ulp_limit}, worst at {detail[1]}"))
         if floored[point] is None:
             worst, worst_ulp = max(worst, rel), max(worst_ulp, ulp)
+    if failures:
+        return (model, gate_status(failures), worst, worst_ulp, total,
+                gate_detail(failures), notes)
     if ulp_entries or truth:
         notes += ledger_notes(model, ulp_entries or {}, measured, truth,
                               truth_measured)

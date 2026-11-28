@@ -1025,7 +1025,12 @@ The run writes nothing unless every model passes every gate, including the
 ledger's current bounds. It lowers an entry to the new measurement and
 deletes an entry that is back within 10. It never raises a bound: a value
 over its bound fails the replay, and raising it means editing the entry by
-hand in a commit that says why. On a platform or corpus with no section yet,
+hand in a commit that says why. A model that fails the ULP gate or the
+true-value gate lists every failing value of all three points, one per line,
+with stanli's value, the reference, the measured distance and the bound, so
+one run gives every number that the entries need. If more than 50 values
+fail, it lists the 50 worst and gives the largest distance of each entry.
+On a platform or corpus with no section yet,
 the gate is off, and the run creates the section with an entry for every
 value over 10. Such a generated entry's reason says only where it was
 measured; a person replaces it with the cause. A replay that measures half
