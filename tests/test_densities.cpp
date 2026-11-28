@@ -391,14 +391,21 @@ static BernoulliRef run_bernoulli_reference(uint16_t opcode, uint8_t variant,
                                                active);
 }
 
+// With a true value, the value is held to it within 1 ULP instead of to
+// Stan Math's: stanli keeps log1p(exp(z)) below z = -20, which Stan Math
+// drops (check_bernoulli_logit_tails).
 static void check_bernoulli_run(const std::string& tag, uint16_t opcode,
                                 uint8_t variant, const std::vector<int>& y,
                                 const std::vector<double>& theta,
-                                bool scalar_outcome) {
+                                bool scalar_outcome,
+                                const double* true_value = nullptr) {
   const auto got = run_bernoulli_variant(opcode, variant, y, theta);
   const auto want =
       run_bernoulli_reference(opcode, variant, y, theta, scalar_outcome);
-  expect_eq(tag + " value", got.value, want.value);
+  if (true_value != nullptr)
+    expect_ulp(tag + " value", got.value, *true_value, 1);
+  else
+    expect_eq(tag + " value", got.value, want.value);
   expect_true(tag + " grad size", got.grad.size() == want.grad.size());
   const size_t n = std::min(got.grad.size(), want.grad.size());
   for (size_t i = 0; i < n; ++i)
@@ -1416,8 +1423,100 @@ static void check_neg_binomial_2_zero_count() {
   }
 }
 
+// bernoulli_logit_lpmf in the tails. With z = (2y - 1) * theta the value is
+// log(inv_logit(z)) and the partial (2y - 1) * inv_logit(-z). Stan Math
+// drops log1p(exp(z)) below z = -20, takes -exp(-z) for the value and
+// exp(-z) for inv_logit(-z) above z = 20, and the sign below z = -20: up to
+// 1e7 ULP off at z = +/-20.5. The references are 60-digit mpmath values at
+// the double z. Every kernel shape is held to them: one outcome, a summed
+// vector, the elementwise form and one theta for several outcomes.
+static void check_bernoulli_logit_tails() {
+  using namespace stanli;
+  struct Tail {
+    double z, value, inv_logit_m_z;
+  };
+  const double above_m20 = std::nextafter(-20.0, -1e300);
+  const double above_20 = std::nextafter(20.0, 1e300);
+  const Tail tails[] = {
+      {-800.0, -800.0, 1.0},
+      {-745.0, -745.0, 1.0},
+      {-700.0, -700.0, 1.0},
+      {-40.0, -40.00000000000000000424835, 0.9999999999999999957516457},
+      {-37.0, -37.00000000000000008533048, 0.9999999999999999146695237},
+      {-20.5, -20.5000000012501528656053, 0.9999999987498471351761396},
+      {above_m20, -20.00000000206115717302805, 0.9999999979388463818098037},
+      {-20.0, -20.00000000206115362031438, 0.9999999979388463818097964},
+      {-1.5, -1.701413277982752409499483, 0.8175744761936436596072172},
+      {0.5, -0.4740769841801066808729974, 0.3775406687981454353610994},
+      {20.0, -2.061153620314380703238983e-9, 2.061153618190203581430862e-9},
+      {above_20, -2.061153620314373380550329e-9, 2.061153618190196258742224e-9},
+      {20.5, -1.250152865605301534921339e-9, 1.250152864823860441556406e-9},
+      {37.0, -8.533047625744065430213541e-17, 8.533047625744065066149032e-17},
+      {40.0, -4.248354255291588986304978e-18, 4.248354255291588977280721e-18},
+      {700.0, -9.859676543759770856705373e-305,
+       9.859676543759770856705373e-305},
+  };
+  std::vector<int> ys;
+  std::vector<double> thetas, values, partials;
+  for (const Tail& t : tails)
+    for (int y = 0; y <= 1; ++y) {
+      const double sign = 2.0 * y - 1.0;
+      ys.push_back(y);
+      thetas.push_back(sign * t.z);
+      values.push_back(t.value);
+      partials.push_back(sign * t.inv_logit_m_z);
+    }
+  const size_t n = ys.size();
+  const auto tag = [&](const char* shape, size_t i) {
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "bernoulli_logit %s y=%d theta=%g", shape,
+                  ys[i], thetas[i]);
+    return std::string(buf);
+  };
+  for (size_t i = 0; i < n; ++i) {
+    const auto one =
+        run_bernoulli_variant(OP_BERNOULLI_LOGIT_LPMF, 1, {ys[i]}, {thetas[i]});
+    expect_ulp(tag("scalar", i) + " value", one.value, values[i], 1);
+    expect_ulp(tag("scalar", i) + " partial", one.grad[0], partials[i], 1);
+  }
+  ExactSum total;
+  for (double v : values) total.add(v);
+  const auto summed =
+      run_bernoulli_variant(OP_BERNOULLI_LOGIT_LPMF, 1, ys, thetas);
+  expect_ulp("bernoulli_logit summed tails value", summed.value, total.value(),
+             1);
+  const EltRun lanes = run_elt_fused(OP_BERNOULLI_LOGIT_LPMF, 0x01, (int64_t)n,
+                                     {thetas}, {true}, ys);
+  for (size_t i = 0; i < n; ++i) {
+    expect_ulp(tag("summed", i) + " partial", summed.grad[i], partials[i], 1);
+    expect_ulp(tag("elementwise", i) + " value", lanes.out[i], values[i], 1);
+    expect_ulp(tag("elementwise", i) + " partial", lanes.grad[i], partials[i],
+               1);
+  }
+  // One theta for several outcomes: z is theta for y = 1 and -theta for 0,
+  // so this takes the tails whose mirror image is also in the table.
+  for (const Tail& up : tails)
+    for (const Tail& down : tails) {
+      if (down.z != -up.z) continue;
+      const std::vector<int> y{1, 0, 1, 1, 0};
+      ExactSum value, partial;
+      for (int yi : y) {
+        value.add(yi ? up.value : down.value);
+        partial.add(yi ? up.inv_logit_m_z : -down.inv_logit_m_z);
+      }
+      const auto shared =
+          run_bernoulli_variant(OP_BERNOULLI_LOGIT_LPMF, 1, y, {up.z});
+      char buf[64];
+      std::snprintf(buf, sizeof buf, "bernoulli_logit shared theta=%g", up.z);
+      expect_ulp(std::string(buf) + " value", shared.value, value.value(), 1);
+      expect_ulp(std::string(buf) + " partial", shared.grad[0], partial.value(),
+                 1);
+    }
+}
+
 int main() {
   check_neg_binomial_2_cancellation();
+  check_bernoulli_logit_tails();
   check_neg_binomial_2_zero_count();
   check_density_modes();
   check_scalar_poisson_lcdf();
@@ -1783,10 +1882,12 @@ int main() {
             OP_BERNOULLI_LPMF, 0, {y}, {p[i]}, true);
   }
 
-  // Stan Math's logit implementation has deliberately asymmetric strict
-  // cutoff comparisons: value uses z > 20 and z < -20, while the partial's
-  // middle arm includes z == -20. Test both sides, both exact cutoffs, both
-  // outcomes, and accepted infinities.
+  // Stan Math's logit implementation has asymmetric strict cutoff
+  // comparisons: value uses z > 20 and z < -20, while the partial's middle
+  // arm includes z == -20. Test both exact cutoffs, both outcomes and the
+  // accepted infinities against it; the finite points past the cutoffs,
+  // where stanli keeps the exact forms, are held to true values in
+  // check_bernoulli_logit_tails.
   {
     const double inf = std::numeric_limits<double>::infinity();
     const double z[] = {
@@ -1796,10 +1897,11 @@ int main() {
     for (int y = 0; y <= 1; ++y) {
       const double sign = 2.0 * y - 1.0;
       for (size_t i = 0; i < sizeof(z) / sizeof(z[0]); ++i)
-        check_bernoulli_run("bernoulli_logit z-grid y" + std::to_string(y) +
-                                " z" + std::to_string(i),
-                            OP_BERNOULLI_LOGIT_LPMF, 0, {y}, {sign * z[i]},
-                            true);
+        if (std::abs(z[i]) <= 20.0 || std::isinf(z[i]))
+          check_bernoulli_run("bernoulli_logit z-grid y" + std::to_string(y) +
+                                  " z" + std::to_string(i),
+                              OP_BERNOULLI_LOGIT_LPMF, 0, {y}, {sign * z[i]},
+                              true);
     }
 
     // One summed vector call reaches Eigen's packet exp, reduction, and
@@ -1815,18 +1917,18 @@ int main() {
     check_bernoulli_run("bernoulli_logit vector cutoff grid",
                         OP_BERNOULLI_LOGIT_LPMF, 0, grid_y, grid_theta, false);
 
-    // Odd length forces a packet remainder; irregular magnitudes make a
-    // scalar-loop implementation diverge bitwise if it does not mirror the
-    // pinned vector expression's exp and reduction paths.
+    // Odd length forces a packet remainder, with terms on both sides of the
+    // cutoffs. The true value is a 60-digit mpmath sum.
+    const double irregular_true = -114.1978080116728099019022;
     check_bernoulli_run("bernoulli_logit vector irregular",
                         OP_BERNOULLI_LOGIT_LPMF, 0,
                         {1, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1},
                         {-37.25, 0.03125, 19.75, -0.875, 20.125, -19.875, 7.3,
                          -2.6, 0.0, 41.0, -13.125},
-                        false);
+                        false, &irregular_true);
 
-    // A longer deterministic spread catches packet/scalar exp differences
-    // away from the named cutoffs as well as reduction-order differences.
+    // A longer deterministic spread, with terms on both sides of the
+    // cutoffs.
     std::vector<int> random_y;
     std::vector<double> random_theta;
     uint64_t state = 0x243f6a8885a308d3ULL;
@@ -1836,9 +1938,12 @@ int main() {
       const double unit = static_cast<double>(state >> 11) * 0x1.0p-53;
       random_theta.push_back(80.0 * unit - 40.0);
     }
+    // 130 of the 257 terms are past the cutoffs; the true value is a
+    // 60-digit mpmath sum.
+    const double spread_true = -2829.667205949281750764484;
     check_bernoulli_run("bernoulli_logit vector deterministic spread",
                         OP_BERNOULLI_LOGIT_LPMF, 0, random_y, random_theta,
-                        false);
+                        false, &spread_true);
   }
 
   // Invalid inputs must throw the same exception category and diagnostic as

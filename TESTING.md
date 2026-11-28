@@ -59,7 +59,7 @@ within the entry's own bound if that is larger.**
   entry also needs a full finite-difference gradient from the 80-digit
   evaluation at every point that CmdStan accepts. The distances that the
   entry's reason gives must agree with those that the tool measures again.
-- <!--gen:testing_truth_entries-->134<!--/gen--> entries of <!--gen:testing_truth_models-->81<!--/gen--> models store true
+- <!--gen:testing_truth_entries-->136<!--/gen--> entries of <!--gen:testing_truth_models-->82<!--/gen--> models store true
   values. The bounds of <!--gen:testing_truth_over-->9<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` writes them
   ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)).
@@ -160,11 +160,11 @@ and <!--gen:testing_values-->1,504,551<!--/gen--> values. CmdStan rejects <!--ge
 of the points.
 
 In <!--gen:testing_models_within-->312<!--/gen--> models, every value is within 10 ULP of
-CmdStan. The other <!--gen:testing_models_over-->104<!--/gen--> models have <!--gen:testing_entries-->229<!--/gen-->
-ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->178<!--/gen-->
-of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->19<!--/gen-->. We
+CmdStan. The other <!--gen:testing_models_over-->104<!--/gen--> models have <!--gen:testing_entries-->231<!--/gen-->
+ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->181<!--/gen-->
+of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->18<!--/gen-->. We
 cannot tell for the other <!--gen:testing_entries_unknown-->32<!--/gen-->. Of the entries where
-stanli is closer, <!--gen:testing_truth_entries-->134<!--/gen--> store true values, and the run
+stanli is closer, <!--gen:testing_truth_entries-->136<!--/gen--> store true values, and the run
 checks those values against the [true values](#true-values).
 
 <!--gen:testing_collections-->
@@ -216,16 +216,16 @@ This table counts the models where one engine has the smaller mean:
 | values | models scored | stanli closer | CmdStan closer | the same |
 | --- | ---: | ---: | ---: | ---: |
 | log density | <!--gen:testing_scored_lp-->370<!--/gen--> | <!--gen:testing_scored_lp_stanli-->175<!--/gen--> | <!--gen:testing_scored_lp_cmdstan-->82<!--/gen--> | <!--gen:testing_scored_lp_same-->113<!--/gen--> |
-| gradient | <!--gen:testing_scored_grad-->337<!--/gen--> | <!--gen:testing_scored_grad_stanli-->220<!--/gen--> | <!--gen:testing_scored_grad_cmdstan-->55<!--/gen--> | <!--gen:testing_scored_grad_same-->62<!--/gen--> |
-| outputs | <!--gen:testing_scored_wa-->367<!--/gen--> | <!--gen:testing_scored_wa_stanli-->111<!--/gen--> | <!--gen:testing_scored_wa_cmdstan-->16<!--/gen--> | <!--gen:testing_scored_wa_same-->240<!--/gen--> |
+| gradient | <!--gen:testing_scored_grad-->337<!--/gen--> | <!--gen:testing_scored_grad_stanli-->221<!--/gen--> | <!--gen:testing_scored_grad_cmdstan-->54<!--/gen--> | <!--gen:testing_scored_grad_same-->62<!--/gen--> |
+| outputs | <!--gen:testing_scored_wa-->367<!--/gen--> | <!--gen:testing_scored_wa_stanli-->112<!--/gen--> | <!--gen:testing_scored_wa_cmdstan-->16<!--/gen--> | <!--gen:testing_scored_wa_same-->239<!--/gen--> |
 
 We scored <!--gen:testing_scored_values-->826,207<!--/gen--> values in total. stanli is closer to
-the true value in <!--gen:testing_values_stanli_closer-->17,141<!--/gen--> of them and CmdStan is
-closer in <!--gen:testing_values_cmdstan_closer-->17,003<!--/gen-->. The two engines are the same
+the true value in <!--gen:testing_values_stanli_closer-->17,290<!--/gen--> of them and CmdStan is
+closer in <!--gen:testing_values_cmdstan_closer-->16,943<!--/gen-->. The two engines are the same
 distance away in the rest.
 
 We measured these numbers on macOS arm64 on <!--gen:testing_accuracy_date-->2026-11-28<!--/gen-->, at
-commit <!--gen:testing_accuracy_source-->`4d6d9a46`<!--/gen-->. CI does not measure them again.
+commit <!--gen:testing_accuracy_source-->`2787af9e`<!--/gen-->. CI does not measure them again.
 
 ### How to read the table
 
@@ -650,7 +650,7 @@ table and those files disagree.
 | `hdbayes_pwe_npp` | hdbayes | 8 | 64 |  |  |  |  |  |  | 10 |  |
 | `ecoensemble_hierarchical_withdrivers` | ecoensemble | 63 | 612 |  |  |  |  |  |  | outputs 16 |  |
 | `ecoensemble_hierarchical_withdrivers_conj` | ecoensemble | 63 | 612 |  |  |  |  |  |  | outputs 16 |  |
-| `hbayesdm_dd_hyperbolic` | hbayesdm | 44 | 2266 | 42,015 | 42,013 | 39,048 | 39,048 | 8,537 | 8,537 | lp 22 |  |
+| `hbayesdm_dd_hyperbolic` | hbayesdm | 44 | 2266 | 42,015 | 0.37 | 39,048 | 0.03 | 8,537 | 0.42 | lp 10 from the true value, gradient 10 from the true value, outputs 154,970 |  |
 | `hbayesdm_gng_m4` | hbayesdm | 72 | 14548 | 9.66 | 9.66 | 0.18 | 0.16 | 1.32 | 2.55 | outputs 45,056 |  |
 | `hbayesdm_igt_pvl_delta` | hbayesdm | 24 | 448 | 1.81 | 1.81 | 0.32 | 0.31 | 0.27 | 0.29 | 10 |  |
 | `hbayesdm_prl_rp` | hbayesdm | 66 | 8149 | 3.02 | 3.02 | 0.06 | 0.06 | 2.26 | 2.26 | 10 |  |
@@ -1086,7 +1086,7 @@ models on Linux x86-64.
 
 ### stanli is less accurate than CmdStan for some values
 
-In <!--gen:testing_worse_models-->35<!--/gen--> models, <!--gen:testing_worse_values-->509<!--/gen--> values are
+In <!--gen:testing_worse_models-->34<!--/gen--> models, <!--gen:testing_worse_values-->449<!--/gen--> values are
 more than 10 ULP from the true value in stanli and farther from it than in
 CmdStan.
 
