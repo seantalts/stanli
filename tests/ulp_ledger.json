@@ -1352,6 +1352,18 @@
   },
   "Linux aarch64": {
    "fixtures": {
+    "gq_library_rng": {
+     "wa lk.1.2": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     },
+     "wa lk.2.1": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     }
+    },
     "nested_callback_contexts": {
      "grad[2]": {
       "bound": 16,
@@ -1370,6 +1382,18 @@
   },
   "Linux x86_64": {
    "fixtures": {
+    "gq_library_rng": {
+     "wa lk.1.2": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     },
+     "wa lk.2.1": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     }
+    },
     "nested_callback_contexts": {
      "grad[2]": {
       "bound": 16,
@@ -1388,6 +1412,18 @@
   },
   "Windows AMD64": {
    "fixtures": {
+    "gq_library_rng": {
+     "wa lk.1.2": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     },
+     "wa lk.2.1": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     }
+    },
     "nested_callback_contexts": {
      "grad[2]": {
       "bound": 16,
@@ -1406,6 +1442,18 @@
   },
   "Windows ARM64": {
    "fixtures": {
+    "gq_library_rng": {
+     "wa lk.1.2": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     },
+     "wa lk.2.1": {
+      "bound": 16,
+      "closer": "unknown",
+      "reason": "measured on this platform in CI (2026-11-28) at points 0 and 2: 16 ULP of the value 0.2499; lkj_corr_rng draws from the same seeded stream, and the draws go through the platform's libm; the reference was recorded on Darwin arm64, where stanli matches it; a random draw has no 80-digit value"
+     }
+    },
     "nested_callback_contexts": {
      "grad[2]": {
       "bound": 16,

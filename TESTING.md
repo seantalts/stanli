@@ -704,6 +704,8 @@ These are all the values in the local corpora that have a ledger entry:
 | --- | --- | --- | --- | --- |
 | `container_flow` | `container_flow_rt_fn_amm` | `lp` | 17 (stanli closer) | Darwin arm64 |
 | `container_flow --fixture-passes` | `container_flow_rt_fn_amm` | `lp` | 17 (stanli closer) | Darwin arm64 |
+| `fixtures` | `gq_library_rng` | `wa lk.1.2` | 16 (undecided) | Linux aarch64, Linux x86_64, Windows AMD64, Windows ARM64 |
+| `fixtures` | `gq_library_rng` | `wa lk.2.1` | 16 (undecided) | Linux aarch64, Linux x86_64, Windows AMD64, Windows ARM64 |
 | `fixtures` | `nested_callback_contexts` | `grad[2]` | 16 (undecided) | Darwin arm64, Darwin x86_64, Linux aarch64, Linux x86_64, Windows AMD64, Windows ARM64 |
 | `fixtures` | `nested_callback_contexts_fallback` | `grad[2]` | 16 (undecided) | Darwin arm64, Darwin x86_64, Linux aarch64, Linux x86_64, Windows AMD64, Windows ARM64 |
 | `oncobayes2` | `oncobayes2_blrm_exnex_combo3` | `wa beta_EX_prob.2.1` | 65 (stanli closer) | Darwin arm64 |
