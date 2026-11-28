@@ -2237,6 +2237,13 @@ def truth_gate_banner(truth):
             f"80-digit values, on every platform")
 
 
+def main_models(refs, cases):
+    """The models of the main replay: every reference and every corpus case.
+    A case with no reference fails the replay. Iterating the references
+    alone left out the cases that never recorded one."""
+    return sorted(set(refs) | set(cases))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("pdb", type=pathlib.Path, nargs="?")
@@ -2339,11 +2346,8 @@ def main():
                              args.target_platform in SPARSE_PLATFORM_REFS):
         compiler = runtime_compiler(check_bin)
     refs, recorded = replay_refs(args.target_platform, compiler)
-    # All local inventory additions must enter the default gate; iterating
-    # existing references alone silently omits fixtures that failed to record.
     cases = corpus_cases(pdb, include_language=True)
-    local = {name for name, case in cases.items() if case.collection != "posteriordb"}
-    models = args.models or sorted(set(refs) | local)
+    models = args.models or main_models(refs, cases)
     models = [m for m in models if m not in skip]
     missing = [m for m in models if m not in refs]
     if missing:

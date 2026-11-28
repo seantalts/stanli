@@ -37,7 +37,7 @@ import verify_sample  # noqa: E402
 import toolchain  # noqa: E402
 import verify_refs  # noqa: E402
 import check_status  # noqa: E402
-from corpus_inventory import local_cases, source_digest
+from corpus_inventory import corpus_cases, local_cases, source_digest
 from verify_sample import evaluate, record_wa, write_refs  # noqa: E402
 
 # A model that exists under tests/regressions, so model_files resolves real
@@ -1727,6 +1727,19 @@ class SchemaTest(unittest.TestCase):
         # record is not a failure anywhere: it is simply never run.
         models = load_refs()[0]
         self.assertFalse(set(local_cases()) - set(models))
+
+    def test_the_main_replay_runs_every_corpus_case(self):
+        # A posteriordb case with no reference used to be left out of the
+        # replay without a word, as sir was.
+        cases = {"a": None, "b": None}
+        self.assertEqual(verify_refs.main_models({"a": {}, "c": {}}, cases),
+                         ["a", "b", "c"])
+
+    @unittest.skipUnless((REPO / "deps" / "posteriordb" / "posterior_database").is_dir(),
+                         "needs the posteriordb checkout")
+    def test_every_posteriordb_case_carries_a_reference(self):
+        cases = corpus_cases(REPO / "deps" / "posteriordb", include_language=True)
+        self.assertFalse(set(cases) - set(load_refs()[0]))
 
     def test_imported_references_retain_identity_outputs_and_original_rig(self):
         models, _ = load_refs()

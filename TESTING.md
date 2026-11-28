@@ -147,12 +147,12 @@ that lists its exceptions.
 
 ## Every model
 
-The main corpus has <!--gen:testing_models-->415<!--/gen--> models. We recorded CmdStan's
-answers at 3 points for each model. That makes <!--gen:testing_points-->1245<!--/gen--> points
-and <!--gen:testing_values-->1,504,551<!--/gen--> values. CmdStan rejects <!--gen:testing_rejected_points-->6<!--/gen-->
+The main corpus has <!--gen:testing_models-->416<!--/gen--> models. We recorded CmdStan's
+answers at 3 points for each model. That makes <!--gen:testing_points-->1248<!--/gen--> points
+and <!--gen:testing_values-->1,504,551<!--/gen--> values. CmdStan rejects <!--gen:testing_rejected_points-->9<!--/gen-->
 of the points.
 
-In <!--gen:testing_models_within-->323<!--/gen--> models, every value is within 10 ULP of
+In <!--gen:testing_models_within-->324<!--/gen--> models, every value is within 10 ULP of
 CmdStan. The other <!--gen:testing_models_over-->92<!--/gen--> models have <!--gen:testing_entries-->205<!--/gen-->
 ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->156<!--/gen-->
 of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->17<!--/gen-->. We
@@ -163,7 +163,7 @@ checks those values against the [true values](#true-values).
 <!--gen:testing_collections-->
 | source | models | models with a value over 10 ULP |
 | --- | ---: | ---: |
-| posteriordb | 119 | 43 |
+| posteriordb | 120 | 43 |
 | educational | 13 | 1 |
 | brms | 124 | 4 |
 | rethinking | 62 | 14 |
@@ -185,7 +185,7 @@ checks those values against the [true values](#true-values).
 | walker | 2 | 0 |
 | bayesdfa | 2 | 0 |
 | regressions | 14 | 0 |
-| all | 415 | 92 |
+| all | 416 | 92 |
 <!--/gen-->
 
 The models come from posteriordb, brms formulas, the code of Statistical
@@ -357,6 +357,7 @@ table and those files disagree.
 | `seeds_model` | posteriordb | 26 | 27 | 0.22 | 0.22 | 0.20 | 0.20 | 0.02 | 0.02 | 10 |  |
 | `seeds_stanified_model` | posteriordb | 26 | 26 | 0.38 | 0.38 | 0.21 | 0.20 | 0.02 | 0.02 | 10 |  |
 | `sesame_one_pred_a` | posteriordb | 3 | 3 | 6.58 | 6.58 | 7.17 | 0.64 | 0.05 | 0.05 | gradient 10 from the true value |  |
+| `sir` | posteriordb |  |  |  |  |  |  |  |  |  | CmdStan rejects every point, and stanli must too |
 | `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | 10 |  |
 | `state_space_stochastic_level_stochastic_seasonal` | posteriordb | 389 | 581 | 6.01 | 4.34 |  |  | 0.19 | 0.19 | 10 |  |
 | `surgical_model` | posteriordb | 14 | 28 | 0.37 | 0.37 | 0.09 | 0.09 | 0.15 | 0.15 | 10 |  |
@@ -740,7 +741,7 @@ tests. To run the post-merge jobs on a branch, use
 
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
-| [corpus replay](#every-model) | log density, gradient and `write_array` rows of <!--gen:testing_models-->415<!--/gen--> models at 3 points | recorded CmdStan values, under [the rule](#the-rule) | PR on Linux x86-64, post-merge on macOS arm64 and x86-64, Linux aarch64 and Linux GCC | parameter values away from the 3 points, anything on Windows, and the 10 ULP rule on any platform but macOS arm64 |
+| [corpus replay](#every-model) | log density, gradient and `write_array` rows of <!--gen:testing_models-->416<!--/gen--> models at 3 points | recorded CmdStan values, under [the rule](#the-rule) | PR on Linux x86-64, post-merge on macOS arm64 and x86-64, Linux aarch64 and Linux GCC | parameter values away from the 3 points, anything on Windows, and the 10 ULP rule on any platform but macOS arm64 |
 | [fast-mode replay](#fast-mode) | the same models compiled in fast mode | the same references, fast-mode limits | PR and post-merge, Linux x86-64 only | macOS, Windows and ARM |
 | [local corpus replays](#the-local-corpora) | log density, gradient and outputs of the function, signature, fixture and other local models | recorded CmdStan values | PR (CTest) | signatures and sizes the generators exclude |
 | [stanc3 good models](#stan-language-coverage) | the 1,382 models in stanc3's `good` integration tests at up to 5 points | recorded CmdStan values and messages, within 1e-9, with a ledger of known differences | PR (CTest) | models whose generated data CmdStan rejects |
@@ -1120,7 +1121,11 @@ set the tolerance to 1e-11, the two engines agree to 1e-10.
 ### Some models have nothing to compare
 
 CmdStan and stanli both reject every point of the posteriordb model `sir` and
-of the brms model `s2_invgaussian`.
+of the brms model `s2_invgaussian`. stanli rejects the points of `sir`
+because the RK45 solution of its ODE goes slightly below 0, where the model
+requires at least 0. Their
+references record the rejections, and the replay checks that stanli rejects
+every point too. The replay fails on a corpus model that has no reference.
 
 Another <!--gen:testing_models_no_wa-->6<!--/gen--> models have no recorded outputs. For those
 models the replay checks that stanli writes a row and does not check the
