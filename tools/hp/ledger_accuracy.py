@@ -328,6 +328,14 @@ NO_TRUE_VALUE = {
         "wa log_lik.*": _LIBM.format(inputs="z or sigma", amp=4),
         "wa pred.*": _LIBM.format(inputs="z", amp=1.6)},
     "s2_ar_cov": {"wa Lcortime.*": _LIBM.format(inputs="ar", amp=7)},
+    "hbayesdm_dd_hyperbolic": {
+        "wa log_lik.9": _LIBM.format(inputs="k or beta", amp=1.6),
+        "wa log_lik.12": _LIBM.format(inputs="k or beta", amp=1.5)},
+    "hmm_gaussian": {
+        "wa *": "the forward recursion works on unnormalised log values, so "
+                "outputs near 1e-16 keep few digits: both engines are tens of "
+                "thousands of ULP from the true value, and one rounding of an "
+                "input moves them by that much"},
     "examplemodels_stagnant2": {
         "wa x_change": "x_change crosses zero inside its bounds (-1.39, "
                        "1.19), where lb + (ub - lb) * q is the difference of "
