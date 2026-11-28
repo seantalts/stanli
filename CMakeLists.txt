@@ -1997,8 +1997,11 @@ if(Python3_Interpreter_FOUND)
                      --build ${CMAKE_CURRENT_BINARY_DIR}
                      --shard ${_shard}/${STANLI_STANC3_GOOD_SHARDS} --jobs 2
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    # Each slow model makes one shard take over a minute in CI, and which
+    # shard that is changes as the corpus changes, so every shard gets the
+    # same cost (see STANLI_LONG_TESTS).
     set_tests_properties(test_stanc3_good_${_shard_name} PROPERTIES
-                         TIMEOUT 600)
+                         TIMEOUT 600 COST 40)
   endforeach()
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
@@ -2091,4 +2094,48 @@ if(NOT STANLI_DEBUG_SWITCHES)
     endif()
   endforeach()
 endif()
+
+# ctest starts the tests with the highest COST first. Without timing data
+# from an earlier run in the same build tree, which is the case in CI, all
+# tests cost the same and ctest starts them in the order they are declared,
+# so a test that takes minutes can start last and hold up the whole run.
+# These tests take more than 30 s on a 4-core CI runner. The numbers are
+# rough seconds from CI logs, and only their order matters. In a local
+# build tree, ctest averages each measured time into this cost in
+# Testing/Temporary/CTestCostData.txt, so repeated runs move toward the
+# local times.
+# The stanc3_good shards set their own cost where they are declared.
+set(STANLI_LONG_TESTS
+  test_blas_chains_product 400
+  test_blas_determinism_parallel_blas 400
+  test_blas_chains_product_parallel_free 300
+  test_blas_chains_product_parallel_filled 300
+  test_blas_chains_gp_parallel_free 150
+  test_blas_chains_gp_parallel_filled 150
+  test_blas_chains_gp 120
+  test_wa_parallel 60
+  test_density_fused 60
+  test_interp_oracle 50
+  test_structured_loop_large_refused 45
+  test_write_array 45
+  test_ctsem_engine 45
+  test_cross_path 40
+  test_prep_work 40
+  test_lower 35
+  test_cross_path_cm_ddm 35
+  test_structured_loop_large_sized 30
+  test_mir_decode 30
+  test_region_map 30
+  test_laplace 30
+  test_density_signature_model_generation 30)
+list(LENGTH STANLI_LONG_TESTS _stanli_long_count)
+math(EXPR _stanli_long_last "${_stanli_long_count} - 1")
+foreach(_index RANGE 0 ${_stanli_long_last} 2)
+  math(EXPR _value "${_index} + 1")
+  list(GET STANLI_LONG_TESTS ${_index} _test)
+  list(GET STANLI_LONG_TESTS ${_value} _cost)
+  if(TEST ${_test})
+    set_tests_properties(${_test} PROPERTIES COST ${_cost})
+  endif()
+endforeach()
 endif()  # NOT EMSCRIPTEN
