@@ -1110,9 +1110,9 @@ suite and the switch-free forward suite remain separate. Running
 
 CI runs CTest in the shipped OFF `build-rel/` on every platform, so the
 switch-free cases of the pass, lowering, write_array and sampler-parity tests
-run on macOS, Linux aarch64 and Windows x64 as well. The manylinux job's
-differential step builds ON and runs `ctest -L debug_switches`, which is
-where the skipped cases and the thirteen disabled tests run. The
+run on macOS, Linux aarch64 and Windows x64 as well. The `oracle` job of
+`wheels.yml` builds ON on Linux x86-64 and runs `ctest -L debug_switches`, which
+is where the skipped cases and the thirteen disabled tests run. The
 AddressSanitizer job and the Windows ARM64 setup job, which run after a merge,
 also build ON. Locally:
 

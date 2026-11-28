@@ -1572,6 +1572,8 @@ add_test(NAME test_structured_loop_forward
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 if(STANLI_STAN_DENSITY_ORACLE)
   stanli_add_test(test_density_fused OPTIMIZED)
+  # CI selects the tests of an oracle build by label (ctest -L).
+  set_property(TEST test_density_fused APPEND PROPERTY LABELS stan_math_oracle)
 endif()
 # The parts of these two that check the environment switches themselves.
 foreach(_stanli_split test_wa_parallel test_pass_dump)

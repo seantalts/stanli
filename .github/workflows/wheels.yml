@@ -121,7 +121,9 @@ jobs:
                 # Other jobs in that run, such as the Pages deploy, may fail.
                 passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
                   --jq '[.jobs[] | select(.conclusion == "success") | .name] | join("|")') || continue
-                for job in "build (manylinux_2_28_x86_64)" "portable browser compiler"; do
+                for job in "build (manylinux_2_28_x86_64)" \
+                    "differential tests against Stan Math" \
+                    "portable browser compiler"; do
                   case "|$passed|" in *"|$job|"*) ;; *) continue 2 ;; esac
                 done
                 git fetch --no-tags --depth=1 origin "$sha" || continue
@@ -342,163 +344,17 @@ jobs:
         run: |
           ./deps/fetch.sh
 
-      # Restore this after every broader dependency archive. The order is a
-      # second line of defense in addition to giving deps/stanc3 exactly one
-      # cache owner. A hit skips the expensive opam/source build below; the
-      # caml headers accompany it because no opam switch then exists.
-      - name: Restore the embedded stanc3 object
-        id: stanc-cache
-        uses: actions/cache@v4
+      # Restore this after every broader dependency archive. The hashes are
+      # computed here because the shared action receives them as inputs.
+      - name: Restore or build the embedded stanc3 object
+        uses: ./.github/actions/stanc-embed
         with:
-          path: |
-            deps/stanc3/embed
-            deps/stanc3/stanc
-            deps/stanc3/stanc.src
+          plat: ${{ matrix.plat }}
+          opam-arch: ${{ matrix.opam_arch }}
           key: >-
             stanc-embed-v3-${{ matrix.plat }}-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}${{ runner.os == 'macOS' && format('-hostdeps-v2-{0}', hashFiles('.github/macos/**')) || '' }}
-
-      # Finished artifacts remain exact-keyed. On a miss, reuse the expensive
-      # OCaml switch independently of edits to our compiler overlay. Use an
-      # explicit root: HOME differs between container shells and JS actions.
-      - name: Identify the stanc3 build toolchain
-        if: steps.stanc-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
-        id: stanc-toolchain
-        shell: bash
-        run: |
-          echo "OPAMROOT=$GITHUB_WORKSPACE/.ci-opam" >> "$GITHUB_ENV"
-          fingerprint=$({ cc --version; ld --version; ldd --version; } | sha256sum | cut -d' ' -f1)
-          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
-
-      - name: Restore the OCaml toolchain
-        if: steps.stanc-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
-        id: opam-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .ci-opam
-          key: >-
-            stanc-toolchain-v1-${{ matrix.plat }}-${{ steps.stanc-toolchain.outputs.id }}-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-opam${{ env.OPAM_VERSION }}-${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
-
-      # Dune validates changed inputs itself. A prefix hit can reuse compiled
-      # upstream modules after an overlay edit, but never supplies final artifacts.
-      - name: Restore the incremental stanc3 build
-        if: steps.stanc-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
-        id: stanc-build-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: deps/stanc3-src
-          key: >-
-            stanc-dune-v1-${{ matrix.plat }}-${{ steps.stanc-toolchain.outputs.id }}-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-opam${{ env.OPAM_VERSION }}-${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
-          restore-keys: >-
-            stanc-dune-v1-${{ matrix.plat }}-${{ steps.stanc-toolchain.outputs.id }}-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-opam${{ env.OPAM_VERSION }}-${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}-
-
-      # The pinned release binary, not install.sh: the installer prompts for
-      # its target directory and takes no positional argument, so it is not
-      # usable unattended. A warm artifact cache does not need opam at all.
-      #
-      # This runs inside manylinux, whose curl predates --retry-all-errors.
-      # Use a portable outer retry loop so connection resets are retried too.
-      - name: opam ${{ env.OPAM_VERSION }}
-        if: steps.stanc-cache.outputs.cache-hit != 'true'
-        run: |
-          url=https://github.com/ocaml/opam/releases/download
-          for attempt in 1 2 3 4 5; do
-            if curl -fsSL -o /tmp/opam \
-              "$url/$OPAM_VERSION/opam-$OPAM_VERSION-${{ matrix.opam_arch }}"; then
-              break
-            fi
-            [ "$attempt" -lt 5 ] || exit 1
-            sleep $((attempt * 2))
-          done
-          chmod +x /tmp/opam
-          sudo install -m 755 /tmp/opam /usr/local/bin/opam 2>/dev/null ||
-            install -m 755 /tmp/opam /usr/local/bin/opam
-          opam --version
-
-      - name: Build deployment-compatible zstd for OCaml tools
-        if: matrix.container == '' && steps.stanc-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          prefix="$RUNNER_TEMP/stanli-ocaml-zstd"
-          bash .github/macos/build-ocaml-zstd.sh "$prefix"
-          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
-
-      - name: Build the embedded stanc3 object
-        if: steps.stanc-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          # The stanc-embed cache missed, so any object on disk came from
-          # another cache and is stale by definition.
-          rm -rf deps/stanc3/embed
-          rm -f deps/stanc3/stanc deps/stanc3/stanc.src
-          # Remove old untracked overlay sources (including deleted modules),
-          # retaining Dune's dependency-checked build state. The builder resets
-          # tracked sources to the exact pin before applying this overlay.
-          if [ -d deps/stanc3-src/.git ]; then
-            git -C deps/stanc3-src clean -ffd -e _build
-          fi
-          if [ "$(uname -s)" = Darwin ]; then
-            # OPAMKEEPLOGS does not prevent successful package logs from
-            # being deleted. Stream their complete output into the retained
-            # setup log; the hostdeps-v2 key forces this diagnostic rebuild.
-            export OPAMVERBOSE=1
-          fi
-          opam init --bare --disable-sandboxing --no-setup -y
-          ./tools/dev_setup.sh --embed --no-build 2>&1 | tee "$RUNNER_TEMP/stanli-ocaml-build.log"
-          if [ "$(uname -s)" = Darwin ]; then
-            config="$(opam var lib --switch=$OPAM_SWITCH)/ocaml/Makefile.config"
-            grep '^ZSTD_LIBS=' "$config" | grep -F -- "$RUNNER_TEMP/stanli-ocaml-zstd/lib"
-          fi
-        env:
-          OPAMYES: '1'
-
-      - name: Retain macOS OCaml build logs
-        if: always() && matrix.container == '' && steps.stanc-cache.outputs.cache-hit != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-ocaml-build-logs-${{ matrix.plat }}
-          path: |
-            ~/.opam/log/*.out
-            ${{ runner.temp }}/stanli-ocaml-build.log
-          if-no-files-found: error
-          include-hidden-files: true
-
-      - name: Validate the embedded stanc3 object
-        shell: bash
-        run: |
-          source tools/stanc_embed/provenance.sh
-          embed_dir=$(stanc_embed_dir)
-          stanc_embed_artifact_matches "$embed_dir/stanc_embed.o" \
-            "$STANC3_SRC_SHA" "$OPAM_SWITCH"
-          test -x "$embed_dir/stanli-vectorize-probe"
-          stanc_embed_artifact_matches \
-            "$embed_dir/stanli-vectorize-probe" \
-            "$STANC3_SRC_SHA" "$OPAM_SWITCH"
-          for symbol in caml_c_thread_register caml_c_thread_unregister; do
-            nm -g "$embed_dir/stanc_embed.o" | awk -v wanted="$symbol" '
-              ($NF == wanted || $NF == "_" wanted) &&
-                  $(NF - 1) ~ /^[Tt]$/ { found = 1 }
-              END { exit found ? 0 : 1 }
-            ' || {
-              echo "embedded compiler lacks ${symbol}" >&2
-              exit 1
-            }
-          done
-
-      # Save as soon as compiler validation succeeds, even if later runtime
-      # tests fail or the job is cancelled. PR writes stay scoped to that PR.
-      - name: Save the OCaml toolchain
-        if: steps.stanc-cache.outputs.cache-hit != 'true' && runner.os == 'Linux' && steps.opam-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .ci-opam
-          key: ${{ steps.opam-cache.outputs.cache-primary-key }}
-
-      - name: Save the incremental stanc3 build
-        if: steps.stanc-cache.outputs.cache-hit != 'true' && runner.os == 'Linux' && steps.stanc-build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: deps/stanc3-src
-          key: ${{ steps.stanc-build-cache.outputs.cache-primary-key }}
+          setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
+          overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
       # The ASan build intentionally does not embed stanc, but its CTest suite
       # includes the source-level lit cases. Hand it the exact executable this
@@ -609,35 +465,6 @@ jobs:
           cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
           echo "runner: $cores cores, testing -j$cores"
           ctest --test-dir build-rel --timeout 600 --parallel "$cores" --output-on-failure
-
-      # build-rel is the shipped configuration: no Stan Math kernels for the
-      # fused densities and no developer switches, so ctest there skips the
-      # cases that need a switch and disables the tests that have none left.
-      # This builds the same sources with both kept, to run the differential
-      # tests, the STANLI_NO_FUSED_DENSITY oracle and the switch tests. One
-      # platform is enough.
-      - name: Differential tests against Stan Math
-        if: matrix.plat == 'manylinux_2_28_x86_64'
-        run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
-          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
-          compiler_args=()
-          if [ -n "${CC:-}" ] && [ -n "${CXX:-}" ]; then
-            compiler_args+=("-DCMAKE_C_COMPILER=$CC" "-DCMAKE_CXX_COMPILER=$CXX")
-          fi
-          cmake -B build-oracle -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=ON \
-            -DSTANLI_DEBUG_SWITCHES=ON \
-            "${compiler_args[@]}" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DSTANLI_EMBED_STANC=ON
-          cmake --build build-oracle -j ${{ matrix.build_jobs }}
-          cores=$(nproc 2>/dev/null || echo 2)
-          ctest --test-dir build-oracle --timeout 600 --parallel "$cores" \
-            --output-on-failure -L debug_switches
-          ctest --test-dir build-oracle --timeout 600 --output-on-failure \
-            -R '^test_density_fused$'
 
       # The models and data the corpus check reads: ~24 MB out of
       # posteriordb's 2 GB, via sparse checkout, cached on the pinned SHA.
@@ -931,6 +758,142 @@ jobs:
         with:
           name: r-oracle-cli-${{ matrix.runtime }}
           path: build-rel/stanli_run
+
+  # build-rel is the shipped configuration: no Stan Math kernels for the
+  # fused densities and no developer switches, so ctest there skips the
+  # cases that need a switch and disables the tests that have none left.
+  # This job builds the same sources with both kept, to run the differential
+  # tests, the STANLI_NO_FUSED_DENSITY oracle and the switch tests. One
+  # platform is enough. It has its own job so that pull requests do not wait
+  # for this second build after the first one and its tests, and so that its
+  # objects go into a cache of their own. It runs in the same container,
+  # with the same compiler and -j as the Linux x86-64 leg of build.
+  oracle:
+    name: differential tests against Stan Math
+    needs: changes
+    if: >-
+      github.event_name != 'pull_request' ||
+      needs.changes.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container:
+      image: ghcr.io/seantalts/stanli-manylinux:2_28-x86_64
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/pins
+
+      - name: Clang frontend (pull requests)
+        if: github.event_name == 'pull_request'
+        run: |
+          manylinux-install-clang
+          echo 'CC=clang' >> "$GITHUB_ENV"
+          echo 'CXX=clang++' >> "$GITHUB_ENV"
+
+      - name: Fingerprint the selected C++ compiler
+        id: toolchain
+        shell: bash
+        run: |
+          fingerprint=$("${CXX:-c++}" --version | sha256sum | cut -d' ' -f1)
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      # The same hash inputs as the build job's cache, under a family of its
+      # own. Sharing build's key would not work: both jobs would save the
+      # same immutable key, and whichever finished first would win. For pull
+      # requests, clang-ccache-seed.yml fills this family on main.
+      - name: Restore the oracle compiler cache
+        id: oracle-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-oracle
+          key: >-
+            ccache-manylinux_2_28_x86_64-${{ github.event_name == 'pull_request' && 'oracle-clang-v1' || 'oracle-v1' }}-${{ steps.toolchain.outputs.id }}-${{ github.event_name == 'pull_request' && hashFiles('CMakeLists.txt', '.github/manylinux/**', '.github/workflows/clang-ccache-seed.yml', '.github/workflows/wheels.yml', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') || hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-manylinux_2_28_x86_64-${{ github.event_name == 'pull_request' && 'oracle-clang-v1' || 'oracle-v1' }}-${{ steps.toolchain.outputs.id }}-
+
+      - name: Build tooling
+        run: python3 -m pip install --upgrade pip setuptools wheel
+
+      - name: Install mpmath
+        run: python3 -m pip install mpmath==1.3.0
+
+      - name: Restore the vendored dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+
+      - name: Vendored dependencies
+        run: ./deps/fetch.sh
+
+      - name: Restore or build the embedded stanc3 object
+        uses: ./.github/actions/stanc-embed
+        with:
+          plat: manylinux_2_28_x86_64
+          opam-arch: x86_64-linux
+          key: >-
+            stanc-embed-v3-manylinux_2_28_x86_64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
+          setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
+          overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
+
+      # Some tests may read stanc3's test models, so fetch them as the build
+      # job does.
+      - name: Fetch stanc3's test models
+        run: |
+          if [ ! -d deps/stanc3-src/.git ]; then
+            if [ -e deps/stanc3-src ]; then mv deps/stanc3-src deps/stanc3-src.build; fi
+            tools/with_retry.sh git clone --filter=blob:none --no-checkout \
+              "$STANC3_SRC_REPO" deps/stanc3-src
+            git -C deps/stanc3-src sparse-checkout set test/integration
+            git -C deps/stanc3-src checkout -q --detach "$STANC3_SRC_SHA"
+          fi
+          test "$(git -C deps/stanc3-src rev-parse HEAD)" = "$STANC3_SRC_SHA"
+
+      - name: Configure and build
+        run: |
+          export CCACHE_DIR="$PWD/.ccache-oracle" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+          ccache -z
+          compiler_args=()
+          if [ -n "${CC:-}" ] && [ -n "${CXX:-}" ]; then
+            compiler_args+=("-DCMAKE_C_COMPILER=$CC" "-DCMAKE_CXX_COMPILER=$CXX")
+          fi
+          cmake -B build-oracle -DCMAKE_BUILD_TYPE=Release \
+            -DSTANLI_STAN_DENSITY_ORACLE=ON \
+            -DSTANLI_DEBUG_SWITCHES=ON \
+            "${compiler_args[@]}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSTANLI_EMBED_STANC=ON
+          # The memory limits of the build job apply: Clang at -j3 on pull
+          # requests, GCC at -j2 after merge.
+          cmake --build build-oracle -j ${{ github.event_name == 'pull_request' && 3 || 2 }}
+
+      # Keep successful compilation when a test fails, so its retry can
+      # reuse these objects.
+      - name: Save the completed compiler cache
+        if: steps.oracle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-oracle
+          key: ${{ steps.oracle-cache.outputs.cache-primary-key }}
+
+      # test_density_fused carries the stan_math_oracle label, so one call
+      # runs it with the tests that need developer switches.
+      - name: Differential tests against Stan Math
+        run: |
+          cores=$(nproc 2>/dev/null || echo 2)
+          ctest --test-dir build-oracle --timeout 600 --parallel "$cores" \
+            --output-on-failure -L '^(debug_switches|stan_math_oracle)$'
+
+      # The hit rate shows whether the restored cache was any use.
+      - name: Compiler cache statistics
+        if: always()
+        run: CCACHE_DIR="$PWD/.ccache-oracle" ccache -s
 
   # The R package tests, against a real runtime. They skip without
   # one, so this is the integration job where they actually run; r.yml has the
@@ -2245,8 +2208,8 @@ jobs:
   pr-gate:
     name: manylinux_2_28_x86_64
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, static_checks, build, windows, browser-compiler, r-tests,
-            stanc-windows, windows-compiler, stanc-embed-windows]
+    needs: [changes, static_checks, build, oracle, windows, browser-compiler,
+            r-tests, stanc-windows, windows-compiler, stanc-embed-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -2257,6 +2220,7 @@ jobs:
           HEAVY: ${{ needs.changes.outputs.heavy }}
           ARTIFACT_RUN: ${{ needs.changes.outputs.artifact_run }}
           BUILD_RESULT: ${{ needs.build.result }}
+          ORACLE_RESULT: ${{ needs.oracle.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           COMPILER_RESULT: ${{ needs.browser-compiler.result }}
           R_RESULT: ${{ needs.r-tests.result }}
@@ -2271,6 +2235,7 @@ jobs:
             test "$HEAVY" = false
             test "$R_RESULT" = success
             test "$BUILD_RESULT" = skipped
+            test "$ORACLE_RESULT" = skipped
             test "$WINDOWS_RESULT" = skipped
             test "$COMPILER_RESULT" = skipped
             test "$STANC_WINDOWS_RESULT" = skipped
@@ -2278,6 +2243,7 @@ jobs:
             test "$WINDOWS_EMBED_RESULT" = skipped
           elif [ "$HEAVY" = true ]; then
             test "$BUILD_RESULT" = success
+            test "$ORACLE_RESULT" = success
             test "$WINDOWS_RESULT" = success
             test "$COMPILER_RESULT" = success
             test "$R_RESULT" = success
@@ -2287,6 +2253,7 @@ jobs:
           else
             test "$HEAVY" = false
             test "$BUILD_RESULT" = skipped
+            test "$ORACLE_RESULT" = skipped
             test "$WINDOWS_RESULT" = skipped
             test "$COMPILER_RESULT" = skipped
             test "$R_RESULT" = skipped
@@ -2459,7 +2426,7 @@ jobs:
   # source R-universe follows.
   runtime-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [static_checks, build, windows, wasm-webr, browser-compiler, r-tests, r-platform-tests]
+    needs: [static_checks, build, oracle, windows, wasm-webr, browser-compiler, r-tests, r-platform-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -2531,7 +2498,7 @@ jobs:
   # newer run does cancel a pending one, so the nightly run publishes too.
   dev-runtime-release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [static_checks, build, windows, wasm-webr, r-tests, r-platform-tests]
+    needs: [static_checks, build, oracle, windows, wasm-webr, r-tests, r-platform-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -2587,7 +2554,7 @@ jobs:
     # Tags only. PyPI versions can never be reused, so this must not fire
     # on a branch push.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [static_checks, build, windows]
+    needs: [static_checks, build, oracle, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: pypi

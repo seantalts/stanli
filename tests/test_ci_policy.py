@@ -170,8 +170,79 @@ class CiPolicyTest(unittest.TestCase):
         self.assertEqual(workflow("rethinking.yml")["on"]["push"]["branches"], ["main"])
         self.assertNotIn("pull_request", workflow("dev-setup-windows.yml")["on"])
 
+    def test_differential_tests_run_in_their_own_job(self):
+        # The oracle build used to run after the build and tests in the
+        # build job. It has its own job now, on exactly the events and
+        # scopes of the build job, and every job that waited for those
+        # tests through build waits for it.
+        build, oracle = self.jobs["build"], self.jobs["oracle"]
+        self.assertIn("changes", oracle["needs"])
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            for heavy in ("true", "false"):
+                with self.subTest(event=event, heavy=heavy):
+                    self.assertEqual(enabled(oracle, event, heavy),
+                                     enabled(build, event, heavy))
+        self.assertTrue(enabled(oracle, "push", ref="refs/tags/v1.0.0"))
+        self.assertEqual(oracle["container"]["image"],
+                         "ghcr.io/seantalts/stanli-manylinux:2_28-x86_64")
+        names = [step.get("name") for step in build["steps"]]
+        self.assertNotIn("Differential tests against Stan Math", names)
+        self.assertNotIn("build-oracle", json.dumps(build))
+        step = self.step("oracle", "Differential tests against Stan Math")
+        self.assertTrue(enabled(step, "pull_request"))
+        self.assertIn("-L '^(debug_switches|stan_math_oracle)$'", step["run"])
+        self.assertIn("ccache -s", self.jobs["oracle"]["steps"][-1]["run"])
+        self.assertEqual(self.jobs["oracle"]["steps"][-1]["if"], "always()")
+        for job in ("pr-gate", "publish", "runtime-release",
+                    "dev-runtime-release"):
+            with self.subTest(job=job):
+                self.assertIn("oracle", self.jobs[job]["needs"])
+
+    def cache_step(self, steps, name):
+        return next(step for step in steps if step.get("name") == name)
+
+    def test_oracle_objects_have_their_own_cache_that_the_seed_fills(self):
+        restore = self.cache_step(self.jobs["oracle"]["steps"],
+                                  "Restore the oracle compiler cache")
+        build = self.cache_step(self.jobs["build"]["steps"],
+                                "Restore the compiler cache")
+        seed_steps = workflow("clang-ccache-seed.yml")["jobs"]["seed"]["steps"]
+        seed = self.cache_step(seed_steps, "Restore the oracle compiler cache")
+        seed_rel = self.cache_step(seed_steps, "Restore the PR compiler cache")
+        # The path is part of the cache version, so the seed and the job
+        # must name the same directory, and it must not be build-rel's.
+        self.assertEqual(restore["with"]["path"], seed["with"]["path"])
+        self.assertNotEqual(restore["with"]["path"], build["with"]["path"])
+        self.assertEqual(seed_rel["with"]["path"], build["with"]["path"])
+        pr = {"github.event_name": "pull_request"}
+        push = {"github.event_name": "push"}
+
+        def render(text, context):
+            context = dict(context, **{"steps.toolchain.outputs.id": "FP",
+                                       "matrix.plat": "manylinux_2_28_x86_64"})
+
+            def value(match):
+                inner = re.sub(r"hashFiles\(([^)]*)\)",
+                               lambda call: repr("HASH(" + re.sub(r"\s+", "", call[1])
+                                                 .replace("'", "") + ")"),
+                               match[1])
+                return str(expression(inner, context))
+            return re.sub(r"\$\{\{(.*?)\}\}", value, text).strip()
+
+        # The PR key of the job is the key that the seed saves.
+        self.assertEqual(render(restore["with"]["key"], pr),
+                         render(seed["with"]["key"], pr))
+        prefixes = [render(item["with"]["restore-keys"], context)
+                    for item in (restore, build) for context in (pr, push)]
+        for oracle in prefixes[:2]:
+            for rel in prefixes[2:]:
+                self.assertFalse(oracle.startswith(rel) or rel.startswith(oracle),
+                                 (oracle, rel))
+        self.assertEqual(render(seed_rel["with"]["key"], pr),
+                         render(build["with"]["key"], pr))
+
     def scope(self, paths, main_diff=(), gh_fails=False,
-              jobs="build (manylinux_2_28_x86_64)|portable browser compiler",
+              jobs="build (manylinux_2_28_x86_64)|differential tests against Stan Math|portable browser compiler",
               artifacts="runtime-linux-x86_64 r-oracle-cli-linux-x86_64 browser-compilers"):
         """Run the classifier with git and gh replaced by fixtures.
 
@@ -240,8 +311,9 @@ class CiPolicyTest(unittest.TestCase):
             "main differs outside r/": {"main_diff": ["r/R/fit.R", "runtime/src/a.cpp"]},
             "main differs in the bundled compiler": {"main_diff": ["r/inst/js/stanc.js"]},
             "lookup fails": {"gh_fails": True},
-            "main build failed": {"jobs": "portable browser compiler"},
-            "main compiler failed": {"jobs": "build (manylinux_2_28_x86_64)"},
+            "main build failed": {"jobs": "differential tests against Stan Math|portable browser compiler"},
+            "main differential tests failed": {"jobs": "build (manylinux_2_28_x86_64)|portable browser compiler"},
+            "main compiler failed": {"jobs": "build (manylinux_2_28_x86_64)|differential tests against Stan Math"},
             "artifact expired": {"artifacts": "runtime-linux-x86_64 browser-compilers"},
         }.items():
             with self.subTest(name):
@@ -279,6 +351,7 @@ class CiPolicyTest(unittest.TestCase):
         for heavy in ("true", "false"):
             expected = {"changes": "success", "static_checks": "success",
                         "build": "success" if heavy == "true" else "skipped",
+                        "oracle": "success" if heavy == "true" else "skipped",
                         "windows": "success" if heavy == "true" else "skipped",
                         "browser-compiler": "success" if heavy == "true" else "skipped",
                         "r-tests": "success" if heavy == "true" else "skipped",
@@ -297,7 +370,8 @@ class CiPolicyTest(unittest.TestCase):
 
     def test_required_gate_for_r_only_needs_the_r_tests(self):
         expected = {"changes": "success", "static_checks": "success",
-                    "build": "skipped", "windows": "skipped",
+                    "build": "skipped", "oracle": "skipped",
+                    "windows": "skipped",
                     "browser-compiler": "skipped", "r-tests": "success",
                     "stanc-windows": "skipped", "windows-compiler": "skipped",
                     "stanc-embed-windows": "skipped"}
@@ -485,7 +559,7 @@ class DevRuntimeReleaseTest(unittest.TestCase):
         # A skipped need would skip the release too.
         needs = self.job["needs"]
         self.assertNotIn("stanr", needs)
-        for name in ("static_checks", "build", "windows", "wasm-webr",
+        for name in ("static_checks", "build", "oracle", "windows", "wasm-webr",
                      "r-tests", "r-platform-tests"):
             with self.subTest(need=name):
                 self.assertIn(name, needs)
