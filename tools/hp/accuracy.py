@@ -129,7 +129,7 @@ def score_model(model, hp_dir, check, refs, tmp):
             for column, a in cw.items():
                 t = wa_truth(h, column)
                 sc = abs(a)
-                if t is None or column not in gw or not sc or not math.isfinite(a):
+                if t is None or column not in gw or not math.isfinite(a):
                     continue
                 tally["wa"].add("wa " + column, point,
                                 metrics.ulps_from_truth(a, t, sc),

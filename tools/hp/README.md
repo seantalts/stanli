@@ -78,8 +78,9 @@ mirror image.
 It scores every log density, gradient entry and write_array value that has an
 80-digit value. It scores CmdStan's recorded value and the value that
 `stanli_check` gives now. A score is the distance from the 80-digit value in
-ULP, with the same scale as the replay gate. A log density or write_array
-value that is exactly 0 in CmdStan has a scale of 0 and is not scored.
+ULP, with the same scale as the replay gate. For a log density or
+write_array value that is exactly 0 in CmdStan, the score counts the
+doubles between the value and the 80-digit value, as the gate does.
 
 For each model and kind of value, the record has:
 
