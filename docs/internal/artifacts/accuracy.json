@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "recorded": {"cmdstan":"2.40.0","date":"2026-11-28","digits":80,"platform":"Darwin arm64","stanli_source":"155f31c14cadefe96afdb6f84be85f56d0438974"},
+ "recorded": {"cmdstan":"2.40.0","date":"2026-11-28","digits":80,"platform":"Darwin arm64","stanli_source":"2a84cf9d504f4da53204fae558f5c91b6da2a29b"},
  "models": {
   "2pl_latent_reg_irt": {"grad":{"unscored":"over 300 parameters: directional derivatives only"},"lp":{"cmdstan":{"max":634.3192202057141,"mean":226.06907107306236},"cmdstan_closer":0,"n":3,"nonfinite":0,"stanli":{"max":1.3192202057141478,"mean":0.549759196922644},"stanli_closer":3},"wa":{"cmdstan":{"max":3.4952207782800615,"mean":0.013183376680484428},"cmdstan_closer":0,"n":1647,"nonfinite":0,"stanli":{"max":3.4952207782800615,"mean":0.013183376680484428},"stanli_closer":0}},
   "GLMM1_model": {"grad":{"cmdstan":{"max":0.75,"mean":0.07220203180442061},"cmdstan_closer":99,"n":711,"nonfinite":0,"stanli":{"max":0.75,"mean":0.07399065629367678},"stanli_closer":83},"lp":{"cmdstan":{"max":44.06869736719772,"mean":16.88862430845938},"cmdstan_closer":0,"n":3,"nonfinite":0,"stanli":{"max":0.9477644947838768,"mean":0.5204673049819672},"stanli_closer":2},"wa":{"cmdstan":{"max":0.5807648970593268,"mean":0.00013969914128708302},"cmdstan_closer":0,"n":7056,"nonfinite":0,"stanli":{"max":0.5807648970593268,"mean":0.00013969914128708302},"stanli_closer":0}},

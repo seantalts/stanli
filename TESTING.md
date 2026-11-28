@@ -65,8 +65,8 @@ within the entry's own bound if that is larger.**
   entry also needs a full finite-difference gradient from the 80-digit
   evaluation at every point that CmdStan accepts. The distances that the
   entry's reason gives must agree with those that the tool measures again.
-- <!--gen:testing_truth_entries-->435<!--/gen--> entries of <!--gen:testing_truth_models-->89<!--/gen--> models store true
-  values. The bounds of <!--gen:testing_truth_over-->16<!--/gen--> of them are over 10.
+- <!--gen:testing_truth_entries-->151<!--/gen--> entries of <!--gen:testing_truth_models-->87<!--/gen--> models store true
+  values. The bounds of <!--gen:testing_truth_over-->9<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` writes them
   ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)).
 
@@ -171,7 +171,7 @@ CmdStan. The other <!--gen:testing_models_over-->114<!--/gen--> models have <!--
 ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->490<!--/gen-->
 of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->22<!--/gen-->. We
 cannot tell for the other <!--gen:testing_entries_unknown-->55<!--/gen-->. Of the entries where
-stanli is closer, <!--gen:testing_truth_entries-->435<!--/gen--> store true values, and the run
+stanli is closer, <!--gen:testing_truth_entries-->151<!--/gen--> store true values, and the run
 checks those values against the [true values](#true-values).
 
 <!--gen:testing_collections-->
@@ -232,7 +232,7 @@ closer in <!--gen:testing_values_cmdstan_closer-->17,688<!--/gen-->. The two eng
 distance away in the rest.
 
 We measured these numbers on macOS arm64 on <!--gen:testing_accuracy_date-->2026-11-28<!--/gen-->, at
-commit <!--gen:testing_accuracy_source-->`155f31c1`<!--/gen-->. CI does not measure them again.
+commit <!--gen:testing_accuracy_source-->`2a84cf9d`<!--/gen-->. CI does not measure them again.
 
 ### How to read the table
 
@@ -287,9 +287,9 @@ table and those files disagree.
 | `election88_full` | posteriordb | 90 | 11656 | 255 | 0.82 | 1.96 | 0.04 | 0.49 | 0.49 | lp 10 from the true value, gradient 10 from the true value |  |
 | `garch11` | posteriordb | 4 | 4 | 0.45 | 0.27 | 3.02 | 3.25 | 0.15 | 0.15 | 10 |  |
 | `GLM_Binomial_model` | posteriordb | 3 | 83 | 2.52 | 0.23 | 0.46 | 0.16 | 0.29 | 0.29 | 10 |  |
-| `GLM_Poisson_model` | posteriordb | 4 | 84 | 14.5 | 0.51 | 0.51 | 0.21 | 1.1e305 | 7.2e270 | lp 10 from the true value, outputs 78 from the true value |  |
+| `GLM_Poisson_model` | posteriordb | 4 | 84 | 14.5 | 0.51 | 0.51 | 0.21 | 1.1e305 | 7.2e270 | lp 10 from the true value, outputs 3,584, outputs 10 from the true value |  |
 | `GLMM1_model` | posteriordb | 237 | 2395 | 16.9 | 0.52 | 0.07 | 0.07 | <0.01 | <0.01 | lp 10 from the true value |  |
-| `GLMM_Poisson_model` | posteriordb | 45 | 125 | 13.2 | 10.2 | 1.03 | 0.55 | 7.5e304 | 4.8e270 | lp 19, gradient 16 from the true value, outputs 31, outputs 19 from the true value |  |
+| `GLMM_Poisson_model` | posteriordb | 45 | 125 | 13.2 | 10.2 | 1.03 | 0.55 | 7.5e304 | 4.8e270 | lp 19, gradient 21, outputs 424, outputs 10 from the true value |  |
 | `gp_pois_regr` | posteriordb | 13 | 24 | 0.73 | 0.73 | 0.21 | 0.21 | 0.28 | 0.28 | 10 |  |
 | `gp_regr` | posteriordb | 3 | 3 | 0.80 | 0.80 | 0.69 | 0.69 | 0.17 | 0.17 | 10 |  |
 | `gpcm_latent_reg_irt` | posteriordb | 530 | 550 | 56.2 | 0.94 |  |  | 0.03 | 0.04 | lp 10 from the true value, gradient 55 |  |
@@ -411,7 +411,7 @@ table and those files disagree.
 | `i320_pois_trunc_ub` | brms | 4 | 6 | 4.94 | 4.94 | 2.61 | 0.63 | 0.09 | 0.09 | gradient 10 from the true value |  |
 | `i320_sratio_cs` | brms | 8 | 13 | 8.10 | 8.10 | 3.32 | 3.32 | 0.07 | 0.06 | 10 |  |
 | `i320_sratio_plain` | brms | 6 | 11 | 4.73 | 4.73 | 2.43 | 2.43 | 0.06 | 0.08 | 10 |  |
-| `s2_ar_cov` | brms | 4 | 70 | 0.61 | 0.61 | 0.76 | 0.57 | 3.06 | 0.10 | outputs 10 from the true value |  |
+| `s2_ar_cov` | brms | 4 | 70 | 0.61 | 0.61 | 0.76 | 0.57 | 3.06 | 0.10 | outputs 65 |  |
 | `s2_beta_binomial` | brms | 3 | 5 | 4.19 | 4.19 | 1.19 | 0.84 | 0.31 | 0.24 | 10 |  |
 | `s2_car` | brms | 10 | 12 | 0.66 | 0.52 | 0.35 | 0.29 | 0.07 | 0.05 | 10 |  |
 | `s2_car_esicar` | brms | 8 | 15 | 0.71 | 0.05 | 0.31 | 0.33 | 0.05 | 0.03 | 10 |  |
@@ -628,8 +628,8 @@ table and those files disagree.
 | `examplemodels_radon_group` | examplemodels | 92 | 92 | 4.99 | 4.33 | 0.09 | 0.07 | 0.92 | 0.97 | 10 |  |
 | `examplemodels_roaches_overdispersion` | examplemodels | 267 | 267 | 3.05 | 3.05 | 0.01 | 0.01 | 0.41 | 0.41 | 10 |  |
 | `examplemodels_ssm` | examplemodels | 28 | 55 | 1.92 | 2.17 | 1.13 | 1.13 | 0.33 | 0.33 | 10 |  |
-| `examplemodels_stagnant2` | examplemodels | 5 | 5 | 0.26 | 0.93 | 0.52 | 0.36 | 46.1 | 25.5 | outputs 356 from the true value |  |
-| `examplemodels_stochvol_optimized` | examplemodels | 503 | 1003 | 1.05 | 0.71 |  |  | 9.3e302 | 6.0e268 | outputs 10 from the true value |  |
+| `examplemodels_stagnant2` | examplemodels | 5 | 5 | 0.26 | 0.93 | 0.52 | 0.36 | 46.1 | 25.5 | outputs 1,024 |  |
+| `examplemodels_stochvol_optimized` | examplemodels | 503 | 1003 | 1.05 | 0.71 |  |  | 9.3e302 | 6.0e268 | outputs 44, outputs 10 from the true value |  |
 | `examplemodels_sum_to_zero_binomial` | examplemodels | 19 | 833 | 1.35 | 0.34 | 0.53 | 0.14 | 0.33 | 0.33 | 10 |  |
 | `examplemodels_sur` | examplemodels | 27 | 33 | 0.29 | 0.29 | 0.22 | 0.22 | 0.05 | 0.04 | 10 |  |
 | `stanguide_changepoint` | stanguide | 2 | 114 | 3.37 | 3.37 | 138 | 138 | 3.15 | 3.15 | 10 |  |
@@ -665,7 +665,7 @@ table and those files disagree.
 | `bmgarch_ccc` | bmgarch | 22 | 0 |  |  |  |  |  |  | 10 |  |
 | `walker_rw1_model` | walker | 4 | 410 |  |  |  |  |  |  | 10 |  |
 | `walker_rw1_model_naive` | walker | 304 | 607 |  |  |  |  |  |  | 10 |  |
-| `bayesdfa_dfa` | bayesdfa | 25 | 416 | 1.04 | 1.04 | 0.40 | 0.32 | 3.30 | 0.25 | outputs 10 from the true value |  |
+| `bayesdfa_dfa` | bayesdfa | 25 | 416 | 1.04 | 1.04 | 0.40 | 0.32 | 3.30 | 0.25 | outputs 60, outputs 10 from the true value |  |
 | `bayesdfa_dfa_gp` | bayesdfa | 13 | 0 | 0.57 | 0.91 | 0.71 | 0.55 |  |  | 10 |  |
 | `empty_return_shape` | regressions | 3 | 4 |  |  |  |  |  |  | 10 |  |
 | `partition_shared_store` | regressions | 2 | 18 |  |  |  |  |  |  | 10 |  |
