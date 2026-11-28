@@ -2,7 +2,9 @@
 #
 # Pull requests build the representative manylinux target with Clang and the
 # Windows x64 wheel, run CTest and the recorded CmdStan oracle, and check
-# installed Python/R packages and the shared native/JavaScript compiler.
+# installed Python/R packages and the shared native/JavaScript compiler. A
+# PR that can change a value of the corpus replay also replays it on macOS
+# arm64, where the ULP ledger applies.
 # Performance comparisons and the extra platform builds run after merge,
 # nightly, on demand, and on tags.
 # Shipped Linux and Windows builds retain their established GCC toolchains.
@@ -73,6 +75,7 @@ jobs:
     outputs:
       heavy: ${{ steps.scope.outputs.heavy }}
       artifact_run: ${{ steps.scope.outputs.artifact_run }}
+      mac_replay: ${{ steps.scope.outputs.mac_replay }}
     steps:
       - uses: actions/checkout@v4
       - name: Select the validation scope
@@ -92,8 +95,36 @@ jobs:
               *) echo full ;;
             esac
           }
+          # Prints true for a path that can change a value that the corpus
+          # replay checks, or the replay itself: the runtime, the compiler,
+          # how it is built and its pins, the build flags, the stanli_check
+          # driver, the replay script with its modules and 80-digit
+          # evaluator, the ULP ledger, the CmdStan references, the local
+          # corpora that the replay reads beside posteriordb, and this job's
+          # own definition. Each of these paths is also a full-build path.
+          replays() {
+            case "$1" in
+              runtime/*|compiler/*|tools/stanc_embed/*|deps/pins.env|deps/fetch.sh) echo true ;;
+              tools/dev_setup.sh|harnesses/conformance/build_stanc.sh) echo true ;;
+              CMakeLists.txt|cmake/*) echo true ;;
+              tools/stanli_check.cpp|tools/stanc_process.cpp|tools/*.hpp) echo true ;;
+              tests/cross_path.hpp|tests/env_helpers.hpp|tests/tbb_stub.cpp) echo true ;;
+              tools/verify_refs.py|tools/corpus_inventory.py|tools/check_status.py) echo true ;;
+              tools/toolchain.py|tools/gen_fixtures.py|tools/hp/*) echo true ;;
+              tests/ulp_ledger.json|docs/internal/artifacts/corpus-refs*.json.gz) echo true ;;
+              .github/macos/*|.github/actions/*|.github/workflows/wheels.yml) echo true ;;
+              tests/brms/*|tests/rethinking/*|tests/cogmod/*|tests/ctsem/*) echo true ;;
+              tests/examplemodels/*|tests/stanguide/*|tests/educational/*) echo true ;;
+              tests/regressions/*|tests/oncobayes2/*|tests/rstanarm/*) echo true ;;
+              tests/multinma/*|tests/epinow2/*|tests/mlumr/*|tests/rbioacc/*) echo true ;;
+              tests/beeguts/*|tests/hdbayes/*|tests/ecoensemble/*|tests/hbayesdm/*) echo true ;;
+              tests/bmgarch/*|tests/walker/*|tests/bayesdfa/*) echo true ;;
+              *) echo false ;;
+            esac
+          }
           heavy=true
           artifact_run=
+          mac_replay=false
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
             changed_files="$RUNNER_TEMP/stanli-changed-files"
@@ -106,6 +137,7 @@ jobs:
                 r) r_changed=true ;;
                 full) heavy=true ;;
               esac
+              if [ "$(replays "$path")" = true ]; then mac_replay=true; fi
             done < "$changed_files"
             if [ "$heavy" = false ] && [ "$r_changed" = true ]; then
               # A failed lookup only means the PR gets the full build.
@@ -144,6 +176,7 @@ jobs:
           fi
           echo "heavy=$heavy" | tee -a "$GITHUB_OUTPUT"
           echo "artifact_run=$artifact_run" | tee -a "$GITHUB_OUTPUT"
+          echo "mac_replay=$mac_replay" | tee -a "$GITHUB_OUTPUT"
 
   # This is intentionally independent of the compiled runtime. In particular,
   # generated prose and the web index should not need a 30-minute C++ build to
@@ -879,6 +912,105 @@ jobs:
       - name: Compiler cache statistics
         if: always()
         run: CCACHE_DIR="$PWD/.ccache-oracle" ccache -s
+
+  # The corpus replay on macOS arm64, for pull requests that can change a
+  # value it checks. CI enforces the 10 ULP rule only on that platform,
+  # because the ULP ledger has measurements only from there, so without
+  # this job such a change could pass its PR checks and then fail on main.
+  # It builds only stanli_check and restores main's arm64 compiler cache
+  # without saving one, and it runs the replay exactly as the arm64 leg of
+  # build does after merge. Keep its cache key, runner, deployment target
+  # and build flags equal to that leg's, or the cache misses.
+  mac-replay:
+    name: corpus replay (macosx_11_0_arm64)
+    needs: changes
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.changes.outputs.mac_replay == 'true'
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/pins
+
+      - name: Fingerprint the selected C++ compiler
+        id: toolchain
+        shell: bash
+        run: |
+          compiler="${CXX:-c++}"
+          if command -v sha256sum >/dev/null; then
+            fingerprint=$("$compiler" --version | sha256sum | cut -d' ' -f1)
+          else
+            fingerprint=$("$compiler" --version | shasum -a 256 | cut -d' ' -f1)
+          fi
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      # The key that the arm64 leg of build saves on main.
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: >-
+            ccache-macosx_11_0_arm64-release-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-macosx_11_0_arm64-release-v4-${{ steps.toolchain.outputs.id }}-
+
+      - name: System packages
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          brew list ccache >/dev/null 2>&1 || brew install ccache
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install mpmath
+        run: python3 -m pip install mpmath==1.3.0
+
+      - name: Restore the vendored dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+
+      - name: Vendored dependencies
+        run: ./deps/fetch.sh
+
+      - name: Restore or build the embedded stanc3 object
+        uses: ./.github/actions/stanc-embed
+        with:
+          plat: macosx_11_0_arm64
+          opam-arch: arm64-macos
+          key: >-
+            stanc-embed-v3-macosx_11_0_arm64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}-hostdeps-v2-${{ hashFiles('.github/macos/**') }}
+          setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
+          overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
+
+      - name: Configure and build stanli_check
+        run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+          ccache -z
+          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
+            -DSTANLI_STAN_DENSITY_ORACLE=OFF \
+            -DSTANLI_DEBUG_SWITCHES=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSTANLI_EMBED_STANC=ON
+          cmake --build build-rel -j 4 --target stanli_check
+          ccache -s
+
+      - name: Restore posteriordb (models and data only)
+        uses: ./.github/actions/posteriordb
+        with:
+          sha: ${{ env.PDB_SHA }}
+
+      - name: Corpus verification against CmdStan references
+        run: python3 tools/verify_refs.py deps/posteriordb --check build-rel/stanli_check --jobs 4
 
   # The R package tests, against a real runtime. They skip without
   # one, so this is the integration job where they actually run; r.yml has the
@@ -2240,14 +2372,15 @@ jobs:
 
   # Branch protection requires this exact check name. It follows the heavy
   # Linux and Windows builds, shared compiler, and installed R checks for
-  # source PRs.
+  # source PRs, and the macOS replay for PRs that can change its values.
   # Docs-only PRs require static checks and the expected skips; unexpected
   # failures, cancellations, missing scope, or skips must not pass this gate.
   pr-gate:
     name: manylinux_2_28_x86_64
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, static_checks, build, oracle, windows, browser-compiler,
-            r-tests, stanc-windows, windows-compiler, stanc-embed-windows]
+    needs: [changes, static_checks, build, oracle, mac-replay, windows,
+            browser-compiler, r-tests, stanc-windows, windows-compiler,
+            stanc-embed-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -2259,6 +2392,8 @@ jobs:
           ARTIFACT_RUN: ${{ needs.changes.outputs.artifact_run }}
           BUILD_RESULT: ${{ needs.build.result }}
           ORACLE_RESULT: ${{ needs.oracle.result }}
+          MAC_REPLAY: ${{ needs.changes.outputs.mac_replay }}
+          MAC_REPLAY_RESULT: ${{ needs.mac-replay.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           COMPILER_RESULT: ${{ needs.browser-compiler.result }}
           R_RESULT: ${{ needs.r-tests.result }}
@@ -2268,6 +2403,15 @@ jobs:
         run: |
           test "$CHANGE_RESULT" = success
           test "$STATIC_RESULT" = success
+          # The macOS replay runs exactly when the scope selected it, and
+          # only a full build selects it.
+          case "$MAC_REPLAY" in
+            true)
+              test "$HEAVY" = true
+              test "$MAC_REPLAY_RESULT" = success ;;
+            false) test "$MAC_REPLAY_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
           if [ -n "$ARTIFACT_RUN" ]; then
             # R-only: the R tests ran against main's artifacts.
             test "$HEAVY" = false

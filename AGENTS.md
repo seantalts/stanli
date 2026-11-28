@@ -149,6 +149,13 @@ Use focused regression tests for the behavior being changed. PR CI retains
 Linux and Windows x86_64 native builds, CTest, one complete recorded CmdStan
 corpus replay for the shipped configuration, installed Python/R interface
 checks, native/JavaScript compiler parity, and inexpensive static checks.
+A PR that changes a file that can move a value of the corpus replay (the
+runtime, compiler, pins, build files, `stanli_check`, the replay script and
+its modules, the ULP ledger, the references or a local corpus model; the
+`changes` job in
+`wheels.yml` lists them) also replays the corpus on macOS arm64, the one
+platform where the ULP ledger applies. That job builds only `stanli_check`
+and restores main's arm64 compiler cache.
 Keep the required status present for documentation-only changes and fail it
 if a required source-change check fails or is unexpectedly skipped. A PR that
 changes only the R package (`r/`, except the bundled compiler in `r/inst/js`)

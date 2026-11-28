@@ -104,6 +104,13 @@ with Clang and with GCC. So pull requests, which run on Linux x86-64, check
 the brms models in ULP. The `fixtures` corpus is checked in ULP on every
 platform, against its macOS arm64 recording.
 
+macOS arm64 replays the corpus after a merge to `main`. It also replays it
+for a pull request that changes a file that can move a value of the replay:
+the runtime, the compiler and its pins, the build files, `stanli_check`, the
+replay script and the modules it uses, `tools/hp`, the ULP ledger, the
+CmdStan references or a local corpus model. The `changes` job in
+[`wheels.yml`](.github/workflows/wheels.yml) has the list.
+
 The exceptions for a platform are that platform's section of the ledger. A
 platform without a section has no exceptions. An entry for Linux x86-64 must
 hold for both compilers.
@@ -733,7 +740,9 @@ The tables below use these words:
 
 A pull request that touches only documentation runs only the static checks. A
 pull request that touches only the R package runs the static checks and the R
-tests. To run the post-merge jobs on a branch, use
+tests. A pull request that can change a value of the corpus replay also
+runs that replay on macOS arm64 ([see above](#where-ci-enforces-the-rule)).
+To run the post-merge jobs on a branch, use
 `gh workflow run wheels.yml --ref BRANCH`. The jobs are in
 [`.github/workflows`](.github/workflows).
 
@@ -741,7 +750,7 @@ tests. To run the post-merge jobs on a branch, use
 
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
-| [corpus replay](#every-model) | log density, gradient and `write_array` rows of <!--gen:testing_models-->416<!--/gen--> models at 3 points | recorded CmdStan values, under [the rule](#the-rule) | PR on Linux x86-64, post-merge on macOS arm64 and x86-64, Linux aarch64 and Linux GCC | parameter values away from the 3 points, anything on Windows, and the 10 ULP rule on any platform but macOS arm64 |
+| [corpus replay](#every-model) | log density, gradient and `write_array` rows of <!--gen:testing_models-->416<!--/gen--> models at 3 points | recorded CmdStan values, under [the rule](#the-rule) | PR on Linux x86-64, and on macOS arm64 when the PR can change its values. Post-merge on macOS arm64 and x86-64, Linux aarch64 and Linux GCC | parameter values away from the 3 points, anything on Windows, and the 10 ULP rule on any platform but macOS arm64 |
 | [fast-mode replay](#fast-mode) | the same models compiled in fast mode | the same references, fast-mode limits | PR and post-merge, Linux x86-64 only | macOS, Windows and ARM |
 | [local corpus replays](#the-local-corpora) | log density, gradient and outputs of the function, signature, fixture and other local models | recorded CmdStan values | PR (CTest) | signatures and sizes the generators exclude |
 | [stanc3 good models](#stan-language-coverage) | the 1,382 models in stanc3's `good` integration tests at up to 5 points | recorded CmdStan values and messages, within 1e-9, with a ledger of known differences | PR (CTest) | models whose generated data CmdStan rejects |
@@ -1055,13 +1064,16 @@ the tests.
 
 ## Known limits
 
-### CI enforces the 10 ULP rule for most models on one platform, after merge
+### CI enforces the 10 ULP rule for most models on one platform
 
 Most CmdStan references come from macOS arm64, and the run checks a model in
-ULP only on the platform that recorded its reference. A pull request can move
-a value by more than 10 ULP and still merge, if the value stays within 1e-9
-and is not in a brms model or the `fixtures` corpus. The macOS run after the
-merge then fails.
+ULP only on the platform that recorded its reference. A pull request runs the
+macOS arm64 replay before merge only when it changes one of the files that
+the `changes` job lists. If someone adds a file that can move a value and
+forgets to add it to that list, a pull request can move a value by more than
+10 ULP and still merge, if the value stays within 1e-9 and is not in a brms
+model or the `fixtures` corpus. The macOS run after the merge then fails.
+Linux aarch64 and macOS x86-64 replay the corpus only after a merge.
 
 The values with true values are the exception: Linux x86-64 checks them in
 pull requests. We measured their bounds on macOS arm64 only, so a bound near
