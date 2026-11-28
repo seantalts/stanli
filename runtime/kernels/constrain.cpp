@@ -262,12 +262,14 @@ inline LuSide lu_side(double x, double q) {
 }
 
 // lb + (ub - lb) * inv_logit(x), formed from the bound that it is closer to,
-// so that the smaller term carries the rounding. With bounds -c and c the
-// value is c * tanh(x / 2), which does not cancel near x = 0, where the
-// general form loses up to 1e12 ULP of the result.
+// so that the smaller term carries the rounding. At x = 0 the two forms are
+// equally far from the true value, and the lower one is Stan Math's
+// arithmetic. With bounds -c and c the value is c * tanh(x / 2), which does
+// not cancel near x = 0, where the general form loses up to 1e12 ULP of the
+// result.
 inline double lu_value(double x, double q, double lb, double ub) {
   if (lb == -ub) return ub * std::tanh(0.5 * x);
-  return x < 0 ? lb + (ub - lb) * q : ub - (ub - lb) * q;
+  return x <= 0 ? lb + (ub - lb) * q : ub - (ub - lb) * q;
 }
 
 // One element's log Jacobian, log(ub - lb) + log(il) + log(1 - il), as Stan
