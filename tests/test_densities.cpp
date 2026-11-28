@@ -1373,8 +1373,40 @@ static void check_neg_binomial_2_cancellation() {
   }
 }
 
+// neg_binomial_2_lpmf at n = 0 is -phi * log1p(mu / phi). The binomial
+// coefficient is exactly 0 there; computed as log(phi) - log(phi) from two
+// rounded logs it is about one ULP of log(phi), which is relative error 3.6e-5
+// at mu = 1e-10, phi = 1e8. The references are 60-digit mpmath values at the
+// double arguments.
+static void check_neg_binomial_2_zero_count() {
+  using namespace stanli;
+  struct Case {
+    double mu, phi, value, dmu;
+  };
+  const Case cases[] = {
+      {1e-10, 1e8, -1.000000000000000035932197e-10, -0.999999999999999999},
+      {1e-3, 1e8, -0.000999999999995000020816715, -0.9999999999900000000001},
+      {1.0, 1e8, -0.9999999950000000333333331, -0.999999990000000099999999},
+      {1e-10, 10.0, -9.999999999950000364322306e-11, -0.9999999999900000000001},
+  };
+  for (const Case& c : cases) {
+    char tag_buf[64];
+    std::snprintf(tag_buf, sizeof tag_buf, "neg_binomial_2 n=0 mu=%g phi=%g",
+                  c.mu, c.phi);
+    const std::string tag = tag_buf;
+    const auto r = stanli::testutil::run_density(
+        OP_NEG_BINOMIAL_2_LPMF, {{c.mu}, {c.phi}}, {true, true}, {0});
+    expect_ulp(tag + " value", r.value, c.value, 2);
+    expect_ulp(tag + " dmu", r.grad[0], c.dmu, 2);
+    const auto v = stanli::testutil::run_density(
+        OP_NEG_BINOMIAL_2_LPMF, {{c.mu, c.mu}, {c.phi}}, {false, true}, {0, 0});
+    expect_ulp(tag + " vector value", v.value, 2 * c.value, 2);
+  }
+}
+
 int main() {
   check_neg_binomial_2_cancellation();
+  check_neg_binomial_2_zero_count();
   check_density_modes();
   check_scalar_poisson_lcdf();
   check_wiener_single_evaluation();

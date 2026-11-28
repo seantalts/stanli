@@ -23,7 +23,9 @@ STANLI_LPMF_FWD(poisson_fwd, poisson_lpmf, 1)
 //    (n - mu) / mu * phi / (mu + phi), which does not cancel;
 //  - binomial_coefficient_log(n + phi - 1, n) becomes
 //    -lbeta(phi, n + 1) - log(n + phi). The old form gets phi back as
-//    (n + phi - 1) - n + 1, which rounds it to the ULP of n.
+//    (n + phi - 1) - n + 1, which rounds it to the ULP of n. At n = 0 the
+//    coefficient is exactly 0, as Stan Math has it: the new form would
+//    leave about one ULP of log(phi) there.
 // When propto drops the location term the remaining -n * log(mu + phi)
 // stays as Stan Math has it.
 template <bool propto, typename T_n, typename T_location, typename T_precision>
@@ -68,7 +70,9 @@ stan::return_type_t<T_location, T_precision> neg_binomial_2_lpmf(
   auto log_mu_plus_phi = log(mu_plus_phi);
   auto n_plus_phi = value_of(n_vec) + phi_val;
   auto phi_term = -phi_val * log1p(mu_val / phi_val);
-  auto choose_term = -lbeta(phi_val, value_of(n_vec) + 1.0) - log(n_plus_phi);
+  auto choose_term =
+      select(value_of(n_vec) == 0, 0.0,
+             -lbeta(phi_val, value_of(n_vec) + 1.0) - log(n_plus_phi));
   if constexpr (include_location) {
     auto n_term =
         value_of(n_vec) * select(mu_val > phi_val, -log1p(phi_val / mu_val),
