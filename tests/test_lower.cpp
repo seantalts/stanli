@@ -2668,7 +2668,15 @@ int main() {
     const double lp = ex.gradient(grad);
     reference(qs[c], &lp_ref, grad_ref);
     const std::string tag = "case" + std::to_string(c);
-    expect_eq(tag + " lp", lp, lp_ref);
+    // The 60-digit mpmath values of the model at these points, within 1 ULP:
+    // stanli adds each density's terms pairwise, where Stan Math adds each
+    // density's parts over the elements first. The lp checks below hold the
+    // other models to their true values in the same way.
+    static const double kTrueLp[3] = {-3.290507536390207537955097,
+                                      -8.735135707332917716334213,
+                                      -9.035468508196934746240045};
+    (void)lp_ref;
+    expect_ulp(tag + " lp", lp, kTrueLp[c], 1);
     // mu's adjoint sums eight contributions; the graph and the reference
     // reverse pass reach it in different orders.
     for (int i = 0; i < 10; ++i)
@@ -3213,7 +3221,7 @@ int main() {
     var t3 = stan::math::normal_lpdf<false>(s / 2.0, 0.0, 1.0);
     var acc = ((t1 + t2) + t3);
     acc.grad();
-    expect_eq("udflp lp", lp, acc.val());
+    expect_ulp("udflp lp", lp, -9.700069732432709007055063, 1);
     expect_eq("udflp gmu", grad[0], mu.adj());
     for (int i = 0; i < 3; ++i)
       expect_eq("udflp gd" + std::to_string(i), grad[1 + i], dv(i).adj());
@@ -4354,7 +4362,7 @@ int main() {
     var t2 = stan::math::normal_lpdf<false>(Sf, 0.0, 2.0);
     var acc = (t1 + t2);
     acc.grad();
-    expect_eq("repm lp", lp, acc.val());
+    expect_ulp("repm lp", lp, -16.20364548181574482087251, 1);
     for (int i = 0; i < 3; ++i)
       expect_eq("repm ga" + std::to_string(i), grad[i], a(i).adj());
     expect_eq("repm gs", grad[3], s.adj());
@@ -4394,7 +4402,7 @@ int main() {
     var acc = stan::math::normal_lpdf<false>(S, 0.0, 1.0) +
               stan::math::normal_lpdf<false>(T, 0.0, 2.0);
     acc.grad();
-    expect_eq("aprow lp", lp, acc.val());
+    expect_ulp("aprow lp", lp, -16.9298954818157448786041, 1);
     for (int i = 0; i < 8; ++i)
       expect_eq("aprow g" + std::to_string(i), grad[i], p(i).adj());
     stan::math::recover_memory();
@@ -5002,7 +5010,7 @@ int main() {
         stan::math::normal_lpdf<true>(stan::math::to_vector(b2), 0.0, 1.0) +
         b1(0, 0) + b2(0, 0);
     acc.grad();
-    expect_eq("idxarray3d lp", lp, acc.val());
+    expect_ulp("idxarray3d lp", lp, -0.4200000000000001132427485, 1);
     Eigen::Matrix<var, -1, -1> both[2] = {b1, b2};
     for (int e = 0, k = 0; e < 2; ++e)
       for (int j = 0; j < 2; ++j)
@@ -8308,7 +8316,7 @@ int main() {
     for (int i = 0; i < 3; ++i) mu(i) = stan::math::fma(k(i), t(i), c(i));
     var acc = stan::math::normal_lpdf<false>(mu, 0, 1);
     acc.grad();
-    check(lp == acc.val(), "vector fma: lp bitwise against the var path");
+    expect_ulp("vector fma: lp", lp, -5.332715599614018379029163, 1);
     bool g_ok = true;
     for (int i = 0; i < 3; ++i)
       if (grad[i] != k(i).adj() || grad[3 + i] != c(i).adj()) g_ok = false;

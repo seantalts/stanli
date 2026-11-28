@@ -12,7 +12,7 @@ namespace dens {
 
 STANLI_LPMF_FWD(poisson_log_recorded_fwd, poisson_log_lpmf, 1)
 STANLI_LPMF_FWD(bernoulli_logit_recorded_fwd, bernoulli_logit_lpmf, 1)
-STANLI_LPMF_FWD(poisson_fwd, poisson_lpmf, 1)
+STANLI_LPMF_FWD(poisson_recorded_fwd, poisson_lpmf, 1)
 #undef STANLI_LPMF_FWD
 
 // Stan Math's neg_binomial_2_lpmf with three changes where its formula
@@ -203,8 +203,9 @@ void with_bernoulli_logit_terms(const S& signs, const Z& z, const E& exp_m_z,
                             stan::math::promote_scalar<double>(signs))));
 }
 
-// The vector shapes need Eigen's packet exp and reduction order to stay
-// bitwise with Stan Math. Summed is one lp over a vector theta. Its one
+// The vector shapes need Eigen's packet exp to stay bitwise with Stan Math's
+// terms and partials. Summed is one lp over a vector theta, whose terms are
+// added pairwise: Stan Math adds them in one running sum. Its one
 // partial column is exactly the size of z, so that scratch holds z first and
 // the finished partials after, which removes both the z allocation and the
 // recorder edge. The elementwise form leaves the reduction off: out[i] is
@@ -252,7 +253,8 @@ void bernoulli_logit_array_fwd(KernelCtx& ctx) {
     const Eigen::ArrayXd exp_m_z = stan::math::exp(-z);
     with_bernoulli_logit_terms(signs, z, exp_m_z,
                                [&](const auto& terms, const auto& partials) {
-                                 ctx.out.data[0] = stan::math::sum(terms);
+                                 const Eigen::ArrayXd t = terms;
+                                 ctx.out.data[0] = pairwise_sum(t.data(), n);
                                  if (active)
                                    z = partials;
                                  else
@@ -365,7 +367,7 @@ void bernoulli_native_fwd(KernelCtx& ctx) {
 void poisson_log_fwd(KernelCtx& ctx) {
   const Desc& alpha = ctx.in[0];
   const DensityMode mode = density_mode(ctx);
-  if (mode.elementwise || alpha.len <= kPairwiseBlock) {
+  if (mode.elementwise || alpha.len == 1) {
     poisson_log_recorded_fwd(ctx);
     return;
   }
@@ -403,6 +405,49 @@ void poisson_log_fwd(KernelCtx& ctx) {
   Eigen::Map<Eigen::ArrayXd>(ctx.scratch, alpha.len) =
       n.array().cast<double>() - exp_alpha;
   ctx.scratch[alpha.len] = 1.0;
+}
+
+// poisson_lpmf with a vector of rates, in the same way: Stan Math adds
+// sum(n * log(lambda)), sum(lambda) and sum(lgamma(n + 1)) separately.
+void poisson_fwd(KernelCtx& ctx) {
+  const Desc& lambda = ctx.in[0];
+  const DensityMode mode = density_mode(ctx);
+  if (mode.elementwise || lambda.len == 1) {
+    poisson_recorded_fwd(ctx);
+    return;
+  }
+  static constexpr const char* function = "poisson_lpmf";
+  const Eigen::Map<const Eigen::VectorXi> n(
+      ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));
+  const Eigen::Map<const Eigen::ArrayXd> lambda_val(lambda.data, lambda.len);
+  stan::math::check_consistent_sizes(function, "Random variable", n,
+                                     "Rate parameter", lambda_val);
+  stan::math::check_nonnegative(function, "Random variable", n);
+  stan::math::check_nonnegative(function, "Rate parameter", lambda_val);
+  std::fill_n(ctx.scratch, static_cast<size_t>(lambda.len + 1), 0.0);
+  ctx.out.data[0] = 0.0;
+  const bool active = mode.is_active(0);
+  if (lambda.len == 0 || (mode.propto && !active)) return;
+  for (int64_t i = 0; i < lambda.len; ++i) {
+    if (std::isinf(lambda.data[i]) || (lambda.data[i] == 0 && n[i] != 0)) {
+      ctx.out.data[0] = stan::math::LOG_ZERO;
+      return;
+    }
+  }
+  for (int64_t i = 0; i < lambda.len; ++i) {
+    double term = stan::math::multiply_log(n[i], lambda.data[i]);
+    term -= lambda.data[i];
+    if (!mode.propto) term -= stan::math::lgamma(n[i] + 1.0);
+    ctx.scratch[i] = term;
+  }
+  ctx.out.data[0] = pairwise_sum(ctx.scratch, lambda.len);
+  if (!active) {
+    std::fill_n(ctx.scratch, static_cast<size_t>(lambda.len), 0.0);
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd>(ctx.scratch, lambda.len) =
+      n.array().cast<double>() / lambda_val - 1.0;
+  ctx.scratch[lambda.len] = 1.0;
 }
 
 void bernoulli_fwd(KernelCtx& ctx) { bernoulli_native_fwd<false>(ctx); }
@@ -446,25 +491,25 @@ void with_int_group(const IntGroup& g, F&& f) {
   else
     f(Eigen::Map<const Eigen::VectorXi>(g.values, g.count));
 }
-// The elementwise variant with the per-element recorder call left off: this
-// walks stan-math's own branches for element i's value and its one partial,
-// so each element is what the scalar op it replaces computed, without a
-// tape. Survey_model presents 2,370 of them in one op, and at that width
-// two things the summed form does once per call have to stay once per call:
-// the argument checks, and the logs of a broadcast probability.
+// Element i's value and its one partial, walking stan-math's own branches,
+// for len elements: each element is what the scalar op it replaces
+// computed, without a tape. Survey_model presents 2,370 of them in one op,
+// and at that width two things the summed form does once per call have to
+// stay once per call: the argument checks, and the logs of a broadcast
+// probability. Returns false, having written only zero values, when propto
+// drops every term.
 template <bool Logit>
-void binomial_elt_vector_fwd(KernelCtx& ctx) {
+bool binomial_terms(KernelCtx& ctx, int64_t len, double* values,
+                    double* partials) {
   static constexpr const char* function =
       Logit ? "binomial_logit_lpmf" : "binomial_lpmf";
   const IntGroups groups = binomial_groups(ctx);
   const IntGroup& g1 = groups.group[0];
   const IntGroup& g2 = groups.group[1];
   const Desc& theta = ctx.in[0];
-  const int64_t len = ctx.out.len;
   const DensityMode mode = density_mode(ctx);
   const bool active = mode.is_active(0);
   const bool propto = mode.propto;
-  std::fill_n(ctx.scratch, static_cast<size_t>(2 * len), 0.0);
   with_int_group(g1, [&](const auto& n) {
     with_int_group(g2, [&](const auto& trials) {
       stan::math::check_bounded(function, "Successes variable", n, 0, trials);
@@ -480,8 +525,8 @@ void binomial_elt_vector_fwd(KernelCtx& ctx) {
                               1.0);
   }
   if (propto && !active) {
-    std::fill_n(ctx.out.data, static_cast<size_t>(len), 0.0);
-    return;
+    std::fill_n(values, static_cast<size_t>(len), 0.0);
+    return false;
   }
   const bool one_theta = theta.len == 1;
   double la = 0.0, lb = 0.0;
@@ -520,11 +565,45 @@ void binomial_elt_vector_fwd(KernelCtx& ctx) {
         }
       }
     }
-    ctx.out.data[i] = lp;
-    if (!active) continue;
-    ctx.scratch[i] = partial;
-    ctx.scratch[len + i] = 1.0;
+    values[i] = lp;
+    if (active) partials[i] = partial;
   }
+  return active;
+}
+
+template <bool Logit>
+void binomial_elt_vector_fwd(KernelCtx& ctx) {
+  const int64_t len = ctx.out.len;
+  std::fill_n(ctx.scratch, static_cast<size_t>(2 * len), 0.0);
+  if (binomial_terms<Logit>(ctx, len, ctx.out.data, ctx.scratch))
+    std::fill_n(ctx.scratch + len, static_cast<size_t>(len), 1.0);
+}
+
+// The summed form with a vector probability. Stan Math adds the binomial
+// coefficients and the other terms in separate sums, which cancel; here
+// each element's value is formed first and the values are added pairwise.
+// The partials are Stan Math's.
+template <bool Logit>
+void binomial_vector_fwd(KernelCtx& ctx) {
+  static constexpr const char* function =
+      Logit ? "binomial_logit_lpmf" : "binomial_lpmf";
+  const IntGroups groups = binomial_groups(ctx);
+  const Desc& theta = ctx.in[0];
+  const Eigen::Map<const Eigen::VectorXd> theta_vec(theta.data, theta.len);
+  with_int_group(groups.group[0], [&](const auto& n) {
+    with_int_group(groups.group[1], [&](const auto& trials) {
+      stan::math::check_consistent_sizes(function, "Successes variable", n,
+                                         "Population size parameter", trials,
+                                         "Probability parameter", theta_vec);
+    });
+  });
+  const int64_t len = theta.len;
+  std::fill_n(ctx.scratch, static_cast<size_t>(len + 1), 0.0);
+  std::vector<double> values(static_cast<size_t>(len));
+  const bool active =
+      binomial_terms<Logit>(ctx, len, values.data(), ctx.scratch);
+  ctx.out.data[0] = pairwise_sum(values.data(), len);
+  if (active) ctx.scratch[len] = 1.0;
 }
 
 #define STANLI_BINOMIAL_FWD(fname, dist, logit)                        \
@@ -545,6 +624,10 @@ void binomial_elt_vector_fwd(KernelCtx& ctx) {
           [&](int64_t n, const auto& theta) {                          \
             return stan::math::dist<false>(g1.at(n), g2.at(n), theta); \
           });                                                          \
+      return;                                                          \
+    }                                                                  \
+    if (ctx.in[0].len > 1) {                                           \
+      binomial_vector_fwd<logit>(ctx);                                 \
       return;                                                          \
     }                                                                  \
     const IntGroups groups = binomial_groups(ctx);                     \

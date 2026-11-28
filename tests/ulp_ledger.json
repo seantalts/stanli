@@ -64,6 +64,11 @@
       "bound": 29,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 1, CmdStan 30 scaled ULP from the true value; stanli is at least as close to it; the adjoints that a gather adds into one element are compensated in stanli, while CmdStan adds one call at a time"
+     },
+     "lp": {
+      "bound": 633,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 1.3, CmdStan 634.3 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "GLMM1_model": {
@@ -104,7 +109,7 @@
      "lp": {
       "bound": 69,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 4, CmdStan 69 scaled ULP from the true value; stanli is at least as close to it"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.4, CmdStan 69 scaled ULP from the true value; stanli is at least as close to it"
      }
     },
     "Mh_model": {
@@ -135,7 +140,7 @@
      "lp": {
       "bound": 28,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 2, CmdStan 28 scaled ULP from the true value; stanli is at least as close to it"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.2, CmdStan 28 scaled ULP from the true value; stanli is at least as close to it"
      },
      "wa": {
       "bound": 896,
@@ -152,7 +157,7 @@
      "lp": {
       "bound": 24,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 3, CmdStan 24 scaled ULP from the true value; stanli is at least as close to it"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.3, CmdStan 24 scaled ULP from the true value; stanli is at least as close to it"
      },
      "wa": {
       "bound": 7168,
@@ -181,9 +186,16 @@
     },
     "beeguts_guts_sd": {
      "wa": {
-      "bound": 22,
+      "bound": 28,
       "closer": "unknown",
-      "reason": "measured on Darwin arm64; log_lik is binomial_lpmf of survival probabilities from ode_rk45_tol at tolerances of 1e-8, and the engines' solutions differ in the last digits; the 80-digit evaluator does not implement ode_rk45_tol, so there is no true value; 22 wa values over 10"
+      "reason": "measured on Darwin arm64; log_lik is binomial_lpmf of survival probabilities from ode_rk45_tol at tolerances of 1e-8, and the engines' solutions differ in the last digits; stanli adds the binomial terms pairwise; the 80-digit evaluator does not implement ode_rk45_tol, so there is no true value; 22 wa values over 22; 22 wa values over 10"
+     }
+    },
+    "ch11_m11_4": {
+     "lp": {
+      "bound": 13,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 13.5 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "ch11_m11_5": {
@@ -196,6 +208,11 @@
       "bound": 13,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0, CmdStan 13 scaled ULP from the true value; stanli is at least as close to it; the adjoints that a gather adds into one element are compensated in stanli, while CmdStan adds one call at a time"
+     },
+     "lp": {
+      "bound": 17,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.3, CmdStan 16.7 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "ch12_m12_2": {
@@ -291,6 +308,11 @@
       "bound": 157,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 2 (grad[7]): stanli 0, CmdStan 157 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time; 9 grad values over 10"
+     },
+     "lp": {
+      "bound": 161,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.7, CmdStan 160.3 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "ch12_m12_6": {
@@ -323,6 +345,11 @@
       "bound": 29,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0, CmdStan 28 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+     },
+     "lp": {
+      "bound": 230,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 0.8, CmdStan 230.8 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "ch12_m12_7": {
@@ -330,6 +357,46 @@
       "bound": 157,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 2 (grad[6]): stanli 0, CmdStan 157 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time; 9 grad values over 10"
+     },
+     "lp": {
+      "bound": 233,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 0.4, CmdStan 232.6 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
+     }
+    },
+    "ch13_m13_4": {
+     "lp": {
+      "bound": 22,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.9, CmdStan 21.1 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
+     }
+    },
+    "ch13_m13_4b": {
+     "lp": {
+      "bound": 22,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.9, CmdStan 21.1 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
+     }
+    },
+    "ch13_m13_4nc": {
+     "lp": {
+      "bound": 13,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 13.5 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
+     }
+    },
+    "ch13_m13_5": {
+     "lp": {
+      "bound": 27,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.3, CmdStan 26.7 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
+     }
+    },
+    "ch13_m13_6": {
+     "lp": {
+      "bound": 22,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.4, CmdStan 21.6 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "ch14_m14_10": {
@@ -371,11 +438,30 @@
       "reason": "measured on Darwin arm64 with STANLI_ACCELERATE, where multi_normal inverts the 151 x 151 covariance with dpotrf and the newer LAPACK interface's dpotri in place of an LDLT solve against the identity; the bound covers two Macs whose Accelerate libraries round this value differently, the M3 Ultra development machine (16) and the M1 runner in CI (18); 80-digit reference at point 0: stanli 5.0 on the M3 Ultra and 7.1 on the CI runner, CmdStan 10.7 scaled ULP from the true value; at point 1 on the CI runner, 12 scaled ULP from CmdStan, stanli is 13.6 and CmdStan 2.2 from the true value, so there CmdStan is closer"
      }
     },
+    "ch14_m14_2": {
+     "lp": {
+      "bound": 21,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 0.8, CmdStan 20.2 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
+     }
+    },
+    "ch14_m14_3": {
+     "lp": {
+      "bound": 13,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 13.5 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
+     }
+    },
     "ch14_m14_7": {
      "grad[1]": {
       "bound": 13,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0, CmdStan 13 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+     },
+     "lp": {
+      "bound": 11,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 1.4, CmdStan 9.6 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "ch15_m15_3": {
@@ -383,6 +469,11 @@
       "bound": 83,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 0, CmdStan 83 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+     },
+     "lp": {
+      "bound": 86,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 86.5 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "ch15_m15_4": {
@@ -390,6 +481,11 @@
       "bound": 81,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 0, CmdStan 81 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+     },
+     "lp": {
+      "bound": 66,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 1.7, CmdStan 67.7 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "ch15_m15_9": {
@@ -511,7 +607,7 @@
      "grad[3]": {
       "bound": 14,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 2, CmdStan 13 scaled ULP from the true value; stanli is at least as close to it"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 0.3, CmdStan 13 scaled ULP from the true value; stanli is at least as close to it"
      },
      "lp": {
       "bound": 59,
@@ -582,6 +678,11 @@
       "bound": 91,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 1, CmdStan 90 scaled ULP from the true value; stanli is at least as close to it; the adjoints that a gather adds into one element are compensated in stanli, while CmdStan adds one call at a time; 9 grad values over 10"
+     },
+     "lp": {
+      "bound": 751,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 1.1, CmdStan 749.9 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "epinow2_estimate_infections": {
@@ -654,7 +755,7 @@
       "reason": "measured on Darwin arm64 with STANLI_ACCELERATE (dpotrf and the blocked BLAS adjoint for the 101 x 101 Cholesky factor of a covariance with condition number 5.6e10); the gradient stays within ILL_CONDITIONED_GATE. 80-digit reference at point 0, directional derivatives along 4 seeded unit vectors: stanli 2.22e-9, CmdStan 2.25e-9; no per-entry reference. A build with -DSTANLI_ACCELERATE=OFF is within 10 ULP; 311 grad values over 10"
      },
      "lp": {
-      "bound": 52088412,
+      "bound": 52088411,
       "closer": "stanli",
       "reason": "measured on Darwin arm64 with STANLI_ACCELERATE, where cholesky_decompose of the 101 x 101 covariance runs LAPACK's dpotrf and the blocked adjoint in BLAS; the covariance has condition number 5.6e10 (ILL_CONDITIONED). 80-digit reference at point 0 (tools/hp/hp_eval.py): stanli's lp is 2.85e-10 off, CmdStan's 7.25e-9. A build with -DSTANLI_ACCELERATE=OFF is within 10 ULP"
      }
@@ -756,9 +857,16 @@
       "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit run gives only directional derivatives for this model"
      },
      "lp": {
-      "bound": 493,
+      "bound": 481,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 8, CmdStan 485 scaled ULP from the true value; stanli is at least as close to it"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 3.9, CmdStan 485 scaled ULP from the true value; stanli is at least as close to it"
+     }
+    },
+    "hbayesdm_dd_hyperbolic": {
+     "lp": {
+      "bound": 22,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 31944.9, CmdStan 31922.9 scaled ULP from the true value; both engines drop log1p(exp(z)) for z below -20 in bernoulli_logit_lpmf, as Stan Math does, which accounts for about 32000 of it; stanli adds the 2160 terms pairwise where Stan Math adds them in one running sum, which moves the value by 22"
      }
     },
     "hbayesdm_gng_m4": {
@@ -813,6 +921,18 @@
       "bound": 16,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0, CmdStan 16 scaled ULP from the true value; stanli is at least as close to it; the adjoints that a gather adds into one element are compensated in stanli, while CmdStan adds one call at a time"
+     },
+     "lp": {
+      "bound": 1473,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.6, CmdStan 1472.4 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
+     }
+    },
+    "hmm_gaussian": {
+     "wa": {
+      "bound": 1857,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1 (wa loggamma.2.1): stanli 61249.0, CmdStan 59392.0 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; 12 wa values over 10; 9 wa values over 10"
      }
     },
     "i320_pois_trunc_both": {
@@ -921,6 +1041,13 @@
       "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 1, CmdStan 12 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
      }
     },
+    "logistic_regression_rhs": {
+     "lp": {
+      "bound": 187,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 187.5 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
+     }
+    },
     "low_dim_gauss_mix": {
      "grad[4]": {
       "bound": 14,
@@ -948,6 +1075,11 @@
       "bound": 65,
       "closer": "unknown",
       "reason": "measured on Darwin arm64; no 80-digit value for this entry; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+     },
+     "lp": {
+      "bound": 145,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.7, CmdStan 144.3 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "mlumr_survival_mspline_relaxed": {
@@ -969,6 +1101,13 @@
       "bound": 24,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 4, CmdStan 28 scaled ULP from the true value; stanli is at least as close to it"
+     }
+    },
+    "nn_rbm1bJ10": {
+     "lp": {
+      "bound": 15,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 6.7, CmdStan 21.7 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "nn_rbm1bJ100": {
@@ -1016,9 +1155,9 @@
       "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 29, CmdStan 184 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
      },
      "lp": {
-      "bound": 95,
+      "bound": 82,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 13, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_hierarchical_intercept_centered": {
@@ -1033,9 +1172,9 @@
       "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit run gives only directional derivatives for this model"
      },
      "lp": {
-      "bound": 95,
+      "bound": 82,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 13, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_hierarchical_intercept_noncentered": {
@@ -1055,9 +1194,9 @@
       "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 29, CmdStan 184 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
      },
      "lp": {
-      "bound": 95,
+      "bound": 82,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 13, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_partially_pooled_centered": {
@@ -1067,9 +1206,9 @@
       "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit run gives only directional derivatives for this model"
      },
      "lp": {
-      "bound": 95,
+      "bound": 82,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 13, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_partially_pooled_noncentered": {
@@ -1079,9 +1218,9 @@
       "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit run gives only directional derivatives for this model"
      },
      "lp": {
-      "bound": 95,
+      "bound": 82,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 13, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_pooled": {
@@ -1096,9 +1235,9 @@
       "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 29, CmdStan 184 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
      },
      "lp": {
-      "bound": 196,
+      "bound": 191,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 5, CmdStan 191 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.1, CmdStan 191 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_variable_intercept_centered": {
@@ -1113,9 +1252,9 @@
       "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 29, CmdStan 184 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
      },
      "lp": {
-      "bound": 95,
+      "bound": 82,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 13, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_variable_intercept_noncentered": {
@@ -1130,9 +1269,9 @@
       "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 29, CmdStan 184 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
      },
      "lp": {
-      "bound": 95,
+      "bound": 82,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 13, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_variable_intercept_slope_centered": {
@@ -1142,9 +1281,9 @@
       "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit run gives only directional derivatives for this model"
      },
      "lp": {
-      "bound": 95,
+      "bound": 82,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 13, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_variable_intercept_slope_noncentered": {
@@ -1154,9 +1293,9 @@
       "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit run gives only directional derivatives for this model"
      },
      "lp": {
-      "bound": 95,
+      "bound": 94,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 13, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_variable_slope_centered": {
@@ -1171,9 +1310,9 @@
       "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 29, CmdStan 184 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
      },
      "lp": {
-      "bound": 103,
+      "bound": 93,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 11, CmdStan 92 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 0.9, CmdStan 92 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "radon_variable_slope_noncentered": {
@@ -1188,9 +1327,9 @@
       "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 29, CmdStan 184 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
      },
      "lp": {
-      "bound": 95,
+      "bound": 87,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 13, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 0.5, CmdStan 82 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time; the vectorised normal_lpdf adds its elements' terms pairwise"
      }
     },
     "s2_mi_lognormal": {
@@ -1246,6 +1385,11 @@
       "bound": 118,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 9, CmdStan 127 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+     },
+     "lp": {
+      "bound": 239,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 2: stanli 1.1, CmdStan 240.1 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms pairwise, where Stan Math adds each part of the density over all elements in one running sum"
      }
     }
    },
@@ -1474,6 +1618,33 @@
  "schema": 3,
  "true_values": {
   "main": {
+   "2pl_latent_reg_irt": {
+    "lp": {
+     "bound": 2,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 4829.2781121504995,
+        "value": "-4829.278112150493044259565737437136392720313478711715151"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 4908.477783678802,
+        "value": "-4908.477783678768192687299042893207578133578631358557356"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 4900.141114891278,
+        "value": "-4900.141114890701538370007516143508630309684937593163207"
+       }
+      }
+     }
+    }
+   },
    "GLMM1_model": {
     "lp": {
      "bound": 1,
@@ -1628,6 +1799,31 @@
        }
       }
      }
+    },
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 798.9137243754811,
+        "value": "-798.9137243754827160147160561574574672331911533515656084"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 801.2658862786626,
+        "value": "-801.2658862786704954837391426675517413725962644408276788"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 802.2075693717633,
+        "value": "-802.2075693717632869060039582378017006261276454015035623"
+       }
+      }
+     }
     }
    },
    "Mh_model": {
@@ -1709,6 +1905,60 @@
      }
     }
    },
+   "Mtbh_model": {
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 233.50259077178973,
+        "value": "-233.5025907717899842770935419198049223186034469999228827"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 212.574472133447,
+        "value": "-212.5744721334477779826170545832558035739024681805705939"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 213.70400884103722,
+        "value": "-213.7040088410379886123646291487742943685899266703852646"
+       }
+      }
+     }
+    }
+   },
+   "Mth_model": {
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 621.5166539289015,
+        "value": "-621.5166539289000109408772251706372117905016222633844783"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 565.5986236930529,
+        "value": "-565.5986236930555991983409877479099814727351014867954811"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 568.6301074356518,
+        "value": "-568.6301074356540717868968319267777740440834889832377678"
+       }
+      }
+     }
+    }
+   },
    "aalto_poisson_hurdle": {
     "grad[2]": {
      "bound": 2,
@@ -1761,6 +2011,33 @@
      }
     }
    },
+   "ch11_m11_4": {
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 347.14841099752795,
+        "value": "-347.148410997527255354840061466290134001766520473361866"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 351.7599943867826,
+        "value": "-351.7599943867818458445420151756327014578916780793660428"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 349.3461790022132,
+        "value": "-349.3461790022124359462849892149209903100520677175686481"
+       }
+      }
+     }
+    }
+   },
    "ch11_m11_5": {
     "grad[10]": {
      "bound": 1,
@@ -1808,6 +2085,31 @@
        "grad[9]": {
         "scale": 37.0,
         "value": "37.00000000000000000000000000000000000000000000000000002"
+       }
+      }
+     }
+    },
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 343.7274078465974,
+        "value": "-343.7274078465965169538595620259711582751636051727398917"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 350.1912787802479,
+        "value": "-350.1912787802469517008379659783103376835061157498646034"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 349.3461790022132,
+        "value": "-349.3461790022124359462849892149209903100520677175686481"
        }
       }
      }
@@ -2658,6 +2960,31 @@
        }
       }
      }
+    },
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 31642.219569530735,
+        "value": "-31642.21956953015700352826631457407406142458564225516062"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 28869.246677902138,
+        "value": "-28869.24667790254326041184620657651795946449760501462215"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 29252.541165036517,
+        "value": "-29252.54116503710007527764224226487865651517277433660895"
+       }
+      }
+     }
     }
    },
    "ch12_m12_6": {
@@ -2810,6 +3137,31 @@
        }
       }
      }
+    },
+    "lp": {
+     "bound": 2,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 28839.019104553452,
+        "value": "-28839.01910455261249298074925796212799330908328261660371"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 28953.75093005833,
+        "value": "-28953.75093005813248555418793688538364104022449428391554"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 29278.810952048763,
+        "value": "-29278.81095204934680489656450430136158286527341818596407"
+       }
+      }
+     }
     }
    },
    "ch12_m12_7": {
@@ -2945,6 +3297,247 @@
        }
       }
      }
+    },
+    "lp": {
+     "bound": 2,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 32290.299959705117,
+        "value": "-32290.29995970427060038407985110071623129330263471252598"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 29370.598744793093,
+        "value": "-29370.59874479267874418389005255873018222280069310640272"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 29252.541165036517,
+        "value": "-29252.54116503710007527764224226487865651517277433660895"
+       }
+      }
+     }
+    }
+   },
+   "ch13_m13_4": {
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 350.91583215678116,
+        "value": "-350.9158321567804307122158149637724714139916563623874626"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 354.50834294065595,
+        "value": "-354.5083429406547502458197608518906464192006337013036111"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 351.3461790022132,
+        "value": "-351.3461790022124359462849892149209903100520677175686481"
+       }
+      }
+     }
+    }
+   },
+   "ch13_m13_4b": {
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 350.91583215678116,
+        "value": "-350.9158321567804307122158149637724714139916563623874626"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 354.50834294065595,
+        "value": "-354.5083429406547502458197608518906464192006337013036111"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 351.3461790022132,
+        "value": "-351.3461790022124359462849892149209903100520677175686481"
+       }
+      }
+     }
+    }
+   },
+   "ch13_m13_4nc": {
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 350.1001688613451,
+        "value": "-350.1001688613452973096389253848933351067813691482311385"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 354.18250735035144,
+        "value": "-354.1825073503508890914957079054888275172552901516527457"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 351.3461790022132,
+        "value": "-351.3461790022124359462849892149209903100520677175686481"
+       }
+      }
+     }
+    }
+   },
+   "ch13_m13_5": {
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 349.58603389174664,
+        "value": "-349.5860338917452692600776189689395315992442889914566202"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 353.05865232601843,
+        "value": "-353.0586523260169140338061899293112277200342803088210903"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 350.3461790022132,
+        "value": "-350.3461790022124359462849892149209903100520677175686481"
+       }
+      }
+     }
+    }
+   },
+   "ch13_m13_6": {
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 352.18977571842123,
+        "value": "-352.1897757184205452284754833870018977761667897225132515"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 355.3456323242895,
+        "value": "-355.3456323242882834020827207642696456703848077130539539"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 352.3461790022132,
+        "value": "-352.3461790022124359462849892149209903100520677175686481"
+       }
+      }
+     }
+    }
+   },
+   "ch14_m14_2": {
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 356.92515366829576,
+        "value": "-356.925153668294613135654545403924823088796456081332826"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 358.83007077177996,
+        "value": "-358.8300707717794984003361824064039529836843660558145579"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 357.3461790022132,
+        "value": "-357.3461790022124359462849892149209903100520677175686481"
+       }
+      }
+     }
+    }
+   },
+   "ch14_m14_3": {
+    "lp": {
+     "bound": 3,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 352.9077163940473,
+        "value": "-352.9077163940472332880544378054158274249845086145304046"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 358.38961940212477,
+        "value": "-358.3896194021242370913696614478352148635892803788911829"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 357.3461790022132,
+        "value": "-357.3461790022124359462849892149209903100520677175686481"
+       }
+      }
+     }
+    }
+   },
+   "ch14_m14_7": {
+    "lp": {
+     "bound": 2,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 339.2996151748835,
+        "value": "339.2996151748840565789384335903600103583089909580628305"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 709.3777641167453,
+        "value": "-709.3777641167455165144420239388779226639213408456226487"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 603.0,
+        "value": "-603.0"
+       }
+      }
+     }
     }
    },
    "ch15_m15_3": {
@@ -2972,6 +3565,31 @@
        }
       }
      }
+    },
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 6707.67160073568,
+        "value": "-6707.671600735708901092415132942864648134941409026034525"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 7054.223239668289,
+        "value": "-7054.223239668286797886647488077059867586868747392923605"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 6931.471805599374,
+        "value": "-6931.471805599453094172321214581765680755001343602552541"
+       }
+      }
+     }
     }
    },
    "ch15_m15_4": {
@@ -2996,6 +3614,31 @@
        "grad[1]": {
         "scale": 2744.0,
         "value": "2744.0"
+       }
+      }
+     }
+    },
+    "lp": {
+     "bound": 2,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 5419.65761260326,
+        "value": "-5419.657612603281296048922219100679281269517358177442618"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 5815.670172478768,
+        "value": "-5815.670172478765755109354630605108198178096061968282707"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 5683.80688059149,
+        "value": "-5683.806880591551537221303395957047858219101101754093084"
        }
       }
      }
@@ -3372,8 +4015,33 @@
       }
      }
     },
+    "grad[3]": {
+     "bound": 1,
+     "method": "fd",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "grad[3]": {
+        "scale": 1312.9722219904827,
+        "value": "-641.8641407557003584876707536698759478671156431628245831"
+       }
+      },
+      "1": {
+       "grad[3]": {
+        "scale": 1663.6441124429673,
+        "value": "-1097.502491939968517423336273119701312847769504748937979"
+       }
+      },
+      "2": {
+       "grad[3]": {
+        "scale": 1965.0,
+        "value": "-1298.999999999999999999999999999999999999999999999999998"
+       }
+      }
+     }
+    },
     "lp": {
-     "bound": 3,
+     "bound": 2,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -4545,6 +5213,31 @@
        }
       }
      }
+    },
+    "lp": {
+     "bound": 2,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 8723.95132020111,
+        "value": "-8723.951320201109567292889871810321461176188457734155013"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 8356.678745479272,
+        "value": "-8356.678745479297950152914859865372980247904638955863288"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 8313.807751667602,
+        "value": "-8313.807751666238129663199186485852457736114767899810348"
+       }
+      }
+     }
     }
    },
    "epinow2_estimate_secondary": {
@@ -4848,6 +5541,60 @@
        "lp": {
         "scale": 4669.11129548949,
         "value": "-4669.111295489371102408020150649053341765340278588315903"
+       }
+      }
+     }
+    }
+   },
+   "grsm_latent_reg_irt": {
+    "lp": {
+     "bound": 4,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 3936.167423114815,
+        "value": "-3936.167423114820022482251414686764687826524278645134054"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 3871.0577456123897,
+        "value": "-3871.057745612411721523644219506338661515677872578366731"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 3834.09980486392,
+        "value": "-3834.099804864140391605987940450593762522463399999150647"
+       }
+      }
+     }
+    }
+   },
+   "hier_2pl": {
+    "lp": {
+     "bound": 2,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 13400.746566642682,
+        "value": "-13400.74656664238839214389344989686033825625502375870436"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 13350.34674589621,
+        "value": "-13350.34674589589443030088777330352435733876085339698013"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 13367.437932878727,
+        "value": "-13367.43793287604899628479783512694963600073201802971902"
        }
       }
      }
@@ -5294,6 +6041,33 @@
      }
     }
    },
+   "lsat_model": {
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 3505.1110428020934,
+        "value": "-3505.111042802095597620143221877542948616183949490553266"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 3465.7499099645406,
+        "value": "-3465.749909964548756912147250231261962010951244286963147"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 3465.735952799661,
+        "value": "-3465.735952799726547086160607290882840377500671801276271"
+       }
+      }
+     }
+    }
+   },
    "mlumr_survival_relaxed": {
     "wa rmst_diff_index": {
      "bound": 3,
@@ -5371,7 +6145,7 @@
    },
    "radon_county_intercept": {
     "lp": {
-     "bound": 14,
+     "bound": 1,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5398,7 +6172,7 @@
    },
    "radon_hierarchical_intercept_centered": {
     "lp": {
-     "bound": 14,
+     "bound": 1,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5425,7 +6199,7 @@
    },
    "radon_hierarchical_intercept_noncentered": {
     "lp": {
-     "bound": 14,
+     "bound": 1,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5452,7 +6226,7 @@
    },
    "radon_partially_pooled_centered": {
     "lp": {
-     "bound": 14,
+     "bound": 1,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5479,7 +6253,7 @@
    },
    "radon_partially_pooled_noncentered": {
     "lp": {
-     "bound": 14,
+     "bound": 2,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5556,7 +6330,7 @@
      }
     },
     "lp": {
-     "bound": 14,
+     "bound": 1,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5583,7 +6357,7 @@
    },
    "radon_variable_intercept_centered": {
     "lp": {
-     "bound": 14,
+     "bound": 2,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5610,7 +6384,7 @@
    },
    "radon_variable_intercept_noncentered": {
     "lp": {
-     "bound": 14,
+     "bound": 2,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5637,7 +6411,7 @@
    },
    "radon_variable_intercept_slope_centered": {
     "lp": {
-     "bound": 14,
+     "bound": 1,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5664,7 +6438,7 @@
    },
    "radon_variable_intercept_slope_noncentered": {
     "lp": {
-     "bound": 14,
+     "bound": 1,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5691,7 +6465,7 @@
    },
    "radon_variable_slope_centered": {
     "lp": {
-     "bound": 14,
+     "bound": 1,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5718,7 +6492,7 @@
    },
    "radon_variable_slope_noncentered": {
     "lp": {
-     "bound": 14,
+     "bound": 1,
      "method": "direct",
      "platform": "Darwin arm64",
      "points": {
@@ -5884,6 +6658,31 @@
        "grad[2]": {
         "scale": 4197.586621746423,
         "value": "4197.586621746417759049041507068977807648479938507080078"
+       }
+      }
+     }
+    },
+    "lp": {
+     "bound": 2,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 2074.3779134222336,
+        "value": "-2074.377913422184086236445823562752805536981309777027246"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 2696.149803398566,
+        "value": "-2696.149803398566567174100236459381771211625772967501333"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 2093.3044852909256,
+        "value": "-2093.304485291034834440041006803693235588010405767970867"
        }
       }
      }

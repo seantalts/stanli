@@ -201,18 +201,30 @@ struct DensityArgs {
   double x(int k) const { return need(k, false), vals[(size_t)k][0]; }
 };
 
+// With a true value, the value is held to it within max_ulp instead of to
+// Stan Math's value: a summed density adds its elements' terms pairwise,
+// where Stan Math adds each part over all the elements first.
+struct TrueValue {
+  double value;
+  uint64_t max_ulp;
+};
+
 // One density op through the Executor against `ref`, bitwise: the value and
 // the gradient of every active input, in slot order.
 template <class Ref>
 static void check_density(const std::string& tag, uint16_t opcode,
                           const std::vector<std::vector<double>>& vals,
                           const std::vector<bool>& active,
-                          const std::vector<int>& idata, Ref ref) {
+                          const std::vector<int>& idata, Ref ref,
+                          const TrueValue* truth = nullptr) {
   const auto r = stanli::testutil::run_density(opcode, vals, active, idata);
   DensityArgs args(vals, active);
   stan::math::var lp = ref(args);
   lp.grad();
-  expect_eq(tag + " value", r.value, lp.val());
+  if (truth != nullptr)
+    expect_ulp(tag + " value", r.value, truth->value, truth->max_ulp);
+  else
+    expect_eq(tag + " value", r.value, lp.val());
   size_t g = 0;
   for (size_t k = 0; k < vals.size(); ++k)
     if (active[k])
@@ -1641,19 +1653,32 @@ int main() {
                 {true, false, false}, {}, [](DensityArgs& a) {
                   return stan::math::cauchy_lpdf<false>(a.s(0), a.x(1), a.x(2));
                 });
-  check_density("gamma", OP_GAMMA_LPDF, {pos, {2.5}, {1.3}},
-                {false, true, true}, {}, [](DensityArgs& a) {
-                  return stan::math::gamma_lpdf<false>(a.d(0), a.s(1), a.s(2));
-                });
-  check_density("beta", OP_BETA_LPDF, {unit, {2.0}, {3.0}}, {false, true, true},
-                {}, [](DensityArgs& a) {
-                  return stan::math::beta_lpdf<false>(a.d(0), a.s(1), a.s(2));
-                });
-  check_density("poisson_log", OP_POISSON_LOG_LPMF, {{0.2, 0.4, 0.6, 0.8, 1.0}},
-                {true}, {2, 0, 5, 1, 3}, [](DensityArgs& a) {
-                  return stan::math::poisson_log_lpmf<false>(
-                      std::vector<int>{2, 0, 5, 1, 3}, a.v(0));
-                });
+  // The true values are 60-digit mpmath sums. Measured distances: gamma 1.2
+  // ULP (Stan Math 0.2), beta 12.6 (Stan Math 8.6; the parts of each term,
+  // near 2.5, cancel to about -0.3), poisson_log 0.5 (Stan Math 1.5).
+  const TrueValue gamma_true{-6.009524254425120677630044, 2};
+  check_density(
+      "gamma", OP_GAMMA_LPDF, {pos, {2.5}, {1.3}}, {false, true, true}, {},
+      [](DensityArgs& a) {
+        return stan::math::gamma_lpdf<false>(a.d(0), a.s(1), a.s(2));
+      },
+      &gamma_true);
+  const TrueValue beta_true{-1.391052561855696237877767, 13};
+  check_density(
+      "beta", OP_BETA_LPDF, {unit, {2.0}, {3.0}}, {false, true, true}, {},
+      [](DensityArgs& a) {
+        return stan::math::beta_lpdf<false>(a.d(0), a.s(1), a.s(2));
+      },
+      &beta_true);
+  const TrueValue poisson_log_true{-9.551567405713508420507613, 1};
+  check_density(
+      "poisson_log", OP_POISSON_LOG_LPMF, {{0.2, 0.4, 0.6, 0.8, 1.0}}, {true},
+      {2, 0, 5, 1, 3},
+      [](DensityArgs& a) {
+        return stan::math::poisson_log_lpmf<false>(
+            std::vector<int>{2, 0, 5, 1, 3}, a.v(0));
+      },
+      &poisson_log_true);
   check_density("bernoulli_logit", OP_BERNOULLI_LOGIT_LPMF,
                 {{0.5, -1.2, 0.3, 2.0, -0.7}}, {true}, {1, 0, 0, 1, 1},
                 [](DensityArgs& a) {

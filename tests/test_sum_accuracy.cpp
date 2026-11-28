@@ -5,6 +5,7 @@
 // adds the same doubles in double-double arithmetic, which is exact to far
 // below one ULP of the result.
 #include "density_ops.hpp"
+#include "graph_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/extrema_grouping.hpp>
@@ -421,6 +422,190 @@ void test_summed_densities() {
   }
 }
 
+// A summed density over N elements whose arguments vary, against the true
+// value of the whole sum. The arguments are exact doubles formed from the
+// index, so the reference below sees the same values: for each case it is
+// the sum of the per-element densities, computed with mpmath at 60 digits.
+// A kernel that adds the parts of the density as separate sums, which then
+// cancel, or that adds the terms in one running sum, is up to 22,000 ULP off
+// on these cases. Each bound is the distance measured with the terms added
+// pairwise. Where it is over 2, the parts of each element's own term cancel
+// (n * log(lambda) - lambda - lgamma(n + 1) is about -6 from parts near
+// 6900), and Stan Math's scalar call rounds those parts in the same way.
+double arg_a(int64_t i) { return (double)((i * 37) % 201 - 100); }
+double arg_b(int64_t i) { return (double)((i * 29) % 101 - 50); }
+double arg_c(int64_t i) { return (double)(i % 13); }
+double arg_d(int64_t i) { return (double)(i % 7); }
+
+struct TrueSumCase {
+  const char* name;
+  uint16_t opcode;
+  int64_t n;
+  double want;
+  uint64_t max_ulp;
+};
+
+void test_summed_density_true_values() {
+  const TrueSumCase cases[] = {
+      {"bernoulli_logit", OP_BERNOULLI_LOGIT_LPMF, 2000,
+       -6504.622307677573202386525, 2},
+      {"poisson", OP_POISSON_LPMF, 2000, -12138.5576428057824963355, 52},
+      {"poisson_log", OP_POISSON_LOG_LPMF, 8, -918.9020299469392449477898, 7},
+      {"poisson_log", OP_POISSON_LOG_LPMF, 2000, -255798.662049096999934148, 6},
+      {"binomial", OP_BINOMIAL_LPMF, 2000, -24039.95423138169612303532, 31},
+      {"binomial_logit", OP_BINOMIAL_LOGIT_LPMF, 2000,
+       -24027.18022987672436365123, 37},
+      {"normal", OP_NORMAL_LPDF, 2000, -25434.95698719421373080841, 2},
+      {"normal scalar sigma", OP_NORMAL_LPDF, 2000, -11254.79760653776499509325,
+       2},
+      {"cauchy", OP_CAUCHY_LPDF, 2000, -6880.483840063965535740378, 2},
+      {"lognormal", OP_LOGNORMAL_LPDF, 2000, -5099.158547518417448360643, 2},
+      {"beta", OP_BETA_LPDF, 2000, -73061611.0649074969871897, 6},
+      {"gamma", OP_GAMMA_LPDF, 2000, -843974276743.0969954383133, 75},
+      {"student_t", OP_STUDENT_T_LPDF, 2000, -6741.132884509917714056672, 2},
+      {"ordered_logistic", OP_ORDERED_LOGISTIC_LPMF, 2000,
+       -3034.779849964640484988596, 2},
+  };
+  for (const TrueSumCase& c : cases) {
+    const int64_t n = c.n;
+    const std::string name = c.name;
+    std::vector<std::vector<double>> args;
+    std::vector<int> idata;
+    const auto column = [&](auto f) {
+      std::vector<double> x((size_t)n);
+      for (int64_t i = 0; i < n; ++i) x[(size_t)i] = f(i);
+      args.push_back(std::move(x));
+    };
+    const auto counts = [&](int base, int spread) {
+      std::vector<int> y((size_t)n);
+      for (int64_t i = 0; i < n; ++i)
+        y[(size_t)i] = base + (int)((i * 13) % spread);
+      return y;
+    };
+    const auto sigma = [](int64_t i) { return 0.5 + arg_d(i) / 8; };
+    if (name == "bernoulli_logit") {
+      for (int64_t i = 0; i < n; ++i) idata.push_back((i * 7) % 3 == 0);
+      column([](int64_t i) { return arg_a(i) / 8; });
+    } else if (name == "poisson") {
+      idata = counts(900, 200);
+      column([](int64_t i) { return 1000 + arg_b(i) / 4; });
+    } else if (name == "poisson_log") {
+      idata = counts(900, 200);
+      column([](int64_t i) { return 7 + arg_b(i) / 64; });
+    } else if (name == "binomial" || name == "binomial_logit") {
+      idata = testutil::int_groups_idata({{counts(400, 200)}, {{1000}, true}});
+      if (name == "binomial")
+        column([](int64_t i) { return 0.5 + arg_b(i) / 1024; });
+      else
+        column([](int64_t i) { return arg_b(i) / 256; });
+    } else if (name == "normal" || name == "cauchy") {
+      column([](int64_t i) { return arg_a(i) / 16; });
+      column([](int64_t i) { return arg_b(i) / 32; });
+      column(sigma);
+    } else if (name == "normal scalar sigma") {
+      column([](int64_t i) { return arg_a(i) / 16; });
+      column([](int64_t i) { return arg_b(i) / 32; });
+      args.push_back({1.25});
+    } else if (name == "lognormal") {
+      column([](int64_t i) { return 1 + (double)(i % 50) / 16; });
+      column([](int64_t i) { return arg_b(i) / 64; });
+      column(sigma);
+    } else if (name == "beta") {
+      column([](int64_t i) { return (double)(i % 41 + 20) / 128; });
+      column([](int64_t i) { return 1e5 * (1 + arg_c(i) / 16); });
+      column([](int64_t i) { return 1e5 * (1 + arg_d(i) / 16); });
+    } else if (name == "gamma") {
+      column([](int64_t i) { return 1 + (double)(i % 17) / 32; });
+      column([](int64_t i) { return 1e10 * (1 + arg_c(i) / 16); });
+      column([](int64_t i) { return 1e10 * (1 + arg_d(i) / 16); });
+    } else if (name == "student_t") {
+      column([](int64_t i) { return arg_a(i) / 32; });
+      column([](int64_t i) { return 30 * (1 + arg_c(i) / 16); });
+      column([](int64_t i) { return arg_b(i) / 64; });
+      column(sigma);
+    } else if (name == "ordered_logistic") {
+      std::vector<int> y((size_t)n);
+      for (int64_t i = 0; i < n; ++i) y[(size_t)i] = 1 + (int)(i % 3);
+      idata = testutil::vectorized_idata(y, 2, {1}, 0);
+      column([](int64_t i) { return arg_a(i) / 32; });
+      args.push_back({-0.5, 0.75});
+    }
+    const std::vector<bool> params(args.size(), true);
+    const auto mask = (uint8_t)((1u << args.size()) - 1);
+    const testutil::RunResult r = testutil::run_one_op(
+        c.opcode, args, params, idata, DensityMode{mask, false, false}.byte());
+    expect_ulp(name + " N=" + std::to_string(n) + " summed value", r.value,
+               c.want, c.max_ulp);
+  }
+}
+
+// The integer-outcome densities whose summed value stanli forms itself keep
+// Stan Math's partials bit for bit, at a length that takes the pairwise sum
+// and at one that does not.
+void test_summed_density_partials() {
+  using stan::math::var;
+  for (const int64_t n : {int64_t{5}, int64_t{2000}}) {
+    std::vector<int> count((size_t)n), success((size_t)n), outcome((size_t)n);
+    std::vector<double> rate((size_t)n), log_rate((size_t)n), prob((size_t)n),
+        logit((size_t)n);
+    for (int64_t i = 0; i < n; ++i) {
+      count[(size_t)i] = 900 + (int)((i * 13) % 200);
+      success[(size_t)i] = 400 + (int)((i * 13) % 200);
+      outcome[(size_t)i] = (i * 7) % 3 == 0;
+      rate[(size_t)i] = 1000 + arg_b(i) / 4;
+      log_rate[(size_t)i] = 7 + arg_b(i) / 64;
+      prob[(size_t)i] = 0.5 + arg_b(i) / 1024;
+      logit[(size_t)i] = arg_b(i) / 256;
+    }
+    const std::vector<int> trials{1000};
+    const auto check = [&](const std::string& name, uint16_t opcode,
+                           const std::vector<double>& arg,
+                           const std::vector<int>& idata,
+                           const auto& reference) {
+      for (const bool propto : {false, true}) {
+        const testutil::RunResult r = testutil::run_one_op(
+            opcode, {arg}, {true}, idata, DensityMode{1, false, propto}.byte());
+        stan::math::nested_rev_autodiff nested;
+        Eigen::Matrix<var, -1, 1> a((Eigen::Index)n);
+        for (int64_t i = 0; i < n; ++i) a(i) = arg[(size_t)i];
+        var lp = reference(a, propto);
+        stan::math::grad(lp.vi_);
+        const std::string at =
+            name + (propto ? " propto" : "") + " N=" + std::to_string(n);
+        for (int64_t i = 0; i < n; ++i)
+          expect_eq(at + " partial " + std::to_string(i), r.grad[(size_t)i],
+                    a(i).adj());
+      }
+    };
+    check("bernoulli_logit", OP_BERNOULLI_LOGIT_LPMF, logit, outcome,
+          [&](const auto& a, bool p) {
+            return p ? stan::math::bernoulli_logit_lpmf<true>(outcome, a)
+                     : stan::math::bernoulli_logit_lpmf<false>(outcome, a);
+          });
+    check("poisson", OP_POISSON_LPMF, rate, count, [&](const auto& a, bool p) {
+      return p ? stan::math::poisson_lpmf<true>(count, a)
+               : stan::math::poisson_lpmf<false>(count, a);
+    });
+    check("poisson_log", OP_POISSON_LOG_LPMF, log_rate, count,
+          [&](const auto& a, bool p) {
+            return p ? stan::math::poisson_log_lpmf<true>(count, a)
+                     : stan::math::poisson_log_lpmf<false>(count, a);
+          });
+    const std::vector<int> groups =
+        testutil::int_groups_idata({{success}, {trials, true}});
+    check("binomial", OP_BINOMIAL_LPMF, prob, groups,
+          [&](const auto& a, bool p) {
+            return p ? stan::math::binomial_lpmf<true>(success, 1000, a)
+                     : stan::math::binomial_lpmf<false>(success, 1000, a);
+          });
+    check("binomial_logit", OP_BINOMIAL_LOGIT_LPMF, logit, groups,
+          [&](const auto& a, bool p) {
+            return p ? stan::math::binomial_logit_lpmf<true>(success, 1000, a)
+                     : stan::math::binomial_logit_lpmf<false>(success, 1000, a);
+          });
+  }
+}
+
 }  // namespace
 
 // CompensatedSum adds terms one at a time and returns what compensated_sum
@@ -460,6 +645,8 @@ int main() {
   test_ordered_logistic_cutpoints();
   test_merged_term_sum();
   test_summed_densities();
+  test_summed_density_true_values();
+  test_summed_density_partials();
   test_sum_and_mean_values();
   test_compensated_sum_edges();
   test_compensated_accumulator();
