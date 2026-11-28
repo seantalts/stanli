@@ -13,7 +13,13 @@
 // switch, sets their number here), and keeps each call on one thread when
 // the chains fill them.
 //
+// Without the accelerated kernels these models run the plain kernels, no
+// BLAS thread can start, and parallel_blas changes nothing, so every mode
+// skips; test_multichain checks that chains in threads draw what each
+// chain draws alone.
+//
 // Arguments: gp|product default|free|filled.
+#include "accelerated_kernels.hpp"
 #include "env_helpers.hpp"
 
 #include <stanli/capi.h>
@@ -302,6 +308,14 @@ int main(int argc, char** argv) {
   else if (mode_name != "default") {
     std::printf("usage: test_blas_chains gp|product default|free|filled\n");
     return 2;
+  }
+  const int state = accelerated_kernels_state();
+  if (state < 0) return 1;
+  if (state == 0) {
+    std::printf(
+        "SKIP: no accelerated dense kernels here, so no BLAS thread can "
+        "start and parallel_blas changes nothing\n");
+    return 77;
   }
   if (mode != Mode::Default) {
     if (!debug_switches_available()) {

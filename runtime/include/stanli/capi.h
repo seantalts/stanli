@@ -647,6 +647,12 @@ int64_t stanli_n_stored_draws(const stanli_sample_opts* o);
  * one. */
 int stanli_thread_safe(void);
 
+/* 1 when models built now may run large dense operations through
+ * Accelerate: a macOS build with STANLI_ACCELERATE, on macOS 15 or later,
+ * without the developer switch STANLI_NO_ACCELERATE. 0 otherwise, and then
+ * parallel_blas changes nothing. */
+int stanli_accelerated_kernels(void);
+
 /* Per-chain facts that are not properties of one stored draw. Counts cover
  * every post-warmup transition even when thinning drops rows. */
 typedef struct {

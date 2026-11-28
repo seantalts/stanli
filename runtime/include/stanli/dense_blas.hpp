@@ -107,6 +107,11 @@ int accelerate_dense_ops(Graph& g);
 // The same with the availability of BLASSetThreading given, for tests.
 int accelerate_dense_ops(Graph& g, bool thread_control_available);
 
+// Whether accelerate_dense_ops would give large ops an accelerated opcode
+// now: false in exactly the cases where it does nothing.
+bool accelerated_kernels_active();
+bool accelerated_kernels_active(bool thread_control_available);
+
 #ifdef STANLI_ACCELERATE
 namespace blas {
 

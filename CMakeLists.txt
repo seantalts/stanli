@@ -1601,7 +1601,9 @@ add_test(NAME test_capi COMMAND test_capi
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Parallel chains with dense linear algebra, through the shipped library.
-# getrusage and the thread count are POSIX-only.
+# getrusage and the thread count are POSIX-only. Without the accelerated
+# kernels (stanli_accelerated_kernels), test_blas_determinism and
+# test_blas_determinism_parallel_blas_plain run and the others skip.
 if(NOT WIN32)
   # The same gradient in many processes at once gives the same bits.
   add_executable(test_blas_determinism tests/test_blas_determinism.cpp)
@@ -1614,6 +1616,11 @@ if(NOT WIN32)
            COMMAND test_blas_determinism --parallel-blas
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(test_blas_determinism_parallel_blas PROPERTIES
+                       SKIP_RETURN_CODE 77)
+  add_test(NAME test_blas_determinism_parallel_blas_plain
+           COMMAND test_blas_determinism --parallel-blas-plain
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(test_blas_determinism_parallel_blas_plain PROPERTIES
                        SKIP_RETURN_CODE 77)
   add_executable(test_blas_chains tests/test_blas_chains.cpp)
   target_link_libraries(test_blas_chains PRIVATE stanli_shared Threads::Threads)

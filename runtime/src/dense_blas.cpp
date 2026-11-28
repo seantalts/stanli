@@ -200,15 +200,27 @@ void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
 }  // namespace blas
 #endif
 
+bool accelerated_kernels_active() {
+  return accelerated_kernels_active(blas_thread_control_available());
+}
+
+bool accelerated_kernels_active(bool thread_control_available) {
+#ifdef STANLI_ACCELERATE
+  return debug_env("STANLI_NO_ACCELERATE") == nullptr &&
+         accelerated_kernels_enabled(thread_control_available);
+#else
+  (void)thread_control_available;
+  return false;
+#endif
+}
+
 int accelerate_dense_ops(Graph& g) {
   return accelerate_dense_ops(g, blas_thread_control_available());
 }
 
 int accelerate_dense_ops(Graph& g, bool thread_control_available) {
 #ifdef STANLI_ACCELERATE
-  if (debug_env("STANLI_NO_ACCELERATE") != nullptr ||
-      !accelerated_kernels_enabled(thread_control_available))
-    return 0;
+  if (!accelerated_kernels_active(thread_control_available)) return 0;
   int changed = 0;
   for (Op& op : g.ops) {
     const uint16_t to = blas::accelerated_opcode(op, g.slots.data());

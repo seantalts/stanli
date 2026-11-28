@@ -13,6 +13,11 @@
 // parallel_blas option on, so that Accelerate may use its own threads in
 // dpotrf, dpotri and dgemv, must agree with the option off to rounding level
 // in every one of 400 gradients in one process (kParallelBlasTolerance).
+// Without the accelerated kernels the option changes nothing, so this
+// skips, and --parallel-blas-plain checks instead that the option is
+// accepted and gives the same bits at N = 151.
+#include "accelerated_kernels.hpp"
+
 #include <stanli/capi.h>
 
 #include <algorithm>
@@ -150,6 +155,14 @@ double distance(const Gradient& got, const Gradient& want) {
 }
 
 int parallel_blas_repeats() {
+  const int state = accelerated_kernels_state();
+  if (state < 0) return 1;
+  if (state == 0) {
+    std::printf(
+        "SKIP: no accelerated dense kernels here, so parallel_blas changes "
+        "nothing (test_blas_determinism_parallel_blas_plain checks that)\n");
+    return 77;
+  }
   const int repeats = 400;
   bool ok = true;
   for (int n : {151, 512, 1100}) {
@@ -179,6 +192,39 @@ int parallel_blas_repeats() {
   return ok ? 0 : 1;
 }
 
+// Without the accelerated kernels, a model built with parallel_blas on gives
+// the same bits as one built with it off.
+int parallel_blas_plain() {
+  const int state = accelerated_kernels_state();
+  if (state < 0) return 1;
+  if (state > 0) {
+    std::printf(
+        "SKIP: the accelerated kernels are active, and "
+        "test_blas_determinism_parallel_blas compares parallel_blas on and "
+        "off\n");
+    return 77;
+  }
+  stanli_model* off = model(151, false);
+  stanli_model* on = model(151, true);
+  if (off == nullptr || on == nullptr) return 1;
+  const Gradient want = gradient_values(off);
+  int differ = 0;
+  const int repeats = 3;
+  for (int k = 0; k < repeats; ++k) {
+    const Gradient got = gradient_values(on);
+    differ += !got.ok || got.lp != want.lp || got.g[0] != want.g[0] ||
+              got.g[1] != want.g[1] || got.g[2] != want.g[2];
+  }
+  stanli_model_free(off);
+  stanli_model_free(on);
+  std::printf(
+      "N = 151: %d of %d gradients with parallel_blas on differ from it off\n",
+      differ, repeats);
+  const bool ok = want.ok && differ == 0;
+  std::printf(ok ? "ok\n" : "FAIL parallel_blas changes the gradient\n");
+  return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -189,6 +235,8 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && std::strcmp(argv[1], "--parallel-blas") == 0)
     return parallel_blas_repeats();
+  if (argc > 1 && std::strcmp(argv[1], "--parallel-blas-plain") == 0)
+    return parallel_blas_plain();
   std::vector<std::string> results;
   for (int round = 0; round < 6; ++round) {
     std::vector<std::string> batch(24);
