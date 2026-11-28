@@ -539,6 +539,52 @@ void test_summed_density_true_values() {
   }
 }
 
+// Summed densities near the top of the double range. Stan Math adds each
+// part over the elements before it combines the parts, and such a part can
+// overflow while the log density is finite: gamma_lpdf multiplies the sum of
+// beta * y by the element count before it divides by it, and normal_lpdf
+// sums the squares of the scaled residuals before it halves them. Its value
+// is then -inf. stanli adds each element's term, so its value is the finite
+// true value. The terms are at most a few hundred above zero, so a partial
+// sum of them cannot pass the double range unless the whole sum does: then
+// the true value is beyond the range and the result is -inf, as it is with
+// 17 normal terms below. The true values are 60-digit mpmath values.
+void test_summed_density_overflow() {
+  struct Case {
+    const char* name;
+    uint16_t opcode;
+    std::vector<std::vector<double>> args;
+    double want;
+  };
+  const Case cases[] = {
+      {"gamma, 16 x 2e306",
+       OP_GAMMA_LPDF,
+       {std::vector<double>(16, 2e306), {1.0}, {1.0}},
+       -3.200000000000000055091407e+307},
+      {"normal, 10 x 4.69e153",
+       OP_NORMAL_LPDF,
+       {std::vector<double>(10, 4.69e153), {0.0}, {1.0}},
+       -1.099804999999999913019098e+308},
+      {"normal, 11 x 4.69e153",
+       OP_NORMAL_LPDF,
+       {std::vector<double>(11, 4.69e153), {0.0}, {1.0}},
+       -1.209785499999999904321007e+308},
+      {"normal, 17 x 4.69e153",
+       OP_NORMAL_LPDF,
+       {std::vector<double>(17, 4.69e153), {0.0}, {1.0}},
+       -std::numeric_limits<double>::infinity()},
+  };
+  for (const Case& c : cases) {
+    const std::vector<bool> params(c.args.size(), true);
+    const testutil::RunResult r = testutil::run_one_op(
+        c.opcode, c.args, params, {}, DensityMode{0x7, false, false}.byte());
+    if (std::isinf(c.want))
+      expect_eq(std::string(c.name) + " value", r.value, c.want);
+    else
+      expect_ulp(std::string(c.name) + " value", r.value, c.want, 1);
+  }
+}
+
 // The integer-outcome densities whose summed value stanli forms itself keep
 // Stan Math's partials bit for bit, at a length that takes the pairwise sum
 // and at one that does not.
@@ -647,6 +693,7 @@ int main() {
   test_summed_densities();
   test_summed_density_true_values();
   test_summed_density_partials();
+  test_summed_density_overflow();
   test_sum_and_mean_values();
   test_compensated_sum_edges();
   test_compensated_accumulator();

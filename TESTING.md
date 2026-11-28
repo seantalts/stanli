@@ -30,7 +30,13 @@ This rule applies to every model in every corpus. Some details:
   flags. Most differences come from the order in which each engine adds up a
   sum.
 - If CmdStan rejects a point, stanli must reject it too. If CmdStan returns
-  NaN or an infinity, stanli must return the same.
+  NaN or an infinity, stanli must return the same. One kind of point breaks
+  this on purpose, and no corpus model has one: a vectorised density whose
+  value is finite, but which Stan Math computes from a part summed over all
+  elements that overflows, such as a sum of squares near 1e308. CmdStan then
+  returns -inf, and stanli, which adds each element's term, returns the
+  finite value (`test_sum_accuracy`). The replay would report such a point
+  as a failure.
 - stanli does not have to match CmdStan in every bit.
 - The bound in a ledger entry is the largest distance that we measured over
   the three points. `tools/verify_refs.py` can lower a bound. A person has to

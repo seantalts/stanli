@@ -418,19 +418,22 @@ struct Runner {
   // of a pairwise sum, (2 + log2 n) ULP of the sum of the terms' magnitudes,
   // plus 4 ULP of the sum of the parts' magnitudes for rounding inside each
   // term, where the vector form takes Eigen's packet log and the scalar form
-  // std::log. A value that is not finite must be Stan Math's bit for bit.
-  // Stan Math's value can overflow where the fused one does not: a sum of
-  // beta * y over the elements reaches -inf while the sum of the terms is
-  // finite. The fused value is then held to the terms alone.
-  bool summed_value_within_bound(const Args& args, unsigned variant,
-                                 const Outcome& stan, const Outcome& fused) {
+  // std::log. When the sum of the per-element values is finite, the fused
+  // value must be finite and within that bound, whatever Stan Math gives:
+  // Stan Math's value can overflow where the sum of the terms does not (it
+  // multiplies the sum of beta * y over the elements by their count before
+  // dividing by it). Otherwise the value must be Stan Math's bit for bit.
+  // Returns Bitwise for that case, and for a single element.
+  enum class Summed { Bitwise, Within, Outside };
+  Summed summed_value_check(const Args& args, unsigned variant,
+                            const Outcome& stan, const Outcome& fused) {
     size_t n = 0;
     for (int k = 0; k < arity(); ++k) n = std::max(n, args[k].size());
-    if (n < 2) return false;
+    if (n < 2) return Summed::Bitwise;
     const std::vector<double>* a[4] = {&args[0], &args[1], &args[2], &args[3]};
     const Outcome each = run(spec.forward, a, arity(), variant | 0x40u,
                              static_cast<int64_t>(n), true);
-    if (each.threw) return false;
+    if (each.threw) return Summed::Bitwise;
     ExactSum exact;
     double plain = 0, terms = 0, parts = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -443,24 +446,34 @@ struct Runner {
       parts += spec.parts(one);
     }
     const double want = exact.value(), got = fused.out[0];
-    if (!std::isfinite(plain) || !std::isfinite(got)) return false;
-    if (got == want) return true;
+    if (!std::isfinite(plain)) return Summed::Bitwise;
+    if (got == want) return Summed::Within;
+    if (!std::isfinite(got)) return Summed::Outside;
     const auto spacing = [](double x) { return std::nextafter(x, kInf) - x; };
     const double slack =
         std::isfinite(stan.out[0]) ? std::abs(stan.out[0] - want) : 0.0;
     const double bound =
         slack + (2 + std::ceil(std::log2((double)n))) * spacing(terms) +
         4 * spacing(parts);
-    return std::abs(got - want) <= bound;
+    return std::abs(got - want) <= bound ? Summed::Within : Summed::Outside;
   }
 
   void one_case(const Args& args, unsigned variant, int64_t n_out) {
     const std::vector<double>* a[4] = {&args[0], &args[1], &args[2], &args[3]};
     Outcome s = run(spec.forward, a, arity(), variant, n_out, false);
     const Outcome f = run(spec.forward, a, arity(), variant, n_out, true);
-    if ((variant & 0x40u) == 0 && !s.threw && !f.threw &&
-        summed_value_within_bound(args, variant, s, f))
-      s.out[0] = f.out[0];
+    if ((variant & 0x40u) == 0 && !s.threw && !f.threw) {
+      const Summed summed = summed_value_check(args, variant, s, f);
+      if (summed == Summed::Outside) {
+        ++failures;
+        if (failures < 20)
+          std::printf(
+              "FAIL %s variant=0x%x: summed value %.17g outside the "
+              "bound of the sum of its terms\n",
+              spec.name, variant, f.out[0]);
+      }
+      if (summed != Summed::Bitwise) s.out[0] = f.out[0];
+    }
     compare(spec.name, tally, variant & ((1u << arity()) - 1), s, f,
             spec.max_ulp, [&] {
               std::printf("variant=0x%x sizes", variant);
@@ -742,9 +755,9 @@ bool value_within_sum_bound(const std::vector<int>& y,
   }
   const double want = exact.value();
   const double spacing = std::nextafter(terms, kInf) - terms;
-  return std::abs(fused.out[0] - want) <=
-         std::abs(stan.out[0] - want) +
-             (2 + std::ceil(std::log2((double)n))) * spacing;
+  const double bound = std::abs(stan.out[0] - want) +
+                       (2 + std::ceil(std::log2((double)n))) * spacing;
+  return std::abs(fused.out[0] - want) <= bound;
 }
 
 // A shared cutpoint vector with scalar and vector locations, cutpoint counts
