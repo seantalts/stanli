@@ -765,17 +765,17 @@
      "wa Wgo.6.112": {
       "bound": 45056,
       "closer": "cmdstan",
-      "reason": "measured on Darwin arm64; Wgo is the go weight that the learning rule updates by sums whose terms cancel; stanli's rhoRew.6 is closer to the 80-digit value (0.2 against 0.8 ULP), and the cancellation amplifies the difference, so CmdStan is closer here by chance; at point 0 Wgo.6.112 is 76598.3 (stanli) and 31542.3 (CmdStan) ULP of its own size from the 80-digit value"
+      "reason": "measured on Darwin arm64; Wgo is qv_g + b + pi * sv, a sum whose terms cancel, and the learning rule that updates qv_g and sv reads rhoRew.6; stanli's rhoRew.6 is closer to the 80-digit value (0.2 against 0.8 ULP), and the cancellation amplifies the difference, so CmdStan is closer here by chance; at point 0 Wgo.6.112 is 76598.3 (stanli) and 31542.3 (CmdStan) ULP of its own size from the 80-digit value"
      },
      "wa Wgo.6.156": {
       "bound": 16,
       "closer": "cmdstan",
-      "reason": "measured on Darwin arm64; Wgo is the go weight that the learning rule updates by sums whose terms cancel; stanli's rhoRew.6 is closer to the 80-digit value (0.2 against 0.8 ULP), and the cancellation amplifies the difference, so CmdStan is closer here by chance; at point 0 Wgo.6.156 is 29.2 (stanli) and 13.2 (CmdStan) ULP of its own size from the 80-digit value"
+      "reason": "measured on Darwin arm64; Wgo is qv_g + b + pi * sv, a sum whose terms cancel, and the learning rule that updates qv_g and sv reads rhoRew.6; stanli's rhoRew.6 is closer to the 80-digit value (0.2 against 0.8 ULP), and the cancellation amplifies the difference, so CmdStan is closer here by chance; at point 0 Wgo.6.156 is 29.2 (stanli) and 13.2 (CmdStan) ULP of its own size from the 80-digit value"
      },
      "wa Wgo.6.201": {
       "bound": 24,
       "closer": "cmdstan",
-      "reason": "measured on Darwin arm64; Wgo is the go weight that the learning rule updates by sums whose terms cancel; stanli's rhoRew.6 is closer to the 80-digit value (0.2 against 0.8 ULP), and the cancellation amplifies the difference, so CmdStan is closer here by chance; at point 0 Wgo.6.201 is 34.6 (stanli) and 10.6 (CmdStan) ULP of its own size from the 80-digit value"
+      "reason": "measured on Darwin arm64; Wgo is qv_g + b + pi * sv, a sum whose terms cancel, and the learning rule that updates qv_g and sv reads rhoRew.6; stanli's rhoRew.6 is closer to the 80-digit value (0.2 against 0.8 ULP), and the cancellation amplifies the difference, so CmdStan is closer here by chance; at point 0 Wgo.6.201 is 34.6 (stanli) and 10.6 (CmdStan) ULP of its own size from the 80-digit value"
      }
     },
     "hier_2pl": {
