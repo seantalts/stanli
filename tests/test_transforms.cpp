@@ -5,6 +5,7 @@
 
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/program.hpp>
 
 #include <stan/math.hpp>
 #include <cfloat>
@@ -1091,6 +1092,147 @@ static void test_long_jacobian_sums() {
                         c.bound);
 }
 
+// A callable bound transform (lower_bound_jacobian, ...) runs on the graph
+// kernel, or through run_program_transform in an island or the interpreter,
+// and both must give the same bits: the values, the log Jacobian and, on
+// vars, the adjoints of x and of each bound. The cases cover a scalar and a
+// container longer than kPairwiseBlock, shared and per-element bounds,
+// bounds -c and c, values near zero and both tails.
+struct PathCase {
+  const char* name;
+  stanli::CallableTransformKind kind;
+  std::vector<double> x, b1, b2;
+};
+
+static void check_paths(const PathCase& c) {
+  using namespace stanli;
+  using stan::math::var;
+  const int64_t n = static_cast<int64_t>(c.x.size());
+  const bool two = c.kind == CallableTransformKind::LowerUpper ||
+                   c.kind == CallableTransformKind::OffsetMultiplier;
+  const uint16_t opcode =
+      c.kind == CallableTransformKind::Lower        ? OP_CONSTRAIN_LOWER
+      : c.kind == CallableTransformKind::Upper      ? OP_CONSTRAIN_UPPER
+      : c.kind == CallableTransformKind::LowerUpper ? OP_CONSTRAIN_LU
+                                                    : OP_CONSTRAIN_OFFSET_MULT;
+  std::vector<double> dout(n);
+  for (int64_t i = 0; i < n; ++i) dout[i] = 0.75 + 0.125 * double(i % 5);
+  const double jac_adj = 1.0;
+  // The graph kernel.
+  std::vector<double> x = c.x, b1 = c.b1, b2 = c.b2, out(n), scratch(n + 1);
+  std::vector<double> x_adj(n, 0.0), b1_adj(b1.size(), 0.0),
+      b2_adj(b2.size(), 0.0);
+  double jac = 0.0;
+  KernelCtx ctx;
+  ctx.n_in = two ? 3 : 2;
+  ctx.in[0] = {x.data(), n};
+  ctx.in[1] = {b1.data(), static_cast<int64_t>(b1.size())};
+  ctx.in[2] = {b2.data(), static_cast<int64_t>(b2.size())};
+  ctx.out = {out.data(), n};
+  ctx.out2 = {&jac, 1};
+  ctx.scratch = scratch.data();
+  const Kernel& k = *find_kernel(opcode);
+  k.forward(ctx);
+  ctx.in_adj[0] = {x_adj.data(), n};
+  ctx.in_adj[1] = {b1_adj.data(), static_cast<int64_t>(b1.size())};
+  ctx.in_adj[2] = {b2_adj.data(), static_cast<int64_t>(b2.size())};
+  ctx.out_adj_vec = {dout.data(), n};
+  ctx.out2_adj = jac_adj;
+  k.backward(ctx);
+  // The register program: x, the bounds, the result and the Jacobian in one
+  // register file.
+  Program::Transform tr;
+  tr.kind = c.kind;
+  tr.direction = TransformDirection::Jacobian;
+  tr.n_in = two ? 3 : 2;
+  const int32_t nb1 = static_cast<int32_t>(b1.size());
+  const int32_t nb2 = static_cast<int32_t>(b2.size());
+  tr.in[0] = 0;
+  tr.in_len[0] = static_cast<int32_t>(n);
+  tr.in[1] = static_cast<int32_t>(n);
+  tr.in_len[1] = nb1;
+  tr.in[2] = static_cast<int32_t>(n) + nb1;
+  tr.in_len[2] = nb2;
+  tr.out = static_cast<int32_t>(n) + nb1 + nb2;
+  tr.out_len = static_cast<int32_t>(n);
+  tr.jac = tr.out + tr.out_len;
+  const auto fill = [&](auto* reg) {
+    for (int64_t i = 0; i < n; ++i) reg[i] = c.x[i];
+    for (int32_t i = 0; i < nb1; ++i) reg[tr.in[1] + i] = c.b1[i];
+    for (int32_t i = 0; i < nb2; ++i) reg[tr.in[2] + i] = c.b2[i];
+  };
+  std::vector<double> dreg(tr.jac + 1, 0.0);
+  fill(dreg.data());
+  run_program_transform(tr, dreg.data());
+  const std::string tag = std::string("paths ") + c.name;
+  for (int64_t i = 0; i < n; ++i)
+    expect_eq(tag + " double value " + std::to_string(i), dreg[tr.out + i],
+              out[i]);
+  expect_eq(tag + " double jacobian", dreg[tr.jac], jac);
+  {
+    stan::math::nested_rev_autodiff nested;
+    std::vector<var> vreg(tr.jac + 1, var(0.0));
+    fill(vreg.data());
+    run_program_transform(tr, vreg.data());
+    var objective = jac_adj * vreg[tr.jac];
+    for (int64_t i = 0; i < n; ++i)
+      objective = objective + dout[i] * vreg[tr.out + i];
+    objective.grad();
+    for (int64_t i = 0; i < n; ++i) {
+      expect_eq(tag + " var value " + std::to_string(i), vreg[tr.out + i].val(),
+                out[i]);
+      expect_eq(tag + " var x adjoint " + std::to_string(i), vreg[i].adj(),
+                x_adj[i]);
+    }
+    expect_eq(tag + " var jacobian", vreg[tr.jac].val(), jac);
+    for (int32_t i = 0; i < nb1; ++i)
+      expect_eq(tag + " var bound adjoint " + std::to_string(i),
+                vreg[tr.in[1] + i].adj(), b1_adj[i]);
+    for (int32_t i = 0; i < nb2; ++i)
+      expect_eq(tag + " var second bound adjoint " + std::to_string(i),
+                vreg[tr.in[2] + i].adj(), b2_adj[i]);
+  }
+}
+
+static void test_program_transform_paths() {
+  using K = stanli::CallableTransformKind;
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::vector<double> xs = {0.0,  1e-9, -1e-9, 0.1,  -0.35,  0.73,
+                                  -2.5, 3.7,  -20.0, 40.0, -700.0, 700.0};
+  std::vector<double> lo(xs.size()), hi(xs.size()), sg(xs.size());
+  for (size_t i = 0; i < xs.size(); ++i) {
+    lo[i] = -1.0 - 0.25 * double(i % 3);
+    hi[i] = i % 4 == 0 ? -lo[i] : 2.0 + 0.5 * double(i % 2);
+    sg[i] = 0.5 + 0.25 * double(i % 4);
+  }
+  std::vector<double> lo_inf = lo, hi_inf = hi;
+  lo_inf[2] = -inf;
+  hi_inf[5] = inf;
+  lo_inf[7] = -inf;
+  hi_inf[7] = inf;
+  const std::vector<PathCase> cases = {
+      {"lu scalar symmetric near 0", K::LowerUpper, {1e-9}, {-1.0}, {1.0}},
+      {"lu scalar symmetric", K::LowerUpper, {0.1}, {-1.0}, {1.0}},
+      {"lu scalar general", K::LowerUpper, {0.35}, {-0.5}, {2.0}},
+      {"lu scalar upper tail", K::LowerUpper, {40.0}, {-0.5}, {2.0}},
+      {"lu scalar lower tail", K::LowerUpper, {-745.0}, {0.0}, {1.0}},
+      {"lu container symmetric", K::LowerUpper, xs, {-1.0}, {1.0}},
+      {"lu container general", K::LowerUpper, xs, {-0.5}, {2.0}},
+      {"lu container per-element", K::LowerUpper, xs, lo, hi},
+      {"lu container infinite", K::LowerUpper, xs, lo_inf, hi_inf},
+      {"lu container shared lower", K::LowerUpper, xs, {-0.5}, hi},
+      {"lower scalar", K::Lower, {0.3}, {-2.0}, {}},
+      {"lower container", K::Lower, xs, {0.5}, {}},
+      {"lower container per-element", K::Lower, xs, lo_inf, {}},
+      {"upper container", K::Upper, xs, {0.5}, {}},
+      {"upper container per-element", K::Upper, xs, hi_inf, {}},
+      {"offset multiplier scalar", K::OffsetMultiplier, {0.3}, {0.5}, {1.5}},
+      {"offset multiplier shared", K::OffsetMultiplier, xs, {0.5}, {1.5}},
+      {"offset multiplier per-element", K::OffsetMultiplier, xs, lo, sg},
+  };
+  for (const PathCase& c : cases) check_paths(c);
+}
+
 int main() {
   const double xs[3] = {0.3, -1.2, 2.0};
   const double x1[1] = {0.7};
@@ -1215,6 +1357,7 @@ int main() {
   run_zero_size_cumsum();
   test_lu_true_values();
   test_long_jacobian_sums();
+  test_program_transform_paths();
   print_ulp_measure("test_transforms", "lu cases lp", lu_case_worst_lp,
                     kLuCaseLpUlp);
   print_ulp_measure("test_transforms", "lu cases gradient", lu_case_worst_grad,

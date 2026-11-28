@@ -6954,6 +6954,37 @@ int main() {
   }
 
   // Stan's bound transforms called as functions. See
+  // tests/fixtures/bound_paths.stan: each callable bound transform on the
+  // graph and, behind a branch on a parameter, in an island, with the
+  // write_array compiled and interpreted. All must give the same bits.
+  {
+    const std::string mir = slurp("tests/fixtures/bound_paths.mir");
+    const std::vector<double> v = {0.0,  1e-9, -1e-9, 0.1,  -0.35,  0.73,
+                                   -2.5, 3.7,  -20.0, 40.0, -700.0, 700.0};
+    for (double s : {1e-9, 0.1, 40.0, -745.0}) {
+      std::vector<double> params = {1.0};
+      params.insert(params.end(), v.begin(), v.end());
+      params.push_back(s);
+      const std::string at = " s=" + std::to_string(s);
+      const std::vector<double> row =
+          write_array_row(mir, DataMap(), params, false);
+      // probe, v, s; then the graph copies (5 vectors of 12, 2 scalars) and
+      // the branch copies in the same order.
+      constexpr size_t kFirst = 14, kCopy = 5 * 12 + 2;
+      check(row.size() == kFirst + 2 * kCopy, "bound_paths row size" + at);
+      for (size_t k = 0; k < kCopy && kFirst + kCopy + k < row.size(); ++k)
+        expect_eq("bound_paths branch " + std::to_string(k) + at,
+                  row[kFirst + kCopy + k], row[kFirst + k]);
+      if (!debug_switches_available()) continue;
+      const std::vector<double> interp =
+          write_array_row(mir, DataMap(), params, true);
+      check(interp.size() == row.size(), "bound_paths interp size" + at);
+      for (size_t k = 0; k < row.size() && k < interp.size(); ++k)
+        expect_eq("bound_paths interp " + std::to_string(k) + at, interp[k],
+                  row[k]);
+    }
+  }
+
   // tests/fixtures/boundfn.stan: all twelve names, over the container
   // shapes and both bound widths, inside the `_jacobian` user function the
   // conformance sweep generates. The lowering refused every one of them,

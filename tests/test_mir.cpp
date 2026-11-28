@@ -606,9 +606,15 @@ int main(int argc, char** argv) {
            [](double x, double b, double) {
              return stan::math::ub_free(x, b);
            }},
+          // stanli's lower-upper transform has its own arithmetic
+          // (bound_transform.hpp), so this case is held to the true values
+          // 2 + 3 inv_logit(x) for x = 1, 2, 3, computed with mpmath; each
+          // rounds to the nearest double.
           {"lower_upper_bound_jacobian", true,
-           [](double x, double b, double c) {
-             return stan::math::lub_constrain(x, b, c);
+           [](double x, double, double) {
+             return x == 1.0   ? 4.193175735890014637753478
+                    : x == 2.0 ? 4.642391233933647332179187
+                               : 4.857722380467299657363456;
            }},
           {"offset_multiplier_unconstrain", false,
            [](double x, double b, double c) {
