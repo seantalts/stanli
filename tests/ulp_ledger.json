@@ -3277,6 +3277,115 @@
       "reason": "measured on Darwin arm64 against the same reference and not yet on this platform, where the earlier per-value limit of 16 ULP held; the adjoint ODE sensitivity in the combined rate gradient differs from CmdStan's by 14 to 16 ULP; both callback engines agree, and stanli is within 2 ULP of the value computed from the outputs (INDEPENDENT_VALUES)"
      }
     }
+   },
+   "main": {
+    "s2_ar_cov": {
+     "wa Lcortime.3.1": {
+      "bound": 13,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 1.6, CmdStan 14.6 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.4.1": {
+      "bound": 15,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 1.8, CmdStan 16.8 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.4.2": {
+      "bound": 13,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 1.8, CmdStan 14.8 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.5.1": {
+      "bound": 32,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 5.3, CmdStan 37.3 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.5.2": {
+      "bound": 15,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 2.3, CmdStan 17.3 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.5.3": {
+      "bound": 13,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 1.8, CmdStan 14.8 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.6.1": {
+      "bound": 31,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 5.1, CmdStan 36.1 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.6.2": {
+      "bound": 32,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 5.4, CmdStan 37.4 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.6.3": {
+      "bound": 15,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 2.3, CmdStan 17.3 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.6.4": {
+      "bound": 13,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 1.8, CmdStan 14.8 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.7.1": {
+      "bound": 31,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 4.6, CmdStan 35.6 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.7.2": {
+      "bound": 32,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 5.2, CmdStan 37.2 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.7.3": {
+      "bound": 32,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 5.4, CmdStan 37.4 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.7.4": {
+      "bound": 15,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 2.3, CmdStan 17.3 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.7.5": {
+      "bound": 13,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 1.8, CmdStan 14.8 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.8.1": {
+      "bound": 58,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 8.3, CmdStan 66.3 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.8.2": {
+      "bound": 31,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 4.7, CmdStan 35.7 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.8.3": {
+      "bound": 32,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 5.2, CmdStan 37.2 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.8.4": {
+      "bound": 32,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 5.4, CmdStan 37.4 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.8.5": {
+      "bound": 15,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 2.3, CmdStan 17.3 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     },
+     "wa Lcortime.8.6": {
+      "bound": 13,
+      "closer": "stanli",
+      "reason": "measured on Linux x86_64 in CI against the gcc recording (2026-11-28); 80-digit reference at point 0: stanli 1.8, CmdStan 14.8 scaled ULP from the true value; the entry of the autocorrelation Cholesky factor amplifies the rounding of ar, which the lower-upper bound transform now forms closer to its true value"
+     }
+    }
    }
   },
   "Windows AMD64": {
