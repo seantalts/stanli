@@ -126,10 +126,9 @@ def score_model(model, hp_dir, check, refs, tmp):
         elif "wa" not in h:
             why.setdefault("wa", h.get("wa_error") or "no 80-digit write_array")
         elif gw:
-            scales = metrics.wa_scales(list(cw), list(cw.values()))
             for column, a in cw.items():
                 t = wa_truth(h, column)
-                sc = scales.get(column.split(".")[0].split(":")[0], 0.0)
+                sc = abs(a)
                 if t is None or column not in gw or not sc or not math.isfinite(a):
                     continue
                 tally["wa"].add("wa " + column, point,

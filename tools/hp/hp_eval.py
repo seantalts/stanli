@@ -20,8 +20,8 @@ names them), stored under "grad_coord".
 generated quantities) and stores it under "wa", leaving out every variable
 that depends on an `_rng` call ("wa_refused"). For each named column, or
 each column of a named variable, it prints each arm's distance from the
-80-digit value in ULPs of the variable's largest CmdStan value, the scale
-of the replay gate. With no names it only stores the row, which
+80-digit value in ULPs of the magnitude of CmdStan's value, the scale of
+the replay gate. With no names it only stores the row, which
 ledger_accuracy.py reads.
 
 Errors: log density |a-b| / max(|a|,|b|,1); full gradient max|g-r| / max(1,
@@ -86,7 +86,6 @@ def wa_scores(entry, rp, arms, wanted):
     """{column: {arm: ULPs of the scale from the 80-digit value}} for the
     wanted columns that the reference row holds."""
     ref = wa_dict(rp["wa"]["names"], rp["wa"]["values"])
-    scale = metrics.wa_scales(list(ref), list(ref.values()))
     out = {}
     for name, t in zip(entry["wa"]["names"], entry["wa"]["values"]):
         var = re.split(r"[.:]", name, maxsplit=1)[0]
@@ -95,10 +94,11 @@ def wa_scores(entry, rp, arms, wanted):
         t = metrics.exact(t)
         if t is None:
             continue
-        row = {"truth": float(t), "cmdstan": metrics.ulps_from_truth(ref[name], t, scale[var])}
+        scale = abs(ref[name])
+        row = {"truth": float(t), "cmdstan": metrics.ulps_from_truth(ref[name], t, scale)}
         for label, got in arms.items():
             if got and name in got:
-                row[label] = metrics.ulps_from_truth(got[name], t, scale[var])
+                row[label] = metrics.ulps_from_truth(got[name], t, scale)
         out[name] = row
     return out
 

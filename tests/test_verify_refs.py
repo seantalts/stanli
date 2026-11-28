@@ -569,15 +569,31 @@ class ScaledUlpTest(unittest.TestCase):
         ulps = verify_refs.density_ulps([lp, 1e6], [lp * (1 + 1e-12), 1e6])
         self.assertGreater(ulps["lp"], 1000)
 
-    def test_write_array_columns_are_scored_within_their_variable(self):
-        names = ["mu", "theta.1", "theta.2", "z.1"]
-        ref = [100.0, 1.0, 0.0, 0.0]
-        got = [100.0, 1.0, 2 * math.ulp(1.0), 2 * math.ulp(1.0)]
+    def test_a_write_array_value_is_scored_on_its_own_magnitude(self):
+        # theta.2 is 11 of its own ULP from CmdStan, and much less than one
+        # ULP of the largest value of its variable.
+        names = ["mu", "theta.1", "theta.2"]
+        ref = [100.0, 1e6, 1.0]
+        got = [100.0, 1e6, 1.0 + 11 * math.ulp(1.0)]
         ulps = verify_refs.write_array_ulps(names, ref, got)
-        self.assertEqual(ulps["wa theta.2"], 2)
-        # z has no other entry, so its zero gets no floor.
-        self.assertGreater(ulps["wa z.1"], 1e18)
-        self.assertNotIn("wa mu", ulps)
+        self.assertEqual(ulps, {"wa theta.2": 11})
+        self.assertGreater(ulps["wa theta.2"], verify_refs.DEFAULT_ULP_BOUND)
+
+    def test_a_write_array_value_against_an_exact_zero_counts_doubles(self):
+        tiny = 5e-324
+        ulps = verify_refs.write_array_ulps(
+            ["a", "b", "c", "d"], [0.0, 0.0, 0.0, 0.0],
+            [1e-300, 3 * tiny, -0.0, -tiny])
+        self.assertGreater(ulps["wa a"], 1e17)
+        self.assertEqual(ulps["wa b"], 3)
+        self.assertNotIn("wa c", ulps)
+        self.assertEqual(ulps["wa d"], 1)
+
+    def test_nonfinite_write_array_values(self):
+        nan, inf = float("nan"), float("inf")
+        ulps = verify_refs.write_array_ulps(
+            ["a", "b", "c", "d"], [nan, inf, inf, 1.0], [nan, inf, 1.0, nan])
+        self.assertEqual(ulps, {"wa c": math.inf, "wa d": math.inf})
 
 
 class UlpLedgerTest(unittest.TestCase):
@@ -1454,20 +1470,22 @@ class CorpusOptionsTest(unittest.TestCase):
         self.assertIn("grad[1] (stanli 1.0000000000000195, CmdStan 1.0)",
                       result[5])
 
-    def test_write_array_values_use_the_largest_value_of_their_variable(self):
-        # m.1 is 16 ULP from 0.25 and 4 ULP of m's largest entry, 1; s is a
-        # scalar with no larger entry to be measured against.
+    def test_write_array_values_are_scored_on_their_own_magnitude(self):
+        # m.1 is 16 ULP from 0.25 and 4 ULP of m's largest entry, 1. It
+        # fails on its own magnitude.
         near = 0.25 + 16 * math.ulp(0.25)
         pt = {**VALUES, "wa": {"names": "m.1,m.2,s",
                                "values": ["0.25", "1", "0.25"]}}
 
-        def run(s=0.25):
+        def run(m1=0.25):
             body = ('if [ -n "$wa" ]; then echo "WANAMES m.1,m.2,s"; '
-                    f'echo "WAVALS {near!r} 1 {s!r}"; fi\necho "OK -3.5 1 -2"')
-            return self.run_check(body, pt, wa=False, ulp_entries={})[1]
+                    f'echo "WAVALS {m1!r} 1 0.25"; fi\necho "OK -3.5 1 -2"')
+            return self.run_check(body, pt, wa=False, ulp_entries={})
 
-        self.assertEqual(run(), "OK")
-        self.assertEqual(run(s=near), "ULP_GATE")
+        self.assertEqual(run()[1], "OK")
+        status = run(m1=near)
+        self.assertEqual(status[1], "ULP_GATE")
+        self.assertIn("wa m.1", status[5])
 
     def test_an_independent_value_holds_a_value_as_well_as_its_entry(self):
         near = 1.0 + 12 * math.ulp(1.0)

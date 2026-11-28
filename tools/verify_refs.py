@@ -504,12 +504,13 @@ LEDGER_VALUE_ENTRIES_MAX = 8
 def scaled_ulp(a, b, scale):
     """ULPs between a and b, or |a-b| in ULPs of scale if that is fewer.
 
-    scale is the largest CmdStan magnitude among the values computed
-    together with a (the whole gradient, or one write_array variable).
-    A gradient entry that cancels to nearly zero is then judged against
+    For a gradient entry, scale is the largest CmdStan magnitude in the
+    gradient. An entry that cancels to nearly zero is then judged against
     the size of the terms it came from, and not only against its own
-    magnitude, where one rounding of a term can be 1e18 ULP. Both NaN or
-    the same infinity is 0; a nonfinite value on one side only is inf.
+    magnitude, where one rounding of a term can be 1e18 ULP. For lp and
+    write_array values, scale is |a|. A scale of 0 counts the doubles
+    between a and b. Both NaN or the same infinity is 0; a nonfinite value
+    on one side only is inf.
     """
     if (a != a and b != b) or a == b:
         return 0
@@ -562,16 +563,12 @@ def density_ulps(rv, gv):
 
 
 def write_array_ulps(names, wref, wgot):
-    """{"wa COLUMN": scaled ULP} for one write_array row, each column scored
-    against the largest finite CmdStan value of its own variable."""
-    variable = [re.split(r"[.:]", name, maxsplit=1)[0] for name in names]
-    scale = collections.defaultdict(float)
-    for var, a in zip(variable, wref):
-        if math.isfinite(a):
-            scale[var] = max(scale[var], abs(a))
+    """{"wa COLUMN": scaled ULP} for one write_array row. Each value is
+    scored on the magnitude of its CmdStan value, as lp is. Against a
+    CmdStan value of exactly 0 that counts the doubles between the two."""
     out = {}
-    for name, var, a, b in zip(names, variable, wref, wgot):
-        ulps = scaled_ulp(a, b, scale[var])
+    for name, a, b in zip(names, wref, wgot):
+        ulps = scaled_ulp(a, b, abs(a))
         if ulps:
             out[f"wa {name}"] = ulps
     return out

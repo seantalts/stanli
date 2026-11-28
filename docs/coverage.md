@@ -76,12 +76,12 @@ hundredth of the largest entry. On Linux and Windows those entries are up to
 largest entry. CmdStan built on arm64 with Eigen's kernel changed to round
 each product gives the same values as stanli on Linux. The ULP gate counts a
 gradient entry in ULP of the largest entry
-([TESTING.md](../TESTING.md#the-ulp-gate)), so these entries pass. In the
-same way, `lkj_corr_rng` in `gq_library_rng` depends on the platform's `tan`
-through Boost's gamma sampler. The macOS `tan` is 0.97 ULP from the true
-value at one draw, and Linux and Windows round it correctly, which moves a
-correlation near 0.25 by 16 ULP of its own size and 3 ULP of 1, the largest
-value of the variable. The second difference is between stanli and Stan Math. In the graph kernel
+([TESTING.md](../TESTING.md#the-ulp-gate)), so these entries pass.
+`lkj_corr_rng` in `gq_library_rng` depends on the platform's `tan` through
+Boost's gamma sampler. The macOS `tan` is 0.97 ULP from the true value at one
+draw, and Linux and Windows round it correctly, which moves a correlation near
+0.25 by 16 ULP of its own size. The gate counts an output in ULP of its own
+size, so these values need ledger entries on Linux and Windows. The second difference is between stanli and Stan Math. In the graph kernel
 for `logit`, stanli divides the incoming adjoint by `x * (1 - x)` where Stan
 Math multiplies it by `1 / (x - x * x)`. Near `x = 1` the second form loses
 digits to cancellation. Against exact arithmetic stanli is within one ULP at
