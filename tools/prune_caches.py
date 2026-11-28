@@ -10,8 +10,9 @@ closed or merged pull request, and every entry of a branch that no longer
 exists. A workflow_dispatch run on a branch saves entries under that branch,
 and GitHub deletes the branch when its pull request merges.
 
-A family is the key without its trailing hex hash (and without the seed's
-`-partial-<run id>` suffix). Keys without such a hash are never deleted. An
+A family is the key without its trailing hex hash, which follows a `-` or a
+`:`, and without the seed's `-partial-<run id>` suffix. Keys without such a
+hash are never deleted. An
 entry is kept when it is less than 30 minutes old, when a job read it after a
 newer family member existed (two jobs share the prefix), or when its version
 differs from the newest member's (a different set of paths).
@@ -27,7 +28,8 @@ import sys
 MAIN = "refs/heads/main"
 GRACE = timedelta(minutes=30)
 PARTIAL = re.compile(r"-partial-[0-9]+$")
-HASH = re.compile(r"-[0-9a-f]{16,}$")
+# setup-msys2 writes a colon before its hash (`...-files:<hash>`).
+HASH = re.compile(r"[-:][0-9a-f]{16,}$")
 PULL = re.compile(r"^refs/pull/([0-9]+)/merge$")
 BRANCH = re.compile(r"^refs/heads/(.+)$")
 
