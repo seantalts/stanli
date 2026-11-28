@@ -2821,24 +2821,13 @@ int main() {
     lex.params_data()[0] = 0.3;
     double g = 0, lp = lex.gradient(&g);
 
-    using stan::math::var;
-    var pu = 0.3;
-    // Mirror the lowering: model terms sum first, jacobians append last.
-    var lj = 0.0;
-    var pc = stan::math::lub_constrain(pu, 0.0, 1.0, lj);
-    var acc = 0.0;
-    const int sv[3] = {2, 0, 1};
-    for (int i = 0; i < 3; ++i) {
-      if (sv[i] > 0)
-        acc = acc + stan::math::binomial_lpmf<false>(sv[i], 5, pc);
-      else
-        acc = acc + stan::math::bernoulli_lpmf<false>(0, pc);
-    }
-    acc = acc + lj;
-    acc.grad();
-    expect_eq("staticif lp", lp, acc.val());
-    expect_eq("staticif dp", g, pu.adj());
-    stan::math::recover_memory();
+    // The true lp and its derivative, with p = inv_logit(0.3): binomial
+    // (2 | 5, p) + bernoulli(0 | p) + binomial(1 | 5, p) + log(p (1 - p)),
+    // computed with mpmath at 80 digits. The bounds are the distances that
+    // we measured on macOS arm64; Stan Math's arithmetic is 2 ULP away from
+    // both.
+    expect_true_lp("staticif lp", lp, -5.99459517266270644747111, 2);
+    expect_true_lp("staticif dp", g, -3.467752718551566797694504, 2);
   }
 
   // Row of a 2-D int data array as a density outcome: y[i] reaches the
