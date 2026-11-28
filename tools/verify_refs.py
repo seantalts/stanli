@@ -876,17 +876,17 @@ def updated_entries(old, measured, truth=frozenset()):
     return new
 
 
-def uncovered_bounds(measured):
+def uncovered_bounds(measured, per_value=frozenset()):
     """{label: (bound, count note)} for the values over the default: one per
     value, or one per output kind when a kind has more than
-    LEDGER_VALUE_ENTRIES_MAX of them."""
+    LEDGER_VALUE_ENTRIES_MAX of them and is not in per_value."""
     over = collections.defaultdict(dict)
     for label, got in measured.items():
         if got > DEFAULT_ULP_BOUND:
             over[output_kind(label)][label] = got
     bounds = {}
     for kind, values in over.items():
-        if len(values) > LEDGER_VALUE_ENTRIES_MAX:
+        if len(values) > LEDGER_VALUE_ENTRIES_MAX and kind not in per_value:
             bounds[kind] = (int(max(values.values())),
                             f"; {len(values)} {kind} values over "
                             f"{DEFAULT_ULP_BOUND}")
@@ -906,7 +906,8 @@ def first_entries(measured, reasons, target_platform, old=None,
 
     reasons maps labels that the replay measured over the default to why:
     a reason string, or {"reason": str, "closer": one of CLOSER}; a string
-    means closer "unknown". Every such label needs a reason, unless `old`
+    means closer "unknown". A reason for a single value keeps its kind's
+    values in entries of their own, past LEDGER_VALUE_ENTRIES_MAX. Every such label needs a reason, unless `old`
     (the model's current entries) has an entry for that label that the
     measurement is within: that entry keeps its reason and closer, at the
     measured bound. A label with neither, or a reason for a label within
@@ -920,8 +921,12 @@ def first_entries(measured, reasons, target_platform, old=None,
     given = {label: why if isinstance(why, dict)
              else {"reason": why, "closer": "unknown"}
              for label, why in reasons.items()}
+    # Reasons that name single values of a kind ask for an entry per value
+    # however many there are, so that each can store a true value.
+    per_value = {output_kind(label) for label in given
+                 if output_kind(label) != label}
     bounds = uncovered_bounds({label: got for label, got in measured.items()
-                               if label not in truth})
+                               if label not in truth}, per_value)
     kept = {label: {"bound": bound, "reason": old[label]["reason"],
                     "closer": old[label]["closer"]}
             for label, (bound, _) in bounds.items()

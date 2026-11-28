@@ -232,6 +232,25 @@ class LedgerTrueValues(unittest.TestCase):
                          {"0": {"wa a", "wa b"}, "1": {"wa b"}})
 
 
+    def test_an_output_that_cmdstan_rounds_to_zero_is_scaled_by_its_true_value(self):
+        # CmdStan's value is exactly 0 where the true value is 1.39e-16, as
+        # in a bounded parameter whose lb + (ub - lb) * inv_logit(x) cancels;
+        # the true value's own size is the scale there.
+        t = 1.3877787807814457e-16
+        ref = {"points": {p: {**rp, "wa": {"names": "y", "values": ["0"]}}
+                          for p, rp in self.ref["points"].items() if "values" in rp}}
+        from decimal import Decimal
+        hp = {p: {**o, "wa": {"names": ["y"], "values": [str(Decimal(t))]}}
+              for p, o in self.h["points"].items()}
+        got = {p: row[:3] + [{"y": t}] for p, row in self.got.items()}
+        entries = {"wa y": {"bound": 30, "closer": "stanli",
+                            "reason": "at point 0 y is 0.0 (stanli) and 5629499534213120 (CmdStan)"}}
+        entry, why = self.la.truth_entry("m", "wa y", entries, {"points": hp}, ref, got)
+        self.assertIsNone(why)
+        self.assertEqual(set(entry["points"]), {"0", "1"})
+        self.assertEqual(entry["points"]["0"]["wa y"]["scale"], t)
+        self.assertEqual(entry["bound"], 0)
+
 class Directions(unittest.TestCase):
     def test_unit_length_and_deterministic(self):
         a = metrics.direction("m:0:1", 50)

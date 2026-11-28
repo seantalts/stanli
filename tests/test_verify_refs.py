@@ -729,6 +729,24 @@ class UlpLedgerTest(unittest.TestCase):
             "bound": 30, "reason": "measured on P; why; 10 grad values over 10",
             "closer": "unknown"})
 
+    def test_reasons_for_each_value_of_a_kind_give_entries_per_value(self):
+        # More values of a kind over the default than an entry per value
+        # allows are grouped under the kind, unless the reasons name each
+        # value: then each gets its own entry, which can store a true value,
+        # and the kind keeps the default for the other values.
+        many = {f"wa y.{i}": 20 + i for i in range(1, 11)}
+        many["wa z"] = 4
+        reasons = {label: f"why {label}" for label in many if label != "wa z"}
+        entries, problems = verify_refs.first_entries(many, reasons, "P")
+        self.assertEqual(problems, [])
+        self.assertEqual(sorted(entries), sorted(reasons))
+        self.assertEqual(entries["wa y.10"], {
+            "bound": 30, "reason": "measured on P; why wa y.10",
+            "closer": "unknown"})
+        _, problems = verify_refs.first_entries(
+            many, {k: v for k, v in reasons.items() if k != "wa y.3"}, "P")
+        self.assertEqual(problems, ["wa y.3 measured 23 needs a reason"])
+
     def test_named_entries_replace_a_model_and_keep_unnamed_reasons(self):
         old = {"lp": {"bound": 20, "reason": "lp before", "closer": "stanli"},
                "grad[1]": {"bound": 15, "reason": "grad before",

@@ -95,11 +95,12 @@ about 1e17 ULP away and fails, while a value one subnormal step from 0 is
 both NaN or the same infinity is 0 ULP, and anything else fails.
 
 For a value with a true value `t`, the distance is `|b - t| / ulp(S)`. The
-ledger stores `S` with `t`. An output or log density that is exactly 0 in
-CmdStan has no true value at that point, and the check against CmdStan holds
-it there. We took `S` from the macOS arm64 recording of
+ledger stores `S` with `t`. We took `S` from the macOS arm64 recording of
 CmdStan, so the distance does not depend on the CmdStan recording of the
-platform that runs the check.
+platform that runs the check. An output or log density that is exactly 0 in
+CmdStan but not in the true value has `S = |t|` there. One that is exactly
+0 in both has no true value at that point, and the check against CmdStan
+holds it there.
 
 ### Where CI enforces the rule
 

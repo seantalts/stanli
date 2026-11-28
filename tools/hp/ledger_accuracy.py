@@ -265,10 +265,16 @@ def true_value(name, hpt, rv, cw):
                           hpt.get("wa_error") or "no 80-digit write_array")
         text = w["values"][w["names"].index(column)]
         scale = abs(cw.get(column, 0.0))
-    if metrics.exact(text) is None:
+    t = metrics.exact(text)
+    if t is None:
         return None, "the true value is not finite"
     if not math.isfinite(scale):
         return None, "the scale is not finite"
+    if scale == 0 and t != 0 and not name.startswith("grad["):
+        # CmdStan's value is exactly 0 and the true value is not, as where
+        # lb + (ub - lb) * inv_logit(x) cancels: the true value's own size
+        # is the scale. Like CmdStan's value, it does not depend on stanli.
+        scale = abs(float(t))
     if scale == 0:
         return None, ZERO_SCALE
     return (text, float(scale)), None
@@ -300,8 +306,9 @@ def truth_entry(model, label, entries, h, ref, got):
     """(true-value entry, None) for one ledger entry, or (None, why).
 
     A value whose scale is 0 at a point (an output that is exactly 0 in
-    CmdStan) gets no true value at that point, and the CmdStan gate keeps
-    it there.
+    CmdStan and in the true value) gets no true value at that point, and
+    the CmdStan gate keeps it there. An output that is exactly 0 in CmdStan
+    only is scaled by its true value.
     """
     if model in NO_TRUE_VALUE:
         return None, NO_TRUE_VALUE[model]
