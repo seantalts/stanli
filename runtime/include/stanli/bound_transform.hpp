@@ -138,6 +138,10 @@ inline double masked_sum(const double* x, const double* bound, int64_t n,
 // giving lb its own adjoint lane instead of the sum of all of them.
 inline void lower_forward(const Args& c) {
   const int64_t n = c.n;
+  if (n == 0) {  // what the loops and the sums below give for no elements
+    *c.jac = 0.0;
+    return;
+  }
   const double* x = c.x;
   double* exp_x = c.scratch;
   const Bound lb(c.a, c.a_len);
@@ -195,6 +199,10 @@ inline void lower_backward(const Args& c, const Adjoints& d) {
 //   bwd: x.adj += -ret.adj * exp_x + lp.adj
 inline void upper_forward(const Args& c) {
   const int64_t n = c.n;
+  if (n == 0) {
+    *c.jac = 0.0;
+    return;
+  }
   const double* x = c.x;
   double* exp_x = c.scratch;
   const Bound ub(c.a, c.a_len);
@@ -353,6 +361,10 @@ inline void lower_upper_forward(const Args& c) {
   double* q = c.scratch;
   const Bound lb(c.a, c.a_len), ub(c.b, c.b_len);
   check_lower_upper(lb, ub, n);
+  if (n == 0) {
+    *c.jac = 0.0;
+    return;
+  }
   if (has_inf(lb, n, kNegInf) || has_inf(ub, n, kPosInf)) {
     lower_upper_forward_inf(c, lb, ub);
     return;
