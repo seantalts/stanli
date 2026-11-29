@@ -18,6 +18,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/vmath.hpp>
 
 #include <stan/math.hpp>
 
@@ -32,6 +33,25 @@ namespace stanli {
 void register_solve_kernels();
 
 namespace {
+
+// The sum of log(x_i) with stanli's log (vmath.hpp), added from the first
+// element to the last, as Eigen adds a strided vector such as a diagonal.
+template <typename V>
+double sum_of_logs(const V& v) {
+  const Eigen::Index n = v.size();
+  double local[16];
+  std::vector<double> heap;
+  double* x = local;
+  if (n > 16) {
+    heap.resize(static_cast<size_t>(n));
+    x = heap.data();
+  }
+  for (Eigen::Index i = 0; i < n; ++i) x[i] = v.coeff(i);
+  vmath::log(x, x, static_cast<size_t>(n));
+  double sum = 0.0;
+  for (Eigen::Index i = 0; i < n; ++i) sum += x[i];
+  return sum;
+}
 
 using MatD = Eigen::MatrixXd;
 using VecD = Eigen::VectorXd;
@@ -1068,7 +1088,7 @@ double mnc_legacy_fwd(KernelCtx& ctx) {
   }
 
   double logp(0.0);
-  logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
+  logp += sum_of_logs(inv_L.diagonal());
   if (!values_only(ctx))
     MapM(ctx.scratch, n, n) = scaled_diff * half - inv_L.transpose();
   logp -= 0.5 * stan::math::sum(stan::math::dot_self(half));
@@ -1114,7 +1134,7 @@ double mnc_small_fwd(KernelCtx& ctx) {
     } else {
       scaled_diff(0) = half(0) * r0;
     }
-    if (!propto) logp -= stan::math::sum(stan::math::log(L.diagonal()));
+    if (!propto) logp -= sum_of_logs(L.diagonal());
   } else {
     const FixM<N, N> inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
     half = (inv_L.template triangularView<Eigen::Lower>() * y_minus_mu)
@@ -1124,7 +1144,7 @@ double mnc_small_fwd(KernelCtx& ctx) {
           (half * inv_L.template triangularView<Eigen::Lower>()).transpose();
       l_partial = scaled_diff * half - inv_L.transpose();
     }
-    logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
+    logp += sum_of_logs(inv_L.diagonal());
   }
   logp -= 0.5 * stan::math::sum(stan::math::dot_self(half));
   if (record) {
@@ -2555,6 +2575,8 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const std::vector<int>& y,
   Array<double, Dynamic, Dynamic> lin =
       (x_val * beta_val).rowwise() + alpha_val.transpose();
   Array<double, Dynamic, 1> lin_max = lin.rowwise().maxCoeff();
+  // Eigen's exp and log, as Stan Math has them: test_glm holds the
+  // gradients, which cancel, to Stan Math's bit for bit.
   Array<double, Dynamic, Dynamic> exp_lin = exp(lin.colwise() - lin_max);
   Array<double, Dynamic, 1> inv_sum_exp_lin = 1 / exp_lin.rowwise().sum();
   Array<double, Dynamic, 1> row_lp = log(inv_sum_exp_lin);
@@ -2858,7 +2880,7 @@ double mnc_blas_fwd_value(KernelCtx& ctx) {
   blas::trmv_lower(false, n, inv_L.data(), n, half.data());
 
   double logp(0.0);
-  logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
+  logp += sum_of_logs(inv_L.diagonal());
   if (!values_only(ctx)) {
     VecD scaled_diff = half;
     blas::trmv_lower(true, n, inv_L.data(), n, scaled_diff.data());
@@ -3004,8 +3026,12 @@ double nid_glm_blas_value(KernelCtx& ctx) {
   if (!propto || sigma_var) {
     if (ns == 1)
       logp -= rows * std::log(sigma(0));
-    else
-      logp -= stan::math::sum(stan::math::log(sigma));
+    else {
+      Eigen::VectorXd log_sigma = sigma;
+      vmath::log(log_sigma.data(), log_sigma.data(),
+                 static_cast<size_t>(log_sigma.size()));
+      logp -= stan::math::sum(log_sigma);
+    }
   }
   logp -= 0.5 * y_scaled_sq_sum;
   if (record)

@@ -2448,7 +2448,7 @@ void lane_adjoint_instruction(const RegionMapProg& p, AdjointTile& t, int pc,
         const double out = f.value(I.vd, l);
         for (int32_t k = 0; k < I.len; ++k)
           terms[(size_t)k * kTile + l] +=
-              u * std::exp(f.value(I.va + k, l) - out);
+              u * vmath::exp(f.value(I.va + k, l) - out);
       });
       return;
     }

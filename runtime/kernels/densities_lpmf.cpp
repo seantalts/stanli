@@ -7,10 +7,29 @@
 #include "densities_impl.hpp"
 #include <stanli/density_layout.hpp>
 
+#include <stanli/vmath.hpp>
+
 #include <boost/math/special_functions/log1p.hpp>
+
+#include <type_traits>
 
 namespace stanli {
 namespace dens {
+
+namespace {
+// log of an array with stanli's span function (vmath.hpp), as a new array;
+// of a scalar, std::log, as Stan Math's scalar overload computes it.
+template <typename T>
+auto array_log(const T& x) {
+  if constexpr (std::is_arithmetic_v<T>) {
+    return std::log(x);
+  } else {
+    Eigen::ArrayXd y = x;
+    vmath::log(y.data(), y.data(), static_cast<size_t>(y.size()));
+    return y;
+  }
+}
+}  // namespace
 
 STANLI_LPMF_FWD(poisson_log_recorded_fwd, poisson_log_lpmf, 1)
 STANLI_LPMF_FWD(poisson_recorded_fwd, poisson_lpmf, 1)
@@ -41,7 +60,6 @@ stan::return_type_t<T_location, T_precision> neg_binomial_2_lpmf(
   using stan::math::select;
   using stan::math::sum;
   using stan::math::value_of;
-  using std::log;
   using T_partials_return =
       stan::partials_return_t<T_n, T_location, T_precision>;
   static constexpr const char* function = "neg_binomial_2_lpmf";
@@ -68,16 +86,18 @@ stan::return_type_t<T_location, T_precision> neg_binomial_2_lpmf(
   decltype(auto) mu_val = value_of(mu_vec);
   decltype(auto) phi_val = value_of(phi_vec);
   auto mu_plus_phi = mu_val + phi_val;
-  auto log_mu_plus_phi = log(mu_plus_phi);
+  const auto log_mu_plus_phi = array_log(mu_plus_phi);
   auto n_plus_phi = value_of(n_vec) + phi_val;
+  const auto log_n_plus_phi = array_log(n_plus_phi);
   auto phi_term = -phi_val * log1p(mu_val / phi_val);
   auto choose_term =
       select(value_of(n_vec) == 0, 0.0,
-             -lbeta(phi_val, value_of(n_vec) + 1.0) - log(n_plus_phi));
+             -lbeta(phi_val, value_of(n_vec) + 1.0) - log_n_plus_phi);
   if constexpr (include_location) {
+    const auto log_mu = array_log(mu_val);
     auto n_term =
         value_of(n_vec) * select(mu_val > phi_val, -log1p(phi_val / mu_val),
-                                 log(mu_val) - log_mu_plus_phi);
+                                 log_mu - log_mu_plus_phi);
     if constexpr (include_precision) {
       logp += sum(choose_term + n_term + phi_term);
     } else {
@@ -91,8 +111,9 @@ stan::return_type_t<T_location, T_precision> neg_binomial_2_lpmf(
         (value_of(n_vec) - mu_val) / mu_val * (phi_val / mu_plus_phi);
   }
   if constexpr (stan::is_autodiff_v<T_precision>) {
+    const auto log_phi = array_log(phi_val);
     auto log_term = select(mu_val < phi_val, log1p(-mu_val / mu_plus_phi),
-                           log(phi_val) - log_mu_plus_phi);
+                           log_phi - log_mu_plus_phi);
     auto dphi =
         stan::math::eval((mu_val - value_of(n_vec)) / mu_plus_phi + log_term -
                          digamma(phi_val) + digamma(n_plus_phi));
@@ -470,6 +491,8 @@ void poisson_log_fwd(KernelCtx& ctx) {
       return;
     }
   }
+  // Stan Math's exp: test_sum_accuracy holds the partials n - exp(alpha) to
+  // Stan Math's bit for bit.
   const Eigen::ArrayXd exp_alpha = stan::math::exp(alpha_val);
   for (int64_t i = 0; i < alpha.len; ++i) {
     double term = n[i] * alpha.data[i];

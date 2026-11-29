@@ -127,9 +127,42 @@ void check_program(bool is_log, bool range, const std::vector<double>& x,
   }
 }
 
+// LSE_RANGE on vars: the value is Stan Math's log_sum_exp, and each partial
+// is exp(x_k - value) with vmath's exp, as the graph kernel, the native
+// adjoint and the region map's lanes form it.
+void check_program_lse() {
+  using namespace stanli;
+  std::vector<double> x;
+  for (int i = 0; i < 5000; ++i) x.push_back(-3 + i * 1.3e-3);
+  const int n = static_cast<int>(x.size());
+  Program p;
+  p.n_regs = n + 1;
+  p.code.emplace_back(Program::LSE_RANGE, n, 0, 0, 0, n);
+  std::vector<double> reg(p.n_regs, 0.0);
+  std::copy(x.begin(), x.end(), reg.begin());
+  run_program(p, reg);
+  stan::math::nested_rev_autodiff nested;
+  std::vector<stan::math::var> vr(p.n_regs, 0.0);
+  for (int k = 0; k < n; ++k) vr[k] = x[k];
+  run_program(p, vr);
+  expect_bits("program LSE_RANGE on var value", vr[n].val(), reg[n]);
+  vr[n].grad();
+  int differ = 0;
+  for (int k = 0; k < n; ++k)
+    differ +=
+        !same_bits(std::exp(x[k] - reg[n]), stanli::vmath::exp(x[k] - reg[n]));
+  std::printf("log_sum_exp: %d partials where vmath and libm differ\n", differ);
+  for (int k = 0; k < n; ++k) {
+    char at[96];
+    std::snprintf(at, sizeof at, "program LSE_RANGE on var partial (%a)", x[k]);
+    expect_bits(at, vr[k].adj(), stanli::vmath::exp(x[k] - reg[n]));
+  }
+}
+
 }  // namespace
 
 int main() {
+  check_program_lse();
   for (bool is_log : {false, true}) {
     const std::vector<double> x = inputs(is_log), s = specials(is_log);
     for (size_t n : {size_t{1}, x.size()})

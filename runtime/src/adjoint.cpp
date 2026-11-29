@@ -30,6 +30,7 @@
 #include <stanli/island.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/program_density.hpp>
+#include <stanli/vmath.hpp>
 
 #include <stan/math.hpp>
 
@@ -1088,7 +1089,7 @@ __attribute__((aligned(64))) void run_adjoint(const Program& fwd,
         case Program::LSE_RANGE:
           adj[I.dst] = 0.0;
           for (int32_t k = 0; k < I.len; ++k)
-            adj[I.a + k] += t * std::exp(val[I.va + k] - val[I.vd]);
+            adj[I.a + k] += t * vmath::exp(val[I.va + k] - val[I.vd]);
           break;
         case Program::SOFTMAX: {
           // adj_i += p_i * (out_adj_i - p . out_adj), the reduction taken once,

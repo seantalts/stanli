@@ -544,6 +544,25 @@ inline T program_log(const T& a) {
   }
 }
 
+// log_sum_exp of n registers. On var the value is Stan Math's, and each
+// partial is exp(x - value) with stanli's exp, as the graph kernel and the
+// native adjoint form it.
+template <typename T>
+inline T program_log_sum_exp(const T* x, int32_t n) {
+  if constexpr (std::is_same_v<T, double>) {
+    return stan::math::log_sum_exp(Eigen::Map<const Eigen::VectorXd>(x, n));
+  } else {
+    stan::arena_t<Eigen::Matrix<T, -1, 1>> args =
+        Eigen::Map<const Eigen::Matrix<T, -1, 1>>(x, n);
+    stan::arena_t<Eigen::VectorXd> vals = args.val();
+    return stan::math::make_callback_var(
+        stan::math::log_sum_exp(vals), [args, vals](auto& vi) mutable {
+          for (Eigen::Index k = 0; k < args.size(); ++k)
+            args(k).adj() += vi.adj() * vmath::exp(vals(k) - vi.val());
+        });
+  }
+}
+
 // pow through the overload the exponent's static type selects, keeping the
 // value std::pow gives so the double forward and the replay stay bitwise.
 template <typename T>
@@ -864,11 +883,9 @@ __attribute__((aligned(64))) void run_program_impl(const Program& p, T* reg,
         d() = stan::math::log_sum_exp(a);
         break;
       }
-      case Program::LSE_RANGE: {
-        Eigen::Map<const VecT> a(&reg[(size_t)I.a], I.len);
-        d() = stan::math::log_sum_exp(a);
+      case Program::LSE_RANGE:
+        d() = program_log_sum_exp(&reg[(size_t)I.a], I.len);
         break;
-      }
       case Program::SOFTMAX: {
         Eigen::Map<const VecT> a(&reg[(size_t)I.a], I.len);
         const VecT s = stan::math::softmax(a);

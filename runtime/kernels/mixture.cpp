@@ -11,6 +11,7 @@
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/vmath.hpp>
 
 #include <stan/math.hpp>
 
@@ -25,12 +26,13 @@ int64_t lse_scratch(const Op& op, const Slot* slots) {
   return slots[op.in[0]].len;
 }
 
-// Packet exp rounds up to a last bit away from the scalar-libm var reference.
+// The partials exp(x - value) use stanli's span function (vmath.hpp).
 double lse_fwd_partials(const double* data, int64_t len, double* partials) {
   const double value =
       stan::math::log_sum_exp(Eigen::Map<const Eigen::VectorXd>(data, len));
   Eigen::Map<Eigen::ArrayXd>(partials, len) =
-      (Eigen::Map<const Eigen::ArrayXd>(data, len) - value).exp();
+      Eigen::Map<const Eigen::ArrayXd>(data, len) - value;
+  vmath::exp(partials, partials, static_cast<size_t>(len));
   return value;
 }
 

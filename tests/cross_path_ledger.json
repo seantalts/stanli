@@ -193,22 +193,6 @@
     "since": "2026-11-12"
   },
   {
-    "model": "region_map_lse",
-    "quantity": "grad[*]",
-    "pair": "default/no_region_map",
-    "bound_ulp": 1,
-    "cause": "lp is bitwise; the gradient differs because the region map accumulates the 64 per-iteration parameter adjoints in iteration order and the structured loop in reverse. Against 50-digit mpmath derivatives the loop is closer at every failing component (grad[0]: 0 against 1 ULP at points 1 and 2; grad[1]: 2 against 3 ULP at point 1).",
-    "since": "2026-11-12"
-  },
-  {
-    "model": "region_map_lse",
-    "quantity": "grad[*]",
-    "pair": "default/no_native_adj",
-    "bound_ulp": 1,
-    "cause": "STANLI_NO_NATIVE_ADJ refuses the region map, so it gives the same bits as default/no_region_map. See default/no_region_map.",
-    "since": "2026-11-12"
-  },
-  {
     "model": "cm_betadiscrete",
     "quantity": "lp",
     "pair": "default/no_partition",

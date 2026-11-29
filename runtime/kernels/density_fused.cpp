@@ -1,5 +1,6 @@
 #include "density_fused.hpp"
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/vmath.hpp>
 
 #include <stan/math/prim/err.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
@@ -160,12 +161,30 @@ auto inv_of(const T& x) {
     return x.inverse();
 }
 
+// lognormal, beta and gamma take Eigen's log, as Stan Math does:
+// test_density_fused holds their partials, which use the log, to Stan Math's
+// bit for bit.
 template <typename T>
 auto log_of(const T& x) {
   if constexpr (is_scalar_v<T>)
     return std::log(x);
   else
     return x.log();
+}
+
+// The log of a scale or of degrees of freedom, which enters only the value:
+// for a container stanli's span function (vmath.hpp), written to buf, which
+// must hold x.size() values at a 64-byte boundary; for a scalar std::log, as
+// Stan Math's scalar overload computes it.
+template <typename T>
+auto log_into(const T& x, double* buf) {
+  if constexpr (is_scalar_v<T>) {
+    return std::log(x);
+  } else {
+    const Eigen::Index n = x.size();
+    vmath::log(x.data(), buf, static_cast<std::size_t>(n));
+    return Eigen::Map<Eigen::ArrayXd, Eigen::Aligned64>(buf, n);
+  }
 }
 
 template <typename T>
@@ -406,7 +425,8 @@ void check_sizes(const char* function, const Y& y, const M& mu, const S& sigma,
 
 template <typename Y, typename M, typename S>
 void normal_summed(const Y& y, const M& mu, const S& sigma, unsigned mask,
-                   bool propto, const Out& o, double* work) {
+                   bool propto, const Out& o, double* work,
+                   Eigen::Index stride) {
   static constexpr const char* function = "normal_lpdf";
   check_sizes(function, y, mu, sigma);
   if (!(clear_finite(y) && clear_finite(mu) && clear_positive_finite(sigma)) &&
@@ -428,11 +448,11 @@ void normal_summed(const Y& y, const M& mu, const S& sigma, unsigned mask,
   const Eigen::Index n = static_cast<Eigen::Index>(N);
   const auto base = -0.5 * y_scaled_sq;
   const double logp =
-      !propto
-          ? sum_terms(base + stan::math::NEG_LOG_SQRT_TWO_PI - log_of(sigma),
-                      work, n)
-      : sa ? sum_terms(base - log_of(sigma), work, n)
-           : sum_terms(base, work, n);
+      !propto ? sum_terms(base + stan::math::NEG_LOG_SQRT_TWO_PI -
+                              log_into(sigma, work + stride),
+                          work, n)
+      : sa    ? sum_terms(base - log_into(sigma, work + stride), work, n)
+              : sum_terms(base, work, n);
   if (mask != 0) {
     const auto scaled_diff = inv_sigma * y_scaled;
     if (ya) put<Y>(o.buf[0], o.len[0], -scaled_diff);
@@ -444,7 +464,8 @@ void normal_summed(const Y& y, const M& mu, const S& sigma, unsigned mask,
 
 template <typename Y, typename M, typename S>
 void cauchy_summed(const Y& y, const M& mu, const S& sigma, unsigned mask,
-                   bool propto, const Out& o, double* work) {
+                   bool propto, const Out& o, double* work,
+                   Eigen::Index stride) {
   static constexpr const char* function = "cauchy_lpdf";
   check_sizes(function, y, mu, sigma);
   if (size_zero_any(y, mu, sigma) || (propto && mask == 0)) {
@@ -465,7 +486,7 @@ void cauchy_summed(const Y& y, const M& mu, const S& sigma, unsigned mask,
   TermsOf<Y, M, S> terms(work, static_cast<Eigen::Index>(N));
   terms.sub(stan::math::log1p(square_of(y_minus_mu * inv_sigma)));
   if (!propto) terms.sub(stan::math::LOG_PI);
-  if (!propto || sa) terms.sub(log_of(sigma));
+  if (!propto || sa) terms.sub(log_into(sigma, work + stride));
   const double logp = terms.total();
   if (mask != 0) {
     const auto sigma_squared = square_of(sigma);
@@ -835,9 +856,9 @@ void student_t_summed(const Y& y, const Nu& nu, const M& mu, const S& sigma,
   if (!propto) terms.sub(stan::math::LOG_SQRT_PI);
   if (!propto || na) {
     terms.add(stan::math::lgamma(half_nu + 0.5) - stan::math::lgamma(half_nu) -
-              0.5 * stan::math::log(nu));
+              0.5 * log_into(nu, work + 2 * stride));
   }
-  if (!propto || sa) terms.sub(stan::math::log(sigma));
+  if (!propto || sa) terms.sub(log_into(sigma, work + 3 * stride));
   const double logp = terms.total();
   if (mask != 0) {
     if (ya || ma) {
@@ -964,9 +985,10 @@ struct NormalOp {
   template <typename Y, typename M, typename S>
   static void run(const Y& y, const M& mu, const S& sigma, unsigned mask,
                   bool propto, const Out& o) {
-    with_work<1>(max_size_of(y, mu, sigma), [&](double* work, Eigen::Index) {
-      normal_summed(y, mu, sigma, mask, propto, o, work);
-    });
+    with_work<2>(max_size_of(y, mu, sigma),
+                 [&](double* work, Eigen::Index stride) {
+                   normal_summed(y, mu, sigma, mask, propto, o, work, stride);
+                 });
   }
 };
 
@@ -974,9 +996,10 @@ struct CauchyOp {
   template <typename Y, typename M, typename S>
   static void run(const Y& y, const M& mu, const S& sigma, unsigned mask,
                   bool propto, const Out& o) {
-    with_work<1>(max_size_of(y, mu, sigma), [&](double* work, Eigen::Index) {
-      cauchy_summed(y, mu, sigma, mask, propto, o, work);
-    });
+    with_work<2>(max_size_of(y, mu, sigma),
+                 [&](double* work, Eigen::Index stride) {
+                   cauchy_summed(y, mu, sigma, mask, propto, o, work, stride);
+                 });
   }
 };
 
