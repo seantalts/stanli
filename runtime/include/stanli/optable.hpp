@@ -643,8 +643,8 @@ inline void div_partials(double u, double b, double out, double* da,
     seed* stan::math::trigamma(x), UnaryTopology::Chained)                     \
   X(OP_LOG1P, log1p, stan::math::log1p(x), seed / (1.0 + x),                   \
     UnaryTopology::Chained)                                                    \
-  X(OP_EXPM1, expm1, stan::math::expm1(x), seed*(y + 1.0),                     \
-    UnaryTopology::Chained)                                                    \
+  X(OP_EXPM1, expm1, stan::math::expm1(x),                                     \
+    seed*(y > -0.5 ? y + 1.0 : std::exp(x)), UnaryTopology::Chained)           \
   X(OP_PHI, Phi, stan::math::Phi(x),                                           \
     (seed * stan::math::INV_SQRT_TWO_PI) * std::exp(-0.5 * x * x),             \
     UnaryTopology::Chained)                                                    \
