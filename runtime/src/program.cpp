@@ -271,10 +271,11 @@ T inv_logit_range(const T& x) {
     const double e = std::exp(x);
     return std::isinf(e) ? 1.0 : e / (1.0 + e);
   } else {
-    const double v = inv_logit_range(stan::math::value_of(x));
+    const double u = stan::math::value_of(x);
+    const double v = inv_logit_range(u);
     T arg = x;
-    return stan::math::make_callback_var(v, [arg, v](auto&& vi) mutable {
-      arg.adj() += vi.adj() * v * (1.0 - v);
+    return stan::math::make_callback_var(v, [arg, u](auto&& vi) mutable {
+      arg.adj() += vi.adj() * logistic_slope(u);
     });
   }
 }

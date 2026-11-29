@@ -161,7 +161,7 @@ STANLI_SCALAR_UNARY_LIST(STANLI_DEFINE_UNARY_RULE)
   X(SQUARE, square, false, acc += seed * 2.0 * x)                      \
   X(INV, inv, false, STANLI_NATIVE_PULLBACK(OP_INV))                   \
   X(FABS, fabs, false, fabs_rule(seed, x, acc))                        \
-  X(INV_LOGIT, inv_logit, true, acc += seed * y * (1.0 - y))           \
+  X(INV_LOGIT, inv_logit, false, acc += seed * logistic_slope(x))      \
   X(LOG1M, log1m, false, acc += seed / (x - 1.0))                      \
   X(LOG1P_EXP, log1p_exp, false, STANLI_NATIVE_PULLBACK(OP_LOG1P_EXP)) \
   X(TANH, tanh, false, {                                               \

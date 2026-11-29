@@ -264,8 +264,8 @@ double probe(const std::string& name) {
 // to each other here, and to the true values in
 // test_own_formula_true_values.
 bool own_formula(const std::string& name) {
-  for (const char* own :
-       {"asin", "acos", "atanh", "acosh", "asinh", "expm1", "inv_cloglog"})
+  for (const char* own : {"asin", "acos", "atanh", "acosh", "asinh", "expm1",
+                          "inv_cloglog", "Phi_approx"})
     if (name == own) return true;
   return false;
 }
@@ -609,6 +609,30 @@ void test_own_formula_true_values() {
        1.250152865605301534595699e-9, 1.250152864823860440579485e-9},
       {"inv_cloglog", stanli::OP_INV_CLOGLOG, -40,
        4.248354255291588986304978e-18, 4.248354255291588977280721e-18},
+      {"inv_logit", stanli::OP_INV_LOGIT, 0.37, 0.591458978432780070388691,
+       0.2416352552640322699396659},
+      {"inv_logit", stanli::OP_INV_LOGIT, 7.0, 0.9990889488055993546421367,
+       0.0009102211801218265153638594},
+      {"inv_logit", stanli::OP_INV_LOGIT, 20.5, 0.9999999987498471351761396,
+       1.250152863260978256129101e-9},
+      {"inv_logit", stanli::OP_INV_LOGIT, 30.0, 0.9999999999999064237703116,
+       9.357622968838423302763293e-14},
+      {"inv_logit", stanli::OP_INV_LOGIT, 37.0, 0.9999999999999999146695237,
+       8.533047625744064338020014e-17},
+      {"inv_logit", stanli::OP_INV_LOGIT, -30.0, 9.357622968839298953839563e-14,
+       9.357622968838423302763293e-14},
+      {"inv_logit", stanli::OP_INV_LOGIT, 1.0, 0.7310585786300048792511592,
+       0.1966119332414818525374247},
+      {"inv_logit", stanli::OP_INV_LOGIT, 1.5, 0.8175744761936436596072172,
+       0.1491464520703328565015334},
+      {"Phi_approx", stanli::OP_PHI_APPROX, 0.37, 0.6444396252303247712573348,
+       0.3727097471251762166400465},
+      {"Phi_approx", stanli::OP_PHI_APPROX, 2, 0.9772389398659213749035795,
+       0.05436899576786042740476131},
+      {"Phi_approx", stanli::OP_PHI_APPROX, 4, 0.9999816569232456273852638,
+       0.00009142902210030169695819516},
+      {"Phi_approx", stanli::OP_PHI_APPROX, 6, 0.9999999999834818278728959,
+       1.52265832118900554456402e-10},
   };
   // The derivative bound of each function; the values are held to 1 ULP.
   // Phi_approx forms the logistic slope from u = 0.07056 x^3 + 1.5976 x,
@@ -618,7 +642,7 @@ void test_own_formula_true_values() {
   const auto derivative_bound = [](const std::string& name) -> uint64_t {
     if (name == "Phi_approx") return 11;
     if (name == "inv_cloglog") return 6;
-    if (name == "inv_logit") return 2;
+    if (name == "inv_logit") return 1;
     if (name == "atanh") return 1;
     return 0;
   };

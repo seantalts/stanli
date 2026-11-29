@@ -6904,8 +6904,21 @@ int main() {
       using stan::math::var;
       std::vector<var> a = {pts[c][0], pts[c][1], pts[c][2]};
       std::vector<var> u, lu, wm, pos;
+      // inv_logit's and Phi_approx's slopes are stanli's logistic_slope
+      // (optable.hpp), not Stan Math's y * (1 - y); the reference spells
+      // them the same way, and tests/test_mir_unary_fallback.cpp holds both
+      // to their true values.
+      const auto phi_approx = [](const var& x) {
+        const double v = x.val();
+        const double w = 0.07056 * v * (v * v) + 1.5976 * v;
+        return stan::math::make_callback_var(
+            stan::math::inv_logit(w), [x, v, w](auto& vi) mutable {
+              x.adj() += vi.adj() * (stanli::logistic_slope(w) *
+                                     (3.0 * 0.07056 * (v * v) + 1.5976));
+            });
+      };
       for (int i = 0; i < 3; ++i) {
-        u.push_back(stan::math::inv_logit(a[i]));
+        u.push_back(stanli::program_inv_logit(a[i]));
         lu.push_back(stan::math::log(u[i]));
         wm.push_back(-0.2 * u[i]);
         pos.push_back(stan::math::exp(a[i]));
@@ -6922,12 +6935,12 @@ int main() {
       TERM(stan::math::inv_Phi(u[i]))
       TERM(stan::math::std_normal_log_qf(lu[i]))
       TERM(stan::math::inv_erfc(u[i]))
-      TERM(stan::math::Phi_approx(a[i]))
+      TERM(phi_approx(a[i]))
       TERM(-a[i])
       TERM(a[i])
 #undef TERM
       s = 0;
-      for (double m : matv) s += stan::math::Phi_approx(m + a[0]);
+      for (double m : matv) s += phi_approx(m + a[0]);
       acc += s;
       // `sum(na[1]) + sum(na[2])` is one target term, so the two element
       // sums join each other before they reach the accumulator.

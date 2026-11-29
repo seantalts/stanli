@@ -554,12 +554,13 @@ void invlogit_fwd(KernelCtx& ctx) {
 }
 void invlogit_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  CMapA out_v(ctx.out.data, ctx.out.len);
-  if (ctx.out.len == 1)
-    ctx.in_adj[0].data[0] +=
-        ctx.out_adj * ctx.out.data[0] * (1.0 - ctx.out.data[0]);
-  else
-    dx_a(ctx, 0) += dout_a(ctx) * out_v * (1.0 - out_v);
+  const double* x = ctx.in[0].data;
+  if (ctx.out.len == 1) {
+    ctx.in_adj[0].data[0] += ctx.out_adj * logistic_slope(x[0]);
+    return;
+  }
+  for (int64_t i = 0; i < ctx.out.len; ++i)
+    ctx.in_adj[0].data[i] += ctx.out_adj_vec.data[i] * logistic_slope(x[i]);
 }
 void sqrtv_fwd(KernelCtx& ctx) { out_a(ctx) = in_a(ctx, 0).sqrt(); }
 void sqrtv_bwd(KernelCtx& ctx) {
@@ -761,8 +762,8 @@ bool mul_micro(const KernelCtx& ctx, std::vector<BwdMicro>& out) {
 }
 
 double logv_delta(double seed, double x, double) { return seed / x; }
-double invlogit_delta(double seed, double, double y) {
-  return seed * y * (1.0 - y);
+double invlogit_delta(double seed, double x, double) {
+  return seed * logistic_slope(x);
 }
 double square_delta(double seed, double x, double) { return seed * 2.0 * x; }
 double log1m_delta(double seed, double x, double) { return seed / (x - 1.0); }
