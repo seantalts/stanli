@@ -917,6 +917,8 @@ void lowered_programs(const char* mir_path) {
       "below\n",
       large.size(), small.size());
   expect_true("no accelerated op below the thresholds", small.empty());
+  expect_true("accelerated_kernels_active says whether ops are accelerated",
+              accelerated_kernels_active() == !large.empty());
   if (!on) {
     expect_true("a build without STANLI_ACCELERATE lowers no accelerated op",
                 large.empty());
@@ -929,8 +931,11 @@ void lowered_programs(const char* mir_path) {
   if (skip_without_debug_switches("STANLI_NO_ACCELERATE")) return;
   test_setenv("STANLI_NO_ACCELERATE", "1");
   const std::vector<uint16_t> off = accelerated_ops(mir, 64, 32, 256, 64);
+  const bool active_off = accelerated_kernels_active();
   test_unsetenv("STANLI_NO_ACCELERATE");
   expect_true("STANLI_NO_ACCELERATE lowers no accelerated op", off.empty());
+  expect_true("STANLI_NO_ACCELERATE turns accelerated_kernels_active off",
+              !active_off);
 }
 
 // Where BLASSetThreading exists every accelerated call runs on its own

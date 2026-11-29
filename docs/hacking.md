@@ -964,6 +964,13 @@ on the plain kernels (`kAccelerateWithoutThreadControl` in
 and the results of a build without the option. In a build with developer
 switches, `STANLI_NO_ACCELERATE` keeps every op on the plain kernels and
 `STANLI_PERFORMANCE_CORES` sets the core count that `parallel_blas` uses.
+`stanli_accelerated_kernels()` in the C API says whether the pass can
+select the accelerated kernels in this process. Where it cannot,
+`test_blas_chains_*` and `test_blas_determinism_parallel_blas` skip, and
+`test_blas_determinism_parallel_blas_plain` checks instead that
+`parallel_blas` leaves the gradient's bits unchanged. These tests fail
+instead of skipping when the library says no on macOS 15 or later in a
+build with `STANLI_ACCELERATE`.
 
 For sampler changes, use
 [`tools/sampler_trace.py`](../tools/sampler_trace.py). For

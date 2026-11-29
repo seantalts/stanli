@@ -2,6 +2,7 @@
 
 #include <stanli/algorithms.hpp>
 #include <stanli/compile.hpp>
+#include <stanli/dense_blas.hpp>
 #include <stanli/execution_report.hpp>
 #include <stanli/diagnose.hpp>
 #include <stanli/estimate.hpp>
@@ -1884,6 +1885,10 @@ size_t stanli_resume_size(const stanli_model* m) {
 }
 
 int stanli_thread_safe(void) { return stanli::thread_safe_build() ? 1 : 0; }
+
+int stanli_accelerated_kernels(void) {
+  return stanli::accelerated_kernels_active() ? 1 : 0;
+}
 
 int stanli_reduce_sum_count(const stanli_model* m) {
   return m->reduce_sum_count;
