@@ -188,10 +188,10 @@ answers at 3 points for each model. That makes <!--gen:testing_points-->1248<!--
 and <!--gen:testing_values-->1,504,551<!--/gen--> values. CmdStan rejects <!--gen:testing_rejected_points-->9<!--/gen-->
 of the points.
 
-In <!--gen:testing_models_within-->302<!--/gen--> models, every value is within 10 ULP of
-CmdStan. The other <!--gen:testing_models_over-->114<!--/gen--> models have <!--gen:testing_entries-->595<!--/gen-->
-ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->513<!--/gen-->
-of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->29<!--/gen-->. We
+In <!--gen:testing_models_within-->300<!--/gen--> models, every value is within 10 ULP of
+CmdStan. The other <!--gen:testing_models_over-->116<!--/gen--> models have <!--gen:testing_entries-->597<!--/gen-->
+ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->514<!--/gen-->
+of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->30<!--/gen-->. We
 cannot tell for the other <!--gen:testing_entries_unknown-->53<!--/gen-->. Of the entries where
 stanli is closer, <!--gen:testing_truth_entries-->456<!--/gen--> store true values, and the run
 checks those values against the [true values](#true-values).
@@ -199,7 +199,7 @@ checks those values against the [true values](#true-values).
 <!--gen:testing_collections-->
 | source | models | models with a value over 10 ULP |
 | --- | ---: | ---: |
-| posteriordb | 120 | 49 |
+| posteriordb | 120 | 51 |
 | educational | 13 | 1 |
 | brms | 124 | 5 |
 | rethinking | 62 | 22 |
@@ -221,7 +221,7 @@ checks those values against the [true values](#true-values).
 | walker | 2 | 0 |
 | bayesdfa | 2 | 1 |
 | regressions | 14 | 1 |
-| all | 416 | 114 |
+| all | 416 | 116 |
 <!--/gen-->
 
 The models come from posteriordb, brms formulas, the code of Statistical
@@ -294,7 +294,7 @@ table and those files disagree.
 | `arma11` | posteriordb | 4 | 4 | 0.60 | 0.93 | 0.60 | 0.60 | 0.05 | 0.05 | 10 |  |
 | `blr` | posteriordb | 6 | 6 | 0.90 | 1.24 | 0.65 | 0.65 | 0.04 | 0.04 | 10 |  |
 | `bones_model` | posteriordb | 13 | 13 | 0.64 | 0.64 | 0.58 | 0.57 | <0.01 | <0.01 | 10 |  |
-| `bym2_offset_only` | posteriordb | 3845 | 9610 | 2.18 | 2.63 |  |  | 3.9e302 | 3.9e302 | 10 |  |
+| `bym2_offset_only` | posteriordb | 3845 | 9610 | 2.18 | 2.63 |  |  | 3.9e302 | 3.9e302 | outputs 16 |  |
 | `covid19imperial_v2` | posteriordb | 51 | 8457 | 0.56 | 0.99 | 0.13 | 0.05 | 1.30 | 1.12 | 10 |  |
 | `covid19imperial_v3` | posteriordb | 51 | 8457 | 0.56 | 0.99 | 0.13 | 0.05 | 1.30 | 1.12 | 10 |  |
 | `diamonds` | posteriordb | 26 | 27 | 1.63 | 1.96 | 0.60 | 0.09 | 2.43 | 0.16 | outputs 12 from the true value |  |
@@ -322,7 +322,7 @@ table and those files disagree.
 | `hmm_drive_1` | posteriordb | 6 | 429 | 36.7 | 37.0 | 55,945 | 55,945 | 0.09 | 0.09 | 10 |  |
 | `hmm_example` | posteriordb | 4 | 111 | 10.4 | 11.1 | 423 | 423 | 0.11 | 0.11 | 10 |  |
 | `hmm_gaussian` | posteriordb | 14 | 9519 | 18.1 | 17.7 | 10,342 | 10,342 | 6,087 | 6,087 | outputs 1,857 |  |
-| `iohmm_reg` | posteriordb | 29 | 18031 | 4.43 | 4.43 | 14,117 | 14,117 | 184 | 184 | 10 |  |
+| `iohmm_reg` | posteriordb | 29 | 18031 | 4.43 | 4.43 | 14,117 | 14,117 | 184 | 184 | outputs 914 |  |
 | `irt_2pl` | posteriordb | 144 | 144 | 2.23 | 1.44 | 0.10 | 0.04 | 0.02 | 0.02 | 10 |  |
 | `kidscore_interaction` | posteriordb | 5 | 5 | 1.04 | 0.53 | 2.03 | 0.35 | 0.04 | 0.04 | 10 |  |
 | `kidscore_interaction_c` | posteriordb | 5 | 5 | 0.89 | 0.22 | 0.20 | 0.13 | 0.04 | 0.04 | 10 |  |
@@ -397,7 +397,7 @@ table and those files disagree.
 | `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | lp 13, gradient 12, outputs 32 |  |
 | `state_space_stochastic_level_stochastic_seasonal` | posteriordb | 389 | 581 | 6.01 | 1.01 |  |  | 0.16 | 0.16 | 10 |  |
 | `surgical_model` | posteriordb | 14 | 28 | 0.37 | 0.32 | 0.09 | 0.09 | 0.12 | 0.12 | 10 |  |
-| `Survey_model` | posteriordb | 1 | 1002 | 2.58 | 2.58 | 57.9 | 72.2 | 85.1 | 85.1 | gradient 69 |  |
+| `Survey_model` | posteriordb | 1 | 1002 | 2.58 | 2.58 | 57.9 | 72.2 | 85.1 | 85.1 | gradient 71 |  |
 | `wells_daae_c_model` | posteriordb | 6 | 6 | 1.82 | 1.49 | 1.40 | 0.97 | <0.01 | <0.01 | 10 |  |
 | `wells_dae_c_model` | posteriordb | 5 | 5 | 1.37 | 1.71 | 1.56 | 1.46 | <0.01 | <0.01 | 10 |  |
 | `wells_dae_inter_model` | posteriordb | 7 | 7 | 1.48 | 1.48 | 1.27 | 1.20 | <0.01 | <0.01 | 10 |  |
@@ -630,7 +630,7 @@ table and those files disagree.
 | `cm_weibull` | cogmod | 5 | 10 | 2.57 | 2.57 | 2.31 | 1.05 | 0.05 | 0.05 | gradient 10 from the true value |  |
 | `ctsem_ctsm` | ctsem | 181 | 648 | 2.79 | 0.68 | 0.02 | 0.02 | 1.09 | 1.07 | 10 |  |
 | `ctsem_ctsm_400` | ctsem | 1621 | 4968 | 6.18 | 0.69 |  |  | 0.96 | 0.96 | 10 |  |
-| `ctsem_ctsm_post4_100` | ctsem | 580 | 4929 | 3.52 | 0.52 |  |  | 2.0e304 | 2.0e304 | gradient 22, outputs 393 |  |
+| `ctsem_ctsm_post4_100` | ctsem | 580 | 4929 | 3.52 | 0.52 |  |  | 2.0e304 | 2.0e304 | gradient 22, outputs 3,200 |  |
 | `examplemodels_arch1` | examplemodels | 3 | 3 | 0.72 | 0.72 | 0.34 | 0.34 | 0.13 | 0.13 | 10 |  |
 | `examplemodels_cjs_cov_raneff` | examplemodels | 23 | 16574 | 3.20 | 0.42 | 2.27 | 1.79 | 1.1e302 | 1.1e302 | gradient 10 from the true value |  |
 | `examplemodels_cjs_mnl_ran` | examplemodels | 21 | 0 | 0.29 | 0.94 | 0.47 | 0.26 |  |  | 10 |  |
@@ -932,7 +932,7 @@ match. [`tests/cross_path_ledger.json`](tests/cross_path_ledger.json) lists
 the exceptions, each with a cause and a bound in ULP. A full run fails if an
 entry excuses nothing.
 
-The ledger has <!--gen:testing_cross_entries-->64<!--/gen--> entries. Most allow 1 to 10 ULP
+The ledger has <!--gen:testing_cross_entries-->62<!--/gen--> entries. Most allow 1 to 10 ULP
 for sums that the region map and the lane passes add in a different order.
 Two `cm_rdm` entries allow 2,526 ULP on Windows for a rounding difference
 there.

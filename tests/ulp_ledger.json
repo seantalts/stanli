@@ -681,9 +681,9 @@
     },
     "Survey_model": {
      "grad[1]": {
-      "bound": 69,
+      "bound": 71,
       "closer": "cmdstan",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 120, CmdStan 49 scaled ULP from the true value; stanli is farther from it than CmdStan; cause not yet explained"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 120, CmdStan 49 scaled ULP from the true value; stanli is farther from it than CmdStan; the gradient of log_sum_exp(lp_parts) weights each part by exp(lp_parts - lse), which stanli's own exp (vmath) now rounds, and that moved stanli 2 scaled ULP from the true value (118 before); the cause of the rest is not yet explained"
      }
     },
     "aalto_poisson_hurdle": {
@@ -1117,6 +1117,13 @@
       "reason": "measured on Darwin arm64; log_lik is binomial_lpmf of survival probabilities from ode_rk45_tol at tolerances of 1e-8, and the engines' ODE solutions differ in the last digits; the 80-digit evaluator does not implement ode_rk45_tol, so there is no true value; stanli adds the 11 binomial terms of each group pairwise, and its survival probabilities are the same bits as before that change; against the exact sum of each engine's own 11 terms (mpmath), log_lik.23 at point 0 is 3.1 scaled ULP off for stanli (9.1 before the change) and 9.5 for CmdStan, and over the 18 group sums of the three points stanli is at most 4.9 off (9.9 before) and CmdStan at most 9.9; 22 wa values over 10"
      }
     },
+    "bym2_offset_only": {
+     "wa": {
+      "bound": 16,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; mu = exp(eta) with eta near 9 turns one ULP of eta into about 16 scaled ULP of mu, and eta is 1 ULP from CmdStan's where log_E = log(E) comes from stanli's own log (vmath), which rounds some E differently from libm; 80-digit reference at point 0 (mu.500): stanli 8.9, CmdStan 7.1 scaled ULP from the true value; over the three points stanli is at most 21.6 and CmdStan at most 19.6, and of the 2371 write_array values that the change moved stanli is closer at 1906; 208 wa values over 10"
+     }
+    },
     "ch11_m11_4": {
      "lp": {
       "bound": 13,
@@ -1512,9 +1519,9 @@
       "reason": "measured on Darwin arm64; cause not yet explained; the 80-digit run timed out"
      },
      "wa": {
-      "bound": 393,
+      "bound": 3200,
       "closer": "unknown",
-      "reason": "measured on Darwin arm64; popcov is crossprod(x) / (rows(x) - 1) of normal_rng draws, and its off-diagonal elements are sums whose terms cancel; the value depends on normal_rng, so there is no true value; 40 wa values over 10"
+      "reason": "measured on Darwin arm64; popcov is crossprod(x) / (rows(x) - 1) of normal_rng draws, and its off-diagonal elements are sums whose terms cancel; one rounding of stanli's own exp or log (vmath) upstream of these sums moves them by up to 3200 scaled ULP; the value depends on normal_rng, so there is no true value; 43 wa values over 10"
      }
     },
     "diamonds": {
@@ -2589,6 +2596,13 @@
       "bound": 16,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 0, CmdStan 16 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+     }
+    },
+    "iohmm_reg": {
+     "wa": {
+      "bound": 914,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; the forward-backward recursion in generated quantities chains log_sum_exp, exp and log over 100 steps and amplifies one rounding of stanli's own exp or log (vmath) into hundreds of scaled ULP of the small alpha, gamma and loggamma values; 80-digit reference at point 0 (alpha.52.1): stanli 420, CmdStan 494 scaled ULP from the true value; of the 1675 write_array values that the change moved stanli is closer at 1443; 82 wa values over 10"
      }
     },
     "kronecker_gp": {
