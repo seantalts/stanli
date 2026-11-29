@@ -390,6 +390,7 @@ jobs:
           overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
       - name: Configure and build
+        id: build
         run: |
           # $PWD, not github.workspace: inside the manylinux containers the
           # workspace mounts at a different path than the expression gives.
@@ -492,7 +493,11 @@ jobs:
 
       # The models and data the corpus check reads: ~24 MB out of
       # posteriordb's 2 GB, via sparse checkout, cached on the pinned SHA.
+      # This step and the corpus replays run after a failed ctest too, so
+      # that one CI round gives the replay's measurements as well. The job
+      # still fails.
       - name: Restore posteriordb (models and data only)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: ./.github/actions/posteriordb
         with:
           sha: ${{ env.PDB_SHA }}
@@ -522,6 +527,7 @@ jobs:
       # points ARE that wall clock: the other 128 models total about 25
       # seconds between them.
       - name: Corpus verification against CmdStan references
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python3 tools/check_rethinking.py
           python3 tools/verify_refs.py deps/posteriordb \
@@ -533,7 +539,7 @@ jobs:
       # same CmdStan references, not on their last bits. Linux x86-64 only
       # until fast mode has been replayed on the other platforms.
       - name: Fast-mode corpus verification against CmdStan references
-        if: matrix.runtime == 'linux-x86_64'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.runtime == 'linux-x86_64' }}
         run: |
           python3 tools/verify_refs.py deps/posteriordb \
             --check build-rel/stanli_check --fast-math --jobs 4

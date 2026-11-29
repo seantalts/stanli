@@ -65,7 +65,7 @@ def expression(value, context):
 
 
 def enabled(item, event, heavy="true", ref="refs/heads/main",
-            mac_replay="false"):
+            mac_replay="false", build="success"):
     return expression(item.get("if", "true"), {
         "github.event_name": event,
         "github.ref": ref,
@@ -75,6 +75,7 @@ def enabled(item, event, heavy="true", ref="refs/heads/main",
         "matrix.runtime": "linux-x86_64",
         "matrix.plat": "manylinux_2_28_x86_64",
         "steps.bs-models.outputs.cache-hit": "true",
+        "steps.build.outcome": build,
     })
 
 
@@ -172,6 +173,23 @@ class CiPolicyTest(unittest.TestCase):
         self.assertNotIn("pull_request", workflow("rethinking.yml")["on"])
         self.assertEqual(workflow("rethinking.yml")["on"]["push"]["branches"], ["main"])
         self.assertNotIn("pull_request", workflow("dev-setup-windows.yml")["on"])
+
+    def test_the_corpus_replays_run_after_a_failed_ctest(self):
+        # A failing test used to skip the replays, so each CI round gave
+        # either the test results or the replay's measurements. They need
+        # only the build; the failed test still fails the job.
+        names = [step.get("name") for step in self.jobs["build"]["steps"]]
+        for name in ("Restore posteriordb (models and data only)",
+                     "Corpus verification against CmdStan references",
+                     "Fast-mode corpus verification against CmdStan references"):
+            with self.subTest(step=name):
+                step = self.step("build", name)
+                self.assertGreater(names.index(name), names.index("Tests"))
+                self.assertIn("!cancelled()", step["if"])
+                self.assertTrue(enabled(step, "pull_request"))
+                self.assertFalse(enabled(step, "pull_request", build="failure"))
+        self.assertEqual(self.step("build", "Configure and build")["id"], "build")
+        self.assertNotIn("continue-on-error", self.step("build", "Tests"))
 
     def test_differential_tests_run_in_their_own_job(self):
         # The oracle build has its own job, on exactly the events and
