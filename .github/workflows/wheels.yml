@@ -390,6 +390,7 @@ jobs:
           overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
       - name: Configure and build
+        id: build
         run: |
           # $PWD, not github.workspace: inside the manylinux containers the
           # workspace mounts at a different path than the expression gives.
@@ -484,9 +485,19 @@ jobs:
           echo "runner: $cores cores, testing -j$cores"
           ctest --test-dir build-rel --timeout 600 --parallel "$cores" --output-on-failure
 
+      # ctest hides the output of a passing test. These lines give the distance
+      # that each ULP bound measured on this platform.
+      - name: Measured ULP distances
+        if: always()
+        run: grep -h '^ULP_MEASURE' build-rel/Testing/Temporary/LastTest.log || true
+
       # The models and data the corpus check reads: ~24 MB out of
       # posteriordb's 2 GB, via sparse checkout, cached on the pinned SHA.
+      # This step and the corpus replays run after a failed ctest too, so
+      # that one CI round gives the replay's measurements as well. The job
+      # still fails.
       - name: Restore posteriordb (models and data only)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: ./.github/actions/posteriordb
         with:
           sha: ${{ env.PDB_SHA }}
@@ -516,6 +527,7 @@ jobs:
       # points ARE that wall clock: the other 128 models total about 25
       # seconds between them.
       - name: Corpus verification against CmdStan references
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python3 tools/check_rethinking.py
           python3 tools/verify_refs.py deps/posteriordb \
@@ -527,7 +539,7 @@ jobs:
       # same CmdStan references, not on their last bits. Linux x86-64 only
       # until fast mode has been replayed on the other platforms.
       - name: Fast-mode corpus verification against CmdStan references
-        if: matrix.runtime == 'linux-x86_64'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.runtime == 'linux-x86_64' }}
         run: |
           python3 tools/verify_refs.py deps/posteriordb \
             --check build-rel/stanli_check --fast-math --jobs 4
@@ -907,6 +919,12 @@ jobs:
           cores=$(nproc 2>/dev/null || echo 2)
           ctest --test-dir build-oracle --timeout 600 --parallel "$cores" \
             --output-on-failure -L '^(debug_switches|stan_math_oracle)$'
+
+      # ctest hides the output of a passing test. These lines give the distance
+      # that each ULP bound measured on this platform.
+      - name: Measured ULP distances
+        if: always()
+        run: grep -h '^ULP_MEASURE' build-oracle/Testing/Temporary/LastTest.log || true
 
       # The hit rate shows whether the restored cache was any use.
       - name: Compiler cache statistics
@@ -1646,6 +1664,12 @@ jobs:
           cmake --build build-rel -j4
           ccache -s
           ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure
+
+      # ctest hides the output of a passing test. These lines give the distance
+      # that each ULP bound measured on this platform.
+      - name: Measured ULP distances
+        if: always()
+        run: grep -h '^ULP_MEASURE' build-rel/Testing/Temporary/LastTest.log || true
 
       - name: Build the wheel
         run: |

@@ -622,6 +622,26 @@ inline void div_partials(double u, double b, double out, double* da,
   *db = -out * ret;
 }
 
+// The derivative y * (1 - y) of the logistic function y = inv_logit(u), with
+// y as the caller rounded it. Once y is near 1, 1 - y keeps none of y's
+// digits (at u = 20 the slope is 2e-9 with an error of 1e-16), so from
+// kLogisticSlopeFromTail on both factors come from q = t / (1 + t),
+// t = exp(-u), the smaller of the two, as in the lower-upper bound transform
+// (bound_transform.hpp). Measured against 80 digits, y * (1 - y) is within
+// 2 ULP of the slope for u < 0.75 (2.5 ULP below 1), and the form from q
+// within 3 ULP over |u| <= 750. For u < 0, y is the smaller factor itself.
+// Only u >= 0.75 pays for the exp.
+inline constexpr double kLogisticSlopeFromTail = 0.75;
+inline double logistic_slope_from_tail(double u) {
+  const double t = std::exp(-u);
+  const double q = t / (1.0 + t);
+  return q * (1.0 - q);
+}
+inline double logistic_slope(double u, double y) {
+  return u < kLogisticSlopeFromTail ? y * (1.0 - y)
+                                    : logistic_slope_from_tail(u);
+}
+
 // Scalar unary math, one line each: opcode, kernel, registration, lowering
 // entry and interpreter branch all come from here. `x` is the argument, `y`
 // the already-computed output and `seed` the upstream adjoint. Keeping the
@@ -643,8 +663,8 @@ inline void div_partials(double u, double b, double out, double* da,
     seed* stan::math::trigamma(x), UnaryTopology::Chained)                     \
   X(OP_LOG1P, log1p, stan::math::log1p(x), seed / (1.0 + x),                   \
     UnaryTopology::Chained)                                                    \
-  X(OP_EXPM1, expm1, stan::math::expm1(x), seed*(y + 1.0),                     \
-    UnaryTopology::Chained)                                                    \
+  X(OP_EXPM1, expm1, stan::math::expm1(x),                                     \
+    seed*(y > -0.5 ? y + 1.0 : std::exp(x)), UnaryTopology::Chained)           \
   X(OP_PHI, Phi, stan::math::Phi(x),                                           \
     (seed * stan::math::INV_SQRT_TWO_PI) * std::exp(-0.5 * x * x),             \
     UnaryTopology::Chained)                                                    \
@@ -669,24 +689,24 @@ inline void div_partials(double u, double b, double out, double* da,
     seed* stan::math::inv_logit(-x), UnaryTopology::Chained)                   \
   X(OP_LOG1M_INV_LOGIT, log1m_inv_logit, stan::math::log1m_inv_logit(x),       \
     seed * -stan::math::inv_logit(x), UnaryTopology::Chained)                  \
-  X(OP_INV_CLOGLOG, inv_cloglog, stan::math::inv_cloglog(x),                   \
+  X(OP_INV_CLOGLOG, inv_cloglog, -std::expm1(-std::exp(x)),                    \
     seed* std::exp(x - std::exp(x)), UnaryTopology::Chained)                   \
   X(OP_SIN, sin, std::sin(x), seed* std::cos(x), UnaryTopology::Chained)       \
   X(OP_COS, cos, std::cos(x), -(seed * std::sin(x)), UnaryTopology::Chained)   \
   X(OP_TAN, tan, std::tan(x), seed * (1.0 + y * y), UnaryTopology::Chained)    \
-  X(OP_ASIN, asin, std::asin(x), seed / std::sqrt(1.0 - (x * x)),              \
+  X(OP_ASIN, asin, std::asin(x), seed / std::sqrt((1.0 - x) * (1.0 + x)),      \
     UnaryTopology::Chained)                                                    \
-  X(OP_ACOS, acos, std::acos(x), -(seed / std::sqrt(1.0 - (x * x))),           \
+  X(OP_ACOS, acos, std::acos(x), -(seed / std::sqrt((1.0 - x) * (1.0 + x))),   \
     UnaryTopology::Chained)                                                    \
   X(OP_ATAN, atan, std::atan(x), seed / (1.0 + (x * x)),                       \
     UnaryTopology::Chained)                                                    \
   X(OP_SINH, sinh, std::sinh(x), seed* std::cosh(x), UnaryTopology::Chained)   \
   X(OP_COSH, cosh, std::cosh(x), seed* std::sinh(x), UnaryTopology::Chained)   \
-  X(OP_ASINH, asinh, std::asinh(x), seed / std::sqrt(x * x + 1.0),             \
+  X(OP_ASINH, asinh, std::asinh(x), seed / std::hypot(x, 1.0),                 \
     UnaryTopology::Chained)                                                    \
-  X(OP_ACOSH, acosh, stan::math::acosh(x), seed / std::sqrt(x * x - 1.0),      \
-    UnaryTopology::Chained)                                                    \
-  X(OP_ATANH, atanh, stan::math::atanh(x), seed / (1.0 - x * x),               \
+  X(OP_ACOSH, acosh, stan::math::acosh(x),                                     \
+    seed / (std::sqrt(x - 1.0) * std::sqrt(x + 1.0)), UnaryTopology::Chained)  \
+  X(OP_ATANH, atanh, stan::math::atanh(x), seed / ((1.0 - x) * (1.0 + x)),     \
     UnaryTopology::Chained)                                                    \
   X(OP_CBRT, cbrt, std::cbrt(x), seed / ((3.0 * y) * y),                       \
     UnaryTopology::Chained)                                                    \
@@ -703,7 +723,8 @@ inline void div_partials(double u, double b, double out, double* da,
   /* agree with, so it is the one spelled.                                */   \
   X(OP_PHI_APPROX, Phi_approx,                                                 \
     stan::math::inv_logit(0.07056 * x * (x * x) + 1.5976 * x),                 \
-    seed*(y * (1.0 - y) * (3.0 * 0.07056 * (x * x) + 1.5976)),                 \
+    seed*(logistic_slope(0.07056 * x * (x * x) + 1.5976 * x, y) *              \
+          (3.0 * 0.07056 * (x * x) + 1.5976)),                                 \
     UnaryTopology::Chained)                                                    \
   X(OP_INV_ERFC, inv_erfc, stan::math::inv_erfc(x),                            \
     -(seed * std::exp(stan::math::LOG_SQRT_PI - stan::math::LOG_TWO + y * y)), \

@@ -10,6 +10,7 @@ import os
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools" / "hp"))
@@ -156,10 +157,28 @@ class LedgerTrueValues(unittest.TestCase):
     def test_a_model_on_the_exclusion_list_gets_no_true_value(self):
         entries = {"grad[2]": {"bound": 30, "closer": "stanli",
                                "reason": "at point 0: stanli 29, CmdStan 0 scaled ULP"}}
-        model = sorted(self.la.NO_TRUE_VALUE)[0]
+        model = [m for m, why in self.la.NO_TRUE_VALUE.items()
+                 if isinstance(why, str)][0]
         entry, why = self.la.truth_entry(model, "grad[2]", entries, self.h, self.ref, self.got)
         self.assertIsNone(entry)
         self.assertEqual(why, self.la.NO_TRUE_VALUE[model])
+
+    def test_single_labels_of_a_model_can_be_excluded(self):
+        # A pattern names the values that get no true value; the model's
+        # other values still get theirs.
+        entries = {"grad[2]": {"bound": 30, "closer": "stanli",
+                               "reason": "at point 0: stanli 1, CmdStan 30"}}
+        excluded = {"m": {"grad[*": "amplifies a libm rounding"}}
+        with mock.patch.dict(self.la.NO_TRUE_VALUE, excluded):
+            entry, why = self.la.truth_entry("m", "grad[2]", entries, self.h,
+                                             self.ref, self.got)
+            self.assertIsNone(entry)
+            self.assertEqual(why, "amplifies a libm rounding")
+        with mock.patch.dict(self.la.NO_TRUE_VALUE, {"m": {"wa *": "other"}}):
+            entry, why = self.la.truth_entry("m", "grad[2]", entries, self.h,
+                                             self.ref, self.got)
+            self.assertIsNone(why)
+            self.assertEqual(entry["bound"], 1)
 
     def test_reasons_state_their_distances_in_four_phrasings(self):
         stated = self.la.stated
@@ -231,6 +250,25 @@ class LedgerTrueValues(unittest.TestCase):
         self.assertEqual({p: set(x) for p, x in entry["points"].items()},
                          {"0": {"wa a", "wa b"}, "1": {"wa b"}})
 
+
+    def test_an_output_that_cmdstan_rounds_to_zero_is_scaled_by_its_true_value(self):
+        # CmdStan's value is exactly 0 where the true value is 1.39e-16, as
+        # in a bounded parameter whose lb + (ub - lb) * inv_logit(x) cancels;
+        # the true value's own size is the scale there.
+        t = 1.3877787807814457e-16
+        ref = {"points": {p: {**rp, "wa": {"names": "y", "values": ["0"]}}
+                          for p, rp in self.ref["points"].items() if "values" in rp}}
+        from decimal import Decimal
+        hp = {p: {**o, "wa": {"names": ["y"], "values": [str(Decimal(t))]}}
+              for p, o in self.h["points"].items()}
+        got = {p: row[:3] + [{"y": t}] for p, row in self.got.items()}
+        entries = {"wa y": {"bound": 30, "closer": "stanli",
+                            "reason": "at point 0 y is 0.0 (stanli) and 5629499534213120 (CmdStan)"}}
+        entry, why = self.la.truth_entry("m", "wa y", entries, {"points": hp}, ref, got)
+        self.assertIsNone(why)
+        self.assertEqual(set(entry["points"]), {"0", "1"})
+        self.assertEqual(entry["points"]["0"]["wa y"]["scale"], t)
+        self.assertEqual(entry["bound"], 0)
 
 class Directions(unittest.TestCase):
     def test_unit_length_and_deterministic(self):
@@ -345,6 +383,15 @@ class Builtins(unittest.TestCase):
         r = mpfun.F["append_col"](Vec([mpf(1), mpf(2)]), Vec([mpf(3), mpf(4)]))
         self.assertIsInstance(r, Mat)
         self.assertEqual([[float(x) for x in row] for row in r], [[1.0, 3.0], [2.0, 4.0]])
+
+    def test_csr_matrix_times_vector(self):
+        # [[1, 0, 2], [0, 3, 0]] in compressed rows: values w, 1-based
+        # column indices v and row starts u.
+        w = Vec([mpf(1), mpf(2), mpf(3)])
+        r = mpextra.F["csr_matrix_times_vector"](
+            2, 3, w, [1, 3, 2], [1, 3, 4], Vec([mpf(5), mpf(7), mpf(11)]))
+        self.assertIsInstance(r, Vec)
+        self.assertEqual([float(x) for x in r], [27.0, 21.0])
 
     def test_sort_and_rank(self):
         x = Vec([mpf(2), mpf(-1), mpf(7), mpf(0)])

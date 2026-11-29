@@ -23,7 +23,9 @@ point that CmdStan accepts has an 80-digit value for every value that the
 entry covers (a full finite-difference gradient for gradient entries), and
 when the distances that its reason states agree with this measure. The
 bound is the largest distance of stanli from the true value over the
-points. The other entries are listed with the reason that they have none.
+points. An entry keeps the bounds that other platforms measured
+(platform_bounds). The other entries are listed with the reason that they
+have none.
 
 --switch NAME runs stanli_check once more per name with STANLI_NAME=1 set
 (for example NO_REROLL, REGION_MAP=0 for a switch that needs a value, or
@@ -265,10 +267,16 @@ def true_value(name, hpt, rv, cw):
                           hpt.get("wa_error") or "no 80-digit write_array")
         text = w["values"][w["names"].index(column)]
         scale = abs(cw.get(column, 0.0))
-    if metrics.exact(text) is None:
+    t = metrics.exact(text)
+    if t is None:
         return None, "the true value is not finite"
     if not math.isfinite(scale):
         return None, "the scale is not finite"
+    if scale == 0 and t != 0 and not name.startswith("grad["):
+        # CmdStan's value is exactly 0 and the true value is not, as where
+        # lb + (ub - lb) * inv_logit(x) cancels: the true value's own size
+        # is the scale. Like CmdStan's value, it does not depend on stanli.
+        scale = abs(float(t))
     if scale == 0:
         return None, ZERO_SCALE
     return (text, float(scale)), None
@@ -286,25 +294,47 @@ def cmdstan_value(name, rv, cw):
     return cw.get(name[3:]) if name.startswith("wa ") else rv[0 if name == "lp" else int(name[5:-1])]
 
 
-# Models that get no true value, each with the reason. Their entries keep
-# the limit on the distance from CmdStan.
+# Models, or values of a model, that get no true value, each with the
+# reason. Their entries keep the limit on the distance from CmdStan. A model
+# maps to one reason for all its values, or to {label: reason}, where a label
+# that ends in "*" stands for every label that starts with the rest.
+_CH14 = ("the gradient goes through the inverse of a 151 x 151 covariance, and "
+         "its distance from the true value changes with the machine: one value "
+         "measured at 8 scaled ULP on one Mac was 15 on Linux x86-64, and another "
+         "measured at 12 was 16 on a second Mac and 28 on Linux aarch64")
 NO_TRUE_VALUE = {
-    m: "the gradient goes through the inverse of a 151 x 151 covariance, and "
-       "its distance from the true value changes with the machine: one value "
-       "measured at 8 scaled ULP on one Mac was 15 on Linux x86-64, and another "
-       "measured at 12 was 16 on a second Mac and 28 on Linux aarch64"
-    for m in ("ch14_m14_10", "ch14_m14_11")}
+    "ch14_m14_10": _CH14,
+    "ch14_m14_11": _CH14,
+    "hmm_gaussian": {
+        "wa *": "the forward recursion works on unnormalised log values, so "
+                "outputs near 1e-16 keep few digits: both engines are tens of "
+                "thousands of ULP from the true value, and one rounding of an "
+                "input moves them by that much"},
+}
+
+
+def no_true_value(model, label):
+    """Why `label` of `model` gets no true value, or None."""
+    why = NO_TRUE_VALUE.get(model)
+    if why is None or isinstance(why, str):
+        return why
+    for key, reason in why.items():
+        if key == label or (key.endswith("*") and label.startswith(key[:-1])):
+            return reason
+    return None
 
 
 def truth_entry(model, label, entries, h, ref, got):
     """(true-value entry, None) for one ledger entry, or (None, why).
 
     A value whose scale is 0 at a point (an output that is exactly 0 in
-    CmdStan) gets no true value at that point, and the CmdStan gate keeps
-    it there.
+    CmdStan and in the true value) gets no true value at that point, and
+    the CmdStan gate keeps it there. An output that is exactly 0 in CmdStan
+    only is scaled by its true value.
     """
-    if model in NO_TRUE_VALUE:
-        return None, NO_TRUE_VALUE[model]
+    excluded = no_true_value(model, label)
+    if excluded is not None:
+        return None, excluded
     if h is None:
         return None, "no 80-digit run"
     if h.get("error"):
@@ -406,6 +436,11 @@ def write_true_values(a, led, refs, tmp):
                 skipped.append((model, lab, why))
                 print("%-40s %-18s no true value: %s" % (model, lab, why))
             else:
+                # Bounds that a replay on another platform measured
+                # (verify_refs.py --truth-bounds-from) stay with the entry.
+                old = section.get(model, {}).get(lab, {}).get("platform_bounds")
+                if old:
+                    entry["platform_bounds"] = dict(old)
                 out.setdefault(model, {})[lab] = entry
                 print("%-40s %-18s bound %d" % (model, lab, entry["bound"]))
         sys.stdout.flush()

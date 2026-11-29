@@ -729,6 +729,24 @@ class UlpLedgerTest(unittest.TestCase):
             "bound": 30, "reason": "measured on P; why; 10 grad values over 10",
             "closer": "unknown"})
 
+    def test_reasons_for_each_value_of_a_kind_give_entries_per_value(self):
+        # More values of a kind over the default than an entry per value
+        # allows are grouped under the kind, unless the reasons name each
+        # value: then each gets its own entry, which can store a true value,
+        # and the kind keeps the default for the other values.
+        many = {f"wa y.{i}": 20 + i for i in range(1, 11)}
+        many["wa z"] = 4
+        reasons = {label: f"why {label}" for label in many if label != "wa z"}
+        entries, problems = verify_refs.first_entries(many, reasons, "P")
+        self.assertEqual(problems, [])
+        self.assertEqual(sorted(entries), sorted(reasons))
+        self.assertEqual(entries["wa y.10"], {
+            "bound": 30, "reason": "measured on P; why wa y.10",
+            "closer": "unknown"})
+        _, problems = verify_refs.first_entries(
+            many, {k: v for k, v in reasons.items() if k != "wa y.3"}, "P")
+        self.assertEqual(problems, ["wa y.3 measured 23 needs a reason"])
+
     def test_named_entries_replace_a_model_and_keep_unnamed_reasons(self):
         old = {"lp": {"bound": 20, "reason": "lp before", "closer": "stanli"},
                "grad[1]": {"bound": 15, "reason": "grad before",
@@ -1081,6 +1099,197 @@ class TrueValueLedgerTest(unittest.TestCase):
                       "recorded bound 30", notes[0])
 
 
+class PlatformTruthBoundTest(unittest.TestCase):
+    """A true value may have a larger bound on a platform whose libm puts
+    stanli farther from it, written from replay logs."""
+
+    LINUX = "Linux x86_64"
+
+    def entry(self, **extra):
+        return {**true_entry("lp", {"lp": (-3.5, 3.5)}, 3, platform="P"),
+                **extra}
+
+    def ledger(self, truth):
+        return {"schema": 3, "platforms": {"P": {"main": {"m": {
+            label: {"bound": 20, "reason": "r", "closer": "stanli"}
+            for label in truth}}}}, "true_values": {"main": {"m": truth}}}
+
+    def test_a_platform_bound_replaces_the_bound_on_its_platform_only(self):
+        entry = self.entry(platform_bounds={self.LINUX: 40})
+        self.assertEqual(verify_refs.truth_bound(entry, self.LINUX), 40)
+        self.assertEqual(verify_refs.truth_bound(entry, "P"), 10)
+        self.assertEqual(verify_refs.truth_bound(entry), 10)
+        got = {"lp": near(-3.5, 30)}
+        self.assertEqual(verify_refs.truth_gate({"lp": entry}, 0, got,
+                                                platform=self.LINUX), [])
+        [failed] = verify_refs.truth_gate({"lp": entry}, 0, got, platform="P")
+        self.assertIn("allowed 10 (the bound of lp is 3, measured on P)",
+                      failed.line)
+        [failed] = verify_refs.truth_gate({"lp": entry}, 0,
+                                          {"lp": near(-3.5, 41)},
+                                          platform=self.LINUX)
+        self.assertIn(f"allowed 40 (the bound of lp on {self.LINUX} is 40)",
+                      failed.line)
+
+    def test_platform_bounds_are_checked_when_the_ledger_loads(self):
+        good = self.entry(platform_bounds={self.LINUX: 11, "Windows AMD64": 600})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "ledger.json"
+            path.write_text(json.dumps(self.ledger({"lp": good})))
+            self.assertEqual(verify_refs.load_ulp_ledger(path)["true_values"]
+                             ["main"]["m"]["lp"], good)
+            for bad in ({}, {"Q": 40}, {self.LINUX: 10}, {self.LINUX: 40.0},
+                        {self.LINUX: True}, [40]):
+                with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                    path.write_text(json.dumps(self.ledger(
+                        {"lp": self.entry(platform_bounds=bad)})))
+                    verify_refs.load_ulp_ledger(path)
+            with self.assertRaises(SystemExit):
+                path.write_text(json.dumps(self.ledger(
+                    {"lp": self.entry(other={})})))
+                verify_refs.load_ulp_ledger(path)
+
+    def test_a_replay_prints_the_entries_over_their_bound(self):
+        truth = {"lp": self.entry(platform_bounds={self.LINUX: 40}),
+                 "grad[1]": true_entry("grad[1]", {"grad[1]": (1.0, 1.0)}, 12)}
+        measured = {"lp": 30.25, "grad[1]": 12.000001}
+        lines = verify_refs.truth_measured_lines("m", truth, measured, "P")
+        self.assertEqual([json.loads(line.split(" ", 1)[1]) for line in lines],
+                         [{"platform": "P", "model": "m", "label": "grad[1]",
+                           "measured": 12.000001},
+                          {"platform": "P", "model": "m", "label": "lp",
+                           "measured": 30.25}])
+        self.assertEqual(verify_refs.truth_measured_lines(
+            "m", truth, measured, self.LINUX), [lines[0].replace(
+                '"P"', json.dumps(self.LINUX))])
+
+    def logs(self, tmp, *rows):
+        paths = []
+        for i, lines in enumerate(rows):
+            path = pathlib.Path(tmp) / f"{i}.log"
+            path.write_text("".join(
+                f"2026-11-28T21:15:43.8695187Z {verify_refs.TRUTH_MEASURED}"
+                + json.dumps({"platform": platform, "model": model,
+                              "label": label, "measured": got}) + "\n"
+                for platform, model, label, got in lines) + "other line\n")
+            paths.append(path)
+        return paths
+
+    def test_the_tool_takes_the_largest_of_its_logs_and_never_lowers(self):
+        gcc = [(self.LINUX, "m", "lp", 589.9), (self.LINUX, "m", "lp", 12.0)]
+        clang = [(self.LINUX, "m", "lp", 590.5), ("Windows AMD64", "m", "lp", 9.0)]
+        with tempfile.TemporaryDirectory() as tmp:
+            found = verify_refs.read_truth_measured(self.logs(tmp, gcc, clang))
+            self.assertEqual(found, {(self.LINUX, "m", "lp"): 590.5,
+                                     ("Windows AMD64", "m", "lp"): 9.0})
+            ledger = self.ledger({"lp": self.entry()})
+            changes, problems = verify_refs.add_truth_bounds(ledger, found)
+            self.assertEqual(problems, [])
+            self.assertEqual(len(changes), 1)
+            entry = ledger["true_values"]["main"]["m"]["lp"]
+            self.assertEqual(entry["platform_bounds"], {self.LINUX: 591})
+            lower = {(self.LINUX, "m", "lp"): 100.0}
+            self.assertEqual(verify_refs.add_truth_bounds(ledger, lower), ([], []))
+            self.assertEqual(entry["platform_bounds"], {self.LINUX: 591})
+
+    def test_the_tool_writes_nothing_when_a_value_has_no_bound(self):
+        for found in ({("Linux x86_64", "m", "grad[1]"): 50.0},
+                      {("Linux x86_64", "m", "lp"): math.inf},
+                      {("Q", "m", "lp"): 50.0}):
+            ledger = self.ledger({"lp": self.entry()})
+            found = {**found, ("Linux x86_64", "m", "lp"): 50.0} \
+                if ("Linux x86_64", "m", "lp") not in found else found
+            with self.subTest(found=found):
+                changes, problems = verify_refs.add_truth_bounds(ledger, found)
+                self.assertEqual(changes, [])
+                self.assertEqual(len(problems), 1, problems)
+                self.assertNotIn("platform_bounds",
+                                 ledger["true_values"]["main"]["m"]["lp"])
+
+    def test_the_tool_writes_the_ledger_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "ledger.json"
+            path.write_text(json.dumps(self.ledger({"lp": self.entry()})))
+            logs = self.logs(tmp, [(self.LINUX, "m", "lp", 77.5)])
+            with unittest.mock.patch.object(verify_refs, "REPO", pathlib.Path(tmp)):
+                self.assertEqual(verify_refs.write_truth_bounds(logs, path), 0)
+            written = verify_refs.load_ulp_ledger(path)
+            self.assertEqual(written["true_values"]["main"]["m"]["lp"]
+                             ["platform_bounds"], {self.LINUX: 78})
+
+
+class TrueValueExcuseTest(unittest.TestCase):
+    """A value with its own true value, held to at most 10 ULP of it, may
+    miss the 1e-9 limit against CmdStan."""
+
+    PT = {"values": ["-3.5", "1", "2"], "status": "VERIFIED", "max_rel": 0.0,
+          "wa": {"names": "a", "values": ["1"]}}
+    REF = {"primary": 0, "points": dict.fromkeys(map(str, POINTS), PT)}
+    # 1e-6 relative from CmdStan's 2 and from CmdStan's 1.
+    FAR = 2.0 * (1 + 1e-6)
+    FAR_WA = 1.0 + 1e-6
+
+    def replay(self, truth, g1=1.0, g2=FAR, wa=1.0, platform=None):
+        body = (f'echo "OK -3.5 {g1!r} {g2!r}"\n'
+                'if [ -n "$wa" ]; then echo "WANAMES a"; '
+                f'echo "WAVALS {wa!r}"; fi')
+        with tempfile.TemporaryDirectory() as tmp:
+            return check_model(MODEL, self.REF, REPO / "nonexistent-pdb",
+                               stub(tmp, body, wa=False), pathlib.Path(tmp),
+                               60, 1e-9, ulp_entries=None, truth=truth,
+                               truth_platform=platform)
+
+    def test_a_value_at_its_true_value_is_excused_and_printed(self):
+        truth = {"grad[2]": true_entry("grad[2]", {"grad[2]": (self.FAR, 2.0)}, 1)}
+        result = self.replay(truth)
+        self.assertEqual(result[1], "OK", result[5])
+        notes = [n for n in result[6] if n.startswith("TRUE VALUE EXCUSES")]
+        self.assertEqual(len(notes), len(POINTS), result[6])
+        self.assertIn(f"{MODEL} point 0: grad[2] (stanli {self.FAR!r}, "
+                      f"CmdStan 2.0) is 1.00e-06 from CmdStan", notes[0])
+        self.assertIn("and 0.0 scaled ULP from its true value", notes[0])
+        self.assertEqual(self.replay({})[1], "GATE")
+
+    def test_an_output_at_its_true_value_is_excused(self):
+        truth = {"wa a": true_entry("wa a", {"wa a": (self.FAR_WA, 1.0)}, 2)}
+        result = self.replay(truth, g2=2.0, wa=self.FAR_WA)
+        self.assertEqual(result[1], "OK", result[5])
+        self.assertTrue(any("TRUE VALUE EXCUSES" in n and "wa a" in n
+                            for n in result[6]), result[6])
+        self.assertEqual(self.replay({}, g2=2.0, wa=self.FAR_WA)[1], "GATE")
+
+    def test_a_value_outside_its_true_value_bound_still_fails(self):
+        # The true value is 11 ULP of 2 away from stanli's value.
+        truth = {"grad[2]": true_entry(
+            "grad[2]", {"grad[2]": (near(self.FAR, 11, 2.0), 2.0)}, 1)}
+        result = self.replay(truth)
+        self.assertEqual(result[1], "TRUTH_GATE", result[5])
+        self.assertFalse(any("EXCUSES" in n for n in result[6]))
+
+    def test_a_kind_entry_or_a_large_bound_keeps_the_1e9_check(self):
+        kind = {"grad": true_entry("grad", {"grad[1]": (1.0, 2.0),
+                                            "grad[2]": (self.FAR, 2.0)}, 1)}
+        large = {"grad[2]": true_entry("grad[2]", {"grad[2]": (self.FAR, 2.0)}, 40)}
+        platform = {"grad[2]": {**true_entry(
+            "grad[2]", {"grad[2]": (self.FAR, 2.0)}, 1),
+            "platform_bounds": {"Linux x86_64": 40}}}
+        for why, truth, on in (("kind entry", kind, None),
+                               ("bound 40", large, None),
+                               ("platform bound 40", platform, "Linux x86_64")):
+            with self.subTest(why=why):
+                result = self.replay(truth, platform=on)
+                self.assertEqual(result[1], "GATE", result[5])
+                self.assertIn("1.00e-06", result[5])
+        self.assertEqual(self.replay(platform, platform="P")[1], "OK")
+
+    def test_an_excused_value_does_not_hide_another_one(self):
+        truth = {"grad[2]": true_entry("grad[2]", {"grad[2]": (self.FAR, 2.0)}, 1)}
+        result = self.replay(truth, g1=1.0 + 1e-7)
+        self.assertEqual(result[1], "GATE", result[5])
+        self.assertIn("1.00e-07", result[5])
+        self.assertIn("worst at grad[1]", result[5])
+
+
 class UlpGateReplayTest(unittest.TestCase):
     """check_model with a ULP ledger section, as the replays run it."""
 
@@ -1272,6 +1481,36 @@ class EveryFailureTest(unittest.TestCase):
         self.assertIn("point 0: grad[1]", lines[0])
         self.assertIn("point 2: grad[2] (stanli", lines[1])
         self.assertIn("from the true value, allowed 10", lines[1])
+
+    def test_a_point_over_1e9_does_not_stop_the_other_points(self):
+        # Point 0 is 1e-6 from CmdStan in grad[1]; points 1 and 2 still run,
+        # so the replay measures grad[2] against its true value there.
+        rows = {0: (-3.5, 1.0 + 1e-6, 2.0, 1.0),
+                1: (-3.5, 1.0, near(2.0, 5), 1.0),
+                2: (-3.5, 1.0, near(2.0, 30), 1.0)}
+        truth = {"grad[2]": true_entry("grad[2]", {"grad[2]": (2.0, 2.0)}, 3)}
+        for platform, listed in ((None, True), ("Linux x86_64", False)):
+            entry = dict(truth["grad[2]"])
+            if platform:
+                entry["platform_bounds"] = {platform: 31}
+            measured = {}
+            with self.subTest(platform=platform):
+                result = self.run_check(self.body(rows), ulp_entries=None,
+                                        truth={"grad[2]": entry},
+                                        truth_measured=measured,
+                                        truth_platform=platform)
+                self.assertEqual(result[1], "GATE", result[5])
+                self.assertIn("point 0: 1.00e-06", result[5])
+                self.assertEqual(measured, {"grad[2]": 30.0})
+                self.assertEqual("point 2: grad[2] (stanli" in result[5],
+                                 listed, result[5])
+
+    def test_a_later_crash_keeps_the_1e9_failure_in_its_detail(self):
+        rows = {0: (-3.5, 1.0 + 1e-6, 2.0, 1.0)}
+        body = self.body(rows) + '\n[ "$point" = 1 ] && kill -SEGV $$'
+        result = self.run_check(body, ulp_entries=None)
+        self.assertEqual(result[1], "CRASH", result[5])
+        self.assertIn("point 0: 1.00e-06", result[5])
 
     def test_an_independent_value_does_not_hide_write_array_failures(self):
         rows = {p: (-3.5, near(1.0, 30), 2.0, near(1.0, 12)) for p in POINTS}

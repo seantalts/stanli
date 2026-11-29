@@ -572,7 +572,15 @@ static void check_softmax(int N) {
   var vlp = stan::math::normal_lpdf<false>(ym, vsm, 0.5);
   vlp.grad();
   const std::string n = std::to_string(N);
-  expect_eq("softmax[" + n + "] value", val, vlp.val());
+  // At N = 4 the normal's three parts, added over the elements separately
+  // by Stan Math, cancel; the kernel adds each element's term instead. That
+  // value is held to the 60-digit mpmath value: 1.2 ULP away, where Stan
+  // Math's is 3.0.
+  if (N == 4)
+    expect_ulp_measured("test_mixture", "softmax[" + n + "] value", val,
+                        -1.249844581371590163694266, 2);
+  else
+    expect_eq("softmax[" + n + "] value", val, vlp.val());
   for (int i = 0; i < N; ++i)
     expect_eq("softmax[" + n + "] d" + std::to_string(i), grad[i], xv(i).adj());
   stan::math::recover_memory();

@@ -1,62 +1,25 @@
-// Constraint transform kernels. These mirror the REV *_constrain overloads'
-// arithmetic exactly. CmdStan's parameters are Eigen matrices of vars, and
-// the rev matrix overloads compute their transcendentals over strided
-// .val() expressions that Eigen cannot packet-vectorize, so the reference
-// arithmetic is SCALAR libm per element (numext::exp == std::exp; logistic
-// is Eigen's scalar functor e/(1+e) with an inf guard, no sign branch) and
-// reductions are sequential. The scalar rev overloads differ: lub uses the
-// sign-branching stan::math::inv_logit, so length-1 slots take that path.
-// Measured: the previous packet-vectorized kernels deviated from CmdStan by
-// up to ~5 ULP in gradients on vector-bounded models (dfold fixture).
-// The stored intermediate (exp_x / inv_logit_x) lives in scratch and is
-// reused by backward, exactly as the rev overloads reuse their arena copies.
+// Constraint transform kernels. The lower, upper, lower-upper and
+// offset-multiplier arithmetic lives in bound_transform.hpp. The structured
+// transforms follow Stan Math's REV overloads: CmdStan's parameters are Eigen
+// matrices of vars, and the rev matrix overloads compute their
+// transcendentals over strided .val() expressions that Eigen cannot
+// packet-vectorize, so the reference arithmetic is scalar libm per element.
+// The stored intermediates live in scratch and are reused by backward, as the
+// rev overloads reuse their arena copies.
 //
 // out = constrained values, out2 = summed log-jacobian term.
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
+#include <stanli/bound_transform.hpp>
+#include <stanli/pairwise_sum.hpp>
 
 #include <stan/math.hpp>
 
 namespace stanli {
 namespace {
 
-// Sequential sum, matching Eigen's redux over a non-vectorizable strided
-// expression (which is how the rev matrix overloads reduce).
-inline double seq_sum(const double* p, int64_t n) {
-  double s = 0.0;
-  for (int64_t i = 0; i < n; ++i) s += p[i];
-  return s;
-}
-
-// A bound argument is either one value shared by the whole container or one
-// value per element -- the only two shapes stan-math's own overloads take,
-// and the only two the callable `*_constrain(x, bounds)` functions can be
-// given. Reading it through a 0/1 stride keeps one code path for both, and
-// on the shared path every operation is the one the scalar-bound code did,
-// in the same order, so the declaration transforms stay bitwise. A bound of
-// zero elements belongs to a container of zero elements, so it varies too:
-// there is no element 0 to share.
-struct Bound {
-  const double* p;
-  int64_t stride;
-  explicit Bound(const Desc& a) : p(a.data), stride(a.len != 1 ? 1 : 0) {}
-  double operator[](int64_t i) const { return p[i * stride]; }
-  bool varies() const { return stride != 0; }
-};
-
-// stan-math's argument checks, with its messages: a shared argument is named
-// bare and a per-element one by its 1-based index, or its row and column
-// when the argument is a matrix with `rows` rows. The scan finds the first
-// bad element so only a failure pays for formatting the name.
-inline std::string element_name(const char* name, bool varies, int64_t i,
-                                int64_t rows) {
-  if (!varies) return std::string(name);
-  if (rows > 0)
-    return std::string(name) + "[" + std::to_string(i % rows + 1) + ", " +
-           std::to_string(i / rows + 1) + "]";
-  return std::string(name) + "[" + std::to_string(i + 1) + "]";
-}
+using bound::element_name;
 
 int64_t matrix_rows(const KernelCtx& ctx) {
   return ctx.n_idata > 0 ? ctx.idata[0] : 0;
@@ -76,358 +39,44 @@ void check_offset_multiplier(const Desc& mu, const Desc& sigma, int64_t rows) {
           sigma.data[i]);
 }
 
-// A bound's reverse lane. A per-element bound takes its own term; a shared
-// one collects all N, which is what the rev overloads' `.sum()` over the
-// same expression comes to.
-inline void add_bound_adj(KernelCtx& ctx, int k, const double* terms,
-                          int64_t n) {
-  if (ctx.in_adj[k].data == nullptr) return;
-  if (Bound(ctx.in[k]).varies())
-    for (int64_t i = 0; i < n; ++i) ctx.in_adj[k].data[i] += terms[i];
-  else
-    ctx.in_adj[k].data[0] += seq_sum(terms, n);
+// The arithmetic is in bound_transform.hpp, which the register program's
+// callable transforms share.
+bound::Args bound_args(KernelCtx& ctx) {
+  bound::Args c;
+  c.n = ctx.in[0].len;
+  c.x = ctx.in[0].data;
+  c.a = ctx.in[1].data;
+  c.a_len = ctx.in[1].len;
+  if (ctx.n_in > 2) {
+    c.b = ctx.in[2].data;
+    c.b_len = ctx.in[2].len;
+  }
+  c.out = ctx.out.data;
+  c.jac = ctx.out2.data;
+  c.scratch = ctx.scratch;
+  return c;
+}
+bound::Adjoints bound_adjoints(KernelCtx& ctx) {
+  bound::Adjoints d;
+  d.dout = ctx.out_adj_vec.data;
+  d.jac_adj = ctx.out2_adj;
+  d.x = ctx.in_adj[0].data;
+  d.a = ctx.in_adj[1].data;
+  if (ctx.n_in > 2) d.b = ctx.in_adj[2].data;
+  return d;
 }
 
-// An infinite bound is not a bound: every *_constrain overload short-circuits
-// it to the identity, so the element passes through untouched and contributes
-// no jacobian term. stan-math spells that as a `select` over an `is_inf` mask;
-// here it earns a branch of its own instead, because an infinite bound is rare
-// and the finite path has to stay the exact arithmetic the ULP calibration in
-// the header comment was measured against.
-constexpr double kNegInf = -std::numeric_limits<double>::infinity();
-constexpr double kPosInf = std::numeric_limits<double>::infinity();
-
-inline bool has_inf(const Bound& b, int64_t n, double inf) {
-  if (!b.varies()) return b[0] == inf;
-  for (int64_t i = 0; i < n; ++i)
-    if (b.p[i] == inf) return true;
-  return false;
-}
-
-// Jacobian for a per-element bound with identity elements masked to a literal
-// zero -- rev's `select(x, 0).sum()` -- reduced the way seq_sum reduces, so
-// the elements that do transform still land where they did.
-inline double masked_sum(const double* x, const double* bound, int64_t n,
-                         double inf) {
-  double s = 0.0;
-  for (int64_t i = 0; i < n; ++i) s += bound[i] == inf ? 0.0 : x[i];
-  return s;
-}
-
-// A bound adjoint lands per element when the bound varies. A shared bound
-// first reduces all terms from zero and then adds that reduction once, which
-// preserves stan-math's `.sum()` callback rounding even when the lane already
-// has an adjoint from another use.
-struct BoundAdj {
-  double* p;
-  bool varies;
-  double lane = 0.0;
-  bool touched = false;
-  BoundAdj(KernelCtx& ctx, int k)
-      : p(ctx.in_adj[k].data), varies(Bound(ctx.in[k]).varies()) {}
-  void add(int64_t i, double v) {
-    if (!p) return;
-    touched = true;
-    if (varies)
-      p[i] += v;
-    else
-      lane += v;
-  }
-  void commit() {
-    if (p && !varies && touched) p[0] += lane;
-  }
-};
-
-// rev lb_constrain(matrix, scalar, lp):
-//   exp_x = x.val().array().exp() (strided -> scalar std::exp);
-//   ret = exp_x + lb;  lp += x.val().sum() (sequential);
-//   bwd: x.adj += ret.adj * exp_x + lp.adj
-// The matrix-bound overload differs only in reading lb per element, and in
-// giving lb its own adjoint lane instead of the sum of all of them.
-void clower_fwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
-  const double* x = ctx.in[0].data;
-  double* exp_x = ctx.scratch;
-  const Bound lb(ctx.in[1]);
-  if (has_inf(lb, n, kNegInf)) {
-    if (!lb.varies()) {
-      // One shared -inf: the container is the identity end to end.
-      for (int64_t i = 0; i < n; ++i) ctx.out.data[i] = x[i];
-      ctx.out2.data[0] = 0.0;
-      return;
-    }
-    for (int64_t i = 0; i < n; ++i) {
-      exp_x[i] = std::exp(x[i]);
-      ctx.out.data[i] = lb[i] == kNegInf ? x[i] : exp_x[i] + lb[i];
-    }
-    ctx.out2.data[0] = masked_sum(x, lb.p, n, kNegInf);
-    return;
-  }
-  for (int64_t i = 0; i < n; ++i) {
-    exp_x[i] = std::exp(x[i]);
-    ctx.out.data[i] = exp_x[i] + lb[i];
-  }
-  ctx.out2.data[0] = seq_sum(x, n);
-}
+void clower_fwd(KernelCtx& ctx) { bound::lower_forward(bound_args(ctx)); }
 void clower_bwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
-  const double* exp_x = ctx.scratch;
-  const double* dout = ctx.out_adj_vec.data;
-  const Bound lb(ctx.in[1]);
-  if (has_inf(lb, n, kNegInf)) {
-    // Identity elements pass ret.adj straight through and take no jacobian
-    // share; their bound, having stayed out of the value, collects nothing.
-    if (ctx.in_adj[0].data) {
-      if (!lb.varies())
-        for (int64_t i = 0; i < n; ++i) ctx.in_adj[0].data[i] += dout[i];
-      else
-        for (int64_t i = 0; i < n; ++i)
-          ctx.in_adj[0].data[i] +=
-              lb[i] == kNegInf ? dout[i] : dout[i] * exp_x[i] + ctx.out2_adj;
-    }
-    if (lb.varies()) {
-      BoundAdj lba(ctx, 1);
-      for (int64_t i = 0; i < n; ++i)
-        if (lb[i] != kNegInf) lba.add(i, dout[i]);
-    }
-    return;
-  }
-  if (ctx.in_adj[0].data) {
-    for (int64_t i = 0; i < n; ++i)
-      ctx.in_adj[0].data[i] += dout[i] * exp_x[i] + ctx.out2_adj;
-  }
-  // Parameter-dependent bound: rev lb_constrain adds ret.adj() straight
-  // through, summed only where one bound serves the whole container.
-  add_bound_adj(ctx, 1, dout, n);
+  bound::lower_backward(bound_args(ctx), bound_adjoints(ctx));
 }
-
-// rev ub_constrain(matrix, scalar, lp):
-//   exp_x stored; ret = ub - exp_x; lp += x.sum();
-//   bwd: x.adj += -ret.adj * exp_x + lp.adj
-void cupper_fwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
-  const double* x = ctx.in[0].data;
-  double* exp_x = ctx.scratch;
-  const Bound ub(ctx.in[1]);
-  if (has_inf(ub, n, kPosInf)) {
-    if (!ub.varies()) {
-      for (int64_t i = 0; i < n; ++i) ctx.out.data[i] = x[i];
-      ctx.out2.data[0] = 0.0;
-      return;
-    }
-    for (int64_t i = 0; i < n; ++i) {
-      exp_x[i] = std::exp(x[i]);
-      ctx.out.data[i] = ub[i] == kPosInf ? x[i] : ub[i] - exp_x[i];
-    }
-    ctx.out2.data[0] = masked_sum(x, ub.p, n, kPosInf);
-    return;
-  }
-  for (int64_t i = 0; i < n; ++i) {
-    exp_x[i] = std::exp(x[i]);
-    ctx.out.data[i] = ub[i] - exp_x[i];
-  }
-  ctx.out2.data[0] = seq_sum(x, n);
-}
+void cupper_fwd(KernelCtx& ctx) { bound::upper_forward(bound_args(ctx)); }
 void cupper_bwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
-  const double* exp_x = ctx.scratch;
-  const double* dout = ctx.out_adj_vec.data;
-  const Bound ub(ctx.in[1]);
-  if (has_inf(ub, n, kPosInf)) {
-    if (ctx.in_adj[0].data) {
-      if (!ub.varies())
-        for (int64_t i = 0; i < n; ++i) ctx.in_adj[0].data[i] += dout[i];
-      else
-        for (int64_t i = 0; i < n; ++i)
-          ctx.in_adj[0].data[i] +=
-              ub[i] == kPosInf ? dout[i] : -dout[i] * exp_x[i] + ctx.out2_adj;
-    }
-    if (ub.varies()) {
-      BoundAdj uba(ctx, 1);
-      for (int64_t i = 0; i < n; ++i)
-        if (ub[i] != kPosInf) uba.add(i, dout[i]);
-    }
-    return;
-  }
-  if (ctx.in_adj[0].data) {
-    for (int64_t i = 0; i < n; ++i)
-      ctx.in_adj[0].data[i] += -dout[i] * exp_x[i] + ctx.out2_adj;
-  }
-  add_bound_adj(ctx, 1, dout, n);
+  bound::upper_backward(bound_args(ctx), bound_adjoints(ctx));
 }
-
-// The stored inv_logit, by whichever rev overload this slot's length selects.
-inline void clu_inv_logit(const double* x, double* il, int64_t n) {
-  if (n == 1) {
-    // Scalar rev overload: sign-branching stan::math::inv_logit.
-    il[0] = stan::math::inv_logit(x[0]);
-    return;
-  }
-  // Matrix rev overload: Eigen's scalar logistic functor over a strided
-  // .val() expression: e/(1+e) with an inf guard, no sign branch.
-  for (int64_t i = 0; i < n; ++i) {
-    const double e = std::exp(x[i]);
-    il[i] = std::isinf(e) ? 1.0 : e / (1.0 + e);
-  }
-}
-
-// lub_constrain resolves each element by which of its bounds are infinite:
-// both -> identity, lower only -> the upper-bound transform, upper only ->
-// the lower-bound transform, neither -> the logit map. The jacobian follows,
-// contributing nothing, x, x, and log(diff) + logistic respectively.
-void clu_fwd_inf(KernelCtx& ctx, int64_t n, const double* x, double* il,
-                 const Bound& lb, const Bound& ub) {
-  double jac = 0.0;
-  for (int64_t i = 0; i < n; ++i) {
-    const bool li = lb[i] == kNegInf, ui = ub[i] == kPosInf;
-    if (li && ui) continue;
-    if (li || ui) {
-      jac += x[i];
-      continue;
-    }
-    const double nax = -std::abs(x[i]);
-    jac += std::log(ub[i] - lb[i]) + (nax - 2.0 * stan::math::log1p_exp(nax));
-  }
-  ctx.out2.data[0] = jac;
-  clu_inv_logit(x, il, n);
-  for (int64_t i = 0; i < n; ++i) {
-    const bool li = lb[i] == kNegInf, ui = ub[i] == kPosInf;
-    ctx.out.data[i] = li && ui ? x[i]
-                      : li     ? ub[i] - std::exp(x[i])
-                      : ui     ? std::exp(x[i]) + lb[i]
-                               : (ub[i] - lb[i]) * il[i] + lb[i];
-  }
-}
-
-void clu_bwd_inf(KernelCtx& ctx, int64_t n, const double* x, const double* il,
-                 const Bound& lb, const Bound& ub) {
-  const double* dout = ctx.out_adj_vec.data;
-  const double lp_adj = ctx.out2_adj;
-  BoundAdj lba(ctx, 1), uba(ctx, 2);
-  for (int64_t i = 0; i < n; ++i) {
-    const bool li = lb[i] == kNegInf, ui = ub[i] == kPosInf;
-    const double diff = ub[i] - lb[i];
-    if (ctx.in_adj[0].data)
-      ctx.in_adj[0].data[i] += li && ui ? dout[i]
-                               : li     ? -dout[i] * std::exp(x[i]) + lp_adj
-                               : ui ? dout[i] * std::exp(x[i]) + lp_adj
-                                    : dout[i] * diff * il[i] * (1.0 - il[i]) +
-                                          lp_adj * (1.0 - 2.0 * il[i]);
-    if (!li)
-      lba.add(i,
-              ui ? dout[i] : dout[i] * (1.0 - il[i]) - (1.0 / diff) * lp_adj);
-    if (!ui) uba.add(i, li ? dout[i] : dout[i] * il[i] + (1.0 / diff) * lp_adj);
-  }
-  lba.commit();
-  uba.commit();
-}
-
-// rev lub_constrain(matrix, scalar, scalar, lp):
-//   neg_abs_x = -x.abs();
-//   lp += (log(diff) + (neg_abs_x - 2*log1p_exp(neg_abs_x))).sum();
-//   inv_logit_x = inv_logit(x) stored; ret = diff*inv_logit_x + lb;
-//   bwd: x.adj += ret.adj*diff*il*(1-il) + lp.adj*(1-2*il)
-// lub_constrain requires lb < ub. With shared bounds an infinite one makes the
-// transform one-sided, and stan-math checks nothing; per-element bounds are
-// checked elementwise unless the shared one is infinite.
-void check_lub_bounds(const Bound& lb, const Bound& ub, int64_t n) {
-  if (!lb.varies() && lb[0] == kNegInf) return;
-  if (!ub.varies() && ub[0] == kPosInf) return;
-  const bool varies = lb.varies() || ub.varies();
-  for (int64_t i = 0; i < (varies ? n : 1); ++i)
-    if (!(lb[i] < ub[i]))
-      stan::math::check_less("lub_constrain",
-                             element_name("lb", varies, i, 0).c_str(), lb[i],
-                             ub[i]);
-}
-
-void clu_fwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
-  const double* x = ctx.in[0].data;
-  double* il = ctx.scratch;
-  const Bound lb(ctx.in[1]), ub(ctx.in[2]);
-  check_lub_bounds(lb, ub, n);
-  if (has_inf(lb, n, kNegInf) || has_inf(ub, n, kPosInf)) {
-    clu_fwd_inf(ctx, n, x, il, lb, ub);
-    return;
-  }
-  // Shared bounds make log(diff) loop-invariant, and std::log is opaque
-  // enough that only hoisting it by hand keeps a parameter block at one
-  // call rather than one per element.
-  const bool varies = lb.varies() || ub.varies();
-  const double diff0 = varies ? 0.0 : ub[0] - lb[0];
-  const double log_diff0 = varies ? 0.0 : std::log(diff0);
-  double jac = 0.0;
-  for (int64_t i = 0; i < n; ++i) {
-    const double nax = -std::abs(x[i]);
-    const double log_diff = varies ? std::log(ub[i] - lb[i]) : log_diff0;
-    jac += log_diff + (nax - 2.0 * stan::math::log1p_exp(nax));
-  }
-  ctx.out2.data[0] = jac;
-  clu_inv_logit(x, il, n);
-  for (int64_t i = 0; i < n; ++i)
-    ctx.out.data[i] = (varies ? ub[i] - lb[i] : diff0) * il[i] + lb[i];
-}
+void clu_fwd(KernelCtx& ctx) { bound::lower_upper_forward(bound_args(ctx)); }
 void clu_bwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
-  const double* il = ctx.scratch;
-  const double* dout = ctx.out_adj_vec.data;
-  const Bound lb(ctx.in[1]), ub(ctx.in[2]);
-  if (has_inf(lb, n, kNegInf) || has_inf(ub, n, kPosInf)) {
-    clu_bwd_inf(ctx, n, ctx.in[0].data, il, lb, ub);
-    return;
-  }
-  const bool varies = lb.varies() || ub.varies();
-  const double diff0 = varies ? 0.0 : ub[0] - lb[0];
-  if (ctx.in_adj[0].data) {
-    for (int64_t i = 0; i < n; ++i)
-      ctx.in_adj[0].data[i] +=
-          dout[i] * (varies ? ub[i] - lb[i] : diff0) * il[i] * (1.0 - il[i]) +
-          ctx.out2_adj * (1.0 - 2.0 * il[i]);
-  }
-  if (!varies) {
-    // rev lub_constrain bound adjoints, both bounds scalar:
-    //   lb.adj += (ret.adj*(1-il)).sum() - (1/diff)*lp.adj*N
-    //   ub.adj += (ret.adj*il).sum() + (1/diff)*lp.adj*N
-    // One diff for the whole container is what lets that overload fold N
-    // identical jacobian halves into a single multiply, and the fold does
-    // not round like N separate additions -- so this shape keeps exactly
-    // the arithmetic it was calibrated against.
-    const double nd = static_cast<double>(n);
-    const double one_over_diff = 1.0 / diff0;
-    if (ctx.in_adj[1].data) {
-      double s = 0.0;
-      for (int64_t i = 0; i < n; ++i) s += dout[i] * (1.0 - il[i]);
-      ctx.in_adj[1].data[0] += s + -one_over_diff * ctx.out2_adj * nd;
-    }
-    if (ctx.in_adj[2].data) {
-      double s = 0.0;
-      for (int64_t i = 0; i < n; ++i) s += dout[i] * il[i];
-      ctx.in_adj[2].data[0] += s + one_over_diff * ctx.out2_adj * nd;
-    }
-    return;
-  }
-  // A diff that varies denies that fold: the overloads that take at least
-  // one matrix bound build the term per element,
-  //   lb term = ret.adj*(1-il) + -(1/diff)*lp.adj
-  //   ub term = ret.adj*il     +  (1/diff)*lp.adj
-  // and a bound that is still shared reduces all N of them with .sum().
-  for (int k = 1; k <= 2; ++k) {
-    if (ctx.in_adj[k].data == nullptr) continue;
-    const bool is_lb = k == 1;
-    const Bound& b = is_lb ? lb : ub;
-    double lane = 0.0;
-    for (int64_t i = 0; i < n; ++i) {
-      const double half = 1.0 / (ub[i] - lb[i]) * ctx.out2_adj;
-      const double t =
-          dout[i] * (is_lb ? 1.0 - il[i] : il[i]) + (is_lb ? -half : half);
-      if (b.varies())
-        ctx.in_adj[k].data[i] += t;
-      else
-        lane += t;
-    }
-    if (!b.varies()) ctx.in_adj[k].data[0] += lane;
-  }
+  bound::lower_upper_backward(bound_args(ctx), bound_adjoints(ctx));
 }
 
 int64_t constrain_scratch(const Op& op, const Slot* slots) {
@@ -821,68 +470,16 @@ void register_structured(uint16_t opcode) {
                                                        : nullptr});
 }
 
-// offset_multiplier_constrain(x, mu, sigma, lp):
-//   ret = fma(sigma, x, mu)  -- std::fma, a real fused multiply-add, not
-//   contraction, so -ffp-contract=off does not change it;
-//   lp += multiply_log(size(x), sigma) when sigma is a SCALAR, else
-//   sum(log(sigma)).
-//
-// Written natively rather than replayed because this is the modern
-// non-centering idiom (`vector<offset=mu, multiplier=tau>[J] theta`), so
-// mu and sigma are usually parameters themselves and it sits on the hot
-// path. Each of mu and sigma is length 1 (broadcast) or length n, which may
-// be 0.
+// offset_multiplier_constrain is written natively rather than replayed
+// because this is the modern non-centering idiom
+// (`vector<offset=mu, multiplier=tau>[J] theta`), so mu and sigma are
+// usually parameters themselves and it sits on the hot path.
 void offset_mult_fwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
-  const double* x = ctx.in[0].data;
-  const double* mu = ctx.in[1].data;
-  const double* sg = ctx.in[2].data;
-  const bool mu_v = ctx.in[1].len != 1, sg_v = ctx.in[2].len != 1;
   check_offset_multiplier(ctx.in[1], ctx.in[2], matrix_rows(ctx));
-  for (int64_t i = 0; i < n; ++i)
-    ctx.out.data[i] = std::fma(sg[sg_v ? i : 0], x[i], mu[mu_v ? i : 0]);
-  if (sg_v) {
-    double s = 0.0;
-    for (int64_t i = 0; i < n; ++i) s += std::log(sg[i]);
-    ctx.out2.data[0] = s;
-  } else {
-    // multiply_log(N, sigma) = N * log(sigma), one call rather than N
-    // additions -- which is what stan-math does, and the difference is
-    // visible in the last bits.
-    ctx.out2.data[0] = (double)n * std::log(sg[0]);
-  }
+  bound::offset_multiplier_forward(bound_args(ctx));
 }
 void offset_mult_bwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
-  const double* x = ctx.in[0].data;
-  const double* sg = ctx.in[2].data;
-  const double* dout = ctx.out_adj_vec.data;
-  const bool mu_v = ctx.in[1].len != 1, sg_v = ctx.in[2].len != 1;
-  if (ctx.in_adj[0].data)
-    for (int64_t i = 0; i < n; ++i)
-      ctx.in_adj[0].data[i] += dout[i] * sg[sg_v ? i : 0];
-  if (ctx.in_adj[1].data) {
-    if (mu_v)
-      for (int64_t i = 0; i < n; ++i) ctx.in_adj[1].data[i] += dout[i];
-    else
-      ctx.in_adj[1].data[0] += seq_sum(dout, n);
-  }
-  if (ctx.in_adj[2].data) {
-    if (sg_v) {
-      // TWO accumulations, not one sum of two terms. stan-math builds the
-      // lp term (sum(log(sigma))) before the value (fma), so the reverse
-      // sweep contracts fma's contribution into sigma.adj first and the
-      // jacobian's second -- and a += b += c does not round like a += (b + c).
-      for (int64_t i = 0; i < n; ++i) {
-        ctx.in_adj[2].data[i] += dout[i] * x[i];
-        ctx.in_adj[2].data[i] += ctx.out2_adj / sg[i];
-      }
-    } else {
-      double s = 0.0;
-      for (int64_t i = 0; i < n; ++i) s += dout[i] * x[i];
-      ctx.in_adj[2].data[0] += s + ctx.out2_adj * (double)n / sg[0];
-    }
-  }
+  bound::offset_multiplier_backward(bound_args(ctx), bound_adjoints(ctx));
 }
 
 // sum_to_zero_matrix[N, M] is the two-axis form: (N-1)*(M-1) unconstrained

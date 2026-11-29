@@ -45,16 +45,27 @@ KIND_NAME = {"lp": "lp", "grad": "gradient", "wa": "outputs"}
 def _limit(kinds, truth):
     """The limits for one model: the default, or for each output kind the
     largest ledger bound against CmdStan of the entries without true values,
-    and the largest limit from the true value of the entries with them."""
+    and the largest limit from the true value of the entries with them, on
+    LEDGER_PLATFORM and on each platform with a larger one of its own."""
     over = []
     for kind in KINDS:
         cmdstan = [e["bound"] for label, e in kinds[kind] if label not in truth]
-        held = [v.truth_bound(truth[label]) for label, _ in kinds[kind]
-                if label in truth]
+        held = [truth[label] for label, _ in kinds[kind] if label in truth]
         if cmdstan:
             over.append(f"{KIND_NAME[kind]} {_count(max(cmdstan))}")
         if held:
-            over.append(f"{KIND_NAME[kind]} {_count(max(held))} from the true value")
+            here = max(v.truth_bound(e, LEDGER_PLATFORM) for e in held)
+            over.append(f"{KIND_NAME[kind]} {_count(here)} from the true value")
+            elsewhere = collections.defaultdict(list)
+            for platform in sorted({p for e in held
+                                    for p in e.get("platform_bounds", {})}
+                                   - {LEDGER_PLATFORM}):
+                there = max(v.truth_bound(e, platform) for e in held)
+                if there > here:
+                    elsewhere[there].append(platform)
+            for there, platforms in sorted(elsewhere.items()):
+                over.append(f"{KIND_NAME[kind]} {_count(there)} from the "
+                            f"true value on {' and '.join(platforms)}")
     return ", ".join(over) or str(v.DEFAULT_ULP_BOUND)
 
 
@@ -256,6 +267,12 @@ def stats():
         "testing_truth_over": str(sum(entry["bound"] > v.DEFAULT_ULP_BOUND
                                       for row in rows
                                       for entry in row["truth"].values())),
+        "testing_truth_platform": str(sum(bool(entry.get("platform_bounds"))
+                                          for row in rows
+                                          for entry in row["truth"].values())),
+        "testing_truth_platforms": ", ".join(sorted(
+            {platform for row in rows for entry in row["truth"].values()
+             for platform in entry.get("platform_bounds", {})})) or "none",
         "testing_models_no_wa": str(sum(bool(row["cells"][0])
                                         and not row["has_wa"] for row in rows)),
         **accuracy_stats(rows),

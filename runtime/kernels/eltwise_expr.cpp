@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <vector>
 
 namespace stanli {
 namespace {
@@ -554,12 +555,32 @@ void invlogit_fwd(KernelCtx& ctx) {
 }
 void invlogit_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  CMapA out_v(ctx.out.data, ctx.out.len);
-  if (ctx.out.len == 1)
-    ctx.in_adj[0].data[0] +=
-        ctx.out_adj * ctx.out.data[0] * (1.0 - ctx.out.data[0]);
-  else
-    dx_a(ctx, 0) += dout_a(ctx) * out_v * (1.0 - out_v);
+  const double* x = ctx.in[0].data;
+  const double* y = ctx.out.data;
+  if (ctx.out.len == 1) {
+    ctx.in_adj[0].data[0] += ctx.out_adj * logistic_slope(x[0], y[0]);
+    return;
+  }
+  // logistic_slope for every element: y * (1 - y) first, then the form from
+  // the tail where x needs it. The indices of those are gathered without a
+  // branch, so that a mix of the two mispredicts no branch.
+  const int64_t n = ctx.out.len;
+  thread_local std::vector<double> slope;
+  thread_local std::vector<int64_t> tail;
+  if (static_cast<int64_t>(slope.size()) < n) {
+    slope.resize(static_cast<size_t>(n));
+    tail.resize(static_cast<size_t>(n));
+  }
+  int64_t tails = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    slope[i] = y[i] * (1.0 - y[i]);
+    tail[tails] = i;
+    tails += !(x[i] < kLogisticSlopeFromTail);
+  }
+  for (int64_t k = 0; k < tails; ++k)
+    slope[tail[k]] = logistic_slope_from_tail(x[tail[k]]);
+  for (int64_t i = 0; i < n; ++i)
+    ctx.in_adj[0].data[i] += ctx.out_adj_vec.data[i] * slope[i];
 }
 void sqrtv_fwd(KernelCtx& ctx) { out_a(ctx) = in_a(ctx, 0).sqrt(); }
 void sqrtv_bwd(KernelCtx& ctx) {
@@ -761,8 +782,8 @@ bool mul_micro(const KernelCtx& ctx, std::vector<BwdMicro>& out) {
 }
 
 double logv_delta(double seed, double x, double) { return seed / x; }
-double invlogit_delta(double seed, double, double y) {
-  return seed * y * (1.0 - y);
+double invlogit_delta(double seed, double x, double y) {
+  return seed * logistic_slope(x, y);
 }
 double square_delta(double seed, double x, double) { return seed * 2.0 * x; }
 double log1m_delta(double seed, double x, double) { return seed / (x - 1.0); }

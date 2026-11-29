@@ -122,6 +122,35 @@ static void check_case(const std::string& tag, uint16_t opcode, int64_t out_len,
                     std::forward<F>(ref_fn), lp_ulp);
 }
 
+// inv_logit's value is Stan Math's, bit for bit, in both shapes; its
+// derivative is stanli's logistic_slope (optable.hpp), which keeps the digits
+// that Stan Math's y * (1 - y) loses, so it is held to the true slope, computed
+// with mpmath at 60 digits. The bound is the distance that we measured on macOS
+// arm64.
+static void check_inv_logit(const std::string& tag, int64_t out_len,
+                            const std::vector<double>& x,
+                            const std::vector<double>& true_slope) {
+  constexpr uint64_t kSlopeUlp = 1;
+  auto r = stanli::testutil::run_op_sum(stanli::OP_INV_LOGIT, out_len, {x},
+                                        {true}, {}, 0);
+  VecV v = mkv(x);
+  var lp = out_len == 1 ? stan::math::inv_logit(v(0))
+                        : stan::math::sum(stan::math::inv_logit(v));
+  expect_ulp_of(tag + " lp", r.value, lp.val(), lp.val(), 0);
+  stan::math::recover_memory();
+  uint64_t worst = 0;
+  for (size_t i = 0; i < x.size(); ++i) {
+    worst = std::max(worst, ulp_distance(r.grad[i], true_slope[i]));
+    expect_ulp(tag + " g" + std::to_string(i), r.grad[i], true_slope[i],
+               kSlopeUlp);
+  }
+  std::printf("ULP_MEASURE test_eltwise %s measured=%llu bound=%llu\n",
+              (tag == "inv_logit v"       ? "inv_logit_v"
+               : tag == "inv_logit v ulp" ? "inv_logit_v_ulp"
+                                          : "inv_logit_s"),
+              (unsigned long long)worst, (unsigned long long)kSlopeUlp);
+}
+
 static uint64_t layout_bits(double value) {
   uint64_t bits = 0;
   std::memcpy(&bits, &value, sizeof(bits));
@@ -1314,9 +1343,9 @@ int main() {
   check_case(
       "log v", OP_LOGV, N, {{1.5, 0.7, 0.4, 2.2}},
       [](auto& v) { return stan::math::sum(stan::math::log(v[0])); }, 16);
-  check_case("inv_logit v", OP_INV_LOGIT, N, {A}, [](auto& v) {
-    return stan::math::sum(stan::math::inv_logit(v[0]));
-  });
+  check_inv_logit("inv_logit v", N, A,
+                  {0.2350037122015944890693027, 0.1778944406468057064313372,
+                   0.1049935854035065173486242, 0.2444583116907458694700648});
   // inv_logit is the one unary whose container and scalar overloads compute
   // different expressions, so its two shapes need values that separate them.
   // -0.45 and -1.53 are points where Eigen's PACKET exp disagrees with libm's
@@ -1325,13 +1354,12 @@ int main() {
   // Matrix<var> overload gets. 1.1 and 2.0 are points where Eigen's logistic
   // functor, `e/(1+e)`, disagrees with stan's scalar `inv_logit`, `1/(1+e^-x)`
   // -- they fail if the vector shape is "simplified" to the scalar function.
-  check_case(
-      "inv_logit v ulp", OP_INV_LOGIT, N, {{-0.45, 2.0, 1.1, -1.53}},
-      [](auto& v) { return stan::math::sum(stan::math::inv_logit(v[0])); });
+  check_inv_logit("inv_logit v ulp", N, {-0.45, 2.0, 1.1, -1.53},
+                  {0.2377589599111293240508785, 0.1049935854035065173486242,
+                   0.1873698795475205780824091, 0.146311933606473445434527});
   // And the mirror of that last point: at length 1 the reference IS the
   // scalar function, so 1.1 fails here if the two shapes are unified.
-  check_case("inv_logit s", OP_INV_LOGIT, 1, {{1.1}},
-             [](auto& v) { return stan::math::inv_logit(v[0](0)); });
+  check_inv_logit("inv_logit s", 1, {1.1}, {0.1873698795475205780824091});
   check_case("sqrt v", OP_SQRT, N, {{0.5, 1.2, 2.0, 0.3}},
              [](auto& v) { return stan::math::sum(stan::math::sqrt(v[0])); });
   // sqrt at exactly zero, both shapes. d/dx sqrt(x) is 1/(2 sqrt(x)), which

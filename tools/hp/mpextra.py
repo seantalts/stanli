@@ -670,3 +670,14 @@ F.update({
     "gamma_p": lambda a, x: map2(reg_lower, a, x) if not (is_scalar(a) and is_scalar(x)) else reg_lower(a, x),
     "gamma_q": lambda a, x: map2(reg_upper, a, x) if not (is_scalar(a) and is_scalar(x)) else reg_upper(a, x),
 })
+
+
+def csr_matrix_times_vector(m, n, w, v, u, b):
+    """The m x n matrix with values w, 1-based column indices v and 1-based
+    row starts u (compressed sparse rows), times the vector b."""
+    w, b = flat(w), flat(b)
+    return Vec([mp.fsum(w[k] * b[v[k] - 1] for k in range(u[i] - 1, u[i + 1] - 1))
+                for i in range(m)])
+
+
+F.update({"csr_matrix_times_vector": csr_matrix_times_vector})

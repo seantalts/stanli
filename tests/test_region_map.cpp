@@ -2443,7 +2443,7 @@ void test_every_unary_in_lanes() {
     std::function<var(const var&)> ref;
   };
   const std::vector<Unary> unaries = {
-#define STANLI_TEST_UNARY(code, fn, from_out, pullback) \
+#define STANLI_TEST_UNARY(code, fn, reads, pullback) \
   {stanli::Program::code, #fn, [](const var& x) { return stan::math::fn(x); }},
       STANLI_PROGRAM_UNARY_LIST(STANLI_TEST_UNARY)
 #undef STANLI_TEST_UNARY
@@ -2498,10 +2498,31 @@ void test_every_unary_in_lanes() {
       var lp = 0.0;
       for (int i = 0; i < n; ++i) lp += u.ref(x + a);
       lp.grad();
-      const double want_lp = lp.val(), want_da = a.adj();
+      double want_lp = lp.val(), want_da = a.adj();
       stan::math::recover_memory();
-      expect_ulp(what + " lp", got.lp, want_lp);
-      expect_ulp(what + " d/da", got.grad[0], want_da);
+      if (u.fn == "inv_logit") {
+        // stanli forms inv_logit's slope from q = t / (1 + t)
+        // (logistic_slope in optable.hpp), so these rows hold the true
+        // 33 inv_logit(x) and its derivative, computed with mpmath; Stan
+        // Math's y * (1 - y) gives 0 at x = 40.
+        want_lp = x == -1.0  ? 8.875066905209838984711745
+                  : x == 0.0 ? 16.5
+                             : 32.99999999999999985980431;
+        want_da = x == -1.0  ? 6.488193796968901133735016
+                  : x == 0.0 ? 8.25
+                             : 1.401956904246224356546628e-16;
+      }
+      // The true inv_logit rows add 33 rounded terms: measured 3 ULP.
+      const int64_t budget = u.fn == "inv_logit" ? 3 : 2;
+      expect_ulp(what + " lp", got.lp, want_lp, budget);
+      expect_ulp(what + " d/da", got.grad[0], want_da, budget);
+      if (u.fn == "inv_logit")
+        std::printf("ULP_MEASURE test_region_map %s measured=%lld bound=%lld\n",
+                    ("inv_logit_" + std::to_string(x)).c_str(),
+                    (long long)std::max(
+                        std::llabs(ulp_key(got.lp) - ulp_key(want_lp)),
+                        std::llabs(ulp_key(got.grad[0]) - ulp_key(want_da))),
+                    (long long)budget);
       check(got.grad[1] == 0.0, what + ": d/db is zero");
     }
   }

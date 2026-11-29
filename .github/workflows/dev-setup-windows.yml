@@ -183,6 +183,13 @@ jobs:
           source tools/build_jobs.sh
           ctest --test-dir build --timeout 600 --parallel "$(stanli_detect_build_jobs)" --output-on-failure ${{ matrix.ctest_args }}
 
+      # ctest hides the output of a passing test. These lines give the distance
+      # that each ULP bound measured on this platform.
+      - name: Measured ULP distances
+        if: always()
+        shell: msys2 {0}
+        run: grep -h '^ULP_MEASURE' build/Testing/Temporary/LastTest.log || true
+
       - name: C++ cache statistics
         if: always()
         shell: msys2 {0}

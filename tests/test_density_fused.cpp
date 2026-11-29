@@ -3,10 +3,16 @@
 // can replace. Every activity mask, both propto settings, every scalar/vector
 // shape, the elementwise variant, and edge values; the two paths must agree
 // on rejections (same message) and be within the ULP limit of the density
-// (2 for normal and cauchy, 0 for the rest).
+// (2 for normal and cauchy, 0 for the rest). The summed value of more than
+// one element is the exception: the fused kernels add the elements' terms
+// pairwise, so it is held to the exact sum of the terms instead
+// (summed_value_within_bound), and its true value is checked in
+// test_sum_accuracy.
 #include "../runtime/kernels/density_fused.hpp"
 
 #include "expect.hpp"
+
+#include <stan/math/prim/fun/constants.hpp>
 
 #include <stanli/density_registry.hpp>
 #include <stanli/kernel_types.hpp>
@@ -81,6 +87,9 @@ struct Tally {
   long cases = 0, rejected = 0;
   double worst = 0;
   double worst_by_mask[16] = {};
+  // The largest distance of a summed value from the exact sum of its terms,
+  // as a fraction of the distance that the check allows.
+  double summed_worst = 0;
 };
 
 // `describe` prints the case after "FAIL <name> ".
@@ -194,6 +203,8 @@ struct Spec {
   int copy_into_y;  // argument whose first value y[0] takes 15% of the time
   Perturb perturb;
   std::vector<double> bad[4];
+  // The sum of the magnitudes of the parts of one element's log density.
+  double (*parts)(const double* a);
 };
 
 void listed_bad_value(const Spec& spec, std::mt19937_64& rng, Args& args) {
@@ -235,29 +246,32 @@ void student_t_bad_value(const Spec&, std::mt19937_64& rng, Args& a) {
     a[3][0] = kNaN;
 }
 
-const Plan kThreeArgs{3,
-                      1e200,
-                      1e-200,
-                      {1, 2, 3, 5, 8, 17, 64, 128, 129, 600, 1000},
-                      12,
-                      {{3, 5, 1},
-                       {1, 4, 2},
-                       {2, 2, 3},
-                       {0, 3, 3},
-                       {0, 1, 1},
-                       {1, 1, 0},
-                       {0, 0, 0}},
-                      {0.5, 0.1, 1.3},
-                      {0u, 7u, 0x87u, 0x80u, 0x85u},
-                      {7u, 5u, 0u},
-                      20000,
-                      0.6,
-                      {0u, 7u, 0x87u, 0x80u, 0x85u, 0x02u}};
+// The sizes over 64 that are not multiples of 4 (65, 67, 129, 131, 1001) end
+// the fused kernels' block sum on a part of a block and of a packet.
+const Plan kThreeArgs{
+    3,
+    1e200,
+    1e-200,
+    {1, 2, 3, 5, 8, 17, 64, 65, 67, 128, 129, 131, 600, 1000, 1001},
+    12,
+    {{3, 5, 1},
+     {1, 4, 2},
+     {2, 2, 3},
+     {0, 3, 3},
+     {0, 1, 1},
+     {1, 1, 0},
+     {0, 0, 0}},
+    {0.5, 0.1, 1.3},
+    {0u, 7u, 0x87u, 0x80u, 0x85u},
+    {7u, 5u, 0u},
+    20000,
+    0.6,
+    {0u, 7u, 0x87u, 0x80u, 0x85u, 0x02u}};
 
 const Plan kFourArgs{4,
                      1e100,
                      1e-100,
-                     {1, 2, 3, 5, 8, 17, 64, 600, 1000},
+                     {1, 2, 3, 5, 8, 17, 64, 65, 67, 131, 600, 1000, 1001},
                      8,
                      {{3, 1, 5, 1},
                       {1, 4, 2, 1},
@@ -282,6 +296,41 @@ using stanli::dens::lognormal_lpdf_fwd_gen;
 using stanli::dens::normal_lpdf_fwd_gen;
 using stanli::dens::student_t_lpdf_fwd_gen;
 
+// The parts of each density, as the fused kernels add them for one element.
+// A part that is not finite counts as zero: either propto drops it or the
+// value is not finite and is compared bit for bit.
+double mag(double x) { return std::isfinite(x) ? std::abs(x) : 0.0; }
+double normal_parts(const double* a) {
+  const double z = (a[0] - a[1]) / a[2];
+  return mag(0.5 * z * z) + mag(stan::math::NEG_LOG_SQRT_TWO_PI) +
+         mag(std::log(a[2]));
+}
+double cauchy_parts(const double* a) {
+  const double z = (a[0] - a[1]) / a[2];
+  return mag(std::log1p(z * z)) + stan::math::LOG_PI + mag(std::log(a[2]));
+}
+double lognormal_parts(const double* a) {
+  const double z = (std::log(a[0]) - a[1]) / a[2];
+  return mag(stan::math::NEG_LOG_SQRT_TWO_PI) + mag(0.5 * z * z) +
+         mag(std::log(a[2])) + mag(std::log(a[0]));
+}
+double beta_parts(const double* a) {
+  return mag(std::lgamma(a[1])) + mag(std::lgamma(a[2])) +
+         mag((a[1] - 1) * std::log(a[0])) +
+         mag((a[2] - 1) * std::log1p(-a[0])) + mag(std::lgamma(a[1] + a[2]));
+}
+double gamma_parts(const double* a) {
+  return mag(std::lgamma(a[1])) + mag(a[1] * std::log(a[2])) +
+         mag((a[1] - 1) * std::log(a[0])) + mag(a[2] * a[0]);
+}
+double student_t_parts(const double* a) {
+  const double z = (a[0] - a[2]) / a[3];
+  return mag((a[1] + 1) / 2 * std::log1p(z * z / a[1])) +
+         stan::math::LOG_SQRT_PI + mag(std::lgamma((a[1] + 1) / 2)) +
+         mag(std::lgamma(a[1] / 2)) + 0.5 * mag(std::log(a[1])) +
+         mag(std::log(a[3]));
+}
+
 const Spec kSpecs[] = {
     {"normal_lpdf",
      normal_lpdf_fwd_gen,
@@ -292,7 +341,8 @@ const Spec kSpecs[] = {
      {},
      1,
      listed_bad_value,
-     {{kNaN}, {kInf, kNaN}, {0.0, -1.5, kNaN, kInf}}},
+     {{kNaN}, {kInf, kNaN}, {0.0, -1.5, kNaN, kInf}},
+     normal_parts},
     {"cauchy_lpdf",
      cauchy_lpdf_fwd_gen,
      &kThreeArgs,
@@ -302,7 +352,8 @@ const Spec kSpecs[] = {
      {},
      1,
      listed_bad_value,
-     {{kNaN}, {kInf, kNaN}, {0.0, -1.5, kNaN, kInf}}},
+     {{kNaN}, {kInf, kNaN}, {0.0, -1.5, kNaN, kInf}},
+     cauchy_parts},
     {"lognormal_lpdf",
      lognormal_lpdf_fwd_gen,
      &kThreeArgs,
@@ -314,7 +365,8 @@ const Spec kSpecs[] = {
      listed_bad_value,
      {{kNaN, -1.5, -1e-300, -kInf},
       {kInf, kNaN, -kInf},
-      {0.0, -1.5, kNaN, kInf}}},
+      {0.0, -1.5, kNaN, kInf}},
+     lognormal_parts},
     {"beta_lpdf",
      beta_lpdf_fwd_gen,
      &kThreeArgs,
@@ -326,7 +378,8 @@ const Spec kSpecs[] = {
      listed_bad_value,
      {{kNaN, -0.1, 1.5, kInf},
       {0.0, -1.5, kNaN, kInf},
-      {0.0, -1.5, kNaN, kInf}}},
+      {0.0, -1.5, kNaN, kInf}},
+     beta_parts},
     {"gamma_lpdf",
      gamma_lpdf_fwd_gen,
      &kThreeArgs,
@@ -338,7 +391,8 @@ const Spec kSpecs[] = {
      listed_bad_value,
      {{kNaN, 0.0, -1.5, kInf},
       {0.0, -1.5, kNaN, kInf},
-      {0.0, -1.5, kNaN, kInf}}},
+      {0.0, -1.5, kNaN, kInf}},
+     gamma_parts},
     {"student_t_lpdf",
      student_t_lpdf_fwd_gen,
      &kFourArgs,
@@ -348,7 +402,8 @@ const Spec kSpecs[] = {
      {},
      2,
      student_t_bad_value,
-     {}},
+     {},
+     student_t_parts},
 };
 
 struct Runner {
@@ -360,10 +415,73 @@ struct Runner {
     return draw(rng, spec.kind[k], spec.plan->big, spec.plan->tiny);
   }
 
+  // The summed value of more than one element is not Stan Math's bit for
+  // bit: the fused kernel adds each element's term pairwise, where Stan Math
+  // adds each part of the density over all elements first. Hold it to the
+  // exact sum of the per-element values of the elementwise form, which are
+  // Stan Math's scalar calls bit for bit (checked by the elementwise cases).
+  // It may be as far from that sum as Stan Math's value is, plus the bound
+  // of a pairwise sum, (2 + log2 n) ULP of the sum of the terms' magnitudes,
+  // plus 4 ULP of the sum of the parts' magnitudes for rounding inside each
+  // term, where the vector form takes Eigen's packet log and the scalar form
+  // std::log. When the sum of the per-element values is finite, the fused
+  // value must be finite and within that bound, whatever Stan Math gives:
+  // Stan Math's value can overflow where the sum of the terms does not (it
+  // multiplies the sum of beta * y over the elements by their count before
+  // dividing by it). Otherwise the value must be Stan Math's bit for bit.
+  // Returns Bitwise for that case, and for a single element.
+  enum class Summed { Bitwise, Within, Outside };
+  Summed summed_value_check(const Args& args, unsigned variant,
+                            const Outcome& stan, const Outcome& fused) {
+    size_t n = 0;
+    for (int k = 0; k < arity(); ++k) n = std::max(n, args[k].size());
+    if (n < 2) return Summed::Bitwise;
+    const std::vector<double>* a[4] = {&args[0], &args[1], &args[2], &args[3]};
+    const Outcome each = run(spec.forward, a, arity(), variant | 0x40u,
+                             static_cast<int64_t>(n), true);
+    if (each.threw) return Summed::Bitwise;
+    ExactSum exact;
+    double plain = 0, terms = 0, parts = 0;
+    for (size_t i = 0; i < n; ++i) {
+      exact.add(each.out[i]);
+      plain += each.out[i];
+      terms += std::abs(each.out[i]);
+      double one[4];
+      for (int k = 0; k < arity(); ++k)
+        one[k] = (*a[k])[args[k].size() == 1 ? 0 : i];
+      parts += spec.parts(one);
+    }
+    const double want = exact.value(), got = fused.out[0];
+    if (!std::isfinite(plain)) return Summed::Bitwise;
+    if (got == want) return Summed::Within;
+    if (!std::isfinite(got)) return Summed::Outside;
+    const auto spacing = [](double x) { return std::nextafter(x, kInf) - x; };
+    const double slack =
+        std::isfinite(stan.out[0]) ? std::abs(stan.out[0] - want) : 0.0;
+    const double bound =
+        slack + (2 + std::ceil(std::log2((double)n))) * spacing(terms) +
+        4 * spacing(parts);
+    const double used = std::abs(got - want) / bound;
+    tally.summed_worst = std::max(tally.summed_worst, used);
+    return used <= 1 ? Summed::Within : Summed::Outside;
+  }
+
   void one_case(const Args& args, unsigned variant, int64_t n_out) {
     const std::vector<double>* a[4] = {&args[0], &args[1], &args[2], &args[3]};
-    const Outcome s = run(spec.forward, a, arity(), variant, n_out, false);
+    Outcome s = run(spec.forward, a, arity(), variant, n_out, false);
     const Outcome f = run(spec.forward, a, arity(), variant, n_out, true);
+    if ((variant & 0x40u) == 0 && !s.threw && !f.threw) {
+      const Summed summed = summed_value_check(args, variant, s, f);
+      if (summed == Summed::Outside) {
+        ++failures;
+        if (failures < 20)
+          std::printf(
+              "FAIL %s variant=0x%x: summed value %.17g outside the "
+              "bound of the sum of its terms\n",
+              spec.name, variant, f.out[0]);
+      }
+      if (summed != Summed::Bitwise) s.out[0] = f.out[0];
+    }
     compare(spec.name, tally, variant & ((1u << arity()) - 1), s, f,
             spec.max_ulp, [&] {
               std::printf("variant=0x%x sizes", variant);
@@ -622,9 +740,42 @@ bool cut_points_within_sum_bound(const std::vector<int>& y,
   return true;
 }
 
+// The summed value adds the observations' terms pairwise, where Stan Math
+// adds them in Eigen's reduction order. Hold it to the exact sum of Stan
+// Math's value for each observation alone: it may be as far from that sum as
+// Stan Math's value is, plus (2 + log2 n) ULP of the sum of the terms'
+// magnitudes. A value that is not finite is compared bit for bit.
+bool value_within_sum_bound(const std::vector<int>& y,
+                            const std::vector<double>& lambda,
+                            const std::vector<double>& cuts, unsigned variant,
+                            const Outcome& stan, const Outcome& fused,
+                            Tally& tally) {
+  const size_t n = y.size();
+  if (n < 2 || !std::isfinite(fused.out[0]) || !std::isfinite(stan.out[0]))
+    return false;
+  ExactSum exact;
+  double terms = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const Outcome one =
+        run_ordered_logistic({y[i]}, {lambda[i]}, cuts, variant, false);
+    if (one.threw || !std::isfinite(one.out[0])) return false;
+    exact.add(one.out[0]);
+    terms += std::abs(one.out[0]);
+  }
+  const double want = exact.value();
+  const double spacing = std::nextafter(terms, kInf) - terms;
+  const double bound = std::abs(stan.out[0] - want) +
+                       (2 + std::ceil(std::log2((double)n))) * spacing;
+  const double used = std::abs(fused.out[0] - want) / bound;
+  if (fused.out[0] != want)
+    tally.summed_worst = std::max(tally.summed_worst, used);
+  return fused.out[0] == want || used <= 1;
+}
+
 // A shared cutpoint vector with scalar and vector locations, cutpoint counts
 // from 0 to 10, both propto settings, edge values and rejections. Bitwise,
-// except for cut-point partials within the bound of a running sum (above).
+// except for cut-point partials within the bound of a running sum and the
+// summed value within the bound of a pairwise sum (above).
 void ordered_logistic_cases(Tally& tally) {
   std::mt19937_64 rng(20251005);
   std::uniform_real_distribution<double> u(0, 1);
@@ -650,6 +801,9 @@ void ordered_logistic_cases(Tally& tally) {
           f.scratch.begin() + static_cast<std::ptrdiff_t>(first + cuts.size()),
           s.scratch.begin() + static_cast<std::ptrdiff_t>(first));
     }
+    if (!s.threw && !f.threw && y.size() == lambda.size() &&
+        value_within_sum_bound(y, lambda, cuts, variant, s, f, tally))
+      s.out[0] = f.out[0];
     compare("ordered_logistic_lpmf", tally, variant & 1u, s, f, 0, describe);
   };
 
@@ -711,6 +865,9 @@ void print_tally(const char* name, const Tally& tally, int masks) {
   for (int m = 0; m < masks; ++m) std::printf(" %g", tally.worst_by_mask[m]);
   std::printf("\n%s: %ld cases, %ld rejected, max ULP %g\n", name, tally.cases,
               tally.rejected, tally.worst);
+  print_ulp_measure("test_density_fused",
+                    std::string(name) + " summed value, fraction of bound",
+                    tally.summed_worst, 1);
 }
 
 template <class Run>

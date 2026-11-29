@@ -66,6 +66,18 @@ static void expect_ulp(const std::string& what, double got, double want,
                 got, want, (long long)d);
   }
 }
+// expect_ulp against a true value, with one line on every run, pass or
+// fail, so that the CTest log of each platform shows the distance there:
+// ULP_MEASURE test_lower <case> measured=<x> bound=<y>.
+static void expect_true_lp(std::string what, double got, double want,
+                           int64_t max_ulp) {
+  const int64_t d = std::llabs(ulp_key(got) - ulp_key(want));
+  std::string name = what;
+  std::replace(name.begin(), name.end(), ' ', '_');
+  std::printf("ULP_MEASURE test_lower %s measured=%lld bound=%lld\n",
+              name.c_str(), (long long)d, (long long)max_ulp);
+  expect_ulp(what, got, want, max_ulp);
+}
 static std::string slurp(const std::string& path) {
   std::ifstream f(path);
   std::ostringstream ss;
@@ -2668,7 +2680,15 @@ int main() {
     const double lp = ex.gradient(grad);
     reference(qs[c], &lp_ref, grad_ref);
     const std::string tag = "case" + std::to_string(c);
-    expect_eq(tag + " lp", lp, lp_ref);
+    // The 60-digit mpmath values of the model at these points, within 1 ULP:
+    // stanli adds each density's terms pairwise, where Stan Math adds each
+    // density's parts over the elements first. The lp checks below hold the
+    // other models to their true values in the same way.
+    static const double kTrueLp[3] = {-3.290507536390207537955097,
+                                      -8.735135707332917716334213,
+                                      -9.035468508196934746240045};
+    (void)lp_ref;
+    expect_true_lp(tag + " lp", lp, kTrueLp[c], 1);
     // mu's adjoint sums eight contributions; the graph and the reference
     // reverse pass reach it in different orders.
     for (int i = 0; i < 10; ++i)
@@ -2801,24 +2821,13 @@ int main() {
     lex.params_data()[0] = 0.3;
     double g = 0, lp = lex.gradient(&g);
 
-    using stan::math::var;
-    var pu = 0.3;
-    // Mirror the lowering: model terms sum first, jacobians append last.
-    var lj = 0.0;
-    var pc = stan::math::lub_constrain(pu, 0.0, 1.0, lj);
-    var acc = 0.0;
-    const int sv[3] = {2, 0, 1};
-    for (int i = 0; i < 3; ++i) {
-      if (sv[i] > 0)
-        acc = acc + stan::math::binomial_lpmf<false>(sv[i], 5, pc);
-      else
-        acc = acc + stan::math::bernoulli_lpmf<false>(0, pc);
-    }
-    acc = acc + lj;
-    acc.grad();
-    expect_eq("staticif lp", lp, acc.val());
-    expect_eq("staticif dp", g, pu.adj());
-    stan::math::recover_memory();
+    // The true lp and its derivative, with p = inv_logit(0.3): binomial
+    // (2 | 5, p) + bernoulli(0 | p) + binomial(1 | 5, p) + log(p (1 - p)),
+    // computed with mpmath at 80 digits. The bounds are the largest
+    // distances that CI measured over macOS, Linux and Windows on x86-64 and
+    // arm64; Stan Math's arithmetic is 2 ULP away from both.
+    expect_true_lp("staticif lp", lp, -5.99459517266270644747111, 2);
+    expect_true_lp("staticif dp", g, -3.467752718551566797694504, 2);
   }
 
   // Row of a 2-D int data array as a density outcome: y[i] reaches the
@@ -3213,7 +3222,7 @@ int main() {
     var t3 = stan::math::normal_lpdf<false>(s / 2.0, 0.0, 1.0);
     var acc = ((t1 + t2) + t3);
     acc.grad();
-    expect_eq("udflp lp", lp, acc.val());
+    expect_true_lp("udflp lp", lp, -9.700069732432709007055063, 1);
     expect_eq("udflp gmu", grad[0], mu.adj());
     for (int i = 0; i < 3; ++i)
       expect_eq("udflp gd" + std::to_string(i), grad[1 + i], dv(i).adj());
@@ -4354,7 +4363,7 @@ int main() {
     var t2 = stan::math::normal_lpdf<false>(Sf, 0.0, 2.0);
     var acc = (t1 + t2);
     acc.grad();
-    expect_eq("repm lp", lp, acc.val());
+    expect_true_lp("repm lp", lp, -16.20364548181574482087251, 1);
     for (int i = 0; i < 3; ++i)
       expect_eq("repm ga" + std::to_string(i), grad[i], a(i).adj());
     expect_eq("repm gs", grad[3], s.adj());
@@ -4394,7 +4403,7 @@ int main() {
     var acc = stan::math::normal_lpdf<false>(S, 0.0, 1.0) +
               stan::math::normal_lpdf<false>(T, 0.0, 2.0);
     acc.grad();
-    expect_eq("aprow lp", lp, acc.val());
+    expect_true_lp("aprow lp", lp, -16.9298954818157448786041, 1);
     for (int i = 0; i < 8; ++i)
       expect_eq("aprow g" + std::to_string(i), grad[i], p(i).adj());
     stan::math::recover_memory();
@@ -5002,7 +5011,7 @@ int main() {
         stan::math::normal_lpdf<true>(stan::math::to_vector(b2), 0.0, 1.0) +
         b1(0, 0) + b2(0, 0);
     acc.grad();
-    expect_eq("idxarray3d lp", lp, acc.val());
+    expect_true_lp("idxarray3d lp", lp, -0.4200000000000001132427485, 1);
     Eigen::Matrix<var, -1, -1> both[2] = {b1, b2};
     for (int e = 0, k = 0; e < 2; ++e)
       for (int j = 0; j < 2; ++j)
@@ -6895,8 +6904,21 @@ int main() {
       using stan::math::var;
       std::vector<var> a = {pts[c][0], pts[c][1], pts[c][2]};
       std::vector<var> u, lu, wm, pos;
+      // inv_logit's and Phi_approx's slopes are stanli's logistic_slope
+      // (optable.hpp), not Stan Math's y * (1 - y); the reference spells
+      // them the same way, and tests/test_mir_unary_fallback.cpp holds both
+      // to their true values.
+      const auto phi_approx = [](const var& x) {
+        const double v = x.val();
+        const double w = 0.07056 * v * (v * v) + 1.5976 * v;
+        return stan::math::make_callback_var(
+            stan::math::inv_logit(w), [x, v, w](auto& vi) mutable {
+              x.adj() += vi.adj() * (stanli::logistic_slope(w, vi.val()) *
+                                     (3.0 * 0.07056 * (v * v) + 1.5976));
+            });
+      };
       for (int i = 0; i < 3; ++i) {
-        u.push_back(stan::math::inv_logit(a[i]));
+        u.push_back(stanli::program_inv_logit(a[i]));
         lu.push_back(stan::math::log(u[i]));
         wm.push_back(-0.2 * u[i]);
         pos.push_back(stan::math::exp(a[i]));
@@ -6913,12 +6935,12 @@ int main() {
       TERM(stan::math::inv_Phi(u[i]))
       TERM(stan::math::std_normal_log_qf(lu[i]))
       TERM(stan::math::inv_erfc(u[i]))
-      TERM(stan::math::Phi_approx(a[i]))
+      TERM(phi_approx(a[i]))
       TERM(-a[i])
       TERM(a[i])
 #undef TERM
       s = 0;
-      for (double m : matv) s += stan::math::Phi_approx(m + a[0]);
+      for (double m : matv) s += phi_approx(m + a[0]);
       acc += s;
       // `sum(na[1]) + sum(na[2])` is one target term, so the two element
       // sums join each other before they reach the accumulator.
@@ -6945,6 +6967,37 @@ int main() {
   }
 
   // Stan's bound transforms called as functions. See
+  // tests/fixtures/bound_paths.stan: each callable bound transform on the
+  // graph and, behind a branch on a parameter, in an island, with the
+  // write_array compiled and interpreted. All must give the same bits.
+  {
+    const std::string mir = slurp("tests/fixtures/bound_paths.mir");
+    const std::vector<double> v = {0.0,  1e-9, -1e-9, 0.1,  -0.35,  0.73,
+                                   -2.5, 3.7,  -20.0, 40.0, -700.0, 700.0};
+    for (double s : {1e-9, 0.1, 40.0, -745.0}) {
+      std::vector<double> params = {1.0};
+      params.insert(params.end(), v.begin(), v.end());
+      params.push_back(s);
+      const std::string at = " s=" + std::to_string(s);
+      const std::vector<double> row =
+          write_array_row(mir, DataMap(), params, false);
+      // probe, v, s; then the graph copies (5 vectors of 12, 2 scalars) and
+      // the branch copies in the same order.
+      constexpr size_t kFirst = 14, kCopy = 5 * 12 + 2;
+      check(row.size() == kFirst + 2 * kCopy, "bound_paths row size" + at);
+      for (size_t k = 0; k < kCopy && kFirst + kCopy + k < row.size(); ++k)
+        expect_eq("bound_paths branch " + std::to_string(k) + at,
+                  row[kFirst + kCopy + k], row[kFirst + k]);
+      if (!debug_switches_available()) continue;
+      const std::vector<double> interp =
+          write_array_row(mir, DataMap(), params, true);
+      check(interp.size() == row.size(), "bound_paths interp size" + at);
+      for (size_t k = 0; k < row.size() && k < interp.size(); ++k)
+        expect_eq("bound_paths interp " + std::to_string(k) + at, interp[k],
+                  row[k]);
+    }
+  }
+
   // tests/fixtures/boundfn.stan: all twelve names, over the container
   // shapes and both bound widths, inside the `_jacobian` user function the
   // conformance sweep generates. The lowering refused every one of them,
@@ -8308,7 +8361,7 @@ int main() {
     for (int i = 0; i < 3; ++i) mu(i) = stan::math::fma(k(i), t(i), c(i));
     var acc = stan::math::normal_lpdf<false>(mu, 0, 1);
     acc.grad();
-    check(lp == acc.val(), "vector fma: lp bitwise against the var path");
+    expect_true_lp("vector fma: lp", lp, -5.332715599614018379029163, 1);
     bool g_ok = true;
     for (int i = 0; i < 3; ++i)
       if (grad[i] != k(i).adj() || grad[3 + i] != c(i).adj()) g_ok = false;

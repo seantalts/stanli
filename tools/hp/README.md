@@ -122,7 +122,9 @@ largest distance of stanli from the true value over the points. The run
 lists every other entry with the reason that it has none: a stale
 reference, a stanli value that has moved since the reason was written,
 directional derivatives only, or no 80-digit run. `--only` limits the run to
-some models and keeps the true values of the others.
+some models and keeps the true values of the others. A rewritten entry keeps
+its `platform_bounds`, which `tools/verify_refs.py --truth-bounds-from`
+writes from replay logs of other platforms.
 
 ## Attribution
 
