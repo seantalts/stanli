@@ -541,7 +541,7 @@ void test_ode_program() {
 // mpmath at 80 digits. Every route (graph kernel, MIR on doubles and on
 // vars) must give the same bits, and the graph's value and derivative are
 // held to the true ones in ULP of their own size. Each bound is the largest
-// distance that we measured on macOS arm64.
+// distance that we measured on the CI platforms.
 struct UnaryTruth {
   const char* name;
   uint16_t opcode;
@@ -644,6 +644,7 @@ void test_own_formula_true_values() {
     if (name == "inv_cloglog") return 6;
     if (name == "inv_logit") return 1;
     if (name == "atanh") return 1;
+    if (name == "expm1") return 1;  // 0 on macOS, 1 on Linux and Windows
     return 0;
   };
   constexpr uint64_t kValueUlp = 1;
