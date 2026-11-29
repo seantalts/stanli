@@ -259,10 +259,24 @@ double probe(const std::string& name) {
   return 0.37;
 }
 
+// The functions whose derivative or value stanli forms differently from Stan
+// Math, to keep digits that Stan Math's formula loses. Their routes are held
+// to each other here, and to the true values in
+// test_own_formula_true_values.
+bool own_formula(const std::string& name) {
+  for (const char* own : {"asin", "acos", "atanh", "acosh", "asinh"})
+    if (name == own) return true;
+  return false;
+}
+
+Observation graph(uint16_t opcode, double x, std::optional<double> seed);
+
 template <class Oracle>
 void check_row(const std::string& name, uint16_t opcode, double x,
                std::optional<double> seed, Oracle&& oracle) {
-  const Observation want = stan(x, seed, std::forward<Oracle>(oracle));
+  const Observation want = own_formula(name)
+                               ? graph(opcode, x, seed)
+                               : stan(x, seed, std::forward<Oracle>(oracle));
   Observation want_double = want;
   want_double.gradient = 0;
   expect_same(name + " MIR<double>", mir_double(name, x, seed), want_double);
@@ -518,6 +532,118 @@ void test_ode_program() {
 
 }  // namespace
 
+// The unary functions whose derivative (or, for inv_cloglog, value) stanli
+// forms in a way that keeps its digits where Stan Math's formula loses them:
+// 1 - x*x near |x| = 1, x*x +- 1 past 1e154, y + 1 for expm1 near y = -1,
+// y * (1 - y) for a logistic y near 1, and 1 - exp(-exp(x)) for small exp(x).
+// Each row holds x, the true value and the true derivative, computed with
+// mpmath at 80 digits. Every route (graph kernel, MIR on doubles and on
+// vars) must give the same bits, and the graph's value and derivative are
+// held to the true ones in ULP of their own size. Each bound is the largest
+// distance that we measured on macOS arm64.
+struct UnaryTruth {
+  const char* name;
+  uint16_t opcode;
+  double x, value, derivative;
+};
+
+uint64_t ulps_apart(double a, double b) {
+  if (a == b) return 0;
+  if (std::isnan(a) || std::isnan(b) || std::signbit(a) != std::signbit(b))
+    return std::numeric_limits<uint64_t>::max();
+  const uint64_t x = bits(a), y = bits(b);
+  return x > y ? x - y : y - x;
+}
+
+void test_own_formula_true_values() {
+  const UnaryTruth rows[] = {
+      {"asin", stanli::OP_ASIN, 0.37, 0.3790090206959508092947441,
+       1.076389472867710966484465},
+      {"asin", stanli::OP_ASIN, 0.9999999990686774, 1.570753168422018114212193,
+       23170.47501131558589084542},
+      {"asin", stanli::OP_ASIN, -0.9999999990686774,
+       -1.570753168422018114212193, 23170.47501131558589084542},
+      {"asin", stanli::OP_ASIN, 0.9999999999999998, 1.570796305721472363784305,
+       47453132.81212577907873098},
+      {"asin", stanli::OP_ASIN, -0.999, -1.526071239626163168116385,
+       22.36627204212921178301076},
+      {"acos", stanli::OP_ACOS, 0.37, 1.191787306098945809936578,
+       -1.076389472867710966484465},
+      {"acos", stanli::OP_ACOS, 0.9999999990686774,
+       0.0000431583728785050191290835, -23170.47501131558589084542},
+      {"acos", stanli::OP_ACOS, -0.9999999999999998, 3.141592632516368983015627,
+       -47453132.81212577907873098},
+      {"atanh", stanli::OP_ATANH, 0.37, 0.3884230997182961085643924,
+       1.158614297300428682878568},
+      {"atanh", stanli::OP_ATANH, 0.9999999990686774,
+       10.74378129844632165225902, 536870912.2500000001164153},
+      {"atanh", stanli::OP_ATANH, -0.9999999999999998,
+       -18.3684002848385506440455, 2251799813685248.25},
+      {"acosh", stanli::OP_ACOSH, 1.7, 1.123230982587295857228409,
+       0.72739296745330796660903},
+      {"acosh", stanli::OP_ACOSH, 1.0000000009313226,
+       0.00004315837287180595797203272, 23170.47500052599267205654},
+      {"acosh", stanli::OP_ACOSH, 1e+200, 461.2101657793690820827486,
+       1.000000000000000030266878e-200},
+      {"asinh", stanli::OP_ASINH, 0.37, 0.3620391212409711231923054,
+       0.9378618426812278071219728},
+      {"asinh", stanli::OP_ASINH, 1e+200, 461.2101657793690820827486,
+       1.000000000000000030266878e-200},
+      {"asinh", stanli::OP_ASINH, -1e+200, -461.2101657793690820827486,
+       1.000000000000000030266878e-200},
+  };
+  // The derivative bound of each function; the values are held to 1 ULP.
+  // Phi_approx forms the logistic slope from u = 0.07056 x^3 + 1.5976 x,
+  // whose own rounding exp(-u) multiplies by |u| (about 25 at x = 6), and
+  // inv_cloglog keeps Stan Math's exp(x - exp(x)), whose argument rounds at
+  // the size of x.
+  const auto derivative_bound = [](const std::string& name) -> uint64_t {
+    if (name == "Phi_approx") return 11;
+    if (name == "inv_cloglog") return 6;
+    if (name == "inv_logit") return 2;
+    if (name == "atanh") return 1;
+    return 0;
+  };
+  constexpr uint64_t kValueUlp = 1;
+  std::map<std::string, uint64_t> worst_derivative;
+  uint64_t worst_value = 0;
+  for (const UnaryTruth& r : rows) {
+    const std::string tag = std::string(r.name) + " x=" + std::to_string(r.x);
+    const Observation g = graph(r.opcode, r.x);
+    expect_same(tag + " MIR<var> matches graph", mir_var(r.name, r.x), g);
+    Observation g_double = g;
+    g_double.gradient = 0;
+    expect_same(tag + " MIR<double> matches graph", mir_double(r.name, r.x),
+                g_double);
+    if (g.category != Category::Value) {
+      ++failures;
+      std::printf("FAIL %s threw %s\n", tag.c_str(), g.detail.c_str());
+      continue;
+    }
+    const uint64_t dv = ulps_apart(g.value, r.value);
+    const uint64_t dd = ulps_apart(g.gradient, r.derivative);
+    worst_value = std::max(worst_value, dv);
+    worst_derivative[r.name] = std::max(worst_derivative[r.name], dd);
+    if (dv > kValueUlp || dd > derivative_bound(r.name)) {
+      ++failures;
+      std::printf(
+          "FAIL %s value %.17g (%llu ULP) derivative %.17g (%llu ULP)\n",
+          tag.c_str(), g.value, (unsigned long long)dv, g.gradient,
+          (unsigned long long)dd);
+    }
+  }
+  const auto measure = [](const char* what, uint64_t got, uint64_t bound) {
+    std::printf(
+        "ULP_MEASURE test_mir_unary_fallback %s measured=%g bound=%g\n", what,
+        got == std::numeric_limits<uint64_t>::max() ? INFINITY : (double)got,
+        (double)bound);
+  };
+  measure("own_formula_value", worst_value, kValueUlp);
+  for (const auto& [name, worst] : worst_derivative)
+    measure(("own_formula_derivative_" + name).c_str(), worst,
+            derivative_bound(name));
+}
+
 int main() {
   test_manifest_and_rows();
   test_manual_unaries();
@@ -525,6 +651,7 @@ int main() {
   test_blocker_edges();
   test_vector_jacobian();
   test_ode_program();
+  test_own_formula_true_values();
   if (failures == 0) std::printf("test_mir_unary_fallback: all cases passed\n");
   return failures == 0 ? 0 : 1;
 }

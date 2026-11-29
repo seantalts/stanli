@@ -674,19 +674,19 @@ inline void div_partials(double u, double b, double out, double* da,
   X(OP_SIN, sin, std::sin(x), seed* std::cos(x), UnaryTopology::Chained)       \
   X(OP_COS, cos, std::cos(x), -(seed * std::sin(x)), UnaryTopology::Chained)   \
   X(OP_TAN, tan, std::tan(x), seed * (1.0 + y * y), UnaryTopology::Chained)    \
-  X(OP_ASIN, asin, std::asin(x), seed / std::sqrt(1.0 - (x * x)),              \
+  X(OP_ASIN, asin, std::asin(x), seed / std::sqrt((1.0 - x) * (1.0 + x)),      \
     UnaryTopology::Chained)                                                    \
-  X(OP_ACOS, acos, std::acos(x), -(seed / std::sqrt(1.0 - (x * x))),           \
+  X(OP_ACOS, acos, std::acos(x), -(seed / std::sqrt((1.0 - x) * (1.0 + x))),   \
     UnaryTopology::Chained)                                                    \
   X(OP_ATAN, atan, std::atan(x), seed / (1.0 + (x * x)),                       \
     UnaryTopology::Chained)                                                    \
   X(OP_SINH, sinh, std::sinh(x), seed* std::cosh(x), UnaryTopology::Chained)   \
   X(OP_COSH, cosh, std::cosh(x), seed* std::sinh(x), UnaryTopology::Chained)   \
-  X(OP_ASINH, asinh, std::asinh(x), seed / std::sqrt(x * x + 1.0),             \
+  X(OP_ASINH, asinh, std::asinh(x), seed / std::hypot(x, 1.0),                 \
     UnaryTopology::Chained)                                                    \
-  X(OP_ACOSH, acosh, stan::math::acosh(x), seed / std::sqrt(x * x - 1.0),      \
-    UnaryTopology::Chained)                                                    \
-  X(OP_ATANH, atanh, stan::math::atanh(x), seed / (1.0 - x * x),               \
+  X(OP_ACOSH, acosh, stan::math::acosh(x),                                     \
+    seed / (std::sqrt(x - 1.0) * std::sqrt(x + 1.0)), UnaryTopology::Chained)  \
+  X(OP_ATANH, atanh, stan::math::atanh(x), seed / ((1.0 - x) * (1.0 + x)),     \
     UnaryTopology::Chained)                                                    \
   X(OP_CBRT, cbrt, std::cbrt(x), seed / ((3.0 * y) * y),                       \
     UnaryTopology::Chained)                                                    \
