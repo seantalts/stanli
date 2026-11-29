@@ -616,23 +616,28 @@ bool binomial_terms(KernelCtx& ctx, int64_t len, double* values,
     const int n = g1.at(i);
     const int trials = g2.at(i);
     const double t = theta.data[one_theta ? 0 : i];
-    if (!one_theta) logs(t);
     double lp = 0.0, partial = 0.0;
     if constexpr (Logit) {
+      if (!one_theta) logs(t);
       lp = n * la + (trials - n) * lb;
       if (!propto) lp += stan::math::binomial_coefficient_log(trials, n);
       partial = n - trials * std::exp(la);
     } else {
+      // Only the logs that the outcome uses.
+      const auto log_t = [&] { return one_theta ? la : std::log(t); };
+      const auto log1m_t = [&] {
+        return one_theta ? lb : stan::math::log1m(t);
+      };
       if (!propto) lp += stan::math::binomial_coefficient_log(trials, n);
       if (trials != 0) {
         if (n == 0) {
-          lp += trials * lb;
+          lp += trials * log1m_t();
           partial = -(trials / (1.0 - t));
         } else if (n == trials) {
-          lp += n * la;
+          lp += n * log_t();
           partial = n / t;
         } else {
-          lp += n * la + (trials - n) * lb;
+          lp += n * log_t() + (trials - n) * log1m_t();
           partial = n / t - (trials - n) / (1.0 - t);
         }
       }
@@ -671,7 +676,9 @@ void binomial_vector_fwd(KernelCtx& ctx) {
   });
   const int64_t len = theta.len;
   std::fill_n(ctx.scratch, static_cast<size_t>(len + 1), 0.0);
-  std::vector<double> values(static_cast<size_t>(len));
+  thread_local std::vector<double> values;  // kept between calls
+  if (static_cast<int64_t>(values.size()) < len)
+    values.resize(static_cast<size_t>(len));
   const bool active =
       binomial_terms<Logit>(ctx, len, values.data(), ctx.scratch);
   ctx.out.data[0] = pairwise_sum(values.data(), len);
