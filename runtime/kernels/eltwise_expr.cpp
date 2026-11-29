@@ -7,6 +7,7 @@
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/vmath.hpp>
 
 #include <stan/math/prim.hpp>
 
@@ -413,7 +414,9 @@ void group_dot_bwd(KernelCtx& ctx) {
 // ---- unaries ---------------------------------------------------------------
 // AoS Matrix<var> unaries route through apply_scalar_unary: scalar libm per
 // element, NOT Eigen packet math. Transcendental kernels therefore use
-// scalar loops; sqrt (IEEE-exact) and neg/square (exact) may vectorize.
+// scalar loops; sqrt (IEEE-exact) and neg/square (exact) may vectorize. exp
+// and log use stanli's own functions (vmath.hpp), which every other path
+// that runs them uses too.
 void negu_fwd(KernelCtx& ctx) { out_a(ctx) = -in_a(ctx, 0); }
 void negu_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data) {
@@ -424,8 +427,7 @@ void negu_bwd(KernelCtx& ctx) {
   }
 }
 void expv_fwd(KernelCtx& ctx) {
-  for (int64_t i = 0; i < ctx.out.len; ++i)
-    ctx.out.data[i] = std::exp(ctx.in[0].data[i]);
+  vmath::exp(ctx.in[0].data, ctx.out.data, static_cast<size_t>(ctx.out.len));
 }
 void expv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
@@ -517,9 +519,9 @@ void ordering_fwd(KernelCtx& ctx) {
 }
 void ordering_bwd(KernelCtx&) {}
 
-// Eigen's packet log, a ulp off libm on some arguments. The matching packet
-// exp is NOT taken: it puts kronecker_gp over its reference gate.
-void logv_fwd(KernelCtx& ctx) { out_a(ctx) = in_a(ctx, 0).log(); }
+void logv_fwd(KernelCtx& ctx) {
+  vmath::log(ctx.in[0].data, ctx.out.data, static_cast<size_t>(ctx.out.len));
+}
 void logv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   if (ctx.out.len == 1)

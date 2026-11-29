@@ -23,6 +23,7 @@ inline TileCallKind tile_call_kind(uint16_t opcode) {
     case OP_LOGIT:
     case OP_LOG1M:
     case OP_EXPV:
+    case OP_LOGV:
     case OP_SQRT:
     case OP_SQUARE:
     case OP_TANHV:

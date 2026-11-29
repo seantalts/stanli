@@ -28,6 +28,7 @@
 #include <stanli/message.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/program_density.hpp>
+#include <stanli/vmath.hpp>
 
 #include <stan/math.hpp>
 
@@ -516,6 +517,33 @@ inline T program_inv_logit(const T& a) {
   }
 }
 
+// exp and log with stanli's own functions (vmath.hpp), so that every path
+// that runs them gives the same bits, and on var with Stan Math's
+// derivatives.
+template <typename T>
+inline T program_exp(const T& a) {
+  if constexpr (std::is_same_v<T, double>) {
+    return vmath::exp(a);
+  } else {
+    T arg = a;
+    return stan::math::make_callback_var(
+        vmath::exp(a.val()),
+        [arg](auto& vi) mutable { arg.adj() += vi.adj() * vi.val(); });
+  }
+}
+
+template <typename T>
+inline T program_log(const T& a) {
+  if constexpr (std::is_same_v<T, double>) {
+    return vmath::log(a);
+  } else {
+    T arg = a;
+    return stan::math::make_callback_var(
+        vmath::log(a.val()),
+        [arg](auto& vi) mutable { arg.adj() += vi.adj() / arg.val(); });
+  }
+}
+
 // pow through the overload the exponent's static type selects, keeping the
 // value std::pow gives so the double forward and the replay stay bitwise.
 template <typename T>
@@ -667,6 +695,10 @@ __attribute__((aligned(64))) void run_program_impl(const Program& p, T* reg,
   case Program::code:                                           \
     if constexpr (Program::code == Program::INV_LOGIT)          \
       d() = program_inv_logit(ra());                            \
+    else if constexpr (Program::code == Program::EXP)           \
+      d() = program_exp(ra());                                  \
+    else if constexpr (Program::code == Program::LOG)           \
+      d() = program_log(ra());                                  \
     else                                                        \
       d() = stan::math::fn(ra());                               \
     break;
@@ -789,12 +821,20 @@ __attribute__((aligned(64))) void run_program_impl(const Program& p, T* reg,
         pc = I.dst - 1;
         break;
       case Program::LOG_RANGE:
-        for (int32_t i = 0; i < I.len; ++i)
-          reg[(size_t)(I.dst + i)] = stan::math::log(reg[(size_t)(I.a + i)]);
+        if constexpr (std::is_same_v<T, double>) {
+          vmath::log(reg + I.a, reg + I.dst, (size_t)I.len);
+        } else {
+          for (int32_t i = 0; i < I.len; ++i)
+            reg[(size_t)(I.dst + i)] = program_log(reg[(size_t)(I.a + i)]);
+        }
         break;
       case Program::EXP_RANGE:
-        for (int32_t i = 0; i < I.len; ++i)
-          reg[(size_t)(I.dst + i)] = stan::math::exp(reg[(size_t)(I.a + i)]);
+        if constexpr (std::is_same_v<T, double>) {
+          vmath::exp(reg + I.a, reg + I.dst, (size_t)I.len);
+        } else {
+          for (int32_t i = 0; i < I.len; ++i)
+            reg[(size_t)(I.dst + i)] = program_exp(reg[(size_t)(I.a + i)]);
+        }
         break;
       case Program::DOT: {
         Eigen::Map<const VecT> a(&reg[(size_t)I.a], I.len);

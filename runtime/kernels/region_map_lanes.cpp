@@ -6,6 +6,7 @@
 #include <stanli/program_density.hpp>
 #include <stanli/region_map.hpp>
 #include <stanli/structured_loop.hpp>
+#include <stanli/vmath.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -1500,6 +1501,25 @@ class TileState {
     });
   }
 
+  // A unary through a span function of vmath.hpp. It runs over whole
+  // packets of up to 4 lanes that cover the lanes in use, and stores only
+  // the lanes in m, so that no lane's bits depend on its neighbours.
+  template <typename Span, typename One>
+  void unary_span(const RegionMapLanePlan::Operands& o, const Program::Instr& I,
+                  Mask m, Span span, One one) const {
+    double* d = fwd_ + o.dst;
+    with(o.a, I.a, [&](auto A) {
+      if constexpr (std::is_same_v<decltype(A), Shared>) {
+        const double v = one(A.v);
+        each(m, [&](int l) { d[l] = v; });
+      } else {
+        alignas(64) double y[kTile];
+        span(A.p, y, static_cast<size_t>((n_ + 3) & ~3));
+        each(m, [&](int l) { d[l] = y[l]; });
+      }
+    });
+  }
+
   template <typename F>
   void ternary(const RegionMapLanePlan::Operands& o, const Program::Instr& I,
                Mask m, F f) const {
@@ -1607,6 +1627,11 @@ bool tile_call_forward(const RegionMapLanePlan::CallWindow& w,
   return true;
 }
 
+void exp_span(const double* x, double* y, size_t n) { vmath::exp(x, y, n); }
+void log_span(const double* x, double* y, size_t n) { vmath::log(x, y, n); }
+double exp_one(double x) { return vmath::exp(x); }
+double log_one(double x) { return vmath::log(x); }
+
 void lane_instruction(const RegionMapProg& p, const TileState& t, int pc,
                       Mask m, double* window, KernelCtx& call_ctx,
                       EvalState* state) {
@@ -1689,9 +1714,14 @@ void lane_instruction(const RegionMapProg& p, const TileState& t, int pc,
     case Program::NEG:
       t.unary(o, I, m, [](double a) { return -a; });
       break;
-#define STANLI_LANE_UNARY_FORWARD(code, fn, reads, pullback)      \
-  case Program::code:                                             \
-    t.unary(o, I, m, [](double a) { return stan::math::fn(a); }); \
+#define STANLI_LANE_UNARY_FORWARD(code, fn, reads, pullback)        \
+  case Program::code:                                               \
+    if constexpr (Program::code == Program::EXP)                    \
+      t.unary_span(o, I, m, exp_span, exp_one);                     \
+    else if constexpr (Program::code == Program::LOG)               \
+      t.unary_span(o, I, m, log_span, log_one);                     \
+    else                                                            \
+      t.unary(o, I, m, [](double a) { return stan::math::fn(a); }); \
     break;
       STANLI_PROGRAM_UNARY_LIST(STANLI_LANE_UNARY_FORWARD)
 #undef STANLI_LANE_UNARY_FORWARD
