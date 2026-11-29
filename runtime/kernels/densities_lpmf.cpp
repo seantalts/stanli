@@ -205,23 +205,33 @@ double bernoulli_logit_value(const int* y, int64_t n, double theta, bool drop) {
   stan::math::check_not_nan(function, "Logit transformed probability parameter",
                             theta);
   if (drop) return 0.0;
-  const auto term = [&](int64_t i) {
-    const double z = (2.0 * y[i] - 1.0) * theta;
-    return bernoulli_logit_term(z, std::exp(-z));
-  };
   // One term as it is: pairwise_sum starts from +0.0, which turns -0.0 into
   // +0.0.
-  return n == 1 ? term(0) : pairwise_sum(0, n, term);
+  if (n == 1) {
+    const double z = (2.0 * y[0] - 1.0) * theta;
+    return bernoulli_logit_term(z, std::exp(-z));
+  }
+  // z is theta or -theta, so the terms take two values.
+  const double term_of[2] = {bernoulli_logit_term(-theta, std::exp(theta)),
+                             bernoulli_logit_term(theta, std::exp(-theta))};
+  return pairwise_sum(0, n, [&](int64_t i) { return term_of[y[i]]; });
 }
 
 // The same over arrays, for the vector shapes: f receives the per-element
 // terms and then the partials, as Eigen expressions of z = sign * theta and
 // exp(-z). Eigen's packet exp keeps the terms of |z| <= 20 Stan Math's bit for
 // bit. The expressions hold temporaries, so they are only valid inside f.
+// Eigen's select forms both of its arms for every element, so the tail's arm
+// is left out when no z is in the tail.
 template <typename S, typename Z, typename E, typename F>
 void with_bernoulli_logit_terms(const S& signs, const Z& z, const E& exp_m_z,
                                 F&& f) {
   constexpr double cutoff = kBernoulliLogitTail;
+  if (!(z < cutoff).any()) {
+    f(-stan::math::log1p(exp_m_z),
+      stan::math::promote_scalar<double>(signs * exp_m_z / (exp_m_z + 1)));
+    return;
+  }
   f((z < cutoff)
         .select(z - stan::math::log1p(exp_m_z.inverse()),
                 -stan::math::log1p(exp_m_z)),
@@ -279,10 +289,20 @@ void bernoulli_logit_array_fwd(KernelCtx& ctx) {
   if constexpr (Summed) {
     Eigen::Map<Eigen::ArrayXd> z(ctx.scratch, n);
     z = signs * theta_val;
-    const Eigen::ArrayXd exp_m_z = stan::math::exp(-z);
+    // exp(-z) and then the terms, in memory kept between calls. exp(-z) is
+    // aligned as an Eigen array is, so its packets are Stan Math's.
+    thread_local std::vector<double> work;
+    const Eigen::Index stride = (n + 7) & ~Eigen::Index{7};
+    if (static_cast<Eigen::Index>(work.size()) < 2 * stride + 8)
+      work.resize(static_cast<size_t>(2 * stride + 8));
+    double* buf = work.data();
+    while (reinterpret_cast<std::uintptr_t>(buf) % 64 != 0) ++buf;
+    Eigen::Map<Eigen::ArrayXd, Eigen::Aligned64> exp_m_z(buf, n);
+    exp_m_z = stan::math::exp(-z);
     with_bernoulli_logit_terms(signs, z, exp_m_z,
                                [&](const auto& terms, const auto& partials) {
-                                 const Eigen::ArrayXd t = terms;
+                                 Eigen::Map<Eigen::ArrayXd> t(buf + stride, n);
+                                 t = terms;
                                  ctx.out.data[0] = pairwise_sum(t.data(), n);
                                  if (active)
                                    z = partials;
@@ -388,10 +408,11 @@ void bernoulli_native_fwd(KernelCtx& ctx) {
 
   if (theta.len == 1) {
     if constexpr (Logit) {
+      const double partial_of[2] = {bernoulli_logit_partial(0, theta.data[0]),
+                                    bernoulli_logit_partial(1, theta.data[0])};
       double partial = 0.0;
-      add_sum(partial, ctx.n_idata, [&](int64_t i) {
-        return bernoulli_logit_partial(ctx.idata[i], theta.data[0]);
-      });
+      add_sum(partial, ctx.n_idata,
+              [&](int64_t i) { return partial_of[ctx.idata[i]]; });
       ctx.scratch[0] = partial;
     } else {
       int64_t successes = 0;
