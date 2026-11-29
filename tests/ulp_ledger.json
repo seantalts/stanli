@@ -3127,6 +3127,11 @@
       "bound": 16,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 1, CmdStan 15 scaled ULP from the true value; stanli is at least as close to it; the merged loop's sums are pairwise or compensated in stanli, while CmdStan adds one call at a time"
+     },
+     "lp": {
+      "bound": 11,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.2, CmdStan 10.8 scaled ULP from the true value; stanli is at least as close to it; stanli forms each element's term of the vectorised density and adds the terms in blocks, where Stan Math adds each part of the density over all elements in one running sum"
      }
     },
     "soil_incubation": {
@@ -9894,6 +9899,31 @@
        "grad[2]": {
         "scale": 186.0,
         "value": "138.0"
+       }
+      }
+     }
+    },
+    "lp": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "lp": {
+        "scale": 68.43804851690871,
+        "value": "-68.43804851690883538927167793957046076822186560573168162"
+       }
+      },
+      "1": {
+       "lp": {
+        "scale": 103.54400000000015,
+        "value": "-103.5440000000000002266520304772257078765513827363130218"
+       }
+      },
+      "2": {
+       "lp": {
+        "scale": 93.0,
+        "value": "-93.0"
        }
       }
      }

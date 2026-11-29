@@ -65,7 +65,7 @@ within the entry's own bound if that is larger.**
   entry also needs a full finite-difference gradient from the 80-digit
   evaluation at every point that CmdStan accepts. The distances that the
   entry's reason gives must agree with those that the tool measures again.
-- <!--gen:testing_truth_entries-->169<!--/gen--> entries of <!--gen:testing_truth_models-->87<!--/gen--> models store true
+- <!--gen:testing_truth_entries-->170<!--/gen--> entries of <!--gen:testing_truth_models-->87<!--/gen--> models store true
   values. The bounds of <!--gen:testing_truth_over-->9<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` writes them
   ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)).
@@ -167,11 +167,11 @@ and <!--gen:testing_values-->1,504,551<!--/gen--> values. CmdStan rejects <!--ge
 of the points.
 
 In <!--gen:testing_models_within-->302<!--/gen--> models, every value is within 10 ULP of
-CmdStan. The other <!--gen:testing_models_over-->114<!--/gen--> models have <!--gen:testing_entries-->594<!--/gen-->
-ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->512<!--/gen-->
+CmdStan. The other <!--gen:testing_models_over-->114<!--/gen--> models have <!--gen:testing_entries-->595<!--/gen-->
+ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->513<!--/gen-->
 of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->29<!--/gen-->. We
 cannot tell for the other <!--gen:testing_entries_unknown-->53<!--/gen-->. Of the entries where
-stanli is closer, <!--gen:testing_truth_entries-->169<!--/gen--> store true values, and the run
+stanli is closer, <!--gen:testing_truth_entries-->170<!--/gen--> store true values, and the run
 checks those values against the [true values](#true-values).
 
 <!--gen:testing_collections-->
@@ -370,7 +370,7 @@ table and those files disagree.
 | `seeds_centered_model` | posteriordb | 26 | 47 | 0.54 | 0.46 | 0.23 | 0.22 | 2.3e13 | 2.3e13 | 10 |  |
 | `seeds_model` | posteriordb | 26 | 27 | 0.22 | 0.56 | 0.20 | 0.20 | 0.01 | 0.01 | 10 |  |
 | `seeds_stanified_model` | posteriordb | 26 | 26 | 0.38 | 0.66 | 0.21 | 0.20 | 0.01 | 0.01 | 10 |  |
-| `sesame_one_pred_a` | posteriordb | 3 | 3 | 6.58 | 0.58 | 7.17 | 0.64 | 0.04 | 0.04 | gradient 10 from the true value |  |
+| `sesame_one_pred_a` | posteriordb | 3 | 3 | 6.58 | 0.58 | 7.17 | 0.64 | 0.04 | 0.04 | lp 10 from the true value, gradient 10 from the true value |  |
 | `sir` | posteriordb |  |  |  |  |  |  |  |  |  | CmdStan rejects every point, and stanli must too |
 | `soil_incubation` | posteriordb | 6 | 31 |  |  |  |  |  |  | lp 13, gradient 12, outputs 32 |  |
 | `state_space_stochastic_level_stochastic_seasonal` | posteriordb | 389 | 581 | 6.01 | 1.01 |  |  | 0.16 | 0.16 | 10 |  |

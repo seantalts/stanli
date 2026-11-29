@@ -184,13 +184,53 @@ void put(double* buf, int64_t len, const E& e) {
     OutView(buf, len) = e;
 }
 
+// The sum of the terms t[0..n), which it overwrites. Up to kTermBlocksFrom
+// terms it is pairwise_sum, which adds up to kPairwiseBlock terms one at a
+// time, so that a short vector call has the bits of the scalar calls that it
+// replaces. A longer sum goes in blocks of kTermBlock terms: in a block, lane
+// j adds every fourth term from term j on, the lanes are combined as
+// (l0 + l1) + (l2 + l3), and the block sums are added pairwise, neighbours
+// first (add_block_sums). The lanes vectorize, and the result does not depend
+// on the vector width. Measured on normal terms, both forms are within 2 ULP
+// of the exact sum of the terms, at a mean of 0.4 ULP.
+inline constexpr Eigen::Index kTermBlock = 32;
+inline constexpr Eigen::Index kTermBlocksFrom = 8 * kPairwiseBlock;
+
+double add_block_sums(double* b, Eigen::Index blocks) {
+  while (blocks > 1) {
+    const Eigen::Index half = blocks / 2;
+    for (Eigen::Index j = 0; j < half; ++j) b[j] = b[2 * j] + b[2 * j + 1];
+    if (blocks % 2 != 0) b[half] = b[blocks - 1];
+    blocks = half + blocks % 2;
+  }
+  return b[0];
+}
+
+double sum_of_terms(double* t, Eigen::Index n) {
+  // One term is returned as it is: pairwise_sum starts from +0.0, which
+  // would turn a term of -0.0 into +0.0.
+  if (n <= kTermBlocksFrom) return n == 1 ? t[0] : pairwise_sum(t, n);
+  Eigen::Index blocks = 0;
+  for (Eigen::Index start = 0; start < n; start += kTermBlock) {
+    const Eigen::Index m = std::min(kTermBlock, n - start);
+    const double* x = t + start;
+    double lane[4] = {};
+    Eigen::Index i = 0;
+    for (; i + 4 <= m; i += 4)
+      for (int j = 0; j < 4; ++j) lane[j] += x[i + j];
+    for (int j = 0; i < m; ++i, ++j) lane[j] += x[i];
+    t[blocks++] = (lane[0] + lane[1]) + (lane[2] + lane[3]);
+  }
+  return add_block_sums(t, blocks);
+}
+
 // The log density element by element: each part is added to every element's
-// term in turn, and the terms are added pairwise at the end. Stan Math adds
-// each part over all the elements first, and those sums can cancel. A scalar
-// part is the same for every element. With one element, the term takes the
-// same operations in the same order as Stan Math's scalar call. The terms
-// start at zero; the buffer is written by the first part, and when every
-// argument is a scalar (Scalar) the one term is a double.
+// term in turn, and the terms are added at the end (sum_of_terms). Stan Math
+// adds each part over all the elements first, and those sums can cancel. A
+// scalar part is the same for every element. With one element, the term
+// takes the same operations in the same order as Stan Math's scalar call.
+// The terms start at zero; the buffer is written by the first part, and when
+// every argument is a scalar (Scalar) the one term is a double.
 template <bool Scalar>
 class Terms {
  public:
@@ -217,11 +257,9 @@ class Terms {
     else
       set(0.0 - e);
   }
-  // One term is returned as it is: pairwise_sum starts from +0.0, which
-  // would turn a term of -0.0 into +0.0.
-  double total() const {
+  double total() {
     if (!written_) return 0.0;
-    return t_.size() == 1 ? t_[0] : pairwise_sum(t_.data(), t_.size());
+    return sum_of_terms(t_.data(), t_.size());
   }
 
  private:
@@ -242,15 +280,56 @@ class Terms<true> {
   double t_ = 0.0;
 };
 
-// The terms e, formed in one pass into buf, added as Terms::total adds them.
+// The terms e, added as sum_of_terms adds them. Where Eigen evaluates e in
+// packets of up to four elements, the lanes take the packets as they come and
+// the terms are not stored: each element has the value that assigning e to an
+// aligned array gives it (packets up to the last whole one, then one element
+// at a time), and the sum has the same bits as storing the terms and calling
+// sum_of_terms. buf then holds only the block sums.
 template <typename E>
 double sum_terms(const E& e, double* buf, Eigen::Index n) {
   if constexpr (is_scalar_v<E>) {
     return e;
   } else {
-    Eigen::Map<Eigen::ArrayXd> t(buf, n);
-    t = e;
-    return n == 1 ? t[0] : pairwise_sum(buf, n);
+    using Packet = typename Eigen::internal::packet_traits<double>::type;
+    constexpr int P = Eigen::internal::unpacket_traits<Packet>::size;
+    using Eval = Eigen::internal::evaluator<E>;
+    if constexpr ((Eval::Flags & Eigen::PacketAccessBit) != 0 && P <= 4 &&
+                  4 % P == 0) {
+      if (n > kTermBlocksFrom) {
+        const Eval ev(e);
+        const Eigen::Index packed = n - n % P;
+        Eigen::Index blocks = 0;
+        for (Eigen::Index start = 0; start < n; start += kTermBlock) {
+          const Eigen::Index end = std::min(start + kTermBlock, n);
+          Packet lanes[4 / P];
+          for (Packet& l : lanes) l = Eigen::internal::pset1<Packet>(0.0);
+          Eigen::Index i = start;
+          for (; i + 4 <= std::min(end, packed); i += 4)
+            for (int k = 0; k < 4 / P; ++k)
+              lanes[k] = Eigen::internal::padd(
+                  lanes[k],
+                  ev.template packet<Eigen::Unaligned, Packet>(i + k * P));
+          alignas(64) double lane[4], packet[P];
+          for (int k = 0; k < 4 / P; ++k)
+            Eigen::internal::pstore(lane + k * P, lanes[k]);
+          for (int j = 0; i < end; ++i, ++j) {
+            if (i < packed) {
+              Eigen::internal::pstore(
+                  packet,
+                  ev.template packet<Eigen::Unaligned, Packet>(i - i % P));
+              lane[j] += packet[i % P];
+            } else {
+              lane[j] += ev.coeff(i);
+            }
+          }
+          buf[blocks++] = (lane[0] + lane[1]) + (lane[2] + lane[3]);
+        }
+        return add_block_sums(buf, blocks);
+      }
+    }
+    Eigen::Map<Eigen::ArrayXd>(buf, n) = e;
+    return sum_of_terms(buf, n);
   }
 }
 
