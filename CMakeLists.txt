@@ -154,6 +154,10 @@ endif()
 # between the kernels and the var-path references (measured: 2 ULP on
 # eight-schools d/dmu). Cost is well inside the performance budget.
 target_compile_options(stanmath INTERFACE -ffp-contract=off)
+# stanli/vmath.hpp inlines its one-value exp and log, whose bits depend on
+# that flag. The header refuses to compile without this definition, so it
+# can only be included where the flag is set too.
+target_compile_definitions(stanmath INTERFACE STANLI_FP_CONTRACT_OFF)
 
 # Clang can speculate every pow() in the recorder's piecewise CDF formulas,
 # evaluating unused tail approximations on ordinary inputs. Preserve libm's

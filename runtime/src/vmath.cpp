@@ -1,19 +1,19 @@
 // exp and log after the scalar math/scalar/ha/exp.c and log.c of ARM
 // Optimized Routines (Szabolcs Nagy's algorithms, also in glibc 2.28 and
-// later; MIT licence, see vmath_tables.hpp). Each function is written once
-// over a set of operations (vmath_kernels.inc) and compiled at 1 lane, with
-// NEON or SSE2 at 2 lanes, and on x86-64 CPUs with AVX2 at 4. Every form gives
-// the same bits: the packet paths below compute
-// what AOR's scalar code computes, lane by lane, and test_vmath checks it.
+// later; MIT licence, see detail/vmath_tables.hpp). Each function is written
+// once over a set of operations (detail/vmath_kernels.inc) and compiled at 1
+// lane (inline, in detail/vmath_inline.hpp), here at 2 lanes with NEON or
+// SSE2, and here at 4 lanes for x86-64 CPUs with AVX2. Every form gives the
+// same bits: the packet paths compute what AOR's scalar code computes, lane
+// by lane, and test_vmath checks it.
 //
 // No product is fused into a later add. Every multiply and add is its own
 // function, so clang's default contraction, which works within one
-// expression, has nothing to fuse; and CMake compiles this file with
-// -ffp-contract=off for compilers that fuse across statements, such as GCC.
+// expression, has nothing to fuse; and CMake compiles this file, and every
+// file that includes vmath.hpp, with -ffp-contract=off for compilers that
+// fuse across statements, such as GCC (see detail/vmath_inline.hpp).
 // test_vmath's known-answer hash changes if a compiler fuses anyway.
 #include <stanli/vmath.hpp>
-
-#include "vmath_tables.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -31,75 +31,21 @@
 #include <immintrin.h>
 #endif
 
-// The rare paths stay out of line, so that the hot loop keeps its constants
-// in registers.
-#define STANLI_VMATH_COLD __attribute__((noinline))
-
 namespace stanli::vmath {
+
+namespace detail {
+std::uint64_t& rare_path_count() {
+  thread_local std::uint64_t count = 0;
+  return count;
+}
+}  // namespace detail
+
 namespace {
 
-using namespace tables;
+using namespace detail;
 
-constexpr double kInf = std::numeric_limits<double>::infinity();
-constexpr double kMax = std::numeric_limits<double>::max();
-constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
-
-uint64_t as_bits(double d) {
-  uint64_t u;
-  std::memcpy(&u, &d, 8);
-  return u;
-}
-double as_double(uint64_t u) {
-  double d;
-  std::memcpy(&d, &u, 8);
-  return d;
-}
-
-// ---- operations ------------------------------------------------------------
-// mul_add(a, b, c) is a * b + c with two roundings.
-struct S1 {
-  using P = double;
-  using U = uint64_t;
-  using M = bool;
-  static P set(double v) { return v; }
-  static U setu(uint64_t v) { return v; }
-  static P load(const double* p) { return *p; }
-  static void store(double* p, P v) { *p = v; }
-  static P add(P a, P b) { return a + b; }
-  static P sub(P a, P b) { return a - b; }
-  static P mul(P a, P b) { return a * b; }
-  static P mul_add(P a, P b, P c) { return add(mul(a, b), c); }
-  static P abs(P a) { return std::fabs(a); }
-  static U asU(P a) { return as_bits(a); }
-  static P asP(U a) { return as_double(a); }
-  static U addu(U a, U b) { return a + b; }
-  static U subu(U a, U b) { return a - b; }
-  static U andu(U a, U b) { return a & b; }
-  static U oru(U a, U b) { return a | b; }
-  static U xoru(U a, U b) { return a ^ b; }
-  template <int K>
-  static U shr(U a) {
-    return a >> K;
-  }
-  template <int K>
-  static U shl(U a) {
-    return a << K;
-  }
-  static M lt(P a, P b) { return a < b; }
-  static M le(P a, P b) { return a <= b; }
-  static M eq(P a, P b) { return a == b; }
-  static M ngt(P a, P b) { return !(a > b); }
-  static M both(M a, M b) { return a && b; }
-  static P sel(M m, P a, P b) { return m ? a : b; }
-  static bool all(M m) { return m; }
-  static bool any(M m) { return m; }
-  // a = base[2 i], b = base[2 i + 1], for i < 128.
-  static void pair(const double* base, U i, P& a, P& b) {
-    a = base[2 * i];
-    b = base[2 * i + 1];
-  }
-};
-
+// ---- operations on 2 lanes
+// ---------------------------------------------------
 #if defined(STANLI_VMATH_NEON)
 struct V2 {
   static constexpr int W = 2;
@@ -204,11 +150,6 @@ struct V2 {
 };
 #endif
 
-// The kernels, for the operations above.
-#define STANLI_VMATH_FN
-#include "vmath_kernels.inc"
-#undef STANLI_VMATH_FN
-
 void exp_w1(const double* x, double* y, std::size_t n) {
   for (std::size_t i = 0; i < n; ++i) y[i] = exp_one(x[i]);
 }
@@ -241,12 +182,16 @@ void log_w2(const double* x, double* y, std::size_t n) { log_w1(x, y, n); }
 namespace avx2 {
 namespace {
 
+using namespace detail;
+
+#define STANLI_VMATH_COLD __attribute__((noinline))
 // On ELF the copy also has a section of its own, where
 // tools/check_isa_baseline.py allows AVX instructions in the Linux library.
 #if defined(__ELF__)
-#define STANLI_VMATH_FN __attribute__((target("avx2"), section("stanli_avx2")))
+#define STANLI_VMATH_FN \
+  inline __attribute__((target("avx2"), section("stanli_avx2")))
 #else
-#define STANLI_VMATH_FN __attribute__((target("avx2")))
+#define STANLI_VMATH_FN inline __attribute__((target("avx2")))
 #endif
 
 struct V4 {
@@ -316,7 +261,7 @@ struct V4 {
   }
 };
 
-#include "vmath_kernels.inc"
+#include <stanli/detail/vmath_kernels.inc>
 
 STANLI_VMATH_FN void exp_w4(const double* x, double* y, std::size_t n) {
   span<V4>(x, y, n, exp_packet<V4>, exp_one);
@@ -326,6 +271,7 @@ STANLI_VMATH_FN void log_w4(const double* x, double* y, std::size_t n) {
 }
 
 #undef STANLI_VMATH_FN
+#undef STANLI_VMATH_COLD
 
 }  // namespace
 }  // namespace avx2
@@ -343,13 +289,13 @@ int lanes() {
   return widest;
 }
 
-void exp(const double* x, double* y, std::size_t n) {
+void detail::exp_span(const double* x, double* y, std::size_t n) {
   if (lanes() == 4)
     avx2::exp_w4(x, y, n);
   else
     exp_w2(x, y, n);
 }
-void log(const double* x, double* y, std::size_t n) {
+void detail::log_span(const double* x, double* y, std::size_t n) {
   if (lanes() == 4)
     avx2::log_w4(x, y, n);
   else
@@ -358,12 +304,13 @@ void log(const double* x, double* y, std::size_t n) {
 #else
 int lanes() { return kHave2 ? 2 : 1; }
 
-void exp(const double* x, double* y, std::size_t n) { exp_w2(x, y, n); }
-void log(const double* x, double* y, std::size_t n) { log_w2(x, y, n); }
+void detail::exp_span(const double* x, double* y, std::size_t n) {
+  exp_w2(x, y, n);
+}
+void detail::log_span(const double* x, double* y, std::size_t n) {
+  log_w2(x, y, n);
+}
 #endif
-
-double exp(double x) { return exp_one(x); }
-double log(double x) { return log_one(x); }
 
 bool exp_lanes(int width, const double* x, double* y, std::size_t n) {
   if (width == 1)

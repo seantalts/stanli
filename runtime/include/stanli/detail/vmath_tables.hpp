@@ -1,6 +1,7 @@
-// Tables and coefficients for stanli::vmath (vmath.cpp), copied from ARM
-// Optimized Routines (github.com/ARM-software/optimized-routines @ b5a2165),
-// files math/scalar/exp_data.c and math/scalar/ha/log_data.c. The exp
+// Tables and coefficients for stanli::vmath (vmath_inline.hpp and
+// vmath.cpp), copied from ARM Optimized Routines
+// (github.com/ARM-software/optimized-routines @ b5a2165), files
+// math/scalar/exp_data.c and math/scalar/ha/log_data.c. The exp
 // table's 64-bit patterns are written here as the doubles that they encode.
 //
 // Copyright (c) 2018-2026, Arm Limited.
@@ -26,8 +27,8 @@
 // DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
-#ifndef STANLI_VMATH_TABLES_HPP
-#define STANLI_VMATH_TABLES_HPP
+#ifndef STANLI_DETAIL_VMATH_TABLES_HPP
+#define STANLI_DETAIL_VMATH_TABLES_HPP
 
 #include <cstdint>
 

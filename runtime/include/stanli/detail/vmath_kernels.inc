@@ -186,6 +186,7 @@ STANLI_VMATH_FN double exp_one(double x) {
 // code.
 template <class O>
 STANLI_VMATH_FN STANLI_VMATH_COLD typename O::P exp_rare(typename O::P x) {
+  ++rare_path_count();
   using P = typename O::P;
   using U = typename O::U;
   const P ax = O::abs(x);
@@ -324,6 +325,7 @@ STANLI_VMATH_FN double log_one(double x) {
 template <class O>
 STANLI_VMATH_FN STANLI_VMATH_COLD typename O::P log_rare(typename O::P x,
                                                          typename O::M near1) {
+  ++rare_path_count();
   using P = typename O::P;
   using U = typename O::U;
   const auto normal =

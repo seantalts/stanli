@@ -38,18 +38,8 @@ namespace {
 // element to the last, as Eigen adds a strided vector such as a diagonal.
 template <typename V>
 double sum_of_logs(const V& v) {
-  const Eigen::Index n = v.size();
-  double local[16];
-  std::vector<double> heap;
-  double* x = local;
-  if (n > 16) {
-    heap.resize(static_cast<size_t>(n));
-    x = heap.data();
-  }
-  for (Eigen::Index i = 0; i < n; ++i) x[i] = v.coeff(i);
-  vmath::log(x, x, static_cast<size_t>(n));
   double sum = 0.0;
-  for (Eigen::Index i = 0; i < n; ++i) sum += x[i];
+  for (Eigen::Index i = 0; i < v.size(); ++i) sum += vmath::log(v.coeff(i));
   return sum;
 }
 

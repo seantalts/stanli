@@ -4,8 +4,10 @@
 // scalar form and its lanes run. Each site must give vmath's bits, on inputs
 // where vmath and this platform's libm differ as well as elsewhere.
 #include "expect.hpp"
+#include "vmath_known_answers.hpp"
 
 #include <stanli/graph.hpp>
+#include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/program.hpp>
 #include <stanli/vmath.hpp>
@@ -159,9 +161,39 @@ void check_program_lse() {
   }
 }
 
+// The known-answer hash through the OP_EXPV and OP_LOGV kernels, which are
+// compiled as every kernel is and inline vmath's one-value form for short
+// spans. Spans of 1 to 12 values take both that loop and the packets.
+void check_kernel_known_answers() {
+  using namespace stanli;
+  for (bool is_log : {false, true}) {
+    const Kernel* k = find_kernel(is_log ? OP_LOGV : OP_EXPV);
+    if (!k) {
+      expect_true(std::string(name(is_log)) + " kernel registered", false);
+      continue;
+    }
+    std::vector<double> x = vmath_known_answers::inputs(is_log);
+    std::vector<double> y(x.size());
+    size_t len = 1;
+    for (size_t i = 0; i < x.size(); i += len, len = len % 12 + 1) {
+      const size_t m = std::min(len, x.size() - i);
+      KernelCtx ctx;
+      ctx.n_in = 1;
+      ctx.in[0] = Desc{x.data() + i, static_cast<int64_t>(m)};
+      ctx.out = Desc{y.data() + i, static_cast<int64_t>(m)};
+      k->forward(ctx);
+    }
+    const uint64_t want =
+        is_log ? vmath_known_answers::kLogHash : vmath_known_answers::kExpHash;
+    expect_true(std::string(name(is_log)) + " kernel known-answer hash",
+                vmath_known_answers::fnv(y) == want);
+  }
+}
+
 }  // namespace
 
 int main() {
+  check_kernel_known_answers();
   check_program_lse();
   for (bool is_log : {false, true}) {
     const std::vector<double> x = inputs(is_log), s = specials(is_log);
