@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <vector>
 #include <cstdio>
 #include <cstdlib>
@@ -187,34 +188,74 @@ void put(double* buf, int64_t len, const E& e) {
 // term in turn, and the terms are added pairwise at the end. Stan Math adds
 // each part over all the elements first, and those sums can cancel. A scalar
 // part is the same for every element. With one element, the term takes the
-// same operations in the same order as Stan Math's scalar call.
+// same operations in the same order as Stan Math's scalar call. The terms
+// start at zero; the buffer is written by the first part, and when every
+// argument is a scalar (Scalar) the one term is a double.
+template <bool Scalar>
 class Terms {
  public:
-  Terms(double* buf, Eigen::Index n) : t_(buf, n) { t_.setZero(); }
+  Terms(double* buf, Eigen::Index n) : t_(buf, n) {}
   template <typename E>
   void set(const E& e) {
     if constexpr (is_scalar_v<E>)
       t_.setConstant(e);
     else
       t_ = e;
+    written_ = true;
   }
   template <typename E>
   void add(const E& e) {
-    t_ += e;
+    if (written_)
+      t_ += e;
+    else
+      set(0.0 + e);
   }
   template <typename E>
   void sub(const E& e) {
-    t_ -= e;
+    if (written_)
+      t_ -= e;
+    else
+      set(0.0 - e);
   }
   // One term is returned as it is: pairwise_sum starts from +0.0, which
   // would turn a term of -0.0 into +0.0.
   double total() const {
+    if (!written_) return 0.0;
     return t_.size() == 1 ? t_[0] : pairwise_sum(t_.data(), t_.size());
   }
 
  private:
   Eigen::Map<Eigen::ArrayXd> t_;
+  bool written_ = false;
 };
+
+template <>
+class Terms<true> {
+ public:
+  Terms(double*, Eigen::Index) {}
+  void set(double e) { t_ = e; }
+  void add(double e) { t_ += e; }
+  void sub(double e) { t_ -= e; }
+  double total() const { return t_; }
+
+ private:
+  double t_ = 0.0;
+};
+
+// The terms e, formed in one pass into buf, added as Terms::total adds them.
+template <typename E>
+double sum_terms(const E& e, double* buf, Eigen::Index n) {
+  if constexpr (is_scalar_v<E>) {
+    return e;
+  } else {
+    Eigen::Map<Eigen::ArrayXd> t(buf, n);
+    t = e;
+    return n == 1 ? t[0] : pairwise_sum(buf, n);
+  }
+}
+
+template <typename... T>
+using TermsOf = Terms<(is_scalar_v<T> && ...)>;
 
 void zero_result(const Out& o) {
   *o.value = 0.0;
@@ -305,11 +346,14 @@ void normal_summed(const Y& y, const M& mu, const S& sigma, unsigned mask,
   const auto inv_sigma = inv_of(sigma);
   const auto y_scaled = (y - mu) * inv_sigma;
   const auto y_scaled_sq = y_scaled * y_scaled;
-  Terms terms(work, static_cast<Eigen::Index>(N));
-  terms.set(-0.5 * y_scaled_sq);
-  if (!propto) terms.add(stan::math::NEG_LOG_SQRT_TWO_PI);
-  if (!propto || sa) terms.sub(log_of(sigma));
-  const double logp = terms.total();
+  const Eigen::Index n = static_cast<Eigen::Index>(N);
+  const auto base = -0.5 * y_scaled_sq;
+  const double logp =
+      !propto
+          ? sum_terms(base + stan::math::NEG_LOG_SQRT_TWO_PI - log_of(sigma),
+                      work, n)
+      : sa ? sum_terms(base - log_of(sigma), work, n)
+           : sum_terms(base, work, n);
   if (mask != 0) {
     const auto scaled_diff = inv_sigma * y_scaled;
     if (ya) put<Y>(o.buf[0], o.len[0], -scaled_diff);
@@ -339,7 +383,7 @@ void cauchy_summed(const Y& y, const M& mu, const S& sigma, unsigned mask,
   const std::size_t N = max_size_of(y, mu, sigma);
   const auto inv_sigma = inv_of(sigma);
   const auto y_minus_mu = y - mu;
-  Terms terms(work, static_cast<Eigen::Index>(N));
+  TermsOf<Y, M, S> terms(work, static_cast<Eigen::Index>(N));
   terms.sub(stan::math::log1p(square_of(y_minus_mu * inv_sigma)));
   if (!propto) terms.sub(stan::math::LOG_PI);
   if (!propto || sa) terms.sub(log_of(sigma));
@@ -433,12 +477,15 @@ void lognormal_summed(const Y& y, const M& mu, const S& sigma, unsigned mask,
   const auto inv_sigma_sq = square_of(inv_sigma);
   with_ref(!propto || ya, log_of(y), work, n, [&](const auto& log_y) {
     const auto logy_m_mu = materialize(log_y - mu, work + stride, n);
-    Terms terms(work + 3 * stride, n);
-    terms.set(stan::math::NEG_LOG_SQRT_TWO_PI -
-              0.5 * (square_of(logy_m_mu) * inv_sigma_sq));
-    if (!propto || sa) terms.sub(log_of(sigma));
-    if (!propto || ya) terms.sub(log_y);
-    const double logp = terms.total();
+    const auto base = stan::math::NEG_LOG_SQRT_TWO_PI -
+                      0.5 * (square_of(logy_m_mu) * inv_sigma_sq);
+    double* t = work + 3 * stride;
+    const double logp =
+        !propto || sa
+            ? (!propto || ya ? sum_terms(base - log_of(sigma) - log_y, t, n)
+                             : sum_terms(base - log_of(sigma), t, n))
+            : (!propto || ya ? sum_terms(base - log_y, t, n)
+                             : sum_terms(base, t, n));
     if (mask != 0) {
       const int active =
           static_cast<int>(ya) + static_cast<int>(ma) + static_cast<int>(sa);
@@ -489,7 +536,7 @@ void beta_summed(const Y& y, const A& alpha, const B& beta, unsigned mask,
   const Eigen::Index n = static_cast<Eigen::Index>(N);
   const auto log_y = materialize(log_of(y), work, n);
   const auto log1m_y = materialize(log1m_of(y), work + stride, n);
-  Terms terms(work + 3 * stride, n);
+  TermsOf<Y, A, B> terms(work + 3 * stride, n);
   if (!propto || aa) terms.sub(stan::math::lgamma(alpha));
   if (!propto || ba) terms.sub(stan::math::lgamma(beta));
   if (!propto || ya || aa) terms.add((alpha - 1.0) * log_y);
@@ -538,7 +585,7 @@ void gamma_summed(const Y& y, const A& alpha, const B& beta, unsigned mask,
              ba = (mask & 4u) != 0;
   const std::size_t N = max_size_of(y, alpha, beta);
   const Eigen::Index n = static_cast<Eigen::Index>(N);
-  Terms terms(work + 2 * stride, n);
+  TermsOf<Y, A, B> terms(work + 2 * stride, n);
   if (!propto || aa) terms.set(-stan::math::lgamma(alpha));
   with_ref(!aa, log_of(y), work, n, [&](const auto& log_y) {
     if (!propto || aa || ba) {
@@ -692,7 +739,7 @@ void student_t_summed(const Y& y, const Nu& nu, const M& mu, const S& sigma,
   const auto square_y_scaled = stan::math::square((y - mu) / sigma);
   const auto sqn = materialize(square_y_scaled / nu, work, n);
   // Stan keeps log1p(sqn) lazy unless nu is active.
-  Terms terms(work + 4 * stride, n);
+  TermsOf<Y, Nu, M, S> terms(work + 4 * stride, n);
   decltype(materialize(stan::math::log1p(sqn), work, n)) log1p_val = [&] {
     if constexpr (is_scalar_v<decltype(sqn)>)
       return na ? stan::math::log1p(sqn) : 0.0;
@@ -764,8 +811,9 @@ void student_t_dispatch(const Y& y, const Nu& nu, const M& mu, const S& sigma,
     alignas(64) double work[5 * kStack];
     run(work);
   } else {
-    std::vector<double> heap(static_cast<std::size_t>(5 * stride + 8));
-    double* work = heap.data();
+    std::unique_ptr<double[]> heap(
+        new double[static_cast<std::size_t>(5 * stride + 8)]);
+    double* work = heap.get();
     while (reinterpret_cast<std::uintptr_t>(work) % 64 != 0) ++work;
     run(work);
   }
@@ -825,8 +873,9 @@ void with_work(std::size_t n, F&& f) {
     alignas(64) double work[Arrays * kStack];
     f(work, stride);
   } else {
-    std::vector<double> heap(static_cast<std::size_t>(Arrays * stride + 8));
-    double* work = heap.data();
+    std::unique_ptr<double[]> heap(
+        new double[static_cast<std::size_t>(Arrays * stride + 8)]);
+    double* work = heap.get();
     while (reinterpret_cast<std::uintptr_t>(work) % 64 != 0) ++work;
     f(work, stride);
   }
@@ -1083,8 +1132,9 @@ void ordered_logistic_lpmf_fused(KernelCtx& ctx, int64_t n) {
       alignas(64) double work[11 * kStack];
       ordered_logistic_summed(lambda_val, y, N, K, cut, work, o);
     } else {
-      std::vector<double> heap(static_cast<std::size_t>(11 * stride + 8));
-      double* work = heap.data();
+      std::unique_ptr<double[]> heap(
+          new double[static_cast<std::size_t>(11 * stride + 8)]);
+      double* work = heap.get();
       while (reinterpret_cast<std::uintptr_t>(work) % 64 != 0) ++work;
       ordered_logistic_summed(lambda_val, y, N, K, cut, work, o);
     }
