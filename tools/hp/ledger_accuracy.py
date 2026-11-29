@@ -23,7 +23,9 @@ point that CmdStan accepts has an 80-digit value for every value that the
 entry covers (a full finite-difference gradient for gradient entries), and
 when the distances that its reason states agree with this measure. The
 bound is the largest distance of stanli from the true value over the
-points. The other entries are listed with the reason that they have none.
+points. An entry keeps the bounds that other platforms measured
+(platform_bounds). The other entries are listed with the reason that they
+have none.
 
 --switch NAME runs stanli_check once more per name with STANLI_NAME=1 set
 (for example NO_REROLL, REGION_MAP=0 for a switch that needs a value, or
@@ -300,47 +302,14 @@ _CH14 = ("the gradient goes through the inverse of a 151 x 151 covariance, and "
          "its distance from the true value changes with the machine: one value "
          "measured at 8 scaled ULP on one Mac was 15 on Linux x86-64, and another "
          "measured at 12 was 16 on a second Mac and 28 on Linux aarch64")
-# One rounding of an input moves these values by more than 1.5 ULP of their
-# scale (measured with the 80-digit evaluator: the derivative of the value
-# with respect to a bounded parameter, times one ULP of that parameter), so
-# their distance from the true value depends on the platform's libm. On
-# Linux, glibc's tanh(-0.05) and tanh(0.125) are one ULP below macOS's, which
-# moved GLM_Poisson log_lambda.11 from 78 to 590 ULP of its own size.
-_LIBM = ("this value amplifies one rounding of {inputs} by up to {amp} ULP of "
-         "its scale, so its distance from the true value depends on the "
-         "platform's libm")
 NO_TRUE_VALUE = {
     "ch14_m14_10": _CH14,
     "ch14_m14_11": _CH14,
-    "GLM_Poisson_model": {
-        "wa log_lambda.*": _LIBM.format(inputs="alpha, beta2 or beta3", amp=550),
-        "wa lambda.*": _LIBM.format(inputs="alpha, beta2 or beta3", amp=8)},
-    "GLMM_Poisson_model": {
-        "wa log_lambda.*": _LIBM.format(inputs="alpha, beta2 or beta3", amp=23),
-        "wa lambda.*": _LIBM.format(inputs="alpha, beta2 or beta3", amp=18),
-        "grad[*": "this gradient entry cancels: on Linux, where glibc's tanh "
-                  "rounds beta3 to its other neighbour, grad[3] and grad[4] "
-                  "are 31.5 and 36.7 scaled ULP from the true value, against "
-                  "13 and 16 on macOS"},
-    "examplemodels_stochvol_optimized": {
-        "wa h.*": _LIBM.format(inputs="sigma", amp=326)},
-    "bayesdfa_dfa": {
-        "wa log_lik.*": _LIBM.format(inputs="z or sigma", amp=4),
-        "wa pred.*": _LIBM.format(inputs="z", amp=1.6)},
-    "s2_ar_cov": {"wa Lcortime.*": _LIBM.format(inputs="ar", amp=7)},
-    "hbayesdm_dd_hyperbolic": {
-        "wa log_lik.9": _LIBM.format(inputs="k or beta", amp=1.6),
-        "wa log_lik.12": _LIBM.format(inputs="k or beta", amp=1.5)},
     "hmm_gaussian": {
         "wa *": "the forward recursion works on unnormalised log values, so "
                 "outputs near 1e-16 keep few digits: both engines are tens of "
                 "thousands of ULP from the true value, and one rounding of an "
                 "input moves them by that much"},
-    "examplemodels_stagnant2": {
-        "wa x_change": "x_change crosses zero inside its bounds (-1.39, "
-                       "1.19), where lb + (ub - lb) * q is the difference of "
-                       "terms 350 times its size, so one rounding of exp moves "
-                       "it by hundreds of ULP of its own size"},
 }
 
 
@@ -467,6 +436,11 @@ def write_true_values(a, led, refs, tmp):
                 skipped.append((model, lab, why))
                 print("%-40s %-18s no true value: %s" % (model, lab, why))
             else:
+                # Bounds that a replay on another platform measured
+                # (verify_refs.py --truth-bounds-from) stay with the entry.
+                old = section.get(model, {}).get(lab, {}).get("platform_bounds")
+                if old:
+                    entry["platform_bounds"] = dict(old)
                 out.setdefault(model, {})[lab] = entry
                 print("%-40s %-18s bound %d" % (model, lab, entry["bound"]))
         sys.stdout.flush()

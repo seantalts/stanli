@@ -999,7 +999,7 @@ Each entry has three fields:
 The ledger's `true_values` key holds the true values
 ([TESTING.md](../TESTING.md#true-values)). They do not depend on the
 platform, so its keys are the corpus, then the model, then the label of a
-platform entry. Each entry has four fields:
+platform entry. Each entry has four fields, and may have a fifth:
 
 - `points` maps each point to the values that the entry covers there. Each
   value has the true value as a decimal string (`value`) and the scale `S`
@@ -1013,6 +1013,10 @@ platform entry. Each entry has four fields:
   and `direct` for `lp` and outputs.
 - `platform` is where the bound was measured. It must have the platform
   entry, with `closer` set to `stanli`.
+- `platform_bounds`, when present, maps a platform to the largest distance
+  that a replay there measured, an integer over 10. That platform uses it
+  in place of `bound`. It is for a value that amplifies one rounding of a
+  libm function, which rounds differently on each platform.
 
 After you change the ledger, run `python3 tools/gen_docs.py` to rewrite the
 table in TESTING.md.
@@ -1050,7 +1054,21 @@ results, run
 
     PYTHONPATH=... tools/hp/ledger_accuracy.py HP_DIR --write-true-values
 
-on macOS arm64 ([tools/hp](../tools/hp/README.md#the-ulp-ledger)).
+on macOS arm64 ([tools/hp](../tools/hp/README.md#the-ulp-ledger)). It keeps
+the entries' `platform_bounds`.
+
+A replay prints one `TRUTH_MEASURED` line, a JSON object, for each entry
+that is farther from its true value than the bound on that platform allows.
+A replay that is over the 1e-9 limit at one point still runs the other
+points, so one run measures every value. To set the platform bounds from
+the logs of a CI run, give it the logs of every leg of one platform:
+
+    tools/verify_refs.py --truth-bounds-from LOG...
+
+It raises each bound to the largest distance over the logs, so a Linux
+x86-64 bound holds for the GCC and the Clang build, and it never lowers
+one. It writes nothing if a line names a value without a true value or a
+value that stanli gave no finite answer for.
 
 A value over 10 that no entry covers fails the gate, so a
 model that is new to the corpus, or a value that moved for a known reason,
@@ -1076,7 +1094,8 @@ value with [`tools/hp/ledger_accuracy.py`](../tools/hp/README.md).
 On Linux x86-64 the 10 ULP rule against CmdStan holds for the brms models,
 which have CmdStan references recorded there, and for the `fixtures` corpus.
 Other platforms check only the `fixtures` corpus in ULP.
-The check against true values runs on every platform.
+The check against true values runs on every platform, with the platform's
+own bound where the entry has one.
 
 ### Tests that need developer switches
 

@@ -52,7 +52,8 @@ class CorpusRowsTest(unittest.TestCase):
                 if bounds:
                     self.assertIn(f"{table.KIND_NAME[kind]} "
                                   f"{table._count(max(bounds))}", limit, model)
-                limits = [v.truth_bound(held[label]) for label in entries
+                limits = [v.truth_bound(held[label], table.LEDGER_PLATFORM)
+                          for label in entries
                           if v.entry_kind(label) == kind and label in held]
                 if limits:
                     self.assertIn(f"{table.KIND_NAME[kind]} "
@@ -69,6 +70,15 @@ class CorpusRowsTest(unittest.TestCase):
         self.assertEqual(table._limit(kinds, truth),
                          "lp 40 from the true value, gradient 20, "
                          "gradient 10 from the true value")
+
+    def test_a_platform_bound_is_named_with_its_platform(self):
+        truth = {"wa a": {"bound": 3, "platform_bounds": {"Linux x86_64": 590}},
+                 "wa b": {"bound": 40}}
+        kinds = table._by_kind({"wa a": entry(80, "stanli"),
+                                "wa b": entry(50, "stanli")})
+        self.assertEqual(table._limit(kinds, truth),
+                         "outputs 40 from the true value, outputs 590 from "
+                         "the true value on Linux x86_64")
 
     def test_a_model_without_entries_has_the_default_limit(self):
         row = self.rows["arK"]
