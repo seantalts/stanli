@@ -1426,6 +1426,42 @@ static void check_neg_binomial_2_zero_count() {
   }
 }
 
+// The phi partial of neg_binomial_2_lpmf at n = 0 is
+// log(phi / (mu + phi)) + mu / (mu + phi) = log1p(-x) + x, x = mu / (mu + phi),
+// which cancels for mu < phi: both engines lose up to 1e16 ULP (Stan Math's
+// formula is 1e8 ULP off at the median). The references are mpmath values at
+// 80 digits; the bound is the largest distance that we measured on macOS
+// arm64.
+static void check_neg_binomial_2_zero_count_phi() {
+  using namespace stanli;
+  struct Case {
+    double mu, phi, dphi;
+  };
+  const Case cases[] = {
+      {1e-10, 100000000.0, -5.000000000000000357655306e-37},
+      {0.001, 100000000.0, -4.9999999999333335415009e-23},
+      {1.0, 100000000.0, -4.999999933333334083333325e-17},
+      {1e-10, 10.0, -4.999999999933333697656056e-23},
+      {5.0, 5.0, -0.1931471805599453094172321},
+      {1000.0, 10.0, -3.625021506940269351874297},
+  };
+  for (const Case& c : cases) {
+    char tag_buf[64];
+    std::snprintf(tag_buf, sizeof tag_buf, "neg_binomial_2 n=0 mu=%g phi=%g",
+                  c.mu, c.phi);
+    const std::string tag = tag_buf;
+    const auto r = stanli::testutil::run_density(
+        OP_NEG_BINOMIAL_2_LPMF, {{c.mu}, {c.phi}}, {true, true}, {0});
+    expect_ulp_measured("test_densities", tag + " dphi", r.grad[1], c.dphi, 3);
+    const auto v = stanli::testutil::run_density(OP_NEG_BINOMIAL_2_LPMF,
+                                                 {{c.mu, c.mu}, {c.phi, c.phi}},
+                                                 {true, true}, {0, 3});
+    // The second outcome is 3, which keeps its formula.
+    expect_ulp_measured("test_densities", tag + " vector dphi", v.grad[2],
+                        c.dphi, 3);
+  }
+}
+
 // bernoulli_logit_lpmf in the tails. With z = (2y - 1) * theta the value is
 // log(inv_logit(z)) and the partial (2y - 1) * inv_logit(-z). Stan Math
 // drops log1p(exp(z)) below z = -20, takes -exp(-z) for the value and
@@ -1526,6 +1562,7 @@ int main() {
   check_neg_binomial_2_cancellation();
   check_bernoulli_logit_tails();
   check_neg_binomial_2_zero_count();
+  check_neg_binomial_2_zero_count_phi();
   check_density_modes();
   check_scalar_poisson_lcdf();
   check_wiener_single_evaluation();
