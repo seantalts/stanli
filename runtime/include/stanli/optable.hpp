@@ -669,7 +669,7 @@ inline void div_partials(double u, double b, double out, double* da,
     seed* stan::math::inv_logit(-x), UnaryTopology::Chained)                   \
   X(OP_LOG1M_INV_LOGIT, log1m_inv_logit, stan::math::log1m_inv_logit(x),       \
     seed * -stan::math::inv_logit(x), UnaryTopology::Chained)                  \
-  X(OP_INV_CLOGLOG, inv_cloglog, stan::math::inv_cloglog(x),                   \
+  X(OP_INV_CLOGLOG, inv_cloglog, -std::expm1(-std::exp(x)),                    \
     seed* std::exp(x - std::exp(x)), UnaryTopology::Chained)                   \
   X(OP_SIN, sin, std::sin(x), seed* std::cos(x), UnaryTopology::Chained)       \
   X(OP_COS, cos, std::cos(x), -(seed * std::sin(x)), UnaryTopology::Chained)   \

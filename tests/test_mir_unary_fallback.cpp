@@ -264,7 +264,8 @@ double probe(const std::string& name) {
 // to each other here, and to the true values in
 // test_own_formula_true_values.
 bool own_formula(const std::string& name) {
-  for (const char* own : {"asin", "acos", "atanh", "acosh", "asinh", "expm1"})
+  for (const char* own :
+       {"asin", "acos", "atanh", "acosh", "asinh", "expm1", "inv_cloglog"})
     if (name == own) return true;
   return false;
 }
@@ -600,6 +601,14 @@ void test_own_formula_true_values() {
       {"expm1", stanli::OP_EXPM1, -37, -0.9999999999999999146695237,
        8.53304762574406579427805e-17},
       {"expm1", stanli::OP_EXPM1, -700, -1.0, 9.859676543759770856705373e-305},
+      {"inv_cloglog", stanli::OP_INV_CLOGLOG, 0.37, 0.7648977174564370296043857,
+       0.340365712424673168604416},
+      {"inv_cloglog", stanli::OP_INV_CLOGLOG, 3, 0.9999999981078213051617074,
+       3.800542504044357710712051e-8},
+      {"inv_cloglog", stanli::OP_INV_CLOGLOG, -20.5,
+       1.250152865605301534595699e-9, 1.250152864823860440579485e-9},
+      {"inv_cloglog", stanli::OP_INV_CLOGLOG, -40,
+       4.248354255291588986304978e-18, 4.248354255291588977280721e-18},
   };
   // The derivative bound of each function; the values are held to 1 ULP.
   // Phi_approx forms the logistic slope from u = 0.07056 x^3 + 1.5976 x,
