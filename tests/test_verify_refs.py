@@ -1218,6 +1218,78 @@ class PlatformTruthBoundTest(unittest.TestCase):
                              ["platform_bounds"], {self.LINUX: 78})
 
 
+class TrueValueExcuseTest(unittest.TestCase):
+    """A value with its own true value, held to at most 10 ULP of it, may
+    miss the 1e-9 limit against CmdStan."""
+
+    PT = {"values": ["-3.5", "1", "2"], "status": "VERIFIED", "max_rel": 0.0,
+          "wa": {"names": "a", "values": ["1"]}}
+    REF = {"primary": 0, "points": dict.fromkeys(map(str, POINTS), PT)}
+    # 1e-6 relative from CmdStan's 2 and from CmdStan's 1.
+    FAR = 2.0 * (1 + 1e-6)
+    FAR_WA = 1.0 + 1e-6
+
+    def replay(self, truth, g1=1.0, g2=FAR, wa=1.0, platform=None):
+        body = (f'echo "OK -3.5 {g1!r} {g2!r}"\n'
+                'if [ -n "$wa" ]; then echo "WANAMES a"; '
+                f'echo "WAVALS {wa!r}"; fi')
+        with tempfile.TemporaryDirectory() as tmp:
+            return check_model(MODEL, self.REF, REPO / "nonexistent-pdb",
+                               stub(tmp, body, wa=False), pathlib.Path(tmp),
+                               60, 1e-9, ulp_entries=None, truth=truth,
+                               truth_platform=platform)
+
+    def test_a_value_at_its_true_value_is_excused_and_printed(self):
+        truth = {"grad[2]": true_entry("grad[2]", {"grad[2]": (self.FAR, 2.0)}, 1)}
+        result = self.replay(truth)
+        self.assertEqual(result[1], "OK", result[5])
+        notes = [n for n in result[6] if n.startswith("TRUE VALUE EXCUSES")]
+        self.assertEqual(len(notes), len(POINTS), result[6])
+        self.assertIn(f"{MODEL} point 0: grad[2] (stanli {self.FAR!r}, "
+                      f"CmdStan 2.0) is 1.00e-06 from CmdStan", notes[0])
+        self.assertIn("and 0.0 scaled ULP from its true value", notes[0])
+        self.assertEqual(self.replay({})[1], "GATE")
+
+    def test_an_output_at_its_true_value_is_excused(self):
+        truth = {"wa a": true_entry("wa a", {"wa a": (self.FAR_WA, 1.0)}, 2)}
+        result = self.replay(truth, g2=2.0, wa=self.FAR_WA)
+        self.assertEqual(result[1], "OK", result[5])
+        self.assertTrue(any("TRUE VALUE EXCUSES" in n and "wa a" in n
+                            for n in result[6]), result[6])
+        self.assertEqual(self.replay({}, g2=2.0, wa=self.FAR_WA)[1], "GATE")
+
+    def test_a_value_outside_its_true_value_bound_still_fails(self):
+        # The true value is 11 ULP of 2 away from stanli's value.
+        truth = {"grad[2]": true_entry(
+            "grad[2]", {"grad[2]": (near(self.FAR, 11, 2.0), 2.0)}, 1)}
+        result = self.replay(truth)
+        self.assertEqual(result[1], "TRUTH_GATE", result[5])
+        self.assertFalse(any("EXCUSES" in n for n in result[6]))
+
+    def test_a_kind_entry_or_a_large_bound_keeps_the_1e9_check(self):
+        kind = {"grad": true_entry("grad", {"grad[1]": (1.0, 2.0),
+                                            "grad[2]": (self.FAR, 2.0)}, 1)}
+        large = {"grad[2]": true_entry("grad[2]", {"grad[2]": (self.FAR, 2.0)}, 40)}
+        platform = {"grad[2]": {**true_entry(
+            "grad[2]", {"grad[2]": (self.FAR, 2.0)}, 1),
+            "platform_bounds": {"Linux x86_64": 40}}}
+        for why, truth, on in (("kind entry", kind, None),
+                               ("bound 40", large, None),
+                               ("platform bound 40", platform, "Linux x86_64")):
+            with self.subTest(why=why):
+                result = self.replay(truth, platform=on)
+                self.assertEqual(result[1], "GATE", result[5])
+                self.assertIn("1.00e-06", result[5])
+        self.assertEqual(self.replay(platform, platform="P")[1], "OK")
+
+    def test_an_excused_value_does_not_hide_another_one(self):
+        truth = {"grad[2]": true_entry("grad[2]", {"grad[2]": (self.FAR, 2.0)}, 1)}
+        result = self.replay(truth, g1=1.0 + 1e-7)
+        self.assertEqual(result[1], "GATE", result[5])
+        self.assertIn("1.00e-07", result[5])
+        self.assertIn("worst at grad[1]", result[5])
+
+
 class UlpGateReplayTest(unittest.TestCase):
     """check_model with a ULP ledger section, as the replays run it."""
 

@@ -652,8 +652,8 @@ def gate_detail(failures):
 # for lp and outputs.
 #
 # A value with a true value is held to within max(bound, DEFAULT_ULP_BOUND)
-# scaled ULP of it on every platform, and its distance from CmdStan is not
-# gated. tools/hp/ledger_accuracy.py --write-true-values writes the entries.
+# scaled ULP of it on every platform, and not to CmdStan in ULP. It keeps
+# the 1e-9 check against CmdStan unless truth_excused excuses it. tools/hp/ledger_accuracy.py --write-true-values writes the entries.
 #
 # An entry may also have "platform_bounds": {platform: bound}, for a
 # platform whose libm puts stanli farther from the true value than
@@ -736,6 +736,50 @@ def truth_gate(truth, point, got, measured=None, platform=None):
                     f"from the true value, allowed {allowed} "
                     f"({truth_bound_source(label, entry, platform)})"))
     return failed
+
+
+def truth_excused(truth, point, got, platform=None):
+    """{value label: distance from its true value} for the values at
+    `point` that may miss the 1e-9 limit against CmdStan.
+
+    A value may when its own entry (not a kind entry) stores its true
+    value, the entry's bound on `platform` is at most DEFAULT_ULP_BOUND,
+    and stanli is within that bound of the true value here. A larger bound
+    would let the true value stand in for CmdStan by more than a few ULP,
+    so those values keep the 1e-9 check.
+    """
+    out = {}
+    for label, entry in (truth or {}).items():
+        allowed = truth_bound(entry, platform)
+        stored = entry["points"].get(str(point), {}).get(label)
+        if label in KIND_ENTRIES or allowed > DEFAULT_ULP_BOUND \
+                or stored is None or label not in got:
+            continue
+        ulps = truth_ulps(got[label], stored["value"], stored["scale"])
+        if ulps <= allowed:
+            out[label] = ulps
+    return out
+
+
+def excuse_by_truth(model, point, ref, got, labels, excused, max_rel, floor,
+                    notes):
+    """`got` with each value of `excused` that misses max_rel against `ref`
+    set to CmdStan's, for the scaled-error gate, and a note for each one.
+    labels gives each position's value label."""
+    scored = list(got)
+    for i, (a, b) in enumerate(zip(ref, got)):
+        label = labels[i]
+        rel = pair_dev(a, b, floor)[0]
+        if label in excused and rel >= max_rel:
+            scored[i] = a
+            if notes is not None:
+                notes.append(
+                    f"TRUE VALUE EXCUSES {model} point {point}: {label} "
+                    f"(stanli {b!r}, CmdStan {a!r}) is {rel:.2e} from CmdStan "
+                    f"({scaled_ulp(a, b, abs(a))} ULP of its own size), over "
+                    f"{max_rel:.0e}, and {excused[label]:.1f} scaled ULP from "
+                    f"its true value")
+    return scored
 
 
 def truth_problems(ledger):
@@ -1398,7 +1442,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                 strict=False, fast_math=False, opts=None, ulp_entries=None,
                 measured=None, floored=None, notes=None, wa_gap=False,
                 truth=None, truth_measured=None, failed=None,
-                truth_platform=None):
+                truth_platform=None, max_rel=WA_MAX_REL):
     """Replay one recorded point. (status, worst, worst_ulp, n, detail).
 
     The values that fail the ULP or the true-value gate do not stop the
@@ -1408,7 +1452,9 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     truth, when given, is the model's entries in the ledger's true_values.
     Their values are held to the true value (truth_gate), with the bounds
     of truth_platform, and not to CmdStan (ulp_gate), and truth_measured
-    keeps their distances from it.
+    keeps their distances from it. A value that truth_excused names is
+    kept out of the worst deviation when it misses max_rel, and a note
+    says so.
 
     wa_gap (a WRITE_ARRAY gap, replayed with no_wa) lets the write_array
     section run through the interpreter, and nothing else
@@ -1523,6 +1569,12 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                          f"{len(kept)} values allowed {floored.gate:.1e}"
                          f"{lp_gate} ({floored.reason})")
         scored = [rv[i] if i in floored.indices else v for i, v in enumerate(gv)]
+    excused = truth_excused(truth, point,
+                            {label: b for label, (_, b) in labels.items()},
+                            truth_platform)
+    if excused:
+        scored = excuse_by_truth(model, point, rv, scored, list(labels),
+                                 excused, max_rel, floor, notes)
     if fast_math:
         worst, worst_ulp = fast_dev(rv, scored)[0], fast_dev(rv, gv)[1]
     else:
@@ -1578,9 +1630,17 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         if strict and not all(math.isfinite(x) for x in wref + wgot):
             return ("WA_NONFINITE", worst, worst_ulp, n,
                     f"point {point}: write_array is nonfinite")
-        wworst, wulp = worst_pair(wref, wgot, floor)
-        n += len(wref)
         columns = names.split(",")
+        wscored = wgot
+        excused = truth_excused(truth, point,
+                                {f"wa {c}": b for c, b in zip(columns, wgot)},
+                                truth_platform)
+        if excused:
+            wscored = excuse_by_truth(model, point, wref, wgot,
+                                      [f"wa {c}" for c in columns], excused,
+                                      max_rel, floor, notes)
+        wworst, wulp = worst_pair(wref, wscored, floor)[0], worst_pair(wref, wgot, floor)[1]
+        n += len(wref)
         wulps = write_array_ulps(columns, wref, wgot)
         record_ulps(measured, wulps)
         if ulp_entries is not None:
@@ -1594,8 +1654,10 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                         f"point {point}: write_array {wworst:.2e}, "
                         f"allowed {WA_MAX_REL:.1e}")
         else:
-            wwhere = worst_values(wref, wgot, floor,
-                                  lambda i: column_label(columns[i], opts))
+            wwhere = (worst_values(wref, wscored, floor,
+                                   lambda i: column_label(columns[i], opts))[0],
+                      worst_values(wref, wgot, floor,
+                                   lambda i: column_label(columns[i], opts))[1])
             where = tuple(b if dev > a_dev else a for a, b, a_dev, dev in
                           zip(where, wwhere, (worst, worst_ulp), (wworst, wulp)))
             worst, worst_ulp = max(worst, wworst), max(worst_ulp, wulp)
@@ -1747,7 +1809,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                         fast_math, opts, ulp_entries,
                         point_measured[point], floored[point], notes, wa_gap,
                         truth, point_truth[point], point_failed[point],
-                        truth_platform)
+                        truth_platform, max_rel)
                     for point in POINTS if str(point) in ref["points"]
                     and (model, point) not in QUARANTINED}
     for point in POINTS:
@@ -1785,7 +1847,8 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                 fast_math, ulp_entries=ulp_entries,
                 measured=measured, floored=floored[point], notes=notes,
                 wa_gap=wa_gap, truth=truth, truth_measured=truth_measured,
-                failed=point_failed[point], truth_platform=truth_platform)
+                failed=point_failed[point], truth_platform=truth_platform,
+                max_rel=max_rel)
         total += n
         failures += point_failed[point]
         if status != "OK":

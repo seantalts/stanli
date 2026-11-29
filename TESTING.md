@@ -137,13 +137,20 @@ platform without a section has no exceptions. An entry for Linux x86-64 must
 hold for both compilers.
 
 On every platform, the relative error `|a - b| / max(|a|, |b|, 1)` of every
-value must be below 1e-9.
+value must be below 1e-9. A true value can stand in for this check, one
+value at a time. A value may miss 1e-9 if the ledger stores its true value
+in an entry of its own (not a `grad` or `wa` entry), the entry's bound on
+this platform is 10 or less, and stanli is within 10 ULP of the true value.
+The run then prints a `TRUE VALUE EXCUSES` line with the value's distance
+from CmdStan and from its true value. Every other value keeps the 1e-9
+limit, also one with a larger bound. Fast mode, `--no-wa` and the local
+corpora use no true values, so they excuse nothing.
 
 | limit | applies to | macOS arm64 | Linux x86-64 | other platforms |
 | --- | --- | --- | --- | --- |
 | 10 ULP or the ledger bound, from the true value | the values whose ledger entries store true values | yes | yes, or the platform's own bound | yes, or the platform's own bound |
 | 10 ULP or the ledger bound, from CmdStan | every other value | every model | brms models and the `fixtures` corpus | the `fixtures` corpus |
-| 1e-9 relative error | every value of every model | yes | yes | yes |
+| 1e-9 relative error | every value of every model, except a value within 10 ULP of its own true value | yes | yes | yes |
 | rejections and non-finite values match | every point | yes | yes | yes |
 
 The check against the true values runs on every platform, because the true
@@ -164,7 +171,7 @@ that lists its exceptions.
 | --- | --- | --- |
 | a model's values against CmdStan | 10 ULP | [`tests/ulp_ledger.json`](tests/ulp_ledger.json) |
 | a model's values against their true values, where the ledger stores them | 10 ULP | the bounds of `true_values` in [`tests/ulp_ledger.json`](tests/ulp_ledger.json) |
-| the same, on every platform | 1e-9 relative error | `ILL_CONDITIONED` and `MISMATCH_OUTPUTS` in [`tools/verify_refs.py`](tools/verify_refs.py). They name <!--gen:testing_floored_models-->6<!--/gen--> models, which the table below marks. |
+| the same, on every platform | 1e-9 relative error | `ILL_CONDITIONED` and `MISMATCH_OUTPUTS` in [`tools/verify_refs.py`](tools/verify_refs.py), and a value within 10 ULP of its own true value. They name <!--gen:testing_floored_models-->6<!--/gen--> models, which the table below marks. |
 | two gradient entries of the `fixtures` corpus against a value computed from the model's outputs | 2 ULP | none (`INDEPENDENT_VALUES` in `tools/verify_refs.py`) |
 | a model in [fast mode](#fast-mode) against CmdStan | 1e-12 relative error | `FAST_HP_CHECKED` in `tools/verify_refs.py` (1 model) |
 | stanli's execution paths against each other | every bit | [`tests/cross_path_ledger.json`](tests/cross_path_ledger.json) |
@@ -1102,8 +1109,10 @@ model or the `fixtures` corpus. The macOS run after the merge then fails.
 Linux aarch64 and macOS x86-64 replay the corpus only after a merge.
 
 The values with true values are the exception: Linux x86-64 checks them in
-pull requests. We measured their bounds on macOS arm64 only, so a bound near
-10 leaves little room for another platform's libm.
+pull requests. We measured most of their bounds on macOS arm64 only, so a
+bound near 10 leaves little room for another platform's libm. An entry has
+a bound for another platform only where a replay there measured more
+(`platform_bounds`).
 
 To close this gap, someone needs to record CmdStan references for the other
 models on Linux x86-64.
