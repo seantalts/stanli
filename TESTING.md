@@ -65,7 +65,7 @@ within the entry's own bound if that is larger.**
   entry also needs a full finite-difference gradient from the 80-digit
   evaluation at every point that CmdStan accepts. The distances that the
   entry's reason gives must agree with those that the tool measures again.
-- <!--gen:testing_truth_entries-->151<!--/gen--> entries of <!--gen:testing_truth_models-->87<!--/gen--> models store true
+- <!--gen:testing_truth_entries-->168<!--/gen--> entries of <!--gen:testing_truth_models-->87<!--/gen--> models store true
   values. The bounds of <!--gen:testing_truth_over-->9<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` writes them
   ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)).
@@ -167,11 +167,11 @@ and <!--gen:testing_values-->1,504,551<!--/gen--> values. CmdStan rejects <!--ge
 of the points.
 
 In <!--gen:testing_models_within-->302<!--/gen--> models, every value is within 10 ULP of
-CmdStan. The other <!--gen:testing_models_over-->114<!--/gen--> models have <!--gen:testing_entries-->567<!--/gen-->
-ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->490<!--/gen-->
-of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->22<!--/gen-->. We
-cannot tell for the other <!--gen:testing_entries_unknown-->55<!--/gen-->. Of the entries where
-stanli is closer, <!--gen:testing_truth_entries-->151<!--/gen--> store true values, and the run
+CmdStan. The other <!--gen:testing_models_over-->114<!--/gen--> models have <!--gen:testing_entries-->594<!--/gen-->
+ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->512<!--/gen-->
+of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->29<!--/gen-->. We
+cannot tell for the other <!--gen:testing_entries_unknown-->53<!--/gen-->. Of the entries where
+stanli is closer, <!--gen:testing_truth_entries-->168<!--/gen--> store true values, and the run
 checks those values against the [true values](#true-values).
 
 <!--gen:testing_collections-->
@@ -223,16 +223,16 @@ This table counts the models where one engine has the smaller mean:
 | values | models scored | stanli closer | CmdStan closer | the same |
 | --- | ---: | ---: | ---: | ---: |
 | log density | <!--gen:testing_scored_lp-->370<!--/gen--> | <!--gen:testing_scored_lp_stanli-->176<!--/gen--> | <!--gen:testing_scored_lp_cmdstan-->82<!--/gen--> | <!--gen:testing_scored_lp_same-->112<!--/gen--> |
-| gradient | <!--gen:testing_scored_grad-->337<!--/gen--> | <!--gen:testing_scored_grad_stanli-->225<!--/gen--> | <!--gen:testing_scored_grad_cmdstan-->52<!--/gen--> | <!--gen:testing_scored_grad_same-->60<!--/gen--> |
+| gradient | <!--gen:testing_scored_grad-->337<!--/gen--> | <!--gen:testing_scored_grad_stanli-->221<!--/gen--> | <!--gen:testing_scored_grad_cmdstan-->56<!--/gen--> | <!--gen:testing_scored_grad_same-->60<!--/gen--> |
 | outputs | <!--gen:testing_scored_wa-->367<!--/gen--> | <!--gen:testing_scored_wa_stanli-->125<!--/gen--> | <!--gen:testing_scored_wa_cmdstan-->16<!--/gen--> | <!--gen:testing_scored_wa_same-->226<!--/gen--> |
 
 We scored <!--gen:testing_scored_values-->826,207<!--/gen--> values in total. stanli is closer to
-the true value in <!--gen:testing_values_stanli_closer-->26,941<!--/gen--> of them and CmdStan is
-closer in <!--gen:testing_values_cmdstan_closer-->17,688<!--/gen-->. The two engines are the same
+the true value in <!--gen:testing_values_stanli_closer-->27,058<!--/gen--> of them and CmdStan is
+closer in <!--gen:testing_values_cmdstan_closer-->17,866<!--/gen-->. The two engines are the same
 distance away in the rest.
 
 We measured these numbers on macOS arm64 on <!--gen:testing_accuracy_date-->2026-11-28<!--/gen-->, at
-commit <!--gen:testing_accuracy_source-->`2a84cf9d`<!--/gen-->. CI does not measure them again.
+commit <!--gen:testing_accuracy_source-->`b4900908`<!--/gen-->. CI does not measure them again.
 
 ### How to read the table
 
@@ -271,7 +271,7 @@ table and those files disagree.
 | `arK` | posteriordb | 7 | 7 | 3.76 | 1.76 | 0.56 | 0.18 | 0.02 | 0.02 | 10 |  |
 | `arma11` | posteriordb | 4 | 4 | 0.60 | 0.93 | 0.60 | 0.60 | 0.05 | 0.05 | 10 |  |
 | `blr` | posteriordb | 6 | 6 | 0.90 | 1.24 | 0.65 | 0.65 | 0.04 | 0.04 | 10 |  |
-| `bones_model` | posteriordb | 13 | 13 | 0.64 | 0.64 | 0.58 | 0.59 | <0.01 | <0.01 | 10 |  |
+| `bones_model` | posteriordb | 13 | 13 | 0.64 | 0.64 | 0.58 | 0.57 | <0.01 | <0.01 | 10 |  |
 | `bym2_offset_only` | posteriordb | 3845 | 9610 | 2.18 | 2.63 |  |  | 3.9e302 | 3.9e302 | 10 |  |
 | `covid19imperial_v2` | posteriordb | 51 | 8457 | 0.56 | 0.99 | 0.13 | 0.05 | 1.30 | 1.12 | 10 |  |
 | `covid19imperial_v3` | posteriordb | 51 | 8457 | 0.56 | 0.99 | 0.13 | 0.05 | 1.30 | 1.12 | 10 |  |
@@ -412,7 +412,7 @@ table and those files disagree.
 | `i320_sratio_cs` | brms | 8 | 13 | 8.10 | 8.10 | 3.32 | 3.32 | 0.07 | 0.06 | 10 |  |
 | `i320_sratio_plain` | brms | 6 | 11 | 4.73 | 4.73 | 2.43 | 2.43 | 0.06 | 0.08 | 10 |  |
 | `s2_ar_cov` | brms | 4 | 70 | 0.61 | 0.61 | 0.76 | 0.57 | 3.06 | 0.10 | outputs 65 |  |
-| `s2_beta_binomial` | brms | 3 | 5 | 4.19 | 4.19 | 1.19 | 0.84 | 0.31 | 0.24 | 10 |  |
+| `s2_beta_binomial` | brms | 3 | 5 | 4.19 | 4.19 | 1.19 | 0.83 | 0.31 | 0.24 | 10 |  |
 | `s2_car` | brms | 10 | 12 | 0.66 | 0.52 | 0.35 | 0.29 | 0.07 | 0.05 | 10 |  |
 | `s2_car_esicar` | brms | 8 | 15 | 0.71 | 0.05 | 0.31 | 0.33 | 0.05 | 0.03 | 10 |  |
 | `s2_car_icar` | brms | 9 | 16 | 1.15 | 0.90 | 14.8 | 14.8 | 0.11 | 0.09 | 10 |  |
@@ -425,10 +425,10 @@ table and those files disagree.
 | `s2_cumulative_cauchit` | brms | 4 | 9 | 1.42 | 1.06 | 0.71 | 0.44 | 0.15 | 0.15 | 10 |  |
 | `s2_cumulative_cloglog` | brms | 4 | 9 | 11.8 | 11.8 | 173 | 173 | 0.15 | 0.15 | 10 |  |
 | `s2_cumulative_probit` | brms | 4 | 9 | 0.83 | 0.83 | 5.3e9 | 5.3e9 | 0.15 | 0.15 | 10 |  |
-| `s2_custom_vint` | brms | 3 | 5 | 3.52 | 3.52 | 1.08 | 1.06 | 0.31 | 0.24 | 10 |  |
+| `s2_custom_vint` | brms | 3 | 5 | 3.52 | 3.52 | 1.08 | 1.05 | 0.31 | 0.24 | 10 |  |
 | `s2_custom_vreal` | brms | 3 | 5 | 1.18 | 0.15 | 0.55 | 0.39 | 0.17 | 0.10 | 10 |  |
 | `s2_dirichlet` | brms | 5 | 8 | 0.13 | 0.65 | 0.31 | 0.29 | 0.18 | 0.14 | 10 |  |
-| `s2_discrete_weibull` | brms | 3 | 5 | 0.70 | 0.70 | 0.80 | 0.64 | 0.31 | 0.24 | 10 |  |
+| `s2_discrete_weibull` | brms | 3 | 5 | 0.70 | 0.70 | 0.80 | 0.68 | 0.31 | 0.24 | 10 |  |
 | `s2_dist_sigma_re` | brms | 9 | 17 | 0.33 | 0.33 | 0.47 | 0.36 | 0.12 | 0.10 | 10 |  |
 | `s2_fcor` | brms | 3 | 5 | 0.78 | 0.78 | 0.61 | 1.57 | 0.17 | 0.10 | 10 |  |
 | `s2_frechet` | brms | 3 | 5 | 0.92 | 0.92 | 2.00 | 1.91 | 0.16 | 0.10 | 10 |  |
@@ -477,7 +477,7 @@ table and those files disagree.
 | `sw_arma` | brms | 5 | 7 | 0.48 | 0.48 | 0.64 | 0.59 | 0.21 | 0.10 | 10 |  |
 | `sw_asymlaplace` | brms | 4 | 6 | 0.37 | 0.71 | 0.96 | 0.91 | 0.27 | 0.16 | 10 |  |
 | `sw_bernoulli` | brms | 3 | 5 | 0.59 | 0.59 | 1.74 | 1.12 | 0.18 | 0.10 | 10 |  |
-| `sw_beta` | brms | 3 | 5 | 2.20 | 0.95 | 1.27 | 0.38 | 0.43 | 0.27 | 10 |  |
+| `sw_beta` | brms | 3 | 5 | 2.20 | 0.95 | 1.27 | 0.39 | 0.43 | 0.27 | 10 |  |
 | `sw_binomial` | brms | 2 | 4 | 4.55 | 4.89 | 0.60 | 0.48 | 0.37 | 0.18 | 10 |  |
 | `sw_categorical` | brms | 4 | 7 | 3.64 | 0.97 | 1.55 | 1.08 | 0.24 | 0.13 | 10 |  |
 | `sw_cens` | brms | 3 | 5 | 0.57 | 0.57 | 1.8e9 | 1.8e9 | 0.28 | 0.13 | 10 |  |
@@ -533,27 +533,27 @@ table and those files disagree.
 | `ch09_mp` | rethinking | 2 | 2 | 0.36 | 0.36 | 0.09 | 0.09 | <0.01 | <0.01 | 10 |  |
 | `ch11_m11_10` | rethinking | 4 | 24 | 0.94 | 0.61 | 0.33 | 0.25 | 0.34 | 0.34 | 10 |  |
 | `ch11_m11_11` | rethinking | 5 | 25 | 1.86 | 1.69 | 0.79 | 0.60 | 1.48 | 1.48 | 10 |  |
-| `ch11_m11_4` | rethinking | 11 | 1019 | 12.9 | 0.54 | 0.77 | 0.21 | 0.34 | 0.31 | lp 10 from the true value |  |
-| `ch11_m11_5` | rethinking | 11 | 1019 | 15.1 | 0.31 | 1.73 | 0.12 | 0.34 | 0.32 | lp 10 from the true value, gradient 10 from the true value |  |
-| `ch11_m11_6` | rethinking | 11 | 67 | 0.91 | 0.26 | 0.21 | 0.19 | 2.18 | 2.14 | 10 |  |
-| `ch11_m11_7` | rethinking | 2 | 2 | 0.70 | 0.26 | 0.35 | 0.33 | <0.01 | <0.01 | 10 |  |
-| `ch11_m11_8` | rethinking | 8 | 8 | 0.68 | 0.32 | 0.21 | 0.37 | <0.01 | <0.01 | 10 |  |
+| `ch11_m11_4` | rethinking | 11 | 1019 | 12.9 | 0.54 | 0.77 | 0.20 | 0.34 | 0.31 | lp 10 from the true value |  |
+| `ch11_m11_5` | rethinking | 11 | 1019 | 15.1 | 0.31 | 1.73 | 0.23 | 0.34 | 0.32 | lp 10 from the true value, gradient 12, gradient 10 from the true value |  |
+| `ch11_m11_6` | rethinking | 11 | 67 | 0.91 | 0.26 | 0.21 | 0.25 | 2.18 | 2.14 | 10 |  |
+| `ch11_m11_7` | rethinking | 2 | 2 | 0.70 | 0.26 | 0.35 | 0.41 | <0.01 | <0.01 | 10 |  |
+| `ch11_m11_8` | rethinking | 8 | 8 | 0.68 | 0.32 | 0.21 | 0.33 | <0.01 | <0.01 | 10 |  |
 | `ch11_m11_9` | rethinking | 1 | 12 | 9.65 | 9.65 | 0.62 | 0.62 | 0.60 | 0.60 | 10 |  |
 | `ch11_m_pois` | rethinking | 2 | 2 | 4.30 | 4.30 | 0.31 | 0.31 | <0.01 | <0.01 | 10 |  |
 | `ch12_m12_1` | rethinking | 3 | 4 | 1.30 | 1.30 | 4.20 | 3.93 | 0.05 | 0.05 | 10 |  |
-| `ch12_m12_2` | rethinking | 6 | 26 | 4.31 | 0.48 | 4.01 | 0.31 | 6.53 | 0.88 | gradient 10 from the true value, outputs 10 from the true value |  |
-| `ch12_m12_3` | rethinking | 2 | 2 | 24.9 | 0.50 | 24.4 | 0.99 | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
-| `ch12_m12_3_alt` | rethinking | 2 | 2 | 14.0 | 0.50 | 81.9 | 0.99 | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
+| `ch12_m12_2` | rethinking | 6 | 26 | 4.31 | 0.48 | 4.01 | 0.29 | 6.53 | 0.88 | gradient 10 from the true value, outputs 10 from the true value |  |
+| `ch12_m12_3` | rethinking | 2 | 2 | 24.9 | 0.50 | 24.4 | 0.82 | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
+| `ch12_m12_3_alt` | rethinking | 2 | 2 | 14.0 | 0.50 | 81.9 | 0.82 | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
 | `ch12_m12_4` | rethinking | 6 | 6 | 296 | 0.38 | 71.0 | 0.65 | 0.14 | 0.14 | lp 10 from the true value, gradient 10 from the true value |  |
 | `ch12_m12_5` | rethinking | 11 | 11 | 144 | 0.44 | 33.1 | 0.24 | 0.06 | 0.06 | lp 10 from the true value, gradient 10 from the true value |  |
 | `ch12_m12_6` | rethinking | 16 | 17 | 148 | 0.86 | 24.5 | 7.71 | 0.19 | 0.19 | lp 10 from the true value, gradient 10 from the true value |  |
 | `ch12_m12_7` | rethinking | 10 | 10 | 169 | 0.75 | 33.9 | 0.35 | 0.13 | 0.13 | lp 10 from the true value, gradient 10 from the true value |  |
 | `ch13_m13_1` | rethinking | 48 | 144 | 1.43 | 0.68 | 0.15 | 0.15 | 1.14 | 1.14 | 10 |  |
 | `ch13_m13_2` | rethinking | 50 | 146 | 1.20 | 0.45 | 0.09 | 0.09 | 1.13 | 1.13 | 10 |  |
-| `ch13_m13_3` | rethinking | 62 | 62 | 0.71 | 1.01 | 0.08 | 0.07 | <0.01 | <0.01 | 10 |  |
+| `ch13_m13_3` | rethinking | 62 | 62 | 0.71 | 1.01 | 0.08 | 0.08 | <0.01 | <0.01 | 10 |  |
 | `ch13_m13_4` | rethinking | 20 | 1028 | 15.8 | 0.77 | 0.36 | 0.12 | 0.37 | 0.36 | lp 10 from the true value |  |
 | `ch13_m13_4b` | rethinking | 20 | 20 | 15.8 | 0.77 | 0.36 | 0.12 | 0.01 | 0.01 | lp 10 from the true value |  |
-| `ch13_m13_4nc` | rethinking | 20 | 33 | 9.02 | 0.52 | 0.45 | 0.15 | 0.08 | 0.08 | lp 10 from the true value |  |
+| `ch13_m13_4nc` | rethinking | 20 | 33 | 9.02 | 0.52 | 0.45 | 0.10 | 0.08 | 0.08 | lp 10 from the true value |  |
 | `ch13_m13_5` | rethinking | 13 | 1021 | 21.4 | 0.30 | 0.85 | 0.19 | 0.32 | 0.30 | lp 10 from the true value |  |
 | `ch13_m13_6` | rethinking | 21 | 1029 | 15.7 | 0.33 | 0.35 | 0.12 | 0.37 | 0.36 | lp 10 from the true value |  |
 | `ch13_m13_7` | rethinking | 2 | 2 | 5.07 | 5.07 | 0.25 | 0.25 | <0.01 | <0.01 | 10 |  |
@@ -561,7 +561,7 @@ table and those files disagree.
 | `ch14_m14_1` | rethinking | 46 | 49 | 0.50 | 0.50 | 0.04 | 0.04 | 0.02 | 0.02 | 10 |  |
 | `ch14_m14_10` | rethinking | 4 | 4 | 3.57 | 2.39 | 5.96 | 5.15 | 0.05 | 0.05 | gradient 21 |  |
 | `ch14_m14_11` | rethinking | 5 | 5 | 6.71 | 3.17 | 6.32 | 3.89 | 0.07 | 0.07 | gradient 27 |  |
-| `ch14_m14_2` | rethinking | 76 | 96 | 14.0 | 0.73 | 0.15 | 0.11 | 0.10 | 0.10 | lp 10 from the true value |  |
+| `ch14_m14_2` | rethinking | 76 | 96 | 14.0 | 0.73 | 0.15 | 0.12 | 0.10 | 0.10 | lp 10 from the true value |  |
 | `ch14_m14_3` | rethinking | 76 | 1188 | 8.16 | 1.20 | 0.16 | 0.12 | 10.7 | 10.7 | lp 10 from the true value |  |
 | `ch14_m14_4` | rethinking | 3 | 3 | 1.06 | 0.54 | 1.45 | 1.00 | 0.04 | 0.04 | 10 |  |
 | `ch14_m14_4x` | rethinking | 3 | 3 | 1.06 | 0.54 | 1.45 | 1.00 | 0.04 | 0.04 | 10 |  |
@@ -575,7 +575,7 @@ table and those files disagree.
 | `ch15_m15_1` | rethinking | 54 | 54 | 0.78 | 0.19 | 0.10 | 0.10 | <0.01 | <0.01 | 10 |  |
 | `ch15_m15_2` | rethinking | 104 | 104 | 0.56 | 0.29 | 0.06 | 0.06 | <0.01 | <0.01 | 10 |  |
 | `ch15_m15_3` | rethinking | 2 | 2 | 40.4 | 0.28 | 14.7 | 0.14 | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
-| `ch15_m15_4` | rethinking | 2 | 2 | 31.4 | 0.76 | 14.3 | 0.16 | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
+| `ch15_m15_4` | rethinking | 2 | 2 | 31.4 | 0.76 | 14.3 | 0.33 | <0.01 | <0.01 | lp 10 from the true value, gradient 10 from the true value |  |
 | `ch15_m15_5` | rethinking | 18 | 18 | 0.90 | 0.23 | 0.17 | 0.14 | 0.02 | 0.02 | 10 |  |
 | `ch15_m15_6` | rethinking | 6 | 6 | 0.39 | 0.35 | 0.83 | 0.80 | 0.07 | 0.07 | 10 |  |
 | `ch15_m15_7` | rethinking | 21 | 24 | 0.40 | 0.73 | 0.36 | 0.33 | 0.03 | 0.03 | 10 |  |
@@ -584,16 +584,16 @@ table and those files disagree.
 | `ch16_m16_1` | rethinking | 3 | 3 | 0.40 | 1.06 | 2.96 | 2.30 | 0.21 | 0.21 | 10 |  |
 | `ch16_m16_4` | rethinking | 3 | 3 | 1.19 | 0.71 | 1.32 | 1.25 | 0.17 | 0.17 | 10 |  |
 | `extra_hurdle_poisson` | rethinking | 2 | 2 | 0.70 | 0.37 | 0.50 | 0.68 | 0.26 | 0.26 | 10 |  |
-| `cm_betadiscrete` | cogmod | 4 | 8 | 2.04 | 2.37 | 35.9 | 35.2 | 0.08 | 0.08 | 10 |  |
-| `cm_betagate` | cogmod | 5 | 10 | 1.37 | 1.08 | 1.41 | 0.71 | 0.09 | 0.09 | 10 |  |
-| `cm_bisa` | cogmod | 5 | 10 | 3.27 | 3.27 | 7.19 | 5.66 | 0.07 | 0.07 | gradient 10 from the true value |  |
-| `cm_choco` | cogmod | 9 | 18 | 0.64 | 0.64 | 1.98 | 0.50 | 0.03 | 0.03 | gradient 10 from the true value |  |
+| `cm_betadiscrete` | cogmod | 4 | 8 | 2.04 | 2.37 | 35.9 | 35.4 | 0.08 | 0.08 | 10 |  |
+| `cm_betagate` | cogmod | 5 | 10 | 1.37 | 1.08 | 1.41 | 0.65 | 0.09 | 0.09 | 10 |  |
+| `cm_bisa` | cogmod | 5 | 10 | 3.27 | 3.27 | 7.19 | 5.79 | 0.07 | 0.07 | gradient 10 from the true value |  |
+| `cm_choco` | cogmod | 9 | 18 | 0.64 | 0.64 | 1.98 | 0.52 | 0.03 | 0.03 | gradient 10 from the true value |  |
 | `cm_ddm` | cogmod | 9 | 18 |  |  |  |  |  |  | gradient 19 |  |
 | `cm_exgaussian` | cogmod | 4 | 8 | 1.46 | 1.46 | 1.20 | 0.87 | 0.08 | 0.08 | 10 |  |
 | `cm_exwald` | cogmod | 6 | 12 | 2.54 | 2.54 | 2.07 | 0.14 | 0.05 | 0.05 | gradient 10 from the true value |  |
-| `cm_gamma` | cogmod | 5 | 10 | 2.02 | 2.02 | 2.13 | 0.89 | 0.05 | 0.05 | gradient 10 from the true value |  |
+| `cm_gamma` | cogmod | 5 | 10 | 2.02 | 2.02 | 2.13 | 0.95 | 0.05 | 0.05 | gradient 10 from the true value |  |
 | `cm_geg` | cogmod | 5 | 10 | 1.85 | 1.85 | 1.37 | 0.76 | 0.10 | 0.10 | 10 |  |
-| `cm_invgamma` | cogmod | 5 | 10 | 0.93 | 0.93 | 2.29 | 2.05 | 0.05 | 0.05 | 10 |  |
+| `cm_invgamma` | cogmod | 5 | 10 | 0.93 | 0.93 | 2.29 | 2.06 | 0.05 | 0.05 | 10 |  |
 | `cm_invgaussian` | cogmod | 7 | 14 | 2.17 | 2.50 | 1.31 | 0.44 | 0.04 | 0.04 | gradient 10 from the true value |  |
 | `cm_invweibull` | cogmod | 5 | 10 | 0.29 | 0.62 | 4.89 | 4.62 | 0.05 | 0.05 | 10 |  |
 | `cm_lba1` | cogmod | 7 | 14 | 3.62 | 2.95 | 7.5e5 | 7.5e5 | 0.04 | 0.04 | gradient 10 from the true value |  |
@@ -603,16 +603,16 @@ table and those files disagree.
 | `cm_loggamma` | cogmod | 6 | 12 | 44.8 | 45.4 | 18.5 | 18.4 | 0.05 | 0.05 | 10 |  |
 | `cm_lognormal` | cogmod | 6 | 12 | 1.84 | 2.24 | 0.85 | 0.57 | 0.05 | 0.05 | 10 |  |
 | `cm_logstudent` | cogmod | 6 | 12 | 1.61 | 1.94 | 3.22 | 1.37 | 0.05 | 0.05 | gradient 10 from the true value |  |
-| `cm_logweibull` | cogmod | 5 | 10 | 2.20 | 1.87 | 0.81 | 0.56 | 0.05 | 0.05 | 10 |  |
+| `cm_logweibull` | cogmod | 5 | 10 | 2.20 | 1.87 | 0.81 | 0.57 | 0.05 | 0.05 | 10 |  |
 | `cm_rdm` | cogmod | 7 | 14 | 2.45 | 2.78 | 1.11 | 0.16 | 0.05 | 0.05 | gradient 10 from the true value |  |
-| `cm_weibull` | cogmod | 5 | 10 | 2.57 | 2.57 | 2.31 | 0.99 | 0.05 | 0.05 | gradient 10 from the true value |  |
+| `cm_weibull` | cogmod | 5 | 10 | 2.57 | 2.57 | 2.31 | 1.05 | 0.05 | 0.05 | gradient 10 from the true value |  |
 | `ctsem_ctsm` | ctsem | 181 | 648 | 2.79 | 0.68 | 0.02 | 0.02 | 1.09 | 1.07 | 10 |  |
 | `ctsem_ctsm_400` | ctsem | 1621 | 4968 | 6.18 | 0.69 |  |  | 0.96 | 0.96 | 10 |  |
 | `ctsem_ctsm_post4_100` | ctsem | 580 | 4929 | 3.52 | 0.52 |  |  | 2.0e304 | 2.0e304 | gradient 22, outputs 393 |  |
 | `examplemodels_arch1` | examplemodels | 3 | 3 | 0.72 | 0.72 | 0.34 | 0.34 | 0.13 | 0.13 | 10 |  |
-| `examplemodels_cjs_cov_raneff` | examplemodels | 23 | 16574 | 3.20 | 0.42 | 2.27 | 1.77 | 1.1e302 | 1.1e302 | gradient 10 from the true value |  |
-| `examplemodels_cjs_mnl_ran` | examplemodels | 21 | 0 | 0.29 | 0.94 | 0.47 | 0.24 |  |  | 10 |  |
-| `examplemodels_covid_sens_spec` | examplemodels | 23 | 41 | 1.31 | 0.64 | 0.05 | 0.06 | 0.38 | 0.23 | outputs 10 from the true value |  |
+| `examplemodels_cjs_cov_raneff` | examplemodels | 23 | 16574 | 3.20 | 0.42 | 2.27 | 1.79 | 1.1e302 | 1.1e302 | gradient 10 from the true value |  |
+| `examplemodels_cjs_mnl_ran` | examplemodels | 21 | 0 | 0.29 | 0.94 | 0.47 | 0.26 |  |  | 10 |  |
+| `examplemodels_covid_sens_spec` | examplemodels | 23 | 41 | 1.31 | 0.64 | 0.05 | 0.07 | 0.38 | 0.23 | outputs 10 from the true value |  |
 | `examplemodels_dlm_fx_equicorr` | examplemodels | 7 | 25 |  |  |  |  |  |  | outputs 26 |  |
 | `examplemodels_dlm_fx_factor` | examplemodels | 7 | 10 |  |  |  |  |  |  | 10 |  |
 | `examplemodels_dlm_nile` | examplemodels | 2 | 2 |  |  |  |  |  |  | 10 |  |
@@ -630,7 +630,7 @@ table and those files disagree.
 | `examplemodels_ssm` | examplemodels | 28 | 55 | 1.92 | 2.17 | 1.13 | 1.13 | 0.33 | 0.33 | 10 |  |
 | `examplemodels_stagnant2` | examplemodels | 5 | 5 | 0.26 | 0.93 | 0.52 | 0.36 | 46.1 | 25.5 | outputs 1,024 |  |
 | `examplemodels_stochvol_optimized` | examplemodels | 503 | 1003 | 1.05 | 0.71 |  |  | 9.3e302 | 6.0e268 | outputs 44, outputs 10 from the true value |  |
-| `examplemodels_sum_to_zero_binomial` | examplemodels | 19 | 833 | 1.35 | 0.34 | 0.53 | 0.14 | 0.33 | 0.33 | 10 |  |
+| `examplemodels_sum_to_zero_binomial` | examplemodels | 19 | 833 | 1.35 | 0.34 | 0.53 | 0.16 | 0.33 | 0.33 | 10 |  |
 | `examplemodels_sur` | examplemodels | 27 | 33 | 0.29 | 0.29 | 0.22 | 0.22 | 0.05 | 0.04 | 10 |  |
 | `stanguide_changepoint` | stanguide | 2 | 114 | 3.37 | 3.37 | 138 | 138 | 3.15 | 3.15 | 10 |  |
 | `stanguide_cjs_history` | stanguide | 5 | 8 | 0.57 | 0.90 | 1.02 | 1.07 | 0.22 | 0.23 | 10 |  |
@@ -657,9 +657,9 @@ table and those files disagree.
 | `hdbayes_pwe_npp` | hdbayes | 8 | 64 |  |  |  |  |  |  | 10 |  |
 | `ecoensemble_hierarchical_withdrivers` | ecoensemble | 63 | 612 |  |  |  |  |  |  | outputs 64 |  |
 | `ecoensemble_hierarchical_withdrivers_conj` | ecoensemble | 63 | 612 |  |  |  |  |  |  | outputs 64 |  |
-| `hbayesdm_dd_hyperbolic` | hbayesdm | 44 | 2266 | 42,015 | 0.37 | 39,048 | 0.03 | 8,537 | 0.42 | lp 10 from the true value, gradient 10 from the true value, outputs 154,970 |  |
+| `hbayesdm_dd_hyperbolic` | hbayesdm | 44 | 2266 | 42,015 | 0.37 | 39,048 | 0.03 | 8,537 | 0.42 | lp 10 from the true value, gradient 10 from the true value, outputs 141,628, outputs 10 from the true value |  |
 | `hbayesdm_gng_m4` | hbayesdm | 72 | 14548 | 9.66 | 9.66 | 0.18 | 0.16 | 1.32 | 2.55 | outputs 45,056 |  |
-| `hbayesdm_igt_pvl_delta` | hbayesdm | 24 | 448 | 1.81 | 1.81 | 0.32 | 0.31 | 0.27 | 0.29 | 10 |  |
+| `hbayesdm_igt_pvl_delta` | hbayesdm | 24 | 448 | 1.81 | 1.81 | 0.32 | 0.28 | 0.27 | 0.29 | 10 |  |
 | `hbayesdm_prl_rp` | hbayesdm | 66 | 8149 | 3.02 | 3.02 | 0.06 | 0.06 | 2.26 | 2.26 | 10 |  |
 | `bmgarch_bekk_arma` | bmgarch | 27 | 0 |  |  |  |  |  |  | 10 |  |
 | `bmgarch_ccc` | bmgarch | 22 | 0 |  |  |  |  |  |  | 10 |  |

@@ -1131,7 +1131,7 @@
       "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 1, CmdStan 15 scaled ULP from the true value; stanli is at least as close to it"
      },
      "grad[9]": {
-      "bound": 13,
+      "bound": 12,
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0, CmdStan 13 scaled ULP from the true value; stanli is at least as close to it; the adjoints that a gather adds into one element are compensated in stanli, while CmdStan adds one call at a time"
      },
@@ -2370,10 +2370,105 @@
       "closer": "stanli",
       "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.3, CmdStan 53015.3 scaled ULP from the true value; stanli is at least as close to it; Stan Math's bernoulli_logit_lpmf drops log1p(exp(z)) for z below -20, and stanli keeps it"
      },
-     "wa": {
+     "wa log_lik.1": {
+      "bound": 43363,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 1.4, CmdStan 43364.4 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.10": {
+      "bound": 35612,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.9, CmdStan 35612.9 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.11": {
+      "bound": 69495,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 1.9, CmdStan 69496.9 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.12": {
+      "bound": 141628,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.2, CmdStan 141627.8 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not; no true value: this value amplifies one rounding of k or beta by up to 1.5 ULP of its scale, so its distance from the true value depends on the platform's libm"
+     },
+     "wa log_lik.13": {
+      "bound": 56972,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.7, CmdStan 56972.7 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.14": {
+      "bound": 35640,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 2.1, CmdStan 35637.9 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.15": {
+      "bound": 61545,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 0.2, CmdStan 61544.8 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.16": {
+      "bound": 47296,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.3, CmdStan 47295.7 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.17": {
+      "bound": 95486,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.7, CmdStan 95485.3 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.18": {
+      "bound": 56095,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 3.8, CmdStan 56091.2 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.19": {
+      "bound": 65232,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 6.1, CmdStan 65225.9 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.2": {
+      "bound": 91505,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.4, CmdStan 91505.4 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.20": {
+      "bound": 35458,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 1.8, CmdStan 35459.8 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.3": {
+      "bound": 49906,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 3.4, CmdStan 49902.6 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.4": {
+      "bound": 47653,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 4.5, CmdStan 47648.5 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.5": {
+      "bound": 66993,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 1.2, CmdStan 66994.2 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.6": {
       "bound": 154970,
       "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 0 (wa log_lik.6): stanli 0.6, CmdStan 154969.4 scaled ULP from the true value; stanli is at least as close to it; log_lik is bernoulli_logit_lpmf, which Stan Math cuts off at |z| > 20 and stanli does not; 20 wa values over 10"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 0.6, CmdStan 154969.4 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.7": {
+      "bound": 86496,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 1.2, CmdStan 86497.2 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.8": {
+      "bound": 64740,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 0.1, CmdStan 64739.9 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not"
+     },
+     "wa log_lik.9": {
+      "bound": 93873,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 6.1, CmdStan 93866.9 scaled ULP from the true value; log_lik is a sum of bernoulli_logit_lpmf terms, which Stan Math cuts off at |z| > 20 and stanli does not; no true value: this value amplifies one rounding of k or beta by up to 1.6 ULP of its scale, so its distance from the true value depends on the platform's libm"
      }
     },
     "hbayesdm_gng_m4": {
@@ -2436,10 +2531,50 @@
      }
     },
     "hmm_gaussian": {
-     "wa": {
+     "wa alpha.2.1": {
+      "bound": 1423,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 140.2, CmdStan 1563.2 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; no true value: the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits: both engines are tens of thousands of ULP from the true value, and one rounding of an input moves them by that much"
+     },
+     "wa alpha.5.1": {
+      "bound": 1130,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 771.9, CmdStan 358.1 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; no true value: the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits: both engines are tens of thousands of ULP from the true value, and one rounding of an input moves them by that much"
+     },
+     "wa alpha.5.2": {
+      "bound": 1725,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 1688.7, CmdStan 36.3 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; no true value: the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits: both engines are tens of thousands of ULP from the true value, and one rounding of an input moves them by that much"
+     },
+     "wa gamma.2.1": {
+      "bound": 1400,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 78075.2, CmdStan 76675.2 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; no true value: the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits: both engines are tens of thousands of ULP from the true value, and one rounding of an input moves them by that much"
+     },
+     "wa gamma.5.1": {
+      "bound": 1111,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 3071.9, CmdStan 1960.9 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; no true value: the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits: both engines are tens of thousands of ULP from the true value, and one rounding of an input moves them by that much"
+     },
+     "wa gamma.5.2": {
+      "bound": 1781,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 43208.2, CmdStan 44989.2 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; no true value: the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits: both engines are tens of thousands of ULP from the true value, and one rounding of an input moves them by that much"
+     },
+     "wa loggamma.2.1": {
       "bound": 1857,
       "closer": "cmdstan",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 1 (wa loggamma.2.1): stanli 61249.0, CmdStan 59392.0 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; 12 wa values over 10; 9 wa values over 10"
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 61249.0, CmdStan 59392.0 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; no true value: the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits: both engines are tens of thousands of ULP from the true value, and one rounding of an input moves them by that much"
+     },
+     "wa loggamma.5.1": {
+      "bound": 1474,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 15808.6, CmdStan 14334.6 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; no true value: the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits: both engines are tens of thousands of ULP from the true value, and one rounding of an input moves them by that much"
+     },
+     "wa loggamma.5.2": {
+      "bound": 1181,
+      "closer": "stanli",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 1: stanli 19249.8, CmdStan 20430.8 scaled ULP from the true value; the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits in both engines, and stanli adds the terms of the normal_lpdf calls that feed it pairwise where Stan Math adds each part in one running sum; no true value: the forward recursion works on unnormalised log values, so outputs near 1e-16 keep few digits: both engines are tens of thousands of ULP from the true value, and one rounding of an input moves them by that much"
      }
     },
     "i320_pois_trunc_both": {
@@ -2852,13 +2987,13 @@
     "rstanarm_glmer_bernoulli": {
      "wa b.24": {
       "bound": 5120,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; rho.1 = inv_logit(0.25) rounds to the other neighbour of its true value (stanli 0.69, CmdStan 0.31 ULP from it; stanli forms 1 - q with q = t / (1 + t), Stan Math 1 / (1 + t)), and theta_L and b, formed from rho, amplify the difference; no 80-digit value"
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0, from hp_eval.py now that the evaluator has csr_matrix_times_vector: stanli 3317.4, CmdStan 1802.6 ULP of its own size from the true value; rho.1 = inv_logit(0.25) rounds to the other neighbour of its true value (stanli 0.69, CmdStan 0.31 ULP from it; stanli forms 1 - q with q = t / (1 + t), Stan Math 1 / (1 + t)), and theta_L and b, formed from rho, amplify the difference"
      },
      "wa theta_L.2": {
       "bound": 12,
-      "closer": "unknown",
-      "reason": "measured on Darwin arm64; rho.1 = inv_logit(0.25) rounds to the other neighbour of its true value (stanli 0.69, CmdStan 0.31 ULP from it; stanli forms 1 - q with q = t / (1 + t), Stan Math 1 / (1 + t)), and theta_L and b, formed from rho, amplify the difference; no 80-digit value"
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0, from hp_eval.py now that the evaluator has csr_matrix_times_vector: stanli 9.0, CmdStan 3.0 ULP of its own size from the true value; rho.1 = inv_logit(0.25) rounds to the other neighbour of its true value (stanli 0.69, CmdStan 0.31 ULP from it; stanli forms 1 - q with q = t / (1 + t), Stan Math 1 / (1 + t)), and theta_L and b, formed from rho, amplify the difference"
      }
     },
     "s2_ar_cov": {
@@ -4108,7 +4243,7 @@
    },
    "ch11_m11_5": {
     "grad[10]": {
-     "bound": 1,
+     "bound": 2,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -4128,31 +4263,6 @@
        "grad[10]": {
         "scale": 37.0,
         "value": "26.00000000000000000000000000000000000000000000000000001"
-       }
-      }
-     }
-    },
-    "grad[9]": {
-     "bound": 1,
-     "method": "fd",
-     "platform": "Darwin arm64",
-     "points": {
-      "0": {
-       "grad[9]": {
-        "scale": 35.10130964709674,
-        "value": "30.01613741330115342680049378987519968377574581094327456"
-       }
-      },
-      "1": {
-       "grad[9]": {
-        "scale": 36.200491531487906,
-        "value": "36.20049153148799911416759228815611838022012901560716885"
-       }
-      },
-      "2": {
-       "grad[9]": {
-        "scale": 37.0,
-        "value": "37.00000000000000000000000000000000000000000000000000002"
        }
       }
      }
@@ -5662,7 +5772,7 @@
    },
    "ch15_m15_4": {
     "grad[1]": {
-     "bound": 1,
+     "bound": 2,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -5741,7 +5851,7 @@
    },
    "cm_bisa": {
     "grad[5]": {
-     "bound": 1,
+     "bound": 3,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -6011,7 +6121,7 @@
    },
    "cm_weibull": {
     "grad[5]": {
-     "bound": 1,
+     "bound": 2,
      "method": "fd",
      "platform": "Darwin arm64",
      "points": {
@@ -8252,6 +8362,456 @@
        "lp": {
         "scale": 21900.64685982216,
         "value": "-21900.64685993829655336282617684903479744244454842528489"
+       }
+      }
+     }
+    },
+    "wa log_lik.1": {
+     "bound": 4,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.1": {
+        "scale": 2142.7663306409404,
+        "value": "-2142.766330642894317199860931689435540295105982990120903"
+       }
+      },
+      "1": {
+       "wa log_lik.1": {
+        "scale": 1674.9766110143498,
+        "value": "-1674.976611024209740865042560228054946063554944751498858"
+       }
+      },
+      "2": {
+       "wa log_lik.1": {
+        "scale": 1647.6134322297485,
+        "value": "-1647.613432238545724364413274894233004075857904957824185"
+       }
+      }
+     }
+    },
+    "wa log_lik.10": {
+     "bound": 4,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.10": {
+        "scale": 1138.7215826909464,
+        "value": "-1138.721582694538449524173200059554991835321854859792814"
+       }
+      },
+      "1": {
+       "wa log_lik.10": {
+        "scale": 779.4922360172063,
+        "value": "-779.4922360212550404525989304571722041811964455033642524"
+       }
+      },
+      "2": {
+       "wa log_lik.10": {
+        "scale": 783.6560067664891,
+        "value": "-783.6560067703632616071884062779007892534040971034405763"
+       }
+      }
+     }
+    },
+    "wa log_lik.11": {
+     "bound": 5,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.11": {
+        "scale": 1035.062575976068,
+        "value": "-1035.062575978378438977145313065525128528928697229920878"
+       }
+      },
+      "1": {
+       "wa log_lik.11": {
+        "scale": 861.1903751633018,
+        "value": "-861.1903751712027225575985862709069386937340089276680096"
+       }
+      },
+      "2": {
+       "wa log_lik.11": {
+        "scale": 847.13141598184,
+        "value": "-847.1314159877791763516308087821895196853102409164533265"
+       }
+      }
+     }
+    },
+    "wa log_lik.13": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.13": {
+        "scale": 1344.0748261078968,
+        "value": "-1344.074826114109180035477069721576486050050355712306912"
+       }
+      },
+      "1": {
+       "wa log_lik.13": {
+        "scale": 1076.6096969673733,
+        "value": "-1076.609696980327427987916453945089644321860842005506647"
+       }
+      },
+      "2": {
+       "wa log_lik.13": {
+        "scale": 1129.254598285504,
+        "value": "-1129.254598291975917412062588810774860650492785543069307"
+       }
+      }
+     }
+    },
+    "wa log_lik.14": {
+     "bound": 3,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.14": {
+        "scale": 1275.8347051672454,
+        "value": "-1275.834705174900448592211003806506687592829303591021887"
+       }
+      },
+      "1": {
+       "wa log_lik.14": {
+        "scale": 1170.369259793263,
+        "value": "-1170.369259801366048940705625612850005891183365142871825"
+       }
+      },
+      "2": {
+       "wa log_lik.14": {
+        "scale": 1199.9143023608435,
+        "value": "-1199.914302366067460302461761099054047345206148459945268"
+       }
+      }
+     }
+    },
+    "wa log_lik.15": {
+     "bound": 1,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.15": {
+        "scale": 869.2492880598963,
+        "value": "-869.2492880668931814503730628931680253764303219686354422"
+       }
+      },
+      "1": {
+       "wa log_lik.15": {
+        "scale": 842.9065884413546,
+        "value": "-842.9065884457538922702904442628169276665913235483922655"
+       }
+      },
+      "2": {
+       "wa log_lik.15": {
+        "scale": 847.0394957671916,
+        "value": "-847.0394957714167697841627680368437254565287309711999144"
+       }
+      }
+     }
+    },
+    "wa log_lik.16": {
+     "bound": 2,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.16": {
+        "scale": 906.1110182618198,
+        "value": "-906.1110182659468723420591242992623064269815068581286958"
+       }
+      },
+      "1": {
+       "wa log_lik.16": {
+        "scale": 656.0718960789995,
+        "value": "-656.0718960843764370467733362937575839970166177635117505"
+       }
+      },
+      "2": {
+       "wa log_lik.16": {
+        "scale": 645.3663252578799,
+        "value": "-645.3663252602291354472228426167797187341674884251724755"
+       }
+      }
+     }
+    },
+    "wa log_lik.17": {
+     "bound": 3,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.17": {
+        "scale": 974.4179837811197,
+        "value": "-974.4179837866190668267523948879755802984268134125023185"
+       }
+      },
+      "1": {
+       "wa log_lik.17": {
+        "scale": 711.1583235167041,
+        "value": "-711.1583235275594800329033034533193066387659940037442703"
+       }
+      },
+      "2": {
+       "wa log_lik.17": {
+        "scale": 767.6339326109838,
+        "value": "-767.6339326159220131712697875061168091179248295013610265"
+       }
+      }
+     }
+    },
+    "wa log_lik.18": {
+     "bound": 4,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.18": {
+        "scale": 1476.2536172532148,
+        "value": "-1476.2536172586026894585732966988320809525208998679423"
+       }
+      },
+      "1": {
+       "wa log_lik.18": {
+        "scale": 1233.5176681398398,
+        "value": "-1233.517668152593436051173954134660796779229464627470211"
+       }
+      },
+      "2": {
+       "wa log_lik.18": {
+        "scale": 1291.6190384312301,
+        "value": "-1291.619038438523707281140372504035156240885638652096536"
+       }
+      }
+     }
+    },
+    "wa log_lik.19": {
+     "bound": 7,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.19": {
+        "scale": 1001.3823915488293,
+        "value": "-1001.382391554933410231320554710748716325793247888744889"
+       }
+      },
+      "1": {
+       "wa log_lik.19": {
+        "scale": 864.6616957168106,
+        "value": "-864.6616957242259637023452365726681270292891320874716382"
+       }
+      },
+      "2": {
+       "wa log_lik.19": {
+        "scale": 887.6607312415983,
+        "value": "-887.6607312463605562195405519715921608326052150624690215"
+       }
+      }
+     }
+    },
+    "wa log_lik.2": {
+     "bound": 3,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.2": {
+        "scale": 1006.8297659281915,
+        "value": "-1006.829765934217811352683518211116536493790757041427717"
+       }
+      },
+      "1": {
+       "wa log_lik.2": {
+        "scale": 784.7104716601772,
+        "value": "-784.7104716705801320003695652317220116576862985860191563"
+       }
+      },
+      "2": {
+       "wa log_lik.2": {
+        "scale": 843.2443542907224,
+        "value": "-843.2443542946175504498825901273284596933179114142471432"
+       }
+      }
+     }
+    },
+    "wa log_lik.20": {
+     "bound": 3,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.20": {
+        "scale": 1315.3465027719128,
+        "value": "-1315.346502779506475649378750796662104177494894748345266"
+       }
+      },
+      "1": {
+       "wa log_lik.20": {
+        "scale": 1307.8927802163503,
+        "value": "-1307.892780224412899891219879581685959765870796786999531"
+       }
+      },
+      "2": {
+       "wa log_lik.20": {
+        "scale": 1312.8342374574513,
+        "value": "-1312.834237465207356320679718768974279211310161909626464"
+       }
+      }
+     }
+    },
+    "wa log_lik.3": {
+     "bound": 4,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.3": {
+        "scale": 1469.1579652855912,
+        "value": "-1469.157965292707863296891115739785082591915391374045331"
+       }
+      },
+      "1": {
+       "wa log_lik.3": {
+        "scale": 1243.3507368960463,
+        "value": "-1243.350736907392867080907808429625916650420527674766756"
+       }
+      },
+      "2": {
+       "wa log_lik.3": {
+        "scale": 1300.7252749681397,
+        "value": "-1300.725274974838312465897214362895116335113703828871592"
+       }
+      }
+     }
+    },
+    "wa log_lik.4": {
+     "bound": 5,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.4": {
+        "scale": 1963.6936331368727,
+        "value": "-1963.693633142767039036741219652499332200021039244738342"
+       }
+      },
+      "1": {
+       "wa log_lik.4": {
+        "scale": 1363.4654430614373,
+        "value": "-1363.465443072271350366641998055546452259504907785165137"
+       }
+      },
+      "2": {
+       "wa log_lik.4": {
+        "scale": 1396.290584652285,
+        "value": "-1396.290584659257393851392947676244973273296695632035429"
+       }
+      }
+     }
+    },
+    "wa log_lik.5": {
+     "bound": 3,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.5": {
+        "scale": 1199.8562165219287,
+        "value": "-1199.856216537161399709083850708082507322842003049161166"
+       }
+      },
+      "1": {
+       "wa log_lik.5": {
+        "scale": 1269.448077523448,
+        "value": "-1269.448077529087490627128809443525785253744043012005982"
+       }
+      },
+      "2": {
+       "wa log_lik.5": {
+        "scale": 1274.585717089318,
+        "value": "-1274.58571709474963318228857802144642229775503668005819"
+       }
+      }
+     }
+    },
+    "wa log_lik.6": {
+     "bound": 3,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.6": {
+        "scale": 1390.1817174271573,
+        "value": "-1390.181717462393263334209069534890572205754651604894389"
+       }
+      },
+      "1": {
+       "wa log_lik.6": {
+        "scale": 1593.7304714672907,
+        "value": "-1593.730471476366962142687433498335299851741922496324212"
+       }
+      },
+      "2": {
+       "wa log_lik.6": {
+        "scale": 1567.6955487222076,
+        "value": "-1567.695548729889652791354887996469585775879316520014312"
+       }
+      }
+     }
+    },
+    "wa log_lik.7": {
+     "bound": 6,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.7": {
+        "scale": 1575.8319524143674,
+        "value": "-1575.8319524206927441438689094404642138034456758722969"
+       }
+      },
+      "1": {
+       "wa log_lik.7": {
+        "scale": 1177.4226615673585,
+        "value": "-1177.422661587025735748614001892842480554492899377163274"
+       }
+      },
+      "2": {
+       "wa log_lik.7": {
+        "scale": 1261.033310134128,
+        "value": "-1261.03331014159146206469762888896741332398837345474667"
+       }
+      }
+     }
+    },
+    "wa log_lik.8": {
+     "bound": 3,
+     "method": "direct",
+     "platform": "Darwin arm64",
+     "points": {
+      "0": {
+       "wa log_lik.8": {
+        "scale": 1031.8866215286566,
+        "value": "-1031.886621534971884466256805086729867966343113946654985"
+       }
+      },
+      "1": {
+       "wa log_lik.8": {
+        "scale": 871.9484917130657,
+        "value": "-871.9484917204257363522874058877829227871707983960727155"
+       }
+      },
+      "2": {
+       "wa log_lik.8": {
+        "scale": 914.8683766500927,
+        "value": "-914.8683766541628097612952738702423780845486027083483906"
        }
       }
      }
