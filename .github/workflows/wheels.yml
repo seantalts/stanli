@@ -2150,6 +2150,10 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-wasm -j4
           ccache -s
+      # stanli's own exp and log as the browser build compiles them. Their
+      # known-answer hash fails if the compiler fuses a multiply into an add.
+      - name: Test exp and log under WebAssembly
+        run: node build-wasm/test_vmath.js
       - uses: actions/upload-artifact@v4
         with:
           name: wasm

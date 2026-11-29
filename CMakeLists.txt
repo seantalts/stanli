@@ -418,6 +418,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/higher_order_eval.cpp
   runtime/src/program.cpp
   runtime/src/program_transform.cpp
+  runtime/src/vmath.cpp
   runtime/kernels/constrain.cpp
   runtime/kernels/eltwise_expr.cpp
   runtime/kernels/mixture.cpp
@@ -483,6 +484,12 @@ set(STANLI_RUNTIME_SOURCES
 if(NOT EMSCRIPTEN)
   list(APPEND STANLI_RUNTIME_SOURCES runtime/src/bridgestan_abi.cpp)
 endif()
+
+# stanli's exp and log give the same bits at every width only if no multiply
+# is fused into an add (vmath.cpp). stanmath sets the flag too; this keeps it
+# on the file whatever links it.
+set_source_files_properties(runtime/src/vmath.cpp PROPERTIES
+  COMPILE_OPTIONS -ffp-contract=off)
 
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include)
@@ -800,6 +807,13 @@ if(EMSCRIPTEN)
   endforeach()
   list(REMOVE_DUPLICATES _capi_names)
   list(JOIN _capi_names "," STANLI_CAPI_EXPORTS)
+  # test_vmath for the wasm job to run with node: the known-answer hash and
+  # the other checks of stanli's exp and log, compiled with the flags of the
+  # browser build. It needs nothing else from the runtime.
+  add_executable(test_vmath tests/test_vmath.cpp runtime/src/vmath.cpp)
+  target_include_directories(test_vmath PRIVATE runtime/include)
+  target_link_libraries(test_vmath PRIVATE stanmath)
+  target_link_options(test_vmath PRIVATE -fwasm-exceptions)
   add_executable(stanli_wasm runtime/src/capi.cpp
     $<TARGET_OBJECTS:stanli_tbb_stub>)
   target_link_libraries(stanli_wasm PRIVATE stanli)
@@ -1570,6 +1584,7 @@ endforeach()
 add_test(NAME test_structured_loop_forward
          COMMAND test_structured_loop --forward-without-history
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+stanli_add_test(test_vmath OPTIMIZED)
 if(STANLI_STAN_DENSITY_ORACLE)
   stanli_add_test(test_density_fused OPTIMIZED)
   # CI selects the tests of an oracle build by label (ctest -L).
