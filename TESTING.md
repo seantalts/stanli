@@ -59,14 +59,28 @@ within the entry's own bound if that is larger.**
 - The bound of a true value is the largest distance of stanli from it that we
   measured over the three points. `tools/verify_refs.py` can lower it, but
   only on the platform that measured it. A person has to raise it by hand.
+- Some values amplify one rounding of an input. On Linux, for example,
+  glibc's `tanh` is one ULP from macOS's at two parameters of
+  `GLM_Poisson_model`, and its output `log_lambda.11` sums terms near 1 to
+  0.0019, so it is 590 ULP from the true value there and 78 on macOS. Such
+  an entry stores a bound for each platform that measures more
+  (`platform_bounds`), and that platform uses it in place of the bound. We
+  have <!--gen:testing_truth_platform-->7<!--/gen--> such entries, for
+  the platforms <!--gen:testing_truth_platforms-->Linux aarch64, Linux x86_64<!--/gen-->.
+- A replay prints a `TRUTH_MEASURED` line for each entry that is farther from
+  its true value than its bound on that platform. `tools/verify_refs.py
+  --truth-bounds-from LOG ...` raises the platform bounds to what those
+  lines measured, and takes the largest over the logs, so that a Linux
+  x86-64 bound holds for the GCC and the Clang build. Nothing lowers a
+  platform bound.
 - A change that moves stanli closer to the true value can move it away from
   CmdStan. With a true value, such a change passes.
 - Only an entry whose `closer` is `stanli` can store true values. A gradient
   entry also needs a full finite-difference gradient from the 80-digit
   evaluation at every point that CmdStan accepts. The distances that the
   entry's reason gives must agree with those that the tool measures again.
-- <!--gen:testing_truth_entries-->170<!--/gen--> entries of <!--gen:testing_truth_models-->87<!--/gen--> models store true
-  values. The bounds of <!--gen:testing_truth_over-->9<!--/gen--> of them are over 10.
+- <!--gen:testing_truth_entries-->456<!--/gen--> entries of <!--gen:testing_truth_models-->89<!--/gen--> models store true
+  values. The bounds of <!--gen:testing_truth_over-->16<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` writes them
   ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)).
 
@@ -127,13 +141,14 @@ value must be below 1e-9.
 
 | limit | applies to | macOS arm64 | Linux x86-64 | other platforms |
 | --- | --- | --- | --- | --- |
-| 10 ULP or the ledger bound, from the true value | the values whose ledger entries store true values | yes | yes | yes |
+| 10 ULP or the ledger bound, from the true value | the values whose ledger entries store true values | yes | yes, or the platform's own bound | yes, or the platform's own bound |
 | 10 ULP or the ledger bound, from CmdStan | every other value | every model | brms models and the `fixtures` corpus | the `fixtures` corpus |
 | 1e-9 relative error | every value of every model | yes | yes | yes |
 | rejections and non-finite values match | every point | yes | yes | yes |
 
 The check against the true values runs on every platform, because the true
-values do not depend on the platform. The three points are the same
+values do not depend on the platform. The bounds can, through each
+platform's libm. The three points are the same
 parameter values on every platform. The replay in WebAssembly and the replay
 in fast mode do not run the checks in ULP.
 
@@ -171,7 +186,7 @@ CmdStan. The other <!--gen:testing_models_over-->114<!--/gen--> models have <!--
 ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->513<!--/gen-->
 of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->29<!--/gen-->. We
 cannot tell for the other <!--gen:testing_entries_unknown-->53<!--/gen-->. Of the entries where
-stanli is closer, <!--gen:testing_truth_entries-->170<!--/gen--> store true values, and the run
+stanli is closer, <!--gen:testing_truth_entries-->456<!--/gen--> store true values, and the run
 checks those values against the [true values](#true-values).
 
 <!--gen:testing_collections-->
@@ -287,9 +302,9 @@ table and those files disagree.
 | `election88_full` | posteriordb | 90 | 11656 | 255 | 0.82 | 1.96 | 0.04 | 0.49 | 0.49 | lp 10 from the true value, gradient 10 from the true value |  |
 | `garch11` | posteriordb | 4 | 4 | 0.45 | 0.27 | 3.02 | 3.25 | 0.15 | 0.15 | 10 |  |
 | `GLM_Binomial_model` | posteriordb | 3 | 83 | 2.52 | 0.23 | 0.46 | 0.16 | 0.29 | 0.29 | 10 |  |
-| `GLM_Poisson_model` | posteriordb | 4 | 84 | 14.5 | 0.51 | 0.51 | 0.21 | 1.1e305 | 7.2e270 | lp 10 from the true value, outputs 3,584, outputs 10 from the true value |  |
+| `GLM_Poisson_model` | posteriordb | 4 | 84 | 14.5 | 0.51 | 0.51 | 0.21 | 1.1e305 | 7.2e270 | lp 10 from the true value, outputs 78 from the true value, outputs 590 from the true value on Linux aarch64 and Linux x86_64 |  |
 | `GLMM1_model` | posteriordb | 237 | 2395 | 16.9 | 0.52 | 0.07 | 0.07 | <0.01 | <0.01 | lp 10 from the true value |  |
-| `GLMM_Poisson_model` | posteriordb | 45 | 125 | 13.2 | 10.2 | 1.03 | 0.55 | 7.5e304 | 4.8e270 | lp 19, gradient 21, outputs 424, outputs 10 from the true value |  |
+| `GLMM_Poisson_model` | posteriordb | 45 | 125 | 13.2 | 10.2 | 1.03 | 0.55 | 7.5e304 | 4.8e270 | lp 19, gradient 16 from the true value, gradient 37 from the true value on Linux aarch64 and Linux x86_64, outputs 31, outputs 19 from the true value, outputs 20 from the true value on Linux aarch64 and Linux x86_64 |  |
 | `gp_pois_regr` | posteriordb | 13 | 24 | 0.73 | 0.73 | 0.21 | 0.21 | 0.28 | 0.28 | 10 |  |
 | `gp_regr` | posteriordb | 3 | 3 | 0.80 | 0.80 | 0.69 | 0.69 | 0.17 | 0.17 | 10 |  |
 | `gpcm_latent_reg_irt` | posteriordb | 530 | 550 | 56.2 | 0.94 |  |  | 0.03 | 0.04 | lp 10 from the true value, gradient 55 |  |
@@ -411,7 +426,7 @@ table and those files disagree.
 | `i320_pois_trunc_ub` | brms | 4 | 6 | 4.94 | 4.94 | 2.61 | 0.63 | 0.09 | 0.09 | gradient 10 from the true value |  |
 | `i320_sratio_cs` | brms | 8 | 13 | 8.10 | 8.10 | 3.32 | 3.32 | 0.07 | 0.06 | 10 |  |
 | `i320_sratio_plain` | brms | 6 | 11 | 4.73 | 4.73 | 2.43 | 2.43 | 0.06 | 0.08 | 10 |  |
-| `s2_ar_cov` | brms | 4 | 70 | 0.61 | 0.61 | 0.76 | 0.57 | 3.06 | 0.10 | outputs 65 |  |
+| `s2_ar_cov` | brms | 4 | 70 | 0.61 | 0.61 | 0.76 | 0.57 | 3.06 | 0.10 | outputs 10 from the true value |  |
 | `s2_beta_binomial` | brms | 3 | 5 | 4.19 | 4.19 | 1.19 | 0.83 | 0.31 | 0.24 | 10 |  |
 | `s2_car` | brms | 10 | 12 | 0.66 | 0.52 | 0.35 | 0.29 | 0.07 | 0.05 | 10 |  |
 | `s2_car_esicar` | brms | 8 | 15 | 0.71 | 0.05 | 0.31 | 0.33 | 0.05 | 0.03 | 10 |  |
@@ -628,8 +643,8 @@ table and those files disagree.
 | `examplemodels_radon_group` | examplemodels | 92 | 92 | 4.99 | 4.33 | 0.09 | 0.07 | 0.92 | 0.97 | 10 |  |
 | `examplemodels_roaches_overdispersion` | examplemodels | 267 | 267 | 3.05 | 3.05 | 0.01 | 0.01 | 0.41 | 0.41 | 10 |  |
 | `examplemodels_ssm` | examplemodels | 28 | 55 | 1.92 | 2.17 | 1.13 | 1.13 | 0.33 | 0.33 | 10 |  |
-| `examplemodels_stagnant2` | examplemodels | 5 | 5 | 0.26 | 0.93 | 0.52 | 0.36 | 46.1 | 25.5 | outputs 1,024 |  |
-| `examplemodels_stochvol_optimized` | examplemodels | 503 | 1003 | 1.05 | 0.71 |  |  | 9.3e302 | 6.0e268 | outputs 44, outputs 10 from the true value |  |
+| `examplemodels_stagnant2` | examplemodels | 5 | 5 | 0.26 | 0.93 | 0.52 | 0.36 | 46.1 | 25.5 | outputs 356 from the true value |  |
+| `examplemodels_stochvol_optimized` | examplemodels | 503 | 1003 | 1.05 | 0.71 |  |  | 9.3e302 | 6.0e268 | outputs 10 from the true value |  |
 | `examplemodels_sum_to_zero_binomial` | examplemodels | 19 | 833 | 1.35 | 0.34 | 0.53 | 0.16 | 0.33 | 0.33 | 10 |  |
 | `examplemodels_sur` | examplemodels | 27 | 33 | 0.29 | 0.29 | 0.22 | 0.22 | 0.05 | 0.04 | 10 |  |
 | `stanguide_changepoint` | stanguide | 2 | 114 | 3.37 | 3.37 | 138 | 138 | 3.15 | 3.15 | 10 |  |
@@ -657,7 +672,7 @@ table and those files disagree.
 | `hdbayes_pwe_npp` | hdbayes | 8 | 64 |  |  |  |  |  |  | 10 |  |
 | `ecoensemble_hierarchical_withdrivers` | ecoensemble | 63 | 612 |  |  |  |  |  |  | outputs 64 |  |
 | `ecoensemble_hierarchical_withdrivers_conj` | ecoensemble | 63 | 612 |  |  |  |  |  |  | outputs 64 |  |
-| `hbayesdm_dd_hyperbolic` | hbayesdm | 44 | 2266 | 42,015 | 0.37 | 39,048 | 0.03 | 8,537 | 0.42 | lp 10 from the true value, gradient 10 from the true value, outputs 141,628, outputs 10 from the true value |  |
+| `hbayesdm_dd_hyperbolic` | hbayesdm | 44 | 2266 | 42,015 | 0.37 | 39,048 | 0.03 | 8,537 | 0.42 | lp 10 from the true value, gradient 10 from the true value, outputs 10 from the true value |  |
 | `hbayesdm_gng_m4` | hbayesdm | 72 | 14548 | 9.66 | 9.66 | 0.18 | 0.16 | 1.32 | 2.55 | outputs 45,056 |  |
 | `hbayesdm_igt_pvl_delta` | hbayesdm | 24 | 448 | 1.81 | 1.81 | 0.32 | 0.28 | 0.27 | 0.29 | 10 |  |
 | `hbayesdm_prl_rp` | hbayesdm | 66 | 8149 | 3.02 | 3.02 | 0.06 | 0.06 | 2.26 | 2.26 | 10 |  |
@@ -665,7 +680,7 @@ table and those files disagree.
 | `bmgarch_ccc` | bmgarch | 22 | 0 |  |  |  |  |  |  | 10 |  |
 | `walker_rw1_model` | walker | 4 | 410 |  |  |  |  |  |  | 10 |  |
 | `walker_rw1_model_naive` | walker | 304 | 607 |  |  |  |  |  |  | 10 |  |
-| `bayesdfa_dfa` | bayesdfa | 25 | 416 | 1.04 | 1.04 | 0.40 | 0.32 | 3.30 | 0.25 | outputs 60, outputs 10 from the true value |  |
+| `bayesdfa_dfa` | bayesdfa | 25 | 416 | 1.04 | 1.04 | 0.40 | 0.32 | 3.30 | 0.25 | outputs 10 from the true value |  |
 | `bayesdfa_dfa_gp` | bayesdfa | 13 | 0 | 0.57 | 0.91 | 0.71 | 0.55 |  |  | 10 |  |
 | `empty_return_shape` | regressions | 3 | 4 |  |  |  |  |  |  | 10 |  |
 | `partition_shared_store` | regressions | 2 | 18 |  |  |  |  |  |  | 10 |  |
