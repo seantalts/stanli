@@ -622,18 +622,24 @@ inline void div_partials(double u, double b, double out, double* da,
   *db = -out * ret;
 }
 
-// The derivative inv_logit(u) * (1 - inv_logit(u)) of the logistic function.
-// Formed as y * (1 - y) from a rounded y, it keeps none of its digits once y
-// is near 1 (at u = 20 it is 2e-9 with an error of 1e-16). Here both factors
-// come from q = t / (1 + t), t = exp(-|u|), the smaller of the two, as in the
-// lower-upper bound transform (bound_transform.hpp): at most 2.3 ULP of the
-// slope over |u| <= 750, measured against 80 digits. It reads u only, so
-// every route can form it, including those that keep the input and not the
-// output.
-inline double logistic_slope(double u) {
-  const double t = std::exp(-std::abs(u));
+// The derivative y * (1 - y) of the logistic function y = inv_logit(u), with
+// y as the caller rounded it. Once y is near 1, 1 - y keeps none of y's
+// digits (at u = 20 the slope is 2e-9 with an error of 1e-16), so from
+// kLogisticSlopeFromTail on both factors come from q = t / (1 + t),
+// t = exp(-u), the smaller of the two, as in the lower-upper bound transform
+// (bound_transform.hpp). Measured against 80 digits, y * (1 - y) is within
+// 2 ULP of the slope for u < 0.75 (2.5 ULP below 1), and the form from q
+// within 3 ULP over |u| <= 750. For u < 0, y is the smaller factor itself.
+// Only u >= 0.75 pays for the exp.
+inline constexpr double kLogisticSlopeFromTail = 0.75;
+inline double logistic_slope_from_tail(double u) {
+  const double t = std::exp(-u);
   const double q = t / (1.0 + t);
   return q * (1.0 - q);
+}
+inline double logistic_slope(double u, double y) {
+  return u < kLogisticSlopeFromTail ? y * (1.0 - y)
+                                    : logistic_slope_from_tail(u);
 }
 
 // Scalar unary math, one line each: opcode, kernel, registration, lowering
@@ -717,7 +723,7 @@ inline double logistic_slope(double u) {
   /* agree with, so it is the one spelled.                                */   \
   X(OP_PHI_APPROX, Phi_approx,                                                 \
     stan::math::inv_logit(0.07056 * x * (x * x) + 1.5976 * x),                 \
-    seed*(logistic_slope(0.07056 * x * (x * x) + 1.5976 * x) *                 \
+    seed*(logistic_slope(0.07056 * x * (x * x) + 1.5976 * x, y) *              \
           (3.0 * 0.07056 * (x * x) + 1.5976)),                                 \
     UnaryTopology::Chained)                                                    \
   X(OP_INV_ERFC, inv_erfc, stan::math::inv_erfc(x),                            \

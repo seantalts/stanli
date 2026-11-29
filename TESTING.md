@@ -65,7 +65,7 @@ within the entry's own bound if that is larger.**
   entry also needs a full finite-difference gradient from the 80-digit
   evaluation at every point that CmdStan accepts. The distances that the
   entry's reason gives must agree with those that the tool measures again.
-- <!--gen:testing_truth_entries-->168<!--/gen--> entries of <!--gen:testing_truth_models-->87<!--/gen--> models store true
+- <!--gen:testing_truth_entries-->169<!--/gen--> entries of <!--gen:testing_truth_models-->87<!--/gen--> models store true
   values. The bounds of <!--gen:testing_truth_over-->9<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` writes them
   ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)).
@@ -171,7 +171,7 @@ CmdStan. The other <!--gen:testing_models_over-->114<!--/gen--> models have <!--
 ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->512<!--/gen-->
 of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->29<!--/gen-->. We
 cannot tell for the other <!--gen:testing_entries_unknown-->53<!--/gen-->. Of the entries where
-stanli is closer, <!--gen:testing_truth_entries-->168<!--/gen--> store true values, and the run
+stanli is closer, <!--gen:testing_truth_entries-->169<!--/gen--> store true values, and the run
 checks those values against the [true values](#true-values).
 
 <!--gen:testing_collections-->
@@ -534,7 +534,7 @@ table and those files disagree.
 | `ch11_m11_10` | rethinking | 4 | 24 | 0.94 | 0.61 | 0.33 | 0.25 | 0.34 | 0.34 | 10 |  |
 | `ch11_m11_11` | rethinking | 5 | 25 | 1.86 | 1.69 | 0.79 | 0.60 | 1.48 | 1.48 | 10 |  |
 | `ch11_m11_4` | rethinking | 11 | 1019 | 12.9 | 0.54 | 0.77 | 0.20 | 0.34 | 0.31 | lp 10 from the true value |  |
-| `ch11_m11_5` | rethinking | 11 | 1019 | 15.1 | 0.31 | 1.73 | 0.23 | 0.34 | 0.32 | lp 10 from the true value, gradient 12, gradient 10 from the true value |  |
+| `ch11_m11_5` | rethinking | 11 | 1019 | 15.1 | 0.31 | 1.73 | 0.23 | 0.34 | 0.32 | lp 10 from the true value, gradient 10 from the true value |  |
 | `ch11_m11_6` | rethinking | 11 | 67 | 0.91 | 0.26 | 0.21 | 0.25 | 2.18 | 2.14 | 10 |  |
 | `ch11_m11_7` | rethinking | 2 | 2 | 0.70 | 0.26 | 0.35 | 0.41 | <0.01 | <0.01 | 10 |  |
 | `ch11_m11_8` | rethinking | 8 | 8 | 0.68 | 0.32 | 0.21 | 0.33 | <0.01 | <0.01 | 10 |  |

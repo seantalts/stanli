@@ -64,7 +64,7 @@ bool exact_ode_adjoint_opcode(Program::Code code) {
     case Program::DIV:
     case Program::POW:
     case Program::NEG:
-#define STANLI_ODE_UNARY(code, fn, from_out, pullback) case Program::code:
+#define STANLI_ODE_UNARY(code, fn, reads, pullback) case Program::code:
       STANLI_PROGRAM_CORE_UNARY_LIST(STANLI_ODE_UNARY)
 #undef STANLI_ODE_UNARY
     case Program::GT:

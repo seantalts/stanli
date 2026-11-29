@@ -6913,7 +6913,7 @@ int main() {
         const double w = 0.07056 * v * (v * v) + 1.5976 * v;
         return stan::math::make_callback_var(
             stan::math::inv_logit(w), [x, v, w](auto& vi) mutable {
-              x.adj() += vi.adj() * (stanli::logistic_slope(w) *
+              x.adj() += vi.adj() * (stanli::logistic_slope(w, vi.val()) *
                                      (3.0 * 0.07056 * (v * v) + 1.5976));
             });
       };

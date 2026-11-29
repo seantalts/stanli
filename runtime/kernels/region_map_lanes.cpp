@@ -29,7 +29,7 @@ namespace {
 
 // One case label per unary in STANLI_PROGRAM_UNARY_LIST, so that every
 // switch over the lane opcodes covers the same unaries as the kernels.
-#define STANLI_LANE_UNARY_CASE(code, fn, from_out, pullback) case Program::code:
+#define STANLI_LANE_UNARY_CASE(code, fn, reads, pullback) case Program::code:
 
 bool lane_opcode(Program::Code c) {
   switch (c) {
@@ -324,9 +324,10 @@ class Analysis {
         f(A.va, A.len);
         f(A.vd, 1);
         return;
-#define STANLI_LANE_UNARY_VALUE_READ(code, fn, from_out, pullback) \
-  case Program::code:                                              \
-    f((from_out) ? A.vd : A.va, 1);                                \
+#define STANLI_LANE_UNARY_VALUE_READ(code, fn, reads, pullback) \
+  case Program::code:                                           \
+    if ((reads) != kUnaryReadsY) f(A.va, 1);                    \
+    if ((reads) != kUnaryReadsX) f(A.vd, 1);                    \
     return;
         STANLI_PROGRAM_UNARY_LIST(STANLI_LANE_UNARY_VALUE_READ)
 #undef STANLI_LANE_UNARY_VALUE_READ
@@ -1688,7 +1689,7 @@ void lane_instruction(const RegionMapProg& p, const TileState& t, int pc,
     case Program::NEG:
       t.unary(o, I, m, [](double a) { return -a; });
       break;
-#define STANLI_LANE_UNARY_FORWARD(code, fn, from_out, pullback)   \
+#define STANLI_LANE_UNARY_FORWARD(code, fn, reads, pullback)      \
   case Program::code:                                             \
     t.unary(o, I, m, [](double a) { return stan::math::fn(a); }); \
     break;
@@ -2363,18 +2364,29 @@ void lane_adjoint_instruction(const RegionMapProg& p, AdjointTile& t, int pc,
       });
       return;
     }
-#define STANLI_LANE_UNARY_ADJOINT(code, fn, from_out, pullback)          \
-  case Program::code: {                                                  \
-    double* const d = cells(o.dst);                                      \
-    double* const a = t.acc(I.a, o.a);                                   \
-    t.with(from_out ? o.vd : o.va, from_out ? I.vd : I.va, [&](auto v) { \
-      t.each(m, [&](int l) {                                             \
-        const double u = d[l];                                           \
-        d[l] = 0.0;                                                      \
-        STANLI_UNARY_PULLBACK(from_out, pullback, u, v[l], v[l], a[l])   \
-      });                                                                \
-    });                                                                  \
-    return;                                                              \
+#define STANLI_LANE_UNARY_ADJOINT(code, fn, reads, pullback)               \
+  case Program::code: {                                                    \
+    double* const d = cells(o.dst);                                        \
+    double* const a = t.acc(I.a, o.a);                                     \
+    if constexpr ((reads) == kUnaryReadsXY) {                              \
+      t.with(o.va, I.va, o.vd, I.vd, [&](auto xs, auto ys) {               \
+        t.each(m, [&](int l) {                                             \
+          const double u = d[l];                                           \
+          d[l] = 0.0;                                                      \
+          STANLI_UNARY_PULLBACK(reads, pullback, u, xs[l], ys[l], a[l])    \
+        });                                                                \
+      });                                                                  \
+    } else {                                                               \
+      const bool from_out = (reads) == kUnaryReadsY;                       \
+      t.with(from_out ? o.vd : o.va, from_out ? I.vd : I.va, [&](auto v) { \
+        t.each(m, [&](int l) {                                             \
+          const double u = d[l];                                           \
+          d[l] = 0.0;                                                      \
+          STANLI_UNARY_PULLBACK(reads, pullback, u, v[l], v[l], a[l])      \
+        });                                                                \
+      });                                                                  \
+    }                                                                      \
+    return;                                                                \
   }
       STANLI_PROGRAM_UNARY_LIST(STANLI_LANE_UNARY_ADJOINT)
 #undef STANLI_LANE_UNARY_ADJOINT

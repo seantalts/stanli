@@ -2443,7 +2443,7 @@ void test_every_unary_in_lanes() {
     std::function<var(const var&)> ref;
   };
   const std::vector<Unary> unaries = {
-#define STANLI_TEST_UNARY(code, fn, from_out, pullback) \
+#define STANLI_TEST_UNARY(code, fn, reads, pullback) \
   {stanli::Program::code, #fn, [](const var& x) { return stan::math::fn(x); }},
       STANLI_PROGRAM_UNARY_LIST(STANLI_TEST_UNARY)
 #undef STANLI_TEST_UNARY

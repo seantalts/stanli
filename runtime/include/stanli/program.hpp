@@ -120,7 +120,7 @@ inline constexpr int32_t kProgramExtremaPhaseShift = 3;
   X(SQUARE, kProgramSaveA)                                                    \
   X(INV, kProgramSaveA)                                                       \
   X(FABS, kProgramSaveA)                                                      \
-  X(INV_LOGIT, kProgramSaveA)                                                 \
+  X(INV_LOGIT, kProgramSaveA | kProgramSaveOut)                               \
   X(LOG1M, kProgramSaveA)                                                     \
   X(LOG1P_EXP, kProgramSaveA)                                                 \
   X(TANH, kProgramSaveA)                                                      \
@@ -500,8 +500,6 @@ inline T program_extremum(bool maximum, uint8_t law, const T& a, const T& b) {
   }
 }
 
-// pow through the overload the exponent's static type selects, keeping the
-// value std::pow gives so the double forward and the replay stay bitwise.
 // inv_logit with the slope that every other route forms (logistic_slope in
 // optable.hpp), where stan::math::inv_logit(var) forms y * (1 - y).
 template <typename T>
@@ -510,14 +508,16 @@ inline T program_inv_logit(const T& a) {
     return stan::math::inv_logit(a);
   } else {
     const double u = a.val();
+    const double y = stan::math::inv_logit(u);
     T arg = a;
-    return stan::math::make_callback_var(
-        stan::math::inv_logit(u), [arg, u](auto& vi) mutable {
-          arg.adj() += vi.adj() * logistic_slope(u);
-        });
+    return stan::math::make_callback_var(y, [arg, u, y](auto& vi) mutable {
+      arg.adj() += vi.adj() * logistic_slope(u, y);
+    });
   }
 }
 
+// pow through the overload the exponent's static type selects, keeping the
+// value std::pow gives so the double forward and the replay stay bitwise.
 template <typename T>
 inline T program_pow(uint8_t law, const T& a, const T& b) {
   if constexpr (std::is_same_v<T, double>) {
@@ -663,12 +663,12 @@ __attribute__((aligned(64))) void run_program_impl(const Program& p, T* reg,
       case Program::NEG:
         d() = -ra();
         break;
-#define STANLI_PROGRAM_UNARY_FORWARD(code, fn, from_out, pullback) \
-  case Program::code:                                              \
-    if constexpr (Program::code == Program::INV_LOGIT)             \
-      d() = program_inv_logit(ra());                               \
-    else                                                           \
-      d() = stan::math::fn(ra());                                  \
+#define STANLI_PROGRAM_UNARY_FORWARD(code, fn, reads, pullback) \
+  case Program::code:                                           \
+    if constexpr (Program::code == Program::INV_LOGIT)          \
+      d() = program_inv_logit(ra());                            \
+    else                                                        \
+      d() = stan::math::fn(ra());                               \
     break;
         STANLI_PROGRAM_UNARY_LIST(STANLI_PROGRAM_UNARY_FORWARD)
 #undef STANLI_PROGRAM_UNARY_FORWARD
