@@ -561,10 +561,9 @@ typename O::P log_packet(typename O::P x) {
   return y;
 }
 
-// ---- spans
-// ------------------------------------------------------------------- The tail,
-// when n is not a multiple of the width, uses the 1-lane form, which gives the
-// same bits.
+// ---- spans -----------------------------------------------------------------
+// The tail, when n is not a multiple of the width, uses the 1-lane form, which
+// gives the same bits.
 template <class O, class F, class F1>
 void span(const double* x, double* y, std::size_t n, F packet, F1 one) {
   std::size_t i = 0;
