@@ -1501,9 +1501,11 @@ class TileState {
     });
   }
 
-  // A unary through a span function of vmath.hpp. It runs over whole
-  // packets of up to 4 lanes that cover the lanes in use, and stores only
-  // the lanes in m, so that no lane's bits depend on its neighbours.
+  // A unary through a span function of vmath.hpp, on the lanes in m only.
+  // The other lanes hold arguments from the other side of a branch, such as
+  // negative numbers for a log, which would send whole packets to vmath's
+  // slow paths. A value's result does not depend on its position in a span,
+  // so gathering the live lanes keeps every bit.
   template <typename Span, typename One>
   void unary_span(const RegionMapLanePlan::Operands& o, const Program::Instr& I,
                   Mask m, Span span, One one) const {
@@ -1512,10 +1514,15 @@ class TileState {
       if constexpr (std::is_same_v<decltype(A), Shared>) {
         const double v = one(A.v);
         each(m, [&](int l) { d[l] = v; });
+      } else if (m == full_) {
+        span(A.p, d, static_cast<size_t>(n_));
       } else {
-        alignas(64) double y[kTile];
-        span(A.p, y, static_cast<size_t>((n_ + 3) & ~3));
-        each(m, [&](int l) { d[l] = y[l]; });
+        double live[kTile];
+        size_t k = 0;
+        for (Mask r = m; r; r &= r - 1) live[k++] = A.p[__builtin_ctzll(r)];
+        span(live, live, k);
+        k = 0;
+        for (Mask r = m; r; r &= r - 1) d[__builtin_ctzll(r)] = live[k++];
       }
     });
   }

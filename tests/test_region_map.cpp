@@ -10,6 +10,7 @@
 #include <stanli/structured_loop.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/region_map.hpp>
+#include <stanli/vmath.hpp>
 #include <stanli/wa_interp.hpp>
 
 #include <stan/math.hpp>
@@ -1210,6 +1211,30 @@ void test_lane_fixtures() {
                                         "STANLI_REGION_MAP_LANES", "0", extra);
     expect_mapped(what, lanes);
     expect_lane_parity(what, lanes, scalar, spread_points(2), true);
+  }
+}
+
+// In region_map_nanflag the lanes where d > 0 take log(d), and the others
+// hold d <= 0. Those lanes are outside the branch's mask: their arguments
+// must not reach vmath's log, or every packet that holds one leaves the fast
+// path. The bits are checked against the scalar map in test_lane_fixtures.
+void test_masked_lanes_skip_log() {
+  for (int n : {37, 64, 200}) {
+    const std::string what = "region_map_nanflag N=" + std::to_string(n);
+    CompiledModel lanes = compile_with("region_map_nanflag", n);
+    check(map_payload(lanes).lanes.active, what + ": runs in lanes");
+    Executor ex(lanes.graph);
+    lanes.bind(ex);
+    for (const Params& point : spread_points(2)) {
+      const uint64_t runs = stanli::region_map_lane_runs();
+      const uint64_t rare = stanli::vmath::rare_path_packets();
+      evaluate(ex, point);
+      check(stanli::region_map_lane_runs() > runs, what + ": a lane run");
+      check(stanli::vmath::rare_path_packets() == rare,
+            what + ": no log packet left the fast path (" +
+                std::to_string(stanli::vmath::rare_path_packets() - rare) +
+                " did)");
+    }
   }
 }
 
@@ -3761,6 +3786,7 @@ int main() {
   test_logic_points();
   test_logic_compiles_to_jumps();
   test_lane_fixtures();
+  test_masked_lanes_skip_log();
   test_lse_range_lanes();
   test_inv_logit_lanes();
   test_native_math();
