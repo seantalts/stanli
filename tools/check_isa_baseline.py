@@ -10,6 +10,12 @@ kernels that are selected at run time. For that build pass the linker map
 instructions are then allowed only inside input sections from those objects,
 and, because that code must never run unless the CPU has been checked, no
 load-time initializer may point into it.
+
+Every build carries the 4-lane form of stanli's own exp and log
+(runtime/src/vmath.cpp), which the runtime selects only on a CPU with AVX2.
+Its functions sit in an ELF section of their own, AVX_SECTION. AVX and AVX2
+instructions are allowed there and nowhere else; fused multiply-add is not
+allowed there either, because that code must give the bits of the baseline.
 """
 
 import argparse
@@ -68,6 +74,8 @@ LOOKUP = {m: ext for ext, names in EXTENSIONS.items() for m in names}
 ROW = re.compile(r"^\s*([0-9a-f]+):\s*(.*)$")
 RAW_BYTES = re.compile(r"^(?:[0-9a-f]{2}\s*)+$")
 SYMBOL = re.compile(r"^[0-9a-f]+ <(.*)>:$")
+SECTION = re.compile(r"^Disassembly of section (\S+):$")
+AVX_SECTION = "stanli_avx2"
 
 
 def mnemonic_and_operands(text):
@@ -102,10 +110,15 @@ def classify(mnemonic, operands):
 
 
 def scan_lines(lines):
+    """{extension: [(address, text, symbol, section)]}."""
     hits = {}
-    symbol = None
+    symbol = section = None
     for line in lines:
         line = line.rstrip("\n")
+        sec = SECTION.match(line)
+        if sec:
+            section, symbol = sec.group(1), None
+            continue
         sym = SYMBOL.match(line)
         if sym:
             symbol = sym.group(1)
@@ -119,9 +132,21 @@ def scan_lines(lines):
         extension = classify(mnemonic, operands)
         if extension:
             hits.setdefault(extension, []).append(
-                (int(row.group(1), 16), line.strip(), symbol)
+                (int(row.group(1), 16), line.strip(), symbol, section)
             )
     return hits
+
+
+def split_avx_section(hits):
+    """Return (allowed, leaks): AVX instructions inside AVX_SECTION are
+    allowed, every other hit is a leak."""
+    allowed, leaks = {}, {}
+    for extension, rows in hits.items():
+        for row in rows:
+            inside = extension == "avx" and row[3] == AVX_SECTION
+            target = allowed if inside else leaks
+            target.setdefault(extension, []).append(row)
+    return allowed, leaks
 
 
 def find_objdump():
@@ -208,6 +233,24 @@ def init_array_targets(path):
     return targets
 
 
+def section_init_targets(path):
+    """Load-time initializers of a shared object that point into AVX_SECTION
+    ([] when readelf is unavailable or there is no such section)."""
+    readelf = shutil.which("readelf")
+    targets = init_array_targets(path)
+    if not readelf or not targets:
+        return []
+    sections = subprocess.run([readelf, "-S", "-W", path], capture_output=True,
+                              text=True).stdout
+    found = re.search(re.escape(AVX_SECTION) + r"\s+PROGBITS\s+([0-9a-f]+)\s+"
+                      r"[0-9a-f]+\s+([0-9a-f]+)", sections)
+    if not found:
+        return []
+    low = int(found.group(1), 16)
+    high = low + int(found.group(2), 16)
+    return [t for t in targets if low <= t < high]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--objdump")
@@ -231,6 +274,15 @@ def main(argv=None):
     failed = False
     for path in args.binaries:
         hits = scan_file(path, objdump)
+        allowed, hits = split_avx_section(hits)
+        count = sum(len(rows) for rows in allowed.values())
+        if count:
+            print(f"{path}: {count} AVX instructions inside section {AVX_SECTION}")
+            targets = section_init_targets(path)
+            if targets:
+                failed = True
+                print(f"  {len(targets)} load-time initializers point into "
+                      f"section {AVX_SECTION}; they would run on every CPU")
         if ranges is not None:
             allowed, hits = split_hits(hits, ranges)
             count = sum(len(rows) for rows in allowed.values())
@@ -254,7 +306,7 @@ def main(argv=None):
         print(f"{path}: {total} instructions beyond the x86-64 baseline")
         for extension, rows in sorted(hits.items()):
             print(f"  {extension}: {len(rows)}")
-            for address, text, symbol in rows[: args.examples]:
+            for address, text, symbol, _ in rows[: args.examples]:
                 print(f"    {text}" + (f"  in {symbol}" if symbol else ""))
     return 1 if failed else 0
 

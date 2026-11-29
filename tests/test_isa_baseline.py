@@ -150,6 +150,33 @@ class AllowedObjectsTest(unittest.TestCase):
         self.assertFalse(check.in_ranges(ranges, 0x2100))
 
 
+class AvxSectionTest(unittest.TestCase):
+    def test_only_avx_is_allowed_inside_the_section(self):
+        hits = check.scan_lines([
+            "Disassembly of section .text:",
+            "  001010: \tvaddpd\t%ymm1, %ymm2, %ymm3",
+            "Disassembly of section stanli_avx2:",
+            "  004010: \tvaddpd\t%ymm1, %ymm2, %ymm3",
+            "  004020: \tvfmadd231pd\t%ymm1, %ymm2, %ymm3",
+            "  004030: \tpopcntq\t%rdi, %rax",
+            "Disassembly of section .fini:",
+            "  005010: \tvaddpd\t%ymm1, %ymm2, %ymm3",
+        ])
+        allowed, leaks = check.split_avx_section(hits)
+        self.assertEqual({k: [r[0] for r in v] for k, v in allowed.items()},
+                         {"avx": [0x4010]})
+        self.assertEqual(
+            {k: [r[0] for r in v] for k, v in leaks.items()},
+            {"avx": [0x1010, 0x5010], "fma": [0x4020], "popcnt": [0x4030]})
+
+
+AVX_SECTION_SOURCE = """
+typedef double v4 __attribute__((vector_size(32)));
+__attribute__((target("avx2"), section("stanli_avx2")))
+void add4(v4 *a, const v4 *b) { *a += *b; }
+"""
+
+
 class ControlBinaryTest(unittest.TestCase):
     def build(self, flags):
         compiler = find_tool("clang")
@@ -174,6 +201,41 @@ class ControlBinaryTest(unittest.TestCase):
         found = self.build(["-march=x86-64-v3"])
         self.assertIn("fma", found)
         self.assertIn("popcnt", found)
+
+    def compile_and_check(self, source, name):
+        compiler = find_tool("clang")
+        objdump = find_tool("llvm-objdump", "objdump")
+        if not compiler or not objdump:
+            self.skipTest("clang and objdump are required")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp, name + ".c")
+            obj = pathlib.Path(tmp, name + ".o")
+            src.write_text(source)
+            subprocess.run(
+                [compiler, "--target=x86_64-linux-gnu", "-O3", "-c", str(src),
+                 "-o", str(obj)],
+                check=True,
+            )
+            return subprocess.run(
+                ["python3", str(ROOT / "tools/check_isa_baseline.py"),
+                 "--objdump", objdump, str(obj)],
+                capture_output=True, text=True,
+            )
+
+    def test_avx2_in_its_section_passes(self):
+        r = self.compile_and_check(AVX_SECTION_SOURCE, "inside")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_avx2_outside_its_section_is_flagged(self):
+        r = self.compile_and_check(
+            AVX_SECTION_SOURCE.replace(', section("stanli_avx2")', ""), "outside")
+        self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_fma_in_the_section_is_flagged(self):
+        r = self.compile_and_check(
+            AVX_SECTION_SOURCE.replace('target("avx2")', 'target("avx2,fma")')
+            .replace("*a += *b;", "*a = *a * *b + *a;"), "fused")
+        self.assertEqual(r.returncode, 1, r.stdout)
 
     def test_cli_exit_status(self):
         compiler = find_tool("clang")

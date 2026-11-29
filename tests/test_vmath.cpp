@@ -383,6 +383,11 @@ void test_exp_bounds() {
 
 int main() {
   std::printf("vmath: %d lanes\n", stanli::vmath::lanes());
+#if defined(__x86_64__) && !defined(STANLI_VMATH_NO_SIMD)
+  __builtin_cpu_init();
+  expect_true("a CPU with AVX2 uses 4 lanes",
+              !__builtin_cpu_supports("avx2") || stanli::vmath::lanes() == 4);
+#endif
   test_known_answers();
   test_widths_agree();
   test_special_classes();
