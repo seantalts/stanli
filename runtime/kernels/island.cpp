@@ -37,6 +37,10 @@ struct ReplayState : KernelState {
   std::vector<stan::math::var> buffer;
 };
 
+struct NativeAdjState : KernelState {
+  bool adj_clean = false;
+};
+
 // Cache constructed handles, not autodiff values. The Program contract writes
 // every register before reading it; assignment of a var replaces its pointer
 // without inspecting the old one. Taking ownership leaves the op's cache
@@ -65,7 +69,15 @@ class ReplayWorkspace {
 
 KernelState* island_state(const Op& op, const Slot*) {
   const auto& p = *static_cast<const IslandProg*>(op.udata);
-  if (p.native_adj || debug_env("STANLI_NO_REPLAY_REUSE")) return nullptr;
+  if (p.native_adj) {
+    if (p.adj.n_regs <= 64) return nullptr;
+    if (p.replay_initialized.has_value())
+      return *p.replay_initialized ? new NativeAdjState : nullptr;
+    std::vector<std::pair<int, int>> seeded;
+    for (const auto& input : p.ins) seeded.emplace_back(input.reg, input.len);
+    return program_initializes_reads(p, seeded) ? new NativeAdjState : nullptr;
+  }
+  if (debug_env("STANLI_NO_REPLAY_REUSE")) return nullptr;
   if (p.replay_initialized.has_value())
     return *p.replay_initialized ? new ReplayState : nullptr;
   std::vector<std::pair<int, int>> seeded;
@@ -137,7 +149,11 @@ namespace {
 void island_bwd_native(const IslandProg& p, KernelCtx& ctx) {
   const bool continuing = continue_input_adjoints(p, ctx);
   double* adj = ctx.scratch + p.n_regs;
-  std::fill_n(adj, p.adj.n_regs, 0.0);
+  auto* st = static_cast<NativeAdjState*>(ctx.state);
+  if (st == nullptr || !st->adj_clean) {
+    std::fill_n(adj, p.adj.n_regs, 0.0);
+  }
+  if (st != nullptr) st->adj_clean = false;
   // A region's input may already have contributions from later graph ops.
   // Continue those accumulations in source order, rather than summing from
   // zero here and adding one rounded subtotal at the boundary.
@@ -168,6 +184,19 @@ void island_bwd_native(const IslandProg& p, KernelCtx& ctx) {
       else
         ctx.in_adj[input].data[li.offset + i] += contribution;
     }
+  }
+  // Every executed AdjInstr clears its own output cell. Zeroing live-ins and
+  // live-outs leaves the entire adjoint register file zeroed for the next
+  // evaluation without touching untaken-branch cells.
+  if (st != nullptr) {
+    for (size_t k = 0; k < p.ins.size(); ++k) {
+      const auto& li = p.ins[k];
+      for (int i = 0; i < li.len; ++i)
+        adj[(size_t)map[(size_t)(li.reg + i)]] = 0.0;
+    }
+    for (size_t m = 0; m < p.out_regs.size(); ++m)
+      adj[(size_t)map[(size_t)p.out_regs[m]]] = 0.0;
+    st->adj_clean = true;
   }
 }
 

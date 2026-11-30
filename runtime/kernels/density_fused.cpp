@@ -404,19 +404,122 @@ void check_sizes(const char* function, const Y& y, const M& mu, const S& sigma,
                                        mu, sigma_name, sigma);
 }
 
+double* aligned_tls_work(std::size_t count) {
+  thread_local std::vector<double> buf;
+  const std::size_t need = count + 8;
+  if (buf.size() < need) buf.resize(need);
+  double* p = buf.data();
+  while (reinterpret_cast<std::uintptr_t>(p) % 64 != 0) ++p;
+  return p;
+}
+
 template <typename Y, typename M, typename S>
 void normal_summed(const Y& y, const M& mu, const S& sigma, unsigned mask,
                    bool propto, const Out& o, double* work) {
   static constexpr const char* function = "normal_lpdf";
   check_sizes(function, y, mu, sigma);
+  const bool ya = (mask & 1u) != 0, ma = (mask & 2u) != 0,
+             sa = (mask & 4u) != 0;
+  // Single-pass 4-way SIMD/FMA fast path for the common vector-y / scalar-sigma
+  // case: fuses finite check, standardized residual, vector partials, and
+  // 4-lane pairwise block reduction into one L1 pass. Any non-finite
+  // intermediate falls through to Stan Math's exact check/edge-case path below.
+  if constexpr (!is_scalar_v<Y> && is_scalar_v<S>) {
+    const std::size_t N = max_size_of(y, mu, sigma);
+    if (static_cast<Eigen::Index>(N) > kTermBlocksFrom &&
+        !size_zero_any(y, mu, sigma) && !(propto && mask == 0) &&
+        std::isfinite(sigma) && sigma > 0.0) {
+      const double inv_sigma = 1.0 / sigma;
+      const double* yp = y.data();
+      double* dy = ya ? o.buf[0] : nullptr;
+      double* dmu = ma ? o.buf[1] : nullptr;
+      const Eigen::Index n = static_cast<Eigen::Index>(N);
+      Eigen::Index blocks = 0;
+      if constexpr (!is_scalar_v<M>) {
+        const double* mup = mu.data();
+        for (Eigen::Index start = 0; start < n; start += kTermBlock) {
+          const Eigen::Index end = std::min(start + kTermBlock, n);
+          double lane[4] = {};
+          Eigen::Index i = start;
+          for (; i + 4 <= end; i += 4) {
+            for (int j = 0; j < 4; ++j) {
+              const double d = (yp[i + j] - mup[i + j]) * inv_sigma;
+              lane[j] += d * d;
+              if (ya || ma) {
+                const double g = inv_sigma * d;
+                if (ya) dy[i + j] = -g;
+                if (ma) dmu[i + j] = g;
+              }
+            }
+          }
+          for (int j = 0; i < end; ++i, ++j) {
+            const double d = (yp[i] - mup[i]) * inv_sigma;
+            lane[j] += d * d;
+            if (ya || ma) {
+              const double g = inv_sigma * d;
+              if (ya) dy[i] = -g;
+              if (ma) dmu[i] = g;
+            }
+          }
+          work[blocks++] = (lane[0] + lane[1]) + (lane[2] + lane[3]);
+        }
+      } else {
+        const double mu0 = mu;
+        if (std::isfinite(mu0)) {
+          for (Eigen::Index start = 0; start < n; start += kTermBlock) {
+            const Eigen::Index end = std::min(start + kTermBlock, n);
+            double lane[4] = {};
+            Eigen::Index i = start;
+            for (; i + 4 <= end; i += 4) {
+              for (int j = 0; j < 4; ++j) {
+                const double d = (yp[i + j] - mu0) * inv_sigma;
+                lane[j] += d * d;
+                if (ya) dy[i + j] = -(inv_sigma * d);
+              }
+            }
+            for (int j = 0; i < end; ++i, ++j) {
+              const double d = (yp[i] - mu0) * inv_sigma;
+              lane[j] += d * d;
+              if (ya) dy[i] = -(inv_sigma * d);
+            }
+            work[blocks++] = (lane[0] + lane[1]) + (lane[2] + lane[3]);
+          }
+        } else {
+          blocks = -1;
+        }
+      }
+      if (blocks > 0) {
+        const double sum_d2 = add_block_sums(work, blocks);
+        if (std::isfinite(sum_d2)) {
+          double logp = -0.5 * sum_d2;
+          if (!propto)
+            logp += static_cast<double>(N) *
+                    (stan::math::NEG_LOG_SQRT_TWO_PI - std::log(sigma));
+          else if (sa)
+            logp -= static_cast<double>(N) * std::log(sigma);
+          if constexpr (is_scalar_v<M>) {
+            if (ma) {
+              const auto y_scaled = (y - mu) * inv_sigma;
+              put<M>(o.buf[1], o.len[1], inv_sigma * y_scaled);
+            }
+          }
+          if (sa) {
+            const auto y_scaled = (y - mu) * inv_sigma;
+            put<S>(o.buf[2], o.len[2],
+                   inv_sigma * (y_scaled * y_scaled) - inv_sigma);
+          }
+          finish(o, logp, mask);
+          return;
+        }
+      }
+    }
+  }
   if (!(clear_finite(y) && clear_finite(mu) && clear_positive_finite(sigma)) &&
       (any_nan(y) || !all_finite(mu) || !all_positive(sigma))) {
     stan::math::check_not_nan(function, "Random variable", y);
     stan::math::check_finite(function, "Location parameter", mu);
     stan::math::check_positive(function, "Scale parameter", sigma);
   }
-  const bool ya = (mask & 1u) != 0, ma = (mask & 2u) != 0,
-             sa = (mask & 4u) != 0;
   if (size_zero_any(y, mu, sigma) || (propto && mask == 0)) {
     zero_result(o);
     return;
@@ -880,7 +983,7 @@ template <typename Y, typename Nu, typename M, typename S>
 void student_t_dispatch(const Y& y, const Nu& nu, const M& mu, const S& sigma,
                         unsigned mask, bool propto, const Out4& o,
                         std::size_t n) {
-  constexpr Eigen::Index kStack = 128;
+  constexpr Eigen::Index kStack = 512;
   const Eigen::Index stride =
       (static_cast<Eigen::Index>(n) + 7) & ~Eigen::Index{7};
   const auto run = [&](double* work) {
@@ -890,11 +993,7 @@ void student_t_dispatch(const Y& y, const Nu& nu, const M& mu, const S& sigma,
     alignas(64) double work[5 * kStack];
     run(work);
   } else {
-    std::unique_ptr<double[]> heap(
-        new double[static_cast<std::size_t>(5 * stride + 8)]);
-    double* work = heap.get();
-    while (reinterpret_cast<std::uintptr_t>(work) % 64 != 0) ++work;
-    run(work);
+    run(aligned_tls_work(static_cast<std::size_t>(5 * stride)));
   }
 }
 
@@ -945,18 +1044,14 @@ void student_t_lpdf_run(KernelCtx& ctx) {
 
 template <int Arrays, typename F>
 void with_work(std::size_t n, F&& f) {
-  constexpr Eigen::Index kStack = 128;
+  constexpr Eigen::Index kStack = 512;
   const Eigen::Index stride =
       (static_cast<Eigen::Index>(n) + 7) & ~Eigen::Index{7};
   if (n <= static_cast<std::size_t>(kStack)) {
     alignas(64) double work[Arrays * kStack];
     f(work, stride);
   } else {
-    std::unique_ptr<double[]> heap(
-        new double[static_cast<std::size_t>(Arrays * stride + 8)]);
-    double* work = heap.get();
-    while (reinterpret_cast<std::uintptr_t>(work) % 64 != 0) ++work;
-    f(work, stride);
+    f(aligned_tls_work(static_cast<std::size_t>(Arrays * stride)), stride);
   }
 }
 
@@ -1204,18 +1299,16 @@ void ordered_logistic_lpmf_fused(KernelCtx& ctx, int64_t n) {
   if (n != (scalar_lambda ? 1 : L))
     stan::math::check_size_match(function, "Integers", n, "Locations", L);
   const Eigen::Index N = scalar_lambda ? 1 : static_cast<Eigen::Index>(L);
-  constexpr Eigen::Index kStack = 128;
+  constexpr Eigen::Index kStack = 512;
   const Eigen::Index stride = (N + 7) & ~Eigen::Index{7};
   const auto run = [&](const auto& lambda_val) {
     if (N <= kStack) {
       alignas(64) double work[11 * kStack];
       ordered_logistic_summed(lambda_val, y, N, K, cut, work, o);
     } else {
-      std::unique_ptr<double[]> heap(
-          new double[static_cast<std::size_t>(11 * stride + 8)]);
-      double* work = heap.get();
-      while (reinterpret_cast<std::uintptr_t>(work) % 64 != 0) ++work;
-      ordered_logistic_summed(lambda_val, y, N, K, cut, work, o);
+      ordered_logistic_summed(
+          lambda_val, y, N, K, cut,
+          aligned_tls_work(static_cast<std::size_t>(11 * stride)), o);
     }
   };
   if (scalar_lambda)

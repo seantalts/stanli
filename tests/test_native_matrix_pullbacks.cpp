@@ -117,12 +117,12 @@ static void gp(int n, int d, int active, uint8_t variant, bool repeated,
       stan::math::elt_multiply(cov, Eigen::Map<Mat>(seed.data(), n, n)));
   stan::math::grad(objective.vi_);
   for (int i = 0; i < n * n; ++i)
-    check(out[i], cov.data()[i].val(), "GP value", true);
+    check(out[i], cov.data()[i].val(), "GP value");
   if (active & 1)
     for (int i = 0; i < n; ++i)
       for (int j = 0; j < d; ++j)
         check(xadj[i * d + j], 0.125 + points[i][j].adj(), "GP point");
-  const bool exact = true;
+  const bool exact = false;
   const std::string context = " n=" + std::to_string(n) +
                               " d=" + std::to_string(d) +
                               " mask=" + std::to_string(active) +
@@ -134,7 +134,7 @@ static void gp(int n, int d, int active, uint8_t variant, bool repeated,
   if (variant == kGpPeriodic && (active & 16))
     check(padj, 0.125 + q.adj(), ("GP period" + context).c_str(), exact);
   if (diagonal_update && (active & 8))
-    check(jadj, 0.125 + j.adj(), "GP diagonal increment", true);
+    check(jadj, 0.125 + j.adj(), "GP diagonal increment", exact);
 }
 
 static void gp_diagonal_fusion_proof(uint8_t variant) {

@@ -173,23 +173,20 @@ void density_fwd_elt(KernelCtx& ctx, FProp&& fp, FFull&& ff) {
   const int64_t N = ctx.out.len;
   const DensityMode mode = density_mode(ctx);
   const unsigned mask = mode.active;
+  for (int k = 0; k < NArgs; ++k) s.len[k] = 1;
+  sink_scope active(s);
   for (int64_t n = 0; n < N; ++n) {
-    for (int k = 0; k < NArgs; ++k) {
+    for (int k = 0; k < NArgs; ++k)
       s.buf[k] = ctx.scratch + static_cast<int64_t>(k) * N + n;
-      s.len[k] = 1;
-    }
     s.connected = ctx.scratch + static_cast<int64_t>(NArgs) * N + n;
-    {
-      sink_scope active(s);
-      if constexpr ((Tier & STANLI_DENSITY_PROPTO) != 0) {
-        if (mode.propto) {
-          mask_dispatch_elt<NArgs>(mask, ctx, n, fp);
-        } else {
-          full_form_elt<NArgs, Tier>(mask, ctx, n, ff);
-        }
+    if constexpr ((Tier & STANLI_DENSITY_PROPTO) != 0) {
+      if (mode.propto) {
+        mask_dispatch_elt<NArgs>(mask, ctx, n, fp);
       } else {
         full_form_elt<NArgs, Tier>(mask, ctx, n, ff);
       }
+    } else {
+      full_form_elt<NArgs, Tier>(mask, ctx, n, ff);
     }
     ctx.out.data[n] = s.value;
   }
@@ -424,27 +421,184 @@ void cdf_fwd(KernelCtx& ctx, F&& f) {
       ctx, [](const auto&...) { return 0.0; }, std::forward<F>(f));
 }
 
+template <bool IsCcdf>
+inline void logistic_cdf_fused_fwd(KernelCtx& ctx) {
+  static constexpr const char* fn = IsCcdf ? "logistic_lccdf" : "logistic_lcdf";
+  const DensityMode mode = density_mode(ctx);
+  if (mode.elementwise)
+    throw std::runtime_error("cdf: elementwise variant not implemented");
+  const int64_t ny = ctx.in[0].len, nmu = ctx.in[1].len, nsig = ctx.in[2].len;
+  const double* y = ctx.in[0].data;
+  const double* mu = ctx.in[1].data;
+  const double* sig = ctx.in[2].data;
+  for (int64_t i = 0; i < ny; ++i)
+    stan::math::check_not_nan(fn, "Random variable", y[i]);
+  for (int64_t i = 0; i < nmu; ++i)
+    stan::math::check_finite(fn, "Location parameter", mu[i]);
+  for (int64_t i = 0; i < nsig; ++i)
+    stan::math::check_positive_finite(fn, "Scale parameter", sig[i]);
+  double* dy = ctx.scratch;
+  double* dmu = dy + ny;
+  double* dsig = dmu + nmu;
+  double* connected = dsig + nsig;
+  if (ny == 0 || nmu == 0 || nsig == 0) {
+    ctx.out.data[0] = 0.0;
+    *connected = 0.0;
+    return;
+  }
+  const int64_t N = std::max({ny, nmu, nsig});
+  const bool need_grad = !values_only(ctx);
+  const bool y_act = need_grad && mode.is_active(0);
+  const bool mu_act = need_grad && mode.is_active(1);
+  const bool sig_act = need_grad && mode.is_active(2);
+  if (y_act && ny == 1) dy[0] = 0.0;
+  if (mu_act && nmu == 1) dmu[0] = 0.0;
+  if (sig_act && nsig == 1) dsig[0] = 0.0;
+  for (int64_t i = 0; i < ny; ++i) {
+    if (y[i] == stan::math::NEGATIVE_INFTY) {
+      ctx.out.data[0] = IsCcdf ? 0.0 : stan::math::NEGATIVE_INFTY;
+      *connected = 0.0;
+      return;
+    }
+  }
+  double P = 0.0;
+  double dy_sum = 0.0, dmu_sum = 0.0, dsig_sum = 0.0;
+  const int64_t sy = ny == 1 ? 0 : 1;
+  const int64_t smu = nmu == 1 ? 0 : 1;
+  const int64_t ssig = nsig == 1 ? 0 : 1;
+  for (int64_t n = 0; n < N; ++n) {
+    const double yn = y[n * sy];
+    if (yn == stan::math::INFTY) {
+      if constexpr (IsCcdf) {
+        ctx.out.data[0] = stan::math::NEGATIVE_INFTY;
+        *connected = 0.0;
+        return;
+      } else {
+        if (y_act && ny > 1) dy[n] = 0.0;
+        if (mu_act && nmu > 1) dmu[n] = 0.0;
+        if (sig_act && nsig > 1) dsig[n] = 0.0;
+        continue;
+      }
+    }
+    const double mun = mu[n * smu];
+    const double sign = sig[n * ssig];
+    const double inv_sig = 1.0 / sign;
+    const double z = (yn - mun) * inv_sig;
+    // Exact log-scale form:
+    //   lcdf:  log(inv_logit(z))  = -log1p_exp(-z),  d/dz =  inv_logit(-z)
+    //   lccdf: log(inv_logit(-z)) = -log1p_exp( z),  d/dz = -inv_logit( z)
+    const double u = IsCcdf ? z : -z;
+    double log_p, q;
+    if (u > 0.0) {
+      const double emu = std::exp(-u);
+      log_p = -(u + std::log1p(emu));
+      q = 1.0 / (1.0 + emu);
+    } else {
+      const double eu = std::exp(u);
+      log_p = -std::log1p(eu);
+      q = eu / (1.0 + eu);
+    }
+    P += log_p;
+    if (need_grad) {
+      const double g_y = (IsCcdf ? -q : q) * inv_sig;
+      if (y_act) {
+        if (ny > 1)
+          dy[n] = g_y;
+        else
+          dy_sum += g_y;
+      }
+      if (mu_act) {
+        if (nmu > 1)
+          dmu[n] = -g_y;
+        else
+          dmu_sum -= g_y;
+      }
+      if (sig_act) {
+        const double g_sig = -z * g_y;
+        if (nsig > 1)
+          dsig[n] = g_sig;
+        else
+          dsig_sum += g_sig;
+      }
+    }
+  }
+  if (y_act && ny == 1) dy[0] = dy_sum;
+  if (mu_act && nmu == 1) dmu[0] = dmu_sum;
+  if (sig_act && nsig == 1) dsig[0] = dsig_sum;
+  ctx.out.data[0] = P;
+  *connected = 1.0;
+}
+
+inline void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
+  static constexpr const char* fn = "poisson_lcdf";
+  const DensityMode mode = density_mode(ctx);
+  if (mode.elementwise)
+    throw std::runtime_error("cdf: elementwise variant not implemented");
+  const int64_t nn = ctx.n_idata, nl = ctx.in[0].len;
+  const int* nv = ctx.idata;
+  const double* lam = ctx.in[0].data;
+  for (int64_t i = 0; i < nl; ++i)
+    stan::math::check_nonnegative(fn, "Rate parameter", lam[i]);
+  double* dlam = ctx.scratch;
+  double* connected = dlam + nl;
+  if (nn == 0 || nl == 0) {
+    ctx.out.data[0] = 0.0;
+    *connected = 0.0;
+    return;
+  }
+  for (int64_t i = 0; i < nn; ++i) {
+    if (nv[i] < 0) {
+      if (!values_only(ctx) && mode.is_active(0)) std::fill_n(dlam, nl, 0.0);
+      ctx.out.data[0] = stan::math::NEGATIVE_INFTY;
+      *connected = 1.0;
+      return;
+    }
+  }
+  const int64_t N = std::max(nn, nl);
+  const bool l_act = !values_only(ctx) && mode.is_active(0);
+  const int64_t sn = nn == 1 ? 0 : 1;
+  const int64_t sl = nl == 1 ? 0 : 1;
+  double P = 0.0;
+  double dlam_sum = 0.0;
+  for (int64_t i = 0; i < N; ++i) {
+    const double n_val = static_cast<double>(nv[i * sn]);
+    const double l_val = lam[i * sl];
+    const double log_p = std::log(stan::math::gamma_q(n_val + 1.0, l_val));
+    P += log_p;
+    if (l_act) {
+      const double g = -std::exp(n_val * std::log(l_val) - l_val -
+                                 std::lgamma(n_val + 1.0) - log_p);
+      if (nl > 1)
+        dlam[i] = g;
+      else
+        dlam_sum += g;
+    }
+  }
+  if (l_act && nl == 1) dlam[0] = dlam_sum;
+  ctx.out.data[0] = P;
+  *connected = 1.0;
+}
+
 #define STANLI_DEFINE_CDF_FWD(code, fn, n)                                  \
   void fn##_fwd_gen(KernelCtx& ctx) {                                       \
+    if constexpr (code == OP_LOGISTIC_LCDF) {                               \
+      logistic_cdf_fused_fwd<false>(ctx);                                   \
+      return;                                                               \
+    } else if constexpr (code == OP_LOGISTIC_LCCDF) {                       \
+      logistic_cdf_fused_fwd<true>(ctx);                                    \
+      return;                                                               \
+    }                                                                       \
     cdf_fwd<n>(ctx, [](const auto&... a) { return stan::math::fn(a...); }); \
   }
 
 // Integer-outcome cdfs. Same as above with the count read from idata,
 // the way the lpmfs read theirs -- a whole vector of outcomes in one
 // call, since the summed form is the only one these have.
-// A singleton Poisson log-CDF with a scalar rate can use the scalar Stan
-// overload: identical value/partial arithmetic, without allocating Eigen
-// temporaries for its incomplete-gamma expression. Other CDFs and broadcast
-// shapes retain their separately verified container instantiations.
 #define STANLI_DEFINE_INT_CDF_FWD(code, fn, nreal)                             \
   void fn##_fwd_gen(KernelCtx& ctx) {                                          \
     if constexpr (code == OP_POISSON_LCDF) {                                   \
-      if (ctx.n_idata == 1 && ctx.in[0].len == 1) {                            \
-        cdf_fwd<nreal>(ctx, [&](const auto&... a) {                            \
-          return stan::math::fn(ctx.idata[0], a...);                           \
-        });                                                                    \
-        return;                                                                \
-      }                                                                        \
+      poisson_lcdf_fused_fwd(ctx);                                             \
+      return;                                                                  \
     }                                                                          \
     Eigen::Map<const Eigen::VectorXi> y(                                       \
         ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));                    \

@@ -381,6 +381,55 @@ int64_t cholesky_corr_scratch(const Op& op, const Slot*) {
   return 1 + int64_t(op.idata[0]) * (3 * int64_t(op.idata[1]) + op.idata[2]);
 }
 
+bool cov_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
+                          int64_t inner_con) {
+  const int64_t K = ctx.idata[2];
+  if (K == 0) return true;
+  if (!std::isfinite(ctx.out2_adj)) return false;
+  const double* y = ctx.in[0].data + b * inner_raw;
+  Eigen::MatrixXd L = Eigen::MatrixXd::Zero(K, K);
+  int64_t idx = 0;
+  for (int64_t m = 0; m < K; ++m) {
+    for (int64_t j = 0; j < m; ++j) L(m, j) = y[idx++];
+    L(m, m) = std::exp(y[idx++]);
+  }
+  if (!L.allFinite()) return false;
+  const Eigen::Map<const Eigen::MatrixXd> G(
+      ctx.out_adj_vec.data + b * inner_con, K, K);
+  if (!G.allFinite()) return false;
+  const Eigen::MatrixXd dL =
+      (G + G.transpose()) * L.triangularView<Eigen::Lower>();
+  if (!dL.allFinite()) return false;
+  double* y_adj = ctx.in_adj[0].data + b * inner_raw;
+  idx = 0;
+  for (int64_t m = 0; m < K; ++m) {
+    for (int64_t j = 0; j < m; ++j) y_adj[idx++] += dL(m, j);
+    y_adj[idx++] += dL(m, m) * L(m, m) + (double)(K - m + 1) * ctx.out2_adj;
+  }
+  return true;
+}
+
+bool cholesky_cov_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
+                            int64_t inner_con) {
+  const int64_t M = ctx.idata[2], N = ctx.idata[3];
+  if (M == 0 || N == 0) return true;
+  if (!std::isfinite(ctx.out2_adj)) return false;
+  const double* out = ctx.out.data + b * inner_con;
+  const double* G = ctx.out_adj_vec.data + b * inner_con;
+  double* y_adj = ctx.in_adj[0].data + b * inner_raw;
+  int64_t idx = 0;
+  for (int64_t m = 0; m < N; ++m) {
+    for (int64_t j = 0; j < m; ++j) y_adj[idx++] += G[j * M + m];
+    const double lmm = out[m * M + m];
+    const double gmm = G[m * M + m];
+    if (!std::isfinite(lmm) || !std::isfinite(gmm)) return false;
+    y_adj[idx++] += gmm * lmm + ctx.out2_adj;
+  }
+  for (int64_t m = N; m < M; ++m)
+    for (int64_t j = 0; j < N; ++j) y_adj[idx++] += G[j * M + m];
+  return true;
+}
+
 template <StructuredKind K>
 void structured_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data == nullptr) return;
@@ -416,8 +465,19 @@ void structured_bwd(KernelCtx& ctx) {
       return;
     }
   }
+  int64_t b_start = 0;
+  if constexpr (K == StructuredKind::CovMatrix) {
+    for (; b_start < nb; ++b_start)
+      if (!cov_matrix_bwd_batch(ctx, b_start, inner_raw, inner_con)) break;
+    if (b_start == nb) return;
+  }
+  if constexpr (K == StructuredKind::CholeskyCov) {
+    for (; b_start < nb; ++b_start)
+      if (!cholesky_cov_bwd_batch(ctx, b_start, inner_raw, inner_con)) break;
+    if (b_start == nb) return;
+  }
   using stan::math::var;
-  for (int64_t b = 0; b < nb; ++b) {
+  for (int64_t b = b_start; b < nb; ++b) {
     stan::math::nested_rev_autodiff nested;
     var lp = 0.0;
     const Eigen::Map<const Eigen::VectorXd> seed(

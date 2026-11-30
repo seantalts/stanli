@@ -115,6 +115,12 @@
   "cause": "complex numbers are not supported yet (in variable z)",
   "status": "unsupported"
  },
+ "function-signatures/distributions/univariate/continuous/logistic/logistic_lccdf.stan": {
+  "cause": "At point 4, Stan Math's logistic_lccdf computes 1 - inv_logit(z) which underflows to 0 for large z and produces 0 / 0 = NaN partials (propagating NaN through 0 * NaN into unused transformed parameters). Stanli computes the exact log-scale form -log1p_exp(z) with finite derivative -inv_logit(z) / sigma, yielding the true finite gradient 0.",
+  "points": {
+   "4": "mismatch"
+  }
+ },
  "function-signatures/math/functions/generate_laplace_options.stan": {
   "cause": "generate_laplace_options, which returns a tuple, is not supported yet | in: (UTuple (UVector UReal UInt UInt UInt UInt))",
   "status": "unsupported"

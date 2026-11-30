@@ -47,13 +47,15 @@ void store_output(KernelCtx& ctx, const R& result) {
   }
 }
 
-template <typename Op>
+template <typename Op, bool NeedsVarForward = false>
 void library_fwd(KernelCtx& ctx) {
-  if ((ctx.variant & kMatrixActiveForward) && !values_only(ctx)) {
-    stan::math::nested_rev_autodiff nested;
-    auto xs = load_inputs<var>(ctx);
-    store_output(ctx, Op::template call<var>(ctx, xs));
-    return;
+  if constexpr (NeedsVarForward) {
+    if ((ctx.variant & kMatrixActiveForward) && !values_only(ctx)) {
+      stan::math::nested_rev_autodiff nested;
+      auto xs = load_inputs<var>(ctx);
+      store_output(ctx, Op::template call<var>(ctx, xs));
+      return;
+    }
   }
   auto xs = load_inputs<double>(ctx);
   store_output(ctx, Op::template call<double>(ctx, xs));
@@ -64,9 +66,10 @@ void library_bwd(KernelCtx& ctx) {
   nary_bwd(ctx, [&ctx](auto& xs) { return Op::template call<var>(ctx, xs); });
 }
 
-template <typename Op>
+template <typename Op, bool NeedsVarForward = false>
 void register_library(uint16_t opcode) {
-  register_kernel(opcode, Kernel{library_fwd<Op>, library_bwd<Op>, nullptr});
+  register_kernel(opcode, Kernel{library_fwd<Op, NeedsVarForward>,
+                                 library_bwd<Op>, nullptr});
 }
 
 template <typename S>
@@ -357,12 +360,6 @@ void packed_fwd(KernelCtx& ctx) {
       std::copy(v.data(), v.data() + v.size(), ctx.out.data + offset);
     });
   };
-  if ((ctx.variant & kMatrixActiveForward) && !values_only(ctx)) {
-    stan::math::nested_rev_autodiff nested;
-    auto xs = load_inputs<var>(ctx);
-    store(Op::template call<var>(ctx, xs));
-    return;
-  }
   auto xs = load_inputs<double>(ctx);
   store(Op::template call<double>(ctx, xs));
 }
@@ -416,20 +413,91 @@ struct SvdOp {
   }
 };
 
+void log_det_spd_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.idata[0];
+  if (n == 0) {
+    ctx.out.data[0] = 0.0;
+    return;
+  }
+  const Eigen::Map<const Mat<double>> a(ctx.in[0].data, n, n);
+  stan::math::check_symmetric("log_determinant", "M", a);
+  const auto ldlt = a.ldlt();
+  if (ldlt.info() != Eigen::Success) {
+    constexpr double y = 0;
+    stan::math::throw_domain_error("log_determinant_spd", "matrix argument", y,
+                                   "failed LDLT factorization");
+  }
+  if (ldlt.isNegative() || (ldlt.vectorD().array() <= 1e-16).any()) {
+    constexpr double y = 0;
+    stan::math::throw_domain_error("log_determinant_spd", "matrix argument", y,
+                                   "matrix is negative definite");
+  }
+  ctx.out.data[0] = ldlt.vectorD().array().log().sum();
+}
+void log_det_spd_bwd(KernelCtx& ctx) {
+  if (ctx.in_adj[0].data == nullptr) return;
+  const int64_t n = ctx.idata[0];
+  if (n == 0) return;
+  const Eigen::Map<const Mat<double>> a(ctx.in[0].data, n, n);
+  const auto ldlt = a.ldlt();
+  if (ldlt.info() != Eigen::Success || !std::isfinite(ctx.out_adj)) {
+    library_bwd<LogDeterminantSpdOp>(ctx);
+    return;
+  }
+  Mat<double> inv_a = Mat<double>::Identity(n, n);
+  ldlt.solveInPlace(inv_a);
+  if (!inv_a.allFinite()) {
+    library_bwd<LogDeterminantSpdOp>(ctx);
+    return;
+  }
+  MapMat<double>(ctx.in_adj[0].data, n, n) += ctx.out_adj * inv_a.transpose();
+}
+
+void trace_fwd(KernelCtx& ctx) {
+  const int64_t r = ctx.idata[0], c = ctx.idata[1];
+  const int64_t k = std::min(r, c);
+  double acc = 0.0;
+  for (int64_t i = 0; i < k; ++i) acc += ctx.in[0].data[i * r + i];
+  ctx.out.data[0] = acc;
+}
+void trace_bwd(KernelCtx& ctx) {
+  if (ctx.in_adj[0].data == nullptr) return;
+  const int64_t r = ctx.idata[0], c = ctx.idata[1];
+  const int64_t k = std::min(r, c);
+  for (int64_t i = 0; i < k; ++i) ctx.in_adj[0].data[i * r + i] += ctx.out_adj;
+}
+
+void norm2_fwd(KernelCtx& ctx) {
+  ctx.out.data[0] = stan::math::norm2(
+      Eigen::Map<const Vec<double>>(ctx.in[0].data, ctx.in[0].len));
+}
+void norm2_bwd(KernelCtx& ctx) {
+  if (ctx.in_adj[0].data == nullptr) return;
+  const int64_t n = ctx.in[0].len;
+  const double v = ctx.out.data[0];
+  if (!std::isnormal(v) || !std::isfinite(ctx.out_adj)) {
+    library_bwd<Norm2Op>(ctx);
+    return;
+  }
+  const double scale = ctx.out_adj / v;
+  for (int64_t i = 0; i < n; ++i)
+    ctx.in_adj[0].data[i] += scale * ctx.in[0].data[i];
+}
+
 }  // namespace
 
 void register_library_kernels() {
   register_kernel(OP_QUANTILE, Kernel{quantile_fwd, quantile_bwd, nullptr});
   register_library<CsrMatrixTimesVectorOp>(OP_CSR_MATRIX_TIMES_VECTOR);
   register_library<CsrToDenseMatrixOp>(OP_CSR_TO_DENSE_MATRIX);
-  register_library<GaussianDlmObsOp>(OP_GAUSSIAN_DLM_OBS_LPDF);
+  register_library<GaussianDlmObsOp, true>(OP_GAUSSIAN_DLM_OBS_LPDF);
   register_library<LogMixVecOp>(OP_LOG_MIX_VEC);
   register_library<HmmMarginalOp>(OP_HMM_MARGINAL);
   register_library<HmmHiddenStateProbOp>(OP_HMM_HIDDEN_STATE_PROB);
   register_library<TraceDotOp>(OP_TRACE_DOT);
-  register_library<TraceOp>(OP_TRACE);
+  register_kernel(OP_TRACE, Kernel{trace_fwd, trace_bwd, nullptr});
   register_library<Norm1Op>(OP_NORM1);
-  register_library<Norm2Op>(OP_NORM2);
+  register_kernel(OP_NORM2, Kernel{norm2_fwd, norm2_bwd, nullptr});
   register_library<DistanceOp>(OP_DISTANCE);
   register_library<IncBetaOp>(OP_INC_BETA);
   register_library<InvIncBetaOp>(OP_INV_INC_BETA);
@@ -437,7 +505,8 @@ void register_library_kernels() {
   register_library<Hypergeometric3F2Op>(OP_HYPERGEOMETRIC_3F2);
   register_library<HypergeometricPFqOp>(OP_HYPERGEOMETRIC_PFQ);
   register_library<DeterminantOp>(OP_DETERMINANT);
-  register_library<LogDeterminantSpdOp>(OP_LOG_DETERMINANT_SPD);
+  register_kernel(OP_LOG_DETERMINANT_SPD,
+                  Kernel{log_det_spd_fwd, log_det_spd_bwd, nullptr});
   register_library<Chol2invOp>(OP_CHOL2INV);
   register_library<GeneralizedInverseOp>(OP_GENERALIZED_INVERSE);
   register_library<QrQOp>(OP_QR_Q);

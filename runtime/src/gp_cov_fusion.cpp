@@ -13,9 +13,8 @@ int fuse_gp_diagonal_updates(Graph& g, const std::vector<int>& roots) {
     // The fused op keeps the variant, so a per-dimension length scale stays
     // one.
     const GpCovMode mode = GpCovMode::of(op.variant);
-    return mode.family != kGpExpQuad && !mode.cross &&
-           op.n_in == gp_cov_jitter_input(mode.family) && op.n_idata == 2 &&
-           op.idata[0] > 0;
+    return !mode.cross && op.n_in == gp_cov_jitter_input(mode.family) &&
+           op.n_idata == 2 && op.idata[0] > 0;
   };
   if (std::none_of(g.ops.begin(), g.ops.end(), candidate)) return 0;
 
@@ -43,18 +42,21 @@ int fuse_gp_diagonal_updates(Graph& g, const std::vector<int>& roots) {
       const Op& add = g.ops[i + 2 + 3 * d];
       const Op& write = g.ops[i + 3 + 3 * d];
       const int64_t diagonal = d * (n + 1);
+      const bool lhs_read = add.n_in == 2 && add.in[0] == read.out;
+      const bool rhs_read = add.n_in == 2 && add.in[1] == read.out;
       valid = current >= 0 && uses[(size_t)current] == 2 &&
               writes[(size_t)current] == 1 && read.opcode == OP_INDEX &&
               read.n_in == 1 && read.in[0] == current && read.n_idata == 1 &&
               read.idata[0] == diagonal && read.out2 < 0 &&
-              add.opcode == OP_ADD && add.n_in == 2 && add.in[0] == read.out &&
+              add.opcode == OP_ADD && add.n_in == 2 && (lhs_read || rhs_read) &&
               add.out2 < 0 && write.opcode == OP_SET_INDEX && write.n_in == 2 &&
               write.in[0] == current && write.in[1] == add.out &&
               write.out != current && write.out2 < 0 && write.n_idata == 1 &&
               write.idata[0] == diagonal;
       if (!valid) break;
-      if (jitter < 0) jitter = add.in[1];
-      valid = add.in[1] == jitter && g.slots[(size_t)jitter].len == 1 &&
+      const int other = lhs_read ? add.in[1] : add.in[0];
+      if (jitter < 0) jitter = other;
+      valid = other == jitter && g.slots[(size_t)jitter].len == 1 &&
               g.slots[(size_t)read.out].len == 1 &&
               g.slots[(size_t)add.out].len == 1 &&
               uses[(size_t)read.out] == 1 && uses[(size_t)add.out] == 1 &&

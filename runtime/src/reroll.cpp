@@ -1015,8 +1015,18 @@ RerollStats reroll(Graph& g,
               has_op_trait(t0.opcode, op_trait::kRerollWidenable))
             continue;
           const Op& t1 = op_at(p, base + 1);
-          for (int j = 0; j < t0.n_in; ++j)
-            if (t0.in[j] != t1.in[j]) return true;
+          for (int j = 0; j < t0.n_in; ++j) {
+            if (t0.in[j] == t1.in[j]) continue;
+            bool lane_local = false;
+            for (int q = 0; q < p; ++q) {
+              if (op_at(q, base).out == t0.in[j] &&
+                  op_at(q, base + 1).out == t1.in[j]) {
+                lane_local = true;
+                break;
+              }
+            }
+            if (!lane_local) return true;
+          }
         }
         return false;
       };
