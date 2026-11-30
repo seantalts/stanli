@@ -19,6 +19,7 @@ on:
       - 'compiler/js/**'
       - 'compiler/ocaml/**'
       - 'runtime/include/stanli/capi.h'
+      - 'tools/check_r_capi_copy.sh'
       - 'tools/dev_setup.sh'
       - 'deps/pins.env'
       - 'tools/stanc_embed/**'
@@ -29,6 +30,7 @@ on:
       - 'compiler/js/**'
       - 'compiler/ocaml/**'
       - 'runtime/include/stanli/capi.h'
+      - 'tools/check_r_capi_copy.sh'
       - 'tools/dev_setup.sh'
       - 'deps/pins.env'
       - 'tools/stanc_embed/**'
@@ -43,16 +45,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Two constants that must agree and live in different languages in
-  # different directories. The runtime and the R bridge are separately
+  # The R bridge compiles against its own copy of capi.h, because the
+  # package builds from r/ alone. The runtime and the R bridge are separately
   # versioned artifacts -- one is downloaded, the other is installed with
-  # the R package --
-  # so the bridge refuses to bind when the numbers disagree at runtime.
-  # That guard is only as good as the number it compares against, and
-  # bumping capi.h without bridge.c would make it accept a runtime it
-  # should reject.
+  # the R package -- so the bridge refuses to bind a runtime whose ABI
+  # version differs from the copy's. A stale copy would make it accept a
+  # runtime it should reject, and call functions through the wrong types.
   abi:
-    name: the ABI constants agree
+    name: the R package's copy of capi.h is current
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -60,13 +60,7 @@ jobs:
 
       - uses: ./.github/actions/pins
 
-      - run: |
-          rt=$(sed -n 's/^#define STANLI_ABI_VERSION \([0-9]*\).*/\1/p' \
-               runtime/include/stanli/capi.h)
-          r=$(sed -n 's/^#define STANLI_R_ABI_VERSION \([0-9]*\).*/\1/p' \
-              r/src/bridge.c)
-          echo "runtime ${rt:-<none>}, R bridge ${r:-<none>}"
-          [ -n "$rt" ] && [ "$rt" = "$r" ]
+      - run: bash tools/check_r_capi_copy.sh
 
       - name: Verify the bundled JavaScript compiler provenance
         run: bash tools/check_bundled_stanc_js.sh

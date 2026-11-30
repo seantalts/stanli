@@ -78,6 +78,7 @@ test_that("a dev runtime that is not published explains why", {
 })
 
 test_that("the pinned runtime is found first, then the dev one", {
+  skip_if_runtime_bundled()
   restore <- use_temp_cache()
   on.exit(restore(), add = TRUE)
   pinned <- file.path(stanli:::runtime_cache_dir(), stanli:::runtime_filename())
@@ -105,6 +106,7 @@ fake_download <- function(log) {
 }
 
 test_that("installing dev replaces the pinned runtime and records its tag", {
+  skip_if_runtime_bundled()
   restore <- use_temp_cache()
   on.exit(restore(), add = TRUE)
   log <- tempfile()
@@ -153,6 +155,7 @@ mock_loaded_session <- function(log, windows, env = parent.frame()) {
 }
 
 test_that("installing into a session that has a runtime loaded says to restart", {
+  skip_if_runtime_bundled()
   restore <- use_temp_cache()
   on.exit(restore(), add = TRUE)
   mock_loaded_session(tempfile(), windows = FALSE)
@@ -168,6 +171,7 @@ test_that("installing into a session that has a runtime loaded says to restart",
 })
 
 test_that("on Windows, replacing a loaded runtime stops before downloading", {
+  skip_if_runtime_bundled()
   restore <- use_temp_cache()
   on.exit(restore(), add = TRUE)
   log <- tempfile()
@@ -192,6 +196,7 @@ test_that("on Windows, replacing a loaded runtime stops before downloading", {
 })
 
 test_that("\"latest\" is still refused", {
+  skip_if_runtime_bundled()
   restore <- use_temp_cache()
   on.exit(restore(), add = TRUE)
   expect_error(stanli_install("latest"), "pairs with")

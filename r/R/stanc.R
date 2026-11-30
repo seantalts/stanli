@@ -7,14 +7,14 @@
 # When it does not (a source build without embedding), native hosts
 # first use the stanli-compile executable beside the runtime, which emits
 # portable MIR through the shared OCaml pipeline. Without it, the fallback is
-# the same compiler built to JavaScript and run through V8. js_of_ocaml turns
-# the OCaml into one
+# the same compiler built to JavaScript and run through V8, or through
+# QuickJSR when V8 is not installed. js_of_ocaml turns the OCaml into one
 # 3.0 MB file with no toolchain or platform-specific binary, and the same
 # artifact can execute inside webR. CI checks that this generated file comes
 # from the exact configured stanc3 source revision, and the R tests compile
 # both valid and invalid models through it on every supported host.
 #
-# Under webR there is no V8 package and no process to run a binary in,
+# Under webR there is no JavaScript package and no process to run a binary in,
 # but the host already IS a JavaScript engine: the webr support
 # package's eval_js() evaluates in the worker's global scope, and the
 # same bundled stanc.js defines stanli_compile() there once per session.
@@ -97,71 +97,98 @@ stanc_js_path <- function() {
   system.file("js", "stanc.js", package = "stanli")
 }
 
-# One V8 context per session: loading 3.0 MB of JavaScript takes a moment
-# and the compiler is stateless afterwards.
-stanc_js <- function() {
-  if (!is.null(stanc_js_ctx$ctx)) return(stanc_js_ctx$ctx)
-  if (!requireNamespace("V8", quietly = TRUE))
-    stop("compiling Stan source needs either a runtime with the embedded ",
-         "compiler, the stanli-compile executable beside the runtime, or the ",
-         "V8 package for the bundled JavaScript compiler.", call. = FALSE)
+# The JavaScript engines that can run stanc.js, in the order they are tried.
+# QuickJSR is much smaller than V8 and needs no system library.
+js_engines <- c("V8", "QuickJSR")
+
+default_js_engine <- function(
+    installed = function(pkg) requireNamespace(pkg, quietly = TRUE)) {
+  for (engine in js_engines) if (installed(engine)) return(engine)
+  stop("compiling Stan source needs either a runtime with the embedded ",
+       "compiler, the stanli-compile executable beside the runtime, or the ",
+       "V8 or QuickJSR package for the bundled JavaScript compiler.",
+       call. = FALSE)
+}
+
+# Takes the request as one JSON string and returns the outcome as one JSON
+# string, so that neither engine's conversion of R values is involved. The
+# export is looked up on every call.
+js_compile_wrapper <- "globalThis.__stanli_r_compile = function (request) {
+  var q = JSON.parse(request);
+  function exported(name) {
+    if (Object.prototype.hasOwnProperty.call(globalThis, name))
+      return {present: true, value: globalThis[name]};
+    var common = globalThis.module && globalThis.module.exports;
+    if (common && Object.prototype.hasOwnProperty.call(common, name))
+      return {present: true, value: common[name]};
+    return {present: false, value: null};
+  }
+  var name = q.fast ? 'stanli_compile_fast' : 'stanli_compile';
+  var found = exported(name);
+  if (!found.present)
+    return JSON.stringify({e: q.fast
+                                ? 'fast_math needs a stanc.js with the ' +
+                                  'stanli_compile_fast export'
+                                : 'no stanli_compile() export',
+                           c: 'JavaScript compiler'});
+  var compile = found.value;
+  if (typeof compile !== 'function')
+    return JSON.stringify({e: 'export is not a function', c: name});
+  try {
+    var r = q.named ? compile(q.name, q.src, q.includes, q.file)
+                    : compile(q.name, q.src, q.includes);
+    if (!r || typeof r !== 'object')
+      return JSON.stringify({e: 'compiler returned no result object', c: name});
+    if (r.errors) return JSON.stringify({e: String(r.errors), c: name});
+    if (typeof r.result === 'undefined')
+      return JSON.stringify({e: 'compiler returned no MIR', c: name});
+    return JSON.stringify({r: String(r.result), c: name,
+                           w: (r.warnings || []).map(String)});
+  } catch (e) {
+    return JSON.stringify({e: String(e), c: name});
+  }
+};"
+
+# Defines the wrapper in ctx, a context of the given engine, and caches the
+# function that calls it as the session's compiler for that engine.
+js_compiler_init <- function(engine, ctx) {
+  if (identical(engine, "V8")) ctx$eval(js_compile_wrapper)
+  else ctx$source(code = js_compile_wrapper)
+  compile <- function(request) ctx$call("__stanli_r_compile", request)
+  if (is.null(stanc_js_ctx$compilers)) stanc_js_ctx$compilers <- list()
+  stanc_js_ctx$compilers[[engine]] <- compile
+  compile
+}
+
+# One context per engine per session: loading 3.0 MB of JavaScript takes a
+# moment and the compiler is stateless afterwards.
+js_compiler <- function(engine = NULL) {
+  if (is.null(engine)) engine <- default_js_engine()
+  cached <- stanc_js_ctx$compilers[[engine]]
+  if (!is.null(cached)) return(cached)
   js <- stanc_js_path()
   if (!nzchar(js) || !file.exists(js))
     stop("the bundled stanc.js is missing from the installed package",
          call. = FALSE)
-  ctx <- V8::v8()
+  ctx <- if (identical(engine, "V8")) V8::v8() else
+    QuickJSR::JSContext$new(stack_size = 0)
   ctx$source(js)
-  stanc_js_ctx$ctx <- ctx
-  ctx
+  js_compiler_init(engine, ctx)
 }
 
+# `engine` is for tests; by default the first installed engine is used.
 mir_from_js <- function(code, name = "stanli_model", include_paths = character(),
-                        fast_math = FALSE, file = NULL) {
-  ctx <- stanc_js()
-  ctx$assign("stanli_fast", isTRUE(fast_math))
-  ctx$assign("stanli_src", enc2utf8(code))
-  ctx$assign("stanli_name", name)
-  ctx$assign("stanli_includes", stan_include_sources(code, include_paths))
-  ctx$assign("stanli_named", !is.null(file))
-  ctx$assign("stanli_file", if (is.null(file)) "" else enc2utf8(file))
-  out <- ctx$eval(
-    "(function () {
-       function exported(name) {
-         if (Object.prototype.hasOwnProperty.call(globalThis, name))
-           return {present: true, value: globalThis[name]};
-         var common = globalThis.module && globalThis.module.exports;
-         if (common && Object.prototype.hasOwnProperty.call(common, name))
-           return {present: true, value: common[name]};
-         return {present: false, value: null};
-       }
-       var name = stanli_fast ? 'stanli_compile_fast' : 'stanli_compile';
-       var found = exported(name);
-       if (!found.present)
-         return JSON.stringify({e: stanli_fast
-                                     ? 'fast_math needs a stanc.js with the ' +
-                                       'stanli_compile_fast export'
-                                     : 'no stanli_compile() export',
-                                c: 'JavaScript compiler'});
-       var compile = found.value;
-       if (typeof compile !== 'function')
-         return JSON.stringify({e: 'export is not a function', c: name});
-       try {
-         var r = stanli_named
-           ? compile(stanli_name, stanli_src, stanli_includes, stanli_file)
-           : compile(stanli_name, stanli_src, stanli_includes);
-         if (!r || typeof r !== 'object')
-           return JSON.stringify({e: 'compiler returned no result object',
-                                  c: name});
-         if (r.errors)
-           return JSON.stringify({e: String(r.errors), c: name});
-         if (typeof r.result === 'undefined')
-           return JSON.stringify({e: 'compiler returned no MIR', c: name});
-         return JSON.stringify({r: String(r.result), c: name,
-                                w: (r.warnings || []).map(String)});
-       } catch (e) {
-         return JSON.stringify({e: String(e), c: name});
-       }
-     })()")
+                        fast_math = FALSE, file = NULL, engine = NULL) {
+  compile <- js_compiler(engine)
+  includes <- stan_include_sources(code, include_paths)
+  # An empty list would become a JSON array.
+  if (!length(includes)) includes <- structure(list(), names = character())
+  request <- jsonlite::toJSON(
+    list(fast = isTRUE(fast_math), src = enc2utf8(code),
+         name = enc2utf8(name), includes = includes, named = !is.null(file),
+         file = if (is.null(file)) "" else enc2utf8(file)),
+    auto_unbox = TRUE)
+  out <- compile(as.character(request))
   parsed <- jsonlite::fromJSON(out, simplifyVector = TRUE)
   if (!is.null(parsed$e))
     stop(parsed$c, ": ", paste(parsed$e, collapse = "\n"), call. = FALSE)
@@ -172,6 +199,8 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
 # The stanli-compile executable beside the runtime, or NULL. It is only
 # looked for there: its output is a versioned stanli/runtime contract, so an
 # unrelated stanli-compile on PATH must not pair with this library.
+# docs/stanli-compile.md describes the command line that mir_from_binary()
+# uses, for builds that supply their own compiler.
 # Not under webR: there are no processes to run.
 find_native_compiler <- function(
     sysname = Sys.info()[["sysname"]],

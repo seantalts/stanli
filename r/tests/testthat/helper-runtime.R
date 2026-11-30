@@ -10,6 +10,14 @@ skip_without_runtime <- function(available = stanli_available()) {
   skip("no stanli runtime installed")
 }
 
+# A build that ships its runtime in inst/runtime/ always loads that one, so
+# tests that install into or read from the user cache do not apply to it.
+skip_if_runtime_bundled <- function(
+    bundled = nzchar(system.file("runtime", stanli:::runtime_filename(),
+                                 package = "stanli"))) {
+  skip_if(bundled, "this build bundles its runtime, so the user cache is unused")
+}
+
 # STANLI_REQUIRE_NUTPIER=1 does the same for nutpieR.
 skip_without_nutpie <- function(
     installed = requireNamespace("nutpieR", quietly = TRUE)) {

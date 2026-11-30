@@ -22,6 +22,11 @@
 #include <R.h>
 #include <Rinternals.h>
 
+/* A copy of runtime/include/stanli/capi.h, because the package builds from
+ * r/ alone. tools/check_r_capi_copy.sh fails CI when the two differ. Every
+ * function pointer below takes its type from this header. */
+#include "stanli_capi.h"
+
 /* The four dynamic-loading calls this file makes, on both families.
  * Windows has no dlfcn.h -- R's own installer spells it LoadLibrary --
  * and the R side already knew to go looking for stanli.dll, so without
@@ -61,12 +66,6 @@ static const char* dl_error(void) {
 }
 #endif
 
-/* Must equal STANLI_ABI_VERSION in runtime/include/stanli/capi.h. The
- * runtime reports its own through stanli_abi_version(), and
- * stanli_bridge_load() refuses to bind when the two disagree -- see
- * there for why a mismatch cannot be allowed to proceed. */
-#define STANLI_R_ABI_VERSION 7
-
 /* stanli_install() can only fetch the runtime of the release this package
  * pins, so reinstalling it never fixes a runtime older than the package.
  * That happens when the package comes from a commit newer than the release
@@ -78,341 +77,123 @@ static const char* dl_error(void) {
   "\"https://seantalts.r-universe.dev\"), or build the runtime from source " \
   "and set STANLI_RUNTIME to it."
 
-/* Mirrors stanli_sample_opts in runtime/include/stanli/capi.h. Field
- * order and types must match exactly; R never sees this struct, but a
- * mismatch would be a silent misread rather than an error. */
-typedef struct {
-  uint32_t seed;
-  int chains;
-  int chain_id;
-  int warmup;
-  int samples;
-  int thin;
-  double delta;
-  int max_depth;
-  int save_warmup;
-  double init_radius;
-  const double* inits;
-  int num_threads;
-  const uint8_t* const* resume_in;
-  const size_t* resume_in_len;
-  uint8_t* resume_out;
-} stanli_sample_opts;
-
-/* Mirrors stanli_laplace_whiten_opts and stanli_whitening_report. */
-typedef struct {
-  uint32_t seed;
-  int max_outer;
-  int inner_iter;
-  double pattern_tolerance;
-  double threshold;
-  int repair;
-  double clip;
-  int dense_pattern;
-  int dense_hessian;
-  int keep_precision;
-} stanli_laplace_whiten_opts;
-typedef struct {
-  int64_t n;
-  int64_t n_latent;
-  int64_t n_theta;
-  int64_t nnz;
-  int64_t rank;
-  int64_t n_clipped;
-  int has_spectrum;
-  double min_eigenvalue;
-  double max_eigenvalue;
-  int64_t n_colors;
-  int64_t pattern_gradients;
-  int64_t marginal_gradients;
-  int64_t final_gradients;
-  int64_t outer_iterations;
-  int64_t outer_evaluations;
-  int pattern_fallback;
-  int has_precision;
-} stanli_whitening_report;
-
-/* Mirrors the per-chain result struct of stanli_sample_multi_metric. */
-typedef struct {
-  double warmup_seconds;
-  double sampling_seconds;
-  int64_t n_divergent;
-  int64_t n_max_treedepth;
-} stanli_sample_report;
-
-/* Mirrors stanli_metric_opts, the options of stanli_sample_multi_metric. */
-typedef struct {
-  int metric;
-  const double* inv_metric;
-  double step_size;
-  int adapt_engaged;
-  int adapt_metric;
-  double* adapted_step_size;
-  double* adapted_inv_metric;
-} stanli_metric_opts;
-
-typedef void (*stanli_sample_progress_cb)(int32_t, int64_t, int64_t, int32_t,
-                                          int64_t, int64_t, void*);
-typedef void (*stanli_path_cb)(int32_t, double, void*);
-typedef int (*stanli_sample_poll_cb)(void*);
-typedef void (*stanli_draw_cb)(int32_t, int32_t, void*);
-
-typedef struct {
-  uint32_t seed;
-  int chain_id;
-  int iter;
-  int jacobian;
-  double init_alpha;
-  double tol_obj;
-  double tol_rel_obj;
-  double tol_grad;
-  double tol_rel_grad;
-  double tol_param;
-  int history_size;
-  double init_radius;
-  const double* init;
-} stanli_optimize_opts;
-
-/* Mirrors of the option structs of the other inference algorithms in
- * runtime/include/stanli/capi.h. As with the two above, field order and
- * types must match exactly. Each is filled by the runtime's own _init
- * function before any field is set. */
-typedef struct {
-  uint32_t seed;
-  int chains;
-  int chain_id;
-  int samples;
-  int thin;
-  double init_radius;
-  const double* inits;
-  int refresh;
-} stanli_fixed_param_opts;
-
-typedef struct {
-  uint32_t seed;
-  int draws;
-  int jacobian;
-  int calculate_lp;
-  int refresh;
-} stanli_laplace_opts;
-
-typedef struct {
-  uint32_t seed;
-  int chain_id;
-  int num_paths;
-  int num_draws;
-  int num_psis_draws;
-  int num_elbo_draws;
-  int max_lbfgs_iters;
-  int history_size;
-  double init_alpha;
-  double tol_obj;
-  double tol_rel_obj;
-  double tol_grad;
-  double tol_rel_grad;
-  double tol_param;
-  double init_radius;
-  const double* inits;
-  int psis_resample;
-  int calculate_lp;
-  int refresh;
-} stanli_pathfinder_opts;
-
-typedef struct {
-  uint32_t seed;
-  int chain_id;
-  int algorithm;
-  int iter;
-  int grad_samples;
-  int elbo_samples;
-  double eta;
-  int adapt_engaged;
-  int adapt_iter;
-  double tol_rel_obj;
-  int eval_elbo;
-  int output_samples;
-  double init_radius;
-  const double* init;
-} stanli_variational_opts;
-
-typedef void (*stanli_log_cb)(int32_t, const char*, void*);
-
 static void* g_lib = NULL;
 
 /* Every entry point the R side uses. */
-static int (*p_abi_version)(void);
-static int (*p_reduce_sum_count)(const void*);
-static int64_t (*p_n_reduce_sum_fallbacks)(const void*);
-static const char* (*p_reduce_sum_fallback)(const void*, int64_t);
-/* Mirrors stanli_model_opts. */
-typedef struct {
-  uint32_t seed;
-  int threads_per_chain;
-  int fast_math;
-  int allow_interpreter;
-  int execution_report;
-  int parallel_write_array;
-  int parallel_blas;
-} stanli_model_opts;
-/* Mirrors stanli_field_layout. */
-typedef struct {
-  const char* type;
-  const char* field;
-  size_t offset;
-  size_t size;
-  size_t type_size;
-} field_layout;
-static int64_t (*p_n_field_layouts)(void);
-static const field_layout* (*p_field_layouts)(void);
-static void* (*p_model_new_with_opts)(const char*, const char*,
-                                      const stanli_model_opts*, char*, size_t);
-static void* (*p_model_new_from_stan_named)(const char*, const char*,
-                                            const char*,
-                                            const stanli_model_opts*, char*,
-                                            size_t);
-static void* (*p_compile_stan)(const char*, const char*, const char* const*,
-                               size_t, int);
+static __typeof__(stanli_abi_version)* p_abi_version;
+static __typeof__(stanli_reduce_sum_count)* p_reduce_sum_count;
+static __typeof__(stanli_n_reduce_sum_fallbacks)* p_n_reduce_sum_fallbacks;
+static __typeof__(stanli_reduce_sum_fallback)* p_reduce_sum_fallback;
+static __typeof__(stanli_n_field_layouts)* p_n_field_layouts;
+static __typeof__(stanli_field_layouts)* p_field_layouts;
+static __typeof__(stanli_model_new_with_opts)* p_model_new_with_opts;
+static __typeof__(stanli_model_new_from_stan_named)*
+    p_model_new_from_stan_named;
+static __typeof__(stanli_compile_stan)* p_compile_stan;
 /* Optional: runtimes before stanli_compile_stan_for_model and the data
  * declarations fall back to stanli_compile_stan and to writing data
  * without its declarations. */
-static void* (*p_compile_stan_for_model)(const char*, const char*,
-                                         const char* const*, size_t, int);
-static void* (*p_data_declarations_new)(const char*, char*, size_t);
-static void* (*p_parameter_declarations_new)(const char*, char*, size_t);
-static void (*p_data_declarations_free)(void*);
-static int64_t (*p_data_declarations_n)(const void*);
-static const char* (*p_data_declaration_name)(const void*, int64_t);
-static int64_t (*p_data_declaration_type)(const void*, int64_t);
-static int (*p_type_kind_of)(const void*, int64_t);
-static int64_t (*p_type_n_dims)(const void*, int64_t);
-static int64_t (*p_type_dim)(const void*, int64_t, int64_t);
-static int64_t (*p_type_n_parts)(const void*, int64_t);
-static int64_t (*p_type_part)(const void*, int64_t, int64_t);
-static const char* (*p_compilation_mir)(const void*);
-static const char* (*p_compilation_error)(const void*);
-static int64_t (*p_compilation_n_messages)(const void*);
-static int (*p_compilation_message_kind)(const void*, int64_t);
-static const char* (*p_compilation_message)(const void*, int64_t);
-static void (*p_compilation_free)(void*);
-static int64_t (*p_model_n_compiler_messages)(const void*);
-static int (*p_model_compiler_message_kind)(const void*, int64_t);
-static const char* (*p_model_compiler_message)(const void*, int64_t);
-static int64_t (*p_n_variables)(const void*, int);
-static const char* (*p_variable_name)(const void*, int, int64_t);
-static int64_t (*p_variable_n_dims)(const void*, int, int64_t);
-static int64_t (*p_variable_dim)(const void*, int, int64_t, int64_t);
-static int (*p_n_sampler_columns)(void);
-static int (*p_n_summary_stats)(void);
-static const char* (*p_summary_stat_name)(int);
-static void (*p_model_free)(void*);
-static int (*p_has_embedded_stanc)(void);
-static void (*p_string_free)(char*);
-static void (*p_capture_messages)(int);
-static char* (*p_take_messages)(void);
-static int (*p_exact_lp)(void);
-static int (*p_thread_safe)(void);
-static size_t (*p_resume_size)(const void*);
-static const char* (*p_build_id)(void);
-static char* (*p_bridgestan_data)(const char*, const char*, const char*, char*,
-                                  size_t);
-static int64_t (*p_n_unconstrained)(const void*);
-static int (*p_grad_err)(void*, const double*, double*, double*, char*, size_t);
-static int (*p_hessian_with_poll)(void*, const double*, double*, double*,
-                                  double*, stanli_sample_poll_cb, void*, int*,
-                                  char*, size_t);
+static __typeof__(stanli_compile_stan_for_model)* p_compile_stan_for_model;
+static __typeof__(stanli_data_declarations_new)* p_data_declarations_new;
+static __typeof__(stanli_parameter_declarations_new)*
+    p_parameter_declarations_new;
+static __typeof__(stanli_data_declarations_free)* p_data_declarations_free;
+static __typeof__(stanli_data_declarations_n)* p_data_declarations_n;
+static __typeof__(stanli_data_declaration_name)* p_data_declaration_name;
+static __typeof__(stanli_data_declaration_type)* p_data_declaration_type;
+static __typeof__(stanli_type_kind_of)* p_type_kind_of;
+static __typeof__(stanli_type_n_dims)* p_type_n_dims;
+static __typeof__(stanli_type_dim)* p_type_dim;
+static __typeof__(stanli_type_n_parts)* p_type_n_parts;
+static __typeof__(stanli_type_part)* p_type_part;
+static __typeof__(stanli_compilation_mir)* p_compilation_mir;
+static __typeof__(stanli_compilation_error)* p_compilation_error;
+static __typeof__(stanli_compilation_n_messages)* p_compilation_n_messages;
+static __typeof__(stanli_compilation_message_kind)* p_compilation_message_kind;
+static __typeof__(stanli_compilation_message)* p_compilation_message;
+static __typeof__(stanli_compilation_free)* p_compilation_free;
+static __typeof__(stanli_model_n_compiler_messages)*
+    p_model_n_compiler_messages;
+static __typeof__(stanli_model_compiler_message_kind)*
+    p_model_compiler_message_kind;
+static __typeof__(stanli_model_compiler_message)* p_model_compiler_message;
+static __typeof__(stanli_n_variables)* p_n_variables;
+static __typeof__(stanli_variable_name)* p_variable_name;
+static __typeof__(stanli_variable_n_dims)* p_variable_n_dims;
+static __typeof__(stanli_variable_dim)* p_variable_dim;
+static __typeof__(stanli_n_sampler_columns)* p_n_sampler_columns;
+static __typeof__(stanli_n_summary_stats)* p_n_summary_stats;
+static __typeof__(stanli_summary_stat_name)* p_summary_stat_name;
+static __typeof__(stanli_model_free)* p_model_free;
+static __typeof__(stanli_has_embedded_stanc)* p_has_embedded_stanc;
+static __typeof__(stanli_string_free)* p_string_free;
+static __typeof__(stanli_capture_messages)* p_capture_messages;
+static __typeof__(stanli_take_messages)* p_take_messages;
+static __typeof__(stanli_exact_lp)* p_exact_lp;
+static __typeof__(stanli_thread_safe)* p_thread_safe;
+static __typeof__(stanli_resume_size)* p_resume_size;
+static __typeof__(stanli_build_id)* p_build_id;
+static __typeof__(stanli_bridgestan_data)* p_bridgestan_data;
+static __typeof__(stanli_n_unconstrained)* p_n_unconstrained;
+static __typeof__(stanli_grad_err)* p_grad_err;
+static __typeof__(stanli_hessian_with_poll)* p_hessian_with_poll;
 
 /* Experimental Laplace whitening. Bound when the runtime has them; a runtime
  * from before they existed still loads and these calls say so. */
-static void* (*p_model_whiten_lowrank)(const void*, const double*, int64_t,
-                                       const int64_t*, const int64_t*,
-                                       const int64_t*, const double*, int64_t,
-                                       int64_t, const double*, const double*,
-                                       const double*, char*, size_t);
-static void (*p_laplace_whiten_opts_init)(stanli_laplace_whiten_opts*);
-static void* (*p_laplace_whiten)(void*, const double*, int64_t, const int64_t*,
-                                 const stanli_laplace_whiten_opts*,
-                                 int (*)(void*), void*, int*, char*, size_t);
-static void (*p_whitening_get_report)(const void*, stanli_whitening_report*);
-static void (*p_whitening_get_spec)(const void*, double*, int64_t*, int64_t*,
-                                    int64_t*, double*, double*, double*,
-                                    double*);
-static void (*p_whitening_get_theta)(const void*, double*, double*);
-static const char* (*p_whitening_outer_message)(const void*);
-static int64_t (*p_whitening_n_warnings)(const void*);
-static const char* (*p_whitening_warning)(const void*, int64_t);
-static void (*p_whitening_free)(void*);
-static int64_t (*p_n_param_blocks)(const void*);
-static const char* (*p_param_block_name)(const void*, int64_t);
-static int64_t (*p_param_block_size)(const void*, int64_t);
-static int64_t (*p_variable_n_annotations)(const void*, int, int64_t);
-static const char* (*p_variable_annotation)(const void*, int, int64_t, int64_t);
-static int (*p_unconstrain_inits)(void*, const char*, double*, char*, size_t);
-static int64_t (*p_n_constrained)(const void*);
-static const char* (*p_constrained_name)(const void*, int64_t);
-static int (*p_constrain)(void*, const double*, double*);
-static void (*p_sample_opts_init)(stanli_sample_opts*);
-static int64_t (*p_n_stored_draws)(const stanli_sample_opts*);
-static int (*p_sample_opts_check)(const stanli_sample_opts*, char*, size_t);
-static int (*p_sample_multi_metric)(void*, const stanli_sample_opts*,
-                                    const stanli_metric_opts*, int, double*,
-                                    double*, double*, stanli_sample_progress_cb,
-                                    void*, stanli_sample_poll_cb, void*, int*,
-                                    stanli_sample_report*, char*, size_t);
-static int (*p_sample_walnuts_stats_init)(void*, uint32_t, int, int, int,
-                                          double, double, const double*,
-                                          double*, double*, stanli_draw_cb,
-                                          void*, char*, size_t);
-static int (*p_pathfinder_inits_with_poll)(void*, uint32_t, int, int, int, int,
-                                           int, double, double*, stanli_path_cb,
-                                           void*, stanli_sample_poll_cb, void*,
-                                           int*, char*, size_t);
-static const char* (*p_sampler_column_name)(int);
-static int (*p_summary_stats)(const double*, int64_t, int64_t, int64_t,
-                              double*);
-static int64_t (*p_diagnose_text)(const double*, int64_t, int64_t, int64_t,
-                                  const char* const*, const double*, int, char*,
-                                  size_t);
-static int64_t (*p_sampling_warnings)(const stanli_sample_opts*,
-                                      const stanli_sample_report*,
-                                      const double*, char*, size_t);
-static int64_t (*p_wa_n_columns)(const void*);
-static int64_t (*p_n_output_columns)(const void*);
-static void (*p_wa_seed_chain)(void*, uint32_t, uint32_t);
-static int (*p_wa_row)(void*, const double*, double*);
-static const char* (*p_warnings)(const void*);
-static int (*p_transformed_data_rng)(const void*);
-static void (*p_optimize_opts_init)(stanli_optimize_opts*);
-static int (*p_optimize_with_poll)(void*, const stanli_optimize_opts*, double*,
-                                   double*, double*, stanli_sample_poll_cb,
-                                   void*, int*, char*, size_t);
+static __typeof__(stanli_model_whiten_lowrank)* p_model_whiten_lowrank;
+static __typeof__(stanli_laplace_whiten_opts_init)* p_laplace_whiten_opts_init;
+static __typeof__(stanli_laplace_whiten)* p_laplace_whiten;
+static __typeof__(stanli_whitening_get_report)* p_whitening_get_report;
+static __typeof__(stanli_whitening_get_spec)* p_whitening_get_spec;
+static __typeof__(stanli_whitening_get_theta)* p_whitening_get_theta;
+static __typeof__(stanli_whitening_outer_message)* p_whitening_outer_message;
+static __typeof__(stanli_whitening_n_warnings)* p_whitening_n_warnings;
+static __typeof__(stanli_whitening_warning)* p_whitening_warning;
+static __typeof__(stanli_whitening_free)* p_whitening_free;
+static __typeof__(stanli_n_param_blocks)* p_n_param_blocks;
+static __typeof__(stanli_param_block_name)* p_param_block_name;
+static __typeof__(stanli_param_block_size)* p_param_block_size;
+static __typeof__(stanli_variable_n_annotations)* p_variable_n_annotations;
+static __typeof__(stanli_variable_annotation)* p_variable_annotation;
+static __typeof__(stanli_unconstrain_inits)* p_unconstrain_inits;
+static __typeof__(stanli_n_constrained)* p_n_constrained;
+static __typeof__(stanli_constrained_name)* p_constrained_name;
+static __typeof__(stanli_constrain)* p_constrain;
+static __typeof__(stanli_sample_opts_init)* p_sample_opts_init;
+static __typeof__(stanli_n_stored_draws)* p_n_stored_draws;
+static __typeof__(stanli_sample_opts_check)* p_sample_opts_check;
+static __typeof__(stanli_sample_multi_metric)* p_sample_multi_metric;
+static __typeof__(stanli_sample_walnuts_stats_init)*
+    p_sample_walnuts_stats_init;
+static __typeof__(stanli_pathfinder_inits_with_poll)*
+    p_pathfinder_inits_with_poll;
+static __typeof__(stanli_sampler_column_name)* p_sampler_column_name;
+static __typeof__(stanli_summary_stats)* p_summary_stats;
+static __typeof__(stanli_diagnose_text)* p_diagnose_text;
+static __typeof__(stanli_sampling_warnings)* p_sampling_warnings;
+static __typeof__(stanli_wa_n_columns)* p_wa_n_columns;
+static __typeof__(stanli_n_output_columns)* p_n_output_columns;
+static __typeof__(stanli_wa_seed_chain)* p_wa_seed_chain;
+static __typeof__(stanli_wa_row)* p_wa_row;
+static __typeof__(stanli_warnings)* p_warnings;
+static __typeof__(stanli_transformed_data_rng)* p_transformed_data_rng;
+static __typeof__(stanli_optimize_opts_init)* p_optimize_opts_init;
+static __typeof__(stanli_optimize_with_poll)* p_optimize_with_poll;
 
-static void (*p_fixed_param_opts_init)(stanli_fixed_param_opts*);
-static int (*p_fixed_param_opts_check)(const stanli_fixed_param_opts*, char*,
-                                       size_t);
-static int64_t (*p_fixed_param_n_draws)(const stanli_fixed_param_opts*);
-static int (*p_fixed_param)(void*, const stanli_fixed_param_opts*, double*,
-                            double*, stanli_log_cb, void*,
-                            stanli_sample_poll_cb, void*, int*, char*, size_t);
-static void (*p_laplace_opts_init)(stanli_laplace_opts*);
-static int (*p_laplace_opts_check)(const stanli_laplace_opts*, char*, size_t);
-static int (*p_laplace_sample)(void*, const stanli_laplace_opts*, const double*,
-                               double*, double*, double*, stanli_log_cb, void*,
-                               stanli_sample_poll_cb, void*, int*, char*,
-                               size_t);
-static void (*p_pathfinder_opts_init)(stanli_pathfinder_opts*);
-static int (*p_pathfinder_opts_check)(const stanli_pathfinder_opts*, char*,
-                                      size_t);
-static int64_t (*p_pathfinder_max_draws)(const stanli_pathfinder_opts*);
-static int (*p_pathfinder)(void*, const stanli_pathfinder_opts*, double*,
-                           double*, double*, double*, int64_t*, stanli_log_cb,
-                           void*, stanli_sample_poll_cb, void*, int*, char*,
-                           size_t);
-static void (*p_variational_opts_init)(stanli_variational_opts*);
-static int (*p_variational_opts_check)(const stanli_variational_opts*, char*,
-                                       size_t);
-static int (*p_variational)(void*, const stanli_variational_opts*, double*,
-                            double*, double*, double*, stanli_log_cb, void*,
-                            stanli_sample_poll_cb, void*, int*, char*, size_t);
+static __typeof__(stanli_fixed_param_opts_init)* p_fixed_param_opts_init;
+static __typeof__(stanli_fixed_param_opts_check)* p_fixed_param_opts_check;
+static __typeof__(stanli_fixed_param_n_draws)* p_fixed_param_n_draws;
+static __typeof__(stanli_fixed_param)* p_fixed_param;
+static __typeof__(stanli_laplace_opts_init)* p_laplace_opts_init;
+static __typeof__(stanli_laplace_opts_check)* p_laplace_opts_check;
+static __typeof__(stanli_laplace_sample)* p_laplace_sample;
+static __typeof__(stanli_pathfinder_opts_init)* p_pathfinder_opts_init;
+static __typeof__(stanli_pathfinder_opts_check)* p_pathfinder_opts_check;
+static __typeof__(stanli_pathfinder_max_draws)* p_pathfinder_max_draws;
+static __typeof__(stanli_pathfinder)* p_pathfinder;
+static __typeof__(stanli_variational_opts_init)* p_variational_opts_init;
+static __typeof__(stanli_variational_opts_check)* p_variational_opts_check;
+static __typeof__(stanli_variational)* p_variational;
 
 #define BIND(fn, var)                                           \
   do {                                                          \
@@ -426,10 +207,10 @@ static int (*p_variational)(void*, const stanli_variational_opts*, double*,
 
 #define BIND_OPTIONAL(fn, var) *(void**)(&var) = dl_sym(g_lib, fn)
 
-/* The structs above against the runtime's own layout table. Returns the
- * name of the first struct that differs, or NULL. */
+/* The structs of stanli_capi.h against the runtime's own layout table.
+ * Returns the name of the first struct that differs, or NULL. */
 #define LAYOUT(T, f) {#T, #f, offsetof(T, f), sizeof(((T*)0)->f), sizeof(T)}
-static const field_layout k_layouts[] = {
+static const stanli_field_layout k_layouts[] = {
     LAYOUT(stanli_sample_opts, seed),
     LAYOUT(stanli_sample_opts, chains),
     LAYOUT(stanli_sample_opts, chain_id),
@@ -526,10 +307,10 @@ static const field_layout k_layouts[] = {
 #undef LAYOUT
 
 static const char* layout_mismatch(void) {
-  const field_layout* runtime = p_field_layouts();
+  const stanli_field_layout* runtime = p_field_layouts();
   const int64_t n = p_n_field_layouts();
   for (size_t i = 0; i < sizeof k_layouts / sizeof k_layouts[0]; ++i) {
-    const field_layout* ours = &k_layouts[i];
+    const stanli_field_layout* ours = &k_layouts[i];
     const char* type = ours->type;
     int found = 0;
     for (int64_t j = 0; j < n && !found; ++j) {
@@ -550,17 +331,18 @@ SEXP stanli_bridge_load(SEXP path) {
   g_lib = dl_open(CHAR(STRING_ELT(path, 0)));
   if (g_lib == NULL) return mkString(dl_error());
 
-  /* Before anything else. The opts structs above are copies of the
-   * runtime's: if a field moved, every call would still succeed and read the
-   * wrong offsets. Refuse instead. */
+  /* Before anything else. The runtime and this package are released
+   * separately, so the runtime's structs can differ from the ones in
+   * stanli_capi.h. If a field moved, every call would still succeed and
+   * read the wrong offsets. Refuse instead. */
   BIND("stanli_abi_version", p_abi_version);
-  if (p_abi_version() != STANLI_R_ABI_VERSION) {
+  if (p_abi_version() != STANLI_ABI_VERSION) {
     char msg[768];
     snprintf(msg, sizeof msg,
              "this stanli runtime speaks ABI version %d, but the R package "
              "was built against %d. %s",
-             p_abi_version(), STANLI_R_ABI_VERSION,
-             p_abi_version() < STANLI_R_ABI_VERSION
+             p_abi_version(), STANLI_ABI_VERSION,
+             p_abi_version() < STANLI_ABI_VERSION
                  ? OLDER_RUNTIME_ADVICE
                  : "The runtime is newer than the package; update the "
                    "stanli R package.");
@@ -701,15 +483,15 @@ static void require_loaded(void) {
  * that goes out of scope in R frees its arenas rather than leaking them
  * until the session ends. */
 static void model_finalizer(SEXP ext) {
-  void* m = R_ExternalPtrAddr(ext);
+  stanli_model* m = R_ExternalPtrAddr(ext);
   if (m != NULL) {
     p_model_free(m);
     R_ClearExternalPtr(ext);
   }
 }
 
-static void* model_ptr(SEXP ext) {
-  void* m = R_ExternalPtrAddr(ext);
+static stanli_model* model_ptr(SEXP ext) {
+  stanli_model* m = R_ExternalPtrAddr(ext);
   if (m == NULL) error("stanli model handle is no longer valid");
   return m;
 }
@@ -754,7 +536,7 @@ SEXP stanli_r_model_new(SEXP code, SEXP data_json, SEXP is_mir, SEXP seed,
   require_loaded();
   char err[8192];
   err[0] = '\0';
-  void* m;
+  stanli_model* m;
   const char* text = CHAR(STRING_ELT(code, 0));
   const char* data = CHAR(STRING_ELT(data_json, 0));
   const uint32_t construction_seed = (uint32_t)asReal(seed);
@@ -786,7 +568,7 @@ SEXP stanli_r_reduce_sum_count(SEXP m) {
 }
 SEXP stanli_r_reduce_sum_fallbacks(SEXP m) {
   require_loaded();
-  const void* mm = model_ptr(m);
+  const stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_reduce_sum_fallbacks(mm);
   SEXP out = PROTECT(allocVector(STRSXP, (R_xlen_t)n));
   for (int64_t i = 0; i < n; ++i)
@@ -796,39 +578,43 @@ SEXP stanli_r_reduce_sum_fallbacks(SEXP m) {
   return out;
 }
 
-/* list(kind = character, text = character): kind is "warning" for
- * STANLI_COMPILER_WARNING (stanli_compiler_message_kind), else "other". */
-static SEXP compiler_messages(int64_t n, int (*kind)(const void*, int64_t),
-                              const char* (*text)(const void*, int64_t),
-                              const void* from) {
-  SEXP kinds = PROTECT(allocVector(STRSXP, (R_xlen_t)n));
-  SEXP texts = PROTECT(allocVector(STRSXP, (R_xlen_t)n));
-  for (int64_t i = 0; i < n; ++i) {
-    SET_STRING_ELT(kinds, (R_xlen_t)i,
-                   mkChar(kind(from, i) == 0 ? "warning" : "other"));
-    SET_STRING_ELT(texts, (R_xlen_t)i, mkCharCE(text(from, i), CE_UTF8));
-  }
+/* list(kind = character, text = character) with room for n messages, which
+ * set_compiler_message fills in. kind is "warning" for
+ * STANLI_COMPILER_WARNING, else "other". */
+static SEXP compiler_messages(int64_t n) {
   const char* names[] = {"kind", "text", ""};
   SEXP out = PROTECT(mkNamed(VECSXP, names));
-  SET_VECTOR_ELT(out, 0, kinds);
-  SET_VECTOR_ELT(out, 1, texts);
-  UNPROTECT(3);
+  SET_VECTOR_ELT(out, 0, allocVector(STRSXP, (R_xlen_t)n));
+  SET_VECTOR_ELT(out, 1, allocVector(STRSXP, (R_xlen_t)n));
+  UNPROTECT(1);
   return out;
+}
+
+static void set_compiler_message(SEXP out, int64_t i,
+                                 stanli_compiler_message_kind kind,
+                                 const char* text) {
+  SET_STRING_ELT(VECTOR_ELT(out, 0), (R_xlen_t)i,
+                 mkChar(kind == STANLI_COMPILER_WARNING ? "warning" : "other"));
+  SET_STRING_ELT(VECTOR_ELT(out, 1), (R_xlen_t)i, mkCharCE(text, CE_UTF8));
 }
 
 SEXP stanli_r_compiler_messages(SEXP m) {
   require_loaded();
-  const void* mm = model_ptr(m);
-  return compiler_messages(p_model_n_compiler_messages(mm),
-                           p_model_compiler_message_kind,
-                           p_model_compiler_message, mm);
+  const stanli_model* mm = model_ptr(m);
+  const int64_t n = p_model_n_compiler_messages(mm);
+  SEXP out = PROTECT(compiler_messages(n));
+  for (int64_t i = 0; i < n; ++i)
+    set_compiler_message(out, i, p_model_compiler_message_kind(mm, i),
+                         p_model_compiler_message(mm, i));
+  UNPROTECT(1);
+  return out;
 }
 
 /* list(name = character, dims = list of integer vectors): the constrained
  * parameters when `parameters` is TRUE, else the output columns. */
 SEXP stanli_r_variables(SEXP m, SEXP parameters) {
   require_loaded();
-  const void* mm = model_ptr(m);
+  const stanli_model* mm = model_ptr(m);
   const int set = asLogical(parameters) == TRUE ? 0 : 2;
   const int64_t n = p_n_variables(mm, set);
   SEXP names = PROTECT(allocVector(STRSXP, (R_xlen_t)n));
@@ -863,12 +649,13 @@ SEXP stanli_r_stan_to_mir(SEXP code, SEXP include_paths, SEXP fast_math,
   const char** paths = (const char**)R_alloc(count, sizeof(char*));
   for (size_t i = 0; i < count; ++i)
     paths[i] = Rf_translateCharUTF8(STRING_ELT(include_paths, i));
-  void* (*compile)(const char*, const char*, const char* const*, size_t, int) =
+  __typeof__(stanli_compile_stan)* compile =
       asLogical(model_only) == TRUE && p_compile_stan_for_model != NULL
           ? p_compile_stan_for_model
           : p_compile_stan;
-  void* c = compile(Rf_translateCharUTF8(STRING_ELT(code, 0)), file_label(file),
-                    paths, count, asLogical(fast_math) == TRUE);
+  stanli_compilation* c =
+      compile(Rf_translateCharUTF8(STRING_ELT(code, 0)), file_label(file),
+              paths, count, asLogical(fast_math) == TRUE);
   flush_messages();
   if (c == NULL) error("stanli: out of memory compiling Stan source");
   const char* mir = p_compilation_mir(c);
@@ -881,9 +668,11 @@ SEXP stanli_r_stan_to_mir(SEXP code, SEXP include_paths, SEXP fast_math,
     error("%s", err);
   }
   SEXP result = PROTECT(ScalarString(mkCharCE(mir, CE_UTF8)));
-  SEXP messages = PROTECT(compiler_messages(p_compilation_n_messages(c),
-                                            p_compilation_message_kind,
-                                            p_compilation_message, c));
+  const int64_t n_messages = p_compilation_n_messages(c);
+  SEXP messages = PROTECT(compiler_messages(n_messages));
+  for (int64_t i = 0; i < n_messages; ++i)
+    set_compiler_message(messages, i, p_compilation_message_kind(c, i),
+                         p_compilation_message(c, i));
   p_compilation_free(c);
   setAttrib(result, install("messages"), messages);
   UNPROTECT(2);
@@ -898,12 +687,12 @@ static const char* const kind_names[] = {
     "row_vector",    "matrix", "complex_vector", "complex_row_vector",
     "complex_matrix"};
 
-static SEXP declared_type(const void* d, int64_t type) {
-  const int kind = p_type_kind_of(d, type);
+static SEXP declared_type(const stanli_data_declarations* d, int64_t type) {
+  const stanli_type_kind kind = p_type_kind_of(d, type);
   const int64_t n_dims = p_type_n_dims(d, type);
   const char* fields[] = {"type", "dimensions", "dims", ""};
   SEXP out = PROTECT(mkNamed(VECSXP, fields));
-  if (kind == 9) {
+  if (kind == STANLI_TYPE_TUPLE) {
     const int64_t n = p_type_n_parts(d, type);
     SEXP parts = PROTECT(allocVector(VECSXP, (R_xlen_t)n));
     for (int64_t k = 0; k < n; ++k)
@@ -911,7 +700,7 @@ static SEXP declared_type(const void* d, int64_t type) {
                      declared_type(d, p_type_part(d, type, k)));
     SET_VECTOR_ELT(out, 0, parts);
     UNPROTECT(1);
-  } else if (kind >= 0 && kind <= 8) {
+  } else if (kind >= STANLI_TYPE_INT && kind <= STANLI_TYPE_COMPLEX_MATRIX) {
     SET_VECTOR_ELT(out, 0, mkString(kind_names[kind]));
   } else {
     UNPROTECT(1);
@@ -929,12 +718,13 @@ static SEXP declared_type(const void* d, int64_t type) {
 }
 
 /* A block's declarations, by name, or NULL for a runtime without them. */
-static SEXP declarations(SEXP mir, void* (*make)(const char*, char*, size_t)) {
+static SEXP declarations(SEXP mir,
+                         __typeof__(stanli_data_declarations_new)* make) {
   require_loaded();
   if (make == NULL || p_data_declarations_n == NULL) return R_NilValue;
   char err[8192];
   err[0] = '\0';
-  void* d = make(CHAR(STRING_ELT(mir, 0)), err, sizeof err);
+  stanli_data_declarations* d = make(CHAR(STRING_ELT(mir, 0)), err, sizeof err);
   if (d == NULL) error("%s", err[0] ? err : "stanli: cannot read the MIR");
   const int64_t n = p_data_declarations_n(d);
   SEXP out = PROTECT(allocVector(VECSXP, (R_xlen_t)n));
@@ -1005,7 +795,7 @@ SEXP stanli_r_model_alive(SEXP m) {
  * just as RStan's variable context does. */
 SEXP stanli_r_parameter_columns(SEXP m) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_constrained(mm);
   SEXP names = PROTECT(allocVector(STRSXP, (R_xlen_t)n));
   for (int64_t i = 0; i < n; ++i)
@@ -1018,7 +808,7 @@ SEXP stanli_r_parameter_columns(SEXP m) {
  * quantities. Use the existing model's write-array path and RNG stream. */
 SEXP stanli_r_write_array(SEXP m, SEXP q) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_unconstrained(mm);
   if (TYPEOF(q) != REALSXP || XLENGTH(q) != n)
     error("upars must contain %lld unconstrained values", (long long)n);
@@ -1036,14 +826,11 @@ SEXP stanli_r_write_array(SEXP m, SEXP q) {
   return out;
 }
 
-/* stanli_eval_status in capi.h. */
-enum { EVAL_REJECTED = 1, EVAL_INTERNAL_ERROR = 3 };
-
-/* An error for a failed stanli_grad_err, by its status. */
+/* An error for a failed stanli_grad_err, by its stanli_eval_status. */
 static void eval_error(int status, const char* message) {
   const char* what =
-      status == EVAL_REJECTED ? "the log density rejected this point"
-      : status == EVAL_INTERNAL_ERROR
+      status == STANLI_EVAL_REJECTED ? "the log density rejected this point"
+      : status == STANLI_EVAL_INTERNAL_ERROR
           ? "log density evaluation failed inside stanli at this point (this "
             "is a bug in stanli; please report it)"
           : "log density evaluation failed at this point";
@@ -1054,7 +841,7 @@ static void eval_error(int status, const char* message) {
  * the existing bridge routine and its domain-error handling below. */
 SEXP stanli_r_log_prob(SEXP m, SEXP q) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_unconstrained(mm);
   if (TYPEOF(q) != REALSXP || XLENGTH(q) != n)
     error("upars must contain %lld unconstrained values", (long long)n);
@@ -1073,7 +860,7 @@ SEXP stanli_r_transformed_data_rng(SEXP m) {
 
 SEXP stanli_r_unconstrain_inits(SEXP m, SEXP json) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_unconstrained(mm);
   SEXP q = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
   char err[4096];
@@ -1091,7 +878,7 @@ SEXP stanli_r_unconstrain_inits(SEXP m, SEXP json) {
 
 SEXP stanli_r_grad(SEXP m, SEXP q) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_unconstrained(mm);
   if (XLENGTH(q) != n)
     error("q has %lld elements, model has %lld unconstrained parameters",
@@ -1142,7 +929,7 @@ static SEXP interrupted_result(void) {
 
 SEXP stanli_r_hessian(SEXP m, SEXP q) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_unconstrained(mm);
   if (TYPEOF(q) != REALSXP || XLENGTH(q) != n)
     error("q has %lld elements, model has %lld unconstrained parameters",
@@ -1223,7 +1010,7 @@ SEXP stanli_r_model_whiten(SEXP m, SEXP q_hat, SEXP perm, SEXP col_ptr,
                            SEXP row_idx, SEXP values, SEXP lowrank_c,
                            SEXP lowrank_b, SEXP lowrank_w) {
   require_whiten();
-  const void* inner = model_ptr(m);
+  const stanli_model* inner = model_ptr(m);
   const int64_t n = p_n_unconstrained(inner);
   if (TYPEOF(q_hat) != REALSXP || XLENGTH(q_hat) != n)
     error(
@@ -1258,7 +1045,7 @@ SEXP stanli_r_model_whiten(SEXP m, SEXP q_hat, SEXP perm, SEXP col_ptr,
   }
   char err[4096];
   err[0] = '\0';
-  void* out = p_model_whiten_lowrank(
+  stanli_model* out = p_model_whiten_lowrank(
       inner, REAL(q_hat), n, perm_i, col_i, row_i, REAL(values),
       (int64_t)XLENGTH(values), k, c, b, w, err, sizeof err);
   flush_messages();
@@ -1273,7 +1060,7 @@ SEXP stanli_r_model_whiten(SEXP m, SEXP q_hat, SEXP perm, SEXP col_ptr,
  * vector in order, empty for a whitened model. */
 SEXP stanli_r_param_blocks(SEXP m) {
   require_whiten();
-  const void* mm = model_ptr(m);
+  const stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_param_blocks(mm);
   SEXP names = PROTECT(allocVector(STRSXP, (R_xlen_t)n));
   SEXP sizes = PROTECT(allocVector(INTSXP, (R_xlen_t)n));
@@ -1294,7 +1081,7 @@ SEXP stanli_r_param_blocks(SEXP m) {
  * parameters. */
 SEXP stanli_r_parameter_annotations(SEXP m) {
   require_whiten();
-  const void* mm = model_ptr(m);
+  const stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_variables(mm, 0);
   SEXP names = PROTECT(allocVector(STRSXP, (R_xlen_t)n));
   SEXP notes = PROTECT(allocVector(VECSXP, (R_xlen_t)n));
@@ -1342,7 +1129,7 @@ static char* copy_text(const char* s) {
  * are 0-based, and b and w are n * rank row-major vectors. */
 SEXP stanli_r_laplace_whiten(SEXP m, SEXP q_start, SEXP latent, SEXP options) {
   require_laplace_whiten();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_unconstrained(mm);
   if (TYPEOF(q_start) != REALSXP || XLENGTH(q_start) != n)
     error("the starting point must be a numeric vector of length %lld",
@@ -1362,7 +1149,7 @@ SEXP stanli_r_laplace_whiten(SEXP m, SEXP q_start, SEXP latent, SEXP options) {
   char err[4096];
   err[0] = '\0';
   int interrupted = 0;
-  void* r =
+  stanli_whitening* r =
       p_laplace_whiten(mm, REAL(q_start), (int64_t)XLENGTH(latent), iu, &o,
                        sample_poll, NULL, &interrupted, err, sizeof err);
   flush_messages();
@@ -1514,7 +1301,7 @@ static void print_sample_reports(const stanli_sample_opts* o, int64_t nchain,
 SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
                                SEXP chain_id) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   const int nchain = asInteger(chains);
   if (nchain <= 0) error("chains must be positive");
   const int64_t n = p_n_unconstrained(mm);
@@ -1598,7 +1385,7 @@ static double* transpose_3d_to_packed(const double* src, int64_t nchain,
 SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
                      SEXP metric_list, SEXP resume, SEXP show_messages) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   stanli_sample_opts o;
   fill_sample_opts(&o, optlist);
   check_sample_opts(&o);
@@ -1829,7 +1616,7 @@ SEXP stanli_r_diagnose(SEXP draws, SEXP dims, SEXP names, SEXP stats,
 
 SEXP stanli_r_optimize(SEXP m, SEXP optlist, SEXP init) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   stanli_optimize_opts o;
   p_optimize_opts_init(&o);
   o.seed = (uint32_t)asInteger(VECTOR_ELT(optlist, 0));
@@ -1930,7 +1717,7 @@ static void check_opts(int failed, const char* err) {
 /* optlist: seed, chains, samples, thin, init_radius, refresh, chain_id. */
 SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   stanli_fixed_param_opts o;
   p_fixed_param_opts_init(&o);
   o.seed = (uint32_t)asInteger(VECTOR_ELT(optlist, 0));
@@ -2018,7 +1805,7 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP init) {
   if (p_sample_walnuts_stats_init == NULL)
     error(
         "this stanli runtime cannot run WALNUTS from R. " OLDER_RUNTIME_ADVICE);
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   const uint32_t seed = (uint32_t)asInteger(VECTOR_ELT(optlist, 0));
   walnuts_run run;
   run.warmup = asInteger(VECTOR_ELT(optlist, 1));
@@ -2079,7 +1866,7 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP init) {
 /* optlist: seed, draws, jacobian, calculate_lp, refresh. */
 SEXP stanli_r_laplace(SEXP m, SEXP optlist, SEXP mode) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   stanli_laplace_opts o;
   p_laplace_opts_init(&o);
   o.seed = (uint32_t)asInteger(VECTOR_ELT(optlist, 0));
@@ -2127,7 +1914,7 @@ SEXP stanli_r_laplace(SEXP m, SEXP optlist, SEXP mode) {
  * refresh. */
 SEXP stanli_r_pathfinder(SEXP m, SEXP optlist, SEXP inits) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   stanli_pathfinder_opts o;
   p_pathfinder_opts_init(&o);
   o.seed = (uint32_t)asInteger(VECTOR_ELT(optlist, 0));
@@ -2195,7 +1982,7 @@ SEXP stanli_r_pathfinder(SEXP m, SEXP optlist, SEXP inits) {
  * init_radius, refresh. */
 SEXP stanli_r_variational(SEXP m, SEXP optlist, SEXP init) {
   require_loaded();
-  void* mm = model_ptr(m);
+  stanli_model* mm = model_ptr(m);
   stanli_variational_opts o;
   p_variational_opts_init(&o);
   o.seed = (uint32_t)asInteger(VECTOR_ELT(optlist, 0));

@@ -20,3 +20,11 @@ test_that("STANLI_REQUIRE_NUTPIER=1 turns a missing nutpieR into a failure", {
   expect_error(skip_without_nutpie(installed = FALSE),
                "STANLI_REQUIRE_NUTPIER")
 })
+
+test_that("a runtime bundled into the package skips the user-cache tests", {
+  expect_condition(skip_if_runtime_bundled(bundled = TRUE), class = "skip")
+  expect_no_condition(skip_if_runtime_bundled(bundled = FALSE))
+  local_mocked_bindings(runtime_filename = function() "no-such-runtime",
+                        .package = "stanli")
+  expect_no_condition(skip_if_runtime_bundled())
+})

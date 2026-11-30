@@ -18,11 +18,12 @@ schools from a clean installed environment.
 ## Cutting a release
 
 Bump the version in `python/stanli/__init__.py`, `js/package.json`,
-`r/DESCRIPTION`, and `r/R/install.R` in one commit (`stanli_runtime_release`
-there pins the runtime the R package downloads), add a `CHANGELOG.md`
-entry, then tag. Pull requests do not touch `CHANGELOG.md`; write the
-entry from the pull requests merged since the previous tag
-(`gh pr list --state merged --search "merged:>DATE"`), grouped as
+`r/DESCRIPTION`, `r/R/install.R` and `runtime/src/version.hpp` in one
+commit (`stanli_runtime_release` in `install.R` pins the runtime the R
+package downloads, and `version.hpp` names the release in the build id of a
+runtime built without CMake), add a `CHANGELOG.md` entry, then tag. Pull
+requests do not touch `CHANGELOG.md`; write the entry from the pull
+requests merged since the previous tag (`gh pr list --state merged --search "merged:>DATE"`), grouped as
 Performance, Features, Fixes, then Docs and Internal:
 
 ```
@@ -61,10 +62,12 @@ pinned runtime. A commit that bumped the ABI since the last release has no
 released runtime to pin, so the bridge refuses to load (#570) until the next
 release; the R README points GitHub installs at `@*release` for this reason.
 
-Bumping `STANLI_ABI_VERSION` in `runtime/include/stanli/capi.h` means
-bumping `STANLI_R_ABI_VERSION` in `r/src/bridge.c` too; `r.yml` fails if
-they disagree. Bump it when a C ABI struct changes layout or a function
-changes signature; adding a function does not need one.
+The R package builds from `r/` alone, so it carries a copy of
+`runtime/include/stanli/capi.h` in `r/src/stanli_capi.h`. Copy the header
+again whenever it changes; `tools/check_r_capi_copy.sh` fails CI when the
+two differ. Bumping `STANLI_ABI_VERSION` there makes the R bridge refuse
+runtimes of the old version. Bump it when a C ABI struct changes layout or
+a function changes signature; adding a function does not need one.
 
 The R sampling tests run in `wheels.yml` against the Linux library that
 build produced and fail if skipped; `r.yml` separately checks the package

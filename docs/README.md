@@ -39,6 +39,7 @@ language: [Python](../python/README.md), [R](../r/README.md) or
 | --- | --- |
 | [Hacking on stanli](hacking.md) | You want to build stanli, change it, or verify a change. |
 | [Runtime source map](../runtime/src/README.md) | You are looking for a file in the runtime. |
+| [The stanli-compile command line](stanli-compile.md) | You want to supply your own Stan compiler for the R package. |
 | [Releasing](../RELEASING.md) | You are cutting a release. |
 | [Changelog](../CHANGELOG.md) | You want to know what changed between versions. |
 | [Third-party licenses](../THIRD_PARTY_LICENSES.md) | You are redistributing stanli. |

@@ -1,6 +1,7 @@
 # The JavaScript path works without a runtime: the stanli compiler built to
-# JavaScript and run through V8. Keep one compiler test independent of runtime availability so
-# every package-checking host exercises source compilation.
+# JavaScript and run through V8 or QuickJSR. Keep one compiler test
+# independent of runtime availability so every package-checking host
+# exercises source compilation.
 
 portable_payload <- function(mir) {
   expect_true(startsWith(mir, "STANLI5:"))
@@ -26,11 +27,7 @@ raw_contains <- function(haystack, needle) {
 }
 
 test_that("the bundled JavaScript compiler produces MIR", {
-  skip_if_not_installed("V8")
-  skip_if_not_installed("jsonlite")
-  skip_if(!nzchar(stanli:::stanc_js_path()) ||
-            !file.exists(stanli:::stanc_js_path()),
-          "stanc.js is not in this installation")
+  skip_without_js_compiler()
 
   mir <- stanli:::mir_from_js("
     data { int<lower=0> N; vector[N] y; }
@@ -48,11 +45,7 @@ test_that("the bundled JavaScript compiler produces MIR", {
 })
 
 test_that("the bundled JavaScript compiler applies O1", {
-  skip_if_not_installed("V8")
-  skip_if_not_installed("jsonlite")
-  skip_if(!nzchar(stanli:::stanc_js_path()) ||
-            !file.exists(stanli:::stanc_js_path()),
-          "stanc.js is not in this installation")
+  skip_without_js_compiler()
 
   mir <- stanli:::mir_from_js("
     parameters { real theta; }
@@ -68,11 +61,7 @@ test_that("the bundled JavaScript compiler applies O1", {
 })
 
 test_that("the bundled JavaScript compiler names the model file and reports warnings", {
-  skip_if_not_installed("V8")
-  skip_if_not_installed("jsonlite")
-  skip_if(!nzchar(stanli:::stanc_js_path()) ||
-            !file.exists(stanli:::stanc_js_path()),
-          "stanc.js is not in this installation")
+  skip_without_js_compiler()
 
   err <- tryCatch(
     stanli:::mir_from_js("parameters { real mu } model { }",
@@ -87,11 +76,7 @@ test_that("the bundled JavaScript compiler names the model file and reports warn
 })
 
 test_that("the bundled JavaScript compiler reads @latent and warns on other annotations", {
-  skip_if_not_installed("V8")
-  skip_if_not_installed("jsonlite")
-  skip_if(!nzchar(stanli:::stanc_js_path()) ||
-            !file.exists(stanli:::stanc_js_path()),
-          "stanc.js is not in this installation")
+  skip_without_js_compiler()
 
   latent <- "parameters { @latent vector[3] a; real mu; }
              model { a ~ normal(mu, 1); }"
@@ -101,71 +86,125 @@ test_that("the bundled JavaScript compiler reads @latent and warns on other anno
                  "Unknown annotation '@foo'", fixed = TRUE)
 })
 
-test_that("the V8 helper calls stanli_compile and reports its messages", {
-  skip_if_not_installed("V8")
+test_that("each JavaScript engine calls stanli_compile and reports its messages", {
   skip_if_not_installed("jsonlite")
+  engines <- installed_js_engines()
+  skip_if(!length(engines), "neither V8 nor QuickJSR is installed")
 
-  state <- stanli:::stanc_js_ctx
-  had_ctx <- exists("ctx", envir = state, inherits = FALSE)
-  old_ctx <- state$ctx
-  on.exit(if (had_ctx) state$ctx <- old_ctx else
-            rm("ctx", envir = state), add = TRUE)
+  for (engine in engines) {
+    js <- bare_js_context(engine)
+    js$eval("globalThis.__stanli_calls = {
+      portable: 0, arguments: 0, name: null, source: null
+    };
+    globalThis.stanli_compile = function(name, source) {
+      globalThis.__stanli_calls.portable += 1;
+      globalThis.__stanli_calls.arguments = arguments.length;
+      globalThis.__stanli_calls.name = name;
+      globalThis.__stanli_calls.source = source;
+      return {result: 'STANLI5:ZmFrZQ==', warnings: ['warning with θ']};
+    }; 0")
+    restore <- use_js_compiler(engine, js$ctx)
+    on.exit(restore(), add = TRUE)
+    calls <- function() jsonlite::fromJSON(
+      js$eval("JSON.stringify(globalThis.__stanli_calls)"))
 
-  ctx <- V8::v8()
-  ctx$eval("globalThis.__stanli_calls = {
-    portable: 0, arguments: 0, name: null, source: null
-  };
-  globalThis.stanli_compile = function(name, source) {
-    globalThis.__stanli_calls.portable += 1;
-    globalThis.__stanli_calls.arguments = arguments.length;
-    globalThis.__stanli_calls.name = name;
-    globalThis.__stanli_calls.source = source;
-    return {result: 'STANLI5:ZmFrZQ==', warnings: ['warning with θ']};
-  };")
-  state$ctx <- ctx
+    source <- enc2utf8("transformed data { print(\"π ☃ θ\"); } model {}")
+    expect_warning(
+      mir <- stanli:::mir_from_js(source, enc2utf8("portable_π"), engine = engine),
+      "warning with θ", fixed = TRUE)
+    expect_identical(mir, "STANLI5:ZmFrZQ==")
+    expect_identical(calls()$portable, 1L)
+    expect_identical(calls()$arguments, 3L)
+    expect_identical(calls()$name, enc2utf8("portable_π"))
+    expect_identical(calls()$source, source)
 
-  source <- enc2utf8("transformed data { print(\"π ☃ θ\"); } model {}")
-  expect_warning(
-    mir <- stanli:::mir_from_js(source, enc2utf8("portable_π")),
-    "warning with θ", fixed = TRUE)
-  expect_identical(mir, "STANLI5:ZmFrZQ==")
-  calls <- jsonlite::fromJSON(
-    ctx$eval("JSON.stringify(globalThis.__stanli_calls)"))
-  expect_identical(calls$portable, 1L)
-  expect_identical(calls$arguments, 3L)
-  expect_identical(calls$name, enc2utf8("portable_π"))
-  expect_identical(calls$source, source)
+    js$eval("globalThis.stanli_compile = function(name, source, includes, file) {
+      globalThis.__stanli_calls.arguments = arguments.length;
+      globalThis.__stanli_calls.file = file;
+      return {result: 'STANLI5:ZmFrZQ==', warnings: []};
+    }; 0")
+    expect_no_warning(
+      stanli:::mir_from_js(source, file = "models/θ.stan", engine = engine))
+    expect_identical(calls()$arguments, 4L)
+    expect_identical(calls()$file, "models/θ.stan")
 
-  ctx$eval("globalThis.stanli_compile = function(name, source, includes, file) {
-    globalThis.__stanli_calls.arguments = arguments.length;
-    globalThis.__stanli_calls.file = file;
-    return {result: 'STANLI5:ZmFrZQ==', warnings: []};
-  };")
-  expect_no_warning(
-    stanli:::mir_from_js(source, file = "models/θ.stan"))
-  calls <- jsonlite::fromJSON(
-    ctx$eval("JSON.stringify(globalThis.__stanli_calls)"))
-  expect_identical(calls$arguments, 4L)
-  expect_identical(calls$file, "models/θ.stan")
+    js$eval("globalThis.stanli_compile = function() {
+      globalThis.__stanli_calls.portable += 1;
+      return {errors: ['portable failure'], warnings: []};
+    }; 0")
+    expect_error(stanli:::mir_from_js("bad model", engine = engine),
+                 "stanli_compile: portable failure", fixed = TRUE)
+    expect_identical(calls()$portable, 2L)
 
-  ctx$eval("globalThis.stanli_compile = function() {
-    globalThis.__stanli_calls.portable += 1;
-    return {errors: ['portable failure'], warnings: []};
-  };")
-  expect_error(stanli:::mir_from_js("bad model"),
-               "stanli_compile: portable failure", fixed = TRUE)
-  calls <- jsonlite::fromJSON(
-    ctx$eval("JSON.stringify(globalThis.__stanli_calls)"))
-  expect_identical(calls$portable, 2L)
+    js$eval("globalThis.stanli_compile = {}; 0")
+    expect_error(stanli:::mir_from_js("model {}", engine = engine),
+                 "stanli_compile: export is not a function", fixed = TRUE)
 
-  ctx$eval("globalThis.stanli_compile = {};")
-  expect_error(stanli:::mir_from_js("model {}"),
-               "stanli_compile: export is not a function", fixed = TRUE)
+    js$eval("delete globalThis.stanli_compile;
+    globalThis.stanc = function() { return {result: '(legacy MIR)'}; }; 0")
+    expect_error(stanli:::mir_from_js("model {}", engine = engine),
+                 "no stanli_compile() export", fixed = TRUE)
+    restore()
+  }
+})
 
-  ctx$eval("delete globalThis.stanli_compile;
-  globalThis.stanc = function() { return {result: '(legacy MIR)'}; };")
-  expect_error(stanli:::mir_from_js("model {}"),
-               "no stanli_compile() export", fixed = TRUE)
+test_that("V8 is tried first, then QuickJSR, and neither is an error", {
+  has <- function(...) function(pkg) pkg %in% c(...)
+  expect_identical(stanli:::default_js_engine(has("V8", "QuickJSR")), "V8")
+  expect_identical(stanli:::default_js_engine(has("QuickJSR")), "QuickJSR")
+  err <- tryCatch(stanli:::default_js_engine(has()), error = conditionMessage)
+  expect_match(err, "V8", fixed = TRUE)
+  expect_match(err, "QuickJSR", fixed = TRUE)
+})
+
+test_that("V8 and QuickJSR give the same MIR, warnings and errors", {
+  skip_if_not_installed("V8")
+  skip_if_not_installed("QuickJSR")
+  skip_without_js_compiler()
+
+  root <- tempfile("stanli-engines-")
+  dir.create(root)
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+  writeLines("real twice(real x) { return 2 * x; }",
+             file.path(root, "twice.stanfunctions"))
+  regression <- "
+    data { int<lower=0> N; vector[N] x; vector[N] y; }
+    parameters { real a; real b; real<lower=0> sigma; }
+    model { y ~ normal(a + b * x, sigma); }"
+  cases <- list(
+    valid = list(code = regression),
+    fast = list(code = regression, fast_math = TRUE),
+    warning = list(code = "parameters { @foo real mu; } model { mu ~ normal(0, 1); }"),
+    include = list(code = paste0("functions {\n#include twice.stanfunctions\n}\n",
+                                 "parameters { real mu; }\n",
+                                 "model { mu ~ normal(twice(1), 1); }\n"),
+                   include_paths = root),
+    named = list(code = "", file = "models/empty π.stan"),
+    invalid = list(code = "parameters { real mu; } model { mu ~ normal(y, 1); }"),
+    syntax = list(code = "parameters { real mu } model { }", file = "models/broken.stan"))
+
+  run <- function(case, engine) {
+    warnings <- character()
+    value <- withCallingHandlers(
+      tryCatch(do.call(stanli:::mir_from_js, c(case, engine = engine)),
+               error = function(e) structure(conditionMessage(e), class = "failed")),
+      warning = function(w) {
+        warnings <<- c(warnings, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      })
+    list(value = value, warnings = warnings)
+  }
+  for (label in names(cases)) {
+    v8 <- run(cases[[label]], "V8")
+    qjs <- run(cases[[label]], "QuickJSR")
+    expect_identical(qjs, v8, label = paste("QuickJSR", label))
+  }
+  expect_true(startsWith(run(cases$valid, "QuickJSR")$value, "STANLI5:"))
+  expect_false(identical(run(cases$valid, "QuickJSR")$value,
+                         run(cases$fast, "QuickJSR")$value))
+  expect_match(run(cases$warning, "QuickJSR")$warnings, "Unknown annotation")
+  expect_s3_class(run(cases$invalid, "QuickJSR")$value, "failed")
+  expect_match(run(cases$syntax, "QuickJSR")$value, "models/broken.stan", fixed = TRUE)
 })
 
 test_that("the native compiler reports messages from its JSON file", {
@@ -450,11 +489,7 @@ test_that("the webR helper calls stanli_compile and reports its messages", {
 })
 
 test_that("a model that does not typecheck is an error, not empty MIR", {
-  skip_if_not_installed("V8")
-  skip_if_not_installed("jsonlite")
-  skip_if(!nzchar(stanli:::stanc_js_path()) ||
-            !file.exists(stanli:::stanc_js_path()),
-          "stanc.js is not in this installation")
+  skip_without_js_compiler()
 
   # `y` is undeclared. The portable compiler reports this through `errors`
   # rather than a thrown exception, so the wrapper has to look for it: without
@@ -481,7 +516,6 @@ test_that("runtime asset names match the five published targets", {
 })
 
 test_that("fast_math selects the fast producer in every compile path", {
-  skip_if_not_installed("V8")
   skip_if_not_installed("jsonlite")
 
   seen <- NULL
@@ -500,36 +534,34 @@ test_that("fast_math selects the fast producer in every compile path", {
   expect_identical(seen[[1]], "--fast-math")
   expect_length(seen, 4)
 
-  state <- stanli:::stanc_js_ctx
-  had_ctx <- exists("ctx", envir = state, inherits = FALSE)
-  old_ctx <- state$ctx
-  on.exit(if (had_ctx) state$ctx <- old_ctx else
-            rm("ctx", envir = state), add = TRUE)
-  ctx <- V8::v8()
-  ctx$eval("globalThis.__calls = [];
-  globalThis.stanli_compile = function() {
-    globalThis.__calls.push('plain'); return {result: 'STANLI5:cGxhaW4='};
-  };
-  globalThis.stanli_compile_fast = function() {
-    globalThis.__calls.push('fast'); return {result: 'STANLI5:ZmFzdA=='};
-  };")
-  state$ctx <- ctx
-  expect_identical(stanli:::mir_from_js("model {}"), "STANLI5:cGxhaW4=")
-  expect_identical(stanli:::mir_from_js("model {}", fast_math = TRUE),
-                   "STANLI5:ZmFzdA==")
-  expect_identical(jsonlite::fromJSON(ctx$eval("JSON.stringify(__calls)")),
-                   c("plain", "fast"))
+  for (engine in installed_js_engines()) {
+    js <- bare_js_context(engine)
+    js$eval("globalThis.__calls = [];
+    globalThis.stanli_compile = function() {
+      globalThis.__calls.push('plain'); return {result: 'STANLI5:cGxhaW4='};
+    };
+    globalThis.stanli_compile_fast = function() {
+      globalThis.__calls.push('fast'); return {result: 'STANLI5:ZmFzdA=='};
+    }; 0")
+    restore <- use_js_compiler(engine, js$ctx)
+    on.exit(restore(), add = TRUE)
+    expect_identical(stanli:::mir_from_js("model {}", engine = engine),
+                     "STANLI5:cGxhaW4=")
+    expect_identical(stanli:::mir_from_js("model {}", fast_math = TRUE,
+                                          engine = engine),
+                     "STANLI5:ZmFzdA==")
+    expect_identical(jsonlite::fromJSON(js$eval("JSON.stringify(__calls)")),
+                     c("plain", "fast"))
 
-  ctx$eval("delete globalThis.stanli_compile_fast;")
-  expect_error(stanli:::mir_from_js("model {}", fast_math = TRUE), "fast_math")
+    js$eval("delete globalThis.stanli_compile_fast; 0")
+    expect_error(stanli:::mir_from_js("model {}", fast_math = TRUE,
+                                      engine = engine), "fast_math")
+    restore()
+  }
 })
 
 test_that("the bundled JavaScript compiler fuses multiply-adds only in fast mode", {
-  skip_if_not_installed("V8")
-  skip_if_not_installed("jsonlite")
-  skip_if(!nzchar(stanli:::stanc_js_path()) ||
-            !file.exists(stanli:::stanc_js_path()),
-          "stanc.js is not in this installation")
+  skip_without_js_compiler()
 
   code <- "
     data { int<lower=0> N; vector[N] x; vector[N] y; }

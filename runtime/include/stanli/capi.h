@@ -1293,8 +1293,9 @@ int64_t stanli_variable_n_annotations(const stanli_model* m, int set,
 const char* stanli_variable_annotation(const stanli_model* m, int set,
                                        int64_t i, int64_t k);
 
-/* The layout of every struct this header declares, for bindings that mirror
- * them and cannot include it (R's C glue copies them, Python declares ctypes
+/* The layout of every struct this header declares, for bindings whose copy
+ * of the structs can differ from the runtime's (R's C glue compiles against
+ * the copy of this header in its own release, Python declares ctypes
  * structures). Entry i names a struct and one of its fields; a binding
  * compares each field it mirrors, and each struct's size, at load and refuses
  * to run on any difference. Static storage. */

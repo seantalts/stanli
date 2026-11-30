@@ -1087,6 +1087,43 @@ add_executable(test_csv_writer tests/test_csv_writer.cpp)
 target_include_directories(test_csv_writer PRIVATE ${DEPS}/fmt/include)
 target_compile_definitions(test_csv_writer PRIVATE FMT_HEADER_ONLY)
 add_test(NAME test_csv_writer COMMAND test_csv_writer)
+
+# The build id of a build without this file's STANLI_BUILD_SOURCE. The
+# fallback names the platform from preprocessor macros, so compare it with
+# the names CMake gives the same platform. A cross build's names describe the
+# target, which the test cannot run on.
+if(NOT CMAKE_CROSSCOMPILING AND NOT EMSCRIPTEN AND
+   (NOT CMAKE_OSX_ARCHITECTURES OR
+    CMAKE_OSX_ARCHITECTURES STREQUAL CMAKE_SYSTEM_PROCESSOR))
+  file(STRINGS python/stanli/__init__.py _stanli_version_line
+       REGEX "^__version__ = \"[^\"]+\"$")
+  string(REGEX REPLACE "^__version__ = \"([^\"]+)\"$" "\\1" _stanli_version
+         "${_stanli_version_line}")
+  file(STRINGS runtime/include/stanli/capi.h _stanli_abi_line
+       REGEX "^#define STANLI_ABI_VERSION [0-9]+$")
+  string(REGEX REPLACE "^#define STANLI_ABI_VERSION ([0-9]+)$" "\\1"
+         _stanli_abi "${_stanli_abi_line}")
+  # The expected id comes from these files, so configure again when they
+  # change.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               python/stanli/__init__.py runtime/include/stanli/capi.h)
+  set(_stanli_default_id
+      "abi${_stanli_abi}-v${_stanli_version}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+  foreach(_threads IN ITEMS OFF ON)
+    set(_name test_build_id_default)
+    set(_expected "${_stanli_default_id}")
+    if(_threads)
+      string(APPEND _name _threads)
+      string(APPEND _expected -threads)
+    endif()
+    add_executable(${_name} tests/test_build_id_default.cpp)
+    target_include_directories(${_name} PRIVATE runtime/include)
+    if(_threads)
+      target_compile_definitions(${_name} PRIVATE STAN_THREADS)
+    endif()
+    add_test(NAME ${_name} COMMAND ${_name} "${_expected}")
+  endforeach()
+endif()
 if(STANLI_HAVE_TLSDESC)
   add_test(NAME test_shared_tlsdesc
            COMMAND sh -c "readelf -rW \"$1\" | grep -q R_X86_64_TLSDESC"

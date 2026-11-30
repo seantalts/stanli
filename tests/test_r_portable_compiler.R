@@ -38,8 +38,7 @@ compiler_state <- function() {
     simplifyVector = TRUE)
 }
 
-state <- getFromNamespace("stanc_js_ctx", "stanli")
-state$ctx <- ctx
+stanli:::js_compiler_init("V8", ctx)
 
 compile_bundled <- function(name, code) {
   before <- compiler_state()
