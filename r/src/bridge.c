@@ -10,10 +10,12 @@
  * stanli_bridge_load() has succeeded, so every wrapper checks and errors
  * with a message naming the missing piece rather than dereferencing null.
  */
+#include <math.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -1556,6 +1558,41 @@ SEXP stanli_r_check_sample_options(SEXP optlist) {
   return R_NilValue;
 }
 
+static SEXP transpose_draws_3d(double* src, int64_t nchain, int64_t rows,
+                               int64_t ncol) {
+  SEXP arr = PROTECT(alloc3DArray(REALSXP, (int)rows, (int)nchain, (int)ncol));
+  double* dst = REAL(arr);
+  const int64_t rc = rows * nchain;
+  for (int64_t c = 0; c < nchain; ++c) {
+    const double* chain_src = src + c * rows * ncol;
+    for (int64_t d = 0; d < rows; ++d) {
+      const double* row_src = chain_src + d * ncol;
+      const int64_t base = d + c * rows;
+      for (int64_t k = 0; k < ncol; ++k) dst[base + k * rc] = row_src[k];
+    }
+  }
+  free(src);
+  UNPROTECT(1);
+  return arr;
+}
+
+static double* transpose_3d_to_packed(const double* src, int64_t nchain,
+                                      int64_t rows, int64_t ncol) {
+  const size_t total = (size_t)(nchain * rows * ncol);
+  double* dst = (double*)malloc((total > 0 ? total : 1) * sizeof(double));
+  if (dst == NULL) error("stanli: out of memory");
+  const int64_t rc = rows * nchain;
+  for (int64_t c = 0; c < nchain; ++c) {
+    double* chain_dst = dst + c * rows * ncol;
+    for (int64_t d = 0; d < rows; ++d) {
+      double* row_dst = chain_dst + d * ncol;
+      const int64_t base = d + c * rows;
+      for (int64_t k = 0; k < ncol; ++k) row_dst[k] = src[base + k * rc];
+    }
+  }
+  return dst;
+}
+
 /* `resume` is NULL for a fresh run, else a list of one raw resume record per
  * chain, as an earlier run returned them. */
 SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
@@ -1590,13 +1627,10 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
 
   const int64_t n = p_n_unconstrained(mm);
   const int64_t rows = p_n_stored_draws(&o);
+  const int64_t ncol = p_n_output_columns(mm);
   stanli_sample_report* reports =
       (stanli_sample_report*)R_alloc((size_t)nchain, sizeof(*reports));
 
-  SEXP raw = PROTECT(allocVector(REALSXP, (R_xlen_t)(nchain * rows * n)));
-  SEXP stats = PROTECT(allocVector(REALSXP, (R_xlen_t)(nchain * rows * 7)));
-  const int64_t ncol = p_n_output_columns(mm);
-  SEXP vals = PROTECT(allocVector(REALSXP, (R_xlen_t)(nchain * rows * ncol)));
   char err[4096];
   err[0] = '\0';
 
@@ -1610,7 +1644,6 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   const int64_t metric_len = mo.metric == 0 ? 0 : mo.metric == 2 ? n * n : n;
   if (XLENGTH(inv_metric_in) > 0 &&
       (int64_t)XLENGTH(inv_metric_in) != nchain * metric_len) {
-    UNPROTECT(3);
     error("inv_metric must hold %lld values", (long long)(nchain * metric_len));
   }
   SEXP adapted_step = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
@@ -1621,28 +1654,61 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
     REAL(adapted_inv)[i] = NA_REAL;
   mo.adapted_step_size = REAL(adapted_step);
   mo.adapted_inv_metric = metric_len > 0 ? REAL(adapted_inv) : NULL;
+
+  const size_t raw_len = (size_t)(nchain * rows * n);
+  const size_t stats_len = (size_t)(nchain * rows * 7);
+  const size_t vals_len = (size_t)(nchain * rows * ncol);
+  double* raw_buf =
+      (double*)malloc((raw_len > 0 ? raw_len : 1) * sizeof(double));
+  double* stats_buf =
+      (double*)malloc((stats_len > 0 ? stats_len : 1) * sizeof(double));
+  double* vals_buf =
+      (double*)malloc((vals_len > 0 ? vals_len : 1) * sizeof(double));
+  if (raw_buf == NULL || stats_buf == NULL || vals_buf == NULL) {
+    free(raw_buf);
+    free(stats_buf);
+    free(vals_buf);
+    UNPROTECT(2);
+    error("stanli: out of memory allocating draw buffers");
+  }
+
   int interrupted = 0;
   messages_shown = asLogical(show_messages) == TRUE;
   const int failed = p_sample_multi_metric(
-      mm, &o, &mo, refresh_rate, REAL(raw), REAL(stats), REAL(vals),
+      mm, &o, &mo, refresh_rate, raw_buf, stats_buf, vals_buf,
       refresh_rate > 0 ? sample_progress : NULL, &o.max_depth, sample_poll,
       NULL, &interrupted, reports, err, sizeof err);
   flush_messages();
   messages_shown = 1;
   if (failed < 0) {
-    UNPROTECT(5);
+    free(raw_buf);
+    free(stats_buf);
+    free(vals_buf);
+    UNPROTECT(2);
     error("%s", err[0] ? err : "stanli: sampling could not start");
   }
   if (failed) {
-    UNPROTECT(5);
+    free(raw_buf);
+    free(stats_buf);
+    free(vals_buf);
+    UNPROTECT(2);
     error("%d of %d chains failed; first: %s", failed, (int)nchain,
           err[0] ? err : "(no message)");
   }
   if (interrupted) {
-    UNPROTECT(5);
+    free(raw_buf);
+    free(stats_buf);
+    free(vals_buf);
+    UNPROTECT(2);
     return interrupted_result();
   }
-  if (refresh_rate > 0) print_sample_reports(&o, nchain, reports, REAL(stats));
+  if (refresh_rate > 0) print_sample_reports(&o, nchain, reports, stats_buf);
+
+  /* Transpose one array at a time and free its C buffer immediately so R
+   * never holds both the packed and permuted layouts simultaneously. */
+  SEXP vals = PROTECT(transpose_draws_3d(vals_buf, nchain, rows, ncol));
+  SEXP stats = PROTECT(transpose_draws_3d(stats_buf, nchain, rows, 7));
+  SEXP raw = PROTECT(transpose_draws_3d(raw_buf, nchain, rows, n));
 
   SEXP warmup_seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
   SEXP sampling_seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
@@ -1713,8 +1779,11 @@ SEXP stanli_r_summary(SEXP draws, SEXP dims) {
   const int64_t ndraw = INTEGER(dims)[1];
   const int64_t ncol = INTEGER(dims)[2];
   const int n_stats = p_n_summary_stats();
+  double* packed = transpose_3d_to_packed(REAL(draws), nchain, ndraw, ncol);
   SEXP out = PROTECT(allocMatrix(REALSXP, n_stats, (int)ncol));
-  if (p_summary_stats(REAL(draws), nchain, ndraw, ncol, REAL(out)) != 0) {
+  const int rc = p_summary_stats(packed, nchain, ndraw, ncol, REAL(out));
+  free(packed);
+  if (rc != 0) {
     UNPROTECT(1);
     error("stanli: summary failed");
   }
@@ -1736,13 +1805,26 @@ SEXP stanli_r_diagnose(SEXP draws, SEXP dims, SEXP names, SEXP stats,
   const int64_t ncol = INTEGER(dims)[2];
   const char** nm = (const char**)R_alloc((size_t)ncol, sizeof(const char*));
   for (int64_t i = 0; i < ncol; ++i) nm[i] = CHAR(STRING_ELT(names, i));
+  double* packed_draws =
+      transpose_3d_to_packed(REAL(draws), nchain, ndraw, ncol);
+  double* packed_stats = transpose_3d_to_packed(REAL(stats), nchain, ndraw, 7);
   const int64_t need =
-      p_diagnose_text(REAL(draws), nchain, ndraw, ncol, nm, REAL(stats),
+      p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm, packed_stats,
                       asInteger(max_depth), NULL, 0);
-  char* buf = (char*)R_alloc((size_t)(need > 0 ? need : 1), 1);
-  p_diagnose_text(REAL(draws), nchain, ndraw, ncol, nm, REAL(stats),
+  char* buf = (char*)malloc((size_t)(need > 0 ? need : 1));
+  if (buf == NULL) {
+    free(packed_draws);
+    free(packed_stats);
+    error("stanli: out of memory");
+  }
+  p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm, packed_stats,
                   asInteger(max_depth), buf, (size_t)(need > 0 ? need : 1));
-  return mkString(buf);
+  free(packed_draws);
+  free(packed_stats);
+  SEXP out = PROTECT(mkString(buf));
+  free(buf);
+  UNPROTECT(1);
+  return out;
 }
 
 SEXP stanli_r_optimize(SEXP m, SEXP optlist, SEXP init) {
@@ -2162,4 +2244,332 @@ SEXP stanli_r_variational(SEXP m, SEXP optlist, SEXP init) {
   SEXP out = named_list(5, names, values);
   UNPROTECT(5);
   return out;
+}
+
+/* ---- C-level Stan JSON serializer (issue #657) -------------------------- */
+
+typedef struct {
+  char* data;
+  size_t len;
+  size_t cap;
+} JsonBuf;
+
+static void json_fail(JsonBuf* b, const char* fmt, ...) {
+  char msg[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof msg, fmt, ap);
+  va_end(ap);
+  free(b->data);
+  b->data = NULL;
+  error("%s", msg);
+}
+
+static void json_reserve(JsonBuf* b, size_t extra) {
+  if (extra > SIZE_MAX - b->len - 1) json_fail(b, "JSON output is too large");
+  const size_t need = b->len + extra + 1;
+  if (need <= b->cap) return;
+  size_t cap = b->cap > 0 ? b->cap : 256;
+  while (cap < need) {
+    if (cap > SIZE_MAX / 2) {
+      cap = need;
+      break;
+    }
+    cap *= 2;
+  }
+  char* next = (char*)realloc(b->data, cap);
+  if (next == NULL) json_fail(b, "out of memory serializing JSON");
+  b->data = next;
+  b->cap = cap;
+}
+
+static void json_putc(JsonBuf* b, char c) {
+  json_reserve(b, 1);
+  b->data[b->len++] = c;
+}
+
+static void json_putn(JsonBuf* b, const char* s, size_t n) {
+  json_reserve(b, n);
+  memcpy(b->data + b->len, s, n);
+  b->len += n;
+}
+
+static void json_put_escaped_str(JsonBuf* b, const char* s) {
+  json_putc(b, '"');
+  for (const unsigned char* p = (const unsigned char*)s; *p != '\0'; ++p) {
+    const unsigned char c = *p;
+    switch (c) {
+      case '"':
+        json_putn(b, "\\\"", 2);
+        break;
+      case '\\':
+        json_putn(b, "\\\\", 2);
+        break;
+      case '\b':
+        json_putn(b, "\\b", 2);
+        break;
+      case '\f':
+        json_putn(b, "\\f", 2);
+        break;
+      case '\n':
+        json_putn(b, "\\n", 2);
+        break;
+      case '\r':
+        json_putn(b, "\\r", 2);
+        break;
+      case '\t':
+        json_putn(b, "\\t", 2);
+        break;
+      default:
+        if (c < 0x20) {
+          char esc[7];
+          snprintf(esc, sizeof esc, "\\u%04x", (unsigned)c);
+          json_putn(b, esc, 6);
+        } else {
+          json_putc(b, (char)c);
+        }
+        break;
+    }
+  }
+  json_putc(b, '"');
+}
+
+static void json_na_error(JsonBuf* b, const char* top_var) {
+  if (top_var != NULL)
+    json_fail(b, "Variable '%s' has NA values.", top_var);
+  else
+    json_fail(b, "data cannot contain NA");
+}
+
+static void json_put_real(JsonBuf* b, double v, const char* top_var) {
+  if (ISNAN(v)) {
+    if (R_IsNA(v)) json_na_error(b, top_var);
+    json_putn(b, "\"NaN\"", 5);
+    return;
+  }
+  if (!R_FINITE(v)) {
+    if (v > 0)
+      json_putn(b, "\"Infinity\"", 10);
+    else
+      json_putn(b, "\"-Infinity\"", 11);
+    return;
+  }
+  char num[64];
+  const int n = snprintf(num, sizeof num, "%.17g", v);
+  if (n <= 0 || (size_t)n >= sizeof num)
+    json_fail(b, "failed to format double");
+  json_putn(b, num, (size_t)n);
+}
+
+static void json_put_int(JsonBuf* b, int v, const char* top_var) {
+  if (v == NA_INTEGER) json_na_error(b, top_var);
+  char num[32];
+  const int n = snprintf(num, sizeof num, "%d", v);
+  json_putn(b, num, (size_t)n);
+}
+
+static void json_put_logical(JsonBuf* b, int v, const char* top_var) {
+  if (v == NA_LOGICAL) json_na_error(b, top_var);
+  json_putc(b, v ? '1' : '0');
+}
+
+static void json_put_str_elt(JsonBuf* b, SEXP ch, const char* top_var) {
+  if (ch == NA_STRING) json_na_error(b, top_var);
+  json_put_escaped_str(b, CHAR(ch));
+}
+
+static void json_put_complex(JsonBuf* b, Rcomplex z, const char* top_var) {
+  if (R_IsNA(z.r) || R_IsNA(z.i)) json_na_error(b, top_var);
+  json_putc(b, '[');
+  json_put_real(b, z.r, top_var);
+  json_putn(b, ", ", 2);
+  json_put_real(b, z.i, top_var);
+  json_putc(b, ']');
+}
+
+static void json_put_atomic_at(JsonBuf* b, SEXP x, R_xlen_t idx,
+                               const char* top_var) {
+  switch (TYPEOF(x)) {
+    case REALSXP:
+      json_put_real(b, REAL(x)[idx], top_var);
+      break;
+    case INTSXP:
+      json_put_int(b, INTEGER(x)[idx], top_var);
+      break;
+    case LGLSXP:
+      json_put_logical(b, LOGICAL(x)[idx], top_var);
+      break;
+    case STRSXP:
+      json_put_str_elt(b, STRING_ELT(x, idx), top_var);
+      break;
+    case CPLXSXP:
+      json_put_complex(b, COMPLEX(x)[idx], top_var);
+      break;
+    default:
+      json_fail(b, "unsupported type in Stan data JSON");
+  }
+}
+
+static void json_write_nd(JsonBuf* b, SEXP x, const int* dims,
+                          const R_xlen_t* strides, int rank, int level,
+                          R_xlen_t offset, const char* top_var) {
+  json_putc(b, '[');
+  const int n = dims[level];
+  const R_xlen_t st = strides[level];
+  if (level + 1 == rank) {
+    for (int i = 0; i < n; ++i) {
+      if (i > 0) json_putn(b, ", ", 2);
+      json_put_atomic_at(b, x, offset + (R_xlen_t)i * st, top_var);
+    }
+  } else {
+    for (int i = 0; i < n; ++i) {
+      if (i > 0) json_putn(b, ", ", 2);
+      json_write_nd(b, x, dims, strides, rank, level + 1,
+                    offset + (R_xlen_t)i * st, top_var);
+    }
+  }
+  json_putc(b, ']');
+}
+
+/* Whether a VECSXP's names are a permutation of "1", "2", ..., "n". */
+static int is_tuple_names(SEXP x) {
+  const R_xlen_t n = XLENGTH(x);
+  if (n <= 0) return 0;
+  SEXP nms = getAttrib(x, R_NamesSymbol);
+  if (TYPEOF(nms) != STRSXP || XLENGTH(nms) != n) return 0;
+  unsigned char* seen = (unsigned char*)calloc((size_t)n, 1);
+  if (seen == NULL) return 0;
+  int ok = 1;
+  for (R_xlen_t i = 0; i < n; ++i) {
+    SEXP ch = STRING_ELT(nms, i);
+    if (ch == NA_STRING) {
+      ok = 0;
+      break;
+    }
+    const char* s = CHAR(ch);
+    if (s[0] < '1' || s[0] > '9') {
+      ok = 0;
+      break;
+    }
+    R_xlen_t v = 0;
+    for (const char* p = s; *p != '\0'; ++p) {
+      if (*p < '0' || *p > '9') {
+        ok = 0;
+        break;
+      }
+      v = v * 10 + (*p - '0');
+      if (v > n) {
+        ok = 0;
+        break;
+      }
+    }
+    if (!ok || v < 1 || v > n || seen[v - 1]) {
+      ok = 0;
+      break;
+    }
+    seen[v - 1] = 1;
+  }
+  free(seen);
+  return ok;
+}
+
+static void json_write_value(JsonBuf* b, SEXP x, const char* top_var);
+
+static void json_write_object(JsonBuf* b, SEXP x, int is_top) {
+  const R_xlen_t n = XLENGTH(x);
+  SEXP nms = getAttrib(x, R_NamesSymbol);
+  if (n > 0 && (TYPEOF(nms) != STRSXP || XLENGTH(nms) != n))
+    json_fail(b, "a list with names must name every element");
+  for (R_xlen_t i = 0; i < n; ++i) {
+    SEXP ch = STRING_ELT(nms, i);
+    if (ch == NA_STRING || CHAR(ch)[0] == '\0')
+      json_fail(b, "a list with names must name every element");
+  }
+  json_putc(b, '{');
+  for (R_xlen_t i = 0; i < n; ++i) {
+    if (i > 0) json_putn(b, ", ", 2);
+    const char* key = CHAR(STRING_ELT(nms, i));
+    json_put_escaped_str(b, key);
+    json_putn(b, ": ", 2);
+    json_write_value(b, VECTOR_ELT(x, i), is_top ? key : NULL);
+  }
+  json_putc(b, '}');
+}
+
+static void json_write_value(JsonBuf* b, SEXP x, const char* top_var) {
+  if (TYPEOF(x) == VECSXP) {
+    if (is_tuple_names(x)) {
+      const R_xlen_t n = XLENGTH(x);
+      SEXP nms = getAttrib(x, R_NamesSymbol);
+      json_putc(b, '{');
+      for (R_xlen_t i = 0; i < n; ++i) {
+        if (i > 0) json_putn(b, ", ", 2);
+        json_put_escaped_str(b, CHAR(STRING_ELT(nms, i)));
+        json_putn(b, ": ", 2);
+        json_write_value(b, VECTOR_ELT(x, i), top_var);
+      }
+      json_putc(b, '}');
+      return;
+    }
+    const R_xlen_t n = XLENGTH(x);
+    json_putc(b, '[');
+    for (R_xlen_t i = 0; i < n; ++i) {
+      if (i > 0) json_putn(b, ", ", 2);
+      json_write_value(b, VECTOR_ELT(x, i), top_var);
+    }
+    json_putc(b, ']');
+    return;
+  }
+  SEXP dim = getAttrib(x, R_DimSymbol);
+  if (dim == R_NilValue) {
+    const R_xlen_t n = XLENGTH(x);
+    if (n == 1) {
+      json_put_atomic_at(b, x, 0, top_var);
+      return;
+    }
+    json_putc(b, '[');
+    for (R_xlen_t i = 0; i < n; ++i) {
+      if (i > 0) json_putn(b, ", ", 2);
+      json_put_atomic_at(b, x, i, top_var);
+    }
+    json_putc(b, ']');
+    return;
+  }
+  if (TYPEOF(dim) != INTSXP) json_fail(b, "invalid dim attribute");
+  const int rank = (int)XLENGTH(dim);
+  if (rank <= 0) {
+    json_putn(b, "[]", 2);
+    return;
+  }
+  const int* dims = INTEGER(dim);
+  R_xlen_t stack_strides[16];
+  R_xlen_t* strides = rank <= 16
+                          ? stack_strides
+                          : (R_xlen_t*)malloc((size_t)rank * sizeof(R_xlen_t));
+  if (strides == NULL) json_fail(b, "out of memory");
+  strides[0] = 1;
+  for (int k = 1; k < rank; ++k)
+    strides[k] = strides[k - 1] * (R_xlen_t)dims[k - 1];
+  json_write_nd(b, x, dims, strides, rank, 0, 0, top_var);
+  if (strides != stack_strides) free(strides);
+}
+
+SEXP stanli_r_to_json(SEXP x) {
+  JsonBuf b = {NULL, 0, 0};
+  if (TYPEOF(x) == VECSXP) {
+    SEXP nms = getAttrib(x, R_NamesSymbol);
+    if (XLENGTH(x) == 0 || nms != R_NilValue) {
+      json_write_object(&b, x, 1);
+    } else {
+      json_fail(&b, "a data list must have names for every element");
+    }
+  } else {
+    json_write_value(&b, x, NULL);
+  }
+  json_putc(&b, '\0');
+  SEXP out = PROTECT(mkCharLenCE(b.data, (int)(b.len - 1), CE_UTF8));
+  free(b.data);
+  SEXP res = PROTECT(ScalarString(out));
+  UNPROTECT(2);
+  return res;
 }

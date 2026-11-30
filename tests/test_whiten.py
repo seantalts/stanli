@@ -344,6 +344,35 @@ def test_radon_sampling_matches_default_sampler():
     check_posterior_means(radon_model())
 
 
+def test_whiten_preserves_construct_opts_and_log_prob_grad_scratch():
+    code = """
+    transformed data {
+      real r = normal_rng(0, 1);
+    }
+    parameters {
+      real mu;
+    }
+    model {
+      mu ~ normal(r, 1);
+    }
+    """
+    inner = stanli.Model(stan_code=code, data={}, seed=1)
+    q_hat = np.array([0.0])
+    perm = np.array([0])
+    chol = scipy.sparse.csc_matrix(np.array([[1.0]]))
+    whitened = inner.whiten(q_hat, perm, chol)
+    # Different seed on a model with transformed_data_rng triggers _construct().
+    fit = whitened.sample(chains=1, seed=7, warmup=10, samples=10, refresh=0)
+    assert fit.draws().shape[:2] == (1, 10)
+    # Exercise cached err_buf/lp_buf and contiguous/non-contiguous inputs.
+    lp1, g1 = whitened.log_prob_grad(np.array([0.25], dtype=np.float64))
+    lp2, g2 = whitened.log_prob_grad([0.25])
+    lp3, g3 = whitened.log_prob_grad(np.array([0.25, 9.0])[::2])
+    assert lp1 == lp2 == lp3
+    np.testing.assert_array_equal(g1, g2)
+    np.testing.assert_array_equal(g1, g3)
+
+
 def main():
     failed = 0
     for name, fn in sorted(globals().items()):
