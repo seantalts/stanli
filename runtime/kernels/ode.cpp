@@ -214,6 +214,12 @@ struct DirectRkWorkspace {
   std::vector<double> times;
 };
 
+struct OdeState : KernelState {
+  DirectRkWorkspace direct_rk;
+};
+
+KernelState* make_ode_state(const Op&, const Slot*) { return new OdeState(); }
+
 // Evaluate f, J_y and (when needed) J_theta without constructing a nested
 // autodiff tape. The immutable payload is a clone of the canonical RHS with
 // checkpoint saves for its generated reverse; the exact canonical program
@@ -342,29 +348,31 @@ const char* direct_rk_function_name(const OdeSpec& spec) {
 
 void validate_direct_rk(const char* function_name, const OdeSpec& spec,
                         const double* y0, size_t states, const double* theta,
-                        size_t theta_source) {
+                        size_t theta_source, double t0, const double* ts_values,
+                        size_t n_ts, double rtol, double atol,
+                        int64_t max_steps) {
   const Eigen::Map<const Eigen::VectorXd> y0_map(y0, (Eigen::Index)states);
   const Eigen::Map<const Eigen::VectorXd> theta_map(theta,
                                                     (Eigen::Index)theta_source);
+  const Eigen::Map<const Eigen::VectorXd> ts_map(ts_values, (Eigen::Index)n_ts);
   stan::math::check_finite(function_name, "initial state", y0_map);
-  stan::math::check_finite(function_name, "initial time", spec.t0);
-  stan::math::check_finite(function_name, "times", spec.ts);
+  stan::math::check_finite(function_name, "initial time", t0);
+  stan::math::check_finite(function_name, "times", ts_map);
   stan::math::check_finite(function_name, "ode parameters and data", theta_map);
   stan::math::check_finite(function_name, "ode parameters and data", spec.x_r);
   stan::math::check_finite(function_name, "ode parameters and data", spec.x_i);
   stan::math::check_nonzero_size(function_name, "initial state", y0_map);
-  stan::math::check_nonzero_size(function_name, "times", spec.ts);
-  stan::math::check_sorted(function_name, "times", spec.ts);
-  stan::math::check_less(function_name, "initial time", spec.t0, spec.ts[0]);
-  stan::math::check_positive_finite(function_name, "relative_tolerance",
-                                    spec.rtol);
-  stan::math::check_positive_finite(function_name, "absolute_tolerance",
-                                    spec.atol);
-  stan::math::check_positive(function_name, "max_num_steps", spec.max_steps);
+  stan::math::check_nonzero_size(function_name, "times", ts_map);
+  stan::math::check_sorted(function_name, "times", ts_map);
+  stan::math::check_less(function_name, "initial time", t0, ts_values[0]);
+  stan::math::check_positive_finite(function_name, "relative_tolerance", rtol);
+  stan::math::check_positive_finite(function_name, "absolute_tolerance", atol);
+  stan::math::check_positive(function_name, "max_num_steps", max_steps);
 }
 
 template <bool YAutodiff, bool ThetaAutodiff>
-bool direct_rk_shape_ok(const KernelCtx& ctx, const OdeSpec& spec) {
+bool direct_rk_shape_ok(const KernelCtx& ctx, const OdeSpec& spec, size_t n_ts,
+                        size_t width) {
   if (ctx.in[0].len <= 0 || ctx.in[1].len < 0 || ctx.out.len < 0 ||
       spec.prog.n_y < 0 || spec.prog.n_th < 0 || spec.prog.n_xr < 0 ||
       spec.direct_rk->n_regs < 0 || spec.direct_rk->adj.n_regs < 0)
@@ -377,11 +385,9 @@ bool direct_rk_shape_ok(const KernelCtx& ctx, const OdeSpec& spec) {
       (size_t)spec.prog.n_xr != spec.x_r.size() ||
       spec.prog.out_regs.size() != states ||
       spec.direct_rk->out_regs.size() != states ||
-      (spec.ts.size() != 0 && states > max / spec.ts.size()) ||
-      (size_t)ctx.out.len != spec.ts.size() * states ||
-      states > max - theta_source)
+      (n_ts != 0 && states > max / n_ts) ||
+      (size_t)ctx.out.len != n_ts * states || states > max - theta_source)
     return false;
-  const size_t width = states + theta_source;
   const size_t y_lanes = YAutodiff ? states : 0;
   const size_t theta_lanes = ThetaAutodiff ? theta_source : 0;
   if (y_lanes > max - theta_lanes || 1 > max - y_lanes - theta_lanes)
@@ -395,7 +401,9 @@ bool direct_rk_shape_ok(const KernelCtx& ctx, const OdeSpec& spec) {
 }
 
 template <bool YAutodiff, bool ThetaAutodiff>
-void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec) {
+void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
+                     const double* ts_values, size_t n_ts, size_t width,
+                     const double* controls) {
   using boost::numeric::odeint::integrate_times;
   using boost::numeric::odeint::make_controlled;
   using boost::numeric::odeint::make_dense_output;
@@ -406,18 +414,24 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec) {
 
   const size_t states = (size_t)ctx.in[0].len;
   const size_t theta_source = (size_t)ctx.in[1].len;
-  const size_t width = states + theta_source;
   const size_t y_lanes = YAutodiff ? states : 0;
   const size_t theta_lanes = ThetaAutodiff ? theta_source : 0;
   const size_t coupled_size = states * (1 + y_lanes + theta_lanes);
   const char* function_name = direct_rk_function_name(spec);
+  const double rtol = controls ? controls[0] : spec.rtol;
+  const double atol = controls ? controls[1] : spec.atol;
+  const int64_t max_steps = controls ? (int64_t)controls[2] : spec.max_steps;
 
   validate_direct_rk(function_name, spec, ctx.in[0].data, states,
-                     ctx.in[1].data, theta_source);
-  if ((size_t)ctx.out.len != spec.ts.size() * states)
+                     ctx.in[1].data, theta_source, t0, ts_values, n_ts, rtol,
+                     atol, max_steps);
+  if ((size_t)ctx.out.len != n_ts * states)
     throw std::runtime_error("OP_ODE output shape does not match solve times");
 
-  DirectRkWorkspace workspace;
+  DirectRkWorkspace local_workspace;
+  DirectRkWorkspace& workspace =
+      ctx.state ? static_cast<OdeState*>(ctx.state)->direct_rk
+                : local_workspace;
   workspace.state.assign(coupled_size, 0.0);
   for (size_t i = 0; i < states; ++i) workspace.state[i] = ctx.in[0].data[i];
   if constexpr (YAutodiff)
@@ -428,9 +442,9 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec) {
   // scatter them. Zeroing the complete matrix keeps the established contract.
   std::fill(ctx.scratch, ctx.scratch + (size_t)ctx.out.len * width, 0.0);
 
-  workspace.times.resize(spec.ts.size() + 1);
-  workspace.times[0] = spec.t0;
-  std::copy(spec.ts.begin(), spec.ts.end(), workspace.times.begin() + 1);
+  workspace.times.resize(n_ts + 1);
+  workspace.times[0] = t0;
+  std::copy(ts_values, ts_values + n_ts, workspace.times.begin() + 1);
   DirectRkSystem<YAutodiff, ThetaAutodiff> system(spec, states, theta_source,
                                                   ctx.in[1].data, workspace);
   bool initial_observed = false;
@@ -440,7 +454,7 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec) {
       initial_observed = true;
       return;
     }
-    if (time_index >= spec.ts.size())
+    if (time_index >= n_ts)
       throw std::runtime_error("direct RK observer produced too many states");
     for (size_t output_state = 0; output_state < states; ++output_state) {
       const size_t output = time_index * states + output_state;
@@ -460,21 +474,19 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec) {
   try {
     if (spec.solver == OdeSpec::RK45) {
       integrate_times(
-          make_dense_output(spec.atol, spec.rtol,
+          make_dense_output(atol, rtol,
                             runge_kutta_dopri5<std::vector<double>, double,
                                                std::vector<double>, double>()),
           std::ref(system), workspace.state, workspace.times.begin(),
-          workspace.times.end(), 0.1, observer,
-          max_step_checker(spec.max_steps));
+          workspace.times.end(), 0.1, observer, max_step_checker(max_steps));
     } else {
       integrate_times(
           make_controlled(
-              spec.atol, spec.rtol,
+              atol, rtol,
               runge_kutta_cash_karp54<std::vector<double>, double,
                                       std::vector<double>, double>()),
           std::ref(system), workspace.state, workspace.times.begin(),
-          workspace.times.end(), 0.1, observer,
-          max_step_checker(spec.max_steps));
+          workspace.times.end(), 0.1, observer, max_step_checker(max_steps));
     }
   } catch (const no_progress_error&) {
     stan::math::throw_domain_error(function_name, "",
@@ -482,7 +494,7 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec) {
                                    "Failed to integrate to next output time (",
                                    ") in less than max_num_steps steps");
   }
-  if (time_index != spec.ts.size())
+  if (time_index != n_ts)
     throw std::runtime_error("direct RK observer produced too few states");
 }
 
@@ -528,10 +540,13 @@ void ode_fwd_typed(KernelCtx& ctx, const OdeSpec& s) {
     // oracle without an environment lookup in this repeated kernel. A payload
     // is present only when generated differentiation refused no opcode.
     if constexpr (!T0Autodiff && !TsAutodiff) {
-      if (s.direct_rk_enabled && s.direct_rk && ctx.n_in == 2 &&
+      if (s.direct_rk_enabled && s.direct_rk && N >= 0 && W >= 0 &&
           (s.solver == OdeSpec::RK45 || s.solver == OdeSpec::CKRK) &&
-          direct_rk_shape_ok<YAutodiff, ThetaAutodiff>(ctx, s)) {
-        solve_direct_rk<YAutodiff, ThetaAutodiff>(ctx, s);
+          direct_rk_shape_ok<YAutodiff, ThetaAutodiff>(ctx, s, (size_t)N,
+                                                       (size_t)W)) {
+        solve_direct_rk<YAutodiff, ThetaAutodiff>(ctx, s, t0_value, ts_values,
+                                                  (size_t)N, (size_t)W,
+                                                  ode_runtime_controls(ctx));
         return;
       }
     }
@@ -668,7 +683,8 @@ int64_t ode_scratch(const Op& op, const Slot* slots) {
 }  // namespace
 
 void register_ode_kernels() {
-  register_kernel(OP_ODE, Kernel{ode_fwd, ode_bwd, ode_scratch});
+  register_kernel(OP_ODE,
+                  Kernel{ode_fwd, ode_bwd, ode_scratch, make_ode_state});
 }
 
 }  // namespace stanli

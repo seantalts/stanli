@@ -42,6 +42,10 @@ struct ReduceExecutionContext::Impl {
       std::atomic_flag& busy;
       ~Release() { busy.clear(); }
     } release{busy_};
+    if (workers_.empty()) {
+      for (size_t i = 0; i < count; ++i) work(state, i);
+      return;
+    }
     errors_.resize(count);
     jobs_ = count;
     state_ = state;
@@ -140,8 +144,11 @@ namespace {
 struct ReductionState : KernelState {
   struct Binding {
     double* value;
+    int slot;
     int input;
     int64_t offset, len, gradient;
+    const double* borrowed = nullptr;
+    bool can_borrow = false;
   };
   struct Child {
     std::unique_ptr<Executor> executor;
@@ -179,6 +186,11 @@ struct ReductionState : KernelState {
       const auto& graph = child.executor->graph();
       if (graph.result_slot < 0 || graph.slots.at(graph.result_slot).len != 1)
         throw std::logic_error("reduction child must return a scalar");
+      std::vector<char> written(graph.slots.size(), 0);
+      for (const auto& cop : graph.ops) {
+        written[(size_t)cop.out] = 1;
+        if (cop.out2 >= 0) written[(size_t)cop.out2] = 1;
+      }
       int64_t parameters = 0;
       std::vector<int64_t> parameter_offset(graph.slots.size(), -1);
       for (size_t s = 0; s < graph.slots.size(); ++s)
@@ -197,8 +209,11 @@ struct ReductionState : KernelState {
             len > slots[op.in[in.input]].len - in.offset)
           throw std::logic_error("reduction import exceeds input");
         bound[in.slot] = true;
-        child.bindings.push_back({child.executor->value_ptr(in.slot), in.input,
-                                  in.offset, len, parameter_offset[in.slot]});
+        const bool borrowable = len >= 64 && !written[(size_t)in.slot] &&
+                                in.slot != graph.result_slot;
+        child.bindings.push_back(
+            {child.executor->value_ptr(in.slot), in.slot, in.input, in.offset,
+             len, parameter_offset[in.slot], nullptr, borrowable});
       }
       for (size_t s = 0; s < graph.slots.size(); ++s)
         if (graph.slots[s].is_param && graph.slots[s].len && !bound[s])
@@ -210,10 +225,22 @@ struct ReductionState : KernelState {
   static void forward_job(void* state, size_t i) {
     auto& self = *static_cast<ReductionState*>(state);
     auto& child = self.children[i];
-    for (const auto& in : child.bindings)
-      if (in.len)
-        std::copy_n(self.context->in[in.input].data + in.offset, in.len,
-                    in.value);
+    for (auto& in : child.bindings) {
+      if (!in.len) continue;
+      const double* src = self.context->in[in.input].data + in.offset;
+      if (in.can_borrow) {
+        if (in.borrowed != src) {
+          if (child.executor->rebind_read_only_slot(in.slot, src)) {
+            in.borrowed = src;
+            continue;
+          }
+          in.can_borrow = false;
+        } else {
+          continue;
+        }
+      }
+      std::copy_n(src, in.len, in.value);
+    }
     child.value = self.values_only ? child.executor->forward_value_only()
                                    : child.executor->forward();
   }
@@ -221,6 +248,25 @@ struct ReductionState : KernelState {
     auto& self = *static_cast<ReductionState*>(state);
     auto& child = self.children[i];
     child.executor->reverse(child.gradient.data(), self.context->out_adj);
+  }
+  struct ReduceSlice {
+    ReductionState* self;
+    int input;
+    int64_t offset, len;
+    int64_t tile;
+    std::vector<int64_t> grad_offsets;
+  };
+  static void reduce_grad_job(void* state, size_t t) {
+    const auto& r = *static_cast<const ReduceSlice*>(state);
+    const int64_t begin = (int64_t)t * r.tile;
+    const int64_t end = std::min(begin + r.tile, r.len);
+    double* dst = r.self->context->in_adj[r.input].data + r.offset;
+    for (size_t c = 0; c < r.self->children.size(); ++c) {
+      const int64_t goff = r.grad_offsets[c];
+      if (goff < 0) continue;
+      const double* g = r.self->children[c].gradient.data() + goff;
+      for (int64_t j = begin; j < end; ++j) dst[j] += g[j];
+    }
   }
   void run(void (*job)(void*, size_t)) {
     if (context->eval_state && context->eval_state->reduce)
@@ -247,6 +293,60 @@ void backward(KernelCtx& c) {
   state.ready = false;
   state.context = &c;
   state.run(ReductionState::backward_job);
+  auto* pool = c.eval_state && c.eval_state->reduce &&
+                       c.eval_state->reduce->threads() > 1
+                   ? c.eval_state->reduce
+                   : nullptr;
+  // Detect large shared active imports (identical input/offset/len across
+  // children) and reduce them across disjoint j-tiles in parallel while
+  // preserving exact child-order addition per element.
+  if (pool && state.children.size() > 1 &&
+      !state.children[0].bindings.empty()) {
+    const auto& b0 = state.children[0].bindings;
+    bool all_same_shape = true;
+    for (size_t ch = 1; ch < state.children.size() && all_same_shape; ++ch)
+      if (state.children[ch].bindings.size() != b0.size())
+        all_same_shape = false;
+    if (all_same_shape) {
+      std::vector<char> handled(b0.size(), 0);
+      for (size_t bi = 0; bi < b0.size(); ++bi) {
+        const auto& ref = b0[bi];
+        if (ref.gradient < 0 || !c.in_adj[ref.input].data || ref.len < 1024)
+          continue;
+        bool shared = true;
+        ReductionState::ReduceSlice slice{&state,  ref.input, ref.offset,
+                                          ref.len, 0,         {}};
+        slice.grad_offsets.resize(state.children.size(), -1);
+        for (size_t ch = 0; ch < state.children.size(); ++ch) {
+          const auto& b = state.children[ch].bindings[bi];
+          if (b.input != ref.input || b.offset != ref.offset ||
+              b.len != ref.len) {
+            shared = false;
+            break;
+          }
+          slice.grad_offsets[ch] = b.gradient;
+        }
+        if (!shared) continue;
+        const size_t nt = (size_t)pool->threads();
+        const int64_t tile =
+            std::max<int64_t>(256, (ref.len + (int64_t)nt - 1) / (int64_t)nt);
+        const size_t n_tiles = (size_t)((ref.len + tile - 1) / tile);
+        slice.tile = tile;
+        pool->run(n_tiles, &slice, ReductionState::reduce_grad_job);
+        handled[bi] = 1;
+      }
+      for (const auto& child : state.children)
+        for (size_t bi = 0; bi < child.bindings.size(); ++bi) {
+          if (handled[bi]) continue;
+          const auto& in = child.bindings[bi];
+          if (in.gradient >= 0 && c.in_adj[in.input].data)
+            for (int64_t j = 0; j < in.len; ++j)
+              c.in_adj[in.input].data[in.offset + j] +=
+                  child.gradient[in.gradient + j];
+        }
+      return;
+    }
+  }
   for (const auto& child : state.children)
     for (const auto& in : child.bindings)
       if (in.gradient >= 0 && c.in_adj[in.input].data)

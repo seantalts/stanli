@@ -82,12 +82,25 @@ void WhitenSpec::multiply_c_transpose(double* x, double* acc) const {
 }
 
 void WhitenSpec::to_q(const double* z, double* out) const {
-  std::vector<double> w(z, z + n);
-  if (has_c()) {
-    std::vector<double> acc((size_t)k);
-    solve_c_transpose(w.data(), acc.data());
+  double stack_w[256];
+  std::vector<double> heap_w;
+  double* w = stack_w;
+  if (n > 256) {
+    heap_w.resize((size_t)n);
+    w = heap_w.data();
   }
-  solve_lower_transpose(w.data());
+  std::copy_n(z, n, w);
+  if (has_c()) {
+    double stack_acc[32];
+    std::vector<double> heap_acc;
+    double* acc = stack_acc;
+    if (k > 32) {
+      heap_acc.resize((size_t)k);
+      acc = heap_acc.data();
+    }
+    solve_c_transpose(w, acc);
+  }
+  solve_lower_transpose(w);
   for (int64_t i = 0; i < n; ++i) {
     const auto at = (size_t)perm[(size_t)i];
     out[at] = q_hat[at] + w[(size_t)i];
@@ -95,15 +108,27 @@ void WhitenSpec::to_q(const double* z, double* out) const {
 }
 
 void WhitenSpec::to_z(const double* q, double* out) const {
-  std::vector<double> w((size_t)n);
+  double stack_w[256];
+  std::vector<double> heap_w;
+  double* w = stack_w;
+  if (n > 256) {
+    heap_w.resize((size_t)n);
+    w = heap_w.data();
+  }
   for (int64_t i = 0; i < n; ++i) {
     const auto at = (size_t)perm[(size_t)i];
     w[(size_t)i] = q[at] - q_hat[at];
   }
-  multiply_lower_transpose(w.data(), out);
+  multiply_lower_transpose(w, out);
   if (has_c()) {
-    std::vector<double> acc((size_t)k);
-    multiply_c_transpose(out, acc.data());
+    double stack_acc[32];
+    std::vector<double> heap_acc;
+    double* acc = stack_acc;
+    if (k > 32) {
+      heap_acc.resize((size_t)k);
+      acc = heap_acc.data();
+    }
+    multiply_c_transpose(out, acc);
   }
 }
 

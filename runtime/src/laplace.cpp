@@ -266,23 +266,25 @@ struct InnerObjective {
   Gradient* grad;
   VectorXd q;
   const std::vector<int>* iu;
+  VectorXd full;
+  VectorXd g_scratch;
   int operator()(const VectorXd& u, double& f, VectorXd& g) {
     for (size_t k = 0; k < iu->size(); ++k) q[(*iu)[k]] = u[(Eigen::Index)k];
-    VectorXd full;
     double lp;
     try {
       lp = (*grad)(q, full);
     } catch (const EvalError&) {
       return 1;
     }
-    g = -restrict_to(full, *iu);
+    g.resize((Eigen::Index)iu->size());
+    for (size_t k = 0; k < iu->size(); ++k)
+      g[(Eigen::Index)k] = -full[(*iu)[k]];
     if (!std::isfinite(lp) || !g.allFinite()) return 1;
     f = -lp;
     return 0;
   }
   int operator()(const VectorXd& u, double& f) {
-    VectorXd g;
-    return (*this)(u, f, g);
+    return (*this)(u, f, g_scratch);
   }
 };
 

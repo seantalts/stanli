@@ -64,7 +64,8 @@ constexpr int64_t kDensityElem = kLaneDensityElem;
 // Splitting is bounded work, not a retry loop: each one costs a re-pass over
 // a bucket, and a graph that presents thousands of interleaved writers must
 // not turn that into a quadratic term.
-constexpr int64_t kMaxSplits = 32;
+constexpr int64_t kMaxSplits = 64;
+constexpr int64_t kMaxSplitsPerBucket = 16;
 
 // OP_CATEGORICAL is admitted only as a lane delimiter. Its complete per-call
 // contract lives in the comparable variant byte, like the other registered
@@ -520,10 +521,19 @@ PartitionStats partition_lanes(Graph& g, Fills& fills,
   // of its lanes splits at that op and both halves are reconsidered, so an
   // interleaved model still gets the lanes on either side. Splits are capped
   // for the reason the per-period arrays in reroll.cpp are.
-  std::vector<std::vector<int>> work(buckets.begin(), buckets.end());
+  struct WorkBucket {
+    size_t root;
+    std::vector<int> ids;
+  };
+  std::vector<WorkBucket> work;
+  work.reserve(buckets.size());
+  for (size_t b = 0; b < buckets.size(); ++b)
+    work.push_back(WorkBucket{b, std::move(buckets[b])});
+  std::vector<int64_t> bucket_splits(buckets.size(), 0);
   int64_t splits = 0;
   for (size_t bi = 0; bi < work.size(); ++bi) {
-    const std::vector<int> ids = work[bi];
+    const size_t root = work[bi].root;
+    const std::vector<int> ids = work[bi].ids;
     const int64_t L = (int64_t)ids.size();
     if (L < kMinLanes) continue;
     const Lane& lane0 = lanes[(size_t)ids[0]];
@@ -542,7 +552,7 @@ PartitionStats partition_lanes(Graph& g, Fills& fills,
     };
     const auto split_here = [&]() {
       if (split_at >= n_ops) return false;
-      if (splits >= kMaxSplits) {
+      if (splits >= kMaxSplits || bucket_splits[root] >= kMaxSplitsPerBucket) {
         why->why = LaneDecline::kSplitCap;
         return false;
       }
@@ -555,8 +565,11 @@ PartitionStats partition_lanes(Graph& g, Fills& fills,
       }
       if (lo.size() == ids.size() || hi.size() == ids.size()) return false;
       ++splits;
-      if ((int64_t)lo.size() >= kMinLanes) work.push_back(std::move(lo));
-      if ((int64_t)hi.size() >= kMinLanes) work.push_back(std::move(hi));
+      ++bucket_splits[root];
+      if ((int64_t)lo.size() >= kMinLanes)
+        work.push_back(WorkBucket{root, std::move(lo)});
+      if ((int64_t)hi.size() >= kMinLanes)
+        work.push_back(WorkBucket{root, std::move(hi)});
       return true;
     };
     // Lanes that read different slots at one position may still fuse in
@@ -564,7 +577,7 @@ PartitionStats partition_lanes(Graph& g, Fills& fills,
     // condition do. Constants form one group, since they fuse as values.
     int vary_p = -1, vary_j = -1;
     const auto split_by_slot = [&]() {
-      if (splits >= kMaxSplits) {
+      if (splits >= kMaxSplits || bucket_splits[root] >= kMaxSplitsPerBucket) {
         why->why = LaneDecline::kSplitCap;
         return false;
       }
@@ -581,10 +594,13 @@ PartitionStats partition_lanes(Graph& g, Fills& fills,
       bool any = false;
       for (std::vector<int>& grp : groups)
         if ((int64_t)grp.size() >= kMinLanes) {
-          work.push_back(std::move(grp));
+          work.push_back(WorkBucket{root, std::move(grp)});
           any = true;
         }
-      splits += any;
+      if (any) {
+        ++splits;
+        ++bucket_splits[root];
+      }
       return any;
     };
     // Every slot the fused ops read from outside the bucket must hold still

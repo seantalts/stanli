@@ -219,6 +219,10 @@ class Executor {
   const double* value_ptr(int slot) const { return slot_data_(slot); }
   // Fill without exposing a writable pointer. Used by compiled-model binding.
   void set_values(int slot, const double* data, size_t size);
+  // Redirect every op input reading an unwritten, non-result slot to external
+  // storage (e.g., reduce_sum children borrowing parent input buffers without
+  // copying). Returns false if the slot is written or is the result slot.
+  bool rebind_read_only_slot(int slot, const double* data);
   int64_t shared_data_size() const { return data_->size(); }
   int64_t mutable_value_size() const { return values_.size(); }
 

@@ -743,8 +743,8 @@ void Executor::bind_() {
     void (*b)(KernelCtx&) = k.backward;
     if (!b) continue;
     const size_t ci = has_shared_primals ? (size_t)primal_sources[i] : i;
-    if (has_shared_primals && op.primal_source >= 0 &&
-        op.primal_source != op.out && op.out2 < 0 && k.cached_micro) {
+    if (op.out2 < 0 && k.cached_micro &&
+        (op.opcode != OP_INDEX || graph_.idata_pool.empty())) {
       const size_t before = micro_.size();
       if (pending.empty()) run_start = before;
       if (k.cached_micro(ctx_[ci], micro_)) {
@@ -858,6 +858,24 @@ void Executor::set_values(int slot, const double* data, size_t size) {
     throw std::logic_error("borrowed slot is read-only");
   if (data_offsets_[slot] >= 0) detach_data_();
   if (size) std::copy_n(data, size, slot_data_(slot));
+}
+
+bool Executor::rebind_read_only_slot(int slot, const double* data) {
+  if (slot < 0 || static_cast<size_t>(slot) >= graph_.slots.size() ||
+      slot == graph_.result_slot || data == nullptr)
+    return false;
+  for (const auto& op : graph_.ops)
+    if (op.out == slot || op.out2 == slot) return false;
+  size_t next_forward = 0, next_cached = fwd_fn_.size();
+  for (const auto& op : graph_.ops) {
+    const size_t ci = op.primal_source >= 0 && op.primal_source != op.out
+                          ? next_cached++
+                          : next_forward++;
+    for (int k = 0; k < op.n_in; ++k)
+      if (op.in[k] == slot) ctx_[ci].in[k].data = const_cast<double*>(data);
+  }
+  if (!fused_.empty()) refresh_micros_();
+  return true;
 }
 
 void Executor::set_profile(bool on) {

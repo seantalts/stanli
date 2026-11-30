@@ -41,29 +41,22 @@ int64_t product(const std::vector<int64_t>& dims) {
 // constrained leaf, the serial position of that value.
 int64_t serial_index(const std::vector<int64_t>& dims, int leaf_rank, int64_t b,
                      int64_t j) {
-  const size_t n = dims.size();
-  const size_t outer = n - (size_t)leaf_rank;
-  std::vector<int64_t> index(n, 0);
-
-  // Outer dims are enumerated outer-major, so the LAST outer dimension moves
-  // fastest as `b` counts up.
+  const size_t outer = dims.size() - (size_t)leaf_rank;
+  int64_t outer_prod = 1;
+  for (size_t d = 0; d < outer; ++d) outer_prod *= dims[d];
+  if (outer_prod == 0) return 0;
+  // The leaf is column-major (first leaf dim fastest), matching serial order
+  // after all outer dims, so its contribution is j * outer_prod.
+  int64_t serial = j * outer_prod;
+  // Outer dims are outer-major in arena order (last outer dim fastest in b)
+  // and first-dim-fastest in serial order.
   int64_t rest = b;
+  int64_t stride = outer_prod;
   for (size_t d = outer; d-- > 0;) {
-    index[d] = rest % dims[d];
-    rest /= dims[d];
-  }
-  // The leaf is column-major, so its FIRST dimension moves fastest.
-  int64_t leaf = j;
-  for (size_t d = outer; d < n; ++d) {
-    index[d] = leaf % dims[d];
-    leaf /= dims[d];
-  }
-
-  // Serial: first logical index fastest.
-  int64_t serial = 0, stride = 1;
-  for (size_t d = 0; d < n; ++d) {
-    serial += index[d] * stride;
-    stride *= dims[d];
+    const int64_t dim = dims[d];
+    stride /= dim;
+    serial += (rest % dim) * stride;
+    rest /= dim;
   }
   return serial;
 }

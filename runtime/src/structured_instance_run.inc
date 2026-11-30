@@ -1431,10 +1431,14 @@ bool Execution::instance_trip(double outer_value, Flow& flow,
   FrameTemplate& t = *found->second;
   const auto failed = [&]() {
     ++in.fallback;
-    if (in.fallback > 64 && in.fallback > 4 * in.instantiated)
+    if (in.fallback >= 8 && in.fallback > 2 * in.instantiated)
       in.enabled = false;
     return false;
   };
+  if (s.workspace.size() > 65536) {
+    in.enabled = false;
+    return false;
+  }
   Relocation r;
   if (!admit(t, r)) {
     t.stale = true;

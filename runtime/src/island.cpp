@@ -880,13 +880,16 @@ struct Carver {
           may_forward_adjacent_copy_destination(cc.prog))
         c.destination_source = std::make_unique<IslandProg>(cc.prog);
       compact_island_gated(cc.prog, false);
-      // gen_adjoint keeps every forward instruction and only adds registers,
-      // so the forward part of the price is a lower bound on the whole. A
-      // run whose graph cost is below it stays on the graph without an
-      // adjoint. The debug estimate lines keep the full price.
+      // gen_adjoint keeps every forward instruction and only adds registers:
+      // if it succeeds, adj.code has cost >= instr_cost(prog.code); if it
+      // refuses, adj_regs == prog.n_regs. So min(n_regs, instr_cost(prog.code))
+      // is a sound lower bound on the backward side before running gen_adjoint.
+      const int64_t fwd_lower = forward_cost(cc, cc.prog, cc.live_in_slots);
+      const int64_t bwd_lower =
+          std::min<int64_t>((int64_t)cc.prog.n_regs, instr_cost(cc.prog.code));
       if (!debug_env("STANLI_ISLAND_ALWAYS") &&
           !debug_env("STANLI_DEBUG_ISLAND") &&
-          forward_cost(cc, cc.prog, cc.live_in_slots) > graph_cost(i, j)) {
+          fwd_lower + bwd_lower > graph_cost(i, j)) {
         c.compiled = true;
         c.graph_cost = graph_cost(i, j);
         c.prog = std::move(cc.prog);
@@ -1191,7 +1194,7 @@ struct Carver {
     }
     if (i != begin) liveness_queue_cuts.push_back(i);
     if ((int64_t)(j - i) >= kMinIslandOps) {
-      if (price.evaluated) {
+      if (price.evaluated && price.any) {
         liveness_queue.push_back(evaluate(i, j, "island-liveness-selected"));
       } else {
         // An unpriced interval remains graph operations. Do not compile it

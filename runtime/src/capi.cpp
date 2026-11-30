@@ -2,6 +2,7 @@
 
 #include <stanli/algorithms.hpp>
 #include <stanli/compile.hpp>
+#include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/execution_report.hpp>
 #include <stanli/diagnose.hpp>
@@ -28,13 +29,14 @@
 #include "rapidjson.hpp"
 #include "service_model.hpp"
 
-#include <stan/math/rev/functor/finite_diff_hessian_auto.hpp>
+#include <stan/math/prim/fun/finite_diff_stepsize.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdio>
@@ -1603,19 +1605,43 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
       hooks.poll = [poll, poll_user] { return poll(poll_user) != 0; };
     const stanli::detail::ServiceModel model(*m->ex, hooks);
     model.check_interrupt();
-    const auto density = [&](auto&& theta) {
-      return model.template log_prob<true, true, stan::math::var>(theta,
-                                                                  nullptr);
-    };
-    Eigen::VectorXd g;
-    Eigen::MatrixXd h;
-    double value = 0;
-    stan::math::internal::finite_diff_hessian_auto(
-        density, Eigen::Map<const Eigen::VectorXd>(q, n), value, g, h);
+    // Central finite differences of direct double gradients: matches
+    // stan::math::internal::finite_diff_hessian_auto's stepsize and
+    // symmetrization without 2n+1 nested reverse-mode var tapes.
+    Eigen::VectorXd g(n);
+    const double value = model.value_and_gradient(q, g.data());
+    std::vector<double> x_temp((size_t)n);
+    if (n > 0) std::copy_n(q, n, x_temp.data());
+    std::vector<double> epsilons((size_t)n);
+    std::vector<double> g_plus((size_t)n * (size_t)n);
+    std::vector<double> g_minus((size_t)n * (size_t)n);
+    for (int64_t i = 0; i < n; ++i) {
+      epsilons[(size_t)i] = stan::math::finite_diff_stepsize(q[i]);
+      x_temp[(size_t)i] = q[i] + epsilons[(size_t)i];
+      (void)model.value_and_gradient(x_temp.data(),
+                                     g_plus.data() + (size_t)i * (size_t)n);
+      x_temp[(size_t)i] = q[i];
+    }
+    for (int64_t i = 0; i < n; ++i) {
+      x_temp[(size_t)i] = q[i] - epsilons[(size_t)i];
+      (void)model.value_and_gradient(x_temp.data(),
+                                     g_minus.data() + (size_t)i * (size_t)n);
+      x_temp[(size_t)i] = q[i];
+    }
+    for (int64_t i = 0; i < n; ++i) {
+      for (int64_t j = i; j < n; ++j) {
+        const double hij = (g_plus[(size_t)j * (size_t)n + (size_t)i] -
+                            g_minus[(size_t)j * (size_t)n + (size_t)i]) /
+                               (4.0 * epsilons[(size_t)j]) +
+                           (g_plus[(size_t)i * (size_t)n + (size_t)j] -
+                            g_minus[(size_t)i * (size_t)n + (size_t)j]) /
+                               (4.0 * epsilons[(size_t)i]);
+        hessian[(size_t)i * (size_t)n + (size_t)j] = hij;
+        hessian[(size_t)j * (size_t)n + (size_t)i] = hij;
+      }
+    }
     *lp = value;
-    if (grad != nullptr) Eigen::Map<Eigen::VectorXd>(grad, n) = g;
-    Eigen::Map<Eigen::Matrix<double, -1, -1, Eigen::RowMajor>>(hessian, n, n) =
-        h;
+    if (grad != nullptr) std::copy_n(g.data(), n, grad);
     return 0;
   } catch (const stanli::detail::Interrupted&) {
     if (stan::math::empty_nested()) stan::math::recover_memory();
@@ -2144,25 +2170,59 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
 
     const int64_t width = row_width(*m);
     std::vector<std::unique_ptr<stanli::Executor>> wa_clones;
-    std::vector<stanli::Executor*> wa_execs;
-    // A large write_array executor is shared: chains take turns with it
-    // rather than each holding a copy.
+    std::vector<stanli::Executor*> wa_pool;
+    // Only as many write_array executors as concurrent worker threads can run
+    // at once, bounded by the 1 GiB copy budget when sharing is not forced.
+    const int max_workers =
+        stanli::thread_safe_build()
+            ? std::min(n_chains, std::max(1, opts->num_threads))
+            : 1;
     const bool share_wa =
-        m->wa_ex && stanli::share_across_chains(*m->wa_ex, n_chains);
-    std::mutex wa_turn;
-    if (values != nullptr) {
-      if (m->wa_ex) {
-        wa_execs.push_back(m->wa_ex.get());
-        for (int c = 1; c < n_chains; ++c) {
-          if (share_wa) {
-            wa_execs.push_back(m->wa_ex.get());
-            continue;
-          }
-          wa_clones.push_back(std::make_unique<stanli::Executor>(*m->wa_ex));
-          wa_execs.push_back(wa_clones.back().get());
+        m->wa_ex && stanli::share_across_chains(*m->wa_ex, max_workers);
+    int wa_pool_size = 0;
+    if (values != nullptr && m->wa_ex) {
+      if (share_wa) {
+        const char* forced = stanli::debug_env("STANLI_SHARE_WRITE_ARRAY");
+        if (forced != nullptr && forced[0] == '1') {
+          wa_pool_size = 1;
+        } else {
+          constexpr int64_t kCopyBudget = int64_t{1} << 30;
+          const int64_t per_copy =
+              std::max<int64_t>(1, m->wa_ex->storage_bytes());
+          const int64_t extra = kCopyBudget / per_copy;
+          wa_pool_size = std::min(
+              max_workers,
+              static_cast<int>(std::min<int64_t>(max_workers, extra + 1)));
         }
+      } else {
+        wa_pool_size = max_workers;
+      }
+      wa_pool.reserve((size_t)wa_pool_size);
+      wa_pool.push_back(m->wa_ex.get());
+      for (int k = 1; k < wa_pool_size; ++k) {
+        wa_clones.push_back(std::make_unique<stanli::Executor>(*m->wa_ex));
+        wa_pool.push_back(wa_clones.back().get());
       }
     }
+    std::mutex wa_mu;
+    std::condition_variable wa_cv;
+    const auto checkout_wa = [&]() -> stanli::Executor* {
+      if (wa_pool_size <= 0) return nullptr;
+      if (max_workers <= 1) return wa_pool[0];
+      std::unique_lock<std::mutex> lk(wa_mu);
+      wa_cv.wait(lk, [&] { return !wa_pool.empty(); });
+      stanli::Executor* ex = wa_pool.back();
+      wa_pool.pop_back();
+      return ex;
+    };
+    const auto checkin_wa = [&](stanli::Executor* ex) {
+      if (ex == nullptr || max_workers <= 1) return;
+      {
+        std::lock_guard<std::mutex> lk(wa_mu);
+        wa_pool.push_back(ex);
+      }
+      wa_cv.notify_one();
+    };
 
     // Every stored draw goes straight into the caller's buffers, so no copy
     // of the run is held beside them.
@@ -2179,11 +2239,14 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
                       sizeof(double) * STANLI_N_SAMPLER_COLS);
         if (values == nullptr) return;
         double* out = values + at * width;
-        std::unique_lock<std::mutex> turn(wa_turn, std::defer_lock);
-        if (share_wa) turn.lock();
+        stanli::Executor* wa = checkout_wa();
+        struct WaGuard {
+          const decltype(checkin_wa)& fn;
+          stanli::Executor* ex;
+          ~WaGuard() { fn(ex); }
+        } wa_guard{checkin_wa, wa};
         try {
-          write_row(*m, *execs[(size_t)c],
-                    m->wa_ex ? wa_execs[(size_t)c] : nullptr, q, out, rng);
+          write_row(*m, *execs[(size_t)c], wa, q, out, rng);
         } catch (const std::domain_error&) {
           // Match the CLI: a rejected output row does not discard the chain
           // or restore any randomness consumed before the rejection.

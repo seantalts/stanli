@@ -185,9 +185,39 @@ int make_inplace_updates(Graph& g, const std::vector<int>& roots) {
 
     const uint16_t inplace_opcode = inplace_form(op.opcode);
     if (inplace_opcode == 0) {
+      // Forward-only graphs (write_array) have no reverse sweep, so an OP_LOOP
+      // whose carry-in dies here can reuse that buffer for its same-length
+      // carry-out instead of allocating a fresh matrix slot per loop (#656).
+      if (g.forward_only && op.opcode == OP_LOOP && op.out2 < 0 &&
+          op.out >= 0 && !g.slots[op.out].is_param && !g.slots[op.out].pinned &&
+          !root_set.count(op.out) && g.slots[op.out].len > 0) {
+        int alias = -1;
+        for (int j = 0; j < op.n_in; ++j) {
+          const int cand = op.in[j];
+          if (cand < 0 || cand == op.out || !output_safe_producer[cand] ||
+              g.slots[cand].is_param || g.slots[cand].pinned ||
+              root_set.count(cand) ||
+              g.slots[cand].len != g.slots[op.out].len ||
+              last_use[cand] != static_cast<int>(i))
+            continue;
+          alias = cand;
+          break;
+        }
+        if (alias >= 0) {
+          rename[op.out] = alias;
+          last_use[alias] = std::max(last_use[alias], last_use[op.out]);
+          g.slots[op.out].len = 0;
+          op.out = alias;
+          output_safe_producer[alias] = 1;
+          ++n_rewritten;
+          continue;
+        }
+      }
       if (!routes_only)
         for (int j = 0; j < op.n_in; ++j) value_reader[op.in[j]] = 1;
       mark_fresh_output(op.out);
+      if (g.forward_only && op.out >= 0 && !g.slots[op.out].is_param)
+        output_safe_producer[op.out] = 1;
       if (op.out2 >= 0) output_safe_producer[op.out2] = 0;
       continue;
     }
@@ -312,7 +342,10 @@ int forward_stores_to_loads(Graph& g, const std::vector<int>& roots) {
     if (drop[k]) continue;
     Op& op = g.ops[k];
     const bool is_store =
-        op.opcode == OP_SET_INDEX || op.opcode == OP_SET_INDEX_INPLACE;
+        op.opcode == OP_SET_INDEX || op.opcode == OP_SET_INDEX_INPLACE ||
+        op.opcode == OP_SET_SLICE || op.opcode == OP_SET_SLICE_INPLACE ||
+        op.opcode == OP_SET_SLICE_STRIDED ||
+        op.opcode == OP_SET_SLICE_STRIDED_INPLACE;
     if (is_store && !read_after[op.out] && !root_set.count(op.out)) {
       drop[k] = 1;
       ++removed;
