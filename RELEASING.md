@@ -2,16 +2,14 @@
 
 `.github/workflows/wheels.yml` builds five wheels: macOS arm64 and x86_64,
 manylinux_2_28 x86_64 and aarch64, and Windows x86_64. Pull requests with
-source changes run the manylinux x86_64 build plus the Windows x86_64
-build, and a Windows gate that cross-builds `stanli-compile.exe` and
-byte-compares the portable producer with the JavaScript producer.
+source changes run the manylinux x86_64 build, the Windows x86_64 build, and
+the shared Linux native/JavaScript compiler parity check.
 Prose-only changes and the generated browser page take a static check
 path. The allowlist fails closed, so an unfamiliar path gets the full
-build. All five builds run after merge, nightly, and on release tags.
+build. All five platform builds run after merge to `main` and on demand.
 All five wheels link the embedded compiler. The Windows wheel links an embed
 archive that the `stanc-embed-windows` job builds natively (MSYS2 CLANG64 and
-a native opam switch), so it ships no `stanli-compile.exe`; that executable
-is still built for the parity gate but is not packaged. Every wheel
+a native opam switch), so it ships no `stanli-compile.exe`. Every wheel
 runs the test suite, checks its platform contract, and samples eight
 schools from a clean installed environment.
 
@@ -21,9 +19,9 @@ Bump the version in `python/stanli/__init__.py`, `js/package.json`,
 `r/DESCRIPTION`, `r/R/install.R` and `runtime/src/version.hpp` in one
 commit (`stanli_runtime_release` in `install.R` pins the runtime the R
 package downloads, and `version.hpp` names the release in the build id of a
-runtime built without CMake), add a `CHANGELOG.md` entry, then tag. Pull
-requests do not touch `CHANGELOG.md`; write the entry from the pull
-requests merged since the previous tag (`gh pr list --state merged --search "merged:>DATE"`), grouped as
+runtime built without CMake), add a `CHANGELOG.md` entry, merge to `main`,
+then tag. Pull requests do not touch `CHANGELOG.md`; write the entry from the
+pull requests merged since the previous tag (`gh pr list --state merged --search "merged:>DATE"`), grouped as
 Performance, Features, Fixes, then Docs and Internal:
 
 ```
@@ -31,7 +29,11 @@ git tag -a v0.21.0 -m "stanli 0.21.0" && git push origin v0.21.0
 ```
 
 One `v*` tag publishes every channel: PyPI, npm, and the GitHub runtime
-release the R package installs from. The publish jobs assert the tag
+release the R package installs from. Rather than rebuilding every platform,
+the `release-source` job locates the green `main` run of `wheels.yml` for the
+exact tagged commit (waiting for it if it is still in flight after a merge)
+and promotes its verified wheels, runtime tarballs, and browser artifacts to
+the publish jobs. The publish jobs assert the tag
 matches each manifest, so a forgotten bump fails the release rather than
 shipping channels that disagree. Uploads go through PyPI and npm trusted
 publishing; no API token exists in the repo, and the `pypi` and `npm`

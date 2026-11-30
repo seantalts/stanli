@@ -5,10 +5,11 @@
 # installed Python/R packages and the shared native/JavaScript compiler. A
 # PR that can change a value of the corpus replay also replays it on macOS
 # arm64, where the ULP ledger applies.
-# Performance comparisons and the extra platform builds run after merge,
-# nightly, on demand, and on tags.
+# Performance comparisons, sanitizers, and the extra platform builds run after
+# merge and on demand.
 # Shipped Linux and Windows builds retain their established GCC toolchains.
-# Publishing is gated on the tag and its platform builds.
+# Release tags (v* and npm-v*) promote the verified artifacts from a green main
+# run for the exact tagged commit rather than rebuilding every platform again.
 #
 # Not cibuildwheel: it exists to build one wheel per CPython version, and
 # stanli ships a ctypes-loaded shared library with no extension module, so
@@ -16,12 +17,11 @@
 #
 # Windows builds under mingw-w64 (stan-math does not build under MSVC,
 # which is why RStan ships through RTools), exports the C ABI through a
-# .def file, and bundles exact-source stock and stanli compiler executables as
-# subprocesses. Keeping the compilers in separate processes avoids introducing
-# a Windows OCaml DLL ABI and isolates compiler state from the sampler. Source
-# PRs require this build and its compiler prerequisites to catch Windows-only
-# compilation, runtime, and packaging failures before merge. The full Windows
-# development setup matrix remains post-submit. Publishing waits for the wheel.
+# .def file, and embeds the exact-source stanc3 compiler archive built natively
+# by stanc-embed-windows into stanli.dll. Source PRs require this build and its
+# compiler prerequisite to catch Windows-only compilation, runtime, and
+# packaging failures before merge. The full Windows development setup matrix
+# runs nightly in dev-setup-windows.yml.
 name: wheels
 
 on:
@@ -29,9 +29,6 @@ on:
     branches: [main]
     tags: ['v*', 'npm-v*']
   pull_request:
-  schedule:
-    # 08:00 UTC daily, which is overnight in US time zones.
-    - cron: '0 8 * * *'
   workflow_dispatch:
 
 permissions:
@@ -67,6 +64,7 @@ jobs:
   # not R-only. With no such main run, the PR gets the full build.
   changes:
     name: classify changed files
+    if: "!startsWith(github.ref, 'refs/tags/')"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -183,6 +181,7 @@ jobs:
   # prove that their measured tables and markers are current.
   static_checks:
     name: static project checks
+    if: "!startsWith(github.ref, 'refs/tags/')"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -201,6 +200,8 @@ jobs:
         run: test -s LICENSE && test -s THIRD_PARTY_LICENSES.md
       - name: Check the R package's copy of capi.h
         run: bash tools/check_r_capi_copy.sh
+      - name: Verify the bundled JavaScript compiler provenance
+        run: bash tools/check_bundled_stanc_js.sh
       - name: Check the runtime's version header
         run: bash tools/check_versions.sh
       - name: Check development setup contracts
@@ -243,7 +244,9 @@ jobs:
   # Extra build configuration for downstream embedding; run after merge.
   no-stdio:
     name: runtime without stdio
-    if: github.event_name != 'pull_request'
+    if: >-
+      github.event_name != 'pull_request' &&
+      !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -273,8 +276,9 @@ jobs:
     name: build (${{ matrix.plat }})
     needs: changes
     if: >-
-      github.event_name != 'pull_request' ||
-      needs.changes.outputs.heavy == 'true'
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.heavy == 'true')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     container:
@@ -398,7 +402,11 @@ jobs:
         run: |
           # $PWD, not github.workspace: inside the manylinux containers the
           # workspace mounts at a different path than the expression gives.
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          # Cap macOS caches at 350M so old object generations do not crowd
+          # GitHub's 10 GB repository cache limit across both macOS runners.
+          ccache_maxsize=600M
+          if [ "$(uname -s)" = Darwin ]; then ccache_maxsize=350M; fi
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE="$ccache_maxsize"
           # The PCH is regenerated after every checkout. Ignore its file times
           # while still hashing header contents, or every PCH consumer misses
           # the restored cache even when its compile inputs are unchanged.
@@ -806,8 +814,9 @@ jobs:
     name: differential tests against Stan Math
     needs: changes
     if: >-
-      github.event_name != 'pull_request' ||
-      needs.changes.outputs.heavy == 'true'
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.heavy == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container:
@@ -1014,7 +1023,7 @@ jobs:
 
       - name: Configure and build stanli_check
         run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=350M
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
@@ -1045,8 +1054,9 @@ jobs:
     name: R package against the runtime
     needs: [changes, build, browser-compiler]
     if: >-
-      !cancelled() && (needs.changes.outputs.artifact_run != '' ||
-      (needs.build.result == 'success' && needs.browser-compiler.result == 'success'))
+      !cancelled() && !startsWith(github.ref, 'refs/tags/') &&
+      (needs.changes.outputs.artifact_run != '' ||
+       (needs.build.result == 'success' && needs.browser-compiler.result == 'success'))
     permissions:
       contents: read
       actions: read
@@ -1168,12 +1178,14 @@ jobs:
           name: r-check-log
           path: r/stanli.Rcheck/
 
-  # Full platform builds run after merge, nightly, and on tags. Test the same
+  # Full platform builds run after merge and on demand. Test the same
   # optional R integrations against those fresh artifacts, and measure actual
   # session startup on each host rather than extrapolating Linux timings.
   r-platform-tests:
     name: R ecosystem (${{ matrix.runtime }})
-    if: github.event_name != 'pull_request'
+    if: >-
+      github.event_name != 'pull_request' &&
+      !startsWith(github.ref, 'refs/tags/')
     needs: [build, windows]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -1236,207 +1248,21 @@ jobs:
           name: r-first-posterior-${{ matrix.runtime }}
           path: r-first-posterior.csv
 
-  # Cross-build stanli's portable-MIR executable and stock stanc from the
-  # same stanc3 fork revision the wheels embed, using stanc3's own
-  # Linux-to-Windows recipe. The Windows wheel no longer ships this
-  # executable (it embeds the compiler; see stanc-embed-windows), but the
-  # parity job below keeps checking it against the JavaScript producer.
-  stanc-windows:
-    name: cross-build Windows compilers
-    needs: changes
-    if: >-
-      github.event_name != 'pull_request' ||
-      needs.changes.outputs.heavy == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: ./.github/actions/pins
-
-      # On a warm setup-ocaml cache this job still spent 73 seconds in setup
-      # and 187 seconds cloning, installing 68 cross packages, and building.
-      # Cache the complete 20 MB product instead. The key deliberately covers
-      # every local input checked by the provenance stamp; the version prefix
-      # owns the fixed Windows target, Dune context, profile, and subst recipe.
-      - name: Restore the cross-built Windows compilers
-        id: windows-compilers-cache
-        uses: actions/cache@v4
-        with:
-          path: windows-compilers/
-          key: >-
-            windows-compilers-v1-${{ env.STANC3_SRC_REPO }}-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-dune${{ env.DUNE_VERSION }}-${{ hashFiles('.gitattributes', 'compiler/ocaml/**', 'compiler/js/**', 'tools/stanc_embed/**') }}
-
-      - name: Cross-compiler
-        if: steps.windows-compilers-cache.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y file gcc-mingw-w64-x86-64 \
-            gcc-mingw-w64-i686
-
-      - name: OCaml ${{ env.OCAML_VERSION }} for Windows
-        if: steps.windows-compilers-cache.outputs.cache-hit != 'true'
-        uses: ocaml/setup-ocaml@v3
-        with:
-          cache-prefix: stanli-windows-${{ env.STANC3_SRC_SHA }}
-          dune-cache: true
-          ocaml-compiler: ocaml-windows64.${{ env.OCAML_VERSION }}
-          opam-repositories: |
-            windows: http://github.com/ocaml-cross/opam-cross-windows.git
-            default: https://github.com/ocaml/opam-repository.git
-
-      - name: Dune ${{ env.DUNE_VERSION }}
-        if: steps.windows-compilers-cache.outputs.cache-hit != 'true'
-        run: opam pin add -y dune "$DUNE_VERSION"
-
-      - name: Build the pinned compilers
-        if: steps.windows-compilers-cache.outputs.cache-hit != 'true'
-        run: |
-          bash tests/test_windows_provenance.sh
-          tools/with_retry.sh git clone "$STANC3_SRC_REPO" deps/stanc3-src
-          git -C deps/stanc3-src checkout -q --detach "$STANC3_SRC_SHA"
-          test "$(git -C deps/stanc3-src rev-parse HEAD)" = "$STANC3_SRC_SHA"
-          (cd deps/stanc3-src &&
-           bash -x scripts/install_build_deps_windows.sh &&
-           opam exec -- dune subst &&
-           opam exec -- dune build -x windows --profile release \
-             src/stanc/stanc.exe)
-          mkdir -p windows-compilers
-          cp deps/stanc3-src/_build/default.windows/src/stanc/stanc.exe \
-             windows-compilers/stanc
-          printf '%s\n' "$STANC3_SRC_SHA" > windows-compilers/stanc.src
-          test "$(cat windows-compilers/stanc.src)" = "$STANC3_SRC_SHA"
-
-          # This explicit target does not need js_of_ocaml for Windows. Avoid
-          # the directory's default alias, which also names the JS executable.
-          tools/stanc_embed/install_overlay.sh js deps/stanc3-src
-          (cd deps/stanc3-src &&
-           opam exec -- dune build -x windows --profile release \
-             src/stanli_stancjs/stanli_compiler_cli.exe)
-          cp deps/stanc3-src/_build/default.windows/src/stanli_stancjs/stanli_compiler_cli.exe \
-             windows-compilers/stanli-compile
-
-          source tools/stanc_embed/provenance.sh
-          stanli_windows_cli_expected_stamp \
-            "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" \
-            > windows-compilers/stanli-compile.stamp
-
-      # Validate a restored product just as strictly as a newly built one.
-      # On a cache hit there is no opam switch, so the helper checks every
-      # source-derived field plus the configured OCaml version and target.
-      - name: Validate the cross-built Windows compilers
-        run: |
-          test "$(cat windows-compilers/stanc.src)" = "$STANC3_SRC_SHA"
-          source tools/stanc_embed/provenance.sh
-          stanli_windows_cli_artifact_matches \
-            windows-compilers/stanli-compile \
-            "$STANC3_SRC_REPO" "$STANC3_SRC_SHA"
-          test "$(_stanc_embed_stamp_value \
-            windows-compilers/stanli-compile.stamp dune_version)" = \
-            "$DUNE_VERSION"
-          compiler_types=$(file \
-            windows-compilers/stanc windows-compilers/stanli-compile)
-          printf '%s\n' "$compiler_types"
-          test "$(printf '%s\n' "$compiler_types" | \
-            grep -c 'PE32+ executable.*x86-64')" -eq 2
-          if command -v x86_64-w64-mingw32-objdump >/dev/null 2>&1; then
-            x86_64-w64-mingw32-objdump -f \
-              windows-compilers/stanli-compile | \
-              grep -E 'file format (pei|coff)-x86-64'
-          else
-            objdump -f windows-compilers/stanli-compile | \
-              grep -E 'file format (pei|coff)-x86-64'
-          fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-compilers
-          if-no-files-found: error
-          path: windows-compilers/
-
-  # Run the PE executable on Windows and compare it byte for byte with the
-  # same JS producer that the Linux-native PR check uses.
-  windows-compiler:
-    name: Windows compiler parity
-    needs: [changes, stanc-windows, browser-compiler]
-    if: >-
-      github.event_name != 'pull_request' ||
-      needs.changes.outputs.heavy == 'true'
-    runs-on: windows-2022
-    timeout-minutes: 20
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: ./.github/actions/pins
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-compilers
-          path: windows-compilers
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: browser-compilers
-          path: browser-compilers
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - uses: r-lib/actions/setup-r@v2
-        with:
-          use-public-rspm: true
-
-      - name: Install the Windows parity test dependency
-        shell: Rscript {0}
-        run: install.packages("jsonlite")
-
-      - name: Check provenance and portable bytes
-        run: |
-          bash tools/check_windows_compiler_provenance.sh windows-compilers
-          chmod +x windows-compilers/stanc windows-compilers/stanli-compile
-          cp windows-compilers/stanc windows-compilers/stanc.exe
-          ./windows-compilers/stanc.exe --version
-          cp tests/compiler/portable_int32_overflow.stan \
-            windows-compilers/stock-overflow.stan
-          ./windows-compilers/stanc.exe --O1 --debug-optimized-mir \
-            windows-compilers/stock-overflow.stan \
-            > windows-compilers/stock-overflow.mir
-          # The fork folds with int32 arithmetic, so the overflowing product
-          # stays unfolded rather than becoming 2500000000.
-          grep -Fq '(Operator Times)' windows-compilers/stock-overflow.mir
-          if grep -Fq '2500000000' windows-compilers/stock-overflow.mir; then
-            echo "stock stanc folded past int32" >&2
-            exit 1
-          fi
-          rm -f windows-compilers/stock-overflow.stan \
-            windows-compilers/stock-overflow.hpp \
-            windows-compilers/stock-overflow.mir
-          # Node launches PE executables by their .exe name; the intermediate
-          # artifact itself stays extensionless for build_wheel.sh, like stanc.
-          cp windows-compilers/stanli-compile \
-            windows-compilers/stanli-compile.exe
-          node tests/test_portable_stancjs.cjs \
-            browser-compilers/stanli-compiler.js \
-            windows-compilers/stanli-compile.exe
-          Rscript tests/test_windows_compiler.R \
-            windows-compilers/stanli-compile.exe
-
   # Build the embedded stanc3 archive (deps/stanc3/embed/<key>/) and stock
   # stanc.exe natively, as tools/dev_setup.sh does on a developer's machine:
-  # an MSYS2 CLANG64 toolchain plus a native opam switch. The cross-built
-  # OCaml in stanc-windows cannot produce this archive. win_amd64 links it
+  # an MSYS2 CLANG64 toolchain plus a native opam switch. win_amd64 links it
   # into stanli.dll with UCRT64 GCC, so the runtime never starts a separate
   # compiler process, which endpoint security can block (issue #669).
+  # Keep the runner, MSYS2 package list, and cache keys aligned with the
+  # windows-2022 CLANG64 row of dev-setup-windows.yml so both jobs share the
+  # same MSYS2, opam, and stanc3 caches.
   stanc-embed-windows:
     name: build Windows embedded compiler
     needs: changes
     if: >-
-      github.event_name != 'pull_request' ||
-      needs.changes.outputs.heavy == 'true'
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.heavy == 'true')
     runs-on: windows-2022
     timeout-minutes: 120
     env:
@@ -1454,7 +1280,7 @@ jobs:
           # Keep the action-installed opam on PATH in the MSYS2 shell.
           path-type: inherit
           install: git make curl mingw-w64-x86_64-gcc
-          pacboy: clang:p lld:p llvm-tools:p cmake:p python:p
+          pacboy: clang:p lld:p llvm-tools:p cmake:p python:p ccache:p
 
       - name: Set up MSYS2 again after a failed attempt
         if: steps.msys2.outcome == 'failure'
@@ -1465,7 +1291,7 @@ jobs:
           update: true
           path-type: inherit
           install: git make curl mingw-w64-x86_64-gcc
-          pacboy: clang:p lld:p llvm-tools:p cmake:p python:p
+          pacboy: clang:p lld:p llvm-tools:p cmake:p python:p ccache:p
 
       - name: Identify compiler cache inputs
         id: toolchain
@@ -1511,8 +1337,8 @@ jobs:
           path: |
             deps/stanc3
             deps/stanc3-src
-          key: windows-embed-v1-windows-2022-${{ steps.toolchain.outputs.id }}-${{ env.OPAM_VERSION }}-${{ steps.toolchain.outputs.ocaml }}-${{ steps.toolchain.outputs.stanc }}-${{ hashFiles('compiler/**', 'tools/stanc_embed/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'tools/dev_setup_windows.sh', 'deps/pins.env') }}
-          restore-keys: windows-embed-v1-windows-2022-${{ steps.toolchain.outputs.id }}-${{ env.OPAM_VERSION }}-${{ steps.toolchain.outputs.ocaml }}-${{ steps.toolchain.outputs.stanc }}-
+          key: windows-embed-v1-windows-2022-CLANG64-${{ steps.toolchain.outputs.id }}-${{ env.OPAM_VERSION }}-${{ steps.toolchain.outputs.ocaml }}-${{ steps.toolchain.outputs.stanc }}-${{ hashFiles('compiler/**', 'tools/stanc_embed/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'tools/dev_setup_windows.sh', 'deps/pins.env') }}
+          restore-keys: windows-embed-v1-windows-2022-CLANG64-${{ steps.toolchain.outputs.id }}-${{ env.OPAM_VERSION }}-${{ steps.toolchain.outputs.ocaml }}-${{ steps.toolchain.outputs.stanc }}-
 
       - name: Build and validate the compilers
         run: bash tools/dev_setup.sh --embed --no-build
@@ -1561,13 +1387,14 @@ jobs:
             deps/stanc3/embed/
 
   # Source PRs require the same Windows wheel build, CTest suite, and installed
-  # Python checks that main, nightly, manual, and release runs exercise.
+  # Python checks that main and manual runs exercise.
   windows:
     name: win_amd64
     needs: [changes, stanc-embed-windows]
     if: >-
-      github.event_name != 'pull_request' ||
-      needs.changes.outputs.heavy == 'true'
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.heavy == 'true')
     runs-on: windows-2022
     timeout-minutes: 90
     defaults:
@@ -1867,6 +1694,13 @@ jobs:
           key: >-
             ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
       - name: Fetch stanc3's test models
@@ -2024,9 +1858,8 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1
 
   # The tests that run chains, or lower write_array, on worker threads, under
-  # ThreadSanitizer. Five binaries rather than the suite: the instrumentation
-  # is only informative where a second thread exists. Without a compiler
-  # cache the build alone took 26-28 minutes at -j2.
+  # ThreadSanitizer. Six binaries rather than the suite: the instrumentation
+  # is only informative where a second thread exists.
   tsan:
     name: threaded tests under ThreadSanitizer
     needs: [stanc-linux, browser-compiler]
@@ -2045,7 +1878,27 @@ jobs:
       - name: Install the Clang C/C++ compiler
         run: |
           tools/with_retry.sh sh -c \
-            'sudo apt-get update && sudo apt-get install -y clang'
+            'sudo apt-get update && sudo apt-get install -y clang ccache'
+      - name: Fingerprint the Clang C++ compiler
+        id: toolchain
+        run: |
+          fingerprint=$("$CXX" --version | sha256sum | cut -d' ' -f1)
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler cache
+        id: tsan-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: >-
+            ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
       - name: Install the pinned compiler from the native build
@@ -2074,25 +1927,39 @@ jobs:
             deps/stanc3/stanli-compile
       - name: Build with -fsanitize=thread
         run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=300M
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+          ccache -z
           cmake -B build-tsan -DCMAKE_BUILD_TYPE=None \
             -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
             -DSTANLI_SANITIZE=thread -DSTANLI_DEBUG_SWITCHES=ON \
             -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
           cmake --build build-tsan -j4 \
             --target test_capi test_pool test_multichain \
             test_wa_parallel test_wa_parallel_abi test_bridgestan
+          ccache -s
+      - name: Save the completed compiler cache
+        if: steps.tsan-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.tsan-cache.outputs.cache-primary-key }}
       - name: ctest
         run: >-
           ctest --test-dir build-tsan --timeout 600 --output-on-failure
           -R '^(test_capi|test_pool|test_multichain|test_wa_parallel|test_wa_parallel_switches|test_wa_parallel_abi|test_bridgestan)$'
 
-  # Build and link the browser runtime after merge, nightly, on demand, and
-  # on tags. Pages and release jobs consume the artifact and run end-to-end
-  # source compilation and sampling with the matching browser compiler.
+  # Build and link the browser runtime after merge and on demand. Pages and
+  # release promotion jobs consume the artifact and run end-to-end source
+  # compilation and sampling with the matching browser compiler.
   wasm:
     name: wasm (browser build)
-    if: github.event_name != 'pull_request'
+    if: >-
+      github.event_name != 'pull_request' &&
+      !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -2136,6 +2003,13 @@ jobs:
           key: >-
             ccache-wasm-browser-emsdk6.0.6-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-wasm-browser-emsdk6.0.6-v4-${{ steps.toolchain.outputs.id }}-
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
       - name: Build stanli for WebAssembly
@@ -2173,7 +2047,9 @@ jobs:
   # the same release, so the load test answers the exact ABI question.
   wasm-webr:
     name: webR runtime
-    if: github.event_name != 'pull_request'
+    if: >-
+      github.event_name != 'pull_request' &&
+      !startsWith(github.ref, 'refs/tags/')
     needs: browser-compiler
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -2218,6 +2094,13 @@ jobs:
           key: >-
             ccache-wasm-webr-emsdk4.0.8-side-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-wasm-webr-emsdk4.0.8-side-v4-${{ steps.toolchain.outputs.id }}-
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
       - name: Build the side module
@@ -2279,8 +2162,9 @@ jobs:
     name: portable browser compiler
     needs: changes
     if: >-
-      github.event_name != 'pull_request' ||
-      needs.changes.outputs.heavy == 'true'
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.heavy == 'true')
     # stanli_compiler_cli from this job runs on the ubuntu-24.04 sanitizer
     # jobs, so it must be linked against that image's glibc or older.
     runs-on: ubuntu-24.04
@@ -2408,8 +2292,7 @@ jobs:
     name: manylinux_2_28_x86_64
     if: always() && github.event_name == 'pull_request'
     needs: [changes, static_checks, build, oracle, mac-replay, windows,
-            browser-compiler, r-tests, stanc-windows, windows-compiler,
-            stanc-embed-windows]
+            browser-compiler, r-tests, stanc-embed-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -2426,8 +2309,6 @@ jobs:
           WINDOWS_RESULT: ${{ needs.windows.result }}
           COMPILER_RESULT: ${{ needs.browser-compiler.result }}
           R_RESULT: ${{ needs.r-tests.result }}
-          STANC_WINDOWS_RESULT: ${{ needs.stanc-windows.result }}
-          WINDOWS_COMPILER_RESULT: ${{ needs.windows-compiler.result }}
           WINDOWS_EMBED_RESULT: ${{ needs.stanc-embed-windows.result }}
         run: |
           test "$CHANGE_RESULT" = success
@@ -2449,8 +2330,6 @@ jobs:
             test "$ORACLE_RESULT" = skipped
             test "$WINDOWS_RESULT" = skipped
             test "$COMPILER_RESULT" = skipped
-            test "$STANC_WINDOWS_RESULT" = skipped
-            test "$WINDOWS_COMPILER_RESULT" = skipped
             test "$WINDOWS_EMBED_RESULT" = skipped
           elif [ "$HEAVY" = true ]; then
             test "$BUILD_RESULT" = success
@@ -2458,8 +2337,6 @@ jobs:
             test "$WINDOWS_RESULT" = success
             test "$COMPILER_RESULT" = success
             test "$R_RESULT" = success
-            test "$STANC_WINDOWS_RESULT" = success
-            test "$WINDOWS_COMPILER_RESULT" = success
             test "$WINDOWS_EMBED_RESULT" = success
           else
             test "$HEAVY" = false
@@ -2468,8 +2345,6 @@ jobs:
             test "$WINDOWS_RESULT" = skipped
             test "$COMPILER_RESULT" = skipped
             test "$R_RESULT" = skipped
-            test "$STANC_WINDOWS_RESULT" = skipped
-            test "$WINDOWS_COMPILER_RESULT" = skipped
             test "$WINDOWS_EMBED_RESULT" = skipped
           fi
 
@@ -2544,27 +2419,200 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@v4
 
+  # Release tags promote the verified artifacts from a green wheels run on
+  # main for this exact commit rather than rebuilding every platform again.
+  # If main's run is still in flight (a tag pushed right after merging), wait
+  # for its release-required jobs and artifacts to finish instead of racing it.
+  release-source:
+    name: locate green main build for release
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      startsWith(github.ref, 'refs/tags/npm-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run_id: ${{ steps.locate.outputs.run_id }}
+    steps:
+      - name: Find a green main wheels run for this commit
+        id: locate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          POLL_INTERVAL_SECONDS: '30'
+          MAX_WAIT_SECONDS: '4200'
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          ref = os.environ["GITHUB_REF"]
+          poll_interval = int(os.environ.get("POLL_INTERVAL_SECONDS", "30"))
+          max_wait = int(os.environ.get("MAX_WAIT_SECONDS", "4200"))
+
+          if ref.startswith("refs/tags/npm-v"):
+              required_jobs = [
+                  "static project checks",
+                  "wasm (browser build)",
+                  "portable browser compiler",
+              ]
+              required_artifacts = [
+                  "wasm",
+                  "browser-compilers",
+              ]
+          elif ref.startswith("refs/tags/v"):
+              required_jobs = [
+                  "static project checks",
+                  "build (macosx_11_0_arm64)",
+                  "build (macosx_10_15_x86_64)",
+                  "build (manylinux_2_28_x86_64)",
+                  "build (manylinux_2_28_aarch64)",
+                  "differential tests against Stan Math",
+                  "win_amd64",
+                  "wasm (browser build)",
+                  "webR runtime",
+                  "portable browser compiler",
+                  "R package against the runtime",
+                  "R ecosystem (darwin-arm64)",
+                  "R ecosystem (windows-x86_64)",
+              ]
+              required_artifacts = [
+                  "wheel-macosx_11_0_arm64",
+                  "wheel-macosx_10_15_x86_64",
+                  "wheel-manylinux_2_28_x86_64",
+                  "wheel-manylinux_2_28_aarch64",
+                  "wheel-win_amd64",
+                  "runtime-darwin-arm64",
+                  "runtime-darwin-x86_64",
+                  "runtime-linux-x86_64",
+                  "runtime-linux-arm64",
+                  "runtime-windows-x86_64",
+                  "runtime-emscripten-wasm32",
+                  "wasm",
+                  "browser-compilers",
+              ]
+          else:
+              sys.exit(f"unsupported release ref: {ref}")
+
+          def gh_api(path):
+              out = subprocess.check_output(["gh", "api", path], text=True)
+              return json.loads(out)
+
+          deadline = time.monotonic() + max_wait
+          while True:
+              runs_resp = gh_api(
+                  f"repos/{repo}/actions/workflows/wheels.yml/runs"
+                  f"?branch=main&head_sha={sha}&per_page=20"
+              )
+              candidates = [
+                  r for r in runs_resp.get("workflow_runs", [])
+                  if r.get("event") in ("push", "workflow_dispatch")
+                  and r.get("head_branch") == "main"
+                  and r.get("head_sha") == sha
+                  and (not r.get("head_repository")
+                       or r["head_repository"].get("full_name") == repo)
+              ]
+              if not candidates:
+                  sys.exit(
+                      f"No main wheels.yml run found for commit {sha}. "
+                      f"Merge to main (or run workflow_dispatch on main) first, "
+                      f"then re-run this release workflow."
+                  )
+
+              pending = []
+              reasons = []
+              for run in candidates:
+                  rid = run["id"]
+                  status = run.get("status", "")
+                  jobs = gh_api(
+                      f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100"
+                  ).get("jobs", [])
+                  by_name = {
+                      j["name"]: j
+                      for j in sorted(jobs, key=lambda x: x.get("id", 0))
+                  }
+                  artifacts = {
+                      a["name"]
+                      for a in gh_api(
+                          f"repos/{repo}/actions/runs/{rid}/artifacts?per_page=100"
+                      ).get("artifacts", [])
+                      if not a.get("expired", False)
+                  }
+
+                  failed_jobs = []
+                  pending_jobs = []
+                  for name in required_jobs:
+                      job = by_name.get(name)
+                      if job is None:
+                          if status == "completed":
+                              failed_jobs.append(f"{name}=missing")
+                          else:
+                              pending_jobs.append(f"{name}=pending")
+                      elif job.get("status") != "completed":
+                          pending_jobs.append(f"{name}={job.get('status')}")
+                      elif job.get("conclusion") != "success":
+                          failed_jobs.append(f"{name}={job.get('conclusion')}")
+
+                  missing_artifacts = [
+                      a for a in required_artifacts if a not in artifacts
+                  ]
+
+                  if not failed_jobs and not pending_jobs and not missing_artifacts:
+                      print(f"Promoting verified main run {rid} ({run.get('html_url', '')})")
+                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                          fh.write(f"run_id={rid}\n")
+                      sys.exit(0)
+
+                  if failed_jobs:
+                      reasons.append(f"run {rid}: failed/missing jobs: {', '.join(failed_jobs)}")
+                  elif status != "completed":
+                      detail = pending_jobs or [f"artifacts={','.join(missing_artifacts)}"]
+                      pending.append(f"run {rid} ({status}): waiting on {', '.join(detail)}")
+                  else:
+                      reasons.append(
+                          f"run {rid}: missing or expired artifacts: {', '.join(missing_artifacts)}"
+                      )
+
+              if pending and time.monotonic() < deadline:
+                  print("; ".join(pending), flush=True)
+                  time.sleep(poll_interval)
+                  continue
+
+              summary = "; ".join(pending + reasons)
+              sys.exit(
+                  f"No green main wheels.yml run with unexpired artifacts found "
+                  f"for {sha}: {summary}"
+              )
+          PY
+
   # npm, tag-gated like PyPI. A release tag v* publishes every channel
   # at once (PyPI, the runtime release, npm); versions move in lockstep,
   # and both publish jobs assert their manifest agrees with the tag.
   # npm-v* remains as an npm-only republish hatch for when npm alone
   # fails on a release that already went out everywhere else. Publishing
   # goes through npm trusted publishing (OIDC, no token in secrets), and
-  # the artifacts are the same ones the wasm and browser-compiler jobs
-  # produced for this exact commit.
+  # the artifacts are promoted from the green main run for this exact commit.
   npm-publish:
     if: >-
       !cancelled() &&
       (startsWith(github.ref, 'refs/tags/v') ||
        startsWith(github.ref, 'refs/tags/npm-v')) &&
-      needs.static_checks.result == 'success' &&
-      needs.wasm.result == 'success' &&
-      needs.browser-compiler.result == 'success'
-    needs: [static_checks, wasm, browser-compiler]
+      needs.release-source.result == 'success'
+    needs: [release-source]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: npm
     permissions:
+      actions: read
       contents: read
       id-token: write  # npm trusted publishing + provenance
     steps:
@@ -2573,11 +2621,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: wasm
+          run-id: ${{ needs.release-source.outputs.run_id }}
+          github-token: ${{ github.token }}
           path: npm-dist/
 
       - uses: actions/download-artifact@v4
         with:
           name: browser-compilers
+          run-id: ${{ needs.release-source.outputs.run_id }}
+          github-token: ${{ github.token }}
           path: npm-dist/
 
       - name: Tag matches the packaged version
@@ -2639,10 +2691,11 @@ jobs:
   # source R-universe follows.
   runtime-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [static_checks, build, oracle, windows, wasm-webr, browser-compiler, r-tests, r-platform-tests]
+    needs: [release-source]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: write  # create the release and attach assets to it
     steps:
       - uses: actions/checkout@v4
@@ -2652,12 +2705,16 @@ jobs:
           path: runtime
           pattern: runtime-*
           merge-multiple: true
+          run-id: ${{ needs.release-source.outputs.run_id }}
+          github-token: ${{ github.token }}
 
       # The portable compiler from the same commit, for importers that
       # compile .stan to portable MIR without OCaml (#624).
       - uses: actions/download-artifact@v4
         with:
           name: browser-compilers
+          run-id: ${{ needs.release-source.outputs.run_id }}
+          github-token: ${{ github.token }}
           path: browser-compilers
 
       # The R package pins the release it was built against rather than
@@ -2707,8 +2764,7 @@ jobs:
   # commit can run stanli_install("dev"). Published assets are immutable and
   # a deleted release's tag can never be reused, so every commit gets a new
   # prerelease and only the newest ten are kept. Main runs share one
-  # concurrency group without cancelling, so two of these never overlap. A
-  # newer run does cancel a pending one, so the nightly run publishes too.
+  # concurrency group without cancelling, so two of these never overlap.
   dev-runtime-release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: [static_checks, build, oracle, windows, wasm-webr, r-tests, r-platform-tests]
@@ -2767,11 +2823,12 @@ jobs:
     # Tags only. PyPI versions can never be reused, so this must not fire
     # on a branch push.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [static_checks, build, oracle, windows]
+    needs: [release-source]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: pypi
     permissions:
+      actions: read
       contents: read   # naming any permission zeroes the rest, so restate it
       id-token: write  # PyPI trusted publishing; no API token in secrets
     steps:
@@ -2782,12 +2839,17 @@ jobs:
           path: dist
           pattern: wheel-*
           merge-multiple: true
+          run-id: ${{ needs.release-source.outputs.run_id }}
+          github-token: ${{ github.token }}
 
       # PyPI silently falls back to plain text if the description fails to
       # render, and the version is permanent once uploaded. Check before,
       # not after.
       - name: The project page renders
         run: |
+          n=$(ls dist/*.whl | wc -l)
+          echo "$n wheel assets"
+          [ "$n" -eq 5 ]
           python3 -m pip install --upgrade twine
           twine check --strict dist/*.whl
           ls -la dist/

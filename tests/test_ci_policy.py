@@ -24,7 +24,7 @@ def workflow(name):
 
 def expression(value, context):
     """Evaluate the small boolean/comparison subset used by these CI guards."""
-    value = value.strip()
+    value = " ".join(value.split())
     if value.startswith("${{"):
         value = value[3:-2].strip()
     value = re.sub(r"\b(?:github|needs|matrix|steps)\.[\w.-]+",
@@ -92,33 +92,48 @@ class CiPolicyTest(unittest.TestCase):
                     if step.get("name") == name)
 
     def test_extra_configurations_are_post_submit(self):
+        self.assertNotIn("schedule", workflow("wheels.yml")["on"])
+        r_on = workflow("r.yml")["on"]
+        self.assertNotIn("pull_request", r_on)
+        self.assertEqual(r_on["push"]["branches"], ["main"])
+        self.assertNotIn("tags", r_on["push"])
+        self.assertNotIn("abi", workflow("r.yml")["jobs"])
+        self.assertTrue(any("check_bundled_stanc_js.sh" in step.get("run", "")
+                            for step in self.jobs["static_checks"]["steps"]))
+
         items = [self.jobs[name] for name in (
             "no-stdio", "wasm", "wasm-webr", "r-platform-tests")]
-        items.append(workflow("r.yml")["jobs"]["check"])
-        items += [self.step("build", name) for name in (
+        for item in items:
+            for event in ("pull_request", "push", "workflow_dispatch"):
+                with self.subTest(item=item.get("name", item.get("uses")), event=event):
+                    self.assertEqual(enabled(item, event), event != "pull_request")
+            for tag in ("refs/tags/v1.0.0", "refs/tags/npm-v1.0.0"):
+                with self.subTest(item=item.get("name"), tag=tag):
+                    self.assertFalse(enabled(item, "push", ref=tag))
+
+        step_items = [self.step("build", name) for name in (
             "Install reference BridgeStan",
             "Restore BridgeStan sources and shared build objects",
             "Restore compiled BridgeStan conformance models",
             "Advance restored model timestamps past their sources",
             "Conformance against reference BridgeStan")]
-        items += [self.step("r-tests", name) for name in (
+        step_items += [self.step("r-tests", name) for name in (
             "Measure fresh-session time to first posterior",)]
-        items += [step for job in ("build", "r-tests")
-                  for step in self.jobs[job]["steps"]
-                  if step.get("with", {}).get("name") in (
-                      "r-first-posterior-linux",)]
-        for item in items:
-            for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+        step_items += [step for job in ("build", "r-tests")
+                       for step in self.jobs[job]["steps"]
+                       if step.get("with", {}).get("name") in (
+                           "r-first-posterior-linux",)]
+        for item in step_items:
+            for event in ("pull_request", "push", "workflow_dispatch"):
                 with self.subTest(item=item.get("name", item.get("uses")), event=event):
                     self.assertEqual(enabled(item, event), event != "pull_request")
-            self.assertTrue(enabled(item, "push", ref="refs/tags/v1.0.0"))
 
     def test_nutpie_is_installed_and_required_only_after_merge(self):
         install = next(step for step in self.jobs["r-tests"]["steps"]
                        if "setup-r-dependencies" in step.get("uses", ""))
         packages = install["with"]["extra-packages"]
         required = self.step("r-tests", "Build and check")["env"]["STANLI_REQUIRE_NUTPIER"]
-        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+        for event in ("pull_request", "push", "workflow_dispatch"):
             with self.subTest(event=event):
                 after_merge = event != "pull_request"
                 listed = re.sub(r"\$\{\{(.*?)\}\}",
@@ -129,28 +144,54 @@ class CiPolicyTest(unittest.TestCase):
                                  "1" if after_merge else "")
 
     def test_windows_wheel_and_prerequisites_follow_source_scope(self):
-        for name in ("stanc-windows", "windows-compiler", "stanc-embed-windows",
-                     "windows"):
+        self.assertNotIn("stanc-windows", self.jobs)
+        self.assertNotIn("windows-compiler", self.jobs)
+        for name in ("stanc-embed-windows", "windows"):
             job = self.jobs[name]
             self.assertIn("changes", job["needs"])
             for heavy in ("true", "false"):
                 with self.subTest(job=name, heavy=heavy):
                     self.assertEqual(enabled(job, "pull_request", heavy),
                                      heavy == "true")
-                    for event in ("push", "schedule", "workflow_dispatch"):
+                    for event in ("push", "workflow_dispatch"):
                         self.assertTrue(enabled(job, event, heavy))
-                    self.assertTrue(enabled(job, "push", heavy,
-                                            ref="refs/tags/v1.0.0"))
+                    for tag in ("refs/tags/v1.0.0", "refs/tags/npm-v1.0.0"):
+                        self.assertFalse(enabled(job, "push", heavy, ref=tag))
 
-    def test_windows_wheel_keeps_compiler_and_release_dependencies(self):
-        # The required wheel links a freshly built embedded compiler; the
-        # cross-built executable keeps its native/JavaScript parity check.
-        # Release publishers must keep that chain.
+    def test_windows_wheel_keeps_compiler_and_cache_alignment(self):
+        # The required wheel links a freshly built embedded compiler; release
+        # publishers promote from a green main run through release-source.
         self.assertIn("stanc-embed-windows", self.jobs["windows"]["needs"])
-        for dependency in ("stanc-windows", "browser-compiler"):
-            self.assertIn(dependency, self.jobs["windows-compiler"]["needs"])
-        for publisher in ("publish", "runtime-release", "dev-runtime-release"):
-            self.assertIn("windows", self.jobs[publisher]["needs"])
+        self.assertIn("windows", self.jobs["dev-runtime-release"]["needs"])
+        for publisher in ("publish", "runtime-release", "npm-publish"):
+            self.assertEqual(self.jobs[publisher]["needs"], ["release-source"])
+
+        # stanc-embed-windows and the x64 row of dev-setup-windows share the
+        # same runner, MSYS2 packages, opam switch cache, and embed cache.
+        dev_wf = workflow("dev-setup-windows.yml")
+        self.assertIn("schedule", dev_wf["on"])
+        self.assertNotIn("push", dev_wf["on"])
+        self.assertNotIn("pull_request", dev_wf["on"])
+        dev_job = dev_wf["jobs"]["dev-setup"]
+        x64 = next(row for row in dev_job["strategy"]["matrix"]["include"]
+                   if row["msystem"] == "CLANG64")
+        embed_job = self.jobs["stanc-embed-windows"]
+        self.assertEqual(embed_job["runs-on"], x64["os"])
+        embed_msys = next(s for s in embed_job["steps"]
+                          if s.get("id") == "msys2")["with"]
+        dev_msys = next(s for s in dev_job["steps"]
+                        if s.get("id") == "msys2")["with"]
+        self.assertEqual(embed_msys["pacboy"], dev_msys["pacboy"])
+        embed_stanc = self.cache_step(embed_job["steps"],
+                                      "Restore the built compilers and source state")
+        dev_stanc = self.cache_step(dev_job["steps"],
+                                    "Restore built Stan compilers and source state")
+        self.assertEqual(
+            embed_stanc["with"]["key"],
+            dev_stanc["with"]["key"]
+            .replace("${{ matrix.os }}", x64["os"])
+            .replace("${{ matrix.msystem }}", x64["msystem"]),
+        )
 
     def test_core_correctness_and_install_checks_still_run_on_prs(self):
         for job in ("build", "browser-compiler"):
@@ -193,15 +234,16 @@ class CiPolicyTest(unittest.TestCase):
 
     def test_differential_tests_run_in_their_own_job(self):
         # The oracle build has its own job, on exactly the events and
-        # scopes of the build job. The gate and the release jobs need it.
+        # scopes of the build job. The gate, dev release, and release-source
+        # require it.
         build, oracle = self.jobs["build"], self.jobs["oracle"]
         self.assertIn("changes", oracle["needs"])
-        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+        for event in ("pull_request", "push", "workflow_dispatch"):
             for heavy in ("true", "false"):
                 with self.subTest(event=event, heavy=heavy):
                     self.assertEqual(enabled(oracle, event, heavy),
                                      enabled(build, event, heavy))
-        self.assertTrue(enabled(oracle, "push", ref="refs/tags/v1.0.0"))
+        self.assertFalse(enabled(oracle, "push", ref="refs/tags/v1.0.0"))
         self.assertEqual(oracle["container"]["image"],
                          "ghcr.io/seantalts/stanli-manylinux:2_28-x86_64")
         names = [step.get("name") for step in build["steps"]]
@@ -212,8 +254,7 @@ class CiPolicyTest(unittest.TestCase):
         self.assertIn("-L '^(debug_switches|stan_math_oracle)$'", step["run"])
         self.assertIn("ccache -s", self.jobs["oracle"]["steps"][-1]["run"])
         self.assertEqual(self.jobs["oracle"]["steps"][-1]["if"], "always()")
-        for job in ("pr-gate", "publish", "runtime-release",
-                    "dev-runtime-release"):
+        for job in ("pr-gate", "dev-runtime-release"):
             with self.subTest(job=job):
                 self.assertIn("oracle", self.jobs[job]["needs"])
 
@@ -233,16 +274,18 @@ class CiPolicyTest(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertEqual(sorted(job["needs"]),
                                  ["browser-compiler", "stanc-linux"])
-                for event in ("pull_request", "push", "schedule",
-                              "workflow_dispatch"):
+                for event in ("pull_request", "push", "workflow_dispatch"):
                     for ref in ("refs/heads/main", "refs/tags/v1.0.0"):
                         if enabled(job, event, ref=ref):
                             self.assertTrue(enabled(producer, event, ref=ref))
                             self.assertTrue(enabled(self.jobs["browser-compiler"],
                                                     event, ref=ref))
         # The nightly fuzz job downloads the same artifact from a main push.
-        for event in ("push", "schedule"):
-            self.assertTrue(enabled(producer, event))
+        self.assertTrue(enabled(producer, "push"))
+        # tsan caches compiled objects so main runs do not recompile from cold.
+        tsan_uses = [step.get("uses", "") for step in self.jobs["tsan"]["steps"]]
+        self.assertTrue(any(u.startswith("actions/cache/restore@") for u in tsan_uses))
+        self.assertTrue(any(u.startswith("actions/cache/save@") for u in tsan_uses))
 
     @staticmethod
     def render(text, context):
@@ -400,11 +443,16 @@ class CiPolicyTest(unittest.TestCase):
 
     def test_r_tests_run_on_main_artifacts_or_a_fresh_build(self):
         guard = self.jobs["r-tests"]["if"]
-        for artifact_run, build, expected in (
-                ("101", "skipped", True), ("", "skipped", False),
-                ("", "success", True), ("", "failure", False)):
-            with self.subTest(artifact_run=artifact_run, build=build):
+        for artifact_run, build, ref, expected in (
+                ("101", "skipped", "refs/heads/main", True),
+                ("", "skipped", "refs/heads/main", False),
+                ("", "success", "refs/heads/main", True),
+                ("", "failure", "refs/heads/main", False),
+                ("", "success", "refs/tags/v1.0.0", False),
+                ("101", "skipped", "refs/tags/v1.0.0", False)):
+            with self.subTest(artifact_run=artifact_run, build=build, ref=ref):
                 self.assertEqual(expression(guard, {
+                    "github.ref": ref,
                     "needs.changes.outputs.artifact_run": artifact_run,
                     "needs.build.result": build,
                     "needs.browser-compiler.result": build}), expected)
@@ -435,8 +483,6 @@ class CiPolicyTest(unittest.TestCase):
                         "windows": "success" if heavy == "true" else "skipped",
                         "browser-compiler": "success" if heavy == "true" else "skipped",
                         "r-tests": "success" if heavy == "true" else "skipped",
-                        "stanc-windows": "success" if heavy == "true" else "skipped",
-                        "windows-compiler": "success" if heavy == "true" else "skipped",
                         "stanc-embed-windows": "success" if heavy == "true" else "skipped"}
             self.assertEqual(self.gate(heavy, expected), 0)
             for job in expected:
@@ -453,7 +499,6 @@ class CiPolicyTest(unittest.TestCase):
                  "build": "success", "oracle": "success",
                  "mac-replay": "success", "windows": "success",
                  "browser-compiler": "success", "r-tests": "success",
-                 "stanc-windows": "success", "windows-compiler": "success",
                  "stanc-embed-windows": "success"}
         self.assertEqual(self.gate("true", heavy, mac_replay="true"), 0)
         for result in ("failure", "cancelled", "skipped", ""):
@@ -473,7 +518,7 @@ class CiPolicyTest(unittest.TestCase):
     def test_mac_replay_runs_on_selected_pull_requests_only(self):
         job = self.jobs["mac-replay"]
         self.assertIn("changes", job["needs"])
-        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+        for event in ("pull_request", "push", "workflow_dispatch"):
             for selected in ("true", "false"):
                 with self.subTest(event=event, selected=selected):
                     self.assertEqual(
@@ -510,7 +555,6 @@ class CiPolicyTest(unittest.TestCase):
                     "build": "skipped", "oracle": "skipped",
                     "mac-replay": "skipped", "windows": "skipped",
                     "browser-compiler": "skipped", "r-tests": "success",
-                    "stanc-windows": "skipped", "windows-compiler": "skipped",
                     "stanc-embed-windows": "skipped"}
         self.assertEqual(self.gate("false", expected, "101"), 0)
         self.assertNotEqual(self.gate("true", expected, "101"), 0)
@@ -686,7 +730,7 @@ class DevRuntimeReleaseTest(unittest.TestCase):
         cls.job = cls.jobs["dev-runtime-release"]
 
     def test_runs_only_on_main_after_merge(self):
-        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+        for event in ("pull_request", "push", "workflow_dispatch"):
             with self.subTest(event=event):
                 self.assertEqual(enabled(self.job, event), event != "pull_request")
         self.assertFalse(enabled(self.job, "push", ref="refs/tags/v1.0.0"))
@@ -701,7 +745,7 @@ class DevRuntimeReleaseTest(unittest.TestCase):
             with self.subTest(need=name):
                 self.assertIn(name, needs)
                 if name != "r-tests":
-                    for event in ("push", "schedule", "workflow_dispatch"):
+                    for event in ("push", "workflow_dispatch"):
                         self.assertTrue(enabled(self.jobs[name], event))
 
     def run_step(self, name, view="", view_status=1, listing="[]", tarballs=6):
@@ -784,6 +828,275 @@ class DevRuntimeReleaseTest(unittest.TestCase):
         self.assertEqual(deleted, ["dev-%012x" % i for i in range(3)])
         self.assertEqual(log.count("--cleanup-tag --yes"), 3)
         self.assertIn("--exclude-drafts", log)
+
+
+class ReleasePromotionTest(unittest.TestCase):
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    v_jobs = [
+        "static project checks",
+        "build (macosx_11_0_arm64)",
+        "build (macosx_10_15_x86_64)",
+        "build (manylinux_2_28_x86_64)",
+        "build (manylinux_2_28_aarch64)",
+        "differential tests against Stan Math",
+        "win_amd64",
+        "wasm (browser build)",
+        "webR runtime",
+        "portable browser compiler",
+        "R package against the runtime",
+        "R ecosystem (darwin-arm64)",
+        "R ecosystem (windows-x86_64)",
+    ]
+    v_artifacts = [
+        "wheel-macosx_11_0_arm64",
+        "wheel-macosx_10_15_x86_64",
+        "wheel-manylinux_2_28_x86_64",
+        "wheel-manylinux_2_28_aarch64",
+        "wheel-win_amd64",
+        "runtime-darwin-arm64",
+        "runtime-darwin-x86_64",
+        "runtime-linux-x86_64",
+        "runtime-linux-arm64",
+        "runtime-windows-x86_64",
+        "runtime-emscripten-wasm32",
+        "wasm",
+        "browser-compilers",
+    ]
+    npm_jobs = [
+        "static project checks",
+        "wasm (browser build)",
+        "portable browser compiler",
+    ]
+    npm_artifacts = ["wasm", "browser-compilers"]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.jobs = workflow("wheels.yml")["jobs"]
+        cls.bash = shutil.which("bash")
+
+    def test_tags_run_only_release_promotion_and_publish_jobs(self):
+        v_active = {"release-source", "npm-publish", "runtime-release", "publish"}
+        npm_active = {"release-source", "npm-publish"}
+        for name, job in self.jobs.items():
+            for ref, active in (("refs/tags/v1.0.0", v_active),
+                                ("refs/tags/npm-v1.0.0", npm_active)):
+                with self.subTest(job=name, ref=ref):
+                    ctx = {
+                        "github.event_name": "push",
+                        "github.ref": ref,
+                        "needs.changes.outputs.heavy": "true",
+                        "needs.changes.outputs.artifact_run": "",
+                        "needs.changes.outputs.mac_replay": "false",
+                        "needs.build.result": "skipped",
+                        "needs.browser-compiler.result": "skipped",
+                        "needs.release-source.result": "success",
+                    }
+                    self.assertEqual(expression(job.get("if", "true"), ctx),
+                                     name in active)
+
+    def test_publishers_download_promoted_artifacts_with_actions_read(self):
+        for name in ("publish", "runtime-release", "npm-publish"):
+            job = self.jobs[name]
+            with self.subTest(job=name):
+                self.assertEqual(job["needs"], ["release-source"])
+                self.assertEqual(job["permissions"]["actions"], "read")
+                downloads = [s for s in job["steps"]
+                             if s.get("uses", "").startswith("actions/download-artifact@")]
+                self.assertGreaterEqual(len(downloads), 1)
+                for step in downloads:
+                    self.assertEqual(step["with"]["run-id"],
+                                     "${{ needs.release-source.outputs.run_id }}")
+                    self.assertEqual(step["with"]["github-token"],
+                                     "${{ github.token }}")
+
+    def test_required_job_and_artifact_names_match_wheels_workflow(self):
+        # Prevent silent drift if a matrix entry, job name, or artifact name
+        # changes in wheels.yml.
+        build_legs = json.loads(re.search(
+            r"\|\| '(\[.*?\])'", self.jobs["build"]["strategy"]["matrix"]["include"])[1])
+        r_plat_legs = self.jobs["r-platform-tests"]["strategy"]["matrix"]["include"]
+        actual_jobs = set()
+        for key, job in self.jobs.items():
+            name = job.get("name", key)
+            if key == "build":
+                for leg in build_legs:
+                    actual_jobs.add(name.replace("${{ matrix.plat }}", leg["plat"]))
+            elif key == "r-platform-tests":
+                for leg in r_plat_legs:
+                    actual_jobs.add(name.replace("${{ matrix.runtime }}", leg["runtime"]))
+            else:
+                actual_jobs.add(name)
+
+        actual_artifacts = set()
+        for key, job in self.jobs.items():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/upload-artifact@"):
+                    aname = step["with"]["name"]
+                    if key == "build":
+                        for leg in build_legs:
+                            actual_artifacts.add(
+                                aname.replace("${{ matrix.plat }}", leg["plat"])
+                                     .replace("${{ matrix.runtime }}", leg["runtime"]))
+                    elif key == "r-platform-tests":
+                        for leg in r_plat_legs:
+                            actual_artifacts.add(
+                                aname.replace("${{ matrix.runtime }}", leg["runtime"]))
+                    else:
+                        actual_artifacts.add(aname)
+
+        for name in self.v_jobs:
+            self.assertIn(name, actual_jobs)
+        for name in self.v_artifacts:
+            self.assertIn(name, actual_artifacts)
+
+    def run_locator(self, ref, sequence):
+        """Run release-source's script against a scripted sequence of gh states.
+
+        Each item in sequence is (runs_list, {run_id: jobs_list}, {run_id: artifacts_list}).
+        """
+        script = self.jobs["release-source"]["steps"][0]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = root / "state.json"
+            state_file.write_text(json.dumps(sequence))
+            poll_file = root / "poll.txt"
+            poll_file.write_text("0")
+            fake_gh = root / "gh"
+            fake_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, re, sys\n"
+                "path = sys.argv[2]\n"
+                "seq = json.load(open(os.environ['TEST_STATE']))\n"
+                "idx = int(open(os.environ['TEST_POLL']).read())\n"
+                "if '/workflows/wheels.yml/runs' in path:\n"
+                "    step = seq[min(idx, len(seq) - 1)]\n"
+                "    open(os.environ['TEST_POLL'], 'w').write(str(idx + 1))\n"
+                "    print(json.dumps({'workflow_runs': step[0]}))\n"
+                "else:\n"
+                "    step = seq[min(max(idx - 1, 0), len(seq) - 1)]\n"
+                "    m = re.search(r'/runs/(\\d+)/(jobs|artifacts)', path)\n"
+                "    rid, kind = m.group(1), m.group(2)\n"
+                "    if kind == 'jobs':\n"
+                "        print(json.dumps({'jobs': step[1][rid]}))\n"
+                "    else:\n"
+                "        print(json.dumps({'artifacts': step[2][rid]}))\n"
+            )
+            fake_gh.chmod(0o755)
+            output = root / "output"
+            env = dict(os.environ,
+                       PATH=tmp + os.pathsep + os.environ["PATH"],
+                       GITHUB_REPOSITORY="owner/repo",
+                       GITHUB_SHA=self.sha,
+                       GITHUB_REF=ref,
+                       GITHUB_OUTPUT=str(output),
+                       POLL_INTERVAL_SECONDS="0",
+                       MAX_WAIT_SECONDS="5",
+                       TEST_STATE=str(state_file),
+                       TEST_POLL=str(poll_file))
+            res = subprocess.run([self.bash, "-e", "-o", "pipefail", "-c", script],
+                                 env=env, cwd=tmp, capture_output=True, text=True)
+            out = {}
+            if output.exists():
+                out = dict(line.split("=", 1)
+                           for line in output.read_text().splitlines() if "=" in line)
+            return res.returncode, out, res.stdout + res.stderr
+
+    def make_run(self, rid, status="completed", event="push", branch="main"):
+        return {
+            "id": rid,
+            "event": event,
+            "head_branch": branch,
+            "head_sha": self.sha,
+            "status": status,
+            "html_url": f"https://example/runs/{rid}",
+            "head_repository": {"full_name": "owner/repo"},
+        }
+
+    def ok_jobs(self, names):
+        return [{"id": i + 1, "name": n, "status": "completed", "conclusion": "success"}
+                for i, n in enumerate(names)]
+
+    def ok_artifacts(self, names):
+        return [{"name": n, "expired": False} for n in names]
+
+    def test_v_tag_promotes_green_main_run_even_if_unrelated_jobs_failed(self):
+        jobs = self.ok_jobs(self.v_jobs) + [
+            {"id": 99, "name": "deploy the browser demo", "status": "completed", "conclusion": "failure"},
+            {"id": 100, "name": "ctest under AddressSanitizer and UBSan signed overflow",
+             "status": "completed", "conclusion": "failure"},
+        ]
+        code, out, _ = self.run_locator(
+            "refs/tags/v0.34.0",
+            [([self.make_run(500)], {"500": jobs}, {"500": self.ok_artifacts(self.v_artifacts)})],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, {"run_id": "500"})
+
+    def test_v_tag_fails_when_required_job_failed_or_artifact_expired(self):
+        bad_jobs = [dict(j, conclusion="failure") if j["name"] == "win_amd64" else j
+                    for j in self.ok_jobs(self.v_jobs)]
+        code, out, msg = self.run_locator(
+            "refs/tags/v0.34.0",
+            [([self.make_run(501)], {"501": bad_jobs}, {"501": self.ok_artifacts(self.v_artifacts)})],
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, {})
+        self.assertIn("win_amd64=failure", msg)
+
+        expired = [dict(a, expired=True) if a["name"] == "wheel-win_amd64" else a
+                   for a in self.ok_artifacts(self.v_artifacts)]
+        code, out, msg = self.run_locator(
+            "refs/tags/v0.34.0",
+            [([self.make_run(502)], {"502": self.ok_jobs(self.v_jobs)}, {"502": expired})],
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("wheel-win_amd64", msg)
+
+    def test_npm_tag_requires_only_js_jobs_and_artifacts(self):
+        code, out, _ = self.run_locator(
+            "refs/tags/npm-v0.34.0",
+            [([self.make_run(600)],
+              {"600": self.ok_jobs(self.npm_jobs)},
+              {"600": self.ok_artifacts(self.npm_artifacts)})],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, {"run_id": "600"})
+
+    def test_in_progress_main_run_waits_then_promotes_or_fails_fast(self):
+        in_prog = [dict(j, status="in_progress", conclusion=None) if j["name"] == "win_amd64" else j
+                   for j in self.ok_jobs(self.v_jobs)]
+        done = self.ok_jobs(self.v_jobs)
+        code, out, _ = self.run_locator(
+            "refs/tags/v0.34.0",
+            [
+                ([self.make_run(700, status="in_progress")],
+                 {"700": in_prog}, {"700": self.ok_artifacts(self.v_artifacts[:-1])}),
+                ([self.make_run(700, status="in_progress")],
+                 {"700": done}, {"700": self.ok_artifacts(self.v_artifacts)}),
+            ],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, {"run_id": "700"})
+
+        failed_early = [dict(j, conclusion="failure") if j["name"] == "win_amd64" else j
+                        for j in self.ok_jobs(self.v_jobs)]
+        code, out, msg = self.run_locator(
+            "refs/tags/v0.34.0",
+            [([self.make_run(701, status="in_progress")],
+              {"701": failed_early}, {"701": []})],
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("win_amd64=failure", msg)
+
+    def test_non_main_or_missing_runs_fail_immediately(self):
+        pr_run = self.make_run(800, event="pull_request", branch="main")
+        other_branch = self.make_run(801, event="push", branch="feature")
+        code, out, msg = self.run_locator(
+            "refs/tags/v0.34.0",
+            [([pr_run, other_branch], {}, {})],
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("No main wheels.yml run found", msg)
 
 
 class MpmathRequiredTest(unittest.TestCase):

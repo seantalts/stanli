@@ -6,25 +6,14 @@
 # tests skip here and say so. They run for real in wheels.yml, against the .so
 # that build job just produced, and that job fails if they skip.
 #
-# The full platform/R-version matrix is post-submit. PRs keep the inexpensive
-# ABI/provenance job here and the installed R/runtime integration in wheels.yml.
+# Runs after merge to main (and on demand); PRs check capi.h and bundled
+# stanc.js provenance in wheels.yml's static_checks and exercise the installed
+# R package against the freshly built runtime in r-tests.
 name: R
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
-    paths:
-      - 'r/**'
-      - 'compiler/js/**'
-      - 'compiler/ocaml/**'
-      - 'runtime/include/stanli/capi.h'
-      - 'tools/check_r_capi_copy.sh'
-      - 'tools/dev_setup.sh'
-      - 'deps/pins.env'
-      - 'tools/stanc_embed/**'
-      - '.github/workflows/r.yml'
-  pull_request:
     paths:
       - 'r/**'
       - 'compiler/js/**'
@@ -42,32 +31,11 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
-  # The R bridge compiles against its own copy of capi.h, because the
-  # package builds from r/ alone. The runtime and the R bridge are separately
-  # versioned artifacts -- one is downloaded, the other is installed with
-  # the R package -- so the bridge refuses to bind a runtime whose ABI
-  # version differs from the copy's. A stale copy would make it accept a
-  # runtime it should reject, and call functions through the wrong types.
-  abi:
-    name: the R package's copy of capi.h is current
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: ./.github/actions/pins
-
-      - run: bash tools/check_r_capi_copy.sh
-
-      - name: Verify the bundled JavaScript compiler provenance
-        run: bash tools/check_bundled_stanc_js.sh
-
   check:
     name: ${{ matrix.os }} (${{ matrix.r }})
-    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
