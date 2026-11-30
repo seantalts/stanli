@@ -254,18 +254,20 @@ def ordered_probit(args, flags, propto):
         return mpf(0)
     ks = flat(k) if isinstance(k, list) else [k]
     es = flat(eta) if isinstance(eta, list) else [eta]
-    n = max(len(ks), len(es))
+    cs = c if (c and isinstance(c[0], list)) else None
+    n = max(len(ks), len(es), len(cs) if cs else 1)
     tot = []
     for i in range(n):
         ki = ks[i if len(ks) > 1 else 0]
         e = es[i if len(es) > 1 else 0]
-        K = len(c) + 1
+        cc = cs[i if len(cs) > 1 else 0] if cs else c
+        K = len(cc) + 1
         if ki == 1:
-            tot.append(mp.log(Phi(c[0] - e)))
+            tot.append(mp.log(Phi(cc[0] - e)))
         elif ki == K:
-            tot.append(mp.log(Phi(e - c[K - 2])))
+            tot.append(mp.log(Phi(e - cc[K - 2])))
         else:
-            tot.append(mp.log(Phi(c[ki - 1] - e) - Phi(c[ki - 2] - e)))
+            tot.append(mp.log(Phi(cc[ki - 1] - e) - Phi(cc[ki - 2] - e)))
     return mp.fsum(tot)
 
 

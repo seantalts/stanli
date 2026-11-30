@@ -80,6 +80,23 @@ class NewDeclines(unittest.TestCase):
         self.assertEqual(new, [self.A])
         self.assertIn("ops 20 -> 90", what)
 
+    def test_symbolic_bounds_resolved_or_fail_closed(self):
+        code = """
+        data {
+          int<lower=1> N;
+          real ymin;
+          vector<lower=ymin>[N] y;
+          vector<lower=ymin + 1>[N] z;
+        }
+        """
+        data = {"N": 4, "ymin": 1.0, "y": [1.5, 2.0, 2.5, 3.0],
+                "z": [2.5, 3.0, 3.5, 4.0]}
+        an = scale.Analysis(code, data)
+        self.assertFalse(datavary.bound_allows(an.decls["y"], 0.0, an.data))
+        self.assertTrue(datavary.bound_allows(an.decls["y"], 1.5, an.data))
+        # Unresolvable compound symbolic bound fails closed.
+        self.assertFalse(datavary.bound_allows(an.decls["z"], 0.0, an.data))
+
 
 if __name__ == "__main__":
     unittest.main()

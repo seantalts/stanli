@@ -12,8 +12,8 @@ sys.path.insert(0, str(HERE))
 import verify_refs as v  # noqa: E402
 from sexp import parse  # noqa: E402
 
-PDB = pathlib.Path("/Users/xitrium/claud/stanrt/deps/posteriordb/posterior_database")
-STANC = pathlib.Path("/Users/xitrium/claud/stanrt/deps/stanc3/stanc")
+PDB = REPO / "deps" / "posteriordb" / "posterior_database"
+STANC = REPO / "deps" / "stanc3" / "stanc"
 
 
 def load_case(model, tmp, refs=None):
