@@ -1,5 +1,82 @@
 # Changelog
 
+## 0.33.0
+
+Gradients are 11% faster in geometric mean across the corpus, driven by Apple
+Accelerate dense linear algebra on macOS, faster lane-form and fused-density
+kernels, analytic pullbacks, and row-private loop vectorization. The R bridge
+now serializes data to JSON in C and returns draws without `aperm()`, and
+multi-chain `write_array` runs across a thread pool. Two comprehensive audits
+fixed memory-safety, numerical-accuracy, solver, and binding edge cases, and
+the published benchmark corpus is refreshed to 402 application models (median
+2.22x faster than CmdStan).
+
+### Performance
+
+- Large dense linear-algebra kernels (`mdivide_left_tri_low`,
+  `cholesky_decompose`, matrix products, and quadratic forms) now dispatch to
+  Apple Accelerate BLAS/LAPACK on macOS (#698, #700).
+- Lane-form evaluation and fused-density kernels reduce overhead, add long
+  density terms in 4-lane blocks, and vectorize row-private loops that write
+  and read the same element (#695, #700, #707).
+- Added analytic pullbacks for Gaussian-process covariances, fused CDFs,
+  structured constraints, and library functions, and wired modern variadic
+  Runge-Kutta ODE solvers (`ode_rk45`, `ode_ckrk`) onto the direct double
+  stepper (`DirectRk`) (#711).
+- Multi-chain `write_array` runs in parallel across a shared worker pool, and
+  model preparation and large-data loop lowering scale faster (`#656`) (#711).
+- In R, data serialization to JSON now runs directly in C instead of R loops
+  and draws are transposed in C without `aperm()`, cutting R-side overhead on
+  large datasets and multi-chain fits (#657, #710).
+- Refreshed the published benchmark corpus to 402 application models (up from
+  363 in 0.29.0): median gradient speedup is 2.22x over CmdStan (2.30x on the
+  361 models shared with 0.29.0, up from 2.16x; +11.1% geomean Stanli gradient
+  speedup), with 374 of 398 timed models at or faster than CmdStan (#717).
+
+### Features
+
+- The R package now falls back to `QuickJSR` when `V8` is unavailable (#713,
+  #714).
+- Builds outside CMake take the runtime version from `runtime/src/version.hpp`
+  for `stanli_build_id()` (#713, #714).
+
+### Fixes
+
+- Fixed numerical cancellation and tail accuracy in `bernoulli_logit`,
+  `neg_binomial_2_lpmf`, `inv_cloglog`, `expm1`, logistic slopes, lower-upper
+  bound transforms, inverse trigonometric derivatives, and `ch11_m11_5`
+  (#699, #707).
+- Fixed memory safety, undefined behavior, collapse/loop lowering, and solver
+  bugs across the runtime and kernels, including broadcasting shared values
+  before fused slice stores (#690, #691), checking low-rank size products and
+  eliminating a print-callback race (#693), rejecting `Inf` with an exponent
+  in JSON data (#694), and restoring Stan Math parity for MinGW `poisson_lcdf`
+  and repeated-eigenvalue `eigenvectors_sym` pullbacks (#709).
+- Fixed stale adjoint registers across branch-switching repeated evaluations
+  of native islands, missing shape checks and `-Inf` short-circuiting in fused
+  `logistic_lcdf`/`logistic_lccdf`/`poisson_lcdf`, mid-batch `NaN` fallback
+  double-counting in batched `cholesky_factor_cov`, unchecked runtime ODE
+  `max_steps` casts, `HandleStack` exception safety in `stanli_hessian_with_poll`,
+  and locale/UTF-8/zero-extent/high-rank array handling in the R C JSON
+  serializer (#717).
+- Fixed Python `whiten`/scratch lifecycle issues and JS worker leaks (#710).
+- Checked the R bridge's `stanli_capi.h` copy against `capi.h` using
+  `__typeof__` declarations so enum return types always match (#713, #714).
+
+### Docs and internal
+
+- Added `docs/stanli-compile.md` documenting the `stanli-compile` CLI and
+  updated benchmark docs and generated tables for the 402-model corpus (#714,
+  #717).
+- Decoupled the loop-vectorization comparison in `tools/corpus_table.py` so it
+  renders over covered model subsets without requiring matching per-checkout
+  `libsundials`/`libtbb` archive hashes, and made `tests/test_bench_select.py`
+  scale its control spread ceiling with the corpus median spread (#717).
+- Added a perturbation harness for performance cliffs (#692), switched ctest
+  reference checks to the MIR interpreter oracle (#697), unified per-value ULP
+  and 80-digit true-value gating across platforms (#702, #705, #706, #707,
+  #712), and tightened nightly fuzzing and CI workflows (#688, #694, #704).
+
 ## 0.32.0
 
 On Windows x64 the Stan compiler is now part of `stanli.dll`, so
