@@ -1010,9 +1010,9 @@ DensityCallPlan density_call_plan(
     plan.idata = {width, arguments[0].scalar ? 1 : 0};
     plan.idata.insert(plan.idata.end(), arguments[0].integers.begin(),
                       arguments[0].integers.end());
-    plan.variant =
-        PoissonBinomialMode{spec.poisson_binomial, plan.activity_mask != 0}
-            .byte();
+    plan.variant = PoissonBinomialMode{spec.poisson_binomial,
+                                       plan.activity_mask != 0, propto}
+                       .byte();
     return plan;
   }
   if (spec.shape == DensityShape::Categorical) {

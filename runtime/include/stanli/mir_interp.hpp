@@ -3050,6 +3050,12 @@ class MirInterp {
       if (*gp == kGpExpQuad && !per_dimension) {
         // K(i,j) = alpha^2 exp(-|x_i - x_j|^2 / (2 rho^2)); x is array[N]
         // real or array[N] vector[D] in Fortran storage.
+        stan::math::check_positive_finite("gp_exp_quad_cov", "magnitude",
+                                          sigma);
+        stan::math::check_positive_finite("gp_exp_quad_cov", "length scale",
+                                          rho.r.at(0));
+        for (const T& xi : x.r)
+          stan::math::check_not_nan("gp_exp_quad_cov", "x", xi);
         const T a2 = sigma * sigma;
         const T inv2r2 = T(1.0) / (T(2.0) * rho.r.at(0) * rho.r.at(0));
         for (int64_t j = 0; j < N; ++j)
@@ -3091,7 +3097,7 @@ class MirInterp {
       Value a = eval(e.args[0]);
       if (a.is_int && a.i.size() == a.r.size()) {
         int total = 0;
-        for (int x : a.i) total += x;
+        for (int x : a.i) total = int_arith(IntOp::Add, total, x);
         r.is_int = true;
         r.i = {total};
         r.r = {T((double)total)};

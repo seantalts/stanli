@@ -649,5 +649,43 @@ class Interpreter(unittest.TestCase):
         self.assertIsNone(row.stopped)
 
 
+@unittest.skipUnless(HAVE_MP, "needs mpmath")
+class HpOracleFixes(unittest.TestCase):
+    def test_common_paths_are_repo_relative(self):
+        import common
+        self.assertEqual(common.PDB, REPO / "deps" / "posteriordb" / "posterior_database")
+        self.assertEqual(common.STANC, REPO / "deps" / "stanc3" / "stanc")
+
+    def test_trunc_round_and_log_diff_exp(self):
+        mp.dps = 50
+        f = mpfun.mkF()
+        self.assertEqual(f["trunc"](mpf("1.9")), mpf(1))
+        self.assertEqual(f["trunc"](mpf("-1.9")), mpf(-1))
+        self.assertEqual(f["round"](mpf("1.5")), mpf(2))
+        self.assertEqual(f["round"](mpf("-1.5")), mpf(-2))
+        self.assertEqual(f["round"](mpf("-0.5")), mpf(-1))
+        self.assertEqual(f["log_diff_exp"](mpf(2), mpf(2)), mpf("-inf"))
+        self.assertTrue(mp.isnan(f["log_diff_exp"](mpf(1), mpf(2))))
+        self.assertLess(abs(f["log_diff_exp"](mpf(2), mpf(1)) - mp.log(mp.exp(2) - mp.exp(1))),
+                        mpf(10) ** -45)
+
+    def test_ordered_probit_array_of_cutpoints(self):
+        mp.dps = 50
+        cuts = [[mpf("-0.5"), mpf("0.5")], [mpf("-1.0"), mpf("1.0")]]
+        got = mpextra.ordered_probit(([1, 3], [mpf("0.2"), mpf("0.3")], cuts), [False, True, True], False)
+        want = mp.log(mpfun.Phi(mpf("-0.5") - mpf("0.2"))) + mp.log(mpfun.Phi(mpf("0.3") - mpf("1.0")))
+        self.assertLess(abs(got - want), mpf(10) ** -45)
+
+    def test_modulo_exact_precision_and_sign(self):
+        import mpinterp
+        ev = mpinterp.Interp.__new__(mpinterp.Interp)
+        # Exercise Modulo__ directly via operator() with big ints exceeding 53-bit double.
+        big = (1 << 80) + 7
+        fn = ev.operator("Modulo__", [lambda _: big, lambda _: 10])
+        self.assertEqual(fn({}), big % 10)
+        fn_neg = ev.operator("Modulo__", [lambda _: -7, lambda _: 3])
+        self.assertEqual(fn_neg({}), -1)
+
+
 if __name__ == "__main__":
     unittest.main()

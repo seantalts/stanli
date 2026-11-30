@@ -157,6 +157,14 @@ int unary_code(uint16_t oc) {
 // (docs/internal/archive/plans/2026-08-09-kernel-call-instruction.md, phase 2).
 // The meta ops carry udata (message text, an ODE spec) or are the island
 // itself; propto stays refused for the same reason as above.
+bool is_propto_op(const Op& op) {
+  if (density_mode(op).propto) return true;
+  if (op.opcode == OP_GAUSSIAN_DLM_OBS_LPDF) return (op.variant & 1u) != 0;
+  if (op.opcode == OP_WIENER_PACKED_LPDF)
+    return op.n_idata > 3 && op.idata[3] != 0;
+  return false;
+}
+
 bool callable(const Graph& g, const Op& op) {
   if (has_op_trait(op.opcode, op_trait::kVariantGrouped)) return false;
   switch (op.opcode) {
@@ -174,7 +182,7 @@ bool callable(const Graph& g, const Op& op) {
       break;
   }
   if (op.udata != nullptr || op.out2 >= 0) return false;
-  if (density_mode(op).propto) return false;
+  if (is_propto_op(op)) return false;
   if (g.slots[op.out].len != 1) return false;
   return op.opcode != OP_NONE_ && find_kernel(op.opcode) != nullptr;
 }

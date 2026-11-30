@@ -1360,6 +1360,17 @@ int main() {
                      1, 0);
   run_zero_size_cumsum();
   test_lu_true_values();
+  {
+    const LuRun wide = run_lu_kernel({0.0, 1.0}, -1e308, 1e308, 1.0, 1.0);
+    expect_true("wide LU value finite", std::isfinite(wide.value[0]) &&
+                                            std::isfinite(wide.value[1]) &&
+                                            std::fabs(wide.value[0]) <= 1e-12);
+    expect_true("wide LU jac finite", std::isfinite(wide.jac));
+    expect_true("wide LU adjoints finite", std::isfinite(wide.x_adj[0]) &&
+                                               std::isfinite(wide.x_adj[1]) &&
+                                               std::isfinite(wide.lb_adj[0]) &&
+                                               std::isfinite(wide.ub_adj[0]));
+  }
   test_long_jacobian_sums();
   test_program_transform_paths();
   print_ulp_measure("test_transforms", "lu cases lp", lu_case_worst_lp,

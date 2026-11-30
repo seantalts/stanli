@@ -452,7 +452,10 @@ static void test_categorical_native_scalar() {
   ex.value_ptr(cat_scale)[0] = 0.3;
   ex.value_ptr(linear_scale)[0] = -0.2;
   expect_eq("categorical native value-only propto", ex.forward_value_only(),
-            point[1] * -0.2);
+            stan::math::categorical_lpmf<false>(
+                2, Eigen::Map<const Eigen::VectorXd>(point, 3)) *
+                    0.3 +
+                point[1] * -0.2);
   double got_grad[3];
   const double got = ex.gradient(got_grad);
 

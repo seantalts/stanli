@@ -98,19 +98,23 @@ function diagnose(M, req) {
 function runPathfinder(M, model, req, numDraws, drawsPtr, errPtr, errLen) {
   const sumPtr = M._malloc(8 * 4);
   const path = [];
-  const cbPtr = M.addFunction((iter, lp) => {
-    path.push({ iter, lp });
-    if (req.live) postMessage({ live: { phase: "path", iter, lp } });
-  }, "vidi");
-  const rc = M._stanli_run_pathfinder(model, req.seed >>> 0, 1, numDraws,
-                                      drawsPtr, 0, 0, sumPtr, cbPtr, 0,
-                                      errPtr, errLen);
-  M.removeFunction(cbPtr);
-  const sum = Array.from(M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + 4));
-  M._free(sumPtr);
-  if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-  return { path, khat: sum[0], selectedIter: sum[1], selectedElbo: sum[2],
-           elapsedMs: sum[3] };
+  let cbPtr = 0;
+  try {
+    cbPtr = M.addFunction((iter, lp) => {
+      path.push({ iter, lp });
+      if (req.live) postMessage({ live: { phase: "path", iter, lp } });
+    }, "vidi");
+    const rc = M._stanli_run_pathfinder(model, req.seed >>> 0, 1, numDraws,
+                                        drawsPtr, 0, 0, sumPtr, cbPtr, 0,
+                                        errPtr, errLen);
+    const sum = Array.from(M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + 4));
+    if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
+    return { path, khat: sum[0], selectedIter: sum[1], selectedElbo: sum[2],
+             elapsedMs: sum[3] };
+  } finally {
+    if (cbPtr) M.removeFunction(cbPtr);
+    M._free(sumPtr);
+  }
 }
 
 // Fit a single Pathfinder approximation and draw one unconstrained start for
@@ -119,17 +123,21 @@ function runPathfinder(M, model, req, numDraws, drawsPtr, errPtr, errLen) {
 // reproduce together without sharing mutable WASM state.
 function runPathfinderInit(M, model, req, initPtr, errPtr, errLen) {
   const opts = req.pathfinderInit;
-  const cbPtr = M.addFunction((iter, lp) => {
-    if (req.live)
-      postMessage({ live: { phase: "pathfinder-init", iter, lp } });
-  }, "vidi");
-  const rc = M._stanli_pathfinder_inits(
-      model, req.seed >>> 0, 1, 1, opts.numIterations, opts.numElboDraws,
-      opts.historySize, opts.initRadius, initPtr, cbPtr, 0, errPtr, errLen);
-  M.removeFunction(cbPtr);
-  if (rc !== 0)
-    throw new Error("Pathfinder initialization failed: " +
-                    M.UTF8ToString(errPtr));
+  let cbPtr = 0;
+  try {
+    cbPtr = M.addFunction((iter, lp) => {
+      if (req.live)
+        postMessage({ live: { phase: "pathfinder-init", iter, lp } });
+    }, "vidi");
+    const rc = M._stanli_pathfinder_inits(
+        model, req.seed >>> 0, 1, 1, opts.numIterations, opts.numElboDraws,
+        opts.historySize, opts.initRadius, initPtr, cbPtr, 0, errPtr, errLen);
+    if (rc !== 0)
+      throw new Error("Pathfinder initialization failed: " +
+                      M.UTF8ToString(errPtr));
+  } finally {
+    if (cbPtr) M.removeFunction(cbPtr);
+  }
 }
 
 // Byte offsets of a C struct's fields, read from the runtime's own layout
@@ -252,165 +260,189 @@ onmessage = async (e) => {
     const tStanc = performance.now();
 
     say("lowering MIR -> op graph");
-    const mirPtr = M.stringToNewUTF8(mir);
-    const dataPtr = M.stringToNewUTF8(req.dataJson || "{}");
     const errLen = 8192;
-    const errPtr = M._malloc(errLen);
-    // The construction seed CmdStan would use: transformed data draws
-    // from it once, at build time, so every chain of this run shares them.
-    // stanli_model_opts: seven 4-byte fields (C ABI 7).
-    const optsPtr = M._malloc(28);
-    M._stanli_model_opts_init(optsPtr);
-    const fields = new Uint32Array(M.HEAPF64.buffer, optsPtr, 7);
-    fields[0] = (req.seed ?? 1) >>> 0;
-    fields[2] = req.fastMath ? 1 : 0;
-    const model = M._stanli_model_new_with_opts(mirPtr, dataPtr, optsPtr,
-                                                errPtr, errLen);
-    M._free(optsPtr);
-    M._free(mirPtr);
-    M._free(dataPtr);
-    if (!model) throw new Error(M.UTF8ToString(errPtr));
-    const note = M.UTF8ToString(M._stanli_warnings(model));
-    if (note) console.warn(note);
-    const tCompile = performance.now();
+    let errPtr = 0;
+    let model = 0;
+    let mirPtr = 0;
+    let dataPtr = 0;
+    let optsPtr = 0;
+    try {
+      const mo = structLayout(M, "stanli_model_opts");
+      mirPtr = M.stringToNewUTF8(mir);
+      dataPtr = M.stringToNewUTF8(req.dataJson || "{}");
+      errPtr = M._malloc(errLen);
+      // The construction seed CmdStan would use: transformed data draws
+      // from it once, at build time, so every chain of this run shares them.
+      optsPtr = M._malloc(mo.size);
+      M._stanli_model_opts_init(optsPtr);
+      new Uint32Array(M.HEAPF64.buffer, optsPtr + mo.fields.seed, 1)[0] =
+          (req.seed ?? 1) >>> 0;
+      new Int32Array(M.HEAPF64.buffer, optsPtr + mo.fields.fast_math, 1)[0] =
+          req.fastMath ? 1 : 0;
+      model = M._stanli_model_new_with_opts(mirPtr, dataPtr, optsPtr,
+                                            errPtr, errLen);
+      M._free(optsPtr); optsPtr = 0;
+      M._free(mirPtr); mirPtr = 0;
+      M._free(dataPtr); dataPtr = 0;
+      if (!model) throw new Error(M.UTF8ToString(errPtr));
+      const note = M.UTF8ToString(M._stanli_warnings(model));
+      if (note) console.warn(note);
+      const tCompile = performance.now();
 
-    const n = Number(M._stanli_n_unconstrained(model));
-    const samples = req.samples | 0;
-    const warmup = req.warmup | 0;
-    const pathfinder = req.sampler === "pathfinder";
-    const walnuts = req.sampler === "walnuts";
-    say(pathfinder
-        ? "Pathfinder: L-BFGS path + " + samples + " draws"
-        : (walnuts ? "WALNUTS: " : "NUTS: ") + warmup + " warmup + " +
-          samples + " draws");
-    // Every CmdStan CSV column (constrained params, transformed parameters,
-    // generated quantities). Models without a generated quantities section
-    // have only the constrained view, which stanli_constrain writes.
-    const useWa = Number(M._stanli_wa_n_columns(model)) > 0;
-    const nCon = Number(M._stanli_n_output_columns(model));
-    const generatedStart = useWa
-        ? Number(M._stanli_wa_n_generated_start(model)) : nCon;
-    const names = [];
-    for (let i = 0; i < nCon; ++i)
-      names.push(M.UTF8ToString(
-          M._stanli_output_column_name(model, BigInt(i))));
-
-    // Stream: the page plots the chain as it grows from the constrained
-    // parameters, the first columns of each row, in chunks of 20 rows to
-    // keep message traffic sane. Streaming is opt-in: without a live
-    // consumer the sampler runs the plain path and pays nothing for
-    // callbacks or message traffic.
-    let live = null;
-    if (req.live && !pathfinder) {
-      const nLive = Number(M._stanli_n_constrained(model));
-      postMessage({ liveMeta: { names: names.slice(0, nLive), warmup,
-                                samples } });
-      let pend = [];
-      live = {
-        onWarmup(i) {
-          if (i % 25 === 0 || i + 1 === warmup)
-            postMessage({ live: { phase: "warmup", i: i + 1 } });
-        },
-        onRow(i, rowPtr) {
-          pend.push(M.HEAPF64.slice(rowPtr / 8, rowPtr / 8 + nLive));
-          if (pend.length >= 20 || i + 1 === samples) {
-            const chunk = new Float64Array(pend.length * nLive);
-            pend.forEach((r, k) => chunk.set(r, k * nLive));
-            pend = [];
-            postMessage({ live: { phase: "sampling", i: i + 1, nCon: nLive,
-                                  rows: chunk.buffer } }, [chunk.buffer]);
-          }
-        },
-      };
-    }
-
-    let pf = null;
-    let samplerStats = null;
-    let rows = null;  // output rows, draw-major
-    if (pathfinder || walnuts) {
-      // These two return unconstrained draws; their rows are written after.
-      // WALNUTS's tunable is the max Hamiltonian error per macro step, and 0
-      // asks the runtime for its default.
-      const drawsPtr = M._malloc(8 * samples * n);
-      let cbPtr = 0;
-      try {
-        if (pathfinder) {
-          pf = runPathfinder(M, model, req, samples, drawsPtr, errPtr, errLen);
-        } else {
-          const rowPtr = live ? M._malloc(8 * nCon) : 0;
-          if (live)
-            cbPtr = M.addFunction((i, wu) => {
-              if (wu) return live.onWarmup(i);
-              M._stanli_constrain(model, drawsPtr + 8 * i * n, rowPtr);
-              live.onRow(i, rowPtr);
-            }, "viii");
-          const rc = M._stanli_sample_walnuts_stream(
-              model, req.seed >>> 0, warmup, samples, +req.maxError || 0,
-              drawsPtr, cbPtr, 0, errPtr, errLen);
-          if (rowPtr) M._free(rowPtr);
-          if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-        }
-        rows = new Float64Array(nCon * samples);
-        const rowPtr = M._malloc(8 * nCon);
-        if (useWa) M._stanli_wa_seed_chain(model, req.seed >>> 0, 1);
-        for (let s = 0; s < samples; ++s) {
-          if (useWa) {
-            if (M._stanli_wa_row(model, drawsPtr + 8 * s * n, rowPtr) !== 0)
-              throw new Error("write_array failed on draw " + s);
-          } else {
-            M._stanli_constrain(model, drawsPtr + 8 * s * n, rowPtr);
-          }
-          rows.set(M.HEAPF64.subarray(rowPtr / 8, rowPtr / 8 + nCon),
-                   s * nCon);
-        }
-        M._free(rowPtr);
-      } finally {
-        if (cbPtr) M.removeFunction(cbPtr);
-        M._free(drawsPtr);
-      }
-    } else {
-      const initPtr = req.pathfinderInit ? M._malloc(8 * n) : 0;
-      try {
-        if (req.pathfinderInit) {
-          say("Pathfinder initialization: fitting approximation");
-          runPathfinderInit(M, model, req, initPtr, errPtr, errLen);
-          say("Pathfinder initialization complete; starting NUTS");
-        }
-        const run = sampleNuts(M, model, req, warmup, samples, initPtr, nCon,
-                               live, errPtr, errLen);
-        rows = run.values;
-        samplerStats = run.stats;
-      } finally {
-        if (initPtr) M._free(initPtr);
-      }
-    }
-    const tSample = performance.now();
-
-    say("computing CSV columns");
-    const cols = new Float64Array(nCon * samples);
-    for (let s = 0; s < samples; ++s)
+      const n = Number(M._stanli_n_unconstrained(model));
+      const samples = req.samples | 0;
+      const warmup = req.warmup | 0;
+      if (samples < 0 || warmup < 0)
+        throw new Error("samples and warmup must be non-negative");
+      const pathfinder = req.sampler === "pathfinder";
+      const walnuts = req.sampler === "walnuts";
+      say(pathfinder
+          ? "Pathfinder: L-BFGS path + " + samples + " draws"
+          : (walnuts ? "WALNUTS: " : "NUTS: ") + warmup + " warmup + " +
+            samples + " draws");
+      // Every CmdStan CSV column (constrained params, transformed parameters,
+      // generated quantities). Models without a generated quantities section
+      // have only the constrained view, which stanli_constrain writes.
+      const useWa = Number(M._stanli_wa_n_columns(model)) > 0;
+      const nCon = Number(M._stanli_n_output_columns(model));
+      const generatedStart = useWa
+          ? Number(M._stanli_wa_n_generated_start(model)) : nCon;
+      const names = [];
       for (let i = 0; i < nCon; ++i)
-        cols[i * samples + s] = rows[s * nCon + i];
-    M._free(errPtr);
-    M._stanli_model_free(model);
+        names.push(M.UTF8ToString(
+            M._stanli_output_column_name(model, BigInt(i))));
 
-    postMessage({
-      done: {
-        names, samples, generatedStart, pathfinder: pf,
-        fastMath: !!req.fastMath,
-        sampler: pathfinder ? "pathfinder" : walnuts ? "walnuts" : "nuts",
-        maxDepth: pathfinder ? null : 10,
-        samplerStats: samplerStats ? samplerStats.buffer : null,
-        exactLp: M._stanli_exact_lp() !== 0,
-        columns: cols.buffer,
-        ms: {
-          stanc: tStanc - t0,
-          lower: tCompile - tStanc,
-          sample: tSample - tCompile,
-          total: performance.now() - t0,
+      // Stream: the page plots the chain as it grows from the constrained
+      // parameters, the first columns of each row, in chunks of 20 rows to
+      // keep message traffic sane. Streaming is opt-in: without a live
+      // consumer the sampler runs the plain path and pays nothing for
+      // callbacks or message traffic.
+      let live = null;
+      if (req.live && !pathfinder) {
+        const nLive = Number(M._stanli_n_constrained(model));
+        postMessage({ liveMeta: { names: names.slice(0, nLive), warmup,
+                                  samples } });
+        let pend = [];
+        live = {
+          onWarmup(i) {
+            if (i % 25 === 0 || i + 1 === warmup)
+              postMessage({ live: { phase: "warmup", i: i + 1 } });
+          },
+          onRow(i, rowPtr) {
+            pend.push(M.HEAPF64.slice(rowPtr / 8, rowPtr / 8 + nLive));
+            if (pend.length >= 20 || i + 1 === samples) {
+              const chunk = new Float64Array(pend.length * nLive);
+              pend.forEach((r, k) => chunk.set(r, k * nLive));
+              pend = [];
+              postMessage({ live: { phase: "sampling", i: i + 1, nCon: nLive,
+                                    rows: chunk.buffer } }, [chunk.buffer]);
+            }
+          },
+        };
+      }
+
+      let pf = null;
+      let samplerStats = null;
+      let rows = null;  // output rows, draw-major
+      if (pathfinder || walnuts) {
+        // These two return unconstrained draws; their rows are written after.
+        // WALNUTS's tunable is the max Hamiltonian error per macro step, and 0
+        // asks the runtime for its default.
+        const drawsPtr = M._malloc(8 * samples * n);
+        let cbPtr = 0;
+        let rowPtr = 0;
+        try {
+          if (pathfinder) {
+            pf = runPathfinder(M, model, req, samples, drawsPtr, errPtr, errLen);
+          } else {
+            if (live) {
+              rowPtr = M._malloc(8 * nCon);
+              // When the model has no write_array, the live callback already
+              // constrains every output column; record `rows` once instead of
+              // calling _stanli_constrain a second time after sampling.
+              if (!useWa) rows = new Float64Array(nCon * samples);
+              cbPtr = M.addFunction((i, wu) => {
+                if (wu) return live.onWarmup(i);
+                M._stanli_constrain(model, drawsPtr + 8 * i * n, rowPtr);
+                if (!useWa)
+                  rows.set(M.HEAPF64.subarray(rowPtr / 8, rowPtr / 8 + nCon),
+                           i * nCon);
+                live.onRow(i, rowPtr);
+              }, "viii");
+            }
+            const rc = M._stanli_sample_walnuts_stream(
+                model, req.seed >>> 0, warmup, samples, +req.maxError || 0,
+                drawsPtr, cbPtr, 0, errPtr, errLen);
+            if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
+          }
+          if (!rows) {
+            rows = new Float64Array(nCon * samples);
+            if (!rowPtr) rowPtr = M._malloc(8 * nCon);
+            if (useWa) M._stanli_wa_seed_chain(model, req.seed >>> 0, 1);
+            for (let s = 0; s < samples; ++s) {
+              if (useWa) {
+                if (M._stanli_wa_row(model, drawsPtr + 8 * s * n, rowPtr) !== 0)
+                  throw new Error("write_array failed on draw " + s);
+              } else {
+                M._stanli_constrain(model, drawsPtr + 8 * s * n, rowPtr);
+              }
+              rows.set(M.HEAPF64.subarray(rowPtr / 8, rowPtr / 8 + nCon),
+                       s * nCon);
+            }
+          }
+        } finally {
+          if (rowPtr) M._free(rowPtr);
+          if (cbPtr) M.removeFunction(cbPtr);
+          M._free(drawsPtr);
+        }
+      } else {
+        const initPtr = req.pathfinderInit ? M._malloc(8 * n) : 0;
+        try {
+          if (req.pathfinderInit) {
+            say("Pathfinder initialization: fitting approximation");
+            runPathfinderInit(M, model, req, initPtr, errPtr, errLen);
+            say("Pathfinder initialization complete; starting NUTS");
+          }
+          const run = sampleNuts(M, model, req, warmup, samples, initPtr, nCon,
+                                 live, errPtr, errLen);
+          rows = run.values;
+          samplerStats = run.stats;
+        } finally {
+          if (initPtr) M._free(initPtr);
+        }
+      }
+      const tSample = performance.now();
+
+      say("computing CSV columns");
+      const cols = new Float64Array(nCon * samples);
+      for (let s = 0; s < samples; ++s)
+        for (let i = 0; i < nCon; ++i)
+          cols[i * samples + s] = rows[s * nCon + i];
+
+      postMessage({
+        done: {
+          names, samples, generatedStart, pathfinder: pf,
+          fastMath: !!req.fastMath,
+          sampler: pathfinder ? "pathfinder" : walnuts ? "walnuts" : "nuts",
+          maxDepth: pathfinder ? null : 10,
+          samplerStats: samplerStats ? samplerStats.buffer : null,
+          exactLp: M._stanli_exact_lp() !== 0,
+          columns: cols.buffer,
+          ms: {
+            stanc: tStanc - t0,
+            lower: tCompile - tStanc,
+            sample: tSample - tCompile,
+            total: performance.now() - t0,
+          },
         },
-      },
-    }, samplerStats ? [cols.buffer, samplerStats.buffer] : [cols.buffer]);
+      }, samplerStats ? [cols.buffer, samplerStats.buffer] : [cols.buffer]);
+    } finally {
+      if (optsPtr) M._free(optsPtr);
+      if (mirPtr) M._free(mirPtr);
+      if (dataPtr) M._free(dataPtr);
+      if (model) M._stanli_model_free(model);
+      if (errPtr) M._free(errPtr);
+    }
   } catch (err) {
     postMessage({ error: String(err && err.message || err) });
   }

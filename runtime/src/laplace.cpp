@@ -317,13 +317,13 @@ MarginalMode marginal_mode(Gradient& grad, const VectorXd& q_start,
     lp = r.ok ? -r.value : -std::numeric_limits<double>::infinity();
     return q;
   };
-  const auto neg_marginal =
-      [&](const VectorXd& theta) -> std::optional<double> {
+  const auto neg_marginal = [&](const VectorXd& theta,
+                                bool update_cache) -> std::optional<double> {
     ++out.evaluations;
     double lp;
     const VectorXd q = inner(theta, lp);
     if (!std::isfinite(lp)) return std::nullopt;
-    u_cache = restrict_to(q, iu);
+    if (update_cache) u_cache = restrict_to(q, iu);
     Sparse h;
     try {
       h = sparse_hessian(grad, q, plan, iu);
@@ -343,14 +343,14 @@ MarginalMode marginal_mode(Gradient& grad, const VectorXd& q_start,
   struct Outer {
     const decltype(neg_marginal)* nm;
     int operator()(const VectorXd& theta, double& f, VectorXd& g) {
-      const auto f0 = (*nm)(theta);
+      const auto f0 = (*nm)(theta, true);
       if (!f0) return 1;
       f = *f0;
       g.resize(theta.size());
       for (Eigen::Index i = 0; i < theta.size(); ++i) {
         VectorXd t = theta;
         t[i] += 1e-5;
-        const auto fi = (*nm)(t);
+        const auto fi = (*nm)(t, false);
         if (!fi) return 1;
         g[i] = (*fi - f) / 1e-5;
       }
@@ -723,6 +723,34 @@ bool probe_agrees(Gradient& grad, const VectorXd& q, const std::vector<int>& iu,
   return true;
 }
 
+bool probe_agrees_step(Gradient& grad, const VectorXd& q,
+                       const std::vector<int>& iu, const Sparse& h,
+                       const VectorXd& step, Rng& rng, double tol) {
+  const int m = (int)iu.size();
+  const VectorXd dh = h.diagonal().cwiseAbs();
+  std::uniform_int_distribution<int> bit(0, 1);
+  for (int round = 0; round < 3; ++round) {
+    VectorXd v(m);
+    for (int k = 0; k < m; ++k) v[k] = bit(rng) ? step[k] : -step[k];
+    VectorXd up = q, down = q;
+    for (int k = 0; k < m; ++k) {
+      up[iu[(size_t)k]] += v[k];
+      down[iu[(size_t)k]] -= v[k];
+    }
+    const VectorXd gp = restrict_to(grad.at(up), iu);
+    const VectorXd gm = restrict_to(grad.at(down), iu);
+    const VectorXd hv = h * v;
+    const double rms = std::sqrt(v.squaredNorm() / m);
+    for (int k = 0; k < m; ++k) {
+      const double miss = std::fabs((gp[k] - gm[k]) - 2.0 * hv[k]);
+      const double noise = probe_noise * (std::fabs(gp[k]) + std::fabs(gm[k]));
+      const double signal = 0.25 * tol * dh[k] * rms;
+      if (miss > std::max(noise, signal)) return false;
+    }
+  }
+  return true;
+}
+
 std::optional<Sparse> verified_pattern(Gradient& grad, const VectorXd& q,
                                        const std::vector<int>& iu,
                                        const VectorXd& step,
@@ -737,12 +765,16 @@ std::optional<Sparse> verified_pattern(Gradient& grad, const VectorXd& q,
 std::optional<Sparse> probe_pattern(Gradient& grad, const VectorXd& q,
                                     const std::vector<int>& iu, double tol,
                                     uint32_t seed) {
-  Rng rng = stan::services::util::create_rng(seed, 1);
-  const VectorXd g0 = restrict_to(grad.at(q), iu);
-  if (!g0.allFinite()) return std::nullopt;
-  const VectorXd step = difference_steps(q, iu);
-  const Sparse c = probe_candidates(grad, q, iu, g0, step, rng);
-  return verified_pattern(grad, q, iu, step, c, tol, rng);
+  try {
+    Rng rng = stan::services::util::create_rng(seed, 1);
+    const VectorXd g0 = restrict_to(grad.at(q), iu);
+    if (!g0.allFinite()) return std::nullopt;
+    const VectorXd step = difference_steps(q, iu);
+    const Sparse c = probe_candidates(grad, q, iu, g0, step, rng);
+    return verified_pattern(grad, q, iu, step, c, tol, rng);
+  } catch (const EvalError&) {
+    return std::nullopt;
+  }
 }
 
 Sparse dense_pattern(const MatrixXd& hessian, const std::vector<int>& iu,
@@ -795,7 +827,9 @@ Eigenpairs bad_eigenpairs(const Sparse& q, double floor, int64_t n_negative) {
       std::stable_sort(by_size.begin(), by_size.end(), [&](int a, int b) {
         return std::fabs(r.values[a]) > std::fabs(r.values[b]);
       });
-      const double biggest = std::fabs(r.values[by_size[0]]);
+      const double biggest =
+          by_size.empty() ? 0.0 : std::fabs(r.values[by_size[0]]);
+      if (!(biggest > 0.0) || !std::isfinite(biggest)) break;
       ready = 0;
       while (ready < (int)by_size.size() &&
              r.residual[by_size[(size_t)ready]] <= 1e-9 * biggest)
@@ -809,9 +843,12 @@ Eigenpairs bad_eigenpairs(const Sparse& q, double floor, int64_t n_negative) {
       double reach = 0;
       for (int a = 0; a < take; ++a) {
         const int i = by_size[(size_t)a];
+        if (!(std::fabs(r.values[i]) > 0.0) || !std::isfinite(r.values[i]))
+          continue;
         w.emplace_back(sigma + 1 / r.values[i], i);
         reach = std::max(reach, std::fabs(1 / r.values[i]));
       }
+      if (w.empty()) continue;
       std::sort(w.begin(), w.end());
       const double lo = floor * std::max(std::fabs(top), std::fabs(w[0].first));
       const int64_t found = std::count_if(
@@ -895,21 +932,52 @@ Result whiten(Gradient& grad, const HessianFn& hessian, const VectorXd& q_start,
     r.final_gradients = 1 + 2 * (int64_t)n;
     r.n_colours = n;
   } else {
-    // The latent pattern on its block and only the diagonal elsewhere.
-    Triplets t;
-    for (int j = 0; j < pattern_uu->outerSize(); ++j)
-      for (Sparse::InnerIterator x(*pattern_uu, j); x; ++x)
-        t.emplace_back(iu[(size_t)x.row()], iu[(size_t)j], 1.0);
-    for (int i : it) t.emplace_back(i, i, 1.0);
-    Sparse full(n, n);
-    full.setFromTriplets(t.begin(), t.end());
-    const HessianPlan plan = hessian_plan(full, it);
+    const auto coloured_hessian = [&](const Sparse& pat_uu) {
+      // The latent pattern on its block and only the diagonal elsewhere.
+      Triplets t;
+      for (int j = 0; j < pat_uu.outerSize(); ++j)
+        for (Sparse::InnerIterator x(pat_uu, j); x; ++x)
+          t.emplace_back(iu[(size_t)x.row()], iu[(size_t)j], 1.0);
+      for (int i : it) t.emplace_back(i, i, 1.0);
+      Sparse full(n, n);
+      full.setFromTriplets(t.begin(), t.end());
+      const HessianPlan plan = hessian_plan(full, it);
+      std::vector<int> all((size_t)n);
+      std::iota(all.begin(), all.end(), 0);
+      r.n_colours = plan.n_colours;
+      return sparse_hessian(grad, r.q_hat, plan, all);
+    };
     grad.count = 0;
-    std::vector<int> all((size_t)n);
-    std::iota(all.begin(), all.end(), 0);
-    h = sparse_hessian(grad, r.q_hat, plan, all);
+    h = coloured_hessian(*pattern_uu);
     r.final_gradients = grad.count;
-    r.n_colours = plan.n_colours;
+    if (!o.dense_pattern && !iu.empty() && r.q_hat != q_start &&
+        all_finite(h)) {
+      Rng verify_rng = stan::services::util::create_rng(o.seed, 2);
+      const VectorXd step = difference_steps(r.q_hat, iu);
+      bool agrees = false;
+      try {
+        agrees = probe_agrees_step(grad, r.q_hat, iu, submatrix(h, iu), step,
+                                   verify_rng, o.pattern_tolerance);
+      } catch (const EvalError&) {
+        agrees = false;
+      }
+      if (!agrees) {
+        auto re_pat =
+            probe_pattern(grad, r.q_hat, iu, o.pattern_tolerance, o.seed);
+        if (re_pat) {
+          Sparse merged = *pattern_uu + *re_pat;
+          merged.makeCompressed();
+          grad.count = 0;
+          h = coloured_hessian(merged);
+          r.final_gradients = grad.count;
+        } else {
+          r.pattern_fallback = true;
+          h = hessian(r.q_hat).sparseView();
+          r.n_colours = n;
+          r.final_gradients = 1 + 2 * (int64_t)n;
+        }
+      }
+    }
   }
   if (!all_finite(h))
     throw std::runtime_error("the Hessian at the marginal mode is not finite");

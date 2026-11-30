@@ -187,8 +187,9 @@ struct stanli_compilation {
 
 struct stanli_model {
   stanli::CompiledModel cm;  // graph moved out into ex
-  // Lent to a calling thread that has no autodiff stack; see HandleStack.
-  std::unique_ptr<stanli::LentStack> stack;
+  // Lent to calling threads that have no autodiff stack; see HandleStack.
+  std::mutex stack_mu;
+  std::vector<std::unique_ptr<stanli::LentStack>> free_stacks;
   // Declared before ex so the executor dies before its borrowed team.
   std::unique_ptr<stanli::ReduceExecutionContext> reduce_team;
   int threads_per_chain = 1;
@@ -236,19 +237,34 @@ class HandleStack {
     if (stan::math::ChainableStack::instance_ == nullptr) lend(m);
   }
   ~HandleStack() {
-    if (lent_ != nullptr) stan::math::ChainableStack::instance_ = nullptr;
+    if (lent_ != nullptr) {
+      if (std::uncaught_exceptions() > 0 &&
+          lent_->storage.nested_var_stack_sizes_.empty())
+        lent_->recover();
+      stan::math::ChainableStack::instance_ = nullptr;
+      std::lock_guard<std::mutex> lock(owner_->stack_mu);
+      owner_->free_stacks.push_back(std::move(lent_));
+    }
   }
   HandleStack(const HandleStack&) = delete;
   HandleStack& operator=(const HandleStack&) = delete;
 
  private:
   [[gnu::noinline]] void lend(stanli_model& m) {
-    if (!m.stack) m.stack = std::make_unique<stanli::LentStack>();
-    lent_ = m.stack.get();
+    owner_ = &m;
+    {
+      std::lock_guard<std::mutex> lock(m.stack_mu);
+      if (!m.free_stacks.empty()) {
+        lent_ = std::move(m.free_stacks.back());
+        m.free_stacks.pop_back();
+      }
+    }
+    if (!lent_) lent_ = std::make_unique<stanli::LentStack>();
     stan::math::ChainableStack::instance_ = &lent_->storage;
   }
 
-  stanli::LentStack* lent_ = nullptr;
+  stanli_model* owner_ = nullptr;
+  std::unique_ptr<stanli::LentStack> lent_;
 };
 
 void constrained_row(stanli::Executor& ex, const stanli::CompiledModel& cm,
@@ -1173,12 +1189,15 @@ int stanli_exact_lp(void) { return 1; }
 void stanli_model_free(stanli_model* m) { delete m; }
 
 int64_t stanli_n_unconstrained(const stanli_model* m) {
-  return m->ex->n_params();
+  return m == nullptr ? 0 : m->ex->n_params();
 }
 
 int stanli_unconstrain_inits(stanli_model* m, const char* inits_json, double* q,
                              char* err, size_t err_len) {
   try {
+    if (m == nullptr || inits_json == nullptr ||
+        (m->ex->n_params() > 0 && q == nullptr))
+      throw std::invalid_argument("null argument to stanli_unconstrain_inits");
     if (m->whiten) {
       std::vector<double> inner((size_t)m->whiten->n);
       stanli::unconstrain_inits_json(m->cm, inits_json, inner.data());
@@ -1285,29 +1304,38 @@ stanli_sparse_factor* stanli_sparse_factor_new(
 }
 
 int64_t stanli_sparse_factor_nnz(const stanli_sparse_factor* f) {
-  return (int64_t)f->f.row_idx.size();
+  return f == nullptr ? 0 : (int64_t)f->f.row_idx.size();
 }
 
 void stanli_sparse_factor_stats(const stanli_sparse_factor* f,
                                 int64_t* n_negative, double* log_abs_det) {
-  *n_negative = f->f.n_negative;
-  *log_abs_det = f->f.log_abs_det;
+  if (f == nullptr) return;
+  if (n_negative != nullptr) *n_negative = f->f.n_negative;
+  if (log_abs_det != nullptr) *log_abs_det = f->f.log_abs_det;
 }
 
 void stanli_sparse_factor_get(const stanli_sparse_factor* f, int64_t* perm,
                               int64_t* col_ptr, int64_t* row_idx,
                               double* values, double* d) {
+  if (f == nullptr) return;
   const auto& x = f->f;
-  std::copy(x.perm.begin(), x.perm.end(), perm);
-  std::copy(x.col_ptr.begin(), x.col_ptr.end(), col_ptr);
-  std::copy(x.row_idx.begin(), x.row_idx.end(), row_idx);
-  std::copy(x.values.begin(), x.values.end(), values);
-  std::copy(x.d.begin(), x.d.end(), d);
+  if (perm != nullptr) std::copy(x.perm.begin(), x.perm.end(), perm);
+  if (col_ptr != nullptr)
+    std::copy(x.col_ptr.begin(), x.col_ptr.end(), col_ptr);
+  if (row_idx != nullptr)
+    std::copy(x.row_idx.begin(), x.row_idx.end(), row_idx);
+  if (values != nullptr) std::copy(x.values.begin(), x.values.end(), values);
+  if (d != nullptr) std::copy(x.d.begin(), x.d.end(), d);
 }
 
 int stanli_sparse_factor_lowrank(const stanli_sparse_factor* f, int64_t k,
                                  const double* u, double* c, double* b,
                                  double* w, char* err, size_t err_len) {
+  if (f == nullptr || u == nullptr || c == nullptr || b == nullptr ||
+      w == nullptr) {
+    put_err(err, err_len, "null sparse factor or buffer");
+    return 1;
+  }
   try {
     const auto r = stanli::sparse_lowrank(f->f, k, u);
     std::copy(r.c.begin(), r.c.end(), c);
@@ -1435,8 +1463,10 @@ stanli_whitening* stanli_laplace_whiten(stanli_model* m, const double* q_start,
 
 void stanli_whitening_get_report(const stanli_whitening* r,
                                  stanli_whitening_report* out) {
-  const auto& x = r->r;
+  if (out == nullptr) return;
   *out = stanli_whitening_report{};
+  if (r == nullptr) return;
+  const auto& x = r->r;
   out->n = x.n;
   out->n_latent = r->n_latent;
   out->n_theta = x.n - r->n_latent;
@@ -1460,37 +1490,44 @@ void stanli_whitening_get_spec(const stanli_whitening* r, double* q_hat,
                                int64_t* perm, int64_t* col_ptr,
                                int64_t* row_idx, double* values, double* c,
                                double* b, double* w) {
+  if (r == nullptr) return;
   const auto& x = r->r;
-  std::copy(x.q_hat.data(), x.q_hat.data() + x.n, q_hat);
-  std::copy(x.perm.begin(), x.perm.end(), perm);
-  std::copy(x.col_ptr.begin(), x.col_ptr.end(), col_ptr);
-  std::copy(x.row_idx.begin(), x.row_idx.end(), row_idx);
-  std::copy(x.values.begin(), x.values.end(), values);
+  if (q_hat != nullptr) std::copy(x.q_hat.data(), x.q_hat.data() + x.n, q_hat);
+  if (perm != nullptr) std::copy(x.perm.begin(), x.perm.end(), perm);
+  if (col_ptr != nullptr)
+    std::copy(x.col_ptr.begin(), x.col_ptr.end(), col_ptr);
+  if (row_idx != nullptr)
+    std::copy(x.row_idx.begin(), x.row_idx.end(), row_idx);
+  if (values != nullptr) std::copy(x.values.begin(), x.values.end(), values);
   if (x.rank == 0) return;
-  std::copy(x.c.begin(), x.c.end(), c);
-  std::copy(x.b.begin(), x.b.end(), b);
-  std::copy(x.w.begin(), x.w.end(), w);
+  if (c != nullptr) std::copy(x.c.begin(), x.c.end(), c);
+  if (b != nullptr) std::copy(x.b.begin(), x.b.end(), b);
+  if (w != nullptr) std::copy(x.w.begin(), x.w.end(), w);
 }
 
 void stanli_whitening_get_theta(const stanli_whitening* r, double* theta_start,
                                 double* theta_hat) {
+  if (r == nullptr) return;
   const auto& x = r->r;
-  std::copy(x.theta_start.data(), x.theta_start.data() + x.theta_start.size(),
-            theta_start);
-  std::copy(x.theta_hat.data(), x.theta_hat.data() + x.theta_hat.size(),
-            theta_hat);
+  if (theta_start != nullptr)
+    std::copy(x.theta_start.data(), x.theta_start.data() + x.theta_start.size(),
+              theta_start);
+  if (theta_hat != nullptr)
+    std::copy(x.theta_hat.data(), x.theta_hat.data() + x.theta_hat.size(),
+              theta_hat);
 }
 
 const char* stanli_whitening_outer_message(const stanli_whitening* r) {
-  return r->r.outer_message.c_str();
+  return r == nullptr ? nullptr : r->r.outer_message.c_str();
 }
 
 int64_t stanli_whitening_n_warnings(const stanli_whitening* r) {
-  return (int64_t)r->r.warnings.size();
+  return r == nullptr ? 0 : (int64_t)r->r.warnings.size();
 }
 
 const char* stanli_whitening_warning(const stanli_whitening* r, int64_t i) {
-  if (i < 0 || i >= (int64_t)r->r.warnings.size()) return nullptr;
+  if (r == nullptr || i < 0 || i >= (int64_t)r->r.warnings.size())
+    return nullptr;
   return r->r.warnings[(size_t)i].c_str();
 }
 
@@ -1505,7 +1542,17 @@ void stanli_whitening_free(stanli_whitening* r) { delete r; }
 
 int stanli_grad_err(stanli_model* m, const double* q, double* lp, double* grad,
                     char* err, size_t err_len) {
+  if (m == nullptr || lp == nullptr) {
+    put_err(err, err_len, "null argument to stanli_grad");
+    if (lp != nullptr) *lp = -std::numeric_limits<double>::infinity();
+    return STANLI_EVAL_FAILED;
+  }
   const int64_t n = m->ex->n_params();
+  if (n > 0 && q == nullptr) {
+    put_err(err, err_len, "null parameter vector in stanli_grad");
+    *lp = -std::numeric_limits<double>::infinity();
+    return STANLI_EVAL_FAILED;
+  }
   copy_doubles(m->ex->params_data(), q, n);
   int status = STANLI_EVAL_OK;
   try {
@@ -1542,11 +1589,14 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
                              stanli_sample_poll_cb poll, void* poll_user,
                              int* interrupted, char* err, size_t err_len) {
   if (interrupted != nullptr) *interrupted = 0;
-  if (m == nullptr || q == nullptr || lp == nullptr || hessian == nullptr) {
+  if (m == nullptr || lp == nullptr ||
+      (m->ex->n_params() > 0 && (q == nullptr || hessian == nullptr))) {
     put_err(err, err_len,
             "stanli_hessian needs a model, a point, lp and a Hessian buffer");
     return 1;
   }
+  // Keep the lent autodiff stack alive past the catch block so interrupt
+  // recovery does not dereference a null ChainableStack::instance_.
   const HandleStack stack(*m);
   try {
     const int64_t n = m->ex->n_params();
@@ -1560,7 +1610,8 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
     // symmetrization without 2n+1 nested reverse-mode var tapes.
     Eigen::VectorXd g(n);
     const double value = model.value_and_gradient(q, g.data());
-    std::vector<double> x_temp(q, q + n);
+    std::vector<double> x_temp((size_t)n);
+    if (n > 0) std::copy_n(q, n, x_temp.data());
     std::vector<double> epsilons((size_t)n);
     std::vector<double> g_plus((size_t)n * (size_t)n);
     std::vector<double> g_minus((size_t)n * (size_t)n);
@@ -1611,6 +1662,7 @@ int stanli_sample_stream_stats_init(stanli_model* m, uint32_t seed, int warmup,
                                     double* stats, stanli_draw_cb cb,
                                     void* user, char* err, size_t err_len) {
   try {
+    if (m == nullptr) throw std::invalid_argument("null model");
     const HandleStack stack(*m);
     Rules rules;
     rules.at_least("warmup", warmup, 0);
@@ -1618,6 +1670,8 @@ int stanli_sample_stream_stats_init(stanli_model* m, uint32_t seed, int warmup,
     rules.require(delta >= 0.1 && delta < 1.0,
                   "delta must be a number >= 0.1 and < 1");
     if (!rules.ok()) throw std::invalid_argument(rules.problem());
+    if (samples > 0 && m->ex->n_params() > 0 && draws == nullptr)
+      throw std::invalid_argument("null draws buffer");
     stanli::NutsConfig cfg;
     cfg.seed = seed;
     cfg.warmup = warmup;
@@ -1658,6 +1712,7 @@ int stanli_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
                                      double* stats, stanli_draw_cb cb,
                                      void* user, char* err, size_t err_len) {
   try {
+    if (m == nullptr) throw std::invalid_argument("null model");
     const HandleStack stack(*m);
     Rules r;
     r.chain_ids(chain_id, 1);
@@ -1665,6 +1720,8 @@ int stanli_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
     r.at_least("samples", samples, 0);
     r.init_radius(init_radius);
     if (!r.ok()) throw std::invalid_argument(r.problem());
+    if (samples > 0 && m->ex->n_params() > 0 && draws == nullptr)
+      throw std::invalid_argument("null draws buffer");
     stanli::WalnutsConfig cfg;
     cfg.seed = seed;
     cfg.chain_id = chain_id;
@@ -1712,6 +1769,7 @@ int stanli_run_pathfinder(stanli_model* m, uint32_t seed, int chain_id,
                           double* lp_approx, double* summary, stanli_path_cb cb,
                           void* user, char* err, size_t err_len) {
   try {
+    if (m == nullptr) throw std::invalid_argument("null model");
     const HandleStack stack(*m);
     Rules rules;
     rules.chain_ids(chain_id, 1);
@@ -1772,6 +1830,7 @@ int stanli_pathfinder_inits_with_poll(stanli_model* m, uint32_t seed,
                                       char* err, size_t err_len) {
   if (interrupted != nullptr) *interrupted = 0;
   try {
+    if (m == nullptr) throw std::invalid_argument("null model");
     const HandleStack stack(*m);
     Rules rules;
     rules.at_least("chains", chains, 1);
@@ -1918,15 +1977,16 @@ int stanli_accelerated_kernels(void) {
 }
 
 int stanli_reduce_sum_count(const stanli_model* m) {
-  return m->reduce_sum_count;
+  return m == nullptr ? 0 : m->reduce_sum_count;
 }
 
 int64_t stanli_n_reduce_sum_fallbacks(const stanli_model* m) {
-  return (int64_t)m->reduce_sum_fallbacks.size();
+  return m == nullptr ? 0 : (int64_t)m->reduce_sum_fallbacks.size();
 }
 
 const char* stanli_reduce_sum_fallback(const stanli_model* m, int64_t i) {
-  if (i < 0 || i >= (int64_t)m->reduce_sum_fallbacks.size()) return nullptr;
+  if (m == nullptr || i < 0 || i >= (int64_t)m->reduce_sum_fallbacks.size())
+    return nullptr;
   return m->reduce_sum_fallbacks[(size_t)i].c_str();
 }
 
@@ -1968,8 +2028,12 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
                                stanli_sample_report* reports, char* err,
                                size_t err_len) {
   try {
-    const HandleStack stack(*m);
     if (interrupted != nullptr) *interrupted = 0;
+    if (m == nullptr) {
+      put_err(err, err_len, "null model");
+      return -1;
+    }
+    const HandleStack stack(*m);
     if (opts == nullptr) {
       put_err(err, err_len, "null options");
       return -1;
@@ -2458,6 +2522,9 @@ int stanli_optimize_with_poll(stanli_model* m, const stanli_optimize_opts* opts,
                               int* interrupted, char* err, size_t err_len) {
   if (interrupted != nullptr) *interrupted = 0;
   try {
+    if (m == nullptr) throw std::invalid_argument("null model");
+    if (m->ex->n_params() > 0 && unconstrained == nullptr)
+      throw std::invalid_argument("null unconstrained output buffer");
     const HandleStack stack(*m);
     if (stanli_optimize_opts_check(opts, err, err_len) != 0) return 1;
     stanli::OptimizeConfig cfg;
@@ -2524,8 +2591,9 @@ int stanli_fixed_param(stanli_model* m, const stanli_fixed_param_opts* opts,
                        void* poll_user, int* interrupted, char* err,
                        size_t err_len) {
   try {
-    const HandleStack stack(*m);
     if (interrupted != nullptr) *interrupted = 0;
+    if (m == nullptr) throw std::invalid_argument("null model");
+    const HandleStack stack(*m);
     if (stanli_fixed_param_opts_check(opts, err, err_len) != 0) return 1;
     const stanli::AlgorithmHost host =
         algorithm_host(m, log, log_user, poll, poll_user);
@@ -2589,8 +2657,11 @@ int stanli_laplace_sample(stanli_model* m, const stanli_laplace_opts* opts,
                           stanli_sample_poll_cb poll, void* poll_user,
                           int* interrupted, char* err, size_t err_len) {
   try {
-    const HandleStack stack(*m);
     if (interrupted != nullptr) *interrupted = 0;
+    if (m == nullptr) throw std::invalid_argument("null model");
+    if (m->ex->n_params() > 0 && mode == nullptr)
+      throw std::invalid_argument("null mode buffer");
+    const HandleStack stack(*m);
     if (stanli_laplace_opts_check(opts, err, err_len) != 0) return 1;
     const stanli::AlgorithmHost host =
         algorithm_host(m, log, log_user, poll, poll_user);
@@ -2654,9 +2725,10 @@ int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
                       void* poll_user, int* interrupted, char* err,
                       size_t err_len) {
   try {
-    const HandleStack stack(*m);
     if (interrupted != nullptr) *interrupted = 0;
     if (n_draws != nullptr) *n_draws = 0;
+    if (m == nullptr) throw std::invalid_argument("null model");
+    const HandleStack stack(*m);
     if (stanli_pathfinder_opts_check(opts, err, err_len) != 0) return 1;
     const stanli::AlgorithmHost host =
         algorithm_host(m, log, log_user, poll, poll_user);
@@ -2706,8 +2778,9 @@ int stanli_variational(stanli_model* m, const stanli_variational_opts* opts,
                        stanli_sample_poll_cb poll, void* poll_user,
                        int* interrupted, char* err, size_t err_len) {
   try {
-    const HandleStack stack(*m);
     if (interrupted != nullptr) *interrupted = 0;
+    if (m == nullptr) throw std::invalid_argument("null model");
+    const HandleStack stack(*m);
     if (stanli_variational_opts_check(opts, err, err_len) != 0) return 1;
     const stanli::AlgorithmHost host =
         algorithm_host(m, log, log_user, poll, poll_user);
@@ -2959,35 +3032,41 @@ int64_t stanli_n_field_layouts(void) {
 const stanli_field_layout* stanli_field_layouts(void) { return kFieldLayouts; }
 
 int stanli_transformed_data_rng(const stanli_model* m) {
-  return m->cm.transformed_data_draws ? 1 : 0;
+  return m != nullptr && m->cm.transformed_data_draws ? 1 : 0;
 }
 
 int64_t stanli_n_interpreter_fallbacks(const stanli_model* m) {
-  return (int64_t)m->cm.interpreter_fallbacks.size();
+  return m == nullptr ? 0 : (int64_t)m->cm.interpreter_fallbacks.size();
 }
 
 const char* stanli_interpreter_fallback(const stanli_model* m, int64_t i) {
-  if (i < 0 || i >= (int64_t)m->cm.interpreter_fallbacks.size()) return nullptr;
+  if (m == nullptr || i < 0 || i >= (int64_t)m->cm.interpreter_fallbacks.size())
+    return nullptr;
   return m->cm.interpreter_fallbacks[(size_t)i].c_str();
 }
 
 int64_t stanli_wa_n_generated_start(const stanli_model* m) {
-  return m->wa_n > 0 ? m->wa_gq_start : 0;
+  return m != nullptr && m->wa_n > 0 ? m->wa_gq_start : 0;
 }
 
 const char* stanli_wa_column_name(const stanli_model* m, int64_t i) {
-  if (i < 0 || i >= (int64_t)m->wa_names.size()) return nullptr;
+  if (m == nullptr || i < 0 || i >= (int64_t)m->wa_names.size()) return nullptr;
   return m->wa_names[(size_t)i].c_str();
 }
 
-void stanli_wa_seed(stanli_model* m, uint32_t seed) { m->wa_rng.seed(seed); }
+void stanli_wa_seed(stanli_model* m, uint32_t seed) {
+  if (m != nullptr) m->wa_rng.seed(seed);
+}
 
 void stanli_wa_seed_chain(stanli_model* m, uint32_t seed, uint32_t chain) {
-  m->wa_rng.seed(seed, chain);
+  if (m != nullptr) m->wa_rng.seed(seed, chain);
 }
 
 int stanli_wa_row(stanli_model* m, const double* q, double* out) {
-  if (!m->wa_interp && !m->wa_ex) return 1;
+  if (m == nullptr || (!m->wa_interp && !m->wa_ex)) return 1;
+  if ((m->ex->n_params() > 0 && q == nullptr) ||
+      (m->wa_n > 0 && out == nullptr))
+    return 1;
   try {
     const HandleStack stack(*m);
     write_row(*m, *m->ex, m->wa_ex.get(), q, out, m->wa_rng);
@@ -2998,6 +3077,10 @@ int stanli_wa_row(stanli_model* m, const double* q, double* out) {
 }
 
 int stanli_constrain(stanli_model* m, const double* q, double* out) {
+  if (m == nullptr) return 1;
+  if ((m->ex->n_params() > 0 && q == nullptr) ||
+      (m->n_con > 0 && out == nullptr))
+    return 1;
   try {
     const HandleStack stack(*m);
     constrained_row(*m->ex, m->cm, q, out);

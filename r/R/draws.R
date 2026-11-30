@@ -22,7 +22,9 @@ as_draws_array <- function(x, include_sampler = FALSE, inc_warmup = FALSE) {
     dimnames(arr) <- list(NULL, NULL,
                           c(dimnames(x$sampler)[[3]], x$columns))
   }
-  arr <- arr[post_warmup_rows(x, inc_warmup), , , drop = FALSE]
+  rows <- post_warmup_rows(x, inc_warmup)
+  if (length(rows) != dim(arr)[1L])
+    arr <- arr[rows, , , drop = FALSE]
   # Naming the dim attribute DROPS dimnames, so the variable names have
   # to be put back afterwards -- otherwise every consumer sees an
   # unlabelled array and the columns become positional.

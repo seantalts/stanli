@@ -47,6 +47,7 @@ extern SEXP stanli_r_walnuts(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_laplace(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_pathfinder(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_variational(SEXP, SEXP, SEXP);
+extern SEXP stanli_r_to_json(SEXP);
 
 static const R_CallMethodDef CallEntries[] = {
     {"stanli_bridge_load", (DL_FUNC)&stanli_bridge_load, 1},
@@ -95,6 +96,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_r_laplace", (DL_FUNC)&stanli_r_laplace, 3},
     {"stanli_r_pathfinder", (DL_FUNC)&stanli_r_pathfinder, 3},
     {"stanli_r_variational", (DL_FUNC)&stanli_r_variational, 3},
+    {"stanli_r_to_json", (DL_FUNC)&stanli_r_to_json, 1},
     {NULL, NULL, 0}};
 
 void R_init_stanli(DllInfo* dll) {

@@ -558,7 +558,14 @@ class Interp:
         if name == "Pow__" or name == "EltPow__":
             return lambda env: map2(lambda p, q: mp.power(p, q), a(env), b(env))
         if name == "Modulo__":
-            return lambda env: a(env) - b(env) * int(a(env) / b(env)) if False else int(math.fmod(a(env), b(env)))
+            def _mod(env):
+                x, y = a(env), b(env)
+                if isinstance(x, int) and isinstance(y, int):
+                    r = abs(x) % abs(y)
+                    return -r if x < 0 else r
+                q = mp.floor(x / y) if (x >= 0) == (y >= 0) else mp.ceil(x / y)
+                return int(x - y * q)
+            return _mod
         cmpops = {"Less__": lambda x, y: x < y, "Leq__": lambda x, y: x <= y,
                   "Greater__": lambda x, y: x > y, "Geq__": lambda x, y: x >= y,
                   "Equals__": lambda x, y: x == y, "NEquals__": lambda x, y: x != y}

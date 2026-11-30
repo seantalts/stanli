@@ -1686,6 +1686,8 @@ class Model:
         self._source = (mir, stan_code, _data_to_json(data))
         self._whitening = None
         self._m = None
+        self._err_buf = ctypes.create_string_buffer(4096)
+        self._lp_buf = ctypes.c_double()
         self._adopt(self._construct(seed, threads_per_chain), seed, threads_per_chain)
         _warn_compiler_messages(
             (_lib.stanli_model_compiler_message_kind(self._m, i),
@@ -1859,12 +1861,16 @@ class Model:
         out = Model.__new__(Model)
         out._lock = threading.RLock()
         out._fast_math = self._fast_math
+        out._allow_interpreter = self._allow_interpreter
+        out._parallel_write_array = self._parallel_write_array
         out._parallel_blas = self._parallel_blas
         out._label = self._label
         out._source = self._source
         out._whitening = (q_hat.copy(), perm.copy(), col_ptr.copy(),
                           row_idx.copy(), values.copy(), lowrank)
         out._m = None
+        out._err_buf = ctypes.create_string_buffer(4096)
+        out._lp_buf = ctypes.c_double()
         out._adopt(out._apply_whitening(self._handle), self._seed,
                    self._threads_per_chain)
         return out
@@ -1931,13 +1937,15 @@ class Model:
     @_one_call_at_a_time
     def log_prob_grad(self, q):
         """log density (jacobian included) and gradient at unconstrained q."""
-        q = np.ascontiguousarray(q, dtype=np.float64)
+        if not (isinstance(q, np.ndarray) and q.dtype == np.float64
+                and q.flags.c_contiguous):
+            q = np.ascontiguousarray(q, dtype=np.float64)
         if q.size != self.n_unconstrained:
             raise ValueError(f"q has {q.size} elements, model has "
                              f"{self.n_unconstrained} unconstrained parameters")
-        lp = ctypes.c_double()
+        lp = self._lp_buf
         grad = np.empty(self.n_unconstrained)
-        err = ctypes.create_string_buffer(4096)
+        err = self._err_buf
         with _native_output():
             status = _lib.stanli_grad_err(self._handle, _dptr(q),
                                           ctypes.byref(lp), _dptr(grad), err,

@@ -170,10 +170,14 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
     };
     const double thresh = std::log(2.0);
     const bool shrink = !(std::fabs(h_err(step0)) < thresh);
+    constexpr double kMaxStep = 1e7;
+    constexpr double kMinStep = 1e-16;
     for (int it = 0; it < 60; ++it) {
       const double err = std::fabs(h_err(step0));
-      if (shrink ? (err < thresh) : (err > thresh)) break;
-      step0 *= shrink ? 0.5 : 2.0;
+      if (shrink ? (err < thresh) : (!(err <= thresh))) break;
+      const double next = step0 * (shrink ? 0.5 : 2.0);
+      if (shrink ? (next < kMinStep) : (next > kMaxStep)) break;
+      step0 = next;
     }
     // Growing overshoots by construction: the loop stops at the first
     // step past the threshold, so hand back the last one under it.

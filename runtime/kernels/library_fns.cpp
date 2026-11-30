@@ -286,10 +286,15 @@ struct GaussianDlmObsOp {
     packed += n;
     const Mat<S> C0 = Eigen::Map<const Mat<S>>(packed, n, n);
     const auto density = [&](const auto& V) {
-      return (ctx.variant & 1u) ? stan::math::gaussian_dlm_obs_lpdf<true>(
-                                      y, F, G, V, W, m0, C0)
-                                : stan::math::gaussian_dlm_obs_lpdf<false>(
-                                      y, F, G, V, W, m0, C0);
+      // In values_only(ctx) on double with an active parameter, <true> would
+      // see all-double types and drop the entire density to 0.0.
+      const bool drop = (ctx.variant & 1u) != 0 &&
+                        !(std::is_same_v<S, double> &&
+                          (ctx.variant & kMatrixActiveForward) != 0);
+      return drop ? stan::math::gaussian_dlm_obs_lpdf<true>(y, F, G, V, W, m0,
+                                                            C0)
+                  : stan::math::gaussian_dlm_obs_lpdf<false>(y, F, G, V, W, m0,
+                                                             C0);
     };
     return v_matrix ? density(Mat<S>(Eigen::Map<const Mat<S>>(v, r, r)))
                     : density(Vec<S>(Eigen::Map<const Vec<S>>(v, r)));

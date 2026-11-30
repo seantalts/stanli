@@ -79,8 +79,8 @@ within the entry's own bound if that is larger.**
   entry also needs a full finite-difference gradient from the 80-digit
   evaluation at every point that CmdStan accepts. The distances that the
   entry's reason gives must agree with those that the tool measures again.
-- <!--gen:testing_truth_entries-->456<!--/gen--> entries of <!--gen:testing_truth_models-->89<!--/gen--> models store true
-  values. The bounds of <!--gen:testing_truth_over-->16<!--/gen--> of them are over 10.
+- <!--gen:testing_truth_entries-->455<!--/gen--> entries of <!--gen:testing_truth_models-->89<!--/gen--> models store true
+  values. The bounds of <!--gen:testing_truth_over-->15<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` writes them
   ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)).
 
@@ -190,10 +190,10 @@ of the points.
 
 In <!--gen:testing_models_within-->302<!--/gen--> models, every value is within 10 ULP of
 CmdStan. The other <!--gen:testing_models_over-->114<!--/gen--> models have <!--gen:testing_entries-->595<!--/gen-->
-ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->513<!--/gen-->
-of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->29<!--/gen-->. We
+ledger entries. stanli is at least as close to the true value as CmdStan in <!--gen:testing_entries_stanli-->512<!--/gen-->
+of those entries. CmdStan is closer in <!--gen:testing_entries_cmdstan-->30<!--/gen-->. We
 cannot tell for the other <!--gen:testing_entries_unknown-->53<!--/gen-->. Of the entries where
-stanli is closer, <!--gen:testing_truth_entries-->456<!--/gen--> store true values, and the run
+stanli is closer, <!--gen:testing_truth_entries-->455<!--/gen--> store true values, and the run
 checks those values against the [true values](#true-values).
 
 <!--gen:testing_collections-->
@@ -644,7 +644,7 @@ table and those files disagree.
 | `examplemodels_irt_multilevel` | examplemodels | 55 | 55 | 6.15 | 0.82 | 0.09 | 0.07 | 0.04 | 0.03 | 10 |  |
 | `examplemodels_kidney` | examplemodels | 46 | 51 | 1.07 | 1.07 | 0.08 | 0.08 | <0.01 | <0.01 | 10 |  |
 | `examplemodels_mr_ss` | examplemodels | 2 | 19602 | 14.7 | 14.4 | 277 | 110 | 0.14 | 0.14 | gradient 233 from the true value |  |
-| `examplemodels_ms` | examplemodels | 6 | 72036 | 7.19 | 1.01 | 36.4 | 13.2 | 0.18 | 0.19 | gradient 53 from the true value |  |
+| `examplemodels_ms` | examplemodels | 6 | 72036 | 7.19 | 1.01 | 36.4 | 13.2 | 0.18 | 0.19 | gradient 94, gradient 37 from the true value |  |
 | `examplemodels_ode_one_comp_mm` | examplemodels | 4 | 44 |  |  |  |  |  |  | gradient 30, outputs 19 |  |
 | `examplemodels_probit_multi_good` | examplemodels | 2038 | 2064 | 87.8 | 0.57 |  |  | 0.23 | 0.22 | lp 10 from the true value |  |
 | `examplemodels_radon_group` | examplemodels | 92 | 92 | 4.99 | 4.33 | 0.09 | 0.07 | 0.92 | 0.97 | 10 |  |
@@ -1123,7 +1123,7 @@ In <!--gen:testing_worse_models-->34<!--/gen--> models, <!--gen:testing_worse_va
 more than 10 ULP from the true value in stanli and farther from it than in
 CmdStan.
 
-In nine of those models, stanli is more than 5 ULP farther than CmdStan. These
+In <!--gen:testing_worse_gt5_models-->14<!--/gen--> of those models, stanli is more than 5 ULP farther than CmdStan. These
 issues track them:
 [#643](https://github.com/seantalts/stanli/issues/643),
 [#644](https://github.com/seantalts/stanli/issues/644),

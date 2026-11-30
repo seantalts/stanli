@@ -1,3 +1,4 @@
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/threading.hpp>
@@ -280,9 +281,9 @@ void forward(KernelCtx& c) {
   state.context = &c;
   state.values_only = values_only(c);
   state.run(ReductionState::forward_job);
-  double sum = 0;
-  for (const auto& child : state.children) sum += child.value;
-  c.out.data[0] = sum;
+  c.out.data[0] =
+      pairwise_sum(0, (int64_t)state.children.size(),
+                   [&](int64_t i) { return state.children[(size_t)i].value; });
   state.ready = !state.values_only;
 }
 void backward(KernelCtx& c) {

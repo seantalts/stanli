@@ -177,6 +177,18 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
       if (!in_range(call.out, call.out_len)) return false;
       if (call.scratch_len && !in_range(call.scratch, call.scratch_len))
         return false;
+      // CALL backward reads inputs/scratch while clearing output adjoints;
+      // refuse overlapping output or scratch ranges.
+      for (int j = 0; j < call.n_in; ++j) {
+        if (overlaps(call.out, call.out_len, call.in[j], call.in_len[j]))
+          return false;
+        if (call.scratch_len && overlaps(call.scratch, call.scratch_len,
+                                         call.in[j], call.in_len[j]))
+          return false;
+      }
+      if (call.scratch_len &&
+          overlaps(call.scratch, call.scratch_len, call.out, call.out_len))
+        return false;
       continue;
     }
     const bool ranged_density =
@@ -927,6 +939,7 @@ __attribute__((aligned(64))) void run_adjoint(const Program& fwd,
         // consume-and-clear every other rule performs.
         const Program::Call& call = fwd.calls[(size_t)I.a];
         KernelCtx& ctx = *call_ctx;
+        ctx = KernelCtx{};
         ctx.n_in = call.n_in;
         for (int k = 0; k < call.n_in; ++k) {
           ctx.in[k] = Desc{const_cast<double*>(val) + call.bwd_value_in[k],

@@ -1798,7 +1798,143 @@ static void test_data_only_density_is_not_a_term() {
   expect_true("data-only density: no terms", analyze(m).terms.empty());
 }
 
+static void test_audit_regressions() {
+  // 1. Nearly-collinear design must refuse linear_gaussian collapse rather than
+  //    losing gradient precision to cancellation.
+  {
+    const int n = 60;
+    Model m;
+    const int y = data_slot(m, std::vector<double>(n));
+    const int x = data_slot(m, std::vector<double>(n * 2));
+    for (int i = 0; i < n; ++i) {
+      const double x0 = std::sin(0.3 * (i + 1));
+      const double x1 = x0 + 1e-8 * std::cos(0.7 * (i + 1));
+      m.fills[1].second[(size_t)i] = x0;
+      m.fills[1].second[(size_t)(n + i)] = x1;
+      m.fills[0].second[(size_t)i] = 1.0 + 2.0 * x0 - 0.5 * x1 + 0.01 * (i % 5);
+    }
+    const int alpha = m.g.add_slot(1, true);
+    const int beta = m.g.add_slot(2, true);
+    const int sigma = m.g.add_slot(1, true);
+    const int lp = m.g.add_slot(1, false);
+    m.g.add_op(OP_NORMAL_ID_GLM_LPDF, {y, x, alpha, beta, sigma}, lp,
+               {n, 2, 0});
+    m.g.ops.back().variant = 0x1c;
+    m.terms = {lp};
+    const Collapsed r = collapse(m);
+    expect_true("nearly collinear design refuses linear collapse",
+                r.stats.linear_terms == 0);
+    expect_true("nearly collinear design preserves values", r.same_values);
+  }
+  // 2. Extreme data (+/-1e160) whose squared deviations overflow must refuse
+  //    collapse cleanly instead of emitting NaN sufficient statistics.
+  {
+    NormalByGroup c;
+    Model m = normal_by_group(c);
+    for (size_t i = 0; i < m.fills[0].second.size(); ++i)
+      m.fills[0].second[i] = (i % 2 == 0) ? 1e160 : -1e160;
+    const Collapsed r = collapse(m);
+    expect_true("1e160 data refuses statistic collapse",
+                r.stats.statistic_terms == 0 && r.stats.linear_terms == 0);
+  }
+  // 3. kFamilyBinomial at x = 1.0 with s2 != 0 must produce -inf gradient.
+  {
+    const double stats[3] = {1.0, 0.0, 2.0};
+    const double constant = 0.0;
+    const double x = 1.0;
+    double out = 0.0, dx = 0.0, scratch[1] = {};
+    int idata[1] = {kFamilyBinomial};
+    KernelCtx ctx{};
+    ctx.n_in = 3;
+    ctx.in[0] = {const_cast<double*>(stats), 3};
+    ctx.in[1] = {const_cast<double*>(&constant), 1};
+    ctx.in[2] = {const_cast<double*>(&x), 1};
+    ctx.out = {&out, 1};
+    ctx.out_adj = 1.0;
+    ctx.in_adj[2] = {&dx, 1};
+    ctx.scratch = scratch;
+    ctx.idata = idata;
+    ctx.n_idata = 1;
+    ctx.variant = kFamilyFirstActive;
+    const Kernel* k = find_kernel(OP_FAMILY_GROUPED_LPDF);
+    expect_true("family grouped kernel exists", k != nullptr);
+    if (k) {
+      k->forward(ctx);
+      k->backward(ctx);
+      expect_true("binomial x=1 s2!=0 gives -inf grad",
+                  std::isinf(dx) && dx < 0.0);
+    }
+  }
+  // 4. OP_NEG_BINOMIAL_2_LOG_GLM_LPMF under propto with inactive phi must match
+  //    uncollapsed log probability (not add spurious lgamma(y+1)).
+  {
+    const int n = 60, cols = 2, distinct = 3;
+    Model m;
+    std::vector<double> x_data((size_t)(n * cols));
+    std::vector<int> y_data((size_t)n);
+    for (int i = 0; i < n; ++i) {
+      const int g = i % distinct;
+      x_data[(size_t)i] = 0.5 * g - 0.5;
+      x_data[(size_t)(n + i)] = (g == 1) ? 1.0 : -0.25;
+      y_data[(size_t)i] = 2 + g;
+    }
+    const int x = data_slot(m, x_data);
+    const int alpha = m.g.add_slot(1, true);
+    const int beta = m.g.add_slot(cols, true);
+    const int phi = data_slot(m, {2.5});
+    const int lp = m.g.add_slot(1, false);
+    std::vector<int> idata = y_data;
+    idata.push_back(n);
+    idata.push_back(cols);
+    idata.push_back(0);
+    m.g.add_op(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, {x, alpha, beta, phi}, lp,
+               idata);
+    // Active alpha+beta (0x6), data phi (bit 3 clear), propto=true.
+    m.g.ops.back().variant = DensityMode{0x6u, false, true}.byte();
+    m.terms = {lp};
+    const Collapsed r = collapse(m);
+    expect_true("nb2_log_glm propto inactive phi collapses",
+                r.stats.vector_terms == 1);
+    expect_true("nb2_log_glm propto inactive phi matches values",
+                r.same_values);
+  }
+  // 5. OP_NEG_BINOMIAL_2_LOG_GLM_LPMF under propto with inactive alpha/beta
+  //    and active phi must also match uncollapsed log probability.
+  {
+    const int n = 60, cols = 2, distinct = 3;
+    Model m;
+    std::vector<double> x_data((size_t)(n * cols));
+    std::vector<int> y_data((size_t)n);
+    for (int i = 0; i < n; ++i) {
+      const int g = i % distinct;
+      x_data[(size_t)i] = 0.5 * g - 0.5;
+      x_data[(size_t)(n + i)] = (g == 1) ? 1.0 : -0.25;
+      y_data[(size_t)i] = 2 + g;
+    }
+    const int x = data_slot(m, x_data);
+    const int alpha = data_slot(m, {0.2});
+    const int beta = data_slot(m, {0.4, -0.3});
+    const int phi = m.g.add_slot(1, true);
+    const int lp = m.g.add_slot(1, false);
+    std::vector<int> idata = y_data;
+    idata.push_back(n);
+    idata.push_back(cols);
+    idata.push_back(0);
+    m.g.add_op(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, {x, alpha, beta, phi}, lp,
+               idata);
+    // Data x/alpha/beta, active phi (bit 3 set), propto=true.
+    m.g.ops.back().variant = DensityMode{0x8u, false, true}.byte();
+    m.terms = {lp};
+    const Collapsed r = collapse(m);
+    expect_true("nb2_log_glm propto inactive eta collapses",
+                r.stats.vector_terms == 1);
+    expect_true("nb2_log_glm propto inactive eta matches values",
+                r.same_values);
+  }
+}
+
 int main() {
+  test_audit_regressions();
   test_gathered_predictor();
   test_roots_stay();
   test_shared_predictor();

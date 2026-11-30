@@ -71,7 +71,8 @@ void normal_grouped_fwd(KernelCtx& ctx) {
     d_mu[mu.len == 1 ? 0 : g] += (count[g] * r + offset[g]) * inv2;
     d_sigma[sigma.len == 1 ? 0 : g] += q * inv2 * inv - count[g] * inv;
   }
-  if (sigma.len == 1) log_scale = total * std::log(sigma.data[0]);
+  if (sigma.len == 1 && total > 0.0)
+    log_scale = total * std::log(sigma.data[0]);
 
   double lp = -0.5 * quadratic;
   if (!propto || scale_active) lp -= log_scale;
@@ -309,7 +310,7 @@ void family_grouped_fwd(KernelCtx& ctx) {
     double da = 0, db = 0;
     switch (family) {
       case kFamilyExponential:
-        lp += n * std::log(x) - x * s1;
+        if (keep_a) lp += n * std::log(x) - x * s1;
         da = n / x - s1;
         break;
       case kFamilyGamma: {
@@ -333,7 +334,7 @@ void family_grouped_fwd(KernelCtx& ctx) {
       case kFamilyBeta: {
         if (keep_a) lp += -n * lgamma(x) + (x - 1.0) * s1;
         if (keep_b) lp += -n * lgamma(y) + (y - 1.0) * s2;
-        lp += n * lgamma(x + y);
+        if (keep_a || keep_b) lp += n * lgamma(x + y);
         const double both = n * digamma(x + y);
         da = s1 + both - n * digamma(x);
         db = s2 + both - n * digamma(y);
@@ -344,8 +345,10 @@ void family_grouped_fwd(KernelCtx& ctx) {
           impossible = true;
           break;
         }
-        if (s1 != 0) lp += s1 * std::log(x);
-        lp -= n * x;
+        if (keep_a) {
+          if (s1 != 0) lp += s1 * std::log(x);
+          lp -= n * x;
+        }
         da = (s1 != 0 ? s1 / x : 0.0) - n;
         break;
       case kFamilyPoissonLog: {
@@ -355,8 +358,10 @@ void family_grouped_fwd(KernelCtx& ctx) {
           break;
         }
         const double rate = std::exp(x);
-        if (s1 != 0) lp += s1 * x;
-        lp -= n * rate;
+        if (keep_a) {
+          if (s1 != 0) lp += s1 * x;
+          lp -= n * rate;
+        }
         da = s1 - n * rate;
         break;
       }
@@ -365,12 +370,12 @@ void family_grouped_fwd(KernelCtx& ctx) {
         // s1 successes, s2 failures; a count of zero contributes nothing,
         // also when its log is infinite.
         if (s1 != 0) {
-          lp += s1 * std::log(x);
+          if (keep_a) lp += s1 * std::log(x);
           da += s1 / x;
         }
         if (s2 != 0) {
-          lp += s2 * stan::math::log1m(x);
-          da += s2 / (x - 1.0);
+          if (keep_a) lp += s2 * stan::math::log1m(x);
+          da -= s2 / (1.0 - x);
         }
         break;
       case kFamilyBernoulliLogit:
