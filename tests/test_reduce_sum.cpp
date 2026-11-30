@@ -988,8 +988,85 @@ void accumulated_terms() {
   }
 }
 
+// Exercises both Executor::rebind_read_only_slot (len >= 64) and parallel
+// shared-gradient tile reduction (len >= 1024, threads > 1) across repeated
+// calls with changing parameter values.
+void native_large_borrow_and_parallel_grad() {
+  using namespace stanli;
+  if (!thread_safe_build()) return;
+  constexpr int64_t kLen = 1280;
+  constexpr size_t kChildren = 4;
+
+  auto spec = std::make_shared<ReduceSumSpec>();
+  for (size_t c = 0; c < kChildren; ++c) {
+    ReduceSumSpec::Child ch;
+    const int s_x = ch.graph.add_slot(kLen, true);
+    const int s_scale = ch.graph.add_slot(1, false);
+    const int s_mul = ch.graph.add_slot(kLen, false);
+    const int s_sum = ch.graph.add_slot(1, false);
+    Op op_mul;
+    op_mul.opcode = OP_MUL;
+    op_mul.n_in = 2;
+    op_mul.in[0] = s_x;
+    op_mul.in[1] = s_scale;
+    op_mul.out = s_mul;
+    ch.graph.ops.push_back(op_mul);
+    Op op_sum;
+    op_sum.opcode = OP_SUM_VEC;
+    op_sum.n_in = 1;
+    op_sum.in[0] = s_mul;
+    op_sum.out = s_sum;
+    ch.graph.ops.push_back(op_sum);
+    ch.graph.result_slot = s_sum;
+    ch.fills.push_back({s_scale, {static_cast<double>(c + 1)}});
+    ch.imports.push_back(ReduceSumSpec::Import{s_x, 0, 0});
+    spec->children.push_back(std::move(ch));
+  }
+
+  Graph g;
+  const int s_param = g.add_slot(kLen, true);
+  const int s_out = g.add_slot(1, false);
+  Op op;
+  op.opcode = OP_REDUCE_SUM;
+  op.n_in = 1;
+  op.in[0] = s_param;
+  op.out = s_out;
+  op.udata = spec.get();
+  g.ops.push_back(op);
+  g.result_slot = s_out;
+
+  Executor ex1(g), ex4(g);
+  ReduceExecutionContext team1(1), team4(4);
+  ex1.set_reduce_context(&team1);
+  ex4.set_reduce_context(&team4);
+
+  std::vector<double> g1(kLen), g4(kLen);
+  for (int trial = 0; trial < 2; ++trial) {
+    double expected_lp = 0.0;
+    for (int64_t j = 0; j < kLen; ++j) {
+      const double v = (trial + 1) * 0.01 * static_cast<double>(j - 500);
+      ex1.params_data()[j] = v;
+      ex4.params_data()[j] = v;
+      expected_lp += 10.0 * v;
+    }
+    const double lp1 = ex1.gradient(g1.data());
+    const double lp4 = ex4.gradient(g4.data());
+    expect_true("large borrow/tile lp matches analytic",
+                std::abs(lp4 - expected_lp) < 1e-9);
+    expect_true("large borrow/tile lp threads=4 bitwise == threads=1",
+                lp4 == lp1);
+    bool exact = true;
+    for (int64_t j = 0; j < kLen; ++j)
+      exact = exact && (g4[(size_t)j] == g1[(size_t)j]) &&
+              (std::abs(g4[(size_t)j] - 10.0) < 1e-12);
+    expect_true("large borrow/tile grad threads=4 bitwise == threads=1", exact);
+  }
+}
+
 int main() {
   using namespace stanli;
+
+  native_large_borrow_and_parallel_grad();
 
   accumulated_terms();
   native_review_regressions();

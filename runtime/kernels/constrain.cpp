@@ -418,13 +418,17 @@ bool cholesky_cov_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
   if (!std::isfinite(ctx.out2_adj)) return false;
   const double* out = ctx.out.data + b * inner_con;
   const double* G = ctx.out_adj_vec.data + b * inner_con;
+  // Validate all diagonals before mutating y_adj so a fallback to replay on
+  // this batch never double-accumulates earlier rows.
+  for (int64_t m = 0; m < N; ++m)
+    if (!std::isfinite(out[m * M + m]) || !std::isfinite(G[m * M + m]))
+      return false;
   double* y_adj = ctx.in_adj[0].data + b * inner_raw;
   int64_t idx = 0;
   for (int64_t m = 0; m < N; ++m) {
     for (int64_t j = 0; j < m; ++j) y_adj[idx++] += G[j * M + m];
     const double lmm = out[m * M + m];
     const double gmm = G[m * M + m];
-    if (!std::isfinite(lmm) || !std::isfinite(gmm)) return false;
     y_adj[idx++] += gmm * lmm + ctx.out2_adj;
   }
   for (int64_t m = N; m < M; ++m)

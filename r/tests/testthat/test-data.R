@@ -359,6 +359,15 @@ test_that("to_json and json_scalar preserve double precision, reject NA_characte
   mat <- matrix(seq_len(2000L * 5L) * 0.25, nrow = 2000L, ncol = 5L)
   mj <- stanli:::to_json(list(M = mat))
   expect_true(startsWith(mj, "{\"M\": [[0.25, 500.25, 1000.25, 1500.25, 2000.25],"))
+  # Zero-extent matrices/arrays, non-ASCII UTF-8 strings, and high-rank arrays.
+  expect_equal(stanli:::to_json(list(m = matrix(numeric(0), 2L, 0L))),
+               "{\"m\": [[], []]}")
+  expect_equal(stanli:::to_json(list(a = array(numeric(0), c(2L, 0L, 3L)))),
+               "{\"a\": [[], []]}")
+  expect_equal(stanli:::to_json(list(s = "caf\u00e9")), "{\"s\": \"caf\u00e9\"}")
+  hi <- array(1.5, dim = rep(1L, 17L))
+  expect_equal(stanli:::to_json(list(h = hi)),
+               paste0("{\"h\": ", strrep("[", 17L), "1.5", strrep("]", 17L), "}"))
   skip_without_runtime()
   m <- stanli_model(code = "
     data { vector[4] x; }

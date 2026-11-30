@@ -1558,7 +1558,60 @@ static void check_bernoulli_logit_tails() {
     }
 }
 
+static void check_fused_cdf_edge_cases() {
+  using namespace stanli;
+  const double inf = std::numeric_limits<double>::infinity();
+
+  // COR-02: logistic_lccdf with y = {-Inf, 1.0} must treat -Inf as log(1) = 0
+  // and still evaluate the remaining elements, and y = {-Inf, +Inf} must be
+  // -Inf.
+  {
+    const auto r_mix =
+        testutil::run_one_op(OP_LOGISTIC_LCCDF, {{-inf, 1.0}, {0.2}, {1.5}},
+                             {true, true, true}, {}, 0x7u);
+    const auto r_one = testutil::run_one_op(
+        OP_LOGISTIC_LCCDF, {{1.0}, {0.2}, {1.5}}, {true, true, true}, {}, 0x7u);
+    expect_eq("logistic_lccdf {-Inf, 1.0} value", r_mix.value, r_one.value);
+    expect_eq("logistic_lccdf {-Inf, 1.0} dy[0]", r_mix.grad[0], 0.0);
+    expect_eq("logistic_lccdf {-Inf, 1.0} dy[1]", r_mix.grad[1], r_one.grad[0]);
+    expect_eq("logistic_lccdf {-Inf, 1.0} dmu", r_mix.grad[2], r_one.grad[1]);
+    expect_eq("logistic_lccdf {-Inf, 1.0} dsig", r_mix.grad[3], r_one.grad[2]);
+
+    const auto r_both =
+        testutil::run_one_op(OP_LOGISTIC_LCCDF, {{-inf, inf}, {0.0}, {1.0}},
+                             {true, true, true}, {}, 0x7u);
+    expect_eq("logistic_lccdf {-Inf, +Inf} value", r_both.value, -inf);
+    for (double g : r_both.grad)
+      expect_eq("logistic_lccdf {-Inf, +Inf} zero grad", g, 0.0);
+
+    // Mismatched vector lengths must throw invalid_argument, not read OOB.
+    bool threw = false;
+    try {
+      (void)testutil::run_one_op(OP_LOGISTIC_LCDF,
+                                 {{0.1, 0.2}, {0.0, 0.1, 0.2}, {1.0}},
+                                 {true, true, true}, {}, 0x7u);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    expect_true("logistic_lcdf mismatched lengths throw", threw);
+  }
+
+  // COR-03: poisson_lcdf mismatched lengths must throw invalid_argument, not
+  // read OOB.
+  {
+    bool threw = false;
+    try {
+      (void)testutil::run_one_op(OP_POISSON_LCDF, {{1.0, 2.0, 3.0}}, {true},
+                                 {1, 2}, 0x1u);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    expect_true("poisson_lcdf mismatched lengths throw", threw);
+  }
+}
+
 int main() {
+  check_fused_cdf_edge_cases();
   check_neg_binomial_2_cancellation();
   check_bernoulli_logit_tails();
   check_neg_binomial_2_zero_count();

@@ -12,6 +12,7 @@
 // long comment on `check` says why, and why closing it would cost the
 // contiguous register ranges the reductions depend on.
 #include <stanli/adjoint.hpp>
+#include <stanli/graph.hpp>
 #include <stanli/program_density.hpp>
 #include <stanli/recorder.hpp>
 #include <stanli/island.hpp>
@@ -2126,7 +2127,91 @@ static void test_call_overlap_refusal() {
   }
 }
 
+// COR-01 regression: a >64-reg branching island where Arm A defines a shared
+// register with CONST (whose first-write adjoint clear is elided by
+// gen_adjoint) and Arm B defines it with an active op must zero the adjoint
+// register file on every invocation rather than leaking Arm A's adjoint into
+// Arm B on the next evaluation.
+static void test_large_branching_island_repeated_eval() {
+  using namespace stanli;
+  auto prog = std::make_shared<IslandProg>();
+  // Registers: 0 = cond, 1 = x, 2..69 = padding temporaries (>64 adj regs),
+  // 70 = merged register (CONST in Arm A, MUL in Arm B), 71 = out.
+  prog->n_regs = 72;
+  prog->pool = {1.0, 2.0};
+  prog->ins = {IslandProg::LiveIn{0, 1, 0, 0, true},
+               IslandProg::LiveIn{1, 1, 1, 0, true}};
+  prog->out_regs = {71};
+  // Pad >64 active registers so p.adj.n_regs > 64.
+  for (int r = 2; r < 70; ++r)
+    prog->code.push_back(
+        Program::Instr{Program::ADD, r, r == 2 ? 1 : r - 1, 1});
+  const int jz_pc = (int)prog->code.size();
+  prog->code.push_back(Program::Instr{Program::JZ, 0, 0, 0});  // patched below
+  // Arm A (cond != 0): r70 = CONST(1.0) -- first syntactic write to r70.
+  prog->code.push_back(Program::Instr{Program::CONST, 70, 0, 0});
+  const int jmp_pc = (int)prog->code.size();
+  prog->code.push_back(Program::Instr{Program::JMP, 0, 0, 0});  // patched below
+  // Arm B (cond == 0): r70 = x * x
+  const int arm_b = (int)prog->code.size();
+  prog->code.push_back(Program::Instr{Program::MUL, 70, 1, 1});
+  const int merge = (int)prog->code.size();
+  // out = r70 + r69 (depends on both r70 and the padded chain)
+  prog->code.push_back(Program::Instr{Program::ADD, 71, 70, 69});
+  prog->code[(size_t)jz_pc].dst = arm_b;
+  prog->code[(size_t)jmp_pc].dst = merge;
+
+  expect("large branching island gen_adjoint succeeds", gen_adjoint(*prog));
+  prog->native_adj = true;
+  expect("large branching island has >64 adj regs", prog->adj.n_regs > 64);
+
+  Graph g;
+  const int s_cond = g.add_slot(1, true);
+  const int s_x = g.add_slot(1, true);
+  const int s_out = g.add_slot(1, false);
+  Op op;
+  op.opcode = OP_ISLAND;
+  op.n_in = 2;
+  op.in[0] = s_cond;
+  op.in[1] = s_x;
+  op.out = s_out;
+  op.udata = prog.get();
+  g.ops.push_back(op);
+  g.result_slot = s_out;
+
+  Executor ex(g);
+  const double x = 1.75;
+  double grad[2];
+  // Call 1: Arm A (cond = 1) -> out = 1.0 + 69*x, d/dx = 69.0
+  ex.params_data()[0] = 1.0;
+  ex.params_data()[1] = x;
+  double v1 = ex.gradient(grad);
+  expect("large branching island call 1 value",
+         std::abs(v1 - (1.0 + 69.0 * x)) < 1e-12);
+  expect("large branching island call 1 grad",
+         std::abs(grad[1] - 69.0) < 1e-12);
+  // Call 2: Arm B (cond = 0) -> out = x*x + 69*x, d/dx = 2*x + 69.0
+  // Stale adj[70] = 1.0 from Call 1 would corrupt d/dx to 4*x + 69.0.
+  ex.params_data()[0] = 0.0;
+  ex.params_data()[1] = x;
+  double v2 = ex.gradient(grad);
+  expect("large branching island call 2 value",
+         std::abs(v2 - (x * x + 69.0 * x)) < 1e-12);
+  expect("large branching island call 2 grad (no stale adj)",
+         std::abs(grad[1] - (2.0 * x + 69.0)) < 1e-12);
+  // Call 3: Arm A again, Call 4: Arm B again
+  ex.params_data()[0] = 1.0;
+  ex.params_data()[1] = x;
+  (void)ex.gradient(grad);
+  ex.params_data()[0] = 0.0;
+  ex.params_data()[1] = x;
+  (void)ex.gradient(grad);
+  expect("large branching island call 4 grad (no stale adj)",
+         std::abs(grad[1] - (2.0 * x + 69.0)) < 1e-12);
+}
+
 int main() {
+  test_large_branching_island_repeated_eval();
   test_native_math_matches_call();
   test_call_overlap_refusal();
   test_native_math_replay();

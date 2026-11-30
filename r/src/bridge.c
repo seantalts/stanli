@@ -10,6 +10,7 @@
  * stanli_bridge_load() has succeeded, so every wrapper checks and errors
  * with a message naming the missing piece rather than dereferencing null.
  */
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -1442,8 +1443,9 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   mo.adapted_step_size = REAL(adapted_step);
   mo.adapted_inv_metric = metric_len > 0 ? REAL(adapted_inv) : NULL;
 
+  const int64_t n_sampler_cols = p_n_sampler_columns();
   const size_t raw_len = (size_t)(nchain * rows * n);
-  const size_t stats_len = (size_t)(nchain * rows * 7);
+  const size_t stats_len = (size_t)(nchain * rows * n_sampler_cols);
   const size_t vals_len = (size_t)(nchain * rows * ncol);
   double* raw_buf =
       (double*)malloc((raw_len > 0 ? raw_len : 1) * sizeof(double));
@@ -1494,7 +1496,8 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   /* Transpose one array at a time and free its C buffer immediately so R
    * never holds both the packed and permuted layouts simultaneously. */
   SEXP vals = PROTECT(transpose_draws_3d(vals_buf, nchain, rows, ncol));
-  SEXP stats = PROTECT(transpose_draws_3d(stats_buf, nchain, rows, 7));
+  SEXP stats =
+      PROTECT(transpose_draws_3d(stats_buf, nchain, rows, n_sampler_cols));
   SEXP raw = PROTECT(transpose_draws_3d(raw_buf, nchain, rows, n));
 
   SEXP warmup_seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
@@ -1592,9 +1595,11 @@ SEXP stanli_r_diagnose(SEXP draws, SEXP dims, SEXP names, SEXP stats,
   const int64_t ncol = INTEGER(dims)[2];
   const char** nm = (const char**)R_alloc((size_t)ncol, sizeof(const char*));
   for (int64_t i = 0; i < ncol; ++i) nm[i] = CHAR(STRING_ELT(names, i));
+  const int64_t n_sampler_cols = p_n_sampler_columns();
   double* packed_draws =
       transpose_3d_to_packed(REAL(draws), nchain, ndraw, ncol);
-  double* packed_stats = transpose_3d_to_packed(REAL(stats), nchain, ndraw, 7);
+  double* packed_stats =
+      transpose_3d_to_packed(REAL(stats), nchain, ndraw, n_sampler_cols);
   const int64_t need =
       p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm, packed_stats,
                       asInteger(max_depth), NULL, 0);
@@ -2145,6 +2150,9 @@ static void json_put_real(JsonBuf* b, double v, const char* top_var) {
   const int n = snprintf(num, sizeof num, "%.17g", v);
   if (n <= 0 || (size_t)n >= sizeof num)
     json_fail(b, "failed to format double");
+  /* Normalize locale-dependent decimal comma (e.g. de_DE LC_NUMERIC). */
+  for (int i = 0; i < n; ++i)
+    if (num[i] == ',') num[i] = '.';
   json_putn(b, num, (size_t)n);
 }
 
@@ -2162,7 +2170,7 @@ static void json_put_logical(JsonBuf* b, int v, const char* top_var) {
 
 static void json_put_str_elt(JsonBuf* b, SEXP ch, const char* top_var) {
   if (ch == NA_STRING) json_na_error(b, top_var);
-  json_put_escaped_str(b, CHAR(ch));
+  json_put_escaped_str(b, translateCharUTF8(ch));
 }
 
 static void json_put_complex(JsonBuf* b, Rcomplex z, const char* top_var) {
@@ -2275,7 +2283,7 @@ static void json_write_object(JsonBuf* b, SEXP x, int is_top) {
   json_putc(b, '{');
   for (R_xlen_t i = 0; i < n; ++i) {
     if (i > 0) json_putn(b, ", ", 2);
-    const char* key = CHAR(STRING_ELT(nms, i));
+    const char* key = translateCharUTF8(STRING_ELT(nms, i));
     json_put_escaped_str(b, key);
     json_putn(b, ": ", 2);
     json_write_value(b, VECTOR_ELT(x, i), is_top ? key : NULL);
@@ -2329,16 +2337,33 @@ static void json_write_value(JsonBuf* b, SEXP x, const char* top_var) {
     return;
   }
   const int* dims = INTEGER(dim);
+  const R_xlen_t total_len = XLENGTH(x);
+  int has_zero = 0;
+  for (int k = 0; k < rank; ++k) {
+    if (dims[k] < 0) json_fail(b, "invalid negative dim attribute");
+    if (dims[k] == 0) has_zero = 1;
+  }
+  if (has_zero) {
+    if (total_len != 0)
+      json_fail(b, "dim product does not match vector length");
+  } else {
+    R_xlen_t prod = 1;
+    for (int k = 0; k < rank; ++k) {
+      if ((R_xlen_t)dims[k] > total_len / prod)
+        json_fail(b, "dim product exceeds vector length");
+      prod *= (R_xlen_t)dims[k];
+    }
+    if (prod != total_len)
+      json_fail(b, "dim product does not match vector length");
+  }
   R_xlen_t stack_strides[16];
   R_xlen_t* strides = rank <= 16
                           ? stack_strides
-                          : (R_xlen_t*)malloc((size_t)rank * sizeof(R_xlen_t));
-  if (strides == NULL) json_fail(b, "out of memory");
+                          : (R_xlen_t*)R_alloc((size_t)rank, sizeof(R_xlen_t));
   strides[0] = 1;
   for (int k = 1; k < rank; ++k)
     strides[k] = strides[k - 1] * (R_xlen_t)dims[k - 1];
   json_write_nd(b, x, dims, strides, rank, 0, 0, top_var);
-  if (strides != stack_strides) free(strides);
 }
 
 SEXP stanli_r_to_json(SEXP x) {
@@ -2353,6 +2378,8 @@ SEXP stanli_r_to_json(SEXP x) {
   } else {
     json_write_value(&b, x, NULL);
   }
+  if (b.len > (size_t)INT_MAX)
+    json_fail(&b, "JSON output exceeds R string length limit");
   json_putc(&b, '\0');
   SEXP out = PROTECT(mkCharLenCE(b.data, (int)(b.len - 1), CE_UTF8));
   free(b.data);

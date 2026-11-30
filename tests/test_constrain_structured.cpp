@@ -336,5 +336,67 @@ int main() {
           "positive_ordered kernel declares a scratch hook");
   }
 
+  // COR-04 regression: cholesky_factor_cov fallback mid-batch must not
+  // double-accumulate rows processed before a non-finite diagonal seed.
+  {
+    const int64_t M = 3, N = 3, raw = N * (N + 1) / 2, con = M * N;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    Batch b;
+    b.x = {0.2, -0.3, 0.1, 0.4, -0.2, 0.05, -0.1, 0.25, -0.15, 0.3, 0.1, -0.05};
+    b.seed.assign((size_t)(nb * con), 0.25);
+    // Batch 1: row 0 diagonal is finite, row 1 diagonal is NaN (forces replay).
+    b.seed[(size_t)(con + 1 * M + 1)] = nan;
+    b.out2_adj = 0.7;
+
+    // Reference via Stan Math var replay on the same 2 batches.
+    std::vector<double> want((size_t)(nb * raw), 0.0);
+    for (int64_t bi = 0; bi < nb; ++bi) {
+      stan::math::nested_rev_autodiff nested;
+      Eigen::Matrix<stan::math::var, -1, 1> y(raw);
+      for (int64_t i = 0; i < raw; ++i) y(i) = b.x[(size_t)(bi * raw + i)];
+      stan::math::var lp = 0.0;
+      const auto L =
+          stan::math::cholesky_factor_constrain(y, (int)M, (int)N, lp);
+      Eigen::Matrix<stan::math::var, -1, 1> flat(con);
+      for (int64_t i = 0; i < con; ++i) flat(i) = L.data()[i];
+      const Eigen::Map<const Eigen::VectorXd> seed(b.seed.data() + bi * con,
+                                                   con);
+      stan::math::var obj =
+          stan::math::dot_product(seed, flat) + b.out2_adj * lp;
+      stan::math::grad(obj.vi_);
+      for (int64_t i = 0; i < raw; ++i)
+        want[(size_t)(bi * raw + i)] = y(i).adj();
+    }
+
+    const Kernel* k = find_kernel(OP_CONSTRAIN_CHOL_COV);
+    check(k != nullptr, "cholesky_factor_cov kernel registered");
+    std::vector<double> out((size_t)(nb * con), 0.0);
+    std::vector<double> in_adj((size_t)(nb * raw), 0.0);
+    double out2 = 0.0;
+    const int idata[] = {(int)nb, (int)raw, (int)M, (int)N};
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{b.x.data(), (int64_t)b.x.size()};
+    ctx.out = Desc{out.data(), (int64_t)out.size()};
+    ctx.out2 = Desc{&out2, 1};
+    ctx.idata = idata;
+    ctx.n_idata = 4;
+    k->forward(ctx);
+    ctx.in_adj[0] = Desc{in_adj.data(), (int64_t)in_adj.size()};
+    ctx.out_adj_vec = Desc{b.seed.data(), (int64_t)b.seed.size()};
+    ctx.out2_adj = b.out2_adj;
+    k->backward(ctx);
+
+    for (size_t i = 0; i < want.size(); ++i) {
+      if (std::isnan(want[i])) {
+        check(std::isnan(in_adj[i]),
+              "cholesky_cov fallback NaN in_adj[" + std::to_string(i) + "]");
+      } else {
+        expect_ulp("cholesky_cov fallback in_adj[" + std::to_string(i) + "]",
+                   in_adj[i], want[i], 2);
+      }
+    }
+  }
+
   return finish("test_constrain_structured");
 }

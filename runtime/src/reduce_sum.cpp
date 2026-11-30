@@ -188,7 +188,7 @@ struct ReductionState : KernelState {
         throw std::logic_error("reduction child must return a scalar");
       std::vector<char> written(graph.slots.size(), 0);
       for (const auto& cop : graph.ops) {
-        written[(size_t)cop.out] = 1;
+        if (cop.out >= 0) written[(size_t)cop.out] = 1;
         if (cop.out2 >= 0) written[(size_t)cop.out2] = 1;
       }
       int64_t parameters = 0;

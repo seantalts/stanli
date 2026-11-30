@@ -129,6 +129,21 @@ struct VarRhs {
   }
 };
 
+long checked_max_steps(const char* function_name, const double* controls,
+                       int64_t fallback) {
+  if (!controls) return static_cast<long>(fallback);
+  const double raw = controls[2];
+  stan::math::check_finite(function_name, "max_num_steps", raw);
+  const double min_val =
+      static_cast<double>(std::numeric_limits<int32_t>::min());
+  const double max_val =
+      static_cast<double>(std::numeric_limits<int32_t>::max());
+  if (raw < min_val || raw > max_val)
+    stan::math::throw_domain_error(function_name, "max_num_steps", raw,
+                                   "is outside the supported step count range");
+  return static_cast<long>(raw);
+}
+
 // in = {z_init, theta} for fixed times, or {z_init, theta, t0, ts} when
 // modern solve times are runtime operands. Data x_r / x_i and tolerances live
 // in the spec.
@@ -142,8 +157,8 @@ std::vector<std::vector<stan::return_type_t<T_y0, T_theta, T_t0, T_ts>>> solve(
   using T = stan::return_type_t<T_y0, T_theta, T_t0, T_ts>;
   const double rtol = controls ? controls[0] : s.rtol;
   const double atol = controls ? controls[1] : s.atol;
-  const long max_steps =
-      controls ? static_cast<long>(controls[2]) : s.max_steps;
+  const long max_steps = checked_max_steps(s.legacy ? "integrate_ode" : "ode",
+                                           controls, s.max_steps);
   VarRhs f{&s, state};
   Eigen::Matrix<T_y0, Eigen::Dynamic, 1> y0((Eigen::Index)z0.size());
   for (size_t i = 0; i < z0.size(); ++i) y0((Eigen::Index)i) = z0[i];
@@ -420,7 +435,8 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
   const char* function_name = direct_rk_function_name(spec);
   const double rtol = controls ? controls[0] : spec.rtol;
   const double atol = controls ? controls[1] : spec.atol;
-  const int64_t max_steps = controls ? (int64_t)controls[2] : spec.max_steps;
+  const int64_t max_steps =
+      checked_max_steps(function_name, controls, spec.max_steps);
 
   validate_direct_rk(function_name, spec, ctx.in[0].data, states,
                      ctx.in[1].data, theta_source, t0, ts_values, n_ts, rtol,

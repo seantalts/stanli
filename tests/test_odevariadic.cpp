@@ -348,6 +348,21 @@ static void check_runtime_controls(const stanli::OdeSpec& shared) {
       }
     }
   }
+  // COR-06a: non-finite or out-of-range double max_steps must throw
+  // domain_error rather than invoking UB in double->int64_t conversion.
+  for (double bad_steps : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity(), 1e30}) {
+    const double controls[]{1e-8, 1e-8, bad_steps};
+    bool threw = false;
+    try {
+      (void)kernel_activity_run<true, true>(shared, test_y0, test_theta,
+                                            controls, true);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("invalid runtime max_steps throws domain_error", threw);
+  }
 }
 
 // OdeSpec and its generated derivative payload are graph-owned and shared by
