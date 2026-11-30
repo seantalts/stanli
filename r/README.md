@@ -472,9 +472,11 @@ The macOS, Linux and Windows x86_64 runtimes include the Stan compiler, which
 runs in the R process; no separate program is started. (Older Windows
 runtimes shipped a `stanli-compile.exe` beside the runtime, which some
 endpoint security software blocked. A source build without the embedded
-compiler still uses a `stanli-compile` executable in the runtime's folder.)
-If neither is available, R uses the bundled JavaScript build of the same
-compiler through V8. webR uses that build too.
+compiler still uses a `stanli-compile` executable in the runtime's folder;
+[docs/stanli-compile.md](../docs/stanli-compile.md) describes how R calls it,
+so other builds can supply their own.) If neither is available, R uses the
+bundled JavaScript build of the same compiler through V8, or through QuickJSR
+when V8 is not installed. webR uses that build too.
 
 ## Limits
 

@@ -142,8 +142,9 @@ Step by step:
    `win_amd64` job links it with MinGW GCC. The cross-built
    `stanli-compile.exe` is still built for the parity gate but is not
    packaged. Native R without an embedded compiler, such as a source build,
-   uses `stanli-compile` beside the runtime, and otherwise the bundled
-   JavaScript compiler through V8. A failure from the selected compiler is
+   uses `stanli-compile` beside the runtime
+   ([its command line](stanli-compile.md)), and otherwise the bundled
+   JavaScript compiler through V8, or QuickJSR when V8 is missing. A failure from the selected compiler is
    surfaced without trying another.
 
 3. **[`lower.cpp`](../runtime/src/lower.cpp) turns MIR into the op

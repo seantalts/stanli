@@ -199,6 +199,10 @@ jobs:
         run: python3 tests/test_ci_policy.py
       - name: Check static packaging inputs
         run: test -s LICENSE && test -s THIRD_PARTY_LICENSES.md
+      - name: Check the R package's copy of capi.h
+        run: bash tools/check_r_capi_copy.sh
+      - name: Check the runtime's version header
+        run: bash tools/check_versions.sh
       - name: Check development setup contracts
         run: |
           python3 tests/test_dev_setup.py
@@ -1108,7 +1112,7 @@ jobs:
         with:
           working-directory: r
           extra-packages: >-
-            any::testthat, any::posterior, any::V8, any::jsonlite,
+            any::testthat, any::posterior, any::V8, any::QuickJSR, any::jsonlite,
             any::bayesplot, any::loo, any::bridgesampling, any::tidybayes, any::callr, any::rstan, any::shinystan, any::cmdstanr
             ${{ github.event_name != 'pull_request' && 'any::nutpieR' || '' }}
           dependencies: '"hard"'
@@ -1137,6 +1141,7 @@ jobs:
           current_library="$PWD/../r-current-library"
           mkdir -p "$current_library"
           R CMD INSTALL --install-tests --library="$current_library" stanli_*.tar.gz
+          bash ../tools/check_r_capi_copy.sh "$current_library/stanli/libs/stanli.so"
           R_LIBS_USER="$current_library${R_LIBS_USER:+:$R_LIBS_USER}" \
             Rscript ../tests/test_r_portable_compiler.R
 
@@ -1217,7 +1222,7 @@ jobs:
         with:
           working-directory: r
           extra-packages: >-
-            any::testthat, any::posterior, any::V8, any::jsonlite,
+            any::testthat, any::posterior, any::V8, any::QuickJSR, any::jsonlite,
             any::bayesplot, any::loo, any::bridgesampling, any::tidybayes, any::callr, any::rstan, any::shinystan, any::cmdstanr
           dependencies: '"hard"'
       - name: Install and run ecosystem acceptance (no skips)
@@ -2580,8 +2585,10 @@ jobs:
           tag="${GITHUB_REF_NAME#npm-}"
           tag="${tag#v}"
           pkg=$(python3 -c "import json; print(json.load(open('js/package.json'))['version'])")
-          echo "tag $tag, package.json $pkg"
+          rt=$(sed -n 's/^#define STANLI_VERSION "\([^"]*\)"$/\1/p' runtime/src/version.hpp)
+          echo "tag $tag, package.json $pkg, runtime/src/version.hpp $rt"
           [ "$tag" = "$pkg" ]
+          [ "$tag" = "$rt" ]
 
       - name: Compile and sample through the packaged browser compiler
         run: |
@@ -2788,7 +2795,9 @@ jobs:
       # stanli/__init__.py holds the version; the tag has to agree with it,
       # or a mistyped tag silently publishes the wrong number. The npm
       # package rides the same tag now, so js/package.json has to agree
-      # too, or the release goes out with the channels disagreeing.
+      # too, or the release goes out with the channels disagreeing. So does
+      # runtime/src/version.hpp, which names the release in the build id of
+      # a runtime built without CMake.
       - name: Tag matches the packaged version
         run: |
           tag="${GITHUB_REF_NAME#v}"
@@ -2799,9 +2808,11 @@ jobs:
           PY
           )
           npmpkg=$(python3 -c "import json; print(json.load(open('js/package.json'))['version'])")
-          echo "tag $tag, package $pkg, package.json $npmpkg"
+          rt=$(sed -n 's/^#define STANLI_VERSION "\([^"]*\)"$/\1/p' runtime/src/version.hpp)
+          echo "tag $tag, package $pkg, package.json $npmpkg, runtime/src/version.hpp $rt"
           [ "$tag" = "$pkg" ]
           [ "$tag" = "$npmpkg" ]
+          [ "$tag" = "$rt" ]
           ls dist/ | grep -q "stanli-$pkg-py3-none-" ||
             { echo "no wheel named for version $pkg"; exit 1; }
 

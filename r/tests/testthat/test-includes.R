@@ -80,8 +80,7 @@ test_that("include errors retain filenames and paths do not leak", {
 })
 
 test_that("the R JavaScript compiler uses Stan's nested include semantics", {
-  skip_if_not_installed("V8")
-  skip_if_not_installed("jsonlite")
+  skip_without_js_compiler()
   f <- include_fixture()
   on.exit(unlink(f$root, recursive = TRUE), add = TRUE)
   compile <- function(code) stanli:::mir_from_js(code, include_paths = f$root)
