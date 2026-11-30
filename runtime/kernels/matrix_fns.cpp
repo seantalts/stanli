@@ -1590,12 +1590,13 @@ void eigvecs_bwd(KernelCtx& ctx) {
   CMapM eigenvecs(ctx.out.data, n, n);
   CMapV eigenvals(ctx.scratch, n);
   CMapM eigenvecs_adj(ctx.out_adj_vec.data, n, n);
-  // stan/math/rev/fun/eigenvectors_sym.hpp, guarding degenerate eigenvalues
-  // so 0 * (1 / 0) does not produce spurious NaNs on repeated eigenspaces.
-  Eigen::ArrayXXd diff = (eigenvals.rowwise().replicate(n).transpose() -
-                          eigenvals.rowwise().replicate(n))
-                             .array();
-  Eigen::MatrixXd f = (diff == 0.0).select(0.0, 1.0 / diff).matrix();
+  // stan/math/rev/fun/eigenvectors_sym.hpp, expression for expression.
+  // Off-diagonal repeated eigenvalues (diff == 0) are non-differentiable and
+  // must propagate non-finite gradients matching Stan Math (kronecker_gp pt 2).
+  Eigen::MatrixXd f = (1 / (eigenvals.rowwise().replicate(n).transpose() -
+                            eigenvals.rowwise().replicate(n))
+                               .array());
+  f.diagonal().setZero();
   MapM(ctx.in_adj[0].data, n, n) +=
       eigenvecs * f.cwiseProduct(eigenvecs.transpose() * eigenvecs_adj) *
       eigenvecs.transpose();
