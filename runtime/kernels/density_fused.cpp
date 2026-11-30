@@ -729,6 +729,18 @@ void ordered_logistic_summed(const Lambda& lambda_val, const int* y,
       y_vec.cwiseEqual(K).select(
           m_log_1p_exp_m_cut2,
           m_log_1p_exp_m_cut2 + log1m_exp_cuts_diff + m_log_1p_exp_cut1));
+  for (Eigen::Index i = 0; i < N; ++i) {
+    if (y[i] != 1 && y[i] != K && cut1(i) == cut2(i) &&
+        cuts_y2(i) < cuts_y1(i)) {
+      const double delta = cuts_y2(i) - cuts_y1(i);
+      const double em1 = std::expm1(delta);
+      const double l1m = std::log(-em1);
+      d1(i) = (cut2(i) <= 0.0 ? cut2(i) : 0.0) -
+              std::log1p(std::exp(-std::abs(cut2(i)))) + l1m +
+              (cut1(i) > 0.0 ? -cut1(i) : 0.0) -
+              std::log1p(std::exp(-std::abs(cut1(i))));
+    }
+  }
   const double logp = pairwise_sum(d1.data(), N);
   exp_m_abs_cut1 = (-cut1.abs()).exp();
   exp_m_abs_cut2 = (-cut2.abs()).exp();
@@ -739,10 +751,29 @@ void ordered_logistic_summed(const Lambda& lambda_val, const int* y,
                                          1 / (1 + exp_m_abs_cut1));
   d1 = inv_logit_neg_cut2 - exp_cuts_diff / (exp_cuts_diff - 1);
   d2 = 1 / (1 - exp_cuts_diff) - inv_logit_neg_cut1;
-  if (o.lambda_len == 1)
-    o.lambda_buf[0] = d1.coeff(0) - d2.coeff(0);
-  else
+  bool close_cuts = false;
+  for (Eigen::Index i = 0; i < N; ++i) {
+    if (exp_cuts_diff(i) == 1.0 && cuts_y2(i) < cuts_y1(i)) {
+      close_cuts = true;
+      const double em1 = std::expm1(cuts_y2(i) - cuts_y1(i));
+      d1(i) = inv_logit_neg_cut2(i) - (1.0 + em1) / em1;
+      d2(i) = -1.0 / em1 - inv_logit_neg_cut1(i);
+    }
+  }
+  if (o.lambda_len == 1) {
+    o.lambda_buf[0] = close_cuts ? inv_logit_neg_cut2.coeff(0) +
+                                       inv_logit_neg_cut1.coeff(0) - 1.0
+                                 : d1.coeff(0) - d2.coeff(0);
+  } else if (close_cuts) {
+    for (Eigen::Index i = 0; i < N; ++i) {
+      o.lambda_buf[i] =
+          (exp_cuts_diff(i) == 1.0 && cuts_y2(i) < cuts_y1(i))
+              ? inv_logit_neg_cut2(i) + inv_logit_neg_cut1(i) - 1.0
+              : d1(i) - d2(i);
+    }
+  } else {
     OutView(o.lambda_buf, o.lambda_len) = d1 - d2;
+  }
   // Observation i adds d2 to cut point y[i] - 1 and -d1 to cut point
   // y[i] - 2. With cut point j at sums[j + 1], the first and the last
   // category's missing cut points fall in sums[0] and sums[K], unused.

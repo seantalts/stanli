@@ -28,7 +28,10 @@ std::vector<double> grouped_statistics(const std::vector<double>& y,
     count[(size_t)group_of[i]] += 1.0;
     sum[(size_t)group_of[i]].add(y[i]);
   }
-  for (size_t k = 0; k < groups; ++k) centre[k] = sum[k].value() / count[k];
+  for (size_t k = 0; k < groups; ++k) {
+    centre[k] = sum[k].value() / count[k];
+    if (!std::isfinite(centre[k])) return {};
+  }
   std::vector<Compensated> first(groups), second(groups);
   for (size_t i = 0; i < y.size(); ++i) {
     const size_t k = (size_t)group_of[i];
@@ -45,6 +48,7 @@ std::vector<double> grouped_statistics(const std::vector<double>& y,
   for (size_t k = 0; k < groups; ++k) {
     offset[k] = first[k].value();
     squares[k] = second[k].value();
+    if (!std::isfinite(offset[k]) || !std::isfinite(squares[k])) return {};
   }
   return stats;
 }
@@ -53,7 +57,7 @@ std::vector<double> linear_gaussian_data(
     int64_t p, const std::vector<LinearRow>& rows,
     const std::vector<double>& statistics) {
   const int64_t groups = (int64_t)rows.size();
-  if (groups < p || p < 1) return {};
+  if (groups < p || p < 1 || statistics.empty()) return {};
   const double* count = statistics.data();
   const double* centre = count + groups;
   const double* offset = centre + groups;
@@ -68,9 +72,24 @@ std::vector<double> linear_gaussian_data(
       a(g, term.first) += w * term.second;
     rhs[g] = w * (centre[g] - rows[(size_t)g].constant);
   }
+  if (!a.allFinite() || !rhs.allFinite()) return {};
   // Any centre makes the expansion exact; the minimum-norm solution is a
-  // good one whatever the rank.
-  const Eigen::VectorXd t = a.completeOrthogonalDecomposition().solve(rhs);
+  // good one whatever the rank. Refuse nearly-collinear designs whose
+  // retained pivots span too many orders of magnitude: shifting by a huge
+  // ill-conditioned centre causes catastrophic cancellation in ||R u||^2.
+  const Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixXd> cod(a);
+  const Eigen::Index rank = cod.rank();
+  if (rank > 0) {
+    const double max_piv = cod.maxPivot();
+    const double min_piv = cod.matrixQTZ()
+                               .topLeftCorner(rank, rank)
+                               .diagonal()
+                               .cwiseAbs()
+                               .minCoeff();
+    if (!(min_piv > 0.0) || !std::isfinite(max_piv) || max_piv > 1e5 * min_piv)
+      return {};
+  }
+  const Eigen::VectorXd t = cod.solve(rhs);
   if (!t.allFinite()) return {};
   // |A u| = |R u| for the triangular factor of any QR, full rank or not.
   const Eigen::HouseholderQR<Eigen::MatrixXd> qr(a);
@@ -99,14 +118,24 @@ std::vector<double> linear_gaussian_data(
     }
   }
 
+  const double base_val = base.value();
+  if (!std::isfinite(base_val) || !std::isfinite(total)) return {};
   std::vector<double> data;
   data.reserve((size_t)linear_gaussian_data_len(p));
-  data.push_back(base.value());
+  data.push_back(base_val);
   data.push_back(total);
   for (int64_t j = 0; j < p; ++j) data.push_back(t[j]);
-  for (int64_t j = 0; j < p; ++j) data.push_back(linear[(size_t)j].value());
+  for (int64_t j = 0; j < p; ++j) {
+    const double lj = linear[(size_t)j].value();
+    if (!std::isfinite(lj)) return {};
+    data.push_back(lj);
+  }
   for (int64_t i = 0; i < p; ++i)
-    for (int64_t j = i; j < p; ++j) data.push_back(factored(i, j));
+    for (int64_t j = i; j < p; ++j) {
+      const double fij = factored(i, j);
+      if (!std::isfinite(fij)) return {};
+      data.push_back(fij);
+    }
   return data;
 }
 

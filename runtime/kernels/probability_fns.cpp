@@ -56,9 +56,15 @@ void student_t_qf_bwd(KernelCtx& ctx) {
 
 template <typename Y, typename Theta>
 auto poisson_binomial_call(uint8_t variant, const Y& y, const Theta& theta) {
-  switch (PoissonBinomialMode::of(variant).kind) {
-    case PoissonBinomialKind::Lpmf:
-      return stan::math::poisson_binomial_lpmf(y, theta);
+  const PoissonBinomialMode mode = PoissonBinomialMode::of(variant);
+  switch (mode.kind) {
+    case PoissonBinomialKind::Lpmf: {
+      const bool drop =
+          mode.propto &&
+          !(std::is_same_v<stan::value_type_t<Theta>, double> && mode.active);
+      return drop ? stan::math::poisson_binomial_lpmf<true>(y, theta)
+                  : stan::math::poisson_binomial_lpmf<false>(y, theta);
+    }
     case PoissonBinomialKind::Cdf:
       return stan::math::poisson_binomial_cdf(y, theta);
     case PoissonBinomialKind::Lcdf:

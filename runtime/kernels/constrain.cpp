@@ -314,13 +314,15 @@ void ordered_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
   if constexpr (K == StructuredKind::Ordered) {
     for (int64_t n = inner_raw - 1; n > 0; --n) {
       rolling += seed[n];
-      x_adj[n] += exp_x[n - 1] * rolling + ctx.out2_adj;
+      if (rolling != 0.0) x_adj[n] += exp_x[n - 1] * rolling;
+      x_adj[n] += ctx.out2_adj;
     }
     if (inner_raw > 0) x_adj[0] += rolling + seed[0];
   } else {
     for (int64_t n = inner_raw - 1; n >= 0; --n) {
       rolling += seed[n];
-      x_adj[n] += exp_x[n] * rolling + ctx.out2_adj;
+      if (rolling != 0.0) x_adj[n] += exp_x[n] * rolling;
+      x_adj[n] += ctx.out2_adj;
     }
   }
 }

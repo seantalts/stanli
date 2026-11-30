@@ -2087,8 +2087,48 @@ static void test_native_math_replay() {
     }
 }
 
+static void test_call_overlap_refusal() {
+  {
+    IslandProg p;
+    p.n_regs = 4;
+    p.ins = {IslandProg::LiveIn{0, 2}};
+    p.out_regs = {0, 1};
+    Program::Call c;
+    c.opcode = OP_EXPV;
+    c.n_in = 1;
+    c.in[0] = 0;
+    c.in_len[0] = 2;
+    c.out = 0;
+    c.out_len = 2;
+    p.calls.push_back(c);
+    p.code.push_back(Program::Instr{Program::CALL, 0, 0, 0, 0, 0});
+    expect("CALL out overlapping in is refused by gen_adjoint",
+           !gen_adjoint(p));
+  }
+  {
+    IslandProg p;
+    p.n_regs = 6;
+    p.ins = {IslandProg::LiveIn{0, 2}};
+    p.out_regs = {2, 3};
+    Program::Call c;
+    c.opcode = OP_EXPV;
+    c.n_in = 1;
+    c.in[0] = 0;
+    c.in_len[0] = 2;
+    c.out = 2;
+    c.out_len = 2;
+    c.scratch = 1;
+    c.scratch_len = 2;
+    p.calls.push_back(c);
+    p.code.push_back(Program::Instr{Program::CALL, 0, 0, 0, 0, 0});
+    expect("CALL scratch overlapping in is refused by gen_adjoint",
+           !gen_adjoint(p));
+  }
+}
+
 int main() {
   test_native_math_matches_call();
+  test_call_overlap_refusal();
   test_native_math_replay();
   test_inactive_call_replay();
   test_private_adjoint_clears();

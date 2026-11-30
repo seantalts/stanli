@@ -254,7 +254,12 @@ void div_bwd(KernelCtx& ctx) {
     const double a = ctx.in[0].data[0];
     const double b = ctx.in[1].data[0];
     if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += ctx.out_adj / b;
-    if (ctx.in_adj[1].data) ctx.in_adj[1].data[0] -= ctx.out_adj * a / (b * b);
+    if (ctx.in_adj[1].data) {
+      const double b2 = b * b;
+      ctx.in_adj[1].data[0] -= (std::isfinite(b2) && b2 != 0.0)
+                                   ? ctx.out_adj * a / b2
+                                   : (ctx.out_adj / b) * ctx.out.data[0];
+    }
     return;
   }
   if (ctx.variant & kDivScalarLanes) {
@@ -263,7 +268,12 @@ void div_bwd(KernelCtx& ctx) {
       const double a = ctx.in[0].data[ai], b = ctx.in[1].data[bi];
       const double seed = ctx.out_adj_vec.data[i];
       if (ctx.in_adj[0].data) ctx.in_adj[0].data[ai] += seed / b;
-      if (ctx.in_adj[1].data) ctx.in_adj[1].data[bi] -= seed * a / (b * b);
+      if (ctx.in_adj[1].data) {
+        const double b2 = b * b;
+        ctx.in_adj[1].data[bi] -= (std::isfinite(b2) && b2 != 0.0)
+                                      ? seed * a / b2
+                                      : (seed / b) * ctx.out.data[i];
+      }
     }
     return;
   }

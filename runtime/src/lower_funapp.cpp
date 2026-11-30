@@ -358,7 +358,7 @@ std::optional<Lowering::Val> Lowering::lower_callable_transform(
       g.ops.back().variant = kUnitVectorChecksNorm;
     v.layout = owning_layout(si);
     if (tr.direction == TransformDirection::Jacobian && !in_write_array)
-      target_terms.push_back(jac);
+      push_target_term(jac);
     return v;
   }
 
@@ -427,7 +427,7 @@ std::optional<Lowering::Val> Lowering::lower_callable_transform(
                    jac, autodiff);
   v.layout = owning_layout(si);
   if (tr.direction == TransformDirection::Jacobian && !in_write_array)
-    target_terms.push_back(jac);
+    push_target_term(jac);
   return v;
 }
 // The inverse transforms. stan-math has no rev overloads for these: its

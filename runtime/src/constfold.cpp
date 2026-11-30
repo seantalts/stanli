@@ -374,7 +374,7 @@ int scalarize_uniform_constants(
     const uint16_t opcode = g.ops[i].opcode;
     if ((opcode != OP_ADD && opcode != OP_SUB && opcode != OP_MUL &&
          opcode != OP_DIV) ||
-        g.ops[i].n_in != 2)
+        g.ops[i].n_in != 2 || g.ops[i].variant != 0)
       continue;
     for (int j = 0; j < 2; ++j) {
       const int slot = g.ops[i].in[j], other = g.ops[i].in[1 - j];

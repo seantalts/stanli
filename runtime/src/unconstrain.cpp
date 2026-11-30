@@ -2,6 +2,8 @@
 
 #include <stanli/compile.hpp>
 
+#include "checked_size.hpp"
+
 // prim only: no direction here needs a derivative, and the per-header
 // constraint includes do not pull in enough of the library to compile on
 // their own.
@@ -22,11 +24,19 @@ using MapMat = Eigen::Map<const Eigen::MatrixXd>;
   throw CompileError(what);
 }
 
+int64_t checked_mul_shape(int64_t a, int64_t b) {
+  try {
+    return checked_size(a, b, "leaf dimension product overflows");
+  } catch (const std::invalid_argument& e) {
+    bad_shape(e.what());
+  }
+}
+
 int64_t product(const std::vector<int64_t>& dims) {
   int64_t n = 1;
   for (const int64_t d : dims) {
     if (d < 0) bad_shape("negative leaf dimension");
-    n *= d;
+    n = checked_mul_shape(n, d);
   }
   return n;
 }
@@ -103,43 +113,81 @@ int64_t free_leaf_size(mir::Transform::Kind kind,
   // disagreeing would put every draw's parameters at the wrong offsets.
   if (elementwise(kind)) return product(leaf_dims);
   switch (kind) {
-    case mir::Transform::Simplex:
-      return vector_len(leaf_dims, "simplex") - 1;
-    case mir::Transform::Ordered:
-      return vector_len(leaf_dims, "ordered");
-    case mir::Transform::PositiveOrdered:
-      return vector_len(leaf_dims, "positive_ordered");
-    case mir::Transform::UnitVector:
-      return vector_len(leaf_dims, "unit_vector");
+    case mir::Transform::Simplex: {
+      const int64_t k = vector_len(leaf_dims, "simplex");
+      if (k < 1) bad_shape("simplex requires positive length");
+      return k - 1;
+    }
+    case mir::Transform::Ordered: {
+      const int64_t k = vector_len(leaf_dims, "ordered");
+      if (k < 0) bad_shape("negative leaf dimension");
+      return k;
+    }
+    case mir::Transform::PositiveOrdered: {
+      const int64_t k = vector_len(leaf_dims, "positive_ordered");
+      if (k < 0) bad_shape("negative leaf dimension");
+      return k;
+    }
+    case mir::Transform::UnitVector: {
+      const int64_t k = vector_len(leaf_dims, "unit_vector");
+      if (k < 0) bad_shape("negative leaf dimension");
+      return k;
+    }
     case mir::Transform::SumToZero:
-      if (leaf_dims.size() == 1) return leaf_dims[0] - 1;
-      if (leaf_dims.size() == 2) return (leaf_dims[0] - 1) * (leaf_dims[1] - 1);
+      if (leaf_dims.size() == 1) {
+        if (leaf_dims[0] < 1) bad_shape("sum_to_zero requires positive length");
+        return leaf_dims[0] - 1;
+      }
+      if (leaf_dims.size() == 2) {
+        if (leaf_dims[0] < 1 || leaf_dims[1] < 1)
+          bad_shape("sum_to_zero requires positive matrix dimensions");
+        return checked_mul_shape(leaf_dims[0] - 1, leaf_dims[1] - 1);
+      }
       bad_shape("sum_to_zero needs a vector or matrix leaf");
-    case mir::Transform::CholeskyCorr:
-      return square_side(leaf_dims, "cholesky_factor_corr") *
-             (square_side(leaf_dims, "cholesky_factor_corr") - 1) / 2;
-    case mir::Transform::Correlation:
-      return square_side(leaf_dims, "corr_matrix") *
-             (square_side(leaf_dims, "corr_matrix") - 1) / 2;
-    case mir::Transform::Covariance:
-      return square_side(leaf_dims, "cov_matrix") *
-             (square_side(leaf_dims, "cov_matrix") + 1) / 2;
+    case mir::Transform::CholeskyCorr: {
+      const int64_t k = square_side(leaf_dims, "cholesky_factor_corr");
+      if (k < 0) bad_shape("negative leaf dimension");
+      return k <= 1 ? 0 : checked_mul_shape(k, k - 1) / 2;
+    }
+    case mir::Transform::Correlation: {
+      const int64_t k = square_side(leaf_dims, "corr_matrix");
+      if (k < 0) bad_shape("negative leaf dimension");
+      return k <= 1 ? 0 : checked_mul_shape(k, k - 1) / 2;
+    }
+    case mir::Transform::Covariance: {
+      const int64_t k = square_side(leaf_dims, "cov_matrix");
+      if (k < 0) bad_shape("negative leaf dimension");
+      if (k == std::numeric_limits<int64_t>::max())
+        bad_shape("leaf dimension product overflows");
+      return k == 0 ? 0 : checked_mul_shape(k, k + 1) / 2;
+    }
     case mir::Transform::CholeskyCov: {
       if (leaf_dims.size() != 2)
         bad_shape("cholesky_factor_cov needs a matrix leaf");
       const int64_t rows = leaf_dims[0], cols = leaf_dims[1];
+      if (rows < 0 || cols < 0) bad_shape("negative leaf dimension");
       if (rows < cols)
         bad_shape("cholesky_factor_cov has fewer rows than columns");
-      return cols * (cols + 1) / 2 + (rows - cols) * cols;
+      if (cols == std::numeric_limits<int64_t>::max())
+        bad_shape("leaf dimension product overflows");
+      const int64_t tri = cols == 0 ? 0 : checked_mul_shape(cols, cols + 1) / 2;
+      const int64_t rect = checked_mul_shape(rows - cols, cols);
+      if (tri > std::numeric_limits<int64_t>::max() - rect)
+        bad_shape("leaf dimension product overflows");
+      return tri + rect;
     }
     case mir::Transform::StochasticColumn:
       if (leaf_dims.size() != 2)
         bad_shape("column_stochastic_matrix needs a matrix leaf");
-      return (leaf_dims[0] - 1) * leaf_dims[1];
+      if (leaf_dims[0] < 1 || leaf_dims[1] < 0)
+        bad_shape("column_stochastic_matrix requires positive rows");
+      return checked_mul_shape(leaf_dims[0] - 1, leaf_dims[1]);
     case mir::Transform::StochasticRow:
       if (leaf_dims.size() != 2)
         bad_shape("row_stochastic_matrix needs a matrix leaf");
-      return leaf_dims[0] * (leaf_dims[1] - 1);
+      if (leaf_dims[0] < 0 || leaf_dims[1] < 1)
+        bad_shape("row_stochastic_matrix requires positive columns");
+      return checked_mul_shape(leaf_dims[0], leaf_dims[1] - 1);
     case mir::Transform::Unsupported:
     default:
       bad_shape("no inverse for this parameter transform");

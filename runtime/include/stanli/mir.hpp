@@ -744,6 +744,10 @@ bool instantiated_autodiff(const Expr& e, bool promoted_autodiff,
   };
   if (e.kind == Expr::TernaryIf && e.args.size() == 3)
     return recurse(e.args[1]) || recurse(e.args[2]);
+  if (e.kind == Expr::FunApp &&
+      (e.name == "algebra_solver" || e.name == "algebra_solver_newton") &&
+      e.args.size() >= 3)
+    return recurse(e.args[2]);
   for (const Expr& arg : e.args)
     if (recurse(arg)) return true;
   return false;

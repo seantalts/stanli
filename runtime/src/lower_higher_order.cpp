@@ -1435,7 +1435,10 @@ std::optional<Lowering::Val> Lowering::lower_ode_variadic(
   spec->solver = ode_solver(call->method);
   spec->stiff = spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS;
   stamp_ode_defaults(*spec);
-  const bool runtime_times = !e.args[2].data_only || !e.args[3].data_only;
+  const bool runtime_times =
+      !e.args[2].data_only || !e.args[3].data_only ||
+      (in_write_array &&
+       (needs_runtime_value(e.args[2]) || needs_runtime_value(e.args[3])));
   Val t0, ts;
   if (runtime_times) {
     t0 = actuals.at(2).value();

@@ -146,7 +146,7 @@ static_assert(sizeof(Op::in) / sizeof(Op::in[0]) == 6,
 // Per-call view handed to kernels. Assembled by the executor; kernels never
 // see slots or arenas directly.
 struct KernelCtx {
-  Desc in[6];
+  Desc in[6]{};
   int n_in = 0;
   Desc out{nullptr, 0};
   uint8_t variant = 0;
@@ -158,7 +158,7 @@ struct KernelCtx {
   KernelState* state = nullptr;
   Desc out2{nullptr, 0};  // second output value (scalar), if any
   // Backward only. Data inputs get {nullptr, len}: kernels skip them.
-  Desc in_adj[6];
+  Desc in_adj[6]{};
   double out_adj = 0;            // scalar-output ops
   Desc out_adj_vec{nullptr, 0};  // vector-output ops
   double out2_adj = 0;           // adjoint of the second output

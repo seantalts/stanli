@@ -41,10 +41,10 @@ constexpr size_t kBytesPerLevel = size_t{24} * 1024;
 #endif
 constexpr unsigned kMaxNesting = 40000;
 constexpr unsigned kEmscriptenNesting = 1000;
-#ifdef _WIN32
-constexpr size_t kStackBytes = size_t{256} << 20;
 // Left for the frames below the recursion and the guard page.
 constexpr size_t kInlineSlackBytes = size_t{128} * 1024;
+#ifdef _WIN32
+constexpr size_t kStackBytes = size_t{256} << 20;
 #else
 constexpr size_t kStackBytes = size_t{1} << 30;
 #endif
@@ -114,8 +114,9 @@ bool large_stack_unavailable() {
 #endif
 }
 
-// A Windows thread has the stack its executable asks for, 1 MB by default,
-// where kInlineNesting assumes the 8 MB of a POSIX main thread.
+// Query the current thread's stack size: Windows defaults to 1 MB, macOS
+// secondary pthreads to 512 KB, and musl threads to 128 KB, whereas
+// kInlineNesting assumes an 8 MB main-thread stack.
 static unsigned inline_nesting_limit() {
 #ifdef __EMSCRIPTEN__
   return kEmscriptenNesting;
@@ -131,7 +132,24 @@ static unsigned inline_nesting_limit() {
   }();
   return limit;
 #else
-  return kInlineNesting;
+  thread_local const unsigned limit = [] {
+    size_t bytes = 0;
+#if defined(__APPLE__)
+    bytes = pthread_get_stacksize_np(pthread_self());
+#elif defined(__linux__) || defined(__FreeBSD__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+      if (pthread_attr_getstacksize(&attr, &bytes) != 0) bytes = 0;
+      pthread_attr_destroy(&attr);
+    }
+#endif
+    if (bytes == 0) return kInlineNesting;
+    const size_t usable =
+        bytes > kInlineSlackBytes ? bytes - kInlineSlackBytes : 0;
+    return static_cast<unsigned>(
+        std::min<size_t>(kInlineNesting, usable / kBytesPerLevel));
+  }();
+  return limit;
 #endif
 }
 

@@ -957,10 +957,66 @@ void test_bad_arguments_are_refused() {
   refused({1, 0}, "latent");
 }
 
+void test_lowrank_indefinite_small_pivot_stays_accurate() {
+  MatrixXd q(3, 3);
+  q << 1e-8, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 2.0;
+  VectorXd u(3);
+  u << 1.2, -1.5, 0.5;
+  const Csc c = lower_csc(q);
+  const auto f = stanli::sparse_ldlt(3, c.col_ptr.data(), c.row_idx.data(),
+                                     c.values.data(), nullptr);
+  const auto r = stanli::sparse_lowrank(f, 1, u.data());
+  const Eigen::LLT<MatrixXd> llt(q + u * u.transpose());
+  const MatrixXd lt = llt.matrixL();
+  for (int j = 0; j < 3; ++j)
+    expect_true("indefinite lowrank pivot " + std::to_string(j) + " accurate",
+                std::fabs(r.c[(size_t)j] - lt(j, j)) <= 1e-7 * lt(j, j));
+}
+
+void test_probe_pattern_catches_eval_error_and_qhat_reprobe() {
+  stanli::laplace::Gradient bad([](const VectorXd&, VectorXd&) -> double {
+    throw stanli::laplace::EvalError("domain rejection");
+  });
+  const auto p =
+      stanli::laplace::probe_pattern(bad, VectorXd::Zero(2), {0, 1}, 1e-6, 1);
+  expect_true("probe_pattern catches EvalError", !p.has_value());
+
+  // Off-diagonal coupling H_{01} = u0 * u1 vanishes at q_start = (0, 0) but
+  // is nonzero at the mode (1, 1): whiten must catch it via r.q_hat check.
+  stanli::laplace::Gradient coupled(
+      [](const VectorXd& q, VectorXd& g) -> double {
+        const double x = q[0], y = q[1];
+        // log p(x, y) = -0.5*((x-1)^2 + (y-1)^2) - 0.25*(x*y)^2
+        g.resize(2);
+        g[0] = -(x - 1.0) - 0.5 * x * y * y;
+        g[1] = -(y - 1.0) - 0.5 * y * x * x;
+        return -0.5 * ((x - 1.0) * (x - 1.0) + (y - 1.0) * (y - 1.0)) -
+               0.25 * (x * y) * (x * y);
+      });
+  const auto dense_h = [](const VectorXd& q) {
+    const double x = q[0], y = q[1];
+    MatrixXd h(2, 2);
+    h(0, 0) = -1.0 - 0.5 * y * y;
+    h(1, 1) = -1.0 - 0.5 * x * x;
+    h(0, 1) = h(1, 0) = -x * y;
+    return h;
+  };
+  stanli::laplace::Options o;
+  o.keep_precision = true;
+  const auto r =
+      stanli::laplace::whiten(coupled, dense_h, VectorXd::Zero(2), {0, 1}, o);
+  const double want_q01 = r.q_hat[0] * r.q_hat[1];
+  expect_true("whiten catches off-diagonal emerging at mode",
+              want_q01 > 0.1 &&
+                  std::fabs(r.precision(0, 1) - want_q01) <= 1e-4 * want_q01);
+}
+
 }  // namespace
 
 int main() {
   test_colouring_is_valid_and_small_for_a_band();
+  test_lowrank_indefinite_small_pivot_stays_accurate();
+  test_probe_pattern_catches_eval_error_and_qhat_reprobe();
   test_sparse_hessian_matches_the_exact_one();
   test_probe_finds_the_exact_pattern();
   test_probe_gradients_do_not_grow_with_groups();
