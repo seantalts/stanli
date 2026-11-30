@@ -1,0 +1,280 @@
+// Verify js/worker.js frees all WASM heap buffers, model handles, and function
+// table entries on both success and failure paths, uses structLayout for
+// stanli_model_opts, rejects negative counts, and calls _stanli_constrain only
+// once per draw in live WALNUTS when write_array is not used.
+//
+//   node tests/test_worker_leaks.cjs js/worker.js
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const workerPath = path.resolve(process.argv[2] || "js/worker.js");
+
+function makeMockWasm(overrides = {}) {
+  const buf = new ArrayBuffer(1 << 20);
+  const u8 = new Uint8Array(buf);
+  const f64 = new Float64Array(buf);
+  let nextPtr = 64;
+  const liveAllocs = new Map();
+  const liveModels = new Set();
+  const liveFns = new Map();
+  let nextModel = 100;
+  let nextFn = 1;
+  let constrainCalls = 0;
+  let lastModelOptsSeed = null;
+  let lastModelOptsFastMath = null;
+
+  const alloc = (bytes) => {
+    const n = Math.max(8, Number(bytes));
+    assert(n > 0 && n < (1 << 18), "unexpected malloc size: " + bytes);
+    const ptr = (nextPtr + 7) & ~7;
+    nextPtr = ptr + ((n + 7) & ~7);
+    liveAllocs.set(ptr, n);
+    return ptr;
+  };
+  const writeCString = (ptr, s, maxLen) => {
+    const enc = Buffer.from(s + "\0", "utf8");
+    const n = Math.min(enc.length, maxLen);
+    u8.set(enc.subarray(0, n), ptr);
+    u8[ptr + n - 1] = 0;
+  };
+  const readCString = (ptr) => {
+    let end = ptr;
+    while (u8[end] !== 0) ++end;
+    return Buffer.from(buf, ptr, end - ptr).toString("utf8");
+  };
+
+  const layouts = [
+    ["stanli_model_opts", "seed", 0, 4, 28],
+    ["stanli_model_opts", "threads_per_chain", 4, 4, 28],
+    ["stanli_model_opts", "fast_math", 8, 4, 28],
+    ["stanli_model_opts", "allow_interpreter", 12, 4, 28],
+    ["stanli_model_opts", "execution_report", 16, 4, 28],
+    ["stanli_model_opts", "parallel_write_array", 20, 4, 28],
+    ["stanli_model_opts", "parallel_blas", 24, 4, 28],
+  ];
+  // Static layout table in low memory (not tracked in liveAllocs).
+  const allocStatic = (bytes) => {
+    const ptr = (nextPtr + 7) & ~7;
+    nextPtr = ptr + ((bytes + 7) & ~7);
+    return ptr;
+  };
+  const staticCString = (s) => {
+    const enc = Buffer.from(s + "\0", "utf8");
+    const ptr = allocStatic(enc.length);
+    u8.set(enc, ptr);
+    return ptr;
+  };
+  const layoutTablePtr = allocStatic(20 * layouts.length);
+  for (let i = 0; i < layouts.length; ++i) {
+    const [type, field, offset, fsize, tsize] = layouts[i];
+    const row = new Uint32Array(buf, layoutTablePtr + 20 * i, 5);
+    row[0] = staticCString(type);
+    row[1] = staticCString(field);
+    row[2] = offset;
+    row[3] = fsize;
+    row[4] = tsize;
+  }
+
+  const M = {
+    HEAPF64: f64,
+    _malloc: alloc,
+    _free: (ptr) => {
+      assert(liveAllocs.has(ptr), "double/invalid free: " + ptr);
+      liveAllocs.delete(ptr);
+    },
+    stringToNewUTF8: (s) => {
+      const enc = Buffer.from(s + "\0", "utf8");
+      const ptr = alloc(enc.length);
+      u8.set(enc, ptr);
+      return ptr;
+    },
+    UTF8ToString: readCString,
+    addFunction: (fn) => {
+      const id = nextFn++;
+      liveFns.set(id, fn);
+      return id;
+    },
+    removeFunction: (id) => {
+      assert(liveFns.has(id), "double/invalid removeFunction: " + id);
+      liveFns.delete(id);
+    },
+    _stanli_field_layouts: () => layoutTablePtr,
+    _stanli_n_field_layouts: () => BigInt(layouts.length),
+    _stanli_model_opts_init: (ptr) => {
+      new Uint32Array(buf, ptr, 7).fill(0);
+    },
+    _stanli_model_new_with_opts: (_mir, _data, optsPtr, errPtr, errLen) => {
+      lastModelOptsSeed = new Uint32Array(buf, optsPtr, 1)[0];
+      lastModelOptsFastMath = new Int32Array(buf, optsPtr + 8, 1)[0];
+      if (overrides.failModelNew) {
+        writeCString(errPtr, "bad data json", errLen);
+        return 0;
+      }
+      const id = nextModel++;
+      liveModels.add(id);
+      return id;
+    },
+    _stanli_model_free: (id) => {
+      assert(liveModels.has(id), "double/invalid model_free: " + id);
+      liveModels.delete(id);
+    },
+    _stanli_warnings: () => {
+      const ptr = 8;
+      u8[ptr] = 0;
+      return ptr;
+    },
+    _stanli_n_unconstrained: () => 2n,
+    _stanli_n_constrained: () => 2n,
+    _stanli_wa_n_columns: () => overrides.useWa ? 2n : 0n,
+    _stanli_n_output_columns: () => 2n,
+    _stanli_wa_n_generated_start: () => 2n,
+    _stanli_output_column_name: (_m, i) => {
+      const ptr = 16 + Number(i) * 8;
+      writeCString(ptr, i === 0n ? "x" : "y", 8);
+      return ptr;
+    },
+    _stanli_constrain: (_m, inPtr, outPtr) => {
+      ++constrainCalls;
+      f64[outPtr / 8] = f64[inPtr / 8] + 10;
+      f64[outPtr / 8 + 1] = f64[inPtr / 8 + 1] + 20;
+    },
+    _stanli_wa_seed_chain: () => {},
+    _stanli_wa_row: (_m, inPtr, outPtr) => {
+      if (overrides.failWaRow) return -1;
+      f64[outPtr / 8] = f64[inPtr / 8] + 100;
+      f64[outPtr / 8 + 1] = f64[inPtr / 8 + 1] + 200;
+      return 0;
+    },
+    _stanli_sample_walnuts_stream: (_m, _seed, warmup, samples, _me,
+                                    drawsPtr, cbPtr, _u, errPtr, errLen) => {
+      if (overrides.failWalnuts) {
+        writeCString(errPtr, "walnuts failed", errLen);
+        return -1;
+      }
+      const cb = cbPtr ? liveFns.get(cbPtr) : null;
+      for (let i = 0; i < warmup; ++i) if (cb) cb(i, 1);
+      for (let i = 0; i < samples; ++i) {
+        f64[drawsPtr / 8 + 2 * i] = i;
+        f64[drawsPtr / 8 + 2 * i + 1] = i * 2;
+        if (cb) cb(i, 0);
+      }
+      return 0;
+    },
+    _stanli_run_pathfinder: (_m, _s, _cid, _nd, _dp, _lp, _lpa, _sum,
+                             _cb, _u, errPtr, errLen) => {
+      if (overrides.failPathfinder) {
+        writeCString(errPtr, "pathfinder failed", errLen);
+        return -1;
+      }
+      return 0;
+    },
+    _stanli_exact_lp: () => 1,
+  };
+
+  return {
+    M,
+    assertClean: (label) => {
+      assert.equal(liveAllocs.size, 0, label + ": leaked mallocs: " + liveAllocs.size);
+      assert.equal(liveModels.size, 0, label + ": leaked models: " + liveModels.size);
+      assert.equal(liveFns.size, 0, label + ": leaked functions: " + liveFns.size);
+    },
+    stats: () => ({ constrainCalls, lastModelOptsSeed, lastModelOptsFastMath }),
+  };
+}
+
+async function runWorker(overrides, req) {
+  const mock = makeMockWasm(overrides);
+  const messages = [];
+  const context = vm.createContext({
+    performance,
+    console,
+    onmessage: null,
+    importScripts: (asset) => {
+      if (asset === "stanli.js") context.createStanli = () => Promise.resolve(mock.M);
+      else throw new Error("unexpected asset: " + asset);
+    },
+    postMessage: (msg) => messages.push(msg),
+  });
+  vm.runInContext(fs.readFileSync(workerPath, "utf8"), context);
+  await context.onmessage({ data: req });
+  const finals = messages.filter((m) => m.done || m.error);
+  assert.equal(finals.length, 1);
+  return { final: finals[0], messages, mock };
+}
+
+(async () => {
+  // 1. Model creation error must free errPtr/optsPtr/mirPtr/dataPtr.
+  {
+    const { final, mock } = await runWorker({ failModelNew: true }, {
+      mir: "STANLI5:dummy", dataJson: "{}", seed: 42, fastMath: true,
+      warmup: 2, samples: 4, sampler: "walnuts",
+    });
+    assert.match(final.error, /bad data json/);
+    assert.equal(mock.stats().lastModelOptsSeed, 42);
+    assert.equal(mock.stats().lastModelOptsFastMath, 1);
+    mock.assertClean("failModelNew");
+  }
+
+  // 2. Negative samples / warmup rejected cleanly with zero leaks.
+  {
+    const { final, mock } = await runWorker({}, {
+      mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
+      warmup: 2, samples: -3, sampler: "walnuts",
+    });
+    assert.match(final.error, /non-negative/);
+    mock.assertClean("negativeSamples");
+  }
+
+  // 3. WALNUTS failure frees model, errPtr, drawsPtr, rowPtr, cbPtr.
+  {
+    const { final, mock } = await runWorker({ failWalnuts: true }, {
+      mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
+      warmup: 2, samples: 5, sampler: "walnuts", live: true,
+    });
+    assert.match(final.error, /walnuts failed/);
+    mock.assertClean("failWalnuts");
+  }
+
+  // 4. Pathfinder failure frees optsPtr, reportPtr, cbPtr, drawsPtr, model, errPtr.
+  {
+    const { final, mock } = await runWorker({ failPathfinder: true }, {
+      mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
+      warmup: 0, samples: 5, sampler: "pathfinder",
+    });
+    assert.match(final.error, /pathfinder failed/);
+    mock.assertClean("failPathfinder");
+  }
+
+  // 5. write_array failure frees rowPtr, drawsPtr, model, errPtr.
+  {
+    const { final, mock } = await runWorker({ useWa: true, failWaRow: true }, {
+      mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
+      warmup: 1, samples: 4, sampler: "walnuts", live: true,
+    });
+    assert.match(final.error, /write_array failed/);
+    mock.assertClean("failWaRow");
+  }
+
+  // 6. Live WALNUTS without write_array calls _stanli_constrain ONCE per draw.
+  {
+    const { final, mock } = await runWorker({ useWa: false }, {
+      mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
+      warmup: 3, samples: 5, sampler: "walnuts", live: true,
+    });
+    assert.ok(final.done, "expected done, got: " + JSON.stringify(final));
+    assert.equal(mock.stats().constrainCalls, 5,
+                 "live WALNUTS should call _stanli_constrain once per draw");
+    const cols = new Float64Array(final.done.columns);
+    assert.deepEqual(Array.from(cols), [10, 11, 12, 13, 14, 20, 22, 24, 26, 28]);
+    mock.assertClean("liveWalnutsSingleConstrain");
+  }
+
+  console.log("test_worker_leaks OK");
+})().catch((err) => {
+  console.error("FAIL", err);
+  process.exit(1);
+});

@@ -1,12 +1,35 @@
 # The user-facing API: compile a model, sample it, summarize it.
 
+json_escape <- function(s) {
+  s <- gsub("\\", "\\\\", s, fixed = TRUE)
+  s <- gsub("\"", "\\\"", s, fixed = TRUE)
+  s <- gsub("\b", "\\b", s, fixed = TRUE)
+  s <- gsub("\f", "\\f", s, fixed = TRUE)
+  s <- gsub("\n", "\\n", s, fixed = TRUE)
+  s <- gsub("\r", "\\r", s, fixed = TRUE)
+  gsub("\t", "\\t", s, fixed = TRUE)
+}
+
 json_scalar <- function(x) {
-  if (is.character(x)) return(paste0("\"", x, "\""))
+  if (is.character(x)) {
+    if (is.na(x)) stop("data cannot contain NA", call. = FALSE)
+    return(paste0("\"", json_escape(x), "\""))
+  }
   if (is.logical(x) && !is.na(x)) return(if (x) "1" else "0")
   if (is.nan(x)) return("\"NaN\"")
   if (is.na(x)) stop("data cannot contain NA", call. = FALSE)
   if (is.infinite(x)) return(if (x > 0) "\"Infinity\"" else "\"-Infinity\"")
-  format(x, digits = 17, scientific = FALSE, trim = TRUE)
+  sprintf("%.17g", as.double(x))
+}
+
+prep_data_frames <- function(x) {
+  if (is.data.frame(x)) return(data.matrix(x))
+  if (is.list(x)) {
+    for (i in seq_along(x)) {
+      if (is.list(x[[i]])) x[[i]] <- prep_data_frames(x[[i]])
+    }
+  }
+  x
 }
 
 # Stan's JSON data format, written without a JSON dependency: the values
@@ -20,24 +43,7 @@ json_scalar <- function(x) {
 # JSON reader nests it, so a matrix is an array of rows. NaN goes out as
 # Stan's NaN, but NA is an error, as in cmdstanr.
 to_json <- function(x) {
-  if (is.list(x) && (length(x) == 0L || !is.null(names(x)))) {
-    nms <- names(x)
-    for (i in seq_along(x))
-      if (!is.na(nms[i]) && has_na(x[[i]]))
-        stop("Variable '", nms[i], "' has NA values.", call. = FALSE)
-    return(json_object(x))
-  }
-  if (is.list(x))
-    stop("a data list must have names for every element", call. = FALSE)
-  json_value(x)
-}
-
-# Whether a value holds an NA that is not NaN.
-has_na <- function(x) {
-  if (is.data.frame(x)) x <- data.matrix(x)
-  if (is.list(x)) return(any(vapply(x, has_na, logical(1))))
-  if (!is.numeric(x)) return(anyNA(x))
-  any(is.na(x) & !is.nan(x))
+  .Call("stanli_r_to_json", prep_data_frames(x))
 }
 
 # The data list as cmdstanr 1.0's write_stan_json() writes it, using each
@@ -166,58 +172,6 @@ reader_nest <- function(values, dims) {
   }
   if (!length(values)) return(list())
   visit(0, 1L)
-}
-
-json_object <- function(x) {
-  nms <- names(x)
-  if (length(x) && (is.null(nms) || anyNA(nms) || any(!nzchar(nms))))
-    stop("a list with names must name every element", call. = FALSE)
-  parts <- vapply(seq_along(x), function(i) {
-    paste0("\"", nms[i], "\": ", json_value(x[[i]]))
-  }, character(1))
-  paste0("{", paste(parts, collapse = ", "), "}")
-}
-
-# Whether a list's names are "1", "2", ... in any order, the spelling of a
-# tuple.
-tuple_names <- function(x) {
-  !is.null(names(x)) && length(x) > 0L &&
-    setequal(names(x), as.character(seq_along(x))) && !anyDuplicated(names(x))
-}
-
-json_value <- function(x) {
-  if (is.data.frame(x)) x <- data.matrix(x)
-  if (is.factor(x)) x <- as.integer(x)
-  # CmdStan reads a complex number as the pair [re, im], as cmdstanr writes it.
-  if (is.complex(x)) {
-    parts <- c(Re(x), Im(x))
-    x <- if (is.null(dim(x)) && length(x) == 1L) parts else
-      array(parts, dim = c(if (is.null(dim(x))) length(x) else dim(x), 2L))
-  }
-  if (is.list(x)) {
-    if (tuple_names(x)) return(json_object(x))
-    return(paste0("[", paste(vapply(unname(x), json_value, character(1)),
-                             collapse = ", "), "]"))
-  }
-  shape <- dim(x)
-  if (is.null(shape)) {
-    if (length(x) == 1L) return(json_scalar(x))
-    shape <- length(x)
-  } else if (length(shape) > 1L) {
-    x <- aperm(x, rev(seq_along(shape)))
-  }
-  json_nest(vapply(as.vector(x), json_scalar, character(1)), shape)
-}
-
-json_nest <- function(flat, shape) {
-  if (shape[1L] == 0L) return("[]")
-  if (length(shape) == 1L)
-    return(paste0("[", paste(flat, collapse = ", "), "]"))
-  chunk <- prod(shape[-1L])
-  parts <- vapply(seq_len(shape[1L]), function(i)
-    json_nest(flat[(i - 1L) * chunk + seq_len(chunk)], shape[-1L]),
-    character(1))
-  paste0("[", paste(parts, collapse = ", "), "]")
 }
 
 read_utf8_file <- function(path) {
@@ -1006,20 +960,13 @@ sample_model <- function(model, chains = 4, seed = 1, warmup = 1000,
 
 # The (draw, chain, variable) arrays and the report of a stanli_r_sample run.
 nuts_arrays <- function(res, model) {
-  nchain <- res$chains
-  ndraw <- res$draws
-  ncol <- length(model$columns)
-  # C fills chain-major, column-fastest; R arrays are column-major, so
-  # the dims go (col, draw, chain) and are permuted to the (draw, chain,
-  # variable) layout the posterior package uses.
-  arr <- aperm(array(res$values, dim = c(ncol, ndraw, nchain)), c(2, 3, 1))
+  # C returns (draw, chain, variable) arrays directly so R avoids aperm copies.
+  arr <- res$values
   dimnames(arr) <- list(NULL, NULL, model$columns)
   sc <- .Call("stanli_r_sampler_columns")
-  sarr <- aperm(array(res$stats, dim = c(7L, ndraw, nchain)), c(2, 3, 1))
+  sarr <- res$stats
   dimnames(sarr) <- list(NULL, NULL, sc)
-  uarr <- aperm(array(res$unconstrained,
-                      dim = c(model$n_unconstrained, ndraw, nchain)),
-                c(2, 3, 1))
+  uarr <- res$unconstrained
   list(draws = arr, sampler = sarr, unconstrained = uarr,
        report = list(warmup_seconds = res$warmup_seconds,
                      sampling_seconds = res$sampling_seconds,
@@ -1266,9 +1213,7 @@ as.array.stanli_fit <- function(x, ...) x$draws
 #' @export
 summary.stanli_fit <- function(object, ...) {
   d <- dim(object$draws)
-  # Back to the packed (col, draw, chain) order the C side reads.
-  flat <- as.double(aperm(object$draws, c(3, 1, 2)))
-  st <- .Call("stanli_r_summary", flat,
+  st <- .Call("stanli_r_summary", object$draws,
               as.integer(c(d[2], d[1], d[3])))
   m <- t(st)
   out <- data.frame(variable = object$columns, mean = m[, "mean"],
@@ -1295,10 +1240,8 @@ summary.stanli_fit <- function(object, ...) {
 stanli_diagnose <- function(fit) {
   require_nuts_fit(fit, "stanli_diagnose()")
   d <- dim(fit$draws)
-  flat <- as.double(aperm(fit$draws, c(3, 1, 2)))
-  stats <- as.double(aperm(fit$sampler, c(3, 1, 2)))
-  txt <- .Call("stanli_r_diagnose", flat, as.integer(c(d[2], d[1], d[3])),
-               fit$columns, stats, as.integer(fit$max_depth))
+  txt <- .Call("stanli_r_diagnose", fit$draws, as.integer(c(d[2], d[1], d[3])),
+               fit$columns, fit$sampler, as.integer(fit$max_depth))
   cat(txt)
   invisible(txt)
 }

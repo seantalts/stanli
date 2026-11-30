@@ -342,3 +342,27 @@ test_that("complex data goes out as cmdstanr writes it and gets the runtime's me
                  "complex numbers are not supported yet (in variable z)",
                  fixed = TRUE)
 })
+
+test_that("to_json and json_scalar preserve double precision, reject NA_character_, and escape strings", {
+  big <- c(.Machine$double.xmax, 1e300, -1e-300, 1 / 3)
+  j <- stanli:::to_json(list(x = big))
+  # Must not truncate to 15 digits or fail to round-trip DBL_MAX.
+  expect_match(j, "1.7976931348623157e\\+308")
+  expect_equal(stanli:::json_scalar(.Machine$double.xmax), "1.7976931348623157e+308")
+  expect_error(stanli:::json_scalar(NA_character_), "NA")
+  expect_error(stanli:::to_json(list(s = NA_character_)),
+               "Variable 's' has NA values.", fixed = TRUE)
+  expect_equal(stanli:::json_scalar("a\"b\\c\nd\te"), "\"a\\\"b\\\\c\\nd\\te\"")
+  expect_equal(stanli:::to_json(list(s = "a\"b\\c\nd\te")),
+               "{\"s\": \"a\\\"b\\\\c\\nd\\te\"}")
+  # Large matrix serialized in row-major order without aperm.
+  mat <- matrix(seq_len(2000L * 5L) * 0.25, nrow = 2000L, ncol = 5L)
+  mj <- stanli:::to_json(list(M = mat))
+  expect_true(startsWith(mj, "{\"M\": [[0.25, 500.25, 1000.25, 1500.25, 2000.25],"))
+  skip_without_runtime()
+  m <- stanli_model(code = "
+    data { vector[4] x; }
+    generated quantities { vector[4] out = x; }",
+    data = list(x = big))
+  expect_identical(echo_draw(m, "out"), big)
+})
