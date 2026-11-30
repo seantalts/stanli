@@ -216,7 +216,8 @@ int make_inplace_updates(Graph& g, const std::vector<int>& roots) {
       if (!routes_only)
         for (int j = 0; j < op.n_in; ++j) value_reader[op.in[j]] = 1;
       mark_fresh_output(op.out);
-      if (g.forward_only && op.out >= 0 && !g.slots[op.out].is_param)
+      if (g.forward_only && op.out >= 0 && !g.slots[op.out].is_param &&
+          !g.slots[op.out].pinned && !existing_inplace)
         output_safe_producer[op.out] = 1;
       if (op.out2 >= 0) output_safe_producer[op.out2] = 0;
       continue;

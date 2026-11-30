@@ -1,0 +1,186 @@
+{
+  "identity": {
+    "config": {
+      "bench": "/Users/xitrium/agy/stanli/build-rel/bench_grad",
+      "build_timeout": 900.0,
+      "cmdstan": "/Users/xitrium/agy/stanli/deps/cmdstan",
+      "corpus": "all",
+      "filter": "",
+      "gradient_timeout": 60.0,
+      "measure_ms": 40,
+      "models": "mlumr_survival_mspline_relaxed,mlumr_survival_relaxed,multi_occupancy,sw_acat,sw_acat_cs,sw_ar,sw_arma,sw_asymlaplace",
+      "pdb": "/Users/xitrium/agy/stanli/deps/posteriordb",
+      "points": 10,
+      "rounds": 6,
+      "stanc": "/Users/xitrium/agy/stanli/deps/stanc3/stanc-pinned",
+      "stancflags": "",
+      "vectorize_probe": "/Users/xitrium/agy/stanli/deps/stanc3/embed/ca97a660f0075697/stanli-vectorize-probe",
+      "warmup_ms": 20
+    },
+    "executables": {
+      "bench": "aa7892f684c592fad74a8c8d02e43a7c27837e0380a76cfcc75cfc0d279b1a3e",
+      "stanc": "42b4b57363d05b99e61e2df42b852f948ed92bfc651bcb2ca2ea721e29757873",
+      "vectorize_probe": "a33d6d2323d6348ec8fb218e7e743371f2339f93c0e4863562b014bae26c7c03"
+    },
+    "inputs": {
+      "mlumr_survival_mspline_relaxed": {
+        "collection": "mlumr",
+        "data": "5a5eefbdebad298afe2dfb5d797d28ff506093844014e8ccf94349ff2adb92d7",
+        "gradient_count": 63346,
+        "point_source": "reference_run",
+        "points_sha256": "d8b725af3a77afef612b42f4f822b789c291945f94c4503641febca580009248",
+        "reference_sha256": "2e3b40521ebffd2fc9fea530f5ba0fffe23d8e69fd83f2d85369cd8244f1f3d2",
+        "stan": "d57a839054932060140929572de66c74e2258c6e6433cf889fe7a92a0ee3f828"
+      },
+      "mlumr_survival_relaxed": {
+        "collection": "mlumr",
+        "data": "c0561491e025c49a91996ab3e92eaef7a2315df6a1c1ddb895f23ba30a7286f2",
+        "gradient_count": 96894,
+        "point_source": "reference_run",
+        "points_sha256": "d2383fe962fa4e9b611eea1217886ea39ea97d853efee99ee5ff5a02246be932",
+        "reference_sha256": "b7a29b9bfa12437442e3dff6dded72591f60315ff6d5ade979239321cc0f878f",
+        "stan": "fcaeda0f0a6204321954e77de5adeb564c23d530de6ec48fe0eb578845e93cf1"
+      },
+      "multi_occupancy": {
+        "collection": "posteriordb",
+        "data": "455d722d60b508fc799ed5e2ab666831b55d905ad219272173491fd8cc132eff",
+        "gradient_count": 98886,
+        "point_source": "reference_run",
+        "points_sha256": "4b5c011c0ff96990259a1a9fa2b87fdb51cf34d61e12392c2bbece111da05000",
+        "reference_sha256": "7ba3e6b50a0d754386f5e9052b1e93b7f14926e6a0b3a8d40cf553c8defb2012",
+        "stan": "2da8b97338d43107b8c9d97500ca3b9f526891ad6ace2eb11715c06c2c45b052"
+      },
+      "sw_acat": {
+        "collection": "brms",
+        "data": "232718751ed3be160fe7a5dae73393a9383c7221ae5fe6d856fa8cc7121c683b",
+        "gradient_count": 12184,
+        "point_source": "reference_run",
+        "points_sha256": "3a490411be9c2f3fed4637cb14d9933f574dfe614b222fd6afd85868ba856270",
+        "reference_sha256": "8c3c20f6bc418cf7b60070447ca334de5eae885b8ea7b6db4bfabe67e5a4451b",
+        "stan": "cb6c07601c73a474150234de7a6df53234fe6015c90a39e048b7076634521eb2"
+      },
+      "sw_acat_cs": {
+        "collection": "brms",
+        "data": "968475350f51e88fed4377e17e5a249ca9b19276cb8f1e6cb5e83ab146313188",
+        "gradient_count": 18278,
+        "point_source": "reference_run",
+        "points_sha256": "3dc3a7574c0c24d837a4358f134033ea8a4a85f4f0ef9823181bd36207d09425",
+        "reference_sha256": "f8a4ae7936072df301c9100445238cbb752ff1f4498b238d2b2f76fcb3c6efe6",
+        "stan": "59cafd9120618e6b5a90d0b8a1b0bc81586ab6dc8c40394a2ea1b2809756d68f"
+      },
+      "sw_ar": {
+        "collection": "brms",
+        "data": "c1a41815ff60e17dbec3df57e80ef9d49463614a753e799c1b552511a9c8a741",
+        "gradient_count": 10370,
+        "point_source": "reference_run",
+        "points_sha256": "457b61a9da131236fce0bd90c2b49de42f32b74d39ac9ba4e380090f99626dbc",
+        "reference_sha256": "10712262b50760a3598bdcdb3a3cdf6c42df217014533cf0115d4a1ee25727ac",
+        "stan": "f890b755822ff211e6f3e67b907a44b2ac4e897f988b30fade82a6ecdd2bc8b9"
+      },
+      "sw_arma": {
+        "collection": "brms",
+        "data": "6d481a76b3014f2ed8b0ac6e2e5411a615e99bcd7289c5b8165b8d1343e9d3bf",
+        "gradient_count": 42235,
+        "point_source": "reference_run",
+        "points_sha256": "a4e672fcbd8c37f5822409282159bc2f81f4916fa89a41ab66edee3fad359fec",
+        "reference_sha256": "c58ea3c819cb7d28a0ef9706fec1ace6b75d48e6728a6f4057d967de70c0d284",
+        "stan": "69a8efd10664e6730895e582898052366191132f721860d1f52f3c977c336cb9"
+      },
+      "sw_asymlaplace": {
+        "collection": "brms",
+        "data": "fbf8dde1ba34cea9bc1279238045799a8468c23e040034504ad30ae590e6d446",
+        "gradient_count": 23396,
+        "point_source": "reference_run",
+        "points_sha256": "371108123a7225f8151346558f36faa81b515b60b796b569f57f842a8084fa51",
+        "reference_sha256": "bbb1e2b4f0b97d4edc9b1965529446110b37ed45763002137e5869487497ecdb",
+        "stan": "2e6eca41d5d5c1cbb2a5fec1fad726d316e75dcd2d88b3c141f46af38f2c1a29"
+      }
+    },
+    "machine": {
+      "host": "SeansMacStudio",
+      "logical_cpus": 32,
+      "platform": "macOS-26.6.2-arm64-arm-64bit",
+      "processor": "arm"
+    },
+    "points_file_sha256": "83a1ae8640c7e7bd326a2d5ea333410c71236cc3d1ddc3fe69e278e8ecab9233",
+    "protocol": "stanli-corpus-v6",
+    "reference_settings": {
+      "chains": 1,
+      "delta": 0.8,
+      "draws": 1000,
+      "max_depth": 10,
+      "points": 10,
+      "save_warmup": true,
+      "seed": 1,
+      "timeout_s": 1800,
+      "warmup": 1000
+    },
+    "sources": {
+      "harnesses/corpus_bench.py": "b7eca9c458f195ee45d40cd49845f8e11d1090bea40ee827dd0a2ce454292b2f",
+      "tools/bench_cmdstan_grad.cpp": "eb4ef7c0bb27aac34a189f605af5ed0ea0869928293ce5f0aa1793a3a782536f",
+      "tools/bench_grad.cpp": "34751df32fcde1b53bbc0e116d0942f21b0910cdadb3ac9286eb268ca8d73ce8",
+      "tools/benchmark_timer.hpp": "08c7b09589d126d78b91b8f81e53b8f772f58dbcdc906bad9ca70397d13181d4",
+      "tools/cmdstan_ref.py": "d71b5355fb3267ce8b4d14e546f79bbcc707ee86c271a83c68d29010d36699c9",
+      "tools/corpus_inventory.py": "da5ff2e20ef1d7c3e11378b95dd476bd53e50f28bc564c4bf29817dadc4476d9",
+      "tools/verify_refs.py": "fb04f46307f0fe400b74d654e0bfd18d977da6b258c8138140bda1d7177e40d9"
+    },
+    "stanli_source": {
+      "head": "43d722b1cde643311ebcb8853d032bb44ef3dbca",
+      "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "threads": {
+      "MKL_NUM_THREADS": "1",
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "STAN_NUM_THREADS": "1",
+      "VECLIB_MAXIMUM_THREADS": "1"
+    },
+    "toolchains": {
+      "build_environment": {
+        "CC": null,
+        "CFLAGS": null,
+        "CPPFLAGS": null,
+        "CXX": null,
+        "CXXFLAGS": null,
+        "LDFLAGS": null,
+        "MAKEFLAGS": null
+      },
+      "clang_sha256": "b8763cf250e607a778bb4603cecb5b90338814d0a3dfcba0d57b1de242f610e9",
+      "cmdstan": {
+        "head": "d3d5df6a22565edbe13edbd4eb40762cc8c5a4d6",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "libraries": {
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_cvodes.a": "9aa4a3b2e3ff7e1b3281c996e17efe9727725bc9a3601ba6ea11df4f7ce4bcd5",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_idas.a": "c64889af6f4af7d0ca36a339f9ada3ff17064850ff02d3ba6cb6ced3eb402128",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_kinsol.a": "be1c15f5568bbb2162be73cb185cc3310e166ada427d37face4ba019e458eb06",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_nvecserial.a": "b29e993db2c01df43967e90fe0e303fab608615ad122975f15c942abf99701bc",
+        "stan/lib/stan_math/lib/tbb/libtbb.dylib": "6400fabf2cf64f52cd2c76c5638ab728958a60fa173094661f688cf43825ef01",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc.dylib": "63a8c9a4bf7f8afe8b272345b17dd121ccdeedfccbc3c0bb66ddf018e124ea78",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc_proxy.dylib": "eaabe9d39f05652040f2c1c374f569ef4156bbcc92836af72b2ba6a441ffb51a"
+      },
+      "math": {
+        "head": "5252d51d47c1d5e78005fc043ad996fad6dd8da8",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stan": {
+        "head": "a6806ef8477a7b5f65b27449ec33528c162bc024",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stanli_fmt": {
+        "head": "40626af88bd7df9a5fb80be7b25ac85b122d6c21",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stanli_math": {
+        "head": "5252d51d47c1d5e78005fc043ad996fad6dd8da8",
+        "tracked_diff_sha256": "a46ab8328d3da9cfaa9b5787dc73261f9f96d46bf6a935d1af1e1aed6a8040eb"
+      },
+      "stanli_stan": {
+        "head": "a6806ef8477a7b5f65b27449ec33528c162bc024",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  },
+  "run_id": "d601f3619b260b78",
+  "started_utc": "2026-11-30T22:17:25Z"
+}

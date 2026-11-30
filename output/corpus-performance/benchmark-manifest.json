@@ -1,25 +1,25 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/claud/stanrt/.worktrees/bench-0290/build-rel/bench_grad",
+      "bench": "/Users/xitrium/agy/stanli/build-rel/bench_grad",
       "build_timeout": 900.0,
-      "cmdstan": "/Users/xitrium/claud/stanrt/.worktrees/bench-0290/deps/cmdstan",
+      "cmdstan": "/Users/xitrium/agy/stanli/deps/cmdstan",
       "corpus": "all",
       "filter": "",
       "gradient_timeout": 60.0,
       "measure_ms": 40,
-      "pdb": "/Users/xitrium/claud/stanrt/.worktrees/bench-0290/deps/posteriordb",
+      "pdb": "/Users/xitrium/agy/stanli/deps/posteriordb",
       "points": 10,
       "rounds": 6,
-      "stanc": "/Users/xitrium/claud/stanrt/.worktrees/bench-0290/deps/stanc3/stanc-pinned",
+      "stanc": "/Users/xitrium/agy/stanli/deps/stanc3/stanc-pinned",
       "stancflags": "",
-      "vectorize_probe": "/Users/xitrium/claud/stanrt/.worktrees/bench-0290/deps/stanc3/embed/61f48fe52bd26037/stanli-vectorize-probe",
+      "vectorize_probe": "/Users/xitrium/agy/stanli/deps/stanc3/embed/ca97a660f0075697/stanli-vectorize-probe",
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "d0dc0a6325d1af1d1b4d0664e4882046b46f6783c16bf6548089424ac20d6ae5",
-      "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
-      "vectorize_probe": "80f6fa6a5cf4891bd669bff07190817c0f33bd69e09946b4ddcd10fa32814f24"
+      "bench": "aa7892f684c592fad74a8c8d02e43a7c27837e0380a76cfcc75cfc0d279b1a3e",
+      "stanc": "42b4b57363d05b99e61e2df42b852f948ed92bfc651bcb2ca2ea721e29757873",
+      "vectorize_probe": "a33d6d2323d6348ec8fb218e7e743371f2339f93c0e4863562b014bae26c7c03"
     },
     "inputs": {
       "2pl_latent_reg_irt": {
@@ -328,6 +328,23 @@
         "reference_sha256": "618127a8ccce8f89f4cb45171dd6d109c93d8b39e14e36eb941d5ffa12a4f8a2",
         "stan": "aa713e50a5154ab9efda30f2b5fe320d6a77510434ff73cef6708cbf72d1fae8"
       },
+      "bayesdfa_dfa": {
+        "collection": "bayesdfa",
+        "data": "3c98d5c636121a97033430e88b737c67e52818e917e6e0a78bee14cb175566a1",
+        "gradient_count": 170891,
+        "point_source": "reference_run",
+        "points_sha256": "022c8e0d7afde630b9307ca1c3560a69f0a53f5241b6b220f42e53274f2a284f",
+        "reference_sha256": "596defcbd110f4d1c31e309ec446be77b8ffe276a022abf3730d660b74733a3e",
+        "stan": "4b553e775035a3965f9500391355ba9d10a385a0d9e9d9e8a15590e0eb4fc363"
+      },
+      "bayesdfa_dfa_gp": {
+        "collection": "bayesdfa",
+        "data": "5893400fe1151dd5da90a55c1f6b4cc066c6b6a0d0d71e7bcd53b55bae357493",
+        "gradient_count": 5000,
+        "point_source": "fixed",
+        "reference_sha256": "d21a5f8440acedc6b086b74556efa03dbf709acf7a7561472bc6692b6947c5d2",
+        "stan": "4b553e775035a3965f9500391355ba9d10a385a0d9e9d9e8a15590e0eb4fc363"
+      },
       "beeguts_guts_sd": {
         "collection": "beeguts",
         "data": "f517f301749b6439b48ee7350aff75062ce596fc1f9b2e5a4016388042f54933",
@@ -345,6 +362,22 @@
         "points_sha256": "517fa5706130cabf8abc23d8ad4242ca174a1d647dbdf0057142810a6c4f9343",
         "reference_sha256": "4d858b6403ff4fbc9e473c15a6fc0a6cbc12b3418e0b06d4c3f3968c4656b16b",
         "stan": "e6407c4391ab11c0b59f17f3a04132df87aa69b7dae459e173036f16f9e8b161"
+      },
+      "bmgarch_bekk_arma": {
+        "collection": "bmgarch",
+        "data": "37e07556c5b80501c129f76c8ab182a405680be1af39e5605c9f03a9544380a6",
+        "gradient_count": 5000,
+        "point_source": "fixed",
+        "reference_sha256": "95f25d9cca48596ecce4af0d8f1ca0042bc1152a4c2e69f3922d6d636538c165",
+        "stan": "70c7401c636683fc8151269d8c462a9c3b8ab08cfa2ab768bddeda63fe61f47f"
+      },
+      "bmgarch_ccc": {
+        "collection": "bmgarch",
+        "data": "cd8d19fcfb9c494af1ea5d688f533df49d162e9e7713cb499c332f7d6d69250e",
+        "gradient_count": 5000,
+        "point_source": "fixed",
+        "reference_sha256": "7b218d367d60ef5db9f32a1093bec14df37caab7a3d3bc01339edbfbecd0ba71",
+        "stan": "106071b457448e17e0f9f7e29900ca274db65a65993f83c5d743fe6d84d555dc"
       },
       "bones_model": {
         "collection": "posteriordb",
@@ -1278,6 +1311,210 @@
         "reference_sha256": "c1f00f460e971efc1c7c111b61b0fa1905152718f461e16315b0b304644a6e89",
         "stan": "57ecf8c23635b06215995f8ce60b63d4a90696abceac3cea06d419fc7e75954d"
       },
+      "examplemodels_arch1": {
+        "collection": "examplemodels",
+        "data": "4b8df5f716ba77083590ef928375e3c1de657b07a2f52ca3f373db47c1199f02",
+        "gradient_count": 13837,
+        "point_source": "reference_run",
+        "points_sha256": "d036687325e825413a5f8d380eb34f69998d49bf07d74b34ca1f08aa338ad1ab",
+        "reference_sha256": "7bdc2da990ac182bf867e9d3527207228149c72a4d60503fe7e07d722a396a18",
+        "stan": "64c34747a5924a1dc8cd3d9587ce58564bb5c186043c431fd1565f466faec80c"
+      },
+      "examplemodels_cjs_cov_raneff": {
+        "collection": "examplemodels",
+        "data": "efb3288782f474f210087e4070af22802c44612fa70fbf5288af17d519c0c093",
+        "gradient_count": 47477,
+        "point_source": "reference_run",
+        "points_sha256": "95bcf0ee484cc0eedc5a37903364188164785f511d20f0f0a9eaa8e0d3b957c0",
+        "reference_sha256": "3353e2c3b5165b5e33170fc8d4e74216274e5a4c59b0fd089450404c5f9f3663",
+        "stan": "e8d3fdf865ebdc4c75a35f432f2ab0fb793796af870b818accd23f425c2ea175"
+      },
+      "examplemodels_cjs_mnl_ran": {
+        "collection": "examplemodels",
+        "data": "23f2a2c6fe5ce96c430a2776af49f10ceb2ad2534082dfaa24006d6ed30b107a",
+        "gradient_count": 5000,
+        "point_source": "fixed",
+        "reference_sha256": "32ec73a840f79ee72afe0ca9c6d2afc77b4ebb7d944e13a4122185f5c101ac18",
+        "stan": "57262f6466453a56f0ba7f6d1d2a4541772a4e5ced3cd41881051182405526c5"
+      },
+      "examplemodels_covid_sens_spec": {
+        "collection": "examplemodels",
+        "data": "fe819ab8fe1d8d03a1125f56b69dd1fd83beb973f0f0444d8bfd9817867b24ce",
+        "gradient_count": 51037,
+        "point_source": "reference_run",
+        "points_sha256": "c4a224ef6965a3e809c0a2504e11f881f2af60c72106f2e2322b0019b66d3a2e",
+        "reference_sha256": "35eca293a95d02280a25832d81bfe6e5bba5d0c41c416aa9a1b5781b5312bd76",
+        "stan": "81459c68a45c6012402d2ef8635a6ebdd49641030362db8c50e1eb91229f48bc"
+      },
+      "examplemodels_dlm_fx_equicorr": {
+        "collection": "examplemodels",
+        "data": "fb0365d188817a894644d71d9fc1cdb59022e1e1981abb871cefea1c861ea410",
+        "gradient_count": 28500,
+        "point_source": "reference_run",
+        "points_sha256": "7aa7c05c31802b9b5c61884aa24d5d917676c589f6c033372f1edfb6808423f3",
+        "reference_sha256": "a30c75b78e80ae8bcc5709f45fd5c83a7477b5e4f7f6902e40ee4ac50ab74006",
+        "stan": "be54d61d52cef94f3a28734f4f3112a805bb42bc934d4ad93205aa78bad5598e"
+      },
+      "examplemodels_dlm_fx_factor": {
+        "collection": "examplemodels",
+        "data": "23d9f9bbdf058b99eed4df71610ff14cf295b7c9a87216fa06d5553f6b1dc841",
+        "gradient_count": 19024,
+        "point_source": "reference_run",
+        "points_sha256": "30ea95df604be1cbac109f84708e5f737ffccaf8048d44a23c33d6f80710afba",
+        "reference_sha256": "ac7c072dce34b15bca659c050ae7959fb790fb94ec715212468795326b7d638b",
+        "stan": "7091ed7a53662cc3174332da899756e54e8b94b33bea1b0415bd3d35415d0655"
+      },
+      "examplemodels_dlm_nile": {
+        "collection": "examplemodels",
+        "data": "665172c11e6ea69ba77671248cb4c1debc33e5392297ff8c28b96842f8f22cfe",
+        "gradient_count": 10058,
+        "point_source": "reference_run",
+        "points_sha256": "babd47897ba6a5f5a8ed0fe8c51dd1b2c1846fed3714909244fb90e0c511da40",
+        "reference_sha256": "3826b93a5b9834f1f138f54cd1338ee478ac8b9575788ff90c934a47a1760207",
+        "stan": "b1a39933bc9e9229ca0d434455243d840e9fab63874c61ef4ddd33c73b3ae83f"
+      },
+      "examplemodels_gp_fit_multi_output": {
+        "collection": "examplemodels",
+        "data": "222d527cdbc3f520e0eed56d67e88dd1aee0149df25235cbecb9fedfaece43ac",
+        "gradient_count": 333516,
+        "point_source": "reference_run",
+        "points_sha256": "0e999256f0d48e188ccbfab646cb56749685b32d1ad4937deb67f7b1d5dd9913",
+        "reference_sha256": "42996af9d772931fb40312c8ad857e9d04ed0acea6cd6117b1cf347a996b3516",
+        "stan": "140b865489df4f6058d5d0a04c16ea4502049c6509c61a2c79c62714b8085b31"
+      },
+      "examplemodels_hmm_marginal": {
+        "collection": "examplemodels",
+        "data": "fcbe94adde2ddf621291e3f2c83459ff6fbed8598c4d012233d844fdd93ab0e4",
+        "gradient_count": 5000,
+        "point_source": "fixed",
+        "reference_sha256": "f57f97bd9f6ca963a1b64bb1affeb942ff04e445a083b04881dc76b94a6f18db",
+        "stan": "dfebf600dc8cb783abbfd8381121402ccc213314aed60d67b1b167b21ec0b33b"
+      },
+      "examplemodels_irt_1pl_hier": {
+        "collection": "examplemodels",
+        "data": "d7e2cfe606ff341c2d60aea695065a023b3b96494e24f8b1949b1bf9149df784",
+        "gradient_count": 27287,
+        "point_source": "reference_run",
+        "points_sha256": "71cc68a8b4bc7d9bb5287598d860c4465a8c823dd6b6bfcf7e28270b3dd087cf",
+        "reference_sha256": "870a3e2d3ae51787453ed522ad7a8c5e350963d59bed0d209d09a96e70c322f2",
+        "stan": "8777be04e7e9cc4667cd1b1d95139a4d75bca82b68806d5c33e51eda6d69f93f"
+      },
+      "examplemodels_irt_multilevel": {
+        "collection": "examplemodels",
+        "data": "27498d10f807d6118372c4d16fb34be7e3e78f49086e51f5c05df4035f1ff4f8",
+        "gradient_count": 887139,
+        "point_source": "reference_run",
+        "points_sha256": "7f5aa455ed75fe3b01f8e4a413561fd8f739f8c9a6cb0b5ad984727caa5e2939",
+        "reference_sha256": "d09482e40ca9a0dab5ba2d2dc0820f1021276e731cb5a2e846c4d57d6be71569",
+        "stan": "f0feb8460f81170e69277f6ad9608be9cc87d8f3c3050c4be1cf1fee6f2c9210"
+      },
+      "examplemodels_kidney": {
+        "collection": "examplemodels",
+        "data": "640353df66fb1504b61bd89ba700c396fff21536cef834e13cc55d03c23db0ad",
+        "gradient_count": 183171,
+        "point_source": "reference_run",
+        "points_sha256": "f182fac499ec0577b64073e1d1b2f1f65e4d76e13edb6b222720535097c4e7db",
+        "reference_sha256": "e2e281b2f8b4114629977171ad103613661303e9b5429e78b0cbc906f054aca5",
+        "stan": "f9a38123929fd6da3517f6305813a3a5dd42984e81dbd61aa88799327cb6e98a"
+      },
+      "examplemodels_mr_ss": {
+        "collection": "examplemodels",
+        "data": "09b84ba6ab212560b281fb81710a60a22fca2c28b7747e6673c9d630f407692b",
+        "gradient_count": 9589,
+        "point_source": "reference_run",
+        "points_sha256": "8b74281aaff30935fbc08a4053cc17d2d2302e8aa8011916b40ad16d012134b6",
+        "reference_sha256": "f8c357952b74162a9aacc7a924cc6e4c9cac12d01eb19ab08fa7eb9f4adb55f0",
+        "stan": "859cfb84a208bf8835a36aa17471a9dec1ab16a840159a7d8eb74485f4d8e075"
+      },
+      "examplemodels_ms": {
+        "collection": "examplemodels",
+        "data": "d86f1415327c720ac8d7e6744bd9fe90f36392579e650daf806e0acf85f8accf",
+        "gradient_count": 27350,
+        "point_source": "reference_run",
+        "points_sha256": "05f8d702cb48c5b14708ab58a35882974c9caad52c3bf5e928c7391ebc961afc",
+        "reference_sha256": "58d11cff604b07b5686d70e82574fac4cb35017d3395a8a373b09b02d05702c2",
+        "stan": "0970a780df0b6fe1888368b39b120180da3756a6d624a5b5f7a5e5f728f9368f"
+      },
+      "examplemodels_ode_one_comp_mm": {
+        "collection": "examplemodels",
+        "data": "f2d86af8c59c20a0695c389e81467971fafdcd066458ddb8bd71019b9691c84b",
+        "gradient_count": 21554,
+        "point_source": "reference_run",
+        "points_sha256": "ec4bf1623878d59c0a8c900e7131e0ee62d9cf307e2a50b5ebb9d8e6dd145e67",
+        "reference_sha256": "9825418944f616e8069ad71058e61fcdde6b938047587b58e1a150761ce5fed4",
+        "stan": "b820d37230de26f03e4da509c1424253a369668261530dd6c2aef2cf4e0c04c9"
+      },
+      "examplemodels_probit_multi_good": {
+        "collection": "examplemodels",
+        "data": "ba233fa2b12437f6bcf1326462a888a45861f6840c32298ed31ef5280a7596b6",
+        "gradient_count": 5000,
+        "point_source": "fixed",
+        "reference_sha256": "ddee6d12ce62787bc437206de54571c010c8cdf80929172b2d25a20edb26250d",
+        "stan": "378d53e701807e3479632d0e7e7ced077fe2bdfceb602e86b5baefa93a0c55be"
+      },
+      "examplemodels_radon_group": {
+        "collection": "examplemodels",
+        "data": "ee8ba0435a619c35e00377e619f3f3288fa6ad8d5fd6d184b531ca2577495eed",
+        "gradient_count": 244020,
+        "point_source": "reference_run",
+        "points_sha256": "a638590d9450c5cdba96f06134d2017a23f6c3a11d9068eb5c9a841e2378640e",
+        "reference_sha256": "e30390a493918e89921f2a559d3f5743295447078d0a030f914740f4a5870465",
+        "stan": "4d4a9e50d44e5425ce54f2f74242ca6f267336d31e6b8a8ab252f17bb16b2569"
+      },
+      "examplemodels_roaches_overdispersion": {
+        "collection": "examplemodels",
+        "data": "a1e10c36d65c65eca168439e213108228ea649fe7faf0fc13845044d1582812f",
+        "gradient_count": 1445945,
+        "point_source": "reference_run",
+        "points_sha256": "5948ac3601d990fde713dc3dca8e2f590f8e340480228fecb97ee0af3e982e88",
+        "reference_sha256": "47ee89c16d3aff6875e4e0a530b0f5808d5a91cc7e8d1ed36e28d53c7d246207",
+        "stan": "0e5671b817bda564e30c29a4f2524fc56ec8f87ef527c23f88a1cde958f67fce"
+      },
+      "examplemodels_ssm": {
+        "collection": "examplemodels",
+        "data": "a25f8803f5fc226cef2e61d78f148c30ed342417bf29b60a2c2ef1612641a632",
+        "gradient_count": 186169,
+        "point_source": "reference_run",
+        "points_sha256": "1e2f5f578da00bd9a4270b2e5a7c350802d3e079a59b07e660610215ffb96d04",
+        "reference_sha256": "4536b90b233c7416ebbb5d4b86880dd88bf39f7c565e75e01a57904c8079bae1",
+        "stan": "5d125129cd1b904a3384041980626e7e6638e5f17275481182e8b32b23121fe9"
+      },
+      "examplemodels_stagnant2": {
+        "collection": "examplemodels",
+        "data": "ecac9234b88c8d1aa5168c423ebdbb9e9c11adb0d003b09d23bf51b057a4a352",
+        "gradient_count": 56736,
+        "point_source": "reference_run",
+        "points_sha256": "f9d778a8d97e950b913bae4c95e0854e90fbba9654de47dd85dd0559ac6025a3",
+        "reference_sha256": "903bd2125ec8dcc49d66dd6cf3b51881397ecd6aaf56028ab4c818420e766306",
+        "stan": "5600076b4b3a9bd1ca78a03defd3e18f7f5f8ea98b828da98d1ed9aafe3058b6"
+      },
+      "examplemodels_stochvol_optimized": {
+        "collection": "examplemodels",
+        "data": "d8085a68a10523f193e312ac89da9c6aaf6b07d9253da4e54be25fc1d7f6d4e1",
+        "gradient_count": 99244,
+        "point_source": "reference_run",
+        "points_sha256": "39e58e8d65a21ca9582ae74c5c233f2b21a22bb1dcd2977c2d46eb4a346fa6d2",
+        "reference_sha256": "f1ccc149d0e0fb0de52e36dca0891f1405a83679cf21014122ada5fc60782f5b",
+        "stan": "3357e1655dfbadf203ce5a3f19e4f0a045993a364d7da6426513e586c2e261c4"
+      },
+      "examplemodels_sum_to_zero_binomial": {
+        "collection": "examplemodels",
+        "data": "a713da5820c6e1d1123ce8c31b8f7f37201ab93ca721af826c1bc35d43d49b3f",
+        "gradient_count": 27949,
+        "point_source": "reference_run",
+        "points_sha256": "0a38e188f0754703e6f21ec94c9e644f2079dbf39f997b58107928db6fa7bff6",
+        "reference_sha256": "11dc0ef8d7cdc81328aff9b0dbca6935f59535fe25eaf4e78aa5077359fbf616",
+        "stan": "8e633707d3133d3018a5c8bea29a8d045db59a52b897d71a2fa079587f7d9e9a"
+      },
+      "examplemodels_sur": {
+        "collection": "examplemodels",
+        "data": "4ccc695463dbae5949c5257a2b451fe81569333f42e56a3d7adf598242ff3658",
+        "gradient_count": 30182,
+        "point_source": "reference_run",
+        "points_sha256": "1b4e7135c99b7f6ed77be0858d748e778b8d2b0edfd89c9318b6c4a41be65ceb",
+        "reference_sha256": "fb1101b8e9c53e6485d0b87cc4a1785463a23bda47063aafdfd533770d800f4a",
+        "stan": "99d500d27414d3056d64ba0f2c87afb3f5802546aefb10db27596c7b231c604d"
+      },
       "extra_hurdle_poisson": {
         "collection": "rethinking",
         "data": "a144c17a202c4d0a89fc889770562f40b0d458c7ae0ab3d0a244e308c19201a8",
@@ -1331,6 +1568,42 @@
         "points_sha256": "5a4ca203a3d36c66abb4a515af555acd80f4db78677d276c4230d3c9e68fdb0a",
         "reference_sha256": "eb51e1a8c5fde118c730f3ede8524f906320ef6792a5f8f3560476bdbeb4f66c",
         "stan": "4ffc84d7cd04d241e6f20a0e088833f577a6a69b0533e971fcc752f8adf12bf1"
+      },
+      "hbayesdm_dd_hyperbolic": {
+        "collection": "hbayesdm",
+        "data": "a16893a189f64fdc7e1e3188749a8299ef21fff70e234b5d74b07eb53769fe9e",
+        "gradient_count": 54224,
+        "point_source": "reference_run",
+        "points_sha256": "e76fa2980339bb1483e176f52893db48123974fcb67dbee039b423fbe4959f2b",
+        "reference_sha256": "9ff8d43fd189a4786daa39ae496cd065400d37e5ab038f594f1bf9484189f005",
+        "stan": "efa6626ea5b026b234055e10a2a135e219806660287fff5523c0b35b4b41ca72"
+      },
+      "hbayesdm_gng_m4": {
+        "collection": "hbayesdm",
+        "data": "667f5d1f3ade6e866f47a2104917d374ebc7d9aa4267d636dd90b36a9af70e65",
+        "gradient_count": 67726,
+        "point_source": "reference_run",
+        "points_sha256": "e45ebbd2ca91363df02ddf67d3e37b56c5331601ce2d75d4081963c565e61689",
+        "reference_sha256": "5313e3364d272e31311fad7a53ae2540ccfc309241ecbe781da81d9163fe8942",
+        "stan": "c7c805de439c42438fa1b95f2eee3e120f3c0944cfe357049f4c81b056bf8bcb"
+      },
+      "hbayesdm_igt_pvl_delta": {
+        "collection": "hbayesdm",
+        "data": "c24f11504106d25a1436480b06eca20ef355a42a8035f9de35c7c4f953a0e2af",
+        "gradient_count": 112161,
+        "point_source": "reference_run",
+        "points_sha256": "c96f3e9c72f32b5761c6e306886082098416a0dbff8b8fcc725d842542329024",
+        "reference_sha256": "13ebfe33205815f877e1e9cded212e21d1ed3a770e528bf4381669f470899553",
+        "stan": "4f7aad1c967f3b87d3885b77d5241ff9cab2207f8a8f25d4c96cc3231b75bc6a"
+      },
+      "hbayesdm_prl_rp": {
+        "collection": "hbayesdm",
+        "data": "fbefe4d246b152f9ba3ec1adf2114fcddc484adc84bbe2fd9d12c3f464ba4696",
+        "gradient_count": 49598,
+        "point_source": "reference_run",
+        "points_sha256": "bd6eff1087c428ee3e8ca8576afc2a7cade846a2cab78bce294326c60e092689",
+        "reference_sha256": "ac23f4b999f2c3df5724aedd6d235d999a80c315ee631e83171dc19aa48956ad",
+        "stan": "b41c7641de03d42c961e729ec2d19ac48f3396eefec87d29921a57393d074872"
       },
       "hdbayes_lm_npp": {
         "collection": "hdbayes",
@@ -2725,6 +2998,60 @@
         "reference_sha256": "d23e6cb9a272a602469af66063c985ad53acbd3d9ca11585967ca4c74a16d563",
         "stan": "6c845fcee0e9e5a49508c5b3395bb09613495b2773d93dbeef9f72664ce10e57"
       },
+      "stanguide_changepoint": {
+        "collection": "stanguide",
+        "data": "5d90c127d7d76e61de481b31d281e5222cd52c54ddc5cc5fe3fc62adb723e508",
+        "gradient_count": 7047,
+        "point_source": "reference_run",
+        "points_sha256": "b2596251417ba3e81b312d3bd75db4db374f27739be9843d6f8a0b66f3f12505",
+        "reference_sha256": "0b6dd5a86f54d0ba6c940d66f2612fa31adcaf98d04ef616eaf46ddcd67683e8",
+        "stan": "58e774dbd264a6c23e9257ea73dfbf970273db5d2a5933ad155c55e5d01c771d"
+      },
+      "stanguide_cjs_history": {
+        "collection": "stanguide",
+        "data": "f95a1453dbd39b6a0340a472e825fd81383c36bbd3af2048e28364f6247251d1",
+        "gradient_count": 60804,
+        "point_source": "reference_run",
+        "points_sha256": "11159094eb94068d26b0d3d83695584f84d7f64c0e7752b38a8133090cbedf05",
+        "reference_sha256": "a9665fdb4682bcfabaa2f12de62b4a2bcc20e8dec905e04cec969f83930b3109",
+        "stan": "ad3fc062d3a974f277ef9edd1c0ba9c50532555ac8f9e55169726d69972b046f"
+      },
+      "stanguide_copula": {
+        "collection": "stanguide",
+        "data": "d3b9481b555a382f5229e0ede7b94976b25d80c9febff66af1076f7247a5f972",
+        "gradient_count": 13535,
+        "point_source": "reference_run",
+        "points_sha256": "e03db8bc52609a5ef857ef705c13761de56c1626299e491df08639e06af5f1d5",
+        "reference_sha256": "5e60c3530316c082b9f7a4efb68d9cd269a2e5e715bf6d589963701c23932fcd",
+        "stan": "91fa8bd9602f82efe85f7d4feabe3773d2afac94b8231aa69fcb063d7020b55f"
+      },
+      "stanguide_integrate_1d_normal": {
+        "collection": "stanguide",
+        "data": "2725c019e3a29b8e17474972473758e4880b686eb101e4a3d29d7c90e5133073",
+        "gradient_count": 23768,
+        "point_source": "reference_run",
+        "points_sha256": "6eded7f9ab57a2f88498d6c4a139880db1cfffbce018cf4b91024ab6c6ee37fc",
+        "reference_sha256": "90f2d11aa45e2bebfed624cc774a6c48473f45dc293a4005e18dc6bfc2ce13fc",
+        "stan": "27d55b619d5adc1cdc49f848157dce5a4ddb0ff1dddb422cb99d84b3500d2e4b"
+      },
+      "stanguide_map_rect_logistic": {
+        "collection": "stanguide",
+        "data": "23d9244d425fd76d31239cca2da8bb3381085a2685b92fca87140175001881a6",
+        "gradient_count": 8490,
+        "point_source": "reference_run",
+        "points_sha256": "fca2fbe0d09fdc7b19f95e1357cacf5c834b1c575c52296d5b5907c0fc26d297",
+        "reference_sha256": "b975deeed5e1ac239287faa71d40936589f54321f13ebd06b99e5cd25e2a749b",
+        "stan": "9a7149eb8d97aa68430391c3895fb72fb5e8964e4dbf6eca95c5483b0209ff4f"
+      },
+      "stanguide_ode_adjoint": {
+        "collection": "stanguide",
+        "data": "c2461f59e66e77e40c1719f01cb23777d578a20f7050afdbc85ff0f090850fa6",
+        "gradient_count": 23430,
+        "point_source": "reference_run",
+        "points_sha256": "bdb606df4c11ab81dc887ab16c8fad6e2e5aab183de8cbd345c3ecfcf88af5f1",
+        "reference_sha256": "f10c24a0fdcf4bc3b320c7f3946ddb444ae6ed4fab585507ebb92bf6753d6fd8",
+        "stan": "41fa5c12821ff8afa505612dc63187f8202608708eff3bd80fade0267f118e8b"
+      },
       "state_space_stochastic_level_stochastic_seasonal": {
         "collection": "posteriordb",
         "data": "c48362b036a8bcff8d5be24e20cb7ffc026d243736d7b04d5b89376bf01e02dd",
@@ -3202,6 +3529,24 @@
         "reference_sha256": "735a2444f8c2d3317ede704ad84b5a41ef956080d38c2ee832684204ccc9625f",
         "stan": "69da0792ba895ba3d8b68a82de799b92789affbdc3b5ff7e5650c2ef12eaa2c5"
       },
+      "walker_rw1_model": {
+        "collection": "walker",
+        "data": "91da9da799fa81f8e3dabbcec2ec247d78bbd25cfabce7596aefc49c4fafd392",
+        "gradient_count": 16897,
+        "point_source": "reference_run",
+        "points_sha256": "6506dcd3ed26e8444072277588d48b96ecb7f825f863c72a76f0768124377aba",
+        "reference_sha256": "3ac7194872ac7bba645ca612ce0c0526a9f2e583057831d75ba7b9007bfa4ec5",
+        "stan": "98aa8d1021416f93247a3abf679da192ad408db0e1e3d3937585c45fe13ec2ef"
+      },
+      "walker_rw1_model_naive": {
+        "collection": "walker",
+        "data": "5093679e1766b0a3f2405cc701d585c58d4ed1fca6e2a7353ff3e679c4cdccef",
+        "gradient_count": 453368,
+        "point_source": "reference_run",
+        "points_sha256": "69bb0d916bb2442f781ba8d84e6f8c53bf5b8be74f729266f7c176e5d0a53e8d",
+        "reference_sha256": "e893839d4ba44ff3a9d609a46d129df2910b217123b3f362bc7bb374422ae659",
+        "stan": "3cf85a1cc9f9d3c78014b39e6aa7074a834a2f11d018ec3e7e4219dcf8d3d136"
+      },
       "wells_daae_c_model": {
         "collection": "posteriordb",
         "data": "dfa61ec04d9785a0b811553d1366221fd75f509b0c308275cd314df2cc2b879c",
@@ -3285,12 +3630,12 @@
       }
     },
     "machine": {
-      "host": "Seans-Mac-Studio.local",
+      "host": "SeansMacStudio",
       "logical_cpus": 32,
       "platform": "macOS-26.6.2-arm64-arm-64bit",
       "processor": "arm"
     },
-    "points_file_sha256": "dff8488b2a13a2609e61457ee899ee7b9b604503b92a0c555a7288a23db512ac",
+    "points_file_sha256": "83a1ae8640c7e7bd326a2d5ea333410c71236cc3d1ddc3fe69e278e8ecab9233",
     "protocol": "stanli-corpus-v6",
     "reference_settings": {
       "chains": 1,
@@ -3306,14 +3651,14 @@
     "sources": {
       "harnesses/corpus_bench.py": "b7eca9c458f195ee45d40cd49845f8e11d1090bea40ee827dd0a2ce454292b2f",
       "tools/bench_cmdstan_grad.cpp": "eb4ef7c0bb27aac34a189f605af5ed0ea0869928293ce5f0aa1793a3a782536f",
-      "tools/bench_grad.cpp": "ef60ac8fd89886397c6c6a7b072db20b52f849ce1a3d1cee12c2bd6d9af30b95",
+      "tools/bench_grad.cpp": "34751df32fcde1b53bbc0e116d0942f21b0910cdadb3ac9286eb268ca8d73ce8",
       "tools/benchmark_timer.hpp": "08c7b09589d126d78b91b8f81e53b8f772f58dbcdc906bad9ca70397d13181d4",
-      "tools/cmdstan_ref.py": "059099bf6f1786f8e5ed7c2c64ad0dfd25aafaa75b18056b6427690bb9b2968d",
-      "tools/corpus_inventory.py": "61c775e1b05b367e4b37c8aed7af583da8b8c80b4de3035ea718a87c215205b7",
-      "tools/verify_refs.py": "c4127018c6e51e53aa3b916263ceff9e40624a217661f0e0ca6cd505d8a17d2b"
+      "tools/cmdstan_ref.py": "d71b5355fb3267ce8b4d14e546f79bbcc707ee86c271a83c68d29010d36699c9",
+      "tools/corpus_inventory.py": "da5ff2e20ef1d7c3e11378b95dd476bd53e50f28bc564c4bf29817dadc4476d9",
+      "tools/verify_refs.py": "fb04f46307f0fe400b74d654e0bfd18d977da6b258c8138140bda1d7177e40d9"
     },
     "stanli_source": {
-      "head": "29602320eb084eed320faa10216a3f915c163440",
+      "head": "43d722b1cde643311ebcb8853d032bb44ef3dbca",
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
@@ -3339,13 +3684,13 @@
         "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       },
       "libraries": {
-        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_cvodes.a": "3c7398013f7c7c2d271be1107495b4af3fa6c91ce4b276987e7da589c1b3a9ab",
-        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_idas.a": "c4fa89a1f841cba924769baf133fa60cd0fac4a94c1c3bfd247664600de62ca7",
-        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_kinsol.a": "9c277256b65e09dc5b77e26ccf9c967cbd612c7f86f9334e334ed1678c19a2b7",
-        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_nvecserial.a": "d1ea28ff4d38bb0e14febc427c257e67141451399ceb3a4f70ad348cfb2e60f3",
-        "stan/lib/stan_math/lib/tbb/libtbb.dylib": "3e1261fbe451cdfd7eddb0c93507065128c8ab02d4fcbbbfb20385a61f6f5289",
-        "stan/lib/stan_math/lib/tbb/libtbbmalloc.dylib": "9a6247602224ac8e233f06e381e38be4797a8120c9944828eeba971e75c5879f",
-        "stan/lib/stan_math/lib/tbb/libtbbmalloc_proxy.dylib": "0aba46a96c6c38bb32f8a7aa43dfd8d0b9aa1bc8537a1160d22b566dc8304e21"
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_cvodes.a": "9aa4a3b2e3ff7e1b3281c996e17efe9727725bc9a3601ba6ea11df4f7ce4bcd5",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_idas.a": "c64889af6f4af7d0ca36a339f9ada3ff17064850ff02d3ba6cb6ced3eb402128",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_kinsol.a": "be1c15f5568bbb2162be73cb185cc3310e166ada427d37face4ba019e458eb06",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_nvecserial.a": "b29e993db2c01df43967e90fe0e303fab608615ad122975f15c942abf99701bc",
+        "stan/lib/stan_math/lib/tbb/libtbb.dylib": "6400fabf2cf64f52cd2c76c5638ab728958a60fa173094661f688cf43825ef01",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc.dylib": "63a8c9a4bf7f8afe8b272345b17dd121ccdeedfccbc3c0bb66ddf018e124ea78",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc_proxy.dylib": "eaabe9d39f05652040f2c1c374f569ef4156bbcc92836af72b2ba6a441ffb51a"
       },
       "math": {
         "head": "5252d51d47c1d5e78005fc043ad996fad6dd8da8",
@@ -3369,6 +3714,6 @@
       }
     }
   },
-  "run_id": "c08b96efbdcf4d78",
-  "started_utc": "2026-11-19T20:43:23Z"
+  "run_id": "7ef7852b6476e031",
+  "started_utc": "2026-11-30T21:35:26Z"
 }

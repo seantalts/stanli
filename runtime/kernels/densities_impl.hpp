@@ -431,6 +431,23 @@ inline void logistic_cdf_fused_fwd(KernelCtx& ctx) {
   const double* y = ctx.in[0].data;
   const double* mu = ctx.in[1].data;
   const double* sig = ctx.in[2].data;
+  {
+    int64_t expected = 1;
+    bool mismatch = false;
+    for (int64_t len : {ny, nmu, nsig}) {
+      if (len == 1) continue;
+      if (expected == 1)
+        expected = len;
+      else if (len != expected)
+        mismatch = true;
+    }
+    if (mismatch) {
+      stan::math::check_consistent_sizes(
+          fn, "Random variable", Eigen::Map<const Eigen::VectorXd>(y, ny),
+          "Location parameter", Eigen::Map<const Eigen::VectorXd>(mu, nmu),
+          "Scale parameter", Eigen::Map<const Eigen::VectorXd>(sig, nsig));
+    }
+  }
   for (int64_t i = 0; i < ny; ++i)
     stan::math::check_not_nan(fn, "Random variable", y[i]);
   for (int64_t i = 0; i < nmu; ++i)
@@ -454,11 +471,13 @@ inline void logistic_cdf_fused_fwd(KernelCtx& ctx) {
   if (y_act && ny == 1) dy[0] = 0.0;
   if (mu_act && nmu == 1) dmu[0] = 0.0;
   if (sig_act && nsig == 1) dsig[0] = 0.0;
-  for (int64_t i = 0; i < ny; ++i) {
-    if (y[i] == stan::math::NEGATIVE_INFTY) {
-      ctx.out.data[0] = IsCcdf ? 0.0 : stan::math::NEGATIVE_INFTY;
-      *connected = 0.0;
-      return;
+  if constexpr (!IsCcdf) {
+    for (int64_t i = 0; i < ny; ++i) {
+      if (y[i] == stan::math::NEGATIVE_INFTY) {
+        ctx.out.data[0] = stan::math::NEGATIVE_INFTY;
+        *connected = 0.0;
+        return;
+      }
     }
   }
   double P = 0.0;
@@ -468,6 +487,14 @@ inline void logistic_cdf_fused_fwd(KernelCtx& ctx) {
   const int64_t ssig = nsig == 1 ? 0 : 1;
   for (int64_t n = 0; n < N; ++n) {
     const double yn = y[n * sy];
+    if constexpr (IsCcdf) {
+      if (yn == stan::math::NEGATIVE_INFTY) {
+        if (y_act && ny > 1) dy[n] = 0.0;
+        if (mu_act && nmu > 1) dmu[n] = 0.0;
+        if (sig_act && nsig > 1) dsig[n] = 0.0;
+        continue;
+      }
+    }
     if (yn == stan::math::INFTY) {
       if constexpr (IsCcdf) {
         ctx.out.data[0] = stan::math::NEGATIVE_INFTY;
@@ -537,6 +564,11 @@ inline void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
   const int64_t nn = ctx.n_idata, nl = ctx.in[0].len;
   const int* nv = ctx.idata;
   const double* lam = ctx.in[0].data;
+  if (nn != 1 && nl != 1 && nn != nl) {
+    stan::math::check_consistent_sizes(
+        fn, "Random variable", Eigen::Map<const Eigen::VectorXi>(nv, nn),
+        "Rate parameter", Eigen::Map<const Eigen::VectorXd>(lam, nl));
+  }
   for (int64_t i = 0; i < nl; ++i)
     stan::math::check_nonnegative(fn, "Rate parameter", lam[i]);
   double* dlam = ctx.scratch;
@@ -566,8 +598,8 @@ inline void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
     const double log_p = std::log(stan::math::gamma_q(n_val + 1.0, l_val));
     P += log_p;
     if (l_act) {
-      // Use stan::math::lgamma (not std::lgamma) so MinGW/Windows matches
-      // Stan Math's Boost lgamma fallback bit-for-bit.
+      // Match Stan Math's exact formula (using stan::math::lgamma for MinGW
+      // parity), preserving bitwise parity with stan::math::poisson_lcdf.
       const double g = -std::exp(n_val * std::log(l_val) - l_val -
                                  stan::math::lgamma(n_val + 1.0) - log_p);
       if (nl > 1)

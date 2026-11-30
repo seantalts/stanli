@@ -1595,58 +1595,61 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
             "stanli_hessian needs a model, a point, lp and a Hessian buffer");
     return 1;
   }
-  // Keep the lent autodiff stack alive past the catch block so interrupt
-  // recovery does not dereference a null ChainableStack::instance_.
-  const HandleStack stack(*m);
+  // Keep the lent autodiff stack alive past the inner catch block so interrupt
+  // recovery does not dereference a null ChainableStack::instance_, while the
+  // outer try ensures OOM during stack construction never crosses extern "C".
   try {
-    const int64_t n = m->ex->n_params();
-    stanli::detail::ServiceHooks hooks;
-    if (poll != nullptr)
-      hooks.poll = [poll, poll_user] { return poll(poll_user) != 0; };
-    const stanli::detail::ServiceModel model(*m->ex, hooks);
-    model.check_interrupt();
-    // Central finite differences of direct double gradients: matches
-    // stan::math::internal::finite_diff_hessian_auto's stepsize and
-    // symmetrization without 2n+1 nested reverse-mode var tapes.
-    Eigen::VectorXd g(n);
-    const double value = model.value_and_gradient(q, g.data());
-    std::vector<double> x_temp((size_t)n);
-    if (n > 0) std::copy_n(q, n, x_temp.data());
-    std::vector<double> epsilons((size_t)n);
-    std::vector<double> g_plus((size_t)n * (size_t)n);
-    std::vector<double> g_minus((size_t)n * (size_t)n);
-    for (int64_t i = 0; i < n; ++i) {
-      epsilons[(size_t)i] = stan::math::finite_diff_stepsize(q[i]);
-      x_temp[(size_t)i] = q[i] + epsilons[(size_t)i];
-      (void)model.value_and_gradient(x_temp.data(),
-                                     g_plus.data() + (size_t)i * (size_t)n);
-      x_temp[(size_t)i] = q[i];
-    }
-    for (int64_t i = 0; i < n; ++i) {
-      x_temp[(size_t)i] = q[i] - epsilons[(size_t)i];
-      (void)model.value_and_gradient(x_temp.data(),
-                                     g_minus.data() + (size_t)i * (size_t)n);
-      x_temp[(size_t)i] = q[i];
-    }
-    for (int64_t i = 0; i < n; ++i) {
-      for (int64_t j = i; j < n; ++j) {
-        const double hij = (g_plus[(size_t)j * (size_t)n + (size_t)i] -
-                            g_minus[(size_t)j * (size_t)n + (size_t)i]) /
-                               (4.0 * epsilons[(size_t)j]) +
-                           (g_plus[(size_t)i * (size_t)n + (size_t)j] -
-                            g_minus[(size_t)i * (size_t)n + (size_t)j]) /
-                               (4.0 * epsilons[(size_t)i]);
-        hessian[(size_t)i * (size_t)n + (size_t)j] = hij;
-        hessian[(size_t)j * (size_t)n + (size_t)i] = hij;
+    const HandleStack stack(*m);
+    try {
+      const int64_t n = m->ex->n_params();
+      stanli::detail::ServiceHooks hooks;
+      if (poll != nullptr)
+        hooks.poll = [poll, poll_user] { return poll(poll_user) != 0; };
+      const stanli::detail::ServiceModel model(*m->ex, hooks);
+      model.check_interrupt();
+      // Central finite differences of direct double gradients: matches
+      // stan::math::internal::finite_diff_hessian_auto's stepsize and
+      // symmetrization without 2n+1 nested reverse-mode var tapes.
+      Eigen::VectorXd g(n);
+      const double value = model.value_and_gradient(q, g.data());
+      std::vector<double> x_temp((size_t)n);
+      if (n > 0) std::copy_n(q, n, x_temp.data());
+      std::vector<double> epsilons((size_t)n);
+      std::vector<double> g_plus((size_t)n * (size_t)n);
+      std::vector<double> g_minus((size_t)n * (size_t)n);
+      for (int64_t i = 0; i < n; ++i) {
+        epsilons[(size_t)i] = stan::math::finite_diff_stepsize(q[i]);
+        x_temp[(size_t)i] = q[i] + epsilons[(size_t)i];
+        (void)model.value_and_gradient(x_temp.data(),
+                                       g_plus.data() + (size_t)i * (size_t)n);
+        x_temp[(size_t)i] = q[i];
       }
+      for (int64_t i = 0; i < n; ++i) {
+        x_temp[(size_t)i] = q[i] - epsilons[(size_t)i];
+        (void)model.value_and_gradient(x_temp.data(),
+                                       g_minus.data() + (size_t)i * (size_t)n);
+        x_temp[(size_t)i] = q[i];
+      }
+      for (int64_t i = 0; i < n; ++i) {
+        for (int64_t j = i; j < n; ++j) {
+          const double hij = (g_plus[(size_t)j * (size_t)n + (size_t)i] -
+                              g_minus[(size_t)j * (size_t)n + (size_t)i]) /
+                                 (4.0 * epsilons[(size_t)j]) +
+                             (g_plus[(size_t)i * (size_t)n + (size_t)j] -
+                              g_minus[(size_t)i * (size_t)n + (size_t)j]) /
+                                 (4.0 * epsilons[(size_t)i]);
+          hessian[(size_t)i * (size_t)n + (size_t)j] = hij;
+          hessian[(size_t)j * (size_t)n + (size_t)i] = hij;
+        }
+      }
+      *lp = value;
+      if (grad != nullptr) std::copy_n(g.data(), n, grad);
+      return 0;
+    } catch (const stanli::detail::Interrupted&) {
+      if (stan::math::empty_nested()) stan::math::recover_memory();
+      if (interrupted != nullptr) *interrupted = 1;
+      return 0;
     }
-    *lp = value;
-    if (grad != nullptr) std::copy_n(g.data(), n, grad);
-    return 0;
-  } catch (const stanli::detail::Interrupted&) {
-    if (stan::math::empty_nested()) stan::math::recover_memory();
-    if (interrupted != nullptr) *interrupted = 1;
-    return 0;
   } catch (const std::exception& e) {
     put_err(err, err_len, e.what());
     return 1;

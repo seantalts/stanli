@@ -1159,8 +1159,19 @@ class VectorizedCatalogTests(VectorizedFixture):
         with self.assertRaisesRegex(ValueError, "Stanli run"):
             self.render()
 
-    def test_every_default_model_needs_a_cmdstan_source(self):
+    def test_subset_of_default_models_renders_and_unknown_or_empty_is_rejected(self):
+        from tools.corpus_table import render_vectorized_sections
         del self.combined["cmdstan_runs"]["failed"]
+        rendered = self.render()
+        self.assertIn("1 of 2 models in the default run", rendered)
+        self.assertIn("| `good` | 4x |", rendered)
+        self.assertNotIn("`failed`", rendered)
+        sections = render_vectorized_sections(self.vector, self.root / "default")
+        self.assertIn("1 of 2 models covered by the earlier vectorized CmdStan runs", sections["runs"])
+        self.combined["cmdstan_runs"]["unknown"] = "old"
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            self.render()
+        self.combined["cmdstan_runs"] = {}
         with self.assertRaisesRegex(ValueError, "inventory"):
             self.render()
 
@@ -1185,6 +1196,8 @@ class VectorizedCatalogTests(VectorizedFixture):
     def test_stanli_checkouts_may_differ_from_reused_run(self):
         self.default[0]["identity"]["toolchains"]["stanli_math"] = {"tracked_diff_sha256": "new"}
         self.sources["old"][0]["identity"]["toolchains"]["stanli_math"] = {"tracked_diff_sha256": "old"}
+        self.default[0]["identity"]["toolchains"]["libraries"] = {"libtbb.dylib": "new"}
+        self.sources["old"][0]["identity"]["toolchains"]["libraries"] = {"libtbb.dylib": "old"}
         self.assertIn("| `good` | 4x |", self.render())
         self.sources["old"][0]["identity"]["toolchains"]["clang_sha256"] = "other"
         with self.assertRaisesRegex(ValueError, "toolchain"):
