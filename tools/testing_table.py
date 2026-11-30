@@ -175,7 +175,7 @@ def render_corpus_table(rows):
 def accuracy_stats(rows):
     """Counts over the measured distances from the 80-digit values."""
     out = {}
-    worse_models, worse_values = set(), 0
+    worse_models, worse_gt5_models, worse_values = set(), set(), 0
     closer = collections.Counter()
     values = 0
     for kind in KINDS:
@@ -194,10 +194,14 @@ def accuracy_stats(rows):
             if record.get("worse_count"):
                 worse_models.add(model)
                 worse_values += record["worse_count"]
+                if any(w["stanli"] - w["cmdstan"] > 5.0
+                       for w in record.get("worse", ())):
+                    worse_gt5_models.add(model)
     out["testing_scored_values"] = f"{values:,}"
     out["testing_values_stanli_closer"] = f"{closer['stanli']:,}"
     out["testing_values_cmdstan_closer"] = f"{closer['cmdstan']:,}"
     out["testing_worse_models"] = str(len(worse_models))
+    out["testing_worse_gt5_models"] = str(len(worse_gt5_models))
     out["testing_worse_values"] = f"{worse_values:,}"
     return out
 

@@ -1752,9 +1752,9 @@
     },
     "examplemodels_ms": {
      "grad[1]": {
-      "bound": 93,
-      "closer": "stanli",
-      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 32, CmdStan 61 scaled ULP from the true value; stanli is at least as close to it"
+      "bound": 94,
+      "closer": "cmdstan",
+      "reason": "measured on Darwin arm64; 80-digit reference at point 0: stanli 32, CmdStan 61 scaled ULP, but at point 2 stanli is 52.4 vs CmdStan 5.4 scaled ULP from the true value"
      },
      "grad[2]": {
       "bound": 19,
@@ -11139,31 +11139,6 @@
     }
    },
    "examplemodels_ms": {
-    "grad[1]": {
-     "bound": 53,
-     "method": "fd",
-     "platform": "Darwin arm64",
-     "points": {
-      "0": {
-       "grad[1]": {
-        "scale": 208.16286110092824,
-        "value": "208.162861100926500161906257881530296055405355232516538"
-       }
-      },
-      "1": {
-       "grad[1]": {
-        "scale": 236.79669135924757,
-        "value": "236.7966913592462168675778074366432351304055668015338462"
-       }
-      },
-      "2": {
-       "grad[1]": {
-        "scale": 229.80425982786718,
-        "value": "229.8042598278673373967194339911006786749379637333458981"
-       }
-      }
-     }
-    },
     "grad[2]": {
      "bound": 7,
      "method": "fd",

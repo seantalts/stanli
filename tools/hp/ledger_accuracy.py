@@ -408,6 +408,10 @@ def truth_entry(model, label, entries, h, ref, got):
         # movement than the limit on the distance from CmdStan does.
         return None, ("stanli is %d scaled ULP from the true value at some point, more than "
                       "its bound of %d from CmdStan" % (bound, entries[label]["bound"]))
+    for (p, n), (ds_p, dc_p) in sorted(dist.items()):
+        if n in points.get(str(p), {}) and ds_p > dc_p + 5.0:
+            return None, ("stanli is worse than CmdStan at point %d (%s: stanli %.1f vs "
+                          "CmdStan %.1f scaled ULP from truth)" % (p, n, ds_p, dc_p))
     return {"bound": bound,
             "method": "fd" if v.entry_kind(label) == "grad" else "direct",
             "platform": v.native_platform(), "points": points}, None

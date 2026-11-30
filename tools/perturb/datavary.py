@@ -123,7 +123,7 @@ def perturbations(an):
             set_column(data, name, j, [col[0]] * len(col))
             out.append(("constant_column", label, None, data))
             d = an.decls[name]
-            if bound_allows(d, 0.0):
+            if bound_allows(d, 0.0, an.data):
                 data = copy.deepcopy(an.data)
                 set_column(data, name, j, [0.0] * len(col))
                 out.append(("zero_column", label, None, data))
@@ -142,8 +142,24 @@ def quantize(col, levels):
     return [min(picks, key=lambda p: abs(p - x)) for x in col]
 
 
-def bound_allows(d, x):
-    lo, hi = scale._float_bound(d.lower), scale._float_bound(d.upper)
+def _resolve_bound(expr, data):
+    if expr is None:
+        return None, True
+    val = scale._float_bound(expr)
+    if val is not None:
+        return val, True
+    if data is not None:
+        key = expr.strip()
+        if key in data and isinstance(data[key], (int, float)) and not isinstance(data[key], bool):
+            return float(data[key]), True
+    return None, False
+
+
+def bound_allows(d, x, data=None):
+    lo, lo_ok = _resolve_bound(d.lower, data)
+    hi, hi_ok = _resolve_bound(d.upper, data)
+    if not lo_ok or not hi_ok:
+        return False
     return (lo is None or lo <= x) and (hi is None or x <= hi)
 
 

@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 // The AVX2 objects' static initializers are moved to the section
 // avx2_init_array at build time (objcopy, see CMakeLists.txt) so the loader
@@ -71,9 +72,12 @@ bool want_avx2() {
 }
 
 void run_avx2_initializers() {
-  for (StanliInitFn* f = __start_avx2_init_array;
-       f && f < __stop_avx2_init_array; ++f)
-    (*f)(0, nullptr, nullptr);
+  static std::once_flag once;
+  std::call_once(once, [] {
+    for (StanliInitFn* f = __start_avx2_init_array;
+         f && f < __stop_avx2_init_array; ++f)
+      (*f)(0, nullptr, nullptr);
+  });
 }
 
 }  // namespace
