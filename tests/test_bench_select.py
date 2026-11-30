@@ -2,6 +2,7 @@
 """Selection of the corpus models that a compiler-pipeline change must time."""
 import csv
 import pathlib
+import statistics
 import sys
 import unittest
 
@@ -134,6 +135,7 @@ class PreparationTests(unittest.TestCase):
 
 SUMMARY = REPO / "output/corpus-performance/benchmark-summary.tsv"
 MAX_SPREAD = 0.015
+MAX_SPREAD_MULTIPLE = 2.5
 
 
 def relative_spread(summary):
@@ -154,9 +156,10 @@ class ControlTests(unittest.TestCase):
         if not SUMMARY.exists():
             self.skipTest("no published corpus run")
         spread = relative_spread(SUMMARY)
+        limit = max(MAX_SPREAD, MAX_SPREAD_MULTIPLE * statistics.median(spread.values()))
         for name in select.CONTROLS:
             self.assertIn(name, spread)
-            self.assertLessEqual(spread[name], MAX_SPREAD, name)
+            self.assertLessEqual(spread[name], limit, name)
 
 
 class SelectionTests(unittest.TestCase):

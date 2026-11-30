@@ -314,11 +314,11 @@ wheel embedded the compiler shipped a `stanli-compile.exe` helper instead.
   these, <!--gen:corpus_bitwise-->55<!--/gen--> match bitwise. The worst
   relative error is <!--gen:corpus_worst-->7.1e-13<!--/gen-->. See
   [TESTING.md](https://github.com/seantalts/stanli/blob/main/TESTING.md).
-- Speed: in the benchmark run of <!--gen:benchmark_date-->2026-11-19<!--/gen-->,
+- Speed: in the benchmark run of <!--gen:benchmark_date-->2026-11-30<!--/gen-->,
   we timed gradients in both stanli and CmdStan
-  for <!--gen:corpus_n_grad-->362<!--/gen--> of <!--gen:benchmark_models-->363<!--/gen-->
-  models. The median gradient is <!--gen:corpus_median-->2.16x<!--/gen-->
-  faster than CmdStan's, and <!--gen:corpus_at_par-->346<!--/gen--> models are
+  for <!--gen:corpus_n_grad-->398<!--/gen--> of <!--gen:benchmark_models-->402<!--/gen-->
+  models. The median gradient is <!--gen:corpus_median-->2.22x<!--/gen-->
+  faster than CmdStan's, and <!--gen:corpus_at_par-->374<!--/gen--> models are
   at least as fast. See
   [docs/benchmarks.md](https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md).
 - Source and issues: [github.com/seantalts/stanli](https://github.com/seantalts/stanli).

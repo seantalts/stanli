@@ -516,7 +516,7 @@ def _run_artifacts(directory, allow_filter=False):
 
 def _cmdstan_toolchain(identity):
     return {key: value for key, value in (identity.get("toolchains") or {}).items()
-            if not key.startswith("stanli_")}
+            if key != "libraries" and not key.startswith("stanli_")}
 
 
 REUSE_SOURCES = ("tools/bench_cmdstan_grad.cpp", "tools/benchmark_timer.hpp")
@@ -565,8 +565,8 @@ def combined_vectorized_rows(root=VECTORIZED_ROOT, default_root=DEFAULT_ROOT):
         raise ValueError("Stanli run differs from the default run")
     sources = combined.get("cmdstan_runs", {})
     inputs = default["identity"]["inputs"]
-    if set(sources) != set(inputs):
-        raise ValueError("Vectorized CmdStan inventory must cover every default input")
+    if not sources or not set(sources) <= set(inputs):
+        raise ValueError("Vectorized CmdStan inventory must be a non-empty subset of default inputs")
     runs = {}
     for run_id in sorted(set(sources.values())):
         rows, manifest, details = _run_artifacts(root / "cmdstan-runs" / run_id, allow_filter=True)
@@ -577,6 +577,8 @@ def combined_vectorized_rows(root=VECTORIZED_ROOT, default_root=DEFAULT_ROOT):
     output, statuses = [], {}
     for row in default_rows:
         model = row["model"]
+        if model not in sources:
+            continue
         cmdstan_rows, manifest, details = runs[sources[model]]
         if model not in details or manifest["identity"]["inputs"].get(model) != inputs[model]:
             raise ValueError(f"Vectorized/default input hashes differ: {model}")
@@ -615,8 +617,11 @@ def _vectorized_sources(rows, manifests):
 
 
 def _vectorized_intro(rows, manifests, default):
+    total = len(default["identity"]["inputs"])
+    coverage = (f" This comparison covers {len(rows)} of {total} models in the default run."
+                if len(rows) < total else "")
     return (f"Stanli timings are from the default run `{_catalog_cell(default['run_id'])}`. "
-            f"{_vectorized_sources(rows, manifests)} Each ratio is CmdStan's median gradient time "
+            f"{_vectorized_sources(rows, manifests)}{coverage} Each ratio is CmdStan's median gradient time "
             f"divided by Stanli's, each averaged over {default['identity']['config']['points']} "
             "evaluation points.\n\n")
 
@@ -658,7 +663,11 @@ def render_vectorized_sections(root=VECTORIZED_ROOT, default_root=DEFAULT_ROOT):
         f"more than {VECTORIZED_CHANGE:.0%} on {smaller + larger} of {len(pairs)} models: it shrinks on "
         f"{smaller} and grows on {larger}. These {VECTORIZED_TOP} models change most, in how many times "
         "faster Stanli's gradient is:\n\n" + "\n".join(table))
-    runs = "Stanli timings in the loop-vectorization comparison are from the default run. " + _vectorized_sources(rows, manifests)
+    total = len(default_rows)
+    scope = (f" ({len(rows)} of {total} models covered by the earlier vectorized CmdStan runs)"
+             if len(rows) < total else "")
+    runs = (f"Stanli timings in the loop-vectorization comparison are from the default run{scope}. "
+            + _vectorized_sources(rows, manifests))
     return {"summary": summary, "runs": runs}
 
 
