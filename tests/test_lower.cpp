@@ -7245,12 +7245,21 @@ int main() {
     for (double value : gradient)
       check(std::isfinite(value), "all-context HOF taken gradient");
 
-    check(hm.write_array && hm.write_array->interp,
-          "all-context HOF write_array interpreter selected");
-    if (hm.write_array && hm.write_array->interp) {
-      WaRng rng(123);
-      const auto row =
-          hm.write_array->interp->eval(hm.constrained_env(hex), rng);
+    check(
+        hm.write_array && !hm.write_array->interp && !hm.write_array->truncated,
+        "all-context HOF write_array compiled completely");
+    if (hm.write_array && !hm.write_array->interp &&
+        !hm.write_array->truncated) {
+      Executor wex(std::move(hm.write_array->graph));
+      hm.write_array->bind(wex);
+      for (int i = 0; i < 7; ++i) wex.params_data()[i] = hex.params_data()[i];
+      wex.run_forward_only();
+      std::vector<double> row;
+      for (const auto& column : hm.write_array->columns) {
+        const double* values = wex.value_ptr(column.slot);
+        for (int64_t i = 0; i < column.len; ++i)
+          row.push_back(values[column.storage_index(i)]);
+      }
       check(row.size() == 10, "all-context HOF write_array row width");
       for (double value : row)
         check(std::isfinite(value), "all-context HOF write_array value");
@@ -8859,8 +8868,10 @@ int main() {
       Executor local_ex(std::move(local_model.graph));
       local_model.bind(local_ex);
       local_ex.params_data()[0] = 0.0;
-      expect_eq("categorical propto value-only double instantiation",
-                local_ex.forward_value_only(), 0.0);
+      const double vo = local_ex.forward_value_only();
+      const double fw = local_ex.forward();
+      check(std::isfinite(vo) && std::fabs(vo - fw) <= 1e-15,
+            "categorical propto value-only active summand preserved");
     }
     same_local_autodiff_as_stan("categorical local autodiff invalid",
                                 "categorical_lpmf", true, {4}, {0.2, 0.3, 0.5});

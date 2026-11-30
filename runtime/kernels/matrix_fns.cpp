@@ -422,9 +422,14 @@ void matrix_exp_bwd_n(KernelCtx& ctx, int64_t n) {
   const CMapM a(ctx.in[0].data, n, n);
   const CMapM g(ctx.out_adj_vec.data, n, n);
   const MatD at = a.transpose();
-  const double anorm = at.cwiseAbs().colwise().sum().maxCoeff();
-  const double gnorm = g.cwiseAbs().colwise().sum().maxCoeff();
-  const double scale = gnorm > 0 ? gnorm / std::max(anorm, 1.0) : 1.0;
+  const double gmax = g.cwiseAbs().maxCoeff();
+  // Exact power-of-2 scaling avoids both overflow of gnorm (1e308) and
+  // underflow of scale = gnorm / anorm (1e-308 / 1e20) with 0 ULP rounding.
+  double scale = 1.0;
+  if (gmax > 0.0 && std::isfinite(gmax)) {
+    const int exp_g = std::ilogb(gmax);
+    scale = std::ldexp(1.0, std::clamp(exp_g, -1000, 1000));
+  }
   MatD block = MatD::Zero(2 * n, 2 * n);
   block.topLeftCorner(n, n) = at;
   block.bottomRightCorner(n, n) = at;
@@ -1586,6 +1591,8 @@ void eigvecs_bwd(KernelCtx& ctx) {
   CMapV eigenvals(ctx.scratch, n);
   CMapM eigenvecs_adj(ctx.out_adj_vec.data, n, n);
   // stan/math/rev/fun/eigenvectors_sym.hpp, expression for expression.
+  // Off-diagonal repeated eigenvalues (diff == 0) are non-differentiable and
+  // must propagate non-finite gradients matching Stan Math (kronecker_gp pt 2).
   Eigen::MatrixXd f = (1 / (eigenvals.rowwise().replicate(n).transpose() -
                             eigenvals.rowwise().replicate(n))
                                .array());
@@ -2381,12 +2388,24 @@ void wiener_packed_fwd(KernelCtx& ctx) {
   const int64_t width = nargs * lanes;
   double* partials = values_only(ctx) ? nullptr : ctx.scratch;
   if (partials) std::fill_n(partials, width, 0.0);
+  const double precision = ctx.in[1].data[0];
+  const double* in = ctx.in[0].data;
   if (propto && active == 0) {
+    // Validate domain constraints before returning the dropped 0.0.
+    if (lanes == 1) {
+      std::vector<double> p(in + 1, in + nargs);
+      (void)wiener_packed_call(kind, false, nargs, in[0], p, precision);
+    } else {
+      std::vector<double> y(in, in + lanes);
+      std::vector<std::vector<double>> p;
+      p.reserve((size_t)(nargs - 1));
+      for (int k = 1; k < nargs; ++k)
+        p.emplace_back(in + k * lanes, in + (k + 1) * lanes);
+      (void)wiener_packed_call(kind, false, nargs, y, p, precision);
+    }
     ctx.out.data[0] = 0.0;
     return;
   }
-  const double precision = ctx.in[1].data[0];
-  const double* in = ctx.in[0].data;
   const bool y_active = (active & 1u) != 0;
   const bool y_var = y_active || kind != WienerKind::Lpdf;
   stan::math::nested_rev_autodiff nested;
@@ -2555,11 +2574,22 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const std::vector<int>& y,
   Array<double, Dynamic, Dynamic> lin =
       (x_val * beta_val).rowwise() + alpha_val.transpose();
   Array<double, Dynamic, 1> lin_max = lin.rowwise().maxCoeff();
-  Array<double, Dynamic, Dynamic> exp_lin = exp(lin.colwise() - lin_max);
+  Array<double, Dynamic, Dynamic> exp_lin(rows, classes);
+  for (int64_t i = 0; i < rows; ++i) {
+    if (std::isfinite(lin_max(i))) {
+      exp_lin.row(i) = (lin.row(i) - lin_max(i)).exp();
+    } else {
+      for (int64_t k = 0; k < classes; ++k)
+        exp_lin(i, k) = (lin(i, k) == lin_max(i)) ? 1.0 : 0.0;
+    }
+  }
   Array<double, Dynamic, 1> inv_sum_exp_lin = 1 / exp_lin.rowwise().sum();
   Array<double, Dynamic, 1> row_lp = log(inv_sum_exp_lin);
-  for (int64_t i = 0; i < rows; ++i)
-    row_lp(i) += lin(i, outcome[i] - 1) - lin_max(i);
+  for (int64_t i = 0; i < rows; ++i) {
+    const double l = lin(i, outcome[i] - 1);
+    row_lp(i) +=
+        (std::isinf(lin_max(i)) && l == lin_max(i)) ? 0.0 : (l - lin_max(i));
+  }
   const double logp = pairwise_sum(row_lp.data(), rows);
   if (!std::isfinite(logp)) {
     stan::math::check_finite(function, "Weight vector", beta_val);
@@ -2899,9 +2929,15 @@ double mn_blas_fwd_value(KernelCtx& ctx) {
   log_det *= 2;
   if (blas::potri_lower(n, inverse.data(), n) != 0) return mn_single_fwd(ctx);
   inverse.triangularView<Eigen::StrictlyUpper>() = inverse.transpose();
-  const double floor =
-      1e4 * double(n) * std::numeric_limits<double>::epsilon() * sigma.norm();
-  if (!(1.0 / inverse.norm() > floor) || !std::isfinite(log_det))
+  const double smax = sigma.cwiseAbs().maxCoeff();
+  const double imax = inverse.cwiseAbs().maxCoeff();
+  const double cond =
+      (smax > 0.0 && imax > 0.0 && std::isfinite(smax) && std::isfinite(imax))
+          ? ((sigma / smax).norm() * (inverse / imax).norm()) * (smax * imax)
+          : std::numeric_limits<double>::infinity();
+  const double cond_limit =
+      1.0 / (1e4 * double(n) * std::numeric_limits<double>::epsilon());
+  if (!(cond < cond_limit) || !std::isfinite(log_det))
     return mn_single_fwd(ctx);
 
   if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
@@ -2941,12 +2977,15 @@ double nid_glm_blas_value(KernelCtx& ctx) {
     stan::math::check_positive_finite(function, "Scale vector", sigma(0));
   else
     stan::math::check_positive_finite(function, "Scale vector", sigma);
-  if (rows == 0 || ns == 0) return 0;
+  const bool record = !values_only(ctx);
+  if (rows == 0 || ns == 0) {
+    if (record) std::fill_n(ctx.scratch, na + cols + ns, 0.0);
+    return 0;
+  }
 
   double* d_alpha = ctx.scratch;
   double* d_beta = d_alpha + na;
   double* d_sigma = d_beta + cols;
-  const bool record = !values_only(ctx);
   if (record) std::fill_n(ctx.scratch, na + cols + ns, 0.0);
 
   Eigen::ArrayXd y_scaled(rows);

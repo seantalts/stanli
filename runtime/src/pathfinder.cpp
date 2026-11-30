@@ -301,34 +301,62 @@ double pareto_khat(std::vector<double> log_ratios) {
   const double S = (double)log_ratios.size();
   const size_t M = (size_t)std::min(0.2 * S, 3.0 * std::sqrt(S));
   if (M < 5) return kNaN;
+  for (double v : log_ratios)
+    if (std::isnan(v)) return kNaN;
   std::sort(log_ratios.begin(), log_ratios.end());
   const size_t start = log_ratios.size() - M;
   const double cutoff = log_ratios[start - 1];
+  if (!std::isfinite(cutoff)) return kNaN;
   std::vector<double> x(M);
-  for (size_t i = 0; i < M; ++i) x[i] = log_ratios[start + i] - cutoff;
+  double sum_x = 0.0;
+  for (size_t i = 0; i < M; ++i) {
+    x[i] = log_ratios[start + i] - cutoff;
+    if (!std::isfinite(x[i])) return kNaN;
+    sum_x += x[i];
+  }
 
   const double N = (double)M;
+  const double mean_x = sum_x / N;
   const size_t grid = 30 + (size_t)std::sqrt(N);
   const double xstar = x[(size_t)std::floor(N / 4.0 + 0.5) - 1];
   // A tail with no spread, which is what an exact approximation gives:
   // the ratios are constant, the weights are uniform, and there is no
   // shape to fit. The fit itself would divide by this scale.
-  if (!(xstar > 0)) return 0.0;
+  if (!(xstar > 0) || !(mean_x > 0)) return 0.0;
   std::vector<double> theta(grid), k(grid), profile(grid);
   for (size_t j = 0; j < grid; ++j) {
     theta[j] =
         1.0 / x.back() +
         (1.0 - std::sqrt((double)grid / ((double)j + 0.5))) / (3 * xstar);
+    if (theta[j] * x.back() >= 1.0) {
+      k[j] = 0.0;
+      profile[j] = -std::numeric_limits<double>::infinity();
+      continue;
+    }
+    if (std::fabs(theta[j]) * x.back() < 1e-12) {
+      // Exact analytic limit as theta -> 0: k -> 0 and -theta / k -> 1 /
+      // mean_x.
+      k[j] = 0.0;
+      profile[j] = N * (-std::log(mean_x) - 1.0);
+      continue;
+    }
     double mean = 0;
     for (double v : x) mean += std::log1p(-theta[j] * v);
     k[j] = mean / N;
-    profile[j] = N * (std::log(-theta[j] / k[j]) - k[j] - 1);
+    if (!(k[j] != 0.0)) {
+      profile[j] = N * (-std::log(mean_x) - 1.0);
+    } else {
+      profile[j] = N * (std::log(-theta[j] / k[j]) - k[j] - 1);
+    }
   }
   const double top = *std::max_element(profile.begin(), profile.end());
+  if (!std::isfinite(top)) return kNaN;
   double norm = 0, theta_hat = 0;
   for (size_t j = 0; j < grid; ++j) norm += std::exp(profile[j] - top);
+  if (!(norm > 0.0) || !std::isfinite(norm)) return kNaN;
   for (size_t j = 0; j < grid; ++j)
     theta_hat += theta[j] * std::exp(profile[j] - top) / norm;
+  if (!std::isfinite(theta_hat) || theta_hat * x.back() >= 1.0) return kNaN;
 
   double khat = 0;
   for (double v : x) khat += std::log1p(-theta_hat * v);

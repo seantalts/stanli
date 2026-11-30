@@ -313,6 +313,22 @@ void refusals() {
         "cholesky_factor_cov with fewer rows than columns is refused");
   check(throws([] { return stanli::free_leaf_size(K::Unsupported, {3}); }),
         "an unsupported transform has no inverse");
+  check(throws([] {
+          return stanli::free_leaf_size(K::Identity,
+                                        {10000000000LL, 10000000000LL});
+        }),
+        "overflowing product dims are refused");
+  check(throws([] { return stanli::free_leaf_size(K::Simplex, {0}); }),
+        "zero-extent simplex is refused");
+  check(throws([] { return stanli::free_leaf_size(K::SumToZero, {0}); }),
+        "zero-extent sum_to_zero is refused");
+  check(throws(
+            [] { return stanli::free_leaf_size(K::StochasticColumn, {0, 3}); }),
+        "zero-row stochastic_column is refused");
+  check(throws([] { return stanli::free_leaf_size(K::StochasticRow, {3, 0}); }),
+        "zero-col stochastic_row is refused");
+  check(throws([] { return stanli::free_leaf_size(K::Identity, {-1}); }),
+        "negative extent is refused");
 
   const std::vector<double> not_a_simplex = {0.5, 0.2, 0.1};
   std::vector<double> out(2, 0.0);

@@ -24,6 +24,7 @@ Sparse lower_to_eigen(int64_t n, const int64_t* col_ptr, const int64_t* row_idx,
   if (col_ptr[0] != 0)
     throw std::invalid_argument("inconsistent column pointer array");
   const int64_t nnz = col_ptr[n];
+  if (nnz < 0) throw std::invalid_argument("inconsistent column pointer array");
   if (nnz > std::numeric_limits<int>::max() ||
       n > std::numeric_limits<int>::max())
     throw std::invalid_argument("matrix is too large");
@@ -112,6 +113,64 @@ SparseFactor sparse_ldlt(int64_t n, const int64_t* col_ptr,
   return f;
 }
 
+namespace {
+
+// Exact IEEE-754 double-double helpers (Knuth TwoSum + FMA TwoProd) so the
+// low-rank update S_{j+1} = S_j + b_j b_j^T retains precision even when
+// unpivoted LDL^T on an indefinite matrix produces large cancelling pivots.
+struct DD {
+  double hi = 0.0;
+  double lo = 0.0;
+};
+
+inline DD two_sum(double a, double b) {
+  const double s = a + b;
+  const double v = s - a;
+  const double e = (a - (s - v)) + (b - v);
+  return {s, e};
+}
+
+inline DD quick_two_sum(double a, double b) {
+  const double s = a + b;
+  const double e = b - (s - a);
+  return {s, e};
+}
+
+inline DD two_prod(double a, double b) {
+  const double p = a * b;
+  const double e = std::fma(a, b, -p);
+  return {p, e};
+}
+
+inline DD dd_add(DD a, DD b) {
+  DD t = two_sum(a.hi, b.hi);
+  t.lo += a.lo + b.lo;
+  return quick_two_sum(t.hi, t.lo);
+}
+
+inline DD dd_sub(DD a, DD b) { return dd_add(a, {-b.hi, -b.lo}); }
+
+inline DD dd_mul(DD a, DD b) {
+  DD p = two_prod(a.hi, b.hi);
+  p.lo += a.hi * b.lo + a.lo * b.hi;
+  return quick_two_sum(p.hi, p.lo);
+}
+
+inline DD dd_div(DD a, DD b) {
+  const double q1 = a.hi / b.hi;
+  const DD r = dd_sub(a, dd_mul({q1, 0.0}, b));
+  const double q2 = r.hi / b.hi;
+  return quick_two_sum(q1, q2);
+}
+
+inline DD dd_sqrt(DD a) {
+  const double x = std::sqrt(a.hi);
+  const DD r = dd_sub(a, two_prod(x, x));
+  return quick_two_sum(x, r.hi / (2.0 * x));
+}
+
+}  // namespace
+
 LowRank sparse_lowrank(const SparseFactor& f, int64_t k, const double* u) {
   const int64_t n = f.n;
   if (k < 1) throw std::invalid_argument("the low-rank width must be positive");
@@ -135,28 +194,35 @@ LowRank sparse_lowrank(const SparseFactor& f, int64_t k, const double* u) {
     }
     for (int64_t i = 0; i < n; ++i) r.w[(size_t)(i * k + col)] = x[(size_t)i];
   }
-  std::vector<double> s((size_t)kk, 0.0);
-  std::vector<double> v((size_t)k);
+  std::vector<DD> s((size_t)kk);
+  std::vector<DD> v((size_t)k);
+  std::vector<DD> bj_dd((size_t)k);
   for (int64_t j = 0; j < n; ++j) {
     const double* wj = r.w.data() + j * k;
-    double quad = 0;
+    DD quad{};
     for (int64_t a = 0; a < k; ++a) {
-      double sw = 0;
-      for (int64_t b = 0; b < k; ++b) sw += s[(size_t)(a * k + b)] * wj[b];
-      v[(size_t)a] = wj[a] - sw;
-      quad += wj[a] * v[(size_t)a];
+      DD sw{};
+      for (int64_t b = 0; b < k; ++b)
+        sw = dd_add(sw, dd_mul(s[(size_t)(a * k + b)], {wj[b], 0.0}));
+      v[(size_t)a] = dd_sub({wj[a], 0.0}, sw);
+      quad = dd_add(quad, dd_mul({wj[a], 0.0}, v[(size_t)a]));
     }
-    const double c2 = f.d[(size_t)j] + quad;
-    if (!(c2 > 0.0) || !std::isfinite(c2))
+    const DD c2 = dd_add({f.d[(size_t)j], 0.0}, quad);
+    if (!(c2.hi > 0.0) || !std::isfinite(c2.hi))
       throw std::runtime_error(
           "the corrected matrix is not positive definite at pivot " +
           std::to_string(j));
-    const double c = std::sqrt(c2);
-    r.c[(size_t)j] = c;
+    const DD c = dd_sqrt(c2);
+    r.c[(size_t)j] = c.hi;
     double* bj = r.b.data() + j * k;
-    for (int64_t a = 0; a < k; ++a) bj[a] = v[(size_t)a] / c;
+    for (int64_t a = 0; a < k; ++a) {
+      bj_dd[(size_t)a] = dd_div(v[(size_t)a], c);
+      bj[a] = bj_dd[(size_t)a].hi;
+    }
     for (int64_t a = 0; a < k; ++a)
-      for (int64_t b = 0; b < k; ++b) s[(size_t)(a * k + b)] += bj[a] * bj[b];
+      for (int64_t b = 0; b < k; ++b)
+        s[(size_t)(a * k + b)] = dd_add(
+            s[(size_t)(a * k + b)], dd_mul(bj_dd[(size_t)a], bj_dd[(size_t)b]));
   }
   return r;
 }

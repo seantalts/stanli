@@ -271,9 +271,19 @@ inline LuSide lu_side(double x, double q) {
 // arithmetic. With bounds -c and c the value is c * tanh(x / 2), which does
 // not cancel near x = 0, where the general form loses up to 1e12 ULP of the
 // result.
+inline double lu_log_diff(double lb, double ub) {
+  const double diff = ub - lb;
+  if (std::isfinite(diff)) return std::log(diff);
+  const double half = 0.5 * ub - 0.5 * lb;
+  return std::log(half) + stan::math::LOG_TWO;
+}
+
 inline double lu_value(double x, double q, double lb, double ub) {
   if (lb == -ub) return ub * std::tanh(0.5 * x);
-  return x <= 0 ? lb + (ub - lb) * q : ub - (ub - lb) * q;
+  const double diff = ub - lb;
+  if (std::isfinite(diff)) return x <= 0 ? lb + diff * q : ub - diff * q;
+  const double half = 0.5 * ub - 0.5 * lb;
+  return x <= 0 ? lb + 2.0 * (half * q) : ub - 2.0 * (half * q);
 }
 
 // One element's log Jacobian, log(ub - lb) + log(il) + log(1 - il), as Stan
@@ -310,7 +320,7 @@ inline void lower_upper_forward_inf(const Args& c, const Bound& lb,
     const bool li = lb[i] == kNegInf, ui = ub[i] == kPosInf;
     if (li && ui) return 0.0;
     if (li || ui) return x[i];
-    return lu_jacobian(std::log(ub[i] - lb[i]), x[i], q[i]);
+    return lu_jacobian(lu_log_diff(lb[i], ub[i]), x[i], q[i]);
   });
   for (int64_t i = 0; i < n; ++i) {
     q[i] = q[i] / (1.0 + q[i]);
@@ -333,17 +343,21 @@ inline void lower_upper_backward_inf(const Args& c, const Adjoints& d,
   for (int64_t i = 0; i < n; ++i) {
     const bool li = lb[i] == kNegInf, ui = ub[i] == kPosInf;
     const double diff = ub[i] - lb[i];
+    const bool finite_diff = std::isfinite(diff);
+    const double half = finite_diff ? 0.0 : 0.5 * ub[i] - 0.5 * lb[i];
     const LuSide s = lu_side(x[i], q[i]);
     if (d.x)
-      d.x[i] += li && ui ? dout[i]
-                : li     ? -dout[i] * std::exp(x[i]) + lp_adj
-                : ui     ? dout[i] * std::exp(x[i]) + lp_adj
-                         : dout[i] * diff * s.il * s.one_minus_il +
-                               lp_adj * s.one_minus_2il;
+      d.x[i] += li && ui      ? dout[i]
+                : li          ? -dout[i] * std::exp(x[i]) + lp_adj
+                : ui          ? dout[i] * std::exp(x[i]) + lp_adj
+                : finite_diff ? dout[i] * diff * s.il * s.one_minus_il +
+                                    lp_adj * s.one_minus_2il
+                              : half * (2.0 * dout[i] * s.il * s.one_minus_il) +
+                                    lp_adj * s.one_minus_2il;
+    const double inv_diff = finite_diff ? 1.0 / diff : 0.5 / half;
     if (!li)
-      lba.add(i,
-              ui ? dout[i] : dout[i] * s.one_minus_il - (1.0 / diff) * lp_adj);
-    if (!ui) uba.add(i, li ? dout[i] : dout[i] * s.il + (1.0 / diff) * lp_adj);
+      lba.add(i, ui ? dout[i] : dout[i] * s.one_minus_il - inv_diff * lp_adj);
+    if (!ui) uba.add(i, li ? dout[i] : dout[i] * s.il + inv_diff * lp_adj);
   }
   lba.commit();
   uba.commit();
@@ -373,10 +387,10 @@ inline void lower_upper_forward(const Args& c) {
   // enough that only hoisting it by hand keeps a parameter block at one
   // call rather than one per element.
   const bool varies = lb.varies() || ub.varies();
-  const double log_diff0 = varies ? 0.0 : std::log(ub[0] - lb[0]);
+  const double log_diff0 = varies ? 0.0 : lu_log_diff(lb[0], ub[0]);
   for (int64_t i = 0; i < n; ++i) q[i] = std::exp(-std::abs(x[i]));
   *c.jac = pairwise_sum(0, n, [&](int64_t i) {
-    return lu_jacobian(varies ? std::log(ub[i] - lb[i]) : log_diff0, x[i],
+    return lu_jacobian(varies ? lu_log_diff(lb[i], ub[i]) : log_diff0, x[i],
                        q[i]);
   });
   for (int64_t i = 0; i < n; ++i) {
@@ -396,12 +410,20 @@ inline void lower_upper_backward(const Args& c, const Adjoints& d) {
   }
   const bool varies = lb.varies() || ub.varies();
   const double diff0 = varies ? 0.0 : ub[0] - lb[0];
+  const bool finite_diff0 = !varies && std::isfinite(diff0);
+  const double half0 = varies || finite_diff0 ? 0.0 : 0.5 * ub[0] - 0.5 * lb[0];
   if (d.x) {
     for (int64_t i = 0; i < n; ++i) {
       const LuSide s = lu_side(x[i], q[i]);
-      d.x[i] +=
-          dout[i] * (varies ? ub[i] - lb[i] : diff0) * s.il * s.one_minus_il +
-          d.jac_adj * s.one_minus_2il;
+      const double diff = varies ? ub[i] - lb[i] : diff0;
+      if (std::isfinite(diff)) {
+        d.x[i] += dout[i] * diff * s.il * s.one_minus_il +
+                  d.jac_adj * s.one_minus_2il;
+      } else {
+        const double half = varies ? 0.5 * ub[i] - 0.5 * lb[i] : half0;
+        d.x[i] += half * (2.0 * dout[i] * s.il * s.one_minus_il) +
+                  d.jac_adj * s.one_minus_2il;
+      }
     }
   }
   if (!varies) {
@@ -411,7 +433,7 @@ inline void lower_upper_backward(const Args& c, const Adjoints& d) {
     // One diff for the whole container lets the N identical jacobian halves
     // fold into a single multiply.
     const double nd = static_cast<double>(n);
-    const double one_over_diff = 1.0 / diff0;
+    const double one_over_diff = finite_diff0 ? 1.0 / diff0 : 0.5 / half0;
     if (d.a)
       d.a[0] +=
           pairwise_sum(0, n,
@@ -437,7 +459,10 @@ inline void lower_upper_backward(const Args& c, const Adjoints& d) {
     if (adj == nullptr) continue;
     const bool is_lb = k == 1;
     const auto term = [&](int64_t i) {
-      const double half = 1.0 / (ub[i] - lb[i]) * d.jac_adj;
+      const double diff = ub[i] - lb[i];
+      const double inv_diff =
+          std::isfinite(diff) ? 1.0 / diff : 0.5 / (0.5 * ub[i] - 0.5 * lb[i]);
+      const double half = inv_diff * d.jac_adj;
       const LuSide s = lu_side(x[i], q[i]);
       return dout[i] * (is_lb ? s.one_minus_il : s.il) + (is_lb ? -half : half);
     };

@@ -612,7 +612,8 @@ enum DivLaw : uint8_t {
 inline void div_partials_replay(double u, double a, double b, double* da,
                                 double* db) {
   *da = u / b;
-  *db = -(u * a) / (b * b);
+  const double b2 = b * b;
+  *db = (std::isfinite(b2) && b2 != 0.0) ? -(u * a) / b2 : -(u / b) * (a / b);
 }
 
 inline void div_partials(double u, double b, double out, double* da,
@@ -676,10 +677,18 @@ inline double logistic_slope(double u, double y) {
   X(OP_ERFC, erfc, std::erfc(x),                                               \
     -(seed * (stan::math::TWO_OVER_SQRT_PI * std::exp(-x * x))),               \
     UnaryTopology::Chained)                                                    \
-  X(OP_INV, inv, 1.0 / x, -(seed / (x * x)), UnaryTopology::Chained)           \
+  X(OP_INV, inv, 1.0 / x,                                                      \
+    -(std::isfinite(x * x) && x * x != 0.0 ? seed / (x * x) : (seed / x) / x), \
+    UnaryTopology::Chained)                                                    \
   X(OP_INV_SQRT, inv_sqrt, stan::math::inv_sqrt(x),                            \
-    -((0.5 * seed) / (x * std::sqrt(x))), UnaryTopology::Chained)              \
-  X(OP_INV_SQUARE, inv_square, 1.0 / (x * x), -((2.0 * seed) / (x * x * x)),   \
+    -(std::isfinite(x * std::sqrt(x)) && x * std::sqrt(x) != 0.0               \
+          ? (0.5 * seed) / (x * std::sqrt(x))                                  \
+          : ((0.5 * seed) / x) / std::sqrt(x)),                                \
+    UnaryTopology::Chained)                                                    \
+  X(OP_INV_SQUARE, inv_square, 1.0 / (x * x),                                  \
+    -(std::isfinite(x * x * x) && x * x * x != 0.0                             \
+          ? (2.0 * seed) / (x * x * x)                                         \
+          : (((2.0 * seed) / x) / x) / x),                                     \
     UnaryTopology::Chained)                                                    \
   X(OP_LOG1M_EXP, log1m_exp, stan::math::log1m_exp(x),                         \
     -(seed / std::expm1(-x)), UnaryTopology::Chained)                          \
@@ -698,7 +707,8 @@ inline double logistic_slope(double u, double y) {
     UnaryTopology::Chained)                                                    \
   X(OP_ACOS, acos, std::acos(x), -(seed / std::sqrt((1.0 - x) * (1.0 + x))),   \
     UnaryTopology::Chained)                                                    \
-  X(OP_ATAN, atan, std::atan(x), seed / (1.0 + (x * x)),                       \
+  X(OP_ATAN, atan, std::atan(x),                                               \
+    std::isfinite(x* x) ? seed / (1.0 + (x * x)) : (seed / x) / x,             \
     UnaryTopology::Chained)                                                    \
   X(OP_SINH, sinh, std::sinh(x), seed* std::cosh(x), UnaryTopology::Chained)   \
   X(OP_COSH, cosh, std::cosh(x), seed* std::sinh(x), UnaryTopology::Chained)   \
@@ -723,8 +733,10 @@ inline double logistic_slope(double u, double y) {
   /* agree with, so it is the one spelled.                                */   \
   X(OP_PHI_APPROX, Phi_approx,                                                 \
     stan::math::inv_logit(0.07056 * x * (x * x) + 1.5976 * x),                 \
-    seed*(logistic_slope(0.07056 * x * (x * x) + 1.5976 * x, y) *              \
-          (3.0 * 0.07056 * (x * x) + 1.5976)),                                 \
+    (logistic_slope(0.07056 * x * (x * x) + 1.5976 * x, y) == 0.0              \
+         ? 0.0                                                                 \
+         : seed * (logistic_slope(0.07056 * x * (x * x) + 1.5976 * x, y) *     \
+                   (3.0 * 0.07056 * (x * x) + 1.5976))),                       \
     UnaryTopology::Chained)                                                    \
   X(OP_INV_ERFC, inv_erfc, stan::math::inv_erfc(x),                            \
     -(seed * std::exp(stan::math::LOG_SQRT_PI - stan::math::LOG_TWO + y * y)), \
@@ -734,7 +746,9 @@ inline double logistic_slope(double u, double y) {
   X(OP_LAMBERT_WM1, lambert_wm1, stan::math::lambert_wm1(x),                   \
     seed / (x + std::exp(y)), UnaryTopology::Chained)                          \
   X(OP_STD_NORMAL_LOG_QF, std_normal_log_qf, stan::math::std_normal_log_qf(x), \
-    seed* std::exp(x - stan::math::std_normal_lpdf(y)),                        \
+    (std::isinf(x) && x < 0.0                                                  \
+         ? 0.0                                                                 \
+         : seed * std::exp(x - stan::math::std_normal_lpdf(y))),               \
     UnaryTopology::Chained)                                                    \
   X(OP_TGAMMA, tgamma, stan::math::tgamma(x),                                  \
     (seed * y) * stan::math::digamma(x), UnaryTopology::Chained)               \

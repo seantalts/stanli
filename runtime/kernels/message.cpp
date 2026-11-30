@@ -415,13 +415,10 @@ int64_t categorical_scratch(const Op& op, const Slot* slots) {
 // that the forward can keep each row's log_sum_exp for the backward.
 double categorical_row_value(const KernelCtx& ctx, int64_t r, int outcome,
                              const Eigen::Map<const Eigen::VectorXd>& arg) {
-  // forward_value_only intentionally instantiates the expression on doubles:
-  // a propto call whose source type was var therefore returns its dropped
-  // zero in that mode.  Preserve that existing contract and use the native
-  // active-type path only for a normal forward/gradient evaluation.  With an
-  // active argument, both <true> and <false> retain this summand; the double
-  // <false> body is the same value/check order without a tape.
-  if ((ctx.variant & kCategoricalArgAutodiff) && !values_only(ctx)) {
+  // With an active argument, both <true> and <false> retain this summand,
+  // including in forward_value_only() so initialization rejects zero-prob
+  // points.
+  if (ctx.variant & kCategoricalArgAutodiff) {
     if (!(ctx.variant & kCategoricalLogit))
       return stan::math::categorical_lpmf<false>(outcome, arg);
     static constexpr const char* function = "categorical_logit_lpmf";
@@ -429,7 +426,7 @@ double categorical_row_value(const KernelCtx& ctx, int64_t r, int outcome,
                               outcome, 1, arg.size());
     stan::math::check_finite(function, "log odds parameter", arg);
     const double normalizer = stan::math::log_sum_exp(arg);
-    ctx.scratch[r] = normalizer;
+    if (!values_only(ctx)) ctx.scratch[r] = normalizer;
     return arg.coeff(outcome - 1) - normalizer;
   }
   return categorical_eval(ctx.variant, std::vector<int>{outcome}, arg);
@@ -478,7 +475,11 @@ void categorical_fwd(KernelCtx& ctx) {
     ctx.out.data[0] = categorical_eval(ctx.variant, outcomes, arg).val();
   } else {
     Eigen::Map<const Eigen::VectorXd> arg(ctx.in[1].data, ctx.in[1].len);
-    ctx.out.data[0] = categorical_eval(ctx.variant, outcomes, arg);
+    const uint8_t eval_variant =
+        (ctx.variant & kCategoricalArgAutodiff)
+            ? static_cast<uint8_t>(ctx.variant & ~kCategoricalPropto)
+            : ctx.variant;
+    ctx.out.data[0] = categorical_eval(eval_variant, outcomes, arg);
   }
 }
 

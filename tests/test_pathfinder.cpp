@@ -171,6 +171,27 @@ int main() {
 
     expect("khat of too few points is not a number",
            std::isnan(pareto_khat(std::vector<double>{1.0, 2.0, 3.0})));
+    {
+      std::vector<double> r_nan(25, 0.0);
+      r_nan[24] = std::numeric_limits<double>::quiet_NaN();
+      expect("khat with NaN returns NaN", std::isnan(pareto_khat(r_nan)));
+    }
+    {
+      std::vector<double> r_inf(25, -std::numeric_limits<double>::infinity());
+      for (size_t i = 20; i < 25; ++i) r_inf[i] = (double)(i - 19);
+      expect("khat with -inf cutoff returns NaN",
+             std::isnan(pareto_khat(r_inf)));
+    }
+    {
+      // S=80 -> M=16, grid=34, j=8 hits theta[8] == 0 exactly when xstar=1,
+      // xmax=3.
+      std::vector<double> r_zero_k(80, 0.0);
+      for (size_t i = 64; i < 79; ++i) r_zero_k[i] = 1.0;
+      r_zero_k[79] = 3.0;
+      const double kh = pareto_khat(r_zero_k);
+      expect("khat at exact theta==0 grid point stays finite",
+             std::isfinite(kh));
+    }
   }
 
   if (failures) {

@@ -1834,6 +1834,63 @@ void expect_diagnose_text() {
                   std::string(small) == split.substr(0, sizeof small - 1));
 }
 
+void expect_null_and_worker_safety() {
+  char err[512]{};
+  double q = 0.0, lp = 0.0, g = 0.0, h = 0.0;
+  expect_true("null model n_unconstrained",
+              stanli_n_unconstrained(nullptr) == 0);
+  expect_true("null model grad_err",
+              stanli_grad_err(nullptr, &q, &lp, &g, err, sizeof err) != 0);
+  expect_true("null model reduce_sum_count",
+              stanli_reduce_sum_count(nullptr) == 0);
+  expect_true("null model n_reduce_sum_fallbacks",
+              stanli_n_reduce_sum_fallbacks(nullptr) == 0);
+  expect_true("null model reduce_sum_fallback",
+              stanli_reduce_sum_fallback(nullptr, 0) == nullptr);
+  expect_true("null sparse_factor nnz", stanli_sparse_factor_nnz(nullptr) == 0);
+  expect_true("null whitening warnings",
+              stanli_whitening_n_warnings(nullptr) == 0 &&
+                  stanli_whitening_outer_message(nullptr) == nullptr &&
+                  stanli_whitening_warning(nullptr, 0) == nullptr);
+  {
+    int64_t col_ptr[3] = {0, 1, -5};
+    int64_t row_idx[1] = {0};
+    double values[1] = {1.0};
+    err[0] = '\0';
+    stanli_sparse_factor* f = stanli_sparse_factor_new(
+        2, col_ptr, row_idx, values, nullptr, err, sizeof err);
+    expect_true("sparse_factor rejects negative nnz", f == nullptr);
+    if (f) stanli_sparse_factor_free(f);
+  }
+  {
+    const std::string mir = slurp("tests/fixtures/es.mir");
+    const std::string data = slurp("tests/fixtures/es.json");
+    auto* m = stanli_model_new_with_opts(mir.c_str(), data.c_str(), nullptr,
+                                         err, sizeof err);
+    expect_true("worker hessian model", m != nullptr);
+    if (m != nullptr) {
+      const int64_t n = stanli_n_unconstrained(m);
+      std::vector<double> qv((size_t)n, 0.0), gv((size_t)n, 0.0),
+          hv((size_t)(n * n), 0.0);
+      int rc = -1, interrupted = 0;
+      std::thread worker([&]() {
+        auto stop_now = [](void*) -> int { return 1; };
+        rc = stanli_hessian_with_poll(m, qv.data(), &lp, gv.data(), hv.data(),
+                                      stop_now, nullptr, &interrupted, err,
+                                      sizeof err);
+      });
+      worker.join();
+      expect_true("worker thread hessian interrupt succeeds cleanly",
+                  rc == 0 && interrupted == 1);
+      expect_true(
+          "null buffer hessian refused",
+          stanli_hessian_with_poll(m, nullptr, &lp, gv.data(), &h, nullptr,
+                                   nullptr, nullptr, err, sizeof err) != 0);
+      stanli_model_free(m);
+    }
+  }
+}
+
 }  // namespace
 
 void expect_interpreter_policy(const char* fixture,
@@ -4790,6 +4847,7 @@ int main() {
   expect_sample_options_validated();
   expect_summary_stats();
   expect_diagnose_text();
+  expect_null_and_worker_safety();
 
   if (failures == 0) std::printf("test_capi OK\n");
   return failures == 0 ? 0 : 1;

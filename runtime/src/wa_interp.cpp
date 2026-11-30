@@ -852,26 +852,12 @@ bool interpreted_rng_call(MirInterp<double>& in, const mir::Expr& e,
     const int64_t K = (int64_t)mu.r.size();
     out->dims = {K};
     out->r.resize(static_cast<size_t>(K));
-    if (base == "multi_normal" ||
-        (S.dims.size() == 2 && S.dims[0] == K && S.dims[1] == K)) {
-      if (S.dims.size() != 2)
-        throw std::logic_error("malformed multi-normal covariance shape");
-      multi_normal_rng_draw(
-          mu.r.data(), mu.r.size(), S.r.data(), S.r.size(),
-          static_cast<size_t>(S.dims[0]), static_cast<size_t>(S.dims[1]),
-          out->r.data(), out->r.size(), rng, base == "multi_normal_cholesky");
-    } else {
-      // Preserve the legacy adapter outside the square-vector contract.
-      // Rectangular and vectorized shapes need a separate shape migration.
-      Eigen::VectorXd m(K);
-      for (int64_t i = 0; i < K; ++i) m[i] = mu.r[(size_t)i];
-      Eigen::MatrixXd sig(K, K);
-      for (int64_t j = 0; j < K; ++j)
-        for (int64_t i = 0; i < K; ++i) sig(i, j) = S.r.at((size_t)(j * K + i));
-      const Eigen::VectorXd draw =
-          stan::math::multi_normal_cholesky_rng(m, sig, g);
-      for (int64_t i = 0; i < K; ++i) out->r[static_cast<size_t>(i)] = draw[i];
-    }
+    if (S.dims.size() != 2)
+      throw std::logic_error("malformed multi-normal covariance shape");
+    multi_normal_rng_draw(mu.r.data(), mu.r.size(), S.r.data(), S.r.size(),
+                          static_cast<size_t>(S.dims[0]),
+                          static_cast<size_t>(S.dims[1]), out->r.data(),
+                          out->r.size(), rng, base == "multi_normal_cholesky");
     return true;
   }
 

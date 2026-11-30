@@ -75,16 +75,19 @@ stan::return_type_t<T_location, T_precision> neg_binomial_2_lpmf(
       select(value_of(n_vec) == 0, 0.0,
              -lbeta(phi_val, value_of(n_vec) + 1.0) - log(n_plus_phi));
   if constexpr (include_location) {
-    auto n_term =
+    auto n_term = select(
+        value_of(n_vec) == 0, 0.0,
         value_of(n_vec) * select(mu_val > phi_val, -log1p(phi_val / mu_val),
-                                 log(mu_val) - log_mu_plus_phi);
+                                 log(mu_val) - log_mu_plus_phi));
     if constexpr (include_precision) {
       logp += sum(choose_term + n_term + phi_term);
     } else {
       logp += sum(n_term + phi_term);
     }
   } else {
-    logp += sum(choose_term + phi_term - value_of(n_vec) * log_mu_plus_phi);
+    logp += sum(
+        choose_term + phi_term -
+        select(value_of(n_vec) == 0, 0.0, value_of(n_vec) * log_mu_plus_phi));
   }
   if constexpr (stan::is_autodiff_v<T_location>) {
     stan::math::partials<0>(ops_partials) =
@@ -472,7 +475,7 @@ void poisson_log_fwd(KernelCtx& ctx) {
   }
   const Eigen::ArrayXd exp_alpha = stan::math::exp(alpha_val);
   for (int64_t i = 0; i < alpha.len; ++i) {
-    double term = n[i] * alpha.data[i];
+    double term = n[i] == 0 ? 0.0 : n[i] * alpha.data[i];
     term -= exp_alpha[i];
     if (!mode.propto) term -= stan::math::lgamma(n[i] + 1.0);
     ctx.scratch[i] = term;

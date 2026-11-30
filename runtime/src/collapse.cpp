@@ -1274,6 +1274,11 @@ Analysis analyze(const Graph& g, const Fills& fills,
             stat.variate_constant = -log_y.value();
             stat.statistics =
                 grouped_statistics(values, member, stat.rep.size());
+            if (stat.statistics.empty() ||
+                !std::isfinite(stat.variate_constant)) {
+              by_statistic = false;
+              try_line = false;
+            }
           }
           const DensityMode mode = density_mode(op);
           stat.scale = op.in[2];
@@ -1441,7 +1446,7 @@ Analysis analyze(const Graph& g, const Fills& fills,
           stat.variant =
               (uint8_t)(kGroupedLocationActive | kGroupedScaleActive |
                         kGroupedGlm | (stat.propto ? kGroupedPropto : 0));
-          by_line = line_data(stat, affine, lines);
+          by_line = !stat.statistics.empty() && line_data(stat, affine, lines);
         }
       }
       if (by_line) {
@@ -1547,14 +1552,30 @@ Analysis analyze(const Graph& g, const Fills& fills,
         for (int group : member) plan.count[(size_t)group] += 1.0;
         std::vector<Compensated> sum(2 * groups);
         Compensated constant;
+        const bool nb_phi_active = (density_mode(op).active & 0x8u) != 0;
+        const auto* phi_data = by_rows && plan.propto && !nb_phi_active
+                                   ? num.data_of(op.in[3])
+                                   : nullptr;
+        if (by_rows && plan.propto && !nb_phi_active && phi_data == nullptr)
+          valid = false;
         for (int64_t obs = 0; valid && obs < rows; ++obs) {
           const double y = op.idata[obs];
           if (by_rows) {
-            // Stan's GLM drops lgamma(y + 1) under propto; the density
-            // evaluated in its place keeps it inside a binomial
-            // coefficient, so it is added back.
+            // Under propto, Stan's GLM and neg_binomial_2_log_lpmf differ by
+            // +lgamma(y + 1) when phi is active, and by -phi * log(phi) when
+            // phi is data (the GLM folds -phi * log(phi) into logsumexp).
             valid = y >= 0;
-            constant.add(std::lgamma(y + 1.0));
+            if (plan.propto) {
+              if (nb_phi_active) {
+                constant.add(std::lgamma(y + 1.0));
+              } else {
+                const double pv = phi_data->size() == 1
+                                      ? (*phi_data)[0]
+                                      : (*phi_data)[(size_t)obs];
+                valid = valid && std::isfinite(pv) && pv > 0.0;
+                if (valid) constant.add(-pv * std::log(pv));
+              }
+            }
             continue;
           }
           double terms[3];
@@ -1762,6 +1783,12 @@ Analysis analyze(const Graph& g, const Fills& fills,
     if (kind < 0) {
       stat.variate_constant = -log_y.value();
       stat.statistics = grouped_statistics(values, member, groups);
+      if (stat.statistics.empty() || !std::isfinite(stat.variate_constant)) {
+        if (pooled) return false;
+        refuse(t, "non-finite sufficient statistics");
+        report.terms.push_back(t);
+        return false;
+      }
       stat.scale = stat.scales[0];
     } else {
       std::vector<Compensated> sum(2 * groups);
@@ -2167,16 +2194,20 @@ struct Rewriter : History {
     };
     for (int s : slots)
       for (size_t c = 0; c < width[s]; ++c) {
-        std::vector<int> which(n, 0);
+        std::vector<int> which(n, -1);
         std::vector<double> coefficient(n, 0.0);
+        int fallback = -1;
         for (size_t r = 0; r < n; ++r) {
           size_t seen = 0;
           for (const auto& term : rows[r].terms) {
             if (leaves[(size_t)term.first].first != s || seen++ != c) continue;
             which[r] = leaves[(size_t)term.first].second;
+            if (fallback < 0) fallback = which[r];
             coefficient[r] = term.second;
           }
         }
+        for (int& idx : which)
+          if (idx < 0) idx = fallback >= 0 ? fallback : 0;
         bool one_element = true, in_order = (int64_t)n == len(s), ones = true;
         bool one_coefficient = true;
         for (size_t r = 0; r < n; ++r) {
@@ -2612,6 +2643,10 @@ CollapseStats collapse_observations(Graph& g, Fills& fills,
     rw.before[plan.op].push_back(product);
     const int eta = rw.binary(OP_ADD, product.out, kept(d.in[1]));
 
+    const DensityMode d_mode = density_mode(d);
+    const bool nb_eta_active = (d_mode.active & 0x7u) != 0;
+    const bool nb_phi_active = (d_mode.active & 0x8u) != 0;
+    const bool nb_add_const = plan.propto && plan.constant != 0.0;
     Op e;
     if (plan.kind >= 0) {
       e.opcode = OP_FAMILY_GROUPED_LPDF;
@@ -2624,11 +2659,10 @@ CollapseStats collapse_observations(Graph& g, Fills& fills,
       rw.attach(e, {plan.kind});
       e.out = d.out;
     } else {
-      // The same density without the design, one element per kept row: the
-      // GLM binds its predictor and precision as parameters whatever they
-      // are, and so does this.
+      const uint8_t active_mask =
+          (uint8_t)((nb_eta_active ? 1u : 0u) | (nb_phi_active ? 2u : 0u));
       e.opcode = OP_NEG_BINOMIAL_2_LOG_LPMF;
-      e.variant = DensityMode{0x3u, true, plan.propto}.byte();
+      e.variant = DensityMode{active_mask, true, plan.propto}.byte();
       e.n_in = 2;
       e.in[0] = eta;
       e.in[1] = kept(d.in[3]);
@@ -2648,9 +2682,9 @@ CollapseStats collapse_observations(Graph& g, Fills& fills,
       dot.n_in = 2;
       dot.in[0] = e.out;
       dot.in[1] = rw.data_slot(plan.count);
-      dot.out = plan.propto ? g.add_slot(1, false) : d.out;
+      dot.out = nb_add_const ? g.add_slot(1, false) : d.out;
       rw.before[plan.op].push_back(dot);
-      if (plan.propto) {
+      if (nb_add_const) {
         Op add;
         add.opcode = OP_ADD;
         add.n_in = 2;

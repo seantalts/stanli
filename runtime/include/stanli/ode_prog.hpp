@@ -115,7 +115,16 @@ template <typename T, typename T_time, typename T_y, typename T_theta>
 void seed_rhs_regs(const RhsProgram& p, const T_time& t, const T_y* y,
                    const T_theta* th, size_t n_th_source, const double* xr,
                    std::vector<T>& reg) {
-  if ((int)reg.size() < p.n_regs) reg.resize((size_t)p.n_regs);
+  if constexpr (!std::is_same_v<T, double>) {
+    // Inner nested_rev_autodiff scopes (e.g. CVODES adjoint callbacks) rewind
+    // the autodiff arena between evaluations. Clear all var registers so no
+    // dangling vari* survives in an untaken branch or unwritten local, while
+    // keeping the vector's heap capacity warm.
+    reg.clear();
+    reg.resize((size_t)p.n_regs);
+  } else if ((int)reg.size() < p.n_regs) {
+    reg.resize((size_t)p.n_regs);
+  }
   for (int i = 0; i < p.n_y; ++i) reg[(size_t)(p.y0 + i)] = T(y[i]);
   for (int i = 0; i < p.n_th; ++i) reg[(size_t)(p.th0 + i)] = T(th[i]);
   for (size_t i = (size_t)p.n_th; i < n_th_source; ++i) {
@@ -130,7 +139,12 @@ template <typename T, typename T_time, typename T_y, typename T_yp,
 void seed_dae_regs(const RhsProgram& p, const T_time& t, const T_y* y,
                    const T_yp* yp, const T_theta* th, size_t n_th_source,
                    const double* xr, std::vector<T>& reg) {
-  if ((int)reg.size() < p.n_regs) reg.resize((size_t)p.n_regs);
+  if constexpr (!std::is_same_v<T, double>) {
+    reg.clear();
+    reg.resize((size_t)p.n_regs);
+  } else if ((int)reg.size() < p.n_regs) {
+    reg.resize((size_t)p.n_regs);
+  }
   for (int i = 0; i < p.n_y; ++i) reg[(size_t)(p.y0 + i)] = T(y[i]);
   for (int i = 0; i < p.n_yp; ++i) reg[(size_t)(p.yp0 + i)] = T(yp[i]);
   for (int i = 0; i < p.n_th; ++i) reg[(size_t)(p.th0 + i)] = T(th[i]);

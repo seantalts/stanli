@@ -509,6 +509,7 @@ void stanli_laplace_whiten_opts_init(stanli_laplace_whiten_opts* o);
  * with *interrupted set to 1 when `poll` (asked as stanli_hessian_with_poll
  * asks it) stopped the call. `poll` and `interrupted` may be null. Free the
  * result with stanli_whitening_free. */
+typedef struct stanli_whitening stanli_whitening;
 typedef struct stanli_whitening stanli_laplace;
 stanli_whitening* stanli_laplace_whiten(stanli_model* m, const double* q_start,
                                         int64_t n_latent, const int64_t* latent,
