@@ -195,11 +195,29 @@ void gp_cross_bwd(KernelCtx& ctx) {
   if (mode.family == kGpPeriodic && ctx.in_adj[4].data)
     ctx.in_adj[4].data[0] += period.adj();
 }
+template <typename F>
+inline void for_gp_blocks(int64_t n, F&& fn) {
+  constexpr int64_t block = 10;
+  size_t p = 0;
+  for (int64_t jb = 0; jb < n; jb += block) {
+    const int64_t j_end = std::min(n, jb + block);
+    for (int64_t ib = jb; ib < n; ib += block) {
+      const int64_t i_end = std::min(n, ib + block);
+      for (int64_t j = jb; j < j_end; ++j) {
+        for (int64_t i = std::max(ib, j + 1); i < i_end; ++i, ++p) {
+          fn(i, j, p);
+        }
+      }
+    }
+  }
+}
+
 struct GpCovState : KernelState {
   int64_t cached_n = -1;
   int64_t cached_d = -1;
   std::vector<double> cached_x;
-  std::vector<double> d2;    // strict lower triangle: col j, row i > j
+  std::vector<double>
+      d2;  // strict lower triangle in Stan Math 10x10 block order
   std::vector<double> dist;  // lazy sqrt(d2)
   bool has_dist = false;
 
@@ -218,19 +236,9 @@ struct GpCovState : KernelState {
       cached_x.assign(x, x + x_len);
       const size_t pairs = (size_t)n * (size_t)(n > 0 ? n - 1 : 0) / 2;
       d2.resize(pairs);
-      size_t p = 0;
-      for (int64_t j = 0; j < n; ++j) {
-        const double* xj = x + j * d;
-        for (int64_t i = j + 1; i < n; ++i) {
-          const double* xi = x + i * d;
-          double acc = 0.0;
-          for (int64_t k = 0; k < d; ++k) {
-            const double diff = xi[k] - xj[k];
-            acc += diff * diff;
-          }
-          d2[p++] = acc;
-        }
-      }
+      for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
+        d2[p] = (CMapV(x + i * d, d) - CMapV(x + j * d, d)).squaredNorm();
+      });
       has_dist = false;
     }
     if (need_dist && !has_dist) {
@@ -286,47 +294,37 @@ void gp_cov_fwd(KernelCtx& ctx) {
     const double diag_val = has_jitter ? sigma_sq + jitter : sigma_sq;
     double* out = ctx.out.data;
     for (int64_t j = 0; j < N; ++j) out[j * N + j] = diag_val;
-    size_t p = 0;
     if (mode.family == kGpExpQuad) {
       const double neg_half_inv_rho_sq = -0.5 / (rho * rho);
-      for (int64_t j = 0; j < N; ++j) {
-        for (int64_t i = j + 1; i < N; ++i, ++p) {
-          const double v = sigma_sq * std::exp(st.d2[p] * neg_half_inv_rho_sq);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        }
-      }
+      for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+        const double v = sigma_sq * std::exp(st.d2[p] * neg_half_inv_rho_sq);
+        out[j * N + i] = v;
+        out[i * N + j] = v;
+      });
     } else if (mode.family == kGpExponential) {
       const double neg_inv_rho = -1.0 / rho;
-      for (int64_t j = 0; j < N; ++j) {
-        for (int64_t i = j + 1; i < N; ++i, ++p) {
-          const double v = sigma_sq * std::exp(st.dist[p] * neg_inv_rho);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        }
-      }
+      for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+        const double v = sigma_sq * std::exp(st.dist[p] * neg_inv_rho);
+        out[j * N + i] = v;
+        out[i * N + j] = v;
+      });
     } else if (mode.family == kGpMatern32) {
       const double scale = std::sqrt(3.0) / rho;
-      for (int64_t j = 0; j < N; ++j) {
-        for (int64_t i = j + 1; i < N; ++i, ++p) {
-          const double r = scale * st.dist[p];
-          const double v = sigma_sq * (1.0 + r) * std::exp(-r);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        }
-      }
+      for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+        const double r = scale * st.dist[p];
+        const double v = sigma_sq * (1.0 + r) * std::exp(-r);
+        out[j * N + i] = v;
+        out[i * N + j] = v;
+      });
     } else {
       const double scale = std::sqrt(5.0) / rho;
       constexpr double kThird = 1.0 / 3.0;
-      for (int64_t j = 0; j < N; ++j) {
-        for (int64_t i = j + 1; i < N; ++i, ++p) {
-          const double r = scale * st.dist[p];
-          const double v =
-              sigma_sq * (1.0 + r + (r * r) * kThird) * std::exp(-r);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        }
-      }
+      for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+        const double r = scale * st.dist[p];
+        const double v = sigma_sq * (1.0 + r + (r * r) * kThird) * std::exp(-r);
+        out[j * N + i] = v;
+        out[i * N + j] = v;
+      });
     }
     return;
   }
@@ -438,61 +436,57 @@ void gp_cov_bwd(KernelCtx& ctx) {
   const double* adj = ctx.out_adj_vec.data;
   double covariance_sum = 0.0;
   double rho_accum = 0.0;
-  size_t p = 0;
   if (mode.family == kGpExpQuad) {
-    for (int64_t j = 0; j < n; ++j) {
-      for (int64_t i = j + 1; i < n; ++i, ++p) {
-        const double seed = adj[i * n + j] + adj[j * n + i];
-        const double weighted = out[j * n + i] * seed;
-        rho_accum += weighted * st.d2[p];
-        covariance_sum += weighted;
-      }
-    }
+    for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
+      const double seed = adj[i * n + j] + adj[j * n + i];
+      const double weighted = out[j * n + i] * seed;
+      rho_accum += weighted * st.d2[p];
+      covariance_sum += weighted;
+    });
     rho_accum /= (rho * rho * rho);
   } else if (mode.family == kGpExponential) {
-    for (int64_t j = 0; j < n; ++j) {
-      for (int64_t i = j + 1; i < n; ++i, ++p) {
-        const double seed = adj[i * n + j] + adj[j * n + i];
-        const double weighted = out[j * n + i] * seed;
-        rho_accum += weighted * st.dist[p];
-        covariance_sum += weighted;
-      }
-    }
+    for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
+      const double seed = adj[i * n + j] + adj[j * n + i];
+      const double weighted = out[j * n + i] * seed;
+      rho_accum += weighted * st.dist[p];
+      covariance_sum += weighted;
+    });
     rho_accum /= (rho * rho);
   } else if (mode.family == kGpMatern32) {
     const double scale = std::sqrt(3.0) / rho;
-    for (int64_t j = 0; j < n; ++j) {
-      for (int64_t i = j + 1; i < n; ++i, ++p) {
-        const double seed = adj[i * n + j] + adj[j * n + i];
-        const double k_ij = out[j * n + i];
-        const double weighted = k_ij * seed;
-        covariance_sum += weighted;
-        const double r = scale * st.dist[p];
-        if (r > 0.0 && k_ij > 0.0) rho_accum += weighted * (r * r / (1.0 + r));
-      }
-    }
+    for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
+      const double seed = adj[i * n + j] + adj[j * n + i];
+      const double k_ij = out[j * n + i];
+      const double weighted = k_ij * seed;
+      covariance_sum += weighted;
+      const double r = scale * st.dist[p];
+      if (r > 0.0 && k_ij > 0.0) rho_accum += weighted * (r * r / (1.0 + r));
+    });
     rho_accum /= rho;
   } else {
     const double scale = std::sqrt(5.0) / rho;
-    for (int64_t j = 0; j < n; ++j) {
-      for (int64_t i = j + 1; i < n; ++i, ++p) {
-        const double seed = adj[i * n + j] + adj[j * n + i];
-        const double k_ij = out[j * n + i];
-        const double weighted = k_ij * seed;
-        covariance_sum += weighted;
-        const double r = scale * st.dist[p];
-        if (r > 0.0 && k_ij > 0.0) {
-          const double r2 = r * r;
-          rho_accum += weighted * (r2 * (1.0 + r) / (3.0 + 3.0 * r + r2));
-        }
+    for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
+      const double seed = adj[i * n + j] + adj[j * n + i];
+      const double k_ij = out[j * n + i];
+      const double weighted = k_ij * seed;
+      covariance_sum += weighted;
+      const double r = scale * st.dist[p];
+      if (r > 0.0 && k_ij > 0.0) {
+        const double r2 = r * r;
+        rho_accum += weighted * (r2 * (1.0 + r) / (3.0 + 3.0 * r + r2));
       }
-    }
+    });
     rho_accum /= rho;
   }
-  double diag_adj_sum = 0.0;
-  for (int64_t j = 0; j < n; ++j) diag_adj_sum += adj[j * n + j];
   const double sigma_sq = sigma * sigma;
-  covariance_sum += sigma_sq * diag_adj_sum;
+  double diag_cov_sum = 0.0;
+  double diag_adj_sum = 0.0;
+  for (int64_t j = 0; j < n; ++j) {
+    const double a_jj = adj[j * n + j];
+    diag_cov_sum += sigma_sq * a_jj;
+    if (has_jitter) diag_adj_sum += a_jj;
+  }
+  covariance_sum += diag_cov_sum;
   const double sigma_adj = covariance_sum * 2.0 / sigma;
   if (!std::isfinite(sigma_adj) || !std::isfinite(rho_accum) ||
       (has_jitter && !std::isfinite(diag_adj_sum))) {

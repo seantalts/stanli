@@ -566,8 +566,10 @@ inline void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
     const double log_p = std::log(stan::math::gamma_q(n_val + 1.0, l_val));
     P += log_p;
     if (l_act) {
+      // Use stan::math::lgamma (not std::lgamma) so MinGW/Windows matches
+      // Stan Math's Boost lgamma fallback bit-for-bit.
       const double g = -std::exp(n_val * std::log(l_val) - l_val -
-                                 std::lgamma(n_val + 1.0) - log_p);
+                                 stan::math::lgamma(n_val + 1.0) - log_p);
       if (nl > 1)
         dlam[i] = g;
       else
