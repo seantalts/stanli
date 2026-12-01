@@ -770,8 +770,11 @@ void backward_vec_n1(int64_t r, int64_t T, double out_adj, const double* F,
       bar_Q -= bar_Qinv / (Q * Q);
 
       bar_V[j] += bar_Q;
-      bar_C += bar_Q * (Fj * Fj);
-      bar_F[j] += bar_Q * ((C_j + C_j) * Fj);
+      // Match rev/fun/trace_quad_form.hpp:45,51 left-to-right association:
+      // (bar_Q * Fj) * Fj avoids a 1-ULP divergence under stiff C0/V
+      // cancellation (e.g. C0=1e7, V~1e-5).
+      bar_C += (bar_Q * Fj) * Fj;
+      bar_F[j] += (bar_Q * (C_j + C_j)) * Fj;
 
       bar_F[j] += bar_f * m_j;
       bar_m += bar_f * Fj;
@@ -779,7 +782,9 @@ void backward_vec_n1(int64_t r, int64_t T, double out_adj, const double* F,
     const double m_prev = step_base[0];
     const double C_prev = step_base[1];
     bar_W += bar_C;
-    bar_G += (bar_C + bar_C) * (G * C_prev) + bar_m * m_prev;
+    const double g_term = (C_prev * G) * bar_C;
+    bar_G += g_term + g_term;
+    bar_G += bar_m * m_prev;
     bar_C = (G * bar_C) * G;
     bar_m = G * bar_m;
   }
@@ -873,7 +878,8 @@ double forward_vec(int64_t n, int64_t r, int64_t T, bool include_const,
 
       if (i + 1 < T || j + 1 < r) {
         m.noalias() += A * e;
-        C.noalias() -= Q * (A * A.transpose());
+        tmp_nn.noalias() = A * A.transpose();
+        C.noalias() -= Q * tmp_nn;
         symmetrize_inplace(C);
       }
       lp -= 0.5 * (std::log(Q) + (e * e) * Q_inv);
@@ -987,7 +993,7 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
 
       bar_C = S_C;
       bar_C.noalias() += bar_p * Fj.transpose();
-      bar_C.noalias() += bar_Q * (Fj * Fj.transpose());
+      bar_C.noalias() += (bar_Q * Fj) * Fj.transpose();
       bar_m.noalias() += bar_f * Fj;
     }
 

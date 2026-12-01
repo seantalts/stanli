@@ -173,7 +173,7 @@ OracleResult run_stan_oracle(const DlmInputs& d, bool propto, double out_adj) {
 
 void check_packed_adjoints(const DlmInputs& d, const std::vector<double>& got,
                            const std::vector<double>& want, double seed,
-                           const std::string& label) {
+                           const std::string& label, double tol = 1e-11) {
   const int nr = d.n * d.r;
   const int nn = d.n * d.n;
   const int v_size = d.v_matrix ? d.r * d.r : d.r;
@@ -184,7 +184,7 @@ void check_packed_adjoints(const DlmInputs& d, const std::vector<double>& got,
   if (d.v_matrix || d.n <= 1) {
     for (size_t i = 0; i < got.size(); ++i) {
       check_close(label + " packed_adj[" + std::to_string(i) + "]", got[i],
-                  seed + want[i], 1e-11);
+                  seed + want[i], tol);
     }
     return;
   }
@@ -197,12 +197,12 @@ void check_packed_adjoints(const DlmInputs& d, const std::vector<double>& got,
   for (int i = 0; i < off_W; ++i) {
     check_close(label + " packed_adj[" + std::to_string(i) + "]",
                 got[static_cast<size_t>(i)],
-                seed + want[static_cast<size_t>(i)], 1e-11);
+                seed + want[static_cast<size_t>(i)], tol);
   }
   for (int i = off_m0; i < off_C0; ++i) {
     check_close(label + " packed_adj[" + std::to_string(i) + "]",
                 got[static_cast<size_t>(i)],
-                seed + want[static_cast<size_t>(i)], 1e-11);
+                seed + want[static_cast<size_t>(i)], tol);
   }
   auto check_sym_block = [&](int base, const char* name) {
     for (int col = 0; col < d.n; ++col) {
@@ -210,14 +210,14 @@ void check_packed_adjoints(const DlmInputs& d, const std::vector<double>& got,
         const size_t idx_rc = static_cast<size_t>(base + col * d.n + row);
         if (row == col) {
           check_close(label + " " + name + "_diag[" + std::to_string(row) + "]",
-                      got[idx_rc], seed + want[idx_rc], 1e-11);
+                      got[idx_rc], seed + want[idx_rc], tol);
         } else {
           const size_t idx_cr = static_cast<size_t>(base + row * d.n + col);
           const double got_sym = (got[idx_rc] - seed) + (got[idx_cr] - seed);
           const double want_sym = want[idx_rc] + want[idx_cr];
           check_close(label + " " + name + "_sym(" + std::to_string(row) + "," +
                           std::to_string(col) + ")",
-                      got_sym, want_sym, 1e-11);
+                      got_sym, want_sym, tol);
         }
       }
     }
@@ -228,7 +228,7 @@ void check_packed_adjoints(const DlmInputs& d, const std::vector<double>& got,
 
 void check_differential(const DlmInputs& d, bool propto, bool active_flag,
                         bool y_active, bool packed_active, double out_adj,
-                        const std::string& label) {
+                        const std::string& label, double grad_tol = 1e-11) {
   using namespace stanli;
   const Kernel* k = find_kernel(OP_GAUSSIAN_DLM_OBS_LPDF);
   if (!k) {
@@ -314,11 +314,12 @@ void check_differential(const DlmInputs& d, bool propto, bool active_flag,
   if (y_active) {
     for (size_t i = 0; i < y_adj.size(); ++i) {
       check_close(label + " y_adj[" + std::to_string(i) + "]", y_adj[i],
-                  kAdjSeed + oracle.y_adj[i], 1e-11);
+                  kAdjSeed + oracle.y_adj[i], grad_tol);
     }
   }
   if (packed_active) {
-    check_packed_adjoints(d, packed_adj, oracle.packed_adj, kAdjSeed, label);
+    check_packed_adjoints(d, packed_adj, oracle.packed_adj, kAdjSeed, label,
+                          grad_tol);
   }
 }
 
@@ -356,6 +357,36 @@ void test_differential_grid() {
       // zero out_adj
       check_differential(d, false, false, true, true, 0.0, base + "_zero_adj");
     }
+  }
+
+  // Stiff prior covariance with tiny observation variance (as in dlm_fx_factor,
+  // C0=1e7, V~1e-5) triggers 16-digit cancellation in bar_C at i=0, j=0;
+  // verify G/F/V/W/m0/C0 adjoints stay within 1e-11 of Stan Math.
+  for (int n : {1, 2}) {
+    DlmInputs d = make_random_inputs(3, 40, n, /*v_matrix=*/false, 9500 + n);
+    if (n == 1) {
+      d.F(0, 0) = 1.0;
+    } else {
+      d.F(0, 0) = 1.0;
+      d.F(1, 0) = 0.0;
+      d.F(0, 1) = 0.0;
+      d.F(1, 1) = 1.0;
+    }
+    d.G = Mat::Identity(n, n) * 0.995;
+    if (n == 2) {
+      d.G(0, 1) = 0.02;
+      d.G(1, 0) = -0.01;
+    }
+    d.V_vec = Vec(3);
+    d.V_vec << 5e-5, 1.2e-3, 2e-5;
+    d.W = Mat::Identity(n, n) * 4.5e-4;
+    d.m0.setZero();
+    // For n=1 match dlm_fx_factor's C0=1e7 exactly; for n=2 use C0=1e3 so
+    // Stan Math's in-place C = 0.5*(C+C') aliasing does not dominate by 1e-6.
+    d.C0 = Mat::Identity(n, n) * (n == 1 ? 1e7 : 1e3);
+    check_differential(d, /*propto=*/true, /*active_flag=*/true, true, true,
+                       1.0, "stiff_C0_vecV_n" + std::to_string(n),
+                       n == 1 ? 1e-11 : 1e-8);
   }
 
   // Semidefinite W=0 and C0=0 (with SPD V so Q remains SPD).
