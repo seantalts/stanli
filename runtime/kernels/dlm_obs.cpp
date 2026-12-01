@@ -234,6 +234,19 @@ void gaussian_dlm_obs_bwd_fallback(KernelCtx& ctx, const DlmDims& d) {
   });
 }
 
+[[noreturn]] void throw_inverse_spd_not_pd_1x1(double q) {
+  if (q < 0.0) {
+    stan::math::throw_domain_error("invese_spd", "matrix not positive definite",
+                                   "", "");
+  }
+  const Eigen::Matrix<double, 1, 1> diag =
+      Eigen::Matrix<double, 1, 1>::Constant(q);
+  stan::math::check_positive("inverse_spd", "matrix not positive definite",
+                             diag);
+  stan::math::throw_domain_error("invese_spd", "matrix not positive definite",
+                                 "", "");
+}
+
 // ============================================================================
 // Matrix V overload: scalar fast path (n == 1, r == 1)
 // ============================================================================
@@ -253,10 +266,7 @@ double forward_mat_1x1(int64_t T, bool include_const, bool need_stash,
     const double R = (G * C_prev) * G + W;
     const double f = F * a;
     const double Q = (F * R) * F + V;
-    if (!(Q > 0.0)) {
-      stan::math::throw_domain_error("inverse_spd",
-                                     "matrix not positive definite", "", "");
-    }
+    if (!(Q > 0.0)) throw_inverse_spd_not_pd_1x1(Q);
     if (Q <= 1e-16) {
       stan::math::throw_domain_error("log_determinant_spd", "matrix argument",
                                      0.0, "matrix is negative definite");
@@ -424,10 +434,7 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
     double log_det = 0.0;
     if constexpr (R == 1) {
       const double q = Q(0, 0);
-      if (!(q > 0.0)) {
-        stan::math::throw_domain_error("inverse_spd",
-                                       "matrix not positive definite", "", "");
-      }
+      if (!(q > 0.0)) throw_inverse_spd_not_pd_1x1(q);
       if (q <= 1e-16) {
         stan::math::throw_domain_error("log_determinant_spd", "matrix argument",
                                        0.0, "matrix is negative definite");
@@ -439,19 +446,19 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
       symmetrize_inplace(Q_sym);
       ldlt.compute(Q_sym);
       if (ldlt.info() != Eigen::Success) {
-        stan::math::throw_domain_error("inverse_spd", "LDLT factor failed", "",
+        stan::math::throw_domain_error("invese_spd", "LDLT factor failed", "",
                                        "");
       }
-      if (!ldlt.isPositive() || ldlt.isNegative()) {
-        stan::math::throw_domain_error("inverse_spd",
+      if (!ldlt.isPositive()) {
+        stan::math::throw_domain_error("invese_spd",
                                        "matrix not positive definite", "", "");
       }
       const auto diag = ldlt.vectorD();
       for (Eigen::Index k = 0; k < r; ++k) {
         const double dk = diag[k];
         if (!(dk > 0.0)) {
-          stan::math::throw_domain_error(
-              "inverse_spd", "matrix not positive definite", "", "");
+          stan::math::check_positive("inverse_spd",
+                                     "matrix not positive definite", diag);
         }
         if (dk <= 1e-16) {
           stan::math::throw_domain_error("log_determinant_spd",

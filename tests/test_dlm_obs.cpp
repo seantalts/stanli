@@ -674,19 +674,44 @@ void test_zero_len_and_errors() {
     expect_throws<std::domain_error>("neg_vec_V", [&] { run_fwd_only(d); });
   }
 
-  // Zero Q0 (V=0, W=0, C0=0) must throw domain_error for both matrix & vec V.
+  // Zero Q0 (V=0, W=0, C0=0) must throw domain_error for both matrix & vec V,
+  // with exact error message parity against Stan Math's
+  // inverse_spd/check_positive.
   for (bool v_matrix : {true, false}) {
-    for (int sz : {1, 3}) {
+    for (int sz : {1, 2, 3}) {
       DlmInputs d = make_random_inputs(sz, 3, sz, v_matrix, 5200 + sz,
                                        /*zero_w=*/true, /*zero_c0=*/true);
       if (v_matrix)
         d.V_mat.setZero();
       else
         d.V_vec.setZero();
-      expect_throws<std::domain_error>(std::string("zero_Q0_") +
-                                           (v_matrix ? "matV_" : "vecV_") +
-                                           std::to_string(sz),
-                                       [&] { run_fwd_only(d); });
+      std::string got_msg;
+      try {
+        run_fwd_only(d);
+        ++failures;
+        std::printf("FAIL zero_Q0_%s_%d: expected domain_error\n",
+                    v_matrix ? "matV" : "vecV", sz);
+      } catch (const std::domain_error& e) {
+        got_msg = e.what();
+      }
+      std::string want_msg;
+      try {
+        if (v_matrix) {
+          (void)stan::math::gaussian_dlm_obs_lpdf<false>(d.y, d.F, d.G, d.V_mat,
+                                                         d.W, d.m0, d.C0);
+        } else {
+          (void)stan::math::gaussian_dlm_obs_lpdf<false>(d.y, d.F, d.G, d.V_vec,
+                                                         d.W, d.m0, d.C0);
+        }
+      } catch (const std::domain_error& e) {
+        want_msg = e.what();
+      }
+      if (got_msg != want_msg) {
+        ++failures;
+        std::printf("FAIL zero_Q0_%s_%d msg: got '%s' != want '%s'\n",
+                    v_matrix ? "matV" : "vecV", sz, got_msg.c_str(),
+                    want_msg.c_str());
+      }
     }
   }
 
