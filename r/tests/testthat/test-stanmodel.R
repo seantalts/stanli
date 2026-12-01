@@ -126,6 +126,31 @@ test_that("chain_id selects the chain streams", {
   expect_error(run(chains = 2, chain_id = c(1, 3)), "chain_id")
 })
 
+test_that("chain_id takes one consecutive id per chain, as rstan code passes it", {
+  m <- stanmodel_fixture()
+  run <- function(...) rstan::sampling(m, data = normal_data(), iter = 80, warmup = 40,
+                                       seed = 9, refresh = 0, ...)
+  ids_of <- function(fit) vapply(fit@stan_args, function(a) a$chain_id, integer(1))
+  first <- run(chains = 2, chain_id = 1:2)
+  expect_identical(ids_of(first), 1:2)
+  expect_identical(draws_of(first), draws_of(run(chains = 2, chain_id = 1)))
+  shifted <- run(chains = 2, chain_id = c(3, 4))
+  expect_identical(ids_of(shifted), 3:4)
+  expect_identical(draws_of(shifted), draws_of(run(chains = 2, chain_id = 3)))
+
+  expect_error(run(chains = 2, chain_id = c(1, 5)),
+               "consecutively.*sflist2stanfit")
+  expect_error(run(chains = 2, chain_id = c(2, 1)), "consecutively")
+  expect_error(run(chains = 2, chain_id = c(1, 1)), "consecutively")
+  expect_error(run(chains = 2, chain_id = 1:3),
+               "chain_id has 3 ids for 2 chains")
+  expect_error(run(chains = 2, chain_id = c(1, NA)), "chain_id must be")
+  expect_error(run(chains = 2, chain_id = c("1", "2")), "chain_id must be")
+  expect_error(run(chains = 2, chain_id = c(1.5, 2.5)), "chain_id must be")
+  expect_error(run(chains = 2, chain_id = c(.Machine$integer.max, .Machine$integer.max + 1)),
+               "fit in an integer")
+})
+
 test_that("pars and include choose the stored variables", {
   m <- stanmodel_fixture()
   run <- function(...) rstan::sampling(m, data = normal_data(), chains = 1, iter = 60,

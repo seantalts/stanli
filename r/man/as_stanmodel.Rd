@@ -32,10 +32,12 @@ The code is checked for syntax and type errors here. The model is
   `sampling()` takes rstan's arguments. `iter`, `warmup`, `thin`, `chains`,
   `seed`, `init`, `pars`, `include`, `cores`, `control` and `algorithm =
   "Fixed_param"` work as in rstan, and `chain_id`, `init_r`, `refresh` and
-  `save_warmup` are accepted through `...`. `control` takes `adapt_delta`,
-  `max_treedepth`, `stepsize`, `metric`, `adapt_engaged` and, as a stanli
-  addition, `adapt_metric` (see [sample_model()]); any other entry
-  prints an error naming it, then `sampling()` messages "error in specifying
+  `save_warmup` are accepted through `...`. `chain_id` may be one id, which
+  numbers the chains from it, or one id per chain; stanli numbers a run's
+  chains consecutively, so those ids must be `k, k+1, ...`. `control` takes
+  `adapt_delta`, `max_treedepth`, `stepsize`, `metric`, `adapt_engaged`
+  and, as a stanli addition, `adapt_metric` (see [sample_model()]); any
+  other entry prints an error naming it, then `sampling()` messages "error in specifying
   arguments; sampling not done" and returns an empty fit, as rstan does. A
   model that cannot be built from the data, such as one whose transformed data
   rejects, is reported the same way with "failed to create the sampler;

@@ -18,10 +18,12 @@
 #'   `sampling()` takes rstan's arguments. `iter`, `warmup`, `thin`, `chains`,
 #'   `seed`, `init`, `pars`, `include`, `cores`, `control` and `algorithm =
 #'   "Fixed_param"` work as in rstan, and `chain_id`, `init_r`, `refresh` and
-#'   `save_warmup` are accepted through `...`. `control` takes `adapt_delta`,
-#'   `max_treedepth`, `stepsize`, `metric`, `adapt_engaged` and, as a stanli
-#'   addition, `adapt_metric` (see [sample_model()]); any other entry
-#'   prints an error naming it, then `sampling()` messages "error in specifying
+#'   `save_warmup` are accepted through `...`. `chain_id` may be one id, which
+#'   numbers the chains from it, or one id per chain; stanli numbers a run's
+#'   chains consecutively, so those ids must be `k, k+1, ...`. `control` takes
+#'   `adapt_delta`, `max_treedepth`, `stepsize`, `metric`, `adapt_engaged`
+#'   and, as a stanli addition, `adapt_metric` (see [sample_model()]); any
+#'   other entry prints an error naming it, then `sampling()` messages "error in specifying
 #'   arguments; sampling not done" and returns an empty fit, as rstan does. A
 #'   model that cannot be built from the data, such as one whose transformed data
 #'   rejects, is reported the same way with "failed to create the sampler;
@@ -133,6 +135,28 @@ stanmodel_integer <- function(x, name, minimum) {
       x < minimum || x != floor(x) || x > .Machine$integer.max)
     stop(name, " must be a single integer of at least ", minimum, call. = FALSE)
   as.integer(x)
+}
+
+# rstan takes one id per chain. The runtime numbers a run's chains from one
+# id, so a vector is accepted only when it lists those same ids.
+stanmodel_chain_id <- function(chain_id, chains) {
+  if (length(chain_id) > 1L) {
+    if (length(chain_id) != chains)
+      stop("chain_id has ", length(chain_id), " ids for ", chains,
+           " chains; give one id, or one per chain", call. = FALSE)
+    if (!is.numeric(chain_id) || anyNA(chain_id) || any(!is.finite(chain_id)) ||
+        any(chain_id != floor(chain_id)))
+      stop("chain_id must be a positive integer or a vector of them",
+           call. = FALSE)
+    if (any(chain_id != chain_id[1L] + seq_len(chains) - 1))
+      stop("chain_id must be consecutive, such as ", chain_id[1L], ":",
+           chain_id[1L] + chains - 1, ". stanli numbers the chains of a run ",
+           "consecutively from the first id, so the ids must be k, k+1, ...; ",
+           "for other ids, run one chain per sampling() call and combine the ",
+           "fits with rstan::sflist2stanfit()", call. = FALSE)
+  }
+  check_chain_id(chain_id[1L], chains)
+  as.integer(chain_id[1L])
 }
 
 stanmodel_data <- function(data, caller) {
@@ -279,8 +303,7 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
   cores <- stanmodel_integer(cores, "cores", 1L)
   seed <- stanmodel_seed(seed)
   chain_id <- if (is.null(dots$chain_id)) 1L else dots$chain_id
-  if (chains >= 1L) check_chain_id(chain_id, chains)
-  chain_id <- as.integer(chain_id)
+  if (chains >= 1L) chain_id <- stanmodel_chain_id(chain_id, chains)
   init_r <- if (is.null(dots$init_r)) 2 else dots$init_r
   refresh <- if (is.null(dots$refresh)) max(iter %/% 10L, 1L) else dots$refresh
   save_warmup <- if (is.null(dots$save_warmup)) TRUE else dots$save_warmup
