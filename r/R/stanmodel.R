@@ -8,10 +8,15 @@
 #'
 #' @param x Stan code as a single string, the path of a `.stan` file, or an
 #'   rstan `stanmodel`, of which only the Stan code is used. A `stanli_stanmodel`
-#'   is returned as it is.
+#'   is returned as it is unless `model_name` renames it or `include_paths` is
+#'   given; a renamed copy keeps its include directories.
 #' @param model_name Name stored in the model and in its fits. Defaults to the
 #'   file name without extension, the name of `x` when it is a `stanmodel`, and
 #'   `"anon_model"` for code.
+#' @param include_paths Directories searched for Stan `#include` files; see
+#'   [stanli_model()]. Resolved when the model object is created, together
+#'   with the working directory, or the directory of `x` when it is a `.stan`
+#'   file; files are read again when `sampling()` or `vb()` builds the model.
 #' @details The code is checked for syntax and type errors here. The model is
 #'   built at each `sampling()` or `vb()` call, when the data is known.
 #'
@@ -58,7 +63,7 @@
 #' print(fit)
 #' }
 #' @export
-as_stanmodel <- function(x, model_name = NULL) {
+as_stanmodel <- function(x, model_name = NULL, include_paths = NULL) {
   if (!requireNamespace("rstan", quietly = TRUE))
     stop("as_stanmodel() needs rstan. Install a compatible binary with ",
          "install.packages('rstan', type = 'binary') on macOS/Windows; ",
@@ -71,9 +76,16 @@ as_stanmodel <- function(x, model_name = NULL) {
       (!is.character(model_name) || length(model_name) != 1L ||
        is.na(model_name) || !nzchar(model_name)))
     stop("model_name must be a single nonempty string", call. = FALSE)
-  if (methods::is(x, "stanli_stanmodel") &&
-      (is.null(model_name) || identical(model_name, x@model_name)))
-    return(x)
+  if (methods::is(x, "stanli_stanmodel")) {
+    if (is.null(include_paths) &&
+        (is.null(model_name) || identical(model_name, x@model_name)))
+      return(x)
+    if (is.null(include_paths)) {
+      stored <- stanmodel_include_paths(x)
+      if (length(stored)) include_paths <- stored
+    }
+  }
+  file <- NULL
   if (methods::is(x, "stanmodel")) {
     code <- x@model_code
     name <- x@model_name
@@ -83,6 +95,7 @@ as_stanmodel <- function(x, model_name = NULL) {
     if (!grepl("\n", x, fixed = TRUE) && file.exists(x)) {
       code <- read_utf8_file(x)
       name <- tools::file_path_sans_ext(basename(x))
+      file <- x
     } else {
       code <- x
       name <- "anon_model"
@@ -91,9 +104,19 @@ as_stanmodel <- function(x, model_name = NULL) {
     stop("x must be a single string of Stan code, the path of a .stan file, ",
          "or an rstan stanmodel", call. = FALSE)
   }
-  stanli_check_syntax(code)
+  paths <- character()
+  if (grepl("#include", code, fixed = TRUE) || !is.null(include_paths))
+    paths <- stan_include_paths(include_paths, file)
+  stanli_check_syntax(code, include_paths = if (length(paths)) paths)
   if (is.null(model_name)) model_name <- name
-  methods::new("stanli_stanmodel", stanfit_stanmodel(model_name, code))
+  methods::new("stanli_stanmodel", stanfit_stanmodel(model_name, code),
+               include_paths = paths)
+}
+
+# A stanli_stanmodel saved by an older stanli has no include_paths slot.
+stanmodel_include_paths <- function(object) {
+  if (methods::.hasSlot(object, "include_paths")) object@include_paths else
+    character()
 }
 
 register_stanmodel_class <- function() {
@@ -104,7 +127,8 @@ register_stanmodel_class <- function() {
     return(invisible(NULL))
   parent.env(registry) <- asNamespace("stanli")
   registry$.packageName <- "stanli"
-  methods::setClass("stanli_stanmodel", contains = "stanmodel", where = registry)
+  methods::setClass("stanli_stanmodel", contains = "stanmodel",
+                    slots = c(include_paths = "character"), where = registry)
   implementations <- list(
     sampling = function(object, ...) {
       caller <- parent.frame()
@@ -186,8 +210,11 @@ stanmodel_data <- function(data, caller) {
 
 stanmodel_build <- function(object, data, seed, caller) {
   data <- stanmodel_data(data, caller)
+  include_paths <- stanmodel_include_paths(object)
+  if (!length(include_paths)) include_paths <- NULL
   model <- try(rethrow_message(
-    stanli_model(code = object@model_code, data = data, seed = seed)))
+    stanli_model(code = object@model_code, data = data, seed = seed,
+                 include_paths = include_paths)))
   if (inherits(model, "try-error")) {
     message("failed to create the sampler; sampling not done")
     return(NULL)

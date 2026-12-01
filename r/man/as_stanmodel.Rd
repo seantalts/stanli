@@ -4,16 +4,22 @@
 \alias{as_stanmodel}
 \title{Run rstan-style code on stanli}
 \usage{
-as_stanmodel(x, model_name = NULL)
+as_stanmodel(x, model_name = NULL, include_paths = NULL)
 }
 \arguments{
 \item{x}{Stan code as a single string, the path of a `.stan` file, or an
 rstan `stanmodel`, of which only the Stan code is used. A `stanli_stanmodel`
-is returned as it is.}
+is returned as it is unless `model_name` renames it or `include_paths` is
+given; a renamed copy keeps its include directories.}
 
 \item{model_name}{Name stored in the model and in its fits. Defaults to the
 file name without extension, the name of `x` when it is a `stanmodel`, and
 `"anon_model"` for code.}
+
+\item{include_paths}{Directories searched for Stan `#include` files; see
+[stanli_model()]. Resolved when the model object is created, together
+with the working directory, or the directory of `x` when it is a `.stan`
+file; files are read again when `sampling()` or `vb()` builds the model.}
 }
 \value{
 A `stanli_stanmodel`.
