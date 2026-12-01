@@ -396,6 +396,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/probability_fns.cpp
   runtime/kernels/legacy_fns.cpp
   runtime/kernels/matrix_fns.cpp
+  runtime/kernels/dlm_obs.cpp
   runtime/kernels/library_fns.cpp
   runtime/kernels/matrix_solve.cpp
   runtime/kernels/scalar_binary.cpp
@@ -1567,6 +1568,7 @@ set(STANLI_TESTS
   test_lower test_region_map test_copy_prop test_dynamic_index
   test_lower_views
   test_native_matrix_pullbacks
+  test_dlm_obs
   test_data test_e2e
   test_reroll test_profile test_inplace test_pass_safety test_sampling
   test_ode_prog test_mir_program_conformance

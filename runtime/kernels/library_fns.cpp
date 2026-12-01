@@ -1,3 +1,5 @@
+#include "dlm_obs.hpp"
+
 #include <stanli/builtin_registry.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/legacy.hpp>
@@ -266,41 +268,6 @@ struct HmmHiddenStateProbOp {
   }
 };
 
-struct GaussianDlmObsOp {
-  template <typename S>
-  static S call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    const int64_t r = ctx.idata[0], steps = ctx.idata[1], n = ctx.idata[2];
-    const bool v_matrix = ctx.idata[3] != 0;
-    const int64_t v_size = v_matrix ? r * r : r;
-    const S* packed = xs[1].data();
-    const Mat<S> y = Eigen::Map<const Mat<S>>(xs[0].data(), r, steps);
-    const Mat<S> F = Eigen::Map<const Mat<S>>(packed, n, r);
-    packed += n * r;
-    const Mat<S> G = Eigen::Map<const Mat<S>>(packed, n, n);
-    packed += n * n;
-    const S* v = packed;
-    packed += v_size;
-    const Mat<S> W = Eigen::Map<const Mat<S>>(packed, n, n);
-    packed += n * n;
-    const Vec<S> m0 = Eigen::Map<const Vec<S>>(packed, n);
-    packed += n;
-    const Mat<S> C0 = Eigen::Map<const Mat<S>>(packed, n, n);
-    const auto density = [&](const auto& V) {
-      // In values_only(ctx) on double with an active parameter, <true> would
-      // see all-double types and drop the entire density to 0.0.
-      const bool drop = (ctx.variant & 1u) != 0 &&
-                        !(std::is_same_v<S, double> &&
-                          (ctx.variant & kMatrixActiveForward) != 0);
-      return drop ? stan::math::gaussian_dlm_obs_lpdf<true>(y, F, G, V, W, m0,
-                                                            C0)
-                  : stan::math::gaussian_dlm_obs_lpdf<false>(y, F, G, V, W, m0,
-                                                             C0);
-    };
-    return v_matrix ? density(Mat<S>(Eigen::Map<const Mat<S>>(v, r, r)))
-                    : density(Vec<S>(Eigen::Map<const Vec<S>>(v, r)));
-  }
-};
-
 std::vector<int> csr_ints(const KernelCtx& ctx, int64_t* at) {
   const int64_t count = ctx.idata[*at];
   std::vector<int> values(ctx.idata + *at + 1, ctx.idata + *at + 1 + count);
@@ -495,7 +462,7 @@ void register_library_kernels() {
   register_kernel(OP_QUANTILE, Kernel{quantile_fwd, quantile_bwd, nullptr});
   register_library<CsrMatrixTimesVectorOp>(OP_CSR_MATRIX_TIMES_VECTOR);
   register_library<CsrToDenseMatrixOp>(OP_CSR_TO_DENSE_MATRIX);
-  register_library<GaussianDlmObsOp, true>(OP_GAUSSIAN_DLM_OBS_LPDF);
+  register_kernel(OP_GAUSSIAN_DLM_OBS_LPDF, make_gaussian_dlm_obs_kernel());
   register_library<LogMixVecOp>(OP_LOG_MIX_VEC);
   register_library<HmmMarginalOp>(OP_HMM_MARGINAL);
   register_library<HmmHiddenStateProbOp>(OP_HMM_HIDDEN_STATE_PROB);
