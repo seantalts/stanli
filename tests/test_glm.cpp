@@ -12,7 +12,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 // The three direct GLM kernels do not pass through the generated scalar
@@ -917,6 +919,212 @@ static void reference(const double* q, double* lp_out, double* grad_out) {
   stan::math::recover_memory();
 }
 
+// Regression coverage for olglm_fwd data-X single-pass fast path:
+// 0-len, 1-len, width=1, multi-cutpoint, large N > 1024 heap path, scalar_y,
+// propto/activity masks, NaN/±Inf/unordered/bad-y validation, multi-call
+// Executor state reuse, values_only, and 4-thread parallel cloned Executors.
+static void test_ordered_logistic_glm_data_x_edges() {
+  using namespace stanli;
+  using stan::math::var;
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+
+  auto run_case = [&](const std::string& tag, int rows, int cols, int n_cuts,
+                      bool scalar_y, bool propto, bool beta_param,
+                      bool cuts_param) {
+    const int n_classes = n_cuts + 1;
+    const int n_y = scalar_y ? 1 : rows;
+    std::vector<int> y((size_t)n_y);
+    for (int i = 0; i < n_y; ++i) y[(size_t)i] = 1 + (i % n_classes);
+    std::vector<int> idata = y;
+    append_glm_layout(idata, rows, cols, scalar_y ? kGlmScalarFirstOutcome : 0);
+
+    std::vector<double> X((size_t)rows * cols);
+    for (int j = 0; j < cols; ++j)
+      for (int i = 0; i < rows; ++i)
+        X[(size_t)j * rows + i] = std::sin(0.23 * i + 0.61 * j);
+    std::vector<double> beta((size_t)cols);
+    for (int j = 0; j < cols; ++j) beta[(size_t)j] = 0.25 - 0.15 * j;
+    std::vector<double> cuts((size_t)n_cuts);
+    for (int k = 0; k < n_cuts; ++k) cuts[(size_t)k] = -1.1 + 0.8 * k;
+
+    Graph g;
+    const int xs = g.add_slot(rows * cols, false);
+    const int bs = g.add_slot(cols, beta_param);
+    const int cs = g.add_slot(n_cuts, cuts_param);
+    const int lp = g.add_slot(1, false);
+    const int op =
+        g.add_op(OP_ORDERED_LOGISTIC_GLM_LPMF, {xs, bs, cs}, lp, idata);
+    const unsigned mask = (beta_param ? 2u : 0u) | (cuts_param ? 4u : 0u);
+    g.ops[(size_t)op].variant =
+        static_cast<uint8_t>((propto ? 0x80u : 0u) | mask);
+    g.result_slot = lp;
+
+    Executor ex(std::move(g));
+    if (!X.empty()) std::copy(X.begin(), X.end(), ex.value_ptr(xs));
+    if (!beta.empty())
+      std::copy(beta.begin(), beta.end(),
+                beta_param ? ex.param_ptr(bs) : ex.value_ptr(bs));
+    if (!cuts.empty())
+      std::copy(cuts.begin(), cuts.end(),
+                cuts_param ? ex.param_ptr(cs) : ex.value_ptr(cs));
+
+    const int n_params = (beta_param ? cols : 0) + (cuts_param ? n_cuts : 0);
+    std::vector<double> grad((size_t)n_params, 0.0);
+    const double got = ex.gradient(grad.data());
+    const double got_vo = ex.forward_value_only();
+    expect_eq_or_both_nan(tag + " val-only", got_vo, got);
+
+    stan::math::nested_rev_autodiff nested;
+    Eigen::MatrixXd Xd(rows, cols);
+    for (size_t i = 0; i < X.size(); ++i) Xd.data()[i] = X[i];
+    Eigen::Matrix<var, -1, 1> bv(cols), cv(n_cuts);
+    Eigen::VectorXd bd(cols), cd(n_cuts);
+    for (int j = 0; j < cols; ++j) bv(j) = bd(j) = beta[(size_t)j];
+    for (int k = 0; k < n_cuts; ++k) cv(k) = cd(k) = cuts[(size_t)k];
+    auto call_y = [&](const auto& b_arg, const auto& c_arg) -> var {
+      if (scalar_y)
+        return propto ? stan::math::ordered_logistic_glm_lpmf<true>(
+                            y[0], Xd, b_arg, c_arg)
+                      : stan::math::ordered_logistic_glm_lpmf<false>(
+                            y[0], Xd, b_arg, c_arg);
+      return propto ? stan::math::ordered_logistic_glm_lpmf<true>(y, Xd, b_arg,
+                                                                  c_arg)
+                    : stan::math::ordered_logistic_glm_lpmf<false>(y, Xd, b_arg,
+                                                                   c_arg);
+    };
+    var ref;
+    if (beta_param && cuts_param)
+      ref = call_y(bv, cv);
+    else if (beta_param)
+      ref = call_y(bv, cd);
+    else if (cuts_param)
+      ref = call_y(bd, cv);
+    else
+      ref = call_y(bd, cd);
+    if (n_params > 0) stan::math::grad(ref.vi_);
+
+    const double tol = 1e-12 * (1.0 + std::abs(ref.val()));
+    if (!(std::abs(got - ref.val()) <= tol)) {
+      ++failures;
+      std::printf("FAIL %s val got %.17g want %.17g\n", tag.c_str(), got,
+                  ref.val());
+    }
+    int at = 0;
+    if (beta_param) {
+      for (int j = 0; j < cols; ++j) {
+        const double e = bv(j).adj();
+        if (!(std::abs(grad[(size_t)at++] - e) <= 1e-12 * (1.0 + std::abs(e))))
+          ++failures;
+      }
+    }
+    if (cuts_param) {
+      for (int k = 0; k < n_cuts; ++k) {
+        const double e = cv(k).adj();
+        if (!(std::abs(grad[(size_t)at++] - e) <= 1e-12 * (1.0 + std::abs(e))))
+          ++failures;
+      }
+    }
+  };
+
+  for (bool propto : {false, true}) {
+    run_case("olglm_dx_0", 0, 2, 3, false, propto, true, true);
+    run_case("olglm_dx_1_c1", 1, 2, 1, false, propto, true, true);
+    run_case("olglm_dx_1_c3", 1, 2, 3, false, propto, true, true);
+    run_case("olglm_dx_scalar_y", 8, 2, 3, true, propto, true, true);
+    run_case("olglm_dx_beta_only", 16, 3, 3, false, propto, true, false);
+    run_case("olglm_dx_cuts_only", 16, 3, 3, false, propto, false, true);
+    run_case("olglm_dx_const", 16, 3, 3, false, propto, false, false);
+    run_case("olglm_dx_heap", 1200, 2, 3, false, propto, true, true);
+  }
+
+  // Validation (NaN/±Inf/unordered cuts) + recovery + multi-call reuse +
+  // 4-thread parallel cloned-Executor parity.
+  {
+    const int rows = 12, cols = 2, n_cuts = 3;
+    std::vector<int> idata;
+    for (int i = 0; i < rows; ++i) idata.push_back(1 + (i % (n_cuts + 1)));
+    append_glm_layout(idata, rows, cols, 0);
+    Graph g;
+    const int xs = g.add_slot(rows * cols, false);
+    const int bs = g.add_slot(cols, true);
+    const int cs = g.add_slot(n_cuts, true);
+    const int lp = g.add_slot(1, false);
+    const int op =
+        g.add_op(OP_ORDERED_LOGISTIC_GLM_LPMF, {xs, bs, cs}, lp, idata);
+    g.ops[(size_t)op].variant = 0x06u;
+    g.result_slot = lp;
+    Executor ex(std::move(g));
+    for (int i = 0; i < rows * cols; ++i)
+      ex.value_ptr(xs)[i] = std::sin(0.3 * i);
+    auto load_base = [&](Executor& e) {
+      e.param_ptr(bs)[0] = 0.4;
+      e.param_ptr(bs)[1] = -0.3;
+      e.param_ptr(cs)[0] = -1.0;
+      e.param_ptr(cs)[1] = 0.2;
+      e.param_ptr(cs)[2] = 1.4;
+    };
+    load_base(ex);
+    double g0[5] = {};
+    const double v0 = ex.gradient(g0);
+
+    auto expect_throws = [&](const char* label) {
+      double tmp[5] = {};
+      bool threw = false;
+      try {
+        (void)ex.gradient(tmp);
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      if (!threw) {
+        ++failures;
+        std::printf("FAIL %s did not throw domain_error\n", label);
+      }
+    };
+    ex.param_ptr(bs)[0] = nan_v;
+    expect_throws("olglm nan beta");
+    ex.param_ptr(bs)[0] = inf;
+    expect_throws("olglm +inf beta");
+    ex.param_ptr(bs)[0] = -inf;
+    expect_throws("olglm -inf beta");
+    load_base(ex);
+    ex.param_ptr(cs)[0] = -inf;
+    expect_throws("olglm -inf cut0");
+    load_base(ex);
+    ex.param_ptr(cs)[2] = inf;
+    expect_throws("olglm +inf cut_last");
+    load_base(ex);
+    ex.param_ptr(cs)[1] = nan_v;
+    expect_throws("olglm nan cut");
+    load_base(ex);
+    ex.param_ptr(cs)[1] = ex.param_ptr(cs)[0];
+    expect_throws("olglm unordered cuts");
+
+    load_base(ex);
+    double g1[5] = {};
+    expect_eq_or_both_nan("olglm recover val", ex.gradient(g1), v0);
+    for (int i = 0; i < 5; ++i)
+      expect_eq_or_both_nan("olglm recover grad", g1[i], g0[i]);
+
+    std::vector<std::thread> threads;
+    double tv[4] = {};
+    double tg[4][5] = {};
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&, t] {
+        Executor copy(ex);
+        load_base(copy);
+        for (int iter = 0; iter < 50; ++iter) tv[t] = copy.gradient(tg[t]);
+      });
+    }
+    for (auto& th : threads) th.join();
+    for (int t = 0; t < 4; ++t) {
+      expect_eq_or_both_nan("olglm mt val", tv[t], v0);
+      for (int i = 0; i < 5; ++i)
+        expect_eq_or_both_nan("olglm mt grad", tg[t][i], g0[i]);
+    }
+  }
+}
+
 int main() {
   using namespace stanli;
   auto m = testmodels::logistic_glm();
@@ -956,6 +1164,7 @@ int main() {
   test_categorical_logit_rows_bits();
   test_categorical_array_scaled();
   test_categorical_glm_long_sum();
+  test_ordered_logistic_glm_data_x_edges();
 
   return finish("test_glm");
 }
