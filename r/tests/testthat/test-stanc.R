@@ -87,7 +87,6 @@ test_that("the bundled JavaScript compiler reads @latent and warns on other anno
 })
 
 test_that("each JavaScript engine calls stanli_compile and reports its messages", {
-  skip_if_not_installed("jsonlite")
   engines <- installed_js_engines()
   skip_if(!length(engines), "neither V8 nor QuickJSR is installed")
 
@@ -387,7 +386,6 @@ test_that("native discovery finds stanli-compile beside the runtime only", {
 
 test_that("the webR helper calls stanli_compile and reports its messages", {
   skip_if_not_installed("V8")
-  skip_if_not_installed("jsonlite")
 
   state <- stanli:::stanc_js_ctx
   had_loaded <- exists("webr_loaded", envir = state, inherits = FALSE)
@@ -516,8 +514,6 @@ test_that("runtime asset names match the five published targets", {
 })
 
 test_that("fast_math selects the fast producer in every compile path", {
-  skip_if_not_installed("jsonlite")
-
   seen <- NULL
   run_stanc <- function(compiler, args, stdout, stderr) {
     seen <<- args

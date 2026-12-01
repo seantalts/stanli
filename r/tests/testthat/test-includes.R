@@ -117,7 +117,6 @@ test_that("the R JavaScript compiler uses Stan's nested include semantics", {
 
 test_that("webR transports nested include files to the real JavaScript compiler", {
   skip_if_not_installed("V8")
-  skip_if_not_installed("jsonlite")
   f <- include_fixture()
   on.exit(unlink(f$root, recursive = TRUE), add = TRUE)
   state <- stanli:::stanc_js_ctx

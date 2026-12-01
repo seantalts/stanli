@@ -5,7 +5,6 @@ installed_js_engines <- function() {
 
 # For tests that run the bundled stanc.js through whichever engine is found.
 skip_without_js_compiler <- function() {
-  skip_if_not_installed("jsonlite")
   skip_if(!length(installed_js_engines()), "neither V8 nor QuickJSR is installed")
   skip_if(!nzchar(stanli:::stanc_js_path()) ||
             !file.exists(stanli:::stanc_js_path()),

@@ -4,7 +4,6 @@ bridgestan_code <- "
   model { mu ~ normal(0, 5); y ~ normal(mu, 1); }"
 
 parse_bridgestan_data <- function(text) {
-  skip_if_not_installed("jsonlite")
   jsonlite::fromJSON(text, simplifyVector = FALSE)
 }
 
