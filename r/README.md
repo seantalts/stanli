@@ -12,7 +12,7 @@ install.packages("stanli", repos = "https://seantalts.r-universe.dev")
 # install.packages("remotes")
 # remotes::install_github("seantalts/stanli@*release", subdir = "r")
 
-# or from a checkout
+# or from a checkout, after install.packages("jsonlite")
 # R CMD INSTALL r
 ```
 

@@ -17,8 +17,8 @@ URL: https://github.com/seantalts/stanli
 BugReports: https://github.com/seantalts/stanli/issues
 Encoding: UTF-8
 Depends: R (>= 4.0)
-Imports: utils, tools, methods, stats
-Suggests: V8, QuickJSR, jsonlite, posterior, bayesplot, loo, rstantools, tidybayes,
+Imports: utils, tools, methods, stats, jsonlite
+Suggests: V8, QuickJSR, posterior, bayesplot, loo, rstantools, tidybayes,
     callr, rstan, cmdstanr, shinystan, brms, nutpieR (>= 1.9.0), bridgesampling,
     coda, Matrix, testthat (>= 3.0.0)
 Additional_repositories: https://stan-dev.r-universe.dev,

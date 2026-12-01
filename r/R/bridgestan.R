@@ -149,9 +149,8 @@ nutpie_join <- function(pre, post) {
   out
 }
 
-# nutpie's sampler settings arrive as JSON text; nutpieR imports jsonlite,
-# so it is installed whenever this runs. The settings nest, so the key is
-# looked up at any depth.
+# nutpie's sampler settings arrive as JSON text. The settings nest, so the
+# key is looked up at any depth.
 nutpie_config_number <- function(config, key, default) {
   find <- function(x) {
     if (!is.list(x)) return(NULL)
