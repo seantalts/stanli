@@ -152,4 +152,6 @@ all. Chain `c` of the run uses CmdStan's stream for
 Interrupting R (Ctrl-C, or the stop button in RStudio) stops
   every chain after its current transition and raises the usual
   interrupt; no fit is returned.
+  An R error raised during the run, such as a time limit from
+  setTimeLimit(), stops it the same way and is raised again as that error.
 }

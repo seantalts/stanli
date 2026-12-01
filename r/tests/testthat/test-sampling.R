@@ -1093,3 +1093,53 @@ test_that("tuple parameters take nested starting values", {
   expect_equal(unconstrain(model, list(a = 1), partial = TRUE, seed = 1),
                c(1, drawn[-1]))
 })
+
+# Runs `run()` under an elapsed time limit inside tryCatch(error = ), the way
+# R.utils::withTimeout() does, and returns what the handler saw and what R
+# printed to stderr.
+under_time_limit <- function(run, seconds) {
+  on.exit(setTimeLimit(elapsed = Inf), add = TRUE)
+  caught <- NULL
+  printed <- utils::capture.output(type = "message", tryCatch({
+    setTimeLimit(elapsed = seconds, transient = TRUE)
+    run()
+  }, error = function(e) caught <<- conditionMessage(e)))
+  setTimeLimit(elapsed = Inf)
+  list(caught = caught, printed = printed)
+}
+
+# Rosenbrock, so the optimizer takes many iterations, with a loop that makes
+# each gradient take about a quarter of a second.
+slow_gradient_model <- function() {
+  stanli_model(code = "
+    parameters { vector[2] x; }
+    model {
+      real s = 0;
+      for (i in 1:50000000) s += 1e-300 * i * x[1];
+      target += -(square(1 - x[1]) + 100 * square(x[2] - square(x[1])))
+                + 1e-300 * s;
+    }")
+}
+
+test_that("a time limit during sampling is raised as that error", {
+  skip_without_runtime()
+  model <- stanli_model(
+    code = "parameters { vector[100] x; } model { x ~ std_normal(); }")
+  out <- under_time_limit(function()
+    sample_model(model, chains = 1, warmup = 1e6, samples = 1e6, refresh = 0),
+    seconds = 1)
+  expect_match(out$caught, "time limit")
+  expect_identical(out$printed, character(0))
+})
+
+test_that("a time limit during optimization or Pathfinder is raised as that error", {
+  skip_without_runtime()
+  model <- slow_gradient_model()
+  out <- under_time_limit(function() optimize_model(model), seconds = 0.5)
+  expect_match(out$caught, "time limit")
+  expect_identical(out$printed, character(0))
+  out <- under_time_limit(function() pathfinder_model(model, draws = 10),
+                          seconds = 0.5)
+  expect_match(out$caught, "time limit")
+  expect_identical(out$printed, character(0))
+})
