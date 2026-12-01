@@ -253,6 +253,26 @@ test_that("a length-1 R vector fills a declaration whose extents are all 1", {
                fixed = TRUE)
 })
 
+test_that("a plain number is a starting value for a parameter whose extents are all 1", {
+  skip_without_runtime()
+  # Issue #703: brms declares the SD of a lone varying intercept as
+  # vector<lower=0>[1], and brms passes partial inits.
+  m <- stanli_model(code = "
+    parameters { real mu; vector<lower=0>[1] tau; array[1] real z; }
+    model { mu ~ normal(0, 1); tau ~ normal(0, 1); z ~ normal(0, 1); }")
+  expect_equal(unconstrain(m, list(mu = 0.1, tau = 0.5, z = 0.2)),
+               c(0.1, log(0.5), 0.2))
+  expect_equal(unconstrain(m, list(mu = 0.1, tau = 0.5), partial = TRUE,
+                           seed = 1)[1:2], c(0.1, log(0.5)))
+  expect_equal(unconstrain(m, list(z = 0.2), partial = TRUE, seed = 1)[3], 0.2)
+  expect_error(unconstrain(m, list(mu = 0.1, tau = c(0.5, 0.6), z = 0.2)),
+               "variable name=tau; position=0; dims declared=(1); dims found=(2)",
+               fixed = TRUE)
+  expect_error(unconstrain(m, list(mu = c(0.1, 0.2), tau = 0.5, z = 0.2)),
+               "variable name=mu; dims declared=(); dims found=(2)",
+               fixed = TRUE)
+})
+
 test_that("the data is written from its declarations, as cmdstanr 1.0 does", {
   skip_without_runtime()
   code <- "

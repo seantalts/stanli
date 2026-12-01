@@ -34,10 +34,22 @@ algorithm_number <- function(x, name, positive = TRUE) {
   as.double(x)
 }
 
+# A named list of constrained values would otherwise be flattened and read
+# on the unconstrained scale whenever its length happened to match.
+check_unconstrained_init <- function(init) {
+  if (is.list(init))
+    stop("init is a list. Starting values here are on the unconstrained ",
+         "scale, as a numeric vector or a matrix with one row per chain. To ",
+         "start from constrained values such as list(sigma = 1), pass ",
+         "unconstrain(model, init).", call. = FALSE)
+  invisible(NULL)
+}
+
 # Starting points as the runtime reads them: `count` rows of unconstrained
 # values, row-major, or nothing for random starts.
 algorithm_inits <- function(model, init, count) {
   if (is.null(init)) return(numeric(0))
+  check_unconstrained_init(init)
   n <- as.integer(model$n_unconstrained)
   m <- if (is.matrix(init)) init else
     matrix(rep(as.double(init), count), nrow = count, byrow = TRUE)

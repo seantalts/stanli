@@ -925,6 +925,7 @@ sample_model <- function(model, chains = 4, seed = 1, warmup = 1000,
   }
   init_vec <- numeric(0)
   if (!is.null(init)) {
+    check_unconstrained_init(init)
     m <- if (is.matrix(init)) init else
       matrix(rep(as.double(init), chains), nrow = chains, byrow = TRUE)
     if (!identical(dim(m), c(as.integer(chains),
@@ -1272,6 +1273,7 @@ optimize_model <- function(model, seed = 1, iter = 2000, init = NULL,
   load_runtime()
   model <- with_run_seed(model, seed)
   opts <- list(as.integer(seed), iter, TRUE, init_radius)
+  if (!is.null(init)) check_unconstrained_init(init)
   init_vec <- if (is.null(init)) numeric(0) else as.double(init)
   r <- .Call("stanli_r_optimize", model$ptr, opts, init_vec)
   algorithm_interrupt(r, "optimization")

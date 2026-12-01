@@ -1143,3 +1143,28 @@ test_that("a time limit during optimization or Pathfinder is raised as that erro
   expect_match(out$caught, "time limit")
   expect_identical(out$printed, character(0))
 })
+
+test_that("a list of named starting values points to unconstrain()", {
+  skip_without_runtime()
+  # A list of three scalars used to be flattened and read as unconstrained
+  # values, so tau = 0.5 started at log(tau) = 0.5.
+  m <- stanli_model(code = "
+    parameters { real mu; real<lower=0> tau; real z; }
+    model { mu ~ normal(0, 1); tau ~ normal(0, 1); z ~ normal(0, 1); }")
+  init <- list(mu = 0.1, tau = 0.5, z = 0.2)
+  hint <- "init is a list. Starting values here are on the unconstrained scale"
+  expect_error(sample_model(m, chains = 1, warmup = 10, samples = 10,
+                            refresh = 0, init = init), hint, fixed = TRUE)
+  expect_error(sample_model(m, chains = 1, samples = 5, fixed_param = TRUE,
+                            refresh = 0, init = init), hint, fixed = TRUE)
+  expect_error(optimize_model(m, init = init), hint, fixed = TRUE)
+  expect_error(pathfinder_model(m, init = init), hint, fixed = TRUE)
+  expect_error(sample_model(m, chains = 1, warmup = 10, samples = 10,
+                            refresh = 0, init = init),
+               "unconstrain(model, init)", fixed = TRUE)
+  start <- unconstrain(m, init)
+  expect_equal(start, c(0.1, log(0.5), 0.2))
+  fit <- sample_model(m, chains = 1, warmup = 10, samples = 10, refresh = 0,
+                      init = start, show_messages = FALSE)
+  expect_s3_class(fit, "stanli_fit")
+})
