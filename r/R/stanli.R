@@ -837,6 +837,8 @@ complete_partial_inits <- function(model, values, init_radius, seed,
 #' @details Interrupting R (Ctrl-C, or the stop button in RStudio) stops
 #'   every chain after its current transition and raises the usual
 #'   interrupt; no fit is returned.
+#'   An R error raised during the run, such as a time limit from
+#'   setTimeLimit(), stops it the same way and is raised again as that error.
 #' @return An object of class `stanli_fit`. Its `report` element contains
 #'   per-chain warmup and sampling times plus exact divergence and
 #'   maximum-treedepth counts. Sampling metadata (`warmup`, `samples`, `thin`, `save_warmup`,
@@ -1009,6 +1011,8 @@ append_draws <- function(a, b) {
 #' @param ... Not used; any other sampler setting is an error.
 #' @details Interrupting R stops every chain after its current transition and
 #'   raises the usual interrupt; no fit is returned.
+#'   An R error raised during the run, such as a time limit from
+#'   setTimeLimit(), stops it the same way and is raised again as that error.
 #' @return A new `stanli_fit` with the new draws, sampler columns and
 #'   unconstrained draws appended to the old ones in each chain, after any
 #'   saved warmup. `samples` is the total, the `report` sums sampling times and
