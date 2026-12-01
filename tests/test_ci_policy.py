@@ -868,18 +868,29 @@ class ReleasePromotionTest(unittest.TestCase):
         "portable browser compiler",
     ]
     npm_artifacts = ["wasm", "browser-compilers"]
+    r_jobs = [
+        "static project checks",
+        "R package against the runtime",
+        "R ecosystem (darwin-arm64)",
+        "R ecosystem (windows-x86_64)",
+    ]
 
     @classmethod
     def setUpClass(cls):
         cls.jobs = workflow("wheels.yml")["jobs"]
         cls.bash = shutil.which("bash")
 
+    def test_r_tags_trigger_the_workflow(self):
+        self.assertIn("r-v*", workflow("wheels.yml")["on"]["push"]["tags"])
+
     def test_tags_run_only_release_promotion_and_publish_jobs(self):
         v_active = {"release-source", "npm-publish", "runtime-release", "publish"}
         npm_active = {"release-source", "npm-publish"}
+        r_active = {"release-source", "r-release"}
         for name, job in self.jobs.items():
             for ref, active in (("refs/tags/v1.0.0", v_active),
-                                ("refs/tags/npm-v1.0.0", npm_active)):
+                                ("refs/tags/npm-v1.0.0", npm_active),
+                                ("refs/tags/r-v1.0.0.1", r_active)):
                 with self.subTest(job=name, ref=ref):
                     ctx = {
                         "github.event_name": "push",
@@ -944,7 +955,7 @@ class ReleasePromotionTest(unittest.TestCase):
                     else:
                         actual_artifacts.add(aname)
 
-        for name in self.v_jobs:
+        for name in self.v_jobs + self.r_jobs:
             self.assertIn(name, actual_jobs)
         for name in self.v_artifacts:
             self.assertIn(name, actual_artifacts)
@@ -1062,6 +1073,25 @@ class ReleasePromotionTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, {"run_id": "600"})
 
+    def test_r_tag_requires_only_r_jobs_and_no_artifacts(self):
+        code, out, _ = self.run_locator(
+            "refs/tags/r-v0.34.0.1",
+            [([self.make_run(650)], {"650": self.ok_jobs(self.r_jobs)}, {"650": []})],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, {"run_id": "650"})
+
+        bad_jobs = [dict(j, conclusion="failure")
+                    if j["name"] == "R package against the runtime" else j
+                    for j in self.ok_jobs(self.r_jobs)]
+        code, out, msg = self.run_locator(
+            "refs/tags/r-v0.34.0.1",
+            [([self.make_run(651)], {"651": bad_jobs}, {"651": []})],
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, {})
+        self.assertIn("R package against the runtime=failure", msg)
+
     def test_in_progress_main_run_waits_then_promotes_or_fails_fast(self):
         in_prog = [dict(j, status="in_progress", conclusion=None) if j["name"] == "win_amd64" else j
                    for j in self.ok_jobs(self.v_jobs)]
@@ -1097,6 +1127,165 @@ class ReleasePromotionTest(unittest.TestCase):
         )
         self.assertNotEqual(code, 0)
         self.assertIn("No main wheels.yml run found", msg)
+
+
+def fake_gh(directory):
+    fake = Path(directory) / "gh"
+    fake.write_text(
+        '#!/usr/bin/env bash\necho "gh $*" >> "$GH_LOG"\n'
+        'case "$2" in\n'
+        '  view) printf "%s" "$GH_VIEW"; exit "$GH_VIEW_STATUS" ;;\n'
+        'esac\n')
+    fake.chmod(0o755)
+
+
+class RReleaseTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.job = workflow("wheels.yml")["jobs"]["r-release"]
+
+    def step(self, name):
+        return next(item for item in self.job["steps"] if item.get("name") == name)
+
+    def test_runs_after_release_source_with_write_access(self):
+        self.assertEqual(self.job["needs"], ["release-source"])
+        self.assertEqual(self.job["permissions"]["contents"], "write")
+
+    def test_tests_use_the_downloaded_runtime_and_fail_on_skips(self):
+        self.assertNotIn("STANLI_RUNTIME", json.dumps(self.job))
+        step = self.step("Run the installed tests against that runtime")
+        self.assertEqual(step["env"]["STANLI_REQUIRE_RUNTIME"], "1")
+        self.assertIn("R_USER_CACHE_DIR", step["env"])
+        self.assertEqual(self.step("Install the pinned runtime")["env"]["R_USER_CACHE_DIR"],
+                         step["env"]["R_USER_CACHE_DIR"])
+        self.assertIn("stop_on_failure = TRUE", step["run"])
+
+    def check_tag(self, tag, version="0.33.0.1", pin="v0.33.0",
+                  view="false false", view_status=0):
+        step = self.step("The tag matches the R package and its runtime pin")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "r/R").mkdir(parents=True)
+            (tmp / "r/DESCRIPTION").write_text(
+                f"Package: stanli\nVersion: {version}\nTitle: x\n")
+            (tmp / "r/R/install.R").write_text(
+                f'stanli_runtime_release <- "{pin}"\n')
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            fake_gh(bin_dir)
+            log = tmp / "log"
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+                cwd=tmp, capture_output=True, text=True,
+                env=dict(os.environ,
+                         PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                         GITHUB_REF_NAME=tag, GH_LOG=str(log), GH_VIEW=view,
+                         GH_VIEW_STATUS=str(view_status)))
+            return (result.returncode, result.stdout + result.stderr,
+                    log.read_text() if log.exists() else "")
+
+    def test_a_matching_tag_passes(self):
+        status, out, log = self.check_tag("r-v0.33.0.1")
+        self.assertEqual(status, 0, out)
+        self.assertIn("gh release view v0.33.0", log)
+
+    def test_each_mismatch_fails_with_a_message(self):
+        for kwargs, message in (
+                ({"tag": "r-v0.33.0.2"}, "but r/DESCRIPTION says 0.33.0.1"),
+                ({"tag": "r-v0.33.0", "version": "0.33.0"}, "X.Y.Z.N with N >= 1"),
+                ({"tag": "r-v0.33.0.0", "version": "0.33.0.0"}, "X.Y.Z.N with N >= 1"),
+                ({"tag": "r-v0.33.0.1", "pin": "v0.32.0"}, "needs the v0.33.0 runtime"),
+                ({"tag": "r-v0.33.0.1", "view": "", "view_status": 1},
+                 "no GitHub release v0.33.0"),
+                ({"tag": "r-v0.33.0.1", "view": "false true"}, "is a prerelease"),
+                ({"tag": "r-v0.33.0.1", "view": "true false"}, "still a draft")):
+            with self.subTest(**kwargs):
+                status, out, _ = self.check_tag(**kwargs)
+                self.assertNotEqual(status, 0)
+                self.assertIn(message, out)
+
+    def publish(self, view="", view_status=1):
+        step = self.step("Publish the R release")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "stanli_0.33.0.1.tar.gz").write_text("")
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            fake_gh(bin_dir)
+            log = tmp / "log"
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+                cwd=tmp, capture_output=True, text=True,
+                env=dict(os.environ,
+                         PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                         GITHUB_REF_NAME="r-v0.33.0.1", GH_LOG=str(log),
+                         GH_VIEW=view, GH_VIEW_STATUS=str(view_status)))
+            return result.returncode, log.read_text() if log.exists() else ""
+
+    def test_a_new_tag_gets_a_draft_that_is_then_published_as_latest(self):
+        status, log = self.publish()
+        self.assertEqual(status, 0)
+        lines = log.splitlines()
+        create = next(line for line in lines if line.startswith("gh release create"))
+        for flag in ("r-v0.33.0.1", "--draft", "--generate-notes",
+                     "--title stanli R 0.33.0.1"):
+            self.assertIn(flag, create)
+        upload = next(line for line in lines if line.startswith("gh release upload"))
+        self.assertIn("stanli_0.33.0.1.tar.gz", upload)
+        self.assertIn("--clobber", upload)
+        edit = next(line for line in lines if line.startswith("gh release edit"))
+        self.assertIn("--draft=false", edit)
+        self.assertIn("--latest", edit)
+        self.assertLess(lines.index(create), lines.index(upload))
+        self.assertLess(lines.index(upload), lines.index(edit))
+
+    def test_a_rerun_after_publishing_uploads_nothing(self):
+        status, log = self.publish(view="false", view_status=0)
+        self.assertEqual(status, 0)
+        self.assertNotIn("gh release upload", log)
+
+
+class CheckVersionsTest(unittest.TestCase):
+    def run_check(self, python="0.33.0", runtime="0.33.0", r="0.33.0",
+                  pin="v0.33.0"):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "tools").mkdir()
+            shutil.copy(ROOT / "tools/check_versions.sh", tmp / "tools")
+            (tmp / "python/stanli").mkdir(parents=True)
+            (tmp / "python/stanli/__init__.py").write_text(
+                f'__version__ = "{python}"\n')
+            (tmp / "runtime/src").mkdir(parents=True)
+            (tmp / "runtime/src/version.hpp").write_text(
+                f'#define STANLI_VERSION "{runtime}"\n')
+            (tmp / "r/R").mkdir(parents=True)
+            (tmp / "r/DESCRIPTION").write_text(
+                f"Package: stanli\nVersion: {r}\n")
+            (tmp / "r/R/install.R").write_text(
+                f'stanli_runtime_release <- "{pin}"\n')
+            result = subprocess.run(["bash", str(tmp / "tools/check_versions.sh")],
+                                    capture_output=True, text=True)
+            return result.returncode, result.stdout + result.stderr
+
+    def test_the_current_tree_passes(self):
+        result = subprocess.run(["bash", str(ROOT / "tools/check_versions.sh")],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_matching_versions_and_r_only_releases_pass(self):
+        for r in ("0.33.0", "0.33.0.1", "0.33.0.12"):
+            with self.subTest(r=r):
+                status, out = self.run_check(r=r)
+                self.assertEqual(status, 0, out)
+                self.assertIn("r/DESCRIPTION " + r, out)
+
+    def test_mismatches_fail(self):
+        for kwargs in ({"runtime": "0.32.0"}, {"r": "0.33.1"}, {"r": "0.32.0.1"},
+                       {"r": "0.33.0.x"}, {"r": "0.33.0.0"}, {"r": "0.33.0."},
+                       {"pin": "v0.32.0"}, {"pin": "0.33.0"}):
+            with self.subTest(**kwargs):
+                status, _ = self.run_check(**kwargs)
+                self.assertNotEqual(status, 0)
 
 
 class MpmathRequiredTest(unittest.TestCase):

@@ -73,7 +73,8 @@
 #' @details Interrupting R (Ctrl-C, or the stop button in RStudio) stops the
 #'   run when the current chain finishes, because the runtime cannot stop a
 #'   WALNUTS chain partway. It then raises the usual interrupt and returns no
-#'   fit.
+#'   fit. An R error raised during the run, such as a time limit from
+#'   setTimeLimit(), stops it the same way and is then raised as that error.
 #' @return An object of class `stanli_fit` with `algorithm` and
 #'   `sampler_backend` set to `"walnuts"`, `max_error` recording the setting
 #'   and `step_size` the adapted macro step size of each chain.

@@ -904,32 +904,70 @@ SEXP stanli_r_grad(SEXP m, SEXP q) {
   return out;
 }
 
-static void check_interrupt(void* unused) {
-  (void)unused;
-  R_CheckUserInterrupt();
+/* The condition that stopped the last poll, kept until interrupted_result()
+ * takes it or the next call that polls clears it. */
+static SEXP poll_condition = NULL;
+
+static void poll_reset(void) {
+  if (poll_condition != NULL) R_ReleaseObject(poll_condition);
+  poll_condition = NULL;
 }
 
-/* A pending interrupt would longjmp straight through the runtime's C++
- * frames. R_ToplevelExec catches it instead and answers FALSE, which the
- * runtime turns into a stop; the R side raises the interrupt again once the
- * sampler has returned. */
+static SEXP run_interrupt_check(void* unused) {
+  (void)unused;
+  R_CheckUserInterrupt();
+  return R_NilValue;
+}
+
+static SEXP keep_condition(SEXP cond, void* stopped) {
+  poll_reset();
+  R_PreserveObject(cond);
+  poll_condition = cond;
+  *(int*)stopped = 1;
+  return R_NilValue;
+}
+
+/* R_CheckUserInterrupt raises a user interrupt, and also R errors such as a
+ * setTimeLimit() limit. Either is caught here, unprinted, and kept so the R
+ * side can raise it again once the runtime has returned. */
+static void check_interrupt(void* stopped) {
+  SEXP conds = PROTECT(allocVector(STRSXP, 2));
+  SET_STRING_ELT(conds, 0, mkChar("error"));
+  SET_STRING_ELT(conds, 1, mkChar("interrupt"));
+  R_tryCatch(run_interrupt_check, NULL, conds, keep_condition, stopped, NULL,
+             NULL);
+  UNPROTECT(1);
+}
+
+/* 1 when R wants the call stopped. Nothing may longjmp through the
+ * runtime's C++ frames, so R_ToplevelExec catches any other unwind too. */
+static int poll_stop(void) {
+  int stopped = 0;
+  if (!R_ToplevelExec(check_interrupt, &stopped)) stopped = 1;
+  return stopped;
+}
+
 static int sample_poll(void* user) {
   (void)user;
   R_ToplevelExec(flush_messages_cb, NULL);
-  return R_ToplevelExec(check_interrupt, NULL) ? 0 : 1;
+  return poll_stop();
 }
 
-/* What a stopped call returns; algorithm_interrupt() in R raises it. */
+/* What a stopped call returns; algorithm_interrupt() in R raises the
+ * condition it holds, or an interrupt when it holds none. */
 static SEXP interrupted_result(void) {
-  const char* names[] = {"interrupted", ""};
+  const char* names[] = {"interrupted", "condition", ""};
   SEXP out = PROTECT(mkNamed(VECSXP, names));
   SET_VECTOR_ELT(out, 0, ScalarLogical(1));
+  if (poll_condition != NULL) SET_VECTOR_ELT(out, 1, poll_condition);
+  poll_reset();
   UNPROTECT(1);
   return out;
 }
 
 SEXP stanli_r_hessian(SEXP m, SEXP q) {
   require_loaded();
+  poll_reset();
   stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_unconstrained(mm);
   if (TYPEOF(q) != REALSXP || XLENGTH(q) != n)
@@ -1130,6 +1168,7 @@ static char* copy_text(const char* s) {
  * are 0-based, and b and w are n * rank row-major vectors. */
 SEXP stanli_r_laplace_whiten(SEXP m, SEXP q_start, SEXP latent, SEXP options) {
   require_laplace_whiten();
+  poll_reset();
   stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_unconstrained(mm);
   if (TYPEOF(q_start) != REALSXP || XLENGTH(q_start) != n)
@@ -1302,6 +1341,7 @@ static void print_sample_reports(const stanli_sample_opts* o, int64_t nchain,
 SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
                                SEXP chain_id) {
   require_loaded();
+  poll_reset();
   stanli_model* mm = model_ptr(m);
   const int nchain = asInteger(chains);
   if (nchain <= 0) error("chains must be positive");
@@ -1386,6 +1426,7 @@ static double* transpose_3d_to_packed(const double* src, int64_t nchain,
 SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
                      SEXP metric_list, SEXP resume, SEXP show_messages) {
   require_loaded();
+  poll_reset();
   stanli_model* mm = model_ptr(m);
   stanli_sample_opts o;
   fill_sample_opts(&o, optlist);
@@ -1621,6 +1662,7 @@ SEXP stanli_r_diagnose(SEXP draws, SEXP dims, SEXP names, SEXP stats,
 
 SEXP stanli_r_optimize(SEXP m, SEXP optlist, SEXP init) {
   require_loaded();
+  poll_reset();
   stanli_model* mm = model_ptr(m);
   stanli_optimize_opts o;
   p_optimize_opts_init(&o);
@@ -1722,6 +1764,7 @@ static void check_opts(int failed, const char* err) {
 /* optlist: seed, chains, samples, thin, init_radius, refresh, chain_id. */
 SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits) {
   require_loaded();
+  poll_reset();
   stanli_model* mm = model_ptr(m);
   stanli_fixed_param_opts o;
   p_fixed_param_opts_init(&o);
@@ -1786,7 +1829,7 @@ static void walnuts_progress(int32_t i, int32_t warmup, void* user) {
   const clock_t now = clock();
   if (now - run->polled >= CLOCKS_PER_SEC / 10) {
     run->polled = now;
-    if (!R_ToplevelExec(check_interrupt, NULL)) {
+    if (poll_stop()) {
       run->interrupted = 1;
       return;
     }
@@ -1807,6 +1850,7 @@ static void walnuts_progress(int32_t i, int32_t warmup, void* user) {
  * chain_id, init_radius. `init` is empty for a random start. */
 SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP init) {
   require_loaded();
+  poll_reset();
   if (p_sample_walnuts_stats_init == NULL)
     error(
         "this stanli runtime cannot run WALNUTS from R. " OLDER_RUNTIME_ADVICE);
@@ -1871,6 +1915,7 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP init) {
 /* optlist: seed, draws, jacobian, calculate_lp, refresh. */
 SEXP stanli_r_laplace(SEXP m, SEXP optlist, SEXP mode) {
   require_loaded();
+  poll_reset();
   stanli_model* mm = model_ptr(m);
   stanli_laplace_opts o;
   p_laplace_opts_init(&o);
@@ -1919,6 +1964,7 @@ SEXP stanli_r_laplace(SEXP m, SEXP optlist, SEXP mode) {
  * refresh. */
 SEXP stanli_r_pathfinder(SEXP m, SEXP optlist, SEXP inits) {
   require_loaded();
+  poll_reset();
   stanli_model* mm = model_ptr(m);
   stanli_pathfinder_opts o;
   p_pathfinder_opts_init(&o);
@@ -1987,6 +2033,7 @@ SEXP stanli_r_pathfinder(SEXP m, SEXP optlist, SEXP inits) {
  * init_radius, refresh. */
 SEXP stanli_r_variational(SEXP m, SEXP optlist, SEXP init) {
   require_loaded();
+  poll_reset();
   stanli_model* mm = model_ptr(m);
   stanli_variational_opts o;
   p_variational_opts_init(&o);

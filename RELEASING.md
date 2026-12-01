@@ -28,8 +28,10 @@ Performance, Features, Fixes, then Docs and Internal:
 git tag -a v0.21.0 -m "stanli 0.21.0" && git push origin v0.21.0
 ```
 
-One `v*` tag publishes every channel: PyPI, npm, and the GitHub runtime
-release the R package installs from. Rather than rebuilding every platform,
+A `v*` tag publishes every channel: PyPI, npm, and the GitHub release
+with the runtime that the R package installs. An `npm-v*` tag republishes
+npm alone, and an `r-v*` tag publishes the R package alone (see
+[R-only releases](#r-only-releases)). Rather than rebuilding every platform,
 the `release-source` job locates the green `main` run of `wheels.yml` for the
 exact tagged commit (waiting for it if it is still in flight after a merge)
 and promotes its verified wheels, runtime tarballs, and browser artifacts to
@@ -75,12 +77,42 @@ The R sampling tests run in `wheels.yml` against the Linux library that
 build produced and fail if skipped; `r.yml` separately checks the package
 without a runtime.
 
+### R-only releases
+
+Use an R-only release when a fix changes only `r/` and the package still
+works with the runtime that it pins. It publishes the R source package and
+nothing else.
+
+Version it X.Y.Z.N, where vX.Y.Z is the pinned runtime and N starts at 1.
+Bump `Version` in `r/DESCRIPTION` only; `stanli_runtime_release` in
+`r/R/install.R` keeps pinning vX.Y.Z. Add a `CHANGELOG.md` entry headed for
+the R package, merge to `main`, wait for the `wheels.yml` run on `main` to
+finish, then tag:
+
+```
+git tag -a r-v0.33.0.1 -m "stanli R 0.33.0.1" && git push origin r-v0.33.0.1
+```
+
+The `r-release` job runs only after `release-source` finds the R jobs green
+on `main` for the tagged commit. It then checks that the tag equals the
+`r/DESCRIPTION` version, that the version has the X.Y.Z.N form, that
+`install.R` pins vX.Y.Z, and that vX.Y.Z is a published release. It builds
+and installs the package, downloads the pinned runtime with
+`stanli_install()` as a user would, and runs the installed tests against it.
+A package that needs a newer runtime fails here. Last, it publishes the
+release with the source package and marks it latest, which moves R-universe
+and `@*release` installs.
+
+The next full release bumps every version to X.Y.(Z+1) or later as usual.
+`tools/check_versions.sh` accepts an `r/DESCRIPTION` version equal to the
+Python version or that version plus `.N`.
+
 ## npm
 
 `@seantalts/stanli` rides the same `v*` tag. An `npm-vX.Y.Z` tag republishes
-npm alone when npm fails on a release that already went out everywhere
-else. Three quirks: a trusted publisher attaches only to a package that
-already exists, so a package's first version goes out by hand with
+npm alone. Use it when npm fails on a release that already went out
+everywhere else. Three quirks: a trusted publisher attaches only to a
+package that already exists, so a package's first version goes out by hand with
 `npm publish`, and the publisher is configured on npmjs.com (Settings,
 Trusted publisher: GitHub Actions, `seantalts` / `stanli` / `wheels.yml` /
 environment `npm`). The package is scoped because npm's name-similarity

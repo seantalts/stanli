@@ -54,4 +54,6 @@ model with different code or data is refused.
 
 Interrupting R stops every chain after its current transition and
   raises the usual interrupt; no fit is returned.
+  An R error raised during the run, such as a time limit from
+  setTimeLimit(), stops it the same way and is raised again as that error.
 }

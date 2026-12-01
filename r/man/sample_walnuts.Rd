@@ -109,5 +109,6 @@ Transformed data that draws random numbers uses `seed`, as it does in
 Interrupting R (Ctrl-C, or the stop button in RStudio) stops the
   run when the current chain finishes, because the runtime cannot stop a
   WALNUTS chain partway. It then raises the usual interrupt and returns no
-  fit.
+  fit. An R error raised during the run, such as a time limit from
+  setTimeLimit(), stops it the same way and is then raised as that error.
 }

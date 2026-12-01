@@ -54,6 +54,84 @@ test_that("as_stanmodel accepts code, a file, and an rstan stanmodel", {
                "syntax|error|parse", ignore.case = TRUE)
   expect_error(as_stanmodel(42), "single string|stanmodel")
   expect_error(as_stanmodel(methods::new("stanmodel", model_name = "empty")), "model_code")
+  expect_identical(m@include_paths, character())
+})
+
+include_code <- "
+functions {
+#include functions/twice.stan
+}
+parameters { real x; }
+model { x ~ normal(twice(1), 1); }"
+
+include_root <- function() {
+  root <- tempfile("stanmodel-includes")
+  dir.create(file.path(root, "functions"), recursive = TRUE)
+  writeLines("real twice(real x) { return 2 * x; }",
+             file.path(root, "functions", "twice.stan"))
+  normalizePath(root, winslash = "/")
+}
+
+include_sample <- function(m) {
+  fit <- rstan::sampling(m, chains = 1, iter = 200, seed = 3, refresh = 0)
+  expect_identical(dim(draws_of(fit)), c(100L, 1L, 2L))
+  fit
+}
+
+test_that("as_stanmodel keeps the include directories of its creation", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  root <- include_root()
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+  expect_false(file.exists(file.path(getwd(), "functions", "twice.stan")))
+
+  old <- setwd(root)
+  from_dir <- tryCatch(as_stanmodel(include_code), finally = setwd(old))
+  expect_identical(from_dir@include_paths, root)
+  fit <- include_sample(from_dir)
+  reference <- stanli_model(code = include_code, include_paths = root)
+  expect_equal(rstan::log_prob(fit, 0.3), log_prob_grad(reference, 0.3)$lp,
+               tolerance = 1e-12)
+
+  explicit <- as_stanmodel(include_code, include_paths = root)
+  expect_identical(explicit@include_paths[1L], root)
+  include_sample(explicit)
+
+  file <- file.path(root, "model.stan")
+  writeLines(include_code, file)
+  from_file <- as_stanmodel(file)
+  expect_identical(from_file@model_name, "model")
+  expect_identical(from_file@include_paths, root)
+  include_sample(from_file)
+
+  renamed <- as_stanmodel(explicit, model_name = "renamed")
+  expect_identical(renamed@model_name, "renamed")
+  expect_identical(renamed@include_paths, explicit@include_paths)
+  include_sample(renamed)
+
+  other <- file.path(root, "other")
+  dir.create(file.path(other, "functions"), recursive = TRUE)
+  writeLines("real twice(real x) { return 3 * x; }",
+             file.path(other, "functions", "twice.stan"))
+  moved <- as_stanmodel(explicit, include_paths = other)
+  expect_identical(moved@include_paths[1L], normalizePath(other, winslash = "/"))
+  moved_fit <- include_sample(moved)
+  expect_equal(rstan::log_prob(moved_fit, 0.3),
+               log_prob_grad(stanli_model(code = include_code, include_paths = other),
+                             0.3)$lp, tolerance = 1e-12)
+
+  expect_error(as_stanmodel(include_code), "twice.stan", fixed = TRUE)
+  expect_error(as_stanmodel(include_code, include_paths = file.path(root, "absent")),
+               "include_paths directory does not exist")
+})
+
+test_that("a stanli_stanmodel saved before include_paths existed still samples", {
+  m <- stanmodel_fixture()
+  attr(m, "include_paths") <- NULL
+  expect_false(methods::.hasSlot(m, "include_paths"))
+  fit <- rstan::sampling(m, data = normal_data(), chains = 1, iter = 200,
+                         seed = 3, refresh = 0)
+  expect_identical(dim(draws_of(fit)), c(100L, 1L, 4L))
 })
 
 test_that("sampling runs on a stanli_stanmodel and returns a working stanfit", {
@@ -124,6 +202,31 @@ test_that("chain_id selects the chain streams", {
   single <- run(chains = 1, chain_id = 4)
   expect_identical(draws_of(single)[, 1, ], draws_of(pair)[, 2, ])
   expect_error(run(chains = 2, chain_id = c(1, 3)), "chain_id")
+})
+
+test_that("chain_id takes one consecutive id per chain, as rstan code passes it", {
+  m <- stanmodel_fixture()
+  run <- function(...) rstan::sampling(m, data = normal_data(), iter = 80, warmup = 40,
+                                       seed = 9, refresh = 0, ...)
+  ids_of <- function(fit) vapply(fit@stan_args, function(a) a$chain_id, integer(1))
+  first <- run(chains = 2, chain_id = 1:2)
+  expect_identical(ids_of(first), 1:2)
+  expect_identical(draws_of(first), draws_of(run(chains = 2, chain_id = 1)))
+  shifted <- run(chains = 2, chain_id = c(3, 4))
+  expect_identical(ids_of(shifted), 3:4)
+  expect_identical(draws_of(shifted), draws_of(run(chains = 2, chain_id = 3)))
+
+  expect_error(run(chains = 2, chain_id = c(1, 5)),
+               "consecutively.*sflist2stanfit")
+  expect_error(run(chains = 2, chain_id = c(2, 1)), "consecutively")
+  expect_error(run(chains = 2, chain_id = c(1, 1)), "consecutively")
+  expect_error(run(chains = 2, chain_id = 1:3),
+               "chain_id has 3 ids for 2 chains")
+  expect_error(run(chains = 2, chain_id = c(1, NA)), "chain_id must be")
+  expect_error(run(chains = 2, chain_id = c("1", "2")), "chain_id must be")
+  expect_error(run(chains = 2, chain_id = c(1.5, 2.5)), "chain_id must be")
+  expect_error(run(chains = 2, chain_id = c(.Machine$integer.max, .Machine$integer.max + 1)),
+               "fit in an integer")
 })
 
 test_that("pars and include choose the stored variables", {

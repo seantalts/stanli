@@ -48,9 +48,12 @@ algorithm_inits <- function(model, init, count) {
   as.double(t(m))
 }
 
-# A stopped run returns no result: raise the interrupt the user sent.
+# A stopped run returns no result. An R error that stopped it, such as a
+# setTimeLimit() limit, is raised again; otherwise raise the interrupt the
+# user sent.
 algorithm_interrupt <- function(res, what) {
   if (!is.list(res) || !isTRUE(res$interrupted)) return(invisible(NULL))
+  if (inherits(res$condition, "error")) stop(res$condition)
   signalCondition(structure(class = c("interrupt", "condition"),
                             list(message = paste(what, "interrupted"),
                                  call = NULL)))
