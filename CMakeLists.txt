@@ -398,6 +398,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/matrix_fns.cpp
   runtime/kernels/dlm_obs.cpp
   runtime/kernels/library_fns.cpp
+  runtime/kernels/hmm_marginal.cpp
   runtime/kernels/matrix_solve.cpp
   runtime/kernels/scalar_binary.cpp
   runtime/kernels/scalar_unary_ad.cpp
@@ -1585,6 +1586,7 @@ set(STANLI_TESTS
   test_reduce_sum
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
   test_init_interp test_constrain_structured test_csr_times_vector
+  test_hmm_marginal
   test_laplace)
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})

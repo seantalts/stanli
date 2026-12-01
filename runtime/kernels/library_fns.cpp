@@ -1,4 +1,5 @@
 #include "dlm_obs.hpp"
+#include "hmm_marginal.hpp"
 
 #include <stanli/builtin_registry.hpp>
 #include <stanli/graph.hpp>
@@ -249,14 +250,6 @@ struct LogMixVecOp {
     return stan::math::log_mix(xs[0], lambda);
   }
 };
-struct HmmMarginalOp {
-  template <typename S>
-  static S call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
-    const int64_t states = ctx.idata[0], steps = ctx.idata[1];
-    return stan::math::hmm_marginal(matrix_at(xs, 0, states, steps),
-                                    matrix_at(xs, 1, states, states), xs[2]);
-  }
-};
 struct HmmHiddenStateProbOp {
   template <typename S>
   static Eigen::MatrixXd call(const KernelCtx& ctx, std::vector<Vec<S>>& xs) {
@@ -464,7 +457,7 @@ void register_library_kernels() {
   register_library<CsrToDenseMatrixOp>(OP_CSR_TO_DENSE_MATRIX);
   register_kernel(OP_GAUSSIAN_DLM_OBS_LPDF, make_gaussian_dlm_obs_kernel());
   register_library<LogMixVecOp>(OP_LOG_MIX_VEC);
-  register_library<HmmMarginalOp>(OP_HMM_MARGINAL);
+  register_hmm_marginal_kernel();
   register_library<HmmHiddenStateProbOp>(OP_HMM_HIDDEN_STATE_PROB);
   register_library<TraceDotOp>(OP_TRACE_DOT);
   register_kernel(OP_TRACE, Kernel{trace_fwd, trace_bwd, nullptr});
