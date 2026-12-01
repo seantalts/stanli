@@ -1,5 +1,31 @@
 # Changelog
 
+## R package 0.33.0.1
+
+An R-only release. It still uses the 0.33.0 runtime, so `stanli_install()`
+needs no new download, and the Python and JavaScript packages are unchanged.
+
+### Fixes
+
+- An R error raised while a model runs, such as the limit set by
+  `setTimeLimit()`, now stops the run and is raised again as that error, so
+  `tryCatch(error = )` catches it. Before, it became an interrupt that could
+  not be caught and ended an `Rscript` session. Ctrl-C still interrupts as
+  before (#721, #724).
+- `rstan::sampling()` on a `stanli_stanmodel` accepts one `chain_id` per
+  chain when the ids are consecutive, such as `chain_id = 1:2` (#722, #724).
+- `as_stanmodel()` takes `include_paths`. The directories are resolved when
+  the model is created and kept with it, so `sampling()` and `vb()` find
+  `#include` files wherever they run (#723, #724).
+- `jsonlite` is now a required dependency. Users with QuickJSR but not V8
+  got "there is no package called 'jsonlite'" on their first compile (#719,
+  #720).
+
+### Internal
+
+- An `r-vX.Y.Z.N` tag publishes the R package alone, pinned to the vX.Y.Z
+  runtime, after testing it against that runtime (#724).
+
 ## 0.33.0
 
 Gradients are 11% faster in geometric mean across the corpus, driven by Apple

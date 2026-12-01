@@ -144,7 +144,7 @@ For example, download the Apple Silicon runtime on a connected machine with
 the lab's stanli version installed:
 
 ```r
-tag <- paste0("v", packageVersion("stanli"))  # runtime releases match the package version
+tag <- stanli:::stanli_runtime_release  # the runtime release this package pins
 asset <- "stanli-runtime-darwin-arm64.tar.gz"
 download.file(paste0("https://github.com/seantalts/stanli/releases/download/", tag, "/", asset), asset, mode = "wb")
 ```
