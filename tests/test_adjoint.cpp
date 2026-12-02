@@ -2294,7 +2294,42 @@ static void test_large_branching_island_repeated_eval() {
          std::abs(grad[1] - (2.0 * x + 69.0)) < 1e-12);
 }
 
+static void test_empty_live_ins_standalone_program() {
+  // Standalone IslandProg without p.ins must treat all registers conservatively
+  // active (preserving adjoints for straight-line programs and refusing loops).
+  {
+    IslandProg p;
+    p.n_regs = 3;
+    p.code.push_back(Program::Instr{Program::MUL, 2, 0, 1, 0, 0});
+    p.out_regs = {2};
+    expect("empty live-ins straight-line gen_adjoint", gen_adjoint(p));
+    std::vector<double> val = {2.5, -3.25, 0.0};
+    run_program(p, val.data());
+    std::vector<double> adj((size_t)p.adj.n_regs, 0.0);
+    adj[(size_t)p.adj.adj_reg[2]] = 1.0;
+    run_adjoint(p, p.adj, val.data(), adj.data());
+    expect("empty live-ins da exact",
+           ulps(adj[(size_t)p.adj.adj_reg[0]], -3.25) == 0);
+    expect("empty live-ins db exact",
+           ulps(adj[(size_t)p.adj.adj_reg[1]], 2.5) == 0);
+  }
+  {
+    IslandProg p;
+    p.n_regs = 3;
+    p.pool = {1.0, 3.0};
+    p.code.push_back(Program::Instr{Program::CONST, 0, 0, 0, 0, 0});
+    p.code.push_back(Program::Instr{Program::CONST, 1, 1, 0, 0, 0});
+    p.code.push_back(Program::Instr{Program::LT, 2, 0, 1, 0, 0});
+    p.code.push_back(Program::Instr{Program::JZ, 6, 2, 0, 0, 0});
+    p.code.push_back(Program::Instr{Program::IADD, 0, 0, 0, 0, 0});
+    p.code.push_back(Program::Instr{Program::JMP, 2, 0, 0, 0, 0});
+    p.out_regs = {0};
+    expect("empty live-ins loop refused", !gen_adjoint(p));
+  }
+}
+
 int main() {
+  test_empty_live_ins_standalone_program();
   test_large_branching_island_repeated_eval();
   test_native_math_matches_call();
   test_call_overlap_refusal();

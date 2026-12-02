@@ -748,10 +748,28 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
     cache.reset();
     cache.nv_state = N_VMake_Serial(n_states, workspace.state.data(),
                                     cache.sundials_context);
+    if (cache.nv_state == nullptr) {
+      cache.reset();
+      throw std::runtime_error("N_VMake_Serial failed to allocate memory");
+    }
     cache.A = SUNDenseMatrix(n_states, n_states, cache.sundials_context);
+    if (cache.A == nullptr) {
+      cache.reset();
+      throw std::runtime_error("SUNDenseMatrix failed to allocate memory");
+    }
     cache.LS = SUNLinSol_Dense(cache.nv_state, cache.A, cache.sundials_context);
+    if (cache.LS == nullptr) {
+      cache.reset();
+      throw std::runtime_error("SUNLinSol_Dense failed to allocate memory");
+    }
     if (n_sens > 0) {
       cache.nv_state_sens = N_VCloneEmptyVectorArray(n_sens, cache.nv_state);
+      if (cache.nv_state_sens == nullptr) {
+        cache.reset();
+        throw std::runtime_error(
+            "N_VCloneEmptyVectorArray failed to allocate memory");
+      }
+      cache.num_sens = n_sens;
     }
     cache.cvodes_mem = CVodeCreate(lmm, cache.sundials_context);
     if (cache.cvodes_mem == nullptr) {
@@ -760,7 +778,6 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
     }
     cache.lmm = lmm;
     cache.states = n_states;
-    cache.num_sens = n_sens;
     cache.y_autodiff = YAutodiff;
     cache.theta_autodiff = ThetaAutodiff;
   }

@@ -215,11 +215,12 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
     return opcode == OP_INDEX_DYNAMIC || opcode == OP_SET_INDEX_DYNAMIC ||
            opcode == OP_DOT || opcode == OP_GROUP_DOT || opcode == OP_SUM_VEC;
   };
-  std::vector<char> active((size_t)n0, 0);
-  for (const auto& li : p.ins)
-    if (li.active)
-      for (int k = 0; k < li.len; ++k) active[(size_t)(li.reg + k)] = 1;
-  {
+  const bool has_ins = !p.ins.empty();
+  std::vector<char> active((size_t)n0, has_ins ? 0 : 1);
+  if (has_ins) {
+    for (const auto& li : p.ins)
+      if (li.active)
+        for (int k = 0; k < li.len; ++k) active[(size_t)(li.reg + k)] = 1;
     bool changed = true;
     while (changed) {
       changed = false;
@@ -665,6 +666,7 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
       }
       for (int b = 0; b < nblocks; ++b) {
         if (!in_cycle[(size_t)b]) continue;
+        if (!has_ins) return false;
         for (int pc = leaders[b]; pc < leaders[b + 1]; ++pc) {
           const auto& I = orig[(size_t)pc];
           if (I.code == Program::CALL) return false;

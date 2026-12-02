@@ -43,6 +43,7 @@ struct QuadratureWorkspace {
   static constexpr size_t kNodeCacheSize = 2048;
   static constexpr size_t kNodeCacheMask = kNodeCacheSize - 1;
   static constexpr size_t kNodeCacheMaxProbe = 8;
+  static constexpr size_t kNodeCacheMaxParams = 256;
   std::vector<QuadratureNodeEntry> node_cache;
   std::vector<double> node_grads;
   uint32_t node_cache_gen = 0;
@@ -412,8 +413,9 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
     const AdjProgram& reverse = generated.adj;
     const int gen_out_reg = generated.out_regs[0];
     const int gen_out_adj = reverse.adj_reg[static_cast<size_t>(gen_out_reg)];
-    const bool use_cache =
-        spec.parameter_count > 0 && generated.messages.empty();
+    const bool use_cache = spec.parameter_count > 0 &&
+                           n_th <= QuadratureWorkspace::kNodeCacheMaxParams &&
+                           generated.messages.empty();
     ws.values.resize(static_cast<size_t>(generated.n_regs));
     ws.adjoints.resize(static_cast<size_t>(reverse.n_regs));
 
