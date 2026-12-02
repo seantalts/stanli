@@ -131,6 +131,161 @@ void check_leaf(const double* values, int64_t rows, int64_t cols,
   }
 }
 
+bool pos_definite_valid_fast(const double* one, int64_t rows) {
+  const double tol = stan::math::CONSTRAINT_TOLERANCE;
+  for (int64_t m = 0; m < rows; ++m) {
+    if (std::isnan(one[m + m * rows])) return false;
+    for (int64_t n = m + 1; n < rows; ++n) {
+      if (!(std::fabs(one[m + n * rows] - one[n + m * rows]) <= tol))
+        return false;
+    }
+  }
+  if (rows == 1) return one[0] > tol && std::isfinite(one[0]);
+  if (rows == 2) {
+    const double a = one[0];
+    const double b = one[1];
+    const double c = one[3];
+    if (a > 0.0 && c > 0.0 && std::isfinite(a) && std::isfinite(b) &&
+        std::isfinite(c)) {
+      const double ratio = a >= c ? (b / a) * b : (b / c) * b;
+      const double other = a >= c ? c : a;
+      if (ratio < other * (1.0 - 1e-12)) return true;
+    }
+    return false;
+  }
+  Eigen::Map<const Eigen::MatrixXd> matrix(one, (Eigen::Index)rows,
+                                           (Eigen::Index)rows);
+  if (rows <= 8) {
+    using SmallMat =
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, 0, 8, 8>;
+    Eigen::LDLT<SmallMat> ldlt(matrix);
+    return ldlt.info() == Eigen::Success && ldlt.isPositive() &&
+           (ldlt.vectorD().array() > 0.0).all();
+  }
+  Eigen::LDLT<Eigen::MatrixXd> ldlt(matrix);
+  return ldlt.info() == Eigen::Success && ldlt.isPositive() &&
+         (ldlt.vectorD().array() > 0.0).all();
+}
+
+bool leaf_valid_fast(const double* one, int64_t rows, int64_t cols,
+                     const StructuredCheckSpec& spec) {
+  const double tol = stan::math::CONSTRAINT_TOLERANCE;
+  switch (spec.kind) {
+    case mir::Transform::Simplex: {
+      if (rows <= 0) return false;
+      double sum = 0.0;
+      for (int64_t i = 0; i < rows; ++i) {
+        const double v = one[i];
+        if (!(v >= 0.0)) return false;
+        sum += v;
+      }
+      const double safe_tol = rows <= 1024 ? tol * 0.99 : 0.0;
+      if (std::fabs(1.0 - sum) <= safe_tol) return true;
+      return std::fabs(1.0 - Eigen::Map<const Eigen::VectorXd>(
+                                 one, (Eigen::Index)rows)
+                                 .sum()) <= tol;
+    }
+    case mir::Transform::Ordered:
+      for (int64_t n = 1; n < rows; ++n)
+        if (!(one[n] > one[n - 1])) return false;
+      return true;
+    case mir::Transform::PositiveOrdered:
+      if (rows == 0) return true;
+      if (one[0] < 0.0) return false;
+      for (int64_t n = 1; n < rows; ++n)
+        if (!(one[n] > one[n - 1])) return false;
+      return true;
+    case mir::Transform::UnitVector: {
+      if (rows <= 0) return false;
+      double ssq = 0.0;
+      for (int64_t i = 0; i < rows; ++i) ssq += one[i] * one[i];
+      const double safe_tol = rows <= 1024 ? tol * 0.99 : 0.0;
+      if (std::fabs(1.0 - ssq) <= safe_tol) return true;
+      return std::fabs(1.0 - Eigen::Map<const Eigen::VectorXd>(
+                                 one, (Eigen::Index)rows)
+                                 .squaredNorm()) <= tol;
+    }
+    case mir::Transform::SumToZero: {
+      if (rows <= 0 || cols <= 0) return false;
+      const double sum =
+          spec.leaf == StructuredLeaf::Matrix
+              ? Eigen::Map<const Eigen::MatrixXd>(one, (Eigen::Index)rows,
+                                                  (Eigen::Index)cols)
+                    .sum()
+              : Eigen::Map<const Eigen::VectorXd>(one, (Eigen::Index)rows)
+                    .sum();
+      return std::fabs(sum) <= tol;
+    }
+    case mir::Transform::CholeskyCorr: {
+      if (rows != cols) return false;
+      if (rows == 0) return true;
+      for (int64_t c = 1; c < cols; ++c)
+        for (int64_t r = 0; r < c; ++r)
+          if (one[r + c * rows] != 0.0) return false;
+      for (int64_t d = 0; d < rows; ++d)
+        if (!(one[d + d * rows] > 0.0)) return false;
+      const double safe_tol = cols <= 1024 ? tol * 0.99 : 0.0;
+      for (int64_t r = 0; r < rows; ++r) {
+        double ssq = 0.0;
+        for (int64_t c = 0; c <= r; ++c) {
+          const double v = one[r + c * rows];
+          ssq += v * v;
+        }
+        if (!(std::fabs(1.0 - ssq) <= safe_tol)) {
+          Eigen::Map<const Eigen::MatrixXd> m(one, (Eigen::Index)rows,
+                                              (Eigen::Index)cols);
+          if (!(std::fabs(1.0 - m.row((Eigen::Index)r).squaredNorm()) <= tol))
+            return false;
+        }
+      }
+      return true;
+    }
+    case mir::Transform::Correlation:
+      if (rows != cols) return false;
+      if (rows == 0) return true;
+      for (int64_t k = 0; k < rows; ++k)
+        if (!(std::fabs(one[k + k * rows] - 1.0) <= tol)) return false;
+      return pos_definite_valid_fast(one, rows);
+    case mir::Transform::Covariance:
+      if (rows != cols || rows <= 0) return false;
+      return pos_definite_valid_fast(one, rows);
+    case mir::Transform::CholeskyCov:
+      if (cols > rows || cols <= 0) return false;
+      for (int64_t c = 1; c < cols; ++c)
+        for (int64_t r = 0; r < c; ++r)
+          if (one[r + c * rows] != 0.0) return false;
+      for (int64_t d = 0; d < cols; ++d)
+        if (!(one[d + d * rows] > 0.0)) return false;
+      return true;
+    case mir::Transform::StochasticColumn:
+      if (rows <= 0 || cols <= 0) return false;
+      for (int64_t j = 0; j < cols; ++j) {
+        const double* col = one + j * rows;
+        double vec_sum = 0.0;
+        for (int64_t i = 0; i < rows; ++i) {
+          if (!(col[i] >= 0.0)) return false;
+          vec_sum += col[i];
+        }
+        if (!(std::fabs(1.0 - vec_sum) <= tol)) return false;
+      }
+      return true;
+    case mir::Transform::StochasticRow:
+      if (rows <= 0 || cols <= 0) return false;
+      for (int64_t i = 0; i < rows; ++i) {
+        double vec_sum = 0.0;
+        for (int64_t j = 0; j < cols; ++j) {
+          const double v = one[i + j * rows];
+          if (!(v >= 0.0)) return false;
+          vec_sum += v;
+        }
+        if (!(std::fabs(1.0 - vec_sum) <= tol)) return false;
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 void check_structured_value(const double* values, int64_t len,
@@ -159,39 +314,64 @@ void check_structured_value(const double* values, int64_t len,
   const int64_t cols =
       spec.leaf == StructuredLeaf::Matrix ? spec.dims[outer_rank + 1] : 1;
   const double zero = 0.0;
-  std::vector<double> gathered;
-  if (leaf_len != 0 && spec.storage == StructuredStorage::FirstIndexFast)
-    gathered.resize((size_t)leaf_len);
-  std::vector<int64_t> index(outer_rank);
+
+  const auto check_leaf_slow = [&](int64_t leaf, const double* one) {
+    std::string name = spec.name;
+    // Stan Math's corr/cov std::vector overloads intentionally retain the
+    // base name; the other validators append one index at every array level.
+    if (spec.kind != mir::Transform::Correlation &&
+        spec.kind != mir::Transform::Covariance && outer_rank > 0) {
+      std::vector<int64_t> index(outer_rank);
+      int64_t rem = leaf;
+      for (size_t d = outer_rank; d-- > 0;) {
+        index[d] = rem % spec.dims[d];
+        rem /= spec.dims[d];
+      }
+      for (int64_t i : index) name += "[" + std::to_string(i + 1) + "]";
+    }
+    without_check_prefix([&] { check_leaf(one, rows, cols, name, spec); });
+  };
+
+  if (leaf_len == 0 || spec.storage == StructuredStorage::ContiguousLeaves) {
+    for (int64_t leaf = 0; leaf < batch; ++leaf) {
+      const double* one = leaf_len == 0 ? &zero : values + leaf * leaf_len;
+      if (!leaf_valid_fast(one, rows, cols, spec)) check_leaf_slow(leaf, one);
+    }
+    return;
+  }
+
+  constexpr int64_t kStackLeaf = 64;
+  double stack_leaf[kStackLeaf];
+  std::vector<double> heap_leaf;
+  double* gathered = stack_leaf;
+  if (leaf_len > kStackLeaf) {
+    heap_leaf.resize((size_t)leaf_len);
+    gathered = heap_leaf.data();
+  }
+  constexpr size_t kStackRank = 8;
+  int64_t stack_idx[kStackRank];
+  std::vector<int64_t> heap_idx;
+  int64_t* index = stack_idx;
+  if (outer_rank > kStackRank) {
+    heap_idx.resize(outer_rank);
+    index = heap_idx.data();
+  }
   for (int64_t leaf = 0; leaf < batch; ++leaf) {
     int64_t rem = leaf;
     for (size_t d = outer_rank; d-- > 0;) {
       index[d] = rem % spec.dims[d];
       rem /= spec.dims[d];
     }
-
-    const double* one = &zero;
-    if (leaf_len != 0 && spec.storage == StructuredStorage::ContiguousLeaves) {
-      one = values + leaf * leaf_len;
-    } else if (leaf_len != 0) {
-      int64_t outer_serial = 0;
-      int64_t stride = 1;
-      for (size_t d = 0; d < outer_rank; ++d) {
-        outer_serial += index[d] * stride;
-        stride *= spec.dims[d];
-      }
-      for (int64_t e = 0; e < leaf_len; ++e)
-        gathered[(size_t)e] = values[outer_serial + batch * e];
-      one = gathered.data();
+    int64_t outer_serial = 0;
+    int64_t stride = 1;
+    for (size_t d = 0; d < outer_rank; ++d) {
+      outer_serial += index[d] * stride;
+      stride *= spec.dims[d];
     }
-
-    std::string name = spec.name;
-    // Stan Math's corr/cov std::vector overloads intentionally retain the
-    // base name; the other validators append one index at every array level.
-    if (spec.kind != mir::Transform::Correlation &&
-        spec.kind != mir::Transform::Covariance)
-      for (int64_t i : index) name += "[" + std::to_string(i + 1) + "]";
-    without_check_prefix([&] { check_leaf(one, rows, cols, name, spec); });
+    for (int64_t e = 0; e < leaf_len; ++e)
+      gathered[e] = values[outer_serial + batch * e];
+    if (!leaf_valid_fast(gathered, rows, cols, spec))
+      check_leaf_slow(leaf, gathered);
   }
 }
 

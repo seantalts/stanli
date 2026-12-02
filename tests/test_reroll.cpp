@@ -4176,9 +4176,141 @@ static void test_ordered_probit_reroll() {
   }
 }
 
+// Alternating column-major matrix fills with row wraps and invariant scalar
+// RHS (examplemodels_mr_ss / hbayesdm_prl_rp shape) must scale linearly in
+// lane_steps rather than O(N^2), and a valid fusable store region after many
+// consecutive sub-kMinLanes blocks must still fuse.
+static RerollStats alternating_store_fill_stats(int N) {
+  const int K = 14;
+  Graph g;
+  Fills fills;
+  const int mean_s = g.add_slot(1, true);
+  const int mean_r = g.add_slot(1, true);
+  const int zero = g.add_slot(1, false);
+  fills.emplace_back(zero, std::vector<double>{0.0});
+  const int s = g.add_slot((int64_t)N * K, false);
+  const int r = g.add_slot((int64_t)N * K, false);
+  fills.emplace_back(s, std::vector<double>((size_t)(N * K), 0.0));
+  fills.emplace_back(r, std::vector<double>((size_t)(N * K), 0.0));
+  for (int i = 0; i < N; ++i) {
+    const int first = i % 5;
+    for (int t = 0; t < first; ++t) {
+      g.add_op(OP_SET_INDEX_INPLACE, {s, zero}, s, {i + t * N});
+      g.add_op(OP_SET_INDEX_INPLACE, {r, zero}, r, {i + t * N});
+    }
+    for (int t = first; t < K; ++t) {
+      g.add_op(OP_SET_INDEX_INPLACE, {s, mean_s}, s, {i + t * N});
+      g.add_op(OP_SET_INDEX_INPLACE, {r, mean_r}, r, {i + t * N});
+    }
+  }
+  const int ssum = g.add_slot(1, false);
+  const int rsum = g.add_slot(1, false);
+  const int out = g.add_slot(1, false);
+  g.add_op(OP_SUM_VEC, {s}, ssum);
+  g.add_op(OP_SUM_VEC, {r}, rsum);
+  g.add_op(OP_ADD, {ssum, rsum}, out);
+  std::vector<int> terms;
+  return reroll(g, fills, terms, {out});
+}
+
+static void test_sub_min_lanes_linear_and_preserves_fusions() {
+  const RerollStats small = alternating_store_fill_stats(200);
+  const RerollStats big = alternating_store_fill_stats(400);
+  std::printf(
+      "  alternating store fill reroll: N=200 %lld lane_steps, N=400 %lld "
+      "(%.1fx)\n",
+      (long long)small.lane_steps, (long long)big.lane_steps,
+      small.lane_steps > 0 ? (double)big.lane_steps / (double)small.lane_steps
+                           : 0.0);
+  expect("alternating store fill regions==0",
+         small.regions == 0 && big.regions == 0);
+  expect("alternating store fill lane_steps stay linear",
+         big.lane_steps <= 3 * std::max<int64_t>(small.lane_steps, 1));
+  expect("alternating store fill lane_steps bounded", big.lane_steps < 500000);
+
+  // Stores into extra_roots (write_array views) cannot fuse and must exit
+  // immediately without scanning lanes.
+  {
+    Graph g;
+    Fills fills;
+    const int z = g.add_slot(1, false);
+    fills.emplace_back(z, std::vector<double>{0.0});
+    const int n = 400;
+    const int a = g.add_slot(n, false);
+    const int b = g.add_slot(n, false);
+    fills.emplace_back(a, std::vector<double>((size_t)n, 0.0));
+    fills.emplace_back(b, std::vector<double>((size_t)n, 0.0));
+    for (int i = 0; i < n; ++i) {
+      g.add_op(OP_SET_INDEX_INPLACE, {a, z}, a, {i});
+      g.add_op(OP_SET_INDEX_INPLACE, {b, z}, b, {i});
+    }
+    std::vector<int> terms;
+    const RerollStats st = reroll(g, fills, terms, {a, b});
+    expect("extra_roots element stores skip lane scan",
+           st.regions == 0 && st.lane_steps == 0);
+  }
+
+  // Twelve consecutive sub-kMinLanes (2-lane) store blocks followed by a
+  // legitimate 12-lane store block of the exact same op signature: the trailing
+  // 12-lane block must still fuse with exact gradients.
+  {
+    Graph g;
+    Fills fills;
+    const int theta = g.add_slot(1, true);
+    const int x = g.add_slot(40, false);
+    std::vector<double> xvals(40);
+    for (int k = 0; k < 40; ++k) xvals[(size_t)k] = 0.1 * (k + 1);
+    fills.emplace_back(x, xvals);
+    const int short_vec = g.add_slot(4, false);
+    fills.emplace_back(short_vec, std::vector<double>(4, 0.0));
+    for (int blk = 0; blk < 12; ++blk) {
+      for (int k = 0; k < 2; ++k) {
+        const int idx = g.add_slot(1, false);
+        const int prod = g.add_slot(1, false);
+        g.add_op(OP_INDEX, {x}, idx, {blk * 2 + k});
+        g.add_op(OP_MUL, {idx, theta}, prod);
+        // Alternating stride 2 then wrap back: never reaches kMinLanes.
+        g.add_op(OP_SET_INDEX_INPLACE, {short_vec, prod}, short_vec,
+                 {(blk % 2 == 0) ? k : (2 - k)});
+      }
+    }
+    const int good_len = 12;
+    const int good_vec = g.add_slot(good_len, false);
+    fills.emplace_back(good_vec, std::vector<double>((size_t)good_len, 0.0));
+    for (int k = 0; k < good_len; ++k) {
+      const int idx = g.add_slot(1, false);
+      const int prod = g.add_slot(1, false);
+      g.add_op(OP_INDEX, {x}, idx, {24 + k});
+      g.add_op(OP_MUL, {idx, theta}, prod);
+      g.add_op(OP_SET_INDEX_INPLACE, {good_vec, prod}, good_vec, {k});
+    }
+    const int s1 = g.add_slot(1, false);
+    const int s2 = g.add_slot(1, false);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_SUM_VEC, {short_vec}, s1);
+    g.add_op(OP_SUM_VEC, {good_vec}, s2);
+    g.add_op(OP_ADD, {s1, s2}, out);
+    g.result_slot = out;
+
+    Graph ref = g;
+    const std::vector<double> want = run_grad(std::move(ref), fills);
+    std::vector<int> terms;
+    Fills f2 = fills;
+    const RerollStats st = reroll(g, f2, terms, {out});
+    expect("valid store block after 12 sub-kMinLanes blocks still fuses",
+           st.regions == 1 && st.element_store == 1);
+    const std::vector<double> got = run_grad(std::move(g), f2);
+    expect("post-short-blocks gradient size", got.size() == want.size());
+    for (size_t k = 0; k < want.size() && k < got.size(); ++k)
+      expect_close(("post-short-blocks v" + std::to_string(k)).c_str(), got[k],
+                   want[k]);
+  }
+}
+
 int main() {
   test_ordered_probit_reroll();
   test_column_fill_cost();
+  test_sub_min_lanes_linear_and_preserves_fusions();
   test_reject_between_lanes_stays();
   test_fast_prices_shared_density_duplicates();
   test_fast_fuses_shared_parameter();

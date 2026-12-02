@@ -14,6 +14,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace stanli {
 namespace {
@@ -120,8 +121,7 @@ void prod_vec_fwd(KernelCtx& ctx) {
         input.unaryExpr(Eigen::internal::core_cast_op<double, double>()));
   }
 }
-void prod_vec_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
+void prod_vec_bwd_fallback(KernelCtx& ctx) {
   stan::math::nested_rev_autodiff nested;
   Eigen::Matrix<stan::math::var, Eigen::Dynamic, 1> input(ctx.in[0].len);
   for (int64_t i = 0; i < ctx.in[0].len; ++i) input(i) = ctx.in[0].data[i];
@@ -137,6 +137,107 @@ void prod_vec_bwd(KernelCtx& ctx) {
   stan::math::grad(seeded.vi_);
   for (int64_t i = 0; i < ctx.in[0].len; ++i)
     ctx.in_adj[0].data[i] += input(i).adj();
+}
+
+void prod_vec_bwd(KernelCtx& ctx) {
+  double* adj = ctx.in_adj[0].data;
+  if (!adj) return;
+  const int64_t n = ctx.in[0].len;
+  if (n <= 0) return;
+  const double dout = ctx.out_adj;
+  if (n == 1) {
+    adj[0] += dout;
+    return;
+  }
+  const double* x = ctx.in[0].data;
+  constexpr double kMinNormal = std::numeric_limits<double>::min();
+  if (!std::isfinite(dout) || (dout != 0.0 && std::fabs(dout) < kMinNormal)) {
+    prod_vec_bwd_fallback(ctx);
+    return;
+  }
+  if (dout == 0.0) {
+    double max_prod = 1.0;
+    for (int64_t i = 0; i < n; ++i) {
+      const double xi = x[i];
+      if (!std::isfinite(xi)) {
+        prod_vec_bwd_fallback(ctx);
+        return;
+      }
+      const double ax = std::fabs(xi);
+      if (ax > 1.0) {
+        max_prod *= ax;
+        if (!std::isfinite(max_prod)) {
+          prod_vec_bwd_fallback(ctx);
+          return;
+        }
+      }
+    }
+    return;
+  }
+
+  constexpr int64_t kStack = 256;
+  double stack_buf[kStack];
+  std::vector<double> heap_buf;
+  double* buf = stack_buf;
+  if (n > kStack) {
+    heap_buf.resize((size_t)n);
+    buf = heap_buf.data();
+  }
+
+  double p = 1.0;
+  double post_zero_max = 1.0;
+  bool prefix_zero = false;
+  for (int64_t i = 0; i < n; ++i) {
+    const double xi = x[i];
+    if (!std::isfinite(xi)) {
+      prod_vec_bwd_fallback(ctx);
+      return;
+    }
+    buf[i] = p;
+    if (xi == 0.0) {
+      p = 0.0;
+      prefix_zero = true;
+    } else if (!prefix_zero) {
+      p *= xi;
+      if (!std::isfinite(p) || std::fabs(p) < kMinNormal) {
+        prod_vec_bwd_fallback(ctx);
+        return;
+      }
+    } else {
+      const double ax = std::fabs(xi);
+      if (ax > 1.0) {
+        post_zero_max *= ax;
+        if (!std::isfinite(post_zero_max)) {
+          prod_vec_bwd_fallback(ctx);
+          return;
+        }
+      }
+    }
+  }
+
+  double s = dout;
+  bool suffix_zero = false;
+  for (int64_t i = n; i-- > 0;) {
+    const double c = buf[i] * s;
+    if (!std::isfinite(c) ||
+        (buf[i] != 0.0 && !suffix_zero && std::fabs(c) < kMinNormal)) {
+      prod_vec_bwd_fallback(ctx);
+      return;
+    }
+    buf[i] = c;
+    const double xi = x[i];
+    if (xi == 0.0) {
+      s = 0.0;
+      suffix_zero = true;
+    } else if (!suffix_zero) {
+      s *= xi;
+      if (!std::isfinite(s) || std::fabs(s) < kMinNormal) {
+        prod_vec_bwd_fallback(ctx);
+        return;
+      }
+    }
+  }
+  for (int64_t i = 0; i < n; ++i) adj[i] += buf[i];
 }
 
 // OP_EXTREMA_VEC: min/max of a direct named vector/row-vector. Bit 0 selects

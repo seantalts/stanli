@@ -752,10 +752,15 @@ RerollStats reroll(Graph& g,
   st.packed_rows += packed_rows;
 
   std::unordered_set<int> term_set(target_terms.begin(), target_terms.end());
+  // Slots read from outside the op graph (jacobian terms, constrained
+  // parameter views). They have no consuming op, so `uses` cannot see
+  // them; folding a lane that writes one would leave it unwritten.
+  std::unordered_set<int> root_set(extra_roots.begin(), extra_roots.end());
   const auto is_candidate_op = [&](const Op& t) {
     const uint8_t traits = op_traits(t.opcode);
-    return (traits & op_trait::kRerollAnyDensity) != 0 || is_element_store(t) ||
-           is_row_store(t) ||
+    return (traits & op_trait::kRerollAnyDensity) != 0 ||
+           (is_element_store(t) && !root_set.count(t.in[0])) ||
+           (is_row_store(t) && !root_set.count(t.out)) ||
            ((traits & op_trait::kRerollWidenable) != 0 &&
             term_set.count(t.out) != 0);
   };
@@ -853,22 +858,17 @@ RerollStats reroll(Graph& g,
     return detail::reroll_plan::resolve_slot(renamed, s);
   };
 
-  // Slots read from outside the op graph (jacobian terms, constrained
-  // parameter views). They have no consuming op, so `uses` cannot see
-  // them; folding a lane that writes one would leave it unwritten.
-  std::unordered_set<int> root_set(extra_roots.begin(), extra_roots.end());
-
   // Scan-cost control: after a hard classification failure (prefix 0,
   // lane-independent evidence) the run gets one more attempt one lane in,
   // then is skipped wholesale for that period. Soft failures (positive
-  // prefix) always re-attempt at the reported boundary. Without this,
-  // graphs made of enormous near-periodic runs go quadratic (ldaK5:
-  // 1.03M ops in 33k-lane log_sum_exp lanes hung the pass; its runs are
-  // now pruned by the density pre-check before lane counting).
+  // prefix) re-attempt at the reported boundary, bounded inside a single
+  // failed run so repeated sub-kMinLanes failures cannot turn O(N^2).
+  constexpr int kMaxShortFails = 8;
   struct Retry {
     size_t retry_at = 0;
     size_t fail_end = 0;
     bool hard_failed = false;
+    int short_fails = 0;
   };
   std::unordered_map<int, Retry> retries;
 
@@ -924,6 +924,8 @@ RerollStats reroll(Graph& g,
   result.reserve(g.ops.size());
   // Positions of a candidate's element stores, with each one's index stride.
   std::vector<std::pair<int, int64_t>> marching;
+  std::unordered_map<int, int> min_lane0_prod;
+  std::unordered_map<int, int> lane0_producer;
   size_t i = 0;
   while (i < g.ops.size()) {
     bool rewrote = false;
@@ -947,45 +949,154 @@ RerollStats reroll(Graph& g,
       if (repeats && !repeating) repeating = P;
       if (i < retry.retry_at || !repeats) continue;
 
-      // An element store whose index stops marching after a few lanes ends
-      // any region at that lane, so count no further. Without this bound a
-      // run that fuses in blocks (a column-major fill, one row per block) is
-      // counted and classified to its end again at every block. Counting
-      // checks each store only at the lanes that it reaches, so a long run
-      // that never fuses is not read to its end at every start.
+      const auto op_at = [&](int p, int64_t l) -> const Op& {
+        return g.ops[i + (size_t)l * P + p];
+      };
+
+      // Monotone element-store pre-check before lane counting. Every element
+      // store in a fusable region must write the same non-root/non-term vector
+      // with constant positive stride staying in bounds for at least kMinLanes
+      // lanes, and its stored value must be lane-local or constant. If any
+      // store fails before kMinLanes, no Luse >= kMinLanes can classify here.
       marching.clear();
+      bool store_impossible = false;
       for (int p = 0; p < P; ++p) {
         const Op& s0 = g.ops[i + (size_t)p];
+        if (!is_element_store(s0)) continue;
         const size_t s1 = i + (size_t)p + (size_t)P;
-        if (!is_element_store(s0) || s1 >= g.ops.size() ||
-            !is_element_store(g.ops[s1]) || g.ops[s1].in[0] != s0.in[0])
-          continue;
+        if (s1 >= g.ops.size() || !is_element_store(g.ops[s1]) ||
+            g.ops[s1].in[0] != s0.in[0] || s0.idata[0] < 0 ||
+            root_set.count(s0.in[0]) || term_set.count(s0.in[0])) {
+          store_impossible = true;
+          break;
+        }
         const int64_t stride = g.ops[s1].idata[0] - s0.idata[0];
-        if (stride >= 1) marching.push_back({p, stride});
+        const int64_t blen = g.slots[(size_t)s0.in[0]].len;
+        if (stride < 1 || s0.idata[0] + (kMinLanes - 1) * stride >= blen) {
+          store_impossible = true;
+          break;
+        }
+        const int val0 = s0.in[1];
+        const int64_t vlen = g.slots[(size_t)val0].len;
+        bool val_ok = (vlen == 1 ? const_val.count(val0) != 0
+                                 : vec_const.count(val0) != 0);
+        if (!val_ok) {
+          for (int q = 0; q < p; ++q) {
+            if (g.ops[i + (size_t)q].out == val0) {
+              val_ok = true;
+              break;
+            }
+          }
+        }
+        if (!val_ok) {
+          store_impossible = true;
+          break;
+        }
+        for (int64_t l = 2; l < kMinLanes; ++l) {
+          ++st.lane_steps;
+          const Op& sl = op_at(p, l);
+          if (!is_element_store(sl) || sl.in[0] != s0.in[0] ||
+              sl.idata[0] != s0.idata[0] + l * stride) {
+            store_impossible = true;
+            break;
+          }
+        }
+        if (store_impossible) break;
+        marching.push_back({p, stride});
       }
+      if (store_impossible) continue;
+
       const auto stores_march = [&](int64_t lane) {
         for (const auto& [p, stride] : marching) {
           ++st.lane_steps;
           const Op& s0 = g.ops[i + (size_t)p];
-          const Op& s = g.ops[i + (size_t)p + (size_t)lane * P];
+          const Op& s = op_at(p, lane);
           if (!is_element_store(s) || s.in[0] != s0.in[0] ||
-              s.idata[0] != s0.idata[0] + lane * stride)
+              s.idata[0] != s0.idata[0] + lane * stride ||
+              s.idata[0] >= g.slots[(size_t)s0.in[0]].len)
             return false;
         }
         return true;
       };
 
+      // Monotone kMinLanes feasibility check before extending L past kMinLanes:
+      // if inputs or output-escape discipline already fail within the first
+      // kMinLanes lanes, no Luse >= kMinLanes can classify, so stop counting at
+      // kMinLanes (keeping classification's decline record intact).
+      const auto min_lanes_extendable = [&]() {
+        min_lane0_prod.clear();
+        for (int p = 0; p < P; ++p) {
+          const Op& t = op_at(p, 0);
+          for (int j = 0; j < t.n_in; ++j) {
+            if (j == 0 && is_row_store(t)) continue;
+            bool inv = true;
+            for (int64_t l = 1; l < kMinLanes; ++l) {
+              if (op_at(p, l).in[j] != t.in[j]) {
+                inv = false;
+                break;
+              }
+            }
+            if (inv) continue;
+            bool local = false;
+            auto pit = min_lane0_prod.find(t.in[j]);
+            if (pit != min_lane0_prod.end()) {
+              local = true;
+              for (int64_t l = 1; l < kMinLanes; ++l) {
+                if (op_at(p, l).in[j] != op_at(pit->second, l).out) {
+                  local = false;
+                  break;
+                }
+              }
+            }
+            if (local) continue;
+            bool const_ok = true;
+            const int64_t cw = g.slots[(size_t)t.in[j]].len;
+            for (int64_t l = 0; l < kMinLanes; ++l) {
+              const int s = op_at(p, l).in[j];
+              if (cw == 1) {
+                if (const_val.find(s) == const_val.end()) {
+                  const_ok = false;
+                  break;
+                }
+              } else {
+                auto vit = vec_const.find(s);
+                if (vit == vec_const.end() ||
+                    (int64_t)fills[vit->second].second.size() != cw) {
+                  const_ok = false;
+                  break;
+                }
+              }
+            }
+            if (!const_ok) return false;
+          }
+          if (!is_element_store(t) && !is_row_store(t)) {
+            const bool t0_term = term_set.count(t.out) != 0;
+            if (t0_term &&
+                !has_op_trait(t.opcode, op_trait::kRerollAnyDensity) &&
+                !has_op_trait(t.opcode, op_trait::kRerollWidenable))
+              return false;
+            for (int64_t l = 0; l < kMinLanes; ++l) {
+              const int o = op_at(p, l).out;
+              if (l > 0 && (term_set.count(o) != 0) != t0_term) return false;
+              if (root_set.count(o) != 0 ||
+                  any_at_or_after(uses[(size_t)o], i + ((size_t)l + 1) * P,
+                                  st.list_steps))
+                return false;
+            }
+          }
+          min_lane0_prod[t.out] = p;
+        }
+        return true;
+      };
+
       // Count template-matching lanes. A pair that fails fails at every start
-      // that compares it, so the scan for P resumes after it. A store run
-      // that ends before kMinLanes lanes does not bound the count.
+      // that compares it, so the scan for P resumes after it.
       int64_t L = 1;
       size_t mismatch = npos;
-      bool store_bound = !marching.empty();
+      const bool store_bound = !marching.empty();
       while (mismatch == npos && i + ((size_t)L + 1) * P <= g.ops.size()) {
-        if (store_bound && L >= 2 && !stores_march(L)) {
-          if (L >= kMinLanes) break;
-          store_bound = false;
-        }
+        if (store_bound && L >= kMinLanes && !stores_march(L)) break;
+        if (L == kMinLanes && !min_lanes_extendable()) break;
         for (int p = 0; p < P; ++p) {
           ++st.lane_steps;
           const size_t a = i + (size_t)p, b = a + (size_t)L * P;
@@ -997,13 +1108,9 @@ RerollStats reroll(Graph& g,
         if (mismatch == npos) ++L;
       }
       if (L < kMinLanes) {
-        retry.retry_at = mismatch + 1;
+        if (mismatch != npos) retry.retry_at = mismatch + 1;
         continue;
       }
-
-      const auto op_at = [&](int p, int64_t l) -> const Op& {
-        return g.ops[i + (size_t)l * P + p];
-      };
 
       const auto rigid_diverges = [&](int64_t base) {
         for (int p = 0; p < P; ++p) {
@@ -1031,7 +1138,7 @@ RerollStats reroll(Graph& g,
         return false;
       };
       const bool doomed = rigid_diverges(0);
-      const bool doomed_next = doomed && L > kMinLanes && rigid_diverges(1);
+      const bool doomed_next = doomed && L >= kMinLanes && rigid_diverges(1);
 
       // ---- classify, shrinking to the reported prefix on failure ----
       detail::reroll_plan::CandidatePlan plan;
@@ -1048,16 +1155,14 @@ RerollStats reroll(Graph& g,
            !doomed && attempt < kMaxClassifyAttempts && Luse >= kMinLanes;
            ++attempt) {
         int64_t prefix = Luse;
-        st.lane_steps += (int64_t)P * Luse;
         pos.assign((size_t)P, Pos{});
-        std::unordered_map<int, int> lane0_producer;
+        lane0_producer.clear();
         bool ok = true;
         bool any_term_density = false;
         bool any_store = false;
         bool any_elt_density = false;
         bool any_term_widen = false;
         layout_set = false;
-        const size_t region_end = i + (size_t)P * (size_t)Luse;
         const auto refuse = [&](LaneDecline reason, const Op& at) {
           ok = false;
           if (!why) why = LaneDeclineRecord{reason, 0, 0, 0, at.opcode};
@@ -1098,7 +1203,9 @@ RerollStats reroll(Graph& g,
           }
           return true;
         };
-        for (int p = 0; p < P; ++p) {
+        for (int p = 0; p < P && prefix >= kMinLanes; ++p) {
+          const int64_t limit = prefix;
+          st.lane_steps += limit;
           const Op& t = op_at(p, 0);
           Pos& ap = pos[p];
           ap.ins.resize(t.n_in);
@@ -1109,14 +1216,14 @@ RerollStats reroll(Graph& g,
               continue;
             }
             // Longest lane prefix under each interpretation; pick the
-            // interpretation valid for all Luse lanes, else bound prefix.
-            int64_t br_inv = Luse;
-            for (int64_t l = 1; l < Luse; ++l)
+            // interpretation valid for all `limit` lanes, else bound prefix.
+            int64_t br_inv = limit;
+            for (int64_t l = 1; l < limit; ++l)
               if (op_at(p, l).in[j] != t.in[j]) {
                 br_inv = l;
                 break;
               }
-            if (br_inv == Luse) {
+            if (br_inv == limit) {
               ap.ins[j].kind = InKind::kInvariant;
               continue;
             }
@@ -1124,22 +1231,22 @@ RerollStats reroll(Graph& g,
             int64_t br_local = 0;
             auto pit = lane0_producer.find(t.in[j]);
             if (pit != lane0_producer.end()) {
-              br_local = Luse;
-              for (int64_t l = 1; l < Luse; ++l)
+              br_local = limit;
+              for (int64_t l = 1; l < limit; ++l)
                 if (op_at(p, l).in[j] != op_at(pit->second, l).out) {
                   br_local = l;
                   break;
                 }
-              if (br_local == Luse) {
+              if (br_local == limit) {
                 ap.ins[j].kind = InKind::kLaneLocal;
                 ap.ins[j].producer_pos = pit->second;
                 continue;
               }
             }
-            int64_t br_const = Luse;
+            int64_t br_const = limit;
             const int64_t cw = g.slots[t.in[j]].len;
             std::vector<double> vals;
-            for (int64_t l = 0; l < Luse; ++l) {
+            for (int64_t l = 0; l < limit; ++l) {
               const int s = op_at(p, l).in[j];
               if (cw == 1) {
                 auto cit = const_val.find(s);
@@ -1147,7 +1254,7 @@ RerollStats reroll(Graph& g,
                   br_const = l;
                   break;
                 }
-                vals.push_back(cit->second);
+                if (ok) vals.push_back(cit->second);
               } else {
                 auto vit = vec_const.find(s);
                 if (vit == vec_const.end() ||
@@ -1155,19 +1262,23 @@ RerollStats reroll(Graph& g,
                   br_const = l;
                   break;
                 }
-                const std::vector<double>& row = fills[vit->second].second;
-                vals.insert(vals.end(), row.begin(), row.end());
+                if (ok) {
+                  const std::vector<double>& row = fills[vit->second].second;
+                  vals.insert(vals.end(), row.begin(), row.end());
+                }
               }
             }
-            if (br_const == Luse) {
+            if (br_const == limit) {
               ap.ins[j].kind = InKind::kConstLanes;
-              ap.ins[j].values = std::move(vals);
+              if (ok) ap.ins[j].values = std::move(vals);
               ap.ins[j].width = cw;
               continue;
             }
             refuse(LaneDecline::kVaryingSlot, t);
             prefix = std::min(prefix, std::max({br_inv, br_local, br_const}));
+            if (prefix < kMinLanes) break;
           }
+          if (prefix < kMinLanes) break;
           for (int j = 0; j < t.n_in; ++j) {
             const PosIn& in = ap.ins[j];
             if (in.kind == InKind::kConstLanes)
@@ -1180,15 +1291,17 @@ RerollStats reroll(Graph& g,
           // Output discipline prefixes. A lane's out may be consumed only
           // by later ops of its own lane instance; density outs may
           // instead be target terms (with no op consumers at all).
-          int64_t br_term = Luse;      // lanes whose out IS a term
-          int64_t br_nonterm = Luse;   // lanes whose out is NOT a term
-          int64_t br_internal = Luse;  // lanes whose out does not escape
-          for (int64_t l = 0; l < Luse; ++l) {
+          const int64_t out_limit = prefix;
+          int64_t br_term = out_limit;      // lanes whose out IS a term
+          int64_t br_nonterm = out_limit;   // lanes whose out is NOT a term
+          int64_t br_internal = out_limit;  // lanes whose out does not escape
+          for (int64_t l = 0; l < out_limit; ++l) {
             const int o = op_at(p, l).out;
             const bool is_term = term_set.count(o) != 0;
-            if (!is_term && br_term == Luse) br_term = l;
-            if (is_term && br_nonterm == Luse) br_nonterm = l;
-            if (br_internal == Luse && root_set.count(o) != 0) br_internal = l;
+            if (!is_term && br_term == out_limit) br_term = l;
+            if (is_term && br_nonterm == out_limit) br_nonterm = l;
+            if (br_internal == out_limit && root_set.count(o) != 0)
+              br_internal = l;
             // A use before the lane's own position would mean an op reading
             // a slot written after it, which the emission order forbids for
             // every position whose br_internal is read: the one exception,
@@ -1196,7 +1309,7 @@ RerollStats reroll(Graph& g,
             // the is_element_store arm, which never looks at br_internal.
             // So "escapes the lane" is exactly "used at or past the lane
             // end", which is one binary search instead of a whole scan.
-            if (br_internal == Luse &&
+            if (br_internal == out_limit &&
                 any_at_or_after(uses[(size_t)o], i + ((size_t)l + 1) * P,
                                 st.list_steps))
               br_internal = l;
@@ -1208,50 +1321,54 @@ RerollStats reroll(Graph& g,
           const int64_t outcomes = t.n_idata - header;
           bool row_idata_varies = false;
           if (is_row_read(t))
-            for (int64_t l = 1; l < Luse && !row_idata_varies; ++l)
+            for (int64_t l = 1; l < out_limit && !row_idata_varies; ++l)
               for (int64_t k = 0; k < t.n_idata; ++k)
                 if (op_at(p, l).idata[k] != t.idata[k]) {
                   row_idata_varies = true;
                   break;
                 }
 
+          const size_t out_end = i + (size_t)P * (size_t)out_limit;
+
           // Position-level classification.
           if (t.opcode == OP_INDEX) {
-            int64_t br_prog = Luse, br_iinv = Luse;
-            for (int64_t l = 0; l < Luse; ++l) {
+            int64_t br_prog = out_limit, br_iinv = out_limit;
+            for (int64_t l = 0; l < out_limit; ++l) {
               const int v = op_at(p, l).idata[0];
-              if (v != l && br_prog == Luse) br_prog = l;
-              if (v != t.idata[0] && br_iinv == Luse) br_iinv = l;
+              if (v != l && br_prog == out_limit) br_prog = l;
+              if (v != t.idata[0] && br_iinv == out_limit) br_iinv = l;
             }
             const int64_t blen = g.slots[t.in[0]].len;
             const int64_t io_ok = std::min(br_internal, br_nonterm);
             // Contiguous ascending run (idata[l] == idata[0] + l) and
             // in-range indices: the two cheaper rewrites below.
-            int64_t br_run = Luse;
+            int64_t br_run = out_limit;
             bool in_range = true;
-            for (int64_t l = 0; l < Luse; ++l) {
+            for (int64_t l = 0; l < out_limit; ++l) {
               const int v = op_at(p, l).idata[0];
-              if (v != t.idata[0] + l && br_run == Luse) br_run = l;
+              if (v != t.idata[0] + l && br_run == out_limit) br_run = l;
               if (v < 0 || v >= blen) in_range = false;
             }
-            if (ap.ins[0].kind != InKind::kInvariant || io_ok < Luse) {
-              refuse(io_ok < Luse ? LaneDecline::kEscapes
-                                  : LaneDecline::kIndexShape,
+            if (ap.ins[0].kind != InKind::kInvariant || io_ok < out_limit) {
+              refuse(io_ok < out_limit ? LaneDecline::kEscapes
+                                       : LaneDecline::kIndexShape,
                      t);
               prefix = std::min(prefix, io_ok);
-            } else if (br_prog == Luse && blen == Luse) {
+            } else if (br_prog == out_limit && blen == out_limit) {
               ap.read.kind = LaneLayout::Kind::kElide;  // whole base, in order
-            } else if (br_iinv == Luse) {
+            } else if (br_iinv == out_limit) {
               ap.hoist = true;  // same element every lane
-            } else if (br_run == Luse && t.idata[0] + Luse <= blen) {
+            } else if (br_run == out_limit && t.idata[0] + out_limit <= blen) {
               ap.read.kind = LaneLayout::Kind::kSlice;  // contiguous window
               ap.read.offset = t.idata[0];
             } else if (in_range) {
               // Arbitrary data-driven index (`alpha[county_idx[n]]`, the
               // hierarchical idiom) -> one OP_GATHER over the lane indices.
-              ap.gather_idx.reserve((size_t)Luse);
-              for (int64_t l = 0; l < Luse; ++l)
-                ap.gather_idx.push_back(op_at(p, l).idata[0]);
+              if (ok) {
+                ap.gather_idx.reserve((size_t)out_limit);
+                for (int64_t l = 0; l < out_limit; ++l)
+                  ap.gather_idx.push_back(op_at(p, l).idata[0]);
+              }
             } else {
               refuse(LaneDecline::kIndexShape, t);
               prefix = 0;  // out-of-range index: not ours to rewrite
@@ -1280,8 +1397,8 @@ RerollStats reroll(Graph& g,
             // minor axis (dogs writes p[j, t] with t inner, so the flat
             // index advances by the row count).
             const int64_t stride =
-                Luse >= 2 ? op_at(p, 1).idata[0] - t.idata[0] : 1;
-            int64_t br_run = stride >= 1 ? Luse : 0;
+                out_limit >= 2 ? op_at(p, 1).idata[0] - t.idata[0] : 1;
+            int64_t br_run = stride >= 1 ? out_limit : 0;
             for (int64_t l = 0; l < br_run; ++l)
               if (op_at(p, l).idata[0] != t.idata[0] + l * stride) {
                 br_run = l;
@@ -1303,7 +1420,7 @@ RerollStats reroll(Graph& g,
               const Pos& prod = pos[(size_t)ap.ins[1].producer_pos];
               if (prod.read.kind == LaneLayout::Kind::kElide) {
                 const int base = op_at(ap.ins[1].producer_pos, 0).in[0];
-                if (any_at_or_after(writers[(size_t)base], region_end,
+                if (any_at_or_after(writers[(size_t)base], out_end,
                                     st.list_steps))
                   written_after = true;
               }
@@ -1312,7 +1429,7 @@ RerollStats reroll(Graph& g,
               // Everything touching `vec` INSIDE the region must be one of
               // this region's own writes; anything after it gets renamed.
               auto in_region_write = [&](size_t u) {
-                return u >= i && u < region_end &&
+                return u >= i && u < out_end &&
                        (u - i) % (size_t)P == (size_t)p;
               };
               auto own_element_read = [&](size_t u) {
@@ -1325,17 +1442,17 @@ RerollStats reroll(Graph& g,
               };
               const std::vector<size_t>& vec_uses = uses[(size_t)vec];
               const std::vector<size_t>& vec_writers = writers[(size_t)vec];
-              if (any_in_range_but(vec_uses, i, region_end,
+              if (any_in_range_but(vec_uses, i, out_end,
                                    [&](size_t u) {
                                      return in_region_write(u) ||
                                             own_element_read(u);
                                    }) ||
-                  any_in_range_but(vec_writers, i, region_end, in_region_write))
+                  any_in_range_but(vec_writers, i, out_end, in_region_write))
                 clean = false;
-              if (any_at_or_after(vec_writers, region_end, st.list_steps))
+              if (any_at_or_after(vec_writers, out_end, st.list_steps))
                 written_after = true;
             }
-            if (!clean || br_run < Luse) {
+            if (!clean || br_run < out_limit) {
               refuse(LaneDecline::kStoreShape, t);
               if (ap.ins[0].kind == InKind::kInvariant)
                 prefix = std::min(prefix, clean ? br_run : (int64_t)0);
@@ -1354,22 +1471,22 @@ RerollStats reroll(Graph& g,
             const bool strided = is_strided(t.opcode);
             const int64_t w = g.slots[t.in[1]].len;
             const int64_t blen = g.slots[vec].len;
-            const int64_t rows = strided ? t.idata[1] : Luse;
+            const int64_t rows = strided ? t.idata[1] : out_limit;
             // Row-major lanes may fill any run of consecutive rows: that is
             // one contiguous window, stored with one OP_SET_SLICE. Column-
             // major lanes must fill every row.
             const int64_t first = strided ? 0 : t.idata[0];
-            int64_t br_row = Luse;
+            int64_t br_row = out_limit;
             bool shape = true;
-            for (int64_t l = 0; l < Luse; ++l) {
+            for (int64_t l = 0; l < out_limit; ++l) {
               const Op& o = op_at(p, l);
               if (o.out != vec || (l > 0 && o.in[0] != vec)) shape = false;
               const bool row_l = strided ? o.idata[0] == l && o.idata[1] == rows
                                          : o.idata[0] == first + l * w;
-              if (!row_l && br_row == Luse) br_row = l;
+              if (!row_l && br_row == out_limit) br_row = l;
             }
             const bool covering =
-                br_row == Luse && Luse == rows &&
+                br_row == out_limit && out_limit == rows &&
                 (strided ? blen == rows * w
                          : first >= 0 && first + rows * w <= blen);
             bool clean = shape && covering && !root_set.count(vec) &&
@@ -1397,14 +1514,14 @@ RerollStats reroll(Graph& g,
               const Pos& prod = pos[(size_t)val.producer_pos];
               if (prod.read.kind == LaneLayout::Kind::kElide) {
                 const int base = op_at(val.producer_pos, 0).in[0];
-                if (any_at_or_after(writers[(size_t)base], region_end,
+                if (any_at_or_after(writers[(size_t)base], out_end,
                                     st.list_steps))
                   written_after = true;
               }
             }
             if (clean) {
               auto in_region_write = [&](size_t u) {
-                return u >= i && u < region_end &&
+                return u >= i && u < out_end &&
                        (u - i) % (size_t)P == (size_t)p;
               };
               auto own_row_read = [&](size_t u) {
@@ -1421,20 +1538,20 @@ RerollStats reroll(Graph& g,
               };
               const std::vector<size_t>& vec_uses = uses[(size_t)vec];
               const std::vector<size_t>& vec_writers = writers[(size_t)vec];
-              if (any_in_range_but(vec_uses, i, region_end,
+              if (any_in_range_but(vec_uses, i, out_end,
                                    [&](size_t u) {
                                      return in_region_write(u) ||
                                             own_row_read(u);
                                    }) ||
-                  any_in_range_but(vec_writers, i, region_end, in_region_write))
+                  any_in_range_but(vec_writers, i, out_end, in_region_write))
                 clean = false;
-              if (any_at_or_after(vec_writers, region_end, st.list_steps))
+              if (any_at_or_after(vec_writers, out_end, st.list_steps))
                 written_after = true;
             }
             if (!clean) {
               refuse(LaneDecline::kStoreShape, t);
-              prefix = std::min(prefix,
-                                shape && br_row < Luse ? br_row : (int64_t)0);
+              prefix = std::min(
+                  prefix, shape && br_row < out_limit ? br_row : (int64_t)0);
             } else {
               ap.store_vec = vec;
               ap.store_src = t.in[0];
@@ -1450,10 +1567,10 @@ RerollStats reroll(Graph& g,
             const bool strided = t.opcode == OP_SLICE_STRIDED;
             const int64_t w = g.slots[t.out].len;
             const int64_t blen = g.slots[t.in[0]].len;
-            const int64_t rows = strided ? t.idata[1] : Luse;
+            const int64_t rows = strided ? t.idata[1] : out_limit;
             const int64_t io_ok = std::min(br_internal, br_nonterm);
-            int64_t br_row = Luse;
-            for (int64_t l = 0; l < Luse; ++l) {
+            int64_t br_row = out_limit;
+            for (int64_t l = 0; l < out_limit; ++l) {
               const Op& o = op_at(p, l);
               const bool row_l = strided ? o.idata[0] == l && o.idata[1] == rows
                                          : o.idata[0] == l * w;
@@ -1462,12 +1579,13 @@ RerollStats reroll(Graph& g,
                 break;
               }
             }
-            if (ap.ins[0].kind != InKind::kInvariant || io_ok < Luse) {
-              refuse(
-                  io_ok < Luse ? LaneDecline::kEscapes : LaneDecline::kRowShape,
-                  t);
+            if (ap.ins[0].kind != InKind::kInvariant || io_ok < out_limit) {
+              refuse(io_ok < out_limit ? LaneDecline::kEscapes
+                                       : LaneDecline::kRowShape,
+                     t);
               prefix = std::min(prefix, io_ok);
-            } else if (br_row == Luse && Luse == rows && blen == rows * w) {
+            } else if (br_row == out_limit && out_limit == rows &&
+                       blen == rows * w) {
               bool layout_ok = w == 1;
               if (!layout_ok) {
                 if (layout_set) {
@@ -1483,7 +1601,8 @@ RerollStats reroll(Graph& g,
                 ap.width = w;
               } else {
                 refuse(LaneDecline::kWidth, t);
-                prefix = std::min(prefix, br_row < Luse ? br_row : (int64_t)0);
+                prefix =
+                    std::min(prefix, br_row < out_limit ? br_row : (int64_t)0);
               }
             } else {
               // Windows at offsets that follow the data (`z[, s[i]]`): one
@@ -1495,17 +1614,17 @@ RerollStats reroll(Graph& g,
               const int64_t step = strided ? t.idata[1] : 1;
               const int64_t advance = op_at(p, 1).idata[0] - t.idata[0];
               bool in_range = true, affine = true;
-              for (int64_t l = 0; l < Luse && in_range; ++l) {
+              for (int64_t l = 0; l < out_limit && in_range; ++l) {
                 const int64_t off = op_at(p, l).idata[0];
                 in_range = off >= 0 && off + (w - 1) * step < blen;
                 affine = affine && off == t.idata[0] + l * advance;
               }
               if (affine) {
                 refuse(LaneDecline::kRowShape, t);
-                prefix = std::min(prefix, br_row < Luse ? br_row : (int64_t)0);
+                prefix =
+                    std::min(prefix, br_row < out_limit ? br_row : (int64_t)0);
               } else if (!in_range ||
-                         any_in_range_but(writers[(size_t)t.in[0]], i,
-                                          region_end,
+                         any_in_range_but(writers[(size_t)t.in[0]], i, out_end,
                                           [](size_t) { return false; })) {
                 refuse(LaneDecline::kRowShape, t);
                 prefix = 0;
@@ -1514,13 +1633,15 @@ RerollStats reroll(Graph& g,
                   layout_set = true;
                   layout_cols = false;
                 }
-                const LaneLayout lay =
-                    layout_cols ? LaneLayout{1, Luse} : LaneLayout{w, 1};
-                ap.gather_idx.assign((size_t)(Luse * w), 0);
-                for (int64_t l = 0; l < Luse; ++l)
-                  for (int64_t k = 0; k < w; ++k)
-                    ap.gather_idx[(size_t)lay.flat_at(l, k)] =
-                        (int)(op_at(p, l).idata[0] + k * step);
+                if (ok) {
+                  const LaneLayout lay =
+                      layout_cols ? LaneLayout{1, out_limit} : LaneLayout{w, 1};
+                  ap.gather_idx.assign((size_t)(out_limit * w), 0);
+                  for (int64_t l = 0; l < out_limit; ++l)
+                    for (int64_t k = 0; k < w; ++k)
+                      ap.gather_idx[(size_t)lay.flat_at(l, k)] =
+                          (int)(op_at(p, l).idata[0] + k * step);
+                }
                 ap.width = w;
               }
             }
@@ -1536,15 +1657,15 @@ RerollStats reroll(Graph& g,
             // or non-contiguous union is not this disposition; nothing else
             // here combines OP_GATHER lanes into one op yet.
             const int64_t io_ok = std::min(br_internal, br_nonterm);
-            if (ap.ins[0].kind != InKind::kInvariant || io_ok < Luse) {
-              refuse(
-                  io_ok < Luse ? LaneDecline::kEscapes : LaneDecline::kRowShape,
-                  t);
+            if (ap.ins[0].kind != InKind::kInvariant || io_ok < out_limit) {
+              refuse(io_ok < out_limit ? LaneDecline::kEscapes
+                                       : LaneDecline::kRowShape,
+                     t);
               prefix = std::min(prefix, io_ok);
             } else {
               std::vector<int64_t> offsets;
-              offsets.reserve((size_t)(Luse * t.n_idata));
-              for (int64_t l = 0; l < Luse; ++l) {
+              offsets.reserve((size_t)(out_limit * t.n_idata));
+              for (int64_t l = 0; l < out_limit; ++l) {
                 const Op& o = op_at(p, l);
                 for (int64_t k = 0; k < o.n_idata; ++k)
                   offsets.push_back(o.idata[k]);
@@ -1566,14 +1687,14 @@ RerollStats reroll(Graph& g,
             // each is consumed only inside its own lane (one elementwise
             // density, variant bit 6 -- the log_mix/log_sum_exp mixture
             // idiom). Mixed lanes or escaping outputs bound the prefix.
-            const bool all_terms = br_term == Luse;
-            const bool no_terms = br_nonterm == Luse;
+            const bool all_terms = br_term == out_limit;
+            const bool no_terms = br_nonterm == out_limit;
             const bool row_outcomes = idata_density && ap.width > 1 &&
                                       outcomes == ap.width && !header &&
                                       !two_int_groups(t.opcode);
-            if (br_internal < Luse || (!all_terms && !no_terms)) {
-              refuse(br_internal < Luse ? LaneDecline::kEscapes
-                                        : LaneDecline::kMixedTerms,
+            if (br_internal < out_limit || (!all_terms && !no_terms)) {
+              refuse(br_internal < out_limit ? LaneDecline::kEscapes
+                                             : LaneDecline::kMixedTerms,
                      t);
               prefix = std::min(
                   prefix, std::min(br_internal, std::max(br_term, br_nonterm)));
@@ -1595,14 +1716,14 @@ RerollStats reroll(Graph& g,
               // of the binomials, whose two integer groups only partition.cpp
               // concatenates. One lane still stands for all of them when the
               // real inputs and the immediates alike are lane-invariant.
-              int64_t br_iinv = Luse;
-              for (int64_t l = 1; l < Luse && br_iinv == Luse; ++l)
+              int64_t br_iinv = out_limit;
+              for (int64_t l = 1; l < out_limit && br_iinv == out_limit; ++l)
                 for (int64_t k = 0; k < t.n_idata; ++k)
                   if (op_at(p, l).idata[k] != t.idata[k]) {
                     br_iinv = l;
                     break;
                   }
-              if (!all_terms && all_inputs_invariant && br_iinv == Luse) {
+              if (!all_terms && all_inputs_invariant && br_iinv == out_limit) {
                 ap.hoist = true;
               } else {
                 refuse(LaneDecline::kDensityForm, t);
@@ -1644,7 +1765,7 @@ RerollStats reroll(Graph& g,
             }
           } else if (all_inputs_invariant) {
             const int64_t io_ok = std::min(br_internal, br_nonterm);
-            if (io_ok == Luse) {
+            if (io_ok == out_limit) {
               ap.hoist = true;
             } else {
               refuse(LaneDecline::kEscapes, t);
@@ -1670,7 +1791,7 @@ RerollStats reroll(Graph& g,
                            g.slots[t.in[j]].len)
                 cols_ok = false;
             }
-            if (io_ok < Luse) {
+            if (io_ok < out_limit) {
               refuse(LaneDecline::kEscapes, t);
               prefix = std::min(prefix, io_ok);
             } else if (!cols_ok) {
@@ -1688,9 +1809,9 @@ RerollStats reroll(Graph& g,
             const int64_t w = g.slots[t.in[0]].len;
             const int64_t io_ok = std::min(br_internal, br_nonterm);
             ap.width = w;
-            if (io_ok < Luse) {
-              refuse(br_internal < Luse ? LaneDecline::kEscapes
-                                        : LaneDecline::kMixedTerms,
+            if (io_ok < out_limit) {
+              refuse(br_internal < out_limit ? LaneDecline::kEscapes
+                                             : LaneDecline::kMixedTerms,
                      t);
               prefix = std::min(prefix, io_ok);
             } else if (w < 2 || g.slots[t.in[1]].len != w ||
@@ -1709,7 +1830,7 @@ RerollStats reroll(Graph& g,
                 (g.slots[t.out].len != ap.width || !row_operands_ok(ap, t))) {
               refuse(LaneDecline::kWidth, t);
               prefix = 0;
-            } else if (br_term == Luse && br_internal == Luse) {
+            } else if (br_term == out_limit && br_internal == out_limit) {
               // Every lane's out is a target term (log_mix under
               // `target +=`): widen the op, SUM_VEC the lanes, and swap
               // the N terms for the sum.
@@ -1723,9 +1844,9 @@ RerollStats reroll(Graph& g,
             } else {
               const int64_t io_ok =
                   std::min(br_internal, std::max(br_term, br_nonterm));
-              if (io_ok < Luse || br_nonterm < Luse) {
-                refuse(br_internal < Luse ? LaneDecline::kEscapes
-                                          : LaneDecline::kMixedTerms,
+              if (io_ok < out_limit || br_nonterm < out_limit) {
+                refuse(br_internal < out_limit ? LaneDecline::kEscapes
+                                               : LaneDecline::kMixedTerms,
                        t);
                 prefix = std::min(prefix, io_ok);
               }
@@ -1737,9 +1858,9 @@ RerollStats reroll(Graph& g,
           // The fused lpmf's outcome vector is the lanes' immediates. Only
           // the two fusing density dispositions need it; the hoist arm
           // above excludes idata-outcome densities.
-          if ((ap.term_density || ap.elt_density) && idata_density) {
-            ap.outcome_idata.reserve((size_t)(Luse * outcomes + header));
-            for (int64_t l = 0; l < Luse; ++l)
+          if (ok && (ap.term_density || ap.elt_density) && idata_density) {
+            ap.outcome_idata.reserve((size_t)(out_limit * outcomes + header));
+            for (int64_t l = 0; l < out_limit; ++l)
               for (int64_t k = 0; k < outcomes; ++k)
                 ap.outcome_idata.push_back(op_at(p, l).idata[k]);
             ap.outcome_idata.insert(ap.outcome_idata.end(), t.idata + outcomes,
@@ -1807,10 +1928,21 @@ RerollStats reroll(Graph& g,
         why->period = P;
         st.declines.push_back(*why);
         // Bookkeeping. Soft failures (positive prefix) re-attempt at the
-        // reported boundary; hard failures (prefix 0) get one second
-        // chance one lane in, then the whole run is skipped.
+        // reported boundary (capped inside a single run_end so repeated
+        // sub-kMinLanes failures cannot turn O(N^2)); hard failures (prefix 0)
+        // get one second chance one lane in, then the whole run is skipped.
         const size_t run_end = i + (size_t)P * (size_t)L;
         if (Luse > 0) {
+          if (i < retry.fail_end) {
+            if (++retry.short_fails >= kMaxShortFails) {
+              retry.retry_at = retry.fail_end;
+              retry.hard_failed = false;
+              continue;
+            }
+          } else {
+            retry.fail_end = run_end;
+            retry.short_fails = 1;
+          }
           retry.retry_at = i + (size_t)P * (size_t)Luse;
           retry.hard_failed = false;
         } else if (retry.hard_failed && i < retry.fail_end) {

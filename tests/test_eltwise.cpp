@@ -1427,6 +1427,158 @@ int main() {
     stan::math::recover_memory();
   }
 
+  // Differential regression tests for OP_PROD_VEC backward pullback against
+  // the exact Stan Math var oracle across sizes (0, 1, stack, heap >256),
+  // single/multiple zeros, NaN/+/-Inf, overflow/underflow/subnormal edges,
+  // ascending vs default variant, non-zero initial adjoint accumulation,
+  // multi-call reuse, and zero Stan arena growth on the fast path.
+  {
+    const double denorm = std::numeric_limits<double>::denorm_min();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const auto prod_oracle = [](const std::vector<double>& x, double dout,
+                                uint8_t variant) {
+      std::vector<double> adj(x.size(), 0.0);
+      if (x.empty()) return adj;
+      stan::math::nested_rev_autodiff nested;
+      VecV input((Eigen::Index)x.size());
+      for (size_t i = 0; i < x.size(); ++i) input((Eigen::Index)i) = x[i];
+      var prod;
+      if (variant & 1u) {
+        prod = input(0);
+        for (size_t i = 1; i < x.size(); ++i) prod *= input((Eigen::Index)i);
+      } else {
+        prod = stan::math::prod(input);
+      }
+      var seeded = prod * dout;
+      stan::math::grad(seeded.vi_);
+      for (size_t i = 0; i < x.size(); ++i)
+        adj[i] = input((Eigen::Index)i).adj();
+      return adj;
+    };
+
+    const Kernel& prod_k = kernel(OP_PROD_VEC);
+
+    // 0-len backward must be a safe no-op.
+    {
+      double dummy = 1.0;
+      KernelCtx ctx;
+      ctx.n_in = 1;
+      ctx.in[0] = Desc{&dummy, 0};
+      ctx.in_adj[0] = Desc{&dummy, 0};
+      ctx.out_adj = 2.5;
+      prod_k.backward(ctx);
+      expect_eq_or_both_nan("prod bwd 0-len untouched", dummy, 1.0);
+    }
+
+    std::vector<std::vector<double>> bwd_cases = {
+        {0.5},
+        {0.0},
+        {-0.0},
+        {denorm},
+        {inf},
+        {-inf},
+        {nan},
+        {0.5, -1.25},
+        {0.0, 2.0, -3.0},
+        {2.0, 0.0, -3.0},
+        {2.0, -3.0, -0.0},
+        {0.0, 2.0, 0.0},
+        {0.0, 1e200, 1e200, 1e200, 0.0},
+        {0.0, inf, 2.0},
+        {-0.0, inf, 2.0},
+        {inf, 0.0, -2.0},
+        {nan, 1.0, 2.0},
+        {1.0, nan, 0.0},
+        {1e200, 1e200, 1e-200, 1e-200, 3.0},
+        {1e-200, 1e-200, 1e200, 1e200, 3.0},
+        {denorm, 2.0, 3.0, 4.0},
+        {0.7, -0.9, 1.1, 0.8, -1.3, 0.6, 1.2, -0.5, 0.95, 1.05},
+    };
+    // Stack boundary (256) and heap fallback (>256, 300 elements).
+    for (int sz : {17, 256, 300}) {
+      std::vector<double> v((size_t)sz);
+      for (int i = 0; i < sz; ++i)
+        v[(size_t)i] = (i % 2 == 0 ? 1.0 : -1.0) * (0.99 + 0.0001 * (i % 19));
+      bwd_cases.push_back(std::move(v));
+    }
+
+    const double seeds[] = {1.0,   -0.37, 0.0,  -0.0, 1e-320,
+                            1e308, inf,   -inf, nan};
+    for (size_t c = 0; c < bwd_cases.size(); ++c) {
+      const auto& x = bwd_cases[c];
+      for (uint8_t variant : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+        for (double dout : seeds) {
+          const double init = 0.19;
+          std::vector<double> got(x.size(), init);
+          KernelCtx ctx;
+          ctx.n_in = 1;
+          ctx.variant = variant;
+          ctx.in[0] = Desc{const_cast<double*>(x.data()), (int64_t)x.size()};
+          ctx.in_adj[0] = Desc{got.data(), (int64_t)got.size()};
+          ctx.out_adj = dout;
+          prod_k.backward(ctx);
+          const auto want = prod_oracle(x, dout, variant);
+          for (size_t i = 0; i < x.size(); ++i) {
+            const double expected = init + want[i];
+            if (std::isnan(expected) || std::isnan(got[i]) ||
+                std::isinf(expected) || std::isinf(got[i])) {
+              expect_eq_or_both_nan("prod bwd case " + std::to_string(c) +
+                                        " v=" + std::to_string(variant) +
+                                        " i=" + std::to_string(i),
+                                    got[i], expected);
+            } else {
+              const double scale =
+                  std::max({1.0, std::abs(expected), std::abs(got[i])});
+              if (!(std::abs(got[i] - expected) <= 1e-12 * scale)) {
+                ++failures;
+                std::printf(
+                    "FAIL prod bwd case %zu v=%u dout=%g i=%zu got %.17g want "
+                    "%.17g\n",
+                    c, (unsigned)variant, dout, i, got[i], expected);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Fast path must not touch Stan Math's rev arena, including on reuse,
+    // single/multi-zero finite inputs, and lengths >256.
+    for (const auto& x : std::vector<std::vector<double>>{
+             {0.5},
+             {0.5, -0.7, 1.2, 0.8, 0.9},
+             {0.5, 0.0, 1.2, 0.8},
+             {0.0, 0.5, 0.0, 0.8},
+             std::vector<double>(300, 0.999),
+         }) {
+      for (uint8_t variant : {uint8_t{0}, uint8_t{1}}) {
+        std::vector<double> adj(x.size(), 0.0);
+        KernelCtx ctx;
+        ctx.n_in = 1;
+        ctx.variant = variant;
+        ctx.in[0] = Desc{const_cast<double*>(x.data()), (int64_t)x.size()};
+        ctx.in_adj[0] = Desc{adj.data(), (int64_t)adj.size()};
+        ctx.out_adj = 0.73;
+        const size_t bytes_before =
+            stan::math::ChainableStack::instance_->memalloc_.bytes_allocated();
+        prod_k.backward(ctx);
+        prod_k.backward(ctx);
+        const size_t bytes_after =
+            stan::math::ChainableStack::instance_->memalloc_.bytes_allocated();
+        if (bytes_after != bytes_before) {
+          ++failures;
+          std::printf("FAIL prod bwd fast path grew Stan arena (%zu -> %zu)\n",
+                      bytes_before, bytes_after);
+        }
+        const auto want = prod_oracle(x, 0.73, variant);
+        for (size_t i = 0; i < x.size(); ++i)
+          expect_eq_or_both_nan("prod bwd reuse i=" + std::to_string(i), adj[i],
+                                2.0 * want[i]);
+      }
+    }
+  }
+
   const std::vector<double> dispersion_values = {
       -0x1.eed17f1e56cfap-1, 0x1.d7236aa8481ap-3,   -0x1.5739d23914f38p-3,
       0x1.f9947b4a8e84cp+0,  -0x1.939f5dd3c17fcp-2, 0x1.ac1c7d9bca5ap-3,
