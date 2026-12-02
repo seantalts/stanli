@@ -57,6 +57,8 @@ bool exact_ode_adjoint_opcode(Program::Code code) {
     case Program::IADD:
     case Program::ISUB:
     case Program::IMUL:
+    case Program::IDIV:
+    case Program::IMOD:
     case Program::INEG:
     case Program::IABS:
     case Program::SUB:
@@ -73,6 +75,11 @@ bool exact_ode_adjoint_opcode(Program::Code code) {
     case Program::LE:
     case Program::EQ:
     case Program::NE:
+    case Program::DYN_INDEX:
+    case Program::EXTREMA_RANGE:
+    case Program::JZ:
+    case Program::JMP:
+    case Program::PRINT:
     case Program::LOG_RANGE:
     case Program::EXP_RANGE:
     case Program::LSE2:
@@ -258,7 +265,7 @@ RhsProgram compile_rhs(const mir::FunDef& f,
 }
 
 std::shared_ptr<const IslandProg> make_rhs_adjoint_program(
-    const RhsProgram& rhs, std::string* refusal) {
+    const RhsProgram& rhs, std::string* refusal, bool y_active) {
   if (refusal) refusal->clear();
   if (!rhs.ok) {
     if (refusal) *refusal = "compiled RHS unavailable: " + rhs.why;
@@ -275,7 +282,8 @@ std::shared_ptr<const IslandProg> make_rhs_adjoint_program(
   auto candidate = std::make_shared<IslandProg>();
   static_cast<Program&>(*candidate) = static_cast<const Program&>(rhs);
   candidate->ins.push_back(IslandProg::LiveIn{rhs.t_reg, 1, -1, 0, false});
-  candidate->ins.push_back(IslandProg::LiveIn{rhs.y0, rhs.n_y, -1, 0, true});
+  candidate->ins.push_back(
+      IslandProg::LiveIn{rhs.y0, rhs.n_y, -1, 0, y_active});
   candidate->ins.push_back(IslandProg::LiveIn{rhs.th0, rhs.n_th, -1, 0, true});
   candidate->ins.push_back(IslandProg::LiveIn{rhs.xr0, rhs.n_xr, -1, 0, false});
   if (!gen_adjoint(*candidate)) {

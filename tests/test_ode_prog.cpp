@@ -221,10 +221,8 @@ void check(const std::string& name, const stanli::mir::FunDef& f,
               (bool)generated == want_generated);
   expect_true(name + ": generated derivative disposition is observable",
               generated ? refusal.empty() : !refusal.empty());
-  if (!generated && (name == "f_branch" || name == "f_udf"))
-    expect_true(name + ": runtime control-flow refusal names JZ/JMP",
-                refusal.find("JZ") != std::string::npos ||
-                    refusal.find("JMP") != std::string::npos);
+  if (!generated && (name == "f_call_in_while" || name == "f_runtime_for"))
+    expect_true(name + ": active loop refusal is observable", !refusal.empty());
 
   // The general region derivative engine supports forward-only branches even
   // though the stricter direct-RK eligibility contract still excludes them.
@@ -807,28 +805,28 @@ int main() {
   };
   const Case cases[] = {
       {"f_lin", 2, 4, true, true},
-      {"f_branch", 2, 4, true, false},  // JZ/JMP fail closed
-      {"f_udf", 2, 4, true, false},     // runtime ternary emits JZ/JMP
-      {"f_nested_early", 2, 4, true, false},
-      {"f_while_pair", 2, 4, true, false},
+      {"f_branch", 2, 4, true, true},
+      {"f_udf", 2, 4, true, true},
+      {"f_nested_early", 2, 4, true, true},
+      {"f_while_pair", 2, 4, true, true},
       {"f_call_in_while", 2, 4, true, false},
-      {"f_while_early", 2, 4, true, false},  // return from a runtime loop
-      {"f_loop_exits", 2, 4, true, false},
+      {"f_while_early", 2, 4, true, true},
+      {"f_loop_exits", 2, 4, true, true},
       {"f_return_in_loop", 2, 4, true, false},
       {"f_runtime_for", 2, 4, true, false},
       {"f_runtime_for_nested", 2, 4, true, false},
-      {"f_runtime_for_return", 2, 4, true, false},
+      {"f_runtime_for_return", 2, 4, true, true},
       {"f_runtime_for_max", 2, 4, true, false},
       {"f_runtime_for_shift", 2, 4, true, false},
       {"f_runtime_for_int_data", 2, 4, true, false},
-      {"f_no_loop_integer_overflow", 2, 4, true, false},
+      {"f_no_loop_integer_overflow", 2, 4, true, true},
       {"f_runtime_for_shape", 2, 4, false, false, "integer"},
-      {"f_runtime_for_integer_overflow", 2, 4, true, false},
-      {"f_runtime_for_int_array", 2, 4, true, false},
+      {"f_runtime_for_integer_overflow", 2, 4, true, true},
+      {"f_runtime_for_int_array", 2, 4, true, true},
       {"f_runtime_for_mutates_bound", 2, 4, true, false},
       {"f_runtime_for_in_while", 2, 4, true, false},
       {"f_bad_return_shape", 2, 4, false, false},
-      {"f_early", 2, 4, true, false},  // return from a runtime branch
+      {"f_early", 2, 4, true, true},
   };
   for (const Case& c : cases) {
     auto it = funs.find(c.name);
@@ -943,6 +941,88 @@ int main() {
       ++failures;
       std::printf("FAIL scale/2 compiled as a right-hand side\n");
     }
+  }
+
+  // Synthetic check for data-only loop + DYN_INDEX + active EXTREMA_RANGE +
+  // y_active=false (quadrature mode).
+  {
+    RhsProgram p;
+    p.t_reg = 0;
+    p.y0 = 1;
+    p.n_y = 1;
+    p.th0 = 2;
+    p.n_th = 2;
+    p.xr0 = 4;
+    p.n_xr = 4;  // [x0, x1, v0, v1]
+    p.pool = {0.0, 1.0, 2.0};
+    p.n_regs = 18;
+    // r8 = idx = 1; while (idx < 2 && t >= xr[idx]) idx += 1;
+    // r13 = xr[2 + idx]; r14 = 0.0; r15 = y[0] - th[0];
+    // r16 = max(r14, r15); r17 = th[1] * r16 + r13
+    p.code = {
+        {Program::CONST, 8, 1, 0, 0, 1},   // idx = 1
+        {Program::CONST, 9, 2, 0, 0, 1},   // 2
+        {Program::CONST, 10, 1, 0, 0, 1},  // 1
+        {Program::LT, 11, 8, 9, 0, 0},     // 3: idx < 2
+        {Program::JZ, 10, 11, 0, 0, 0},    // 4: if !cond -> 10
+        {Program::DYN_INDEX, 12, 4, 8, 0, 2},
+        {Program::GE, 11, 0, 12, 0, 0},   // 6: t >= xr[idx]
+        {Program::JZ, 10, 11, 0, 0, 0},   // 7: if !cond -> 10
+        {Program::IADD, 8, 8, 10, 0, 0},  // 8: idx += 1
+        {Program::JMP, 3, 0, 0, 0, 0},    // 9: back-edge
+        {Program::DYN_INDEX, 13, 6, 8, 0, 2},
+        {Program::CONST, 14, 0, 0, 0, 1},  // 0.0
+        {Program::SUB, 15, 1, 2, 0, 0},    // y[0] - th[0]
+        {Program::EXTREMA_RANGE, 16, 14, 1, kProgramExtremaScalar, 2},
+        {Program::MUL, 17, 3, 16, 0, 0},
+        {Program::ADD, 17, 17, 13, 0, 0},
+    };
+    p.out_regs = {17};
+    p.ok = true;
+
+    std::string refusal;
+    auto generated = make_rhs_adjoint_program(p, &refusal);
+    expect_true("data-only loop + active extrema RHS is eligible",
+                (bool)generated && refusal.empty());
+    if (generated) {
+      check_generated_local("data-only loop + active extrema (below)", p,
+                            *generated, 0.2, {0.3}, {0.5, 1.4},
+                            {0.5, 1.5, 10.0, 20.0});
+      check_generated_local("data-only loop + active extrema (above)", p,
+                            *generated, 0.8, {1.2}, {0.5, 1.4},
+                            {0.5, 1.5, 10.0, 20.0});
+    }
+
+    // Loop writing y0 must be refused for ODE (y_active=true) and accepted
+    // when y_active=false (quadrature xc).
+    RhsProgram y_loop;
+    y_loop.t_reg = 0;
+    y_loop.y0 = 1;
+    y_loop.n_y = 1;
+    y_loop.th0 = 2;
+    y_loop.n_th = 1;
+    y_loop.xr0 = 3;
+    y_loop.n_xr = 0;
+    y_loop.pool = {1.0, 0.0};
+    y_loop.n_regs = 7;
+    y_loop.code = {
+        {Program::CONST, 3, 0, 0, 0, 1},  // 1.0
+        {Program::CONST, 4, 1, 0, 0, 1},  // 0.0
+        {Program::GT, 5, 1, 4, 0, 0},     // 2: y0 > 0
+        {Program::JZ, 6, 5, 0, 0, 0},     // 3: if !(y0 > 0) -> 6
+        {Program::SUB, 1, 1, 3, 0, 0},    // 4: y0 -= 1
+        {Program::JMP, 2, 0, 0, 0, 0},    // 5: back-edge
+        {Program::MUL, 6, 1, 2, 0, 0},    // 6: y0 * theta
+    };
+    y_loop.out_regs = {6};
+    y_loop.ok = true;
+    refusal.clear();
+    expect_true("loop writing y0 refuses when y_active=true",
+                !make_rhs_adjoint_program(y_loop, &refusal, /*y_active=*/true));
+    refusal.clear();
+    auto q_gen = make_rhs_adjoint_program(y_loop, &refusal, /*y_active=*/false);
+    expect_true("loop writing y0 admitted when y_active=false",
+                (bool)q_gen && refusal.empty());
   }
 
   test_register_array_boundary();
