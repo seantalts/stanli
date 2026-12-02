@@ -1009,10 +1009,11 @@ struct Lowering {
   std::map<std::string, unsigned> effectful_cache;
   struct BuiltinCacheEntry {
     std::string name;
-    uint64_t int_mask = 0;
-    uint16_t arity = 0;
+    std::array<uint16_t, 6> arg_views{};
+    uint16_t result_view = 0;
+    uint8_t arity = 0;
     uint8_t fn_lib = 0;
-    bool int_result = false;
+    uint8_t kind = 0;
     bool valid = false;
     BuiltinDispatch dispatch;
   };

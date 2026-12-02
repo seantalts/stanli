@@ -1084,6 +1084,30 @@ static void test_elide_dead_element_stores() {
     expect("overwritten store dropped while nonlinear OP_LOGV stays",
            removed == 1 && count_opcode(g, OP_LOGV) == 1);
   }
+  // A defining OP_REP_VEC whose every element is overwritten by surviving
+  // OP_SET_INDEX_INPLACE ops must NOT be dropped, so the in-place stores keep
+  // a defining local-storage writer (e.g. inside reduce_sum callbacks).
+  {
+    Graph g;
+    Fills fills;
+    const int p = g.add_slot(2, true);
+    const int x0 = g.add_slot(1, false);
+    const int x1 = g.add_slot(1, false);
+    g.add_op(OP_INDEX, {p}, x0, {0});
+    g.add_op(OP_INDEX, {p}, x1, {1});
+    const int zero = g.add_slot(1, false);
+    fills.emplace_back(zero, std::vector<double>{0.0});
+    const int v = g.add_slot(2, false);
+    g.add_op(OP_REP_VEC, {zero}, v);
+    g.add_op(OP_SET_INDEX_INPLACE, {v, x0}, v, {0});
+    g.add_op(OP_SET_INDEX_INPLACE, {v, x1}, v, {1});
+    const int sum = g.add_slot(1, false);
+    g.add_op(OP_SUM_VEC, {v}, sum);
+    g.result_slot = sum;
+    const int removed = elide_dead_element_stores(g, {});
+    expect("fully-overwritten OP_REP_VEC kept for surviving in-place stores",
+           removed == 0 && count_opcode(g, OP_REP_VEC) == 1);
+  }
   if (debug_switches_available()) {
     Graph g;
     const int p = g.add_slot(1, true);

@@ -92,17 +92,26 @@ bool Lowering::expr_effectful(const mir::Expr& e) {
   return expr_effects(e) != 0;
 }
 Lowering::BuiltinDispatch Lowering::cached_resolve_builtin(const mir::Expr& e) {
-  if (e.args.size() > 64) return resolve_builtin(e);
-  uint64_t int_mask = 0;
-  for (size_t i = 0; i < e.args.size(); ++i)
-    if (mir::is_unsized(e.args[i], mir::UnsizedLeaf::Int))
-      int_mask |= uint64_t{1} << i;
-  const uint16_t arity = static_cast<uint16_t>(e.args.size());
+  if (e.args.size() > 6 || e.unsized.leaf == mir::UnsizedLeaf::Unknown)
+    return resolve_builtin(e);
+  std::array<uint16_t, 6> arg_views{};
+  for (size_t i = 0; i < e.args.size(); ++i) {
+    if (e.args[i].unsized.leaf == mir::UnsizedLeaf::Unknown)
+      return resolve_builtin(e);
+    arg_views[i] = static_cast<uint16_t>(
+        (static_cast<uint16_t>(e.args[i].unsized.depth) << 8) |
+        static_cast<uint16_t>(e.args[i].unsized.leaf));
+  }
+  const uint16_t result_view =
+      static_cast<uint16_t>((static_cast<uint16_t>(e.unsized.depth) << 8) |
+                            static_cast<uint16_t>(e.unsized.leaf));
+  const uint8_t arity = static_cast<uint8_t>(e.args.size());
   const uint8_t fn_lib = static_cast<uint8_t>(e.fn_lib);
-  const bool int_result = e.unsized.leaf == mir::UnsizedLeaf::Int;
+  const uint8_t kind = static_cast<uint8_t>(e.kind);
   for (const BuiltinCacheEntry& entry : builtin_dispatch_cache) {
-    if (entry.valid && entry.arity == arity && entry.int_mask == int_mask &&
-        entry.fn_lib == fn_lib && entry.int_result == int_result &&
+    if (entry.valid && entry.arity == arity &&
+        entry.result_view == result_view && entry.fn_lib == fn_lib &&
+        entry.kind == kind && entry.arg_views == arg_views &&
         entry.name == e.name)
       return entry.dispatch;
   }
@@ -111,10 +120,11 @@ Lowering::BuiltinDispatch Lowering::cached_resolve_builtin(const mir::Expr& e) {
       builtin_dispatch_cache[builtin_dispatch_next++ &
                              (builtin_dispatch_cache.size() - 1)];
   slot.name = e.name;
-  slot.int_mask = int_mask;
+  slot.arg_views = arg_views;
+  slot.result_view = result_view;
   slot.arity = arity;
   slot.fn_lib = fn_lib;
-  slot.int_result = int_result;
+  slot.kind = kind;
   slot.dispatch = dispatch;
   slot.valid = true;
   return dispatch;

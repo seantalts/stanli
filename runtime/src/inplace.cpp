@@ -663,6 +663,10 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
   };
 
   std::vector<char> drop(n_ops, 0);
+  // Any slot with a surviving in-place store later in the graph must retain
+  // its defining producer (e.g. OP_REP_VEC allocating local storage in a
+  // reduce_sum callback), even if the surviving stores overwrite every element.
+  std::vector<char> has_kept_inplace_store(n_slots, 0);
   int removed = 0;
   for (size_t k = n_ops; k-- > 0;) {
     const Op& op = g.ops[k];
@@ -678,6 +682,7 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
             continue;
           }
           dst.clear_elem(idx);
+          has_kept_inplace_store[(size_t)op.out] = 1;
           mark_all(op.in[1]);
           continue;
         }
@@ -690,6 +695,7 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
             continue;
           }
           dst.clear_range(start, count);
+          has_kept_inplace_store[(size_t)op.out] = 1;
           mark_all(op.in[1]);
           continue;
         }
@@ -702,6 +708,7 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
             continue;
           }
           dst.clear_strided(start, stride, count);
+          has_kept_inplace_store[(size_t)op.out] = 1;
           mark_all(op.in[1]);
           continue;
         }
@@ -711,6 +718,7 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
           ++removed;
           continue;
         }
+        has_kept_inplace_store[(size_t)op.out] = 1;
         mark_all(op.in[1]);
         continue;
       }
@@ -719,43 +727,50 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
                                op.opcode == OP_SET_SLICE ||
                                op.opcode == OP_SET_SLICE_STRIDED;
     if (is_copy_store && op.out >= 0 && !any_live(op.out) &&
-        !is_root[(size_t)op.out]) {
+        !is_root[(size_t)op.out] && !has_kept_inplace_store[(size_t)op.out]) {
       drop[k] = 1;
       ++removed;
       continue;
     }
     if (valid_index_read(op)) {
-      if (!any_live(op.out) && !is_root[(size_t)op.out]) {
+      if (!any_live(op.out) && !is_root[(size_t)op.out] &&
+          !has_kept_inplace_store[(size_t)op.out]) {
         drop[k] = 1;
         ++removed;
         continue;
       }
       clear_all(op.out);
+      has_kept_inplace_store[(size_t)op.out] = 0;
       mark_elem(op.in[0], op.idata[0]);
       continue;
     }
     if (valid_slice_read(op)) {
-      if (!any_live(op.out) && !is_root[(size_t)op.out]) {
+      if (!any_live(op.out) && !is_root[(size_t)op.out] &&
+          !has_kept_inplace_store[(size_t)op.out]) {
         drop[k] = 1;
         ++removed;
         continue;
       }
       clear_all(op.out);
+      has_kept_inplace_store[(size_t)op.out] = 0;
       mark_range(op.in[0], op.idata[0], g.slots[(size_t)op.out].len);
       continue;
     }
     if (valid_strided_slice_read(op)) {
-      if (!any_live(op.out) && !is_root[(size_t)op.out]) {
+      if (!any_live(op.out) && !is_root[(size_t)op.out] &&
+          !has_kept_inplace_store[(size_t)op.out]) {
         drop[k] = 1;
         ++removed;
         continue;
       }
       clear_all(op.out);
+      has_kept_inplace_store[(size_t)op.out] = 0;
       mark_strided(op.in[0], op.idata[0], op.idata[1],
                    g.slots[(size_t)op.out].len);
       continue;
     }
-    if (is_pure_dce_op(op) && !any_live(op.out) && !is_root[(size_t)op.out]) {
+    if (is_pure_dce_op(op) && !any_live(op.out) && !is_root[(size_t)op.out] &&
+        !has_kept_inplace_store[(size_t)op.out]) {
       drop[k] = 1;
       ++removed;
       continue;
@@ -763,9 +778,18 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
     bool aliases_out = false;
     for (int j = 0; j < op.n_in; ++j)
       if (op.in[j] == op.out) aliases_out = true;
-    if (op.out >= 0 && !aliases_out && !is_root[(size_t)op.out])
-      clear_all(op.out);
-    if (op.out2 >= 0 && !is_root[(size_t)op.out2]) clear_all(op.out2);
+    if (op.out >= 0) {
+      if (aliases_out) {
+        has_kept_inplace_store[(size_t)op.out] = 1;
+      } else {
+        if (!is_root[(size_t)op.out]) clear_all(op.out);
+        has_kept_inplace_store[(size_t)op.out] = 0;
+      }
+    }
+    if (op.out2 >= 0) {
+      if (!is_root[(size_t)op.out2]) clear_all(op.out2);
+      has_kept_inplace_store[(size_t)op.out2] = 0;
+    }
     for (int j = 0; j < op.n_in; ++j)
       if (op.in[j] >= 0) mark_all(op.in[j]);
   }
