@@ -1577,9 +1577,17 @@ RerollStats reroll(Graph& g,
                      t);
               prefix = std::min(
                   prefix, std::min(br_internal, std::max(br_term, br_nonterm)));
-            } else if (header && (!all_terms || all_inputs_invariant)) {
-              // The kernel has no elementwise form, and pairs an outcome
-              // array with a location vector, never a broadcast scalar.
+            } else if (header &&
+                       (!all_terms || all_inputs_invariant || t.n_in < 2 ||
+                        ap.ins[1].kind != InKind::kInvariant ||
+                        t.n_idata < header + 1 ||
+                        t.idata[t.n_idata - 3] != g.slots[t.in[1]].len ||
+                        t.idata[t.n_idata - 2] != 1 ||
+                        t.idata[t.n_idata - 1] != 0)) {
+              // The kernel has no elementwise form, pairs an outcome array
+              // with a location vector (never a broadcast scalar), and fuses
+              // only when every lane shares one cutpoint vector (flags == 0,
+              // count == 1, invariant cutpoint slot).
               refuse(LaneDecline::kDensityForm, t);
               prefix = 0;
             } else if (idata_density && outcomes != 1 && !row_outcomes) {

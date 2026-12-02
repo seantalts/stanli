@@ -19,6 +19,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static void expect_nan(const std::string& what, double got, double want) {
@@ -1610,6 +1611,199 @@ static void check_fused_cdf_edge_cases() {
   }
 }
 
+// Regression coverage for direct branch-safe oprobit_fwd / oprobit_bwd:
+// all piecewise std_normal_lcdf regions, 0-len/1-len/scalar-y shapes,
+// NaN/±Inf validation, extreme finite overflow, values_only, multi-call
+// Executor state reuse, and parallel cloned-Executor thread safety.
+static void check_ordered_probit_edges() {
+  using namespace stanli;
+  using stan::math::var;
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+
+  // Sweep all 12 piecewise std_normal_lcdf regions (scaled_y from -70 to +30)
+  // across y == 1, interior y, and y == width + 1.
+  const std::vector<double> locs = {
+      -100.0, -45.0, -30.0, -25.0, -18.0, -12.0, -8.0, -5.8, -4.5, -3.5, -2.0,
+      -0.5,   0.0,   0.5,   1.5,   2.5,   3.2,   3.8,  5.0,  10.0, 40.0};
+  const std::vector<double> cuts = {-1.25, 0.35, 1.85};
+  const int width = static_cast<int>(cuts.size());
+  for (int y_val : {1, 2, 3, 4}) {
+    const int n = static_cast<int>(locs.size());
+    std::vector<int> ys((size_t)n, y_val);
+    Graph g;
+    const int ls = g.add_slot(n, true), cs = g.add_slot(width, true);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
+             testutil::vectorized_idata(ys, width, {1}, 0));
+    g.ops.back().variant = 0x03u;
+    g.result_slot = out;
+    Executor ex(std::move(g));
+    std::copy(locs.begin(), locs.end(), ex.param_ptr(ls));
+    std::copy(cuts.begin(), cuts.end(), ex.param_ptr(cs));
+
+    std::vector<double> grad((size_t)(n + width), 0.0);
+    const double got = ex.gradient(grad.data());
+    const double got_val_only = ex.forward_value_only();
+    expect_eq_or_both_nan("oprobit sweep value-only", got_val_only, got);
+
+    stan::math::nested_rev_autodiff nested;
+    Eigen::Matrix<var, -1, 1> lv(n), cv(width);
+    for (int i = 0; i < n; ++i) lv(i) = locs[(size_t)i];
+    for (int k = 0; k < width; ++k) cv(k) = cuts[(size_t)k];
+    var ref = stan::math::ordered_probit_lpmf<false>(ys, lv, cv);
+    stan::math::grad(ref.vi_);
+    expect_eq_or_both_nan("oprobit sweep value", got, ref.val());
+    for (int i = 0; i < n; ++i) {
+      const double e = lv(i).adj();
+      if (std::isfinite(e))
+        expect_eq_or_both_nan(
+            "oprobit sweep dloc",
+            std::abs(grad[(size_t)i] - e) <= 1e-12 * (1.0 + std::abs(e)), true);
+      else
+        expect_eq_or_both_nan("oprobit sweep dloc nonfinite", grad[(size_t)i],
+                              e);
+    }
+    for (int k = 0; k < width; ++k) {
+      const double e = cv(k).adj();
+      if (std::isfinite(e))
+        expect_eq_or_both_nan(
+            "oprobit sweep dcut",
+            std::abs(grad[(size_t)(n + k)] - e) <= 1e-12 * (1.0 + std::abs(e)),
+            true);
+      else
+        expect_eq_or_both_nan("oprobit sweep dcut nonfinite",
+                              grad[(size_t)(n + k)], e);
+    }
+  }
+
+  // 0-len locations (n == 0) must return 0 and zero gradient cleanly.
+  {
+    Graph g;
+    const int ls = g.add_slot(0, true), cs = g.add_slot(2, true);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
+             testutil::vectorized_idata({}, 2, {1}, 0));
+    g.ops.back().variant = 0x03u;
+    g.result_slot = out;
+    Executor ex(std::move(g));
+    ex.param_ptr(cs)[0] = -0.5;
+    ex.param_ptr(cs)[1] = 0.5;
+    double grad[2] = {99.0, 99.0};
+    expect_eq_or_both_nan("oprobit 0-len val", ex.gradient(grad), 0.0);
+    expect_eq_or_both_nan("oprobit 0-len val-only", ex.forward_value_only(),
+                          0.0);
+    expect_eq_or_both_nan("oprobit 0-len g0", grad[0], 0.0);
+    expect_eq_or_both_nan("oprobit 0-len g1", grad[1], 0.0);
+  }
+
+  // Multi-call reuse + NaN/±Inf/unordered rejection + recovery + parallel
+  // cloned Executors.
+  {
+    const std::vector<int> ys = {1, 2, 3, 4};
+    Graph g;
+    const int ls = g.add_slot(4, true), cs = g.add_slot(3, true);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
+             testutil::vectorized_idata(ys, 3, {1}, 0));
+    g.ops.back().variant = 0x03u;
+    g.result_slot = out;
+    Executor ex(std::move(g));
+    const double base_l[4] = {-0.7, 0.2, 0.9, 1.8};
+    const double base_c[3] = {-1.0, 0.4, 1.6};
+    auto load_base = [&](Executor& e) {
+      for (int i = 0; i < 4; ++i) e.param_ptr(ls)[i] = base_l[i];
+      for (int k = 0; k < 3; ++k) e.param_ptr(cs)[k] = base_c[k];
+    };
+    load_base(ex);
+    double g_first[7] = {};
+    const double v_first = ex.gradient(g_first);
+
+    const auto expect_throws = [&](const char* label) {
+      double tmp[7] = {};
+      bool threw = false;
+      try {
+        (void)ex.gradient(tmp);
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      expect_eq_or_both_nan(label, threw, true);
+    };
+    ex.param_ptr(ls)[1] = nan_v;
+    expect_throws("oprobit nan loc");
+    ex.param_ptr(ls)[1] = inf;
+    expect_throws("oprobit +inf loc");
+    ex.param_ptr(ls)[1] = -inf;
+    expect_throws("oprobit -inf loc");
+    load_base(ex);
+    ex.param_ptr(cs)[0] = -inf;
+    expect_throws("oprobit -inf cut0");
+    load_base(ex);
+    ex.param_ptr(cs)[2] = inf;
+    expect_throws("oprobit +inf cut_last");
+    load_base(ex);
+    ex.param_ptr(cs)[1] = nan_v;
+    expect_throws("oprobit nan cut");
+    load_base(ex);
+    ex.param_ptr(cs)[1] = ex.param_ptr(cs)[0] - 0.1;
+    expect_throws("oprobit unordered cuts");
+
+    load_base(ex);
+    double g_rec[7] = {};
+    expect_eq_or_both_nan("oprobit recover val", ex.gradient(g_rec), v_first);
+    for (int i = 0; i < 7; ++i)
+      expect_eq_or_both_nan("oprobit recover grad", g_rec[i], g_first[i]);
+    expect_eq_or_both_nan("oprobit val-only", ex.forward_value_only(), v_first);
+    ex.param_ptr(ls)[0] = 2.5;
+    (void)ex.gradient(g_rec);
+    load_base(ex);
+    expect_eq_or_both_nan("oprobit reuse val", ex.gradient(g_rec), v_first);
+    for (int i = 0; i < 7; ++i)
+      expect_eq_or_both_nan("oprobit reuse grad", g_rec[i], g_first[i]);
+
+    std::vector<std::thread> threads;
+    double tv[4] = {};
+    double tg[4][7] = {};
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&, t] {
+        Executor copy(ex);
+        load_base(copy);
+        for (int iter = 0; iter < 50; ++iter) tv[t] = copy.gradient(tg[t]);
+      });
+    }
+    for (auto& th : threads) th.join();
+    for (int t = 0; t < 4; ++t) {
+      expect_eq_or_both_nan("oprobit mt val", tv[t], v_first);
+      for (int i = 0; i < 7; ++i)
+        expect_eq_or_both_nan("oprobit mt grad", tg[t][i], g_first[i]);
+    }
+  }
+
+  // Out-of-range outcome throws std::domain_error.
+  for (int bad_y : {0, 5}) {
+    Graph g;
+    const int ls = g.add_slot(1, true), cs = g.add_slot(3, true);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
+             testutil::vectorized_idata({bad_y}, 3, {1}, 0));
+    g.ops.back().variant = 0x03u;
+    g.result_slot = out;
+    Executor ex(std::move(g));
+    ex.param_ptr(ls)[0] = 0.0;
+    ex.param_ptr(cs)[0] = -1.0;
+    ex.param_ptr(cs)[1] = 0.0;
+    ex.param_ptr(cs)[2] = 1.0;
+    double grad[4] = {};
+    bool threw = false;
+    try {
+      (void)ex.gradient(grad);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_eq_or_both_nan("oprobit bad outcome", threw, true);
+  }
+}
+
 int main() {
   check_fused_cdf_edge_cases();
   check_neg_binomial_2_cancellation();
@@ -2520,5 +2714,6 @@ int main() {
   check_dirichlet_recorder();
   check_probit_alias();
   check_wiener_fixed_observation();
+  check_ordered_probit_edges();
   return finish("test_densities");
 }

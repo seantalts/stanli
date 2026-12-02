@@ -2359,26 +2359,143 @@ void ologistic_bwd(KernelCtx& ctx) {
   }
   recorded_tail_bwd<2>(ctx);
 }
-// For shared cutpoints retain the primitive CDF partials and log-difference
-// denominators. The weighted reverse follows rev/fun/log_diff_exp.hpp before
-// multiplying the CDF partial, preserving its division/rounding order.
-bool oprobit_shared(const KernelCtx& ctx) {
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
-  return !layout.is_array(0) && ctx.in[0].len > 0 &&
-         layout.width == ctx.in[1].len;
-}
-void oprobit_fwd(KernelCtx& ctx) {
-  if (!oprobit_shared(ctx)) {
-    ctx.out.data[0] = ordered_eval<false, kOrderedProbit>(ctx);
-    return;
+// Cold far-tail Cody (1969) value for std_normal_lcdf (scaled_y <= -4.0).
+// Kept out of line so Clang under -fno-math-errno never speculates pow()/log()
+// on ordinary inputs (scaled_y > -4.0), while preserving Stan Math's exact
+// formula bit-for-bit.
+[[gnu::noinline]] double std_normal_lcdf_far_tail_val(double scaled_y,
+                                                      double x2) {
+  static const double kLogMax = std::log(std::numeric_limits<double>::max());
+  if (10.0 * std::log(std::fabs(scaled_y)) < kLogMax) {
+    const double x4 = std::pow(scaled_y, 4);
+    const double x6 = std::pow(scaled_y, 6);
+    const double x8 = std::pow(scaled_y, 8);
+    const double x10 = std::pow(scaled_y, 10);
+    const double temp_p =
+        0.000658749161529837803157 + 0.0160837851487422766278 / x2 +
+        0.125781726111229246204 / x4 + 0.360344899949804439429 / x6 +
+        0.305326634961232344035 / x8 + 0.0163153871373020978498 / x10;
+    const double temp_q =
+        -0.00233520497626869185443 - 0.0605183413124413191178 / x2 -
+        0.527905102951428412248 / x4 - 1.87295284992346047209 / x6 -
+        2.56852019228982242072 / x8 - 1.0 / x10;
+    return stan::math::LOG_HALF +
+           std::log(stan::math::INV_SQRT_PI + (temp_p / temp_q) / x2) -
+           std::log(-scaled_y) - x2;
   }
+  return stan::math::negative_infinity();
+}
+// Cold upper-tail derivative for std_normal_lcdf (scaled_y > 2.9). Out of line
+// so Clang never speculates exp(-x2) on ordinary inputs.
+[[gnu::noinline]] double std_normal_lcdf_upper_tail_deriv(double scaled_y,
+                                                          double x2) {
+  const double t = 1.0 / (1.0 + 0.3275911 * scaled_y);
+  const double t2 = t * t;
+  const double t4 = t2 * t2;
+  const double exp_m_x2 = std::exp(-x2);
+  const double dnlcdf =
+      stan::math::INV_SQRT_PI * exp_m_x2 /
+      (1.0 - exp_m_x2 * (0.254829592 - 0.284496736 * t + 1.421413741 * t2 -
+                         1.453152027 * t2 * t + 1.061405429 * t4));
+  return dnlcdf * stan::math::INV_SQRT_TWO;
+}
+inline double std_normal_lcdf_deriv(double scaled_y, double x2) {
+  if (scaled_y > 2.9) return std_normal_lcdf_upper_tail_deriv(scaled_y, x2);
+  double dnlcdf;
+  if (scaled_y > 2.5) {
+    const double t = scaled_y - 2.7;
+    const double t2 = t * t;
+    const double t4 = t2 * t2;
+    const double t6 = t4 * t2;
+    dnlcdf = 0.0003849882382 - 0.002079084702 * t + 0.005229340880 * t2 -
+             0.008029540137 * t2 * t + 0.008232190507 * t4 -
+             0.005692364250 * t4 * t + 0.002399496363 * t6;
+  } else if (scaled_y > 2.1) {
+    const double t = scaled_y - 2.3;
+    const double t2 = t * t;
+    const double t4 = t2 * t2;
+    const double t6 = t4 * t2;
+    dnlcdf = 0.002846135439 - 0.01310032351 * t + 0.02732189391 * t2 -
+             0.03326906904 * t2 * t + 0.02482478940 * t4 -
+             0.009883071924 * t4 * t - 0.0002771362254 * t6;
+  } else if (scaled_y > 1.5) {
+    const double t = scaled_y - 1.85;
+    const double t2 = t * t;
+    const double t4 = t2 * t2;
+    const double t6 = t4 * t2;
+    dnlcdf = 0.01849212058 - 0.06876280470 * t + 0.1099906382 * t2 -
+             0.09274533184 * t2 * t + 0.03543327418 * t4 +
+             0.005644855518 * t4 * t - 0.01111434424 * t6;
+  } else if (scaled_y > 0.8) {
+    const double t = scaled_y - 1.15;
+    const double t2 = t * t;
+    const double t4 = t2 * t2;
+    const double t6 = t4 * t2;
+    dnlcdf = 0.1585747034 - 0.3898677543 * t + 0.3515963775 * t2 -
+             0.09748053605 * t2 * t - 0.04347986191 * t4 +
+             0.02182506378 * t4 * t + 0.01074751427 * t6;
+  } else if (scaled_y > 0.1) {
+    const double t = scaled_y - 0.45;
+    const double t2 = t * t;
+    const double t4 = t2 * t2;
+    const double t6 = t4 * t2;
+    dnlcdf = 0.6245634904 - 0.9521866949 * t + 0.3986215682 * t2 +
+             0.04700850676 * t2 * t - 0.03478651979 * t4 -
+             0.01772675404 * t4 * t + 0.0006577254811 * t6;
+  } else if (scaled_y < -29.0) {
+    const double inv_x2 = 1.0 / x2;
+    dnlcdf = -2.0 * scaled_y /
+             (1.0 + inv_x2 * (-0.5 + inv_x2 * (0.75 + inv_x2 * -1.875)));
+  } else {
+    // scaled_y is in [-29.0, 0.1], so 10*log(|scaled_y|) < log(DBL_MAX) holds.
+    const double t = 1.0 / (1.0 - 0.3275911 * scaled_y);
+    const double t2 = t * t;
+    const double t4 = t2 * t2;
+    dnlcdf = 2.0 * stan::math::INV_SQRT_PI /
+             (0.254829592 * t - 0.284496736 * t2 + 1.421413741 * t2 * t -
+              1.453152027 * t4 + 1.061405429 * t4 * t);
+    if (scaled_y < -17.0) {
+      dnlcdf += 0.0001263257217272 * x2 * scaled_y + 0.0123586859488623 * x2 -
+                0.0860505264736028 * scaled_y - 1.252783383752970;
+    } else if (scaled_y < -7.0) {
+      dnlcdf += 0.000471585349920831 * x2 * scaled_y + 0.0296839305424034 * x2 +
+                0.207402143352332 * scaled_y + 0.425316974683324;
+    } else if (scaled_y < -3.9) {
+      dnlcdf += -0.0006972280656443 * x2 * scaled_y + 0.0068218494628567 * x2 +
+                0.0585761964460277 * scaled_y + 0.1034397670201370;
+    } else if (scaled_y < -2.1) {
+      dnlcdf += -0.0018742199480885 * x2 * scaled_y - 0.0097119598291202 * x2 -
+                0.0170137970924080 * scaled_y - 0.0100428567412041;
+    }
+  }
+  return dnlcdf * stan::math::INV_SQRT_TWO;
+}
+inline double std_normal_lcdf_val_deriv(double argument, double* partial) {
+  const double scaled_y = argument * stan::math::INV_SQRT_TWO;
+  const double x2 = scaled_y * scaled_y;
+  double val;
+  if (scaled_y > -4.0) {
+    const double e = std::erfc(std::fabs(scaled_y));
+    if (scaled_y > 0.0) {
+      val = std::log1p(-0.5 * e);
+      if (std::isnan(val)) val = 0.0;
+    } else {
+      val = std::log(e) + stan::math::LOG_HALF;
+    }
+  } else {
+    val = std_normal_lcdf_far_tail_val(scaled_y, x2);
+  }
+  if (partial) *partial = std_normal_lcdf_deriv(scaled_y, x2);
+  return val;
+}
+// Shared-vector validation follows prim/prob/ordered_probit_lpmf.hpp.
+// Called only when the zero-alloc fast path rejects an input.
+[[gnu::noinline]] void oprobit_validate_slow(const KernelCtx& ctx,
+                                             const VectorizedLayout& layout) {
   const int64_t n = ctx.in[0].len, width = ctx.in[1].len;
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
   const std::vector<int> outcomes(layout.outcomes,
                                   layout.outcomes + layout.n_outcomes);
   const CMapV cuts(ctx.in[1].data, width), locations(ctx.in[0].data, n);
-  // Shared-vector validation follows prim/prob/ordered_probit_lpmf.hpp.
-  // Keep its checks before all CDF work and preserve scalar broadcasting.
   constexpr const char* fn = "ordered_probit";
   stan::math::check_nonzero_size(fn, "Cut-points", cuts);
   if (n == 1)
@@ -2397,31 +2514,57 @@ void oprobit_fwd(KernelCtx& ctx) {
     stan::math::check_finite(fn, "Location parameter", locations(0));
   else
     stan::math::check_finite(fn, "Location parameter", locations);
+}
+// For shared cutpoints retain the primitive CDF partials and log-difference
+// denominators. The weighted reverse follows rev/fun/log_diff_exp.hpp before
+// multiplying the CDF partial, preserving its division/rounding order.
+bool oprobit_shared(const KernelCtx& ctx) {
+  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
+  return !layout.is_array(0) && ctx.in[0].len > 0 &&
+         layout.width == ctx.in[1].len;
+}
+void oprobit_fwd(KernelCtx& ctx) {
+  if (!oprobit_shared(ctx)) {
+    ctx.out.data[0] = ordered_eval<false, kOrderedProbit>(ctx);
+    return;
+  }
+  const int64_t n = ctx.in[0].len, width = ctx.in[1].len;
+  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
+  const double* locs = ctx.in[0].data;
+  const double* cut = ctx.in[1].data;
+  bool ok =
+      width > 0 && (n == 1 || layout.n_outcomes == n || layout.n_outcomes == 1);
+  if (ok) {
+    const int max_y = static_cast<int>(width) + 1;
+    for (int64_t i = 0; i < layout.n_outcomes; ++i)
+      ok = ok && layout.outcomes[i] >= 1 && layout.outcomes[i] <= max_y;
+    for (int64_t k = 1; k < width; ++k) ok = ok && (cut[k] > cut[k - 1]);
+    if (width > 1) ok = ok && std::isfinite(cut[width - 1]);
+    ok = ok && std::isfinite(cut[0]);
+    for (int64_t i = 0; i < n; ++i) ok = ok && std::isfinite(locs[i]);
+  }
+  if (!ok) oprobit_validate_slow(ctx, layout);
+  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
+  const bool scalar_y = layout.n_outcomes == 1;
   double value = 0;
-  const auto cdf = [](double argument, double* partial) {
-    sink s;
-    s.buf[0] = partial;
-    s.len[0] = 1;
-    sink_scope scope(s);
-    record_probability_call(
-        [&] { return stan::math::std_normal_lcdf(rvar(argument)); });
-    return s.value;
-  };
   for (int64_t i = 0; i < n; ++i) {
-    double* state = ctx.scratch + 4 * i;
-    const int outcome = ctx.idata[i];
-    const double location = ctx.in[0].data[i];
+    double* state = need_grad ? (ctx.scratch + 4 * i) : nullptr;
+    const int outcome = scalar_y ? layout.outcomes[0] : layout.outcomes[i];
+    const double location = locs[i];
     if (outcome == 1) {
-      value += cdf(ctx.in[1].data[0] - location, state);
+      value += std_normal_lcdf_val_deriv(cut[0] - location, state);
     } else if (outcome == width + 1) {
-      value += cdf(location - ctx.in[1].data[width - 1], state);
+      value += std_normal_lcdf_val_deriv(location - cut[width - 1], state);
     } else {
-      const double upper = cdf(ctx.in[1].data[outcome - 1] - location, state);
-      const double lower =
-          cdf(ctx.in[1].data[outcome - 2] - location, state + 1);
+      const double upper =
+          std_normal_lcdf_val_deriv(cut[outcome - 1] - location, state);
+      const double lower = std_normal_lcdf_val_deriv(
+          cut[outcome - 2] - location, state ? state + 1 : nullptr);
       value += stan::math::log_diff_exp(upper, lower);
-      state[2] = std::expm1(lower - upper);
-      state[3] = std::expm1(upper - lower);
+      if (state) {
+        state[2] = std::expm1(lower - upper);
+        state[3] = std::expm1(upper - lower);
+      }
     }
   }
   ctx.out.data[0] = value;
@@ -2432,12 +2575,14 @@ void oprobit_bwd(KernelCtx& ctx) {
     return;
   }
   const int64_t n = ctx.in[0].len, width = ctx.in[1].len;
+  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
+  const bool scalar_y = layout.n_outcomes == 1;
   double* locations = ctx.scratch + 4 * n;
   double* cuts = locations + n;
   std::fill_n(locations, n + width, 0.0);
   for (int64_t i = n; i-- > 0;) {
     const double* state = ctx.scratch + 4 * i;
-    const int outcome = ctx.idata[i];
+    const int outcome = scalar_y ? layout.outcomes[0] : layout.outcomes[i];
     if (outcome == 1) {
       const double g = 0.0 + ctx.out_adj * state[0];
       cuts[0] += g;
@@ -2819,11 +2964,10 @@ void clglm_fwd(KernelCtx& ctx) {
   });
   ctx.out.data[0] = s.value;
 }
-void olglm_fwd(KernelCtx& ctx) {
-  const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
+[[gnu::noinline]] void olglm_slow(KernelCtx& ctx, const GlmLayout& layout) {
   const int64_t rows = layout.rows, cols = layout.cols;
   const bool scalar_y = layout.scalar_outcome(0);
-  std::vector<int> y(ctx.idata, ctx.idata + rows);
+  std::vector<int> y(ctx.idata, ctx.idata + layout.n_outcomes);
   sink s = recorded_tail_sink<3>(ctx);
   sink_scope active(s);
   if (density_mode(ctx).propto && (density_mode(ctx).active & 0x7u) == 0) {
@@ -2851,6 +2995,139 @@ void olglm_fwd(KernelCtx& ctx) {
     });
   });
   ctx.out.data[0] = s.value;
+}
+void olglm_fwd(KernelCtx& ctx) {
+  const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
+  const int64_t rows = layout.rows, cols = layout.cols;
+  const int64_t n_cuts = ctx.in[2].len;
+  const unsigned active_mask = density_mode(ctx).active & 0x7u;
+  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
+  const bool bound_adjs = ctx.out_adj_vec.data != nullptr;
+  const bool need_x =
+      need_grad && (!bound_adjs || ctx.in_adj[0].data != nullptr);
+  const bool need_beta =
+      need_grad && (!bound_adjs || ctx.in_adj[1].data != nullptr);
+  const bool need_cuts =
+      need_grad && (!bound_adjs || ctx.in_adj[2].data != nullptr);
+  // Direct single-pass path when design matrix X is data (no dL/dX needed):
+  // avoids allocating 13 Eigen temporaries, skips dL/dX, precomputes the C-1
+  // interior cutpoint difference terms once, and evaluates exp(-|cut|) once
+  // per active bound.
+  const bool scalar_y = layout.scalar_outcome(0);
+  const int64_t n_y = scalar_y ? 1 : rows;
+  if (need_x || rows <= 0 || n_cuts <= 0 || n_cuts > 64 ||
+      (layout.flags & kGlmRowVectorDesign) != 0 || layout.n_outcomes != n_y ||
+      ctx.in[1].len != cols || ctx.in[0].len != rows * cols) {
+    olglm_slow(ctx, layout);
+    return;
+  }
+  const int* y = ctx.idata;
+  const double* cut = ctx.in[2].data;
+  const int n_classes = static_cast<int>(n_cuts) + 1;
+  bool ok = true;
+  for (int64_t i = 0; i < n_y; ++i) ok = ok && y[i] >= 1 && y[i] <= n_classes;
+  for (int64_t k = 1; k < n_cuts; ++k) ok = ok && (cut[k] > cut[k - 1]);
+  if (n_cuts > 1) ok = ok && std::isfinite(cut[n_cuts - 1]);
+  ok = ok && std::isfinite(cut[0]);
+  if (!ok) {
+    olglm_slow(ctx, layout);
+    return;
+  }
+  const int64_t conn_off = ctx.in[0].len + ctx.in[1].len + ctx.in[2].len;
+  if (density_mode(ctx).propto && active_mask == 0) {
+    ctx.out.data[0] = 0.0;
+    if (need_grad) ctx.scratch[conn_off] = 0.0;
+    return;
+  }
+  constexpr int64_t kStackRows = 1024;
+  double loc_stack[kStackRows];
+  double dloc_stack[kStackRows];
+  std::vector<double> loc_heap;
+  std::vector<double> dloc_heap;
+  double* loc = loc_stack;
+  double* dloc = dloc_stack;
+  if (rows > kStackRows) {
+    loc_heap.resize(static_cast<size_t>(rows));
+    loc = loc_heap.data();
+  }
+  const CMapM X(ctx.in[0].data, rows, cols);
+  const CMapV beta(ctx.in[1].data, cols);
+  Eigen::Map<VecD>(loc, rows) = X * beta;
+  double loc_sum = 0.0;
+  for (int64_t i = 0; i < rows; ++i) loc_sum += loc[i];
+  if (!std::isfinite(loc_sum)) {
+    olglm_slow(ctx, layout);
+    return;
+  }
+  if (need_beta && rows > kStackRows) {
+    dloc_heap.resize(static_cast<size_t>(rows));
+    dloc = dloc_heap.data();
+  }
+  double log1m_exp_diff[64];
+  double inv_ediff_m1[64];
+  double inv_1m_ediff[64];
+  for (int64_t k = 0; k < n_cuts - 1; ++k) {
+    const double diff = cut[k] - cut[k + 1];
+    const double ediff = std::exp(diff);
+    log1m_exp_diff[k] = stan::math::log1m_exp(diff);
+    inv_ediff_m1[k] = ediff / (ediff - 1.0);
+    inv_1m_ediff[k] = 1.0 / (1.0 - ediff);
+  }
+  double* d_beta = need_grad ? (ctx.scratch + ctx.in[0].len) : nullptr;
+  double* d_cuts = need_grad ? (d_beta + ctx.in[1].len) : nullptr;
+  if (need_cuts) std::fill_n(d_cuts, n_cuts, 0.0);
+  double logp = 0.0;
+  for (int64_t i = 0; i < rows; ++i) {
+    const int c = scalar_y ? y[0] : y[i];
+    const double li = loc[i];
+    if (c == 1) {
+      const double cut1 = li - cut[0];
+      const double e1 = std::exp(-std::fabs(cut1));
+      logp += (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
+      if (need_beta || need_cuts) {
+        const double inv1 = (cut1 > 0.0 ? e1 : 1.0) / (1.0 + e1);
+        const double d2 = 1.0 - inv1;
+        if (need_beta) dloc[i] = -d2;
+        if (need_cuts) d_cuts[0] += d2;
+      }
+    } else if (c == n_classes) {
+      const double cut2 = li - cut[n_cuts - 1];
+      const double e2 = std::exp(-std::fabs(cut2));
+      logp += (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
+      if (need_beta || need_cuts) {
+        const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+        if (need_beta) dloc[i] = inv2;
+        if (need_cuts) d_cuts[n_cuts - 1] -= inv2;
+      }
+    } else {
+      const double cut1 = li - cut[c - 1];
+      const double cut2 = li - cut[c - 2];
+      const double e1 = std::exp(-std::fabs(cut1));
+      const double e2 = std::exp(-std::fabs(cut2));
+      const double m1 = (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
+      const double m2 = (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
+      logp += m2 + log1m_exp_diff[c - 2] + m1;
+      if (need_beta || need_cuts) {
+        const double inv1 = (cut1 > 0.0 ? e1 : 1.0) / (1.0 + e1);
+        const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
+        const double d1 = inv2 - inv_ediff_m1[c - 2];
+        const double d2 = inv_1m_ediff[c - 2] - inv1;
+        if (need_beta) dloc[i] = d1 - d2;
+        if (need_cuts) {
+          d_cuts[c - 1] += d2;
+          d_cuts[c - 2] -= d1;
+        }
+      }
+    }
+  }
+  if (need_beta)
+    Eigen::Map<VecD>(d_beta, cols) = X.transpose() * CMapV(dloc, rows);
+  if (need_grad) {
+    if (!need_beta) std::fill_n(d_beta, cols, 0.0);
+    if (!need_cuts) std::fill_n(d_cuts, n_cuts, 0.0);
+    ctx.scratch[conn_off] = (need_beta || need_cuts) ? 1.0 : 0.0;
+  }
+  ctx.out.data[0] = logp;
 }
 
 // ---- the cdfs the recorder cannot take ---------------------------------

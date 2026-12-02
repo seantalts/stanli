@@ -4091,7 +4091,93 @@ static void test_fast_prices_shared_density_duplicates() {
          distinct.regions == 1 && ops.back() < 44 * 3);
 }
 
+static void test_ordered_probit_reroll() {
+  // Shared cutpoints: L lanes of {INDEX(mu, n); ORDERED_PROBIT_LPMF(y_n |
+  // mu[n], cuts)} fuse into one vectorized OP_ORDERED_PROBIT_LPMF op.
+  {
+    const int L = 12;
+    const int K = 3;
+    Graph g;
+    Fills fills;
+    const int mu = g.add_slot(L, true);
+    const int cuts = g.add_slot(K, true);
+    std::vector<int> terms;
+    for (int l = 0; l < L; ++l) {
+      const int idx = g.add_slot(1, false);
+      g.add_op(OP_INDEX, {mu}, idx, {l});
+      const int lp = g.add_slot(1, false);
+      g.add_op(OP_ORDERED_PROBIT_LPMF, {idx, cuts}, lp,
+               {1 + (l % (K + 1)), K, 1, 0});
+      g.ops.back().variant = 0x03u;
+      terms.push_back(lp);
+    }
+    Graph g_ref = g;
+    Fills f_ref = fills;
+    std::vector<int> terms_ref = terms;
+    const RerollStats st = reroll(g, fills, terms, {});
+    expect("ordered_probit shared cuts fuses into 1 region",
+           st.regions == 1 && st.term_density == 1);
+    expect("ordered_probit fused graph has 1 op",
+           g.ops.size() == 1 && g.ops[0].opcode == OP_ORDERED_PROBIT_LPMF &&
+               g.ops[0].in[0] == mu && g.ops[0].in[1] == cuts);
+    expect("ordered_probit fused has 1 term", terms.size() == 1);
+
+    // Compare value and gradient against the un-rerolled graph.
+    const auto sum_terms = [](Graph& gr, const std::vector<int>& ts) {
+      int acc = ts[0];
+      for (size_t k = 1; k < ts.size(); ++k) {
+        const int nxt = gr.add_slot(1, false);
+        gr.add_op(OP_ADD, {acc, ts[k]}, nxt);
+        acc = nxt;
+      }
+      gr.result_slot = acc;
+    };
+    sum_terms(g, terms);
+    sum_terms(g_ref, terms_ref);
+    Executor ex_fused(std::move(g)), ex_ref(std::move(g_ref));
+    for (int l = 0; l < L; ++l) {
+      const double v = -0.8 + 0.15 * l;
+      ex_fused.param_ptr(mu)[l] = ex_ref.param_ptr(mu)[l] = v;
+    }
+    for (int k = 0; k < K; ++k) {
+      const double c = -0.9 + 0.9 * k;
+      ex_fused.param_ptr(cuts)[k] = ex_ref.param_ptr(cuts)[k] = c;
+    }
+    std::vector<double> gf(L + K), gr(L + K);
+    const double vf = ex_fused.gradient(gf.data());
+    const double vr = ex_ref.gradient(gr.data());
+    expect_close("ordered_probit reroll value", vf, vr);
+    for (int i = 0; i < L + K; ++i)
+      expect_close("ordered_probit reroll grad", gf[(size_t)i], gr[(size_t)i]);
+  }
+
+  // Varying per-lane 1-element cutpoints (K == 1): ap.width is 1, so reroll
+  // must STILL refuse fusion because cutpoints are not shared across lanes.
+  {
+    const int L = 10;
+    Graph g;
+    Fills fills;
+    const int mu = g.add_slot(L, true);
+    const int cuts = g.add_slot(L, true);
+    std::vector<int> terms;
+    for (int l = 0; l < L; ++l) {
+      const int mi = g.add_slot(1, false);
+      g.add_op(OP_INDEX, {mu}, mi, {l});
+      const int ci = g.add_slot(1, false);
+      g.add_op(OP_INDEX, {cuts}, ci, {l});
+      const int lp = g.add_slot(1, false);
+      g.add_op(OP_ORDERED_PROBIT_LPMF, {mi, ci}, lp, {1 + (l % 2), 1, 1, 0});
+      g.ops.back().variant = 0x03u;
+      terms.push_back(lp);
+    }
+    const RerollStats st = reroll(g, fills, terms, {});
+    expect("ordered_probit varying K=1 cutpoints must not fuse",
+           st.regions == 0 && terms.size() == (size_t)L);
+  }
+}
+
 int main() {
+  test_ordered_probit_reroll();
   test_column_fill_cost();
   test_reject_between_lanes_stays();
   test_fast_prices_shared_density_duplicates();

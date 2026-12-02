@@ -913,7 +913,10 @@ constexpr uint8_t kWholeInputPayload = 1 << 5;
 // Immediates after a kRerollIdataDensity op's outcomes: the vectorized
 // layout's header (density_layout.hpp), identical in every scalar lane.
 constexpr int64_t outcome_idata_header(uint16_t opcode) {
-  return opcode == OP_ORDERED_LOGISTIC_LPMF ? 3 : 0;
+  return (opcode == OP_ORDERED_LOGISTIC_LPMF ||
+          opcode == OP_ORDERED_PROBIT_LPMF)
+             ? 3
+             : 0;
 }
 
 constexpr uint8_t op_traits(uint16_t opcode) {
@@ -929,9 +932,10 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     return op_trait::kRerollDensity;
 
     // Integer-outcome lpmfs whose scalar-lane idata can be concatenated.
-    // ordered_logistic's outcomes are followed by a header its lanes share
-    // (outcome_idata_header); ordered_probit's cutpoints are not yet fused.
+    // ordered_logistic and ordered_probit carry outcomes followed by a shared
+    // cutpoint header (outcome_idata_header).
     case OP_ORDERED_LOGISTIC_LPMF:
+    case OP_ORDERED_PROBIT_LPMF:
     case OP_BERNOULLI_LPMF:
     case OP_BERNOULLI_LOGIT_LPMF:
     case OP_POISSON_LPMF:
