@@ -114,6 +114,179 @@ bool valid_store_contract(const Graph& g, const Op& op) {
   return false;
 }
 
+// Only ops that cannot throw in forward mode AND whose reverse-mode adjoint
+// propagation never multiplies bar(out) by a primal value or derivative
+// (so bar(out) == 0 is guaranteed to leave bar(in) unchanged even when inputs
+// are NaN, Inf, or out-of-domain, matching Stan Math's tape).
+bool is_pure_dce_op(const Op& op) {
+  if (op.out < 0 || op.out2 >= 0 || op.udata != nullptr || op.dyn_lengths ||
+      op.primal_source >= 0)
+    return false;
+  for (int j = 0; j < op.n_in; ++j)
+    if (op.in[j] == op.out) return false;
+  switch (op.opcode) {
+    case OP_INDEX:
+    case OP_SLICE:
+    case OP_SLICE_STRIDED:
+    case OP_ADD:
+    case OP_SUB:
+    case OP_NEG:
+    case OP_SUM_VEC:
+    case OP_ADD_N:
+    case OP_REP_VEC:
+    case OP_CONCAT2:
+    case OP_TRANSPOSE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+struct ElemLiveness {
+  static constexpr int64_t kMaxTrackedElems = 4096;
+
+  int64_t len = 0;
+  bool tracked = false;
+  bool all_live = false;
+  uint64_t inline_bits = 0;
+  std::vector<uint64_t> extra_bits;
+
+  void init(int64_t n, bool track) {
+    len = n;
+    tracked = track && n > 0 && n <= kMaxTrackedElems;
+    all_live = false;
+    inline_bits = 0;
+    extra_bits.clear();
+  }
+
+  void ensure_materialized_all() {
+    if (!all_live) return;
+    all_live = false;
+    if (len <= 64) {
+      inline_bits = (len == 64) ? ~uint64_t{0} : ((uint64_t{1} << len) - 1);
+      return;
+    }
+    const size_t words = static_cast<size_t>((len + 63) / 64);
+    extra_bits.assign(words, ~uint64_t{0});
+    const int rem = static_cast<int>(len % 64);
+    if (rem != 0) extra_bits.back() = (uint64_t{1} << rem) - 1;
+  }
+
+  void mark_all() {
+    all_live = true;
+    inline_bits = 0;
+    extra_bits.clear();
+  }
+
+  void clear_all() {
+    all_live = false;
+    inline_bits = 0;
+    extra_bits.clear();
+  }
+
+  bool any_live() const {
+    if (all_live) return true;
+    if (!tracked) return false;
+    if (len <= 64) return inline_bits != 0;
+    for (uint64_t w : extra_bits)
+      if (w != 0) return true;
+    return false;
+  }
+
+  bool elem_live(int64_t idx) const {
+    if (all_live) return true;
+    if (!tracked || idx < 0 || idx >= len) return false;
+    if (len <= 64) return (inline_bits & (uint64_t{1} << idx)) != 0;
+    const size_t w = static_cast<size_t>(idx >> 6);
+    if (w >= extra_bits.size()) return false;
+    return (extra_bits[w] & (uint64_t{1} << (idx & 63))) != 0;
+  }
+
+  void mark_elem(int64_t idx) {
+    if (all_live) return;
+    if (!tracked) {
+      all_live = true;
+      return;
+    }
+    if (idx < 0 || idx >= len) return;
+    if (len <= 64) {
+      inline_bits |= (uint64_t{1} << idx);
+      return;
+    }
+    const size_t w = static_cast<size_t>(idx >> 6);
+    if (extra_bits.empty())
+      extra_bits.assign(static_cast<size_t>((len + 63) / 64), 0);
+    extra_bits[w] |= (uint64_t{1} << (idx & 63));
+  }
+
+  void clear_elem(int64_t idx) {
+    if (!tracked || idx < 0 || idx >= len) return;
+    if (all_live) ensure_materialized_all();
+    if (len <= 64) {
+      inline_bits &= ~(uint64_t{1} << idx);
+      return;
+    }
+    const size_t w = static_cast<size_t>(idx >> 6);
+    if (w < extra_bits.size()) extra_bits[w] &= ~(uint64_t{1} << (idx & 63));
+  }
+
+  bool any_in_range(int64_t start, int64_t count) const {
+    if (count <= 0) return false;
+    if (all_live) return true;
+    if (!tracked) return false;
+    for (int64_t j = 0; j < count; ++j)
+      if (elem_live(start + j)) return true;
+    return false;
+  }
+
+  void mark_range(int64_t start, int64_t count) {
+    if (count <= 0 || all_live) return;
+    if (!tracked) {
+      all_live = true;
+      return;
+    }
+    if (start == 0 && count >= len) {
+      mark_all();
+      return;
+    }
+    for (int64_t j = 0; j < count; ++j) mark_elem(start + j);
+  }
+
+  void clear_range(int64_t start, int64_t count) {
+    if (!tracked || count <= 0) return;
+    if (start == 0 && count >= len) {
+      clear_all();
+      return;
+    }
+    if (all_live) ensure_materialized_all();
+    for (int64_t j = 0; j < count; ++j) clear_elem(start + j);
+  }
+
+  bool any_strided(int64_t start, int64_t stride, int64_t count) const {
+    if (count <= 0) return false;
+    if (all_live) return true;
+    if (!tracked) return false;
+    for (int64_t j = 0; j < count; ++j)
+      if (elem_live(start + j * stride)) return true;
+    return false;
+  }
+
+  void mark_strided(int64_t start, int64_t stride, int64_t count) {
+    if (count <= 0 || all_live) return;
+    if (!tracked) {
+      all_live = true;
+      return;
+    }
+    for (int64_t j = 0; j < count; ++j) mark_elem(start + j * stride);
+  }
+
+  void clear_strided(int64_t start, int64_t stride, int64_t count) {
+    if (!tracked || count <= 0) return;
+    if (all_live) ensure_materialized_all();
+    for (int64_t j = 0; j < count; ++j) clear_elem(start + j * stride);
+  }
+};
+
 }  // namespace
 
 bool backward_ignores_values(uint16_t opcode) {
@@ -130,13 +303,17 @@ int make_inplace_updates(Graph& g, const std::vector<int>& roots) {
     for (int j = 0; j < g.ops[i].n_in; ++j)
       last_use[g.ops[i].in[j]] = static_cast<int>(i);
   }
-  std::unordered_set<int> root_set(roots.begin(), roots.end());
-  if (g.result_slot >= 0) root_set.insert(g.result_slot);
+  std::vector<char> is_root(static_cast<size_t>(n_slots), 0);
+  for (int r : roots)
+    if (r >= 0 && r < n_slots) is_root[(size_t)r] = 1;
+  if (g.result_slot >= 0 && g.result_slot < n_slots)
+    is_root[(size_t)g.result_slot] = 1;
 
-  std::unordered_map<int, int> rename;  // dead output slot -> live slot
+  std::vector<int> rename(static_cast<size_t>(n_slots), -1);  // dead -> live
   const auto resolve = [&](int s) {
-    auto it = rename.find(s);
-    return it == rename.end() ? s : it->second;
+    if (s < 0 || s >= n_slots) return s;
+    const int r = rename[(size_t)s];
+    return r < 0 ? s : r;
   };
 
   // Set once some op that will re-read a slot's values during the reverse
@@ -190,13 +367,13 @@ int make_inplace_updates(Graph& g, const std::vector<int>& roots) {
       // carry-out instead of allocating a fresh matrix slot per loop (#656).
       if (g.forward_only && op.opcode == OP_LOOP && op.out2 < 0 &&
           op.out >= 0 && !g.slots[op.out].is_param && !g.slots[op.out].pinned &&
-          !root_set.count(op.out) && g.slots[op.out].len > 0) {
+          !is_root[(size_t)op.out] && g.slots[op.out].len > 0) {
         int alias = -1;
         for (int j = 0; j < op.n_in; ++j) {
           const int cand = op.in[j];
           if (cand < 0 || cand == op.out || !output_safe_producer[cand] ||
               g.slots[cand].is_param || g.slots[cand].pinned ||
-              root_set.count(cand) ||
+              is_root[(size_t)cand] ||
               g.slots[cand].len != g.slots[op.out].len ||
               last_use[cand] != static_cast<int>(i))
             continue;
@@ -204,7 +381,7 @@ int make_inplace_updates(Graph& g, const std::vector<int>& roots) {
           break;
         }
         if (alias >= 0) {
-          rename[op.out] = alias;
+          rename[(size_t)op.out] = alias;
           last_use[alias] = std::max(last_use[alias], last_use[op.out]);
           g.slots[op.out].len = 0;
           op.out = alias;
@@ -228,7 +405,7 @@ int make_inplace_updates(Graph& g, const std::vector<int>& roots) {
     // an aliased RHS; reverse would also route into and clear one buffer.
     const bool eligible = valid_store_contract(g, op) && op.in[1] != vec &&
                           output_safe_producer[vec] && !g.slots[vec].is_param &&
-                          !root_set.count(vec) && !root_set.count(op.out) &&
+                          !is_root[(size_t)vec] && !is_root[(size_t)op.out] &&
                           last_use[vec] == static_cast<int>(i) &&
                           !value_reader[vec];
     if (!eligible) {
@@ -238,7 +415,7 @@ int make_inplace_updates(Graph& g, const std::vector<int>& roots) {
     }
     // The renamed slot inherits the original's last use: a read of any
     // link in the chain is a read of the one buffer they now share.
-    rename[op.out] = vec;
+    rename[(size_t)op.out] = vec;
     // A later read of the old output is a read of the shared buffer, so
     // the surviving slot inherits it: the next write in the chain must not
     // treat itself as the last use while that read is still pending.
@@ -258,8 +435,12 @@ int make_inplace_updates(Graph& g, const std::vector<int>& roots) {
 int forward_stores_to_loads(Graph& g, const std::vector<int>& roots) {
   if (debug_env("STANLI_NO_INPLACE")) return 0;
 
-  std::unordered_set<int> root_set(roots.begin(), roots.end());
-  if (g.result_slot >= 0) root_set.insert(g.result_slot);
+  const size_t n_slots = g.slots.size();
+  std::vector<char> is_root(n_slots, 0);
+  for (int r : roots)
+    if (r >= 0 && static_cast<size_t>(r) < n_slots) is_root[(size_t)r] = 1;
+  if (g.result_slot >= 0 && static_cast<size_t>(g.result_slot) < n_slots)
+    is_root[(size_t)g.result_slot] = 1;
 
   // Most recent write to each vector; `observed` once anything but a
   // forwarded read-back has read the vector since.
@@ -270,11 +451,12 @@ int forward_stores_to_loads(Graph& g, const std::vector<int>& roots) {
     bool live = false;
     bool observed = false;
   };
-  std::vector<Store> last_store(g.slots.size());
-  std::unordered_map<int, int> rename;  // load output -> stored value slot
+  std::vector<Store> last_store(n_slots);
+  std::vector<int> rename(n_slots, -1);  // load output -> stored value slot
   const auto resolve = [&](int s) {
-    auto it = rename.find(s);
-    return it == rename.end() ? s : it->second;
+    if (s < 0 || static_cast<size_t>(s) >= n_slots) return s;
+    const int r = rename[(size_t)s];
+    return r < 0 ? s : r;
   };
 
   // A store reads its value, and a copying store also reads its base; an
@@ -323,9 +505,9 @@ int forward_stores_to_loads(Graph& g, const std::vector<int>& roots) {
       // loop that wrote it an outside reader, and re-roll would leave that
       // lane scalar.
       if (hit.live && !hit.observed && hit.elem == op.idata[0] &&
-          !root_set.count(op.out)) {
+          !is_root[(size_t)op.out]) {
         // Reading back exactly what the last write put there.
-        rename[op.out] = hit.value;
+        rename[(size_t)op.out] = hit.value;
         drop[i] = 1;
         ++removed;
         continue;
@@ -347,7 +529,7 @@ int forward_stores_to_loads(Graph& g, const std::vector<int>& roots) {
         op.opcode == OP_SET_SLICE || op.opcode == OP_SET_SLICE_INPLACE ||
         op.opcode == OP_SET_SLICE_STRIDED ||
         op.opcode == OP_SET_SLICE_STRIDED_INPLACE;
-    if (is_store && !read_after[op.out] && !root_set.count(op.out)) {
+    if (is_store && !read_after[op.out] && !is_root[(size_t)op.out]) {
       drop[k] = 1;
       ++removed;
       continue;
@@ -359,6 +541,239 @@ int forward_stores_to_loads(Graph& g, const std::vector<int>& roots) {
     std::vector<Op> kept;
     kept.reserve(g.ops.size() - (size_t)removed);
     for (size_t i = 0; i < g.ops.size(); ++i)
+      if (!drop[i]) kept.push_back(g.ops[i]);
+    g.ops = std::move(kept);
+  }
+  return removed;
+}
+
+int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
+  if (debug_env("STANLI_NO_INPLACE")) return 0;
+
+  const size_t n_slots = g.slots.size();
+  const size_t n_ops = g.ops.size();
+  if (n_ops == 0) return 0;
+
+  // Only allocate per-element bitsets for slots that actually receive an
+  // in-place store and fit under ElemLiveness::kMaxTrackedElems. All other
+  // slots (including 1M+ scalar temporaries on large unrolls) use 1 byte.
+  std::vector<int32_t> track_id(n_slots, -1);
+  std::vector<ElemLiveness> tracked;
+  for (size_t i = 0; i < n_ops; ++i) {
+    const Op& op = g.ops[i];
+    if (is_inplace_store(op.opcode) && valid_store_contract(g, op) &&
+        track_id[(size_t)op.out] < 0) {
+      const int64_t len = g.slots[(size_t)op.out].len;
+      if (len > 0 && len <= ElemLiveness::kMaxTrackedElems) {
+        track_id[(size_t)op.out] = static_cast<int32_t>(tracked.size());
+        tracked.emplace_back();
+        tracked.back().init(len, true);
+      }
+    }
+  }
+  if (tracked.empty()) return 0;
+
+  std::vector<char> is_root(n_slots, 0);
+  for (int r : roots)
+    if (r >= 0 && static_cast<size_t>(r) < n_slots) is_root[(size_t)r] = 1;
+  if (g.result_slot >= 0 && static_cast<size_t>(g.result_slot) < n_slots)
+    is_root[(size_t)g.result_slot] = 1;
+
+  std::vector<char> slot_live(n_slots, 0);
+  const auto mark_all = [&](int s) {
+    if (s < 0 || static_cast<size_t>(s) >= n_slots) return;
+    const int32_t tid = track_id[(size_t)s];
+    if (tid >= 0)
+      tracked[(size_t)tid].mark_all();
+    else
+      slot_live[(size_t)s] = 1;
+  };
+  const auto clear_all = [&](int s) {
+    if (s < 0 || static_cast<size_t>(s) >= n_slots) return;
+    const int32_t tid = track_id[(size_t)s];
+    if (tid >= 0)
+      tracked[(size_t)tid].clear_all();
+    else
+      slot_live[(size_t)s] = 0;
+  };
+  const auto any_live = [&](int s) -> bool {
+    if (s < 0 || static_cast<size_t>(s) >= n_slots) return false;
+    const int32_t tid = track_id[(size_t)s];
+    return tid >= 0 ? tracked[(size_t)tid].any_live()
+                    : slot_live[(size_t)s] != 0;
+  };
+  const auto mark_elem = [&](int s, int64_t idx) {
+    if (s < 0 || static_cast<size_t>(s) >= n_slots) return;
+    const int32_t tid = track_id[(size_t)s];
+    if (tid >= 0)
+      tracked[(size_t)tid].mark_elem(idx);
+    else
+      slot_live[(size_t)s] = 1;
+  };
+  const auto mark_range = [&](int s, int64_t start, int64_t count) {
+    if (s < 0 || static_cast<size_t>(s) >= n_slots || count <= 0) return;
+    const int32_t tid = track_id[(size_t)s];
+    if (tid >= 0)
+      tracked[(size_t)tid].mark_range(start, count);
+    else
+      slot_live[(size_t)s] = 1;
+  };
+  const auto mark_strided = [&](int s, int64_t start, int64_t stride,
+                                int64_t count) {
+    if (s < 0 || static_cast<size_t>(s) >= n_slots || count <= 0) return;
+    const int32_t tid = track_id[(size_t)s];
+    if (tid >= 0)
+      tracked[(size_t)tid].mark_strided(start, stride, count);
+    else
+      slot_live[(size_t)s] = 1;
+  };
+
+  for (size_t s = 0; s < n_slots; ++s)
+    if (is_root[s]) mark_all(static_cast<int>(s));
+
+  const auto valid_index_read = [&](const Op& op) {
+    return op.opcode == OP_INDEX && op.n_in == 1 && op.in[0] >= 0 &&
+           op.out >= 0 && op.out2 < 0 && !op.dyn_lengths &&
+           op.primal_source < 0 && op.n_idata == 1 && op.idata != nullptr &&
+           op.idata[0] >= 0 &&
+           static_cast<int64_t>(op.idata[0]) < g.slots[(size_t)op.in[0]].len;
+  };
+  const auto valid_slice_read = [&](const Op& op) {
+    if (op.opcode != OP_SLICE || op.n_in != 1 || op.in[0] < 0 || op.out < 0 ||
+        op.out2 >= 0 || op.dyn_lengths || op.primal_source >= 0 ||
+        op.n_idata != 1 || op.idata == nullptr || op.idata[0] < 0)
+      return false;
+    const int64_t base_len = g.slots[(size_t)op.in[0]].len;
+    const int64_t out_len = g.slots[(size_t)op.out].len;
+    return op.idata[0] <= base_len && out_len >= 0 &&
+           out_len <= base_len - op.idata[0];
+  };
+  const auto valid_strided_slice_read = [&](const Op& op) {
+    if (op.opcode != OP_SLICE_STRIDED || op.n_in != 1 || op.in[0] < 0 ||
+        op.out < 0 || op.out2 >= 0 || op.dyn_lengths || op.primal_source >= 0 ||
+        op.n_idata != 2 || op.idata == nullptr || op.idata[0] < 0 ||
+        op.idata[1] <= 0)
+      return false;
+    const int64_t base_len = g.slots[(size_t)op.in[0]].len;
+    const int64_t out_len = g.slots[(size_t)op.out].len;
+    if (out_len < 0) return false;
+    if (out_len == 0) return op.idata[0] <= base_len;
+    return op.idata[0] < base_len &&
+           out_len - 1 <= (base_len - 1 - op.idata[0]) / op.idata[1];
+  };
+
+  std::vector<char> drop(n_ops, 0);
+  int removed = 0;
+  for (size_t k = n_ops; k-- > 0;) {
+    const Op& op = g.ops[k];
+    if (is_inplace_store(op.opcode) && valid_store_contract(g, op)) {
+      const int32_t tid = track_id[(size_t)op.out];
+      if (tid >= 0) {
+        ElemLiveness& dst = tracked[(size_t)tid];
+        if (op.opcode == OP_SET_INDEX_INPLACE) {
+          const int64_t idx = op.idata[0];
+          if (!dst.elem_live(idx)) {
+            drop[k] = 1;
+            ++removed;
+            continue;
+          }
+          dst.clear_elem(idx);
+          mark_all(op.in[1]);
+          continue;
+        }
+        if (op.opcode == OP_SET_SLICE_INPLACE) {
+          const int64_t start = op.idata[0];
+          const int64_t count = g.slots[(size_t)op.in[1]].len;
+          if (!dst.any_in_range(start, count)) {
+            drop[k] = 1;
+            ++removed;
+            continue;
+          }
+          dst.clear_range(start, count);
+          mark_all(op.in[1]);
+          continue;
+        }
+        if (op.opcode == OP_SET_SLICE_STRIDED_INPLACE) {
+          const int64_t start = op.idata[0], stride = op.idata[1];
+          const int64_t count = g.slots[(size_t)op.in[1]].len;
+          if (!dst.any_strided(start, stride, count)) {
+            drop[k] = 1;
+            ++removed;
+            continue;
+          }
+          dst.clear_strided(start, stride, count);
+          mark_all(op.in[1]);
+          continue;
+        }
+      } else {
+        if (!slot_live[(size_t)op.out]) {
+          drop[k] = 1;
+          ++removed;
+          continue;
+        }
+        mark_all(op.in[1]);
+        continue;
+      }
+    }
+    const bool is_copy_store = op.opcode == OP_SET_INDEX ||
+                               op.opcode == OP_SET_SLICE ||
+                               op.opcode == OP_SET_SLICE_STRIDED;
+    if (is_copy_store && op.out >= 0 && !any_live(op.out) &&
+        !is_root[(size_t)op.out]) {
+      drop[k] = 1;
+      ++removed;
+      continue;
+    }
+    if (valid_index_read(op)) {
+      if (!any_live(op.out) && !is_root[(size_t)op.out]) {
+        drop[k] = 1;
+        ++removed;
+        continue;
+      }
+      clear_all(op.out);
+      mark_elem(op.in[0], op.idata[0]);
+      continue;
+    }
+    if (valid_slice_read(op)) {
+      if (!any_live(op.out) && !is_root[(size_t)op.out]) {
+        drop[k] = 1;
+        ++removed;
+        continue;
+      }
+      clear_all(op.out);
+      mark_range(op.in[0], op.idata[0], g.slots[(size_t)op.out].len);
+      continue;
+    }
+    if (valid_strided_slice_read(op)) {
+      if (!any_live(op.out) && !is_root[(size_t)op.out]) {
+        drop[k] = 1;
+        ++removed;
+        continue;
+      }
+      clear_all(op.out);
+      mark_strided(op.in[0], op.idata[0], op.idata[1],
+                   g.slots[(size_t)op.out].len);
+      continue;
+    }
+    if (is_pure_dce_op(op) && !any_live(op.out) && !is_root[(size_t)op.out]) {
+      drop[k] = 1;
+      ++removed;
+      continue;
+    }
+    bool aliases_out = false;
+    for (int j = 0; j < op.n_in; ++j)
+      if (op.in[j] == op.out) aliases_out = true;
+    if (op.out >= 0 && !aliases_out && !is_root[(size_t)op.out])
+      clear_all(op.out);
+    if (op.out2 >= 0 && !is_root[(size_t)op.out2]) clear_all(op.out2);
+    for (int j = 0; j < op.n_in; ++j)
+      if (op.in[j] >= 0) mark_all(op.in[j]);
+  }
+
+  if (removed) {
+    std::vector<Op> kept;
+    kept.reserve(n_ops - static_cast<size_t>(removed));
+    for (size_t i = 0; i < n_ops; ++i)
       if (!drop[i]) kept.push_back(g.ops[i]);
     g.ops = std::move(kept);
   }

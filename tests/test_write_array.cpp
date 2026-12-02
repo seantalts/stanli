@@ -4782,6 +4782,83 @@ void test_integer_expressions() {
       "overflow int32");
 }
 
+// Memoization of needs_runtime_control must invalidate whenever a local int's
+// compile-time knownness changes across loop iterations. Here the same IfElse
+// AST runs twice inside a loop: on iteration 1 `flag` is compile-time 1; on
+// iteration 2 `flag` is assigned the runtime integer `total`, so the branch
+// must become runtime control instead of reusing iteration 1's cached static
+// result.
+void test_write_array_scan_memoization() {
+  using namespace stanli;
+  namespace pw = portable_writer;
+  const mir::Expr flag = pw::var("flag", pw::view(mir::UnsizedLeaf::Int));
+  const mir::Expr total = pw::var("total", pw::view(mir::UnsizedLeaf::Int));
+  const mir::Expr iter = pw::var("iter", pw::view(mir::UnsizedLeaf::Int));
+  const mir::Expr pr = pw::var("pr", pw::view(mir::UnsizedLeaf::Real));
+
+  mir::Stmt decl_flag = pw::declare("flag", "SInt");
+  decl_flag.has_init = true;
+  decl_flag.init = pw::lit_int(1);
+
+  mir::Stmt set_runtime_on_second;
+  set_runtime_on_second.kind = mir::Stmt::IfElse;
+  set_runtime_on_second.cond = pw::call(
+      "Equals__", pw::view(mir::UnsizedLeaf::Int), {iter, pw::lit_int(2)});
+  set_runtime_on_second.body = {pw::block({pw::assign("flag", {}, total)})};
+
+  mir::Stmt branch;
+  branch.kind = mir::Stmt::IfElse;
+  branch.cond = pw::call("Greater__", pw::view(mir::UnsizedLeaf::Int),
+                         {flag, pw::lit_int(2)});
+  branch.body = {
+      pw::block({pw::assign("pr", {},
+                            pw::call("Plus__", pw::view(mir::UnsizedLeaf::Real),
+                                     {pr, pw::lit_real(10.0)}))})};
+
+  mir::Stmt loop;
+  loop.kind = mir::Stmt::For;
+  loop.loopvar = "iter";
+  loop.lower = pw::lit_int(1);
+  loop.upper = pw::lit_int(2);
+  loop.body = {pw::block({set_runtime_on_second, branch})};
+
+  const std::string mir = after_total(pw::block({decl_flag, loop}));
+  test_setenv("STANLI_WA_FORCE_INTERP", "1");
+  CompiledModel cm = compile_model(mir, reduction_data());
+  test_unsetenv("STANLI_WA_FORCE_INTERP");
+  if (!cm.write_array || cm.write_array->truncated.has_value() ||
+      !cm.write_array->interp) {
+    ++failures;
+    std::printf("FAIL scan memoization invalidation did not compile: %s\n",
+                cm.write_array ? cm.write_array->truncated.value_or("").c_str()
+                               : "no write_array");
+    return;
+  }
+  Executor graph(std::move(cm.write_array->graph));
+  cm.write_array->bind(graph);
+  WaRng graph_rng(17), interp_rng(17);
+  for (int draw = 0; draw < 12; ++draw) {
+    const double x0 = -0.5 + 0.1 * draw;
+    graph.params_data()[0] = x0;
+    std::vector<double> xvec(5, 0.4 + 0.04 * draw);
+    for (int i = 0; i < 5; ++i) graph.params_data()[1 + i] = xvec[(size_t)i];
+    graph.run_forward_only(EvalState{&graph_rng});
+    const std::vector<double> got = read_row(cm.write_array->columns, graph);
+    std::map<std::string, DataMap::Entry> params;
+    params["pad"].r = {x0};
+    params["x"].r = xvec;
+    params["x"].dims = {5};
+    const std::vector<double> want =
+        cm.write_array->interp->eval(params, interp_rng);
+    if (!same_double_bytes(got, want)) {
+      ++failures;
+      std::printf(
+          "FAIL scan memoization parity draw=%d (stale static cache?)\n", draw);
+      break;
+    }
+  }
+}
+
 int main() {
   test_integer_expressions();
   test_integer_rng_control();
@@ -4841,6 +4918,7 @@ int main() {
   test_write_array_bounded_blocks();
   test_write_array_selected_loop_refused();
   test_write_array_selected_loop_overflow();
+  test_write_array_scan_memoization();
   if (failures == 0) std::printf("test_write_array OK\n");
   return failures == 0 ? 0 : 1;
 }

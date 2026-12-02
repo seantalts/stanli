@@ -10,17 +10,46 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <memory>
-#include <string>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace stanli {
 
+// Non-owning view over integer op payload data so lowering call sites can pass
+// `{offset}` or an existing std::vector<int> without heap-allocating a
+// temporary vector per emitted op.
+struct IntSpan {
+  const int* data = nullptr;
+  size_t size = 0;
+
+  constexpr IntSpan() = default;
+  constexpr IntSpan(std::initializer_list<int> il)
+      : data(il.begin()), size(il.size()) {}
+  IntSpan(const std::vector<int>& v) : data(v.data()), size(v.size()) {}
+  constexpr IntSpan(const int* p, size_t n) : data(p), size(n) {}
+  constexpr bool empty() const { return size == 0; }
+};
+
 struct Graph {
+  struct IdataSlab {
+    std::unique_ptr<int[]> data;
+    size_t cap = 0;
+    size_t used = 0;
+  };
+  struct IdataMark {
+    size_t pool_size = 0;
+    size_t slab_count = 0;
+    size_t last_slab_used = 0;
+    size_t slab_arrays = 0;
+  };
+  static constexpr size_t kIdataSlabInts = 16384;
+
   std::vector<Slot> slots;
   std::vector<Op> ops;
   // Mutable construction storage for per-op integer arrays. Owned views into
@@ -50,9 +79,53 @@ struct Graph {
         result_slot(src.result_slot),
         forward_only(src.forward_only),
         parallel_blas(src.parallel_blas),
+        idata_slab_arrays_(src.idata_slab_arrays_),
         compact_idata_(src.compact_idata_) {
-    // Finalized graphs usually have no mutable pool: their raw idata views
-    // remain valid through the shared immutable owner, with no rebinding.
+    // Finalized graphs usually have no mutable pool or slabs: their raw idata
+    // views remain valid through the shared immutable owner, with no rebinding.
+    if (src.idata_pool.empty() && src.idata_slabs_.empty()) return;
+    if (!src.idata_slabs_.empty()) {
+      struct SlabRange {
+        const int* begin;
+        const int* end;
+        const int* dst;
+      };
+      idata_slabs_.reserve(src.idata_slabs_.size());
+      std::vector<SlabRange> ranges;
+      ranges.reserve(src.idata_slabs_.size());
+      for (const IdataSlab& s : src.idata_slabs_) {
+        IdataSlab copy;
+        if (s.used != 0) {
+          copy.data = std::make_unique<int[]>(s.used);
+          std::memcpy(copy.data.get(), s.data.get(), s.used * sizeof(int));
+          copy.cap = s.used;
+          copy.used = s.used;
+          ranges.push_back(
+              {s.data.get(), s.data.get() + s.used, copy.data.get()});
+        }
+        idata_slabs_.push_back(std::move(copy));
+      }
+      const auto before_slab = [](const SlabRange& a, const SlabRange& b) {
+        return std::less<const int*>{}(a.begin, b.begin);
+      };
+      std::sort(ranges.begin(), ranges.end(), before_slab);
+      for (size_t i = 0; i < src.ops.size(); ++i) {
+        const int* p = src.ops[i].idata;
+        if (p == nullptr) continue;
+        const auto it =
+            std::upper_bound(ranges.begin(), ranges.end(), p,
+                             [](const int* ptr, const SlabRange& r) {
+                               return std::less<const int*>{}(ptr, r.begin);
+                             });
+        if (it != ranges.begin()) {
+          const SlabRange& r = *(it - 1);
+          if (!std::less<const int*>{}(p, r.begin) &&
+              std::less<const int*>{}(p, r.end)) {
+            ops[i].idata = r.dst + (p - r.begin);
+          }
+        }
+      }
+    }
     if (src.idata_pool.empty()) return;
     // One sorted, contiguous temporary keeps graph cloning O(P log P) without
     // one hash-node allocation per integer payload. External Op::idata
@@ -89,9 +162,47 @@ struct Graph {
     return *this;
   }
 
+  // Append an integer payload into the contiguous chunked slab arena.
+  // Returned pointers remain stable until compact_idata() or destruction.
+  const int* push_idata(IntSpan span) {
+    if (span.empty()) return nullptr;
+    if (idata_slabs_.empty() ||
+        idata_slabs_.back().cap - idata_slabs_.back().used < span.size) {
+      const size_t cap = std::max(kIdataSlabInts, span.size);
+      idata_slabs_.push_back({std::make_unique<int[]>(cap), cap, 0});
+    }
+    IdataSlab& slab = idata_slabs_.back();
+    int* dst = slab.data.get() + slab.used;
+    std::memcpy(dst, span.data, span.size * sizeof(int));
+    slab.used += span.size;
+    ++idata_slab_arrays_;
+    return dst;
+  }
+
+  IdataMark idata_mark() const {
+    return IdataMark{idata_pool.size(), idata_slabs_.size(),
+                     idata_slabs_.empty() ? 0 : idata_slabs_.back().used,
+                     idata_slab_arrays_};
+  }
+
+  void idata_rollback(IdataMark m) {
+    idata_pool.resize(m.pool_size);
+    idata_slabs_.resize(m.slab_count);
+    if (!idata_slabs_.empty()) idata_slabs_.back().used = m.last_slab_used;
+    idata_slab_arrays_ = m.slab_arrays;
+  }
+
+  bool has_mutable_idata() const {
+    return !idata_pool.empty() || !idata_slabs_.empty();
+  }
+
+  size_t idata_array_count() const {
+    return idata_pool.size() + idata_slab_arrays_;
+  }
+
   // Finalize integer ownership after all graph rewrites have returned. This
-  // invalidates views into idata_pool other than the ones in ops; custom
-  // opaque payloads must own their integer data, not borrow from that pool.
+  // invalidates views into idata_pool/idata_slabs_ other than the ones in ops;
+  // custom opaque payloads must own their integer data, not borrow from them.
   // Exact owned bases are packed once, dead arrays are released, and copies
   // share the resulting immutable buffer. Borrowed/unrecognized views or
   // invalid lengths conservatively leave the whole graph unchanged.
@@ -106,11 +217,13 @@ struct Graph {
   size_t integer_storage_size() const {
     size_t size = compact_idata_ ? compact_idata_->size() : 0;
     for (const auto& payload : idata_pool) size += payload.size();
+    for (const auto& slab : idata_slabs_) size += slab.used;
     return size;
   }
   size_t integer_storage_blocks() const {
     size_t blocks = compact_idata_ ? 1 : 0;
     for (const auto& payload : idata_pool) blocks += !payload.empty();
+    for (const auto& slab : idata_slabs_) blocks += (slab.used != 0);
     return blocks;
   }
 
@@ -143,6 +256,8 @@ struct Graph {
   }
 
  private:
+  std::vector<IdataSlab> idata_slabs_;
+  size_t idata_slab_arrays_ = 0;
   std::shared_ptr<const std::vector<int>> compact_idata_;
 };
 

@@ -2787,9 +2787,15 @@ static void large_recursion_tests() {
   const auto small = compile_fixture("structured_large_recursion",
                                      large_recursion_data(200), Mode::Auto);
   check(retained(small) == nullptr, "a small recursion is unrolled");
+  test_setenv("STANLI_PROFILE_PREP", "1");
+  stanli_test::StdoutCapture prep_captured(stderr);
   const auto large = compile_fixture("structured_large_recursion",
                                      large_recursion_data(4500), Mode::Auto);
+  const std::string prep_log = prep_captured.finish();
+  test_unsetenv("STANLI_PROFILE_PREP");
   check(retained(large) != nullptr, "a large recursion is kept as a loop");
+  check(prep_log.find("graph=budget_log_prob") == std::string::npos,
+        "large recursion retains early without budget_log_prob discard");
   const auto unrolled = compile_fixture("structured_large_recursion",
                                         large_recursion_data(4500), Mode::Off);
   check(retained(unrolled) == nullptr, "structured loops off unrolls it");

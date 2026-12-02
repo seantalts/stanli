@@ -135,6 +135,32 @@ std::optional<Lowering::Flow> Lowering::unroll_while(const mir::Stmt& s) {
     return std::nullopt;
   });
 }
+static bool stmt_contains_return(const mir::Stmt& s) {
+  if (s.kind == mir::Stmt::Return) return true;
+  for (const auto& c : s.body)
+    if (stmt_contains_return(c)) return true;
+  return false;
+}
+
+bool Lowering::structured_wa_for(const mir::Stmt& s) {
+  if (!in_write_array || !scanned_calls.empty() || scan_for_depth != 0 ||
+      structured_outer_depth != 0 || structured_policy == StructuredMode::Off ||
+      s.kind != mir::Stmt::For || expr_effectful(s.lower) ||
+      !invariant_for_upper(s))
+    return false;
+  long lo = 0, hi = 0;
+  try {
+    lo = eval_int(s.lower);
+    hi = eval_int(s.upper);
+  } catch (const CompileError&) {
+    return false;
+  }
+  if (hi - lo + 1 < 32 || static_int_bookkeeping(s.body) ||
+      stmt_contains_return(s))
+    return false;
+  return region_runtime_control(s);
+}
+
 // Both control scans run before the block is lowered, but loop bounds and
 // conditions later in the block can depend on scalar-int locals established
 // by earlier statements.  Mirror just that compile-time environment in
@@ -144,7 +170,8 @@ std::optional<Lowering::Flow> Lowering::unroll_while(const mir::Stmt& s) {
 // through the whole block without this lexical state rejects an otherwise
 // static UDF.
 bool Lowering::scan_block(const std::vector<mir::Stmt>& body,
-                          const std::function<bool(const mir::Stmt&)>& stop) {
+                          const std::function<bool(const mir::Stmt&)>& stop,
+                          bool skip_structured_wa_for) {
   const IntEnvScope saved{*this};
   std::set<std::string> local_ints;
   // The container locals passed so far, with what decls held for each name
@@ -163,6 +190,7 @@ bool Lowering::scan_block(const std::vector<mir::Stmt>& body,
   std::vector<LocalValue> local_values;
   std::set<std::string> local_containers;
   const ScopeExit restore{[&] {
+    if (!local_views.empty() || !local_values.empty()) ++scan_env_epoch;
     for (auto it = local_views.rbegin(); it != local_views.rend(); ++it) {
       if (it->second)
         decls[it->first] = *it->second;
@@ -196,6 +224,7 @@ bool Lowering::scan_block(const std::vector<mir::Stmt>& body,
   // from int_env. One it cannot run, or one that would draw, is dropped;
   // one that reads a parameter is dropped without the failed attempt.
   const auto mirror_value = [&](const mir::Stmt& st, const std::string& name) {
+    ++scan_env_epoch;
     const auto unrunnable = [&](const mir::Expr& e) {
       return expr_effectful(e) || missing_input(e);
     };
@@ -222,9 +251,25 @@ bool Lowering::scan_block(const std::vector<mir::Stmt>& body,
           if (runtime_while(c)) return true;
         return false;
       };
+  // A large counted loop with runtime control in write_array is lowered as its
+  // own OP_LOOP (or loop island) by lower_stmt_impl. Promoting the enclosing
+  // block instead would force ProgramCompiler to unroll the whole loop before
+  // failing on unsupported ops (e.g. matrix_exp) and rolling back. Skip
+  // promoting only when no subsequent statement in this block references any
+  // outer integer variable the loop assigns.
+  const auto self_contained_wa_for = [&](size_t idx, const mir::Stmt& child) {
+    if (!skip_structured_wa_for || !structured_wa_for(child)) return false;
+    std::set<std::string> after_names;
+    for (size_t j = idx + 1; j < body.size(); ++j)
+      mir::collect_names(body[j], &after_names);
+    if (after_names.empty()) return true;
+    return !loop_assigns_outer_int(child, &after_names);
+  };
   bool found = false;
-  for (const auto& child : body) {
-    if (stop(child)) {
+  for (size_t idx = 0; idx < body.size(); ++idx) {
+    const auto& child = body[idx];
+    const bool wa_loop_owned = self_contained_wa_for(idx, child);
+    if (!wa_loop_owned && stop(child)) {
       found = true;
       break;
     }
@@ -235,6 +280,7 @@ bool Lowering::scan_block(const std::vector<mir::Stmt>& body,
                local_ints.count(child.lhs)) {
       set_local_int(child.lhs, &child.rhs);
     } else if (child.kind == mir::Stmt::Decl && !child.decl_type.base.empty()) {
+      ++scan_env_epoch;
       try {
         DeclView sh;
         sh.len = sized_len(child.decl_type, nullptr, nullptr, child.decl_id);
@@ -267,15 +313,21 @@ bool Lowering::scan_block(const std::vector<mir::Stmt>& body,
       // The scan does not run the call, so its results are unknown here.
       for (const mir::Expr& target : child.fn_args) {
         if (local_ints.count(target.name)) set_local_int(target.name, nullptr);
-        if (local_containers.count(target.name)) td.env().erase(target.name);
+        if (local_containers.count(target.name)) {
+          td.env().erase(target.name);
+          ++scan_env_epoch;
+        }
       }
-    } else if (const bool runtime = runtime_while(child);
+    } else if (const bool runtime = wa_loop_owned || runtime_while(child);
                runtime || !local_containers.empty()) {
       std::vector<std::string> writes;
       assigned_names(child, &writes);
       for (const auto& name : writes) {
         if (runtime) scan_erase_int(name);
-        if (local_containers.count(name)) td.env().erase(name);
+        if (local_containers.count(name)) {
+          td.env().erase(name);
+          ++scan_env_epoch;
+        }
       }
     }
   }
@@ -285,6 +337,18 @@ bool Lowering::needs_runtime_control(const mir::Stmt& s) {
   // A scan that has not decided within kControlScanSteps statements of
   // called functions answers as it does for anything else that it cannot
   // work out.
+  const bool cacheable = scanned_calls.empty();
+  const uint64_t entry_epoch = scan_env_epoch;
+  if (cacheable) {
+    const auto hit = stmt_scan_cache.find(&s);
+    if (hit != stmt_scan_cache.end() && hit->second.first == entry_epoch)
+      return hit->second.second;
+  }
+  const auto finish = [&](bool answer) {
+    if (cacheable && !call_scan_partial)
+      stmt_scan_cache[&s] = {entry_epoch, answer};
+    return answer;
+  };
   ++prep.scan_statements;
   if (!scanned_calls.empty() && ++control_scan_steps > kControlScanSteps) {
     call_scan_partial = true;
@@ -295,26 +359,27 @@ bool Lowering::needs_runtime_control(const mir::Stmt& s) {
   // it DataOnly. The program compiler will still refuse dynamic extents.
   if (s.kind == mir::Stmt::Decl && s.decl_type.base == "SInt" && s.has_init &&
       expr_effectful(s.init))
-    return true;
+    return finish(true);
   if (s.kind == mir::Stmt::Assignment && s.lhs_idx.empty() &&
       s.rhs.unsized.depth == 0 && s.rhs.unsized.leaf == mir::UnsizedLeaf::Int &&
       expr_effectful(s.rhs))
-    return true;
+    return finish(true);
   // A structured while owns every runtime decision in its body.  Promoting
   // its enclosing block would absorb UDF-local declarations and returns,
   // which are not live-outs of that outer region.
-  if (s.kind == mir::Stmt::While) return false;
+  if (s.kind == mir::Stmt::While) return finish(false);
   if (const auto call = mir::user_defined_statement_call(s))
-    if (call_needs_runtime_control(*call)) return true;
+    if (call_needs_runtime_control(*call)) return finish(true);
   bool called = false;
   mir::for_each_expr(s, [&](const mir::Expr& e) {
     called = called || call_needs_runtime_control(e);
   });
-  if (called) return true;
+  if (called) return finish(true);
   if (s.kind == mir::Stmt::Block || s.kind == mir::Stmt::SList)
-    return scan_block(s.body, [&](const mir::Stmt& child) {
-      return needs_runtime_control(child);
-    });
+    return finish(scan_block(
+        s.body,
+        [&](const mir::Stmt& child) { return needs_runtime_control(child); },
+        /*skip_structured_wa_for=*/true));
   if (s.kind == mir::Stmt::IfElse) {
     // This is a speculative write_array scan, so follow an already-known
     // arm exactly as ordinary lowering will.  Besides avoiding needless
@@ -322,12 +387,12 @@ bool Lowering::needs_runtime_control(const mir::Stmt& s) {
     // selectors in a dead statement arm.
     if (auto evaluated = try_eval_pure(s.cond)) {
       const size_t arm = evaluated->r.at(0) != 0.0 ? 0 : 1;
-      return arm < s.body.size() && needs_runtime_control(s.body[arm]);
+      return finish(arm < s.body.size() && needs_runtime_control(s.body[arm]));
     }
-    if (s.cond.data_only) return true;
+    if (s.cond.data_only) return finish(true);
   }
   if (s.kind == mir::Stmt::For) {
-    if (!invariant_for_upper(s)) return true;
+    if (!invariant_for_upper(s)) return finish(true);
     long lo, hi;
     try {
       lo = eval_int(s.lower);
@@ -335,9 +400,11 @@ bool Lowering::needs_runtime_control(const mir::Stmt& s) {
     } catch (const CompileError&) {
       // Including a bound this scan cannot work out yet: the caller then
       // tries a register program and otherwise lowers in order.
-      return true;
+      return finish(true);
     }
-    if (lo > hi) return false;
+    if (lo > hi) return finish(false);
+    ++scan_for_depth;
+    const ScopeExit leave_for{[&] { --scan_for_depth; }};
     const auto old = int_env.find(s.loopvar);
     const bool had_old = old != int_env.end();
     const long old_value = had_old ? old->second : 0;
@@ -368,11 +435,11 @@ bool Lowering::needs_runtime_control(const mir::Stmt& s) {
       scan_set_int(s.loopvar, old_value);
     else
       scan_erase_int(s.loopvar);
-    return found;
+    return finish(found);
   }
   for (const auto& k : s.body)
-    if (needs_runtime_control(k)) return true;
-  return false;
+    if (needs_runtime_control(k)) return finish(true);
+  return finish(false);
 }
 // A user call is scanned as its inlined body would be. The formals take what
 // the scan can work out of the arguments, and the caller's names are out of
@@ -1335,16 +1402,23 @@ bool Lowering::static_int_bookkeeping(const std::vector<mir::Stmt>& body) {
 // data-only loop result lives in a slot without a compile-time observation.
 // This probe does not lower or execute anything (in particular, no UDF loop).
 bool Lowering::needs_runtime_value(const mir::Expr& e) {
-  if (is_shape_query(e) &&
-      try_static_shape_query(e).state == StaticProbeState::Known)
-    return false;
+  if (e.kind == mir::Expr::LitInt || e.kind == mir::Expr::LitReal) return false;
   if (e.kind == mir::Expr::Var) {
     const auto v = scope.find(e.name);
     return v != scope.end() && !observation(v->second) &&
            (!v->second.si.param_free ||
             (!int_env.count(e.name) && !td.find(e.name)));
   }
-  if (expr_effectful(e)) return true;
+  if (e.kind == mir::Expr::FunApp) {
+    if (is_shape_query(e) &&
+        try_static_shape_query(e).state == StaticProbeState::Known)
+      return false;
+    if (mir::stateful_intrinsic_kind(e) || e.fn_suffix == mir::FnSuffix::Rng ||
+        (e.fn_lib == mir::Expr::Lib::UserDefined &&
+         fun_effectful(mir::function_key(e))) ||
+        (mir::is_reduce_sum(e) && reduce_sum_effectful(e)))
+      return true;
+  }
   for (const auto& arg : e.args)
     if (needs_runtime_value(arg)) return true;
   return false;
@@ -1707,16 +1781,22 @@ void Lowering::lower_simple_stmt(const mir::Stmt& s) {
             if (is_array(lhs_si)) {
               element_of_array = true;
               const ArrayShape& shape = array_shape(lhs_si);
-              std::vector<int64_t> ix;
-              ix.reserve(s.lhs_idx.size());
-              for (size_t d = 0; d < s.lhs_idx.size(); ++d) {
+              const size_t n_lhs_idx = s.lhs_idx.size();
+              int64_t ix_stack[8];
+              std::vector<int64_t> ix_heap;
+              int64_t* ix = ix_stack;
+              if (n_lhs_idx > 8) {
+                ix_heap.resize(n_lhs_idx);
+                ix = ix_heap.data();
+              }
+              for (size_t d = 0; d < n_lhs_idx; ++d) {
                 const int64_t i = eval_int(s.lhs_idx[d].args[0]);
                 check_uni_index(i, shape.dims[d], "array[uni,...] assign",
                                 s.raw);
-                ix.push_back(i - 1);
+                ix[d] = i - 1;
               }
-              const Addr a =
-                  flat_addr(shape.dims, shape.leaf == ViewKind::Matrix, ix);
+              const Addr a = flat_addr(
+                  shape.dims, shape.leaf == ViewKind::Matrix, ix, n_lhs_idx);
               map.offset = a.off;
               map.stride = a.stride;
               map.count = a.len;
@@ -2289,6 +2369,8 @@ Lowering::Flow Lowering::lower_stmt_impl(const mir::Stmt& s) {
         return Flow::Next;
       if (!write_array_known_static && in_write_array) {
         control_scan_steps = 0;
+        call_scan_partial = false;
+        ++scan_env_epoch;
         if (needs_runtime_control(s)) {
           std::set<std::string> mentioned;
           mir::collect_names(s, &mentioned);
@@ -2461,35 +2543,40 @@ Lowering::Flow Lowering::lower_stmt_impl(const mir::Stmt& s) {
       // a later size reads (log_prob_loop_may_retain). In write_array, a
       // loop may draw, but not print, and may not assign an integer that a
       // declared size reads.
+      const auto contains_write_param = [](const auto& self,
+                                           const mir::Stmt& st) -> bool {
+        if (st.kind == mir::Stmt::NRFunApp &&
+            mir::internal_name(st) == "FnWriteParam")
+          return true;
+        for (const auto& c : st.body)
+          if (self(self, c)) return true;
+        return false;
+      };
       const bool budgeted =
           !bounded_specialization && structured_outer_depth == 1 &&
           !region_current && !compact_loops.count(&s) && hi > lo &&
           (in_write_array
                ? (stmt_effects(s) & ~kRngEffect) == 0 &&
                      !write_array_unrolled_loops.count(&s) &&
-                     !loop_assigns_outer_int(s, &write_array_size_names)
+                     !loop_assigns_outer_int(s, &write_array_size_names) &&
+                     !contains_write_param(contains_write_param, s)
                : !stmt_effectful(s) && !loop_assigns_outer_int(s) &&
                      !loop_has_parameter_control(s));
-      const auto unroll = [&]() -> std::optional<Flow> {
-        structured_unroll_depth += unrolled;
-        const ScopeExit leave{[&] { structured_unroll_depth -= unrolled; }};
-        for (int64_t v = lo; v <= hi; ++v) {
-          int_env[s.loopvar] = static_cast<long>(v);
-          const Flow flow = lower_stmts(s.body);
-          if (flow == Flow::Break) break;
-          if (flow == Flow::Return) return flow;
-          if (budgeted && unroll_ceiling &&
-              g.ops.size() - ops_before > unroll_ceiling)
-            throw UnrollCeiling{&s};
-        }
-        return std::nullopt;
-      };
       // Whether a large loop is worth keeping depends on how many operations
       // it unrolls to, so unroll it and roll back if it should be kept.
       const int64_t trips = hi - lo + 1;
+      const bool wa_may_retain =
+          in_write_array && structured_policy == StructuredMode::Auto &&
+          !bounded_specialization && structured_outer_depth == 1 &&
+          !region_current && trips >= 32 &&
+          (stmt_effects(s) & ~kRngEffect) == 0 &&
+          !write_array_unrolled_loops.count(&s) &&
+          !loop_assigns_outer_int(s, &write_array_size_names) &&
+          !contains_write_param(contains_write_param, s);
+      const bool lp_may_retain = log_prob_loop_may_retain(s, trips);
       std::optional<WaSnapshot> before_unroll;
       std::set<std::string> mentioned, written;
-      if (log_prob_loop_may_retain(s, trips)) {
+      if (lp_may_retain || wa_may_retain) {
         mir::collect_names(s, &mentioned);
         mentioned.insert(s.loopvar);
         std::vector<std::string> assigned;
@@ -2498,29 +2585,27 @@ Lowering::Flow Lowering::lower_stmt_impl(const mir::Stmt& s) {
         written.insert(assigned.begin(), assigned.end());
         before_unroll = wa_snapshot(mentioned, &written);
       }
-      if (const auto flow = unroll_or_region(s, unroll)) return *flow;
-      const size_t loop_ops = g.ops.size() - ops_before;
-      if (budgeted) {
-        std::string sum;
-        const mir::Expr* read = nullptr;
-        unrolled_loops.push_back(
-            {&s, slots_before, static_cast<int>(g.slots.size()),
-             !in_write_array && region_map_shape(s, &sum, &read).empty()});
-      }
-      if (diagnostics)
-        emit_diagnostic("stanli_structured unrolled loop=" + s.loopvar +
-                        " trips=" + std::to_string(trips) +
-                        " graph=" + (in_write_array ? "wa" : "lp") +
-                        " ops=" + std::to_string(g.ops.size()) + " delta=" +
-                        std::to_string(loop_ops) + carry_diagnostic);
-      if (before_unroll && log_prob_loop_retained(loop_ops, trips)) {
+      bool retained_early = false;
+      bool retain_tried = false;
+      const auto should_retain_now = [&](size_t so_far) -> bool {
+        if (lp_may_retain) return log_prob_loop_retained(so_far, trips);
+        return wa_may_retain && so_far >= kRetainWriteArrayLoopOps &&
+               so_far / static_cast<size_t>(trips) >= kRetainLoopOpsPerTrip;
+      };
+      const auto try_retain_large = [&]() -> bool {
+        retain_tried = true;
         // The trial sees the names as they were before the loop. Only an
         // accepted trial rolls the unroll back, so a refused one keeps it.
-        WaSnapshot unrolled = wa_snapshot(mentioned, &written);
+        WaSnapshot unrolled_state = wa_snapshot(mentioned, &written);
         WaSnapshot before_names = *before_unroll;
         wa_restore_names(before_names);
         bool kept = false;
-        {
+        if (wa_may_retain) {
+          retaining_write_array_loop = true;
+          const ScopeExit leave{[&] { retaining_write_array_loop = false; }};
+          kept = try_lower_region(s, std::pair<int64_t, int64_t>{lo, hi},
+                                  nullptr, [&] { wa_restore(*before_unroll); });
+        } else {
           const StructuredMode old_policy = structured_policy;
           structured_policy = StructuredMode::Prefer;
           const ScopeExit leave{[&] { structured_policy = old_policy; }};
@@ -2531,7 +2616,47 @@ Lowering::Flow Lowering::lower_stmt_impl(const mir::Stmt& s) {
           emit_diagnostic(std::string("stanli_structured large loop ") +
                           (kept ? "retained" : "kept unrolled") +
                           " loop=" + s.loopvar);
-        if (!kept) wa_restore_names(unrolled);
+        if (!kept) wa_restore_names(unrolled_state);
+        return kept;
+      };
+      const auto unroll = [&]() -> std::optional<Flow> {
+        structured_unroll_depth += unrolled;
+        const ScopeExit leave{[&] { structured_unroll_depth -= unrolled; }};
+        for (int64_t v = lo; v <= hi; ++v) {
+          int_env[s.loopvar] = static_cast<long>(v);
+          const Flow flow = lower_stmts(s.body);
+          if (flow == Flow::Break) break;
+          if (flow == Flow::Return) return flow;
+          const size_t so_far = g.ops.size() - ops_before;
+          if (before_unroll && !retain_tried && should_retain_now(so_far)) {
+            if (try_retain_large()) {
+              retained_early = true;
+              break;
+            }
+          }
+          if (budgeted && unroll_ceiling && so_far > unroll_ceiling)
+            throw UnrollCeiling{&s};
+        }
+        return std::nullopt;
+      };
+      if (const auto flow = unroll_or_region(s, unroll)) return *flow;
+      const size_t loop_ops = g.ops.size() - ops_before;
+      if (diagnostics)
+        emit_diagnostic("stanli_structured unrolled loop=" + s.loopvar +
+                        " trips=" + std::to_string(trips) +
+                        " graph=" + (in_write_array ? "wa" : "lp") +
+                        " ops=" + std::to_string(g.ops.size()) + " delta=" +
+                        std::to_string(loop_ops) + carry_diagnostic);
+      bool retained = retained_early;
+      if (!retained && !retain_tried && before_unroll &&
+          should_retain_now(loop_ops))
+        retained = try_retain_large();
+      if (budgeted && !retained) {
+        std::string sum;
+        const mir::Expr* read = nullptr;
+        unrolled_loops.push_back(
+            {&s, slots_before, static_cast<int>(g.slots.size()),
+             !in_write_array && region_map_shape(s, &sum, &read).empty()});
       }
       int_env.erase(s.loopvar);
       return Flow::Next;

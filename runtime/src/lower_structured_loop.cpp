@@ -1864,6 +1864,7 @@ const std::map<std::string, int>& Lowering::runtime_int_arithmetic() {
 bool Lowering::runtime_scalar_form(const mir::Expr& e) {
   if (e.kind != mir::Expr::FunApp || e.fn_lib != mir::Expr::Lib::StanLib)
     return false;
+  if (e.name.size() < 2 || e.name.back() != '_') return false;
   if (runtime_comparisons().count(e.name)) return true;
   return e.unsized.leaf == mir::UnsizedLeaf::Int && e.unsized.depth == 0 &&
          runtime_int_arithmetic().count(e.name);
