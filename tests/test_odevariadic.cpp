@@ -25,6 +25,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/quadrature.hpp>
 
 #include <stan/math.hpp>
 
@@ -107,7 +108,15 @@ OdeActivityRun direct_activity_run(const stanli::OdeSpec& spec) {
     for (size_t i = 0; i < test_y0.size(); ++i)
       y0((Eigen::Index)i) = test_y0[i];
     const auto solved =
-        spec.solver == stanli::OdeSpec::CKRK
+        spec.solver == stanli::OdeSpec::BDF
+            ? stan::math::ode_bdf_tol(DirectRhs{}, y0, spec.t0, spec.ts,
+                                      spec.rtol, spec.atol, spec.max_steps,
+                                      nullptr, test_theta, spec.x_r, spec.x_i)
+        : spec.solver == stanli::OdeSpec::ADAMS
+            ? stan::math::ode_adams_tol(DirectRhs{}, y0, spec.t0, spec.ts,
+                                        spec.rtol, spec.atol, spec.max_steps,
+                                        nullptr, test_theta, spec.x_r, spec.x_i)
+        : spec.solver == stanli::OdeSpec::CKRK
             ? stan::math::ode_ckrk_tol(DirectRhs{}, y0, spec.t0, spec.ts,
                                        spec.rtol, spec.atol, spec.max_steps,
                                        nullptr, test_theta, spec.x_r, spec.x_i)
@@ -124,7 +133,15 @@ OdeActivityRun direct_activity_run(const stanli::OdeSpec& spec) {
       y0((Eigen::Index)i) = test_y0[i];
     std::vector<T_theta> theta(test_theta.begin(), test_theta.end());
     const auto solved =
-        spec.solver == stanli::OdeSpec::CKRK
+        spec.solver == stanli::OdeSpec::BDF
+            ? stan::math::ode_bdf_tol(DirectRhs{}, y0, spec.t0, spec.ts,
+                                      spec.rtol, spec.atol, spec.max_steps,
+                                      nullptr, theta, spec.x_r, spec.x_i)
+        : spec.solver == stanli::OdeSpec::ADAMS
+            ? stan::math::ode_adams_tol(DirectRhs{}, y0, spec.t0, spec.ts,
+                                        spec.rtol, spec.atol, spec.max_steps,
+                                        nullptr, theta, spec.x_r, spec.x_i)
+        : spec.solver == stanli::OdeSpec::CKRK
             ? stan::math::ode_ckrk_tol(DirectRhs{}, y0, spec.t0, spec.ts,
                                        spec.rtol, spec.atol, spec.max_steps,
                                        nullptr, theta, spec.x_r, spec.x_i)
@@ -326,6 +343,11 @@ static void check_runtime_controls(const stanli::OdeSpec& shared) {
     } catch (const std::exception& e) {
       error = {true, typeid(e).name(), e.what()};
     }
+    stanli::OdeSpec oracle_ref = reference;
+    oracle_ref.direct_rk_enabled = false;
+    OdeActivityRun oracle_want;
+    if (!error.threw)
+      oracle_want = kernel_activity_run<false, false>(oracle_ref);
     for (bool times : {false, true}) {
       OdeActivityRun got;
       OdeError failure;
@@ -343,8 +365,19 @@ static void check_runtime_controls(const stanli::OdeSpec& shared) {
         expect_true("runtime control exception message",
                     failure.message == error.message);
       } else {
-        expect_true("runtime controls preserve Stan values",
-                    bitwise_equal(got.value, want.value));
+        expect_true("runtime controls bitwise match oracle",
+                    bitwise_equal(got.value, oracle_want.value));
+        if (shared.solver == stanli::OdeSpec::RK45 ||
+            shared.solver == stanli::OdeSpec::CKRK) {
+          expect_true("runtime controls preserve Stan values",
+                      bitwise_equal(got.value, want.value));
+        } else {
+          expect_true("runtime controls output shape",
+                      got.value.size() == want.value.size());
+          for (size_t i = 0; i < got.value.size() && i < want.value.size(); ++i)
+            expect_close("runtime controls preserve Stan values", got.value[i],
+                         want.value[i], 1e-12);
+        }
       }
     }
   }
@@ -610,6 +643,312 @@ int main() {
     check_activity_case<true, false>(*ckrk_spec, "CKRK active y/data theta");
     check_activity_case<false, true>(*ckrk_spec, "CKRK data y/active theta");
     check_activity_case<true, true>(*ckrk_spec, "CKRK active y/theta");
+  }
+
+  for (const auto& [solver, label] :
+       std::vector<std::pair<OdeSpec::Solver, std::string>>{
+           {OdeSpec::BDF, "BDF"}, {OdeSpec::ADAMS, "ADAMS"}}) {
+    const OdeSpec* cv_spec = fixture_spec(cm.graph, solver);
+    expect_true("fixture exposes a modern " + label + " rhs",
+                cv_spec != nullptr);
+    if (!cv_spec) continue;
+    expect_true("branchless " + label + " has a direct derivative payload",
+                (bool)cv_spec->direct_rk && cv_spec->direct_rk_why.empty() &&
+                    cv_spec->direct_rk_enabled);
+    check_activity_case<true, false>(*cv_spec,
+                                     (label + " active y/data theta").c_str());
+    check_activity_case<false, true>(*cv_spec,
+                                     (label + " data y/active theta").c_str());
+    check_activity_case<true, true>(*cv_spec,
+                                    (label + " active y/theta").c_str());
+    check_activity_case<false, false>(*cv_spec,
+                                      (label + " data y/data theta").c_str());
+    check_runtime_controls(*cv_spec);
+    check_shared_spec_threads(*cv_spec, true);
+    check_shared_spec_threads(*cv_spec, false);
+
+    // Multi-call reuse on one KernelState across varying points AND
+    // interleaved values_only solves (exercises CVodeReInit / CVodeSensReInit
+    // and switching between num_sens==0 and num_sens>0).
+    {
+      const Kernel* ode_kernel = find_kernel(OP_ODE);
+      OdeSpec direct_spec = *cv_spec;
+      direct_spec.direct_rk_enabled = true;
+      OdeSpec oracle_spec = *cv_spec;
+      oracle_spec.direct_rk_enabled = false;
+      Op op;
+      op.opcode = OP_ODE;
+      op.variant = 0x3u;
+      std::unique_ptr<KernelState> reused_state(
+          ode_kernel->make_state(op, nullptr));
+      const size_t states = test_y0.size();
+      const size_t n_ts = direct_spec.ts.size();
+      const size_t width = states + test_theta.size();
+      for (int call = 0; call < 6; ++call) {
+        const bool vo = (call % 2 == 1);
+        std::vector<double> y0_pt = {test_y0[0] + 0.07 * call,
+                                     test_y0[1] - 0.05 * call};
+        std::vector<double> th_pt = {test_theta[0] + 0.03 * call,
+                                     test_theta[1] + 0.02 * call};
+        std::vector<double> out_d(n_ts * states, 0.0),
+            out_o(n_ts * states, 0.0);
+        std::vector<double> scr_d(n_ts * states * width, 0.0),
+            scr_o(n_ts * states * width, 0.0);
+        auto run_one = [&](const OdeSpec& sp, KernelState* st,
+                           std::vector<double>& out, std::vector<double>& scr) {
+          KernelCtx ctx;
+          ctx.n_in = 2;
+          ctx.in[0] = Desc{y0_pt.data(), (int64_t)states};
+          ctx.in[1] = Desc{th_pt.data(), (int64_t)th_pt.size()};
+          ctx.out = Desc{out.data(), (int64_t)out.size()};
+          ctx.scratch = vo ? nullptr : scr.data();
+          ctx.variant = 0x3u;
+          EvalState eval_state;
+          eval_state.values_only = vo;
+          ctx.udata = &sp;
+          ctx.state = st;
+          ctx.eval_state = &eval_state;
+          ode_kernel->forward(ctx);
+        };
+        run_one(direct_spec, reused_state.get(), out_d, scr_d);
+        run_one(oracle_spec, nullptr, out_o, scr_o);
+        expect_true(label + " reused state call " + std::to_string(call) +
+                        " values bitwise match oracle",
+                    bitwise_equal(out_d, out_o));
+        if (!vo)
+          expect_true(label + " reused state call " + std::to_string(call) +
+                          " sensitivities bitwise match oracle",
+                      bitwise_equal(scr_d, scr_o));
+      }
+    }
+
+    OdeSpec invalid = *cv_spec;
+    invalid.rtol = 0.0;
+    check_error_parity(invalid, label + " invalid relative tolerance");
+    invalid = *cv_spec;
+    invalid.ts.clear();
+    check_error_parity(invalid, label + " empty times");
+    invalid = *cv_spec;
+    invalid.max_steps = 1;
+    check_error_parity(invalid, label + " integration step limit");
+    std::vector<double> invalid_y0 = test_y0;
+    invalid_y0[0] = std::numeric_limits<double>::quiet_NaN();
+    check_error_parity(*cv_spec, label + " nonfinite initial state",
+                       invalid_y0);
+
+    OdeSpec legacy = *cv_spec;
+    legacy.legacy = true;
+    check_activity_case<true, true>(legacy,
+                                    ("legacy " + label + " active").c_str());
+    legacy.rtol = 0.0;
+    check_error_parity(legacy, "legacy " + label + " invalid rtol");
+  }
+
+  // ---- Direct double + adjoint OP_QUADRATURE regression tests ------------
+  {
+    const Kernel* qk = find_kernel(OP_QUADRATURE);
+    expect_true("OP_QUADRATURE kernel registered with state factory",
+                qk != nullptr && qk->make_state != nullptr);
+
+    // Build a compiled normal-density integrand:
+    //   f(x, xc, mu, sigma) = exp(-0.5 * ((x - mu) / sigma)^2)
+    //                         / (sqrt(2 * pi) * sigma)
+    // Registers: 0=x (t_reg), 1=xc (y0), 2=mu (th0), 3=sigma (th0+1).
+    QuadratureSpec base_spec;
+    base_spec.parameter_count = 2;
+    RhsProgram& p = base_spec.prog;
+    p.t_reg = 0;
+    p.y0 = 1;
+    p.n_y = 1;
+    p.th0 = 2;
+    p.n_th = 2;
+    p.xr0 = 4;
+    p.n_xr = 0;
+    p.pool = {1.0, 2.0, stan::math::pi(), 0.5};
+    p.n_regs = 20;
+    p.code = {
+        {Program::CONST, 4, 0, 0, 0, 1},   // 1.0
+        {Program::CONST, 5, 1, 0, 0, 1},   // 2.0
+        {Program::CONST, 6, 2, 0, 0, 1},   // pi
+        {Program::MUL, 7, 5, 6, 0, 0},     // 2*pi
+        {Program::SQRT, 8, 7, 0, 0, 0},    // sqrt(2*pi)
+        {Program::MUL, 9, 8, 3, 0, 0},     // sqrt(2*pi)*sigma
+        {Program::DIV, 10, 4, 9, 0, 0},    // 1/(sqrt(2*pi)*sigma)
+        {Program::CONST, 11, 3, 0, 0, 1},  // 0.5
+        {Program::NEG, 12, 11, 0, 0, 0},   // -0.5
+        {Program::SUB, 13, 0, 2, 0, 0},    // x - mu
+        {Program::DIV, 14, 13, 3, 0, 0},   // (x - mu)/sigma
+        {Program::CONST, 15, 1, 0, 0, 1},  // 2.0
+        {Program::POW, 16, 14, 15, 0, 1},  // z^2
+        {Program::MUL, 17, 12, 16, 0, 0},  // -0.5*z^2
+        {Program::EXP, 18, 17, 0, 0, 0},   // exp(-0.5*z^2)
+        {Program::MUL, 19, 10, 18, 0, 0},  // pdf
+    };
+    p.out_regs = {19};
+    p.ok = true;
+    base_spec.direct_adj = make_rhs_adjoint_program(
+        base_spec.prog, &base_spec.direct_adj_why, /*y_active=*/false);
+    expect_true("quadrature direct_adj compiled cleanly",
+                (bool)base_spec.direct_adj && base_spec.direct_adj_why.empty());
+
+    const double inf = std::numeric_limits<double>::infinity();
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    struct BoundCase {
+      const char* name;
+      double a;
+      double b;
+    };
+    const std::vector<BoundCase> bounds = {
+        {"finite positive", 0.2, 1.7},    {"finite zero-crossing", -0.6, 1.4},
+        {"semi-inf pos start", 0.4, inf}, {"semi-inf neg start", -0.5, inf},
+        {"neg-inf pos end", -inf, 0.5},   {"neg-inf neg end", -inf, -0.3},
+        {"doubly infinite", -inf, inf},   {"equal finite", 0.5, 0.5},
+    };
+    const std::vector<std::pair<mir::QuadratureMethod, const char*>> methods = {
+        {mir::QuadratureMethod::Integrate1D, "Integrate1D"},
+        {mir::QuadratureMethod::DoubleExponential, "DoubleExponential"},
+        {mir::QuadratureMethod::GaussKronrod, "GaussKronrod"},
+    };
+
+    auto run_quad = [&](const QuadratureSpec& sp, KernelState* st,
+                        uint8_t variant, double a, double b,
+                        const std::vector<double>& th, bool vo, double* out_val,
+                        std::vector<double>* out_adj) {
+      double a_buf = a, b_buf = b;
+      std::vector<double> th_buf = th;
+      double out = 0.0;
+      std::vector<double> scratch(2 + th.size(), 0.0);
+      KernelCtx ctx;
+      ctx.n_in = 3;
+      ctx.in[0] = Desc{&a_buf, 1};
+      ctx.in[1] = Desc{&b_buf, 1};
+      ctx.in[2] = Desc{th_buf.data(), (int64_t)th_buf.size()};
+      ctx.out = Desc{&out, 1};
+      ctx.scratch = vo ? nullptr : scratch.data();
+      ctx.variant = SolverActivity{variant}.byte();
+      EvalState eval_state;
+      eval_state.values_only = vo;
+      ctx.udata = &sp;
+      ctx.state = st;
+      ctx.eval_state = &eval_state;
+      qk->forward(ctx);
+      *out_val = out;
+      if (!vo && variant != 0) {
+        std::vector<double> adj_a(1, 0.0), adj_b(1, 0.0),
+            adj_th(th.size(), 0.0);
+        ctx.in_adj[0] = Desc{adj_a.data(), 1};
+        ctx.in_adj[1] = Desc{adj_b.data(), 1};
+        ctx.in_adj[2] = Desc{adj_th.data(), (int64_t)adj_th.size()};
+        ctx.out_adj = 1.75;
+        qk->backward(ctx);
+        *out_adj = {adj_a[0], adj_b[0], adj_th[0], adj_th[1]};
+      } else {
+        out_adj->assign(4, 0.0);
+      }
+    };
+
+    for (const auto& [method, mname] : methods) {
+      QuadratureSpec direct_sp = base_spec;
+      direct_sp.method = method;
+      direct_sp.direct_adj_enabled = true;
+      QuadratureSpec oracle_sp = base_spec;
+      oracle_sp.method = method;
+      oracle_sp.direct_adj_enabled = false;
+      Op op;
+      op.opcode = OP_QUADRATURE;
+      std::unique_ptr<KernelState> state(qk->make_state(op, nullptr));
+
+      // Exercise all 8 activity masks and all bound geometries with state reuse
+      // across multiple (mu, sigma) points.
+      for (const auto& bc : bounds) {
+        for (uint8_t mask = 0; mask < 8; ++mask) {
+          const std::vector<double> th = {0.25 + 0.05 * mask,
+                                          0.85 + 0.04 * mask};
+          double vd = 0.0, vo = 0.0;
+          std::vector<double> ad, ao;
+          run_quad(direct_sp, state.get(), mask, bc.a, bc.b, th, false, &vd,
+                   &ad);
+          run_quad(oracle_sp, nullptr, mask, bc.a, bc.b, th, false, &vo, &ao);
+          const std::string tag = std::string(mname) + " " + bc.name +
+                                  " mask=" + std::to_string(mask);
+          expect_true(tag + " value bitwise matches oracle",
+                      bits(vd) == bits(vo));
+          expect_true(tag + " adjoints bitwise match oracle",
+                      bitwise_equal(ad, ao));
+        }
+      }
+
+      // values_only mode on active variant must skip sensitivities cleanly.
+      {
+        double vd = 0.0, vo = 0.0;
+        std::vector<double> ad, ao;
+        run_quad(direct_sp, state.get(), 0x7u, -0.3, inf, {0.1, 1.1}, true, &vd,
+                 &ad);
+        run_quad(oracle_sp, nullptr, 0x0u, -0.3, inf, {0.1, 1.1}, true, &vo,
+                 &ao);
+        expect_true(std::string(mname) + " values_only bitwise matches oracle",
+                    bits(vd) == bits(vo));
+      }
+
+      // Domain error parity: a > b, both +inf, NaN bound.
+      for (const auto& [ename, ea, eb] :
+           std::vector<std::tuple<const char*, double, double>>{
+               {"a > b", 2.0, 1.0},
+               {"both +inf", inf, inf},
+               {"NaN lower", qnan, 1.0}}) {
+        bool threw_d = false, threw_o = false;
+        double v = 0.0;
+        std::vector<double> a_out;
+        try {
+          run_quad(direct_sp, state.get(), 0x5u, ea, eb, {0.2, 0.9}, false, &v,
+                   &a_out);
+        } catch (const std::domain_error&) {
+          threw_d = true;
+        }
+        try {
+          run_quad(oracle_sp, nullptr, 0x5u, ea, eb, {0.2, 0.9}, false, &v,
+                   &a_out);
+        } catch (const std::domain_error&) {
+          threw_o = true;
+        }
+        expect_true(std::string(mname) + " domain error parity (" + ename + ")",
+                    threw_d && threw_o);
+      }
+    }
+
+    // 4-thread parallel execution sharing immutable QuadratureSpec.
+    {
+      QuadratureSpec shared_sp = base_spec;
+      shared_sp.method = mir::QuadratureMethod::DoubleExponential;
+      shared_sp.direct_adj_enabled = true;
+      QuadratureSpec oracle_sp = shared_sp;
+      oracle_sp.direct_adj_enabled = false;
+      std::atomic<int> thread_failures{0};
+      std::vector<std::thread> workers;
+      for (int tid = 0; tid < 4; ++tid) {
+        workers.emplace_back([&, tid]() {
+          stan::math::ChainableStack tape;
+          Op op;
+          op.opcode = OP_QUADRATURE;
+          std::unique_ptr<KernelState> local_state(qk->make_state(op, nullptr));
+          for (int iter = 0; iter < 12; ++iter) {
+            const double a = -0.4 + 0.13 * tid + 0.03 * iter;
+            const std::vector<double> th = {0.1 * tid - 0.05 * iter,
+                                            0.7 + 0.06 * tid + 0.02 * iter};
+            double vd = 0.0, vo = 0.0;
+            std::vector<double> ad, ao;
+            run_quad(shared_sp, local_state.get(), 0x5u, a, inf, th, false, &vd,
+                     &ad);
+            run_quad(oracle_sp, nullptr, 0x5u, a, inf, th, false, &vo, &ao);
+            if (bits(vd) != bits(vo) || !bitwise_equal(ad, ao))
+              thread_failures.fetch_add(1);
+          }
+        });
+      }
+      for (auto& w : workers) w.join();
+      expect_true("4-thread shared QuadratureSpec matches oracle bitwise",
+                  thread_failures.load() == 0);
+    }
   }
 
   Executor ex(std::move(cm.graph));

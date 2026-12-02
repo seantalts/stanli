@@ -96,7 +96,8 @@ RhsProgram compile_rhs(const mir::FunDef& f,
 // Programs with runtime control flow or another unsupported derivative opcode
 // return null and keep that oracle path.
 std::shared_ptr<const IslandProg> make_rhs_adjoint_program(
-    const RhsProgram& rhs, std::string* refusal = nullptr);
+    const RhsProgram& rhs, std::string* refusal = nullptr,
+    bool y_active = true);
 
 // A callback owns its registers for the solve, including deferred adjoint
 // callbacks. Copies own independent buffers; no storage survives thread exit.

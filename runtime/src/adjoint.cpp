@@ -52,31 +52,34 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
     return r >= 0 && len >= 0 && r <= n0 && len <= n0 - r;
   };
   bool control = false;
+  bool has_back_edge = false;
   std::vector<int> leaders{0};
   for (size_t pc = 0; pc < orig.size(); ++pc) {
     const auto& I = orig[pc];
     const bool jump = I.code == Program::JZ || I.code == Program::JMP;
     if (jump) {
-      // A flag per basic block suffices only when each block runs at most
-      // once. Back edges and malformed targets retain the existing replay.
-      if (I.dst <= static_cast<int>(pc) ||
-          I.dst > static_cast<int>(orig.size()))
-        return false;
+      if (I.dst < 0 || I.dst > static_cast<int>(orig.size())) return false;
+      if (I.dst <= static_cast<int>(pc)) has_back_edge = true;
       control = true;
       leaders.push_back(I.dst);
       leaders.push_back(static_cast<int>(pc + 1));
     }
-    if (I.code == Program::REJECT) {
+    if (I.code == Program::PRINT || I.code == Program::REJECT) {
       if (I.a < 0 || static_cast<size_t>(I.a) >= fwd.messages.size())
         return false;
       const auto& message = fwd.messages[I.a];
       if (message.value_reg.size() != message.value_len.size()) return false;
       for (size_t k = 0; k < message.value_reg.size(); ++k)
         if (!in_range(message.value_reg[k], message.value_len[k])) return false;
-      leaders.push_back(static_cast<int>(pc + 1));
+      if (I.code == Program::REJECT)
+        leaders.push_back(static_cast<int>(pc + 1));
     }
     if (program_spec_of(I).has(kProgramNoAdjoint) && !jump &&
-        I.code != Program::REJECT && I.code != Program::EXTREMA_RANGE)
+        I.code != Program::REJECT && I.code != Program::PRINT &&
+        I.code != Program::EXTREMA_RANGE)
+      return false;
+    if (I.code == Program::EXTREMA_RANGE &&
+        (I.len < 0 || !in_range(I.a, I.len)))
       return false;
     if (I.code == Program::DYN_INDEX &&
         !(I.len > 0 && I.a >= 0 && I.a <= n0 && I.c >= 0 && I.c <= n0 &&
@@ -124,37 +127,6 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
       if (!mark_write(i, orig[i].dst + k)) return false;
   }
 
-  // Registers whose adjoint cell has to stay their own. Two kinds:
-  // live-ins, which are harvested by register id; and a density's
-  // argument run, whose adjoints the backward walks as a range -- let a
-  // copy alias one element of that run onto some unrelated cell and the
-  // range stops being a range.
-  std::vector<char> no_alias((size_t)n0, 0);
-  for (const auto& li : p.ins) {
-    if (!in_range(li.reg, li.len)) return false;
-    for (int k = 0; k < li.len; ++k) {
-      if (li.reg + k >= n0) return false;
-      no_alias[(size_t)(li.reg + k)] = 1;
-    }
-  }
-  for (const auto& I : orig) {
-    if (I.code == Program::DENSITY && program_density_arity(I.len) > 3)
-      for (int k = 0; k < program_density_arity(I.len); ++k)
-        if (I.a + k >= 0 && I.a + k < n0) no_alias[(size_t)(I.a + k)] = 1;
-    if (I.code == Program::DYN_INDEX)
-      for (int k = 0; k < I.len; ++k) no_alias[(size_t)(I.a + I.c + k)] = 1;
-    if (I.code == Program::CALL) {
-      // The kernel's backward accumulates adjoints over whole ranges, so
-      // every CALL range keeps identity adjoint cells.
-      const Program::Call& call = fwd.calls[(size_t)I.a];
-      for (int j = 0; j < call.n_in; ++j)
-        for (int k = 0; k < call.in_len[j]; ++k)
-          no_alias[(size_t)(call.in[j] + k)] = 1;
-      for (int k = 0; k < call.out_len; ++k)
-        no_alias[(size_t)(call.out + k)] = 1;
-    }
-  }
-
   // An input range may coincide with a range output (`x = exp(x)`), but a
   // partial overlap would read a cell the adjoint loop has already cleared.
   auto overlaps = [](int x, int nx, int y, int ny) {
@@ -167,6 +139,10 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
     const ProgramOpSpec& spec = program_spec_of(I);
     const int reads = spec.has(kProgramNoInputs) ? 0 : 3;
     if (I.code == Program::DYN_INDEX) continue;
+    if (I.code == Program::EXTREMA_RANGE) {
+      if (I.len > 1 && overlaps(I.dst, 1, I.a, I.len)) return false;
+      continue;
+    }
     if (I.code == Program::DENSITY && program_density_arity(I.len) > 3 &&
         !in_range(I.a, program_density_arity(I.len)))
       return false;
@@ -216,225 +192,509 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
     }
   }
 
-  // An unsupported extrema derivative is harmless when its result only
-  // reaches guards. Reverse dependence is deliberately conservative across
-  // overwrites: never killing a live register can only cause extra refusal.
-  std::vector<unsigned char> needed(static_cast<size_t>(n0), 0);
-  for (int r : p.out_regs) {
+  for (const auto& li : p.ins)
+    if (!in_range(li.reg, li.len)) return false;
+  for (int r : p.out_regs)
     if (!in_range(r, 1)) return false;
-    needed[r] = 1;
-  }
+
   const auto comparison = [](Program::Code code) {
     return code == Program::GT || code == Program::GE || code == Program::LT ||
            code == Program::LE || code == Program::EQ || code == Program::NE ||
            (code >= Program::IMOD && code <= Program::IABS);
   };
-  for (size_t pc = orig.size(); pc-- > 0;) {
-    const auto& I = orig[pc];
-    if (I.code == Program::CALL) {
-      const auto& call = fwd.calls[static_cast<size_t>(I.a)];
-      bool used = false;
-      for (int k = 0; k < call.out_len; ++k) used |= needed[call.out + k];
-      if (used)
-        for (int j = 0; j < call.n_in; ++j)
-          for (int k = 0; k < call.in_len[j]; ++k) needed[call.in[j] + k] = 1;
-      continue;
-    }
-    bool used = false;
-    for (int k = 0; k < program_output_len(I); ++k) used |= needed[I.dst + k];
-    if (!used || comparison(I.code)) continue;
-    if (I.code == Program::EXTREMA_RANGE) return false;
-    if (I.code == Program::DENSITY && program_density_arity(I.len) > 3) {
-      for (int k = 0; k < program_density_arity(I.len); ++k)
-        needed[I.a + k] = 1;
-      continue;
-    }
-    if (I.code == Program::DYN_INDEX) {
-      for (int k = 0; k < I.len; ++k) needed[I.a + I.c + k] = 1;
-      continue;
-    }
-    for (int k = 0; k < 3; ++k)
-      if (program_reads(I, k)) {
-        const int r = k == 0 ? I.a : (k == 1 ? I.b : I.c);
-        for (int j = 0; j < program_input_len(I, k); ++j) needed[r + j] = 1;
-      }
-  }
-
-  std::vector<int> block(orig.size(), 0);
-  int nblocks = 0;
-  if (control) {
-    // Definite initialization over the forward DAG also proves that a
-    // conditional single-writer copy dominates every use of its value. This
-    // preserves the existing adjoint-cell sharing rule on untaken paths.
-    if (n0 <= 0) return false;
-    std::vector<int> tracked((size_t)n0, 0);
-    for (const auto& in : p.ins) {
-      if (!in_range(in.reg, in.len)) return false;
-      std::fill_n(tracked.begin() + in.reg, in.len, -1);
-    }
-    int m = 0;
-    for (int& t : tracked) t = t < 0 ? -1 : m++;
-    const size_t words = (static_cast<size_t>(m) + 63) / 64;
-    using Bits = std::vector<uint64_t>;
-    Bits values(words, 0);
-    bool live = true;
-    std::unordered_map<size_t, Bits> pending;
-    const auto propagate = [&](size_t target) {
-      auto [it, fresh] = pending.try_emplace(target, values);
-      if (fresh) return;
-      for (size_t w = 0; w < words; ++w) it->second[w] &= values[w];
-    };
-    const auto arrive = [&](size_t pc) {
-      auto it = pending.find(pc);
-      if (it == pending.end()) return;
-      if (live) {
-        for (size_t w = 0; w < words; ++w) values[w] &= it->second[w];
-      } else {
-        values = std::move(it->second);
-        live = true;
-      }
-      pending.erase(it);
-    };
-    const auto is_defined = [&](int t) {
-      return (values[(size_t)t / 64] >> (t % 64)) & 1u;
-    };
-    for (size_t pc = 0; pc < orig.size(); ++pc) {
-      arrive(pc);
-      if (!live) continue;
-      const auto& I = orig[pc];
-      const auto available = [&](int r, int len) {
-        if (!in_range(r, len)) return false;
-        for (int k = 0; k < len; ++k)
-          if (tracked[(size_t)(r + k)] >= 0 &&
-              !is_defined(tracked[(size_t)(r + k)]))
-            return false;
-        return true;
-      };
-      const auto define = [&](int r, int len) {
-        for (int k = 0; k < len; ++k) {
-          const int t = tracked[(size_t)(r + k)];
-          if (t >= 0) values[(size_t)t / 64] |= uint64_t{1} << (t % 64);
-        }
-      };
-      if (I.code == Program::CALL) {
-        const auto& call = fwd.calls[static_cast<size_t>(I.a)];
-        for (int k = 0; k < call.n_in; ++k)
-          if (!available(call.in[k], call.in_len[k])) return false;
-        if (call.out_len) define(call.out, call.out_len);
-        if (call.scratch_len) define(call.scratch, call.scratch_len);
-      } else {
-        if (I.code == Program::DENSITY && program_density_arity(I.len) > 3) {
-          if (!available(I.a, program_density_arity(I.len))) return false;
-        } else if (I.code == Program::DYN_INDEX) {
-          if (!available(I.a + I.c, I.len) || !available(I.b, 1)) return false;
-        } else {
-          for (int k = 0; k < 3; ++k)
-            if (program_reads(I, k) &&
-                !available(k == 0 ? I.a : (k == 1 ? I.b : I.c),
-                           program_input_len(I, k)))
-              return false;
-        }
-        const int width = program_output_len(I);
-        if (width) define(I.dst, width);
-      }
-      if (I.code == Program::REJECT) {
-        const auto& message = fwd.messages[I.a];
-        for (size_t k = 0; k < message.value_reg.size(); ++k)
-          if (!available(message.value_reg[k], message.value_len[k]))
-            return false;
-        live = false;
-        continue;
-      }
-      if (I.code == Program::JZ || I.code == Program::JMP)
-        propagate(static_cast<size_t>(I.dst));
-      if (I.code == Program::JMP) live = false;
-    }
-    arrive(orig.size());
-    if (!live) return false;
-    for (int r : p.out_regs)
-      if (tracked[(size_t)r] >= 0 && !is_defined(tracked[(size_t)r]))
-        return false;
-    leaders.push_back(static_cast<int>(orig.size()));
-    std::sort(leaders.begin(), leaders.end());
-    leaders.erase(std::unique(leaders.begin(), leaders.end()), leaders.end());
-    nblocks = static_cast<int>(leaders.size()) - 1;
-    for (int b = 0; b < nblocks; ++b)
-      std::fill(block.begin() + leaders[b], block.begin() + leaders[b + 1], b);
-  }
 
   // Which registers carry a parameter: seeded from the live-ins the carver
-  // marked active, grown forwards. A density argument outside that set gets
-  // no partial (program_density.hpp) -- its adjoint cell reaches nothing the
-  // executor reads. Read at the density rather than after the sweep, because
-  // registers are cells: one holding data here may hold a parameter later.
+  // marked active, grown forwards (to a fixed point when loops exist).
+  // A density argument outside that set gets no partial (program_density.hpp)
+  // -- its adjoint cell reaches nothing the executor reads. For acyclic
+  // programs this is read in a single forward sweep so a register holding data
+  // early and a parameter later stays narrow at the early density.
   std::vector<uint8_t> dmask(orig.size(), 0xf);
-  // The same set narrows the input adjoints of the calls whose backward
-  // skips a null input adjoint and whose variant says nothing about which
-  // inputs are active. These are the masks that ProgramCompiler fixes per
-  // opcode, so a data container read by index gets no adjoint.
   std::vector<uint8_t> cmask(orig.size(), 0x3f);
   const auto narrows = [](uint16_t opcode) {
     return opcode == OP_INDEX_DYNAMIC || opcode == OP_SET_INDEX_DYNAMIC ||
            opcode == OP_DOT || opcode == OP_GROUP_DOT || opcode == OP_SUM_VEC;
   };
+  std::vector<char> active((size_t)n0, 0);
+  for (const auto& li : p.ins)
+    if (li.active)
+      for (int k = 0; k < li.len; ++k) active[(size_t)(li.reg + k)] = 1;
   {
-    std::vector<char> active((size_t)n0, 0);
-    for (const auto& li : p.ins)
-      if (li.active)
-        for (int k = 0; k < li.len; ++k) active[(size_t)(li.reg + k)] = 1;
-    bool any = false;
-    auto read = [&](int r, int len) {
-      for (int k = 0; k < len && !any; ++k)
-        if (active[(size_t)(r + k)]) any = true;
-    };
-    auto write = [&](int r, int len) {
-      for (int k = 0; k < len; ++k) active[(size_t)(r + k)] = 1;
-    };
-    for (size_t i = 0; i < orig.size(); ++i) {
-      const Program::Instr& I = orig[i];
-      any = false;
-      if (I.code == Program::CALL) {
-        const Program::Call& call = fwd.calls[(size_t)I.a];
-        uint8_t m = 0;
-        for (int j = 0; j < call.n_in; ++j) {
-          const bool before = any;
-          any = false;
-          read(call.in[j], call.in_len[j]);
-          if (any) m |= (uint8_t)(1u << j);
-          any = any || before;
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      bool any = false;
+      auto read = [&](int r, int len) {
+        for (int k = 0; k < len && !any; ++k)
+          if (active[(size_t)(r + k)]) any = true;
+      };
+      auto write = [&](int r, int len) {
+        for (int k = 0; k < len; ++k)
+          if (!active[(size_t)(r + k)]) {
+            active[(size_t)(r + k)] = 1;
+            changed = true;
+          }
+      };
+      for (size_t i = 0; i < orig.size(); ++i) {
+        const Program::Instr& I = orig[i];
+        any = false;
+        if (I.code == Program::CALL) {
+          const Program::Call& call = fwd.calls[(size_t)I.a];
+          uint8_t m = 0;
+          for (int j = 0; j < call.n_in; ++j) {
+            const bool before = any;
+            any = false;
+            read(call.in[j], call.in_len[j]);
+            if (any) m |= (uint8_t)(1u << j);
+            any = any || before;
+          }
+          if (narrows(call.opcode)) cmask[i] = m;
+          if (!any) continue;
+          write(call.out, call.out_len);
+          write(call.scratch, call.scratch_len);
+          continue;
         }
-        if (narrows(call.opcode)) cmask[i] = m;
-        if (!any) continue;
-        write(call.out, call.out_len);
-        write(call.scratch, call.scratch_len);
-        continue;
-      }
-      const ProgramOpSpec& spec = program_spec_of(I);
-      if (spec.has(kProgramNoInputs)) continue;
-      if (I.code == Program::DENSITY) {
-        const int ar = program_density_arity(I.len);
-        unsigned m = 0;
-        for (int k = 0; k < ar; ++k) {
-          const int r =
-              ar > 3 ? I.a + k : (k == 0 ? I.a : (k == 1 ? I.b : I.c));
-          if (active[(size_t)r]) m |= 1u << k;
+        const ProgramOpSpec& spec = program_spec_of(I);
+        if (spec.has(kProgramNoInputs) || comparison(I.code)) continue;
+        if (I.code == Program::EXTREMA_RANGE) {
+          if (I.len > 0 && (I.c & kProgramExtremaScalar) != 0 &&
+              (I.c & kProgramExtremaInteger) == 0) {
+            read(I.a, I.len);
+            if (any) write(I.dst, 1);
+          }
+          continue;
         }
-        dmask[i] = (uint8_t)m;
-        any = m != 0;
-      } else if (I.code == Program::DYN_INDEX) {
-        read(I.a + I.c, I.len);
-      } else {
-        read(I.a, program_input_len(I, 0));
-        if (spec.has(kProgramReadB)) read(I.b, program_input_len(I, 1));
-        if (spec.has(kProgramReadC)) read(I.c, program_input_len(I, 2));
+        if (I.code == Program::DENSITY) {
+          const int ar = program_density_arity(I.len);
+          unsigned m = 0;
+          for (int k = 0; k < ar; ++k) {
+            const int r =
+                ar > 3 ? I.a + k : (k == 0 ? I.a : (k == 1 ? I.b : I.c));
+            if (active[(size_t)r]) m |= 1u << k;
+          }
+          dmask[i] = (uint8_t)m;
+          any = m != 0;
+        } else if (I.code == Program::DYN_INDEX) {
+          read(I.a + I.c, I.len);
+        } else {
+          read(I.a, program_input_len(I, 0));
+          if (spec.has(kProgramReadB)) read(I.b, program_input_len(I, 1));
+          if (spec.has(kProgramReadC)) read(I.c, program_input_len(I, 2));
+        }
+        if (any) write(I.dst, program_output_len(I));
       }
-      if (any) write(I.dst, program_output_len(I));
+      if (!has_back_edge) break;
     }
   }
   // STANLI_NO_DENSITY_MASK=1 binds every density argument as a recorder
   // scalar again, which is the comparison the masks have to survive.
   if (debug_env("STANLI_NO_DENSITY_MASK"))
     std::fill(dmask.begin(), dmask.end(), (uint8_t)0xf);
+
+  // Reverse dependence is deliberately conservative across overwrites: never
+  // killing a live register can only cause extra refusal. Scalar EXTREMA_RANGE
+  // has an exact argmax/argmin reverse rule; non-scalar EXTREMA_RANGE over an
+  // active source has no generated derivative and still refuses when needed.
+  std::vector<unsigned char> needed(static_cast<size_t>(n0), 0);
+  for (int r : p.out_regs) needed[r] = 1;
+  {
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      auto mark_need = [&](int r) {
+        if (!needed[(size_t)r]) {
+          needed[(size_t)r] = 1;
+          changed = true;
+        }
+      };
+      for (size_t pc = orig.size(); pc-- > 0;) {
+        const auto& I = orig[pc];
+        if (I.code == Program::CALL) {
+          const auto& call = fwd.calls[static_cast<size_t>(I.a)];
+          bool used = false;
+          for (int k = 0; k < call.out_len; ++k) used |= needed[call.out + k];
+          if (used)
+            for (int j = 0; j < call.n_in; ++j)
+              for (int k = 0; k < call.in_len[j]; ++k)
+                mark_need(call.in[j] + k);
+          continue;
+        }
+        bool used = false;
+        for (int k = 0; k < program_output_len(I); ++k)
+          used |= needed[I.dst + k];
+        if (!used || comparison(I.code)) continue;
+        if (I.code == Program::EXTREMA_RANGE) {
+          if (I.len == 0 || (I.c & kProgramExtremaInteger) != 0) continue;
+          if ((I.c & kProgramExtremaScalar) != 0) {
+            for (int k = 0; k < I.len; ++k) mark_need(I.a + k);
+            continue;
+          }
+          for (int k = 0; k < I.len; ++k)
+            if (active[(size_t)(I.a + k)]) return false;
+          continue;
+        }
+        if (I.code == Program::DENSITY && program_density_arity(I.len) > 3) {
+          for (int k = 0; k < program_density_arity(I.len); ++k)
+            mark_need(I.a + k);
+          continue;
+        }
+        if (I.code == Program::DYN_INDEX) {
+          for (int k = 0; k < I.len; ++k) mark_need(I.a + I.c + k);
+          continue;
+        }
+        for (int k = 0; k < 3; ++k)
+          if (program_reads(I, k)) {
+            const int r = k == 0 ? I.a : (k == 1 ? I.b : I.c);
+            for (int j = 0; j < program_input_len(I, k); ++j) mark_need(r + j);
+          }
+      }
+      if (!has_back_edge) break;
+    }
+  }
+  std::vector<unsigned char> active_extrema(orig.size(), 0);
+  for (size_t i = 0; i < orig.size(); ++i) {
+    const auto& I = orig[i];
+    if (I.code != Program::EXTREMA_RANGE || I.len <= 0 || !needed[I.dst] ||
+        (I.c & kProgramExtremaScalar) == 0 ||
+        (I.c & kProgramExtremaInteger) != 0)
+      continue;
+    for (int k = 0; k < I.len; ++k)
+      if (active[(size_t)(I.a + k)]) {
+        active_extrema[i] = 1;
+        break;
+      }
+  }
+
+  // Registers whose adjoint cell has to stay their own. Two kinds:
+  // live-ins, which are harvested by register id; and a density's,
+  // DYN_INDEX's, active EXTREMA_RANGE's, or CALL's argument run, whose
+  // adjoints the backward walks as a contiguous range.
+  std::vector<char> no_alias((size_t)n0, 0);
+  for (const auto& li : p.ins) {
+    for (int k = 0; k < li.len; ++k) no_alias[(size_t)(li.reg + k)] = 1;
+  }
+  for (size_t i = 0; i < orig.size(); ++i) {
+    const auto& I = orig[i];
+    if (I.code == Program::DENSITY && program_density_arity(I.len) > 3)
+      for (int k = 0; k < program_density_arity(I.len); ++k)
+        if (I.a + k >= 0 && I.a + k < n0) no_alias[(size_t)(I.a + k)] = 1;
+    if (I.code == Program::DYN_INDEX)
+      for (int k = 0; k < I.len; ++k) no_alias[(size_t)(I.a + I.c + k)] = 1;
+    if (active_extrema[i])
+      for (int k = 0; k < I.len; ++k) no_alias[(size_t)(I.a + k)] = 1;
+    if (I.code == Program::CALL) {
+      // The kernel's backward accumulates adjoints over whole ranges, so
+      // every CALL range keeps identity adjoint cells.
+      const Program::Call& call = fwd.calls[(size_t)I.a];
+      for (int j = 0; j < call.n_in; ++j)
+        for (int k = 0; k < call.in_len[j]; ++k)
+          no_alias[(size_t)(call.in[j] + k)] = 1;
+      for (int k = 0; k < call.out_len; ++k)
+        no_alias[(size_t)(call.out + k)] = 1;
+    }
+  }
+
+  std::vector<int> block(orig.size(), 0);
+  int nblocks = 0;
+  std::vector<unsigned char> reachable;
+  std::vector<unsigned char> in_cycle;
+  std::vector<std::vector<uint64_t>> after_block_writes;
+  if (control) {
+    if (n0 <= 0) return false;
+    leaders.push_back(static_cast<int>(orig.size()));
+    std::sort(leaders.begin(), leaders.end());
+    leaders.erase(std::unique(leaders.begin(), leaders.end()), leaders.end());
+    nblocks = static_cast<int>(leaders.size()) - 1;
+    for (int b = 0; b < nblocks; ++b)
+      std::fill(block.begin() + leaders[b], block.begin() + leaders[b + 1], b);
+
+    const auto leader_to_block = [&](int pc) -> int {
+      if (pc == static_cast<int>(orig.size())) return nblocks;
+      return block[(size_t)pc];
+    };
+    std::vector<std::vector<int>> succ((size_t)nblocks);
+    std::vector<std::vector<int>> pred((size_t)(nblocks + 1));
+    for (int b = 0; b < nblocks; ++b) {
+      const auto& last = orig[(size_t)(leaders[b + 1] - 1)];
+      if (last.code == Program::JMP) {
+        const int to = leader_to_block(last.dst);
+        succ[(size_t)b].push_back(to);
+        pred[(size_t)to].push_back(b);
+      } else if (last.code == Program::JZ) {
+        const int to = leader_to_block(last.dst);
+        const int fall = b + 1;
+        succ[(size_t)b].push_back(to);
+        pred[(size_t)to].push_back(b);
+        if (fall != to) {
+          succ[(size_t)b].push_back(fall);
+          pred[(size_t)fall].push_back(b);
+        }
+      } else if (last.code != Program::REJECT) {
+        const int fall = b + 1;
+        succ[(size_t)b].push_back(fall);
+        pred[(size_t)fall].push_back(b);
+      }
+    }
+    reachable.assign((size_t)(nblocks + 1), 0);
+    {
+      std::vector<int> work{0};
+      reachable[0] = 1;
+      for (size_t q = 0; q < work.size(); ++q) {
+        const int cur = work[q];
+        if (cur == nblocks) continue;
+        for (int next : succ[(size_t)cur])
+          if (!reachable[(size_t)next]) {
+            reachable[(size_t)next] = 1;
+            work.push_back(next);
+          }
+      }
+    }
+    if (!reachable[(size_t)nblocks]) return false;
+
+    std::vector<int> tracked((size_t)n0, 0);
+    for (const auto& in : p.ins)
+      std::fill_n(tracked.begin() + in.reg, in.len, -1);
+    int m = 0;
+    for (int& t : tracked) t = t < 0 ? -1 : m++;
+    const size_t words = (static_cast<size_t>(m) + 63) / 64;
+    using Bits = std::vector<uint64_t>;
+    const auto instr_reads_ok = [&](const Program::Instr& I,
+                                    const Bits& bits) -> bool {
+      const auto available = [&](int r, int len) {
+        if (!in_range(r, len)) return false;
+        for (int k = 0; k < len; ++k) {
+          const int t = tracked[(size_t)(r + k)];
+          if (t >= 0 && !((bits[(size_t)t / 64] >> (t % 64)) & 1u))
+            return false;
+        }
+        return true;
+      };
+      if (I.code == Program::CALL) {
+        const auto& call = fwd.calls[static_cast<size_t>(I.a)];
+        for (int k = 0; k < call.n_in; ++k)
+          if (!available(call.in[k], call.in_len[k])) return false;
+        return true;
+      }
+      if (I.code == Program::PRINT || I.code == Program::REJECT) {
+        const auto& message = fwd.messages[I.a];
+        for (size_t k = 0; k < message.value_reg.size(); ++k)
+          if (!available(message.value_reg[k], message.value_len[k]))
+            return false;
+        return true;
+      }
+      if (I.code == Program::EXTREMA_RANGE) return available(I.a, I.len);
+      if (I.code == Program::DENSITY && program_density_arity(I.len) > 3)
+        return available(I.a, program_density_arity(I.len));
+      if (I.code == Program::DYN_INDEX)
+        return available(I.a + I.c, I.len) && available(I.b, 1);
+      for (int k = 0; k < 3; ++k)
+        if (program_reads(I, k) &&
+            !available(k == 0 ? I.a : (k == 1 ? I.b : I.c),
+                       program_input_len(I, k)))
+          return false;
+      return true;
+    };
+    const auto instr_define = [&](const Program::Instr& I, Bits& bits) {
+      const auto define = [&](int r, int len) {
+        for (int k = 0; k < len; ++k) {
+          const int t = tracked[(size_t)(r + k)];
+          if (t >= 0) bits[(size_t)t / 64] |= uint64_t{1} << (t % 64);
+        }
+      };
+      if (I.code == Program::CALL) {
+        const auto& call = fwd.calls[static_cast<size_t>(I.a)];
+        if (call.out_len) define(call.out, call.out_len);
+        if (call.scratch_len) define(call.scratch, call.scratch_len);
+      } else {
+        const int width = program_output_len(I);
+        if (width) define(I.dst, width);
+      }
+    };
+
+    if (!has_back_edge) {
+      // Definite initialization over the forward DAG also proves that a
+      // conditional single-writer copy dominates every use of its value. This
+      // preserves the existing adjoint-cell sharing rule on untaken paths.
+      Bits values(words, 0);
+      bool live = true;
+      std::unordered_map<size_t, Bits> pending;
+      const auto propagate = [&](size_t target) {
+        auto [it, fresh] = pending.try_emplace(target, values);
+        if (fresh) return;
+        for (size_t w = 0; w < words; ++w) it->second[w] &= values[w];
+      };
+      const auto arrive = [&](size_t pc) {
+        auto it = pending.find(pc);
+        if (it == pending.end()) return;
+        if (live) {
+          for (size_t w = 0; w < words; ++w) values[w] &= it->second[w];
+        } else {
+          values = std::move(it->second);
+          live = true;
+        }
+        pending.erase(it);
+      };
+      for (size_t pc = 0; pc < orig.size(); ++pc) {
+        arrive(pc);
+        if (!live) continue;
+        const auto& I = orig[pc];
+        if (!instr_reads_ok(I, values)) return false;
+        instr_define(I, values);
+        if (I.code == Program::REJECT) {
+          live = false;
+          continue;
+        }
+        if (I.code == Program::JZ || I.code == Program::JMP)
+          propagate(static_cast<size_t>(I.dst));
+        if (I.code == Program::JMP) live = false;
+      }
+      arrive(orig.size());
+      if (!live) return false;
+      for (int r : p.out_regs) {
+        const int t = tracked[(size_t)r];
+        if (t >= 0 && !((values[(size_t)t / 64] >> (t % 64)) & 1u))
+          return false;
+      }
+    } else {
+      // Exact CFG must-definite-initialization across loops/back-edges.
+      std::vector<Bits> block_def((size_t)nblocks, Bits(words, 0));
+      for (int b = 0; b < nblocks; ++b)
+        for (int pc = leaders[b]; pc < leaders[b + 1]; ++pc)
+          instr_define(orig[(size_t)pc], block_def[(size_t)b]);
+      std::vector<Bits> in_bits((size_t)(nblocks + 1), Bits(words, 0));
+      std::vector<Bits> out_bits((size_t)nblocks, Bits(words, ~uint64_t{0}));
+      out_bits[0] = block_def[0];
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (int b = 1; b <= nblocks; ++b) {
+          if (!reachable[(size_t)b]) continue;
+          Bits incoming(words, ~uint64_t{0});
+          bool any_pred = false;
+          for (int p_blk : pred[(size_t)b]) {
+            if (!reachable[(size_t)p_blk]) continue;
+            any_pred = true;
+            for (size_t w = 0; w < words; ++w)
+              incoming[w] &= out_bits[(size_t)p_blk][w];
+          }
+          if (!any_pred) std::fill(incoming.begin(), incoming.end(), 0);
+          if (incoming != in_bits[(size_t)b]) {
+            in_bits[(size_t)b] = incoming;
+            changed = true;
+          }
+          if (b < nblocks) {
+            Bits next_out = incoming;
+            for (size_t w = 0; w < words; ++w)
+              next_out[w] |= block_def[(size_t)b][w];
+            if (next_out != out_bits[(size_t)b]) {
+              out_bits[(size_t)b] = std::move(next_out);
+              changed = true;
+            }
+          }
+        }
+      }
+      for (int b = 0; b < nblocks; ++b) {
+        if (!reachable[(size_t)b]) continue;
+        Bits cur = in_bits[(size_t)b];
+        for (int pc = leaders[b]; pc < leaders[b + 1]; ++pc) {
+          if (!instr_reads_ok(orig[(size_t)pc], cur)) return false;
+          instr_define(orig[(size_t)pc], cur);
+        }
+      }
+      for (int r : p.out_regs) {
+        const int t = tracked[(size_t)r];
+        if (t >= 0 &&
+            !((in_bits[(size_t)nblocks][(size_t)t / 64] >> (t % 64)) & 1u))
+          return false;
+      }
+
+      // Compute block reachability and cyclic blocks (blocks that can execute
+      // more than once). A cyclic block is admitted iff it executes no CALL
+      // and writes zero active registers anywhere in the cycle.
+      in_cycle.assign((size_t)nblocks, 0);
+      const size_t reg_words = (static_cast<size_t>(n0) + 63) / 64;
+      std::vector<Bits> block_writes((size_t)nblocks, Bits(reg_words, 0));
+      for (int b = 0; b < nblocks; ++b) {
+        for (int pc = leaders[b]; pc < leaders[b + 1]; ++pc) {
+          const auto& I = orig[(size_t)pc];
+          if (I.code == Program::CALL) {
+            const auto& call = fwd.calls[(size_t)I.a];
+            for (int k = 0; k < call.out_len; ++k) {
+              const int r = call.out + k;
+              block_writes[(size_t)b][(size_t)r / 64] |= uint64_t{1}
+                                                         << (r % 64);
+            }
+            for (int k = 0; k < call.scratch_len; ++k) {
+              const int r = call.scratch + k;
+              block_writes[(size_t)b][(size_t)r / 64] |= uint64_t{1}
+                                                         << (r % 64);
+            }
+          } else {
+            const int wl = program_output_len(I);
+            for (int k = 0; k < wl; ++k) {
+              const int r = I.dst + k;
+              block_writes[(size_t)b][(size_t)r / 64] |= uint64_t{1}
+                                                         << (r % 64);
+            }
+          }
+        }
+      }
+      after_block_writes.assign((size_t)nblocks, Bits(reg_words, 0));
+      for (int b = 0; b < nblocks; ++b) {
+        if (!reachable[(size_t)b]) continue;
+        std::vector<unsigned char> seen((size_t)nblocks, 0);
+        std::vector<int> work;
+        for (int next : succ[(size_t)b]) {
+          if (next < nblocks && !seen[(size_t)next]) {
+            seen[(size_t)next] = 1;
+            work.push_back(next);
+          }
+        }
+        for (size_t q = 0; q < work.size(); ++q) {
+          const int cur = work[q];
+          for (size_t w = 0; w < reg_words; ++w)
+            after_block_writes[(size_t)b][w] |= block_writes[(size_t)cur][w];
+          for (int next : succ[(size_t)cur]) {
+            if (next < nblocks && !seen[(size_t)next]) {
+              seen[(size_t)next] = 1;
+              work.push_back(next);
+            }
+          }
+        }
+        if (seen[(size_t)b]) in_cycle[(size_t)b] = 1;
+      }
+      for (int b = 0; b < nblocks; ++b) {
+        if (!in_cycle[(size_t)b]) continue;
+        for (int pc = leaders[b]; pc < leaders[b + 1]; ++pc) {
+          const auto& I = orig[(size_t)pc];
+          if (I.code == Program::CALL) return false;
+          const int wl = program_output_len(I);
+          for (int k = 0; k < wl; ++k)
+            if (active[(size_t)(I.dst + k)]) return false;
+        }
+      }
+    }
+  }
+
+  auto overwritten_after = [&](int i, int r) -> bool {
+    if (!has_back_edge) return last_write[(size_t)r] > i;
+    const int b = block[(size_t)i];
+    if ((after_block_writes[(size_t)b][(size_t)r / 64] >> (r % 64)) & 1u)
+      return true;
+    for (int j = i + 1; j < leaders[b + 1]; ++j) {
+      const auto& J = orig[(size_t)j];
+      if (J.code == Program::CALL) {
+        const auto& call = fwd.calls[(size_t)J.a];
+        if ((r >= call.out && r < call.out + call.out_len) ||
+            (r >= call.scratch && r < call.scratch + call.scratch_len))
+          return true;
+      } else {
+        const int wl = program_output_len(J);
+        if (wl > 0 && r >= J.dst && r < J.dst + wl) return true;
+      }
+    }
+    return false;
+  };
 
   std::vector<Program::Instr> ncode;
   ncode.reserve(orig.size());
@@ -453,6 +713,7 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
   // differently, which shows up as a last-bit disagreement in programs that
   // copy a long state vector on every step.
   auto aliasable = [&](const Program::Instr& I, int i) {
+    if (has_back_edge && in_cycle[(size_t)block[(size_t)i]]) return false;
     if (I.code != Program::MOV && I.code != Program::MOVR) return false;
     const int len = I.code == Program::MOV ? 1 : I.len;
     if (len <= 0) return false;
@@ -465,23 +726,34 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
       if (last_write[(size_t)(I.dst + k)] != i) return false;
       // The source must not be rewritten later, or the two registers stop
       // holding the same value while sharing one adjoint.
-      if (last_write[(size_t)(I.a + k)] > i) return false;
+      if (overwritten_after(i, I.a + k)) return false;
       if (no_alias[(size_t)(I.dst + k)]) return false;
     }
     return true;
   };
 
   auto produces_adjoint = [&](const Program::Instr& I, int i) {
+    if (control && !reachable[(size_t)block[(size_t)i]]) return false;
+    if (has_back_edge && in_cycle[(size_t)block[(size_t)i]]) return false;
     if (I.code == Program::CALL) return true;
     if (aliasable(I, i)) return false;
     const int wl = program_output_len(I);
     if (wl == 0) return false;
+    if (!keep_every_clear) {
+      bool any_active_dst = false;
+      for (int k = 0; k < wl; ++k)
+        if (active[(size_t)(I.dst + k)]) {
+          any_active_dst = true;
+          break;
+        }
+      if (!any_active_dst) return false;
+    }
     const ProgramOpSpec& spec = program_spec_of(I);
     const bool only_clear =
         spec.has(kProgramNoInputs) ||
         (I.code >= Program::GT && I.code <= Program::NE) ||
         (I.code >= Program::IMOD && I.code <= Program::IABS) ||
-        I.code == Program::EXTREMA_RANGE;
+        (I.code == Program::EXTREMA_RANGE && !active_extrema[(size_t)i]);
     if (!keep_every_clear && only_clear) {
       bool private_first = true;
       for (int k = 0; k < wl; ++k)
@@ -564,8 +836,7 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
   // after i; the copy is one MOVR and the backward reads it instead.
   auto save_range = [&](int r, int len, int i) {
     bool need = false;
-    for (int k = 0; k < len && !need; ++k)
-      need = last_write[(size_t)(r + k)] > i;
+    for (int k = 0; k < len && !need; ++k) need = overwritten_after(i, r + k);
     return checkpoint(r, len, need);
   };
 
@@ -584,6 +855,13 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
       }
     }
     if (I.code == Program::CALL) {
+      if (!produces_adjoint(I, i)) {
+        Program::Instr F = I;
+        F.a = static_cast<int32_t>(bound_calls.size());
+        bound_calls.push_back(fwd.calls[(size_t)I.a]);
+        ncode.push_back(F);
+        continue;
+      }
       Program::Call call = fwd.calls[(size_t)I.a];
       call.input_adjoint_mask &= cmask[(size_t)i];
       // Metadata describes the registered implementation, not an arbitrary
@@ -616,12 +894,14 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
       ap.code.push_back(A);
       continue;
     }
-    if (aliasable(I, i)) {
+    if (!produces_adjoint(I, i)) {
       ncode.push_back(I);
-      continue;  // no adjoint instruction: the cells are already shared
+      continue;
     }
     AdjInstr A;
-    A.code = I.code == Program::EXTREMA_RANGE ? Program::CONST : I.code;
+    A.code = (I.code == Program::EXTREMA_RANGE && !active_extrema[(size_t)i])
+                 ? Program::CONST
+                 : I.code;
     A.mask = dmask[(size_t)i];
     A.dst = I.dst;
     A.a = I.a;
@@ -643,12 +923,13 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
     // one does.
     auto save_before = [&](int r, int len) {
       bool need = r < I.dst + wl && I.dst < r + len;
-      for (int k = 0; k < len && !need; ++k)
-        need = last_write[(size_t)(r + k)] > i;
+      for (int k = 0; k < len && !need; ++k) need = overwritten_after(i, r + k);
       return checkpoint(r, len, need);
     };
     const ProgramOpSpec& spec = program_spec_of(I);
-    if (I.code == Program::DENSITY) {
+    if (I.code == Program::EXTREMA_RANGE) {
+      if (active_extrema[(size_t)i]) A.va = save_before(I.a, I.len);
+    } else if (I.code == Program::DENSITY) {
       const int ar = program_density_arity(I.len);
       if (ar > 3) {
         A.va = save_before(I.a, ar);
@@ -668,16 +949,6 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
 
     ncode.push_back(I);
 
-    // Nothing is written, and compact_program leaves such an instruction's
-    // `dst` in the numbering it had before compaction.
-    if (wl == 0) continue;
-
-    // These rules only clear an adjoint. At a private register's first
-    // definition there is no earlier value to differentiate, so that final
-    // clear has no reader. Live-ins and shared cells retain their clears;
-    // each invocation starts with a zeroed adjoint file.
-    if (!produces_adjoint(I, i)) continue;
-
     // An output value is needed as this instruction LEFT it, so only a
     // later overwrite can lose it.
     if (spec.has(kProgramSaveOut)) A.vd = save_range(I.dst, wl, i);
@@ -687,7 +958,9 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
     // contiguous copies, so this holds, and refusing is cheaper than
     // scattering the interpreter's loops.
     A.dst = wl > 1 ? mapn(I.dst, wl) : map1(I.dst);
-    if (I.code == Program::DENSITY) {
+    if (I.code == Program::EXTREMA_RANGE) {
+      if (active_extrema[(size_t)i]) A.a = mapn(I.a, I.len);
+    } else if (I.code == Program::DENSITY) {
       const int ar = program_density_arity(I.len);
       if (ar > 3) {
         A.a = mapn(I.a, ar);
@@ -700,8 +973,7 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
       A.a = mapn(I.a + I.c, I.len);
       A.b = 0;
       A.c = 0;
-    } else if (!spec.has(kProgramNoInputs) &&
-               I.code != Program::EXTREMA_RANGE) {
+    } else if (!spec.has(kProgramNoInputs)) {
       A.a = mapn(I.a, program_input_len(I, 0));
       A.b = mapn(I.b, program_reads(I, 1) ? program_input_len(I, 1) : 1);
       A.c = mapn(I.c, program_reads(I, 2) ? program_input_len(I, 2) : 1);
@@ -1175,9 +1447,24 @@ __attribute__((aligned(64))) void run_adjoint(const Program& fwd,
           adj[I.dst] = 0.0;
           adj[I.a + static_cast<int32_t>(val[I.vb]) - 1] += t;
           break;
+        case Program::EXTREMA_RANGE: {
+          adj[I.dst] = 0.0;
+          if (I.len <= 0) break;
+          const bool maximum = I.b != 0;
+          int32_t winner = 0;
+          double best = val[I.va];
+          for (int32_t k = 1; k < I.len; ++k) {
+            const double cand = val[I.va + k];
+            if (maximum ? best < cand : cand < best) {
+              best = cand;
+              winner = k;
+            }
+          }
+          adj[I.a + winner] += t;
+          break;
+        }
         case Program::DYN_SET:
         case Program::DYN_LSE_RANGE:
-        case Program::EXTREMA_RANGE:
         case Program::JZ:
         case Program::JMP:
         case Program::DIAG_PRE_MULTIPLY:

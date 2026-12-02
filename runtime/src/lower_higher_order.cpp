@@ -213,6 +213,12 @@ bool Lowering::lower_program_quadrature(ProgramCompiler& c, const mir::Expr& e,
   if (!spec->prog.ok)
     note_interpreter_fallback("the quadrature integrand " + spec->callback_name,
                               spec->prog.why);
+  else if (!in_write_array) {
+    spec->direct_adj = make_rhs_adjoint_program(
+        spec->prog, &spec->direct_adj_why, /*y_active=*/false);
+    spec->direct_adj_enabled =
+        spec->direct_adj && !debug_env("STANLI_NO_QUADRATURE_DIRECT");
+  }
 
   const Range a = c.expr(e.args[1]);
   const Range b = c.expr(e.args[2]);
@@ -1258,6 +1264,12 @@ Lowering::Val Lowering::lower_quadrature_fn(const mir::Expr& e,
   if (!spec->prog.ok)
     note_interpreter_fallback("the quadrature integrand " + spec->callback_name,
                               spec->prog.why);
+  else if (!in_write_array) {
+    spec->direct_adj = make_rhs_adjoint_program(
+        spec->prog, &spec->direct_adj_why, /*y_active=*/false);
+    spec->direct_adj_enabled =
+        spec->direct_adj && !debug_env("STANLI_NO_QUADRATURE_DIRECT");
+  }
 
   Val a = actuals.at(1).value();
   Val b = actuals.at(2).value();
@@ -1376,7 +1388,8 @@ Lowering::Val Lowering::emit_ode(std::shared_ptr<OdeSpec> spec, const Val& z0,
     note_interpreter_fallback("the ODE right-hand side " + spec->rhs_name,
                               spec->prog.why);
   if (spec->prog.ok &&
-      (spec->solver == OdeSpec::RK45 || spec->solver == OdeSpec::CKRK)) {
+      (spec->solver == OdeSpec::RK45 || spec->solver == OdeSpec::CKRK ||
+       spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS)) {
     spec->direct_rk =
         make_rhs_adjoint_program(spec->prog, &spec->direct_rk_why);
     spec->direct_rk_enabled =

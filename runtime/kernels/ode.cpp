@@ -33,9 +33,14 @@
 
 #include <algorithm>
 #include <boost/numeric/odeint.hpp>
+#include <cvodes/cvodes.h>
+#include <exception>
 #include <functional>
 #include <limits>
+#include <nvector/nvector_serial.h>
 #include <stdexcept>
+#include <sundials/sundials_context.h>
+#include <sunlinsol/sunlinsol_dense.h>
 #include <type_traits>
 #include <vector>
 
@@ -229,8 +234,70 @@ struct DirectRkWorkspace {
   std::vector<double> times;
 };
 
+struct DirectCvodesUserData {
+  const OdeSpec* spec = nullptr;
+  DirectRkWorkspace* workspace = nullptr;
+  size_t states = 0;
+  size_t theta_source = 0;
+  const double* theta = nullptr;
+  const double* x_r = nullptr;
+  EvalState* eval_state = nullptr;
+  std::exception_ptr saved_exception;
+};
+
+struct DirectCvodesCache {
+  sundials::Context sundials_context;
+  DirectCvodesUserData user_data;
+  void* cvodes_mem = nullptr;
+  N_Vector nv_state = nullptr;
+  N_Vector* nv_state_sens = nullptr;
+  SUNMatrix A = nullptr;
+  SUNLinearSolver LS = nullptr;
+  int lmm = 0;
+  sunindextype states = 0;
+  int num_sens = 0;
+  bool y_autodiff = false;
+  bool theta_autodiff = false;
+  bool initialized = false;
+  bool sens_initialized = false;
+
+  DirectCvodesCache() = default;
+  DirectCvodesCache(const DirectCvodesCache&) = delete;
+  DirectCvodesCache& operator=(const DirectCvodesCache&) = delete;
+
+  void reset() {
+    if (cvodes_mem) CVodeFree(&cvodes_mem);
+    if (LS) {
+      SUNLinSolFree(LS);
+      LS = nullptr;
+    }
+    if (A) {
+      SUNMatDestroy(A);
+      A = nullptr;
+    }
+    if (nv_state_sens) {
+      N_VDestroyVectorArray(nv_state_sens, num_sens);
+      nv_state_sens = nullptr;
+    }
+    if (nv_state) {
+      N_VDestroy_Serial(nv_state);
+      nv_state = nullptr;
+    }
+    lmm = 0;
+    states = 0;
+    num_sens = 0;
+    y_autodiff = false;
+    theta_autodiff = false;
+    initialized = false;
+    sens_initialized = false;
+  }
+
+  ~DirectCvodesCache() { reset(); }
+};
+
 struct OdeState : KernelState {
   DirectRkWorkspace direct_rk;
+  DirectCvodesCache direct_cvodes;
 };
 
 KernelState* make_ode_state(const Op&, const Slot*) { return new OdeState(); }
@@ -242,11 +309,13 @@ KernelState* make_ode_state(const Op&, const Slot*) { return new OdeState(); }
 class DirectRkDerivative {
  public:
   DirectRkDerivative(const OdeSpec& spec, size_t theta_source,
-                     DirectRkWorkspace& workspace)
+                     DirectRkWorkspace& workspace,
+                     EvalState* eval_state = nullptr)
       : rhs_(spec.prog),
         generated_(*spec.direct_rk),
         theta_source_(theta_source),
-        workspace_(workspace) {}
+        workspace_(workspace),
+        eval_state_(eval_state) {}
 
   template <bool ThetaAutodiff>
   void evaluate(double t, const double* y, const double* theta,
@@ -263,7 +332,8 @@ class DirectRkDerivative {
     detail::seed_rhs_regs<double>(rhs_, t, y, theta, theta_source_, x_r,
                                   workspace_.values);
 
-    run_program(static_cast<const Program&>(generated_), workspace_.values);
+    run_program(static_cast<const Program&>(generated_), workspace_.values,
+                eval_state_);
     for (size_t i = 0; i < generated_.out_regs.size(); ++i)
       workspace_.f[i] = workspace_.values[(size_t)generated_.out_regs[i]];
 
@@ -294,6 +364,7 @@ class DirectRkDerivative {
   const IslandProg& generated_;
   size_t theta_source_;
   DirectRkWorkspace& workspace_;
+  EvalState* eval_state_ = nullptr;
 };
 
 // The state layout and arithmetic grouping are the pinned Stan Math coupled
@@ -357,8 +428,26 @@ class DirectRkSystem {
 };
 
 const char* direct_rk_function_name(const OdeSpec& spec) {
-  if (spec.legacy) return "integrate_ode_rk45";
-  return spec.solver == OdeSpec::CKRK ? "ode_ckrk_tol" : "ode_rk45_tol";
+  if (spec.legacy) {
+    switch (spec.solver) {
+      case OdeSpec::BDF:
+        return "integrate_ode_bdf";
+      case OdeSpec::ADAMS:
+        return "integrate_ode_adams";
+      default:
+        return "integrate_ode_rk45";
+    }
+  }
+  switch (spec.solver) {
+    case OdeSpec::BDF:
+      return "ode_bdf_tol";
+    case OdeSpec::ADAMS:
+      return "ode_adams_tol";
+    case OdeSpec::CKRK:
+      return "ode_ckrk_tol";
+    default:
+      return "ode_rk45_tol";
+  }
 }
 
 void validate_direct_rk(const char* function_name, const OdeSpec& spec,
@@ -514,6 +603,255 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
     throw std::runtime_error("direct RK observer produced too few states");
 }
 
+template <bool YAutodiff, bool ThetaAutodiff>
+struct DirectCvodesCallbacks {
+  static int cv_rhs(realtype t, N_Vector y, N_Vector ydot, void* user_data) {
+    auto* self = static_cast<DirectCvodesUserData*>(user_data);
+    try {
+      const RhsProgram& rhs = self->spec->prog;
+      DirectRkWorkspace& ws = *self->workspace;
+      ws.values.resize(static_cast<size_t>(rhs.n_regs));
+      detail::seed_rhs_regs<double>(rhs, t, NV_DATA_S(y), self->theta,
+                                    self->theta_source, self->x_r, ws.values);
+      run_program(static_cast<const Program&>(rhs), ws.values,
+                  self->eval_state);
+      double* out = NV_DATA_S(ydot);
+      for (size_t i = 0; i < self->states; ++i)
+        out[i] = ws.values[static_cast<size_t>(rhs.out_regs[i])];
+      return 0;
+    } catch (...) {
+      self->saved_exception = std::current_exception();
+      return -1;
+    }
+  }
+
+  static int cv_jacobian_states(realtype t, N_Vector y, N_Vector, SUNMatrix J,
+                                void* user_data, N_Vector, N_Vector, N_Vector) {
+    auto* self = static_cast<DirectCvodesUserData*>(user_data);
+    try {
+      DirectRkDerivative derivative(*self->spec, self->theta_source,
+                                    *self->workspace, self->eval_state);
+      derivative.template evaluate<false>(t, NV_DATA_S(y), self->theta,
+                                          self->x_r);
+      const size_t n = self->states;
+      const double* jy = self->workspace->J_y.data();
+      for (size_t col = 0; col < n; ++col)
+        for (size_t row = 0; row < n; ++row)
+          SM_ELEMENT_D(J, row, col) = jy[row * n + col];
+      return 0;
+    } catch (...) {
+      self->saved_exception = std::current_exception();
+      return -1;
+    }
+  }
+
+  static int cv_rhs_sens(int, realtype t, N_Vector y, N_Vector, N_Vector* yS,
+                         N_Vector* ySdot, void* user_data, N_Vector, N_Vector) {
+    auto* self = static_cast<DirectCvodesUserData*>(user_data);
+    try {
+      DirectRkDerivative derivative(*self->spec, self->theta_source,
+                                    *self->workspace, self->eval_state);
+      derivative.template evaluate<ThetaAutodiff>(t, NV_DATA_S(y), self->theta,
+                                                  self->x_r);
+      const size_t n = self->states;
+      const size_t y_lanes = YAutodiff ? n : 0;
+      const double* jy = self->workspace->J_y.data();
+      if constexpr (YAutodiff) {
+        for (size_t lane = 0; lane < n; ++lane) {
+          const double* s_in = NV_DATA_S(yS[lane]);
+          double* s_out = NV_DATA_S(ySdot[lane]);
+          for (size_t output = 0; output < n; ++output) {
+            double deriv = 0.0;
+            const double* jy_row = jy + output * n;
+            for (size_t input = 0; input < n; ++input)
+              deriv += s_in[input] * jy_row[input];
+            s_out[output] = deriv;
+          }
+        }
+      }
+      if constexpr (ThetaAutodiff) {
+        const double* jth = self->workspace->J_theta.data();
+        for (size_t lane = 0; lane < self->theta_source; ++lane) {
+          const double* s_in = NV_DATA_S(yS[y_lanes + lane]);
+          double* s_out = NV_DATA_S(ySdot[y_lanes + lane]);
+          for (size_t output = 0; output < n; ++output) {
+            double deriv = jth[output * self->theta_source + lane];
+            const double* jy_row = jy + output * n;
+            for (size_t input = 0; input < n; ++input)
+              deriv += s_in[input] * jy_row[input];
+            s_out[output] = deriv;
+          }
+        }
+      }
+      return 0;
+    } catch (...) {
+      self->saved_exception = std::current_exception();
+      return -1;
+    }
+  }
+};
+
+// Direct double CVODES (CV_BDF / CV_ADAMS) with optional staggered forward
+// sensitivities using DirectRkDerivative in pure double. Mirrors Stan Math's
+// cvodes_integrator tolerances, error checks, and sensitivity settings while
+// reusing the CVODES workspace per Executor/Op.
+template <bool YAutodiff, bool ThetaAutodiff>
+void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
+                         const double* ts_values, size_t n_ts, size_t width,
+                         const double* controls) {
+  using stan::math::cvodes_check;
+  using Callbacks = DirectCvodesCallbacks<YAutodiff, ThetaAutodiff>;
+  const size_t states = static_cast<size_t>(ctx.in[0].len);
+  const size_t theta_source = static_cast<size_t>(ctx.in[1].len);
+  const size_t y_lanes = YAutodiff ? states : 0;
+  const size_t theta_lanes = ThetaAutodiff ? theta_source : 0;
+  const size_t num_sens = y_lanes + theta_lanes;
+  const size_t coupled_size = states * (1 + num_sens);
+  const char* function_name = direct_rk_function_name(spec);
+  const double rtol = controls ? controls[0] : spec.rtol;
+  const double atol = controls ? controls[1] : spec.atol;
+  const long max_steps =
+      checked_max_steps(function_name, controls, spec.max_steps);
+
+  validate_direct_rk(function_name, spec, ctx.in[0].data, states,
+                     ctx.in[1].data, theta_source, t0, ts_values, n_ts, rtol,
+                     atol, max_steps);
+  if (static_cast<size_t>(ctx.out.len) != n_ts * states)
+    throw std::runtime_error("OP_ODE output shape does not match solve times");
+
+  DirectRkWorkspace local_workspace;
+  DirectCvodesCache local_cache;
+  DirectRkWorkspace& workspace =
+      ctx.state ? static_cast<OdeState*>(ctx.state)->direct_rk
+                : local_workspace;
+  DirectCvodesCache& cache =
+      ctx.state ? static_cast<OdeState*>(ctx.state)->direct_cvodes
+                : local_cache;
+
+  workspace.state.assign(coupled_size, 0.0);
+  for (size_t i = 0; i < states; ++i) workspace.state[i] = ctx.in[0].data[i];
+  if constexpr (YAutodiff)
+    for (size_t i = 0; i < states; ++i)
+      workspace.state[states + states * i + i] = 1.0;
+
+  if constexpr (YAutodiff || ThetaAutodiff) {
+    std::fill(ctx.scratch,
+              ctx.scratch + static_cast<size_t>(ctx.out.len) * width, 0.0);
+  }
+
+  const int lmm = spec.solver == OdeSpec::BDF ? CV_BDF : CV_ADAMS;
+  const sunindextype n_states = static_cast<sunindextype>(states);
+  const int n_sens = static_cast<int>(num_sens);
+  if (!cache.cvodes_mem || cache.lmm != lmm || cache.states != n_states ||
+      cache.num_sens != n_sens || cache.y_autodiff != YAutodiff ||
+      cache.theta_autodiff != ThetaAutodiff) {
+    cache.reset();
+    cache.nv_state = N_VMake_Serial(n_states, workspace.state.data(),
+                                    cache.sundials_context);
+    cache.A = SUNDenseMatrix(n_states, n_states, cache.sundials_context);
+    cache.LS = SUNLinSol_Dense(cache.nv_state, cache.A, cache.sundials_context);
+    if (n_sens > 0) {
+      cache.nv_state_sens = N_VCloneEmptyVectorArray(n_sens, cache.nv_state);
+    }
+    cache.cvodes_mem = CVodeCreate(lmm, cache.sundials_context);
+    if (cache.cvodes_mem == nullptr) {
+      cache.reset();
+      throw std::runtime_error("CVodeCreate failed to allocate memory");
+    }
+    cache.lmm = lmm;
+    cache.states = n_states;
+    cache.num_sens = n_sens;
+    cache.y_autodiff = YAutodiff;
+    cache.theta_autodiff = ThetaAutodiff;
+  }
+
+  NV_DATA_S(cache.nv_state) = workspace.state.data();
+  for (int i = 0; i < n_sens; ++i)
+    NV_DATA_S(cache.nv_state_sens[i]) =
+        workspace.state.data() + static_cast<size_t>(i + 1) * states;
+
+  // Bind call-specific pointers into the stable cache-owned user_data struct.
+  // CVodeSensInit snapshots cv_user_data into cv_fS_data once, so the pointer
+  // address handed to CVodeSetUserData must remain valid across
+  // CVodeSensReInit.
+  cache.user_data.spec = &spec;
+  cache.user_data.workspace = &workspace;
+  cache.user_data.states = states;
+  cache.user_data.theta_source = theta_source;
+  cache.user_data.theta = ctx.in[1].data;
+  cache.user_data.x_r = spec.x_r.data();
+  cache.user_data.eval_state = ctx.eval_state;
+  cache.user_data.saved_exception = nullptr;
+
+  try {
+    void* mem = cache.cvodes_mem;
+    if (!cache.initialized) {
+      CHECK_CVODES_CALL(CVodeInit(mem, &Callbacks::cv_rhs, t0, cache.nv_state));
+      CHECK_CVODES_CALL(CVodeSetLinearSolver(mem, cache.LS, cache.A));
+      CHECK_CVODES_CALL(CVodeSetJacFn(mem, &Callbacks::cv_jacobian_states));
+      cache.initialized = true;
+    } else {
+      CHECK_CVODES_CALL(CVodeReInit(mem, t0, cache.nv_state));
+    }
+
+    CHECK_CVODES_CALL(
+        CVodeSetUserData(mem, static_cast<void*>(&cache.user_data)));
+    stan::math::cvodes_set_options(mem, max_steps);
+    CHECK_CVODES_CALL(CVodeSStolerances(mem, rtol, atol));
+
+    if constexpr (YAutodiff || ThetaAutodiff) {
+      if (!cache.sens_initialized) {
+        CHECK_CVODES_CALL(CVodeSensInit(mem, n_sens, CV_STAGGERED,
+                                        &Callbacks::cv_rhs_sens,
+                                        cache.nv_state_sens));
+        cache.sens_initialized = true;
+      } else {
+        CHECK_CVODES_CALL(
+            CVodeSensReInit(mem, CV_STAGGERED, cache.nv_state_sens));
+      }
+      CHECK_CVODES_CALL(CVodeSetSensErrCon(mem, SUNTRUE));
+      CHECK_CVODES_CALL(CVodeSensEEtolerances(mem));
+    }
+
+    double t_init = t0;
+    for (size_t n = 0; n < n_ts; ++n) {
+      const double t_final = ts_values[n];
+      if (t_final != t_init) {
+        const int flag =
+            CVode(mem, t_final, cache.nv_state, &t_init, CV_NORMAL);
+        if (cache.user_data.saved_exception) {
+          std::exception_ptr ex = cache.user_data.saved_exception;
+          cache.user_data.saved_exception = nullptr;
+          cache.reset();
+          std::rethrow_exception(ex);
+        }
+        stan::math::cvodes_check(
+            flag, "CVode(cvodes_mem, t_final, nv_state_, &t_init, CV_NORMAL)");
+        if constexpr (YAutodiff || ThetaAutodiff) {
+          CHECK_CVODES_CALL(CVodeGetSens(mem, &t_init, cache.nv_state_sens));
+        }
+      }
+      for (size_t output_state = 0; output_state < states; ++output_state) {
+        const size_t output = n * states + output_state;
+        ctx.out.data[output] = workspace.state[output_state];
+        if constexpr (YAutodiff)
+          for (size_t lane = 0; lane < states; ++lane)
+            ctx.scratch[output * width + lane] =
+                workspace.state[states + states * lane + output_state];
+        if constexpr (ThetaAutodiff)
+          for (size_t lane = 0; lane < theta_source; ++lane)
+            ctx.scratch[output * width + states + lane] =
+                workspace.state[states + states * y_lanes + states * lane +
+                                output_state];
+      }
+      t_init = t_final;
+    }
+  } catch (...) {
+    cache.reset();
+    throw;
+  }
+}
+
 // New calls carry {y0, theta, t0, ts}. Bit 4 marks the four-bit scalar-type
 // mask: y0, theta, t0, and ts. Older two-input graphs retain their historical
 // bit-2 encoding and read times from OdeSpec.
@@ -542,6 +880,13 @@ void ode_fwd_typed(KernelCtx& ctx, const OdeSpec& s) {
   const double* ts_values = runtime_times ? ctx.in[3].data : s.ts.data();
 
   if constexpr (!YAutodiff && !ThetaAutodiff && !T0Autodiff && !TsAutodiff) {
+    if (s.direct_rk_enabled && s.direct_rk && N >= 0 && W >= 0 &&
+        (s.solver == OdeSpec::BDF || s.solver == OdeSpec::ADAMS) &&
+        direct_rk_shape_ok<false, false>(ctx, s, (size_t)N, (size_t)W)) {
+      solve_direct_cvodes<false, false>(ctx, s, t0_value, ts_values, (size_t)N,
+                                        (size_t)W, ode_runtime_controls(ctx));
+      return;
+    }
     // A data-only solve has no reason to construct a nested reverse-mode tape.
     std::vector<T_y0> z0(ctx.in[0].data, ctx.in[0].data + S);
     std::vector<T_theta> th(ctx.in[1].data, ctx.in[1].data + P);
@@ -557,13 +902,20 @@ void ode_fwd_typed(KernelCtx& ctx, const OdeSpec& s) {
     // is present only when generated differentiation refused no opcode.
     if constexpr (!T0Autodiff && !TsAutodiff) {
       if (s.direct_rk_enabled && s.direct_rk && N >= 0 && W >= 0 &&
-          (s.solver == OdeSpec::RK45 || s.solver == OdeSpec::CKRK) &&
           direct_rk_shape_ok<YAutodiff, ThetaAutodiff>(ctx, s, (size_t)N,
                                                        (size_t)W)) {
-        solve_direct_rk<YAutodiff, ThetaAutodiff>(ctx, s, t0_value, ts_values,
-                                                  (size_t)N, (size_t)W,
-                                                  ode_runtime_controls(ctx));
-        return;
+        if (s.solver == OdeSpec::RK45 || s.solver == OdeSpec::CKRK) {
+          solve_direct_rk<YAutodiff, ThetaAutodiff>(ctx, s, t0_value, ts_values,
+                                                    (size_t)N, (size_t)W,
+                                                    ode_runtime_controls(ctx));
+          return;
+        }
+        if (s.solver == OdeSpec::BDF || s.solver == OdeSpec::ADAMS) {
+          solve_direct_cvodes<YAutodiff, ThetaAutodiff>(
+              ctx, s, t0_value, ts_values, (size_t)N, (size_t)W,
+              ode_runtime_controls(ctx));
+          return;
+        }
       }
     }
     stan::math::nested_rev_autodiff nested;

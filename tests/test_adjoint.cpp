@@ -699,8 +699,33 @@ static void test_acyclic_branches() {
     check("passive extrema guard", c);
     c.in = {1.3, 0.7};
     check("passive extrema other path", c);
-    c.p.out_regs = {m};
-    expect("active extrema refuses", !gen_adjoint(c.p));
+
+    // Active scalar EXTREMA_RANGE routes the adjoint to the winning element
+    // with the exact same strict-< tie-breaking as run_program<var>.
+    for (int is_max : {0, 1}) {
+      for (const std::vector<double>& vals : std::vector<std::vector<double>>{
+               {0.7, 1.3, -0.2}, {1.5, 1.5, 0.3}, {-0.4, -0.4, -0.4}}) {
+        Build eb(vals);
+        const int em = eb.emit(Program::EXTREMA_RANGE, 0, is_max,
+                               kProgramExtremaScalar, 3);
+        const int scaled = eb.emit(Program::SQUARE, em);
+        check(is_max ? "active scalar max" : "active scalar min",
+              eb.done({scaled}, {1.25}));
+      }
+      // Overwritten source after EXTREMA_RANGE requires checkpointing.
+      Build ov({0.25, 0.9});
+      const int em =
+          ov.emit(Program::EXTREMA_RANGE, 0, is_max, kProgramExtremaScalar, 2);
+      ov.emit_to(Program::MUL, 0, 0, 1);
+      const int out = ov.emit(Program::ADD, em, 0);
+      check("active scalar extrema checkpointed", ov.done({out}, {0.75}));
+    }
+
+    // Non-scalar EXTREMA_RANGE over an active input still refuses when needed.
+    Build nonscalar({0.7, 1.3});
+    const int nm = nonscalar.emit(Program::EXTREMA_RANGE, 0, 1, 0, 2);
+    auto nc = nonscalar.done({nm}, {1.0});
+    expect("active non-scalar extrema refuses", !gen_adjoint(nc.p));
   }
   {
     Build b({1.0, 0.7});
@@ -739,8 +764,7 @@ static void test_acyclic_branches() {
     // An unsupported derivative in the fourth argument must not be missed
     // by analyses of the instruction's three inline operand fields.
     Build active({0.63, 4.0, 0.4, 1.7});
-    const int m =
-        active.emit(Program::EXTREMA_RANGE, 3, 1, kProgramExtremaScalar, 1);
+    const int m = active.emit(Program::EXTREMA_RANGE, 3, 1, 0, 1);
     const int d = active.emit_density(id, {0, 1, 2, m});
     active.p.out_regs = {d};
     expect("active fourth density argument refuses", !gen_adjoint(active.p));
@@ -777,10 +801,70 @@ static void test_acyclic_branches() {
     b.emit_to(Program::JZ, 2, 0);
     b.emit_to(Program::SQUARE, out, 0);
     refuses(b.done({out}, {1.0}).p);  // uninitialized join
-    b.p.code[0].dst = 0;
-    refuses(b.p);  // back edge
     b.p.code[0].dst = 1000;
     refuses(b.p);  // invalid target
+  }
+  {
+    // Back-edge writing an active register must refuse transactionally.
+    Build b({0.7, 2.0});
+    const int acc = b.emit(Program::MOV, 0);
+    const int loop_pc = static_cast<int>(b.p.code.size());
+    const int cond = b.emit(Program::GT, 1, 0);
+    b.emit_to(Program::JZ, loop_pc + 4, cond);
+    b.emit_to(Program::ADD, acc, acc, 0);
+    b.emit_to(Program::JMP, loop_pc, 0);
+    refuses(b.done({acc}, {1.0}).p);
+  }
+  {
+    // Data-only loop (writes only inactive registers) followed by active work
+    // is admitted and matches var replay bitwise across varying trip counts.
+    for (double target_t : {0.2, 1.5, 2.8}) {
+      Build b({target_t, 0.5, 1.5, 2.5, 10.0, 20.0, 30.0, 0.8, 1.3});
+      // ins: 0=t (data), 1..3=grid (data), 4..6=vals (data), 7..8=active params
+      const int idx = b.konst(1.0);
+      const int one = b.konst(1.0);
+      const int three = b.konst(3.0);
+      const int loop_pc = static_cast<int>(b.p.code.size());
+      const int in_bounds = b.emit(Program::LT, idx, three);
+      const int jz_bounds = static_cast<int>(b.p.code.size());
+      b.emit_to(Program::JZ, 0, in_bounds);
+      const int cur = b.emit(Program::DYN_INDEX, 1, idx, 0, 3);
+      const int keep = b.emit(Program::GE, 0, cur);
+      const int jz_keep = static_cast<int>(b.p.code.size());
+      b.emit_to(Program::JZ, 0, keep);
+      b.emit_to(Program::IADD, idx, idx, one);
+      b.emit_to(Program::JMP, loop_pc, 0);
+      const int after_loop = static_cast<int>(b.p.code.size());
+      b.p.code[(size_t)jz_bounds].dst = after_loop;
+      b.p.code[(size_t)jz_keep].dst = after_loop;
+      const int coeff = b.emit(Program::DYN_INDEX, 4, idx, 0, 3);
+      const int diff = b.emit(Program::SUB, coeff, 7);
+      const int out = b.emit(Program::MUL, diff, 8);
+      auto c = b.done({out}, {1.25});
+      for (int k = 0; k < 7; ++k) c.p.ins[(size_t)k].active = false;
+      expect("data-only loop admitted", gen_adjoint(c.p));
+      // Verify active live-in adjoints (indices 7 and 8) bitwise against var.
+      std::vector<double> val((size_t)c.p.n_regs, 0.0);
+      for (size_t k = 0; k < c.in.size(); ++k) val[k] = c.in[k];
+      run_program(static_cast<const Program&>(c.p), val.data());
+      std::vector<double> adj((size_t)c.p.adj.n_regs, 0.0);
+      adj[(size_t)c.p.adj.adj_reg[(size_t)out]] = 1.25;
+      run_adjoint(c.p, c.p.adj, val.data(), adj.data());
+
+      stan::math::nested_rev_autodiff nested;
+      std::vector<stan::math::var> vreg((size_t)c.p.n_regs);
+      for (size_t k = 0; k < c.in.size(); ++k)
+        vreg[k] = stan::math::var(c.in[k]);
+      run_program(static_cast<const Program&>(c.p), vreg.data());
+      vreg[(size_t)out].adj() = 1.25;
+      stan::math::grad();
+      expect("data-only loop value exact",
+             val[(size_t)out] == vreg[(size_t)out].val());
+      for (int k : {7, 8})
+        expect(
+            "data-only loop active adjoint exact",
+            adj[(size_t)c.p.adj.adj_reg[(size_t)k]] == vreg[(size_t)k].adj());
+    }
   }
 }
 
