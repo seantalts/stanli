@@ -1014,8 +1014,119 @@ static void test_identity_slices() {
   }
 }
 
+// Dead element stores: an in-place element write overwritten at the same index
+// with no intervening read is dropped along with any pure linear dead producer;
+// an intervening read of that element prevents elision, and nonlinear dead
+// producers are preserved for NaN/Inf adjoint parity.
+static void test_elide_dead_element_stores() {
+  for (const bool intervening_read : {false, true}) {
+    Graph g;
+    Fills fills;
+    const int p = g.add_slot(2, true);
+    const int x0 = g.add_slot(1, false);
+    const int x1 = g.add_slot(1, false);
+    g.add_op(OP_INDEX, {p}, x0, {0});
+    g.add_op(OP_INDEX, {p}, x1, {1});
+    const int dead_val = g.add_slot(1, false);
+    g.add_op(OP_SUB, {x0, x1}, dead_val);  // dead unless intervening_read
+    const int live_val = g.add_slot(1, false);
+    g.add_op(OP_SQUARE, {x1}, live_val);
+    const int v = g.add_slot(3, false);
+    fills.emplace_back(v, std::vector<double>{0.0, 0.0, 0.0});
+    g.add_op(OP_SET_INDEX_INPLACE, {v, dead_val}, v, {0});
+    int extra_term = -1;
+    if (intervening_read) {
+      extra_term = g.add_slot(1, false);
+      g.add_op(OP_INDEX, {v}, extra_term, {0});
+    }
+    g.add_op(OP_SET_INDEX_INPLACE, {v, live_val}, v, {0});  // overwrites v[0]
+    g.add_op(OP_SET_INDEX_INPLACE, {v, x1}, v, {1});
+    const int sum = g.add_slot(1, false);
+    g.add_op(OP_SUM_VEC, {v}, sum);
+    if (intervening_read)
+      reduce_into_result(g, {sum, extra_term});
+    else
+      g.result_slot = sum;
+
+    Graph ref = g;
+    const std::vector<double> want = run_grad(std::move(ref), fills);
+    const int removed = elide_dead_element_stores(g, {});
+    if (intervening_read) {
+      expect("intervening read prevents dead element store elision",
+             removed == 0);
+      expect("intervening read keeps OP_SUB", count_opcode(g, OP_SUB) == 1);
+    } else {
+      expect("overwritten element store and linear producer elided",
+             removed >= 2);
+      expect("dead linear producer dropped", count_opcode(g, OP_SUB) == 0);
+    }
+    const std::vector<double> got = run_grad_twice(std::move(g), fills);
+    expect("dead element elision result size", got.size() == want.size());
+    for (size_t i = 0; i < want.size() && i < got.size(); ++i)
+      expect("dead element elision bitwise parity", got[i] == want[i]);
+  }
+  // Nonlinear dead producer (OP_LOGV) must be preserved so out-of-domain
+  // NaN adjoints (0 * NaN = NaN) stay identical to Stan Math.
+  {
+    Graph g;
+    Fills fills;
+    const int p = g.add_slot(1, true);
+    const int dead_log = g.add_slot(1, false);
+    g.add_op(OP_LOGV, {p}, dead_log);
+    const int v = g.add_slot(2, false);
+    fills.emplace_back(v, std::vector<double>{0.0, 0.0});
+    g.add_op(OP_SET_INDEX_INPLACE, {v, dead_log}, v, {0});
+    g.add_op(OP_SET_INDEX_INPLACE, {v, p}, v, {0});
+    const int sum = g.add_slot(1, false);
+    g.add_op(OP_SUM_VEC, {v}, sum);
+    g.result_slot = sum;
+    const int removed = elide_dead_element_stores(g, {});
+    expect("overwritten store dropped while nonlinear OP_LOGV stays",
+           removed == 1 && count_opcode(g, OP_LOGV) == 1);
+  }
+  // A defining OP_REP_VEC whose every element is overwritten by surviving
+  // OP_SET_INDEX_INPLACE ops must NOT be dropped, so the in-place stores keep
+  // a defining local-storage writer (e.g. inside reduce_sum callbacks).
+  {
+    Graph g;
+    Fills fills;
+    const int p = g.add_slot(2, true);
+    const int x0 = g.add_slot(1, false);
+    const int x1 = g.add_slot(1, false);
+    g.add_op(OP_INDEX, {p}, x0, {0});
+    g.add_op(OP_INDEX, {p}, x1, {1});
+    const int zero = g.add_slot(1, false);
+    fills.emplace_back(zero, std::vector<double>{0.0});
+    const int v = g.add_slot(2, false);
+    g.add_op(OP_REP_VEC, {zero}, v);
+    g.add_op(OP_SET_INDEX_INPLACE, {v, x0}, v, {0});
+    g.add_op(OP_SET_INDEX_INPLACE, {v, x1}, v, {1});
+    const int sum = g.add_slot(1, false);
+    g.add_op(OP_SUM_VEC, {v}, sum);
+    g.result_slot = sum;
+    const int removed = elide_dead_element_stores(g, {});
+    expect("fully-overwritten OP_REP_VEC kept for surviving in-place stores",
+           removed == 0 && count_opcode(g, OP_REP_VEC) == 1);
+  }
+  if (debug_switches_available()) {
+    Graph g;
+    const int p = g.add_slot(1, true);
+    const int v = g.add_slot(2, false);
+    g.add_op(OP_SET_INDEX_INPLACE, {v, p}, v, {0});
+    g.add_op(OP_SET_INDEX_INPLACE, {v, p}, v, {0});
+    const int sum = g.add_slot(1, false);
+    g.add_op(OP_SUM_VEC, {v}, sum);
+    g.result_slot = sum;
+    test_setenv("STANLI_NO_INPLACE", "1", 1);
+    expect("STANLI_NO_INPLACE disables dead element store elision",
+           elide_dead_element_stores(g, {}) == 0);
+    test_unsetenv("STANLI_NO_INPLACE");
+  }
+}
+
 int main() {
   test_identity_slices();
+  test_elide_dead_element_stores();
   test_chain_collapses();
   test_slice_chain(false);
   test_slice_chain(true);

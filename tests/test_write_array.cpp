@@ -4782,6 +4782,132 @@ void test_integer_expressions() {
       "overflow int32");
 }
 
+// Memoization of needs_runtime_control must invalidate whenever a local int's
+// compile-time knownness changes across loop iterations. Here the same IfElse
+// AST runs twice inside a loop: on iteration 1 `flag` is compile-time 1; on
+// iteration 2 `flag` is assigned the runtime integer `total`, so the branch
+// must become runtime control instead of reusing iteration 1's cached static
+// result.
+void test_write_array_scan_memoization() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  using namespace stanli;
+  namespace pw = portable_writer;
+  const mir::Expr flag = pw::var("flag", pw::view(mir::UnsizedLeaf::Int));
+  const mir::Expr total = pw::var("total", pw::view(mir::UnsizedLeaf::Int));
+  const mir::Expr iter = pw::var("iter", pw::view(mir::UnsizedLeaf::Int));
+  const mir::Expr pr = pw::var("pr", pw::view(mir::UnsizedLeaf::Real));
+
+  mir::Stmt decl_flag = pw::declare("flag", "SInt");
+  decl_flag.has_init = true;
+  decl_flag.init = pw::lit_int(1);
+
+  mir::Stmt set_runtime_on_second;
+  set_runtime_on_second.kind = mir::Stmt::IfElse;
+  set_runtime_on_second.cond = pw::call(
+      "Equals__", pw::view(mir::UnsizedLeaf::Int), {iter, pw::lit_int(2)});
+  set_runtime_on_second.body = {pw::block({pw::assign("flag", {}, total)})};
+
+  mir::Stmt branch;
+  branch.kind = mir::Stmt::IfElse;
+  branch.cond = pw::call("Greater__", pw::view(mir::UnsizedLeaf::Int),
+                         {flag, pw::lit_int(2)});
+  branch.body = {
+      pw::block({pw::assign("pr", {},
+                            pw::call("Plus__", pw::view(mir::UnsizedLeaf::Real),
+                                     {pr, pw::lit_real(10.0)}))})};
+
+  mir::Stmt loop;
+  loop.kind = mir::Stmt::For;
+  loop.loopvar = "iter";
+  loop.lower = pw::lit_int(1);
+  loop.upper = pw::lit_int(2);
+  loop.body = {pw::block({set_runtime_on_second, branch})};
+
+  const std::string mir = after_total(pw::block({decl_flag, loop}));
+  test_setenv("STANLI_WA_FORCE_INTERP", "1");
+  CompiledModel cm = compile_model(mir, reduction_data());
+  test_unsetenv("STANLI_WA_FORCE_INTERP");
+  if (!cm.write_array || cm.write_array->truncated.has_value() ||
+      !cm.write_array->interp) {
+    ++failures;
+    std::printf("FAIL scan memoization invalidation did not compile: %s\n",
+                cm.write_array ? cm.write_array->truncated.value_or("").c_str()
+                               : "no write_array");
+    return;
+  }
+  Executor graph(std::move(cm.write_array->graph));
+  cm.write_array->bind(graph);
+  WaRng graph_rng(17), interp_rng(17);
+  for (int draw = 0; draw < 12; ++draw) {
+    const double x0 = -0.5 + 0.1 * draw;
+    graph.params_data()[0] = x0;
+    std::vector<double> xvec(5, 0.4 + 0.04 * draw);
+    for (int i = 0; i < 5; ++i) graph.params_data()[1 + i] = xvec[(size_t)i];
+    graph.run_forward_only(EvalState{&graph_rng});
+    const std::vector<double> got = read_row(cm.write_array->columns, graph);
+    std::map<std::string, DataMap::Entry> params;
+    params["pad"].r = {x0};
+    params["x"].r = xvec;
+    params["x"].dims = {5};
+    const std::vector<double> want =
+        cm.write_array->interp->eval(params, interp_rng);
+    if (!same_double_bytes(got, want)) {
+      ++failures;
+      std::printf(
+          "FAIL scan memoization parity draw=%d (stale static cache?)\n", draw);
+      break;
+    }
+  }
+}
+
+// Builtin dispatch caching must distinguish argument array depths and leaf
+// types: calling to_int(array[] int), to_int(array[] real), and to_int(real)
+// in the same lowering must not collide in the cache.
+void test_write_array_overload_cache() {
+  using namespace stanli;
+  namespace pw = portable_writer;
+  const mir::UnsizedView int_arr{1, mir::UnsizedLeaf::Int};
+  const mir::UnsizedView real_arr{1, mir::UnsizedLeaf::Real};
+  const mir::UnsizedView int_scalar = pw::view(mir::UnsizedLeaf::Int);
+  auto make_array = [](mir::UnsizedView view, std::vector<mir::Expr> elems) {
+    mir::Expr arr;
+    arr.kind = mir::Expr::FunApp;
+    arr.fn_lib = mir::Expr::Lib::Internal;
+    arr.name = "FnMakeArray";
+    arr.data_only = true;
+    arr.unsized = view;
+    arr.args = std::move(elems);
+    return arr;
+  };
+  const mir::Expr make_int_arr =
+      make_array(int_arr, {pw::lit_int(2), pw::lit_int(3)});
+  const mir::Expr make_real_arr =
+      make_array(real_arr, {pw::lit_real(1.75), pw::lit_real(2.25)});
+
+  mir::Stmt d_ia = pw::declare("ia", "SArray", {pw::lit_int(2)});
+  d_ia.decl_type.elem_base = "SInt";
+  d_ia.has_init = true;
+  d_ia.init = pw::call("to_int", int_arr, {make_int_arr});
+
+  mir::Stmt d_ra = pw::declare("ra", "SArray", {pw::lit_int(2)});
+  d_ra.decl_type.elem_base = "SInt";
+  d_ra.has_init = true;
+  d_ra.init = pw::call("to_int", int_arr, {make_real_arr});
+
+  mir::Stmt d_rs = pw::declare("rs", "SInt");
+  d_rs.has_init = true;
+  d_rs.init = pw::call("to_int", int_scalar, {pw::lit_real(3.5)});
+
+  const std::string mir = after_total(pw::block({d_ia, d_ra, d_rs}));
+  CompiledModel cm = compile_model(mir, reduction_data());
+  if (!cm.write_array || cm.write_array->truncated.has_value()) {
+    ++failures;
+    std::printf("FAIL overload cache test did not compile: %s\n",
+                cm.write_array ? cm.write_array->truncated.value_or("").c_str()
+                               : "no write_array");
+  }
+}
+
 int main() {
   test_integer_expressions();
   test_integer_rng_control();
@@ -4841,6 +4967,8 @@ int main() {
   test_write_array_bounded_blocks();
   test_write_array_selected_loop_refused();
   test_write_array_selected_loop_overflow();
+  test_write_array_scan_memoization();
+  test_write_array_overload_cache();
   if (failures == 0) std::printf("test_write_array OK\n");
   return failures == 0 ? 0 : 1;
 }

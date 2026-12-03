@@ -418,6 +418,77 @@ static void test_program_bytes() {
   }
 }
 
+static void test_idata_slab_lifecycle() {
+  using namespace stanli;
+  Graph g;
+  const int vec = g.add_slot(4, true);
+  // Push >16,384 integers so allocation spans multiple slabs.
+  std::array<int, 4> terms{};
+  const auto mark_before_extra = g.idata_mark();
+  for (int i = 0; i < 4500; ++i) {
+    const int idx = i % 4;
+    const int out = g.add_slot(1, false);
+    const std::array<int, 4> payload = {idx, idx, idx, idx};
+    const int* ptr = g.push_idata(IntSpan{payload.data(), 4});
+    Op op;
+    op.opcode = OP_INDEX;
+    op.n_in = 1;
+    op.in[0] = vec;
+    op.out = out;
+    op.idata = ptr;
+    op.n_idata = 1;
+    g.ops.push_back(op);
+    if (i < 4) terms[(size_t)i] = out;
+  }
+  if (g.idata_array_count() != 4500) {
+    ++failures;
+    std::printf("FAIL slab idata count got %zu want 4500\n",
+                g.idata_array_count());
+  }
+  // Roll back the tail and verify count + mark reset cleanly.
+  const auto mark_mid = g.idata_mark();
+  const int tmp_idx = 2;
+  (void)g.push_idata(IntSpan{&tmp_idx, 1});
+  if (g.idata_array_count() != 4501) {
+    ++failures;
+    std::printf("FAIL slab idata push count got %zu want 4501\n",
+                g.idata_array_count());
+  }
+  g.idata_rollback(mark_mid);
+  if (g.idata_array_count() != 4500) {
+    ++failures;
+    std::printf("FAIL slab idata rollback count got %zu want 4500\n",
+                g.idata_array_count());
+  }
+  const int sum = g.add_slot(1, false);
+  g.add_op(OP_ADD_N, {terms[0], terms[1], terms[2], terms[3]}, sum);
+  g.result_slot = sum;
+
+  // Deep copy must rebind slab pointers into its own storage so destroying the
+  // original graph leaves the copy valid and executable.
+  Graph copy = g;
+  if (copy.ops[0].idata == g.ops[0].idata) {
+    ++failures;
+    std::printf("FAIL slab copy aliased source idata pointer\n");
+  }
+  g.idata_rollback(mark_before_extra);
+  if (g.idata_array_count() != 0) {
+    ++failures;
+    std::printf("FAIL slab full rollback count got %zu want 0\n",
+                g.idata_array_count());
+  }
+  copy.compact_idata();
+  Executor ex(std::move(copy));
+  ex.params_data()[0] = 1.0;
+  ex.params_data()[1] = 2.0;
+  ex.params_data()[2] = 3.0;
+  ex.params_data()[3] = 4.0;
+  double grad[4] = {};
+  const double val = ex.gradient(grad);
+  expect_eq("slab graph forward", val, 10.0);
+  for (int i = 0; i < 4; ++i) expect_eq("slab graph grad", grad[i], 1.0);
+}
+
 int main() {
   using namespace stanli;
 
@@ -619,6 +690,7 @@ int main() {
   test_mixed_owned_borrowed_idata();
   test_empty_and_dead_idata();
   test_compact_idata_refusal();
+  test_idata_slab_lifecycle();
 
   return finish("test_executor");
 }

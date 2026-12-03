@@ -635,10 +635,356 @@ void test_runtime_phases() {
       "generated-quantity structured check rejects direct MirInterp");
 }
 
+struct Captured {
+  Outcome kind;
+  std::string message;
+};
+
+Captured capture(const std::function<void()>& f) {
+  try {
+    f();
+    return {Outcome::Accepted, ""};
+  } catch (const std::domain_error& e) {
+    return {Outcome::Domain, e.what()};
+  } catch (const std::invalid_argument& e) {
+    return {Outcome::Invalid, e.what()};
+  } catch (const std::exception& e) {
+    return {Outcome::Other, e.what()};
+  }
+}
+
+Captured stan_capture(Transform::Kind kind, stanli::StructuredLeaf leaf,
+                      int64_t rows, int64_t cols, const std::string& name,
+                      const std::vector<double>& x) {
+  return capture([&] {
+    const double zero = 0.0;
+    const double* p = x.empty() ? &zero : x.data();
+    Eigen::Map<const Eigen::VectorXd> v(p, (Eigen::Index)rows);
+    Eigen::Map<const Eigen::MatrixXd> m(p, (Eigen::Index)rows,
+                                        (Eigen::Index)cols);
+    stanli::without_check_prefix([&] {
+      switch (kind) {
+        case Transform::Simplex:
+          stan::math::check_simplex("", name.c_str(), v);
+          return;
+        case Transform::Ordered:
+          stan::math::check_ordered("", name.c_str(), v);
+          return;
+        case Transform::PositiveOrdered:
+          stan::math::check_positive_ordered("", name.c_str(), v);
+          return;
+        case Transform::UnitVector:
+          stan::math::check_unit_vector("", name.c_str(), v);
+          return;
+        case Transform::SumToZero:
+          if (leaf == stanli::StructuredLeaf::Matrix)
+            stan::math::check_sum_to_zero("", name.c_str(), m);
+          else
+            stan::math::check_sum_to_zero("", name.c_str(), v);
+          return;
+        case Transform::CholeskyCorr:
+          stan::math::check_cholesky_factor_corr("", name.c_str(), m);
+          return;
+        case Transform::Correlation:
+          stan::math::check_corr_matrix("", name.c_str(), m);
+          return;
+        case Transform::Covariance:
+          stan::math::check_cov_matrix("", name.c_str(), m);
+          return;
+        case Transform::CholeskyCov:
+          stan::math::check_cholesky_factor("", name.c_str(), m);
+          return;
+        case Transform::StochasticColumn:
+          stan::math::check_stochastic_column("", name.c_str(), m);
+          return;
+        case Transform::StochasticRow:
+          stan::math::check_stochastic_row("", name.c_str(), m);
+          return;
+        default:
+          throw std::logic_error("unsupported");
+      }
+    });
+  });
+}
+
+void test_fast_path_exact_parity() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  auto check_single = [&](const std::string& label, Transform::Kind kind,
+                          stanli::StructuredLeaf leaf, int64_t rows,
+                          int64_t cols, const std::vector<double>& x) {
+    stanli::StructuredCheckSpec spec;
+    spec.kind = kind;
+    spec.leaf = leaf;
+    spec.storage = stanli::StructuredStorage::ContiguousLeaves;
+    spec.name = "v";
+    spec.dims = leaf == stanli::StructuredLeaf::Matrix
+                    ? std::vector<int64_t>{rows, cols}
+                    : std::vector<int64_t>{rows};
+    const Captured want = stan_capture(kind, leaf, rows, cols, "v", x);
+    const Captured got = capture([&] {
+      stanli::check_structured_value(x.empty() ? nullptr : x.data(),
+                                     (int64_t)x.size(), spec);
+    });
+    check(got.kind == want.kind && got.message == want.message,
+          label + " parity (got '" + got.message + "' vs want '" +
+              want.message + "')");
+  };
+
+  // Every kind: valid, boundary tolerance inside/outside, invalid, NaN, +/-Inf.
+  const auto V = stanli::StructuredLeaf::Vector;
+  const auto M = stanli::StructuredLeaf::Matrix;
+
+  // Simplex
+  for (const auto& [tag, x] :
+       std::vector<std::pair<const char*, std::vector<double>>>{
+           {"valid", {0.2, 0.3, 0.5}},
+           {"tol_in_half", {0.2, 0.3, 0.5 + 0.5e-8}},
+           {"tol_in_tight", {0.2, 0.3, 0.5 + 0.995e-8}},
+           {"tol_out", {0.2, 0.3, 0.5 + 2e-8}},
+           {"neg", {-0.1, 0.6, 0.5}},
+           {"nan", {0.2, nan, 0.5}},
+           {"inf", {inf, 0.0, 0.0}},
+           {"ninf", {-inf, 0.5, 0.5}},
+           {"empty", {}},
+       })
+    check_single(std::string("simplex_") + tag, Transform::Simplex, V,
+                 (int64_t)x.size(), 1, x);
+
+  // Ordered & PositiveOrdered (including size 0 and size 1 with NaN/-1)
+  for (const auto& [tag, x] :
+       std::vector<std::pair<const char*, std::vector<double>>>{
+           {"valid", {-2.0, 0.0, 3.5}},
+           {"pos_valid", {0.0, 1.0, 2.0}},
+           {"dup", {0.0, 1.0, 1.0}},
+           {"desc", {0.0, 2.0, 1.0}},
+           {"nan0", {nan, 1.0, 2.0}},
+           {"nan_mid", {0.0, nan, 2.0}},
+           {"inf_ok", {-inf, 0.0, inf}},
+           {"inf_dup", {0.0, inf, inf}},
+           {"len1_nan", {nan}},
+           {"len1_neg", {-1.0}},
+           {"empty", {}},
+       }) {
+    check_single(std::string("ordered_") + tag, Transform::Ordered, V,
+                 (int64_t)x.size(), 1, x);
+    check_single(std::string("pos_ordered_") + tag, Transform::PositiveOrdered,
+                 V, (int64_t)x.size(), 1, x);
+  }
+
+  // UnitVector
+  for (const auto& [tag, x] :
+       std::vector<std::pair<const char*, std::vector<double>>>{
+           {"valid", {0.6, 0.8, 0.0}},
+           {"tol_in", {1.0 + 0.4e-8, 0.0}},
+           {"tol_tight", {std::sqrt(1.0 + 0.995e-8), 0.0}},
+           {"tol_out", {1.0 + 2e-8, 0.0}},
+           {"nan", {1.0, nan}},
+           {"inf", {inf, 0.0}},
+           {"empty", {}},
+       })
+    check_single(std::string("unit_vec_") + tag, Transform::UnitVector, V,
+                 (int64_t)x.size(), 1, x);
+
+  // SumToZero (vector & matrix, including catastrophic cancellation!)
+  for (const auto& [tag, x] :
+       std::vector<std::pair<const char*, std::vector<double>>>{
+           {"valid", {1.0, -0.4, -0.6}},
+           {"tol_in", {1.0, -1.0 + 0.5e-8, 0.0}},
+           {"tol_out", {1.0, -1.0 + 2e-8, 0.0}},
+           {"cancel_bad", {1e12, 1e-5, -1e12, 0.0}},
+           {"cancel_ok", {1e12, 1.0, -1e12, -1.0}},
+           {"nan", {1.0, -1.0, nan}},
+           {"inf", {inf, -inf, 0.0}},
+           {"empty", {}},
+       })
+    check_single(std::string("sum_to_zero_vec_") + tag, Transform::SumToZero, V,
+                 (int64_t)x.size(), 1, x);
+  check_single("sum_to_zero_mat_cancel_bad", Transform::SumToZero, M, 2, 2,
+               {1e12, 1e-5, -1e12, 0.0});
+  check_single("sum_to_zero_mat_ok", Transform::SumToZero, M, 2, 2,
+               {1.0, -2.0, 3.0, -2.0});
+
+  // CholeskyCorr
+  check_single("chol_corr_valid", Transform::CholeskyCorr, M, 2, 2,
+               {1.0, 0.5, 0.0, std::sqrt(0.75)});
+  check_single("chol_corr_tol_in", Transform::CholeskyCorr, M, 2, 2,
+               {1.0, 0.5, 0.0, std::sqrt(0.75 + 0.995e-8)});
+  check_single("chol_corr_tol_out", Transform::CholeskyCorr, M, 2, 2,
+               {1.0, 0.5, 0.0, std::sqrt(0.75 + 2e-8)});
+  check_single("chol_corr_upper_nz", Transform::CholeskyCorr, M, 2, 2,
+               {1.0, 0.0, 1e-12, 1.0});
+  check_single("chol_corr_upper_nan", Transform::CholeskyCorr, M, 2, 2,
+               {1.0, 0.0, nan, 1.0});
+  check_single("chol_corr_diag_zero", Transform::CholeskyCorr, M, 2, 2,
+               {1.0, 1.0, 0.0, 0.0});
+  check_single("chol_corr_empty", Transform::CholeskyCorr, M, 0, 0, {});
+
+  // CholeskyCov
+  check_single("chol_cov_valid", Transform::CholeskyCov, M, 3, 2,
+               {1.0, 2.0, -3.0, 0.0, 0.5, 4.0});
+  check_single("chol_cov_upper_nz", Transform::CholeskyCov, M, 3, 2,
+               {1.0, 2.0, -3.0, 1e-9, 0.5, 4.0});
+  check_single("chol_cov_diag_neg", Transform::CholeskyCov, M, 2, 2,
+               {1.0, 0.0, 0.0, -0.1});
+  check_single("chol_cov_diag_nan", Transform::CholeskyCov, M, 2, 2,
+               {1.0, 0.0, 0.0, nan});
+  check_single("chol_cov_lower_nan", Transform::CholeskyCov, M, 2, 2,
+               {1.0, nan, 0.0, 1.0});
+
+  // Covariance & Correlation across 1x1, 2x2 (incl. near-singular), 3x3, 9x9.
+  check_single("cov_1x1_ok", Transform::Covariance, M, 1, 1, {1.0});
+  check_single("cov_1x1_tol_low", Transform::Covariance, M, 1, 1, {0.5e-8});
+  check_single("cov_1x1_tol_hi", Transform::Covariance, M, 1, 1, {2e-8});
+  check_single("cov_1x1_inf", Transform::Covariance, M, 1, 1, {inf});
+  check_single("cov_1x1_nan", Transform::Covariance, M, 1, 1, {nan});
+  check_single("cov_2x2_ok", Transform::Covariance, M, 2, 2,
+               {2.0, 0.5, 0.5, 3.0});
+  check_single("cov_2x2_near_sing_ok", Transform::Covariance, M, 2, 2,
+               {1.0, 1.0 - 1e-13, 1.0 - 1e-13, 1.0});
+  check_single("cov_2x2_not_pd", Transform::Covariance, M, 2, 2,
+               {1.0, 1.0, 1.0, 1.0});
+  check_single("cov_2x2_asym_in", Transform::Covariance, M, 2, 2,
+               {2.0, 0.5, 0.5 + 0.5e-8, 2.0});
+  check_single("cov_2x2_asym_out", Transform::Covariance, M, 2, 2,
+               {2.0, 0.5, 0.5 + 2e-8, 2.0});
+  check_single("cov_2x2_nan_off", Transform::Covariance, M, 2, 2,
+               {2.0, nan, 0.5, 2.0});
+  check_single("cov_2x2_inf_diag", Transform::Covariance, M, 2, 2,
+               {inf, 0.0, 0.0, 1.0});
+  for (int k : {3, 9}) {
+    std::vector<double> spd((size_t)(k * k), 0.0);
+    for (int i = 0; i < k; ++i) {
+      spd[(size_t)(i + i * k)] = 2.0;
+      if (i + 1 < k) {
+        spd[(size_t)(i + (i + 1) * k)] = 0.2;
+        spd[(size_t)((i + 1) + i * k)] = 0.2;
+      }
+    }
+    check_single("cov_" + std::to_string(k) + "x" + std::to_string(k) + "_ok",
+                 Transform::Covariance, M, k, k, spd);
+    spd[0] = -1.0;
+    check_single("cov_" + std::to_string(k) + "x" + std::to_string(k) + "_bad",
+                 Transform::Covariance, M, k, k, spd);
+  }
+  check_single("corr_0x0", Transform::Correlation, M, 0, 0, {});
+  check_single("corr_2x2_ok", Transform::Correlation, M, 2, 2,
+               {1.0, 0.4, 0.4, 1.0});
+  check_single("corr_2x2_diag_in", Transform::Correlation, M, 2, 2,
+               {1.0 + 0.5e-8, 0.4, 0.4, 1.0});
+  check_single("corr_2x2_diag_out", Transform::Correlation, M, 2, 2,
+               {1.0 + 2e-8, 0.4, 0.4, 1.0});
+  check_single("corr_2x2_not_pd", Transform::Correlation, M, 2, 2,
+               {1.0, 1.5, 1.5, 1.0});
+
+  // StochasticColumn & StochasticRow
+  check_single("stoch_col_ok", Transform::StochasticColumn, M, 2, 2,
+               {0.3, 0.7, 0.4, 0.6});
+  check_single("stoch_col_tol_in", Transform::StochasticColumn, M, 2, 2,
+               {0.3, 0.7 + 0.5e-8, 0.4, 0.6});
+  check_single("stoch_col_tol_out", Transform::StochasticColumn, M, 2, 2,
+               {0.3, 0.7 + 2e-8, 0.4, 0.6});
+  check_single("stoch_col_neg", Transform::StochasticColumn, M, 2, 2,
+               {-0.1, 1.1, 0.4, 0.6});
+  check_single("stoch_col_nan", Transform::StochasticColumn, M, 2, 2,
+               {0.3, nan, 0.4, 0.6});
+  check_single("stoch_row_ok", Transform::StochasticRow, M, 2, 2,
+               {0.3, 0.4, 0.7, 0.6});
+  check_single("stoch_row_tol_in", Transform::StochasticRow, M, 2, 2,
+               {0.3, 0.4, 0.7 + 0.5e-8, 0.6});
+  check_single("stoch_row_tol_out", Transform::StochasticRow, M, 2, 2,
+               {0.3, 0.4, 0.7 + 2e-8, 0.6});
+  check_single("stoch_row_neg", Transform::StochasticRow, M, 2, 2,
+               {0.3, -0.1, 0.7, 1.1});
+  check_single("stoch_row_nan", Transform::StochasticRow, M, 2, 2,
+               {0.3, 0.4, nan, 0.6});
+
+  // Multi-dim array indexing & error-message parity for ContiguousLeaves and
+  // FirstIndexFast: 2x3 outer array, corrupt leaf (1, 2) => index 5.
+  for (auto storage : {stanli::StructuredStorage::ContiguousLeaves,
+                       stanli::StructuredStorage::FirstIndexFast}) {
+    const auto pack = [&](const std::vector<double>& good_leaf,
+                          const std::vector<double>& bad_leaf, int bad_idx) {
+      const int64_t batch = 6;
+      const int64_t leaf_len = (int64_t)good_leaf.size();
+      std::vector<double> buf((size_t)(batch * leaf_len));
+      for (int64_t leaf = 0; leaf < batch; ++leaf) {
+        const auto& src = leaf == bad_idx ? bad_leaf : good_leaf;
+        if (storage == stanli::StructuredStorage::ContiguousLeaves) {
+          std::copy(src.begin(), src.end(), buf.begin() + leaf * leaf_len);
+        } else {
+          const int64_t i = leaf / 3;
+          const int64_t j = leaf % 3;
+          const int64_t outer_serial = i + 2 * j;
+          for (int64_t e = 0; e < leaf_len; ++e)
+            buf[(size_t)(outer_serial + batch * e)] = src[(size_t)e];
+        }
+      }
+      return buf;
+    };
+
+    // Simplex appends [2][3]
+    {
+      const std::vector<double> good{0.2, 0.3, 0.5};
+      const std::vector<double> bad{0.2, 0.3, 0.7};
+      stanli::StructuredCheckSpec spec;
+      spec.kind = Transform::Simplex;
+      spec.leaf = V;
+      spec.storage = storage;
+      spec.name = "x";
+      spec.dims = {2, 3, 3};
+      const auto ok_buf = pack(good, bad, -1);
+      check(capture([&] {
+              stanli::check_structured_value(ok_buf.data(),
+                                             (int64_t)ok_buf.size(), spec);
+            }).kind == Outcome::Accepted,
+            "multi-dim simplex valid");
+      const auto bad_buf = pack(good, bad, 5);
+      const Captured got = capture([&] {
+        stanli::check_structured_value(bad_buf.data(), (int64_t)bad_buf.size(),
+                                       spec);
+      });
+      const Captured want =
+          stan_capture(Transform::Simplex, V, 3, 1, "x[2][3]", bad);
+      check(got.kind == want.kind && got.message == want.message,
+            "multi-dim simplex exact error parity");
+    }
+
+    // Covariance retains base name "x" (no [2][3])
+    {
+      const std::vector<double> good{2.0, 0.2, 0.2, 2.0};
+      const std::vector<double> bad{1.0, 2.0, 2.0, 1.0};
+      stanli::StructuredCheckSpec spec;
+      spec.kind = Transform::Covariance;
+      spec.leaf = M;
+      spec.storage = storage;
+      spec.name = "x";
+      spec.dims = {2, 3, 2, 2};
+      const auto ok_buf = pack(good, bad, -1);
+      check(capture([&] {
+              stanli::check_structured_value(ok_buf.data(),
+                                             (int64_t)ok_buf.size(), spec);
+            }).kind == Outcome::Accepted,
+            "multi-dim cov valid");
+      const auto bad_buf = pack(good, bad, 5);
+      const Captured got = capture([&] {
+        stanli::check_structured_value(bad_buf.data(), (int64_t)bad_buf.size(),
+                                       spec);
+      });
+      const Captured want =
+          stan_capture(Transform::Covariance, M, 2, 2, "x", bad);
+      check(got.kind == want.kind && got.message == want.message,
+            "multi-dim cov exact error parity");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   test_leaf_oracles();
+  test_fast_path_exact_parity();
   test_nested_layout_and_malformed();
   test_declaration_geometry_is_evaluated_once();
   test_data_arrays();

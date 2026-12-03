@@ -201,9 +201,8 @@ struct PrepTrace {
       for (const Slot& s : g.slots) r.slot_elems += s.len;
       for (const auto& f : fills)
         r.fill_elems += static_cast<int64_t>(f.second.size());
-      r.idata_arrays = static_cast<int64_t>(g.idata_pool.size());
-      for (const auto& v : g.idata_pool)
-        r.idata_elems += static_cast<int64_t>(v.size());
+      r.idata_arrays = static_cast<int64_t>(g.idata_array_count());
+      r.idata_elems = static_cast<int64_t>(g.integer_storage_size());
       r.udata = static_cast<int64_t>(g.udata_pool.size());
     }
   }
@@ -492,22 +491,22 @@ struct Addr {
 // density right, so the read path, the write path and the data repack all
 // come here rather than each walking the strides themselves.
 inline Addr flat_addr(const std::vector<int64_t>& D, bool mat,
-                      const std::vector<int64_t>& ix) {
+                      const int64_t* ix, size_t n_ix) {
   const size_t n_arr = D.size() - (mat ? 2 : 0);
   const int64_t rows = mat ? D[n_arr] : 0;
   const int64_t elem = mat ? rows * D[n_arr + 1] : 1;
   Addr a;
   int64_t stride = elem;
   for (size_t d = n_arr; d-- > 0;) {
-    if (d < ix.size()) a.off += ix[d] * stride;
+    if (d < n_ix) a.off += ix[d] * stride;
     stride *= D[d];
   }
-  if (ix.size() <= n_arr) {  // whole elements, contiguous
+  if (n_ix <= n_arr) {  // whole elements, contiguous
     a.len = elem;
-    for (size_t d = ix.size(); d < n_arr; ++d) a.len *= D[d];
+    for (size_t d = n_ix; d < n_arr; ++d) a.len *= D[d];
     return a;
   }
-  if (ix.size() == n_arr + 1) {  // one row of an element
+  if (n_ix == n_arr + 1) {  // one row of an element
     a.off += ix[n_arr];
     a.len = D[n_arr + 1];
     a.stride = rows;
@@ -515,6 +514,11 @@ inline Addr flat_addr(const std::vector<int64_t>& D, bool mat,
   }
   a.off += ix[n_arr + 1] * rows + ix[n_arr];  // one cell
   return a;
+}
+
+inline Addr flat_addr(const std::vector<int64_t>& D, bool mat,
+                      const std::vector<int64_t>& ix) {
+  return flat_addr(D, mat, ix.data(), ix.size());
 }
 
 inline std::vector<double> graph_order(const DataMap::Entry& en,
@@ -820,6 +824,7 @@ struct Lowering {
   struct BuiltinDispatch {
     BuiltinFamily family = BuiltinFamily::Elementwise;
     const BuiltinSpec* builtin = nullptr;
+    const BuiltinSpec* unique_builtin = nullptr;
     const DensitySpec* density = nullptr;
     std::optional<ScalarRng> scalar_rng;
 
@@ -827,9 +832,11 @@ struct Lowering {
     BuiltinDispatch(BuiltinFamily selected,
                     const BuiltinSpec* builtin_call = nullptr,
                     const DensitySpec* density_call = nullptr,
-                    std::optional<ScalarRng> rng = std::nullopt)
+                    std::optional<ScalarRng> rng = std::nullopt,
+                    const BuiltinSpec* unique_call = nullptr)
         : family(selected),
           builtin(builtin_call),
+          unique_builtin(unique_call),
           density(density_call),
           scalar_rng(rng) {}
   };
@@ -1000,6 +1007,19 @@ struct Lowering {
   // return use the promoted type, but a direct formal reference keeps its own.
   std::map<std::string, bool> udf_formal_autodiff;
   std::map<std::string, unsigned> effectful_cache;
+  struct BuiltinCacheEntry {
+    std::string name;
+    std::array<uint16_t, 6> arg_views{};
+    uint16_t result_view = 0;
+    uint8_t arity = 0;
+    uint8_t fn_lib = 0;
+    uint8_t kind = 0;
+    bool valid = false;
+    BuiltinDispatch dispatch;
+  };
+  std::array<BuiltinCacheEntry, 8> builtin_dispatch_cache{};
+  size_t builtin_dispatch_next = 0;
+  BuiltinDispatch cached_resolve_builtin(const mir::Expr& e);
   // Set while bind_data computes the data block's sizes to check the input.
   // A size that prints prints when prepare_data reaches its declaration, as
   // in CmdStan, so these early evaluations skip print statements.
@@ -1190,10 +1210,13 @@ struct Lowering {
     observations[{v.slot, v.si}] = std::move(en);
   }
   const DataMap::Entry* observation(const Val& v) const {
+    if (observations.empty()) return nullptr;
     auto it = observations.find({v.slot, v.si});
     return it == observations.end() ? nullptr : &it->second;
   }
-  void forget_observation(const Val& v) { observations.erase({v.slot, v.si}); }
+  void forget_observation(const Val& v) {
+    if (!observations.empty()) observations.erase({v.slot, v.si});
+  }
   void check_slot_budget(int64_t len) {
     if (bounded_output) {
       if (len < 0 || g.slots.size() >= 256 ||
@@ -1762,7 +1785,8 @@ struct Lowering {
   static bool has_target_pe(const mir::Stmt& s);
 
   bool scan_block(const std::vector<mir::Stmt>& body,
-                  const std::function<bool(const mir::Stmt&)>& stop);
+                  const std::function<bool(const mir::Stmt&)>& stop,
+                  bool skip_structured_wa_for = false);
   static bool while_sizes_from_loop_state(const mir::Stmt& s);
   std::optional<Flow> unroll_while(const mir::Stmt& s);
   // Runs `unroll`, which lowers `loop` trip by trip. A branch that this
@@ -1783,14 +1807,23 @@ struct Lowering {
   int while_unroll_depth = 0;
   bool needs_runtime_control(const mir::Stmt& s);
   bool call_needs_runtime_control(const mir::Expr& e);
+  bool structured_wa_for(const mir::Stmt& s);
   std::set<const mir::FunDef*> scanned_calls;
   bool call_scan_partial = false;
+  int scan_for_depth = 0;
+  // Monotonic epoch bumped whenever any environment read by
+  // needs_runtime_control changes, so repeated scans of the same statement
+  // under an unchanged environment reuse the cached answer.
+  uint64_t scan_env_epoch = 0;
+  std::unordered_map<const mir::Stmt*, std::pair<uint64_t, bool>>
+      stmt_scan_cache;
   // Statements of called functions that the scan of one write_array block
   // visits. The corpus needs at most 2,185; ctsem_ctsm_post4_100 needs over
   // a million, in a search loop nested in a function that a loop calls.
   static constexpr int64_t kControlScanSteps = int64_t{1} << 14;
   int64_t control_scan_steps = 0;
   std::unordered_map<std::string, bool> call_scan_answers;
+  std::unordered_map<std::string, bool> udf_static_scan_cache;
 
   // A Break/Continue selected by a runtime condition cannot be lowered as a
   // standalone conditional island: its jump target belongs to the enclosing
@@ -1817,12 +1850,14 @@ struct Lowering {
                                           : std::optional<long>(found->second));
     }
     int_env[name] = value;
+    ++scan_env_epoch;
   }
   void scan_erase_int(const std::string& name) {
     const auto found = int_env.find(name);
     if (found == int_env.end()) return;
     if (int_env_log) int_env_log->emplace_back(name, found->second);
     int_env.erase(found);
+    ++scan_env_epoch;
   }
   struct IntEnvScope {
     Lowering& lowering;
@@ -1834,11 +1869,14 @@ struct Lowering {
     IntEnvScope(const IntEnvScope&) = delete;
     IntEnvScope& operator=(const IntEnvScope&) = delete;
     ~IntEnvScope() {
-      for (auto it = log.rbegin(); it != log.rend(); ++it) {
-        if (it->second)
-          lowering.int_env[it->first] = *it->second;
-        else
-          lowering.int_env.erase(it->first);
+      if (!log.empty()) {
+        for (auto it = log.rbegin(); it != log.rend(); ++it) {
+          if (it->second)
+            lowering.int_env[it->first] = *it->second;
+          else
+            lowering.int_env.erase(it->first);
+        }
+        ++lowering.scan_env_epoch;
       }
       lowering.int_env_log = outer;
     }
@@ -2064,14 +2102,13 @@ struct Lowering {
   Val lower_wiener_packed(const mir::Expr& e, CallArguments& actuals,
                           const WienerForm& form);
 
-  Val finish_emit(Op op, int64_t out_len, SlotInfo out_si,
-                  std::vector<int> idata, bool autodiff) {
+  Val finish_emit(Op op, int64_t out_len, SlotInfo out_si, IntSpan idata,
+                  bool autodiff) {
     const int o = add_slot(out_len, false);
     op.out = o;
     if (!idata.empty()) {
-      g.idata_pool.push_back(std::move(idata));
-      op.idata = g.idata_pool.back().data();
-      op.n_idata = (int64_t)g.idata_pool.back().size();
+      op.idata = g.push_idata(idata);
+      op.n_idata = static_cast<int64_t>(idata.size);
     }
     g.ops.push_back(op);
     return {o, autodiff, out_si};
@@ -2086,15 +2123,15 @@ struct Lowering {
   // Low-level emission for dynamic slot lists and graph scaffolding whose
   // output dependency is explicit at the call site.
   Val emit_raw(uint16_t opcode, std::vector<int> ins, int64_t out_len,
-               SlotInfo out_si, std::vector<int> idata = {}, int out2 = -1,
+               SlotInfo out_si, IntSpan idata = {}, int out2 = -1,
                bool autodiff = false);
 
   // The expression seam: a pure result is parameter-free exactly when all of
   // its inputs are. initializer_list avoids a temporary input-list allocation
   // and makes forgetting dependency propagation impossible.
   Val emit_value(uint16_t opcode, std::initializer_list<Val> ins,
-                 int64_t out_len, SlotInfo out_si = {},
-                 std::vector<int> idata = {}, int out2 = -1);
+                 int64_t out_len, SlotInfo out_si = {}, IntSpan idata = {},
+                 int out2 = -1);
 
   // Fallback for expressions with no native lowering: a data-only subtree
   // is evaluated at compile time and materialized as a constant. Unsupported
@@ -2386,7 +2423,8 @@ struct Lowering {
   // Elementwise math, reductions, and dot products.
   std::optional<Val> lower_eltwise_fn(const mir::Expr& e,
                                       CallArguments& actuals,
-                                      const BuiltinSpec* builtin);
+                                      const BuiltinSpec* builtin,
+                                      const BuiltinSpec* unique_builtin);
 
   // Matrix shape and algebra: transposes, reshapes, factorizations,
   // slices, and concatenations.
@@ -2527,8 +2565,8 @@ struct Lowering {
   struct WaMark {
     std::optional<size_t> n_tp_start, n_gq_start;
     mir::OutputCursor output_cursor;
-    size_t n_fills = 0, n_ops = 0, n_slots = 0, n_idata = 0, n_udata = 0,
-           td_mark = 0;
+    size_t n_fills = 0, n_ops = 0, n_slots = 0, n_udata = 0, td_mark = 0;
+    Graph::IdataMark idata_mark;
     size_t n_known_outputs = 0, n_target_terms = 0, n_jac_slots = 0,
            n_extra_roots = 0;
     std::map<std::string, TupleBlock> tuple_blocks;
@@ -2562,7 +2600,7 @@ struct Lowering {
     m.n_target_terms = target_terms.size();
     m.n_jac_slots = jac_slots.size();
     m.n_extra_roots = extra_roots.size();
-    m.n_idata = g.idata_pool.size();
+    m.idata_mark = g.idata_mark();
     m.n_udata = g.udata_pool.size();
     m.td_mark = td_journal.size();
     m.n_param_names = out.param_names.size();
@@ -2597,7 +2635,7 @@ struct Lowering {
     out.transformed_data_draws = m.transformed_data_draws;
     g.ops.resize(m.n_ops);
     g.slots.resize(m.n_slots);
-    g.idata_pool.resize(m.n_idata);
+    g.idata_rollback(m.idata_mark);
     g.udata_pool.resize(m.n_udata);
     // Later lowering reuses the removed slot numbers, so drop every entry
     // that names one. A stale cached constant would otherwise point at a
@@ -2875,7 +2913,7 @@ struct Lowering {
   // KernelCtx that each one carries, while a retained loop replays at about
   // 10 ns per instruction. The two break even between 384k and 576k raw
   // operations, and a loop is kept only when it is itself large.
-  static constexpr size_t kRetainLoopGraphOps = size_t{1} << 19;
+  static constexpr size_t kRetainLoopGraphOps = size_t{1} << 17;
   static constexpr size_t kRetainLoopOps = size_t{1} << 14;
   static constexpr size_t kRetainLoopOpsPerTrip = 32;
   // A retained loop's integers exist only at run time, too late for a later

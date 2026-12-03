@@ -209,6 +209,140 @@ std::vector<const std::vector<double>*> known_values(
   return values;
 }
 
+// Eliminate identity `0.0 + x`, `x + 0.0`, and `x - 0.0` ops where the zero
+// operand is an unwritten non-parameter fill of exact +0.0 values and the
+// surviving operand already matches the output length and is never mutated
+// afterwards. Preserves NaN/Inf/finite values and avoids touching roots or
+// region-captured slots.
+int fold_additive_identities(
+    Graph& g, const std::vector<std::pair<int, std::vector<double>>>& fills,
+    const std::vector<int>& roots) {
+  const size_t n_slots = g.slots.size();
+  const size_t n_ops = g.ops.size();
+  if (n_ops == 0 || fills.empty()) return 0;
+
+  // Quick check: if no fill holds all exact +0.0 values, no identity fold is
+  // possible. Saves allocating per-slot vectors on large unrolled graphs.
+  std::vector<int> zero_fill_slots;
+  for (const auto& f : fills) {
+    const int slot = f.first;
+    if (slot < 0 || static_cast<size_t>(slot) >= n_slots ||
+        g.slots[(size_t)slot].is_param || f.second.empty() ||
+        static_cast<int64_t>(f.second.size()) != g.slots[(size_t)slot].len)
+      continue;
+    bool all_zero = true;
+    for (double x : f.second) {
+      uint64_t bits = 0;
+      std::memcpy(&bits, &x, sizeof bits);
+      if (bits != 0) {
+        all_zero = false;
+        break;
+      }
+    }
+    if (all_zero) zero_fill_slots.push_back(slot);
+  }
+  if (zero_fill_slots.empty()) return 0;
+
+  std::vector<int> writers(n_slots, 0);
+  std::vector<int> last_writer(n_slots, -1);
+  std::vector<char> unsafe_out(n_slots, 0);
+  for (int r : roots)
+    if (r >= 0 && static_cast<size_t>(r) < n_slots) unsafe_out[(size_t)r] = 1;
+  if (g.result_slot >= 0 && static_cast<size_t>(g.result_slot) < n_slots)
+    unsafe_out[(size_t)g.result_slot] = 1;
+  for (size_t s = 0; s < n_slots; ++s)
+    if (g.slots[s].is_param || g.slots[s].pinned) unsafe_out[s] = 1;
+
+  for (size_t i = 0; i < n_ops; ++i) {
+    const Op& op = g.ops[i];
+    if (op.out >= 0) {
+      ++writers[(size_t)op.out];
+      last_writer[(size_t)op.out] = static_cast<int>(i);
+    }
+    if (op.out2 >= 0) {
+      ++writers[(size_t)op.out2];
+      last_writer[(size_t)op.out2] = static_cast<int>(i);
+    }
+    if (op.opcode == OP_ISLAND || op.opcode == OP_LOOP ||
+        op.opcode == OP_REGION_MAP || op.opcode == OP_REDUCE_SUM) {
+      for (int j = 0; j < op.n_in; ++j)
+        if (op.in[j] >= 0) unsafe_out[(size_t)op.in[j]] = 1;
+    }
+  }
+
+  std::vector<int64_t> fill_of(n_slots, -1);
+  for (size_t f = 0; f < fills.size(); ++f)
+    if (fills[f].first >= 0 && static_cast<size_t>(fills[f].first) < n_slots)
+      fill_of[(size_t)fills[f].first] = static_cast<int64_t>(f);
+
+  std::vector<int8_t> zero_cache(n_slots, -1);
+  const auto is_pos_zero = [&](int slot) -> bool {
+    if (slot < 0 || static_cast<size_t>(slot) >= n_slots) return false;
+    int8_t& cached = zero_cache[(size_t)slot];
+    if (cached >= 0) return cached != 0;
+    if (writers[(size_t)slot] != 0 || g.slots[(size_t)slot].is_param ||
+        fill_of[(size_t)slot] < 0) {
+      cached = 0;
+      return false;
+    }
+    const std::vector<double>& v = fills[(size_t)fill_of[(size_t)slot]].second;
+    if (v.empty() ||
+        static_cast<int64_t>(v.size()) != g.slots[(size_t)slot].len) {
+      cached = 0;
+      return false;
+    }
+    for (double x : v) {
+      uint64_t bits = 0;
+      std::memcpy(&bits, &x, sizeof bits);
+      if (bits != 0) {
+        cached = 0;
+        return false;
+      }
+    }
+    cached = 1;
+    return true;
+  };
+
+  std::vector<int> rename(n_slots, -1);
+  const auto resolve = [&](int s) {
+    if (s < 0 || static_cast<size_t>(s) >= n_slots) return s;
+    const int r = rename[(size_t)s];
+    return r < 0 ? s : r;
+  };
+
+  std::vector<char> drop(n_ops, 0);
+  int removed = 0;
+  for (size_t i = 0; i < n_ops; ++i) {
+    Op& op = g.ops[i];
+    for (int j = 0; j < op.n_in; ++j) op.in[j] = resolve(op.in[j]);
+    if ((op.opcode != OP_ADD && op.opcode != OP_SUB) || op.n_in != 2 ||
+        op.variant != 0 || op.out < 0 || op.out2 >= 0 || op.udata != nullptr ||
+        op.dyn_lengths || op.primal_source >= 0)
+      continue;
+    if (writers[(size_t)op.out] != 1 || unsafe_out[(size_t)op.out]) continue;
+    int src = -1;
+    if (op.opcode == OP_ADD && is_pos_zero(op.in[0]))
+      src = op.in[1];
+    else if (is_pos_zero(op.in[1]))
+      src = op.in[0];
+    if (src < 0 || src == op.out) continue;
+    if (g.slots[(size_t)src].len != g.slots[(size_t)op.out].len) continue;
+    if (last_writer[(size_t)src] >= static_cast<int>(i)) continue;
+    rename[(size_t)op.out] = src;
+    drop[i] = 1;
+    ++removed;
+  }
+
+  if (removed) {
+    std::vector<Op> kept;
+    kept.reserve(n_ops - static_cast<size_t>(removed));
+    for (size_t i = 0; i < n_ops; ++i)
+      if (!drop[i]) kept.push_back(g.ops[i]);
+    g.ops = std::move(kept);
+  }
+  return removed;
+}
+
 }  // namespace
 
 ConstFoldStats const_fold(
@@ -236,7 +370,10 @@ ConstFoldStats const_fold(
       n_const += (size_t)is_const[i];
       if (is_const[i] && !known_value[i]) run.push_back(i);
     }
-    if (n_const == 0) return st;
+    if (n_const == 0) {
+      st.ops_removed += fold_additive_identities(g, fills, roots);
+      return st;
+    }
     // Evaluates the first `count` ops of `run`, and with `collect` keeps
     // the outputs that anything still needs: a surviving op's input, or a
     // root. The rest was scaffolding and is simply gone.
@@ -311,7 +448,10 @@ ConstFoldStats const_fold(
       }
     };
     if (evaluate(run.size(), true)) break;
-    if (run.empty()) return st;
+    if (run.empty()) {
+      st.ops_removed += fold_additive_identities(g, fills, roots);
+      return st;
+    }
     // The first op to throw is the first whose prefix of `run` throws.
     size_t ok = 0, fails = run.size();
     while (fails - ok > 1) {
@@ -342,6 +482,7 @@ ConstFoldStats const_fold(
     if (!is_const[i]) kept.push_back(g.ops[i]);
   st.ops_removed = (int)(g.ops.size() - kept.size());
   g.ops = std::move(kept);
+  st.ops_removed += fold_additive_identities(g, fills, roots);
   return st;
 }
 

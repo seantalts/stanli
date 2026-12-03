@@ -61,7 +61,8 @@ Lowering::BuiltinDispatch Lowering::resolve_builtin(const mir::Expr& e) {
       // the pure-kernel dispatch a builtin descriptor normally selects.
       if (registered->builtin()->shape == BuiltinShapePolicy::Rng)
         return rng_dispatch(registered->builtin()->rng);
-      return {BuiltinFamily::Elementwise, registered->builtin()};
+      return {BuiltinFamily::Elementwise, registered->builtin(), nullptr,
+              std::nullopt, builtin_spec(e.name, e.args.size())};
     }
     return {BuiltinFamily::Density, nullptr, registered->density()};
   }
@@ -69,7 +70,9 @@ Lowering::BuiltinDispatch Lowering::resolve_builtin(const mir::Expr& e) {
   // may still have an established specialized path below (notably integer
   // operator spellings). Preserve that dispatch without attaching the
   // incompatible descriptor.
-  if (function_registered(e.name)) return {BuiltinFamily::Elementwise};
+  if (function_registered(e.name))
+    return {BuiltinFamily::Elementwise, nullptr, nullptr, std::nullopt,
+            builtin_spec(e.name, e.args.size())};
   // Keep the scalar-RNG vocabulary in the shared classifier used by the
   // graph, interpreter, and runtime-region compiler. The selected family is
   // still carried into the handler, so dispatch performs this lookup once.
@@ -88,20 +91,62 @@ Lowering::BuiltinDispatch Lowering::resolve_builtin(const mir::Expr& e) {
 bool Lowering::expr_effectful(const mir::Expr& e) {
   return expr_effects(e) != 0;
 }
+Lowering::BuiltinDispatch Lowering::cached_resolve_builtin(const mir::Expr& e) {
+  if (e.args.size() > 6 || e.unsized.leaf == mir::UnsizedLeaf::Unknown)
+    return resolve_builtin(e);
+  std::array<uint16_t, 6> arg_views{};
+  for (size_t i = 0; i < e.args.size(); ++i) {
+    if (e.args[i].unsized.leaf == mir::UnsizedLeaf::Unknown)
+      return resolve_builtin(e);
+    arg_views[i] = static_cast<uint16_t>(
+        (static_cast<uint16_t>(e.args[i].unsized.depth) << 8) |
+        static_cast<uint16_t>(e.args[i].unsized.leaf));
+  }
+  const uint16_t result_view =
+      static_cast<uint16_t>((static_cast<uint16_t>(e.unsized.depth) << 8) |
+                            static_cast<uint16_t>(e.unsized.leaf));
+  const uint8_t arity = static_cast<uint8_t>(e.args.size());
+  const uint8_t fn_lib = static_cast<uint8_t>(e.fn_lib);
+  const uint8_t kind = static_cast<uint8_t>(e.kind);
+  for (const BuiltinCacheEntry& entry : builtin_dispatch_cache) {
+    if (entry.valid && entry.arity == arity &&
+        entry.result_view == result_view && entry.fn_lib == fn_lib &&
+        entry.kind == kind && entry.arg_views == arg_views &&
+        entry.name == e.name)
+      return entry.dispatch;
+  }
+  const BuiltinDispatch dispatch = resolve_builtin(e);
+  BuiltinCacheEntry& slot =
+      builtin_dispatch_cache[builtin_dispatch_next++ &
+                             (builtin_dispatch_cache.size() - 1)];
+  slot.name = e.name;
+  slot.arg_views = arg_views;
+  slot.result_view = result_view;
+  slot.arity = arity;
+  slot.fn_lib = fn_lib;
+  slot.kind = kind;
+  slot.dispatch = dispatch;
+  slot.valid = true;
+  return dispatch;
+}
+
 unsigned Lowering::expr_effects(const mir::Expr& e) {
-  unsigned effects = 0;
-  if (mir::stateful_intrinsic_kind(e)) effects |= kStatefulEffect;
-  if (e.kind == mir::Expr::FunApp && e.fn_suffix == mir::FnSuffix::Rng)
-    effects |= kRngEffect;
-  if (e.kind == mir::Expr::FunApp && e.fn_lib == mir::Expr::Lib::UserDefined)
-    effects |= fun_effects(mir::function_key(e));
-  if (mir::is_reduce_sum(e) && reduce_sum_effectful(e))
-    effects |= kStatefulEffect;
-  // A function passed to an ODE solver or another higher-order call runs
-  // when the call does.
-  if (e.kind == mir::Expr::Var)
+  if (e.kind == mir::Expr::LitInt || e.kind == mir::Expr::LitReal) return 0;
+  if (e.kind == mir::Expr::Var) {
+    if (fun_defs.empty()) return 0;
     if (const mir::FunDef* callback = mir::find_function(fun_defs, e))
-      effects |= fun_effects(mir::function_key(*callback));
+      return fun_effects(mir::function_key(*callback));
+    return 0;
+  }
+  unsigned effects = 0;
+  if (e.kind == mir::Expr::FunApp) {
+    if (mir::stateful_intrinsic_kind(e)) effects |= kStatefulEffect;
+    if (e.fn_suffix == mir::FnSuffix::Rng) effects |= kRngEffect;
+    if (e.fn_lib == mir::Expr::Lib::UserDefined)
+      effects |= fun_effects(mir::function_key(e));
+    if (mir::is_reduce_sum(e) && reduce_sum_effectful(e))
+      effects |= kStatefulEffect;
+  }
   for (const auto& a : e.args) effects |= expr_effects(a);
   return effects;
 }
@@ -826,12 +871,73 @@ Lowering::Val Lowering::lower_call_udf(const mir::Expr& e,
     }
   }
   const std::vector<mir::Stmt>* body = &f.body;
+  bool rewritten_body = false;
   if (non_tail_return(f.body, true) ||
       std::any_of(f.body.begin(), f.body.end(), return_in_branch)) {
     auto rewritten =
         std::make_shared<std::vector<mir::Stmt>>(single_exit_body(f, e));
     g.udata_pool.push_back(rewritten);
     body = rewritten.get();
+    rewritten_body = true;
+  }
+  if (in_write_array && scanned_calls.empty()) {
+    std::string key;
+    const auto append = [&](const void* bytes, size_t n) {
+      key.append(static_cast<const char*>(bytes), n);
+    };
+    const auto append_vector = [&](const auto& v) {
+      const size_t n = v.size();
+      append(&n, sizeof n);
+      if (n) append(v.data(), n * sizeof v[0]);
+    };
+    const mir::FunDef* const def = &f;
+    append(&def, sizeof def);
+    const bool flags[3] = {region_current != nullptr, data_extent_scope,
+                           rewritten_body};
+    append(&while_unroll_depth, sizeof while_unroll_depth);
+    append(&structured_outer_depth, sizeof structured_outer_depth);
+    const int policy = static_cast<int>(structured_policy);
+    append(&policy, sizeof policy);
+    append(flags, sizeof flags);
+    for (size_t i = 0; i < binds.size(); ++i) {
+      const char tags[3] = {binds[i].is_int ? 'i' : '-',
+                            binds[i].data ? 'd' : '-',
+                            !binds[i].is_int ? 'v' : '-'};
+      append(tags, sizeof tags);
+      if (binds[i].is_int) append(&binds[i].iv, sizeof(long));
+      if (const auto& d = binds[i].data) {
+        append(&d->is_int, sizeof d->is_int);
+        append_vector(d->dims);
+        append_vector(d->r);
+        append_vector(d->i);
+      }
+      if (!binds[i].is_int) {
+        const Val& v = binds[i].v;
+        const int64_t shape[6] = {g.slots[v.slot].len,
+                                  v.si.rows,
+                                  v.si.cols,
+                                  v.si.param_free,
+                                  static_cast<int64_t>(v.si.kind),
+                                  v.autodiff ? 1 : 0};
+        append(shape, sizeof shape);
+        append(&v.si.shape, sizeof v.si.shape);
+      }
+    }
+    const auto known = udf_static_scan_cache.find(key);
+    if (known != udf_static_scan_cache.end()) {
+      if (!known->second) write_array_known_static = true;
+    } else {
+      control_scan_steps = 0;
+      call_scan_partial = false;
+      ++scan_env_epoch;
+      const bool needs = scan_block(
+          *body,
+          [&](const mir::Stmt& child) { return needs_runtime_control(child); },
+          /*skip_structured_wa_for=*/true);
+      if (!call_scan_partial)
+        udf_static_scan_cache.emplace(std::move(key), needs);
+      if (!needs) write_array_known_static = true;
+    }
   }
   // CmdStan passes the CALLER's propto__ value into a user density.
   const Flow flow = lower_stmts(*body);
@@ -1435,7 +1541,7 @@ Lowering::Val Lowering::lower_funapp(const mir::Expr& e) {
   if (e.name == "eval" && e.args.size() == 1) return actuals.at(0).value();
   if (const auto wiener = wiener_form(e.name, e.args.size()))
     return lower_wiener_packed(e, actuals, *wiener);
-  const BuiltinDispatch dispatch = resolve_builtin(e);
+  const BuiltinDispatch dispatch = cached_resolve_builtin(e);
 
   // One family decision replaces the former chain of optional handlers.
   // A handler can still decline a malformed/unsupported overload so the
@@ -1464,7 +1570,9 @@ Lowering::Val Lowering::lower_funapp(const mir::Expr& e) {
       if (auto v = lower_callable_transform(e, actuals)) return *v;
       break;
     case BuiltinFamily::Elementwise:
-      if (auto v = lower_eltwise_fn(e, actuals, dispatch.builtin)) return *v;
+      if (auto v = lower_eltwise_fn(e, actuals, dispatch.builtin,
+                                    dispatch.unique_builtin))
+        return *v;
       break;
     case BuiltinFamily::Matrix:
       if (auto v = lower_matrix_fn(e, actuals)) return *v;
@@ -1761,7 +1869,13 @@ std::optional<Lowering::Val> Lowering::lower_density_fn(
 }
 // Elementwise math, reductions, and dot products.
 std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
-    const mir::Expr& e, CallArguments& actuals, const BuiltinSpec* builtin) {
+    const mir::Expr& e, CallArguments& actuals, const BuiltinSpec* builtin,
+    const BuiltinSpec* unique_builtin) {
+  const auto shaped = [&](BuiltinShapePolicy shape) -> const BuiltinSpec* {
+    return unique_builtin != nullptr && unique_builtin->shape == shape
+               ? unique_builtin
+               : nullptr;
+  };
   // The register engine already implements Stan's integer division and
   // remainder, including zero-divisor errors. Preserve the selected integer
   // overload even when its result is subsequently promoted to real.
@@ -1796,8 +1910,7 @@ std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
   // factorisations -- an LLT of a symmetric positive definite matrix, and
   // a triangular solve that never reads the upper triangle -- so they are
   // different results, not faster routes to the same one.
-  const BuiltinSpec* solve =
-      shaped_builtin_spec(e.name, e.args.size(), BuiltinShapePolicy::Solve);
+  const BuiltinSpec* solve = shaped(BuiltinShapePolicy::Solve);
   if (solve == nullptr && e.name == "Divide__" && e.args.size() == 2 &&
       !mir::is_unsized(e.args.at(0), mir::UnsizedLeaf::Real) &&
       !mir::is_unsized(e.args.at(0), mir::UnsizedLeaf::Int) &&
@@ -1957,9 +2070,21 @@ std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
           std::vector<double>(len, std::numeric_limits<double>::quiet_NaN()));
       return placeholder;
     }
-    const std::vector<Val> values{a, b};
-    const BuiltinLayout layout = resolved_builtin_layout(e, *builtin, values);
-    SlotInfo si = values[layout.result_argument].si;
+    const bool both_scalar = is_scalar(a) && is_scalar(b) &&
+                             mir::language_scalar(e.args[0]) &&
+                             mir::language_scalar(e.args[1]) &&
+                             !has_runtime_shape(a) && !has_runtime_shape(b);
+    BuiltinLayout layout;
+    SlotInfo si;
+    if (both_scalar) {
+      layout.lanes = 1;
+      layout.result_argument = 0;
+      si = a.si;
+    } else {
+      const std::vector<Val> values{a, b};
+      layout = resolved_builtin_layout(e, *builtin, values);
+      si = values[layout.result_argument].si;
+    }
     si.param_free = a.si.param_free && b.si.param_free;
     if (builtin->opcode == OP_ADD && !in_write_array && a.autodiff &&
         is_matrix(a.si) && a.si.rows == a.si.cols && !g.ops.empty()) {
@@ -2084,8 +2209,7 @@ std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
   // shared Stan Math evaluator into one constant container. No kernel or
   // graph edge -- the result is param-free by construction, and extents,
   // spacing rules, and domain errors are CmdStan's own.
-  if (const BuiltinSpec* ctor = shaped_builtin_spec(
-          e.name, e.args.size(), BuiltinShapePolicy::Constructor)) {
+  if (const BuiltinSpec* ctor = shaped(BuiltinShapePolicy::Constructor)) {
     std::vector<double> ctor_args;
     ctor_args.reserve(e.args.size());
     for (const mir::Expr& argument : e.args) {
@@ -2130,8 +2254,7 @@ std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
   // performs Stan Math's own index checks. Contiguous maps keep the
   // aliasing slice layout; strided and gathered maps land on the same
   // slice/gather kernels the named branches used.
-  if (const BuiltinSpec* slice = shaped_builtin_spec(
-          e.name, e.args.size(), BuiltinShapePolicy::SliceView);
+  if (const BuiltinSpec* slice = shaped(BuiltinShapePolicy::SliceView);
       slice != nullptr && !builtin_slice_is_expansion(slice->slice)) {
     // Expansion descriptors fall through to their specialized graph
     // lowerings below and in the matrix/append families: dynamic rep
@@ -2246,8 +2369,7 @@ std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
   // shape_of -- the language pairs a vector with a row_vector here, and
   // the only thing the difference could change, element order, is the
   // same on both sides because a length is all either view carries.
-  if (const BuiltinSpec* paired = shaped_builtin_spec(
-          e.name, e.args.size(), BuiltinShapePolicy::PairedReduction)) {
+  if (const BuiltinSpec* paired = shaped(BuiltinShapePolicy::PairedReduction)) {
     actuals.require_arity(paired->arity);
     Val a = actuals.at(0).value();
     Val b = paired->arity == 2 ? actuals.at(1).value() : a;
@@ -2277,8 +2399,8 @@ std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
   // shared kernel, whose in-order accumulation matches the AoS
   // reverse-mode overloads CmdStan's model block instantiates (the old
   // ones-vector GEMM lowering grouped by Eigen's product packets instead).
-  if (const BuiltinSpec* grouped = shaped_builtin_spec(
-          e.name, e.args.size(), BuiltinShapePolicy::GroupedReduction)) {
+  if (const BuiltinSpec* grouped =
+          shaped(BuiltinShapePolicy::GroupedReduction)) {
     actuals.require_arity(grouped->arity);
     Val a = actuals.at(0).value();
     Val b = grouped->arity == 2 ? actuals.at(1).value() : a;
@@ -2308,8 +2430,7 @@ std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
   // shared resolver supplying the shape checks, the idata block, and the
   // shape half of the variant; the autodiff half comes from the emitted
   // value, the same bit the named branches always stamped.
-  if (const BuiltinSpec* matrix = shaped_builtin_spec(
-          e.name, e.args.size(), BuiltinShapePolicy::MatrixOp))
+  if (const BuiltinSpec* matrix = shaped(BuiltinShapePolicy::MatrixOp))
     return lower_matrix_op(e, actuals, *matrix);
 
   // Registered reductions: one container argument, one scalar result,
@@ -2317,8 +2438,7 @@ std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
   // tolerates hand-built MIR without numeric metadata. sum keeps its
   // integer-surface and runtime-extent specializations here; prod, min,
   // and max stay below on their provenance-aware phased lowerings.
-  if (const BuiltinSpec* reduction =
-          stanli::reduction_builtin_spec(e.name, e.args.size());
+  if (const BuiltinSpec* reduction = shaped(BuiltinShapePolicy::Reduction);
       reduction != nullptr) {
     if (e.name == "sum") {
       const bool int_surface =
@@ -2375,6 +2495,15 @@ std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
         builtin->result == FunctionArgumentKind::Integer)) {
     actuals.require_arity(1);
     Val a = actuals.at(0).value();
+    if (builtin->shape == BuiltinShapePolicy::Elementwise &&
+        builtin->arguments[0] == BuiltinArgumentKind::Real && is_scalar(a) &&
+        mir::language_scalar(e.args[0]) && !has_runtime_shape(a)) {
+      SlotInfo si = a.si;
+      stamp_kind(&si, e.unsized);
+      si.param_free = a.si.param_free;
+      return with_layout(emit_value(builtin->opcode, {a}, 1, si),
+                         ExpressionLayout::scalar());
+    }
     const BuiltinLayout resolved =
         resolved_builtin_layout(e, *builtin, std::vector<Val>{a});
     SlotInfo si = a.si;

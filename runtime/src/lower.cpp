@@ -964,7 +964,9 @@ void Lowering::run_passes(const std::vector<int>& roots, const PassPlan& plan) {
   // Deleting the write/read-back pairs first is what leaves a plain
   // arithmetic lane for reroll to vectorize.
   const auto forward_time = prep.start();
-  const int forwarded = forward_stores_to_loads(g, update_roots);
+  int forwarded = forward_stores_to_loads(g, update_roots);
+  if (plan.elide_stores)
+    forwarded += elide_dead_element_stores(g, update_roots);
   trace("store_forward", forward_time, update_roots, PrepTrace::Extra::Removed,
         forwarded);
   if (plan.constfold) {

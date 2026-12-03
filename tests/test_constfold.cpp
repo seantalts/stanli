@@ -285,6 +285,92 @@ static void test_scalarizes_uniform_constant() {
          scalarize_uniform_constants(g, fills) == 0);
 }
 
+// Additive identity folding: 0.0 + x, x + 0.0, and x - 0.0 fold to x while
+// 0.0 - x, -0.0 + x, mutated x, and root outputs are left intact.
+static void test_fold_additive_identities() {
+  auto make_zero_add = [](uint16_t opcode, bool zero_lhs, double zero_val,
+                          int64_t len, bool mutate_x) {
+    Graph g;
+    Fills fills;
+    const int p = g.add_slot(len, true);
+    const int x = g.add_slot(len, false);
+    g.add_op(OP_EXPV, {p}, x);
+    const int z = g.add_slot(len, false);
+    fills.emplace_back(z, std::vector<double>((size_t)len, zero_val));
+    const int y = g.add_slot(len, false);
+    if (zero_lhs)
+      g.add_op(opcode, {z, x}, y);
+    else
+      g.add_op(opcode, {x, z}, y);
+    if (mutate_x) {
+      const int one = g.add_slot(1, false);
+      fills.emplace_back(one, std::vector<double>{1.0});
+      g.add_op(OP_SET_INDEX_INPLACE, {x, one}, x, {0});
+    }
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_SUM_VEC, {y}, out);
+    g.result_slot = out;
+    return std::pair<Graph, Fills>{std::move(g), std::move(fills)};
+  };
+
+  struct Case {
+    const char* label;
+    uint16_t opcode;
+    bool zero_lhs;
+    double zero_val;
+    int64_t len;
+    bool mutate_x;
+    bool root_y;
+    int want_removed;
+  };
+  const Case cases[] = {
+      {"0.0 + x scalar", OP_ADD, true, 0.0, 1, false, false, 1},
+      {"x + 0.0 vector", OP_ADD, false, 0.0, 3, false, false, 1},
+      {"x - 0.0 vector", OP_SUB, false, 0.0, 3, false, false, 1},
+      {"0.0 - x kept", OP_SUB, true, 0.0, 3, false, false, 0},
+      {"-0.0 + x kept", OP_ADD, true, -0.0, 3, false, false, 0},
+      {"mutated x kept", OP_ADD, true, 0.0, 3, true, false, 0},
+      {"root output kept", OP_ADD, true, 0.0, 3, false, true, 0},
+  };
+  for (const Case& c : cases) {
+    auto [g, fills] =
+        make_zero_add(c.opcode, c.zero_lhs, c.zero_val, c.len, c.mutate_x);
+    Graph ref = g;
+    const std::vector<double> want = run_grad(std::move(ref), fills);
+    std::vector<int> roots = {g.result_slot};
+    if (c.root_y) roots.push_back(g.ops[1].out);
+    const ConstFoldStats st = const_fold(g, fills, roots);
+    expect(c.label, st.ops_removed == c.want_removed);
+    const std::vector<double> got = run_grad(std::move(g), fills);
+    expect("additive identity output size", got.size() == want.size());
+    for (size_t i = 0; i < want.size() && i < got.size(); ++i)
+      expect(c.label, got[i] == want[i]);
+  }
+
+  // NaN preservation: 0.0 + NaN must still evaluate to NaN after folding.
+  {
+    Graph g;
+    Fills fills;
+    const int p = g.add_slot(1, true);
+    const int z = g.add_slot(1, false);
+    fills.emplace_back(z, std::vector<double>{0.0});
+    const int y = g.add_slot(1, false);
+    g.add_op(OP_ADD, {z, p}, y);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_SQUARE, {y}, out);
+    g.result_slot = out;
+    const ConstFoldStats st = const_fold(g, fills, {out});
+    expect("0.0 + param folded", st.ops_removed == 1);
+    Executor ex(std::move(g));
+    for (const auto& f : fills)
+      std::copy(f.second.begin(), f.second.end(), ex.value_ptr(f.first));
+    ex.params_data()[0] = std::numeric_limits<double>::quiet_NaN();
+    double grad = 0.0;
+    const double val = ex.gradient(&grad);
+    expect("0.0 + NaN stays NaN", std::isnan(val));
+  }
+}
+
 int main() {
   {  // kernels register through the first Executor
     Graph g;
@@ -302,6 +388,7 @@ int main() {
   test_known_outputs();
   test_one_throw_keeps_the_rest();
   test_scalarizes_uniform_constant();
+  test_fold_additive_identities();
   if (failures == 0) std::printf("test_constfold OK\n");
   return failures == 0 ? 0 : 1;
 }

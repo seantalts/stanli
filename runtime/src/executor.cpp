@@ -321,7 +321,7 @@ static void ensure_registered() {
 }
 
 void Graph::compact_idata() {
-  if (compact_idata_ || idata_pool.empty()) return;
+  if (compact_idata_ || (idata_pool.empty() && idata_slabs_.empty())) return;
 
   bool has_views = false;
   for (const Op& op : ops) {
@@ -332,12 +332,15 @@ void Graph::compact_idata() {
     // Rewrites can remove every integer-using op but leave its pool behind.
     // No lookup or temporary allocation is needed to release an all-dead pool.
     std::vector<std::vector<int>>{}.swap(idata_pool);
+    std::vector<IdataSlab>{}.swap(idata_slabs_);
+    idata_slab_arrays_ = 0;
     return;
   }
 
-  // Exact bases are the mutable pool's ownership contract. In particular,
-  // do not infer ownership using pointer ranges: const-folding subgraphs
-  // borrow parent payloads, and hand-built graphs can borrow external data.
+  // Exact bases are the mutable idata_pool's ownership contract; slabs own
+  // contiguous non-overlapping allocations exclusively. In particular, do not
+  // infer ownership for unrecognized pointers: const-folding subgraphs borrow
+  // parent payloads, and hand-built graphs can borrow external data.
   constexpr size_t unused = std::numeric_limits<size_t>::max();
   struct Entry {
     const int* data;
@@ -345,33 +348,95 @@ void Graph::compact_idata() {
     size_t offset = unused;
   };
   std::vector<Entry> entries;
-  entries.reserve(idata_pool.size());
-  for (size_t i = 0; i < idata_pool.size(); ++i)
-    if (!idata_pool[i].empty()) entries.push_back({idata_pool[i].data(), i});
-  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
-    return std::less<const int*>{}(a.data, b.data);
-  });
-  const auto find = [&](const int* p) {
+  if (!idata_pool.empty()) {
+    entries.reserve(idata_pool.size());
+    for (size_t i = 0; i < idata_pool.size(); ++i)
+      if (!idata_pool[i].empty()) entries.push_back({idata_pool[i].data(), i});
+    std::sort(entries.begin(), entries.end(),
+              [](const Entry& a, const Entry& b) {
+                return std::less<const int*>{}(a.data, b.data);
+              });
+  }
+  const auto find_pool = [&](const int* p) {
     return std::lower_bound(entries.begin(), entries.end(), p,
                             [](const Entry& entry, const int* value) {
                               return std::less<const int*>{}(entry.data, value);
                             });
   };
 
+  struct SlabRange {
+    const int* begin;
+    const int* end;
+  };
+  std::vector<SlabRange> slab_ranges;
+  if (!idata_slabs_.empty()) {
+    slab_ranges.reserve(idata_slabs_.size());
+    for (const IdataSlab& s : idata_slabs_)
+      if (s.used != 0)
+        slab_ranges.push_back({s.data.get(), s.data.get() + s.used});
+    std::sort(slab_ranges.begin(), slab_ranges.end(),
+              [](const SlabRange& a, const SlabRange& b) {
+                return std::less<const int*>{}(a.begin, b.begin);
+              });
+  }
+  const auto in_slab = [&](const int* p, int64_t n) -> bool {
+    if (slab_ranges.empty()) return false;
+    const auto it =
+        std::upper_bound(slab_ranges.begin(), slab_ranges.end(), p,
+                         [](const int* ptr, const SlabRange& r) {
+                           return std::less<const int*>{}(ptr, r.begin);
+                         });
+    if (it == slab_ranges.begin()) return false;
+    const SlabRange& r = *(it - 1);
+    if (std::less<const int*>{}(p, r.begin) ||
+        !std::less<const int*>{}(p, r.end))
+      return false;
+    return static_cast<uint64_t>(n) <= static_cast<uint64_t>(r.end - p);
+  };
+
   size_t total = 0;
   const size_t max_size = std::vector<int>{}.max_size();
-  for (const Op& op : ops) {
+  std::vector<size_t> op_offsets(ops.size(), unused);
+  std::unordered_map<const int*, std::pair<size_t, size_t>> slab_dedup;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    const Op& op = ops[i];
     if (op.idata == nullptr) continue;
-    const auto entry = find(op.idata);
-    if (entry == entries.end() || entry->data != op.idata) return;
-    const size_t size = idata_pool[entry->pool_index].size();
-    if (static_cast<uint64_t>(op.n_idata) > size) return;
-    if (entry->offset == unused) {
-      if (size > max_size - total)
-        throw std::length_error("integer payload storage is too large");
-      entry->offset = total;
-      total += size;
+    if (!entries.empty()) {
+      const auto entry = find_pool(op.idata);
+      if (entry != entries.end() && entry->data == op.idata) {
+        const size_t size = idata_pool[entry->pool_index].size();
+        if (static_cast<uint64_t>(op.n_idata) > size) return;
+        if (entry->offset == unused) {
+          if (size > max_size - total)
+            throw std::length_error("integer payload storage is too large");
+          entry->offset = total;
+          total += size;
+        }
+        op_offsets[i] = entry->offset;
+        continue;
+      }
     }
+    if (in_slab(op.idata, op.n_idata)) {
+      const size_t size = static_cast<size_t>(op.n_idata);
+      auto [it, inserted] =
+          slab_dedup.emplace(op.idata, std::pair{total, size});
+      if (inserted) {
+        if (size > max_size - total)
+          throw std::length_error("integer payload storage is too large");
+        total += size;
+        op_offsets[i] = it->second.first;
+      } else if (size <= it->second.second) {
+        op_offsets[i] = it->second.first;
+      } else {
+        if (size > max_size - total)
+          throw std::length_error("integer payload storage is too large");
+        op_offsets[i] = total;
+        it->second = {total, size};
+        total += size;
+      }
+      continue;
+    }
+    return;
   }
 
   std::shared_ptr<std::vector<int>> compact;
@@ -382,19 +447,32 @@ void Graph::compact_idata() {
       const auto& payload = idata_pool[entry.pool_index];
       std::copy(payload.begin(), payload.end(), compact->data() + entry.offset);
     }
+    for (size_t i = 0; i < ops.size(); ++i) {
+      if (ops[i].idata == nullptr || op_offsets[i] == unused ||
+          ops[i].n_idata == 0)
+        continue;
+      if (!entries.empty()) {
+        const auto entry = find_pool(ops[i].idata);
+        if (entry != entries.end() && entry->data == ops[i].idata) continue;
+      }
+      std::memcpy(compact->data() + op_offsets[i], ops[i].idata,
+                  static_cast<size_t>(ops[i].n_idata) * sizeof(int));
+    }
   }
 
   // Every allocation and refusal precedes publication. The remaining raw
   // pointer assignments, shared_ptr move and vector swap cannot throw.
   compact_idata_ = std::move(compact);
-  for (Op& op : ops) {
-    if (op.idata == nullptr) continue;
-    const auto entry = find(op.idata);
-    assert(entry != entries.end() && entry->offset != unused);
-    op.idata = compact_idata_->data() + entry->offset;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    if (ops[i].idata == nullptr) continue;
+    assert(op_offsets[i] != unused);
+    ops[i].idata =
+        compact_idata_ ? compact_idata_->data() + op_offsets[i] : nullptr;
   }
   // clear() would retain the outer vector's per-payload metadata capacity.
   std::vector<std::vector<int>>{}.swap(idata_pool);
+  std::vector<IdataSlab>{}.swap(idata_slabs_);
+  idata_slab_arrays_ = 0;
 }
 
 Executor::Executor(Graph g) : graph_(std::move(g)) {
@@ -744,7 +822,7 @@ void Executor::bind_() {
     if (!b) continue;
     const size_t ci = has_shared_primals ? (size_t)primal_sources[i] : i;
     if (op.out2 < 0 && k.cached_micro &&
-        (op.opcode != OP_INDEX || graph_.idata_pool.empty())) {
+        (op.opcode != OP_INDEX || !graph_.has_mutable_idata())) {
       const size_t before = micro_.size();
       if (pending.empty()) run_start = before;
       if (k.cached_micro(ctx_[ci], micro_)) {

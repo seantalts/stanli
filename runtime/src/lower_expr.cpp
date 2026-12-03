@@ -193,6 +193,11 @@ long Lowering::answer_shape_query(const mir::Expr& e, const SlotInfo& si,
 }
 
 long Lowering::eval_int(const mir::Expr& e) {
+  if (e.kind == mir::Expr::LitInt) return e.lit_i;
+  if (e.kind == mir::Expr::Var && fun_defs.empty()) {
+    auto it = int_env.find(e.name);
+    if (it != int_env.end()) return it->second;
+  }
   if (const unsigned effects = expr_effects(e)) {
     if (!data_extent_scope || effects != kMessageEffect)
       fail("effectful expression cannot be used as a compile-time integer",
@@ -1169,12 +1174,18 @@ Lowering::Val Lowering::lower_expr_impl(const mir::Expr& e) {
           !is_matrix(base.si)) {
         const auto& D = *bdims;
         const bool mat = array_shape(base.si).leaf == ViewKind::Matrix;
-        std::vector<int64_t> ix;
+        int64_t ix_stack[8];
+        std::vector<int64_t> ix_heap;
+        int64_t* ix = ix_stack;
+        if (n_idx > 8) {
+          ix_heap.resize(n_idx);
+          ix = ix_heap.data();
+        }
         for (size_t d = 0; d < n_idx; ++d)
-          ix.push_back(stan_index(eval_int(e.args[1 + d].args[0]), D[d],
-                                  "array[uni, ...] index", e.raw) -
-                       1);
-        const Addr a = flat_addr(D, mat, ix);
+          ix[d] = stan_index(eval_int(e.args[1 + d].args[0]), D[d],
+                             "array[uni, ...] index", e.raw) -
+                  1;
+        const Addr a = flat_addr(D, mat, ix, n_idx);
         if (a.stride != 1)
           return with_layout(
               emit_value(OP_SLICE_STRIDED, {base}, a.len,
@@ -1294,10 +1305,12 @@ Lowering::Val Lowering::lower_expr_impl(const mir::Expr& e) {
       }
       // Data-only slicing with no native path (e.g. one matrix out of a
       // data array of matrices) evaluates at compile time.
-      const bool base_seen = e.args[0].kind != mir::Expr::Var ||
-                             td.find(e.args[0].name) != nullptr;
-      if (base_seen) {
-        if (auto v = fold_const(e)) return *v;
+      if (base.si.param_free) {
+        const bool base_seen = e.args[0].kind != mir::Expr::Var ||
+                               td.find(e.args[0].name) != nullptr;
+        if (base_seen) {
+          if (auto v = fold_const(e)) return *v;
+        }
       }
       int64_t flat = 0;
       if (all_single && e.args.size() == 2 && mir::language_scalar(e)) {
@@ -1440,15 +1453,14 @@ Lowering::Val Lowering::lower_expr_impl(const mir::Expr& e) {
 // output dependency is explicit at the call site.
 Lowering::Val Lowering::emit_raw(uint16_t opcode, std::vector<int> ins,
                                  int64_t out_len, SlotInfo out_si,
-                                 std::vector<int> idata, int out2,
-                                 bool autodiff) {
+                                 IntSpan idata, int out2, bool autodiff) {
   check_fixed_input_count(ins.size(), opcode);
   Op op;
   op.opcode = opcode;
   op.out2 = out2;
   op.n_in = 0;
   for (int s : ins) op.in[op.n_in++] = s;
-  return finish_emit(op, out_len, out_si, std::move(idata), autodiff);
+  return finish_emit(op, out_len, out_si, idata, autodiff);
 }
 // The expression seam: a pure result is parameter-free exactly when all of
 // its inputs are. initializer_list avoids a temporary input-list allocation
@@ -1456,7 +1468,7 @@ Lowering::Val Lowering::emit_raw(uint16_t opcode, std::vector<int> ins,
 Lowering::Val Lowering::emit_value(uint16_t opcode,
                                    std::initializer_list<Val> ins,
                                    int64_t out_len, SlotInfo out_si,
-                                   std::vector<int> idata, int out2) {
+                                   IntSpan idata, int out2) {
   check_fixed_input_count(ins.size(), opcode);
   Op op;
   op.opcode = opcode;
@@ -1487,8 +1499,7 @@ Lowering::Val Lowering::emit_value(uint16_t opcode,
     out_si.param_free = out_si.param_free && in.si.param_free;
     autodiff = autodiff || in.autodiff;
   }
-  if (extent < 0)
-    return finish_emit(op, out_len, out_si, std::move(idata), autodiff);
+  if (extent < 0) return finish_emit(op, out_len, out_si, idata, autodiff);
   for (const Val& in : ins)
     if (!has_runtime_shape(in) && g.slots[in.slot].len != 1)
       fail(std::string(opcode_name(opcode)) +
@@ -1505,7 +1516,7 @@ Lowering::Val Lowering::emit_value(uint16_t opcode,
   check_fixed_input_count(static_cast<size_t>(op.n_in) + 1, opcode);
   op.dyn_extent_in = static_cast<int8_t>(op.n_in);
   op.in[op.n_in++] = extent;
-  Val result = finish_emit(op, out_len, out_si, std::move(idata), autodiff);
+  Val result = finish_emit(op, out_len, out_si, idata, autodiff);
   if (elementwise) result.runtime_dims = {extent};
   return result;
 }
