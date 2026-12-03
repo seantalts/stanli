@@ -965,8 +965,10 @@ void Lowering::run_passes(const std::vector<int>& roots, const PassPlan& plan) {
   // arithmetic lane for reroll to vectorize.
   const auto forward_time = prep.start();
   int forwarded = forward_stores_to_loads(g, update_roots);
+  // Stores that nothing reads go later, in the elide_stores stage.
   if (plan.elide_stores)
-    forwarded += elide_dead_element_stores(g, update_roots);
+    forwarded += elide_dead_element_stores(g, update_roots,
+                                           DeadStoreMode::OverwriteOnly);
   trace("store_forward", forward_time, update_roots, PrepTrace::Extra::Removed,
         forwarded);
   if (plan.constfold) {
@@ -1043,7 +1045,9 @@ void Lowering::run_passes(const std::vector<int>& roots, const PassPlan& plan) {
     // whose bodies name outer slots in a payload this rename cannot
     // reach.
     const auto elide_time = prep.start();
-    const int elided = elide_full_extent_stores(g, current_roots);
+    int elided =
+        elide_dead_element_stores(g, current_roots, DeadStoreMode::Full);
+    elided += elide_full_extent_stores(g, current_roots);
     trace("elide_stores", elide_time, current_roots, PrepTrace::Extra::Removed,
           elided);
   }
