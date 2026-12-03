@@ -4789,6 +4789,7 @@ void test_integer_expressions() {
 // must become runtime control instead of reusing iteration 1's cached static
 // result.
 void test_write_array_scan_memoization() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   namespace pw = portable_writer;
   const mir::Expr flag = pw::var("flag", pw::view(mir::UnsizedLeaf::Int));
