@@ -43,10 +43,10 @@ The code is checked for syntax and type errors here. The model is
   chains consecutively, so those ids must be `k, k+1, ...`. `control` takes
   `adapt_delta`, `max_treedepth`, `stepsize`, `metric`, `adapt_engaged`
   and, as a stanli addition, `adapt_metric` (see [sample_model()]); any
-  other entry prints an error naming it, then `sampling()` messages "error in specifying
-  arguments; sampling not done" and returns an empty fit, as rstan does. A
-  model that cannot be built from the data, such as one whose transformed data
-  rejects, is reported the same way with "failed to create the sampler;
+  other entry prints an error naming it, then `sampling()` messages "error
+  in specifying arguments; sampling not done" and returns an empty fit, as
+  rstan does. A model that cannot be built from the data, such as one whose
+  transformed data rejects, is reported the same way with "failed to create the sampler;
   sampling not done". `algorithm = "HMC"`, `sample_file` and
   `diagnostic_file` are errors. `init` may be `"random"`, a radius, `"0"`, a
   list for all chains, a list of lists with one per chain, or a function

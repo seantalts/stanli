@@ -22,14 +22,14 @@ sample_more(
 \item{refresh}{Print a progress update every `refresh` transitions; the
 numbering continues from the fit's transitions. 0 prints no progress.}
 
-\item{show_messages}{`FALSE` drops the sampler's notices and the model's own
-output, as in [sample_model()].}
-
 \item{parallel_chains}{Chains to run at once. Defaults to all of them.}
 
 \item{threads_per_chain}{Deprecated, as in [sample_model()]: the run uses
 the thread count of the fit's model. Another count gives a warning of
 class `deprecatedWarning` and rebuilds the model with that count.}
+
+\item{show_messages}{`FALSE` drops the sampler's notices and the model's own
+output, as in [sample_model()].}
 
 \item{...}{Not used; any other sampler setting is an error.}
 }

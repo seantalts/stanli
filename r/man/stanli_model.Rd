@@ -45,7 +45,7 @@ stanli_model(
   matrix is an error, as in CmdStan.}
 
 \item{mir}{Portable MIR text from stanli's compiler, for example the
-output of \code{stanli-compile} or Python's \code{stan_to_mir()}, for a build
+output of `stanli-compile` or Python's `stan_to_mir()`, for a build
 without the embedded compiler. Rarely needed. Stock stanc's MIR is
 refused.}
 
