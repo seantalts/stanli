@@ -4,6 +4,10 @@
 #' to accept it; see [bridgestan_data()].
 #'
 #' @return A single string.
+#' @examples
+#' if (stanli_available()) {
+#'   stanli_build_id()
+#' }
 #' @export
 stanli_build_id <- function() {
   load_runtime()
@@ -23,6 +27,16 @@ stanli_build_id <- function() {
 #' @param model A `stanli_model`.
 #' @return A single JSON string.
 #' @seealso [sample_nutpie()] for a client that is wired up already.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   payload <- bridgestan_data(m)
+#'   nchar(payload)
+#' }
 #' @export
 bridgestan_data <- function(model) {
   if (!inherits(model, "stanli_model"))
@@ -101,6 +115,18 @@ nutpie_reserved <- c("model", "data", "num_draws", "num_warmup", "num_chains",
 #' @return An object of class `stanli_fit` with `sampler_backend` set to
 #'   `"nutpie"` and `adaptation` recording the choice.
 #' @seealso [bridgestan_data()]
+#' @examples
+#' if (stanli_available() && requireNamespace("nutpieR", quietly = TRUE) &&
+#'     utils::packageVersion("nutpieR") >= "1.9.0") {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   fit <- sample_nutpie(m, chains = 1, warmup = 150, samples = 200,
+#'                        cores = 1)
+#'   summary(fit)
+#' }
 #' @export
 sample_nutpie <- function(model, chains = 4, seed = 1, warmup = NULL,
                           samples = 1000, adaptation = c("diag", "low_rank"),

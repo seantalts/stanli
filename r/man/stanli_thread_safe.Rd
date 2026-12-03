@@ -12,3 +12,8 @@ stanli_thread_safe()
 \description{
 Can this build run chains in parallel threads?
 }
+\examples{
+if (stanli_available()) {
+  stanli_thread_safe()
+}
+}

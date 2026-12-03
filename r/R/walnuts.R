@@ -78,6 +78,17 @@
 #' @return An object of class `stanli_fit` with `algorithm` and
 #'   `sampler_backend` set to `"walnuts"`, `max_error` recording the setting
 #'   and `step_size` the adapted macro step size of each chain.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   fit <- sample_walnuts(m, chains = 1, warmup = 150, samples = 200,
+#'                         refresh = 0)
+#'   summary(fit)
+#' }
 #' @export
 sample_walnuts <- function(model, chains = 4, seed = 1, warmup = 1000,
                            samples = 1000, max_error = 0.5, init = NULL,

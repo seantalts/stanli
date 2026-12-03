@@ -35,3 +35,9 @@ The path it was installed to, invisibly.
 Fetches the prebuilt runtime for this platform into the user cache
 directory. This is a one-time step; the library is about 16 MB.
 }
+\examples{
+# Downloads about 12 MB into tools::R_user_dir("stanli", "cache").
+if (interactive() && !stanli_available()) {
+  stanli_install()
+}
+}

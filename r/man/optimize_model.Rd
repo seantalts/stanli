@@ -25,3 +25,14 @@ Returns the posterior MODE. CmdStan's `optimize` defaults to
 offer: the change-of-variables Jacobian is folded into the graph when
 the model is lowered.
 }
+\examples{
+if (stanli_available()) {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { y ~ normal(mu, sigma); }"
+  m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+  opt <- optimize_model(m)
+  opt$values
+}
+}

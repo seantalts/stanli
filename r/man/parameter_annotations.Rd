@@ -18,3 +18,13 @@ The declaration annotations on each parameter, without the `@`:
 least one annotation are listed, in source order. Transformed parameters and
 generated quantities are not listed; an annotation on one has no effect.
 }
+\examples{
+if (stanli_available()) {
+  code <- "
+    data { int<lower=0> J; vector[J] y; }
+    parameters { real<lower=0> tau; @latent vector[J] a; }
+    model { tau ~ normal(0, 1); a ~ normal(0, tau); y ~ normal(a, 1); }"
+  m <- stanli_model(code = code, data = list(J = 4L, y = c(-1, 0, 1, 2)))
+  parameter_annotations(m)
+}
+}

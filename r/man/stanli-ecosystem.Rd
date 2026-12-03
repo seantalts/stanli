@@ -98,3 +98,21 @@ R-hat and effective sample size use [summary.stanli_fit()].
   with `readRDS()` must be sampled again from a new [stanli_model()].
   On Windows, `cores` is set to 1.
 }
+\examples{
+if (stanli_available()) {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; }
+    model { y ~ normal(mu, 1); }
+    generated quantities {
+      vector[N] log_lik;
+      for (n in 1:N) log_lik[n] = normal_lpdf(y[n] | mu, 1);
+    }"
+  y <- c(-1.2, 0.3, 0.8, 1.5, 2.1, 0.4, -0.5, 1.1)
+  m <- stanli_model(code = code, data = list(N = length(y), y = y))
+  fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+                      refresh = 0)
+  if (requireNamespace("loo", quietly = TRUE)) print(loo::loo(fit))
+  if (requireNamespace("bayesplot", quietly = TRUE)) head(bayesplot::nuts_params(fit))
+}
+}

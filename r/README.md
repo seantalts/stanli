@@ -478,6 +478,14 @@ so other builds can supply their own.) If neither is available, R uses the
 bundled JavaScript build of the same compiler through V8, or through QuickJSR
 when V8 is not installed. webR uses that build too.
 
+That JavaScript build, `inst/js/stanc.js`, is generated code. js_of_ocaml
+compiles it from stanli's fork of stanc3, at the commit that
+`inst/js/stanc.js.src` records, together with stanli's compiler passes
+from the repository's `compiler/` directory. To rebuild it from a stanli
+checkout, run `tools/build_web.sh`. [`inst/COPYRIGHTS`](inst/COPYRIGHTS) lists the
+copyright holders and licenses of the code in `stanc.js` and in the
+runtime that `stanli_install()` downloads.
+
 ## Limits
 
 - `optimize_model()` and `laplace_model()` always include the Jacobian.

@@ -12,3 +12,6 @@ stanli_available()
 \description{
 Is the stanli runtime available?
 }
+\examples{
+stanli_available()
+}

@@ -56,3 +56,13 @@ The result is what `sample_model(init = )` and `optimize_model(init = )`
 take, so unconstraining is a step per starting point rather than a second
 kind of argument.
 }
+\examples{
+if (stanli_available()) {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { y ~ normal(mu, sigma); }"
+  m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+  unconstrain(m, list(mu = 1, sigma = 2))
+}
+}

@@ -90,6 +90,14 @@ laplace_whitening_notice <- function() {
 #'   `C C' = D + W W'` the precision is `P' L (D + W W') L' P`. See
 #'   [laplace_whiten()].
 #' @return A `stanli_model`.
+#' @examples
+#' if (stanli_available()) {
+#'   m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+#'   w <- whiten(m, q_hat = 0, perm = 1, L = list(p = c(0, 1), i = 0, x = 1))
+#'   fit <- sample_model(w, chains = 1, warmup = 150, samples = 200,
+#'                       metric = "unit_e", refresh = 0)
+#'   summary(fit)
+#' }
 #' @export
 whiten <- function(model, q_hat, perm, L, lowrank = NULL) {
   laplace_whitening_notice()
@@ -122,6 +130,15 @@ whiten <- function(model, q_hat, perm, L, lowrank = NULL) {
 #'
 #' @param model A `stanli_model`.
 #' @return A named list of character vectors.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> J; vector[J] y; }
+#'     parameters { real<lower=0> tau; @latent vector[J] a; }
+#'     model { tau ~ normal(0, 1); a ~ normal(0, tau); y ~ normal(a, 1); }"
+#'   m <- stanli_model(code = code, data = list(J = 4L, y = c(-1, 0, 1, 2)))
+#'   parameter_annotations(m)
+#' }
 #' @export
 parameter_annotations <- function(model) {
   if (!inherits(model, "stanli_model"))
@@ -219,6 +236,16 @@ lw_pathfinder_mean <- function(model, seed, n) {
 #'   gradient evaluations by stage, `theta_hat`, the fill of the factor
 #'   (`nnz_L`), the repaired eigenvalue count (`n_clipped`) and `rank`, and
 #'   timings. `perm` and `latent_index` are 1-based.
+#' @examples
+#' if (stanli_available() && requireNamespace("Matrix", quietly = TRUE)) {
+#'   code <- "
+#'     data { int<lower=0> J; vector[J] y; }
+#'     parameters { real<lower=0> tau; @latent vector[J] a; }
+#'     model { tau ~ normal(0, 1); a ~ normal(0, tau); y ~ normal(a, 1); }"
+#'   m <- stanli_model(code = code, data = list(J = 4L, y = c(-1, 0, 1, 2)))
+#'   w <- laplace_whiten(m)
+#'   w$report$theta_hat
+#' }
 #' @export
 laplace_whiten <- function(model, latent = NULL, init = NULL, seed = 1,
                            max_outer = 60L, inner_iter = 2000L,

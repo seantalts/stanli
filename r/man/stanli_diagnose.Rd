@@ -18,3 +18,11 @@ Divergent transitions, treedepth saturation, E-BFMI, R-hat and
 bulk/tail effective sample size -- each either confirmed or reported
 with the number that failed and what to do about it.
 }
+\examples{
+if (stanli_available()) {
+  m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+  fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+                      refresh = 0)
+  stanli_diagnose(fit)
+}
+}

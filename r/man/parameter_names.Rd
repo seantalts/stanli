@@ -22,3 +22,14 @@ The variables declared in the `parameters` block, in declaration order.
 Transformed parameters and generated quantities are not included, so this is
 the set of names [unconstrain()] accepts.
 }
+\examples{
+if (stanli_available()) {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { y ~ normal(mu, sigma); }"
+  m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+  print(parameter_names(m))
+  parameter_names(m, scalars = TRUE)
+}
+}

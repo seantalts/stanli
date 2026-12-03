@@ -20,3 +20,12 @@ stanli_check_syntax(code, include_paths = NULL)
 Runs the Stan compiler front end on the code and nothing else: no data is
 needed and no model is built.
 }
+\examples{
+if (stanli_available()) {
+  print(stanli_check_syntax("parameters { real mu; } model { mu ~ normal(0, 1); }"))
+  # An invalid program is an error carrying the compiler's message.
+  msg <- tryCatch(stanli_check_syntax("parameters { real mu }"),
+                  error = conditionMessage)
+  cat(msg)
+}
+}

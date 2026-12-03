@@ -38,3 +38,12 @@ dropped. Every algorithm runs on `z` unchanged; sample with
 Hessians are in `z`. The result does not depend on `model` afterwards, and
 it survives the rebuild a run with a new seed does.
 }
+\examples{
+if (stanli_available()) {
+  m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+  w <- whiten(m, q_hat = 0, perm = 1, L = list(p = c(0, 1), i = 0, x = 1))
+  fit <- sample_model(w, chains = 1, warmup = 150, samples = 200,
+                      metric = "unit_e", refresh = 0)
+  summary(fit)
+}
+}

@@ -40,6 +40,19 @@
 #' Model recompilation, CSV output, and CmdStan's model methods are not provided.
 #' Consumers that dispatch on CmdStanR class names must explicitly accept this
 #' class or call the methods directly.
+#' @examples
+#' if (stanli_available() && requireNamespace("posterior", quietly = TRUE)) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+#'                       refresh = 0)
+#'   cf <- as_cstanfit(fit)
+#'   print(cf$num_chains())
+#'   cf$summary()
+#' }
 #' @export
 as_cstanfit <- function(x) {
   if (inherits(x, "stanli_cstanfit")) return(x)

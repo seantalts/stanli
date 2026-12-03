@@ -4,9 +4,9 @@
 \name{stanli-package}
 \alias{stanli}
 \alias{stanli-package}
-\title{stanli: The Stan Language Interpreter}
+\title{stanli: The 'Stan' Language Interpreter}
 \description{
-Compile and sample Stan models without a C++ toolchain. Stan models are lowered to a graph of operations over precompiled 'stan-math' kernels rather than translated to C++ and compiled, so preparing a model takes milliseconds instead of minutes. Provides adaptive Hamiltonian Monte Carlo with the diagnostics a Bayesian workflow needs (rank-normalized split R-hat, bulk and tail effective sample size, E-BFMI), and L-BFGS optimization. The runtime library is downloaded on first use rather than bundled; see stanli_install().
+Compile and sample 'Stan' models without a C++ toolchain. 'Stan' models are lowered to a graph of operations over precompiled 'stan-math' kernels rather than translated to C++ and compiled, so preparing a model takes milliseconds instead of minutes. Provides adaptive Hamiltonian Monte Carlo with the diagnostics a Bayesian workflow needs (rank-normalized split R-hat, bulk and tail effective sample size, E-BFMI), and L-BFGS optimization. The runtime library is not bundled. A call to stanli_install() downloads it once into the user cache directory, and the package downloads nothing otherwise.
 }
 \seealso{
 Useful links:
@@ -17,11 +17,25 @@ Useful links:
 
 }
 \author{
-\strong{Maintainer}: Sean Talts \email{xitrium@gmail.com}
+\strong{Maintainer}: Sean Talts \email{xitrium@gmail.com} [copyright holder]
 
 Authors:
 \itemize{
-  \item Sean Talts \email{xitrium@gmail.com}
+  \item Sean Talts \email{xitrium@gmail.com} [copyright holder]
+}
+
+Other contributors:
+\itemize{
+  \item Stan Developers and their Assignees (stanc3 in inst/js/stanc.js; Stan and Stan Math in the downloaded runtime) [copyright holder]
+  \item Inria (OCaml standard library and MenhirLib in inst/js/stanc.js) [copyright holder]
+  \item CNRS Universite Paris Diderot (js_of_ocaml runtime in inst/js/stanc.js) [copyright holder]
+  \item Jane Street Group, LLC (sexplib0, sexplib, parsexp, base and ppx runtime libraries in inst/js/stanc.js) [copyright holder]
+  \item Martin Jambon (Yojson in inst/js/stanc.js) [copyright holder]
+  \item The fmt programmers (fmt in inst/js/stanc.js) [copyright holder]
+  \item Alistair O'Brien (Grace in inst/js/stanc.js) [copyright holder]
+  \item whitequark (ppx_deriving runtime library in inst/js/stanc.js) [copyright holder]
+  \item Simon Cruanes (Iter in inst/js/stanc.js) [copyright holder]
+  \item The mtime programmers (mtime in inst/js/stanc.js) [copyright holder]
 }
 
 }

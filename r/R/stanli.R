@@ -256,6 +256,16 @@ read_utf8_file <- function(path) {
 #'   the much slower MIR interpreter; with `allow_interpreter = FALSE` (or the
 #'   environment variable `STANLI_NO_INTERPRETER` set) that is an error
 #'   instead. Either message is what to include in a bug report.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   print(m)
+#'   parameter_names(m)
+#' }
 #' @export
 stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = 1, threads_per_chain = 1, include_paths = NULL,
@@ -326,6 +336,14 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
 #'   [stanli_model()].
 #' @return `TRUE`, invisibly. An invalid program is an error carrying the
 #'   compiler's message.
+#' @examples
+#' if (stanli_available()) {
+#'   print(stanli_check_syntax("parameters { real mu; } model { mu ~ normal(0, 1); }"))
+#'   # An invalid program is an error carrying the compiler's message.
+#'   msg <- tryCatch(stanli_check_syntax("parameters { real mu }"),
+#'                   error = conditionMessage)
+#'   cat(msg)
+#' }
 #' @export
 stanli_check_syntax <- function(code, include_paths = NULL) {
   if (!is.character(code) || length(code) != 1L || is.na(code))
@@ -535,6 +553,11 @@ print.stanli_model <- function(x, ...) {
 #' @param model A `stanli_model`.
 #' @param q A point on the unconstrained scale.
 #' @return A list with `lp` and `grad`.
+#' @examples
+#' if (stanli_available()) {
+#'   m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+#'   log_prob_grad(m, 0.5)
+#' }
 #' @export
 log_prob_grad <- function(model, q) {
   .Call("stanli_r_grad", model$ptr, as.double(q))
@@ -551,6 +574,11 @@ log_prob_grad <- function(model, q) {
 #' @param q A point on the unconstrained scale.
 #' @return A list with `lp`, `grad` and `hessian`, an `n` x `n` symmetric
 #'   matrix.
+#' @examples
+#' if (stanli_available()) {
+#'   m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+#'   log_prob_hessian(m, 0.5)
+#' }
 #' @export
 log_prob_hessian <- function(model, q) {
   res <- .Call("stanli_r_hessian", model$ptr, as.double(q))
@@ -570,6 +598,16 @@ log_prob_hessian <- function(model, q) {
 #'   (`"sigma[1]"`, `"sigma[2]"`, `"B[2,3]"`), as `model$columns` and draw
 #'   columns spell them.
 #' @return A character vector.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   print(parameter_names(m))
+#'   parameter_names(m, scalars = TRUE)
+#' }
 #' @export
 parameter_names <- function(model, scalars = FALSE) {
   if (!inherits(model, "stanli_model"))
@@ -614,6 +652,15 @@ parameter_names <- function(model, scalars = FALSE) {
 #'   generated quantities and other extra entries, instead of refusing them.
 #'   See [parameter_names()]. Only for a list, not a JSON string.
 #' @return A numeric vector of length `model$n_unconstrained`.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   unconstrain(m, list(mu = 1, sigma = 2))
+#' }
 #' @export
 unconstrain <- function(model, values, partial = FALSE, init_radius = 2,
                         seed = NULL, ignore_unknown = FALSE) {
@@ -853,6 +900,17 @@ complete_partial_inits <- function(model, values, init_radius, seed,
 #'   mean(fit$step_size)` and `adapt_engaged = FALSE` to a later call reuses
 #'   an adapted metric and step size. `initial_step_size` is the step size the
 #'   chains started from: `step_size` as passed, or 1.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+#'                       refresh = 0)
+#'   summary(fit)
+#' }
 #' @export
 sample_model <- function(model, chains = 4, seed = 1, warmup = 1000,
                          samples = 1000, thin = 1, delta = 0.8,
@@ -1019,6 +1077,14 @@ append_draws <- function(a, b) {
 #'   saved warmup. `samples` is the total, the `report` sums sampling times and
 #'   problem counts, and `seed`, `warmup`, `step_size` and `inv_metric` are
 #'   those of `fit`, which is left unchanged.
+#' @examples
+#' if (stanli_available()) {
+#'   m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+#'   fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+#'                       refresh = 0)
+#'   more <- sample_more(fit, samples = 200, refresh = 0)
+#'   dim(more$draws)
+#' }
 #' @export
 sample_more <- function(fit, samples = 1000, refresh = 100,
                         parallel_chains = NULL, threads_per_chain = NULL,
@@ -1215,6 +1281,13 @@ as.array.stanli_fit <- function(x, ...) x$draws
 #' @param object A `stanli_fit`.
 #' @param ... Unused.
 #' @return A data frame, one row per column.
+#' @examples
+#' if (stanli_available()) {
+#'   m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+#'   fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+#'                       refresh = 0)
+#'   summary(fit)
+#' }
 #' @export
 summary.stanli_fit <- function(object, ...) {
   d <- dim(object$draws)
@@ -1241,6 +1314,13 @@ summary.stanli_fit <- function(object, ...) {
 #' @param fit A `stanli_fit` from NUTS. The other algorithms have no chains
 #'   to diagnose.
 #' @return The report, invisibly, after printing it.
+#' @examples
+#' if (stanli_available()) {
+#'   m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+#'   fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+#'                       refresh = 0)
+#'   stanli_diagnose(fit)
+#' }
 #' @export
 stanli_diagnose <- function(fit) {
   require_nuts_fit(fit, "stanli_diagnose()")
@@ -1264,6 +1344,16 @@ stanli_diagnose <- function(fit) {
 #'   [unconstrain()] to build one from constrained values.
 #' @param init_radius Random start radius.
 #' @return A list with `values` (named), `unconstrained`, and `lp`.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   opt <- optimize_model(m)
+#'   opt$values
+#' }
 #' @export
 optimize_model <- function(model, seed = 1, iter = 2000, init = NULL,
                            init_radius = 2) {

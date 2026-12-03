@@ -57,3 +57,12 @@ Interrupting R stops every chain after its current transition and
   An R error raised during the run, such as a time limit from
   setTimeLimit(), stops it the same way and is raised again as that error.
 }
+\examples{
+if (stanli_available()) {
+  m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+  fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+                      refresh = 0)
+  more <- sample_more(fit, samples = 200, refresh = 0)
+  dim(more$draws)
+}
+}

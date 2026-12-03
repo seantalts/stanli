@@ -19,3 +19,6 @@ an older version of the package is never picked up by a newer one.
 When that release's runtime is not in the cache but one installed by
 `stanli_install("dev")` is, the dev runtime is used.
 }
+\examples{
+stanli_runtime_path()
+}

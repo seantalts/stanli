@@ -79,3 +79,14 @@ Run the whitened model with `metric = "unit_e"` and `adapt_metric = FALSE`
 (step-size adaptation only); a short warmup is enough. Needs the Matrix
 package.
 }
+\examples{
+if (stanli_available() && requireNamespace("Matrix", quietly = TRUE)) {
+  code <- "
+    data { int<lower=0> J; vector[J] y; }
+    parameters { real<lower=0> tau; @latent vector[J] a; }
+    model { tau ~ normal(0, 1); a ~ normal(0, tau); y ~ normal(a, 1); }"
+  m <- stanli_model(code = code, data = list(J = 4L, y = c(-1, 0, 1, 2)))
+  w <- laplace_whiten(m)
+  w$report$theta_hat
+}
+}

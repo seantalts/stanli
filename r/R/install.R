@@ -62,6 +62,8 @@ runtime_cache_dir <- function(version = stanli_runtime_release) {
 #' `stanli_install("dev")` is, the dev runtime is used.
 #'
 #' @return A file path, which may not exist yet.
+#' @examples
+#' stanli_runtime_path()
 #' @export
 stanli_runtime_path <- function() {
   from_env <- Sys.getenv("STANLI_RUNTIME", "")
@@ -75,6 +77,8 @@ stanli_runtime_path <- function() {
 
 #' Is the stanli runtime available?
 #' @return `TRUE` when the runtime library is present and loadable.
+#' @examples
+#' stanli_available()
 #' @export
 stanli_available <- function() {
   file.exists(stanli_runtime_path())
@@ -100,6 +104,11 @@ stanli_available <- function() {
 #' @param quiet Passed to [utils::download.file()].
 #' @param overwrite Re-download even if the runtime is already present.
 #' @return The path it was installed to, invisibly.
+#' @examples
+#' # Downloads about 12 MB into tools::R_user_dir("stanli", "cache").
+#' if (interactive() && !stanli_available()) {
+#'   stanli_install()
+#' }
 #' @export
 stanli_install <- function(version = stanli_runtime_release, quiet = FALSE,
                            overwrite = FALSE) {
@@ -374,6 +383,10 @@ load_runtime <- function(path = stanli_runtime_path()) {
 
 #' Does this build report CmdStan's `lp__` exactly?
 #' @return Always `TRUE`: every build reproduces CmdStan's `lp__` exactly.
+#' @examples
+#' if (stanli_available()) {
+#'   stanli_exact_lp()
+#' }
 #' @export
 stanli_exact_lp <- function() {
   load_runtime()
@@ -382,6 +395,10 @@ stanli_exact_lp <- function() {
 
 #' Can this build run chains in parallel threads?
 #' @return `TRUE` when the runtime was built with thread support.
+#' @examples
+#' if (stanli_available()) {
+#'   stanli_thread_safe()
+#' }
 #' @export
 stanli_thread_safe <- function() {
   load_runtime()

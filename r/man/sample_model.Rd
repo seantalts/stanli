@@ -155,3 +155,15 @@ Interrupting R (Ctrl-C, or the stop button in RStudio) stops
   An R error raised during the run, such as a time limit from
   setTimeLimit(), stops it the same way and is raised again as that error.
 }
+\examples{
+if (stanli_available()) {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { y ~ normal(mu, sigma); }"
+  m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+  fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+                      refresh = 0)
+  summary(fit)
+}
+}

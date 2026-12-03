@@ -12,3 +12,8 @@ Always `TRUE`: every build reproduces CmdStan's `lp__` exactly.
 \description{
 Does this build report CmdStan's `lp__` exactly?
 }
+\examples{
+if (stanli_available()) {
+  stanli_exact_lp()
+}
+}

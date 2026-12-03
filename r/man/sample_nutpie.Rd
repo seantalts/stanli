@@ -64,6 +64,19 @@ adapted step size of each chain, before nutpie's per-draw jitter.
 Transformed data that draws random numbers uses `seed`, as it does in
 [sample_model()], and the fit's `model` is the model built under it.
 }
+\examples{
+if (stanli_available() && requireNamespace("nutpieR", quietly = TRUE) &&
+    utils::packageVersion("nutpieR") >= "1.9.0") {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { y ~ normal(mu, sigma); }"
+  m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+  fit <- sample_nutpie(m, chains = 1, warmup = 150, samples = 200,
+                       cores = 1)
+  summary(fit)
+}
+}
 \seealso{
 [bridgestan_data()]
 }

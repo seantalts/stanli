@@ -13,3 +13,8 @@ A single string.
 The string a BridgeStan client's model payload must carry for the runtime
 to accept it; see [bridgestan_data()].
 }
+\examples{
+if (stanli_available()) {
+  stanli_build_id()
+}
+}

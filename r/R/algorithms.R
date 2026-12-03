@@ -186,6 +186,16 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
 #'   the approximation's unnormalized log density there. `mean` holds every
 #'   column at the mean of the approximation, and `report$sampling_seconds`
 #'   the wall time of the run.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   fit <- variational_model(m, draws = 200, refresh = 0)
+#'   summary(fit)
+#' }
 #' @export
 variational_model <- function(model, algorithm = c("meanfield", "fullrank"),
                               seed = 1, iter = 10000, grad_samples = 1,
@@ -264,6 +274,16 @@ variational_model <- function(model, algorithm = c("meanfield", "fullrank"),
 #' @return A `stanli_fit` with one chain of `draws` draws. Its `sampler`
 #'   element holds `lp__`, `lp_approx__`, and `path__`, which is 1 on every
 #'   draw.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   fit <- pathfinder_model(m, draws = 200)
+#'   summary(fit)
+#' }
 #' @export
 pathfinder_model <- function(model, seed = 1, num_paths = 1, draws = 1000,
                              max_lbfgs_iters = 1000, num_elbo_draws = 25,
@@ -340,6 +360,16 @@ pathfinder_model <- function(model, seed = 1, num_paths = 1, draws = 1000,
 #'   element holds `lp__`, the log density at each draw, and `lp_approx__`,
 #'   the approximation's unnormalized log density there. `mode` holds the
 #'   unconstrained point that was expanded around.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+#'   fit <- laplace_model(m, draws = 200)
+#'   summary(fit)
+#' }
 #' @export
 laplace_model <- function(model, seed = 1, draws = 1000, mode = NULL,
                           jacobian = TRUE, iter = 2000, init = NULL,

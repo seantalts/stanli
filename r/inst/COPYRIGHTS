@@ -1,0 +1,214 @@
+Copyright and licenses of the components of stanli
+====================================================
+
+The stanli R package is copyright (c) 2026 Sean Talts and is distributed
+under the BSD 3-Clause license (see the LICENSE file).
+
+stanli's code reaches users in two places, and both are listed here:
+
+1. In this package: inst/js/stanc.js, a JavaScript build of the Stan
+   compiler (stanc3).
+2. In the runtime library that stanli_install() downloads when a user
+   calls it (nothing is downloaded otherwise). The runtime is one shared
+   library (libstanli.dylib, libstanli.so or stanli.dll) that contains
+   the Stan Math library, the Stan sampler and the Stan compiler, compiled
+   to native code.
+
+The source of every component is public, and each section below says
+where to find it.
+
+
+1. inst/js/stanc.js (bundled in this package)
+---------------------------------------------
+
+stanc.js is generated code. js_of_ocaml compiles the OCaml source of the
+Stan compiler, and of the libraries that the compiler uses, into this one
+JavaScript file. inst/js/stanc.js.src records what it was built from: the
+stanc3 repository and commit (stanc3_src_repo, stanc3_src_sha), the OCaml
+and js_of_ocaml versions, and the SHA-256 of the file. For this release
+that is
+
+    https://github.com/seantalts/stanc3.git
+    commit 1083383020505cf09552a11aa3a80d512a7c537d
+
+with stanli's own compiler passes from the stanli repository
+(https://github.com/seantalts/stanli, directories compiler/ocaml and
+compiler/js) copied into it by tools/stanc_embed/install_overlay.sh.
+
+To rebuild stanc.js, check out the stanli release that matches this
+package and run tools/build_web.sh. The script reads the stanc3
+repository, commit and opam switch from deps/pins.env and writes
+deps/stanc3/stanli-compiler.js, which is the same file as
+inst/js/stanc.js. The opam switch needs OCaml 5.5.2 and js_of_ocaml
+6.4.1. The script also builds the WebAssembly runtime and the browser
+demo, which need emsdk. The "Build browser compilers" step of
+.github/workflows/wheels.yml in the same repository runs only the
+compiler build, in CI. CI checks that its output matches
+inst/js/stanc.js byte for byte, with cmp and with
+tools/check_bundled_stanc_js.sh.
+
+Components compiled into stanc.js. The list is every library that the
+build links: the stanc3 sources and the findlib closure of their
+dependencies in the opam switch that stanc.js.src names. js_of_ocaml
+removes code that is never called, so some of these libraries may add
+little or nothing to the file.
+
+- stanc3, the Stan compiler (stanli's fork of
+  https://github.com/stan-dev/stanc3)
+  Copyright (c) 2011--2018, Stan Developers and their Assignees
+  License: BSD 3-Clause
+  Source: the repository and commit above
+
+- stanli's compiler passes (compiler/ocaml and compiler/js in the stanli
+  repository)
+  Copyright (c) 2026 Sean Talts
+  License: BSD 3-Clause
+  Source: https://github.com/seantalts/stanli
+
+- OCaml standard library 5.5.2
+  Copyright Inria (Institut National de Recherche en Informatique et en
+  Automatique)
+  License: GNU LGPL version 2.1, with the OCaml special exception on
+  linking
+  Source: https://github.com/ocaml/ocaml
+
+- js_of_ocaml 6.4.1 runtime and library
+  Copyright CNRS Universite Paris Diderot (the Ocsigen team)
+  License: GNU LGPL version 2.1 or later, with a special exception on
+  linking. The opam metadata of 6.4.1 also lists GPL-2.0-or-later; the
+  js_of_ocaml change log after 6.4.1 says that this was listed by
+  mistake and that the packages are under the LGPL with the linking
+  exception only.
+  Source: https://github.com/ocsigen/js_of_ocaml
+
+- MenhirLib 20260209, the runtime library of the Menhir parser generator
+  Copyright Inria
+  License: GNU Library GPL version 2, with a special exception on linking
+  Source: https://gitlab.inria.fr/fpottier/menhir
+
+- Yojson 3.0.0
+  Copyright (c) 2010-2012, Martin Jambon
+  License: BSD 3-Clause
+  Source: https://github.com/ocaml-community/yojson
+
+- fmt 0.11.0 (the OCaml library)
+  Copyright (c) 2016 The fmt programmers
+  License: ISC
+  Source: https://github.com/dbuenzli/fmt
+
+- Grace 0.4.1
+  Copyright (c) 2022 Alistair O'Brien
+  License: MIT
+  Source: https://github.com/johnyob/grace
+
+- sexplib0, sexplib and parsexp v0.17.0, base and
+  ocaml_intrinsics_kernel v0.17.3, the runtime libraries of the
+  ppx_compare, ppx_sexp_conv, ppx_expect and ppx_inline_test
+  preprocessors (ppx_expect and ppx_inline_test in their "nobase"
+  packaging), and ppxlib's print_diff library
+  Copyright (c) 2005--2024 Jane Street Group, LLC
+  License: MIT
+  Source: https://github.com/janestreet and https://github.com/ocaml-ppx
+
+- Iter 1.9
+  Copyright (c) 2012-2016, Simon Cruanes
+  License: BSD 2-Clause
+  Source: https://github.com/c-cube/iter
+
+- mtime 2.2.0
+  Copyright (c) 2015 The mtime programmers
+  License: ISC
+  Source: https://github.com/dbuenzli/mtime
+
+- ppx_deriving 6.1.1 runtime support
+  Copyright (c) 2014-2016 whitequark
+  License: MIT
+  Source: https://github.com/ocaml-ppx/ppx_deriving
+
+Each of the three LGPL licenses above carries an exception that allows a
+program built from the library to be distributed under terms of the
+distributor's choice. The OCaml and js_of_ocaml exception reads: "you may
+link, statically or dynamically, a 'work that uses the Library' with a
+publicly distributed version of the Library to produce an executable file
+containing portions of the Library, and distribute that executable file
+under terms of your choice, without any of the additional requirements
+listed in clause 6 of the GNU Lesser General Public License." MenhirLib's
+exception, written for the GNU Library GPL version 2, grants the same
+permission in the same words. stanc.js uses these libraries unmodified.
+
+
+2. The runtime library (downloaded by stanli_install())
+-------------------------------------------------------
+
+stanli_install() downloads stanli-runtime-<os>-<arch>.tar.gz from the
+GitHub release that this package pins (stanli_runtime_release in
+R/install.R, v0.33.0 for this version):
+
+    https://github.com/seantalts/stanli/releases
+
+The source of the runtime is the stanli repository at that release's tag.
+deps/pins.env there names the exact commits of Stan, Stan Math and stanc3,
+and deps/fetch.sh fetches them. Stan Math carries the license texts of
+the libraries that it bundles in its lib/ directory.
+
+Components compiled into the runtime:
+
+- stanli runtime
+  Copyright (c) 2026 Sean Talts
+  License: BSD 3-Clause
+  Source: https://github.com/seantalts/stanli
+
+- Stan Math library 5.4.0
+  Copyright (c) 2011-2020, Stan Developers and their Assignees
+  License: BSD 3-Clause
+  Source: https://github.com/stan-dev/math
+
+- Stan (the NUTS sampler and its adaptation)
+  Copyright (c) 2011--2020, Stan Developers and their Assignees
+  License: BSD 3-Clause
+  Source: https://github.com/stan-dev/stan
+
+- stanc3, the Stan compiler, compiled to native code, with the OCaml
+  runtime, standard library and unix library, and the other OCaml
+  libraries listed in section 1 except js_of_ocaml
+  Holders, licenses and sources as in section 1. The OCaml runtime is
+  under the same LGPL 2.1 license with the linking exception as the
+  OCaml standard library.
+
+- Eigen 5.0.1
+  Copyright the Eigen authors
+  License: Mozilla Public License 2.0
+  Source: https://gitlab.com/libeigen/eigen (bundled in Stan Math's lib/)
+
+- Boost 1.87.0
+  Copyright the individual Boost authors
+  License: Boost Software License 1.0
+  Source: https://www.boost.org (bundled in Stan Math's lib/)
+
+- SUNDIALS 6.1.1 (CVODES, IDAS, KINSOL)
+  Copyright (c) 2002-2022, Lawrence Livermore National Security and
+  Southern Methodist University
+  License: BSD 3-Clause
+  Source: https://github.com/LLNL/sundials (bundled in Stan Math's lib/)
+
+- oneTBB 2020.3 (header code only; stanli does not link the TBB library)
+  Copyright Intel Corporation
+  License: Apache License 2.0
+  Source: https://github.com/oneapi-src/oneTBB (bundled in Stan Math's
+  lib/)
+
+- RapidJSON 1.1.0
+  Copyright (C) 2015 THL A29 Limited, a Tencent company, and Milo Yip
+  License: MIT
+  Source: https://github.com/Tencent/rapidjson (bundled in Stan's lib/)
+
+- walnutpie
+  Copyright (c) 2025--2026 by the Walnutpie Developers
+  License: MIT
+  Source: https://github.com/flatironinstitute/walnuts (vendored in the
+  stanli repository at runtime/ext/walnutpie)
+
+The Linux and Windows runtimes also link the GCC C++ runtime (libstdc++
+and libgcc) statically, under the GNU GPL version 3 with the GCC Runtime
+Library Exception, and the Windows runtime links the MinGW-w64 winpthreads
+library statically, under MIT-style licenses.

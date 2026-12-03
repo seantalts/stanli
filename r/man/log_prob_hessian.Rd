@@ -21,3 +21,9 @@ Hessian is Stan's finite-difference Hessian of the gradient, the routine
 behind its Laplace approximation, so it costs `1 + 2n` gradient evaluations
 for `n` unconstrained parameters and carries finite-difference error.
 }
+\examples{
+if (stanli_available()) {
+  m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+  log_prob_hessian(m, 0.5)
+}
+}

@@ -53,14 +53,15 @@
 #'   replace, and are not supported.
 #' @return A `stanli_stanmodel`.
 #' @examples
-#' \dontrun{
-#' code <- "
-#'   data { int<lower=0> N; vector[N] y; }
-#'   parameters { real mu; real<lower=0> sigma; }
-#'   model { y ~ normal(mu, sigma); }"
-#' m <- as_stanmodel(code)
-#' fit <- rstan::sampling(m, data = list(N = 3L, y = c(1, 2, 3)))
-#' print(fit)
+#' if (stanli_available() && requireNamespace("rstan", quietly = TRUE)) {
+#'   code <- "
+#'     data { int<lower=0> N; vector[N] y; }
+#'     parameters { real mu; real<lower=0> sigma; }
+#'     model { y ~ normal(mu, sigma); }"
+#'   m <- as_stanmodel(code)
+#'   fit <- rstan::sampling(m, data = list(N = 3L, y = c(1, 2, 3)),
+#'                          chains = 1, iter = 200, refresh = 0)
+#'   print(fit)
 #' }
 #' @export
 as_stanmodel <- function(x, model_name = NULL, include_paths = NULL) {

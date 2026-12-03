@@ -73,3 +73,14 @@ Existing `stanli_fit` summary behavior is unchanged until explicitly converted.
   integration or the optional [as_stanfit()] conversion. The live model pointer
   does not survive serialization; stored-draw operations do.
 }
+\examples{
+if (stanli_available()) {
+  m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+  fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+                      refresh = 0)
+  rf <- as_rfit(fit)
+  mu <- extract(rf, pars = "mu")$mu
+  print(length(mu))
+  get_elapsed_time(rf)
+}
+}

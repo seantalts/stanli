@@ -21,6 +21,17 @@ object with one added key, `"__stanli"`, holding the runtime build id,
 the compiled model and its name. The runtime refuses a payload whose
 build id is not its own.
 }
+\examples{
+if (stanli_available()) {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { y ~ normal(mu, sigma); }"
+  m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+  payload <- bridgestan_data(m)
+  nchar(payload)
+}
+}
 \seealso{
 [sample_nutpie()] for a client that is wired up already.
 }

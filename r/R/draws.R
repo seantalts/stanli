@@ -12,6 +12,14 @@
 #'   `accept_stat__`, ...), which is what a CSV reader would see.
 #' @param inc_warmup Include saved warmup draws. Defaults to `FALSE`.
 #' @return A `draws_array`, or a plain array when posterior is absent.
+#' @examples
+#' if (stanli_available()) {
+#'   m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+#'   fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+#'                       refresh = 0)
+#'   draws <- as_draws_array(fit)
+#'   dim(draws)
+#' }
 #' @export
 as_draws_array <- function(x, include_sampler = FALSE, inc_warmup = FALSE) {
   arr <- x$draws

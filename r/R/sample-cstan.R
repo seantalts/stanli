@@ -45,6 +45,13 @@
 #'   transformed data. C++ compiler options are not supported. Existing Stanli
 #'   models and unconstrained initial values can be
 #'   used through [sample_model()] followed by [as_cstanfit()].
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+#'   fit <- sample_cstan(code, chains = 1, iter_warmup = 150,
+#'                       iter_sampling = 200, seed = 1, refresh = 0)
+#'   fit$num_chains()
+#' }
 #' @export
 sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains = chains,
                          iter_warmup = 1000, iter_sampling = 1000, seed = NULL,

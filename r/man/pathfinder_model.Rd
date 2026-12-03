@@ -79,3 +79,14 @@ Multi-path Pathfinder is held back because the multi-path
   relying on it. `sample_model(pathfinder_init = )` uses the same
   algorithm to start NUTS.
 }
+\examples{
+if (stanli_available()) {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { y ~ normal(mu, sigma); }"
+  m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+  fit <- pathfinder_model(m, draws = 200)
+  summary(fit)
+}
+}

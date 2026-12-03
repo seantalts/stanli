@@ -1,18 +1,42 @@
 Package: stanli
 Type: Package
-Title: The Stan Language Interpreter
+Title: The 'Stan' Language Interpreter
 Version: 0.33.0.1
-Authors@R: person("Sean", "Talts", email = "xitrium@gmail.com",
-                  role = c("aut", "cre"))
-Description: Compile and sample Stan models without a C++ toolchain. Stan
-    models are lowered to a graph of operations over precompiled
+Authors@R: c(
+    person("Sean", "Talts", email = "xitrium@gmail.com",
+           role = c("aut", "cre", "cph")),
+    person("Stan Developers and their Assignees", role = "cph",
+           comment = "stanc3 in inst/js/stanc.js; Stan and Stan Math in the downloaded runtime"),
+    person("Inria", role = "cph",
+           comment = "OCaml standard library and MenhirLib in inst/js/stanc.js"),
+    person("CNRS Universite Paris Diderot", role = "cph",
+           comment = "js_of_ocaml runtime in inst/js/stanc.js"),
+    person("Jane Street Group, LLC", role = "cph",
+           comment = "sexplib0, sexplib, parsexp, base and ppx runtime libraries in inst/js/stanc.js"),
+    person("Martin", "Jambon", role = "cph",
+           comment = "Yojson in inst/js/stanc.js"),
+    person("The fmt programmers", role = "cph",
+           comment = "fmt in inst/js/stanc.js"),
+    person("Alistair", "O'Brien", role = "cph",
+           comment = "Grace in inst/js/stanc.js"),
+    person("whitequark", role = "cph",
+           comment = "ppx_deriving runtime library in inst/js/stanc.js"),
+    person("Simon", "Cruanes", role = "cph",
+           comment = "Iter in inst/js/stanc.js"),
+    person("The mtime programmers", role = "cph",
+           comment = "mtime in inst/js/stanc.js"))
+Description: Compile and sample 'Stan' models without a C++ toolchain.
+    'Stan' models are lowered to a graph of operations over precompiled
     'stan-math' kernels rather than translated to C++ and compiled, so
     preparing a model takes milliseconds instead of minutes. Provides
     adaptive Hamiltonian Monte Carlo with the diagnostics a Bayesian
     workflow needs (rank-normalized split R-hat, bulk and tail effective
     sample size, E-BFMI), and L-BFGS optimization. The runtime library is
-    downloaded on first use rather than bundled; see stanli_install().
+    not bundled. A call to stanli_install() downloads it once into the
+    user cache directory, and the package downloads nothing otherwise.
 License: BSD_3_clause + file LICENSE
+Copyright: See inst/COPYRIGHTS for the components bundled in the
+    package and in the runtime that stanli_install() downloads.
 URL: https://github.com/seantalts/stanli
 BugReports: https://github.com/seantalts/stanli/issues
 Encoding: UTF-8

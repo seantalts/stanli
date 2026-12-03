@@ -87,3 +87,14 @@ The approximation is not checked against the posterior. ADVI can
   iteration than CmdStan's with the same seed. A model that uses
   `target +=` throughout, as brms models do, is unaffected.
 }
+\examples{
+if (stanli_available()) {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { y ~ normal(mu, sigma); }"
+  m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+  fit <- variational_model(m, draws = 200, refresh = 0)
+  summary(fit)
+}
+}

@@ -17,3 +17,9 @@ A list with `lp` and `grad`.
 \description{
 Log density and gradient
 }
+\examples{
+if (stanli_available()) {
+  m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+  log_prob_grad(m, 0.5)
+}
+}

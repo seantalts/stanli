@@ -233,13 +233,15 @@ stanfit_empty_unbuilt <- function(object) {
 #'   model methods do not. Attach a model again with
 #'   `as_stanfit(plain_fit, model = model)`.
 #' @examples
-#' \dontrun{
-#' m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
-#' fit <- sample_model(m, refresh = 0)
-#' sf <- as_stanfit(fit)
-#' rstan::extract(sf, pars = "mu")
-#' rstan::log_prob(sf, upars = 0, gradient = TRUE)
-#' rstan::constrain_pars(sf, upars = 0)
+#' if (stanli_available() && requireNamespace("rstan", quietly = TRUE)) {
+#'   m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+#'   fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+#'                       refresh = 0)
+#'   sf <- as_stanfit(fit)
+#'   mu <- rstan::extract(sf, pars = "mu")$mu
+#'   print(length(mu))
+#'   print(rstan::log_prob(sf, upars = 0, gradient = TRUE))
+#'   rstan::constrain_pars(sf, upars = 0)
 #' }
 #' @export
 as_stanfit <- function(x, ..., plain = FALSE) UseMethod("as_stanfit")

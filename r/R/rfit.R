@@ -38,6 +38,16 @@
 #' @return `as_rfit()` returns a `stanli_rfit` inheriting from `stanli_fit`.
 #'   `get_sampler_params()` returns one matrix per chain, excluding `lp__`.
 #'   `get_elapsed_time()` returns a chain-by-phase matrix in seconds.
+#' @examples
+#' if (stanli_available()) {
+#'   m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
+#'   fit <- sample_model(m, chains = 1, warmup = 150, samples = 200,
+#'                       refresh = 0)
+#'   rf <- as_rfit(fit)
+#'   mu <- extract(rf, pars = "mu")$mu
+#'   print(length(mu))
+#'   get_elapsed_time(rf)
+#' }
 #' @export
 as_rfit <- function(x) {
   if (inherits(x, "stanli_rfit")) return(x)

@@ -60,3 +60,14 @@ The curvature is Stan's finite-difference Hessian of the
   or positive curvature, has no normal approximation; Stan does not check
   for it and the draws are then meaningless or not finite.
 }
+\examples{
+if (stanli_available()) {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { y ~ normal(mu, sigma); }"
+  m <- stanli_model(code = code, data = list(N = 3L, y = c(1, 2, 3)))
+  fit <- laplace_model(m, draws = 200)
+  summary(fit)
+}
+}
