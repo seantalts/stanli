@@ -45,12 +45,18 @@ int forward_stores_to_loads(Graph& g, const std::vector<int>& roots);
 // copies dropped. Disabled under STANLI_NO_INPLACE.
 int elide_full_extent_stores(Graph& g, const std::vector<int>& roots);
 
+enum class DeadStoreMode { OverwriteOnly, Full };
+
 // Drops per-element/slice in-place writes whose target elements are never read
-// before being overwritten or reaching the end of the graph, plus any pure
-// side-effect-free ops whose outputs become dead as a result. `roots` must
+// before being overwritten (OverwriteOnly) or before being overwritten or
+// reaching the end of the graph (Full), plus any pure side-effect-free ops
+// whose outputs become dead as a result. OverwriteOnly runs before reroll:
+// dropping the lanes that nothing reads would leave gaps in a loop's lanes,
+// and reroll could no longer turn the loop into one vector op. `roots` must
 // include all externally observed slots (target terms, views, result). Returns
 // the number of ops removed. Disabled under STANLI_NO_INPLACE.
-int elide_dead_element_stores(Graph& g, const std::vector<int>& roots);
+int elide_dead_element_stores(Graph& g, const std::vector<int>& roots,
+                              DeadStoreMode mode);
 
 }  // namespace stanli
 

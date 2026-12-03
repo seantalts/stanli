@@ -262,6 +262,18 @@ struct ElemLiveness {
     for (int64_t j = 0; j < count; ++j) clear_elem(start + j);
   }
 
+  bool all_in_range(int64_t start, int64_t count) const {
+    for (int64_t j = 0; j < count; ++j)
+      if (!elem_live(start + j)) return false;
+    return true;
+  }
+
+  bool all_strided(int64_t start, int64_t stride, int64_t count) const {
+    for (int64_t j = 0; j < count; ++j)
+      if (!elem_live(start + j * stride)) return false;
+    return true;
+  }
+
   bool any_strided(int64_t start, int64_t stride, int64_t count) const {
     if (count <= 0) return false;
     if (all_live) return true;
@@ -547,8 +559,10 @@ int forward_stores_to_loads(Graph& g, const std::vector<int>& roots) {
   return removed;
 }
 
-int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
+int elide_dead_element_stores(Graph& g, const std::vector<int>& roots,
+                              DeadStoreMode mode) {
   if (debug_env("STANLI_NO_INPLACE")) return 0;
+  const bool overwrite_only = mode == DeadStoreMode::OverwriteOnly;
 
   const size_t n_slots = g.slots.size();
   const size_t n_ops = g.ops.size();
@@ -559,6 +573,8 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
   // slots (including 1M+ scalar temporaries on large unrolls) use 1 byte.
   std::vector<int32_t> track_id(n_slots, -1);
   std::vector<ElemLiveness> tracked;
+  // Elements that a later kept store overwrites with no read in between.
+  std::vector<ElemLiveness> covered;
   for (size_t i = 0; i < n_ops; ++i) {
     const Op& op = g.ops[i];
     if (is_inplace_store(op.opcode) && valid_store_contract(g, op) &&
@@ -568,6 +584,8 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
         track_id[(size_t)op.out] = static_cast<int32_t>(tracked.size());
         tracked.emplace_back();
         tracked.back().init(len, true);
+        covered.emplace_back();
+        covered.back().init(len, true);
       }
     }
   }
@@ -583,17 +601,19 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
   const auto mark_all = [&](int s) {
     if (s < 0 || static_cast<size_t>(s) >= n_slots) return;
     const int32_t tid = track_id[(size_t)s];
-    if (tid >= 0)
+    if (tid >= 0) {
       tracked[(size_t)tid].mark_all();
-    else
+      covered[(size_t)tid].clear_all();
+    } else
       slot_live[(size_t)s] = 1;
   };
   const auto clear_all = [&](int s) {
     if (s < 0 || static_cast<size_t>(s) >= n_slots) return;
     const int32_t tid = track_id[(size_t)s];
-    if (tid >= 0)
+    if (tid >= 0) {
       tracked[(size_t)tid].clear_all();
-    else
+      covered[(size_t)tid].mark_all();
+    } else
       slot_live[(size_t)s] = 0;
   };
   const auto any_live = [&](int s) -> bool {
@@ -605,26 +625,29 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
   const auto mark_elem = [&](int s, int64_t idx) {
     if (s < 0 || static_cast<size_t>(s) >= n_slots) return;
     const int32_t tid = track_id[(size_t)s];
-    if (tid >= 0)
+    if (tid >= 0) {
       tracked[(size_t)tid].mark_elem(idx);
-    else
+      covered[(size_t)tid].clear_elem(idx);
+    } else
       slot_live[(size_t)s] = 1;
   };
   const auto mark_range = [&](int s, int64_t start, int64_t count) {
     if (s < 0 || static_cast<size_t>(s) >= n_slots || count <= 0) return;
     const int32_t tid = track_id[(size_t)s];
-    if (tid >= 0)
+    if (tid >= 0) {
       tracked[(size_t)tid].mark_range(start, count);
-    else
+      covered[(size_t)tid].clear_range(start, count);
+    } else
       slot_live[(size_t)s] = 1;
   };
   const auto mark_strided = [&](int s, int64_t start, int64_t stride,
                                 int64_t count) {
     if (s < 0 || static_cast<size_t>(s) >= n_slots || count <= 0) return;
     const int32_t tid = track_id[(size_t)s];
-    if (tid >= 0)
+    if (tid >= 0) {
       tracked[(size_t)tid].mark_strided(start, stride, count);
-    else
+      covered[(size_t)tid].clear_strided(start, stride, count);
+    } else
       slot_live[(size_t)s] = 1;
   };
 
@@ -674,14 +697,16 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
       const int32_t tid = track_id[(size_t)op.out];
       if (tid >= 0) {
         ElemLiveness& dst = tracked[(size_t)tid];
+        ElemLiveness& cov = covered[(size_t)tid];
         if (op.opcode == OP_SET_INDEX_INPLACE) {
           const int64_t idx = op.idata[0];
-          if (!dst.elem_live(idx)) {
+          if (!dst.elem_live(idx) && (!overwrite_only || cov.elem_live(idx))) {
             drop[k] = 1;
             ++removed;
             continue;
           }
           dst.clear_elem(idx);
+          cov.mark_elem(idx);
           has_kept_inplace_store[(size_t)op.out] = 1;
           mark_all(op.in[1]);
           continue;
@@ -689,12 +714,14 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
         if (op.opcode == OP_SET_SLICE_INPLACE) {
           const int64_t start = op.idata[0];
           const int64_t count = g.slots[(size_t)op.in[1]].len;
-          if (!dst.any_in_range(start, count)) {
+          if (!dst.any_in_range(start, count) &&
+              (!overwrite_only || cov.all_in_range(start, count))) {
             drop[k] = 1;
             ++removed;
             continue;
           }
           dst.clear_range(start, count);
+          cov.mark_range(start, count);
           has_kept_inplace_store[(size_t)op.out] = 1;
           mark_all(op.in[1]);
           continue;
@@ -702,18 +729,20 @@ int elide_dead_element_stores(Graph& g, const std::vector<int>& roots) {
         if (op.opcode == OP_SET_SLICE_STRIDED_INPLACE) {
           const int64_t start = op.idata[0], stride = op.idata[1];
           const int64_t count = g.slots[(size_t)op.in[1]].len;
-          if (!dst.any_strided(start, stride, count)) {
+          if (!dst.any_strided(start, stride, count) &&
+              (!overwrite_only || cov.all_strided(start, stride, count))) {
             drop[k] = 1;
             ++removed;
             continue;
           }
           dst.clear_strided(start, stride, count);
+          cov.mark_strided(start, stride, count);
           has_kept_inplace_store[(size_t)op.out] = 1;
           mark_all(op.in[1]);
           continue;
         }
       } else {
-        if (!slot_live[(size_t)op.out]) {
+        if (!overwrite_only && !slot_live[(size_t)op.out]) {
           drop[k] = 1;
           ++removed;
           continue;

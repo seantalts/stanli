@@ -1050,7 +1050,7 @@ static void test_elide_dead_element_stores() {
 
     Graph ref = g;
     const std::vector<double> want = run_grad(std::move(ref), fills);
-    const int removed = elide_dead_element_stores(g, {});
+    const int removed = elide_dead_element_stores(g, {}, DeadStoreMode::Full);
     if (intervening_read) {
       expect("intervening read prevents dead element store elision",
              removed == 0);
@@ -1080,7 +1080,7 @@ static void test_elide_dead_element_stores() {
     const int sum = g.add_slot(1, false);
     g.add_op(OP_SUM_VEC, {v}, sum);
     g.result_slot = sum;
-    const int removed = elide_dead_element_stores(g, {});
+    const int removed = elide_dead_element_stores(g, {}, DeadStoreMode::Full);
     expect("overwritten store dropped while nonlinear OP_LOGV stays",
            removed == 1 && count_opcode(g, OP_LOGV) == 1);
   }
@@ -1104,7 +1104,7 @@ static void test_elide_dead_element_stores() {
     const int sum = g.add_slot(1, false);
     g.add_op(OP_SUM_VEC, {v}, sum);
     g.result_slot = sum;
-    const int removed = elide_dead_element_stores(g, {});
+    const int removed = elide_dead_element_stores(g, {}, DeadStoreMode::Full);
     expect("fully-overwritten OP_REP_VEC kept for surviving in-place stores",
            removed == 0 && count_opcode(g, OP_REP_VEC) == 1);
   }
@@ -1119,14 +1119,110 @@ static void test_elide_dead_element_stores() {
     g.result_slot = sum;
     test_setenv("STANLI_NO_INPLACE", "1", 1);
     expect("STANLI_NO_INPLACE disables dead element store elision",
-           elide_dead_element_stores(g, {}) == 0);
+           elide_dead_element_stores(g, {}, DeadStoreMode::Full) == 0);
     test_unsetenv("STANLI_NO_INPLACE");
+  }
+}
+
+// OverwriteOnly drops a store only when a later kept store overwrites the
+// same elements with no read between them. Full also drops stores that
+// nothing reads before the end of the graph.
+static void test_overwrite_only_dead_element_stores() {
+  // Store v[0], read v[0], store v[0]: the read keeps the first store.
+  {
+    Graph g;
+    const int p0 = g.add_slot(1, true);
+    const int p1 = g.add_slot(1, true);
+    const int v = g.add_slot(2, false);
+    g.add_op(OP_REP_VEC, {p1}, v);
+    g.add_op(OP_SET_INDEX_INPLACE, {v, p0}, v, {0});
+    const int x = g.add_slot(1, false);
+    g.add_op(OP_INDEX, {v}, x, {0});
+    g.add_op(OP_SET_INDEX_INPLACE, {v, p1}, v, {0});
+    const int sum = g.add_slot(1, false);
+    g.add_op(OP_SUM_VEC, {v}, sum);
+    reduce_into_result(g, {sum, x});
+    const int removed =
+        elide_dead_element_stores(g, {}, DeadStoreMode::OverwriteOnly);
+    expect("overwrite-only: read between stores keeps both", removed == 0);
+  }
+  // Store v[0], store v[1], store v[0]: the first v[0] store is overwritten.
+  {
+    Graph g;
+    const int p0 = g.add_slot(1, true);
+    const int p1 = g.add_slot(1, true);
+    const int p2 = g.add_slot(1, true);
+    const int v = g.add_slot(2, false);
+    g.add_op(OP_REP_VEC, {p1}, v);
+    g.add_op(OP_SET_INDEX_INPLACE, {v, p0}, v, {0});
+    g.add_op(OP_SET_INDEX_INPLACE, {v, p1}, v, {1});
+    g.add_op(OP_SET_INDEX_INPLACE, {v, p2}, v, {0});
+    const int sum = g.add_slot(1, false);
+    g.add_op(OP_SUM_VEC, {v}, sum);
+    g.result_slot = sum;
+    const int removed =
+        elide_dead_element_stores(g, {}, DeadStoreMode::OverwriteOnly);
+    expect("overwrite-only: overwritten store dropped",
+           removed == 1 && count_opcode(g, OP_SET_INDEX_INPLACE) == 2);
+  }
+  // A 100-lane loop fills v lane by lane and only some lanes are read
+  // afterwards. Dropping the unread lanes would break the lane run.
+  for (const DeadStoreMode mode :
+       {DeadStoreMode::OverwriteOnly, DeadStoreMode::Full}) {
+    const int n = 100;
+    Graph g;
+    Fills fills;
+    const int a = g.add_slot(1, true);
+    const int x = g.add_slot(n, false);
+    std::vector<double> xs(n);
+    for (int i = 0; i < n; ++i) xs[(size_t)i] = 0.01 * i;
+    fills.emplace_back(x, xs);
+    const int zero = g.add_slot(1, false);
+    fills.emplace_back(zero, std::vector<double>{0.0});
+    const int v = g.add_slot(n, false);
+    g.add_op(OP_REP_VEC, {zero}, v);
+    for (int i = 0; i < n; ++i) {
+      const int xi = g.add_slot(1, false);
+      g.add_op(OP_INDEX, {x}, xi, {i});
+      const int s = g.add_slot(1, false);
+      g.add_op(OP_ADD, {a, xi}, s);
+      const int e = g.add_slot(1, false);
+      g.add_op(OP_EXPV, {s}, e);
+      g.add_op(OP_SET_INDEX_INPLACE, {v, e}, v, {i});
+    }
+    std::vector<int> terms;
+    int unread = 0;
+    for (int i = 0; i < n; ++i) {
+      if (i % 4 == 3) {
+        ++unread;
+        continue;
+      }
+      const int t = g.add_slot(1, false);
+      g.add_op(OP_INDEX, {v}, t, {i});
+      terms.push_back(t);
+    }
+    reduce_into_result(g, terms);
+
+    Graph ref = g;
+    const std::vector<double> want = run_grad(std::move(ref), fills);
+    const int removed = elide_dead_element_stores(g, {}, mode);
+    if (mode == DeadStoreMode::OverwriteOnly) {
+      expect("overwrite-only: unread lanes kept", removed == 0);
+    } else {
+      expect("full: unread lane stores dropped",
+             count_opcode(g, OP_SET_INDEX_INPLACE) == n - unread);
+    }
+    const std::vector<double> got = run_grad_twice(std::move(g), fills);
+    expect("unread lanes result size", got.size() == want.size());
+    for (size_t i = 0; i < want.size() && i < got.size(); ++i)
+      expect("unread lanes bitwise parity", got[i] == want[i]);
   }
 }
 
 int main() {
   test_identity_slices();
   test_elide_dead_element_stores();
+  test_overwrite_only_dead_element_stores();
   test_chain_collapses();
   test_slice_chain(false);
   test_slice_chain(true);
