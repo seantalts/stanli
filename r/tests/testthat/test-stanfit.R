@@ -201,7 +201,10 @@ test_that("rstan, bayesplot and loo consume the native in-memory fit", {
   expect_s3_class(rstan::stan_dens(sf, pars = "mu"), "ggplot")
   expect_s3_class(rstan::stan_plot(sf, pars = "mu"), "ggplot")
   expected <- loo::loo(fit)
-  actual <- loo::loo(sf)
+  # rstan's development version added an r_eff argument whose default skips
+  # the relative efficiency that loo(fit) and older rstan compute.
+  actual <- if ("r_eff" %in% names(formals(rstan:::loo.stanfit)))
+    loo::loo(sf, r_eff = TRUE) else loo::loo(sf)
   expect_s3_class(actual, "psis_loo")
   expect_equal(actual$estimates["elpd_loo", ], expected$estimates["elpd_loo", ],
                tolerance = 1e-12)
