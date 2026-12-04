@@ -162,6 +162,9 @@ changes only the R package (`r/`, except the bundled compiler in `r/inst/js`)
 runs the R tests against the runtime and compilers from a main run with the
 same files outside `r/`, and skips the native builds. Without such a run, it
 gets the full build.
+A PR that changes only documentation, published benchmark runs
+(`output/corpus-performance*`) or the benchmark publishing tools and their
+Python tests skips the native builds too; the static checks run those tests.
 
 Except for the compiler-pipeline benchmark requirement above, broad
 optimization-on/off sweeps, timing comparisons, extra platform and
