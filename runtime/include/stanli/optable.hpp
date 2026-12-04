@@ -93,6 +93,7 @@ namespace stanli {
   X(OP_REGION_MAP)                    \
   X(OP_COMPARE)                       \
   X(OP_INT_ARITH)                     \
+  X(OP_SELECT)                        \
   X(OP_REP_VEC_DYNAMIC)               \
   X(OP_INDEX_DYNAMIC)                 \
   X(OP_SET_INDEX_DYNAMIC)             \
@@ -960,6 +961,14 @@ constexpr uint8_t op_traits(uint16_t opcode) {
 
     case OP_ADD:
       return op_trait::kRerollWidenable | op_trait::kBackwardValueFree;
+
+    // A comparison and a select of two already-computed values. Both take
+    // every mix of len-1 and len-n operands, so scalar lanes widen to one
+    // elementwise op. The select's backward reads its condition, so it is
+    // not value-free.
+    case OP_COMPARE:
+    case OP_SELECT:
+      return op_trait::kRerollWidenable;
 
     // Shape-dispatched elementwise ops that can widen scalar lanes in place.
     case OP_SUB:

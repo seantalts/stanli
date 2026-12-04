@@ -2109,6 +2109,11 @@ struct Lowering {
 
   // `<not known while building the graph> ? a : b`
   Val lower_runtime_ternary(const mir::Expr& e);
+  // `cond ? a : b` as OP_COMPARE and OP_SELECT, when the condition is one
+  // scalar comparison and both arms lower only to ops that cannot throw and
+  // whose adjoints never multiply by a value (is_pure_dce_op). Otherwise
+  // nothing is emitted and the caller keeps the island.
+  std::optional<Val> try_lower_select(const mir::Expr& e);
 
   // Use the runtime-control compiler as a graph producer for higher-order
   // families whose shared implementation already lives there. This keeps a

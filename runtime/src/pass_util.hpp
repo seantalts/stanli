@@ -45,6 +45,15 @@ inline bool lane_elt_costs_per_element(uint16_t opcode) {
   }
 }
 
+// True when input j's value only decides control or selection: the op's
+// backward never adds anything to that input's adjoint. A comparison has no
+// backward, and a select routes its adjoint to an arm, never to its
+// condition. The lane passes' shared-adjoint rule ignores such reads.
+inline bool reads_without_adjoint(const Op& op, int j) {
+  return op.opcode == OP_COMPARE || op.opcode == OP_INT_ARITH ||
+         (op.opcode == OP_SELECT && j == 0);
+}
+
 inline bool is_element_store(const Op& op) {
   return (op.opcode == OP_SET_INDEX || op.opcode == OP_SET_INDEX_INPLACE) &&
          op.n_in == 2 && op.n_idata == 1 && op.out == op.in[0];

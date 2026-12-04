@@ -1434,6 +1434,7 @@ Lowering::Val Lowering::lower_expr_impl(const mir::Expr& e) {
       // genuinely unresolved case needs runtime control.
       if (auto condition = try_eval_pure(e.args[0]))
         return lower_expr(e.args[condition->r.at(0) != 0.0 ? 1 : 2]);
+      if (auto selected = try_lower_select(e)) return *selected;
       return lower_runtime_ternary(e);
     }
     case mir::Expr::EOr:

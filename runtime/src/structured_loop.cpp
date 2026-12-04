@@ -472,42 +472,75 @@ void classify(StructuredLoop& p) {
   walk(p.root, loops, classify_reusable_primal);
 }
 
-void compare_forward(KernelCtx& c) {
-  const double a = c.in[0].data[0];
-  const double b = c.n_in > 1 ? c.in[1].data[0] : 0;
-  bool value;
-  switch (c.variant) {
+// Elementwise, with any operand of length 1 broadcast. A widened scalar
+// comparison arrives here as one op.
+bool compare_values(uint8_t variant, double a, double b) {
+  switch (variant) {
     case 0:
-      value = a < b;
-      break;
+      return a < b;
     case 1:
-      value = a <= b;
-      break;
+      return a <= b;
     case 2:
-      value = a > b;
-      break;
+      return a > b;
     case 3:
-      value = a >= b;
-      break;
+      return a >= b;
     case 4:
-      value = a == b;
-      break;
+      return a == b;
     case 5:
-      value = a != b;
-      break;
+      return a != b;
     case 6:
-      value = a == 0;
-      break;
+      return a == 0;
     case 7:
-      value = std::isnan(a);
-      break;
+      return std::isnan(a);
     case 8:
-      value = std::isinf(a);
-      break;
+      return std::isinf(a);
     default:
       throw std::logic_error("invalid comparison variant");
   }
-  c.out.data[0] = value ? 1 : 0;
+}
+void compare_forward(KernelCtx& c) {
+  const bool sa = c.in[0].len == 1;
+  const bool sb = c.n_in < 2 || c.in[1].len == 1;
+  for (int64_t i = 0; i < c.out.len; ++i) {
+    const double a = c.in[0].data[sa ? 0 : i];
+    const double b = c.n_in > 1 ? c.in[1].data[sb ? 0 : i] : 0;
+    c.out.data[i] = compare_values(c.variant, a, b) ? 1 : 0;
+  }
+}
+// `cond ? a : b` over values that are already computed; any operand of
+// length 1 is broadcast. Stan's ternary returns the chosen operand itself,
+// so the backward adds each lane's adjoint to the taken arm only. The
+// untaken arm is never touched, so a NaN or infinite adjoint or value
+// there cannot reach it. A broadcast arm receives its lanes one at a time
+// in descending order, as the reverse sweep over N scalar selects (or
+// over Stan's tape for an unrolled loop) adds them.
+void select_forward(KernelCtx& c) {
+  const bool sc = c.in[0].len == 1, sa = c.in[1].len == 1,
+             sb = c.in[2].len == 1;
+  for (int64_t i = 0; i < c.out.len; ++i)
+    c.out.data[i] = c.in[0].data[sc ? 0 : i] != 0 ? c.in[1].data[sa ? 0 : i]
+                                                  : c.in[2].data[sb ? 0 : i];
+}
+void select_backward(KernelCtx& c) {
+  double* adj_a = c.in_adj[1].data;
+  double* adj_b = c.in_adj[2].data;
+  if (!adj_a && !adj_b) return;
+  const int64_t n = c.out.len;
+  const double* dout = n == 1 ? &c.out_adj : c.out_adj_vec.data;
+  const bool sc = c.in[0].len == 1, sa = c.in[1].len == 1,
+             sb = c.in[2].len == 1;
+  for (int64_t i = n; i-- > 0;) {
+    if (c.in[0].data[sc ? 0 : i] != 0) {
+      if (adj_a) adj_a[sa ? 0 : i] += dout[i];
+    } else if (adj_b) {
+      adj_b[sb ? 0 : i] += dout[i];
+    }
+  }
+}
+// The backward reads the condition and no other value.
+constexpr BackwardPrimalReads select_backward_reads(uint8_t variant) {
+  (void)variant;
+  return BackwardPrimalReads{0x1u, 0};
 }
 int64_t integer(double x) {
   if (!std::isfinite(x) || std::trunc(x) != x ||
@@ -4077,6 +4110,9 @@ void register_structured_loop_kernel() {
                             nullptr, make_loop_state});
   register_kernel(OP_COMPARE, {compare_forward, nullptr, nullptr});
   register_kernel(OP_INT_ARITH, {int_forward, nullptr, nullptr});
+  register_kernel(OP_SELECT,
+                  Kernel{select_forward, select_backward, nullptr, nullptr,
+                         select_backward_reads, "closed form"});
   register_kernel(OP_LINSPACED_INT_DYNAMIC,
                   {linspaced_int_forward, nullptr, nullptr});
   register_kernel(OP_INDEX_DYNAMIC, {index_forward, index_backward, nullptr,

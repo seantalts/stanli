@@ -9037,6 +9037,60 @@ static void forward_without_history_tests() {
   }
 }
 
+// OP_COMPARE and OP_SELECT as kernel calls in a loop body. The condition
+// i < theta depends on a parameter, so a recorded or replayed evaluation
+// must recompute both at every point; the second select's untaken arm is
+// NaN and must reach neither the value nor a gradient.
+static void select_in_loop_test() {
+  auto plan = std::make_shared<StructuredLoop>();
+  const int theta = plan->body.add_slot(1, false);
+  const int beta = plan->body.add_slot(1, false);
+  const int n = plan->body.add_slot(1, false);
+  const int one = scalar(*plan, 1);
+  const int floor = scalar(*plan, -50);
+  const int nan = scalar(*plan, std::numeric_limits<double>::quiet_NaN());
+  const int iterator = plan->body.add_slot(1, false);
+  const int below = plan->body.add_slot(1, false);
+  const int above = plan->body.add_slot(1, false);
+  const int picked = plan->body.add_slot(1, false);
+  const int guarded = plan->body.add_slot(1, false);
+  const int term = plan->body.add_slot(1, false);
+  const int partial = plan->body.add_slot(1, false);
+  const int next = plan->body.add_slot(1, false);
+  const int acc = plan->body.add_slot(1, false);
+  plan->fills.push_back({acc, {0}});
+  plan->imports = {{theta, 0, 0, true, false},
+                   {beta, 1, 0, true, false},
+                   {n, 2, 0, false, true}};
+  Node less = call(*plan, OP_COMPARE, {iterator, theta}, below);
+  Node greater = call(*plan, OP_COMPARE, {theta, floor}, above);
+  plan->body.ops[static_cast<size_t>(greater.op)].variant = 2;
+  plan->root = counted(
+      one, n, iterator,
+      sequence({std::move(less), std::move(greater),
+                call(*plan, OP_SELECT, {below, theta, beta}, picked),
+                call(*plan, OP_SELECT, {above, theta, nan}, guarded),
+                call(*plan, OP_MUL, {picked, iterator}, term),
+                call(*plan, OP_ADD, {term, guarded}, partial),
+                call(*plan, OP_ADD, {acc, partial}, next), alias(acc, next)}));
+  plan->outputs = {acc};
+  plan->prepare();
+  Executor executor(outer(plan, {1, 1}, {1}));
+  struct Point {
+    double theta, value, d_theta, d_beta;
+  };
+  // value = sum_i (i < theta ? theta : beta) * i + n * theta, n = 4.
+  const Point points[] = {
+      {2.5, 21, 7, 7}, {3.5, 37, 10, 4}, {0.5, 7, 4, 10}, {2.5, 21, 7, 7}};
+  for (const Point& p : points) {
+    executor.value_ptr(2)[0] = 4;
+    const Evaluation e = evaluate(executor, p.theta, 0.5);
+    check(e.value == p.value, "select in loop value");
+    check(e.gradient[0] == p.d_theta, "select in loop theta gradient");
+    check(e.gradient[1] == p.d_beta, "select in loop beta gradient");
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--forward-without-history") {
     bounded_invariant_cholesky_test();
@@ -9092,9 +9146,11 @@ int main(int argc, char** argv) {
   invariant_active_reuse_tests();
   invariant_gradient_order_test();
   unit_seed_density_in_loop_test();
+  select_in_loop_test();
   for (const char* flag :
        {"STANLI_NO_STRUCTURED_REPLAY", "STANLI_STRUCTURED_FRAMES"}) {
     test_setenv(flag, "1");
+    select_in_loop_test();
     invariant_active_reuse_tests();
     invariant_gradient_order_test();
     test_unsetenv(flag);

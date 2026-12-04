@@ -11,6 +11,7 @@
 #include <stanli/island.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/structured_loop.hpp>
 
 #include <algorithm>
 #include <array>
@@ -3135,6 +3136,150 @@ static LiveInRun run_live_in_points(
   }
   return out;
 }
+// Ternaries lowered to OP_COMPARE + OP_SELECT (lower_stmt.cpp,
+// try_lower_select). tests/fixtures/select_ternary.stan has a changepoint
+// loop and an arm that overflows to NaN, both of which lower to a select,
+// and three ternaries that keep their island: one arm calls log, one divides,
+// and one condition short-circuits.
+struct SelectCensus {
+  int selects = 0, wide_selects = 0, compares = 0, islands = 0, loops = 0,
+      loop_selects = 0;
+};
+static SelectCensus select_census(const CompiledModel& cm) {
+  SelectCensus c;
+  for (const Op& op : cm.graph.ops) {
+    if (op.opcode == OP_SELECT) {
+      ++c.selects;
+      c.wide_selects += cm.graph.slots[(size_t)op.out].len > 1;
+    }
+    c.compares += op.opcode == OP_COMPARE;
+    c.islands += op.opcode == OP_ISLAND;
+    if (op.opcode == OP_LOOP) {
+      ++c.loops;
+      const auto& loop = *static_cast<const StructuredLoop*>(op.udata);
+      for (const Op& body : loop.body.ops) {
+        c.loop_selects += body.opcode == OP_SELECT;
+        c.islands += body.opcode == OP_ISLAND;
+      }
+    }
+  }
+  return c;
+}
+// The fixture's target as CmdStan evaluates it: only the taken arm runs.
+static double select_reference(const DataMap& d, const double* p,
+                               double* grad) {
+  using stan::math::var;
+  stan::math::nested_rev_autodiff nested;
+  const auto& x = d.at("x").r;
+  const auto& yr = d.at("y").r;
+  const int N = (int)x.size();
+  var b1 = p[0], b2 = p[1], xc = p[2], theta = p[3];
+  std::vector<var> beta{b1, b2};
+  var lp = 0;
+  lp += stan::math::normal_lpdf<true>(beta, 0, 1);
+  lp += stan::math::normal_lpdf<true>(theta, 0, 1);
+  Eigen::Matrix<var, Eigen::Dynamic, 1> mu(N);
+  for (int n = 0; n < N; ++n) mu[n] = (x[n] < xc ? b1 : b2) * x[n];
+  const Eigen::VectorXd y =
+      Eigen::Map<const Eigen::VectorXd>(yr.data(), (Eigen::Index)N);
+  lp += stan::math::normal_lpdf<true>(y, mu, 1);
+  lp += theta > -50 ? var(-theta) : var(stan::math::NOT_A_NUMBER);
+  lp += theta > 1 ? stan::math::log(theta) : -0.5 * theta;
+  lp += theta > 0 ? 1 / (1 + theta) : 1 / theta;
+  lp += (theta > 0 && xc > 0) ? b1 : b2;
+  lp.grad();
+  grad[0] = b1.adj();
+  grad[1] = b2.adj();
+  grad[2] = xc.adj();
+  grad[3] = theta.adj();
+  return lp.val();
+}
+static std::vector<double> run_select_points(
+    CompiledModel& cm, const std::vector<std::array<double, 4>>& pts) {
+  Executor ex(std::move(cm.graph));
+  cm.bind(ex);
+  std::vector<double> out;
+  expect("select: four parameters", ex.n_params() == 4);
+  for (const auto& pt : pts) {
+    for (int i = 0; i < 4; ++i) ex.params_data()[i] = pt[(size_t)i];
+    double g[4] = {};
+    const double lp = ex.gradient(g);
+    out.insert(out.end(), {lp, g[0], g[1], g[2], g[3]});
+  }
+  return out;
+}
+static void test_select_ternary() {
+  const std::string mir = slurp("tests/fixtures/select_ternary.mir");
+  const DataMap data =
+      DataMap::from_json(slurp("tests/fixtures/select_ternary.json"));
+  // The changepoint xc falls between different x at each point, and theta
+  // takes every arm of the island ternaries.
+  const std::vector<std::array<double, 4>> pts = {{0.3, -0.7, -0.6, 0.7},
+                                                  {-1.1, 0.4, 0.5, 1.4},
+                                                  {0.8, 1.9, 1.7, -0.3},
+                                                  {0.2, 0.25, 0.25, 2.5}};
+  CompiledModel cm = compile_model(mir, data);
+  const SelectCensus got = select_census(cm);
+  // The loop's first lane stays scalar; the other five widen.
+  expect_eq("select: selects", got.selects, 3);
+  expect_eq("select: one widened select", got.wide_selects, 1);
+  expect("select: compares", got.compares >= 3);
+  expect_eq("select: unsafe ternaries keep islands", got.islands, 3);
+  {
+    // At 32 trips and more a loop whose ternary needs an island stays a
+    // retained loop. With the select it unrolls, and reroll widens it.
+    std::string json = "{\"N\": 40, \"big\": 1e308, \"x\": [";
+    for (int n = 0; n < 40; ++n)
+      json += (n ? ", " : "") + std::to_string(0.1 * n - 2.0);
+    json += "], \"y\": [";
+    for (int n = 0; n < 40; ++n)
+      json += (n ? ", " : "") + std::to_string(0.05 * n);
+    json += "]}";
+    const SelectCensus wide =
+        select_census(compile_model(mir, DataMap::from_json(json)));
+    expect_eq("select 40 trips: no retained loop", wide.loops, 0);
+    expect_eq("select 40 trips: one widened select", wide.wide_selects, 1);
+  }
+  const std::vector<double> run = run_select_points(cm, pts);
+  size_t at = 0;
+  for (size_t i = 0; i < pts.size(); ++i) {
+    double g[4];
+    const double lp = select_reference(data, pts[i].data(), g);
+    const std::string tag = "select point " + std::to_string(i);
+    expect((tag + " finite").c_str(), std::isfinite(run[at]));
+    expect_close(tag + " lp", run[at++], lp);
+    for (int j = 0; j < 4; ++j)
+      expect_close(tag + " grad " + std::to_string(j), run[at++], g[j]);
+  }
+  if (!debug_switches_available()) return;
+  // Every other route computes the same values bit for bit: the islands
+  // the select replaces, the scalar lanes before reroll, and a structured
+  // loop whose body now keeps the select instead of refusing.
+  const auto bitwise = [&](const char* what,
+                           std::vector<const char*> switches) {
+    for (const char* sw : switches) test_setenv(sw, "1", 1);
+    CompiledModel other = compile_model(mir, data);
+    for (const char* sw : switches) test_unsetenv(sw);
+    const SelectCensus census = select_census(other);
+    const std::vector<double> values = run_select_points(other, pts);
+    expect((std::string("select bitwise ") + what).c_str(), values == run);
+    return census;
+  };
+  const SelectCensus islands = bitwise("against islands", {"STANLI_NO_SELECT"});
+  expect_eq("select off: no selects", islands.selects, 0);
+  expect_eq("select off: islands", islands.islands, 6 + 1 + 3);
+  const SelectCensus scalar = bitwise(
+      "without lane passes", {"STANLI_NO_REROLL", "STANLI_NO_PARTITION"});
+  expect_eq("select scalar lanes", scalar.selects, 6 + 1);
+  const SelectCensus loop =
+      bitwise("in a structured loop", {"STANLI_STRUCTURED_LOOPS"});
+  expect_eq("select structured: one loop", loop.loops, 1);
+  // A loop body lowers the changepoint to an if node that runs the taken
+  // arm only (region_expr), so it needs neither a select nor an island.
+  expect_eq("select structured: no select in the body", loop.loop_selects, 0);
+  expect_eq("select structured: no island in the body", loop.islands, 3);
+}
+
 static void test_live_in_activity() {
   const std::string mir = slurp("tests/fixtures/island_live_in_activity.mir");
   const DataMap data =
@@ -3988,6 +4133,7 @@ int main() {
 
   test_unsetenv("STANLI_ISLAND_ALWAYS");
   test_live_in_activity();
+  test_select_ternary();
   test_packed_live_ins_carve(7);
   test_packed_live_ins_carve(12);
   test_wide_state_refused();

@@ -1718,6 +1718,182 @@ static void test_write_fusion() {
   }
 }
 
+// `mu[n] = (x[n] < xc ? beta[1] : beta[2]) * x[n]` unrolled: per lane
+// {COMPARE, INDEX, INDEX, SELECT, SUB, MUL, store}. xc is read by the compare
+// and by the SUB of the next statement: a comparison passes no adjoint, so
+// that is not two readers of one active scalar. The lanes widen to one
+// COMPARE and one SELECT with broadcast arms. The select's backward adds the
+// lanes to an arm in descending order, as the scalar lanes' reverse sweep
+// does, so the value and beta's gradient match the scalar graph bit for bit;
+// xc's gradient goes through the widened SUB's broadcast sum.
+static void test_select_lanes_widen() {
+  const int L = 8;
+  Graph g;
+  Fills fills;
+  const int beta = g.add_slot(2, true);
+  const int xc = g.add_slot(1, true);
+  const int sigma = g.add_slot(1, true);
+  const int mu = g.add_slot(L, false);
+  fills.emplace_back(mu, std::vector<double>((size_t)L, 0.0));
+  const int y = g.add_slot(L, false);
+  std::vector<double> yv((size_t)L);
+  for (int l = 0; l < L; ++l) yv[(size_t)l] = 0.3 * l - 0.7;
+  fills.emplace_back(y, yv);
+  for (int l = 0; l < L; ++l) {
+    const int x = g.add_slot(1, false);
+    fills.emplace_back(x, std::vector<double>{0.1 * l + 0.01 * (l % 3)});
+    const int c = g.add_slot(1, false), b1 = g.add_slot(1, false),
+              b2 = g.add_slot(1, false), s = g.add_slot(1, false),
+              d = g.add_slot(1, false), m = g.add_slot(1, false),
+              v = g.add_slot(1, false);
+    g.add_op(OP_COMPARE, {x, xc}, c);
+    g.add_op(OP_INDEX, {beta}, b1, {0});
+    g.add_op(OP_INDEX, {beta}, b2, {1});
+    g.add_op(OP_SELECT, {c, b1, b2}, s);
+    g.add_op(OP_SUB, {x, xc}, d);
+    g.add_op(OP_MUL, {s, x}, m);
+    g.add_op(OP_ADD, {m, d}, v);
+    g.add_op(OP_SET_INDEX_INPLACE, {mu, v}, mu, {l});
+  }
+  const int lp = g.add_slot(1, false);
+  const int id =
+      stanli::testutil::add_density(g, OP_NORMAL_LPDF, {y, mu, sigma}, lp);
+  g.ops[(size_t)id].variant = 0x06;
+  std::vector<int> terms{lp};
+  Graph ref = g;
+  reduce_into_result(ref, terms);
+  // fill_at puts params at 0.2, 0.3, 0.4, 0.2, so xc = 0.4 splits the lanes.
+  const std::vector<double> want = run_grad(std::move(ref), fills);
+
+  Fills f2 = fills;
+  const RerollStats st = reroll(g, f2, terms, {});
+  expect("select lanes: one region", st.regions == 1);
+  int compares = 0, selects = 0;
+  for (const Op& op : g.ops) {
+    if (op.opcode == OP_COMPARE) compares += g.slots[(size_t)op.out].len == L;
+    if (op.opcode == OP_SELECT) selects += g.slots[(size_t)op.out].len == L;
+  }
+  expect("select lanes: one widened compare", compares == 1);
+  expect("select lanes: one widened select", selects == 1);
+  reduce_into_result(g, terms);
+  const std::vector<double> got = run_grad(std::move(g), f2);
+  expect("select lanes: sizes", got.size() == want.size() && want.size() == 5);
+  if (got.size() != want.size() || want.size() != 5) return;
+  expect("select lanes: value bitwise", got[0] == want[0]);
+  expect("select lanes: beta[1] gradient bitwise", got[1] == want[1]);
+  expect("select lanes: beta[2] gradient bitwise", got[2] == want[2]);
+  expect("select lanes: both arms taken", want[1] != 0 && want[2] != 0);
+  expect_close("select lanes: xc gradient", got[3], want[3]);
+  expect("select lanes: sigma gradient bitwise", got[4] == want[4]);
+}
+
+// The select and compare kernels directly. One vector select must equal N
+// scalar selects run in reverse order, bit for bit, and never touch an
+// untaken arm's adjoint, whatever that arm's value is.
+static void test_select_kernel() {
+  const Kernel* sel = find_kernel(OP_SELECT);
+  const Kernel* cmp = find_kernel(OP_COMPARE);
+  expect("select kernel registered", sel && sel->forward && sel->backward);
+  expect("compare kernel registered", cmp && cmp->forward && !cmp->backward);
+  if (!sel || !cmp) return;
+  const double inf = INFINITY, nan = NAN;
+  // Compare: a vector against a broadcast scalar, every variant 0-5.
+  {
+    double a[4] = {-1, 0.5, nan, 2}, b = 0.5, out[4];
+    const bool want[6][4] = {{1, 0, 0, 0}, {1, 1, 0, 0}, {0, 0, 0, 1},
+                             {0, 1, 0, 1}, {0, 1, 0, 0}, {1, 0, 1, 1}};
+    for (uint8_t v = 0; v < 6; ++v) {
+      KernelCtx c;
+      c.n_in = 2;
+      c.in[0] = {a, 4};
+      c.in[1] = {&b, 1};
+      c.out = {out, 4};
+      c.variant = v;
+      cmp->forward(c);
+      for (int i = 0; i < 4; ++i)
+        expect("compare vector lane", out[i] == (want[v][i] ? 1.0 : 0.0));
+    }
+  }
+  // Select: lanes 0 and 2 take a, lanes 1 and 3 take b. The untaken values
+  // are NaN and infinite. a is broadcast, b is a vector.
+  double cond[4] = {1, 0, 1, 0};
+  double a = 3.0, b[4] = {nan, -7.0, inf, 9.0};
+  double out[4];
+  KernelCtx f;
+  f.n_in = 3;
+  f.in[0] = {cond, 4};
+  f.in[1] = {&a, 1};
+  f.in[2] = {b, 4};
+  f.out = {out, 4};
+  sel->forward(f);
+  expect("select forward lanes",
+         out[0] == 3.0 && out[1] == -7.0 && out[2] == 3.0 && out[3] == 9.0);
+  // Seeds whose sum depends on the order: descending gives 1, ascending 0.
+  double dout[4] = {1.0, nan, 1e16, inf};
+  double cond_b[4] = {1, 0, 1, 1};
+  dout[1] = -1e16;
+  cond_b[1] = 1;
+  cond_b[3] = 0;
+  double adj_a = 0.0, adj_b[4] = {-0.0, 0.0, nan, 0.0};
+  KernelCtx r = f;
+  r.in[0] = {cond_b, 4};
+  r.in_adj[1] = {&adj_a, 1};
+  r.in_adj[2] = {adj_b, 4};
+  r.out_adj_vec = {dout, 4};
+  sel->backward(r);
+  // Scalar reference: the same selects one lane at a time, in reverse.
+  double want_a = 0.0, want_b[4] = {-0.0, 0.0, nan, 0.0};
+  for (int i = 3; i >= 0; --i) {
+    KernelCtx one;
+    one.n_in = 3;
+    one.in[0] = {&cond_b[i], 1};
+    one.in[1] = {&a, 1};
+    one.in[2] = {&b[i], 1};
+    double o = 0;
+    one.out = {&o, 1};
+    one.out_adj = dout[i];
+    one.in_adj[1] = {&want_a, 1};
+    one.in_adj[2] = {&want_b[i], 1};
+    sel->backward(one);
+  }
+  expect("select broadcast arm sums lanes descending", adj_a == 1.0);
+  expect("select vector equals scalar selects", adj_a == want_a);
+  expect("select untaken -0 adjoint untouched",
+         adj_b[0] == 0 && std::signbit(adj_b[0]));
+  expect("select untaken NaN adjoint untouched", std::isnan(adj_b[2]));
+  expect("select taken infinite seed", adj_b[3] == inf);
+  expect("select untaken lane 1 untouched", adj_b[1] == 0.0);
+  // A data arm has no adjoint: the backward must skip it.
+  KernelCtx data_arm = r;
+  data_arm.in_adj[1] = {nullptr, 1};
+  double adj_b2[4] = {0, 0, 0, 0};
+  data_arm.in_adj[2] = {adj_b2, 4};
+  sel->backward(data_arm);
+  expect("select data arm skipped", adj_b2[3] == inf && adj_b2[0] == 0);
+}
+
+static void test_select_compare_traits() {
+  expect("OP_SELECT widenable",
+         has_op_trait(OP_SELECT, op_trait::kRerollWidenable));
+  expect("OP_COMPARE widenable",
+         has_op_trait(OP_COMPARE, op_trait::kRerollWidenable));
+  // The select's backward reads its condition.
+  expect("OP_SELECT not value-free",
+         !has_op_trait(OP_SELECT, op_trait::kBackwardValueFree));
+  Op select;
+  select.opcode = OP_SELECT;
+  select.n_in = 3;
+  select.in[0] = 0;
+  select.in[1] = 1;
+  select.in[2] = 2;
+  select.out = 3;
+  expect("OP_SELECT is pure", is_pure_dce_op(select));
+  Op compare = select;
+  compare.opcode = OP_COMPARE;
+  compare.n_in = 2;
+  expect("OP_COMPARE is pure", is_pure_dce_op(compare));
+}
+
 // Nine stores per lane, all with one signature: the period (18 ops) is the
 // ninth recurrence of the first store, behind eight shorter distances inside
 // one body.
@@ -4349,6 +4525,9 @@ int main() {
   test_anchor_recurrence_cost();
   test_many_regions_cost();
   test_write_fusion();
+  test_select_lanes_widen();
+  test_select_compare_traits();
+  test_select_kernel();
   test_write_fusion_many_stores();
   test_write_fusion_bails();
   test_read_modify_write_lanes();

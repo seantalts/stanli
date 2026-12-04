@@ -18,6 +18,13 @@ namespace stanli {
 // claimed opcode by poisoning all values between the sweeps.
 bool backward_ignores_values(uint16_t opcode);
 
+// True for ops that cannot throw in the forward and whose backward never
+// multiplies the output adjoint by a value, so a zero output adjoint leaves
+// every input adjoint unchanged even for NaN, infinite or out-of-domain
+// inputs. Dead-code elimination drops such ops, and lowering may evaluate
+// them speculatively (the arms of a ternary lowered to OP_SELECT).
+bool is_pure_dce_op(const Op& op);
+
 // Rewrites eligible OP_SET_INDEX / OP_SET_SLICE / OP_SET_SLICE_STRIDED ops
 // to their INPLACE forms (whose out slot IS their first input) and renames
 // later references to the dead output slot. `roots` are slots read from

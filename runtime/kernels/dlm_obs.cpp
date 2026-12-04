@@ -245,6 +245,8 @@ void gaussian_dlm_obs_bwd_fallback(KernelCtx& ctx, const DlmDims& d) {
                              diag);
   stan::math::throw_domain_error("invese_spd", "matrix not positive definite",
                                  "", "");
+  // Stan Math does not declare throw_domain_error [[noreturn]].
+  throw std::logic_error("throw_domain_error returned");
 }
 
 // ============================================================================
