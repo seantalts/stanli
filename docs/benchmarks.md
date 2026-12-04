@@ -11,16 +11,29 @@
   ([how it works](how-it-works.md#from-stan-source-to-a-bound-operation-graph)).
 - Stanli is as fast as CmdStan, or faster, on <!--gen:corpus_at_par-->390<!--/gen--> of the <!--gen:corpus_n_grad-->398<!--/gen--> models
   that pass the numerical check.
-- Regressions, GLMs and IRT models gain the most. Their observations are
+- Linear and multilevel regressions gain the most
+  ([chart by kind of model](#by-kind)). Their observations are
   independent, so Stanli can batch them into vector operations
   ([loop recovery](how-it-works.md#recovering-vector-operations-from-scalar-loops),
   [optimization details](../runtime/src/OPTIMIZATIONS.md)).
 - Models with dense linear algebra, ODE solvers or sequential recurrences
-  spend their time in Stan Math in both engines. Stanli is about as fast as
-  CmdStan on these models, or slower.
+  spend much of their time in Stan Math in both engines, so they gain less.
+  Most of them are still faster than CmdStan.
 - [Fast mode](#fast-mode) is <!--gen:fast_cmdstan_fast-->4.29x<!--/gen--> faster than CmdStan in geometric mean.
 
 All timings were measured on <!--gen:benchmark_hardware-->Apple M3 Ultra<!--/gen-->.
+
+![Speed of every model, Stanli against CmdStan](benchmark-by-model.svg)
+
+<a id="by-kind"></a>
+
+![Speed by kind of model, Stanli against CmdStan](benchmark-by-category.svg)
+
+Both charts show the gradient speedup and the speedup of
+[total sampling](#total-sampling-estimate), which adds each engine's setup
+time. Each model has one kind, listed in
+[`tools/model_categories.json`](../tools/model_categories.json). A kind with
+fewer than five measured models is shown under Other.
 
 <a id="full-corpus"></a>
 

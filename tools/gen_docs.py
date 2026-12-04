@@ -33,6 +33,7 @@ import sys
 import textwrap
 import warnings
 
+import benchmark_charts
 import testing_table
 import toolchain
 from corpus_inventory import local_cases
@@ -353,6 +354,12 @@ def main():
         new = MARK.sub(sub, text)
         if not check and new != text:
             path.write_text(new)
+    for name, svg in benchmark_charts.render(current_benchmark()[1]).items():
+        path = REPO / "docs" / name
+        if not path.exists() or path.read_text() != svg:
+            stale.append(f"docs/{name}: chart differs from the benchmark")
+            if not check:
+                path.write_text(svg)
     broken = [p for path in TARGETS
               for p in line_start_markers(path) + render_problems(path)]
     if broken:

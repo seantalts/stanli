@@ -87,17 +87,17 @@ jobs:
           # Prints docs, r or full for one path.
           classify() {
             case "$1" in
-              AGENTS.md|README.md|TESTING.md|CHANGELOG.md|THIRD_PARTY_LICENSES.md|LICENSE|docs/*.md|notes/**|web/index.html)
+              AGENTS.md|README.md|TESTING.md|CHANGELOG.md|THIRD_PARTY_LICENSES.md|LICENSE|docs/*.md|docs/*.svg|notes/**|web/index.html)
                 echo docs ;;
               # Published benchmark runs, and the publishing tools and Python
               # tests that the static checks run without a build.
               output/corpus-performance/*|output/corpus-performance-vectorized/*|python/README.md)
                 echo docs ;;
-              tools/corpus_table.py|tools/publish_corpus_bench.py|tools/loaded_models.py)
+              tools/corpus_table.py|tools/publish_corpus_bench.py|tools/loaded_models.py|tools/benchmark_charts.py|tools/model_categories.json)
                 echo docs ;;
               tests/test_bench_select.py|tests/test_corpus_bench.py|tests/test_corpus_bench_cache.py|tests/benchmark_artifact_fixture.py)
                 echo docs ;;
-              tests/test_benchmark_points.py|tests/test_corpus_inventory.py|tests/test_corpus_reports.py|tests/test_gen_web_models.py|tests/test_testing_table.py)
+              tests/test_benchmark_points.py|tests/test_corpus_inventory.py|tests/test_corpus_reports.py|tests/test_gen_web_models.py|tests/test_testing_table.py|tests/test_benchmark_charts.py)
                 echo docs ;;
               r/inst/js/*) echo full ;;
               r/*) echo r ;;
@@ -211,7 +211,8 @@ jobs:
         run: |
           for test in bench_select corpus_bench corpus_bench_cache \
               benchmark_points corpus_inventory corpus_reports \
-              gen_web_models testing_table corpus_sampling toolchain; do
+              gen_web_models testing_table corpus_sampling toolchain \
+              benchmark_charts; do
             python3 "tests/test_$test.py"
           done
       - name: Check static packaging inputs
