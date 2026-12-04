@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.34.0
+
+Eleven models that were slower than CmdStan in 0.33.0 are now faster than
+it. DLM and HMM likelihoods, 1D integrals and ODE solvers compute their
+gradients directly instead of replaying a nested Stan Math tape. Large models
+that unroll long loops prepare much faster. On the refreshed corpus of 402
+models, the median gradient is 2.31x faster than CmdStan (2.22x in 0.33.0),
+and 390 models are at least as fast as CmdStan (374 in 0.33.0).
+
+### Performance
+
+- `gaussian_dlm_obs_lpdf` runs a Kalman filter on doubles and computes the
+  gradient in closed form. Gradients are about 110x faster on
+  `examplemodels_dlm_nile` (264 µs to 2.39 µs), 34x faster on
+  `examplemodels_dlm_fx_factor` and 31x faster on
+  `examplemodels_dlm_fx_equicorr`. These three models went from 0.62x to
+  0.74x of CmdStan's speed to 19.6x to 77x faster than CmdStan
+  (#726).
+- `hmm_marginal` runs a direct forward-backward pass. The gradient of
+  `examplemodels_hmm_marginal` is 4.2x faster (#726).
+- `ordered_probit` no longer evaluates cold tail branches of
+  `std_normal_lcdf` for ordinary inputs, and neighboring `ordered_probit`
+  terms run as one vector op. This fixes a regression in an earlier release
+  that made `s2_cumulative_probit` 2.75x slower; its gradient is now 7.3x
+  faster than in 0.33.0. `ordered_logistic_glm` skips work for data
+  predictors, so `sw_cumulative` is 3.2x faster (#726).
+- `integrate_1d` runs Boost quadrature on doubles, caches the node tables
+  and computes the integrand and its gradient in one pass per node. The
+  gradient of `stanguide_integrate_1d_normal` is 4.44x faster (#729).
+- ODE solvers compute gradients directly in more cases. The direct
+  Runge-Kutta stepper now accepts right-hand sides with loops over data and
+  scalar `max`/`min`, and the stiff (BDF) and Adams solvers get a direct
+  double path. Gradients are 1.27x to 1.70x faster on `beeguts_guts_sd`,
+  `rbioacc_odetk`, `examplemodels_ode_one_comp_mm` and
+  `one_comp_mm_elim_abs` (#729).
+- Preparing large models is faster. Reroll no longer rescans long runs of
+  stores, `write_array` scans are memoized, and stores to elements that
+  nothing reads are removed. Preparation of `examplemodels_mr_ss` goes from
+  4.6 s to 91 ms, `hbayesdm_prl_rp` from 1.35 s to 153 ms and
+  `examplemodels_ms` from 680 ms to 158 ms. Gradients of `examplemodels_mr_ss`
+  and `examplemodels_ms` are about 2.6x faster. Structured constraint checks
+  and the `prod` gradient are cheaper too (#728, #730).
+- Refreshed the published benchmark corpus on all 402 models. Against
+  0.33.0's published run, gradients are 1.13x faster in geomean over the 398
+  models in both runs. CmdStan also timed 1.05x faster in the new run, so
+  about 1.07x comes from the code. Median gradient speedup over CmdStan is
+  2.31x and geomean 2.55x (#732).
+
+### Fixes
+
+- An init radius of 0 no longer triggers an assertion in Boost's uniform
+  distribution (#731, thanks @janfreyberg).
+- In R, passing a list as an unconstrained starting value now raises an
+  error that points to `unconstrain()`. Before, a list of constrained values
+  of the right length was read silently as unconstrained values (#725).
+- ODE adjoints handle programs with no live-ins, CVODES frees its memory
+  after an out-of-memory error, and the quadrature node cache has a size cap
+  (#729).
+- The DLM likelihood reports Stan Math's error message for a covariance that
+  is not positive definite (#726).
+
+### Docs and internal
+
+- Release tags publish the wheels, runtime archives and browser bundle from
+  the green `main` run of the tagged commit instead of rebuilding them, and
+  CI drops redundant jobs and caches (#718).
+- Pull requests that only publish benchmark runs skip the native build
+  (#733), and the benchmark control spread floor is 4% (#732).
+- Shortened the speed and testing text on the demo page and in the READMEs
+  (#734).
+- The R ecosystem test compares `loo` with `r_eff` on rstan versions that
+  make it optional (#735).
+
 ## R package 0.33.0.1
 
 An R-only release. It still uses the 0.33.0 runtime, so `stanli_install()`
