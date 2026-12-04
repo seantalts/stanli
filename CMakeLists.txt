@@ -1568,7 +1568,7 @@ set(STANLI_TESTS
   test_sum_accuracy
   test_lower test_region_map test_copy_prop test_dynamic_index
   test_lower_views
-  test_native_matrix_pullbacks
+  test_native_matrix_pullbacks test_gp_cross
   test_dlm_obs
   test_data test_e2e
   test_reroll test_profile test_inplace test_pass_safety test_sampling

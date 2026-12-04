@@ -22,6 +22,7 @@
 #include <stan/math.hpp>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -247,7 +248,141 @@ struct GpCovState : KernelState {
       has_dist = true;
     }
   }
+
+  // The cross form's squared distances, column-major N1 x N2. A site is
+  // either square or cross, so only one of the two caches is ever filled.
+  // The cache keeps N1 * N2 doubles plus copies of both location arrays.
+  int64_t cross_n1 = -1, cross_n2 = -1, cross_d = -1;
+  std::vector<double> cross_x1, cross_x2, cross_d2;
+
+  void ensure_cross_d2(const double* x1, int64_t n1, const double* x2,
+                       int64_t n2, int64_t d) {
+    const size_t len1 = (size_t)n1 * (size_t)d, len2 = (size_t)n2 * (size_t)d;
+    const auto same_x = [](const std::vector<double>& cached, const double* x,
+                           size_t len) {
+      return cached.size() == len &&
+             (len == 0 ||
+              std::memcmp(cached.data(), x, len * sizeof(double)) == 0);
+    };
+    if (cross_n1 == n1 && cross_n2 == n2 && cross_d == d &&
+        same_x(cross_x1, x1, len1) && same_x(cross_x2, x2, len2))
+      return;
+    cross_n1 = n1;
+    cross_n2 = n2;
+    cross_d = d;
+    cross_x1.assign(x1, x1 + len1);
+    cross_x2.assign(x2, x2 + len2);
+    cross_d2.resize((size_t)n1 * (size_t)n2);
+    // The same Eigen expression as Stan Math's vector squared_distance.
+    for (int64_t j = 0; j < n2; ++j)
+      for (int64_t i = 0; i < n1; ++i)
+        cross_d2[(size_t)(j * n1 + i)] =
+            (CMapV(x1 + i * d, d) - CMapV(x2 + j * d, d)).squaredNorm();
+  }
 };
+
+// Cross gp_exp_quad_cov(x1, x2, sigma, l) with one length scale. The other
+// cross families, the per-dimension length scale and active locations keep
+// Stan Math's prim template on a nested tape (gp_cross_fwd, gp_cross_bwd).
+bool gp_cross_direct(GpCovMode mode) {
+  return mode.cross && mode.family == kGpExpQuad && !mode.per_dimension;
+}
+
+void gp_cross_exp_quad_fwd(KernelCtx& ctx) {
+  const int64_t N1 = ctx.idata[0], D = ctx.idata[1], N2 = ctx.idata[2];
+  const double sigma = ctx.in[2].data[0], l = ctx.in[3].data[0];
+  const double* x1 = ctx.in[0].data;
+  const double* x2 = ctx.in[1].data;
+  // Stan Math checks check_positive(sigma), check_positive(l), returns an
+  // empty matrix, then checks check_not_nan on each x1 and x2 point. On any
+  // failure, run the prim function so that it throws its own message.
+  bool bad = !(sigma > 0) || !(l > 0);
+  if (!bad && N1 > 0 && N2 > 0) {
+    for (int64_t k = 0; k < N1 * D && !bad; ++k) bad = std::isnan(x1[k]);
+    for (int64_t k = 0; k < N2 * D && !bad; ++k) bad = std::isnan(x2[k]);
+  }
+  if (bad) {
+    gp_cross_fwd(ctx);
+    return;
+  }
+  if (N1 == 0 || N2 == 0) return;
+  GpCovState local_state;
+  GpCovState& st =
+      ctx.state ? *static_cast<GpCovState*>(ctx.state) : local_state;
+  st.ensure_cross_d2(x1, N1, x2, N2, D);
+  const double sigma_sq = sigma * sigma;
+  const double neg_half_inv_l_sq = -0.5 / (l * l);
+  const double* d2 = st.cross_d2.data();
+  double* out = ctx.out.data;
+  for (int64_t k = 0; k < N1 * N2; ++k)
+    out[k] = sigma_sq * std::exp(d2[k] * neg_half_inv_l_sq);
+}
+
+// Transcribes the reverse sweep of Stan Math's tape for the prim template:
+// square(sigma) -> S, square(l) -> L2, -0.5 / L2 -> q, then for each element
+// in creation order (blocks of 10 over ib, jb, then j, i) t = d2 * q,
+// e = exp(t), c = S * e. The reverse sweep visits elements in exactly the
+// reverse order, so each sum below adds its terms in the tape's order. The
+// tape's intermediate adjoints start at +0 and receive one term each, which
+// leaves the value unchanged except that -0 becomes +0; a +0 accumulator
+// absorbs either zero alike, so the plain products give the same bits.
+void gp_cross_exp_quad_bwd(KernelCtx& ctx) {
+  const bool sigma_active = ctx.in_adj[2].data, l_active = ctx.in_adj[3].data;
+  if (!sigma_active && !l_active) return;
+  const int64_t N1 = ctx.idata[0], D = ctx.idata[1], N2 = ctx.idata[2];
+  if (N1 == 0 || N2 == 0) return;
+  GpCovState local_state;
+  GpCovState& st =
+      ctx.state ? *static_cast<GpCovState*>(ctx.state) : local_state;
+  st.ensure_cross_d2(ctx.in[0].data, N1, ctx.in[1].data, N2, D);
+  const double sigma = ctx.in[2].data[0], l = ctx.in[3].data[0];
+  const double S = sigma * sigma, L2 = l * l, q = -0.5 / L2;
+  const double* d2 = st.cross_d2.data();
+  const double* adj = ctx.out_adj_vec.data;
+  constexpr int64_t block = 10;
+  double s_adj = 0.0, q_adj = 0.0;
+  // CmdStan passes a data length scale as double, so e is double too, and
+  // Stan Math's var * double returns S itself when e == 1.0. Such an
+  // element's adjoint reaches S when the output adjoints arrive, before the
+  // reverse sweep; with the seed this kernel receives, that is column-major
+  // order. (The retained tape binds l as var and has no such alias.)
+  if (!l_active) {
+    const double* out = ctx.out.data;
+    for (int64_t k = 0; k < N1 * N2; ++k)
+      if (out[k] == S && std::exp(d2[k] * q) == 1.0) s_adj += adj[k];
+  }
+  const int64_t ib_last = ((N1 - 1) / block) * block;
+  const int64_t jb_last = ((N2 - 1) / block) * block;
+  for (int64_t ib = ib_last; ib >= 0; ib -= block) {
+    const int64_t i_end = std::min(N1, ib + block);
+    for (int64_t jb = jb_last; jb >= 0; jb -= block) {
+      const int64_t j_end = std::min(N2, jb + block);
+      for (int64_t j = j_end - 1; j >= jb; --j) {
+        for (int64_t i = i_end - 1; i >= ib; --i) {
+          const int64_t k = j * N1 + i;
+          const double a = adj[k];
+          const double e = std::exp(d2[k] * q);
+          if (!l_active && e == 1.0) continue;  // aliased S, counted above
+          s_adj += e * a;
+          q_adj += ((S * a) * e) * d2[k];
+        }
+      }
+    }
+  }
+  double l2_adj = 0.0;
+  l2_adj -= q_adj * -0.5 / (L2 * L2);
+  const double l_adj = l2_adj * 2.0 * l;
+  const double sigma_adj = s_adj * 2.0 * sigma;
+  // An exact transcription propagates non-finite values as the tape does;
+  // replaying them on the tape anyway keeps the rare case on the reference.
+  if ((sigma_active && !std::isfinite(sigma_adj)) ||
+      (l_active && !std::isfinite(l_adj))) {
+    gp_cross_bwd(ctx);
+    return;
+  }
+  if (sigma_active) ctx.in_adj[2].data[0] += sigma_adj;
+  if (l_active) ctx.in_adj[3].data[0] += l_adj;
+}
 
 KernelState* make_gp_cov_state(const Op&, const Slot*) {
   return new GpCovState();
@@ -270,7 +405,10 @@ void gp_cov_fwd(KernelCtx& ctx) {
   const int64_t N = ctx.idata[0], D = ctx.idata[1];
   const GpCovMode mode = GpCovMode::of(ctx.variant);
   if (mode.cross) {
-    gp_cross_fwd(ctx);
+    if (gp_cross_direct(mode))
+      gp_cross_exp_quad_fwd(ctx);
+    else
+      gp_cross_fwd(ctx);
     return;
   }
   const double sigma = ctx.in[1].data[0];
@@ -413,7 +551,10 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
 void gp_cov_bwd(KernelCtx& ctx) {
   const GpCovMode mode = GpCovMode::of(ctx.variant);
   if (mode.cross) {
-    gp_cross_bwd(ctx);
+    if (gp_cross_direct(mode) && !ctx.in_adj[0].data && !ctx.in_adj[1].data)
+      gp_cross_exp_quad_bwd(ctx);
+    else
+      gp_cross_bwd(ctx);
     return;
   }
   const bool has_jitter = gp_cov_has_jitter(mode, ctx.n_in);
