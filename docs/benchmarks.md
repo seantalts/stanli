@@ -23,13 +23,15 @@
 
 All timings were measured on <!--gen:benchmark_hardware-->Apple M3 Ultra<!--/gen-->.
 
-![Gradient speed of every model, Stanli against CmdStan](benchmark-by-model.svg)
+![Speed of every model, Stanli against CmdStan](benchmark-by-model.svg)
 
 <a id="by-kind"></a>
 
-![Gradient speed by kind of model, Stanli against CmdStan](benchmark-by-category.svg)
+![Speed by kind of model, Stanli against CmdStan](benchmark-by-category.svg)
 
-Each model has one kind, listed in
+Both charts show the gradient speedup and the speedup of
+[total sampling](#total-sampling-estimate), which adds each engine's setup
+time. Each model has one kind, listed in
 [`tools/model_categories.json`](../tools/model_categories.json). A kind with
 fewer than five measured models is shown under Other.
 

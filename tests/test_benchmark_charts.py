@@ -13,8 +13,10 @@ sys.path.insert(0, str(REPO / "tools"))
 import benchmark_charts as charts
 
 
-def row(model, speedup):
-    return {"model": model, "paired_speedup": "" if speedup is None else str(speedup)}
+def row(model, speedup, total=None):
+    return {"model": model, "paired_speedup": "" if speedup is None else str(speedup),
+            "stanli_estimated_s": "" if total is None else "1",
+            "cmdstan_estimated_s": "" if total is None else str(total)}
 
 
 class SpeedupTests(unittest.TestCase):
@@ -28,17 +30,22 @@ class SpeedupTests(unittest.TestCase):
 
     def test_unmeasured_models_are_left_out(self):
         points = charts.speedups([row("a", 2), row("b", None)], {"a": "glm", "b": "ode"})
-        self.assertEqual(points, [("a", 2.0, "glm")])
+        self.assertEqual(points, [charts.Point("a", 2.0, None, "glm")])
+
+    def test_total_sampling_is_the_ratio_of_the_two_estimates(self):
+        points = charts.speedups([row("a", 2, total=30)], {"a": "glm"})
+        self.assertEqual(points[0].total, 30.0)
 
     def test_small_categories_fold_into_other(self):
-        points = [(f"g{i}", 2.0, "glm") for i in range(5)] + [("o", 0.5, "ode")]
+        points = [charts.Point(f"g{i}", 2.0, None, "glm") for i in range(5)]
+        points.append(charts.Point("o", 0.5, None, "ode"))
         folded = charts.fold_small(points)
-        self.assertEqual([c for _, _, c in folded], ["glm"] * 5 + ["other"])
+        self.assertEqual([p.category for p in folded], ["glm"] * 5 + ["other"])
 
 
 class RenderTests(unittest.TestCase):
     def setUp(self):
-        self.rows = [row(f"glm_{i}", 2 + i) for i in range(5)]
+        self.rows = [row(f"glm_{i}", 2 + i, total=20 + i) for i in range(5)]
         self.rows += [row(f"ode_{i}", 0.5 + i / 10) for i in range(5)]
         self.rows += [row("unmeasured", None)]
         self.categories = {r["model"]: r["model"].split("_")[0] for r in self.rows}
@@ -54,10 +61,13 @@ class RenderTests(unittest.TestCase):
     def test_by_model_draws_one_bar_per_measured_model_and_the_median(self):
         root = ET.fromstring(self.out["benchmark-by-model.svg"])
         bars = [e for e in root.iter("{http://www.w3.org/2000/svg}rect")
-                if e.get("class") in ("fast", "slow") and e.get("rx") is None]
-        self.assertEqual(len(bars), 10)
-        self.assertEqual(sum(e.get("class") == "slow" for e in bars), 5)
-        self.assertIn("median 1.45x", self.out["benchmark-by-model.svg"])
+                if e.get("class") == "grad" and e.get("rx") is None]
+        dots = [e for e in root.iter("{http://www.w3.org/2000/svg}circle")
+                if e.get("class") == "total" and e.get("r") == "1.7"]
+        self.assertEqual((len(bars), len(dots)), (10, 5))
+        self.assertIn("median gradient 1.45x", self.out["benchmark-by-model.svg"])
+        self.assertIn("median total sampling 22x", self.out["benchmark-by-model.svg"])
+        self.assertIn("faster in 5 of 10 models", self.out["benchmark-by-model.svg"])
         self.assertIn("glm_4 6x", self.out["benchmark-by-model.svg"])
 
     def test_by_category_orders_rows_by_median(self):
@@ -65,6 +75,7 @@ class RenderTests(unittest.TestCase):
         self.assertLess(text.index("GLMs"), text.index("ODEs and solvers"))
         self.assertIn(">4x<", text)
         self.assertIn(">0.7x<", text)
+        self.assertIn(">22x<", text)
 
 
 class CheckedInLabelTests(unittest.TestCase):
