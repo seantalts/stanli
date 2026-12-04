@@ -187,12 +187,13 @@
 </head>
 <body>
 <h1>stanli: The Stan Language Interpreter (browser edition)</h1>
-<p class="sub">Run Stan locally in your browser&mdash;no server or C++ toolchain.
+<p class="sub">Run Stan right here in your browser, with no server and no C++ toolchain.
 stanc3 (OCaml&rarr;JS) compiles the model, then stanli.wasm lowers it to an op
 graph and runs Stan Dynamic HMC,
 <a href="https://arxiv.org/abs/2506.18746">WALNUTS</a>, or
 <a href="https://arxiv.org/abs/2108.03782">Pathfinder</a>.</p>
-<p class="sub">And the Python and R packages are often <a href="https://github.com/seantalts/stanli/blob/main/docs/how-it-works.md">FASTER</a> than RStan / PyStan / CmdStan*?? </p>
+<p class="sub">The Python and R packages compute a typical model's gradient
+<a href="https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md"><!--gen:corpus_median-->2.31x<!--/gen--> faster than CmdStan</a>.</p>
 <div>
 <a href="https://github.com/seantalts/stanli">github.com/seantalts/stanli</a>
 &middot; <a href="https://www.npmjs.com/package/@seantalts/stanli">npm</a>
@@ -583,9 +584,15 @@ document.addEventListener("keydown", (e) => {
   if (!$("run").disabled) $("run").click();
 });
 
+// The native gradient speed against CmdStan, in words.
+const speedText = (s) =>
+  s >= 1.05 ? `${s}x faster` :
+  s > 0.95 ? "as fast" :
+  `${(1 / s).toFixed(2)}x slower`;
+
 const meta = (m) => [
   m.params != null ? `${m.params} par${m.params === 1 ? "" : "s"}` : "",
-  m.speedup ? `${m.speedup}x native` : "",
+  m.speedup ? speedText(m.speedup) : "",
 ].filter(Boolean).join(" · ");
 
 let shown = [], active = -1, selected = null;
@@ -654,7 +661,7 @@ async function choose(m, quiet) {
   $("err").textContent = "";
   const stats = [
     m.params != null ? `${m.params} parameter${m.params === 1 ? "" : "s"}` : "",
-    m.speedup ? `${m.speedup}x native CmdStan/Stanli gradient ratio` : "",
+    m.speedup ? `native gradient ${speedText(m.speedup)} ${speedText(m.speedup) === "as fast" ? "as" : "than"} CmdStan` : "",
   ].filter(Boolean).join(" · ");
   $("note").innerHTML = `<b>${esc(m.name)}</b>. ${esc(m.note)}` +
       (stats ? ` <span class="stats">(${esc(stats)})</span>` : "");
@@ -1974,35 +1981,22 @@ $("csv").onclick = () => {
 </script>
 <footer>
 <h2>Surprised it was that quick?</h2>
-<p><b>Look ma, no compiles!</b> Other Stan interfaces all lower your model to C++ and then use a system C++ compiler to build it,
-which takes several seconds even for small models after the precompiled headers have been built.
-Stanli has its own lowering and optimization passes that run in tens of milliseconds and then just interprets that high level result rather than using a compiler.
+<p><b>Look ma, no compiles!</b> Other Stan interfaces turn your model into C++
+and then wait for a C++ compiler, which takes several seconds even for a small model.
+Stanli optimizes your model in tens of milliseconds and then interprets the result.
 <a href="https://github.com/seantalts/stanli/blob/main/docs/how-it-works.md">How
 it works</a></p>
-<p><b>How does it perform?</b> In the
-<!--gen:benchmark_date-->2026-12-03<!--/gen--> native run,
-<!--gen:corpus_n_grad-->398<!--/gen--> of
-<!--gen:benchmark_models-->402<!--/gen--> models produced paired gradient
-measurements. The median CmdStan/Stanli ratio was
-<!--gen:corpus_median-->2.31x<!--/gen-->, with
-<!--gen:corpus_at_par-->390<!--/gen--> at or above parity.
-See the <a href="https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md">current full benchmark</a>
-for the protocol, complete model inventory, failed or capped runs, and numerical checks.
-The biggest architectural win is that Stanli analyzes the model graph and pre-allocates a linear array for gradient storage for everything except for ODE UDFs and conditionals on parameters.
-The other graph optimizations are explained <a href="https://github.com/seantalts/stanli/blob/main/runtime/src/OPTIMIZATIONS.md">here</a>.
-</p>
-<p><b>This tab runs WebAssembly.</b> The figures above and the model-card
-ratios measure the native build; browser performance depends on your device
-and browser. For heavy work, <code>pip install stanli</code> to run the native build.</p>
-<p><b>Checked against CmdStan.</b> The shared corpus contains
-<!--gen:corpus_reference_models-->416<!--/gen--> models with recorded CmdStan
-references at three fixed inputs. The replay checks log densities, full
-gradients, and available per-draw output references, including generated
-quantities. See the <a href="https://github.com/seantalts/stanli/blob/main/TESTING.md">numerical
-checks and documented exceptions</a>, and per-model coverage in
-<a href="https://github.com/seantalts/stanli/blob/main/TESTING.md#every-model">corpus
-status</a>.</p>
-<p><b>Interested in learning more, or even contributing?</b> Check out <a href="https://github.com/seantalts/stanli/blob/main/docs/hacking.md">hacking.md</a> :) </p>
+<p><b>And it's fast!</b> For a typical model, the native Python and R packages compute gradients
+<a href="https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md"><!--gen:corpus_median-->2.31x<!--/gen--> faster than CmdStan</a>.
+Stanli analyzes your model before it runs and lays out its gradient storage as one flat array.
+You can read about that and the other optimizations
+<a href="https://github.com/seantalts/stanli/blob/main/runtime/src/OPTIMIZATIONS.md">here</a>.</p>
+<p><b>This tab runs WebAssembly.</b> The speed numbers on this page come from those native packages.
+For bigger models, <code>pip install stanli</code> and run them at full speed.</p>
+<p><b>Checked against CmdStan.</b> We compare Stanli's log densities and gradients with CmdStan's on
+<!--gen:corpus_reference_models-->416<!--/gen--> models.
+<a href="https://github.com/seantalts/stanli/blob/main/TESTING.md">See how we test</a>.</p>
+<p><b>Want to learn more, or even contribute?</b> Check out <a href="https://github.com/seantalts/stanli/blob/main/docs/hacking.md">hacking.md</a> :) </p>
 </footer>
 </body>
 </html>

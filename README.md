@@ -70,14 +70,9 @@ example in their language.
 
 ## What is verified, and how fast
 
-- Speed. In the native benchmark run
-  of <!--gen:benchmark_date-->2026-12-03<!--/gen-->, we timed gradients in
-  both stanli and CmdStan for <!--gen:corpus_n_grad-->398<!--/gen-->
-  of <!--gen:benchmark_models-->402<!--/gen--> models. The median gradient
-  is <!--gen:corpus_median-->2.31x<!--/gen--> faster than CmdStan's,
-  and <!--gen:corpus_at_par-->390<!--/gen--> models are at least as fast.
-  The [full benchmark](docs/benchmarks.md) also lists the runs that failed or
-  were capped.
+- Speed. Across <!--gen:benchmark_models-->402<!--/gen--> models, the median
+  gradient is <!--gen:corpus_median-->2.31x<!--/gen--> faster than CmdStan's
+  ([benchmarks](docs/benchmarks.md)).
 - Model coverage. We compare <!--gen:corpus_reference_models-->416<!--/gen-->
   models with CmdStan's recorded answers at three points each. In the
   posteriordb subset, <!--gen:corpus_verified-->118/120<!--/gen--> models
