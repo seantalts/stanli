@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -2237,6 +2238,146 @@ static void test_div_range_model_matches_uncarved() {
                  off_grad[i]);
 }
 
+// fmax/fmin at ties, signed zeros and NaN, with data scalars broadcast.
+// The graph kernel (scalar_binary.cpp) routes adjoints directly, and both
+// island engines route them through extremum_rule or the var replay. All
+// three must agree in every bit. Each op's variant is the activity that
+// lowering would record, since the graph kernel reads activity from its
+// adjoint slots and the island reads it from the law.
+static Graph build_extremum_edges(Fills& fills, std::vector<int>& terms,
+                                  bool both_nan) {
+  Graph g;
+  const int p = g.add_slot(4, true);  // 0.3, 0.45, 0.6, 0.75
+  const int s = g.add_slot(1, true);  // 0.3
+  auto data = [&](std::vector<double> v) {
+    const int slot = g.add_slot((int64_t)v.size(), false);
+    fills.emplace_back(slot, std::move(v));
+    return slot;
+  };
+  auto op = [&](uint16_t code, int a, int b, int64_t len, uint8_t law) {
+    const int out = g.add_slot(len, false);
+    g.add_op(code, {a, b}, out);
+    g.ops.back().variant = law;
+    return out;
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const int w = data({1e16, 1.0, -1e16, 0.5});
+  std::vector<int> outs;
+  auto weigh = [&](int x) { outs.push_back(op(OP_MUL, x, w, 4, 0)); };
+  // The carver needs a run of at least kMinIslandOps (32) compilable ops,
+  // so the block repeats until it is long enough.
+  for (int rep = 0; rep < (both_nan ? 4 : 2); ++rep) {
+    if (both_nan) {
+      // Active NaN on both sides in lane 2 only, then NaN against data.
+      const int pn = op(OP_MUL, p, data({1.0, 1.0, nan, 1.0}), 4, 0);
+      const int sn = op(OP_MUL, s, data({nan}), 1, 0);
+      weigh(op(OP_FMAX, pn, pn, 4, 0x3));
+      // An active broadcast is safe here: NaN makes the order moot.
+      weigh(op(OP_FMIN, sn, pn, 4, 0x3));
+      weigh(op(OP_FMAX, pn, data({nan, nan, nan, nan}), 4, 0x1));
+      weigh(op(OP_FMIN, data({nan}), pn, 4, 0x2));
+    } else {
+      const int d = data({0.3, 0.45, nan, -1.0});
+      const int q = op(OP_MUL, p, data({1.0}), 4, 0);  // active copy of p
+      weigh(op(OP_FMAX, p, d, 4, 0x1));  // var,data: ties to the var
+      weigh(op(OP_FMIN, d, p, 4, 0x2));  // data,var: ties to the var
+      weigh(op(OP_FMAX, p, q, 4, 0x3));  // var,var: ties to b
+      weigh(op(OP_FMIN, q, p, 4, 0x3));
+      // Broadcast data scalars only. An active broadcast operand sums its
+      // lanes in ascending order in the island's RANGE rule (island.cpp,
+      // the DIV kDivScalarLanes refusal) but in descending order in the
+      // graph kernel, as Stan's tape does; main already differs there.
+      // test_scalar_binary checks that order against stan-math.
+      weigh(op(OP_FMIN, data({0.45}), p, 4, 0x2));
+      weigh(op(OP_FMAX, p, data({0.6}), 4, 0x1));
+      // Active +0 and -0: fmax(+0, -0) hands var,var to b.
+      const int zp = op(OP_MUL, p, data({0.0}), 4, 0);
+      const int zn = op(OP_MUL, p, data({-0.0}), 4, 0);
+      weigh(op(OP_FMAX, zp, zn, 4, 0x3));
+      weigh(op(OP_FMIN, zn, zp, 4, 0x3));
+      weigh(op(OP_FMAX, zn, data({0.0}), 4, 0x1));
+    }
+  }
+  for (int x : outs) {
+    const int t = g.add_slot(1, false);
+    g.add_op(OP_SUM_VEC, {x}, t);
+    terms.push_back(t);
+  }
+  testutil::reduce_into_result(g, terms);
+  return g;
+}
+
+// run_grad compares its two evaluations with !=, which a NaN result never
+// passes. This runner compares them bit for bit instead.
+static std::vector<double> run_grad_bits(Graph g, const Fills& fills) {
+  Executor ex(std::move(g));
+  for (const auto& f : fills) {
+    double* p = ex.value_ptr(f.first);
+    for (size_t j = 0; j < f.second.size(); ++j) p[j] = f.second[j];
+  }
+  for (int64_t i = 0; i < ex.n_params(); ++i) ex.params_data()[i] = fill_at(i);
+  std::vector<double> out(1 + (size_t)ex.n_params());
+  out[0] = ex.gradient(out.data() + 1);
+  std::vector<double> again(out.size());
+  again[0] = ex.gradient(again.data() + 1);
+  expect(
+      "extremum second evaluation",
+      std::memcmp(out.data(), again.data(), out.size() * sizeof(double)) == 0);
+  return out;
+}
+
+static void test_extremum_cross_path() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  for (const bool both_nan : {false, true}) {
+    const std::string tag = both_nan ? "extremum nan" : "extremum edges";
+    Fills ref_fills;
+    std::vector<int> ref_terms;
+    Graph ref = build_extremum_edges(ref_fills, ref_terms, both_nan);
+    const std::vector<double> want = run_grad_bits(std::move(ref), ref_fills);
+    // want = {lp, p[0..3], s}. Only lane 2 and s meet two NaNs.
+    if (both_nan) {
+      expect((tag + " sizes").c_str(), want.size() == 6);
+      for (size_t i : {size_t{3}, size_t{5}})
+        expect((tag + " graph poisoned " + std::to_string(i)).c_str(),
+               i < want.size() && std::isnan(want[i]));
+      for (size_t i : {size_t{1}, size_t{2}, size_t{4}})
+        expect((tag + " graph routed " + std::to_string(i)).c_str(),
+               i < want.size() && std::isfinite(want[i]));
+    } else {
+      for (double v : want)
+        expect((tag + " graph finite").c_str(), std::isfinite(v));
+    }
+    for (const bool replay : {false, true}) {
+      const std::string what = tag + (replay ? " replay" : " island");
+      Fills fills;
+      std::vector<int> terms;
+      Graph g = build_extremum_edges(fills, terms, both_nan);
+      test_setenv("STANLI_ISLAND_ALWAYS", "1", 1);
+      if (replay) test_setenv("STANLI_NO_NATIVE_ADJ", "1", 1);
+      const int carved = carve_islands(g, fills, terms, {});
+      test_unsetenv("STANLI_ISLAND_ALWAYS");
+      test_unsetenv("STANLI_NO_NATIVE_ADJ");
+      expect((what + " carved").c_str(), carved >= 1);
+      // Every fmax/fmin must sit inside an island, or the comparison would
+      // run the graph kernel on both sides.
+      for (const Op& o : g.ops)
+        expect((what + " no graph extremum").c_str(),
+               o.opcode != OP_FMAX && o.opcode != OP_FMIN);
+      const std::vector<double> got = run_grad_bits(std::move(g), fills);
+      expect((what + " sizes").c_str(), got.size() == want.size());
+      for (size_t i = 0; i < want.size() && i < got.size(); ++i) {
+        const bool same = std::memcmp(&got[i], &want[i], sizeof(double)) == 0 ||
+                          (std::isnan(got[i]) && std::isnan(want[i]));
+        if (!same) {
+          ++failures;
+          std::printf("FAIL %s v%zu got %.17g want %.17g\n", what.c_str(), i,
+                      got[i], want[i]);
+        }
+      }
+    }
+  }
+}
+
 static void test_pow_zero_base_carved() {
   check_pow_zero_law("pow zero scalar law", kPowZeroBaseScalar,
                      {8.0, 8.0, 0.0});
@@ -3686,6 +3827,7 @@ int main() {
   test_scalar_chain_carved();
   test_native_extras_carved();
   test_pow_zero_base_carved();
+  test_extremum_cross_path();
   test_incoming_gradient_accumulation();
   test_incoming_gradient_aliases();
   test_div_extreme_matches_graph_kernel();

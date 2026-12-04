@@ -25,6 +25,29 @@ inline void pow_rule(uint8_t law, double t, double va, double vb, double vd,
   adj_b += m * std::log(va);
 }
 
+// Where one lane of fmax/fmin sends its adjoint, given which operands are
+// autodiff variables. kNone covers a winning constant (the mixed overloads
+// return a fresh var that carries no adjoint); kBothNaN is the callback var
+// that stan-math builds for two NaN operands, which assigns NaN to the
+// adjoint of each active operand. The graph kernel (scalar_binary.cpp), the
+// island sweeps and the region map all route through this one rule.
+enum class ExtremumRoute : uint8_t { kA, kB, kNone, kBothNaN };
+
+inline ExtremumRoute extremum_route(bool maximum, bool a_active, bool b_active,
+                                    double x, double y) {
+  if (std::isnan(x) && std::isnan(y)) return ExtremumRoute::kBothNaN;
+  bool a_wins;
+  if (std::isnan(y))
+    a_wins = true;
+  else if (std::isnan(x))
+    a_wins = false;
+  else
+    a_wins = a_active && !b_active ? (maximum ? x >= y : x <= y)
+                                   : (maximum ? x > y : x < y);
+  if (a_wins) return a_active ? ExtremumRoute::kA : ExtremumRoute::kNone;
+  return b_active ? ExtremumRoute::kB : ExtremumRoute::kNone;
+}
+
 // fmax/fmin build no node at all: they return whichever operand won,
 // so the whole adjoint routes to it. Which operand wins a tie is an
 // instantiation property: the var,var overloads compare `a > b`
@@ -41,21 +64,19 @@ inline void extremum_rule(bool maximum, uint8_t law, double t, double x,
                           double y, double& adj_a, double& adj_b) {
   const bool a_active = law == 0 || (law & 0x1u) != 0;
   const bool b_active = law == 0 || (law & 0x2u) != 0;
-  if (std::isnan(x) && std::isnan(y)) {
-    if (a_active) adj_a = std::numeric_limits<double>::quiet_NaN();
-    if (b_active) adj_b = std::numeric_limits<double>::quiet_NaN();
-  } else if (std::isnan(y)) {
-    if (a_active) adj_a += t;
-  } else if (std::isnan(x)) {
-    if (b_active) adj_b += t;
-  } else {
-    const bool a_wins = a_active && !b_active ? (maximum ? x >= y : x <= y)
-                                              : (maximum ? x > y : x < y);
-    if (a_wins) {
-      if (a_active) adj_a += t;
-    } else if (b_active) {
+  switch (extremum_route(maximum, a_active, b_active, x, y)) {
+    case ExtremumRoute::kBothNaN:
+      if (a_active) adj_a = std::numeric_limits<double>::quiet_NaN();
+      if (b_active) adj_b = std::numeric_limits<double>::quiet_NaN();
+      break;
+    case ExtremumRoute::kA:
+      adj_a += t;
+      break;
+    case ExtremumRoute::kB:
       adj_b += t;
-    }
+      break;
+    case ExtremumRoute::kNone:
+      break;
   }
 }
 

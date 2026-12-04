@@ -339,6 +339,83 @@ int main() {
                 });
   }
 
+  // fmax/fmin route adjoints without a tape (scalar_binary.cpp,
+  // extremum_bwd). Their oracle is stan-math's own overload for each
+  // activity mask: ties, signed zeros and NaN on either or both sides, with
+  // finite, signed-zero and non-finite seeds and aliased adjoint slots.
+  const auto minimum = [](const auto& a, const auto& b) -> var {
+    return stan::math::fmin(a, b);
+  };
+  for (const auto& values :
+       std::vector<std::pair<double, double>>{{0.0, -0.0},
+                                              {-0.0, 0.0},
+                                              {-0.0, -0.0},
+                                              {2.0, 2.0},
+                                              {-inf, -inf},
+                                              {inf, inf},
+                                              {nan, nan},
+                                              {nan, -inf},
+                                              {inf, nan}}) {
+    check_seeds("fmax extremum", OP_FMAX, values.first, values.second, maximum);
+    check_seeds("fmin extremum", OP_FMIN, values.first, values.second, minimum);
+  }
+  for (const auto& values : std::vector<std::pair<double, double>>{
+           {0.0, 0.0}, {1.0, 0.0}, {nan, 2.0}, {2.0, nan}, {2.0, -1.0}})
+    check_seeds("fmin edge", OP_FMIN, values.first, values.second, minimum);
+  // Broadcast and elementwise shapes for every activity mask. Each vector
+  // mixes a tie with the scalar, a NaN, a winner and a loser, so a broadcast
+  // operand's sum depends on the lane order and on which overload breaks
+  // the tie. The signed-zero vectors check that a -0.0 seed or lane cannot
+  // leak into an adjoint that the tape would leave at +0.0.
+  {
+    const std::vector<std::pair<std::vector<double>, std::vector<double>>>
+        cases{{{2.0}, {2.0, nan, 3.0, 1.0}},
+              {{nan}, {1.0, nan, -1.0, 2.0}},
+              {{0.0}, {-0.0, 0.0, -0.0, 1.0}},
+              {{-0.0}, {0.0, -0.0, nan, -1.0}},
+              {{2.0, nan, 3.0, -0.0}, {2.0, nan, nan, 0.0}}};
+    const std::vector<std::vector<double>> seed_sets{
+        weights, {-0.0, 1.0, -0.0, -1.0}, {1.0, nan, inf, -0.0}};
+    int k = 0;
+    for (const auto& [x, y] : cases) {
+      for (const auto& seeds : seed_sets) {
+        const std::string tag = "extremum shape " + std::to_string(k++);
+        for (const bool flip : {false, true}) {
+          const auto& a = flip ? y : x;
+          const auto& b = flip ? x : y;
+          const std::string t = tag + (flip ? " flip" : "");
+          check_weighted_shape<true, true>(t + " fmax vv", OP_FMAX, a, b, seeds,
+                                           maximum);
+          check_weighted_shape<true, false>(t + " fmax vd", OP_FMAX, a, b,
+                                            seeds, maximum);
+          check_weighted_shape<false, true>(t + " fmax dv", OP_FMAX, a, b,
+                                            seeds, maximum);
+          check_weighted_shape<true, true>(t + " fmin vv", OP_FMIN, a, b, seeds,
+                                           minimum);
+          check_weighted_shape<true, false>(t + " fmin vd", OP_FMIN, a, b,
+                                            seeds, minimum);
+          check_weighted_shape<false, true>(t + " fmin dv", OP_FMIN, a, b,
+                                            seeds, minimum);
+        }
+      }
+    }
+    check_weighted_shape<true, true>("fmax empty", OP_FMAX, {2.0}, {}, {},
+                                     maximum);
+    check_weighted_shape<true, true>("fmin empty", OP_FMIN, {}, {}, {},
+                                     minimum);
+  }
+  // The direct backward is registered as closed form; the rest of the list
+  // keeps its nested tape.
+  expect_true("fmax mechanism",
+              std::string(stanli::kernel(OP_FMAX).derivative_mechanism) ==
+                  "closed form");
+  expect_true("fmin mechanism",
+              std::string(stanli::kernel(OP_FMIN).derivative_mechanism) ==
+                  "closed form");
+  expect_true("fdim mechanism",
+              std::string(stanli::kernel(OP_FDIM).derivative_mechanism) ==
+                  "nested_tape");
+
   // The int-argument functions. Domains: the second-kind Bessels and
   // lmgamma need a positive argument (lmgamma a positive one past
   // (k-1)/2), binary_log_loss a probability and a 0/1 outcome, and both
