@@ -103,4 +103,61 @@ int split_target_sums(Graph& g, const Fills& fills,
   return removed;
 }
 
+int mark_unit_seed_ops(Graph& g, const std::vector<int>& roots) {
+  const size_t n_slots = g.slots.size();
+  if (g.result_slot < 0 || (size_t)g.result_slot >= n_slots) return 0;
+  // Reads counted as cse's drop_unread counts them: inputs, plus the source
+  // that a cached primal names.
+  std::vector<int> reads(n_slots, 0), writes(n_slots, 0);
+  for (const Op& op : g.ops) {
+    for (int k = 0; k < op.n_in; ++k)
+      if (op.in[k] >= 0) ++reads[(size_t)op.in[k]];
+    if (op.primal_source >= 0 && op.primal_source != op.out)
+      ++reads[(size_t)op.primal_source];
+    for (int s : {op.out, op.out2})
+      if (s >= 0) ++writes[(size_t)s];
+  }
+  for (int s : roots)
+    if (s >= 0 && (size_t)s < n_slots) ++reads[(size_t)s];
+  const auto plain_scalar = [&](const Op& op) {
+    return op.out2 < 0 && op.primal_source < 0 && op.udata == nullptr &&
+           op.dyn_capacity == 0 && op.dyn_lengths == 0 && op.out >= 0 &&
+           g.slots[(size_t)op.out].len == 1;
+  };
+  const auto passes_seed = [&](const Op& op) {
+    if (!plain_scalar(op) || op.variant != 0 || op.n_idata != 0) return false;
+    if (op.opcode != OP_ADD_N && !(op.opcode == OP_ADD && op.n_in == 2))
+      return false;
+    for (int k = 0; k < op.n_in; ++k)
+      if (op.in[k] < 0 || g.slots[(size_t)op.in[k]].len != 1) return false;
+    return true;
+  };
+  // The result is read by the caller of the sweep, which seeds it; nothing
+  // else may read or write it.
+  std::vector<char> unit(n_slots, 0);
+  unit[(size_t)g.result_slot] = reads[(size_t)g.result_slot] == 0 &&
+                                writes[(size_t)g.result_slot] == 1 &&
+                                !g.slots[(size_t)g.result_slot].is_param;
+  // Readers follow writers in g.ops, so one backward walk sees each
+  // addition's output before its inputs.
+  for (size_t i = g.ops.size(); i-- > 0;) {
+    const Op& op = g.ops[i];
+    if (!unit[(size_t)op.out] || !passes_seed(op)) continue;
+    for (int k = 0; k < op.n_in; ++k) {
+      const size_t s = (size_t)op.in[k];
+      if (reads[s] == 1 && writes[s] == 1 && !g.slots[s].is_param) unit[s] = 1;
+    }
+  }
+  int marked = 0;
+  for (Op& op : g.ops) {
+    op.unit_seed = 0;
+    if (plain_scalar(op) && unit[(size_t)op.out] &&
+        writes[(size_t)op.out] == 1) {
+      op.unit_seed = 1;
+      ++marked;
+    }
+  }
+  return marked;
+}
+
 }  // namespace stanli

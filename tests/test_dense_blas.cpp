@@ -195,7 +195,27 @@ Run run_mnc(uint16_t opcode, const Vec& y, const Vec& mu, const Mat& L,
   const int dims[] = {(int)n, 1, 1, 0};
   Run r;
   r.adj0 = Mat::Constant(n, n, 0.25);
-  std::vector<double> scratch((size_t)(n * n));
+  const Kernel* k = find_kernel(opcode);
+  if (!registered(k, opcode)) return r;
+  // Ask each kernel for its scratch: the plain kernel keeps one partial per
+  // input element, the BLAS kernel only the n*n partial of L.
+  Slot slots[4];
+  slots[0].len = n;
+  slots[1].len = n;
+  slots[2].len = n * n;
+  slots[3].len = 1;
+  Op op;
+  op.opcode = opcode;
+  op.variant = 0x84;
+  op.in[0] = 0;
+  op.in[1] = 1;
+  op.in[2] = 2;
+  op.n_in = 3;
+  op.out = 3;
+  op.idata = dims;
+  op.n_idata = 4;
+  std::vector<double> scratch(
+      (size_t)std::max<int64_t>(1, k->scratch_size(op, slots)));
   double out = 0;
   KernelCtx ctx;
   ctx.n_in = 3;
@@ -211,8 +231,6 @@ Run run_mnc(uint16_t opcode, const Vec& y, const Vec& mu, const Mat& L,
   ctx.out = {&out, 1};
   ctx.out_adj = 1.0;
   ctx.scratch = scratch.data();
-  const Kernel* k = find_kernel(opcode);
-  if (!registered(k, opcode)) return r;
   const uint64_t before = blas::call_count();
   k->forward(ctx);
   k->backward(ctx);
@@ -435,6 +453,14 @@ void thresholds_select_opcodes() {
             opcode_after_pass(OP_MULTI_NORMAL_CHOL_LPDF, {m, 1, 1, 0},
                               {m, m, int64_t(m) * m}, 1, 0x85),
             OP_MULTI_NORMAL_CHOL_LPDF, OP_MULTI_NORMAL_CHOL_LPDF);
+  // The BLAS kernel computes only the propto density with only L active.
+  // Every other mask, propto=false and the elementwise form keep the direct
+  // kernel, which has the y and mu partials and the constant.
+  for (unsigned variant : {0x04u, 0x00u, 0x81u, 0x82u, 0x86u, 0x87u, 0xC4u})
+    expect_op("multi_normal_cholesky variant " + std::to_string(variant),
+              opcode_after_pass(OP_MULTI_NORMAL_CHOL_LPDF, {m, 1, 1, 0},
+                                {m, m, int64_t(m) * m}, 1, (uint8_t)variant),
+              OP_MULTI_NORMAL_CHOL_LPDF, OP_MULTI_NORMAL_CHOL_LPDF);
 }
 
 #ifdef STANLI_ACCELERATE

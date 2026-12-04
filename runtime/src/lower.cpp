@@ -1208,6 +1208,9 @@ CompiledModel Lowering::run(const mir::Program& p) {
   std::vector<int> all = target_terms;
   all.insert(all.end(), jac_slots.begin(), jac_slots.end());
   g.result_slot = reduce_terms(all);
+  // Last: no pass rewrites ops after the reduction, and the proof needs the
+  // additions that reduce_terms just emitted.
+  mark_unit_seed_ops(g, roots);
   prep.graph(prep_graph, "reduce", reduce_time, g, out.fills,
              target_terms.size(), out.views.size());
   dump("reduce", roots);

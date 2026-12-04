@@ -1,7 +1,9 @@
 // Two-argument scalar math through stan-math's own var overloads, from
 // STANLI_SCALAR_BINARY_LIST (optable.hpp). One nested tape per backward
 // call; the forward is the prim double call, which is the identical
-// computation the var overload's value constructor runs.
+// computation the var overload's value constructor runs. fmax and fmin are
+// the exception on the backward side: they return one of their operands,
+// so their backward routes the adjoint directly (extremum_bwd below).
 //
 // Elementwise with scalar broadcast, like the arithmetic binaries in
 // eltwise_expr.cpp. Lanes are created ascending, so the reverse sweep
@@ -9,6 +11,7 @@
 // stan-math's apply_scalar_binary fire in CmdStan's generated C++, which
 // is what makes a broadcast scalar's adjoint accumulate in the same
 // order there and here.
+#include <stanli/adjoint_rules.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/builtin_registry.hpp>
 #include <stanli/optable.hpp>
@@ -93,6 +96,82 @@ void binary_bwd(KernelCtx& ctx, F&& f) {
   }
 }
 
+// fmax/fmin without a tape. stan-math's overloads return one of the operand
+// vars (or a fresh constant), so the nested tape above only moves each
+// lane's seed onto the operand that won, as extremum_route decides. This
+// reproduces that tape's arithmetic exactly:
+//  - each operand's adjoint starts from a fresh vari's +0.0 and is added to
+//    the slot once, so a losing lane still adds +0.0 and a -0.0 seed
+//    becomes +0.0;
+//  - a broadcast operand sums its winning lanes in descending order, the
+//    order in which binary_bwd_typed seeds them;
+//  - a lane with two NaN operands assigns NaN to each active operand after
+//    all seeds land, which leaves that operand's adjoint NaN;
+//  - all of a's adjoints are added before b's, which matters when both
+//    input slots share one adjoint.
+// The kernel needs no scratch: every decision reads only the inputs.
+template <bool Maximum>
+void extremum_side(const KernelCtx& ctx, int side, bool a_active,
+                   bool b_active) {
+  const ExtremumRoute own = side == 0 ? ExtremumRoute::kA : ExtremumRoute::kB;
+  const bool s0 = ctx.in[0].len == 1, s1 = ctx.in[1].len == 1;
+  const int64_t n = ctx.out.len;
+  const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  const double* x = ctx.in[0].data;
+  const double* y = ctx.in[1].data;
+  double* adj = ctx.in_adj[side].data;
+  const auto route = [&](int64_t i) {
+    return extremum_route(Maximum, a_active, b_active, x[s0 ? 0 : i],
+                          y[s1 ? 0 : i]);
+  };
+  if (ctx.in[side].len == 1) {
+    double sum = 0.0;
+    bool poisoned = false;
+    for (int64_t i = n; i-- > 0;) {
+      const ExtremumRoute r = route(i);
+      if (r == own)
+        sum += dout[i];
+      else if (r == ExtremumRoute::kBothNaN)
+        poisoned = true;
+    }
+    adj[0] += poisoned ? stan::math::NOT_A_NUMBER : sum;
+    return;
+  }
+  for (int64_t i = 0; i < n; ++i) {
+    const ExtremumRoute r = route(i);
+    double lane = 0.0;
+    if (r == own)
+      lane += dout[i];
+    else if (r == ExtremumRoute::kBothNaN)
+      lane = stan::math::NOT_A_NUMBER;
+    adj[i] += lane;
+  }
+}
+
+template <bool Maximum>
+void extremum_bwd(KernelCtx& ctx) {
+  const bool a0 = ctx.in_adj[0].data != nullptr;
+  const bool a1 = ctx.in_adj[1].data != nullptr;
+  if (a0) extremum_side<Maximum>(ctx, 0, a0, a1);
+  if (a1) extremum_side<Maximum>(ctx, 1, a0, a1);
+}
+
+// The selection functions take the direct backward; the discarded branch
+// keeps their nested-tape instantiation out of the binary.
+template <uint16_t Code, typename F>
+void binary_bwd_for(KernelCtx& ctx, F&& f) {
+  if constexpr (Code == OP_FMAX)
+    extremum_bwd<true>(ctx);
+  else if constexpr (Code == OP_FMIN)
+    extremum_bwd<false>(ctx);
+  else
+    binary_bwd(ctx, f);
+}
+
+constexpr bool direct_binary_backward(uint16_t code) {
+  return code == OP_FMAX || code == OP_FMIN;
+}
+
 #define STANLI_DEFINE_BINARY(code, name, fn)                                  \
   void name##_2fwd(KernelCtx& ctx) {                                          \
     binary_fwd(ctx, [](double x, double z) { return stan::math::fn(x, z); }); \
@@ -100,7 +179,7 @@ void binary_bwd(KernelCtx& ctx, F&& f) {
   void name##_2bwd(KernelCtx& ctx) {                                          \
     /* Generic on purpose: each side is var or double per the dispatch     */ \
     /* above, so stan-math picks the same overload CmdStan's C++ would.    */ \
-    binary_bwd(ctx, [](const auto& x, const auto& z) -> var {                 \
+    binary_bwd_for<code>(ctx, [](const auto& x, const auto& z) -> var {       \
       return stan::math::fn(x, z);                                            \
     });                                                                       \
   }
@@ -232,11 +311,12 @@ STANLI_SCALAR_BINARY_INT_SECOND_LIST(STANLI_DEFINE_BINARY_INT_SECOND)
 }  // namespace
 
 void register_scalar_binary_kernels() {
-#define STANLI_REGISTER_BINARY(code, name, fn)   \
-  {                                              \
-    Kernel k{name##_2fwd, name##_2bwd, nullptr}; \
-    k.derivative_mechanism = "nested_tape";      \
-    register_kernel(code, k);                    \
+#define STANLI_REGISTER_BINARY(code, name, fn)                        \
+  {                                                                   \
+    Kernel k{name##_2fwd, name##_2bwd, nullptr};                      \
+    k.derivative_mechanism =                                          \
+        direct_binary_backward(code) ? "closed form" : "nested_tape"; \
+    register_kernel(code, k);                                         \
   }
   STANLI_SCALAR_BINARY_LIST(STANLI_REGISTER_BINARY)
   STANLI_SCALAR_BINARY_INT_FIRST_LIST(STANLI_REGISTER_BINARY)
