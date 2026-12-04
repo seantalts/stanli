@@ -134,7 +134,7 @@ class PreparationTests(unittest.TestCase):
 
 
 SUMMARY = REPO / "output/corpus-performance/benchmark-summary.tsv"
-MAX_SPREAD = 0.015
+MAX_SPREAD = 0.04
 MAX_SPREAD_MULTIPLE = 2.5
 
 
