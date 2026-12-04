@@ -62,24 +62,24 @@ parameter at several positions are fused into vector operations.
 ## How much faster
 
 These results come from the shared test corpus on Apple M3 Ultra.
-Run: <!--gen:fast_runs-->fast mode 2026-11-13 (`b4247512`), default mode 2026-11-30 (`43d722b1`)<!--/gen-->.
+Run: <!--gen:fast_runs-->fast mode 2026-11-13 (`b4247512`), default mode 2026-12-03 (`1ac9b401`)<!--/gen-->.
 
 | Measure | Result |
 | --- | ---: |
 | Models with timings | <!--gen:fast_population-->345<!--/gen--> |
-| Geometric-mean speedup over default mode | <!--gen:fast_geomean-->1.65x<!--/gen--> |
-| Median speedup over default mode | <!--gen:fast_median-->1.04x<!--/gen--> |
-| Models at least 2x faster than default mode | <!--gen:fast_ge_two-->74<!--/gen--> |
-| Models at least 10x faster | <!--gen:fast_ge_ten-->30<!--/gen--> |
+| Geometric-mean speedup over default mode | <!--gen:fast_geomean-->1.54x<!--/gen--> |
+| Median speedup over default mode | <!--gen:fast_median-->0.97x<!--/gen--> |
+| Models at least 2x faster than default mode | <!--gen:fast_ge_two-->69<!--/gen--> |
+| Models at least 10x faster | <!--gen:fast_ge_ten-->29<!--/gen--> |
 | Models at least 100x faster | <!--gen:fast_ge_hundred-->4<!--/gen--> |
-| Largest speedups | <!--gen:fast_top_two-->radon_pooled 330x, nes 183x<!--/gen--> |
-| Geometric-mean speedup over CmdStan, default mode | <!--gen:fast_cmdstan_default-->2.59x<!--/gen--> |
+| Largest speedups | <!--gen:fast_top_two-->radon_pooled 314x, nes 173x<!--/gen--> |
+| Geometric-mean speedup over CmdStan, default mode | <!--gen:fast_cmdstan_default-->2.64x<!--/gen--> |
 | Geometric-mean speedup over CmdStan, fast mode | <!--gen:fast_cmdstan_fast-->4.29x<!--/gen--> |
 | Models where fast mode is faster than CmdStan | <!--gen:fast_beats_fast-->337<!--/gen--> |
 
 Most models speed up only a little. Models with repeated observations or
 repeated work speed up a lot.
-In fast mode, <!--gen:fast_slowest-->the slowest model, `s2_multinomial`, is 4.98x slower.<!--/gen-->
+In fast mode, <!--gen:fast_slowest-->the slowest model, `s2_multinomial`, is 5.32x slower.<!--/gen-->
 
 Details and the table for each model are in
 [Benchmarks](benchmarks.md#fast-mode).
