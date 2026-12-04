@@ -192,8 +192,8 @@ stanc3 (OCaml&rarr;JS) compiles the model, then stanli.wasm lowers it to an op
 graph and runs Stan Dynamic HMC,
 <a href="https://arxiv.org/abs/2506.18746">WALNUTS</a>, or
 <a href="https://arxiv.org/abs/2108.03782">Pathfinder</a>.</p>
-<p class="sub">The Python and R packages compute a typical model's gradient
-<a href="https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md"><!--gen:corpus_median-->2.31x<!--/gen--> faster than CmdStan</a>.</p>
+<p class="sub">The Python and R packages are
+<a href="https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md"><!--gen:corpus_median-->2.31x<!--/gen--> faster than CmdStan</a> on a typical model.</p>
 <div>
 <a href="https://github.com/seantalts/stanli">github.com/seantalts/stanli</a>
 &middot; <a href="https://www.npmjs.com/package/@seantalts/stanli">npm</a>
@@ -584,15 +584,14 @@ document.addEventListener("keydown", (e) => {
   if (!$("run").disabled) $("run").click();
 });
 
-// The native gradient speed against CmdStan, in words.
 const speedText = (s) =>
   s >= 1.05 ? `${s}x faster` :
-  s > 0.95 ? "as fast" :
+  s > 0.95 ? "same speed" :
   `${(1 / s).toFixed(2)}x slower`;
 
 const meta = (m) => [
   m.params != null ? `${m.params} par${m.params === 1 ? "" : "s"}` : "",
-  m.speedup ? speedText(m.speedup) : "",
+  m.speedup ? `${speedText(m.speedup)} vs CmdStan` : "",
 ].filter(Boolean).join(" · ");
 
 let shown = [], active = -1, selected = null;
@@ -661,7 +660,7 @@ async function choose(m, quiet) {
   $("err").textContent = "";
   const stats = [
     m.params != null ? `${m.params} parameter${m.params === 1 ? "" : "s"}` : "",
-    m.speedup ? `native gradient ${speedText(m.speedup)} ${speedText(m.speedup) === "as fast" ? "as" : "than"} CmdStan` : "",
+    m.speedup ? `native gradient ${speedText(m.speedup)} ${m.speedup > 0.95 && m.speedup < 1.05 ? "as" : "than"} CmdStan` : "",
   ].filter(Boolean).join(" · ");
   $("note").innerHTML = `<b>${esc(m.name)}</b>. ${esc(m.note)}` +
       (stats ? ` <span class="stats">(${esc(stats)})</span>` : "");
@@ -1982,7 +1981,7 @@ $("csv").onclick = () => {
 <footer>
 <h2>Surprised it was that quick?</h2>
 <p><b>Look ma, no compiles!</b> Other Stan interfaces turn your model into C++
-and then wait for a C++ compiler, which takes several seconds even for a small model.
+and then build it with a C++ compiler, which takes several seconds even for a small model.
 Stanli optimizes your model in tens of milliseconds and then interprets the result.
 <a href="https://github.com/seantalts/stanli/blob/main/docs/how-it-works.md">How
 it works</a></p>
