@@ -39,6 +39,11 @@ struct EvalState {
   // No later reverse sweep can consume history. Unlike values_only, this
   // preserves the chosen active forward arithmetic (for example QR vs LU).
   bool no_reverse = false;
+  // Executor::gradient(): a reverse sweep seeded with 1 follows this
+  // forward. A kernel may then take an op's gradient in the forward when
+  // the op is marked Op::unit_seed. Other forwards leave it false, so a
+  // value-only caller of forward() pays nothing for that work.
+  bool unit_reverse_follows = false;
 };
 
 // A view of one contiguous buffer. len == 1 means scalar.
@@ -80,6 +85,12 @@ struct Op {
   int64_t dyn_capacity = 0;
   int8_t dyn_extent_in = -1;
   uint8_t dyn_lengths = 0;
+  // Set by mark_unit_seed_ops after the target is reduced: every reverse
+  // sweep gives this op's scalar output the adjoint that the sweep seeds the
+  // result with, which is 1 in a log-density gradient. A kernel may then
+  // take its gradient in the forward, but it must still check out_adj and
+  // fall back when the seed is not 1. Zero everywhere else.
+  uint8_t unit_seed = 0;
   // CSE may share a pure forward value and scratch while retaining each
   // source pullback and its separate adjoint. Names the surviving output;
   // the survivor names itself. Fits the existing tail padding of Op.
@@ -165,6 +176,7 @@ struct KernelCtx {
   int64_t dyn_capacity = 0;
   int8_t dyn_extent_in = -1;
   uint8_t dyn_lengths = 0;
+  uint8_t unit_seed = 0;  // Op::unit_seed; only the main executor copies it
 };
 
 // The evaluation's EvalState::values_only. A context run outside an

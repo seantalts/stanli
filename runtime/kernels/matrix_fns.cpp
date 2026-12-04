@@ -931,12 +931,101 @@ double* tail_stash(double* s, const std::vector<VarV>& xs) {
   return s;
 }
 
+// ---- one tape per gradient under a unit seed ------------------------------
+// The densities that reduce through var arithmetic evaluate on a nested var
+// tape in the forward, drop it, and build it again in the backward to grad
+// `density * out_adj` (finish_tail_density). When preparation proved that
+// the output's adjoint is the sweep's seed (Op::unit_seed), the forward also
+// grads its own tape with a seed of 1 and keeps every argument's adjoint.
+// The backward adds those adjoints only when out_adj is exactly 1, and
+// otherwise replays as before. With out_adj == 1 the replay runs the same
+// tape from the same seed, so it computes the same adjoints, and the
+// backward adds them in tail_scatter's order: argument by argument, element
+// by element, zeros included. The result is the same bits.
+//
+// The forward grads only when Executor::gradient() runs it
+// (EvalState::unit_reverse_follows), so forward() alone, a values-only
+// forward and forward() followed by reverse(seed) cost what they did.
+//
+// Scratch: [ready, adjoints of in[0], ..., adjoints of in[NArgs - 1]]. A
+// forward clears `ready` before it evaluates, so a forward that throws or
+// does not grad leaves nothing for a backward to use. An op without
+// the mark gets no scratch, does no extra work, and replays as before; that
+// covers every call made outside the main executor, such as structured loop
+// bodies, islands and nested programs, which do not copy the mark.
+template <int NArgs>
+int64_t unit_seed_scratch(const Op& op, const Slot* slots) {
+  if (!op.unit_seed || op.n_in < NArgs) return 0;
+  int64_t t = 1;
+  for (int k = 0; k < NArgs; ++k) {
+    if (op.in[k] < 0) return 0;
+    t += slots[op.in[k]].len;
+  }
+  return t;
+}
+inline void unit_seed_clear(KernelCtx& ctx) {
+  if (ctx.unit_seed) ctx.scratch[0] = 0.0;
+}
+int64_t tail_count(const VarM& M) { return M.size(); }
+int64_t tail_count(const VarV& v) { return v.size(); }
+int64_t tail_count(const stan::math::var&) { return 1; }
+int64_t tail_count(const std::vector<VarV>& xs) {
+  int64_t n = 0;
+  for (const auto& x : xs) n += x.size();
+  return n;
+}
+// Grads the forward tape with a seed of 1 and stashes the adjoints of the
+// arguments, which are in[0], in[1], ... in that order. Each argument must
+// cover its slot exactly, as tail_scatter assumes; otherwise nothing is kept
+// and the backward replays.
+template <typename... Args>
+void unit_seed_stash(KernelCtx& ctx, const stan::math::var& density,
+                     const Args&... args) {
+  // Only a forward that a unit-seed reverse sweep follows (the executor's
+  // gradient()) uses the adjoints; any other forward would waste the grad.
+  if (!ctx.unit_seed || !ctx.eval_state ||
+      !ctx.eval_state->unit_reverse_follows || ctx.eval_state->values_only ||
+      ctx.eval_state->no_reverse)
+    return;
+  int k = 0;
+  bool covers = true;
+  ((covers = covers && tail_count(args) == ctx.in[k++].len), ...);
+  if (!covers) return;
+  stan::math::grad(density.vi_);
+  double* s = ctx.scratch + 1;
+  ((s = tail_stash(s, args)), ...);
+  ctx.scratch[0] = 1.0;
+}
+// finish_tail_density, with the stash in the forward. Stash = false is the
+// plain finish_tail_density, for an eval that a kernel without this scratch
+// layout shares.
+template <bool Grad, bool Stash = true, typename... Args>
+[[gnu::always_inline]] inline double finish_replayed_density(
+    KernelCtx& ctx, const stan::math::var& density, const Args&... args) {
+  if constexpr (!Grad && Stash) unit_seed_stash(ctx, density, args...);
+  return finish_tail_density<Grad>(ctx, density, args...);
+}
+// The backward's fast path: true when it added the stashed adjoints.
+template <int NArgs>
+bool unit_seed_bwd(KernelCtx& ctx) {
+  if (!ctx.unit_seed || ctx.scratch[0] != 1.0 || ctx.out_adj != 1.0)
+    return false;
+  const double* s = ctx.scratch + 1;
+  for (int k = 0; k < NArgs; ++k) {
+    if (double* adj = ctx.in_adj[k].data)
+      for (int64_t i = 0; i < ctx.in[k].len; ++i) adj[i] += s[i];
+    s += ctx.in[k].len;
+  }
+  return true;
+}
+
 // finish_tail_density split across the sweeps: one tape per gradient, gradded
 // in the FORWARD with a seed of 1, contracted in the backward. That is only
 // bitwise for a density whose reverse sweep multiplies the output adjoint in
 // once per operand -- the partials_propagator family. Densities that reduce
 // through var arithmetic (wishart, lkj, wiener, multi_normal_prec) round the
-// two orders differently and stay on the two-tape form above.
+// two orders differently and stay on the two-tape form above, except for a
+// seed of exactly 1, which needs no scaling (finish_replayed_density).
 template <typename... Args>
 [[gnu::always_inline]] inline double tail_density_fwd(
     KernelCtx& ctx, const stan::math::var& density, const Args&... args) {
@@ -1074,7 +1163,7 @@ double mn_eval(KernelCtx& ctx) {
                : with_mvt_argument(ysd, y_array, dispatch_mu);
 
   if constexpr (Kind == kMnPrec) {
-    return finish_tail_density<Grad>(ctx, out, ys, mus, S);
+    return finish_replayed_density<Grad>(ctx, out, ys, mus, S);
   } else {
     if (!values_only(ctx)) {
       stan::math::grad(out.vi_);
@@ -1156,9 +1245,12 @@ void mn_fwd(KernelCtx& ctx) {
 }
 void mn_bwd(KernelCtx& ctx) { tail_density_bwd<3>(ctx); }
 void mnprec_fwd(KernelCtx& ctx) {
+  unit_seed_clear(ctx);
   ctx.out.data[0] = mn_eval<false, kMnPrec>(ctx);
 }
-void mnprec_bwd(KernelCtx& ctx) { mn_eval<true, kMnPrec>(ctx); }
+void mnprec_bwd(KernelCtx& ctx) {
+  if (!unit_seed_bwd<3>(ctx)) mn_eval<true, kMnPrec>(ctx);
+}
 
 // The single-vector overload of Stan Math's multi_normal_cholesky_lpdf
 // (prim/prob/multi_normal_cholesky_lpdf.hpp) computes double partials and
@@ -1508,14 +1600,24 @@ double lkj_eval(KernelCtx& ctx) {
     out =
         bind_active(!propto || density_mode(ctx).is_active(0), L,
                     [&](const auto& l) { return call(l, ctx.in[1].data[0]); });
-  return finish_tail_density<Grad>(ctx, out, L, eta);
+  return finish_replayed_density<Grad>(ctx, out, L, eta);
 }
-void lkj_fwd(KernelCtx& ctx) { ctx.out.data[0] = lkj_eval<false>(ctx); }
-void lkj_bwd(KernelCtx& ctx) { lkj_eval<true>(ctx); }
+void lkj_fwd(KernelCtx& ctx) {
+  unit_seed_clear(ctx);
+  ctx.out.data[0] = lkj_eval<false>(ctx);
+}
+void lkj_bwd(KernelCtx& ctx) {
+  if (!unit_seed_bwd<2>(ctx)) lkj_eval<true>(ctx);
+}
 // lkj_corr takes the correlation matrix itself where the cholesky form
 // takes its factor: identical argument shapes, so identical kernel.
-void lkjc_fwd(KernelCtx& ctx) { ctx.out.data[0] = lkj_eval<false, false>(ctx); }
-void lkjc_bwd(KernelCtx& ctx) { lkj_eval<true, false>(ctx); }
+void lkjc_fwd(KernelCtx& ctx) {
+  unit_seed_clear(ctx);
+  ctx.out.data[0] = lkj_eval<false, false>(ctx);
+}
+void lkjc_bwd(KernelCtx& ctx) {
+  if (!unit_seed_bwd<2>(ctx)) lkj_eval<true, false>(ctx);
+}
 
 // ---- normal_id_glm_lpdf(y | X, alpha, beta, sigma) ------------------------
 // Preserve the established activity and broadcast overloads while recording
@@ -1818,14 +1920,17 @@ double wish_eval(KernelCtx& ctx) {
       });
     });
   }
-  const double value = finish_tail_density<Grad>(ctx, out, W, nu, S);
+  const double value = finish_replayed_density<Grad>(ctx, out, W, nu, S);
   return propto && mask == 0 ? 0.0 : value;
 }
-#define STANLI_WISH_KERNEL(name, kind)             \
-  void name##_fwd(KernelCtx& ctx) {                \
-    ctx.out.data[0] = wish_eval<false, kind>(ctx); \
-  }                                                \
-  void name##_bwd(KernelCtx& ctx) { wish_eval<true, kind>(ctx); }
+#define STANLI_WISH_KERNEL(name, kind)                      \
+  void name##_fwd(KernelCtx& ctx) {                         \
+    unit_seed_clear(ctx);                                   \
+    ctx.out.data[0] = wish_eval<false, kind>(ctx);          \
+  }                                                         \
+  void name##_bwd(KernelCtx& ctx) {                         \
+    if (!unit_seed_bwd<3>(ctx)) wish_eval<true, kind>(ctx); \
+  }
 STANLI_WISH_KERNEL(wish, kWishart)
 STANLI_WISH_KERNEL(iwish, kInvWishart)
 STANLI_WISH_KERNEL(wishc, kWishartChol)
@@ -1864,7 +1969,7 @@ double mgp_eval(KernelCtx& ctx) {
       });
     });
   }
-  const double value = finish_tail_density<Grad>(ctx, out, y, S, w);
+  const double value = finish_replayed_density<Grad>(ctx, out, y, S, w);
   return propto && mask == 0 ? 0.0 : value;
 }
 
@@ -1899,7 +2004,7 @@ double mst_eval(KernelCtx& ctx) {
         mus, mu_array, [&](auto&& muarg) -> var { return call(yarg, muarg); });
   };
   var out = with_mvt_argument(ys, y_array, dispatch_mu);
-  const double value = finish_tail_density<Grad>(ctx, out, ys, nu, mus, S);
+  const double value = finish_replayed_density<Grad>(ctx, out, ys, nu, mus, S);
   // Every argument is bound as var, so Stan Math kept the terms it drops
   // under propto when nu or Sigma is data (activity bits 1 and 3). Take
   // them back out; with every argument data it keeps nothing.
@@ -1948,7 +2053,10 @@ double mult_eval(KernelCtx& ctx) {
     }
   };
   var out = bind_active(!propto || density_mode(ctx).is_active(0), theta, call);
-  return finish_tail_density<Grad>(ctx, out, theta);
+  // The softmax fallback of the multinomial logit kernels shares this eval
+  // but has a scratch layout of its own.
+  return finish_replayed_density<Grad, Kind == kDirichletMultinomial>(ctx, out,
+                                                                      theta);
 }
 
 void check_multinomial_counts(const KernelCtx& ctx, const char* fn,
@@ -2303,14 +2411,19 @@ double wiener_run(KernelCtx& ctx, unsigned active, WienerPass pass) {
              : wiener_select<false>(ctx, active, pass, masks);
 }
 
-#define STANLI_TAIL_KERNEL(name, fn, kind)                                    \
-  void name##_fwd(KernelCtx& ctx) { ctx.out.data[0] = fn<false, kind>(ctx); } \
-  void name##_bwd(KernelCtx& ctx) { fn<true, kind>(ctx); }
-STANLI_TAIL_KERNEL(mgp, mgp_eval, kMultiGp)
-STANLI_TAIL_KERNEL(mgpc, mgp_eval, kMultiGpChol)
-STANLI_TAIL_KERNEL(mst, mst_eval, kMst)
-STANLI_TAIL_KERNEL(mstc, mst_eval, kMstChol)
-STANLI_TAIL_KERNEL(dirmult, mult_eval, kDirichletMultinomial)
+#define STANLI_TAIL_KERNEL(name, fn, kind, nargs)        \
+  void name##_fwd(KernelCtx& ctx) {                      \
+    unit_seed_clear(ctx);                                \
+    ctx.out.data[0] = fn<false, kind>(ctx);              \
+  }                                                      \
+  void name##_bwd(KernelCtx& ctx) {                      \
+    if (!unit_seed_bwd<nargs>(ctx)) fn<true, kind>(ctx); \
+  }
+STANLI_TAIL_KERNEL(mgp, mgp_eval, kMultiGp, 3)
+STANLI_TAIL_KERNEL(mgpc, mgp_eval, kMultiGpChol, 3)
+STANLI_TAIL_KERNEL(mst, mst_eval, kMst, 4)
+STANLI_TAIL_KERNEL(mstc, mst_eval, kMstChol, 4)
+STANLI_TAIL_KERNEL(dirmult, mult_eval, kDirichletMultinomial, 1)
 #undef STANLI_TAIL_KERNEL
 void ologistic_fwd(KernelCtx& ctx) {
   // Arrays of cutpoint vectors retain the general nested-tape path. For a
@@ -2777,7 +2890,7 @@ double lkjcov_eval(KernelCtx& ctx) {
       });
     });
   }
-  return finish_tail_density<Grad>(ctx, out, S, mu, sig, eta);
+  return finish_replayed_density<Grad>(ctx, out, S, mu, sig, eta);
 }
 
 // Binomial logit GLM on the nested tape.
@@ -2845,8 +2958,13 @@ double blglm_eval(KernelCtx& ctx) {
   return eval(tail_v(ctx, 1, ctx.in[1].len));
 }
 
-void lkjcov_fwd(KernelCtx& ctx) { ctx.out.data[0] = lkjcov_eval<false>(ctx); }
-void lkjcov_bwd(KernelCtx& ctx) { lkjcov_eval<true>(ctx); }
+void lkjcov_fwd(KernelCtx& ctx) {
+  unit_seed_clear(ctx);
+  ctx.out.data[0] = lkjcov_eval<false>(ctx);
+}
+void lkjcov_bwd(KernelCtx& ctx) {
+  if (!unit_seed_bwd<4>(ctx)) lkjcov_eval<true>(ctx);
+}
 void blglm_fwd(KernelCtx& ctx) { ctx.out.data[0] = blglm_eval(ctx); }
 // Stan Math's categorical_logit_glm_lpmf with every operand active, except
 // for how the log density is summed. Stan Math adds sum(log normalizer),
@@ -3150,41 +3268,54 @@ double tail_visit(KernelCtx& ctx, F&& f, const A&... a) {
     ((std::visit([&](const auto& x) { tail_scatter(ctx, slot, x); }, a),
       ++slot),
      ...);
+  } else {
+    std::visit([&](const auto&... x) { unit_seed_stash(ctx, out, x...); },
+               a...);
   }
   return value;
 }
 
-#define STANLI_TAIL_CDF_KERNEL(code, fn, nreal)                              \
-  template <bool Grad>                                                       \
-  double fn##_eval(KernelCtx& ctx) {                                         \
-    stan::math::nested_rev_autodiff nested;                                  \
-    const TailArg a0 = tail_arg(ctx, 0), a1 = tail_arg(ctx, 1),              \
-                  a2 = tail_arg(ctx, 2);                                     \
-    return tail_visit<Grad>(                                                 \
-        ctx, [](const auto&... x) { return stan::math::fn(x...); }, a0, a1,  \
-        a2);                                                                 \
-  }                                                                          \
-  void fn##_fwd(KernelCtx& ctx) { ctx.out.data[0] = fn##_eval<false>(ctx); } \
-  void fn##_bwd(KernelCtx& ctx) { fn##_eval<true>(ctx); }
+#define STANLI_TAIL_CDF_KERNEL(code, fn, nreal)                             \
+  template <bool Grad>                                                      \
+  double fn##_eval(KernelCtx& ctx) {                                        \
+    stan::math::nested_rev_autodiff nested;                                 \
+    const TailArg a0 = tail_arg(ctx, 0), a1 = tail_arg(ctx, 1),             \
+                  a2 = tail_arg(ctx, 2);                                    \
+    return tail_visit<Grad>(                                                \
+        ctx, [](const auto&... x) { return stan::math::fn(x...); }, a0, a1, \
+        a2);                                                                \
+  }                                                                         \
+  void fn##_fwd(KernelCtx& ctx) {                                           \
+    unit_seed_clear(ctx);                                                   \
+    ctx.out.data[0] = fn##_eval<false>(ctx);                                \
+  }                                                                         \
+  void fn##_bwd(KernelCtx& ctx) {                                           \
+    if (!unit_seed_bwd<nreal>(ctx)) fn##_eval<true>(ctx);                   \
+  }
 STANLI_TAIL_CDF_LIST(STANLI_TAIL_CDF_KERNEL)
 #undef STANLI_TAIL_CDF_KERNEL
 
 // The integer outcome rides in idata as one whole group, the way the
 // other integer-outcome cdfs read theirs; the lowering has already
 // replicated a language-level scalar to the lane count.
-#define STANLI_TAIL_INT_CDF_KERNEL(code, fn, nreal)                          \
-  template <bool Grad>                                                       \
-  double fn##_eval(KernelCtx& ctx) {                                         \
-    stan::math::nested_rev_autodiff nested;                                  \
-    Eigen::Map<const Eigen::VectorXi> y(                                     \
-        ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));                  \
-    const TailArg a0 = tail_arg(ctx, 0), a1 = tail_arg(ctx, 1);              \
-    return tail_visit<Grad>(                                                 \
-        ctx, [&](const auto&... x) { return stan::math::fn(y, x...); }, a0,  \
-        a1);                                                                 \
-  }                                                                          \
-  void fn##_fwd(KernelCtx& ctx) { ctx.out.data[0] = fn##_eval<false>(ctx); } \
-  void fn##_bwd(KernelCtx& ctx) { fn##_eval<true>(ctx); }
+#define STANLI_TAIL_INT_CDF_KERNEL(code, fn, nreal)                         \
+  template <bool Grad>                                                      \
+  double fn##_eval(KernelCtx& ctx) {                                        \
+    stan::math::nested_rev_autodiff nested;                                 \
+    Eigen::Map<const Eigen::VectorXi> y(                                    \
+        ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));                 \
+    const TailArg a0 = tail_arg(ctx, 0), a1 = tail_arg(ctx, 1);             \
+    return tail_visit<Grad>(                                                \
+        ctx, [&](const auto&... x) { return stan::math::fn(y, x...); }, a0, \
+        a1);                                                                \
+  }                                                                         \
+  void fn##_fwd(KernelCtx& ctx) {                                           \
+    unit_seed_clear(ctx);                                                   \
+    ctx.out.data[0] = fn##_eval<false>(ctx);                                \
+  }                                                                         \
+  void fn##_bwd(KernelCtx& ctx) {                                           \
+    if (!unit_seed_bwd<nreal>(ctx)) fn##_eval<true>(ctx);                   \
+  }
 STANLI_TAIL_INT_CDF_LIST(STANLI_TAIL_INT_CDF_KERNEL)
 #undef STANLI_TAIL_INT_CDF_KERNEL
 
@@ -3517,16 +3648,22 @@ void mnc_blas_bwd(KernelCtx& ctx) {
 void register_matrix_kernels() {
   register_kernel(OP_GP_COV,
                   Kernel{gp_cov_fwd, gp_cov_bwd, nullptr, make_gp_cov_state});
-  register_kernel(OP_WISHART_LPDF, Kernel{wish_fwd, wish_bwd, nullptr});
-  register_kernel(OP_INV_WISHART_LPDF, Kernel{iwish_fwd, iwish_bwd, nullptr});
-  register_kernel(OP_WISHART_CHOL_LPDF, Kernel{wishc_fwd, wishc_bwd, nullptr});
+  register_kernel(OP_WISHART_LPDF,
+                  Kernel{wish_fwd, wish_bwd, unit_seed_scratch<3>});
+  register_kernel(OP_INV_WISHART_LPDF,
+                  Kernel{iwish_fwd, iwish_bwd, unit_seed_scratch<3>});
+  register_kernel(OP_WISHART_CHOL_LPDF,
+                  Kernel{wishc_fwd, wishc_bwd, unit_seed_scratch<3>});
   register_kernel(OP_INV_WISHART_CHOL_LPDF,
-                  Kernel{iwishc_fwd, iwishc_bwd, nullptr});
-  register_kernel(OP_MULTI_GP_LPDF, Kernel{mgp_fwd, mgp_bwd, nullptr});
-  register_kernel(OP_MULTI_GP_CHOL_LPDF, Kernel{mgpc_fwd, mgpc_bwd, nullptr});
-  register_kernel(OP_MULTI_STUDENT_T_LPDF, Kernel{mst_fwd, mst_bwd, nullptr});
+                  Kernel{iwishc_fwd, iwishc_bwd, unit_seed_scratch<3>});
+  register_kernel(OP_MULTI_GP_LPDF,
+                  Kernel{mgp_fwd, mgp_bwd, unit_seed_scratch<3>});
+  register_kernel(OP_MULTI_GP_CHOL_LPDF,
+                  Kernel{mgpc_fwd, mgpc_bwd, unit_seed_scratch<3>});
+  register_kernel(OP_MULTI_STUDENT_T_LPDF,
+                  Kernel{mst_fwd, mst_bwd, unit_seed_scratch<4>});
   register_kernel(OP_MULTI_STUDENT_T_CHOL_LPDF,
-                  Kernel{mstc_fwd, mstc_bwd, nullptr});
+                  Kernel{mstc_fwd, mstc_bwd, unit_seed_scratch<4>});
   register_kernel(OP_MULTINOMIAL_LPMF, Kernel{multn_fwd, multn_bwd, nullptr});
   register_kernel(
       OP_MULTINOMIAL_LOGIT_LPMF,
@@ -3537,7 +3674,7 @@ void register_matrix_kernels() {
       Kernel{multinomial_logits_fwd<true>, multinomial_logits_bwd<true>,
              multinomial_logits_scratch});
   register_kernel(OP_DIRICHLET_MULTINOMIAL_LPMF,
-                  Kernel{dirmult_fwd, dirmult_bwd, nullptr});
+                  Kernel{dirmult_fwd, dirmult_bwd, unit_seed_scratch<1>});
   register_kernel(OP_ORDERED_LOGISTIC_LPMF, Kernel{ologistic_fwd, ologistic_bwd,
                                                    recorded_tail_scratch<2>});
   register_kernel(OP_ORDERED_PROBIT_LPMF,
@@ -3548,11 +3685,12 @@ void register_matrix_kernels() {
       OP_WIENER_PACKED_LPDF,
       Kernel{wiener_packed_fwd, wiener_packed_bwd, wiener_packed_scratch});
 #define STANLI_REGISTER_TAIL_CDF(code, fn, nreal) \
-  register_kernel(code, Kernel{fn##_fwd, fn##_bwd, nullptr});
+  register_kernel(code, Kernel{fn##_fwd, fn##_bwd, unit_seed_scratch<nreal>});
   STANLI_TAIL_CDF_LIST(STANLI_REGISTER_TAIL_CDF)
   STANLI_TAIL_INT_CDF_LIST(STANLI_REGISTER_TAIL_CDF)
 #undef STANLI_REGISTER_TAIL_CDF
-  register_kernel(OP_LKJ_COV_LPDF, Kernel{lkjcov_fwd, lkjcov_bwd, nullptr});
+  register_kernel(OP_LKJ_COV_LPDF,
+                  Kernel{lkjcov_fwd, lkjcov_bwd, unit_seed_scratch<4>});
   register_kernel(
       OP_BINOMIAL_LOGIT_GLM_LPMF,
       Kernel{blglm_fwd, tail_density_bwd<3>, tail_density_scratch<3>});
@@ -3583,7 +3721,7 @@ void register_matrix_kernels() {
   register_kernel(OP_MULTI_NORMAL_LPDF,
                   Kernel{mn_fwd, mn_bwd, tail_density_scratch<3>});
   register_kernel(OP_MULTI_NORMAL_PREC_LPDF,
-                  Kernel{mnprec_fwd, mnprec_bwd, nullptr});
+                  Kernel{mnprec_fwd, mnprec_bwd, unit_seed_scratch<3>});
   register_kernel(OP_GEMM, Kernel{gemm_fwd, gemm_bwd, nullptr});
   register_kernel(OP_CROSSPROD, Kernel{crossprod_fwd, crossprod_bwd, nullptr});
   register_kernel(
@@ -3595,8 +3733,10 @@ void register_matrix_kernels() {
   register_kernel(OP_EIGENVECTORS_SYM,
                   Kernel{eigvecs_fwd, eigvecs_bwd, eigvecs_scratch});
   register_kernel(OP_TRANSPOSE, Kernel{transpose_fwd, transpose_bwd, nullptr});
-  register_kernel(OP_LKJ_CORR_CHOL_LPDF, Kernel{lkj_fwd, lkj_bwd, nullptr});
-  register_kernel(OP_LKJ_CORR_LPDF, Kernel{lkjc_fwd, lkjc_bwd, nullptr});
+  register_kernel(OP_LKJ_CORR_CHOL_LPDF,
+                  Kernel{lkj_fwd, lkj_bwd, unit_seed_scratch<2>});
+  register_kernel(OP_LKJ_CORR_LPDF,
+                  Kernel{lkjc_fwd, lkjc_bwd, unit_seed_scratch<2>});
   Kernel normal_glm{nid_glm_fwd, nid_glm_bwd, nid_glm_scratch};
   normal_glm.derivative_mechanism = "recorded_partials";
   register_kernel(OP_NORMAL_ID_GLM_LPDF, normal_glm);

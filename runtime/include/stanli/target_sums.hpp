@@ -18,5 +18,14 @@ int split_target_sums(
     Graph& g, const std::vector<std::pair<int, std::vector<double>>>& fills,
     std::vector<int>& target_terms, const std::vector<int>& roots);
 
+// Sets Op::unit_seed on each op whose scalar output reaches g.result_slot
+// only through plain scalar additions (OP_ADD_N, or OP_ADD with variant 0),
+// where every slot on the way has one writer and one reader and is neither a
+// parameter nor a root. A reverse sweep seeded with 1 then gives that output
+// an adjoint of exactly 1: each addition's backward is `in_adj += out_adj`
+// on an adjoint that starts at zero. Run it after the target is reduced and
+// after the last pass that rewrites ops. Returns the number of ops marked.
+int mark_unit_seed_ops(Graph& g, const std::vector<int>& roots);
+
 }  // namespace stanli
 #endif

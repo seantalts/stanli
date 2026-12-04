@@ -314,6 +314,45 @@ static void invariant_active_reuse_tests() {
         "repeated invariant evaluation is bitwise stable");
 }
 
+// The two-tape densities take scratch only for an op that preparation marked
+// as feeding the target with a unit seed (Op::unit_seed), which no loop body
+// op is. A density in a loop body therefore keeps no scratch and keeps its
+// cached invariant primal, as before it had a scratch callback.
+static void unit_seed_density_in_loop_test() {
+  auto plan = std::make_shared<StructuredLoop>();
+  const int eta = plan->body.add_slot(1, false);
+  const int factor = plan->body.add_slot(4, false);
+  const int lower = scalar(*plan, 1), upper = scalar(*plan, 3);
+  const int iterator = plan->body.add_slot(1, false);
+  const int lp = plan->body.add_slot(1, false);
+  plan->fills.push_back({factor, {1, 0.6, 0, 0.8}});
+  plan->imports = {{eta, 0, 0, true}};
+  plan->has_target = true;
+  Node density;
+  density.kind = Node::KernelCall;
+  density.op = plan->body.add_op(OP_LKJ_CORR_CHOL_LPDF, {factor, eta}, lp, {2});
+  plan->body.ops[static_cast<size_t>(density.op)].variant = 0x02;
+  const int density_op = density.op;
+  plan->root = counted(lower, upper, iterator,
+                       sequence({std::move(density), target(lp)}));
+  plan->prepare();
+  const Node* node = find_call(plan->root, density_op);
+  check(node && node->kernel_scratch == 0,
+        "unmarked loop-body density has no scratch");
+  check(node && node->active && node->invariant_loop >= 0,
+        "unmarked loop-body density keeps its invariant primal");
+  Executor executor(outer(plan));
+  const Evaluation got = evaluate(executor, 1.75, 0);
+  stan::math::nested_rev_autodiff nested;
+  Eigen::Matrix<double, 2, 2> L;
+  L << 1, 0, 0.6, 0.8;
+  stan::math::var shape = 1.75;
+  stan::math::var single = stan::math::lkj_corr_cholesky_lpdf<false>(L, shape);
+  single.grad();
+  close(got.value, 3 * single.val(), "loop-body density value");
+  close(got.gradient[0], 3 * shape.adj(), "loop-body density gradient");
+}
+
 static void invariant_gradient_order_test() {
   for (int trips : {3, 40, 129}) {
     auto plan = std::make_shared<StructuredLoop>();
@@ -9052,6 +9091,7 @@ int main(int argc, char** argv) {
   forward_without_history_tests();
   invariant_active_reuse_tests();
   invariant_gradient_order_test();
+  unit_seed_density_in_loop_test();
   for (const char* flag :
        {"STANLI_NO_STRUCTURED_REPLAY", "STANLI_STRUCTURED_FRAMES"}) {
     test_setenv(flag, "1");

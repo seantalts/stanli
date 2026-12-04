@@ -868,6 +868,7 @@ KernelCtx Executor::make_ctx_(const Op& op, int64_t scratch_offset,
     ctx.out2 = Desc{slot_data_(op.out2), s2.len};
   }
   ctx.variant = op.variant;
+  ctx.unit_seed = op.unit_seed;
   ctx.scratch = scratch_.empty() ? nullptr : scratch_.data() + scratch_offset;
   ctx.idata = op.idata;
   ctx.udata = op.udata;
@@ -1100,7 +1101,12 @@ double Executor::gradient(double* grad_out) {
   if (graph_.forward_only)
     throw std::logic_error("a forward-only graph has no gradient");
   ++n_grad_evals_;
-  const double v = forward();
+  EvalState state{nullptr, reduce_context_};
+  state.unit_reverse_follows = true;
+  run_forward_only(state);
+  assert(graph_.slots[graph_.result_slot].len == 1);
+  reverse_ready_ = true;
+  const double v = slot_data_(graph_.result_slot)[0];
   reverse(grad_out, 1.0);
   return v;
 }
