@@ -215,6 +215,15 @@ class CiPolicyTest(unittest.TestCase):
         self.assertEqual(workflow("rethinking.yml")["on"]["push"]["branches"], ["main"])
         self.assertNotIn("pull_request", workflow("dev-setup-windows.yml")["on"])
 
+    def test_tests_that_skip_the_build_run_in_the_static_checks(self):
+        # A Python test whose changes skip the native build must run in the
+        # static checks, or a change to it would go untested.
+        script = self.step("static_checks", "Check the benchmark and corpus tools")["run"]
+        routing = self.step("changes", "Select the validation scope")["run"]
+        for test in re.findall(r"tests/test_(\w+)\.py", routing.split("replays()")[0]):
+            with self.subTest(test=test):
+                self.assertRegex(script, rf"\b{test}\b")
+
     def test_the_corpus_replays_run_after_a_failed_ctest(self):
         # A failing test used to skip the replays, so each CI round gave
         # either the test results or the replay's measurements. They need
@@ -389,6 +398,12 @@ class CiPolicyTest(unittest.TestCase):
             ([".github/workflows/wheels.yml"], "true", "true"),
             (["README.md", "unknown/new-file"], "true", "false"),
             (["python/stanli/__init__.py", "tests/test_python.py"], "true", "false"),
+            (["output/corpus-performance/benchmark-summary.tsv",
+              "output/corpus-performance-vectorized/combined.json",
+              "python/README.md", "tests/test_bench_select.py",
+              "tools/publish_corpus_bench.py"], "false", "false"),
+            (["output/other/file.json"], "true", "false"),
+            (["tools/bench_select.py"], "true", "false"),
         ]
         # Every path that can change a value of the macOS arm64 replay, or
         # the replay itself.
