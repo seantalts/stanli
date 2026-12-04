@@ -26,12 +26,13 @@ void initialize_point(Executor& ex, RNG& rng, double radius, const double* init,
   const int64_t n = ex.n_params();
   for (int64_t i = 0; i < n; ++i) q[i] = 0.0;
   const bool fixed = init != nullptr || radius == 0.0;
-  boost::random::uniform_real_distribution<double> dist(-radius, radius);
   if (init != nullptr) {
     // CmdStan draws its random context before it reads a supplied start, so
     // the chain's stream moves on by one draw per parameter either way.
-    if (radius != 0.0)
+    if (radius != 0.0) {
+      boost::random::uniform_real_distribution<double> dist(-radius, radius);
       for (int64_t i = 0; i < n; ++i) dist(rng);
+    }
     for (int64_t i = 0; i < n; ++i) q[i] = init[i];
   }
   std::vector<double> grad((size_t)n);
@@ -67,6 +68,7 @@ void initialize_point(Executor& ex, RNG& rng, double radius, const double* init,
   if (fixed) {
     if (acceptable()) return;
   } else {
+    boost::random::uniform_real_distribution<double> dist(-radius, radius);
     for (int attempt = 0; attempt < 100; ++attempt) {
       for (int64_t i = 0; i < n; ++i) q[i] = dist(rng);
       if (acceptable()) return;
