@@ -782,11 +782,15 @@ int bs_param_initialize(const bs_model* m, const char* json, bs_rng* rng,
       return refuse(error_msg, "init_radius must be non-negative");
 
     const int64_t n = m->cm.n_unconstrained;
-    boost::random::uniform_real_distribution<double> unif(-init_radius,
-                                                          init_radius);
     for (int t = 0; t < max_tries; ++t) {
-      for (int64_t i = 0; i < n; ++i)
-        theta_unc[(size_t)i] = unif(rng->rng.gen());
+      if (init_radius == 0.0) {
+        for (int64_t i = 0; i < n; ++i) theta_unc[(size_t)i] = 0.0;
+      } else {
+        boost::random::uniform_real_distribution<double> unif(-init_radius,
+                                                              init_radius);
+        for (int64_t i = 0; i < n; ++i)
+          theta_unc[(size_t)i] = unif(rng->rng.gen());
+      }
       double lp = 0;
       try {
         lp = m->density(theta_unc, nullptr);
