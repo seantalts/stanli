@@ -1160,14 +1160,15 @@ void mnprec_fwd(KernelCtx& ctx) {
 }
 void mnprec_bwd(KernelCtx& ctx) { mn_eval<true, kMnPrec>(ctx); }
 
-// gp_regr's single-observation Cholesky density has data y and mu, active L,
-// and propto=true. In that exact instantiation Stan Math's partials
-// propagator computes a closed-form L pullback in doubles, then builds a var
-// edge around it. Retain that matrix in scratch during the forward instead of
-// rebuilding an AoS var matrix and nested tape in both sweeps. The equality
-// checks here are deliberately strict: every other activity, propto, and
-// vectorized shape stays on mn_eval's generic replay.
-enum MncPath { kMncGeneric, kMncLegacy, kMncSmall };
+// The single-vector overload of Stan Math's multi_normal_cholesky_lpdf
+// (prim/prob/multi_normal_cholesky_lpdf.hpp) computes double partials and
+// hands them to a partials_propagator, whose reverse sweep multiplies the
+// output adjoint in once per operand. mnc_direct_fwd transcribes that
+// overload for every activity mask and stores the partials in scratch with
+// tail_density_fwd's layout, so tail_density_bwd gives the same bits as the
+// tape. Array arguments keep mn_eval's generic replay. kMncSmall keeps the
+// fixed-size N <= 2 copy, which must match the dynamic path bit for bit.
+enum MncPath { kMncGeneric, kMncDirect, kMncSmall };
 
 inline MncPath mnc_path(uint8_t variant, const int* idata, int64_t n_idata,
                         int64_t n_in, int64_t len_y, int64_t len_mu,
@@ -1177,12 +1178,9 @@ inline MncPath mnc_path(uint8_t variant, const int* idata, int64_t n_idata,
   if (layout.is_array(0) || layout.is_array(1)) return kMncGeneric;
   const int64_t n = layout.width;
   if (len_y != n || len_mu != n || len_l != n * n) return kMncGeneric;
-  const DensityMode mode = DensityMode::of(variant);
-  const unsigned mask = mode.active & 7u;
+  const unsigned mask = DensityMode::of(variant).active & 7u;
   if (n >= 1 && n <= 2 && mask != 0 && fixed_small_matrices()) return kMncSmall;
-  // Propto with only the Cholesky factor active.
-  return mode.propto && !mode.elementwise && mode.active == 0x4u ? kMncLegacy
-                                                                 : kMncGeneric;
+  return kMncDirect;
 }
 
 MncPath mnc_path(const KernelCtx& ctx) {
@@ -1195,7 +1193,7 @@ MncPath mnc_path(const KernelCtx& ctx) {
 // The pinned single-vector Stan Math overload's checks. That overload
 // intentionally does not call check_cholesky_factor; changing its observable
 // domain here would make the native and fallback paths disagree.
-void mnc_legacy_checks(const CMapV& y, const CMapV& mu, const CMapM& L) {
+void mnc_checks(const CMapV& y, const CMapV& mu, const CMapM& L) {
   static constexpr const char* function = "multi_normal_cholesky_lpdf";
   stan::math::check_size_match(function, "Size of random variable", y.size(),
                                "size of location parameter", mu.size());
@@ -1207,33 +1205,55 @@ void mnc_legacy_checks(const CMapV& y, const CMapV& mu, const CMapM& L) {
   stan::math::check_not_nan(function, "Random variable", y);
 }
 
-double mnc_legacy_fwd(KernelCtx& ctx) {
+// The overload's arithmetic in its order. A data L takes the two triangular
+// solves; an active L takes the explicit inverse. The two round differently,
+// so the choice follows the activity of L as Stan Math's does. The partials
+// start at zero and are updated with -= and +=, as the propagator's are.
+// scaled_diff feeds only the partials, so a value-only call skips it.
+double mnc_direct_fwd(KernelCtx& ctx) {
   const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
+  const DensityMode mode = density_mode(ctx);
+  const unsigned mask = mode.active & 7u;
+  const bool propto = mode.propto;
+  const bool record = !values_only(ctx);
   CMapV y(ctx.in[0].data, n), mu(ctx.in[1].data, n);
   CMapM L(ctx.in[2].data, n, n);
-
-  // The overload's checks and arithmetic order.
-  mnc_legacy_checks(y, mu, L);
+  mnc_checks(y, mu, L);
   if (n == 0) return 0.0;
-
-  VecD y_minus_mu = y - mu;
-  MatD inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
-  Eigen::RowVectorXd half;
-  half = (inv_L.template triangularView<Eigen::Lower>() *
-          y_minus_mu.template cast<double>())
-             .transpose();
-
-  VecD scaled_diff;
-  if (!values_only(ctx)) {
-    scaled_diff =
-        (half * inv_L.template triangularView<Eigen::Lower>()).transpose();
-  }
+  if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
 
   double logp(0.0);
-  logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
-  if (!values_only(ctx))
-    MapM(ctx.scratch, n, n) = scaled_diff * half - inv_L.transpose();
+  if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
+  // include_summand<propto, T_y, T_loc, T_covar_elem>.
+  if (propto && mask == 0) return logp;
+
+  Eigen::RowVectorXd half;
+  VecD scaled_diff;
+  VecD y_minus_mu = y - mu;
+  if (!(mask & 4u)) {
+    MatD L_val = L;
+    half = stan::math::mdivide_left_tri<Eigen::Lower>(L_val, y_minus_mu)
+               .transpose();
+    if (record)
+      scaled_diff =
+          stan::math::mdivide_right_tri<Eigen::Lower>(half, L_val).transpose();
+    if (!propto) logp -= stan::math::sum(stan::math::log(L_val.diagonal()));
+  } else {
+    MatD inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
+    half = (inv_L.template triangularView<Eigen::Lower>() *
+            y_minus_mu.template cast<double>())
+               .transpose();
+    logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
+    if (record) {
+      scaled_diff =
+          (half * inv_L.template triangularView<Eigen::Lower>()).transpose();
+      MapM(ctx.scratch + 2 * n, n, n) += scaled_diff * half - inv_L.transpose();
+    }
+  }
   logp -= 0.5 * stan::math::sum(stan::math::dot_self(half));
+  if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) -= scaled_diff;
+  if (record && (mask & 2u))
+    Eigen::Map<VecD>(ctx.scratch + n, n) += scaled_diff;
   return logp;
 }
 
@@ -1309,35 +1329,12 @@ void mnc_fwd(KernelCtx& ctx) {
                             ? mnc_small_fwd<1>(ctx)
                             : mnc_small_fwd<2>(ctx);
       return;
-    case kMncLegacy:
-      ctx.out.data[0] = mnc_legacy_fwd(ctx);
+    case kMncDirect:
+      ctx.out.data[0] = mnc_direct_fwd(ctx);
       return;
     default:
       ctx.out.data[0] = mn_eval<false, kMnChol>(ctx);
   }
-}
-void mnc_bwd(KernelCtx& ctx) {
-  if (mnc_path(ctx) != kMncLegacy) {
-    tail_density_bwd<3>(ctx);
-    return;
-  }
-  if (!ctx.in_adj[2].data) return;
-  const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
-  for (int64_t i = 0; i < n * n; ++i)
-    ctx.in_adj[2].data[i] += ctx.out_adj * ctx.scratch[i];
-}
-
-int64_t mnc_scratch(const Op& op, const Slot* slots) {
-  if (op.n_in != 3 || op.out < 0 || slots == nullptr || op.in[0] < 0 ||
-      op.in[1] < 0 || op.in[2] < 0)
-    return 0;
-  if (mnc_path(op.variant, op.idata, op.n_idata, op.n_in, slots[op.in[0]].len,
-               slots[op.in[1]].len, slots[op.in[2]].len,
-               slots[op.out].len) == kMncLegacy) {
-    const int64_t n = vectorized_layout(op.idata, op.n_idata, 2).width;
-    return n * n;
-  }
-  return tail_density_scratch<3>(op, slots);
 }
 
 // ---- general matrix product: out = A * B ----------------------------------
@@ -3304,13 +3301,30 @@ int64_t chol_blas_scratch(const Op& op, const Slot*) {
   return op.n_idata > 0 ? int64_t(op.idata[0]) * op.idata[0] : 0;
 }
 
-// multi_normal_cholesky on mnc_legacy_fwd's path, with the inverse of L from
-// LAPACK's dtrtri and the two triangular products from dtrmv.
+// multi_normal_cholesky with propto and only L active, with the inverse of L
+// from LAPACK's dtrtri and the two triangular products from dtrmv. It writes
+// only the n*n partial of L, so mnc_blas_eligible must keep every other
+// activity mask and propto=false on mnc_direct_fwd.
+bool mnc_blas_eligible(const Op& op, const Slot* slots) {
+  if (op.n_in != 3 || op.out < 0 || slots == nullptr || op.in[0] < 0 ||
+      op.in[1] < 0 || op.in[2] < 0)
+    return false;
+  const DensityMode mode = density_mode(op);
+  return mode.propto && !mode.elementwise && mode.active == 0x4u &&
+         mnc_path(op.variant, op.idata, op.n_idata, op.n_in,
+                  slots[op.in[0]].len, slots[op.in[1]].len, slots[op.in[2]].len,
+                  slots[op.out].len) != kMncGeneric;
+}
+int64_t mnc_blas_scratch(const Op& op, const Slot* slots) {
+  if (!mnc_blas_eligible(op, slots)) return tail_density_scratch<3>(op, slots);
+  const int64_t n = vectorized_layout(op.idata, op.n_idata, 2).width;
+  return n * n;
+}
 double mnc_blas_fwd_value(KernelCtx& ctx) {
   const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
   CMapV y(ctx.in[0].data, n), mu(ctx.in[1].data, n);
   CMapM L(ctx.in[2].data, n, n);
-  mnc_legacy_checks(y, mu, L);
+  mnc_checks(y, mu, L);
   if (n == 0) return 0.0;
 
   VecD y_minus_mu = y - mu;
@@ -3563,8 +3577,9 @@ void register_matrix_kernels() {
   register_kernel(OP_QUAD_FORM, Kernel{qf_fwd, qf_bwd, nullptr});
   register_kernel(OP_ADD_DIAG, Kernel{add_diag_fwd, add_diag_bwd, nullptr});
   register_kernel(OP_QUAD_FORM_SYM, Kernel{qfs_fwd, qfs_bwd, nullptr});
-  register_kernel(OP_MULTI_NORMAL_CHOL_LPDF,
-                  Kernel{mnc_fwd, mnc_bwd, mnc_scratch});
+  register_kernel(
+      OP_MULTI_NORMAL_CHOL_LPDF,
+      Kernel{mnc_fwd, tail_density_bwd<3>, tail_density_scratch<3>});
   register_kernel(OP_MULTI_NORMAL_LPDF,
                   Kernel{mn_fwd, mn_bwd, tail_density_scratch<3>});
   register_kernel(OP_MULTI_NORMAL_PREC_LPDF,
@@ -3592,7 +3607,7 @@ void register_matrix_kernels() {
   register_kernel(OP_CHOLESKY_BLAS,
                   Kernel{chol_blas_fwd, chol_blas_bwd, chol_blas_scratch});
   register_kernel(OP_MULTI_NORMAL_CHOL_LPDF_BLAS,
-                  Kernel{mnc_blas_fwd, mnc_blas_bwd, mnc_scratch});
+                  Kernel{mnc_blas_fwd, mnc_blas_bwd, mnc_blas_scratch});
   {
     Kernel glm{nid_glm_blas_fwd, nid_glm_bwd, nid_glm_scratch};
     glm.derivative_mechanism = "recorded_partials";
@@ -3627,11 +3642,7 @@ uint16_t accelerated_opcode(const Op& op, const Slot* slots) {
         return OP_CHOLESKY_BLAS;
       break;
     case OP_MULTI_NORMAL_CHOL_LPDF:
-      if (op.n_in == 3 && op.out >= 0 && op.in[0] >= 0 && op.in[1] >= 0 &&
-          op.in[2] >= 0 &&
-          mnc_path(op.variant, op.idata, op.n_idata, op.n_in,
-                   slots[op.in[0]].len, slots[op.in[1]].len,
-                   slots[op.in[2]].len, slots[op.out].len) == kMncLegacy &&
+      if (mnc_blas_eligible(op, slots) &&
           vectorized_layout(op.idata, op.n_idata, 2).width >=
               t.tri_inverse_min_n)
         return OP_MULTI_NORMAL_CHOL_LPDF_BLAS;

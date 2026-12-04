@@ -1,12 +1,14 @@
-// The gp_regr multi_normal_cholesky fast path retains the pinned Stan Math
-// single-vector pullback in scratch. Pin its exact value and gradient, reuse
-// one Executor across value-only and gradient calls, and make every guard
-// mutation fall back to the generic nested-var implementation.
+// multi_normal_cholesky's single-vector direct path transcribes the pinned
+// Stan Math overload for every activity mask and keeps its double partials
+// in scratch. Pin its exact value and gradient against Stan Math's tape,
+// reuse one Executor across value-only and gradient calls, and keep array
+// arguments on the generic nested-var implementation.
 #include "density_ops.hpp"
 #include "expect.hpp"
 
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/packet.hpp>
 
 #include <stan/math.hpp>
 
@@ -177,8 +179,7 @@ Result run_direct(const Inputs& x, uint8_t variant, double seed,
   const std::vector<int> dims =
       testutil::vectorized_idata({}, x.n, {x.m, 1}, x.m > 1 ? 1 : 0);
   double density = std::numeric_limits<double>::quiet_NaN();
-  // The generic fallback stashes one partial per input element, which is
-  // more than the native pullback's n*n.
+  // Every path stashes one partial per input element.
   std::vector<double> scratch(
       std::max<size_t>(1, x.y.size() + x.mu.size() + x.L.size()),
       std::numeric_limits<double>::quiet_NaN());
@@ -496,6 +497,196 @@ void check_multi_normal_errors() {
   }
 }
 
+// Stan Math's single-vector overload on a tape, binding each argument as a
+// var or a double by the activity mask, as a compiled model would.
+struct MaskResult {
+  double density = 0.0;
+  std::vector<double> dy, dmu, dL;
+  std::string error;
+};
+
+MaskResult reference_mask(const Inputs& x, unsigned mask, bool propto,
+                          double seed) {
+  MaskResult r;
+  r.error = thrown([&] {
+    stan::math::nested_rev_autodiff nested;
+    const int n = x.n;
+    VarV yv(n), muv(n);
+    VarM Lv(n, n);
+    for (int i = 0; i < n; ++i) {
+      yv(i) = x.y[(size_t)i];
+      muv(i) = x.mu[(size_t)i];
+    }
+    for (int i = 0; i < n * n; ++i) Lv.data()[i] = x.L[(size_t)i];
+    Eigen::Map<const VecD> yd(x.y.data(), n), mud(x.mu.data(), n);
+    Eigen::Map<const MatD> Ld(x.L.data(), n, n);
+    auto call = [&](auto&& a, auto&& b, auto&& c) -> stan::math::var {
+      return propto ? stan::math::multi_normal_cholesky_lpdf<true>(a, b, c)
+                    : stan::math::multi_normal_cholesky_lpdf<false>(a, b, c);
+    };
+    auto with_l = [&](auto&& a, auto&& b) {
+      return (mask & 4u) ? call(a, b, Lv) : call(a, b, Ld);
+    };
+    auto with_mu = [&](auto&& a) {
+      return (mask & 2u) ? with_l(a, muv) : with_l(a, mud);
+    };
+    stan::math::var density = (mask & 1u) ? with_mu(yv) : with_mu(yd);
+    stan::math::var total = density * seed;
+    stan::math::grad(total.vi_);
+    r.density = density.val();
+    r.dy.resize((size_t)n);
+    r.dmu.resize((size_t)n);
+    r.dL.resize((size_t)n * n);
+    for (int i = 0; i < n; ++i) {
+      r.dy[(size_t)i] = yv(i).adj();
+      r.dmu[(size_t)i] = muv(i).adj();
+    }
+    for (int i = 0; i < n * n; ++i) r.dL[(size_t)i] = Lv.data()[i].adj();
+  });
+  return r;
+}
+
+// One forward and backward of the kernel, as the executor binds it: inactive
+// inputs have no adjoint buffer, active ones start from a nonzero sentinel,
+// and scratch has the size that the kernel asks for.
+MaskResult run_mask(const Inputs& x, uint8_t variant, double seed,
+                    std::vector<double>* dy, std::vector<double>* dmu,
+                    std::vector<double>* dL) {
+  using namespace stanli;
+  const Kernel* kernel = find_kernel(OP_MULTI_NORMAL_CHOL_LPDF);
+  const int64_t size = scratch_for(variant, x.n, 1, (int64_t)x.y.size(),
+                                   (int64_t)x.mu.size(), (int64_t)x.L.size());
+  std::vector<double> scratch((size_t)std::max<int64_t>(1, size),
+                              std::numeric_limits<double>::quiet_NaN());
+  const std::vector<int> dims = testutil::vectorized_idata({}, x.n, {1, 1}, 0);
+  double density = std::numeric_limits<double>::quiet_NaN();
+  KernelCtx ctx;
+  ctx.n_in = 3;
+  ctx.in[0] = Desc{const_cast<double*>(x.y.data()), (int64_t)x.y.size()};
+  ctx.in[1] = Desc{const_cast<double*>(x.mu.data()), (int64_t)x.mu.size()};
+  ctx.in[2] = Desc{const_cast<double*>(x.L.data()), (int64_t)x.L.size()};
+  ctx.out = Desc{&density, 1};
+  ctx.variant = variant;
+  ctx.scratch = scratch.data();
+  ctx.idata = dims.data();
+  ctx.n_idata = (int64_t)dims.size();
+  ctx.in_adj[0] = Desc{dy ? dy->data() : nullptr, (int64_t)x.y.size()};
+  ctx.in_adj[1] = Desc{dmu ? dmu->data() : nullptr, (int64_t)x.mu.size()};
+  ctx.in_adj[2] = Desc{dL ? dL->data() : nullptr, (int64_t)x.L.size()};
+  ctx.out_adj = seed;
+  MaskResult r;
+  r.error = thrown([&] {
+    kernel->forward(ctx);
+    kernel->backward(ctx);
+  });
+  r.density = density;
+  return r;
+}
+
+// Inputs that stress the arithmetic without leaving the overload's domain:
+// Stan Math checks only mu and y, so a zero, negative or non-finite entry of
+// L must give Stan Math's infinities and NaNs rather than an error.
+Inputs direct_case(int n, int scenario) {
+  Inputs x = inputs(n, 1, 0.37 + 0.1 * n);
+  if (n == 0) return x;
+  if (scenario == 1) x.y = x.mu;
+  if (scenario == 2)
+    for (double& v : x.L) v *= 1e-6;
+  if (scenario == 3) x.L[(size_t)(n * n - 1)] = 0.0;
+  if (scenario == 4) x.L[0] = -x.L[0];
+  if (scenario == 5 && n > 1) x.L[1] = std::numeric_limits<double>::infinity();
+  if (scenario == 6) x.L[0] = std::numeric_limits<double>::quiet_NaN();
+  // The upper triangle is never read.
+  if (scenario == 7 && n > 1) x.L[(size_t)n] = 1e300;
+  if (scenario == 8) x.y[0] = 1e200;
+  if (scenario == 9) x.y[0] = -std::numeric_limits<double>::infinity();
+  return x;
+}
+
+void compare_mask(const std::string& tag, const Inputs& x, uint8_t variant,
+                  double seed) {
+  const unsigned mask = variant & 7u;
+  const bool propto = (variant & 0x80u) != 0;
+  const MaskResult want = reference_mask(x, mask, propto, seed);
+  std::vector<double> dy = sentinel(x.y.size(), 7.25);
+  std::vector<double> dmu = sentinel(x.mu.size(), -5.5);
+  std::vector<double> dL = sentinel(x.L.size(), 0.375);
+  const std::vector<double> dy0 = dy, dmu0 = dmu, dL0 = dL;
+  const MaskResult got =
+      run_mask(x, variant, seed, (mask & 1u) ? &dy : nullptr,
+               (mask & 2u) ? &dmu : nullptr, (mask & 4u) ? &dL : nullptr);
+  check(got.error == want.error, tag + " error matches Stan Math");
+  if (!want.error.empty()) return;
+  // NaN payloads are not part of the density contract.
+  auto same = [&](const std::string& what, double a, double b) {
+    if (!(std::isnan(a) && std::isnan(b))) expect_bits(tag + what, a, b);
+  };
+  same(" density", got.density, want.density);
+  for (size_t i = 0; i < dy.size(); ++i)
+    same(" dy" + std::to_string(i), dy[i],
+         (mask & 1u) ? dy0[i] + want.dy[i] : dy0[i]);
+  for (size_t i = 0; i < dmu.size(); ++i)
+    same(" dmu" + std::to_string(i), dmu[i],
+         (mask & 2u) ? dmu0[i] + want.dmu[i] : dmu0[i]);
+  for (size_t i = 0; i < dL.size(); ++i)
+    same(" dL" + std::to_string(i), dL[i],
+         (mask & 4u) ? dL0[i] + want.dL[i] : dL0[i]);
+}
+
+// D = 0..5, 8 and 11 for every mask, propto setting, output adjoint and
+// stress case. n = 1 and 2 also run with the fixed-size copy turned off, so
+// both the small path and the dynamic path meet the same Stan Math oracle.
+void check_direct_paths() {
+  for (bool fixed : {true, false})
+    for (int n : {0, 1, 2, 3, 4, 5, 8, 11}) {
+      if (!fixed && n > 2) continue;
+      stanli::set_fixed_small_matrices(fixed);
+      for (unsigned mask = 0; mask < 8; ++mask)
+        for (bool propto : {false, true})
+          for (int scenario = 0; scenario < 10; ++scenario)
+            for (double seed : {1.0, -0.73, 0.0, -0.0, 3e300}) {
+              const uint8_t variant = mask | (propto ? 0x80u : 0u);
+              const std::string tag = "direct n=" + std::to_string(n) +
+                                      " variant=" + std::to_string(variant) +
+                                      " case=" + std::to_string(scenario) +
+                                      (fixed ? "" : " dynamic") +
+                                      " seed=" + std::to_string(seed);
+              compare_mask(tag, direct_case(n, scenario), variant, seed);
+            }
+    }
+  stanli::set_fixed_small_matrices(true);
+}
+
+// The overload's checks in its order, for every mask: a non-finite mu is
+// reported before a NaN y, and both before any arithmetic.
+void check_direct_errors() {
+  for (int n : {1, 3, 5})
+    for (unsigned mask = 0; mask < 8; ++mask)
+      for (bool propto : {false, true})
+        for (int scenario = 0; scenario < 5; ++scenario) {
+          Inputs x = inputs(n, 1, 0.1);
+          const double nan = std::numeric_limits<double>::quiet_NaN();
+          const double inf = std::numeric_limits<double>::infinity();
+          if (scenario == 0) x.mu[0] = inf;
+          if (scenario == 1) x.mu[(size_t)n - 1] = nan;
+          if (scenario == 2) x.y[(size_t)n - 1] = nan;
+          if (scenario == 3) {
+            x.mu[0] = -inf;
+            x.y[0] = nan;
+          }
+          if (scenario == 4) x.mu[0] = nan;
+          const uint8_t variant = mask | (propto ? 0x80u : 0u);
+          const MaskResult want = reference_mask(x, mask, propto, 1.0);
+          std::vector<double> dy(x.y.size()), dmu(x.mu.size()), dL(x.L.size());
+          const MaskResult got = run_mask(x, variant, 1.0, &dy, &dmu, &dL);
+          const std::string tag = "direct error n=" + std::to_string(n) +
+                                  " variant=" + std::to_string(variant) +
+                                  " case=" + std::to_string(scenario);
+          check(!want.error.empty(), tag + " Stan Math rejects");
+          check(got.error == want.error, tag + " message matches Stan Math");
+        }
+}
+
 }  // namespace
 
 int main() {
@@ -537,36 +728,34 @@ int main() {
   compare_runner("reuse gradient a again", runner.gradient(eleven_a, seed),
                  ref_a, true);
 
-  // Exact scratch sizing is the fast-path sentinel: the native gate asks for
-  // the pullback's n*n, every near miss asks for the fallback's one partial
-  // per input element. These near misses are real supported contracts and
-  // must continue through mn_eval: non-propto, another active argument,
-  // vectorized y, no active argument, the hier_2pl all-active variant, or
-  // malformed slots.
-  check(scratch_for(0x84u, 11, 1, 11, 11, 121) == 121,
-        "native gate gets n*n scratch");
-  check(scratch_for(0x04u, 11, 1, 11, 11, 121) == 143,
-        "non-propto refuses native path");
-  check(scratch_for(0x85u, 11, 1, 11, 11, 121) == 143,
-        "active y refuses native path");
+  // Every path keeps one partial per input element, so the scratch size,
+  // and with it a structured loop's class for the call, does not depend on
+  // the activity mask, propto, the array layout or fixed_small_matrices().
+  for (uint8_t variant : {0x84u, 0x04u, 0x85u, 0x00u, 0x07u, 0x86u, 0xC4u})
+    check(scratch_for(variant, 11, 1, 11, 11, 121) == 143,
+          "single vector variant " + std::to_string(variant) +
+              " gets 2n+n*n scratch");
   check(scratch_for(0x84u, 11, 2, 22, 11, 121) == 154,
-        "vectorized y refuses native path");
-  check(scratch_for(0x00u, 11, 1, 11, 11, 121) == 143,
-        "inactive variant refuses native path");
-  check(scratch_for(0x07u, 11, 1, 11, 11, 121) == 143,
-        "hier_2pl variant refuses native path");
+        "vectorized y gets one partial per element");
   check(scratch_for(0x84u, 11, 1, 11, 10, 121) == 142,
-        "malformed mu refuses native path");
+        "malformed mu gets one partial per element");
+  for (bool fixed : {true, false}) {
+    set_fixed_small_matrices(fixed);
+    check(scratch_for(0x85u, 2, 1, 2, 2, 4) == 8,
+          "n=2 scratch does not depend on fixed_small_matrices");
+  }
+  stanli::set_fixed_small_matrices(true);
 
-  // Functional fallback oracles accompany the sizing sentinels: one changed
-  // variant, the hier_2pl all-active contract, and the vectorized-y overload.
+  // Functional oracles accompany the sizing sentinels: non-propto and the
+  // hier_2pl all-active contract on the direct path, and the vectorized-y
+  // overload on the generic path.
   const Inputs three = inputs(3, 1, 0.35);
-  compare_direct("fallback non-propto", three, 0x04u, seed,
+  compare_direct("direct non-propto", three, 0x04u, seed,
                  reference_l_only<false>(three, seed), false, false);
-  compare_direct("fallback hier activity", three, 0x07u, seed,
+  compare_direct("direct hier activity", three, 0x07u, seed,
                  reference_all_active<false>(three, seed), true, true);
   const Inputs vectorized = inputs(3, 2, -0.15);
-  compare_direct("fallback vectorized", vectorized, 0x84u, seed,
+  compare_direct("generic vectorized", vectorized, 0x84u, seed,
                  reference_vectorized_l<true>(vectorized, seed), false, false);
 
   // Preserve the exact observable checks of the pinned single-vector
@@ -576,13 +765,13 @@ int main() {
   const std::string native_mu = native_error(bad_mu);
   const std::string reference_mu = reference_error(bad_mu);
   check(!native_mu.empty(), "native rejects infinite mu");
-  check(native_mu == reference_mu, "infinite mu error matches fallback");
+  check(native_mu == reference_mu, "infinite mu error matches Stan Math");
   Inputs bad_y = inputs(3, 1, 0.1);
   bad_y.y[2] = std::numeric_limits<double>::quiet_NaN();
   const std::string native_y = native_error(bad_y);
   const std::string reference_y = reference_error(bad_y);
   check(!native_y.empty(), "native rejects NaN y");
-  check(native_y == reference_y, "NaN y error matches fallback");
+  check(native_y == reference_y, "NaN y error matches Stan Math");
 
   check_multi_normal("mn all active", 3, 1, 0x07u, seed);
   check_multi_normal("mn sigma only propto", 3, 1, 0x84u, seed);
@@ -616,6 +805,28 @@ int main() {
                                     " mask=" + std::to_string(variant) +
                                     " case=" + std::to_string(scenario);
             check_multi_normal(tag, n, 1, variant, weight, scenario, true);
+          }
+
+  check_direct_paths();
+  check_direct_errors();
+
+  // The executor's route through the single-vector direct path: value-only
+  // and gradient calls, reuse, and every mask and propto setting. n=64 is
+  // the BLAS threshold's size; a graph built here skips lowering, so it runs
+  // the plain kernel. test_dense_blas checks that lowering keeps every mask
+  // except the propto L-only form off the BLAS kernel.
+  for (int n : {1, 2, 3, 4, 5, 8, 64})
+    for (unsigned mask = 0; mask < 8; ++mask)
+      for (bool propto : {false, true})
+        for (int scenario = 0; scenario < (n == 64 ? 1 : 5); ++scenario)
+          for (double weight : {1.0, -1.3, 0.0, -0.0}) {
+            const uint8_t variant =
+                mask | (propto ? 0x80u : (mask == 0 ? 0x40u : 0u));
+            const std::string tag = "mnc n=" + std::to_string(n) +
+                                    " variant=" + std::to_string(variant) +
+                                    " case=" + std::to_string(scenario);
+            check_multi_normal(tag, n, 1, variant, weight, scenario, true,
+                               OP_MULTI_NORMAL_CHOL_LPDF);
           }
 
   return finish("test_mnc");
