@@ -114,34 +114,6 @@ bool valid_store_contract(const Graph& g, const Op& op) {
   return false;
 }
 
-// Only ops that cannot throw in forward mode AND whose reverse-mode adjoint
-// propagation never multiplies bar(out) by a primal value or derivative
-// (so bar(out) == 0 is guaranteed to leave bar(in) unchanged even when inputs
-// are NaN, Inf, or out-of-domain, matching Stan Math's tape).
-bool is_pure_dce_op(const Op& op) {
-  if (op.out < 0 || op.out2 >= 0 || op.udata != nullptr || op.dyn_lengths ||
-      op.primal_source >= 0)
-    return false;
-  for (int j = 0; j < op.n_in; ++j)
-    if (op.in[j] == op.out) return false;
-  switch (op.opcode) {
-    case OP_INDEX:
-    case OP_SLICE:
-    case OP_SLICE_STRIDED:
-    case OP_ADD:
-    case OP_SUB:
-    case OP_NEG:
-    case OP_SUM_VEC:
-    case OP_ADD_N:
-    case OP_REP_VEC:
-    case OP_CONCAT2:
-    case OP_TRANSPOSE:
-      return true;
-    default:
-      return false;
-  }
-}
-
 struct ElemLiveness {
   static constexpr int64_t kMaxTrackedElems = 4096;
 
@@ -300,6 +272,36 @@ struct ElemLiveness {
 };
 
 }  // namespace
+
+// Only ops that cannot throw in forward mode AND whose reverse-mode adjoint
+// propagation never multiplies bar(out) by a primal value or derivative
+// (so bar(out) == 0 is guaranteed to leave bar(in) unchanged even when inputs
+// are NaN, Inf, or out-of-domain, matching Stan Math's tape).
+bool is_pure_dce_op(const Op& op) {
+  if (op.out < 0 || op.out2 >= 0 || op.udata != nullptr || op.dyn_lengths ||
+      op.primal_source >= 0)
+    return false;
+  for (int j = 0; j < op.n_in; ++j)
+    if (op.in[j] == op.out) return false;
+  switch (op.opcode) {
+    case OP_INDEX:
+    case OP_SLICE:
+    case OP_SLICE_STRIDED:
+    case OP_ADD:
+    case OP_SUB:
+    case OP_NEG:
+    case OP_SUM_VEC:
+    case OP_ADD_N:
+    case OP_REP_VEC:
+    case OP_CONCAT2:
+    case OP_TRANSPOSE:
+    case OP_COMPARE:
+    case OP_SELECT:
+      return true;
+    default:
+      return false;
+  }
+}
 
 bool backward_ignores_values(uint16_t opcode) {
   return has_op_trait(opcode, op_trait::kBackwardValueFree);

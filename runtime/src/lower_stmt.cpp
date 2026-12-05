@@ -1,5 +1,6 @@
 #include "lower_internal.hpp"
 #include <stanli/debug_switch.hpp>
+#include <stanli/inplace.hpp>
 
 namespace stanli {
 namespace lower_detail {
@@ -889,6 +890,33 @@ void Lowering::finalize_island_program_once(IslandProg& prog, bool native,
   prog.native_adj = native && gen_adjoint(prog, keep_every_clear) &&
                     !debug_env("STANLI_NO_NATIVE_ADJ");
 }
+const std::vector<char>& Lowering::slot_activity() {
+  if (swept_activity_ops > g.ops.size()) {
+    swept_slot_active.clear();
+    swept_activity_ops = 0;
+  }
+  for (size_t k = swept_slot_active.size(); k < g.slots.size(); ++k)
+    swept_slot_active.push_back(g.slots[k].is_param ? 1 : 0);
+  for (; swept_activity_ops < g.ops.size(); ++swept_activity_ops) {
+    const Op& op = g.ops[swept_activity_ops];
+    bool any = false;
+    for (int j = 0; j < op.n_in && !any; ++j)
+      any = op.in[j] >= 0 && swept_slot_active[(size_t)op.in[j]];
+    if (!any) continue;
+    if (op.out >= 0) swept_slot_active[(size_t)op.out] = 1;
+    if (op.out2 >= 0) swept_slot_active[(size_t)op.out2] = 1;
+  }
+  return swept_slot_active;
+}
+void Lowering::mark_live_in_activity(IslandProg& prog,
+                                     const std::vector<int>& in_slots) {
+  if (in_write_array || region_current || prog.ins.size() != in_slots.size() ||
+      debug_env("STANLI_NO_LIVE_IN_ACTIVITY"))
+    return;
+  const std::vector<char>& active = slot_activity();
+  for (size_t k = 0; k < in_slots.size(); ++k)
+    prog.ins[k].active = active[(size_t)in_slots[k]] != 0;
+}
 // Compile `s` (a statement region) or `e` (a ternary) into a program.
 void Lowering::lower_island(const mir::Stmt* s, const mir::Expr* e,
                             IslandRegion* reg, Range* expr_out,
@@ -1032,6 +1060,11 @@ void Lowering::lower_island(const mir::Stmt* s, const mir::Expr* e,
       (s == nullptr || (reg->out_names.empty() && loses_assignment)) &&
       !reg->has_effect)
     fail("runtime-control region produces nothing", s ? s->raw : e->raw);
+  // The live-ins are read where the island op will go, after every op so
+  // far, so a slot that no parameter reaches yet holds data there. Stan
+  // holds such a value as a double, so it takes no adjoint, and dropping
+  // its adjoint code moves no op and changes no other adjoint.
+  mark_live_in_activity(*prog, reg->in_slots);
   finalize_island_program(*prog, !in_write_array, false, true);
   *prog_out = std::move(prog);
 }
@@ -1228,6 +1261,7 @@ void Lowering::require_assigned(const std::string& name) {
   const int status = c.alloc(1);
   prog->ins.push_back(IslandProg::LiveIn{status, 1});
   c.emit_empty_check(name, status);
+  mark_live_in_activity(*prog, reg.in_slots);
   finalize_island_program(*prog, !in_write_array, false, true);
   std::vector<int> out_slots;
   emit_island(prog, reg, {}, &out_slots);
@@ -1250,6 +1284,103 @@ Lowering::Val Lowering::lower_runtime_ternary(const mir::Expr& e) {
     si.kind = value.kind;
   }
   return {out_slots[0], scalar_autodiff(), si};
+}
+// Stan evaluates only the taken arm of a ternary. A select evaluates both,
+// so each arm must be safe to run when it is not taken:
+//  - no op of an arm may throw, or the untaken arm could reject a draw that
+//    Stan accepts;
+//  - no op of an arm may multiply its output adjoint by a value in its
+//    backward. The untaken arm still runs backward with a zero seed, and
+//    0 * inf would make an active adjoint NaN where Stan never ran the arm.
+// is_pure_dce_op is exactly that pair of facts. The condition is evaluated
+// in Stan as well, so it may also index at run time or do integer
+// arithmetic; those ops throw where Stan's evaluation throws, before the
+// arms run, and neither has an adjoint that multiplies by a value.
+// `&&`, `||`, effectful conditions and non-scalar results keep the island.
+std::optional<Lowering::Val> Lowering::try_lower_select(const mir::Expr& e) {
+  if (debug_env("STANLI_NO_SELECT") || e.args.size() != 3 ||
+      !mir::is_unsized(e, mir::UnsizedLeaf::Real) || e.unsized.depth != 0)
+    return {};
+  const mir::Expr& cond = e.args[0];
+  if (cond.kind != mir::Expr::FunApp ||
+      cond.fn_lib != mir::Expr::Lib::StanLib || cond.args.empty() ||
+      cond.args.size() > 2)
+    return {};
+  const auto comparison = runtime_comparisons().find(cond.name);
+  if (comparison == runtime_comparisons().end()) return {};
+  // A cheap syntactic screen keeps the rollback below rare. The ops that
+  // lowering emits remain the proof.
+  const auto simple = [&](const auto& self, const mir::Expr& x) -> bool {
+    switch (x.kind) {
+      case mir::Expr::Var:
+      case mir::Expr::LitInt:
+      case mir::Expr::LitReal:
+        return true;
+      case mir::Expr::Indexed:
+      case mir::Expr::IndexSingle:
+        break;
+      case mir::Expr::FunApp:
+        if (x.fn_lib != mir::Expr::Lib::StanLib ||
+            (x.name != "PMinus__" && x.name != "PPlus__" &&
+             x.name != "Plus__" && x.name != "Minus__"))
+          return false;
+        break;
+      default:
+        return false;
+    }
+    for (const auto& a : x.args)
+      if (!self(self, a)) return false;
+    return true;
+  };
+  for (const auto& a : cond.args)
+    if (!mir::language_scalar(a) || !simple(simple, a)) return {};
+  for (int k = 1; k <= 2; ++k)
+    if (!mir::language_scalar(e.args[k]) || expr_effectful(e.args[k]) ||
+        !simple(simple, e.args[k]))
+      return {};
+
+  const WaMark mark = wa_mark();
+  const size_t emitted = region_emitted;
+  const size_t children = region_current ? region_current->children.size() : 0;
+  const auto abandon = [&]() -> std::optional<Val> {
+    wa_rollback(mark);
+    region_emitted = std::min(emitted, g.ops.size());
+    if (region_current)
+      region_current->children.erase(region_current->children.begin() +
+                                         static_cast<std::ptrdiff_t>(children),
+                                     region_current->children.end());
+    return std::nullopt;
+  };
+  const auto ops_satisfy = [&](size_t from, const auto& allowed) {
+    for (size_t i = from; i < g.ops.size(); ++i)
+      if (!allowed(g.ops[i])) return false;
+    return true;
+  };
+  try {
+    std::optional<Val> condition = lower_runtime_scalar(cond);
+    if (!condition || !ops_satisfy(mark.n_ops, [](const Op& op) {
+          return is_pure_dce_op(op) || op.opcode == OP_INDEX_DYNAMIC ||
+                 op.opcode == OP_INT_ARITH;
+        }))
+      return abandon();
+    const size_t arms_from = g.ops.size();
+    const Val a = lower_expr(e.args[1]);
+    const Val b = lower_expr(e.args[2]);
+    if (!ops_satisfy(arms_from,
+                     [](const Op& op) { return is_pure_dce_op(op); }))
+      return abandon();
+    for (const Val* v : {static_cast<const Val*>(&*condition), &a, &b})
+      if (g.slots[v->slot].len != 1 || has_runtime_shape(*v)) return abandon();
+    Val v = emit_value(OP_SELECT, {*condition, a, b}, 1, view_of(e.unsized));
+    v.autodiff = a.autodiff || b.autodiff;
+    return v;
+  } catch (const CompileError&) {
+    return abandon();
+  } catch (const SpecializationRefused&) {
+    return abandon();
+  } catch (const std::logic_error&) {
+    return abandon();
+  }
 }
 // Use the runtime-control compiler as a graph producer for higher-order
 // families whose shared implementation already lives there. This keeps a

@@ -934,6 +934,10 @@ struct Lowering {
                         message_action(st.fn_name) == MessageAction::Print;
                }}};
   Graph g;
+  // slot_activity()'s sweep: one flag per slot, and how many of g.ops it
+  // has visited.
+  std::vector<char> swept_slot_active;
+  size_t swept_activity_ops = 0;
   CompiledModel out;
   std::map<std::string, Val> scope;
   // var -> value and logical view
@@ -2062,6 +2066,18 @@ struct Lowering {
                                     int64_t* adjoints);
   std::vector<int> pack_island_inputs(IslandProg& prog,
                                       std::vector<int> inputs);
+  // Which graph slots a parameter reaches, found as the island carver and
+  // the region map find it: forward from the parameter slots through every
+  // op so far. Swept incrementally; wa_rollback discards the sweep, because
+  // it removes ops whose slots later lowering reuses.
+  const std::vector<char>& slot_activity();
+  // Mark live-in k of `prog` active only when a parameter reaches
+  // in_slots[k], so that gen_adjoint generates no adjoint for data. Leaves
+  // the all-active default where the graph's parameter slots do not
+  // describe activity (a structured-loop trial imports every outer value
+  // as a non-parameter slot) or where the live-ins and slots differ.
+  void mark_live_in_activity(IslandProg& prog,
+                             const std::vector<int>& in_slots);
   bool lower_region_map(const mir::Stmt& s, long lo, long hi);
   // Why the region map cannot take the loop, from its MIR alone, or empty.
   // Sets the real that collects the terms, if the body does not add to the
@@ -2093,6 +2109,11 @@ struct Lowering {
 
   // `<not known while building the graph> ? a : b`
   Val lower_runtime_ternary(const mir::Expr& e);
+  // `cond ? a : b` as OP_COMPARE and OP_SELECT, when the condition is one
+  // scalar comparison and both arms lower only to ops that cannot throw and
+  // whose adjoints never multiply by a value (is_pure_dce_op). Otherwise
+  // nothing is emitted and the caller keeps the island.
+  std::optional<Val> try_lower_select(const mir::Expr& e);
 
   // Use the runtime-control compiler as a graph producer for higher-order
   // families whose shared implementation already lives there. This keeps a
@@ -2635,6 +2656,8 @@ struct Lowering {
     out.transformed_data_draws = m.transformed_data_draws;
     g.ops.resize(m.n_ops);
     g.slots.resize(m.n_slots);
+    swept_slot_active.clear();
+    swept_activity_ops = 0;
     g.idata_rollback(m.idata_mark);
     g.udata_pool.resize(m.n_udata);
     // Later lowering reuses the removed slot numbers, so drop every entry

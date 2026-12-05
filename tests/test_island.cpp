@@ -11,14 +11,17 @@
 #include <stanli/island.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/structured_loop.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -3018,6 +3021,332 @@ static void test_density_mask_gradient_identical() {
   expect_eq("mask: bitwise identical", wrong, 0);
 }
 
+// Statement and ternary islands mark a live-in active only when a parameter
+// reaches its slot (lower_stmt.cpp, mark_live_in_activity). The fixture mixes
+// data and parameters in a reject() guard, an if/else, a ternary whose value
+// feeds a later island, a local that holds data before a parameter, and a
+// region with more live-ins than an op has inputs.
+struct LiveInCensus {
+  int islands = 0, live_ins = 0, inactive = 0, packed_mixed = 0, native = 0;
+  size_t adjoint = 0;
+  // Each island's forward opcodes, without the moves gen_adjoint adds to
+  // save a primal that a backward reads.
+  std::vector<std::vector<int>> forward;
+};
+static LiveInCensus live_in_census(const CompiledModel& cm) {
+  LiveInCensus c;
+  for (const Op& op : cm.graph.ops) {
+    if (op.opcode != OP_ISLAND) continue;
+    const auto& p = *static_cast<const IslandProg*>(op.udata);
+    ++c.islands;
+    c.native += p.native_adj;
+    c.adjoint += p.adj.code.size();
+    std::map<int, std::pair<bool, bool>> by_input;  // any active, any data
+    for (size_t k = 0; k < p.ins.size(); ++k) {
+      ++c.live_ins;
+      c.inactive += !p.ins[k].active;
+      auto& seen = by_input[p.ins[k].input >= 0 ? p.ins[k].input : (int)k];
+      (p.ins[k].active ? seen.first : seen.second) = true;
+    }
+    for (const auto& [input, seen] : by_input)
+      c.packed_mixed += seen.first && seen.second;
+    std::vector<int> codes;
+    for (const auto& I : p.code)
+      if (I.code != Program::MOV && I.code != Program::MOVR)
+        codes.push_back((int)I.code);
+    c.forward.push_back(std::move(codes));
+  }
+  return c;
+}
+// The fixture's target in Stan Math's var arithmetic, as CmdStan would
+// evaluate it; throws std::domain_error where the model rejects.
+static double live_in_reference(const DataMap& d, const double* x,
+                                double* grad) {
+  using stan::math::var;
+  stan::math::nested_rev_autodiff nested;
+  const auto& yv = d.at("y").r;
+  const auto vec = [&](const char* name) {
+    const auto& r = d.at(name).r;
+    return Eigen::Map<const Eigen::VectorXd>(r.data(), (Eigen::Index)r.size())
+        .eval();
+  };
+  const Eigen::VectorXd y = vec("y"), z = vec("z"), w = vec("w"), u = vec("u"),
+                        v = vec("v");
+  const double ymin = d.at("ymin").r[0];
+  const int N = (int)yv.size();
+  var ls = x[0], k = x[1], mu = x[2];
+  var sigma = stan::math::exp(ls);
+  var inv_k = stan::math::inv(k);
+  if (k < 0 && stan::math::max(stan::math::subtract(y, ymin)) / sigma > -inv_k)
+    throw std::domain_error("guard");
+  var lp = 0;
+  if (stan::math::abs(k) > 1e-15)
+    lp += -(1 + inv_k) * stan::math::sum(stan::math::log1p(stan::math::multiply(
+                             stan::math::subtract(y, ymin), k / sigma))) -
+          N * stan::math::log(sigma);
+  else
+    lp += -stan::math::sum(stan::math::subtract(y, ymin)) / sigma -
+          N * stan::math::log(sigma);
+  var t = mu > 0 ? var(stan::math::dot_product(z, y)) : mu * z[0];
+  if (t > sigma)
+    lp += -0.5 * stan::math::square(t - mu);
+  else
+    lp += stan::math::normal_lpdf(z, mu, sigma);
+  var acc = ymin;
+  for (int n = 0; n < 2; ++n) {
+    if (mu > y[n])
+      acc = acc * z[n];
+    else
+      acc = acc + mu;
+    lp += -0.5 * stan::math::square(acc);
+  }
+  if (stan::math::sum(stan::math::multiply(w, mu)) < sigma)
+    lp += stan::math::sum(stan::math::multiply(y, mu)) +
+          stan::math::sum(stan::math::multiply(z, k)) +
+          stan::math::sum(stan::math::multiply(w, sigma)) +
+          stan::math::sum(stan::math::multiply(u, mu)) +
+          stan::math::sum(stan::math::multiply(v, k)) + mu * k * sigma;
+  lp.grad();
+  grad[0] = ls.adj();
+  grad[1] = k.adj();
+  grad[2] = mu.adj();
+  return lp.val();
+}
+// lp and gradient at each point, or the reject message in place of lp.
+struct LiveInRun {
+  std::vector<double> values;
+  std::vector<std::string> rejects;
+};
+static LiveInRun run_live_in_points(
+    CompiledModel& cm, const std::vector<std::array<double, 3>>& pts) {
+  Executor ex(std::move(cm.graph));
+  cm.bind(ex);
+  LiveInRun out;
+  expect("live-in activity: three parameters", ex.n_params() == 3);
+  for (const auto& pt : pts) {
+    for (int i = 0; i < 3; ++i) ex.params_data()[i] = pt[(size_t)i];
+    double g[3] = {};
+    try {
+      const double lp = ex.gradient(g);
+      out.values.insert(out.values.end(), {lp, g[0], g[1], g[2]});
+      out.rejects.emplace_back();
+    } catch (const std::exception& e) {
+      out.rejects.emplace_back(e.what());
+    }
+  }
+  return out;
+}
+// Ternaries lowered to OP_COMPARE + OP_SELECT (lower_stmt.cpp,
+// try_lower_select). tests/fixtures/select_ternary.stan has a changepoint
+// loop and an arm that overflows to NaN, both of which lower to a select,
+// and three ternaries that keep their island: one arm calls log, one divides,
+// and one condition short-circuits.
+struct SelectCensus {
+  int selects = 0, wide_selects = 0, compares = 0, islands = 0, loops = 0,
+      loop_selects = 0;
+};
+static SelectCensus select_census(const CompiledModel& cm) {
+  SelectCensus c;
+  for (const Op& op : cm.graph.ops) {
+    if (op.opcode == OP_SELECT) {
+      ++c.selects;
+      c.wide_selects += cm.graph.slots[(size_t)op.out].len > 1;
+    }
+    c.compares += op.opcode == OP_COMPARE;
+    c.islands += op.opcode == OP_ISLAND;
+    if (op.opcode == OP_LOOP) {
+      ++c.loops;
+      const auto& loop = *static_cast<const StructuredLoop*>(op.udata);
+      for (const Op& body : loop.body.ops) {
+        c.loop_selects += body.opcode == OP_SELECT;
+        c.islands += body.opcode == OP_ISLAND;
+      }
+    }
+  }
+  return c;
+}
+// The fixture's target as CmdStan evaluates it: only the taken arm runs.
+static double select_reference(const DataMap& d, const double* p,
+                               double* grad) {
+  using stan::math::var;
+  stan::math::nested_rev_autodiff nested;
+  const auto& x = d.at("x").r;
+  const auto& yr = d.at("y").r;
+  const int N = (int)x.size();
+  var b1 = p[0], b2 = p[1], xc = p[2], theta = p[3];
+  std::vector<var> beta{b1, b2};
+  var lp = 0;
+  lp += stan::math::normal_lpdf<true>(beta, 0, 1);
+  lp += stan::math::normal_lpdf<true>(theta, 0, 1);
+  Eigen::Matrix<var, Eigen::Dynamic, 1> mu(N);
+  for (int n = 0; n < N; ++n) mu[n] = (x[n] < xc ? b1 : b2) * x[n];
+  const Eigen::VectorXd y =
+      Eigen::Map<const Eigen::VectorXd>(yr.data(), (Eigen::Index)N);
+  lp += stan::math::normal_lpdf<true>(y, mu, 1);
+  lp += theta > -50 ? var(-theta) : var(stan::math::NOT_A_NUMBER);
+  lp += theta > 1 ? stan::math::log(theta) : -0.5 * theta;
+  lp += theta > 0 ? 1 / (1 + theta) : 1 / theta;
+  lp += (theta > 0 && xc > 0) ? b1 : b2;
+  lp.grad();
+  grad[0] = b1.adj();
+  grad[1] = b2.adj();
+  grad[2] = xc.adj();
+  grad[3] = theta.adj();
+  return lp.val();
+}
+static std::vector<double> run_select_points(
+    CompiledModel& cm, const std::vector<std::array<double, 4>>& pts) {
+  Executor ex(std::move(cm.graph));
+  cm.bind(ex);
+  std::vector<double> out;
+  expect("select: four parameters", ex.n_params() == 4);
+  for (const auto& pt : pts) {
+    for (int i = 0; i < 4; ++i) ex.params_data()[i] = pt[(size_t)i];
+    double g[4] = {};
+    const double lp = ex.gradient(g);
+    out.insert(out.end(), {lp, g[0], g[1], g[2], g[3]});
+  }
+  return out;
+}
+static void test_select_ternary() {
+  const std::string mir = slurp("tests/fixtures/select_ternary.mir");
+  const DataMap data =
+      DataMap::from_json(slurp("tests/fixtures/select_ternary.json"));
+  // The changepoint xc falls between different x at each point, and theta
+  // takes every arm of the island ternaries.
+  const std::vector<std::array<double, 4>> pts = {{0.3, -0.7, -0.6, 0.7},
+                                                  {-1.1, 0.4, 0.5, 1.4},
+                                                  {0.8, 1.9, 1.7, -0.3},
+                                                  {0.2, 0.25, 0.25, 2.5}};
+  CompiledModel cm = compile_model(mir, data);
+  const SelectCensus got = select_census(cm);
+  // The loop's first lane stays scalar; the other five widen.
+  expect_eq("select: selects", got.selects, 3);
+  expect_eq("select: one widened select", got.wide_selects, 1);
+  expect("select: compares", got.compares >= 3);
+  expect_eq("select: unsafe ternaries keep islands", got.islands, 3);
+  {
+    // At 32 trips and more a loop whose ternary needs an island stays a
+    // retained loop. With the select it unrolls, and reroll widens it.
+    std::string json = "{\"N\": 40, \"big\": 1e308, \"x\": [";
+    for (int n = 0; n < 40; ++n)
+      json += (n ? ", " : "") + std::to_string(0.1 * n - 2.0);
+    json += "], \"y\": [";
+    for (int n = 0; n < 40; ++n)
+      json += (n ? ", " : "") + std::to_string(0.05 * n);
+    json += "]}";
+    const SelectCensus wide =
+        select_census(compile_model(mir, DataMap::from_json(json)));
+    expect_eq("select 40 trips: no retained loop", wide.loops, 0);
+    expect_eq("select 40 trips: one widened select", wide.wide_selects, 1);
+  }
+  const std::vector<double> run = run_select_points(cm, pts);
+  size_t at = 0;
+  for (size_t i = 0; i < pts.size(); ++i) {
+    double g[4];
+    const double lp = select_reference(data, pts[i].data(), g);
+    const std::string tag = "select point " + std::to_string(i);
+    expect((tag + " finite").c_str(), std::isfinite(run[at]));
+    expect_close(tag + " lp", run[at++], lp);
+    for (int j = 0; j < 4; ++j)
+      expect_close(tag + " grad " + std::to_string(j), run[at++], g[j]);
+  }
+  if (!debug_switches_available()) return;
+  // Every other route computes the same values bit for bit: the islands
+  // the select replaces, the scalar lanes before reroll, and a structured
+  // loop whose body now keeps the select instead of refusing.
+  const auto bitwise = [&](const char* what,
+                           std::vector<const char*> switches) {
+    for (const char* sw : switches) test_setenv(sw, "1", 1);
+    CompiledModel other = compile_model(mir, data);
+    for (const char* sw : switches) test_unsetenv(sw);
+    const SelectCensus census = select_census(other);
+    const std::vector<double> values = run_select_points(other, pts);
+    expect((std::string("select bitwise ") + what).c_str(), values == run);
+    return census;
+  };
+  const SelectCensus islands = bitwise("against islands", {"STANLI_NO_SELECT"});
+  expect_eq("select off: no selects", islands.selects, 0);
+  expect_eq("select off: islands", islands.islands, 6 + 1 + 3);
+  const SelectCensus scalar = bitwise(
+      "without lane passes", {"STANLI_NO_REROLL", "STANLI_NO_PARTITION"});
+  expect_eq("select scalar lanes", scalar.selects, 6 + 1);
+  const SelectCensus loop =
+      bitwise("in a structured loop", {"STANLI_STRUCTURED_LOOPS"});
+  expect_eq("select structured: one loop", loop.loops, 1);
+  // A loop body lowers the changepoint to an if node that runs the taken
+  // arm only (region_expr), so it needs neither a select nor an island.
+  expect_eq("select structured: no select in the body", loop.loop_selects, 0);
+  expect_eq("select structured: no island in the body", loop.islands, 3);
+}
+
+static void test_live_in_activity() {
+  const std::string mir = slurp("tests/fixtures/island_live_in_activity.mir");
+  const DataMap data =
+      DataMap::from_json(slurp("tests/fixtures/island_live_in_activity.json"));
+  // Every branch of every island is taken at some point; the last point
+  // fails the guard (k < 0 and max(y - ymin) / sigma = 2.5 > -1/k = 2).
+  const std::vector<std::array<double, 3>> pts = {{0.1, 0.3, 0.7},
+                                                  {-0.4, -0.05, -0.3},
+                                                  {0.2, 1e-17, 2.0},
+                                                  {0.3, 0.2, 1.75},
+                                                  {0.0, -0.5, 0.3}};
+  CompiledModel cm = compile_model(mir, data);
+  const LiveInCensus got = live_in_census(cm);
+  expect("live-in activity: islands", got.islands >= 6);
+  expect("live-in activity: every island native", got.native == got.islands);
+  expect("live-in activity: data live-ins inactive", got.inactive >= 8);
+  expect("live-in activity: parameter live-ins active",
+         got.inactive < got.live_ins);
+  expect("live-in activity: a packed descriptor mixes activity",
+         got.packed_mixed > 0);
+  const LiveInRun run = run_live_in_points(cm, pts);
+  expect_eq("live-in activity: one guard reject",
+            (int)std::count_if(run.rejects.begin(), run.rejects.end(),
+                               [](const std::string& m) { return !m.empty(); }),
+            1);
+  expect("live-in activity: reject message",
+         run.rejects.back().find("guard: found k, sigma = -0.51") !=
+             std::string::npos);
+  size_t at = 0;
+  for (size_t i = 0; i + 1 < pts.size(); ++i) {
+    double g[3];
+    const double lp = live_in_reference(data, pts[i].data(), g);
+    const std::string tag = "live-in activity point " + std::to_string(i);
+    expect_close(tag + " lp", run.values[at++], lp);
+    for (int j = 0; j < 3; ++j)
+      expect_close(tag + " grad " + std::to_string(j), run.values[at++], g[j]);
+  }
+  bool reference_rejects = false;
+  try {
+    double g[3];
+    live_in_reference(data, pts.back().data(), g);
+  } catch (const std::domain_error&) {
+    reference_rejects = true;
+  }
+  expect("live-in activity: reference rejects too", reference_rejects);
+
+  // Against the all-active binding: the same forward ops in the same order,
+  // less adjoint code, and the same values bit for bit.
+  if (!debug_switches_available()) return;
+  test_setenv("STANLI_NO_LIVE_IN_ACTIVITY", "1", 1);
+  CompiledModel all = compile_model(mir, data);
+  test_unsetenv("STANLI_NO_LIVE_IN_ACTIVITY");
+  const LiveInCensus want = live_in_census(all);
+  expect_eq("live-in activity off: islands", want.islands, got.islands);
+  expect_eq("live-in activity off: every live-in active", want.inactive, 0);
+  expect("live-in activity: forward ops unchanged",
+         want.forward == got.forward);
+  expect("live-in activity: less adjoint code", got.adjoint < want.adjoint);
+  const LiveInRun base = run_live_in_points(all, pts);
+  expect("live-in activity: same rejects", base.rejects == run.rejects);
+  expect("live-in activity: sizes", base.values.size() == run.values.size());
+  expect("live-in activity: bitwise identical",
+         base.values.size() == run.values.size() &&
+             std::memcmp(base.values.data(), run.values.data(),
+                         run.values.size() * sizeof(double)) == 0);
+}
+
 // A parameter-dependent while loop holding poisson_log_lpmf and log2()
 // against the same terms written outside one, where the flat path unrolls a
 // data-bounded for. The trip count is 2 below zero and 3 above it.
@@ -3803,6 +4132,8 @@ int main() {
   test_density_mask_gradient_identical();
 
   test_unsetenv("STANLI_ISLAND_ALWAYS");
+  test_live_in_activity();
+  test_select_ternary();
   test_packed_live_ins_carve(7);
   test_packed_live_ins_carve(12);
   test_wide_state_refused();

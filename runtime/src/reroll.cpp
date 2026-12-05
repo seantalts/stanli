@@ -1879,7 +1879,7 @@ RerollStats reroll(Graph& g,
             for (int j = 0; j < op.n_in && ok; ++j) {
               const int s = op.in[j];
               if (pos[(size_t)p].ins[j].kind != InKind::kInvariant || s < 0 ||
-                  g.slots[(size_t)s].len != 1 ||
+                  reads_without_adjoint(op, j) || g.slots[(size_t)s].len != 1 ||
                   (!g.slots[(size_t)s].is_param && writers[(size_t)s].empty()))
                 continue;
               if (!shared_adjoints.insert(s).second) {

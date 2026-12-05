@@ -1170,6 +1170,45 @@ did. One list now
 with the MIR interpreter and with the generated derivatives, so a
 density added to the runtime arrives in all three at once.
 
+### Ternaries as a select (`lower_stmt.cpp`, disable: `STANLI_NO_SELECT=1`)
+
+A ternary such as `(x[n] < x_change) ? beta[1] : beta[2]` whose condition
+depends on a parameter does not need a region when both arms are safe to
+evaluate whether or not they are taken. Lowering emits the condition as
+`OP_COMPARE` and the value as `OP_SELECT(condition, a, b)`, both ordinary
+graph ops. The select's backward adds each lane's adjoint to the taken arm
+only, as Stan's ternary returns the taken operand itself. A broadcast arm
+receives its lanes in descending order, which is the order of the reverse
+sweep over the scalar lanes, so a widened select matches the scalar ones bit
+for bit.
+
+Stan evaluates only the taken arm, and the select evaluates both, so an arm
+qualifies only when every op it lowers to is in `is_pure_dce_op`
+(`inplace.cpp`): no such op can throw, and none multiplies its output
+adjoint by a value. The second fact matters because the untaken arm still
+runs backward with a zero seed, and `0 * inf` would put a NaN into an
+active adjoint where Stan never ran the arm. Lowering first screens the arms
+by grammar (variables, literals, single indices, unary and binary `+`
+and `-`), then lowers them and checks the ops; on a failure it rolls the
+graph back and keeps the region. The condition must be one scalar
+comparison, `!x`, `is_nan` or `is_inf`; its operands obey the same screen
+and may also index at run time. The result must be a real scalar. A
+short-circuit condition (`&&`, `||`), an effectful condition and a
+non-scalar result keep the region. In a retained loop the region lowering
+already turns a ternary into an `if` node that runs only the taken arm, so
+this path is not used there.
+
+Both ops widen in re-rolling and partitioning (`kRerollWidenable`), and
+neither passes an adjoint to the condition, so the rule against an active
+scalar read at two positions of a lane ignores those reads
+(`reads_without_adjoint`). `examplemodels_stagnant2` went from 29 islands
+that blocked re-rolling to one widened chain: 2065 ns to 414 ns per warm
+gradient on an M-series Mac, against CmdStan's 824-840 ns. The widened
+broadcast `+` and `-` sum `alpha`'s and `x_change`'s adjoints in ascending
+order, as every re-rolled loop does, so their gradients can move by about
+one ULP; at the first reference point `x_change` moves from CmdStan's value
+to one ULP away.
+
 ## Parameter-branch loops over many observations (`lower_region_map.cpp`, disable: `STANLI_REGION_MAP=0`)
 
 A `for` loop whose body branches on a parameter used to have two lowerings.
@@ -1816,6 +1855,29 @@ whose inputs repeat, and its frame then runs forward. The
 and the [ctsem memory record](../../docs/internal/archive/plans/2026-09-19-ctsem-memory.md)
 have the proofs and ctsem measurements.
 
+A pure call in the body whose inputs keep one value through an entry into
+an enclosing loop computes its value the first time it is reached in that
+entry and reuses it on later trips (`classify` in `structured_loop.cpp`).
+An active call still records its own adjoint and reverse call on each trip,
+so the order of contributions to shared inputs stays Stan's. An input keeps
+its value if the loop does not write it, or if its last write before the
+read is itself such a cached value (or an alias of one), that write
+dominates the read in the same trip, and no inner loop around the read
+writes it again. Chains of such calls are therefore cached whole. A call
+whose only enclosing loops below its invariant loop run one trip (the
+wrapper of an inlined function) is not cached, since the cache could never
+be hit, but its value still counts as invariant for later readers. Before
+2026-12 only a call whose inputs the loop never wrote was cached.
+
+An active index read that the frozen stream records as a gather keeps that
+older rule: it is cached only where the loop writes none of its inputs. A
+cached active primal still allocates an adjoint and a tape record on every
+trip and replays as a generic adjoint call, so for a gather the cache saves
+only the copy of the selected cells. Caching
+`po[k, i, t - 1, y[i, t]]` in the innermost loop of `examplemodels_ms` made
+its warm gradient about 50% slower (1.17 ms to 1.76 ms). The read still
+counts as invariant for later readers.
+
 | switch | effect | source |
 | --- | --- | --- |
 | `STANLI_STRUCTURED_LOOPS=0` / `=1` / `=force` | retain no loops / prefer retaining loops / retain every loop; `auto` or unset is the default policy | `lower.cpp` |
@@ -2009,6 +2071,8 @@ Graph passes:
 | `STANLI_NO_PARTITION` | turn off lane partitioning | `partition.cpp` |
 | `STANLI_LANE_REPORT` | print why re-rolling and partitioning left each group of matching lanes unfused, and how many target terms were listed twice | `lower.cpp`, `pass_util.hpp` |
 | `STANLI_NO_CSE` | turn off common-subexpression elimination | `cse.cpp` |
+| `STANLI_NO_SELECT` | keep every ternary whose condition depends on a parameter in a region, instead of lowering the safe ones to `OP_COMPARE` and `OP_SELECT` | `lower_stmt.cpp` |
+| `STANLI_NO_LIVE_IN_ACTIVITY` | bind every live-in of a statement or ternary island as active again, instead of only those that a parameter reaches | `lower_stmt.cpp` |
 | `STANLI_NO_DENSITY_MASK` | bind every density argument in a generated backward as a recorder scalar again, instead of by its activity mask | `adjoint.cpp` |
 | `STANLI_NO_ACCELERATE` | keep every op on the plain kernels in a `STANLI_ACCELERATE` build: no matrix product, matrix-vector product, Cholesky factor or `multi_normal_cholesky` gets an accelerated opcode | `dense_blas.cpp` |
 | `STANLI_PERFORMANCE_CORES=n` | the number of performance cores that the `parallel_blas` model option compares with the number of parallel chains, in place of `hw.perflevel0.physicalcpu` | `blas_threads.cpp` |
