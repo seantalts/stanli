@@ -395,6 +395,344 @@ static void invariant_gradient_order_test() {
   }
 }
 
+// Transitive invariance: a call whose input is written in the loop is still
+// invariant when the reaching write dominates the read and is itself
+// invariant. Each case also checks values, since a wrongly cached read would
+// keep a stale value.
+static std::atomic<int> chain_head_calls{0};
+static std::atomic<int> chain_tail_calls{0};
+static void count_chain_head_add(KernelCtx& context) {
+  ++chain_head_calls;
+  find_kernel(OP_ADD)->forward(context);
+}
+static void count_chain_tail_mul(KernelCtx& context) {
+  ++chain_tail_calls;
+  find_kernel(OP_MUL)->forward(context);
+}
+static void count_chain_tail_div(KernelCtx& context) {
+  ++chain_tail_calls;
+  find_kernel(OP_DIV)->forward(context);
+}
+
+// result += term inside a loop body.
+static std::vector<Node> accumulate(StructuredLoop& plan, int result,
+                                    int term) {
+  const int next = plan.body.add_slot(1, false);
+  std::vector<Node> nodes;
+  nodes.push_back(call(plan, OP_ADD, {result, term}, next));
+  nodes.push_back(alias(result, next));
+  return nodes;
+}
+static Node sequence_of(std::vector<Node> head, std::vector<Node> tail) {
+  for (auto& n : tail) head.push_back(std::move(n));
+  return sequence(std::move(head));
+}
+
+static void transitive_invariance_tests() {
+  {
+    // An inactive chain whose head reads the outer iterator: cached once per
+    // entry into the inner loop, refreshed on each outer trip.
+    auto plan = std::make_shared<StructuredLoop>();
+    const int theta = plan->body.add_slot(1, false);
+    const int one = scalar(*plan, 1), two = scalar(*plan, 2);
+    const int three = scalar(*plan, 3), zero = scalar(*plan, 0);
+    const int i = plan->body.add_slot(1, false);
+    const int j = plan->body.add_slot(1, false);
+    const int head = plan->body.add_slot(1, false);
+    const int tail = plan->body.add_slot(1, false);
+    const int term = plan->body.add_slot(1, false);
+    const int result = plan->body.add_slot(1, false);
+    plan->imports = {{theta, 0, 0, true}};
+    Node head_call = call(*plan, OP_ADD, {i, two}, head);
+    Node tail_call = call(*plan, OP_MUL, {head, two}, tail);
+    const int head_op = head_call.op, tail_op = tail_call.op;
+    std::vector<Node> body;
+    body.push_back(std::move(head_call));
+    body.push_back(std::move(tail_call));
+    body.push_back(call(*plan, OP_MUL, {tail, theta}, term));
+    plan->root = sequence(
+        {alias(result, zero),
+         counted(one, two, i,
+                 counted(one, three, j,
+                         sequence_of(std::move(body),
+                                     accumulate(*plan, result, term))))});
+    plan->outputs = {result};
+    plan->prepare();
+    check(find_call(plan->root, head_op)->invariant_loop == 1 &&
+              find_call(plan->root, tail_op)->invariant_loop == 1,
+          "an inactive chain is invariant in the inner loop");
+    check(set_forward(plan->root, head_op, count_chain_head_add) &&
+              set_forward(plan->root, tail_op, count_chain_tail_mul),
+          "find inactive chain callbacks");
+    chain_head_calls = chain_tail_calls = 0;
+    Executor executor(outer(plan));
+    const Evaluation first = evaluate(executor, .25, 0);
+    // sum_i 3 * 2 * (i + 2) * theta = 42 theta
+    close(first.value, 10.5, "inactive chain value");
+    close(first.gradient[0], 42, "inactive chain gradient");
+    check(chain_head_calls == 2 && chain_tail_calls == 2,
+          "an inactive chain runs once per outer trip");
+    const Evaluation again = evaluate(executor, .25, 0);
+    check(std::memcmp(&first, &again, sizeof(Evaluation)) == 0,
+          "repeated inactive chain evaluation is bitwise stable");
+    const Evaluation moved = evaluate(executor, .5, 0);
+    close(moved.value, 21, "inactive chain value at a new point");
+  }
+  {
+    // An alias carries invariance, and a call below one-trip loops alone is
+    // not cached but still feeds a cached reader in a repeating loop.
+    auto plan = std::make_shared<StructuredLoop>();
+    const int theta = plan->body.add_slot(1, false);
+    const int one = scalar(*plan, 1), two = scalar(*plan, 2);
+    const int three = scalar(*plan, 3), zero = scalar(*plan, 0);
+    const int i = plan->body.add_slot(1, false);
+    const int k = plan->body.add_slot(1, false);
+    const int j = plan->body.add_slot(1, false);
+    const int head = plan->body.add_slot(1, false);
+    const int copy = plan->body.add_slot(1, false);
+    const int tail = plan->body.add_slot(1, false);
+    const int term = plan->body.add_slot(1, false);
+    const int result = plan->body.add_slot(1, false);
+    plan->imports = {{theta, 0, 0, true}};
+    Node head_call = call(*plan, OP_ADD, {i, two}, head);
+    Node tail_call = call(*plan, OP_MUL, {copy, two}, tail);
+    const int head_op = head_call.op, tail_op = tail_call.op;
+    std::vector<Node> inner;
+    inner.push_back(std::move(tail_call));
+    inner.push_back(call(*plan, OP_MUL, {tail, theta}, term));
+    plan->root = sequence(
+        {alias(result, zero),
+         counted(one, three, i,
+                 counted(one, one, k,
+                         sequence({std::move(head_call), alias(copy, head),
+                                   counted(one, three, j,
+                                           sequence_of(std::move(inner),
+                                                       accumulate(*plan, result,
+                                                                  term)))})))});
+    plan->outputs = {result};
+    plan->prepare();
+    check(find_call(plan->root, head_op)->invariant_loop == -1,
+          "a call below one-trip loops alone is not cached");
+    check(find_call(plan->root, tail_op)->invariant_loop == 1,
+          "an alias of a one-trip invariant value stays invariant");
+    check(set_forward(plan->root, head_op, count_chain_head_add) &&
+              set_forward(plan->root, tail_op, count_chain_tail_mul),
+          "find one-trip chain callbacks");
+    chain_head_calls = chain_tail_calls = 0;
+    Executor executor(outer(plan));
+    const Evaluation first = evaluate(executor, .25, 0);
+    // sum_i 3 * 2 * (i + 2) * theta = 72 theta
+    close(first.value, 18, "one-trip chain value");
+    close(first.gradient[0], 72, "one-trip chain gradient");
+    check(chain_head_calls == 3 && chain_tail_calls == 3,
+          "a one-trip chain runs once per outer trip");
+  }
+  {
+    // A loop-carried read before the write: the first trip sees the value
+    // from before the loop, so the read must not be cached.
+    auto plan = std::make_shared<StructuredLoop>();
+    const int theta = plan->body.add_slot(1, false);
+    const int one = scalar(*plan, 1), two = scalar(*plan, 2);
+    const int three = scalar(*plan, 3), zero = scalar(*plan, 0);
+    const int i = plan->body.add_slot(1, false);
+    const int carried = plan->body.add_slot(1, false);
+    const int fresh = plan->body.add_slot(1, false);
+    const int term = plan->body.add_slot(1, false);
+    const int result = plan->body.add_slot(1, false);
+    plan->imports = {{theta, 0, 0, true}};
+    Node read = call(*plan, OP_MUL, {carried, theta}, term);
+    Node write = call(*plan, OP_ADD, {two, three}, fresh);
+    const int read_op = read.op, write_op = write.op;
+    std::vector<Node> body;
+    body.push_back(std::move(read));
+    auto acc = accumulate(*plan, result, term);
+    for (auto& n : acc) body.push_back(std::move(n));
+    body.push_back(std::move(write));
+    body.push_back(alias(carried, fresh));
+    plan->root = sequence({alias(result, zero), alias(carried, zero),
+                           counted(one, three, i, sequence(std::move(body)))});
+    plan->outputs = {result};
+    plan->prepare();
+    check(find_call(plan->root, read_op)->invariant_loop == -1,
+          "a loop-carried read before its write is not invariant");
+    check(find_call(plan->root, write_op)->invariant_loop == 0,
+          "the loop-carried write itself is invariant");
+    Executor executor(outer(plan));
+    const Evaluation got = evaluate(executor, .25, 0);
+    close(got.value, 2.5, "loop-carried read value");
+    close(got.gradient[0], 10, "loop-carried read gradient");
+  }
+  {
+    // A varying reassignment between the invariant write and the read.
+    auto plan = std::make_shared<StructuredLoop>();
+    const int theta = plan->body.add_slot(1, false);
+    const int one = scalar(*plan, 1), two = scalar(*plan, 2);
+    const int three = scalar(*plan, 3), zero = scalar(*plan, 0);
+    const int i = plan->body.add_slot(1, false);
+    const int value = plan->body.add_slot(1, false);
+    const int fresh = plan->body.add_slot(1, false);
+    const int term = plan->body.add_slot(1, false);
+    const int result = plan->body.add_slot(1, false);
+    plan->imports = {{theta, 0, 0, true}};
+    Node read = call(*plan, OP_MUL, {value, theta}, term);
+    const int read_op = read.op;
+    std::vector<Node> body;
+    body.push_back(call(*plan, OP_ADD, {two, three}, fresh));
+    body.push_back(alias(value, fresh));
+    body.push_back(alias(value, i));
+    body.push_back(std::move(read));
+    plan->root =
+        sequence({alias(result, zero),
+                  counted(one, three, i,
+                          sequence_of(std::move(body),
+                                      accumulate(*plan, result, term)))});
+    plan->outputs = {result};
+    plan->prepare();
+    check(find_call(plan->root, read_op)->invariant_loop == -1,
+          "a read after a varying reassignment is not invariant");
+    Executor executor(outer(plan));
+    const Evaluation got = evaluate(executor, .25, 0);
+    close(got.value, 1.5, "reassigned read value");
+    close(got.gradient[0], 6, "reassigned read gradient");
+  }
+  {
+    // An inner loop that writes the slot after the read: its back edge
+    // carries the other value to the next trip.
+    auto plan = std::make_shared<StructuredLoop>();
+    const int theta = plan->body.add_slot(1, false);
+    const int one = scalar(*plan, 1), two = scalar(*plan, 2);
+    const int three = scalar(*plan, 3), zero = scalar(*plan, 0);
+    const int i = plan->body.add_slot(1, false);
+    const int k = plan->body.add_slot(1, false);
+    const int value = plan->body.add_slot(1, false);
+    const int fresh = plan->body.add_slot(1, false);
+    const int term = plan->body.add_slot(1, false);
+    const int result = plan->body.add_slot(1, false);
+    plan->imports = {{theta, 0, 0, true}};
+    Node read = call(*plan, OP_MUL, {value, theta}, term);
+    const int read_op = read.op;
+    std::vector<Node> inner;
+    inner.push_back(std::move(read));
+    auto acc = accumulate(*plan, result, term);
+    for (auto& n : acc) inner.push_back(std::move(n));
+    inner.push_back(alias(value, k));
+    plan->root = sequence(
+        {alias(result, zero),
+         counted(
+             one, two, i,
+             sequence({call(*plan, OP_ADD, {two, three}, fresh),
+                       alias(value, fresh),
+                       counted(one, two, k, sequence(std::move(inner)))}))});
+    plan->outputs = {result};
+    plan->prepare();
+    check(find_call(plan->root, read_op)->invariant_loop == -1,
+          "a read that an inner back edge reaches is not invariant");
+    Executor executor(outer(plan));
+    const Evaluation got = evaluate(executor, .25, 0);
+    // Each outer trip reads 5 and then 1.
+    close(got.value, 3, "inner back edge value");
+    close(got.gradient[0], 12, "inner back edge gradient");
+  }
+  {
+    // A write inside an inner loop does not dominate a read after that loop,
+    // which could run zero trips.
+    auto plan = std::make_shared<StructuredLoop>();
+    const int theta = plan->body.add_slot(1, false);
+    const int one = scalar(*plan, 1), two = scalar(*plan, 2);
+    const int three = scalar(*plan, 3), zero = scalar(*plan, 0);
+    const int i = plan->body.add_slot(1, false);
+    const int k = plan->body.add_slot(1, false);
+    const int fresh = plan->body.add_slot(1, false);
+    const int term = plan->body.add_slot(1, false);
+    const int result = plan->body.add_slot(1, false);
+    plan->imports = {{theta, 0, 0, true}};
+    Node write = call(*plan, OP_ADD, {two, three}, fresh);
+    Node read = call(*plan, OP_MUL, {fresh, theta}, term);
+    const int write_op = write.op, read_op = read.op;
+    std::vector<Node> body;
+    body.push_back(counted(one, two, k, sequence_of({}, [&] {
+                             std::vector<Node> v;
+                             v.push_back(std::move(write));
+                             return v;
+                           }())));
+    body.push_back(std::move(read));
+    plan->root =
+        sequence({alias(result, zero),
+                  counted(one, three, i,
+                          sequence_of(std::move(body),
+                                      accumulate(*plan, result, term)))});
+    plan->outputs = {result};
+    plan->prepare();
+    check(find_call(plan->root, write_op)->invariant_loop == 0,
+          "a constant write in an inner loop is invariant");
+    check(find_call(plan->root, read_op)->invariant_loop == -1,
+          "a read after the inner loop that wrote it is not invariant");
+    Executor executor(outer(plan));
+    const Evaluation got = evaluate(executor, .25, 0);
+    close(got.value, 3.75, "inner loop write value");
+    close(got.gradient[0], 15, "inner loop write gradient");
+  }
+}
+
+// An active chain theta * 2 -> 1 / that, both cached, feeds a varying active
+// product. Value and gradient must equal Stan's in every bit, through
+// recording, replay and a changed point.
+static void transitive_active_chain_test() {
+  for (int trips : {3, 40}) {
+    auto plan = std::make_shared<StructuredLoop>();
+    const int theta = plan->body.add_slot(1, false);
+    const int one = scalar(*plan, 1), two = scalar(*plan, 2);
+    const int upper = scalar(*plan, trips);
+    const int i = plan->body.add_slot(1, false);
+    const int scaled = plan->body.add_slot(1, false);
+    const int doubled = plan->body.add_slot(1, false);
+    const int inverse = plan->body.add_slot(1, false);
+    const int result = plan->body.add_slot(1, false);
+    plan->imports = {{theta, 0, 0, true}};
+    plan->has_target = true;
+    Node doubled_call = call(*plan, OP_MUL, {theta, two}, doubled);
+    Node inverse_call = call(*plan, OP_DIV, {one, doubled}, inverse);
+    const int doubled_op = doubled_call.op, inverse_op = inverse_call.op;
+    plan->root =
+        counted(one, upper, i,
+                sequence({call(*plan, OP_MUL, {theta, i}, scaled),
+                          std::move(doubled_call), std::move(inverse_call),
+                          call(*plan, OP_MUL, {scaled, inverse}, result),
+                          target(result)}));
+    plan->prepare();
+    const Node* doubled_node = find_call(plan->root, doubled_op);
+    const Node* inverse_node = find_call(plan->root, inverse_op);
+    check(doubled_node->active && doubled_node->invariant_loop == 0 &&
+              inverse_node->active && inverse_node->invariant_loop == 0,
+          "an active chain is invariant");
+    check(set_forward(plan->root, inverse_op, count_chain_tail_div),
+          "find active chain callback");
+    Executor executor(outer(plan));
+    for (double point : {0.17, 0.04820923213628131, 1.3}) {
+      stan::math::nested_rev_autodiff nested;
+      stan::math::var q = point;
+      stan::math::accumulator<stan::math::var> sum;
+      for (int n = 1; n <= trips; ++n) {
+        stan::math::var scaled_ref = q * n;
+        stan::math::var doubled_ref = q * 2.0;
+        stan::math::var inverse_ref = 1.0 / doubled_ref;
+        sum.add(scaled_ref * inverse_ref);
+      }
+      stan::math::var reference = sum.sum();
+      reference.grad();
+      for (int repeat = 0; repeat < 2; ++repeat) {
+        chain_tail_calls = 0;
+        const Evaluation got = evaluate(executor, point, 0);
+        check(got.value == reference.val(), "active chain value matches Stan");
+        check(got.gradient[0] == q.adj(),
+              "active chain gradient matches Stan bitwise");
+        check(chain_tail_calls <= 1,
+              "an active chain tail computes its primal at most once");
+      }
+    }
+  }
+}
+
 static void inplace_import_base_tests() {
   for (int trips : {2, 3}) {
     auto plan = std::make_shared<StructuredLoop>();
@@ -1299,8 +1637,9 @@ static void routed_add_backward(KernelCtx& context) {
   find_kernel(OP_ADD)->backward(context);
 }
 
-// Select the same element on every trip. The alias that refreshes the
-// selector prevents loop-invariant hoisting, and the ADD consumer's backward
+// Select the same element on every trip. The selector is refreshed by an
+// alias at the end of each trip, after the read, so the read sees a
+// loop-carried value and is not loop-invariant. The ADD consumer's backward
 // routes adjoints without rereading the selected primal.
 static std::shared_ptr<StructuredLoop> repeated_index_retention_plan(
     bool alias_selected = false, bool replace_consumer_after_prepare = false) {
@@ -1321,11 +1660,15 @@ static std::shared_ptr<StructuredLoop> repeated_index_retention_plan(
   Node consume =
       call(*plan, OP_ADD, {alias_selected ? held : selected, theta}, term);
   const int consume_op = consume.op;
-  std::vector<Node> body{alias(selector, one), std::move(index)};
+  std::vector<Node> body;
+  body.push_back(std::move(index));
   if (alias_selected) body.push_back(alias(held, selected));
   body.push_back(std::move(consume));
   body.push_back(target(term));
-  plan->root = counted(one, eight, iterator, sequence(std::move(body)));
+  body.push_back(alias(selector, one));
+  plan->root =
+      sequence({alias(selector, one),
+                counted(one, eight, iterator, sequence(std::move(body)))});
   plan->has_target = true;
   prepare_kernels(*plan);
   Node* indexed = find_call(plan->root, index_op);
@@ -2156,7 +2499,7 @@ static std::shared_ptr<StructuredLoop> invariant_plan(int trips) {
   plan->outputs = {result};
   prepare_kernels(*plan);
   check(find_call(plan->root, first_op)->invariant_loop == 0 &&
-            find_call(plan->root, second_op)->invariant_loop == -1 &&
+            find_call(plan->root, second_op)->invariant_loop == 0 &&
             find_call(plan->root, active_op)->invariant_loop == -1 &&
             find_call(plan->root, variant_op)->invariant_loop == -1,
         "invariance follows the written set of the enclosing loop");
@@ -2223,8 +2566,8 @@ static void loop_invariant_reuse_tests() {
   close(first.gradient[0], 1, "invariant plan gradient");
   check(invariant_first_calls == 1,
         "inactive invariant executes once per loop entry");
-  check(invariant_second_calls == 3,
-        "a kernel reading a loop-written slot recomputes every iteration");
+  check(invariant_second_calls == 1,
+        "a kernel reading a dominating invariant write executes once");
   check(invariant_active_calls == 3, "active loop work runs every iteration");
   check(invariant_variant_calls == 3, "iterator-dependent work is not reused");
   const Evaluation second = evaluate_invariant(enabled, .25);
@@ -2280,7 +2623,7 @@ static void loop_invariant_reuse_tests() {
   close(evaluate_invariant(late_executor, 0).value, 3,
         "late conditional definition value");
   check(invariant_first_calls == 1 && invariant_second_calls == 3,
-        "late definition is cached and its loop-written consumer is not");
+        "late definition is cached and its non-dominated consumer is not");
 
   auto while_plan = std::make_shared<StructuredLoop>();
   const int while_theta = while_plan->body.add_slot(1, false);
@@ -9153,6 +9496,7 @@ int main(int argc, char** argv) {
     select_in_loop_test();
     invariant_active_reuse_tests();
     invariant_gradient_order_test();
+    transitive_active_chain_test();
     test_unsetenv(flag);
   }
   inplace_import_base_tests();
@@ -9167,6 +9511,8 @@ int main(int argc, char** argv) {
   scalar_index_tests();
   integer_result_tests();
   loop_invariant_reuse_tests();
+  transitive_invariance_tests();
+  transitive_active_chain_test();
   control_tests();
   iterator_cell_tests();
   concurrency_tests();

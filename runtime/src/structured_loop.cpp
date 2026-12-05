@@ -370,29 +370,141 @@ void classify(StructuredLoop& p) {
   };
   walk(p.root, loops, mark_written);
 
-  auto mark_invariant = [&](Node& n, const std::vector<int>& enclosing) {
-    if (n.kind != Node::KernelCall || n.storage == Node::InPlace) return;
-    const Op& op = p.body.ops[n.op];
-    if (is_effectful_op(op.opcode)) return;
-    if (n.active) {
-      // Cache only a stateless primal. Each source execution still gets its
-      // own adjoint and reverse call, preserving the order of contributions
-      // to shared inputs. Stateful/scratch-bearing kernels keep full calls.
-      const Kernel* k = find_kernel(op.opcode);
-      if (op.out2 >= 0 || op.dyn_lengths || n.kernel_scratch || !k ||
-          k->make_state || n.forward != k->forward || n.backward != k->backward)
-        return;
-    }
-    for (int loop : enclosing) {
+  // A call is invariant in loop L (at depth d among its enclosing loops) when
+  // every input keeps one value for the whole of one entry into L. An input
+  // qualifies when no node in L writes it, or when its reaching write W in L
+  // has that property:
+  //   - W is the last writer before the read in pre-order and dominates the
+  //     read, so the read sees W's value from the same iteration and never a
+  //     value from before the entry. W's region is the rest of its enclosing
+  //     sequences up to the nearest If arm or loop body; a While condition
+  //     block also dominates the loop body.
+  //   - No loop that contains the read but not W writes the slot, so no
+  //     other write can reach the read through that loop's back edge.
+  //   - W is itself invariant in L: a cached call (invariant_loop at depth d
+  //     or shallower) or an alias of such a value.
+  // Other writes of the slot elsewhere in L cannot reach the read. Nodes are
+  // visited in pre-order and a dominating writer precedes its reader, so one
+  // pass decides every chain. The cache in execute_kernel fills when a call
+  // is first reached, so nothing runs earlier than in the source order, and
+  // an active call still records its own adjoint and reverse call.
+  std::vector<int64_t> subtree;  // node count per pre-order index
+  const auto measure = [&](const auto& self, const Node& n) -> int64_t {
+    const size_t at = subtree.size();
+    subtree.push_back(1);
+    int64_t total = 1;
+    for (const auto& c : n.children) total += self(self, c);
+    subtree[at] = total;
+    return total;
+  };
+  measure(measure, p.root);
+  struct Writer {
+    int64_t pre = -1, region_end = -1;
+    int depth = -1;  // invariant in enclosing loops from this depth on
+  };
+  std::vector<Writer> last_writer(slots);
+  std::vector<int64_t> loop_pre(p.loop_count, -1);
+  std::vector<char> repeats(p.loop_count, 1);
+  std::vector<int> enclosing;
+  int64_t next_pre = 0;
+  const auto slot_invariant = [&](int s, size_t d, int64_t pre) {
+    const int loop = enclosing[d];
+    if (!written[loop][s]) return true;
+    // L's subtree is contiguous in pre-order and contains the reader, so a
+    // last writer after L's own position lies inside L.
+    const Writer& w = last_writer[s];
+    if (w.pre <= loop_pre[loop] || pre >= w.region_end || w.depth < 0 ||
+        static_cast<size_t>(w.depth) > d)
+      return false;
+    // The outermost loop that contains the read but not W; inner ones write
+    // a subset of its slots.
+    for (size_t e = d + 1; e < enclosing.size(); ++e)
+      if (loop_pre[enclosing[e]] > w.pre) return !written[enclosing[e]][s];
+    return true;
+  };
+  const auto invariant_depth = [&](const int* in, int n_in, int64_t pre) {
+    for (size_t d = 0; d < enclosing.size(); ++d) {
       bool varies = false;
-      for (int k = 0; k < op.n_in; ++k) varies |= written[loop][op.in[k]] != 0;
-      if (!varies) {
-        n.invariant_loop = loop;
-        return;
+      for (int k = 0; k < n_in && !varies; ++k)
+        varies = !slot_invariant(in[k], d, pre);
+      if (!varies) return static_cast<int>(d);
+    }
+    return -1;
+  };
+  const auto cacheable = [&](const Node& n) {
+    const Op& op = p.body.ops[n.op];
+    if (n.storage == Node::InPlace || is_effectful_op(op.opcode)) return false;
+    if (!n.active) return true;
+    // Cache only a stateless primal. Each source execution still gets its
+    // own adjoint and reverse call, preserving the order of contributions
+    // to shared inputs. Stateful/scratch-bearing kernels keep full calls.
+    const Kernel* k = find_kernel(op.opcode);
+    return !(op.out2 >= 0 || op.dyn_lengths || n.kernel_scratch || !k ||
+             k->make_state || n.forward != k->forward ||
+             n.backward != k->backward);
+  };
+  const auto mark_invariant = [&](const auto& self, Node& n,
+                                  int64_t region_end) -> void {
+    const int64_t pre = next_pre++;
+    const auto record = [&](int s, int depth) {
+      last_writer[s] = Writer{pre, region_end, depth};
+    };
+    switch (n.kind) {
+      case Node::KernelCall: {
+        const Op& op = p.body.ops[n.op];
+        if (n.storage == Node::InPlace) {
+          record(op.in[0], -1);
+          break;
+        }
+        const int depth =
+            cacheable(n) ? invariant_depth(op.in, op.n_in, pre) : -1;
+        // The cache can hit only if a loop between the invariant loop and
+        // the call repeats. Below one-trip loops alone the call already runs
+        // once per entry, so readers may rely on it without a cache.
+        if (depth >= 0 &&
+            std::any_of(enclosing.begin() + depth, enclosing.end(),
+                        [&](int loop) { return repeats[loop]; }))
+          n.invariant_loop = enclosing[depth];
+        record(op.out, depth);
+        if (op.out2 >= 0) record(op.out2, depth);
+        break;
       }
+      case Node::Alias:
+        record(n.dst, invariant_depth(&n.src, 1, pre));
+        break;
+      case Node::For:
+        record(n.iterator, -1);
+        break;
+      default:
+        break;
+    }
+    const auto child_end = [&] { return next_pre + subtree[next_pre]; };
+    switch (n.kind) {
+      case Node::Sequence:
+        for (auto& c : n.children) self(self, c, region_end);
+        break;
+      case Node::If:
+        for (auto& c : n.children) self(self, c, child_end());
+        break;
+      case Node::For:
+      case Node::While: {
+        const int64_t end = pre + subtree[pre];
+        loop_pre[n.loop_index] = pre;
+        // A For whose bounds are one slot runs exactly one trip.
+        repeats[n.loop_index] = n.kind == Node::While || n.lower != n.upper;
+        enclosing.push_back(n.loop_index);
+        for (size_t i = 0; i < n.children.size(); ++i)
+          self(self, n.children[i],
+               n.kind == Node::While && i == 0 ? end : child_end());
+        enclosing.pop_back();
+        break;
+      }
+      default:
+        for (auto& c : n.children) self(self, c, child_end());
+        break;
     }
   };
-  walk(p.root, loops, mark_invariant);
+  mark_invariant(mark_invariant, p.root, subtree[0]);
 
   p.site_count = 0;
   auto renumber = [&](Node& n, const std::vector<int>&) {

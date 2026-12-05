@@ -1855,6 +1855,20 @@ whose inputs repeat, and its frame then runs forward. The
 and the [ctsem memory record](../../docs/internal/archive/plans/2026-09-19-ctsem-memory.md)
 have the proofs and ctsem measurements.
 
+A pure call in the body whose inputs keep one value through an entry into
+an enclosing loop computes its value the first time it is reached in that
+entry and reuses it on later trips (`classify` in `structured_loop.cpp`).
+An active call still records its own adjoint and reverse call on each trip,
+so the order of contributions to shared inputs stays Stan's. An input keeps
+its value if the loop does not write it, or if its last write before the
+read is itself such a cached value (or an alias of one), that write
+dominates the read in the same trip, and no inner loop around the read
+writes it again. Chains of such calls are therefore cached whole. A call
+whose only enclosing loops below its invariant loop run one trip (the
+wrapper of an inlined function) is not cached, since the cache could never
+be hit, but its value still counts as invariant for later readers. Before
+2026-12 only a call whose inputs the loop never wrote was cached.
+
 | switch | effect | source |
 | --- | --- | --- |
 | `STANLI_STRUCTURED_LOOPS=0` / `=1` / `=force` | retain no loops / prefer retaining loops / retain every loop; `auto` or unset is the default policy | `lower.cpp` |
