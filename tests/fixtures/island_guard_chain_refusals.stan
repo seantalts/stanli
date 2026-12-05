@@ -75,16 +75,6 @@ model {
   } else {
     target += -b;
   }
-  real sep4 = b;
-  // The last statement sums parameters with no reject of its own. Alone, its
-  // program gets copy propagation and the sum's first term goes straight to
-  // the live-in's cell; merged with a rejecting guard, the copy would stay.
-  if (b <= 0) reject("pass mismatch; found b = ", b);
-  if (a > 0) {
-    target += sum(w);
-  } else {
-    target += -a;
-  }
   target += normal_lpdf(w | 0, 1);
 }
 generated quantities {

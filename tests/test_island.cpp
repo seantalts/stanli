@@ -3523,8 +3523,9 @@ static void test_guard_chain_zero_seed() {
 
 // Every case in island_guard_chain_refusals.stan keeps its islands: the
 // graph, the write_array graph and the gradient match the build without
-// the merge. Three of the cases reach the merged lowering and say why
-// they were refused.
+// the merge. Two of the cases reach the merged lowering and say why they
+// were refused; test_guard_chain_copies covers a refusal by the adjoint
+// check.
 static void test_guard_chain_refusals() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
   const std::string mir =
@@ -3548,8 +3549,7 @@ static void test_guard_chain_refusals() {
     print_graph(want, base.write_array->graph);
     expect("guard refusals: same write_array graph", got == want);
   }
-  for (const char* why : {"two names on one slot", "more than six inputs",
-                          "live-in element differs"}) {
+  for (const char* why : {"two names on one slot", "more than six inputs"}) {
     bool seen = false;
     for (const std::string& l : lines)
       seen |= l.find("kept separate") != std::string::npos &&
@@ -3564,6 +3564,79 @@ static void test_guard_chain_refusals() {
   expect(
       "guard refusals: same gradients and rejects",
       same_guard_runs(run_guard_points(base, pts), run_guard_points(*cm, pts)));
+}
+
+// island_guard_chain_copies.stan: the guards hold a max() and rejects, and
+// the last statement, alone, gets copy propagation. The merged lowering
+// propagates copies across the guards' opcodes too, so the chain merges and
+// gives the separate islands' values, gradients and rejects bit for bit,
+// with c = 0.0 and c = -0.0. Without that (STANLI_NO_GUARD_CHAIN_COPY_PROP)
+// the check refuses the chain and the graph is the separate one.
+static const std::vector<std::vector<double>> kGuardCopyPoints = {
+    {0.5, 1.5, 0.1, -0.2, 0.3},    // a > 0: c * sum(w)
+    {-0.5, 2.0, 0.0, 1.0, -1.0},   // a <= 0: c * (b - a)
+    {-5.0, 0.1, 0.0, 0.0, 0.0},    // both guards fire: the first one wins
+    {-5.0, 100.0, 0.0, 0.0, 0.0},  // only the second guard fires
+    {-0.5, -1.0, 0.0, 0.0, 0.0}};  // max(...) / b < 0: no reject
+static void test_guard_chain_copies() {
+  const std::string mir = slurp("tests/fixtures/island_guard_chain_copies.mir");
+  for (double c : {1.0, 0.0, -0.0}) {
+    DataMap data = DataMap::from_json(
+        slurp("tests/fixtures/island_guard_chain_copies.json"));
+    data.set_real("c", c);
+    const std::string tag =
+        std::string("guard copies c=") +
+        (c == 0 && std::signbit(c) ? "-0.0" : std::to_string(c));
+    std::optional<CompiledModel> cm;
+    const auto lines =
+        capture_island_debug([&] { cm.emplace(compile_model(mir, data)); });
+    const GuardRun run = run_guard_points(*cm, kGuardCopyPoints);
+    expect(tag + ": first guard's reject wins: " + run.rejects[2],
+           run.rejects[2].find("max too far; found a, b = -50.1") !=
+               std::string::npos);
+    expect(tag + ": second guard's reject: " + run.rejects[3],
+           run.rejects[3].find("a too low; found a = -5") != std::string::npos);
+    expect(tag + ": other points run", run.rejects[0].empty() &&
+                                           run.rejects[1].empty() &&
+                                           run.rejects[4].empty());
+    // values: lp and five gradients per point that ran; point 0 first. At
+    // c = -0.0 the gradient of w is +0.0, as in Stan Math, where an adjoint
+    // starts at 0.0 and 0.0 + -0.0 is +0.0. So a sign inside the island
+    // does not reach the gradient; the merge's adjoint check, which matches
+    // the separate statements instruction for instruction, covers it.
+    expect(tag + ": three points ran", run.values.size() == 18);
+    if (c == 0 && run.values.size() == 18)
+      for (int k = 3; k < 6; ++k)
+        expect(
+            tag + ": w gradient is +0.0",
+            run.values[(size_t)k] == 0 && !std::signbit(run.values[(size_t)k]));
+    if (!debug_switches_available()) continue;
+    for (const std::string& l : lines)
+      expect(tag + ": merged, not " + l,
+             l.find("kept separate") == std::string::npos);
+    const CompiledModel base =
+        compile_with("STANLI_NO_ISLAND_MERGE", mir, data);
+    expect(tag + ": fewer islands", count_opcode(cm->graph, OP_ISLAND) <
+                                        count_opcode(base.graph, OP_ISLAND));
+    expect(tag + ": bitwise against separate islands",
+           same_guard_runs(run_guard_points(base, kGuardCopyPoints), run));
+    std::optional<CompiledModel> refused;
+    test_setenv("STANLI_NO_GUARD_CHAIN_COPY_PROP", "1", 1);
+    const auto refusal = capture_island_debug(
+        [&] { refused.emplace(compile_model(mir, data)); });
+    test_unsetenv("STANLI_NO_GUARD_CHAIN_COPY_PROP");
+    bool seen = false;
+    for (const std::string& l : refusal)
+      seen |= l.find("kept separate: adjoint of statement 3 differs") !=
+              std::string::npos;
+    expect(tag + ": without the propagation the check refuses", seen);
+    std::string got, want;
+    print_graph(got, refused->graph);
+    print_graph(want, base.graph);
+    expect(tag + ": refused chain lowers as separate islands", got == want);
+    expect(tag + ": refused chain gives the same results",
+           same_guard_runs(run_guard_points(*refused, kGuardCopyPoints), run));
+  }
 }
 
 // A merged chain ahead of a loop of densities that the partition fuses:
@@ -4379,6 +4452,7 @@ int main() {
   test_guard_chain_reject_order();
   test_guard_chain_zero_seed();
   test_guard_chain_refusals();
+  test_guard_chain_copies();
   test_guard_chain_then_lanes();
   test_select_ternary();
   test_packed_live_ins_carve(7);

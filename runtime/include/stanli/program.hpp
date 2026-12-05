@@ -418,6 +418,18 @@ bool elide_program_dead_constants(Program& p);
 // Acyclic CFG version, retaining arithmetic and refusing unmodelled spans.
 bool elide_acyclic_program_constants(Program& p);
 
+// Whether propagate_program_copies can see every register that an
+// instruction with this opcode reads or writes. Most opcodes without an
+// adjoint are refused, but a few have exact spans: a branch, a PRINT or
+// REJECT (the registers named by its message), and EXTREMA_RANGE (a[len] in,
+// one register out; its grouping is in immediates, not in register numbers).
+inline constexpr bool program_copy_modelled(Program::Code code) {
+  return !program_code_spec(code).has(kProgramNoAdjoint) ||
+         code == Program::JZ || code == Program::JMP ||
+         code == Program::PRINT || code == Program::REJECT ||
+         code == Program::EXTREMA_RANGE;
+}
+
 bool propagate_program_copies(Program& p,
                               const std::vector<std::pair<int, int>>& seeded);
 

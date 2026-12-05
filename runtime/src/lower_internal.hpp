@@ -2046,24 +2046,32 @@ struct Lowering {
                                   Range* out_range);
 
   // Compile `s` (a statement region) or `e` (a ternary) into a program.
+  // `copies_across_checks` is finalize_island_program's argument.
   void lower_island(const mir::Stmt* s, const mir::Expr* e, IslandRegion* reg,
-                    Range* expr_out, std::shared_ptr<IslandProg>* prog_out);
+                    Range* expr_out, std::shared_ptr<IslandProg>* prog_out,
+                    bool copies_across_checks = false);
 
   void configure_island_compiler(ProgramCompiler& c, IslandProg& prog,
                                  IslandRegion& region,
                                  const std::set<std::string>& names,
                                  const mir::Stmt* s);
   // A caller that refuses a program longer than max_code passes it, and
-  // `adjoints` counts the adjoints that gen_adjoint was asked for.
+  // `adjoints` counts the adjoints that gen_adjoint was asked for. With
+  // `copies_across_checks`, copy propagation also runs in a program that
+  // holds a PRINT, REJECT or EXTREMA_RANGE (program_copy_modelled). Only
+  // the guard-chain merge asks for it, because its correspondence check
+  // proves that the result has the separate statements' adjoints; any other
+  // island keeps the summation order that it had without it.
   void finalize_island_program(
       IslandProg& prog, bool native, bool keep_every_clear = false,
       bool propagate_copies = false,
       size_t max_code = std::numeric_limits<size_t>::max(),
-      int64_t* adjoints = nullptr);
+      int64_t* adjoints = nullptr, bool copies_across_checks = false);
   void finalize_island_program_once(IslandProg& prog, bool native,
                                     bool keep_every_clear,
                                     bool propagate_copies, size_t max_code,
-                                    int64_t* adjoints);
+                                    int64_t* adjoints,
+                                    bool copies_across_checks);
   std::vector<int> pack_island_inputs(IslandProg& prog,
                                       std::vector<int> inputs);
   // Which graph slots a parameter reaches, found as the island carver and

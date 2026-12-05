@@ -804,37 +804,38 @@ void Lowering::configure_island_compiler(ProgramCompiler& c,
 void Lowering::finalize_island_program(IslandProg& prog, bool native,
                                        bool keep_every_clear,
                                        bool propagate_copies, size_t max_code,
-                                       int64_t* adjoints) {
+                                       int64_t* adjoints,
+                                       bool copies_across_checks) {
   if (propagate_copies && native) {
     const IslandProg before = prog;
     finalize_island_program_once(prog, native, keep_every_clear, true, max_code,
-                                 adjoints);
+                                 adjoints, copies_across_checks);
     if (prog.native_adj) return;
     if (prog.code.size() > max_code) {
       IslandProg plain = before;
       finalize_island_program_once(plain, native, keep_every_clear, false,
-                                   max_code, adjoints);
+                                   max_code, adjoints, false);
       if (plain.code.size() > max_code) {
         static_cast<IslandProg&>(prog) = std::move(plain);
         return;
       }
       static_cast<IslandProg&>(prog) = before;
       finalize_island_program_once(prog, native, keep_every_clear, true,
-                                   std::numeric_limits<size_t>::max(),
-                                   adjoints);
+                                   std::numeric_limits<size_t>::max(), adjoints,
+                                   copies_across_checks);
       if (!prog.native_adj) static_cast<IslandProg&>(prog) = std::move(plain);
       return;
     }
     static_cast<IslandProg&>(prog) = before;
   }
   finalize_island_program_once(prog, native, keep_every_clear, false, max_code,
-                               adjoints);
+                               adjoints, false);
 }
 void Lowering::finalize_island_program_once(IslandProg& prog, bool native,
                                             bool keep_every_clear,
                                             bool propagate_copies,
-                                            size_t max_code,
-                                            int64_t* adjoints) {
+                                            size_t max_code, int64_t* adjoints,
+                                            bool copies_across_checks) {
   // Forward-only branches can record the executed path for generated
   // adjoints. Unsupported derivatives and loops retain the replay.
   // The register compactor's liveness analysis is straight-line (with
@@ -843,14 +844,22 @@ void Lowering::finalize_island_program_once(IslandProg& prog, bool native,
   // written in one iteration is necessarily live at the next head.
   bool has_back_edge = false;
   bool has_unmodelled_ranges = false;
+  // Copy propagation also sees the spans of a few opcodes without an
+  // adjoint, such as REJECT and EXTREMA_RANGE (program_copy_modelled). With
+  // copies_across_checks, a guard then does not turn it off for the
+  // statements that share its island.
+  bool has_unmodelled_copy_ranges = false;
   for (size_t pc = 0; pc < prog.code.size(); ++pc) {
     const Program::Instr& instr = prog.code[pc];
     const bool jump = instr.code == Program::JZ || instr.code == Program::JMP;
-    if (!jump && program_code_spec(instr.code).has(kProgramNoAdjoint))
+    if (!jump && program_code_spec(instr.code).has(kProgramNoAdjoint)) {
       has_unmodelled_ranges = true;
+      if (!copies_across_checks || !program_copy_modelled(instr.code))
+        has_unmodelled_copy_ranges = true;
+    }
     if (jump && instr.dst <= static_cast<int>(pc)) has_back_edge = true;
   }
-  if (propagate_copies && !has_back_edge && !has_unmodelled_ranges) {
+  if (propagate_copies && !has_back_edge && !has_unmodelled_copy_ranges) {
     std::vector<std::pair<int, int>> seeded;
     for (const auto& input : prog.ins)
       seeded.emplace_back(input.reg, input.len);
@@ -920,7 +929,8 @@ void Lowering::mark_live_in_activity(IslandProg& prog,
 // Compile `s` (a statement region) or `e` (a ternary) into a program.
 void Lowering::lower_island(const mir::Stmt* s, const mir::Expr* e,
                             IslandRegion* reg, Range* expr_out,
-                            std::shared_ptr<IslandProg>* prog_out) {
+                            std::shared_ptr<IslandProg>* prog_out,
+                            bool copies_across_checks) {
   auto prog = std::make_shared<IslandProg>();
   ProgramCompiler c{*prog, fun_defs};
   c.in_write_array = in_write_array;
@@ -1065,7 +1075,9 @@ void Lowering::lower_island(const mir::Stmt* s, const mir::Expr* e,
   // holds such a value as a double, so it takes no adjoint, and dropping
   // its adjoint code moves no op and changes no other adjoint.
   mark_live_in_activity(*prog, reg->in_slots);
-  finalize_island_program(*prog, !in_write_array, false, true);
+  finalize_island_program(*prog, !in_write_array, false, true,
+                          std::numeric_limits<size_t>::max(), nullptr,
+                          copies_across_checks);
   *prog_out = std::move(prog);
 }
 std::vector<int> Lowering::pack_island_inputs(IslandProg& prog,
@@ -1263,9 +1275,10 @@ namespace {
 // segments at the corresponding places, and the same live-out cells. Two
 // statements share a merged cell or register only where both are the same
 // element of a live-in slot. The merged program can be finalized with other
-// passes than a statement alone (a reject gates copy propagation, constant
-// removal and compaction), and this check is what proves that it was not
-// changed by that.
+// passes than a statement alone (a reject gates constant removal and
+// compaction, and, unless the merged lowering asks for copies_across_checks,
+// copy propagation), and this check is what proves that it was not changed
+// by that.
 class AdjointCorrespondence {
  public:
   // Slots numbered from `fresh` on were created by the lowering itself (a
@@ -1622,43 +1635,64 @@ Lowering::Flow Lowering::lower_guard_chain(const std::vector<mir::Stmt>& body,
   chain.kind = mir::Stmt::SList;
   chain.raw = body[i].raw;
   for (size_t j = 0; j < m; ++j) chain.body.push_back(body[i + j]);
+  // The first attempt finalizes the merged program as any island. A reject
+  // or a max() in a guard turns copy propagation off for that whole program,
+  // while a last statement without them gets it alone, so when the adjoint
+  // check refuses the first attempt, the second propagates copies across
+  // them (finalize_island_program's copies_across_checks). Both attempts
+  // are checked against the same separate statements, so a chain that
+  // merges on the first attempt gets the program that it got before.
   IslandRegion reg;
   std::shared_ptr<IslandProg> prog;
   std::string refusal;
-  try {
-    Range ignored;
-    lower_island(&chain, nullptr, &reg, &ignored, &prog);
-    const RuntimeIsland& last = alone[m - 1].island;
-    const std::set<int> slots(reg.in_slots.begin(), reg.in_slots.end());
-    bool immutable = true;
-    for (const auto& li : prog->ins) immutable &= !li.active || li.immutable;
-    if (!prog->native_adj)
-      refusal = "no generated adjoint";
-    else if (!immutable)
-      refusal = "an active live-in is written";
-    else if (reg.in_slots.size() > 6)
-      refusal = "more than six inputs";
-    else if (slots.size() != reg.in_slots.size())
-      refusal = "two names on one slot";
-    else if (!reg.has_effect || reg.out_names != last.reg.out_names ||
-             reg.out_is_int != last.reg.out_is_int ||
-             reg.has_target != last.reg.has_target ||
-             reg.out_empty_status != last.reg.out_empty_status)
-      refusal = "live-outs differ from the last statement's";
-    if (refusal.empty()) {
-      AdjointCorrespondence same(*prog, reg.in_slots, (int)before.n_slots);
-      for (size_t j = m; refusal.empty() && j-- > 0;)
-        if (!same.add_piece((int)(m - 1 - j), *alone[j].island.prog,
-                            alone[j].island.reg.in_slots))
-          refusal = "adjoint of statement " + std::to_string(j + 1) +
-                    " differs: " + same.why();
-      if (refusal.empty() && !same.finish(*alone[m - 1].island.prog))
-        refusal = "adjoint layout differs: " + same.why();
+  bool adjoint_refused = false;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (attempt > 0) {
+      if (!adjoint_refused || debug_env("STANLI_NO_GUARD_CHAIN_COPY_PROP"))
+        break;
+      roll_back();
+      reg = IslandRegion{};
+      prog.reset();
+      refusal.clear();
+      adjoint_refused = false;
     }
-  } catch (const std::exception& error) {
-    // A compile refusal (CompileError) or an internal limit of the region
-    // compiler: keep the separate islands.
-    refusal = std::string("compile: ") + error.what();
+    try {
+      Range ignored;
+      lower_island(&chain, nullptr, &reg, &ignored, &prog, attempt > 0);
+      const RuntimeIsland& last = alone[m - 1].island;
+      const std::set<int> slots(reg.in_slots.begin(), reg.in_slots.end());
+      bool immutable = true;
+      for (const auto& li : prog->ins) immutable &= !li.active || li.immutable;
+      if (!prog->native_adj)
+        refusal = "no generated adjoint";
+      else if (!immutable)
+        refusal = "an active live-in is written";
+      else if (reg.in_slots.size() > 6)
+        refusal = "more than six inputs";
+      else if (slots.size() != reg.in_slots.size())
+        refusal = "two names on one slot";
+      else if (!reg.has_effect || reg.out_names != last.reg.out_names ||
+               reg.out_is_int != last.reg.out_is_int ||
+               reg.has_target != last.reg.has_target ||
+               reg.out_empty_status != last.reg.out_empty_status)
+        refusal = "live-outs differ from the last statement's";
+      if (refusal.empty()) {
+        AdjointCorrespondence same(*prog, reg.in_slots, (int)before.n_slots);
+        for (size_t j = m; refusal.empty() && j-- > 0;)
+          if (!same.add_piece((int)(m - 1 - j), *alone[j].island.prog,
+                              alone[j].island.reg.in_slots))
+            refusal = "adjoint of statement " + std::to_string(j + 1) +
+                      " differs: " + same.why();
+        if (refusal.empty() && !same.finish(*alone[m - 1].island.prog))
+          refusal = "adjoint layout differs: " + same.why();
+        adjoint_refused = !refusal.empty();
+      }
+    } catch (const std::exception& error) {
+      // A compile refusal (CompileError) or an internal limit of the region
+      // compiler: keep the separate islands.
+      refusal = std::string("compile: ") + error.what();
+    }
+    if (refusal.empty()) break;
   }
   const bool merged = refusal.empty();
   if (merged) {

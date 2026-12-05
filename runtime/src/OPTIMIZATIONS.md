@@ -1654,14 +1654,37 @@ separately as before; `STANLI_DEBUG_ISLAND` prints the reason. This is a
 rollback rather than a refusal mode inside `lower_island`, because the
 folds that `lower_island` applies cannot be undone in place.
 
+A reject, a print or a `max()`/`min()` (`EXTREMA_RANGE`) has no adjoint,
+so `finalize_island_program` turns copy propagation off for any island
+that holds one. A guard brings such an opcode into the merged island,
+while the last statement alone may have none and get copy propagation:
+alone, the first term of `sum(w)` reads `w[1]`'s live-in register, but
+merged, a `MOV` copies it into the accumulator first. Copy propagation
+already models these opcodes' registers exactly
+(`program_copy_modelled`): a message's value registers are rewritten like
+any operand, unless two instructions share the message, and a reject that
+throws is treated as falling through, which can only keep more copies.
+`EXTREMA_RANGE` keeps its operand. So when the adjoint check refuses the
+first merged lowering, `lower_guard_chain` rolls back and lowers the chain
+once more with `copies_across_checks`, which lets copy propagation run
+across these opcodes in that program only. The same check then decides.
+Every other island keeps the passes it had: copy propagation can change
+the order in which an adjoint is summed (a copy with two readers adds both
+contributions to its source at once), so turning it on for islands that
+the check does not cover could change their gradients' last bits.
+`STANLI_NO_GUARD_CHAIN_COPY_PROP` turns the second attempt off. Compaction
+and constant removal stay off in the merged program: in a trial build that
+turned compaction on under the same scope, `aalto_gpareto`'s time did not
+change.
+
 A merged island counts as having an effect, so every pass treats it as
 one: CSE never merges islands, dead-code removal keeps every op that has a
 payload, and constant folding and partitioning treat effectful islands as
-barriers. No corpus model merges today. `aalto_gpareto`'s chain is refused
-("two cells share a merged cell"): a reject in the merged program turns
-off copy propagation, and the `MOV` that stays would add a `0.0 + t` step
-that can change the sign of a zero. An unchecked merge measured 256-259 ns
-(1.00-1.02x of CmdStan), so this remains open.
+barriers. In the corpus, only `aalto_gpareto` merges, on the second
+attempt: its first guard holds a `max()` and both guards reject. In six
+alternating pairs, its gradient went from a median of 387 ns (0.685x of
+CmdStan) to 260 ns (1.021x; 1.014-1.028x per pair), and `stanli_check`
+prints the same lp and gradients as without the merge.
 
 ## Native symmetric eigendecomposition pullbacks (`matrix_fns.cpp`)
 
@@ -2170,6 +2193,7 @@ Islands and register programs:
 | `STANLI_NO_FILL_SINK` | do not delay a constant fill until a path reads it | `program.cpp` |
 | `STANLI_NO_PROGRAM_RUNS` | run every register-program instruction on its own instead of in fused runs | `program.cpp` |
 | `STANLI_NO_ISLAND_MERGE` | keep each statement of a guard chain in its own island | `lower_stmt.cpp` |
+| `STANLI_NO_GUARD_CHAIN_COPY_PROP` | do not lower a refused guard chain a second time with copy propagation across its rejects, prints and `max()`/`min()` | `lower_stmt.cpp` |
 | `STANLI_NO_CFG_DEAD_CONSTANTS` | do not remove unreachable instructions and constant stores that are overwritten before any read | `program.cpp` |
 | `STANLI_NO_COPY_PROP` | turn off copy propagation in register programs | `program.cpp` |
 | `STANLI_NO_NATIVE_MATH` | compile `erfc`, `log1p`, `log1m_exp` and `inv_square` as calls to the graph's kernels, with no register-program instruction of their own | `mir_prog.hpp` |

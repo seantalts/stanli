@@ -1063,6 +1063,12 @@ void each_read_operand(Program& p, Program::Instr& I, F fn) {
     fn(I.b, 1);
     return;
   }
+  if (I.code == Program::PRINT || I.code == Program::REJECT) {
+    Program::Message& message = p.messages[(size_t)I.a];
+    for (size_t k = 0; k < message.value_reg.size(); ++k)
+      fn(message.value_reg[k], message.value_len[k]);
+    return;
+  }
   if (I.code == Program::CALL) {
     Program::Call& c = p.calls[(size_t)I.a];
     for (int j = 0; j < c.n_in; ++j) fn(c.in[j], c.in_len[j]);
@@ -1089,7 +1095,15 @@ void each_read_operand(Program& p, Program::Instr& I, F fn) {
 bool copy_eligible_op(const Program& p, size_t pc) {
   const Program::Instr& I = p.code[pc];
   if (branches(I.code)) return true;
-  if (program_spec_of(I).has(kProgramNoAdjoint)) return false;
+  if (!program_copy_modelled(I.code)) return false;
+  // A PRINT or REJECT reads the registers that its message names and writes
+  // none. A REJECT that throws ends the program; the analysis lets it fall
+  // through instead, which can only keep more copies.
+  if (I.code == Program::PRINT || I.code == Program::REJECT) {
+    if (I.a < 0 || (size_t)I.a >= p.messages.size()) return false;
+    const Program::Message& message = p.messages[(size_t)I.a];
+    return message.value_reg.size() == message.value_len.size();
+  }
   if (I.code == Program::CALL) return I.a >= 0 && (size_t)I.a < p.calls.size();
   return true;
 }
@@ -1105,6 +1119,7 @@ bool propagate_program_copies(Program& p,
   std::vector<char> is_target(n + 1, 0);
   size_t targets = 0;
   std::vector<int> call_uses(p.calls.size(), 0);
+  std::vector<int> message_uses(p.messages.size(), 0);
   bool any_copy = false;
   for (size_t pc = 0; pc < n; ++pc) {
     const Program::Instr& I = p.code[pc];
@@ -1116,6 +1131,8 @@ bool propagate_program_copies(Program& p,
       is_target[(size_t)I.dst] = 1;
     }
     if (I.code == Program::CALL) ++call_uses[(size_t)I.a];
+    if (I.code == Program::PRINT || I.code == Program::REJECT)
+      ++message_uses[(size_t)I.a];
     any_copy |= I.code == Program::MOV || I.code == Program::MOVR;
   }
   if (!any_copy) return false;
@@ -1186,9 +1203,15 @@ bool propagate_program_copies(Program& p,
     each_write(p, I, [&](Span s) {
       if (s.len > 0) writes.push_back(s);
     });
-    const bool shared_call =
-        I.code == Program::CALL && call_uses[(size_t)I.a] != 1;
-    if (!shared_call) {
+    // A call or message that two instructions share keeps its registers.
+    // EXTREMA_RANGE keeps its operand too: its result does not depend on the
+    // register numbers, but no pass has moved one before.
+    const bool keep_operands =
+        (I.code == Program::CALL && call_uses[(size_t)I.a] != 1) ||
+        ((I.code == Program::PRINT || I.code == Program::REJECT) &&
+         message_uses[(size_t)I.a] != 1) ||
+        I.code == Program::EXTREMA_RANGE;
+    if (!keep_operands) {
       each_read_operand(p, I, [&](int32_t& reg, int len) {
         if (len <= 0) return;
         const int32_t base = copy_of[(size_t)reg];
