@@ -2946,6 +2946,21 @@ jobs:
             echo "$tag is already published"
             exit 0
           fi
+          # GitHub refuses (HTTP 403) to let GITHUB_TOKEN create a tag at a
+          # commit whose workflow files match no branch head. That happens
+          # when a pull request that changes them merges while this run is
+          # in progress. The newer main commit gets its own dev release.
+          workflows() {
+            gh api "repos/$GH_REPO/contents/.github?ref=$1" \
+              --jq '.[] | select(.name == "workflows") | .sha'
+          }
+          if [ "$(workflows "$GITHUB_SHA")" != "$(workflows main)" ]; then
+            echo "::notice::Main has changed its workflow files since $GITHUB_SHA, so $tag is skipped."
+            if [ "$draft" = true ]; then
+              gh release delete "$tag" --yes
+            fi
+            exit 0
+          fi
           if [ "$draft" = missing ]; then
             gh release create "$tag" --draft --prerelease --latest=false \
               --target "$GITHUB_SHA" --title "stanli dev ${GITHUB_SHA::12}" \
