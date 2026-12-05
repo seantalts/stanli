@@ -477,6 +477,18 @@ static void transitive_invariance_tests() {
           "repeated inactive chain evaluation is bitwise stable");
     const Evaluation moved = evaluate(executor, .5, 0);
     close(moved.value, 21, "inactive chain value at a new point");
+    Graph graph = outer(plan);
+    const int result_slot = graph.result_slot;
+    Executor forward_only(std::move(graph));
+    chain_head_calls = chain_tail_calls = 0;
+    for (double point : {.25, .5}) {
+      forward_only.params_data()[0] = point;
+      forward_only.run_forward_only();
+      close(*forward_only.value_ptr(result_slot), 42 * point,
+            "inactive chain forward-only value");
+    }
+    check(chain_head_calls <= 4 && chain_tail_calls <= 4,
+          "a forward-only inactive chain runs at most once per outer trip");
   }
   {
     // An alias carries invariance, and a call below one-trip loops alone is
@@ -528,13 +540,16 @@ static void transitive_invariance_tests() {
           "a one-trip chain runs once per outer trip");
   }
   {
-    // A loop-carried read before the write: the first trip sees the value
-    // from before the loop, so the read must not be cached.
+    // A loop-carried read before the write. The first inner trip sees the
+    // value set before the inner loop, so the read must not be cached in the
+    // inner loop even though that earlier write is invariant in the outer
+    // loop.
     auto plan = std::make_shared<StructuredLoop>();
     const int theta = plan->body.add_slot(1, false);
     const int one = scalar(*plan, 1), two = scalar(*plan, 2);
     const int three = scalar(*plan, 3), zero = scalar(*plan, 0);
     const int i = plan->body.add_slot(1, false);
+    const int j = plan->body.add_slot(1, false);
     const int carried = plan->body.add_slot(1, false);
     const int fresh = plan->body.add_slot(1, false);
     const int term = plan->body.add_slot(1, false);
@@ -549,8 +564,12 @@ static void transitive_invariance_tests() {
     for (auto& n : acc) body.push_back(std::move(n));
     body.push_back(std::move(write));
     body.push_back(alias(carried, fresh));
-    plan->root = sequence({alias(result, zero), alias(carried, zero),
-                           counted(one, three, i, sequence(std::move(body)))});
+    plan->root = sequence(
+        {alias(result, zero),
+         counted(
+             one, two, i,
+             sequence({alias(carried, zero),
+                       counted(one, three, j, sequence(std::move(body)))}))});
     plan->outputs = {result};
     plan->prepare();
     check(find_call(plan->root, read_op)->invariant_loop == -1,
@@ -559,8 +578,9 @@ static void transitive_invariance_tests() {
           "the loop-carried write itself is invariant");
     Executor executor(outer(plan));
     const Evaluation got = evaluate(executor, .25, 0);
-    close(got.value, 2.5, "loop-carried read value");
-    close(got.gradient[0], 10, "loop-carried read gradient");
+    // Each outer trip reads 0, 5 and 5.
+    close(got.value, 5, "loop-carried read value");
+    close(got.gradient[0], 20, "loop-carried read gradient");
   }
   {
     // A varying reassignment between the invariant write and the read.
@@ -9496,6 +9516,7 @@ int main(int argc, char** argv) {
     select_in_loop_test();
     invariant_active_reuse_tests();
     invariant_gradient_order_test();
+    transitive_invariance_tests();
     transitive_active_chain_test();
     test_unsetenv(flag);
   }
