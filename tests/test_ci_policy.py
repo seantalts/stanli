@@ -763,7 +763,8 @@ class DevRuntimeReleaseTest(unittest.TestCase):
                     for event in ("push", "workflow_dispatch"):
                         self.assertTrue(enabled(self.jobs[name], event))
 
-    def run_step(self, name, view="", view_status=1, listing="[]", tarballs=6):
+    def run_step(self, name, view="", view_status=1, listing="[]", tarballs=6,
+                 main_tree="tree-a", sha_tree="tree-a"):
         step = next(item for item in self.job["steps"] if item.get("name") == name)
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -776,6 +777,14 @@ class DevRuntimeReleaseTest(unittest.TestCase):
             fake = bin_dir / "gh"
             fake.write_text(
                 '#!/usr/bin/env bash\necho "gh $*" >> "$GH_LOG"\n'
+                'if [ "$1" = api ]; then\n'
+                '  case "$2" in\n'
+                '    *ref=main) printf "%s" "$GH_MAIN_TREE" ;;\n'
+                '    *ref=$GITHUB_SHA) printf "%s" "$GH_SHA_TREE" ;;\n'
+                '    *) exit 1 ;;\n'
+                '  esac\n'
+                '  exit 0\n'
+                'fi\n'
                 'case "$2" in\n'
                 '  view) printf "%s" "$GH_VIEW"; exit "$GH_VIEW_STATUS" ;;\n'
                 '  list) printf "%s" "$GH_LIST" ;;\n'
@@ -787,7 +796,8 @@ class DevRuntimeReleaseTest(unittest.TestCase):
                 env=dict(os.environ,
                          PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
                          GITHUB_SHA=self.sha, GH_LOG=str(log), GH_VIEW=view,
-                         GH_VIEW_STATUS=str(view_status), GH_LIST=listing))
+                         GH_VIEW_STATUS=str(view_status), GH_LIST=listing,
+                         GH_MAIN_TREE=main_tree, GH_SHA_TREE=sha_tree))
             return result.returncode, log.read_text() if log.exists() else ""
 
     def publish(self, **kwargs):
@@ -821,6 +831,24 @@ class DevRuntimeReleaseTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertNotIn("gh release upload", log)
         self.assertNotIn("gh release edit", log)
+
+    def test_a_commit_whose_workflows_main_has_since_changed_is_skipped(self):
+        # GITHUB_TOKEN cannot create a tag at a commit whose workflow files
+        # match no branch head, so the release would fail with HTTP 403.
+        status, log = self.publish(main_tree="tree-b")
+        self.assertEqual(status, 0)
+        self.assertNotIn("gh release create", log)
+        self.assertNotIn("gh release upload", log)
+        self.assertIn("ref=" + self.sha, log)
+        self.assertIn("ref=main", log)
+
+    def test_a_draft_whose_workflows_main_has_since_changed_is_deleted(self):
+        # Publishing the draft would create the tag and fail the same way.
+        status, log = self.publish(view="true", view_status=0, main_tree="tree-b")
+        self.assertEqual(status, 0)
+        self.assertIn("gh release delete dev-0123456789ab --yes", log)
+        self.assertNotIn("gh release upload", log)
+        self.assertNotIn("--draft=false", log)
 
     def test_a_missing_platform_publishes_nothing(self):
         status, log = self.publish(tarballs=5)
