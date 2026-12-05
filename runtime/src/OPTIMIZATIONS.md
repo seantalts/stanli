@@ -1869,6 +1869,15 @@ wrapper of an inlined function) is not cached, since the cache could never
 be hit, but its value still counts as invariant for later readers. Before
 2026-12 only a call whose inputs the loop never wrote was cached.
 
+An active index read that the frozen stream records as a gather keeps that
+older rule: it is cached only where the loop writes none of its inputs. A
+cached active primal still allocates an adjoint and a tape record on every
+trip and replays as a generic adjoint call, so for a gather the cache saves
+only the copy of the selected cells. Caching
+`po[k, i, t - 1, y[i, t]]` in the innermost loop of `examplemodels_ms` made
+its warm gradient about 50% slower (1.17 ms to 1.76 ms). The read still
+counts as invariant for later readers.
+
 | switch | effect | source |
 | --- | --- | --- |
 | `STANLI_STRUCTURED_LOOPS=0` / `=1` / `=force` | retain no loops / prefer retaining loops / retain every loop; `auto` or unset is the default policy | `lower.cpp` |

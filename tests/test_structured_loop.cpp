@@ -583,6 +583,55 @@ static void transitive_invariance_tests() {
     close(got.gradient[0], 20, "loop-carried read gradient");
   }
   {
+    // An active scalar read whose selector comes from an invariant chain.
+    // The read is invariant in the inner loop, but its cached primal would
+    // replay as a generic adjoint call instead of a gather, so it is not
+    // cached. Its selector still is.
+    auto plan = std::make_shared<StructuredLoop>();
+    const int base = plan->body.add_slot(3, false);
+    const int theta = plan->body.add_slot(1, false);
+    const int one = scalar(*plan, 1), two = scalar(*plan, 2);
+    const int three = scalar(*plan, 3), zero = scalar(*plan, 0);
+    const int i = plan->body.add_slot(1, false);
+    const int j = plan->body.add_slot(1, false);
+    const int selector = plan->body.add_slot(1, false);
+    const int selected = plan->body.add_slot(1, false);
+    const int term = plan->body.add_slot(1, false);
+    const int result = plan->body.add_slot(1, false);
+    plan->imports = {{base, 0, 0, true}, {theta, 1, 0, true}};
+    Node select_call = call(*plan, OP_ADD, {i, zero}, selector);
+    Node index = call(*plan, OP_INDEX_DYNAMIC, {base, selector}, selected);
+    const int select_op = select_call.op, index_op = index.op;
+    attach(*plan, index_op, single_spec(3));
+    std::vector<Node> body;
+    body.push_back(std::move(select_call));
+    body.push_back(std::move(index));
+    body.push_back(call(*plan, OP_MUL, {selected, theta}, term));
+    plan->root = sequence(
+        {alias(result, zero),
+         counted(one, two, i,
+                 counted(one, three, j,
+                         sequence_of(std::move(body),
+                                     accumulate(*plan, result, term))))});
+    plan->outputs = {result};
+    plan->prepare();
+    const Node* index_node = find_call(plan->root, index_op);
+    check(find_call(plan->root, select_op)->invariant_loop == 1,
+          "a gather selector is invariant in the inner loop");
+    check(index_node->active && index_node->invariant_loop == -1,
+          "an active gather is not cached");
+    Executor executor(outer(plan, {3, 1}));
+    const double point[] = {10, 20, 30, .5};
+    std::copy(std::begin(point), std::end(point), executor.params_data());
+    double gradient[4] = {};
+    // sum_i 3 * base[i] * theta over i = 1, 2
+    close(executor.gradient(gradient), 45, "invariant gather value");
+    close(gradient[0], 1.5, "invariant gather gradient of base[1]");
+    close(gradient[1], 1.5, "invariant gather gradient of base[2]");
+    close(gradient[2], 0, "invariant gather gradient of base[3]");
+    close(gradient[3], 90, "invariant gather gradient of theta");
+  }
+  {
     // A varying reassignment between the invariant write and the read.
     auto plan = std::make_shared<StructuredLoop>();
     const int theta = plan->body.add_slot(1, false);

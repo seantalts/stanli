@@ -270,6 +270,18 @@ void fuse_updates(StructuredLoop& p, Node& n, SlotUses& uses) {
   for (auto& c : n.children) fuse_updates(p, c, uses);
 }
 
+void index_forward(KernelCtx& c);
+
+// Whether a call can record as a gather in a frozen stream (gather_eligible
+// adds a runtime check that the selectors are constant). Reusing a cached
+// active primal records a generic adjoint call instead, and still pays for
+// a new adjoint and a tape record on every trip. For a gather the cache
+// saves only the copy of the selected cells, so it costs more than it saves.
+bool replays_as_gather(const Node& n, const Op& op) {
+  return n.forward == index_forward && op.out2 < 0 && !op.dyn_lengths &&
+         op.udata;
+}
+
 void classify(StructuredLoop& p) {
   const size_t slots = p.body.slots.size();
   SlotUses uses(p);
@@ -431,6 +443,15 @@ void classify(StructuredLoop& p) {
     }
     return -1;
   };
+  // The outermost loop that writes none of the inputs: the rule before
+  // transitive invariance.
+  const auto unwritten_depth = [&](const int* in, int n_in) {
+    for (size_t d = 0; d < enclosing.size(); ++d)
+      if (std::none_of(in, in + n_in,
+                       [&](int s) { return written[enclosing[d]][s] != 0; }))
+        return static_cast<int>(d);
+    return -1;
+  };
   const auto cacheable = [&](const Node& n) {
     const Op& op = p.body.ops[n.op];
     if (n.storage == Node::InPlace || is_effectful_op(op.opcode)) return false;
@@ -461,10 +482,19 @@ void classify(StructuredLoop& p) {
         // The cache can hit only if a loop between the invariant loop and
         // the call repeats. Below one-trip loops alone the call already runs
         // once per entry, so readers may rely on it without a cache.
-        if (depth >= 0 &&
-            std::any_of(enclosing.begin() + depth, enclosing.end(),
+        // An active gather whose input comes from a dominating invariant
+        // write is not cached at that depth, so that it keeps its fast
+        // replay (replays_as_gather). It caches only where it did before,
+        // with every input unwritten in the loop. Its output still counts as
+        // invariant for later readers at the full depth.
+        const int cache_depth =
+            depth >= 0 && n.active && replays_as_gather(n, op)
+                ? unwritten_depth(op.in, op.n_in)
+                : depth;
+        if (cache_depth >= 0 &&
+            std::any_of(enclosing.begin() + cache_depth, enclosing.end(),
                         [&](int loop) { return repeats[loop]; }))
-          n.invariant_loop = enclosing[depth];
+          n.invariant_loop = enclosing[cache_depth];
         record(op.out, depth);
         if (op.out2 >= 0) record(op.out2, depth);
         break;
@@ -2240,9 +2270,7 @@ struct Execution {
   // A logged index read whose selector cells are all constant always picks
   // the same positions; log_call diverts those into a plain gather instead.
   bool gather_eligible(const Node& n, const Op& op) const {
-    if (n.forward != index_forward || op.out2 >= 0 || op.dyn_lengths ||
-        !op.udata)
-      return false;
+    if (!replays_as_gather(n, op)) return false;
     for (int k = 1; k < op.n_in; ++k)
       if (!is_const(s.bindings[op.in[k]])) return false;
     return true;
