@@ -34,6 +34,7 @@ O1_PASSES = ("function_inlining,list_collapsing,constant_propagation,"
 O0_FIXTURES = {
     "call_argument_cache",
     "gq_udf_return_layout",
+    "island_guard_chain_refusals",
     "gq_rng_udf_effect",
     "gq_runtime_int_index",
     "gq_udf_branch_rng",

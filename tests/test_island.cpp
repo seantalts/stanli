@@ -24,6 +24,7 @@
 #include <map>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -37,6 +38,9 @@ static void expect(const char* what, bool ok) {
     ++failures;
     std::printf("FAIL %s\n", what);
   }
+}
+static void expect(const std::string& what, bool ok) {
+  expect(what.c_str(), ok);
 }
 static void expect_exact(const std::string& what, double got, double want) {
   if (got == want) return;
@@ -3347,6 +3351,244 @@ static void test_live_in_activity() {
                          run.values.size() * sizeof(double)) == 0);
 }
 
+// Guard chains (lower_stmt.cpp, lower_guard_chain). A merged island must
+// give the same values, gradients and rejects as the separate islands that
+// STANLI_NO_ISLAND_MERGE keeps, bit for bit, and the refused chains must
+// lower exactly as they did before the merge existed.
+struct GuardRun {
+  std::vector<double> values;        // lp and gradient at each point that ran
+  std::vector<std::string> rejects;  // exception type and text, or empty
+};
+static GuardRun run_guard_points(const CompiledModel& cm,
+                                 const std::vector<std::vector<double>>& pts) {
+  Executor ex(cm.graph);
+  cm.bind(ex);
+  GuardRun out;
+  for (const auto& pt : pts) {
+    expect("guard chain: parameter count", ex.n_params() == (int64_t)pt.size());
+    for (size_t i = 0; i < pt.size(); ++i) ex.params_data()[i] = pt[i];
+    std::vector<double> g(pt.size());
+    try {
+      const double lp = ex.gradient(g.data());
+      out.values.push_back(lp);
+      out.values.insert(out.values.end(), g.begin(), g.end());
+      out.rejects.emplace_back();
+    } catch (const std::domain_error& e) {
+      out.rejects.emplace_back(std::string("domain_error: ") + e.what());
+    } catch (const std::exception& e) {
+      out.rejects.emplace_back(std::string("exception: ") + e.what());
+    }
+  }
+  return out;
+}
+static bool same_guard_runs(const GuardRun& x, const GuardRun& y) {
+  return x.rejects == y.rejects && x.values.size() == y.values.size() &&
+         std::memcmp(x.values.data(), y.values.data(),
+                     x.values.size() * sizeof(double)) == 0;
+}
+static int count_opcode(const Graph& g, int opcode) {
+  return (int)std::count_if(g.ops.begin(), g.ops.end(),
+                            [&](const Op& op) { return op.opcode == opcode; });
+}
+static CompiledModel compile_with(const char* name, const std::string& mir,
+                                  const DataMap& data) {
+  test_setenv(name, "1", 1);
+  CompiledModel cm = compile_model(mir, data);
+  test_unsetenv(name);
+  return cm;
+}
+
+// island_guard_chain.stan in Stan Math's var arithmetic, as CmdStan would
+// evaluate it.
+static double guard_chain_reference(const DataMap& d, const double* x,
+                                    double* grad) {
+  using stan::math::var;
+  stan::math::nested_rev_autodiff nested;
+  const auto& r = d.at("y").r;
+  const Eigen::VectorXd y =
+      Eigen::Map<const Eigen::VectorXd>(r.data(), (Eigen::Index)r.size());
+  const double c = d.at("c").r[0];
+  const int N = (int)r.size();
+  var a = x[0], b = x[1];
+  if (b <= 0 || stan::math::log1p(9 - b) < -3)
+    throw std::domain_error("b out of range");
+  if (a < -10 || a > 10) throw std::domain_error("a out of range");
+  var lp = 0;
+  if (a > 0) {
+    if (a > 9.5) throw std::domain_error("edge");
+    lp += c *
+          (stan::math::sum(stan::math::log1p(stan::math::multiply(y, a / b))) -
+           N * stan::math::log(b));
+  } else {
+    lp += c * (-stan::math::sum(y) / b * a);
+  }
+  lp.grad();
+  grad[0] = a.adj();
+  grad[1] = b.adj();
+  return lp.val();
+}
+
+// The guards are close to firing at the third, fourth and fifth points. At
+// the last one, the derivative for b overflows: the native adjoint gives
+// -1.2e301 where the var replay gives -inf. The build before the merge
+// (f6df3de1) gives the same two values; the cause is not investigated here.
+// That point is compared only against the separate islands.
+static const std::vector<std::vector<double>> kGuardChainPoints = {
+    {0.5, 1.0},  {-0.3, 2.0},   {9.4, 9.9},
+    {3.0, 9.95}, {-9.99, 0.01}, {9.49, 1e-300}};
+static const size_t kGuardChainReplayPoints = 5;
+
+static void test_guard_chain_merge() {
+  const std::string mir = slurp("tests/fixtures/island_guard_chain.mir");
+  const DataMap data =
+      DataMap::from_json(slurp("tests/fixtures/island_guard_chain.json"));
+  CompiledModel cm = compile_model(mir, data);
+  expect_eq("guard chain: one island", count_opcode(cm.graph, OP_ISLAND), 1);
+  for (const Op& op : cm.graph.ops)
+    if (op.opcode == OP_ISLAND)
+      expect("guard chain: native adjoint",
+             static_cast<const IslandProg*>(op.udata)->native_adj);
+  const GuardRun run = run_guard_points(cm, kGuardChainPoints);
+  expect("guard chain: the extreme point runs", run.rejects.back().empty());
+  size_t at = 0;
+  for (size_t i = 0; i < kGuardChainReplayPoints; ++i) {
+    const std::string tag = "guard chain point " + std::to_string(i);
+    expect(tag + " runs", run.rejects[i].empty());
+    if (!run.rejects[i].empty()) return;
+    double g[2];
+    const double lp =
+        guard_chain_reference(data, kGuardChainPoints[i].data(), g);
+    expect_close(tag + " lp", run.values[at++], lp);
+    expect_close(tag + " grad a", run.values[at++], g[0]);
+    expect_close(tag + " grad b", run.values[at++], g[1]);
+  }
+
+  if (!debug_switches_available()) return;
+  for (const char* off : {"STANLI_NO_ISLAND_MERGE", "STANLI_NO_NATIVE_ADJ"}) {
+    CompiledModel base = compile_with(off, mir, data);
+    if (std::string(off) == "STANLI_NO_ISLAND_MERGE")
+      expect_eq("guard chain separate: three islands",
+                count_opcode(base.graph, OP_ISLAND), 3);
+    const bool all = std::string(off) == "STANLI_NO_ISLAND_MERGE";
+    const std::vector<std::vector<double>> pts(
+        kGuardChainPoints.begin(),
+        kGuardChainPoints.begin() +
+            (all ? kGuardChainPoints.size() : kGuardChainReplayPoints));
+    expect(std::string("guard chain: bitwise against ") + off,
+           same_guard_runs(run_guard_points(base, pts),
+                           run_guard_points(cm, pts)));
+  }
+}
+
+// Each guard rejects in its own place, and the merged island keeps the
+// first failing statement's exception: its type and its text.
+static void test_guard_chain_reject_order() {
+  const std::string mir = slurp("tests/fixtures/island_guard_chain.mir");
+  const DataMap data =
+      DataMap::from_json(slurp("tests/fixtures/island_guard_chain.json"));
+  const std::vector<std::vector<double>> pts = {
+      {20.0, -1.0}, {20.0, 1.0}, {0.5, 11.0}, {9.7, 1.0}, {0.5, 1.0}};
+  const GuardRun run = run_guard_points(compile_model(mir, data), pts);
+  const char* want[] = {"b out of range; found b = -1",
+                        "a out of range; found a = 20", "log1p",
+                        "a too close to the edge; found a = 9.7"};
+  for (size_t i = 0; i < 4; ++i)
+    expect("guard chain reject " + std::to_string(i) + ": " + run.rejects[i],
+           run.rejects[i].find(want[i]) != std::string::npos);
+  expect("guard chain: the last point runs", run.rejects[4].empty());
+  if (!debug_switches_available()) return;
+  const GuardRun base =
+      run_guard_points(compile_with("STANLI_NO_ISLAND_MERGE", mir, data), pts);
+  expect("guard chain rejects: same as separate islands",
+         same_guard_runs(base, run));
+}
+
+// c = 0.0 and c = -0.0 make every target term a signed zero.
+static void test_guard_chain_zero_seed() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const std::string mir = slurp("tests/fixtures/island_guard_chain.mir");
+  for (double c : {0.0, -0.0}) {
+    DataMap data =
+        DataMap::from_json(slurp("tests/fixtures/island_guard_chain.json"));
+    data.set_real("c", c);
+    const GuardRun run =
+        run_guard_points(compile_model(mir, data), kGuardChainPoints);
+    const GuardRun base = run_guard_points(
+        compile_with("STANLI_NO_ISLAND_MERGE", mir, data), kGuardChainPoints);
+    expect(std::string("guard chain zero seed ") +
+               (std::signbit(c) ? "-0.0" : "0.0"),
+           same_guard_runs(base, run));
+  }
+}
+
+// Every case in island_guard_chain_refusals.stan keeps its islands: the
+// graph, the write_array graph and the gradient match the build without
+// the merge. Three of the cases reach the merged lowering and say why
+// they were refused.
+static void test_guard_chain_refusals() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const std::string mir =
+      slurp("tests/fixtures/island_guard_chain_refusals.mir");
+  const DataMap data = DataMap::from_json(
+      slurp("tests/fixtures/island_guard_chain_refusals.json"));
+  std::optional<CompiledModel> cm;
+  const auto lines =
+      capture_island_debug([&] { cm.emplace(compile_model(mir, data)); });
+  CompiledModel base = compile_with("STANLI_NO_ISLAND_MERGE", mir, data);
+  std::string got, want;
+  print_graph(got, cm->graph);
+  print_graph(want, base.graph);
+  expect("guard refusals: same graph", got == want);
+  expect("guard refusals: write_array lowered",
+         cm->write_array.has_value() && base.write_array.has_value());
+  if (cm->write_array && base.write_array) {
+    got.clear();
+    want.clear();
+    print_graph(got, cm->write_array->graph);
+    print_graph(want, base.write_array->graph);
+    expect("guard refusals: same write_array graph", got == want);
+  }
+  for (const char* why : {"two names on one slot", "more than six inputs",
+                          "live-in element differs"}) {
+    bool seen = false;
+    for (const std::string& l : lines)
+      seen |= l.find("kept separate") != std::string::npos &&
+              l.find(why) != std::string::npos;
+    expect(std::string("guard refusals: diagnostic ") + why, seen);
+  }
+  const std::vector<std::vector<double>> pts = {{0.5, 1.5, 0.1, -0.2, 0.3},
+                                                {-0.3, 2.0, 0.0, 1.0, -1.0},
+                                                {2.0, 0.5, 0.5, 0.5, 0.5},
+                                                {9.7, 1.0, 0.0, 0.0, 0.0},
+                                                {0.5, -1.0, 0.0, 0.0, 0.0}};
+  expect(
+      "guard refusals: same gradients and rejects",
+      same_guard_runs(run_guard_points(base, pts), run_guard_points(*cm, pts)));
+}
+
+// A merged chain ahead of a loop of densities that the partition fuses:
+// every op outside the islands stays as it was.
+static void test_guard_chain_then_lanes() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const std::string mir = slurp("tests/fixtures/island_guard_chain_lanes.mir");
+  const DataMap data =
+      DataMap::from_json(slurp("tests/fixtures/island_guard_chain_lanes.json"));
+  CompiledModel cm = compile_model(mir, data);
+  CompiledModel base = compile_with("STANLI_NO_ISLAND_MERGE", mir, data);
+  expect("guard lanes: fewer islands", count_opcode(cm.graph, OP_ISLAND) <
+                                           count_opcode(base.graph, OP_ISLAND));
+  std::vector<int> ops, base_ops;
+  for (const Op& op : cm.graph.ops)
+    if (op.opcode != OP_ISLAND) ops.push_back(op.opcode);
+  for (const Op& op : base.graph.ops)
+    if (op.opcode != OP_ISLAND) base_ops.push_back(op.opcode);
+  expect("guard lanes: same ops outside the islands", ops == base_ops);
+  const std::vector<std::vector<double>> pts = {
+      {0.5, 0.5}, {-0.3, 0.2}, {9.7, 1.0}, {20.0, 1.0}, {3.0, 1e-3}};
+  expect(
+      "guard lanes: same gradients and rejects",
+      same_guard_runs(run_guard_points(base, pts), run_guard_points(cm, pts)));
+}
 // A parameter-dependent while loop holding poisson_log_lpmf and log2()
 // against the same terms written outside one, where the flat path unrolls a
 // data-bounded for. The trip count is 2 below zero and 3 above it.
@@ -4133,6 +4375,11 @@ int main() {
 
   test_unsetenv("STANLI_ISLAND_ALWAYS");
   test_live_in_activity();
+  test_guard_chain_merge();
+  test_guard_chain_reject_order();
+  test_guard_chain_zero_seed();
+  test_guard_chain_refusals();
+  test_guard_chain_then_lanes();
   test_select_ternary();
   test_packed_live_ins_carve(7);
   test_packed_live_ins_carve(12);

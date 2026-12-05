@@ -20,8 +20,10 @@
 // renumbering only drops registers nothing names.
 #include <stanli/debug_switch.hpp>
 #include <stanli/builtin_registry.hpp>
+#include <stanli/island.hpp>
 #include <stanli/program.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -260,6 +262,7 @@ bool forward_adjacent_copy_destinations(
   for (size_t i = 0; i < p.code.size(); ++i)
     if (!remove[i]) code.push_back(p.code[i]);
   p.code = std::move(code);
+  p.fast.clear();  // built for the old code
   return true;
 }
 
@@ -428,6 +431,252 @@ void run_elementwise_range(const Program::Instr& I, stan::math::var* reg) {
   run_range(I, reg);
 }
 
+namespace {
+
+// Program::RUN: the opcodes whose scalar rule a run may repeat. None reads
+// `c`, jumps, calls or reads a range.
+bool run_lane_code(Program::Code code) {
+  switch (code) {
+    case Program::ADD:
+    case Program::SUB:
+    case Program::MUL:
+    case Program::DIV:
+    case Program::NEG:
+#define STANLI_RUN_UNARY_CODE(code, fn, reads, pullback) case Program::code:
+      STANLI_PROGRAM_UNARY_LIST(STANLI_RUN_UNARY_CODE)
+#undef STANLI_RUN_UNARY_CODE
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool run_binary_code(Program::Code code) {
+  return code == Program::ADD || code == Program::SUB || code == Program::MUL ||
+         code == Program::DIV;
+}
+
+// A header replaces at least this many dispatches. A run costs one call and
+// a switch on its opcode and fields. With four lanes, that made
+// stanguide_map_rect_logistic's gradient 1-1.5% slower on 2026-12-05
+// (Apple M-series, STANLI_NO_PROGRAM_RUNS against the default); aalto_gpareto's
+// runs of 10 and 12 lanes save about 16%.
+constexpr int kMinProgramRun = 8;
+
+// The lanes of a forward RUN header, ascending, each with the scalar rule
+// over the register file. With Local, dst and a name one cell that no other
+// field of the run touches (fuse_program_runs checks it), so it is held in
+// a local and stored once; only rules that cannot throw get that form,
+// so every earlier lane's write is in the file when a lane throws.
+template <Program::Code C, bool Local>
+void fwd_run_lanes(const Program::Instr& H, double* reg) {
+  const int32_t n = H.c;
+  const int32_t sd = (H.bcast & kRunStepDst) ? 1 : 0;
+  const int32_t sa = (H.bcast & kRunStepA) ? 1 : 0;
+  const int32_t sb = (H.bcast & kRunStepB) ? 1 : 0;
+  int32_t d = H.dst, a = H.a, b = H.b;
+  double acc = Local ? reg[H.dst] : 0.0;
+  for (int32_t k = 0; k < n; ++k) {
+    double& rd = Local ? acc : reg[d];
+    const double& ra = Local ? acc : reg[a];
+    if constexpr (C == Program::ADD || C == Program::SUB || C == Program::MUL ||
+                  C == Program::DIV)
+      program_binary_rule<C>(rd, ra, reg[b]);
+    else
+      program_unary_rule<C>(rd, ra);
+    d += sd;
+    a += sa;
+    b += sb;
+  }
+  if constexpr (Local) reg[H.dst] = acc;
+}
+
+template <Program::Code C>
+void fwd_run_dispatch(const Program::Instr& H, double* reg) {
+  if (H.bcast & kRunLocalDstA)
+    fwd_run_lanes<C, true>(H, reg);
+  else
+    fwd_run_lanes<C, false>(H, reg);
+}
+
+bool run_field_touches(int32_t base, int32_t step, int32_t n, int32_t cell) {
+  const int64_t last = (int64_t)base + (int64_t)step * (n - 1);
+  return cell >= std::min<int64_t>(base, last) &&
+         cell <= std::max<int64_t>(base, last);
+}
+
+// Forward runs over the final code. No lane after the first may be a jump
+// target, so a jump lands on a header or outside every run.
+bool fuse_forward_runs(const Program& p, std::vector<Program::Instr>& fast) {
+  const auto& code = p.code;
+  const size_t n_code = code.size();
+  std::vector<char> target(n_code + 1, 0);
+  for (const auto& I : code)
+    if ((I.code == Program::JZ || I.code == Program::JMP) && I.dst >= 0 &&
+        (size_t)I.dst <= n_code)
+      target[(size_t)I.dst] = 1;
+  bool any = false;
+  for (size_t i = 0; i + 1 < n_code;) {
+    const Program::Instr& h = code[i];
+    if (!run_lane_code(h.code)) {
+      ++i;
+      continue;
+    }
+    const auto same = [&](const Program::Instr& x) {
+      return x.code == h.code && x.len == h.len && x.sub == h.sub &&
+             x.bcast == h.bcast && x.law == h.law;
+    };
+    const Program::Instr& l1 = code[i + 1];
+    const int64_t sd = (int64_t)l1.dst - h.dst;
+    const int64_t sa = (int64_t)l1.a - h.a;
+    const int64_t sb = (int64_t)l1.b - h.b;
+    const auto step_ok = [](int64_t s) { return s == 0 || s == 1; };
+    size_t j = i + 1;
+    if (step_ok(sd) && step_ok(sa) && step_ok(sb))
+      while (j < n_code && !target[j] && same(code[j]) &&
+             (int64_t)code[j].dst - code[j - 1].dst == sd &&
+             (int64_t)code[j].a - code[j - 1].a == sa &&
+             (int64_t)code[j].b - code[j - 1].b == sb)
+        ++j;
+    const int32_t n = static_cast<int32_t>(j - i);
+    if (n < kMinProgramRun) {
+      ++i;
+      continue;
+    }
+    Program::Instr H = h;
+    H.code = Program::RUN;
+    H.sub = static_cast<uint8_t>(h.code);
+    H.bcast = static_cast<uint8_t>((sd ? kRunStepDst : 0) |
+                                   (sa ? kRunStepA : 0) | (sb ? kRunStepB : 0));
+    H.c = n;
+    // An in-place chain `x = x op b[k]`: x may live in a local when b never
+    // names it. Only for the IEEE rules, which cannot throw.
+    const bool binary = run_binary_code(h.code);
+    if ((binary || h.code == Program::NEG) && sd == 0 && sa == 0 &&
+        h.dst == h.a &&
+        !(binary && run_field_touches(h.b, (int32_t)sb, n, h.dst)))
+      H.bcast |= kRunLocalDstA;
+    fast[i] = H;
+    any = true;
+    i = j;
+  }
+  return any;
+}
+
+uint8_t run_step_bits(int64_t step) {
+  return step == 1 ? kRunStepUp : step == -1 ? kRunStepDown : kRunStepZero;
+}
+
+// Adjoint runs over the stored (execution) order. A run never crosses the
+// begin or end of a segment.
+bool fuse_adjoint_runs(const AdjProgram& ap, std::vector<AdjInstr>& fast) {
+  const auto& code = ap.code;
+  const size_t n_code = code.size();
+  std::vector<char> boundary(n_code + 1, 0);
+  for (const auto& segment : ap.segments) {
+    if (segment.begin >= 0 && (size_t)segment.begin <= n_code)
+      boundary[(size_t)segment.begin] = 1;
+    if (segment.end >= 0 && (size_t)segment.end <= n_code)
+      boundary[(size_t)segment.end] = 1;
+  }
+  bool any = false;
+  for (size_t i = 0; i + 1 < n_code;) {
+    const AdjInstr& h = code[i];
+    if (!run_lane_code(h.code) || boundary[i + 1]) {
+      ++i;
+      continue;
+    }
+    const auto same = [&](const AdjInstr& x) {
+      return x.code == h.code && x.len == h.len && x.sub == h.sub &&
+             x.bcast == h.bcast && x.mask == h.mask;
+    };
+    const AdjInstr& l1 = code[i + 1];
+    const int64_t s[6] = {(int64_t)l1.dst - h.dst, (int64_t)l1.a - h.a,
+                          (int64_t)l1.b - h.b,     (int64_t)l1.vd - h.vd,
+                          (int64_t)l1.va - h.va,   (int64_t)l1.vb - h.vb};
+    bool steps_ok = true;
+    for (int64_t step : s) steps_ok &= step >= -1 && step <= 1;
+    size_t j = i + 1;
+    if (steps_ok)
+      while (j < n_code && !boundary[j] && same(code[j]) &&
+             (int64_t)code[j].dst - code[j - 1].dst == s[0] &&
+             (int64_t)code[j].a - code[j - 1].a == s[1] &&
+             (int64_t)code[j].b - code[j - 1].b == s[2] &&
+             (int64_t)code[j].vd - code[j - 1].vd == s[3] &&
+             (int64_t)code[j].va - code[j - 1].va == s[4] &&
+             (int64_t)code[j].vb - code[j - 1].vb == s[5])
+        ++j;
+    const int32_t n = static_cast<int32_t>(j - i);
+    if (n < kMinProgramRun) {
+      ++i;
+      continue;
+    }
+    AdjInstr H = h;
+    H.code = Program::RUN;
+    H.sub = static_cast<uint8_t>(h.code);
+    H.mask = static_cast<uint8_t>(
+        run_step_bits(s[0]) | (run_step_bits(s[1]) << 2) |
+        (run_step_bits(s[2]) << 4) | (run_step_bits(s[3]) << 6));
+    H.bcast =
+        static_cast<uint8_t>(run_step_bits(s[4]) | (run_step_bits(s[5]) << 2));
+    H.c = n;
+    // One adjoint cell that only some fields name may live in a local. The
+    // fields a rule touches are dst and a, and b for a binary rule.
+    const bool binary = run_binary_code(h.code);
+    const int32_t sd = (int32_t)s[0], sa = (int32_t)s[1], sb = (int32_t)s[2];
+    if (sd == 0 && sa == 0 && h.dst == h.a &&
+        !(binary && run_field_touches(h.b, sb, n, h.dst))) {
+      H.bcast |= kRunLocalDst | kRunLocalA;
+    } else if (binary && sb == 0 && !run_field_touches(h.dst, sd, n, h.b) &&
+               !run_field_touches(h.a, sa, n, h.b)) {
+      H.bcast |= kRunLocalB;
+    } else if (sa == 0 && !run_field_touches(h.dst, sd, n, h.a) &&
+               !(binary && run_field_touches(h.b, sb, n, h.a))) {
+      H.bcast |= kRunLocalA;
+    }
+    fast[i] = H;
+    any = true;
+    i = j;
+  }
+  return any;
+}
+
+}  // namespace
+
+__attribute__((noinline)) void run_program_run(const Program::Instr& H,
+                                               double* reg) {
+  switch (static_cast<Program::Code>(H.sub)) {
+    case Program::ADD:
+      return fwd_run_dispatch<Program::ADD>(H, reg);
+    case Program::SUB:
+      return fwd_run_dispatch<Program::SUB>(H, reg);
+    case Program::MUL:
+      return fwd_run_dispatch<Program::MUL>(H, reg);
+    case Program::DIV:
+      return fwd_run_dispatch<Program::DIV>(H, reg);
+    case Program::NEG:
+      return fwd_run_dispatch<Program::NEG>(H, reg);
+#define STANLI_RUN_UNARY(code, fn, reads, pullback) \
+  case Program::code:                               \
+    return fwd_run_lanes<Program::code, false>(H, reg);
+      STANLI_PROGRAM_UNARY_LIST(STANLI_RUN_UNARY)
+#undef STANLI_RUN_UNARY
+    default:
+      throw std::logic_error("run_program_run: opcode outside the run list");
+  }
+}
+
+void fuse_program_runs(IslandProg& p) {
+  p.fast.clear();
+  p.adj.fast.clear();
+  if (debug_env("STANLI_NO_PROGRAM_RUNS") || debug_env("STANLI_NO_NATIVE_ADJ"))
+    return;
+  std::vector<Program::Instr> fast = p.code;
+  if (fuse_forward_runs(p, fast)) p.fast = std::move(fast);
+  std::vector<AdjInstr> adj_fast = p.adj.code;
+  if (fuse_adjoint_runs(p.adj, adj_fast)) p.adj.fast = std::move(adj_fast);
+}
+
 std::vector<std::pair<int, int>> used_program_inputs(
     const Program& p, const std::vector<std::pair<int, int>>& inputs) {
   for (const auto& instr : p.code)
@@ -566,6 +815,7 @@ bool sink_program_fills(Program& p) {
     code.push_back(I);
   }
   p.code = std::move(code);
+  p.fast.clear();  // built for the old code
   return true;
 }
 
@@ -752,6 +1002,7 @@ bool elide_acyclic_program_constants(Program& p) {
   for (auto& I : code)
     if (branches(I.code)) I.dst = new_pc[(size_t)I.dst];
   p.code = std::move(code);
+  p.fast.clear();  // built for the old code
   return true;
 }
 
@@ -800,6 +1051,7 @@ bool elide_program_dead_constants(Program& p) {
   for (auto& I : code)
     if (branches(I.code)) I.dst = new_pc[(size_t)I.dst];
   p.code = std::move(code);
+  p.fast.clear();  // built for the old code
   return true;
 }
 
@@ -1054,6 +1306,7 @@ bool propagate_program_copies(Program& p,
   for (auto& I : code)
     if (branches(I.code)) I.dst = new_pc[(size_t)I.dst];
   p.code = std::move(code);
+  p.fast.clear();  // built for the old code
   return true;
 }
 
@@ -1276,6 +1529,7 @@ bool compact_program_gated(Program& p, std::vector<std::pair<int, int>>& seeded,
     code.push_back(I);
   }
   p.code = std::move(code);
+  p.fast.clear();  // built for the old code
   for (int& reg : p.out_regs) reg = map[(size_t)reg];
   for (auto& s : seeded)
     if (s.second > 0) s.first = map[(size_t)s.first];

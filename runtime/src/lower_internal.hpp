@@ -2106,6 +2106,23 @@ struct Lowering {
   }
   // `if (<not known while building the graph>) ... else ...`
   void lower_runtime_ifelse(const mir::Stmt& s);
+  // Emit a compiled region's island and bind its live-outs and target term.
+  void commit_island_region(const std::shared_ptr<IslandProg>& prog,
+                            const IslandRegion& reg);
+  // What lower_runtime_ifelse compiled for a statement, while a guard chain
+  // listens (runtime_island_log).
+  struct RuntimeIsland {
+    const mir::Stmt* stmt = nullptr;
+    std::shared_ptr<IslandProg> prog;
+    IslandRegion reg;
+    bool emitted = false;
+  };
+  std::vector<RuntimeIsland>* runtime_island_log = nullptr;
+  // Guard-chain merge (lower_stmt.cpp): whether body[i] and body[i + 1] can
+  // start a chain, and the lowering of the chain that starts at body[i].
+  bool guard_chain_candidate(const std::vector<mir::Stmt>& body, size_t i);
+  Flow lower_guard_chain(const std::vector<mir::Stmt>& body, size_t i,
+                         size_t* next);
 
   // `<not known while building the graph> ? a : b`
   Val lower_runtime_ternary(const mir::Expr& e);
@@ -2985,8 +3002,19 @@ struct Lowering {
   }
   // Lowers `body` in order up to the first statement that leaves it.
   Flow lower_stmts(const std::vector<mir::Stmt>& body) {
-    for (const auto& s : body)
-      if (const Flow flow = lower_stmt(s); flow != Flow::Next) return flow;
+    for (size_t i = 0; i < body.size();) {
+      if (guard_chain_candidate(body, i)) {
+        size_t next = i + 1;
+        if (const Flow flow = lower_guard_chain(body, i, &next);
+            flow != Flow::Next)
+          return flow;
+        i = next;
+        continue;
+      }
+      if (const Flow flow = lower_stmt(body[i]); flow != Flow::Next)
+        return flow;
+      ++i;
+    }
     return Flow::Next;
   }
   // A section's own statements: nothing encloses them to break out of or

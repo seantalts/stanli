@@ -109,6 +109,14 @@ bool compact_island_gated(IslandProg& p, bool enable_destination_forwarding);
 // leaves p untouched and keeps the replay.
 bool gen_adjoint(IslandProg& p, bool keep_every_clear = false);
 
+// Fill p.fast and p.adj.fast with RUN headers over runs of at least four
+// identical scalar instructions (ADD, SUB, MUL, DIV, NEG and the unary list)
+// whose registers move by a constant step. Clears both first; leaves them
+// empty when no run forms. gen_adjoint calls it on success, and a pass that
+// rewrites code afterwards calls it again. STANLI_NO_PROGRAM_RUNS and
+// STANLI_NO_NATIVE_ADJ leave both empty.
+void fuse_program_runs(IslandProg& p);
+
 // Evaluate on T = double (forward) or stan::math::var (backward replay,
 // inside the caller's nested_rev_autodiff). The register file is reused
 // by the caller, which owns its lifetime.

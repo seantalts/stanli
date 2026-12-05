@@ -1610,6 +1610,59 @@ directions read one instruction at a time and decide what to do with it,
 where CmdStan's compiler has inlined the equivalent straight into the
 model's machine code.
 
+### Instruction runs (`program.cpp`, disable: `STANLI_NO_PROGRAM_RUNS=1`)
+
+After `gen_adjoint`, `fuse_program_runs` looks for at least eight
+consecutive instructions with the same opcode whose fields move by a fixed
+step: elementwise `ADD`, `SUB`, `MUL`, `DIV`, `NEG` and the scalar unary
+list in the forward, and their adjoint rules in the backward. It writes a
+`RUN` header over the first instruction of each such stretch in a copy of
+the code (`Program::fast` and `AdjProgram::fast`), and the interpreters
+then run the whole stretch in one loop. Every index stays where it was, so
+jump targets and checkpoint segments need no remapping, and the canonical
+`code` that every other pass reads stays as it was. A run never starts or
+continues across a jump target or a segment boundary. Each lane runs the
+same rule template as the one-instruction case, in the same order, on the
+same cells, so values, adjoints and exceptions keep their bits; a throwing
+lane leaves the earlier lanes' writes in place, as before. When a chain
+accumulates into one cell, the loop keeps that cell in a local and stores
+it after each lane. In the forward it does so only for the IEEE operations,
+which cannot throw.
+
+With runs of four lanes, `stanguide_map_rect_logistic` was 1-1.5% slower,
+so a run needs eight. In the corpus, `dump_islands` then shows runs only
+in `aalto_gpareto`. On 2026-12-05, in four alternating pairs against main's
+runtime (`f6df3de1`), its warm gradient went from 375-385 ns to 320-326 ns
+(0.69-0.70x to 0.81-0.82x of CmdStan). `ch14_m14_8` also got about 9%
+faster with an unchanged program; the rewritten single-instruction cases of
+the interpreters are the likely cause, which was not verified.
+
+### Guard-chain merge (`lower_stmt.cpp`, disable: `STANLI_NO_ISLAND_MERGE=1`)
+
+Argument checks such as `if (b <= 0) reject(...)` each compile to their own
+island in front of the branchy density that follows them. When at least
+two such guards come in a row, followed by an `if` that rejects in one arm,
+`lower_guard_chain` lowers them once as separate statements, then rolls
+the lowering back and lowers them again as one statement. It keeps the
+merged island only when the check proves that the result is the same
+program: every piece of the merged adjoint must match the adjoint of the
+separate statement, instruction for instruction, with one consistent map
+of cells and registers. The check also refuses an active live-in that the
+chain writes, more than six inputs, two names on one slot, and different
+live-outs. Otherwise it restores the snapshot and lowers the statements
+separately as before; `STANLI_DEBUG_ISLAND` prints the reason. This is a
+rollback rather than a refusal mode inside `lower_island`, because the
+folds that `lower_island` applies cannot be undone in place.
+
+A merged island counts as having an effect, so every pass treats it as
+one: CSE never merges islands, dead-code removal keeps every op that has a
+payload, and constant folding and partitioning treat effectful islands as
+barriers. No corpus model merges today. `aalto_gpareto`'s chain is refused
+("two cells share a merged cell"): a reject in the merged program turns
+off copy propagation, and the `MOV` that stays would add a `0.0 + t` step
+that can change the sign of a zero. An unchecked merge measured 256-259 ns
+(1.00-1.02x of CmdStan), so this remains open.
+
 ## Native symmetric eigendecomposition pullbacks (`matrix_fns.cpp`)
 
 Stan Math's reverse overloads for `eigenvalues_sym` and `eigenvectors_sym`
@@ -2115,6 +2168,8 @@ Islands and register programs:
 | `STANLI_NO_NATIVE_ADJ` | replay islands and regions under stan-math's autodiff instead of running a generated backward | `island.cpp`, `lower_stmt.cpp` |
 | `STANLI_NO_PROGRAM_DEST_FORWARD` | do not redirect a producer to write the destination of the copy that follows it | `program.cpp`, `island.cpp` |
 | `STANLI_NO_FILL_SINK` | do not delay a constant fill until a path reads it | `program.cpp` |
+| `STANLI_NO_PROGRAM_RUNS` | run every register-program instruction on its own instead of in fused runs | `program.cpp` |
+| `STANLI_NO_ISLAND_MERGE` | keep each statement of a guard chain in its own island | `lower_stmt.cpp` |
 | `STANLI_NO_CFG_DEAD_CONSTANTS` | do not remove unreachable instructions and constant stores that are overwritten before any read | `program.cpp` |
 | `STANLI_NO_COPY_PROP` | turn off copy propagation in register programs | `program.cpp` |
 | `STANLI_NO_NATIVE_MATH` | compile `erfc`, `log1p`, `log1m_exp` and `inv_square` as calls to the graph's kernels, with no register-program instruction of their own | `mir_prog.hpp` |

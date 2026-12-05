@@ -57,8 +57,29 @@ struct AdjInstr {
   int32_t vd = 0, va = 0, vb = 0, vc = 0;
 };
 
+// An adjoint RUN header (see Program::RUN) packs a 2-bit step for each of
+// dst, a, b, vd (in `mask`) and va, vb (in the low bits of `bcast`):
+// kRunStepZero, kRunStepUp (+1 per lane) or kRunStepDown (-1 per lane).
+// The high bits of `bcast` name the fields that share one adjoint cell no
+// other field of the run touches, so the runner may hold that cell in a
+// local: kRunLocalB, kRunLocalA, or kRunLocalDst | kRunLocalA for an
+// in-place chain. `c` is the lane count and `len` is the lanes' own.
+inline constexpr uint8_t kRunStepZero = 0;
+inline constexpr uint8_t kRunStepUp = 1;
+inline constexpr uint8_t kRunStepDown = 2;
+inline constexpr uint8_t kRunLocalDst = 1u << 4;
+inline constexpr uint8_t kRunLocalA = 1u << 5;
+inline constexpr uint8_t kRunLocalB = 1u << 6;
+
+inline constexpr int32_t run_step_value(uint32_t bits) {
+  return bits == kRunStepUp ? 1 : bits == kRunStepDown ? -1 : 0;
+}
+
 struct AdjProgram {
   std::vector<AdjInstr> code;  // in reverse execution order
+  // The execution form of `code` with RUN headers, as Program::fast is for
+  // the forward; empty when there is no run.
+  std::vector<AdjInstr> fast;
   struct Segment {
     int begin, end;
   };
