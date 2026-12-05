@@ -1878,10 +1878,32 @@ only the copy of the selected cells. Caching
 its warm gradient about 50% slower (1.17 ms to 1.76 ms). The read still
 counts as invariant for later readers.
 
+After the first successful replay of a frozen stream, its scalar kernel
+calls run as micro-ops (`build_stream_micros` in `structured_loop.cpp`).
+The forward of `ADD`, `SUB`, `MUL`, `DIV`, `NEG`, `SQUARE`, `SQRT`, `EXPV`,
+`COMPARE` and the scalar unary list becomes one step built from the
+kernel's `fwd_micro`, and `GuardIf` checks join the same runs. The backward
+uses each kernel's `cached_micro`, the description that the executor's
+fused backward already uses. Every other instruction keeps its place
+between runs, so the same operations run in the same order on the same
+cells, and values and gradients keep their bits. One exception is known:
+the sign bit of a NaN adjoint can differ between a kernel's backward and
+its `cached_micro` for some unary and CDF kernels. `tests/test_micro.cpp`
+lists them, the cause is not verified, and the executor's fused backward
+has the same property. None of these opcodes fuses in the backward of a
+corpus loop model. A call stays a kernel call when its node or
+table entry has a replaced forward or backward, when it has a second
+output or dynamic lengths, or, in the backward, when an operand's adjoint
+is an import. A run needs two micro-ops. On 2026-12-05, in two
+alternating pairs against main's runtime (`ca15a1bd`), this took
+`cm_invgaussian` from 0.76-0.77x to 1.13-1.15x of CmdStan and
+`mlumr_survival_mspline_relaxed` from 0.98x to 1.30x.
+
 | switch | effect | source |
 | --- | --- | --- |
 | `STANLI_STRUCTURED_LOOPS=0` / `=1` / `=force` | retain no loops / prefer retaining loops / retain every loop; `auto` or unset is the default policy | `lower.cpp` |
 | `STANLI_NO_STRUCTURED_REPLAY=1` | walk the control tree on every evaluation | `structured_loop.cpp` |
+| `STANLI_NO_STRUCTURED_MICRO=1` | replay every call of a frozen stream as a kernel call instead of micro-ops | `structured_loop.cpp` |
 | `STANLI_NO_STRUCTURED_CELL_CONSTANTS=1` | disable the per-cell data proof for updated containers | `structured_loop.cpp` |
 | `STANLI_STRUCTURED_FRAMES=0` / `=1` | disable frames / force them on eligible plans | `structured_loop.cpp` |
 | `STANLI_NO_STRUCTURED_FRAME_INSTANCE=1` | record every frame instead of building repeated frames from a template | `structured_loop.cpp` |

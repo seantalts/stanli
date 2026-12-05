@@ -5,6 +5,7 @@
 #define STANLI_KERNEL_TYPES_HPP
 
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -295,6 +296,108 @@ inline BwdMicro bwd_micro(uint8_t kind, double* dst, const double* seed,
 // its order, and returns true; returns false and appends nothing when the
 // backward is not of that form.
 using CachedMicroFn = bool (*)(const KernelCtx&, std::vector<BwdMicro>&);
+
+// OP_COMPARE's scalar rule. Variants 6-8 test only `a`.
+inline bool compare_values(uint8_t variant, double a, double b) {
+  switch (variant) {
+    case 0:
+      return a < b;
+    case 1:
+      return a <= b;
+    case 2:
+      return a > b;
+    case 3:
+      return a >= b;
+    case 4:
+      return a == b;
+    case 5:
+      return a != b;
+    case 6:
+      return a == 0;
+    case 7:
+      return std::isnan(a);
+    case 8:
+      return std::isinf(a);
+    default:
+      throw std::logic_error("invalid comparison variant");
+  }
+}
+inline constexpr uint8_t kCompareVariantCount = 9;
+
+// One scalar forward step of a kernel whose scalar path is a single IEEE
+// operation, a comparison, or one call of the scalar function that the
+// kernel itself applies per element. The retained loop's frozen stream runs
+// runs of them in place of kernel calls.
+enum FwdMicroKind : uint8_t {
+  kFwdAdd,
+  kFwdSub,
+  kFwdMul,
+  kFwdDiv,
+  kFwdNeg,
+  kFwdSquare,
+  kFwdSqrt,
+  kFwdCompare,  // aux = the op's variant
+  kFwdFn1,      // *out = fn(*a)
+  kFwdGuardIf,  // aux = the recorded decision; a = the condition cell
+};
+
+struct FwdMicro {
+  double* out;
+  const double* a;
+  union {
+    const double* b;
+    double (*fn)(double);
+  };
+  uint16_t opcode;  // for diagnostics
+  uint8_t kind;
+  uint8_t aux;
+};
+static_assert(sizeof(void*) != 8 || sizeof(FwdMicro) == 32, "FwdMicro grew");
+
+// Runs [m, end) in order. Returns false at the first guard whose condition
+// no longer has its recorded decision; earlier steps have already run.
+inline bool run_fwd_micros(const FwdMicro* m, const FwdMicro* end) {
+  for (; m != end; ++m) {
+    switch (m->kind) {
+      case kFwdAdd:
+        *m->out = *m->a + *m->b;
+        break;
+      case kFwdSub:
+        *m->out = *m->a - *m->b;
+        break;
+      case kFwdMul:
+        *m->out = *m->a * *m->b;
+        break;
+      case kFwdDiv:
+        *m->out = *m->a / *m->b;
+        break;
+      case kFwdNeg:
+        *m->out = -*m->a;
+        break;
+      case kFwdSquare:
+        *m->out = *m->a * *m->a;
+        break;
+      case kFwdSqrt:
+        *m->out = std::sqrt(*m->a);
+        break;
+      case kFwdCompare:
+        *m->out = compare_values(m->aux, *m->a, *m->b) ? 1 : 0;
+        break;
+      case kFwdFn1:
+        *m->out = m->fn(*m->a);
+        break;
+      case kFwdGuardIf:
+        if ((*m->a != 0.0) != (m->aux != 0)) return false;
+        break;
+    }
+  }
+  return true;
+}
+
+// Writes the micro-op that computes this length-1 context's forward exactly
+// and returns true; returns false when the forward is not of that form. It
+// decides from lengths, variant and the number of inputs, never from values.
+using CachedFwdMicroFn = bool (*)(const KernelCtx&, FwdMicro&);
 
 }  // namespace stanli
 

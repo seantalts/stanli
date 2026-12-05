@@ -1146,10 +1146,24 @@ struct Kernel {
   // Unclassified is intentional: missing metadata never proves tape freedom.
   const char* derivative_mechanism = "unclassified";
   CachedMicroFn cached_micro = nullptr;
+  // The scalar forward as one micro-op (kernel_types.hpp); null for none.
+  CachedFwdMicroFn fwd_micro = nullptr;
+  // The forward and backward that fwd_micro and cached_micro describe. A
+  // caller that replaces only `forward` or `backward` in a copy of an entry
+  // keeps the old description; comparing these exposes the mismatch.
+  void (*fwd_micro_forward)(KernelCtx&) = nullptr;
+  void (*cached_micro_backward)(KernelCtx&) = nullptr;
 };
 
 inline Kernel with_cached_micro(Kernel k, CachedMicroFn micro) {
   k.cached_micro = micro;
+  k.cached_micro_backward = k.backward;
+  return k;
+}
+
+inline Kernel with_fwd_micro(Kernel k, CachedFwdMicroFn micro) {
+  k.fwd_micro = micro;
+  k.fwd_micro_forward = k.forward;
   return k;
 }
 

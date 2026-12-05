@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -9503,6 +9504,337 @@ static void select_in_loop_test() {
   }
 }
 
+// ---- micro-ops in the frozen stream
+// ------------------------------------------ structured_micro's loop replays
+// its scalar calls as micro-ops from the second evaluation of a stream (the
+// backward) and the third (the forward). Every case compares bits with
+// STANLI_NO_STRUCTURED_MICRO, which runs the same stream as kernel calls, and
+// often with STANLI_NO_STRUCTURED_REPLAY.
+
+// y spans both arms of `z > 0` at the points below.
+static const std::vector<double> kMicroY = {-6, -3, -1.2, 0.3, 0.7, 2, 4, 7, 9};
+// Unconstrained mu, log(sigma), a, c.
+static const std::vector<double> kMicroPoint = {.2, 0, .3, .1};
+static const std::vector<double> kMicroNearby = {.21, .01, .29, .12};
+// Moves w, and so the sign of z on several trips.
+static const std::vector<double> kMicroFlipped = {3, 0, .3, .1};
+// c * r < -1: log1p rejects on every trip, with the guards of kMicroPoint.
+static const std::vector<double> kMicroRejected = {.2, 0, .3, -2};
+
+static CompiledModel micro_model(const std::vector<double>& y) {
+  DataMap data;
+  data.set_int("N", static_cast<int>(y.size()));
+  data.set_real_array("y", y);
+  return compile_fixture("structured_micro", std::move(data), Mode::Force);
+}
+
+static Executor micro_executor(const CompiledModel& model, const char* flag,
+                               bool diagnosed = false) {
+  if (flag) test_setenv(flag, "1");
+  if (diagnosed) test_setenv("STANLI_STRUCTURED_LOOP_DIAGNOSTICS", "1");
+  Executor executor(model.graph);
+  if (flag) test_unsetenv(flag);
+  if (diagnosed) test_unsetenv("STANLI_STRUCTURED_LOOP_DIAGNOSTICS");
+  model.bind(executor);
+  return executor;
+}
+
+struct MicroResult {
+  bool threw = false;
+  std::string error;
+  double value = 0;
+  std::vector<double> gradient;
+};
+
+static MicroResult micro_gradient(Executor& executor,
+                                  const std::vector<double>& point) {
+  MicroResult result;
+  std::copy(point.begin(), point.end(), executor.params_data());
+  result.gradient.assign(point.size(), 0.0);
+  try {
+    result.value = executor.gradient(result.gradient.data());
+  } catch (const std::exception& error) {
+    result.threw = true;
+    result.error = std::string(typeid(error).name()) + ": " + error.what();
+  }
+  return result;
+}
+
+static bool same_bits(const MicroResult& a, const MicroResult& b) {
+  if (a.threw || b.threw) return a.threw == b.threw && a.error == b.error;
+  return std::memcmp(&a.value, &b.value, sizeof(double)) == 0 &&
+         a.gradient.size() == b.gradient.size() &&
+         std::memcmp(a.gradient.data(), b.gradient.data(),
+                     a.gradient.size() * sizeof(double)) == 0;
+}
+
+// The forward and backward fused counts of `opcode` in a micro_opcodes line
+// (calls/fused/calls/fused), or {0, 0} if it is absent.
+static std::pair<size_t, size_t> micro_fused(const std::string& diagnostics,
+                                             const std::string& opcode) {
+  const size_t at = diagnostics.find(" " + opcode + "=");
+  if (at == std::string::npos) return {0, 0};
+  size_t fields[4] = {};
+  std::istringstream in(diagnostics.substr(at + opcode.size() + 2));
+  char slash = 0;
+  in >> fields[0] >> slash >> fields[1] >> slash >> fields[2] >> slash >>
+      fields[3];
+  return {fields[1], fields[3]};
+}
+
+static void micro_replay_parity_test() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const auto model = micro_model(kMicroY);
+  check(retained(model) != nullptr, "micro fixture retains OP_LOOP");
+  Executor fused = micro_executor(model, nullptr, true);
+  Executor generic = micro_executor(model, "STANLI_NO_STRUCTURED_MICRO");
+  Executor walked = micro_executor(model, "STANLI_NO_STRUCTURED_REPLAY");
+  std::string diagnostics;
+  for (const auto* point : {&kMicroPoint, &kMicroNearby, &kMicroPoint}) {
+    for (int evaluation = 1; evaluation <= 5; ++evaluation) {
+      stanli_test::StdoutCapture captured(stderr);
+      const MicroResult a = micro_gradient(fused, *point);
+      diagnostics += captured.finish();
+      const MicroResult b = micro_gradient(generic, *point);
+      const MicroResult c = micro_gradient(walked, *point);
+      check(!a.threw, "micro parity point is valid");
+      check(same_bits(a, b), "micro-ops match generic stream calls bitwise");
+      check(same_bits(a, c), "micro-ops match the tree walk bitwise");
+    }
+  }
+  check(reported_field(diagnostics, "fwd_fused=") > 0,
+        "micro parity fuses forward calls");
+  check(reported_field(diagnostics, "bwd_fused=") > 0,
+        "micro parity fuses backward calls");
+  for (const char* opcode :
+       {"OP_ADD", "OP_SUB", "OP_MUL", "OP_NEG", "OP_DIV", "OP_SQUARE",
+        "OP_SQRT", "OP_LOG1P", "OP_ERFC", "OP_COMPARE"}) {
+    const bool fused_forward = micro_fused(diagnostics, opcode).first > 0;
+    if (!fused_forward) std::printf("  opcode %s\n", opcode);
+    check(fused_forward, "micro parity fuses the forward of each opcode");
+  }
+  for (const char* opcode : {"OP_ADD", "OP_SUB", "OP_MUL", "OP_LOG1P"}) {
+    const bool fused_backward = micro_fused(diagnostics, opcode).second > 0;
+    if (!fused_backward) std::printf("  opcode %s\n", opcode);
+    check(fused_backward, "micro parity fuses the backward of each opcode");
+  }
+}
+
+static void micro_guard_flip_test() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const auto model = micro_model(kMicroY);
+  Executor fused = micro_executor(model, nullptr, true);
+  Executor generic = micro_executor(model, "STANLI_NO_STRUCTURED_MICRO");
+  for (int evaluation = 0; evaluation < 3; ++evaluation)
+    check(same_bits(micro_gradient(fused, kMicroPoint),
+                    micro_gradient(generic, kMicroPoint)),
+          "guard flip warm-up matches");
+  stanli_test::StdoutCapture flip_capture(stderr);
+  const MicroResult flipped = micro_gradient(fused, kMicroFlipped);
+  const std::string flip = flip_capture.finish();
+  check(same_bits(flipped, micro_gradient(generic, kMicroFlipped)),
+        "a failed fused guard records the new path");
+  check(reported_field(flip, "replay=") == 0,
+        "a failed fused guard does not replay");
+  check(reported_field(flip, "respecialized=") == 1,
+        "a failed fused guard respecializes once");
+  stanli_test::StdoutCapture again_capture(stderr);
+  for (int evaluation = 0; evaluation < 3; ++evaluation)
+    check(same_bits(micro_gradient(fused, kMicroFlipped),
+                    micro_gradient(generic, kMicroFlipped)),
+          "the new stream matches after a guard flip");
+  const std::string again = again_capture.finish();
+  check(reported_field(again, "fwd_fused=") > 0 &&
+            reported_field(again, "bwd_fused=") > 0,
+        "the new stream is fused again");
+}
+
+static Kernel micro_saved_mul;
+static size_t micro_mul_forwards = 0, micro_mul_backwards = 0;
+static void counting_mul_forward(KernelCtx& context) {
+  ++micro_mul_forwards;
+  micro_saved_mul.forward(context);
+}
+static void counting_mul_backward(KernelCtx& context) {
+  ++micro_mul_backwards;
+  micro_saved_mul.backward(context);
+}
+
+// Each evaluation's MUL kernel calls, with and without micro-ops.
+static void check_mul_counts(const CompiledModel& model, const char* name) {
+  Executor fused = micro_executor(model, nullptr);
+  Executor generic = micro_executor(model, "STANLI_NO_STRUCTURED_MICRO");
+  for (int evaluation = 1; evaluation <= 5; ++evaluation) {
+    micro_mul_forwards = micro_mul_backwards = 0;
+    const MicroResult a = micro_gradient(fused, kMicroPoint);
+    const size_t forwards = micro_mul_forwards, backwards = micro_mul_backwards;
+    micro_mul_forwards = micro_mul_backwards = 0;
+    const MicroResult b = micro_gradient(generic, kMicroPoint);
+    check(same_bits(a, b), name);
+    check(forwards > 0 && forwards == micro_mul_forwards, name);
+    check(backwards > 0 && backwards == micro_mul_backwards, name);
+  }
+}
+
+static void micro_swapped_kernel_test() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  micro_saved_mul = *find_kernel(OP_MUL);
+  {
+    // A copy of the table entry keeps fwd_micro and cached_micro; they
+    // describe the old forward and backward and must not replace the calls.
+    Kernel replacement = micro_saved_mul;
+    replacement.forward = counting_mul_forward;
+    replacement.backward = counting_mul_backward;
+    ScopedKernelOverride overridden(OP_MUL, replacement);
+    check_mul_counts(micro_model(kMicroY),
+                     "a replaced table entry runs every MUL call");
+  }
+  {
+    // Only the loop's nodes change; the table keeps the registered MUL.
+    auto model = micro_model(kMicroY);
+    auto* plan = const_cast<StructuredLoop*>(retained(model));
+    size_t replaced = 0;
+    for (size_t op = 0; plan && op < plan->body.ops.size(); ++op) {
+      if (plan->body.ops[op].opcode != OP_MUL) continue;
+      Node* node = find_call(plan->root, static_cast<int>(op));
+      if (!node) continue;
+      node->forward = counting_mul_forward;
+      node->backward = counting_mul_backward;
+      ++replaced;
+    }
+    check(replaced > 0, "micro fixture has MUL nodes in its loop");
+    check_mul_counts(model, "replaced nodes run every MUL call");
+  }
+}
+
+static void micro_exception_test() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const auto model = micro_model(kMicroY);
+  Executor fused = micro_executor(model, nullptr, true);
+  Executor generic = micro_executor(model, "STANLI_NO_STRUCTURED_MICRO");
+  MicroResult valid;
+  for (int evaluation = 0; evaluation < 3; ++evaluation)
+    valid = micro_gradient(fused, kMicroPoint);
+  for (int evaluation = 0; evaluation < 3; ++evaluation)
+    (void)micro_gradient(generic, kMicroPoint);
+  stanli_test::StdoutCapture captured(stderr);
+  const MicroResult a = micro_gradient(fused, kMicroRejected);
+  const std::string diagnostics = captured.finish();
+  const MicroResult b = micro_gradient(generic, kMicroRejected);
+  check(a.threw && b.threw, "log1p below -1 throws from the stream");
+  check(a.error == b.error, "a fused log1p throws the same exception");
+  check(diagnostics.find("replay=1") == std::string::npos,
+        "the rejecting evaluation stops inside the replay");
+  const MicroResult after = micro_gradient(fused, kMicroPoint);
+  check(same_bits(after, micro_gradient(generic, kMicroPoint)),
+        "the evaluation after a rejection matches");
+  check(same_bits(after, valid), "the evaluation after a rejection repeats");
+}
+
+static void micro_special_values_test() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double tiny = std::numeric_limits<double>::denorm_min();
+  // Finite data keeps most results finite, so a wrong operation shows; the
+  // non-finite data makes infinite and NaN values and adjoints.
+  const std::vector<std::vector<double>> data = {
+      {0.0, -0.0, tiny, -tiny, 1e308, -1e308, -2, 3},
+      {0.0, inf, -inf, nan, -nan, 1, -1}};
+  const std::vector<std::vector<double>> points = {kMicroPoint,
+                                                   {-0.0, 0.0, 0.0, tiny},
+                                                   {1e300, -700, -1e300, -0.0},
+                                                   {-1e-310, 700, 2.5, 1e-300},
+                                                   {.2, 0, -tiny, inf},
+                                                   {nan, 0, .3, .1}};
+  for (const auto& y : data) {
+    const auto model = micro_model(y);
+    Executor fused = micro_executor(model, nullptr);
+    Executor generic = micro_executor(model, "STANLI_NO_STRUCTURED_MICRO");
+    Executor walked = micro_executor(model, "STANLI_NO_STRUCTURED_REPLAY");
+    for (const auto& point : points)
+      for (int evaluation = 0; evaluation < 4; ++evaluation) {
+        const MicroResult a = micro_gradient(fused, point);
+        check(same_bits(a, micro_gradient(generic, point)),
+              "special values match generic stream calls bitwise");
+        check(same_bits(a, micro_gradient(walked, point)),
+              "special values match the tree walk bitwise");
+      }
+  }
+}
+
+static void micro_adjoint_call_and_reuse_test() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const auto model = micro_model(kMicroY);
+  Executor fused = micro_executor(model, nullptr, true);
+  Executor generic = micro_executor(model, "STANLI_NO_STRUCTURED_MICRO");
+  std::string diagnostics;
+  for (int evaluation = 0; evaluation < 4; ++evaluation) {
+    stanli_test::StdoutCapture captured(stderr);
+    const MicroResult a = micro_gradient(fused, kMicroNearby);
+    diagnostics += captured.finish();
+    check(same_bits(a, micro_gradient(generic, kMicroNearby)),
+          "fused invariant chain and reused primals match");
+  }
+  check(reported_field(diagnostics, "reused_primal_cells=") > 0,
+        "micro fixture reuses primal cells");
+  check(reported_field(diagnostics, "bwd_adjoint_calls_fused=") > 0,
+        "an invariant active chain replays as micro-ops");
+  check(reported_field(diagnostics, "bwd_reused_primals_fused=") > 0,
+        "a call with a reused primal replays as micro-ops");
+}
+
+static void micro_diagnostics_test() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const auto model = micro_model(kMicroY);
+  test_setenv("STANLI_NO_STRUCTURED_MICRO", "1");
+  Executor generic = diagnosed_executor(model.graph);
+  test_unsetenv("STANLI_NO_STRUCTURED_MICRO");
+  model.bind(generic);
+  Executor fused = diagnosed_executor(model.graph);
+  model.bind(fused);
+  for (int evaluation = 1; evaluation <= 4; ++evaluation) {
+    stanli_test::StdoutCapture a_capture(stderr);
+    (void)micro_gradient(fused, kMicroPoint);
+    const std::string a = a_capture.finish();
+    stanli_test::StdoutCapture b_capture(stderr);
+    (void)micro_gradient(generic, kMicroPoint);
+    const std::string b = b_capture.finish();
+    for (const char* field :
+         {"replay=", "instructions=", "guards=", "cells=", "backward="})
+      check(reported_field(a, field) == reported_field(b, field),
+            "micro-ops keep the logical replay counts");
+    check(evaluation < 2 || reported_field(a, "replay=") == 1,
+          "the micro fixture replays");
+  }
+}
+
+static void micro_values_only_test() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const auto model = micro_model(kMicroY);
+  Executor fused = micro_executor(model, nullptr, true);
+  Executor generic = micro_executor(model, "STANLI_NO_STRUCTURED_MICRO");
+  std::string diagnostics;
+  for (const auto* point : {&kMicroPoint, &kMicroNearby}) {
+    for (int evaluation = 0; evaluation < 4; ++evaluation) {
+      std::copy(point->begin(), point->end(), fused.params_data());
+      std::copy(point->begin(), point->end(), generic.params_data());
+      stanli_test::StdoutCapture captured(stderr);
+      const double a = fused.forward_value_only();
+      diagnostics += captured.finish();
+      const double b = generic.forward_value_only();
+      check(std::memcmp(&a, &b, sizeof(double)) == 0,
+            "values-only micro-ops match bitwise");
+    }
+    for (int evaluation = 0; evaluation < 2; ++evaluation)
+      check(same_bits(micro_gradient(fused, *point),
+                      micro_gradient(generic, *point)),
+            "a gradient after values-only evaluations matches");
+  }
+  check(reported_field(diagnostics, "fwd_fused=") > 0,
+        "values-only evaluations build the micro-ops");
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--forward-without-history") {
     bounded_invariant_cholesky_test();
@@ -9569,6 +9901,14 @@ int main(int argc, char** argv) {
     transitive_active_chain_test();
     test_unsetenv(flag);
   }
+  micro_replay_parity_test();
+  micro_guard_flip_test();
+  micro_swapped_kernel_test();
+  micro_exception_test();
+  micro_special_values_test();
+  micro_adjoint_call_and_reuse_test();
+  micro_diagnostics_test();
+  micro_values_only_test();
   inplace_import_base_tests();
   inplace_promotion_tests();
   inplace_duplicate_position_tests();

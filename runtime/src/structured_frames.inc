@@ -252,6 +252,9 @@ struct FrameEncoder {
         }
         case StreamInstr::Tgt:
           break;
+        case StreamInstr::FwdRun:
+        case StreamInstr::BwdRun:
+          throw std::logic_error("a recording has no micro-op runs");
       }
       if constexpr (Matching) {
         if (!matched || (header >> 8) != cursor - start) return false;

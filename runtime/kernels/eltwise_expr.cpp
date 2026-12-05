@@ -831,6 +831,7 @@ bool unary_list_micro(const KernelCtx& ctx, std::vector<BwdMicro>& out) {
       ctx.out.data[i] = (VAL);                                               \
     }                                                                        \
   }                                                                          \
+  double name##_uval(double x) { return (VAL); }                             \
   double name##_udelta(double seed, double x, double y) {                    \
     (void)x;                                                                 \
     (void)y;                                                                 \
@@ -850,31 +851,96 @@ bool unary_list_micro(const KernelCtx& ctx, std::vector<BwdMicro>& out) {
 STANLI_SCALAR_UNARY_LIST(STANLI_DEFINE_UNARY)
 #undef STANLI_DEFINE_UNARY
 
+// ---- forward micro-ops
+// ------------------------------------------------------- Each describes the
+// length-1 branch of its kernel's forward above: the same single IEEE
+// operation, or the same scalar function that the kernel calls per element.
+// Vector shapes and variants with other arithmetic refuse.
+bool all_scalar(const KernelCtx& ctx, int n_in) {
+  if (ctx.n_in != n_in || ctx.out.len != 1) return false;
+  for (int k = 0; k < n_in; ++k)
+    if (ctx.in[k].len != 1) return false;
+  return true;
+}
+
+template <uint8_t Kind>
+bool binary_fwd_micro(const KernelCtx& ctx, FwdMicro& m) {
+  if (!all_scalar(ctx, 2)) return false;
+  m.out = ctx.out.data;
+  m.a = ctx.in[0].data;
+  m.b = ctx.in[1].data;
+  m.kind = Kind;
+  m.aux = 0;
+  return true;
+}
+bool add_fwd_micro(const KernelCtx& ctx, FwdMicro& m) {
+  return ctx.variant == 0 && binary_fwd_micro<kFwdAdd>(ctx, m);
+}
+bool div_fwd_micro(const KernelCtx& ctx, FwdMicro& m) {
+  return !(ctx.variant & kDivMatrixScalar) && binary_fwd_micro<kFwdDiv>(ctx, m);
+}
+
+template <uint8_t Kind>
+bool unary_fwd_micro(const KernelCtx& ctx, FwdMicro& m) {
+  if (!all_scalar(ctx, 1)) return false;
+  m.out = ctx.out.data;
+  m.a = ctx.in[0].data;
+  m.b = nullptr;
+  m.kind = Kind;
+  m.aux = 0;
+  return true;
+}
+
+template <double (*Fn)(double)>
+bool fn1_fwd_micro(const KernelCtx& ctx, FwdMicro& m) {
+  if (!all_scalar(ctx, 1)) return false;
+  m.out = ctx.out.data;
+  m.a = ctx.in[0].data;
+  m.fn = Fn;
+  m.kind = kFwdFn1;
+  m.aux = 0;
+  return true;
+}
+double expv_uval(double x) { return std::exp(x); }
+
 }  // namespace
 
 void register_eltwise_kernels() {
-#define STANLI_REGISTER_UNARY(code, name, value, delta, topology)        \
-  register_kernel(                                                       \
-      code, with_cached_micro(Kernel{name##_ufwd, name##_ubwd, nullptr}, \
-                              unary_list_micro<name##_udelta, topology>));
+#define STANLI_REGISTER_UNARY(code, name, value, delta, topology)             \
+  register_kernel(                                                            \
+      code, with_fwd_micro(                                                   \
+                with_cached_micro(Kernel{name##_ufwd, name##_ubwd, nullptr},  \
+                                  unary_list_micro<name##_udelta, topology>), \
+                fn1_fwd_micro<name##_uval>));
   STANLI_SCALAR_UNARY_LIST(STANLI_REGISTER_UNARY)
 #undef STANLI_REGISTER_UNARY
-  register_kernel(OP_ADD,
-                  with_cached_micro(Kernel{add_fwd, add_bwd, nullptr, nullptr,
-                                           backward_reads_none},
-                                    add_micro));
   register_kernel(
-      OP_SUB, with_cached_micro(Kernel{sub_fwd, sub_bwd, nullptr}, sub_micro));
+      OP_ADD,
+      with_fwd_micro(with_cached_micro(Kernel{add_fwd, add_bwd, nullptr,
+                                              nullptr, backward_reads_none},
+                                       add_micro),
+                     add_fwd_micro));
   register_kernel(
-      OP_MUL, with_cached_micro(Kernel{mul_fwd, mul_bwd, nullptr}, mul_micro));
+      OP_SUB, with_fwd_micro(with_cached_micro(
+                                 Kernel{sub_fwd, sub_bwd, nullptr}, sub_micro),
+                             binary_fwd_micro<kFwdSub>));
+  register_kernel(
+      OP_MUL, with_fwd_micro(with_cached_micro(
+                                 Kernel{mul_fwd, mul_bwd, nullptr}, mul_micro),
+                             binary_fwd_micro<kFwdMul>));
   register_kernel(OP_FMA, Kernel{fma_fwd, fma_bwd, nullptr});
-  register_kernel(OP_DIV, Kernel{div_fwd, div_bwd, nullptr});
+  register_kernel(
+      OP_DIV, with_fwd_micro(Kernel{div_fwd, div_bwd, nullptr}, div_fwd_micro));
   register_kernel(OP_POW, Kernel{pow_fwd, pow_bwd, nullptr});
   register_kernel(OP_DOT, Kernel{dot_fwd, dot_bwd, nullptr});
   register_kernel(OP_GROUP_DOT, Kernel{group_dot_fwd, group_dot_bwd, nullptr});
-  register_kernel(OP_NEG, with_cached_micro(Kernel{negu_fwd, negu_bwd, nullptr},
-                                            neg_micro));
-  register_kernel(OP_EXPV, Kernel{expv_fwd, expv_bwd, nullptr});
+  register_kernel(
+      OP_NEG,
+      with_fwd_micro(
+          with_cached_micro(Kernel{negu_fwd, negu_bwd, nullptr}, neg_micro),
+          unary_fwd_micro<kFwdNeg>));
+  register_kernel(OP_EXPV, with_fwd_micro(Kernel{expv_fwd, expv_bwd, nullptr},
+                                          fn1_fwd_micro<expv_uval>));
   register_kernel(OP_TANHV, Kernel{tanhv_fwd, tanhv_bwd, nullptr});
   register_kernel(OP_CUMSUM, Kernel{cumsum_fwd, cumsum_bwd, nullptr});
   register_kernel(OP_SORT_ASC, Kernel{sort_fwd<true>, sort_bwd, sort_scratch});
@@ -887,10 +953,13 @@ void register_eltwise_kernels() {
   register_kernel(OP_INV_LOGIT,
                   with_cached_micro(Kernel{invlogit_fwd, invlogit_bwd, nullptr},
                                     unary_fn_micro<invlogit_delta>));
-  register_kernel(OP_SQRT, Kernel{sqrtv_fwd, sqrtv_bwd, nullptr});
+  register_kernel(OP_SQRT, with_fwd_micro(Kernel{sqrtv_fwd, sqrtv_bwd, nullptr},
+                                          unary_fwd_micro<kFwdSqrt>));
   register_kernel(OP_SQUARE,
-                  with_cached_micro(Kernel{squarev_fwd, squarev_bwd, nullptr},
-                                    unary_fn_micro<square_delta>));
+                  with_fwd_micro(with_cached_micro(
+                                     Kernel{squarev_fwd, squarev_bwd, nullptr},
+                                     unary_fn_micro<square_delta>),
+                                 unary_fwd_micro<kFwdSquare>));
   register_kernel(OP_LOG1M,
                   with_cached_micro(Kernel{log1mv_fwd, log1mv_bwd, nullptr},
                                     unary_fn_micro<log1m_delta>));

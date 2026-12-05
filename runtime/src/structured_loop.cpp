@@ -615,31 +615,7 @@ void classify(StructuredLoop& p) {
 }
 
 // Elementwise, with any operand of length 1 broadcast. A widened scalar
-// comparison arrives here as one op.
-bool compare_values(uint8_t variant, double a, double b) {
-  switch (variant) {
-    case 0:
-      return a < b;
-    case 1:
-      return a <= b;
-    case 2:
-      return a > b;
-    case 3:
-      return a >= b;
-    case 4:
-      return a == b;
-    case 5:
-      return a != b;
-    case 6:
-      return a == 0;
-    case 7:
-      return std::isnan(a);
-    case 8:
-      return std::isinf(a);
-    default:
-      throw std::logic_error("invalid comparison variant");
-  }
-}
+// comparison arrives here as one op. compare_values is in kernel_types.hpp.
 void compare_forward(KernelCtx& c) {
   const bool sa = c.in[0].len == 1;
   const bool sb = c.n_in < 2 || c.in[1].len == 1;
@@ -648,6 +624,26 @@ void compare_forward(KernelCtx& c) {
     const double b = c.n_in > 1 ? c.in[1].data[sb ? 0 : i] : 0;
     c.out.data[i] = compare_values(c.variant, a, b) ? 1 : 0;
   }
+}
+// The scalar case of compare_forward. A one-input comparison reads zero as
+// its second operand, as compare_forward does.
+const double kCompareZero = 0.0;
+bool compare_fwd_micro(const KernelCtx& c, FwdMicro& m) {
+  if (c.out.len != 1 || c.in[0].len != 1 || c.variant >= kCompareVariantCount)
+    return false;
+  if (c.n_in == 2) {
+    if (c.in[1].len != 1) return false;
+    m.b = c.in[1].data;
+  } else if (c.n_in == 1) {
+    m.b = &kCompareZero;
+  } else {
+    return false;
+  }
+  m.out = c.out.data;
+  m.a = c.in[0].data;
+  m.kind = kFwdCompare;
+  m.aux = c.variant;
+  return true;
 }
 // `cond ? a : b` over values that are already computed; any operand of
 // length 1 is broadcast. Stan's ternary returns the chosen operand itself,
@@ -1613,9 +1609,17 @@ struct StreamInstr {
     Tgt,
     Set,
     Gather,
-    AdjointCall
+    AdjointCall,
+    // Only in a stream after build_stream_micros: index names a MicroSpan of
+    // fwd_runs (in program) or bwd_runs (in backward_order).
+    FwdRun,
+    BwdRun
   } kind;
   uint32_t index = 0;
+};
+
+struct MicroSpan {
+  uint32_t begin = 0, end = 0;
 };
 
 struct Stream {
@@ -1659,6 +1663,21 @@ struct Stream {
   std::vector<int32_t> output_adjoint;
   int64_t adjoint_size = 0;
 
+  // Scalar kernel calls that replay as micro-ops (build_stream_micros). The
+  // logical counts are the instruction and backward counts before the build.
+  std::vector<FwdMicro> fwd_micro;
+  std::vector<BwdMicro> bwd_micro;
+  std::vector<MicroSpan> fwd_runs, bwd_runs;
+  size_t logical_instructions = 0, logical_backward = 0;
+  bool micro_built = false;
+
+  size_t instruction_count() const {
+    return micro_built ? logical_instructions : program.size();
+  }
+  size_t backward_count() const {
+    return micro_built ? logical_backward : backward_order.size();
+  }
+
   // A sealed frame owns all saved values and code. These vectors only stage
   // the next frame, so clear their contents while retaining recording capacity.
   // finish_frames destroys this Stream; replay retains none of this storage.
@@ -1699,6 +1718,12 @@ struct Stream {
     arena.ranges.clear();
     arena.cells.clear();
     adjoint_size = 0;
+    fwd_micro.clear();
+    bwd_micro.clear();
+    fwd_runs.clear();
+    bwd_runs.clear();
+    logical_instructions = logical_backward = 0;
+    micro_built = false;
   }
 };
 
@@ -1890,6 +1915,7 @@ struct LoopState : KernelState {
   bool diagnostics = debug_env("STANLI_STRUCTURED_LOOP_DIAGNOSTICS") != nullptr;
   bool report_tape = diagnostics;
   bool no_replay = debug_env("STANLI_NO_STRUCTURED_REPLAY") != nullptr;
+  bool stream_micros = debug_env("STANLI_NO_STRUCTURED_MICRO") == nullptr;
   bool cell_constants =
       debug_env("STANLI_NO_STRUCTURED_CELL_CONSTANTS") == nullptr;
   std::unique_ptr<Stream> stream;
@@ -3412,6 +3438,8 @@ void freeze(LoopState& s) {
       case StreamInstr::GuardFor:
       case StreamInstr::Set:
       case StreamInstr::Tgt:
+      case StreamInstr::FwdRun:
+      case StreamInstr::BwdRun:
         break;
     }
     if (live) st.backward_order.push_back(instr);
@@ -3527,7 +3555,15 @@ bool replay_forward(LoopState& s, KernelCtx& ctx) {
           g.dst[i] = g.src[st.gather_pos[g.pos_offset + i]];
         break;
       }
+      case StreamInstr::FwdRun: {
+        const MicroSpan r = st.fwd_runs[instr.index];
+        if (!run_fwd_micros(st.fwd_micro.data() + r.begin,
+                            st.fwd_micro.data() + r.end))
+          return false;
+        break;
+      }
       case StreamInstr::Tgt:
+      case StreamInstr::BwdRun:
         break;
     }
   }
@@ -3567,7 +3603,15 @@ void replay_backward(LoopState& s, KernelCtx& ctx) {
       case StreamInstr::GuardFor:
       case StreamInstr::Set:
       case StreamInstr::Tgt:
+      case StreamInstr::FwdRun:
         break;
+      case StreamInstr::BwdRun: {
+        const MicroSpan r = st.bwd_runs[instr.index];
+        const BwdMicro* m = st.bwd_micro.data() + r.begin;
+        const BwdMicro* end = st.bwd_micro.data() + r.end;
+        for (; m != end; ++m) run_bwd_micro(*m);
+        break;
+      }
       case StreamInstr::AdjointCall:
       case StreamInstr::Call: {
         const FrozenCall& f = st.calls[instr.index];
@@ -3902,6 +3946,10 @@ void emit_freeze_breakdown(const LoopState& s) {
   emit_pool_bytes("gather_adj", st.gather_adj, n_gather);
   emit_pool_bytes("call_ptrs", st.call_ptrs, n_call);
   emit_pool_bytes("call_adj", st.call_adj, n_call);
+  emit_pool_bytes("fwd_micro", st.fwd_micro);
+  emit_pool_bytes("bwd_micro", st.bwd_micro);
+  emit_pool_bytes("fwd_runs", st.fwd_runs);
+  emit_pool_bytes("bwd_runs", st.bwd_runs);
   emit_pool_bytes("inplace_pos", st.inplace_pos, n_inplace);
   emit_pool_bytes("inplace_sel_ptr", st.inplace_sel_ptr, n_inplace);
   emit_pool_bytes("inplace_sel_snapshot", st.inplace_sel_snapshot, n_inplace);
@@ -3938,6 +3986,313 @@ void emit_replay_diagnostic(const LoopState& s, bool replayed,
       " guards=" + std::to_string(guards) + " cells=" + std::to_string(cells) +
       " backward=" + std::to_string(backward) +
       " respecialized=" + std::to_string(s.respecialized));
+}
+
+// ---- micro-ops in the frozen stream
+// ------------------------------------------ After its first successful replay,
+// a stream runs runs of scalar kernel calls as micro-ops: the forward from each
+// kernel's fwd_micro, the backward from its cached_micro (the executor's
+// description of the same backward). Each is built from the context that
+// replay_forward or replay_backward would bind, so it reads and writes the same
+// cells. Every other instruction keeps its place between runs, so the same
+// operations run in the same order and values and adjoints are bitwise
+// unchanged.
+constexpr size_t kMinStreamMicroRun = 2;
+
+const Kernel* stream_micro_kernel(const LoopState& s, const FrozenCall& f,
+                                  uint16_t& opcode) {
+  opcode = s.p.body.ops[s.sites[f.site]->op].opcode;
+  return find_kernel(opcode);
+}
+
+bool stream_fwd_micro(const LoopState& s, const Stream& st, const FrozenCall& f,
+                      FwdMicro& m) {
+  uint16_t opcode = 0;
+  const Kernel* k = stream_micro_kernel(s, f, opcode);
+  // A node or table entry whose forward was replaced is not the forward
+  // that fwd_micro describes.
+  if (!k || !k->fwd_micro || s.sites[f.site]->forward != k->forward ||
+      k->fwd_micro_forward != k->forward)
+    return false;
+  if ((f.flags & kFrozenCallHasOut2) || f.n_in > 2) return false;
+  KernelCtx c = s.ctx[f.site];
+  if (c.dyn_lengths) return false;
+  double* const* ptrs = st.call_ptrs.data() + f.ptr_offset;
+  c.n_in = f.n_in;
+  for (int i = 0; i < f.n_in; ++i) c.in[i].data = ptrs[i];
+  c.out.data = ptrs[f.n_in];
+  c.scratch = ptrs[f.n_in + 1];
+  if (!k->fwd_micro(c, m)) return false;
+  m.opcode = opcode;
+  return true;
+}
+
+// Appends the call's backward micro-ops in the kernel's order and returns
+// true, or appends nothing and returns false.
+bool stream_bwd_micros(const LoopState& s, const Stream& st,
+                       const FrozenCall& f, std::vector<BwdMicro>& out) {
+  uint16_t opcode = 0;
+  const Kernel* k = stream_micro_kernel(s, f, opcode);
+  if (!k || !k->cached_micro || s.sites[f.site]->backward != k->backward ||
+      k->cached_micro_backward != k->backward)
+    return false;
+  if ((f.flags & kFrozenCallHasOut2) || !(f.flags & kFrozenCallActive))
+    return false;
+  if (opcode == OP_INDEX && s.p.body.has_mutable_idata()) return false;
+  const bool reuse = (f.flags & kFrozenCallReusePrimal) != 0;
+  if (reuse && k->scratch_size) return false;
+  KernelCtx c = s.ctx[f.site];
+  if (c.dyn_lengths) return false;
+  double* const* ptrs = st.call_ptrs.data() + f.ptr_offset;
+  double* const* adj = st.call_adj.data() + f.adj_offset;
+  // An import's adjoint lives in the outer context of each evaluation
+  // (pack_import_adjoint), so a micro-op cannot hold its address.
+  const auto tagged = [](const double* p) {
+    return (reinterpret_cast<uintptr_t>(p) & uintptr_t{1}) != 0;
+  };
+  double* seed = adj[f.n_in];
+  if (!seed || tagged(seed)) return false;
+  c.n_in = f.n_in;
+  for (int i = 0; i < f.n_in; ++i) {
+    if (tagged(adj[i]) || adj[i] == seed) return false;
+    c.in[i].data = ptrs[i];
+    c.in_adj[i].data = adj[i];
+  }
+  c.out.data = ptrs[f.n_in];
+  c.out_adj_vec.data = seed;
+  c.scratch = reuse ? nullptr : ptrs[f.n_in + 1];
+  const size_t before = out.size();
+  bool ok = k->cached_micro(c, out);
+  // The kernel reads its seed once; a micro-op rereads it, so no micro-op
+  // of the call may write it.
+  for (size_t i = before; ok && i < out.size(); ++i) ok = out[i].dst != seed;
+  if (!ok) {
+    out.resize(before);
+    return false;
+  }
+  for (size_t i = before; i < out.size(); ++i) out[i].opcode = opcode;
+  return true;
+}
+
+template <class... V>
+size_t stream_bytes(const V&... v) {
+  return ((v.size() * sizeof(typename V::value_type)) + ...);
+}
+
+void build_stream_micros(LoopState& s) {
+  Stream& st = *s.stream;
+  // One attempt per stream, whether or not it fuses anything.
+  st.micro_built = true;
+  st.logical_instructions = st.program.size();
+  st.logical_backward = st.backward_order.size();
+  const auto is_call = [](const StreamInstr& instr) {
+    return instr.kind == StreamInstr::Call ||
+           instr.kind == StreamInstr::AdjointCall;
+  };
+  const auto call_opcode = [&](const StreamInstr& instr) {
+    const FrozenCall& f = st.calls[instr.index];
+    return s.p.body.ops[s.sites[f.site]->op].opcode;
+  };
+  // Per opcode: forward calls, fused; backward calls, fused.
+  std::map<uint16_t, std::array<size_t, 4>> histogram;
+  const auto count = [&](const StreamInstr& instr, int column) {
+    if (s.diagnostics && instr.kind == StreamInstr::Call)
+      ++histogram[call_opcode(instr)][column];
+  };
+  size_t fused_adjoint_calls = 0, fused_reused_primals = 0;
+  const auto count_bwd = [&](const StreamInstr& instr, int column) {
+    if (!s.diagnostics || !is_call(instr)) return;
+    ++histogram[call_opcode(instr)][column];
+    if (column != 3) return;
+    fused_adjoint_calls += instr.kind == StreamInstr::AdjointCall;
+    fused_reused_primals +=
+        (st.calls[instr.index].flags & kFrozenCallReusePrimal) != 0;
+  };
+  try {
+    std::vector<FwdMicro> fwd;
+    std::vector<MicroSpan> fwd_runs;
+    std::vector<StreamInstr> program, pending;
+    program.reserve(st.program.size());
+    size_t run_start = 0;
+    const auto close_fwd = [&] {
+      if (fwd.size() - run_start >= kMinStreamMicroRun) {
+        program.push_back(StreamInstr{StreamInstr::FwdRun,
+                                      static_cast<uint32_t>(fwd_runs.size())});
+        fwd_runs.push_back(MicroSpan{static_cast<uint32_t>(run_start),
+                                     static_cast<uint32_t>(fwd.size())});
+        for (const StreamInstr& p : pending) count(p, 1);
+      } else {
+        fwd.resize(run_start);
+        program.insert(program.end(), pending.begin(), pending.end());
+      }
+      pending.clear();
+      run_start = fwd.size();
+    };
+    for (const StreamInstr& instr : st.program) {
+      count(instr, 0);
+      bool joins = false;
+      FwdMicro m{};
+      switch (instr.kind) {
+        case StreamInstr::GuardIf: {
+          const FrozenGuardIf& g = st.guards_if[instr.index];
+          m.a = g.a;
+          m.kind = kFwdGuardIf;
+          m.aux = g.decision ? 1 : 0;
+          fwd.push_back(m);
+          joins = true;
+          break;
+        }
+        // No forward work: they join a run and leave the program.
+        case StreamInstr::Tgt:
+        case StreamInstr::AdjointCall:
+          joins = true;
+          break;
+        case StreamInstr::Call:
+          if (stream_fwd_micro(s, st, st.calls[instr.index], m)) {
+            fwd.push_back(m);
+            joins = true;
+          }
+          break;
+        default:
+          break;
+      }
+      if (joins) {
+        pending.push_back(instr);
+        continue;
+      }
+      close_fwd();
+      program.push_back(instr);
+    }
+    close_fwd();
+
+    // The backward runs backward_order from its end. Collect the new entries
+    // in that execution order, then reverse them.
+    std::vector<BwdMicro> bwd;
+    std::vector<MicroSpan> bwd_runs;
+    std::vector<StreamInstr> reversed;
+    reversed.reserve(st.backward_order.size());
+    run_start = 0;
+    const auto close_bwd = [&] {
+      if (bwd.size() - run_start >= kMinStreamMicroRun) {
+        reversed.push_back(StreamInstr{StreamInstr::BwdRun,
+                                       static_cast<uint32_t>(bwd_runs.size())});
+        bwd_runs.push_back(MicroSpan{static_cast<uint32_t>(run_start),
+                                     static_cast<uint32_t>(bwd.size())});
+        for (const StreamInstr& p : pending) count_bwd(p, 3);
+      } else {
+        bwd.resize(run_start);
+        reversed.insert(reversed.end(), pending.begin(), pending.end());
+      }
+      pending.clear();
+      run_start = bwd.size();
+    };
+    for (size_t oi = st.backward_order.size(); oi-- > 0;) {
+      const StreamInstr& instr = st.backward_order[oi];
+      count_bwd(instr, 2);
+      if (is_call(instr)) {
+        const size_t before = bwd.size();
+        if (stream_bwd_micros(s, st, st.calls[instr.index], bwd)) {
+          // A call with no micro-op has no backward work, as in the
+          // executor (Executor::bind's fused runs).
+          if (bwd.size() != before)
+            pending.push_back(instr);
+          else
+            count_bwd(instr, 3);
+          continue;
+        }
+      }
+      close_bwd();
+      reversed.push_back(instr);
+    }
+    close_bwd();
+    std::vector<StreamInstr> backward(reversed.rbegin(), reversed.rend());
+    std::vector<StreamInstr>().swap(reversed);
+
+    // Keep only the calls that either direction still runs as a call.
+    constexpr uint32_t kDropped = std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> remap(st.calls.size(), kDropped);
+    for (const StreamInstr& instr : program)
+      if (is_call(instr)) remap[instr.index] = 0;
+    for (const StreamInstr& instr : backward)
+      if (is_call(instr)) remap[instr.index] = 0;
+    std::vector<FrozenCall> calls;
+    std::vector<double*> call_ptrs, call_adj;
+    for (size_t i = 0; i < st.calls.size(); ++i) {
+      if (remap[i] == kDropped) continue;
+      FrozenCall f = st.calls[i];
+      const size_t out2 = (f.flags & kFrozenCallHasOut2) ? 1 : 0;
+      const size_t n_ptrs = f.n_in + 2 + out2;
+      const size_t n_adj =
+          (f.flags & kFrozenCallActive) ? f.n_in + 1 + out2 : 0;
+      double* const* ptrs = st.call_ptrs.data() + f.ptr_offset;
+      f.ptr_offset = static_cast<uint32_t>(call_ptrs.size());
+      call_ptrs.insert(call_ptrs.end(), ptrs, ptrs + n_ptrs);
+      if (n_adj) {
+        double* const* adj = st.call_adj.data() + f.adj_offset;
+        f.adj_offset = static_cast<uint32_t>(call_adj.size());
+        call_adj.insert(call_adj.end(), adj, adj + n_adj);
+      } else {
+        f.adj_offset = 0;
+      }
+      remap[i] = static_cast<uint32_t>(calls.size());
+      calls.push_back(f);
+    }
+    for (StreamInstr& instr : program)
+      if (is_call(instr)) instr.index = remap[instr.index];
+    for (StreamInstr& instr : backward)
+      if (is_call(instr)) instr.index = remap[instr.index];
+    shrink_if_loose(program);
+    shrink_if_loose(fwd);
+    shrink_if_loose(bwd);
+    shrink_if_loose(fwd_runs);
+    shrink_if_loose(bwd_runs);
+
+    const size_t bytes_before = stream_bytes(
+        st.program, st.backward_order, st.calls, st.call_ptrs, st.call_adj);
+    const size_t calls_before = st.calls.size();
+    st.program.swap(program);
+    st.backward_order.swap(backward);
+    st.calls.swap(calls);
+    st.call_ptrs.swap(call_ptrs);
+    st.call_adj.swap(call_adj);
+    st.fwd_micro.swap(fwd);
+    st.bwd_micro.swap(bwd);
+    st.fwd_runs.swap(fwd_runs);
+    st.bwd_runs.swap(bwd_runs);
+    if (!s.diagnostics) return;
+    size_t totals[4] = {};
+    std::string opcodes;
+    for (const auto& entry : histogram) {
+      for (int i = 0; i < 4; ++i) totals[i] += entry.second[i];
+      opcodes += " " + std::string(opcode_name(entry.first)) + "=" +
+                 std::to_string(entry.second[0]) + "/" +
+                 std::to_string(entry.second[1]) + "/" +
+                 std::to_string(entry.second[2]) + "/" +
+                 std::to_string(entry.second[3]);
+    }
+    emit_diagnostic(
+        "stanli_structured micro: fwd_calls=" + std::to_string(totals[0]) +
+        " fwd_fused=" + std::to_string(totals[1]) +
+        " fwd_runs=" + std::to_string(st.fwd_runs.size()) +
+        " fwd_micros=" + std::to_string(st.fwd_micro.size()) + " bwd_calls=" +
+        std::to_string(totals[2]) + " bwd_fused=" + std::to_string(totals[3]) +
+        " bwd_runs=" + std::to_string(st.bwd_runs.size()) +
+        " bwd_micros=" + std::to_string(st.bwd_micro.size()) +
+        " bwd_adjoint_calls_fused=" + std::to_string(fused_adjoint_calls) +
+        " bwd_reused_primals_fused=" + std::to_string(fused_reused_primals) +
+        " program=" + std::to_string(st.program.size()) +
+        " backward_order=" + std::to_string(st.backward_order.size()) +
+        " calls_before=" + std::to_string(calls_before) +
+        " calls_after=" + std::to_string(st.calls.size()) +
+        " bytes_before=" + std::to_string(bytes_before) + " bytes_after=" +
+        std::to_string(stream_bytes(st.program, st.backward_order, st.calls,
+                                    st.call_ptrs, st.call_adj, st.fwd_micro,
+                                    st.bwd_micro, st.fwd_runs, st.bwd_runs)));
+    // fwd calls/fused/bwd calls/fused for each opcode in the stream.
+    emit_diagnostic("stanli_structured micro_opcodes:" + opcodes);
+  } catch (const std::bad_alloc&) {
+    // Nothing was swapped in: the stream keeps its generic form.
+  }
 }
 
 // Resets the recorder and binds the initial values, imports and workspace.
@@ -4039,11 +4394,12 @@ void structured_loop_forward(KernelCtx& ctx) {
     if (replay_forward(s, ctx)) {
       s.last_replayed = true;
       s.reverse_ready = true;
+      if (s.stream_micros && !s.stream->micro_built) build_stream_micros(s);
       if (s.diagnostics)
         emit_replay_diagnostic(
-            s, true, s.stream->program.size(),
+            s, true, s.stream->instruction_count(),
             s.stream->guards_if.size() + s.stream->guards_for.size(),
-            s.stream->arena.cells.size(), s.stream->backward_order.size());
+            s.stream->arena.cells.size(), s.stream->backward_count());
       return;
     }
     s.stream.reset();
@@ -4201,10 +4557,10 @@ void structured_loop_forward(KernelCtx& ctx) {
   }
   if (s.diagnostics)
     emit_replay_diagnostic(
-        s, false, s.stream ? s.stream->program.size() : 0,
+        s, false, s.stream ? s.stream->instruction_count() : 0,
         s.stream ? s.stream->guards_if.size() + s.stream->guards_for.size() : 0,
         s.stream ? s.stream->arena.cells.size() : 0,
-        s.stream ? s.stream->backward_order.size() : 0);
+        s.stream ? s.stream->backward_count() : 0);
   s.memo_ready = true;
   s.reverse_ready = true;
 }
@@ -4248,7 +4604,9 @@ void structured_loop_backward(KernelCtx& ctx) {
 void register_structured_loop_kernel() {
   register_kernel(OP_LOOP, {structured_loop_forward, structured_loop_backward,
                             nullptr, make_loop_state});
-  register_kernel(OP_COMPARE, {compare_forward, nullptr, nullptr});
+  register_kernel(OP_COMPARE,
+                  with_fwd_micro(Kernel{compare_forward, nullptr, nullptr},
+                                 compare_fwd_micro));
   register_kernel(OP_INT_ARITH, {int_forward, nullptr, nullptr});
   register_kernel(OP_SELECT,
                   Kernel{select_forward, select_backward, nullptr, nullptr,
