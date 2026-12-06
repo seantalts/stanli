@@ -140,7 +140,8 @@ static stanli::CompiledModel compile_without_graph_passes(
     const std::string& mir, const stanli::DataMap& data) {
   static const char* flags[] = {"STANLI_NO_REROLL",  "STANLI_NO_PARTITION",
                                 "STANLI_NO_INPLACE", "STANLI_NO_CONSTFOLD",
-                                "STANLI_NO_CSE",     "STANLI_NO_ISLAND"};
+                                "STANLI_NO_CSE",     "STANLI_NO_EIGEN_SHARE",
+                                "STANLI_NO_ISLAND"};
   for (const char* flag : flags) test_setenv(flag, "1", 1);
   try {
     stanli::CompiledModel cm = stanli::compile_model(mir, data);

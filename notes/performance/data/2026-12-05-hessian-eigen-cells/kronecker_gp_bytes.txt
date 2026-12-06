@@ -1,0 +1,8 @@
+kronecker_gp lp and gradient at the 10 benchmark points (hex), sha1 per arm (candidate = Release, oracle off, matching base):
+1542fa39b9e282a504bc01e366b597ea63eea5a0  base.txt
+1542fa39b9e282a504bc01e366b597ea63eea5a0  cand2.txt
+1542fa39b9e282a504bc01e366b597ea63eea5a0  cand2_off.txt
+stanli_check --points 0,1,2, sha1 per arm:
+9f6745151b1b6506bc658f1c9e24daf04931277e  chk_B.txt
+9f6745151b1b6506bc658f1c9e24daf04931277e  chk_C2.txt
+9f6745151b1b6506bc658f1c9e24daf04931277e  chk_C2_off.txt

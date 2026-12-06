@@ -1612,35 +1612,36 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
       // symmetrization without 2n+1 nested reverse-mode var tapes.
       Eigen::VectorXd g(n);
       const double value = model.value_and_gradient(q, g.data());
-      std::vector<double> x_temp((size_t)n);
-      if (n > 0) std::copy_n(q, n, x_temp.data());
-      std::vector<double> epsilons((size_t)n);
-      std::vector<double> g_plus((size_t)n * (size_t)n);
-      std::vector<double> g_minus((size_t)n * (size_t)n);
-      for (int64_t i = 0; i < n; ++i) {
-        epsilons[(size_t)i] = stan::math::finite_diff_stepsize(q[i]);
-        x_temp[(size_t)i] = q[i] + epsilons[(size_t)i];
-        (void)model.value_and_gradient(x_temp.data(),
-                                       g_plus.data() + (size_t)i * (size_t)n);
-        x_temp[(size_t)i] = q[i];
-      }
-      for (int64_t i = 0; i < n; ++i) {
-        x_temp[(size_t)i] = q[i] - epsilons[(size_t)i];
-        (void)model.value_and_gradient(x_temp.data(),
-                                       g_minus.data() + (size_t)i * (size_t)n);
-        x_temp[(size_t)i] = q[i];
-      }
-      for (int64_t i = 0; i < n; ++i) {
-        for (int64_t j = i; j < n; ++j) {
-          const double hij = (g_plus[(size_t)j * (size_t)n + (size_t)i] -
-                              g_minus[(size_t)j * (size_t)n + (size_t)i]) /
-                                 (4.0 * epsilons[(size_t)j]) +
-                             (g_plus[(size_t)i * (size_t)n + (size_t)j] -
-                              g_minus[(size_t)i * (size_t)n + (size_t)j]) /
-                                 (4.0 * epsilons[(size_t)i]);
-          hessian[(size_t)i * (size_t)n + (size_t)j] = hij;
-          hessian[(size_t)j * (size_t)n + (size_t)i] = hij;
+      // One pair of gradients per coordinate k, with O(n) scratch. Write
+      // T(k, j) = (g+_k[j] - g-_k[j]) / (4 eps_k). Each cell (i, j), i <= j,
+      // is T(j, i) + T(i, j) in that operand order, as in the dense two-pass
+      // form this replaces: row k first keeps T(k, j) for j > k, and the
+      // later row j adds T(j, k) on the left. The bits are therefore those of
+      // the dense form. A rejection or interrupt leaves `hessian` partly
+      // written, which capi.h allows.
+      std::vector<double> x((size_t)n);
+      std::vector<double> gp((size_t)n);
+      std::vector<double> gm((size_t)n);
+      if (n > 0) std::copy_n(q, n, x.data());
+      for (int64_t k = 0; k < n; ++k) {
+        const double eps = stan::math::finite_diff_stepsize(q[k]);
+        x[(size_t)k] = q[k] + eps;
+        (void)model.value_and_gradient(x.data(), gp.data());
+        x[(size_t)k] = q[k] - eps;
+        (void)model.value_and_gradient(x.data(), gm.data());
+        x[(size_t)k] = q[k];
+        const double d = 4.0 * eps;
+        double* row = hessian + (size_t)k * (size_t)n;
+        for (int64_t i = 0; i < k; ++i) {
+          double& upper = hessian[(size_t)i * (size_t)n + (size_t)k];
+          const double h = (gp[(size_t)i] - gm[(size_t)i]) / d + upper;
+          upper = h;
+          row[i] = h;
         }
+        const double t = (gp[(size_t)k] - gm[(size_t)k]) / d;
+        row[k] = t + t;
+        for (int64_t j = k + 1; j < n; ++j)
+          row[j] = (gp[(size_t)j] - gm[(size_t)j]) / d;
       }
       *lp = value;
       if (grad != nullptr) std::copy_n(g.data(), n, grad);
