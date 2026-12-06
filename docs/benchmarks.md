@@ -561,15 +561,21 @@ the run where the sampler spends more gradients get more points. The sampler
 already reports unconstrained draws, and the points are those values
 unchanged.
 
-A model uses fixed points instead if the reference run fails, times out after
-30 minutes, or selects a point with a non-finite density or gradient. In
-point 0 of the fixed points, coordinate `i` is
+A model uses fixed points instead if the reference run fails, runs past its
+time limit, or selects a point with a non-finite density or gradient. The
+default limit is 30 minutes. In point 0 of the fixed points, coordinate `i` is
 `0.1 + 0.05 * (i % 7) - 0.15 * (i % 3)`. For points 1 to 9, each coordinate
 is drawn uniformly from (-2, 2) by a fixed integer generator, seeded from the
 point and coordinate. The vectors, the counts and the reason for each
 fallback are in
 [`benchmark-points.json.gz`](internal/artifacts/benchmark-points.json.gz).
 Both engines read the same vectors. The tables mark fallback models with †.
+
+`ctsem_ctsm_post4_100` was run with an 8-hour limit, and its run took about
+3.6 hours. It needs its posterior points because it fails the numerical check
+at the fixed points. There Stanli and CmdStan differ by 1.4e-9, and each
+engine's result changes by up to 3.0e-9 when the inputs change by 1 ULP. At
+its posterior points the two engines agree to 9e-12.
 
 Each entry also records the Stanli build id and C ABI version of the library
 that ran its reference run. These two values are provenance and nothing
@@ -637,12 +643,6 @@ point's timing and scaled error. They do not keep the density and gradient
 values. The independent
 [three-point corpus replay](../TESTING.md#comparison-with-cmdstan-on-complete-models)
 checks correctness separately.
-
-`ctsem_ctsm_post4_100` fails the check at one of its points with a scaled
-error of about 1.4e-9, above the 1e-9 limit. Its reference run timed out, so it
-uses the fixed points, and this run is its first measurement.
-[TESTING.md](../TESTING.md#comparison-with-cmdstan-on-complete-models)
-lists the numerical exceptions.
 
 ### Setup
 
@@ -764,7 +764,8 @@ models. An unknown name is an error.
 results into the committed points file. By default it reruns every model.
 `--models NAME,...` limits it to the named models, and `--missing` limits it
 to models with no entry or with changed source or data. `--jobs` and
-`--timeout` set the parallelism and the limit for each model. Use
+`--timeout` set the parallelism and the limit for each model. A rerun of
+named models may use a longer limit than the other models used. Use
 `libstanli.so` on Linux.
 
 The harness reads the points file by default through `--points-file`. It
