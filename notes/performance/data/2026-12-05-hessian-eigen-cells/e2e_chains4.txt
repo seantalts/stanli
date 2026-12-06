@@ -1,0 +1,84 @@
+== covid19imperial_v2_c4_base.err
+stanli_run: 336897 gradient evaluations
+stanli_run: timings prep_s=0.125196 sample_s=222.22013 output_s=0.315362667
+      222.67 real       794.36 user         1.68 sys
+           214646784  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               13525  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 263  voluntary context switches
+                 311  involuntary context switches
+       8706291167045  instructions retired
+       2868964398094  cycles elapsed
+           202146464  peak memory footprint
+== covid19imperial_v2_c4_cand.err
+stanli_run: 336897 gradient evaluations
+stanli_run: timings prep_s=0.117510667 sample_s=219.248435 output_s=0.37355775
+      219.75 real       783.00 user         1.77 sys
+           215629824  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               13596  page reclaims
+                  73  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 203  voluntary context switches
+                 398  involuntary context switches
+       7988899497122  instructions retired
+       2828261164333  cycles elapsed
+           202998432  peak memory footprint
+== radon_pooled_c4_base.err
+stanli_run: 11599 gradient evaluations
+stanli_run: timings prep_s=0.007566125 sample_s=0.33821625 output_s=0.000332416
+        0.35 real         1.30 user         0.00 sys
+            27164672  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                2059  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                  12  voluntary context switches
+                  18  involuntary context switches
+         23116677713  instructions retired
+          4699584190  cycles elapsed
+            15548896  peak memory footprint
+== radon_pooled_c4_cand.err
+stanli_run: 11599 gradient evaluations
+stanli_run: timings prep_s=0.017080875 sample_s=0.336636375 output_s=0.000299041
+        0.39 real         1.29 user         0.01 sys
+            27312128  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                1495  page reclaims
+                 592  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   8  voluntary context switches
+                 292  involuntary context switches
+         23171848976  instructions retired
+          4719387621  cycles elapsed
+            15712736  peak memory footprint

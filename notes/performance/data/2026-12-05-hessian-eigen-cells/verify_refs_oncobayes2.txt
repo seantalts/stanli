@@ -1,0 +1,6 @@
+ULP gate: every value of 3 oncobayes2 models within 10 scaled ULP of CmdStan, 1 models with measured exceptions on Darwin arm64
+PASS oncobayes2_blrm_exnex_combo2: 588 values, worst 2.85e-16 (2 ulp)
+PASS oncobayes2_blrm_exnex_combo3: 1113 values, worst 3.77e-15 (94 ulp)
+PASS oncobayes2_blrm_exnex_sa: 99 values, worst 3.81e-16 (4 ulp)
+
+3/3 oncobayes2 models match their CmdStan references (1800 values compared)

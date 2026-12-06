@@ -1,0 +1,5 @@
+nn_rbm1bJ100             base  116693.04 us  cand  117036.67 us  cand/base 0.999 [0.992-1.013]
+ctsem_ctsm_post4_100     base   19595.35 us  cand   19572.40 us  cand/base 1.002 [0.986-1.006]
+eight_schools_noncentered base       0.12 us  cand       0.13 us  cand/base 1.070 [0.995-1.113]
+aalto_gpareto            base       0.26 us  cand       0.26 us  cand/base 1.001 [0.956-1.052]
+eight_schools_noncentered base      122.3 ns  cand      129.6 ns  cand/base 1.060 [0.979-1.099]
