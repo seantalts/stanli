@@ -569,6 +569,7 @@ std::optional<Lowering::Flow> Lowering::unroll_or_region(
   if (!std::any_of(loop.body.begin(), loop.body.end(), has_loop_control))
     return unroll();
   std::set<std::string> mentioned, written;
+  ++prep.loop_name_sets;
   mir::collect_names(loop, &mentioned);
   if (loop.kind == mir::Stmt::For) mentioned.insert(loop.loopvar);
   std::vector<std::string> assigned;
@@ -3104,6 +3105,7 @@ Lowering::Flow Lowering::lower_stmt_impl(const mir::Stmt& s) {
       if (std::any_of(s.body.begin(), s.body.end(), has_loop_control)) {
         const IntEnvScope saved{*this};
         for (int64_t v = lo; v <= hi && !has_runtime_loop_control; ++v) {
+          ++prep.loop_control_scans;
           scan_set_int(s.loopvar, static_cast<long>(v));
           for (const auto& child : s.body) {
             if (runtime_loop_control(child)) {

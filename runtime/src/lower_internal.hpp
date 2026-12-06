@@ -103,6 +103,8 @@ struct PrepTrace {
     int64_t c = 0;
     int64_t d = 0;
     int64_t e = 0;
+    int64_t loop_control_scans = 0;
+    int64_t loop_name_sets = 0;
     int64_t term_steps = 0;
     int64_t lane_steps = 0;
     int64_t packed_rows = 0;
@@ -136,6 +138,10 @@ struct PrepTrace {
   // the statements that it visited.
   int64_t call_scans = 0;
   int64_t scan_statements = 0;
+  // Loop trips scanned for a break or continue that a run-time condition
+  // selects, and the name sets collected for an unrolled loop's rollback.
+  int64_t loop_control_scans = 0;
+  int64_t loop_name_sets = 0;
   void work(const char* graph) {
     if (!enabled_) return;
     Row& r = next();
@@ -147,6 +153,8 @@ struct PrepTrace {
     r.c = region_map_adjoints;
     r.d = call_scans;
     r.e = scan_statements;
+    r.loop_control_scans = loop_control_scans;
+    r.loop_name_sets = loop_name_sets;
   }
 
   Time start() const { return enabled_ ? Clock::now() : Time{}; }
@@ -276,6 +284,8 @@ struct PrepTrace {
           field("region_map_adjoints", r.c);
           field("call_scans", r.d);
           field("scan_statements", r.e);
+          field("loop_control_scans", r.loop_control_scans);
+          field("loop_name_sets", r.loop_name_sets);
           break;
         case Extra::None:
           break;

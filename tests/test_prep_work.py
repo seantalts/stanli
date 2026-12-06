@@ -4,7 +4,9 @@ Each case prepares two sizes of one model shape and reads work counters that
 STANLI_PROFILE_PREP=1 prints: how many statements lowering processed and how
 many bytes of data it copied, how many adjoints it generated for
 region-map bodies, and how many function bodies and statements the
-write_array control scan entered (`stage=lower_work`), and how many lane steps reroll took
+write_array control scan entered, how many loop trips lowering scanned for a
+break or continue and how many name sets it collected for an unrolled loop's
+rollback (`stage=lower_work`), and how many lane steps reroll took
 (`stage=reroll ... lane_steps`). The counters do not depend on
 the clock, so the bounds are exact consequences of the algorithm, not timer
 noise.
@@ -35,6 +37,9 @@ CALL_SCANS = re.compile(r"stanli_prep graph=(\S+) stage=lower_work ns=\d+ .*?"
 SCAN_STATEMENTS = re.compile(
     r"stanli_prep graph=(\S+) stage=lower_work ns=\d+ .*?"
     r"scan_statements=(\d+)")
+LOOP_WORK = re.compile(
+    r"stanli_prep graph=(\S+) stage=lower_work ns=\d+ .*?"
+    r"loop_control_scans=(\d+) loop_name_sets=(\d+)")
 
 
 def work(bench, check, directory, name, source, data, switches=None):
@@ -76,6 +81,9 @@ def work(bench, check, directory, name, source, data, switches=None):
     rows["scan_statements"] = {
         graph: int(count)
         for graph, count in SCAN_STATEMENTS.findall(run.stdout + run.stderr)}
+    rows["loop_work"] = {
+        graph: (int(scans), int(names))
+        for graph, scans, names in LOOP_WORK.findall(run.stdout + run.stderr)}
     if not {"log_prob", "bounded_log_prob", "budget_log_prob"} & rows.keys():
         raise RuntimeError(f"{name}: no lower_work row in\n{run.stderr}")
     return rows
@@ -434,6 +442,48 @@ def check_scan_once_per_loop(measure):
     return []
 
 
+def one_trip_loop_per_row(n):
+    """A loop over n rows that calls a function with an early return.
+    stanc's inliner turns each call into a loop of one trip whose break
+    the data decides."""
+    source = """functions {
+  real f(real y, real mu, int k) {
+    if (k == 1) {
+      return normal_lpdf(y | mu, 1);
+    }
+    return normal_lpdf(y | mu, 2);
+  }
+}
+data { int N; vector[N] y; array[N] int k; }
+parameters { real mu; }
+model {
+  for (n in 1:N) target += f(y[n], mu, k[n]);
+}
+"""
+    return source, {"N": n, "y": [math.sin(i) for i in range(n)],
+                    "k": [1 + i % 2 for i in range(n)]}
+
+
+def check_one_trip_loop_analyses(measure):
+    small_n, large_n = 200, 2000
+    small = measure("one_trip_small", *one_trip_loop_per_row(small_n))
+    large = measure("one_trip_large", *one_trip_loop_per_row(large_n))
+    small = small["loop_work"]["log_prob"]
+    large = large["loop_work"]["log_prob"]
+    print(f"one-trip loop in every row: (trips scanned for loop control, "
+          f"name sets collected) {small} for {small_n} rows, {large} for "
+          f"{large_n}")
+    failures = []
+    if large[0] > small[0]:
+        failures.append(f"{large_n // small_n} times the rows made lowering "
+                        f"scan {large[0]} trips for a break instead of "
+                        f"{small[0]}")
+    if large[1] > small[1]:
+        failures.append(f"{large_n // small_n} times the rows made lowering "
+                        f"collect {large[1]} name sets instead of {small[1]}")
+    return failures
+
+
 def search_in_called_function(n):
     """generated quantities with a loop of n trips that calls a function
     with a search loop over 200 data rows, for a different target in each
@@ -615,6 +665,7 @@ CASES = [check_ifs_in_retained_loop, check_calls_in_retained_loop,
          check_refused_retention, check_write_array_lowered_once,
          check_reroll_rng_draws, check_oversized_region_map,
          check_call_scans, check_scan_once_per_loop, check_scan_of_calls_stops,
+         check_one_trip_loop_analyses,
          check_budget_refused_loop_stops,
          check_budget_skips_loops_without_lanes,
          check_unroll_ceiling_one_retry,
