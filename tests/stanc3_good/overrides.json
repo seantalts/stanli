@@ -14,6 +14,10 @@
   "note": "Two transformed data declarations are assigned from the data block instead of left uninitialized; CmdStan validates the NaN and throws at any data.",
   "source": "overrides/sum_to_zero.stan"
  },
+ "compiler-optimizations/autovectorizer/not_vectorizable/return_in_function_loop_stays_loop.stan": {
+  "data": "overrides/return_in_function_loop_stays_loop.json",
+  "note": "The generated y is all positive, so the early return never runs and the model cannot tell a vectorized loop from the loop. y[2] = -10 makes y[2] + mu negative at every point, so the function returns after the first element."
+ },
  "compiler-optimizations/lupdf-inlining.stan": {
   "copy": "overrides/lupdf-inlining.stan",
   "data": "overrides/lupdf-inlining.json",

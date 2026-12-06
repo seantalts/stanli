@@ -4708,7 +4708,8 @@ void test_integer_expressions() {
         }
         // Independent integer semantics, including truncation toward zero and
         // integer quotients/remainders subsequently assigned to real outputs.
-        const int choice = stan::math::bernoulli_logit_rng(x, oracle.gen());
+        const int choice =
+            stan::math::bernoulli_rng(stan::math::inv_logit(x), oracle.gen());
         const double after = stan::math::normal_rng(0, 1, oracle.gen());
         const std::vector<double> expected{x,
                                            double(draw),
@@ -4760,7 +4761,7 @@ void test_integer_expressions() {
   };
   refused(mutated(
               [](const mir::Expr& e) {
-                return portable_writer::calls(e, "bernoulli_logit_rng");
+                return portable_writer::calls(e, "bernoulli_rng");
               },
               [](mir::Expr& e) { e.name = "poisson_log_rng"; }),
           "unproved integral slot values");

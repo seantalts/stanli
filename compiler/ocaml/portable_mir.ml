@@ -628,7 +628,7 @@ and stmt_of_t names (env : env) (stmt : Stmt.Located.t) : env * wire_stmt list
       let call =
         match initialize with
         | Assign expr -> Option.map (multi_call_of_t env expr) ~f:Option.some
-        | Uninit | Default -> Some None in
+        | Uninit | Unfilled | Default -> Some None in
       match (flat_tuple_components decl_type, call) with
       | Some components, Some call ->
           let levels =
@@ -663,11 +663,11 @@ and stmt_of_t names (env : env) (stmt : Stmt.Located.t) : env * wire_stmt list
       let initialized, init =
         match initialize with
         | Assign expr -> (true, expr_of_t expr)
-        | Uninit | Default -> (false, default_expr ()) in
+        | Uninit | Unfilled | Default -> (false, default_expr ()) in
       let read_transform, read_dims =
         match initialize with
         | Assign expr -> read_param_fields env expr
-        | Uninit | Default -> (None, []) in
+        | Uninit | Unfilled | Default -> (None, []) in
       ( String.Map.remove decl_id env
       , [ { (default_stmt ()) with
             st_kind= "Decl"
