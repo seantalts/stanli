@@ -315,7 +315,7 @@ wheel embedded the compiler shipped a `stanli-compile.exe` helper instead.
   relative error is <!--gen:corpus_worst-->7.1e-13<!--/gen-->. See
   [TESTING.md](https://github.com/seantalts/stanli/blob/main/TESTING.md).
 - Speed: across <!--gen:benchmark_models-->402<!--/gen--> models, the median
-  gradient is <!--gen:corpus_median-->2.32x<!--/gen--> faster than CmdStan's
+  gradient is <!--gen:corpus_median-->2.31x<!--/gen--> faster than CmdStan's
   ([benchmarks](https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md)).
 - Source and issues: [github.com/seantalts/stanli](https://github.com/seantalts/stanli).
   License: BSD-3-Clause, matching Stan's.
