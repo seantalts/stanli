@@ -358,7 +358,8 @@ int stanli_grad_err(stanli_model* m, const double* q, double* lp, double* grad,
  * The Hessian is Stan Math's finite_diff_hessian_auto, the routine
  * laplace_sample uses. It takes central differences of the gradient with a
  * step chosen per coordinate, so it costs 1 + 2n gradient evaluations and its
- * error is that of a finite difference.
+ * error is that of a finite difference. Besides the caller's buffers it needs
+ * only O(n) memory: it keeps one pair of gradients at a time.
  *
  * Returns 0 on success. Returns nonzero with a message in `err` on null
  * arguments or when any evaluation is rejected (domain error); the outputs are

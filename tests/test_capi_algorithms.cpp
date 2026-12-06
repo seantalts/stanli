@@ -19,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1078,6 +1079,72 @@ void test_variational(stanli_model* m) {
          rc == 0 && interrupted == 1 && asked == 1);
 }
 
+// The dense two-pass Hessian that stanli_hessian computed before it kept
+// O(n) scratch: every gradient at q + eps_i e_i, then every gradient at
+// q - eps_i e_i, then cell (i, j), i <= j, as T(j, i) + T(i, j) with
+// T(k, j) = (g+_k[j] - g-_k[j]) / (4 eps_k). The step is Stan Math's
+// finite_diff_stepsize, which this test cannot link, written out.
+std::vector<double> dense_reference_hessian(stanli_model* m, const double* q,
+                                            int64_t n) {
+  const auto stepsize = [](double u) {
+    return std::cbrt(std::numeric_limits<double>::epsilon()) *
+           std::fmax(1.0, std::fabs(u));
+  };
+  std::vector<double> x(q, q + n), eps((size_t)n);
+  std::vector<double> gp((size_t)(n * n)), gm((size_t)(n * n));
+  double lp = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    eps[(size_t)i] = stepsize(q[i]);
+    x[(size_t)i] = q[i] + eps[(size_t)i];
+    expect("reference + gradient",
+           stanli_grad(m, x.data(), &lp, gp.data() + i * n) == 0);
+    x[(size_t)i] = q[i];
+  }
+  for (int64_t i = 0; i < n; ++i) {
+    x[(size_t)i] = q[i] - eps[(size_t)i];
+    expect("reference - gradient",
+           stanli_grad(m, x.data(), &lp, gm.data() + i * n) == 0);
+    x[(size_t)i] = q[i];
+  }
+  std::vector<double> h((size_t)(n * n));
+  for (int64_t i = 0; i < n; ++i)
+    for (int64_t j = i; j < n; ++j) {
+      const double hij = (gp[(size_t)(j * n + i)] - gm[(size_t)(j * n + i)]) /
+                             (4.0 * eps[(size_t)j]) +
+                         (gp[(size_t)(i * n + j)] - gm[(size_t)(i * n + j)]) /
+                             (4.0 * eps[(size_t)i]);
+      h[(size_t)(i * n + j)] = hij;
+      h[(size_t)(j * n + i)] = hij;
+    }
+  return h;
+}
+
+// stanli_hessian must give the bytes of the dense form, whatever the output
+// buffer held before the call, and the same bytes on a second call.
+void check_hessian_bits(stanli_model* m, const std::string& name,
+                        const double* q, int64_t n) {
+  const std::vector<double> want = dense_reference_hessian(m, q, n);
+  const size_t bytes = want.size() * sizeof(double);
+  char err[4096]{};
+  double lp = 0;
+  std::vector<double> got((size_t)(n * n), -1.0);
+  expect(name + " hessian evaluates",
+         stanli_hessian(m, q, &lp, nullptr, got.data(), err, sizeof err) == 0);
+  expect(name + " hessian has the bits of the dense form",
+         std::memcmp(got.data(), want.data(), bytes) == 0);
+  std::vector<double> nan_filled((size_t)(n * n),
+                                 std::numeric_limits<double>::quiet_NaN());
+  expect(name + " hessian ignores the old contents of its buffer",
+         stanli_hessian(m, q, &lp, nullptr, nan_filled.data(), err,
+                        sizeof err) == 0 &&
+             std::memcmp(nan_filled.data(), want.data(), bytes) == 0);
+  std::vector<double> again((size_t)(n * n), 7.0);
+  expect(
+      name + " hessian repeats bit for bit",
+      stanli_hessian(m, q, &lp, nullptr, again.data(), err, sizeof err) == 0 &&
+          std::memcmp(again.data(), got.data(), bytes) == 0);
+}
+
 void test_hessian(stanli_model* gauss) {
   char err[4096]{};
   const int64_t n = 3;
@@ -1113,6 +1180,7 @@ void test_hessian(stanli_model* gauss) {
                           sizeof err) == 0 &&
                no_grad == hess);
   }
+  for (const auto& pt : points) check_hessian_bits(gauss, "gauss", pt, n);
   const double q[3] = {0, 0, 0};
   double lp = 0;
   std::vector<double> hess(n * n);
@@ -1155,6 +1223,8 @@ void test_hessian(stanli_model* gauss) {
   }
   expect("coupling is nonzero", std::fabs(thess[1]) > 1e-3);
   expect("trunc_param hessian is exactly symmetric", thess[1] == thess[2]);
+  const double tpoints[2][2] = {{0.4, -0.3}, {1.2, -0.5}};
+  for (const auto& pt : tpoints) check_hessian_bits(tp, "trunc_param", pt, 2);
 
   const double bad[2] = {0.0, -800.0};
   err[0] = '\0';
