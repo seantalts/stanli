@@ -10,9 +10,9 @@ results are in [`data/2026-12-05-hessian-eigen-cells/`](data/2026-12-05-hessian-
 
 | Change | Proof that bits are kept | Measured gain (Apple M3 Ultra, paired against base) |
 | --- | --- | --- |
-| `stanli_hessian_with_poll` keeps one pair of gradients, not two n x n matrices | each cell is still `T(j, i) + T(i, j)` in the same operand order; `test_capi_algorithms` compares with `memcmp` | peak scratch at n = 4000: 244.4 MB -> 0.1 MB; iid n = 4000: 74 -> 48.5 ms; dense gradients unchanged |
-| `share_symmetric_eigensolves`: the second of `eigenvalues_sym` / `eigenvectors_sym` on one matrix copies the first one's decomposition | both forwards run the same statements on a copy of the same input; the backwards and the reverse sweep are unchanged; off under `values_only` | kronecker_gp 164.9 -> 112.5 us per gradient (1.44x -> 2.10x against CmdStan) |
-| `fixed_scalar_cell`: a scalar cell `x[i, j]` / `a[k][i, j]` with fixed Single selectors skips `validate_index` | the descriptor is proved with `validate_index`'s checks before any selector is read; selectors are then checked in axis order with the same error | covid19imperial_v2 `stanli_wa_row` 19.7-19.9 -> 16.3-16.6 ms; 4-chain sampling 222.2 -> 219.2 s |
+| `stanli_hessian_with_poll` keeps one pair of gradients, not two n x n matrices | each cell is still `T(j, i) + T(i, j)` in the same operand order; `test_capi_algorithms` compares with `memcmp` | peak scratch at n = 4000: 244.4 MB -> 0.1 MB; iid n = 4000: 74 -> 51 ms; dense gradients unchanged |
+| `share_symmetric_eigensolves`: the second of `eigenvalues_sym` / `eigenvectors_sym` on one matrix copies the first one's decomposition | both forwards run the same statements on a copy of the same input; the backwards and the reverse sweep are unchanged; off under `values_only` | kronecker_gp 160.7 -> 111.9 us per gradient (1.46x -> 2.07x against CmdStan) |
+| `fixed_scalar_cell`: a scalar cell `x[i, j]` / `a[k][i, j]` with fixed Single selectors skips `validate_index` | the descriptor is proved with `validate_index`'s checks before any selector is read; selectors are then checked in axis order with the same error | covid19imperial_v2 `stanli_wa_row` median 19.79 -> 16.24 ms; 4-chain sampling shows no measurable change with one run per arm (8.3% fewer instructions, 1.8% fewer cycles) |
 
 ## Proof obligations kept for later changes
 
@@ -41,13 +41,15 @@ results are in [`data/2026-12-05-hessian-eigen-cells/`](data/2026-12-05-hessian-
 
 ## Limits
 
-eight_schools_noncentered, which uses neither changed kernel, measured 7 ns
-slower per gradient (122.3 -> 129.6 ns, median of 12 alternating rounds).
-That is about 0.13 ms over its reference run, under the 5 ms floor. The
-likely cause is code layout in the new binary; this was not confirmed.
+One machine, with background load from other users' jobs. Both benchmark
+builds are Release with `STANLI_ACCELERATE=ON`, `STANLI_DEBUG_SWITCHES=ON` and
+`STANLI_STAN_DENSITY_ORACLE=OFF`; the shipped build also turns the debug
+switches off. A first set of timings used a candidate built with the oracle
+on, which keeps 3.7 MB more Stan Math code in the library. That build made
+eight_schools_noncentered look 6-7% slower (122 -> 130 ns per gradient); with
+matched builds the model is unchanged. Those timings were replaced.
 
-One machine, with background load from other users' jobs. In a Debug-SW
-build on this machine, `test_wa_parallel`, `test_prep_deep_expression` and
-the compiled `wapar_deep` fixture of `test_interp_oracle` crash with SIGBUS
-or SIGSEGV for main `368985f1` as well. In Debug, `test_interp_oracle` also
-needs more than its 600 s limit.
+In a Debug-SW build on this machine, `test_wa_parallel`,
+`test_prep_deep_expression` and the compiled `wapar_deep` fixture of
+`test_interp_oracle` crash with SIGBUS or SIGSEGV for main `368985f1` as well.
+In Debug, `test_interp_oracle` also needs more than its 600 s limit.

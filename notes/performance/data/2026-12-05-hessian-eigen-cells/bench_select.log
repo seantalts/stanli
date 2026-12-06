@@ -1,5 +1,5 @@
 402 models; 1 changed programs, 15 use EIGENVALUES_SYM,EIGENVECTORS_SYM,INDEX_DYNAMIC,SET_INDEX_DYNAMIC,LOOP, 0 slower preparations, 0 failures; 24 selected
-preparation over 402 models: geomean 1.003x faster
+preparation over 402 models: geomean 1.004x faster
   ch12_m12_6: uses INDEX_DYNAMIC; uses LOOP; uses SET_INDEX_DYNAMIC
   cm_invgaussian: uses INDEX_DYNAMIC; uses LOOP; uses SET_INDEX_DYNAMIC
   cm_lba2: control
