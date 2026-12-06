@@ -120,3 +120,21 @@ id = "neg-binomial-2-mu-partial-cancellation"
 reason = "Stan Math's mu partial n/mu - (n+phi)/(mu+phi) cancels; stanli's is within 0.5 ULP of the 80-digit value and the reference up to 15 ULP from it."
 name_regex = "^neg_binomial_2_lpmf$"
 max_ulp = 32
+
+# #707 adds the terms of a vectorised density per element and then sums
+# the elements. Stan Math sums each of beta_lpdf's five parts over the
+# elements and then adds the parts. The probe has two elements whose terms
+# are about 1.1 and cancel to a value of 0.002 to 0.15, so either order
+# leaves tens of ULP of rounding in the value. Against 80-digit values over
+# all 189 points of the 63 signatures that the nightly of 2026-12-06
+# flagged, both sides are within 0.6 * eps * sum(|terms|): stanli's mean
+# error is 41 ULP and its largest 188, the reference's 57 and 316. Stanli
+# is closer at 78 of the 110 failing points and farther at 32 (worst 69
+# vs 47 ULP). Neither order is the more accurate one. The largest gap
+# between the two, on the value or a gradient lane, is 4.4e-16 absolute;
+# 1e-15 leaves twice that.
+[[numeric_gate]]
+id = "beta-probe-cancellation"
+reason = "The probe's two beta_lpdf terms cancel; against 80-digit values both summation orders carry tens of ULP of rounding and neither is closer at every point."
+name_regex = "^beta_lpdf$"
+abs_tol = 1e-15

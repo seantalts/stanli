@@ -255,6 +255,11 @@ data = "tests/stanc3_good/overrides/multidim_var_param_ar45_mat23.json"
 oracle_gate = "write_array"
 expected_accept = true
 point_profile = "zeros-and-asymmetric"
+# #707 forms the lower-upper bound transform from the smaller logistic tail.
+# Its log-Jacobian gradient 1 - 2 * inv_logit(x) cancels, and at point 1
+# the reference's value is 39.3 ULP from the 80-digit value and stanli's
+# 24.7 ULP. Points 0 and 2 agree within 10 ULP.
+divergent_points = { "1" = "The log-Jacobian gradient of the lower-upper bound transform cancels. Against 80-digit values, stanli is 24.7 ULP away on gradient[4] and the 23 lanes with the same value, and the reference 39.3 ULP." }
 
 [[case]]
 id = "stanc3.offset-multiplier-validation"
@@ -318,6 +323,12 @@ data = "tests/stanc3_good/overrides/vector-size-stmts.json"
 oracle_gate = "write_array"
 expected_accept = true
 point_profile = "zeros-and-asymmetric"
+# #707 forms the lower-upper bound transform from the smaller logistic tail.
+# Against 80-digit values, stanli is within 0.6 ULP on every gradient lane
+# that differs at points 1 and 2, and the reference is up to 47.2 ULP away.
+# At point 2, gradient[1] is -7.08e-16; the reference returns exactly 0 and
+# stanli is 1.4e-17 from it.
+divergent_points = { "1" = "Bound transform gradient: stanli within 0.6 ULP of the 80-digit value, the reference 19.6 ULP (gradient[0]) and 47.2 ULP (gradient[1]) away.", "2" = "Bound transform gradient: gradient[1] is -7.08e-16; the reference gives exactly 0 and stanli is 1.4e-17 away. gradient[0]: stanli 0.5 ULP, the reference 6.5 ULP." }
 
 [[case]]
 id = "stanc3.lupdf-inlining"
