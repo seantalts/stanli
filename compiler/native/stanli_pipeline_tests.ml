@@ -405,6 +405,56 @@ let fast_math_integer_test () =
   require (not (List.exists stmt mir.Program.log_prob))
     "fast_math=true turned an integer index into a real fma"
 
+(* Partial evaluation must not rewrite an expression into one that throws for
+   inputs the original accepts, that computes something else, or that skips a
+   bounds check. *)
+let fast_math_domain_test () =
+  let code = {|
+    data { real x; int n; matrix[2, 2] A; matrix[2, 2] B; vector[5] v; }
+    transformed data {
+      real c = log(1 - x) + log(1 + x);
+      real d = log(rising_factorial(x, n)) + log(falling_factorial(x, n));
+      int y = bernoulli_rng(inv_logit(x));
+    }
+    parameters { real mu; }
+    model {
+      target += mu * (c + d + y);
+      target += mu * sum(A * log(B));
+      target += mu * v[2:3][2];
+    }
+  |} in
+  let mir =
+    match Stanli_pipeline.compile_mir ~fast_math:true ~model_name:"fast_math_domain" code with
+    | {result= Ok mir; _} -> mir
+    | {result= Error _; _} -> failwith "Stan source did not compile" in
+  let rec expr f (e : Expr.Typed.t) =
+    f e || Expr.Pattern.fold (fun found e -> found || expr f e) false e.pattern in
+  let rec stmt f (s : Stmt.Located.t) =
+    Stmt.Pattern.fold (fun found e -> found || expr f e)
+      (fun found s -> found || stmt f s) false s.pattern in
+  let anywhere f =
+    List.exists (stmt f) (mir.Program.prepare_data @ mir.Program.log_prob) in
+  let calls name (e : Expr.Typed.t) =
+    match e.pattern with
+    | Expr.Pattern.FunApp (Fun_kind.StanLib (called, _), _) -> String.equal called name
+    | _ -> false in
+  let rewrites =
+    List.filter
+      (fun name -> anywhere (calls name))
+      [ "log1m"; "log1p"; "log_rising_factorial"; "log_falling_factorial"
+      ; "bernoulli_logit_rng"; "lmultiply" ] in
+  let indexes_slice (e : Expr.Typed.t) =
+    match e.pattern with
+    | Expr.Pattern.Indexed ({pattern= Expr.Pattern.Indexed (_, inner); _}, _) ->
+        List.exists (function Index.Between _ -> true | _ -> false) inner
+    | _ -> false in
+  let problems =
+    List.map (fun name -> "rewrote an expression into " ^ name) rewrites
+    @ if anywhere indexes_slice then []
+      else ["dropped the bounds check of an index into a slice"] in
+  require (problems = [])
+    ("fast_math=true " ^ String.concat "; " problems)
+
 let () =
   let builtin_sets = Lazy.force Stan_math_signatures.lazy_signatures_alist in
   let materialized () =
@@ -418,6 +468,7 @@ let () =
   arithmetic_preservation_test ();
   fast_math_test ();
   fast_math_integer_test ();
+  fast_math_domain_test ();
   tuple_tests ();
   List.iter (fun code ->
       match (Stanli_pipeline.compile_mir_with_passes
