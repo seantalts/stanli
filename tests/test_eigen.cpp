@@ -474,6 +474,9 @@ FixtureRun run_fixture(const std::string& stem, bool share,
 
 void check_fixture(const std::string& stem, int want_readers,
                    const char* structured = nullptr) {
+  // STANLI_STRUCTURED_LOOPS is a developer switch: a build without the
+  // switches ignores it, so the forced-loop case has nothing to check there.
+  if (structured && !debug_switches_available()) return;
   const std::string name =
       stem + (structured ? std::string(" structured=") + structured : "");
   const FixtureRun on = run_fixture(stem, true, structured);
