@@ -1,0 +1,122 @@
+{
+  "identity": {
+    "config": {
+      "bench": "/Users/xitrium/claud/stanli-4fail/build-rel/bench_grad",
+      "build_timeout": 900.0,
+      "cmdstan": "/Users/xitrium/claud/stanli-4fail/deps/cmdstan",
+      "corpus": "all",
+      "filter": "ctsem_ctsm_post4_100",
+      "gradient_timeout": 60.0,
+      "measure_ms": 40,
+      "pdb": "/Users/xitrium/claud/stanli-4fail/deps/posteriordb",
+      "points": 10,
+      "rounds": 6,
+      "stanc": "/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src/_build/default/src/stanc/stanc.exe",
+      "stancflags": "--O1",
+      "vectorize_probe": "/Users/xitrium/claud/stanli-4fail/deps/stanc3/embed/ca97a660f0075697/stanli-vectorize-probe",
+      "warmup_ms": 20
+    },
+    "executables": {
+      "bench": "c99eff7eb4cafa2173d51d286448fb64cc51562fc11b7584481a8a69afe9eb6c",
+      "stanc": "359c905c882a4263811b17636817ce349f0b8c743a07769e5348e389dc81173c",
+      "vectorize_probe": "b45fee08fac6fae4d796704b557f2678dee9a98fdd9806692db1ce7aa0b94825"
+    },
+    "inputs": {
+      "ctsem_ctsm_post4_100": {
+        "collection": "ctsem",
+        "data": "44cb169bc39119bed8e03d9861373c7a896fc93f79d22ffff15e1dafcc64f11f",
+        "gradient_count": 615531,
+        "point_source": "reference_run",
+        "points_sha256": "f0465df79b8484c30fa217c21b352f878ee6f3c61b18933fe8bb791030629525",
+        "reference_sha256": "6710fe751abac15ce1c7e8ed12791a936de35ed8c390dde2912417af13e8a961",
+        "stan": "b148f5b3f129f981e7a3bfbd966e825c28fbc7314d14e2896d18c7c6bc1b01d2"
+      }
+    },
+    "machine": {
+      "host": "Seans-Mac-Studio.local",
+      "logical_cpus": 32,
+      "platform": "macOS-26.6.2-arm64-arm-64bit",
+      "processor": "arm"
+    },
+    "points_file_sha256": "18352763c1381c0df1e2dfd44504b4596e2d7d1a437708b3d7842f811cc3825e",
+    "protocol": "stanli-corpus-v6",
+    "reference_settings": {
+      "chains": 1,
+      "delta": 0.8,
+      "draws": 1000,
+      "max_depth": 10,
+      "points": 10,
+      "save_warmup": true,
+      "seed": 1,
+      "warmup": 1000
+    },
+    "sources": {
+      "harnesses/corpus_bench.py": "601dfc22b2e88c0379a86707daa88e03b884ce549097e6dc6099d021264c6f65",
+      "tools/bench_cmdstan_grad.cpp": "eb4ef7c0bb27aac34a189f605af5ed0ea0869928293ce5f0aa1793a3a782536f",
+      "tools/bench_grad.cpp": "34751df32fcde1b53bbc0e116d0942f21b0910cdadb3ac9286eb268ca8d73ce8",
+      "tools/benchmark_timer.hpp": "08c7b09589d126d78b91b8f81e53b8f772f58dbcdc906bad9ca70397d13181d4",
+      "tools/cmdstan_ref.py": "d71b5355fb3267ce8b4d14e546f79bbcc707ee86c271a83c68d29010d36699c9",
+      "tools/corpus_inventory.py": "da5ff2e20ef1d7c3e11378b95dd476bd53e50f28bc564c4bf29817dadc4476d9",
+      "tools/numerical_gates.py": "01f0df49779a5b1bbbfde19f93d91dd2b8a324169b6021756e89b5fa712b9fb4",
+      "tools/verify_refs.py": "fb04f46307f0fe400b74d654e0bfd18d977da6b258c8138140bda1d7177e40d9"
+    },
+    "stanli_source": {
+      "head": "f32ed2f317c6f17fc8192928d4b784122daae8db",
+      "tracked_diff_sha256": "f8371fae4daed69bd659a2d662b26f7f0185d6acabe9e8ebec97527f52dbbd7a"
+    },
+    "threads": {
+      "MKL_NUM_THREADS": "1",
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "STAN_NUM_THREADS": "1",
+      "VECLIB_MAXIMUM_THREADS": "1"
+    },
+    "toolchains": {
+      "build_environment": {
+        "CC": null,
+        "CFLAGS": null,
+        "CPPFLAGS": null,
+        "CXX": null,
+        "CXXFLAGS": null,
+        "LDFLAGS": null,
+        "MAKEFLAGS": null
+      },
+      "clang_sha256": "b8763cf250e607a778bb4603cecb5b90338814d0a3dfcba0d57b1de242f610e9",
+      "cmdstan": {
+        "head": "d3d5df6a22565edbe13edbd4eb40762cc8c5a4d6",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "libraries": {
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_cvodes.a": "3c7398013f7c7c2d271be1107495b4af3fa6c91ce4b276987e7da589c1b3a9ab",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_idas.a": "c4fa89a1f841cba924769baf133fa60cd0fac4a94c1c3bfd247664600de62ca7",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_kinsol.a": "9c277256b65e09dc5b77e26ccf9c967cbd612c7f86f9334e334ed1678c19a2b7",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_nvecserial.a": "d1ea28ff4d38bb0e14febc427c257e67141451399ceb3a4f70ad348cfb2e60f3",
+        "stan/lib/stan_math/lib/tbb/libtbb.dylib": "3e1261fbe451cdfd7eddb0c93507065128c8ab02d4fcbbbfb20385a61f6f5289",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc.dylib": "9a6247602224ac8e233f06e381e38be4797a8120c9944828eeba971e75c5879f",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc_proxy.dylib": "0aba46a96c6c38bb32f8a7aa43dfd8d0b9aa1bc8537a1160d22b566dc8304e21"
+      },
+      "math": {
+        "head": "5252d51d47c1d5e78005fc043ad996fad6dd8da8",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stan": {
+        "head": "a6806ef8477a7b5f65b27449ec33528c162bc024",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stanli_fmt": {
+        "head": "40626af88bd7df9a5fb80be7b25ac85b122d6c21",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stanli_math": {
+        "head": "5252d51d47c1d5e78005fc043ad996fad6dd8da8",
+        "tracked_diff_sha256": "a46ab8328d3da9cfaa9b5787dc73261f9f96d46bf6a935d1af1e1aed6a8040eb"
+      },
+      "stanli_stan": {
+        "head": "a6806ef8477a7b5f65b27449ec33528c162bc024",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  },
+  "run_id": "caf3b9d763c10d99",
+  "started_utc": "2026-12-06T17:14:01Z"
+}

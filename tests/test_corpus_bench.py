@@ -23,6 +23,7 @@ from harnesses.corpus_bench import (COLS, PROTOCOL, row_line,
     upgrade_header, Runner, PhaseFailure, parse_timing, check_pair,
     summarize_pairs, paired_order, open_run, measure_model,
     build_model, run_config)
+from numerical_gates import GATES, Gate, gate
 
 
 class EnvironmentTests(unittest.TestCase):
@@ -201,12 +202,35 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(off["max_scaled_error"], off["scaled_errors"][1])
 
     def test_lp_only_pair_ignores_the_gradient_but_not_lp(self):
+        lp_only = Gate(limit=1e-9, lp_only=True, reason="test")
         noisy_gradient = driver_output(values=lambda k: [-3.0 - k, 9.0])
-        self.assertEqual(check_pair(self.pair(cmdstan=noisy_gradient), lp_only=True)["kept_points"],
+        self.assertEqual(check_pair(self.pair(cmdstan=noisy_gradient), lp_only)["kept_points"],
                          [0, 1, 2])
-        with self.assertRaisesRegex(PhaseFailure, "point 0.*mismatch"):
+        with self.assertRaisesRegex(PhaseFailure, r"^point 0: density mismatch: scaled error 0\.333 > 1e-09$"):
             check_pair(self.pair(cmdstan=driver_output(values=lambda k: [-2.0 - k, 2.0 + k])),
-                       lp_only=True)
+                       lp_only)
+
+    def test_a_model_limit_replaces_1e_9_for_lp_and_gradient(self):
+        loose = Gate(limit=1e-8, lp_only=False, reason="test")
+        def off_by(delta):
+            return self.pair(cmdstan=driver_output(values=lambda k: [-3.0 - k, 2.0 + k + delta]))
+        with self.assertRaisesRegex(PhaseFailure, "density/gradient mismatch: scaled error .* > 1e-09$"):
+            check_pair(off_by(1e-8))
+        checked = check_pair(off_by(1e-8), loose)
+        self.assertAlmostEqual(checked["max_scaled_error"], 1e-8 / 2, delta=1e-15)
+        with self.assertRaisesRegex(PhaseFailure, r"^point 0: density/gradient mismatch: scaled error .* > 1e-08$"):
+            check_pair(off_by(1e-7), loose)
+
+    def test_published_gates(self):
+        self.assertEqual((gate("some_model").limit, gate("some_model").lp_only), (1e-9, False))
+        for model, limit, lp_only in (("kronecker_gp", 1e-9, True),
+                                      ("stanguide_ode_adjoint", 1e-9, True),
+                                      ("examplemodels_gp_fit_multi_output", 3e-7, True),
+                                      ("nn_rbm1bJ100", 1e-8, False)):
+            with self.subTest(model):
+                self.assertEqual((gate(model).limit, gate(model).lp_only), (limit, lp_only))
+                self.assertIs(gate(model), GATES[model])
+                self.assertTrue(gate(model).reason)
 
     def test_points_non_finite_in_both_engines_are_dropped(self):
         checked = check_pair(self.pair(driver_output(dropped=(0, 2)), driver_output(dropped=(0, 2))))
@@ -408,6 +432,13 @@ class SetupEstimateTests(SetupEstimateFixture):
         self.assertNotIn("stanli_estimated_s", record["row"])
         self.assertNotIn("cmdstan_estimated_s", record["row"])
         self.assertEqual(record["row"]["cmdstan_build_s"], 5)
+
+    def test_the_models_own_gate_decides(self):
+        self.mismatch = 2
+        with mock.patch.dict(GATES, m=Gate(limit=1e-9, lp_only=True, reason="test")):
+            record = self.measure()
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(record["gradients"][0]["scaled_errors"], [0, 0, 0])
 
     def test_gradient_commands_carry_the_window_and_point_settings(self):
         self.measure()
@@ -725,6 +756,8 @@ class BenchmarkCatalogTests(unittest.TestCase):
         self.records[1]["row"].update(note="point 0: density/gradient mismatch: scaled error 0.0723")
         failures = self.sections()["failures"]
         self.assertTrue(failures.startswith("### Fails the numerical check"))
+        self.assertIn("The limit is 1e-9 scaled error unless the model has its own limit "
+                      "([details](#numerical-gate)).", failures)
         self.assertIn("- `failed`: point 0: density/gradient mismatch: scaled error 0.0723", failures)
         self.assertNotIn("Not measured", failures)
 
@@ -833,6 +866,25 @@ class BenchmarkCatalogTests(unittest.TestCase):
         pair["max_scaled_error"] = 2e-9
         with self.assertRaisesRegex(ValueError, "numerical gate"):
             self.render()
+
+    def test_a_model_with_its_own_limit_is_checked_against_it(self):
+        pair = self.records[0]["gradients"][0]
+        with mock.patch.dict(GATES, good=Gate(limit=1e-8, lp_only=False, reason="test")):
+            pair["scaled_errors"][1] = pair["max_scaled_error"] = 5e-9
+            self.assertIn("`good`", self.render())
+            pair["scaled_errors"][1] = pair["max_scaled_error"] = 2e-8
+            with self.assertRaisesRegex(ValueError, "numerical gate"):
+                self.render()
+
+    def test_gates_list_every_model_with_its_own_limit(self):
+        from tools.corpus_table import render_gates
+        with mock.patch.dict(GATES, clear=True):
+            GATES.update(a=Gate(limit=3e-7, lp_only=True, reason="ill-conditioned"),
+                         b=Gate(limit=1e-8, lp_only=False, reason="sums that cancel"))
+            self.assertEqual(render_gates(),
+                             "| Model | Checked | Limit | Why |\n| --- | --- | ---: | --- |\n"
+                             "| `a` | log density | 3e-7 | ill-conditioned |\n"
+                             "| `b` | log density and gradient | 1e-8 | sums that cancel |")
 
     def test_recorded_errors_must_be_consistent(self):
         pair = self.records[0]["gradients"][1]

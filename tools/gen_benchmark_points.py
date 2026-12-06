@@ -285,7 +285,7 @@ def generate(cases, lib, probe, output, seed=1, warmup=1000, draws=1000, jobs=8,
              points=POINTS, selected=None):
     """cases maps every corpus model to (stan path, data path); selected names the ones to rerun."""
     settings = dict(seed=seed, chains=1, warmup=warmup, draws=draws, delta=DELTA, max_depth=MAX_DEPTH,
-                    save_warmup=True, points=points, timeout_s=timeout)
+                    save_warmup=True, points=points)
     selected = sorted(cases) if selected is None else sorted(selected)
     existing = bp.load(output) if pathlib.Path(output).exists() else None
     old = existing["models"] if existing else {}

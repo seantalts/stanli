@@ -37,7 +37,7 @@ import benchmark_charts
 import testing_table
 import toolchain
 from corpus_inventory import local_cases
-from corpus_table import (FIXED_GRADIENT_COUNT, render_catalog_sections,
+from corpus_table import (FIXED_GRADIENT_COUNT, render_catalog_sections, render_gates,
                           render_vectorized_sections)
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -251,6 +251,7 @@ def compute():
         "benchmark_table_notes": catalog["notes"],
         "benchmark_runs": catalog["runs"] + "\n\n" + vectorized["runs"],
         "benchmark_failures": catalog["failures"],
+        "benchmark_gates": render_gates(),
         "benchmark_hardware": hardware,
         "benchmark_host": host,
         "benchmark_models": str(len(manifest["identity"]["inputs"])),
