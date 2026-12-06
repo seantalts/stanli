@@ -150,6 +150,13 @@ struct SolverActivity {
   static constexpr SolverActivity of(uint8_t byte) { return {byte}; }
 };
 
+// Op::variant of OP_EIGENVALUES_SYM and OP_EIGENVECTORS_SYM. Set by
+// share_symmetric_eigensolves (stanli/eigen_share.hpp) on the second op of a
+// pair over one matrix: in = {A, vectors, values} holds the decomposition that
+// the first op computed, and the forward copies it instead of solving again,
+// except under values_only. Zero is today's single-input op.
+inline constexpr uint8_t kEigFromPair = 1u;
+
 // Bit 6 of a dynamic-length mask names the output; bits 0..5 name inputs.
 inline constexpr uint8_t kDynamicLengthOutput = 1u << 6;
 static_assert(sizeof(Op::in) / sizeof(Op::in[0]) == 6,

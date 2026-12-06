@@ -466,6 +466,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/inplace.cpp
   runtime/src/constfold.cpp
   runtime/src/cse.cpp
+  runtime/src/eigen_share.cpp
   runtime/src/gp_cov_fusion.cpp
   runtime/src/target_sums.cpp
   runtime/src/graph_print.cpp
@@ -2120,7 +2121,8 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS
   test_prep_profile_reroll_dispositions test_write_array_semantics
   hypergeometric_1f0_register_reference
   hypergeometric_1f0_structured_reference callback_geometry
-  test_run_rng test_ctsem_engine test_data_loop_memo test_prep_work)
+  test_run_rng test_ctsem_engine test_data_loop_memo test_prep_work
+  test_eigen)
 list(APPEND STANLI_DEBUG_SWITCH_ONLY_TESTS
   test_region_map test_structured_loop ${STANLI_STRUCTURED_LARGE_TESTS}
   test_cross_path

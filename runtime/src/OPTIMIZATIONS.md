@@ -109,17 +109,20 @@ order, from `Lowering::run_passes` in `lower.cpp`:
 10. in-place updates again, for slice stores created by partitioning
 11. eliding of full-extent stores (`inplace.cpp`)
 12. common-subexpression elimination (`cse.cpp`)
-13. tape islands (`island.cpp`)
+13. sharing of symmetric eigendecompositions (`eigen_share.cpp`, log density
+    only)
+14. tape islands (`island.cpp`)
 
 Each stage has a section below. Not every stage runs on every
-graph. A `PassPlan` in `lower_internal.hpp` switches five of them on or off:
-constant folding, partitioning, eliding stores, CSE and islands. The
-log-density graph runs all five. The `write_array` graph is forward only and
-has no target to reduce, so it runs constant folding and CSE and skips the
-other three. The body of a higher-order callback (`kCallbackPasses`) runs
-partitioning, eliding and CSE. It skips constant folding, because its inactive
-inputs are bound at run time and folding would evaluate them against zero
-storage, and it skips islands. The two in-place re-runs do work only if the
+graph. A `PassPlan` in `lower_internal.hpp` switches six of them on or off:
+constant folding, partitioning, eliding stores, CSE, eigendecomposition
+sharing and islands. The log-density graph runs all six. The `write_array`
+graph is forward only and has no target to reduce, so it runs constant
+folding and CSE and skips the other four. The body of a higher-order callback
+(`kCallbackPasses`) runs partitioning, eliding and CSE. It skips constant
+folding, because its inactive inputs are bound at run time and folding would
+evaluate them against zero storage, and it skips eigendecomposition sharing
+and islands. The two in-place re-runs do work only if the
 stage before them replaced something.
 
 Fast mode (`CompileOptions::fast_math`) does change the numbers, within the
@@ -829,6 +832,58 @@ value nothing reads, and a copy that shares another op's value once nothing
 reads it (merging terms leaves the copies that computed their arguments
 unread). It drops no other unused op, since an unused density can still
 reject.
+
+## Shared symmetric eigendecompositions (`eigen_share.cpp`, disable: `STANLI_NO_EIGEN_SHARE=1`)
+
+`eigenvalues_sym` and `eigenvectors_sym` each run Eigen's full
+`SelfAdjointEigenSolver`. Each kernel returns one half of the result and
+keeps the other half in scratch, because its pullback needs it. So when a
+model calls both functions on one matrix, the second solve computes nothing
+new. `kronecker_gp` does this for two 30 x 30 matrices, and the two solves
+took 68% of its gradient.
+
+The pass keeps both ops, both pullbacks and both places in the reverse
+sweep. It changes only what the second op (the reader) does in its forward
+pass. The first op (the owner) gets a hidden second output (`out2`) that
+holds the half it keeps in scratch: the values for an `eigenvectors_sym`
+owner, the vectors for an `eigenvalues_sym` owner. The reader gets the
+inputs `{A, vectors, values}` and the variant `kEigFromPair`, and its forward
+copies the two halves into its own output and scratch instead of solving.
+Its pullback never reads the two extra inputs.
+
+The result has the same bits. Outside `values_only`, both forward kernels
+make the same `check_symmetric` call and run the same solver on a copy of
+the same input, so the copies are the bytes that the reader's own solve
+would produce, at the same addresses. Under `values_only`, the reader
+ignores its extra inputs and solves as before, and the owner writes no
+`out2`. A fused op would be a smaller graph, but it would add both
+contributions to the adjoint of `A` at one point of the reverse sweep instead
+of two. That changes the order of floating-point additions, and
+`kronecker_gp` amplifies a last-bit change by about 1e16.
+
+The pairing needs three facts, which the pass checks as CSE does:
+
+- No op writes `A` between the owner and the reader. The key carries the
+  version of `A`, and every write to a slot increases its version.
+- The owner's output still holds its value when the reader runs, because the
+  owner is the only op in the graph that writes that slot.
+- The hidden slot has one writer, the owner.
+
+The pass leaves an op alone if it has more than one input, a variant, an
+`out2`, a payload, a runtime length, or a value that CSE shares with a copy
+(`primal_source`), or if `n < 2`. With `n = 1` the solve is trivial, and an
+`eigenvalues_sym` op with one output value can run inside an island, where
+an op with `out2` is refused. The pass runs after CSE, whose key must see
+the ops with their one input, and before islands. It reads only the
+top-level ops of the log-density graph. The `write_array` graph and the
+bodies of loops, `reduce_sum` calls and callbacks keep both solves.
+
+Cost: one hidden slot and its adjoint per pair (n doubles for an
+`eigenvectors_sym` owner, n^2 for an `eigenvalues_sym` owner), and a copy of
+n^2 + n doubles in the reader's forward. `kronecker_gp`'s gradient falls
+from 161 to 111 us. `tests/test_eigen.cpp` compares the bytes of values,
+gradients and errors with and without the pass, for graphs and for the
+`eigen_pair*` fixtures.
 
 ## Native scalar probability categorical (`message.cpp`)
 
@@ -2169,6 +2224,7 @@ Graph passes:
 | `STANLI_NO_PARTITION` | turn off lane partitioning | `partition.cpp` |
 | `STANLI_LANE_REPORT` | print why re-rolling and partitioning left each group of matching lanes unfused, and how many target terms were listed twice | `lower.cpp`, `pass_util.hpp` |
 | `STANLI_NO_CSE` | turn off common-subexpression elimination | `cse.cpp` |
+| `STANLI_NO_EIGEN_SHARE` | solve `eigenvalues_sym` and `eigenvectors_sym` of one matrix separately again | `eigen_share.cpp` |
 | `STANLI_NO_SELECT` | keep every ternary whose condition depends on a parameter in a region, instead of lowering the safe ones to `OP_COMPARE` and `OP_SELECT` | `lower_stmt.cpp` |
 | `STANLI_NO_LIVE_IN_ACTIVITY` | bind every live-in of a statement or ternary island as active again, instead of only those that a parameter reaches | `lower_stmt.cpp` |
 | `STANLI_NO_DENSITY_MASK` | bind every density argument in a generated backward as a recorder scalar again, instead of by its activity mask | `adjoint.cpp` |

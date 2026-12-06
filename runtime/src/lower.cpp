@@ -5,6 +5,7 @@
 #include "lower_worker.hpp"
 #include "pass_util.hpp"
 #include <stanli/debug_switch.hpp>
+#include <stanli/eigen_share.hpp>
 #include <stanli/gp_cov_fusion.hpp>
 #include <stanli/target_sums.hpp>
 #include <stanli/execution_report.hpp>
@@ -1060,6 +1061,17 @@ void Lowering::run_passes(const std::vector<int>& roots, const PassPlan& plan) {
         cse(g, out.fills, target_terms, roots, compile_options.fast_math);
     trace("cse", cse_time, roots, PrepTrace::Extra::Removed,
           cse_st.ops_removed);
+  }
+  if (plan.eigen_share) {
+    // After CSE, whose key must see each eigen op with its one input, and
+    // before islands, which refuse an op with out2. Off under
+    // STANLI_NO_EIGEN_SHARE. A graph without a pair keeps the stage list it
+    // had, in pass dumps and preparation profiles.
+    const auto eigen_share_time = prep.start();
+    const int shared = share_symmetric_eigensolves(g);
+    if (shared > 0)
+      trace("eigen_share", eigen_share_time, roots, PrepTrace::Extra::Rewrites,
+            shared);
   }
   if (plan.island) {
     // LAST, after every other pass has had first crack: compile whatever

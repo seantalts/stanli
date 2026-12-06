@@ -1941,9 +1941,26 @@ void transpose_bwd(KernelCtx& ctx) {
 // ---- symmetric eigendecomposition ----------------------------------------
 // idata = {n}. Values ascending, vectors as columns, matching Eigen's
 // SelfAdjointEigenSolver, which is what stan-math uses.
+//
+// When both functions of one matrix run, share_symmetric_eigensolves
+// (eigen_share.cpp) gives the first op an out2 for the half it otherwise keeps
+// only in scratch, and makes the second op a reader: variant kEigFromPair,
+// in = {A, vectors, values}. Outside values_only both forwards run the same
+// statements on a copy of the same input, so the reader copies exactly the
+// bytes its own solve would produce. Under values_only the reader solves as
+// before and the owner writes no out2. The backwards are unchanged.
+bool eigen_from_pair(const KernelCtx& ctx) {
+  return (ctx.variant & kEigFromPair) != 0 && !values_only(ctx);
+}
+
 void eigvals_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   if (n == 0) return;
+  if (eigen_from_pair(ctx)) {
+    std::copy_n(ctx.in[2].data, n, ctx.out.data);
+    std::copy_n(ctx.in[1].data, n * n, ctx.scratch);
+    return;
+  }
   MatD a = CMapM(ctx.in[0].data, n, n);
   if (values_only(ctx)) {
     Eigen::Map<VecD>(ctx.out.data, n) = stan::math::eigenvalues_sym(a);
@@ -1958,6 +1975,7 @@ void eigvals_fwd(KernelCtx& ctx) {
   Eigen::SelfAdjointEigenSolver<MatD> solver(a);
   Eigen::Map<VecD>(ctx.out.data, n) = solver.eigenvalues();
   MapM(ctx.scratch, n, n) = solver.eigenvectors();
+  if (ctx.out2.data) std::copy_n(ctx.scratch, n * n, ctx.out2.data);
 }
 void eigvals_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
@@ -1972,14 +1990,21 @@ void eigvals_bwd(KernelCtx& ctx) {
 void eigvecs_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   if (n == 0) return;
+  if (eigen_from_pair(ctx)) {
+    std::copy_n(ctx.in[1].data, n * n, ctx.out.data);
+    std::copy_n(ctx.in[2].data, n, ctx.scratch);
+    return;
+  }
   MatD a = CMapM(ctx.in[0].data, n, n);
   // eigenvectors_sym's prim check deliberately names eigenvalues_sym; retain
   // that observable spelling together with its underlying full solver.
   stan::math::check_symmetric("eigenvalues_sym", "m", a);
   Eigen::SelfAdjointEigenSolver<MatD> solver(a);
   MapM(ctx.out.data, n, n) = solver.eigenvectors();
-  if (!values_only(ctx))
+  if (!values_only(ctx)) {
     Eigen::Map<VecD>(ctx.scratch, n) = solver.eigenvalues();
+    if (ctx.out2.data) std::copy_n(ctx.scratch, n, ctx.out2.data);
+  }
 }
 void eigvecs_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
