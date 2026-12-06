@@ -1,25 +1,25 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/agy/stanli-wt/bench-refresh/build-rel/bench_grad",
+      "bench": "/Users/xitrium/claud/stanli-4fail/build-rel/bench_grad",
       "build_timeout": 900.0,
-      "cmdstan": "/Users/xitrium/agy/stanli-wt/bench-refresh/deps/cmdstan",
+      "cmdstan": "/Users/xitrium/claud/stanli-4fail/deps/cmdstan",
       "corpus": "all",
       "filter": "",
       "gradient_timeout": 60.0,
       "measure_ms": 40,
-      "pdb": "/Users/xitrium/agy/stanli-wt/bench-refresh/deps/posteriordb",
+      "pdb": "/Users/xitrium/claud/stanli-4fail/deps/posteriordb",
       "points": 10,
       "rounds": 6,
-      "stanc": "/Users/xitrium/agy/stanli-wt/bench-refresh/deps/stanc3/stanc-pinned",
+      "stanc": "/Users/xitrium/claud/stanli-4fail/deps/stanc3/stanc-pinned",
       "stancflags": "",
-      "vectorize_probe": "/Users/xitrium/agy/stanli-wt/bench-refresh/deps/stanc3/embed/ca97a660f0075697/stanli-vectorize-probe",
+      "vectorize_probe": "/Users/xitrium/claud/stanli-4fail/deps/stanc3/embed/ca97a660f0075697/stanli-vectorize-probe",
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "82c2f78548fcbe2acb35ab8e826cff5534beb194e7de27791a6da9991bab0e0f",
-      "stanc": "42b4b57363d05b99e61e2df42b852f948ed92bfc651bcb2ca2ea721e29757873",
-      "vectorize_probe": "a33d6d2323d6348ec8fb218e7e743371f2339f93c0e4863562b014bae26c7c03"
+      "bench": "c99eff7eb4cafa2173d51d286448fb64cc51562fc11b7584481a8a69afe9eb6c",
+      "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
+      "vectorize_probe": "b45fee08fac6fae4d796704b557f2678dee9a98fdd9806692db1ce7aa0b94825"
     },
     "inputs": {
       "2pl_latent_reg_irt": {
@@ -1180,9 +1180,10 @@
       "ctsem_ctsm_post4_100": {
         "collection": "ctsem",
         "data": "44cb169bc39119bed8e03d9861373c7a896fc93f79d22ffff15e1dafcc64f11f",
-        "gradient_count": 5000,
-        "point_source": "fixed",
-        "reference_sha256": "0d97b00afb4f1cfdfd71ebbddbcb2bbf03026dbd2db128da785b02da31427a22",
+        "gradient_count": 615531,
+        "point_source": "reference_run",
+        "points_sha256": "f0465df79b8484c30fa217c21b352f878ee6f3c61b18933fe8bb791030629525",
+        "reference_sha256": "6710fe751abac15ce1c7e8ed12791a936de35ed8c390dde2912417af13e8a961",
         "stan": "b148f5b3f129f981e7a3bfbd966e825c28fbc7314d14e2896d18c7c6bc1b01d2"
       },
       "diamonds": {
@@ -3630,12 +3631,12 @@
       }
     },
     "machine": {
-      "host": "SeansMacStudio",
+      "host": "Seans-Mac-Studio.local",
       "logical_cpus": 32,
       "platform": "macOS-26.6.2-arm64-arm-64bit",
       "processor": "arm"
     },
-    "points_file_sha256": "83a1ae8640c7e7bd326a2d5ea333410c71236cc3d1ddc3fe69e278e8ecab9233",
+    "points_file_sha256": "18352763c1381c0df1e2dfd44504b4596e2d7d1a437708b3d7842f811cc3825e",
     "protocol": "stanli-corpus-v6",
     "reference_settings": {
       "chains": 1,
@@ -3645,20 +3646,20 @@
       "points": 10,
       "save_warmup": true,
       "seed": 1,
-      "timeout_s": 1800,
       "warmup": 1000
     },
     "sources": {
-      "harnesses/corpus_bench.py": "b7eca9c458f195ee45d40cd49845f8e11d1090bea40ee827dd0a2ce454292b2f",
+      "harnesses/corpus_bench.py": "601dfc22b2e88c0379a86707daa88e03b884ce549097e6dc6099d021264c6f65",
       "tools/bench_cmdstan_grad.cpp": "eb4ef7c0bb27aac34a189f605af5ed0ea0869928293ce5f0aa1793a3a782536f",
       "tools/bench_grad.cpp": "34751df32fcde1b53bbc0e116d0942f21b0910cdadb3ac9286eb268ca8d73ce8",
       "tools/benchmark_timer.hpp": "08c7b09589d126d78b91b8f81e53b8f772f58dbcdc906bad9ca70397d13181d4",
       "tools/cmdstan_ref.py": "d71b5355fb3267ce8b4d14e546f79bbcc707ee86c271a83c68d29010d36699c9",
       "tools/corpus_inventory.py": "da5ff2e20ef1d7c3e11378b95dd476bd53e50f28bc564c4bf29817dadc4476d9",
+      "tools/numerical_gates.py": "01f0df49779a5b1bbbfde19f93d91dd2b8a324169b6021756e89b5fa712b9fb4",
       "tools/verify_refs.py": "fb04f46307f0fe400b74d654e0bfd18d977da6b258c8138140bda1d7177e40d9"
     },
     "stanli_source": {
-      "head": "368985f1791dc85e0f9942fc806b51bab94b0d62",
+      "head": "f32ed2f317c6f17fc8192928d4b784122daae8db",
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
@@ -3684,13 +3685,13 @@
         "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       },
       "libraries": {
-        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_cvodes.a": "9aa4a3b2e3ff7e1b3281c996e17efe9727725bc9a3601ba6ea11df4f7ce4bcd5",
-        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_idas.a": "c64889af6f4af7d0ca36a339f9ada3ff17064850ff02d3ba6cb6ced3eb402128",
-        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_kinsol.a": "be1c15f5568bbb2162be73cb185cc3310e166ada427d37face4ba019e458eb06",
-        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_nvecserial.a": "b29e993db2c01df43967e90fe0e303fab608615ad122975f15c942abf99701bc",
-        "stan/lib/stan_math/lib/tbb/libtbb.dylib": "6400fabf2cf64f52cd2c76c5638ab728958a60fa173094661f688cf43825ef01",
-        "stan/lib/stan_math/lib/tbb/libtbbmalloc.dylib": "63a8c9a4bf7f8afe8b272345b17dd121ccdeedfccbc3c0bb66ddf018e124ea78",
-        "stan/lib/stan_math/lib/tbb/libtbbmalloc_proxy.dylib": "eaabe9d39f05652040f2c1c374f569ef4156bbcc92836af72b2ba6a441ffb51a"
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_cvodes.a": "3c7398013f7c7c2d271be1107495b4af3fa6c91ce4b276987e7da589c1b3a9ab",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_idas.a": "c4fa89a1f841cba924769baf133fa60cd0fac4a94c1c3bfd247664600de62ca7",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_kinsol.a": "9c277256b65e09dc5b77e26ccf9c967cbd612c7f86f9334e334ed1678c19a2b7",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_nvecserial.a": "d1ea28ff4d38bb0e14febc427c257e67141451399ceb3a4f70ad348cfb2e60f3",
+        "stan/lib/stan_math/lib/tbb/libtbb.dylib": "3e1261fbe451cdfd7eddb0c93507065128c8ab02d4fcbbbfb20385a61f6f5289",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc.dylib": "9a6247602224ac8e233f06e381e38be4797a8120c9944828eeba971e75c5879f",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc_proxy.dylib": "0aba46a96c6c38bb32f8a7aa43dfd8d0b9aa1bc8537a1160d22b566dc8304e21"
       },
       "math": {
         "head": "5252d51d47c1d5e78005fc043ad996fad6dd8da8",
@@ -3714,6 +3715,6 @@
       }
     }
   },
-  "run_id": "381ae87745a4b2b0",
-  "started_utc": "2026-12-06T01:49:55Z"
+  "run_id": "80a3424aedae8479",
+  "started_utc": "2026-12-06T16:22:19Z"
 }

@@ -287,11 +287,17 @@ class MergeTests(unittest.TestCase):
         self.generate()
         before = self.output.read_bytes()
         self.ran.clear()
-        for change in (dict(seed=2), dict(warmup=5), dict(timeout=90), dict(points=4)):
+        for change in (dict(seed=2), dict(warmup=5), dict(draws=7), dict(points=4)):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "settings"):
                 self.generate(selected=["a"], **change)
         self.assertEqual(self.ran, [])
         self.assertEqual(self.output.read_bytes(), before)
+
+    def test_a_rerun_of_named_models_may_use_another_time_limit(self):
+        self.generate()
+        doc = self.generate(selected=["a"], timeout=90)
+        self.assertEqual(sorted(doc["models"]), ["a", "b", "c"])
+        self.assertNotIn("timeout_s", doc["settings"])
 
     def test_a_build_change_alone_merges(self):
         self.generate(build="old-build")
@@ -423,7 +429,7 @@ class GeneratorTests(unittest.TestCase):
         doc = self.generate(self.root / "points.json.gz", warmup=1000000, draws=1000000, timeout=2)
         self.assertEqual(doc["models"]["good"]["source"], "fixed")
         self.assertIn("timed out after 2 s", doc["models"]["good"]["reason"])
-        self.assertEqual(doc["settings"]["timeout_s"], 2)
+        self.assertNotIn("timeout_s", doc["settings"])
 
     def test_rerun_is_byte_identical(self):
         self.generate(self.root / "a.json.gz")

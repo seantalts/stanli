@@ -1,0 +1,2 @@
+model	params	stanli_compile_s	stanli_prep_s	cmdstan_stanc_s	cmdstan_build_s	stanli_ns_grad	cmdstan_ns_grad	stanli_ns_grad_mad	cmdstan_ns_grad_mad	paired_speedup	paired_speedup_mad	paired_rounds	points_kept	points_dropped	point_source	gradient_count	stanli_estimated_s	cmdstan_estimated_s	run_id	note
+ctsem_ctsm_post4_100	580	0.09102904099999998	0.1913427505	17.711691625	418.1509102079999	18448736.1	46974118.9	30347.16666666791	83750.10000000149	2.5469101186569847	0.005217229959770364	6	10	0	reference_run	615531	11356.0513521606	29349.8889824689	caf3b9d763c10d99	""
