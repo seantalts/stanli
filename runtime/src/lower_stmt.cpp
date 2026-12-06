@@ -561,6 +561,40 @@ static bool has_loop_control(const mir::Stmt& s) {
   if (s.kind == mir::Stmt::For || s.kind == mir::Stmt::While) return false;
   return std::any_of(s.body.begin(), s.body.end(), has_loop_control);
 }
+const Lowering::LoopNames& Lowering::loop_names(const mir::Stmt& loop,
+                                                LoopNames* scratch) {
+  const bool owned = program_loops && program_loops->count(&loop);
+  if (owned)
+    if (const auto found = loop_names_cache.find(&loop);
+        found != loop_names_cache.end())
+      return found->second;
+  ++prep.loop_name_sets;
+  LoopNames names;
+  mir::collect_names(loop, &names.mentioned);
+  if (loop.kind == mir::Stmt::For) names.mentioned.insert(loop.loopvar);
+  std::vector<std::string> assigned;
+  assigned_names(loop, &assigned);
+  collect_loop_locals(loop, &names.written);
+  names.written.insert(assigned.begin(), assigned.end());
+  if (owned) return loop_names_cache[&loop] = std::move(names);
+  *scratch = std::move(names);
+  return *scratch;
+}
+void Lowering::index_program_loops(const mir::Program& p) {
+  auto loops = std::make_shared<std::unordered_set<const mir::Stmt*>>();
+  const std::function<void(const mir::Stmt&)> visit = [&](const mir::Stmt& s) {
+    if (s.kind == mir::Stmt::For || s.kind == mir::Stmt::While)
+      loops->insert(&s);
+    for (const auto& child : s.body) visit(child);
+  };
+  for (const auto* section : {&p.prepare_data, &p.log_prob,
+                              &p.generate_quantities, &p.transform_inits})
+    for (const auto& s : *section) visit(s);
+  for (const auto& f : p.fun_defs)
+    for (const auto& s : f.body) visit(s);
+  program_loops = std::move(loops);
+  loop_names_cache.clear();
+}
 // The scan before an unroll can find a branch decided where lowering finds
 // it undecided, for example when a local that the scan evaluates lives in
 // the graph. Lowering's own answer is the one that counts.
@@ -568,14 +602,9 @@ std::optional<Lowering::Flow> Lowering::unroll_or_region(
     const mir::Stmt& loop, const std::function<std::optional<Flow>()>& unroll) {
   if (!std::any_of(loop.body.begin(), loop.body.end(), has_loop_control))
     return unroll();
-  std::set<std::string> mentioned, written;
-  mir::collect_names(loop, &mentioned);
-  if (loop.kind == mir::Stmt::For) mentioned.insert(loop.loopvar);
-  std::vector<std::string> assigned;
-  assigned_names(loop, &assigned);
-  collect_loop_locals(loop, &written);
-  written.insert(assigned.begin(), assigned.end());
-  WaSnapshot before = wa_snapshot(mentioned, &written);
+  LoopNames scratch;
+  const LoopNames& names = loop_names(loop, &scratch);
+  WaSnapshot before = wa_snapshot(names.mentioned, &names.written);
   try {
     return unroll();
   } catch (const LoopControlInBranch&) {
@@ -3100,10 +3129,19 @@ Lowering::Flow Lowering::lower_stmt_impl(const mir::Stmt& s) {
       // The bounds come first so a zero-trip loop never evaluates its body.
       // Only a break or continue can answer yes, so a body without one is
       // not scanned.
+      //
+      // A loop of one trip is not scanned either. The scan would evaluate
+      // the same conditions that lowering the trip evaluates, and when one
+      // of them selects a break or continue at run time, unroll_or_region
+      // rolls the trip back and lowers the loop as one region, as a yes
+      // from the scan would. stanc inlines a function with an early return
+      // as a loop of one trip.
       bool has_runtime_loop_control = false;
-      if (std::any_of(s.body.begin(), s.body.end(), has_loop_control)) {
+      if (lo != hi &&
+          std::any_of(s.body.begin(), s.body.end(), has_loop_control)) {
         const IntEnvScope saved{*this};
         for (int64_t v = lo; v <= hi && !has_runtime_loop_control; ++v) {
+          ++prep.loop_control_scans;
           scan_set_int(s.loopvar, static_cast<long>(v));
           for (const auto& child : s.body) {
             if (runtime_loop_control(child)) {
@@ -3125,8 +3163,7 @@ Lowering::Flow Lowering::lower_stmt_impl(const mir::Stmt& s) {
       // Asked before the unroll, which leaves the loop variable bound.
       std::string carry_diagnostic;
       const bool diagnostics =
-          debug_env("STANLI_STRUCTURED_LOOP_DIAGNOSTICS") &&
-          structured_outer_depth <= 2;
+          structured_outer_depth <= 2 && structured_loop_diagnostics();
       if (diagnostics)
         carry_diagnostic = std::string(" carries=") +
                            (loop_carries_value(s) ? "1" : "0") +
@@ -3171,15 +3208,12 @@ Lowering::Flow Lowering::lower_stmt_impl(const mir::Stmt& s) {
           !contains_write_param(contains_write_param, s);
       const bool lp_may_retain = log_prob_loop_may_retain(s, trips);
       std::optional<WaSnapshot> before_unroll;
-      std::set<std::string> mentioned, written;
+      LoopNames retain_scratch;
+      const LoopNames* retain_names = nullptr;
       if (lp_may_retain || wa_may_retain) {
-        mir::collect_names(s, &mentioned);
-        mentioned.insert(s.loopvar);
-        std::vector<std::string> assigned;
-        assigned_names(s, &assigned);
-        collect_loop_locals(s, &written);
-        written.insert(assigned.begin(), assigned.end());
-        before_unroll = wa_snapshot(mentioned, &written);
+        retain_names = &loop_names(s, &retain_scratch);
+        before_unroll =
+            wa_snapshot(retain_names->mentioned, &retain_names->written);
       }
       bool retained_early = false;
       bool retain_tried = false;
@@ -3192,7 +3226,8 @@ Lowering::Flow Lowering::lower_stmt_impl(const mir::Stmt& s) {
         retain_tried = true;
         // The trial sees the names as they were before the loop. Only an
         // accepted trial rolls the unroll back, so a refused one keeps it.
-        WaSnapshot unrolled_state = wa_snapshot(mentioned, &written);
+        WaSnapshot unrolled_state =
+            wa_snapshot(retain_names->mentioned, &retain_names->written);
         WaSnapshot before_names = *before_unroll;
         wa_restore_names(before_names);
         bool kept = false;

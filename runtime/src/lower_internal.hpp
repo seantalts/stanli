@@ -31,6 +31,7 @@
 #include <stanli/quadrature.hpp>
 #include <stanli/reroll.hpp>
 #include <stanli/builtin_registry.hpp>
+#include <stanli/debug_switch.hpp>
 #include "lower_work.hpp"
 #include <stanli/structured_check.hpp>
 #include <stanli/wa_interp.hpp>
@@ -59,6 +60,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace stanli {
@@ -103,6 +105,8 @@ struct PrepTrace {
     int64_t c = 0;
     int64_t d = 0;
     int64_t e = 0;
+    int64_t loop_control_scans = 0;
+    int64_t loop_name_sets = 0;
     int64_t term_steps = 0;
     int64_t lane_steps = 0;
     int64_t packed_rows = 0;
@@ -136,6 +140,10 @@ struct PrepTrace {
   // the statements that it visited.
   int64_t call_scans = 0;
   int64_t scan_statements = 0;
+  // Loop trips scanned for a break or continue that a run-time condition
+  // selects, and the name sets collected for an unrolled loop's rollback.
+  int64_t loop_control_scans = 0;
+  int64_t loop_name_sets = 0;
   void work(const char* graph) {
     if (!enabled_) return;
     Row& r = next();
@@ -147,6 +155,8 @@ struct PrepTrace {
     r.c = region_map_adjoints;
     r.d = call_scans;
     r.e = scan_statements;
+    r.loop_control_scans = loop_control_scans;
+    r.loop_name_sets = loop_name_sets;
   }
 
   Time start() const { return enabled_ ? Clock::now() : Time{}; }
@@ -276,6 +286,8 @@ struct PrepTrace {
           field("region_map_adjoints", r.c);
           field("call_scans", r.d);
           field("scan_statements", r.e);
+          field("loop_control_scans", r.loop_control_scans);
+          field("loop_name_sets", r.loop_name_sets);
           break;
         case Extra::None:
           break;
@@ -1805,6 +1817,28 @@ struct Lowering {
   std::optional<Flow> unroll_or_region(
       const mir::Stmt& loop,
       const std::function<std::optional<Flow>()>& unroll);
+  // The names that the rollback of an unrolled loop saves: every name the
+  // loop spells, and every name it declares or assigns. Both depend on the
+  // statement alone. A loop of the program outlives lowering, so its names
+  // are collected once, however often an enclosing loop unrolls it.
+  // Lowering also builds short-lived statements whose addresses can come
+  // back with other contents, and their names are collected on each use.
+  struct LoopNames {
+    std::set<std::string> mentioned, written;
+  };
+  const LoopNames& loop_names(const mir::Stmt& loop, LoopNames* scratch);
+  // STANLI_STRUCTURED_LOOP_DIAGNOSTICS, read once per lowering instead of
+  // once per loop that it unrolls.
+  std::optional<bool> structured_loop_diagnostics_;
+  bool structured_loop_diagnostics() {
+    if (!structured_loop_diagnostics_)
+      structured_loop_diagnostics_ =
+          debug_env("STANLI_STRUCTURED_LOOP_DIAGNOSTICS") != nullptr;
+    return *structured_loop_diagnostics_;
+  }
+  void index_program_loops(const mir::Program& p);
+  std::shared_ptr<const std::unordered_set<const mir::Stmt*>> program_loops;
+  std::unordered_map<const mir::Stmt*, LoopNames> loop_names_cache;
   // A while inside a while being unrolled belongs to the same compile-time
   // execution: leaving it as a loop puts the outer counter in a register
   // and undoes the unroll around it.
