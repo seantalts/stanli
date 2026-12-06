@@ -35,6 +35,7 @@ import threading
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import benchmark_points
+import numerical_gates
 import toolchain
 from bench_build_cache import BuildCache, cache_key
 from cmdstan_ref import compile_cmd
@@ -258,16 +259,7 @@ def kept_points(pair):
             if a["finite"] and b["finite"]]
 
 
-# CmdStan's gradient is no reference for these models, so only lp is gated.
-# tools/verify_refs.py gates their gradients at the recorded points.
-LP_ONLY = {
-    "kronecker_gp": "eigenvectors_sym of a covariance with eigenvalue gaps "
-                    "near 1e-17: against a 160-digit reference CmdStan's "
-                    "d/d var1 is -27.2 where the truth is -11.44",
-}
-
-
-def check_pair(pair, lp_only=False):
+def check_pair(pair, gate=numerical_gates.DEFAULT):
     kept, dropped, errors, width = [], [], [], None
     for a, b in zip(pair["stanli"]["points"], pair["cmdstan"]["points"]):
         k = a["point"]
@@ -279,10 +271,11 @@ def check_pair(pair, lp_only=False):
             raise PhaseFailure(f"point {k} is non-finite in {bad} but finite in {good}")
         if len(a["values"]) != len(b["values"]):
             raise PhaseFailure(f"point {k}: density/gradient widths differ")
-        compared = zip(a["values"][:1], b["values"][:1]) if lp_only else zip(a["values"], b["values"])
+        compared = zip(a["values"][:1], b["values"][:1]) if gate.lp_only else zip(a["values"], b["values"])
         error = max(abs(x - y) / max(abs(x), abs(y), 1) for x, y in compared)
-        if error > 1e-9:
-            raise PhaseFailure(f"point {k}: density/gradient mismatch: scaled error {error:.3g}")
+        if error > gate.limit:
+            what = "density" if gate.lp_only else "density/gradient"
+            raise PhaseFailure(f"point {k}: {what} mismatch: scaled error {error:.3g} > {gate.limit:g}")
         kept.append(k)
         errors.append(error)
         width = len(a["values"])
@@ -745,7 +738,7 @@ def measure_model(name, stan, data, directory, manifest, runner, args, build=Non
                 pair[engine] = parse_timing(runner.text(event), args.warmup_ms, args.measure_ms,
                                              args.points)
                 pair[engine]["event"] = event["id"]
-            checked = check_pair(pair, lp_only=name in LP_ONLY)
+            checked = check_pair(pair, numerical_gates.gate(name))
             strip_values(pair)
             record["gradients"].append(dict(pair, order=list(order), **checked))
         if any(g["kept_points"] != record["gradients"][0]["kept_points"] for g in record["gradients"]):
@@ -907,7 +900,7 @@ def main(argv=None):
             REPO / "harnesses/corpus_bench.py", REPO / "tools/benchmark_timer.hpp",
             REPO / "tools/bench_grad.cpp", REPO / "tools/bench_cmdstan_grad.cpp",
             REPO / "tools/cmdstan_ref.py", REPO / "tools/verify_refs.py",
-            REPO / "tools/corpus_inventory.py")}
+            REPO / "tools/corpus_inventory.py", REPO / "tools/numerical_gates.py")}
         expected = dict(protocol=PROTOCOL, config=config,
                         machine=dict(platform=platform.platform(), host=platform.node(),
                                      processor=platform.processor(), logical_cpus=os.cpu_count()),

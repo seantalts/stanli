@@ -26,6 +26,7 @@ from pathlib import Path
 import sys
 
 from loaded_models import plan_substitutions
+from numerical_gates import GATES, gate
 
 CATALOG_ROOT = Path(__file__).resolve().parents[1]
 CATALOG_SUMMARY = CATALOG_ROOT / "output/corpus-performance/benchmark-summary.tsv"
@@ -172,9 +173,10 @@ def _catalog_pairs(model, record, row, config):
                 raise ValueError(f"Gradient numerical gate differs: {model}")
             (kept if a["finite"] else dropped).append(a["point"])
         errors = pair.get("scaled_errors")
+        limit = gate(model).limit
         if (pair.get("kept_points") != kept or pair.get("dropped_points") != dropped
                 or not kept or not isinstance(errors, list) or len(errors) != len(kept)
-                or any(type(e) not in (int, float) or not 0 <= e <= 1e-9 for e in errors)
+                or any(type(e) not in (int, float) or not 0 <= e <= limit for e in errors)
                 or pair.get("max_scaled_error") != max(errors)):
             raise ValueError(f"Gradient numerical gate differs: {model}")
         if type(pair.get("width")) is not int or pair["width"] <= 0 or (
@@ -442,13 +444,22 @@ def _failure_lists(reasons):
     if numerical:
         blocks.append("### Fails the numerical check\n\n"
                       "These models are left out of every speedup on this page. "
-                      "The gate is 1e-9 scaled error ([details](#numerical-gate)).\n\n"
+                      "The limit is 1e-9 scaled error unless the model has its own limit "
+                      "([details](#numerical-gate)).\n\n"
                       + "\n".join(f"- `{model}`: {note.removeprefix('failed; ')}"
                                   for model, note in numerical))
     if other:
         blocks.append("### Not measured\n\n"
                       + "\n".join(f"- `{model}`: {note}" for model, note in other))
     return "\n\n".join(blocks) or "### Fails the numerical check\n\nNo model fails."
+
+
+def render_gates():
+    """The models that have their own numerical gate, for the docs."""
+    rows = [f"| `{model}` | {'log density' if g.lp_only else 'log density and gradient'} "
+            f"| {f'{g.limit:g}'.replace('e-0', 'e-')} | {g.reason} |"
+            for model, g in sorted(GATES.items())]
+    return "\n".join(["| Model | Checked | Limit | Why |", "| --- | --- | ---: | --- |", *rows])
 
 
 def _cached_models(details):
