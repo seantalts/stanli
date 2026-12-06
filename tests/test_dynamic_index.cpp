@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace stanli;
 
@@ -158,8 +159,250 @@ static void strided_run_index_tests() {
   }
 }
 
+// A scalar cell of a matrix or nested array, x[i, j] or a[k][i, j], has its
+// own short path (fixed_scalar_cell). Compare it with validate_index on the
+// same selection: the reference descriptor reads the first axis's logical
+// extent from its input, which the short path refuses, and validate_index then
+// selects the same cell and reports the same errors because that extent
+// equals the fixed one. Reads go through the OP_INDEX_DYNAMIC kernel, updates
+// through index_update_positions, which the retained loops' in-place writes
+// use. Both layouts: packed (every selector in input 1) and direct (one input
+// per selector, as lowering binds two or more data selectors).
+namespace scalar_cell {
+
+using Axis = DynamicIndexSpec::Axis;
+
+struct Shape {
+  const char* name;
+  bool matrix_leaf;
+  std::vector<int64_t> extents;  // axis order of the descriptor
+};
+
+// Strides as validate_index requires them: a matrix leaf is column-major,
+// and each array axis has the product of the extents inside it.
+std::vector<int64_t> strides(const Shape& s) {
+  const size_t rank = s.extents.size();
+  const size_t outer = rank - (s.matrix_leaf ? 2 : 0);
+  std::vector<int64_t> out(rank);
+  int64_t inner = 1;
+  if (s.matrix_leaf) {
+    out[outer] = 1;
+    out[outer + 1] = s.extents[outer];
+    inner = s.extents[outer] * s.extents[outer + 1];
+  }
+  for (size_t d = outer; d-- > 0;) {
+    out[d] = inner;
+    inner *= s.extents[d];
+  }
+  return out;
+}
+
+int64_t capacity(const Shape& s) {
+  int64_t n = 1;
+  for (int64_t e : s.extents) n *= e;
+  return n;
+}
+
+const char* const kLabels[] = {"cell axis 1", "cell axis 2", "cell axis 3",
+                               "cell axis 4", "cell axis 5"};
+
+enum Mutation {
+  kNone,
+  kStride,      // one axis has the wrong stride
+  kExtent,      // one axis has the wrong extent
+  kSelected,    // selected_size 2
+  kOffset,      // the last selector's offset is past its input
+  kInputCount,  // the context has one input too many
+  kMutations
+};
+
+struct Outcome {
+  std::string error;
+  double value = 0;
+  std::vector<double> adjoint;
+  double position = -1;
+};
+
+std::string describe(const std::exception& e, bool range) {
+  return std::string(range ? "range:" : "logic:") + e.what();
+}
+
+// Runs one read or update. `reference` gives axis 0 a runtime logical extent
+// read from slot 1 of its selector input, where the selector buffers keep
+// that extent in both arms, so both arms see the same inputs.
+Outcome run(const Shape& shape, bool direct, bool update, bool reference,
+            Mutation mutation, size_t mutated_axis,
+            const std::vector<double>& selectors) {
+  const size_t rank = shape.extents.size();
+  const std::vector<int64_t> stride = strides(shape);
+  DynamicIndexSpec spec;
+  spec.matrix_leaf = shape.matrix_leaf;
+  spec.selected_size = mutation == kSelected ? 2 : 1;
+  for (size_t d = 0; d < rank; ++d) {
+    Axis a;
+    a.kind = Axis::Single;
+    a.extent = shape.extents[d];
+    a.stride = stride[d];
+    a.count = 1;
+    a.selector_input = direct ? (int)d + 1 : 1;
+    a.input_offset = direct ? 0 : (int64_t)d;
+    a.label = update ? nullptr : kLabels[d];
+    spec.axes.push_back(a);
+  }
+  if (mutation == kStride) spec.axes[mutated_axis].stride += 1;
+  if (mutation == kExtent) spec.axes[mutated_axis].extent += 1;
+  if (mutation == kOffset)
+    spec.axes[rank - 1].input_offset += direct ? 2 : rank + 1;
+  // Packed: selectors, then the extent of axis 0. Direct: each selector
+  // input holds its selector, then the extent of axis 0.
+  std::vector<std::vector<double>> buffers;
+  const double extent0 = (double)spec.axes[0].extent;
+  if (direct) {
+    for (size_t d = 0; d < rank; ++d)
+      buffers.push_back({selectors[d], extent0});
+  } else {
+    buffers.push_back(selectors);
+    buffers.back().push_back(extent0);
+  }
+  if (reference) {
+    spec.axes[0].extent_input = spec.axes[0].selector_input;
+    spec.axes[0].extent_input_offset = direct ? 1 : (int64_t)rank;
+  }
+  const int selector_inputs = (int)buffers.size();
+  if (direct) {
+    spec.input_count = 1 + selector_inputs + (update ? 1 : 0);
+    if (update) spec.rhs_input = spec.input_count - 1;
+  }
+  const int64_t cap = capacity(shape);
+  std::vector<double> base((size_t)cap);
+  for (int64_t i = 0; i < cap; ++i) base[(size_t)i] = 0.25 * (double)i - 1.5;
+  double rhs = 9.75, out_value = 0, seed = -2.75;
+  std::vector<double> out_cells((size_t)cap, 0.0);
+  Outcome o;
+  o.adjoint.assign((size_t)cap, 0.0);
+  KernelCtx c{};
+  c.in[0] = {base.data(), cap};
+  for (int k = 0; k < selector_inputs; ++k)
+    c.in[k + 1] = {buffers[(size_t)k].data(),
+                   (int64_t)buffers[(size_t)k].size()};
+  int n_in = 1 + selector_inputs;
+  if (update) c.in[n_in++] = {&rhs, 1};
+  if (mutation == kInputCount) c.in[n_in++] = {&rhs, 1};
+  c.n_in = n_in;
+  c.udata = &spec;
+  try {
+    if (update) {
+      c.out = {out_cells.data(), cap};
+      double position = -1;
+      const int64_t n = index_update_positions(spec, c, &position, 1);
+      if (n == 1) o.position = position;
+    } else {
+      c.out = {&out_value, 1};
+      c.in_adj[0] = {o.adjoint.data(), cap};
+      c.out_adj_vec = {&seed, 1};
+      const Kernel& kernel = *find_kernel(OP_INDEX_DYNAMIC);
+      kernel.forward(c);
+      kernel.backward(c);
+      o.value = out_value;
+    }
+  } catch (const std::out_of_range& e) {
+    o.error = describe(e, true);
+  } catch (const std::logic_error& e) {
+    o.error = describe(e, false);
+  }
+  return o;
+}
+
+void compare(const std::string& what, const Outcome& got, const Outcome& want) {
+  check(got.error == want.error,
+        what + ": error '" + got.error + "' against '" + want.error + "'");
+  check(std::memcmp(&got.value, &want.value, sizeof(double)) == 0,
+        what + ": value");
+  check(got.adjoint == want.adjoint, what + ": adjoint");
+  check(got.position == want.position, what + ": position");
+}
+
+void tests() {
+  const Shape shapes[] = {
+      {"matrix cell", true, {3, 2}},
+      {"cell of an array of vectors", false, {3, 2}},
+      {"cell of a 2-D array", false, {2, 4}},
+      {"array of matrices", true, {2, 3, 2}},
+      {"array of arrays of matrices", true, {2, 2, 2, 3}},
+      {"five axes, left to the general path", false, {2, 2, 2, 2, 2}},
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  for (const Shape& shape : shapes) {
+    const size_t rank = shape.extents.size();
+    const std::vector<int64_t> stride = strides(shape);
+    std::vector<double> good(rank);
+    for (size_t d = 0; d < rank; ++d)
+      good[d] = (double)std::min<int64_t>(2, shape.extents[d]);
+    for (const bool direct : {false, true}) {
+      for (const bool update : {false, true}) {
+        // KernelCtx has six inputs: the base, the selectors and the
+        // right-hand side of an update, plus one for kInputCount.
+        const size_t inputs = 1 + (direct ? rank : 1) + (update ? 1 : 0);
+        if (inputs > 6) continue;
+        const std::string where = std::string(shape.name) +
+                                  (direct ? " direct" : " packed") +
+                                  (update ? " update" : " read");
+        // The fast arm must select the expected cell itself.
+        int64_t want_cell = 0;
+        for (size_t d = 0; d < rank; ++d)
+          want_cell += ((int64_t)good[d] - 1) * stride[d];
+        const Outcome fast = run(shape, direct, update, false, kNone, 0, good);
+        check(fast.error.empty(), where + ": in range: " + fast.error);
+        if (update)
+          check(fast.position == (double)want_cell, where + ": the cell");
+        else
+          check(fast.value == 0.25 * (double)want_cell - 1.5 &&
+                    fast.adjoint[(size_t)want_cell] == -2.75,
+                where + ": the cell and its adjoint");
+        compare(where, fast, run(shape, direct, update, true, kNone, 0, good));
+        // Each selector value on each axis.
+        for (size_t d = 0; d < rank; ++d) {
+          const double extent = (double)shape.extents[d];
+          for (double v : {-1.0, 0.0, 1.0, extent, extent + 1, 1.5, inf, nan}) {
+            std::vector<double> sel = good;
+            sel[d] = v;
+            compare(where + " axis " + std::to_string(d) + " = " +
+                        std::to_string(v),
+                    run(shape, direct, update, false, kNone, 0, sel),
+                    run(shape, direct, update, true, kNone, 0, sel));
+          }
+        }
+        // Two bad selectors: the first axis is reported.
+        std::vector<double> two = good;
+        two.front() = 0;
+        two.back() = (double)shape.extents.back() + 1;
+        const Outcome first = run(shape, direct, update, false, kNone, 0, two);
+        compare(where + " two bad selectors", first,
+                run(shape, direct, update, true, kNone, 0, two));
+        if (!update && rank <= 4)
+          check(first.error.find(kLabels[0]) != std::string::npos,
+                where + ": names the first axis: " + first.error);
+        // Malformed descriptors: the short path refuses, so both arms give
+        // validate_index's answer.
+        for (int m = kStride; m < kMutations; ++m)
+          if (m != kInputCount || inputs < 6)
+            for (size_t d = 0; d < (m == kStride || m == kExtent ? rank : 1);
+                 ++d)
+              compare(where + " mutation " + std::to_string(m) + " axis " +
+                          std::to_string(d),
+                      run(shape, direct, update, false, (Mutation)m, d, good),
+                      run(shape, direct, update, true, (Mutation)m, d, good));
+      }
+    }
+  }
+}
+
+}  // namespace scalar_cell
+
 static void direct_index_kernel_tests() {
   fixed_scalar_index_tests();
+  scalar_cell::tests();
   strided_run_index_tests();
   const Kernel* dynamic_index = find_kernel(OP_INDEX_DYNAMIC);
   check(dynamic_index && dynamic_index->forward && dynamic_index->backward,

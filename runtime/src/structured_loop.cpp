@@ -981,13 +981,68 @@ void selected_positions(const DynamicIndexSpec& p, const IndexRuntime& runtime,
   for (int64_t i = 0; i < runtime.selected; ++i)
     f(i, selected_position(p, runtime, i));
 }
+// One cell of a matrix or nested array, x[i, j] or a[k][i, j]: every axis a
+// fixed Single selector, in the packed layout (all selectors in input 1) or
+// the direct one (one input per selector). Prove the whole descriptor first,
+// with the checks validate_index makes, and return -1 on any mismatch, so
+// that validate_index decides which error a malformed descriptor reports.
+// Only then read the selectors, in axis order, with validate_index's check
+// and error. With no runtime extent or count, the logical strides that
+// validate_index computes equal the descriptor's, so the cell is the sum that
+// selected_position computes. Four axes at most; deeper selections take the
+// general path.
+int64_t fixed_scalar_cell(const DynamicIndexSpec& p, const KernelCtx& c,
+                          bool update) {
+  const size_t rank = p.axes.size();
+  if (rank < 2 || rank > 4) return -1;
+  IndexInputLayout layout;
+  if (!index_input_layout(p, update, layout) || c.n_in != layout.expected)
+    return -1;
+  if (update ? c.in[layout.rhs].len != 1 : c.out.len != 1) return -1;
+  const size_t outer = rank - (p.matrix_leaf ? 2 : 0);
+  int64_t capacity = 1;
+  const auto fixed_single = [&](size_t d, int64_t stride) {
+    const auto& a = p.axes[d];
+    if (a.kind != DynamicIndexSpec::Axis::Single || a.count != 1 ||
+        a.stride != stride || a.extent < 0 || a.extent > exact_limit ||
+        (a.extent != 0 && capacity > exact_limit / a.extent) ||
+        a.count_input_offset >= 0 || a.extent_input_offset >= 0 ||
+        a.selector_input < 1 || a.selector_input >= layout.selector_end ||
+        a.input_offset < 0 || a.input_offset >= c.in[a.selector_input].len)
+      return false;
+    capacity *= a.extent;
+    return true;
+  };
+  // A matrix leaf is column-major: stride 1, then the row count. Each array
+  // axis has the product of the extents inside it.
+  if (p.matrix_leaf && (!fixed_single(outer, 1) ||
+                        !fixed_single(outer + 1, p.axes[outer].extent)))
+    return -1;
+  for (size_t d = outer; d-- > 0;)
+    if (!fixed_single(d, capacity)) return -1;
+  if (capacity != c.in[0].len || (update && c.out.len != capacity)) return -1;
+  int64_t cell = 0;
+  for (size_t d = 0; d < rank; ++d) {
+    const auto& a = p.axes[d];
+    const double raw = c.in[a.selector_input].data[a.input_offset];
+    if (!std::isfinite(raw) || std::trunc(raw) != raw || raw < 1 ||
+        raw > static_cast<double>(a.extent))
+      index_out_of_range(a, raw, a.extent);
+    cell += (static_cast<int64_t>(raw) - 1) * a.stride;
+  }
+  return cell;
+}
+
 // The common vector[i] case needs one bounds check, not an arbitrary-rank
 // selection frame. Prove the complete fixed descriptor here; any near miss
 // goes through validate_index, including malformed metadata and dynamic sizes.
 // Return -1 only for refusal; an invalid runtime selector still throws.
+// A scalar cell of a matrix or nested array goes to fixed_scalar_cell.
 int64_t fixed_scalar_index(const DynamicIndexSpec& p, const KernelCtx& c,
                            bool update) {
-  if (p.matrix_leaf || p.axes.size() != 1 || p.selected_size != 1) return -1;
+  if (p.selected_size != 1) return -1;
+  if (p.matrix_leaf || p.axes.size() != 1)
+    return fixed_scalar_cell(p, c, update);
   const auto& a = p.axes[0];
   const int expected = update ? 3 : 2;
   if (c.n_in != expected || (p.input_count != 0 && p.input_count != expected) ||
@@ -3716,6 +3771,16 @@ int64_t index_read_positions(const DynamicIndexSpec& spec, const KernelCtx& c,
                              double* positions, int64_t stride) {
   int64_t n = 0;
   index_positions(spec, c, false, [&](int64_t i, int64_t at) {
+    positions[i * stride] = static_cast<double>(at);
+    n = i + 1;
+  });
+  return n;
+}
+
+int64_t index_update_positions(const DynamicIndexSpec& spec, const KernelCtx& c,
+                               double* positions, int64_t stride) {
+  int64_t n = 0;
+  index_positions(spec, c, true, [&](int64_t i, int64_t at) {
     positions[i * stride] = static_cast<double>(at);
     n = i + 1;
   });

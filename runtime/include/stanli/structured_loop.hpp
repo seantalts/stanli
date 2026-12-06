@@ -124,6 +124,11 @@ struct StructuredLoop {
 // number selected, at most spec.selected_size.
 int64_t index_read_positions(const DynamicIndexSpec& spec, const KernelCtx& c,
                              double* positions, int64_t stride);
+// The same for an in-place OP_SET_INDEX_DYNAMIC update with context `c`
+// (in[0] the base, the right-hand side last): the cells of the base that the
+// update writes, as the retained loops find them.
+int64_t index_update_positions(const DynamicIndexSpec& spec, const KernelCtx& c,
+                               double* positions, int64_t stride);
 
 void structured_loop_forward(KernelCtx& ctx);
 void structured_loop_backward(KernelCtx& ctx);
