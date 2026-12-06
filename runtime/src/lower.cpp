@@ -76,6 +76,7 @@ Lowering::Lowering(Lowering& parent, RegionTrialTag,
   compile_options = parent.compile_options;
   reshaped_data = parent.reshaped_data;
   fun_defs = parent.fun_defs;
+  program_loops = parent.program_loops;
   copy_named(decls, parent.decls, names);
   copy_named(td.env(), parent.td.env(), names);
   count_data_copy(td.env());
@@ -1089,6 +1090,7 @@ void Lowering::run_passes(const std::vector<int>& roots, const PassPlan& plan) {
 CompiledModel::WriteArray Lowering::run_write_array(const mir::Program& p) {
   const auto total_time = prep.start();
   for (const auto& f : p.fun_defs) fun_defs[mir::function_key(f)] = &f;
+  index_program_loops(p);
   tuples = p.tuples.get();
   in_write_array = true;
   output_cursor =
@@ -1181,6 +1183,7 @@ CompiledModel Lowering::run(const mir::Program& p) {
   DumpOnThrow guard{*this};
   const auto total_time = prep.start();
   for (const auto& f : p.fun_defs) fun_defs[mir::function_key(f)] = &f;
+  index_program_loops(p);
   tuples = p.tuples.get();
   const auto bind_time = prep.start();
   if (!data_prepared) bind_data(p);

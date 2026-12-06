@@ -31,6 +31,7 @@
 #include <stanli/quadrature.hpp>
 #include <stanli/reroll.hpp>
 #include <stanli/builtin_registry.hpp>
+#include <stanli/debug_switch.hpp>
 #include "lower_work.hpp"
 #include <stanli/structured_check.hpp>
 #include <stanli/wa_interp.hpp>
@@ -59,6 +60,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace stanli {
@@ -1815,6 +1817,28 @@ struct Lowering {
   std::optional<Flow> unroll_or_region(
       const mir::Stmt& loop,
       const std::function<std::optional<Flow>()>& unroll);
+  // The names that the rollback of an unrolled loop saves: every name the
+  // loop spells, and every name it declares or assigns. Both depend on the
+  // statement alone. A loop of the program outlives lowering, so its names
+  // are collected once, however often an enclosing loop unrolls it.
+  // Lowering also builds short-lived statements whose addresses can come
+  // back with other contents, and their names are collected on each use.
+  struct LoopNames {
+    std::set<std::string> mentioned, written;
+  };
+  const LoopNames& loop_names(const mir::Stmt& loop, LoopNames* scratch);
+  // STANLI_STRUCTURED_LOOP_DIAGNOSTICS, read once per lowering instead of
+  // once per loop that it unrolls.
+  std::optional<bool> structured_loop_diagnostics_;
+  bool structured_loop_diagnostics() {
+    if (!structured_loop_diagnostics_)
+      structured_loop_diagnostics_ =
+          debug_env("STANLI_STRUCTURED_LOOP_DIAGNOSTICS") != nullptr;
+    return *structured_loop_diagnostics_;
+  }
+  void index_program_loops(const mir::Program& p);
+  std::shared_ptr<const std::unordered_set<const mir::Stmt*>> program_loops;
+  std::unordered_map<const mir::Stmt*, LoopNames> loop_names_cache;
   // A while inside a while being unrolled belongs to the same compile-time
   // execution: leaving it as a loop puts the outer counter in a register
   // and undoes the unroll around it.
