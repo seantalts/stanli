@@ -5,13 +5,21 @@
 // including signed zeros, subnormals and infinities. The retained loop's
 // frozen stream and the executor's fused backward rely on this.
 //
-// One exception, in the backward only: when both adjoints are NaN, their
-// sign bits may differ. On arm64 this happens for some unary and CDF
-// kernels, which the test prints. Many of them start their delta with a
-// negation, so the compiler may fold `adj += -(t)` into `adj -= t` inside
-// the kernel but not across the micro-op's call; that cause is not
-// verified. IEEE 754 leaves the sign of a NaN result unspecified, and the
-// executor's fused backward has used these micro-ops all along.
+// One exception: when both results are NaN, their sign bits may differ.
+// IEEE 754 leaves the sign of a NaN result unspecified. The test prints the
+// opcodes where this happens.
+//
+// In the backward, it happens on arm64 for some unary and CDF kernels. Many
+// of them start their delta with a negation, so the compiler may fold
+// `adj += -(t)` into `adj -= t` inside the kernel but not across the
+// micro-op's call; that cause is not verified. The executor's fused
+// backward has used these micro-ops all along.
+//
+// In the forward, GCC on aarch64 gives OP_ADD and OP_MUL a different sign
+// for (NaN, -NaN). An arm64 add or multiply of two NaNs returns the first
+// operand's NaN, so the compiler may have swapped the operands of the
+// commutative operation in one of the two paths; that cause is not
+// verified either.
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 
@@ -58,6 +66,10 @@ static bool same(const Outcome& a, const Outcome& b) {
   return same_bits(a.value, b.value);
 }
 
+static bool both_nan(const Outcome& a, const Outcome& b) {
+  return !a.threw && !b.threw && std::isnan(a.value) && std::isnan(b.value);
+}
+
 template <class F>
 static Outcome outcome(F&& f) {
   Outcome o;
@@ -84,7 +96,7 @@ static KernelCtx scalar_ctx(int n_in, uint8_t variant, double* in,
 }
 
 static void forward_case(uint16_t opcode, const Kernel& k, int n_in,
-                         uint8_t variant, size_t& compared) {
+                         uint8_t variant, size_t& compared, bool& nan_sign) {
   const auto run = [&](const double* x) {
     double in[2] = {x[0], n_in > 1 ? x[1] : 0.0};
     double kernel_out = 0, micro_out = 0;
@@ -101,13 +113,15 @@ static void forward_case(uint16_t opcode, const Kernel& k, int n_in,
       return micro_out;
     });
     ++compared;
-    if (!same(a, b)) {
-      std::printf(
-          "  %s variant=%d x=(%.17g, %.17g): %s / %.17g vs %s / %.17g\n",
-          name(opcode).c_str(), variant, in[0], in[1], a.error.c_str(), a.value,
-          b.error.c_str(), b.value);
-      check(false, name(opcode) + " forward micro-op matches its kernel");
+    if (same(a, b)) return;
+    if (both_nan(a, b)) {
+      nan_sign = true;
+      return;
     }
+    std::printf("  %s variant=%d x=(%.17g, %.17g): %s / %.17g vs %s / %.17g\n",
+                name(opcode).c_str(), variant, in[0], in[1], a.error.c_str(),
+                a.value, b.error.c_str(), b.value);
+    check(false, name(opcode) + " forward micro-op matches its kernel");
   };
   for (double x : kValues) {
     if (n_in == 1) {
@@ -124,10 +138,12 @@ static void forward_case(uint16_t opcode, const Kernel& k, int n_in,
 
 static void forward_tests() {
   size_t opcodes = 0, compared = 0;
+  std::vector<std::string> nan_signs;
   for (uint16_t opcode = 1; opcode < OP_COUNT_; ++opcode) {
     const Kernel* k = find_kernel(opcode);
     if (!k || !k->fwd_micro) continue;
     ++opcodes;
+    bool nan_sign = false;
     check(k->fwd_micro_forward == k->forward,
           name(opcode) + " fwd_micro describes the registered forward");
     // The builder decides from n_in, lengths and variant alone.
@@ -140,7 +156,8 @@ static void forward_tests() {
         if (!k->fwd_micro(c, m)) continue;
         ++accepted;
         check(m.out == &out && m.a == in, name(opcode) + " micro operands");
-        forward_case(opcode, *k, n_in, static_cast<uint8_t>(variant), compared);
+        forward_case(opcode, *k, n_in, static_cast<uint8_t>(variant), compared,
+                     nan_sign);
         // A vector output or operand is never a micro-op.
         double wide_in[4] = {1, 2, 3, 4}, wide_out[2] = {};
         KernelCtx wide =
@@ -151,7 +168,11 @@ static void forward_tests() {
       }
     }
     check(accepted > 0, name(opcode) + " accepts some scalar context");
+    if (nan_sign) nan_signs.push_back(name(opcode));
   }
+  for (const auto& s : nan_signs)
+    std::printf("NOTE forward %s: a NaN result can differ in sign\n",
+                s.c_str());
   check(opcodes >= 10, "forward micro-ops are registered");
   std::printf("forward: %zu opcodes, %zu comparisons\n", opcodes, compared);
 }
