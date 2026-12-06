@@ -2328,6 +2328,541 @@ static void test_empty_live_ins_standalone_program() {
   }
 }
 
+// ---- Program::RUN (fuse_program_runs) ---------------------------------
+//
+// A run is an execution form of the canonical code, so the bar is the same
+// bits as the program without it: every value register, every adjoint cell
+// and every live-in gradient, signed zeros and NaN payloads included. The
+// canonical code still matches the replay through `check`.
+
+struct NativeFiles {
+  std::vector<double> val, adj;
+  std::string error;
+  bool threw = false;
+};
+
+// The forward and adjoint files as island_bwd_native leaves them. The value
+// file starts at a sentinel, so a lane that did not run shows.
+static NativeFiles native_files(const IslandProg& p,
+                                const std::vector<double>& in,
+                                const std::vector<double>& seed) {
+  NativeFiles f;
+  f.val.assign((size_t)p.n_regs, 42.0);
+  size_t off = 0;
+  for (const auto& li : p.ins)
+    for (int i = 0; i < li.len; ++i) f.val[(size_t)(li.reg + i)] = in[off++];
+  try {
+    run_program(static_cast<const Program&>(p), f.val.data());
+  } catch (const std::exception& e) {
+    f.threw = true;
+    f.error = std::string(typeid(e).name()) + ": " + e.what();
+    return f;
+  }
+  f.adj.assign((size_t)p.adj.n_regs, 0.0);
+  const auto& map = p.adj.adj_reg;
+  for (size_t m = p.out_regs.size(); m-- > 0;)
+    f.adj[(size_t)map[(size_t)p.out_regs[m]]] += seed[m];
+  run_adjoint(p, p.adj, f.val.data(), f.adj.data());
+  return f;
+}
+
+static IslandProg without_runs(IslandProg p) {
+  p.fast.clear();
+  p.adj.fast.clear();
+  return p;
+}
+
+static bool same_files(const std::vector<double>& a,
+                       const std::vector<double>& b) {
+  return a.size() == b.size() &&
+         (a.empty() ||
+          std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
+}
+
+// The shortest run that fuse_program_runs forms (kMinProgramRun in
+// program.cpp).
+constexpr int kRunMin = 8;
+struct RunCounts {
+  int fwd = 0, adj = 0, fwd_lanes = 0, adj_lanes = 0;
+  int fwd_local = 0, adj_local = 0;
+};
+
+// Count the headers, and check the structural promises: a header names a
+// listed opcode and the lanes behind it are that opcode, no forward lane
+// after the first is a jump target, and no adjoint run crosses a segment.
+static RunCounts count_runs(const std::string& name, const IslandProg& p) {
+  RunCounts r;
+  std::vector<char> target(p.code.size() + 1, 0);
+  for (const auto& I : p.code) {
+    expect("canonical code has no RUN", I.code != Program::RUN);
+    if (I.code == Program::JZ || I.code == Program::JMP)
+      target[(size_t)I.dst] = 1;
+  }
+  expect("fast is empty or as long as code",
+         p.fast.empty() || p.fast.size() == p.code.size());
+  for (size_t h = 0; h < p.fast.size(); ++h) {
+    if (p.fast[h].code != Program::RUN) continue;
+    const auto& H = p.fast[h];
+    ++r.fwd;
+    r.fwd_lanes += H.c;
+    if (H.bcast & kRunLocalDstA) ++r.fwd_local;
+    bool ok = H.c >= kRunMin && h + (size_t)H.c <= p.code.size();
+    for (int k = 0; ok && k < H.c; ++k) {
+      ok = p.code[h + k].code == static_cast<Program::Code>(H.sub);
+      if (k > 0) ok = ok && !target[h + k];
+    }
+    if (!ok) {
+      ++failures;
+      std::printf("FAIL %s: forward run at %zu is malformed\n", name.c_str(),
+                  h);
+    }
+  }
+  expect("adjoint fast is empty or as long as its code",
+         p.adj.fast.empty() || p.adj.fast.size() == p.adj.code.size());
+  for (size_t h = 0; h < p.adj.fast.size(); ++h) {
+    if (p.adj.fast[h].code != Program::RUN) continue;
+    const auto& H = p.adj.fast[h];
+    ++r.adj;
+    r.adj_lanes += H.c;
+    if (H.bcast & (kRunLocalDst | kRunLocalA | kRunLocalB)) ++r.adj_local;
+    bool ok = H.c >= kRunMin && h + (size_t)H.c <= p.adj.code.size();
+    for (int k = 0; ok && k < H.c; ++k)
+      ok = p.adj.code[h + k].code == static_cast<Program::Code>(H.sub);
+    for (const auto& seg : p.adj.segments)
+      if ((int)h < seg.begin && seg.begin < (int)h + H.c) ok = false;
+    for (const auto& seg : p.adj.segments)
+      if ((int)h < seg.end && seg.end < (int)h + H.c) ok = false;
+    if (!ok) {
+      ++failures;
+      std::printf("FAIL %s: adjoint run at %zu is malformed\n", name.c_str(),
+                  h);
+    }
+  }
+  return r;
+}
+
+// The generated program with its runs against itself without them, bitwise,
+// and the canonical program against the replay through `check`.
+static RunCounts check_runs(const std::string& name, const Case& c,
+                            int64_t replay_tol = 0) {
+  check(name, c, replay_tol);
+  Case g = c;
+  if (!gen_adjoint(g.p)) {
+    ++failures;
+    std::printf("FAIL %s: gen_adjoint refused\n", name.c_str());
+    return {};
+  }
+  const RunCounts r = count_runs(name, g.p);
+  const NativeFiles with = native_files(g.p, g.in, g.seed);
+  const NativeFiles plain = native_files(without_runs(g.p), g.in, g.seed);
+  if (with.threw != plain.threw || with.error != plain.error ||
+      !same_files(with.val, plain.val) || !same_files(with.adj, plain.adj)) {
+    ++failures;
+    std::printf("FAIL %s: runs change the files (threw %d/%d)\n", name.c_str(),
+                (int)with.threw, (int)plain.threw);
+  }
+  return r;
+}
+
+static const Program::Code kRunBinary[] = {Program::ADD, Program::SUB,
+                                           Program::MUL, Program::DIV};
+static const Program::Code kRunUnary[] = {
+    Program::NEG,
+#define STANLI_TEST_RUN_UNARY(code, fn, reads, pullback) Program::code,
+    STANLI_PROGRAM_UNARY_LIST(STANLI_TEST_RUN_UNARY)
+#undef STANLI_TEST_RUN_UNARY
+};
+
+// An argument inside every listed unary's domain.
+static double run_arg(Program::Code code, int k, int n) {
+  const double x = 0.1 + 0.8 * (double)k / (double)n;
+  return code == Program::LOG1M_EXP ? -x : x;
+}
+
+// Every listed opcode, with each operand advancing or held at one register,
+// at widths on both sides of the four-lane minimum.
+static void test_runs_elementwise() {
+  for (int n : {kRunMin - 1, kRunMin, kRunMin + 1, 12, 33}) {
+    const bool want = n >= kRunMin;
+    for (Program::Code code : kRunBinary)
+      for (int shape = 0; shape < 3; ++shape) {
+        // x in [0, n), y in [n, 2n), s at 2n.
+        std::vector<double> ins;
+        for (int k = 0; k < n; ++k) ins.push_back(run_arg(code, k, n));
+        for (int k = 0; k < n; ++k) ins.push_back(1.1 + 0.7 * k / n);
+        ins.push_back(0.7);
+        Build b(ins);
+        const int s = 2 * n;
+        const int d = b.alloc(n);
+        std::vector<int> outs;
+        std::vector<double> seeds;
+        for (int k = 0; k < n; ++k) {
+          const int a = shape == 2 ? s : k;
+          const int bb = shape == 1 ? s : n + k;
+          b.emit_to(code, d + k, a, bb);
+          outs.push_back(d + k);
+          seeds.push_back(0.5 + 0.25 * k);
+        }
+        const std::string name =
+            std::string("runs ") + program_code_spec(code).name + " shape " +
+            std::to_string(shape) + " n " + std::to_string(n);
+        const RunCounts r = check_runs(name, b.done(outs, seeds));
+        expect((name + ": forward run formed iff n >= kRunMin").c_str(),
+               r.fwd == (want ? 1 : 0) && r.fwd_lanes == (want ? n : 0));
+        expect((name + ": adjoint run formed iff n >= kRunMin").c_str(),
+               r.adj == (want ? 1 : 0) && r.adj_lanes == (want ? n : 0));
+        // A broadcast operand that no lane writes lives in a local.
+        if (want && shape != 0)
+          expect((name + ": broadcast adjoint is local").c_str(),
+                 r.adj_local == 1);
+      }
+    for (Program::Code code : kRunUnary)
+      for (int shape = 0; shape < 2; ++shape) {
+        std::vector<double> ins;
+        for (int k = 0; k < n; ++k) ins.push_back(run_arg(code, k, n));
+        Build b(ins);
+        const int d = b.alloc(n);
+        std::vector<int> outs;
+        std::vector<double> seeds;
+        for (int k = 0; k < n; ++k) {
+          b.emit_to(code, d + k, shape == 1 ? 0 : k);
+          outs.push_back(d + k);
+          seeds.push_back(-0.5 + 0.25 * k);
+        }
+        const std::string name =
+            std::string("runs ") + program_code_spec(code).name + " shape " +
+            std::to_string(shape) + " n " + std::to_string(n);
+        const RunCounts r = check_runs(name, b.done(outs, seeds));
+        expect((name + ": forward run formed iff n >= kRunMin").c_str(),
+               r.fwd == (want ? 1 : 0));
+        expect((name + ": adjoint run formed iff n >= kRunMin").c_str(),
+               r.adj == (want ? 1 : 0));
+      }
+  }
+}
+
+// The `sum` shape: a copy, then an in-place chain. Its adjoint clears and
+// re-adds the accumulator in every lane (`0.0 + t`), and the local form has
+// to keep that step for a seed of -0.0.
+static void test_runs_inplace_chain() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (Program::Code code : {Program::ADD, Program::MUL, Program::SUB})
+    for (double seed : {1.5, -0.0, 0.0, nan, -2.0}) {
+      std::vector<double> ins;
+      for (int k = 0; k < 12; ++k) ins.push_back(0.4 + 0.1 * k);
+      ins[3] = -0.0;
+      Build b(ins);
+      const int acc = b.emit(Program::MOV, 0);
+      for (int k = 1; k < 12; ++k) b.emit_to(code, acc, acc, k);
+      char tag[64];
+      std::snprintf(tag, sizeof tag, "runs chain %s seed %g",
+                    program_code_spec(code).name, seed);
+      const RunCounts r = check_runs(tag, b.done({acc}, {seed}));
+      // MUL keeps its operands for the adjoint, so gen_adjoint saves the
+      // accumulator before every overwrite, and those saves end the run.
+      if (code != Program::MUL)
+        expect((std::string(tag) + ": forward chain is one local run").c_str(),
+               r.fwd == 1 && r.fwd_lanes == 11 && r.fwd_local == 1);
+      expect((std::string(tag) + ": adjoint chain is one run").c_str(),
+             r.adj == 1 && r.adj_lanes == 11);
+      if (code == Program::ADD)
+        expect((std::string(tag) + ": in-place ADD adjoint is local").c_str(),
+               r.adj_local == 1);
+    }
+}
+
+// Operands that share cells: the local forms must refuse them.
+static void test_runs_shared_operand() {
+  const int n = 8;
+  std::vector<double> ins;
+  for (int k = 0; k < n; ++k) ins.push_back(0.3 + 0.1 * k);
+  ins.push_back(0.9);  // s
+  {
+    // x[i] * x[i]: both operands are one cell per lane.
+    Build b(ins);
+    const int d = b.alloc(n);
+    std::vector<int> outs;
+    for (int k = 0; k < n; ++k) {
+      b.emit_to(Program::MUL, d + k, k, k);
+      outs.push_back(d + k);
+    }
+    const RunCounts r =
+        check_runs("runs x*x", b.done(outs, std::vector<double>(n, 1.25)));
+    expect("runs x*x formed", r.fwd == 1 && r.adj == 1);
+    expect("runs x*x has no local", r.adj_local == 0);
+  }
+  {
+    // x[i] * x[5]: the broadcast operand is also a lane of the other one.
+    Build b(ins);
+    const int d = b.alloc(n);
+    std::vector<int> outs;
+    for (int k = 0; k < n; ++k) {
+      b.emit_to(Program::MUL, d + k, k, 5);
+      outs.push_back(d + k);
+    }
+    const RunCounts r =
+        check_runs("runs x*x5", b.done(outs, std::vector<double>(n, 0.75)));
+    expect("runs x*x5 formed", r.fwd == 1 && r.adj == 1);
+    expect("runs x*x5 takes the reference loop", r.adj_local == 0);
+  }
+  {
+    // x[i] * s, s active and read by every lane.
+    Build b(ins);
+    const int d = b.alloc(n);
+    std::vector<int> outs;
+    for (int k = 0; k < n; ++k) {
+      b.emit_to(Program::MUL, d + k, k, n);
+      outs.push_back(d + k);
+    }
+    const RunCounts r =
+        check_runs("runs x*s", b.done(outs, std::vector<double>(n, 0.75)));
+    expect("runs x*s local", r.adj == 1 && r.adj_local == 1);
+  }
+  {
+    // Overlapping source and destination: x[k+1] = x[k] * s, ascending,
+    // so every lane reads the previous lane's result.
+    Build b(ins);
+    for (int k = 0; k + 1 < n; ++k) b.emit_to(Program::MUL, k + 1, k, n);
+    check_runs("runs overlapping", b.done({n - 1, 3}, {1.0, 0.5}));
+  }
+  {
+    // A scalar written by a lane and read as the broadcast operand of a
+    // later lane: d[k] = d[k] + x[k] would not show it, so use dst = s.
+    Build b(ins);
+    for (int k = 0; k < n; ++k) b.emit_to(Program::ADD, n, k, n);
+    const RunCounts r =
+        check_runs("runs dst is the broadcast operand", b.done({n}, {1.0}));
+    expect("runs dst==b is not dst==a", r.fwd_local == 0);
+  }
+}
+
+// Runs inside both arms of an `if`, and a jump into the middle of what would
+// be one run.
+static void test_runs_branches() {
+  const int n = kRunMin + 2;
+  std::vector<double> ins{1.0};
+  for (int k = 0; k < n; ++k) ins.push_back(0.3 + 0.1 * k);
+  ins.push_back(0.8);
+  const int s = n + 1;
+  for (double cond : {1.0, 0.0}) {
+    Build b(ins);
+    const int d = b.alloc(n);
+    // 0: JZ -> else; then: n MUL; JMP end; else: n ADD; end.
+    b.emit_to(Program::JZ, 2 + n, 0);
+    for (int k = 0; k < n; ++k) b.emit_to(Program::MUL, d + k, 1 + k, s);
+    b.emit_to(Program::JMP, 2 + 2 * n, 0);
+    for (int k = 0; k < n; ++k) b.emit_to(Program::ADD, d + k, 1 + k, s);
+    std::vector<int> outs;
+    for (int k = 0; k < n; ++k) outs.push_back(d + k);
+    Case c = b.done(outs, std::vector<double>(n, 0.5));
+    c.in[0] = cond;
+    const RunCounts r = check_runs("runs in both arms", c);
+    expect("runs in both arms: forward", r.fwd == 2);
+    expect("runs in both arms: adjoint", r.adj == 2);
+  }
+  for (double cond : {1.0, 0.0}) {
+    // JZ lands on lane 2 of 10: lanes 0-1 cannot join lanes 2-9.
+    const int m = kRunMin + 2;
+    std::vector<double> in2{1.0};
+    for (int k = 0; k < m; ++k) in2.push_back(0.3 + 0.1 * k);
+    in2.push_back(0.8);
+    Build b(in2);
+    const int d = b.alloc(m);
+    b.emit_to(Program::JZ, 3, 0);
+    for (int k = 0; k < m; ++k) b.emit_to(Program::SUB, d + k, 1 + k, m + 1);
+    std::vector<int> outs;
+    for (int k = 2; k < m; ++k) outs.push_back(d + k);
+    Case c = b.done(outs, std::vector<double>(m - 2, 1.5));
+    c.in[0] = cond;
+    const RunCounts r = check_runs("runs split by a jump target", c);
+    expect("runs split by a jump target: one forward run of m - 2",
+           r.fwd == 1 && r.fwd_lanes == m - 2);
+  }
+}
+
+// Lanes whose operands differ in activity. gen_adjoint drops the adjoint
+// code of a register that no active live-in reaches, so the backward of an
+// elementwise stretch can skip some lanes or keep only one operand's update
+// in them. Runs must still give the files that the instructions give one at
+// a time, and the active inputs' adjoints must match the var replay.
+static void test_runs_lane_activity() {
+  const int n = 12;
+  // 0: every odd lane's a is data. 1: the upper half's a is data.
+  // 2: every b is data. 3: a and b alternate between data and parameter.
+  // 4: both operands of every third lane are data, so that lane has no
+  // adjoint code at all.
+  for (int pattern = 0; pattern < 5; ++pattern) {
+    for (Program::Code code : kRunBinary) {
+      const std::string name = "runs lane activity " +
+                               std::string(program_code_spec(code).name) +
+                               " pattern " + std::to_string(pattern);
+      std::vector<double> ins;
+      for (int k = 0; k < 2 * n; ++k) ins.push_back(0.4 + 0.05 * k);
+      Build b(ins);
+      const int d = b.alloc(n);
+      for (int k = 0; k < n; ++k) b.emit_to(code, d + k, k, n + k);
+      std::vector<int> outs;
+      for (int k = 0; k < n; ++k) outs.push_back(d + k);
+      Case c = b.done(outs, std::vector<double>(n, 0.75));
+      std::vector<char> active(2 * n, 1);
+      for (int k = 0; k < n; ++k) {
+        if ((pattern == 0 && k % 2) || (pattern == 1 && k >= n / 2) ||
+            (pattern == 3 && k % 2 == 0))
+          active[(size_t)k] = 0;
+        if (pattern == 2 || (pattern == 3 && k % 2))
+          active[(size_t)(n + k)] = 0;
+        if (pattern == 4 && k % 3 == 0)
+          active[(size_t)k] = active[(size_t)(n + k)] = 0;
+      }
+      for (size_t k = 0; k < active.size(); ++k)
+        c.p.ins[k].active = active[k] != 0;
+      const IslandProg orig = c.p;
+      if (!gen_adjoint(c.p)) {
+        ++failures;
+        std::printf("FAIL %s: gen_adjoint refused\n", name.c_str());
+        continue;
+      }
+      const RunCounts r = count_runs(name, c.p);
+      // Activity does not change the forward. The backward forms one run
+      // over every lane when each lane keeps an active operand, and none
+      // when every third lane drops out.
+      expect((name + ": one forward run").c_str(),
+             r.fwd == 1 && r.fwd_lanes == n);
+      expect((name + ": adjoint runs").c_str(),
+             pattern == 4 ? r.adj == 0 : r.adj == 1 && r.adj_lanes == n);
+      const NativeFiles with = native_files(c.p, c.in, c.seed);
+      const NativeFiles plain = native_files(without_runs(c.p), c.in, c.seed);
+      expect((name + ": runs keep the files").c_str(),
+             !with.threw && !plain.threw && same_files(with.val, plain.val) &&
+                 same_files(with.adj, plain.adj));
+      std::vector<double> want_v, got_v;
+      const std::vector<double> want =
+          replay_adjoints(orig, c.in, c.seed, &want_v);
+      const std::vector<double> got =
+          native_adjoints(c.p, c.in, c.seed, &got_v);
+      bool same = want_v.size() == got_v.size() && same_files(want_v, got_v);
+      for (size_t k = 0; k < active.size(); ++k)
+        if (active[k]) same &= ulps(want[k], got[k]) == 0;
+      expect((name + ": active adjoints match the replay").c_str(), same);
+    }
+  }
+}
+
+// A lane that throws: the same exception, and every earlier lane's write.
+static void test_runs_reject_lane() {
+  const int n = 12;
+  std::vector<double> ins;
+  for (int k = 0; k < n; ++k) ins.push_back(0.1 * (k + 1));
+  ins[7] = -1.5;
+  ins[9] = -2.0;
+  Build b(ins);
+  const int d = b.alloc(n);
+  std::vector<int> outs;
+  for (int k = 0; k < n; ++k) {
+    b.emit_to(Program::LOG1P, d + k, k);
+    outs.push_back(d + k);
+  }
+  Case c = b.done(outs, std::vector<double>(n, 1.0));
+  expect("reject lane: generated", gen_adjoint(c.p));
+  const RunCounts r = count_runs("reject lane", c.p);
+  expect("reject lane: a run formed", r.fwd == 1 && r.fwd_lanes == n);
+  const NativeFiles with = native_files(c.p, c.in, c.seed);
+  const NativeFiles plain = native_files(without_runs(c.p), c.in, c.seed);
+  expect("reject lane: both throw", with.threw && plain.threw);
+  expect("reject lane: same exception", with.error == plain.error);
+  expect("reject lane: same registers", same_files(with.val, plain.val));
+  for (int k = 0; k < 7; ++k)
+    expect("reject lane: earlier lanes written",
+           with.val[(size_t)(d + k)] == std::log1p(c.in[(size_t)k]));
+  for (int k = 7; k < n; ++k)
+    expect("reject lane: later lanes untouched",
+           with.val[(size_t)(d + k)] == 42.0);
+}
+
+// Operands overwritten later, so the adjoint reads checkpoint registers.
+static void test_runs_checkpoints() {
+  const int n = 8;
+  std::vector<double> ins;
+  for (int k = 0; k < n; ++k) ins.push_back(0.3 + 0.1 * k);
+  ins.push_back(0.7);
+  Build b(ins);
+  const int d = b.alloc(n);
+  for (int k = 0; k < n; ++k) b.emit_to(Program::MUL, d + k, k, n);
+  for (int k = 0; k < n; ++k) b.emit_to(Program::TANH, k, d + k);
+  for (int k = 0; k < n; ++k) b.emit_to(Program::MUL, k, k, d + k);
+  std::vector<int> outs;
+  for (int k = 0; k < n; ++k) outs.push_back(k);
+  Case c = b.done(outs, std::vector<double>(n, 0.5));
+  const RunCounts r = check_runs("runs over checkpoints", c);
+  // The checkpoint saves that gen_adjoint puts before each overwrite end
+  // the later forward runs; the first MUL run and the adjoint runs remain.
+  expect("runs over checkpoints: forward run", r.fwd >= 1);
+  expect("runs over checkpoints: adjoint runs", r.adj >= 1);
+  Case g = c;
+  gen_adjoint(g.p);
+  bool checkpointed = false;
+  for (const auto& A : g.p.adj.code)
+    if (A.code == Program::MUL && A.va != A.a) checkpointed = true;
+  expect("runs over checkpoints: an adjoint reads a checkpoint", checkpointed);
+}
+
+// Random programs made of lane-structured blocks: contiguous ranges and
+// scalars, fresh destinations and in-place updates.
+static void test_fuzz_runs() {
+  const Program::Code ops[] = {
+      Program::ADD,  Program::SUB,       Program::MUL,  Program::NEG,
+      Program::TANH, Program::INV_LOGIT, Program::ERFC, Program::SQUARE};
+  int formed = 0;
+  for (int trial = 0; trial < 300; ++trial) {
+    Rng rng{(uint64_t)(trial * 7919u + 104729)};
+    const int W = 3 + rng.pick(7);
+    std::vector<double> ins;
+    for (int k = 0; k < W + 2; ++k) ins.push_back(rng.real() - 1.0);
+    Build b(ins);
+    // Live ranges of width W, and live scalars.
+    std::vector<int> ranges{0};
+    std::vector<int> scalars{W, W + 1};
+    const int blocks = 2 + rng.pick(5);
+    for (int t = 0; t < blocks; ++t) {
+      const Program::Code code = ops[rng.pick(8)];
+      const bool binary =
+          code == Program::ADD || code == Program::SUB || code == Program::MUL;
+      const int ra = ranges[(size_t)rng.pick((int)ranges.size())];
+      const int rb = ranges[(size_t)rng.pick((int)ranges.size())];
+      const int sa = scalars[(size_t)rng.pick((int)scalars.size())];
+      const int sb = scalars[(size_t)rng.pick((int)scalars.size())];
+      const int form = rng.pick(4);
+      if (form == 3 && binary) {
+        // An in-place chain into a scalar.
+        const int acc = sa;
+        for (int k = 0; k < W; ++k) b.emit_to(code, acc, acc, rb + k);
+        continue;
+      }
+      const bool fresh = rng.pick(2) == 0;
+      const int d = fresh ? b.alloc(W) : ra;
+      for (int k = 0; k < W; ++k) {
+        const int a = form == 1 ? sa : ra + k;
+        const int bb = form == 2 ? sb : rb + k;
+        b.emit_to(code, d + k, a, binary ? bb : 0);
+      }
+      if (fresh) ranges.push_back(d);
+    }
+    std::vector<int> outs;
+    std::vector<double> seeds;
+    const int r = ranges.back();
+    for (int k = 0; k < W; ++k) {
+      outs.push_back(r + k);
+      seeds.push_back(0.3 + 0.1 * k);
+    }
+    outs.push_back(scalars[0]);
+    seeds.push_back(-0.0);
+    const RunCounts rc = check_runs("fuzz runs " + std::to_string(trial),
+                                    b.done(outs, seeds), 2);
+    formed += rc.fwd + rc.adj;
+  }
+  expect("fuzz runs formed some runs", formed > 100);
+}
+
 int main() {
   test_empty_live_ins_standalone_program();
   test_large_branching_island_repeated_eval();
@@ -2373,6 +2908,14 @@ int main() {
   test_dyn_index();
   test_fuzz();
   test_fuzz_ranges();
+  test_runs_elementwise();
+  test_runs_inplace_chain();
+  test_runs_shared_operand();
+  test_runs_branches();
+  test_runs_reject_lane();
+  test_runs_lane_activity();
+  test_runs_checkpoints();
+  test_fuzz_runs();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

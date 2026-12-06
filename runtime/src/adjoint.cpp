@@ -44,6 +44,11 @@
 namespace stanli {
 
 bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
+  // A program can come back here after a pass rewrote its code. Runs from
+  // the earlier call describe the old code, and a refusal below must not
+  // leave them behind.
+  p.fast.clear();
+  p.adj.fast.clear();
   Program& fwd = p;
   const std::vector<Program::Instr> orig = fwd.code;
   const int n0 = fwd.n_regs;
@@ -1013,6 +1018,9 @@ bool gen_adjoint(IslandProg& p, bool keep_every_clear) {
     for (int k = 0; k < li.len; ++k)
       li.immutable &= first_write[(size_t)(li.reg + k)] < 0;
   }
+  // The execution form runs after every analysis above, from the final code,
+  // so the canonical arrays stay what var replay and the passes read.
+  fuse_program_runs(p);
   return true;
 }
 
@@ -1190,6 +1198,119 @@ __attribute__((noinline)) static void ranged_step(const AdjInstr& I,
   }
 }
 
+// The scalar adjoint rules that a RUN may repeat. run_segment's scalar cases
+// and run_adjoint_run both call them, so each rule is written once. `d`, `a`
+// and `b` are adjoint cells, and any two of them may be one cell; `vd`, `va`
+// and `vb` are values. A rule consumes and clears its output adjoint before
+// it accumulates, which is what an in-place `d = f(d, b)` needs.
+template <Program::Code C>
+static inline __attribute__((always_inline)) void adj_lane(
+    double& d, double& a, double& b, const double& vd, const double& va,
+    const double& vb, int32_t len) {
+  const double t = d;
+  d = 0.0;
+  if constexpr (C == Program::ADD) {
+    a += t;
+    b += t;
+  } else if constexpr (C == Program::SUB) {
+    a += t;
+    b -= t;
+  } else if constexpr (C == Program::MUL) {
+    a += vb * t;
+    b += va * t;
+  } else if constexpr (C == Program::DIV) {
+    double da, db;
+    if (static_cast<uint8_t>(len) == kDivSafeGrouping)
+      div_partials(t, vb, vd, &da, &db);
+    else
+      div_partials_replay(t, va, vb, &da, &db);
+    a += da;
+    b += db;
+  } else if constexpr (C == Program::NEG) {
+    a -= t;
+  }
+#define STANLI_UNARY_LANE(code, fn, reads, pullback) \
+  else if constexpr (C == Program::code){            \
+      STANLI_UNARY_PULLBACK(reads, pullback, t, va, vd, a)}
+  STANLI_PROGRAM_UNARY_LIST(STANLI_UNARY_LANE)
+#undef STANLI_UNARY_LANE
+  (void)b;
+  (void)len;
+}
+
+// The lanes of an adjoint RUN header, in the order of the canonical code.
+// Each lane binds its cells as the scalar instruction would, except that the
+// fields named in Local share one cell that fuse_program_runs proved no other
+// field of the run touches; that cell lives in `acc` and is stored once.
+template <Program::Code C, uint8_t Local>
+static void adj_run_lanes(const AdjInstr& H, const double* val, double* adj) {
+  const int32_t n = H.c;
+  const int32_t sd = run_step_value(H.mask & 3u);
+  const int32_t sa = run_step_value((H.mask >> 2) & 3u);
+  const int32_t sb = run_step_value((H.mask >> 4) & 3u);
+  const int32_t svd = run_step_value((H.mask >> 6) & 3u);
+  const int32_t sva = run_step_value(H.bcast & 3u);
+  const int32_t svb = run_step_value((H.bcast >> 2) & 3u);
+  int32_t d = H.dst, a = H.a, b = H.b, vd = H.vd, va = H.va, vb = H.vb;
+  const int32_t home = (Local & kRunLocalDst) ? H.dst
+                       : (Local & kRunLocalA) ? H.a
+                                              : H.b;
+  double acc = Local ? adj[home] : 0.0;
+  for (int32_t k = 0; k < n; ++k) {
+    double& rd = (Local & kRunLocalDst) ? acc : adj[d];
+    double& ra = (Local & kRunLocalA) ? acc : adj[a];
+    double& rb = (Local & kRunLocalB) ? acc : adj[b];
+    adj_lane<C>(rd, ra, rb, val[vd], val[va], val[vb], H.len);
+    d += sd;
+    a += sa;
+    b += sb;
+    vd += svd;
+    va += sva;
+    vb += svb;
+  }
+  if constexpr (Local != 0) adj[home] = acc;
+}
+
+template <Program::Code C>
+static void adj_run_dispatch(const AdjInstr& H, const double* val,
+                             double* adj) {
+  switch (H.bcast & (kRunLocalDst | kRunLocalA | kRunLocalB)) {
+    case kRunLocalB:
+      return adj_run_lanes<C, kRunLocalB>(H, val, adj);
+    case kRunLocalA:
+      return adj_run_lanes<C, kRunLocalA>(H, val, adj);
+    case kRunLocalDst | kRunLocalA:
+      return adj_run_lanes<C, kRunLocalDst | kRunLocalA>(H, val, adj);
+    default:
+      return adj_run_lanes<C, 0>(H, val, adj);
+  }
+}
+
+// Out of line, so the scalar sweep's switch keeps its shape.
+__attribute__((noinline)) static void run_adjoint_run(const AdjInstr& H,
+                                                      const double* val,
+                                                      double* adj) {
+  switch (static_cast<Program::Code>(H.sub)) {
+    case Program::ADD:
+      return adj_run_dispatch<Program::ADD>(H, val, adj);
+    case Program::SUB:
+      return adj_run_dispatch<Program::SUB>(H, val, adj);
+    case Program::MUL:
+      return adj_run_dispatch<Program::MUL>(H, val, adj);
+    case Program::DIV:
+      return adj_run_dispatch<Program::DIV>(H, val, adj);
+    case Program::NEG:
+      return adj_run_dispatch<Program::NEG>(H, val, adj);
+#define STANLI_UNARY_RUN(code, fn, reads, pullback) \
+  case Program::code:                               \
+    return adj_run_dispatch<Program::code>(H, val, adj);
+      STANLI_PROGRAM_UNARY_LIST(STANLI_UNARY_RUN)
+#undef STANLI_UNARY_RUN
+    default:
+      throw std::logic_error("run_adjoint_run: opcode outside the run list");
+  }
+}
+
 __attribute__((aligned(64))) void run_adjoint(const Program& fwd,
                                               const AdjProgram& ap,
                                               const double* val, double* adj) {
@@ -1200,9 +1321,10 @@ __attribute__((aligned(64))) void run_adjoint(const Program& fwd,
   // in/in_adj/out fields the outer frame still needed after it returned.
   KernelCtx worker_call_ctx;
   KernelCtx* call_ctx = fwd.calls.empty() ? nullptr : &worker_call_ctx;
+  const AdjInstr* code = ap.fast.empty() ? ap.code.data() : ap.fast.data();
   const auto run_segment = [&](int begin, int end) {
     for (int pc = begin; pc < end; ++pc) {
-      const AdjInstr& I = ap.code[static_cast<size_t>(pc)];
+      const AdjInstr& I = code[pc];
       if (I.code == Program::CALL) {
         // The kernel's own backward is the rule: values from the (possibly
         // checkpointed) forward registers, partials from the scratch the
@@ -1267,19 +1389,16 @@ __attribute__((aligned(64))) void run_adjoint(const Program& fwd,
           AdjA(adj + I.dst, I.len).setZero();
           break;
         case Program::ADD:
-          adj[I.dst] = 0.0;
-          adj[I.a] += t;
-          adj[I.b] += t;
+          adj_lane<Program::ADD>(adj[I.dst], adj[I.a], adj[I.b], val[I.vd],
+                                 val[I.va], val[I.vb], I.len);
           break;
         case Program::SUB:
-          adj[I.dst] = 0.0;
-          adj[I.a] += t;
-          adj[I.b] -= t;
+          adj_lane<Program::SUB>(adj[I.dst], adj[I.a], adj[I.b], val[I.vd],
+                                 val[I.va], val[I.vb], I.len);
           break;
         case Program::MUL:
-          adj[I.dst] = 0.0;
-          adj[I.a] += val[I.vb] * t;
-          adj[I.b] += val[I.va] * t;
+          adj_lane<Program::MUL>(adj[I.dst], adj[I.a], adj[I.b], val[I.vd],
+                                 val[I.va], val[I.vb], I.len);
           break;
         case Program::FMA:
           adj[I.dst] = 0.0;
@@ -1287,17 +1406,10 @@ __attribute__((aligned(64))) void run_adjoint(const Program& fwd,
           adj[I.b] += val[I.va] * t;
           adj[I.c] += t;
           break;
-        case Program::DIV: {
-          adj[I.dst] = 0.0;
-          double da, db;
-          if (static_cast<uint8_t>(I.len) == kDivSafeGrouping)
-            div_partials(t, val[I.vb], val[I.vd], &da, &db);
-          else
-            div_partials_replay(t, val[I.va], val[I.vb], &da, &db);
-          adj[I.a] += da;
-          adj[I.b] += db;
+        case Program::DIV:
+          adj_lane<Program::DIV>(adj[I.dst], adj[I.a], adj[I.b], val[I.vd],
+                                 val[I.va], val[I.vb], I.len);
           break;
-        }
         case Program::POW:
           adj[I.dst] = 0.0;
           pow_rule(static_cast<uint8_t>(I.len), t, val[I.va], val[I.vb],
@@ -1310,13 +1422,13 @@ __attribute__((aligned(64))) void run_adjoint(const Program& fwd,
                         val[I.va], val[I.vb], adj[I.a], adj[I.b]);
           break;
         case Program::NEG:
-          adj[I.dst] = 0.0;
-          adj[I.a] -= t;
+          adj_lane<Program::NEG>(adj[I.dst], adj[I.a], adj[I.b], val[I.vd],
+                                 val[I.va], val[I.vb], I.len);
           break;
-#define STANLI_UNARY_SCALAR(code, fn, reads, pullback)                        \
-  case Program::code:                                                         \
-    adj[I.dst] = 0.0;                                                         \
-    STANLI_UNARY_PULLBACK(reads, pullback, t, val[I.va], val[I.vd], adj[I.a]) \
+#define STANLI_UNARY_SCALAR(code, fn, reads, pullback)                 \
+  case Program::code:                                                  \
+    adj_lane<Program::code>(adj[I.dst], adj[I.a], adj[I.b], val[I.vd], \
+                            val[I.va], val[I.vb], I.len);              \
     break;
           STANLI_PROGRAM_UNARY_LIST(STANLI_UNARY_SCALAR)
 #undef STANLI_UNARY_SCALAR
@@ -1478,6 +1590,10 @@ __attribute__((aligned(64))) void run_adjoint(const Program& fwd,
         case Program::REJECT:
         case Program::PATH:
           break;  // gen_adjoint refuses these; unreachable
+        case Program::RUN:
+          run_adjoint_run(I, val, adj);
+          pc += I.c - 1;
+          break;
         case Program::CALL:
           break;  // handled before this switch
       }

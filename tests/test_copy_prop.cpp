@@ -180,6 +180,70 @@ void test_dead_constant_and_range_copy() {
   }
 }
 
+Program::Message value_message(int reg, int len) {
+  Program::Message m;
+  m.value_reg = {reg};
+  m.value_len = {len};
+  return m;
+}
+
+// A PRINT or REJECT reads the registers that its message names; the pass
+// points them at the copy's source and drops the copy, so the message prints
+// the same bits. A message that two instructions share keeps its registers.
+void test_message_reads() {
+  {
+    Program p = make_program(
+        4,
+        {Instr(Program::MOV, 2, 0), Instr(Program::JZ, 3, 1),
+         Instr(Program::REJECT, 0, 0), Instr(Program::ADD, 3, 2, 2)},
+        {3});
+    p.messages.push_back(value_message(2, 1));
+    check(stanli::propagate_program_copies(p, {{0, 1}, {1, 1}}),
+          "reject: program changed");
+    check(count_code(p, Program::MOV) == 0, "reject: copy dropped");
+    check(p.messages[0].value_reg[0] == 0, "reject: message reads the source");
+    check(p.code.back().a == 0 && p.code.back().b == 0,
+          "reject: later reads follow the source");
+  }
+  {
+    Program p =
+        make_program(4,
+                     {Instr(Program::MOVR, 2, 0, 0, 0, 2),
+                      Instr(Program::PRINT, 0, 0), Instr(Program::PRINT, 0, 0)},
+                     {});
+    p.messages.push_back(value_message(2, 2));
+    stanli::propagate_program_copies(p, {{0, 2}});
+    check(count_code(p, Program::MOVR) == 1, "shared message: copy kept");
+    check(p.messages[0].value_reg[0] == 2,
+          "shared message: registers unchanged");
+  }
+  {
+    Program p =
+        make_program(3,
+                     {Instr(Program::MOV, 1, 0), Instr(Program::REJECT, 0, 1),
+                      Instr(Program::ADD, 2, 1, 1)},
+                     {2});
+    p.messages.push_back(value_message(1, 1));
+    check(!stanli::propagate_program_copies(p, {{0, 1}}),
+          "bad message index: pass refuses");
+    check(count_code(p, Program::MOV) == 1 && p.code.back().a == 1,
+          "bad message index: program unchanged");
+  }
+}
+
+// EXTREMA_RANGE's grouping is in its immediates, but its operand stays where
+// it is, so the copy that it reads stays too.
+void test_extrema_operand_kept() {
+  Program p = make_program(5,
+                           {Instr(Program::MOVR, 2, 0, 0, 0, 2),
+                            Instr(Program::EXTREMA_RANGE, 4, 2, 1, 0, 2)},
+                           {4});
+  stanli::propagate_program_copies(p, {{0, 2}});
+  check(count_code(p, Program::MOVR) == 1, "extrema: copy kept");
+  check(p.code.back().a == 2 && p.code.back().b == 1,
+        "extrema: operand and immediate unchanged");
+}
+
 }  // namespace copy_prop_test
 
 int main() {
@@ -192,6 +256,8 @@ int main() {
   test_dyn_index_run_keeps_its_registers();
   test_seeded_and_live_out_writes_stay();
   test_dead_constant_and_range_copy();
+  test_message_reads();
+  test_extrema_operand_kept();
   if (failures == 0) std::printf("test_copy_prop OK\n");
   return failures == 0 ? 0 : 1;
 }

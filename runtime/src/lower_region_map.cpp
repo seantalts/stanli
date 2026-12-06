@@ -259,6 +259,8 @@ void split_prologue(RegionMapProg& p) {
     if (I.code == Program::JZ || I.code == Program::JMP)
       I.dst = new_index[(size_t)I.dst];
   p.code = std::move(body);
+  // The runs were found over the code before the split.
+  fuse_program_runs(p);
 
   std::vector<char> written((size_t)p.n_regs, 0);
   for (const auto& I : p.code)

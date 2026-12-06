@@ -1595,6 +1595,7 @@ endforeach()
 # before the next case. Serialize only these cases with each other, so a
 # parallel sanitizer run does not keep several large graphs live at once.
 stanli_add_test(test_structured_loop ARGS --without-large-loops)
+stanli_add_test(test_micro)
 set(STANLI_STRUCTURED_LARGE_TESTS)
 foreach(_case recursion refused sized scratch)
   set(_test test_structured_loop_large_${_case})

@@ -169,7 +169,9 @@ inline constexpr int32_t kProgramExtremaPhaseShift = 3;
   X(LOG1M_EXP, kProgramSaveA)                                                 \
   X(INV_SQUARE, kProgramSaveA)                                                \
   /* Appends segment a to the trail counted at dst; len is its capacity+1. */ \
-  X(PATH, kProgramNoInputs | kProgramRangeOutput | kProgramNoAdjoint)
+  X(PATH, kProgramNoInputs | kProgramRangeOutput | kProgramNoAdjoint)         \
+  /* Execution form only (Program::fast, AdjProgram::fast); see RUN below. */ \
+  X(RUN, kProgramNoAdjoint)
 
 struct Program {
   enum Code : uint8_t {
@@ -206,6 +208,14 @@ struct Program {
     // kernels compute their values and partials on doubles. A generated
     // adjoint invokes the backward directly; var replay uses a small adapter
     // that exposes its output adjoints to the same backward implementation.
+    //
+    // RUN never appears in `code`. fuse_program_runs (island.hpp) puts it in
+    // `fast`, the copy of `code` that the double interpreter executes: a
+    // header at index h stands for the c lanes at h..h+c-1, which keep their
+    // places, so jump targets and segments need no remapping. `sub` is the
+    // lanes' opcode and `bcast` says which of dst, a and b advance by one
+    // register per lane (kRunStep*). The header executes the lanes in
+    // order with the scalar rule, and the interpreter skips the rest.
   };
   struct Instr {
     Code code = CONST;
@@ -297,6 +307,10 @@ struct Program {
   };
 
   std::vector<Instr> code;
+  // The execution form of `code`, with RUN headers; empty when the program
+  // has no run. Only run_program<double> reads it. A pass that rewrites
+  // `code` after fuse_program_runs must fuse again or clear this.
+  std::vector<Instr> fast;
   std::vector<Call> calls;            // CALL payloads, indexed by Instr::a
   std::vector<Transform> transforms;  // TRANSFORM payloads, indexed by Instr::a
   std::vector<Message> messages;      // PRINT/REJECT payloads, by Instr::a
@@ -381,8 +395,17 @@ inline constexpr int program_input_len(const Program::Instr& instr, int k) {
   return 1;
 }
 
-static_assert(program_code_count() == static_cast<size_t>(Program::PATH) + 1,
+static_assert(program_code_count() == static_cast<size_t>(Program::RUN) + 1,
               "every Program::Code needs exactly one ProgramOpSpec");
+
+// A forward RUN header's `bcast`: which fields advance by one register per
+// lane, and whether dst and a name one cell that only they touch (an
+// in-place chain such as `s = s + x[i]`), which the runner may then hold
+// in a local and store once.
+inline constexpr uint8_t kRunStepDst = 1u << 0;
+inline constexpr uint8_t kRunStepA = 1u << 1;
+inline constexpr uint8_t kRunStepB = 1u << 2;
+inline constexpr uint8_t kRunLocalDstA = 1u << 3;
 
 // Sink constant range fills past paths that never access their registers.
 // Refuses cyclic sources/destinations; preserves every read, write and effect.
@@ -394,6 +417,18 @@ bool elide_program_dead_constants(Program& p);
 
 // Acyclic CFG version, retaining arithmetic and refusing unmodelled spans.
 bool elide_acyclic_program_constants(Program& p);
+
+// Whether propagate_program_copies can see every register that an
+// instruction with this opcode reads or writes. Most opcodes without an
+// adjoint are refused, but a few have exact spans: a branch, a PRINT or
+// REJECT (the registers named by its message), and EXTREMA_RANGE (a[len] in,
+// one register out; its grouping is in immediates, not in register numbers).
+inline constexpr bool program_copy_modelled(Program::Code code) {
+  return !program_code_spec(code).has(kProgramNoAdjoint) ||
+         code == Program::JZ || code == Program::JMP ||
+         code == Program::PRINT || code == Program::REJECT ||
+         code == Program::EXTREMA_RANGE;
+}
 
 bool propagate_program_copies(Program& p,
                               const std::vector<std::pair<int, int>>& seeded);
@@ -538,6 +573,40 @@ inline T program_pow(uint8_t law, const T& a, const T& b) {
   }
 }
 
+// The scalar forward rules that a RUN may repeat. The scalar cases of
+// run_program_impl and the run runner (program.cpp) both call them, so each
+// rule is written once.
+template <Program::Code C, typename T>
+inline void program_binary_rule(T& d, const T& a, const T& b) {
+  if constexpr (C == Program::ADD)
+    d = a + b;
+  else if constexpr (C == Program::SUB)
+    d = a - b;
+  else if constexpr (C == Program::MUL)
+    d = a * b;
+  else
+    d = a / b;
+}
+
+template <Program::Code C, typename T>
+inline void program_unary_rule(T& d, const T& a) {
+  if constexpr (C == Program::NEG) {
+    d = -a;
+  } else if constexpr (C == Program::INV_LOGIT) {
+    d = program_inv_logit(a);
+  }
+#define STANLI_PROGRAM_UNARY_RULE(code, fn, reads, pullback) \
+  else if constexpr (C == Program::code) {                   \
+    d = stan::math::fn(a);                                   \
+  }
+  STANLI_PROGRAM_UNARY_LIST(STANLI_PROGRAM_UNARY_RULE)
+#undef STANLI_PROGRAM_UNARY_RULE
+}
+
+// Execute a forward RUN header over the double register file (program.cpp).
+// Out of line, so that the switch below keeps its shape.
+void run_program_run(const Program::Instr& header, double* reg);
+
 // Elements to store one at a time before `dst` reaches a 64-byte boundary.
 inline int fill_head_elements(const void* dst, int len) {
   const auto misaligned = reinterpret_cast<uintptr_t>(dst) & 63u;
@@ -564,9 +633,13 @@ __attribute__((aligned(64))) void run_program_impl(const Program& p, T* reg,
                                                    EvalState* state = nullptr) {
   using VecT = Eigen::Matrix<T, Eigen::Dynamic, 1>;
   ProgramCallCtx<ReuseCallCtx> call_ctx;
+  // Runs are a double execution form; var replay reads the canonical code.
+  const Program::Instr* code = p.code.data();
+  if constexpr (std::is_same_v<T, double>)
+    if (!p.fast.empty()) code = p.fast.data();
   const int64_t n = (int64_t)p.code.size();
   for (int64_t pc = 0; pc < n; ++pc) {
-    const Program::Instr& I = p.code[(size_t)pc];
+    const Program::Instr& I = code[pc];
     // `dst` is a register for everything but the jumps, where it is an
     // instruction index -- so it is only dereferenced in the cases that
     // actually write a register.
@@ -604,16 +677,16 @@ __attribute__((aligned(64))) void run_program_impl(const Program& p, T* reg,
           reg[(size_t)(I.dst + i)] = reg[(size_t)(I.a + i)];
         break;
       case Program::ADD:
-        d() = ra() + rb();
+        program_binary_rule<Program::ADD>(d(), ra(), rb());
         break;
       case Program::SUB:
-        d() = ra() - rb();
+        program_binary_rule<Program::SUB>(d(), ra(), rb());
         break;
       case Program::MUL:
-        d() = ra() * rb();
+        program_binary_rule<Program::MUL>(d(), ra(), rb());
         break;
       case Program::DIV:
-        d() = ra() / rb();
+        program_binary_rule<Program::DIV>(d(), ra(), rb());
         break;
       // Registers can store every Stan int exactly, but the operation must
       // use Stan's C++ integer type and have no derivative. As in stanc's
@@ -661,14 +734,11 @@ __attribute__((aligned(64))) void run_program_impl(const Program& p, T* reg,
         d() = program_extremum(false, static_cast<uint8_t>(I.len), ra(), rb());
         break;
       case Program::NEG:
-        d() = -ra();
+        program_unary_rule<Program::NEG>(d(), ra());
         break;
 #define STANLI_PROGRAM_UNARY_FORWARD(code, fn, reads, pullback) \
   case Program::code:                                           \
-    if constexpr (Program::code == Program::INV_LOGIT)          \
-      d() = program_inv_logit(ra());                            \
-    else                                                        \
-      d() = stan::math::fn(ra());                               \
+    program_unary_rule<Program::code>(d(), ra());               \
     break;
         STANLI_PROGRAM_UNARY_LIST(STANLI_PROGRAM_UNARY_FORWARD)
 #undef STANLI_PROGRAM_UNARY_FORWARD
@@ -947,6 +1017,12 @@ __attribute__((aligned(64))) void run_program_impl(const Program& p, T* reg,
       }
       case Program::RANGE:
         run_elementwise_range(I, reg);
+        break;
+      case Program::RUN:
+        if constexpr (std::is_same_v<T, double>) {
+          run_program_run(I, reg);
+          pc += I.c - 1;
+        }
         break;
     }
   }

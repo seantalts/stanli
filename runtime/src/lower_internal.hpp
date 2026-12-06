@@ -2046,24 +2046,32 @@ struct Lowering {
                                   Range* out_range);
 
   // Compile `s` (a statement region) or `e` (a ternary) into a program.
+  // `copies_across_checks` is finalize_island_program's argument.
   void lower_island(const mir::Stmt* s, const mir::Expr* e, IslandRegion* reg,
-                    Range* expr_out, std::shared_ptr<IslandProg>* prog_out);
+                    Range* expr_out, std::shared_ptr<IslandProg>* prog_out,
+                    bool copies_across_checks = false);
 
   void configure_island_compiler(ProgramCompiler& c, IslandProg& prog,
                                  IslandRegion& region,
                                  const std::set<std::string>& names,
                                  const mir::Stmt* s);
   // A caller that refuses a program longer than max_code passes it, and
-  // `adjoints` counts the adjoints that gen_adjoint was asked for.
+  // `adjoints` counts the adjoints that gen_adjoint was asked for. With
+  // `copies_across_checks`, copy propagation also runs in a program that
+  // holds a PRINT, REJECT or EXTREMA_RANGE (program_copy_modelled). Only
+  // the guard-chain merge asks for it, because its correspondence check
+  // proves that the result has the separate statements' adjoints; any other
+  // island keeps the summation order that it had without it.
   void finalize_island_program(
       IslandProg& prog, bool native, bool keep_every_clear = false,
       bool propagate_copies = false,
       size_t max_code = std::numeric_limits<size_t>::max(),
-      int64_t* adjoints = nullptr);
+      int64_t* adjoints = nullptr, bool copies_across_checks = false);
   void finalize_island_program_once(IslandProg& prog, bool native,
                                     bool keep_every_clear,
                                     bool propagate_copies, size_t max_code,
-                                    int64_t* adjoints);
+                                    int64_t* adjoints,
+                                    bool copies_across_checks);
   std::vector<int> pack_island_inputs(IslandProg& prog,
                                       std::vector<int> inputs);
   // Which graph slots a parameter reaches, found as the island carver and
@@ -2106,6 +2114,23 @@ struct Lowering {
   }
   // `if (<not known while building the graph>) ... else ...`
   void lower_runtime_ifelse(const mir::Stmt& s);
+  // Emit a compiled region's island and bind its live-outs and target term.
+  void commit_island_region(const std::shared_ptr<IslandProg>& prog,
+                            const IslandRegion& reg);
+  // What lower_runtime_ifelse compiled for a statement, while a guard chain
+  // listens (runtime_island_log).
+  struct RuntimeIsland {
+    const mir::Stmt* stmt = nullptr;
+    std::shared_ptr<IslandProg> prog;
+    IslandRegion reg;
+    bool emitted = false;
+  };
+  std::vector<RuntimeIsland>* runtime_island_log = nullptr;
+  // Guard-chain merge (lower_stmt.cpp): whether body[i] and body[i + 1] can
+  // start a chain, and the lowering of the chain that starts at body[i].
+  bool guard_chain_candidate(const std::vector<mir::Stmt>& body, size_t i);
+  Flow lower_guard_chain(const std::vector<mir::Stmt>& body, size_t i,
+                         size_t* next);
 
   // `<not known while building the graph> ? a : b`
   Val lower_runtime_ternary(const mir::Expr& e);
@@ -2985,8 +3010,19 @@ struct Lowering {
   }
   // Lowers `body` in order up to the first statement that leaves it.
   Flow lower_stmts(const std::vector<mir::Stmt>& body) {
-    for (const auto& s : body)
-      if (const Flow flow = lower_stmt(s); flow != Flow::Next) return flow;
+    for (size_t i = 0; i < body.size();) {
+      if (guard_chain_candidate(body, i)) {
+        size_t next = i + 1;
+        if (const Flow flow = lower_guard_chain(body, i, &next);
+            flow != Flow::Next)
+          return flow;
+        i = next;
+        continue;
+      }
+      if (const Flow flow = lower_stmt(body[i]); flow != Flow::Next)
+        return flow;
+      ++i;
+    }
     return Flow::Next;
   }
   // A section's own statements: nothing encloses them to break out of or

@@ -138,6 +138,15 @@ void print_island_body(std::string& out, const Graph& g, size_t u, int n) {
   for (int r : p.out_regs) appendf(out, " r%d", r);
   appendf(out, "\n\n  FORWARD:\n");
   for (size_t i = 0; i < p.code.size(); ++i) print_instr(out, p, i, p.code[i]);
+  // The execution form (Program::RUN) is not in the canonical listing.
+  for (size_t i = 0; i < p.fast.size(); ++i) {
+    const Program::Instr& I = p.fast[i];
+    if (I.code != Program::RUN) continue;
+    appendf(out, "  runs: fwd pc=%zu n=%d %s step=%u%s\n", i, I.c,
+            program_code_spec(static_cast<Program::Code>(I.sub)).name,
+            (unsigned)(I.bcast & 7u),
+            (I.bcast & kRunLocalDstA) ? " local" : "");
+  }
   if (p.adj.code.empty()) return;
   appendf(out,
           "\n  ADJOINT (reverse order; dst/a/b/c are adjoint cells, "
@@ -154,6 +163,15 @@ void print_island_body(std::string& out, const Graph& g, size_t u, int n) {
             "vd=%d\n",
             i, program_code_spec(A.code).name, A.dst, A.a, A.b, A.c, A.va, A.vb,
             A.vc, A.vd);
+  }
+  for (size_t i = 0; i < p.adj.fast.size(); ++i) {
+    const AdjInstr& A = p.adj.fast[i];
+    if (A.code != Program::RUN) continue;
+    appendf(
+        out, "  runs: adj pc=%zu n=%d %s step=0x%x%s\n", i, A.c,
+        program_code_spec(static_cast<Program::Code>(A.sub)).name,
+        (unsigned)(A.mask | ((A.bcast & 15u) << 8)),
+        (A.bcast & (kRunLocalDst | kRunLocalA | kRunLocalB)) ? " local" : "");
   }
 }
 
