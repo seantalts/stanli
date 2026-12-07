@@ -202,8 +202,9 @@ struct MirIslandOptions {
   // reverse-mode AD runs, so an oversized body costs no adjoint (0: no
   // limit).
   size_t max_plain_ops = 0;
-  // Refuses a program whose plain function holds more value cells than
-  // this (0: no limit): a backstop against a pathological unroll or a huge
+  // Refuses a program whose frame holds more value cells than this, counted
+  // after container versions share storage, plus its largest adjoint array
+  // (0: no limit): a backstop against a pathological unroll or a huge
   // local, as the register cap of the island compiler that StanLIR replaced
   // was.
   int64_t max_plain_cells = 0;

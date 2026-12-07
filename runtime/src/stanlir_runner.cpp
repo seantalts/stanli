@@ -45,6 +45,7 @@ uint32_t compile_after_runs(ProgramKind kind, const JitPolicy& policy) {
       return 4;
     case ProgramKind::Island:
     case ProgramKind::Function:
+    case ProgramKind::Graph:
       break;
   }
   return policy.min_runs;
@@ -58,6 +59,8 @@ const char* kind_name(ProgramKind kind) {
       return "callback";
     case ProgramKind::RegionMap:
       return "region_map";
+    case ProgramKind::Graph:
+      return "graph";
     case ProgramKind::Function:
       break;
   }

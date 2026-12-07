@@ -218,8 +218,11 @@ std::string whole_assign_message(const std::string& name, const Val& dst,
 }
 
 bool same_shape(const Val& a, const Val& b) {
-  return a.kind == b.kind && a.leaf == b.leaf && a.len == b.len &&
-         a.rows == b.rows && a.cols == b.cols && array_dims(a) == array_dims(b);
+  if (a.kind != b.kind || a.leaf != b.leaf || a.len != b.len) return false;
+  // An array's dims hold its leaf's extents too; a literal of matrices
+  // also records rows and cols, and a declared array does not.
+  if (a.kind == ViewKind::Array) return array_dims(a) == array_dims(b);
+  return a.rows == b.rows && a.cols == b.cols && array_dims(a) == array_dims(b);
 }
 
 // Two bindings hold the same value: the same StanLIR value, or the same
@@ -607,6 +610,11 @@ class Lowerer {
   Val matrix_builtin(const mir::Expr& e, const BuiltinSpec& spec,
                      std::vector<Val>* parts);
   Val fold_or_defer(const std::function<double()>& f, bool is_int);
+  // An integer operation of integer operands, at least one a container,
+  // element by element: `f` takes scalar operands (`b` null for a unary
+  // operation). Known elements stay known.
+  Val int_elementwise(const Val& a, const Val* b,
+                      const std::function<Val(const Val&, const Val*)>& f);
   Val make_array(const mir::Expr& e);
   // Two container operands of a binary operator differ in shape: Stan
   // Math's check_matching_dims message where the operator has one.
@@ -2728,6 +2736,45 @@ Val Lowerer::rng(const mir::Expr& e) {
   return out;
 }
 
+Val Lowerer::int_elementwise(
+    const Val& a, const Val* b,
+    const std::function<Val(const Val&, const Val*)>& f) {
+  const Val& shape = a.scalar() && b ? *b : a;
+  if (b && !a.scalar() && !b->scalar() && a.len != b->len)
+    refuse("elementwise operands of different sizes");
+  const auto element = [&](const Val& x, int64_t k) {
+    if (x.scalar()) return x;
+    if (x.known) return known_scalar(x.kv[(size_t)k], true);
+    Val e;
+    e.is_int = true;
+    e.v =
+        b_.cast(CastOp::ToI32, b_.extract(x.v, {b_.constant_i32((int32_t)k)}));
+    return e;
+  };
+  std::vector<Val> parts;
+  bool all_known = true;
+  for (int64_t k = 0; k < shape.len; ++k) {
+    const Val y = b ? element(*b, k) : Val{};
+    parts.push_back(f(element(a, k), b ? &y : nullptr));
+    all_known = all_known && parts.back().known;
+  }
+  Val out = shape;
+  out.is_int = true;
+  out.kv.clear();
+  if (all_known) {
+    out.known = true;
+    out.v = ValueId{};
+    for (const Val& p : parts) out.kv.push_back(p.kv[0]);
+    return out;
+  }
+  std::vector<ValueId> cells;
+  for (const Val& p : parts)
+    cells.push_back(b_.cast(CastOp::ToF64, materialize(p)));
+  out.known = false;
+  out.v = b_.concat(cells);
+  return out;
+}
+
 Val Lowerer::fold_or_defer(const std::function<double()>& f, bool is_int) {
   try {
     return known_scalar(f(), is_int);
@@ -2750,6 +2797,17 @@ Val Lowerer::elementwise_unary(UnaryOp op, uint32_t aux, const Val& a,
   Val r = a;
   r.known = false;
   r.kv.clear();
+  if (integer && !a.scalar() && a.is_int)
+    return int_elementwise(a, nullptr, [&](const Val& x, const Val*) {
+      return elementwise_unary(op, aux, x, true);
+    });
+  // Negation is exact, so a known value negates now: a literal such as
+  // -0.05 stays a compile-time constant.
+  if (!integer && op == UnaryOp::Neg && a.known && !a.is_int) {
+    for (double& x : r.kv = a.kv) x = -x;
+    r.known = true;
+    return r;
+  }
   if (integer) {
     if (!a.scalar() || !a.is_int) refuse("integer operation on containers");
     if (a.known) {
@@ -2798,6 +2856,10 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
   Val r = a.scalar() ? b : a;
   r.known = false;
   r.kv.clear();
+  if (integer && (!a.scalar() || !b.scalar()) && a.is_int && b.is_int)
+    return int_elementwise(a, &b, [&](const Val& x, const Val* y) {
+      return elementwise_binary(op, x, *y, law, true);
+    });
   if (integer) {
     if (!a.scalar() || !b.scalar() || !a.is_int || !b.is_int)
       refuse("integer operation on containers");
@@ -3939,6 +4001,8 @@ Val Lowerer::call(const mir::Expr& e) {
       return builtin_kernel(e, *builtin);
     const bool integer = builtin->result == FunctionArgumentKind::Integer;
     const uint16_t op = builtin->opcode;
+    // sort_asc and sort_desc of integers: the ordering kernel.
+    if (integer && op == OP_ORDERING) return builtin_kernel(e, *builtin);
     if (e.args.size() == 1) {
       const Val a = expr(e.args[0]);
       if (op == OP_TO_INT) {
@@ -4061,12 +4125,12 @@ Val Lowerer::call(const mir::Expr& e) {
           break;
       }
       if (bop) {
-        if (!integer &&
-            (a.kind == ViewKind::Array || b.kind == ViewKind::Array))
-          refuse("array arithmetic");
+        // A vectorized binary builtin of arrays (pow, fmin, log_sum_exp,
+        // ...) is elementwise over the flat values, as for a vector: both
+        // operands have one shape, or one is a scalar.
         if (!a.scalar() && !b.scalar() && !same_shape(a, b))
           refuse_view_mismatch(e, a, b);
-        if (integer && a.known && b.known &&
+        if (integer && a.known && b.known && a.scalar() && b.scalar() &&
             (op == OP_DIV || op == OP_ADD || op == OP_SUB || op == OP_MUL))
           return fold_or_defer(
               [&] {
@@ -4077,12 +4141,14 @@ Val Lowerer::call(const mir::Expr& e) {
         return elementwise_binary(*bop, a, b, law, integer);
       }
       if (integer && a.known && b.known)
-        return fold_or_defer(
-            [&] {
-              return (double)evaluate_integer_binary_builtin(
-                  *builtin, (int)a.kv[0], (int)b.kv[0]);
-            },
-            true);
+        return int_elementwise(a, &b, [&](const Val& x, const Val* y) {
+          return fold_or_defer(
+              [&] {
+                return (double)evaluate_integer_binary_builtin(
+                    *builtin, (int)x.kv[0], (int)y->kv[0]);
+              },
+              true);
+        });
     }
     return builtin_kernel(e, *builtin);
   }
@@ -4160,7 +4226,7 @@ Val Lowerer::call(const mir::Expr& e) {
               c = to_real(expr(e.args[2]));
     Val shape = a;
     for (const Val* x : {&a, &b, &c}) {
-      if (x->kind == ViewKind::Array) refuse("array arithmetic");
+      if (x->kind == ViewKind::Array) refuse("array arithmetic in " + e.name);
       if (x->scalar()) continue;
       if (!shape.scalar() && shape.len != x->len)
         refuse("fma on different lengths");
@@ -4272,7 +4338,7 @@ Val Lowerer::call(const mir::Expr& e) {
       }
     }
     if (a.kind == ViewKind::Array || b.kind == ViewKind::Array)
-      refuse("array arithmetic");
+      refuse("array arithmetic in " + e.name);
     if (!a.scalar() && !b.scalar() && !same_shape(a, b))
       refuse_view_mismatch(e, a, b);
     std::optional<BinaryOp> op;
@@ -4407,6 +4473,9 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     p->ad = build_reverse_ad(*m, fn, opt);
   } else {
     if (!strict_math()) contract_fma(*m);
+    // A forward-only function lets dead container versions share storage
+    // too, as build_reverse_ad does for the Fwd/Bwd pair.
+    coalesce_versions(*m, fn);
     layout_values(*m);
   }
   p->has_target = has_op(*m, {OpKind::TargetAdd});
@@ -4601,18 +4670,23 @@ LowerResult lower_island_once(
     if (options.max_plain_ops != 0 && m->ops.size() > options.max_plain_ops)
       return refused(
           "body program too large: " + std::to_string(m->ops.size()) + " ops");
-    if (options.max_plain_cells != 0) {
-      int64_t cells = 0;
-      for (const Type& t : m->types) cells += t.size();
-      if (cells > options.max_plain_cells)
-        return refused("body program too large: " + std::to_string(cells) +
-                       " value cells");
-    }
     // A region with no live-out and no target term (a check that may
     // reject) has no adjoint to carry: its program runs values only.
     const bool gradient = !options.in_write_array &&
                           (!results.empty() || has_op(*m, {OpKind::TargetAdd}));
     auto p = finish_program(m, L.fn_, gradient, false);
+    // The cap is on the frame the program runs in: values after versions
+    // of one container share storage, and the largest adjoint array. The
+    // sum of every SSA value's size counts each Insert into a container
+    // as a whole new copy, which no buffer holds.
+    if (options.max_plain_cells != 0) {
+      int64_t n_adj = 0;
+      for (const Function& f : m->functions) n_adj = std::max(n_adj, f.n_adj);
+      const int64_t cells = m->n_vals + n_adj;
+      if (cells > options.max_plain_cells)
+        return refused("body program too large: " + std::to_string(cells) +
+                       " value cells");
+    }
     if (options.in_write_array) p->wa_fn = L.fn_;
     p->kind = kind;
     p->ins = L.ins_;
