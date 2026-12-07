@@ -2,8 +2,14 @@
 
 Branch `feat/stanlir-unified-engine` at `bd7ddca9` (base `origin/HEAD` =
 `f68a927b`, an ancestor). Build `build-rel`, macOS arm64. This note records
-an experiment, not shipped code: the probe and the experiment switch were
-local edits to `runtime/src/lower.cpp` that were not committed.
+an experiment, not shipped code. The probe, the experiment switch
+(`STANLI_DIRECT_EXPERIMENT=1`, `STANLI_DIRECT_PROBE=FILE`), the
+compensated-sum variant (`compensate_loops`, `compensated_unroll`,
+`compensated_total`) and the drivers
+(`harnesses/diagnostics/m5c1c_region_probe.py`,
+`m5c1c_truth_table.py`) are only on the local branch
+`wip/m5c1c-direct-experiment` (`7feb21bf`). They are not in the shipped
+tree.
 
 ## Question
 
@@ -57,10 +63,12 @@ The 71 refusals:
 | 2 each | `gaussian_dlm_obs_lpdf`, `csr_matrix_times_vector`, a parameter read after other statements |
 | 1 each | `check_matching_dims`, `prod` |
 
-After commit `4d3b8775` (the lowerer handles `FnCheck`,
+After commits `4d3b8775` and `0886a748` (the lowerer handles `FnCheck`,
 `check_matching_dims`, `tcrossprod`, `quad_form_diag`, the GP
 covariances, `csr_matrix_times_vector` and `gaussian_dlm_obs_lpdf`),
-399 of 416 bodies lower. The probe output is in
+399 of 416 bodies lower. The `region_eval` fix then made two solver
+calls inside inlined functions refuse instead of lowering wrongly, which
+leaves 397. The probe output from before that fix is in
 [data/2026-12-07-m5c1c-region-probe-posteriordb-after.tsv](data/2026-12-07-m5c1c-region-probe-posteriordb-after.tsv).
 The 17 refusals that remain:
 
@@ -119,6 +127,35 @@ entry. Examples: `sw_acat` lp at 26 scaled ULP, `sw_cratio` at 28,
 `normal_mixture_k` at 14. In those models graph lowering did not vectorize
 the loop, so it matched CmdStan's plain sum. Compensated summation moves
 the value away from CmdStan.
+
+## After the lowerer extensions (`0886a748`)
+
+Commit `0886a748` sends a run-time scalar combined with a container of
+more than 8 elements (`+`, `-`, `*`) through the graph's elementwise
+kernel. That kernel adds the scalar's adjoint with `add_sum`, which groups
+the terms pairwise; the native op added them one at a time. With the same
+experiment and plain target order:
+
+| Corpus | Result |
+| --- | --- |
+| Strict posteriordb | 367/416: 19 refusals, **28** models fail `TRUTH_GATE` (down from 48), 2 fail `ULP_GATE` |
+| Fast-math posteriordb | 397/416; the 19 failures are the refusals |
+| Strict fixtures | 63/63 |
+| Strict oncobayes2 | 3/3 |
+| Signatures | 74/74 (measured before `0886a748`) |
+
+Of the 163 values that still fail the truth gate, 147 are bit-identical to
+CmdStan. Much of the graph's extra accuracy came from adding adjoints
+pairwise inside kernels, which a direct lowering can reproduce op by op.
+The 28 models that remain need what reroll did to whole loops.
+
+`s2_sar` and `s2_sar_error` are open. They fail the CmdStan gate itself
+(grad[4], 12 and 15 scaled ULP, with no ledger entry), so every way out
+below has to fix them. The shipped build equals CmdStan bit for bit at
+that point. `0886a748` made two of the four differing values agree. lp
+and the gradient of sigma still differ by 1 to 2 raw ULP. Both come from
+`normal_lagsar_lpdf`, which has `add_diag(-rho * W, 1)`, a var matrix
+times a data vector, and `dot_self`.
 
 ## Conclusion
 
