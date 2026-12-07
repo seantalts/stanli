@@ -500,44 +500,44 @@ class Exec {
     return flat;
   }
 
-  // Copies yields[first..] into dst as one parallel assignment.
-  void assign_from(const Op* y, int first, const std::vector<ValueId>& dst,
-                   size_t dst_first) {
-    const size_t n = dst.size() - dst_first;
-    if (!y || (size_t)(y->n_in - first) != n)
-      throw std::logic_error("StanLIR: yield arity mismatch");
-    buf_.clear();
-    for (size_t k = 0; k < n; ++k) {
-      const ValueId s = in(*y, first + (int)k);
-      buf_.insert(buf_.end(), V(s), V(s) + L(s));
+  // Copies src[k] to dst[k] for k < n. A pair that shares storage needs no
+  // copy. With `parallel`, a source may also be another pair's
+  // destination (a loop body yields its own arguments), so the sources are
+  // read before any destination is written.
+  void assign(const ValueId* src, const ValueId* dst, size_t n, bool parallel) {
+    if (!parallel) {
+      for (size_t k = 0; k < n; ++k) {
+        const double* from = V(src[k]);
+        double* to = V(dst[k]);
+        if (from != to)
+          std::memcpy(to, from, (size_t)L(dst[k]) * sizeof(double));
+      }
+      return;
     }
+    buf_.clear();
+    for (size_t k = 0; k < n; ++k)
+      if (V(src[k]) != V(dst[k]))
+        buf_.insert(buf_.end(), V(src[k]), V(src[k]) + L(src[k]));
     size_t at = 0;
     for (size_t k = 0; k < n; ++k) {
-      const ValueId d = dst[dst_first + k];
-      const int64_t len = L(d);
-      std::memcpy(V(d), buf_.data() + at, (size_t)len * sizeof(double));
+      if (V(src[k]) == V(dst[k])) continue;
+      const int64_t len = L(dst[k]);
+      std::memcpy(V(dst[k]), buf_.data() + at, (size_t)len * sizeof(double));
       at += (size_t)len;
     }
   }
-  void assign_values(const std::vector<ValueId>& src,
-                     const std::vector<ValueId>& dst) {
-    buf_.clear();
-    for (ValueId s : src) buf_.insert(buf_.end(), V(s), V(s) + L(s));
-    size_t at = 0;
-    for (ValueId d : dst) {
-      std::memcpy(V(d), buf_.data() + at, (size_t)L(d) * sizeof(double));
-      at += (size_t)L(d);
-    }
+  // yields[first..] into dst[0, n).
+  void assign_from(const Op* y, int first, const ValueId* dst, size_t n,
+                   bool parallel) {
+    if (!y || (size_t)(y->n_in - first) != n)
+      throw std::logic_error("StanLIR: yield arity mismatch");
+    assign(&m_.operands[y->first_in + (uint32_t)first], dst, n, parallel);
   }
-  std::vector<ValueId> ins_of(const Op& op, int first, int count) const {
-    std::vector<ValueId> r;
-    for (int k = 0; k < count; ++k) r.push_back(in(op, first + k));
-    return r;
+  const ValueId* ins_at(const Op& op, int first) const {
+    return &m_.operands[op.first_in + (uint32_t)first];
   }
-  std::vector<ValueId> outs_of(const Op& op) const {
-    std::vector<ValueId> r;
-    for (int k = 0; k < op.n_out; ++k) r.push_back(out(op, k));
-    return r;
+  const ValueId* outs_at(const Op& op) const {
+    return &m_.operands[op.first_out];
   }
 
   std::string message(const Op& op) const {
@@ -885,6 +885,15 @@ int32_t Exec::exec_kernel(const Op& op) {
     ctx.n_in = n;
     ctx.out = Desc{V(out(op, 0)), L(out(op, 0))};
     if (op.n_out > 1) ctx.out2 = Desc{V(out(op, 1)), L(out(op, 1))};
+    if (site.dyn_lengths) {
+      ctx.dyn_lengths = site.dyn_lengths;
+      ctx.dyn_extent_in = site.dyn_extent_in;
+      ctx.dyn_capacity = site.dyn_capacity;
+      apply_dynamic_length(ctx);
+      // The tail past the live length is not a value; keep it defined.
+      const int64_t cap = L(out(op, 0));
+      std::fill(ctx.out.data + ctx.out.len, ctx.out.data + cap, 0.0);
+    }
     const int64_t len = site.scratch_len;
     const int64_t saved_top = tape.f64_top;
     int64_t pad = 0;
@@ -929,6 +938,12 @@ int32_t Exec::exec_kernel(const Op& op) {
     ctx.out2 = Desc{V(val1), L(val1)};
     ctx.out2_adj = has_cell(out1) ? C(out1)[0] : 0.0;
   }
+  if (site.dyn_lengths) {
+    ctx.dyn_lengths = site.dyn_lengths;
+    ctx.dyn_extent_in = site.dyn_extent_in;
+    ctx.dyn_capacity = site.dyn_capacity;
+    apply_dynamic_length(ctx);
+  }
   const int64_t len = site.scratch_len;
   if (len > 0) {
     int64_t& pos = f64_pos(call == KernelCall::BackwardRead);
@@ -951,15 +966,15 @@ int32_t Exec::exec_for(const Op& op) {
   }
   const int64_t lo = (int64_t)V(in(op, 0))[0], hi = (int64_t)V(in(op, 1))[0];
   const int64_t trip = std::max<int64_t>(0, hi - lo + 1);
-  const std::vector<ValueId> init = ins_of(op, 2, op.n_in - 2);
-  std::vector<ValueId> carried(body.args.begin() + 1, body.args.end());
-  assign_values(init, carried);
+  const size_t n_carried = body.args.size() - 1;
+  const ValueId* carried = body.args.data() + 1;
+  assign(ins_at(op, 2), carried, n_carried, false);
   for (int64_t t = 0; t < trip; ++t) {
     V(body.args[0])[0] = (double)(lo + t);
     if (run_region(body, y) != 0) return 1;
-    assign_from(y, 0, body.args, 1);
+    assign_from(y, 0, carried, n_carried, true);
   }
-  assign_values(carried, outs_of(op));
+  assign(carried, outs_at(op), n_carried, false);
   if (op.law & kLoopPushTrip) f_.tape.push_trip(trip);
   return 0;
 }
@@ -967,19 +982,19 @@ int32_t Exec::exec_for(const Op& op) {
 int32_t Exec::exec_while(const Op& op) {
   const Region& before = m_.region(op, 0);
   const Region& after = m_.region(op, 1);
-  assign_values(ins_of(op, 0, op.n_in), before.args);
+  assign(ins_at(op, 0), before.args.data(), before.args.size(), false);
   int64_t n = 0;
   const Op* y = nullptr;
   for (;;) {
     if (run_region(before, y) != 0) return 1;
     if (!y || y->n_in < 1) throw std::logic_error("StanLIR: while condition");
     if (V(in(*y, 0))[0] == 0.0) {
-      assign_from(y, 1, outs_of(op), 0);
+      assign_from(y, 1, outs_at(op), op.n_out, false);
       break;
     }
-    assign_from(y, 1, after.args, 0);
+    assign_from(y, 1, after.args.data(), after.args.size(), false);
     if (run_region(after, y) != 0) return 1;
-    assign_from(y, 0, before.args, 0);
+    assign_from(y, 0, before.args.data(), before.args.size(), true);
     ++n;
   }
   if (op.law & kLoopPushTrip) f_.tape.push_trip(n);
@@ -990,7 +1005,7 @@ int32_t Exec::exec_if(const Op& op) {
   const bool c = V(in(op, 0))[0] != 0.0;
   const Op* y = nullptr;
   if (run_region(m_.region(op, c ? 0 : 1), y) != 0) return 1;
-  if (op.n_out > 0) assign_from(y, 0, outs_of(op), 0);
+  if (op.n_out > 0) assign_from(y, 0, outs_at(op), op.n_out, false);
   if (op.law & kIfPushBit) f_.tape.push_bit(c);
   return 0;
 }

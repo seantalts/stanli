@@ -379,6 +379,17 @@ struct KernelSite {
   bool may_throw = true;
   // Used when primal_reads is null: bits 0..5 inputs, bits 6..7 outputs.
   uint8_t primal_read_mask = 0xFF;
+  // Op::dyn_lengths, dyn_extent_in and dyn_capacity: operands that are
+  // logical views into a fixed capacity. Each call applies
+  // apply_dynamic_length to its own context; a forward zeroes the output's
+  // tail past the live length.
+  uint8_t dyn_lengths = 0;
+  int8_t dyn_extent_in = -1;
+  int64_t dyn_capacity = 0;
+  // A cheap, deterministic forward without a pullback (a read of an
+  // immutable table). The Bwd may run it again from the same operands
+  // instead of saving its result on the tape.
+  bool rematerializable = false;
 };
 
 struct Module {
@@ -618,6 +629,12 @@ void compute_activity(Module& m, uint32_t fn_idx);
 // kMayThrow, nor a Yield) and removal of adjoint updates to values without
 // kNeedsAdjoint. No algebraic folding: x+0, x*0, x-x and 0/x stay.
 void run_cleanup_passes(Module& m, uint32_t fn_idx);
+// Lets SSA versions of a container (an Insert's base and result, a
+// branch's results and yields, a loop's carried values) share storage
+// where the old version is dead, through Module::storage_of. Call before
+// layout_values, on a function without a reverse sweep; build_reverse_ad
+// does the same for the functions that it generates.
+void coalesce_versions(Module& m, uint32_t fn_idx);
 // Assigns IrFrame::vals offsets to every value of the module.
 void layout_values(Module& m);
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt = {});

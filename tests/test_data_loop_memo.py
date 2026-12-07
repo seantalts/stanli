@@ -1,12 +1,13 @@
-"""The data-loop memo must not change a model's log density or gradient.
+"""The loop's data-only table pass must not change a model's log density or
+gradient.
 
 lag.stan carries a lag through an inner loop: a conditional target reads it
 before the loop rewrites it on every row, the shape of an autoregressive
-lag. alias_then_write.stan copies a vector inside a memoized loop and then
-writes the original in place on the next row. Frames are forced because the
-memo only runs when frames are recorded. Each model is swept over several
-points and back to the first, and every log density and gradient on the way
-must match memo off, since a stale memo shows only on a later evaluation.
+lag. alias_then_write.stan copies a vector inside a loop with data-only work
+and then writes the original in place on the next row. Each model is swept
+over several points and back to the first, and every log density and
+gradient on the way must match a run without the table pass, since a stale
+table shows only on a later evaluation.
 
 inplace_logged_read.stan and inplace_logged_matrix.stan write a data-valued
 local in place after a parameter-dependent call has read it. They run with
@@ -22,15 +23,14 @@ import sys
 DIRECTORY = Path(__file__).resolve().parent / "data_loop_memo"
 
 
-def gradient(check, stan, data, memo_off):
-    env = dict(os.environ, STANLI_STRUCTURED_LOOPS="1", STANLI_STRUCTURED_FRAMES="1",
-               STANLI_STRUCTURED_LOOP_DIAGNOSTICS="1")
-    if memo_off:
-        env["STANLI_NO_DATA_LOOP_MEMO"] = "1"
+def gradient(check, stan, data, tables_off):
+    env = dict(os.environ, STANLI_STRUCTURED_LOOPS="1", STANLI_STRUCTURED_LOOP_DIAGNOSTICS="1")
+    if tables_off:
+        env["STANLI_NO_LOOP_TABLES"] = "1"
     run = subprocess.run([check, str(stan), str(data), "--point", "0", "--sweep", "4"],
                          check=True, text=True, capture_output=True, env=env)
-    hits = [int(m) for m in re.findall(r"memo_hits=(\d+)", run.stderr)]
-    return run.stdout.splitlines(), hits
+    calls = [int(m) for m in re.findall(r"stanli_structured stanlir: .*?data_only_calls=(\d+)", run.stderr)]
+    return run.stdout.splitlines(), calls
 
 
 def sweep(check, stan, data, **overrides):
@@ -63,15 +63,15 @@ def main(check):
     for name in ("lag", "alias_then_write"):
         stan = DIRECTORY / f"{name}.stan"
         data = stan.with_suffix(".json")
-        on, hits = gradient(check, stan, data, memo_off=False)
-        off, off_hits = gradient(check, stan, data, memo_off=True)
-        assert hits and min(hits) > 0, f"{name}: the memo never hit ({hits})"
-        assert off_hits == [0] * len(off_hits), f"{name}: memo ran while disabled"
+        on, calls = gradient(check, stan, data, tables_off=False)
+        off, off_calls = gradient(check, stan, data, tables_off=True)
+        assert calls and max(calls) > 0, f"{name}: no data-only calls ({calls})"
+        assert off_calls and off_calls == [0] * len(off_calls), f"{name}: tables ran while disabled"
         assert on and on[-1].startswith("OK "), f"{name}: {on[-1:]}"
         assert len(on) == 6, f"{name}: expected four swept points, the return and the result: {len(on)} lines"
         for at, (a, b) in enumerate(zip(on, off)):
-            assert a == b, f"{name}: memo changes line {at}: {a[:60]} vs {b[:60]}"
-        print(f"{name}: memo hits {hits}, bitwise equal to memo off")
+            assert a == b, f"{name}: the table pass changes line {at}: {a[:60]} vs {b[:60]}"
+        print(f"{name}: data-only calls {calls}, bitwise equal to the table pass off")
 
 
 if __name__ == "__main__":

@@ -1586,10 +1586,10 @@ void test_write_array_rng_loops() {
 }
 
 // Retains `want` carried loops once 20,000 padding loops make write_array
-// large, none without them. Every draw matches the unrolled program, and
-// every draw after the first replays each retained loop instead of
-// recording it again.
-void expect_replayed_write_array_loops(const std::string& stem,
+// large, none without them. Every draw matches the unrolled program. The
+// first draw builds one forward-only StanLIR program for each retained loop,
+// and later draws run those programs again without building new ones.
+void expect_retained_write_array_loops(const std::string& stem,
                                        std::ptrdiff_t want) {
   SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
@@ -1643,14 +1643,17 @@ void expect_replayed_write_array_loops(const std::string& stem,
         std::printf("FAIL %s: draw %d differs from the unrolled loops\n",
                     label.c_str(), draw);
       }
-      size_t replays = 0;
-      for (size_t at = diagnostics.find("replay=1"); at != std::string::npos;
-           at = diagnostics.find("replay=1", at + 1))
-        ++replays;
-      if (draw > 0 && replays != static_cast<size_t>(loops)) {
+      const std::string built_line =
+          "stanli_structured stanlir: mode=no_reverse";
+      size_t built = 0;
+      for (size_t at = diagnostics.find(built_line); at != std::string::npos;
+           at = diagnostics.find(built_line, at + 1))
+        ++built;
+      const size_t expected = draw == 0 ? static_cast<size_t>(loops) : 0;
+      if (built != expected) {
         ++failures;
-        std::printf("FAIL %s: draw %d replayed %zu of %td loops\n",
-                    label.c_str(), draw, replays, loops);
+        std::printf("FAIL %s: draw %d built %zu loop programs, expected %zu\n",
+                    label.c_str(), draw, built, expected);
       }
     }
   }
@@ -1662,7 +1665,7 @@ void expect_replayed_write_array_loops(const std::string& stem,
 // depends on mu. The import holds the same bits on every draw.
 void test_write_array_data_start() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
-  expect_replayed_write_array_loops("structured_wa_data_start", 4);
+  expect_retained_write_array_loops("structured_wa_data_start", 4);
 }
 
 // Two carried loops branch on data only: on the sign of x[n], and on the
@@ -1670,7 +1673,7 @@ void test_write_array_data_start() {
 // draw. A third loop branches on mu * x[n] and stays unrolled.
 void test_write_array_data_branch() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
-  expect_replayed_write_array_loops("structured_wa_data_branch", 2);
+  expect_retained_write_array_loops("structured_wa_data_branch", 2);
 }
 
 // The first two carried loops count into integers that later declarations use
@@ -1679,7 +1682,7 @@ void test_write_array_data_branch() {
 // unrolled. The third loop carries only a real and stays retained.
 void test_write_array_counted_size() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
-  expect_replayed_write_array_loops("structured_wa_counted_size", 1);
+  expect_retained_write_array_loops("structured_wa_counted_size", 1);
 }
 
 // An inlined function declares a matrix whose row count multiplies a

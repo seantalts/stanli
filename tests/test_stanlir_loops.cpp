@@ -1,0 +1,1194 @@
+// The StanLIR loop engine (stanlir_lower_loop.cpp) on hand-built plans and on
+// a compiled Kalman filter.
+//
+// Most cases drive a LoopEngine directly with explicit LoopLowerOptions, so
+// they run in builds without developer switches. Each plan runs with the
+// data-only table pass and native scalars on and off; the four programs must
+// agree bit for bit, and the gradient must agree with central finite
+// differences. The compiled fixture is also compared with the same model
+// unrolled into the flat graph.
+#include "env_helpers.hpp"
+#include "stdout_capture.hpp"
+
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
+#include <stanli/graph.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/pairwise_sum.hpp>
+#include <stanli/stanlir_lower_loop.hpp>
+#include <stanli/structured_loop.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace stanli;
+using Node = StructuredLoop::Node;
+using ir::LoopEngine;
+using ir::LoopLowerOptions;
+using ir::LoopProgram;
+using ir::LoopProgramKind;
+using ir::LoopTableMode;
+
+static int failures = 0;
+
+static void check(bool ok, const std::string& name) {
+  if (!ok) {
+    ++failures;
+    std::printf("FAIL %s\n", name.c_str());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Plan builders
+
+static Node sequence(std::vector<Node> children) {
+  Node node;
+  node.children = std::move(children);
+  return node;
+}
+
+static Node call(StructuredLoop& plan, uint16_t opcode,
+                 std::initializer_list<int> inputs, int output,
+                 uint8_t variant = 0) {
+  Node node;
+  node.kind = Node::KernelCall;
+  node.op = plan.body.add_op(opcode, inputs, output);
+  plan.body.ops[static_cast<size_t>(node.op)].variant = variant;
+  return node;
+}
+
+static Node alias(int destination, int source) {
+  Node node;
+  node.kind = Node::Alias;
+  node.dst = destination;
+  node.src = source;
+  return node;
+}
+
+static Node target(int source) {
+  Node node;
+  node.kind = Node::Target;
+  node.src = source;
+  return node;
+}
+
+static Node counted(int lower, int upper, int iterator, Node body) {
+  Node node;
+  node.kind = Node::For;
+  node.lower = lower;
+  node.upper = upper;
+  node.iterator = iterator;
+  node.children.push_back(std::move(body));
+  return node;
+}
+
+static Node branch(int condition, Node yes, Node no = sequence({})) {
+  Node node;
+  node.kind = Node::If;
+  node.condition = condition;
+  node.children = {std::move(yes), std::move(no)};
+  return node;
+}
+
+static Node while_loop(int condition, Node condition_body, Node body) {
+  Node node;
+  node.kind = Node::While;
+  node.condition = condition;
+  node.children = {std::move(condition_body), std::move(body)};
+  return node;
+}
+
+static Node flow(Node::Kind kind) {
+  Node node;
+  node.kind = kind;
+  return node;
+}
+
+// OP_COMPARE variants: 0 <, 1 <=, 2 >, 3 >=, 4 ==, 5 !=.
+enum Cmp : uint8_t { kLt = 0, kLe = 1, kGt = 2, kGe = 3, kEq = 4, kNe = 5 };
+
+struct Builder {
+  std::shared_ptr<StructuredLoop> plan = std::make_shared<StructuredLoop>();
+  std::vector<int64_t> input_lens;
+  std::vector<bool> input_params;
+
+  StructuredLoop& p() { return *plan; }
+  int slot(int64_t len = 1) { return plan->body.add_slot(len, false); }
+  int constant(double value) {
+    const int s = slot();
+    plan->fills.push_back({s, {value}});
+    return s;
+  }
+  int constant(std::vector<double> values) {
+    const int s = slot(static_cast<int64_t>(values.size()));
+    plan->fills.push_back({s, std::move(values)});
+    return s;
+  }
+  // An import of a whole graph input.
+  int param(int64_t len = 1) { return import(len, true); }
+  int data(int64_t len = 1) { return import(len, false); }
+  int import(int64_t len, bool active) {
+    const int s = slot(len);
+    const int input = static_cast<int>(input_lens.size());
+    plan->imports.push_back({s, input, 0, active, !active});
+    input_lens.push_back(len);
+    input_params.push_back(active);
+    return s;
+  }
+  Node op(uint16_t opcode, std::initializer_list<int> inputs, int output,
+          uint8_t variant = 0) {
+    return call(*plan, opcode, inputs, output, variant);
+  }
+  // x[i], 1-based, for a vector x of `extent` cells.
+  Node read(int x, int64_t extent, int i, int output) {
+    Node n = call(*plan, OP_INDEX_DYNAMIC, {x, i}, output);
+    auto spec = std::make_shared<DynamicIndexSpec>();
+    spec->axes = {{DynamicIndexSpec::Axis::Single, extent, 1, 1, 0}};
+    spec->selected_size = 1;
+    plan->body.ops[static_cast<size_t>(n.op)].udata = spec.get();
+    plan->body.udata_pool.push_back(std::move(spec));
+    return n;
+  }
+  // x[i] = v, written into `output`.
+  Node write(int x, int64_t extent, int i, int v, int output) {
+    Node n = call(*plan, OP_SET_INDEX_DYNAMIC, {x, i, v}, output);
+    auto spec = std::make_shared<DynamicIndexSpec>();
+    spec->axes = {{DynamicIndexSpec::Axis::Single, extent, 1, 1, 0}};
+    spec->selected_size = 1;
+    plan->body.ops[static_cast<size_t>(n.op)].udata = spec.get();
+    plan->body.udata_pool.push_back(std::move(spec));
+    return n;
+  }
+  std::shared_ptr<StructuredLoop> finish(Node root) {
+    plan->root = std::move(root);
+    plan->prepare();
+    return plan;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Driving a LoopEngine
+
+struct Result {
+  bool threw = false;
+  std::string error;
+  std::vector<double> out;   // the outputs, then the target
+  double objective = 0;      // sum of weight[i] * out[i]
+  std::vector<double> grad;  // d objective / d params, inputs in order
+};
+
+static double weight(size_t i) { return 1.0 + 0.25 * static_cast<double>(i); }
+
+class Harness {
+ public:
+  Harness(std::shared_ptr<StructuredLoop> plan, std::vector<int64_t> lens,
+          std::vector<bool> params, LoopLowerOptions options)
+      : plan_(std::move(plan)),
+        lens_(std::move(lens)),
+        params_(std::move(params)),
+        engine_(*plan_, options) {}
+
+  LoopEngine& engine() { return engine_; }
+
+  int64_t out_len() const {
+    int64_t n = plan_->has_target ? 1 : 0;
+    for (int s : plan_->outputs) n += plan_->body.slots[(size_t)s].len;
+    return n;
+  }
+
+  // One evaluation. `mode` 0 is a gradient, 1 values only, 2 no reverse.
+  Result run(const std::vector<std::vector<double>>& inputs, int mode = 0) {
+    Result r;
+    r.out.assign((size_t)out_len(), 0.0);
+    KernelCtx ctx;
+    std::vector<std::vector<double>> in = inputs;
+    for (size_t k = 0; k < in.size(); ++k)
+      ctx.in[k] = Desc{in[k].data(), (int64_t)in[k].size()};
+    ctx.n_in = (int)in.size();
+    ctx.out = Desc{r.out.data(), (int64_t)r.out.size()};
+    ctx.udata = plan_.get();
+    ctx.state = &engine_;
+    EvalState state;
+    state.values_only = mode == 1;
+    state.no_reverse = mode != 0;
+    ctx.eval_state = mode == 0 ? nullptr : &state;
+    try {
+      engine_.forward(ctx);
+      for (size_t i = 0; i < r.out.size(); ++i)
+        r.objective += weight(i) * r.out[i];
+      if (mode != 0) return r;
+      std::vector<double> seeds(r.out.size());
+      for (size_t i = 0; i < seeds.size(); ++i) seeds[i] = weight(i);
+      std::vector<std::vector<double>> adj(in.size());
+      for (size_t k = 0; k < in.size(); ++k)
+        if (params_[k]) {
+          adj[k].assign(in[k].size(), 0.0);
+          ctx.in_adj[k] = Desc{adj[k].data(), (int64_t)adj[k].size()};
+        }
+      ctx.out_adj_vec = Desc{seeds.data(), (int64_t)seeds.size()};
+      ctx.out_adj = seeds.empty() ? 0.0 : seeds[0];
+      engine_.backward(ctx);
+      for (size_t k = 0; k < in.size(); ++k)
+        if (params_[k])
+          r.grad.insert(r.grad.end(), adj[k].begin(), adj[k].end());
+    } catch (const std::exception& e) {
+      r.threw = true;
+      r.error = e.what();
+    }
+    return r;
+  }
+
+ private:
+  std::shared_ptr<StructuredLoop> plan_;
+  std::vector<int64_t> lens_;
+  std::vector<bool> params_;
+  LoopEngine engine_;
+};
+
+static LoopLowerOptions options(bool tables, bool native) {
+  LoopLowerOptions o;
+  o.data_tables = tables;
+  o.native_scalars = native;
+  return o;
+}
+
+static bool same_bits(double a, double b) {
+  return std::memcmp(&a, &b, sizeof(double)) == 0;
+}
+static bool same_bits(const std::vector<double>& a,
+                      const std::vector<double>& b) {
+  return a.size() == b.size() &&
+         (a.empty() ||
+          std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
+}
+static bool same(const Result& a, const Result& b) {
+  if (a.threw || b.threw) return a.threw == b.threw && a.error == b.error;
+  return same_bits(a.out, b.out) && same_bits(a.grad, b.grad);
+}
+
+static void print(const char* label, const Result& r) {
+  std::printf("  %s:%s%s", label, r.threw ? " threw " : "",
+              r.threw ? r.error.c_str() : "");
+  for (double v : r.out) std::printf(" %.17g", v);
+  std::printf(" |");
+  for (double g : r.grad) std::printf(" %.17g", g);
+  std::printf("\n");
+}
+
+// The positions of the parameter inputs in `inputs`, flattened as the
+// gradient is.
+static std::vector<std::pair<size_t, size_t>> param_cells(const Builder& b) {
+  std::vector<std::pair<size_t, size_t>> cells;
+  for (size_t k = 0; k < b.input_lens.size(); ++k)
+    if (b.input_params[k])
+      for (int64_t i = 0; i < b.input_lens[k]; ++i)
+        cells.push_back({k, (size_t)i});
+  return cells;
+}
+
+struct CaseOptions {
+  bool finite_differences = true;
+  bool expect_tables = false;  // the table pass must be on
+  bool expect_native = false;  // some calls must become native ops
+};
+
+// Runs `points` through the four programs of the plan and checks that they
+// agree bit for bit, that values-only and no-reverse forwards give the same
+// outputs, that the gradient matches central differences, and that a second
+// pass over the points repeats the first.
+static void check_plan(
+    const std::string& name, const Builder& b,
+    const std::vector<std::vector<std::vector<double>>>& points,
+    CaseOptions co = {}) {
+  std::vector<std::unique_ptr<Harness>> hs;
+  for (bool tables : {true, false})
+    for (bool native : {true, false})
+      hs.push_back(std::make_unique<Harness>(
+          b.plan, b.input_lens, b.input_params, options(tables, native)));
+  const auto cells = param_cells(b);
+  for (int pass = 0; pass < 2; ++pass)
+    for (size_t p = 0; p < points.size(); ++p) {
+      const auto& point = points[p];
+      const std::string at = name + " point " + std::to_string(p);
+      const Result base = hs[0]->run(point);
+      check(!base.threw, at + " evaluates: " + base.error);
+      for (size_t h = 1; h < hs.size(); ++h) {
+        const Result other = hs[h]->run(point);
+        if (!same(base, other)) {
+          print("tables+native", base);
+          print(h == 1 ? "tables" : h == 2 ? "native" : "plain", other);
+        }
+        check(same(base, other),
+              at + ": tables and native scalars change no bits (program " +
+                  std::to_string(h) + ")");
+      }
+      for (int mode : {1, 2}) {
+        const Result primal = hs[0]->run(point, mode);
+        check(same_bits(primal.out, base.out),
+              at + (mode == 1 ? ": values-only" : ": no-reverse") +
+                  " forward matches the gradient's");
+      }
+      if (!co.finite_differences || pass > 0 || base.threw) continue;
+      for (size_t c = 0; c < cells.size(); ++c) {
+        auto plus = point, minus = point;
+        double& x = plus[cells[c].first][cells[c].second];
+        const double h = 1e-6 * std::max(1.0, std::fabs(x));
+        x += h;
+        minus[cells[c].first][cells[c].second] -= h;
+        const double fd =
+            (hs[3]->run(plus, 1).objective - hs[3]->run(minus, 1).objective) /
+            (2 * h);
+        const double g = base.grad[c];
+        const bool ok = std::fabs(fd - g) <= 1e-6 * std::max(1.0, std::fabs(g));
+        if (!ok) std::printf("  cell %zu: fd %.12g ad %.12g\n", c, fd, g);
+        check(ok, at + ": gradient matches finite differences");
+      }
+    }
+  const LoopProgram* prog = hs[0]->engine().program(LoopProgramKind::Gradient);
+  check(prog != nullptr, name + " builds a gradient program");
+  if (!prog) return;
+  if (co.expect_tables) {
+    if (prog->tables.mode != LoopTableMode::Tables)
+      std::printf("  fallback %s\n",
+                  prog->tables.fallback ? prog->tables.fallback : "none");
+    check(prog->tables.mode == LoopTableMode::Tables &&
+              prog->tables.data_only_calls > 0,
+          name + " computes data-only calls ahead");
+  }
+  if (co.expect_native)
+    check(prog->native_ops > 0, name + " lowers scalar calls to native ops");
+  const LoopProgram* off = hs[3]->engine().program(LoopProgramKind::Gradient);
+  check(off && off->tables.mode == LoopTableMode::Off && off->native_ops == 0,
+        name + " honours the options that turn both passes off");
+}
+
+// ---------------------------------------------------------------------------
+// Control flow
+
+// sum over t in 1:T, i in lo:t of (theta * x[i])^2, with lo a data import.
+// The inner bounds change with the outer iterator, and both depend only on
+// data, so the table pass computes the reads of x ahead.
+static void for_bounds_tests() {
+  for (bool param_bound : {false, true}) {
+    Builder b;
+    const int theta = b.param();
+    const int x = b.data(6);
+    const int lo = b.data();
+    const int one = b.constant(1), four = b.constant(4), five = b.constant(5);
+    const int t = b.slot(), i = b.slot(), xi = b.slot(), term = b.slot(),
+              sq = b.slot();
+    int upper = t;
+    std::vector<Node> head;
+    if (param_bound) {
+      // The inner upper bound is 4 or 5 depending on the sign of theta, so
+      // the inner loop's control depends on a parameter.
+      const int positive = b.slot();
+      upper = b.slot();
+      head.push_back(b.op(OP_COMPARE, {theta, one}, positive, kLt));
+      head.push_back(b.op(OP_SELECT, {positive, four, five}, upper));
+    }
+    Node inner =
+        counted(lo, upper, i,
+                sequence({b.read(x, 6, i, xi), b.op(OP_MUL, {theta, xi}, term),
+                          b.op(OP_MUL, {term, term}, sq), target(sq)}));
+    head.push_back(std::move(inner));
+    b.p().has_target = true;
+    b.finish(counted(one, five, t, sequence(std::move(head))));
+    const std::vector<double> xs = {.5, -1, 1.5, 2, -.25, .75};
+    check_plan(
+        param_bound ? "for with a parameter bound" : "for with data bounds", b,
+        {{{.3}, xs, {1}}, {{-.7}, xs, {2}}, {{1.4}, xs, {1}}},
+        {true, !param_bound, true});
+  }
+}
+
+// A data-controlled while that walks x and a parameter-controlled while that
+// halves a value until it falls below theta.
+static void while_tests() {
+  {
+    Builder b;
+    const int theta = b.param();
+    const int x = b.data(5);
+    const int one = b.constant(1), five = b.constant(5), zero = b.constant(0);
+    const int i = b.slot(), next = b.slot(), more = b.slot(), xi = b.slot(),
+              term = b.slot(), acc = b.slot(), acc_next = b.slot();
+    b.p().outputs = {acc};
+    b.finish(sequence(
+        {alias(i, one), alias(acc, zero),
+         while_loop(
+             more, sequence({b.op(OP_COMPARE, {i, five}, more, kLe)}),
+             sequence({b.read(x, 5, i, xi), b.op(OP_MUL, {theta, xi}, term),
+                       b.op(OP_MUL, {term, acc}, acc_next),
+                       b.op(OP_ADD, {acc_next, term}, acc),
+                       b.op(OP_ADD, {i, one}, next), alias(i, next)}))}));
+    check_plan("data-controlled while", b,
+               {{{.3}, {1, 2, -1, .5, 3}}, {{-1.2}, {1, 2, -1, .5, 3}}});
+  }
+  {
+    Builder b;
+    const int theta = b.param();
+    const int scale = b.data();
+    const int half = b.constant(.5);
+    const int v = b.slot(), more = b.slot(), next = b.slot(), sq = b.slot();
+    b.p().outputs = {v};
+    b.p().has_target = true;
+    b.finish(sequence(
+        {alias(v, scale),
+         while_loop(more, sequence({b.op(OP_COMPARE, {theta, v}, more, kLt)}),
+                    sequence({b.op(OP_MUL, {v, half}, next), alias(v, next),
+                              b.op(OP_MUL, {v, theta}, sq), target(sq)}))}));
+    check_plan("parameter-controlled while", b,
+               {{{.3}, {10}}, {{1.7}, {10}}, {{.05}, {3}}});
+  }
+}
+
+// for i in 1:N: skip negative x[i] (a data continue), stop once the running
+// sum passes a parameter threshold (a parameter break), else add theta*x[i].
+// Nested in an outer loop, so a break leaves only the inner loop.
+static void break_continue_tests() {
+  Builder b;
+  const int theta = b.param();
+  const int limit = b.param();
+  const int x = b.data(6);
+  const int one = b.constant(1), two = b.constant(2), six = b.constant(6),
+            zero = b.constant(0);
+  const int t = b.slot(), i = b.slot(), xi = b.slot(), negative = b.slot(),
+            over = b.slot(), term = b.slot(), acc = b.slot(),
+            acc_next = b.slot(), sq = b.slot();
+  b.p().has_target = true;
+  b.finish(counted(
+      one, two, t,
+      sequence({alias(acc, zero),
+                counted(one, six, i,
+                        sequence({b.read(x, 6, i, xi),
+                                  b.op(OP_COMPARE, {xi, zero}, negative, kLt),
+                                  branch(negative, flow(Node::Continue)),
+                                  b.op(OP_COMPARE, {acc, limit}, over, kGt),
+                                  branch(over, flow(Node::Break)),
+                                  b.op(OP_MUL, {theta, xi}, term),
+                                  b.op(OP_ADD, {acc, term}, acc_next),
+                                  alias(acc, acc_next)})),
+                b.op(OP_MUL, {acc, acc}, sq), target(sq)})));
+  const std::vector<double> xs = {1, -2, 2, 3, -1, 4};
+  check_plan("break and continue", b,
+             {{{.5}, {2.2}, xs},
+              {{.5}, {100}, xs},
+              {{-.4}, {.1}, xs},
+              {{1.1}, {3.7}, xs}});
+}
+
+// A data branch inside a parameter branch inside a data loop inside a
+// parameter-bounded loop, with a carried value that each level updates.
+static void nesting_tests() {
+  Builder b;
+  const int theta = b.param();
+  const int x = b.data(4);
+  const int one = b.constant(1), three = b.constant(3), four = b.constant(4),
+            zero = b.constant(0), half = b.constant(.5);
+  const int t = b.slot(), i = b.slot(), xi = b.slot(), up = b.slot(),
+            positive = b.slot(), outer_hi = b.slot(), pick = b.slot(),
+            term = b.slot(), acc = b.slot(), next = b.slot(), halved = b.slot(),
+            lowered = b.slot(), scaled = b.slot();
+  b.p().outputs = {acc};
+  b.p().has_target = true;
+  b.finish(sequence(
+      {alias(acc, zero), b.op(OP_COMPARE, {theta, zero}, positive, kGt),
+       b.op(OP_SELECT, {positive, three, four}, outer_hi),
+       counted(
+           one, outer_hi, t,
+           counted(
+               one, four, i,
+               sequence(
+                   {b.read(x, 4, i, xi), b.op(OP_COMPARE, {xi, half}, up, kGt),
+                    branch(positive,
+                           branch(up,
+                                  sequence({b.op(OP_MUL, {theta, xi}, term),
+                                            b.op(OP_ADD, {acc, term}, next),
+                                            alias(acc, next)}),
+                                  sequence({b.op(OP_MUL, {acc, half}, halved),
+                                            alias(acc, halved)})),
+                           sequence({b.op(OP_SUB, {acc, xi}, lowered),
+                                     alias(acc, lowered)})),
+                    b.op(OP_MUL, {acc, theta}, scaled), target(scaled),
+                    b.op(OP_SELECT, {up, xi, theta}, pick), target(pick)}))),
+       target(acc)}));
+  check_plan("nested control", b,
+             {{{.6}, {1, .2, .9, -1}}, {{-.6}, {1, .2, .9, -1}}});
+}
+
+// ---------------------------------------------------------------------------
+// Scalars
+
+// select(c, -0.0, theta): the selected -0.0 keeps its sign through an output,
+// in native and kernel form, and only the selected input gets an adjoint.
+static void select_signed_zero_tests() {
+  Builder b;
+  const int theta = b.param();
+  const int flag = b.data();
+  const int negative_zero = b.constant(-0.0), zero = b.constant(0);
+  const int c = b.slot(), y = b.slot(), z = b.slot();
+  b.p().outputs = {y, z};
+  b.finish(sequence({b.op(OP_COMPARE, {flag, zero}, c, kNe),
+                     b.op(OP_SELECT, {c, negative_zero, theta}, y),
+                     b.op(OP_NEG, {y}, z)}));
+  for (bool native : {true, false}) {
+    Harness h(b.plan, b.input_lens, b.input_params, options(true, native));
+    const Result on = h.run({{2.5}, {1}});
+    check(!on.threw && same_bits(on.out[0], -0.0) && same_bits(on.out[1], 0.0),
+          "select keeps a selected -0.0 and its negation");
+    check(same_bits(on.grad[0], 0.0),
+          "an unselected parameter gets a +0.0 adjoint");
+    const Result off = h.run({{2.5}, {0}});
+    check(!off.threw && off.out[0] == 2.5 && off.grad[0] == 1 - 1.25,
+          "select passes the selected parameter's adjoint");
+  }
+  check_plan("select with -0.0", b, {{{2.5}, {1}}, {{-3}, {0}}});
+}
+
+// A native scalar must keep the exact bits of the kernel on values that
+// round: a sum of terms of very different size, products that underflow,
+// and comparisons on -0.0.
+static void native_rounding_tests() {
+  Builder b;
+  const int theta = b.param();
+  const int x = b.data(5);
+  const int one = b.constant(1), five = b.constant(5), zero = b.constant(-0.0);
+  const int i = b.slot(), xi = b.slot(), p = b.slot(), s = b.slot(),
+            d = b.slot(), n = b.slot(), c = b.slot(), y = b.slot(),
+            acc = b.slot(), next = b.slot();
+  b.p().outputs = {acc};
+  b.p().has_target = true;
+  b.finish(sequence(
+      {alias(acc, zero),
+       counted(
+           one, five, i,
+           sequence({b.read(x, 5, i, xi), b.op(OP_MUL, {theta, xi}, p),
+                     b.op(OP_ADD, {p, acc}, s), b.op(OP_SUB, {s, xi}, d),
+                     b.op(OP_NEG, {d}, n), b.op(OP_COMPARE, {n, zero}, c, kGe),
+                     b.op(OP_SELECT, {c, n, p}, y), target(y),
+                     b.op(OP_ADD, {acc, d}, next), alias(acc, next)}))}));
+  const std::vector<double> xs = {1e300, -1e-300, 3.0000000000000004, 1e-17,
+                                  -0.0};
+  check_plan("native rounding", b, {{{1e-10}, xs}, {{-7.5}, xs}, {{0.0}, xs}},
+             {false, false, true});
+}
+
+// ---------------------------------------------------------------------------
+// Activity
+
+// acc starts from data and stays inactive on trips where a data flag is off;
+// on the others it takes theta * x[i]. The If joins an active and an
+// inactive value, and the loop head joins them again.
+static void dual_activity_tests() {
+  Builder b;
+  const int theta = b.param();
+  const int x = b.data(5), flags = b.data(5), start = b.data();
+  const int one = b.constant(1), five = b.constant(5), zero = b.constant(0);
+  const int i = b.slot(), xi = b.slot(), fi = b.slot(), on = b.slot(),
+            acc = b.slot(), scaled = b.slot(), shifted = b.slot(),
+            sq = b.slot();
+  b.p().outputs = {acc};
+  b.p().has_target = true;
+  b.finish(sequence(
+      {alias(acc, start),
+       counted(one, five, i,
+               sequence({b.read(x, 5, i, xi), b.read(flags, 5, i, fi),
+                         b.op(OP_COMPARE, {fi, zero}, on, kNe),
+                         branch(on,
+                                sequence({b.op(OP_MUL, {theta, xi}, scaled),
+                                          alias(acc, scaled)}),
+                                sequence({b.op(OP_ADD, {xi, acc}, shifted),
+                                          alias(acc, shifted)})),
+                         b.op(OP_MUL, {acc, acc}, sq), target(sq)}))}));
+  const std::vector<double> xs = {1, 2, 3, 4, 5};
+  check_plan("dual activity", b,
+             {{{.7}, xs, {0, 1, 0, 0, 1}, {3}},
+              {{.7}, xs, {1, 0, 0, 0, 0}, {3}},
+              {{.7}, xs, {0, 0, 0, 0, 0}, {3}}},
+             {true, true, false});
+  // With every flag off, theta never reaches the result.
+  Harness h(b.plan, b.input_lens, b.input_params, options(true, true));
+  const Result r = h.run({{.7}, xs, {0, 0, 0, 0, 0}, {3}});
+  check(!r.threw && r.grad.size() == 1 && same_bits(r.grad[0], 0.0),
+        "an inactive path leaves a zero gradient");
+}
+
+// ---------------------------------------------------------------------------
+// Kernel calls: scratch and primal reads
+
+static int scratch_mismatches = 0;
+static int primal_reads_mode = 0;  // 0: none read, 1: all read
+
+static int64_t square_scratch(const Op&, const Slot*) { return 2; }
+static void square_forward(KernelCtx& c) {
+  const double x = c.in[0].data[0];
+  c.scratch[0] = x;
+  c.scratch[1] = 2 * x;
+  c.out.data[0] = x * x;
+}
+static void square_backward(KernelCtx& c) {
+  if (primal_reads_mode == 1 && c.scratch[0] != c.in[0].data[0])
+    ++scratch_mismatches;
+  if (c.in_adj[0].data) c.in_adj[0].data[0] += c.out_adj * c.scratch[1];
+}
+static BackwardPrimalReads square_reads(uint8_t) {
+  BackwardPrimalReads r;
+  if (primal_reads_mode == 0) {
+    r.input_mask = 0;
+    r.output_mask = 0;
+  }
+  return r;
+}
+
+struct ScopedKernel {
+  uint16_t opcode;
+  Kernel saved;
+  ScopedKernel(uint16_t op, Kernel replacement)
+      : opcode(op), saved(*find_kernel(op)) {
+    kernel(op) = replacement;
+  }
+  ~ScopedKernel() { kernel(opcode) = saved; }
+};
+
+// A kernel with scratch in a loop: the backward of each trip must see the
+// scratch of its own forward, and the tape must hold only the primals that
+// the kernel's primal_reads declares.
+static void scratch_and_primal_reads_tests() {
+  int64_t tape[2] = {0, 0};
+  for (int mode : {0, 1}) {
+    primal_reads_mode = mode;
+    scratch_mismatches = 0;
+    Kernel replacement = *find_kernel(OP_SQUARE);
+    replacement.forward = square_forward;
+    replacement.backward = square_backward;
+    replacement.scratch_size = square_scratch;
+    replacement.primal_reads = square_reads;
+    ScopedKernel scoped(OP_SQUARE, replacement);
+    Builder b;
+    const int theta = b.param();
+    const int x = b.data(8);
+    const int one = b.constant(1), eight = b.constant(8);
+    const int i = b.slot(), xi = b.slot(), p = b.slot(), sq = b.slot();
+    b.p().has_target = true;
+    b.finish(
+        counted(one, eight, i,
+                sequence({b.read(x, 8, i, xi), b.op(OP_MUL, {theta, xi}, p),
+                          b.op(OP_SQUARE, {p}, sq), target(sq)})));
+    const std::vector<double> xs = {1, -2, 3, .5, -1, 2, 4, -.5};
+    Harness h(b.plan, b.input_lens, b.input_params, options(true, true));
+    const Result r = h.run({{.75}, xs});
+    double expected = 0, value = 0;
+    for (double v : xs) {
+      expected += 2 * .75 * v * v;
+      value += (.75 * v) * (.75 * v);
+    }
+    check(!r.threw && std::fabs(r.out[0] - value) <= 1e-12 * value &&
+              std::fabs(r.grad[0] - expected) <= 1e-12 * expected,
+          "a scratch kernel in a loop gives the right value and gradient");
+    check(scratch_mismatches == 0,
+          "each backward sees the scratch of its own trip");
+    tape[mode] = h.engine().last_tape_doubles();
+  }
+  check(tape[0] > 0 && tape[0] < tape[1],
+        "the tape keeps only the primals that primal_reads declares");
+}
+
+// ---------------------------------------------------------------------------
+// The data-only table pass
+
+// A matrix-free version of ctsem's bookkeeping: per-subject row ranges and
+// time steps from data, a data-only running index into the rows, and a
+// parameter-dependent state that each row updates in place.
+static void table_pass_tests() {
+  Builder b;
+  const int theta = b.param(), noise = b.param();
+  const int first = b.data(3), last = b.data(3), y = b.data(9), dt = b.data(9);
+  const int one = b.constant(1), three = b.constant(3), zero = b.constant(0);
+  const int s = b.slot(), lo = b.slot(), hi = b.slot(), i = b.slot(),
+            step = b.slot(), yi = b.slot(), decay = b.slot(), m = b.slot(),
+            m_next = b.slot(), v = b.slot(), sq = b.slot(), scaled = b.slot(),
+            var = b.slot(), lp = b.slot(), state = b.slot(3),
+            state_next = b.slot(3), seen = b.slot(), count = b.slot(),
+            count_next = b.slot();
+  b.p().outputs = {state, count};
+  b.p().has_target = true;
+  b.finish(sequence(
+      {alias(state, b.constant(std::vector<double>{0, 0, 0})),
+       alias(count, zero),
+       counted(
+           one, three, s,
+           sequence(
+               {b.read(first, 3, s, lo), b.read(last, 3, s, hi), alias(m, zero),
+                counted(lo, hi, i,
+                        sequence({b.read(dt, 9, i, step), b.read(y, 9, i, yi),
+                                  b.op(OP_MUL, {theta, step}, decay),
+                                  b.op(OP_MUL, {decay, m}, m_next),
+                                  b.op(OP_SUB, {yi, m_next}, v),
+                                  b.op(OP_MUL, {v, v}, sq),
+                                  b.op(OP_MUL, {noise, noise}, var),
+                                  b.op(OP_MUL, {sq, var}, scaled),
+                                  b.op(OP_NEG, {scaled}, lp), target(lp),
+                                  b.op(OP_ADD, {m_next, yi}, m),
+                                  b.op(OP_ADD, {count, one}, count_next),
+                                  alias(count, count_next)})),
+                b.op(OP_COMPARE, {m, zero}, seen, kGt),
+                branch(seen, sequence({b.write(state, 3, s, m, state_next),
+                                       alias(state, state_next)}))}))}));
+  const std::vector<double> ys = {.5, -1, 2, .25, 1.5, -.5, 3, 1, -2};
+  const std::vector<double> dts = {.1, .2, .1, .3, .2, .1, .4, .1, .2};
+  check_plan("table pass", b,
+             {{{.8}, {.6}, {1, 4, 7}, {3, 6, 9}, ys, dts},
+              {{-.3}, {1.2}, {1, 4, 7}, {3, 6, 9}, ys, dts},
+              {{.8}, {.6}, {1, 2, 5}, {1, 4, 9}, ys, dts}},
+             {true, true, true});
+  // A change of data rebuilds the table, and a run with the old data again
+  // repeats the first result.
+  Harness h(b.plan, b.input_lens, b.input_params, options(true, true));
+  const auto a = std::vector<std::vector<double>>{{.8},      {.6}, {1, 4, 7},
+                                                  {3, 6, 9}, ys,   dts};
+  auto changed = a;
+  changed[4][2] = 7;
+  const Result r1 = h.run(a);
+  const int64_t built = h.engine().programs_built();
+  const Result r2 = h.run(changed);
+  const Result r3 = h.run(a);
+  check(!same(r1, r2), "changed data changes the result");
+  check(same(r1, r3), "the table follows the data back");
+  check(h.engine().programs_built() == built + 2,
+        "each change of data rebuilds the program");
+  (void)h.run(a);
+  check(h.engine().programs_built() == built + 2,
+        "the same data reuses the program");
+  // A cap smaller than the table turns the pass off.
+  LoopLowerOptions tiny = options(true, true);
+  tiny.table_cap_bytes = 8;
+  Harness capped(b.plan, b.input_lens, b.input_params, tiny);
+  const Result r4 = capped.run(a);
+  const LoopProgram* prog = capped.engine().program(LoopProgramKind::Gradient);
+  check(prog && prog->tables.mode == LoopTableMode::Off &&
+            std::string(prog->tables.fallback) == "table_cap",
+        "a table over the cap turns the pass off");
+  check(same(r1, r4), "the capped program gives the same bits");
+}
+
+// The probe throws (an index past the end of the data): the loop runs
+// without tables and throws the same error at the same point.
+static void probe_failure_tests() {
+  Builder b;
+  const int theta = b.param();
+  const int x = b.data(3), at = b.data();
+  const int one = b.constant(1), three = b.constant(3);
+  const int i = b.slot(), j = b.slot(), xi = b.slot(), p = b.slot();
+  b.p().has_target = true;
+  b.finish(counted(one, three, i,
+                   sequence({b.op(OP_ADD, {i, at}, j), b.read(x, 3, j, xi),
+                             b.op(OP_MUL, {theta, xi}, p), target(p)})));
+  Harness on(b.plan, b.input_lens, b.input_params, options(true, true));
+  Harness off(b.plan, b.input_lens, b.input_params, options(false, true));
+  const Result a = on.run({{.5}, {1, 2, 3}, {1}});
+  const Result c = off.run({{.5}, {1, 2, 3}, {1}});
+  check(a.threw && same(a, c), "a failing probe leaves the loop's own error");
+  const LoopProgram* prog = on.engine().program(LoopProgramKind::Gradient);
+  check(prog && std::string(prog->tables.fallback) == "probe_failed",
+        "a failing probe turns the pass off");
+  const Result good = on.run({{.5}, {1, 2, 3}, {0}});
+  check(!good.threw && good.out[0] == .5 * 6,
+        "the next data binds a table again");
+}
+
+// Regression: an inner loop with no reverse sweep inside a reversed loop.
+// The inner loop's branch tests a table value and copies a vector that a
+// parameter branch chose, so it runs at run time but has no adjoints. The
+// forward once saved the table cursor for that branch on every trip, while
+// the reverse sweep never popped it, and later pops read the wrong values.
+static void inactive_inner_loop_tests() {
+  Builder b;
+  const int theta = b.param();
+  const int x = b.data(4), keys = b.data(4);
+  const int one = b.constant(1), four = b.constant(4), two = b.constant(2),
+            zero = b.constant(0);
+  const int t = b.slot(), i = b.slot(), xi = b.slot(), k = b.slot(),
+            big = b.slot(), positive = b.slot(), chosen = b.slot(4),
+            copy = b.slot(4), base = b.slot(4), p = b.slot(), sq = b.slot(),
+            c = b.slot();
+  b.p().fills.push_back({base, {0, 0, 0, 0}});
+  b.p().has_target = true;
+  b.finish(
+      counted(one, four, t,
+              sequence({b.read(x, 4, t, xi), b.op(OP_MUL, {theta, xi}, p),
+                        b.op(OP_MUL, {p, p}, sq), target(sq),
+                        b.op(OP_COMPARE, {theta, zero}, positive, kGt),
+                        branch(positive, alias(chosen, x), alias(chosen, base)),
+                        alias(copy, base),
+                        counted(one, four, i,
+                                sequence({b.read(keys, 4, i, k),
+                                          b.op(OP_COMPARE, {k, two}, big, kGt),
+                                          branch(big, alias(copy, chosen))})),
+                        b.read(copy, 4, t, c), target(c)})));
+  check_plan("inactive inner loop in a reversed loop", b,
+             {{{.4}, {1, -2, 3, .5}, {1, 3, 2, 4}},
+              {{-1.1}, {1, -2, 3, .5}, {0, 0, 0, 0}},
+              {{.9}, {1, -2, 3, .5}, {3, 3, 3, 3}}},
+             {true, true, false});
+}
+
+// Regression: an alias of a slot to itself inside a subtree that the table
+// pass skips once left the slot without a value in the loop program.
+static void self_alias_tests() {
+  Builder b;
+  const int theta = b.param();
+  const int x = b.data(3);
+  const int one = b.constant(1), three = b.constant(3), zero = b.constant(0);
+  const int t = b.slot(), xi = b.slot(), held = b.slot(), p = b.slot(),
+            positive = b.slot(), q = b.slot();
+  b.p().has_target = true;
+  b.finish(sequence(
+      {alias(held, zero),
+       counted(one, three, t,
+               sequence({b.read(x, 3, t, xi),
+                         b.op(OP_COMPARE, {xi, zero}, positive, kGt),
+                         branch(positive, alias(held, held)),
+                         b.op(OP_MUL, {theta, held}, p), target(p),
+                         b.op(OP_MUL, {theta, xi}, q), alias(held, q)}))}));
+  check_plan("self alias in a skipped subtree", b,
+             {{{.4}, {1, -2, 3}}, {{2}, {-1, -1, 5}}});
+}
+
+// ---------------------------------------------------------------------------
+// The compensated target
+
+// With more than kPlainSumMax terms, a compensated plan returns
+// CompensatedSum's result, bit for bit; with fewer it returns the plain sum.
+static void compensated_target_tests() {
+  for (int n : {20, 300}) {
+    Builder b;
+    const int theta = b.param();
+    const int x = b.data(n);
+    const int one = b.constant(1), last = b.constant(n);
+    const int i = b.slot(), xi = b.slot(), p = b.slot();
+    b.p().has_target = true;
+    b.p().compensated_target = true;
+    b.finish(counted(one, last, i,
+                     sequence({b.read(x, n, i, xi),
+                               b.op(OP_MUL, {theta, xi}, p), target(p)})));
+    std::vector<double> xs((size_t)n);
+    for (int k = 0; k < n; ++k)
+      xs[(size_t)k] = (k % 3 == 0 ? 1e16 : 1.0) * std::sin(k + 1.0) +
+                      (k % 7 == 0 ? -1e16 : 0.0);
+    const double theta_value = 1.0000000000000002;
+    CompensatedSum sum;
+    double plain = 0;
+    for (double v : xs) {
+      sum.add(theta_value * v);
+      plain += theta_value * v;
+    }
+    const double expected = n > kPlainSumMax ? sum.result() : plain;
+    for (bool tables : {true, false}) {
+      Harness h(b.plan, b.input_lens, b.input_params, options(tables, true));
+      const Result r = h.run({{theta_value}, xs});
+      if (!r.threw && !same_bits(r.out[0], expected))
+        std::printf("  n=%d: %.17g != %.17g\n", n, r.out[0], expected);
+      check(!r.threw && same_bits(r.out[0], expected),
+            "the compensated target adds as CompensatedSum does");
+      const Result v = h.run({{theta_value}, xs}, 1);
+      check(same_bits(v.out[0], expected),
+            "a values-only compensated target matches");
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded memory
+
+static bool pushes_tape(const ir::Module& m, uint32_t region) {
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    switch (op.kind) {
+      case ir::OpKind::TapePushF64:
+      case ir::OpKind::TapePushBit:
+      case ir::OpKind::TapePushTrip:
+        return true;
+      case ir::OpKind::CallKernel:
+        if (op.sub == (uint16_t)ir::KernelCall::ForwardSaveScratch) return true;
+        break;
+      case ir::OpKind::For:
+      case ir::OpKind::While:
+        if (op.law & ir::kLoopPushTrip) return true;
+        break;
+      case ir::OpKind::If:
+        if (op.law & ir::kIfPushBit) return true;
+        break;
+      case ir::OpKind::Insert:
+        if (op.law & ir::kInsertSaveOld) return true;
+        break;
+      default:
+        break;
+    }
+    for (int r = 0; r < op.n_regions; ++r)
+      if (pushes_tape(m, op.first_region + (uint32_t)r)) return true;
+  }
+  return false;
+}
+
+// Values-only and no-reverse evaluations run a program that saves nothing,
+// so their memory does not grow with the trip count; a gradient's tape
+// grows linearly.
+static void bounded_memory_tests() {
+  int64_t tape[2] = {0, 0};
+  int k = 0;
+  for (int n : {50, 100}) {
+    Builder b;
+    const int theta = b.param();
+    const int x = b.data(n);
+    const int one = b.constant(1), last = b.constant(n), zero = b.constant(0);
+    const int i = b.slot(), xi = b.slot(), p = b.slot(), acc = b.slot(),
+              next = b.slot(), positive = b.slot(), sq = b.slot();
+    b.p().has_target = true;
+    b.finish(sequence(
+        {alias(acc, zero),
+         counted(
+             one, last, i,
+             sequence({b.read(x, n, i, xi), b.op(OP_MUL, {theta, xi}, p),
+                       b.op(OP_COMPARE, {p, acc}, positive, kGt),
+                       branch(positive, sequence({b.op(OP_ADD, {acc, p}, next),
+                                                  alias(acc, next)})),
+                       b.op(OP_MUL, {acc, p}, sq), target(sq)}))}));
+    std::vector<double> xs((size_t)n);
+    for (int j = 0; j < n; ++j) xs[(size_t)j] = std::cos(j * 1.7);
+    Harness h(b.plan, b.input_lens, b.input_params, options(true, true));
+    (void)h.run({{.5}, xs});
+    tape[k] = h.engine().last_tape_doubles();
+    (void)h.run({{.5}, xs}, 2);
+    check(h.engine().last_tape_doubles() == tape[k],
+          "a no-reverse forward records no tape");
+    (void)h.run({{.5}, xs}, 1);
+    const LoopProgram* g = h.engine().program(LoopProgramKind::Gradient);
+    const LoopProgram* v = h.engine().program(LoopProgramKind::Values);
+    check(g && !pushes_tape(g->m, g->m.functions[g->primal_fn].body),
+          "the no-reverse program saves nothing");
+    check(v && !pushes_tape(v->m, v->m.functions[v->primal_fn].body),
+          "the values-only program saves nothing");
+    check(g && pushes_tape(g->m, g->m.functions[g->ad.fwd_fn].body),
+          "the gradient's forward saves the reverse sweep's values");
+    ++k;
+  }
+  // Twice the trips, twice the per-trip saves; only a few fixed doubles
+  // differ.
+  check(tape[0] > 0 && std::llabs(tape[1] - 2 * tape[0]) <= 16,
+        "the gradient's tape grows linearly with the trips");
+}
+
+// A no-reverse forward before any gradient builds a program without
+// reverse-mode functions; the first gradient replaces it, and from then on
+// the gradient program runs the no-reverse forwards too. A values-only
+// program has no reverse-mode functions either.
+static void program_kind_tests() {
+  Builder b;
+  const int theta = b.param();
+  const int x = b.data(4);
+  const int one = b.constant(1), four = b.constant(4);
+  const int i = b.slot(), xi = b.slot(), p = b.slot(), sq = b.slot();
+  b.p().has_target = true;
+  b.finish(counted(one, four, i,
+                   sequence({b.read(x, 4, i, xi), b.op(OP_MUL, {theta, xi}, p),
+                             b.op(OP_MUL, {p, p}, sq), target(sq)})));
+  Harness h(b.plan, b.input_lens, b.input_params, options(true, true));
+  const std::vector<std::vector<double>> point = {{.5}, {1, 2, 3, 4}};
+  const Result forward = h.run(point, 2);
+  LoopEngine& e = h.engine();
+  const LoopProgram* no_reverse = e.program(LoopProgramKind::NoReverse);
+  check(no_reverse && no_reverse->ad.fwd_fn == ir::kNone &&
+            no_reverse->ad.bwd_fn == ir::kNone && e.programs_built() == 1,
+        "a first no-reverse forward builds a program without AD");
+  const Result gradient = h.run(point);
+  check(same_bits(forward.out, gradient.out),
+        "the no-reverse and gradient programs give the same value");
+  check(e.program(LoopProgramKind::NoReverse) == nullptr &&
+            e.program(LoopProgramKind::Gradient) != nullptr &&
+            e.programs_built() == 2,
+        "the gradient program replaces the no-reverse one");
+  const Result again = h.run(point, 2);
+  check(same_bits(again.out, gradient.out) && e.programs_built() == 2,
+        "a later no-reverse forward runs the gradient program");
+  const Result values = h.run(point, 1);
+  const LoopProgram* v = e.program(LoopProgramKind::Values);
+  check(v && v->ad.fwd_fn == ir::kNone && e.programs_built() == 3 &&
+            same_bits(values.out, gradient.out),
+        "a values-only program has no AD and the same value");
+}
+
+// ---------------------------------------------------------------------------
+// Native scalars keep the kernel when it was replaced
+
+static int replaced_mul_calls = 0;
+static void counting_mul_forward(KernelCtx& c) {
+  ++replaced_mul_calls;
+  find_kernel(OP_MUL)->forward(c);
+}
+// For a replaced table entry, which find_kernel returns: the built-in MUL
+// forward that the entry kept in fwd_micro_forward.
+static void counting_mul_forward_saved(KernelCtx& c) {
+  ++replaced_mul_calls;
+  find_kernel(OP_MUL)->fwd_micro_forward(c);
+}
+
+static void replaced_kernel_tests() {
+  {
+    // A copy of the table entry with another forward keeps the description
+    // of the built-in MUL (fwd_micro_forward), which must not make the call
+    // native.
+    Kernel replacement = *find_kernel(OP_MUL);
+    replacement.forward = counting_mul_forward_saved;
+    ScopedKernel scoped(OP_MUL, replacement);
+    Builder b;
+    const int theta = b.param();
+    const int one = b.constant(1), three = b.constant(3);
+    const int i = b.slot(), p = b.slot();
+    b.p().has_target = true;
+    b.finish(counted(one, three, i,
+                     sequence({b.op(OP_MUL, {theta, i}, p), target(p)})));
+    Harness h(b.plan, b.input_lens, b.input_params, options(true, true));
+    replaced_mul_calls = 0;
+    const Result r = h.run({{.5}});
+    check(!r.threw && r.out[0] == 3 && r.grad[0] == 6,
+          "a replaced MUL table entry gives the right value and gradient");
+    check(replaced_mul_calls == 3, "a replaced MUL table entry runs its calls");
+    const LoopProgram* prog = h.engine().program(LoopProgramKind::Gradient);
+    check(prog && prog->native_ops == 0,
+          "a replaced MUL table entry is not native");
+  }
+  Builder b;
+  const int theta = b.param();
+  const int one = b.constant(1), three = b.constant(3);
+  const int i = b.slot(), p = b.slot();
+  b.p().has_target = true;
+  Node mul = b.op(OP_MUL, {theta, i}, p);
+  b.finish(counted(one, three, i, sequence({std::move(mul), target(p)})));
+  Node* node = &b.plan->root.children[0].children[0];
+  check(node->kind == Node::KernelCall, "find the MUL node");
+  node->forward = counting_mul_forward;
+  Harness h(b.plan, b.input_lens, b.input_params, options(true, true));
+  replaced_mul_calls = 0;
+  const Result r = h.run({{.5}});
+  check(!r.threw && r.out[0] == 3 && r.grad[0] == 6,
+        "a replaced MUL gives the right value and gradient");
+  check(replaced_mul_calls == 3, "a replaced MUL runs as a kernel call");
+  const LoopProgram* prog = h.engine().program(LoopProgramKind::Gradient);
+  check(prog && prog->native_ops == 0, "a replaced MUL is not native");
+}
+
+// ---------------------------------------------------------------------------
+// A compiled Kalman filter against the unrolled graph
+
+static std::string slurp(const std::string& path) {
+  std::ifstream in(path);
+  std::ostringstream text;
+  text << in.rdbuf();
+  return text.str();
+}
+
+static CompiledModel compile_kalman(const char* structured) {
+  test_setenv("STANLI_STRUCTURED_LOOPS", structured);
+  CompiledModel model = compile_model(
+      slurp("tests/fixtures/stanlir_loop_kalman.mir"),
+      DataMap::from_json_file("tests/fixtures/stanlir_loop_kalman.json"));
+  test_unsetenv("STANLI_STRUCTURED_LOOPS");
+  return model;
+}
+
+// STANLI_STRUCTURED_LOOPS forces the loop to be retained; a build without
+// developer switches would unroll it.
+static void kalman_tests() {
+  SKIP_WITHOUT_DEBUG_SWITCHES();
+  const CompiledModel retained = compile_kalman("force");
+  const CompiledModel unrolled = compile_kalman("0");
+  size_t loops = 0;
+  for (const auto& op : retained.graph.ops) loops += op.opcode == OP_LOOP;
+  check(loops == 1, "the Kalman filter keeps one retained loop");
+  check(retained.n_unconstrained == unrolled.n_unconstrained,
+        "both Kalman graphs have the same parameters");
+  const size_t n = static_cast<size_t>(retained.n_unconstrained);
+  Executor a(retained.graph), b(unrolled.graph);
+  retained.bind(a);
+  unrolled.bind(b);
+  std::vector<double> ga(n), gb(n);
+  double worst = 0;
+  for (int p = 0; p < 4; ++p) {
+    for (size_t k = 0; k < n; ++k)
+      a.params_data()[k] = b.params_data()[k] =
+          0.3 * std::sin(1.7 * static_cast<double>(k) + p) - 0.1 * p;
+    const double va = a.gradient(ga.data()), vb = b.gradient(gb.data());
+    auto rel = [](double x, double y) {
+      return std::fabs(x - y) /
+             std::max(1.0, std::max(std::fabs(x), std::fabs(y)));
+    };
+    worst = std::max(worst, rel(va, vb));
+    for (size_t k = 0; k < n; ++k) worst = std::max(worst, rel(ga[k], gb[k]));
+  }
+  if (worst > 1e-13) std::printf("  largest scaled difference %.3g\n", worst);
+  check(worst <= 1e-13,
+        "the retained Kalman filter agrees with the unrolled graph");
+  // The same program without tables and without native scalars.
+  test_setenv("STANLI_NO_LOOP_TABLES", "1");
+  test_setenv("STANLI_NO_LOOP_NATIVE_SCALARS", "1");
+  Executor plain(retained.graph);
+  test_unsetenv("STANLI_NO_LOOP_TABLES");
+  test_unsetenv("STANLI_NO_LOOP_NATIVE_SCALARS");
+  retained.bind(plain);
+  test_setenv("STANLI_STRUCTURED_LOOP_DIAGNOSTICS", "1");
+  Executor shipped(retained.graph);
+  test_unsetenv("STANLI_STRUCTURED_LOOP_DIAGNOSTICS");
+  retained.bind(shipped);
+  std::vector<double> gp(n), gs(n);
+  std::string diagnostics;
+  for (int p = 0; p < 3; ++p) {
+    for (size_t k = 0; k < n; ++k)
+      plain.params_data()[k] = shipped.params_data()[k] =
+          0.2 * std::cos(0.9 * static_cast<double>(k) + p);
+    stanli_test::StdoutCapture captured(stderr);
+    const double vs = shipped.gradient(gs.data());
+    diagnostics += captured.finish();
+    const double vp = plain.gradient(gp.data());
+    check(same_bits(vs, vp) && same_bits(gs, gp),
+          "the Kalman filter's table pass and native scalars change no bits");
+  }
+  check(diagnostics.find("tables=on") != std::string::npos,
+        "the Kalman filter's loop uses the table pass");
+}
+
+int main() {
+  test_unsetenv("STANLI_NO_LOOP_TABLES");
+  test_unsetenv("STANLI_NO_LOOP_NATIVE_SCALARS");
+  test_unsetenv("STANLI_STRUCTURED_LOOP_DIAGNOSTICS");
+  test_unsetenv("STANLI_LOOP_DUMP");
+  for_bounds_tests();
+  while_tests();
+  break_continue_tests();
+  nesting_tests();
+  select_signed_zero_tests();
+  native_rounding_tests();
+  dual_activity_tests();
+  scratch_and_primal_reads_tests();
+  table_pass_tests();
+  probe_failure_tests();
+  inactive_inner_loop_tests();
+  self_alias_tests();
+  compensated_target_tests();
+  bounded_memory_tests();
+  program_kind_tests();
+  replaced_kernel_tests();
+  kalman_tests();
+  if (failures == 0) std::printf("test_stanlir_loops OK\n");
+  return failures != 0;
+}

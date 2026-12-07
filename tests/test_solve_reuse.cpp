@@ -1,5 +1,6 @@
 // The same solve site executes with a different divisor on every iteration.
-// Compare retained factors with recomputation across replay, frames and clones.
+// Compare retained factors with recomputation, with and without the loop's
+// data-only table pass, and across executor clones.
 #include "expect.hpp"
 #include "env_helpers.hpp"
 #include "stdout_capture.hpp"
@@ -225,8 +226,8 @@ int main() {
   for (int n : {2, 10, 55})
     for (int k : {1, 3})
       for (int rows : {0, 1, 33})
-        for (bool frames : {false, true}) {
-          if (frames && !debug_switches_available()) continue;
+        for (bool tables : {true, false}) {
+          if (!tables && !debug_switches_available()) continue;
           Kernel without = original;
           without.forward = recompute_forward;
           without.backward = recompute_backward;
@@ -235,7 +236,7 @@ int main() {
           const Graph reference = graph(n, k, rows, k == 1);
           kernel(OP_MDIVIDE_LEFT) = original;
           const Graph candidate = graph(n, k, rows, k == 1);
-          test_setenv("STANLI_STRUCTURED_FRAMES", frames ? "1" : "0");
+          if (!tables) test_setenv("STANLI_NO_LOOP_TABLES", "1");
           Executor expected(reference);
           test_setenv("STANLI_STRUCTURED_LOOP_DIAGNOSTICS", "1");
           Executor actual(candidate);
@@ -257,32 +258,23 @@ int main() {
               identical(evaluate(actual, n, k, 4), evaluate(expected, n, k, 4)),
               "copy leaves the original factor storage independent");
           const auto diagnostics = captured.finish();
-          if (frames && rows == 33 && debug_switches_available())
-            check(diagnostics.find("stanli_structured frames:") !=
-                      std::string::npos,
-                  "factor lifetime check reaches numerical frames");
           if (rows > 0 && debug_switches_available()) {
-            // Frames return before the stream's respecialized counter is
-            // printed. Count their completed recordings instead: the first
-            // recording plus the two parameter-controlled branch changes.
-            size_t recordings = 0, position = 0;
-            while ((position = diagnostics.find("stanli_structured frames:",
+            // The loop lowers once per evaluation mode. Branch changes and
+            // executor copies reuse the lowered programs.
+            size_t lowered = 0, position = 0;
+            while ((position = diagnostics.find("stanli_structured stanlir:",
                                                 position)) !=
                    std::string::npos) {
-              ++recordings;
+              ++lowered;
               ++position;
             }
-            const bool respecialized =
-                frames
-                    ? recordings >= 3
-                    : diagnostics.find("respecialized=2") != std::string::npos;
-            if (!respecialized && failures < 2)
-              std::printf("n=%d k=%d rows=%d frames=%d\n%s\n", n, k, rows,
-                          frames, diagnostics.c_str());
-            check(respecialized,
-                  "changed branches re-record factors at least twice");
+            if ((lowered < 1 || lowered > 2) && failures < 2)
+              std::printf("n=%d k=%d rows=%d tables=%d\n%s\n", n, k, rows,
+                          tables, diagnostics.c_str());
+            check(lowered >= 1 && lowered <= 2,
+                  "the loop lowers once per evaluation mode");
           }
-          test_unsetenv("STANLI_STRUCTURED_FRAMES");
+          test_unsetenv("STANLI_NO_LOOP_TABLES");
         }
   return finish("test_solve_reuse");
 }

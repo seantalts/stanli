@@ -1,9 +1,10 @@
 // StanLIR construction, activity analysis, cleanup passes, compile-time
 // structural reverse AD and the SLR1 serializer.
 //
-// Reverse AD keeps every Fwd value in its own slot: the Bwd function never
-// writes a Fwd slot, so it can run any number of times after one Fwd
-// (multi-sweep) and reads only what the Fwd left in place or on the tape.
+// Reverse AD keeps every Fwd value that the Bwd reads in its own slot (see
+// Container versions below): the Bwd function never writes a Fwd slot, so it
+// can run any number of times after one Fwd (multi-sweep) and reads only what
+// the Fwd left in place or on the tape.
 //
 // The tape. A region inside a loop (at any depth) overwrites its values on
 // every trip. At the end of each trip of such a region, before its Yield,
@@ -25,6 +26,14 @@
 // zeroes the cells it owns at the start of each reverse trip; adjoints pass
 // between loop trips, and from an If's results into a branch, through a
 // read, zero, accumulate transfer, which handles permutations and aliasing.
+//
+// Container versions. The versions of a container that an Insert, an If
+// join or a loop carry produces share storage when no two of them are live
+// together and the reverse sweep reads none of them (VersionCoalescer), so
+// updates and joins need no copy. Versions that also had a cell of their own
+// share one cell; the reverse sweep zeroes it where one version's adjoint
+// ends and the next one's begins, and a transfer between versions in one
+// cell is skipped.
 #include <stanli/stanlir.hpp>
 
 #include <algorithm>
@@ -537,6 +546,12 @@ void compute_activity(Module& m, uint32_t fn_idx) {
         break;
       case OpKind::Yield:
         break;
+      case OpKind::CallKernel:
+        // A kernel without a pullback cannot pass a derivative on.
+        if (m.sites[op.aux].backward == nullptr) break;
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < op.n_in; ++j) edge(m.in(op, j), m.out(op, k));
+        break;
       default:
         for (int k = 0; k < op.n_out; ++k)
           for (int j = 0; j < op.n_in; ++j) edge(m.in(op, j), m.out(op, k));
@@ -734,6 +749,400 @@ void layout_values(Module& m) {
 }
 
 // ---------------------------------------------------------------------------
+// Version coalescing
+//
+// An Insert, an If's join and a For's carried value each make a new SSA
+// version of a container. When the old version is dead once the new one is
+// defined, the two can live in one storage, and the interpreter's copy of
+// the whole container (an out-of-place Insert, a branch result, a carried
+// value) disappears. Two values may share storage when neither is live
+// where the other is defined. The same versions may also share one adjoint
+// cell, if every op that reads one member of a cell class and defines
+// another is an Insert of the member (whose pullback then zeroes the
+// overwritten element), so that each adjoint is the cell's content at the
+// point of its version.
+
+namespace {
+
+class VersionCoalescer {
+ public:
+  VersionCoalescer(const Module& m, uint32_t fn_idx, const FnInfo& info,
+                   const std::vector<uint8_t>& excluded)
+      : m_(m), info_(info), body_(m.functions[fn_idx].body) {
+    const Function& fn = m.functions[fn_idx];
+    std::vector<uint8_t> pinned(m.types.size(), 0);
+    for (ValueId p : fn.params) pinned[p.v] = 1;
+    for (ValueId r : fn.results) pinned[r.v] = 1;
+    // Values that other values already share (an in-place Insert).
+    for (size_t v = 0; v < m.storage_of.size(); ++v)
+      if (m.storage_of[v] != v) {
+        pinned[v] = 1;
+        pinned[m.storage_of[v]] = 1;
+      }
+    kidx_.assign(m.types.size(), -1);
+    for (uint32_t r : info.regions) {
+      for (ValueId a : m.regions[r].args) consider(a, pinned, excluded);
+      for (uint32_t oi : m.regions[r].ops) {
+        const Op& op = m.ops[oi];
+        if (op.kind == OpKind::Const || op.kind == OpKind::Arg) continue;
+        for (int k = 0; k < op.n_out; ++k)
+          consider(m.out(op, k), pinned, excluded);
+      }
+    }
+    words_ = (vals_.size() + 63) / 64;
+    live_at_def_.assign(vals_.size(), {});
+  }
+
+  bool empty() const { return vals_.empty(); }
+
+  // Finds the classes; `cell_ok[v]` allows v in a shared adjoint cell.
+  void run(const std::vector<uint8_t>* cell_ok) {
+    free_values();
+    live_region(body_, Bits(words_, 0));
+    for (auto& l : live_at_def_) std::sort(l.begin(), l.end());
+    sroot_.resize(vals_.size());
+    croot_.resize(vals_.size());
+    for (size_t i = 0; i < vals_.size(); ++i) sroot_[i] = croot_[i] = (int)i;
+    copy_groups();
+    // Inserts first: they are the copies inside a trip.
+    for (uint32_t oi : info_.ops) {
+      const Op& op = m_.ops[oi];
+      if (op.kind != OpKind::Insert) continue;
+      const ValueId x = m_.in(op, 0);
+      bool once = true;
+      for (int k = 1; k < op.n_in; ++k) once = once && m_.in(op, k).v != x.v;
+      if (once) merge(x, m_.out(op), true, cell_ok);
+    }
+    for (uint32_t oi : info_.ops) {
+      const Op& op = m_.ops[oi];
+      if (op.kind == OpKind::If) {
+        for (int b = 0; b < 2; ++b) {
+          const Op* y = yield_of(m_, m_.region(op, b));
+          for (int k = 0; y && k < op.n_out; ++k)
+            merge(m_.in(*y, k), m_.out(op, k), true, cell_ok);
+        }
+      } else if (op.kind == OpKind::For) {
+        const Region& body = m_.region(op, 0);
+        const Op* y = yield_of(m_, body);
+        for (int k = 0; y && k < op.n_out; ++k) {
+          const ValueId a = body.args[(size_t)k + 1];
+          merge(m_.in(*y, k), a, true, cell_ok);
+          merge(m_.in(*y, k), m_.out(op, k), true, cell_ok);
+          merge(m_.in(op, 2 + k), a, true, cell_ok);
+        }
+      }
+    }
+  }
+
+  // Sets Module::storage_of for the storage classes.
+  void apply_storage(Module& m) const {
+    for (size_t v = m.storage_of.size(); v < m.types.size(); ++v)
+      m.storage_of.push_back((uint32_t)v);
+    for (size_t i = 0; i < vals_.size(); ++i) {
+      const int r = find(sroot_, (int)i);
+      if (r != (int)i) m.storage_of[vals_[i]] = vals_[(size_t)r];
+    }
+  }
+  // Calls unite(a, b) for the members of each shared adjoint cell.
+  template <class F>
+  void cells(F&& unite) const {
+    for (size_t i = 0; i < vals_.size(); ++i) {
+      const int r = find(croot_, (int)i);
+      if (r != (int)i) unite(ValueId{vals_[i]}, ValueId{vals_[(size_t)r]});
+    }
+  }
+
+ private:
+  using Bits = std::vector<uint64_t>;
+
+  void consider(ValueId v, const std::vector<uint8_t>& pinned,
+                const std::vector<uint8_t>& excluded) {
+    if (m_.type(v).size() < 2 || pinned[v.v] ||
+        (v.v < excluded.size() && excluded[v.v]) || kidx_[v.v] >= 0)
+      return;
+    kidx_[v.v] = (int32_t)vals_.size();
+    vals_.push_back(v.v);
+  }
+  int k(ValueId v) const { return v.v < kidx_.size() ? kidx_[v.v] : -1; }
+  static void set(Bits& b, int i) { b[(size_t)i >> 6] |= 1ull << (i & 63); }
+  static void reset(Bits& b, int i) {
+    b[(size_t)i >> 6] &= ~(1ull << (i & 63));
+  }
+  static void unite(Bits& a, const Bits& b) {
+    for (size_t w = 0; w < a.size(); ++w) a[w] |= b[w];
+  }
+  void use(Bits& b, ValueId v) const {
+    const int i = k(v);
+    if (i >= 0) set(b, i);
+  }
+  void kill(Bits& b, ValueId v) const {
+    const int i = k(v);
+    if (i >= 0) reset(b, i);
+  }
+  // The values live where v is defined, but v.
+  void define(ValueId v, const Bits& live) {
+    const int i = k(v);
+    if (i < 0) return;
+    std::vector<int>& l = live_at_def_[(size_t)i];
+    l.clear();
+    for (size_t w = 0; w < live.size(); ++w)
+      for (uint64_t bits = live[w]; bits; bits &= bits - 1) {
+        const int j = (int)(w * 64 + (size_t)__builtin_ctzll(bits));
+        if (j != i) l.push_back(j);
+      }
+  }
+
+  // Per loop op: the candidates that its regions use and that are defined
+  // outside it; they stay live through every trip.
+  void free_values() {
+    std::vector<uint32_t> owner(m_.regions.size(), kNone);
+    for (uint32_t oi : info_.ops) {
+      const Op& op = m_.ops[oi];
+      for (int r = 0; r < op.n_regions; ++r)
+        owner[op.first_region + (uint32_t)r] = oi;
+    }
+    for (size_t i = 0; i < vals_.size(); ++i) {
+      const uint32_t v = vals_[i];
+      const uint32_t home = info_.def_region[v];
+      for (const auto& u : info_.uses[v]) {
+        uint32_t r = info_.op_region[u.first];
+        while (r != kNone && r != home) {
+          const uint32_t o = owner[r];
+          if (o == kNone) break;
+          if (is_loop(m_.ops[o].kind)) {
+            Bits& b = loop_free_[o];
+            if (b.empty()) b.assign(words_, 0);
+            set(b, (int)i);
+          }
+          r = info_.op_region[o];
+        }
+      }
+    }
+  }
+  Bits loop_free(uint32_t oi) const {
+    auto it = loop_free_.find(oi);
+    return it == loop_free_.end() ? Bits(words_, 0) : it->second;
+  }
+
+  // Backward liveness of the candidates: returns the live set at the
+  // region's start, given the live set at its end.
+  Bits live_region(uint32_t r, Bits live) {
+    const std::vector<uint32_t>& ops = m_.regions[r].ops;
+    for (size_t p = ops.size(); p-- > 0;) {
+      const uint32_t oi = ops[p];
+      const Op& op = m_.ops[oi];
+      for (int j = 0; j < op.n_out; ++j) define(m_.out(op, j), live);
+      for (int j = 0; j < op.n_out; ++j) kill(live, m_.out(op, j));
+      switch (op.kind) {
+        case OpKind::If: {
+          const Bits base = live;
+          for (int b = 0; b < 2; ++b)
+            unite(live, live_region(op.first_region + (uint32_t)b, base));
+          break;
+        }
+        case OpKind::For: {
+          const uint32_t body = op.first_region;
+          Bits out = live;
+          unite(out, loop_free(oi));
+          Bits in = live_region(body, out);
+          for (ValueId a : m_.regions[body].args) define(a, in);
+          for (ValueId a : m_.regions[body].args) kill(in, a);
+          unite(live, in);
+          break;
+        }
+        case OpKind::While: {
+          Bits out = live;
+          unite(out, loop_free(oi));
+          for (int b = 0; b < 2; ++b) {
+            const uint32_t reg = op.first_region + (uint32_t)b;
+            Bits in = live_region(reg, out);
+            for (ValueId a : m_.regions[reg].args) define(a, in);
+            for (ValueId a : m_.regions[reg].args) kill(in, a);
+            unite(live, in);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      for (int j = 0; j < op.n_in; ++j) use(live, m_.in(op, j));
+    }
+    return live;
+  }
+
+  static int find(std::vector<int>& root, int i) {
+    while (root[(size_t)i] != i) {
+      root[(size_t)i] = root[(size_t)root[(size_t)i]];
+      i = root[(size_t)i];
+    }
+    return i;
+  }
+  static int find(const std::vector<int>& root, int i) {
+    while (root[(size_t)i] != i) i = root[(size_t)i];
+    return i;
+  }
+  bool interfere(int a, int b) const {
+    const auto& la = live_at_def_[(size_t)a];
+    const auto& lb = live_at_def_[(size_t)b];
+    return std::binary_search(la.begin(), la.end(), b) ||
+           std::binary_search(lb.begin(), lb.end(), a);
+  }
+  // A root without an entry is a class of one.
+  static std::vector<int> class_of(const std::map<int, std::vector<int>>& cls,
+                                   int r) {
+    auto it = cls.find(r);
+    return it == cls.end() ? std::vector<int>{r} : it->second;
+  }
+
+  // Whether every op that reads a member of `cls` and defines another
+  // member may write its result over that input: an Insert of the member,
+  // or a For whose initial value it is (the reverse sweep of a For passes
+  // the adjoint through a shared cell unchanged).
+  bool flows_ok(const std::vector<int>& cls) const {
+    std::set<uint32_t> in_cls;
+    for (int i : cls) in_cls.insert(vals_[(size_t)i]);
+    for (int i : cls)
+      for (const auto& u : info_.uses[vals_[(size_t)i]]) {
+        const Op& op = m_.ops[u.first];
+        if (op.kind == OpKind::Yield) continue;
+        bool defines = false;
+        for (int j = 0; j < op.n_out; ++j)
+          defines = defines || in_cls.count(m_.out(op, j).v) != 0;
+        if (!defines) continue;
+        if (op.kind == OpKind::Insert && u.second == 0) continue;
+        if (op.kind == OpKind::For && u.second >= 2) continue;
+        return false;
+      }
+    return true;
+  }
+
+  // The interpreter copies the values of an If join, a loop's initial
+  // values and a loop's results one at a time. A destination may share
+  // storage with the source at its own position only: otherwise one copy
+  // could overwrite a source that a later copy reads.
+  void copy_groups() {
+    auto add = [&](const ValueId* src, const ValueId* dst, size_t n) {
+      Group g;
+      for (size_t i = 0; i < n; ++i) g.push_back({k(src[i]), k(dst[i])});
+      const int id = (int)groups_.size();
+      for (const auto& [a, b] : g) {
+        if (a >= 0) group_of_[a].push_back(id);
+        if (b >= 0) group_of_[b].push_back(id);
+      }
+      groups_.push_back(std::move(g));
+    };
+    group_of_.assign(vals_.size(), {});
+    for (uint32_t oi : info_.ops) {
+      const Op& op = m_.ops[oi];
+      const ValueId* outs = &m_.operands[op.first_out];
+      if (op.kind == OpKind::If) {
+        for (int b = 0; b < 2; ++b) {
+          const Op* y = yield_of(m_, m_.region(op, b));
+          if (y && y->n_in == op.n_out)
+            add(&m_.operands[y->first_in], outs, (size_t)op.n_out);
+        }
+      } else if (op.kind == OpKind::For) {
+        const Region& body = m_.region(op, 0);
+        const size_t n = body.args.size() - 1;
+        add(&m_.operands[op.first_in + 2], body.args.data() + 1, n);
+        add(body.args.data() + 1, outs, n);
+      } else if (op.kind == OpKind::While) {
+        const Region& before = m_.region(op, 0);
+        const Region& after = m_.region(op, 1);
+        add(&m_.operands[op.first_in], before.args.data(), before.args.size());
+        const Op* y = yield_of(m_, before);
+        if (y && y->n_in >= 1) {
+          const ValueId* fwd = &m_.operands[y->first_in + 1];
+          add(fwd, outs, std::min<size_t>((size_t)y->n_in - 1, op.n_out));
+          add(fwd, after.args.data(),
+              std::min<size_t>((size_t)y->n_in - 1, after.args.size()));
+        }
+      }
+    }
+  }
+  bool copies_ok(const std::vector<int>& cls) const {
+    std::vector<uint8_t> in_cls(vals_.size(), 0);
+    for (int i : cls) in_cls[(size_t)i] = 1;
+    std::set<int> seen;
+    for (int i : cls)
+      for (int g : group_of_[(size_t)i]) {
+        if (!seen.insert(g).second) continue;
+        const Group& pairs = groups_[(size_t)g];
+        for (size_t d = 0; d < pairs.size(); ++d) {
+          const int dst = pairs[d].second;
+          if (dst < 0 || !in_cls[(size_t)dst]) continue;
+          for (size_t j = 0; j < pairs.size(); ++j) {
+            const int src = pairs[j].first;
+            if (j != d && src >= 0 && in_cls[(size_t)src] &&
+                src != pairs[d].first)
+              return false;
+          }
+        }
+      }
+    return true;
+  }
+
+  void merge(ValueId x, ValueId y, bool cell,
+             const std::vector<uint8_t>* cell_ok) {
+    const int a = k(x), b = k(y);
+    if (a < 0 || b < 0 || m_.type(x).size() != m_.type(y).size()) return;
+    const int ra = find(sroot_, a), rb = find(sroot_, b);
+    if (ra != rb) {
+      const std::vector<int> ca = class_of(sclasses_, ra);
+      const std::vector<int> cb = class_of(sclasses_, rb);
+      for (int i : ca)
+        for (int j : cb)
+          if (interfere(i, j)) return;
+      std::vector<int> merged = ca;
+      merged.insert(merged.end(), cb.begin(), cb.end());
+      if (!flows_ok(merged) || !copies_ok(merged)) return;
+      sclasses_.erase(ra);
+      sclasses_.erase(rb);
+      const int r = std::min(ra, rb);
+      sroot_[(size_t)ra] = sroot_[(size_t)rb] = r;
+      sclasses_[r] = std::move(merged);
+    }
+    if (!cell || !cell_ok || !(*cell_ok)[x.v] || !(*cell_ok)[y.v]) return;
+    const int ca_r = find(croot_, a), cb_r = find(croot_, b);
+    if (ca_r == cb_r) return;
+    std::vector<int> merged = class_of(cclasses_, ca_r);
+    const std::vector<int> cb = class_of(cclasses_, cb_r);
+    merged.insert(merged.end(), cb.begin(), cb.end());
+    if (!flows_ok(merged)) return;
+    cclasses_.erase(ca_r);
+    cclasses_.erase(cb_r);
+    const int r = std::min(ca_r, cb_r);
+    croot_[(size_t)ca_r] = croot_[(size_t)cb_r] = r;
+    cclasses_[r] = std::move(merged);
+  }
+
+  const Module& m_;
+  const FnInfo& info_;
+  uint32_t body_;
+  std::vector<int32_t> kidx_;
+  std::vector<uint32_t> vals_;
+  size_t words_ = 0;
+  std::vector<std::vector<int>> live_at_def_;
+  std::unordered_map<uint32_t, Bits> loop_free_;
+  std::vector<int> sroot_, croot_;
+  std::map<int, std::vector<int>> sclasses_, cclasses_;
+  // Copy groups: (source, destination) candidate indices, -1 for others.
+  using Group = std::vector<std::pair<int, int>>;
+  std::vector<Group> groups_;
+  std::vector<std::vector<int>> group_of_;
+};
+
+}  // namespace
+
+void coalesce_versions(Module& m, uint32_t fn_idx) {
+  const FnInfo info = analyze(m, fn_idx);
+  VersionCoalescer c(m, fn_idx, info, {});
+  if (c.empty()) return;
+  c.run(nullptr);
+  c.apply_storage(m);
+}
+
+// ---------------------------------------------------------------------------
 // Reverse AD
 
 namespace {
@@ -751,8 +1160,17 @@ class ReverseAd {
   // --- analysis
   void plan_in_place();
   void plan_cells();
+  void plan_versions();
+  void assign_cells();
+  void release_defs(uint32_t oi);
+  void release(ValueId v) {
+    if (versioned_[v.v]) b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
+  }
   bool pullback(const Op& op) const;
   void mark_reads(const Op& op);
+  bool remat_op(uint32_t oi) const;
+  bool plan_remat();
+  bool has_reverse(uint32_t oi) const;
   void plan_saves();
   bool plan_rev(uint32_t oi);
   uint32_t cell_class(ValueId v) const {
@@ -815,7 +1233,11 @@ class ReverseAd {
   std::vector<uint32_t> overwriter_;  // value -> in-place Insert
   std::vector<uint8_t> in_place_, save_old_, scratch_push_, push_flag_;
   std::vector<uint8_t> pb_, rev_, needed_;
+  // Rematerialization: values the Bwd recomputes instead of saving, and Ifs
+  // whose condition it recomputes instead of pushing a bit.
+  std::vector<uint8_t> remat_, if_remat_;
   std::vector<uint32_t> uf_;
+  std::vector<uint8_t> versioned_;           // in a cell class of plan_versions
   std::vector<std::vector<ValueId>> saves_;  // per region
   std::vector<std::vector<ValueId>> owned_;  // per region: one per class
   std::vector<uint32_t> class_id_;           // per value
@@ -883,6 +1305,66 @@ void ReverseAd::plan_cells() {
     if (op.kind == OpKind::Insert && in_place_[oi])
       unite(m_.in(op, 0), m_.out(op));
   }
+}
+
+// Container versions that the reverse sweep never reads share storage, and
+// those with a cell of their own may share one cell (VersionCoalescer).
+void ReverseAd::plan_versions() {
+  // An in-place Insert that saves nothing is a version like any other:
+  // VersionCoalescer plans it again together with the branch and loop
+  // versions around it. The Inserts that save the old element keep their
+  // storage, and their values stay out of the coalescing.
+  for (uint32_t oi : info_.ops) {
+    const Op& op = m_.ops[oi];
+    if (!in_place_[oi]) continue;
+    m_.storage_of[m_.out(op).v] = m_.out(op).v;
+    if (!save_old_[oi]) {
+      in_place_[oi] = 0;
+      overwriter_[m_.in(op, 0).v] = kNone;
+    }
+  }
+  for (uint32_t oi : info_.ops)
+    if (in_place_[oi])
+      m_.storage_of[m_.out(m_.ops[oi]).v] =
+          storage_root(m_, m_.in(m_.ops[oi], 0).v);
+  plan_cells();
+  std::vector<uint8_t> excluded(needed_.begin(), needed_.end());
+  for (size_t v = 0; v < excluded.size(); ++v) excluded[v] |= remat_[v];
+  std::vector<uint32_t> class_size(uf_.size(), 0);
+  for (size_t v = 0; v < uf_.size(); ++v)
+    ++class_size[cell_class(ValueId{(uint32_t)v})];
+  std::vector<uint8_t> cell_ok(m_.types.size(), 0);
+  for (size_t v = 0; v < uf_.size(); ++v) {
+    const ValueId x{(uint32_t)v};
+    cell_ok[v] = active(m_, x) && class_size[cell_class(x)] == 1;
+  }
+  VersionCoalescer c(m_, fn_idx_, info_, excluded);
+  if (c.empty()) return;
+  c.run(&cell_ok);
+  c.apply_storage(m_);
+  c.cells([&](ValueId a, ValueId b) {
+    const uint32_t ra = cell_class(a), rb = cell_class(b);
+    if (ra != rb) uf_[std::max(ra, rb)] = std::min(ra, rb);
+    versioned_[a.v] = versioned_[b.v] = 1;
+  });
+}
+
+// A version class's cell holds the adjoint of the member that is live at
+// the matching point of the forward. Where the reverse sweep passes the
+// definition of a member that does not continue another member in place,
+// the cell goes back to zero before the earlier members accumulate.
+void ReverseAd::release_defs(uint32_t oi) {
+  const Op& op = m_.ops[oi];
+  if (is_control(op.kind) || op.kind == OpKind::Yield) return;
+  for (int k = 0; k < op.n_out; ++k) {
+    const ValueId y = m_.out(op, k);
+    if (!versioned_[y.v]) continue;
+    if (op.kind == OpKind::Insert && same_cell(m_.in(op, 0), y)) continue;
+    b_.emit(OpKind::AdjZero, 0, {y}, {}, 0, 0, kEffect);
+  }
+}
+
+void ReverseAd::assign_cells() {
   Function& fn = m_.functions[fn_idx_];
   class_id_.assign(m_.types.size(), kNone);
   fn.val_to_adj_cell.assign(m_.types.size(), kNone);
@@ -995,16 +1477,114 @@ void ReverseAd::mark_reads(const Op& op) {
   }
 }
 
+// Whether the Bwd may recompute op `oi` from its operands instead of saving
+// its result: a read of an immutable table (an Arg or Const outside every
+// loop) or exact integer index arithmetic. Neither can fail in the Bwd,
+// since the Fwd computed the same op from the same operands.
+bool ReverseAd::remat_op(uint32_t oi) const {
+  const Op& op = m_.ops[oi];
+  if (op.n_out != 1 || op.n_regions != 0) return false;
+  switch (op.kind) {
+    case OpKind::Extract:
+    case OpKind::Gather: {
+      const ValueId x = m_.in(op, 0);
+      const uint32_t d = info_.def_op[x.v];
+      if (d == kNone || info_.region_repeated[info_.def_region[x.v]])
+        return false;
+      const OpKind k = m_.ops[d].kind;
+      return k == OpKind::Arg || k == OpKind::Const;
+    }
+    case OpKind::Binary:
+      switch ((BinaryOp)op.sub) {
+        case BinaryOp::IAdd:
+        case BinaryOp::ISub:
+        case BinaryOp::IMul:
+          return true;
+        default:
+          return false;
+      }
+    case OpKind::Const:
+    case OpKind::Arg:
+      return true;
+    case OpKind::CallKernel:
+      return op.sub == (uint16_t)KernelCall::Forward &&
+             m_.sites[op.aux].rematerializable &&
+             m_.sites[op.aux].backward == nullptr;
+    default:
+      return false;
+  }
+}
+
+// Marks needed values with a rematerializable definition inside a loop, and
+// marks their operands needed in turn. Returns whether anything changed.
+bool ReverseAd::plan_remat() {
+  bool any = false, changed = true;
+  while (changed) {
+    changed = false;
+    for (uint32_t oi : info_.ops) {
+      const Op& op = m_.ops[oi];
+      if (op.n_out != 1) continue;
+      const ValueId y = m_.out(op);
+      if (!needed_[y.v] || remat_[y.v] ||
+          !info_.region_repeated[info_.op_region[oi]] || !remat_op(oi))
+        continue;
+      remat_[y.v] = 1;
+      for (int k = 0; k < op.n_in; ++k) needed_[m_.in(op, k).v] = 1;
+      changed = any = true;
+    }
+  }
+  return any;
+}
+
+// Whether control op `oi` takes part in the reverse sweep for a reason that
+// plan_saves cannot change: a pullback inside it, or an active result or
+// region argument. plan_rev may add an op only through an overwritten
+// container that it saves.
+bool ReverseAd::has_reverse(uint32_t oi) const {
+  const Op& op = m_.ops[oi];
+  if (pb_[oi]) return true;
+  if (!is_control(op.kind)) return false;
+  for (int k = 0; k < op.n_out; ++k)
+    if (active(m_, m_.out(op, k))) return true;
+  for (int r = 0; r < op.n_regions; ++r) {
+    for (ValueId a : m_.region(op, r).args)
+      if (active(m_, a)) return true;
+    for (uint32_t inner : m_.region(op, r).ops)
+      if (has_reverse(inner)) return true;
+  }
+  return false;
+}
+
 // Which values each looping region saves, and which in-place Inserts save
 // the elements they overwrite.
 void ReverseAd::plan_saves() {
   for (uint32_t oi : info_.ops)
     if (pb_[oi]) mark_reads(m_.ops[oi]);
+  // A branch inside a loop whose condition is a rematerializable read
+  // recomputes it in the Bwd rather than pushing a bit. Only a branch with
+  // a reverse sweep needs its condition: the Fwd pushes every needed value
+  // of a loop body, and the Bwd pops them only in a reversed loop. A branch
+  // that plan_rev adds later keeps its pushed bit.
+  for (uint32_t oi : info_.ops) {
+    const Op& op = m_.ops[oi];
+    if (op.kind != OpKind::If || !info_.region_repeated[info_.op_region[oi]] ||
+        !has_reverse(oi))
+      continue;
+    const ValueId c = m_.in(op, 0);
+    const uint32_t d = info_.def_op[c.v];
+    if (d == kNone) continue;
+    if (!info_.region_repeated[info_.def_region[c.v]]) {
+      if_remat_[oi] = 1;  // defined once, outside every loop
+    } else if (remat_op(d)) {
+      if_remat_[oi] = 1;
+      needed_[c.v] = 1;
+    }
+  }
   // An overwritten container that some pullback reads is rebuilt in reverse
   // from its successor, which must then be available too.
   bool changed = true;
   while (changed) {
-    changed = false;
+    changed = plan_remat();
     for (uint32_t oi : info_.ops) {
       if (!in_place_[oi] || save_old_[oi]) continue;
       const Op& op = m_.ops[oi];
@@ -1020,7 +1600,7 @@ void ReverseAd::plan_saves() {
     if (!info_.region_repeated[r]) continue;
     std::set<uint32_t> seen;
     auto add = [&](ValueId v) {
-      if (!needed_[v.v]) return;
+      if (!needed_[v.v] || remat_[v.v]) return;
       const ValueId f = final_version(v);
       if (seen.insert(f.v).second) saves_[r].push_back(f);
     };
@@ -1048,7 +1628,7 @@ bool ReverseAd::plan_rev(uint32_t oi) {
       if (op.kind == OpKind::While) {
         push_flag_[oi] = 1;
       } else if (op.kind == OpKind::If) {
-        push_flag_[oi] = repeated ? 1 : 0;
+        push_flag_[oi] = repeated && !if_remat_[oi] ? 1 : 0;
       } else if (repeated) {
         auto varies = [&](ValueId v) {
           const uint32_t d = info_.def_region[v.v];
@@ -1121,6 +1701,17 @@ void ReverseAd::gen_region(uint32_t r, const std::vector<Transfer>& transfers,
             0, kEffect);
     for (size_t k = 0; k < outs.size(); ++k) map[saves_[r][k].v] = outs[k];
   }
+  // Recompute rematerialized values in program order; their operands are
+  // saved, rematerialized earlier, or defined outside every loop.
+  for (uint32_t oi : std::vector<uint32_t>(m_.regions[r].ops)) {
+    const Op op = m_.ops[oi];
+    if (op.n_out != 1 || !remat_[m_.out(op).v]) continue;
+    std::vector<ValueId> ins;
+    for (int k = 0; k < op.n_in; ++k) ins.push_back(pv(map, m_.in(op, k)));
+    const ValueId y = fresh(m_.out(op));
+    b_.emit(op.kind, op.sub, ins, {y}, op.aux, op.law, op.flags);
+    map[m_.out(op).v] = y;
+  }
   std::set<uint32_t> carried;
   std::vector<std::pair<ValueId, ValueId>> pending;
   for (const Transfer& t : transfers) {
@@ -1131,6 +1722,12 @@ void ReverseAd::gen_region(uint32_t r, const std::vector<Transfer>& transfers,
     }
     pending.push_back({t.dst, adj_read(t.src)});
   }
+  // A source whose adjoint goes elsewhere, or nowhere (an inactive
+  // destination), ends its version here.
+  for (const Transfer& t : transfers)
+    if (active(m_, t.src) &&
+        (!active(m_, t.dst) || cell_class(t.src) != cell_class(t.dst)))
+      release(t.src);
   if (repeated)
     for (ValueId v : owned_[r])
       if (!carried.count(cell_class(v)))
@@ -1138,8 +1735,10 @@ void ReverseAd::gen_region(uint32_t r, const std::vector<Transfer>& transfers,
   for (const auto& p : pending) accum(AdjMode::Whole, {p.first, p.second});
   // A copy: emitting the reverse grows m_.regions.
   const std::vector<uint32_t> ops = m_.regions[r].ops;
-  for (size_t k = ops.size(); k-- > 0;)
+  for (size_t k = ops.size(); k-- > 0;) {
     if (rev_[ops[k]]) gen_op(ops[k], map);
+    release_defs(ops[k]);
+  }
 }
 
 void ReverseAd::gen_op(uint32_t oi, ValueMap& map) {
@@ -1322,9 +1921,12 @@ void ReverseAd::gen_for(uint32_t oi, ValueMap& map) {
   for (int k = 0; k < n; ++k) {
     const ValueId a = args[(size_t)k], o = m_.out(op, k);
     if (!active(m_, a)) continue;
-    if (active(m_, o))
-      accum(AdjMode::Assign, {a, adj_read(o)});
-    else
+    if (active(m_, o)) {
+      if (!same_cell(a, o)) {
+        accum(AdjMode::Assign, {a, adj_read(o)});
+        release(o);
+      }
+    } else
       b_.emit(OpKind::AdjZero, 0, {a}, {}, 0, 0, kEffect);
   }
   const uint32_t parent = b_.current_region();
@@ -1340,8 +1942,10 @@ void ReverseAd::gen_for(uint32_t oi, ValueMap& map) {
   b_.emit(OpKind::For, 0, {trip}, {}, 0, kForReverse, 0, 1, rr);
   for (int k = 0; k < n; ++k) {
     const ValueId init = m_.in(op, 2 + k), a = args[(size_t)k];
+    if (same_cell(init, a)) continue;
     if (active(m_, init) && active(m_, a))
       accum(AdjMode::Whole, {init, adj_read(a)});
+    if (active(m_, a)) release(a);
   }
 }
 
@@ -1376,8 +1980,10 @@ void ReverseAd::gen_while(uint32_t oi, ValueMap& map) {
   b_.emit(OpKind::For, 0, {n}, {}, 0, kForReverse, 0, 1, rr);
   for (int k = 0; k < op.n_in; ++k) {
     const ValueId init = m_.in(op, k), a = bargs[(size_t)k];
+    if (same_cell(init, a)) continue;
     if (active(m_, init) && active(m_, a))
       accum(AdjMode::Whole, {init, adj_read(a)});
+    if (active(m_, a)) release(a);
   }
 }
 
@@ -1422,10 +2028,15 @@ AdResult ReverseAd::run() {
   push_flag_.assign(no, 0);
   pb_.assign(no, 0);
   rev_.assign(no, 0);
+  remat_.assign(nv, 0);
+  if_remat_.assign(no, 0);
+  versioned_.assign(nv, 0);
   plan_in_place();
   plan_cells();
   for (uint32_t oi : info_.ops) pb_[oi] = pullback(m_.ops[oi]) ? 1 : 0;
   plan_saves();
+  plan_versions();
+  assign_cells();
   const Function src = m_.functions[fn_idx_];
   for (uint32_t oi : m_.regions[src.body].ops) plan_rev(oi);
 

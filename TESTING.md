@@ -1185,8 +1185,11 @@ values in it. The big table shows 0 in their outputs column.
 - The `cmdstan_replay` references do not record a CmdStan revision. A change
   of pin does not fail that corpus.
 - Nothing tests the R interrupt path.
-- The data-loop memo has one test,
-  [`tests/test_data_loop_memo.py`](tests/test_data_loop_memo.py), and no
-  cross-path fixture.
+- Only a build with debug switches compares retained loops with and without
+  their table pass on the cross-path fixtures (configuration
+  `structured_no_tables` of `test_cross_path`) and in
+  [`tests/test_data_loop_memo.py`](tests/test_data_loop_memo.py). The shipped
+  build tests the pass on hand-built loops in
+  [`tests/test_stanlir_loops.cpp`](tests/test_stanlir_loops.cpp).
 - A new release can move a value by its last bits, within the rule. The
   release notes give the largest distance that we measured.
