@@ -1159,6 +1159,7 @@ void Lowering::emit_island(const std::shared_ptr<IslandProg>& prog,
   Op is;
   is.opcode = OP_ISLAND;
   std::vector<int> inputs = pack_island_inputs(*prog, reg.in_slots);
+  for (int slot : inputs) prep.island_inputs += g.slots[slot].len;
   if (!prog->native_adj) {
     std::vector<std::pair<int, int>> input_ranges;
     for (const auto& input : prog->ins)
