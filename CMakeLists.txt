@@ -460,6 +460,8 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/init_interp.cpp
   runtime/src/unconstrain.cpp
   runtime/src/wa_interp.cpp
+  runtime/src/stanlir_ad.cpp
+  runtime/src/stanlir_interp.cpp
   runtime/src/message_sink.cpp
   runtime/src/executor_pool.cpp
   runtime/src/reroll.cpp
@@ -1582,6 +1584,7 @@ set(STANLI_TESTS
   test_partition
   test_solve test_solve_forwards test_solve_reuse test_cross_path
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture test_island
+  test_stanlir
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_reduce_sum

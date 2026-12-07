@@ -1,0 +1,1605 @@
+// StanLIR construction, activity analysis, cleanup passes, compile-time
+// structural reverse AD and the SLR1 serializer.
+//
+// Reverse AD keeps every Fwd value in its own slot: the Bwd function never
+// writes a Fwd slot, so it can run any number of times after one Fwd
+// (multi-sweep) and reads only what the Fwd left in place or on the tape.
+//
+// The tape. A region inside a loop (at any depth) overwrites its values on
+// every trip. At the end of each trip of such a region, before its Yield,
+// the Fwd pushes the region's values that some pullback reads (one batch);
+// the Bwd pops that batch at the start of the region's reverse. An If inside
+// a loop pushes its condition on the bit stack after the branch, and a loop
+// pushes its trip count on the trip stack after its last trip, so each stack
+// pops in exactly the reverse of the push order. A kernel's scratch and the
+// elements an in-place Insert overwrites go on the f64 tape where the op
+// runs.
+//
+// In-place Insert. Insert(x, i, v) writes into x's storage when it is the
+// last use of x in x's own region. A pullback that still needs x's old value
+// gets it from a Bwd-owned copy that the Bwd rebuilds from the saved
+// elements; vals is never written in reverse.
+//
+// Adjoint cells. Values in one class (a Copy of an active value, an in-place
+// Insert of an active container) share a cell. A loop or branch region
+// zeroes the cells it owns at the start of each reverse trip; adjoints pass
+// between loop trips, and from an If's results into a branch, through a
+// read, zero, accumulate transfer, which handles permutations and aliasing.
+#include <stanli/stanlir.hpp>
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace stanli {
+namespace ir {
+
+// ---------------------------------------------------------------------------
+// Builder
+
+uint32_t Builder::begin_function(FunctionRole role) {
+  Function f;
+  f.role = role;
+  f.body = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  fn_ = (uint32_t)m_.functions.size();
+  m_.functions.push_back(std::move(f));
+  region_ = m_.functions[fn_].body;
+  return fn_;
+}
+
+ValueId Builder::new_value(Type t) {
+  ValueId v{(uint32_t)m_.types.size()};
+  m_.types.push_back(t);
+  return v;
+}
+
+ValueId Builder::param(Type t) {
+  t.flags |= kStaticVar;
+  const ValueId v = new_value(t);
+  m_.functions[fn_].params.push_back(v);
+  return v;
+}
+
+void Builder::set_results(const std::vector<ValueId>& results) {
+  m_.functions[fn_].results = results;
+}
+
+uint32_t Builder::add_site(KernelSite site) {
+  m_.sites.push_back(std::move(site));
+  return (uint32_t)m_.sites.size() - 1;
+}
+
+uint32_t Builder::add_message(std::string text) {
+  m_.messages.push_back(std::move(text));
+  return (uint32_t)m_.messages.size() - 1;
+}
+
+uint32_t Builder::emit(OpKind kind, uint16_t sub,
+                       const std::vector<ValueId>& ins,
+                       const std::vector<ValueId>& outs, uint32_t aux,
+                       uint8_t law, uint8_t flags, uint16_t n_regions,
+                       uint32_t first_region) {
+  if (region_ == kNone) throw std::logic_error("StanLIR: no current region");
+  Op op;
+  op.kind = kind;
+  op.sub = sub;
+  op.law = law;
+  op.flags = flags;
+  op.n_in = (uint16_t)ins.size();
+  op.n_out = (uint16_t)outs.size();
+  op.n_regions = n_regions;
+  op.first_region = first_region;
+  op.aux = aux;
+  op.first_in = (uint32_t)m_.operands.size();
+  m_.operands.insert(m_.operands.end(), ins.begin(), ins.end());
+  op.first_out = (uint32_t)m_.operands.size();
+  m_.operands.insert(m_.operands.end(), outs.begin(), outs.end());
+  const uint32_t idx = (uint32_t)m_.ops.size();
+  m_.ops.push_back(op);
+  m_.regions[region_].ops.push_back(idx);
+  return idx;
+}
+
+ValueId Builder::emit1(OpKind kind, uint16_t sub,
+                       const std::vector<ValueId>& ins, Type out, uint32_t aux,
+                       uint8_t law, uint8_t flags) {
+  const ValueId y = new_value(out);
+  emit(kind, sub, ins, {y}, aux, law, flags);
+  return y;
+}
+
+uint8_t Builder::static_var_of(std::initializer_list<ValueId> ins) const {
+  for (ValueId v : ins)
+    if (m_.types[v.v].has(kStaticVar)) return kStaticVar;
+  return 0;
+}
+
+namespace {
+Type plain(Type t, Elem e, uint8_t flags) {
+  t.elem = e;
+  t.flags = flags;
+  return t;
+}
+Type wider(const Module& m, ValueId a, ValueId b) {
+  return m.type(a).size() >= m.type(b).size() ? m.type(a) : m.type(b);
+}
+}  // namespace
+
+ValueId Builder::constant(double x) { return constant_vec({x}); }
+
+ValueId Builder::constant_i32(int32_t x) {
+  const uint32_t at = (uint32_t)m_.pool.size();
+  m_.pool.push_back((double)x);
+  return emit1(OpKind::Const, 0, {}, plain(Type::scalar(), Elem::I32, kData),
+               at);
+}
+
+ValueId Builder::constant_vec(const std::vector<double>& x) {
+  const uint32_t at = (uint32_t)m_.pool.size();
+  m_.pool.insert(m_.pool.end(), x.begin(), x.end());
+  const Type t = x.size() == 1 ? Type::scalar() : Type::vec((int32_t)x.size());
+  return emit1(OpKind::Const, 0, {}, plain(t, Elem::F64, kData), at);
+}
+
+ValueId Builder::constant_ivec(const std::vector<int32_t>& x) {
+  const uint32_t at = (uint32_t)m_.pool.size();
+  for (int32_t v : x) m_.pool.push_back((double)v);
+  return emit1(OpKind::Const, 0, {},
+               plain(Type::vec((int32_t)x.size()), Elem::I32, kData), at);
+}
+
+ValueId Builder::data(Type t, int64_t offset) {
+  t.flags = kData;
+  return emit1(OpKind::Arg, 0, {}, t, (uint32_t)offset);
+}
+
+ValueId Builder::unary(UnaryOp op, ValueId x) {
+  const Type& t = m_.type(x);
+  return emit1(OpKind::Unary, (uint16_t)op, {x},
+               plain(t, t.elem, static_var_of({x})));
+}
+
+ValueId Builder::binary(BinaryOp op, ValueId a, ValueId b, uint8_t law) {
+  Type t = wider(m_, a, b);
+  uint8_t flags = 0;
+  switch (op) {
+    case BinaryOp::Fmax:
+    case BinaryOp::Fmin:
+      law = (uint8_t)((m_.type(a).has(kStaticVar) ? 1u : 0u) |
+                      (m_.type(b).has(kStaticVar) ? 2u : 0u));
+      break;
+    case BinaryOp::IDiv:
+    case BinaryOp::IMod:
+      flags = kMayThrow;
+      break;
+    case BinaryOp::TripCount:
+      t = Type::scalar(Elem::I32);
+      break;
+    default:
+      break;
+  }
+  return emit1(OpKind::Binary, (uint16_t)op, {a, b},
+               plain(t, t.elem, static_var_of({a, b})), 0, law, flags);
+}
+
+ValueId Builder::fma(ValueId a, ValueId b, ValueId c) {
+  const ValueId ab = m_.type(a).size() >= m_.type(b).size() ? a : b;
+  const Type t = wider(m_, ab, c);
+  return emit1(OpKind::Ternary, (uint16_t)TernaryOp::Fma, {a, b, c},
+               plain(t, Elem::F64, static_var_of({a, b, c})));
+}
+
+ValueId Builder::cmp(CmpOp op, ValueId a, ValueId b) {
+  return emit1(OpKind::Cmp, (uint16_t)op, {a, b},
+               plain(wider(m_, a, b), Elem::I1, 0));
+}
+
+ValueId Builder::select(ValueId c, ValueId a, ValueId b) {
+  const Type t = wider(m_, a, b);
+  return emit1(OpKind::Select, 0, {c, a, b},
+               plain(t, t.elem, static_var_of({a, b})));
+}
+
+ValueId Builder::cast(CastOp op, ValueId x) {
+  const Type& t = m_.type(x);
+  switch (op) {
+    case CastOp::ToF64:
+      return emit1(OpKind::Cast, (uint16_t)op, {x},
+                   plain(t, Elem::F64, static_var_of({x})));
+    case CastOp::ToI32:
+      return emit1(OpKind::Cast, (uint16_t)op, {x}, plain(t, Elem::I32, 0), 0,
+                   0, kMayThrow);
+    default:
+      return emit1(OpKind::Cast, (uint16_t)op, {x}, plain(t, Elem::I1, 0));
+  }
+}
+
+ValueId Builder::copy(ValueId x) {
+  return emit1(OpKind::Copy, 0, {x}, m_.type(x));
+}
+
+ValueId Builder::extract(ValueId x, const std::vector<ValueId>& idx) {
+  std::vector<ValueId> ins{x};
+  ins.insert(ins.end(), idx.begin(), idx.end());
+  return emit1(OpKind::Extract, 0, ins,
+               plain(Type::scalar(), m_.type(x).elem, static_var_of({x})), 0, 0,
+               kMayThrow);
+}
+
+ValueId Builder::insert(ValueId x, const std::vector<ValueId>& idx, ValueId v) {
+  std::vector<ValueId> ins{x};
+  ins.insert(ins.end(), idx.begin(), idx.end());
+  ins.push_back(v);
+  const Type& t = m_.type(x);
+  return emit1(OpKind::Insert, 0, ins, plain(t, t.elem, static_var_of({x, v})),
+               0, 0, kMayThrow);
+}
+
+ValueId Builder::gather(ValueId x, ValueId idx) {
+  return emit1(OpKind::Gather, 0, {x, idx},
+               plain(Type::vec((int32_t)m_.type(idx).size()), m_.type(x).elem,
+                     static_var_of({x})),
+               0, 0, kMayThrow);
+}
+
+ValueId Builder::scatter_add(ValueId base, ValueId idx, ValueId v) {
+  const Type& t = m_.type(base);
+  return emit1(OpKind::ScatterAdd, 0, {base, idx, v},
+               plain(t, t.elem, static_var_of({base, v})), 0, 0, kMayThrow);
+}
+
+ValueId Builder::broadcast(ValueId x, Type t) {
+  return emit1(OpKind::Broadcast, 0, {x},
+               plain(t, m_.type(x).elem, static_var_of({x})));
+}
+
+ValueId Builder::reshape(ValueId x, Type t) {
+  return emit1(OpKind::Reshape, 0, {x},
+               plain(t, m_.type(x).elem, static_var_of({x})));
+}
+
+ValueId Builder::concat(const std::vector<ValueId>& parts) {
+  int64_t n = 0;
+  uint8_t flags = 0;
+  for (ValueId p : parts) {
+    n += m_.type(p).size();
+    flags |= m_.type(p).flags & kStaticVar;
+  }
+  return emit1(OpKind::Concat, 0, parts,
+               plain(Type::vec((int32_t)n), m_.type(parts.at(0)).elem, flags));
+}
+
+ValueId Builder::reduce(ReduceOp op, ValueId x, SumGrouping grouping,
+                        int64_t phase) {
+  return emit1(OpKind::Reduce, (uint16_t)op, {x},
+               plain(Type::scalar(), Elem::F64, static_var_of({x})),
+               (uint32_t)phase, (uint8_t)grouping);
+}
+
+std::vector<ValueId> Builder::call_kernel(uint32_t site,
+                                          const std::vector<ValueId>& ins,
+                                          const std::vector<Type>& outs) {
+  uint8_t sv = 0;
+  for (ValueId v : ins) sv |= m_.type(v).flags & kStaticVar;
+  std::vector<ValueId> ys;
+  for (Type t : outs) ys.push_back(new_value(plain(t, t.elem, sv)));
+  emit(OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins, ys, site, 0,
+       m_.sites[site].may_throw ? kMayThrow : 0);
+  return ys;
+}
+
+void Builder::target_add(ValueId x) {
+  emit(OpKind::TargetAdd, 0, {x}, {}, 0, 0, kEffect);
+}
+
+void Builder::reject(const std::string& msg, const std::vector<ValueId>& args) {
+  emit(OpKind::Reject, 0, args, {}, add_message(msg), 0, kEffect | kMayThrow);
+}
+
+void Builder::fatal_error(const std::string& msg,
+                          const std::vector<ValueId>& args) {
+  emit(OpKind::FatalError, 0, args, {}, add_message(msg), 0,
+       kEffect | kMayThrow);
+}
+
+void Builder::print(const std::string& msg, const std::vector<ValueId>& args) {
+  emit(OpKind::Print, 0, args, {}, add_message(msg), 0, kEffect);
+}
+
+std::vector<ValueId> Builder::for_loop(ValueId lo, ValueId hi,
+                                       const std::vector<ValueId>& init,
+                                       const ForBody& body) {
+  const uint32_t parent = region_;
+  const uint32_t rb = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  const ValueId i = new_value(Type::scalar(Elem::I32));
+  std::vector<ValueId> carried;
+  for (ValueId v : init) carried.push_back(new_value(m_.type(v)));
+  m_.regions[rb].args.push_back(i);
+  m_.regions[rb].args.insert(m_.regions[rb].args.end(), carried.begin(),
+                             carried.end());
+  region_ = rb;
+  const std::vector<ValueId> ys = body(i, carried);
+  if (ys.size() != init.size())
+    throw std::logic_error("StanLIR: for body yields the wrong arity");
+  emit(OpKind::Yield, 0, ys, {});
+  region_ = parent;
+  std::vector<ValueId> ins{lo, hi};
+  ins.insert(ins.end(), init.begin(), init.end());
+  std::vector<ValueId> outs;
+  for (ValueId v : init) outs.push_back(new_value(m_.type(v)));
+  emit(OpKind::For, 0, ins, outs, 0, 0, 0, 1, rb);
+  return outs;
+}
+
+std::vector<ValueId> Builder::while_loop(const std::vector<ValueId>& init,
+                                         const WhileBefore& before,
+                                         const WhileAfter& after) {
+  const uint32_t parent = region_;
+  const uint32_t rb = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  m_.regions.emplace_back();
+  std::vector<ValueId> bargs;
+  for (ValueId v : init) bargs.push_back(new_value(m_.type(v)));
+  m_.regions[rb].args = bargs;
+  region_ = rb;
+  const auto cf = before(bargs);
+  std::vector<ValueId> y{cf.first};
+  y.insert(y.end(), cf.second.begin(), cf.second.end());
+  emit(OpKind::Yield, 0, y, {});
+  std::vector<ValueId> aargs;
+  for (ValueId v : cf.second) aargs.push_back(new_value(m_.type(v)));
+  m_.regions[rb + 1].args = aargs;
+  region_ = rb + 1;
+  const std::vector<ValueId> ys = after(aargs);
+  if (ys.size() != init.size())
+    throw std::logic_error("StanLIR: while body yields the wrong arity");
+  emit(OpKind::Yield, 0, ys, {});
+  region_ = parent;
+  std::vector<ValueId> outs;
+  for (ValueId v : cf.second) outs.push_back(new_value(m_.type(v)));
+  emit(OpKind::While, 0, init, outs, 0, 0, 0, 2, rb);
+  return outs;
+}
+
+std::vector<ValueId> Builder::if_else(ValueId c, const Branch& then_branch,
+                                      const Branch& else_branch) {
+  const uint32_t parent = region_;
+  const uint32_t rt = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  m_.regions.emplace_back();
+  region_ = rt;
+  const std::vector<ValueId> yt = then_branch();
+  emit(OpKind::Yield, 0, yt, {});
+  region_ = rt + 1;
+  const std::vector<ValueId> ye = else_branch();
+  emit(OpKind::Yield, 0, ye, {});
+  if (yt.size() != ye.size())
+    throw std::logic_error("StanLIR: branches yield different arities");
+  region_ = parent;
+  std::vector<ValueId> outs;
+  for (size_t k = 0; k < yt.size(); ++k) {
+    Type t = m_.type(yt[k]);
+    t.flags = (uint8_t)((t.flags | m_.type(ye[k]).flags) & kStaticVar);
+    outs.push_back(new_value(t));
+  }
+  emit(OpKind::If, 0, {c}, outs, 0, 0, 0, 2, rt);
+  return outs;
+}
+
+// ---------------------------------------------------------------------------
+// Structure of one function
+
+namespace {
+
+bool is_control(OpKind k) {
+  return k == OpKind::For || k == OpKind::While || k == OpKind::If;
+}
+bool is_loop(OpKind k) { return k == OpKind::For || k == OpKind::While; }
+
+struct FnInfo {
+  std::vector<uint32_t> def_op, def_region, def_pos;
+  std::vector<uint8_t> is_arg, defined;
+  std::vector<uint32_t> region_parent, region_depth;
+  std::vector<uint8_t> region_repeated, in_fn;
+  std::vector<uint32_t> op_region, op_pos;
+  std::vector<std::vector<std::pair<uint32_t, int>>> uses;
+  std::vector<uint32_t> regions;  // pre-order
+  std::vector<uint32_t> ops;      // pre-order
+};
+
+void walk(const Module& m, FnInfo& in, uint32_t r, uint32_t parent,
+          uint32_t depth, bool repeated) {
+  in.in_fn[r] = 1;
+  in.region_parent[r] = parent;
+  in.region_depth[r] = depth;
+  in.region_repeated[r] = repeated ? 1 : 0;
+  in.regions.push_back(r);
+  for (ValueId a : m.regions[r].args) {
+    in.def_region[a.v] = r;
+    in.def_pos[a.v] = 0;
+    in.is_arg[a.v] = 1;
+    in.defined[a.v] = 1;
+  }
+  const std::vector<uint32_t> ops = m.regions[r].ops;
+  for (uint32_t pos = 0; pos < ops.size(); ++pos) {
+    const uint32_t oi = ops[pos];
+    const Op& op = m.ops[oi];
+    in.ops.push_back(oi);
+    in.op_region[oi] = r;
+    in.op_pos[oi] = pos;
+    for (int k = 0; k < op.n_in; ++k) in.uses[m.in(op, k).v].push_back({oi, k});
+    for (int k = 0; k < op.n_out; ++k) {
+      const ValueId y = m.out(op, k);
+      in.def_op[y.v] = oi;
+      in.def_region[y.v] = r;
+      in.def_pos[y.v] = pos;
+      in.defined[y.v] = 1;
+    }
+    for (int k = 0; k < op.n_regions; ++k)
+      walk(m, in, op.first_region + (uint32_t)k, r, depth + 1,
+           repeated || is_loop(op.kind));
+  }
+}
+
+FnInfo analyze(const Module& m, uint32_t fn_idx) {
+  FnInfo in;
+  const size_t nv = m.types.size(), nr = m.regions.size(), no = m.ops.size();
+  in.def_op.assign(nv, kNone);
+  in.def_region.assign(nv, kNone);
+  in.def_pos.assign(nv, 0);
+  in.is_arg.assign(nv, 0);
+  in.defined.assign(nv, 0);
+  in.uses.assign(nv, {});
+  in.region_parent.assign(nr, kNone);
+  in.region_depth.assign(nr, 0);
+  in.region_repeated.assign(nr, 0);
+  in.in_fn.assign(nr, 0);
+  in.op_region.assign(no, kNone);
+  in.op_pos.assign(no, 0);
+  const Function& fn = m.functions[fn_idx];
+  for (ValueId p : fn.params) {
+    in.def_region[p.v] = fn.body;
+    in.is_arg[p.v] = 1;
+    in.defined[p.v] = 1;
+  }
+  walk(m, in, fn.body, kNone, 0, false);
+  return in;
+}
+
+const Op* yield_of(const Module& m, const Region& r) {
+  if (r.ops.empty()) return nullptr;
+  const Op& last = m.ops[r.ops.back()];
+  return last.kind == OpKind::Yield ? &last : nullptr;
+}
+
+bool is_f64(const Module& m, ValueId v) { return m.type(v).elem == Elem::F64; }
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Activity
+
+void compute_activity(Module& m, uint32_t fn_idx) {
+  const FnInfo info = analyze(m, fn_idx);
+  const Function& fn = m.functions[fn_idx];
+  const size_t nv = m.types.size();
+  std::vector<std::vector<uint32_t>> fwd(nv), bwd(nv);
+  auto edge = [&](ValueId a, ValueId b) {
+    if (!is_f64(m, a) || !is_f64(m, b)) return;
+    fwd[a.v].push_back(b.v);
+    bwd[b.v].push_back(a.v);
+  };
+  std::vector<uint32_t> sinks;
+  for (uint32_t oi : info.ops) {
+    const Op& op = m.ops[oi];
+    switch (op.kind) {
+      case OpKind::For: {
+        const Region& body = m.region(op, 0);
+        const Op* y = yield_of(m, body);
+        for (int k = 0; k < op.n_out; ++k) {
+          const ValueId a = body.args[(size_t)k + 1];
+          edge(m.in(op, 2 + k), a);
+          if (y) edge(m.in(*y, k), a);
+          edge(a, m.out(op, k));
+        }
+        break;
+      }
+      case OpKind::While: {
+        const Region& before = m.region(op, 0);
+        const Region& after = m.region(op, 1);
+        const Op* yb = yield_of(m, before);
+        const Op* ya = yield_of(m, after);
+        for (int k = 0; k < op.n_in; ++k) {
+          edge(m.in(op, k), before.args[(size_t)k]);
+          if (ya) edge(m.in(*ya, k), before.args[(size_t)k]);
+        }
+        for (int j = 0; j < op.n_out; ++j) {
+          if (!yb) break;
+          edge(m.in(*yb, j + 1), after.args[(size_t)j]);
+          edge(m.in(*yb, j + 1), m.out(op, j));
+        }
+        break;
+      }
+      case OpKind::If:
+        for (int b = 0; b < op.n_regions; ++b) {
+          const Op* y = yield_of(m, m.region(op, b));
+          for (int k = 0; y && k < op.n_out; ++k)
+            edge(m.in(*y, k), m.out(op, k));
+        }
+        break;
+      case OpKind::TargetAdd:
+        sinks.push_back(m.in(op, 0).v);
+        break;
+      case OpKind::Yield:
+        break;
+      default:
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < op.n_in; ++j) edge(m.in(op, j), m.out(op, k));
+        break;
+    }
+  }
+  for (ValueId r : fn.results) sinks.push_back(r.v);
+  auto flood = [&](std::vector<uint32_t> stack,
+                   const std::vector<std::vector<uint32_t>>& adj) {
+    std::vector<uint8_t> seen(nv, 0);
+    for (uint32_t v : stack) seen[v] = 1;
+    while (!stack.empty()) {
+      const uint32_t v = stack.back();
+      stack.pop_back();
+      for (uint32_t w : adj[v])
+        if (!seen[w]) {
+          seen[w] = 1;
+          stack.push_back(w);
+        }
+    }
+    return seen;
+  };
+  std::vector<uint32_t> roots;
+  for (ValueId p : fn.params)
+    if (is_f64(m, p)) roots.push_back(p.v);
+  std::vector<uint32_t> f64_sinks;
+  for (uint32_t s : sinks)
+    if (is_f64(m, ValueId{s})) f64_sinks.push_back(s);
+  const std::vector<uint8_t> from_param = flood(roots, fwd);
+  const std::vector<uint8_t> to_sink = flood(f64_sinks, bwd);
+  for (size_t v = 0; v < nv; ++v) {
+    if (!info.defined[v]) continue;
+    uint8_t& flags = m.types[v].flags;
+    flags = (uint8_t)(flags & ~kNeedsAdjoint);
+    if (from_param[v] && to_sink[v]) flags |= kNeedsAdjoint;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup
+
+namespace {
+
+bool active(const Module& m, ValueId v) {
+  return v.valid() && m.type(v).has(kNeedsAdjoint);
+}
+
+void copy_propagate(Module& m, uint32_t fn_idx, const FnInfo& info) {
+  std::unordered_map<uint32_t, ValueId> repl;
+  for (uint32_t oi : info.ops) {
+    const Op& op = m.ops[oi];
+    if (op.kind == OpKind::Copy && op.n_in == 1 && op.n_out == 1) {
+      ValueId src = m.in(op, 0);
+      auto it = repl.find(src.v);
+      if (it != repl.end()) src = it->second;
+      repl[m.out(op, 0).v] = src;
+    }
+  }
+  if (repl.empty()) return;
+  auto map = [&](ValueId& v) {
+    auto it = repl.find(v.v);
+    if (it != repl.end()) v = it->second;
+  };
+  for (uint32_t oi : info.ops) {
+    const Op& op = m.ops[oi];
+    for (int k = 0; k < op.n_in; ++k)
+      map(m.operands[op.first_in + (uint32_t)k]);
+  }
+  for (ValueId& r : m.functions[fn_idx].results) map(r);
+}
+
+void dead_code(Module& m, uint32_t fn_idx, const FnInfo& info) {
+  const Function& fn = m.functions[fn_idx];
+  std::vector<uint8_t> live_op(m.ops.size(), 0), live_val(m.types.size(), 0);
+  for (ValueId r : fn.results) live_val[r.v] = 1;
+  auto root = [](const Op& op) {
+    if (op.flags & (kEffect | kMayThrow)) return true;
+    switch (op.kind) {
+      case OpKind::TargetAdd:
+      case OpKind::Reject:
+      case OpKind::FatalError:
+      case OpKind::Print:
+      case OpKind::Rng:
+      case OpKind::TapePushF64:
+      case OpKind::TapePushBit:
+      case OpKind::TapePushTrip:
+      case OpKind::TapePopF64:
+      case OpKind::TapePopBit:
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadF64:
+      case OpKind::TapeReadBit:
+      case OpKind::TapeReadTrip:
+      case OpKind::AdjAccum:
+      case OpKind::AdjZero:
+        return true;
+      default:
+        return false;
+    }
+  };
+  // Whether any non-Yield op in an op's regions is live.
+  std::function<bool(const Op&)> nested_live = [&](const Op& op) {
+    for (int k = 0; k < op.n_regions; ++k)
+      for (uint32_t oi : m.region(op, k).ops)
+        if (m.ops[oi].kind != OpKind::Yield && live_op[oi]) return true;
+    return false;
+  };
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    // Post-order would converge faster; the fixed point is the same.
+    for (uint32_t oi : info.ops) {
+      const Op& op = m.ops[oi];
+      if (live_op[oi] || op.kind == OpKind::Yield) continue;
+      bool live = root(op);
+      for (int k = 0; !live && k < op.n_out; ++k)
+        live = live_val[m.out(op, k).v] != 0;
+      if (!live && is_control(op.kind)) live = nested_live(op);
+      if (!live) continue;
+      live_op[oi] = 1;
+      changed = true;
+      for (int k = 0; k < op.n_in; ++k) live_val[m.in(op, k).v] = 1;
+      for (int r = 0; r < op.n_regions; ++r) {
+        const Op* y = yield_of(m, m.region(op, r));
+        for (int k = 0; y && k < y->n_in; ++k) live_val[m.in(*y, k).v] = 1;
+      }
+    }
+  }
+  for (uint32_t r : info.regions) {
+    std::vector<uint32_t>& ops = m.regions[r].ops;
+    ops.erase(std::remove_if(ops.begin(), ops.end(),
+                             [&](uint32_t oi) {
+                               return m.ops[oi].kind != OpKind::Yield &&
+                                      !live_op[oi];
+                             }),
+              ops.end());
+  }
+}
+
+void prune_adjoint_writes(Module& m, const FnInfo& info) {
+  for (uint32_t r : info.regions) {
+    std::vector<uint32_t>& ops = m.regions[r].ops;
+    ops.erase(std::remove_if(ops.begin(), ops.end(),
+                             [&](uint32_t oi) {
+                               const Op& op = m.ops[oi];
+                               if (op.kind == OpKind::AdjZero)
+                                 return !active(m, m.in(op, 0));
+                               if (op.kind != OpKind::AdjAccum) return false;
+                               switch ((AdjMode)op.sub) {
+                                 case AdjMode::BinaryRule:
+                                   return (op.aux >> 16) == 0;
+                                 case AdjMode::TernaryRule:
+                                   return (op.aux >> 16) == 0;
+                                 default:
+                                   return !active(m, m.in(op, 0));
+                               }
+                             }),
+              ops.end());
+  }
+}
+
+}  // namespace
+
+void run_cleanup_passes(Module& m, uint32_t fn_idx) {
+  compute_activity(m, fn_idx);
+  copy_propagate(m, fn_idx, analyze(m, fn_idx));
+  dead_code(m, fn_idx, analyze(m, fn_idx));
+  compute_activity(m, fn_idx);
+  prune_adjoint_writes(m, analyze(m, fn_idx));
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+
+namespace {
+uint32_t storage_root(const Module& m, uint32_t v) {
+  while (v < m.storage_of.size() && m.storage_of[v] != v) v = m.storage_of[v];
+  return v;
+}
+}  // namespace
+
+void layout_values(Module& m) {
+  const size_t nv = m.types.size();
+  for (size_t v = m.storage_of.size(); v < nv; ++v)
+    m.storage_of.push_back((uint32_t)v);
+  m.val_offset.assign(nv, -1);
+  int64_t n = 0;
+  for (size_t v = 0; v < nv; ++v)
+    if (storage_root(m, (uint32_t)v) == v) {
+      m.val_offset[v] = n;
+      n += m.types[v].size();
+    }
+  for (size_t v = 0; v < nv; ++v)
+    m.val_offset[v] = m.val_offset[storage_root(m, (uint32_t)v)];
+  m.n_vals = n;
+}
+
+// ---------------------------------------------------------------------------
+// Reverse AD
+
+namespace {
+
+using ValueMap = std::unordered_map<uint32_t, ValueId>;
+
+class ReverseAd {
+ public:
+  ReverseAd(Module& m, uint32_t fn_idx, AdOptions opt)
+      : m_(m), fn_idx_(fn_idx), opt_(opt), b_(m) {}
+
+  AdResult run();
+
+ private:
+  // --- analysis
+  void plan_in_place();
+  void plan_cells();
+  bool pullback(const Op& op) const;
+  void mark_reads(const Op& op);
+  void plan_saves();
+  bool plan_rev(uint32_t oi);
+  uint32_t cell_class(ValueId v) const {
+    uint32_t r = v.v;
+    while (uf_[r] != r) r = uf_[r];
+    return r;
+  }
+  bool same_cell(ValueId a, ValueId b) const {
+    return active(m_, a) && active(m_, b) && cell_class(a) == cell_class(b);
+  }
+  ValueId final_version(ValueId v) const {
+    while (overwriter_[v.v] != kNone) v = m_.out(m_.ops[overwriter_[v.v]]);
+    return v;
+  }
+  bool reads(const Op& op, uint8_t mask) const;
+
+  // --- Fwd
+  void clone_into(uint32_t src, uint32_t dst);
+
+  // --- Bwd
+  struct Transfer {
+    ValueId src, dst;
+  };
+  void gen_region(uint32_t r, const std::vector<Transfer>& transfers,
+                  ValueMap map);
+  void gen_op(uint32_t oi, ValueMap& map);
+  void gen_for(uint32_t oi, ValueMap& map);
+  void gen_while(uint32_t oi, ValueMap& map);
+  void gen_if(uint32_t oi, ValueMap& map);
+  void gen_kernel(const Op& op, ValueMap& map);
+  ValueId pv(const ValueMap& map, ValueId v) const {
+    auto it = map.find(v.v);
+    return it == map.end() ? v : it->second;
+  }
+  ValueId fresh(ValueId like) {
+    Type t = m_.type(like);
+    t.flags = 0;
+    return b_.new_value(t);
+  }
+  ValueId adj_read(ValueId v) {
+    return b_.emit1(OpKind::AdjRead, 0, {v}, [&] {
+      Type t = m_.type(v);
+      t.flags = 0;
+      return t;
+    }());
+  }
+  void accum(AdjMode mode, const std::vector<ValueId>& ins, uint32_t aux = 0,
+             uint8_t law = 0) {
+    b_.emit(OpKind::AdjAccum, (uint16_t)mode, ins, {}, aux, law, kEffect);
+  }
+  OpKind pop_kind(OpKind pop, OpKind read) const {
+    return opt_.multi_sweep ? read : pop;
+  }
+
+  Module& m_;
+  uint32_t fn_idx_;
+  AdOptions opt_;
+  Builder b_;
+  FnInfo info_;
+  std::vector<uint32_t> overwriter_;  // value -> in-place Insert
+  std::vector<uint8_t> in_place_, save_old_, scratch_push_, push_flag_;
+  std::vector<uint8_t> pb_, rev_, needed_;
+  std::vector<uint32_t> uf_;
+  std::vector<std::vector<ValueId>> saves_;  // per region
+  std::vector<std::vector<ValueId>> owned_;  // per region: one per class
+  std::vector<uint32_t> class_id_;           // per value
+};
+
+bool ReverseAd::reads(const Op& op, uint8_t mask) const {
+  switch (op.kind) {
+    case OpKind::Unary:
+      return (unary_reads((UnaryOp)op.sub) & mask) != 0;
+    case OpKind::Binary:
+      return (binary_reads((BinaryOp)op.sub) & mask) != 0;
+    case OpKind::Ternary:
+      return (mask & (kReadsA | kReadsB)) != 0;
+    case OpKind::Reduce:
+      return (reduce_reads((ReduceOp)op.sub) & mask) != 0;
+    default:
+      return false;
+  }
+}
+
+void ReverseAd::plan_in_place() {
+  const Function& fn = m_.functions[fn_idx_];
+  std::set<uint32_t> pinned;
+  for (ValueId p : fn.params) pinned.insert(p.v);
+  for (ValueId r : fn.results) pinned.insert(r.v);
+  for (uint32_t oi : info_.ops) {
+    const Op& op = m_.ops[oi];
+    if (op.kind != OpKind::Insert) continue;
+    const ValueId x = m_.in(op, 0), y = m_.out(op);
+    const uint32_t r = info_.op_region[oi];
+    if (pinned.count(x.v) || info_.def_region[x.v] != r ||
+        overwriter_[x.v] != kNone || m_.type(x).size() != m_.type(y).size())
+      continue;
+    if (info_.def_op[x.v] != kNone) {
+      const OpKind k = m_.ops[info_.def_op[x.v]].kind;
+      if (k == OpKind::Const || k == OpKind::Arg) continue;
+    }
+    bool ok = true;
+    for (const auto& u : info_.uses[x.v]) {
+      if (u.first == oi) {
+        ok = ok && u.second == 0;
+      } else {
+        ok = ok && info_.op_region[u.first] == r &&
+             info_.op_pos[u.first] < info_.op_pos[oi];
+      }
+    }
+    if (!ok) continue;
+    overwriter_[x.v] = oi;
+    in_place_[oi] = 1;
+    m_.storage_of[y.v] = storage_root(m_, x.v);
+  }
+}
+
+void ReverseAd::plan_cells() {
+  uf_.resize(m_.types.size());
+  for (size_t v = 0; v < uf_.size(); ++v) uf_[v] = (uint32_t)v;
+  auto unite = [&](ValueId a, ValueId b) {
+    if (!active(m_, a) || !active(m_, b)) return;
+    const uint32_t ra = cell_class(a), rb = cell_class(b);
+    if (ra != rb) uf_[std::max(ra, rb)] = std::min(ra, rb);
+  };
+  for (uint32_t oi : info_.ops) {
+    const Op& op = m_.ops[oi];
+    if (op.kind == OpKind::Copy) unite(m_.in(op, 0), m_.out(op));
+    if (op.kind == OpKind::Insert && in_place_[oi])
+      unite(m_.in(op, 0), m_.out(op));
+  }
+  Function& fn = m_.functions[fn_idx_];
+  class_id_.assign(m_.types.size(), kNone);
+  fn.val_to_adj_cell.assign(m_.types.size(), kNone);
+  fn.adj_cell_offset.clear();
+  std::map<uint32_t, uint32_t> class_owner;  // root -> owning region
+  int64_t offset = 0;
+  for (size_t v = 0; v < m_.types.size(); ++v) {
+    if (!info_.defined[v] || !active(m_, ValueId{(uint32_t)v})) continue;
+    const uint32_t root = cell_class(ValueId{(uint32_t)v});
+    if (class_id_[root] == kNone) {
+      class_id_[root] = (uint32_t)fn.adj_cell_offset.size();
+      fn.adj_cell_offset.push_back(offset);
+      offset += m_.types[root].size();
+    }
+    fn.val_to_adj_cell[v] = class_id_[root];
+    const uint32_t r = info_.def_region[v];
+    auto it = class_owner.find(root);
+    if (it == class_owner.end() ||
+        info_.region_depth[r] < info_.region_depth[it->second])
+      class_owner[root] = r;
+  }
+  fn.n_adj_cells = (uint32_t)fn.adj_cell_offset.size();
+  fn.n_adj = offset;
+  owned_.assign(m_.regions.size(), {});
+  for (const auto& co : class_owner)
+    owned_[co.second].push_back(ValueId{co.first});
+}
+
+bool ReverseAd::pullback(const Op& op) const {
+  auto act_in = [&](int k) { return active(m_, m_.in(op, k)); };
+  const bool out_act = op.n_out > 0 && active(m_, m_.out(op));
+  switch (op.kind) {
+    case OpKind::Unary:
+      return out_act && act_in(0) && unary_has_pullback((UnaryOp)op.sub);
+    case OpKind::Binary:
+      return out_act && (act_in(0) || act_in(1));
+    case OpKind::Ternary:
+      return out_act && (act_in(0) || act_in(1) || act_in(2));
+    case OpKind::Select:
+      return out_act && (act_in(1) || act_in(2));
+    case OpKind::Cast:
+      return out_act && act_in(0);
+    case OpKind::Copy:
+      return out_act && act_in(0) && !same_cell(m_.in(op, 0), m_.out(op));
+    case OpKind::Extract:
+    case OpKind::Gather:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+    case OpKind::Reduce:
+      return out_act && act_in(0);
+    case OpKind::Insert:
+    case OpKind::ScatterAdd:
+    case OpKind::Concat:
+      return out_act;
+    case OpKind::CallKernel: {
+      if (op.sub != (uint16_t)KernelCall::Forward) return false;
+      const KernelSite& s = m_.sites[op.aux];
+      bool any_out = false, any_in = false;
+      for (int k = 0; k < op.n_out; ++k) any_out |= active(m_, m_.out(op, k));
+      for (int k = 0; k < op.n_in; ++k) any_in |= act_in(k);
+      return s.backward != nullptr && any_out && any_in;
+    }
+    case OpKind::TargetAdd:
+      return act_in(0);
+    default:
+      return false;
+  }
+}
+
+void ReverseAd::mark_reads(const Op& op) {
+  auto need = [&](ValueId v) { needed_[v.v] = 1; };
+  switch (op.kind) {
+    case OpKind::Unary:
+    case OpKind::Binary:
+    case OpKind::Ternary:
+    case OpKind::Reduce:
+      for (int k = 0; k < op.n_in; ++k)
+        if (reads(op, k == 0 ? kReadsA : kReadsB)) need(m_.in(op, k));
+      if (reads(op, kReadsY)) need(m_.out(op));
+      break;
+    case OpKind::Select:
+      need(m_.in(op, 0));
+      break;
+    case OpKind::Extract:
+    case OpKind::Gather:
+    case OpKind::ScatterAdd:
+      for (int k = 1; k < op.n_in; ++k)
+        if (op.kind != OpKind::ScatterAdd || k == 1) need(m_.in(op, k));
+      break;
+    case OpKind::Insert:
+      for (int k = 1; k + 1 < op.n_in; ++k) need(m_.in(op, k));
+      break;
+    case OpKind::CallKernel: {
+      const KernelSite& s = m_.sites[op.aux];
+      uint8_t in_mask = (uint8_t)(s.primal_read_mask & 0x3Fu);
+      uint8_t out_mask = (uint8_t)(s.primal_read_mask >> 6);
+      if (s.primal_reads) {
+        const BackwardPrimalReads r = s.primal_reads(s.variant);
+        in_mask = r.input_mask;
+        out_mask = r.output_mask;
+      }
+      for (int k = 0; k < op.n_in; ++k)
+        if (in_mask & (1u << k)) need(m_.in(op, k));
+      for (int k = 0; k < op.n_out; ++k)
+        if (out_mask & (1u << k)) need(m_.out(op, k));
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+// Which values each looping region saves, and which in-place Inserts save
+// the elements they overwrite.
+void ReverseAd::plan_saves() {
+  for (uint32_t oi : info_.ops)
+    if (pb_[oi]) mark_reads(m_.ops[oi]);
+  // An overwritten container that some pullback reads is rebuilt in reverse
+  // from its successor, which must then be available too.
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (uint32_t oi : info_.ops) {
+      if (!in_place_[oi] || save_old_[oi]) continue;
+      const Op& op = m_.ops[oi];
+      if (!needed_[m_.in(op, 0).v]) continue;
+      save_old_[oi] = 1;
+      for (int k = 1; k + 1 < op.n_in; ++k) needed_[m_.in(op, k).v] = 1;
+      needed_[m_.out(op).v] = 1;
+      changed = true;
+    }
+  }
+  saves_.assign(m_.regions.size(), {});
+  for (uint32_t r : info_.regions) {
+    if (!info_.region_repeated[r]) continue;
+    std::set<uint32_t> seen;
+    auto add = [&](ValueId v) {
+      if (!needed_[v.v]) return;
+      const ValueId f = final_version(v);
+      if (seen.insert(f.v).second) saves_[r].push_back(f);
+    };
+    for (ValueId a : m_.regions[r].args) add(a);
+    for (uint32_t oi : m_.regions[r].ops) {
+      const Op& op = m_.ops[oi];
+      for (int k = 0; k < op.n_out; ++k) add(m_.out(op, k));
+    }
+  }
+}
+
+// Post-order: whether the op takes part in the reverse sweep, and the tape
+// pushes of loops and branches.
+bool ReverseAd::plan_rev(uint32_t oi) {
+  const Op& op = m_.ops[oi];
+  bool rev = pb_[oi] || save_old_[oi];
+  if (is_control(op.kind)) {
+    for (int r = 0; r < op.n_regions; ++r)
+      for (uint32_t inner : m_.region(op, r).ops) rev |= plan_rev(inner);
+    for (int k = 0; k < op.n_out; ++k) rev |= active(m_, m_.out(op, k));
+    for (int r = 0; r < op.n_regions; ++r)
+      for (ValueId a : m_.region(op, r).args) rev |= active(m_, a);
+    const bool repeated = info_.region_repeated[info_.op_region[oi]] != 0;
+    if (rev) {
+      if (op.kind == OpKind::While) {
+        push_flag_[oi] = 1;
+      } else if (op.kind == OpKind::If) {
+        push_flag_[oi] = repeated ? 1 : 0;
+      } else if (repeated) {
+        auto varies = [&](ValueId v) {
+          const uint32_t d = info_.def_region[v.v];
+          return d != kNone && info_.region_repeated[d];
+        };
+        push_flag_[oi] = varies(m_.in(op, 0)) || varies(m_.in(op, 1)) ? 1 : 0;
+      }
+    }
+  }
+  if (op.kind == OpKind::CallKernel && pb_[oi] &&
+      m_.sites[op.aux].scratch_len > 0)
+    scratch_push_[oi] = 1;
+  rev_[oi] = rev ? 1 : 0;
+  return rev;
+}
+
+void ReverseAd::clone_into(uint32_t src, uint32_t dst) {
+  m_.regions[dst].args = m_.regions[src].args;
+  const std::vector<uint32_t> ops = m_.regions[src].ops;
+  const bool repeated = info_.region_repeated[src] != 0;
+  auto push_saves = [&] {
+    if (repeated && !saves_[src].empty()) {
+      b_.set_region(dst);
+      b_.emit(OpKind::TapePushF64, 0, saves_[src], {}, 0, 0, kEffect);
+    }
+  };
+  bool yielded = false;
+  for (uint32_t oi : ops) {
+    Op op = m_.ops[oi];
+    if (op.kind == OpKind::Yield) {
+      push_saves();
+      yielded = true;
+      m_.regions[dst].ops.push_back(oi);
+      continue;
+    }
+    bool changed = false;
+    if (is_control(op.kind)) {
+      const uint32_t first = (uint32_t)m_.regions.size();
+      for (int r = 0; r < op.n_regions; ++r) m_.regions.emplace_back();
+      for (int r = 0; r < op.n_regions; ++r)
+        clone_into(op.first_region + (uint32_t)r, first + (uint32_t)r);
+      op.first_region = first;
+      if (push_flag_[oi])
+        op.law |= op.kind == OpKind::If ? kIfPushBit : kLoopPushTrip;
+      changed = true;
+    } else if (op.kind == OpKind::Insert && save_old_[oi]) {
+      op.law |= kInsertSaveOld;
+      changed = true;
+    } else if (op.kind == OpKind::CallKernel && scratch_push_[oi]) {
+      op.sub = (uint16_t)KernelCall::ForwardSaveScratch;
+      changed = true;
+    }
+    if (changed) {
+      m_.ops.push_back(op);
+      m_.regions[dst].ops.push_back((uint32_t)m_.ops.size() - 1);
+    } else {
+      m_.regions[dst].ops.push_back(oi);
+    }
+  }
+  if (!yielded) push_saves();
+}
+
+void ReverseAd::gen_region(uint32_t r, const std::vector<Transfer>& transfers,
+                           ValueMap map) {
+  const bool repeated = info_.region_repeated[r] != 0;
+  if (repeated && !saves_[r].empty()) {
+    std::vector<ValueId> outs;
+    for (ValueId v : saves_[r]) outs.push_back(fresh(v));
+    b_.emit(pop_kind(OpKind::TapePopF64, OpKind::TapeReadF64), 0, {}, outs, 0,
+            0, kEffect);
+    for (size_t k = 0; k < outs.size(); ++k) map[saves_[r][k].v] = outs[k];
+  }
+  std::set<uint32_t> carried;
+  std::vector<std::pair<ValueId, ValueId>> pending;
+  for (const Transfer& t : transfers) {
+    if (!active(m_, t.src) || !active(m_, t.dst)) continue;
+    if (cell_class(t.src) == cell_class(t.dst)) {
+      carried.insert(cell_class(t.src));
+      continue;
+    }
+    pending.push_back({t.dst, adj_read(t.src)});
+  }
+  if (repeated)
+    for (ValueId v : owned_[r])
+      if (!carried.count(cell_class(v)))
+        b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
+  for (const auto& p : pending) accum(AdjMode::Whole, {p.first, p.second});
+  // A copy: emitting the reverse grows m_.regions.
+  const std::vector<uint32_t> ops = m_.regions[r].ops;
+  for (size_t k = ops.size(); k-- > 0;)
+    if (rev_[ops[k]]) gen_op(ops[k], map);
+}
+
+void ReverseAd::gen_op(uint32_t oi, ValueMap& map) {
+  const Op op = m_.ops[oi];
+  auto in = [&](int k) { return m_.in(op, k); };
+  auto act = [&](ValueId v) { return active(m_, v); };
+  auto P = [&](ValueId v) { return pv(map, v); };
+  switch (op.kind) {
+    case OpKind::For:
+      gen_for(oi, map);
+      return;
+    case OpKind::While:
+      gen_while(oi, map);
+      return;
+    case OpKind::If:
+      gen_if(oi, map);
+      return;
+    case OpKind::CallKernel:
+      gen_kernel(op, map);
+      return;
+    case OpKind::TargetAdd:
+      accum(AdjMode::Lp, {in(0)});
+      return;
+    default:
+      break;
+  }
+  const ValueId y = m_.out(op);
+  if (op.kind == OpKind::Insert) {
+    const ValueId x = in(0), v = in(op.n_in - 1);
+    std::vector<ValueId> idx;
+    for (int k = 1; k + 1 < op.n_in; ++k) idx.push_back(P(in(k)));
+    if (pb_[oi]) {
+      const bool shared = same_cell(x, y);
+      if (act(v)) {
+        std::vector<ValueId> ins{v, y};
+        ins.insert(ins.end(), idx.begin(), idx.end());
+        accum(AdjMode::InsertPull, ins);
+      } else if (shared || act(x)) {
+        std::vector<ValueId> ins{y};
+        ins.insert(ins.end(), idx.begin(), idx.end());
+        b_.emit(OpKind::AdjZero, 0, ins, {}, 0, 0, kEffect);
+      }
+      if (act(x) && !shared) accum(AdjMode::Whole, {x, adj_read(y)});
+    }
+    if (save_old_[oi]) {
+      const bool multi = idx.size() == 1 && m_.type(idx[0]).rank >= 1;
+      const Type old_t =
+          multi ? Type::vec((int32_t)m_.type(idx[0]).size()) : Type::scalar();
+      const ValueId old = b_.new_value(old_t);
+      b_.emit(pop_kind(OpKind::TapePopF64, OpKind::TapeReadF64), 0, {}, {old},
+              0, 0, kEffect);
+      std::vector<ValueId> ins{P(y)};
+      ins.insert(ins.end(), idx.begin(), idx.end());
+      ins.push_back(old);
+      map[x.v] = b_.emit1(OpKind::Insert, 0, ins, [&] {
+        Type t = m_.type(x);
+        t.flags = 0;
+        return t;
+      }());
+    }
+    return;
+  }
+  if (!pb_[oi]) return;
+  const ValueId seed = adj_read(y);
+  auto val = [&](ValueId v, bool read) { return read ? P(v) : v; };
+  switch (op.kind) {
+    case OpKind::Unary:
+      accum(AdjMode::UnaryRule,
+            {in(0), val(in(0), reads(op, kReadsA)), val(y, reads(op, kReadsY)),
+             seed},
+            op.sub);
+      return;
+    case OpKind::Binary: {
+      const uint32_t aux = (uint32_t)op.sub | (act(in(0)) ? 1u << 16 : 0u) |
+                           (act(in(1)) ? 1u << 17 : 0u);
+      accum(AdjMode::BinaryRule,
+            {in(0), in(1), val(in(0), reads(op, kReadsA)),
+             val(in(1), reads(op, kReadsB)), val(y, reads(op, kReadsY)), seed},
+            aux, op.law);
+      return;
+    }
+    case OpKind::Ternary: {
+      const uint32_t aux = (uint32_t)op.sub | (act(in(0)) ? 1u << 16 : 0u) |
+                           (act(in(1)) ? 1u << 17 : 0u) |
+                           (act(in(2)) ? 1u << 18 : 0u);
+      accum(AdjMode::TernaryRule,
+            {in(0), in(1), in(2), P(in(0)), P(in(1)), P(in(2)), y, seed}, aux,
+            op.law);
+      return;
+    }
+    case OpKind::Select:
+      if (act(in(1))) accum(AdjMode::SelectRoute, {in(1), P(in(0)), seed}, 1);
+      if (act(in(2))) accum(AdjMode::SelectRoute, {in(2), P(in(0)), seed}, 0);
+      return;
+    case OpKind::Cast:
+    case OpKind::Copy:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+      accum(AdjMode::Whole, {in(0), seed});
+      return;
+    case OpKind::Extract: {
+      std::vector<ValueId> ins{in(0), seed};
+      for (int k = 1; k < op.n_in; ++k) ins.push_back(P(in(k)));
+      accum(AdjMode::Index, ins);
+      return;
+    }
+    case OpKind::Gather:
+      accum(AdjMode::Scatter, {in(0), seed, P(in(1))}, 0, kDescending);
+      return;
+    case OpKind::ScatterAdd:
+      if (act(in(0))) accum(AdjMode::Whole, {in(0), seed});
+      if (act(in(2))) accum(AdjMode::GatherFrom, {in(2), seed, P(in(1))});
+      return;
+    case OpKind::Concat: {
+      uint32_t offset = 0;
+      for (int k = 0; k < op.n_in; ++k) {
+        if (act(in(k))) accum(AdjMode::Slice, {in(k), seed}, offset);
+        offset += (uint32_t)m_.type(in(k)).size();
+      }
+      return;
+    }
+    case OpKind::Reduce:
+      accum(AdjMode::ReduceRule,
+            {in(0), val(in(0), reads(op, kReadsA)), val(y, reads(op, kReadsY)),
+             seed},
+            op.sub);
+      return;
+    default:
+      throw std::logic_error("StanLIR: no pullback for this op");
+  }
+}
+
+void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
+  const KernelSite& s = m_.sites[op.aux];
+  uint8_t in_mask = (uint8_t)(s.primal_read_mask & 0x3Fu);
+  uint8_t out_mask = (uint8_t)(s.primal_read_mask >> 6);
+  if (s.primal_reads) {
+    const BackwardPrimalReads r = s.primal_reads(s.variant);
+    in_mask = r.input_mask;
+    out_mask = r.output_mask;
+  }
+  std::vector<ValueId> ins;
+  for (int k = 0; k < op.n_in; ++k) ins.push_back(m_.in(op, k));
+  for (int k = 0; k < op.n_in; ++k)
+    ins.push_back((in_mask >> k) & 1u ? pv(map, m_.in(op, k)) : m_.in(op, k));
+  for (int k = 0; k < op.n_out; ++k) ins.push_back(m_.out(op, k));
+  for (int k = 0; k < op.n_out; ++k)
+    ins.push_back((out_mask >> k) & 1u ? pv(map, m_.out(op, k))
+                                       : m_.out(op, k));
+  const KernelCall call =
+      opt_.multi_sweep ? KernelCall::BackwardRead : KernelCall::BackwardPop;
+  b_.emit(OpKind::CallKernel, (uint16_t)call, ins, {}, op.aux, (uint8_t)op.n_in,
+          kEffect | kMayThrow);
+}
+
+// The values of a region's Yield, copied: emission grows m_.ops.
+std::vector<ValueId> yield_values(const Module& m, uint32_t r) {
+  std::vector<ValueId> out;
+  const Op* y = yield_of(m, m.regions[r]);
+  for (int k = 0; y && k < y->n_in; ++k) out.push_back(m.in(*y, k));
+  return out;
+}
+
+void ReverseAd::gen_for(uint32_t oi, ValueMap& map) {
+  const Op op = m_.ops[oi];
+  const uint32_t body_idx = op.first_region;
+  const std::vector<ValueId> all_args = m_.regions[body_idx].args;
+  const std::vector<ValueId> args(all_args.begin() + 1, all_args.end());
+  const std::vector<ValueId> yields = yield_values(m_, body_idx);
+  const int n = op.n_out;
+  ValueId trip;
+  if (push_flag_[oi]) {
+    trip = b_.new_value(Type::scalar(Elem::I32));
+    b_.emit(pop_kind(OpKind::TapePopTrip, OpKind::TapeReadTrip), 0, {}, {trip},
+            0, 0, kEffect);
+  } else {
+    trip = b_.binary(BinaryOp::TripCount, pv(map, m_.in(op, 0)),
+                     pv(map, m_.in(op, 1)));
+  }
+  for (int k = 0; k < n; ++k) {
+    const ValueId a = args[(size_t)k], o = m_.out(op, k);
+    if (!active(m_, a)) continue;
+    if (active(m_, o))
+      accum(AdjMode::Assign, {a, adj_read(o)});
+    else
+      b_.emit(OpKind::AdjZero, 0, {a}, {}, 0, 0, kEffect);
+  }
+  const uint32_t parent = b_.current_region();
+  const uint32_t rr = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  b_.set_region(rr);
+  std::vector<Transfer> tr;
+  for (int k = 0; k < n; ++k)
+    tr.push_back({args[(size_t)k], yields[(size_t)k]});
+  gen_region(body_idx, tr, map);
+  b_.emit(OpKind::Yield, 0, {}, {});
+  b_.set_region(parent);
+  b_.emit(OpKind::For, 0, {trip}, {}, 0, kForReverse, 0, 1, rr);
+  for (int k = 0; k < n; ++k) {
+    const ValueId init = m_.in(op, 2 + k), a = args[(size_t)k];
+    if (active(m_, init) && active(m_, a))
+      accum(AdjMode::Whole, {init, adj_read(a)});
+  }
+}
+
+void ReverseAd::gen_while(uint32_t oi, ValueMap& map) {
+  const Op op = m_.ops[oi];
+  const uint32_t rb = op.first_region, ra = op.first_region + 1;
+  const std::vector<ValueId> bargs = m_.regions[rb].args;
+  const std::vector<ValueId> aargs = m_.regions[ra].args;
+  const std::vector<ValueId> yb = yield_values(m_, rb);  // (c, forwarded..)
+  const std::vector<ValueId> ya = yield_values(m_, ra);
+  const ValueId n = b_.new_value(Type::scalar(Elem::I32));
+  b_.emit(pop_kind(OpKind::TapePopTrip, OpKind::TapeReadTrip), 0, {}, {n}, 0, 0,
+          kEffect);
+  // Bwd(before_n) first: its forwarded values carry the results' adjoints.
+  std::vector<Transfer> to_fwd, from_after, to_after;
+  for (int j = 0; j < op.n_out; ++j)
+    to_fwd.push_back({m_.out(op, j), yb[(size_t)j + 1]});
+  gen_region(rb, to_fwd, map);
+  for (int k = 0; k < op.n_in; ++k)
+    to_after.push_back({bargs[(size_t)k], ya[(size_t)k]});
+  for (int j = 0; j < op.n_out; ++j)
+    from_after.push_back({aargs[(size_t)j], yb[(size_t)j + 1]});
+  // Then Bwd(after_i) and Bwd(before_i) for i = n - 1 down to 0.
+  const uint32_t parent = b_.current_region();
+  const uint32_t rr = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  b_.set_region(rr);
+  gen_region(ra, to_after, map);
+  gen_region(rb, from_after, map);
+  b_.emit(OpKind::Yield, 0, {}, {});
+  b_.set_region(parent);
+  b_.emit(OpKind::For, 0, {n}, {}, 0, kForReverse, 0, 1, rr);
+  for (int k = 0; k < op.n_in; ++k) {
+    const ValueId init = m_.in(op, k), a = bargs[(size_t)k];
+    if (active(m_, init) && active(m_, a))
+      accum(AdjMode::Whole, {init, adj_read(a)});
+  }
+}
+
+void ReverseAd::gen_if(uint32_t oi, ValueMap& map) {
+  const Op op = m_.ops[oi];
+  ValueId c;
+  if (push_flag_[oi]) {
+    c = b_.new_value(Type::scalar(Elem::I1));
+    b_.emit(pop_kind(OpKind::TapePopBit, OpKind::TapeReadBit), 0, {}, {c}, 0, 0,
+            kEffect);
+  } else {
+    c = pv(map, m_.in(op, 0));
+  }
+  const uint32_t parent = b_.current_region();
+  const uint32_t rt = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  m_.regions.emplace_back();
+  for (int br = 0; br < 2; ++br) {
+    const uint32_t src = op.first_region + (uint32_t)br;
+    const std::vector<ValueId> y = yield_values(m_, src);
+    std::vector<Transfer> tr;
+    for (int k = 0; k < op.n_out; ++k)
+      tr.push_back({m_.out(op, k), y[(size_t)k]});
+    b_.set_region(rt + (uint32_t)br);
+    gen_region(src, tr, map);
+    b_.emit(OpKind::Yield, 0, {}, {});
+  }
+  b_.set_region(parent);
+  b_.emit(OpKind::If, 0, {c}, {}, 0, 0, 0, 2, rt);
+}
+
+AdResult ReverseAd::run() {
+  info_ = analyze(m_, fn_idx_);
+  const size_t nv = m_.types.size(), no = m_.ops.size();
+  for (size_t v = m_.storage_of.size(); v < nv; ++v)
+    m_.storage_of.push_back((uint32_t)v);
+  overwriter_.assign(nv, kNone);
+  needed_.assign(nv, 0);
+  in_place_.assign(no, 0);
+  save_old_.assign(no, 0);
+  scratch_push_.assign(no, 0);
+  push_flag_.assign(no, 0);
+  pb_.assign(no, 0);
+  rev_.assign(no, 0);
+  plan_in_place();
+  plan_cells();
+  for (uint32_t oi : info_.ops) pb_[oi] = pullback(m_.ops[oi]) ? 1 : 0;
+  plan_saves();
+  const Function src = m_.functions[fn_idx_];
+  for (uint32_t oi : m_.regions[src.body].ops) plan_rev(oi);
+
+  // Fwd: the same program with the tape pushes.
+  AdResult res;
+  const uint32_t fwd_body = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  clone_into(src.body, fwd_body);
+  Function fwd = src;
+  fwd.role = FunctionRole::Fwd;
+  fwd.body = fwd_body;
+  fwd.multi_sweep = opt_.multi_sweep;
+  res.fwd_fn = (uint32_t)m_.functions.size();
+  m_.functions.push_back(fwd);
+
+  // Bwd.
+  res.bwd_fn = b_.begin_function(FunctionRole::Bwd);
+  gen_region(src.body, {}, {});
+  {
+    Function& bwd = m_.functions[res.bwd_fn];
+    const Function& s = m_.functions[fn_idx_];
+    bwd.multi_sweep = opt_.multi_sweep;
+    bwd.n_adj_cells = s.n_adj_cells;
+    bwd.val_to_adj_cell = s.val_to_adj_cell;
+    bwd.adj_cell_offset = s.adj_cell_offset;
+    bwd.n_adj = s.n_adj;
+    bwd.val_to_adj_cell.resize(m_.types.size(), kNone);
+    m_.functions[res.fwd_fn].val_to_adj_cell = bwd.val_to_adj_cell;
+  }
+  layout_values(m_);
+  return res;
+}
+
+}  // namespace
+
+AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
+  if (opt.run_cleanup)
+    run_cleanup_passes(m, fn_idx);
+  else
+    compute_activity(m, fn_idx);
+  ReverseAd ad(m, fn_idx, opt);
+  return ad.run();
+}
+
+// ---------------------------------------------------------------------------
+// SLR1
+
+namespace {
+
+class Writer {
+ public:
+  void u8(uint8_t x) { out.push_back(x); }
+  void u16(uint16_t x) { le(x, 2); }
+  void u32(uint32_t x) { le(x, 4); }
+  void i32(int32_t x) { le((uint32_t)x, 4); }
+  void u64(uint64_t x) { le(x, 8); }
+  void i64(int64_t x) { le((uint64_t)x, 8); }
+  void f64(double x) {
+    uint64_t b;
+    std::memcpy(&b, &x, sizeof b);
+    u64(b);
+  }
+  void str(const std::string& s) {
+    u32((uint32_t)s.size());
+    out.insert(out.end(), s.begin(), s.end());
+  }
+  std::vector<uint8_t> out;
+
+ private:
+  void le(uint64_t x, int n) {
+    for (int k = 0; k < n; ++k) out.push_back((uint8_t)(x >> (8 * k)));
+  }
+};
+
+}  // namespace
+
+std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
+                                    uint32_t bwd_fn, uint32_t wa_fn,
+                                    uint32_t jvp_fn) {
+  if (m.val_offset.size() != m.types.size())
+    throw std::logic_error("StanLIR: call layout_values before serializing");
+  Writer w;
+  w.u32(STANLI_SLR1_MAGIC);
+  w.u32(STANLI_SLR1_VERSION);
+  w.u32(STANLI_JIT_ABI_VERSION);
+  const uint32_t entries[STANLI_JIT_ENTRY_COUNT] = {fwd_fn, bwd_fn, wa_fn,
+                                                    jvp_fn};
+  w.u32(STANLI_JIT_ENTRY_COUNT);
+  for (uint32_t e : entries) w.u32(e);
+  const stanli_jit_frame_offsets off = make_frame_offsets();
+  static_assert(sizeof(off) % sizeof(uint32_t) == 0, "offsets are uint32s");
+  uint32_t words[sizeof(off) / sizeof(uint32_t)];
+  std::memcpy(words, &off, sizeof off);
+  w.u32((uint32_t)(sizeof(off) / sizeof(uint32_t)));
+  for (uint32_t x : words) w.u32(x);
+
+  w.u32((uint32_t)m.types.size());
+  for (size_t v = 0; v < m.types.size(); ++v) {
+    const Type& t = m.types[v];
+    w.u8((uint8_t)t.elem);
+    w.u8(t.rank);
+    w.u8(t.layout);
+    w.u8(t.flags);
+    w.u8((uint8_t)t.size_class);
+    for (int32_t d : t.dims) w.i32(d);
+    w.i64(m.val_offset[v]);
+  }
+  w.i64(m.n_vals);
+  w.u32((uint32_t)m.ops.size());
+  for (const Op& op : m.ops) {
+    w.u16((uint16_t)op.kind);
+    w.u16(op.sub);
+    w.u8(op.law);
+    w.u8(op.flags);
+    w.u16(op.n_in);
+    w.u16(op.n_out);
+    w.u16(op.n_regions);
+    w.u32(op.first_in);
+    w.u32(op.first_out);
+    w.u32(op.first_region);
+    w.u32(op.aux);
+  }
+  w.u32((uint32_t)m.operands.size());
+  for (ValueId v : m.operands) w.u32(v.v);
+  w.u32((uint32_t)m.regions.size());
+  for (const Region& r : m.regions) {
+    w.u32((uint32_t)r.args.size());
+    for (ValueId a : r.args) w.u32(a.v);
+    w.u32((uint32_t)r.ops.size());
+    for (uint32_t oi : r.ops) w.u32(oi);
+  }
+  w.u32((uint32_t)m.functions.size());
+  for (const Function& f : m.functions) {
+    w.u32(f.body);
+    w.u8((uint8_t)f.role);
+    w.u8(f.multi_sweep ? 1 : 0);
+    w.u32((uint32_t)f.params.size());
+    for (ValueId p : f.params) w.u32(p.v);
+    w.u32((uint32_t)f.results.size());
+    for (ValueId r : f.results) w.u32(r.v);
+    w.i64(f.n_adj);
+    w.u32(f.n_adj_cells);
+    for (int64_t o : f.adj_cell_offset) w.i64(o);
+    w.u32((uint32_t)f.val_to_adj_cell.size());
+    for (uint32_t c : f.val_to_adj_cell) w.u32(c);
+  }
+  w.u32((uint32_t)m.pool.size());
+  for (double x : m.pool) w.f64(x);
+  w.u32((uint32_t)m.sites.size());
+  for (const KernelSite& s : m.sites) {
+    w.u16(s.opcode);
+    w.u8(s.variant);
+    w.u8(s.unit_seed ? 1 : 0);
+    w.u8(s.n_in);
+    w.u8(s.backward ? 1 : 0);
+    w.u8(s.stateful ? 1 : 0);
+    w.u8(s.may_throw ? 1 : 0);
+    uint8_t in_mask = (uint8_t)(s.primal_read_mask & 0x3Fu);
+    uint8_t out_mask = (uint8_t)(s.primal_read_mask >> 6);
+    if (s.primal_reads) {
+      const BackwardPrimalReads r = s.primal_reads(s.variant);
+      in_mask = r.input_mask;
+      out_mask = r.output_mask;
+    }
+    w.u8(in_mask);
+    w.u8(out_mask);
+    w.i64(s.scratch_len);
+    w.u32((uint32_t)s.idata.size());
+    for (int32_t x : s.idata) w.i32(x);
+  }
+  w.u32((uint32_t)m.messages.size());
+  for (const std::string& s : m.messages) w.str(s);
+  return std::move(w.out);
+}
+
+}  // namespace ir
+}  // namespace stanli
