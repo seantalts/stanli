@@ -259,22 +259,26 @@ void check_family(int family, const Desc& a, const Desc* b, bool glm) {
 
 // Bernoulli-logit at theta for both outcomes at once, from one exp and one
 // log1p: the log probabilities of a success and of a failure, and the
-// partials of each. Stan's cutoffs at |theta| = 20 are kept; inside them
-// log1p(exp(theta)) is taken as log1p(exp(-theta)) + theta, which is the
-// same number up to rounding.
+// partials of each. Stan Math drops exp(-|theta|) beyond |theta| = 20, which
+// is up to 1e7 ULP off; the uncollapsed kernel (densities_lpmf.cpp) keeps it,
+// and so does this. With e = exp(-|theta|), which never overflows,
+// log1p(exp(|theta|)) is |theta| + log1p(e), so every value and partial is
+// formed without cancellation for any theta. Infinities give Stan Math's
+// values, and a NaN goes through every field.
 struct Logit {
   double success, failure, d_success, d_failure;
 };
 Logit logit_at(double theta) {
-  const double e = std::exp(-theta);  // also carries a NaN through
-  if (theta > 20.0) return {-e, -theta, e, -1.0};
-  if (theta < -20.0) {
-    const double r = std::exp(theta);
-    return {theta, -r, 1.0, -r};
+  if (theta >= 0) {
+    const double e = std::exp(-theta);
+    const double l = std::log1p(e);
+    const double p = 1.0 / (1.0 + e);  // the probability of a success
+    return {-l, -(l + theta), e * p, -p};
   }
+  const double e = std::exp(theta);  // theta < 0, or NaN
   const double l = std::log1p(e);
-  const double p = 1.0 / (1.0 + e);
-  return {-l, -(l + theta), e * p, -p};
+  const double q = 1.0 / (1.0 + e);  // the probability of a failure
+  return {theta - l, -l, q, -e * q};
 }
 
 // See collapse.hpp for the layout. Each family's value is Stan's density

@@ -194,7 +194,9 @@ struct HmmGraph {
 // of its elements are ever read. What it does change is what the ops
 // COPY -- each SET_INDEX rewrites the whole vector -- which is the shape
 // the cost estimate is looking for (test_vector_copies_carved).
-static HmmGraph build_hmm(int T, int W = 2) {
+// `cdf` adds normal_lcdf(y | mu[k], sigma) beside each density, as a
+// truncated or censored observation would.
+static HmmGraph build_hmm(int T, int W = 2, bool cdf = false) {
   HmmGraph h;
   Graph& g = h.g;
   const int gp0 = g.add_slot(W, true);  // initial log-state
@@ -225,8 +227,17 @@ static HmmGraph build_hmm(int T, int W = 2) {
       const int id =
           stanli::testutil::add_density(g, OP_NORMAL_LPDF, {y, mk, sigma}, em);
       g.ops[id].variant = 0x06;  // y data, mu/sigma active; propto OFF
-      const int nk = g.add_slot(1, false);
+      int nk = g.add_slot(1, false);
       g.add_op(OP_ADD, {s0, em}, nk);
+      if (cdf) {
+        const int c = g.add_slot(1, false);
+        const int cid =
+            stanli::testutil::add_density(g, OP_NORMAL_LCDF, {y, mk, sigma}, c);
+        g.ops[cid].variant = 0x06;
+        const int both = g.add_slot(1, false);
+        g.add_op(OP_ADD, {nk, c}, both);
+        nk = both;
+      }
       const int dst = g.add_slot(W, false);
       // The first step fills the zero template (absorbed as a constant);
       // later steps overwrite the previous step's state, which is what a
@@ -2991,6 +3002,33 @@ static void test_density_mask_data_argument() {
   expect_eq("mask: data outcome dropped", wrong, 0);
 }
 
+// A distribution function in a carved island runs as a call to the graph's
+// kernel, evaluated once, not as a density instruction whose adjoint would
+// evaluate it a second time. The densities beside it stay instructions.
+static void test_distribution_function_is_a_call() {
+  HmmGraph h = build_hmm(8, 2, true);
+  Graph ref = h.g;
+  const std::vector<double> want = run_grad(std::move(ref), h.fills);
+  expect("cdf: carved", carve_islands(h.g, h.fills, h.terms, {}) == 1);
+  int calls = 0, cdf_calls = 0, densities = 0;
+  for (const Op& op : h.g.ops) {
+    if (op.opcode != OP_ISLAND) continue;
+    const auto* prog = static_cast<const IslandProg*>(op.udata);
+    for (const auto& I : prog->code) densities += I.code == Program::DENSITY;
+    for (const auto& call : prog->calls) {
+      ++calls;
+      cdf_calls += call.opcode == OP_NORMAL_LCDF;
+    }
+  }
+  expect_eq("cdf: one call per distribution function", cdf_calls, 16);
+  expect_eq("cdf: no other calls", calls, 16);
+  expect_eq("cdf: the densities stay instructions", densities, 16);
+  const std::vector<double> got = run_grad(std::move(h.g), h.fills);
+  expect("cdf: sizes", got.size() == want.size());
+  for (size_t i = 0; i < want.size() && i < got.size(); ++i)
+    expect_close("cdf island v" + std::to_string(i), got[i], want[i]);
+}
+
 // STANLI_NO_DENSITY_MASK restores the all-active binding. ab_corpus.py's A
 // side is built out of switches like this one.
 static void test_density_mask_env_disable() {
@@ -4445,6 +4483,7 @@ int main() {
   test_density_mask_data_argument();
   test_density_mask_env_disable();
   test_density_mask_gradient_identical();
+  test_distribution_function_is_a_call();
 
   test_unsetenv("STANLI_ISLAND_ALWAYS");
   test_live_in_activity();

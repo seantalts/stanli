@@ -2292,11 +2292,22 @@ struct Rewriter : History {
     }
     const Op w = g.ops[(size_t)q];  // a copy: emitting grows the graph
     if (w.out != s) return fallback(s, which);
+    // Re-emitting an elementwise op or a matvec at the kept elements does
+    // its work once per kept element. Where they outnumber the elements of
+    // s, so that some repeat, s is shorter than the rows: gathering it costs
+    // less and is not a fallback. At equal length the two cost the same,
+    // and re-emitting keeps the chain beside the density and lets the
+    // original die. A gather or a slice composes its indices for free and
+    // is still followed.
+    const Shape shape = classify(g, w);
+    if ((shape == Shape::kElementwise || shape == Shape::kMatvec) &&
+        (int64_t)which.size() > len(s))
+      return gather(s, which);
     // An input the writer read must still hold that value at p.
     const auto holds = [&](int in) {
       return in != s && !written_in(in, (size_t)q + 1, p);
     };
-    switch (classify(g, w)) {
+    switch (shape) {
       case Shape::kElementwise: {
         for (int j = 0; j < w.n_in; ++j)
           if (!holds(w.in[j])) return fallback(s, which);

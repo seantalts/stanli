@@ -4267,6 +4267,77 @@ static void test_fast_prices_shared_density_duplicates() {
          distinct.regions == 1 && ops.back() < 44 * 3);
 }
 
+// Lanes that read a few shared parameter rows, as a regression's
+// observation loop reads b[j] and sigma[j] for each of K states: lane l
+// takes SLICE(b, 4 * (l % 3)), dots it with its own data row, takes
+// INDEX(sigma, l % 3) and stores normal_lpdf(y_l | dot, sigma) into element
+// l of a vector the target sums. The reads repeat three values, so fast
+// mode's CSE would leave three scalar reads, but every lane still runs its
+// own dot product and density. Fusing replaces the reads with one gather
+// each, which the price already charges, so the repeats are no reason to
+// stay scalar in either mode.
+static Graph shared_row_lanes(int L, Fills& fills, std::vector<int>& terms) {
+  Graph g;
+  const int b = g.add_slot(12, true);
+  const int sigma = g.add_slot(3, true);
+  const int base = g.add_slot(L, false);
+  fills.emplace_back(base, std::vector<double>((size_t)L, 0.0));
+  const int lik = g.add_slot(L, false);
+  for (int l = 0; l < L; ++l) {
+    const int u = g.add_slot(4, false);
+    fills.emplace_back(u, std::vector<double>{0.1 * (l % 7), -0.3 + 0.01 * l,
+                                              0.5, 0.2 * (l % 5) - 0.4});
+    const int y = g.add_slot(1, false);
+    fills.emplace_back(y, std::vector<double>{0.05 * (l % 11) - 0.25});
+    const int row = g.add_slot(4, false);
+    g.add_op(OP_SLICE, {b}, row, {4 * (l % 3)});
+    const int dot = g.add_slot(1, false);
+    g.add_op(OP_DOT, {u, row}, dot);
+    const int sd = g.add_slot(1, false);
+    g.add_op(OP_INDEX, {sigma}, sd, {l % 3});
+    const int lp = g.add_slot(1, false);
+    g.add_op(OP_NORMAL_LPDF, {y, dot, sd}, lp);
+    g.ops.back().variant = 0x06u;
+    g.add_op(l == 0 ? OP_SET_INDEX : OP_SET_INDEX_INPLACE,
+             {l == 0 ? base : lik, lp}, lik, {l});
+  }
+  const int total = g.add_slot(1, false);
+  g.add_op(OP_SUM_VEC, {lik}, total);
+  terms.push_back(total);
+  return g;
+}
+
+static void test_shared_row_reads_fuse_in_both_modes() {
+  const int L = 300;
+  for (const bool fast : {false, true}) {
+    Fills fills;
+    std::vector<int> terms;
+    Graph g = shared_row_lanes(L, fills, terms);
+    // reroll adds fills for the slots it creates, which the original graph
+    // does not have: the reference keeps the fills it was built with.
+    Graph ref = g;
+    const Fills ref_fills = fills;
+    std::vector<int> ref_terms = terms;
+    const RerollStats st = reroll(g, fills, terms, {}, fast);
+    expect(fast ? "fast mode fuses lanes reading shared parameter rows"
+                : "default mode fuses lanes reading shared parameter rows",
+           st.regions == 1 && g.ops.size() < (size_t)L);
+    const auto at = [](int64_t i) { return 0.4 + 0.1 * (double)(i % 5); };
+    testutil::reduce_into_result(g, terms);
+    testutil::reduce_into_result(ref, ref_terms);
+    const std::vector<double> got = testutil::run_grad(std::move(g), fills, at);
+    const std::vector<double> want =
+        testutil::run_grad(std::move(ref), ref_fills, at);
+    bool same = got.size() == want.size() && !got.empty();
+    for (size_t k = 0; same && k < got.size(); ++k)
+      same = std::abs(got[k] - want[k]) <=
+             1e-12 * std::max(1.0, std::abs(want[k]));
+    expect(fast ? "fast shared-row fusion keeps value and gradient"
+                : "default shared-row fusion keeps value and gradient",
+           same);
+  }
+}
+
 static void test_ordered_probit_reroll() {
   // Shared cutpoints: L lanes of {INDEX(mu, n); ORDERED_PROBIT_LPMF(y_n |
   // mu[n], cuts)} fuse into one vectorized OP_ORDERED_PROBIT_LPMF op.
@@ -4489,6 +4560,7 @@ int main() {
   test_sub_min_lanes_linear_and_preserves_fusions();
   test_reject_between_lanes_stays();
   test_fast_prices_shared_density_duplicates();
+  test_shared_row_reads_fuse_in_both_modes();
   test_fast_fuses_shared_parameter();
   test_shared_gradient_source_order();
   test_opaque_payload_not_hoisted();

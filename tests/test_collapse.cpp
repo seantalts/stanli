@@ -147,6 +147,71 @@ static void test_gathered_predictor() {
   expect_true("gather: same log density and gradient", c.same_values);
 }
 
+// The rows outnumber the elements their predictor is gathered from: 32
+// groups of observations each read one of four transformed parameters. The
+// transform stays at four elements and is gathered, rather than evaluated
+// again once per group.
+static void test_expanding_gather_reads_the_short_vector() {
+  const int n = 64, params = 4;
+  Model m;
+  const int raw = m.g.add_slot(params, true);
+  const int k = m.g.add_slot(params, false);
+  m.g.add_op(OP_EXPV, {raw}, k);
+  std::vector<int> which, outcome;
+  std::vector<double> x;
+  for (int i = 0; i < n; ++i) {
+    which.push_back((i / 2) % params);
+    x.push_back(0.1 * (double)(i / 2) - 1.0);
+    outcome.push_back(i % 2);
+  }
+  const int gathered = m.g.add_slot(n, false);
+  m.g.add_op(OP_GATHER, {k}, gathered, which);
+  const int eta = m.g.add_slot(n, false);
+  m.g.add_op(OP_MUL, {gathered, data_slot(m, x)}, eta);
+  const int lp = m.g.add_slot(1, false);
+  m.g.add_op(OP_BERNOULLI_LOGIT_LPMF, {eta}, lp, outcome);
+  m.g.ops.back().variant = 1;
+  m.terms = {lp};
+  const Collapsed c = collapse(m);
+  const Graph& g = c.model.g;
+  expect_true("expanding gather: one term by groups",
+              c.stats.statistic_terms == 1 && c.stats.rows == n / 2 &&
+                  count_opcode(g, OP_FAMILY_GROUPED_LPDF) == 1);
+  expect_true("expanding gather: the transform runs once, at four elements",
+              count_opcode(g, OP_EXPV) == 1 && out_len(g, OP_EXPV) == params);
+  expect_true("expanding gather: same values", c.same_values);
+}
+
+// As many rows as transformed parameters: the transform is re-emitted at
+// the rows, beside the density, and the full-length original dies, rather
+// than staying alive to be gathered.
+static void test_equal_length_transform_moves_to_the_rows() {
+  const int n = 64, params = 4;
+  Model m;
+  const int raw = m.g.add_slot(params, true);
+  const int k = m.g.add_slot(params, false);
+  m.g.add_op(OP_EXPV, {raw}, k);
+  std::vector<int> which, outcome;
+  for (int i = 0; i < n; ++i) {
+    which.push_back(i % params);
+    outcome.push_back(i % params < 2);
+  }
+  const int eta = m.g.add_slot(n, false);
+  m.g.add_op(OP_GATHER, {k}, eta, which);
+  const int lp = m.g.add_slot(1, false);
+  stanli::testutil::add_density(m.g, OP_NEG_BINOMIAL_2_LPMF, {eta, eta}, lp,
+                                outcome);
+  m.terms = {lp};
+  const Collapsed c = collapse(m);
+  const Graph& g = c.model.g;
+  const Op* e = find_op(g, OP_EXPV);
+  expect_true("equal length: collapses to four rows",
+              c.stats.vector_terms == 1 && c.stats.rows == params);
+  expect_true("equal length: one transform, not the original",
+              count_opcode(g, OP_EXPV) == 1 && e != nullptr && e->out != k);
+  expect_true("equal length: same values", c.same_values);
+}
+
 // A slot something outside the graph reads keeps its full-length producer.
 static void test_roots_stay() {
   Model m = counts_by_group(kWide);
@@ -1195,6 +1260,69 @@ static void family_reference(const FamilyCase& c, long double y,
 }
 #endif
 
+// The error of a family term before and after collapse, against the
+// per-observation density `reference` gives, summed with compensation, at
+// the point `at` gives (the first parameter's raw value per group, then the
+// second parameter). `collapsed` is false when the term was not rewritten.
+struct ReferenceErrors {
+  double before = 1, after = 1;
+  bool collapsed = false;
+};
+
+// Neumaier's compensated sum.
+struct Compensated {
+  double sum = 0, carry = 0;
+  void add(double x) {
+    const double t = sum + x;
+    carry += std::abs(sum) >= std::abs(x) ? (sum - t) + x : (x - t) + sum;
+    sum = t;
+  }
+  double value() const { return sum + carry; }
+};
+
+template <class At, class Reference>
+static ReferenceErrors family_errors(const FamilyCase& c, const FamilyModel& o,
+                                     At at, Reference reference) {
+  const Model m = family_model(c, o);
+  Model collapsed = m;
+  collapse_observations(collapsed.g, collapsed.fills, collapsed.terms,
+                        collapsed.roots);
+  const double b = at(o.groups);
+  Compensated want[6];
+  for (int i = 0; i < o.n; ++i) {
+    const int group = i % o.groups;
+    // The first parameter as the graph's own op rounds it.
+    const double raw = at(group);
+    const double first = c.first == 'e'   ? std::exp(raw)
+                         : c.first == 'p' ? 1 / (1 + std::exp(-raw))
+                                          : raw;
+    double r[3];
+    reference(c, family_y(c, i, o.n), 6, first, b, r);
+    const double chain = c.first == 'e'   ? first
+                         : c.first == 'p' ? first * (1 - first)
+                                          : 1.0;
+    want[0].add(r[0]);
+    want[1 + group].add(r[1] * chain);
+    want[1 + o.groups].add(r[2]);
+  }
+  const size_t values = 1 + (size_t)o.groups + (c.parameters == 2 ? 1 : 0);
+  const auto error = [&](const std::vector<double>& got) {
+    if (got.size() != values) return 1.0;
+    double scale = 1, diff = 0;
+    for (size_t k = 1; k < values; ++k) {
+      scale = std::max(scale, std::abs(want[k].value()));
+      diff = std::max(diff, std::abs(got[k] - want[k].value()));
+    }
+    return std::max(diff / scale, std::abs(got[0] - want[0].value()) /
+                                      std::max(1.0, std::abs(want[0].value())));
+  };
+  ReferenceErrors e;
+  e.before = error(evaluate_at(m, at));
+  e.after = error(evaluate_at(collapsed, at));
+  e.collapsed = count_opcode(collapsed.g, OP_FAMILY_GROUPED_LPDF) == 1;
+  return e;
+}
+
 // The sums stand in for the observations without losing accuracy: many
 // observations, parameters where the terms are large and cancel, against
 // the per-observation density summed in extended precision.
@@ -1203,60 +1331,71 @@ static void test_families_against_a_reference() {
   for (const FamilyCase& c : kFamilies) {
     FamilyModel o;
     o.n = 4000;
-    const Model m = family_model(c, o);
-    Model collapsed = m;
-    collapse_observations(collapsed.g, collapsed.fills, collapsed.terms,
-                          collapsed.roots);
     // Parameters in slot order: a[0..3], then the second parameter.
     const auto at = [&](int64_t i) {
       if (i >= o.groups) return 37.5;
       return c.first == 'e' ? 3.0 + 0.5 * (double)i : -4.0 + 2.5 * (double)i;
     };
-    const double b = at(o.groups);
-    long double want[6] = {0, 0, 0, 0, 0, 0};
-    for (int i = 0; i < o.n; ++i) {
-      const int group = i % o.groups;
-      // The first parameter as the graph's own op rounds it.
-      const double raw = at(group);
-      const double first = c.first == 'e'   ? std::exp(raw)
-                           : c.first == 'p' ? 1 / (1 + std::exp(-raw))
-                                            : raw;
-      long double r[3];
-      family_reference(c, family_y(c, i, o.n), 6, first, b, r);
-      const long double chain =
-          c.first == 'e'   ? (long double)first
-          : c.first == 'p' ? (long double)first * (1 - (long double)first)
-                           : 1.0L;
-      want[0] += r[0];
-      want[1 + group] += r[1] * chain;
-      want[1 + o.groups] += r[2];
-    }
-    const size_t values = 1 + (size_t)o.groups + (c.parameters == 2 ? 1 : 0);
-    const auto error = [&](const std::vector<double>& got) {
-      if (got.size() != values) return 1.0;
-      double scale = 1, diff = 0;
-      for (size_t k = 1; k < values; ++k) {
-        scale = std::max(scale, std::abs((double)want[k]));
-        diff = std::max(diff, std::abs(got[k] - (double)want[k]));
-      }
-      return std::max(diff / scale,
-                      std::abs(got[0] - (double)want[0]) /
-                          std::max(1.0, std::abs((double)want[0])));
-    };
-    const double before = error(evaluate_at(m, at));
-    const double after = error(evaluate_at(collapsed, at));
+    const ReferenceErrors e =
+        family_errors(c, o, at,
+                      [](const FamilyCase& fc, double y, double trials,
+                         double a, double b, double out[3]) {
+                        long double r[3];
+                        family_reference(fc, y, trials, a, b, r);
+                        for (int k = 0; k < 3; ++k) out[k] = (double)r[k];
+                      });
     // Not worse than the gate allows, and not much worse than the
     // per-observation sum it replaces.
-    if (count_opcode(collapsed.g, OP_FAMILY_GROUPED_LPDF) != 1 ||
-        !(after <= 1e-13) || !(after <= std::max(4 * before, 2e-15))) {
+    if (!e.collapsed || !(e.after <= 1e-13) ||
+        !(e.after <= std::max(4 * e.before, 2e-15))) {
       ++failures;
       std::printf(
           "FAIL %s against a reference: off by %.3g, the original "
           "by %.3g\n",
-          c.name, after, before);
+          c.name, e.after, e.before);
     }
   }
 #endif
+}
+
+// Logits beyond +/-20, where Stan Math drops exp(-|theta|) from the log
+// probability of the less likely outcome and from both partials. The
+// uncollapsed kernels keep it, and so must the per-group sums: dropping it
+// is an error of up to exp(-20) per observation, which a few thousand
+// observations make visible in the gradient. The reference forms each
+// observation's terms from exp(-|theta|), which neither overflows nor
+// cancels, so double precision is enough on every platform.
+static void logit_reference(const FamilyCase& c, double y, double trials,
+                            double a, double, double out[3]) {
+  const double total = c.opcode == OP_BINOMIAL_LOGIT_LPMF ? trials : 1;
+  const double e = std::exp(-std::abs(a)), l = std::log1p(e);
+  const double log_p = a >= 0 ? -l : a - l;   // log inv_logit(a)
+  const double log_q = a >= 0 ? -a - l : -l;  // log(1 - inv_logit(a))
+  const double p = a >= 0 ? 1 / (1 + e) : e / (1 + e);
+  out[0] = std::lgamma(total + 1) - std::lgamma(y + 1) -
+           std::lgamma(total - y + 1) + y * log_p + (total - y) * log_q;
+  out[1] = y - total * p;
+  out[2] = 0;
+}
+
+static void test_logit_families_in_the_tails() {
+  for (const FamilyCase& c : kFamilies) {
+    if (c.opcode != OP_BERNOULLI_LOGIT_LPMF &&
+        c.opcode != OP_BINOMIAL_LOGIT_LPMF)
+      continue;
+    FamilyModel o;
+    o.n = 4000;
+    const auto at = [](int64_t i) {
+      static const double theta[4] = {-21.0, -25.5, 20.5, 23.75};
+      return i < 4 ? theta[i] : 0.0;
+    };
+    const ReferenceErrors e = family_errors(c, o, at, logit_reference);
+    if (!e.collapsed || !(e.after <= 1e-14)) {
+      ++failures;
+      std::printf("FAIL %s in the tails: off by %.3g, the original by %.3g\n",
+                  c.name, e.after, e.before);
+    }
+  }
 }
 
 static void test_families() {
@@ -1936,6 +2075,8 @@ static void test_audit_regressions() {
 int main() {
   test_audit_regressions();
   test_gathered_predictor();
+  test_expanding_gather_reads_the_short_vector();
+  test_equal_length_transform_moves_to_the_rows();
   test_roots_stay();
   test_shared_predictor();
   test_one_row();
@@ -1962,6 +2103,7 @@ int main() {
   test_linear_gaussian_from_scalar_terms();
   test_families();
   test_families_against_a_reference();
+  test_logit_families_in_the_tails();
   test_linear_gaussian();
   test_linear_gaussian_near_the_mode();
   test_linear_gaussian_from_a_glm();
