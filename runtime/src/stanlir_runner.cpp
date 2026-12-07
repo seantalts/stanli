@@ -1,5 +1,6 @@
 // StanLirRunner and the interpreter backend (stanlir_runner.hpp).
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/stanlir_lower_graph.hpp>
 
 #include <stanli/stanlir_jit_runner.hpp>
 
@@ -221,6 +222,8 @@ NativeBackendFactory native_backend_factory() {
 
 std::unique_ptr<RunnerBackend> make_interp_backend(
     std::shared_ptr<const StanLirProgram> program) {
+  if (program && program->kind == ProgramKind::Graph)
+    return make_graph_backend(std::move(program));
   return std::make_unique<InterpBackend>(std::move(program), false);
 }
 
@@ -234,8 +237,12 @@ StanLirRunner::StanLirRunner(std::shared_ptr<const StanLirProgram> program,
       backend_ = factory(program_);
   // The default: the interpreter, which runs the program's Cranelift code
   // once the program has compiled (JitRunner).
-  if (!backend_)
-    backend_ = std::make_unique<InterpBackend>(program_, allow_native);
+  if (!backend_) {
+    if (program_->kind == ProgramKind::Graph)
+      backend_ = make_graph_backend(program_);
+    else
+      backend_ = std::make_unique<InterpBackend>(program_, allow_native);
+  }
 }
 
 void StanLirRunner::callback_jacobian(const double* in, double* out,

@@ -1,144 +1,27 @@
-#include <stanli/pairwise_sum.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/dense_blas.hpp>
-#include <stanli/threading.hpp>
 #include <stanli/optable.hpp>
-#include <stan/math/rev/core/chainablestack.hpp>
+#include <stanli/stanlir_parfor.hpp>
 #include <algorithm>
-#include <atomic>
-#include <condition_variable>
-#include <exception>
-#include <mutex>
-#include <thread>
+#include <stdexcept>
 
 namespace stanli {
+// A chain's reduction team is a ParForTeam; the context keeps its public
+// name for the C, Python and R interfaces.
 struct ReduceExecutionContext::Impl {
- public:
-  explicit Impl(int threads) : threads_(threads) {
-    if (threads < 1)
-      throw std::invalid_argument("reduce_sum thread count must be positive");
-    if (threads > 1 && !thread_safe_build())
-      throw std::invalid_argument(
-          "reduce_sum workers require a TLS-safe native build");
-    try {
-#if defined(STAN_THREADS) && !defined(__EMSCRIPTEN__)
-      for (int i = 1; i < threads; ++i)
-        workers_.emplace_back([this] { worker(); });
-#endif
-      std::unique_lock<std::mutex> lock(mu_);
-      done_.wait(lock, [&] { return ready_ == workers_.size(); });
-      if (startup_error_) std::rethrow_exception(startup_error_);
-    } catch (...) {
-      stop();
-      throw;
-    }
-  }
-  ~Impl() { stop(); }
-  int threads() const { return threads_; }
-  void run(size_t count, void* state, void (*work)(void*, size_t)) {
-    if (busy_.test_and_set())
-      throw std::logic_error("reduce_sum context already in use");
-    struct Release {
-      std::atomic_flag& busy;
-      ~Release() { busy.clear(); }
-    } release{busy_};
-    if (workers_.empty()) {
-      for (size_t i = 0; i < count; ++i) work(state, i);
-      return;
-    }
-    errors_.resize(count);
-    jobs_ = count;
-    state_ = state;
-    work_ = work;
-    std::fill(errors_.begin(), errors_.end(), nullptr);
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      next_.store(0, std::memory_order_relaxed);
-      remaining_ = workers_.size();
-      ++generation_;
-    }
-    wake_.notify_all();
-    consume();
-    {
-      std::unique_lock<std::mutex> lock(mu_);
-      done_.wait(lock, [&] { return remaining_ == 0; });
-    }
-    for (const auto& error : errors_)
-      if (error) std::rethrow_exception(error);
-  }
-
- private:
-  void consume() {
-    for (size_t i = next_.fetch_add(1, std::memory_order_relaxed); i < jobs_;
-         i = next_.fetch_add(1, std::memory_order_relaxed)) {
-      try {
-        work_(state_, i);
-      } catch (...) {
-        errors_[i] = std::current_exception();
-      }
-    }
-  }
-  void worker() {
-    // No Stan vars survive a job; each thread owns its nested-tape stack.
-    std::unique_ptr<stan::math::ChainableStack> tape;
-    // A team cannot tell how many chains run beside it.
-    const ParallelChainsScope parallel_chains(
-        ParallelChainsScope::kUnknownParallelism);
-    try {
-      tape = std::make_unique<stan::math::ChainableStack>();
-    } catch (...) {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (!startup_error_) startup_error_ = std::current_exception();
-      ++ready_;
-      done_.notify_all();
-      return;
-    }
-    std::unique_lock<std::mutex> lock(mu_);
-    ++ready_;
-    done_.notify_all();
-    size_t seen = 0;
-    for (;;) {
-      wake_.wait(lock, [&] { return stopping_ || generation_ != seen; });
-      if (stopping_) return;
-      seen = generation_;
-      lock.unlock();
-      consume();
-      lock.lock();
-      --remaining_;
-      done_.notify_all();
-    }
-  }
-  void stop() noexcept {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      stopping_ = true;
-    }
-    wake_.notify_all();
-    for (auto& worker : workers_)
-      if (worker.joinable()) worker.join();
-  }
-  int threads_;
-  std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
-  void* state_ = nullptr;
-  size_t jobs_ = 0, ready_ = 0, remaining_ = 0, generation_ = 0;
-  void (*work_)(void*, size_t) = nullptr;
-  std::vector<std::exception_ptr> errors_;
-  std::exception_ptr startup_error_;
-  std::vector<std::thread> workers_;
-  std::mutex mu_;
-  std::condition_variable wake_, done_;
-  std::atomic<size_t> next_{0};
-  bool stopping_ = false;
+  explicit Impl(int threads) : team(threads) {}
+  ir::ParForTeam team;
 };
 
 ReduceExecutionContext::ReduceExecutionContext(int threads)
     : impl_(std::make_unique<Impl>(threads)) {}
 ReduceExecutionContext::~ReduceExecutionContext() = default;
-int ReduceExecutionContext::threads() const { return impl_->threads(); }
+int ReduceExecutionContext::threads() const { return impl_->team.threads(); }
 void ReduceExecutionContext::run(size_t count, void* state,
                                  void (*work)(void*, size_t)) {
-  impl_->run(count, state, work);
+  impl_->team.run(count, state, work);
 }
+ir::ParForTeam& ReduceExecutionContext::team() { return impl_->team; }
 
 namespace {
 struct ReductionState : KernelState {
@@ -157,6 +40,11 @@ struct ReductionState : KernelState {
     double value = 0;
   };
   std::vector<Child> children;
+  std::vector<double> values;
+  // Per operand: the summed unit-seed gradients of the children, and the
+  // range [first, second) of elements that some child differentiates.
+  std::vector<std::vector<double>> partials;
+  std::vector<std::pair<int64_t, int64_t>> touched;
   KernelCtx* context = nullptr;
   bool values_only = false, ready = false;
 
@@ -164,25 +52,36 @@ struct ReductionState : KernelState {
                           const Slot* slots) {
     if (spec.children.empty())
       throw std::logic_error("empty retained reduction");
-    for (const auto& program : spec.children) {
-      Child child;
-      std::vector<Executor::Borrow> borrows;
-      for (const auto& view : program.shared) {
-        if (view.slot < 0 || size_t(view.slot) >= program.graph.slots.size() ||
-            view.block < 0 || size_t(view.block) >= spec.blocks.size())
-          throw std::logic_error("invalid reduction data binding");
-        const auto& block = spec.blocks[size_t(view.block)];
-        const int64_t len = program.graph.slots[size_t(view.slot)].len;
-        if (view.offset < 0 || size_t(view.offset) > block.size() ||
-            size_t(len) > block.size() - size_t(view.offset))
-          throw std::logic_error("reduction data binding exceeds block");
-        borrows.push_back({view.slot, block.data() + view.offset});
-      }
-      child.executor =
-          std::make_unique<Executor>(program.graph, std::move(borrows));
-      for (const auto& fill : program.fills)
-        child.executor->set_values(fill.first, fill.second.data(),
+    std::call_once(spec.prototypes_built, [&] {
+      std::vector<std::unique_ptr<Executor>> built;
+      for (const auto& program : spec.children) {
+        std::vector<Executor::Borrow> borrows;
+        for (const auto& view : program.shared) {
+          if (view.slot < 0 ||
+              size_t(view.slot) >= program.graph.slots.size() ||
+              view.block < 0 || size_t(view.block) >= spec.blocks.size())
+            throw std::logic_error("invalid reduction data binding");
+          const auto& block = spec.blocks[size_t(view.block)];
+          const int64_t len = program.graph.slots[size_t(view.slot)].len;
+          if (view.offset < 0 || size_t(view.offset) > block.size() ||
+              size_t(len) > block.size() - size_t(view.offset))
+            throw std::logic_error("reduction data binding exceeds block");
+          borrows.push_back({view.slot, block.data() + view.offset});
+        }
+        built.push_back(
+            std::make_unique<Executor>(program.graph, std::move(borrows)));
+        for (const auto& fill : program.fills)
+          built.back()->set_values(fill.first, fill.second.data(),
                                    fill.second.size());
+      }
+      spec.prototypes = std::move(built);
+    });
+    for (size_t c = 0; c < spec.children.size(); ++c) {
+      const auto& program = spec.children[c];
+      Child child;
+      // Writing an import into a data slot (value_ptr below) detaches this
+      // copy's data from the prototype's, so chains never share a write.
+      child.executor = std::make_unique<Executor>(*spec.prototypes[c]);
       const auto& graph = child.executor->graph();
       if (graph.result_slot < 0 || graph.slots.at(graph.result_slot).len != 1)
         throw std::logic_error("reduction child must return a scalar");
@@ -221,6 +120,20 @@ struct ReductionState : KernelState {
       child.gradient.resize(parameters);
       children.push_back(std::move(child));
     }
+    partials.resize(size_t(op.n_in));
+    touched.assign(size_t(op.n_in), {0, 0});
+    for (int k = 0; k < op.n_in; ++k) {
+      int64_t lo = slots[op.in[k]].len, hi = 0;
+      for (const auto& child : children)
+        for (const auto& in : child.bindings)
+          if (in.gradient >= 0 && in.input == k && in.len) {
+            lo = std::min(lo, in.offset);
+            hi = std::max(hi, in.offset + in.len);
+          }
+      if (lo >= hi) continue;
+      touched[size_t(k)] = {lo, hi};
+      partials[size_t(k)].assign(size_t(slots[op.in[k]].len), 0.0);
+    }
   }
   static void forward_job(void* state, size_t i) {
     auto& self = *static_cast<ReductionState*>(state);
@@ -241,38 +154,72 @@ struct ReductionState : KernelState {
       }
       std::copy_n(src, in.len, in.value);
     }
-    child.value = self.values_only ? child.executor->forward_value_only()
-                                   : child.executor->forward();
-  }
-  static void backward_job(void* state, size_t i) {
-    auto& self = *static_cast<ReductionState*>(state);
-    auto& child = self.children[i];
-    child.executor->reverse(child.gradient.data(), self.context->out_adj);
-  }
-  struct ReduceSlice {
-    ReductionState* self;
-    int input;
-    int64_t offset, len;
-    int64_t tile;
-    std::vector<int64_t> grad_offsets;
-  };
-  static void reduce_grad_job(void* state, size_t t) {
-    const auto& r = *static_cast<const ReduceSlice*>(state);
-    const int64_t begin = (int64_t)t * r.tile;
-    const int64_t end = std::min(begin + r.tile, r.len);
-    double* dst = r.self->context->in_adj[r.input].data + r.offset;
-    for (size_t c = 0; c < r.self->children.size(); ++c) {
-      const int64_t goff = r.grad_offsets[c];
-      if (goff < 0) continue;
-      const double* g = r.self->children[c].gradient.data() + goff;
-      for (int64_t j = begin; j < end; ++j) dst[j] += g[j];
+    if (self.values_only) {
+      child.value = child.executor->forward_value_only();
+      return;
     }
+    // Stan Math's reduce_sum takes each slice's gradient with unit seed
+    // while it evaluates the slice, and the outer reverse scales the summed
+    // partials by the result's adjoint. Do the same: the chunk's reverse
+    // runs while its values are still in cache.
+    child.value = child.executor->forward();
+    child.executor->reverse(child.gradient.data(), 1.0);
   }
+  // Adds the children's gradients for elements [begin, end) of one
+  // input's partials, in chunk order.
+  struct Merge {
+    ReductionState* self;
+    size_t input;
+    int64_t tile;
+  };
+  void merge(size_t k, int64_t begin, int64_t end) {
+    double* dst = partials[k].data();
+    std::fill(dst + begin, dst + end, 0.0);
+    for (const auto& child : children)
+      for (const auto& in : child.bindings) {
+        if (in.gradient < 0 || size_t(in.input) != k) continue;
+        const int64_t lo = std::max(begin, in.offset);
+        const int64_t hi = std::min(end, in.offset + in.len);
+        const double* g = child.gradient.data() + in.gradient - in.offset;
+        for (int64_t j = lo; j < hi; ++j) dst[j] += g[j];
+      }
+  }
+  static void merge_job(void* state, size_t t) {
+    const auto& m = *static_cast<const Merge*>(state);
+    const auto& range = m.self->touched[m.input];
+    const int64_t begin = range.first + int64_t(t) * m.tile;
+    m.self->merge(m.input, begin, std::min(begin + m.tile, range.second));
+  }
+  ir::ParForTeam* team() const {
+    return context->eval_state && context->eval_state->reduce
+               ? &context->eval_state->reduce->team()
+               : nullptr;
+  }
+  // The children run as a fixed-partition ParFor: on the chain's team when
+  // it has one, else on this thread in chunk order. Either way each child
+  // keeps its own value and gradient, and the lowest failing chunk's
+  // exception reaches the caller.
   void run(void (*job)(void*, size_t)) {
-    if (context->eval_state && context->eval_state->reduce)
-      context->eval_state->reduce->run(children.size(), this, job);
-    else
-      for (size_t i = 0; i < children.size(); ++i) job(this, i);
+    ir::parfor(team(), children.size(), this, job);
+  }
+  // Every element's partial is the sum of the children's gradients in chunk
+  // order. Long inputs split into element tiles, which the team adds in
+  // parallel; the tiles change who adds an element, never the order.
+  void merge_partials() {
+    ir::ParForTeam* workers = team();
+    for (size_t k = 0; k < partials.size(); ++k) {
+      const auto [begin, end] = touched[k];
+      if (begin >= end) continue;
+      constexpr int64_t kTile = 2048;
+      if (workers == nullptr || workers->threads() < 2 ||
+          end - begin < 2 * kTile) {
+        merge(k, begin, end);
+        continue;
+      }
+      Merge m{this, k, kTile};
+      ir::parfor(workers, size_t((end - begin + kTile - 1) / kTile), &m,
+                 merge_job);
+    }
   }
 };
 void forward(KernelCtx& c) {
@@ -281,78 +228,29 @@ void forward(KernelCtx& c) {
   state.context = &c;
   state.values_only = values_only(c);
   state.run(ReductionState::forward_job);
-  c.out.data[0] =
-      pairwise_sum(0, (int64_t)state.children.size(),
-                   [&](int64_t i) { return state.children[(size_t)i].value; });
-  state.ready = !state.values_only;
+  // Children write their partial sums in chunk order; add them in one fixed
+  // pairwise order, whichever threads ran them.
+  state.values.resize(state.children.size());
+  for (size_t i = 0; i < state.children.size(); ++i)
+    state.values[i] = state.children[i].value;
+  c.out.data[0] = ir::parfor_sum(state.values.data(), state.values.size());
+  if (state.values_only) return;
+  state.merge_partials();
+  state.ready = true;
 }
 void backward(KernelCtx& c) {
   auto& state = *static_cast<ReductionState*>(c.state);
   if (!state.ready)
     throw std::logic_error("reduction reverse requires forward");
   state.ready = false;
-  state.context = &c;
-  state.run(ReductionState::backward_job);
-  auto* pool = c.eval_state && c.eval_state->reduce &&
-                       c.eval_state->reduce->threads() > 1
-                   ? c.eval_state->reduce
-                   : nullptr;
-  // Detect large shared active imports (identical input/offset/len across
-  // children) and reduce them across disjoint j-tiles in parallel while
-  // preserving exact child-order addition per element.
-  if (pool && state.children.size() > 1 &&
-      !state.children[0].bindings.empty()) {
-    const auto& b0 = state.children[0].bindings;
-    bool all_same_shape = true;
-    for (size_t ch = 1; ch < state.children.size() && all_same_shape; ++ch)
-      if (state.children[ch].bindings.size() != b0.size())
-        all_same_shape = false;
-    if (all_same_shape) {
-      std::vector<char> handled(b0.size(), 0);
-      for (size_t bi = 0; bi < b0.size(); ++bi) {
-        const auto& ref = b0[bi];
-        if (ref.gradient < 0 || !c.in_adj[ref.input].data || ref.len < 1024)
-          continue;
-        bool shared = true;
-        ReductionState::ReduceSlice slice{&state,  ref.input, ref.offset,
-                                          ref.len, 0,         {}};
-        slice.grad_offsets.resize(state.children.size(), -1);
-        for (size_t ch = 0; ch < state.children.size(); ++ch) {
-          const auto& b = state.children[ch].bindings[bi];
-          if (b.input != ref.input || b.offset != ref.offset ||
-              b.len != ref.len) {
-            shared = false;
-            break;
-          }
-          slice.grad_offsets[ch] = b.gradient;
-        }
-        if (!shared) continue;
-        const size_t nt = (size_t)pool->threads();
-        const int64_t tile =
-            std::max<int64_t>(256, (ref.len + (int64_t)nt - 1) / (int64_t)nt);
-        const size_t n_tiles = (size_t)((ref.len + tile - 1) / tile);
-        slice.tile = tile;
-        pool->run(n_tiles, &slice, ReductionState::reduce_grad_job);
-        handled[bi] = 1;
-      }
-      for (const auto& child : state.children)
-        for (size_t bi = 0; bi < child.bindings.size(); ++bi) {
-          if (handled[bi]) continue;
-          const auto& in = child.bindings[bi];
-          if (in.gradient >= 0 && c.in_adj[in.input].data)
-            for (int64_t j = 0; j < in.len; ++j)
-              c.in_adj[in.input].data[in.offset + j] +=
-                  child.gradient[in.gradient + j];
-        }
-      return;
-    }
+  const double seed = c.out_adj;
+  for (size_t k = 0; k < state.partials.size(); ++k) {
+    double* adj = c.in_adj[k].data;
+    if (adj == nullptr) continue;
+    const auto [begin, end] = state.touched[k];
+    const double* partial = state.partials[k].data();
+    for (int64_t j = begin; j < end; ++j) adj[j] += seed * partial[j];
   }
-  for (const auto& child : state.children)
-    for (const auto& in : child.bindings)
-      if (in.gradient >= 0 && c.in_adj[in.input].data)
-        for (int64_t j = 0; j < in.len; ++j)
-          c.in_adj[in.input].data[in.offset + j] +=
-              child.gradient[in.gradient + j];
 }
 KernelState* make_state(const Op& op, const Slot* slots) {
   if (!op.udata) throw std::logic_error("missing reduction program");

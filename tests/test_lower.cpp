@@ -21,6 +21,7 @@
 #include <stan/io/dump.hpp>
 #include <stan/math.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2526,11 +2527,36 @@ static void test_udf_param_branch() {
   }
 }
 
+// A loop bound such as num_elements(seq) is evaluated on every trip. The
+// interpreter must read the size of a named array without copying it, or
+// brms's sequence(1, N) costs O(N^2) during preparation. At N = 10^6 a copy
+// on every trip would move 8 TB; reading the shape takes well under a second.
+static void test_size_query_loop_is_linear() {
+  using namespace stanli;
+  const std::string mir = slurp("tests/fixtures/td_size_query_loop.mir");
+  const int n = 1000000;
+  const auto start = std::chrono::steady_clock::now();
+  CompiledModel cm = compile_model(
+      mir, DataMap::from_json("{\"N\":" + std::to_string(n) + "}"));
+  const double seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+          .count();
+  std::printf("size-query loop: N=%d prepared in %.3f s\n", n, seconds);
+  check(seconds < 30.0, "size-query loop prepares in linear time");
+  Executor ex(std::move(cm.graph));
+  cm.bind(ex);
+  ex.params_data()[0] = double(n);
+  double grad = 1.0;
+  const double lp = ex.gradient(&grad);
+  check(lp == 0.0 && grad == 0.0, "sequence() fills the last element");
+}
+
 int main() {
   using namespace stanli;
 
   test_write_array_shadowed_size();
   test_write_array_foreach_array();
+  test_size_query_loop_is_linear();
 
   // Section A1's five reductions must lower in the autodiff model graph, not
   // merely in the generated-quantities graph. A zero product and tied maximum

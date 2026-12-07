@@ -631,6 +631,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/sparse_factor.cpp
   runtime/src/laplace.cpp
   runtime/src/reduce_sum.cpp
+  runtime/src/stanlir_parfor.cpp
   runtime/src/blas_threads.cpp
   runtime/src/dense_blas.cpp
   runtime/src/init_interp.cpp
@@ -641,6 +642,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_lower_loop.cpp
+  runtime/src/stanlir_lower_graph.cpp
   runtime/src/stanlir_jit_runner.cpp
   runtime/src/message_sink.cpp
   runtime/src/executor_pool.cpp
@@ -1815,7 +1817,7 @@ set(STANLI_TESTS
   test_partition
   test_solve test_solve_forwards test_solve_reuse test_cross_path
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture test_island
-  test_stanlir test_stanlir_lower test_stanlir_loops test_stanlir_fuse_glm
+  test_stanlir test_stanlir_lower test_stanlir_loops test_stanlir_fuse_glm test_stanlir_graph
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_reduce_sum

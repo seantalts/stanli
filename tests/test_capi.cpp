@@ -2064,8 +2064,10 @@ void test_reduce_sum_threads() {
   }
   expect_true("threaded ABI reduction construction", parallel != nullptr);
   if (serial && parallel) {
-    expect_true("ABI serial reduction count",
-                stanli_reduce_sum_count(serial) == 0);
+    // The partition does not depend on threads_per_chain, so a one-thread
+    // model retains the same reduction and runs its chunks in order.
+    expect_true("ABI one-thread model retains the reduction",
+                stanli_reduce_sum_count(serial) == 1);
     expect_true("ABI retained native reduction",
                 stanli_reduce_sum_count(parallel) == 1);
     expect_true("ABI accepted reduction has no refusal",
@@ -2076,8 +2078,8 @@ void test_reduce_sum_threads() {
                 stanli_grad(serial, &q, &slp, &sg) == 0);
     expect_true("ABI threaded gradient succeeds",
                 stanli_grad(parallel, &q, &plp, &pg) == 0);
-    expect_near("ABI reduction density", plp, slp);
-    expect_near("ABI reduction gradient", pg, sg);
+    expect_true("ABI reduction density does not depend on threads", plp == slp);
+    expect_true("ABI reduction gradient does not depend on threads", pg == sg);
     expect_near("ABI reduction analytic gradient", pg, 50000 - 100001 * q);
     stanli_sample_opts opts;
     stanli_sample_opts_init(&opts);

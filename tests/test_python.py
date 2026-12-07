@@ -1909,7 +1909,10 @@ REDUCE_SUM_SOURCE = (FIXTURES / "reduce_sum_bindings.stan").read_text()
 def test_reduce_sum_threads_per_chain():
     data = {"N": 100000, "y": np.linspace(-1, 2, 100000).tolist()}
     m = stanli.Model(stan_code=REDUCE_SUM_SOURCE, data=data)
-    assert m.threads_per_chain == 1 and m.reduce_sum_count == 0
+    # The partition does not depend on threads_per_chain, so a thread-safe
+    # build keeps the reduction with one thread and runs its chunks in order.
+    one_thread_count = 1 if stanli.thread_safe() else 0
+    assert m.threads_per_chain == 1 and m.reduce_sum_count == one_thread_count
     args = dict(chains=2, warmup=25, samples=10, refresh=0, seed=123,
                 max_depth=6)
     serial = m.sample(**args)
@@ -1936,14 +1939,16 @@ def test_reduce_sum_threads_per_chain():
     assert threaded.reduce_sum_fallbacks == []
     assert first.draws().shape == (2, 10, 2)
     again = m.sample(**args)
-    assert m.threads_per_chain == 1 and m.reduce_sum_count == 0
+    assert m.threads_per_chain == 1 and m.reduce_sum_count == 1
     np.testing.assert_array_equal(serial.draws(), again.draws())
+    np.testing.assert_array_equal(first.draws(), serial.draws())
     # Both source and portable MIR constructors must retain the native op.
     mir = stanli.stan_to_mir(REDUCE_SUM_SOURCE)
     cached = stanli.Model(mir=mir, data=data, threads_per_chain=2)
     assert cached.reduce_sum_count == 1
     static_source = REDUCE_SUM_SOURCE.replace("reduce_sum(", "reduce_sum_static(")
-    static = stanli.Model(stan_code=static_source.replace(", 1000,", ", 25000,"),
+    # Two chunks of 50000 elements: each holds more than the 30 us minimum.
+    static = stanli.Model(stan_code=static_source.replace(", 1000,", ", 50000,"),
                           data=data, threads_per_chain=4)
     assert static.reduce_sum_count == 1
     small = stanli.Model(stan_code=REDUCE_SUM_SOURCE,
@@ -2002,7 +2007,7 @@ def test_sample_threads_per_chain_is_deprecated():
     assert len(deprecations) == 1, deprecations
     assert "Model(..., threads_per_chain=1)" in str(deprecations[0].message)
     assert deprecations[0].filename == __file__
-    assert fit.threads_per_chain == 1 and m.reduce_sum_count == 0
+    assert fit.threads_per_chain == 1 and m.reduce_sum_count == 1
     serial = _reduce_sum_model(1).sample(samples=10, **REDUCE_SUM_ARGS)
     assert _same_bits(fit.draws(), serial.draws())
 
@@ -2016,7 +2021,7 @@ def test_continue_from_threads_per_chain_is_deprecated():
         m, continue_from=first, samples=5, refresh=0, threads_per_chain=1)
     assert len(deprecations) == 1, deprecations
     assert "Model(..., threads_per_chain=1)" in str(deprecations[0].message)
-    assert more.threads_per_chain == 1 and m.reduce_sum_count == 0
+    assert more.threads_per_chain == 1 and m.reduce_sum_count == 1
 
 
 def test_reduce_sum_threads_preserve_transformed_data_seed():

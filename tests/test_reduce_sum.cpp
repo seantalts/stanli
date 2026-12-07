@@ -30,6 +30,7 @@
 #include <stanli/graph_print.hpp>
 #include <thread>
 #include <atomic>
+#include <functional>
 
 #include <cmath>
 #include <algorithm>
@@ -546,17 +547,23 @@ void native_region_map() {
   for (const auto& op : cm.graph.ops)
     if (op.opcode == OP_REDUCE_SUM) {
       const auto& spec = *static_cast<const ReduceSumSpec*>(op.udata);
-      expect_true("four children", spec.children.size() == 4);
+      // The partition depends on the slice and grainsize, not on the thread
+      // count: 256 elements at grainsize 1 fill the 32-chunk cap.
+      expect_true("thirty-two children", spec.children.size() == 32);
       for (const auto& child : spec.children) {
         expect_true("child runs a region map",
                     count_opcode(child.graph, OP_REGION_MAP) == 1);
-        // The body never reads its slice of seq, so only y and x remain.
-        expect_true("child views both data vectors", child.shared.size() == 2);
+        // The body never reads its slice of seq. Constant folding turns the
+        // data-only part of the body into a small per-chunk fill, so each
+        // child views at most the two data vectors.
+        expect_true("child views the data",
+                    !child.shared.empty() && child.shared.size() <= 2);
         for (const auto& fill : child.fills)
           expect_true("child keeps no copy of the data",
                       fill.second.size() < 64);
       }
-      expect_true("one block per data vector", spec.blocks.size() == 2);
+      expect_true("chunks share the data blocks",
+                  !spec.blocks.empty() && spec.blocks.size() <= 2);
       expect_true("data arguments are not op inputs", op.n_in == 2);
     }
 
@@ -611,7 +618,7 @@ void native_region_map() {
   chain_b.join();
   expect_true("concurrent clones share data and agree bitwise", chains_agree);
 
-  options.reduce_sum_threads = 2;
+  options.reduce_sum_max_chunks = 2;
   auto halves = compile_model(mir, whole, 1, options);
   expect_true("two-chunk region-map reduction",
               count_opcode(halves.graph, OP_REDUCE_SUM) == 1);
@@ -754,6 +761,19 @@ void work_cutoff() {
     return compile_model(mir, DataMap::from_json(region_map_data(0, 1, n, n)),
                          1, options);
   };
+  // The thread count never changes the partition, so draws stay the same
+  // across threads_per_chain.
+  for (int n : {256, 8000, 100000}) {
+    std::vector<int> counts;
+    for (int t : {1, 2, 4, 8}) {
+      options.reduce_sum_threads = t;
+      counts.push_back(retained_children(compile(n)));
+    }
+    expect_true("chunk count does not depend on the thread count",
+                std::adjacent_find(counts.begin(), counts.end(),
+                                   std::not_equal_to<int>()) == counts.end());
+  }
+  options.reduce_sum_threads = 4;
   auto tiny = compile(256);
   expect_true("little work stays serial", retained_children(tiny) == 0);
   expect_true("the refusal names the work estimate",
@@ -761,14 +781,16 @@ void work_cutoff() {
                   tiny.reduce_sum_fallbacks[0].find("estimated work") !=
                       std::string::npos);
   auto some = compile(8000);
-  expect_true("moderate work uses fewer chunks than threads",
-              retained_children(some) == 2);
+  expect_true("moderate work uses a few chunks", retained_children(some) == 2);
+  // 100000 elements need at least ceil(100000 / 4096) = 25 chunks; the work
+  // estimate allows a few more.
   auto plenty = compile(100000);
-  expect_true("plenty of work uses every thread",
-              retained_children(plenty) == 4);
+  const int many = retained_children(plenty);
+  expect_true("plenty of work uses many bounded chunks",
+              many >= 25 && many <= 32);
   options.reduce_sum_min_chunk_ns = 0;
-  expect_true("no minimum forces every thread",
-              retained_children(compile(256)) == 4);
+  expect_true("no minimum gives the full 32-chunk partition",
+              retained_children(compile(256)) == 32);
 }
 
 void region_map_domain_error() {

@@ -446,6 +446,12 @@ struct KernelSite {
   // immutable table). The Bwd may run it again from the same operands
   // instead of saving its result on the tape.
   bool rematerializable = false;
+  // The caller binds this site's KernelCtx (IrFrame::ctxs) once, with its
+  // buffers, scratch, idata, udata and state, as the graph executor bound an
+  // op; the interpreter then runs the bound context as it is, and the Fwd and
+  // Bwd share it. Its scratch persists between them, so it never goes on the
+  // tape. The outer graph program (stanlir_lower_graph.hpp) uses this.
+  bool prebound = false;
 };
 
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
