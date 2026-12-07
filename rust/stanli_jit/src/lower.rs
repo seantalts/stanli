@@ -5,10 +5,19 @@
 //! by op. Every value lives in `IrFrame::vals` at its `val_offset`, as in
 //! the interpreter: Bwd reads what Fwd wrote, kernels get pointers into the
 //! slots, and an in-place Insert shares its input's storage. Generated code
-//! loads and stores those slots in the interpreter's order and rounds every
-//! operation as the interpreter does: no fused multiply-add (except the
-//! explicit Fma op on aarch64, which std::fma computes exactly), no
-//! reassociation, and libm functions through the frame's callout table.
+//! rounds every operation as the interpreter does: no fused multiply-add
+//! (except the explicit Fma op on aarch64, which std::fma computes
+//! exactly), no reassociation, and libm functions through the frame's
+//! callout table.
+//!
+//! Inside loops, scalar slots and adjoint cells live in Cranelift variables
+//! (`Promo`), integer values keep native shadows that remove conversions
+//! and bounds checks where a range proves them (`Lower::marks`), the f64
+//! tape fields live in variables, and counted loops get a separate last
+//! iteration (`Lower::counted_loop`) so that earlier iterations store no
+//! slots and run only the taken arm of a Select (`Lower::lazy_plan`). On
+//! success, `vals`, `adj`, `lp` and the tape hold exactly what the
+//! interpreter leaves; a failing call leaves promoted slots stale.
 //!
 //! An interpreter `throw` becomes one of two things. One that depends only
 //! on the module (an arity or size mismatch) rejects the compile with
@@ -40,8 +49,20 @@ const F64: Type = types::F64;
 const I64: Type = types::I64;
 const I32: Type = types::I32;
 
+/// Most constants that one loop's check compares (see `foreign_consts`).
+const MAX_GUARDS: usize = 16;
+/// Long copies move this many elements per loop iteration.
+const COPY_CHUNK: i64 = 8;
 /// Containers up to this many elements are unrolled; longer ones loop.
 const UNROLL: i64 = 4;
+/// A For loop with constant bounds is unrolled when it runs at most this
+/// many times and the copies hold fewer than `UNROLL_OPS` ops.
+const UNROLL_TRIPS: i128 = 8;
+const UNROLL_OPS: usize = 64;
+/// A counted loop whose body has fewer than `PEEL_OPS` ops gets a separate
+/// last iteration (see `counted_loop`), up to `PEEL_DEPTH` nested loops.
+const PEEL_OPS: usize = 256;
+const PEEL_DEPTH: u32 = 2;
 /// Constants up to this many elements become immediates; longer ones are
 /// copied from `IrFrame::pool`.
 const CONST_IMMEDIATE: i64 = 16;
@@ -173,6 +194,8 @@ struct Target {
     native_round: bool,
     /// The Fma op has a native, exactly rounded instruction.
     native_fma: bool,
+    /// Peel loops and defer Select arms (opt levels above 0).
+    peel: bool,
 }
 
 fn make_isa(opt: &Options) -> Result<Target, Fail> {
@@ -238,6 +261,7 @@ fn make_isa(opt: &Options) -> Result<Target, Fail> {
         isa,
         native_round,
         native_fma: cfg!(target_arch = "aarch64"),
+        peel: opt.opt_level > 0,
     })
 }
 
@@ -325,6 +349,14 @@ fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
         b.set_cold_block(fail);
 
         let f = &m.functions[fi as usize];
+        let o = m.off;
+        let tape = [
+            o.tape_f64,
+            o.tape_f64_top,
+            o.tape_f64_cap,
+            o.tape_f64_cursor,
+        ]
+        .map(|off| (off, b.declare_var(I64)));
         let mut l = Lower {
             b,
             m,
@@ -339,19 +371,46 @@ fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
             msg_slot: None,
             fail,
             uses_adj: false,
+            promo: plan(m, f, multi_vals(m)),
+            vars: Default::default(),
+            var_list: Vec::new(),
+            shadows: Default::default(),
+            marks: Default::default(),
+            scopes: Vec::new(),
+            written: Default::default(),
+            tape,
+            tape_used: false,
+            ghost: false,
+            peel_depth: 0,
+            peel: target.peel,
+            reserved_ahead: false,
+            foreign: None,
+            guarded: false,
+            uses: None,
+            lazy_plans: Default::default(),
         };
         l.b.switch_to_block(start);
         l.region(f.body)?;
+        debug_assert!(l.scopes.is_empty());
+        if l.tape_used {
+            l.sync_tape();
+        }
         let ok = l.b.ins().iconst(I32, 0);
         l.b.ins().return_(&[ok]);
 
         l.b.switch_to_block(l.fail);
+        if l.tape_used {
+            l.sync_tape();
+        }
         let one = l.b.ins().iconst(I32, 1);
         l.b.ins().return_(&[one]);
 
         // The entry checks that the frame has room for what the module
-        // addresses, then starts the body.
+        // addresses, loads the variables, then starts the body.
         l.b.switch_to_block(checks);
+        if l.tape_used {
+            l.reload_tape();
+        }
         l.check_frame(
             m.n_vals,
             l.o.n_vals,
@@ -363,6 +422,12 @@ fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
                 l.o.n_adj,
                 b"StanLIR: the frame has fewer adjoint slots than the function",
             );
+        }
+        for k in 0..l.var_list.len() {
+            let (key, var) = l.var_list[k];
+            let (p, at) = l.slot_addr(key);
+            let x = l.b.ins().load(F64, mem(), p, at);
+            l.b.def_var(var, x);
         }
         l.b.ins().jump(start, &[]);
         l.b.seal_all_blocks();
@@ -386,6 +451,238 @@ fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
     Ok(compiled.code_buffer().to_vec())
 }
 
+// ---- lazy Selects ----------------------------------------------------------
+
+/// Selects of a region whose arms run only when taken (see `lazy_plan`).
+#[derive(Default)]
+struct LazyPlan {
+    /// Ops that run inside a Select's arm instead of in region order.
+    deferred: std::collections::HashSet<u32>,
+    /// Select op -> the ops of its first and second arm, in region order.
+    selects: std::collections::HashMap<u32, (Vec<u32>, Vec<u32>)>,
+}
+
+/// Whether op `o` computes its output from its inputs alone, cannot fail,
+/// and costs a callout (the second item) or not.
+fn pure_op(o: &Op) -> Option<bool> {
+    match o.kind {
+        op::UNARY => match o.sub {
+            un::INV_LOGIT | un::LOGIT | un::INEG => None,
+            s if s >= un::COUNT => None,
+            un::NEG | un::SQRT | un::SQUARE | un::FABS | un::INV | un::NOT => Some(false),
+            un::FLOOR | un::CEIL | un::TRUNC => Some(false),
+            _ => Some(true),
+        },
+        op::BINARY => match o.sub {
+            bin::ADD | bin::SUB | bin::MUL | bin::DIV => Some(false),
+            bin::POW => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// ---- promotion plan --------------------------------------------------------
+
+/// `[start, end)` ranges of `vals` that values of two or more elements
+/// cover, merged.
+fn multi_vals(m: &Module) -> Vec<(i64, i64)> {
+    merge_ranges(
+        m.types
+            .iter()
+            .filter(|t| t.len >= 2)
+            .map(|t| (t.off, t.off + t.len))
+            .collect(),
+    )
+}
+
+/// The adjoint cell offset of value `v` in function `f`, if it has one.
+fn cell_at(f: &crate::slr1::Func, v: u32) -> Option<i64> {
+    let c = *f.val_to_adj_cell.get(v as usize)?;
+    if c == NONE {
+        return None;
+    }
+    f.adj_cell_offset.get(c as usize).copied()
+}
+
+/// Chooses the promoted slots of function `f` (see `Promo`).
+fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>) -> Promo {
+    use std::collections::HashSet;
+    struct Scan<'a> {
+        m: &'a Module,
+        f: &'a crate::slr1::Func,
+        loop_slots: HashSet<(Sp, i64)>,
+        pinned: HashSet<(Sp, i64)>,
+        on_stack: Vec<bool>,
+    }
+    impl Scan<'_> {
+        fn touch(&mut self, v: u32, in_loop: bool, pin: bool) {
+            let t = self.m.ty(v);
+            let cell = cell_at(self.f, v);
+            // Longer values' slots are never promoted.
+            if pin && t.len == 1 {
+                self.pinned.insert((Sp::Vals, t.off));
+                if let Some(at) = cell {
+                    self.pinned.insert((Sp::Adj, at));
+                }
+            }
+            if in_loop && t.len == 1 {
+                self.loop_slots.insert((Sp::Vals, t.off));
+                if let Some(at) = cell {
+                    self.loop_slots.insert((Sp::Adj, at));
+                }
+            }
+        }
+        fn region(&mut self, r: u32, in_loop: bool, depth: u32) {
+            let ri = r as usize;
+            if ri >= self.m.regions.len() || self.on_stack[ri] || depth >= MAX_DEPTH {
+                return;
+            }
+            self.on_stack[ri] = true;
+            for &a in &self.m.regions[ri].args {
+                self.touch(a, in_loop, false);
+            }
+            for &oi in &self.m.regions[ri].ops {
+                let o = self.m.ops[oi as usize];
+                let pin = o.kind == op::CALL_KERNEL || o.kind == op::RNG;
+                for k in 0..o.n_in as usize {
+                    self.touch(self.m.input(&o, k), in_loop, pin);
+                }
+                for k in 0..o.n_out as usize {
+                    self.touch(self.m.output(&o, k), in_loop, pin);
+                }
+                let looping = in_loop || o.kind == op::FOR || o.kind == op::WHILE;
+                for k in 0..o.n_regions as usize {
+                    self.region(self.m.region_of(&o, k), looping, depth + 1);
+                }
+            }
+            self.on_stack[ri] = false;
+        }
+    }
+    let mut s = Scan {
+        m,
+        f,
+        loop_slots: HashSet::new(),
+        pinned: HashSet::new(),
+        on_stack: vec![false; m.regions.len()],
+    };
+    s.region(f.body, false, 0);
+    let multi_adj = merge_ranges(
+        (0..f.val_to_adj_cell.len() as u32)
+            .filter(|&v| (v as usize) < m.types.len() && m.ty(v).len >= 2)
+            .filter_map(|v| cell_at(f, v).map(|at| (at, at + m.ty(v).len)))
+            .collect(),
+    );
+    let slots = s
+        .loop_slots
+        .into_iter()
+        .filter(|k| !s.pinned.contains(k))
+        .filter(|&(sp, slot)| match sp {
+            Sp::Vals => !covered(&multi_vals, slot),
+            _ => slot >= 0 && slot < f.n_adj && !covered(&multi_adj, slot),
+        })
+        .collect();
+    Promo { slots, multi_vals }
+}
+
+/// Scalar `vals` slots that region `r` writes: its arguments, its ops'
+/// outputs and the same for nested regions.
+fn written_scalars(m: &Module, r: u32, out: &mut Vec<i64>, on_stack: &mut Vec<bool>, depth: u32) {
+    let ri = r as usize;
+    if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
+        return;
+    }
+    on_stack[ri] = true;
+    let scalar = |v: u32| (m.ty(v).len == 1).then_some(m.ty(v).off);
+    out.extend(m.regions[ri].args.iter().filter_map(|&a| scalar(a)));
+    for &oi in &m.regions[ri].ops {
+        let o = m.ops[oi as usize];
+        out.extend((0..o.n_out as usize).filter_map(|k| scalar(m.output(&o, k))));
+        for k in 0..o.n_regions as usize {
+            written_scalars(m, m.region_of(&o, k), out, on_stack, depth + 1);
+        }
+    }
+    on_stack[ri] = false;
+}
+
+/// The f64 tape elements that one run of region `r` pushes, when it pushes
+/// them with TapePushF64 ops of its own (not of nested regions) and does
+/// nothing else with the f64 tape, so that the room for all of them can be
+/// reserved when the run starts.
+fn f64_pushes(m: &Module, r: u32) -> Option<i64> {
+    fn other_use(m: &Module, r: u32, top: bool, k: &mut i64, depth: u32) -> bool {
+        if r as usize >= m.regions.len() || depth >= MAX_DEPTH {
+            return true;
+        }
+        for &oi in &m.regions[r as usize].ops {
+            let o = m.ops[oi as usize];
+            match o.kind {
+                op::TAPE_PUSH_F64 if top => {
+                    *k += (0..o.n_in as usize)
+                        .map(|j| m.ty(m.input(&o, j)).len)
+                        .sum::<i64>();
+                }
+                op::TAPE_PUSH_F64
+                | op::TAPE_POP_F64
+                | op::TAPE_READ_F64
+                | op::INSERT
+                | op::CALL_KERNEL
+                | op::RNG => return true,
+                _ => {}
+            }
+            for j in 0..o.n_regions as usize {
+                if other_use(m, m.region_of(&o, j), false, k, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    let mut k = 0;
+    (!other_use(m, r, true, &mut k, 0) && k > 0).then_some(k)
+}
+
+/// Adds to `uses[v]` every time an op of region `r` (or a nested region)
+/// reads value `v`.
+fn count_uses(m: &Module, r: u32, uses: &mut [u32], on_stack: &mut Vec<bool>, depth: u32) {
+    let ri = r as usize;
+    if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
+        return;
+    }
+    on_stack[ri] = true;
+    for &oi in &m.regions[ri].ops {
+        let o = m.ops[oi as usize];
+        for k in 0..o.n_in as usize {
+            let u = &mut uses[m.input(&o, k) as usize];
+            *u = u.saturating_add(1);
+        }
+        for k in 0..o.n_regions as usize {
+            count_uses(m, m.region_of(&o, k), uses, on_stack, depth + 1);
+        }
+    }
+    on_stack[ri] = false;
+}
+
+/// Ops in region `r` and its nested regions, up to `cap`.
+fn region_size(m: &Module, r: u32, cap: usize, depth: u32) -> usize {
+    let ri = r as usize;
+    if ri >= m.regions.len() || depth >= MAX_DEPTH {
+        return cap;
+    }
+    let mut n = 0;
+    for &oi in &m.regions[ri].ops {
+        n += 1;
+        let o = m.ops[oi as usize];
+        for k in 0..o.n_regions as usize {
+            n += region_size(m, m.region_of(&o, k), cap, depth + 1);
+            if n >= cap {
+                return cap;
+            }
+        }
+    }
+    n.min(cap)
+}
+
 // ---- lowering --------------------------------------------------------------
 
 /// Plain data access: aligned, never traps.
@@ -399,11 +696,106 @@ fn fixed() -> MemFlagsData {
         .with_can_move(true)
 }
 
-/// Doubles at `base + 8 * off`.
+/// Which array a `Mem` addresses. Slots of `IrFrame::vals` and
+/// `IrFrame::adj` may live in Cranelift variables (see `Promo`); other
+/// memory is always addressed directly.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Sp {
+    Other,
+    Vals,
+    Adj,
+}
+
+/// Doubles at `base + 8 * off`. `len` is the number of elements that the
+/// access may reach from `off`; `sp` says which array `off` indexes.
 #[derive(Clone, Copy)]
 struct Mem {
     base: Value,
     off: i64,
+    len: i64,
+    sp: Sp,
+}
+
+impl Mem {
+    /// Memory that is never promoted (pool, data, tape, stack).
+    fn raw(base: Value, off: i64) -> Mem {
+        Mem {
+            base,
+            off,
+            len: i64::MAX,
+            sp: Sp::Other,
+        }
+    }
+    /// The elements from `k` on.
+    fn shift(self, k: i64) -> Mem {
+        Mem {
+            off: self.off + k,
+            len: self.len - k,
+            ..self
+        }
+    }
+}
+
+/// An inclusive range that a native integer shadow is known to lie in.
+type Range = (i64, i64);
+const FULL_I64: Range = (i64::MIN, i64::MAX);
+const FULL_I32: Range = (i32::MIN as i64, i32::MAX as i64);
+/// Largest magnitude whose every integer a double holds exactly.
+const EXACT_F64_INT: i64 = 1 << 53;
+
+/// Per-function facts that decide which slots live in variables.
+///
+/// A slot is promoted when a loop of the function reads or writes it, no
+/// value of two or more elements covers it (so every access names it at a
+/// constant index), and no kernel gets a pointer to it. A promoted slot is
+/// loaded once on entry; reads use the variable. A write outside every loop
+/// also stores the slot at once; a write inside a loop marks the slot dirty,
+/// and the loop stores its dirty slots once per iteration. So at every loop
+/// iteration boundary and at the return, memory holds what the interpreter
+/// would have written. Failing paths leave promoted slots stale: a failed
+/// call's values are not used.
+#[derive(Default)]
+struct Promo {
+    slots: std::collections::HashSet<(Sp, i64)>,
+    /// Sorted, disjoint `[start, end)` ranges of `vals` covered by a value
+    /// of two or more elements.
+    multi_vals: Vec<(i64, i64)>,
+}
+
+fn covered(ranges: &[(i64, i64)], slot: i64) -> bool {
+    let k = ranges.partition_point(|r| r.1 <= slot);
+    k < ranges.len() && ranges[k].0 <= slot
+}
+
+fn merge_ranges(mut r: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    r.sort_unstable();
+    let mut out: Vec<(i64, i64)> = Vec::with_capacity(r.len());
+    for (a, b) in r {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// One level of region nesting during lowering.
+struct Scope {
+    /// A loop body stores its dirty slots at the end of every iteration;
+    /// an `If` arm passes them to the enclosing scope.
+    is_loop: bool,
+    /// A loop iteration that a final iteration follows (see
+    /// `counted_loop`). It stores nothing: the final iteration's code
+    /// writes every slot that the body may write, so its stores leave each
+    /// slot with its latest value.
+    fast: bool,
+    /// The loop body region of a fast iteration.
+    body: u32,
+    /// Promoted slots written since the last store, in first-write order.
+    dirty: Vec<(Sp, i64)>,
+    dirty_set: std::collections::HashSet<(Sp, i64)>,
+    /// Slots given an integer shadow fact in this scope.
+    marked: Vec<i64>,
 }
 
 /// An element index, constant or computed.
@@ -428,6 +820,41 @@ struct Lower<'a, 'b> {
     msg_slot: Option<(cranelift_codegen::ir::StackSlot, u32)>,
     fail: Block,
     uses_adj: bool,
+    promo: Promo,
+    /// Variables of promoted slots, in creation order.
+    vars: std::collections::HashMap<(Sp, i64), Variable>,
+    var_list: Vec<((Sp, i64), Variable)>,
+    /// Native i64 shadows of integer-valued `vals` slots. `marks[slot]`
+    /// holds where the current value of a slot's shadow is exact: the slot's
+    /// double equals the shadow rounded to a double, and the shadow lies in
+    /// the range. A slot without a mark has no usable shadow here.
+    shadows: std::collections::HashMap<i64, Variable>,
+    marks: std::collections::HashMap<i64, Range>,
+    scopes: Vec<Scope>,
+    /// Scalar `vals` slots that a region (with its nested regions) writes.
+    written: std::collections::HashMap<u32, std::rc::Rc<Vec<i64>>>,
+    /// The f64 tape's data, top, cap and cursor fields, held in variables.
+    tape: [(u32, Variable); 4],
+    tape_used: bool,
+    /// Writes of a deferred Select arm (see `lazy_select`): they define the
+    /// variables only. The final iteration computes and stores both arms.
+    ghost: bool,
+    /// Loops being peeled around the current point.
+    peel_depth: u32,
+    /// Whether peeling and lazy Selects are on (any opt level above 0).
+    peel: bool,
+    /// Integer constants in slots that this function never writes, found
+    /// on first need (see `foreign_consts`).
+    foreign: Option<std::collections::HashMap<i64, i64>>,
+    /// Inside a loop copy chosen by a check of such constants.
+    guarded: bool,
+    /// The f64 pushes of the current loop body have their room reserved at
+    /// the start of the iteration (see `f64_pushes`).
+    reserved_ahead: bool,
+    /// Uses of each value in this function, and the number of scalar values
+    /// in each slot, counted on first need.
+    uses: Option<(Vec<u32>, std::collections::HashMap<i64, u32>)>,
+    lazy_plans: std::collections::HashMap<u32, std::rc::Rc<LazyPlan>>,
 }
 
 type Body<'c, 'a, 'b> = dyn FnMut(&mut Lower<'a, 'b>, Ix) -> Result<(), Fail> + 'c;
@@ -438,20 +865,71 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn field(&mut self, off: u32) -> Value {
         self.b.ins().load(PTR, fixed(), self.frame, off as i32)
     }
+    /// The f64 tape fields that generated code keeps in variables, which
+    /// `compile_fn` declares up front and loads on entry when any is used.
+    /// Only TAPE_GROW and kernels read or change them behind its back, so
+    /// the top and cursor (the fields that generated code writes) are
+    /// stored before those callouts and all four are reloaded after them.
+    /// The top and cursor are stored again on return and on failure.
+    fn tape_var(&mut self, off: u32) -> Option<Variable> {
+        let v = self.tape.iter().find(|t| t.0 == off)?.1;
+        self.tape_used = true;
+        Some(v)
+    }
     fn load_i64(&mut self, off: u32) -> Value {
-        self.b.ins().load(I64, mem(), self.frame, off as i32)
+        match self.tape_var(off) {
+            Some(v) => self.b.use_var(v),
+            None => self.b.ins().load(I64, mem(), self.frame, off as i32),
+        }
     }
     fn store_i64(&mut self, x: Value, off: u32) {
-        self.b.ins().store(mem(), x, self.frame, off as i32);
+        match self.tape_var(off) {
+            Some(v) => self.b.def_var(v, x),
+            None => {
+                self.b.ins().store(mem(), x, self.frame, off as i32);
+            }
+        }
+    }
+    /// Stores the tape top and cursor variables into the frame.
+    fn sync_tape(&mut self) {
+        self.tape_used = true;
+        for (off, v) in [
+            (self.o.tape_f64_top, self.tape[1].1),
+            (self.o.tape_f64_cursor, self.tape[3].1),
+        ] {
+            let x = self.b.use_var(v);
+            self.b.ins().store(mem(), x, self.frame, off as i32);
+        }
+    }
+    /// Reloads the tape variables after a callout that may change them.
+    fn reload_tape(&mut self) {
+        for k in 0..self.tape.len() {
+            let (off, v) = self.tape[k];
+            let x = self.b.ins().load(I64, mem(), self.frame, off as i32);
+            self.b.def_var(v, x);
+        }
     }
     fn len(&self, v: u32) -> i64 {
         self.m.ty(v).len
     }
     fn vm(&mut self, v: u32) -> Mem {
         let base = self.field(self.o.vals);
+        let t = self.m.ty(v);
         Mem {
             base,
-            off: self.m.ty(v).off,
+            off: t.off,
+            len: t.len,
+            sp: Sp::Vals,
+        }
+    }
+    /// `vals` slots `[off, off + len)`.
+    fn vals_at(&mut self, off: i64, len: i64) -> Mem {
+        let base = self.field(self.o.vals);
+        Mem {
+            base,
+            off,
+            len,
+            sp: Sp::Vals,
         }
     }
     /// Pointer to the first slot of value `v`.
@@ -480,7 +958,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         self.uses_adj = true;
         let base = self.field(self.o.adj);
-        Ok(Mem { base, off: at })
+        Ok(Mem {
+            base,
+            off: at,
+            len: self.len(v),
+            sp: Sp::Adj,
+        })
     }
     fn cell_ptr(&mut self, oi: u32, o: &Op, v: u32) -> Result<Value, Fail> {
         let c = self.cell(oi, o, v)?;
@@ -499,13 +982,241 @@ impl<'a, 'b> Lower<'a, 'b> {
             Err(_) => (self.b.ins().iadd_imm_s(base, bytes), 0),
         }
     }
+    /// The slot that element `i` of `m` names, when it is a promoted one.
+    /// A dynamic index into a one-element extent can only be 0: every
+    /// dynamic index is checked against its extent before use.
+    fn slot_of(&self, m: Mem, i: Ix) -> Option<(Sp, i64)> {
+        if m.sp == Sp::Other {
+            return None;
+        }
+        let slot = match i {
+            Ix::C(c) => m.off + c,
+            Ix::D(_) if m.len == 1 => m.off,
+            Ix::D(_) => return None,
+        };
+        let key = (m.sp, slot);
+        self.promo.slots.contains(&key).then_some(key)
+    }
+    fn var_of(&mut self, key: (Sp, i64)) -> Variable {
+        if let Some(&v) = self.vars.get(&key) {
+            return v;
+        }
+        let v = self.b.declare_var(F64);
+        self.vars.insert(key, v);
+        self.var_list.push((key, v));
+        v
+    }
+    /// The address of a promoted slot, for loading or storing it.
+    fn slot_addr(&mut self, key: (Sp, i64)) -> (Value, i32) {
+        let base = self.field(if key.0 == Sp::Adj {
+            self.o.adj
+        } else {
+            self.o.vals
+        });
+        let m = Mem {
+            base,
+            off: key.1,
+            len: 1,
+            sp: Sp::Other,
+        };
+        self.addr(m, Ix::C(0))
+    }
     fn ld(&mut self, m: Mem, i: Ix) -> Value {
+        if let Some(key) = self.slot_of(m, i) {
+            let v = self.var_of(key);
+            return self.b.use_var(v);
+        }
         let (p, k) = self.addr(m, i);
         self.b.ins().load(F64, mem(), p, k)
     }
     fn st(&mut self, m: Mem, i: Ix, x: Value) {
+        if m.sp == Sp::Vals && !self.marks.is_empty() {
+            match i {
+                Ix::C(c) => self.unmark(m.off + c),
+                Ix::D(_) if m.len == 1 => self.unmark(m.off),
+                // Slots that a longer value covers never have a mark.
+                Ix::D(_) => {}
+            }
+        }
+        if let Some(key) = self.slot_of(m, i) {
+            let v = self.var_of(key);
+            self.b.def_var(v, x);
+            if self.ghost {
+                return;
+            }
+            match self.scopes.iter_mut().rev().find(|s| s.is_loop) {
+                Some(s) => {
+                    if s.dirty_set.insert(key) {
+                        s.dirty.push(key);
+                    }
+                }
+                None => {
+                    let (p, k) = self.addr(m, i);
+                    self.b.ins().store(mem(), x, p, k);
+                }
+            }
+            return;
+        }
         let (p, k) = self.addr(m, i);
         self.b.ins().store(mem(), x, p, k);
+    }
+    fn unmark(&mut self, slot: i64) {
+        self.marks.remove(&slot);
+    }
+    /// Stores the slots that the innermost loop body has left dirty.
+    fn flush_loop(&mut self) {
+        let Some(s) = self.scopes.iter_mut().rev().find(|s| s.is_loop) else {
+            return;
+        };
+        let dirty = std::mem::take(&mut s.dirty);
+        s.dirty_set.clear();
+        if s.fast {
+            return;
+        }
+        for key in dirty {
+            let v = self.var_of(key);
+            let x = self.b.use_var(v);
+            let (p, k) = self.slot_addr(key);
+            self.b.ins().store(mem(), x, p, k);
+        }
+    }
+    // ---- integer shadows ----
+
+    /// The one slot of scalar `v`, when it can carry a shadow: no longer
+    /// value covers it.
+    fn shadow_slot(&self, v: u32) -> Option<i64> {
+        let t = self.m.ty(v);
+        (t.len == 1 && !covered(&self.promo.multi_vals, t.off)).then_some(t.off)
+    }
+    /// Writes the double `f` to scalar `y`, together with its native
+    /// integer `s` (i64), where `f` is `s` rounded to a double and `s` lies
+    /// in `r`.
+    fn st_int(&mut self, y: u32, s: Value, f: Value, r: Range) {
+        let ym = self.vm(y);
+        self.st(ym, Ix::C(0), f);
+        let Some(slot) = self.shadow_slot(y) else {
+            return;
+        };
+        let var = match self.shadows.get(&slot) {
+            Some(&v) => v,
+            None => {
+                let v = self.b.declare_var(I64);
+                self.shadows.insert(slot, v);
+                v
+            }
+        };
+        self.b.def_var(var, s);
+        self.marks.insert(slot, r);
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.marked.push(slot);
+        }
+    }
+    /// The shadow of scalar `v` and its range, where one is exact here.
+    fn shadow(&mut self, v: u32) -> Option<(Value, Range)> {
+        let slot = self.shadow_slot(v)?;
+        let &r = self.marks.get(&slot)?;
+        let s = if r.0 == r.1 {
+            self.iconst(r.0)
+        } else {
+            let var = self.shadows[&slot];
+            self.b.use_var(var)
+        };
+        Some((s, r))
+    }
+    /// static_cast<int64_t> of scalar `v` (saturating), and a range for it.
+    fn int64_of(&mut self, v: u32) -> (Value, Range) {
+        if let Some((s, r)) = self.shadow(v) {
+            // Rounding to a double and back changes no integer this small.
+            if r.0 >= -EXACT_F64_INT && r.1 <= EXACT_F64_INT {
+                return (s, r);
+            }
+        }
+        let vm = self.vm(v);
+        let x = self.ld(vm, Ix::C(0));
+        (self.as_i64(x), FULL_I64)
+    }
+    /// The interpreter's int32 conversion of scalar `v` (an i32 value,
+    /// saturating), and a range for it.
+    fn int32_of(&mut self, v: u32) -> (Value, Range) {
+        if let Some((s, r)) = self.shadow(v) {
+            if r.0 >= i32::MIN as i64 && r.1 <= i32::MAX as i64 {
+                return (self.b.ins().ireduce(I32, s), r);
+            }
+        }
+        let vm = self.vm(v);
+        let x = self.ld(vm, Ix::C(0));
+        (self.b.ins().fcvt_to_sint_sat(I32, x), FULL_I32)
+    }
+    /// The interpreter's checked_index of scalar `v` into `size` elements.
+    fn index_of(&mut self, v: u32, size: i64) -> Result<Ix, Fail> {
+        if let Some((s, r)) = self.shadow(v) {
+            if r.0 >= 0 && r.1 < size {
+                return Ok(if r.0 == r.1 { Ix::C(r.0) } else { Ix::D(s) });
+            }
+            // In range, the shadow is the index; otherwise the double takes
+            // the interpreter's checks, which fail with its error.
+            let oob = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, s, size);
+            let cold = self.b.create_block();
+            let cont = self.b.create_block();
+            let i = self.b.append_block_param(cont, I64);
+            self.b.set_cold_block(cold);
+            self.b.ins().brif(oob, cold, &[], cont, &[s.into()]);
+            self.b.switch_to_block(cold);
+            let vm = self.vm(v);
+            let raw = self.ld(vm, Ix::C(0));
+            let k = self.as_i64(raw);
+            self.checked_index_slow(raw, k, size)?;
+            self.b.ins().jump(cont, &[k.into()]);
+            self.b.switch_to_block(cont);
+            return Ok(Ix::D(i));
+        }
+        let vm = self.vm(v);
+        let raw = self.ld(vm, Ix::C(0));
+        Ok(Ix::D(self.checked_index(raw, size)?))
+    }
+
+    fn push_scope(&mut self, is_loop: bool, fast: bool) {
+        self.scopes.push(Scope {
+            is_loop,
+            fast,
+            body: NONE,
+            dirty: Vec::new(),
+            dirty_set: Default::default(),
+            marked: Vec::new(),
+        });
+    }
+    /// Leaves a scope. A loop must have stored its dirty slots; an arm's
+    /// dirty slots pass to the enclosing scope, or are stored now when no
+    /// loop encloses it. Shadow facts made inside the scope end with it.
+    fn pop_scope(&mut self) {
+        let s = self.scopes.pop().expect("scope stack");
+        for slot in s.marked {
+            self.marks.remove(&slot);
+        }
+        debug_assert!(!s.is_loop || s.dirty.is_empty());
+        if s.dirty.is_empty() {
+            return;
+        }
+        match self.scopes.iter_mut().rev().find(|p| p.is_loop) {
+            Some(p) => {
+                for key in s.dirty {
+                    if p.dirty_set.insert(key) {
+                        p.dirty.push(key);
+                    }
+                }
+            }
+            None => {
+                for key in s.dirty {
+                    let v = self.var_of(key);
+                    let x = self.b.use_var(v);
+                    let (p, k) = self.slot_addr(key);
+                    self.b.ins().store(mem(), x, p, k);
+                }
+            }
+        }
     }
     /// `m[i] += x`, as one load, add and store.
     fn acc(&mut self, m: Mem, i: Ix, x: Value) {
@@ -594,11 +1305,38 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
 
     fn copy(&mut self, dst: Mem, src: Mem, len: i64) -> Result<(), Fail> {
-        self.each(len, &mut |l, i| {
-            let x = l.ld(src, i);
-            l.st(dst, i, x);
+        // Overlapping ranges copy element by element, in order, as the
+        // interpreter does.
+        let overlap = dst.sp == src.sp
+            && dst.sp != Sp::Other
+            && dst.off < src.off + len
+            && src.off < dst.off + len;
+        if len < 2 * COPY_CHUNK || overlap {
+            return self.each(len, &mut |l, i| {
+                let x = l.ld(src, i);
+                l.st(dst, i, x);
+                Ok(())
+            });
+        }
+        // Long copies move COPY_CHUNK elements per iteration. Every element
+        // lies in a value of `len` elements, so none is promoted. Raw memory
+        // (pool, data, tape, stack) never overlaps the value slots.
+        let chunks = len / COPY_CHUNK;
+        let n = self.iconst(chunks);
+        self.count_loop(n, &mut |l, i| {
+            let Ix::D(i) = i else { unreachable!() };
+            let at = Ix::D(l.b.ins().imul_imm_s(i, COPY_CHUNK));
+            let xs: Vec<Value> = (0..COPY_CHUNK).map(|k| l.ld(src.shift(k), at)).collect();
+            for (k, x) in xs.into_iter().enumerate() {
+                l.st(dst.shift(k as i64), at, x);
+            }
             Ok(())
-        })
+        })?;
+        for k in chunks * COPY_CHUNK..len {
+            let x = self.ld(src, Ix::C(k));
+            self.st(dst, Ix::C(k), x);
+        }
+        Ok(())
     }
 
     /// Branches to a cold block when `cond` (i8) holds. `f` emits the
@@ -701,12 +1439,34 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// The interpreter's checked_index: `raw` (an f64 holding an integer)
     /// as an index into `size` elements.
+    ///
+    /// The fast test (the truncation lies in [0, size) and converts back to
+    /// `raw`) holds exactly when the interpreter's checks pass with that
+    /// index; otherwise a cold block runs those checks, which then fail.
     fn checked_index(&mut self, raw: Value, size: i64) -> Result<Value, Fail> {
+        let i = self.as_i64(raw);
+        let back = self.i_to_f(i);
+        let whole = self.b.ins().fcmp(FloatCC::Equal, back, raw);
+        let inside = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, i, size);
+        let ok = self.b.ins().band(whole, inside);
+        let cold = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.set_cold_block(cold);
+        self.b.ins().brif(ok, cont, &[], cold, &[]);
+        self.b.switch_to_block(cold);
+        self.checked_index_slow(raw, i, size)?;
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+        Ok(i)
+    }
+
+    /// The interpreter's checks of an index, in its order and with its
+    /// errors; `i` is `raw` truncated.
+    fn checked_index_slow(&mut self, raw: Value, i: Value, size: i64) -> Result<(), Fail> {
         let lo = self.fconst(-9.0e15);
         let hi = self.fconst(9.0e15);
         let a = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, raw, lo);
         let c = self.b.ins().fcmp(FloatCC::LessThanOrEqual, raw, hi);
-        let i = self.as_i64(raw);
         let back = self.i_to_f(i);
         let whole = self.b.ins().fcmp(FloatCC::Equal, back, raw);
         let ok = self.b.ins().band(a, c);
@@ -724,8 +1484,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             l.b.ins().call_indirect(l.sigs.index, f, &[frame, i, n]);
             l.b.ins().jump(l.fail, &[]);
             Ok(())
-        })?;
-        Ok(i)
+        })
     }
 
     /// The element of `ty_of` that inputs [first, first + count) of the op
@@ -741,9 +1500,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let t = *self.m.ty(ty_of);
         if count == 1 && t.rank != 1 && self.len(self.m.input(o, first)) == 1 {
             let v = self.m.input(o, first);
-            let vm = self.vm(v);
-            let raw = self.ld(vm, Ix::C(0));
-            return Ok(Ix::D(self.checked_index(raw, t.len)?));
+            return self.index_of(v, t.len);
         }
         if count != t.rank as usize {
             return bad(
@@ -752,6 +1509,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 format!("{count} indices into a rank-{} value", t.rank),
             );
         }
+        // The constant part of the flat index, and the computed part.
+        let mut fixed: i64 = 0;
         let mut flat: Option<Value> = None;
         let mut stride: i64 = 1;
         for j in 0..count {
@@ -760,23 +1519,26 @@ impl<'a, 'b> Lower<'a, 'b> {
             if self.len(v) < 1 {
                 return bad(oi, o, "an empty index");
             }
-            let vm = self.vm(v);
-            let raw = self.ld(vm, Ix::C(0));
-            let i = self.checked_index(raw, t.dims[d] as i64)?;
-            let term = if stride == 1 {
-                i
-            } else {
-                self.b.ins().imul_imm_s(i, stride)
-            };
-            flat = Some(match flat {
-                None => term,
-                Some(f) => self.b.ins().iadd(f, term),
-            });
+            match self.index_of(v, t.dims[d] as i64)? {
+                Ix::C(c) => fixed += c * stride,
+                Ix::D(i) => {
+                    let term = if stride == 1 {
+                        i
+                    } else {
+                        self.b.ins().imul_imm_s(i, stride)
+                    };
+                    flat = Some(match flat {
+                        None => term,
+                        Some(f) => self.b.ins().iadd(f, term),
+                    });
+                }
+            }
             stride *= t.dims[d] as i64;
         }
         Ok(match flat {
-            None => Ix::C(0),
-            Some(f) => Ix::D(f),
+            None => Ix::C(fixed),
+            Some(f) if fixed == 0 => Ix::D(f),
+            Some(f) => Ix::D(self.b.ins().iadd_imm_s(f, fixed)),
         })
     }
 
@@ -793,12 +1555,14 @@ impl<'a, 'b> Lower<'a, 'b> {
         let cap = self.load_i64(cap_off);
         let full = self.b.ins().icmp(IntCC::SignedGreaterThan, need, cap);
         self.cold_if(full, false, |l| {
+            l.sync_tape();
             let f = l.fn_ptr(fns::TAPE_GROW);
             let w = l.b.ins().iconst(I32, which as i64);
             let frame = l.frame;
             let c = l.b.ins().call_indirect(l.sigs.grow, f, &[frame, w, need]);
             let st = l.b.inst_results(c)[0];
             l.check(st);
+            l.reload_tape();
             Ok(())
         })
     }
@@ -807,17 +1571,22 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn push_f64(&mut self, src: Mem, len: i64) -> Result<(), Fail> {
         let top = self.load_i64(self.o.tape_f64_top);
         let need = self.b.ins().iadd_imm_s(top, len);
-        self.reserve(0, need)?;
+        if !self.reserved_ahead {
+            self.reserve(0, need)?;
+        }
         let data = self.field_mut(self.o.tape_f64);
         let sh = self.b.ins().ishl_imm_s(top, 3);
         let base = self.b.ins().iadd(data, sh);
-        self.copy(Mem { base, off: 0 }, src, len)?;
+        self.copy(Mem::raw(base, 0), src, len)?;
         self.store_i64(need, self.o.tape_f64_top);
         Ok(())
     }
     /// A frame pointer field that callouts may change (the tape storage).
     fn field_mut(&mut self, off: u32) -> Value {
-        self.b.ins().load(PTR, mem(), self.frame, off as i32)
+        match self.tape_var(off) {
+            Some(v) => self.b.use_var(v),
+            None => self.b.ins().load(PTR, mem(), self.frame, off as i32),
+        }
     }
     fn push_bit(&mut self, bit: Value) -> Result<(), Fail> {
         let top = self.load_i64(self.o.tape_bit_top);
@@ -906,10 +1675,10 @@ impl<'a, 'b> Lower<'a, 'b> {
             segs.iter()
                 .any(|&(src0, _, k)| overlaps((dst0, n), (src0, k)))
         });
-        let vals = self.field(self.o.vals);
         if !hazard {
             for (a, b, n) in segs {
-                self.copy(Mem { base: vals, off: b }, Mem { base: vals, off: a }, n)?;
+                let (dm, sm) = (self.vals_at(b, n), self.vals_at(a, n));
+                self.copy(dm, sm, n)?;
             }
             return Ok(());
         }
@@ -929,12 +1698,14 @@ impl<'a, 'b> Lower<'a, 'b> {
         let tmp = self.b.ins().stack_addr(PTR, slot, 0);
         let mut at = 0;
         for &(a, _, n) in &segs {
-            self.copy(Mem { base: tmp, off: at }, Mem { base: vals, off: a }, n)?;
+            let sm = self.vals_at(a, n);
+            self.copy(Mem::raw(tmp, at), sm, n)?;
             at += n;
         }
         at = 0;
         for &(_, b, n) in &segs {
-            self.copy(Mem { base: vals, off: b }, Mem { base: tmp, off: at }, n)?;
+            let dm = self.vals_at(b, n);
+            self.copy(dm, Mem::raw(tmp, at), n)?;
             at += n;
         }
         Ok(())
@@ -963,6 +1734,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         self.on_stack[ri] = true;
         self.depth += 1;
+        let lazy = if self.lazy_on(r) {
+            Some(self.lazy_plan(r))
+        } else {
+            None
+        };
         let mut y = None;
         for &oi in &self.m.regions[ri].ops {
             let o = self.m.ops[oi as usize];
@@ -970,11 +1746,201 @@ impl<'a, 'b> Lower<'a, 'b> {
                 y = Some(oi);
                 break;
             }
+            if let Some(p) = &lazy {
+                if p.deferred.contains(&oi) {
+                    continue;
+                }
+                if let Some(arms) = p.selects.get(&oi) {
+                    self.lazy_select(&o, arms)?;
+                    continue;
+                }
+            }
             self.op(oi, &o)?;
         }
         self.depth -= 1;
         self.on_stack[ri] = false;
         Ok(y)
+    }
+
+    /// Lazy Selects apply in iterations that a final iteration follows, to
+    /// the Selects of the loop body itself: the final iteration runs each of
+    /// those, so it computes both arms' chains again. (A Select in an If arm
+    /// might not run then, and its chains would keep deferred values.)
+    fn lazy_on(&self, r: u32) -> bool {
+        self.peel
+            && !self.ghost
+            && self
+                .scopes
+                .iter()
+                .rev()
+                .find(|s| s.is_loop)
+                .is_some_and(|s| s.fast && s.body == r)
+    }
+
+    /// Finds the Selects of region `r` whose arms can run only when taken.
+    ///
+    /// An arm qualifies with the chain of ops of this region that computes
+    /// it, where each op is pure (`pure_op`), has one scalar output that one
+    /// op reads (the next op of the chain or the Select) and that lives in a
+    /// promoted slot of its own. No other op between the chain and the
+    /// Select may write a slot that the chain reads. Then skipping the
+    /// untaken arm changes nothing that this iteration observes; the final
+    /// iteration of the loop computes both arms, so memory ends as the
+    /// interpreter leaves it.
+    fn lazy_plan(&mut self, r: u32) -> std::rc::Rc<LazyPlan> {
+        if let Some(p) = self.lazy_plans.get(&r) {
+            return p.clone();
+        }
+        let m = self.m;
+        if self.uses.is_none() {
+            let mut uses = vec![0u32; m.types.len()];
+            let mut on_stack = vec![false; m.regions.len()];
+            count_uses(m, self.f.body, &mut uses, &mut on_stack, 0);
+            let mut owners = std::collections::HashMap::<i64, u32>::new();
+            for t in m.types.iter().filter(|t| t.len == 1) {
+                *owners.entry(t.off).or_default() += 1;
+            }
+            self.uses = Some((uses, owners));
+        }
+        let (uses, owners) = self.uses.as_ref().unwrap();
+        let ops = &m.regions[r as usize].ops;
+        // Position of the op that defines each value of this region.
+        let mut def = std::collections::HashMap::new();
+        for (k, &oi) in ops.iter().enumerate() {
+            let o = &m.ops[oi as usize];
+            if o.n_out == 1 {
+                def.insert(m.output(o, 0), k);
+            }
+        }
+        let scalar_own = |v: u32| {
+            let t = m.ty(v);
+            t.len == 1
+                && owners.get(&t.off) == Some(&1)
+                && !covered(&self.promo.multi_vals, t.off)
+                && self.promo.slots.contains(&(Sp::Vals, t.off))
+        };
+        let mut plan = LazyPlan::default();
+        for (p, &si) in ops.iter().enumerate() {
+            let so = &m.ops[si as usize];
+            if so.kind != op::SELECT || so.n_in < 3 || so.n_out < 1 {
+                continue;
+            }
+            if (0..3).any(|k| m.ty(m.input(so, k)).len != 1) || m.ty(m.output(so, 0)).len != 1 {
+                continue;
+            }
+            let mut arms: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+            let mut costly = false;
+            for (arm, k) in arms.iter_mut().zip([1, 2]) {
+                let mut stack = vec![m.input(so, k)];
+                while let Some(v) = stack.pop() {
+                    let Some(&q) = def.get(&v) else { continue };
+                    let oi = ops[q];
+                    let o = &m.ops[oi as usize];
+                    let Some(cost) = pure_op(o) else { continue };
+                    let n_in = if o.kind == op::UNARY { 1 } else { 2 };
+                    if q >= p
+                        || plan.deferred.contains(&oi)
+                        || o.n_in < n_in
+                        || uses[v as usize] != 1
+                        || !scalar_own(v)
+                        || (0..n_in as usize).any(|j| m.ty(m.input(o, j)).len != 1)
+                    {
+                        continue;
+                    }
+                    costly |= cost;
+                    arm.push(q);
+                    stack.extend((0..n_in as usize).map(|j| m.input(o, j)));
+                }
+                arm.sort_unstable();
+                arm.dedup();
+            }
+            if !costly {
+                continue;
+            }
+            let chain: std::collections::HashSet<usize> = arms.iter().flatten().copied().collect();
+            let first = *chain.iter().min().unwrap();
+            // Slots that the chains read from outside them.
+            let mut leaves = Vec::new();
+            for &q in &chain {
+                let o = &m.ops[ops[q] as usize];
+                for j in 0..o.n_in as usize {
+                    let v = m.input(o, j);
+                    if def.get(&v).is_none_or(|d| !chain.contains(d)) {
+                        leaves.push(m.ty(v).off);
+                    }
+                }
+            }
+            if leaves.iter().any(|&l| covered(&self.promo.multi_vals, l)) {
+                continue;
+            }
+            let mut clobbered = false;
+            for (q, &oi) in ops.iter().enumerate().take(p).skip(first) {
+                if chain.contains(&q) {
+                    continue;
+                }
+                let o = &m.ops[oi as usize];
+                let mut w = Vec::new();
+                for k in 0..o.n_out as usize {
+                    let t = m.ty(m.output(o, k));
+                    w.extend(leaves.iter().filter(|&&l| t.off <= l && l < t.off + t.len));
+                }
+                let mut on_stack = vec![false; m.regions.len()];
+                for k in 0..o.n_regions as usize {
+                    written_scalars(m, m.region_of(o, k), &mut w, &mut on_stack, 0);
+                }
+                if w.iter().any(|x| leaves.contains(x)) {
+                    clobbered = true;
+                    break;
+                }
+            }
+            if clobbered {
+                continue;
+            }
+            for q in &chain {
+                plan.deferred.insert(ops[*q]);
+            }
+            let [a, b] = arms;
+            plan.selects.insert(
+                si,
+                (
+                    a.into_iter().map(|q| ops[q]).collect(),
+                    b.into_iter().map(|q| ops[q]).collect(),
+                ),
+            );
+        }
+        let plan = std::rc::Rc::new(plan);
+        self.lazy_plans.insert(r, plan.clone());
+        plan
+    }
+
+    /// A planned Select: branches on the condition and runs only the taken
+    /// arm's chain. The chains' writes define variables only.
+    fn lazy_select(&mut self, o: &Op, arms: &(Vec<u32>, Vec<u32>)) -> Result<(), Fail> {
+        let (c, y) = (self.m.input(o, 0), self.m.output(o, 0));
+        let cm = self.vm(c);
+        let cv = self.ld(cm, Ix::C(0));
+        let take_a = self.nonzero(cv);
+        let ba = self.b.create_block();
+        let bb = self.b.create_block();
+        let merge = self.b.create_block();
+        let r = self.b.append_block_param(merge, F64);
+        self.b.ins().brif(take_a, ba, &[], bb, &[]);
+        for (blk, chain, k) in [(ba, &arms.0, 1), (bb, &arms.1, 2)] {
+            self.b.switch_to_block(blk);
+            self.ghost = true;
+            for &oi in chain {
+                let co = self.m.ops[oi as usize];
+                self.op(oi, &co)?;
+            }
+            self.ghost = false;
+            let xm = self.vm(self.m.input(o, k));
+            let x = self.ld(xm, Ix::C(0));
+            self.b.ins().jump(merge, &[x.into()]);
+        }
+        self.b.switch_to_block(merge);
+        let ym = self.vm(y);
+        self.st(ym, Ix::C(0), r);
+        Ok(())
     }
 
     fn yield_of(
@@ -1021,21 +1987,20 @@ impl<'a, 'b> Lower<'a, 'b> {
                     return bad(oi, o, "constant lies outside the pool");
                 }
                 let ym = self.vm(y);
-                if n <= CONST_IMMEDIATE {
+                let c = self.m.pool.get(at as usize).copied().unwrap_or(0.0);
+                if n == 1 && c == c.trunc() && c.abs() <= EXACT_F64_INT as f64 {
+                    // An integer constant also gets a shadow.
+                    let s = self.iconst(c as i64);
+                    let f = self.fconst(c);
+                    self.st_int(y, s, f, (c as i64, c as i64));
+                } else if n <= CONST_IMMEDIATE {
                     for k in 0..n {
                         let x = self.fconst(self.m.pool[(at + k) as usize]);
                         self.st(ym, Ix::C(k), x);
                     }
                 } else {
                     let pool = self.field(self.o.pool);
-                    self.copy(
-                        ym,
-                        Mem {
-                            base: pool,
-                            off: at,
-                        },
-                        n,
-                    )?;
+                    self.copy(ym, Mem::raw(pool, at), n)?;
                 }
             }
             op::ARG => {
@@ -1045,14 +2010,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let null = self.b.ins().icmp_imm_s(IntCC::Equal, data, 0);
                 self.raise_if(null, b"StanLIR: no data bound")?;
                 let ym = self.vm(y);
-                self.copy(
-                    ym,
-                    Mem {
-                        base: data,
-                        off: o.aux as i64,
-                    },
-                    self.len(y),
-                )?;
+                self.copy(ym, Mem::raw(data, o.aux as i64), self.len(y))?;
             }
             op::UNARY => self.unary(oi, o)?,
             op::BINARY => self.binary(oi, o)?,
@@ -1262,15 +2220,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 for k in 0..o.n_in as usize {
                     let x = self.m.input(o, k);
                     let xm = self.vm(x);
-                    let vals = self.field(self.o.vals);
-                    self.copy(
-                        Mem {
-                            base: vals,
-                            off: at,
-                        },
-                        xm,
-                        self.len(x),
-                    )?;
+                    let dm = self.vals_at(at, self.len(x));
+                    self.copy(dm, xm, self.len(x))?;
                     at += self.len(x);
                 }
             }
@@ -1358,7 +2309,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let mut at = 0;
                 for y in outs {
                     let ym = self.vm(y);
-                    self.copy(ym, Mem { base, off: at }, self.len(y))?;
+                    self.copy(ym, Mem::raw(base, at), self.len(y))?;
                     at += self.len(y);
                 }
             }
@@ -1583,6 +2534,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             s if s >= bin::COUNT => return bad(oi, o, format!("unknown binary op {s}")),
             _ => {}
         }
+        if n == 1 && sub >= bin::IADD && sub != bin::AND && sub != bin::OR {
+            return self.int_binary(sub, a, b, y);
+        }
         let (la, lb) = (self.len(a), self.len(b));
         let (am, bm, ym) = (self.vm(a), self.vm(b), self.vm(y));
         self.each(n, &mut |l, i| {
@@ -1604,7 +2558,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                     };
                     l.b.ins().fcvt_from_sint(F64, r)
                 }
-                bin::IDIV | bin::IMOD => l.int_div(sub == bin::IMOD, x, z),
+                bin::IDIV | bin::IMOD => {
+                    let p = l.b.ins().fcvt_to_sint_sat(I32, x);
+                    let q = l.b.ins().fcvt_to_sint_sat(I32, z);
+                    let r = l.int_div(sub == bin::IMOD, p, q);
+                    l.b.ins().fcvt_from_sint(F64, r)
+                }
                 bin::AND | bin::OR => {
                     let p = l.nonzero(x);
                     let q = l.nonzero(z);
@@ -1632,11 +2591,70 @@ impl<'a, 'b> Lower<'a, 'b> {
         })
     }
 
-    /// int_arith Div/Mod: -1 wraps (0 - a, remainder 0), 0 raises
-    /// stan::math::divide's error through FN_DIV_ZERO.
-    fn int_div(&mut self, modulo: bool, x: Value, z: Value) -> Value {
-        let p = self.b.ins().fcvt_to_sint_sat(I32, x);
-        let q = self.b.ins().fcvt_to_sint_sat(I32, z);
+    /// A scalar integer op (IAdd to TripCount) on native integers: the
+    /// operands' shadows where they are exact, and a shadow for the result.
+    fn int_binary(&mut self, sub: u16, a: u32, b: u32, y: u32) -> Result<(), Fail> {
+        if sub == bin::IADD || sub == bin::ISUB || sub == bin::IMUL {
+            let (p, pr) = self.int32_of(a);
+            let (q, qr) = self.int32_of(b);
+            let (r, ends) = match sub {
+                bin::IADD => (
+                    self.b.ins().iadd(p, q),
+                    [pr.0 + qr.0, pr.1 + qr.1, pr.0 + qr.0, pr.1 + qr.1],
+                ),
+                bin::ISUB => (
+                    self.b.ins().isub(p, q),
+                    [pr.0 - qr.1, pr.1 - qr.0, pr.0 - qr.1, pr.1 - qr.0],
+                ),
+                _ => (
+                    self.b.ins().imul(p, q),
+                    [pr.0 * qr.0, pr.0 * qr.1, pr.1 * qr.0, pr.1 * qr.1],
+                ),
+            };
+            // Operand ranges lie in i32, so these i64 bounds are exact; the
+            // op wraps in i32 unless they fit.
+            let lo = *ends.iter().min().unwrap();
+            let hi = *ends.iter().max().unwrap();
+            let range = if lo >= i32::MIN as i64 && hi <= i32::MAX as i64 {
+                (lo, hi)
+            } else {
+                FULL_I32
+            };
+            let s = self.b.ins().sextend(I64, r);
+            let f = self.b.ins().fcvt_from_sint(F64, r);
+            self.st_int(y, s, f, range);
+        } else if sub == bin::IDIV || sub == bin::IMOD {
+            let (p, _) = self.int32_of(a);
+            let (q, _) = self.int32_of(b);
+            let r = self.int_div(sub == bin::IMOD, p, q);
+            let s = self.b.ins().sextend(I64, r);
+            let f = self.b.ins().fcvt_from_sint(F64, r);
+            self.st_int(y, s, f, FULL_I32);
+        } else {
+            // TripCount: max(0, (int64)b - (int64)a + 1).
+            let (p, pr) = self.int64_of(a);
+            let (q, qr) = self.int64_of(b);
+            let d = self.b.ins().isub(q, p);
+            let t = self.b.ins().iadd_imm_s(d, 1);
+            let zero = self.iconst(0);
+            let pos = self.b.ins().icmp(IntCC::SignedGreaterThan, t, zero);
+            let t = self.b.ins().select(pos, t, zero);
+            let lo = (qr.0 as i128 - pr.1 as i128 + 1).max(0);
+            let hi = (qr.1 as i128 - pr.0 as i128 + 1).max(0);
+            let range = if pr != FULL_I64 && qr != FULL_I64 && hi <= i64::MAX as i128 {
+                (lo as i64, hi as i64)
+            } else {
+                (0, i64::MAX)
+            };
+            let f = self.i_to_f(t);
+            self.st_int(y, t, f, range);
+        }
+        Ok(())
+    }
+
+    /// int_arith Div/Mod of i32 values: -1 wraps (0 - a, remainder 0), 0
+    /// raises stan::math::divide's error through FN_DIV_ZERO. Returns i32.
+    fn int_div(&mut self, modulo: bool, p: Value, q: Value) -> Value {
         let merge = self.b.create_block();
         let r = self.b.append_block_param(merge, I32);
         let minus1 = self.b.create_block();
@@ -1668,7 +2686,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         self.b.ins().jump(merge, &[v.into()]);
         self.b.switch_to_block(merge);
-        self.b.ins().fcvt_from_sint(F64, r)
+        r
     }
 
     fn insert(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
@@ -1715,7 +2733,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let data = self.field_mut(self.o.tape_f64);
                 let sh = self.b.ins().ishl_imm_s(top, 3);
                 let base = self.b.ins().iadd(data, sh);
-                let tm = Mem { base, off: 0 };
+                let tm = Mem::raw(base, 0);
                 self.each(n, &mut |l, k| {
                     let raw = l.ld(im, k);
                     let at = l.as_i64(raw);
@@ -1741,9 +2759,18 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             let at = self.flat_index(oi, o, 1, n_idx, x)?;
             if save {
-                let (p, k) = self.addr(xm, at);
-                let base = self.b.ins().iadd_imm_s(p, k as i64);
-                self.push_f64(Mem { base, off: 0 }, 1)?;
+                // The old element, through `ld` so that a promoted slot
+                // reads its variable.
+                let old = match at {
+                    Ix::C(c) => xm.shift(c),
+                    Ix::D(_) if xm.len == 1 => xm,
+                    Ix::D(_) => {
+                        let (p, k) = self.addr(xm, at);
+                        let base = self.b.ins().iadd_imm_s(p, k as i64);
+                        Mem::raw(base, 0)
+                    }
+                };
+                self.push_f64(old, 1)?;
             }
             if !same {
                 self.copy(ym, xm, size)?;
@@ -1802,10 +2829,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 };
                 self.b.def_var(r, init);
                 if n > 1 {
-                    let xs = Mem {
-                        base: xm.base,
-                        off: xm.off + 1,
-                    };
+                    let xs = xm.shift(1);
                     self.each(n - 1, &mut |l, i| {
                         let v = l.ld(xs, i);
                         let cur = l.b.use_var(r);
@@ -2024,12 +3048,21 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         let f = self.fn_ptr(fns::CALL_KERNEL);
         let frame = self.frame;
+        self.sync_tape();
         let c = self
             .b
             .ins()
             .call_indirect(self.sigs.kernel, f, &[ctx, kfn, frame]);
         let st = self.b.inst_results(c)[0];
         self.check(st);
+        self.reload_tape();
+        // The kernel wrote its outputs through pointers.
+        for k in 0..o.n_out as usize {
+            let y = self.m.output(o, k);
+            if self.len(y) == 1 {
+                self.unmark(self.m.ty(y).off);
+            }
+        }
 
         if let Some((start, pad, s0)) = saved {
             if call == CALL_FORWARD_SAVE_SCRATCH {
@@ -2050,16 +3083,224 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     // ---- control flow ----
 
+    /// Drops the shadow facts of the slots that `regions` write: a loop
+    /// body starts each iteration with whatever the last one left.
+    fn kill_written(&mut self, regions: &[u32]) {
+        if self.marks.is_empty() {
+            return;
+        }
+        for &r in regions {
+            let w = match self.written.get(&r) {
+                Some(w) => w.clone(),
+                None => {
+                    let mut out = Vec::new();
+                    let mut on_stack = vec![false; self.m.regions.len()];
+                    written_scalars(self.m, r, &mut out, &mut on_stack, 0);
+                    out.sort_unstable();
+                    out.dedup();
+                    let w = std::rc::Rc::new(out);
+                    self.written.insert(r, w.clone());
+                    w
+                }
+            };
+            for slot in w.iter() {
+                self.marks.remove(slot);
+            }
+        }
+    }
+
+    /// One iteration of the loop over `body`: a scope whose dirty slots are
+    /// stored at its end, unless it is `fast`.
+    fn iteration(
+        &mut self,
+        fast: bool,
+        body: u32,
+        f: impl FnOnce(&mut Self) -> Result<(), Fail>,
+    ) -> Result<(), Fail> {
+        self.push_scope(true, fast);
+        self.scopes.last_mut().unwrap().body = body;
+        f(self)?;
+        self.flush_loop();
+        self.pop_scope();
+        Ok(())
+    }
+
+    /// `trip` iterations of `body` (given the iteration number), with the
+    /// dirty slots stored after each. When `peel` allows, the last
+    /// iteration is a separate copy, and the others store nothing and may
+    /// defer Select arms (see `Scope::fast` and `lazy_on`).
+    fn counted_loop(
+        &mut self,
+        trip: Value,
+        body_region: u32,
+        body: &mut dyn FnMut(&mut Self, Value) -> Result<(), Fail>,
+    ) -> Result<(), Fail> {
+        let peel = self.peel
+            && self.peel_depth < PEEL_DEPTH
+            && region_size(self.m, body_region, PEEL_OPS, 0) < PEEL_OPS;
+        if !peel {
+            return self.count_loop(trip, &mut |l, t| {
+                let Ix::D(t) = t else { unreachable!() };
+                l.iteration(false, body_region, |l| body(l, t))
+            });
+        }
+        self.peel_depth += 1;
+        let last = self.b.ins().iadd_imm_s(trip, -1);
+        self.count_loop(last, &mut |l, t| {
+            let Ix::D(t) = t else { unreachable!() };
+            l.iteration(true, body_region, |l| body(l, t))
+        })?;
+        let fin = self.b.create_block();
+        let after = self.b.create_block();
+        let any = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, trip, 0);
+        self.b.ins().brif(any, fin, &[], after, &[]);
+        self.b.switch_to_block(fin);
+        // The last iteration runs once: loops inside it are not peeled.
+        let depth = std::mem::replace(&mut self.peel_depth, PEEL_DEPTH);
+        self.iteration(false, body_region, |l| body(l, last))?;
+        self.peel_depth = depth;
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(after);
+        self.peel_depth -= 1;
+        Ok(())
+    }
+
+    /// Integer constants that this loop reads from slots that this function
+    /// never writes, where the module's only writer of the slot is a Const
+    /// op (usually of the forward pass, read here by the reverse pass).
+    fn foreign_consts(&mut self, o: &Op) -> Vec<(u32, i64)> {
+        let m = self.m;
+        if self.foreign.is_none() {
+            let mut written = Vec::new();
+            let mut on_stack = vec![false; m.regions.len()];
+            written_scalars(m, self.f.body, &mut written, &mut on_stack, 0);
+            let written: std::collections::HashSet<i64> = written.into_iter().collect();
+            // Slots whose only writer in the module is an integer Const.
+            let mut consts = std::collections::HashMap::<i64, Option<i64>>::new();
+            for co in &m.ops {
+                for k in 0..co.n_out as usize {
+                    let t = m.ty(m.output(co, k));
+                    if t.len != 1 {
+                        continue;
+                    }
+                    let c = m.pool.get(co.aux as usize).copied();
+                    let val = match c {
+                        Some(c)
+                            if co.kind == op::CONST
+                                && c == c.trunc()
+                                && c.abs() <= EXACT_F64_INT as f64 =>
+                        {
+                            Some(c as i64)
+                        }
+                        _ => None,
+                    };
+                    consts.entry(t.off).and_modify(|e| *e = None).or_insert(val);
+                }
+            }
+            let known = consts
+                .into_iter()
+                .filter_map(|(slot, c)| Some((slot, c?)))
+                .filter(|(slot, _)| !written.contains(slot))
+                .collect();
+            self.foreign = Some(known);
+        }
+        let known = self.foreign.as_ref().unwrap();
+        let mut found: Vec<(u32, i64)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut visit = |v: u32, found: &mut Vec<(u32, i64)>| {
+            let t = m.ty(v);
+            if t.len == 1 && !covered(&self.promo.multi_vals, t.off) && seen.insert(t.off) {
+                if let Some(&c) = known.get(&t.off) {
+                    if !self.marks.contains_key(&t.off) {
+                        found.push((v, c));
+                    }
+                }
+            }
+        };
+        for k in 0..o.n_in as usize {
+            visit(m.input(o, k), &mut found);
+        }
+        let mut stack: Vec<(u32, u32)> = (0..o.n_regions as usize)
+            .map(|k| (m.region_of(o, k), 0))
+            .collect();
+        while let Some((r, depth)) = stack.pop() {
+            if r as usize >= m.regions.len() || depth >= MAX_DEPTH {
+                continue;
+            }
+            for &oi in &m.regions[r as usize].ops {
+                let io = m.ops[oi as usize];
+                for k in 0..io.n_in as usize {
+                    visit(m.input(&io, k), &mut found);
+                }
+                stack.extend((0..io.n_regions as usize).map(|k| (m.region_of(&io, k), depth + 1)));
+            }
+        }
+        found.truncate(MAX_GUARDS);
+        found
+    }
+
+    /// A For loop. When it reads integer constants that another function
+    /// wrote (see `foreign_consts`), a check of their slots chooses between
+    /// a copy that knows their values and a plain copy for any other frame.
     fn lower_for(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let facts = if self.peel && !self.guarded {
+            self.foreign_consts(o)
+        } else {
+            Vec::new()
+        };
+        if facts.is_empty() {
+            return self.lower_for_body(oi, o);
+        }
+        let mut ok: Option<Value> = None;
+        for &(v, c) in &facts {
+            let vm = self.vm(v);
+            let x = self.ld(vm, Ix::C(0));
+            let cf = self.fconst(c as f64);
+            let eq = self.b.ins().fcmp(FloatCC::Equal, x, cf);
+            ok = Some(match ok {
+                None => eq,
+                Some(a) => self.b.ins().band(a, eq),
+            });
+        }
+        let known = self.b.create_block();
+        let plain = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(ok.unwrap(), known, &[], plain, &[]);
+        self.guarded = true;
+        for (blk, specialize) in [(known, true), (plain, false)] {
+            self.b.switch_to_block(blk);
+            self.push_scope(false, false);
+            let peel = self.peel;
+            if specialize {
+                // The slot equals the constant, so its shadow is exact.
+                for &(v, c) in &facts {
+                    let slot = self.m.ty(v).off;
+                    self.marks.insert(slot, (c, c));
+                    self.scopes.last_mut().unwrap().marked.push(slot);
+                }
+            } else {
+                self.peel = false;
+            }
+            let r = self.lower_for_body(oi, o);
+            self.peel = peel;
+            self.pop_scope();
+            r?;
+            self.b.ins().jump(merge, &[]);
+        }
+        self.guarded = false;
+        self.b.switch_to_block(merge);
+        Ok(())
+    }
+
+    fn lower_for_body(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
         if o.n_regions < 1 || o.n_in < 1 {
             return bad(oi, o, "needs a body and a trip count or bounds");
         }
         let body = self.m.region_of(o, 0);
         if o.law & FOR_REVERSE != 0 {
-            let tm = self.vm(self.m.input(o, 0));
-            let tv = self.ld(tm, Ix::C(0));
-            let trip = self.as_i64(tv);
-            return self.count_loop(trip, &mut |l, _| {
+            let (trip, _) = self.int64_of(self.m.input(o, 0));
+            self.kill_written(&[body]);
+            return self.counted_loop(trip, body, &mut |l, _| {
                 l.region(body)?;
                 Ok(())
             });
@@ -2076,28 +3317,63 @@ impl<'a, 'b> Lower<'a, 'b> {
         if init.len() != carried.len() || o.n_out as usize != carried.len() {
             return bad(oi, o, "carried values do not match");
         }
-        let lm = self.vm(self.m.input(o, 0));
-        let hm = self.vm(self.m.input(o, 1));
-        let lv = self.ld(lm, Ix::C(0));
-        let hv = self.ld(hm, Ix::C(0));
-        let lo = self.as_i64(lv);
-        let hi = self.as_i64(hv);
+        let (lo, lr) = self.int64_of(self.m.input(o, 0));
+        let (hi, hr) = self.int64_of(self.m.input(o, 1));
         let d = self.b.ins().isub(hi, lo);
         let t = self.b.ins().iadd_imm_s(d, 1);
         let zero = self.iconst(0);
         let pos = self.b.ins().icmp(IntCC::SignedGreaterThan, t, zero);
         let trip = self.b.ins().select(pos, t, zero);
         self.assign(oi, o, &init, &carried)?;
-        let iv = self.vm(args[0]);
-        self.count_loop(trip, &mut |l, t| {
-            let Ix::D(t) = t else { unreachable!() };
-            let i = l.b.ins().iadd(lo, t);
-            let fi = l.i_to_f(i);
-            l.st(iv, Ix::C(0), fi);
-            let y = l.region(body)?;
-            let ys = l.yield_of(oi, o, y, 0, carried.len())?;
-            l.assign(oi, o, &ys, &carried)
-        })?;
+        // The induction variable lies in [lo, hi] whenever the body runs.
+        let iv_range = if lr != FULL_I64 && hr != FULL_I64 {
+            (lr.0, hr.1)
+        } else {
+            FULL_I64
+        };
+        let unroll = if lr.0 == lr.1 && hr.0 == hr.1 {
+            let n = (hr.0 as i128 - lr.0 as i128 + 1).max(0);
+            (n <= UNROLL_TRIPS
+                && n * (region_size(self.m, body, UNROLL_OPS, 0) as i128) < UNROLL_OPS as i128)
+                .then_some(n as i64)
+        } else {
+            None
+        };
+        if let Some(n) = unroll {
+            // A short loop with constant bounds becomes straight-line code,
+            // with the induction variable a constant in each copy.
+            for k in 0..n {
+                let i = lr.0 + k;
+                let s = self.iconst(i);
+                let f = self.fconst(i as f64);
+                self.st_int(args[0], s, f, (i, i));
+                let y = self.region(body)?;
+                let ys = self.yield_of(oi, o, y, 0, carried.len())?;
+                self.assign(oi, o, &ys, &carried)?;
+            }
+        } else {
+            self.kill_written(&[body]);
+            let ahead = f64_pushes(self.m, body);
+            self.counted_loop(trip, body, &mut |l, t| {
+                if let Some(k) = ahead {
+                    // TapeArena::grow picks the same capacity for the same
+                    // need and current capacity, so asking for this
+                    // iteration's room at its start leaves the tape as
+                    // growing at each push would.
+                    let top = l.load_i64(l.o.tape_f64_top);
+                    let need = l.b.ins().iadd_imm_s(top, k);
+                    l.reserve(0, need)?;
+                }
+                let i = l.b.ins().iadd(lo, t);
+                let fi = l.i_to_f(i);
+                l.st_int(args[0], i, fi, iv_range);
+                let outer = std::mem::replace(&mut l.reserved_ahead, ahead.is_some());
+                let y = l.region(body);
+                l.reserved_ahead = outer;
+                let ys = l.yield_of(oi, o, y?, 0, carried.len())?;
+                l.assign(oi, o, &ys, &carried)
+            })?;
+        }
         let outs = self.outs(o);
         self.assign(oi, o, &carried, &outs)?;
         if o.law & LOOP_PUSH_TRIP != 0 {
@@ -2115,6 +3391,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let a_args = self.m.regions[after as usize].args.clone();
         let init = self.ins(o, 0, o.n_in as usize);
         self.assign(oi, o, &init, &b_args)?;
+        self.kill_written(&[before, after]);
         let count = self.b.declare_var(I64);
         let zero = self.iconst(0);
         self.b.def_var(count, zero);
@@ -2124,6 +3401,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let done = self.b.create_block();
         self.b.ins().jump(header, &[]);
         self.b.switch_to_block(header);
+        self.push_scope(true, false);
         let y = self.region(before)?;
         let Some(yi) = y else {
             return bad(oi, o, "the before region ends without a Yield");
@@ -2136,13 +3414,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         let cv = self.ld(cm, Ix::C(0));
         let z = self.fconst(0.0);
         let stop = self.b.ins().fcmp(FloatCC::Equal, cv, z);
+        // Both ways out of the before region see its writes stored.
+        self.flush_loop();
         self.b.ins().brif(stop, exit, &[], cont, &[]);
-
-        self.b.switch_to_block(exit);
-        let outs = self.outs(o);
-        let fwd = self.yield_of(oi, o, y, 1, outs.len())?;
-        self.assign(oi, o, &fwd, &outs)?;
-        self.b.ins().jump(done, &[]);
 
         self.b.switch_to_block(cont);
         let fwd = self.yield_of(oi, o, y, 1, a_args.len())?;
@@ -2153,7 +3427,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         let c = self.b.use_var(count);
         let c1 = self.b.ins().iadd_imm_s(c, 1);
         self.b.def_var(count, c1);
+        self.flush_loop();
+        self.pop_scope();
         self.b.ins().jump(header, &[]);
+
+        self.b.switch_to_block(exit);
+        let outs = self.outs(o);
+        let fwd = self.yield_of(oi, o, y, 1, outs.len())?;
+        self.assign(oi, o, &fwd, &outs)?;
+        self.b.ins().jump(done, &[]);
 
         self.b.switch_to_block(done);
         if o.law & LOOP_PUSH_TRIP != 0 {
@@ -2177,14 +3459,23 @@ impl<'a, 'b> Lower<'a, 'b> {
         let outs = self.outs(o);
         for (blk, k) in [(then_b, 0), (else_b, 1)] {
             self.b.switch_to_block(blk);
+            self.push_scope(false, false);
             let y = self.region(self.m.region_of(o, k))?;
             if !outs.is_empty() {
                 let ys = self.yield_of(oi, o, y, 0, outs.len())?;
                 self.assign(oi, o, &ys, &outs)?;
             }
+            self.pop_scope();
             self.b.ins().jump(merge, &[]);
         }
         self.b.switch_to_block(merge);
+        // An arm may have written a slot that held a fact before the If.
+        self.kill_written(&[self.m.region_of(o, 0), self.m.region_of(o, 1)]);
+        for &y in &outs {
+            if self.len(y) == 1 {
+                self.unmark(self.m.ty(y).off);
+            }
+        }
         if o.law & IF_PUSH_BIT != 0 {
             self.push_bit(c)?;
         }
@@ -2257,10 +3548,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 }
                 let c = self.cell(oi, o, dst)?;
                 let s = self.vm(src);
-                let s = Mem {
-                    base: s.base,
-                    off: s.off + o.aux as i64,
-                };
+                let s = s.shift(o.aux as i64);
                 self.each(ld, &mut |l, i| {
                     let x = l.ld(s, i);
                     l.acc(c, i, x);

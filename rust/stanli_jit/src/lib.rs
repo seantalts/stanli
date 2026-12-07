@@ -13,6 +13,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 mod lower;
 mod memory;
 mod slr1;
+#[cfg(test)]
+mod tests;
 
 // ---- stanli_jit.h ----------------------------------------------------------
 
