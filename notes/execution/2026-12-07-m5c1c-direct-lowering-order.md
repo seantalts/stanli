@@ -207,9 +207,9 @@ models that fail the truth gate:
 - `ch12_m12_6` and `examplemodels_ms` also keep a `LOOP`.
 
 The experiment ran neither the loop-table pass nor GLM fusion on the
-region. Porting those passes could therefore change the result for at
-most 4 of the 28 models. The other 24 need reroll's vector reductions, a
-ledger change or a rule change.
+region. The op names above show what the shipped program runs, not which
+passes a direct pipeline would need. The section on rolled loops below
+measures that more directly.
 
 ### `s2_sar` fixed
 
@@ -239,9 +239,40 @@ switch, which was not committed
   `pass_loop_data_tables` should build is the rolled form of those
   outcomes. `ch12_m12_6` needs a range index with run-time bounds, and
   `gpcm_latent_reg_irt` an extent known only at run time.
-- Loops of up to 256 trips always unroll. 45 of the 383 rolled bodies
-  still have more than 20,000 StanLIR ops; `cm_rdm` has 901,689. The
-  graph path also unrolls and then rerolls, so this is not new cost, but a
-  direct path keeps it unless the lowerer rolls short loops too. The
-  preparation time and memory of such a path have not been measured.
+- Loops of up to 256 trips unroll even without the retry, so "lower
+  without the retry" does not mean "rolled". 45 of the 383 bodies have
+  more than 20,000 StanLIR ops. Not all of that comes from loops:
+  `radon_county` has 88,036 ops and no `For` whether or not loops are
+  forced to roll. `cm_rdm` has 901,689 ops and no `For` by default, and
+  5,386 ops with 21 `For` loops when forced to roll. The preparation time
+  and memory of a direct path have not been measured.
+
+12 of the 14 models that need the retry are among the 28 that fail the
+truth gate. So is every model below that refuses when loops are forced to
+roll for "integer outcomes must be known".
+
+### Forcing every loop to roll
+
+`MirIslandOptions::roll_loops` makes the lowerer roll every loop into a
+`For`, whatever its trip count. With it set in the experiment by a
+temporary switch ([probe](data/2026-12-07-m5c1c-region-probe-posteriordb-rolled.tsv)):
+
+- 340 of 416 bodies lower, against 397 by default.
+- Of the 28 models that fail the truth gate, 18 refuse because an lpmf in a
+  rolled loop needs its integer outcomes at compile time. Two need a range
+  index with run-time bounds and one an extent known only at run time.
+- The other 7 (`ch11_m11_5`, `election88_full`, `examplemodels_ms`,
+  `grsm_latent_reg_irt`, `ldaK2`, `ldaK5`, `low_dim_gauss_mix`) lower
+  rolled. All 7 still fail the truth gate with the same 33 values as
+  unrolled.
+
+`pass_vectorize_for_interp` is off on every path (no caller sets
+`PassOptions::vectorize_for_interp`). Even when on, it vectorizes only
+loops that write a container elementwise, not scalar sums into the
+target, so it would not change these values either. A rolled loop alone
+does not reproduce the graph's accuracy. A pass that turns a rolled target
+sum into a vector reduction with the graph's grouping would be the lane
+matcher of way 3, applied to `For` loops rather than to unrolled code. It
+needs the per-trip data table first, so that the 18 rolled loops with
+integer outcomes lower at all.
 
