@@ -57,6 +57,26 @@ The 71 refusals:
 | 2 each | `gaussian_dlm_obs_lpdf`, `csr_matrix_times_vector`, a parameter read after other statements |
 | 1 each | `check_matching_dims`, `prod` |
 
+After commit `4d3b8775` (the lowerer handles `FnCheck`,
+`check_matching_dims`, `tcrossprod`, `quad_form_diag`, the GP
+covariances, `csr_matrix_times_vector` and `gaussian_dlm_obs_lpdf`),
+399 of 416 bodies lower. The probe output is in
+[data/2026-12-07-m5c1c-region-probe-posteriordb-after.tsv](data/2026-12-07-m5c1c-region-probe-posteriordb-after.tsv).
+The 17 refusals that remain:
+
+| Refusals | Reason |
+| ---: | --- |
+| 7 | an extent or index that is not a compile-time integer |
+| 6 | frame larger than `max_plain_cells` |
+| 2 | a parameter read after other statements (the direct lowerer reads parameters itself) |
+| 1 | `prod`, which needs the graph's reduction grouping |
+| 1 | a range index with run-time bounds |
+
+`beeguts_guts_sd` now refuses at its ODE call. In the probe it lowered
+with a wrong lp, because the solver hook read the model's `conc` instead
+of the inlined function's formal. To lower that model, data containers
+must become known values in the region.
+
 The region programs are large because known loops of up to 256 trips are
 unrolled. For example, `ch12_m12_5` has 427k ops and the radon models have
 88k to 176k.
