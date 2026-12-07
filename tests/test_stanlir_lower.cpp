@@ -388,6 +388,31 @@ void test_loops() {
       close("for_known grad", grad_of(is, r, "x"), 15.0);
     }
   }
+  // Nested loops with known bounds unroll until the module passes the op
+  // budget; past it the island is lowered again with its loops rolled.
+  for (long n : {20L, 200L}) {
+    Stmt s = block(
+        {assign("s", lit_real(0)),
+         for_(
+             "i", lit_int(1), lit_int(n),
+             {for_("j", lit_int(1), lit_int(n),
+                   {assign("s", add(var("s"), mul(mul(var("x"), var("i", kInt)),
+                                                  var("j", kInt))))})})});
+    Island is = lower(s, {{"x", scalar_in()}, {"s", scalar_in()}},
+                      {{"x", {1.5}}, {"s", {0.0}}}, {"s"});
+    const std::string what = "for_budget n=" + std::to_string(n);
+    if (!lowered(what, is)) return;
+    const Module& m = *is.res.program->module;
+    size_t fors = 0;
+    for (const ir::Op& op : m.ops) fors += op.kind == OpKind::For;
+    expect_true(what + ": " + std::to_string(m.ops.size()) + " ops, " +
+                    std::to_string(fors) + " For",
+                n == 20 ? fors == 0 : fors > 0 && m.ops.size() < 1000);
+    const double tri = n * (n + 1) / 2.0;
+    const Run r = run(is, is.inputs(), {1.0});
+    close(what + " value", r.out[0], 1.5 * tri * tri);
+    close(what + " grad", grad_of(is, r, "x"), tri * tri);
+  }
   // for (i in 1:N) s = s + x * i;  (runtime bound: one For) for N = 0, 1, 4
   {
     Stmt s = block(

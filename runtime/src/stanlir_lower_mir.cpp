@@ -84,6 +84,14 @@ constexpr int64_t kUnrollRetryMax = 1 << 16;
 // A loop whose body may break or return under runtime control unrolls only
 // this far: every copy nests inside an If on the flags.
 constexpr int64_t kUnrollFlagsMax = 32;
+// An island whose unrolled loops pass this many ops is lowered again with
+// every loop rolled (lower_mir_island): unrolling copies a body once per
+// trip, so nested loops of up to kUnrollMax trips and inlined functions can
+// make a module of millions of ops, which costs seconds of preparation and
+// hundreds of megabytes before it runs once. A rolled For runs the same
+// statements in the same order.
+constexpr size_t kUnrolledOpBudget = size_t(1) << 17;
+const char* const kOverOpBudget = "unrolled loops exceed the op budget";
 constexpr int kInlineDepthMax = 32;
 
 size_t leaf_rank(ViewKind leaf) {
@@ -448,6 +456,9 @@ class Lowerer {
   // this set certainly holds the caller's value throughout.
   std::set<std::string> region_assigned_;
   int64_t unroll_max = kUnrollMax;
+  // Unrolling refuses (kOverOpBudget) once the module has more ops than
+  // this; 0 means no limit.
+  size_t op_budget = 0;
   // Zero-size local declarations and the shapes that an earlier pass
   // learned for them (AdoptShape).
   std::map<std::string, OuterValue> local_shapes;
@@ -1068,6 +1079,7 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
 
 void Lowerer::unroll(const mir::Stmt& s, long k, long hi) {
   for (; k <= hi; ++k) {
+    if (op_budget && m_.ops.size() > op_budget) refuse(kOverOpBudget);
     push_scope();
     bind(s.loopvar, known_scalar((double)k, true), false);
     stmts(s.body);
@@ -5019,12 +5031,13 @@ LowerResult refused(std::string why) {
 
 LowerResult lower_island_once(
     const mir::Stmt* s, const mir::Expr* e, const MirIslandOptions& options,
-    ProgramKind kind, int64_t unroll_max,
+    ProgramKind kind, int64_t unroll_max, size_t op_budget,
     const std::map<std::string, OuterValue>& local_shapes) {
   auto m = std::make_shared<Module>();
   Lowerer L(*m, options.funs);
   L.opts = options;
   L.unroll_max = unroll_max;
+  L.op_budget = op_budget;
   L.local_shapes = local_shapes;
   if (s) {
     std::vector<std::string> names;
@@ -5159,13 +5172,15 @@ LowerResult lower_island_once(
 
 LowerResult lower_island(const mir::Stmt* s, const mir::Expr* e,
                          const MirIslandOptions& options, ProgramKind kind,
-                         int64_t unroll_max = kUnrollMax) {
+                         int64_t unroll_max = kUnrollMax,
+                         size_t op_budget = 0) {
   MirIslandOptions o = options;
   std::map<std::string, OuterValue> local_shapes;
   // Each pass sizes one more name, so this ends.
   while (true) {
     try {
-      return lower_island_once(s, e, o, kind, unroll_max, local_shapes);
+      return lower_island_once(s, e, o, kind, unroll_max, op_budget,
+                               local_shapes);
     } catch (const AdoptShape& adopt) {
       if (adopt.local) {
         if (!local_shapes.emplace(adopt.name, adopt.view).second)
@@ -5397,8 +5412,19 @@ LowerResult lower_empty_check(const std::string& name, bool in_write_array) {
 
 LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
                              const MirIslandOptions& options) {
-  LowerResult r = lower_island(s, e, options, ProgramKind::Island);
+  LowerResult r = lower_island(s, e, options, ProgramKind::Island, kUnrollMax,
+                               options.roll_loops ? 0 : kUnrolledOpBudget);
   if (r.ok) return r;
+  if (r.why == kOverOpBudget) {
+    MirIslandOptions rolled = options;
+    rolled.roll_loops = true;
+    LowerResult small = lower_island(s, e, rolled, ProgramKind::Island);
+    if (small.ok) return small;
+    // A rolled body that needs a loop variable as a compile-time integer
+    // keeps the unrolled form.
+    r = lower_island(s, e, options, ProgramKind::Island);
+    if (r.ok) return r;
+  }
   LowerResult unrolled =
       lower_island(s, e, options, ProgramKind::Island, kUnrollRetryMax);
   return unrolled.ok ? unrolled : r;

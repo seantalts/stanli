@@ -334,6 +334,13 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
       return r;
     }
   }
+  // SLR1 spends 28 bytes on each op and 4 on each operand, so a module
+  // that cannot fit is refused before it is serialized.
+  if (28 * (uint64_t)m.ops.size() + 4 * (uint64_t)m.operands.size() >
+      policy.max_ir_bytes) {
+    finish("too_large");
+    return r;
+  }
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<uint8_t> slr;
   try {
