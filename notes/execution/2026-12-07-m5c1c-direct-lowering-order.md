@@ -174,7 +174,8 @@ those passes' lane matching, which the M5C.1c task rules out.
 Each way out gives up one stated constraint:
 
 1. Keep CmdStan's order in the strict tier and re-measure the truth entries
-   of the ledger. 168 of the 186 values would equal CmdStan exactly.
+   of the ledger. After `0886a748`, 147 of the 163 values would equal
+   CmdStan exactly (168 of 186 before it).
 2. Compensate long loops (target and broadcast adjoints) and add ledger
    entries for models such as `sw_acat`.
 3. Reproduce the old vector reductions in strict mode, which is a lane
@@ -182,3 +183,30 @@ Each way out gives up one stated constraint:
 
 The fast-math gate and the signature and fixture corpora are not affected
 by this conflict. Their only failures were refusals.
+
+A fourth way out changes the rule and not the ledger. TESTING.md ("True
+values") says that a value with a stored true value is checked against it
+"and does not check the distance from CmdStan", and `truth_gate` in
+`tools/verify_refs.py` does so on purpose. The default tier's formula
+also passes a value within 10 ULP of CmdStan. Applying the same clause to
+the strict truth check would pass the 147 identical values. It would not
+pass the other 16, nor `s2_sar`.
+
+### What the shipped program does for the 28 models
+
+`dump_ops` of the shipped build (clean tree at `21f76f7e`) for the 28
+models that fail the truth gate:
+
+- 26 run only graph ops that reroll and the elementwise kernels produce:
+  vector likelihoods over `GATHER`ed operands (`BERNOULLI_LPMF`,
+  `NORMAL_LPDF`, `POISSON_LOG_LPMF` and others), `LSE2`, `LOG_MIX`,
+  `SUM_VEC`, `SUM_ROWS` and `LOG_SUM_EXP_ROWS`.
+- `gpcm_latent_reg_irt` and `grsm_latent_reg_irt` also run
+  `CATEGORICAL_LOGIT_GLM_LPMF`, which GLM fusion produces.
+- `ch12_m12_6` and `examplemodels_ms` also keep a `LOOP`.
+
+The experiment ran neither the loop-table pass nor GLM fusion on the
+region. Porting those passes could therefore change the result for at
+most 4 of the 28 models. The other 24 need reroll's vector reductions, a
+ledger change or a rule change.
+
