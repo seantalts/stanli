@@ -40,13 +40,7 @@ struct AdjointRhs {
                       x_r.data(), out.data());
       return out;
     }
-
-    const std::vector<T> rhs = interpret_packed_callback<T>(
-        *spec->funs(), "adjoint ODE function", *spec->rhs(),
-        {{T(t)}, std::vector<T>(state.data(), state.data() + state.size())},
-        spec->args, theta.data(), x_r.data());
-    for (size_t i = 0; i < rhs.size(); ++i) out((Eigen::Index)i) = rhs[i];
-    return out;
+    missing_callback_program("adjoint ODE function");
   }
 };
 

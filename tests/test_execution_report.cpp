@@ -126,10 +126,10 @@ int main() {
     ExecutionTraceScope scope(trace);
     model = compile_model(source, data);
   }
-  std::string reasons;
-  for (const auto& reason : model.interpreter_fallbacks) reasons += reason;
-  check(has(reasons, "graph_rhs"), "legacy graph RHS fallback is reported");
-  check(has(reasons, "region_rhs"), "legacy program RHS fallback is reported");
+  // Both right-hand sides size a local at run time; they lower to StanLIR,
+  // once per extent, and nothing falls back to the interpreter.
+  check(model.interpreter_fallbacks.empty(),
+        "run-time sized callback locals lower to StanLIR");
   auto manifest = execution_report(model, &trace);
   parse(manifest);
   check(has(manifest, "graph_rhs") && has(manifest, "region_rhs"),
@@ -218,21 +218,22 @@ int main() {
   bool rejected = false;
   try {
     compile_model(source, data);
-  } catch (const CompileError& e) {
-    rejected = has(e.what(), "graph_rhs") && has(e.what(), "region_rhs");
+  } catch (const CompileError&) {
+    rejected = true;
   }
   test_unsetenv("STANLI_NO_INTERPRETER");
-  check(rejected,
-        "legacy callback notes participate in existing refusal policy");
+  check(!rejected,
+        "STANLI_NO_INTERPRETER=1 compiles a model whose callbacks lower");
   CompileOptions strict;
   strict.allow_interpreter = false;
   rejected = false;
   try {
     compile_model(source, data, 1, strict);
-  } catch (const CompileError& e) {
-    rejected = has(e.what(), "graph_rhs");
+  } catch (const CompileError&) {
+    rejected = true;
   }
-  check(rejected, "allow_interpreter=false refuses interpreter fallbacks");
+  check(!rejected,
+        "allow_interpreter=false compiles a model whose callbacks lower");
   test_setenv("STANLI_NO_INTERPRETER", "0", 1);
   rejected = false;
   try {

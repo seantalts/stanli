@@ -2019,13 +2019,11 @@ SIGNATURE_MANIFESTS = (FUNCTIONS / "builtin_signatures_manifest.json",
 # reads parameter k and writes generated_quantities_result.k.
 SIGNATURE_CASE = re.compile(r"// (\S+\(\S*=>\S+)$", re.MULTILINE)
 
-# Fixtures whose replay must run through the MIR interpreter. The
-# *_fallback twins hold the interpreter path to CmdStan on purpose.
-INTERPRETED = frozenset({
-    "gq_callback_integer_contexts_fallback",
-    "matrix_callback_contexts_fallback", "matrix_callback_geometry_edges",
-    "matrix_callback_value_fallback", "nested_callback_contexts_fallback",
-    "ode_matrix_callback_fallback", "ode_nested_callback_fallback"})
+# Fixtures whose replay must run through the MIR interpreter. None do: the
+# *_fallback twins once held the interpreter path to CmdStan, and their
+# callbacks, with locals sized at run time, now lower to StanLIR, which
+# every fixture must use.
+INTERPRETED = frozenset()
 
 
 def nested_rate_gradient(outputs):

@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -484,6 +485,26 @@ class Lowerer {
 
   // --- statements
   void stmts(const std::vector<mir::Stmt>& list, size_t from = 0);
+  // A declaration whose extent is known only at run time but takes one of
+  // a few values that the expression shows: lowers list[k..] once per
+  // value, inside an If on the extent, so each version has static shapes.
+  // False when list[k] is not such a declaration.
+  bool version_extent(const std::vector<mir::Stmt>& list, size_t k);
+  // The values an integer expression can take, from its literals, known
+  // integer names and conditional arms, or false.
+  bool small_int_values(const mir::Expr& e, std::set<long>* out);
+  // Adds the values that a scalar integer can take: its own when known,
+  // or those value_sets_ records for it. False when neither applies.
+  bool int_values(const Val& v, std::set<long>* out) const;
+  // The values that an unknown scalar integer SSA value can take, recorded
+  // where a conditional expression of known integers defines it. An SSA
+  // value never changes, so the record stays true wherever it is read.
+  std::map<uint32_t, std::set<long>> value_sets_;
+  static constexpr size_t kMaxExtentVersions = 8;
+  // Lowered copies of statement lists that version_extent made; a deque
+  // keeps their addresses for the rest of the lowering.
+  std::deque<std::vector<mir::Stmt>> versioned_lists_;
+  size_t extent_versions_ = 1;
   void stmt(const mir::Stmt& s);
   // The body of a function frame; the result (kResult) if it has one.
   // `result`, when given, is the shape that the caller knows the result
@@ -1320,8 +1341,95 @@ void Lowerer::while_stmt(const mir::Stmt& s) {
 // After a statement that may set a flag at run time, the rest of the list
 // runs inside an If on the flags; after one that sets a flag for certain, it
 // does not run at all.
+bool Lowerer::int_values(const Val& v, std::set<long>* out) const {
+  if (!v.is_int || !v.scalar()) return false;
+  if (v.known) {
+    out->insert((long)v.kv[0]);
+    return true;
+  }
+  const auto found = value_sets_.find(v.v.v);
+  if (found == value_sets_.end()) return false;
+  out->insert(found->second.begin(), found->second.end());
+  return true;
+}
+
+bool Lowerer::small_int_values(const mir::Expr& e, std::set<long>* out) {
+  switch (e.kind) {
+    case mir::Expr::LitInt:
+      out->insert(e.lit_i);
+      return true;
+    case mir::Expr::Var: {
+      const Binding* b = lookup(e.name);
+      return b && int_values(b->val, out);
+    }
+    case mir::Expr::TernaryIf:
+      return e.args.size() == 3 && small_int_values(e.args[1], out) &&
+             small_int_values(e.args[2], out);
+    default:
+      return false;
+  }
+}
+
+bool Lowerer::version_extent(const std::vector<mir::Stmt>& list, size_t k) {
+  const mir::Stmt& s = list[k];
+  if (s.kind != mir::Stmt::Decl || s.read_transform || s.decl_type.base.empty())
+    return false;
+  const std::vector<mir::Expr>& dims = s.decl_type.dims;
+  for (size_t j = 0; j < dims.size(); ++j) {
+    std::set<long> values;
+    if (!small_int_values(dims[j], &values) || values.size() < 2 ||
+        extent_versions_ * values.size() > kMaxExtentVersions)
+      continue;
+    // Stan evaluates the extent once, where the declaration is.
+    const Val n = expr(dims[j]);
+    if (n.known || !n.is_int || !n.scalar()) return false;
+    const std::vector<long> ordered(values.begin(), values.end());
+    const size_t saved = extent_versions_;
+    extent_versions_ *= ordered.size();
+    std::function<void(size_t)> version = [&](size_t i) {
+      const auto lower = [&] {
+        std::vector<mir::Stmt>& copy = versioned_lists_.emplace_back(
+            list.begin() + (std::ptrdiff_t)k, list.end());
+        mir::Expr& extent = copy.front().decl_type.dims[j];
+        mir::Expr literal;
+        literal.kind = mir::Expr::LitInt;
+        literal.lit_i = ordered[i];
+        literal.unsized = extent.unsized;
+        literal.data_only = true;
+        extent = std::move(literal);
+        // Every name that holds the extent's SSA value (stanc3's hoisted
+        // temporary and the name it copies) holds this value on this path:
+        // say so, as an assignment of the value it has would, so that the
+        // initializer and later indexes see a known integer. runtime_if
+        // merges each changed name at the join.
+        for (auto& scope : scopes_)
+          for (auto& entry : scope) {
+            Val& held = entry.second.val;
+            if (!held.known && held.is_int && held.scalar() &&
+                held.v.v == n.v.v)
+              held = known_scalar((double)ordered[i], true);
+          }
+        push_scope();
+        stmts(copy, 0);
+        pop_scope();
+      };
+      // The set holds every value the extent can take, so the last one
+      // needs no test.
+      if (i + 1 == ordered.size()) return lower();
+      runtime_if(
+          as_i1(compare(CmpOp::Eq, n, known_scalar((double)ordered[i], true))),
+          lower, [&] { version(i + 1); });
+    };
+    version(0);
+    extent_versions_ = saved;
+    return true;
+  }
+  return false;
+}
+
 void Lowerer::stmts(const std::vector<mir::Stmt>& list, size_t from) {
   for (size_t k = from; k < list.size(); ++k) {
+    if (version_extent(list, k)) return;
     stmt(list[k]);
     const FlagState state = flags();
     if (state == FlagState::Set) return;
@@ -1905,9 +2013,19 @@ Val Lowerer::expr(const mir::Expr& e) {
         r = arm(e.args[c.kv[0] != 0.0 ? 1 : 2]);
         break;
       }
+      std::set<long> values;
+      bool bounded = !real;
+      const auto counted_arm = [&](const mir::Expr& x) {
+        Val v = arm(x);
+        bounded = bounded && int_values(v, &values);
+        return v;
+      };
       r = value_if(
-          as_i1(c), [&] { return arm(e.args[1]); },
-          [&] { return arm(e.args[2]); });
+          as_i1(c), [&] { return counted_arm(e.args[1]); },
+          [&] { return counted_arm(e.args[2]); });
+      if (bounded && !r.known && r.scalar() && r.is_int &&
+          values.size() <= kMaxExtentVersions)
+        value_sets_[r.v.v] = std::move(values);
       break;
     }
     case mir::Expr::EAnd:

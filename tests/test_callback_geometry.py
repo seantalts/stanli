@@ -34,19 +34,18 @@ def main(check, dump_ops):
             assert Counter(node["operation"] for node in selected) == {
                 "OP_ODE": 2, "OP_DAE": 2, "OP_ALGEBRA_SOLVER": 2,
                 "OP_QUADRATURE": 2, "OP_ODE_ADJOINT": 2}, selected
+            # The _fallback twins size a local at run time; that lowers to
+            # StanLIR too, and no callback runs in the MIR interpreter.
             for node in selected:
                 callback = node["callback"]
-                assert callback["value_engine"] == (
-                    "mir_interpreter" if suffix else "stanlir"), callback
-            # Runtime data-only reals stay in the output graph. A refused callback
-            # remains local to the solver instead of rejecting the whole block.
+                assert callback["value_engine"] == "stanlir", callback
+            # Runtime data-only reals stay in the output graph.
             wa = report["write_array"]
             assert wa.get("value_engine") != "mir_interpreter", wa
             wa_callbacks = list(callbacks(wa))
             assert len(wa_callbacks) == 5, wa
             for node in wa_callbacks:
-                assert node["callback"]["value_engine"] == (
-                    "mir_interpreter" if suffix else "stanlir"), node
+                assert node["callback"]["value_engine"] == "stanlir", node
                 # Generated quantities solve on data: no input is active.
                 assert node["variant"] == 0, node
     for name in ("ode_runtime_for", "for_bound_semantics", "ode_integer_arithmetic",
@@ -78,8 +77,7 @@ def main(check, dump_ops):
                           "gq_callback_runtime_integer": 1, "gq_callback_runtime_control": 1}.get(name, 5)
         assert len(selected) == expected_count, wa
         for node in selected:
-            expected = "mir_interpreter" if name.endswith("_fallback") else "stanlir"
-            assert node["callback"]["value_engine"] == expected, node
+            assert node["callback"]["value_engine"] == "stanlir", node
             assert node.get("input_adjoint_mask", 0) == 0, node
 
     stem = ROOT / "tests/fixtures/gq_callback_shared_function"
@@ -96,8 +94,8 @@ def main(check, dump_ops):
     report = json.loads(subprocess.check_output(
         [dump_ops, str(stem.with_suffix(".mir")),
          str(stem.with_suffix(".json")), "--execution-json"], text=True))
-    assert report["write_array"]["value_engine"] == "mir_interpreter", report
-    assert "compile time" in report["write_array"]["refusal"], report
+    # Its generated quantities size a local at run time too, and lower.
+    assert report["write_array"].get("value_engine") != "mir_interpreter", report
 
     for name in ("ode_matrix_callback", "ode_matrix_callback_flat"):
         stem = ROOT / "tests/fixtures" / name

@@ -15,6 +15,7 @@
 #include <map>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -130,41 +131,11 @@ std::vector<T> interpret_retained_callback(
   return interpreter.call(function, values, autodiff).r;
 }
 
-// Splits the packed theta and x_r regions into the per-argument vectors the
-// interpreter binds, in the order spec->args records, and runs the callback.
-// `reals` holds the leading formals (t, y, ...).
-template <typename T, typename Theta>
-std::vector<T> interpret_packed_callback(
-    const std::map<std::string, const mir::FunDef*>& funs, std::string label,
-    const mir::FunDef& function, std::vector<std::vector<T>> reals,
-    const std::vector<RhsArg>& args, const Theta* theta, const double* x_r) {
-  std::vector<std::vector<int>> ints;
-  size_t theta_at = 0, xr_at = 0;
-  for (const RhsArg& arg : args) {
-    if (arg.is_int) {
-      ints.push_back(callback_integer_values(arg, theta, &theta_at));
-      continue;
-    }
-    std::vector<T> values;
-    values.reserve(static_cast<size_t>(arg.len));
-    if (arg.is_param) {
-      for (int i = 0; i < arg.len; ++i) values.push_back(T(theta[theta_at++]));
-    } else {
-      for (int i = 0; i < arg.len; ++i) values.push_back(T(x_r[xr_at++]));
-    }
-    reals.push_back(std::move(values));
-  }
-  // The leading formals keep whatever type the algorithm passes; the bound
-  // arguments are vars exactly when they come from theta.
-  std::vector<bool> autodiff(function.arg_names.size(), true);
-  const size_t prefix = function.arg_names.size() >= args.size()
-                            ? function.arg_names.size() - args.size()
-                            : 0;
-  for (size_t k = 0; k < args.size() && prefix + k < autodiff.size(); ++k)
-    autodiff[prefix + k] = args[k].is_param && !args[k].is_int;
-  MirInterp<T> interpreter(funs, std::move(label));
-  return interpret_retained_callback(interpreter, function, reals, ints, args,
-                                     &autodiff);
+// A solver kernel reached a callback without its StanLIR program. Lowering
+// never emits a solver op for a callback that StanLIR cannot express (it
+// raises a compile error instead), so this is an internal error.
+[[noreturn]] inline void missing_callback_program(const char* what) {
+  throw std::logic_error(std::string(what) + " has no StanLIR program");
 }
 
 struct RetainedCallback {

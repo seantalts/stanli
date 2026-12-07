@@ -193,7 +193,6 @@ void check_interpreted_density_activity() {
       stanli::decode_program(slurp("tests/fixtures/udf_lp_branch_propto.mir"));
   std::map<std::string, const mir::FunDef*> funs;
   for (const auto& f : mir.fun_defs) funs[f.name] = &f;
-  const mir::FunDef& shifted = *funs.at("shifted_lpdf");
   const double want = stan::math::normal_lpdf<true>(var(0.7), 1.0, 3.0).val();
 
   const auto real_var = [](const char* name, bool data) {
@@ -223,20 +222,6 @@ void check_interpreted_density_activity() {
     expect_ulp("interpreted density call", interp.eval(call).r.at(0).val(),
                want, 2);
   }
-  {
-    stan::math::nested_rev_autodiff nested;
-    RhsArg x;
-    x.is_param = true;
-    x.len = 1;
-    RhsArg data = x;
-    data.is_param = false;
-    const std::vector<var> theta{var(0.7)};
-    const std::vector<double> x_r{1.0, 3.0};
-    const std::vector<var> got = interpret_packed_callback<var>(
-        funs, "retained density callback", shifted, {}, {x, data, data},
-        theta.data(), x_r.data());
-    expect_ulp("retained density callback", got.at(0).val(), want, 2);
-  }
 }
 
 void check_matrix_callbacks() {
@@ -260,11 +245,11 @@ void check_matrix_callbacks() {
     std::string why;
     const Program compiled = compile(f, funs, 2, args, &why);
     const bool dynamic = std::string(name) == "matrix_dynamic";
-    // A matrix whose extents come from the run is refused: the callback's
-    // shapes are fixed when it compiles.
-    expect_true(std::string(name) + ": correct compiler selection",
-                (compiled != nullptr) != dynamic);
-    if (!compiled && !dynamic) std::printf("matrix refusal: %s\n", why.c_str());
+    // Every one compiles. matrix_dynamic sizes a local with a run-time
+    // conditional of two literals, which lowers once per extent.
+    expect_true(std::string(name) + ": compiles to StanLIR",
+                compiled != nullptr);
+    if (!compiled) std::printf("matrix refusal: %s\n", why.c_str());
     for (int trial = 0; trial < 8; ++trial) {
       const double t = trial % 2 ? 0.75 : 0.25;
       std::vector<double> y{trial % 2 ? -0.4 : 0.4, 0.8};

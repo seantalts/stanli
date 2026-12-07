@@ -68,9 +68,7 @@ struct MirRhs {
                       theta.data(), x_r.data(), out.data());
       return out;
     }
-    std::vector<T_y> state;
-    if (n_y != 0) state.assign(y, y + n_y);
-    return (*this)(t, state, theta, x_r, x_i, msgs);
+    missing_callback_program("ODE function");
   }
 
   template <typename T_y, typename T_param>
@@ -80,10 +78,7 @@ struct MirRhs {
       const std::vector<int>& x_i, std::ostream* msgs = nullptr) const {
     using T = stan::return_type_t<T_y, T_param>;
     if (spec->prog) return eval(t, y.data(), y.size(), theta, x_r, x_i, msgs);
-    return interpret_packed_callback<T>(
-        *spec->funs(), "ODE function", *spec->rhs(),
-        {{T(t)}, std::vector<T>(y.begin(), y.end())}, spec->args, theta.data(),
-        x_r.data());
+    missing_callback_program("ODE function");
   }
 };
 

@@ -83,14 +83,7 @@ struct MirVariadicSystem {
                       static_cast<const double*>(nullptr), theta.data(),
                       spec->x_r.data(), result.data());
     } else {
-      const mir::FunDef* system = spec->system();
-      if (!system) throw std::runtime_error("solve: missing algebraic system");
-      std::vector<T> unknown;
-      unknown.reserve((size_t)x.size());
-      for (Eigen::Index i = 0; i < x.size(); ++i) unknown.push_back(T(x(i)));
-      result = interpret_packed_callback<T>(
-          *spec->funs(), "algebraic system", *system, {std::move(unknown)},
-          spec->args, theta.data(), spec->x_r.data());
+      missing_callback_program("algebraic system");
     }
     Eigen::Matrix<T, Eigen::Dynamic, 1> out((Eigen::Index)result.size());
     for (size_t i = 0; i < result.size(); ++i) out((Eigen::Index)i) = result[i];

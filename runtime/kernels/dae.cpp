@@ -36,16 +36,7 @@ struct DaeResidual {
                       out.data());
       return out;
     }
-
-    const std::vector<T> residual = interpret_packed_callback<T>(
-        *spec->funs(), "DAE residual", *spec->residual(),
-        {{T(t)},
-         std::vector<T>(y.data(), y.data() + y.size()),
-         std::vector<T>(yp.data(), yp.data() + yp.size())},
-        spec->args, theta.data(), x_r.data());
-    for (size_t i = 0; i < residual.size(); ++i)
-      out((Eigen::Index)i) = residual[i];
-    return out;
+    missing_callback_program("DAE residual");
   }
 };
 

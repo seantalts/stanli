@@ -343,6 +343,7 @@
  {
   "cause": "compiled refuses csr_extract_w of a parameter matrix",
   "models": [
+   "fixtures/interp_fallback_ode",
    "lit/library_functions/csr_extract_w_parameter"
   ],
   "state": "compiled_refused"
@@ -472,7 +473,8 @@
    "fixtures/ode_runtime_for",
    "fixtures/ode_runtime_index",
    "fixtures/ode_structured_callback_branch",
-   "fixtures/odevariadic"
+   "fixtures/odevariadic",
+   "lit/runtime_control/extent_versions_outer_name"
   ],
   "state": "solver_disagree"
  },

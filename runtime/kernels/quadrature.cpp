@@ -274,15 +274,7 @@ struct MirIntegrand {
                       theta_ptr, spec->x_r.data(), &out);
       return out;
     }
-    const mir::FunDef* callback = spec->callback();
-    if (!callback)
-      throw std::runtime_error("quadrature: missing integrand callback");
-    std::vector<T> result = interpret_packed_callback<T>(
-        *spec->funs(), "quadrature integrand", *callback, {{T(x)}, {T(xc)}},
-        spec->args, theta_ptr, spec->x_r.data());
-    if (result.size() != 1)
-      throw std::runtime_error("quadrature: integrand must return one real");
-    return result[0];
+    missing_callback_program("quadrature integrand");
   }
 };
 

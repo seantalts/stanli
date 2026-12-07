@@ -1272,12 +1272,13 @@ struct Lowering {
     }
     return g.add_slot(len, is_param);
   }
-  void note_interpreter_fallback(const std::string& what,
-                                 const std::string& why) {
-    const std::string note = what + " (" + why + ")";
-    auto& all = out.interpreter_fallbacks;
-    if (std::find(all.begin(), all.end(), note) == all.end())
-      all.push_back(note);
+  // A solver callback that StanLIR cannot express is a compile error, not
+  // an interpreted solver callback. In generated quantities the error
+  // still truncates the section to WaInterp (run_write_array) until that
+  // fallback is removed too.
+  [[noreturn]] void refuse_callback(const std::string& what,
+                                    const std::string& why) {
+    fail(what + " cannot be lowered to StanLIR (" + why + ")");
   }
   [[noreturn]] void fail(const std::string& msg, const std::string& raw = "") {
     throw CompileError(msg + (raw.empty() ? "" : " | in: " + raw));

@@ -1965,6 +1965,26 @@ void expect_interpreter_policy(const char* fixture,
   stanli_model_free(model);
 }
 
+// A solver callback in log_prob that StanLIR cannot express refuses the
+// model under every option: no solver op calls back into the MIR
+// interpreter.
+void expect_callback_refused(const char* fixture, const char* callback,
+                             const char* reason) {
+  const std::string mir = slurp(fixture);
+  const std::string tag(fixture);
+  char err[8192]{};
+  stanli_model* model =
+      stanli_model_new_with_opts(mir.c_str(), "{}", nullptr, err, sizeof err);
+  const std::string error(err);
+  expect_true(tag + " refused by default", model == nullptr);
+  if (model != nullptr) stanli_model_free(model);
+  expect_true(tag + " error names the callback: " + error,
+              error.find(callback) != std::string::npos);
+  expect_true(tag + " error carries the reason: " + error,
+              error.find(reason) != std::string::npos &&
+                  error.find("StanLIR") != std::string::npos);
+}
+
 // When the interpreter throws at every probe point there are no columns for
 // transformed parameters or generated quantities. Construction fails rather
 // than returning a model whose draws silently lack them (#523).
@@ -4784,8 +4804,9 @@ int main() {
   expect_interpreter_policy("tests/fixtures/wa_literal_write.mir", nullptr);
   expect_interpreter_policy("tests/fixtures/interp_fallback_region.mir",
                             "function csr_extract_w");
-  expect_interpreter_policy("tests/fixtures/interp_fallback_ode.mir",
-                            "the ODE right-hand side rhs");
+  expect_callback_refused("tests/fixtures/interp_fallback_ode.mir",
+                          "the ODE right-hand side rhs",
+                          "function csr_extract_w");
   test_interpreter_probe_failure();
   expect_unconstrain_inits_round_trip();
   expect_init_shapes_follow_cmdstan();

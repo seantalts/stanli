@@ -757,8 +757,8 @@ Lowering::Val Lowering::lower_quadrature_fn(const mir::Expr& e,
   compile_callback_program(*spec, CallbackFamily::Quadrature, *spec->callback(),
                            1, spec->args);
   if (!spec->prog)
-    note_interpreter_fallback("the quadrature integrand " + spec->callback_name,
-                              spec->prog_why);
+    refuse_callback("the quadrature integrand " + spec->callback_name,
+                    spec->prog_why);
   else if (!in_write_array) {
     spec->direct_adj = direct_callback_program(*spec, &spec->direct_adj_why);
     spec->direct_adj_enabled =
@@ -860,8 +860,8 @@ Lowering::Val Lowering::lower_algebra_fn(const mir::Expr& e,
   compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
                            (int)n, args);
   if (!spec->prog)
-    note_interpreter_fallback("the algebraic system " + spec->system_name,
-                              spec->prog_why);
+    refuse_callback("the algebraic system " + spec->system_name,
+                    spec->prog_why);
 
   SlotInfo si = view_of(e.unsized);
   si.param_free = x.si.param_free && y.si.param_free;
@@ -879,8 +879,8 @@ Lowering::Val Lowering::emit_ode(std::shared_ptr<OdeSpec> spec, const Val& z0,
                                  SlotInfo result_si, std::optional<Val> t0,
                                  std::optional<Val> ts) {
   if (!spec->prog)
-    note_interpreter_fallback("the ODE right-hand side " + spec->rhs_name,
-                              spec->prog_why);
+    refuse_callback("the ODE right-hand side " + spec->rhs_name,
+                    spec->prog_why);
   if (spec->prog &&
       (spec->solver == OdeSpec::RK45 || spec->solver == OdeSpec::CKRK ||
        spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS)) {
@@ -1060,8 +1060,8 @@ std::optional<Lowering::Val> Lowering::lower_ode_variadic(
   compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
                            rargs);
   if (!spec->prog)
-    note_interpreter_fallback("the ODE right-hand side " + spec->rhs_name,
-                              spec->prog_why);
+    refuse_callback("the ODE right-hand side " + spec->rhs_name,
+                    spec->prog_why);
   if (runtime_times)
     return emit_ode(std::move(spec), z0, theta, N, S, ode_result_view(e, N, S),
                     t0, ts);
@@ -1297,8 +1297,8 @@ bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
   compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
                            (int)x.view.len, spec->args);
   if (!spec->prog)
-    note_interpreter_fallback("the algebraic system " + spec->system_name,
-                              spec->prog_why);
+    refuse_callback("the algebraic system " + spec->system_name,
+                    spec->prog_why);
 
   ir::OuterValue result;
   result.kind = ViewKind::Vector;
@@ -1363,8 +1363,8 @@ bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
   compile_callback_program(*spec, CallbackFamily::Quadrature, *spec->callback(),
                            1, spec->args);
   if (!spec->prog) {
-    note_interpreter_fallback("the quadrature integrand " + spec->callback_name,
-                              spec->prog_why);
+    refuse_callback("the quadrature integrand " + spec->callback_name,
+                    spec->prog_why);
   } else if (!in_write_array) {
     spec->direct_adj = direct_callback_program(*spec, &spec->direct_adj_why);
     spec->direct_adj_enabled =
@@ -1474,8 +1474,8 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
   compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
                            spec->args);
   if (!spec->prog)
-    note_interpreter_fallback("the ODE right-hand side " + spec->rhs_name,
-                              spec->prog_why);
+    refuse_callback("the ODE right-hand side " + spec->rhs_name,
+                    spec->prog_why);
 
   ir::OuterValue result;
   result.kind = ViewKind::Array;
@@ -1580,8 +1580,8 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
   compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
                            spec->args);
   if (!spec->prog)
-    note_interpreter_fallback(
-        "the adjoint ODE right-hand side " + spec->rhs_name, spec->prog_why);
+    refuse_callback("the adjoint ODE right-hand side " + spec->rhs_name,
+                    spec->prog_why);
 
   ir::OuterValue result;
   result.kind = ViewKind::Array;
@@ -1645,8 +1645,7 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
   compile_callback_program(*spec, CallbackFamily::Dae, *spec->residual(),
                            (int)S, spec->args);
   if (!spec->prog)
-    note_interpreter_fallback("the DAE residual " + spec->residual_name,
-                              spec->prog_why);
+    refuse_callback("the DAE residual " + spec->residual_name, spec->prog_why);
 
   ir::OuterValue result;
   result.kind = ViewKind::Array;
@@ -1729,8 +1728,8 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
   compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
                            (int)x.view.len, args);
   if (!spec->prog)
-    note_interpreter_fallback("the algebraic system " + spec->system_name,
-                              spec->prog_why);
+    refuse_callback("the algebraic system " + spec->system_name,
+                    spec->prog_why);
 
   ir::OuterValue result;
   result.kind = ViewKind::Vector;
