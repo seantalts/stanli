@@ -300,9 +300,11 @@ This rule applies to every model in every corpus. Some details:
 <a id="true-values"></a>
 
 **Some ledger entries also store the true value at each point. For those
-values, the run checks stanli against the true value and does not check the
-distance from CmdStan. stanli must be within 10 ULP of the true value, or
-within the entry's own bound if that is larger.**
+values, the run checks stanli against the true value instead of CmdStan's
+ledger bound. stanli must be within 10 ULP of the true value, or within the
+entry's own bound if that is larger. A value within 10 ULP of CmdStan also
+passes, because it meets the strict tier: a value that equals CmdStan's
+never fails because an earlier stanli build was closer to the true value.**
 
 - The bound of a true value is the largest distance of stanli from it that we
   measured over the three points. `tools/verify_refs.py` can lower it, but
@@ -323,6 +325,10 @@ within the entry's own bound if that is larger.**
   platform bound.
 - A change that moves stanli closer to the true value can move it away from
   CmdStan. With a true value, such a change passes.
+- A change that moves stanli to within 10 ULP of CmdStan passes too, even
+  if the entry's bound records a build that was closer to the true value.
+  `tools/verify_refs.py` (`truth_gate`) skips such a value and prints no
+  `TRUTH_MEASURED` line for it, so its bound does not change.
 - Only an entry whose `closer` is `stanli` can store true values. A gradient
   entry also needs a full finite-difference gradient from the 80-digit
   evaluation at every point that CmdStan accepts. The distances that the
@@ -396,7 +402,7 @@ corpora use no true values, so they excuse nothing.
 
 | limit | applies to | macOS arm64 | Linux x86-64 | other platforms |
 | --- | --- | --- | --- | --- |
-| 10 ULP or the ledger bound, from the true value | the values whose ledger entries store true values | yes | yes, or the platform's own bound | yes, or the platform's own bound |
+| 10 ULP or the ledger bound, from the true value, or 10 ULP from CmdStan | the values whose ledger entries store true values | yes | yes, or the platform's own bound | yes, or the platform's own bound |
 | 10 ULP or the ledger bound, from CmdStan | every other value | every model | brms models and the `fixtures` corpus | the `fixtures` corpus |
 | 1e-9 relative error | every value of every model, except a value within 10 ULP of its own true value | yes | yes | yes |
 | rejections and non-finite values match | every point | yes | yes | yes |

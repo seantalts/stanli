@@ -705,14 +705,22 @@ def truth_bound_source(label, entry, platform):
             f"{entry['platform']}")
 
 
-def truth_gate(truth, point, got, measured=None, platform=None):
+def truth_gate(truth, point, got, measured=None, platform=None,
+               cmdstan_ulps=None):
     """A GateFailure for every value at `point` that is farther from its
     true value than its entry allows on `platform`, or that stanli gave no
     value for.
 
-    got maps value labels to stanli's values. Every value with a true value
-    at this point is checked, also one that equals CmdStan's. measured, when
-    given, keeps the largest distance seen for each entry label.
+    got maps value labels to stanli's values. measured, when given, keeps
+    the largest distance seen for each entry label.
+
+    cmdstan_ulps, when given, maps value labels to their scaled ULP from
+    CmdStan (density_ulps or write_array_ulps; a label that is missing is 0
+    ULP from it). A value within DEFAULT_ULP_BOUND of CmdStan passes
+    whatever its distance from the true value is, because the strict tier
+    accepts it (TESTING.md, "True values"). It is not counted in measured,
+    so --truth-bounds-from never raises a bound for it. Without
+    cmdstan_ulps, every value is held to its true value.
     """
     failed = []
     for label, entry in sorted((truth or {}).items()):
@@ -723,6 +731,9 @@ def truth_gate(truth, point, got, measured=None, platform=None):
                     "TRUTH_GATE", math.inf, label,
                     f"point {point}: {name} has a true value and stanli gave "
                     f"no value for it, allowed {allowed}"))
+                continue
+            if (cmdstan_ulps is not None
+                    and cmdstan_ulps.get(name, 0) <= DEFAULT_ULP_BOUND):
                 continue
             x = got[name]
             ulps = truth_ulps(x, stored["value"], stored["scale"])
@@ -1552,7 +1563,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         failed += truth_gate({label: entry for label, entry in truth.items()
                               if entry_kind(label) != "wa"}, point,
                              {label: b for label, (_, b) in labels.items()},
-                             truth_measured, truth_platform)
+                             truth_measured, truth_platform, ulps)
     # The scaled-error gate reads `scored`, in which the values that have
     # their own floor (floored_outputs) are set to CmdStan's after being
     # held to that floor here. Every ULP check still reads gv.
@@ -1615,11 +1626,19 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
             return ("WA_FAIL", worst, worst_ulp, n,
                     f"point {point}: no or failed write_array output")
         if truth:
+            # CmdStan's row, when its columns are stanli's, lets a value
+            # within DEFAULT_ULP_BOUND of CmdStan pass (truth_gate).
+            near_cmdstan = None
+            if ("wa" in pt and wa[0] == pt["wa"]["names"]
+                    and len(wa[1]) == len(pt["wa"]["values"])):
+                near_cmdstan = write_array_ulps(
+                    wa[0].split(","), [float(x) for x in pt["wa"]["values"]],
+                    [float(x) for x in wa[1]])
             failed += truth_gate({label: entry for label, entry in truth.items()
                                   if entry_kind(label) == "wa"}, point,
                                  {f"wa {c}": float(x) for c, x in
                                   zip(wa[0].split(","), wa[1])},
-                                 truth_measured, truth_platform)
+                                 truth_measured, truth_platform, near_cmdstan)
         if "wa" not in pt:
             return ("OK", worst, worst_ulp, n, where)
         names, vals = wa

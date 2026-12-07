@@ -902,10 +902,10 @@ class TrueValueGateTest(unittest.TestCase):
 
     def gates(self, stanli):
         held = verify_refs.truth_labels(self.TRUTH, 0)
-        cmdstan = verify_refs.ulp_gate(
-            self.ENTRIES, {"grad[2]": verify_refs.scaled_ulp(
-                self.CMDSTAN, stanli, 2.0)}, 0, skip=held)
-        truth = verify_refs.truth_gate(self.TRUTH, 0, {"grad[2]": stanli})
+        ulps = {"grad[2]": verify_refs.scaled_ulp(self.CMDSTAN, stanli, 2.0)}
+        cmdstan = verify_refs.ulp_gate(self.ENTRIES, ulps, 0, skip=held)
+        truth = verify_refs.truth_gate(self.TRUTH, 0, {"grad[2]": stanli},
+                                       cmdstan_ulps=ulps)
         return cmdstan, truth
 
     def test_a_move_toward_the_true_value_passes(self):
@@ -925,8 +925,37 @@ class TrueValueGateTest(unittest.TestCase):
         self.assertIn("the bound of grad[2] is 1, measured on P", truth.line)
         self.assertEqual(self.gates(near(2.0, 20))[1], [])
 
-    def test_a_value_equal_to_cmdstan_is_still_held_to_the_truth(self):
-        self.assertEqual(self.gates(self.CMDSTAN)[1][0].status, "TRUTH_GATE")
+    def test_a_value_equal_to_cmdstan_passes_the_truth_gate(self):
+        # CmdStan is 30 ULP from the true value, over the bound of 1, but a
+        # value that equals CmdStan's passes the strict tier.
+        self.assertEqual(self.gates(self.CMDSTAN), ([], []))
+        # Without CmdStan's distances, the value is held to the truth.
+        self.assertEqual(verify_refs.truth_gate(
+            self.TRUTH, 0, {"grad[2]": self.CMDSTAN})[0].status, "TRUTH_GATE")
+
+    def test_a_value_within_10_ulp_of_cmdstan_passes_the_truth_gate(self):
+        # 10 ULP from CmdStan and 20 from the truth passes, and is not
+        # measured; 11 from CmdStan and 19 from the truth is held to the
+        # truth and fails.
+        self.assertEqual(self.gates(near(2.0, 10)), ([], []))
+        measured = {}
+        self.assertEqual(verify_refs.truth_gate(
+            self.TRUTH, 0, {"grad[2]": near(2.0, 10)}, measured,
+            cmdstan_ulps={"grad[2]": 10}), [])
+        self.assertEqual(measured, {})
+        cmdstan, [failed] = self.gates(near(2.0, 11))
+        self.assertEqual(cmdstan, [])
+        self.assertEqual(failed.status, "TRUTH_GATE")
+        self.assertIn("is 19.0 scaled ULP from the true value", failed.line)
+        # A label that density_ulps leaves out is 0 ULP from CmdStan.
+        self.assertEqual(verify_refs.truth_gate(
+            self.TRUTH, 0, {"grad[2]": self.CMDSTAN}, cmdstan_ulps={}), [])
+
+    def test_a_missing_value_fails_even_with_cmdstan_distances(self):
+        [failed] = verify_refs.truth_gate(self.TRUTH, 0, {},
+                                          cmdstan_ulps={})
+        self.assertIn("has a true value and stanli gave no value",
+                      failed.line)
 
     def test_the_bound_counts_when_it_is_over_the_default(self):
         truth = {"lp": true_entry("lp", {"lp": (-3.5, 3.5)}, 40)}
