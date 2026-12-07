@@ -3,7 +3,7 @@ import mpdens
 from mpdens import lg, lchoose, log1m, log_inv_logit, log1m_inv_logit
 from mpfun import F, Phi, inv_logit, lse
 from mpmath import matrix
-from mpvals import is_scalar, map2, Mat, RVec, Unsupported, Vec, flat, map1, mat_cols, matmul, transpose
+from mpvals import StanReject, term_sum, is_scalar, map2, Mat, RVec, Unsupported, Vec, flat, map1, mat_cols, matmul, transpose
 
 EXTRA_DENS = {}
 CDFS = {}
@@ -41,7 +41,7 @@ def vec_density(deps_terms):
             if inc(propto, flags, deps):
                 for i in range(n):
                     tot.append(fn(*pick(cols, args, i, n)))
-        return mp.fsum(tot) if tot else mpf(0)
+        return term_sum(tot) if tot else mpf(0)
     return g
 
 
@@ -62,7 +62,7 @@ def dirichlet(args, flags, propto):
             tot.append(lg(mp.fsum(a)) - mp.fsum(lg(x) for x in a))
         if inc(propto, flags, (0, 1)):
             tot.append(mp.fsum((x - 1) * mp.log(y) for x, y in zip(a, t)))
-    return mp.fsum(tot) if tot else mpf(0)
+    return term_sum(tot) if tot else mpf(0)
 
 
 def to_mp(m):
@@ -92,7 +92,7 @@ def multi_normal(args, flags, propto):
             tot.append(-mp.fsum(d[j] * z[j] for j in range(K)) / 2)
         if inc(propto, flags, (2,)):
             tot.append(-ld / 2 * n)
-    return mp.fsum(tot) if tot else mpf(0)
+    return term_sum(tot) if tot else mpf(0)
 
 
 def multi_normal_cholesky(args, flags, propto):
@@ -111,7 +111,7 @@ def multi_normal_cholesky(args, flags, propto):
             tot.append(-mp.fsum(z[j] ** 2 for j in range(K)) / 2)
         if inc(propto, flags, (2,)):
             tot.append(-mp.fsum(mp.log(L[j][j]) for j in range(K)) * n)
-    return mp.fsum(tot) if tot else mpf(0)
+    return term_sum(tot) if tot else mpf(0)
 
 
 def lin_pred(x, alpha, beta):
@@ -134,8 +134,8 @@ def bernoulli_logit_glm(args, flags, propto):
     ys = flat(y) if isinstance(y, list) else [y]
     eta = lin_pred(x, a, b)
     n = max(len(ys), len(eta))
-    return mp.fsum((log_inv_logit(eta[i if len(eta) > 1 else 0]) if ys[i if len(ys) > 1 else 0]
-                    else log1m_inv_logit(eta[i if len(eta) > 1 else 0])) for i in range(n))
+    return term_sum([(log_inv_logit(eta[i if len(eta) > 1 else 0]) if ys[i if len(ys) > 1 else 0]
+                      else log1m_inv_logit(eta[i if len(eta) > 1 else 0])) for i in range(n)])
 
 
 def poisson_log_glm(args, flags, propto):
@@ -148,7 +148,7 @@ def poisson_log_glm(args, flags, propto):
     tot = [(-lg(ys[i if len(ys) > 1 else 0] + 1) if inc(propto, flags, ()) else 0)
            + ys[i if len(ys) > 1 else 0] * eta[i if len(eta) > 1 else 0] - mp.exp(eta[i if len(eta) > 1 else 0])
            for i in range(n)]
-    return mp.fsum(tot)
+    return term_sum(tot)
 
 
 def neg_binomial_2_log_glm(args, flags, propto):
@@ -171,7 +171,7 @@ def neg_binomial_2_log_glm(args, flags, propto):
         tot.append(-(yi + p) * lse([th, mp.log(p)]))
         if inc(propto, flags, (1, 2, 3)):
             tot.append(yi * th)
-    return mp.fsum(tot)
+    return term_sum(tot)
 
 
 def normal_id_glm(args, flags, propto):
@@ -190,7 +190,7 @@ def normal_id_glm(args, flags, propto):
         if inc(propto, flags, (4,)):
             tot.append(-mp.log(sg))
         tot.append(-((yi - mu) / sg) ** 2 / 2)
-    return mp.fsum(tot)
+    return term_sum(tot)
 
 
 def categorical(args, flags, propto):
@@ -198,7 +198,7 @@ def categorical(args, flags, propto):
     if not inc(propto, flags, (1,)):
         return mpf(0)
     ys = flat(y) if isinstance(y, list) else [y]
-    return mp.fsum(mp.log(th[k - 1]) for k in ys)
+    return term_sum([mp.log(th[k - 1]) for k in ys])
 
 
 def categorical_logit(args, flags, propto):
@@ -207,7 +207,7 @@ def categorical_logit(args, flags, propto):
         return mpf(0)
     ys = flat(y) if isinstance(y, list) else [y]
     l = lse(be)
-    return mp.fsum(be[k - 1] - l for k in ys)
+    return term_sum([be[k - 1] - l for k in ys])
 
 
 def beta_binomial(args, flags, propto):
@@ -222,7 +222,7 @@ def beta_binomial(args, flags, propto):
         if inc(propto, flags, ()):
             tot.append(lchoose(N, k))
         tot.append(lg(k + a) + lg(N - k + b) - lg(N + a + b) - (lg(a) + lg(b) - lg(a + b)))
-    return mp.fsum(tot)
+    return term_sum(tot)
 
 
 def ordered_logistic(args, flags, propto):
@@ -245,7 +245,7 @@ def ordered_logistic(args, flags, propto):
             tot.append(log_inv_logit(e - cc[K - 2]))
         else:
             tot.append(mp.log(inv_logit(e - cc[ki - 2]) - inv_logit(e - cc[ki - 1])))
-    return mp.fsum(tot)
+    return term_sum(tot)
 
 
 def ordered_probit(args, flags, propto):
@@ -268,7 +268,7 @@ def ordered_probit(args, flags, propto):
             tot.append(mp.log(Phi(e - cc[K - 2])))
         else:
             tot.append(mp.log(Phi(cc[ki - 1] - e) - Phi(cc[ki - 2] - e)))
-    return mp.fsum(tot)
+    return term_sum(tot)
 
 
 EXTRA_DENS.update({
@@ -287,7 +287,20 @@ def summed(f):
         cols, n = bcast(args)
         if any(c is not None and len(c) == 0 for c in cols):
             return mpf(0)
-        return mp.fsum(f(*pick(cols, args, i, n)) for i in range(n))
+        return term_sum([f(*pick(cols, args, i, n)) for i in range(n)])
+    return g
+
+
+def multiplied(f):
+    """A vectorised _cdf: Stan returns the product over elements."""
+    def g(*args):
+        cols, n = bcast(args)
+        if any(c is not None and len(c) == 0 for c in cols):
+            return mpf(1)
+        out = mpf(1)
+        for i in range(n):
+            out *= f(*pick(cols, args, i, n))
+        return out
     return g
 
 
@@ -316,10 +329,10 @@ def std_cdf(z):
 CDFS.update({
     "student_t_lcdf": summed(lambda y, nu, m, s: mp.log(t_cdf((y - m) / s, nu))),
     "student_t_lccdf": summed(lambda y, nu, m, s: mp.log(t_ccdf((y - m) / s, nu))),
-    "student_t_cdf": summed(lambda y, nu, m, s: t_cdf((y - m) / s, nu)),
+    "student_t_cdf": multiplied(lambda y, nu, m, s: t_cdf((y - m) / s, nu)),
     "normal_lcdf": summed(lambda y, m, s: mp.log(Phi((y - m) / s))),
     "normal_lccdf": summed(lambda y, m, s: mp.log(Phi(-(y - m) / s))),
-    "normal_cdf": summed(lambda y, m, s: Phi((y - m) / s)),
+    "normal_cdf": multiplied(lambda y, m, s: Phi((y - m) / s)),
     "std_normal_lcdf": summed(lambda y: mp.log(Phi(y))),
     "std_normal_lccdf": summed(lambda y: mp.log(Phi(-y))),
     "lognormal_lcdf": summed(lambda y, m, s: mp.log(Phi((mp.log(y) - m) / s)) if y > 0 else mpf("-inf")),
@@ -434,7 +447,7 @@ def lkj_corr_cholesky(args, flags, propto):
         ld = [mp.log(L[i + 1][i + 1]) for i in range(Km1)]
         vals = [(Km1 - k - 1) * ld[k] + (2 * eta - 2) * ld[k] for k in range(Km1)]
         tot.append(mp.fsum(vals))
-    return mp.fsum(tot)
+    return term_sum(tot)
 
 
 def lkj_corr(args, flags, propto):
@@ -448,7 +461,7 @@ def lkj_corr(args, flags, propto):
     if inc(propto, flags, (0, 1)):
         ld, _ = logdet_chol(Y)
         tot.append((eta - 1) * ld)
-    return mp.fsum(tot)
+    return term_sum(tot)
 
 
 EXTRA_DENS.update({"lkj_corr_cholesky": lkj_corr_cholesky, "lkj_corr": lkj_corr})
@@ -503,7 +516,7 @@ def multinomial(args, flags, propto):
         tot.append(lg(mpf(sum(ns) + 1)) * 0 + lg(mpf(sum(ns)) + 1) - mp.fsum(lg(mpf(n) + 1) for n in ns))
     if inc(propto, flags, (1,)):
         tot.append(mp.fsum(xlogy(mpf(n), t) for n, t in zip(ns, th)))
-    return mp.fsum(tot)
+    return term_sum(tot)
 
 
 EXTRA_DENS["multinomial"] = multinomial
@@ -556,7 +569,7 @@ def categorical_logit_glm(args, flags, propto):
         row = xr[i if len(xr) > 1 else 0]
         lin = [mp.fsum(row[k] * b[k][c] for k in range(len(row))) + a[c] for c in range(nc)]
         tot.append(lin[ys[i if len(ys) > 1 else 0] - 1] - lse(lin))
-    return mp.fsum(tot)
+    return term_sum(tot)
 
 
 def ordered_logistic_glm(args, flags, propto):
@@ -600,8 +613,9 @@ def mat_of(m):
 
 
 def quad_form(A, B):
-    r = matmul(transpose(B if isinstance(B, Mat) else Mat([[e] for e in B])), matmul(A, B))
-    return r[0][0] if not isinstance(B, Mat) else r
+    if not isinstance(B, Mat):
+        return mp.fsum(p * q for p, q in zip(B, matmul(A, Vec(B))))
+    return matmul(transpose(B), matmul(A, B))
 
 
 def quad_form_sym(A, B):
@@ -678,8 +692,189 @@ def csr_matrix_times_vector(m, n, w, v, u, b):
     """The m x n matrix with values w, 1-based column indices v and 1-based
     row starts u (compressed sparse rows), times the vector b."""
     w, b = flat(w), flat(b)
+    if len(u) != m + 1 or len(v) != len(w) or len(b) != n:
+        raise StanReject("csr_matrix_times_vector: sizes of u, v, w and b do not match m and n")
+    if u[0] != 1 or u[m] - 1 != len(w) or any(u[i] > u[i + 1] for i in range(m)):
+        raise StanReject("csr_matrix_times_vector: u must start at 1, not decrease, and end at size(w) + 1")
+    if any(not 1 <= j <= n for j in v):
+        raise StanReject("csr_matrix_times_vector: v has a column index outside 1..n")
     return Vec([mp.fsum(w[k] * b[v[k] - 1] for k in range(u[i] - 1, u[i + 1] - 1))
                 for i in range(m)])
 
 
 F.update({"csr_matrix_times_vector": csr_matrix_times_vector})
+
+
+def _qr_thin(m):
+    """(Q, R, k) of the thin QR decomposition of the r x c matrix `m`, with
+    k = min(r, c), Q r x k, R k x c and R's diagonal made non-negative by
+    flipping the sign of a row of R and the matching column of Q, as Stan
+    Math's qr_thin_Q and qr_thin_R do after Eigen's Householder QR. A QR
+    with a non-negative diagonal is unique when the leading k columns have
+    full rank, so it does not depend on how the factorisation was computed.
+    With a zero on the diagonal the factorisation is not unique, and Stan's
+    answer depends on Eigen's Householder vectors; that case is refused."""
+    r = len(m)
+    c = mat_cols(m)
+    k = min(r, c)
+    A = to_mp(m)
+    lead = A if c <= r else to_mp(Mat([list(row[:k]) for row in m]))
+    Q, R = mp.qr(lead, mode="skinny")
+    Q = [[Q[i, j] for j in range(k)] for i in range(r)]
+    R = [[R[i, j] for j in range(k)] for i in range(k)]
+    if c > k:
+        # A = Q [R1 R2] with R2 = Q' A2 for the remaining columns.
+        for i in range(k):
+            R[i].extend(mp.fsum(Q[p][i] * m[p][j] for p in range(r)) for j in range(k, c))
+    for i in range(k):
+        # Numerically zero: a rank-deficient matrix leaves a diagonal entry of
+        # a few eps times the column's norm, not an exact 0.
+        colnorm = mp.sqrt(mp.fsum(lead[p, i] ** 2 for p in range(r)))
+        if abs(R[i][i]) <= colnorm * mp.eps * 2 ** 30:
+            raise Unsupported("qr of a matrix with a zero on R's diagonal")
+        if R[i][i] < 0:
+            R[i] = [-e for e in R[i]]
+            for row in Q:
+                row[i] = -row[i]
+    for i in range(k):
+        for j in range(min(i, c)):
+            R[i][j] = mpf(0)
+    return Q, R, k
+
+
+def qr_thin_Q(m):
+    if not len(m) or not mat_cols(m):
+        return Mat()
+    return Mat(_qr_thin(m)[0])
+
+
+def qr_thin_R(m):
+    if not len(m) or not mat_cols(m):
+        return Mat()
+    return Mat(_qr_thin(m)[1])
+
+
+def qr_R(m):
+    """The r x c upper trapezoidal R of the full QR: the thin R with zero rows
+    below it."""
+    if not len(m) or not mat_cols(m):
+        return Mat()
+    _, R, k = _qr_thin(m)
+    return Mat(R + [[mpf(0)] * mat_cols(m) for _ in range(len(m) - k)])
+
+
+def qr_Q(m):
+    """The full r x r Q. Its columns past min(r, c) are any orthonormal
+    completion, which is not unique, so only r <= c is supported."""
+    if not len(m) or not mat_cols(m):
+        return Mat()
+    if len(m) > mat_cols(m):
+        raise Unsupported("qr_Q of a matrix with more rows than columns")
+    return Mat(_qr_thin(m)[0])
+
+
+F.update({"qr_thin_Q": qr_thin_Q, "qr_thin_R": qr_thin_R, "qr_Q": qr_Q, "qr_R": qr_R})
+
+
+def _rows(x):
+    """The rows of a matrix, or the one row of a vector, as lists."""
+    if isinstance(x, Mat):
+        return [list(r) for r in x]
+    return [list(x)]
+
+
+def rows_dot_product(a, b):
+    """Stan's rows_dot_product: for matrices, the vector of dot products of
+    matching rows; for two (row) vectors, the elementwise products, since
+    each row of a column vector holds one element."""
+    if isinstance(a, Mat):
+        return Vec([mp.fsum(p * q for p, q in zip(r, s)) for r, s in zip(_rows(a), _rows(b))])
+    return Vec([p * q for p, q in zip(a, b)]) if isinstance(a, Vec) else Vec(
+        [mp.fsum(p * q for p, q in zip(a, b))])
+
+
+def columns_dot_product(a, b):
+    if isinstance(a, Mat):
+        return RVec([mp.fsum(p * q for p, q in zip(r, s))
+                     for r, s in zip(transpose(a), transpose(b))])
+    return RVec([p * q for p, q in zip(a, b)]) if isinstance(a, RVec) else RVec(
+        [mp.fsum(p * q for p, q in zip(a, b))])
+
+
+F.update({"rows_dot_product": rows_dot_product, "columns_dot_product": columns_dot_product,
+          "rows_dot_self": lambda a: rows_dot_product(a, a),
+          "columns_dot_self": lambda a: columns_dot_product(a, a)})
+
+CDFS.update({
+    "gumbel_cdf": multiplied(lambda y, m, b: mp.exp(-mp.exp(-(y - m) / b))),
+    "gumbel_lcdf": summed(lambda y, m, b: -mp.exp(-(y - m) / b)),
+    "gumbel_lccdf": summed(lambda y, m, b: mp.log(-mp.expm1(-mp.exp(-(y - m) / b)))),
+})
+
+
+def wiener_first_passage(x, w):
+    """g(x, w) such that the first-passage density of a Wiener process with
+    unit boundary separation, no drift and starting point w, at normalized
+    time x, is g. Summed to the working precision with whichever of the
+    two series (Navarro and Fuss 2009) converges faster: the small-time
+    series sum_k (w + 2k) exp(-(w + 2k)^2 / (2x)) / sqrt(2 pi x^3) over all
+    integers k, or the large-time series pi sum_{k>=1} k exp(-k^2 pi^2 x / 2)
+    sin(k pi w). Both are exact; Stan Math truncates them at an error bound
+    of 1e-6 (WIENER_ERR in wiener_lpdf.hpp)."""
+    eps = mpf(2) ** (-mp.prec - 16)
+    if x < 1:
+        tot = mpf(0)
+        k = 0
+        while True:
+            terms = [(w + 2 * k) * mp.exp(-(w + 2 * k) ** 2 / (2 * x))]
+            if k:
+                terms.append((w - 2 * k) * mp.exp(-(w - 2 * k) ** 2 / (2 * x)))
+            tot += mp.fsum(terms)
+            if k > 2 and max(abs(t) for t in terms) <= eps * abs(tot):
+                break
+            k += 1
+        return tot / mp.sqrt(2 * mp.pi * x ** 3)
+    tot = mpf(0)
+    k = 1
+    while True:
+        # The bound of the term, without sin(k pi w): that factor is near 0
+        # for some k (w = 1/2 at every even k) and must not end the sum.
+        m = k * mp.exp(-(k * k) * mp.pi ** 2 * x / 2)
+        tot += m * mp.sin(k * mp.pi * w)
+        # m falls faster than any geometric series once k^2 x > 1, so the
+        # rest of the sum is below m; the floor eps * eps ends the loop at w = 0.
+        if k > 2 and k * k * x > 1 and m <= eps * max(abs(tot), eps):
+            break
+        k += 1
+    return mp.pi * tot
+
+
+def wiener(args, flags, propto):
+    """wiener_lpdf(y | alpha, tau, beta, delta), Stan's four-parameter
+    first-passage density of the upper boundary, without truncating its
+    series. The five- and seven-parameter forms (sv, sw, st0) are not
+    supported."""
+    if len(args) != 5:
+        raise Unsupported("wiener_lpdf with %d arguments" % len(args))
+    if propto and not any(flags):
+        return mpf(0)
+    cols, n = bcast(args)
+    if any(c is not None and len(c) == 0 for c in cols):
+        return mpf(0)
+    tot = []
+    for i in range(n):
+        y, a, tau, beta, delta = pick(cols, args, i, n)
+        if not (y > 0 and a > 0 and mp.isfinite(a) and tau > 0 and mp.isfinite(tau)
+                and 0 <= beta <= 1 and mp.isfinite(delta)):
+            raise StanReject("wiener_lpdf argument out of its domain")
+        if y <= tau:
+            raise StanReject("wiener_lpdf: y must exceed the nondecision time")
+        w = 1 - beta
+        a2 = a * a
+        x = (y - tau) / a2
+        g = wiener_first_passage(x, w)
+        tot.append(delta * a * w - delta ** 2 * x * a2 / 2 - mp.log(a2) + mp.log(g))
+    return term_sum(tot)
+
+
+EXTRA_DENS["wiener"] = wiener

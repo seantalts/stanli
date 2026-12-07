@@ -2,9 +2,11 @@
 """High-precision lp and gradient of corpus models, and the error of three arms.
 
   tools/hp/hp_eval.py MODEL [MODEL ...] [--dps 80] [--points 0,1,2] [--out DIR]
-                      [--full-grad-max 300] [--dirs 4] [--timeout S] [--no-grad]
-                      [--skip-stanli] [--check BIN] [--dps-check] [--grad-index I,I,...]
-                      [--wa COLUMN_OR_VARIABLE ...] [-v]
+                      [--point-profile default|extended|near-mode|tail|all] [--center FILE]
+                      [--full-grad-max 300] [--all-coords] [--dirs 4] [--coord-sample K]
+                      [--nudges R] [--jobs J] [--timeout S] [--no-grad]
+                      [--skip-stanli] [--check BIN] [--engine-values FILE] [--dps-check]
+                      [--grad-index I,I,...] [--wa COLUMN_OR_VARIABLE ...] [-v]
 
 For each recorded point the model is evaluated with mpmath at --dps digits.
 The arms are the recorded CmdStan values, stanli default and stanli
@@ -27,9 +29,30 @@ ledger_accuracy.py reads.
 Errors: log density |a-b| / max(|a|,|b|,1); full gradient max|g-r| / max(1,
 max|g|, max|r|); directional |g.v - D| / max(1, |g_cmdstan|_2) with |v| = 1.
 Per-model JSON goes to --out.
+
+The default tier's gate (contract.py, TESTING.md#the-default-tier) scores
+every arm at every point: each value's condition scale comes from the terms
+of the target that the evaluation records ("cond" in the JSON), and from
+--nudges R 1-ULP nudges of the point. "gate" holds each arm's verdicts.
+
+Points: --point-profile picks named points (contract.PROFILES): "extended"
+adds stanli_check's variants 3 and 4, "near-mode" three points 1e-3 from
+--center (a JSON list of unconstrained values; zero without one), "tail"
+points with coordinates up to 4 and 8. CmdStan has values only at 0 to 2,
+stanli_check at 0 to 4; --engine-values FILE ({"POINT": [lp, g1, ...]})
+scores another engine anywhere. Each point's theta is stored with it.
+
+A MODEL ending in .stan is read with the .json file beside it, for models
+outside the CmdStan references (the fixtures corpus); it has no CmdStan arm.
+
+--all-coords takes the full finite-difference gradient whatever its size.
+Above --full-grad-max, --coord-sample K adds K seeded coordinates to the
+directions, since a projection dilutes the error of one coordinate by about
+1/sqrt(n). --jobs runs the evaluations of a gradient in forked processes.
 """
 import argparse
 import json
+import math
 import re
 import pathlib
 import signal
@@ -40,19 +63,15 @@ import time
 import traceback
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import contract  # noqa: E402
 import metrics  # noqa: E402
 from common import REPO, compile_mir, load_case, v  # noqa: E402
 from mpmath import mp, mpf  # noqa: E402
 from mpinterp import Interp  # noqa: E402
-from mpvals import Unsupported  # noqa: E402
+from mpvals import StanReject, Unsupported  # noqa: E402
 
 
-def point_value(i, variant):
-    if variant == 1:
-        return 0.02 * float((i % 5) - 2)
-    if variant == 2:
-        return 0.0
-    return 0.1 + 0.05 * float(i % 7) - 0.15 * float(i % 3)
+point_value = contract.point_value
 
 
 class Timeout(Exception):
@@ -116,18 +135,78 @@ def arm_errors(vals, hp_lp, hp_grad, dirs, scale):
     return out
 
 
+def exact_dot(g, v):
+    """g.v without rounding, as an exact Fraction, or the float sum when an
+    entry is not finite (NaN or an infinity, which the gate compares by
+    class)."""
+    if not all(metrics.finite(float(a)) for a in g):
+        return metrics.dot(g, v)
+    return sum((contract.to_fraction(float(a)) * contract.to_fraction(float(b))
+                for a, b in zip(g, v)), contract.to_fraction(0))
+
+
+def gate_arm(vals, ref, cmd, allow_cmdstan=True):
+    """The default tier's verdicts of one arm's [lp, g1, ...] against the
+    reference of a point. cmd is CmdStan's [lp, g1, ...] there, or None. Its
+    gradient sets the floors of the directional and coordinate checks.
+    allow_cmdstan=False scores CmdStan itself: the floors stay, but the gate
+    drops the |c - t| allowance, which would pass CmdStan trivially."""
+    if vals is None:
+        return {"rejected": True}
+    meth = bool(ref.get("method"))
+
+    def check(y, t, A, floor, c):
+        return contract.check(y, t, A, floor, c if allow_cmdstan else None, method=meth)
+    out = {"lp": check(vals[0], ref["lp"], ref["A_lp"], 0.0, None if cmd is None else cmd[0])}
+    g = vals[1:]
+    if ref.get("grad") is not None:
+        floor = max([abs(float(t)) for t in ref["grad"] if math.isfinite(float(t))] or [0.0])
+        checks = [check(g[i], t, ref["A_grad"][i] or 0.0, floor, None if cmd is None else cmd[1 + i])
+                  for i, t in enumerate(ref["grad"])]
+        out["grad"] = contract.summarize(checks)
+    # The floors of the directional and coordinate checks: CmdStan's finite
+    # gradient entries, or without them the reference's own derivatives.
+    cg = [abs(float(x)) for x in cmd[1:]] if cmd is not None else []
+    cg = [x for x in cg if math.isfinite(x)]
+    if ref.get("dirs") is not None:
+        if cg:
+            floor = math.sqrt(sum(x * x for x in cg))
+        else:
+            floor = max([abs(float(d["D_mp"])) for d in ref["dirs"]
+                         if mp.isfinite(d["D_mp"])] or [0.0])
+        checks = []
+        for d in ref["dirs"]:
+            c = None if cmd is None else exact_dot(cmd[1:], d["v"])
+            checks.append(check(exact_dot(g, d["v"]), d["D_mp"], d["A"] or 0.0, floor, c))
+        out["dirs"] = contract.summarize(checks)
+    if ref.get("coords"):
+        floor = max(cg) if cg else max([abs(float(t)) for t, _ in ref["coords"].values()
+                                         if mp.isfinite(t)] or [0.0])
+        checks = [check(g[j], t, a or 0.0, floor, None if cmd is None else cmd[1 + j])
+                  for j, (t, a) in ref["coords"].items()]
+        out["coords"] = contract.summarize(checks)
+    return out
+
+
 def hp_gradient(it, theta, h, model, pt, args, n, lp_s):
-    full = n <= args.full_grad_max and lp_s * (2 * n + 1) * 3 < 0.5 * args.timeout
+    """("fd", {coord: (derivative, A)}, None) for a full gradient, or
+    ("directional", coords, dirs) with the sampled and listed coordinates."""
+    jobs = max(1, args.jobs)
+    full = args.all_coords or (n <= args.full_grad_max and
+                               lp_s * (2 * n + 1) * 3 / jobs < 0.5 * args.timeout)
     if full:
-        return "fd", it.grad_fd(theta), None
-    dirs = []
+        return "fd", contract.fd_gradient(it, theta, h, list(range(n)), jobs), None
+    vecs, seeds = [], []
     for k in range(args.dirs):
-        vec = metrics.direction("%s:%d:%d" % (model, pt, k), n)
-        tp = [t + h * mpf(c) for t, c in zip(theta, vec)]
-        tm = [t - h * mpf(c) for t, c in zip(theta, vec)]
-        D = (it.logp(tp) - it.logp(tm)) / (2 * h)
-        dirs.append({"seed": "%s:%d:%d" % (model, pt, k), "v": vec, "D": float(D), "D_hp": mp.nstr(D, 55)})
-    return "directional", None, dirs
+        seed = "%s:%s:%d" % (model, pt, k)
+        seeds.append(seed)
+        vecs.append(metrics.direction(seed, n))
+    res = contract.directional(it, theta, h, vecs, jobs)
+    dirs = [{"seed": sd, "v": v, "D": float(D), "D_mp": D, "D_hp": mp.nstr(D, 55), "A": A}
+            for sd, v, (D, A) in zip(seeds, vecs, res)]
+    coords = sorted(set(contract.coordinate_sample(model, pt, n, args.coord_sample)) |
+                    {i - 1 for i in args.grad_index})
+    return "directional", contract.fd_gradient(it, theta, h, coords, jobs) if coords else {}, dirs
 
 
 def coordinate_derivative(it, theta, h, j):
@@ -137,8 +216,26 @@ def coordinate_derivative(it, theta, h, j):
     return (it.logp(tp) - it.logp(tm)) / (2 * h)
 
 
+def point_ref(rp_values):
+    return [float(x) for x in rp_values] if rp_values is not None else None
+
+
+def case(model, tmp, refs):
+    """(stan, data, reference) of a corpus model, or of a path to a .stan
+    file with its data in the .json file beside it, which has no CmdStan
+    values."""
+    if model.endswith(".stan"):
+        stan = pathlib.Path(model)
+        dj = stan.with_suffix(".json")
+        if not dj.exists():  # a model without data
+            dj = pathlib.Path(tmp) / (stan.stem + ".json")
+            dj.write_text("{}")
+        return stan, dj, {"points": {}}
+    return load_case(model, tmp, refs)
+
+
 def run_model(model, args, refs, tmp, res):
-    stan, dj, ref = load_case(model, tmp, refs)
+    stan, dj, ref = case(model, tmp, refs)
     t0 = time.time()
     mir = compile_mir(stan)
     data = json.loads(pathlib.Path(dj).read_text())
@@ -150,45 +247,90 @@ def run_model(model, args, refs, tmp, res):
     res["prep_s"] = round(time.time() - t0, 3)
     res["points"] = {}
     h = mpf(10) ** (-(args.dps // 3))
+    center = json.loads(pathlib.Path(args.center).read_text()) if args.center else None
+    engine = json.loads(pathlib.Path(args.engine_values).read_text()) if args.engine_values else {}
     for pt in args.points:
-        rp = ref["points"][str(pt)]
-        entry = {"status": rp["status"]}
+        rp = ref["points"].get(str(pt))
+        entry = {"status": rp["status"] if rp else "NO_CMDSTAN"}
         res["points"][str(pt)] = entry
-        if "values" not in rp or rp["status"] == "REJECTED_BOTH":
+        if rp is not None and ("values" not in rp or rp["status"] == "REJECTED_BOTH"):
             entry["skipped"] = "rejected by CmdStan"
             continue
-        theta = [mpf(point_value(i, pt)) for i in range(n)]
+        theta_f = contract.theta_of(str(pt), n, center, model)
+        if not str(pt).isdigit():
+            entry["theta"] = [repr(x) for x in theta_f]
+        theta = [mpf(x) for x in theta_f]
         t1 = time.time()
-        lp = it.logp(theta)
+        it.methods.clear()  # a method flag belongs to one point
+        try:
+            lp = it.logp(theta, record=True)
+        except StanReject:
+            entry["skipped"] = "rejected by the reference"
+            if rp is not None:
+                # CmdStan accepted this point, so the two disagree about the
+                # model's support: a failure of whichever is wrong.
+                entry["mismatch"] = "CmdStan accepts the point, the reference rejects it"
+            continue
+        terms = list(it.terms)
         lp_s = time.time() - t1
+        if it.methods:
+            entry["method_error"] = sorted(it.methods)
         entry["lp_s"] = round(lp_s, 3)
         entry["lp"] = mp.nstr(lp, 55)
+        cond = {"lp": contract.term_scale(terms), "lp_terms": len(terms)}
+        entry["cond"] = cond
+        if args.nudges and mp.isfinite(lp):
+            nudged = [contract.nudge(theta_f, "%s:%s:nudge%d" % (model, pt, r))
+                      for r in range(args.nudges)]
+            vals = [v for v, _ in contract.evaluate(it, nudged, args.jobs)]
+            cond["lp_nudge"] = contract.nudge_scale(lp, vals)
         if args.dps_check and pt == args.points[0]:
             mp.dps = 2 * args.dps
-            lp2 = Interp(mir, data).logp([mpf(point_value(i, pt)) for i in range(n)])
+            lp2 = Interp(mir, data).logp([mpf(x) for x in theta_f])
             mp.dps = args.dps
             entry["lp_dps_diff"] = float(abs(lp2 - lp) / max(abs(lp2), 1))
-        hp_grad, dirs, method = None, None, None
+        hp_grad, dirs, method, coords = None, None, None, {}
+        A_grad = None
         if not mp.isfinite(lp):
             entry["grad_skipped"] = "reference log density is not finite"
         elif not args.no_grad:
             t2 = time.time()
-            method, g, dirs = hp_gradient(it, theta, h, model, pt, args, n, lp_s)
+            method, got, dirs = hp_gradient(it, theta, h, model, pt, args, n, lp_s)
             entry["grad_s"] = round(time.time() - t2, 3)
             entry["method"] = method
-            if g is not None:
+            if method == "fd":
+                g = [got[j][0] for j in range(n)]
+                A_grad = [got[j][1] for j in range(n)]
+                if args.nudges:
+                    for r in range(args.nudges):
+                        th = [mpf(x) for x in contract.nudge(theta_f, "%s:%s:nudge%d" % (model, pt, r))]
+                        gn = contract.fd_gradient(it, th, h, list(range(n)), args.jobs)
+                        A_grad = [max(a or 0.0, abs(float(gn[j][0] - g[j])) / contract.U)
+                                  for j, a in enumerate(A_grad)]
                 hp_grad = [float(x) for x in g]
                 entry["grad"] = [mp.nstr(x, 55) for x in g]
+                cond["grad"] = A_grad
             else:
                 entry["dirs"] = [{k: d[k] for k in ("seed", "D_hp")} for d in dirs]
-                if args.grad_index:
-                    entry["grad_coord"] = {str(i): mp.nstr(coordinate_derivative(it, theta, h, i - 1), 55)
-                                           for i in args.grad_index}
+                cond["dirs"] = [d["A"] for d in dirs]
+                coords = got
+                if coords:
+                    entry["grad_coord"] = {str(j + 1): mp.nstr(v, 55) for j, (v, _) in coords.items()}
+                    cond["grad_coord"] = {str(j + 1): a for j, (_, a) in coords.items()}
         hp_lp = float(lp)
-        rv = [float(x) for x in rp["values"]]
-        scale = metrics.l2(rv[1:])
+        rv = point_ref(rp["values"]) if rp is not None else None
+        scale = metrics.l2(rv[1:]) if rv is not None else 0.0
         entry["grad_scale"] = scale
-        entry["arms"] = {"cmdstan": arm_errors(rv, hp_lp, hp_grad, dirs, scale)}
+        entry["arms"] = {}
+        if rv is not None:
+            entry["arms"]["cmdstan"] = arm_errors(rv, hp_lp, hp_grad, dirs, scale)
+        gref = {"lp": lp, "A_lp": max(cond["lp"], cond.get("lp_nudge", 0.0)),
+                "method": entry.get("method_error"),
+                "grad": g if method == "fd" else None, "A_grad": A_grad,
+                "dirs": dirs, "coords": {j: (v, a) for j, (v, a) in coords.items()}}
+        entry["gate"] = {}
+        if rv is not None:
+            entry["gate"]["cmdstan"] = gate_arm(rv, gref, rv, allow_cmdstan=False)
         if args.wa is not None:
             try:
                 row = it.write_array(theta)
@@ -200,11 +342,16 @@ def run_model(model, args, refs, tmp, res):
             except Unsupported as e:
                 entry["wa_error"] = "Unsupported: %s" % e
         wa_arms = {}
-        if not args.skip_stanli:
+        if not args.skip_stanli and str(pt).isdigit() and int(pt) <= 4:
             for label, fast in (("default", False), ("fast", True)):
                 vals, wa_arms[label] = stanli(args.check, stan, dj, pt, fast, args.wa is not None)
                 entry["arms"][label] = arm_errors(vals, hp_lp, hp_grad, dirs, scale)
-        if "wa" in entry and "wa" in rp:
+                entry["gate"][label] = gate_arm(vals, gref, rv)
+        if str(pt) in engine:
+            vals = [float(x) for x in engine[str(pt)]]
+            entry["arms"]["engine"] = arm_errors(vals, hp_lp, hp_grad, dirs, scale)
+            entry["gate"]["engine"] = gate_arm(vals, gref, rv)
+        if rp is not None and "wa" in entry and "wa" in rp:
             entry["wa_scores"] = wa_scores(entry, rp, wa_arms, set(args.wa))
     res["total_s"] = round(time.time() - t0, 3)
 
@@ -214,6 +361,25 @@ def write(res, out, m):
         p = pathlib.Path(out)
         p.mkdir(parents=True, exist_ok=True)
         (p / (m + ".json")).write_text(json.dumps(res))
+
+
+def gate_line(o):
+    """One line of the default tier's verdicts at a point: per arm, the log
+    density's verdict and ratio |y - t| / (U S), and the worst gradient
+    verdict with its largest ratio."""
+    parts = []
+    for a, g in o.get("gate", {}).items():
+        if g.get("rejected"):
+            parts.append("%s rejected" % a[:4])
+            continue
+        lp = g["lp"]
+        txt = "%s lp %s %.1f" % (a[:4], lp["verdict"], lp.get("ratio", 0.0))
+        for k in ("grad", "dirs", "coords"):
+            if k in g:
+                txt += " %s %s %.1f" % (k, g[k]["worst"], g[k]["max_ratio"])
+        parts.append(txt)
+    c = o.get("cond", {})
+    return "  ".join(parts) + "  (kappa lp %.3g)" % (c.get("lp", 0.0) / max(abs(float(o["lp"])), 1e-300))
 
 
 def fmt(x):
@@ -236,8 +402,19 @@ def main():
     ap.add_argument("--grad-index", default="")
     ap.add_argument("--check", default=str(REPO / "build-rel" / "stanli_check"))
     ap.add_argument("--wa", nargs="*", metavar="COLUMN_OR_VARIABLE")
+    ap.add_argument("--point-profile", help="named points, overriding --points: "
+                    + ", ".join(sorted(contract.PROFILES)) + ", or point names")
+    ap.add_argument("--center", help="JSON list of unconstrained values for the near-mode points")
+    ap.add_argument("--all-coords", action="store_true",
+                    help="full finite-difference gradient at any size")
+    ap.add_argument("--coord-sample", type=int, default=0,
+                    help="seeded coordinates to add to the directions above --full-grad-max")
+    ap.add_argument("--nudges", type=int, default=0,
+                    help="1-ULP nudges of the point for the condition scale")
+    ap.add_argument("--jobs", type=int, default=1, help="processes for the gradient's evaluations")
+    ap.add_argument("--engine-values", help='JSON {"POINT": [lp, g1, ...]} of another engine')
     args = ap.parse_args()
-    args.points = [int(x) for x in args.points.split(",")]
+    args.points = contract.profile_points(args.point_profile or args.points)
     args.grad_index = [int(x) for x in args.grad_index.split(",") if x]
     refs, _ = v.replay_refs(v.native_platform(), "clang")
     signal.signal(signal.SIGALRM, alarm)
@@ -254,18 +431,19 @@ def main():
             if args.v:
                 traceback.print_exc()
         signal.alarm(0)
-        write(res, args.out, m)
+        write(res, args.out, pathlib.Path(m).stem if m.endswith(".stan") else m)
         if "error" in res:
             print(m, "ERROR", res["error"])
         for pt, o in res.get("points", {}).items():
             if "arms" not in o:
-                print("%-28s pt%s %s" % (m, pt, o.get("skipped", "")))
+                print("%-28s pt%s %s %s" % (m, pt, o.get("skipped", ""), o.get("mismatch", "")))
                 continue
             row = "%-28s n=%-5d pt%s %-11s" % (m, res["n"], pt, o.get("method", "-"))
             for a in ("cmdstan", "default", "fast"):
                 e = o["arms"].get(a, {})
                 row += "  %s lp %s grad %s" % (a[:4], fmt(e.get("lp")), fmt(e.get("grad")))
             print(row)
+            print("%-28s pt%s gate %s" % (m, pt, gate_line(o)))
             for name, s in o.get("wa_scores", {}).items():
                 print("%-28s pt%s wa %s truth %.17g  ULPs of scale from it: %s" % (
                     m, pt, name, s["truth"], "  ".join(

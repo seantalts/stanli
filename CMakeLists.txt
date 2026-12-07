@@ -2102,6 +2102,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME test_hp_reference
              COMMAND ${Python3_EXECUTABLE} tests/test_hp_reference.py
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME test_hp_oracle
+             COMMAND ${Python3_EXECUTABLE} tests/test_hp_oracle.py
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
   add_test(NAME test_verify_posteriors
            COMMAND ${Python3_EXECUTABLE} tests/test_verify_posteriors.py

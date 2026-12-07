@@ -88,6 +88,7 @@ paths and hashes in raw records unchanged.
 | [Lowering regressions](../../tests/regressions/README.md) | Fixture scope, provenance or test workflow. |
 | [2026-11-20 · Build options that no CI job builds](../../notes/validation/audit-2026-11-20-unbuilt-options.md) | AVX2 kernels, `STANLI_ISA`, UBSan and native no-thread builds: definition, users and what to do. |
 | [2026-11-20 · Where stanli is less accurate than CmdStan](../../notes/validation/audit-2026-11-20-accuracy-vs-cmdstan.md) | The 27 ledger entries farther from the 80-digit value than CmdStan: 25 from the summation order of merged loops, the fixes proposed, and the scoring tools. |
+| [2026-12-06 · The default tier's gate and the 80-digit oracle](../../notes/validation/2026-12-06-default-tier-oracle.md) | The three-tier contract's default gate, its calibration over the corpus, the 1-ULP nudge, the exact dense path (`nn_rbm1bJ100` in 449 s), the rstanarm fixtures at 80 digits, and the size sweep at 10^5 rows. |
 
 ## Execution research
 
