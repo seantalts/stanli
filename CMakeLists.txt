@@ -1830,6 +1830,11 @@ set(STANLI_TESTS
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()
+# These two hold values bit for bit to references computed in CmdStan's
+# order without FMA, which is the strict tier's contract; the default tier
+# contracts multiply-adds.
+set_tests_properties(test_adjoint test_odevariadic PROPERTIES
+                     ENVIRONMENT "STANLI_STRICT=1")
 # Large unrolled graphs need separate processes to release their allocations
 # before the next case. Serialize only these cases with each other, so a
 # parallel sanitizer run does not keep several large graphs live at once.

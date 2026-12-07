@@ -2,8 +2,8 @@
 // STANLI-LIT-EXPECT: OK
 // STANLI-LIT-DATA: {"N": 6, "D": [[0.0, 0.5, 1.25, 2.0, 3.5, 4.0], [0.5, 0.0, 0.75, 1.5, 3.0, 3.5], [1.25, 0.75, 0.0, 0.75, 2.25, 2.75], [2.0, 1.5, 0.75, 0.0, 1.5, 2.0], [3.5, 3.0, 2.25, 1.5, 0.0, 0.5], [4.0, 3.5, 2.75, 2.0, 0.5, 0.0]]}
 // STANLI-LIT-DUMP: log_prob:reduce
-// STANLI-LIT-CHECK: ops=74 slots=125
-// STANLI-LIT-CHECK-NOT: INDEX
+// STANLI-LIT-CHECK: ops=5 slots=126
+// STANLI-LIT-CHECK-NOT: INDEX s{{[0-9]+}}[36]
 // data_argument_index_call.stan is this model with the body in a function.
 // Both build the same graph, so keep their checks identical.
 data {

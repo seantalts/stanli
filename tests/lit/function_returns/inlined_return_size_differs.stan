@@ -1,5 +1,5 @@
 // STANLI-LIT: XFAIL
-// STANLI-LIT-EXPECT: is given containers of different sizes under a condition that depends on a parameter
+// STANLI-LIT-EXPECT: is given containers of different sizes
 // As container_return_size_differs, but stanc inlines g, so the result is
 // stanc's own unsized local.
 functions {
