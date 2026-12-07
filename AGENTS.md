@@ -4,13 +4,25 @@ Stanli should make real Stan models quick to install, load, and run while
 remaining faithful to Stan and useful to the surrounding ecosystem. Judge
 changes against all of these priorities:
 
-- **Numerical fidelity.** Use CmdStan as the independent model oracle. Aim
-  for agreement within **10 ULP most of the time**, including log densities,
-  gradients, and per-draw outputs. Preserve rejection behavior, shapes,
-  names, and non-finite classifications too. Keep existing tighter checks
-  where practical. Measure and explain exceptions, especially cancellation
-  and ill-conditioned problems; do not widen tolerances just to make a
-  regression pass. A scaled-error gate is not proof of a 10-ULP bound.
+- **Numerical fidelity.** The contract has three tiers
+  ([TESTING.md](TESTING.md#three-tiers)). **Strict**: within **10 ULP** of
+  CmdStan, computed in CmdStan's order; CI enforces it on the shipped build
+  today. **Default**: within `max(20 * 2^-53 * S, |CmdStan - truth|)` of the
+  80-digit value from `tools/hp`, where `S` scales the value by its
+  condition (`tools/hp/contract.py`), or within 10 ULP of CmdStan, so the
+  strict tier is nested in it; it allows FMA, vectorized reductions
+  and reassociation. **Fast** (`--fast-math`): 1e-12 relative error plus the
+  sampling checks. A change that meets the default tier but not the strict
+  tier cannot merge until CI runs the default gate on every platform. Use
+  CmdStan as the independent oracle for semantics in every tier: preserve
+  rejection behavior, shapes, names, and non-finite classifications. Keep
+  existing tighter checks where practical. Measure and explain exceptions,
+  especially cancellation, ill-conditioned problems (condition number above
+  2^19) and the method error of solvers and series; do not widen tolerances
+  just to make a regression pass. A scaled-error gate is not proof of a
+  10-ULP bound. The default tier does not promise identical bits across
+  instruction sets or operating systems; one build on one machine must
+  reproduce its draws from a seed.
 - **Speed and memory together.** Measure source compilation, preparation,
   first gradients, warm gradients, complete inference, and peak/retained
   memory separately. Check ordinary small and medium models as well as

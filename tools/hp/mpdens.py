@@ -1,5 +1,5 @@
 from mpmath import mp, mpf
-from mpvals import StanReject, Unsupported, flat, is_scalar
+from mpvals import StanReject, Unsupported, flat, is_scalar, term_sum
 
 
 def lg(x):
@@ -126,4 +126,4 @@ def lpdf(name, args, ads, propto):
             vals = [args[k] if c is None else (c[i] if len(c) == n else c[0])
                     for k, c in enumerate(cols)]
             total.append(fn(*vals))
-    return mp.fsum(total) if total else mpf(0)
+    return term_sum(total) if total else mpf(0)
