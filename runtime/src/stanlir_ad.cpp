@@ -931,11 +931,18 @@ void layout_values(Module& m) {
   for (size_t v = m.storage_of.size(); v < nv; ++v)
     m.storage_of.push_back((uint32_t)v);
   m.val_offset.assign(nv, -1);
+  // A container starts on a 16-byte boundary, as an Eigen allocation does:
+  // an Eigen reduction over an unaligned Map peels scalars up to the first
+  // aligned packet, so its grouping, and thus its rounding, would depend on
+  // where the value sits (the storage itself is malloc'ed, 16-byte aligned).
+  constexpr int64_t kAlign = 2;
   int64_t n = 0;
   for (size_t v = 0; v < nv; ++v)
     if (storage_root(m, (uint32_t)v) == v) {
+      const int64_t size = m.types[v].size();
+      if (size >= kAlign) n = (n + kAlign - 1) / kAlign * kAlign;
       m.val_offset[v] = n;
-      n += m.types[v].size();
+      n += size;
     }
   for (size_t v = 0; v < nv; ++v)
     m.val_offset[v] = m.val_offset[storage_root(m, (uint32_t)v)];
@@ -994,6 +1001,10 @@ class VersionCoalescer {
     free_values();
     live_region(body_, Bits(words_, 0));
     for (auto& l : live_at_def_) std::sort(l.begin(), l.end());
+    // The inverse: the definitions at which each candidate is live.
+    live_over_.assign(vals_.size(), {});
+    for (size_t i = 0; i < vals_.size(); ++i)
+      for (int j : live_at_def_[i]) live_over_[(size_t)j].push_back((int)i);
     sroot_.resize(vals_.size());
     croot_.resize(vals_.size());
     for (size_t i = 0; i < vals_.size(); ++i) sroot_[i] = croot_[i] = (int)i;
@@ -1175,39 +1186,11 @@ class VersionCoalescer {
     while (root[(size_t)i] != i) i = root[(size_t)i];
     return i;
   }
-  bool interfere(int a, int b) const {
-    const auto& la = live_at_def_[(size_t)a];
-    const auto& lb = live_at_def_[(size_t)b];
-    return std::binary_search(la.begin(), la.end(), b) ||
-           std::binary_search(lb.begin(), lb.end(), a);
-  }
   // A root without an entry is a class of one.
   static std::vector<int> class_of(const std::map<int, std::vector<int>>& cls,
                                    int r) {
     auto it = cls.find(r);
     return it == cls.end() ? std::vector<int>{r} : it->second;
-  }
-
-  // Whether every op that reads a member of `cls` and defines another
-  // member may write its result over that input: an Insert of the member,
-  // or a For whose initial value it is (the reverse sweep of a For passes
-  // the adjoint through a shared cell unchanged).
-  bool flows_ok(const std::vector<int>& cls) const {
-    std::set<uint32_t> in_cls;
-    for (int i : cls) in_cls.insert(vals_[(size_t)i]);
-    for (int i : cls)
-      for (const auto& u : info_.uses[vals_[(size_t)i]]) {
-        const Op& op = m_.ops[u.first];
-        if (op.kind == OpKind::Yield) continue;
-        bool defines = false;
-        for (int j = 0; j < op.n_out; ++j)
-          defines = defines || in_cls.count(m_.out(op, j).v) != 0;
-        if (!defines) continue;
-        if (op.kind == OpKind::Insert && u.second == 0) continue;
-        if (op.kind == OpKind::For && u.second >= 2) continue;
-        return false;
-      }
-    return true;
   }
 
   // The interpreter copies the values of an If join, a loop's initial
@@ -1254,26 +1237,96 @@ class VersionCoalescer {
       }
     }
   }
-  bool copies_ok(const std::vector<int>& cls) const {
-    std::vector<uint8_t> in_cls(vals_.size(), 0);
-    for (int i : cls) in_cls[(size_t)i] = 1;
+  // Whether a candidate of `small` interferes with one of the class whose
+  // root is `large` (interfere() over every pair, from the small side).
+  bool interferes(const std::vector<int>& small, int large) {
+    for (int j : small) {
+      for (int i : live_at_def_[(size_t)j])
+        if (find(sroot_, i) == large) return true;
+      for (int i : live_over_[(size_t)j])
+        if (find(sroot_, i) == large) return true;
+    }
+    return false;
+  }
+  // flows_ok of the union of two classes that each pass it, from the small
+  // side: a new violation reads a member of one and defines one of the
+  // other.
+  bool flows_ok_join(std::vector<int>& root, const std::vector<int>& small,
+                     int small_root, int large_root) {
+    const auto in_union = [&](ValueId v) {
+      const int i = k(v);
+      if (i < 0) return false;
+      const int r = find(root, i);
+      return r == small_root || r == large_root;
+    };
+    const auto allowed = [&](const Op& op, int pos) {
+      return (op.kind == OpKind::Insert && pos == 0) ||
+             (op.kind == OpKind::For && pos >= 2);
+    };
+    for (int j : small) {
+      const uint32_t v = vals_[(size_t)j];
+      // An op that reads this member and defines a member of the union.
+      for (const auto& u : info_.uses[v]) {
+        const Op& op = m_.ops[u.first];
+        if (op.kind == OpKind::Yield || allowed(op, u.second)) continue;
+        for (int o = 0; o < op.n_out; ++o)
+          if (in_union(m_.out(op, o))) return false;
+      }
+      // The op that defines this member, reading a member of the union.
+      if (info_.is_arg[v] || info_.def_op[v] == kNone) continue;
+      const Op& op = m_.ops[info_.def_op[v]];
+      if (op.kind == OpKind::Yield) continue;
+      for (int p = 0; p < op.n_in; ++p)
+        if (!allowed(op, p) && in_union(m_.in(op, p))) return false;
+    }
+    return true;
+  }
+  // copies_ok of the union of two classes that each pass it: a new
+  // violation lies in a copy group of a member of the small one.
+  bool copies_ok_join(const std::vector<int>& small, int small_root,
+                      int large_root) {
+    const auto in_union = [&](int i) {
+      if (i < 0) return false;
+      const int r = find(sroot_, i);
+      return r == small_root || r == large_root;
+    };
     std::set<int> seen;
-    for (int i : cls)
+    for (int i : small)
       for (int g : group_of_[(size_t)i]) {
         if (!seen.insert(g).second) continue;
         const Group& pairs = groups_[(size_t)g];
         for (size_t d = 0; d < pairs.size(); ++d) {
-          const int dst = pairs[d].second;
-          if (dst < 0 || !in_cls[(size_t)dst]) continue;
+          if (!in_union(pairs[d].second)) continue;
           for (size_t j = 0; j < pairs.size(); ++j) {
             const int src = pairs[j].first;
-            if (j != d && src >= 0 && in_cls[(size_t)src] &&
-                src != pairs[d].first)
-              return false;
+            if (j != d && in_union(src) && src != pairs[d].first) return false;
           }
         }
       }
     return true;
+  }
+  // Joins the classes of roots a and b under the smaller root; the member
+  // list of the larger class moves, the smaller one's is appended.
+  static void join(std::vector<int>& root,
+                   std::map<int, std::vector<int>>& classes, int a, int b) {
+    std::vector<int> ca = class_of(classes, a);
+    std::vector<int> cb = class_of(classes, b);
+    if (ca.size() < cb.size()) std::swap(ca, cb);
+    ca.insert(ca.end(), cb.begin(), cb.end());
+    classes.erase(a);
+    classes.erase(b);
+    const int r = std::min(a, b);
+    root[(size_t)a] = root[(size_t)b] = r;
+    classes[r] = std::move(ca);
+  }
+  // The member list of a class without copying a large one.
+  static const std::vector<int>& members(
+      const std::map<int, std::vector<int>>& classes, int r,
+      std::vector<int>* single) {
+    auto it = classes.find(r);
+    if (it != classes.end()) return it->second;
+    *single = {r};
+    return *single;
   }
 
   void merge(ValueId x, ValueId y, bool cell,
@@ -1282,32 +1335,30 @@ class VersionCoalescer {
     if (a < 0 || b < 0 || m_.type(x).size() != m_.type(y).size()) return;
     const int ra = find(sroot_, a), rb = find(sroot_, b);
     if (ra != rb) {
-      const std::vector<int> ca = class_of(sclasses_, ra);
-      const std::vector<int> cb = class_of(sclasses_, rb);
-      for (int i : ca)
-        for (int j : cb)
-          if (interfere(i, j)) return;
-      std::vector<int> merged = ca;
-      merged.insert(merged.end(), cb.begin(), cb.end());
-      if (!flows_ok(merged) || !copies_ok(merged)) return;
-      sclasses_.erase(ra);
-      sclasses_.erase(rb);
-      const int r = std::min(ra, rb);
-      sroot_[(size_t)ra] = sroot_[(size_t)rb] = r;
-      sclasses_[r] = std::move(merged);
+      std::vector<int> one_a, one_b;
+      const std::vector<int>& ca = members(sclasses_, ra, &one_a);
+      const std::vector<int>& cb = members(sclasses_, rb, &one_b);
+      const bool a_small = ca.size() <= cb.size();
+      const std::vector<int>& small = a_small ? ca : cb;
+      const int small_root = a_small ? ra : rb;
+      const int large_root = a_small ? rb : ra;
+      if (interferes(small, large_root)) return;
+      if (!flows_ok_join(sroot_, small, small_root, large_root) ||
+          !copies_ok_join(small, small_root, large_root))
+        return;
+      join(sroot_, sclasses_, ra, rb);
     }
     if (!cell || !cell_ok || !(*cell_ok)[x.v] || !(*cell_ok)[y.v]) return;
     const int ca_r = find(croot_, a), cb_r = find(croot_, b);
     if (ca_r == cb_r) return;
-    std::vector<int> merged = class_of(cclasses_, ca_r);
-    const std::vector<int> cb = class_of(cclasses_, cb_r);
-    merged.insert(merged.end(), cb.begin(), cb.end());
-    if (!flows_ok(merged)) return;
-    cclasses_.erase(ca_r);
-    cclasses_.erase(cb_r);
-    const int r = std::min(ca_r, cb_r);
-    croot_[(size_t)ca_r] = croot_[(size_t)cb_r] = r;
-    cclasses_[r] = std::move(merged);
+    std::vector<int> one_a, one_b;
+    const std::vector<int>& ca = members(cclasses_, ca_r, &one_a);
+    const std::vector<int>& cb = members(cclasses_, cb_r, &one_b);
+    const bool a_small = ca.size() <= cb.size();
+    if (!flows_ok_join(croot_, a_small ? ca : cb, a_small ? ca_r : cb_r,
+                       a_small ? cb_r : ca_r))
+      return;
+    join(croot_, cclasses_, ca_r, cb_r);
   }
 
   const Module& m_;
@@ -1316,7 +1367,7 @@ class VersionCoalescer {
   std::vector<int32_t> kidx_;
   std::vector<uint32_t> vals_;
   size_t words_ = 0;
-  std::vector<std::vector<int>> live_at_def_;
+  std::vector<std::vector<int>> live_at_def_, live_over_;
   std::unordered_map<uint32_t, Bits> loop_free_;
   std::vector<int> sroot_, croot_;
   std::map<int, std::vector<int>> sclasses_, cclasses_;
@@ -2280,7 +2331,7 @@ AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
     run_cleanup_passes(m, fn_idx);
   else
     compute_activity(m, fn_idx);
-  if (!strict_math()) contract_fma(m);
+  if (opt.contract_fma && !strict_math()) contract_fma(m);
   ReverseAd ad(m, fn_idx, opt);
   return ad.run();
 }

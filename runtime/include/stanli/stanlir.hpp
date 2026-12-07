@@ -717,6 +717,9 @@ class Builder {
 struct AdOptions {
   bool multi_sweep = false;
   bool run_cleanup = true;
+  // Contract multiplies into their adds (contract_fma) unless
+  // strict_math(). A whole-model program contracts only under --fast-math.
+  bool contract_fma = true;
 };
 struct AdResult {
   uint32_t fwd_fn = kNone;

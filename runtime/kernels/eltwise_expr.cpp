@@ -6,6 +6,7 @@
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
 
 #include <stan/math/prim.hpp>
@@ -360,6 +361,13 @@ void dot_fwd(KernelCtx& ctx) {
     ctx.out.data[0] = sum;
     return;
   }
+  if (ctx.variant == kDotEigen) {
+    const int64_t n = ctx.in[0].len;
+    ctx.out.data[0] = Eigen::Map<const Eigen::VectorXd>(ctx.in[0].data, n)
+                          .dot(Eigen::Map<const Eigen::VectorXd>(
+                              ctx.in[1].data, n));
+    return;
+  }
   ctx.out.data[0] = (in_a(ctx, 0) * in_a(ctx, 1)).sum();
 }
 void dot_bwd(KernelCtx& ctx) {
@@ -529,7 +537,18 @@ void ordering_bwd(KernelCtx&) {}
 
 // Eigen's packet log, a ulp off libm on some arguments. The matching packet
 // exp is NOT taken: it puts kronecker_gp over its reference gate.
-void logv_fwd(KernelCtx& ctx) { out_a(ctx) = in_a(ctx, 0).log(); }
+// Variant kPacketUnaryVariant: one packet run per Eigen object of idata[0]
+// elements (packet_unary.hpp). Variant 0 keeps the whole input as one run.
+void logv_fwd(KernelCtx& ctx) {
+  if (ctx.variant == kPacketUnaryVariant) {
+    const int64_t unit = ctx.n_idata > 0 ? ctx.idata[0] : ctx.out.len;
+    for (int64_t at = 0; at < ctx.out.len; at += unit)
+      packet_log(ctx.in[0].data + at, ctx.out.data + at,
+                 std::min(unit, ctx.out.len - at));
+    return;
+  }
+  out_a(ctx) = in_a(ctx, 0).log();
+}
 void logv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   if (ctx.out.len == 1)

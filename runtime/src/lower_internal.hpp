@@ -3136,6 +3136,12 @@ struct Lowering {
   CompiledModel run(const mir::Program& p);
 };
 
+// compile_model's direct path (lower_direct.cpp): `lo` prepares the data
+// and hosts the hooks; log_prob and write_array lower straight from MIR to
+// one StanLIR program each.
+CompiledModel lower_direct(Lowering& lo, const mir::Program& p,
+                           const CompileOptions& options);
+
 }  // namespace lower_detail
 }  // namespace stanli
 

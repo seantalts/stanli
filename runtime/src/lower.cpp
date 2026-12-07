@@ -1853,6 +1853,52 @@ bool has_recursive_functions(const mir::Program& p) {
   return false;
 }
 
+// The inverse parameter transforms. Nothing is interpreted here: the
+// section runs only when a caller actually supplies constrained starting
+// values, so a model nobody inits by name never pays for a bound expression
+// this build cannot evaluate.
+CompiledModel::TransformInits transform_inits_of(
+    const CompiledModel& cm, const std::shared_ptr<mir::Program>& prog,
+    std::shared_ptr<const std::map<std::string, DataMap::Entry>> env) {
+    // The inverse parameter transforms. Nothing is interpreted here: the
+    // section runs only when a caller actually supplies constrained starting
+    // values, so a model nobody inits by name never pays for a bound
+    // expression this build cannot evaluate.
+    CompiledModel::TransformInits ti;
+    std::vector<InitParam> params;
+    for (const CompiledModel::ParamLeaf& leaf : cm.param_leaves) {
+      const CompiledModel::ParamView& view = cm.leaf_view(leaf);
+      InitParam p;
+      p.name = view.key();
+      p.key = leaf.init_key;
+      p.dims = view.dims;
+      p.constrained_len = view.len;
+      p.free_len = leaf.free_len;
+      // The leaf is the unit the arena keeps contiguous inside each
+      // element of the surrounding array. An innermost matrix is one
+      // whatever the transform is -- the arena stores it column-major
+      // while a serial init lists it first-index-fastest, and an
+      // elementwise transform over an array of matrices has to cross that
+      // permutation too. Otherwise only a structured transform has a leaf;
+      // an elementwise one treats each value on its own, which for a
+      // vector or a plain array is the same enumeration either way.
+      p.leaf_rank = view.matrix_storage                   ? 2
+                    : is_structured_check(leaf.transform) ? 1
+                                                          : 0;
+      if ((size_t)p.leaf_rank > p.dims.size()) {
+        ti.truncated = view.name +
+                       " declares fewer dimensions than its "
+                       "transform needs";
+        break;
+      }
+      params.push_back(std::move(p));
+    }
+    if (!ti.truncated)
+      ti.interp = std::make_shared<InitInterp>(prog, env,
+                                               std::move(params));
+    return ti;
+  }
+
 }  // namespace
 
 CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
@@ -1903,143 +1949,17 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
   if (const char* refuse = std::getenv("STANLI_NO_INTERPRETER");
       refuse != nullptr && refuse[0] != '\0' && std::strcmp(refuse, "0") != 0)
     lo.compile_options.allow_interpreter = false;
-  // A second lowering, over the transformed data the first one already
-  // interpreted: re-running prepare_data would double preparation time on
-  // the models where preparation is the cost (nn_rbm1bJ100, 20.7 s).
-  const ProgramBudget limits;
-  std::optional<WriteArrayLowering> wa_lowering;
-  if (!prog->generate_quantities.empty()) {
-    wa_lowering.emplace(data, *prog, prep.enabled(), dumper,
-                        parallel_write_array(options), limits);
-    lo.after_data_prepared = [&] { wa_lowering->begin(lo); };
-  }
-  auto specialized = try_bounded_specialization(lo, *prog);
-  const int64_t budget = limits.program;
-  const int64_t loop_budget = limits.loop;
-  const size_t ceiling = limits.ceiling;
-  std::optional<CompiledModel> lowered = std::move(specialized);
-  const bool specialized_path = lowered.has_value();
-  const mir::Stmt* past_ceiling = nullptr;
-  if (!lowered) {
-    lo.unroll_ceiling = ceiling;
-    try {
-      lowered = lo.run(*prog);
-    } catch (const Lowering::UnrollCeiling& c) {
-      past_ceiling = c.loop;
-    }
-  }
-  lo.restore_shadowed_prepared();
-  if (!lowered) {
-    lowered =
-        lower_compact({}, {past_ceiling}, ceiling,
-                      [&](const auto& compact, const auto& required, size_t c) {
-                        return lower_again(lo, *prog, "budget_log_prob",
-                                           compact, required, c, true);
-                      });
-  } else if (!specialized_path) {
-    const int64_t first_bytes = Executor::program_bytes(lowered->graph);
-    const bool op_loop = first_bytes > loop_budget;
-    const auto loops =
-        loops_over_budget(lo.unrolled_loops, lowered->graph, budget, op_loop);
-    if (!loops.empty()) {
-      // Hold one graph at a time: free the first, and lower it again if
-      // the compact graph is not smaller.
-      // A first graph that holds much data is freed while log_prob is
-      // lowered again, and lowered a third time if the compact graph is
-      // not smaller. A first graph that holds little is kept, since
-      // lowering it again can take as long as the first lowering did.
-      if (fill_bytes(*lowered) > limits.free_first) lowered.reset();
-      auto compact = lower_compact(
-          loops, {}, ceiling,
-          [&](const auto& chosen, const auto& required, size_t c) {
-            return lower_again(lo, *prog, "budget_log_prob", chosen, required,
-                               c, op_loop);
-          });
-      if (compact && Executor::program_bytes(compact->graph) < first_bytes)
-        lowered = std::move(compact);
-      compact.reset();
-      if (!lowered)
-        lowered = lower_again(lo, *prog, "log_prob", {}, {}, 0, false);
-    }
-  }
-  CompiledModel cm = std::move(*lowered);
+  // Every model lowers directly from MIR to one StanLIR program per entry
+  // point (lower_direct.cpp); MirInterp runs only transformed data and the
+  // constrained inits.
+  CompiledModel cm = lower_direct(lo, *prog, lo.compile_options);
   for (const mir::OutputVar& out : prog->output_vars)
     if (!out.annotations.empty())
       cm.annotations.emplace_back(out.name, out.annotations);
-  lo.after_data_prepared = nullptr;
-  // The interpreters below only read data and transformed data, and nothing
-  // reads the log_prob lowering's environment after this, so they share it.
-  std::shared_ptr<const std::map<std::string, DataMap::Entry>> interp_env;
-  const auto shared_interp_env = [&] {
-    if (!interp_env)
-      interp_env =
-          std::make_shared<const std::map<std::string, DataMap::Entry>>(
-              std::move(lo.td.env()));
-    return interp_env;
-  };
-  if (wa_lowering) {
-    CompiledModel::WriteArray w = wa_lowering->finish(lo, prep);
-    // The write_array lowering has its own options; the program property
-    // is the model's.
-    w.graph.parallel_blas = options.parallel_blas;
-    wa_lowering.reset();
-    if (w.n_unconstrained != cm.n_unconstrained)
-      // The two graphs read the same draw; if they disagree on its length
-      // the write_array cannot be driven at all.
-      throw CompileError("write_array reads " +
-                         std::to_string(w.n_unconstrained) +
-                         " unconstrained values, log_prob reads " +
-                         std::to_string(cm.n_unconstrained) +
-                         (w.truncated ? "; " + *w.truncated : ""));
-    // There is no interpreted write_array: a section that does not lower
-    // completely refuses the model, as a solver callback that StanLIR
-    // cannot express does.
-    if (w.truncated)
-      throw CompileError("write_array cannot be compiled: " + *w.truncated);
-    cm.write_array = std::move(w);
-  }
-  {
-    // The inverse parameter transforms. Nothing is interpreted here: the
-    // section runs only when a caller actually supplies constrained starting
-    // values, so a model nobody inits by name never pays for a bound
-    // expression this build cannot evaluate.
-    CompiledModel::TransformInits ti;
-    std::vector<InitParam> params;
-    for (const CompiledModel::ParamLeaf& leaf : cm.param_leaves) {
-      const CompiledModel::ParamView& view = cm.leaf_view(leaf);
-      InitParam p;
-      p.name = view.key();
-      p.key = leaf.init_key;
-      p.dims = view.dims;
-      p.constrained_len = view.len;
-      p.free_len = leaf.free_len;
-      // The leaf is the unit the arena keeps contiguous inside each
-      // element of the surrounding array. An innermost matrix is one
-      // whatever the transform is -- the arena stores it column-major
-      // while a serial init lists it first-index-fastest, and an
-      // elementwise transform over an array of matrices has to cross that
-      // permutation too. Otherwise only a structured transform has a leaf;
-      // an elementwise one treats each value on its own, which for a
-      // vector or a plain array is the same enumeration either way.
-      p.leaf_rank = view.matrix_storage                   ? 2
-                    : is_structured_check(leaf.transform) ? 1
-                                                          : 0;
-      if ((size_t)p.leaf_rank > p.dims.size()) {
-        ti.truncated = view.name +
-                       " declares fewer dimensions than its "
-                       "transform needs";
-        break;
-      }
-      params.push_back(std::move(p));
-    }
-    if (!ti.truncated)
-      ti.interp = std::make_shared<InitInterp>(prog, shared_interp_env(),
-                                               std::move(params));
-    cm.transform_inits = std::move(ti);
-  }
-  if (!cm.interpreter_fallbacks.empty() &&
-      !lo.compile_options.allow_interpreter)
-    throw CompileError(interpreter_error(cm));
+  cm.transform_inits = transform_inits_of(
+      cm, prog,
+      std::make_shared<const std::map<std::string, DataMap::Entry>>(
+          std::move(lo.td.env())));
   prep.plain("compile", "total", compile_time);
   prep.report();
   cm.execution_report = report_enabled;

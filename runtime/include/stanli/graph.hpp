@@ -21,6 +21,10 @@
 
 namespace stanli {
 
+namespace ir {
+struct StanLirProgram;
+}  // namespace ir
+
 // Non-owning view over integer op payload data so lowering call sites can pass
 // `{offset}` or an existing std::vector<int> without heap-allocating a
 // temporary vector per emitted op.
@@ -68,6 +72,12 @@ struct Graph {
   // accelerated BLAS calls of this program may use Accelerate's own threads
   // while the chains leave cores free (stanli/dense_blas.hpp).
   bool parallel_blas = false;
+  // A whole-model StanLIR program, which compile_model lowers directly from
+  // MIR. When set, `ops` is empty and `slots` only say where the executor
+  // keeps values: slot 0 holds the unconstrained parameters, and slot k + 1
+  // the program's output k (a constrained parameter of log_prob, or a
+  // column of write_array).
+  std::shared_ptr<const ir::StanLirProgram> direct;
 
   Graph() = default;
 
@@ -79,6 +89,7 @@ struct Graph {
         result_slot(src.result_slot),
         forward_only(src.forward_only),
         parallel_blas(src.parallel_blas),
+        direct(src.direct),
         idata_slab_arrays_(src.idata_slab_arrays_),
         compact_idata_(src.compact_idata_) {
     // Finalized graphs usually have no mutable pool or slabs: their raw idata
@@ -403,6 +414,16 @@ class Executor {
   void detach_data_();
   double* slot_data_(int slot) const;
   double result_() const { return result_ptr_[0]; }
+
+  // A whole-model program (Graph::direct): the runner reads params from
+  // direct_in_ and writes outputs to direct_out_; slot k + 1 starts at
+  // direct_at_[k] in it.
+  void bind_direct_();
+  bool direct_ = false;
+  std::shared_ptr<const Graph> direct_graph_;
+  std::vector<double> direct_in_, direct_out_, direct_grad_;
+  std::vector<int64_t> direct_at_;
+  double direct_lp_ = 0.0;
 
   std::shared_ptr<const ir::StanLirProgram> program_;
   std::unique_ptr<ir::StanLirRunner> runner_;

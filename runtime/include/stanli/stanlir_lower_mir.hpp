@@ -53,7 +53,39 @@
 namespace stanli {
 namespace ir {
 
-struct OuterValue;
+// The view of a value the caller supplies: its logical shape, storage
+// length, and how CmdStan types it. Arrays are stored outer-major with
+// column-major matrix leaves, as graph slots are.
+struct OuterValue {
+  ViewKind kind = ViewKind::Flat;
+  ViewKind leaf = ViewKind::Flat;
+  int64_t len = 1;
+  // A matrix's (or a matrix leaf's) rows and columns.
+  int64_t rows = 0, cols = 0;
+  // An array's extents, outer first, followed by its leaf's (a vector's
+  // length, or a matrix's rows and columns).
+  std::vector<int64_t> dims;
+  bool is_int = false;
+  // A derivative may reach the caller's value.
+  bool active = true;
+  // CmdStan holds it as a var.
+  bool static_var = true;
+};
+
+
+// One CSV column of write_array (an FnWriteParam), in emission order: the
+// variable the write names (empty when the optimizer replaced it), the
+// literal index path of an element write (outermost first), how CmdStan
+// names the columns of the written value's type, and its shape. The host
+// names the column.
+struct WriteColumn {
+  enum class Naming { Scalar, Container, Matrix };
+  std::string base;
+  std::vector<int64_t> index;
+  Naming naming = Naming::Container;
+  OuterValue view;
+  std::string raw;
+};
 
 struct LowerResult {
   bool ok = false;
@@ -72,25 +104,8 @@ struct LowerResult {
   std::vector<int64_t> in_offsets;
   // Parallel to program->ins: whether the live-in is such a window.
   std::vector<bool> in_windowed;
-};
-
-// The view of a value the caller supplies: its logical shape, storage
-// length, and how CmdStan types it. Arrays are stored outer-major with
-// column-major matrix leaves, as graph slots are.
-struct OuterValue {
-  ViewKind kind = ViewKind::Flat;
-  ViewKind leaf = ViewKind::Flat;
-  int64_t len = 1;
-  // A matrix's (or a matrix leaf's) rows and columns.
-  int64_t rows = 0, cols = 0;
-  // An array's extents, outer first, followed by its leaf's (a vector's
-  // length, or a matrix's rows and columns).
-  std::vector<int64_t> dims;
-  bool is_int = false;
-  // A derivative may reach the caller's value.
-  bool active = true;
-  // CmdStan holds it as a var.
-  bool static_var = true;
+  // Whole-model write_array programs: each column, parallel to the outputs.
+  std::vector<WriteColumn> columns;
 };
 
 using FunMap = std::map<std::string, const mir::FunDef*>;
@@ -142,6 +157,33 @@ class RegionCalls {
   virtual bool literal(const mir::Expr& e, mir::Expr* out) = 0;
   // Abandons the region with this reason.
   [[noreturn]] virtual void refuse(const std::string& why) = 0;
+};
+
+// The live-in that holds a whole-model program's unconstrained parameters
+// (MirIslandOptions::params_len).
+inline const std::string kParamsIn =
+    "\x01"
+    "params";
+
+// One parameter read (a declaration with a read transform) in a whole-model
+// program, as the host lays it out: the free values at `offset` in the
+// parameter live-in, and the graph's constrain kernel (OP_CONSTRAIN_*) with
+// its variant and idata. `opcode` 0 is the identity. The kernel's inputs
+// are the free values, then `args` in order: a non-null expression is
+// lowered in the program, a null one is the constant at the same position
+// of `constants` (offset 0, multiplier 1).
+struct ParamRead {
+  int64_t offset = 0;
+  int64_t raw_len = 0;
+  // When not empty, the free values are not one window: their positions in
+  // the parameter live-in, in order (a leaf of an array of tuples).
+  std::vector<int32_t> gather;
+  OuterValue con;
+  uint16_t opcode = 0;
+  uint8_t variant = 0;
+  std::vector<int32_t> idata;
+  std::vector<const mir::Expr*> args;
+  std::vector<double> constants;
 };
 
 // What a necessity island needs from the surrounding lowering (the hooks
@@ -217,7 +259,54 @@ struct MirIslandOptions {
   // that it does not handle, which the lowerer then refuses.
   std::function<bool(const mir::Expr&, RegionCalls&, RegionValue*)>
       higher_order;
+
+  // --- whole-model programs (lower_mir_model)
+  // When at least 0: the program's first live-in, kParamsIn, holds this
+  // many unconstrained parameter values, and parameter reads lower through
+  // read_param.
+  int64_t params_len = -1;
+  std::function<bool(const mir::Stmt&, ParamRead*)> read_param;
+  // A caller's data variable: its view and its values in graph order. The
+  // program reads it from Module::data_pool (an Arg), so the passes see the
+  // values. False for a name that is not data.
+  std::function<bool(const std::string&, OuterValue*, std::vector<double>*)>
+      bind_data;
+  // write_array: each FnWriteParam is a column, returned as the next
+  // result and described in LowerResult::columns.
+  bool write_columns = false;
+  // A multiple assignment from a library call whose arguments are all data
+  // (csr_extract, svd of data): the host evaluates it while it compiles and
+  // returns each result's values in graph order, given the targets' views.
+  std::function<bool(const mir::Stmt&, const std::vector<OuterValue>&,
+                     std::vector<std::vector<double>>*)>
+      fold_results;
 };
+
+// The StanLIR passes that a whole-model program runs before reverse AD
+// (lower_mir_model), in order: per-trip data tables, run_stanlir_passes,
+// GLM gather fusion, the fast-math collapse, the interpreter's loop
+// vectorization and FMA fusion.
+struct ModelPasses {
+  bool enabled = true;
+  bool strict = false;     // FpMode::Strict: no FMA, no reassociation
+  bool fast_math = false;  // FpMode::Fast and the sufficient-statistic collapse
+  bool vectorize_for_interp = false;
+  // STANLI_DUMP_PASSES-style hook: called with each stage's name after it
+  // runs (may be empty).
+  std::function<void(const char*, const Module&, uint32_t)> after_stage;
+};
+
+// A whole model block as one program: log_prob (parameter reads with their
+// Jacobians, transformed parameters and the model block) with a gradient,
+// or write_array (parameter reads without Jacobians, transformed
+// parameters and generated quantities) forward only. `outs` of a log_prob
+// program are the constrained parameters in read order; of a write_array
+// program, the columns in emission order. Jacobian terms are summed in read
+// order into one term that is added to the target last, as CmdStan adds
+// lp__ to its accumulator.
+LowerResult lower_mir_model(const std::vector<mir::Stmt>& body,
+                            const MirIslandOptions& options,
+                            const ModelPasses& passes);
 
 // A statement region (s) or a single value (e).
 LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,

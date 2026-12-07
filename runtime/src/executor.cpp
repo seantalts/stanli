@@ -473,12 +473,52 @@ void Graph::compact_idata() {
 
 Executor::Executor(Graph g) {
   ensure_registered();
+  if (g.direct) {
+    direct_graph_ = std::make_shared<Graph>(std::move(g));
+    bind_direct_();
+    return;
+  }
   program_ = ir::lower_graph(std::move(g));
   bind_();
 }
 
+// A whole-model program (Graph::direct): one runner, the parameters in,
+// the outputs out. Data lives in the program's Module::data_pool.
+void Executor::bind_direct_() {
+  direct_ = true;
+  program_ = direct_graph_->direct;
+  runner_ = std::make_unique<ir::StanLirRunner>(program_);
+  const Graph& g = *direct_graph_;
+  n_params_ = g.slots.empty() ? 0 : g.slots[0].len;
+  if (program_->n_inputs() != n_params_)
+    throw std::invalid_argument(
+        "a whole-model program reads other inputs than the parameters");
+  direct_in_.assign((size_t)n_params_, 0.0);
+  direct_grad_.assign((size_t)n_params_, 0.0);
+  direct_at_.clear();
+  int64_t at = 0;
+  for (size_t k = 1; k < g.slots.size(); ++k) {
+    direct_at_.push_back(at);
+    at += g.slots[k].len;
+  }
+  if (at != program_->n_outputs())
+    throw std::invalid_argument(
+        "a whole-model program's outputs do not match its slots");
+  direct_out_.assign((size_t)at, 0.0);
+  values_ = direct_in_.data();
+  forward_only_ = g.forward_only;
+  parallel_blas_ = g.parallel_blas;
+}
+
 Executor::Executor(Graph g, std::vector<Borrow> borrows) {
   ensure_registered();
+  if (g.direct) {
+    if (!borrows.empty())
+      throw std::invalid_argument("a whole-model program has no data slots");
+    direct_graph_ = std::make_shared<Graph>(std::move(g));
+    bind_direct_();
+    return;
+  }
   const size_t n_slots = g.slots.size();
   borrowed_.assign(n_slots, nullptr);
   for (const auto& borrow : borrows) {
@@ -498,6 +538,11 @@ Executor::Executor(Graph g, const Executor& source)
                 : source.data_),
       borrowed_(source.borrowed_) {
   ensure_registered();
+  if (g.direct) {
+    direct_graph_ = std::make_shared<Graph>(std::move(g));
+    bind_direct_();
+    return;
+  }
   std::vector<uint8_t> mask;
   if (!borrowed_.empty()) {
     borrowed_.resize(g.slots.size(), nullptr);
@@ -516,6 +561,13 @@ Executor::Executor(const Executor& src)
                 : src.data_),
       borrowed_(src.borrowed_) {
   ensure_registered();
+  if (src.direct_) {
+    direct_graph_ = src.direct_graph_;
+    bind_direct_();
+    direct_in_ = src.direct_in_;
+    values_ = direct_in_.data();
+    return;
+  }
   bind_();
   run_->copy_state_from(*src.run_);
   if (src.run_->interpreting()) run_->set_interpret(true);
@@ -545,28 +597,40 @@ void Executor::bind_() {
   result_ptr_ = result_slot_ >= 0 ? slot_data_(result_slot_) : nullptr;
 }
 
-const Graph& Executor::graph() const { return program_->graph->graph; }
+const Graph& Executor::graph() const {
+  return direct_ ? *direct_graph_ : program_->graph->graph;
+}
 
-double* Executor::slot_data_(int slot) const { return run_->slot_data(slot); }
+double* Executor::slot_data_(int slot) const {
+  if (direct_) {
+    auto* self = const_cast<Executor*>(this);
+    if (slot == 0) return self->direct_in_.data();
+    if (slot < 1 || (size_t)slot > direct_at_.size())
+      throw std::out_of_range("no such slot of a whole-model program");
+    return self->direct_out_.data() + direct_at_[(size_t)slot - 1];
+  }
+  return run_->slot_data(slot);
+}
 
 int64_t Executor::adjoint_storage_size() const {
-  return run_->adjoint_storage_size();
+  return direct_ ? (int64_t)direct_grad_.size() : run_->adjoint_storage_size();
 }
 
 int64_t Executor::scratch_storage_size() const {
-  return run_->scratch_storage_size();
+  return direct_ ? 0 : run_->scratch_storage_size();
 }
 
 int64_t Executor::mutable_value_size() const {
-  return run_->value_storage_size();
+  return direct_ ? (int64_t)(direct_in_.size() + direct_out_.size())
+                 : run_->value_storage_size();
 }
 
 size_t Executor::fused_backward_ops() const {
-  return run_->fused_backward_ops();
+  return direct_ ? 0 : run_->fused_backward_ops();
 }
 
 void Executor::detach_data_() {
-  if (data_.use_count() == 1) return;
+  if (direct_ || data_.use_count() == 1) return;
   data_ = std::make_shared<std::vector<double>>(*data_);
   // Bound contexts hold input pointers. No output can belong to data_.
   run_->rebind_data(data_->data());
@@ -576,6 +640,7 @@ void Executor::detach_data_() {
 const double* Executor::value_ptr(int slot) const { return slot_data_(slot); }
 
 double* Executor::value_ptr(int slot) {
+  if (direct_) return slot_data_(slot);
   if (!borrowed_.empty() && borrowed_[slot])
     throw std::logic_error("borrowed slot is read-only");
   if (program_->graph->data_offsets[(size_t)slot] >= 0) {
@@ -590,6 +655,10 @@ void Executor::set_values(int slot, const double* data, size_t size) {
   if (slot < 0 || static_cast<size_t>(slot) >= g.slots.size() ||
       size > static_cast<uint64_t>(g.slots[slot].len))
     throw std::out_of_range("executor fill exceeds slot");
+  if (direct_) {
+    if (size) std::copy_n(data, size, slot_data_(slot));
+    return;
+  }
   if (!borrowed_.empty() && borrowed_[slot])
     throw std::logic_error("borrowed slot is read-only");
   if (program_->graph->data_offsets[(size_t)slot] >= 0) detach_data_();
@@ -599,18 +668,27 @@ void Executor::set_values(int slot, const double* data, size_t size) {
 bool Executor::rebind_read_only_slot(int slot, const double* data) {
   const Graph& g = graph();
   if (slot < 0 || static_cast<size_t>(slot) >= g.slots.size() ||
-      slot == g.result_slot || data == nullptr)
+      slot == g.result_slot || data == nullptr || direct_)
     return false;
   if (program_->graph->written[(size_t)slot]) return false;
   run_->rebind_input(slot, data);
   return true;
 }
 
-void Executor::set_profile(bool on) { run_->set_profile(on); }
+void Executor::set_profile(bool on) {
+  if (!direct_) run_->set_profile(on);
+}
 
-std::string Executor::profile_report() const { return run_->profile_report(); }
+std::string Executor::profile_report() const {
+  return direct_ ? std::string() : run_->profile_report();
+}
 
-int64_t Executor::storage_bytes() const { return run_->storage_bytes(); }
+int64_t Executor::storage_bytes() const {
+  if (direct_)
+    return (int64_t)(sizeof(double) * (direct_in_.size() + direct_out_.size() +
+                                       direct_grad_.size()));
+  return run_->storage_bytes();
+}
 
 int64_t Executor::program_bytes(const Graph& g) {
   return static_cast<int64_t>(g.ops.size()) *
@@ -635,6 +713,16 @@ void Executor::run_forward_only(EvalState state) {
   // These graphs cannot be reversed, but must retain their selected forward
   // arithmetic. Keep this distinct from log_prob<double>'s values_only mode.
   state.no_reverse = state.no_reverse || forward_only_;
+  if (direct_) {
+    const ParallelBlasScope parallel_blas(parallel_blas_);
+    if (program_->wa_fn != ir::kNone)
+      runner_->write_array(direct_in_.data(), direct_out_.data(),
+                           state.wa_rng);
+    else
+      direct_lp_ =
+          runner_->forward_values(direct_in_.data(), direct_out_.data());
+    return;
+  }
   std::optional<ParallelBlasScope> parallel_blas;
   if (accelerated_ops_) parallel_blas.emplace(parallel_blas_);
   run_->run_forward(state);
@@ -644,11 +732,21 @@ double Executor::forward_value_only() {
   EvalState state{nullptr, reduce_context_};
   state.values_only = true;
   run_forward_only(state);
+  if (direct_) return direct_lp_;
   assert(graph().slots[result_slot_].len == 1);
   return result_();
 }
 
 double Executor::forward() {
+  if (direct_) {
+    if (forward_only_)
+      throw std::logic_error("a forward-only graph has no log density");
+    reverse_ready_ = false;
+    const ParallelBlasScope parallel_blas(parallel_blas_);
+    direct_lp_ = runner_->forward(direct_in_.data(), direct_out_.data());
+    reverse_ready_ = true;
+    return direct_lp_;
+  }
   run_forward_only();
   assert(graph().slots[result_slot_].len == 1);
   reverse_ready_ = true;
@@ -664,6 +762,14 @@ double Executor::gradient(double* grad_out) {
   // forward() and reverse(grad_out, 1) in one call: a failed forward
   // leaves the reverse gate closed, and the sweep consumes it.
   reverse_ready_ = false;
+  if (direct_) {
+    const ParallelBlasScope parallel_blas(parallel_blas_);
+    const double lp =
+        runner_->forward(direct_in_.data(), direct_out_.data());
+    runner_->reverse(nullptr, 1.0,
+                     grad_out ? grad_out : direct_grad_.data());
+    return lp;
+  }
   std::optional<ParallelBlasScope> parallel_blas;
   if (accelerated_ops_) parallel_blas.emplace(parallel_blas_);
   return run_->run_gradient(state, grad_out);
@@ -675,6 +781,11 @@ void Executor::reverse(double* grad_out, double seed) {
   if (!reverse_ready_)
     throw std::logic_error("reverse requires a fresh forward");
   reverse_ready_ = false;
+  if (direct_) {
+    const ParallelBlasScope parallel_blas(parallel_blas_);
+    runner_->reverse(nullptr, seed, grad_out ? grad_out : direct_grad_.data());
+    return;
+  }
   std::optional<ParallelBlasScope> parallel_blas;
   if (accelerated_ops_) parallel_blas.emplace(parallel_blas_);
   run_->run_reverse(seed, grad_out, reduce_context_);
