@@ -5,7 +5,9 @@ Each pair is one loop over N observations written two ways that lower to
 about the same graph. A `break`, `continue` or `return` that unwinds lowering
 once per iteration, or a local whose parameter-dependent value the data
 interpreter is asked for and cannot give once per iteration, costs seven to
-twenty times the plain form. The bound sits well above timer noise on a busy
+twenty times the plain form. So does a branch that the parameter decides in
+generated quantities when each row's island takes in the whole vector that
+the loop fills. The bound sits well above timer noise on a busy
 CI runner and well below that.
 """
 import json
@@ -78,11 +80,33 @@ GQ_LOCAL = GQ_HEAD + """  for (n in 1:N) {
 }
 """
 
+GQ_IF = GQ_HEAD + """  for (n in 1:N) {
+    if (mu > 0) log_lik[n] = normal_lpdf(y[n] | mu * k[n], 1);
+    else log_lik[n] = normal_lpdf(y[n] | mu * k[n], 2);
+  }
+}
+"""
+
+GQ_TWO_RETURNS = """functions {
+  real f(real y, real mu, int k) {
+    if (mu > 0) {
+      return normal_lpdf(y | mu * k, 1);
+    }
+    return normal_lpdf(y | mu * k, 2);
+  }
+}
+""" + GQ_HEAD + """  for (n in 1:N) log_lik[n] = f(y[n], mu, k[n]);
+}
+"""
+
 PAIRS = {
     "two-return user function": (INLINE, TWO_RETURNS),
     "data-decided continue": (INLINE, CONTINUE),
     "local declared from a parameter": (INLINE, LOCAL),
     "generated quantities local declared from a parameter": (GQ_INLINE, GQ_LOCAL),
+    "generated quantities parameter-decided if": (GQ_INLINE, GQ_IF),
+    "generated quantities two-return function, parameter-decided":
+        (GQ_INLINE, GQ_TWO_RETURNS),
 }
 
 

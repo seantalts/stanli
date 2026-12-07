@@ -7,7 +7,8 @@ region-map bodies, and how many function bodies and statements the
 write_array control scan entered, how many loop trips lowering scanned for a
 break or continue and how many name sets it collected for an unrolled loop's
 rollback (`stage=lower_work`), and how many lane steps reroll took
-(`stage=reroll ... lane_steps`). The counters do not depend on
+(`stage=reroll ... lane_steps`), and how many elements the islands that
+lowering emitted take in, which every evaluation copies. The counters do not depend on
 the clock, so the bounds are exact consequences of the algorithm, not timer
 noise.
 
@@ -37,6 +38,9 @@ CALL_SCANS = re.compile(r"stanli_prep graph=(\S+) stage=lower_work ns=\d+ .*?"
 SCAN_STATEMENTS = re.compile(
     r"stanli_prep graph=(\S+) stage=lower_work ns=\d+ .*?"
     r"scan_statements=(\d+)")
+ISLAND_INPUTS = re.compile(
+    r"stanli_prep graph=(\S+) stage=lower_work ns=\d+ .*?"
+    r"island_inputs=(\d+)")
 LOOP_WORK = re.compile(
     r"stanli_prep graph=(\S+) stage=lower_work ns=\d+ .*?"
     r"loop_control_scans=(\d+) loop_name_sets=(\d+)")
@@ -84,6 +88,9 @@ def work(bench, check, directory, name, source, data, switches=None):
     rows["loop_work"] = {
         graph: (int(scans), int(names))
         for graph, scans, names in LOOP_WORK.findall(run.stdout + run.stderr)}
+    rows["island_inputs"] = {
+        graph: int(count)
+        for graph, count in ISLAND_INPUTS.findall(run.stdout + run.stderr)}
     if not {"log_prob", "bounded_log_prob", "budget_log_prob"} & rows.keys():
         raise RuntimeError(f"{name}: no lower_work row in\n{run.stderr}")
     return rows
@@ -484,6 +491,67 @@ def check_one_trip_loop_analyses(measure):
     return failures
 
 
+GENERATED_HEAD = """data { int N; vector[N] y; array[N] int k; }
+parameters { real mu; }
+model { y ~ normal(mu, 1); }
+generated quantities {
+  vector[N] log_lik;
+"""
+
+# Rows of generated quantities whose branch the parameter decides. Each one
+# stores into a vector of n elements.
+PARAMETER_BRANCH_ROWS = {
+    "if": GENERATED_HEAD + """  for (n in 1:N) {
+    if (mu > 0) log_lik[n] = normal_lpdf(y[n] | mu * k[n], 1);
+    else log_lik[n] = normal_lpdf(y[n] | mu * k[n], 2);
+  }
+}
+""",
+    "if on a local": GENERATED_HEAD + """  for (n in 1:N) {
+    real r;
+    if (mu > 0) r = normal_lpdf(y[n] | mu * k[n], 1);
+    else r = normal_lpdf(y[n] | mu * k[n], 2);
+    log_lik[n] = r;
+  }
+}
+""",
+    "function with an early return": """functions {
+  real f(real y, real mu, int k) {
+    if (mu > 0) {
+      return normal_lpdf(y | mu * k, 1);
+    }
+    return normal_lpdf(y | mu * k, 2);
+  }
+}
+""" + GENERATED_HEAD + """  for (n in 1:N) log_lik[n] = f(y[n], mu, k[n]);
+}
+""",
+}
+
+
+def check_generated_branch_copies(measure):
+    """A branch that the parameter decides runs in an island. One island
+    per row that takes the whole vector in copies n * n elements on every
+    draw; the copies must grow with n."""
+    small_n, large_n = 200, 2000
+    failures = []
+    for shape, source in PARAMETER_BRANCH_ROWS.items():
+        copies = []
+        for n in (small_n, large_n):
+            data = {"N": n, "y": [math.sin(i) for i in range(n)],
+                    "k": [1 + i % 2 for i in range(n)]}
+            rows = measure(f"branch_{n}", source, data)
+            copies.append(rows["island_inputs"].get("write_array", 0))
+        print(f"generated-quantities {shape}: islands take in {copies[0]} "
+              f"elements for {small_n} rows, {copies[1]} for {large_n}")
+        if copies[1] > 2 * (large_n // small_n) * max(copies[0], 1):
+            failures.append(
+                f"generated-quantities {shape}: {large_n // small_n} times "
+                f"the rows made the islands take in {copies[1]} elements "
+                f"instead of {copies[0]}")
+    return failures
+
+
 def search_in_called_function(n):
     """generated quantities with a loop of n trips that calls a function
     with a search loop over 200 data rows, for a different target in each
@@ -665,7 +733,7 @@ CASES = [check_ifs_in_retained_loop, check_calls_in_retained_loop,
          check_refused_retention, check_write_array_lowered_once,
          check_reroll_rng_draws, check_oversized_region_map,
          check_call_scans, check_scan_once_per_loop, check_scan_of_calls_stops,
-         check_one_trip_loop_analyses,
+         check_one_trip_loop_analyses, check_generated_branch_copies,
          check_budget_refused_loop_stops,
          check_budget_skips_loops_without_lanes,
          check_unroll_ceiling_one_retry,

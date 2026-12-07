@@ -14,8 +14,10 @@ model {
 }
 generated quantities {
   // One loop of draws. poisson_rng and gamma_rng take a varying number of
-  // uniforms per draw, a parameter branch chooses whether to draw, and
-  // level carries a value from one iteration to the next.
+  // uniforms per draw, a parameter chooses whether to draw, and level
+  // carries a value from one iteration to the next. The choice is a
+  // conditional expression: an `if` statement that stored into jump would
+  // make the loop one island, which the budget never sees.
   vector[N] y_rep;
   array[N] int count;
   vector[N] shape;
@@ -25,11 +27,7 @@ generated quantities {
     y_rep[n] = normal_rng(mu + level, sigma);
     count[n] = poisson_rng(exp(3 + x[n]) * 30);
     shape[n] = gamma_rng(0.3 + sigma, 1);
-    if (mu > x[n]) {
-      jump[n] = exponential_rng(1);
-    } else {
-      jump[n] = -1;
-    }
+    jump[n] = mu > x[n] ? exponential_rng(1) : -1;
     level = 0.5 * level + x[n] * mu;
   }
   real last = normal_rng(level, 1);

@@ -107,6 +107,7 @@ struct PrepTrace {
     int64_t e = 0;
     int64_t loop_control_scans = 0;
     int64_t loop_name_sets = 0;
+    int64_t island_inputs = 0;
     int64_t term_steps = 0;
     int64_t lane_steps = 0;
     int64_t packed_rows = 0;
@@ -144,6 +145,9 @@ struct PrepTrace {
   // selects, and the name sets collected for an unrolled loop's rollback.
   int64_t loop_control_scans = 0;
   int64_t loop_name_sets = 0;
+  // The elements that the islands emitted by lowering take in. Every
+  // evaluation of the graph copies them.
+  int64_t island_inputs = 0;
   void work(const char* graph) {
     if (!enabled_) return;
     Row& r = next();
@@ -157,6 +161,7 @@ struct PrepTrace {
     r.e = scan_statements;
     r.loop_control_scans = loop_control_scans;
     r.loop_name_sets = loop_name_sets;
+    r.island_inputs = island_inputs;
   }
 
   Time start() const { return enabled_ ? Clock::now() : Time{}; }
@@ -288,6 +293,7 @@ struct PrepTrace {
           field("scan_statements", r.e);
           field("loop_control_scans", r.loop_control_scans);
           field("loop_name_sets", r.loop_name_sets);
+          field("island_inputs", r.island_inputs);
           break;
         case Extra::None:
           break;
@@ -1817,6 +1823,20 @@ struct Lowering {
   std::optional<Flow> unroll_or_region(
       const mir::Stmt& loop,
       const std::function<std::optional<Flow>()>& unroll);
+  // In generated quantities every expression is data, including one that
+  // reads a parameter, so region_runtime_control cannot tell that a branch
+  // there is decided at run time. Lowering finds out per trip, and each
+  // such trip becomes an island. An island that takes in a container the
+  // loop fills copies it on every trip, which costs trips times its size on
+  // every draw. So a long loop at the top of write_array is lowered trip by
+  // trip until one would emit an island that takes in more than
+  // kWideTripIsland elements, and then lowered again as one island.
+  static constexpr int64_t kWideTripIsland = 64;
+  struct WideTripIsland {};  // not a CompileError: no fallback may catch it
+  const mir::Stmt* wa_trial_loop = nullptr;
+  bool wa_trial_armed = false;
+  std::optional<Flow> lower_wa_loop_or_region(const mir::Stmt& loop,
+                                              int64_t trips);
   // The names that the rollback of an unrolled loop saves: every name the
   // loop spells, and every name it declares or assigns. Both depend on the
   // statement alone. A loop of the program outlives lowering, so its names
