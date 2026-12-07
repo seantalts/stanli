@@ -1402,6 +1402,11 @@ FAST_HP_CHECKED = {
         1e-10, "point 0: the 14-day generation-time PMF tail loses 7 digits "
                "in double; fast is 8.651e-9 of the largest gradient entry "
                "from the 80-digit gradient, CmdStan 8.646e-9"),
+    "hbayesdm_dd_hyperbolic": (
+        1e-9, "points 0-2: Stan Math's +-20 bernoulli_logit cutoff puts "
+              "CmdStan at 9.0e-12 (lp) and 1.9e-10 (grad) from the 80-digit "
+              "reference; collapsed fast mode keeps the exact tail and is "
+              "within 1.0e-15 (lp) and 2.1e-16 (grad), matching default mode"),
 }
 
 

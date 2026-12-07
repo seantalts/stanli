@@ -130,6 +130,9 @@ inline bool profitable(const Graph& g, const CandidatePlan& plan,
   const bool layout_cols = plan.column_major;
   int64_t ops_out = 0, added = 0, lane_elems = 0;
   std::vector<int64_t> position_elems((size_t)P, 0);
+  // Positions that only copy lane elements into one vector: a slice or an
+  // index read. `added` above already charges the whole copy.
+  std::vector<char> copies((size_t)P, 0);
   for (int p = 0; p < P; ++p) {
     const int64_t elems_before = lane_elems;
     const Pos& ap = pos[(size_t)p];
@@ -147,10 +150,12 @@ inline bool profitable(const Graph& g, const CandidatePlan& plan,
       ++ops_out;
       added += Luse * ap.width;
       lane_elems += 2 * ap.width;
+      copies[(size_t)p] = 1;
     } else if (!ap.gather_idx.empty()) {
       ++ops_out;
       added += 2 * Luse * ap.width;
       lane_elems += 2 * ap.width;
+      copies[(size_t)p] = 1;
     } else if (ap.term_density) {
       ++ops_out;
       lane_elems += ap.width * kLaneDensityElem;
@@ -213,9 +218,16 @@ inline bool profitable(const Graph& g, const CandidatePlan& plan,
     scalar_ops = 0;
     wasted_elems = 0;
     const std::vector<int64_t> counts = distinct_per_position(plan, source);
+    // A lane that repeats an earlier lane's value at a computing position
+    // evaluates it again, which CSE spares the scalar form. A copy position
+    // is different: every scalar consumer still reads its own lane's
+    // elements, so a repeated read evaluates nothing new, and the copy's own
+    // cost is already in `added`. Charging it again would price a read of a
+    // few shared parameters as if each lane recomputed them.
     for (int p = 0; p < P; ++p) {
       scalar_ops += counts[(size_t)p];
-      wasted_elems += (Luse - counts[(size_t)p]) * position_elems[(size_t)p];
+      if (!copies[(size_t)p])
+        wasted_elems += (Luse - counts[(size_t)p]) * position_elems[(size_t)p];
     }
   }
   added += ops_out * kLaneOpCost + wasted_elems;

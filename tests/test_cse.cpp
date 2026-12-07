@@ -584,6 +584,52 @@ static void test_fast_merges_active_duplicates() {
                      want);
 }
 
+// Fast mode renames duplicate arithmetic onto its survivor, but an active
+// static read only shares its primal, as without merge_active: each reader
+// keeps a read of its own beside it.
+static void test_fast_shares_static_reads() {
+  Graph g;
+  Fills fills;
+  const int v = g.add_slot(3, true);
+  const int r1 = g.add_slot(1, false), r2 = g.add_slot(1, false);
+  const int w1 = g.add_slot(2, false), w2 = g.add_slot(2, false);
+  const int e1 = g.add_slot(1, false), e2 = g.add_slot(1, false);
+  const int x1 = g.add_slot(1, false), x2 = g.add_slot(1, false);
+  const int d1 = g.add_slot(1, false), d2 = g.add_slot(1, false);
+  g.add_op(OP_INDEX, {v}, r1, {1});
+  g.add_op(OP_EXPV, {r1}, e1);
+  g.add_op(OP_SLICE, {v}, w1, {1});
+  g.add_op(OP_SUM_VEC, {w1}, x1);
+  g.add_op(OP_INDEX, {v}, r2, {1});
+  g.add_op(OP_LOGV, {r2}, e2);
+  g.add_op(OP_SLICE, {v}, w2, {1});
+  g.add_op(OP_LOG_SUM_EXP, {w2}, x2);
+  // Duplicate arithmetic on the same reads.
+  g.add_op(OP_MUL, {e1, x1}, d1);
+  g.add_op(OP_MUL, {e1, x1}, d2);
+  const int a = g.add_slot(1, false), b = g.add_slot(1, false);
+  const int s = g.add_slot(1, false);
+  g.add_op(OP_ADD, {e2, x2}, a);
+  g.add_op(OP_ADD, {d1, d2}, b);
+  g.add_op(OP_ADD, {a, b}, s);
+  g.result_slot = s;
+  Graph ref = g;
+  const std::vector<double> want = run_grad(std::move(ref), fills);
+
+  std::vector<int> terms;
+  const CseStats st = cse(g, fills, terms, {}, true);
+  expect("static reads: both reads of each kind kept",
+         count_opcode(g, OP_INDEX) == 2 && count_opcode(g, OP_SLICE) == 2);
+  expect("static reads: the second of each shares the first's primal",
+         st.primals_shared == 2 && g.ops[0].primal_source == r1 &&
+             g.ops[4].primal_source == r1 && g.ops[2].primal_source == w1 &&
+             g.ops[6].primal_source == w1);
+  expect("static reads: duplicate arithmetic still merges",
+         st.ops_removed == 1 && count_opcode(g, OP_MUL) == 1);
+  expect_same_values("static reads: value and gradient",
+                     run_grad(std::move(g), fills), want);
+}
+
 static void test_fast_merge_target_terms() {
   Graph g;
   Fills fills;
@@ -660,8 +706,14 @@ static void test_fast_merge_many_kernels() {
   Graph merged = sb.g;
   std::vector<int> terms;
   const CseStats st = cse(merged, sb.fills, terms, {}, true);
+  // Every duplicate goes except a static read, which shares its primal.
+  bool only_reads_share = true;
+  for (const Op& op : merged.ops)
+    if (op.primal_source >= 0 && op.primal_source != op.out)
+      only_reads_share &= op.opcode == OP_INDEX || op.opcode == OP_SLICE ||
+                          op.opcode == OP_GATHER;
   expect("fast removes the duplicates",
-         st.ops_removed >= 40 && st.primals_shared == 0);
+         st.ops_removed >= 40 && only_reads_share);
   expect("graph shrinks by the removed count",
          merged.ops.size() == sb.g.ops.size() - (size_t)st.ops_removed);
   const std::vector<std::vector<double>> points = {
@@ -705,6 +757,7 @@ int main() {
   test_gradient_accumulation_order();
   test_shared_backward_bitwise();
   test_fast_merges_active_duplicates();
+  test_fast_shares_static_reads();
   test_fast_merge_target_terms();
   test_fast_merge_chain();
   test_fast_keeps_active_roots_and_effects();
