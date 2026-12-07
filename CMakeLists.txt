@@ -388,6 +388,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_common.cpp
   runtime/kernels/densities_lpmf.cpp
   runtime/kernels/densities_glm.cpp
+  runtime/kernels/fused_glm_gather.cpp
   runtime/kernels/densities_common_b.cpp
   runtime/kernels/densities_rest.cpp
   runtime/kernels/densities_rest_b.cpp
@@ -462,6 +463,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/cse.cpp
   runtime/src/eigen_share.cpp
   runtime/src/gp_cov_fusion.cpp
+  runtime/src/stanlir_fuse_glm.cpp
   runtime/src/target_sums.cpp
   runtime/src/graph_print.cpp
   runtime/src/partition.cpp
@@ -1551,6 +1553,9 @@ add_dependencies(stanli_accelerate_model_mir stanli_check)
 stanli_add_test(test_dense_blas OPTIMIZED ARGS "${STANLI_ACCELERATE_MODEL_MIR}")
 add_dependencies(test_dense_blas stanli_accelerate_model_mir)
 list(APPEND STANLI_DEBUG_SWITCH_TESTS test_dense_blas)
+# Its STANLI_DISABLE_FUSED_GLM and STANLI_FUSED_GLM_DIAG cases skip
+# themselves without the switches; the rest runs in every build.
+list(APPEND STANLI_DEBUG_SWITCH_TESTS test_stanlir_fuse_glm)
 
 set(STANLI_TESTS
   test_execution_report test_json_writer test_rng
@@ -1576,7 +1581,7 @@ set(STANLI_TESTS
   test_partition
   test_solve test_solve_forwards test_solve_reuse test_cross_path
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture test_island
-  test_stanlir test_stanlir_lower
+  test_stanlir test_stanlir_lower test_stanlir_fuse_glm
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_reduce_sum
