@@ -33,9 +33,8 @@ ParForPartition parfor_partition(int64_t n, int64_t grain, int64_t max_chunks,
   };
   ParForPartition partition;
   partition.n = n;
-  partition.chunks =
-      std::max<int64_t>({1, ceil_div(n, max_len),
-                         std::min(ceil_div(n, grain), max_chunks)});
+  partition.chunks = std::max<int64_t>(
+      {1, ceil_div(n, max_len), std::min(ceil_div(n, grain), max_chunks)});
   return partition;
 }
 
@@ -91,7 +90,8 @@ bool spin_until(const Ready& ready) {
 struct ParForTeam::Impl {
   explicit Impl(int threads) : threads_(threads) {
     if (threads < 1)
-      throw std::invalid_argument("parallel team thread count must be positive");
+      throw std::invalid_argument(
+          "parallel team thread count must be positive");
     if (threads > 1 && !thread_safe_build())
       throw std::invalid_argument(
           "parallel team workers require a TLS-safe native build");
