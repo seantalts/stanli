@@ -1,0 +1,156 @@
+// Compile-time optimization passes on StanLIR, run on one function before
+// build_reverse_ad.
+//
+// Every pass works on the whole function, including the regions of For,
+// While and If ops, and keeps Stan's semantics: an op with kEffect or
+// kMayThrow is removed only when a proof shows that it cannot run or cannot
+// throw, kStaticVar is never changed on a surviving value, and a value keeps
+// its ValueId and Type when its defining op is rewritten.
+//
+// Floating-point modes. No pass keeps the sign of a zero result (x + 0 -> x
+// may turn -0.0 into +0.0). Beyond that:
+//   - Strict keeps the bits of every value and of every gradient: no FMA,
+//     no change to how the target is summed, and no rewrite that changes how
+//     the adjoint of a parameter-dependent value is accumulated (CSE, LICM,
+//     identities and store forwarding then apply only to values that no
+//     parameter reaches, which have no adjoint).
+//   - Default keeps the order in which the target is summed but may fuse
+//     a * b + c into an FMA, may scale a repeated target term and may
+//     reassociate adjoint sums (merging or hoisting parameter-dependent
+//     values).
+//   - Fast also splits sums that are added to the target into one term each.
+#ifndef STANLI_STANLIR_PASSES_HPP
+#define STANLI_STANLIR_PASSES_HPP
+
+#include <stanli/stanlir.hpp>
+
+#include <cstdint>
+
+namespace stanli {
+namespace ir {
+
+enum class FpMode : uint8_t {
+  Default,
+  Fast,
+  Strict,
+};
+
+struct PassOptions {
+  FpMode fp_mode = FpMode::Default;
+  bool const_fold = true;
+  bool licm = true;
+  bool cse = true;
+  bool eigen_share = true;
+  bool target_sums = true;
+  bool gp_cov_fusion = true;
+  bool store_forward = true;
+  // Counts the Inserts that build_reverse_ad's coalesce_versions can update
+  // in place; the IR is not changed (see pass_forward_stores_and_inplace).
+  bool inplace_coalesce = true;
+  bool fuse_fma = true;  // off in FpMode::Strict whatever this says
+  bool dense_blas = true;
+  bool vectorize_for_interp = false;
+  bool dce = true;
+  // Data for folding values that depend only on constants and data (Arg).
+  // Without it, Module::data_pool is used when it is not empty; without
+  // either, only values that depend on constants alone are folded.
+  const double* data_ptr = nullptr;
+  int64_t data_size = 0;
+};
+
+struct PassStats {
+  int const_folded = 0;
+  int data_folded = 0;
+  int algebraic_rewrites = 0;
+  int licm_hoisted = 0;
+  int cse_eliminated = 0;
+  int eigen_shared = 0;
+  int target_terms_split = 0;
+  int target_terms_scaled = 0;
+  int gp_diag_fused = 0;
+  int stores_forwarded = 0;
+  int dead_stores_elided = 0;
+  int inplace_coalesced = 0;
+  int fma_fused = 0;
+  int dense_blas_rewrites = 0;
+  int loops_vectorized = 0;
+  int branches_folded = 0;
+  int carried_pruned = 0;
+  int ops_removed = 0;
+};
+
+// Fast: a scalar sum a + b + ... whose partial sums nothing else reads
+// becomes one TargetAdd per term, without the terms that are the constant
+// +0.0. Default and Fast: k TargetAdds of one value in one region become one
+// TargetAdd of k * value. Strict: no change.
+void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                            PassStats* stats = nullptr);
+
+// A GP covariance kernel (OP_GP_COV, square form) whose result then gets one
+// scalar added to each diagonal element, in an unrolled chain or a For loop
+// over the diagonal, takes that scalar as its jitter input instead.
+void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
+                                   PassStats* stats = nullptr);
+
+// Proves indices in range (constants, and affine functions of a For index
+// with constant bounds), folds constants, applies exact algebraic
+// identities, evaluates values that depend only on constants and data once
+// at compile time, and hoists loop-invariant ops out of For and While loops.
+void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
+                              const PassOptions& opt,
+                              PassStats* stats = nullptr);
+
+// Scoped common-subexpression elimination: an op reuses an identical op
+// that dominates it (an outer region, an earlier op of its own region, or
+// a While's before region for its after region). Branches of one If do not
+// share.
+void pass_cse(Module& m, uint32_t fn_idx, const PassOptions& opt,
+              PassStats* stats = nullptr);
+
+// eigenvalues_sym and eigenvectors_sym of one matrix: the dominating op
+// also writes the other half (a second output) and the other op copies it
+// (variant kEigFromPair) instead of running its own solver.
+void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats = nullptr);
+
+// Store-to-load forwarding through Insert, Broadcast and Concat, removal of
+// overwritten element stores, and full-extent Insert chains replaced by one
+// Concat. Storage sharing itself stays with coalesce_versions, which
+// build_reverse_ad runs on the functions that it generates.
+void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
+                                     const PassOptions& opt,
+                                     PassStats* stats = nullptr);
+
+// a * b + c, c + a * b, a * b - c and c - a * b become TernaryOp::Fma when
+// the product has no other use, is in the same region and has the result's
+// size. Does nothing when `allow_fma` is false.
+void pass_fuse_fma(Module& m, uint32_t fn_idx, bool allow_fma,
+                   PassStats* stats = nullptr);
+
+// accelerate_dense_ops on CallKernel sites: a large dense op gets the
+// kernel that calls Accelerate. Does nothing in a build without
+// STANLI_ACCELERATE or where the accelerated kernels are off.
+void pass_dense_blas(Module& m, uint32_t fn_idx, PassStats* stats = nullptr);
+
+// A For loop with constant bounds whose body maps elements of loop-invariant
+// containers to the elements of a carried container (or to one TargetAdd)
+// becomes the same elementwise ops on whole containers. For runs without
+// generated code; the adjoint sums of a value read twice per trip may be
+// grouped differently.
+void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
+                               PassStats* stats = nullptr);
+
+// Folds If ops with a constant condition, For loops with zero or one trip
+// and While loops whose first condition is constant false; prunes dead loop
+// carried values; propagates copies; removes dead ops.
+void pass_dce_and_cleanup(Module& m, uint32_t fn_idx,
+                          PassStats* stats = nullptr);
+
+// Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
+// (already differentiated) are left alone.
+PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
+                             const PassOptions& opt = {});
+
+}  // namespace ir
+}  // namespace stanli
+
+#endif

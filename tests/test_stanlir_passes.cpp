@@ -1,0 +1,1394 @@
+// StanLIR optimization passes (stanli/stanlir_passes.hpp). Each case builds
+// a function, runs passes on a copy, and checks two things: the passes did
+// the work they claim (op counts), and the program still computes the same
+// results. The oracle differentiates both versions with build_reverse_ad
+// and compares, at several points, the log density, the full gradient,
+// log_prob<double>, the printed text and any exception. Comparisons are
+// bitwise (+0 equal to -0, NaN equal to NaN) where the pass promises the
+// same bits (FpMode::Strict and the value-preserving passes), and within a
+// stated relative tolerance where it may regroup sums or fuse into an FMA.
+#include "expect.hpp"
+
+#include <stanli/dense_blas.hpp>
+#include <stanli/kernel_types.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_passes.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <typeinfo>
+#include <vector>
+
+using namespace stanli;
+using namespace stanli::ir;
+
+namespace {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr double kInf = std::numeric_limits<double>::infinity();
+
+struct Prog {
+  Module m;
+  uint32_t fn = kNone;
+};
+
+Prog build(const std::function<void(Builder&)>& body,
+           const std::vector<double>& data = {}) {
+  Prog p;
+  p.m.data_pool = data;
+  Builder b(p.m);
+  p.fn = b.begin_function(FunctionRole::LogProb);
+  body(b);
+  return p;
+}
+
+// A boolean constant (Builder has integer and real ones).
+ValueId const_i1(Builder& b, bool x) {
+  Module& m = b.module();
+  const uint32_t at = (uint32_t)m.pool.size();
+  m.pool.push_back(x ? 1.0 : 0.0);
+  Type t = Type::scalar(Elem::I1);
+  t.flags = kData;
+  return b.emit1(OpKind::Const, 0, {}, t, at);
+}
+
+ValueId add(Builder& b, ValueId x, ValueId y) {
+  return b.binary(BinaryOp::Add, x, y);
+}
+ValueId mul(Builder& b, ValueId x, ValueId y) {
+  return b.binary(BinaryOp::Mul, x, y);
+}
+ValueId i32(Builder& b, int32_t k) { return b.constant_i32(k); }
+
+int count_in(const Module& m, uint32_t region, OpKind kind, int sub,
+             bool nested) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == kind && (sub < 0 || op.sub == sub)) ++n;
+    if (nested)
+      for (int r = 0; r < op.n_regions; ++r)
+        n += count_in(m, op.first_region + (uint32_t)r, kind, sub, true);
+  }
+  return n;
+}
+
+int count(const Prog& p, OpKind kind, int sub = -1) {
+  return count_in(p.m, p.m.functions[p.fn].body, kind, sub, true);
+}
+template <typename E>
+int count(const Prog& p, OpKind kind, E sub) {
+  return count(p, kind, (int)sub);
+}
+
+int total_ops(const Module& m, uint32_t region) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind != OpKind::Yield) ++n;
+    for (int r = 0; r < op.n_regions; ++r)
+      n += total_ops(m, op.first_region + (uint32_t)r);
+  }
+  return n;
+}
+int total_ops(const Prog& p) {
+  return total_ops(p.m, p.m.functions[p.fn].body);
+}
+
+// The first op of `kind` in pre-order, or null.
+const ir::Op* find_op(const Module& m, uint32_t region, OpKind kind) {
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == kind) return &op;
+    for (int r = 0; r < op.n_regions; ++r)
+      if (const ir::Op* x = find_op(m, op.first_region + (uint32_t)r, kind))
+        return x;
+  }
+  return nullptr;
+}
+const ir::Op* find_op(const Prog& p, OpKind kind) {
+  return find_op(p.m, p.m.functions[p.fn].body, kind);
+}
+
+void expect_count(const std::string& what, int got, int want) {
+  if (got != want) {
+    ++failures;
+    std::printf("FAIL %s: %d, want %d\n", what.c_str(), got, want);
+  }
+}
+
+// A readable listing of a function, for diagnosing a failing case.
+void dump_region(const Module& m, uint32_t r, int depth, std::string& out) {
+  for (uint32_t oi : m.regions[r].ops) {
+    const ir::Op& op = m.ops[oi];
+    out += std::string((size_t)depth * 2, ' ') + "op" + std::to_string(oi) +
+           " kind=" + std::to_string((int)op.kind) +
+           " sub=" + std::to_string(op.sub) +
+           " flags=" + std::to_string(op.flags) + " in:";
+    for (int k = 0; k < op.n_in; ++k)
+      out += " v" + std::to_string(m.in(op, k).v);
+    out += " out:";
+    for (int k = 0; k < op.n_out; ++k)
+      out += " v" + std::to_string(m.out(op, k).v);
+    out += "\n";
+    for (int k = 0; k < op.n_regions; ++k) {
+      const Region& reg = m.regions[op.first_region + (uint32_t)k];
+      out += std::string((size_t)depth * 2 + 2, ' ') + "region args:";
+      for (ValueId a : reg.args) out += " v" + std::to_string(a.v);
+      out += "\n";
+      dump_region(m, op.first_region + (uint32_t)k, depth + 2, out);
+    }
+  }
+}
+[[maybe_unused]] void dump(const Prog& p) {
+  std::string s;
+  dump_region(p.m, p.m.functions[p.fn].body, 0, s);
+  std::printf("%s", s.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// The differential oracle
+
+struct Compiled {
+  std::unique_ptr<Module> m;
+  AdResult ad;
+  std::unique_ptr<InterpRunner> r;
+  std::string sink;
+};
+
+std::unique_ptr<Compiled> compile(const Prog& p) {
+  auto c = std::make_unique<Compiled>();
+  c->m = std::make_unique<Module>(p.m);
+  c->ad = build_reverse_ad(*c->m, p.fn);
+  c->r = std::make_unique<InterpRunner>(*c->m, c->ad, p.fn);
+  c->r->set_print_sink(&c->sink);
+  return c;
+}
+
+struct Outcome {
+  bool threw = false;
+  std::string error, prints;
+  double lp = 0;
+  std::vector<double> grad;
+  bool threw_double = false;
+  std::string error_double, prints_double;
+  double lp_double = 0;
+};
+
+std::string describe(const std::exception& e) {
+  return std::string(typeid(e).name()) + ": " + e.what();
+}
+
+Outcome evaluate(Compiled& c, const std::vector<double>& x) {
+  Outcome o;
+  c.sink.clear();
+  try {
+    o.lp = c.r->forward(x.data());
+    o.grad.assign(x.size(), 0.0);
+    c.r->backward(o.grad.data());
+  } catch (const std::exception& e) {
+    o.threw = true;
+    o.error = describe(e);
+  }
+  o.prints = c.sink;
+  c.sink.clear();
+  try {
+    o.lp_double = c.r->forward_double(x.data());
+  } catch (const std::exception& e) {
+    o.threw_double = true;
+    o.error_double = describe(e);
+  }
+  o.prints_double = c.sink;
+  return o;
+}
+
+// Equal as numbers (so +0 == -0), or both NaN; with rtol > 0, within rtol
+// relative to max(1, |want|).
+bool matches(double got, double want, double rtol) {
+  if (std::isnan(got) || std::isnan(want))
+    return std::isnan(got) && std::isnan(want);
+  if (got == want) return true;
+  if (rtol <= 0 || std::isinf(got) || std::isinf(want)) return false;
+  return std::fabs(got - want) <= rtol * std::max(1.0, std::fabs(want));
+}
+
+void expect_match(const std::string& what, double got, double want,
+                  double rtol) {
+  if (!matches(got, want, rtol))
+    report_mismatch(what, got, want,
+                    rtol > 0 ? "not within tolerance" : "bits differ");
+}
+
+// The optimized program `after` against `before` at every point; rtol 0
+// asks for the same bits.
+void check_parity(const std::string& name, const Prog& before,
+                  const Prog& after,
+                  const std::vector<std::vector<double>>& points,
+                  double rtol = 0.0) {
+  auto a = compile(before);
+  auto b = compile(after);
+  for (size_t p = 0; p < points.size(); ++p) {
+    const std::string at = name + " point " + std::to_string(p);
+    const Outcome want = evaluate(*a, points[p]);
+    const Outcome got = evaluate(*b, points[p]);
+    expect_true(at + " throws alike", got.threw == want.threw);
+    if (got.error != want.error) {
+      ++failures;
+      std::printf("FAIL %s error: '%s' want '%s'\n", at.c_str(),
+                  got.error.c_str(), want.error.c_str());
+    }
+    if (got.prints != want.prints) {
+      ++failures;
+      std::printf("FAIL %s prints: '%s' want '%s'\n", at.c_str(),
+                  got.prints.c_str(), want.prints.c_str());
+    }
+    if (!got.threw && !want.threw) {
+      expect_match(at + " lp", got.lp, want.lp, rtol);
+      for (size_t k = 0; k < want.grad.size(); ++k)
+        expect_match(at + " grad[" + std::to_string(k) + "]", got.grad[k],
+                     want.grad[k], rtol);
+    }
+    expect_true(at + " double throws alike",
+                got.threw_double == want.threw_double);
+    if (got.error_double != want.error_double) {
+      ++failures;
+      std::printf("FAIL %s double error: '%s' want '%s'\n", at.c_str(),
+                  got.error_double.c_str(), want.error_double.c_str());
+    }
+    expect_true(at + " double prints alike",
+                got.prints_double == want.prints_double);
+    if (!got.threw_double && !want.threw_double)
+      expect_match(at + " lp_double", got.lp_double, want.lp_double, rtol);
+  }
+}
+
+PassOptions mode_options(FpMode mode) {
+  PassOptions o;
+  o.fp_mode = mode;
+  return o;
+}
+
+// ---------------------------------------------------------------------------
+// Constant folding and identities
+
+Prog const_fold_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId six = mul(b, b.constant(2.0), b.constant(3.0));
+    const ValueId w = b.unary(UnaryOp::Exp, b.constant_vec({0.5, 1.0, 1.5}));
+    const ValueId zero = b.constant(0.0), one = b.constant(1.0);
+    const ValueId a = add(b, th, zero);
+    const ValueId bb = mul(b, one, a);
+    const ValueId c = b.binary(BinaryOp::Div, bb, one);
+    const ValueId d = b.unary(UnaryOp::Neg, b.unary(UnaryOp::Neg, c));
+    const ValueId t = b.cmp(CmpOp::Lt, b.constant(1.0), b.constant(2.0));
+    // The untaken operand's pullback must not multiply its zero adjoint by
+    // an infinite value (0 * inf would make the reference gradient NaN; the
+    // folded program drops that op, as run_cleanup_passes drops dead ops).
+    const ValueId e = b.select(t, d, add(b, th, b.constant(1.0)));
+    b.target_add(mul(b, e, six));
+    b.target_add(b.reduce(ReduceOp::Sum, mul(b, w, th)));
+    // x * 0 and x - x are NaN for an infinite x: both stay.
+    b.target_add(mul(b, th, zero));
+    b.target_add(b.binary(BinaryOp::Sub, th, th));
+    // Exact integer identities on data.
+    const ValueId n = b.data(Type::scalar(Elem::I32), 0);
+    const ValueId n0 = b.binary(BinaryOp::IAdd, n, i32(b, 0));
+    const ValueId z = b.binary(BinaryOp::IMul, n0, i32(b, 0));
+    const ValueId k = b.binary(BinaryOp::IMul, i32(b, 1), n0);
+    const ValueId s = b.binary(BinaryOp::ISub, k, z);
+    b.target_add(mul(b, b.cast(CastOp::ToF64, s), th));
+  });
+}
+
+void test_const_fold_scalar_and_vector() {
+  // Without data, n stays a run-time value.
+  Prog before = const_fold_program();
+  before.m.data_pool.clear();
+  Prog p = before;
+  before.m.data_pool = {3.0};
+  PassStats st;
+  pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default), &st);
+  pass_dce_and_cleanup(p.m, p.fn, &st);
+  p.m.data_pool = {3.0};
+  expect_count("exp folded", count(p, OpKind::Unary, UnaryOp::Exp), 0);
+  expect_count("neg(neg) gone", count(p, OpKind::Unary, UnaryOp::Neg), 0);
+  expect_count("select folded", count(p, OpKind::Select), 0);
+  expect_count("cmp folded", count(p, OpKind::Cmp), 0);
+  expect_count("div by 1 gone", count(p, OpKind::Binary, BinaryOp::Div), 0);
+  // e * six, w * th, th * 0 and cast(s) * th remain.
+  expect_count("muls", count(p, OpKind::Binary, BinaryOp::Mul), 4);
+  expect_count("x - x stays", count(p, OpKind::Binary, BinaryOp::Sub), 1);
+  expect_count("x + 0 gone, untaken th + 1 gone",
+               count(p, OpKind::Binary, BinaryOp::Add), 0);
+  // IAdd(n, 0) and IMul(1, n) go; IMul(n, 0) becomes 0 and n - 0 goes.
+  expect_count("int ops",
+               count(p, OpKind::Binary, BinaryOp::IAdd) +
+                   count(p, OpKind::Binary, BinaryOp::IMul) +
+                   count(p, OpKind::Binary, BinaryOp::ISub),
+               0);
+  expect_true("const_folded counted", st.const_folded >= 3);
+  expect_true("identities counted", st.algebraic_rewrites >= 5);
+  expect_true("ops shrink", total_ops(p) < total_ops(before));
+  check_parity("const_fold default", before, p,
+               {{0.7}, {-2.0}, {kInf}, {kNaN}, {0.0}}, 1e-15);
+
+  // Strict: the same bits. Identities apply only where the value they
+  // forward has no other use.
+  Prog s = before;
+  s.m.data_pool.clear();
+  pass_const_fold_and_licm(s.m, s.fn, mode_options(FpMode::Strict));
+  pass_dce_and_cleanup(s.m, s.fn);
+  s.m.data_pool = {3.0};
+  expect_count("strict exp folded", count(s, OpKind::Unary, UnaryOp::Exp), 0);
+  expect_count("strict keeps th + 0 (th has other uses)",
+               count(s, OpKind::Binary, BinaryOp::Add), 1);
+  check_parity("const_fold strict", before, s,
+               {{0.7}, {-2.0}, {kInf}, {kNaN}, {-0.0}});
+}
+
+// ---------------------------------------------------------------------------
+// Data-only values, inside loops and branches
+
+Prog data_loop_program() {
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId y = b.data(Type::vec(5), 0);
+        // All data: a loop with a branch.
+        const auto acc = b.for_loop(
+            i32(b, 0), i32(b, 4), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId yi = b.extract(y, {i});
+              const ValueId big = b.cmp(CmpOp::Gt, yi, b.constant(2.5));
+              const auto r = b.if_else(
+                  big,
+                  [&] {
+                    return std::vector<ValueId>{b.unary(UnaryOp::Log, yi)};
+                  },
+                  [&] {
+                    return std::vector<ValueId>{mul(b, yi, b.constant(2.0))};
+                  });
+              return std::vector<ValueId>{add(b, c[0], r[0])};
+            });
+        b.target_add(mul(b, acc[0], th));
+        // A data-only value inside a loop that reads the parameter.
+        const auto lp = b.for_loop(
+            i32(b, 0), i32(b, 2), {b.constant(0.0)},
+            [&](ValueId j, const std::vector<ValueId>& c) {
+              const ValueId q =
+                  b.unary(UnaryOp::Sqrt, b.reduce(ReduceOp::Sum, y));
+              const ValueId t = mul(b, mul(b, q, th), b.cast(CastOp::ToF64, j));
+              return std::vector<ValueId>{add(b, c[0], t)};
+            });
+        b.target_add(lp[0]);
+      },
+      {1.0, 2.0, 3.0, 4.0, 5.0});
+}
+
+void test_const_fold_data_only_in_loops() {
+  const Prog before = data_loop_program();
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    Prog p = before;
+    PassStats st;
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(mode), &st);
+    pass_dce_and_cleanup(p.m, p.fn, &st);
+    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+    expect_count(tag + "data loop folded", count(p, OpKind::For), 1);
+    expect_count(tag + "no If left", count(p, OpKind::If), 0);
+    expect_count(tag + "log folded", count(p, OpKind::Unary, UnaryOp::Log), 0);
+    expect_count(tag + "sqrt folded", count(p, OpKind::Unary, UnaryOp::Sqrt),
+                 0);
+    expect_true(tag + "data folded counted", st.data_folded >= 2);
+    expect_true(tag + "ops shrink", total_ops(p) < total_ops(before));
+    // Folding data-only values touches no adjoint: the same bits.
+    check_parity(tag + "data fold", before, p, {{0.3}, {-1.5}, {kInf}});
+  }
+  // Without data, only the constants fold.
+  Prog nd = before;
+  nd.m.data_pool.clear();
+  pass_const_fold_and_licm(nd.m, nd.fn, mode_options(FpMode::Default));
+  expect_count("no data: loops stay", count(nd, OpKind::For), 2);
+
+  // A data read that throws at compile time stays, so it throws at run
+  // time; the rest still folds.
+  const Prog bad = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId y = b.data(Type::vec(3), 0);
+        const ValueId n = b.data(Type::scalar(Elem::I32), 3);
+        const ValueId good = b.unary(UnaryOp::Log, b.reduce(ReduceOp::Sum, y));
+        b.target_add(mul(b, good, th));
+        b.target_add(mul(b, b.extract(y, {n}), th));  // index 7: out of range
+      },
+      {1.0, 2.0, 3.0, 7.0});
+  Prog fb = bad;
+  PassStats st;
+  pass_const_fold_and_licm(fb.m, fb.fn, mode_options(FpMode::Default), &st);
+  pass_dce_and_cleanup(fb.m, fb.fn);
+  expect_count("throwing extract kept", count(fb, OpKind::Extract), 1);
+  expect_count("good value folded", count(fb, OpKind::Unary, UnaryOp::Log), 0);
+  check_parity("data fold with a throwing read", bad, fb, {{0.5}});
+}
+
+// ---------------------------------------------------------------------------
+// Loop-invariant code motion
+
+Prog licm_program() {
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId sg = b.param(Type::scalar());
+        const auto f =
+            b.for_loop(i32(b, 1), i32(b, 100), {b.constant(0.0)},
+                       [&](ValueId i, const std::vector<ValueId>& c) {
+                         const ValueId e = b.unary(UnaryOp::Exp, th);
+                         const ValueId l = b.unary(UnaryOp::Log, sg);
+                         const ValueId el = mul(b, e, l);
+                         return std::vector<ValueId>{add(
+                             b, c[0], mul(b, el, b.cast(CastOp::ToF64, i)))};
+                       });
+        b.target_add(f[0]);
+        const auto w = b.while_loop(
+            {i32(b, 0), b.constant(0.0)},
+            [&](const std::vector<ValueId>& c) {
+              const ValueId go = b.cmp(CmpOp::Lt, c[0], i32(b, 10));
+              return std::make_pair(go, c);
+            },
+            [&](const std::vector<ValueId>& c) {
+              const ValueId s = b.unary(UnaryOp::Sin, th);
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::IAdd, c[0], i32(b, 1)), add(b, c[1], s)};
+            });
+        b.target_add(w[1]);
+        // A loop that may run zero times: 7 / n would throw for n = 0, so
+        // it must not move out of the loop.
+        const ValueId n = b.data(Type::scalar(Elem::I32), 0);
+        const auto z = b.for_loop(i32(b, 1), n, {b.constant(0.0)},
+                                  [&](ValueId, const std::vector<ValueId>& c) {
+                                    const ValueId q =
+                                        b.binary(BinaryOp::IDiv, i32(b, 7), n);
+                                    return std::vector<ValueId>{
+                                        add(b, c[0], b.cast(CastOp::ToF64, q))};
+                                  });
+        b.target_add(mul(b, z[0], th));
+      },
+      {0.0});
+}
+
+const ir::Op* nth_loop(const Prog& p, OpKind kind, int k) {
+  int seen = 0;
+  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+    const ir::Op& op = p.m.ops[oi];
+    if (op.kind == kind && seen++ == k) return &op;
+  }
+  return nullptr;
+}
+
+void test_licm_for_and_while() {
+  const Prog before = licm_program();
+  PassOptions opt = mode_options(FpMode::Default);
+  opt.const_fold = false;  // keep n a run-time value
+  Prog p = before;
+  PassStats st;
+  pass_const_fold_and_licm(p.m, p.fn, opt, &st);
+  const ir::Op* f = nth_loop(p, OpKind::For, 0);
+  const ir::Op* w = nth_loop(p, OpKind::While, 0);
+  const ir::Op* z = nth_loop(p, OpKind::For, 1);
+  expect_true("loops present", f && w && z);
+  if (!f || !w || !z) return;
+  const uint32_t fb = f->first_region;
+  expect_count("exp hoisted",
+               count_in(p.m, fb, OpKind::Unary, (int)UnaryOp::Exp, true), 0);
+  expect_count("log hoisted",
+               count_in(p.m, fb, OpKind::Unary, (int)UnaryOp::Log, true), 0);
+  expect_count("for body: cast, mul, add", total_ops(p.m, fb), 3);
+  expect_count("sin hoisted out of the after region",
+               count_in(p.m, w->first_region + 1, OpKind::Unary,
+                        (int)UnaryOp::Sin, true),
+               0);
+  expect_count(
+      "idiv stays in a loop that may not run",
+      count_in(p.m, z->first_region, OpKind::Binary, (int)BinaryOp::IDiv, true),
+      1);
+  expect_true("hoists counted", st.licm_hoisted >= 5);
+  // Hoisting exp(theta) sums its 100 adjoint contributions before one
+  // multiply: regrouped, so compared within a tolerance.
+  check_parity("licm default", before, p, {{0.3, 1.7}, {-1.1, 0.2}}, 1e-13);
+
+  // Strict keeps parameter-dependent values in the loop, and the bits.
+  Prog s = before;
+  PassOptions so = mode_options(FpMode::Strict);
+  so.const_fold = false;
+  pass_const_fold_and_licm(s.m, s.fn, so);
+  const ir::Op* sf = nth_loop(s, OpKind::For, 0);
+  expect_true("strict loop present", sf != nullptr);
+  if (sf)
+    expect_count(
+        "strict exp stays",
+        count_in(s.m, sf->first_region, OpKind::Unary, (int)UnaryOp::Exp, true),
+        1);
+  check_parity("licm strict", before, s, {{0.3, 1.7}, {-1.1, 0.2}});
+
+  // A guaranteed trip lets a throwing op that comes first move out.
+  const Prog thr = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto f2 = b.for_loop(
+        i32(b, 1), i32(b, 3), {b.constant(0.0)},
+        [&](ValueId, const std::vector<ValueId>& c) {
+          const ValueId k = b.cast(CastOp::ToI32, th);  // may throw
+          return std::vector<ValueId>{add(b, c[0], b.cast(CastOp::ToF64, k))};
+        });
+    b.target_add(mul(b, f2[0], th));
+  });
+  Prog t = thr;
+  pass_const_fold_and_licm(t.m, t.fn, mode_options(FpMode::Default));
+  const ir::Op* tf = nth_loop(t, OpKind::For, 0);
+  expect_true("throwing loop present", tf != nullptr);
+  if (tf)
+    expect_count("may-throw cast hoisted from a loop that runs",
+                 count_in(t.m, tf->first_region, OpKind::Cast, -1, true), 0);
+  check_parity("licm may-throw", thr, t, {{2.5}, {kNaN}, {1e300}}, 1e-15);
+}
+
+// ---------------------------------------------------------------------------
+// CSE
+
+Prog cse_program() {
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId ph = b.param(Type::scalar());
+        const ValueId dv = b.data(Type::scalar(), 0);
+        const ValueId a = b.unary(UnaryOp::Exp, th);
+        const ValueId c = b.cmp(CmpOp::Lt, th, ph);
+        const auto r = b.if_else(
+            c,
+            [&] {
+              const ValueId b2 = b.unary(UnaryOp::Exp, th);  // reuses a
+              const ValueId x = b.unary(UnaryOp::Log, ph);
+              return std::vector<ValueId>{add(b, b2, x)};
+            },
+            [&] {
+              // A sibling branch: no sharing with the then branch.
+              return std::vector<ValueId>{b.unary(UnaryOp::Log, ph)};
+            });
+        const auto f =
+            b.for_loop(i32(b, 0), i32(b, 2), {b.constant(0.0)},
+                       [&](ValueId, const std::vector<ValueId>& acc) {
+                         return std::vector<ValueId>{
+                             add(b, acc[0], b.unary(UnaryOp::Exp, th))};
+                       });
+        const auto w = b.while_loop(
+            {i32(b, 0), b.constant(0.0)},
+            [&](const std::vector<ValueId>& cv) {
+              const ValueId y = b.unary(UnaryOp::Log, ph);
+              return std::make_pair(
+                  b.cmp(CmpOp::Lt, cv[0], i32(b, 3)),
+                  std::vector<ValueId>{cv[0], add(b, cv[1], y)});
+            },
+            [&](const std::vector<ValueId>& cv) {
+              const ValueId y2 = b.unary(UnaryOp::Log, ph);  // reuses y
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::IAdd, cv[0], i32(b, 1)),
+                  add(b, cv[1], y2)};
+            });
+        const ValueId s1 = add(b, th, ph), s2 = add(b, ph, th);
+        // fmax routes a tie by operand order and by which operand is a var.
+        const ValueId m1 = b.binary(BinaryOp::Fmax, th, dv);
+        const ValueId m2 = b.binary(BinaryOp::Fmax, dv, th);
+        const ValueId m3 = b.binary(BinaryOp::Fmax, th, dv);
+        const ValueId v = mul(b, b.broadcast(th, Type::vec(3)),
+                              b.constant_vec({1.0, 2.0, 3.0}));
+        const ValueId e1 = b.extract(v, {i32(b, 0)});
+        const ValueId e2 = b.extract(v, {i32(b, 0)});
+        ValueId t = add(b, a, r[0]);
+        t = add(b, t, f[0]);
+        t = add(b, t, w[1]);
+        t = add(b, t, mul(b, s1, s2));
+        t = add(b, t, add(b, add(b, m1, m2), m3));
+        t = add(b, t, mul(b, e1, e2));
+        b.target_add(t);
+      },
+      {0.5});
+}
+
+void test_cse_nested_scopes_and_pr755() {
+  const Prog before = cse_program();
+  Prog p = before;
+  PassStats st;
+  pass_cse(p.m, p.fn, mode_options(FpMode::Default), &st);
+  pass_dce_and_cleanup(p.m, p.fn);
+  expect_count("exp: one, reused in the branch and the loop",
+               count(p, OpKind::Unary, UnaryOp::Exp), 1);
+  // build_reverse_ad passes values from a While's before region to its
+  // after region only through the before Yield, so the after region keeps
+  // its own log.
+  expect_count("log: then, else, while-before, while-after",
+               count(p, OpKind::Unary, UnaryOp::Log), 4);
+  const ir::Op* w = find_op(p, OpKind::While);
+  expect_true("while present", w != nullptr);
+  if (w)
+    expect_count("after region keeps its own log",
+                 count_in(p.m, w->first_region + 1, OpKind::Unary,
+                          (int)UnaryOp::Log, true),
+                 1);
+  expect_count("fmax with other operand order or law stays",
+               count(p, OpKind::Binary, BinaryOp::Fmax), 2);
+  expect_count("active static reads stay apart (PR #755)",
+               count(p, OpKind::Extract), 2);
+  expect_true("cse counted", st.cse_eliminated >= 5);
+  check_parity("cse default", before, p, {{0.2, 0.9}, {1.5, 0.4}, {0.5, 0.5}},
+               1e-14);
+
+  // Strict merges nothing that a parameter reaches.
+  Prog s = before;
+  pass_cse(s.m, s.fn, mode_options(FpMode::Strict));
+  pass_dce_and_cleanup(s.m, s.fn);
+  expect_count("strict exp stays", count(s, OpKind::Unary, UnaryOp::Exp), 3);
+  expect_count("strict fmax stays", count(s, OpKind::Binary, BinaryOp::Fmax),
+               3);
+  check_parity("cse strict", before, s, {{0.2, 0.9}, {1.5, 0.4}, {0.5, 0.5}});
+
+  // A repeated CheckIndex of one index under the first one goes.
+  const Prog ci = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId k = b.data(Type::scalar(Elem::I32), 0);
+        b.check_index(k, 3);
+        const auto r = b.if_else(
+            b.cmp(CmpOp::Gt, th, b.constant(0.0)),
+            [&] {
+              b.check_index(k, 3);
+              return std::vector<ValueId>{b.unary(UnaryOp::Exp, th)};
+            },
+            [&] { return std::vector<ValueId>{th}; });
+        b.target_add(r[0]);
+      },
+      {2.0});
+  Prog cp = ci;
+  pass_cse(cp.m, cp.fn, mode_options(FpMode::Strict));
+  expect_count("dominated CheckIndex removed", count(cp, OpKind::CheckIndex),
+               1);
+  check_parity("cse check_index", ci, cp, {{0.3}, {-0.3}});
+}
+
+// ---------------------------------------------------------------------------
+// Eigen share
+
+void test_eigen_share_flat_and_nested() {
+  const int n = 3;
+  KernelSite vals_site, vecs_site;
+  const bool bound = bind_kernel_site(OP_EIGENVALUES_SYM, 0, {n * n}, n, {n},
+                                      nullptr, &vals_site) &&
+                     bind_kernel_site(OP_EIGENVECTORS_SYM, 0, {n * n}, n * n,
+                                      {n}, nullptr, &vecs_site);
+  expect_true("eigen kernels registered", bound);
+  if (!bound) return;
+  auto program = [&](bool nested) {
+    return build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(6));
+      std::vector<ValueId> e;
+      for (int k = 0; k < 6; ++k) e.push_back(b.extract(x, {i32(b, k)}));
+      const ValueId flat =
+          b.concat({e[0], e[1], e[2], e[1], e[3], e[4], e[2], e[4], e[5]});
+      const ValueId a = b.reshape(flat, Type::mat(n, n));
+      const uint32_t sv = b.add_site(vals_site), sw = b.add_site(vecs_site);
+      const ValueId vals = b.call_kernel(sv, {a}, {Type::vec(n)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum,
+                            mul(b, vals, b.constant_vec({1.0, 2.0, 3.0}))));
+      const ValueId w =
+          b.constant_vec({0.3, -0.2, 0.5, 0.1, 0.7, -0.4, 0.9, 0.2, -0.6});
+      if (!nested) {
+        const ValueId vecs = b.call_kernel(sw, {a}, {Type::mat(n, n)})[0];
+        b.target_add(b.reduce(ReduceOp::Sum, mul(b, vecs, w)));
+        return;
+      }
+      const auto f = b.for_loop(
+          i32(b, 0), i32(b, 1), {b.constant(0.0)},
+          [&](ValueId, const std::vector<ValueId>& c) {
+            const ValueId vecs = b.call_kernel(sw, {a}, {Type::mat(n, n)})[0];
+            return std::vector<ValueId>{
+                add(b, c[0], b.reduce(ReduceOp::Sum, mul(b, vecs, w)))};
+          });
+      b.target_add(f[0]);
+    });
+  };
+  auto solves = [](const Prog& p, int* readers) {
+    int s = 0;
+    *readers = 0;
+    std::function<void(uint32_t)> walk = [&](uint32_t r) {
+      for (uint32_t oi : p.m.regions[r].ops) {
+        const ir::Op& op = p.m.ops[oi];
+        if (op.kind == OpKind::CallKernel) {
+          const KernelSite& site = p.m.sites[op.aux];
+          if (site.opcode == OP_EIGENVALUES_SYM ||
+              site.opcode == OP_EIGENVECTORS_SYM) {
+            if (site.variant & kEigFromPair)
+              ++*readers;
+            else
+              ++s;
+          }
+        }
+        for (int k = 0; k < op.n_regions; ++k)
+          walk(op.first_region + (uint32_t)k);
+      }
+    };
+    walk(p.m.functions[p.fn].body);
+    return s;
+  };
+  const std::vector<std::vector<double>> points = {
+      {2.0, 0.3, 0.1, 1.5, 0.2, 1.0}, {1.0, -0.4, 0.25, 3.0, 0.6, -2.0}};
+  for (bool nested : {false, true}) {
+    const std::string tag = nested ? "nested " : "flat ";
+    const Prog before = program(nested);
+    Prog p = before;
+    PassStats st;
+    pass_eigen_share(p.m, p.fn, &st);
+    int readers = 0;
+    expect_count(tag + "solves before", solves(before, &readers), 2);
+    expect_count(tag + "solves after", solves(p, &readers), 1);
+    expect_count(tag + "readers", readers, 1);
+    expect_count(tag + "eigen_shared", st.eigen_shared, 1);
+    // The reader copies the owner's bytes: the same bits everywhere.
+    check_parity(tag + "eigen share", before, p, points);
+  }
+  // A non-symmetric input throws from the owner, as from both solves.
+  const Prog before = program(false);
+  Prog p = before;
+  pass_eigen_share(p.m, p.fn);
+  check_parity("eigen share symmetric check", before, p,
+               {{1.0, 0.0, 0.0, 1.0, 0.0, kNaN}});
+}
+
+// ---------------------------------------------------------------------------
+// Target sums
+
+Prog target_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId a = mul(b, th, th);
+    const ValueId s = b.unary(UnaryOp::Sin, th);
+    const ValueId t = add(b, add(b, a, s), b.constant(0.0));
+    b.target_add(t);
+    b.target_add(s);
+    b.target_add(s);
+  });
+}
+
+void test_target_sums_split_and_scale() {
+  const Prog before = target_program();
+  const std::vector<std::vector<double>> pts = {{0.4}, {-2.2}, {kInf}};
+  {
+    Prog p = before;
+    PassStats st;
+    pass_split_target_sums(p.m, p.fn, mode_options(FpMode::Strict), &st);
+    expect_count("strict: target adds unchanged", count(p, OpKind::TargetAdd),
+                 3);
+    expect_count("strict: nothing split", st.target_terms_split, 0);
+    check_parity("target strict", before, p, pts);
+  }
+  {
+    Prog p = before;
+    PassStats st;
+    pass_split_target_sums(p.m, p.fn, mode_options(FpMode::Default), &st);
+    // Default keeps the sum, and scales the repeated term: t, 2 * s.
+    expect_count("default target adds", count(p, OpKind::TargetAdd), 2);
+    expect_count("default scaled", st.target_terms_scaled, 1);
+    expect_count("default not split", st.target_terms_split, 0);
+    check_parity("target default", before, p, pts, 1e-15);
+  }
+  {
+    Prog p = before;
+    PassStats st;
+    pass_split_target_sums(p.m, p.fn, mode_options(FpMode::Fast), &st);
+    // Fast: a, s from the sum (+0 dropped), then s three times: a, 3 * s.
+    expect_count("fast target adds", count(p, OpKind::TargetAdd), 2);
+    expect_true("fast split", st.target_terms_split >= 3);
+    expect_count("fast scaled", st.target_terms_scaled, 2);
+    expect_count("fast adds gone", count(p, OpKind::Binary, BinaryOp::Add), 0);
+    check_parity("target fast", before, p, pts, 1e-15);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GP covariance with a diagonal update
+
+void test_gp_cov_fusion() {
+  const int n = 4, d = 1;
+  KernelSite gp;
+  const bool bound = bind_kernel_site(
+      OP_GP_COV, (uint8_t)GpCovMode{kGpExpQuad, false, false}.byte(),
+      {n * d, 1, 1}, n * n, {n, d}, nullptr, &gp);
+  expect_true("gp kernel registered", bound);
+  if (!bound) return;
+  const std::vector<double> xs = {0.0, 0.5, 1.3, 2.0};
+  auto program = [&](bool unrolled, bool jitter_param) {
+    return build(
+        [&](Builder& b) {
+          const ValueId alpha = b.param(Type::scalar());
+          const ValueId rho = b.param(Type::scalar());
+          const ValueId delta =
+              jitter_param ? b.param(Type::scalar()) : ValueId{};
+          const ValueId x = b.data(Type::vec(n * d), 0);
+          const uint32_t site = b.add_site(gp);
+          const ValueId k =
+              b.call_kernel(site, {x, alpha, rho}, {Type::mat(n, n)})[0];
+          ValueId kd;
+          if (unrolled) {
+            kd = k;
+            for (int j = 0; j < n; ++j) {
+              const ValueId r = b.extract(kd, {i32(b, j), i32(b, j)});
+              const ValueId jit = jitter_param ? delta : b.constant(1e-3);
+              kd = b.insert(kd, {i32(b, j), i32(b, j)}, add(b, r, jit));
+            }
+          } else {
+            kd = b.for_loop(
+                i32(b, 1), i32(b, n), {k},
+                [&](ValueId i, const std::vector<ValueId>& c) {
+                  const ValueId im = b.binary(BinaryOp::ISub, i, i32(b, 1));
+                  const ValueId r = b.extract(c[0], {im, im});
+                  const ValueId jit = jitter_param ? delta : b.constant(1e-3);
+                  return std::vector<ValueId>{
+                      b.insert(c[0], {im, im}, add(b, jit, r))};
+                })[0];
+          }
+          std::vector<double> wv;
+          for (int j = 0; j < n * n; ++j) wv.push_back(0.1 * (j % 5) - 0.15);
+          b.target_add(b.reduce(ReduceOp::Sum, mul(b, kd, b.constant_vec(wv))));
+        },
+        xs);
+  };
+  for (bool unrolled : {false, true})
+    for (bool jp : {false, true}) {
+      const std::string tag = std::string(unrolled ? "unrolled " : "loop ") +
+                              (jp ? "param jitter " : "const jitter ");
+      const Prog before = program(unrolled, jp);
+      Prog p = before;
+      // The proofs that the indices are in range come first, as in the
+      // pipeline.
+      pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default));
+      pass_dce_and_cleanup(p.m, p.fn);
+      PassStats st;
+      pass_fuse_gp_diagonal_updates(p.m, p.fn, &st);
+      pass_dce_and_cleanup(p.m, p.fn);
+      expect_count(tag + "fused", st.gp_diag_fused, 1);
+      expect_count(tag + "no loop", count(p, OpKind::For), 0);
+      expect_count(tag + "no inserts", count(p, OpKind::Insert), 0);
+      const ir::Op* kop = find_op(p, OpKind::CallKernel);
+      expect_true(tag + "kernel takes the jitter", kop && kop->n_in == 4);
+      std::vector<std::vector<double>> pts = {{1.2, 0.7}, {0.5, 2.0}};
+      if (jp)
+        for (auto& v : pts) v.push_back(0.01);
+      // The kernel sums the jitter's adjoint over the diagonal in its own
+      // order.
+      check_parity(tag + "gp fusion", before, p, pts, 1e-14);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Store forwarding
+
+Prog store_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId base = b.broadcast(b.constant(0.5), Type::vec(3));
+    const ValueId a = b.unary(UnaryOp::Exp, th);
+    const ValueId v1 = b.insert(base, {i32(b, 0)}, a);
+    const ValueId e0 = b.extract(v1, {i32(b, 0)});  // -> a
+    const ValueId e1 = b.extract(v1, {i32(b, 1)});  // -> base[1] -> 0.5
+    // Overwritten store.
+    const ValueId w1 = b.insert(v1, {i32(b, 2)}, b.unary(UnaryOp::Sin, th));
+    const ValueId w2 = b.insert(w1, {i32(b, 2)}, b.unary(UnaryOp::Cos, th));
+    b.target_add(b.reduce(ReduceOp::Sum, w2));
+    b.target_add(mul(b, e0, e1));
+    // In a loop: write element i, read it back.
+    const auto f = b.for_loop(i32(b, 0), i32(b, 2), {base, b.constant(0.0)},
+                              [&](ValueId i, const std::vector<ValueId>& c) {
+                                const ValueId x =
+                                    mul(b, th, b.cast(CastOp::ToF64, i));
+                                const ValueId u = b.insert(c[0], {i}, x);
+                                const ValueId r = b.extract(u, {i});
+                                return std::vector<ValueId>{
+                                    u, add(b, c[1], b.unary(UnaryOp::Exp, r))};
+                              });
+    b.target_add(f[1]);
+    b.target_add(b.reduce(ReduceOp::Sum, f[0]));
+    // In a branch: every element written, so one Concat.
+    const auto r = b.if_else(
+        b.cmp(CmpOp::Gt, th, b.constant(0.0)),
+        [&] {
+          ValueId z = b.broadcast(b.constant(0.0), Type::vec(3));
+          z = b.insert(z, {i32(b, 1)}, a);
+          z = b.insert(z, {i32(b, 0)}, th);
+          z = b.insert(z, {i32(b, 2)}, b.unary(UnaryOp::Sin, th));
+          return std::vector<ValueId>{z};
+        },
+        [&] { return std::vector<ValueId>{base}; });
+    b.target_add(
+        b.reduce(ReduceOp::Sum, mul(b, r[0], b.constant_vec({1, 2, 3}))));
+  });
+}
+
+void test_store_forward_and_dead_stores() {
+  const Prog before = store_program();
+  Prog p = before;
+  PassStats st;
+  PassOptions o = mode_options(FpMode::Default);
+  pass_const_fold_and_licm(p.m, p.fn, o);  // index proofs
+  pass_forward_stores_and_inplace(p.m, p.fn, o, &st);
+  pass_dce_and_cleanup(p.m, p.fn);
+  expect_true("forwarded", st.stores_forwarded >= 3);
+  expect_true("dead stores", st.dead_stores_elided >= 2);
+  expect_count("sin of the overwritten store gone",
+               count(p, OpKind::Unary, UnaryOp::Sin), 1);
+  expect_count("extracts gone", count(p, OpKind::Extract), 0);
+  expect_count("one concat", count(p, OpKind::Concat), 1);
+  expect_true("inserts fewer",
+              count(p, OpKind::Insert) < count(before, OpKind::Insert));
+  check_parity("store forward default", before, p, {{0.4}, {-1.3}, {kNaN}},
+               1e-15);
+  // Strict forwards only values without an adjoint.
+  Prog s = before;
+  PassOptions so = mode_options(FpMode::Strict);
+  pass_const_fold_and_licm(s.m, s.fn, so);
+  pass_forward_stores_and_inplace(s.m, s.fn, so);
+  pass_dce_and_cleanup(s.m, s.fn);
+  expect_count("strict: overwritten store still goes",
+               count(s, OpKind::Unary, UnaryOp::Sin), 1);
+  check_parity("store forward strict", before, s, {{0.4}, {-1.3}, {kNaN}});
+
+  // An overwritten store whose index may be out of range goes only when
+  // nothing with an effect runs between the two stores.
+  const Prog guard = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId k = b.data(Type::scalar(Elem::I32), 0);
+        const ValueId base = b.broadcast(th, Type::vec(2));
+        const ValueId w1 = b.insert(base, {k}, b.constant(1.0));
+        b.print("between ", {th});
+        const ValueId w2 = b.insert(w1, {k}, b.constant(2.0));
+        b.target_add(b.reduce(ReduceOp::Sum, w2));
+      },
+      {5.0});
+  Prog g = guard;
+  PassOptions go = mode_options(FpMode::Default);
+  go.const_fold = false;
+  pass_forward_stores_and_inplace(g.m, g.fn, go);
+  expect_count("store kept across a print", count(g, OpKind::Insert), 2);
+  check_parity("store guard", guard, g, {{0.5}});
+}
+
+// ---------------------------------------------------------------------------
+// FMA
+
+Prog fma_program(bool fused_by_hand) {
+  return build([fused_by_hand](Builder& b) {
+    const ValueId a = b.param(Type::scalar());
+    const ValueId x = b.param(Type::scalar());
+    const ValueId c = b.param(Type::scalar());
+    const ValueId v = b.param(Type::vec(3));
+    auto ab = [&] { return mul(b, a, x); };
+    ValueId y1, y2, y3, y4, y5;
+    if (fused_by_hand) {
+      y1 = b.fma(a, x, c);
+      y2 = b.fma(a, x, c);
+      y3 = b.fma(a, x, b.unary(UnaryOp::Neg, c));
+      y4 = b.fma(b.unary(UnaryOp::Neg, a), x, c);
+      y5 = b.fma(v, a, b.constant(0.25));
+    } else {
+      y1 = add(b, ab(), c);
+      y2 = add(b, c, ab());
+      y3 = b.binary(BinaryOp::Sub, ab(), c);
+      y4 = b.binary(BinaryOp::Sub, c, ab());
+      y5 = add(b, mul(b, v, a), b.constant(0.25));
+    }
+    b.target_add(y1);
+    b.target_add(y2);
+    b.target_add(y3);
+    b.target_add(y4);
+    b.target_add(b.reduce(ReduceOp::Sum, y5));
+    // A product with a second use is not fused.
+    const ValueId p = mul(b, x, c);
+    b.target_add(add(b, p, a));
+    b.target_add(p);
+  });
+}
+
+void test_fuse_fma_modes() {
+  const Prog before = fma_program(false);
+  const Prog hand = fma_program(true);
+  const std::vector<std::vector<double>> pts = {
+      {0.1, 3.0, 0.3, 0.2, -1.0, 7.0}, {1e8, 1e-8 + 1.0, -1e8, 1, 2, 3}};
+  for (FpMode mode : {FpMode::Default, FpMode::Fast, FpMode::Strict}) {
+    const std::string tag = mode == FpMode::Strict ? "strict "
+                            : mode == FpMode::Fast ? "fast "
+                                                   : "default ";
+    Prog p = before;
+    PassStats st;
+    const PassOptions o = mode_options(mode);
+    pass_fuse_fma(p.m, p.fn, o.fuse_fma && mode != FpMode::Strict, &st);
+    const int want = mode == FpMode::Strict ? 0 : 5;
+    expect_count(tag + "fma count", count(p, OpKind::Ternary, TernaryOp::Fma),
+                 want);
+    expect_count(tag + "fma_fused", st.fma_fused, want);
+    if (mode == FpMode::Strict) {
+      check_parity(tag + "fma", before, p, pts);
+    } else {
+      // The same bits as the same program written with fma by hand.
+      check_parity(tag + "fma vs hand-fused", hand, p, pts);
+      // And close to the unfused program away from cancellation.
+      check_parity(tag + "fma vs unfused", before, p, {pts[0]}, 1e-14);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DCE and control folding
+
+void test_dce_constant_if_zero_for_dead_carried() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto r = b.if_else(
+        const_i1(b, true),
+        [&] { return std::vector<ValueId>{b.unary(UnaryOp::Exp, th)}; },
+        [&] {
+          b.reject("never reached");
+          return std::vector<ValueId>{th};
+        });
+    const auto z =
+        b.for_loop(i32(b, 5), i32(b, 2), {th},
+                   [&](ValueId, const std::vector<ValueId>& c) {
+                     return std::vector<ValueId>{mul(b, c[0], b.constant(2.0))};
+                   });
+    const auto o =
+        b.for_loop(i32(b, 7), i32(b, 7), {b.constant(1.0)},
+                   [&](ValueId i, const std::vector<ValueId>& c) {
+                     return std::vector<ValueId>{
+                         mul(b, mul(b, c[0], th), b.cast(CastOp::ToF64, i))};
+                   });
+    const auto dl =
+        b.for_loop(i32(b, 0), i32(b, 3), {b.constant(0.0), b.constant(0.0)},
+                   [&](ValueId, const std::vector<ValueId>& c) {
+                     return std::vector<ValueId>{add(b, c[0], th),
+                                                 add(b, c[1], b.constant(1.0))};
+                   });
+    const auto wl = b.while_loop(
+        {i32(b, 0), b.constant(0.0), b.constant(0.0)},
+        [&](const std::vector<ValueId>& c) {
+          return std::make_pair(b.cmp(CmpOp::Lt, c[0], i32(b, 2)), c);
+        },
+        [&](const std::vector<ValueId>& c) {
+          return std::vector<ValueId>{b.binary(BinaryOp::IAdd, c[0], i32(b, 1)),
+                                      add(b, c[1], th),
+                                      add(b, c[2], b.unary(UnaryOp::Cos, th))};
+        });
+    b.unary(UnaryOp::Sin, th);  // dead
+    b.print("theta = ", {th});
+    b.check_index(i32(b, 2), 3);
+    b.if_else(
+        b.cmp(CmpOp::Gt, th, b.constant(5.0)),
+        [&] {
+          b.reject("theta too large: ", {th});
+          return std::vector<ValueId>{};
+        },
+        [&] { return std::vector<ValueId>{}; });
+    b.target_add(
+        add(b, add(b, add(b, r[0], z[0]), add(b, o[0], dl[0])), wl[1]));
+  });
+  Prog p = before;
+  PassStats st;
+  pass_dce_and_cleanup(p.m, p.fn, &st);
+  expect_count("constant If, empty and one-trip loops folded",
+               st.branches_folded, 3);
+  expect_count("one If left", count(p, OpKind::If), 1);
+  expect_count("one For left", count(p, OpKind::For), 1);
+  const ir::Op* f = find_op(p, OpKind::For);
+  expect_true("dead carried value pruned", f && f->n_out == 1);
+  const ir::Op* w = find_op(p, OpKind::While);
+  expect_true("dead while carry pruned", w && w->n_out == 2 && w->n_in == 2);
+  expect_count("carried_pruned", st.carried_pruned, 3);
+  expect_count("dead sin removed", count(p, OpKind::Unary, UnaryOp::Sin), 0);
+  expect_count("cos in a dead carry removed",
+               count(p, OpKind::Unary, UnaryOp::Cos), 0);
+  expect_count("print kept", count(p, OpKind::Print), 1);
+  expect_count("reachable reject kept", count(p, OpKind::Reject), 1);
+  expect_count("check_index kept", count(p, OpKind::CheckIndex), 1);
+  check_parity("dce", before, p, {{0.5}, {-0.25}, {6.0}, {kNaN}});
+
+  // The proof pass removes the CheckIndex of a constant in range.
+  Prog q = before;
+  pass_const_fold_and_licm(q.m, q.fn, mode_options(FpMode::Strict));
+  pass_dce_and_cleanup(q.m, q.fn);
+  expect_count("check of 2 in [1, 3] removed", count(q, OpKind::CheckIndex), 0);
+  expect_count("print still kept", count(q, OpKind::Print), 1);
+  check_parity("dce after proofs", before, q, {{0.5}, {6.0}});
+
+  // A failing check stays.
+  const Prog bad = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    b.check_index(i32(b, 4), 3);
+    b.target_add(th);
+  });
+  Prog bq = bad;
+  run_stanlir_passes(bq.m, bq.fn);
+  expect_count("failing check kept", count(bq, OpKind::CheckIndex), 1);
+  check_parity("failing check", bad, bq, {{0.5}});
+}
+
+// ---------------------------------------------------------------------------
+// Vectorizing simple loops for the interpreter
+
+void test_vectorize_for_interp() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(4));
+    const auto acc = b.for_loop(
+        i32(b, 0), i32(b, 3), {b.constant_vec({0, 0, 0, 0})},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId x = b.extract(th, {i});
+          const ValueId y = mul(b, b.unary(UnaryOp::Exp, x), b.constant(2.0));
+          return std::vector<ValueId>{b.insert(c[0], {i}, y)};
+        });
+    b.target_add(b.reduce(ReduceOp::Sum,
+                          mul(b, acc[0], b.constant_vec({1, -2, 3, 0.5}))));
+    b.for_loop(
+        i32(b, 1), i32(b, 4), {}, [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId im = b.binary(BinaryOp::ISub, i, i32(b, 1));
+          const ValueId x = b.extract(th, {im});
+          b.target_add(b.unary(UnaryOp::Log1p, b.unary(UnaryOp::Square, x)));
+          return std::vector<ValueId>{};
+        });
+  });
+  Prog p = before;
+  PassStats st;
+  const PassOptions o = mode_options(FpMode::Strict);
+  pass_const_fold_and_licm(p.m, p.fn, o);
+  pass_vectorize_for_interp(p.m, p.fn, &st);
+  pass_dce_and_cleanup(p.m, p.fn);
+  expect_count("loops vectorized", st.loops_vectorized, 2);
+  expect_count("no loops left", count(p, OpKind::For), 0);
+  expect_count("no element reads", count(p, OpKind::Extract), 0);
+  check_parity("vectorize", before, p,
+               {{0.1, -0.5, 2.0, 0.0}, {kNaN, 1.0, -kInf, 3.0}});
+}
+
+// ---------------------------------------------------------------------------
+// The whole pipeline
+
+void scale_fwd(KernelCtx& c) {
+  for (int64_t k = 0; k < c.out.len; ++k) c.out.data[k] = 2.0 * c.in[0].data[k];
+}
+void scale_bwd(KernelCtx& c) {
+  if (!c.in_adj[0].data) return;
+  for (int64_t k = 0; k < c.out_adj_vec.len; ++k)
+    c.in_adj[0].data[k] += 2.0 * c.out_adj_vec.data[k];
+}
+
+Prog pipeline_program() {
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId sg = b.param(Type::scalar());
+        const ValueId y = b.data(Type::vec(4), 0);
+        KernelSite ks;
+        ks.forward = scale_fwd;
+        ks.backward = scale_bwd;
+        ks.n_in = 1;
+        ks.may_throw = false;
+        const uint32_t site = b.add_site(ks);
+        const ValueId dsum = b.reduce(ReduceOp::Sum, y);
+        const auto f = b.for_loop(
+            i32(b, 0), i32(b, 3), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              b.check_index(b.binary(BinaryOp::IAdd, i, i32(b, 1)), 4);
+              const ValueId yi = b.extract(y, {i});
+              const ValueId mu = add(b, mul(b, th, sg), yi);
+              const ValueId e = b.unary(UnaryOp::Exp, th);
+              const ValueId dd = b.binary(BinaryOp::Sub, yi, mu);
+              return std::vector<ValueId>{add(
+                  b, c[0], mul(b, mul(b, dd, dd), add(b, e, b.constant(0.0))))};
+            });
+        const auto w = b.while_loop(
+            {i32(b, 0), b.constant(0.0)},
+            [&](const std::vector<ValueId>& c) {
+              return std::make_pair(b.cmp(CmpOp::Lt, c[0], i32(b, 2)), c);
+            },
+            [&](const std::vector<ValueId>& c) {
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::IAdd, c[0], i32(b, 1)),
+                  add(b, c[1], b.unary(UnaryOp::Log, sg))};
+            });
+        b.if_else(
+            b.cmp(CmpOp::Gt, th, b.constant(3.0)),
+            [&] {
+              b.print("big theta ", {th});
+              return std::vector<ValueId>{};
+            },
+            [&] { return std::vector<ValueId>{}; });
+        b.if_else(
+            b.cmp(CmpOp::Gt, sg, b.constant(100.0)),
+            [&] {
+              b.reject("sigma too large: ", {sg});
+              return std::vector<ValueId>{};
+            },
+            [&] { return std::vector<ValueId>{}; });
+        const ValueId e1 = b.unary(UnaryOp::Exp, th);
+        const ValueId e2 = b.unary(UnaryOp::Exp, th);
+        const ValueId fm = add(b, mul(b, th, sg), dsum);
+        const ValueId kv = b.call_kernel(site, {b.broadcast(th, Type::vec(2))},
+                                         {Type::vec(2)})[0];
+        const ValueId v = b.insert(b.broadcast(b.constant(0.0), Type::vec(3)),
+                                   {i32(b, 1)}, th);
+        const ValueId ev = b.extract(v, {i32(b, 1)});
+        const ValueId dead = b.unary(UnaryOp::Cos, th);
+        (void)dead;
+        b.target_add(f[0]);
+        b.target_add(w[1]);
+        b.target_add(mul(b, e1, e2));
+        b.target_add(fm);
+        b.target_add(b.reduce(ReduceOp::Sum, kv));
+        b.target_add(mul(b, ev, b.constant(1.0)));
+        b.target_add(b.reduce(ReduceOp::Sum, v));
+      },
+      {1.0, 2.0, 3.0, 4.0});
+}
+
+void test_full_pipeline_complex_model() {
+  const Prog before = pipeline_program();
+  const std::vector<std::vector<double>> pts = {
+      {0.5, 1.2}, {4.0, 0.8}, {1.0, 200.0}, {kNaN, 1.0}, {-0.7, 0.3}};
+  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Strict ? "strict "
+                            : mode == FpMode::Fast ? "fast "
+                                                   : "default ";
+    Prog p = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    const PassStats st = run_stanlir_passes(p.m, p.fn, o);
+    expect_true(tag + "fewer ops", total_ops(p) < total_ops(before));
+    expect_count(tag + "dead cos gone", count(p, OpKind::Unary, UnaryOp::Cos),
+                 0);
+    expect_count(tag + "print kept", count(p, OpKind::Print), 1);
+    expect_count(tag + "reject kept", count(p, OpKind::Reject), 1);
+    expect_count(tag + "in-range CheckIndex removed",
+                 count(p, OpKind::CheckIndex), 0);
+    expect_true(tag + "data folded", st.data_folded >= 1);
+    if (mode == FpMode::Strict) {
+      expect_count(tag + "no fma", st.fma_fused, 0);
+      check_parity(tag + "pipeline", before, p, pts);
+    } else {
+      expect_true(tag + "fma", st.fma_fused >= 1);
+      expect_true(tag + "cse", st.cse_eliminated >= 1);
+      expect_true(tag + "licm", st.licm_hoisted >= 1);
+      expect_count(tag + "one exp", count(p, OpKind::Unary, UnaryOp::Exp), 1);
+      check_parity(tag + "pipeline", before, p, pts, 1e-13);
+    }
+    // The passes are idempotent on their own output, apart from counting.
+    Prog again = p;
+    run_stanlir_passes(again.m, again.fn, o);
+    expect_count(tag + "fixed point", total_ops(again), total_ops(p));
+  }
+  // Differentiated functions are left alone.
+  Prog d = before;
+  const AdResult ad = build_reverse_ad(d.m, d.fn);
+  const size_t ops = d.m.ops.size();
+  const PassStats none = run_stanlir_passes(d.m, ad.fwd_fn);
+  expect_true("fwd untouched", d.m.ops.size() == ops && none.ops_removed == 0);
+
+  // The stats pointer only counts: each pass makes the same program with
+  // and without one.
+  auto run_each = [](Prog& q, PassStats* st) {
+    PassOptions o = mode_options(FpMode::Default);
+    o.vectorize_for_interp = true;
+    pass_dce_and_cleanup(q.m, q.fn, st);
+    pass_split_target_sums(q.m, q.fn, o, st);
+    pass_forward_stores_and_inplace(q.m, q.fn, o, st);
+    pass_const_fold_and_licm(q.m, q.fn, o, st);
+    pass_cse(q.m, q.fn, o, st);
+    pass_fuse_gp_diagonal_updates(q.m, q.fn, st);
+    pass_eigen_share(q.m, q.fn, st);
+    pass_vectorize_for_interp(q.m, q.fn, st);
+    pass_fuse_fma(q.m, q.fn, true, st);
+    pass_dense_blas(q.m, q.fn, st);
+    pass_dce_and_cleanup(q.m, q.fn, st);
+  };
+  Prog with = before, without = before;
+  PassStats counted;
+  run_each(with, &counted);
+  run_each(without, nullptr);
+  std::string a, b;
+  dump_region(with.m, with.m.functions[with.fn].body, 0, a);
+  dump_region(without.m, without.m.functions[without.fn].body, 0, b);
+  expect_true("same program without stats", a == b);
+  expect_true("passes did something", total_ops(with) < total_ops(before));
+
+  // Dense BLAS: a small product keeps its plain kernel; a large one gets
+  // the accelerated kernel where this build and system enable it.
+  for (int n : {2, 40}) {
+    KernelSite mm;
+    if (!bind_kernel_site(OP_GEMM, 0, {n * n, n * n}, n * n, {n, n, n}, nullptr,
+                          &mm)) {
+      expect_true("gemm kernel registered", false);
+      break;
+    }
+    std::vector<double> bv, x;
+    for (int k = 0; k < n * n; ++k) {
+      bv.push_back(0.01 * (k % 7) - 0.02);
+      x.push_back(0.1 * ((k * 3) % 11) - 0.5);
+    }
+    const Prog prod = build([&](Builder& b) {
+      const ValueId a = b.param(Type::mat(n, n));
+      const uint32_t s = b.add_site(mm);
+      const ValueId c =
+          b.call_kernel(s, {a, b.constant_vec(bv)}, {Type::mat(n, n)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum, mul(b, c, c)));
+    });
+    Prog q = prod;
+    PassStats st;
+    pass_dense_blas(q.m, q.fn, &st);
+    const int want = n >= 32 && accelerated_kernels_active() ? 1 : 0;
+    expect_count("dense blas rewrites n=" + std::to_string(n),
+                 st.dense_blas_rewrites, want);
+    // BLAS may group the products differently from Eigen.
+    check_parity("dense blas n=" + std::to_string(n), prod, q, {x},
+                 want ? 1e-12 : 0.0);
+  }
+}
+
+}  // namespace
+
+int main() {
+  const std::pair<const char*, void (*)()> cases[] = {
+      {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
+      {"const_fold_data_only_in_loops", test_const_fold_data_only_in_loops},
+      {"licm_for_and_while", test_licm_for_and_while},
+      {"cse_nested_scopes_and_pr755", test_cse_nested_scopes_and_pr755},
+      {"eigen_share_flat_and_nested", test_eigen_share_flat_and_nested},
+      {"target_sums_split_and_scale", test_target_sums_split_and_scale},
+      {"gp_cov_fusion", test_gp_cov_fusion},
+      {"store_forward_and_dead_stores", test_store_forward_and_dead_stores},
+      {"fuse_fma_modes", test_fuse_fma_modes},
+      {"dce_constant_if_zero_for_dead_carried",
+       test_dce_constant_if_zero_for_dead_carried},
+      {"vectorize_for_interp", test_vectorize_for_interp},
+      {"full_pipeline_complex_model", test_full_pipeline_complex_model},
+  };
+  for (const auto& c : cases) {
+    const int before = failures;
+    try {
+      c.second();
+    } catch (const std::exception& e) {
+      ++failures;
+      std::printf("FAIL %s threw: %s\n", c.first, e.what());
+    }
+    std::printf("%s %s\n", failures == before ? "ok" : "FAILED", c.first);
+  }
+  return finish("test_stanlir_passes");
+}
