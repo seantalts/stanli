@@ -411,5 +411,21 @@
     "bound_ulp": 3,
     "cause": "tau's adjoint is the sum of the twelve groups' contributions through scaled[g] = tau * L[g]. The default graph unrolls the loop, and reroll and inplace together add those contributions in a different order; turning off either one gives the passes_off bits, which the retained loop (STANLI_STRUCTURED_LOOPS=1) also gives. Against an 80-digit mpmath reference at draw variant 0 the default graph is 2.18 ULP off and passes_off 0.18 ULP.",
     "since": "2026-11-19"
+  },
+  {
+    "model": "stanlir_loop_kalman",
+    "quantity": "lp",
+    "pair": "default/no_region_map",
+    "bound_ulp": 3,
+    "cause": "The two configurations group the target sum differently; neither path computes a wrong term. The default compile runs the subject loop as one region map, which adds every target term to one running total in program order, as CmdStan's accumulator does. With STANLI_REGION_MAP=0 the loop cannot stay rolled (the break on m[1] depends on parameters), so the graph unrolls the subjects and lowers each subject's rows as a necessity island that returns that subject's partial sum from zero; one ADD_N then adds the six partial sums. Removing the break (both paths then unroll the same way) makes the pair bitwise. Measured 2026-12-07 on macOS arm64 over the four draw variants: lp up to 3 ULP, gradients up to 2 ULP.",
+    "since": "2026-12-07"
+  },
+  {
+    "model": "stanlir_loop_kalman",
+    "quantity": "grad[*]",
+    "pair": "default/no_region_map",
+    "bound_ulp": 2,
+    "cause": "see lp default/no_region_map on this model.",
+    "since": "2026-12-07"
   }
 ]
