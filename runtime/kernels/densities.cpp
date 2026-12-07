@@ -6,7 +6,10 @@
 namespace stanli {
 using namespace dens;
 
+void register_bernoulli_glm_fused_kernel();
+
 void register_density_kernels() {
+  register_bernoulli_glm_fused_kernel();
 #define STANLI_REGISTER_DENSITY(code, fn, n, tier)                             \
   register_kernel(code, with_cached_micro(Kernel{fn##_fwd_gen, density_bwd<n>, \
                                                  density_scratch<n>},          \

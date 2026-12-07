@@ -388,6 +388,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_common.cpp
   runtime/kernels/densities_lpmf.cpp
   runtime/kernels/densities_glm.cpp
+  runtime/kernels/bernoulli_glm_fused.cpp
   runtime/kernels/densities_common_b.cpp
   runtime/kernels/densities_rest.cpp
   runtime/kernels/densities_rest_b.cpp
@@ -468,6 +469,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/cse.cpp
   runtime/src/eigen_share.cpp
   runtime/src/gp_cov_fusion.cpp
+  runtime/src/bernoulli_glm_fusion.cpp
   runtime/src/target_sums.cpp
   runtime/src/graph_print.cpp
   runtime/src/partition.cpp
@@ -1563,7 +1565,8 @@ set(STANLI_TESTS
   test_executor test_recorder test_densities test_tile_calls
   test_matvec test_eigen
   test_mnc test_stan240 test_unit_seed
-  test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
+  test_eight_schools test_glm test_bernoulli_glm_fusion test_normal_glm
+  test_nuts test_walnuts
   test_model_adapter test_sampler_parity
   test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
   test_sum_accuracy

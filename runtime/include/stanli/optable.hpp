@@ -821,6 +821,11 @@ inline double logistic_slope(double u, double y) {
 // their declared integer type and has no reverse pass.
 #define STANLI_SCALAR_BINARY_INTEGER_LIST(X) X(OP_CHOOSE, choose, choose)
 
+// Ops that only graph passes emit, never lowering. They sit before the
+// accelerated list, which the executor recognizes by its first opcode.
+// OP_BERNOULLI_LOGIT_GLM_FUSED: fuse_bernoulli_glm (bernoulli_glm_fusion.hpp).
+#define STANLI_PASS_OPCODE_LIST(X) X(OP_BERNOULLI_LOGIT_GLM_FUSED)
+
 // The large-size forms of dense kernels, which call the system BLAS and
 // LAPACK in a STANLI_ACCELERATE build (stanli/dense_blas.hpp). Only
 // accelerate_dense_ops emits them, and only in that build. Last, so that the
@@ -848,6 +853,7 @@ inline double logistic_slope(double u, double y) {
   STANLI_TAIL_CDF_LIST(DENSITY)                   \
   STANLI_TAIL_INT_CDF_LIST(DENSITY)               \
   STANLI_SCALAR_UNARY_LIST(UNARY)                 \
+  STANLI_PASS_OPCODE_LIST(PLAIN)                  \
   STANLI_ACCELERATED_OPCODE_LIST(PLAIN)
 
 enum Opcode : uint16_t {

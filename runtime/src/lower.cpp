@@ -6,6 +6,7 @@
 #include "pass_util.hpp"
 #include <stanli/debug_switch.hpp>
 #include <stanli/eigen_share.hpp>
+#include <stanli/bernoulli_glm_fusion.hpp>
 #include <stanli/gp_cov_fusion.hpp>
 #include <stanli/target_sums.hpp>
 #include <stanli/execution_report.hpp>
@@ -1082,6 +1083,9 @@ void Lowering::run_passes(const std::vector<int>& roots, const PassPlan& plan) {
     const int islands = carve_islands(g, out.fills, target_terms, roots);
     trace("island", island_time, roots, PrepTrace::Extra::Regions, islands);
   }
+  // After islands, so that it sees the ops that are left, and before the
+  // accelerated opcodes. Off under STANLI_DISABLE_FUSED_BERN_GATHER.
+  fuse_bernoulli_glm(g, roots_with_terms());
   // After every pass that matches on opcodes: give the large dense ops the
   // kernels that call Accelerate. A no-op without STANLI_ACCELERATE.
   accelerate_dense_ops(g);
