@@ -62,13 +62,9 @@ bool never_merge(uint16_t oc) {
          oc == OP_ODE_ADJOINT;
 }
 
-// Whether an op whose value nothing reads can go. Lowering checked a static
-// read's immediates against the base's static length, so it cannot fail at
-// run time. A copy runs no forward of its own: its value, and any rejection,
-// come from the op it shares a primal with, which stays.
-bool droppable_if_unread(const Op& op) {
-  if (op.out2 >= 0 || op.udata != nullptr) return false;
-  if (op.primal_source >= 0 && op.primal_source != op.out) return true;
+// A read of fixed elements: no arithmetic, and lowering checked its
+// immediates against the base's static length.
+bool static_read(const Op& op) {
   switch (op.opcode) {
     case OP_INDEX:
     case OP_SLICE:
@@ -78,6 +74,16 @@ bool droppable_if_unread(const Op& op) {
     default:
       return false;
   }
+}
+
+// Whether an op whose value nothing reads can go. Lowering checked a static
+// read's immediates against the base's static length, so it cannot fail at
+// run time. A copy runs no forward of its own: its value, and any rejection,
+// come from the op it shares a primal with, which stays.
+bool droppable_if_unread(const Op& op) {
+  if (op.out2 >= 0 || op.udata != nullptr) return false;
+  if (op.primal_source >= 0 && op.primal_source != op.out) return true;
+  return static_read(op);
 }
 
 // Whether each slot's adjoint is a whole number: the slot is written once,
@@ -237,7 +243,11 @@ CseStats cse(Graph& g, std::vector<std::pair<int, std::vector<double>>>& fills,
       auto ins = table.emplace(key, i);
       if (!ins.second) {
         Op& survivor = g.ops[ins.first->second];
-        if (any_active && !merge_active) {
+        // merge_active renames an active duplicate onto the survivor, except
+        // a static read: it does no arithmetic, so a merge saves only its
+        // adjoint copy, and each reader keeping its own read keeps the read
+        // next to that reader. Its primal is shared as without merge_active.
+        if (any_active && (!merge_active || static_read(op))) {
           // Combining output adjoints before the pullback reassociates
           // arithmetic. Share only the primal, keeping source reverse order.
           op.primal_source = survivor.primal_source = survivor.out;

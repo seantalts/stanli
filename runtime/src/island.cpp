@@ -86,6 +86,24 @@ int64_t graph_op_cost(uint16_t opcode) {
   }
 }
 
+// The distribution functions (cdf, lcdf, lccdf). Program::DENSITY evaluates
+// its function twice, the value in the forward and value and partials again
+// in the generated adjoint, where the graph's kernel evaluates it once. Most
+// distribution functions evaluate a special function (an incomplete gamma or
+// beta function, erfc), and that second evaluation costs far more than the
+// dispatch the instruction saves. So these compile as a call to the graph's
+// own kernel: one evaluation, whose stashed partials serve the backward.
+bool is_distribution_function(uint16_t opcode) {
+  switch (opcode) {
+#define STANLI_CDF_CASE(opc, ...) case opc:
+    STANLI_SCALAR_CDF_LIST(STANLI_CDF_CASE)
+#undef STANLI_CDF_CASE
+    return true;
+    default:
+      return false;
+  }
+}
+
 // Whether an island instruction's rule runs once per element rather than
 // once total. Shared by Program::Instr and AdjInstr, which both carry a
 // `code` and a `len`.
@@ -560,7 +578,8 @@ struct Compiler {
         return compile_elementwise(op, Program::FMA, 0);
       default: {
         const int dc = program_density_id_by_opcode(op.opcode);
-        if (dc < 0) return compile_call(op);
+        if (dc < 0 || (is_distribution_function(op.opcode) && callable(g, op)))
+          return compile_call(op);
         if (op.n_in != program_density_arity(dc)) return false;
         int argv[kMaxDensityArgs];
         for (int k = 0; k < op.n_in; ++k) argv[k] = read_reg(op.in[k]);
