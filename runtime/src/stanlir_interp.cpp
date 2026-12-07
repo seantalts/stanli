@@ -277,6 +277,16 @@ int64_t checked_index(double raw, int64_t size) {
 
 int to_int(double x) { return static_cast<int>(x); }
 
+// A contracted multiply-add (kFmaContracted): one rounding where the
+// hardware fuses, two where it cannot, never a software fma.
+inline double contracted_fma(double a, double b, double c) {
+#if defined(__aarch64__) || defined(__FMA__)
+  return std::fma(a, b, c);
+#else
+  return a * b + c;
+#endif
+}
+
 double unary_value(UnaryOp op, uint32_t aux, double x) {
   switch (op) {
     case UnaryOp::Neg:
@@ -867,11 +877,15 @@ int32_t Exec::exec(const Op& op) {
       const int64_t la = L(a), lb = L(b), lc = L(c);
       double* yv = V(y);
       const bool mix = (TernaryOp)op.sub == TernaryOp::LogMix;
+      const bool contracted = !mix && (op.aux & kFmaContracted);
       for (int64_t n = 0, len = L(y); n < len; ++n) {
-        const double av = V(a)[la == 1 ? 0 : n], bv = V(b)[lb == 1 ? 0 : n],
-                     cv = V(c)[lc == 1 ? 0 : n];
+        double av = V(a)[la == 1 ? 0 : n], bv = V(b)[lb == 1 ? 0 : n],
+               cv = V(c)[lc == 1 ? 0 : n];
+        if (contracted && (op.aux & kFmaNegProduct)) av = -av;
+        if (contracted && (op.aux & kFmaNegAddend)) cv = -cv;
         yv[n] = mix ? special_value(STANLI_JIT_SPECIAL_LOG_MIX, av, bv, cv)
-                    : std::fma(av, bv, cv);
+                : contracted ? contracted_fma(av, bv, cv)
+                             : std::fma(av, bv, cv);
       }
       return 0;
     }
@@ -1403,9 +1417,20 @@ void Exec::exec_adj_accum(const Op& op) {
           if (cc) cc[ic] = adj[2];
           continue;
         }
-        if (ca) ca[ia] += t * V(b)[ib];
-        if (cb) cb[ib] += t * V(a)[ia];
-        if (cc) cc[ic] += t;
+        // A contracted -(a * b) + c or a * b - c negates the terms.
+        if (op.aux & kRuleNegProduct) {
+          if (ca) ca[ia] -= t * V(b)[ib];
+          if (cb) cb[ib] -= t * V(a)[ia];
+        } else {
+          if (ca) ca[ia] += t * V(b)[ib];
+          if (cb) cb[ib] += t * V(a)[ia];
+        }
+        if (cc) {
+          if (op.aux & kRuleNegAddend)
+            cc[ic] -= t;
+          else
+            cc[ic] += t;
+        }
       }
       return;
     }

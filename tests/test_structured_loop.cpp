@@ -6201,6 +6201,10 @@ static void micro_values_only_test() {
 }
 
 int main(int argc, char** argv) {
+  // This suite checks that program variants agree bit for bit, which only
+  // the strict tier promises: contracting multiply-adds (the default tier)
+  // fuses different pairs in different variants.
+  if (!std::getenv("STANLI_STRICT")) test_setenv("STANLI_STRICT", "1");
   if (argc == 2 && std::string(argv[1]) == "--forward-without-history") {
     bounded_invariant_cholesky_test();
     bounded_forward_selection_tests();

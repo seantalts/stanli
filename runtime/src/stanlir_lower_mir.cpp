@@ -621,6 +621,8 @@ class Lowerer {
 
   Module& m_;
   Builder b_;
+  // The strict tier (strict_math()), read once per lowering.
+  const bool strict_ = strict_math();
   const FunMap* funs_;
   std::vector<LiveIn> ins_;
   // An expression island's value, for its view.
@@ -2838,6 +2840,15 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
                                            : x / y;
     return known_scalar(z, false);
   }
+  // x + 0.0, 0.0 + x and x - 0.0 are x. The default tier does not keep the
+  // sign of a zero, so -0.0 + 0.0 may give -0.0; the strict tier does.
+  const auto zero = [](const Val& v) {
+    return v.known && v.scalar() && v.kv[0] == 0.0;
+  };
+  if ((op == BinaryOp::Add || op == BinaryOp::Sub) && !strict_) {
+    if (zero(b)) return to_real(a);
+    if (op == BinaryOp::Add && zero(a)) return to_real(b);
+  }
   const ValueId x = as_real(a), y = as_real(b);
   Type t = m_.type(x).size() >= m_.type(y).size() ? m_.type(x) : m_.type(y);
   t.elem = Elem::F64;
@@ -4395,6 +4406,7 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     opt.multi_sweep = multi_sweep;
     p->ad = build_reverse_ad(*m, fn, opt);
   } else {
+    if (!strict_math()) contract_fma(*m);
     layout_values(*m);
   }
   p->has_target = has_op(*m, {OpKind::TargetAdd});

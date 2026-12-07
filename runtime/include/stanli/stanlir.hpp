@@ -150,6 +150,18 @@ enum class OpKind : uint16_t {
 // UnaryOp::Log1p's aux: Stan Math's log1p, which throws a domain error for
 // x < -1. Without it (aux 0) the op is std::log1p.
 inline constexpr uint32_t kLog1pChecked = 1;
+// Op::aux of a Ternary Fma that contract_fma made from a multiply and an
+// add. An explicit fma() (aux 0) is always exactly rounded; a contracted
+// one is fused where the hardware has a fused multiply-add and computed as
+// (a * b) + c where it has none.
+inline constexpr uint32_t kFmaContracted = 1;
+// With kFmaContracted: the op is -(a * b) + c (from c - a * b) ...
+inline constexpr uint32_t kFmaNegProduct = 2;
+// ... or a * b - c (from a * b - c).
+inline constexpr uint32_t kFmaNegAddend = 4;
+// The same negations in a TernaryRule's aux (above its active bits).
+inline constexpr uint32_t kRuleNegProduct = 1u << 19;
+inline constexpr uint32_t kRuleNegAddend = 1u << 20;
 
 enum class UnaryOp : uint16_t {
   Neg,
@@ -268,7 +280,7 @@ enum class AdjMode : uint16_t {
   BinaryRule,   // (dst_a, dst_b, a, b, y, seed); aux: BinaryOp |
                 // a_active << 16 | b_active << 17; law: the op's law
   TernaryRule,  // (dst_a, dst_b, dst_c, a, b, c, y, seed); aux: TernaryOp |
-                // active bits << 16..18
+                // active bits << 16..18 | kRuleNegProduct | kRuleNegAddend
   ReduceRule,   // (dst, x, y, seed); aux: ReduceOp
   Count_
 };
@@ -719,6 +731,16 @@ void run_cleanup_passes(Module& m, uint32_t fn_idx);
 // does the same for the functions that it generates.
 void coalesce_versions(Module& m, uint32_t fn_idx);
 // Assigns IrFrame::vals offsets to every value of the module.
+// Whether the strict numeric tier is on (STANLI_STRICT=1): CmdStan's order
+// of evaluation, so no multiply-add contraction (TESTING.md, three tiers).
+bool strict_math();
+// Turns each multiply whose only use is an add or subtract in the same
+// region into a contracted Fma (kFmaContracted). Every pipeline runs it
+// once, unless strict_math(), after cleanup and before AD, version
+// coalescing and layout, so a values-only forward fuses the same pairs as
+// the gradient's.
+void contract_fma(Module& m);
+// Lays out the values.
 void layout_values(Module& m);
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt = {});
 std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,

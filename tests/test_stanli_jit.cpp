@@ -2116,6 +2116,59 @@ void test_chunks() {
   }
 }
 
+// Whether the JIT fuses a contracted multiply-add: aarch64 always, x86-64
+// when the CPU has FMA and AVX (lower.rs makes the same check).
+bool jit_fuses_fma() {
+#if defined(__aarch64__)
+  return true;
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  return __builtin_cpu_supports("fma") && __builtin_cpu_supports("avx");
+#else
+  return false;
+#endif
+}
+
+// Ternary Fma: an explicit fma (aux 0) and the contracted forms a*b + c,
+// c - a*b and a*b - c (stanlir.hpp kFmaContracted, kFmaNegProduct,
+// kFmaNegAddend). The operands make the fused and the two-rounding results
+// differ: a*b = 1 - 2^-60 rounds to 1.
+void test_contracted_fma() {
+  Slr1Builder b;
+  const uint32_t fn = b.begin_function();
+  const uint32_t a = b.arg(vec(3), 0);
+  const uint32_t x = b.arg(scalar(), 3);
+  const uint32_t c = b.arg(vec(3), 4);
+  const uint32_t aux[4] = {0, 1, 1 | 2, 1 | 4};
+  uint32_t y[4];
+  for (int k = 0; k < 4; ++k)
+    y[k] = b.emit1(kTernary, 0, {a, x, c}, vec(3), aux[k]);
+  b.entries[STANLI_JIT_ENTRY_FWD] = fn;
+  Jit j;
+  CHECK_EQ_I(compile(j, b.serialize()), 0);
+  if (j.rc != 0) return;
+  Machine m(b);
+  const double e = std::ldexp(1.0, -30);
+  const std::vector<double> as = {1 + e, 2.5, -(1 + e)};
+  const double xv = 1 - e;
+  const std::vector<double> cs = {-1.0, 0.25, 1.0};
+  std::vector<double> data = as;
+  data.push_back(xv);
+  data.insert(data.end(), cs.begin(), cs.end());
+  m.set_data(data);
+  CHECK_EQ_I(run(j, m), 0);
+  const bool fuse = jit_fuses_fma();
+  const auto mad = [&](double p, double q, double r) {
+    return fuse ? std::fma(p, q, r) : p * q + r;
+  };
+  for (int n = 0; n < 3; ++n) {
+    CHECK_BITS(m.v(y[0], n), std::fma(as[n], xv, cs[n]));
+    CHECK_BITS(m.v(y[1], n), mad(as[n], xv, cs[n]));
+    CHECK_BITS(m.v(y[2], n), mad(-as[n], xv, cs[n]));
+    CHECK_BITS(m.v(y[3], n), mad(as[n], xv, -cs[n]));
+  }
+  if (fuse) CHECK_BITS(m.v(y[1], 0), -std::ldexp(1.0, -60));
+}
+
 void test_guards() {
   struct Case {
     std::function<void(Slr1Builder&)> build;
@@ -2424,7 +2477,7 @@ void test_adjoints() {
   const uint32_t idx = b.kvec({2, 0, 2}, kI32);
   // One cell per destination value; distinct values so updates don't mix.
   std::vector<uint32_t> dst;
-  for (int k = 0; k < 16; ++k) dst.push_back(b.value(vec(6)));
+  for (int k = 0; k < 18; ++k) dst.push_back(b.value(vec(6)));
   const uint32_t ds = b.value(scalar());
   b.adj(aWhole, {dst[0], t});
   b.adj(aWhole, {ds, t});  // scalar dst sums in order
@@ -2444,6 +2497,12 @@ void test_adjoints() {
   b.adj(aReduceRule, {dst[14], x, b.konst(3.0), s}, 1 /*Max*/);
   b.adj(aTernaryRule, {dst[15], ds, dst[15], x, s, y, b.konst(0.0), t},
         0 | (1u << 16) | (1u << 18));
+  // The rules of a contracted c - a*b and a*b - c (kRuleNegProduct,
+  // kRuleNegAddend).
+  b.adj(aTernaryRule, {dst[16], ds, dst[16], x, s, y, b.konst(0.0), t},
+        0 | (1u << 16) | (1u << 18) | (1u << 19));
+  b.adj(aTernaryRule, {dst[17], ds, dst[17], x, s, y, b.konst(0.0), t},
+        0 | (1u << 16) | (1u << 18) | (1u << 20));
   std::vector<uint32_t> all = dst;
   all.push_back(ds);
   b.cells(fn, all);
@@ -2498,6 +2557,10 @@ void test_adjoints() {
   for (int n = 0; n < 6; ++n) {
     C(dst[15], n) += ts[n] * 1.5;  // a: t * b (b is inactive)
     C(dst[15], n) += ts[n];        // c
+    C(dst[16], n) -= ts[n] * 1.5;
+    C(dst[16], n) += ts[n];
+    C(dst[17], n) += ts[n] * 1.5;
+    C(dst[17], n) -= ts[n];
   }
   int bad = 0;
   for (size_t k = 0; k < want.size(); ++k)
@@ -3181,6 +3244,7 @@ int main(int argc, char** argv) {
   test_empty_output_adjoint();
   test_large_function();
   test_chunks();
+  test_contracted_fma();
   test_guards();
   test_tape();
   test_containers();

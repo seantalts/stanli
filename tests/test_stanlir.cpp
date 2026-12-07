@@ -2,6 +2,7 @@
 // SLR1 header. Each case checks gradients against an exact reference (a
 // hand-differentiated recurrence or a closed form) and against central
 // finite differences of the plain log density.
+#include "env_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/stanli_jit.h>
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -659,6 +661,85 @@ void test_expm1_pullback_reads_x() {
   check_fd("expm1 chain", *r, {-2.0});
 }
 
+// Multiply-add contraction (contract_fma) on a loop-carried value, in all
+// three forms:
+//   y = th; three trips of { y = y*a + d; y = y - a*d; y = a*y - d }
+//   target += y
+// The plain and Fwd functions fuse the same three pairs, so a values-only
+// forward gives the gradient's bits. STANLI_STRICT=1 fuses none.
+void test_fma_contraction() {
+  const auto build = [] {
+    return make([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId a = b.param(Type::scalar());
+      const ValueId d = b.param(Type::scalar());
+      const auto y = b.for_loop(
+          b.constant_i32(0), b.constant_i32(2), {th},  // three trips
+          [&](ValueId, const std::vector<ValueId>& c) {
+            ValueId v =
+                b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, c[0], a), d);
+            v = b.binary(BinaryOp::Sub, v, b.binary(BinaryOp::Mul, a, d));
+            v = b.binary(BinaryOp::Sub, b.binary(BinaryOp::Mul, a, v), d);
+            return std::vector<ValueId>{v};
+          });
+      b.target_add(y[0]);
+    });
+  };
+  const auto fmas = [](const Model& M, uint32_t fn) {
+    return count_kind(M.m, M.m.functions[fn].body, OpKind::Ternary);
+  };
+  const std::vector<double> x = {0.7, 1.0 + std::ldexp(1.0, -30), -0.4};
+  // The reference, fused as the interpreter fuses, with forward-mode
+  // derivatives in (th, a, d).
+  const auto reference = [&](bool fuse, double* g) {
+    const auto mad = [&](double p, double q, double r) {
+      return fuse ? std::fma(p, q, r) : p * q + r;
+    };
+    const double a = x[1], d = x[2];
+    double y = x[0], dy[3] = {1, 0, 0};
+    for (int i = 0; i < 3; ++i) {
+      const double y1 = mad(y, a, d);
+      const double d1[3] = {dy[0] * a, dy[1] * a + y, dy[2] * a + 1};
+      const double y2 = mad(-a, d, y1);
+      const double d2[3] = {d1[0], d1[1] - d, d1[2] - a};
+      y = mad(a, y2, -d);
+      dy[0] = a * d2[0];
+      dy[1] = a * d2[1] + y2;
+      dy[2] = a * d2[2] - 1;
+    }
+    for (int k = 0; k < 3; ++k) g[k] = dy[k];
+    return y;
+  };
+#if defined(__aarch64__) || defined(__FMA__)
+  const bool fuse = true;
+#else
+  const bool fuse = false;
+#endif
+  for (bool strict : {false, true}) {
+    if (strict)
+      test_setenv("STANLI_STRICT", "1");
+    else
+      test_unsetenv("STANLI_STRICT");
+    const auto M = build();
+    const std::string at = strict ? "strict fma " : "fma ";
+    const int want = strict ? 0 : 3;
+    expect_eq(at + "plain count", fmas(*M, M->lp), want);
+    expect_eq(at + "Fwd count", fmas(*M, M->ad.fwd_fn), want);
+    auto r = runner(*M);
+    double g_want[3];
+    const double lp_want = reference(fuse && !strict, g_want);
+    double lp = 0;
+    const std::vector<double> g = gradient(*r, x, &lp);
+    expect_ulp(at + "lp", lp, lp_want, 0);
+    expect_ulp(at + "values-only lp", r->forward_double(x.data()), lp, 0);
+    for (int k = 0; k < 3; ++k)
+      expect_close(at + "grad[" + std::to_string(k) + "]", g[k], g_want[k],
+                   1e-13);
+    check_fd(at + "fd", *r, x);
+  }
+  test_unsetenv("STANLI_STRICT");
+}
+
 void test_select_negative_zero() {
   for (int taken = 0; taken < 2; ++taken) {
     auto M = make(
@@ -1134,6 +1215,7 @@ int main() {
       {"errors", test_errors},
       {"static_var_activity", test_static_var_activity},
       {"expm1_pullback_reads_x", test_expm1_pullback_reads_x},
+      {"fma_contraction", test_fma_contraction},
       {"select_negative_zero", test_select_negative_zero},
       {"duplicate_indices", test_duplicate_indices},
       {"kernel_scratch_in_loop", test_kernel_scratch_in_loop},

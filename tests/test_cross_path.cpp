@@ -15,6 +15,7 @@
 // swallowing a regression is the floors at the bottom: the number of
 // fixtures that drive, the number that reach each engine, and the number
 // each configuration changes.
+#include "env_helpers.hpp"
 #include "cross_path.hpp"
 
 #include <stanli/mir.hpp>
@@ -147,6 +148,10 @@ void ledger_rule_tests() {
 }  // namespace
 
 int main() {
+  // This suite checks that program variants agree bit for bit, which only
+  // the strict tier promises: contracting multiply-adds (the default tier)
+  // fuses different pairs in different variants.
+  if (!std::getenv("STANLI_STRICT")) test_setenv("STANLI_STRICT", "1");
   using namespace stanli;
   namespace fs = std::filesystem;
 

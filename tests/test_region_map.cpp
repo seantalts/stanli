@@ -2557,6 +2557,10 @@ void test_budget_fallback_sums_accurately() {
 }  // namespace region_map_test
 
 int main() {
+  // This suite checks that program variants agree bit for bit, which only
+  // the strict tier promises: contracting multiply-adds (the default tier)
+  // fuses different pairs in different variants.
+  if (!std::getenv("STANLI_STRICT")) test_setenv("STANLI_STRICT", "1");
   using namespace region_map_test;
   test_same_executor_two_points();
   test_short_loops_map();

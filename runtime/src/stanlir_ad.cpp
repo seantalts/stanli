@@ -37,6 +37,7 @@
 #include <stanli/stanlir.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -841,6 +842,89 @@ uint32_t storage_root(const Module& m, uint32_t v) {
   return v;
 }
 }  // namespace
+
+bool strict_math() {
+  const char* v = std::getenv("STANLI_STRICT");
+  return v && *v && std::strcmp(v, "0") != 0;
+}
+
+void contract_fma(Module& m) {
+  // Moving a multiply to its add is safe because every value has its own
+  // storage here: AD and version coalescing, which share storage, run later.
+  for (size_t v = 0; v < m.storage_of.size(); ++v)
+    if (m.storage_of[v] != v)
+      throw std::logic_error("StanLIR: contract_fma after storage sharing");
+  // Uses of each value by the ops that regions run, plus function results.
+  std::vector<uint32_t> uses(m.types.size(), 0);
+  for (const Region& r : m.regions)
+    for (uint32_t oi : r.ops)
+      for (int k = 0; k < m.ops[oi].n_in; ++k) ++uses[m.in(m.ops[oi], k).v];
+  for (const Function& f : m.functions)
+    for (ValueId r : f.results) ++uses[r.v];
+  const auto real = [&](ValueId v) { return m.type(v).elem == Elem::F64; };
+  const auto is_mul = [&](const Op& op) {
+    return op.kind == OpKind::Binary && op.sub == (uint16_t)BinaryOp::Mul &&
+           op.n_in == 2 && op.n_out == 1;
+  };
+  std::vector<uint32_t> def_pos(m.types.size(), kNone);
+  for (Region& r : m.regions) {
+    // The position in r.ops of each multiply that r defines.
+    for (uint32_t i = 0; i < r.ops.size(); ++i) {
+      const Op& op = m.ops[r.ops[i]];
+      if (is_mul(op)) def_pos[m.out(op).v] = i;
+    }
+    std::vector<uint8_t> fused(r.ops.size(), 0);
+    bool any = false;
+    for (uint32_t i = 0; i < r.ops.size(); ++i) {
+      const Op add = m.ops[r.ops[i]];
+      const bool is_add = add.sub == (uint16_t)BinaryOp::Add;
+      if (add.kind != OpKind::Binary || add.n_in != 2 || add.n_out != 1 ||
+          (!is_add && add.sub != (uint16_t)BinaryOp::Sub) || add.law != 0 ||
+          !real(m.out(add)))
+        continue;
+      // The operand that a single-use multiply of this region defines
+      // earlier (the first such for an add, either for a subtract).
+      int which = -1;
+      for (int k = 0; k < 2 && which < 0; ++k) {
+        const ValueId v = m.in(add, k);
+        const uint32_t at = def_pos[v.v];
+        if (at == kNone || at >= i || fused[at] || uses[v.v] != 1) continue;
+        const Op& mul = m.ops[r.ops[at]];
+        if (mul.law == 0 && real(v) && real(m.in(mul, 0)) && real(m.in(mul, 1)))
+          which = k;
+      }
+      if (which < 0) continue;
+      const ValueId prod = m.in(add, which);
+      const uint32_t at = def_pos[prod.v];
+      const Op& mul = m.ops[r.ops[at]];
+      const ValueId a = m.in(mul, 0), b = m.in(mul, 1);
+      const ValueId c = m.in(add, 1 - which);
+      // a*b - c = fma(a, b, -c) and c - a*b = fma(-a, b, c); aux carries
+      // the negations, which are exact.
+      uint32_t aux = kFmaContracted;
+      if (!is_add) aux |= which == 0 ? kFmaNegAddend : kFmaNegProduct;
+      Op& fma = m.ops[r.ops[i]];
+      fma.kind = OpKind::Ternary;
+      fma.sub = (uint16_t)TernaryOp::Fma;
+      fma.aux = aux;
+      fma.n_in = 3;
+      fma.first_in = (uint32_t)m.operands.size();
+      m.operands.push_back(a);
+      m.operands.push_back(b);
+      m.operands.push_back(c);
+      fused[at] = 1;
+      any = true;
+    }
+    // Forget this region's positions and drop the fused multiplies.
+    for (uint32_t oi : r.ops)
+      if (is_mul(m.ops[oi])) def_pos[m.out(m.ops[oi]).v] = kNone;
+    if (!any) continue;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < r.ops.size(); ++i)
+      if (!fused[i]) r.ops[n++] = r.ops[i];
+    r.ops.resize(n);
+  }
+}
 
 void layout_values(Module& m) {
   const size_t nv = m.types.size();
@@ -1937,9 +2021,12 @@ void ReverseAd::gen_op(uint32_t oi, ValueMap& map) {
       return;
     }
     case OpKind::Ternary: {
-      const uint32_t aux = (uint32_t)op.sub | (act(in(0)) ? 1u << 16 : 0u) |
-                           (act(in(1)) ? 1u << 17 : 0u) |
-                           (act(in(2)) ? 1u << 18 : 0u);
+      const bool fma = op.sub == (uint16_t)TernaryOp::Fma;
+      const uint32_t aux =
+          (uint32_t)op.sub | (act(in(0)) ? 1u << 16 : 0u) |
+          (act(in(1)) ? 1u << 17 : 0u) | (act(in(2)) ? 1u << 18 : 0u) |
+          (fma && (op.aux & kFmaNegProduct) ? kRuleNegProduct : 0u) |
+          (fma && (op.aux & kFmaNegAddend) ? kRuleNegAddend : 0u);
       accum(AdjMode::TernaryRule,
             {in(0), in(1), in(2), P(in(0)), P(in(1)), P(in(2)), y, seed}, aux,
             op.law);
@@ -2193,6 +2280,7 @@ AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
     run_cleanup_passes(m, fn_idx);
   else
     compute_activity(m, fn_idx);
+  if (!strict_math()) contract_fma(m);
   ReverseAd ad(m, fn_idx, opt);
   return ad.run();
 }

@@ -18,7 +18,7 @@ a result is checked against, the changes that it allows, and its gate.
 
 | tier | checked against | allows | gate | status |
 | --- | --- | --- | --- | --- |
-| `strict` | CmdStan's value, computed in CmdStan's order | nothing that moves a value more than 10 ULP from CmdStan | [the rule](#the-rule): 10 ULP from CmdStan, or the ledger's bound | CI enforces it on the shipped build today. There is no switch for it yet, because the default build meets it. |
+| `strict` | CmdStan's value, computed in CmdStan's order | nothing that moves a value more than 10 ULP from CmdStan | [the rule](#the-rule): 10 ULP from CmdStan, or the ledger's bound | CI enforces it on the shipped build today. `STANLI_STRICT=1` in the environment selects it at run time (see [multiply-add contraction](#multiply-add-contraction)). |
 | `default` | the true value, from an 80-digit evaluation ([`tools/hp`](tools/hp/README.md)) | any change that keeps every value within the gate: FMA, vectorized or blocked reductions, SIMD kernels, reassociation and other algebraic rewrites | [the default gate](#the-default-tier) | defined here and executable in [`tools/hp/contract.py`](tools/hp/contract.py); CI does not run it yet |
 | `fast` | CmdStan's value, and the true value | approximate transcendental functions and closed forms over observations | [fast mode](#fast-mode): 1e-12 relative error, and the sampling checks | opt-in, `--fast-math` |
 
@@ -233,7 +233,25 @@ not compared results across CPU models, so the same bits on every CPU of a
 platform is not measured, and not promised.
 
 The strict tier uses CmdStan's order, with no FMA contraction
-(`-ffp-contract=off`) and no kernels of stanli's own chosen at run time. The
+(`-ffp-contract=off`) and no kernels of stanli's own chosen at run time.
+
+<a id="multiply-add-contraction"></a>
+
+**Multiply-add contraction.** In the default tier, StanLIR turns a multiply
+whose only use is an add or a subtract in the same region into one fused
+multiply-add: `a*b + c`, `c - a*b` and `a*b - c`. It contracts once per
+program, after cleanup and before AD, so a values-only evaluation and a
+gradient evaluation fuse the same pairs and give the same bits. The JIT
+fuses on aarch64, and on x86-64 when the CPU has FMA and AVX. The
+interpreter fuses when the compiler targets FMA (`__aarch64__` or
+`__FMA__`); otherwise both compute `(a*b) + c` with two roundings, never
+with a software `fma`. A baseline x86-64 build on an FMA CPU therefore gives
+different bits in the interpreter and the JIT. Lowering also folds `x + 0.0`
+and `x - 0.0` to `x`, so the default tier does not keep the sign of a zero
+there. `STANLI_STRICT=1` turns both off. The test suites that compare
+program variants bit for bit (`test_cross_path`, `test_region_map`,
+`test_stanlir_loops`, `test_structured_loop`, `test_ode_prog`) set it unless
+the environment already sets `STANLI_STRICT`. The
 same caveats about libm and the system BLAS apply. On other operating systems,
 results can differ wherever the libms differ. To reproduce a run bit for bit,
 use the same build on the same machine.

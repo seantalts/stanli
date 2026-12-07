@@ -2276,6 +2276,7 @@ bool run_probe(PlanInfo& info, const Analysis& an, bool values_only,
   Lowerer lower(info, &an, Mode::Probe, m, opt, nullptr, &rec, nullptr, nullptr,
                 &data);
   const uint32_t fn = lower.build();
+  if (!strict_math()) contract_fma(m);
   coalesce_versions(m, fn);
   layout_values(m);
   // Copy the data-only imports where bind_imports placed them, in order.
@@ -2446,6 +2447,7 @@ std::unique_ptr<LoopProgram> build_loop_program(
     emit_diagnostic("lowered:\n" + dump_function(prog->m, prog->primal_fn));
   if (kind != LoopProgramKind::Gradient) {
     run_cleanup_passes(prog->m, prog->primal_fn);
+    if (!strict_math()) contract_fma(prog->m);
     coalesce_versions(prog->m, prog->primal_fn);
     layout_values(prog->m);
     if (options.dump)

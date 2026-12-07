@@ -1763,6 +1763,10 @@ static void kalman_tests() {
 }
 
 int main() {
+  // This suite checks that program variants agree bit for bit, which only
+  // the strict tier promises: contracting multiply-adds (the default tier)
+  // fuses different pairs in different variants.
+  if (!std::getenv("STANLI_STRICT")) test_setenv("STANLI_STRICT", "1");
   test_unsetenv("STANLI_NO_LOOP_TABLES");
   test_unsetenv("STANLI_NO_LOOP_NATIVE_SCALARS");
   test_unsetenv("STANLI_STRUCTURED_LOOP_DIAGNOSTICS");

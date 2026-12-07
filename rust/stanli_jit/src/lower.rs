@@ -182,6 +182,15 @@ mod adj {
 
 // TernaryOp.
 const TERNARY_FMA: u16 = 0;
+/// Op::aux bits of a contracted Fma (stanlir.hpp kFmaContracted,
+/// kFmaNegProduct, kFmaNegAddend).
+const FMA_CONTRACTED: u32 = 1;
+const FMA_NEG_PRODUCT: u32 = 2;
+const FMA_NEG_ADDEND: u32 = 4;
+/// The same negations in a TernaryRule's aux (kRuleNegProduct,
+/// kRuleNegAddend).
+const RULE_NEG_PRODUCT: u32 = 1 << 19;
+const RULE_NEG_ADDEND: u32 = 1 << 20;
 const TERNARY_LOG_MIX: u16 = 1;
 /// stanli_jit_special_id
 const SPECIAL_LOG_MIX: i64 = 4;
@@ -268,10 +277,13 @@ fn make_isa(opt: &Options) -> Result<Target, Fail> {
         .map_err(|e| cg(format!("no Cranelift backend for {triple}: {e}")))?;
     #[allow(unused_mut)]
     let mut native_round = true;
+    #[allow(unused_mut)]
+    let mut native_fma = cfg!(target_arch = "aarch64");
     #[cfg(target_arch = "x86_64")]
     {
         // The baseline is SSE2. Enable SSE3-4.2 only when this CPU has
-        // them; never AVX or FMA, so results never depend on the host.
+        // them. FMA (with the AVX encoding it needs) is on when the CPU has
+        // it, for contracted multiply-adds; other code never uses AVX.
         let has = [
             ("has_sse3", std::is_x86_feature_detected!("sse3")),
             ("has_ssse3", std::is_x86_feature_detected!("ssse3")),
@@ -282,12 +294,14 @@ fn make_isa(opt: &Options) -> Result<Target, Fail> {
             ib.set(name, if on { "true" } else { "false" })
                 .map_err(|e| cg(format!("setting {name}: {e}")))?;
         }
-        for name in ["has_avx", "has_avx2", "has_fma"] {
-            ib.set(name, "false")
+        let fma = std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("avx");
+        for (name, on) in [("has_avx", fma), ("has_avx2", false), ("has_fma", fma)] {
+            ib.set(name, if on { "true" } else { "false" })
                 .map_err(|e| cg(format!("setting {name}: {e}")))?;
         }
         // Without SSE4.1, Cranelift lowers rounding to a libcall.
         native_round = has[2].1;
+        native_fma = fma;
     }
     let isa = ib
         .finish(flags)
@@ -295,7 +309,7 @@ fn make_isa(opt: &Options) -> Result<Target, Fail> {
     Ok(Target {
         isa,
         native_round,
-        native_fma: cfg!(target_arch = "aarch64"),
+        native_fma,
         peel: opt.opt_level > 0,
     })
 }
@@ -2443,7 +2457,13 @@ impl<'a, 'b> Lower<'a, 'b> {
                 if o.sub != TERNARY_FMA && o.sub != TERNARY_LOG_MIX {
                     return bad(oi, o, format!("unknown ternary op {}", o.sub));
                 }
-                if o.sub == TERNARY_FMA && !self.native_fma {
+                // A contracted Fma fuses where the target has the
+                // instruction and is (a * b) + c where it has none; an
+                // explicit fma() must round once.
+                let contracted = o.sub == TERNARY_FMA && o.aux & FMA_CONTRACTED != 0;
+                let neg_product = contracted && o.aux & FMA_NEG_PRODUCT != 0;
+                let neg_addend = contracted && o.aux & FMA_NEG_ADDEND != 0;
+                if o.sub == TERNARY_FMA && !contracted && !self.native_fma {
                     return unsupported(
                         oi,
                         o,
@@ -2451,6 +2471,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                          baseline has none and std::fma has no callout",
                     );
                 }
+                let fuse = self.native_fma;
                 let (a, b, c, y) = (
                     self.m.input(o, 0),
                     self.m.input(o, 1),
@@ -2462,13 +2483,22 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let (la, lb, lc) = (self.len(a), self.len(b), self.len(c));
                 let (am, bm, cm, ym) = (self.vm(a), self.vm(b), self.vm(c), self.vm(y));
                 self.each(n, &mut |l, i| {
-                    let x = l.ld(am, bix(la, i));
+                    let mut x = l.ld(am, bix(la, i));
                     let z = l.ld(bm, bix(lb, i));
-                    let w = l.ld(cm, bix(lc, i));
+                    let mut w = l.ld(cm, bix(lc, i));
+                    if neg_product {
+                        x = l.b.ins().fneg(x);
+                    }
+                    if neg_addend {
+                        w = l.b.ins().fneg(w);
+                    }
                     let r = if o.sub == TERNARY_LOG_MIX {
                         l.call_value(fns::SPECIAL_VALUE, SPECIAL_LOG_MIX, &[x, z, w])
-                    } else {
+                    } else if fuse {
                         l.b.ins().fma(x, z, w)
+                    } else {
+                        let p = l.b.ins().fmul(x, z);
+                        l.b.ins().fadd(p, w)
                     };
                     l.st(ym, i, r);
                     Ok(())
@@ -4504,6 +4534,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 if top != TERNARY_FMA && top != TERNARY_LOG_MIX {
                     return bad(oi, o, "unknown ternary op");
                 }
+                let neg_product = o.aux & RULE_NEG_PRODUCT != 0;
+                let neg_addend = o.aux & RULE_NEG_ADDEND != 0;
                 let (a, b, c) = (self.m.input(o, 3), self.m.input(o, 4), self.m.input(o, 5));
                 let seed = self.m.input(o, 7);
                 let n = self.len(seed);
@@ -4555,18 +4587,27 @@ impl<'a, 'b> Lower<'a, 'b> {
                         }
                         return Ok(());
                     }
+                    // A contracted -(a * b) + c or a * b - c negates the
+                    // terms; c + (-x) rounds like c - x.
                     if let Some(ca) = cells[0] {
                         let bv = l.ld(bm, ib);
-                        let x = l.b.ins().fmul(t, bv);
+                        let mut x = l.b.ins().fmul(t, bv);
+                        if neg_product {
+                            x = l.b.ins().fneg(x);
+                        }
                         l.acc(ca, ia, x);
                     }
                     if let Some(cb) = cells[1] {
                         let av = l.ld(am, ia);
-                        let x = l.b.ins().fmul(t, av);
+                        let mut x = l.b.ins().fmul(t, av);
+                        if neg_product {
+                            x = l.b.ins().fneg(x);
+                        }
                         l.acc(cb, ib, x);
                     }
                     if let Some(cc) = cells[2] {
-                        l.acc(cc, bix(lc, i), t);
+                        let x = if neg_addend { l.b.ins().fneg(t) } else { t };
+                        l.acc(cc, bix(lc, i), x);
                     }
                     Ok(())
                 })?;
