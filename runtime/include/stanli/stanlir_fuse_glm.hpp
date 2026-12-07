@@ -115,10 +115,23 @@ FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
                                            int64_t N);
 
 // ---- the graph pass --------------------------------------------------------
+// What pass_fuse_glm_gather emits for a site.
+enum class FusedGlmForm : uint8_t {
+  // One CallKernel of OP_FUSED_GLM_GATHER, as the graph pass emits: the
+  // interpreter and WebAssembly run its blocked kernel.
+  Kernel,
+  // A StanLIR For loop over the rows (build_fused_glm_module's), for the
+  // JIT. Taken only where it applies (see pass_fuse_glm_gather); other
+  // sites get the kernel form.
+  Loop,
+};
+
 struct FuseGlmOptions {
   bool enabled = true;
   // Print one line per fused site to stderr.
   bool diagnostics = false;
+  // pass_fuse_glm_gather only.
+  FusedGlmForm form = FusedGlmForm::Kernel;
 };
 
 // The options the environment selects: STANLI_DISABLE_FUSED_GLM=1 (a
@@ -192,6 +205,31 @@ struct FusedGlmModule {
   std::vector<ir::LiveIn> ins;
 };
 FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec);
+
+// ---- the StanLIR pass ------------------------------------------------------
+// fuse_glm_gather on StanLIR, in function fn (before AD; Fwd, Bwd and Jvp
+// functions are left alone). A site is a CallKernel of one of the four GLM
+// kernels with the graph pass's conditions on its shapes and mode. Its
+// alpha may come from a For loop over the rows, as lowering emits brms's
+//   for (n in 1:N) mu[n] += r_1[J_1[n]] * Z_1[n] (+ r_2[J_2[n]] * Z_2[n]);
+// with the terms added by Add or a contracted Fma, in the shapes
+// B + T1, B + (T1 + T2) and (B + T1) + T2, where B is the loop's initial
+// vector, each T is r[J[n]] or r[J[n]] * Z with Z a scalar or Z[n], and r
+// and Z come from outside the loop. J must be known at compile time (built
+// from constants and the index) and in range for r, and every other op of
+// the loop body must be an index check that cannot fail; the loop's result
+// must have no other reader. The loop then goes, and the fused site reads
+// its parts. A site whose alpha does not match fuses with no gathers, with
+// alpha as its base. The kernel form adds the terms in the fused kernel's
+// order and the loop form in build_fused_glm_module's, so neither gives the
+// GLM op's bits: neither form is for the strict tier. The loop form applies
+// without propto, when the GLM's value goes only to a TargetAdd with no
+// effect between them, X is a matrix and Stan Math accepts the integer
+// outcomes. Like build_fused_glm_module it does not repeat Stan Math's
+// checks for non-finite X, alpha or beta, which the kernel form keeps.
+// Returns the number of sites fused.
+int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
+                         const FuseGlmOptions& options);
 
 // ---- StanLIR loop vectorization --------------------------------------------
 struct VectorizeStats {

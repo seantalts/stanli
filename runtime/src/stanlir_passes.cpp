@@ -2388,6 +2388,211 @@ void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Per-trip data tables
+
+namespace {
+
+// An op that only moves or indexes integers and data: tabling a value that
+// only such ops compute saves nothing.
+bool table_cheap(const Op& op) {
+  switch (op.kind) {
+    case OpKind::Const:
+    case OpKind::Extract:
+    case OpKind::Cast:
+    case OpKind::CheckIndex:
+      return true;
+    case OpKind::Binary:
+      return (BinaryOp)op.sub == BinaryOp::IAdd ||
+             (BinaryOp)op.sub == BinaryOp::ISub ||
+             (BinaryOp)op.sub == BinaryOp::IMul;
+    default:
+      return false;
+  }
+}
+
+// One For loop's tables; returns the number of values tabled.
+int table_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
+               const PassOptions& opt, int64_t* cap_doubles, int64_t cap_evals,
+               PassStats* st) {
+  const FnInfo I = analyze(m, fn_idx);
+  const Op fo = m.ops[for_oi];
+  int64_t lo = 0, hi = 0;
+  if (!for_bounds(m, I, fo, &lo, &hi) || hi <= lo) return 0;
+  const int64_t T = hi - lo + 1;
+  const uint32_t body = fo.first_region;
+  const Region& R = m.regions[body];
+  if (R.args.empty()) return 0;
+  const ValueId iv = R.args[0];
+  const double* data = opt.data_ptr;
+  int64_t data_size = opt.data_size;
+  if (!data && !m.data_pool.empty()) {
+    data = m.data_pool.data();
+    data_size = (int64_t)m.data_pool.size();
+  }
+
+  // 1: the same at every trip (constants, data); 2: data that depends on
+  // the trip. Values defined outside the body count only when a Const or a
+  // data Arg defines them.
+  vector<uint8_t> kind(m.types.size(), 0);
+  vector<uint32_t> sources;
+  std::unordered_set<uint32_t> source_set;
+  kind[iv.v] = 2;
+  const auto outside = [&](ValueId v) -> uint8_t {
+    const uint32_t d = I.def(v);
+    if (d == kNone || I.within(I.op_region[d], body)) return 0;
+    const Op& op = m.ops[d];
+    const bool ok =
+        op.kind == OpKind::Const || (op.kind == OpKind::Arg && data &&
+                                     (int64_t)op.aux + len(m, v) <= data_size);
+    if (!ok) return 0;
+    if (source_set.insert(d).second) sources.push_back(d);
+    return 1;
+  };
+  vector<uint32_t> cone;  // data-only ops of the body, in order
+  for (uint32_t oi : R.ops) {
+    const Op& op = m.ops[oi];
+    if (op.n_regions != 0 || op.kind == OpKind::Yield ||
+        (op.kind != OpKind::CheckIndex && !pure_kind(m, op)))
+      continue;
+    uint8_t k = 1;
+    for (int j = 0; j < op.n_in && k; ++j) {
+      const ValueId v = m.in(op, j);
+      const uint8_t kv = kind[v.v] ? kind[v.v] : outside(v);
+      k = kv ? std::max(k, kv) : 0;
+    }
+    if (!k) continue;
+    for (int j = 0; j < op.n_out; ++j) kind[m.out(op, j).v] = k;
+    cone.push_back(oi);
+  }
+  // The values that the trip's other work reads: a scalar that depends on
+  // the trip and is computed by more than indexing.
+  const auto body_def = [&](ValueId v) {
+    const uint32_t d = I.def(v);
+    return d != kNone && I.op_region[d] == body ? d : kNone;
+  };
+  std::unordered_set<uint32_t> in_cone(cone.begin(), cone.end());
+  vector<ValueId> frontier;
+  std::unordered_set<uint32_t> seen;
+  for (uint32_t oi : R.ops) {
+    if (in_cone.count(oi)) continue;
+    for (ValueId v : all_reads(m, m.ops[oi])) {
+      const uint32_t d = body_def(v);
+      if (d == kNone || !in_cone.count(d) || kind[v.v] != 2 || len(m, v) != 1 ||
+          m.type(v).elem == Elem::I1 || !seen.insert(v.v).second)
+        continue;
+      frontier.push_back(v);
+    }
+  }
+  // Keep the values whose computation does more than index.
+  vector<ValueId> tabled;
+  for (ValueId y : frontier) {
+    bool work = false;
+    vector<ValueId> stack{y};
+    std::unordered_set<uint32_t> visited;
+    while (!stack.empty() && !work) {
+      const ValueId v = stack.back();
+      stack.pop_back();
+      const uint32_t d = body_def(v);
+      if (d == kNone || !visited.insert(d).second) continue;
+      if (!table_cheap(m.ops[d])) work = true;
+      for (int j = 0; j < m.ops[d].n_in; ++j)
+        stack.push_back(m.in(m.ops[d], j));
+    }
+    if (work) tabled.push_back(y);
+  }
+  if (tabled.empty()) return 0;
+  if (T * (int64_t)tabled.size() > *cap_doubles ||
+      T * (int64_t)cone.size() > cap_evals)
+    return 0;
+
+  // Run the data-only ops once per trip, with the index as a constant.
+  vector<vector<double>> table(tabled.size(), vector<double>((size_t)T));
+  {
+    const double first = (double)lo;
+    const uint32_t iv_op = const_op_for(m, iv, &first);
+    const uint32_t iv_at = m.ops[iv_op].aux;
+    vector<uint32_t> run{iv_op};
+    run.insert(run.end(), sources.begin(), sources.end());
+    run.insert(run.end(), cone.begin(), cone.end());
+    FoldEvaluator ev(m, data);
+    for (int64_t t = 0; t < T; ++t) {
+      m.pool[iv_at] = (double)(lo + t);
+      // A trip that throws keeps the loop as it is: it throws at run time.
+      if (!ev.run(run)) return 0;
+      for (size_t k = 0; k < tabled.size(); ++k)
+        table[k][(size_t)t] = ev.value(tabled[k])[0];
+    }
+  }
+
+  // Each tabled value becomes an Extract from its table at iv - lo. Every
+  // trip ran without an exception, so no op of the data-only slice can
+  // throw: its CheckIndex ops go, and dead_code removes the rest of the
+  // slice that nothing reads any more.
+  *cap_doubles -= T * (int64_t)tabled.size();
+  for (uint32_t oi : cone) m.ops[oi].flags &= (uint8_t)~kMayThrow;
+  const uint32_t parent = I.op_region[for_oi];
+  vector<uint32_t> before;  // ops that go before the For
+  vector<uint32_t> head;    // ops that go first in the body
+  ValueId idx = iv;
+  if (lo != 0) {
+    const double l = (double)lo;
+    Type ti = m.type(iv);
+    const auto c = new_const(m, ti, &l);
+    before.push_back(c.first);
+    Type tr = m.type(iv);
+    tr.flags = 0;
+    idx = add_value(m, tr);
+    head.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                          {iv, c.second}, {idx}));
+  }
+  std::unordered_map<uint32_t, uint32_t> replace;
+  for (size_t k = 0; k < tabled.size(); ++k) {
+    const ValueId y = tabled[k];
+    Type tt = Type::vec((int32_t)T);
+    tt.elem = m.type(y).elem;
+    const auto c = new_const(m, tt, table[k].data());
+    before.push_back(c.first);
+    replace[I.def(y)] = add_op(m, OpKind::Extract, 0, {c.second, idx}, {y});
+  }
+  vector<uint32_t> ops = head;
+  for (uint32_t oi : m.regions[body].ops) {
+    const auto it = replace.find(oi);
+    if (it != replace.end()) {
+      ops.push_back(it->second);
+    } else if (!(m.ops[oi].kind == OpKind::CheckIndex && in_cone.count(oi))) {
+      ops.push_back(oi);
+    }
+  }
+  m.regions[body].ops = std::move(ops);
+  vector<uint32_t>& pops = m.regions[parent].ops;
+  pops.insert(pops.begin() + I.op_pos[for_oi], before.begin(), before.end());
+  if (st) st->data_tables += (int)tabled.size();
+  return (int)tabled.size();
+}
+
+}  // namespace
+
+int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                          const LoopTableOptions& topt, PassStats* stats) {
+  int total = 0;
+  // Innermost loops first: a table of an inner loop makes its body cheap,
+  // and an outer loop's data-only slice then ends at the inner For.
+  const FnInfo I = analyze(m, fn_idx);
+  vector<uint32_t> loops;
+  for (uint32_t oi : I.ops)
+    if (m.ops[oi].kind == OpKind::For && !(m.ops[oi].law & kForReverse))
+      loops.push_back(oi);
+  int64_t budget = topt.cap_bytes / (int64_t)sizeof(double);
+  for (auto it = loops.rbegin(); it != loops.rend(); ++it)
+    total += table_loop(m, fn_idx, *it, opt, &budget, topt.max_evals, stats);
+  if (total) {
+    const int removed = dead_code(m, fn_idx);
+    if (stats) stats->ops_removed += removed;
+  }
+  return total;
+}
+
 void pass_cse(Module& m, uint32_t fn_idx, const PassOptions& opt,
               PassStats* stats) {
   Cse cse(m, fn_idx, opt);

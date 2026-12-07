@@ -1364,6 +1364,105 @@ void test_full_pipeline_complex_model() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// Per-trip data tables
+
+// for (i in 1:6) acc += log(y[i]) * lgamma(y[i] + i) * th + y[J[i]] * th,
+// with an inner loop that sums (sqrt(y[k] * k) + y[k] * i) * th over k in
+// 0:2.
+Prog data_table_program(int32_t bad_j) {
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId y = b.data(Type::vec(6), 0);
+        const ValueId J =
+            b.constant_ivec({2, 1, 4, 3, 6, bad_j});  // 1-based groups
+        const auto acc = b.for_loop(
+            i32(b, 1), i32(b, 6), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId i0 = b.binary(BinaryOp::ISub, i, i32(b, 1));
+              const ValueId yi = b.extract(y, {i0});
+              const ValueId g = b.unary(UnaryOp::Lgamma,
+                                        add(b, yi, b.cast(CastOp::ToF64, i)));
+              const ValueId w = mul(b, b.unary(UnaryOp::Log, yi), g);
+              const ValueId j = b.extract(J, {i0});
+              b.check_index(j, 6);
+              const ValueId yj =
+                  b.extract(y, {b.binary(BinaryOp::ISub, j, i32(b, 1))});
+              const auto inner = b.for_loop(
+                  i32(b, 0), i32(b, 2), {b.constant(0.0)},
+                  [&](ValueId k, const std::vector<ValueId>& d) {
+                    // sqrt(y[k] * k) depends on the inner trip only;
+                    // y[k] * i also on the outer one, so it stays.
+                    const ValueId yk = b.extract(y, {k});
+                    const ValueId q = b.unary(
+                        UnaryOp::Sqrt, mul(b, yk, b.cast(CastOp::ToF64, k)));
+                    const ValueId r = mul(b, yk, b.cast(CastOp::ToF64, i));
+                    return std::vector<ValueId>{
+                        add(b, d[0], mul(b, add(b, q, r), th))};
+                  });
+              const ValueId t =
+                  add(b, add(b, mul(b, w, th), mul(b, yj, th)), inner[0]);
+              return std::vector<ValueId>{add(b, c[0], t)};
+            });
+        b.target_add(acc[0]);
+      },
+      {1.5, 2.0, 3.25, 4.0, 0.5, 7.0});
+}
+
+void test_loop_data_tables() {
+  const Prog before = data_table_program(5);
+  Prog p = before;
+  PassStats st;
+  const int n = pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, &st);
+  // The inner loop's sqrt and the outer loop's log * lgamma; y[J[i]] only
+  // indexes and stays.
+  expect_count("tabled values", n, 2);
+  expect_count("stats", st.data_tables, 2);
+  expect_count("no log", count(p, OpKind::Unary, UnaryOp::Log), 0);
+  expect_count("no lgamma", count(p, OpKind::Unary, UnaryOp::Lgamma), 0);
+  expect_count("no sqrt", count(p, OpKind::Unary, UnaryOp::Sqrt), 0);
+  expect_count("loops stay", count(p, OpKind::For), 2);
+  expect_count("index check proved", count(p, OpKind::CheckIndex), 0);
+  // The same bits: the table holds what the loop computed.
+  check_parity("data tables", before, p, {{0.3}, {-1.5}, {kInf}, {kNaN}});
+
+  // A trip whose data-only slice throws (J[6] = 9 > 6) keeps the outer
+  // loop as it is; the inner loop still gets its table.
+  const Prog bad = data_table_program(9);
+  Prog pb = bad;
+  expect_count("throwing trip: inner only",
+               pass_loop_data_tables(pb.m, pb.fn, PassOptions{}), 1);
+  expect_count("throwing trip: check kept", count(pb, OpKind::CheckIndex), 1);
+  expect_count("throwing trip: log kept",
+               count(pb, OpKind::Unary, UnaryOp::Log), 1);
+  check_parity("data tables, throwing trip", bad, pb, {{0.3}});
+
+  // Without data, y is not known: nothing is tabled.
+  Prog nd = before;
+  nd.m.data_pool.clear();
+  expect_count("no data", pass_loop_data_tables(nd.m, nd.fn, PassOptions{}), 0);
+  // Over the size limit: nothing is tabled.
+  Prog cap = before;
+  LoopTableOptions small;
+  small.cap_bytes = 8;
+  expect_count("cap",
+               pass_loop_data_tables(cap.m, cap.fn, PassOptions{}, small), 0);
+  // A value that depends on the parameter is never tabled.
+  const Prog act = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto acc = b.for_loop(
+        i32(b, 1), i32(b, 4), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId x = mul(b, b.cast(CastOp::ToF64, i), th);
+          return std::vector<ValueId>{add(b, c[0], b.unary(UnaryOp::Exp, x))};
+        });
+    b.target_add(acc[0]);
+  });
+  Prog pa = act;
+  expect_count("active", pass_loop_data_tables(pa.m, pa.fn, PassOptions{}), 0);
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -1379,6 +1478,7 @@ int main() {
        test_dce_constant_if_zero_for_dead_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},
       {"full_pipeline_complex_model", test_full_pipeline_complex_model},
+      {"loop_data_tables", test_loop_data_tables},
   };
   for (const auto& c : cases) {
     const int before = failures;

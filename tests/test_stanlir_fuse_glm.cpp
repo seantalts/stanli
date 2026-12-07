@@ -19,6 +19,7 @@
 #include <stanli/density_layout.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
 
 #include <algorithm>
@@ -1041,6 +1042,412 @@ void check_vectorize() {
   }
 }
 
+// ---- pass_fuse_glm_gather ---------------------------------------------------
+// Islands in the shape that lowering gives brms's GLMs:
+//   mu = rep_vector(0, N) + Intercept;
+//   for (n in 1:N) mu[n] = mu[n] + r_1[J_1[n]] * Z_1[n] (+ ...);
+//   target += <family>_glm_lpmf(y | X, mu, b [, aux]);
+// with the index checks and 0-based index arithmetic of the lowering, and
+// contract_fma run as the pipeline runs it. The unfused island, whose GLM
+// kernel is Stan Math's, is the reference.
+namespace irglm {
+
+using ir::BinaryOp;
+using ir::Builder;
+using ir::CastOp;
+using ir::Elem;
+using ir::OpKind;
+using ir::Type;
+using ir::ValueId;
+
+enum Miss {
+  kNoMiss = 0,
+  kJOutOfRange,  // J_1 has a group past r_1: the loop's check throws
+  kBodyEffect,   // the loop body also adds to the target
+  kMuReadAgain,  // the loop's result has another reader
+  kShiftedZ,     // Z_1 is read at another row than mu
+};
+
+struct IrCase {
+  std::string name;
+  GlmFamily fam = GlmFamily::BernoulliLogit;
+  int64_t N = 37, K = 3, G1 = 6, G2 = 4;
+  int gathers = 1;
+  bool grouped = false;
+  ZKind z1 = kVectorZ, z2 = kScalarZ;
+  bool contract = true;
+  bool propto = false;
+  bool aux_vec = false;
+  bool bad_y = false;     // a negative count
+  bool inf_beta = false;  // beta[1] = inf
+  Miss miss = kNoMiss;
+};
+
+struct Island {
+  ir::Module m;
+  uint32_t fn = ir::kNone;
+  std::vector<ir::LiveIn> ins;
+  std::vector<double> x;
+};
+
+int native_loop_runs = 0;
+
+double unit(uint64_t* s) {
+  *s = *s * 6364136223846793005ULL + 1442695040888963407ULL;
+  return (double)(*s >> 11) * 0x1.0p-53;
+}
+
+bool has_aux_arg(GlmFamily f) {
+  return f == GlmFamily::NormalId || f == GlmFamily::NegBinomial2Log;
+}
+
+Island build_island(const IrCase& c) {
+  Island I;
+  uint64_t seed = 12345 + (uint64_t)c.fam * 7 + (uint64_t)c.gathers;
+  const int64_t N = c.N, K = c.K;
+  const bool normal = c.fam == GlmFamily::NormalId;
+  Builder b(I.m);
+  I.fn = b.begin_function(ir::FunctionRole::LogProb);
+  const auto param = [&](const char* name, Type t, bool active,
+                         const std::vector<double>& v) {
+    I.ins.push_back({name, t.size(), active, active});
+    I.x.insert(I.x.end(), v.begin(), v.end());
+    return b.param(t, active, active);
+  };
+  const auto values = [&](int64_t n, double lo, double hi) {
+    std::vector<double> v((size_t)n);
+    for (double& e : v) e = lo + (hi - lo) * unit(&seed);
+    return v;
+  };
+  // An active parameter first: Builder::param records the activity of
+  // the parameters only once one is inactive, and loses it when the first
+  // one is.
+  const ValueId ic = param("Intercept", Type::scalar(), true, {0.3});
+  std::vector<double> bv = values(K, -0.5, 0.5);
+  if (c.inf_beta) bv[0] = std::numeric_limits<double>::infinity();
+  const ValueId beta = param("beta", Type::vec((int32_t)K), true, bv);
+  ValueId yr;
+  if (normal) yr = param("y", Type::vec((int32_t)N), false, values(N, -2, 2));
+  const ValueId X = param("X", Type::mat((int32_t)N, (int32_t)K), false,
+                          values(N * K, -1, 1));
+  ValueId r[2], Z[2];
+  const int64_t G[2] = {c.G1, c.G2};
+  const ZKind zk[2] = {c.z1, c.z2};
+  for (int k = 0; k < c.gathers; ++k) {
+    r[k] = param(k ? "r_2" : "r_1", Type::vec((int32_t)G[k]), true,
+                 values(G[k], -0.8, 0.8));
+    if (zk[k] == kVectorZ)
+      Z[k] = param(k ? "Z_2" : "Z_1", Type::vec((int32_t)N), false,
+                   values(N, -1.5, 1.5));
+    else if (zk[k] == kScalarZ)
+      Z[k] = param(k ? "Z_2" : "Z_1", Type::scalar(), false, {0.7});
+  }
+  ValueId aux;
+  if (has_aux_arg(c.fam))
+    aux = param(normal ? "sigma" : "phi",
+                c.aux_vec ? Type::vec((int32_t)N) : Type::scalar(), true,
+                values(c.aux_vec ? N : 1, 0.8, 2.5));
+
+  const ValueId base = b.binary(
+      BinaryOp::Add, b.constant_vec(std::vector<double>((size_t)N, 0.0)), ic);
+  ValueId alpha = base;
+  if (c.gathers >= 1) {
+    std::vector<double> J1((size_t)N);
+    std::vector<int32_t> J2((size_t)N);
+    for (int64_t n = 0; n < N; ++n) {
+      J1[(size_t)n] = (double)(1 + (n * 5) % c.G1);
+      J2[(size_t)n] = (int32_t)(1 + (n * 3) % c.G2);
+    }
+    if (c.miss == kJOutOfRange) J1[(size_t)N - 2] = (double)(c.G1 + 1);
+    // J_1 as the lowering holds an int array of data (reals, then a
+    // cast), J_2 as integer constants.
+    const ValueId J1c = b.constant_vec(J1), J2c = b.constant_ivec(J2);
+    const auto row = [&](ValueId n) {
+      b.check_index(n, N);
+      return b.binary(BinaryOp::IAdd, b.constant_i32(0),
+                      b.binary(BinaryOp::ISub, n, b.constant_i32(1)));
+    };
+    const auto out = b.for_loop(
+        b.constant_i32(1), b.constant_i32((int32_t)N), {base},
+        [&](ValueId n, const std::vector<ValueId>& cr) {
+          const ValueId mu_n = b.extract(cr[0], {row(n)});
+          const auto term = [&](int k) {
+            const ValueId i = row(n);
+            const ValueId j = k == 0
+                                  ? b.cast(CastOp::ToI32, b.extract(J1c, {i}))
+                                  : b.extract(J2c, {i});
+            b.check_index(j, G[k]);
+            const ValueId rj = b.extract(
+                r[k],
+                {b.binary(BinaryOp::IAdd, b.constant_i32(0),
+                          b.binary(BinaryOp::ISub, j, b.constant_i32(1)))});
+            if (zk[k] == kNoZ) return rj;
+            ValueId z = Z[k];
+            if (zk[k] == kVectorZ) {
+              ValueId zi = row(n);
+              if (k == 0 && c.miss == kShiftedZ)
+                zi = b.binary(BinaryOp::ISub, b.constant_i32((int32_t)N), n);
+              z = b.extract(Z[k], {zi});
+            }
+            return b.binary(BinaryOp::Mul, rj, z);
+          };
+          ValueId val;
+          if (c.gathers == 1) {
+            val = b.binary(BinaryOp::Add, mu_n, term(0));
+          } else if (c.grouped) {
+            const ValueId t1 = term(0);
+            val = b.binary(BinaryOp::Add, mu_n,
+                           b.binary(BinaryOp::Add, t1, term(1)));
+          } else {
+            const ValueId s1 = b.binary(BinaryOp::Add, mu_n, term(0));
+            val = b.binary(BinaryOp::Add, s1, term(1));
+          }
+          if (c.miss == kBodyEffect) b.target_add(b.constant(0.25));
+          return std::vector<ValueId>{b.insert(cr[0], {row(n)}, val)};
+        });
+    alpha = out[0];
+    if (c.miss == kMuReadAgain)
+      b.target_add(b.extract(alpha, {b.constant_i32(0)}));
+  }
+
+  // The GLM call.
+  std::vector<int32_t> idata;
+  if (!normal) {
+    for (int64_t n = 0; n < N; ++n) {
+      int y = c.fam == GlmFamily::BernoulliLogit ? (int)((n * 7) % 2)
+                                                 : (int)((n * 7) % 5);
+      if (c.bad_y && n == 3) y = -1;
+      idata.push_back(y);
+    }
+  }
+  idata.push_back((int32_t)N);
+  idata.push_back((int32_t)K);
+  idata.push_back(0);
+  std::vector<ValueId> ins;
+  if (normal) ins.push_back(yr);
+  ins.push_back(X);
+  ins.push_back(alpha);
+  ins.push_back(beta);
+  if (has_aux_arg(c.fam)) ins.push_back(aux);
+  DensityMode mode;
+  for (size_t k = 0; k < ins.size(); ++k)
+    if (ins[k] != X && !(normal && k == 0)) mode.active |= (uint8_t)(1u << k);
+  mode.propto = c.propto;
+  std::vector<int64_t> in_len;
+  for (ValueId v : ins) in_len.push_back(I.m.type(v).size());
+  ir::KernelSite site;
+  if (!ir::bind_kernel_site(opcode_of(c.fam), mode.byte(), in_len, 1, idata,
+                            nullptr, &site))
+    throw std::logic_error("no GLM kernel");
+  const uint32_t s = b.add_site(std::move(site));
+  b.target_add(b.call_kernel(s, ins, {Type::scalar()})[0]);
+  if (c.contract) ir::contract_fma(I.m);
+  return I;
+}
+
+int count_ops(const ir::Module& m, uint32_t r,
+              const std::function<bool(const ir::Op&)>& f) {
+  int n = 0;
+  for (uint32_t oi : m.regions[r].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (f(op)) ++n;
+    for (int k = 0; k < op.n_regions; ++k)
+      n += count_ops(m, op.first_region + (uint32_t)k, f);
+  }
+  return n;
+}
+int count_sites(const Island& I, uint16_t opcode) {
+  return count_ops(I.m, I.m.functions[I.fn].body, [&](const ir::Op& op) {
+    return op.kind == OpKind::CallKernel && I.m.sites[op.aux].opcode == opcode;
+  });
+}
+int count_kind(const Island& I, OpKind kind) {
+  return count_ops(I.m, I.m.functions[I.fn].body,
+                   [&](const ir::Op& op) { return op.kind == kind; });
+}
+
+std::shared_ptr<ir::StanLirProgram> program_of(const Island& I) {
+  auto m = std::make_shared<ir::Module>(I.m);
+  auto p = std::make_shared<ir::StanLirProgram>();
+  p->kind = ir::ProgramKind::Island;
+  p->plain_fn = I.fn;
+  p->ad = ir::build_reverse_ad(*m, I.fn);
+  p->ins = I.ins;
+  p->has_target = true;
+  for (const ir::Op& op : m->ops)
+    if (op.kind == OpKind::Reject && (op.flags & ir::kEffect))
+      p->has_effect = true;
+  p->module = std::move(m);
+  return p;
+}
+
+// Evaluations through StanLirRunner; with `native`, the runner may compile
+// the program, and *native_ran tells whether its last runs were native.
+IrRun run_island(const std::shared_ptr<ir::StanLirProgram>& p,
+                 const std::vector<double>& x, bool native,
+                 bool* native_ran = nullptr) {
+  IrRun out;
+  try {
+    ir::StanLirRunner r(p, native);
+    for (int k = 0; k < (native ? 3 : 1); ++k) {
+      out.lp = r.forward(x.data(), nullptr);
+      out.adj.assign(x.size(), 0.0);
+      r.reverse(nullptr, 1.0, out.adj.data());
+    }
+    if (native_ran) *native_ran = r.engine() == ir::Engine::Native;
+  } catch (const std::exception& e) {
+    out.error = e.what();
+  }
+  return out;
+}
+
+void expect_close(const std::string& what, const IrRun& got, const IrRun& want,
+                  double N) {
+  expect_true(what + ": runs (" + got.error + ")", got.error.empty());
+  if (!got.error.empty() || !want.error.empty()) return;
+  const double tol = 64 * std::ldexp(1.0, -53) * (std::fabs(want.lp) + N);
+  if (!(std::fabs(got.lp - want.lp) <= tol))
+    report_mismatch(what + ": lp", got.lp, want.lp, "outside 64 * 2^-53 * S");
+  expect_grad(what, got.adj, want.adj);
+}
+
+void check_ir(const IrCase& c, int want_gathers) {
+  ++cases_run;
+  const Island plain = build_island(c);
+  const IrRun ref = run_island(program_of(plain), plain.x, false);
+  const uint16_t glm = opcode_of(c.fam);
+  const int loops = count_kind(plain, OpKind::For);
+  for (FusedGlmForm form : {FusedGlmForm::Kernel, FusedGlmForm::Loop}) {
+    const std::string tag =
+        c.name + (form == FusedGlmForm::Kernel ? " [kernel]" : " [loop]");
+    Island f = plain;
+    FuseGlmOptions o;
+    o.form = form;
+    expect_true(tag + ": one site", pass_fuse_glm_gather(f.m, f.fn, o) == 1);
+    expect_true(tag + ": GLM call gone", count_sites(f, glm) == 0);
+    // The loop form applies without propto and with outcomes that Stan
+    // Math accepts; elsewhere the kernel form stands in.
+    const bool loop_form = form == FusedGlmForm::Loop && !c.propto && !c.bad_y;
+    expect_true(tag + ": fused kernel",
+                count_sites(f, OP_FUSED_GLM_GATHER) == (loop_form ? 0 : 1));
+    // A matched alpha loop goes; the loop form adds its own row loop (and
+    // one for a vector scale).
+    const int alpha_loops = want_gathers > 0 ? 0 : loops;
+    const int own = loop_form ? 1 + (has_aux_arg(c.fam) && c.aux_vec) : 0;
+    expect_true(tag + ": loops " + std::to_string(count_kind(f, OpKind::For)),
+                count_kind(f, OpKind::For) == alpha_loops + own);
+    if (!loop_form) {
+      // The gathers that the kernel reads.
+      int n_gathers = -1;
+      for (const ir::KernelSite& s : f.m.sites)
+        if (s.opcode == OP_FUSED_GLM_GATHER)
+          n_gathers = fused_glm_layout(s.idata.data(), (int64_t)s.idata.size())
+                          .n_gathers;
+      expect_true(tag + ": gathers " + std::to_string(n_gathers),
+                  n_gathers == want_gathers);
+    }
+    const auto p = program_of(f);
+    const IrRun got = run_island(p, f.x, false);
+    if (!ref.error.empty()) {
+      if (loop_form) {
+        // The loop form does not repeat Stan Math's finiteness checks of
+        // X, alpha and beta (stanlir_fuse_glm.hpp): a non-finite value
+        // gives a non-finite log density instead of the error.
+        expect_true(tag + ": rejects or is not finite (" + got.error + ")",
+                    !got.error.empty() || !std::isfinite(got.lp));
+      } else {
+        expect_true(
+            tag + ": same rejection (" + got.error + " | " + ref.error + ")",
+            got.error == ref.error);
+      }
+      continue;
+    }
+    expect_close(tag, got, ref, (double)c.N);
+    if (loop_form && ir::jit_available()) {
+      bool native = false;
+      const IrRun jit = run_island(p, f.x, true, &native);
+      const char* env = std::getenv("STANLI_DISABLE_JIT");
+      if (!(env && env[0] == '1'))
+        expect_true(tag + ": the JIT runs the loop form", native);
+      native_loop_runs += native;
+      expect_close(tag + " native", jit, ref, (double)c.N);
+    }
+  }
+}
+
+}  // namespace irglm
+
+void check_stanlir_pass() {
+  using namespace irglm;
+  for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::NormalId,
+                        GlmFamily::PoissonLog, GlmFamily::NegBinomial2Log}) {
+    const std::string f = glm_family_name(fam);
+    for (int g = 0; g <= 2; ++g)
+      for (bool contract : {true, false}) {
+        IrCase c;
+        c.fam = fam;
+        c.gathers = g;
+        c.contract = contract;
+        c.name = "stanlir " + f + " g" + std::to_string(g) +
+                 (contract ? " fma" : " strict");
+        check_ir(c, g);
+        if (g == 2) {
+          c.grouped = true;
+          c.name += " grouped";
+          check_ir(c, g);
+        }
+      }
+    IrCase c;
+    c.fam = fam;
+    c.gathers = 2;
+    c.z1 = kScalarZ;
+    c.z2 = kNoZ;
+    c.aux_vec = true;
+    c.name = "stanlir " + f + " scalar Z1, no Z2, vector aux";
+    check_ir(c, 2);
+    c = IrCase{};
+    c.fam = fam;
+    c.propto = true;
+    c.name = "stanlir " + f + " propto";
+    check_ir(c, 1);
+    c = IrCase{};
+    c.fam = fam;
+    c.inf_beta = true;
+    c.name = "stanlir " + f + " inf beta";
+    check_ir(c, 1);
+    if (fam != GlmFamily::NormalId) {
+      c = IrCase{};
+      c.fam = fam;
+      c.bad_y = true;
+      c.name = "stanlir " + f + " negative outcome";
+      check_ir(c, 1);
+    }
+  }
+  // Near misses: the alpha loop stays and the GLM fuses with no gathers.
+  for (Miss miss : {kJOutOfRange, kBodyEffect, kMuReadAgain, kShiftedZ}) {
+    IrCase c;
+    c.fam = GlmFamily::PoissonLog;
+    c.miss = miss;
+    c.name = "stanlir near miss " + std::to_string((int)miss);
+    check_ir(c, 0);
+  }
+  std::printf("stanlir pass: %d loop-form cases ran native code\n",
+              native_loop_runs);
+  // Off, and functions after AD, are left alone.
+  {
+    IrCase c;
+    c.name = "stanlir off";
+    Island I = build_island(c);
+    FuseGlmOptions o;
+    o.enabled = false;
+    expect_true("stanlir off: nothing",
+                pass_fuse_glm_gather(I.m, I.fn, o) == 0);
+    const ir::AdResult ad = ir::build_reverse_ad(I.m, I.fn);
+    expect_true("stanlir Fwd: nothing",
+                pass_fuse_glm_gather(I.m, ad.fwd_fn, FuseGlmOptions{}) == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1051,6 +1458,7 @@ int main() {
   check_declines();
   check_env();
   check_vectorize();
+  check_stanlir_pass();
   std::printf("%d cases\n", cases_run);
   print_ulp_stats();
   return finish("test_stanlir_fuse_glm");

@@ -77,6 +77,7 @@ struct PassStats {
   int branches_folded = 0;
   int carried_pruned = 0;
   int ops_removed = 0;
+  int data_tables = 0;
 };
 
 // Fast: a scalar sum a + b + ... whose partial sums nothing else reads
@@ -143,6 +144,29 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
 // and While loops whose first condition is constant false; prunes dead loop
 // carried values; propagates copies; removes dead ops.
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx,
+                          PassStats* stats = nullptr);
+
+struct LoopTableOptions {
+  // Largest total size of the tables, over every loop of the function.
+  int64_t cap_bytes = int64_t{64} << 20;
+  // Largest number of op evaluations (trips times data-only ops) that one
+  // loop may spend at compile time.
+  int64_t max_evals = int64_t{1} << 24;
+};
+
+// The per-trip data table pass on StanLIR, the static form of the loop
+// engine's probe (stanlir_lower_loop.hpp). In a For loop with constant
+// bounds, a scalar that depends only on the trip index, constants and data
+// (the Arg data that pass_const_fold_and_licm reads), and that takes more
+// than indexing to compute, is computed for every trip at compile time with
+// the interpreter. The loop then reads it from a constant table at the
+// trip index. The values have the bits that the loop would compute, so the
+// log density and its gradient do not change. A loop where any trip of the
+// data-only slice throws stays as it is, so it throws at run time; so does a
+// loop over LoopTableOptions' limits. Innermost loops go first. Not part of
+// run_stanlir_passes. Returns the number of values tabled.
+int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                          const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);
 
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp

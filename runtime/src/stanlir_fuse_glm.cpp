@@ -10,6 +10,7 @@
 #include <stan/math/prim/fun/lgamma.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -666,7 +667,11 @@ bool has_aux(GlmFamily f) {
 
 }  // namespace
 
-FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec) {
+namespace {
+
+// Throws std::invalid_argument for a malformed spec and std::domain_error
+// for an outcome that Stan Math rejects.
+void check_fused_glm_spec(const FusedGlmSpec& spec) {
   const int64_t N = spec.N, K = spec.K;
   if (N <= 0 || K <= 0 || spec.n_gathers < 0 || spec.n_gathers > 2)
     throw std::invalid_argument("fused GLM program: bad shape");
@@ -699,6 +704,202 @@ FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec) {
                               ": Vector of dependent variables is " +
                               std::to_string(y) + ", but must be nonnegative!");
   }
+}
+
+// The values a fused site reads, wherever they come from (parameters of a
+// standalone program, or values of the function the site sits in).
+struct FusedGlmValues {
+  ValueId X, beta, base, a, r1, Z1, r2, Z2, aux, yr;
+};
+
+// Whether the site adds nothing: Stan Math returns 0 when propto drops
+// every term. Sets *xab to whether X, alpha or beta is active.
+bool fused_glm_none(const FusedGlmSpec& spec, bool* xab) {
+  const bool normal = spec.family == GlmFamily::NormalId;
+  const bool alpha_active =
+      spec.base_active || (spec.has_a && spec.a_active) ||
+      (spec.n_gathers >= 1 &&
+       (spec.r1_active || (spec.has_Z1 && spec.Z1_active))) ||
+      (spec.n_gathers >= 2 &&
+       (spec.r2_active || (spec.has_Z2 && spec.Z2_active)));
+  *xab = spec.x_active || alpha_active || spec.beta_active;
+  const bool aux_active = has_aux(spec.family) && spec.aux_active;
+  return spec.propto && !*xab && !aux_active && !(normal && spec.y_active);
+}
+
+// Whether Stan Math adds a term outside its sums.
+bool fused_glm_has_constant(const FusedGlmSpec& spec) {
+  return !spec.propto && spec.family != GlmFamily::BernoulliLogit;
+}
+
+// The term that Stan Math adds outside its sums.
+double fused_glm_constant(const FusedGlmSpec& spec) {
+  if (spec.family == GlmFamily::NormalId)
+    return stan::math::NEG_LOG_SQRT_TWO_PI * (double)spec.N;
+  return -fused_glm_outcome_data(spec.family, spec.y_int.data(), spec.N)
+              .lgamma_y_sum;
+}
+
+// The scale must be positive and finite.
+void emit_fused_glm_aux_check(Builder& b, const FusedGlmSpec& spec,
+                              ValueId aux) {
+  if (!has_aux(spec.family)) return;
+  const bool normal = spec.family == GlmFamily::NormalId;
+  const char* fn = glm_function_name(spec.family);
+  const std::string what = normal ? "Scale vector" : "Precision parameter";
+  const auto check = [&](ValueId v) {
+    const ValueId ok = b.cmp(
+        CmpOp::Lt, v, b.constant(std::numeric_limits<double>::infinity()));
+    const ValueId pos = b.cmp(CmpOp::Gt, v, b.constant(0.0));
+    const ValueId bad = b.unary(UnaryOp::Not, b.binary(BinaryOp::And, ok, pos));
+    b.if_else(
+        bad,
+        [&] {
+          b.reject(std::string(fn) + ": " + what +
+                       " must be positive finite, but is ",
+                   {v});
+          return std::vector<ValueId>{};
+        },
+        [&] { return std::vector<ValueId>{}; });
+  };
+  if (spec.scalar_aux) {
+    check(aux);
+  } else {
+    b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)spec.N - 1), {},
+               [&](ValueId n, const std::vector<ValueId>&) {
+                 check(b.extract(aux, {n}));
+                 return std::vector<ValueId>{};
+               });
+  }
+}
+
+// The integer data of a site, baked into the module.
+struct FusedGlmConstants {
+  ValueId yv, J1c, J2c, signs;
+};
+
+FusedGlmConstants emit_fused_glm_constants(Builder& b,
+                                           const FusedGlmSpec& spec) {
+  FusedGlmConstants c;
+  std::vector<double> yd(spec.y_int.begin(), spec.y_int.end());
+  if (spec.family != GlmFamily::NormalId) c.yv = b.constant_vec(yd);
+  if (spec.n_gathers >= 1)
+    c.J1c =
+        b.constant_ivec(std::vector<int32_t>(spec.J1.begin(), spec.J1.end()));
+  if (spec.n_gathers >= 2)
+    c.J2c =
+        b.constant_ivec(std::vector<int32_t>(spec.J2.begin(), spec.J2.end()));
+  if (spec.family == GlmFamily::BernoulliLogit) {
+    std::vector<double> sg(yd.size());
+    for (size_t n = 0; n < sg.size(); ++n) sg[n] = 2.0 * yd[n] - 1.0;
+    c.signs = b.constant_vec(sg);
+  }
+  return c;
+}
+
+// Row n's log density (0-based n), as build_fused_glm_module adds it.
+ValueId emit_fused_glm_row(Builder& b, const FusedGlmSpec& spec,
+                           const FusedGlmValues& v, const FusedGlmConstants& c,
+                           bool xab, ValueId n) {
+  const int64_t K = spec.K;
+  const bool propto = spec.propto;
+  const auto pick = [&](ValueId x, bool scalar) {
+    return scalar ? x : b.extract(x, {n});
+  };
+  // eta = X[n] * beta, columns in order.
+  ValueId eta;
+  for (int64_t k = 0; k < K; ++k) {
+    const ValueId ck = b.constant_i32((int32_t)k);
+    const ValueId term =
+        b.binary(BinaryOp::Mul, b.extract(v.X, {n, ck}),
+                 b.extract(v.beta, {b.constant_i32((int32_t)k)}));
+    eta = k == 0 ? term : b.binary(BinaryOp::Add, eta, term);
+  }
+  // alpha, in the order of the graph's ops.
+  ValueId alpha = pick(v.base, spec.scalar_base);
+  if (spec.has_a) alpha = b.binary(BinaryOp::Add, alpha, v.a);
+  if (spec.n_gathers >= 1) {
+    ValueId t1 = b.extract(v.r1, {b.extract(c.J1c, {n})});
+    if (spec.has_Z1)
+      t1 = b.binary(BinaryOp::Mul, t1, pick(v.Z1, spec.scalar_Z1));
+    if (spec.n_gathers == 1) {
+      alpha = b.binary(BinaryOp::Add, alpha, t1);
+    } else {
+      ValueId t2 = b.extract(v.r2, {b.extract(c.J2c, {n})});
+      if (spec.has_Z2)
+        t2 = b.binary(BinaryOp::Mul, t2, pick(v.Z2, spec.scalar_Z2));
+      alpha =
+          spec.grouped_terms
+              ? b.binary(BinaryOp::Add, alpha, b.binary(BinaryOp::Add, t1, t2))
+              : b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, alpha, t1), t2);
+    }
+  }
+  switch (spec.family) {
+    case GlmFamily::BernoulliLogit: {
+      // Stan Math's cutoff at |ytheta| = 20. The exponent is clamped below
+      // at -20 so that the branch not taken stays finite.
+      const ValueId theta = b.binary(BinaryOp::Add, eta, alpha);
+      const ValueId yt =
+          b.binary(BinaryOp::Mul, b.extract(c.signs, {n}), theta);
+      const ValueId lo = b.cmp(CmpOp::Lt, yt, b.constant(-20.0));
+      const ValueId hi = b.cmp(CmpOp::Gt, yt, b.constant(20.0));
+      const ValueId clamped = b.select(lo, b.constant(-20.0), yt);
+      const ValueId em = b.unary(UnaryOp::Exp, b.unary(UnaryOp::Neg, clamped));
+      const ValueId mid = b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log1p, em));
+      return b.select(hi, b.unary(UnaryOp::Neg, em), b.select(lo, yt, mid));
+    }
+    case GlmFamily::PoissonLog: {
+      const ValueId theta = b.binary(BinaryOp::Add, eta, alpha);
+      return b.binary(BinaryOp::Sub,
+                      b.binary(BinaryOp::Mul, b.extract(c.yv, {n}), theta),
+                      b.unary(UnaryOp::Exp, theta));
+    }
+    case GlmFamily::NormalId: {
+      const ValueId sg = pick(v.aux, spec.scalar_aux);
+      const ValueId inv = b.binary(BinaryOp::Div, b.constant(1.0), sg);
+      const ValueId ys = b.binary(
+          BinaryOp::Mul,
+          b.binary(BinaryOp::Sub,
+                   b.binary(BinaryOp::Sub, b.extract(v.yr, {n}), eta), alpha),
+          inv);
+      ValueId lp = b.binary(BinaryOp::Mul, b.constant(-0.5),
+                            b.binary(BinaryOp::Mul, ys, ys));
+      if (!propto || spec.aux_active)
+        lp = b.binary(BinaryOp::Sub, lp, b.unary(UnaryOp::Log, sg));
+      return lp;
+    }
+    case GlmFamily::NegBinomial2Log: {
+      const ValueId theta = b.binary(BinaryOp::Add, eta, alpha);
+      const ValueId phi = pick(v.aux, spec.scalar_aux);
+      const ValueId log_phi = b.unary(UnaryOp::Log, phi);
+      const ValueId lse = b.binary(BinaryOp::LogSumExp, theta, log_phi);
+      const ValueId y = b.extract(c.yv, {n});
+      const ValueId yp = b.binary(BinaryOp::Add, y, phi);
+      ValueId lp = b.unary(UnaryOp::Neg, b.binary(BinaryOp::Mul, yp, lse));
+      if (!propto || xab)
+        lp = b.binary(BinaryOp::Add, lp, b.binary(BinaryOp::Mul, y, theta));
+      if (!propto || spec.aux_active) {
+        lp = b.binary(BinaryOp::Add, lp, b.unary(UnaryOp::Lgamma, yp));
+        // multiply_log(phi, phi) is phi * log(phi) for phi > 0. Not
+        // BinaryOp::MultiplyLog: with one value in both operands the
+        // interpreter's pullback keeps only the second partial.
+        lp = b.binary(
+            BinaryOp::Add, lp,
+            b.binary(BinaryOp::Sub, b.binary(BinaryOp::Mul, phi, log_phi),
+                     b.unary(UnaryOp::Lgamma, phi)));
+      }
+      return lp;
+    }
+  }
+  throw std::logic_error("fused GLM program: family");
+}
+
+}  // namespace
+
+FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec) {
+  check_fused_glm_spec(spec);
+  const int64_t N = spec.N, K = spec.K;
+  const bool normal = spec.family == GlmFamily::NormalId;
 
   FusedGlmModule out;
   out.module = std::make_shared<ir::Module>();
@@ -711,197 +912,37 @@ FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec) {
   const auto vec_or_scalar = [](bool scalar, int64_t n) {
     return scalar ? Type::scalar() : Type::vec((int32_t)n);
   };
-  const ValueId X =
-      param("X", Type::mat((int32_t)N, (int32_t)K), spec.x_active);
-  const ValueId beta = param("beta", Type::vec((int32_t)K), spec.beta_active);
-  const ValueId base =
-      param("base", vec_or_scalar(spec.scalar_base, N), spec.base_active);
-  ValueId a, r1, Z1, r2, Z2, aux, yr;
-  if (spec.has_a) a = param("a", Type::scalar(), spec.a_active);
+  FusedGlmValues v;
+  v.X = param("X", Type::mat((int32_t)N, (int32_t)K), spec.x_active);
+  v.beta = param("beta", Type::vec((int32_t)K), spec.beta_active);
+  v.base = param("base", vec_or_scalar(spec.scalar_base, N), spec.base_active);
+  if (spec.has_a) v.a = param("a", Type::scalar(), spec.a_active);
   if (spec.n_gathers >= 1) {
-    r1 = param("r1", Type::vec((int32_t)spec.n_groups1), spec.r1_active);
+    v.r1 = param("r1", Type::vec((int32_t)spec.n_groups1), spec.r1_active);
     if (spec.has_Z1)
-      Z1 = param("Z1", vec_or_scalar(spec.scalar_Z1, N), spec.Z1_active);
+      v.Z1 = param("Z1", vec_or_scalar(spec.scalar_Z1, N), spec.Z1_active);
   }
   if (spec.n_gathers >= 2) {
-    r2 = param("r2", Type::vec((int32_t)spec.n_groups2), spec.r2_active);
+    v.r2 = param("r2", Type::vec((int32_t)spec.n_groups2), spec.r2_active);
     if (spec.has_Z2)
-      Z2 = param("Z2", vec_or_scalar(spec.scalar_Z2, N), spec.Z2_active);
+      v.Z2 = param("Z2", vec_or_scalar(spec.scalar_Z2, N), spec.Z2_active);
   }
   if (has_aux(spec.family))
-    aux = param(normal ? "sigma" : "phi", vec_or_scalar(spec.scalar_aux, N),
-                spec.aux_active);
-  if (normal) yr = param("y", Type::vec((int32_t)N), spec.y_active);
+    v.aux = param(normal ? "sigma" : "phi", vec_or_scalar(spec.scalar_aux, N),
+                  spec.aux_active);
+  if (normal) v.yr = param("y", Type::vec((int32_t)N), spec.y_active);
 
-  const bool alpha_active =
-      spec.base_active || (spec.has_a && spec.a_active) ||
-      (spec.n_gathers >= 1 &&
-       (spec.r1_active || (spec.has_Z1 && spec.Z1_active))) ||
-      (spec.n_gathers >= 2 &&
-       (spec.r2_active || (spec.has_Z2 && spec.Z2_active)));
-  const bool xab = spec.x_active || alpha_active || spec.beta_active;
-  const bool propto = spec.propto;
-  const bool aux_active = has_aux(spec.family) && spec.aux_active;
-  // Stan Math returns 0 when propto drops every term.
-  const bool none = propto && !xab && !aux_active && !(normal && spec.y_active);
-  if (none) return out;
-
-  // Integer data, baked in.
-  std::vector<int32_t> y32(spec.y_int.begin(), spec.y_int.end());
-  std::vector<double> yd(spec.y_int.begin(), spec.y_int.end());
-  ValueId yv, J1c, J2c;
-  if (!normal) yv = b.constant_vec(yd);
-  if (spec.n_gathers >= 1)
-    J1c = b.constant_ivec(std::vector<int32_t>(spec.J1.begin(), spec.J1.end()));
-  if (spec.n_gathers >= 2)
-    J2c = b.constant_ivec(std::vector<int32_t>(spec.J2.begin(), spec.J2.end()));
-  ValueId signs;
-  if (spec.family == GlmFamily::BernoulliLogit) {
-    std::vector<double> s(yd.size());
-    for (size_t n = 0; n < s.size(); ++n) s[n] = 2.0 * yd[n] - 1.0;
-    signs = b.constant_vec(s);
-  }
-  // Constants that Stan Math adds outside its sums.
-  if ((spec.family == GlmFamily::PoissonLog ||
-       spec.family == GlmFamily::NegBinomial2Log) &&
-      !propto)
-    b.target_add(
-        b.constant(-fused_glm_outcome_data(spec.family, spec.y_int.data(), N)
-                        .lgamma_y_sum));
-  if (normal && !propto)
-    b.target_add(b.constant(stan::math::NEG_LOG_SQRT_TWO_PI * (double)N));
-  // The scale must be positive and finite.
-  if (has_aux(spec.family)) {
-    const std::string what = normal ? "Scale vector" : "Precision parameter";
-    const auto check = [&](ValueId v) {
-      const ValueId ok = b.cmp(
-          CmpOp::Lt, v, b.constant(std::numeric_limits<double>::infinity()));
-      const ValueId pos = b.cmp(CmpOp::Gt, v, b.constant(0.0));
-      const ValueId bad =
-          b.unary(UnaryOp::Not, b.binary(BinaryOp::And, ok, pos));
-      b.if_else(
-          bad,
-          [&] {
-            b.reject(std::string(fn) + ": " + what +
-                         " must be positive finite, but is ",
-                     {v});
-            return std::vector<ValueId>{};
-          },
-          [&] { return std::vector<ValueId>{}; });
-    };
-    if (spec.scalar_aux) {
-      check(aux);
-    } else {
-      b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)N - 1), {},
-                 [&](ValueId n, const std::vector<ValueId>&) {
-                   check(b.extract(aux, {n}));
-                   return std::vector<ValueId>{};
-                 });
-    }
-  }
-
-  const auto pick = [&](ValueId v, bool scalar, ValueId n) {
-    return scalar ? v : b.extract(v, {n});
-  };
-  b.for_loop(
-      b.constant_i32(0), b.constant_i32((int32_t)N - 1), {},
-      [&](ValueId n, const std::vector<ValueId>&) {
-        // eta = X[n] * beta, columns in order.
-        ValueId eta;
-        for (int64_t k = 0; k < K; ++k) {
-          const ValueId ck = b.constant_i32((int32_t)k);
-          const ValueId term =
-              b.binary(BinaryOp::Mul, b.extract(X, {n, ck}),
-                       b.extract(beta, {b.constant_i32((int32_t)k)}));
-          eta = k == 0 ? term : b.binary(BinaryOp::Add, eta, term);
-        }
-        // alpha, in the order of the graph's ops.
-        ValueId alpha = pick(base, spec.scalar_base, n);
-        if (spec.has_a) alpha = b.binary(BinaryOp::Add, alpha, a);
-        if (spec.n_gathers >= 1) {
-          ValueId t1 = b.extract(r1, {b.extract(J1c, {n})});
-          if (spec.has_Z1)
-            t1 = b.binary(BinaryOp::Mul, t1, pick(Z1, spec.scalar_Z1, n));
-          if (spec.n_gathers == 1) {
-            alpha = b.binary(BinaryOp::Add, alpha, t1);
-          } else {
-            ValueId t2 = b.extract(r2, {b.extract(J2c, {n})});
-            if (spec.has_Z2)
-              t2 = b.binary(BinaryOp::Mul, t2, pick(Z2, spec.scalar_Z2, n));
-            alpha = spec.grouped_terms
-                        ? b.binary(BinaryOp::Add, alpha,
-                                   b.binary(BinaryOp::Add, t1, t2))
-                        : b.binary(BinaryOp::Add,
-                                   b.binary(BinaryOp::Add, alpha, t1), t2);
-          }
-        }
-        ValueId lp;
-        switch (spec.family) {
-          case GlmFamily::BernoulliLogit: {
-            // Stan Math's cutoff at |ytheta| = 20. The exponent is clamped
-            // below at -20 so that the branch not taken stays finite.
-            const ValueId theta = b.binary(BinaryOp::Add, eta, alpha);
-            const ValueId yt =
-                b.binary(BinaryOp::Mul, b.extract(signs, {n}), theta);
-            const ValueId lo = b.cmp(CmpOp::Lt, yt, b.constant(-20.0));
-            const ValueId hi = b.cmp(CmpOp::Gt, yt, b.constant(20.0));
-            const ValueId clamped = b.select(lo, b.constant(-20.0), yt);
-            const ValueId em =
-                b.unary(UnaryOp::Exp, b.unary(UnaryOp::Neg, clamped));
-            const ValueId mid =
-                b.unary(UnaryOp::Neg, b.unary(UnaryOp::Log1p, em));
-            lp = b.select(hi, b.unary(UnaryOp::Neg, em), b.select(lo, yt, mid));
-            break;
-          }
-          case GlmFamily::PoissonLog: {
-            const ValueId theta = b.binary(BinaryOp::Add, eta, alpha);
-            lp = b.binary(BinaryOp::Sub,
-                          b.binary(BinaryOp::Mul, b.extract(yv, {n}), theta),
-                          b.unary(UnaryOp::Exp, theta));
-            break;
-          }
-          case GlmFamily::NormalId: {
-            const ValueId sg = pick(aux, spec.scalar_aux, n);
-            const ValueId inv = b.binary(BinaryOp::Div, b.constant(1.0), sg);
-            const ValueId ys = b.binary(
-                BinaryOp::Mul,
-                b.binary(BinaryOp::Sub,
-                         b.binary(BinaryOp::Sub, b.extract(yr, {n}), eta),
-                         alpha),
-                inv);
-            lp = b.binary(BinaryOp::Mul, b.constant(-0.5),
-                          b.binary(BinaryOp::Mul, ys, ys));
-            if (!propto || spec.aux_active)
-              lp = b.binary(BinaryOp::Sub, lp, b.unary(UnaryOp::Log, sg));
-            break;
-          }
-          case GlmFamily::NegBinomial2Log: {
-            const ValueId theta = b.binary(BinaryOp::Add, eta, alpha);
-            const ValueId phi = pick(aux, spec.scalar_aux, n);
-            const ValueId log_phi = b.unary(UnaryOp::Log, phi);
-            const ValueId lse = b.binary(BinaryOp::LogSumExp, theta, log_phi);
-            const ValueId y = b.extract(yv, {n});
-            const ValueId yp = b.binary(BinaryOp::Add, y, phi);
-            lp = b.unary(UnaryOp::Neg, b.binary(BinaryOp::Mul, yp, lse));
-            if (!propto || xab)
-              lp = b.binary(BinaryOp::Add, lp,
-                            b.binary(BinaryOp::Mul, y, theta));
-            if (!propto || spec.aux_active) {
-              lp = b.binary(BinaryOp::Add, lp, b.unary(UnaryOp::Lgamma, yp));
-              // multiply_log(phi, phi) is phi * log(phi) for phi > 0. Not
-              // BinaryOp::MultiplyLog: with one value in both operands the
-              // interpreter's pullback keeps only the second partial.
-              lp = b.binary(
-                  BinaryOp::Add, lp,
-                  b.binary(BinaryOp::Sub, b.binary(BinaryOp::Mul, phi, log_phi),
-                           b.unary(UnaryOp::Lgamma, phi)));
-            }
-            break;
-          }
-        }
-        b.target_add(lp);
-        return std::vector<ValueId>{};
-      });
+  bool xab = false;
+  if (fused_glm_none(spec, &xab)) return out;
+  const FusedGlmConstants c = emit_fused_glm_constants(b, spec);
+  if (fused_glm_has_constant(spec))
+    b.target_add(b.constant(fused_glm_constant(spec)));
+  emit_fused_glm_aux_check(b, spec, v.aux);
+  b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)N - 1), {},
+             [&](ValueId n, const std::vector<ValueId>&) {
+               b.target_add(emit_fused_glm_row(b, spec, v, c, xab, n));
+               return std::vector<ValueId>{};
+             });
   return out;
 }
 
@@ -919,6 +960,721 @@ std::shared_ptr<ir::StanLirProgram> build_fused_glm_stanlir_program(
       p->has_effect = true;
   p->module = std::move(fm.module);
   return p;
+}
+
+// ===========================================================================
+// The StanLIR pass
+
+namespace {
+
+using ir::KernelCall;
+using ir::KernelSite;
+using ir::OpKind;
+
+// The values a matched site reads, and how alpha adds its terms.
+struct IrPeel {
+  ValueId base;
+  ValueId r[2], Z[2];
+  std::vector<int> J[2];
+  int n_gathers = 0;
+  bool grouped = false;
+  uint32_t loop = ir::kNone;  // the For that builds alpha, removed
+};
+
+class IrGlmFuser {
+ public:
+  IrGlmFuser(ir::Module& m, uint32_t fn, const FuseGlmOptions& opt)
+      : m_(m), fn_(fn), opt_(opt) {}
+
+  int run() {
+    index();
+    std::vector<uint32_t> sites;
+    for (uint32_t oi : order_)
+      if (m_.ops[oi].kind == OpKind::CallKernel) sites.push_back(oi);
+    int fused = 0;
+    for (uint32_t oi : sites)
+      if (fuse_one(oi)) {
+        ++fused;
+        index();
+      }
+    return fused;
+  }
+
+ private:
+  int64_t len(ValueId v) const { return m_.type(v).size(); }
+  uint32_t def(ValueId v) const {
+    return v.v < def_.size() ? def_[v.v] : ir::kNone;
+  }
+  bool in_region(ValueId v, uint32_t r) const {
+    return def(v) != ir::kNone && op_region_[def(v)] == r;
+  }
+  // Defined outside region r and its nested regions (or a parameter).
+  bool outside(ValueId v, uint32_t r) const {
+    uint32_t vr = v.v < val_region_.size() ? val_region_[v.v] : ir::kNone;
+    for (int guard = 0; vr != ir::kNone && guard < 1 << 20; ++guard) {
+      if (vr == r) return false;
+      vr = region_parent_[vr];
+    }
+    return true;
+  }
+
+  void index() {
+    const size_t nv = m_.types.size();
+    def_.assign(nv, ir::kNone);
+    val_region_.assign(nv, ir::kNone);
+    uses_.assign(nv, 0);
+    op_region_.assign(m_.ops.size(), ir::kNone);
+    region_parent_.assign(m_.regions.size(), ir::kNone);
+    order_.clear();
+    walk(m_.functions[fn_].body, ir::kNone);
+    for (ValueId r : m_.functions[fn_].results) ++uses_[r.v];
+  }
+  void walk(uint32_t r, uint32_t parent) {
+    region_parent_[r] = parent;
+    for (ValueId a : m_.regions[r].args) val_region_[a.v] = r;
+    for (uint32_t oi : m_.regions[r].ops) {
+      const ir::Op& op = m_.ops[oi];
+      order_.push_back(oi);
+      op_region_[oi] = r;
+      for (int k = 0; k < op.n_in; ++k) ++uses_[m_.in(op, k).v];
+      for (int k = 0; k < op.n_out; ++k) {
+        def_[m_.out(op, k).v] = oi;
+        val_region_[m_.out(op, k).v] = r;
+      }
+      for (int k = 0; k < op.n_regions; ++k)
+        walk(op.first_region + (uint32_t)k, r);
+    }
+  }
+
+  bool const_scalar(ValueId v, double* x) const {
+    const uint32_t d = def(v);
+    if (d == ir::kNone || m_.ops[d].kind != OpKind::Const || len(v) != 1)
+      return false;
+    *x = m_.pool[m_.ops[d].aux];
+    return true;
+  }
+
+  // An integer scalar of a loop body at trip `n` (iv the induction
+  // variable): constants, the index, IAdd/ISub/IMul and reads of constant
+  // vectors, as Stan's int arithmetic computes them. False for anything
+  // else or a value outside int range.
+  bool ival(ValueId v, ValueId iv, int64_t n, int64_t* out,
+            int depth = 0) const {
+    if (depth > 16 || len(v) != 1) return false;
+    if (v == iv) {
+      *out = n;
+      return true;
+    }
+    const uint32_t d = def(v);
+    if (d == ir::kNone) return false;
+    const ir::Op& op = m_.ops[d];
+    const auto fits = [](int64_t x) {
+      return x >= std::numeric_limits<int32_t>::min() &&
+             x <= std::numeric_limits<int32_t>::max();
+    };
+    switch (op.kind) {
+      case OpKind::Const: {
+        const double x = m_.pool[op.aux];
+        if (x != std::trunc(x) || !fits((int64_t)x)) return false;
+        *out = (int64_t)x;
+        return true;
+      }
+      case OpKind::Cast: {
+        if ((ir::CastOp)op.sub != ir::CastOp::ToI32) return false;
+        return fval(m_.in(op, 0), iv, n, out, depth + 1);
+      }
+      case OpKind::Extract:
+        if (m_.type(m_.in(op, 0)).elem != Elem::I32) return false;
+        return fval(v, iv, n, out, depth);
+      case OpKind::Binary: {
+        const auto bop = (BinaryOp)op.sub;
+        if (bop != BinaryOp::IAdd && bop != BinaryOp::ISub &&
+            bop != BinaryOp::IMul)
+          return false;
+        int64_t a, b;
+        if (!ival(m_.in(op, 0), iv, n, &a, depth + 1) ||
+            !ival(m_.in(op, 1), iv, n, &b, depth + 1))
+          return false;
+        const int64_t r = bop == BinaryOp::IAdd   ? a + b
+                          : bop == BinaryOp::ISub ? a - b
+                                                  : a * b;
+        if (!fits(r)) return false;
+        *out = r;
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+  // A read of a constant vector at an integer index, as an integer.
+  bool fval(ValueId v, ValueId iv, int64_t n, int64_t* out, int depth) const {
+    const uint32_t d = def(v);
+    if (d == ir::kNone || m_.ops[d].kind != OpKind::Extract ||
+        m_.ops[d].n_in != 2)
+      return false;
+    const ir::Op& op = m_.ops[d];
+    const ValueId c = m_.in(op, 0);
+    const uint32_t cd = def(c);
+    if (cd == ir::kNone || m_.ops[cd].kind != OpKind::Const ||
+        m_.type(c).rank != 1)
+      return false;
+    int64_t i;
+    if (!ival(m_.in(op, 1), iv, n, &i, depth + 1) || i < 0 || i >= len(c))
+      return false;
+    const double x = m_.pool[m_.ops[cd].aux + (size_t)i];
+    if (x != std::trunc(x) || std::fabs(x) > 2147483647.0) return false;
+    *out = (int64_t)x;
+    return true;
+  }
+
+  // Loop body facts while matching.
+  struct Body {
+    uint32_t region = ir::kNone;
+    ValueId iv, mu;
+    int64_t lo = 0, N = 0;
+    std::unordered_set<uint32_t> used;  // ops the match accounts for
+  };
+
+  // An integer index whose value at every trip n is f(n); fills `at`.
+  bool index_values(const Body& B, ValueId v, std::vector<int64_t>* at) const {
+    at->resize((size_t)B.N);
+    for (int64_t t = 0; t < B.N; ++t)
+      if (!ival(v, B.iv, B.lo + t, &(*at)[(size_t)t])) return false;
+    return true;
+  }
+  bool row_index(const Body& B, ValueId v) const {
+    std::vector<int64_t> at;
+    if (!index_values(B, v, &at)) return false;
+    for (int64_t t = 0; t < B.N; ++t)
+      if (at[(size_t)t] != t) return false;
+    return true;
+  }
+  // x[row] for a vector x of length N defined outside the loop.
+  bool row_read(const Body& B, ValueId v, ValueId* x) const {
+    const uint32_t d = def(v);
+    if (d == ir::kNone || op_region_[d] != B.region) return false;
+    const ir::Op& op = m_.ops[d];
+    if (op.kind != OpKind::Extract || op.n_in != 2) return false;
+    const ValueId c = m_.in(op, 0);
+    if (m_.type(c).rank != 1 || len(c) != B.N || !row_index(B, m_.in(op, 1)))
+      return false;
+    *x = c;
+    return true;
+  }
+  // r[J[row]] (0-based groups in range), r defined outside the loop.
+  bool gather_read(const Body& B, ValueId v, ValueId* r,
+                   std::vector<int>* J) const {
+    const uint32_t d = def(v);
+    if (d == ir::kNone || op_region_[d] != B.region) return false;
+    const ir::Op& op = m_.ops[d];
+    if (op.kind != OpKind::Extract || op.n_in != 2) return false;
+    const ValueId c = m_.in(op, 0);
+    if (m_.type(c).rank != 1 || m_.type(c).elem != Elem::F64 ||
+        !outside(c, B.region) || len(c) < 1)
+      return false;
+    std::vector<int64_t> at;
+    if (!index_values(B, m_.in(op, 1), &at)) return false;
+    J->resize((size_t)B.N);
+    for (int64_t t = 0; t < B.N; ++t) {
+      if (at[(size_t)t] < 0 || at[(size_t)t] >= len(c)) return false;
+      (*J)[(size_t)t] = (int)at[(size_t)t];
+    }
+    *r = c;
+    return true;
+  }
+  // A term r[J] (* Z), Z a scalar from outside the loop or Z[row].
+  bool term(const Body& B, ValueId a, ValueId b, ValueId* r, ValueId* Z,
+            std::vector<int>* J) const {
+    for (int k = 0; k < 2; ++k) {
+      const ValueId g = k ? b : a, z = k ? a : b;
+      if (!gather_read(B, g, r, J)) continue;
+      if (z.v == ir::kNone) {
+        *Z = ValueId{};
+        return true;
+      }
+      if (m_.type(z).elem != Elem::F64) continue;
+      ValueId zv;
+      if (row_read(B, z, &zv)) {
+        *Z = zv;
+        return true;
+      }
+      if (len(z) == 1 && outside(z, B.region)) {
+        *Z = z;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // alpha's sum, read through Add and contracted Fma (a * b + c).
+  struct Node {
+    enum Kind { Leaf, Prod, Sum } kind = Leaf;
+    ValueId v, a, b;  // Leaf: v; Prod: a * b
+    int lhs = -1, rhs = -1;
+  };
+  int parse(const Body& B, ValueId v, std::vector<Node>* nodes,
+            int depth = 0) const {
+    Node nd;
+    nd.v = v;
+    const uint32_t d = def(v);
+    const bool here =
+        d != ir::kNone && op_region_[d] == B.region && len(v) == 1 && depth < 4;
+    if (here) {
+      const ir::Op& op = m_.ops[d];
+      if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add) {
+        nd.kind = Node::Sum;
+        nd.lhs = parse(B, m_.in(op, 0), nodes, depth + 1);
+        nd.rhs = parse(B, m_.in(op, 1), nodes, depth + 1);
+      } else if (op.kind == OpKind::Ternary &&
+                 (ir::TernaryOp)op.sub == ir::TernaryOp::Fma &&
+                 op.aux == ir::kFmaContracted) {
+        Node prod;
+        prod.kind = Node::Prod;
+        prod.v = v;
+        prod.a = m_.in(op, 0);
+        prod.b = m_.in(op, 1);
+        nodes->push_back(prod);
+        nd.kind = Node::Sum;
+        nd.lhs = (int)nodes->size() - 1;
+        nd.rhs = parse(B, m_.in(op, 2), nodes, depth + 1);
+      } else if (op.kind == OpKind::Binary &&
+                 (BinaryOp)op.sub == BinaryOp::Mul) {
+        nd.kind = Node::Prod;
+        nd.a = m_.in(op, 0);
+        nd.b = m_.in(op, 1);
+      }
+    }
+    nodes->push_back(nd);
+    return (int)nodes->size() - 1;
+  }
+  bool is_mu(const Body& B, const Node& n) const {
+    ValueId x;
+    return n.kind == Node::Leaf && row_read_carried(B, n.v, &x);
+  }
+  bool row_read_carried(const Body& B, ValueId v, ValueId* x) const {
+    const uint32_t d = def(v);
+    if (d == ir::kNone || op_region_[d] != B.region) return false;
+    const ir::Op& op = m_.ops[d];
+    if (op.kind != OpKind::Extract || op.n_in != 2 || m_.in(op, 0) != B.mu ||
+        !row_index(B, m_.in(op, 1)))
+      return false;
+    *x = B.mu;
+    return true;
+  }
+  bool term_node(const Body& B, const Node& n, IrPeel* P, int k) const {
+    if (n.kind == Node::Prod)
+      return term(B, n.a, n.b, &P->r[k], &P->Z[k], &P->J[k]);
+    if (n.kind == Node::Leaf)
+      return term(B, n.v, ValueId{}, &P->r[k], &P->Z[k], &P->J[k]);
+    return false;
+  }
+
+  // alpha built by
+  //   for (n in lo:hi) mu[n - lo] = mu[n - lo] + <terms>;
+  // from the base `init`, in one of the shapes B + T1, B + (T1 + T2) and
+  // (B + T1) + T2.
+  bool peel_loop(ValueId alpha, int64_t N, IrPeel* P) const {
+    const uint32_t fo = def(alpha);
+    if (fo == ir::kNone) return false;
+    const ir::Op& op = m_.ops[fo];
+    if (op.kind != OpKind::For || (op.law & ir::kForReverse) || op.n_in != 3 ||
+        op.n_out != 1 || op.n_regions != 1 || uses_[alpha.v] != 1)
+      return false;
+    double lo, hi;
+    if (!const_scalar(m_.in(op, 0), &lo) || !const_scalar(m_.in(op, 1), &hi) ||
+        hi - lo + 1 != (double)N)
+      return false;
+    const ValueId init = m_.in(op, 2);
+    if (len(init) != N || m_.type(init).rank != 1) return false;
+    Body B;
+    B.region = op.first_region;
+    const ir::Region& R = m_.regions[B.region];
+    if (R.args.size() != 2 || R.ops.empty()) return false;
+    B.iv = R.args[0];
+    B.mu = R.args[1];
+    B.lo = (int64_t)lo;
+    B.N = N;
+    const ir::Op& y = m_.ops[R.ops.back()];
+    if (y.kind != OpKind::Yield || y.n_in != 1) return false;
+    const uint32_t ins = def(m_.in(y, 0));
+    if (ins == ir::kNone || op_region_[ins] != B.region) return false;
+    const ir::Op& iop = m_.ops[ins];
+    if (iop.kind != OpKind::Insert || iop.n_in != 3 || m_.in(iop, 0) != B.mu ||
+        !row_index(B, m_.in(iop, 1)) || uses_[B.mu.v] != 2)
+      return false;
+    std::vector<Node> nodes;
+    const int root = parse(B, m_.in(iop, 2), &nodes);
+    const Node& rt = nodes[(size_t)root];
+    if (rt.kind != Node::Sum) return false;
+    IrPeel Q;
+    Q.base = init;
+    Q.loop = fo;
+    bool ok = false;
+    for (int s = 0; s < 2 && !ok; ++s) {
+      const Node& x = nodes[(size_t)(s ? rt.rhs : rt.lhs)];
+      const Node& t = nodes[(size_t)(s ? rt.lhs : rt.rhs)];
+      if (is_mu(B, x)) {
+        // B + T1, or B + (T1 + T2).
+        if (term_node(B, t, &Q, 0)) {
+          Q.n_gathers = 1;
+          ok = true;
+        } else if (t.kind == Node::Sum &&
+                   term_node(B, nodes[(size_t)t.lhs], &Q, 0) &&
+                   term_node(B, nodes[(size_t)t.rhs], &Q, 1)) {
+          Q.n_gathers = 2;
+          Q.grouped = true;
+          ok = true;
+        }
+      } else if (x.kind == Node::Sum && term_node(B, t, &Q, 1)) {
+        // (B + T1) + T2.
+        for (int u = 0; u < 2 && !ok; ++u) {
+          const Node& xm = nodes[(size_t)(u ? x.rhs : x.lhs)];
+          const Node& xt = nodes[(size_t)(u ? x.lhs : x.rhs)];
+          if (is_mu(B, xm) && term_node(B, xt, &Q, 0)) {
+            Q.n_gathers = 2;
+            ok = true;
+          }
+        }
+      }
+    }
+    if (!ok) return false;
+    // Every op of the body feeds the Insert, or is an index check that
+    // cannot fail; nothing else (no effect, no other result) may go.
+    std::unordered_set<uint32_t> cone;
+    std::vector<ValueId> stack{m_.in(y, 0)};
+    while (!stack.empty()) {
+      const ValueId v = stack.back();
+      stack.pop_back();
+      const uint32_t d = def(v);
+      if (d == ir::kNone || op_region_[d] != B.region || !cone.insert(d).second)
+        continue;
+      const ir::Op& o = m_.ops[d];
+      for (int k = 0; k < o.n_in; ++k) stack.push_back(m_.in(o, k));
+    }
+    for (uint32_t oi : R.ops) {
+      const ir::Op& o = m_.ops[oi];
+      if (oi == R.ops.back()) continue;
+      if (o.kind == OpKind::CheckIndex) {
+        if (o.n_in != 1) return false;
+        std::vector<int64_t> at;
+        if (!index_values(B, m_.in(o, 0), &at)) return false;
+        for (int64_t i : at)
+          if (i < 1 || i > (int64_t)o.aux) return false;
+        continue;
+      }
+      if (!cone.count(oi) || o.n_regions != 0) return false;
+      switch (o.kind) {
+        case OpKind::Const:
+        case OpKind::Binary:
+        case OpKind::Ternary:
+        case OpKind::Cast:
+        case OpKind::Extract:
+        case OpKind::Insert:
+          break;
+        default:
+          return false;
+      }
+    }
+    *P = std::move(Q);
+    return true;
+  }
+
+  bool fuse_one(uint32_t oi);
+  bool emit_loop_form(uint32_t glm_oi, const IrPeel& P, GlmFamily family,
+                      const GlmArgs& A, const GlmLayout& layout,
+                      const DensityMode& mode);
+
+  ir::Module& m_;
+  const uint32_t fn_;
+  const FuseGlmOptions& opt_;
+  std::vector<uint32_t> def_, val_region_, uses_, op_region_, region_parent_;
+  std::vector<uint32_t> order_;
+};
+
+// Removes op `oi` from region `r`, or replaces it by `with`.
+void splice(ir::Module& m, uint32_t r, uint32_t oi,
+            const std::vector<uint32_t>& with) {
+  std::vector<uint32_t>& ops = m.regions[r].ops;
+  const auto it = std::find(ops.begin(), ops.end(), oi);
+  if (it == ops.end()) throw std::logic_error("fused GLM: op not in region");
+  const auto at = ops.erase(it);
+  ops.insert(at, with.begin(), with.end());
+}
+
+bool IrGlmFuser::fuse_one(uint32_t oi) {
+  const ir::Op glm = m_.ops[oi];
+  if (glm.kind != OpKind::CallKernel ||
+      (KernelCall)glm.sub != KernelCall::Forward || glm.n_out != 1 ||
+      glm.n_regions != 0)
+    return false;
+  const KernelSite& site = m_.sites[glm.aux];
+  GlmFamily family;
+  if (!family_of(site.opcode, &family) || site.udata != nullptr ||
+      site.unit_seed || site.stateful || site.dyn_lengths != 0)
+    return false;
+  const GlmArgs A = glm_args(family);
+  if (glm.n_in != A.n_in || len(m_.out(glm, 0)) != 1) return false;
+  const DensityMode mode = DensityMode::of(site.variant);
+  if (mode.elementwise) return false;
+  GlmLayout layout;
+  try {
+    layout = glm_layout(site.idata.data(), (int64_t)site.idata.size());
+  } catch (...) {
+    return false;
+  }
+  const int64_t N = layout.rows, K = layout.cols;
+  const ValueId X = m_.in(glm, A.x), alpha = m_.in(glm, A.alpha),
+                beta = m_.in(glm, A.beta);
+  if (N <= 0 || K <= 0 || layout.row_vector_design() || len(X) != N * K ||
+      m_.type(X).layout != 0 || len(beta) != K)
+    return false;
+  if (family == GlmFamily::NormalId) {
+    if (layout.n_outcomes != 0 || len(m_.in(glm, A.y)) != N) return false;
+  } else if (layout.scalar_outcome(0) || layout.n_outcomes != N) {
+    return false;
+  }
+  if (len(alpha) != 1 && len(alpha) != N) return false;
+  if (A.aux >= 0 && len(m_.in(glm, A.aux)) != 1 && len(m_.in(glm, A.aux)) != N)
+    return false;
+  for (int k = 0; k < glm.n_in; ++k)
+    if (m_.type(m_.in(glm, k)).elem != Elem::F64) return false;
+#ifdef STANLI_ACCELERATE
+  // A large normal_id_glm goes to the BLAS kernel; keep it there.
+  if (family == GlmFamily::NormalId && accelerated_kernels_active()) {
+    stanli::Op gop;
+    gop.opcode = site.opcode;
+    gop.variant = site.variant;
+    gop.n_in = glm.n_in;
+    std::vector<Slot> slots((size_t)glm.n_in + 1);
+    for (int k = 0; k < glm.n_in; ++k) {
+      gop.in[k] = k;
+      slots[(size_t)k].len = len(m_.in(glm, k));
+    }
+    gop.out = glm.n_in;
+    slots.back().len = 1;
+    gop.idata = site.idata.data();
+    gop.n_idata = (int64_t)site.idata.size();
+    if (blas::accelerated_opcode(gop, slots.data()) != site.opcode)
+      return false;
+  }
+#endif
+
+  IrPeel P;
+  if (!peel_loop(alpha, N, &P)) {
+    P = IrPeel{};
+    P.base = alpha;
+  }
+  if (opt_.form == FusedGlmForm::Loop &&
+      emit_loop_form(oi, P, family, A, layout, mode)) {
+    if (opt_.diagnostics)
+      std::fprintf(
+          stderr,
+          "[fused_glm] stanlir loop family=%s gathers=%d N=%lld K=%lld\n",
+          glm_family_name(family), P.n_gathers, static_cast<long long>(N),
+          static_cast<long long>(K));
+    return true;
+  }
+
+  // The kernel form: OP_FUSED_GLM_GATHER with the graph pass's layout.
+  ValueId role[kFusedGlmRoles];
+  if (A.y >= 0) role[kRoleY] = m_.in(glm, A.y);
+  if (A.aux >= 0) role[kRoleAux] = m_.in(glm, A.aux);
+  for (int k = 0; k < P.n_gathers; ++k) {
+    role[k ? kRoleR2 : kRoleR1] = P.r[k];
+    role[k ? kRoleZ2 : kRoleZ1] = P.Z[k];
+  }
+  std::vector<int> present;
+  for (int r = 0; r < kFusedGlmRoles; ++r)
+    if (role[r].v != ir::kNone) present.push_back(r);
+  int role_input[kFusedGlmRoles];
+  int64_t role_offset[kFusedGlmRoles] = {};
+  std::fill(role_input, role_input + kFusedGlmRoles, -1);
+  std::vector<ValueId> ins{X, beta, P.base};
+  const uint32_t tmp = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  Builder b(m_);
+  b.set_region(tmp);
+  if (present.size() <= 3) {
+    for (int r : present) {
+      role_input[r] = (int)ins.size();
+      ins.push_back(role[r]);
+    }
+  } else {
+    // Keep the two longest roles direct and pack the rest.
+    std::vector<int> by_len = present;
+    std::stable_sort(by_len.begin(), by_len.end(),
+                     [&](int x, int y) { return len(role[x]) > len(role[y]); });
+    std::vector<char> direct(kFusedGlmRoles, 0);
+    direct[(size_t)by_len[0]] = direct[(size_t)by_len[1]] = 1;
+    for (int r : present)
+      if (direct[(size_t)r]) {
+        role_input[r] = (int)ins.size();
+        ins.push_back(role[r]);
+      }
+    std::vector<ValueId> parts;
+    int64_t at = 0;
+    for (int r : present) {
+      if (direct[(size_t)r]) continue;
+      role_offset[r] = at;
+      role_input[r] = (int)ins.size();
+      parts.push_back(role[r]);
+      at += len(role[r]);
+    }
+    ins.push_back(b.concat(parts));
+  }
+  std::vector<int32_t> idata;
+  for (int k = 0; k < P.n_gathers; ++k)
+    idata.insert(idata.end(), P.J[k].begin(), P.J[k].end());
+  idata.insert(idata.end(), site.idata.begin(), site.idata.end());
+  idata.push_back(static_cast<int>(family));
+  idata.push_back(P.n_gathers);
+  idata.push_back(P.grouped ? kFusedGlmGroupedTerms : 0);
+  idata.push_back(static_cast<int>(site.idata.size()));
+  idata.push_back(site.variant);
+  for (int r = 0; r < kFusedGlmRoles; ++r) {
+    idata.push_back(role_input[r]);
+    idata.push_back(static_cast<int>(role_offset[r]));
+    idata.push_back(role[r].v != ir::kNone ? static_cast<int>(len(role[r]))
+                                           : 0);
+  }
+  std::shared_ptr<const void> udata;
+  if (family == GlmFamily::PoissonLog || family == GlmFamily::NegBinomial2Log)
+    udata = std::make_shared<FusedGlmOutcomeData>(
+        fused_glm_outcome_data(family, layout.outcomes, N));
+  std::vector<int64_t> in_len;
+  for (ValueId v : ins) in_len.push_back(len(v));
+  KernelSite fused;
+  if (!bind_kernel_site(OP_FUSED_GLM_GATHER, 0, in_len, 1, std::move(idata),
+                        std::move(udata), &fused)) {
+    m_.regions[tmp].ops.clear();
+    return false;
+  }
+  fused.may_throw = site.may_throw;
+  const uint32_t s = b.add_site(std::move(fused));
+  b.emit(OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins,
+         {m_.out(glm, 0)}, s, glm.law, glm.flags);
+  // The scratch region stays, empty: regions made after it may follow.
+  std::vector<uint32_t> with = std::move(m_.regions[tmp].ops);
+  m_.regions[tmp].ops.clear();
+  splice(m_, op_region_[oi], oi, with);
+  if (P.loop != ir::kNone) splice(m_, op_region_[P.loop], P.loop, {});
+  if (opt_.diagnostics)
+    std::fprintf(stderr,
+                 "[fused_glm] stanlir kernel family=%s gathers=%d N=%lld "
+                 "K=%lld\n",
+                 glm_family_name(family), P.n_gathers,
+                 static_cast<long long>(N), static_cast<long long>(K));
+  return true;
+}
+
+// The loop form: build_fused_glm_module's rows, in place of the GLM op and
+// the one TargetAdd that reads it. Only without propto (the kernel form
+// decides what propto drops from the activity of its inputs at run time),
+// and only when the GLM's value goes nowhere else.
+bool IrGlmFuser::emit_loop_form(uint32_t glm_oi, const IrPeel& P,
+                                GlmFamily family, const GlmArgs& A,
+                                const GlmLayout& layout,
+                                const DensityMode& mode) {
+  if (mode.propto) return false;
+  const ir::Op glm = m_.ops[glm_oi];
+  const ValueId out = m_.out(glm, 0);
+  const uint32_t r = op_region_[glm_oi];
+  if (uses_[out.v] != 1) return false;
+  // The TargetAdd that reads it, with no effect or check between them.
+  const std::vector<uint32_t>& ops = m_.regions[r].ops;
+  const auto at = std::find(ops.begin(), ops.end(), glm_oi);
+  uint32_t ta = ir::kNone;
+  for (auto it = at + 1; it != ops.end(); ++it) {
+    const ir::Op& o = m_.ops[*it];
+    if (o.kind == OpKind::TargetAdd && o.n_in == 1 && m_.in(o, 0) == out) {
+      ta = *it;
+      break;
+    }
+    if ((o.flags & (ir::kEffect | ir::kMayThrow)) || o.n_regions != 0 ||
+        o.kind == OpKind::TargetAdd)
+      return false;
+  }
+  if (ta == ir::kNone) return false;
+  const ValueId X = m_.in(glm, A.x);
+  if (m_.type(X).rank != 2 || m_.type(X).dims[0] != layout.rows) return false;
+
+  FusedGlmSpec spec;
+  spec.family = family;
+  spec.N = layout.rows;
+  spec.K = layout.cols;
+  spec.n_gathers = P.n_gathers;
+  spec.has_Z1 = P.n_gathers >= 1 && P.Z[0].v != ir::kNone;
+  spec.has_Z2 = P.n_gathers >= 2 && P.Z[1].v != ir::kNone;
+  spec.grouped_terms = P.grouped;
+  spec.scalar_base = len(P.base) == 1;
+  spec.scalar_Z1 = spec.has_Z1 && len(P.Z[0]) == 1;
+  spec.scalar_Z2 = spec.has_Z2 && len(P.Z[1]) == 1;
+  spec.propto = false;
+  if (P.n_gathers >= 1) {
+    spec.n_groups1 = len(P.r[0]);
+    spec.J1 = P.J[0];
+  }
+  if (P.n_gathers >= 2) {
+    spec.n_groups2 = len(P.r[1]);
+    spec.J2 = P.J[1];
+  }
+  if (has_aux(family)) spec.scalar_aux = len(m_.in(glm, A.aux)) == 1;
+  if (family != GlmFamily::NormalId)
+    spec.y_int.assign(layout.outcomes, layout.outcomes + layout.n_outcomes);
+  try {
+    check_fused_glm_spec(spec);
+  } catch (const std::exception&) {
+    // An outcome that Stan Math rejects: the kernel form rejects it at run
+    // time, as the GLM op does.
+    return false;
+  }
+  FusedGlmValues v;
+  v.X = X;
+  v.beta = m_.in(glm, A.beta);
+  v.base = P.base;
+  if (P.n_gathers >= 1) {
+    v.r1 = P.r[0];
+    v.Z1 = P.Z[0];
+  }
+  if (P.n_gathers >= 2) {
+    v.r2 = P.r[1];
+    v.Z2 = P.Z[1];
+  }
+  if (A.aux >= 0) v.aux = m_.in(glm, A.aux);
+  if (A.y >= 0) v.yr = m_.in(glm, A.y);
+
+  const uint32_t tmp = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  Builder b(m_);
+  b.set_region(tmp);
+  const FusedGlmConstants c = emit_fused_glm_constants(b, spec);
+  if (fused_glm_has_constant(spec))
+    b.target_add(b.constant(fused_glm_constant(spec)));
+  emit_fused_glm_aux_check(b, spec, v.aux);
+  b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)spec.N - 1), {},
+             [&](ValueId n, const std::vector<ValueId>&) {
+               b.target_add(emit_fused_glm_row(b, spec, v, c, true, n));
+               return std::vector<ValueId>{};
+             });
+  // The scratch region stays, empty: the loops' regions follow it.
+  std::vector<uint32_t> with = std::move(m_.regions[tmp].ops);
+  m_.regions[tmp].ops.clear();
+  splice(m_, r, ta, with);
+  splice(m_, r, glm_oi, {});
+  if (P.loop != ir::kNone) splice(m_, op_region_[P.loop], P.loop, {});
+  return true;
+}
+
+}  // namespace
+
+int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
+                         const FuseGlmOptions& options) {
+  if (!options.enabled || fn_idx >= m.functions.size()) return 0;
+  const ir::FunctionRole role = m.functions[fn_idx].role;
+  if (role == ir::FunctionRole::Fwd || role == ir::FunctionRole::Bwd ||
+      role == ir::FunctionRole::Jvp)
+    return 0;
+  return IrGlmFuser(m, fn_idx, options).run();
 }
 
 // ===========================================================================
