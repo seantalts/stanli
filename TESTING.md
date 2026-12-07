@@ -1,20 +1,250 @@
 # Why should I trust this?
 
 stanli reimplements the Stan runtime. We test it against CmdStan at the
-versions pinned in [`deps/pins.env`](deps/pins.env). This page has four parts:
+versions pinned in [`deps/pins.env`](deps/pins.env). This page has five parts:
 
+- [Three tiers](#three-tiers) of numerical contract, and which one CI enforces
 - [The rule](#the-rule) that we hold every model to, and where CI enforces it
 - [Every model](#every-model), with how accurate each engine is on it
 - [The checks](#the-checks) that CI and we run
 - [Known limits](#known-limits)
 
+<a id="three-tiers"></a>
+
+## Three tiers
+
+stanli's numerical contract has three tiers. Each tier names the value that
+a result is checked against, the changes that it allows, and its gate.
+
+| tier | checked against | allows | gate | status |
+| --- | --- | --- | --- | --- |
+| `strict` | CmdStan's value, computed in CmdStan's order | nothing that moves a value more than 10 ULP from CmdStan | [the rule](#the-rule): 10 ULP from CmdStan, or the ledger's bound | CI enforces it on the shipped build today. There is no switch for it yet, because the default build meets it. |
+| `default` | the true value, from an 80-digit evaluation ([`tools/hp`](tools/hp/README.md)) | any change that keeps every value within the gate: FMA, vectorized or blocked reductions, SIMD kernels, reassociation and other algebraic rewrites | [the default gate](#the-default-tier) | defined here and executable in [`tools/hp/contract.py`](tools/hp/contract.py); CI does not run it yet |
+| `fast` | CmdStan's value, and the true value | approximate transcendental functions and closed forms over observations | [fast mode](#fast-mode): 1e-12 relative error, and the sampling checks | opt-in, `--fast-math` |
+
+The strict tier is CmdStan's evaluation order. The default tier is mathematical
+accuracy, whatever the order. Until CI runs the default gate, a change that
+meets the default tier but not the strict tier cannot merge. The first such
+change must also add the `strict` switch and the CI job that
+[Platforms](#default-tier-platforms) describes.
+
+<a id="the-default-tier"></a>
+
+### The default tier
+
+Call an engine's value `y`, its 80-digit value `t` and CmdStan's value `c`.
+The value can be a log density, a gradient entry, a directional derivative
+or an output. It passes when
+
+    |y - t| <= max(k * u * S, |c - t|)    or    |y - c| <= 10 ULP of c
+    S = max(|t|, min(A, kappa_max * B), F),   B = max(|t|, F)
+
+with `u = 2^-53`, `k = 20` and `kappa_max = 2^19`:
+
+- `A` is the value's absolute condition scale (below). `A / B` is its
+  condition number.
+- `F` is a floor: 0 for a log density and an output, and the largest entry
+  of the 80-digit gradient for a gradient entry. For a derivative along a
+  unit vector it is the 2-norm of CmdStan's gradient, and for a sampled
+  coordinate CmdStan's largest gradient entry, both over CmdStan's finite
+  entries. At a point without a CmdStan gradient (points 3 and 4, and the
+  near-mode and tail points) it is the largest 80-digit derivative measured
+  there, which is smaller than the gradient's norm by about `sqrt(n)`, so
+  these points are scored more strictly. The floor of a gradient
+  entry is the scale that [the rule](#the-ulp-gate) uses, and it keeps an
+  entry that cancels to nearly zero from failing on rounding that is small
+  next to the gradient.
+- `|c - t|` means that stanli never has to be closer to the true value than
+  CmdStan. A value without a CmdStan value drops this term.
+- The second clause nests the strict tier in the default tier. A finite
+  CmdStan value `c` that `y` is within 10 ULP of (`|y - c| <= 10 * ulp(c)`,
+  the strict rule) always passes, as `cmdstan`, even when `c` is itself
+  farther from `t` than `k * u * S`. Without the clause, `t = 1000`,
+  `c = t * (1 + 25u)` and `y = c + 8 ULP` would fail a value that the strict
+  tier accepts. The price is that a `y` that matches CmdStan also passes
+  where `t` is wrong, so the checks on the 80-digit evaluator itself carry
+  that risk. When the gate scores CmdStan's own values, it drops both
+  clauses that use `c`.
+- If `S` is 0, `y` must be within `k` subnormal steps of 0. Non-finite values
+  must match: both NaN, or the same infinity.
+
+Why `k = 20`: when `A` and `F` are at most `|t|`, the bound is
+`20 * 2^-53 * |t|`, which is between 10 and 20 ULP of `t`. So at condition
+number 1 the first clause allows what the strict rule allows, measured from
+the true value instead of from CmdStan. That alone does not make the strict
+tier a subset of the default tier, because CmdStan can be farther than that
+from `t`; the second clause does. The calibration over the corpus is in
+[the note](notes/validation/2026-12-06-default-tier-oracle.md).
+
+**Provenance of the calibration numbers.** Every number that this page and
+[`tools/hp/README.md`](tools/hp/README.md) quote from that calibration was
+measured against CmdStan, on MIR that `deps/stanc3/stanc` compiled from stanc3
+`1083383`. `deps/pins.env` pins `6909f36`. No stanli arm was built or scored
+for it: that needs a build against the pinned `6909f36`, and until one has
+been scored, the shipped build has not been checked against the default gate.
+
+Why `kappa_max = 2^19`: `k * u * kappa_max` is 1.16e-9, close to the 1e-9
+that the corpus benchmark ([`tools/numerical_gates.py`](tools/numerical_gates.py))
+allows. The two gates measure different things. The benchmark compares stanli
+with CmdStan by `|a - b| / max(|a|, |b|, 1)`, and the default gate compares a
+value with the true value. They are independent, and a model must pass both:
+the default gate does not relax the benchmark's gate or its named exceptions.
+A value with a larger condition number is ill-conditioned. Its bound is capped there, and a value that passes only with
+the uncapped `A` is reported as `ill_conditioned`. It needs a named exception
+with its measured cause, as `ILL_CONDITIONED` in `tools/verify_refs.py` and
+the gates in `tools/numerical_gates.py` have today.
+
+**How `tools/hp` computes `A`.** `A` is the larger of two estimates. Both
+come from the 80-digit evaluation and never from the engine under test, so a
+wrong value cannot widen its own bound.
+
+1. **Terms.** The evaluator records the terms that make up the target: each
+   element of a density, each Jacobian term and each other increment of
+   `target`. For the log density, `A = sum |term|`. For gradient coordinate
+   `i`, `A_i = sum |d term / d theta_i|`, from the same central differences
+   that give the gradient, so it costs no extra evaluations. Adding `n`
+   terms in any order has an error of at most about `(n - 1) * u * A`, and a
+   pairwise or blocked sum about `log2(n) * u * A`. Reverse mode adds up a
+   gradient entry from the same terms, so `A_i` plays the same role for it.
+2. **1-ULP nudges** (`hp_eval.py --nudges R`). The point moves by one ULP in
+   every coordinate, up or down by a seeded draw (a coordinate at 0 moves by
+   `u`), and `A = max |y(nudged) - y| / u` over `R` nudges. The reasons in
+   `tools/numerical_gates.py` quote this measurement. It costs `R`
+   evaluations for the log density, and `2nR` for a full gradient.
+
+By default `hp_eval.py` uses only the terms (`--nudges 0`). The nudges rarely
+change a verdict: over 123 models where CmdStan failed some value, two nudges
+per point turned 3 of 149 failing log densities into passes. The terms
+themselves pass 981 log densities over the corpus, against 975 with `A = 0`.
+These counts are CmdStan's values scored on MIR from stanc3 `1083383`, not
+from the pinned `6909f36` (see the provenance paragraph above).
+
+The limits of these estimates:
+
+- The terms do not see cancellation inside one term, such as a dot product
+  in a linear predictor or a matrix factorization. The nudge sees some of
+  it, and the CmdStan term covers the rest.
+- A larger `A` passes more values. The cap at `kappa_max` limits that.
+  Each term counts once, so the term scale is never smaller than `|t|`, but
+  it can be much larger than the error of a well-ordered sum.
+- `A` too small fails good values. Gradient entries near zero have the floor
+  `F`. When the two finite differences take different branches, their term
+  lists differ in length, and the coordinate falls back to `A = 0`.
+- Data are not nudged. Both engines read the same doubles.
+- For a sum of many terms, `k` does not grow with `n`. CmdStan adds up a
+  target in order, and at large `n` its error can exceed `k * u * A`. In
+  `nn_rbm1bJ100` it is 1,007 and 7,365 times `u * S` at points 0 and 2, with
+  every term of one sign. Values like these pass by the CmdStan term.
+
+**Approximation by design.** Some functions compute an approximation on
+purpose: the ODE solvers stop at their tolerances, the algebraic solvers at
+theirs, `integrate_1d`, `integrate_1d_double_exponential` and
+`integrate_1d_gauss_kronrod` at theirs, and `wiener_lpdf` stops its
+series at an error bound of 1e-6. `tools/hp` computes their exact values with
+a Taylor-series ODE integrator, Newton's method, tanh-sinh quadrature and the
+full series. CmdStan's distance from those values is method error, not
+rounding: the log density of `s2_wiener` is 2.8e-11 from it, and that of
+`examplemodels_ode_one_comp_mm` 1.6e-10. A value that depends on one of these
+functions passes within `|c - t| + k * u * S`. Without a CmdStan value it is
+reported as `method`, which the gate cannot score.
+
+A Taylor series is exact only where the ODE's right-hand side is smooth.
+Linear interpolation of data or a branch on the state makes it wrong without
+warning, so `tools/hp` also solves each ODE with a Dormand-Prince integrator
+at a tolerance of 1e-16 for each step. If the two solutions differ in any component by
+more than 1e-12 of that component's largest value, the model gets no reference value.
+`beeguts_guts_sd` and `rbioacc_odetk` interpolate data and are refused.
+
+`tools/hp` has no reference for the adjoint ODE solver, for DAEs or for
+`wiener_lpdf` with 5 or 7 parameters. Stiff ODEs need so many Taylor steps
+that they reach the timeout.
+
+<a id="default-tier-large-models"></a>
+
+### Large models
+
+An evaluation at 80 digits costs about a microsecond for each operation. A
+full finite-difference gradient takes `2n + 1` evaluations of the full data.
+At `N = 10^5` to `10^6` rows, or with thousands of parameters, that is too
+slow. The default tier is checked with three kinds of evidence instead:
+
+1. **Full data, `O(1)` evaluations.** `hp_eval.py` evaluates the log
+   density, `--dirs D` derivatives along seeded unit vectors (`2D`
+   evaluations) and `--coord-sample K` seeded coordinates (`2K`
+   evaluations), each with its condition scale, at the full `N`. The cost
+   does not depend on `n`, and `--jobs` runs the evaluations in parallel. A
+   projection on a random unit vector has the size of the whole gradient
+   error, so `D = 4` directions find an error spread over many coordinates,
+   but they dilute an error in one coordinate by about `1/sqrt(n)`. The
+   sampled coordinates catch such an error with probability about `K / n`
+   for each coordinate that has it.
+2. **Smaller data, every coordinate.** The same program on smaller data
+   (`tools/gen_size_sweep.py` writes four models at 10^3, 10^4 and 10^5
+   rows) gets the full finite-difference gradient. This checks every
+   coordinate's code, but not how the error grows with `N`.
+3. **Full data, every coordinate, against CmdStan.** CmdStan's gradient at
+   the full `N` costs one evaluation, and the replay and the corpus
+   benchmark compare every entry within 1e-9.
+
+The first kind finds error that grows with `N`, the second finds an error in
+one coordinate's code, and the third bounds every coordinate at the full
+size. For dense models, `tools/hp` multiplies matrices exactly with BLAS
+([the dense path](tools/hp/README.md#the-dense-path)): one 80-digit log density
+of `nn_rbm1bJ100` (a 60,000 x 785 data matrix, 79,411 parameters) takes 30
+to 54 s, and the whole model, at 3 points with 4 directions, 449 s with
+`--jobs 8`; each worker process reaches 12.3 GB, so `--jobs 8` needs
+proportionally more memory in total. It did not finish within 1,800 s before.
+
+<a id="default-tier-platforms"></a>
+
+### Platforms and identical bits
+
+The true values do not depend on the platform, so the default gate is the
+same formula on every platform. One libm can differ from another by an ULP
+or so in a transcendental function. At condition number 1 the bound leaves at
+least 10 ULP for that, and an amplified difference grows with `A`. FMA is
+allowed. Today the strict rule handles such libm differences with
+`platform_bounds` in the ledger.
+
+**CI.** Today the replay checks the shipped build against CmdStan on Linux
+x86-64 in each pull request, and on macOS arm64 after a merge and for a pull
+request that can move a value of the replay. Windows does not replay the
+main corpus; it runs CTest, which includes the local corpora. Before the first change that only the default tier allows, the
+replay needs 80-digit values stored for every value that it checks, as the
+ledger's `true_values` are stored now. The replay then checks the default
+build against them with `contract.check` on Linux x86-64, Windows x86-64 and
+macOS arm64, and the strict build against CmdStan as today. The CI runners'
+CPUs vary, and hosted runners do not guarantee AVX-512, so the check must
+hold on whichever CPU a runner has.
+
+**Identical bits.** The default tier does not promise the same bits on
+different instruction sets, operating systems or CPU models. It promises the
+default gate on each of them. On one machine, one build with one seed and the
+same data must give the same draws: a kernel may choose its order of
+summation by instruction set, but not by thread timing. Today no shipped
+kernel of stanli's own is chosen by instruction set at run time
+(`STANLI_AVX2_KERNELS` is off). The libraries that stanli calls can choose,
+though. glibc on x86-64 selects FMA builds of `exp`, `log`, `log2`, `pow`,
+`atan`, `atan2`, `asin`, `atanh`, `sinh`, `expm1` and `log1p` at load time
+when the CPU has FMA and AVX2 (`sysdeps/x86_64/fpu/multiarch/ifunc-fma.h`),
+and the system BLAS and LAPACK (Accelerate on macOS) choose their own
+kernels. We have
+not compared results across CPU models, so the same bits on every CPU of a
+platform is not measured, and not promised.
+
+The strict tier uses CmdStan's order, with no FMA contraction
+(`-ffp-contract=off`) and no kernels of stanli's own chosen at run time. The
+same caveats about libm and the system BLAS apply. On other operating systems,
+results can differ wherever the libms differ. To reproduce a run bit for bit,
+use the same build on the same machine.
+
 <a id="numerical-policy"></a>
 
 ## The rule
 
-Each model has three fixed test points in unconstrained space. At each point
-stanli computes the log density, every gradient entry and every value that a
-draw writes. A draw writes the constrained parameters, the transformed
+This rule is the [strict tier](#three-tiers). Each model has three fixed test
+points in unconstrained space. At each point stanli computes the log density,
+every gradient entry and every value that a draw writes. A draw writes the constrained parameters, the transformed
 parameters and the generated quantities. The code calls these values
 `write_array`, and this page calls them outputs.
 
@@ -1002,9 +1232,10 @@ The oracle has limits:
 
 ### Fast mode
 
-Fast mode (`fast_math`, see [docs/fast-mode.md](docs/fast-mode.md)) may add up
-sums in a different order and replace arithmetic over observations with closed
-forms. The 10 ULP rule does not apply to it.
+Fast mode (`fast_math`, see [docs/fast-mode.md](docs/fast-mode.md)) is the
+[fast tier](#three-tiers). It may add up sums in a different order and replace
+arithmetic over observations with closed forms. The 10 ULP rule does not apply
+to it.
 `tools/verify_refs.py --fast-math` replays the same points against the same
 CmdStan references. At each point:
 
@@ -1146,7 +1377,18 @@ value. For those values, the only evidence is the distance from CmdStan.
 ### We test three points for each model
 
 Agreement at three points does not prove agreement over the whole parameter
-space. The sampler checks cover a small part of that gap.
+space. The sampler checks cover a small part of that gap. `tools/hp` can
+compute true values at more points (`--point-profile`: stanli_check's points
+3 and 4, points near a given centre, and points far out in the tails), but
+CmdStan has no values there, and only stanli_check's points 0 to 4 can be
+scored without another engine's values.
+
+### The default gate does not run in CI
+
+[The default tier](#the-default-tier) is defined and runs in `tools/hp`, but
+no CI job checks it. CI enforces the strict tier. Until the replay stores
+true values for every value and checks them on each platform, a change that
+needs the default tier cannot merge.
 
 ### Two models have a known mismatch
 

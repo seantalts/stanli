@@ -8,7 +8,13 @@ true value. The results of the 2026-10-09 run are in
 The reference is an mpmath interpreter over stanli's MIR (`stanc --O0
 --debug-optimized-mir`). It evaluates `log_prob_propto_jacobian` at 80 digits
 with the same propto term dropping as Stan Math. It needs `mpmath` and, for
-speed, `gmpy2`; point `PYTHONPATH` at a directory holding them.
+speed, `gmpy2` and `numpy` (for [the dense path](#the-dense-path)); point
+`PYTHONPATH` at a directory holding them. Without `numpy` the results are the
+same, only slower.
+
+It is also the oracle of the [default tier](../../TESTING.md#the-default-tier):
+`contract.py` holds that tier's gate, and `hp_eval.py` scores every arm with
+it ([The default gate](#the-default-gate)).
 
 ## One model
 
@@ -29,7 +35,15 @@ unit vectors drawn from `random.Random("MODEL:POINT:K")`, each by a central
 difference with two evaluations. The seeds are in the output JSON.
 `--grad-index 1,387` adds, above that size, a central difference along each
 listed coordinate (1-based, as the ULP ledger names gradient entries), stored
-as `grad_coord` in the point's entry.
+as `grad_coord` in the point's entry. `--coord-sample K` adds `K` coordinates
+drawn with the seed `MODEL:POINT:coords`, because a projection dilutes the
+error of one coordinate by about `1/sqrt(n)`. `--all-coords` takes the full
+gradient at any size. `--jobs J` runs the evaluations of a gradient in `J`
+processes forked from the one that prepared the data.
+
+A model given as a path to a `.stan` file is read with the `.json` file
+beside it (or no data). It has no CmdStan values; use it for the fixtures
+corpus and for scaled data, such as the files of `tools/gen_size_sweep.py`.
 
 Transformed parameters and generated quantities:
 
@@ -50,6 +64,125 @@ Errors, in `metrics.py`: log density `|a-b| / max(|a|,|b|,1)`; full gradient
 [TESTING.md](../../TESTING.md#fast-mode)); directional `|g.v - D| / max(1,
 |g_cmdstan|_2)` with `|v| = 1`, where `g` is the arm's gradient and `D` the
 reference derivative.
+
+## The default gate
+
+At each point `hp_eval.py` stores under `cond` the condition scale `A` of
+the log density (`lp`, and `lp_nudge` with `--nudges`), of each gradient entry
+(`grad`), of each direction (`dirs`) and of each sampled coordinate
+(`grad_coord`). Under `gate` it stores, for each arm, the verdict of the log
+density and a summary of the gradient's verdicts: the count of each verdict,
+the worst one, the largest `ratio = |y - t| / (u S)` and the largest
+condition number. A value passes the bound when its ratio is at most 20.
+The printed `gate` line gives the verdict and the ratio.
+
+The verdicts, from best to worst:
+
+- `pass`: within `k u S`.
+- `cmdstan`: outside that, but no farther from the true value than CmdStan
+  (for a value with method error, within CmdStan's distance plus `k u S`).
+- `method`: the value depends on a function that approximates by design
+  (`method_error` in the point's entry lists them) and there is no CmdStan
+  value.
+- `ill_conditioned`: passes only with a condition number above `2^19`.
+- `fail`.
+
+`A` comes from the terms of the target, which the evaluator records in each
+evaluation (`Interp.logp(theta, record=True)`, `Interp.terms`). Each density
+records its elements through `mpvals.term_sum`, and `Interp.add_target`
+keeps them only when they add up to the increment, so the terms always sum
+to the target. `--nudges R` adds the sensitivity to `R` 1-ULP nudges of the
+point. [TESTING.md](../../TESTING.md#the-default-tier) gives the formula,
+the reasons for `k = 20` and `2^19`, and the limits of both estimates.
+
+The gate is `|y - t| <= max(20 * 2^-53 * S, |c - t|)`, or `|y - c| <=
+10 * ulp(c)` for a finite CmdStan value `c`: the second clause nests the
+strict tier in the default tier, so a value that the strict tier accepts
+passes, as `cmdstan`. Scoring CmdStan itself drops both clauses that use `c`.
+
+**Provenance.** The calibration numbers in this README and in TESTING.md were
+measured against CmdStan on MIR from stanc3 `1083383`, not the pinned
+`6909f36`. The stanli arm awaits a build against the pinned `6909f36`.
+
+## Points
+
+`--point-profile` picks named points instead of `--points`:
+
+| profile | points |
+| --- | --- |
+| `default` | 0, 1, 2: the points of the CmdStan references |
+| `extended` | also 3 and 4, stanli_check's other points (`contract.point_value` ports `check_point` from `tests/cross_path.hpp`) |
+| `near-mode` | `near0` to `near2`: a centre plus 1e-3 times a seeded random sign in each coordinate. The centre is `--center FILE`, a JSON list of unconstrained values such as a posterior mode; without it, zero, which is not a mode |
+| `tail` | `tail4`, `tail8`: point 3's coordinates scaled to at most 4 and 8 |
+| `all` | all of these |
+
+CmdStan has values only at 0 to 2, and stanli_check runs only 0 to 4. At the
+other points the entry stores `theta`, and `--engine-values FILE` (a JSON
+object `{"POINT": [lp, g1, ...]}`) scores any engine that can evaluate there.
+
+## The dense path
+
+`mpdense.py` keeps a data matrix of at least 2^16 doubles as a `DMat`, a
+numpy array that reads like a `Mat` and makes mpf values on demand, and it
+multiplies matrices of at least 2^15 multiply-adds exactly. Each row of the
+left factor and each column of the right factor is written as integers times
+a power of two. The integers are split into limbs of 8 to 40 bits, with
+`bits_a + bits_b + ceil(log2 K) <= 53`, so that BLAS adds up `K` limb products
+without rounding, whatever its order or its use of FMA. The limb products are
+added exactly in int64 digits, and each entry is rounded once. The result is
+the exact product rounded to the working precision, at least as accurate as
+the `mp.fsum` of mpf products. Without numpy, for non-finite entries, or for
+a row that spans more than 4096 bits, the mpmath path runs.
+`STANLI_HP_DENSE=0` turns the fast path off.
+
+The module pins BLAS to one thread, because a forked worker deadlocks in a
+BLAS thread pool that its parent started.
+
+For `nn_rbm1bJ100` (a 60,000 x 785 data matrix times a 785 x 100 parameter
+matrix) one log density took over 11 minutes without finishing and held 9 GB
+of mpf data. It now takes 32 to 54 s, and the whole model (3 points, 4
+directions, `--jobs 8`) 449 s; each worker process reaches 12.3 GB, so `--jobs 8` needs
+proportionally more memory in total. Most of the rest is the 6 million `tanh` calls
+and the conversion of the product to mpf.
+
+## Functions
+
+Beyond Stan's arithmetic, densities and transforms, the evaluator has:
+
+- `csr_matrix_times_vector`; `qr_thin_Q`, `qr_thin_R`, `qr_R`, and `qr_Q` for
+  a matrix with no more rows than columns. R's diagonal is made non-negative,
+  as Stan Math does, which makes the decomposition unique for full-rank
+  input. A zero on that diagonal, or the full `qr_Q` of a tall matrix, is
+  refused, because Stan's result then depends on Eigen's Householder vectors.
+- `rows_dot_product`, `columns_dot_product`, their `_self` forms, and the
+  `unit_vector` transform.
+- `map_rect`, run job by job.
+- With method error, marked in `method_error`:
+  - `algebra_solver`, `solve_newton`, `solve_powell` and their `_tol` forms
+    (`mpsolve.py`): Newton's method until the root is exact to the working
+    precision. Stan's tolerances and `max_num_steps` are not used, so a point
+    where Stan rejects for running out of steps gets a value here. With
+    several roots, the two solvers can find different ones.
+  - `integrate_1d`, `integrate_1d_double_exponential`,
+    `integrate_1d_gauss_kronrod` and their `_tol` forms: mpmath's tanh-sinh
+    quadrature, with Stan Math's `xc` (the signed distance to the nearest
+    limit, splitting at 0; always NaN for Gauss-Kronrod).
+  - `ode_rk45`, `ode_bdf`, `ode_adams`, `ode_ckrk`, their `_tol` forms and
+    `integrate_ode_*`: mpmath's Taylor-series integrator (`mp.odefun`). Stiff
+    systems are too slow for it and reach the timeout. A Taylor series is
+    wrong without warning where the right-hand side has a kink, such as
+    linear interpolation of data, so `check_ode` in `mpinterp.py` also
+    solves the system with a Dormand-Prince 5(4) integrator at a tolerance
+    of 1e-16 for each step. When the two differ in any component by more than 1e-12 of that
+    component's largest value, the model stops with `Unsupported`.
+    `beeguts_guts_sd` and `rbioacc_odetk` stop there.
+  - `wiener_lpdf` with four parameters: the full small-time or large-time
+    series, whichever converges faster. Stan Math stops them at an error
+    bound of 1e-6.
+
+Not supported: the adjoint ODE solver (`ode_adjoint_tol_ctl`), the DAE solver,
+the five- and seven-parameter `wiener_lpdf`, and `_rng` functions in the log
+density. A model that needs one stops with `Unsupported`.
 
 ## The corpus
 
@@ -140,4 +273,7 @@ density, GP diagonal fusion, islands).
 multiprecision stanli (Stan Math with a wider scalar type) was not used.
 `mpinterp.py` is the interpreter; `mpdens.py`, `mpextra.py`, `mpfun.py`,
 `mptrans.py` and `mpvals.py` hold densities, transforms, functions and value
-types. Tests are in `tests/test_hp_reference.py`.
+types. `contract.py` holds the default gate, the condition scale, the points
+and the parallel evaluations; `mpdense.py` the dense path; `mpsolve.py` the
+algebraic solver. Tests are in `tests/test_hp_reference.py` and
+`tests/test_hp_oracle.py`.
