@@ -149,7 +149,8 @@ CmdStan. Much of the graph's extra accuracy came from adding adjoints
 pairwise inside kernels, which a direct lowering can reproduce op by op.
 The 28 models that remain need what reroll did to whole loops.
 
-`s2_sar` and `s2_sar_error` are open. They fail the CmdStan gate itself
+`s2_sar` and `s2_sar_error` were open until the next commit fixed them
+(see below). They fail the CmdStan gate itself
 (grad[4], 12 and 15 scaled ULP, with no ledger entry), so every way out
 below has to fix them. The shipped build equals CmdStan bit for bit at
 that point. `0886a748` made two of the four differing values agree. lp
@@ -209,4 +210,15 @@ The experiment ran neither the loop-table pass nor GLM fusion on the
 region. Porting those passes could therefore change the result for at
 most 4 of the 28 models. The other 24 need reroll's vector reductions, a
 ledger change or a rule change.
+
+### `s2_sar` fixed
+
+The region lowering gave `dot_self` `OP_DOT` variant 0. The graph lowering
+(`lower_funapp.cpp`) selects variant 1 for an active `dot_self` of an Eigen
+value, which is the `Matrix<var>` overload: it sums the squares in source
+order, and its adjoint is `(2 * seed) * x`. With the region lowering doing
+the same, `s2_sar` and `s2_sar_error` pass the strict gate under the
+experiment switch (worst 4 ULP). The shipped gates stay green. No model
+now fails the CmdStan gate itself under the experiment. What remains
+is the 28 truth-gate models and the 19 refusals.
 

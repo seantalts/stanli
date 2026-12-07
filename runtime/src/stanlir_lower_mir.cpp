@@ -4373,7 +4373,15 @@ Val Lowerer::call(const mir::Expr& e) {
       const Val d = elementwise_binary(BinaryOp::Sub, a, b, 0, false);
       return kernel(OP_DOT, {d, d}, Val{}, 0, 0x3, {}, e.name);
     }
-    return kernel(OP_DOT, {a, b}, Val{}, 0, 0x3, {}, e.name);
+    // The Matrix<var> dot_self overload sums squares in source order and
+    // contributes (2 * seed) * x once, unlike a two-input dot product; the
+    // graph lowering (lower_funapp.cpp) selects variant 1 for it too.
+    const uint8_t variant = paired->arity == 1 && !opts.in_write_array &&
+                                    mir::any_argument_active(e) &&
+                                    mir::eigen_leaf(e.args[0])
+                                ? 1
+                                : 0;
+    return kernel(OP_DOT, {a, b}, Val{}, variant, 0x3, {}, e.name);
   }
 
   if (const BuiltinSpec* grouped = shaped_builtin_spec(

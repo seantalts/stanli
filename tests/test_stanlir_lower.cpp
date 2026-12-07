@@ -827,6 +827,36 @@ void test_more_checks_and_kernels() {
                       [&] { bad.forward(in.data(), out.data()); }));
 }
 
+void test_dot_self_variant() {
+  // An active dot_self of a vector takes OP_DOT variant 1, as the graph
+  // lowering does (the Matrix<var> overload: squares summed in source
+  // order, adjoint (2 * seed) * x); a dot_product keeps variant 0.
+  Stmt s = block(
+      {assign("d", fun("dot_self", {var("v", kVec)})),
+       assign("e", fun("dot_product", {var("v", kVec), var("w", kVec)}))});
+  Island is =
+      lower(s,
+            {{"v", vector_in(3)},
+             {"w", vector_in(3)},
+             {"d", scalar_in()},
+             {"e", scalar_in()}},
+            {{"v", {0.5, -1.25, 2.0}}, {"w", {1.0, 2.0, 3.0}}}, {"d", "e"});
+  if (!lowered("dot_self", is)) return;
+  int self = 0, pair = 0;
+  for (const KernelSite& site : is.res.program->module->sites) {
+    if (site.opcode != OP_DOT) continue;
+    if (site.variant == 1) ++self;
+    if (site.variant == 0) ++pair;
+  }
+  expect_true("dot_self takes OP_DOT variant 1", self == 1);
+  expect_true("dot_product takes OP_DOT variant 0", pair == 1);
+  const Run r = run(is, is.inputs(), {1.0, 1.0});
+  close("dot_self", r.out[0], 0.25 + 1.5625 + 4.0);
+  close("dot_product", r.out[1], 0.5 - 2.5 + 6.0);
+  close("dot_self + dot_product grad v[1]", grad_of(is, r, "v"), 2 * 0.5 + 1.0);
+  check_fd("dot_self", is, is.inputs(), {1.0, 1.0});
+}
+
 void test_static_var() {
   // A data-only local feeds fmax and pow: their laws come from MIR, not
   // from dataflow, and an inactive live-in keeps its kStaticVar.
@@ -1526,6 +1556,7 @@ int main() {
       {"kernels", test_kernels},
       {"checks_and_matrix_functions", test_checks_and_matrix_functions},
       {"more_checks_and_kernels", test_more_checks_and_kernels},
+      {"dot_self_variant", test_dot_self_variant},
       {"static_var", test_static_var},
       {"refusals", test_refusals},
       {"ode_callback", test_ode_callback},
