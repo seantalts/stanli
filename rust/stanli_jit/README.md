@@ -1,0 +1,218 @@
+# stanli_jit: the Cranelift JIT crate
+
+This crate is milestone 0B of the StanLIR plan. It compiles a StanLIR
+module, serialized as SLR1, into native code with Cranelift, and it installs
+that code in executable memory. Nothing in the runtime calls it yet. Its
+clients are [`tests/test_stanli_jit.cpp`](../../tests/test_stanli_jit.cpp)
+and, after 0B merges onto milestone 0A, the differential tests that compare
+it with 0A's `InterpRunner`. The measured results are in
+[the milestone note](../../notes/execution/2026-12-06-stanlir-jit-crate.md).
+
+## The interface
+
+- [`include/stanli_jit.h`](include/stanli_jit.h) is a byte-for-byte copy of
+  0A's `runtime/include/stanli/stanli_jit.h` at commit `16990d91`
+  (`STANLI_SLR1_VERSION` 1, `STANLI_JIT_ABI_VERSION` 1). It declares
+  `stanli_jit_compile`, `stanli_jit_code_free` and `stanli_jit_version`,
+  the frame offsets, and the 29 callouts. Do not edit the copy; copy the
+  header again when 0A changes it.
+- [`include/stanli_jit_exec.h`](include/stanli_jit_exec.h) is this crate's
+  own companion header. It declares `stanli_jit_available`,
+  `stanli_jit_exec_install`, `stanli_jit_exec_run` and
+  `stanli_jit_exec_free`, which put a compiled `stanli_jit_code` into W^X
+  memory and run one of its entries. A module has four entries (Fwd, Bwd,
+  WriteArray, Jvp). An entry that the module lacks has the offset
+  `STANLI_JIT_NO_ENTRY` (`UINT64_MAX`), and running it returns
+  `STANLI_JIT_EXEC_ERR_NO_ENTRY`.
+- `src/lib.rs` implements these seven functions, and they are the only
+  global symbols of the prelinked archive.
+
+## How a compile works
+
+- **Decoding** (`src/slr1.rs`). The decoder reads the exact layout that
+  0A's `serialize_slr1` writes: the header, the frame offsets, types,
+  ops, operands, regions, functions, the constant pool, kernel sites and
+  messages. It bounds every count by the bytes that remain before it
+  allocates anything. A bad magic, version or ABI, or frame offsets that
+  disagree with the layout, return `STANLI_JIT_ERR_BAD_ABI`. A buffer over
+  `STANLI_JIT_MAX_IR_BYTES` returns `STANLI_JIT_ERR_TOO_LARGE`. Any other
+  structural problem, including trailing bytes and a module with no
+  entry, returns `STANLI_JIT_ERR_BAD_IR`. Lowering also checks every
+  value, region and site reference, so bad input never reaches a Cranelift
+  assertion.
+- **Lowering** (`src/lower.rs`). Every value lives in `IrFrame::vals`, as
+  in the interpreter, and the generated code reads and writes it there in
+  the interpreter's order. The code finds every frame and `KernelCtx` field
+  through the offsets in the SLR1 header, so it never depends on the C++
+  struct layout. Loop-carried values and region results are parallel
+  assignments; when a source overlaps a destination, the code copies
+  through a stack buffer first. A kernel call fills the fields of
+  `ctxs[site]` that have offsets, aligns the scratch pad, and calls
+  `site_fns[2 * site + backward]`.
+- **One buffer.** Every present entry goes into one position-independent
+  buffer, aligned to 16 bytes. The compiler refuses any function whose
+  code needs a relocation (`STANLI_JIT_ERR_RELOC`). All external
+  calls go through `frame->fns`, so the crate needs neither
+  `cranelift-module` nor `cranelift-jit`.
+- **Errors at run time.** An entry returns 0, or 1 with
+  `IrFrame::exception` set. Every value-dependent error goes through a
+  callout that stores the exception: index and range checks, integer
+  division by zero, `reject`, tape growth and the tape underflow check.
+  Compiled code never traps.
+
+### What the runtime must do before a run
+
+SLR1 carries no kernel `udata`, so the runner must load
+`ctxs[site].idata`, `ctxs[site].n_idata` and `ctxs[site].udata` from the
+module's sites before it runs an entry. The generated code writes every
+other `KernelCtx` field that has an offset, and leaves fields without one
+(`state`, `dyn_*`) untouched. Everything else is the same as for the
+interpreter: reset the tape, set `lp`, `mode` and `lp_adj`, load the
+parameters and, for a multi-sweep backward, rewind the tape cursors.
+
+### What it cannot lower
+
+These ops return `STANLI_JIT_ERR_UNSUPPORTED`, with the op's index and
+name in the message, because the 29 callouts of ABI 1 cannot compute them
+with the interpreter's exact result:
+
+- the values of `fmax`, `fmin`, `atan2`, `hypot`, `inv_logit` and `logit`;
+- a `log_sum_exp` reduction, and the pullbacks of `lgamma` (which needs
+  digamma) and `inv_logit`;
+- a sum with a grouping other than in order, and any sum of more than 32
+  elements, because 0A's `sum_grouped` switches to another association
+  order above that length;
+- `fatal_error`, and `reject` or `print` with operands;
+- `Fma` on x86_64, which has no fused instruction in the baseline;
+- an `Insert` whose indices share storage with its result, and a parallel
+  assignment of overlapping values that is too large for the stack buffer.
+
+The runtime then keeps using the interpreter.
+
+### Known differences from the interpreter
+
+The differential tests should allow for these:
+
+- Tape underflow and a missing data pointer report the interpreter's text
+  through `FN_REJECT`, so the exception is a `std::domain_error`, while the
+  interpreter throws `std::logic_error`.
+- Integer modulus by zero uses `FN_DIV_ZERO`, so its message is the one for
+  division, not Stan's `modulus` message.
+- The sign bit of a NaN that arithmetic produces depends on how the C++
+  compiler arranged the expression (clang rewrites `t * -sin(x)` as
+  `(-t) * sin(x)`). Compare NaNs by class, not by bits.
+
+## Platform choices (Fable A3)
+
+- **ISA.** `cranelift-codegen` builds with `x86` on x86_64 and `arm64` on
+  aarch64, chosen by `cfg(target_arch)`, never with `host-arch`.
+  `target_lexicon::Triple::host()` is the target that the crate was
+  compiled for.
+- **x86-64 baseline: SSE2.** The crate enables SSE3, SSSE3, SSE4.1 and
+  SSE4.2 only when the running CPU has them, and it never enables AVX or
+  FMA. Without SSE4.1, `floor`, `ceil` and `trunc` call `fns` instead of
+  Cranelift's libcalls, which would be relocations.
+- **No FMA by default.** Cranelift does not contract `fmul` and `fadd`, and
+  the crate emits `fma` only for StanLIR's explicit `Fma` op on aarch64,
+  where the instruction rounds exactly as `std::fma` does. 0A's runtime is
+  built with `-ffp-contract=off`, so neither side fuses.
+- **Stack probes and unwinding.** `enable_probestack = true` with the
+  inline strategy, because an outline probe would be a libcall.
+  `unwind_info = false` and `preserve_frame_pointers = true`; no exception
+  ever unwinds through generated code.
+- **No unwinding across the C boundary.** Every `extern "C"` function runs
+  inside `catch_unwind`, with `panic = "unwind"`. A Rust bug therefore
+  returns `STANLI_JIT_ERR_INTERNAL` (or `STANLI_JIT_EXEC_ERR_PANIC`) instead
+  of ending an R or Python session. `STANLI_JIT_FLAG_TEST_PANIC` makes
+  `stanli_jit_compile` panic on purpose, and the test checks that the
+  prelinked archive catches it.
+- **Executable memory** (`src/memory.rs`). One mapping per installed code
+  buffer:
+
+  | OS | Allocate | Make executable |
+  | --- | --- | --- |
+  | macOS arm64 | `mmap(RWX, MAP_JIT)` | `pthread_jit_write_protect_np(0)`, copy, `(1)`, `sys_icache_invalidate` |
+  | macOS x86_64, Linux | `mmap(RW)` | copy, `mprotect(RX)`, plus `__clear_cache` on aarch64 |
+  | Windows | `VirtualAlloc(RW)` | copy, `VirtualProtect(RX)`, `FlushInstructionCache` |
+
+  `stanli_jit_available()` maps a page, writes a function that returns 42,
+  and runs it. It caches the answer until the process forks.
+- **Fork.** A `pthread_atfork` child handler advances an epoch.
+  `stanli_jit_exec_run` compares the installation's epoch and process id
+  with the current ones and returns `STANLI_JIT_EXEC_ERR_FORKED` after a
+  fork. The pid check also catches a fork that skipped the atfork
+  handlers. The child installs the `stanli_jit_code` again; it never unmaps
+  the parent's mapping.
+- **Caps.** `STANLI_JIT_MAX_IR_BYTES` bounds the input, and the crate
+  refuses more than 256 MiB of generated code.
+
+## Build and linking
+
+CMake builds the crate when `STANLI_ENABLE_JIT` is on. On macOS and Linux
+that is the default when `cargo` and `rustc` are on the `PATH`. On Windows
+it is opt-in (see below), and for Emscripten it is always off. The build
+runs `cargo build --release --locked`, with `MACOSX_DEPLOYMENT_TARGET`
+passed through cargo's `[env]`, and it builds for `STANLI_RUST_TARGET` or
+the triple that matches `CMAKE_OSX_ARCHITECTURES`.
+
+CMake then **prelinks** the Rust archive. `cc -r` turns it into one
+relocatable object in which only the seven `stanli_jit_*` functions stay
+global (`-exported_symbols_list` on macOS; one
+`objcopy --keep-global-symbol` per function elsewhere). The object goes
+into `libstanli_jit_prelinked.a`. Without this step the Rust archive's
+`compiler_builtins` would supply C runtime helpers such as `__muldc3` to
+the C++ runtime. That silently changes the implementation of complex
+arithmetic, and we saw it happen on macOS arm64 before this step existed.
+
+The imported target `stanli_jit` is linked into `stanli_shared` and
+`stanli`. No runtime source calls it yet, so the linker takes nothing from
+it. **Open item:** the entry points match the `stanli_*` patterns in
+`tools/exported_symbols.{txt,map}`. The runtime change that first calls
+them must keep them out of the exports. It can rename them, give them
+hidden visibility in the prelink step, or exclude them in the export lists.
+
+## Size (macOS arm64)
+
+Before the SLR1 rewrite, a program that referenced the full API grew by
+2.14 MB stripped and 0.85 MB under gzip -9 (one ISA, `opt-level = "s"`,
+thin LTO). This has not been measured again since the rewrite.
+
+## Windows (MSYS2 UCRT64) considerations (Fable A3.7)
+
+This crate has not yet been built on Windows, so there the JIT is opt-in
+(`-DSTANLI_ENABLE_JIT=ON`). The CI jobs that inherit the runner's `PATH`
+would otherwise find rustup's cargo, which targets MSVC, not MinGW. The CMake
+path uses the same `cc -r` plus `objcopy` prelink as Linux, with
+`ws2_32 userenv bcrypt ntdll` as link libraries. lld (the CLANG64
+toolchain) does not support relocatable COFF links, so the prelink needs GNU
+ld (UCRT64) or another way to make symbols local. Before a Windows job turns
+the JIT on, check these:
+
+- The Windows wheel links `stanli.dll` with `-static` under MSYS2 UCRT64
+  GCC, and CI fails on any import of `msvcrt` or `lib*` DLLs. The rustup
+  `x86_64-pc-windows-gnu` standard library targets the older `msvcrt`
+  MinGW flavour. Try MSYS2's own `mingw-w64-ucrt-x86_64-rust` package first,
+  because it is built against UCRT. Run the existing import check on the
+  linked DLL as the pass condition.
+- `x86_64-pc-windows-gnullvm` uses UCRT but expects LLVM's unwinder. With
+  `panic = "unwind"`, that could put two unwinders into one `libstdc++`
+  DLL. The prelink makes Rust's unwinding symbols local, but it does not
+  remove the second unwinder.
+- Arbitrary Code Guard makes `VirtualProtect` fail; `stanli_jit_available`
+  then returns 0 and installation returns
+  `STANLI_JIT_EXEC_ERR_UNAVAILABLE`. Large frames rely on inline stack
+  probes. The crate registers no unwind tables (`RtlAddFunctionTable`), so
+  a crash dump will not unwind through JIT frames.
+
+## Not yet done
+
+- Vendoring: `cargo vendor` output pinned in `deps/pins.env`, plus a
+  `--offline` build. Today the build fetches crates.io (`--locked`).
+- License notices for the new crates in `THIRD_PARTY_LICENSES.md`.
+- Builds on x86_64 (macOS, Linux), Linux aarch64 and Windows. Only macOS
+  arm64 has been built and tested.
+- CI jobs (`dtolnay/rust-toolchain`, a JIT-off job).
+- ABI 2. 0A's working tree has an uncommitted ABI 2 header (SLR1 version
+  2, `states`, `module` and `ctx_state` offsets, five more callouts). This
+  crate implements ABI 1 and refuses ABI 2 buffers with
+  `STANLI_JIT_ERR_BAD_ABI`.
