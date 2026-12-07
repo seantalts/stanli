@@ -222,3 +222,26 @@ experiment switch (worst 4 ULP). The shipped gates stay green. No model
 now fails the CmdStan gate itself under the experiment. What remains
 is the 28 truth-gate models and the 19 refusals.
 
+## Rolled loops and the unroll retry
+
+`lower_mir_island` first rolls every loop of more than `kUnrollMax` (256)
+trips into a StanLIR `For`. If that program refuses, it lowers the region
+again with loops unrolled up to `kUnrollRetryMax` (65,536) trips. The probe
+was run again at `81c1de23` with that retry turned off by a temporary
+switch, which was not committed
+([data](data/2026-12-07-m5c1c-region-probe-posteriordb-noretry.tsv)):
+
+- 383 of 416 bodies lower rolled, against 397 with the retry. The retry
+  rescues 14 models.
+- 11 of the 14 refuse rolled because an lpmf in the loop needs its integer
+  outcomes known at compile time (`poisson_lpmf`, `bernoulli_lpmf`,
+  `ordered_logistic_lpmf` and others). The per-trip data table that
+  `pass_loop_data_tables` should build is the rolled form of those
+  outcomes. `ch12_m12_6` needs a range index with run-time bounds, and
+  `gpcm_latent_reg_irt` an extent known only at run time.
+- Loops of up to 256 trips always unroll. 45 of the 383 rolled bodies
+  still have more than 20,000 StanLIR ops; `cm_rdm` has 901,689. The
+  graph path also unrolls and then rerolls, so this is not new cost, but a
+  direct path keeps it unless the lowerer rolls short loops too. The
+  preparation time and memory of such a path have not been measured.
+
