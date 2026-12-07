@@ -90,6 +90,7 @@ Lowering::Lowering(Lowering& parent, RegionTrialTag,
   udf_depth = parent.udf_depth;
   udf_autodiff_ctx = parent.udf_autodiff_ctx;
   udf_formal_autodiff = parent.udf_formal_autodiff;
+  in_reduce_sum_child = parent.in_reduce_sum_child;
 }
 PreparedContext Lowering::prepared_context() {
   if (!data_prepared)

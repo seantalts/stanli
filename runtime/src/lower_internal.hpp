@@ -1057,6 +1057,9 @@ struct Lowering {
   // Names the reduce_sum rewrite binds its lowered slice under, kept
   // distinct so nested calls do not share one.
   int reduce_sum_slices = 0;
+  // Set while lowering one chunk of a retained reduce_sum. A reduction
+  // inside it stays a whole-slice call: the chunk already runs on a worker.
+  bool in_reduce_sum_child = false;
   // Scope entries bound under names no statement spells, in creation
   // order, so a write_array rollback can drop the ones made after its mark.
   std::vector<std::string> synthetic_names;

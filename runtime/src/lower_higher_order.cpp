@@ -1,6 +1,8 @@
 #include "lower_internal.hpp"
+#include <stanli/constfold.hpp>
 #include <stanli/debug_switch.hpp>
 #include <stanli/reduce_sum.hpp>
+#include <stanli/stanlir_parfor.hpp>
 #include <stanli/detail/input_ranges.hpp>
 #include <stanli/threading.hpp>
 
@@ -88,6 +90,10 @@ mir::Expr Lowering::slice_bound_literal(int64_t value, const std::string& raw) {
   return literal;
 }
 namespace {
+// A child's read-only fill this long or longer is shared between chains
+// (try_lower_parallel_reduce_sum). Shorter ones cost less to copy than to
+// bind; the reduction kernel borrows imports from the same length.
+constexpr size_t kSharedFillMin = 64;
 constexpr double kNsPerRegionInstruction = 0.3;
 constexpr double kNsPerElement = 0.8;
 
@@ -140,10 +146,15 @@ double reduce_sum_work_ns(const Graph& graph, size_t begin, size_t end) {
 // Only publish after every child has lowered and passed the fixed-range proof.
 // The ordinary UDF binder has already evaluated arguments and validation once;
 // refusal therefore proceeds with that exact same binding and parent graph.
+//
+// Nothing here reads the thread count. The partition, every refusal and
+// every child depend only on the call, its data and the compile options
+// that do not name threads, so a model lowers to the same program for any
+// threads_per_chain, and a chain's draws do not depend on it: one thread
+// runs the same children in chunk order (stanlir_parfor.hpp).
 std::optional<Lowering::Val> Lowering::try_lower_parallel_reduce_sum(
     const mir::Expr& call, const std::vector<UdfBinding>& binds, int64_t count,
     int64_t grain, bool fixed_partition) {
-  if (compile_options.reduce_sum_threads <= 1) return std::nullopt;
   const auto refuse = [&](const std::string& reason) -> std::optional<Val> {
     const std::string note = call.name + ": " + reason;
     if (std::find(out.reduce_sum_fallbacks.begin(),
@@ -153,19 +164,27 @@ std::optional<Lowering::Val> Lowering::try_lower_parallel_reduce_sum(
     return std::nullopt;
   };
 #if !defined(STAN_THREADS) || defined(__EMSCRIPTEN__)
+  // Such a build only ever runs one thread per chain.
+  if (compile_options.reduce_sum_threads <= 1) return std::nullopt;
   return refuse("within-chain workers require a TLS-safe native build");
 #endif
+  if (in_reduce_sum_child) return refuse("nested within a retained reduce_sum");
   if (region_current || in_write_array)
     return refuse("retained control-flow or write-array context");
   if (count <= 1) return refuse("slice has at most one element");
   if (grain <= 0) return refuse("grainsize is not a known positive integer");
   if (fun_effectful(mir::function_key(call)))
     return refuse("callback has observable effects");
-  const int64_t needed = 1 + (count - 1) / grain;
-  int64_t chunks =
-      fixed_partition
-          ? needed
-          : std::min<int64_t>(needed, compile_options.reduce_sum_threads);
+  // reduce_sum_static: chunks of exactly the grainsize, as Stan specifies.
+  // reduce_sum leaves the partition to the implementation:
+  // parfor_partition, capped by the work estimate below and by
+  // reduce_sum_max_chunks.
+  const auto dynamic_chunks = [&](int64_t cap) {
+    return std::min<int64_t>(ir::parfor_partition(count, grain, cap).chunks,
+                             compile_options.reduce_sum_max_chunks);
+  };
+  int64_t chunks = fixed_partition ? 1 + (count - 1) / grain
+                                   : dynamic_chunks(ir::kParForMaxChunks);
   if (chunks <= 1) return refuse("grainsize selects one chunk");
   if (chunks > compile_options.reduce_sum_max_chunks)
     return refuse("partition exceeds reduce_sum_max_chunks");
@@ -209,15 +228,17 @@ std::optional<Lowering::Val> Lowering::try_lower_parallel_reduce_sum(
   const auto lower_chunk =
       [&](int64_t chunk, int64_t total) -> std::optional<ReduceSumSpec::Child> {
     try {
+      const ir::ParForPartition partition{count, total};
       const int64_t first =
-          fixed_partition ? chunk * grain : count * chunk / total;
+          fixed_partition ? chunk * grain : partition.begin(chunk);
       const int64_t last = fixed_partition ? std::min(count, first + grain)
-                                           : count * (chunk + 1) / total;
+                                           : partition.end(chunk);
       // The partial sum sees only its arguments, bound below, so the chunk
       // needs none of the caller's names or data.
       const std::set<std::string> no_names;
       Lowering trial = fork_region_trial(&no_names);
       trial.compile_options.reduce_sum_threads = 1;
+      trial.in_reduce_sum_child = true;
       trial.structured_policy = StructuredMode::Off;
       std::vector<int> imported;
       for (const auto& input : inputs)
@@ -277,10 +298,27 @@ std::optional<Lowering::Val> Lowering::try_lower_parallel_reduce_sum(
       }
       active |= result.autodiff;
       param_free &= result.si.param_free;
+      // The shared data is known now, so an op that reads only it and
+      // literals computes the same value on every evaluation: a chunk's rows
+      // of a data matrix (Xc[start:end]), say, which the chunk would
+      // otherwise gather on every forward. Fold those ops. Imports are
+      // runtime values, not fills, so they count as live while the fold
+      // decides what is constant; the passes below then run without it.
+      {
+        std::vector<int> marked;
+        for (const int slot : imported)
+          if (!trial.g.slots[size_t(slot)].is_param) {
+            trial.g.slots[size_t(slot)].is_param = true;
+            marked.push_back(slot);
+          }
+        const ScopeExit unmark{[&] {
+          for (const int slot : marked)
+            trial.g.slots[size_t(slot)].is_param = false;
+        }};
+        const_fold(trial.g, trial.out.fills, {result.slot});
+      }
       // Roots stay addressable through these ordinary graph passes. Opaque
       // fallback programs and stateful kernels conservatively refuse below.
-      // Imported inactive inputs are runtime bindings, not initialized fills.
-      // Constant folding would evaluate their readers against zero storage.
       trial.run_passes({result.slot}, Lowering::kCallbackPasses);
       trial.g.result_slot = result.slot;
       std::vector<detail::Import> parameter_map;
@@ -303,10 +341,27 @@ std::optional<Lowering::Val> Lowering::try_lower_parallel_reduce_sum(
         if (trial.g.slots[local].len)
           child.shared.push_back({local, block, offsets[local]});
       }
+      // A large fill that no op writes is data the chunk only reads, such
+      // as the rows that the fold above gathered. Keep it in the spec's
+      // blocks, which every chain's copy of the child borrows, instead of a
+      // fill that each executor copies into its own arena.
+      std::vector<char> written(trial.g.slots.size(), 0);
+      for (const auto& op : trial.g.ops) {
+        if (op.out >= 0) written[size_t(op.out)] = 1;
+        if (op.out2 >= 0) written[size_t(op.out2)] = 1;
+      }
+      for (auto& fill : trial.out.fills) {
+        if (view_slots.count(fill.first)) continue;
+        if (fill.second.size() >= kSharedFillMin &&
+            !written[size_t(fill.first)] && fill.first != trial.g.result_slot) {
+          child.shared.push_back(
+              {fill.first, static_cast<int>(spec->blocks.size()), 0});
+          spec->blocks.push_back(std::move(fill.second));
+          continue;
+        }
+        child.fills.push_back(std::move(fill));
+      }
       child.graph = std::move(trial.g);
-      for (auto& fill : trial.out.fills)
-        if (!view_slots.count(fill.first))
-          child.fills.push_back(std::move(fill));
       return child;
     } catch (const CompileError& error) {
       chunk_refusal = std::string("child lowering: ") + error.what();
@@ -327,8 +382,12 @@ std::optional<Lowering::Val> Lowering::try_lower_parallel_reduce_sum(
       return refuse("estimated work is below the dispatch cost (" +
                     std::to_string(int64_t(chunk_ns * chunks / 1000)) +
                     " us for the slice)");
-    if (affordable < chunks) {
-      chunks = affordable;
+    // Fewer, longer chunks for cheap work, but none longer than
+    // kParForMaxChunkLen.
+    const int64_t affordable_chunks =
+        fixed_partition ? chunks : dynamic_chunks(affordable);
+    if (affordable_chunks != chunks) {
+      chunks = affordable_chunks;
       first_child = lower_chunk(0, chunks);
       if (!first_child) return refuse(chunk_refusal);
     }
@@ -453,7 +512,7 @@ Lowering::Val Lowering::lower_reduce_sum(const mir::Expr& e,
   };
   const int64_t n = array_shape(slice.si).dims.front();
   if (n == 0) {
-    if (compile_options.reduce_sum_threads > 1)
+    if (thread_safe_build())
       out.reduce_sum_fallbacks.push_back("reduce_sum: empty slice");
     // C++ evaluates shared arguments before reduce_sum can return zero.
     // Only the partial-sum body is skipped for an empty slice.
@@ -520,7 +579,7 @@ Lowering::Val Lowering::lower_reduce_sum(const mir::Expr& e,
   const bool could_thread =
       compile_options.reduce_sum_threads <= 1 && thread_safe_build() &&
       out.reduce_sum_notice.empty() && !region_current && !in_write_array &&
-      n > 1 && !fun_effectful(mir::function_key(*f));
+      !in_reduce_sum_child && n > 1 && !fun_effectful(mir::function_key(*f));
   const size_t first_op = g.ops.size();
 
   Val result{-1, false, {}};
@@ -530,8 +589,7 @@ Lowering::Val Lowering::lower_reduce_sum(const mir::Expr& e,
       decls.erase(bound);
     }};
     int64_t grain = 0;
-    if (compile_options.reduce_sum_threads > 1 && folded_grainsize &&
-        !region_current && !in_write_array) {
+    if (folded_grainsize && !region_current && !in_write_array) {
       const auto* observed = observation(*folded_grainsize);
       if (observed && observed->r.size() == 1 && observed->r[0] >= 1 &&
           observed->r[0] <= std::numeric_limits<int32_t>::max())
@@ -544,12 +602,21 @@ Lowering::Val Lowering::lower_reduce_sum(const mir::Expr& e,
                                                e.name == "reduce_sum_static");
         });
   }
-  if (could_thread && first_op <= g.ops.size() &&
-      reduce_sum_work_ns(g, first_op, g.ops.size()) >=
-          2.0 * double(compile_options.reduce_sum_min_chunk_ns))
+  if (could_thread && first_op < g.ops.size() &&
+      g.ops.back().opcode == OP_REDUCE_SUM && g.ops.back().out == result.slot) {
+    const auto& spec = *static_cast<const ReduceSumSpec*>(g.ops.back().udata);
+    out.reduce_sum_notice =
+        "reduce_sum over " + std::to_string(n) + " elements runs its " +
+        std::to_string(spec.children.size()) +
+        " chunks on one thread; threads_per_chain above 1 may run them "
+        "across cores with the same results";
+  } else if (could_thread && first_op <= g.ops.size() &&
+             reduce_sum_work_ns(g, first_op, g.ops.size()) >=
+                 2.0 * double(compile_options.reduce_sum_min_chunk_ns)) {
     out.reduce_sum_notice = "reduce_sum over " + std::to_string(n) +
                             " elements runs on one thread; threads_per_chain "
                             "above 1 may split it across cores";
+  }
   return result;
 }
 // The deprecated algebra_solver interfaces (Powell and Newton):

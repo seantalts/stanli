@@ -26,6 +26,7 @@ paths and hashes in raw records unchanged.
 | [Corpus benchmark protocol, version 4](../benchmarks.md#how-we-measure) | Timed boundaries, numerical gate, repetition and publication rules. |
 | [Benchmarks](../benchmarks.md) | Published model comparisons; accepted pairs, incomplete cases and limits. |
 | [brms performance and numerics](../../notes/performance/2026-09-16-brms-performance.md) | Human-facing guide or maintained technical contract. |
+| [2026-12-07 · reduce_sum on a fixed ParFor partition](../../notes/performance/2026-12-07-reduce-sum-parfor.md) | Determinism, 4-chain contention and preparation root causes; H3 results; open costs at one thread per chain and in preparation for very long slices. |
 | [Build and pull-request latency](../../notes/performance/build-performance.md) | Human-facing guide or maintained technical contract. |
 | [lp\_\_ and dropped constants](../lp-constant.md) | Human-facing guide or maintained technical contract. |
 | [Every model](../../TESTING.md#every-model) | Each corpus model with the limit on its log density, gradient and outputs. Generated from the references and the ULP ledger. |

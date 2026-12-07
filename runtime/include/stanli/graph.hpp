@@ -273,6 +273,12 @@ struct BoundCheckSpec {
 // checks that the norm is positive and finite. The var overload does not.
 inline constexpr uint8_t kUnitVectorChecksNorm = 1;
 
+namespace ir {
+struct StanLirProgram;
+class StanLirRunner;
+class GraphRunner;
+}  // namespace ir
+
 class Executor;
 // Whether `chains` chains should take turns with one forward-only executor
 // instead of each copying it. Copies run in parallel but each costs
@@ -280,6 +286,14 @@ class Executor;
 // STANLI_SHARE_WRITE_ARRAY=1 or =0 overrides the choice.
 bool share_across_chains(const Executor& ex, int chains);
 
+// Runs a prepared graph. The graph is lowered once, at construction, to one
+// StanLIR program (stanli/stanlir_lower_graph.hpp): its forward and reverse
+// functions call each op's kernel, or run a native StanLIR op for the scalar
+// ops that StanLIR computes exactly. A StanLirRunner runs that program on
+// buffers laid out as the executor always laid them out. This class keeps
+// the executor's interface for the C API, ExecutorModel, BridgeStan and the
+// tests: the evaluation modes, the reverse gate, the shared data of copies
+// and borrowed inputs.
 class Executor {
  public:
   explicit Executor(Graph g);
@@ -293,30 +307,28 @@ class Executor {
   // same order, over the same shared data. Writable access detaches as for a
   // copy.
   Executor(Graph g, const Executor& source);
-  // Copies share unwritten data slots unless a writable pointer escaped.
-  // Parameters, outputs, adjoints, scratch and kernel state remain private.
-  // Writable data access detaches before exposing a pointer; later clones of
-  // that instance copy its data, so even retained pointers remain isolated.
+  // Copies share the lowered program and unwritten data slots unless a
+  // writable pointer escaped. Parameters, outputs, adjoints, scratch and
+  // kernel state remain private. Writable data access detaches before
+  // exposing a pointer; later clones of that instance copy its data, so even
+  // retained pointers remain isolated.
   Executor(const Executor& src);
   Executor& operator=(const Executor&) = delete;
+  ~Executor();
 
   int64_t n_params() const { return n_params_; }
   // Number of doubles in the reverse-mode arena. This is intentionally
   // observable: inactive data and slots left behind by graph rewrites must
   // not silently return to the per-gradient clear path.
-  int64_t adjoint_storage_size() const {
-    return static_cast<int64_t>(adjoints_.size());
-  }
+  int64_t adjoint_storage_size() const;
   // Doubles of kernel scratch, for the same accounting.
-  int64_t scratch_storage_size() const {
-    return static_cast<int64_t>(scratch_.size());
-  }
+  int64_t scratch_storage_size() const;
   // Bytes a copy of this executor allocates for itself: values, adjoints,
-  // scratch and kernel contexts. Kernel state, such as the recordings of
-  // retained loops, comes on top.
+  // scratch, kernel contexts and its dispatch plans. Kernel state, such as
+  // the recordings of retained loops, comes on top.
   int64_t storage_bytes() const;
   // Bytes an executor of `g` keeps for its program rather than its values:
-  // the ops, one kernel context and one forward entry per op, and one
+  // the ops, one kernel context and one forward step per op, and one
   // backward step per op unless the graph only runs forward. Lowering reads
   // it before any executor exists. An op without a backward has no backward
   // step, so a bound executor may keep a little less.
@@ -325,13 +337,15 @@ class Executor {
   // built without re-lowering. Multi-chain sampling needs one executor
   // per chain -- the arenas are mutable per-evaluation state -- and
   // copying the op list is far cheaper than compiling the model again.
-  const Graph& graph() const { return graph_; }
+  const Graph& graph() const;
+  // The lowered program, which copies share.
+  const ir::StanLirProgram& program() const { return *program_; }
   // The unconstrained parameter vector: the first n_params() arena entries,
   // in parameter-slot declaration order.
-  double* params_data() { return values_.data(); }
+  double* params_data() { return values_; }
   double* param_ptr(int slot) { return value_ptr(slot); }
   double* value_ptr(int slot);
-  const double* value_ptr(int slot) const { return slot_data_(slot); }
+  const double* value_ptr(int slot) const;
   // Fill without exposing a writable pointer. Used by compiled-model binding.
   void set_values(int slot, const double* data, size_t size);
   // Redirect every op input reading an unwritten, non-result slot to external
@@ -339,7 +353,7 @@ class Executor {
   // copying). Returns false if the slot is written or is the result slot.
   bool rebind_read_only_slot(int slot, const double* data);
   int64_t shared_data_size() const { return data_->size(); }
-  int64_t mutable_value_size() const { return values_.size(); }
+  int64_t mutable_value_size() const;
 
   // Forward through all ops; returns value of result_slot (must be scalar).
   double forward();
@@ -378,92 +392,34 @@ class Executor {
   // Human-readable table sorted by total time; empty when nothing was
   // collected.
   std::string profile_report() const;
-  // Cached copies whose pullback runs as compact accumulations.
-  size_t fused_backward_ops() const { return fused_.size(); }
+  // Pullbacks that run as compact micro-op accumulations: cached kernel
+  // copies and native scalar ops.
+  size_t fused_backward_ops() const;
+  // The runner, for tests that compare its interpreted and planned runs.
+  ir::GraphRunner& runner() { return *run_; }
 
  private:
   void bind_();
   void detach_data_();
-  void refresh_micros_();
-  double* slot_data_(int slot) const {
-    const auto offset = data_offsets_[slot];
-    if (offset >= 0) return data_->data() + offset;
-    if (!borrowed_.empty() && borrowed_[slot])
-      return const_cast<double*>(borrowed_[slot]);
-    return const_cast<double*>(values_.data()) + graph_.slots[slot].offset;
-  }
-  int64_t reuse_values_(const std::vector<char>& written,
-                        const std::vector<int>& primal_sources, int64_t end);
-  KernelCtx make_ctx_(const Op& op, int64_t scratch_offset,
-                      const std::vector<char>& written,
-                      const std::vector<int64_t>& adjoint_offsets);
+  double* slot_data_(int slot) const;
+  double result_() const { return result_ptr_[0]; }
 
-  struct ProfEntry {
-    int64_t calls = 0;  // forward invocations
-    int64_t fwd_ns = 0;
-    int64_t bwd_ns = 0;
-    int64_t elems = 0;  // output elements per forward call, summed
-  };
-
+  std::shared_ptr<const ir::StanLirProgram> program_;
+  std::unique_ptr<ir::StanLirRunner> runner_;
+  ir::GraphRunner* run_ = nullptr;
   ReduceExecutionContext* reduce_context_ = nullptr;
   bool reverse_ready_ = false;
-  Graph graph_;
-  std::vector<double> values_;
+  bool forward_only_ = false;
+  bool accelerated_ops_ = false;
+  bool parallel_blas_ = false;
+  int result_slot_ = -1;
+  double* values_ = nullptr;
+  const double* result_ptr_ = nullptr;
   std::shared_ptr<std::vector<double>> data_;
-  std::vector<int64_t> data_offsets_;
   std::vector<const double*> borrowed_;
   bool data_pointer_exposed_ = false;
-  std::vector<double> adjoints_;
-  int64_t result_adjoint_offset_ = -1;
-  std::vector<double> scratch_;
-  // Only stateful kernels are represented here; ordinary graph operations do
-  // not pay for a parallel null unique_ptr. KernelCtx retains stable raw views
-  // into these heap-owned objects.
-  std::vector<std::unique_ptr<KernelState>> kernel_states_;
-  // One context per op, assembled at bind. Private arenas never move; shared
-  // data input pointers are rebound only when a caller detaches that buffer.
-  // The sweeps only refresh the two scalar adjoints passed by value.
-  std::vector<KernelCtx> ctx_;
-  // The dispatch tables, resolved at bind. The sweeps walk these instead
-  // of reading each op's opcode and indexing the global kernel table:
-  // per op that saved an opcode load, a table index, a 3-pointer Kernel
-  // struct load, and (backward) a null test, which is a real fraction of
-  // the ~5 ns of executor overhead that sits on top of a small kernel.
-  std::vector<void (*)(KernelCtx&)> fwd_fn_;  // parallel to ctx_
-  // Reverse execution order, ops with no backward already dropped.
-  struct BwdStep {
-    void (*fn)(KernelCtx&);
-    KernelCtx* ctx;
-    const double* out2_adj;  // null when the op has no second output
-  };
-  std::vector<BwdStep> bwd_;
-  // A step with a null fn stands for the next run of micro-ops, taken in
-  // order from micro_runs_ ([begin, end) into micro_), and `at` is that
-  // step's index in bwd_.
-  struct MicroRun {
-    uint32_t begin, end, at;
-  };
-  struct FusedOp {
-    const KernelCtx* ctx;
-    CachedMicroFn fn;
-    uint16_t opcode;
-  };
-  std::vector<BwdMicro> micro_;
-  std::vector<MicroRun> micro_runs_;
-  std::vector<FusedOp> fused_;
-  std::vector<uint16_t> ctx_opcodes_;  // parallel to ctx_; profiling only
-  bool profile_ = false;
-  // Only the accelerated kernels read the parallel_blas scope, and only the
-  // graph that holds such an op runs them, so the sweeps of any other graph
-  // skip the scope and its thread-local writes.
-  bool accelerated_ops_ = false;
-  std::vector<ProfEntry> prof_;  // indexed by opcode; empty until enabled
   int64_t n_grad_evals_ = 0;
   int64_t n_params_ = 0;
-  // Every bound KernelCtx points here. A run copies the caller's lightweight
-  // state into this stable cell, so contexts stay preassembled and only the
-  // caller-owned resources behind the pointers are mutated.
-  EvalState eval_state_;
 };
 
 }  // namespace stanli

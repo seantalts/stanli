@@ -4,30 +4,22 @@
 #include <stanli/optable.hpp>
 #include <stanli/kernel_call.hpp>
 #include <stanli/packet.hpp>
+#include <stanli/stanlir_lower_graph.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <chrono>
 #include <atomic>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace stanli {
-
-namespace {
-constexpr size_t kMinMicroRun = 2;
-}  // namespace
-
-using ForwardFn = void (*)(KernelCtx&);
-ForwardFn resolve_forward_fn(const Op& op);
 
 static Kernel g_table[OP_COUNT_];
 
@@ -476,454 +468,117 @@ void Graph::compact_idata() {
   idata_slab_arrays_ = 0;
 }
 
-Executor::Executor(Graph g) : graph_(std::move(g)) {
+// ---------------------------------------------------------------------------
+// Executor: the graph's StanLIR program and one runner of it.
+
+Executor::Executor(Graph g) {
   ensure_registered();
-  graph_.compact_idata();
+  program_ = ir::lower_graph(std::move(g));
   bind_();
 }
 
-Executor::Executor(Graph g, std::vector<Borrow> borrows)
-    : graph_(std::move(g)) {
+Executor::Executor(Graph g, std::vector<Borrow> borrows) {
   ensure_registered();
-  graph_.compact_idata();
-  borrowed_.assign(graph_.slots.size(), nullptr);
+  const size_t n_slots = g.slots.size();
+  borrowed_.assign(n_slots, nullptr);
   for (const auto& borrow : borrows) {
-    if (borrow.slot < 0 || size_t(borrow.slot) >= graph_.slots.size() ||
-        !borrow.data)
+    if (borrow.slot < 0 || size_t(borrow.slot) >= n_slots || !borrow.data)
       throw std::invalid_argument("borrowed slot is not in the graph");
     borrowed_[size_t(borrow.slot)] = borrow.data;
   }
+  std::vector<uint8_t> mask(n_slots, 0);
+  for (size_t i = 0; i < n_slots; ++i) mask[i] = borrowed_[i] != nullptr;
+  program_ = ir::lower_graph(std::move(g), std::move(mask));
   bind_();
 }
 
 Executor::Executor(Graph g, const Executor& source)
-    : graph_(std::move(g)),
-      data_(source.data_pointer_exposed_
+    : data_(source.data_pointer_exposed_
                 ? std::make_shared<std::vector<double>>(*source.data_)
                 : source.data_),
       borrowed_(source.borrowed_) {
   ensure_registered();
-  graph_.compact_idata();
-  if (!borrowed_.empty()) borrowed_.resize(graph_.slots.size(), nullptr);
+  std::vector<uint8_t> mask;
+  if (!borrowed_.empty()) {
+    borrowed_.resize(g.slots.size(), nullptr);
+    mask.assign(g.slots.size(), 0);
+    for (size_t i = 0; i < g.slots.size(); ++i)
+      mask[i] = borrowed_[i] != nullptr;
+  }
+  program_ = ir::lower_graph(std::move(g), std::move(mask));
   bind_();
 }
 
 Executor::Executor(const Executor& src)
-    : graph_(src.graph_),
+    : program_(src.program_),
       data_(src.data_pointer_exposed_
                 ? std::make_shared<std::vector<double>>(*src.data_)
                 : src.data_),
       borrowed_(src.borrowed_) {
   ensure_registered();
   bind_();
-  std::copy(src.values_.begin(), src.values_.end(), values_.begin());
-  for (size_t i = 0; i < ctx_.size(); ++i)
-    if (ctx_[i].state && src.ctx_[i].state)
-      ctx_[i].state->clone_from(*src.ctx_[i].state);
+  run_->copy_state_from(*src.run_);
+  if (src.run_->interpreting()) run_->set_interpret(true);
 }
 
-// Doubles per 64 bytes, the widest vector alignment a kernel may reach.
-constexpr int64_t kScratchAlignment = 8;
-
-// A forward-only graph runs its ops once each, in order, so a written slot
-// needs storage only from the op that first writes it to the last op that
-// reads or writes it. Afterwards its storage goes to a later slot of the
-// same length that would have started at the same offset modulo 64 bytes,
-// so every kernel sees the alignment it had before. Parameters, pinned slots
-// and the slots that cached primals share keep their own storage. Returns
-// the new size of the value arena.
-int64_t Executor::reuse_values_(const std::vector<char>& written,
-                                const std::vector<int>& primal_sources,
-                                int64_t end) {
-  const size_t n = graph_.slots.size();
-  std::vector<char> fixed(n, 0);
-  for (size_t i = 0; i < n; ++i) {
-    const Slot& s = graph_.slots[i];
-    fixed[i] = !written[i] || s.is_param || s.pinned || s.len == 0 ||
-               (!borrowed_.empty() && borrowed_[i]) ||
-               (int)i == graph_.result_slot;
-  }
-  for (size_t i = 0; i < primal_sources.size(); ++i)
-    if (primal_sources[i] >= 0) fixed[i] = fixed[(size_t)primal_sources[i]] = 1;
-  std::vector<int64_t> last(n, -1);
-  std::vector<char> placed(n, 0);
-  const auto runs = [](const Op& op) {
-    return op.primal_source < 0 || op.primal_source == op.out;
-  };
-  for (size_t k = 0; k < graph_.ops.size(); ++k) {
-    const Op& op = graph_.ops[k];
-    if (!runs(op)) continue;
-    for (int j = 0; j < op.n_in; ++j) last[(size_t)op.in[j]] = (int64_t)k;
-    last[(size_t)op.out] = (int64_t)k;
-    if (op.out2 >= 0) last[(size_t)op.out2] = (int64_t)k;
-  }
-  int64_t top = n_params_;
-  const auto place_new = [&](Slot& s) {
-    const int64_t residue = s.offset % kScratchAlignment;
-    top += ((residue - top % kScratchAlignment) + kScratchAlignment) %
-           kScratchAlignment;
-    s.offset = top;
-    top += s.len;
-  };
-  // Fixed slots keep a region of their own, laid out first.
-  for (size_t i = 0; i < n; ++i)
-    if (written[i] && !graph_.slots[i].is_param && fixed[i] &&
-        (primal_sources.empty() || primal_sources[i] < 0) &&
-        (borrowed_.empty() || !borrowed_[i])) {
-      place_new(graph_.slots[i]);
-      placed[i] = 1;
-    }
-  std::map<std::pair<int64_t, int64_t>, std::vector<int64_t>> free_blocks;
-  const auto place = [&](int slot) {
-    if (slot < 0 || placed[(size_t)slot] || fixed[(size_t)slot]) return;
-    Slot& s = graph_.slots[(size_t)slot];
-    placed[(size_t)slot] = 1;
-    auto found = free_blocks.find({s.len, s.offset % kScratchAlignment});
-    if (found != free_blocks.end() && !found->second.empty()) {
-      s.offset = found->second.back();
-      found->second.pop_back();
-      return;
-    }
-    place_new(s);
-  };
-  const auto release = [&](int slot, int64_t k) {
-    if (slot < 0 || fixed[(size_t)slot] || last[(size_t)slot] != k) return;
-    const Slot& s = graph_.slots[(size_t)slot];
-    last[(size_t)slot] = -2;  // released once
-    free_blocks[{s.len, s.offset % kScratchAlignment}].push_back(s.offset);
-  };
-  for (size_t k = 0; k < graph_.ops.size(); ++k) {
-    const Op& op = graph_.ops[k];
-    if (!runs(op)) continue;
-    place(op.out);
-    place(op.out2);
-    for (int j = 0; j < op.n_in; ++j) release(op.in[j], (int64_t)k);
-    release(op.out, (int64_t)k);
-    release(op.out2, (int64_t)k);
-  }
-  // A written slot that no running op touches keeps a region of its own.
-  for (size_t i = 0; i < n; ++i)
-    if (written[i] && !placed[i] && !fixed[i]) place_new(graph_.slots[i]);
-  (void)end;
-  return top;
-}
+Executor::~Executor() = default;
 
 void Executor::bind_() {
-  const auto checked_size = [](int64_t a, int64_t b) {
-    const auto max = static_cast<uint64_t>(std::vector<double>{}.max_size());
-    if (a < 0 || b < 0 || static_cast<uint64_t>(a) > max ||
-        static_cast<uint64_t>(b) > max - static_cast<uint64_t>(a))
-      throw std::length_error("executor arena size overflow");
-    return a + b;
-  };
-  if (graph_.result_slot < -1 ||
-      graph_.result_slot >= static_cast<int>(graph_.slots.size()))
-    throw std::invalid_argument("result slot is not in the graph");
-  // Only parameters and written slots need private value storage. Classify
-  // both outputs, including inactive writes: activity is not immutability.
-  std::vector<char> written(graph_.slots.size(), 0);
-  bool has_shared_primals = false;
-  size_t n_forward = 0;
-  accelerated_ops_ = false;
-  for (const auto& op : graph_.ops) {
-    accelerated_ops_ |= op.opcode >= OP_GEMM_BLAS;
-    written[op.out] = 1;
-    if (op.out2 >= 0) written[op.out2] = 1;
-    has_shared_primals |= op.primal_source >= 0;
-    n_forward += op.primal_source < 0 || op.primal_source == op.out;
-  }
-  std::vector<int> primal_sources;
-  if (has_shared_primals) {
-    primal_sources.assign(graph_.slots.size(), -1);
-    for (const auto& op : graph_.ops)
-      if (op.primal_source >= 0 && op.primal_source != op.out)
-        primal_sources[(size_t)op.out] = op.primal_source;
-  }
-  int64_t off = 0, data_size = 0;
-  data_offsets_.assign(graph_.slots.size(), -1);
-  for (auto& s : graph_.slots) {
-    if (s.is_param) {
-      s.offset = off;
-      off = checked_size(off, s.len);
-    }
-  }
-  n_params_ = off;
-  for (size_t i = 0; i < graph_.slots.size(); ++i) {
-    auto& s = graph_.slots[i];
-    const bool borrowed = !borrowed_.empty() && borrowed_[i];
-    if (borrowed && (s.is_param || written[i]))
-      throw std::invalid_argument("only unwritten data can be borrowed");
-    if (s.is_param) continue;
-    if (borrowed) {
-      s.offset = 0;
-    } else if (written[i]) {
-      if (has_shared_primals && primal_sources[i] >= 0) continue;
-      s.offset = off;
-      off = checked_size(off, s.len);
-    } else {
-      s.offset = data_size;
-      data_offsets_[i] = data_size;
-      data_size = checked_size(data_size, s.len);
-    }
-  }
-  if (graph_.forward_only) off = reuse_values_(written, primal_sources, off);
-  if (has_shared_primals)
-    for (size_t i = 0; i < graph_.slots.size(); ++i)
-      if (primal_sources[i] >= 0)
-        graph_.slots[i].offset = graph_.slots[(size_t)primal_sources[i]].offset;
-  values_.assign(off, 0.0);
-  if (!data_) data_ = std::make_shared<std::vector<double>>(data_size, 0.0);
-  if (static_cast<int64_t>(data_->size()) != data_size)
+  const ir::GraphProgram& p = *program_->graph;
+  if (!data_) data_ = std::make_shared<std::vector<double>>(p.n_data, 0.0);
+  if (static_cast<int64_t>(data_->size()) != p.n_data)
     throw std::invalid_argument("shared data does not match the graph");
-
-  // Adjoint addresses never escape the executor, so unlike values they do
-  // not need a hole for every externally addressable data slot or for slots
-  // whose producer an optimization pass removed. Pack the active cells into
-  // one arena. Keeping parameters first preserves the contiguous memcpy of
-  // the returned gradient; keeping one arena preserves the single fast
-  // memset on dense graphs.
-  std::vector<int64_t> adjoint_offsets(graph_.slots.size(), -1);
-  int64_t adj_off = 0;
-  for (size_t i = 0; i < graph_.slots.size() && !graph_.forward_only; ++i) {
-    const Slot& s = graph_.slots[i];
-    if (s.is_param) {
-      adjoint_offsets[i] = adj_off;
-      adj_off = checked_size(adj_off, s.len);
-    }
-  }
-  assert(graph_.forward_only || adj_off == n_params_);
-  for (size_t i = 0; i < graph_.slots.size() && !graph_.forward_only; ++i) {
-    const Slot& s = graph_.slots[i];
-    if (!s.is_param && (written[i] || (int)i == graph_.result_slot)) {
-      adjoint_offsets[i] = adj_off;
-      adj_off = checked_size(adj_off, s.len);
-    }
-  }
-  adjoints_.assign(adj_off, 0.0);
-  result_adjoint_offset_ = -1;
-  if (graph_.result_slot >= 0 && !graph_.forward_only) {
-    result_adjoint_offset_ = adjoint_offsets[graph_.result_slot];
-    assert(result_adjoint_offset_ >= 0);
-  }
-
-  int64_t scratch = 0, unshared = 0;
-  // Scratch layout is binding state, not graph structure. Only the bound
-  // context pointers survive this function; copies compute their own layout.
-  std::vector<int64_t> scratch_offsets;
-  scratch_offsets.reserve(graph_.ops.size());
-  // Reuse the optional map now that value offsets have been assigned.
-  if (has_shared_primals)
-    std::fill(primal_sources.begin(), primal_sources.end(), -1);
-  for (const auto& op : graph_.ops) {
-    const Kernel& k = kernel(op.opcode);
-    if (op.opcode == OP_NONE_ || k.forward == nullptr)
-      // Name it. A browser build can be missing a kernel because its
-      // density pack has not been loaded yet, and the caller decides what
-      // to do from this string.
-      throw std::runtime_error(std::string("opcode not registered: ") +
-                               opcode_name(op.opcode));
-    if (op.primal_source >= 0 && op.primal_source != op.out) {
-      const int source = primal_sources[(size_t)op.primal_source];
-      if (source < 0)
-        throw std::logic_error("cached primal precedes its source");
-      scratch_offsets.push_back(scratch_offsets[(size_t)source]);
-      continue;
-    }
-    if (op.primal_source == op.out)
-      primal_sources[(size_t)op.out] = (int)scratch_offsets.size();
-    const int64_t need =
-        k.scratch_size ? k.scratch_size(op, graph_.slots.data()) : 0;
-    // An op's scratch outlives the op only for its own backward, or for a
-    // cached primal that reads it there. Without a backward, every op can
-    // use the same region. Each op keeps the alignment it would have had in
-    // its own region, because a vectorized reduction over scratch rounds
-    // differently at a different alignment.
-    if (graph_.forward_only) {
-      const int64_t offset = unshared % kScratchAlignment;
-      scratch_offsets.push_back(offset);
-      scratch = std::max(scratch, checked_size(offset, need));
-      unshared = checked_size(unshared, need);
-      continue;
-    }
-    scratch_offsets.push_back(scratch);
-    scratch = checked_size(scratch, need);
-  }
-  scratch_.assign(scratch, 0.0);
-
-  // Assemble every kernel context once, now that all three arenas are sized
-  // and every offset is final. Reassembling one per op per sweep cost a
-  // scattered slot lookup per input and ~300 bytes of stores, twice per
-  // gradient, which on the serial models (one op per observation, nothing to
-  // vectorize) was a third of the time.
-  ctx_.resize(graph_.ops.size());
-  kernel_states_.clear();
-  // Keep executable forwards in a contiguous prefix. Cached primals only
-  // need their original reverse callbacks, so their contexts follow it.
-  // The ordinary forward loop and its context layout stay unchanged.
-  if (has_shared_primals) primal_sources.resize(graph_.ops.size());
-  size_t next_forward = 0, next_cached = n_forward;
-  for (size_t i = 0; i < graph_.ops.size(); ++i) {
-    const Op& op = graph_.ops[i];
-    const size_t ci = op.primal_source >= 0 && op.primal_source != op.out
-                          ? next_cached++
-                          : next_forward++;
-    if (has_shared_primals) primal_sources[i] = static_cast<int>(ci);
-    ctx_[ci] = make_ctx_(op, scratch_offsets[i], written, adjoint_offsets);
-    const Kernel& k = kernel(graph_.ops[i].opcode);
-    if (k.make_state) {
-      std::unique_ptr<KernelState> state(
-          k.make_state(graph_.ops[i], graph_.slots.data()));
-      if (state) {
-        ctx_[ci].state = state.get();
-        kernel_states_.push_back(std::move(state));
-      }
-    }
-  }
-  // Resolve dispatch now that ctx_ is final (it never reallocates after
-  // this, so BwdStep may hold pointers into it).
-  fwd_fn_.clear();
-  fwd_fn_.reserve(n_forward);
-  bwd_.clear();
-  bwd_.reserve(graph_.ops.size());
-  for (size_t i = 0; i < graph_.ops.size(); ++i) {
-    const Op& op = graph_.ops[i];
-    if (op.primal_source < 0 || op.primal_source == op.out)
-      fwd_fn_.push_back(resolve_forward_fn(op));
-  }
-  micro_.clear();
-  micro_runs_.clear();
-  fused_.clear();
-  struct Pending {
-    size_t ci;
-    const Kernel* k;
-    uint16_t opcode;
-  };
-  std::vector<Pending> pending;
-  size_t run_start = 0;
-  const auto close_run = [&] {
-    if (pending.empty()) return;
-    if (micro_.size() - run_start >= kMinMicroRun) {
-      micro_runs_.push_back(MicroRun{static_cast<uint32_t>(run_start),
-                                     static_cast<uint32_t>(micro_.size()),
-                                     static_cast<uint32_t>(bwd_.size())});
-      bwd_.push_back(BwdStep{nullptr, nullptr, nullptr});
-      for (const Pending& p : pending)
-        fused_.push_back(FusedOp{&ctx_[p.ci], p.k->cached_micro, p.opcode});
-    } else {
-      micro_.resize(run_start);
-      for (const Pending& p : pending)
-        bwd_.push_back(BwdStep{p.k->backward, &ctx_[p.ci], nullptr});
-    }
-    pending.clear();
-  };
-  for (size_t i = graph_.forward_only ? 0 : graph_.ops.size(); i-- > 0;) {
-    const Op& op = graph_.ops[i];
-    const Kernel& k = kernel(op.opcode);
-    void (*b)(KernelCtx&) = k.backward;
-    if (!b) continue;
-    const size_t ci = has_shared_primals ? (size_t)primal_sources[i] : i;
-    if (op.out2 < 0 && k.cached_micro &&
-        (op.opcode != OP_INDEX || !graph_.has_mutable_idata())) {
-      const size_t before = micro_.size();
-      if (pending.empty()) run_start = before;
-      if (k.cached_micro(ctx_[ci], micro_)) {
-        for (size_t m = before; m < micro_.size(); ++m)
-          micro_[m].opcode = op.opcode;
-        if (micro_.size() != before)
-          pending.push_back(Pending{ci, &k, op.opcode});
-        continue;
-      }
-      micro_.resize(before);
-    }
-    close_run();
-    const int o2 = op.out2;
-    const double* out2 =
-        o2 >= 0 ? adjoints_.data() + adjoint_offsets[o2] : nullptr;
-    bwd_.push_back(BwdStep{b, &ctx_[ci], out2});
-  }
-  close_run();
+  // The outer program always runs in this process's interpreter: the native
+  // backend does not take graph programs.
+  runner_ = std::make_unique<ir::StanLirRunner>(program_,
+                                                /*allow_native=*/false);
+  run_ = runner_->graph_runner();
+  if (run_ == nullptr)
+    throw std::logic_error("StanLIR: no graph runner for a graph program");
+  run_->bind(data_->data(), borrowed_);
+  values_ = run_->values();
+  n_params_ = p.n_params;
+  forward_only_ = p.forward_only;
+  accelerated_ops_ = p.accelerated_ops;
+  parallel_blas_ = p.graph.parallel_blas;
+  result_slot_ = p.graph.result_slot;
+  result_ptr_ = result_slot_ >= 0 ? slot_data_(result_slot_) : nullptr;
 }
 
-void Executor::refresh_micros_() {
-  micro_.clear();
-  for (const FusedOp& f : fused_) {
-    const size_t before = micro_.size();
-    f.fn(*f.ctx, micro_);
-    for (size_t m = before; m < micro_.size(); ++m) micro_[m].opcode = f.opcode;
-  }
+const Graph& Executor::graph() const { return program_->graph->graph; }
+
+double* Executor::slot_data_(int slot) const { return run_->slot_data(slot); }
+
+int64_t Executor::adjoint_storage_size() const {
+  return run_->adjoint_storage_size();
 }
 
-KernelCtx Executor::make_ctx_(const Op& op, int64_t scratch_offset,
-                              const std::vector<char>& written,
-                              const std::vector<int64_t>& adjoint_offsets) {
-  KernelCtx ctx;
-  ctx.n_in = op.n_in;
-  for (int i = 0; i < op.n_in; ++i) {
-    const Slot& s = graph_.slots[op.in[i]];
-    ctx.in[i] = Desc{slot_data_(op.in[i]), s.len};
-  }
-  const Slot& so = graph_.slots[op.out];
-  ctx.out = Desc{slot_data_(op.out), so.len};
-  if (op.out2 >= 0) {
-    const Slot& s2 = graph_.slots[op.out2];
-    ctx.out2 = Desc{slot_data_(op.out2), s2.len};
-  }
-  ctx.variant = op.variant;
-  ctx.unit_seed = op.unit_seed;
-  ctx.scratch = scratch_.empty() ? nullptr : scratch_.data() + scratch_offset;
-  ctx.idata = op.idata;
-  ctx.udata = op.udata;
-  ctx.eval_state = &eval_state_;
-  ctx.n_idata = op.n_idata;
-  // A forward-only graph has no adjoints: every input reads as inactive and
-  // the output adjoint has no storage.
-  if (graph_.forward_only) {
-    for (int i = 0; i < op.n_in; ++i)
-      ctx.in_adj[i] = Desc{nullptr, graph_.slots[op.in[i]].len};
-    ctx.out_adj_vec = Desc{nullptr, so.len};
-    return ctx;
-  }
-  for (int i = 0; i < op.n_in; ++i) {
-    const int si = op.in[i];
-    const Slot& s = graph_.slots[si];
-    const bool active = s.is_param || written[si];
-    assert(!active || adjoint_offsets[si] >= 0);
-    ctx.in_adj[i] =
-        Desc{active ? adjoints_.data() + adjoint_offsets[si] : nullptr, s.len};
-  }
-  assert(adjoint_offsets[op.out] >= 0);
-  const int64_t out_adj_off = adjoint_offsets[op.out];
-  if (so.len == 1) ctx.out_adj = adjoints_[out_adj_off];
-  ctx.out_adj_vec = Desc{adjoints_.data() + out_adj_off, so.len};
-  if (op.out2 >= 0) {
-    assert(adjoint_offsets[op.out2] >= 0);
-    ctx.out2_adj = adjoints_[adjoint_offsets[op.out2]];
-  }
-  return ctx;
+int64_t Executor::scratch_storage_size() const {
+  return run_->scratch_storage_size();
+}
+
+int64_t Executor::mutable_value_size() const {
+  return run_->value_storage_size();
+}
+
+size_t Executor::fused_backward_ops() const {
+  return run_->fused_backward_ops();
 }
 
 void Executor::detach_data_() {
   if (data_.use_count() == 1) return;
-  auto replacement = std::make_shared<std::vector<double>>(*data_);
-  data_ = std::move(replacement);
+  data_ = std::make_shared<std::vector<double>>(*data_);
   // Bound contexts hold input pointers. No output can belong to data_.
-  size_t forward = 0, cached = fwd_fn_.size();
-  for (const Op& op : graph_.ops) {
-    const size_t ci = op.primal_source >= 0 && op.primal_source != op.out
-                          ? cached++
-                          : forward++;
-    for (int i = 0; i < op.n_in; ++i) {
-      const int slot = op.in[i];
-      if (data_offsets_[slot] >= 0) ctx_[ci].in[i].data = slot_data_(slot);
-    }
-  }
-  refresh_micros_();
+  run_->rebind_data(data_->data());
+  if (result_slot_ >= 0) result_ptr_ = slot_data_(result_slot_);
 }
+
+const double* Executor::value_ptr(int slot) const { return slot_data_(slot); }
 
 double* Executor::value_ptr(int slot) {
   if (!borrowed_.empty() && borrowed_[slot])
     throw std::logic_error("borrowed slot is read-only");
-  if (data_offsets_[slot] >= 0) {
+  if (program_->graph->data_offsets[(size_t)slot] >= 0) {
     detach_data_();
     data_pointer_exposed_ = true;
   }
@@ -931,95 +586,36 @@ double* Executor::value_ptr(int slot) {
 }
 
 void Executor::set_values(int slot, const double* data, size_t size) {
-  if (slot < 0 || static_cast<size_t>(slot) >= graph_.slots.size() ||
-      size > static_cast<uint64_t>(graph_.slots[slot].len))
+  const Graph& g = graph();
+  if (slot < 0 || static_cast<size_t>(slot) >= g.slots.size() ||
+      size > static_cast<uint64_t>(g.slots[slot].len))
     throw std::out_of_range("executor fill exceeds slot");
   if (!borrowed_.empty() && borrowed_[slot])
     throw std::logic_error("borrowed slot is read-only");
-  if (data_offsets_[slot] >= 0) detach_data_();
+  if (program_->graph->data_offsets[(size_t)slot] >= 0) detach_data_();
   if (size) std::copy_n(data, size, slot_data_(slot));
 }
 
 bool Executor::rebind_read_only_slot(int slot, const double* data) {
-  if (slot < 0 || static_cast<size_t>(slot) >= graph_.slots.size() ||
-      slot == graph_.result_slot || data == nullptr)
+  const Graph& g = graph();
+  if (slot < 0 || static_cast<size_t>(slot) >= g.slots.size() ||
+      slot == g.result_slot || data == nullptr)
     return false;
-  for (const auto& op : graph_.ops)
-    if (op.out == slot || op.out2 == slot) return false;
-  size_t next_forward = 0, next_cached = fwd_fn_.size();
-  for (const auto& op : graph_.ops) {
-    const size_t ci = op.primal_source >= 0 && op.primal_source != op.out
-                          ? next_cached++
-                          : next_forward++;
-    for (int k = 0; k < op.n_in; ++k)
-      if (op.in[k] == slot) ctx_[ci].in[k].data = const_cast<double*>(data);
-  }
-  if (!fused_.empty()) refresh_micros_();
+  if (program_->graph->written[(size_t)slot]) return false;
+  run_->rebind_input(slot, data);
   return true;
 }
 
-void Executor::set_profile(bool on) {
-  profile_ = on;
-  if (on && prof_.empty()) prof_.resize(OP_COUNT_);
-  if (on && ctx_opcodes_.empty()) {
-    ctx_opcodes_.resize(ctx_.size());
-    size_t forward = 0, cached = fwd_fn_.size();
-    for (const Op& op : graph_.ops) {
-      const size_t ci = op.primal_source >= 0 && op.primal_source != op.out
-                            ? cached++
-                            : forward++;
-      ctx_opcodes_[ci] = op.opcode;
-    }
-  }
-}
+void Executor::set_profile(bool on) { run_->set_profile(on); }
 
-std::string Executor::profile_report() const {
-  int64_t grand = 0;
-  for (const auto& e : prof_) grand += e.fwd_ns + e.bwd_ns;
-  if (grand == 0) return "";
-  // Opcodes by total time, descending.
-  std::vector<uint16_t> order;
-  for (uint16_t op = 0; op < prof_.size(); ++op)
-    if (prof_[op].calls > 0 || prof_[op].bwd_ns > 0) order.push_back(op);
-  std::sort(order.begin(), order.end(), [&](uint16_t a, uint16_t b) {
-    return prof_[a].fwd_ns + prof_[a].bwd_ns >
-           prof_[b].fwd_ns + prof_[b].bwd_ns;
-  });
-  char line[160];
-  std::string out;
-  std::snprintf(line, sizeof line, "%-22s %10s %12s %12s %6s %12s\n", "opcode",
-                "calls", "fwd ns", "bwd ns", "%", "elems");
-  out += line;
-  for (uint16_t op : order) {
-    const ProfEntry& e = prof_[op];
-    std::snprintf(line, sizeof line,
-                  "%-22s %10lld %12lld %12lld %5.1f%% %12lld\n",
-                  opcode_name(op), (long long)e.calls, (long long)e.fwd_ns,
-                  (long long)e.bwd_ns,
-                  100.0 * (double)(e.fwd_ns + e.bwd_ns) / (double)grand,
-                  (long long)e.elems);
-    out += line;
-  }
-  std::snprintf(line, sizeof line, "%-22s %10s %12lld ns total\n", "", "",
-                (long long)grand);
-  out += line;
-  return out;
-}
+std::string Executor::profile_report() const { return run_->profile_report(); }
 
-int64_t Executor::storage_bytes() const {
-  const auto bytes = [](const auto& v) {
-    return static_cast<int64_t>(v.size() * sizeof(v[0]));
-  };
-  return bytes(values_) + bytes(adjoints_) + bytes(scratch_) + bytes(ctx_) +
-         bytes(fwd_fn_) + bytes(bwd_);
-}
+int64_t Executor::storage_bytes() const { return run_->storage_bytes(); }
 
 int64_t Executor::program_bytes(const Graph& g) {
-  const int64_t per_op =
-      static_cast<int64_t>(sizeof(Op) + sizeof(KernelCtx) +
-                           sizeof(void (*)(KernelCtx&))) +
-      (g.forward_only ? 0 : static_cast<int64_t>(sizeof(BwdStep)));
-  return static_cast<int64_t>(g.ops.size()) * per_op;
+  return static_cast<int64_t>(g.ops.size()) *
+         (static_cast<int64_t>(sizeof(Op)) +
+          ir::GraphRunner::bytes_per_op(g.forward_only));
 }
 
 bool share_across_chains(const Executor& ex, int chains) {
@@ -1038,211 +634,50 @@ void Executor::run_forward_only(EvalState state) {
   reverse_ready_ = false;
   // These graphs cannot be reversed, but must retain their selected forward
   // arithmetic. Keep this distinct from log_prob<double>'s values_only mode.
-  state.no_reverse = state.no_reverse || graph_.forward_only;
-  struct RestoreState {
-    EvalState& slot;
-    EvalState previous;
-    ~RestoreState() { slot = previous; }
-  } restore{eval_state_, eval_state_};
-  eval_state_ = state;
+  state.no_reverse = state.no_reverse || forward_only_;
   std::optional<ParallelBlasScope> parallel_blas;
-  if (accelerated_ops_) parallel_blas.emplace(graph_.parallel_blas);
-  // The profiled path keeps the opcode-keyed loop (attribution needs the
-  // opcode anyway, and the timing calls dwarf dispatch cost), but it must
-  // invoke the same bound function pointer as the fast path. The registry is
-  // mutable for extension kernels; consulting it here would make profiling
-  // change both variant specialization and post-bind kernel overrides.
-  if (profile_) {
-    const size_t np = fwd_fn_.size();
-    for (size_t i = 0; i < np; ++i) {
-      const uint16_t op = ctx_opcodes_[i];
-      const auto t0 = std::chrono::steady_clock::now();
-      fwd_fn_[i](ctx_[i]);
-      const auto t1 = std::chrono::steady_clock::now();
-      ProfEntry& e = prof_[op];
-      ++e.calls;
-      e.fwd_ns +=
-          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
-      e.elems += ctx_[i].out.len;
-    }
-    return;
-  }
-  // Unrolled by hand: four separate indirect-call sites predict
-  // independently, and the loop bookkeeping amortizes. Measured against a
-  // musttail-chained alternative: the unroll won (79-80% of the plain loop
-  // vs 85-95%, and no kernel signature changes), so this is the whole of
-  // "threaded dispatch" worth having.
-  const size_t n = fwd_fn_.size();
-  size_t i = 0;
-  for (; i + 4 <= n; i += 4) {
-    fwd_fn_[i](ctx_[i]);
-    fwd_fn_[i + 1](ctx_[i + 1]);
-    fwd_fn_[i + 2](ctx_[i + 2]);
-    fwd_fn_[i + 3](ctx_[i + 3]);
-  }
-  for (; i < n; ++i) fwd_fn_[i](ctx_[i]);
+  if (accelerated_ops_) parallel_blas.emplace(parallel_blas_);
+  run_->run_forward(state);
 }
 
 double Executor::forward_value_only() {
   EvalState state{nullptr, reduce_context_};
   state.values_only = true;
   run_forward_only(state);
-  assert(graph_.slots[graph_.result_slot].len == 1);
-  return slot_data_(graph_.result_slot)[0];
+  assert(graph().slots[result_slot_].len == 1);
+  return result_();
 }
 
 double Executor::forward() {
   run_forward_only();
-  assert(graph_.slots[graph_.result_slot].len == 1);
+  assert(graph().slots[result_slot_].len == 1);
   reverse_ready_ = true;
-  return slot_data_(graph_.result_slot)[0];
+  return result_();
 }
 
 double Executor::gradient(double* grad_out) {
-  if (graph_.forward_only)
+  if (forward_only_)
     throw std::logic_error("a forward-only graph has no gradient");
   ++n_grad_evals_;
   EvalState state{nullptr, reduce_context_};
   state.unit_reverse_follows = true;
-  run_forward_only(state);
-  assert(graph_.slots[graph_.result_slot].len == 1);
-  reverse_ready_ = true;
-  const double v = slot_data_(graph_.result_slot)[0];
-  reverse(grad_out, 1.0);
-  return v;
+  // forward() and reverse(grad_out, 1) in one call: a failed forward
+  // leaves the reverse gate closed, and the sweep consumes it.
+  reverse_ready_ = false;
+  std::optional<ParallelBlasScope> parallel_blas;
+  if (accelerated_ops_) parallel_blas.emplace(parallel_blas_);
+  return run_->run_gradient(state, grad_out);
 }
-
-namespace {
-
-template <class Step>
-inline void run_bwd_step(const Step& s) {
-  KernelCtx& ctx = *s.ctx;
-  if (ctx.out_adj_vec.len == 1) ctx.out_adj = ctx.out_adj_vec.data[0];
-  if (s.out2_adj) ctx.out2_adj = *s.out2_adj;
-  s.fn(ctx);
-}
-
-inline void run_micro_range(const BwdMicro* m, const BwdMicro* end) {
-  for (; m != end; ++m) run_bwd_micro(*m);
-}
-
-template <class Steps, class Runs>
-[[gnu::noinline]] void reverse_dense_micro(const Steps& bwd, const Runs& runs,
-                                           const std::vector<BwdMicro>& micro) {
-  size_t run = 0;
-  for (const auto& s : bwd) {
-    if (s.fn) {
-      run_bwd_step(s);
-      continue;
-    }
-    const auto r = runs[run++];
-    run_micro_range(micro.data() + r.begin, micro.data() + r.end);
-  }
-}
-
-template <class Steps, class Runs>
-[[gnu::noinline]] void reverse_sparse_micro(
-    const Steps& bwd, const Runs& runs, const std::vector<BwdMicro>& micro) {
-  const auto plain = [&](size_t i, const size_t end) {
-    for (; i + 4 <= end; i += 4) {
-      run_bwd_step(bwd[i]);
-      run_bwd_step(bwd[i + 1]);
-      run_bwd_step(bwd[i + 2]);
-      run_bwd_step(bwd[i + 3]);
-    }
-    for (; i < end; ++i) run_bwd_step(bwd[i]);
-  };
-  size_t pos = 0;
-  for (const auto& r : runs) {
-    plain(pos, r.at);
-    run_micro_range(micro.data() + r.begin, micro.data() + r.end);
-    pos = r.at + 1;
-  }
-  plain(pos, bwd.size());
-}
-
-}  // namespace
 
 void Executor::reverse(double* grad_out, double seed) {
-  if (graph_.forward_only)
+  if (forward_only_)
     throw std::logic_error("a forward-only graph has no gradient");
   if (!reverse_ready_)
     throw std::logic_error("reverse requires a fresh forward");
   reverse_ready_ = false;
-  struct RestoreState {
-    EvalState& state;
-    EvalState previous;
-    ~RestoreState() { state = previous; }
-  } restore{eval_state_, eval_state_};
-  eval_state_.reduce = reduce_context_;
   std::optional<ParallelBlasScope> parallel_blas;
-  if (accelerated_ops_) parallel_blas.emplace(graph_.parallel_blas);
-  std::memset(adjoints_.data(), 0, sizeof(double) * adjoints_.size());
-  assert(result_adjoint_offset_ >= 0);
-  adjoints_[result_adjoint_offset_] = seed;
-  if (profile_) {
-    // Profile the exact bound backward plan. Each context belongs to ctx_,
-    // so its index supplies opcode attribution without a second graph walk
-    // or extra fields in the fast-path BwdStep layout.
-    size_t run = 0;
-    for (const BwdStep& step : bwd_) {
-      if (!step.fn) {
-        const MicroRun r = micro_runs_[run++];
-        for (uint32_t m = r.begin; m < r.end; ++m) {
-          const auto t0 = std::chrono::steady_clock::now();
-          run_bwd_micro(micro_[m]);
-          prof_[micro_[m].opcode].bwd_ns +=
-              std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::steady_clock::now() - t0)
-                  .count();
-        }
-        continue;
-      }
-      KernelCtx& ctx = *step.ctx;
-      const size_t pi = static_cast<size_t>(step.ctx - ctx_.data());
-      assert(pi < graph_.ops.size());
-      if (ctx.out_adj_vec.len == 1) ctx.out_adj = ctx.out_adj_vec.data[0];
-      if (step.out2_adj) ctx.out2_adj = *step.out2_adj;
-      const auto t0 = std::chrono::steady_clock::now();
-      step.fn(ctx);
-      prof_[ctx_opcodes_[pi]].bwd_ns +=
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now() - t0)
-              .count();
-    }
-    if (n_params_)
-      std::memcpy(grad_out, adjoints_.data(), sizeof(double) * n_params_);
-    return;
-  }
-  // Same unroll as the forward sweep (see run_forward_only).
-  const auto step = [](const BwdStep& s) {
-    KernelCtx& ctx = *s.ctx;
-    // The only fields that move between evaluations: the scalar adjoints,
-    // which kernels take by value.
-    if (ctx.out_adj_vec.len == 1) ctx.out_adj = ctx.out_adj_vec.data[0];
-    if (s.out2_adj) ctx.out2_adj = *s.out2_adj;
-    s.fn(ctx);
-  };
-  const size_t nb = bwd_.size();
-  if (!micro_runs_.empty()) {
-    if (micro_.size() * 2 < nb)
-      reverse_sparse_micro(bwd_, micro_runs_, micro_);
-    else
-      reverse_dense_micro(bwd_, micro_runs_, micro_);
-    if (n_params_)
-      std::memcpy(grad_out, adjoints_.data(), sizeof(double) * n_params_);
-    return;
-  }
-  size_t i = 0;
-  for (; i + 4 <= nb; i += 4) {
-    step(bwd_[i]);
-    step(bwd_[i + 1]);
-    step(bwd_[i + 2]);
-    step(bwd_[i + 3]);
-  }
-  for (; i < nb; ++i) step(bwd_[i]);
-  if (n_params_)
-    std::memcpy(grad_out, adjoints_.data(), sizeof(double) * n_params_);
+  if (accelerated_ops_) parallel_blas.emplace(parallel_blas_);
+  run_->run_reverse(seed, grad_out, reduce_context_);
 }
 
 }  // namespace stanli

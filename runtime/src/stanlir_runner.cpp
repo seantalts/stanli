@@ -1,5 +1,6 @@
 // StanLirRunner and the interpreter backend (stanlir_runner.hpp).
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/stanlir_lower_graph.hpp>
 
 #include <atomic>
 #include <stdexcept>
@@ -91,6 +92,8 @@ NativeBackendFactory native_backend_factory() {
 
 std::unique_ptr<RunnerBackend> make_interp_backend(
     std::shared_ptr<const StanLirProgram> program) {
+  if (program && program->kind == ProgramKind::Graph)
+    return make_graph_backend(std::move(program));
   return std::make_unique<InterpBackend>(std::move(program));
 }
 

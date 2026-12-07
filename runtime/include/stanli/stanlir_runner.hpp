@@ -33,6 +33,9 @@ enum class ProgramKind : uint8_t {
   Callback,   // a solver callback: (t, y[, y'], theta..., x_r...) -> f
   RegionMap,  // a mapped loop body: live-ins -> live-outs (+ target)
   Function,   // a standalone function
+  // A whole prepared graph (stanlir_lower_graph.hpp): log_prob and its
+  // gradient, or write_array. Its sites are prebound by a GraphRunner.
+  Graph,
 };
 
 // One flat input of the program, in parameter order.
@@ -65,6 +68,9 @@ struct CallbackLayout {
   bool dae = false;
 };
 
+struct GraphProgram;
+class GraphRunner;
+
 struct StanLirProgram {
   std::shared_ptr<const Module> module;
   // The Fwd/Bwd pair of the function that takes a gradient. Absent
@@ -92,6 +98,9 @@ struct StanLirProgram {
   // program. The program is otherwise immutable; this is written at most
   // once, by the backend, under its own lock.
   mutable std::shared_ptr<const void> native_code;
+  // ProgramKind::Graph: the graph, its bound layout and the binding of each
+  // site to its graph op.
+  std::shared_ptr<const GraphProgram> graph;
 
   int64_t n_inputs() const;
   int64_t n_outputs() const;
@@ -127,6 +136,9 @@ class RunnerBackend {
   // The forward-only generated-quantities function.
   virtual void write_array(const double* in, double* out, WaRng* rng) = 0;
   virtual void set_print_sink(std::string* sink) = 0;
+  // The runner of a ProgramKind::Graph program, which the graph executor
+  // binds and drives directly; null for every other backend.
+  virtual GraphRunner* as_graph() { return nullptr; }
 };
 
 // A JIT backend registers a factory. It returns null to decline a program,
@@ -147,6 +159,7 @@ class StanLirRunner {
   StanLirRunner& operator=(StanLirRunner&&) = default;
 
   Engine engine() const { return backend_->engine(); }
+  GraphRunner* graph_runner() { return backend_->as_graph(); }
   const StanLirProgram& program() const { return *program_; }
   void set_print_sink(std::string* sink) { backend_->set_print_sink(sink); }
 

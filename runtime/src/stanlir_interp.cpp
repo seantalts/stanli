@@ -1046,6 +1046,21 @@ void Exec::exec_insert(const Op& op) {
 int32_t Exec::exec_kernel(const Op& op) {
   const KernelSite& site = m_.sites[op.aux];
   KernelCtx& ctx = f_.ctxs[op.aux];
+  if (site.prebound) {
+    const KernelCall call = (KernelCall)op.sub;
+    if (call != KernelCall::BackwardPop && call != KernelCall::BackwardRead)
+      return stanli_ir_call(&ctx, site.forward, &f_);
+    // The scalar adjoints are the only fields that move between sweeps;
+    // kernels take them by value.
+    if (ctx.out_adj_vec.len == 1 && ctx.out_adj_vec.data)
+      ctx.out_adj = ctx.out_adj_vec.data[0];
+    const int n = op.law;
+    if ((op.n_in - 2 * n) / 2 > 1) {
+      const ValueId out1 = in(op, 2 * n + 1);
+      ctx.out2_adj = has_cell(out1) ? C(out1)[0] : 0.0;
+    }
+    return stanli_ir_call(&ctx, site.backward, &f_);
+  }
   ctx = KernelCtx{};
   ctx.variant = site.variant;
   ctx.idata = site.idata.empty() ? nullptr : site.idata.data();

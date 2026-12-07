@@ -418,6 +418,12 @@ struct KernelSite {
   MakeStateFn make_state = nullptr;
   std::array<int64_t, 6> in_len{};
   int64_t out_len = 0;
+  // The caller binds this site's KernelCtx (IrFrame::ctxs) once, with its
+  // buffers, scratch, idata, udata and state, as the graph executor bound an
+  // op; the interpreter then runs the bound context as it is, and the Fwd and
+  // Bwd share it. Its scratch persists between them, so it never goes on the
+  // tape. The outer graph program (stanlir_lower_graph.hpp) uses this.
+  bool prebound = false;
 };
 
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).

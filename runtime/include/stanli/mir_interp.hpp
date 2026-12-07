@@ -862,13 +862,21 @@ class MirInterp {
 
   FunctionArgumentShape function_argument_shape(const mir::Expr& source,
                                                 const Value& value) const {
+    return function_argument_shape(source, value.is_int, value.dims,
+                                   static_cast<int64_t>(value.r.size()));
+  }
+  // The same shape from the facts it depends on, so that a caller can
+  // describe a named value without copying its storage.
+  FunctionArgumentShape function_argument_shape(
+      const mir::Expr& source, bool is_int, const std::vector<int64_t>& dims,
+      int64_t storage) const {
     const FunctionArgumentKind kind =
-        source.unsized.leaf == mir::UnsizedLeaf::Int || value.is_int
+        source.unsized.leaf == mir::UnsizedLeaf::Int || is_int
             ? FunctionArgumentKind::Integer
             : FunctionArgumentKind::Real;
     FunctionContainerKind container = FunctionContainerKind::Scalar;
     FunctionContainerKind leaf = FunctionContainerKind::Scalar;
-    std::vector<int64_t> dimensions = value.dims;
+    std::vector<int64_t> dimensions = dims;
     if (source.unsized.depth != 0) {
       container = FunctionContainerKind::Array;
       if (source.unsized.leaf == mir::UnsizedLeaf::Vector)
@@ -892,19 +900,19 @@ class MirInterp {
       else if (mir::is_unsized(source, mir::UnsizedLeaf::RowVector))
         container = FunctionContainerKind::RowVector;
       else if (mir::is_unsized(source, mir::UnsizedLeaf::Matrix) ||
-               value.dims.size() == 2)
+               dims.size() == 2)
         container = FunctionContainerKind::Matrix;
       else
-        container = value.dims.empty() && value.r.size() == 1
+        container = dims.empty() && storage == 1
                         ? FunctionContainerKind::Scalar
                         : FunctionContainerKind::Vector;
       if (container == FunctionContainerKind::Matrix && dimensions.size() != 2)
-        dimensions = value.dims;
+        dimensions = dims;
       if (container == FunctionContainerKind::Vector && dimensions.empty())
-        dimensions = {static_cast<int64_t>(value.r.size())};
+        dimensions = {storage};
     }
     return make_function_shape(kind, container, leaf, std::move(dimensions),
-                               static_cast<int64_t>(value.r.size()));
+                               storage);
   }
 
   // Invoke a probability function through its registered policy. Most use
@@ -3520,20 +3528,24 @@ class MirInterp {
                 ? shaped_builtin_spec(e.name == "FnLength" ? "size" : e.name, 1,
                                       BuiltinShapePolicy::ShapeQuery)
                 : nullptr) {
-      Value a = eval(e.args[0]);
-      if (a.is_int && a.r.size() != a.i.size()) {
-        // Integer values may carry only the int mirror; the shape helper
-        // reads storage off the real side.
-        a.r.clear();
-        a.r.reserve(a.i.size());
-        for (int value : a.i) a.r.push_back(T((double)value));
-      }
-      if (a.dims.empty() && e.args[0].unsized.depth != 0)
-        a.dims = {static_cast<int64_t>(a.r.size())};
+      // A shape query reads only the extents of its argument. Read a named
+      // value in place: a copy costs O(size) per query, and a loop whose
+      // bound is size(x) re-evaluates that bound on every iteration.
+      const Value* named =
+          e.args[0].kind == mir::Expr::Var ? lookup(e.args[0].name) : nullptr;
+      Value owned;
+      if (named == nullptr) owned = eval(e.args[0]);
+      const Value& a = named != nullptr ? *named : owned;
+      // Integer values may carry only the int mirror.
+      const int64_t storage = static_cast<int64_t>(
+          a.is_int && a.r.size() != a.i.size() ? a.i.size() : a.r.size());
+      std::vector<int64_t> dims = a.dims;
+      if (dims.empty() && e.args[0].unsized.depth != 0) dims = {storage};
       std::vector<int64_t> answer;
       try {
-        answer =
-            builtin_shape_query(*query, function_argument_shape(e.args[0], a));
+        answer = builtin_shape_query(
+            *query,
+            function_argument_shape(e.args[0], a.is_int, dims, storage));
       } catch (const std::invalid_argument& error) {
         fail(e.name + ": " + error.what(), e.raw);
       }

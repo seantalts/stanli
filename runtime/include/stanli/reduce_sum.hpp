@@ -3,9 +3,13 @@
 
 #include <stanli/graph.hpp>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace stanli {
+namespace ir {
+class ParForTeam;
+}
 // One context per concurrently evaluated chain. The caller participates;
 // threads is the total concurrency, not the number of helper threads.
 // Reuse across evaluations and reductions, but never concurrently. Children
@@ -17,7 +21,10 @@ class ReduceExecutionContext {
   ReduceExecutionContext(const ReduceExecutionContext&) = delete;
   ReduceExecutionContext& operator=(const ReduceExecutionContext&) = delete;
   int threads() const;
+  // ParForTeam::run: every index once, the lowest failing index's exception.
   void run(size_t count, void* state, void (*work)(void*, size_t));
+  // The chain's team, for the deterministic loops of stanlir_parfor.hpp.
+  ir::ParForTeam& team();
 
  private:
   struct Impl;
@@ -45,6 +52,12 @@ struct ReduceSumSpec {
   };
   std::vector<Child> children;
   std::vector<std::vector<double>> blocks;
+  // Each child bound once into an executor, which every chain's reduction
+  // state copies. The copies share the child's program, index tables and
+  // data, as chain clones of the outer graph do; each owns its values and
+  // adjoints. The first reduction state builds them.
+  mutable std::once_flag prototypes_built;
+  mutable std::vector<std::unique_ptr<Executor>> prototypes;
 };
 
 void register_reduce_sum_kernel();
