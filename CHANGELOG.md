@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.35.0
+
+Most of the models whose gradients were still slower than CmdStan's in
+0.34.0 are now faster. Stanli is as fast as CmdStan or faster on 400 of the
+402 corpus models, and the benchmark now measures all 402. Generated
+quantities with a branch that a parameter decides no longer take time that
+grows with the square of the loop length.
+
+### Performance
+
+- Several density kernels compute their gradients directly instead of
+  building a nested Stan Math tape, with results that match Stan Math bit for
+  bit: `fmax`/`fmin`, `multi_normal_cholesky` with any combination of
+  parameter arguments, 18 densities and CDFs whose value goes straight into
+  the target (`multi_student_t`, `wishart`, `lkj_corr` and others), and
+  `gp_exp_quad_cov` of two different point sets (#738).
+- Lowering gives an island adjoint code only for the inputs that a parameter
+  reaches, a ternary of two cheap expressions becomes a select instead of an
+  island, and retained loops cache every loop-invariant call. The gradient of
+  `examplemodels_stagnant2` goes from 0.43x to 2.05x CmdStan's speed, and
+  `aalto_gpareto` from 0.64x to 1.04x (#740).
+- Retained loops run scalar arithmetic as fused micro-ops instead of one
+  kernel call per instruction, and runs of island guards merge when the
+  result is provably the same. `cm_invgaussian` goes from 0.77x to 1.17x
+  CmdStan's speed (#741).
+- Models that call `eigenvalues_sym` and `eigenvectors_sym` on the same
+  matrix solve it once: `kronecker_gp` goes from 1.46x to 2.07x CmdStan's
+  speed. The Hessian no longer stores every perturbed gradient (244 MB less
+  at 4,000 parameters), and generated quantities and retained loops read and
+  write single matrix and array cells faster (`write_array` of
+  `covid19imperial` takes 17% less time) (#743).
+- A generated-quantities loop whose branch a parameter decides, and which
+  fills a vector or array, prepares and runs in time linear in its length.
+  At 8,000 rows, preparation goes from 0.87 s to 0.03 s, and sampling 50
+  warmup and 50 draws goes from 2.38 s to 0.035 s (#749).
+- A loop that calls a function with an early return prepares 1.37x faster
+  (#746).
+
+### Fixes
+
+- The pinned stanc3 fork carries a second batch of optimizer fixes. In the
+  default mode, loop vectorization could give wrong results when a loop's
+  lower bound read a variable that the loop writes, when a function returned
+  from inside a loop, and when a statement read a variable declared in the
+  loop body. With `fast_math`, `A * log(B)` for matrices, slices indexed
+  again, and several `log(...)` rewrites changed results or errors (#747).
+
+### Docs and internal
+
+- The corpus benchmark measures all 402 models. Four models whose gradients
+  neither engine can reproduce to 1e-9 get per-model gates that are measured
+  against each engine's own sensitivity (#748). The published run and its
+  charts were refreshed (#737, #742).
+- The dev release is skipped when `main` has changed its workflow files
+  (#739).
+- Fixed CI on main: a NaN-sign check on aarch64 and conformance gates for
+  `beta_lpdf` and two constructs, with a refreshed conformance baseline
+  (#744, #745).
+
 ## 0.34.0
 
 Eleven models that were slower than CmdStan in 0.33.0 are now faster than
