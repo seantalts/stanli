@@ -1,0 +1,39 @@
+[package]
+name = "stanli_jit"
+version = "0.2.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Cranelift code generator for post-AD StanLIR modules (SLR1 in, PIC machine code out)"
+publish = false
+
+[lib]
+# One static archive, linked into libstanli by CMake. No rlib or cdylib.
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+# One ISA per target (below), never `host-arch` or `all-arch`: `host-arch`
+# follows the build machine and breaks cross builds. cranelift-frontend
+# turns on codegen's `unwind` feature (and so gimli) itself; that cannot be
+# switched off from here.
+cranelift-codegen = { version = "=0.138.1", default-features = false, features = ["std"] }
+cranelift-frontend = { version = "=0.138.1", default-features = false, features = ["std"] }
+target-lexicon = { version = "0.13", default-features = false }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+cranelift-codegen = { version = "=0.138.1", default-features = false, features = ["std", "x86"] }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+cranelift-codegen = { version = "=0.138.1", default-features = false, features = ["std", "arm64"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+debug = false
+# Not "abort": a compiler bug must come back as STANLI_JIT_ERR_INTERNAL rather
+# than kill an R or Python session. Every extern "C" entry point catches.
+panic = "unwind"

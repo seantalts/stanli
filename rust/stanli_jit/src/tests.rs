@@ -1,0 +1,942 @@
+//! Differential tests of the lowering's loop optimizations.
+//!
+//! Opt level 0 lowers loops plainly: no peeled last iteration, no deferred
+//! Select arms and no loop copies chosen by constant checks. The runtime's
+//! conformance suite checks that lowering against the interpreter. These
+//! tests run the same modules at opt levels 0 and 2 and require the whole
+//! frame (values, adjoints, lp, tape and errors) to match bit for bit.
+
+use crate::slr1::{
+    op, FrameOffsets, ABI_VERSION, FRAME_OFFSET_WORDS, NONE, SLR1_MAGIC, SLR1_VERSION,
+};
+use crate::{fns, Code, Exec, Options};
+use std::mem::offset_of;
+
+// UnaryOp, BinaryOp, CmpOp and AdjMode values (stanlir.hpp).
+const U_NEG: u16 = 0;
+const U_EXP: u16 = 1;
+const U_LOG1P: u16 = 3;
+const U_INV: u16 = 24;
+const B_ADD: u16 = 0;
+const B_SUB: u16 = 1;
+const B_MUL: u16 = 2;
+const B_IADD: u16 = 9;
+const B_ISUB: u16 = 10;
+const B_IMUL: u16 = 11;
+const C_GT: u16 = 2;
+const A_WHOLE: u16 = 0;
+const A_INDEX: u16 = 2;
+
+// ---- SLR1 writer -----------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct OpRec {
+    kind: u16,
+    sub: u16,
+    law: u8,
+    n_in: u16,
+    n_out: u16,
+    n_regions: u16,
+    first_in: u32,
+    first_out: u32,
+    first_region: u32,
+    aux: u32,
+}
+
+struct FnRec {
+    body: u32,
+    n_adj: i64,
+    cells: Vec<i64>,
+    val_to_cell: Vec<u32>,
+}
+
+#[derive(Default)]
+struct Builder {
+    /// (rank, len, val_offset) per value.
+    types: Vec<(u8, i32, i64)>,
+    n_vals: i64,
+    ops: Vec<OpRec>,
+    operands: Vec<u32>,
+    regions: Vec<(Vec<u32>, Vec<u32>)>,
+    functions: Vec<FnRec>,
+    pool: Vec<f64>,
+    entries: [u32; 4],
+    /// The region that new ops go to.
+    cur: Vec<u32>,
+}
+
+impl Builder {
+    fn new() -> Builder {
+        Builder {
+            entries: [NONE; 4],
+            ..Default::default()
+        }
+    }
+    fn value(&mut self, len: i32, rank: u8) -> u32 {
+        self.types.push((rank, len, self.n_vals));
+        self.n_vals += len as i64;
+        (self.types.len() - 1) as u32
+    }
+    fn scalar(&mut self) -> u32 {
+        self.value(1, 0)
+    }
+    fn vec(&mut self, len: i32) -> u32 {
+        self.value(len, 1)
+    }
+    fn region(&mut self, args: Vec<u32>) -> u32 {
+        self.regions.push((args, Vec::new()));
+        (self.regions.len() - 1) as u32
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &mut self,
+        kind: u16,
+        sub: u16,
+        law: u8,
+        ins: &[u32],
+        outs: &[u32],
+        first_region: u32,
+        n_regions: u16,
+        aux: u32,
+    ) {
+        let first_in = self.operands.len() as u32;
+        self.operands.extend_from_slice(ins);
+        let first_out = self.operands.len() as u32;
+        self.operands.extend_from_slice(outs);
+        self.ops.push(OpRec {
+            kind,
+            sub,
+            law,
+            n_in: ins.len() as u16,
+            n_out: outs.len() as u16,
+            n_regions,
+            first_in,
+            first_out,
+            first_region,
+            aux,
+        });
+        let oi = (self.ops.len() - 1) as u32;
+        let r = *self.cur.last().unwrap();
+        self.regions[r as usize].1.push(oi);
+    }
+    fn emit1(&mut self, kind: u16, sub: u16, ins: &[u32], len: i32) -> u32 {
+        let y = if len == 1 {
+            self.scalar()
+        } else {
+            self.vec(len)
+        };
+        self.emit(kind, sub, 0, ins, &[y], 0, 0, 0);
+        y
+    }
+    fn begin_function(&mut self) -> u32 {
+        let body = self.region(Vec::new());
+        self.cur = vec![body];
+        self.functions.push(FnRec {
+            body,
+            n_adj: 0,
+            cells: Vec::new(),
+            val_to_cell: Vec::new(),
+        });
+        (self.functions.len() - 1) as u32
+    }
+    /// Gives each of `vs` an adjoint cell in function `f`.
+    fn cells(&mut self, f: u32, vs: &[u32]) {
+        let fr = &mut self.functions[f as usize];
+        for &v in vs {
+            let len = self.types[v as usize].1 as i64;
+            if fr.val_to_cell.len() <= v as usize {
+                fr.val_to_cell.resize(v as usize + 1, NONE);
+            }
+            fr.val_to_cell[v as usize] = fr.cells.len() as u32;
+            fr.cells.push(fr.n_adj);
+            fr.n_adj += len;
+        }
+    }
+    fn konst(&mut self, x: f64) -> u32 {
+        self.pool.push(x);
+        let y = self.scalar();
+        let at = (self.pool.len() - 1) as u32;
+        self.emit(op::CONST, 0, 0, &[], &[y], 0, 0, at);
+        y
+    }
+    fn arg(&mut self, len: i32, at: u32) -> u32 {
+        let y = self.vec(len);
+        self.emit(op::ARG, 0, 0, &[], &[y], 0, 0, at);
+        y
+    }
+    fn unary(&mut self, sub: u16, x: u32) -> u32 {
+        self.emit1(op::UNARY, sub, &[x], 1)
+    }
+    fn binary(&mut self, sub: u16, a: u32, b: u32) -> u32 {
+        self.emit1(op::BINARY, sub, &[a, b], 1)
+    }
+    fn cmp(&mut self, sub: u16, a: u32, b: u32) -> u32 {
+        self.emit1(op::CMP, sub, &[a, b], 1)
+    }
+    fn select(&mut self, c: u32, a: u32, b: u32) -> u32 {
+        self.emit1(op::SELECT, 0, &[c, a, b], 1)
+    }
+    fn extract(&mut self, x: u32, i: u32) -> u32 {
+        self.emit1(op::EXTRACT, 0, &[x, i], 1)
+    }
+    fn target_add(&mut self, x: u32) {
+        self.emit(op::TARGET_ADD, 0, 0, &[x], &[], 0, 0, 0);
+    }
+    fn push(&mut self, x: u32) {
+        self.emit(op::TAPE_PUSH_F64, 0, 0, &[x], &[], 0, 0, 0);
+    }
+    fn pop(&mut self) -> u32 {
+        let y = self.scalar();
+        self.emit(op::TAPE_POP_F64, 0, 0, &[], &[y], 0, 0, 0);
+        y
+    }
+    fn adj(&mut self, mode: u16, ins: &[u32]) {
+        self.emit(op::ADJ_ACCUM, mode, 0, ins, &[], 0, 0, 0);
+    }
+    fn yield_(&mut self, vs: &[u32]) {
+        self.emit(op::YIELD, 0, 0, vs, &[], 0, 0, 0);
+    }
+    /// for (iv = lo; iv <= hi; ++iv), carrying `init`; returns the outputs.
+    fn for_loop(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        init: &[u32],
+        body: impl FnOnce(&mut Builder, u32, &[u32]) -> Vec<u32>,
+    ) -> Vec<u32> {
+        let iv = self.scalar();
+        let carried: Vec<u32> = init.iter().map(|_| self.scalar()).collect();
+        let mut args = vec![iv];
+        args.extend(&carried);
+        let r = self.region(args);
+        self.cur.push(r);
+        let ys = body(self, iv, &carried);
+        self.yield_(&ys);
+        self.cur.pop();
+        let outs: Vec<u32> = init.iter().map(|_| self.scalar()).collect();
+        let mut ins = vec![lo, hi];
+        ins.extend(init);
+        self.emit(op::FOR, 0, 0, &ins, &outs, r, 1, 0);
+        outs
+    }
+    fn if_else(
+        &mut self,
+        c: u32,
+        n_out: usize,
+        then: impl FnOnce(&mut Builder) -> Vec<u32>,
+        els: impl FnOnce(&mut Builder) -> Vec<u32>,
+    ) -> Vec<u32> {
+        let rt = self.region(Vec::new());
+        let re = self.region(Vec::new());
+        assert_eq!(re, rt + 1);
+        self.cur.push(rt);
+        let ys = then(self);
+        self.yield_(&ys);
+        self.cur.pop();
+        self.cur.push(re);
+        let ys = els(self);
+        self.yield_(&ys);
+        self.cur.pop();
+        let outs: Vec<u32> = (0..n_out).map(|_| self.scalar()).collect();
+        self.emit(op::IF, 0, 0, &[c], &outs, rt, 2, 0);
+        outs
+    }
+
+    fn serialize(&self, off: &FrameOffsets) -> Vec<u8> {
+        let mut w: Vec<u8> = Vec::new();
+        let u8_ = |w: &mut Vec<u8>, x: u8| w.push(x);
+        let u16_ = |w: &mut Vec<u8>, x: u16| w.extend_from_slice(&x.to_le_bytes());
+        let u32_ = |w: &mut Vec<u8>, x: u32| w.extend_from_slice(&x.to_le_bytes());
+        let i64_ = |w: &mut Vec<u8>, x: i64| w.extend_from_slice(&x.to_le_bytes());
+        u32_(&mut w, SLR1_MAGIC);
+        u32_(&mut w, SLR1_VERSION);
+        u32_(&mut w, ABI_VERSION);
+        u32_(&mut w, 4);
+        for e in self.entries {
+            u32_(&mut w, e);
+        }
+        u32_(&mut w, FRAME_OFFSET_WORDS as u32);
+        // SAFETY: FrameOffsets is repr(C) and made of exactly 48 u32s.
+        let words: [u32; FRAME_OFFSET_WORDS] = unsafe { std::mem::transmute(*off) };
+        for x in words {
+            u32_(&mut w, x);
+        }
+        u32_(&mut w, self.types.len() as u32);
+        for &(rank, len, at) in &self.types {
+            for x in [0, rank, 0, 0, 0] {
+                u8_(&mut w, x);
+            }
+            let dims = [if rank == 0 { 0 } else { len }, 0, 0, 0];
+            for d in dims {
+                u32_(&mut w, d as u32);
+            }
+            i64_(&mut w, at);
+        }
+        i64_(&mut w, self.n_vals);
+        u32_(&mut w, self.ops.len() as u32);
+        for o in &self.ops {
+            u16_(&mut w, o.kind);
+            u16_(&mut w, o.sub);
+            u8_(&mut w, o.law);
+            u8_(&mut w, 0);
+            u16_(&mut w, o.n_in);
+            u16_(&mut w, o.n_out);
+            u16_(&mut w, o.n_regions);
+            for x in [o.first_in, o.first_out, o.first_region, o.aux] {
+                u32_(&mut w, x);
+            }
+        }
+        u32_(&mut w, self.operands.len() as u32);
+        for &x in &self.operands {
+            u32_(&mut w, x);
+        }
+        u32_(&mut w, self.regions.len() as u32);
+        for (args, ops) in &self.regions {
+            u32_(&mut w, args.len() as u32);
+            for &a in args {
+                u32_(&mut w, a);
+            }
+            u32_(&mut w, ops.len() as u32);
+            for &o in ops {
+                u32_(&mut w, o);
+            }
+        }
+        u32_(&mut w, self.functions.len() as u32);
+        for f in &self.functions {
+            u32_(&mut w, f.body);
+            u8_(&mut w, 0);
+            u8_(&mut w, 0);
+            u32_(&mut w, 0); // params
+            u32_(&mut w, 0); // results
+            i64_(&mut w, f.n_adj);
+            u32_(&mut w, f.cells.len() as u32);
+            for &c in &f.cells {
+                i64_(&mut w, c);
+            }
+            u32_(&mut w, f.val_to_cell.len() as u32);
+            for &c in &f.val_to_cell {
+                u32_(&mut w, c);
+            }
+        }
+        u32_(&mut w, self.pool.len() as u32);
+        for &x in &self.pool {
+            i64_(&mut w, x.to_bits() as i64);
+        }
+        u32_(&mut w, 0); // sites
+        u32_(&mut w, 0); // messages
+        w
+    }
+}
+
+// ---- frame and callouts ----------------------------------------------------
+
+#[repr(C)]
+#[derive(Default)]
+struct Frame {
+    vals: usize,
+    n_vals: i64,
+    adj: usize,
+    n_adj: i64,
+    data: usize,
+    pool: usize,
+    tape_f64: usize,
+    f64_top: i64,
+    f64_cap: i64,
+    f64_cursor: i64,
+    tape_bits: usize,
+    bit_top: i64,
+    bit_cap: i64,
+    bit_cursor: i64,
+    tape_trips: usize,
+    trip_top: i64,
+    trip_cap: i64,
+    trip_cursor: i64,
+    ctxs: usize,
+    n_ctxs: i64,
+    fns: usize,
+    site_fns: usize,
+    eval_state: usize,
+    lp: f64,
+    lp_adj: f64,
+    mode: i32,
+    reverse_ready: u8,
+    multi_sweep: u8,
+}
+
+/// A frame and the buffers that it points to. `f` comes first so that a
+/// callout can cast the frame pointer back to the whole struct.
+#[repr(C)]
+#[derive(Default)]
+struct TestFrame {
+    f: Frame,
+    vals: Vec<f64>,
+    adj: Vec<f64>,
+    data: Vec<f64>,
+    tape: Vec<f64>,
+    grows: u32,
+    errors: Vec<String>,
+}
+
+fn offsets() -> FrameOffsets {
+    let o = |x: usize| x as u32;
+    FrameOffsets {
+        frame_size: o(std::mem::size_of::<Frame>()),
+        vals: o(offset_of!(Frame, vals)),
+        n_vals: o(offset_of!(Frame, n_vals)),
+        adj: o(offset_of!(Frame, adj)),
+        n_adj: o(offset_of!(Frame, n_adj)),
+        data: o(offset_of!(Frame, data)),
+        pool: o(offset_of!(Frame, pool)),
+        tape_f64: o(offset_of!(Frame, tape_f64)),
+        tape_f64_top: o(offset_of!(Frame, f64_top)),
+        tape_f64_cap: o(offset_of!(Frame, f64_cap)),
+        tape_f64_cursor: o(offset_of!(Frame, f64_cursor)),
+        tape_bits: o(offset_of!(Frame, tape_bits)),
+        tape_bit_top: o(offset_of!(Frame, bit_top)),
+        tape_bit_cap: o(offset_of!(Frame, bit_cap)),
+        tape_bit_cursor: o(offset_of!(Frame, bit_cursor)),
+        tape_trips: o(offset_of!(Frame, tape_trips)),
+        tape_trip_top: o(offset_of!(Frame, trip_top)),
+        tape_trip_cap: o(offset_of!(Frame, trip_cap)),
+        tape_trip_cursor: o(offset_of!(Frame, trip_cursor)),
+        ctxs: o(offset_of!(Frame, ctxs)),
+        n_ctxs: o(offset_of!(Frame, n_ctxs)),
+        fns: o(offset_of!(Frame, fns)),
+        site_fns: o(offset_of!(Frame, site_fns)),
+        eval_state: o(offset_of!(Frame, eval_state)),
+        lp: o(offset_of!(Frame, lp)),
+        lp_adj: o(offset_of!(Frame, lp_adj)),
+        mode: o(offset_of!(Frame, mode)),
+        reverse_ready: o(offset_of!(Frame, reverse_ready)),
+        multi_sweep: o(offset_of!(Frame, multi_sweep)),
+        ctx_size: 320,
+        ctx_in: 0,
+        ctx_n_in: 96,
+        ctx_out: 104,
+        ctx_variant: 120,
+        ctx_scratch: 128,
+        ctx_idata: 136,
+        ctx_n_idata: 144,
+        ctx_udata: 152,
+        ctx_eval_state: 160,
+        ctx_out2: 168,
+        ctx_in_adj: 184,
+        ctx_out_adj: 280,
+        ctx_out_adj_vec: 288,
+        ctx_out2_adj: 304,
+        ctx_unit_seed: 312,
+        desc_size: 16,
+        scratch_alignment: 8,
+        reserved: 0,
+    }
+}
+
+fn tf(frame: *mut u8) -> &'static mut TestFrame {
+    // SAFETY: every frame that these tests pass is a TestFrame.
+    unsafe { &mut *(frame as *mut TestFrame) }
+}
+
+extern "C" fn cb_kernel(_: *mut u8, _: *mut u8, frame: *mut u8) -> i32 {
+    tf(frame).errors.push("kernel".into());
+    1
+}
+/// TapeArena::grow for the f64 stack.
+extern "C" fn cb_grow(frame: *mut u8, which: i32, need: i64) -> i32 {
+    let t = tf(frame);
+    if which != 0 {
+        t.errors.push("grow of another stack".into());
+        return 1;
+    }
+    if need > t.f.f64_cap {
+        let n = need.max(t.f.f64_cap * 2).max(64);
+        t.tape.resize(n as usize, 0.0);
+        t.f.tape_f64 = t.tape.as_mut_ptr() as usize;
+        t.f.f64_cap = n;
+        t.grows += 1;
+    }
+    0
+}
+extern "C" fn cb_msg(frame: *mut u8, p: *const u8, n: i64) -> i32 {
+    // SAFETY: generated code passes its message buffer and length.
+    let s = unsafe { std::slice::from_raw_parts(p, n as usize) };
+    tf(frame)
+        .errors
+        .push(String::from_utf8_lossy(s).into_owned());
+    1
+}
+extern "C" fn cb_div0(frame: *mut u8) -> i32 {
+    tf(frame).errors.push("division by zero".into());
+    1
+}
+extern "C" fn cb_index(frame: *mut u8, i: i64, n: i64) -> i32 {
+    tf(frame).errors.push(format!("index {i} of {n}"));
+    1
+}
+macro_rules! un_fn {
+    ($name:ident, $f:expr) => {
+        extern "C" fn $name(x: f64) -> f64 {
+            let f: fn(f64) -> f64 = $f;
+            f(x)
+        }
+    };
+}
+un_fn!(cb_exp, f64::exp);
+un_fn!(cb_log, f64::ln);
+un_fn!(cb_log1p, f64::ln_1p);
+un_fn!(cb_expm1, f64::exp_m1);
+un_fn!(cb_sin, f64::sin);
+un_fn!(cb_cos, f64::cos);
+un_fn!(cb_floor, f64::floor);
+extern "C" fn cb_pow(x: f64, y: f64) -> f64 {
+    x.powf(y)
+}
+
+fn callouts() -> Vec<usize> {
+    type Un = extern "C" fn(f64) -> f64;
+    let un = |f: Un| f as usize;
+    let mut t = vec![un(cb_exp); fns::COUNT as usize];
+    t[fns::CALL_KERNEL as usize] =
+        cb_kernel as extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32 as usize;
+    t[fns::TAPE_GROW as usize] = cb_grow as extern "C" fn(*mut u8, i32, i64) -> i32 as usize;
+    let msg = cb_msg as extern "C" fn(*mut u8, *const u8, i64) -> i32 as usize;
+    t[fns::REJECT as usize] = msg;
+    t[fns::PRINT as usize] = msg;
+    t[fns::DIV_ZERO as usize] = cb_div0 as extern "C" fn(*mut u8) -> i32 as usize;
+    t[fns::INDEX_ERR as usize] = cb_index as extern "C" fn(*mut u8, i64, i64) -> i32 as usize;
+    t[fns::LOG as usize] = un(cb_log);
+    t[fns::LOG1P as usize] = un(cb_log1p);
+    t[fns::EXPM1 as usize] = un(cb_expm1);
+    t[fns::SIN as usize] = un(cb_sin);
+    t[fns::COS as usize] = un(cb_cos);
+    t[fns::POW as usize] = cb_pow as extern "C" fn(f64, f64) -> f64 as usize;
+    for id in [fns::FLOOR, fns::CEIL, fns::TRUNC, fns::ROUND] {
+        t[id as usize] = un(cb_floor);
+    }
+    t
+}
+
+struct Jit {
+    exec: *mut Exec,
+}
+
+impl Drop for Jit {
+    fn drop(&mut self) {
+        unsafe { crate::stanli_jit_exec_free(self.exec) };
+    }
+}
+
+fn jit(slr: &[u8], level: u32) -> Jit {
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: 0,
+        opt_level: level,
+        reserved: 0,
+    };
+    let mut code: Code = crate::empty_code();
+    let mut err = [0u8; 512];
+    let rc = unsafe {
+        crate::stanli_jit_compile(
+            slr.as_ptr(),
+            slr.len(),
+            &opt,
+            &mut code,
+            err.as_mut_ptr() as *mut std::ffi::c_char,
+            err.len(),
+        )
+    };
+    assert_eq!(rc, 0, "compile: {}", String::from_utf8_lossy(&err));
+    let mut exec = std::ptr::null_mut();
+    let rc = unsafe { crate::stanli_jit_exec_install(&code, &mut exec, std::ptr::null_mut(), 0) };
+    unsafe { crate::stanli_jit_code_free(&mut code) };
+    assert_eq!(rc, 0, "install");
+    Jit { exec }
+}
+
+impl TestFrame {
+    fn new(b: &Builder, n_adj: i64, data: Vec<f64>, fns_table: &[usize]) -> Box<TestFrame> {
+        let mut t = Box::new(TestFrame {
+            vals: vec![0.0; b.n_vals as usize],
+            adj: vec![0.0; n_adj.max(1) as usize],
+            data,
+            ..Default::default()
+        });
+        t.f.vals = t.vals.as_mut_ptr() as usize;
+        t.f.n_vals = b.n_vals;
+        t.f.adj = t.adj.as_mut_ptr() as usize;
+        t.f.n_adj = n_adj;
+        t.f.data = t.data.as_ptr() as usize;
+        t.f.pool = b.pool.as_ptr() as usize;
+        t.f.fns = fns_table.as_ptr() as usize;
+        t
+    }
+    fn run(&mut self, j: &Jit, entry: u32) -> i32 {
+        unsafe { crate::stanli_jit_exec_run(j.exec, entry, self as *mut TestFrame as *mut u8) }
+    }
+    /// Everything that the generated code may change, as bits.
+    fn state(&self) -> (Vec<u64>, Vec<u64>, u64, Vec<u64>, i64, Vec<String>) {
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<u64>>();
+        (
+            bits(&self.vals),
+            bits(&self.adj),
+            self.f.lp.to_bits(),
+            bits(&self.tape[..self.f.f64_top.max(0) as usize]),
+            self.f.f64_top,
+            self.errors.clone(),
+        )
+    }
+}
+
+/// Runs `entries` in order at opt levels 0 and 2 on fresh frames that
+/// `setup` prepares, and requires the same frames and return codes.
+fn same_at_levels(
+    b: &Builder,
+    n_adj: i64,
+    data: &[f64],
+    setup: &dyn Fn(&mut TestFrame),
+    entries: &[u32],
+) -> Vec<i32> {
+    let off = offsets();
+    let slr = b.serialize(&off);
+    let table = callouts();
+    let mut results = Vec::new();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(b, n_adj, data.to_vec(), &table);
+        setup(&mut t);
+        let rcs: Vec<i32> = entries.iter().map(|&e| t.run(&j, e)).collect();
+        results.push((rcs, t.state(), t.grows));
+    }
+    let (r0, s0, g0) = &results[0];
+    let (r2, s2, g2) = &results[1];
+    assert_eq!(r0, r2, "return codes differ");
+    assert_eq!(s0.5, s2.5, "errors differ");
+    if r0.iter().any(|&rc| rc != 0) {
+        // A failed call leaves promoted slots as they were (see `Promo`);
+        // its values are not used.
+        return r0.clone();
+    }
+    assert_eq!(s0.4, s2.4, "tape tops differ");
+    assert_eq!(g0, g2, "tape grows differ");
+    assert!(s0.0 == s2.0, "vals differ: {:?}", diffs(&s0.0, &s2.0));
+    assert!(s0.1 == s2.1, "adj differ: {:?}", diffs(&s0.1, &s2.1));
+    assert_eq!(s0.2, s2.2, "lp differs");
+    assert!(s0.3 == s2.3, "tape differs");
+    r0.clone()
+}
+
+/// The slots where `a` and `b` differ, with both values.
+fn diffs(a: &[u64], b: &[u64]) -> Vec<(usize, f64, f64)> {
+    (0..a.len().min(b.len()))
+        .filter(|&k| a[k] != b[k])
+        .map(|k| (k, f64::from_bits(a[k]), f64::from_bits(b[k])))
+        .collect()
+}
+
+// ---- modules ---------------------------------------------------------------
+
+/// A Bernoulli-logit GLM with one group effect, as in the C++ benchmark:
+/// Fwd pushes eta[n] and selects between two libm chains; Bwd pops them and
+/// reads constants that Fwd defined. Returns the module, the Bwd adjoint
+/// count and the data length.
+fn glm(n: i32, k: i32, g: i32) -> (Builder, i64, usize) {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let alpha = b.scalar();
+    let beta = b.vec(k);
+    let r = b.vec(g);
+    let x = b.arg(n * k, 0);
+    let z = b.arg(n, (n * k) as u32);
+    let y = b.arg(n, (n * k + n) as u32);
+    let jj = b.arg(n, (n * k + 2 * n) as u32);
+    let zero = b.konst(0.0);
+    let nm1 = b.konst((n - 1) as f64);
+    let km1 = b.konst((k - 1) as f64);
+    let kc = b.konst(k as f64);
+    let fz = b.konst(0.0);
+    let lp = b.for_loop(zero, nm1, &[fz], |b, nv, c| {
+        let base = b.binary(B_IMUL, nv, kc);
+        let e = b.for_loop(zero, km1, &[alpha], |b, kv, ce| {
+            let i = b.binary(B_IADD, base, kv);
+            let xi = b.extract(x, i);
+            let bk = b.extract(beta, kv);
+            let m = b.binary(B_MUL, xi, bk);
+            vec![b.binary(B_ADD, ce[0], m)]
+        })[0];
+        let jn = b.extract(jj, nv);
+        let rj = b.extract(r, jn);
+        let zn = b.extract(z, nv);
+        let rz = b.binary(B_MUL, rj, zn);
+        let e2 = b.binary(B_ADD, e, rz);
+        b.push(e2);
+        let yn = b.extract(y, nv);
+        let ye = b.binary(B_MUL, yn, e2);
+        let z0 = b.konst(0.0);
+        let pos = b.cmp(C_GT, e2, z0);
+        let ne = b.unary(U_NEG, e2);
+        let ex = b.unary(U_EXP, ne);
+        let l1 = b.unary(U_LOG1P, ex);
+        let hi = b.binary(B_ADD, e2, l1);
+        let ex2 = b.unary(U_EXP, e2);
+        let lo = b.unary(U_LOG1P, ex2);
+        let sel = b.select(pos, hi, lo);
+        let d = b.binary(B_SUB, ye, sel);
+        vec![b.binary(B_ADD, c[0], d)]
+    })[0];
+    b.target_add(lp);
+
+    let bwd = b.begin_function();
+    let one = b.konst(1.0);
+    b.for_loop(zero, nm1, &[], |b, mi, _| {
+        let nv = b.binary(B_ISUB, nm1, mi);
+        let e = b.pop();
+        let ne = b.unary(U_NEG, e);
+        let ex = b.unary(U_EXP, ne);
+        let den = b.binary(B_ADD, one, ex);
+        let il = b.unary(U_INV, den);
+        let yn = b.extract(y, nv);
+        let gr = b.binary(B_SUB, yn, il);
+        b.adj(A_WHOLE, &[alpha, gr]);
+        let base = b.binary(B_IMUL, nv, kc);
+        b.for_loop(zero, km1, &[], |b, kv, _| {
+            let i = b.binary(B_IADD, base, kv);
+            let xi = b.extract(x, i);
+            let v = b.binary(B_MUL, gr, xi);
+            b.adj(A_INDEX, &[beta, v, kv]);
+            vec![]
+        });
+        let zn = b.extract(z, nv);
+        let v = b.binary(B_MUL, gr, zn);
+        let jn = b.extract(jj, nv);
+        b.adj(A_INDEX, &[r, v, jn]);
+        vec![]
+    });
+    b.cells(bwd, &[alpha, beta, r]);
+    b.entries[0] = fwd;
+    b.entries[1] = bwd;
+    let n_adj = b.functions[bwd as usize].n_adj;
+    let _ = (alpha, beta, r);
+    (b, n_adj, (n * k + 3 * n) as usize)
+}
+
+/// Deterministic pseudo-random doubles in [-1, 1).
+fn noise(seed: u64, n: usize) -> Vec<f64> {
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        })
+        .collect()
+}
+
+fn glm_data(n: i32, k: i32, g: i32, seed: u64, scale: f64) -> Vec<f64> {
+    let (n, k) = (n as usize, k as usize);
+    let mut d = noise(seed, n * k + n);
+    for x in d.iter_mut() {
+        *x *= scale;
+    }
+    let ys = noise(seed + 1, n);
+    d.extend(ys.iter().map(|&u| if u > 0.0 { 1.0 } else { 0.0 }));
+    let js = noise(seed + 2, n);
+    d.extend(
+        js.iter()
+            .map(|&u| ((u + 1.0) * 0.5 * g as f64).floor().min(g as f64 - 1.0)),
+    );
+    d
+}
+
+/// Sets the GLM's parameters (values 0, 1..=k, k+1..=k+g of `vals`).
+fn glm_params(t: &mut TestFrame, k: i32, g: i32, seed: u64) {
+    let p = noise(seed, (1 + k + g) as usize);
+    t.vals[..p.len()].copy_from_slice(&p);
+}
+
+#[test]
+fn glm_fwd_bwd_match_across_levels() {
+    for &(n, seed, scale) in &[
+        (1, 1, 1.0),
+        (2, 2, 1.0),
+        (3, 3, 4.0),
+        (17, 4, 3.0),
+        (64, 5, 8.0),
+        (200, 6, 0.5),
+    ] {
+        let (k, g) = (5, 7);
+        let (b, n_adj, _) = glm(n, k, g);
+        let data = glm_data(n, k, g, seed, scale);
+        let rcs = same_at_levels(
+            &b,
+            n_adj,
+            &data,
+            &|t| glm_params(t, k, g, seed + 9),
+            &[0, 1],
+        );
+        assert_eq!(rcs, vec![0, 0]);
+    }
+}
+
+#[test]
+fn glm_bwd_without_fwd_constants() {
+    // Bwd alone, after something overwrote the constants that Fwd defines:
+    // the loop copy that assumes them must not run.
+    let (n, k, g) = (6, 5, 4);
+    let (b, n_adj, _) = glm(n, k, g);
+    let data = glm_data(n, k, g, 11, 2.0);
+    // Value ids of the Const ops zero, nm1, km1 and kc follow the four
+    // data args (alpha, beta, r, x, z, y, jj are values 0..=6).
+    let slot = |v: usize| b.types[v].2 as usize;
+    for (zero, nm1, km1, kc) in [
+        (0.0, 5.0, 4.0, 5.0),
+        (0.0, 3.0, 2.0, 5.0),
+        (1.0, 5.0, 4.0, 4.0),
+    ] {
+        let setup = |t: &mut TestFrame| {
+            glm_params(t, k, g, 3);
+            // A tape of n values, as Fwd would have left it.
+            let e = noise(5, n as usize);
+            cb_grow(t as *mut TestFrame as *mut u8, 0, n as i64);
+            t.tape[..n as usize].copy_from_slice(&e);
+            t.f.f64_top = n as i64;
+            t.data = data.clone();
+            t.f.data = t.data.as_ptr() as usize;
+            for (v, x) in [(7, zero), (8, nm1), (9, km1), (10, kc)] {
+                t.vals[slot(v)] = x;
+            }
+            // The data args, as Fwd's Arg ops copy them.
+            for v in 3..=6 {
+                let (_, len, at) = b.types[v];
+                let from = [
+                    0,
+                    (n * k) as usize,
+                    (n * k + n) as usize,
+                    (n * k + 2 * n) as usize,
+                ][v - 3];
+                t.vals[at as usize..at as usize + len as usize]
+                    .copy_from_slice(&data[from..from + len as usize]);
+            }
+        };
+        same_at_levels(&b, n_adj, &data, &setup, &[1]);
+    }
+}
+
+/// A loop whose If writes a slot in some iterations only, a lazy Select
+/// whose last iteration takes either arm, and an index computed from the
+/// induction variable that goes out of range when `hi` is too large.
+fn branchy(hi: f64, last_pos: bool) -> (Builder, Vec<f64>) {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let n = 9;
+    let x = b.arg(n, 0);
+    let lo = b.konst(0.0);
+    let hi = b.konst(hi);
+    let two = b.konst(2.0);
+    let z = b.konst(0.0);
+    let one = b.konst(1.0);
+    let out = b.for_loop(lo, hi, &[z, z], |b, iv, c| {
+        let xi = b.extract(x, iv);
+        let pos = b.cmp(C_GT, xi, z);
+        // Written only when x[i] > 0.
+        let w = b.if_else(
+            pos,
+            1,
+            |b| {
+                let e = b.unary(U_EXP, xi);
+                vec![b.binary(B_MUL, e, two)]
+            },
+            |b| vec![b.binary(B_ADD, c[1], one)],
+        )[0];
+        let ne = b.unary(U_NEG, xi);
+        let a1 = b.unary(U_EXP, ne);
+        let a = b.unary(U_LOG1P, a1);
+        let b1 = b.unary(U_EXP, xi);
+        let bb = b.unary(U_LOG1P, b1);
+        let s = b.select(pos, a, bb);
+        b.push(s);
+        let acc = b.binary(B_ADD, c[0], s);
+        vec![acc, w]
+    });
+    let t = b.binary(B_ADD, out[0], out[1]);
+    b.target_add(t);
+    b.entries[0] = fwd;
+    let mut data = noise(21, n as usize);
+    data[n as usize - 1] = if last_pos { 0.5 } else { -0.5 };
+    data[4] = -0.0;
+    (b, data)
+}
+
+#[test]
+fn branches_and_lazy_selects_match_across_levels() {
+    for hi in [-1.0, 0.0, 1.0, 2.0, 4.0, 7.0, 8.0] {
+        for last_pos in [false, true] {
+            let (b, data) = branchy(hi, last_pos);
+            let rcs = same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+            assert_eq!(rcs, vec![0]);
+        }
+    }
+    // x has 9 elements: i = 9 is out of range in both.
+    let (b, data) = branchy(9.0, true);
+    let rcs = same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+    assert_eq!(rcs, vec![1]);
+}
+
+/// A lazy Select candidate inside an If arm, which the last iteration may
+/// skip: the arm's chains must hold the values of the last iteration that
+/// ran it.
+#[test]
+fn select_in_a_branch_matches_across_levels() {
+    for last_taken in [false, true] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let n = 12;
+        let x = b.arg(n, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let z = b.konst(0.0);
+        let half = b.konst(0.5);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let big = b.cmp(C_GT, xi, half);
+            let v = b.if_else(
+                big,
+                1,
+                |b| {
+                    let pos = b.cmp(C_GT, xi, z);
+                    let ne = b.unary(U_NEG, xi);
+                    let a1 = b.unary(U_EXP, ne);
+                    let a = b.unary(U_LOG1P, a1);
+                    let b1 = b.unary(U_EXP, xi);
+                    let bb = b.unary(U_LOG1P, b1);
+                    vec![b.select(pos, a, bb)]
+                },
+                |b| vec![b.binary(B_MUL, xi, half)],
+            )[0];
+            vec![b.binary(B_ADD, c[0], v)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        let mut data = noise(31, n as usize);
+        data[3] = 0.9;
+        data[n as usize - 1] = if last_taken { 0.75 } else { 0.25 };
+        let rcs = same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+        assert_eq!(rcs, vec![0]);
+    }
+}
+
+/// Long and short copies of data into values.
+#[test]
+fn copies_match_across_levels() {
+    for n in [1, 4, 5, 15, 16, 17, 31, 100] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(n, 3);
+        let i = b.konst((n - 1) as f64);
+        let last = b.extract(x, i);
+        b.target_add(last);
+        b.entries[0] = fwd;
+        let data = noise(n as u64, n as usize + 3);
+        let rcs = same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+        assert_eq!(rcs, vec![0]);
+    }
+}

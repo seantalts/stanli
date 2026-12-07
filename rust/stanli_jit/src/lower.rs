@@ -1,0 +1,4247 @@
+//! Lowering of post-AD StanLIR functions to Cranelift, and compilation to
+//! one position-independent code buffer with no relocations.
+//!
+//! The semantics are those of `Exec` in runtime/src/stanlir_interp.cpp, op
+//! by op. Every value lives in `IrFrame::vals` at its `val_offset`, as in
+//! the interpreter: Bwd reads what Fwd wrote, kernels get pointers into the
+//! slots, and an in-place Insert shares its input's storage. Generated code
+//! rounds every operation as the interpreter does: no fused multiply-add
+//! (except the explicit Fma op on aarch64, which std::fma computes
+//! exactly), no reassociation, and libm functions through the frame's
+//! callout table.
+//!
+//! Inside loops, scalar slots and adjoint cells live in Cranelift variables
+//! (`Promo`), integer values keep native shadows that remove conversions
+//! and bounds checks where a range proves them (`Lower::marks`), the f64
+//! tape fields live in variables, and counted loops get a separate last
+//! iteration (`Lower::counted_loop`) so that earlier iterations store no
+//! slots and run only the taken arm of a Select (`Lower::lazy_plan`). On
+//! success, `vals`, `adj`, `lp` and the tape hold exactly what the
+//! interpreter leaves; a failing call leaves promoted slots stale.
+//!
+//! An interpreter `throw` becomes one of two things. One that depends only
+//! on the module (an arity or size mismatch) rejects the compile with
+//! STANLI_JIT_ERR_BAD_IR, so the runtime keeps the interpreter. One that
+//! depends on values calls the callout that stores the same exception
+//! (FN_REJECT for std::domain_error, FN_INDEX_ERR, FN_DIV_ZERO) and returns
+//! STANLI_JIT_ERR_RUNTIME. Internal invariant failures that the interpreter
+//! raises as std::logic_error at run time (tape underflow, no data bound)
+//! use FN_REJECT with the same text, so their exception type differs; they
+//! cannot happen for IR that build_reverse_ad produced.
+
+use crate::slr1::{op, Fail, FrameOffsets, Module, Op, NONE};
+use crate::{fns, Options, ERR_BAD_IR, ERR_INTERNAL, ERR_RELOC, ERR_TOO_LARGE, ERR_UNSUPPORTED};
+use crate::{FLAG_VERIFY_IR, NO_ENTRY};
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::immediates::Ieee64;
+use cranelift_codegen::ir::{
+    types, AbiParam, Block, Function, InstBuilder, MemFlagsData, SigRef, Signature, StackSlotData,
+    StackSlotKind, Type, UserFuncName, Value,
+};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::Context;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+
+const PTR: Type = types::I64;
+const F64: Type = types::F64;
+const I64: Type = types::I64;
+const I32: Type = types::I32;
+
+/// Most constants that one loop's check compares (see `foreign_consts`).
+const MAX_GUARDS: usize = 16;
+/// Long copies move this many elements per loop iteration.
+const COPY_CHUNK: i64 = 8;
+/// Containers up to this many elements are unrolled; longer ones loop.
+const UNROLL: i64 = 4;
+/// A For loop with constant bounds is unrolled when it runs at most this
+/// many times and the copies hold fewer than `UNROLL_OPS` ops.
+const UNROLL_TRIPS: i128 = 8;
+const UNROLL_OPS: usize = 64;
+/// A counted loop whose body has fewer than `PEEL_OPS` ops gets a separate
+/// last iteration (see `counted_loop`), up to `PEEL_DEPTH` nested loops.
+const PEEL_OPS: usize = 256;
+const PEEL_DEPTH: u32 = 2;
+/// Constants up to this many elements become immediates; longer ones are
+/// copied from `IrFrame::pool`.
+const CONST_IMMEDIATE: i64 = 16;
+/// Entry points start on this alignment in the code buffer.
+const ENTRY_ALIGN: usize = 16;
+/// Deepest region nesting that the recursive lowering accepts.
+const MAX_DEPTH: u32 = 200;
+/// Largest stack buffer (bytes) for a message or a parallel assignment.
+const MAX_STACK_BUF: i64 = 1 << 20;
+/// Largest code buffer that a compile may return.
+const MAX_CODE: usize = 256 << 20;
+/// `sum_grouped` sums at most this many elements in order (kPlainSumMax).
+const PLAIN_SUM_MAX: i64 = 32;
+
+// Laws (stanlir.hpp).
+const FOR_REVERSE: u8 = 1 << 0;
+const LOOP_PUSH_TRIP: u8 = 1 << 1;
+const IF_PUSH_BIT: u8 = 1 << 1;
+const INSERT_SAVE_OLD: u8 = 1 << 0;
+const DESCENDING: u8 = 1 << 0;
+const DIV_SAFE_GROUPING: u8 = 1;
+
+// UnaryOp.
+mod un {
+    pub const NEG: u16 = 0;
+    pub const EXP: u16 = 1;
+    pub const LOG: u16 = 2;
+    pub const LOG1P: u16 = 3;
+    pub const EXPM1: u16 = 4;
+    pub const SIN: u16 = 5;
+    pub const COS: u16 = 6;
+    pub const TAN: u16 = 7;
+    pub const SQRT: u16 = 8;
+    pub const SQUARE: u16 = 9;
+    pub const FABS: u16 = 10;
+    pub const TANH: u16 = 11;
+    pub const SINH: u16 = 12;
+    pub const COSH: u16 = 13;
+    pub const ATAN: u16 = 14;
+    pub const ASIN: u16 = 15;
+    pub const ACOS: u16 = 16;
+    pub const LGAMMA: u16 = 17;
+    pub const ERF: u16 = 18;
+    pub const ERFC: u16 = 19;
+    pub const FLOOR: u16 = 20;
+    pub const CEIL: u16 = 21;
+    pub const TRUNC: u16 = 22;
+    pub const ROUND: u16 = 23;
+    pub const INV: u16 = 24;
+    pub const INV_LOGIT: u16 = 25;
+    pub const LOGIT: u16 = 26;
+    pub const INEG: u16 = 27;
+    pub const NOT: u16 = 28;
+    pub const COUNT: u16 = 29;
+}
+
+// BinaryOp.
+mod bin {
+    pub const ADD: u16 = 0;
+    pub const SUB: u16 = 1;
+    pub const MUL: u16 = 2;
+    pub const DIV: u16 = 3;
+    pub const POW: u16 = 4;
+    pub const FMAX: u16 = 5;
+    pub const FMIN: u16 = 6;
+    pub const ATAN2: u16 = 7;
+    pub const HYPOT: u16 = 8;
+    pub const IADD: u16 = 9;
+    pub const ISUB: u16 = 10;
+    pub const IMUL: u16 = 11;
+    pub const IDIV: u16 = 12;
+    pub const IMOD: u16 = 13;
+    pub const AND: u16 = 14;
+    pub const OR: u16 = 15;
+    // 16: TripCount, the last op that the match in `binary` reaches.
+    pub const COUNT: u16 = 17;
+}
+
+// AdjMode.
+mod adj {
+    pub const WHOLE: u16 = 0;
+    pub const ASSIGN: u16 = 1;
+    pub const INDEX: u16 = 2;
+    pub const SLICE: u16 = 3;
+    pub const SCATTER: u16 = 4;
+    pub const GATHER_FROM: u16 = 5;
+    pub const INSERT_PULL: u16 = 6;
+    pub const LP: u16 = 7;
+    pub const SELECT_ROUTE: u16 = 8;
+    pub const UNARY_RULE: u16 = 9;
+    pub const BINARY_RULE: u16 = 10;
+    pub const TERNARY_RULE: u16 = 11;
+    pub const REDUCE_RULE: u16 = 12;
+}
+
+// ReduceOp, CastOp, KernelCall.
+const REDUCE_SUM: u16 = 0;
+const REDUCE_MAX: u16 = 1;
+const REDUCE_MIN: u16 = 2;
+const REDUCE_LOG_SUM_EXP: u16 = 3;
+const CAST_TO_F64: u16 = 0;
+const CAST_TO_I32: u16 = 1;
+const CAST_TO_I1: u16 = 2;
+const CALL_FORWARD_SAVE_SCRATCH: u16 = 1;
+const CALL_BACKWARD_POP: u16 = 2;
+const CALL_BACKWARD_READ: u16 = 3;
+
+fn bad<T>(oi: u32, o: &Op, msg: impl std::fmt::Display) -> Result<T, Fail> {
+    Err((ERR_BAD_IR, format!("op {oi} ({}): {msg}", op::name(o.kind))))
+}
+
+fn unsupported<T>(oi: u32, o: &Op, msg: impl std::fmt::Display) -> Result<T, Fail> {
+    Err((
+        ERR_UNSUPPORTED,
+        format!("op {oi} ({}): {msg}", op::name(o.kind)),
+    ))
+}
+
+pub struct Compiled {
+    pub code: Vec<u8>,
+    pub entry_offset: [u64; 4],
+}
+
+// ---- ISA -------------------------------------------------------------------
+
+struct Target {
+    isa: OwnedTargetIsa,
+    /// floor/ceil/trunc use the native instruction; otherwise the callout.
+    native_round: bool,
+    /// The Fma op has a native, exactly rounded instruction.
+    native_fma: bool,
+    /// Peel loops and defer Select arms (opt levels above 0).
+    peel: bool,
+}
+
+fn make_isa(opt: &Options) -> Result<Target, Fail> {
+    let cg = |e: String| (ERR_INTERNAL, e);
+    let mut fb = settings::builder();
+    let level = match opt.opt_level {
+        0 => "none",
+        1 => "speed",
+        _ => "speed_and_size",
+    };
+    let verify = if opt.flags & FLAG_VERIFY_IR != 0 {
+        "true"
+    } else {
+        "false"
+    };
+    for (name, value) in [
+        ("opt_level", level),
+        ("is_pic", "true"),
+        ("enable_verifier", verify),
+        // Generated frames are never unwound: callouts catch exceptions.
+        ("unwind_info", "false"),
+        ("preserve_frame_pointers", "true"),
+        // Probe large frames inline: an outline probe is a libcall, which
+        // would be a relocation.
+        ("enable_probestack", "true"),
+        ("probestack_strategy", "inline"),
+    ] {
+        fb.set(name, value)
+            .map_err(|e| cg(format!("setting {name}={value}: {e}")))?;
+    }
+    let flags = settings::Flags::new(fb);
+    let triple = target_lexicon::Triple::host();
+    #[allow(unused_mut)] // mutated only on x86_64
+    let mut ib = cranelift_codegen::isa::lookup(triple.clone())
+        .map_err(|e| cg(format!("no Cranelift backend for {triple}: {e}")))?;
+    #[allow(unused_mut)]
+    let mut native_round = true;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // The baseline is SSE2. Enable SSE3-4.2 only when this CPU has
+        // them; never AVX or FMA, so results never depend on the host.
+        let has = [
+            ("has_sse3", std::is_x86_feature_detected!("sse3")),
+            ("has_ssse3", std::is_x86_feature_detected!("ssse3")),
+            ("has_sse41", std::is_x86_feature_detected!("sse4.1")),
+            ("has_sse42", std::is_x86_feature_detected!("sse4.2")),
+        ];
+        for (name, on) in has {
+            ib.set(name, if on { "true" } else { "false" })
+                .map_err(|e| cg(format!("setting {name}: {e}")))?;
+        }
+        for name in ["has_avx", "has_avx2", "has_fma"] {
+            ib.set(name, "false")
+                .map_err(|e| cg(format!("setting {name}: {e}")))?;
+        }
+        // Without SSE4.1, Cranelift lowers rounding to a libcall.
+        native_round = has[2].1;
+    }
+    let isa = ib
+        .finish(flags)
+        .map_err(|e| cg(format!("building the ISA: {e}")))?;
+    Ok(Target {
+        isa,
+        native_round,
+        native_fma: cfg!(target_arch = "aarch64"),
+        peel: opt.opt_level > 0,
+    })
+}
+
+// ---- driver ----------------------------------------------------------------
+
+/// Validates, lowers and compiles every present entry function.
+pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
+    let target = make_isa(opt)?;
+    let mut code: Vec<u8> = Vec::new();
+    let mut entry_offset = [NO_ENTRY; 4];
+    for k in 0..4 {
+        let fi = m.entries[k];
+        if fi == NONE {
+            continue;
+        }
+        if let Some(j) = (0..k).find(|&j| m.entries[j] == fi) {
+            entry_offset[k] = entry_offset[j];
+            continue;
+        }
+        let bytes = compile_fn(m, fi, &target)
+            .map_err(|(rc, msg)| (rc, format!("function {fi} (entry {k}): {msg}")))?;
+        while !code.len().is_multiple_of(ENTRY_ALIGN) {
+            code.push(0);
+        }
+        entry_offset[k] = code.len() as u64;
+        code.extend_from_slice(&bytes);
+        if code.len() > MAX_CODE {
+            return Err((
+                ERR_TOO_LARGE,
+                format!("generated code exceeds {MAX_CODE} bytes"),
+            ));
+        }
+    }
+    Ok(Compiled { code, entry_offset })
+}
+
+struct Sigs {
+    un: SigRef,
+    bin: SigRef,
+    kernel: SigRef,
+    grow: SigRef,
+    msg: SigRef,
+    div0: SigRef,
+    index: SigRef,
+}
+
+fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
+    let isa = &*target.isa;
+    let cc: CallConv = isa.default_call_conv();
+    let mut sig = Signature::new(cc);
+    sig.params.push(AbiParam::new(PTR));
+    sig.returns.push(AbiParam::new(I32));
+    let mut func = Function::with_name_signature(UserFuncName::default(), sig);
+    let mut fctx = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut fctx);
+        let mk = |params: &[Type], ret: Type| {
+            let mut s = Signature::new(cc);
+            for &p in params {
+                s.params.push(AbiParam::new(p));
+            }
+            s.returns.push(AbiParam::new(ret));
+            s
+        };
+        let sigs = Sigs {
+            un: b.import_signature(mk(&[F64], F64)),
+            bin: b.import_signature(mk(&[F64, F64], F64)),
+            kernel: b.import_signature(mk(&[PTR, PTR, PTR], I32)),
+            grow: b.import_signature(mk(&[PTR, I32, I64], I32)),
+            msg: b.import_signature(mk(&[PTR, PTR, PTR], I32)),
+            div0: b.import_signature(mk(&[PTR], I32)),
+            index: b.import_signature(mk(&[PTR, I64, I64], I32)),
+        };
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        let frame = b.block_params(entry)[0];
+        // The entry block jumps to the frame checks, which are emitted last,
+        // once the body says whether it touches adjoints. Emitting the jump
+        // now lays the entry block out first.
+        let checks = b.create_block();
+        b.switch_to_block(entry);
+        b.ins().jump(checks, &[]);
+        let start = b.create_block();
+        let fail = b.create_block();
+        b.set_cold_block(fail);
+
+        let f = &m.functions[fi as usize];
+        let o = m.off;
+        let tape = [
+            o.tape_f64,
+            o.tape_f64_top,
+            o.tape_f64_cap,
+            o.tape_f64_cursor,
+        ]
+        .map(|off| (off, b.declare_var(I64)));
+        let mut l = Lower {
+            b,
+            m,
+            f,
+            o: m.off,
+            frame,
+            sigs,
+            native_round: target.native_round,
+            native_fma: target.native_fma,
+            on_stack: vec![false; m.regions.len()],
+            depth: 0,
+            msg_slot: None,
+            fail,
+            uses_adj: false,
+            promo: plan(m, f, multi_vals(m)),
+            vars: Default::default(),
+            var_list: Vec::new(),
+            shadows: Default::default(),
+            marks: Default::default(),
+            scopes: Vec::new(),
+            written: Default::default(),
+            tape,
+            tape_used: false,
+            ghost: false,
+            peel_depth: 0,
+            peel: target.peel,
+            reserved_ahead: false,
+            foreign: None,
+            guarded: false,
+            uses: None,
+            lazy_plans: Default::default(),
+        };
+        l.b.switch_to_block(start);
+        l.region(f.body)?;
+        debug_assert!(l.scopes.is_empty());
+        if l.tape_used {
+            l.sync_tape();
+        }
+        let ok = l.b.ins().iconst(I32, 0);
+        l.b.ins().return_(&[ok]);
+
+        l.b.switch_to_block(l.fail);
+        if l.tape_used {
+            l.sync_tape();
+        }
+        let one = l.b.ins().iconst(I32, 1);
+        l.b.ins().return_(&[one]);
+
+        // The entry checks that the frame has room for what the module
+        // addresses, loads the variables, then starts the body.
+        l.b.switch_to_block(checks);
+        if l.tape_used {
+            l.reload_tape();
+        }
+        l.check_frame(
+            m.n_vals,
+            l.o.n_vals,
+            b"StanLIR: the frame has fewer value slots than the module",
+        );
+        if l.uses_adj {
+            l.check_frame(
+                f.n_adj,
+                l.o.n_adj,
+                b"StanLIR: the frame has fewer adjoint slots than the function",
+            );
+        }
+        for k in 0..l.var_list.len() {
+            let (key, var) = l.var_list[k];
+            let (p, at) = l.slot_addr(key);
+            let x = l.b.ins().load(F64, mem(), p, at);
+            l.b.def_var(var, x);
+        }
+        l.b.ins().jump(start, &[]);
+        l.b.seal_all_blocks();
+        l.b.finalize(isa.frontend_config());
+    }
+    let mut ctx = Context::for_function(func);
+    let compiled = ctx
+        .compile(isa, &mut ControlPlane::default())
+        .map_err(|e| (ERR_INTERNAL, format!("Cranelift: {:?}", e.inner)))?;
+    let relocs = compiled.buffer.relocs();
+    if !relocs.is_empty() {
+        return Err((
+            ERR_RELOC,
+            format!(
+                "generated code needs {} relocation(s), first: {:?}",
+                relocs.len(),
+                relocs[0]
+            ),
+        ));
+    }
+    Ok(compiled.code_buffer().to_vec())
+}
+
+// ---- lazy Selects ----------------------------------------------------------
+
+/// Selects of a region whose arms run only when taken (see `lazy_plan`).
+#[derive(Default)]
+struct LazyPlan {
+    /// Ops that run inside a Select's arm instead of in region order.
+    deferred: std::collections::HashSet<u32>,
+    /// Select op -> the ops of its first and second arm, in region order.
+    selects: std::collections::HashMap<u32, (Vec<u32>, Vec<u32>)>,
+}
+
+/// Whether op `o` computes its output from its inputs alone, cannot fail,
+/// and costs a callout (the second item) or not.
+fn pure_op(o: &Op) -> Option<bool> {
+    match o.kind {
+        op::UNARY => match o.sub {
+            un::INV_LOGIT | un::LOGIT | un::INEG => None,
+            s if s >= un::COUNT => None,
+            un::NEG | un::SQRT | un::SQUARE | un::FABS | un::INV | un::NOT => Some(false),
+            un::FLOOR | un::CEIL | un::TRUNC => Some(false),
+            _ => Some(true),
+        },
+        op::BINARY => match o.sub {
+            bin::ADD | bin::SUB | bin::MUL | bin::DIV => Some(false),
+            bin::POW => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// ---- promotion plan --------------------------------------------------------
+
+/// `[start, end)` ranges of `vals` that values of two or more elements
+/// cover, merged.
+fn multi_vals(m: &Module) -> Vec<(i64, i64)> {
+    merge_ranges(
+        m.types
+            .iter()
+            .filter(|t| t.len >= 2)
+            .map(|t| (t.off, t.off + t.len))
+            .collect(),
+    )
+}
+
+/// The adjoint cell offset of value `v` in function `f`, if it has one.
+fn cell_at(f: &crate::slr1::Func, v: u32) -> Option<i64> {
+    let c = *f.val_to_adj_cell.get(v as usize)?;
+    if c == NONE {
+        return None;
+    }
+    f.adj_cell_offset.get(c as usize).copied()
+}
+
+/// Chooses the promoted slots of function `f` (see `Promo`).
+fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>) -> Promo {
+    use std::collections::HashSet;
+    struct Scan<'a> {
+        m: &'a Module,
+        f: &'a crate::slr1::Func,
+        loop_slots: HashSet<(Sp, i64)>,
+        pinned: HashSet<(Sp, i64)>,
+        on_stack: Vec<bool>,
+    }
+    impl Scan<'_> {
+        fn touch(&mut self, v: u32, in_loop: bool, pin: bool) {
+            let t = self.m.ty(v);
+            let cell = cell_at(self.f, v);
+            // Longer values' slots are never promoted.
+            if pin && t.len == 1 {
+                self.pinned.insert((Sp::Vals, t.off));
+                if let Some(at) = cell {
+                    self.pinned.insert((Sp::Adj, at));
+                }
+            }
+            if in_loop && t.len == 1 {
+                self.loop_slots.insert((Sp::Vals, t.off));
+                if let Some(at) = cell {
+                    self.loop_slots.insert((Sp::Adj, at));
+                }
+            }
+        }
+        fn region(&mut self, r: u32, in_loop: bool, depth: u32) {
+            let ri = r as usize;
+            if ri >= self.m.regions.len() || self.on_stack[ri] || depth >= MAX_DEPTH {
+                return;
+            }
+            self.on_stack[ri] = true;
+            for &a in &self.m.regions[ri].args {
+                self.touch(a, in_loop, false);
+            }
+            for &oi in &self.m.regions[ri].ops {
+                let o = self.m.ops[oi as usize];
+                let pin = o.kind == op::CALL_KERNEL || o.kind == op::RNG;
+                for k in 0..o.n_in as usize {
+                    self.touch(self.m.input(&o, k), in_loop, pin);
+                }
+                for k in 0..o.n_out as usize {
+                    self.touch(self.m.output(&o, k), in_loop, pin);
+                }
+                let looping = in_loop || o.kind == op::FOR || o.kind == op::WHILE;
+                for k in 0..o.n_regions as usize {
+                    self.region(self.m.region_of(&o, k), looping, depth + 1);
+                }
+            }
+            self.on_stack[ri] = false;
+        }
+    }
+    let mut s = Scan {
+        m,
+        f,
+        loop_slots: HashSet::new(),
+        pinned: HashSet::new(),
+        on_stack: vec![false; m.regions.len()],
+    };
+    s.region(f.body, false, 0);
+    let multi_adj = merge_ranges(
+        (0..f.val_to_adj_cell.len() as u32)
+            .filter(|&v| (v as usize) < m.types.len() && m.ty(v).len >= 2)
+            .filter_map(|v| cell_at(f, v).map(|at| (at, at + m.ty(v).len)))
+            .collect(),
+    );
+    let slots = s
+        .loop_slots
+        .into_iter()
+        .filter(|k| !s.pinned.contains(k))
+        .filter(|&(sp, slot)| match sp {
+            Sp::Vals => !covered(&multi_vals, slot),
+            _ => slot >= 0 && slot < f.n_adj && !covered(&multi_adj, slot),
+        })
+        .collect();
+    Promo { slots, multi_vals }
+}
+
+/// Scalar `vals` slots that region `r` writes: its arguments, its ops'
+/// outputs and the same for nested regions.
+fn written_scalars(m: &Module, r: u32, out: &mut Vec<i64>, on_stack: &mut Vec<bool>, depth: u32) {
+    let ri = r as usize;
+    if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
+        return;
+    }
+    on_stack[ri] = true;
+    let scalar = |v: u32| (m.ty(v).len == 1).then_some(m.ty(v).off);
+    out.extend(m.regions[ri].args.iter().filter_map(|&a| scalar(a)));
+    for &oi in &m.regions[ri].ops {
+        let o = m.ops[oi as usize];
+        out.extend((0..o.n_out as usize).filter_map(|k| scalar(m.output(&o, k))));
+        for k in 0..o.n_regions as usize {
+            written_scalars(m, m.region_of(&o, k), out, on_stack, depth + 1);
+        }
+    }
+    on_stack[ri] = false;
+}
+
+/// The f64 tape elements that one run of region `r` pushes, when it pushes
+/// them with TapePushF64 ops of its own (not of nested regions) and does
+/// nothing else with the f64 tape, so that the room for all of them can be
+/// reserved when the run starts.
+fn f64_pushes(m: &Module, r: u32) -> Option<i64> {
+    fn other_use(m: &Module, r: u32, top: bool, k: &mut i64, depth: u32) -> bool {
+        if r as usize >= m.regions.len() || depth >= MAX_DEPTH {
+            return true;
+        }
+        for &oi in &m.regions[r as usize].ops {
+            let o = m.ops[oi as usize];
+            match o.kind {
+                op::TAPE_PUSH_F64 if top => {
+                    *k += (0..o.n_in as usize)
+                        .map(|j| m.ty(m.input(&o, j)).len)
+                        .sum::<i64>();
+                }
+                op::TAPE_PUSH_F64
+                | op::TAPE_POP_F64
+                | op::TAPE_READ_F64
+                | op::INSERT
+                | op::CALL_KERNEL
+                | op::RNG => return true,
+                _ => {}
+            }
+            for j in 0..o.n_regions as usize {
+                if other_use(m, m.region_of(&o, j), false, k, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    let mut k = 0;
+    (!other_use(m, r, true, &mut k, 0) && k > 0).then_some(k)
+}
+
+/// Adds to `uses[v]` every time an op of region `r` (or a nested region)
+/// reads value `v`.
+fn count_uses(m: &Module, r: u32, uses: &mut [u32], on_stack: &mut Vec<bool>, depth: u32) {
+    let ri = r as usize;
+    if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
+        return;
+    }
+    on_stack[ri] = true;
+    for &oi in &m.regions[ri].ops {
+        let o = m.ops[oi as usize];
+        for k in 0..o.n_in as usize {
+            let u = &mut uses[m.input(&o, k) as usize];
+            *u = u.saturating_add(1);
+        }
+        for k in 0..o.n_regions as usize {
+            count_uses(m, m.region_of(&o, k), uses, on_stack, depth + 1);
+        }
+    }
+    on_stack[ri] = false;
+}
+
+/// Ops in region `r` and its nested regions, up to `cap`.
+fn region_size(m: &Module, r: u32, cap: usize, depth: u32) -> usize {
+    let ri = r as usize;
+    if ri >= m.regions.len() || depth >= MAX_DEPTH {
+        return cap;
+    }
+    let mut n = 0;
+    for &oi in &m.regions[ri].ops {
+        n += 1;
+        let o = m.ops[oi as usize];
+        for k in 0..o.n_regions as usize {
+            n += region_size(m, m.region_of(&o, k), cap, depth + 1);
+            if n >= cap {
+                return cap;
+            }
+        }
+    }
+    n.min(cap)
+}
+
+// ---- lowering --------------------------------------------------------------
+
+/// Plain data access: aligned, never traps.
+fn mem() -> MemFlagsData {
+    MemFlagsData::trusted()
+}
+/// A frame field that does not change while generated code runs.
+fn fixed() -> MemFlagsData {
+    MemFlagsData::trusted()
+        .with_readonly(true)
+        .with_can_move(true)
+}
+
+/// Which array a `Mem` addresses. Slots of `IrFrame::vals` and
+/// `IrFrame::adj` may live in Cranelift variables (see `Promo`); other
+/// memory is always addressed directly.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Sp {
+    Other,
+    Vals,
+    Adj,
+}
+
+/// Doubles at `base + 8 * off`. `len` is the number of elements that the
+/// access may reach from `off`; `sp` says which array `off` indexes.
+#[derive(Clone, Copy)]
+struct Mem {
+    base: Value,
+    off: i64,
+    len: i64,
+    sp: Sp,
+}
+
+impl Mem {
+    /// Memory that is never promoted (pool, data, tape, stack).
+    fn raw(base: Value, off: i64) -> Mem {
+        Mem {
+            base,
+            off,
+            len: i64::MAX,
+            sp: Sp::Other,
+        }
+    }
+    /// The elements from `k` on.
+    fn shift(self, k: i64) -> Mem {
+        Mem {
+            off: self.off + k,
+            len: self.len - k,
+            ..self
+        }
+    }
+}
+
+/// An inclusive range that a native integer shadow is known to lie in.
+type Range = (i64, i64);
+const FULL_I64: Range = (i64::MIN, i64::MAX);
+const FULL_I32: Range = (i32::MIN as i64, i32::MAX as i64);
+/// Largest magnitude whose every integer a double holds exactly.
+const EXACT_F64_INT: i64 = 1 << 53;
+
+/// Per-function facts that decide which slots live in variables.
+///
+/// A slot is promoted when a loop of the function reads or writes it, no
+/// value of two or more elements covers it (so every access names it at a
+/// constant index), and no kernel gets a pointer to it. A promoted slot is
+/// loaded once on entry; reads use the variable. A write outside every loop
+/// also stores the slot at once; a write inside a loop marks the slot dirty,
+/// and the loop stores its dirty slots once per iteration. So at every loop
+/// iteration boundary and at the return, memory holds what the interpreter
+/// would have written. Failing paths leave promoted slots stale: a failed
+/// call's values are not used.
+#[derive(Default)]
+struct Promo {
+    slots: std::collections::HashSet<(Sp, i64)>,
+    /// Sorted, disjoint `[start, end)` ranges of `vals` covered by a value
+    /// of two or more elements.
+    multi_vals: Vec<(i64, i64)>,
+}
+
+fn covered(ranges: &[(i64, i64)], slot: i64) -> bool {
+    let k = ranges.partition_point(|r| r.1 <= slot);
+    k < ranges.len() && ranges[k].0 <= slot
+}
+
+fn merge_ranges(mut r: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    r.sort_unstable();
+    let mut out: Vec<(i64, i64)> = Vec::with_capacity(r.len());
+    for (a, b) in r {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// One level of region nesting during lowering.
+struct Scope {
+    /// A loop body stores its dirty slots at the end of every iteration;
+    /// an `If` arm passes them to the enclosing scope.
+    is_loop: bool,
+    /// A loop iteration that a final iteration follows (see
+    /// `counted_loop`). It stores nothing: the final iteration's code
+    /// writes every slot that the body may write, so its stores leave each
+    /// slot with its latest value.
+    fast: bool,
+    /// The loop body region of a fast iteration.
+    body: u32,
+    /// Promoted slots written since the last store, in first-write order.
+    dirty: Vec<(Sp, i64)>,
+    dirty_set: std::collections::HashSet<(Sp, i64)>,
+    /// Slots given an integer shadow fact in this scope.
+    marked: Vec<i64>,
+}
+
+/// An element index, constant or computed.
+#[derive(Clone, Copy)]
+enum Ix {
+    C(i64),
+    D(Value),
+}
+
+struct Lower<'a, 'b> {
+    b: FunctionBuilder<'b>,
+    m: &'a Module,
+    f: &'a crate::slr1::Func,
+    o: FrameOffsets,
+    frame: Value,
+    sigs: Sigs,
+    native_round: bool,
+    native_fma: bool,
+    on_stack: Vec<bool>,
+    depth: u32,
+    /// Stack buffer for message text, and its size.
+    msg_slot: Option<(cranelift_codegen::ir::StackSlot, u32)>,
+    fail: Block,
+    uses_adj: bool,
+    promo: Promo,
+    /// Variables of promoted slots, in creation order.
+    vars: std::collections::HashMap<(Sp, i64), Variable>,
+    var_list: Vec<((Sp, i64), Variable)>,
+    /// Native i64 shadows of integer-valued `vals` slots. `marks[slot]`
+    /// holds where the current value of a slot's shadow is exact: the slot's
+    /// double equals the shadow rounded to a double, and the shadow lies in
+    /// the range. A slot without a mark has no usable shadow here.
+    shadows: std::collections::HashMap<i64, Variable>,
+    marks: std::collections::HashMap<i64, Range>,
+    scopes: Vec<Scope>,
+    /// Scalar `vals` slots that a region (with its nested regions) writes.
+    written: std::collections::HashMap<u32, std::rc::Rc<Vec<i64>>>,
+    /// The f64 tape's data, top, cap and cursor fields, held in variables.
+    tape: [(u32, Variable); 4],
+    tape_used: bool,
+    /// Writes of a deferred Select arm (see `lazy_select`): they define the
+    /// variables only. The final iteration computes and stores both arms.
+    ghost: bool,
+    /// Loops being peeled around the current point.
+    peel_depth: u32,
+    /// Whether peeling and lazy Selects are on (any opt level above 0).
+    peel: bool,
+    /// Integer constants in slots that this function never writes, found
+    /// on first need (see `foreign_consts`).
+    foreign: Option<std::collections::HashMap<i64, i64>>,
+    /// Inside a loop copy chosen by a check of such constants.
+    guarded: bool,
+    /// The f64 pushes of the current loop body have their room reserved at
+    /// the start of the iteration (see `f64_pushes`).
+    reserved_ahead: bool,
+    /// Uses of each value in this function, and the number of scalar values
+    /// in each slot, counted on first need.
+    uses: Option<(Vec<u32>, std::collections::HashMap<i64, u32>)>,
+    lazy_plans: std::collections::HashMap<u32, std::rc::Rc<LazyPlan>>,
+}
+
+type Body<'c, 'a, 'b> = dyn FnMut(&mut Lower<'a, 'b>, Ix) -> Result<(), Fail> + 'c;
+
+impl<'a, 'b> Lower<'a, 'b> {
+    // ---- frame and memory ----
+
+    fn field(&mut self, off: u32) -> Value {
+        self.b.ins().load(PTR, fixed(), self.frame, off as i32)
+    }
+    /// The f64 tape fields that generated code keeps in variables, which
+    /// `compile_fn` declares up front and loads on entry when any is used.
+    /// Only TAPE_GROW and kernels read or change them behind its back, so
+    /// the top and cursor (the fields that generated code writes) are
+    /// stored before those callouts and all four are reloaded after them.
+    /// The top and cursor are stored again on return and on failure.
+    fn tape_var(&mut self, off: u32) -> Option<Variable> {
+        let v = self.tape.iter().find(|t| t.0 == off)?.1;
+        self.tape_used = true;
+        Some(v)
+    }
+    fn load_i64(&mut self, off: u32) -> Value {
+        match self.tape_var(off) {
+            Some(v) => self.b.use_var(v),
+            None => self.b.ins().load(I64, mem(), self.frame, off as i32),
+        }
+    }
+    fn store_i64(&mut self, x: Value, off: u32) {
+        match self.tape_var(off) {
+            Some(v) => self.b.def_var(v, x),
+            None => {
+                self.b.ins().store(mem(), x, self.frame, off as i32);
+            }
+        }
+    }
+    /// Stores the tape top and cursor variables into the frame.
+    fn sync_tape(&mut self) {
+        self.tape_used = true;
+        for (off, v) in [
+            (self.o.tape_f64_top, self.tape[1].1),
+            (self.o.tape_f64_cursor, self.tape[3].1),
+        ] {
+            let x = self.b.use_var(v);
+            self.b.ins().store(mem(), x, self.frame, off as i32);
+        }
+    }
+    /// Reloads the tape variables after a callout that may change them.
+    fn reload_tape(&mut self) {
+        for k in 0..self.tape.len() {
+            let (off, v) = self.tape[k];
+            let x = self.b.ins().load(I64, mem(), self.frame, off as i32);
+            self.b.def_var(v, x);
+        }
+    }
+    fn len(&self, v: u32) -> i64 {
+        self.m.ty(v).len
+    }
+    fn vm(&mut self, v: u32) -> Mem {
+        let base = self.field(self.o.vals);
+        let t = self.m.ty(v);
+        Mem {
+            base,
+            off: t.off,
+            len: t.len,
+            sp: Sp::Vals,
+        }
+    }
+    /// `vals` slots `[off, off + len)`.
+    fn vals_at(&mut self, off: i64, len: i64) -> Mem {
+        let base = self.field(self.o.vals);
+        Mem {
+            base,
+            off,
+            len,
+            sp: Sp::Vals,
+        }
+    }
+    /// Pointer to the first slot of value `v`.
+    fn vptr(&mut self, v: u32) -> Value {
+        let base = self.field(self.o.vals);
+        self.b.ins().iadd_imm_s(base, self.m.ty(v).off * 8)
+    }
+    fn has_cell(&self, v: u32) -> bool {
+        self.f
+            .val_to_adj_cell
+            .get(v as usize)
+            .is_some_and(|&c| c != NONE)
+    }
+    /// The adjoint cell of `v` (the interpreter's `C`), whose extent must
+    /// hold the value.
+    fn cell(&mut self, oi: u32, o: &Op, v: u32) -> Result<Mem, Fail> {
+        if !self.has_cell(v) {
+            return bad(oi, o, format!("value {v} has no adjoint cell"));
+        }
+        let c = self.f.val_to_adj_cell[v as usize] as usize;
+        let Some(&at) = self.f.adj_cell_offset.get(c) else {
+            return bad(oi, o, format!("adjoint cell {c} does not exist"));
+        };
+        if at < 0 || at + self.len(v) > self.f.n_adj {
+            return bad(oi, o, format!("adjoint cell {c} lies outside n_adj"));
+        }
+        self.uses_adj = true;
+        let base = self.field(self.o.adj);
+        Ok(Mem {
+            base,
+            off: at,
+            len: self.len(v),
+            sp: Sp::Adj,
+        })
+    }
+    fn cell_ptr(&mut self, oi: u32, o: &Op, v: u32) -> Result<Value, Fail> {
+        let c = self.cell(oi, o, v)?;
+        Ok(self.b.ins().iadd_imm_s(c.base, c.off * 8))
+    }
+    fn addr(&mut self, m: Mem, i: Ix) -> (Value, i32) {
+        let (base, bytes) = match i {
+            Ix::C(c) => (m.base, (m.off + c) * 8),
+            Ix::D(v) => {
+                let sh = self.b.ins().ishl_imm_s(v, 3);
+                (self.b.ins().iadd(m.base, sh), m.off * 8)
+            }
+        };
+        match i32::try_from(bytes) {
+            Ok(b) => (base, b),
+            Err(_) => (self.b.ins().iadd_imm_s(base, bytes), 0),
+        }
+    }
+    /// The slot that element `i` of `m` names, when it is a promoted one.
+    /// A dynamic index into a one-element extent can only be 0: every
+    /// dynamic index is checked against its extent before use.
+    fn slot_of(&self, m: Mem, i: Ix) -> Option<(Sp, i64)> {
+        if m.sp == Sp::Other {
+            return None;
+        }
+        let slot = match i {
+            Ix::C(c) => m.off + c,
+            Ix::D(_) if m.len == 1 => m.off,
+            Ix::D(_) => return None,
+        };
+        let key = (m.sp, slot);
+        self.promo.slots.contains(&key).then_some(key)
+    }
+    fn var_of(&mut self, key: (Sp, i64)) -> Variable {
+        if let Some(&v) = self.vars.get(&key) {
+            return v;
+        }
+        let v = self.b.declare_var(F64);
+        self.vars.insert(key, v);
+        self.var_list.push((key, v));
+        v
+    }
+    /// The address of a promoted slot, for loading or storing it.
+    fn slot_addr(&mut self, key: (Sp, i64)) -> (Value, i32) {
+        let base = self.field(if key.0 == Sp::Adj {
+            self.o.adj
+        } else {
+            self.o.vals
+        });
+        let m = Mem {
+            base,
+            off: key.1,
+            len: 1,
+            sp: Sp::Other,
+        };
+        self.addr(m, Ix::C(0))
+    }
+    fn ld(&mut self, m: Mem, i: Ix) -> Value {
+        if let Some(key) = self.slot_of(m, i) {
+            let v = self.var_of(key);
+            return self.b.use_var(v);
+        }
+        let (p, k) = self.addr(m, i);
+        self.b.ins().load(F64, mem(), p, k)
+    }
+    fn st(&mut self, m: Mem, i: Ix, x: Value) {
+        if m.sp == Sp::Vals && !self.marks.is_empty() {
+            match i {
+                Ix::C(c) => self.unmark(m.off + c),
+                Ix::D(_) if m.len == 1 => self.unmark(m.off),
+                // Slots that a longer value covers never have a mark.
+                Ix::D(_) => {}
+            }
+        }
+        if let Some(key) = self.slot_of(m, i) {
+            let v = self.var_of(key);
+            self.b.def_var(v, x);
+            if self.ghost {
+                return;
+            }
+            match self.scopes.iter_mut().rev().find(|s| s.is_loop) {
+                Some(s) => {
+                    if s.dirty_set.insert(key) {
+                        s.dirty.push(key);
+                    }
+                }
+                None => {
+                    let (p, k) = self.addr(m, i);
+                    self.b.ins().store(mem(), x, p, k);
+                }
+            }
+            return;
+        }
+        let (p, k) = self.addr(m, i);
+        self.b.ins().store(mem(), x, p, k);
+    }
+    fn unmark(&mut self, slot: i64) {
+        self.marks.remove(&slot);
+    }
+    /// Stores the slots that the innermost loop body has left dirty.
+    fn flush_loop(&mut self) {
+        let Some(s) = self.scopes.iter_mut().rev().find(|s| s.is_loop) else {
+            return;
+        };
+        let dirty = std::mem::take(&mut s.dirty);
+        s.dirty_set.clear();
+        if s.fast {
+            return;
+        }
+        for key in dirty {
+            let v = self.var_of(key);
+            let x = self.b.use_var(v);
+            let (p, k) = self.slot_addr(key);
+            self.b.ins().store(mem(), x, p, k);
+        }
+    }
+    // ---- integer shadows ----
+
+    /// The one slot of scalar `v`, when it can carry a shadow: no longer
+    /// value covers it.
+    fn shadow_slot(&self, v: u32) -> Option<i64> {
+        let t = self.m.ty(v);
+        (t.len == 1 && !covered(&self.promo.multi_vals, t.off)).then_some(t.off)
+    }
+    /// Writes the double `f` to scalar `y`, together with its native
+    /// integer `s` (i64), where `f` is `s` rounded to a double and `s` lies
+    /// in `r`.
+    fn st_int(&mut self, y: u32, s: Value, f: Value, r: Range) {
+        let ym = self.vm(y);
+        self.st(ym, Ix::C(0), f);
+        let Some(slot) = self.shadow_slot(y) else {
+            return;
+        };
+        let var = match self.shadows.get(&slot) {
+            Some(&v) => v,
+            None => {
+                let v = self.b.declare_var(I64);
+                self.shadows.insert(slot, v);
+                v
+            }
+        };
+        self.b.def_var(var, s);
+        self.marks.insert(slot, r);
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.marked.push(slot);
+        }
+    }
+    /// The shadow of scalar `v` and its range, where one is exact here.
+    fn shadow(&mut self, v: u32) -> Option<(Value, Range)> {
+        let slot = self.shadow_slot(v)?;
+        let &r = self.marks.get(&slot)?;
+        let s = if r.0 == r.1 {
+            self.iconst(r.0)
+        } else {
+            let var = self.shadows[&slot];
+            self.b.use_var(var)
+        };
+        Some((s, r))
+    }
+    /// static_cast<int64_t> of scalar `v` (saturating), and a range for it.
+    fn int64_of(&mut self, v: u32) -> (Value, Range) {
+        if let Some((s, r)) = self.shadow(v) {
+            // Rounding to a double and back changes no integer this small.
+            if r.0 >= -EXACT_F64_INT && r.1 <= EXACT_F64_INT {
+                return (s, r);
+            }
+        }
+        let vm = self.vm(v);
+        let x = self.ld(vm, Ix::C(0));
+        (self.as_i64(x), FULL_I64)
+    }
+    /// The interpreter's int32 conversion of scalar `v` (an i32 value,
+    /// saturating), and a range for it.
+    fn int32_of(&mut self, v: u32) -> (Value, Range) {
+        if let Some((s, r)) = self.shadow(v) {
+            if r.0 >= i32::MIN as i64 && r.1 <= i32::MAX as i64 {
+                return (self.b.ins().ireduce(I32, s), r);
+            }
+        }
+        let vm = self.vm(v);
+        let x = self.ld(vm, Ix::C(0));
+        (self.b.ins().fcvt_to_sint_sat(I32, x), FULL_I32)
+    }
+    /// The interpreter's checked_index of scalar `v` into `size` elements.
+    fn index_of(&mut self, v: u32, size: i64) -> Result<Ix, Fail> {
+        if let Some((s, r)) = self.shadow(v) {
+            if r.0 >= 0 && r.1 < size {
+                return Ok(if r.0 == r.1 { Ix::C(r.0) } else { Ix::D(s) });
+            }
+            // In range, the shadow is the index; otherwise the double takes
+            // the interpreter's checks, which fail with its error.
+            let oob = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, s, size);
+            let cold = self.b.create_block();
+            let cont = self.b.create_block();
+            let i = self.b.append_block_param(cont, I64);
+            self.b.set_cold_block(cold);
+            self.b.ins().brif(oob, cold, &[], cont, &[s.into()]);
+            self.b.switch_to_block(cold);
+            let vm = self.vm(v);
+            let raw = self.ld(vm, Ix::C(0));
+            let k = self.as_i64(raw);
+            self.checked_index_slow(raw, k, size)?;
+            self.b.ins().jump(cont, &[k.into()]);
+            self.b.switch_to_block(cont);
+            return Ok(Ix::D(i));
+        }
+        let vm = self.vm(v);
+        let raw = self.ld(vm, Ix::C(0));
+        Ok(Ix::D(self.checked_index(raw, size)?))
+    }
+
+    fn push_scope(&mut self, is_loop: bool, fast: bool) {
+        self.scopes.push(Scope {
+            is_loop,
+            fast,
+            body: NONE,
+            dirty: Vec::new(),
+            dirty_set: Default::default(),
+            marked: Vec::new(),
+        });
+    }
+    /// Leaves a scope. A loop must have stored its dirty slots; an arm's
+    /// dirty slots pass to the enclosing scope, or are stored now when no
+    /// loop encloses it. Shadow facts made inside the scope end with it.
+    fn pop_scope(&mut self) {
+        let s = self.scopes.pop().expect("scope stack");
+        for slot in s.marked {
+            self.marks.remove(&slot);
+        }
+        debug_assert!(!s.is_loop || s.dirty.is_empty());
+        if s.dirty.is_empty() {
+            return;
+        }
+        match self.scopes.iter_mut().rev().find(|p| p.is_loop) {
+            Some(p) => {
+                for key in s.dirty {
+                    if p.dirty_set.insert(key) {
+                        p.dirty.push(key);
+                    }
+                }
+            }
+            None => {
+                for key in s.dirty {
+                    let v = self.var_of(key);
+                    let x = self.b.use_var(v);
+                    let (p, k) = self.slot_addr(key);
+                    self.b.ins().store(mem(), x, p, k);
+                }
+            }
+        }
+    }
+    /// `m[i] += x`, as one load, add and store.
+    fn acc(&mut self, m: Mem, i: Ix, x: Value) {
+        let c = self.ld(m, i);
+        let s = self.b.ins().fadd(c, x);
+        self.st(m, i, s);
+    }
+    /// `m[i] -= x`.
+    fn dec(&mut self, m: Mem, i: Ix, x: Value) {
+        let c = self.ld(m, i);
+        let s = self.b.ins().fsub(c, x);
+        self.st(m, i, s);
+    }
+    fn fconst(&mut self, x: f64) -> Value {
+        self.b.ins().f64const(Ieee64::with_bits(x.to_bits()))
+    }
+    fn iconst(&mut self, x: i64) -> Value {
+        self.b.ins().iconst(I64, x)
+    }
+    /// 1.0 when the i8 condition holds, else 0.0.
+    fn bool_f64(&mut self, c: Value) -> Value {
+        let one = self.fconst(1.0);
+        let zero = self.fconst(0.0);
+        self.b.ins().select(c, one, zero)
+    }
+    fn nonzero(&mut self, x: Value) -> Value {
+        let z = self.fconst(0.0);
+        self.b.ins().fcmp(FloatCC::NotEqual, x, z)
+    }
+    fn is_nan(&mut self, x: Value) -> Value {
+        self.b.ins().fcmp(FloatCC::Unordered, x, x)
+    }
+    /// static_cast<int64_t>(x) for values in range; saturating otherwise.
+    fn as_i64(&mut self, x: Value) -> Value {
+        self.b.ins().fcvt_to_sint_sat(I64, x)
+    }
+    fn i_to_f(&mut self, x: Value) -> Value {
+        self.b.ins().fcvt_from_sint(F64, x)
+    }
+
+    // ---- loops ----
+
+    /// for i in 0..n (n an i64 value; nothing when n <= 0).
+    fn count_loop(&mut self, n: Value, body: &mut Body<'_, 'a, 'b>) -> Result<(), Fail> {
+        let var: Variable = self.b.declare_var(I64);
+        let zero = self.iconst(0);
+        self.b.def_var(var, zero);
+        let header = self.b.create_block();
+        let bodyb = self.b.create_block();
+        let exit = self.b.create_block();
+        self.b.ins().jump(header, &[]);
+        self.b.switch_to_block(header);
+        let i = self.b.use_var(var);
+        let go = self.b.ins().icmp(IntCC::SignedLessThan, i, n);
+        self.b.ins().brif(go, bodyb, &[], exit, &[]);
+        self.b.switch_to_block(bodyb);
+        body(self, Ix::D(i))?;
+        let next = self.b.ins().iadd_imm_s(i, 1);
+        self.b.def_var(var, next);
+        self.b.ins().jump(header, &[]);
+        self.b.switch_to_block(exit);
+        Ok(())
+    }
+
+    /// for i in 0..len, unrolled when short.
+    fn each(&mut self, len: i64, body: &mut Body<'_, 'a, 'b>) -> Result<(), Fail> {
+        if len <= UNROLL {
+            for n in 0..len {
+                body(self, Ix::C(n))?;
+            }
+            return Ok(());
+        }
+        let n = self.iconst(len);
+        self.count_loop(n, body)
+    }
+
+    /// `len - 1 - i`.
+    fn rev(&mut self, len: i64, i: Ix) -> Ix {
+        match i {
+            Ix::C(c) => Ix::C(len - 1 - c),
+            Ix::D(v) => {
+                let top = self.iconst(len - 1);
+                Ix::D(self.b.ins().isub(top, v))
+            }
+        }
+    }
+
+    fn copy(&mut self, dst: Mem, src: Mem, len: i64) -> Result<(), Fail> {
+        // Overlapping ranges copy element by element, in order, as the
+        // interpreter does.
+        let overlap = dst.sp == src.sp
+            && dst.sp != Sp::Other
+            && dst.off < src.off + len
+            && src.off < dst.off + len;
+        if len < 2 * COPY_CHUNK || overlap {
+            return self.each(len, &mut |l, i| {
+                let x = l.ld(src, i);
+                l.st(dst, i, x);
+                Ok(())
+            });
+        }
+        // Long copies move COPY_CHUNK elements per iteration. Every element
+        // lies in a value of `len` elements, so none is promoted. Raw memory
+        // (pool, data, tape, stack) never overlaps the value slots.
+        let chunks = len / COPY_CHUNK;
+        let n = self.iconst(chunks);
+        self.count_loop(n, &mut |l, i| {
+            let Ix::D(i) = i else { unreachable!() };
+            let at = Ix::D(l.b.ins().imul_imm_s(i, COPY_CHUNK));
+            let xs: Vec<Value> = (0..COPY_CHUNK).map(|k| l.ld(src.shift(k), at)).collect();
+            for (k, x) in xs.into_iter().enumerate() {
+                l.st(dst.shift(k as i64), at, x);
+            }
+            Ok(())
+        })?;
+        for k in chunks * COPY_CHUNK..len {
+            let x = self.ld(src, Ix::C(k));
+            self.st(dst, Ix::C(k), x);
+        }
+        Ok(())
+    }
+
+    /// Branches to a cold block when `cond` (i8) holds. `f` emits the
+    /// block's body; unless `ends` says that it ends in a jump of its own,
+    /// control continues after the branch.
+    fn cold_if(
+        &mut self,
+        cond: Value,
+        ends: bool,
+        f: impl FnOnce(&mut Self) -> Result<(), Fail>,
+    ) -> Result<(), Fail> {
+        let cold = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.set_cold_block(cold);
+        self.b.ins().brif(cond, cold, &[], cont, &[]);
+        self.b.switch_to_block(cold);
+        f(self)?;
+        if !ends {
+            self.b.ins().jump(cont, &[]);
+        }
+        self.b.switch_to_block(cont);
+        Ok(())
+    }
+
+    // ---- callouts ----
+
+    fn fn_ptr(&mut self, id: u32) -> Value {
+        let table = self.field(self.o.fns);
+        self.b.ins().load(PTR, fixed(), table, (id * 8) as i32)
+    }
+    fn call_un(&mut self, id: u32, x: Value) -> Value {
+        let p = self.fn_ptr(id);
+        let c = self.b.ins().call_indirect(self.sigs.un, p, &[x]);
+        self.b.inst_results(c)[0]
+    }
+    fn call_bin(&mut self, id: u32, x: Value, y: Value) -> Value {
+        let p = self.fn_ptr(id);
+        let c = self.b.ins().call_indirect(self.sigs.bin, p, &[x, y]);
+        self.b.inst_results(c)[0]
+    }
+    /// Returns 1 from the entry when the i32 status is nonzero.
+    fn check(&mut self, status: Value) {
+        let cont = self.b.create_block();
+        self.b.ins().brif(status, self.fail, &[], cont, &[]);
+        self.b.switch_to_block(cont);
+    }
+    /// Writes `text` into the message buffer; returns its address and length.
+    fn message(&mut self, text: &[u8]) -> Result<(Value, Value), Fail> {
+        let need = (text.len() as i64 + 7) & !7;
+        if need > MAX_STACK_BUF {
+            return Err((
+                ERR_UNSUPPORTED,
+                format!("a message of {} bytes is too long", text.len()),
+            ));
+        }
+        let slot = match self.msg_slot {
+            Some((s, size)) if size as i64 >= need => s,
+            _ => {
+                // One buffer, sized for the longest message of the module.
+                let longest = self.m.messages.iter().map(|s| s.len()).max().unwrap_or(0);
+                let size = ((longest.max(text.len()).max(64) + 7) & !7) as u32;
+                let s = self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    3,
+                ));
+                self.msg_slot = Some((s, size));
+                s
+            }
+        };
+        for (k, chunk) in text.chunks(8).enumerate() {
+            let mut w = [0u8; 8];
+            w[..chunk.len()].copy_from_slice(chunk);
+            let x = self.iconst(i64::from_le_bytes(w));
+            self.b.ins().stack_store(PTR, x, slot, (k * 8) as i32);
+        }
+        let p = self.b.ins().stack_addr(PTR, slot, 0);
+        let n = self.iconst(text.len() as i64);
+        Ok((p, n))
+    }
+    /// Calls FN_REJECT with `text` and returns 1. Ends the current block.
+    fn raise(&mut self, text: &[u8]) -> Result<(), Fail> {
+        let (p, n) = self.message(text)?;
+        let f = self.fn_ptr(fns::REJECT);
+        let frame = self.frame;
+        self.b.ins().call_indirect(self.sigs.msg, f, &[frame, p, n]);
+        self.b.ins().jump(self.fail, &[]);
+        Ok(())
+    }
+    fn raise_if(&mut self, cond: Value, text: &'static [u8]) -> Result<(), Fail> {
+        self.cold_if(cond, true, |l| l.raise(text))
+    }
+    fn check_frame(&mut self, need: i64, field: u32, text: &'static [u8]) {
+        let have = self.load_i64(field);
+        let short = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, have, need);
+        // Fails only for a malformed message buffer, which a static text
+        // never is.
+        let _ = self.raise_if(short, text);
+    }
+
+    /// The interpreter's checked_index: `raw` (an f64 holding an integer)
+    /// as an index into `size` elements.
+    ///
+    /// The fast test (the truncation lies in [0, size) and converts back to
+    /// `raw`) holds exactly when the interpreter's checks pass with that
+    /// index; otherwise a cold block runs those checks, which then fail.
+    fn checked_index(&mut self, raw: Value, size: i64) -> Result<Value, Fail> {
+        let i = self.as_i64(raw);
+        let back = self.i_to_f(i);
+        let whole = self.b.ins().fcmp(FloatCC::Equal, back, raw);
+        let inside = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, i, size);
+        let ok = self.b.ins().band(whole, inside);
+        let cold = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.set_cold_block(cold);
+        self.b.ins().brif(ok, cont, &[], cold, &[]);
+        self.b.switch_to_block(cold);
+        self.checked_index_slow(raw, i, size)?;
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+        Ok(i)
+    }
+
+    /// The interpreter's checks of an index, in its order and with its
+    /// errors; `i` is `raw` truncated.
+    fn checked_index_slow(&mut self, raw: Value, i: Value, size: i64) -> Result<(), Fail> {
+        let lo = self.fconst(-9.0e15);
+        let hi = self.fconst(9.0e15);
+        let a = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, raw, lo);
+        let c = self.b.ins().fcmp(FloatCC::LessThanOrEqual, raw, hi);
+        let back = self.i_to_f(i);
+        let whole = self.b.ins().fcmp(FloatCC::Equal, back, raw);
+        let ok = self.b.ins().band(a, c);
+        let ok = self.b.ins().band(ok, whole);
+        let not_ok = self.b.ins().bxor_imm_u(ok, 1);
+        self.raise_if(not_ok, b"StanLIR: index is not an integer")?;
+        let oob = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, i, size);
+        self.cold_if(oob, true, |l| {
+            let f = l.fn_ptr(fns::INDEX_ERR);
+            let n = l.iconst(size);
+            let frame = l.frame;
+            l.b.ins().call_indirect(l.sigs.index, f, &[frame, i, n]);
+            l.b.ins().jump(l.fail, &[]);
+            Ok(())
+        })
+    }
+
+    /// The element of `ty_of` that inputs [first, first + count) of the op
+    /// select (the interpreter's flat_index).
+    fn flat_index(
+        &mut self,
+        oi: u32,
+        o: &Op,
+        first: usize,
+        count: usize,
+        ty_of: u32,
+    ) -> Result<Ix, Fail> {
+        let t = *self.m.ty(ty_of);
+        if count == 1 && t.rank != 1 && self.len(self.m.input(o, first)) == 1 {
+            let v = self.m.input(o, first);
+            return self.index_of(v, t.len);
+        }
+        if count != t.rank as usize {
+            return bad(
+                oi,
+                o,
+                format!("{count} indices into a rank-{} value", t.rank),
+            );
+        }
+        // The constant part of the flat index, and the computed part.
+        let mut fixed: i64 = 0;
+        let mut flat: Option<Value> = None;
+        let mut stride: i64 = 1;
+        for j in 0..count {
+            let d = if t.layout == 0 { j } else { count - 1 - j };
+            let v = self.m.input(o, first + d);
+            if self.len(v) < 1 {
+                return bad(oi, o, "an empty index");
+            }
+            match self.index_of(v, t.dims[d] as i64)? {
+                Ix::C(c) => fixed += c * stride,
+                Ix::D(i) => {
+                    let term = if stride == 1 {
+                        i
+                    } else {
+                        self.b.ins().imul_imm_s(i, stride)
+                    };
+                    flat = Some(match flat {
+                        None => term,
+                        Some(f) => self.b.ins().iadd(f, term),
+                    });
+                }
+            }
+            stride *= t.dims[d] as i64;
+        }
+        Ok(match flat {
+            None => Ix::C(fixed),
+            Some(f) if fixed == 0 => Ix::D(f),
+            Some(f) => Ix::D(self.b.ins().iadd_imm_s(f, fixed)),
+        })
+    }
+
+    // ---- tape ----
+
+    /// Makes room for `need` items on tape stack `which` (0 f64, 1 bits,
+    /// 2 trips).
+    fn reserve(&mut self, which: i32, need: Value) -> Result<(), Fail> {
+        let cap_off = [
+            self.o.tape_f64_cap,
+            self.o.tape_bit_cap,
+            self.o.tape_trip_cap,
+        ][which as usize];
+        let cap = self.load_i64(cap_off);
+        let full = self.b.ins().icmp(IntCC::SignedGreaterThan, need, cap);
+        self.cold_if(full, false, |l| {
+            l.sync_tape();
+            let f = l.fn_ptr(fns::TAPE_GROW);
+            let w = l.b.ins().iconst(I32, which as i64);
+            let frame = l.frame;
+            let c = l.b.ins().call_indirect(l.sigs.grow, f, &[frame, w, need]);
+            let st = l.b.inst_results(c)[0];
+            l.check(st);
+            l.reload_tape();
+            Ok(())
+        })
+    }
+
+    /// TapeArena::push_f64 of `len` doubles at `src`.
+    fn push_f64(&mut self, src: Mem, len: i64) -> Result<(), Fail> {
+        let top = self.load_i64(self.o.tape_f64_top);
+        let need = self.b.ins().iadd_imm_s(top, len);
+        if !self.reserved_ahead {
+            self.reserve(0, need)?;
+        }
+        let data = self.field_mut(self.o.tape_f64);
+        let sh = self.b.ins().ishl_imm_s(top, 3);
+        let base = self.b.ins().iadd(data, sh);
+        self.copy(Mem::raw(base, 0), src, len)?;
+        self.store_i64(need, self.o.tape_f64_top);
+        Ok(())
+    }
+    /// A frame pointer field that callouts may change (the tape storage).
+    fn field_mut(&mut self, off: u32) -> Value {
+        match self.tape_var(off) {
+            Some(v) => self.b.use_var(v),
+            None => self.b.ins().load(PTR, mem(), self.frame, off as i32),
+        }
+    }
+    fn push_bit(&mut self, bit: Value) -> Result<(), Fail> {
+        let top = self.load_i64(self.o.tape_bit_top);
+        let need = self.b.ins().iadd_imm_s(top, 1);
+        self.reserve(1, need)?;
+        let bits = self.field_mut(self.o.tape_bits);
+        let word_ix = self.b.ins().ushr_imm_s(top, 6);
+        let sh = self.b.ins().ishl_imm_s(word_ix, 3);
+        let at = self.b.ins().iadd(bits, sh);
+        let word = self.b.ins().load(I64, mem(), at, 0);
+        let one = self.iconst(1);
+        let pos = self.b.ins().band_imm_s(top, 63);
+        let mask = self.b.ins().ishl(one, pos);
+        let set = self.b.ins().bor(word, mask);
+        let clear = self.b.ins().band_not(word, mask);
+        let new = self.b.ins().select(bit, set, clear);
+        self.b.ins().store(mem(), new, at, 0);
+        self.store_i64(need, self.o.tape_bit_top);
+        Ok(())
+    }
+    fn push_trip(&mut self, trip: Value) -> Result<(), Fail> {
+        let top = self.load_i64(self.o.tape_trip_top);
+        let need = self.b.ins().iadd_imm_s(top, 1);
+        self.reserve(2, need)?;
+        let trips = self.field_mut(self.o.tape_trips);
+        let sh = self.b.ins().ishl_imm_s(top, 3);
+        let at = self.b.ins().iadd(trips, sh);
+        self.b.ins().store(mem(), trip, at, 0);
+        self.store_i64(need, self.o.tape_trip_top);
+        Ok(())
+    }
+    /// Moves `pos_off` (a top or cursor) down by `n`, failing below zero;
+    /// returns the new position.
+    fn take(&mut self, pos_off: u32, n: i64, text: &'static [u8]) -> Result<Value, Fail> {
+        let pos = self.load_i64(pos_off);
+        let short = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, pos, n);
+        self.raise_if(short, text)?;
+        let p = self.b.ins().iadd_imm_s(pos, -n);
+        self.store_i64(p, pos_off);
+        Ok(p)
+    }
+
+    // ---- assignment ----
+
+    /// Parallel assignment of the values `src` to the values `dst` (the
+    /// interpreter's assign_values and assign_from): every source element is
+    /// read before any destination element is written.
+    fn assign(&mut self, oi: u32, o: &Op, src: &[u32], dst: &[u32]) -> Result<(), Fail> {
+        let ranges = |vs: &[u32]| -> Vec<(i64, i64)> {
+            vs.iter()
+                .map(|&v| (self.m.ty(v).off, self.m.ty(v).len))
+                .filter(|r| r.1 > 0)
+                .collect()
+        };
+        let s = ranges(src);
+        let d = ranges(dst);
+        let total = |r: &[(i64, i64)]| r.iter().map(|x| x.1).sum::<i64>();
+        if total(&s) != total(&d) {
+            return bad(
+                oi,
+                o,
+                format!("assigns {} elements to {} elements", total(&s), total(&d)),
+            );
+        }
+        // Split both lists at every boundary: (src, dst, len) segments.
+        let mut segs = Vec::new();
+        let (mut i, mut j, mut si, mut dj) = (0usize, 0usize, 0i64, 0i64);
+        while i < s.len() && j < d.len() {
+            let n = (s[i].1 - si).min(d[j].1 - dj);
+            segs.push((s[i].0 + si, d[j].0 + dj, n));
+            si += n;
+            dj += n;
+            if si == s[i].1 {
+                i += 1;
+                si = 0;
+            }
+            if dj == d[j].1 {
+                j += 1;
+                dj = 0;
+            }
+        }
+        // Copying a slot onto itself changes nothing, even in parallel.
+        segs.retain(|&(a, b, _)| a != b);
+        let overlaps = |a: (i64, i64), b: (i64, i64)| a.0 < b.0 + b.1 && b.0 < a.0 + a.1;
+        let hazard = segs.iter().any(|&(_, dst0, n)| {
+            segs.iter()
+                .any(|&(src0, _, k)| overlaps((dst0, n), (src0, k)))
+        });
+        if !hazard {
+            for (a, b, n) in segs {
+                let (dm, sm) = (self.vals_at(b, n), self.vals_at(a, n));
+                self.copy(dm, sm, n)?;
+            }
+            return Ok(());
+        }
+        let n_tmp: i64 = segs.iter().map(|x| x.2).sum();
+        if n_tmp * 8 > MAX_STACK_BUF {
+            return unsupported(
+                oi,
+                o,
+                "a parallel assignment of overlapping values is too large",
+            );
+        }
+        let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (n_tmp * 8) as u32,
+            3,
+        ));
+        let tmp = self.b.ins().stack_addr(PTR, slot, 0);
+        let mut at = 0;
+        for &(a, _, n) in &segs {
+            let sm = self.vals_at(a, n);
+            self.copy(Mem::raw(tmp, at), sm, n)?;
+            at += n;
+        }
+        at = 0;
+        for &(_, b, n) in &segs {
+            let dm = self.vals_at(b, n);
+            self.copy(dm, Mem::raw(tmp, at), n)?;
+            at += n;
+        }
+        Ok(())
+    }
+
+    fn ins(&self, o: &Op, first: usize, count: usize) -> Vec<u32> {
+        (first..first + count).map(|k| self.m.input(o, k)).collect()
+    }
+    fn outs(&self, o: &Op) -> Vec<u32> {
+        (0..o.n_out as usize).map(|k| self.m.output(o, k)).collect()
+    }
+
+    // ---- regions ----
+
+    /// Lowers a region up to its Yield; returns that op's index.
+    fn region(&mut self, r: u32) -> Result<Option<u32>, Fail> {
+        let ri = r as usize;
+        if self.on_stack[ri] {
+            return Err((ERR_BAD_IR, format!("region {r} contains itself")));
+        }
+        if self.depth >= MAX_DEPTH {
+            return Err((
+                ERR_UNSUPPORTED,
+                format!("regions nest deeper than {MAX_DEPTH}"),
+            ));
+        }
+        self.on_stack[ri] = true;
+        self.depth += 1;
+        let lazy = if self.lazy_on(r) {
+            Some(self.lazy_plan(r))
+        } else {
+            None
+        };
+        let mut y = None;
+        for &oi in &self.m.regions[ri].ops {
+            let o = self.m.ops[oi as usize];
+            if o.kind == op::YIELD {
+                y = Some(oi);
+                break;
+            }
+            if let Some(p) = &lazy {
+                if p.deferred.contains(&oi) {
+                    continue;
+                }
+                if let Some(arms) = p.selects.get(&oi) {
+                    self.lazy_select(&o, arms)?;
+                    continue;
+                }
+            }
+            self.op(oi, &o)?;
+        }
+        self.depth -= 1;
+        self.on_stack[ri] = false;
+        Ok(y)
+    }
+
+    /// Lazy Selects apply in iterations that a final iteration follows, to
+    /// the Selects of the loop body itself: the final iteration runs each of
+    /// those, so it computes both arms' chains again. (A Select in an If arm
+    /// might not run then, and its chains would keep deferred values.)
+    fn lazy_on(&self, r: u32) -> bool {
+        self.peel
+            && !self.ghost
+            && self
+                .scopes
+                .iter()
+                .rev()
+                .find(|s| s.is_loop)
+                .is_some_and(|s| s.fast && s.body == r)
+    }
+
+    /// Finds the Selects of region `r` whose arms can run only when taken.
+    ///
+    /// An arm qualifies with the chain of ops of this region that computes
+    /// it, where each op is pure (`pure_op`), has one scalar output that one
+    /// op reads (the next op of the chain or the Select) and that lives in a
+    /// promoted slot of its own. No other op between the chain and the
+    /// Select may write a slot that the chain reads. Then skipping the
+    /// untaken arm changes nothing that this iteration observes; the final
+    /// iteration of the loop computes both arms, so memory ends as the
+    /// interpreter leaves it.
+    fn lazy_plan(&mut self, r: u32) -> std::rc::Rc<LazyPlan> {
+        if let Some(p) = self.lazy_plans.get(&r) {
+            return p.clone();
+        }
+        let m = self.m;
+        if self.uses.is_none() {
+            let mut uses = vec![0u32; m.types.len()];
+            let mut on_stack = vec![false; m.regions.len()];
+            count_uses(m, self.f.body, &mut uses, &mut on_stack, 0);
+            let mut owners = std::collections::HashMap::<i64, u32>::new();
+            for t in m.types.iter().filter(|t| t.len == 1) {
+                *owners.entry(t.off).or_default() += 1;
+            }
+            self.uses = Some((uses, owners));
+        }
+        let (uses, owners) = self.uses.as_ref().unwrap();
+        let ops = &m.regions[r as usize].ops;
+        // Position of the op that defines each value of this region.
+        let mut def = std::collections::HashMap::new();
+        for (k, &oi) in ops.iter().enumerate() {
+            let o = &m.ops[oi as usize];
+            if o.n_out == 1 {
+                def.insert(m.output(o, 0), k);
+            }
+        }
+        let scalar_own = |v: u32| {
+            let t = m.ty(v);
+            t.len == 1
+                && owners.get(&t.off) == Some(&1)
+                && !covered(&self.promo.multi_vals, t.off)
+                && self.promo.slots.contains(&(Sp::Vals, t.off))
+        };
+        let mut plan = LazyPlan::default();
+        for (p, &si) in ops.iter().enumerate() {
+            let so = &m.ops[si as usize];
+            if so.kind != op::SELECT || so.n_in < 3 || so.n_out < 1 {
+                continue;
+            }
+            if (0..3).any(|k| m.ty(m.input(so, k)).len != 1) || m.ty(m.output(so, 0)).len != 1 {
+                continue;
+            }
+            let mut arms: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+            let mut costly = false;
+            for (arm, k) in arms.iter_mut().zip([1, 2]) {
+                let mut stack = vec![m.input(so, k)];
+                while let Some(v) = stack.pop() {
+                    let Some(&q) = def.get(&v) else { continue };
+                    let oi = ops[q];
+                    let o = &m.ops[oi as usize];
+                    let Some(cost) = pure_op(o) else { continue };
+                    let n_in = if o.kind == op::UNARY { 1 } else { 2 };
+                    if q >= p
+                        || plan.deferred.contains(&oi)
+                        || o.n_in < n_in
+                        || uses[v as usize] != 1
+                        || !scalar_own(v)
+                        || (0..n_in as usize).any(|j| m.ty(m.input(o, j)).len != 1)
+                    {
+                        continue;
+                    }
+                    costly |= cost;
+                    arm.push(q);
+                    stack.extend((0..n_in as usize).map(|j| m.input(o, j)));
+                }
+                arm.sort_unstable();
+                arm.dedup();
+            }
+            if !costly {
+                continue;
+            }
+            let chain: std::collections::HashSet<usize> = arms.iter().flatten().copied().collect();
+            let first = *chain.iter().min().unwrap();
+            // Slots that the chains read from outside them.
+            let mut leaves = Vec::new();
+            for &q in &chain {
+                let o = &m.ops[ops[q] as usize];
+                for j in 0..o.n_in as usize {
+                    let v = m.input(o, j);
+                    if def.get(&v).is_none_or(|d| !chain.contains(d)) {
+                        leaves.push(m.ty(v).off);
+                    }
+                }
+            }
+            if leaves.iter().any(|&l| covered(&self.promo.multi_vals, l)) {
+                continue;
+            }
+            let mut clobbered = false;
+            for (q, &oi) in ops.iter().enumerate().take(p).skip(first) {
+                if chain.contains(&q) {
+                    continue;
+                }
+                let o = &m.ops[oi as usize];
+                let mut w = Vec::new();
+                for k in 0..o.n_out as usize {
+                    let t = m.ty(m.output(o, k));
+                    w.extend(leaves.iter().filter(|&&l| t.off <= l && l < t.off + t.len));
+                }
+                let mut on_stack = vec![false; m.regions.len()];
+                for k in 0..o.n_regions as usize {
+                    written_scalars(m, m.region_of(o, k), &mut w, &mut on_stack, 0);
+                }
+                if w.iter().any(|x| leaves.contains(x)) {
+                    clobbered = true;
+                    break;
+                }
+            }
+            if clobbered {
+                continue;
+            }
+            for q in &chain {
+                plan.deferred.insert(ops[*q]);
+            }
+            let [a, b] = arms;
+            plan.selects.insert(
+                si,
+                (
+                    a.into_iter().map(|q| ops[q]).collect(),
+                    b.into_iter().map(|q| ops[q]).collect(),
+                ),
+            );
+        }
+        let plan = std::rc::Rc::new(plan);
+        self.lazy_plans.insert(r, plan.clone());
+        plan
+    }
+
+    /// A planned Select: branches on the condition and runs only the taken
+    /// arm's chain. The chains' writes define variables only.
+    fn lazy_select(&mut self, o: &Op, arms: &(Vec<u32>, Vec<u32>)) -> Result<(), Fail> {
+        let (c, y) = (self.m.input(o, 0), self.m.output(o, 0));
+        let cm = self.vm(c);
+        let cv = self.ld(cm, Ix::C(0));
+        let take_a = self.nonzero(cv);
+        let ba = self.b.create_block();
+        let bb = self.b.create_block();
+        let merge = self.b.create_block();
+        let r = self.b.append_block_param(merge, F64);
+        self.b.ins().brif(take_a, ba, &[], bb, &[]);
+        for (blk, chain, k) in [(ba, &arms.0, 1), (bb, &arms.1, 2)] {
+            self.b.switch_to_block(blk);
+            self.ghost = true;
+            for &oi in chain {
+                let co = self.m.ops[oi as usize];
+                self.op(oi, &co)?;
+            }
+            self.ghost = false;
+            let xm = self.vm(self.m.input(o, k));
+            let x = self.ld(xm, Ix::C(0));
+            self.b.ins().jump(merge, &[x.into()]);
+        }
+        self.b.switch_to_block(merge);
+        let ym = self.vm(y);
+        self.st(ym, Ix::C(0), r);
+        Ok(())
+    }
+
+    fn yield_of(
+        &self,
+        oi: u32,
+        o: &Op,
+        y: Option<u32>,
+        first: usize,
+        n: usize,
+    ) -> Result<Vec<u32>, Fail> {
+        let Some(yi) = y else {
+            return bad(oi, o, "a region ends without a Yield");
+        };
+        let yo = self.m.ops[yi as usize];
+        if (yo.n_in as usize) < first || yo.n_in as usize - first != n {
+            return bad(
+                oi,
+                o,
+                format!(
+                    "a Yield of {} values where {n} are expected",
+                    yo.n_in as usize - first.min(yo.n_in as usize)
+                ),
+            );
+        }
+        Ok(self.ins(&yo, first, n))
+    }
+
+    // ---- ops ----
+
+    fn op(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let need = |n_in: u16, n_out: u16| -> Result<(), Fail> {
+            if o.n_in < n_in || o.n_out < n_out {
+                return bad(oi, o, format!("needs {n_in} inputs and {n_out} outputs"));
+            }
+            Ok(())
+        };
+        match o.kind {
+            op::CONST => {
+                need(0, 1)?;
+                let y = self.m.output(o, 0);
+                let n = self.len(y);
+                let at = o.aux as i64;
+                if at + n > self.m.pool.len() as i64 {
+                    return bad(oi, o, "constant lies outside the pool");
+                }
+                let ym = self.vm(y);
+                let c = self.m.pool.get(at as usize).copied().unwrap_or(0.0);
+                if n == 1 && c == c.trunc() && c.abs() <= EXACT_F64_INT as f64 {
+                    // An integer constant also gets a shadow.
+                    let s = self.iconst(c as i64);
+                    let f = self.fconst(c);
+                    self.st_int(y, s, f, (c as i64, c as i64));
+                } else if n <= CONST_IMMEDIATE {
+                    for k in 0..n {
+                        let x = self.fconst(self.m.pool[(at + k) as usize]);
+                        self.st(ym, Ix::C(k), x);
+                    }
+                } else {
+                    let pool = self.field(self.o.pool);
+                    self.copy(ym, Mem::raw(pool, at), n)?;
+                }
+            }
+            op::ARG => {
+                need(0, 1)?;
+                let y = self.m.output(o, 0);
+                let data = self.field(self.o.data);
+                let null = self.b.ins().icmp_imm_s(IntCC::Equal, data, 0);
+                self.raise_if(null, b"StanLIR: no data bound")?;
+                let ym = self.vm(y);
+                self.copy(ym, Mem::raw(data, o.aux as i64), self.len(y))?;
+            }
+            op::UNARY => self.unary(oi, o)?,
+            op::BINARY => self.binary(oi, o)?,
+            op::TERNARY => {
+                need(3, 1)?;
+                if o.sub != 0 {
+                    return bad(oi, o, format!("unknown ternary op {}", o.sub));
+                }
+                if !self.native_fma {
+                    return unsupported(
+                        oi,
+                        o,
+                        "Fma needs a fused multiply-add instruction; this target's \
+                         baseline has none and std::fma has no callout",
+                    );
+                }
+                let (a, b, c, y) = (
+                    self.m.input(o, 0),
+                    self.m.input(o, 1),
+                    self.m.input(o, 2),
+                    self.m.output(o, 0),
+                );
+                let n = self.len(y);
+                self.bcast(oi, o, &[a, b, c], n)?;
+                let (la, lb, lc) = (self.len(a), self.len(b), self.len(c));
+                let (am, bm, cm, ym) = (self.vm(a), self.vm(b), self.vm(c), self.vm(y));
+                self.each(n, &mut |l, i| {
+                    let x = l.ld(am, bix(la, i));
+                    let z = l.ld(bm, bix(lb, i));
+                    let w = l.ld(cm, bix(lc, i));
+                    let r = l.b.ins().fma(x, z, w);
+                    l.st(ym, i, r);
+                    Ok(())
+                })?;
+            }
+            op::CMP => {
+                need(2, 1)?;
+                let cc = match o.sub {
+                    0 => FloatCC::LessThan,
+                    1 => FloatCC::LessThanOrEqual,
+                    2 => FloatCC::GreaterThan,
+                    3 => FloatCC::GreaterThanOrEqual,
+                    4 => FloatCC::Equal,
+                    5 => FloatCC::NotEqual,
+                    s => return bad(oi, o, format!("unknown comparison {s}")),
+                };
+                let (a, b, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
+                let n = self.len(y);
+                self.bcast(oi, o, &[a, b], n)?;
+                let (la, lb) = (self.len(a), self.len(b));
+                let (am, bm, ym) = (self.vm(a), self.vm(b), self.vm(y));
+                self.each(n, &mut |l, i| {
+                    let x = l.ld(am, bix(la, i));
+                    let z = l.ld(bm, bix(lb, i));
+                    let c = l.b.ins().fcmp(cc, x, z);
+                    let r = l.bool_f64(c);
+                    l.st(ym, i, r);
+                    Ok(())
+                })?;
+            }
+            op::SELECT => {
+                need(3, 1)?;
+                let (c, a, b, y) = (
+                    self.m.input(o, 0),
+                    self.m.input(o, 1),
+                    self.m.input(o, 2),
+                    self.m.output(o, 0),
+                );
+                let n = self.len(y);
+                self.bcast(oi, o, &[c, a, b], n)?;
+                let (lc, la, lb) = (self.len(c), self.len(a), self.len(b));
+                let (cm, am, bm, ym) = (self.vm(c), self.vm(a), self.vm(b), self.vm(y));
+                self.each(n, &mut |l, i| {
+                    let cv = l.ld(cm, bix(lc, i));
+                    let take_a = l.nonzero(cv);
+                    let x = l.ld(am, bix(la, i));
+                    let z = l.ld(bm, bix(lb, i));
+                    // A select of the doubles' bits keeps -0.0 and NaNs.
+                    let r = l.b.ins().select(take_a, x, z);
+                    l.st(ym, i, r);
+                    Ok(())
+                })?;
+            }
+            op::CAST => {
+                need(1, 1)?;
+                let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
+                let n = self.len(y);
+                if self.len(x) < n {
+                    return bad(oi, o, "input shorter than output");
+                }
+                let (xm, ym) = (self.vm(x), self.vm(y));
+                let sub = o.sub;
+                if sub > CAST_TO_I1 {
+                    return bad(oi, o, format!("unknown cast {sub}"));
+                }
+                self.each(n, &mut |l, i| {
+                    let v = l.ld(xm, i);
+                    let r = match sub {
+                        CAST_TO_F64 => v,
+                        CAST_TO_I32 => {
+                            let lo = l.fconst(i32::MIN as f64);
+                            let hi = l.fconst(i32::MAX as f64);
+                            let a = l.b.ins().fcmp(FloatCC::GreaterThanOrEqual, v, lo);
+                            let c = l.b.ins().fcmp(FloatCC::LessThanOrEqual, v, hi);
+                            let ok = l.b.ins().band(a, c);
+                            let not_ok = l.b.ins().bxor_imm_u(ok, 1);
+                            l.raise_if(not_ok, b"StanLIR: real value out of the range of int")?;
+                            l.round(fns::TRUNC, v)
+                        }
+                        _ => {
+                            let c = l.nonzero(v);
+                            l.bool_f64(c)
+                        }
+                    };
+                    l.st(ym, i, r);
+                    Ok(())
+                })?;
+            }
+            op::EXTRACT => {
+                need(1, 1)?;
+                let x = self.m.input(o, 0);
+                let at = self.flat_index(oi, o, 1, o.n_in as usize - 1, x)?;
+                let xm = self.vm(x);
+                let v = self.ld(xm, at);
+                let ym = self.vm(self.m.output(o, 0));
+                self.st(ym, Ix::C(0), v);
+            }
+            op::INSERT => self.insert(oi, o)?,
+            op::GATHER => {
+                need(2, 1)?;
+                let (x, idx, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
+                let n = self.len(y);
+                if self.len(idx) < n {
+                    return bad(oi, o, "fewer indices than outputs");
+                }
+                let size = self.len(x);
+                let (xm, im, ym) = (self.vm(x), self.vm(idx), self.vm(y));
+                self.each(n, &mut |l, i| {
+                    let raw = l.ld(im, i);
+                    let k = l.checked_index(raw, size)?;
+                    let v = l.ld(xm, Ix::D(k));
+                    l.st(ym, i, v);
+                    Ok(())
+                })?;
+            }
+            op::SCATTER_ADD => {
+                need(3, 1)?;
+                let (base, idx, v, y) = (
+                    self.m.input(o, 0),
+                    self.m.input(o, 1),
+                    self.m.input(o, 2),
+                    self.m.output(o, 0),
+                );
+                let size = self.len(y);
+                let (n_idx, lv) = (self.len(idx), self.len(v));
+                if self.len(base) != size || !(lv == 1 || lv >= n_idx) {
+                    return bad(oi, o, "operand sizes do not match");
+                }
+                let (bm, im, vm, ym) = (self.vm(base), self.vm(idx), self.vm(v), self.vm(y));
+                if self.m.ty(base).off != self.m.ty(y).off {
+                    self.copy(ym, bm, size)?;
+                }
+                let desc = o.law & DESCENDING != 0;
+                self.each(n_idx, &mut |l, k| {
+                    let n = if desc { l.rev(n_idx, k) } else { k };
+                    let raw = l.ld(im, n);
+                    let at = l.checked_index(raw, size)?;
+                    let x = l.ld(vm, bix(lv, n));
+                    l.acc(ym, Ix::D(at), x);
+                    Ok(())
+                })?;
+            }
+            op::BROADCAST => {
+                need(1, 1)?;
+                let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
+                if self.len(x) < 1 {
+                    return bad(oi, o, "broadcast of an empty value");
+                }
+                let (xm, ym) = (self.vm(x), self.vm(y));
+                let v = self.ld(xm, Ix::C(0));
+                self.each(self.len(y), &mut |l, i| {
+                    l.st(ym, i, v);
+                    Ok(())
+                })?;
+            }
+            op::RESHAPE | op::COPY => {
+                need(1, 1)?;
+                let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
+                if self.len(x) != self.len(y) {
+                    return bad(oi, o, "copy size mismatch");
+                }
+                if self.m.ty(x).off != self.m.ty(y).off {
+                    let (xm, ym) = (self.vm(x), self.vm(y));
+                    self.copy(ym, xm, self.len(y))?;
+                }
+            }
+            op::CONCAT => {
+                need(0, 1)?;
+                let y = self.m.output(o, 0);
+                let mut at = self.m.ty(y).off;
+                let total: i64 = (0..o.n_in as usize)
+                    .map(|k| self.len(self.m.input(o, k)))
+                    .sum();
+                if total > self.len(y) {
+                    return bad(oi, o, "parts longer than the output");
+                }
+                for k in 0..o.n_in as usize {
+                    let x = self.m.input(o, k);
+                    let xm = self.vm(x);
+                    let dm = self.vals_at(at, self.len(x));
+                    self.copy(dm, xm, self.len(x))?;
+                    at += self.len(x);
+                }
+            }
+            op::REDUCE => self.reduce(oi, o)?,
+            op::CALL_KERNEL | op::RNG => self.kernel(oi, o)?,
+            op::FOR => self.lower_for(oi, o)?,
+            op::WHILE => self.lower_while(oi, o)?,
+            op::IF => self.lower_if(oi, o)?,
+            op::YIELD => {}
+            op::TARGET_ADD => {
+                need(1, 0)?;
+                let x = self.m.input(o, 0);
+                let xm = self.vm(x);
+                let s = self.b.declare_var(F64);
+                let zero = self.fconst(0.0);
+                self.b.def_var(s, zero);
+                self.each(self.len(x), &mut |l, i| {
+                    let v = l.ld(xm, i);
+                    let cur = l.b.use_var(s);
+                    let next = l.b.ins().fadd(cur, v);
+                    l.b.def_var(s, next);
+                    Ok(())
+                })?;
+                let sum = self.b.use_var(s);
+                let lp = self.b.ins().load(F64, mem(), self.frame, self.o.lp as i32);
+                let lp = self.b.ins().fadd(lp, sum);
+                self.b.ins().store(mem(), lp, self.frame, self.o.lp as i32);
+            }
+            op::REJECT => {
+                let text = self.message_text(oi, o)?;
+                self.raise(&text)?;
+                // Ops after an unconditional reject are unreachable.
+                let dead = self.b.create_block();
+                self.b.switch_to_block(dead);
+            }
+            op::FATAL_ERROR => {
+                return unsupported(
+                    oi,
+                    o,
+                    "fatal_error has no callout that raises stanli::FatalError",
+                )
+            }
+            op::PRINT => {
+                let text = self.message_text(oi, o)?;
+                let (p, n) = self.message(&text)?;
+                let f = self.fn_ptr(fns::PRINT);
+                let frame = self.frame;
+                let c = self.b.ins().call_indirect(self.sigs.msg, f, &[frame, p, n]);
+                let st = self.b.inst_results(c)[0];
+                self.check(st);
+            }
+            op::TAPE_PUSH_F64 => {
+                for k in 0..o.n_in as usize {
+                    let x = self.m.input(o, k);
+                    let xm = self.vm(x);
+                    self.push_f64(xm, self.len(x))?;
+                }
+            }
+            op::TAPE_PUSH_BIT => {
+                need(1, 0)?;
+                let xm = self.vm(self.m.input(o, 0));
+                let v = self.ld(xm, Ix::C(0));
+                let bit = self.nonzero(v);
+                self.push_bit(bit)?;
+            }
+            op::TAPE_PUSH_TRIP => {
+                need(1, 0)?;
+                let xm = self.vm(self.m.input(o, 0));
+                let v = self.ld(xm, Ix::C(0));
+                let t = self.as_i64(v);
+                self.push_trip(t)?;
+            }
+            op::TAPE_POP_F64 | op::TAPE_READ_F64 => {
+                let pos_off = if o.kind == op::TAPE_READ_F64 {
+                    self.o.tape_f64_cursor
+                } else {
+                    self.o.tape_f64_top
+                };
+                let outs = self.outs(o);
+                let total: i64 = outs.iter().map(|&y| self.len(y)).sum();
+                let p = self.take(pos_off, total, b"StanLIR: f64 tape underflow")?;
+                let data = self.field_mut(self.o.tape_f64);
+                let sh = self.b.ins().ishl_imm_s(p, 3);
+                let base = self.b.ins().iadd(data, sh);
+                let mut at = 0;
+                for y in outs {
+                    let ym = self.vm(y);
+                    self.copy(ym, Mem::raw(base, at), self.len(y))?;
+                    at += self.len(y);
+                }
+            }
+            op::TAPE_POP_BIT | op::TAPE_READ_BIT => {
+                need(0, 1)?;
+                let pos_off = if o.kind == op::TAPE_READ_BIT {
+                    self.o.tape_bit_cursor
+                } else {
+                    self.o.tape_bit_top
+                };
+                let p = self.take(pos_off, 1, b"StanLIR: bit tape underflow")?;
+                let bits = self.field_mut(self.o.tape_bits);
+                let word_ix = self.b.ins().ushr_imm_s(p, 6);
+                let sh = self.b.ins().ishl_imm_s(word_ix, 3);
+                let at = self.b.ins().iadd(bits, sh);
+                let word = self.b.ins().load(I64, mem(), at, 0);
+                let pos = self.b.ins().band_imm_s(p, 63);
+                let w = self.b.ins().ushr(word, pos);
+                let bit = self.b.ins().band_imm_s(w, 1);
+                let set = self.b.ins().icmp_imm_s(IntCC::NotEqual, bit, 0);
+                let r = self.bool_f64(set);
+                let ym = self.vm(self.m.output(o, 0));
+                self.st(ym, Ix::C(0), r);
+            }
+            op::TAPE_POP_TRIP | op::TAPE_READ_TRIP => {
+                need(0, 1)?;
+                let pos_off = if o.kind == op::TAPE_READ_TRIP {
+                    self.o.tape_trip_cursor
+                } else {
+                    self.o.tape_trip_top
+                };
+                let p = self.take(pos_off, 1, b"StanLIR: trip tape underflow")?;
+                let trips = self.field_mut(self.o.tape_trips);
+                let sh = self.b.ins().ishl_imm_s(p, 3);
+                let at = self.b.ins().iadd(trips, sh);
+                let t = self.b.ins().load(I64, mem(), at, 0);
+                let r = self.i_to_f(t);
+                let ym = self.vm(self.m.output(o, 0));
+                self.st(ym, Ix::C(0), r);
+            }
+            op::ADJ_ACCUM => self.adj_accum(oi, o)?,
+            op::ADJ_ZERO => {
+                need(1, 0)?;
+                let v = self.m.input(o, 0);
+                let c = self.cell(oi, o, v)?;
+                let lv = self.len(v);
+                let zero = self.fconst(0.0);
+                if o.n_in == 1 {
+                    self.each(lv, &mut |l, i| {
+                        l.st(c, i, zero);
+                        Ok(())
+                    })?;
+                } else if o.n_in == 2 && self.m.ty(self.m.input(o, 1)).rank >= 1 {
+                    let idx = self.m.input(o, 1);
+                    let im = self.vm(idx);
+                    self.each(self.len(idx), &mut |l, k| {
+                        let raw = l.ld(im, k);
+                        let at = l.checked_index(raw, lv)?;
+                        l.st(c, Ix::D(at), zero);
+                        Ok(())
+                    })?;
+                } else {
+                    let at = self.flat_index(oi, o, 1, o.n_in as usize - 1, v)?;
+                    self.st(c, at, zero);
+                }
+            }
+            op::ADJ_READ => {
+                need(1, 1)?;
+                let (v, y) = (self.m.input(o, 0), self.m.output(o, 0));
+                let c = self.cell(oi, o, v)?;
+                let ym = self.vm(y);
+                if o.n_in == 1 {
+                    if self.len(y) > self.len(v) {
+                        return bad(oi, o, "output longer than the cell");
+                    }
+                    self.copy(ym, c, self.len(y))?;
+                } else {
+                    let at = self.flat_index(oi, o, 1, o.n_in as usize - 1, v)?;
+                    let x = self.ld(c, at);
+                    self.st(ym, Ix::C(0), x);
+                }
+            }
+            k => return bad(oi, o, format!("unknown op kind {k}")),
+        }
+        Ok(())
+    }
+
+    /// Each value must be a scalar or at least `n` long.
+    fn bcast(&self, oi: u32, o: &Op, vs: &[u32], n: i64) -> Result<(), Fail> {
+        for &v in vs {
+            let l = self.len(v);
+            if l != 1 && l < n {
+                return bad(
+                    oi,
+                    o,
+                    format!("value {v} of {l} elements in an op over {n}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn message_text(&self, oi: u32, o: &Op) -> Result<Vec<u8>, Fail> {
+        let Some(text) = self.m.messages.get(o.aux as usize) else {
+            return bad(oi, o, format!("message {} does not exist", o.aux));
+        };
+        if o.n_in > 0 {
+            return unsupported(
+                oi,
+                o,
+                "a message with values needs the runtime's ostream formatting, \
+                 which has no callout",
+            );
+        }
+        Ok(text.clone())
+    }
+
+    fn round(&mut self, id: u32, x: Value) -> Value {
+        if self.native_round {
+            match id {
+                fns::FLOOR => return self.b.ins().floor(x),
+                fns::CEIL => return self.b.ins().ceil(x),
+                fns::TRUNC => return self.b.ins().trunc(x),
+                _ => {}
+            }
+        }
+        // std::round rounds ties away from zero; Cranelift's nearest rounds
+        // them to even, so ROUND is always the callout.
+        self.call_un(id, x)
+    }
+
+    fn unary(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_in < 1 || o.n_out < 1 {
+            return bad(oi, o, "needs 1 input and 1 output");
+        }
+        let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
+        let n = self.len(y);
+        if self.len(x) < n {
+            return bad(oi, o, "input shorter than output");
+        }
+        let sub = o.sub;
+        let callout = match sub {
+            un::EXP => Some(fns::EXP),
+            un::LOG => Some(fns::LOG),
+            un::LOG1P => Some(fns::LOG1P),
+            un::EXPM1 => Some(fns::EXPM1),
+            un::SIN => Some(fns::SIN),
+            un::COS => Some(fns::COS),
+            un::TAN => Some(fns::TAN),
+            un::TANH => Some(fns::TANH),
+            un::SINH => Some(fns::SINH),
+            un::COSH => Some(fns::COSH),
+            un::ATAN => Some(fns::ATAN),
+            un::ASIN => Some(fns::ASIN),
+            un::ACOS => Some(fns::ACOS),
+            un::LGAMMA => Some(fns::LGAMMA),
+            un::ERF => Some(fns::ERF),
+            un::ERFC => Some(fns::ERFC),
+            _ => None,
+        };
+        match sub {
+            un::INV_LOGIT => return unsupported(oi, o, "inv_logit (stan::math) has no callout"),
+            un::LOGIT => return unsupported(oi, o, "logit (stan::math) has no callout"),
+            s if s >= un::COUNT => return bad(oi, o, format!("unknown unary op {s}")),
+            _ => {}
+        }
+        let (xm, ym) = (self.vm(x), self.vm(y));
+        self.each(n, &mut |l, i| {
+            let v = l.ld(xm, i);
+            let r = if let Some(id) = callout {
+                l.call_un(id, v)
+            } else {
+                match sub {
+                    un::NEG => l.b.ins().fneg(v),
+                    un::SQRT => l.b.ins().sqrt(v),
+                    un::SQUARE => l.b.ins().fmul(v, v),
+                    un::FABS => l.b.ins().fabs(v),
+                    un::FLOOR => l.round(fns::FLOOR, v),
+                    un::CEIL => l.round(fns::CEIL, v),
+                    un::TRUNC => l.round(fns::TRUNC, v),
+                    un::ROUND => l.round(fns::ROUND, v),
+                    un::INV => {
+                        let one = l.fconst(1.0);
+                        l.b.ins().fdiv(one, v)
+                    }
+                    un::INEG => {
+                        let a = l.b.ins().fcvt_to_sint_sat(I32, v);
+                        let r = l.b.ins().ineg(a);
+                        l.b.ins().fcvt_from_sint(F64, r)
+                    }
+                    _ => {
+                        // Not
+                        let z = l.fconst(0.0);
+                        let c = l.b.ins().fcmp(FloatCC::Equal, v, z);
+                        l.bool_f64(c)
+                    }
+                }
+            };
+            l.st(ym, i, r);
+            Ok(())
+        })
+    }
+
+    fn binary(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_in < 2 || o.n_out < 1 {
+            return bad(oi, o, "needs 2 inputs and 1 output");
+        }
+        let (a, b, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
+        let n = self.len(y);
+        self.bcast(oi, o, &[a, b], n)?;
+        let sub = o.sub;
+        match sub {
+            bin::FMAX | bin::FMIN => {
+                return unsupported(
+                    oi,
+                    o,
+                    "std::fmax/fmin have no callout, and libms differ on signed zeros",
+                )
+            }
+            bin::ATAN2 => return unsupported(oi, o, "atan2 has no callout"),
+            bin::HYPOT => return unsupported(oi, o, "hypot has no callout"),
+            s if s >= bin::COUNT => return bad(oi, o, format!("unknown binary op {s}")),
+            _ => {}
+        }
+        if n == 1 && sub >= bin::IADD && sub != bin::AND && sub != bin::OR {
+            return self.int_binary(sub, a, b, y);
+        }
+        let (la, lb) = (self.len(a), self.len(b));
+        let (am, bm, ym) = (self.vm(a), self.vm(b), self.vm(y));
+        self.each(n, &mut |l, i| {
+            let x = l.ld(am, bix(la, i));
+            let z = l.ld(bm, bix(lb, i));
+            let r = match sub {
+                bin::ADD => l.b.ins().fadd(x, z),
+                bin::SUB => l.b.ins().fsub(x, z),
+                bin::MUL => l.b.ins().fmul(x, z),
+                bin::DIV => l.b.ins().fdiv(x, z),
+                bin::POW => l.call_bin(fns::POW, x, z),
+                bin::IADD | bin::ISUB | bin::IMUL => {
+                    let p = l.b.ins().fcvt_to_sint_sat(I32, x);
+                    let q = l.b.ins().fcvt_to_sint_sat(I32, z);
+                    let r = match sub {
+                        bin::IADD => l.b.ins().iadd(p, q),
+                        bin::ISUB => l.b.ins().isub(p, q),
+                        _ => l.b.ins().imul(p, q),
+                    };
+                    l.b.ins().fcvt_from_sint(F64, r)
+                }
+                bin::IDIV | bin::IMOD => {
+                    let p = l.b.ins().fcvt_to_sint_sat(I32, x);
+                    let q = l.b.ins().fcvt_to_sint_sat(I32, z);
+                    let r = l.int_div(sub == bin::IMOD, p, q);
+                    l.b.ins().fcvt_from_sint(F64, r)
+                }
+                bin::AND | bin::OR => {
+                    let p = l.nonzero(x);
+                    let q = l.nonzero(z);
+                    let c = if sub == bin::AND {
+                        l.b.ins().band(p, q)
+                    } else {
+                        l.b.ins().bor(p, q)
+                    };
+                    l.bool_f64(c)
+                }
+                _ => {
+                    // TripCount: max(0, (int64)b - (int64)a + 1).
+                    let p = l.as_i64(x);
+                    let q = l.as_i64(z);
+                    let d = l.b.ins().isub(q, p);
+                    let t = l.b.ins().iadd_imm_s(d, 1);
+                    let zero = l.iconst(0);
+                    let pos = l.b.ins().icmp(IntCC::SignedGreaterThan, t, zero);
+                    let t = l.b.ins().select(pos, t, zero);
+                    l.i_to_f(t)
+                }
+            };
+            l.st(ym, i, r);
+            Ok(())
+        })
+    }
+
+    /// A scalar integer op (IAdd to TripCount) on native integers: the
+    /// operands' shadows where they are exact, and a shadow for the result.
+    fn int_binary(&mut self, sub: u16, a: u32, b: u32, y: u32) -> Result<(), Fail> {
+        if sub == bin::IADD || sub == bin::ISUB || sub == bin::IMUL {
+            let (p, pr) = self.int32_of(a);
+            let (q, qr) = self.int32_of(b);
+            let (r, ends) = match sub {
+                bin::IADD => (
+                    self.b.ins().iadd(p, q),
+                    [pr.0 + qr.0, pr.1 + qr.1, pr.0 + qr.0, pr.1 + qr.1],
+                ),
+                bin::ISUB => (
+                    self.b.ins().isub(p, q),
+                    [pr.0 - qr.1, pr.1 - qr.0, pr.0 - qr.1, pr.1 - qr.0],
+                ),
+                _ => (
+                    self.b.ins().imul(p, q),
+                    [pr.0 * qr.0, pr.0 * qr.1, pr.1 * qr.0, pr.1 * qr.1],
+                ),
+            };
+            // Operand ranges lie in i32, so these i64 bounds are exact; the
+            // op wraps in i32 unless they fit.
+            let lo = *ends.iter().min().unwrap();
+            let hi = *ends.iter().max().unwrap();
+            let range = if lo >= i32::MIN as i64 && hi <= i32::MAX as i64 {
+                (lo, hi)
+            } else {
+                FULL_I32
+            };
+            let s = self.b.ins().sextend(I64, r);
+            let f = self.b.ins().fcvt_from_sint(F64, r);
+            self.st_int(y, s, f, range);
+        } else if sub == bin::IDIV || sub == bin::IMOD {
+            let (p, _) = self.int32_of(a);
+            let (q, _) = self.int32_of(b);
+            let r = self.int_div(sub == bin::IMOD, p, q);
+            let s = self.b.ins().sextend(I64, r);
+            let f = self.b.ins().fcvt_from_sint(F64, r);
+            self.st_int(y, s, f, FULL_I32);
+        } else {
+            // TripCount: max(0, (int64)b - (int64)a + 1).
+            let (p, pr) = self.int64_of(a);
+            let (q, qr) = self.int64_of(b);
+            let d = self.b.ins().isub(q, p);
+            let t = self.b.ins().iadd_imm_s(d, 1);
+            let zero = self.iconst(0);
+            let pos = self.b.ins().icmp(IntCC::SignedGreaterThan, t, zero);
+            let t = self.b.ins().select(pos, t, zero);
+            let lo = (qr.0 as i128 - pr.1 as i128 + 1).max(0);
+            let hi = (qr.1 as i128 - pr.0 as i128 + 1).max(0);
+            let range = if pr != FULL_I64 && qr != FULL_I64 && hi <= i64::MAX as i128 {
+                (lo as i64, hi as i64)
+            } else {
+                (0, i64::MAX)
+            };
+            let f = self.i_to_f(t);
+            self.st_int(y, t, f, range);
+        }
+        Ok(())
+    }
+
+    /// int_arith Div/Mod of i32 values: -1 wraps (0 - a, remainder 0), 0
+    /// raises stan::math::divide's error through FN_DIV_ZERO. Returns i32.
+    fn int_div(&mut self, modulo: bool, p: Value, q: Value) -> Value {
+        let merge = self.b.create_block();
+        let r = self.b.append_block_param(merge, I32);
+        let minus1 = self.b.create_block();
+        let not_m1 = self.b.create_block();
+        let zero_b = self.b.create_block();
+        let divide = self.b.create_block();
+        self.b.set_cold_block(zero_b);
+        let is_m1 = self.b.ins().icmp_imm_s(IntCC::Equal, q, -1);
+        self.b.ins().brif(is_m1, minus1, &[], not_m1, &[]);
+        self.b.switch_to_block(minus1);
+        let v = if modulo {
+            self.b.ins().iconst(I32, 0)
+        } else {
+            self.b.ins().ineg(p)
+        };
+        self.b.ins().jump(merge, &[v.into()]);
+        self.b.switch_to_block(not_m1);
+        self.b.ins().brif(q, divide, &[], zero_b, &[]);
+        self.b.switch_to_block(zero_b);
+        let f = self.fn_ptr(fns::DIV_ZERO);
+        let frame = self.frame;
+        self.b.ins().call_indirect(self.sigs.div0, f, &[frame]);
+        self.b.ins().jump(self.fail, &[]);
+        self.b.switch_to_block(divide);
+        let v = if modulo {
+            self.b.ins().srem(p, q)
+        } else {
+            self.b.ins().sdiv(p, q)
+        };
+        self.b.ins().jump(merge, &[v.into()]);
+        self.b.switch_to_block(merge);
+        r
+    }
+
+    fn insert(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_in < 2 || o.n_out < 1 {
+            return bad(oi, o, "needs a container, indices and a value");
+        }
+        let (x, v, y) = (
+            self.m.input(o, 0),
+            self.m.input(o, o.n_in as usize - 1),
+            self.m.output(o, 0),
+        );
+        let n_idx = o.n_in as usize - 2;
+        let (size, lv) = (self.len(x), self.len(v));
+        if self.len(y) != size {
+            return bad(oi, o, "output and container differ in size");
+        }
+        let save = o.law & INSERT_SAVE_OLD != 0;
+        let same = self.m.ty(x).off == self.m.ty(y).off;
+        let (xm, vm, ym) = (self.vm(x), self.vm(v), self.vm(y));
+        let multi = n_idx == 1 && self.m.ty(self.m.input(o, 1)).rank >= 1;
+        if multi {
+            let idx = self.m.input(o, 1);
+            let n = self.len(idx);
+            if lv != n && lv != 1 {
+                return bad(oi, o, "assignment size mismatch");
+            }
+            // The interpreter computes every index before it writes; this
+            // recomputes them, which reads the same slots only when the
+            // writes cannot reach the indices.
+            let (io, yo) = (self.m.ty(idx).off, self.m.ty(y).off);
+            if io < yo + size && yo < io + n {
+                return unsupported(oi, o, "indices share storage with the result");
+            }
+            let im = self.vm(idx);
+            self.each(n, &mut |l, k| {
+                let raw = l.ld(im, k);
+                l.checked_index(raw, size)?;
+                Ok(())
+            })?;
+            if save {
+                let top = self.load_i64(self.o.tape_f64_top);
+                let need = self.b.ins().iadd_imm_s(top, n);
+                self.reserve(0, need)?;
+                let data = self.field_mut(self.o.tape_f64);
+                let sh = self.b.ins().ishl_imm_s(top, 3);
+                let base = self.b.ins().iadd(data, sh);
+                let tm = Mem::raw(base, 0);
+                self.each(n, &mut |l, k| {
+                    let raw = l.ld(im, k);
+                    let at = l.as_i64(raw);
+                    let old = l.ld(xm, Ix::D(at));
+                    l.st(tm, k, old);
+                    Ok(())
+                })?;
+                self.store_i64(need, self.o.tape_f64_top);
+            }
+            if !same {
+                self.copy(ym, xm, size)?;
+            }
+            self.each(n, &mut |l, k| {
+                let raw = l.ld(im, k);
+                let at = l.as_i64(raw);
+                let val = l.ld(vm, bix(lv, k));
+                l.st(ym, Ix::D(at), val);
+                Ok(())
+            })?;
+        } else {
+            if lv < 1 {
+                return bad(oi, o, "an empty value");
+            }
+            let at = self.flat_index(oi, o, 1, n_idx, x)?;
+            if save {
+                // The old element, through `ld` so that a promoted slot
+                // reads its variable.
+                let old = match at {
+                    Ix::C(c) => xm.shift(c),
+                    Ix::D(_) if xm.len == 1 => xm,
+                    Ix::D(_) => {
+                        let (p, k) = self.addr(xm, at);
+                        let base = self.b.ins().iadd_imm_s(p, k as i64);
+                        Mem::raw(base, 0)
+                    }
+                };
+                self.push_f64(old, 1)?;
+            }
+            if !same {
+                self.copy(ym, xm, size)?;
+            }
+            let val = self.ld(vm, Ix::C(0));
+            self.st(ym, at, val);
+        }
+        Ok(())
+    }
+
+    fn reduce(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_in < 1 || o.n_out < 1 {
+            return bad(oi, o, "needs 1 input and 1 output");
+        }
+        let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
+        let n = self.len(x);
+        let (xm, ym) = (self.vm(x), self.vm(y));
+        let r = match o.sub {
+            REDUCE_SUM => {
+                // sum_grouped: in order up to kPlainSumMax; the other
+                // groupings (Eigen packets, phases, pairwise, compensated)
+                // would need their exact association order.
+                if o.law != 0 || n > PLAIN_SUM_MAX {
+                    return unsupported(
+                        oi,
+                        o,
+                        format!(
+                            "sum grouping {} over {n} elements is not the plain in-order sum",
+                            o.law
+                        ),
+                    );
+                }
+                let s = self.b.declare_var(F64);
+                let zero = self.fconst(0.0);
+                self.b.def_var(s, zero);
+                self.each(n, &mut |l, i| {
+                    let v = l.ld(xm, i);
+                    let cur = l.b.use_var(s);
+                    let next = l.b.ins().fadd(cur, v);
+                    l.b.def_var(s, next);
+                    Ok(())
+                })?;
+                if n == 0 {
+                    self.fconst(0.0)
+                } else {
+                    self.b.use_var(s)
+                }
+            }
+            REDUCE_MAX | REDUCE_MIN => {
+                let mx = o.sub == REDUCE_MAX;
+                let r = self.b.declare_var(F64);
+                let init = if n > 0 {
+                    self.ld(xm, Ix::C(0))
+                } else {
+                    self.fconst(if mx { f64::NEG_INFINITY } else { f64::INFINITY })
+                };
+                self.b.def_var(r, init);
+                if n > 1 {
+                    let xs = xm.shift(1);
+                    self.each(n - 1, &mut |l, i| {
+                        let v = l.ld(xs, i);
+                        let cur = l.b.use_var(r);
+                        let cc = if mx {
+                            FloatCC::GreaterThan
+                        } else {
+                            FloatCC::LessThan
+                        };
+                        let c = l.b.ins().fcmp(cc, v, cur);
+                        let next = l.b.ins().select(c, v, cur);
+                        l.b.def_var(r, next);
+                        Ok(())
+                    })?;
+                }
+                self.b.use_var(r)
+            }
+            REDUCE_LOG_SUM_EXP => {
+                return unsupported(oi, o, "log_sum_exp (stan::math) has no callout")
+            }
+            s => return bad(oi, o, format!("unknown reduction {s}")),
+        };
+        self.st(ym, Ix::C(0), r);
+        Ok(())
+    }
+
+    // ---- kernels ----
+
+    fn desc(&mut self, ctx: Value, at: u32, data: Value, len: i64) {
+        self.b.ins().store(mem(), data, ctx, at as i32);
+        let n = self.iconst(len);
+        self.b.ins().store(mem(), n, ctx, at as i32 + 8);
+    }
+
+    fn kernel(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let site_ix = o.aux as usize;
+        let Some(site) = self.m.sites.get(site_ix) else {
+            return bad(oi, o, format!("kernel site {site_ix} does not exist"));
+        };
+        let (variant, unit_seed, len) = (site.variant, site.unit_seed, site.scratch_len);
+        let call = o.sub;
+        if call > CALL_BACKWARD_READ {
+            return bad(oi, o, format!("unknown kernel call {call}"));
+        }
+        let backward = call == CALL_BACKWARD_POP || call == CALL_BACKWARD_READ;
+        let o_ = self.o;
+        // KernelCtx& ctx = frame.ctxs[site]. The interpreter resets it to
+        // KernelCtx{} and sets the site's fields. Generated code stores every
+        // field that the frame offsets name, except idata, n_idata and udata:
+        // the runtime installs those site constants in ctxs[site] once (SLR1
+        // does not carry udata). Fields without an offset keep the values
+        // that the runtime gave them.
+        let ctxs = self.field(o_.ctxs);
+        let ctx = self
+            .b
+            .ins()
+            .iadd_imm_s(ctxs, site_ix as i64 * o_.ctx_size as i64);
+        let v8 = self.b.ins().iconst(types::I8, variant as i64);
+        self.b.ins().store(mem(), v8, ctx, o_.ctx_variant as i32);
+        let u8v = self.b.ins().iconst(types::I8, (unit_seed != 0) as i64);
+        self.b.ins().store(mem(), u8v, ctx, o_.ctx_unit_seed as i32);
+        let es = self.field(o_.eval_state);
+        self.b.ins().store(mem(), es, ctx, o_.ctx_eval_state as i32);
+        let null = self.iconst(0);
+        let fzero = self.fconst(0.0);
+        let mut ins: Vec<(Value, i64)> = Vec::new();
+        let mut in_adj: Vec<(Value, i64)> = Vec::new();
+        let (out, out2, out_adj_vec, out_adj, out2_adj);
+        if !backward {
+            let n = o.n_in as usize;
+            if n > 6 {
+                return bad(oi, o, "a kernel takes at most 6 inputs");
+            }
+            if o.n_out < 1 {
+                return bad(oi, o, "a kernel needs an output");
+            }
+            for k in 0..n {
+                let v = self.m.input(o, k);
+                ins.push((self.vptr(v), self.len(v)));
+            }
+            let y = self.m.output(o, 0);
+            out = (self.vptr(y), self.len(y));
+            out2 = if o.n_out > 1 {
+                let y2 = self.m.output(o, 1);
+                (self.vptr(y2), self.len(y2))
+            } else {
+                (null, 0)
+            };
+            out_adj_vec = (null, 0);
+            out_adj = fzero;
+            out2_adj = fzero;
+        } else {
+            // orig inputs (n), primal inputs (n), orig outputs (k), primal
+            // outputs (k), with n = law.
+            let n = o.law as usize;
+            if n > 6 {
+                return bad(oi, o, "a kernel takes at most 6 inputs");
+            }
+            let rest = (o.n_in as usize).checked_sub(2 * n).unwrap_or(1);
+            if !rest.is_multiple_of(2) || rest < 2 {
+                return bad(oi, o, "backward operands are not 2n + 2k");
+            }
+            let k_out = rest / 2;
+            for k in 0..n {
+                let (orig, val) = (self.m.input(o, k), self.m.input(o, n + k));
+                ins.push((self.vptr(val), self.len(val)));
+                let p = if self.has_cell(orig) {
+                    self.cell_ptr(oi, o, orig)?
+                } else {
+                    null
+                };
+                in_adj.push((p, self.len(orig)));
+            }
+            let (out0, val0) = (self.m.input(o, 2 * n), self.m.input(o, 2 * n + k_out));
+            out = (self.vptr(val0), self.len(val0));
+            if self.has_cell(out0) {
+                let c = self.cell(oi, o, out0)?;
+                let p = self.b.ins().iadd_imm_s(c.base, c.off * 8);
+                out_adj_vec = (p, self.len(out0));
+                out_adj = if self.len(out0) > 0 {
+                    self.ld(c, Ix::C(0))
+                } else {
+                    return bad(oi, o, "an empty output with an adjoint");
+                };
+            } else {
+                out_adj_vec = (null, self.len(out0));
+                out_adj = fzero;
+            }
+            if k_out > 1 {
+                let (out1, val1) = (
+                    self.m.input(o, 2 * n + 1),
+                    self.m.input(o, 2 * n + k_out + 1),
+                );
+                out2 = (self.vptr(val1), self.len(val1));
+                out2_adj = if self.has_cell(out1) && self.len(out1) > 0 {
+                    let c = self.cell(oi, o, out1)?;
+                    self.ld(c, Ix::C(0))
+                } else {
+                    fzero
+                };
+            } else {
+                out2 = (null, 0);
+                out2_adj = fzero;
+            }
+        }
+        for k in 0..6 {
+            let (p, n) = ins.get(k).copied().unwrap_or((null, 0));
+            self.desc(ctx, o_.ctx_in + 16 * k as u32, p, n);
+            let (p, n) = in_adj.get(k).copied().unwrap_or((null, 0));
+            self.desc(ctx, o_.ctx_in_adj + 16 * k as u32, p, n);
+        }
+        let n_in = self.b.ins().iconst(I32, ins.len() as i64);
+        self.b.ins().store(mem(), n_in, ctx, o_.ctx_n_in as i32);
+        self.desc(ctx, o_.ctx_out, out.0, out.1);
+        self.desc(ctx, o_.ctx_out2, out2.0, out2.1);
+        self.desc(ctx, o_.ctx_out_adj_vec, out_adj_vec.0, out_adj_vec.1);
+        self.b
+            .ins()
+            .store(mem(), out_adj, ctx, o_.ctx_out_adj as i32);
+        self.b
+            .ins()
+            .store(mem(), out2_adj, ctx, o_.ctx_out2_adj as i32);
+        self.b.ins().store(mem(), null, ctx, o_.ctx_scratch as i32);
+
+        // Scratch on the f64 tape.
+        let mut saved = None;
+        if len > 0 {
+            if !backward {
+                let start = self.load_i64(o_.tape_f64_top);
+                let a = o_.scratch_alignment as i64;
+                let r = self.b.ins().urem_imm_s(start, a);
+                let am = self.iconst(a);
+                let d = self.b.ins().isub(am, r);
+                let pad = self.b.ins().urem_imm_s(d, a);
+                let s0 = self.b.ins().iadd(start, pad);
+                let need = self.b.ins().iadd_imm_s(s0, len + 1);
+                self.reserve(0, need)?;
+                let data = self.field_mut(o_.tape_f64);
+                let sh = self.b.ins().ishl_imm_s(s0, 3);
+                let scratch = self.b.ins().iadd(data, sh);
+                self.b
+                    .ins()
+                    .store(mem(), scratch, ctx, o_.ctx_scratch as i32);
+                saved = Some((start, pad, s0));
+            } else {
+                let pos_off = if call == CALL_BACKWARD_READ {
+                    o_.tape_f64_cursor
+                } else {
+                    o_.tape_f64_top
+                };
+                let pos = self.load_i64(pos_off);
+                let short = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, pos, len + 1);
+                self.raise_if(short, b"StanLIR: scratch underflow")?;
+                let data = self.field_mut(o_.tape_f64);
+                let sh = self.b.ins().ishl_imm_s(pos, 3);
+                let end = self.b.ins().iadd(data, sh);
+                let padf = self.b.ins().load(F64, mem(), end, -8);
+                let pad = self.as_i64(padf);
+                let scratch = self.b.ins().iadd_imm_s(end, -8 * (len + 1));
+                self.b
+                    .ins()
+                    .store(mem(), scratch, ctx, o_.ctx_scratch as i32);
+                let p = self.b.ins().iadd_imm_s(pos, -(len + 1));
+                let p = self.b.ins().isub(p, pad);
+                self.store_i64(p, pos_off);
+            }
+        }
+
+        // site_fns[2 * site + backward]
+        let table = self.field(o_.site_fns);
+        let slot = (2 * site_ix + backward as usize) as i64 * 8;
+        let kfn = if let Ok(s) = i32::try_from(slot) {
+            self.b.ins().load(PTR, fixed(), table, s)
+        } else {
+            let p = self.b.ins().iadd_imm_s(table, slot);
+            self.b.ins().load(PTR, fixed(), p, 0)
+        };
+        let f = self.fn_ptr(fns::CALL_KERNEL);
+        let frame = self.frame;
+        self.sync_tape();
+        let c = self
+            .b
+            .ins()
+            .call_indirect(self.sigs.kernel, f, &[ctx, kfn, frame]);
+        let st = self.b.inst_results(c)[0];
+        self.check(st);
+        self.reload_tape();
+        // The kernel wrote its outputs through pointers.
+        for k in 0..o.n_out as usize {
+            let y = self.m.output(o, k);
+            if self.len(y) == 1 {
+                self.unmark(self.m.ty(y).off);
+            }
+        }
+
+        if let Some((start, pad, s0)) = saved {
+            if call == CALL_FORWARD_SAVE_SCRATCH {
+                let data = self.field_mut(o_.tape_f64);
+                let end = self.b.ins().iadd_imm_s(s0, len);
+                let sh = self.b.ins().ishl_imm_s(end, 3);
+                let at = self.b.ins().iadd(data, sh);
+                let padf = self.i_to_f(pad);
+                self.b.ins().store(mem(), padf, at, 0);
+                let top = self.b.ins().iadd_imm_s(end, 1);
+                self.store_i64(top, o_.tape_f64_top);
+            } else {
+                self.store_i64(start, o_.tape_f64_top);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- control flow ----
+
+    /// Drops the shadow facts of the slots that `regions` write: a loop
+    /// body starts each iteration with whatever the last one left.
+    fn kill_written(&mut self, regions: &[u32]) {
+        if self.marks.is_empty() {
+            return;
+        }
+        for &r in regions {
+            let w = match self.written.get(&r) {
+                Some(w) => w.clone(),
+                None => {
+                    let mut out = Vec::new();
+                    let mut on_stack = vec![false; self.m.regions.len()];
+                    written_scalars(self.m, r, &mut out, &mut on_stack, 0);
+                    out.sort_unstable();
+                    out.dedup();
+                    let w = std::rc::Rc::new(out);
+                    self.written.insert(r, w.clone());
+                    w
+                }
+            };
+            for slot in w.iter() {
+                self.marks.remove(slot);
+            }
+        }
+    }
+
+    /// One iteration of the loop over `body`: a scope whose dirty slots are
+    /// stored at its end, unless it is `fast`.
+    fn iteration(
+        &mut self,
+        fast: bool,
+        body: u32,
+        f: impl FnOnce(&mut Self) -> Result<(), Fail>,
+    ) -> Result<(), Fail> {
+        self.push_scope(true, fast);
+        self.scopes.last_mut().unwrap().body = body;
+        f(self)?;
+        self.flush_loop();
+        self.pop_scope();
+        Ok(())
+    }
+
+    /// `trip` iterations of `body` (given the iteration number), with the
+    /// dirty slots stored after each. When `peel` allows, the last
+    /// iteration is a separate copy, and the others store nothing and may
+    /// defer Select arms (see `Scope::fast` and `lazy_on`).
+    fn counted_loop(
+        &mut self,
+        trip: Value,
+        body_region: u32,
+        body: &mut dyn FnMut(&mut Self, Value) -> Result<(), Fail>,
+    ) -> Result<(), Fail> {
+        let peel = self.peel
+            && self.peel_depth < PEEL_DEPTH
+            && region_size(self.m, body_region, PEEL_OPS, 0) < PEEL_OPS;
+        if !peel {
+            return self.count_loop(trip, &mut |l, t| {
+                let Ix::D(t) = t else { unreachable!() };
+                l.iteration(false, body_region, |l| body(l, t))
+            });
+        }
+        self.peel_depth += 1;
+        let last = self.b.ins().iadd_imm_s(trip, -1);
+        self.count_loop(last, &mut |l, t| {
+            let Ix::D(t) = t else { unreachable!() };
+            l.iteration(true, body_region, |l| body(l, t))
+        })?;
+        let fin = self.b.create_block();
+        let after = self.b.create_block();
+        let any = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, trip, 0);
+        self.b.ins().brif(any, fin, &[], after, &[]);
+        self.b.switch_to_block(fin);
+        // The last iteration runs once: loops inside it are not peeled.
+        let depth = std::mem::replace(&mut self.peel_depth, PEEL_DEPTH);
+        self.iteration(false, body_region, |l| body(l, last))?;
+        self.peel_depth = depth;
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(after);
+        self.peel_depth -= 1;
+        Ok(())
+    }
+
+    /// Integer constants that this loop reads from slots that this function
+    /// never writes, where the module's only writer of the slot is a Const
+    /// op (usually of the forward pass, read here by the reverse pass).
+    fn foreign_consts(&mut self, o: &Op) -> Vec<(u32, i64)> {
+        let m = self.m;
+        if self.foreign.is_none() {
+            let mut written = Vec::new();
+            let mut on_stack = vec![false; m.regions.len()];
+            written_scalars(m, self.f.body, &mut written, &mut on_stack, 0);
+            let written: std::collections::HashSet<i64> = written.into_iter().collect();
+            // Slots whose only writer in the module is an integer Const.
+            let mut consts = std::collections::HashMap::<i64, Option<i64>>::new();
+            for co in &m.ops {
+                for k in 0..co.n_out as usize {
+                    let t = m.ty(m.output(co, k));
+                    if t.len != 1 {
+                        continue;
+                    }
+                    let c = m.pool.get(co.aux as usize).copied();
+                    let val = match c {
+                        Some(c)
+                            if co.kind == op::CONST
+                                && c == c.trunc()
+                                && c.abs() <= EXACT_F64_INT as f64 =>
+                        {
+                            Some(c as i64)
+                        }
+                        _ => None,
+                    };
+                    consts.entry(t.off).and_modify(|e| *e = None).or_insert(val);
+                }
+            }
+            let known = consts
+                .into_iter()
+                .filter_map(|(slot, c)| Some((slot, c?)))
+                .filter(|(slot, _)| !written.contains(slot))
+                .collect();
+            self.foreign = Some(known);
+        }
+        let known = self.foreign.as_ref().unwrap();
+        let mut found: Vec<(u32, i64)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut visit = |v: u32, found: &mut Vec<(u32, i64)>| {
+            let t = m.ty(v);
+            if t.len == 1 && !covered(&self.promo.multi_vals, t.off) && seen.insert(t.off) {
+                if let Some(&c) = known.get(&t.off) {
+                    if !self.marks.contains_key(&t.off) {
+                        found.push((v, c));
+                    }
+                }
+            }
+        };
+        for k in 0..o.n_in as usize {
+            visit(m.input(o, k), &mut found);
+        }
+        let mut stack: Vec<(u32, u32)> = (0..o.n_regions as usize)
+            .map(|k| (m.region_of(o, k), 0))
+            .collect();
+        while let Some((r, depth)) = stack.pop() {
+            if r as usize >= m.regions.len() || depth >= MAX_DEPTH {
+                continue;
+            }
+            for &oi in &m.regions[r as usize].ops {
+                let io = m.ops[oi as usize];
+                for k in 0..io.n_in as usize {
+                    visit(m.input(&io, k), &mut found);
+                }
+                stack.extend((0..io.n_regions as usize).map(|k| (m.region_of(&io, k), depth + 1)));
+            }
+        }
+        found.truncate(MAX_GUARDS);
+        found
+    }
+
+    /// A For loop. When it reads integer constants that another function
+    /// wrote (see `foreign_consts`), a check of their slots chooses between
+    /// a copy that knows their values and a plain copy for any other frame.
+    fn lower_for(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let facts = if self.peel && !self.guarded {
+            self.foreign_consts(o)
+        } else {
+            Vec::new()
+        };
+        if facts.is_empty() {
+            return self.lower_for_body(oi, o);
+        }
+        let mut ok: Option<Value> = None;
+        for &(v, c) in &facts {
+            let vm = self.vm(v);
+            let x = self.ld(vm, Ix::C(0));
+            let cf = self.fconst(c as f64);
+            let eq = self.b.ins().fcmp(FloatCC::Equal, x, cf);
+            ok = Some(match ok {
+                None => eq,
+                Some(a) => self.b.ins().band(a, eq),
+            });
+        }
+        let known = self.b.create_block();
+        let plain = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(ok.unwrap(), known, &[], plain, &[]);
+        self.guarded = true;
+        for (blk, specialize) in [(known, true), (plain, false)] {
+            self.b.switch_to_block(blk);
+            self.push_scope(false, false);
+            let peel = self.peel;
+            if specialize {
+                // The slot equals the constant, so its shadow is exact.
+                for &(v, c) in &facts {
+                    let slot = self.m.ty(v).off;
+                    self.marks.insert(slot, (c, c));
+                    self.scopes.last_mut().unwrap().marked.push(slot);
+                }
+            } else {
+                self.peel = false;
+            }
+            let r = self.lower_for_body(oi, o);
+            self.peel = peel;
+            self.pop_scope();
+            r?;
+            self.b.ins().jump(merge, &[]);
+        }
+        self.guarded = false;
+        self.b.switch_to_block(merge);
+        Ok(())
+    }
+
+    fn lower_for_body(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_regions < 1 || o.n_in < 1 {
+            return bad(oi, o, "needs a body and a trip count or bounds");
+        }
+        let body = self.m.region_of(o, 0);
+        if o.law & FOR_REVERSE != 0 {
+            let (trip, _) = self.int64_of(self.m.input(o, 0));
+            self.kill_written(&[body]);
+            return self.counted_loop(trip, body, &mut |l, _| {
+                l.region(body)?;
+                Ok(())
+            });
+        }
+        if o.n_in < 2 {
+            return bad(oi, o, "needs bounds");
+        }
+        let args = self.m.regions[body as usize].args.clone();
+        if args.is_empty() {
+            return bad(oi, o, "the body has no induction argument");
+        }
+        let carried = args[1..].to_vec();
+        let init = self.ins(o, 2, o.n_in as usize - 2);
+        if init.len() != carried.len() || o.n_out as usize != carried.len() {
+            return bad(oi, o, "carried values do not match");
+        }
+        let (lo, lr) = self.int64_of(self.m.input(o, 0));
+        let (hi, hr) = self.int64_of(self.m.input(o, 1));
+        let d = self.b.ins().isub(hi, lo);
+        let t = self.b.ins().iadd_imm_s(d, 1);
+        let zero = self.iconst(0);
+        let pos = self.b.ins().icmp(IntCC::SignedGreaterThan, t, zero);
+        let trip = self.b.ins().select(pos, t, zero);
+        self.assign(oi, o, &init, &carried)?;
+        // The induction variable lies in [lo, hi] whenever the body runs.
+        let iv_range = if lr != FULL_I64 && hr != FULL_I64 {
+            (lr.0, hr.1)
+        } else {
+            FULL_I64
+        };
+        let unroll = if lr.0 == lr.1 && hr.0 == hr.1 {
+            let n = (hr.0 as i128 - lr.0 as i128 + 1).max(0);
+            (n <= UNROLL_TRIPS
+                && n * (region_size(self.m, body, UNROLL_OPS, 0) as i128) < UNROLL_OPS as i128)
+                .then_some(n as i64)
+        } else {
+            None
+        };
+        if let Some(n) = unroll {
+            // A short loop with constant bounds becomes straight-line code,
+            // with the induction variable a constant in each copy.
+            for k in 0..n {
+                let i = lr.0 + k;
+                let s = self.iconst(i);
+                let f = self.fconst(i as f64);
+                self.st_int(args[0], s, f, (i, i));
+                let y = self.region(body)?;
+                let ys = self.yield_of(oi, o, y, 0, carried.len())?;
+                self.assign(oi, o, &ys, &carried)?;
+            }
+        } else {
+            self.kill_written(&[body]);
+            let ahead = f64_pushes(self.m, body);
+            self.counted_loop(trip, body, &mut |l, t| {
+                if let Some(k) = ahead {
+                    // TapeArena::grow picks the same capacity for the same
+                    // need and current capacity, so asking for this
+                    // iteration's room at its start leaves the tape as
+                    // growing at each push would.
+                    let top = l.load_i64(l.o.tape_f64_top);
+                    let need = l.b.ins().iadd_imm_s(top, k);
+                    l.reserve(0, need)?;
+                }
+                let i = l.b.ins().iadd(lo, t);
+                let fi = l.i_to_f(i);
+                l.st_int(args[0], i, fi, iv_range);
+                let outer = std::mem::replace(&mut l.reserved_ahead, ahead.is_some());
+                let y = l.region(body);
+                l.reserved_ahead = outer;
+                let ys = l.yield_of(oi, o, y?, 0, carried.len())?;
+                l.assign(oi, o, &ys, &carried)
+            })?;
+        }
+        let outs = self.outs(o);
+        self.assign(oi, o, &carried, &outs)?;
+        if o.law & LOOP_PUSH_TRIP != 0 {
+            self.push_trip(trip)?;
+        }
+        Ok(())
+    }
+
+    fn lower_while(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_regions < 2 {
+            return bad(oi, o, "needs before and after regions");
+        }
+        let (before, after) = (self.m.region_of(o, 0), self.m.region_of(o, 1));
+        let b_args = self.m.regions[before as usize].args.clone();
+        let a_args = self.m.regions[after as usize].args.clone();
+        let init = self.ins(o, 0, o.n_in as usize);
+        self.assign(oi, o, &init, &b_args)?;
+        self.kill_written(&[before, after]);
+        let count = self.b.declare_var(I64);
+        let zero = self.iconst(0);
+        self.b.def_var(count, zero);
+        let header = self.b.create_block();
+        let exit = self.b.create_block();
+        let cont = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().jump(header, &[]);
+        self.b.switch_to_block(header);
+        self.push_scope(true, false);
+        let y = self.region(before)?;
+        let Some(yi) = y else {
+            return bad(oi, o, "the before region ends without a Yield");
+        };
+        let yo = self.m.ops[yi as usize];
+        if yo.n_in < 1 {
+            return bad(oi, o, "the before region yields no condition");
+        }
+        let cm = self.vm(self.m.input(&yo, 0));
+        let cv = self.ld(cm, Ix::C(0));
+        let z = self.fconst(0.0);
+        let stop = self.b.ins().fcmp(FloatCC::Equal, cv, z);
+        // Both ways out of the before region see its writes stored.
+        self.flush_loop();
+        self.b.ins().brif(stop, exit, &[], cont, &[]);
+
+        self.b.switch_to_block(cont);
+        let fwd = self.yield_of(oi, o, y, 1, a_args.len())?;
+        self.assign(oi, o, &fwd, &a_args)?;
+        let y2 = self.region(after)?;
+        let back = self.yield_of(oi, o, y2, 0, b_args.len())?;
+        self.assign(oi, o, &back, &b_args)?;
+        let c = self.b.use_var(count);
+        let c1 = self.b.ins().iadd_imm_s(c, 1);
+        self.b.def_var(count, c1);
+        self.flush_loop();
+        self.pop_scope();
+        self.b.ins().jump(header, &[]);
+
+        self.b.switch_to_block(exit);
+        let outs = self.outs(o);
+        let fwd = self.yield_of(oi, o, y, 1, outs.len())?;
+        self.assign(oi, o, &fwd, &outs)?;
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(done);
+        if o.law & LOOP_PUSH_TRIP != 0 {
+            let n = self.b.use_var(count);
+            self.push_trip(n)?;
+        }
+        Ok(())
+    }
+
+    fn lower_if(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_regions < 2 || o.n_in < 1 {
+            return bad(oi, o, "needs a condition and two regions");
+        }
+        let cm = self.vm(self.m.input(o, 0));
+        let cv = self.ld(cm, Ix::C(0));
+        let c = self.nonzero(cv);
+        let then_b = self.b.create_block();
+        let else_b = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(c, then_b, &[], else_b, &[]);
+        let outs = self.outs(o);
+        for (blk, k) in [(then_b, 0), (else_b, 1)] {
+            self.b.switch_to_block(blk);
+            self.push_scope(false, false);
+            let y = self.region(self.m.region_of(o, k))?;
+            if !outs.is_empty() {
+                let ys = self.yield_of(oi, o, y, 0, outs.len())?;
+                self.assign(oi, o, &ys, &outs)?;
+            }
+            self.pop_scope();
+            self.b.ins().jump(merge, &[]);
+        }
+        self.b.switch_to_block(merge);
+        // An arm may have written a slot that held a fact before the If.
+        self.kill_written(&[self.m.region_of(o, 0), self.m.region_of(o, 1)]);
+        for &y in &outs {
+            if self.len(y) == 1 {
+                self.unmark(self.m.ty(y).off);
+            }
+        }
+        if o.law & IF_PUSH_BIT != 0 {
+            self.push_bit(c)?;
+        }
+        Ok(())
+    }
+
+    // ---- adjoints ----
+
+    fn adj_accum(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let need = |n: u16| -> Result<(), Fail> {
+            if o.n_in < n {
+                return bad(oi, o, format!("adjoint mode {} needs {n} operands", o.sub));
+            }
+            Ok(())
+        };
+        match o.sub {
+            adj::WHOLE => {
+                need(2)?;
+                let (dst, src) = (self.m.input(o, 0), self.m.input(o, 1));
+                let c = self.cell(oi, o, dst)?;
+                let s = self.vm(src);
+                let (ld, ls) = (self.len(dst), self.len(src));
+                if ld == ls {
+                    self.each(ld, &mut |l, i| {
+                        let x = l.ld(s, i);
+                        l.acc(c, i, x);
+                        Ok(())
+                    })?;
+                } else if ld == 1 {
+                    self.each(ls, &mut |l, i| {
+                        let x = l.ld(s, i);
+                        l.acc(c, Ix::C(0), x);
+                        Ok(())
+                    })?;
+                } else if ls == 1 {
+                    self.each(ld, &mut |l, i| {
+                        let x = l.ld(s, Ix::C(0));
+                        l.acc(c, i, x);
+                        Ok(())
+                    })?;
+                } else {
+                    return bad(oi, o, "adjoint size mismatch");
+                }
+            }
+            adj::ASSIGN => {
+                need(2)?;
+                let (dst, src) = (self.m.input(o, 0), self.m.input(o, 1));
+                if self.len(src) < self.len(dst) {
+                    return bad(oi, o, "source shorter than the cell");
+                }
+                let c = self.cell(oi, o, dst)?;
+                let s = self.vm(src);
+                self.copy(c, s, self.len(dst))?;
+            }
+            adj::INDEX => {
+                need(2)?;
+                let dst = self.m.input(o, 0);
+                let c = self.cell(oi, o, dst)?;
+                let at = self.flat_index(oi, o, 2, o.n_in as usize - 2, dst)?;
+                let sm = self.vm(self.m.input(o, 1));
+                let x = self.ld(sm, Ix::C(0));
+                self.acc(c, at, x);
+            }
+            adj::SLICE => {
+                need(2)?;
+                let (dst, src) = (self.m.input(o, 0), self.m.input(o, 1));
+                let ld = self.len(dst);
+                if o.aux as i64 + ld > self.len(src) {
+                    return bad(oi, o, "slice outside the source");
+                }
+                let c = self.cell(oi, o, dst)?;
+                let s = self.vm(src);
+                let s = s.shift(o.aux as i64);
+                self.each(ld, &mut |l, i| {
+                    let x = l.ld(s, i);
+                    l.acc(c, i, x);
+                    Ok(())
+                })?;
+            }
+            adj::SCATTER => {
+                need(3)?;
+                let (dst, src, idx) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
+                let (n_idx, ls, size) = (self.len(idx), self.len(src), self.len(dst));
+                if ls != 1 && ls < n_idx {
+                    return bad(oi, o, "source shorter than the indices");
+                }
+                let c = self.cell(oi, o, dst)?;
+                let (sm, im) = (self.vm(src), self.vm(idx));
+                let desc = o.law & DESCENDING != 0;
+                self.each(n_idx, &mut |l, k| {
+                    let n = if desc { l.rev(n_idx, k) } else { k };
+                    let raw = l.ld(im, n);
+                    let at = l.checked_index(raw, size)?;
+                    let x = l.ld(sm, bix(ls, n));
+                    l.acc(c, Ix::D(at), x);
+                    Ok(())
+                })?;
+            }
+            adj::GATHER_FROM => {
+                need(3)?;
+                let (dst, src, idx) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
+                let (n_idx, size, ld) = (self.len(idx), self.len(src), self.len(dst));
+                if ld != 1 && ld < n_idx {
+                    return bad(oi, o, "cell shorter than the indices");
+                }
+                let c = self.cell(oi, o, dst)?;
+                let (sm, im) = (self.vm(src), self.vm(idx));
+                self.each(n_idx, &mut |l, n| {
+                    let raw = l.ld(im, n);
+                    let at = l.checked_index(raw, size)?;
+                    let x = l.ld(sm, Ix::D(at));
+                    l.acc(c, bix(ld, n), x);
+                    Ok(())
+                })?;
+            }
+            adj::INSERT_PULL => {
+                need(2)?;
+                let (dst, xp) = (self.m.input(o, 0), self.m.input(o, 1));
+                let cv = self.cell(oi, o, dst)?;
+                let cx = self.cell(oi, o, xp)?;
+                let (lv, size) = (self.len(dst), self.len(xp));
+                let zero = self.fconst(0.0);
+                if o.n_in == 3 && self.m.ty(self.m.input(o, 2)).rank >= 1 {
+                    let idx = self.m.input(o, 2);
+                    let n_idx = self.len(idx);
+                    if lv != 1 && lv < n_idx {
+                        return bad(oi, o, "cell shorter than the indices");
+                    }
+                    let im = self.vm(idx);
+                    self.each(n_idx, &mut |l, j| {
+                        let k = l.rev(n_idx, j);
+                        let raw = l.ld(im, k);
+                        let at = l.checked_index(raw, size)?;
+                        let x = l.ld(cx, Ix::D(at));
+                        l.acc(cv, bix(lv, k), x);
+                        l.st(cx, Ix::D(at), zero);
+                        Ok(())
+                    })?;
+                } else {
+                    if lv < 1 {
+                        return bad(oi, o, "an empty cell");
+                    }
+                    let at = self.flat_index(oi, o, 2, o.n_in as usize - 2, xp)?;
+                    let x = self.ld(cx, at);
+                    self.acc(cv, Ix::C(0), x);
+                    self.st(cx, at, zero);
+                }
+            }
+            adj::LP => {
+                need(1)?;
+                let dst = self.m.input(o, 0);
+                let c = self.cell(oi, o, dst)?;
+                let t = self
+                    .b
+                    .ins()
+                    .load(F64, mem(), self.frame, self.o.lp_adj as i32);
+                self.each(self.len(dst), &mut |l, i| {
+                    l.acc(c, i, t);
+                    Ok(())
+                })?;
+            }
+            adj::SELECT_ROUTE => {
+                need(3)?;
+                let (dst, cnd, seed) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
+                let (lc, ld, n) = (self.len(cnd), self.len(dst), self.len(seed));
+                self.bcast(oi, o, &[cnd, dst], n)?;
+                let cd = self.cell(oi, o, dst)?;
+                let (cm, sm) = (self.vm(cnd), self.vm(seed));
+                let want = o.aux != 0;
+                self.each(n, &mut |l, i| {
+                    let cv = l.ld(cm, bix(lc, i));
+                    let nz = l.nonzero(cv);
+                    let hit = if want {
+                        nz
+                    } else {
+                        l.b.ins().bxor_imm_u(nz, 1)
+                    };
+                    l.cold_if(hit, false, |l| {
+                        let x = l.ld(sm, i);
+                        l.acc(cd, bix(ld, i), x);
+                        Ok(())
+                    })
+                })?;
+            }
+            adj::UNARY_RULE => self.unary_rule(oi, o)?,
+            adj::BINARY_RULE => self.binary_rule(oi, o)?,
+            adj::TERNARY_RULE => {
+                need(8)?;
+                if o.aux & 0xFFFF != 0 {
+                    return bad(oi, o, "unknown ternary op");
+                }
+                let (a, b, c) = (self.m.input(o, 3), self.m.input(o, 4), self.m.input(o, 5));
+                let seed = self.m.input(o, 7);
+                let n = self.len(seed);
+                self.bcast(oi, o, &[a, b, c], n)?;
+                let (la, lb, lc) = (self.len(a), self.len(b), self.len(c));
+                let mut cells = [None; 3];
+                for (k, cell) in cells.iter_mut().enumerate() {
+                    if (o.aux >> (16 + k)) & 1 != 0 {
+                        let d = self.m.input(o, k);
+                        self.bcast(oi, o, &[d], n)?;
+                        *cell = Some(self.cell(oi, o, d)?);
+                    }
+                }
+                let (am, bm, sm) = (self.vm(a), self.vm(b), self.vm(seed));
+                self.each(n, &mut |l, i| {
+                    let t = l.ld(sm, i);
+                    let (ia, ib) = (bix(la, i), bix(lb, i));
+                    if let Some(ca) = cells[0] {
+                        let bv = l.ld(bm, ib);
+                        let x = l.b.ins().fmul(t, bv);
+                        l.acc(ca, ia, x);
+                    }
+                    if let Some(cb) = cells[1] {
+                        let av = l.ld(am, ia);
+                        let x = l.b.ins().fmul(t, av);
+                        l.acc(cb, ib, x);
+                    }
+                    if let Some(cc) = cells[2] {
+                        l.acc(cc, bix(lc, i), t);
+                    }
+                    Ok(())
+                })?;
+            }
+            adj::REDUCE_RULE => {
+                need(4)?;
+                let (dst, x, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
+                let n = self.len(dst);
+                let c = self.cell(oi, o, dst)?;
+                let tm = self.vm(self.m.input(o, 3));
+                let t = self.ld(tm, Ix::C(0));
+                match o.aux as u16 {
+                    REDUCE_SUM if o.aux <= 0xFFFF => {
+                        self.each(n, &mut |l, i| {
+                            l.acc(c, i, t);
+                            Ok(())
+                        })?;
+                    }
+                    REDUCE_MAX | REDUCE_MIN if o.aux <= 0xFFFF => {
+                        if self.len(x) < n {
+                            return bad(oi, o, "input shorter than the cell");
+                        }
+                        let (xm, ym) = (self.vm(x), self.vm(y));
+                        let r = self.ld(ym, Ix::C(0));
+                        let r_nan = self.is_nan(r);
+                        // The first k with x[k] == r, or both NaN.
+                        let done = self.b.create_block();
+                        let nv = self.iconst(n);
+                        let var = self.b.declare_var(I64);
+                        let zero = self.iconst(0);
+                        self.b.def_var(var, zero);
+                        let header = self.b.create_block();
+                        let body = self.b.create_block();
+                        let hit = self.b.create_block();
+                        let next = self.b.create_block();
+                        self.b.ins().jump(header, &[]);
+                        self.b.switch_to_block(header);
+                        let k = self.b.use_var(var);
+                        let go = self.b.ins().icmp(IntCC::SignedLessThan, k, nv);
+                        self.b.ins().brif(go, body, &[], done, &[]);
+                        self.b.switch_to_block(body);
+                        let xv = self.ld(xm, Ix::D(k));
+                        let eq = self.b.ins().fcmp(FloatCC::Equal, xv, r);
+                        let x_nan = self.is_nan(xv);
+                        let both = self.b.ins().band(x_nan, r_nan);
+                        let m = self.b.ins().bor(eq, both);
+                        self.b.ins().brif(m, hit, &[], next, &[]);
+                        self.b.switch_to_block(hit);
+                        self.acc(c, Ix::D(k), t);
+                        self.b.ins().jump(done, &[]);
+                        self.b.switch_to_block(next);
+                        let k1 = self.b.ins().iadd_imm_s(k, 1);
+                        self.b.def_var(var, k1);
+                        self.b.ins().jump(header, &[]);
+                        self.b.switch_to_block(done);
+                    }
+                    REDUCE_LOG_SUM_EXP if o.aux <= 0xFFFF => {
+                        if self.len(x) < n {
+                            return bad(oi, o, "input shorter than the cell");
+                        }
+                        let (xm, ym) = (self.vm(x), self.vm(y));
+                        self.each(n, &mut |l, i| {
+                            let xv = l.ld(xm, i);
+                            let yv = l.ld(ym, Ix::C(0));
+                            let d = l.b.ins().fsub(xv, yv);
+                            let e = l.call_un(fns::EXP, d);
+                            let v = l.b.ins().fmul(t, e);
+                            l.acc(c, i, v);
+                            Ok(())
+                        })?;
+                    }
+                    _ => return bad(oi, o, format!("unknown reduction {}", o.aux)),
+                }
+            }
+            s => return bad(oi, o, format!("unknown adjoint mode {s}")),
+        }
+        Ok(())
+    }
+
+    fn unary_rule(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_in < 4 {
+            return bad(oi, o, "UnaryRule needs (dst, x, y, seed)");
+        }
+        let (dst, x, y, seed) = (
+            self.m.input(o, 0),
+            self.m.input(o, 1),
+            self.m.input(o, 2),
+            self.m.input(o, 3),
+        );
+        let op_ = o.aux;
+        if op_ >= un::COUNT as u32 {
+            return bad(oi, o, format!("unknown unary op {op_}"));
+        }
+        let op_ = op_ as u16;
+        match op_ {
+            un::LGAMMA => {
+                return unsupported(
+                    oi,
+                    o,
+                    "the lgamma pullback needs digamma, which has no callout",
+                )
+            }
+            un::INV_LOGIT => {
+                return unsupported(
+                    oi,
+                    o,
+                    "the inv_logit pullback needs logistic_slope, which has no callout",
+                )
+            }
+            un::FLOOR | un::CEIL | un::TRUNC | un::ROUND | un::INEG | un::NOT => return Ok(()),
+            _ => {}
+        }
+        let n = self.len(seed);
+        for v in [dst, x, y] {
+            if self.len(v) < n {
+                return bad(oi, o, "operand shorter than the seed");
+            }
+        }
+        let c = self.cell(oi, o, dst)?;
+        let (xm, ym, sm) = (self.vm(x), self.vm(y), self.vm(seed));
+        // kTwoOverSqrtPi (1.12837916709551257390) rounds to this double.
+        const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
+        self.each(n, &mut |l, i| {
+            let t = l.ld(sm, i);
+            let xv = l.ld(xm, i);
+            match op_ {
+                un::NEG => l.dec(c, i, t),
+                un::EXP => {
+                    let yv = l.ld(ym, i);
+                    let v = l.b.ins().fmul(t, yv);
+                    l.acc(c, i, v);
+                }
+                un::LOG => {
+                    let v = l.b.ins().fdiv(t, xv);
+                    l.acc(c, i, v);
+                }
+                un::LOG1P => {
+                    let one = l.fconst(1.0);
+                    let d = l.b.ins().fadd(one, xv);
+                    let v = l.b.ins().fdiv(t, d);
+                    l.acc(c, i, v);
+                }
+                un::EXPM1 => {
+                    let yv = l.ld(ym, i);
+                    let one = l.fconst(1.0);
+                    let d = l.b.ins().fadd(yv, one);
+                    let v = l.b.ins().fmul(t, d);
+                    l.acc(c, i, v);
+                }
+                un::SIN => {
+                    let cs = l.call_un(fns::COS, xv);
+                    let v = l.b.ins().fmul(t, cs);
+                    l.acc(c, i, v);
+                }
+                un::COS => {
+                    let s = l.call_un(fns::SIN, xv);
+                    let ns = l.b.ins().fneg(s);
+                    let v = l.b.ins().fmul(t, ns);
+                    l.acc(c, i, v);
+                }
+                un::TAN => {
+                    let yv = l.ld(ym, i);
+                    let yy = l.b.ins().fmul(yv, yv);
+                    let one = l.fconst(1.0);
+                    let d = l.b.ins().fadd(one, yy);
+                    let v = l.b.ins().fmul(t, d);
+                    l.acc(c, i, v);
+                }
+                un::SQRT => {
+                    let yv = l.ld(ym, i);
+                    let nz = l.nonzero(yv);
+                    l.cold_if(nz, false, |l| {
+                        let two = l.fconst(2.0);
+                        let d = l.b.ins().fmul(two, yv);
+                        let v = l.b.ins().fdiv(t, d);
+                        l.acc(c, i, v);
+                        Ok(())
+                    })?;
+                }
+                un::SQUARE => {
+                    let two = l.fconst(2.0);
+                    let t2 = l.b.ins().fmul(t, two);
+                    let v = l.b.ins().fmul(t2, xv);
+                    l.acc(c, i, v);
+                }
+                un::FABS => {
+                    // fabs_rule: NaN poisons the cell; zero drops the seed.
+                    let nan = l.is_nan(xv);
+                    let z = l.fconst(0.0);
+                    let pos = l.b.ins().fcmp(FloatCC::GreaterThan, xv, z);
+                    let neg = l.b.ins().fcmp(FloatCC::LessThan, xv, z);
+                    let cur = l.ld(c, i);
+                    let plus = l.b.ins().fadd(cur, t);
+                    let minus = l.b.ins().fsub(cur, t);
+                    let qnan = l.fconst(f64::from_bits(0x7FF8_0000_0000_0000));
+                    let r = l.b.ins().select(neg, minus, cur);
+                    let r = l.b.ins().select(pos, plus, r);
+                    let r = l.b.ins().select(nan, qnan, r);
+                    l.st(c, i, r);
+                }
+                un::TANH => {
+                    let ch = l.call_un(fns::COSH, xv);
+                    let d = l.b.ins().fmul(ch, ch);
+                    let v = l.b.ins().fdiv(t, d);
+                    l.acc(c, i, v);
+                }
+                un::SINH => {
+                    let ch = l.call_un(fns::COSH, xv);
+                    let v = l.b.ins().fmul(t, ch);
+                    l.acc(c, i, v);
+                }
+                un::COSH => {
+                    let sh = l.call_un(fns::SINH, xv);
+                    let v = l.b.ins().fmul(t, sh);
+                    l.acc(c, i, v);
+                }
+                un::ATAN => {
+                    let xx = l.b.ins().fmul(xv, xv);
+                    let one = l.fconst(1.0);
+                    let d = l.b.ins().fadd(one, xx);
+                    let v = l.b.ins().fdiv(t, d);
+                    l.acc(c, i, v);
+                }
+                un::ASIN | un::ACOS => {
+                    let xx = l.b.ins().fmul(xv, xv);
+                    let one = l.fconst(1.0);
+                    let d = l.b.ins().fsub(one, xx);
+                    let s = l.b.ins().sqrt(d);
+                    let s = if op_ == un::ACOS {
+                        l.b.ins().fneg(s)
+                    } else {
+                        s
+                    };
+                    let v = l.b.ins().fdiv(t, s);
+                    l.acc(c, i, v);
+                }
+                un::ERF | un::ERFC => {
+                    let k = if op_ == un::ERF {
+                        TWO_OVER_SQRT_PI
+                    } else {
+                        -TWO_OVER_SQRT_PI
+                    };
+                    let kc = l.fconst(k);
+                    let tk = l.b.ins().fmul(t, kc);
+                    let xx = l.b.ins().fmul(xv, xv);
+                    let nxx = l.b.ins().fneg(xx);
+                    let e = l.call_un(fns::EXP, nxx);
+                    let v = l.b.ins().fmul(tk, e);
+                    l.acc(c, i, v);
+                }
+                un::INV => {
+                    let nt = l.b.ins().fneg(t);
+                    let xx = l.b.ins().fmul(xv, xv);
+                    let v = l.b.ins().fdiv(nt, xx);
+                    l.acc(c, i, v);
+                }
+                un::LOGIT => {
+                    let xx = l.b.ins().fmul(xv, xv);
+                    let d = l.b.ins().fsub(xv, xx);
+                    let v = l.b.ins().fdiv(t, d);
+                    l.acc(c, i, v);
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
+    fn binary_rule(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if o.n_in < 6 {
+            return bad(oi, o, "BinaryRule needs (dst_a, dst_b, a, b, y, seed)");
+        }
+        let (da, db, a, b, y, seed) = (
+            self.m.input(o, 0),
+            self.m.input(o, 1),
+            self.m.input(o, 2),
+            self.m.input(o, 3),
+            self.m.input(o, 4),
+            self.m.input(o, 5),
+        );
+        let act_a = (o.aux >> 16) & 1 != 0;
+        let act_b = (o.aux >> 17) & 1 != 0;
+        let bop = (o.aux & 0xFFFF) as u16;
+        if bop >= bin::COUNT {
+            return bad(oi, o, format!("unknown binary op {bop}"));
+        }
+        if !matches!(
+            bop,
+            bin::ADD
+                | bin::SUB
+                | bin::MUL
+                | bin::DIV
+                | bin::POW
+                | bin::FMAX
+                | bin::FMIN
+                | bin::ATAN2
+                | bin::HYPOT
+        ) {
+            return Ok(()); // integer and logical ops have no pullback
+        }
+        let n = self.len(seed);
+        self.bcast(oi, o, &[a, b], n)?;
+        if self.len(y) < n {
+            return bad(oi, o, "result shorter than the seed");
+        }
+        let (la, lb) = (self.len(a), self.len(b));
+        let ca = if act_a {
+            if self.len(da) < la {
+                return bad(oi, o, "cell shorter than its operand");
+            }
+            Some(self.cell(oi, o, da)?)
+        } else {
+            None
+        };
+        let cb = if act_b {
+            if self.len(db) < lb {
+                return bad(oi, o, "cell shorter than its operand");
+            }
+            Some(self.cell(oi, o, db)?)
+        } else {
+            None
+        };
+        let law = o.law;
+        let (am, bm, ym, sm) = (self.vm(a), self.vm(b), self.vm(y), self.vm(seed));
+        self.each(n, &mut |l, i| {
+            let (ia, ib) = (bix(la, i), bix(lb, i));
+            let av = l.ld(am, ia);
+            let bv = l.ld(bm, ib);
+            let t = l.ld(sm, i);
+            // `ra += x` for an inactive side writes a local sink: skip it.
+            let add_a = |l: &mut Self, x: Value| {
+                if let Some(c) = ca {
+                    l.acc(c, ia, x);
+                }
+            };
+            let add_b = |l: &mut Self, x: Value| {
+                if let Some(c) = cb {
+                    l.acc(c, ib, x);
+                }
+            };
+            match bop {
+                bin::ADD => {
+                    add_a(l, t);
+                    add_b(l, t);
+                }
+                bin::SUB => {
+                    add_a(l, t);
+                    if let Some(c) = cb {
+                        l.dec(c, ib, t);
+                    }
+                }
+                bin::MUL => {
+                    let x = l.b.ins().fmul(t, bv);
+                    add_a(l, x);
+                    let x = l.b.ins().fmul(t, av);
+                    add_b(l, x);
+                }
+                bin::DIV => {
+                    let (pa, pb) = if law == DIV_SAFE_GROUPING {
+                        // div_partials: da = u / b; db = -out * da.
+                        let yv = l.ld(ym, i);
+                        let ret = l.b.ins().fdiv(t, bv);
+                        let ny = l.b.ins().fneg(yv);
+                        (ret, l.b.ins().fmul(ny, ret))
+                    } else {
+                        // div_partials_replay.
+                        let da_ = l.b.ins().fdiv(t, bv);
+                        let b2 = l.b.ins().fmul(bv, bv);
+                        let ab2 = l.b.ins().fabs(b2);
+                        let inf = l.fconst(f64::INFINITY);
+                        let fin = l.b.ins().fcmp(FloatCC::LessThan, ab2, inf);
+                        let z = l.fconst(0.0);
+                        let nz = l.b.ins().fcmp(FloatCC::NotEqual, b2, z);
+                        let ok = l.b.ins().band(fin, nz);
+                        let ua = l.b.ins().fmul(t, av);
+                        let nua = l.b.ins().fneg(ua);
+                        let p1 = l.b.ins().fdiv(nua, b2);
+                        let ub = l.b.ins().fdiv(t, bv);
+                        let nub = l.b.ins().fneg(ub);
+                        let ab = l.b.ins().fdiv(av, bv);
+                        let p2 = l.b.ins().fmul(nub, ab);
+                        (da_, l.b.ins().select(ok, p1, p2))
+                    };
+                    add_a(l, pa);
+                    add_b(l, pb);
+                }
+                bin::POW => l.pow_rule(law, t, av, bv, ym, i, ca, ia, cb, ib),
+                bin::FMAX | bin::FMIN => {
+                    let maximum = bop == bin::FMAX;
+                    // extremum_rule: which operand is a var comes from law.
+                    let a_var = law == 0 || law & 1 != 0;
+                    let b_var = law == 0 || law & 2 != 0;
+                    let an = l.is_nan(av);
+                    let bn = l.is_nan(bv);
+                    let both = l.b.ins().band(an, bn);
+                    let cc = match (maximum, a_var && !b_var) {
+                        (true, true) => FloatCC::GreaterThanOrEqual,
+                        (true, false) => FloatCC::GreaterThan,
+                        (false, true) => FloatCC::LessThanOrEqual,
+                        (false, false) => FloatCC::LessThan,
+                    };
+                    let cmp = l.b.ins().fcmp(cc, av, bv);
+                    // a wins: y is NaN, or (x not NaN and the comparison).
+                    let not_an = l.b.ins().bxor_imm_u(an, 1);
+                    let by_cmp = l.b.ins().band(not_an, cmp);
+                    let a_wins = l.b.ins().bor(bn, by_cmp);
+                    let nan_b = l.b.create_block();
+                    let route = l.b.create_block();
+                    let wa = l.b.create_block();
+                    let wb = l.b.create_block();
+                    let done = l.b.create_block();
+                    l.b.ins().brif(both, nan_b, &[], route, &[]);
+                    l.b.switch_to_block(nan_b);
+                    let qnan = l.fconst(f64::from_bits(0x7FF8_0000_0000_0000));
+                    if a_var {
+                        if let Some(c) = ca {
+                            l.st(c, ia, qnan);
+                        }
+                    }
+                    if b_var {
+                        if let Some(c) = cb {
+                            l.st(c, ib, qnan);
+                        }
+                    }
+                    l.b.ins().jump(done, &[]);
+                    l.b.switch_to_block(route);
+                    l.b.ins().brif(a_wins, wa, &[], wb, &[]);
+                    l.b.switch_to_block(wa);
+                    if a_var {
+                        add_a(l, t);
+                    }
+                    l.b.ins().jump(done, &[]);
+                    l.b.switch_to_block(wb);
+                    if b_var {
+                        add_b(l, t);
+                    }
+                    l.b.ins().jump(done, &[]);
+                    l.b.switch_to_block(done);
+                }
+                bin::ATAN2 => {
+                    let aa = l.b.ins().fmul(av, av);
+                    let bb = l.b.ins().fmul(bv, bv);
+                    let d = l.b.ins().fadd(aa, bb);
+                    let tb = l.b.ins().fmul(t, bv);
+                    let x = l.b.ins().fdiv(tb, d);
+                    add_a(l, x);
+                    let nt = l.b.ins().fneg(t);
+                    let ta = l.b.ins().fmul(nt, av);
+                    let x = l.b.ins().fdiv(ta, d);
+                    add_b(l, x);
+                }
+                _ => {
+                    // Hypot.
+                    let yv = l.ld(ym, i);
+                    let ta = l.b.ins().fmul(t, av);
+                    let x = l.b.ins().fdiv(ta, yv);
+                    add_a(l, x);
+                    let tb = l.b.ins().fmul(t, bv);
+                    let x = l.b.ins().fdiv(tb, yv);
+                    add_b(l, x);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// pow_rule(law, t, a, b, y): a zero base takes pow_zero_base_partial
+    /// and leaves b alone.
+    #[allow(clippy::too_many_arguments)]
+    fn pow_rule(
+        &mut self,
+        law: u8,
+        t: Value,
+        av: Value,
+        bv: Value,
+        ym: Mem,
+        i: Ix,
+        ca: Option<Mem>,
+        ia: Ix,
+        cb: Option<Mem>,
+        ib: Ix,
+    ) {
+        let z = self.fconst(0.0);
+        let zero_base = self.b.ins().fcmp(FloatCC::Equal, av, z);
+        let zb = self.b.create_block();
+        let nzb = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(zero_base, zb, &[], nzb, &[]);
+
+        self.b.switch_to_block(zb);
+        if let Some(c) = ca {
+            let p = if law == 0 {
+                // kPowZeroBaseGuarded
+                self.fconst(0.0)
+            } else {
+                let base2 = self.b.ins().fmul(av, av);
+                let nt = self.b.ins().fneg(t);
+                let m1 = self.b.ins().fdiv(nt, base2);
+                let m2 = if law == 2 {
+                    self.fconst(f64::from_bits(0x7FF8_0000_0000_0000))
+                } else {
+                    let two = self.fconst(-2.0);
+                    let num = self.b.ins().fmul(two, t);
+                    let b3 = self.b.ins().fmul(base2, av);
+                    self.b.ins().fdiv(num, b3)
+                };
+                let half = self.fconst(-0.5);
+                let num = self.b.ins().fmul(half, t);
+                let sq = self.b.ins().sqrt(av);
+                let den = self.b.ins().fmul(av, sq);
+                let mh = self.b.ins().fdiv(num, den);
+                let mut r = self.fconst(0.0);
+                for (e, v) in [(-0.5, mh), (-2.0, m2), (-1.0, m1), (1.0, t)] {
+                    let ec = self.fconst(e);
+                    let is = self.b.ins().fcmp(FloatCC::Equal, bv, ec);
+                    r = self.b.ins().select(is, v, r);
+                }
+                r
+            };
+            self.acc(c, ia, p);
+        }
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(nzb);
+        let yv = self.ld(ym, i);
+        let m = self.b.ins().fmul(t, yv);
+        if let Some(c) = ca {
+            let mb = self.b.ins().fmul(m, bv);
+            let x = self.b.ins().fdiv(mb, av);
+            self.acc(c, ia, x);
+        }
+        if let Some(c) = cb {
+            let lg = self.call_un(fns::LOG, av);
+            let x = self.b.ins().fmul(m, lg);
+            self.acc(c, ib, x);
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+}
+
+/// The element of an operand of `l` elements that lane `i` reads.
+fn bix(l: i64, i: Ix) -> Ix {
+    if l == 1 {
+        Ix::C(0)
+    } else {
+        i
+    }
+}

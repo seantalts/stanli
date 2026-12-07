@@ -55,6 +55,12 @@ All these prototypes and code-generation probes were
 A general dynamic-value replacement is
 [deferred](../../../notes/execution/2026-09-28-general-value-program-decision.md).
 Do not recreate a removed backend merely to reduce interpreter counters.
+A Cranelift JIT crate (StanLIR milestone 0B) was built at the user's
+request; nothing in the runtime calls it. It compiles 0A's SLR1 modules
+and matches `InterpRunner` bit for bit on the cases tested. On a fused GLM
+loop it matches a scalar reference bit for bit but runs about 4–5× slower
+than clang, because it keeps every value in memory
+([results](../../../notes/execution/2026-12-06-stanlir-jit-crate.md)).
 
 Dynamic storage, general call frames/recursion, some active-density solver
 inputs, and preparation/initialization remain distinct contracts. Verify exact
