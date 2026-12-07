@@ -133,6 +133,13 @@ class RunnerBackend {
   // The forward-only generated-quantities function.
   virtual void write_array(const double* in, double* out, WaRng* rng) = 0;
   virtual void set_print_sink(std::string* sink) = 0;
+  // A callback's outputs and Jacobian d out / d in, row-major (n_outputs x
+  // n_inputs), from one forward and one reverse sweep per output. Returns
+  // false when the backend leaves that to forward and reverse.
+  virtual bool jacobian(const double* in, double* out, double* jac) {
+    (void)in, (void)out, (void)jac;
+    return false;
+  }
 };
 
 // A JIT backend registers a factory. It returns null to decline a program,

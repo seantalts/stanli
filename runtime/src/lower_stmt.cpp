@@ -1089,6 +1089,10 @@ void Lowering::emit_island(const std::shared_ptr<SlrIsland>& island,
     off += len;
   }
 }
+bool Lowering::runtime_if(const mir::Stmt& s) {
+  return s.kind == mir::Stmt::IfElse && !has_loop_control(s) &&
+         !try_eval_pure(s.cond);
+}
 // `if (<not known while building the graph>) ... else ...`
 void Lowering::lower_runtime_ifelse(const mir::Stmt& s) {
   if (structured_unroll_depth > 0) throw SpecializationRefused{};

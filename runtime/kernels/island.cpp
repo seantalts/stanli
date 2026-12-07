@@ -38,10 +38,16 @@ struct IslandRun : KernelState {
   std::vector<double> in;
   std::vector<double> out;
   std::vector<double> adj;
+  // The program's input and output counts, summed once.
+  int64_t n_in = 0, n_out = 0;
   bool ran_forward = false;
 
   ir::StanLirRunner& get(const SlrIsland& island) {
-    if (!runner) runner.emplace(island.program);
+    if (!runner) {
+      runner.emplace(island.program);
+      n_in = island.program->n_inputs();
+      n_out = island.program->n_outputs();
+    }
     return *runner;
   }
 };
@@ -72,7 +78,7 @@ void island_fwd(KernelCtx& ctx) {
   if (!run) throw std::logic_error("OP_ISLAND: no kernel state");
   ir::StanLirRunner& runner = run->get(island);
   gather_inputs(island, ctx, run->in);
-  const int64_t n_out = program.n_outputs();
+  const int64_t n_out = run->n_out;
   double* out = ctx.out.data;
   run->ran_forward = false;
   double lp = 0.0;
@@ -95,35 +101,37 @@ void island_fwd(KernelCtx& ctx) {
 // Whether two inputs that receive an adjoint share storage, so that the
 // adjoint of one cannot be continued separately from the other's.
 bool inputs_alias(const SlrIsland& island, const KernelCtx& ctx) {
-  struct Span {
-    uintptr_t lo, hi;
+  const auto span = [&](size_t k, uintptr_t* lo, uintptr_t* hi) {
+    const SlrIsland::Input& in = island.ins[k];
+    const Desc& d = ctx.in_adj[in.input];
+    if (!d.data || in.len == 0) return false;
+    *lo = reinterpret_cast<uintptr_t>(d.data + in.offset);
+    *hi = *lo + (uintptr_t)in.len * sizeof(double);
+    return true;
   };
-  std::vector<Span> spans;
-  for (const auto& k : island.ins) {
-    const Desc& d = ctx.in_adj[k.input];
-    if (!d.data || k.len == 0) continue;
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(d.data + k.offset);
-    spans.push_back({lo, lo + (uintptr_t)k.len * sizeof(double)});
+  for (size_t i = 0; i < island.ins.size(); ++i) {
+    uintptr_t ilo, ihi;
+    if (!span(i, &ilo, &ihi)) continue;
+    for (size_t j = 0; j < i; ++j) {
+      uintptr_t jlo, jhi;
+      if (span(j, &jlo, &jhi) && ilo < jhi && jlo < ihi) return true;
+    }
   }
-  for (size_t i = 0; i < spans.size(); ++i)
-    for (size_t j = 0; j < i; ++j)
-      if (spans[i].lo < spans[j].hi && spans[j].lo < spans[i].hi) return true;
   return false;
 }
 
 void island_bwd(KernelCtx& ctx) {
   const SlrIsland& island = payload(ctx.udata);
-  const ir::StanLirProgram& program = *island.program;
   auto* run = static_cast<IslandRun*>(ctx.state);
   if (!run || !run->ran_forward) return;  // a value-only forward
   ir::StanLirRunner& runner = *run->runner;
   run->ran_forward = false;
-  const int64_t n_out = program.n_outputs();
+  const int64_t n_out = run->n_out;
   const double* seeds = ctx.out_adj_vec.data;
   double scalar_seed[2] = {ctx.out_adj, 0.0};
-  if (!seeds && island.out_len() == 1) seeds = scalar_seed;
+  if (!seeds && n_out + (island.target_out ? 1 : 0) == 1) seeds = scalar_seed;
   const double lp_adj = island.target_out && seeds ? seeds[n_out] : 0.0;
-  run->adj.assign((size_t)program.n_inputs(), 0.0);
+  run->adj.assign((size_t)run->n_in, 0.0);
   const bool alias = inputs_alias(island, ctx);
   if (!alias) {
     int64_t at = 0;

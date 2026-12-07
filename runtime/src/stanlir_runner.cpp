@@ -186,6 +186,14 @@ class InterpBackend final : public RunnerBackend {
     interp_.set_print_sink(sink);
   }
 
+  bool jacobian(const double* in, double* out, double* jac) override {
+    if (program_->ad.fwd_fn == kNone || program_->ad.bwd_fn == kNone)
+      throw std::logic_error("StanLIR: the program has no gradient function");
+    on_run();
+    interp_.callback_jacobian(in, out, jac);
+    return true;
+  }
+
  private:
   // Counts a run of the program, and attaches its compiled code once there
   // is some. Reverse sweeps follow a forward, so only forwards count.
@@ -232,6 +240,7 @@ StanLirRunner::StanLirRunner(std::shared_ptr<const StanLirProgram> program,
 
 void StanLirRunner::callback_jacobian(const double* in, double* out,
                                       double* jac) {
+  if (backend_->jacobian(in, out, jac)) return;
   const int64_t n_in = program_->n_inputs();
   const int64_t n_out = program_->n_outputs();
   callback_forward(in, out);

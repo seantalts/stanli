@@ -2072,6 +2072,50 @@ void test_large_function() {
   }
 }
 
+// Straight-line code far past one chunk's instruction budget compiles to
+// several chunk functions. A tape push in the first chunk is popped in the
+// last, and a kernel that throws from inside a chunk fails the entry.
+void test_chunks() {
+  Slr1Builder b;
+  const uint32_t fwd = b.begin_function();
+  TSite thrower;
+  thrower.forward = k_throw;
+  const uint32_t st = b.add_site(thrower);
+  uint32_t acc = b.arg(scalar(), 0);
+  const uint32_t c = b.arg(scalar(), 1);
+  b.emit(kTapePushF64, 0, {acc}, {});
+  for (int k = 0; k < 1200; ++k)
+    acc = b.binary(k % 3 == 0 ? bMul : bAdd, acc, k % 2 ? c : b.konst(k));
+  const uint32_t popped = b.value(scalar());
+  b.emit(kTapePopF64, 0, {}, {popped});
+  const uint32_t thr = b.begin_function();
+  uint32_t a2 = b.arg(scalar(), 0);
+  for (int k = 0; k < 1200; ++k) a2 = b.binary(bAdd, a2, b.konst(k));
+  b.emit(kCallKernel, 0, {a2}, {b.value(scalar())}, st);
+  for (int k = 0; k < 1200; ++k) a2 = b.binary(bMul, a2, b.konst(0.5));
+  b.entries[STANLI_JIT_ENTRY_FWD] = fwd;
+  b.entries[STANLI_JIT_ENTRY_WRITE_ARRAY] = thr;
+  double want = 1.25;
+  for (int k = 0; k < 1200; ++k) {
+    const double r = k % 2 ? 0.75 : (double)k;
+    want = k % 3 == 0 ? want * r : want + r;
+  }
+  for (uint32_t lvl = 0; lvl <= 2; ++lvl) {
+    Jit j;
+    CHECK_EQ_I(compile(j, b.serialize(), STANLI_JIT_FLAG_VERIFY_IR, lvl), 0);
+    if (j.rc != 0) continue;
+    Machine m(b);
+    m.set_data({1.25, 0.75});
+    m.reset();
+    CHECK_EQ_I(run(j, m), 0);
+    CHECK_BITS(m.v(acc), want);
+    CHECK_BITS(m.v(popped), 1.25);
+    CHECK_EQ_I(m.f.f64_top, 0);
+    m.reset();
+    CHECK_EQ_I(run(j, m, STANLI_JIT_ENTRY_WRITE_ARRAY), 1);
+  }
+}
+
 void test_guards() {
   struct Case {
     std::function<void(Slr1Builder&)> build;
@@ -3136,6 +3180,7 @@ int main(int argc, char** argv) {
   test_site_fast_paths();
   test_empty_output_adjoint();
   test_large_function();
+  test_chunks();
   test_guards();
   test_tape();
   test_containers();

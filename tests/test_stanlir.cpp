@@ -629,7 +629,35 @@ void test_static_var_activity() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Select keeps a -0.0 adjoint on the untaken arm.
+// 6. Select routes the adjoint to the taken arm: the untaken arm gets zero,
+// even from an infinite seed (a mask times inf would be NaN). The sign of
+// a zero adjoint is not part of the contract.
+
+// expm1's rule reads x where y <= -0.5 (exp(x) there, y + 1 elsewhere), so
+// the reverse sweep needs each iteration's x, not only its y.
+void test_expm1_pullback_reads_x() {
+  auto M = make([&](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto c = b.for_loop(
+        b.constant_i32(0), b.constant_i32(2), {th},  // three trips
+        [&](ValueId, const std::vector<ValueId>& c) {
+          return std::vector<ValueId>{b.binary(
+              BinaryOp::Sub, b.unary(UnaryOp::Expm1, c[0]), b.constant(1.0))};
+        });
+    b.target_add(c[0]);
+  });
+  auto r = runner(*M);
+  double x = -2.0, want_g = 1.0;
+  for (int i = 0; i < 3; ++i) {
+    want_g *= std::exp(x);
+    x = std::expm1(x) - 1.0;
+  }
+  double lp = 0;
+  std::vector<double> g = gradient(*r, {-2.0}, &lp);
+  expect_ulp("expm1 chain lp", lp, x, 0);
+  expect_ulp("expm1 chain gradient", g[0], want_g, 4);
+  check_fd("expm1 chain", *r, {-2.0});
+}
 
 void test_select_negative_zero() {
   for (int taken = 0; taken < 2; ++taken) {
@@ -650,11 +678,19 @@ void test_select_negative_zero() {
     r->callback_backward(seeds, g);
     if (taken) {
       expect_eq("taken arm a", g[0], 1.0);
-      expect_true("untaken arm b keeps -0.0", std::signbit(g[1]) && g[1] == 0);
+      expect_true("untaken arm b is zero", g[1] == 0);
     } else {
       expect_eq("untaken arm a", g[0], 0.0);
       expect_eq("taken arm b", g[1], 1.0);
     }
+    const double inf = std::numeric_limits<double>::infinity();
+    const double inf_seeds[2] = {inf, 0.0};
+    r->callback_forward(p, out);
+    r->callback_backward(inf_seeds, g);
+    expect_true("an infinite seed leaves the untaken arm zero",
+                taken ? g[1] == 0 : g[0] == 0);
+    expect_true("an infinite seed reaches the taken arm",
+                taken ? g[0] == inf : g[1] == inf);
   }
 }
 
@@ -1097,6 +1133,7 @@ int main() {
       {"reentrant_nested_frame", test_reentrant_nested_frame},
       {"errors", test_errors},
       {"static_var_activity", test_static_var_activity},
+      {"expm1_pullback_reads_x", test_expm1_pullback_reads_x},
       {"select_negative_zero", test_select_negative_zero},
       {"duplicate_indices", test_duplicate_indices},
       {"kernel_scratch_in_loop", test_kernel_scratch_in_loop},

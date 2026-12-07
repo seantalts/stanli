@@ -69,16 +69,7 @@ class CallbackRunner {
   // written to jac + r * n_inputs. Inputs that `want` leaves out are not
   // read back, so their entries are unspecified.
   void jacobian(double* f, double* jac) {
-    ir::StanLirRunner& r = runner();
-    const int64_t n_in = program_->n_inputs();
-    const int64_t n_out = program_->n_outputs();
-    r.callback_forward(in.data(), f);
-    seed.assign((size_t)n_out, 0.0);
-    for (int64_t row = 0; row < n_out; ++row) {
-      seed[(size_t)row] = 1.0;
-      r.callback_backward(seed.data(), jac + row * n_in);
-      seed[(size_t)row] = 0.0;
-    }
+    runner().callback_jacobian(in.data(), f, jac);
   }
 
  private:

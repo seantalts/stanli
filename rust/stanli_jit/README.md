@@ -151,10 +151,11 @@ The differential tests should allow for these:
   `stanli_jit_available()` maps a page, writes a function that returns 42,
   and runs it. It caches the answer until the process forks.
 - **Fork.** A `pthread_atfork` child handler advances an epoch.
-  `stanli_jit_exec_run` compares the installation's epoch and process id
-  with the current ones and returns `STANLI_JIT_EXEC_ERR_FORKED` after a
-  fork. The pid check also catches a fork that skipped the atfork
-  handlers. The child installs the `stanli_jit_code` again; it never unmaps
+  `stanli_jit_exec_run` compares the installation's epoch with the current
+  one and returns `STANLI_JIT_EXEC_ERR_FORKED` after a fork. It compares
+  the process id too only when registering the handler failed, because
+  `getpid` is a system call on macOS. A raw `clone` that skips the atfork
+  handlers is therefore not detected when the handler is registered. The child installs the `stanli_jit_code` again; it never unmaps
   the parent's mapping.
 - **Caps.** `STANLI_JIT_MAX_IR_BYTES` bounds the input, and the crate
   refuses more than 256 MiB of generated code.

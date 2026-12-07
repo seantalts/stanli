@@ -373,10 +373,12 @@ pub unsafe extern "C" fn stanli_jit_exec_run(
             return EXEC_ERR_NO_ENTRY;
         }
         // The generated code cannot panic, and the callouts that it makes
-        // are noexcept C functions.
-        let f: extern "C" fn(*mut u8) -> i32 =
-            unsafe { std::mem::transmute(e.mem.ptr().add(off as usize)) };
-        f(frame)
+        // are noexcept C functions. Its second argument is the code's base
+        // address, where it finds its chunks (lower::compile).
+        let base = e.mem.ptr();
+        let f: extern "C" fn(*mut u8, *const u8) -> i32 =
+            unsafe { std::mem::transmute(base.add(off as usize)) };
+        f(frame, base)
     })
 }
 

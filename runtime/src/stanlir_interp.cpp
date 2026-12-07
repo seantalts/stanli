@@ -286,7 +286,7 @@ double unary_value(UnaryOp op, uint32_t aux, double x) {
     case UnaryOp::Log:
       return std::log(x);
     case UnaryOp::Log1p:
-      return std::log1p(x);
+      return aux == kLog1pChecked ? stan::math::log1p(x) : std::log1p(x);
     case UnaryOp::Expm1:
       return std::expm1(x);
     case UnaryOp::Sin:
@@ -1446,8 +1446,22 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before running");
   vals_.assign((size_t)m.n_vals, 0.0);
-  if (ad.bwd_fn != kNone)
-    adj_.assign((size_t)m.functions[ad.bwd_fn].n_adj, 0.0);
+  if (ad.bwd_fn != kNone) {
+    const Function& bwd = m.functions[ad.bwd_fn];
+    adj_.assign((size_t)bwd.n_adj, 0.0);
+    const auto cells = [&](const std::vector<ValueId>& vs) {
+      std::vector<CellAt> out;
+      for (ValueId v : vs) {
+        const uint32_t c =
+            v.v < bwd.val_to_adj_cell.size() ? bwd.val_to_adj_cell[v.v] : kNone;
+        out.push_back({c == kNone ? -1 : (int64_t)bwd.adj_cell_offset[c],
+                       m.type(v).size()});
+      }
+      return out;
+    };
+    param_cells_ = cells(m.functions[ad.fwd_fn].params);
+    result_cells_ = cells(m.functions[ad.fwd_fn].results);
+  }
   ctxs_.resize(m.sites.size());
   states_.resize(m.sites.size());
   state_ptrs_.assign(m.sites.size(), nullptr);
@@ -1513,7 +1527,9 @@ void InterpRunner::prepare(int32_t mode, bool values_only) {
   frame_.tape.reset();
   frame_.lp = 0.0;
   frame_.reverse_ready = false;
-  frame_.exception = nullptr;
+  // Cleared only when set: releasing an exception_ptr costs a call even
+  // when it is empty.
+  if (frame_.exception) frame_.exception = nullptr;
   frame_.mode = mode;
   eval_.values_only = values_only;
   eval_.no_reverse = values_only;
@@ -1521,11 +1537,22 @@ void InterpRunner::prepare(int32_t mode, bool values_only) {
   eval_.wa_rng = nullptr;
 }
 
+namespace {
+// Callbacks copy a few scalars per call, where a call to memcpy costs more
+// than the copy.
+inline void copy_values(double* dst, const double* src, int64_t n) {
+  if (n <= 4) {
+    for (int64_t k = 0; k < n; ++k) dst[k] = src[k];
+  } else {
+    std::memcpy(dst, src, (size_t)n * sizeof(double));
+  }
+}
+}  // namespace
+
 void InterpRunner::load_params(const Function& fn, const double* params) {
   for (ValueId p : fn.params) {
     const int64_t len = m_.type(p).size();
-    std::memcpy(vals_.data() + m_.val_offset[p.v], params,
-                (size_t)len * sizeof(double));
+    copy_values(vals_.data() + m_.val_offset[p.v], params, len);
     params += len;
   }
 }
@@ -1561,7 +1588,6 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
   if (!frame_.reverse_ready)
     throw std::logic_error(
         "StanLIR: a reverse sweep needs a successful forward first");
-  const Function& fwd = m_.functions[ad_.fwd_fn];
   const Function& bwd = m_.functions[ad_.bwd_fn];
   std::fill(adj_.begin(), adj_.end(), 0.0);
   if (bwd.multi_sweep)
@@ -1570,49 +1596,36 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
     frame_.reverse_ready = false;
   frame_.lp_adj = lp_adj;
   frame_.mode = 0;
-  std::vector<bool> seen(bwd.n_adj_cells, false);
+  // adj_ is zero here, so each seed adds to its cell: a cell that several
+  // parameters or results share gets their sum, in this order.
   if (continue_params) {
     // The parameters' adjoints so far come first: everything this sweep
     // adds to them happens after them, as in the caller's own order.
     const double* start = grad;
-    for (ValueId p : fwd.params) {
-      const int64_t len = m_.type(p).size();
-      const uint32_t cell =
-          p.v < bwd.val_to_adj_cell.size() ? bwd.val_to_adj_cell[p.v] : kNone;
-      if (cell != kNone) {
-        double* c = adj_.data() + bwd.adj_cell_offset[cell];
-        for (int64_t k = 0; k < len; ++k)
-          c[k] = seen[cell] ? c[k] + start[k] : start[k];
-        seen[cell] = true;
+    for (const CellAt& p : param_cells_) {
+      if (p.off >= 0) {
+        double* c = adj_.data() + p.off;
+        for (int64_t k = 0; k < p.len; ++k) c[k] += start[k];
       }
-      start += len;
+      start += p.len;
     }
   }
   if (seeds) {
-    for (ValueId r : fwd.results) {
-      const int64_t len = m_.type(r).size();
-      const uint32_t cell =
-          r.v < bwd.val_to_adj_cell.size() ? bwd.val_to_adj_cell[r.v] : kNone;
-      if (cell != kNone) {
-        double* c = adj_.data() + bwd.adj_cell_offset[cell];
-        for (int64_t k = 0; k < len; ++k)
-          c[k] = seen[cell] ? c[k] + seeds[k] : seeds[k];
-        seen[cell] = true;
+    for (const CellAt& r : result_cells_) {
+      if (r.off >= 0) {
+        double* c = adj_.data() + r.off;
+        for (int64_t k = 0; k < r.len; ++k) c[k] += seeds[k];
       }
-      seeds += len;
+      seeds += r.len;
     }
   }
   run_or_throw(ad_.bwd_fn);
-  for (ValueId p : fwd.params) {
-    const int64_t len = m_.type(p).size();
-    const uint32_t cell =
-        p.v < bwd.val_to_adj_cell.size() ? bwd.val_to_adj_cell[p.v] : kNone;
-    for (int64_t k = 0; k < len; ++k)
-      grad[k] = cell != kNone
-                    ? adj_[(size_t)bwd.adj_cell_offset[cell] + (size_t)k]
-                : continue_params ? grad[k]
-                                  : 0.0;
-    grad += len;
+  for (const CellAt& p : param_cells_) {
+    if (p.off >= 0)
+      std::memcpy(grad, adj_.data() + p.off, (size_t)p.len * sizeof(double));
+    else if (!continue_params)
+      std::fill(grad, grad + p.len, 0.0);
+    grad += p.len;
   }
 }
 
@@ -1666,14 +1679,46 @@ void InterpRunner::callback_forward(const double* params, double* results) {
   forward(params);
   for (ValueId r : m_.functions[ad_.fwd_fn].results) {
     const int64_t len = m_.type(r).size();
-    std::memcpy(results, vals_.data() + m_.val_offset[r.v],
-                (size_t)len * sizeof(double));
+    copy_values(results, vals_.data() + m_.val_offset[r.v], len);
     results += len;
   }
 }
 
 void InterpRunner::callback_backward(const double* seeds, double* grad) {
   run_backward(seeds, 0.0, grad);
+}
+
+void InterpRunner::callback_jacobian(const double* params, double* results,
+                                     double* jac) {
+  callback_forward(params, results);
+  const Function& bwd = m_.functions[ad_.bwd_fn];
+  int64_t width = 0;
+  for (const CellAt& p : param_cells_) width += p.len;
+  // One sweep per output, as run_backward(e_r) runs it: adj_ starts at
+  // zero and the output's cell holds the seed 1.
+  for (const CellAt& r : result_cells_) {
+    for (int64_t k = 0; k < r.len; ++k) {
+      if (!frame_.reverse_ready)
+        throw std::logic_error(
+            "StanLIR: a reverse sweep needs a successful forward first");
+      std::fill(adj_.begin(), adj_.end(), 0.0);
+      if (bwd.multi_sweep)
+        frame_.tape.rewind_cursors();
+      else
+        frame_.reverse_ready = false;
+      frame_.lp_adj = 0.0;
+      frame_.mode = 0;
+      if (r.off >= 0) adj_[(size_t)(r.off + k)] = 1.0;
+      run_or_throw(ad_.bwd_fn);
+      double* row = jac;
+      for (const CellAt& p : param_cells_) {
+        for (int64_t j = 0; j < p.len; ++j)
+          row[j] = p.off >= 0 ? adj_[(size_t)(p.off + j)] : 0.0;
+        row += p.len;
+      }
+      jac += width;
+    }
+  }
 }
 
 }  // namespace ir

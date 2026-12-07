@@ -22,12 +22,15 @@
 //! until it is reinstalled. A mapping from an older epoch is never unmapped:
 //! the child leaves it alone.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Once;
 
 /// Advanced in the child of every `fork()`.
 static FORK_EPOCH: AtomicU64 = AtomicU64::new(0);
 static ATFORK: Once = Once::new();
+/// Whether the atfork handler is registered, so that the epoch alone
+/// detects a fork.
+static ATFORK_OK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
 extern "C" fn on_fork_child() {
@@ -41,15 +44,17 @@ pub fn ensure_fork_tracking() {
         unsafe {
             // A failure leaves the epoch fixed. The pid check below still
             // catches a fork in that case.
-            libc::pthread_atfork(None, None, Some(on_fork_child));
+            if libc::pthread_atfork(None, None, Some(on_fork_child)) == 0 {
+                ATFORK_OK.store(true, Ordering::Release);
+            }
         }
     });
 }
 
 /// Current fork epoch and process id. A mapping is valid only while both
 /// match. The epoch catches every fork that runs the atfork handlers; the
-/// pid also catches one that does not (for example a raw clone), and the
-/// case where registering the handler failed.
+/// pid catches a fork when registering the handler failed (see
+/// `Origin::is_current`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Origin {
     epoch: u64,
@@ -81,9 +86,13 @@ pub fn same_epoch(o: &Origin) -> bool {
 }
 
 impl Origin {
-    /// The full check, run on every call into generated code: epoch and pid.
+    /// The check run on every call into generated code. With the atfork
+    /// handler registered, every `fork()` advances the epoch, so one atomic
+    /// load decides; `getpid` is a system call on macOS and costs more than
+    /// a small callback. Without the handler the pid decides as well.
+    #[inline]
     pub fn is_current(&self) -> bool {
-        same_epoch(self) && self.pid == current_pid()
+        same_epoch(self) && (ATFORK_OK.load(Ordering::Relaxed) || self.pid == current_pid())
     }
 }
 

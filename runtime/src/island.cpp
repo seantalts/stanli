@@ -20,13 +20,19 @@
 // or dynamic lengths, an in-place update, an op whose primal CSE shares
 // (cse.cpp), or an op producing a target term (terms stay graph-visible).
 //
-// The register machine that the carver used to compile runs into is gone,
-// and with it the cost model that priced an island against its ops: every
-// op of an outlined run still dispatches its own kernel, so the pass has no
-// speed to offer yet. It therefore carves only under STANLI_ISLAND_ALWAYS=1,
-// which tests use to exercise the outlining; a cost model returns with
-// native StanLIR ops for the scalar vocabulary. STANLI_NO_ISLAND=1 turns the
-// pass off even then.
+// A run carves when every op in it lowers to native StanLIR ops
+// (ir::graph_op_is_native: scalar arithmetic and constant-index element
+// reads and writes), which generated code then runs inline, and when it is
+// at least kMinNativeIslandOps long. Below that the island's fixed cost per
+// gradient (gathering its inputs, a forward and a reverse call into the
+// runner) exceeds what the graph spends dispatching the ops: about 5 ns per
+// scalar op and sweep pair in the graph against about 1 ns inline. An
+// in-place element write (OP_SET_INDEX_INPLACE) joins a run when the run
+// itself produced the vector, so the island never writes into a live-in.
+//
+// STANLI_ISLAND_ALWAYS=1 carves every outlinable run of kMinIslandOps or
+// more instead, with a kernel call for each op that is not native; tests
+// use it to exercise the outlining. STANLI_NO_ISLAND=1 turns the pass off.
 #include <stanli/debug_switch.hpp>
 #include <stanli/island.hpp>
 
@@ -46,6 +52,7 @@ namespace stanli {
 namespace {
 
 constexpr size_t kMinIslandOps = 4;
+constexpr size_t kMinNativeIslandOps = 32;
 constexpr size_t kOpInputs = sizeof(Op::in) / sizeof(Op::in[0]);
 
 bool is_propto_op(const Op& op) {
@@ -54,6 +61,24 @@ bool is_propto_op(const Op& op) {
   if (op.opcode == OP_WIENER_PACKED_LPDF)
     return op.n_idata > 3 && op.idata[3] != 0;
   return false;
+}
+
+bool native_op(const Graph& g, const Op& op) {
+  if (op.out < 0 || op.out2 >= 0) return false;
+  std::vector<int64_t> lens;
+  for (int j = 0; j < op.n_in; ++j) {
+    if (op.in[j] < 0) return false;
+    lens.push_back(g.slots[(size_t)op.in[j]].len);
+  }
+  return ir::graph_op_is_native(
+      op.opcode, op.variant, lens, g.slots[(size_t)op.out].len,
+      std::vector<int32_t>(op.idata, op.idata + op.n_idata));
+}
+
+// An element write that updates its own input slot.
+bool inplace_write(const Op& op) {
+  return op.opcode == OP_SET_INDEX_INPLACE && op.n_in == 2 &&
+         op.in[0] == op.out;
 }
 
 bool outlinable(const Graph& g, const Op& op) {
@@ -76,23 +101,41 @@ bool outlinable(const Graph& g, const Op& op) {
   }
   if (op.opcode == OP_NONE_ || find_kernel(op.opcode) == nullptr) return false;
   if (is_effectful_op(op.opcode) || is_propto_op(op)) return false;
+  const bool inplace = inplace_write(op) && native_op(g, op);
   for (int j = 0; j < op.n_in; ++j)
-    if (op.in[j] < 0 || op.in[j] == op.out) return false;
+    if (op.in[j] < 0 || (op.in[j] == op.out && !inplace)) return false;
   return g.slots[(size_t)op.out].len >= 1;
 }
 
 struct Carver {
   Graph& g;
+  // STANLI_ISLAND_ALWAYS: carve kernel calls too (see the file comment).
+  bool always = false;
   std::unordered_set<int> term_set;
   std::unordered_set<int> pinned;
   std::unordered_map<int, size_t> last_use;
   std::vector<char> slot_active;
+  // Slots that a fill sets and no op writes: constant data, which an
+  // island reads from its program instead of taking as a live-in.
+  std::unordered_map<int, const std::vector<double>*> constant;
   std::vector<Op> result;
   int carved = 0;
 
-  Carver(Graph& graph, const std::vector<int>& target_terms,
+  Carver(Graph& graph,
+         const std::vector<std::pair<int, std::vector<double>>>& fills,
+         const std::vector<int>& target_terms,
          const std::vector<int>& extra_roots)
       : g(graph), term_set(target_terms.begin(), target_terms.end()) {
+    std::unordered_set<int> written;
+    for (const Op& op : g.ops) {
+      written.insert(op.out);
+      written.insert(op.out2);
+    }
+    for (const auto& [s, values] : fills)
+      if (s >= 0 && (size_t)s < g.slots.size() &&
+          !g.slots[(size_t)s].is_param && !written.count(s) &&
+          (int64_t)values.size() == g.slots[(size_t)s].len)
+        constant[s] = &values;
     pinned = term_set;
     pinned.insert(extra_roots.begin(), extra_roots.end());
     for (size_t u = 0; u < g.ops.size(); ++u)
@@ -113,7 +156,8 @@ struct Carver {
   size_t grow(size_t i) const {
     size_t j = i;
     while (j < g.ops.size() && outlinable(g, g.ops[j]) &&
-           term_set.count(g.ops[j].out) == 0)
+           term_set.count(g.ops[j].out) == 0 &&
+           (always || native_op(g, g.ops[j])))
       ++j;
     return j;
   }
@@ -132,23 +176,34 @@ struct Carver {
     std::unordered_set<int> produced;
     std::vector<int> live_ins;
     std::unordered_set<int> in_set;
+    std::vector<std::pair<int, const std::vector<double>*>> constants;
     for (size_t u = i; u < j; ++u) {
       const Op& op = g.ops[u];
       for (int k = 0; k < op.n_in; ++k) {
         const int s = op.in[k];
         if (produced.count(s) || in_set.count(s)) continue;
         in_set.insert(s);
-        live_ins.push_back(s);
+        const auto c = constant.find(s);
+        if (c != constant.end())
+          constants.push_back(*c);
+        else
+          live_ins.push_back(s);
       }
-      if (produced.count(op.out) || in_set.count(op.out)) return false;
+      // An in-place write redefines a slot that the run produced; any
+      // other op defines a fresh one.
+      if (inplace_write(op) ? produced.count(op.out) == 0
+                            : produced.count(op.out) || in_set.count(op.out))
+        return false;
       produced.insert(op.out);
     }
     std::vector<int> live_outs;
+    std::unordered_set<int> out_set;
     for (size_t u = i; u < j; ++u) {
       const int o = g.ops[u].out;
       const auto use = last_use.find(o);
       const bool read_after = use != last_use.end() && use->second >= j;
-      if (read_after || pinned.count(o)) live_outs.push_back(o);
+      if ((read_after || pinned.count(o)) && out_set.insert(o).second)
+        live_outs.push_back(o);
     }
     if (live_outs.empty() || live_ins.empty()) return false;
     // Past Op::in's six inputs, pack_live_ins joins the leading live-ins
@@ -173,6 +228,7 @@ struct Carver {
     ir::GraphRunSpec spec;
     for (const Slot& slot : g.slots) spec.slot_len.push_back(slot.len);
     spec.live_in = live_ins;
+    spec.constants = std::move(constants);
     for (int s : live_ins)
       spec.live_in_active.push_back(slot_active[(size_t)s]);
     spec.live_out = live_outs;
@@ -280,7 +336,8 @@ struct Carver {
     size_t i = 0;
     while (i < g.ops.size()) {
       const size_t j = grow(i);
-      if (j - i >= kMinIslandOps && outline(i, j)) {
+      const size_t min_ops = always ? kMinIslandOps : kMinNativeIslandOps;
+      if (j - i >= min_ops && outline(i, j)) {
         i = j;
         continue;
       }
@@ -295,12 +352,13 @@ struct Carver {
 }  // namespace
 
 int carve_islands(Graph& g,
-                  const std::vector<std::pair<int, std::vector<double>>>&,
+                  const std::vector<std::pair<int, std::vector<double>>>& fills,
                   const std::vector<int>& target_terms,
                   const std::vector<int>& extra_roots) {
-  if (debug_env("STANLI_NO_ISLAND") || !debug_env("STANLI_ISLAND_ALWAYS"))
-    return 0;
-  return Carver(g, target_terms, extra_roots).run();
+  if (debug_env("STANLI_NO_ISLAND")) return 0;
+  Carver carver(g, fills, target_terms, extra_roots);
+  carver.always = debug_env("STANLI_ISLAND_ALWAYS");
+  return carver.run();
 }
 
 }  // namespace stanli

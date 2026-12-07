@@ -3007,9 +3007,30 @@ struct Lowering {
     const ScopeExit leave{[&] { structured_outer_depth -= loop; }};
     return lower_stmt_impl(s);
   }
+  // An if whose condition only the run decides and that holds no break or
+  // continue: lower_stmt_impl compiles it to an island.
+  bool runtime_if(const mir::Stmt& s);
   // Lowers `body` in order up to the first statement that leaves it.
+  // Consecutive runtime ifs become one island that runs them in order, so
+  // the program enters one island instead of one per if.
   Flow lower_stmts(const std::vector<mir::Stmt>& body) {
     for (size_t i = 0; i < body.size();) {
+      size_t j = i;
+      if (!region_current)
+        while (j < body.size() && runtime_if(body[j])) ++j;
+      if (j - i > 1) {
+        mir::Stmt run;
+        run.kind = mir::Stmt::SList;
+        run.body.assign(body.begin() + (std::ptrdiff_t)i,
+                        body.begin() + (std::ptrdiff_t)j);
+        prep.lowered_statements += (int64_t)(j - i);
+        if (bounded_specialization &&
+            (specialization_steps += j - i) > specialization_step_limit)
+          throw SpecializationRefused{};
+        lower_runtime_ifelse(run);
+        i = j;
+        continue;
+      }
       if (const Flow flow = lower_stmt(body[i]); flow != Flow::Next)
         return flow;
       ++i;

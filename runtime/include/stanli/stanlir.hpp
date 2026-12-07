@@ -147,6 +147,10 @@ enum class OpKind : uint16_t {
   Count_
 };
 
+// UnaryOp::Log1p's aux: Stan Math's log1p, which throws a domain error for
+// x < -1. Without it (aux 0) the op is std::log1p.
+inline constexpr uint32_t kLog1pChecked = 1;
+
 enum class UnaryOp : uint16_t {
   Neg,
   Exp,
@@ -275,10 +279,11 @@ inline constexpr uint8_t kReadsA = 1, kReadsB = 2, kReadsY = 4;
 inline uint8_t unary_reads(UnaryOp op) {
   switch (op) {
     case UnaryOp::Exp:
-    case UnaryOp::Expm1:
     case UnaryOp::Tan:
     case UnaryOp::Sqrt:
       return kReadsY;
+    // expm1's rule (the graph's table row) reads x where y <= -0.5.
+    case UnaryOp::Expm1:
     case UnaryOp::InvLogit:
     case UnaryOp::Table:
       return kReadsA | kReadsY;
@@ -750,6 +755,9 @@ class InterpRunner {
   // seed. Multi-sweep pairs allow any number of backward sweeps.
   void callback_forward(const double* params, double* results);
   void callback_backward(const double* seeds, double* grad);
+  // callback_forward, then the Jacobian rows: row r (n_params() wide, at
+  // jac + r * n_params()) from one reverse sweep seeded with output r.
+  void callback_jacobian(const double* params, double* results, double* jac);
   // One reverse sweep seeded with `seeds` on the results (null: zero) and
   // `lp_adj` on the accumulated target; writes the parameter gradient.
   void reverse(const double* seeds, double lp_adj, double* grad);
@@ -784,6 +792,13 @@ class InterpRunner {
   uint32_t wa_fn_;
   std::vector<double> vals_;
   std::vector<double> adj_;
+  // Per parameter and per result of the forward function, in order: its
+  // adjoint cell's offset in adj_ (-1 for none) and its length.
+  struct CellAt {
+    int64_t off;
+    int64_t len;
+  };
+  std::vector<CellAt> param_cells_, result_cells_;
   std::vector<KernelCtx> ctxs_;
   std::vector<std::unique_ptr<KernelState>> states_;
   std::vector<KernelState*> state_ptrs_;

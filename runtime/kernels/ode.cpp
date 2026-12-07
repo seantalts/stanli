@@ -308,7 +308,7 @@ class DirectRkDerivative {
     const ir::CallbackLayout& L = program_.callback;
     const size_t n_y = (size_t)L.n_y;
     const size_t n_th = (size_t)L.n_theta;
-    const int64_t n_in = program_.n_inputs();
+    const int64_t n_in = 1 + L.n_y + L.n_yp + L.n_theta + L.n_xr;
     CallbackRunner& cb = workspace_.callback;
     cb.in.resize((size_t)n_in);
     size_t at = 0;
@@ -326,7 +326,9 @@ class DirectRkDerivative {
         workspace_.J_y[output * n_y + input] = row[1 + input];
     }
     if constexpr (ThetaAutodiff) {
-      workspace_.J_theta.assign(n_y * theta_source_, 0.0);
+      // Columns past n_th stay zero: no call writes them.
+      if (workspace_.J_theta.size() != n_y * theta_source_)
+        workspace_.J_theta.assign(n_y * theta_source_, 0.0);
       for (size_t output = 0; output < n_y; ++output) {
         const double* row = workspace_.jacobian.data() + output * (size_t)n_in;
         for (size_t input = 0; input < n_th; ++input)

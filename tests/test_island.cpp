@@ -279,12 +279,12 @@ static void test_hmm_parity() {
   expect("hmm carved==1", carved == 1);
   // The run swallows the two trailing INDEX ops too (non-term); their
   // outs feed the term LSE2 outside, so they are the live-outs. The fill
-  // slots are live-ins (12 in all), so six CONCAT2 ops pack the first
-  // seven into one input: 6 joins + island + 2 extractions + the LSE2.
-  expect_eq("hmm ops", (int)isl.g.ops.size(), 10);
+  // slots are constants that the island holds, so its inputs are the three
+  // parameters: the island + 2 extractions + the LSE2.
+  expect_eq("hmm ops", (int)isl.g.ops.size(), 4);
   expect("hmm shrank", isl.g.ops.size() < before);
-  expect("hmm island after the joins", isl.g.ops[6].opcode == OP_ISLAND);
-  expect_eq("hmm island inputs", isl.g.ops[6].n_in, 6);
+  expect("hmm island first", isl.g.ops[0].opcode == OP_ISLAND);
+  expect_eq("hmm island inputs", isl.g.ops[0].n_in, 3);
   const std::vector<double> got = run_grad(std::move(isl.g), isl.fills);
   expect("hmm sizes", got.size() == want.size());
   for (size_t i = 0; i < want.size() && i < got.size(); ++i)
@@ -993,7 +993,9 @@ static void test_packed_live_ins() {
 // d(lp)/d(slot-before-region) on top. The producer's backward, which runs
 // later in the reverse sweep, would read the sum and double-count. The
 // extraction gets a fresh slot instead, so this checks the gradient with
-// respect to the producer's own parameter.
+// respect to the producer's own parameter. The carver now lets in-place
+// updates join a run that produced their vector, so here the producer joins
+// the island too, and the gradient check covers that case.
 static void test_live_in_and_out_slot() {
   Graph g;
   Fills fills;
@@ -1036,12 +1038,12 @@ static void test_live_in_and_out_slot() {
   Graph ref = g;
   const std::vector<double> want = run_grad(std::move(ref), fills);
   const int carved = carve_islands(g, fills, terms, {});
-  // An in-place update ends a run, so each lane's four ops carve alone
-  // (the first with the producer) and the updates stay graph ops.
-  expect_eq("liveinout carved", carved, 10);
+  // The run produces vec (REP_VEC), so its in-place updates join it: one
+  // island holds the producer, every lane and every update.
+  expect_eq("liveinout carved", carved, 1);
   int inplace = 0;
   for (const Op& op : g.ops) inplace += op.opcode == OP_SET_INDEX_INPLACE;
-  expect_eq("liveinout updates stay graph ops", inplace, 10);
+  expect_eq("liveinout updates join the island", inplace, 0);
   const std::vector<double> got = run_grad(std::move(g), fills);
   for (size_t i = 0; i < want.size() && i < got.size(); ++i)
     expect_close("liveinout v" + std::to_string(i), got[i], want[i]);
@@ -1131,6 +1133,9 @@ static void test_density_mask_gradient_identical() {
 // region with more live-ins than an op has inputs.
 struct LiveInCensus {
   int islands = 0, live_ins = 0, inactive = 0, packed_mixed = 0, native = 0;
+  // Islands with neither a live-out nor a target term (checks that may
+  // reject), and how many of them have an adjoint program anyway.
+  int checks = 0, checks_with_adjoint = 0;
   size_t adjoint = 0;
   // Each island's plain function: its op kinds and subkinds, in order.
   std::vector<std::vector<int>> forward;
@@ -1163,7 +1168,11 @@ static LiveInCensus live_in_census(const CompiledModel& cm) {
     const ir::StanLirProgram& p = *island.program;
     const ir::Module& m = *p.module;
     ++c.islands;
-    c.native += p.ad.bwd_fn != ir::kNone;
+    // A check runs values only: it has nothing to differentiate.
+    const bool check = p.outs.empty() && !p.has_target;
+    c.checks += check;
+    c.checks_with_adjoint += check && p.ad.bwd_fn != ir::kNone;
+    c.native += p.ad.bwd_fn != ir::kNone || (check && p.plain_fn != ir::kNone);
     if (p.ad.bwd_fn != ir::kNone)
       c.adjoint += function_ops(m, m.functions[p.ad.bwd_fn].body);
     std::map<int, std::pair<bool, bool>> by_input;  // any active, any data
@@ -1418,6 +1427,8 @@ static void test_live_in_activity() {
   const LiveInCensus got = live_in_census(cm);
   expect("live-in activity: islands", got.islands >= 6);
   expect("live-in activity: every island native", got.native == got.islands);
+  expect_eq("live-in activity: check islands run values only",
+            got.checks_with_adjoint, 0);
   expect("live-in activity: data live-ins inactive", got.inactive >= 8);
   expect("live-in activity: parameter live-ins active",
          got.inactive < got.live_ins);

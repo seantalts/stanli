@@ -596,6 +596,9 @@ class Lowerer {
   Val elementwise_unary(UnaryOp op, uint32_t aux, const Val& a, bool integer);
   Val elementwise_binary(BinaryOp op, const Val& a, const Val& b, uint8_t law,
                          bool integer);
+  // pow(a, b) for a var base `a` and a constant exponent that Stan Math
+  // special-cases; nullopt otherwise.
+  std::optional<Val> var_pow(const Val& a, const Val& b);
   Val compare(CmpOp op, const Val& a, const Val& b);
   Val density(const mir::Expr& e, const DensitySpec& spec);
   Val builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec);
@@ -2767,6 +2770,25 @@ Val Lowerer::elementwise_unary(UnaryOp op, uint32_t aux, const Val& a,
   return r;
 }
 
+// Stan Math's pow of a var and a constant exponent returns sqrt, the base,
+// square or inv for 0.5, 1, 2 and -1 (rev/fun/pow.hpp), so these take that
+// function's value and derivative rather than std::pow's. A data base keeps
+// std::pow, which differs from sqrt at -0 and -inf.
+std::optional<Val> Lowerer::var_pow(const Val& a, const Val& b) {
+  if (!b.known || !b.scalar() || !a.scalar() || a.known || a.is_int)
+    return std::nullopt;
+  const double e = b.kv[0];
+  if (e == 1.0) return to_real(a);
+  const UnaryOp u = e == 0.5    ? UnaryOp::Sqrt
+                    : e == 2.0  ? UnaryOp::Square
+                    : e == -1.0 ? UnaryOp::Inv
+                                : UnaryOp::Count_;
+  if (u == UnaryOp::Count_) return std::nullopt;
+  Val s;
+  s.v = b_.unary(u, as_real(a));
+  return s;
+}
+
 Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
                                 uint8_t law, bool integer) {
   if (!a.scalar() && !b.scalar() && a.len != b.len)
@@ -3951,6 +3973,38 @@ Val Lowerer::call(const mir::Expr& e) {
         default:
           break;
       }
+      // Table rows whose value and pullback are a native op's, bit for
+      // bit (unary_value, unary_pullback), lower to that op: generated code
+      // then computes them inline or with one libm call. log1p keeps Stan
+      // Math's domain check (aux kLog1pChecked).
+      switch (op) {
+        case OP_LOG1P:
+          return elementwise_unary(UnaryOp::Log1p, kLog1pChecked, a, false);
+        case OP_EXPM1:
+          return elementwise_unary(UnaryOp::Expm1, 0, a, false);
+        case OP_SIN:
+          return elementwise_unary(UnaryOp::Sin, 0, a, false);
+        case OP_COS:
+          return elementwise_unary(UnaryOp::Cos, 0, a, false);
+        case OP_TAN:
+          return elementwise_unary(UnaryOp::Tan, 0, a, false);
+        case OP_ASIN:
+          return elementwise_unary(UnaryOp::Asin, 0, a, false);
+        case OP_ACOS:
+          return elementwise_unary(UnaryOp::Acos, 0, a, false);
+        case OP_ATAN:
+          return elementwise_unary(UnaryOp::Atan, 0, a, false);
+        case OP_SINH:
+          return elementwise_unary(UnaryOp::Sinh, 0, a, false);
+        case OP_COSH:
+          return elementwise_unary(UnaryOp::Cosh, 0, a, false);
+        case OP_ERF:
+          return elementwise_unary(UnaryOp::Erf, 0, a, false);
+        case OP_ERFC:
+          return elementwise_unary(UnaryOp::Erfc, 0, a, false);
+        default:
+          break;
+      }
       if (is_table_unary(op))
         return elementwise_unary(UnaryOp::Table, op, a, false);
     } else if (e.args.size() == 2) {
@@ -3971,6 +4025,8 @@ Val Lowerer::call(const mir::Expr& e) {
           bop = integer ? BinaryOp::IDiv : BinaryOp::Div;
           break;
         case OP_POW:
+          if (!e.args[0].data_only)
+            if (std::optional<Val> r = var_pow(a, b)) return *r;
           bop = BinaryOp::Pow;
           law = mir::pow_zero_base_law(e.args[0], e.args[1],
                                        !e.args[1].data_only);
@@ -4247,6 +4303,8 @@ Val Lowerer::call(const mir::Expr& e) {
                           *op == BinaryOp::IMul || *op == BinaryOp::IDiv ||
                           *op == BinaryOp::IMod;
       if (int_op && !integer) refuse("integer operator on reals");
+      if (*op == BinaryOp::Pow && !e.args[0].data_only)
+        if (std::optional<Val> r = var_pow(a, b)) return *r;
       return elementwise_binary(*op, a, b, law, int_op);
     }
     refuse("function " + e.name);
@@ -4538,7 +4596,11 @@ LowerResult lower_island_once(
         return refused("body program too large: " + std::to_string(cells) +
                        " value cells");
     }
-    auto p = finish_program(m, L.fn_, !options.in_write_array, false);
+    // A region with no live-out and no target term (a check that may
+    // reject) has no adjoint to carry: its program runs values only.
+    const bool gradient = !options.in_write_array &&
+                          (!results.empty() || has_op(*m, {OpKind::TargetAdd}));
+    auto p = finish_program(m, L.fn_, gradient, false);
     if (options.in_write_array) p->wa_fn = L.fn_;
     p->kind = kind;
     p->ins = L.ins_;
@@ -4935,6 +4997,41 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
   }
 }
 
+bool graph_op_is_native(uint16_t opcode, uint8_t variant,
+                        const std::vector<int64_t>& in_len, int64_t out_len,
+                        const std::vector<int32_t>& idata) {
+  if (variant != 0) return false;
+  const auto all_scalar = [&](size_t n) {
+    if (in_len.size() != n || out_len != 1) return false;
+    for (int64_t len : in_len)
+      if (len != 1) return false;
+    return true;
+  };
+  switch (opcode) {
+    case OP_ADD:
+    case OP_SUB:
+    case OP_MUL:
+      return all_scalar(2);
+    case OP_NEG:
+    case OP_SQUARE:
+    case OP_SQRT:
+    case OP_EXPV:
+    case OP_LOGV:
+      return all_scalar(1);
+    case OP_INDEX:
+      // index_fwd: out = in[idata[0]].
+      return in_len.size() == 1 && out_len == 1 && idata.size() == 1 &&
+             idata[0] >= 0 && idata[0] < in_len[0];
+    case OP_SET_INDEX:
+    case OP_SET_INDEX_INPLACE:
+      // set_index_fwd: out = in[0] with out[idata[0]] = in[1].
+      return in_len.size() == 2 && in_len[1] == 1 && out_len == in_len[0] &&
+             idata.size() == 1 && idata[0] >= 0 && idata[0] < out_len;
+    default:
+      return false;
+  }
+}
+
 LowerResult lower_graph_run(const GraphRunSpec& spec) {
   auto m = std::make_shared<Module>();
   Builder b(*m);
@@ -4956,18 +5053,68 @@ LowerResult lower_graph_run(const GraphRunSpec& spec) {
     ins.push_back(LiveIn{"slot" + std::to_string(s), spec.slot_len[(size_t)s],
                          active, active});
   }
+  for (const auto& [s, values] : spec.constants) {
+    if (!valid_slot(s) || (int64_t)values->size() != spec.slot_len[(size_t)s])
+      return refused("a constant that does not match its slot");
+    slot[(size_t)s] = values->size() == 1 ? b.constant((*values)[0])
+                                          : b.constant_vec(*values);
+  }
   for (const GraphRunOp& op : spec.ops) {
     std::vector<ValueId> args;
     std::vector<int64_t> lens;
     for (int s : op.in) {
       if (!valid_slot(s) || !slot[(size_t)s].valid())
         return refused("an op reads a slot that the run does not define");
-      if (s == op.out || s == op.out2)
-        return refused("an in-place op needs Insert lowering");
       args.push_back(slot[(size_t)s]);
       lens.push_back(spec.slot_len[(size_t)s]);
     }
     if (!valid_slot(op.out)) return refused("an op without an output slot");
+    if (op.out2 < 0 &&
+        graph_op_is_native(op.opcode, op.variant, lens,
+                           spec.slot_len[(size_t)op.out], op.idata)) {
+      // The graph kernels' rules: eltwise_expr.cpp and elementwise.cpp
+      // (index_bwd, set_index_bwd), and the scalar unary rules of
+      // adjoint_rules.hpp, which the StanLIR ops share. An in-place write
+      // is the copying one on SSA values.
+      ValueId y;
+      switch (op.opcode) {
+        case OP_ADD:
+          y = b.binary(BinaryOp::Add, args[0], args[1]);
+          break;
+        case OP_SUB:
+          y = b.binary(BinaryOp::Sub, args[0], args[1]);
+          break;
+        case OP_MUL:
+          y = b.binary(BinaryOp::Mul, args[0], args[1]);
+          break;
+        case OP_NEG:
+          y = b.unary(UnaryOp::Neg, args[0]);
+          break;
+        case OP_SQUARE:
+          y = b.unary(UnaryOp::Square, args[0]);
+          break;
+        case OP_SQRT:
+          y = b.unary(UnaryOp::Sqrt, args[0]);
+          break;
+        case OP_EXPV:
+          y = b.unary(UnaryOp::Exp, args[0]);
+          break;
+        case OP_LOGV:
+          y = b.unary(UnaryOp::Log, args[0]);
+          break;
+        case OP_INDEX:
+          y = b.extract(args[0], {b.constant_i32(op.idata[0])});
+          break;
+        default:  // OP_SET_INDEX, OP_SET_INDEX_INPLACE
+          y = b.insert(args[0], {b.constant_i32(op.idata[0])}, args[1]);
+          break;
+      }
+      slot[(size_t)op.out] = y;
+      continue;
+    }
+    for (int s : op.in)
+      if (s == op.out || s == op.out2)
+        return refused("an in-place op that is not an element write");
     KernelSite site;
     if (!bind_kernel_site(op.opcode, op.variant, lens,
                           spec.slot_len[(size_t)op.out], op.idata, op.udata,

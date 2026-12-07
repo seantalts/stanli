@@ -1425,6 +1425,75 @@ std::string mir_of_source(const std::string& name, const std::string& source) {
   return mir;
 }
 
+// Consecutive ifs whose conditions only the run decides share one island,
+// which runs them in order: here the first assigns what the second reads.
+// (A condition that folds before the first if lowers starts a new island.)
+void test_merged_runtime_ifs() {
+  const std::string mir = mir_of_source(
+      "merged_runtime_ifs",
+      "data { int N; vector[N] y; vector[N] x; }\n"
+      "parameters { real a; real b; }\n"
+      "model {\n"
+      "  real s = 0;\n"
+      "  if (a > 0) s = a * b;\n"
+      "  if (s + b > 1) target += -square(s); else target += -b;\n"
+      "}\n"
+      "generated quantities {\n"
+      "  real g = 0;\n"
+      "  if (a > 0) g = a;\n"
+      "  if (g > 0.5) g = 2 * g;\n"
+      "}\n");
+  CompiledModel cm = stanli::compile_model(mir, make_data(8));
+  check(count_opcode(cm, OP_ISLAND) == 1, "merged ifs: one island");
+  Executor ex(cm.graph);
+  cm.bind(ex);
+  for (const Params& p :
+       std::vector<Params>{{0.9, 0.8}, {0.9, 0.3}, {-1.0, 2.0}}) {
+    const double s = p[0] > 0 ? p[0] * p[1] : 0.0;
+    Eval want;
+    if (s + p[1] > 1) {
+      want.lp = -s * s;
+      want.grad = {-2 * s * p[1], -2 * s * p[0]};
+    } else {
+      want.lp = -p[1];
+      want.grad = {0.0, -1.0};
+    }
+    expect_eval("merged ifs at a=" + std::to_string(p[0]) +
+                    " b=" + std::to_string(p[1]),
+                evaluate(ex, p), want, 2);
+  }
+}
+
+// A lone runtime check, with no live-out and no target term, compiles to an
+// island that runs values only: nothing it computes has an adjoint.
+void test_check_island_values_only() {
+  const std::string mir =
+      mir_of_source("check_island",
+                    "data { int N; vector[N] y; vector[N] x; }\n"
+                    "parameters { real a; }\n"
+                    "model {\n"
+                    "  if (a > 3) reject(\"a too large: \", a);\n"
+                    "  target += -square(a);\n"
+                    "}\n");
+  CompiledModel cm = stanli::compile_model(mir, make_data(8));
+  int checks = 0, with_adjoint = 0;
+  for (const stanli::Op& op : cm.graph.ops) {
+    if (op.opcode != OP_ISLAND) continue;
+    const auto& is = *static_cast<const stanli::SlrIsland*>(op.udata);
+    if (!is.program->outs.empty() || is.target_out) continue;
+    ++checks;
+    with_adjoint += is.program->ad.bwd_fn != stanli::ir::kNone;
+  }
+  check(checks == 1, "check island: one");
+  check(with_adjoint == 0, "check island: values only");
+  Executor ex(cm.graph);
+  cm.bind(ex);
+  Eval want;
+  want.lp = -0.25;
+  want.grad = {-1.0};
+  expect_eval("check island", evaluate(ex, {0.5}), want, 0);
+}
+
 // A loop bound or a branch that reads only an extent of a parameter (rows,
 // size, ...) depends on the data alone. Such a loop is not mapped, so the
 // vector passes still see its iterations.
@@ -2518,6 +2587,8 @@ int main() {
 #ifdef STANLI_TEST_STANLI_CHECK
   test_lane_cogmod();
   test_every_unary_in_lanes();
+  test_merged_runtime_ifs();
+  test_check_island_values_only();
   test_extent_bound_is_data_control();
   test_data_valued_locals_are_data_control();
   test_lane_index_adjoint_sites();

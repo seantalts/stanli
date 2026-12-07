@@ -270,9 +270,11 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
                                         const std::vector<CallbackArg>& args);
 
 // A run of graph ops that the island carver outlines (Phase 2,
-// runtime/src/island.cpp). Each op becomes a CallKernel on its registered
-// kernel with the op's own variant, idata and udata; live-in slots become
-// parameters and live-out slots results.
+// runtime/src/island.cpp). An op that graph_op_is_native accepts becomes
+// the StanLIR op with the graph kernel's value and adjoint, bit for bit;
+// every other op becomes a CallKernel on its registered kernel with the
+// op's own variant, idata and udata. Live-in slots become parameters and
+// live-out slots results.
 struct GraphRunOp {
   uint16_t opcode = 0;
   uint8_t variant = 0;
@@ -290,12 +292,23 @@ struct GraphRunSpec {
   std::vector<int> live_in;
   std::vector<uint8_t> live_in_active;  // empty: all active
   std::vector<int> live_out;
+  // Slots that hold constant data: the program reads these values instead
+  // of a live-in.
+  std::vector<std::pair<int, const std::vector<double>*>> constants;
   std::vector<GraphRunOp> ops;
   // Ops whose output adds to the target, in op order.
   std::vector<int> target_slots;
   bool multi_sweep = false;
 };
 LowerResult lower_graph_run(const GraphRunSpec& spec);
+
+// Whether lower_graph_run lowers a graph op to native StanLIR ops rather
+// than a kernel call: scalar add, sub, mul, neg, square, sqrt, exp and log,
+// and a constant-index read (OP_INDEX) or write (OP_SET_INDEX and its
+// in-place form) of one element. `in_len` holds the input slots' lengths.
+bool graph_op_is_native(uint16_t opcode, uint8_t variant,
+                        const std::vector<int64_t>& in_len, int64_t out_len,
+                        const std::vector<int32_t>& idata);
 
 // Whether a callback program may take the solvers' direct RK adjoint path,
 // which replays the double forward against a var evaluation and so needs

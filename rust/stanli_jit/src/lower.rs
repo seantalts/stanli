@@ -70,8 +70,13 @@ const UNROLL_OPS: usize = 64;
 /// last iteration (see `counted_loop`), up to `PEEL_DEPTH` nested loops.
 const PEEL_OPS: usize = 256;
 const PEEL_DEPTH: u32 = 2;
-/// Functions this large compile without Cranelift's optimizer (`compile`).
-const LARGE_FN_OPS: usize = 1500;
+/// A function of more Cranelift instructions than this is split into
+/// chunks (see `compile`). Compiling one takes roughly 1.5 KB per
+/// instruction at its peak, and register allocation grows faster than the
+/// function.
+const CHUNK_INSTS: usize = 2048;
+/// The ops of one measuring build (see `Planner::region`).
+const MEASURE_OPS: usize = 64;
 /// Light loops (see `Promo`) are smaller than this.
 const LIGHT_OPS: usize = 1024;
 /// Constants up to this many elements become immediates; longer ones are
@@ -212,6 +217,9 @@ pub struct Compiled {
     pub entry_offset: [u64; 4],
 }
 
+/// UnaryOp::Log1p's aux for Stan Math's log1p (stanlir.hpp kLog1pChecked).
+const LOG1P_CHECKED: u32 = 1;
+
 // ---- ISA -------------------------------------------------------------------
 
 struct Target {
@@ -220,17 +228,15 @@ struct Target {
     native_round: bool,
     /// The Fma op has a native, exactly rounded instruction.
     native_fma: bool,
-    /// Peel loops and defer Select arms (opt levels above 0, except for
-    /// large functions; see `compile`).
+    /// Peel loops and defer Select arms (opt levels above 0).
     peel: bool,
 }
 
-/// The ISA for `opt`, or (`plain`) the same without Cranelift's optimizer.
-fn make_isa(opt: &Options, plain: bool) -> Result<Target, Fail> {
+/// The ISA for `opt`.
+fn make_isa(opt: &Options) -> Result<Target, Fail> {
     let cg = |e: String| (ERR_INTERNAL, e);
     let mut fb = settings::builder();
     let level = match opt.opt_level {
-        _ if plain => "none",
         0 => "none",
         1 => "speed",
         _ => "speed_and_size",
@@ -290,22 +296,49 @@ fn make_isa(opt: &Options, plain: bool) -> Result<Target, Fail> {
         isa,
         native_round,
         native_fma: cfg!(target_arch = "aarch64"),
-        peel: opt.opt_level > 0 && !plain,
+        peel: opt.opt_level > 0,
     })
 }
 
 // ---- driver ----------------------------------------------------------------
 
-/// Validates, lowers and compiles every present entry function. A function
-/// of `LARGE_FN_OPS` ops or more skips Cranelift's optimizer and loop
-/// peeling: its time goes to kernel calls, while register allocation after
-/// the optimizer grows faster than its size (seconds for a few thousand
-/// ops), and peeled copies roughly double its code.
+/// Ops `[start, end)` of a region, compiled as a function of their own at
+/// `offset` in the code buffer.
+#[derive(Clone, Copy)]
+struct Chunk {
+    start: usize,
+    end: usize,
+    offset: u64,
+}
+type Chunks = std::collections::HashMap<u32, Vec<Chunk>>;
+
+/// What a generated function runs: a whole Stan function, or ops
+/// `[start, end)` of a region.
+#[derive(Clone, Copy)]
+enum FnBody {
+    Whole,
+    Range(u32, usize, usize),
+}
+
+/// Validates, lowers and compiles every present entry function.
+///
+/// Cranelift's memory and time grow faster than the size of a function
+/// (register allocation keeps liveness per block and value), so a region
+/// whose code exceeds `CHUNK_INSTS` Cranelift instructions (a function
+/// body, a loop body or an If arm, with what it nests) is split at op
+/// boundaries into chunks of at most that many where it can be, each
+/// compiled as a function `(frame, code_base) -> status` of its own,
+/// innermost regions first. The parent calls a chunk at `code_base +
+/// offset`, so the code still needs no relocation. Outside light loops
+/// (see `Promo`) every value lives in memory between ops, so a chunk starts
+/// and ends with memory as the interpreter leaves it; around a call the
+/// parent stores and reloads its tape variables and forgets its integer
+/// shadow facts. A single op larger than the budget becomes a chunk alone.
 pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
-    let target = make_isa(opt, false)?;
-    let mut plain: Option<Target> = None;
-    let mut code: Vec<u8> = Vec::new();
+    let target = make_isa(opt)?;
+    let mut code = Pieces::default();
     let mut entry_offset = [NO_ENTRY; 4];
+    let mut chunks = Chunks::new();
     for k in 0..4 {
         let fi = m.entries[k];
         if fi == NONE {
@@ -315,33 +348,158 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
             entry_offset[k] = entry_offset[j];
             continue;
         }
-        let large = opt.opt_level > 0
-            && m.functions
-                .get(fi as usize)
-                .is_some_and(|f| region_size(m, f.body, LARGE_FN_OPS, 0) >= LARGE_FN_OPS);
-        let t = if large {
-            if plain.is_none() {
-                plain = Some(make_isa(opt, true)?);
-            }
-            plain.as_ref().unwrap()
-        } else {
-            &target
+        let ctx = |(rc, msg): Fail| (rc, format!("function {fi} (entry {k}): {msg}"));
+        let Some(f) = m.functions.get(fi as usize) else {
+            return Err((ERR_BAD_IR, format!("entry {k} names function {fi}")));
         };
-        let bytes = compile_fn(m, fi, t)
-            .map_err(|(rc, msg)| (rc, format!("function {fi} (entry {k}): {msg}")))?;
-        while !code.len().is_multiple_of(ENTRY_ALIGN) {
-            code.push(0);
-        }
-        entry_offset[k] = code.len() as u64;
-        code.extend_from_slice(&bytes);
-        if code.len() > MAX_CODE {
+        let mut on_stack = vec![false; m.regions.len()];
+        let mut plan = Planner {
+            m,
+            fi,
+            target: &target,
+            code: &mut code,
+            chunks: &mut chunks,
+        };
+        plan.region(f.body, &mut on_stack, 0).map_err(ctx)?;
+        let bytes = compile_fn(m, fi, &target, FnBody::Whole, &chunks).map_err(ctx)?;
+        entry_offset[k] = code.place(bytes)?;
+    }
+    Ok(Compiled {
+        code: code.join(),
+        entry_offset,
+    })
+}
+
+/// The functions' code, in order. Joining the pieces once at the end
+/// keeps a growing buffer's spare capacity out of the compile's peak.
+#[derive(Default)]
+struct Pieces {
+    parts: Vec<(usize, Vec<u8>)>,
+    len: usize,
+}
+
+impl Pieces {
+    /// Places a function's code at the next entry alignment; returns its
+    /// offset.
+    fn place(&mut self, bytes: Vec<u8>) -> Result<u64, Fail> {
+        let at = self.len.next_multiple_of(ENTRY_ALIGN);
+        self.len = at + bytes.len();
+        if self.len > MAX_CODE {
             return Err((
                 ERR_TOO_LARGE,
                 format!("generated code exceeds {MAX_CODE} bytes"),
             ));
         }
+        self.parts.push((at, bytes));
+        Ok(at as u64)
     }
-    Ok(Compiled { code, entry_offset })
+
+    /// The code, each piece at its offset and zeros between.
+    fn join(self) -> Vec<u8> {
+        let mut code = Vec::with_capacity(self.len);
+        for (at, bytes) in self.parts {
+            code.resize(at, 0);
+            code.extend_from_slice(&bytes);
+        }
+        code
+    }
+}
+
+/// Splits the regions of one function into chunks (see `compile`).
+struct Planner<'p> {
+    m: &'p Module,
+    fi: u32,
+    target: &'p Target,
+    code: &'p mut Pieces,
+    chunks: &'p mut Chunks,
+}
+
+impl Planner<'_> {
+    /// Plans the regions nested in region `r`, innermost first, then `r`.
+    fn region(&mut self, r: u32, on_stack: &mut Vec<bool>, depth: u32) -> Result<(), Fail> {
+        let m = self.m;
+        let ri = r as usize;
+        // Lowering reports a malformed region; this only skips it.
+        if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
+            return Ok(());
+        }
+        on_stack[ri] = true;
+        for &oi in &m.regions[ri].ops {
+            let o = m.ops[oi as usize];
+            // A light loop keeps its scalars in variables, so its body
+            // runs inline and never calls a chunk (`Lower::region`).
+            if (o.kind == op::FOR || o.kind == op::WHILE) && light_loop(m, &o) {
+                continue;
+            }
+            for k in 0..o.n_regions as usize {
+                self.region(m.region_of(&o, k), on_stack, depth + 1)?;
+            }
+        }
+        on_stack[ri] = false;
+        let ops = &m.regions[ri].ops;
+        let end = ops
+            .iter()
+            .position(|&oi| m.ops[oi as usize].kind == op::YIELD)
+            .unwrap_or(ops.len());
+        if end == 0 {
+            return Ok(());
+        }
+        // Builds of windows of `MEASURE_OPS` ops give each op's instruction
+        // count without holding the whole region's IR; ops then fill chunks
+        // greedily up to the budget, and each chunk is built once more.
+        let mut cost = Vec::with_capacity(end);
+        let mut a = 0;
+        while a < end {
+            let b = (a + MEASURE_OPS).min(end);
+            let (_, after) = build(
+                self.m,
+                self.fi,
+                self.target,
+                FnBody::Range(r, a, b),
+                self.chunks,
+                true,
+            )?;
+            let mut prev = None;
+            for n in after {
+                // The first op also carries the function's fixed setup.
+                cost.push(n - prev.unwrap_or(0));
+                prev = Some(n);
+            }
+            a = b;
+        }
+        if cost.iter().sum::<usize>() <= CHUNK_INSTS {
+            return Ok(());
+        }
+        let mut cuts = Vec::new();
+        let (mut start, mut sum) = (0, 0);
+        for (k, &n) in cost.iter().enumerate() {
+            if k > start && sum + n > CHUNK_INSTS {
+                cuts.push((start, k));
+                start = k;
+                sum = 0;
+            }
+            sum += n;
+        }
+        cuts.push((start, end));
+        for (a, b) in cuts {
+            let (func, _) = build(
+                self.m,
+                self.fi,
+                self.target,
+                FnBody::Range(r, a, b),
+                self.chunks,
+                false,
+            )?;
+            let bytes = finish_fn(func, self.target)?;
+            let offset = self.code.place(bytes)?;
+            self.chunks.entry(r).or_default().push(Chunk {
+                start: a,
+                end: b,
+                offset,
+            });
+        }
+        Ok(())
+    }
 }
 
 struct Sigs {
@@ -364,15 +522,40 @@ struct Sigs {
     special_pb: SigRef,
     reduce_value: SigRef,
     reduce_pb: SigRef,
+    /// A chunk: `(frame, code_base) -> status`.
+    chunk: SigRef,
 }
 
-fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
+/// Compiles `body` of function `fi` as `(frame, code_base) -> status`.
+fn compile_fn(
+    m: &Module,
+    fi: u32,
+    target: &Target,
+    body: FnBody,
+    chunks: &Chunks,
+) -> Result<Vec<u8>, Fail> {
+    finish_fn(build(m, fi, target, body, chunks, false)?.0, target)
+}
+
+/// The Cranelift function for `body` of function `fi`, not yet compiled.
+/// With `measure`, also the function's instruction count after each op
+/// of a `FnBody::Range`.
+fn build(
+    m: &Module,
+    fi: u32,
+    target: &Target,
+    body: FnBody,
+    chunks: &Chunks,
+    measure: bool,
+) -> Result<(Function, Vec<usize>), Fail> {
     let isa = &*target.isa;
     let cc: CallConv = isa.default_call_conv();
     let mut sig = Signature::new(cc);
     sig.params.push(AbiParam::new(PTR));
+    sig.params.push(AbiParam::new(PTR));
     sig.returns.push(AbiParam::new(I32));
     let mut func = Function::with_name_signature(UserFuncName::default(), sig);
+    let after;
     let mut fctx = FunctionBuilderContext::new();
     {
         let mut b = FunctionBuilder::new(&mut func, &mut fctx);
@@ -410,10 +593,12 @@ fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
             special_pb: b.import_signature(mk_void(&[I32, F64, F64, F64, F64, F64, PTR])),
             reduce_value: b.import_signature(mk(&[PTR, I32, I32, I32, PTR, I64, PTR], I32)),
             reduce_pb: b.import_signature(mk_void(&[I32, PTR, I64, F64, F64, PTR])),
+            chunk: b.import_signature(mk(&[PTR, PTR], I32)),
         };
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         let frame = b.block_params(entry)[0];
+        let code_base = b.block_params(entry)[1];
         // The entry block jumps to the frame checks, which are emitted last,
         // once the body says whether it touches adjoints. Emitting the jump
         // now lays the entry block out first.
@@ -467,10 +652,19 @@ fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
             light_depth: 0,
             light_base: 0,
             site_uses: Vec::new(),
+            chunks,
+            code_base,
+            op_insts: measure.then(Vec::new),
         };
         l.b.switch_to_block(start);
-        l.region(f.body)?;
+        match body {
+            FnBody::Whole => {
+                l.region(f.body)?;
+            }
+            FnBody::Range(r, start, end) => l.region_range(r, start, end)?,
+        }
         debug_assert!(l.scopes.is_empty());
+        after = l.op_insts.take().unwrap_or_default();
         if l.tape_used {
             l.sync_tape();
         }
@@ -506,6 +700,12 @@ fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
         l.b.seal_all_blocks();
         l.b.finalize(isa.frontend_config());
     }
+    Ok((func, after))
+}
+
+/// Compiles a function that `build` made.
+fn finish_fn(func: Function, target: &Target) -> Result<Vec<u8>, Fail> {
+    let isa = &*target.isa;
     let mut ctx = Context::for_function(func);
     let compiled = ctx
         .compile(isa, &mut ControlPlane::default())
@@ -1015,6 +1215,13 @@ struct Lower<'a, 'b> {
     /// after that loop reads its slots from memory, even when a loop that
     /// is not light encloses it.
     light_base: usize,
+    /// The chunks of this function's regions (see `compile`).
+    chunks: &'a Chunks,
+    /// With `Some`, `region_range` records the instruction count after
+    /// each op.
+    op_insts: Option<Vec<usize>>,
+    /// The address of the code buffer, the second argument.
+    code_base: Value,
     /// Per kernel site, the context fields that its calls set.
     site_uses: Vec<SiteUse>,
 }
@@ -1904,7 +2111,25 @@ impl<'a, 'b> Lower<'a, 'b> {
             None
         };
         let mut y = None;
-        for &oi in &self.m.regions[ri].ops {
+        // Chunks run where no promoted variable is live (see `compile`).
+        let all: &'a Chunks = self.chunks;
+        let chunks = match &lazy {
+            None if self.light_depth == 0 && !self.ghost => all.get(&r),
+            _ => None,
+        };
+        let ops = &self.m.regions[ri].ops;
+        let (mut k, mut next) = (0, 0);
+        while k < ops.len() {
+            if let Some(c) = chunks.and_then(|cs| cs.get(next)) {
+                if c.start == k {
+                    self.call_chunk(c.offset);
+                    k = c.end;
+                    next += 1;
+                    continue;
+                }
+            }
+            let oi = ops[k];
+            k += 1;
             let o = self.m.ops[oi as usize];
             if o.kind == op::YIELD {
                 y = Some(oi);
@@ -1924,6 +2149,41 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.depth -= 1;
         self.on_stack[ri] = false;
         Ok(y)
+    }
+
+    /// Ops `[start, end)` of region `r`, as the body of a chunk.
+    fn region_range(&mut self, r: u32, start: usize, end: usize) -> Result<(), Fail> {
+        let ri = r as usize;
+        if ri >= self.m.regions.len() || end > self.m.regions[ri].ops.len() {
+            return Err((ERR_BAD_IR, format!("chunk of region {r} out of range")));
+        }
+        self.on_stack[ri] = true;
+        self.depth += 1;
+        for &oi in &self.m.regions[ri].ops[start..end] {
+            let o = self.m.ops[oi as usize];
+            self.op(oi, &o)?;
+            if let Some(v) = &mut self.op_insts {
+                v.push(self.b.func.dfg.num_insts());
+            }
+        }
+        self.depth -= 1;
+        self.on_stack[ri] = false;
+        Ok(())
+    }
+
+    /// Runs the chunk at `offset` (see `compile`). It reads and writes the
+    /// frame's tape fields, and it may write any slot.
+    fn call_chunk(&mut self, offset: u64) {
+        self.sync_tape();
+        let at = self.b.ins().iadd_imm_s(self.code_base, offset as i64);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(self.sigs.chunk, at, &[self.frame, self.code_base]);
+        let status = self.b.inst_results(call)[0];
+        self.reload_tape();
+        self.marks.clear();
+        self.check(status);
     }
 
     /// Lazy Selects apply in iterations that a final iteration follows, to
@@ -2724,9 +2984,21 @@ impl<'a, 'b> Lower<'a, 'b> {
             un::INV_LOGIT | un::LOGIT | un::LOG1M | un::IABS | un::TABLE
         );
         let code = sub as i64 | ((o.aux as i64 & 0xFFFF) << 16);
+        // Stan Math's log1p (aux kLog1pChecked) throws for x < -1: that case
+        // calls the runtime for its message, and every other x (NaN
+        // included) is std::log1p.
+        let checked_log1p = sub == un::LOG1P && o.aux == LOG1P_CHECKED;
         let (xm, ym) = (self.vm(x), self.vm(y));
         self.each(n, &mut |l, i| {
             let v = l.ld(xm, i);
+            if checked_log1p {
+                let lo = l.fconst(-1.0);
+                let below = l.b.ins().fcmp(FloatCC::LessThan, v, lo);
+                l.cold_if(below, false, |l| {
+                    l.call_value(fns::UNARY_VALUE, code, &[v]);
+                    Ok(())
+                })?;
+            }
             let r = if via_runtime {
                 l.call_value(fns::UNARY_VALUE, code, &[v])
             } else if let Some(id) = callout {
