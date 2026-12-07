@@ -2,10 +2,11 @@
 
 This crate is milestone 0B of the StanLIR plan. It compiles a StanLIR
 module, serialized as SLR1, into native code with Cranelift, and it installs
-that code in executable memory. Nothing in the runtime calls it yet. Its
-clients are [`tests/test_stanli_jit.cpp`](../../tests/test_stanli_jit.cpp)
-and, after 0B merges onto milestone 0A, the differential tests that compare
-it with 0A's `InterpRunner`. The measured results are in
+that code in executable memory. The runtime calls it through
+`stanli::ir::JitRunner`
+([`runtime/src/stanlir_jit_runner.cpp`](../../runtime/src/stanlir_jit_runner.cpp)),
+which the StanLIR loop engine uses by default; its other client is
+[`tests/test_stanli_jit.cpp`](../../tests/test_stanli_jit.cpp). The measured results are in
 [the milestone note](../../notes/execution/2026-12-06-stanlir-jit-crate.md).
 
 ## The interface
@@ -164,12 +165,13 @@ into `libstanli_jit_prelinked.a`. Without this step the Rust archive's
 the C++ runtime. That silently changes the implementation of complex
 arithmetic, and we saw it happen on macOS arm64 before this step existed.
 
-The imported target `stanli_jit` is linked into `stanli_shared` and
-`stanli`. No runtime source calls it yet, so the linker takes nothing from
-it. **Open item:** the entry points match the `stanli_*` patterns in
-`tools/exported_symbols.{txt,map}`. The runtime change that first calls
-them must keep them out of the exports. It can rename them, give them
-hidden visibility in the prelink step, or exclude them in the export lists.
+The imported target `stanli_jit` is linked into `stanli`,
+`stanli_shared` and `stanli_test_runtime`, and the runtime objects compile
+with `STANLI_HAS_JIT`. The entry points match the `stanli_*` patterns in
+`tools/exported_symbols.{txt,map}`, so `stanli_shared` hides them: macOS
+loads the archive with `-load_hidden`, and ELF links pass
+`--exclude-libs`. On macOS arm64, `nm -gU libstanli.dylib` lists none of
+the seven functions. The ELF flag has not been checked on Linux yet.
 
 ## Size (macOS arm64)
 

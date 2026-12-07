@@ -7,6 +7,10 @@
 // agree bit for bit, and the gradient must agree with central finite
 // differences. The compiled fixture is also compared with the same model
 // unrolled into the flat graph.
+//
+// The engines use the default runner with JitMode::Force, so wherever the
+// Cranelift JIT is available every plan also runs as native code, and
+// check_plan compares it bit for bit with an explicit InterpLoopRunner.
 #include "env_helpers.hpp"
 #include "stdout_capture.hpp"
 
@@ -29,11 +33,20 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using namespace stanli;
 using Node = StructuredLoop::Node;
+using ir::InterpLoopRunner;
+using ir::JitMode;
+using ir::JitRunner;
 using ir::LoopEngine;
 using ir::LoopLowerOptions;
 using ir::LoopProgram;
@@ -193,11 +206,12 @@ static double weight(size_t i) { return 1.0 + 0.25 * static_cast<double>(i); }
 class Harness {
  public:
   Harness(std::shared_ptr<StructuredLoop> plan, std::vector<int64_t> lens,
-          std::vector<bool> params, LoopLowerOptions options)
+          std::vector<bool> params, LoopLowerOptions options,
+          std::unique_ptr<ir::LoopRunner> runner = nullptr)
       : plan_(std::move(plan)),
         lens_(std::move(lens)),
         params_(std::move(params)),
-        engine_(*plan_, options) {}
+        engine_(*plan_, options, std::move(runner)) {}
 
   LoopEngine& engine() { return engine_; }
 
@@ -260,7 +274,22 @@ static LoopLowerOptions options(bool tables, bool native) {
   LoopLowerOptions o;
   o.data_tables = tables;
   o.native_scalars = native;
+  o.jit.mode = JitMode::Force;
+  o.jit.count_runs = true;
   return o;
+}
+
+// Whether an engine with options() runs native code: the JIT is built in,
+// the process may map executable memory, and STANLI_DISABLE_JIT is unset.
+static bool expect_jit() {
+  ir::JitPolicy policy;
+  policy.mode = JitMode::Force;
+  policy.apply_env();
+  return policy.mode != JitMode::Off && ir::jit_available();
+}
+
+static std::unique_ptr<ir::LoopRunner> interp_runner() {
+  return std::make_unique<InterpLoopRunner>();
 }
 
 static bool same_bits(double a, double b) {
@@ -316,6 +345,9 @@ static void check_plan(
     for (bool native : {true, false})
       hs.push_back(std::make_unique<Harness>(
           b.plan, b.input_lens, b.input_params, options(tables, native)));
+  // The reference: the interpreter, with both passes on.
+  hs.push_back(std::make_unique<Harness>(b.plan, b.input_lens, b.input_params,
+                                         options(true, true), interp_runner()));
   const auto cells = param_cells(b);
   for (int pass = 0; pass < 2; ++pass)
     for (size_t p = 0; p < points.size(); ++p) {
@@ -323,7 +355,7 @@ static void check_plan(
       const std::string at = name + " point " + std::to_string(p);
       const Result base = hs[0]->run(point);
       check(!base.threw, at + " evaluates: " + base.error);
-      for (size_t h = 1; h < hs.size(); ++h) {
+      for (size_t h = 1; h < 4; ++h) {
         const Result other = hs[h]->run(point);
         if (!same(base, other)) {
           print("tables+native", base);
@@ -333,11 +365,20 @@ static void check_plan(
               at + ": tables and native scalars change no bits (program " +
                   std::to_string(h) + ")");
       }
+      const Result interp = hs[4]->run(point);
+      if (!same(base, interp)) {
+        print("runner", base);
+        print("interp", interp);
+      }
+      check(same(base, interp),
+            at + ": the default runner matches the interpreter bit for bit");
       for (int mode : {1, 2}) {
         const Result primal = hs[0]->run(point, mode);
         check(same_bits(primal.out, base.out),
               at + (mode == 1 ? ": values-only" : ": no-reverse") +
                   " forward matches the gradient's");
+        check(same_bits(hs[4]->run(point, mode).out, primal.out),
+              at + ": the interpreter's primal forward matches");
       }
       if (!co.finite_differences || pass > 0 || base.threw) continue;
       for (size_t c = 0; c < cells.size(); ++c) {
@@ -358,6 +399,17 @@ static void check_plan(
   const LoopProgram* prog = hs[0]->engine().program(LoopProgramKind::Gradient);
   check(prog != nullptr, name + " builds a gradient program");
   if (!prog) return;
+  check(hs[4]->engine().jit(LoopProgramKind::Gradient) == nullptr,
+        name + ": an explicit InterpLoopRunner compiles nothing");
+  if (expect_jit())
+    for (size_t h = 0; h < 4; ++h) {
+      const JitRunner* jit = hs[h]->engine().jit(LoopProgramKind::Gradient);
+      if (jit && !jit->compiled())
+        std::printf("  jit fallback: %s\n", jit->fallback().c_str());
+      check(jit && jit->compiled() && jit->jit_runs() > 0,
+            name + ": the gradient program runs as native code (program " +
+                std::to_string(h) + ")");
+    }
   if (co.expect_tables) {
     if (prog->tables.mode != LoopTableMode::Tables)
       std::printf("  fallback %s\n",
@@ -1089,6 +1141,466 @@ static void replaced_kernel_tests() {
 }
 
 // ---------------------------------------------------------------------------
+// The JIT runner: policy, sharing and errors
+
+// sum over i in 1:5 of (theta * x[i])^2, plus theta when theta < 1: a
+// kernel, a branch on a parameter and a loop-carried sum.
+static Builder jit_plan() {
+  Builder b;
+  const int theta = b.param();
+  const int x = b.data(5);
+  const int one = b.constant(1), five = b.constant(5);
+  const int i = b.slot(), xi = b.slot(), term = b.slot(), sq = b.slot(),
+            small = b.slot();
+  b.p().has_target = true;
+  b.finish(sequence(
+      {counted(one, five, i,
+               sequence({b.read(x, 5, i, xi), b.op(OP_MUL, {theta, xi}, term),
+                         b.op(OP_MUL, {term, term}, sq), target(sq)})),
+       b.op(OP_COMPARE, {theta, one}, small, kLt),
+       branch(small, sequence({target(theta)}))}));
+  return b;
+}
+
+static const std::vector<std::vector<double>> kJitPoint = {
+    {.3}, {.5, -1, 1.5, 2, -.25}};
+
+// Sets an environment variable for one scope and restores it after.
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    if (const char* old = std::getenv(name)) {
+      had_ = true;
+      old_ = old;
+    }
+    test_setenv(name, value);
+  }
+  ~ScopedEnv() {
+    if (had_)
+      test_setenv(name_, old_.c_str());
+    else
+      test_unsetenv(name_);
+  }
+
+ private:
+  const char* name_;
+  bool had_ = false;
+  std::string old_;
+};
+
+static void jit_policy_tests() {
+  Builder b = jit_plan();
+  Harness interp(b.plan, b.input_lens, b.input_params, options(true, true),
+                 interp_runner());
+  const Result ref = interp.run(kJitPoint);
+  check(!ref.threw, "the JIT plan evaluates");
+  {
+    // STANLI_DISABLE_JIT beats JitMode::Force.
+    ScopedEnv off("STANLI_DISABLE_JIT", "1");
+    Harness h(b.plan, b.input_lens, b.input_params, options(true, true));
+    const Result r = h.run(kJitPoint);
+    const JitRunner* jit = h.engine().jit(LoopProgramKind::Gradient);
+    check(same(r, ref), "STANLI_DISABLE_JIT gives the interpreter's bits");
+    check(jit && !jit->compiled() && jit->fallback() == "disabled" &&
+              jit->jit_runs() == 0 && jit->interp_runs() == 2,
+          "STANLI_DISABLE_JIT runs the interpreter");
+  }
+  {
+    ScopedEnv off("STANLI_DISABLE_JIT", "no");
+    LoopLowerOptions o = options(true, true);
+    o.jit.mode = JitMode::Off;
+    Harness h(b.plan, b.input_lens, b.input_params, o);
+    const Result r = h.run(kJitPoint);
+    const JitRunner* jit = h.engine().jit(LoopProgramKind::Gradient);
+    check(same(r, ref) && jit && jit->fallback() == "disabled",
+          "JitMode::Off runs the interpreter");
+  }
+  if (!expect_jit()) {
+    std::printf("SKIP jit_policy_tests' native cases: no JIT here\n");
+    return;
+  }
+  {
+    // The default threshold compiles a small module that has a loop, at
+    // its min_runs-th forward.
+    ir::JitPolicy env;
+    env.apply_env();
+    const bool forced = env.mode == JitMode::Force;
+    LoopLowerOptions o = options(true, true);
+    o.jit.mode = JitMode::Auto;
+    o.jit.min_runs = 3;
+    Harness h(b.plan, b.input_lens, b.input_params, o);
+    for (int k = 0; k < 2; ++k) {
+      check(same(h.run(kJitPoint), ref), "Auto's interpreted runs match");
+      check(forced == (h.engine().jit(LoopProgramKind::Gradient) != nullptr),
+            "JitMode::Auto interprets before min_runs, unless forced");
+    }
+    const Result r = h.run(kJitPoint);
+    const JitRunner* jit = h.engine().jit(LoopProgramKind::Gradient);
+    check(jit && jit->compiled() && jit->ops() < STANLI_JIT_DEFAULT_MIN_OPS &&
+              jit->code_bytes() > 0 && jit->jit_runs() == (forced ? 6 : 2),
+          "JitMode::Auto compiles a small loop at min_runs");
+    check(same(r, ref), "JitMode::Auto gives the interpreter's bits");
+    // A no-reverse forward on the gradient program runs its primal, which
+    // the write_array slot holds.
+    const int64_t before = jit ? jit->jit_runs() : 0;
+    const Result nr = h.run(kJitPoint, 2);
+    check(jit && same_bits(nr.out, ref.out) && jit->jit_runs() == before + 1 &&
+              jit->interp_runs() == 0,
+          "the gradient program's primal runs as native code");
+    // With the loop threshold raised to the straight-line one, the module
+    // falls below it, unless STANLI_JIT_FORCE overrides the threshold.
+    o.jit.min_runs = 1;
+    o.jit.loop_min_ops = STANLI_JIT_DEFAULT_MIN_OPS;
+    Harness big(b.plan, b.input_lens, b.input_params, o);
+    big.run(kJitPoint);
+    const JitRunner* j2 = big.engine().jit(LoopProgramKind::Gradient);
+    check(j2 && (forced ? j2->compiled() : j2->fallback() == "below_threshold"),
+          "a module under the threshold is interpreted, unless forced");
+  }
+}
+
+static void jit_clone_tests() {
+  Builder b = jit_plan();
+  Harness a(b.plan, b.input_lens, b.input_params, options(true, true));
+  const Result ra = a.run(kJitPoint);
+  a.run(kJitPoint, 1);
+  Harness c(b.plan, b.input_lens, b.input_params, options(true, true));
+  check(c.engine().clone_from(a.engine()), "a copy of the engine clones");
+  check(c.engine().jit(LoopProgramKind::Gradient) ==
+                a.engine().jit(LoopProgramKind::Gradient) &&
+            c.engine().jit(LoopProgramKind::Values) ==
+                a.engine().jit(LoopProgramKind::Values),
+        "a clone shares the compiled programs");
+  const Result rc = c.run(kJitPoint);
+  check(same(ra, rc) && c.engine().programs_built() == 0,
+        "a clone runs the shared program without lowering it");
+  Harness i(b.plan, b.input_lens, b.input_params, options(true, true),
+            interp_runner());
+  check(i.engine().clone_from(a.engine()) &&
+            i.engine().jit(LoopProgramKind::Gradient) == nullptr &&
+            same(i.run(kJitPoint), ra),
+        "an interpreter clone shares the program but not the code");
+  // Threads run one compiled program at once, each on its own frame.
+  std::vector<std::unique_ptr<Harness>> hs;
+  for (int t = 0; t < 4; ++t) {
+    hs.push_back(std::make_unique<Harness>(b.plan, b.input_lens, b.input_params,
+                                           options(true, true)));
+    hs.back()->engine().clone_from(a.engine());
+  }
+  std::vector<int> bad(hs.size(), 0);
+  std::vector<std::thread> threads;
+  for (size_t t = 0; t < hs.size(); ++t)
+    threads.emplace_back([&, t] {
+      for (int k = 0; k < 200; ++k) {
+        auto point = kJitPoint;
+        point[0][0] = .1 * (double)(k % 7) - .2;
+        Result r = hs[t]->run(point);
+        Result again = hs[t]->run(point);
+        if (!same(r, again) || r.threw) ++bad[t];
+      }
+    });
+  for (auto& th : threads) th.join();
+  int total = 0;
+  for (int x : bad) total += x;
+  check(total == 0, "clones on four threads agree with themselves");
+  Harness ref(b.plan, b.input_lens, b.input_params, options(true, true),
+              interp_runner());
+  auto point = kJitPoint;
+  point[0][0] = .1 * 3 - .2;
+  check(same(hs[0]->run(point), ref.run(point)),
+        "a threaded clone matches the interpreter");
+  if (expect_jit()) {
+    const JitRunner* jit = a.engine().jit(LoopProgramKind::Gradient);
+    check(jit && jit->jit_runs() >= 4 * 400,
+          "the threads ran the shared native code");
+  }
+  // Copies count their forwards together toward min_runs.
+  LoopLowerOptions o = options(true, true);
+  o.jit.mode = JitMode::Auto;
+  o.jit.min_runs = 2;
+  ir::JitPolicy env;
+  env.apply_env();
+  Harness x(b.plan, b.input_lens, b.input_params, o);
+  x.run(kJitPoint);
+  check((x.engine().jit(LoopProgramKind::Gradient) != nullptr) ==
+            (env.mode != JitMode::Auto),
+        "one forward is below min_runs");
+  Harness y(b.plan, b.input_lens, b.input_params, o);
+  y.engine().clone_from(x.engine());
+  y.run(kJitPoint);
+  const JitRunner* jx = x.engine().jit(LoopProgramKind::Gradient);
+  check(jx && jx == y.engine().jit(LoopProgramKind::Gradient),
+        "a copy's forward completes min_runs for both");
+}
+
+static void throwing_mul_forward(KernelCtx& c) {
+  if (c.in[0].data[0] > 1) throw std::domain_error("mul: theta is above 1");
+  find_kernel(OP_MUL)->fwd_micro_forward(c);
+}
+
+static void jit_error_tests() {
+  {
+    // An index past the end of x, from the loop's own reads.
+    Builder b;
+    const int theta = b.param();
+    const int x = b.data(3), at = b.data();
+    const int one = b.constant(1), three = b.constant(3);
+    const int i = b.slot(), j = b.slot(), xi = b.slot(), p = b.slot();
+    b.p().has_target = true;
+    b.finish(counted(one, three, i,
+                     sequence({b.op(OP_ADD, {i, at}, j), b.read(x, 3, j, xi),
+                               b.op(OP_MUL, {theta, xi}, p), target(p)})));
+    for (bool tables : {true, false}) {
+      Harness jit(b.plan, b.input_lens, b.input_params, options(tables, true));
+      Harness interp(b.plan, b.input_lens, b.input_params,
+                     options(tables, true), interp_runner());
+      const Result r = jit.run({{.5}, {1, 2, 3}, {1}});
+      const Result q = interp.run({{.5}, {1, 2, 3}, {1}});
+      if (!same(r, q)) {
+        print("runner", r);
+        print("interp", q);
+      }
+      check(r.threw && same(r, q),
+            std::string("an index error matches the interpreter's") +
+                (tables ? " (tables)" : ""));
+      const Result good = jit.run({{.5}, {1, 2, 3}, {0}});
+      check(same(good, interp.run({{.5}, {1, 2, 3}, {0}})) && !good.threw,
+            "the runner recovers after an index error");
+    }
+  }
+  // A kernel that throws std::domain_error inside the loop.
+  Kernel replacement = *find_kernel(OP_MUL);
+  replacement.forward = throwing_mul_forward;
+  ScopedKernel scoped(OP_MUL, replacement);
+  Builder b = jit_plan();
+  Harness jit(b.plan, b.input_lens, b.input_params, options(true, true));
+  Harness interp(b.plan, b.input_lens, b.input_params, options(true, true),
+                 interp_runner());
+  for (double theta : {.5, 2.0, .25}) {
+    auto point = kJitPoint;
+    point[0][0] = theta;
+    for (int mode : {0, 1}) {
+      const Result r = jit.run(point, mode);
+      const Result q = interp.run(point, mode);
+      check(same(r, q) && r.threw == (theta > 1) &&
+                (!r.threw || r.error == "mul: theta is above 1"),
+            "a kernel's domain error matches the interpreter's (theta " +
+                std::to_string(theta) + ", mode " + std::to_string(mode) + ")");
+    }
+  }
+  if (expect_jit()) {
+    const JitRunner* j = jit.engine().jit(LoopProgramKind::Gradient);
+    check(j && j->compiled() && j->interp_runs() == 0,
+          "the throwing kernel ran through native code");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// JitRunner on its own, on hand-built StanLIR modules
+
+// Drives a module's Fwd and Bwd as InterpRunner does, with each sweep
+// through a JitRunner or (null) the interpreter.
+struct IrDriver {
+  const ir::Module& m;
+  ir::AdResult ad;
+  std::vector<double> vals, adj;
+  std::vector<KernelCtx> ctxs;
+  std::vector<const void*> site_fns;
+  EvalState eval;
+  ir::IrFrame f;
+
+  IrDriver(const ir::Module& module, ir::AdResult pair) : m(module), ad(pair) {
+    vals.assign((size_t)m.n_vals, 0.0);
+    adj.assign((size_t)m.functions[ad.bwd_fn].n_adj, 0.0);
+    ctxs.resize(m.sites.size());
+    for (const ir::KernelSite& site : m.sites) {
+      site_fns.push_back(reinterpret_cast<const void*>(site.forward));
+      site_fns.push_back(reinterpret_cast<const void*>(site.backward));
+    }
+    f.vals = vals.data();
+    f.n_vals = (int64_t)vals.size();
+    f.adj = adj.data();
+    f.n_adj = (int64_t)adj.size();
+    f.data = m.data_pool.empty() ? nullptr : m.data_pool.data();
+    f.pool = m.pool.data();
+    f.ctxs = ctxs.data();
+    f.n_ctxs = (int64_t)ctxs.size();
+    f.fns = stanli_jit_default_fns();
+    f.site_fns = site_fns.data();
+    f.eval_state = &eval;
+    JitRunner::bind_sites(m, f);
+  }
+
+  int32_t call(const JitRunner* jit, uint32_t fn) {
+    return jit ? jit->run(m, fn, f) : ir::interpret(m, fn, f);
+  }
+
+  // lp and the gradient, or the error.
+  Result gradient(const JitRunner* fwd, const JitRunner* bwd, double theta) {
+    Result r;
+    auto fail = [&] {
+      r.threw = true;
+      try {
+        std::rethrow_exception(f.exception);
+      } catch (const std::domain_error& e) {
+        r.error = std::string("domain_error: ") + e.what();
+      } catch (const std::exception& e) {
+        r.error = std::string("other: ") + e.what();
+      }
+      f.exception = nullptr;
+      return r;
+    };
+    f.tape.reset();
+    f.lp = 0.0;
+    f.exception = nullptr;
+    f.mode = 0;
+    const ir::Function& fw = m.functions[ad.fwd_fn];
+    vals[(size_t)m.val_offset[fw.params[0].v]] = theta;
+    if (call(fwd, ad.fwd_fn) != 0) return fail();
+    r.out = {f.lp};
+    std::fill(adj.begin(), adj.end(), 0.0);
+    f.lp_adj = 1.0;
+    if (call(bwd, ad.bwd_fn) != 0) return fail();
+    const ir::Function& bw = m.functions[ad.bwd_fn];
+    const uint32_t cell = bw.val_to_adj_cell[fw.params[0].v];
+    r.grad = {cell == ir::kNone ? 0.0 : adj[(size_t)bw.adj_cell_offset[cell]]};
+    return r;
+  }
+};
+
+struct IrModel {
+  ir::Module m;
+  uint32_t lp = ir::kNone;
+  ir::AdResult ad;
+};
+
+static std::unique_ptr<IrModel> ir_model(
+    const std::function<void(ir::Builder&, ir::ValueId)>& body) {
+  auto M = std::make_unique<IrModel>();
+  ir::Builder b(M->m);
+  M->lp = b.begin_function(ir::FunctionRole::LogProb);
+  body(b, b.param(ir::Type::scalar()));
+  M->ad = ir::build_reverse_ad(M->m, M->lp);
+  return M;
+}
+
+// lp = sum over i in 0:4 of exp(theta * i) * i, then a reject when
+// theta > 2: a loop-carried value, a tape and an error without operands.
+static std::unique_ptr<IrModel> loop_model() {
+  return ir_model([](ir::Builder& b, ir::ValueId th) {
+    using ir::ValueId;
+    const auto acc = b.for_loop(
+        b.constant_i32(0), b.constant_i32(4), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId x = b.cast(ir::CastOp::ToF64, i);
+          const ValueId e =
+              b.unary(ir::UnaryOp::Exp, b.binary(ir::BinaryOp::Mul, th, x));
+          return std::vector<ValueId>{b.binary(
+              ir::BinaryOp::Add, c[0], b.binary(ir::BinaryOp::Mul, e, x))};
+        });
+    b.if_else(
+        b.cmp(ir::CmpOp::Gt, th, b.constant(2.0)),
+        [&] {
+          b.reject("theta is above 2");
+          return std::vector<ValueId>{};
+        },
+        [] { return std::vector<ValueId>{}; });
+    b.target_add(acc[0]);
+  });
+}
+
+static ir::JitPolicy forced_policy() {
+  ir::JitPolicy policy;
+  policy.mode = JitMode::Force;
+  policy.count_runs = true;
+  policy.apply_env();
+  return policy;
+}
+
+static void jit_runner_direct_tests() {
+  const auto M = loop_model();
+  ir::JitEntries e;
+  e.fwd = M->ad.fwd_fn;
+  e.bwd = M->ad.bwd_fn;
+  const auto jit = JitRunner::compile(M->m, e, forced_policy(), "loop_model");
+  check(jit != nullptr, "JitRunner::compile returns a runner");
+  if (expect_jit()) {
+    if (!jit->compiled())
+      std::printf("  loop_model fallback: %s\n", jit->fallback().c_str());
+    check(jit->compiled(), "the hand-built loop compiles");
+  }
+  IrDriver d(M->m, M->ad);
+  for (double theta : {.3, -1.25, 2.5}) {
+    const Result ref = d.gradient(nullptr, nullptr, theta);
+    const std::string at = " (theta " + std::to_string(theta) + ")";
+    check(ref.threw == (theta > 2), "the interpreter's reference" + at);
+    // Every mix of paths: generated code writes the interpreter's tape.
+    const JitRunner* j = jit.get();
+    const std::pair<const JitRunner*, const JitRunner*> mixes[] = {
+        {j, j}, {j, nullptr}, {nullptr, j}};
+    for (const auto& mix : mixes) {
+      const Result r = d.gradient(mix.first, mix.second, theta);
+      if (!same(r, ref)) {
+        print("mix", r);
+        print("interp", ref);
+      }
+      check(same(r, ref), std::string("Fwd ") + (mix.first ? "jit" : "interp") +
+                              ", Bwd " + (mix.second ? "jit" : "interp") +
+                              " matches the interpreter" + at);
+    }
+    if (theta > 2)
+      check(ref.error == "domain_error: theta is above 2",
+            "a reject without operands is a domain_error");
+  }
+  if (expect_jit())
+    check(jit->jit_runs() > 0 && jit->interp_runs() == 0,
+          "the direct runs used native code");
+
+  // An op that the crate cannot lower: the runner says why and interprets.
+  const auto U = ir_model([](ir::Builder& b, ir::ValueId th) {
+    b.target_add(b.binary(ir::BinaryOp::Atan2, th, b.constant(2.0)));
+  });
+  ir::JitEntries ue;
+  ue.fwd = U->ad.fwd_fn;
+  ue.bwd = U->ad.bwd_fn;
+  const auto ujit = JitRunner::compile(U->m, ue, forced_policy(), "atan2");
+  if (expect_jit())
+    check(!ujit->compiled() && ujit->fallback().rfind("unsupported:", 0) == 0,
+          "atan2 is refused as unsupported: " + ujit->fallback());
+  IrDriver ud(U->m, U->ad);
+  const Result ur = ud.gradient(ujit.get(), ujit.get(), .7);
+  const Result uref = ud.gradient(nullptr, nullptr, .7);
+  check(same(ur, uref) && ujit->interp_runs() == 2 && ujit->jit_runs() == 0,
+        "an unsupported module runs the interpreter");
+
+#ifndef _WIN32
+  // fork(): the child installs the kept code again and keeps running it.
+  if (!expect_jit()) return;
+  const Result parent = d.gradient(jit.get(), jit.get(), .3);
+  const int64_t jit_before = jit->jit_runs(),
+                interp_before = jit->interp_runs();
+  std::fflush(stdout);
+  std::fflush(stderr);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    const Result child = d.gradient(jit.get(), jit.get(), .3);
+    const Result again = d.gradient(jit.get(), jit.get(), .3);
+    const bool ok = same(child, parent) && same(again, parent) &&
+                    jit->jit_runs() == jit_before + 4 &&
+                    jit->interp_runs() == interp_before;
+    _exit(ok ? 0 : 1);
+  }
+  int status = -1;
+  check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+            WEXITSTATUS(status) == 0,
+        "a forked child runs the native code again");
+  check(same(d.gradient(jit.get(), jit.get(), .3), parent) &&
+            jit->jit_runs() == jit_before + 2,
+        "the parent keeps its native code after a fork");
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // A compiled Kalman filter against the unrolled graph
 
 static std::string slurp(const std::string& path) {
@@ -1188,6 +1700,10 @@ int main() {
   bounded_memory_tests();
   program_kind_tests();
   replaced_kernel_tests();
+  jit_policy_tests();
+  jit_clone_tests();
+  jit_error_tests();
+  jit_runner_direct_tests();
   kalman_tests();
   if (failures == 0) std::printf("test_stanlir_loops OK\n");
   return failures != 0;

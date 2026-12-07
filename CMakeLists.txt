@@ -648,6 +648,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/stanlir_ad.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_lower_loop.cpp
+  runtime/src/stanlir_jit_runner.cpp
   runtime/src/message_sink.cpp
   runtime/src/executor_pool.cpp
   runtime/src/reroll.cpp
@@ -675,6 +676,13 @@ endif()
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
+if(STANLI_ENABLE_JIT)
+  # stanlir_jit_runner.cpp calls the crate under STANLI_HAS_JIT and includes
+  # stanli_jit_exec.h. Every library built from these objects links
+  # stanli_jit below.
+  target_link_libraries(stanli_runtime_objects PRIVATE stanli_jit)
+  target_compile_definitions(stanli_runtime_objects PRIVATE STANLI_HAS_JIT=1)
+endif()
 if(NOT EMSCRIPTEN)
   # Preserve Threads::Threads' compile requirements (notably -pthread on
   # Linux) now that these sources are compiled outside their final targets.
@@ -809,12 +817,24 @@ elseif(UNIX)
     -static-libstdc++ -static-libgcc)
 endif()
 if(STANLI_ENABLE_JIT)
-  # The archive holds one prelinked object, which is linked only when the
-  # runtime references a stanli_jit_* entry point (none does yet). Every Rust
-  # and Cranelift symbol in it is already local. The entry points match the
-  # stanli_* export pattern, though, so a runtime that calls them must keep
-  # them out of the exports (see rust/stanli_jit/README.md).
-  target_link_libraries(stanli_shared PRIVATE stanli_jit)
+  # The archive holds one prelinked object in which every Rust and Cranelift
+  # symbol is already local. Its seven stanli_jit_* entry points, which
+  # stanlir_jit_runner.cpp calls, match the stanli_* export pattern, so the
+  # link hides them: ld64 loads the archive with -load_hidden, and ELF
+  # linkers drop its symbols from the exports with --exclude-libs.
+  if(APPLE)
+    add_dependencies(stanli_shared stanli_jit_cargo)
+    target_link_options(stanli_shared PRIVATE
+      "LINKER:-load_hidden,$<TARGET_FILE:stanli_jit>")
+    set_property(TARGET stanli_shared APPEND PROPERTY LINK_DEPENDS
+      $<TARGET_FILE:stanli_jit>)
+  else()
+    target_link_libraries(stanli_shared PRIVATE stanli_jit)
+    if(NOT WIN32)
+      target_link_options(stanli_shared PRIVATE
+        "LINKER:--exclude-libs,$<TARGET_FILE_NAME:stanli_jit>")
+    endif()
+  endif()
   target_compile_definitions(stanli_shared PRIVATE STANLI_HAS_JIT=1)
 endif()
 
@@ -980,6 +1000,9 @@ if(STANLI_SHARED_TEST_RUNTIME AND NOT STANLI_SANITIZE AND
   if(APPLE)
     target_link_options(stanli_test_runtime PRIVATE
                         -Wl,-undefined,dynamic_lookup)
+  endif()
+  if(STANLI_ENABLE_JIT)
+    target_link_libraries(stanli_test_runtime PRIVATE stanli_jit)
   endif()
   set(STANLI_TEST_RUNTIME_TARGET stanli_test_runtime)
 endif()

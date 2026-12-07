@@ -27,6 +27,18 @@ extern "C" {
 #define STANLI_SLR1_MAGIC 0x31524C53u
 #define STANLI_SLR1_VERSION 1u
 
+/* Reserved kernel site opcodes (the SLR1 site record's opcode). Generated
+ * code may compute these runtime kernels inline and call the kernel only
+ * when the inline checks fail; a generator that does not know them calls
+ * the kernel.
+ *   TABLE_READ: forward (cursor) -> out[len]. KernelCtx::udata points to
+ *     { const double* data; int64_t size; }. When cursor >= 0 and
+ *     (int64_t)cursor <= size - len, out = data[cursor, cursor + len).
+ *   LOOP_BOUNDS: forward (lo, hi) -> (lo, hi). When both are integers in
+ *     int32_t's range, the outputs are the inputs. */
+#define STANLI_JIT_SITE_TABLE_READ 0xFFFFu
+#define STANLI_JIT_SITE_LOOP_BOUNDS 0xFFFEu
+
 /* stanli_jit_options.flags */
 #define STANLI_JIT_FLAG_FAST_MODE (1u << 0)
 #define STANLI_JIT_FLAG_VECTORIZE (1u << 1)
@@ -182,7 +194,9 @@ typedef enum stanli_jit_fn_id {
   STANLI_JIT_FN_COUNT
 } stanli_jit_fn_id;
 
-/* Runs a kernel (`ctx` is a KernelCtx*, `fn` a void (*)(KernelCtx&)). */
+/* Runs a kernel (`ctx` is a KernelCtx*, `fn` a void (*)(KernelCtx&)). A
+ * kernel reads and writes memory only through `ctx`: the call never changes
+ * the frame's tapes, and on failure it stores the exception in the frame. */
 typedef int32_t (*stanli_jit_call_kernel_fn)(void* ctx, const void* fn,
                                              stanli_jit_frame* frame);
 /* Grows tape stack `which` (0 f64, 1 bits, 2 trips) to hold `need` items. */

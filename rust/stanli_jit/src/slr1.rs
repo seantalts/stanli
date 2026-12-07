@@ -38,6 +38,10 @@ pub const SLR1_MAGIC: u32 = 0x3152_4C53;
 pub const SLR1_VERSION: u32 = 1;
 pub const ABI_VERSION: u32 = 1;
 pub const ENTRY_COUNT: usize = 4;
+/// Reserved site opcodes (stanli_jit.h): runtime kernels whose contract
+/// generated code may compute inline.
+pub const SITE_TABLE_READ: u16 = 0xFFFF;
+pub const SITE_LOOP_BOUNDS: u16 = 0xFFFE;
 pub const MAX_IR_BYTES: usize = 16 * 1024 * 1024;
 pub const NONE: u32 = u32::MAX;
 
@@ -235,6 +239,9 @@ pub struct Func {
 
 #[derive(Debug, Default)]
 pub struct Site {
+    /// The kernel's opcode, or a reserved builtin (`SITE_TABLE_READ`,
+    /// `SITE_LOOP_BOUNDS`) that generated code may inline.
+    pub opcode: u16,
     pub variant: u8,
     pub unit_seed: u8,
     pub scratch_len: i64,
@@ -643,7 +650,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
     let n_sites = r.count(2 + 8 + 8 + 4, "kernel sites")?;
     let mut sites = Vec::with_capacity(n_sites);
     for _ in 0..n_sites {
-        let _opcode = r.u16("a site")?;
+        let opcode = r.u16("a site")?;
         let variant = r.u8("a site")?;
         let unit_seed = r.u8("a site")?;
         let _n_in = r.u8("a site")?;
@@ -663,6 +670,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
             ));
         }
         sites.push(Site {
+            opcode,
             variant,
             unit_seed,
             scratch_len,

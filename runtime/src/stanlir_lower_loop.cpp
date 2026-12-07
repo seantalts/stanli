@@ -8,10 +8,13 @@
 #include <stanli/pairwise_sum.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -715,8 +718,7 @@ class TableAnalyzer {
       a.head_D = h.D;
       a.head_V = h.V;
       out = h;
-      return runtime || body_rt || !a.loop_entry.empty() ||
-             !a.loop_end.empty();
+      return runtime || body_rt || !a.loop_entry.empty() || !a.loop_end.empty();
     };
     return settle(a, s, annotate, pass);
   }
@@ -848,16 +850,23 @@ double compensated_result(const double* st) {
   return std::isfinite(sum[0]) ? sum[0] + error[0] : sum[0];
 }
 
+// The udata of the table site (STANLI_JIT_SITE_TABLE_READ), which
+// generated code reads at these offsets.
 struct TableRef {
   const double* data = nullptr;
   int64_t size = 0;
 };
+static_assert(offsetof(TableRef, data) == 0 && offsetof(TableRef, size) == 8 &&
+                  sizeof(double*) == 8,
+              "stanli_jit.h's table read layout");
 void table_read_forward(KernelCtx& c) {
   const auto& t = *static_cast<const TableRef*>(c.udata);
   const double raw = c.in[0].data[0];
-  const int64_t at = (int64_t)raw;
-  if (!(raw >= 0) || at > t.size - c.out.len)
+  // As in generated code: a cursor that is not a number of at least zero
+  // fails, and a fraction truncates.
+  if (!(raw >= 0) || raw >= 0x1p63 || (int64_t)raw > t.size - c.out.len)
     throw std::logic_error("StanLIR loop table read out of range");
+  const int64_t at = (int64_t)raw;
   std::memcpy(c.out.data, t.data + at, (size_t)c.out.len * sizeof(double));
 }
 
@@ -894,7 +903,9 @@ class ChunkedTable {
     while (chunks_.size() > (size_t)((size_ + kMask) >> kShift) + 1)
       chunks_.pop_back();
   }
-  void set(int64_t at, double v) { chunks_[(size_t)(at >> kShift)][at & kMask] = v; }
+  void set(int64_t at, double v) {
+    chunks_[(size_t)(at >> kShift)][at & kMask] = v;
+  }
   std::vector<double> take() {
     std::vector<double> out((size_t)size_);
     for (int64_t at = 0; at < size_; at += kChunk) {
@@ -1210,6 +1221,7 @@ class Lowerer {
       TableRef ref{prog_->table.data(), (int64_t)prog_->table.size()};
       auto owned = std::make_shared<TableRef>(ref);
       KernelSite s;
+      s.opcode = STANLI_JIT_SITE_TABLE_READ;
       s.forward = table_read_forward;
       s.n_in = 1;
       s.udata = owned;
@@ -1416,6 +1428,19 @@ class Lowerer {
       return false;
     for (int k = 0; k < op.n_in; ++k)
       if (I.len(op.in[k]) != 1) return false;
+    if (op.opcode == OP_EXPV || op.opcode == OP_LOGV) {
+      // On one element the registered kernels compute std::exp and
+      // std::log (Eigen's scalar path), and their pullbacks add
+      // out_adj * out and out_adj / in, as the Exp and Log rules do.
+      const Kernel* k = find_kernel(op.opcode);
+      if (!k || n.forward != k->forward || n.backward != k->backward ||
+          op.n_in != 1)
+        return false;
+      put(op.out,
+          b.unary(op.opcode == OP_EXPV ? UnaryOp::Exp : UnaryOp::Log, ins[0]));
+      if (prog_) ++prog_->native_ops;
+      return true;
+    }
     if (!builtin_scalar_call(op.opcode, n.forward, n.backward)) return false;
     ValueId y;
     switch (op.opcode) {
@@ -1505,6 +1530,7 @@ class Lowerer {
   std::pair<ValueId, ValueId> bounds(const Node& n) {
     if (bounds_site_ == kNone) {
       KernelSite s;
+      s.opcode = STANLI_JIT_SITE_LOOP_BOUNDS;
       s.forward = loop_bounds_forward;
       s.n_in = 2;
       s.primal_read_mask = 0;
@@ -1940,8 +1966,7 @@ class Lowerer {
       skip(n);
       return;
     }
-    events(a.pre,
-           a.table && (n.kind == Node::If || n.kind == Node::For));
+    events(a.pre, a.table && (n.kind == Node::If || n.kind == Node::For));
     switch (n.kind) {
       case Node::Sequence:
         for (const Node& c : n.children) tnode(c);
@@ -2142,8 +2167,7 @@ class Lowerer {
       SlotSet live = hl;
       live.unite(I.cond_after[(size_t)k]);
       w.each([&](int s) {
-        if (live.has(s) && a.join_D.has(s) &&
-            (a.head_D.has(s) || !hl.has(s)))
+        if (live.has(s) && a.join_D.has(s) && (a.head_D.has(s) || !hl.has(s)))
           y.slots.push_back(s);
       });
     } else {
@@ -2202,8 +2226,7 @@ class Lowerer {
     }
     const ValueId hi = b.cast(CastOp::ToI32, table_scalar());
     const std::vector<ValueId> outs = b.for_loop(
-        c_one_i_, hi, collect(y),
-        [&](ValueId, const std::vector<ValueId>& cv) {
+        c_one_i_, hi, collect(y), [&](ValueId, const std::vector<ValueId>& cv) {
           assign(y, cv);
           other();
           tnode(cond_block);
@@ -2441,10 +2464,63 @@ std::unique_ptr<LoopProgram> build_loop_program(
 // ---------------------------------------------------------------------------
 // The engine
 
-// A program and a frame to run it in. Programs are immutable once built,
-// so executor copies of one plan share them.
+std::shared_ptr<const JitRunner> JitLoopRunner::compile(
+    const LoopProgram& prog) {
+  JitEntries e;
+  const char* kind = "values";
+  if (prog.kind == LoopProgramKind::Gradient) {
+    // The tape-free primal serves no-reverse forwards; the crate ignores a
+    // function's role, so it takes the write_array slot.
+    e.fwd = prog.ad.fwd_fn;
+    e.bwd = prog.ad.bwd_fn;
+    e.write_array = prog.primal_fn;
+    kind = "gradient";
+  } else {
+    e.fwd = prog.primal_fn;
+    if (prog.kind == LoopProgramKind::NoReverse) kind = "no_reverse";
+  }
+  return JitRunner::compile(prog.m, e, policy_,
+                            std::string("structured_loop ") + kind);
+}
+
+// A program's compiled code, made once by the runner at the program's
+// compile_after_runs()-th forward and shared by every executor copy that
+// runs the program, possibly on other threads.
+struct LoopEngine::JitSlot {
+  std::mutex mu;
+  std::atomic<int64_t> runs{0};
+  std::atomic<bool> done{false};
+  std::shared_ptr<const JitRunner> jit;  // set under mu before done
+
+  const JitRunner* current() const {
+    return done.load(std::memory_order_acquire) ? jit.get() : nullptr;
+  }
+  // Counts a forward and compiles at the runner's count. A thread that
+  // finds another one compiling keeps interpreting.
+  const JitRunner* on_forward(LoopRunner& runner, const LoopProgram& prog) {
+    if (done.load(std::memory_order_acquire)) return jit.get();
+    if (runs.fetch_add(1, std::memory_order_relaxed) + 1 <
+        (int64_t)runner.compile_after_runs())
+      return nullptr;
+    std::unique_lock<std::mutex> lock(mu, std::try_to_lock);
+    if (!lock.owns_lock()) return nullptr;
+    if (!done.load(std::memory_order_relaxed)) {
+      try {
+        jit = runner.compile(prog);
+      } catch (...) {
+        jit = nullptr;  // out of memory: keep interpreting
+      }
+      done.store(true, std::memory_order_release);
+    }
+    return jit.get();
+  }
+};
+
+// A program and a frame to run it in. Programs, and their compiled code,
+// are immutable once built, so executor copies of one plan share them.
 struct LoopEngine::Bound {
   std::shared_ptr<const LoopProgram> prog;
+  std::shared_ptr<JitSlot> jit;
   std::vector<double> vals, adj, data;
   std::vector<KernelCtx> ctxs;
   std::vector<const void*> site_fns;
@@ -2453,8 +2529,10 @@ struct LoopEngine::Bound {
   IrFrame frame;
   bool seed_params = true;  // active imports do not overlap
 
-  Bound(std::shared_ptr<const LoopProgram> program, const StructuredLoop& p)
-      : prog(std::move(program)) {
+  Bound(std::shared_ptr<const LoopProgram> program,
+        std::shared_ptr<JitSlot> slot, const StructuredLoop& p)
+      : prog(std::move(program)),
+        jit(slot ? std::move(slot) : std::make_shared<JitSlot>()) {
     // Overlapping active imports share outer adjoint cells; their totals
     // are then added rather than seeded.
     for (size_t a = 0; a < p.imports.size(); ++a)
@@ -2494,13 +2572,24 @@ struct LoopEngine::Bound {
     frame.fns = stanli_jit_default_fns();
     frame.site_fns = site_fns.data();
     frame.eval_state = &own_eval;
+    JitRunner::bind_sites(m, frame);
+  }
+
+  // `code` is the program's compiled code, or null for the runner.
+  int32_t run(LoopRunner& runner, const JitRunner* code, uint32_t fn) {
+    return code ? code->run(prog->m, fn, frame)
+                : runner.run(prog->m, fn, frame);
   }
 };
 
 LoopEngine::LoopEngine(const StructuredLoop& plan, LoopLowerOptions options,
                        std::unique_ptr<LoopRunner> runner)
     : plan_(plan), options_(options), runner_(std::move(runner)) {
-  if (!runner_) runner_ = std::make_unique<InterpLoopRunner>();
+  if (!runner_) {
+    JitPolicy policy = options_.jit;
+    policy.apply_env();
+    runner_ = std::make_unique<JitLoopRunner>(policy);
+  }
   if (debug_env("STANLI_NO_LOOP_TABLES")) options_.data_tables = false;
   if (debug_env("STANLI_NO_LOOP_NATIVE_SCALARS"))
     options_.native_scalars = false;
@@ -2516,9 +2605,15 @@ bool LoopEngine::clone_from(const KernelState& other) {
   // Kernel sites borrow the plan's op data, so only a copy of the same plan
   // may share programs.
   if (!src || &src->plan_ != &plan_) return false;
+  // Compiled code follows the program when both engines use the same kind
+  // of runner.
+  const bool same_runner =
+      std::strcmp(src->runner_->name(), runner_->name()) == 0;
   for (int k = 0; k < 3; ++k)
     if (src->bound_[k])
-      bound_[k] = std::make_unique<Bound>(src->bound_[k]->prog, plan_);
+      bound_[k] = std::make_unique<Bound>(
+          src->bound_[k]->prog, same_runner ? src->bound_[k]->jit : nullptr,
+          plan_);
   data_only_ = src->data_only_;
   return true;
 }
@@ -2526,6 +2621,11 @@ bool LoopEngine::clone_from(const KernelState& other) {
 const LoopProgram* LoopEngine::program(LoopProgramKind kind) const {
   const auto& b = bound_[(size_t)kind];
   return b ? b->prog.get() : nullptr;
+}
+
+const JitRunner* LoopEngine::jit(LoopProgramKind kind) const {
+  const auto& b = bound_[(size_t)kind];
+  return b ? b->jit->current() : nullptr;
 }
 
 LoopEngine::Bound& LoopEngine::bind(KernelCtx& ctx, LoopProgramKind kind) {
@@ -2569,7 +2669,8 @@ LoopEngine::Bound& LoopEngine::bind(KernelCtx& ctx, LoopProgramKind kind) {
     std::vector<const double*> values;
     for (const auto& in : p.imports)
       values.push_back(ctx.in[in.input].data + in.offset);
-    auto prog = build_loop_program(p, values, kind, options_);
+    std::shared_ptr<const LoopProgram> prog =
+        build_loop_program(p, values, kind, options_);
     ++built_;
     if (options_.diagnostics) {
       const LoopTableStats& t = prog->tables;
@@ -2589,9 +2690,11 @@ LoopEngine::Bound& LoopEngine::bind(KernelCtx& ctx, LoopProgramKind kind) {
           " table_doubles=" + std::to_string(t.table_doubles) +
           " hoisted_doubles=" + std::to_string(t.hoisted_doubles) +
           " compacted_loops=" + std::to_string(t.compacted_loops) +
-          " skipped_trips=" + std::to_string(t.skipped_trips));
+          " skipped_trips=" + std::to_string(t.skipped_trips) +
+          " runner=" + runner_->name() +
+          " jit_after_runs=" + std::to_string(runner_->compile_after_runs()));
     }
-    slot = std::make_unique<Bound>(std::move(prog), p);
+    slot = std::make_unique<Bound>(std::move(prog), nullptr, p);
     // From now on the gradient program runs the no-reverse forwards.
     if (kind == LoopProgramKind::Gradient)
       bound_[(size_t)LoopProgramKind::NoReverse].reset();
@@ -2631,7 +2734,8 @@ void LoopEngine::forward(KernelCtx& ctx) {
   f.mode = primal ? 1 : 0;
   f.eval_state = ctx.eval_state ? ctx.eval_state : &B.own_eval;
   const uint32_t fn = primal ? prog.primal_fn : prog.ad.fwd_fn;
-  if (runner_->run(m, fn, f) != 0) {
+  const JitRunner* code = B.jit->on_forward(*runner_, prog);
+  if (B.run(*runner_, code, fn) != 0) {
     std::exception_ptr e = f.exception;
     f.exception = nullptr;
     f.tape.reset();
@@ -2713,7 +2817,9 @@ void LoopEngine::backward(KernelCtx& ctx) {
   f.lp_adj = 0.0;
   f.mode = 0;
   f.exception = nullptr;
-  if (runner_->run(m, prog.ad.bwd_fn, f) != 0) {
+  // Compiled code writes the interpreter's tape, so a Bwd may run natively
+  // after an interpreted Fwd when another copy compiled in between.
+  if (B.run(*runner_, B.jit->current(), prog.ad.bwd_fn) != 0) {
     std::exception_ptr e = f.exception;
     f.exception = nullptr;
     f.tape.reset();

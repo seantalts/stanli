@@ -1718,6 +1718,202 @@ void test_kernels() {
   CHECK(caught);
 }
 
+// The table read and loop bounds sites (stanli_jit.h): generated code
+// does the common case itself and calls the kernel for anything else.
+struct TestTable {
+  const double* data;
+  int64_t size;
+};
+thread_local int g_site_calls = 0;
+void k_table_read(TestCtx& c) {
+  ++g_site_calls;
+  const auto* t = static_cast<const TestTable*>(c.udata);
+  const double raw = c.in[0].data[0];
+  if (!t || !(raw >= 0) || raw >= 0x1p63 || (int64_t)raw > t->size - c.out.len)
+    throw std::logic_error("table read out of range");
+  std::memcpy(c.out.data, t->data + (int64_t)raw,
+              (size_t)c.out.len * sizeof(double));
+}
+void k_loop_bounds(TestCtx& c) {
+  ++g_site_calls;
+  const double lo = c.in[0].data[0], hi = c.in[1].data[0];
+  for (double x : {lo, hi})
+    if (!(x >= INT32_MIN && x <= INT32_MAX) || std::trunc(x) != x)
+      throw std::logic_error("invalid integer bounds");
+  c.out.data[0] = lo;
+  c.out2.data[0] = hi;
+}
+
+void test_site_fast_paths() {
+  const double table[5] = {10, 11, 12, 13, 14};
+  TestTable ref{table, 5};
+  {
+    uint32_t y = 0;
+    Single s([&](Slr1Builder& b) {
+      TSite site;
+      site.opcode = STANLI_JIT_SITE_TABLE_READ;
+      site.n_in = 1;
+      site.may_throw = 0;
+      site.forward = k_table_read;
+      const uint32_t k = b.add_site(site);
+      y = b.value(vec(2));
+      b.emit(kCallKernel, 0, {b.arg(scalar(), 0)}, {y}, k);
+    });
+    Jit j;
+    CHECK_EQ_I(compile(j, s.b.serialize()), 0);
+    if (j.rc == 0) {
+      // In range, generated code reads the table without the kernel; a
+      // fraction truncates, as in the kernel.
+      for (double at : {0.0, 3.0, 2.5, -0.0}) {
+        Machine m(s.b);
+        m.ctxs[0].udata = &ref;
+        m.set_data({at});
+        m.reset();
+        g_site_calls = 0;
+        CHECK_EQ_I(run(j, m), 0);
+        CHECK_EQ_I(g_site_calls, 0);
+        CHECK_BITS(m.v(y, 0), table[(int)at]);
+        CHECK_BITS(m.v(y, 1), table[(int)at + 1]);
+      }
+      // Anything else goes to the kernel, which throws.
+      for (double at : {4.0, -1.0, std::nan(""), 1e300, -1e300}) {
+        Machine m(s.b);
+        m.ctxs[0].udata = &ref;
+        m.set_data({at});
+        m.reset();
+        g_site_calls = 0;
+        CHECK_EQ_I(run(j, m), 1);
+        CHECK_EQ_I(g_site_calls, 1);
+        CHECK(error_of(1, m) == "table read out of range");
+      }
+      Machine m(s.b);
+      m.ctxs[0].udata = nullptr;  // no table bound: the kernel decides
+      m.set_data({0.0});
+      m.reset();
+      g_site_calls = 0;
+      CHECK_EQ_I(run(j, m), 1);
+      CHECK_EQ_I(g_site_calls, 1);
+    }
+  }
+  {
+    uint32_t lo = 0, hi = 0, sum = 0;
+    Single s([&](Slr1Builder& b) {
+      TSite site;
+      site.opcode = STANLI_JIT_SITE_LOOP_BOUNDS;
+      site.n_in = 2;
+      site.forward = k_loop_bounds;
+      const uint32_t k = b.add_site(site);
+      lo = b.value(scalar(kI32));
+      hi = b.value(scalar(kI32));
+      b.emit(kCallKernel, 0, {b.arg(scalar(), 0), b.arg(scalar(), 1)}, {lo, hi},
+             k);
+      // The bounds as integers: their shadows must match their values.
+      sum = b.emit1(kCast, 0, {b.binary(bIAdd, lo, hi)}, scalar());
+    });
+    Jit j;
+    CHECK_EQ_I(compile(j, s.b.serialize()), 0);
+    if (j.rc == 0) {
+      const double big = 2147483647.0, small = -2147483648.0;
+      for (auto [a, z] : {std::pair{1.0, 10.0},
+                          {-0.0, 3.0},
+                          {small, 0.0},
+                          {0.0, big},
+                          {-5.0, -7.0}}) {
+        Machine m(s.b);
+        m.set_data({a, z});
+        m.reset();
+        g_site_calls = 0;
+        CHECK_EQ_I(run(j, m), 0);
+        CHECK_EQ_I(g_site_calls, 0);
+        CHECK_BITS(m.v(lo), a);
+        CHECK_BITS(m.v(hi), z);
+        CHECK_BITS(m.v(sum), (double)((int32_t)a + (int32_t)z));
+      }
+      for (auto [a, z] : {std::pair{1.5, 10.0},
+                          {1.0, std::nan("")},
+                          {big + 1, 0.0},
+                          {0.0, small - 1},
+                          {-HUGE_VAL, 0.0}}) {
+        Machine m(s.b);
+        m.set_data({a, z});
+        m.reset();
+        g_site_calls = 0;
+        CHECK_EQ_I(run(j, m), 1);
+        CHECK_EQ_I(g_site_calls, 1);
+        CHECK(error_of(1, m) == "invalid integer bounds");
+      }
+    }
+  }
+}
+
+// A backward call whose output is empty still has an adjoint cell (of
+// length zero); the kernel sees out_adj = 0 and an empty out_adj_vec.
+void k_empty_back(TestCtx& c) {
+  g_seen = KernelSeen{};
+  g_seen.out_adj = c.out_adj;
+  g_seen.out_adj_vec = c.out_adj_vec;
+  c.in_adj[0].data[0] += 1.0;
+}
+void k_empty(TestCtx&) {}
+void test_empty_output_adjoint() {
+  Slr1Builder b;
+  const uint32_t fwd = b.begin_function();
+  TSite site;
+  site.n_in = 1;
+  site.forward = k_empty;
+  site.backward = k_empty_back;
+  const uint32_t k = b.add_site(site);
+  const uint32_t x = b.arg(scalar(), 0);
+  const uint32_t e = b.value(vec(0));
+  b.emit(kCallKernel, 0, {x}, {e}, k);
+  const uint32_t bwd = b.begin_function();
+  b.emit(kCallKernel, 3 /*BackwardRead*/, {x, x, e, e}, {}, k, 1);
+  b.cells(bwd, {x, e});
+  b.entries[STANLI_JIT_ENTRY_FWD] = fwd;
+  b.entries[STANLI_JIT_ENTRY_BWD] = bwd;
+  Jit j;
+  CHECK_EQ_I(compile(j, b.serialize()), 0);
+  if (j.rc != 0) return;
+  Machine m(b);
+  m.set_data({2.0});
+  m.reset();
+  CHECK_EQ_I(run(j, m), 0);
+  m.adj[0] = 0.0;
+  m.adj[1] = 99.0;  // past the empty cell: must not be read as out_adj
+  m.rewind();
+  CHECK_EQ_I(run(j, m, STANLI_JIT_ENTRY_BWD), 0);
+  CHECK_BITS(g_seen.out_adj, 0.0);
+  CHECK_EQ_I(g_seen.out_adj_vec.len, 0);
+  CHECK_BITS(m.cell(bwd, x), 1.0);
+}
+
+// A function of LARGE_FN_OPS ops or more compiles without Cranelift's
+// optimizer; it must give the same bits as a small one at every level.
+void test_large_function() {
+  uint32_t acc = 0;
+  Single s([&](Slr1Builder& b) {
+    acc = b.arg(scalar(), 0);
+    const uint32_t c = b.arg(scalar(), 1);
+    for (int k = 0; k < 1200; ++k)
+      acc = b.binary(k % 3 == 0 ? bMul : bAdd, acc, k % 2 ? c : b.konst(k));
+  });
+  double want = 1.25;
+  for (int k = 0; k < 1200; ++k) {
+    const double r = k % 2 ? 0.75 : (double)k;
+    want = k % 3 == 0 ? want * r : want + r;
+  }
+  for (uint32_t lvl = 0; lvl <= 2; ++lvl) {
+    Jit j;
+    CHECK_EQ_I(compile(j, s.b.serialize(), STANLI_JIT_FLAG_VERIFY_IR, lvl), 0);
+    if (j.rc != 0) continue;
+    Machine m(s.b);
+    m.set_data({1.25, 0.75});
+    m.reset();
+    CHECK_EQ_I(run(j, m), 0);
+    CHECK_BITS(m.v(acc), want);
+  }
+}
+
 void test_guards() {
   struct Case {
     std::function<void(Slr1Builder&)> build;
@@ -2779,6 +2975,9 @@ int main(int argc, char** argv) {
   test_for_loops();
   test_while_and_if();
   test_kernels();
+  test_site_fast_paths();
+  test_empty_output_adjoint();
+  test_large_function();
   test_guards();
   test_tape();
   test_containers();

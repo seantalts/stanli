@@ -1,0 +1,136 @@
+// Native code for a StanLIR module through the Cranelift crate
+// (rust/stanli_jit), with the interpreter as the fallback.
+//
+// JitRunner::compile serializes a post-AD module (serialize_slr1), compiles
+// the requested functions into one stanli_jit_code and installs it in
+// executable memory. The result always exists: when the policy, the build,
+// the process or the module rules native code out, it records why and
+// JitRunner::run calls interpret() instead. Generated code returns the
+// interpreter's status (0, or 1 with IrFrame::exception set), so a caller
+// treats both paths alike.
+//
+// This header does not depend on the crate. Builds without STANLI_HAS_JIT
+// compile the same interface, and every module falls back to the
+// interpreter with the reason "not_built".
+//
+// Thread safety. An installed module is immutable: any number of threads
+// may run one JitRunner at once, each with its own IrFrame. After fork() the
+// child's first run installs the kept code again (the crate refuses a
+// mapping from before the fork); if that fails, the runner uses the
+// interpreter from then on.
+//
+// Before running generated code, a frame needs JitRunner::bind_sites: SLR1
+// carries no kernel udata, so the runtime stores each site's idata and udata
+// in IrFrame::ctxs once. The interpreter overwrites the same fields per call,
+// so a frame prepared this way serves both.
+#ifndef STANLI_STANLIR_JIT_RUNNER_HPP
+#define STANLI_STANLIR_JIT_RUNNER_HPP
+
+#include <stanli/stanlir.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace stanli {
+namespace ir {
+
+enum class JitMode : uint8_t {
+  Auto,   // compile modules that pass the work threshold
+  Off,    // always interpret
+  Force,  // compile every module, whatever its size
+};
+
+// Whether and when to compile. The decision depends only on the module, so
+// two runs of one model take the same path.
+struct JitPolicy {
+  JitMode mode = JitMode::Auto;
+  // A module without loops runs each op once per evaluation, so it needs
+  // enough ops to repay the compile.
+  uint64_t min_ops = STANLI_JIT_DEFAULT_MIN_OPS;
+  // A module with a For or While runs its body once per trip, a number that
+  // only the data knows, so any loop is worth compiling once the module
+  // has run min_runs times. Measured on an M-series Mac: about 3 ms for 17
+  // to 124 ops, 40 ms for 280, and 30 ms on average for the 6662 programs
+  // (200 ops on average) of test_structured_loop.
+  uint64_t loop_min_ops = 1;
+  uint64_t max_ir_bytes = STANLI_JIT_MAX_IR_BYTES;
+  // Under JitMode::Auto, a caller that runs a module repeatedly (the loop
+  // engine) compiles it at its min_runs-th forward and interprets the ones
+  // before. A compile costs about 0.15 ms per op, so a model evaluated a
+  // handful of times (a test, a one-off log density) never pays for it,
+  // while a sampler compiles during its first iterations. Both paths give
+  // the same bits, so the count changes only speed.
+  uint32_t min_runs = 16;
+  // One diagnostic line per compile, and a summary at exit.
+  bool stats = false;
+  // Count the runs of each path (JitRunner::jit_runs, interp_runs). Always
+  // on with `stats`.
+  bool count_runs = false;
+
+  // Applies the environment, in every build: STANLI_DISABLE_JIT turns the
+  // JIT off, STANLI_JIT_FORCE compiles every module and STANLI_JIT_STATS
+  // prints statistics. Each is on when set to 1, true, yes or on. They
+  // change speed, not results (but see "Known differences" in
+  // rust/stanli_jit/README.md), so they are not developer switches. Call it
+  // when preparing a model or binding an executor, never per evaluation.
+  void apply_env();
+};
+
+// The functions to compile, by STANLI_JIT_ENTRY_* slot. A slot holds any
+// function: the crate ignores the role, so a third function (a primal
+// forward without a tape, say) can use the write_array slot.
+struct JitEntries {
+  uint32_t fwd = kNone;
+  uint32_t bwd = kNone;
+  uint32_t write_array = kNone;
+  uint32_t jvp = kNone;
+};
+
+// True when the runtime was built with the crate (STANLI_HAS_JIT).
+bool jit_compiled_in() noexcept;
+// True when it was, and this process can map executable memory.
+bool jit_available() noexcept;
+
+class JitRunner {
+ public:
+  // Never throws for a reason that the interpreter can absorb; `label`
+  // names the module in diagnostics.
+  static std::shared_ptr<const JitRunner> compile(const Module& m,
+                                                  const JitEntries& entries,
+                                                  const JitPolicy& policy,
+                                                  const std::string& label);
+  ~JitRunner();
+  JitRunner(const JitRunner&) = delete;
+  JitRunner& operator=(const JitRunner&) = delete;
+
+  // Whether native code was installed.
+  bool compiled() const noexcept;
+  // Why not: "disabled", "not_built", "exec_unavailable", "below_threshold",
+  // "too_large", "unsupported: ..." or "error: ..."; empty when compiled.
+  const std::string& fallback() const noexcept;
+  uint64_t ops() const noexcept;
+  uint64_t code_bytes() const noexcept;
+  double compile_ms() const noexcept;
+  // Runs by path, when the policy counts them.
+  int64_t jit_runs() const noexcept;
+  int64_t interp_runs() const noexcept;
+
+  // Function `fn` of `m`, the module that was compiled: 0, or 1 with
+  // frame.exception set. Native code when there is an entry for `fn`, the
+  // interpreter otherwise. Never throws.
+  int32_t run(const Module& m, uint32_t fn, IrFrame& frame) const noexcept;
+
+  // Stores each site's idata and udata in frame.ctxs.
+  static void bind_sites(const Module& m, IrFrame& frame) noexcept;
+
+ private:
+  JitRunner();
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace ir
+}  // namespace stanli
+
+#endif

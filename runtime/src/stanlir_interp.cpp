@@ -927,16 +927,18 @@ int32_t Exec::exec_kernel(const Op& op) {
   ctx.n_in = n;
   const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
   ctx.out = Desc{V(val0), L(val0)};
+  // out_adj and out2_adj hold the first element of a scalar output's cell;
+  // an empty output has none, and kernels read only out_adj_vec for it.
   if (has_cell(out0)) {
     ctx.out_adj_vec = Desc{C(out0), L(out0)};
-    ctx.out_adj = C(out0)[0];
+    ctx.out_adj = L(out0) > 0 ? C(out0)[0] : 0.0;
   } else {
     ctx.out_adj_vec = Desc{nullptr, L(out0)};
   }
   if (k_out > 1) {
     const ValueId out1 = in(op, 2 * n + 1), val1 = in(op, 2 * n + k_out + 1);
     ctx.out2 = Desc{V(val1), L(val1)};
-    ctx.out2_adj = has_cell(out1) ? C(out1)[0] : 0.0;
+    ctx.out2_adj = has_cell(out1) && L(out1) > 0 ? C(out1)[0] : 0.0;
   }
   if (site.dyn_lengths) {
     ctx.dyn_lengths = site.dyn_lengths;

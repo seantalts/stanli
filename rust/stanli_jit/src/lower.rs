@@ -29,7 +29,7 @@
 //! use FN_REJECT with the same text, so their exception type differs; they
 //! cannot happen for IR that build_reverse_ad produced.
 
-use crate::slr1::{op, Fail, FrameOffsets, Module, Op, NONE};
+use crate::slr1::{op, Fail, FrameOffsets, Module, Op, NONE, SITE_LOOP_BOUNDS, SITE_TABLE_READ};
 use crate::{fns, Options, ERR_BAD_IR, ERR_INTERNAL, ERR_RELOC, ERR_TOO_LARGE, ERR_UNSUPPORTED};
 use crate::{FLAG_VERIFY_IR, NO_ENTRY};
 use cranelift_codegen::control::ControlPlane;
@@ -63,6 +63,10 @@ const UNROLL_OPS: usize = 64;
 /// last iteration (see `counted_loop`), up to `PEEL_DEPTH` nested loops.
 const PEEL_OPS: usize = 256;
 const PEEL_DEPTH: u32 = 2;
+/// Functions this large compile without Cranelift's optimizer (`compile`).
+const LARGE_FN_OPS: usize = 1500;
+/// Light loops (see `Promo`) are smaller than this.
+const LIGHT_OPS: usize = 1024;
 /// Constants up to this many elements become immediates; longer ones are
 /// copied from `IrFrame::pool`.
 const CONST_IMMEDIATE: i64 = 16;
@@ -166,6 +170,7 @@ const REDUCE_LOG_SUM_EXP: u16 = 3;
 const CAST_TO_F64: u16 = 0;
 const CAST_TO_I32: u16 = 1;
 const CAST_TO_I1: u16 = 2;
+const CALL_FORWARD: u16 = 0;
 const CALL_FORWARD_SAVE_SCRATCH: u16 = 1;
 const CALL_BACKWARD_POP: u16 = 2;
 const CALL_BACKWARD_READ: u16 = 3;
@@ -194,14 +199,17 @@ struct Target {
     native_round: bool,
     /// The Fma op has a native, exactly rounded instruction.
     native_fma: bool,
-    /// Peel loops and defer Select arms (opt levels above 0).
+    /// Peel loops and defer Select arms (opt levels above 0, except for
+    /// large functions; see `compile`).
     peel: bool,
 }
 
-fn make_isa(opt: &Options) -> Result<Target, Fail> {
+/// The ISA for `opt`, or (`plain`) the same without Cranelift's optimizer.
+fn make_isa(opt: &Options, plain: bool) -> Result<Target, Fail> {
     let cg = |e: String| (ERR_INTERNAL, e);
     let mut fb = settings::builder();
     let level = match opt.opt_level {
+        _ if plain => "none",
         0 => "none",
         1 => "speed",
         _ => "speed_and_size",
@@ -261,15 +269,20 @@ fn make_isa(opt: &Options) -> Result<Target, Fail> {
         isa,
         native_round,
         native_fma: cfg!(target_arch = "aarch64"),
-        peel: opt.opt_level > 0,
+        peel: opt.opt_level > 0 && !plain,
     })
 }
 
 // ---- driver ----------------------------------------------------------------
 
-/// Validates, lowers and compiles every present entry function.
+/// Validates, lowers and compiles every present entry function. A function
+/// of `LARGE_FN_OPS` ops or more skips Cranelift's optimizer and loop
+/// peeling: its time goes to kernel calls, while register allocation after
+/// the optimizer grows faster than its size (seconds for a few thousand
+/// ops), and peeled copies roughly double its code.
 pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
-    let target = make_isa(opt)?;
+    let target = make_isa(opt, false)?;
+    let mut plain: Option<Target> = None;
     let mut code: Vec<u8> = Vec::new();
     let mut entry_offset = [NO_ENTRY; 4];
     for k in 0..4 {
@@ -281,7 +294,19 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
             entry_offset[k] = entry_offset[j];
             continue;
         }
-        let bytes = compile_fn(m, fi, &target)
+        let large = opt.opt_level > 0
+            && m.functions
+                .get(fi as usize)
+                .is_some_and(|f| region_size(m, f.body, LARGE_FN_OPS, 0) >= LARGE_FN_OPS);
+        let t = if large {
+            if plain.is_none() {
+                plain = Some(make_isa(opt, true)?);
+            }
+            plain.as_ref().unwrap()
+        } else {
+            &target
+        };
+        let bytes = compile_fn(m, fi, t)
             .map_err(|(rc, msg)| (rc, format!("function {fi} (entry {k}): {msg}")))?;
         while !code.len().is_multiple_of(ENTRY_ALIGN) {
             code.push(0);
@@ -373,7 +398,6 @@ fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
             uses_adj: false,
             promo: plan(m, f, multi_vals(m)),
             vars: Default::default(),
-            var_list: Vec::new(),
             shadows: Default::default(),
             marks: Default::default(),
             scopes: Vec::new(),
@@ -388,6 +412,8 @@ fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
             guarded: false,
             uses: None,
             lazy_plans: Default::default(),
+            light_depth: 0,
+            site_uses: Vec::new(),
         };
         l.b.switch_to_block(start);
         l.region(f.body)?;
@@ -422,12 +448,6 @@ fn compile_fn(m: &Module, fi: u32, target: &Target) -> Result<Vec<u8>, Fail> {
                 l.o.n_adj,
                 b"StanLIR: the frame has fewer adjoint slots than the function",
             );
-        }
-        for k in 0..l.var_list.len() {
-            let (key, var) = l.var_list[k];
-            let (p, at) = l.slot_addr(key);
-            let x = l.b.ins().load(F64, mem(), p, at);
-            l.b.def_var(var, x);
         }
         l.b.ins().jump(start, &[]);
         l.b.seal_all_blocks();
@@ -505,6 +525,32 @@ fn cell_at(f: &crate::slr1::Func, v: u32) -> Option<i64> {
     f.adj_cell_offset.get(c as usize).copied()
 }
 
+/// Whether For or While `o` is a light loop (see `Promo`): its regions
+/// call no kernel and hold fewer than `LIGHT_OPS` ops.
+fn light_loop(m: &Module, o: &Op) -> bool {
+    fn calls(m: &Module, r: u32, depth: u32) -> bool {
+        let ri = r as usize;
+        if ri >= m.regions.len() || depth >= MAX_DEPTH {
+            return true;
+        }
+        m.regions[ri].ops.iter().any(|&oi| {
+            let io = m.ops[oi as usize];
+            io.kind == op::CALL_KERNEL
+                || io.kind == op::RNG
+                || (0..io.n_regions as usize).any(|k| calls(m, m.region_of(&io, k), depth + 1))
+        })
+    }
+    let mut n = 0;
+    for k in 0..o.n_regions as usize {
+        let r = m.region_of(o, k);
+        if calls(m, r, 0) {
+            return false;
+        }
+        n += region_size(m, r, LIGHT_OPS, 0);
+    }
+    n < LIGHT_OPS
+}
+
 /// Chooses the promoted slots of function `f` (see `Promo`).
 fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>) -> Promo {
     use std::collections::HashSet;
@@ -551,7 +597,8 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>) -> Promo
                 for k in 0..o.n_out as usize {
                     self.touch(self.m.output(&o, k), in_loop, pin);
                 }
-                let looping = in_loop || o.kind == op::FOR || o.kind == op::WHILE;
+                let looping = in_loop
+                    || ((o.kind == op::FOR || o.kind == op::WHILE) && light_loop(self.m, &o));
                 for k in 0..o.n_regions as usize {
                     self.region(self.m.region_of(&o, k), looping, depth + 1);
                 }
@@ -745,15 +792,22 @@ const EXACT_F64_INT: i64 = 1 << 53;
 
 /// Per-function facts that decide which slots live in variables.
 ///
-/// A slot is promoted when a loop of the function reads or writes it, no
-/// value of two or more elements covers it (so every access names it at a
-/// constant index), and no kernel gets a pointer to it. A promoted slot is
-/// loaded once on entry; reads use the variable. A write outside every loop
-/// also stores the slot at once; a write inside a loop marks the slot dirty,
-/// and the loop stores its dirty slots once per iteration. So at every loop
-/// iteration boundary and at the return, memory holds what the interpreter
-/// would have written. Failing paths leave promoted slots stale: a failed
-/// call's values are not used.
+/// A slot is promoted when a light loop (`light_loop`) of the function reads
+/// or writes it, no value of two or more elements covers it (so every access
+/// names it at a constant index), and no kernel gets a pointer to it. The
+/// variable stands for the slot only inside the outermost light loop around
+/// an access: that loop's preheader loads the variables of the promoted
+/// slots that it touches, and code outside every light loop reads and writes
+/// memory. Inside, a write outside every loop scope also stores the slot at
+/// once; a write inside a loop marks the slot dirty, and the loop stores its
+/// dirty slots once per iteration. So at every loop iteration boundary, at
+/// the exit of a light loop and at the return, memory holds what the
+/// interpreter would have written. Failing paths leave promoted slots stale:
+/// a failed call's values are not used.
+///
+/// Light loops call no kernel: a variable that lived across kernel calls
+/// would be spilled around each one, cost a store per iteration anyway, and
+/// lengthen register allocation with the size of the function.
 #[derive(Default)]
 struct Promo {
     slots: std::collections::HashSet<(Sp, i64)>,
@@ -798,6 +852,29 @@ struct Scope {
     marked: Vec<i64>,
 }
 
+/// The KernelCtx fields that the calls of one kernel site set (see
+/// `Lower::kernel_call`).
+#[derive(Clone, Copy, Default)]
+struct SiteUse {
+    /// in[0, n_in) and in_adj[0, n_in_adj).
+    n_in: usize,
+    n_in_adj: usize,
+    out2: bool,
+    /// out_adj_vec and out_adj.
+    out_adj: bool,
+    out2_adj: bool,
+}
+
+impl SiteUse {
+    const ALL: SiteUse = SiteUse {
+        n_in: 6,
+        n_in_adj: 6,
+        out2: true,
+        out_adj: true,
+        out2_adj: true,
+    };
+}
+
 /// An element index, constant or computed.
 #[derive(Clone, Copy)]
 enum Ix {
@@ -821,9 +898,8 @@ struct Lower<'a, 'b> {
     fail: Block,
     uses_adj: bool,
     promo: Promo,
-    /// Variables of promoted slots, in creation order.
+    /// Variables of promoted slots.
     vars: std::collections::HashMap<(Sp, i64), Variable>,
-    var_list: Vec<((Sp, i64), Variable)>,
     /// Native i64 shadows of integer-valued `vals` slots. `marks[slot]`
     /// holds where the current value of a slot's shadow is exact: the slot's
     /// double equals the shadow rounded to a double, and the shadow lies in
@@ -841,7 +917,7 @@ struct Lower<'a, 'b> {
     ghost: bool,
     /// Loops being peeled around the current point.
     peel_depth: u32,
-    /// Whether peeling and lazy Selects are on (any opt level above 0).
+    /// Whether peeling and lazy Selects are on (see `Target::peel`).
     peel: bool,
     /// Integer constants in slots that this function never writes, found
     /// on first need (see `foreign_consts`).
@@ -855,6 +931,10 @@ struct Lower<'a, 'b> {
     /// in each slot, counted on first need.
     uses: Option<(Vec<u32>, std::collections::HashMap<i64, u32>)>,
     lazy_plans: std::collections::HashMap<u32, std::rc::Rc<LazyPlan>>,
+    /// Light loops around the current point (see `Promo`).
+    light_depth: u32,
+    /// Per kernel site, the context fields that its calls set.
+    site_uses: Vec<SiteUse>,
 }
 
 type Body<'c, 'a, 'b> = dyn FnMut(&mut Lower<'a, 'b>, Ix) -> Result<(), Fail> + 'c;
@@ -986,7 +1066,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// A dynamic index into a one-element extent can only be 0: every
     /// dynamic index is checked against its extent before use.
     fn slot_of(&self, m: Mem, i: Ix) -> Option<(Sp, i64)> {
-        if m.sp == Sp::Other {
+        if m.sp == Sp::Other || self.light_depth == 0 {
             return None;
         }
         let slot = match i {
@@ -1003,7 +1083,6 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let v = self.b.declare_var(F64);
         self.vars.insert(key, v);
-        self.var_list.push((key, v));
         v
     }
     /// The address of a promoted slot, for loading or storing it.
@@ -2227,8 +2306,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             op::REDUCE => self.reduce(oi, o)?,
             op::CALL_KERNEL | op::RNG => self.kernel(oi, o)?,
-            op::FOR => self.lower_for(oi, o)?,
-            op::WHILE => self.lower_while(oi, o)?,
+            op::FOR | op::WHILE => self.lower_loop(oi, o)?,
             op::IF => self.lower_if(oi, o)?,
             op::YIELD => {}
             op::TARGET_ADD => {
@@ -2863,7 +2941,163 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.ins().store(mem(), n, ctx, at as i32 + 8);
     }
 
+    /// A CallKernel. The reserved builtin sites compute their result
+    /// inline when its checks pass, and call the kernel otherwise, which
+    /// fails as the interpreter does.
     fn kernel(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if let Some(site) = self.m.sites.get(o.aux as usize) {
+            if o.sub == CALL_FORWARD && site.scratch_len == 0 {
+                match site.opcode {
+                    SITE_TABLE_READ if o.n_in == 1 && o.n_out == 1 => {
+                        return self.table_read(oi, o);
+                    }
+                    SITE_LOOP_BOUNDS if o.n_in == 2 && o.n_out == 2 => {
+                        return self.loop_bounds(oi, o);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.kernel_call(oi, o)
+    }
+
+    /// The table read of the loop lowering: out = data[at, at + len) of the
+    /// site's `{const double* data; int64_t size}` (KernelCtx::udata), where
+    /// `at` is the cursor input, read when `cursor >= 0` and
+    /// `(int64_t)cursor <= size - len`.
+    fn table_read(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
+        let n = self.len(y);
+        let ctxs = self.field(self.o.ctxs);
+        let ctx = self
+            .b
+            .ins()
+            .iadd_imm_s(ctxs, o.aux as i64 * self.o.ctx_size as i64);
+        let table = self.b.ins().load(PTR, mem(), ctx, self.o.ctx_udata as i32);
+        let check = self.b.create_block();
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.set_cold_block(slow);
+        self.b.ins().brif(table, check, &[], slow, &[]);
+
+        self.b.switch_to_block(check);
+        let xm = self.vm(x);
+        let raw = self.ld(xm, Ix::C(0));
+        let zero = self.fconst(0.0);
+        let nonneg = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, raw, zero);
+        let at = self.b.ins().fcvt_to_sint_sat(I64, raw);
+        let size = self.b.ins().load(I64, mem(), table, 8);
+        let last = self.b.ins().iadd_imm_s(size, -n);
+        let fits = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, at, last);
+        let ok = self.b.ins().band(nonneg, fits);
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+
+        self.b.switch_to_block(fast);
+        let data = self.b.ins().load(PTR, mem(), table, 0);
+        let sh = self.b.ins().ishl_imm_s(at, 3);
+        let src = self.b.ins().iadd(data, sh);
+        let ym = self.vm(y);
+        self.copy(ym, Mem::raw(src, 0), n)?;
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(slow);
+        self.kernel_call(oi, o)?;
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok(())
+    }
+
+    /// The loop lowering's checked For bounds: each output is its input
+    /// when that is an integer in int's range, which also gives it a shadow.
+    fn loop_bounds(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.set_cold_block(slow);
+        let mut ok: Option<Value> = None;
+        let mut ints = Vec::new();
+        for k in 0..2 {
+            let vm = self.vm(self.m.input(o, k));
+            let x = self.ld(vm, Ix::C(0));
+            let lo = self.fconst(i32::MIN as f64);
+            let hi = self.fconst(i32::MAX as f64);
+            let ge = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, x, lo);
+            let le = self.b.ins().fcmp(FloatCC::LessThanOrEqual, x, hi);
+            let c = self.b.ins().fcvt_to_sint_sat(I64, x);
+            let back = self.b.ins().fcvt_from_sint(F64, c);
+            let whole = self.b.ins().fcmp(FloatCC::Equal, back, x);
+            let a = self.b.ins().band(ge, le);
+            let a = self.b.ins().band(a, whole);
+            ok = Some(match ok {
+                None => a,
+                Some(p) => self.b.ins().band(p, a),
+            });
+            ints.push((x, c));
+        }
+        self.b.ins().brif(ok.unwrap(), fast, &[], slow, &[]);
+        let range = (i32::MIN as i64, i32::MAX as i64);
+
+        self.b.switch_to_block(fast);
+        for (k, &(x, c)) in ints.iter().enumerate() {
+            self.st_int(self.m.output(o, k), c, x, range);
+        }
+        self.b.ins().jump(done, &[]);
+
+        // The kernel throws here; if it returned, its outputs are integers
+        // in range.
+        self.b.switch_to_block(slow);
+        self.kernel_call(oi, o)?;
+        for k in 0..2 {
+            let y = self.m.output(o, k);
+            let vm = self.vm(y);
+            let x = self.ld(vm, Ix::C(0));
+            let c = self.b.ins().fcvt_to_sint_sat(I64, x);
+            self.st_int(y, c, x, range);
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok(())
+    }
+
+    /// The KernelCtx fields that some call of site `k` sets (see
+    /// `kernel_call`), found over the whole module on first need.
+    fn site_use(&mut self, k: usize) -> SiteUse {
+        if self.site_uses.is_empty() {
+            let m = self.m;
+            let mut uses = vec![SiteUse::default(); m.sites.len()];
+            for o in &m.ops {
+                if o.kind != op::CALL_KERNEL && o.kind != op::RNG {
+                    continue;
+                }
+                let Some(u) = uses.get_mut(o.aux as usize) else {
+                    continue;
+                };
+                let backward = o.kind == op::CALL_KERNEL
+                    && (o.sub == CALL_BACKWARD_POP || o.sub == CALL_BACKWARD_READ);
+                if !backward {
+                    u.n_in = u.n_in.max(o.n_in as usize);
+                    u.out2 |= o.n_out > 1;
+                } else {
+                    let n = o.law as usize;
+                    let k_out = (o.n_in as usize).saturating_sub(2 * n) / 2;
+                    u.n_in = u.n_in.max(n);
+                    u.n_in_adj = u.n_in_adj.max(n);
+                    u.out_adj = true;
+                    u.out2 |= k_out > 1;
+                    u.out2_adj |= k_out > 1;
+                }
+            }
+            for u in &mut uses {
+                u.n_in = u.n_in.min(6);
+                u.n_in_adj = u.n_in_adj.min(6);
+            }
+            self.site_uses = uses;
+        }
+        self.site_uses.get(k).copied().unwrap_or(SiteUse::ALL)
+    }
+
+    fn kernel_call(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
         let site_ix = o.aux as usize;
         let Some(site) = self.m.sites.get(site_ix) else {
             return bad(oi, o, format!("kernel site {site_ix} does not exist"));
@@ -2876,11 +3110,14 @@ impl<'a, 'b> Lower<'a, 'b> {
         let backward = call == CALL_BACKWARD_POP || call == CALL_BACKWARD_READ;
         let o_ = self.o;
         // KernelCtx& ctx = frame.ctxs[site]. The interpreter resets it to
-        // KernelCtx{} and sets the site's fields. Generated code stores every
-        // field that the frame offsets name, except idata, n_idata and udata:
-        // the runtime installs those site constants in ctxs[site] once (SLR1
-        // does not carry udata). Fields without an offset keep the values
-        // that the runtime gave them.
+        // KernelCtx{} and sets the fields that its call names. Generated code
+        // stores, of the fields that the frame offsets name, those that some
+        // call of this site sets (`site_use`): with this call's value, or
+        // the reset value when this call leaves the field unset. A field that
+        // no call of the site sets keeps its reset value. idata, n_idata and
+        // udata are site constants that the runtime installs in ctxs[site]
+        // once (SLR1 does not carry udata).
+        let u = self.site_use(site_ix);
         let ctxs = self.field(o_.ctxs);
         let ctx = self
             .b
@@ -2948,10 +3185,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let c = self.cell(oi, o, out0)?;
                 let p = self.b.ins().iadd_imm_s(c.base, c.off * 8);
                 out_adj_vec = (p, self.len(out0));
+                // The interpreter passes 0 for an empty output, whose
+                // cell has no first element.
                 out_adj = if self.len(out0) > 0 {
                     self.ld(c, Ix::C(0))
                 } else {
-                    return bad(oi, o, "an empty output with an adjoint");
+                    fzero
                 };
             } else {
                 out_adj_vec = (null, self.len(out0));
@@ -2974,24 +3213,33 @@ impl<'a, 'b> Lower<'a, 'b> {
                 out2_adj = fzero;
             }
         }
-        for k in 0..6 {
+        for k in 0..u.n_in.max(ins.len()) {
             let (p, n) = ins.get(k).copied().unwrap_or((null, 0));
             self.desc(ctx, o_.ctx_in + 16 * k as u32, p, n);
+        }
+        for k in 0..u.n_in_adj.max(in_adj.len()) {
             let (p, n) = in_adj.get(k).copied().unwrap_or((null, 0));
             self.desc(ctx, o_.ctx_in_adj + 16 * k as u32, p, n);
         }
         let n_in = self.b.ins().iconst(I32, ins.len() as i64);
         self.b.ins().store(mem(), n_in, ctx, o_.ctx_n_in as i32);
         self.desc(ctx, o_.ctx_out, out.0, out.1);
-        self.desc(ctx, o_.ctx_out2, out2.0, out2.1);
-        self.desc(ctx, o_.ctx_out_adj_vec, out_adj_vec.0, out_adj_vec.1);
-        self.b
-            .ins()
-            .store(mem(), out_adj, ctx, o_.ctx_out_adj as i32);
-        self.b
-            .ins()
-            .store(mem(), out2_adj, ctx, o_.ctx_out2_adj as i32);
-        self.b.ins().store(mem(), null, ctx, o_.ctx_scratch as i32);
+        if u.out2 {
+            self.desc(ctx, o_.ctx_out2, out2.0, out2.1);
+        }
+        if u.out_adj {
+            self.desc(ctx, o_.ctx_out_adj_vec, out_adj_vec.0, out_adj_vec.1);
+            self.b
+                .ins()
+                .store(mem(), out_adj, ctx, o_.ctx_out_adj as i32);
+        }
+        if u.out2_adj {
+            self.b
+                .ins()
+                .store(mem(), out2_adj, ctx, o_.ctx_out2_adj as i32);
+        }
+        // Every call of the site has the same scratch length, so ctx.scratch
+        // is set below or keeps its reset null.
 
         // Scratch on the f64 tape.
         let mut saved = None;
@@ -3048,14 +3296,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         let f = self.fn_ptr(fns::CALL_KERNEL);
         let frame = self.frame;
-        self.sync_tape();
+        // A kernel sees only its context, never the frame's tapes, so the
+        // tape variables stay valid across the call (stanli_jit.h); the
+        // failure path stores them.
         let c = self
             .b
             .ins()
             .call_indirect(self.sigs.kernel, f, &[ctx, kfn, frame]);
         let st = self.b.inst_results(c)[0];
         self.check(st);
-        self.reload_tape();
         // The kernel wrote its outputs through pointers.
         for k in 0..o.n_out as usize {
             let y = self.m.output(o, k);
@@ -3163,6 +3412,81 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.switch_to_block(after);
         self.peel_depth -= 1;
         Ok(())
+    }
+
+    /// A For or While. The outermost light loop around a point loads the
+    /// variables of the promoted slots that it touches (see `Promo`).
+    fn lower_loop(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let enter = self.light_depth == 0 && !self.promo.slots.is_empty() && light_loop(self.m, o);
+        if enter {
+            let mut keys = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut on_stack = vec![false; self.m.regions.len()];
+            self.touched(o, &mut keys, &mut seen, &mut on_stack, 0);
+            for key in keys {
+                if key.0 == Sp::Adj {
+                    self.uses_adj = true;
+                }
+                let v = self.var_of(key);
+                let (p, at) = self.slot_addr(key);
+                let x = self.b.ins().load(F64, mem(), p, at);
+                self.b.def_var(v, x);
+            }
+            self.light_depth += 1;
+        }
+        let r = if o.kind == op::FOR {
+            self.lower_for(oi, o)
+        } else {
+            self.lower_while(oi, o)
+        };
+        if enter {
+            self.light_depth -= 1;
+        }
+        r
+    }
+
+    /// The promoted slots that op `o` and its regions touch, in first-touch
+    /// order.
+    fn touched(
+        &self,
+        o: &Op,
+        keys: &mut Vec<(Sp, i64)>,
+        seen: &mut std::collections::HashSet<(Sp, i64)>,
+        on_stack: &mut Vec<bool>,
+        depth: u32,
+    ) {
+        let m = self.m;
+        let mut vals: Vec<u32> = (0..o.n_in as usize).map(|k| m.input(o, k)).collect();
+        vals.extend((0..o.n_out as usize).map(|k| m.output(o, k)));
+        let mut inner = Vec::new();
+        for k in 0..o.n_regions as usize {
+            let ri = m.region_of(o, k) as usize;
+            if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
+                continue;
+            }
+            vals.extend(m.regions[ri].args.iter().copied());
+            inner.push(ri);
+        }
+        for v in vals {
+            let t = m.ty(v);
+            if t.len != 1 {
+                continue;
+            }
+            let cell = cell_at(self.f, v).map(|at| (Sp::Adj, at));
+            for key in std::iter::once((Sp::Vals, t.off)).chain(cell) {
+                if self.promo.slots.contains(&key) && seen.insert(key) {
+                    keys.push(key);
+                }
+            }
+        }
+        for ri in inner {
+            on_stack[ri] = true;
+            for &qi in &m.regions[ri].ops {
+                let q = m.ops[qi as usize];
+                self.touched(&q, keys, seen, on_stack, depth + 1);
+            }
+            on_stack[ri] = false;
+        }
     }
 
     /// Integer constants that this loop reads from slots that this function

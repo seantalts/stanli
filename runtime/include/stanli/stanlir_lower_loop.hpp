@@ -28,6 +28,7 @@
 
 #include <stanli/kernel_types.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/structured_loop.hpp>
 
 #include <cstdint>
@@ -48,6 +49,10 @@ struct LoopLowerOptions {
   // program, and (dump) the plan and the lowered functions.
   bool diagnostics = false;
   bool dump = false;
+  // Native code for the lowered programs, used by the default runner
+  // (JitLoopRunner). The engine applies the environment on top
+  // (JitPolicy::apply_env).
+  JitPolicy jit;
 };
 
 enum class LoopTableMode : uint8_t {
@@ -116,11 +121,18 @@ std::unique_ptr<LoopProgram> build_loop_program(
 
 // Runs a function of a lowered program on a frame. The engine owns the
 // frame and does every read and write of it through Module::val_offset and
-// the adjoint cells, so an implementation only executes the function: the
-// interpreter now, generated code later.
+// the adjoint cells, so an implementation only executes the function.
 class LoopRunner {
  public:
   virtual ~LoopRunner() = default;
+  // Called once per lowered program, at its compile_after_runs()-th
+  // forward (counted over every executor copy that shares the program). A
+  // non-null result runs that program's functions in place of run() from
+  // then on; executor copies of the engine share it with the program.
+  virtual std::shared_ptr<const JitRunner> compile(const LoopProgram&) {
+    return nullptr;
+  }
+  virtual uint32_t compile_after_runs() const noexcept { return 1; }
   // 0, or 1 with frame.exception set. Never throws.
   virtual int32_t run(const Module& m, uint32_t fn,
                       IrFrame& frame) noexcept = 0;
@@ -135,10 +147,33 @@ class InterpLoopRunner final : public LoopRunner {
   const char* name() const noexcept override { return "interp"; }
 };
 
+// The default runner: each program compiled to native code under `policy`
+// (Fwd, Bwd and the tape-free primal as one module), the interpreter for
+// any program or function that it cannot compile.
+class JitLoopRunner final : public LoopRunner {
+ public:
+  explicit JitLoopRunner(JitPolicy policy = {}) : policy_(policy) {}
+  std::shared_ptr<const JitRunner> compile(const LoopProgram& prog) override;
+  // JitPolicy::min_runs under JitMode::Auto; the first forward otherwise,
+  // where Force compiles and Off records why it does not.
+  uint32_t compile_after_runs() const noexcept override {
+    return policy_.mode == JitMode::Auto ? policy_.min_runs : 1;
+  }
+  int32_t run(const Module& m, uint32_t fn, IrFrame& frame) noexcept override {
+    return interpret(m, fn, frame);
+  }
+  const char* name() const noexcept override { return "jit"; }
+  const JitPolicy& policy() const { return policy_; }
+
+ private:
+  JitPolicy policy_;
+};
+
 // The OP_LOOP kernel state. The first forward of each kind lowers the plan;
 // a change in the data-only imports lowers it again. A no-reverse forward
 // runs the gradient program if there is one. Not thread safe: each executor
-// has its own.
+// has its own. Without an explicit runner the engine uses a JitLoopRunner
+// with options.jit and the environment.
 class LoopEngine final : public KernelState {
  public:
   explicit LoopEngine(const StructuredLoop& plan, LoopLowerOptions options = {},
@@ -161,9 +196,15 @@ class LoopEngine final : public KernelState {
   int64_t last_tape_doubles() const { return last_tape_; }
   // Programs lowered so far, counting rebuilds.
   int64_t programs_built() const { return built_; }
+  // The compiled form of a kind's program, or null before the runner has
+  // compiled it (see LoopRunner::compile_after_runs) or when it compiles
+  // nothing.
+  const JitRunner* jit(LoopProgramKind kind) const;
+  const LoopRunner& runner() const { return *runner_; }
 
  private:
   struct Bound;
+  struct JitSlot;
   Bound& bind(KernelCtx& ctx, LoopProgramKind kind);
 
   const StructuredLoop& plan_;
