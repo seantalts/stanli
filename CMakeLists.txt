@@ -664,7 +664,8 @@ set(STANLI_RUNTIME_SOURCES
   # the code the default path runs.
   runtime/src/collapse.cpp
   runtime/src/collapse_linear.cpp
-  runtime/kernels/collapse_kernels.cpp)
+  runtime/kernels/collapse_kernels.cpp
+  runtime/src/stanlir_collapse.cpp)
 
 if(NOT EMSCRIPTEN)
   list(APPEND STANLI_RUNTIME_SOURCES runtime/src/bridgestan_abi.cpp)
@@ -1818,7 +1819,7 @@ set(STANLI_TESTS
   test_partition
   test_solve test_solve_forwards test_solve_reuse test_cross_path
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture test_island
-  test_stanlir test_stanlir_passes test_stanlir_lower test_stanlir_loops test_stanlir_fuse_glm test_stanlir_graph
+  test_stanlir test_stanlir_passes test_stanlir_collapse test_stanlir_lower test_stanlir_loops test_stanlir_fuse_glm test_stanlir_graph
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_reduce_sum
