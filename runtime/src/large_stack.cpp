@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 
 #ifdef _WIN32
@@ -32,10 +33,21 @@ namespace {
 #endif
 #endif
 
+// An unoptimized build gives every local its own stack slot: one nesting
+// level of graph lowering (lower_expr_impl, lower_funapp, lower_eltwise_fn)
+// takes about 56 KB at -O0 on arm64, against the 24 KB below.
+#if (defined(__GNUC__) && !defined(__OPTIMIZE__)) || \
+    (defined(_MSC_VER) && defined(_DEBUG))
+#define STANLI_UNOPTIMIZED 1
+#endif
+
 // Measured worst-case stack per nesting level across the readers and passes.
-// AddressSanitizer pads every frame, so it gets a larger allowance.
+// AddressSanitizer pads every frame, and an unoptimized build keeps every
+// local, so each gets a larger allowance.
 #ifdef STANLI_ASAN
 constexpr size_t kBytesPerLevel = size_t{128} * 1024;
+#elif defined(STANLI_UNOPTIMIZED)
+constexpr size_t kBytesPerLevel = size_t{64} * 1024;
 #else
 constexpr size_t kBytesPerLevel = size_t{24} * 1024;
 #endif
@@ -43,8 +55,13 @@ constexpr unsigned kMaxNesting = 40000;
 constexpr unsigned kEmscriptenNesting = 1000;
 // Left for the frames below the recursion and the guard page.
 constexpr size_t kInlineSlackBytes = size_t{128} * 1024;
+// The large stack holds kMaxNesting levels at the allowance above; an
+// unoptimized 64-bit build reserves more address space for its larger
+// frames. Only the pages that the recursion touches are committed.
 #ifdef _WIN32
 constexpr size_t kStackBytes = size_t{256} << 20;
+#elif defined(STANLI_UNOPTIMIZED) && UINTPTR_MAX > 0xffffffffu
+constexpr size_t kStackBytes = size_t{4} << 30;
 #else
 constexpr size_t kStackBytes = size_t{1} << 30;
 #endif

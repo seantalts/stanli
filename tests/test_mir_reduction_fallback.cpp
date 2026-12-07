@@ -1,6 +1,6 @@
 // MIR<double>/MIR<var> reductions, matrix algebra and discrete densities vs the
 // graph kernel table.
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
@@ -20,7 +20,7 @@ namespace {
 
 using namespace stanli;
 
-// The reference-side kernel invoker: a throwaway Program::Call over a
+// The reference-side kernel invoker: a throwaway KernelCall over a
 // local register file, formerly runtime kernel_bridge.hpp. The runtime
 // dispatches through the registry's own bridge now, so this harness
 // lives with the test that needs a registry-independent baseline.
@@ -33,7 +33,7 @@ void call_kernel(uint16_t opcode, uint8_t variant, uint8_t input_adjoint_mask,
   if (kernel == nullptr)
     throw std::logic_error(std::string("kernel_bridge: unavailable opcode ") +
                            opcode_name(opcode));
-  Program::Call call;
+  KernelCall call;
   call.opcode = opcode;
   call.variant = variant;
   call.input_adjoint_mask = input_adjoint_mask;

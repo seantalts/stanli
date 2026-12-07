@@ -22,10 +22,10 @@
 extern "C" {
 #endif
 
-#define STANLI_JIT_ABI_VERSION 1u
+#define STANLI_JIT_ABI_VERSION 2u
 /* "SLR1" read as a little-endian uint32_t. */
 #define STANLI_SLR1_MAGIC 0x31524C53u
-#define STANLI_SLR1_VERSION 1u
+#define STANLI_SLR1_VERSION 2u
 
 /* stanli_jit_options.flags */
 #define STANLI_JIT_FLAG_FAST_MODE (1u << 0)
@@ -124,6 +124,8 @@ typedef struct stanli_jit_frame_offsets {
   uint32_t mode;
   uint32_t reverse_ready;
   uint32_t multi_sweep;
+  uint32_t states; /* KernelState* per site (ABI 2) */
+  uint32_t module; /* const stanli::ir::Module*, for message templates */
   uint32_t ctx_size;
   uint32_t ctx_in;
   uint32_t ctx_n_in;
@@ -134,6 +136,7 @@ typedef struct stanli_jit_frame_offsets {
   uint32_t ctx_n_idata;
   uint32_t ctx_udata;
   uint32_t ctx_eval_state;
+  uint32_t ctx_state; /* KernelCtx::state (ABI 2) */
   uint32_t ctx_out2;
   uint32_t ctx_in_adj;
   uint32_t ctx_out_adj;
@@ -179,6 +182,17 @@ typedef enum stanli_jit_fn_id {
   STANLI_JIT_FN_ATAN,
   STANLI_JIT_FN_ASIN,
   STANLI_JIT_FN_ACOS,
+  /* ABI 2. UnaryOp::Table: the value and pullback of a row of
+   * STANLI_SCALAR_UNARY_LIST, selected by its graph opcode. */
+  STANLI_JIT_FN_TABLE_VALUE,    /* stanli_jit_table_value_fn */
+  STANLI_JIT_FN_TABLE_PULLBACK, /* stanli_jit_table_pullback_fn */
+  /* Log1m, LogSumExp, LogDiffExp, MultiplyLog, LogMix: values and partials
+   * through Stan Math, selected by stanli_jit_special_id. */
+  STANLI_JIT_FN_SPECIAL_VALUE,    /* stanli_jit_special_value_fn */
+  STANLI_JIT_FN_SPECIAL_PULLBACK, /* stanli_jit_special_pullback_fn */
+  /* Reject/FatalError/Print of a message with a template (Module::
+   * message_specs): renders the operand values the way Stan prints them. */
+  STANLI_JIT_FN_MESSAGE_SPEC, /* stanli_jit_message_spec_fn */
   STANLI_JIT_FN_COUNT
 } stanli_jit_fn_id;
 
@@ -199,6 +213,31 @@ typedef int32_t (*stanli_jit_div_zero_fn)(stanli_jit_frame* frame);
 typedef int32_t (*stanli_jit_index_err_fn)(stanli_jit_frame* frame,
                                            int64_t index, int64_t size);
 typedef double (*stanli_jit_unary_fn)(double x);
+typedef double (*stanli_jit_table_value_fn)(uint32_t opcode, double x);
+/* Returns acc plus the row's pullback (acc unchanged for a disconnected
+ * row; NaN where the row assigns NaN). */
+typedef double (*stanli_jit_table_pullback_fn)(uint32_t opcode, double x,
+                                               double y, double seed,
+                                               double acc);
+typedef enum stanli_jit_special_id {
+  STANLI_JIT_SPECIAL_LOG1M = 0,
+  STANLI_JIT_SPECIAL_LOG_SUM_EXP = 1,
+  STANLI_JIT_SPECIAL_LOG_DIFF_EXP = 2,
+  STANLI_JIT_SPECIAL_MULTIPLY_LOG = 3,
+  STANLI_JIT_SPECIAL_LOG_MIX = 4
+} stanli_jit_special_id;
+typedef double (*stanli_jit_special_value_fn)(uint32_t id, double a, double b,
+                                              double c);
+/* Adds the partials times `seed` into adj[0..2] (operand order). */
+typedef void (*stanli_jit_special_pullback_fn)(uint32_t id, double a, double b,
+                                               double c, double y, double seed,
+                                               double* adj);
+/* kind: 0 print, 1 reject, 2 fatal error. values[k] points at operand k's
+ * n_values elements. Returns 0 (print) or 1 with the exception stored. */
+typedef int32_t (*stanli_jit_message_spec_fn)(stanli_jit_frame* frame,
+                                              int32_t kind, uint32_t message,
+                                              uint32_t n_values,
+                                              const double* const* values);
 typedef double (*stanli_jit_binary_fn)(double x, double y);
 
 /* Compiles an SLR1 buffer. Returns a STANLI_JIT_* status and writes a

@@ -5,7 +5,6 @@
 #include <stanli/dae.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/ode_adjoint.hpp>
-#include <stanli/ode_prog.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/quadrature.hpp>
 
@@ -227,9 +226,8 @@ std::shared_ptr<OdeSpec> ode_spec(
     spec->args[1].len = (int)spec->x_r.size();
     spec->args[2].is_int = true;
     spec->args[2].ints = spec->x_i;
-    spec->prog =
-        compile_rhs(*spec->rhs(), *spec->funs(), (int)*states,
-                    (int)in[1].size(), (int)spec->x_r.size(), spec->x_i);
+    compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(),
+                             (int)*states, spec->args);
   } else {
     if (meta->with_tolerance) {
       spec->rtol = scalar_real(eval(e.args[4]), "ODE relative tolerance");
@@ -239,8 +237,8 @@ std::shared_ptr<OdeSpec> ode_spec(
     in.push_back({0.0});
     pack_data_callback(*spec, e.args, meta->callback_args_begin, e.args.size(),
                        eval);
-    spec->prog =
-        compile_rhs_args(*spec->rhs(), *spec->funs(), (int)*states, spec->args);
+    compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(),
+                             (int)*states, spec->args);
     in.push_back({spec->t0});
     in.push_back(spec->ts);
   }
@@ -288,8 +286,8 @@ bool evaluate_retained_higher_order(
       in.push_back({0.0});
       pack_data_callback(*spec, e.args, meta->callback_args_begin,
                          e.args.size(), eval);
-      spec->prog = compile_rhs_args(*spec->rhs(), *spec->funs(),
-                                    (int)in[0].size(), spec->args);
+      compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(),
+                               (int)in[0].size(), spec->args);
       const int64_t states = (int64_t)in[0].size();
       const int64_t times = (int64_t)in[2].size();
       *out = solution_invoke(OP_ODE_ADJOINT, SolverActivity{}.byte(),
@@ -326,8 +324,8 @@ bool evaluate_retained_higher_order(
     pack_data_callback(*spec, e.args, meta->callback_args_begin, callback_end,
                        eval);
     spec->parameter_count = 0;
-    spec->prog =
-        compile_rhs_args(*spec->callback(), *spec->funs(), 1, spec->args);
+    compile_callback_program(*spec, CallbackFamily::Quadrature,
+                             *spec->callback(), 1, spec->args);
     std::vector<std::vector<double>> in{
         {scalar_real(eval(e.args[1]), "quadrature lower bound")},
         {scalar_real(eval(e.args[2]), "quadrature upper bound")},
@@ -355,8 +353,8 @@ bool evaluate_retained_higher_order(
     in.push_back({0.0});
     pack_data_callback(*spec, e.args, meta->callback_args_begin, e.args.size(),
                        eval);
-    spec->prog = compile_dae_args(*spec->residual(), *spec->funs(),
-                                  (int)in[0].size(), spec->args);
+    compile_callback_program(*spec, CallbackFamily::Dae, *spec->residual(),
+                             (int)in[0].size(), spec->args);
     const int64_t states = (int64_t)in[0].size();
     const int64_t times = (int64_t)spec->ts.size();
     *out = solution_invoke(OP_DAE, SolverActivity{}.byte(), std::move(in),
@@ -390,8 +388,8 @@ bool evaluate_retained_higher_order(
       args[1].len = (int)spec->x_r.size();
       args[2].is_int = true;
       args[2].ints = spec->x_i;
-      spec->prog = compile_rhs_args(with_leading_time(*spec->system()),
-                                    *spec->funs(), (int)in[0].size(), args);
+      compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
+                               (int)in[0].size(), args);
     } else {
       if (meta->with_tolerance) {
         spec->relative_tolerance =
@@ -404,9 +402,8 @@ bool evaluate_retained_higher_order(
       in.push_back({0.0});
       pack_data_callback(*spec, e.args, meta->callback_args_begin,
                          e.args.size(), eval);
-      spec->prog =
-          compile_rhs_args(with_leading_time(*spec->system()), *spec->funs(),
-                           (int)in[0].size(), spec->args);
+      compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
+                               (int)in[0].size(), spec->args);
     }
     const int64_t size = (int64_t)in[0].size();
     *out = invoke(OP_ALGEBRA_SOLVER, 0, std::move(in), size, {size}, spec);

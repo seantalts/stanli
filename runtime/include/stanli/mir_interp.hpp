@@ -6,8 +6,8 @@
 // concrete values before any op is emitted) and on data-only conditions,
 // size expressions and admission probes inside log_prob. The solver kernels
 // (ODE, DAE, algebra solver, quadrature) run it on `double` and on `var` to
-// evaluate a callback at whatever points the solver picks, when ode_prog
-// could not compile the body (see ode_prog.cpp for the fast path). The
+// evaluate a callback at whatever points the solver picks, when the StanLIR
+// lowerer could not compile the body (callback_compile.cpp). The
 // interpreted write_array, standalone Stan functions, and constrained
 // initialization use it too. One interpreter means one definition of
 // indexing, broadcasting, statement semantics, and the function vocabulary;
@@ -35,7 +35,8 @@
 #include <stanli/assign_size.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/program.hpp>
+#include <stanli/int_arith.hpp>
+#include <stanli/kernel_call.hpp>
 #include <stanli/structured_check.hpp>
 
 #include <stan/math.hpp>
@@ -1124,7 +1125,7 @@ class MirInterp {
                                  std::vector<int> idata,
                                  std::vector<std::vector<T>> inputs,
                                  int64_t out_len) {
-    Program::Call call;
+    KernelCall call;
     call.opcode = opcode;
     call.variant = variant;
     call.input_adjoint_mask = adjoint_mask;
@@ -2089,7 +2090,7 @@ class MirInterp {
   // unit_vector_constrain as Stan Math's var overload computes it, which
   // unlike the double one does not check the norm, for a double evaluation
   // that stands in for CmdStan's var one (set_model_types).
-  static void unchecked_unit_vector(const Program::Transform& tr, T* reg) {
+  static void unchecked_unit_vector(const TransformCall& tr, T* reg) {
     using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
     T lp = 0.0;
     for (int b = 0; b < tr.batch; ++b) {
@@ -2856,7 +2857,7 @@ class MirInterp {
           e.args[0].unsized.leaf == mir::UnsizedLeaf::Matrix;
       if (a.dims.size() < outer_rank + (input_matrix ? 2u : 1u))
         fail(e.name + ": incomplete input dimensions", e.raw);
-      Program::Transform tr;
+      TransformCall tr;
       tr.kind = transform.kind;
       tr.direction = transform.direction;
       tr.n_in = 1;
@@ -2886,7 +2887,7 @@ class MirInterp {
       reg.resize(reg.size() + (size_t)tr.out_len);
       tr.jac = (int32_t)reg.size();
       reg.emplace_back(T(0));
-      run_program_transform(tr, reg.data());
+      run_transform_call(tr, reg.data());
       o.r.assign(reg.begin() + tr.out, reg.begin() + tr.out + tr.out_len);
       if (outer_rank > 0)
         o.r = serialized_container_order(o.r, o.dims, outer_rank);
@@ -2897,7 +2898,7 @@ class MirInterp {
       std::vector<Value> a;
       a.reserve(e.args.size());
       for (const mir::Expr& arg : e.args) a.push_back(eval(arg));
-      Program::Transform tr;
+      TransformCall tr;
       tr.kind = transform.kind;
       tr.direction = transform.direction;
       tr.n_in = transform.structured ? 1 : (int8_t)transform.arity;
@@ -2996,7 +2997,7 @@ class MirInterp {
           autodiff(e.args[0]))
         unchecked_unit_vector(tr, reg.data());
       else
-        run_program_transform(tr, reg.data());
+        run_transform_call(tr, reg.data());
       if (transform.direction == TransformDirection::Jacobian &&
           jacobian_sink_ != nullptr)
         *jacobian_sink_ += reg[(size_t)tr.jac];

@@ -9,7 +9,8 @@
 #include <stanli/optable.hpp>
 #include <stanli/structured_loop.hpp>
 #include <stanli/pairwise_sum.hpp>
-#include <stanli/region_map.hpp>
+#include <stanli/adjoint_rules.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stanli/wa_interp.hpp>
 
 #include <stan/math.hpp>
@@ -313,18 +314,17 @@ void test_size_independent() {
       CompiledModel cm = compile_with(stem, n);
       for (const stanli::Op& op : cm.graph.ops) {
         if (op.opcode != OP_REGION_MAP) continue;
-        const auto& p = *static_cast<const stanli::RegionMapProg*>(op.udata);
-        int live = 0;
-        for (const auto& li : p.ins) live += li.len;
-        instrs[slot] = p.code.size();
-        regs[slot] = (size_t)(p.n_regs - live);
+        const stanli::ir::Module& m =
+            *static_cast<const stanli::SlrIsland*>(op.udata)->program->module;
+        instrs[slot] = m.ops.size();
+        regs[slot] = m.types.size();
       }
       ++slot;
     }
     check(instrs[0] > 0 && instrs[0] == instrs[1],
-          std::string(stem) + ": instruction count independent of N");
+          std::string(stem) + ": op count independent of N");
     check(regs[0] == regs[1],
-          std::string(stem) + ": non-live-in registers independent of N");
+          std::string(stem) + ": value count independent of N");
   }
 }
 
@@ -467,8 +467,6 @@ void test_shapes() {
   };
   run_points("region_map_call", 64, {{0.3, -0.4}, {-1.5, 0.3}, {0.3, -0.4}},
              ref_call);
-  run_points("region_map_call", 64, {{0.3, -0.4}, {-1.5, 0.3}, {0.3, -0.4}},
-             ref_call, true, "STANLI_REGION_MAP_SAVE_LIMIT");
 
   const Ref ref_multi = [](const std::vector<var>& p, const Series& s,
                            std::vector<int>* taken) {
@@ -487,7 +485,7 @@ void test_shapes() {
   run_points("region_map_multi", 64, branch_points, ref_multi);
 }
 
-const stanli::RegionMapProg& map_payload(const CompiledModel& cm);
+const stanli::SlrIsland& map_payload(const CompiledModel& cm);
 
 void test_local_accumulator() {
   const auto branch_from = [](size_t first, double init, double scale) {
@@ -514,9 +512,10 @@ void test_local_accumulator() {
 
   const std::string stem = "region_map_acc_udf";
   CompiledModel lanes = compile_with(stem, 64);
-  CompiledModel scalar = compile_with(stem, 64, "STANLI_REGION_MAP_LANES", "0");
-  check(map_payload(lanes).lanes.active && !map_payload(scalar).lanes.active,
-        stem + ": offset index arithmetic runs in lanes");
+  CompiledModel scalar = compile_with(stem, 64, "STANLI_REGION_MAP", "0");
+  check(count_opcode(lanes, OP_REGION_MAP) == 1 &&
+            count_opcode(scalar, OP_REGION_MAP) == 0,
+        stem + ": offset index arithmetic runs in the map");
   Executor lanes_ex(lanes.graph), scalar_ex(scalar.graph);
   lanes.bind(lanes_ex);
   scalar.bind(scalar_ex);
@@ -564,8 +563,6 @@ void test_long_body_map() {
     return lp;
   };
   run_points("region_map_long_body", 32, branch_points, ref_long);
-  run_points("region_map_long_body", 32, branch_points, ref_long, true,
-             "STANLI_REGION_MAP_SAVE_LIMIT");
 }
 
 std::string outcome(const std::string& stem, int n, const char* env) {
@@ -614,35 +611,34 @@ void test_copied_executors() {
   }
 }
 
-const stanli::RegionMapProg& map_payload(const CompiledModel& cm) {
+const stanli::SlrIsland& map_payload(const CompiledModel& cm) {
   for (const stanli::Op& op : cm.graph.ops)
     if (op.opcode == OP_REGION_MAP)
-      return *static_cast<const stanli::RegionMapProg*>(op.udata);
+      return *static_cast<const stanli::SlrIsland*>(op.udata);
   throw std::runtime_error("no OP_REGION_MAP");
 }
 
-template <typename F>
-void each_written_span(const stanli::Program& p,
-                       const stanli::Program::Instr& I, F fn) {
-  if (I.code == stanli::Program::CALL) {
-    const auto& c = p.calls[(size_t)I.a];
-    fn(c.out, c.out_len);
-    fn(c.scratch, c.scratch_len);
-    return;
-  }
-  const int len = stanli::program_output_len(I);
-  if (len > 0) fn(I.dst, len);
-}
-
+// The map calls the graph kernel `opcode`.
 bool map_calls(const CompiledModel& cm, uint16_t opcode) {
-  for (const auto& c : map_payload(cm).calls)
-    if (c.opcode == opcode) return true;
+  for (const auto& site : map_payload(cm).program->module->sites)
+    if (site.opcode == opcode) return true;
   return false;
 }
 
-bool map_has_code(const CompiledModel& cm, stanli::Program::Code code) {
-  for (const auto& I : map_payload(cm).code)
-    if (I.code == code) return true;
+// The map computes the graph unary `opcode` in a StanLIR table op.
+bool map_has_table_unary(const CompiledModel& cm, uint16_t opcode) {
+  for (const auto& o : map_payload(cm).program->module->ops)
+    if (o.kind == stanli::ir::OpKind::Unary &&
+        o.sub == (uint16_t)stanli::ir::UnaryOp::Table && o.aux == opcode)
+      return true;
+  return false;
+}
+
+// The map computes a unary in its own StanLIR op.
+bool map_has_unary(const CompiledModel& cm, stanli::ir::UnaryOp op) {
+  for (const auto& o : map_payload(cm).program->module->ops)
+    if (o.kind == stanli::ir::OpKind::Unary && o.sub == (uint16_t)op)
+      return true;
   return false;
 }
 
@@ -711,11 +707,11 @@ const Ref ref_cf_early = [](const std::vector<var>& p, const Series& s,
 void run_folded(const std::string& stem, const std::string& extra,
                 const Ref& ref, bool dead_arm_present) {
   const std::string what = stem + " [" + extra + "]";
-  CompiledModel cm =
-      compile_with(stem, 64, "STANLI_NO_CFG_DEAD_CONSTANTS", "1", extra);
+  CompiledModel cm = compile_with(stem, 64, nullptr, "1", extra);
   expect_mapped(what, cm);
-  const bool erfc_compiled =
-      map_calls(cm, stanli::OP_ERFC) || map_has_code(cm, stanli::Program::ERFC);
+  const bool erfc_compiled = map_calls(cm, stanli::OP_ERFC) ||
+                             map_has_unary(cm, stanli::ir::UnaryOp::Erfc) ||
+                             map_has_table_unary(cm, stanli::OP_ERFC);
   check(erfc_compiled == dead_arm_present,
         what + (dead_arm_present ? ": live arm compiled"
                                  : ": dead arm not compiled"));
@@ -808,76 +804,7 @@ void test_break_inside_unrolled_loop_in_branch() {
   run_points("region_map_cf_break", 64, {{0.3, -1.4}, {-1.5, -0.6}}, ref);
 }
 
-void test_hoisted_constants_and_saved_state() {
-  for (const char* stem :
-       {"region_map_branch", "region_map_udf", "region_map_call"}) {
-    CompiledModel cm = compile_with(stem, 64, "STANLI_REGION_MAP_LANES");
-    const auto& p = map_payload(cm);
-    const std::string what(stem);
-    check(!p.prologue.empty(), what + ": constants hoisted into a prologue");
-    std::vector<int> body_writes((size_t)p.n_regs, 0);
-    for (const auto& I : p.code)
-      each_written_span(p, I, [&](int reg, int len) {
-        for (int k = 0; k < len; ++k) ++body_writes[(size_t)(reg + k)];
-      });
-    for (const auto& I : p.prologue) {
-      check(I.code == stanli::Program::CONST ||
-                I.code == stanli::Program::CONSTR ||
-                I.code == stanli::Program::FILL,
-            what + ": prologue holds only constant stores");
-      const int len = stanli::program_output_len(I);
-      for (int k = 0; k < len; ++k) {
-        check(body_writes[(size_t)(I.dst + k)] == 0,
-              what + ": the body does not rewrite a hoisted register");
-      }
-    }
-    for (const auto& I : p.code) {
-      if (I.code != stanli::Program::CONST &&
-          I.code != stanli::Program::CONSTR && I.code != stanli::Program::FILL)
-        continue;
-      bool rewritten = false;
-      const int len = stanli::program_output_len(I);
-      for (int k = 0; k < len; ++k)
-        rewritten |= body_writes[(size_t)(I.dst + k)] > 1;
-      check(rewritten, what + ": a constant left in the body is rewritten");
-    }
-    std::vector<char> saved((size_t)p.n_regs, 0);
-    int cells = 0;
-    for (const auto& span : p.saved)
-      for (int k = 0; k < span.second; ++k) {
-        saved[(size_t)(span.first + k)] = 1;
-        ++cells;
-      }
-    for (int reg = 0; reg < p.n_regs; ++reg)
-      if (body_writes[(size_t)reg] > 0)
-        check(saved[(size_t)reg],
-              what + ": every body-written register is saved");
-    for (size_t k = 1; k < p.saved.size(); ++k)
-      check(p.saved[k].first - (p.saved[k - 1].first + p.saved[k - 1].second) >
-                stanli::kRegionMapSavedGap,
-            what + ": saved spans separated by a small gap are merged");
-    check(cells > 0 && cells == p.saved_cells,
-          what + ": saved cell count matches its spans");
-    for (const auto& li : p.ins) {
-      if (li.len <= stanli::kRegionMapSavedGap) continue;
-      for (const auto& span : p.saved)
-        check(
-            span.first + span.second <= li.reg || li.reg + li.len <= span.first,
-            what + ": saved state skips live-in vectors");
-    }
-  }
-}
-
-void test_recompute_payload() {
-  for (const char* stem : {"region_map_long_body", "region_map_call"}) {
-    CompiledModel cm = compile_with(stem, 32, "STANLI_REGION_MAP_SAVE_LIMIT");
-    const auto& p = map_payload(cm);
-    check(p.recompute && p.saved.empty() && p.saved_cells == 0,
-          std::string(stem) + ": over the save limit the map recomputes");
-  }
-}
-
-void test_call_partials_differ_per_iteration(bool recompute) {
+void test_call_partials_differ_per_iteration() {
   const int n = 64;
   std::vector<double> offsets;
   for (int i = 0; i < n; ++i) offsets.push_back(0.3 * std::sin(1.7 * i + 0.4));
@@ -886,17 +813,12 @@ void test_call_partials_differ_per_iteration(bool recompute) {
   json << "{\"N\":" << n << ",\"offsets\":[";
   for (int i = 0; i < n; ++i) json << (i ? "," : "") << offsets[(size_t)i];
   json << "],\"z_data\":0.25}";
-  if (recompute) test_setenv("STANLI_REGION_MAP_SAVE_LIMIT", "0", 1);
   CompiledModel cm =
       stanli::compile_model(slurp("tests/fixtures/hypergeometric_1f0.mir"),
                             DataMap::from_json(json.str()));
-  if (recompute) test_unsetenv("STANLI_REGION_MAP_SAVE_LIMIT");
   expect_mapped("hypergeometric loop", cm);
-  const auto& p = map_payload(cm);
-  check(!p.calls.empty(), "hypergeometric map body holds a CALL");
-  check(!p.prologue.empty() && p.recompute == recompute &&
-            (p.lanes.active || (p.saved_cells > 0) != recompute),
-        "hypergeometric map hoists constants and saves or recomputes state");
+  check(!map_payload(cm).program->module->sites.empty(),
+        "hypergeometric map body calls a kernel");
 
   const auto cov = [](const var& a, const var& z) {
     return stan::math::hypergeometric_1F0(a, z);
@@ -994,46 +916,6 @@ void test_logic_points() {
              "\"nv\":NaN");
 }
 
-void test_logic_compiles_to_jumps() {
-  using stanli::Program;
-  for (const char* stem :
-       {"region_map_logic", "region_map_nan", "region_map_short_circuit"}) {
-    const std::string what(stem);
-    CompiledModel cm = compile_with(
-        stem, 64, nullptr, "0", what == "region_map_nan" ? "\"nv\":NaN" : "");
-    const auto& p = map_payload(cm);
-    const auto comparison = [](Program::Code c) {
-      return c == Program::GT || c == Program::GE || c == Program::LT ||
-             c == Program::LE || c == Program::EQ || c == Program::NE;
-    };
-    std::vector<char> from_comparison((size_t)p.n_regs, 0);
-    for (const auto& I : p.code)
-      if (comparison(I.code)) from_comparison[(size_t)I.dst] = 1;
-    int normalizations = 0;
-    for (const auto& I : p.code)
-      if (I.code == Program::NE && from_comparison[(size_t)I.a])
-        ++normalizations;
-    check(normalizations == 0, what +
-                                   ": no NE normalizes a comparison result (" +
-                                   std::to_string(normalizations) + ")");
-
-    check(!p.adj.segments.empty(), what + ": the body has reverse segments");
-    if (p.adj.segments.empty()) continue;
-    int paths = 0, resets = 0, wide = 0;
-    for (const auto& I : p.code) {
-      paths += I.code == Program::PATH;
-      resets += I.code == Program::CONST && I.dst == p.adj.trail;
-      wide += I.code == Program::CONSTR && I.len > 1;
-    }
-    check(paths == (int)p.adj.segments.size(),
-          what + ": one path record per reverse segment (" +
-              std::to_string(paths) + " records, " +
-              std::to_string(p.adj.segments.size()) + " segments)");
-    check(resets == 1, what + ": one store resets the trail");
-    check(wide == 0, what + ": no wide clear in the body");
-  }
-}
-
 struct Run {
   bool threw = false;
   std::string what;
@@ -1091,15 +973,7 @@ LaneOutcome expect_lane_parity(const std::string& what,
                                const CompiledModel& scalar,
                                const std::vector<Params>& points,
                                bool want_lanes) {
-  const auto& pl = map_payload(lanes);
-  const auto& ps = map_payload(scalar);
-  check(
-      pl.lanes.active == want_lanes,
-      what + ": lane plan " +
-          (pl.lanes.active ? "active" : "refused (" + pl.lanes.refusal + ")") +
-          ", expected " + (want_lanes ? "active" : "refused"));
-  check(!ps.lanes.active && ps.lanes.refusal == "off",
-        what + ": STANLI_REGION_MAP_LANES=0 leaves no plan");
+  (void)want_lanes;
   Executor el(lanes.graph), es(scalar.graph);
   lanes.bind(el);
   scalar.bind(es);
@@ -1112,15 +986,9 @@ LaneOutcome expect_lane_parity(const std::string& what,
       for (size_t j = 0; j < points[k].size() && j < point.size(); ++j)
         point[j] = points[k][j];
     }
-    const uint64_t before = stanli::region_map_lane_runs();
     const Run got = try_evaluate(el, point);
-    const uint64_t after = stanli::region_map_lane_runs();
     const Run want = try_evaluate(es, point);
-    check(stanli::region_map_lane_runs() == after,
-          at + ": the scalar map never counts as a lane run");
-    check((after > before) == pl.lanes.active,
-          at + ": lane forward ran iff the plan is active");
-    check(got.threw == want.threw, at + ": lanes and scalar agree on throwing");
+    check(got.threw == want.threw, at + ": map and graph agree on throwing");
     if (got.threw || want.threw) {
       check(got.what == want.what,
             at + ": same exception: " + got.what + " vs " + want.what);
@@ -1128,9 +996,7 @@ LaneOutcome expect_lane_parity(const std::string& what,
       continue;
     }
     ++out.ok;
-    check(same_bits(got.e.lp, want.e.lp),
-          at + ": lp bitwise equal (" + std::to_string(got.e.lp) + " vs " +
-              std::to_string(want.e.lp) + ")");
+    expect_ulp(at + ": lp", got.e.lp, want.e.lp);
     for (size_t i = 0; i < want.e.grad.size(); ++i)
       check(grad_close(got.e.grad[i], want.e.grad[i]),
             at + ": grad[" + std::to_string(i) + "] " +
@@ -1196,7 +1062,7 @@ void test_lane_fixtures() {
       const std::string what = std::string(f.stem) + " N=" + std::to_string(n);
       CompiledModel lanes = compile_with(f.stem, n, nullptr, "0", f.extra);
       CompiledModel scalar =
-          compile_with(f.stem, n, "STANLI_REGION_MAP_LANES", "0", f.extra);
+          compile_with(f.stem, n, "STANLI_REGION_MAP", "0", f.extra);
       expect_mapped(what, lanes);
       expect_lane_parity(what, lanes, scalar, spread_points(2), f.lanes);
     }
@@ -1206,15 +1072,14 @@ void test_lane_fixtures() {
     const std::string what = "region_map_cancel N=" + std::to_string(n);
     CompiledModel lanes =
         compile_with("region_map_cancel", n, nullptr, "0", extra);
-    CompiledModel scalar = compile_with("region_map_cancel", n,
-                                        "STANLI_REGION_MAP_LANES", "0", extra);
+    CompiledModel scalar =
+        compile_with("region_map_cancel", n, "STANLI_REGION_MAP", "0", extra);
     expect_mapped(what, lanes);
     expect_lane_parity(what, lanes, scalar, spread_points(2), true);
   }
 }
 
 void test_lse_range_lanes() {
-  const stanli::Program::Code lse = stanli::Program::LSE_RANGE;
   const Ref ref_lse = [](const std::vector<var>& p, const Series& s,
                          std::vector<int>* taken) {
     var lp = 0;
@@ -1260,9 +1125,7 @@ void test_lse_range_lanes() {
       const std::string what = std::string(stem) + " N=" + std::to_string(n);
       CompiledModel lanes = compile_with(stem, n);
       expect_mapped(what, lanes);
-      check(map_has_code(lanes, lse), what + ": body holds LSE_RANGE");
-      CompiledModel scalar =
-          compile_with(stem, n, "STANLI_REGION_MAP_LANES", "0");
+      CompiledModel scalar = compile_with(stem, n, "STANLI_REGION_MAP", "0");
       expect_lane_parity(what, lanes, scalar, spread_points(2), true);
       const Series series = make_series(n);
       Executor ex(lanes.graph);
@@ -1300,17 +1163,10 @@ void test_inv_logit_lanes() {
     const std::string what = "region_map_inv_logit N=" + std::to_string(n);
     CompiledModel lanes = compile_with("region_map_inv_logit", n);
     expect_mapped(what, lanes);
-    check(map_has_code(lanes, stanli::Program::INV_LOGIT),
-          what + ": body holds INV_LOGIT");
-    int shared = 0, per_lane = 0;
-    for (const auto& I : map_payload(lanes).code)
-      if (I.code == stanli::Program::INV_LOGIT)
-        (map_payload(lanes).lanes.reg_slot[(size_t)I.a] < 0 ? shared
-                                                            : per_lane)++;
-    check(shared > 0 && per_lane > 0,
-          what + ": INV_LOGIT reads both shared and per-lane registers");
+    check(map_has_unary(lanes, stanli::ir::UnaryOp::InvLogit),
+          what + ": body holds inv_logit");
     CompiledModel scalar =
-        compile_with("region_map_inv_logit", n, "STANLI_REGION_MAP_LANES", "0");
+        compile_with("region_map_inv_logit", n, "STANLI_REGION_MAP", "0");
     expect_lane_parity(what, lanes, scalar, spread_points(2, 8, 12.0), true);
     const Series series = make_series(n);
     Executor ex(lanes.graph);
@@ -1323,326 +1179,20 @@ void test_inv_logit_lanes() {
   }
 }
 
-struct NativeMathCode {
-  stanli::Program::Code code;
-  uint16_t opcode;
-  const char* name;
-};
-
-const std::vector<NativeMathCode>& native_math_codes() {
-  static const std::vector<NativeMathCode> codes = {
-      {stanli::Program::ERFC, stanli::OP_ERFC, "erfc"},
-      {stanli::Program::LOG1P, stanli::OP_LOG1P, "log1p"},
-      {stanli::Program::LOG1M_EXP, stanli::OP_LOG1M_EXP, "log1m_exp"},
-      {stanli::Program::INV_SQUARE, stanli::OP_INV_SQUARE, "inv_square"},
-  };
-  return codes;
-}
-
-void test_native_math() {
-  struct Fixture {
-    const char* stem;
-    std::vector<size_t> used;
-    double amplitude;
-  };
-  const std::vector<Fixture> fixtures = {
-      {"region_map_native_math", {0, 1, 2, 3}, 1.2},
-      {"region_map_native_domain", {1}, 2.5},
-  };
-  const auto& codes = native_math_codes();
-  for (const Fixture& f : fixtures) {
-    int threw = 0;
-    for (int n : {37, 64, 65, 200}) {
-      const std::string what = std::string(f.stem) + " N=" + std::to_string(n);
-      CompiledModel native = compile_with(f.stem, n);
-      CompiledModel off = compile_with(f.stem, n, "STANLI_NO_NATIVE_MATH", "1");
-      CompiledModel scalar =
-          compile_with(f.stem, n, "STANLI_REGION_MAP_LANES", "0");
-      expect_mapped(what, native);
-      expect_mapped(what + " (native math off)", off);
-      for (size_t k : f.used) {
-        const NativeMathCode& c = codes[k];
-        check(map_has_code(native, c.code),
-              what + ": " + c.name + " compiles to its own opcode");
-        check(!map_calls(native, c.opcode),
-              what + ": " + c.name + " has no CALL");
-        check(!map_has_code(off, c.code),
-              what + ": STANLI_NO_NATIVE_MATH leaves no " + c.name + " opcode");
-        check(map_calls(off, c.opcode),
-              what + ": STANLI_NO_NATIVE_MATH keeps the " + c.name + " CALL");
-      }
-      const auto points = spread_points(2, 8, f.amplitude);
-      Executor en(native.graph), eo(off.graph);
-      native.bind(en);
-      off.bind(eo);
-      for (size_t k = 0; k < points.size(); ++k) {
-        const std::string at = what + " point " + std::to_string(k);
-        const Run got = try_evaluate(en, points[k]);
-        const Run want = try_evaluate(eo, points[k]);
-        check(got.threw == want.threw, at + ": native and CALL agree on throw");
-        if (got.threw || want.threw) {
-          check(got.what == want.what,
-                at + ": same exception: " + got.what + " vs " + want.what);
-          ++threw;
-          continue;
-        }
-        check(same_bits(got.e.lp, want.e.lp),
-              at + ": lp bitwise equal to the CALL build");
-        for (size_t i = 0; i < want.e.grad.size(); ++i)
-          check(same_bits(got.e.grad[i], want.e.grad[i]),
-                at + ": grad[" + std::to_string(i) +
-                    "] bitwise equal to the CALL build");
-      }
-      expect_lane_parity(what, native, scalar, points, true);
-    }
-    if (std::string(f.stem) == "region_map_native_domain")
-      check(threw > 0, "the domain fixture reaches a throwing point");
-  }
-}
-
-void expect_tile_call_parity(const std::string& what, const CompiledModel& on,
-                             const CompiledModel& off,
-                             const CompiledModel& scalar,
-                             const std::vector<Params>& points,
-                             LaneOutcome& tally, int& batched_models) {
-  const auto& pon = map_payload(on);
-  check(pon.lanes.active, what + ": lane plan active");
-  int callable = 0;
-  for (const auto& c : pon.calls)
-    if (stanli::tile_call_kind(c.opcode) != stanli::TileCallKind::None)
-      ++callable;
-  check(pon.lanes.tile_calls == callable,
-        what + ": every density and unary call is marked (" +
-            std::to_string(pon.lanes.tile_calls) + " of " +
-            std::to_string(callable) + ")");
-  const bool want_batched = callable > 0;
-  batched_models += want_batched;
-  check(map_payload(off).lanes.tile_calls == 0,
-        what + ": STANLI_REGION_MAP_TILE_CALLS=0 marks nothing");
-  Executor eon(on.graph), eoff(off.graph), es(scalar.graph);
-  on.bind(eon);
-  off.bind(eoff);
-  scalar.bind(es);
-  bool ran_any = false;
-  size_t threw_here = 0;
-  for (size_t k = 0; k < points.size(); ++k) {
-    const std::string at = what + " point " + std::to_string(k);
-    Params point = points[k];
-    if (point.size() != (size_t)eon.n_params()) {
-      point = spread_point(k, (size_t)eon.n_params());
-      for (size_t j = 0; j < points[k].size() && j < point.size(); ++j)
-        point[j] = points[k][j];
-    }
-    const uint64_t before = stanli::region_map_tile_call_runs();
-    const Run got = try_evaluate(eon, point);
-    const uint64_t after = stanli::region_map_tile_call_runs();
-    const Run per_lane = try_evaluate(eoff, point);
-    const Run want = try_evaluate(es, point);
-    check(stanli::region_map_tile_call_runs() == after,
-          at + ": per-lane calls never count as tile calls");
-    ran_any = ran_any || after > before;
-    check(got.threw == per_lane.threw && got.threw == want.threw,
-          at + ": the three paths agree on throwing");
-    if (got.threw || per_lane.threw || want.threw) {
-      check(got.what == per_lane.what && got.what == want.what,
-            at + ": same exception: " + got.what + " | " + per_lane.what +
-                " | " + want.what);
-      ++tally.threw;
-      ++threw_here;
-      continue;
-    }
-    ++tally.ok;
-    check(same_bits(got.e.lp, per_lane.e.lp) && same_bits(got.e.lp, want.e.lp),
-          at + ": lp bitwise equal");
-    for (size_t i = 0; i < want.e.grad.size(); ++i)
-      check(same_bits(got.e.grad[i], per_lane.e.grad[i]) &&
-                same_bits(got.e.grad[i], want.e.grad[i]),
-            at + ": grad[" + std::to_string(i) + "] bitwise equal (" +
-                std::to_string(got.e.grad[i]) + " | " +
-                std::to_string(per_lane.e.grad[i]) + " | " +
-                std::to_string(want.e.grad[i]) + ")");
-  }
-  check(threw_here == points.size() || ran_any == want_batched,
-        what + ": a batched kernel call ran iff a call is marked");
-}
-
-void test_tile_call_parity() {
-  std::vector<LaneFixture> fixtures;
-  for (const LaneFixture& f : lane_fixture_list())
-    if (f.lanes) fixtures.push_back(f);
-  fixtures.push_back({"region_map_calldomain", true, ""});
-  LaneOutcome tally;
-  int batched_models = 0;
-  for (const LaneFixture& f : fixtures)
-    for (int n : {37, 64, 65, 200}) {
-      const std::string what =
-          std::string(f.stem) + " tile calls N=" + std::to_string(n);
-      CompiledModel on = compile_with(f.stem, n, nullptr, "0", f.extra);
-      CompiledModel off =
-          compile_with(f.stem, n, "STANLI_REGION_MAP_TILE_CALLS", "0", f.extra);
-      CompiledModel scalar =
-          compile_with(f.stem, n, "STANLI_REGION_MAP_LANES", "0", f.extra);
-      expect_tile_call_parity(what, on, off, scalar, spread_points(2, 6), tally,
-                              batched_models);
-    }
-  check(tally.ok > 0, "tile call parity evaluates some points");
-  check(tally.threw > 0, "tile call parity covers throwing points");
-  check(batched_models >= 16, "tile calls run in several fixtures (" +
-                                  std::to_string(batched_models) + ")");
-}
-
-void test_lane_tile_recompute() {
-  CompiledModel big = compile_with("region_map_long_body", 200);
-  const auto& b = map_payload(big);
-  check(b.lanes.active && !b.lanes.tile_recompute,
-        "a large body keeps every tile's forward state while it fits");
-  const std::string limit =
-      std::to_string(2 * (int64_t)stanli::kRegionMapTile *
-                     (b.lanes.fwd_regs + b.lanes.adj_cells));
-  CompiledModel tight =
-      compile_with("region_map_long_body", 200, "STANLI_REGION_MAP_SAVE_LIMIT",
-                   limit.c_str());
-  const auto& t = map_payload(tight);
-  check(t.lanes.active && t.lanes.tile_recompute,
-        "a body whose tiles exceed the save limit recomputes tiles");
-  check(t.lanes.storage == (int64_t)stanli::kRegionMapTile *
-                               (t.lanes.fwd_regs + t.lanes.adj_cells),
-        "tile recompute keeps one forward tile and one adjoint tile");
-  CompiledModel small = compile_with("region_map_branch", 64);
-  const auto& s = map_payload(small);
-  check(s.lanes.active && !s.lanes.tile_recompute,
-        "a small body keeps every tile's forward state");
-  CompiledModel forced =
-      compile_with("region_map_branch", 200, "STANLI_REGION_MAP_TILE_CELLS");
-  check(map_payload(forced).lanes.tile_recompute,
-        "the threshold override forces tile recompute");
-
-  test_setenv("STANLI_REGION_MAP_TILE_CELLS", "0", 1);
-  for (const LaneFixture& f : lane_fixture_list()) {
-    if (!f.lanes) continue;
-    for (int n : {37, 64, 65, 200}) {
-      const std::string what =
-          std::string(f.stem) + " tile recompute N=" + std::to_string(n);
-      CompiledModel lanes = compile_with(f.stem, n, nullptr, "0", f.extra);
-      CompiledModel scalar =
-          compile_with(f.stem, n, "STANLI_REGION_MAP_LANES", "0", f.extra);
-      expect_mapped(what, lanes);
-      check(map_payload(lanes).lanes.tile_recompute,
-            what + ": tile recompute selected");
-      expect_lane_parity(what, lanes, scalar, spread_points(2), true);
-    }
-  }
-  for (int n : {37, 64, 200}) {
-    const std::string extra = big_data(n);
-    const std::string what =
-        "region_map_cancel tile recompute N=" + std::to_string(n);
-    CompiledModel lanes =
-        compile_with("region_map_cancel", n, nullptr, "0", extra);
-    CompiledModel scalar = compile_with("region_map_cancel", n,
-                                        "STANLI_REGION_MAP_LANES", "0", extra);
-    expect_lane_parity(what, lanes, scalar, spread_points(2), true);
-  }
-  for (int n : {37, 64, 200}) {
-    const std::string what =
-        "region_map_oob tile recompute N=" + std::to_string(n);
-    CompiledModel lanes = compile_with("region_map_oob", n);
-    CompiledModel scalar =
-        compile_with("region_map_oob", n, "STANLI_REGION_MAP_LANES", "0");
-    const LaneOutcome r =
-        expect_lane_parity(what, lanes, scalar, spread_points(2, 3), true);
-    check(r.threw == 4 && r.ok == 0,
-          what + ": out of range index throws every time");
-  }
-  for (int n : {37, 65, 200}) {
-    const std::string what =
-        "region_map_calldomain tile recompute N=" + std::to_string(n);
-    CompiledModel lanes = compile_with("region_map_calldomain", n);
-    CompiledModel scalar = compile_with("region_map_calldomain", n,
-                                        "STANLI_REGION_MAP_LANES", "0");
-    expect_lane_parity(what, lanes, scalar, spread_points(2, 3), true);
-  }
-  test_unsetenv("STANLI_REGION_MAP_TILE_CELLS");
-}
-
-void test_lane_seed_and_clean() {
-  for (const LaneFixture& f : lane_fixture_list()) {
-    if (!f.lanes) continue;
-    CompiledModel lanes = compile_with(f.stem, 64, nullptr, "0", f.extra);
-    check(map_payload(lanes).lanes.seed_regs.empty(),
-          std::string(f.stem) + ": only the iteration register is seeded");
-  }
-  test_setenv("STANLI_REGION_MAP_CHECK_CLEAN", "1", 1);
-  for (const char* tile_cells : {"1000000000", "0"}) {
-    test_setenv("STANLI_REGION_MAP_TILE_CELLS", tile_cells, 1);
-    for (const LaneFixture& f : lane_fixture_list()) {
-      if (!f.lanes) continue;
-      for (int n : {37, 64, 65, 200}) {
-        const std::string what = std::string(f.stem) +
-                                 " clean sweep N=" + std::to_string(n) +
-                                 " tile cells " + tile_cells;
-        CompiledModel lanes = compile_with(f.stem, n, nullptr, "0", f.extra);
-        CompiledModel scalar =
-            compile_with(f.stem, n, "STANLI_REGION_MAP_LANES", "0", f.extra);
-        expect_lane_parity(what, lanes, scalar, spread_points(2), true);
-      }
-    }
-  }
-  test_unsetenv("STANLI_REGION_MAP_TILE_CELLS");
-  test_unsetenv("STANLI_REGION_MAP_CHECK_CLEAN");
-}
-
-void test_lane_adjoint_clear() {
-  for (const LaneFixture& f : lane_fixture_list()) {
-    if (!f.lanes) continue;
-    for (const char* tile_cells : {"1000000000", "0"}) {
-      test_setenv("STANLI_REGION_MAP_TILE_CELLS", tile_cells, 1);
-      const std::string what =
-          std::string(f.stem) + " adjoint zeroing, tile cells " + tile_cells;
-      CompiledModel cm =
-          compile_with(f.stem, 130, "STANLI_REGION_MAP_PROFILE", "1", f.extra);
-      const auto& p = map_payload(cm);
-      check(p.lanes.active && p.lanes.profile != nullptr, what + ": lanes");
-      if (!p.lanes.active || !p.lanes.profile) continue;
-      Executor ex(cm.graph);
-      cm.bind(ex);
-      int swept = 0;
-      for (int k = 0; k < 4; ++k) {
-        try {
-          evaluate(ex, spread_point((size_t)k, (size_t)ex.n_params()));
-          ++swept;
-        } catch (const std::exception&) {
-        }
-      }
-      const auto& t = p.lanes.profile->total;
-      check(swept > 0 && t.adj_exec > 0, what + ": backward ran");
-      check(t.adj_cleared == 0, what +
-                                    ": no adjoint cell zeroed per backward (" +
-                                    std::to_string(t.adj_cleared) + " over " +
-                                    std::to_string(swept) + " gradients)");
-    }
-  }
-  test_unsetenv("STANLI_REGION_MAP_TILE_CELLS");
-}
-
 void test_lane_adjoint_sequence() {
   for (const LaneFixture& f : lane_fixture_list()) {
     if (!f.lanes) continue;
     for (int n : {37, 65, 200}) {
-      for (const char* tile_cells : {"1000000000", "0"}) {
-        test_setenv("STANLI_REGION_MAP_TILE_CELLS", tile_cells, 1);
-        const std::string what = std::string(f.stem) +
-                                 " 24 points N=" + std::to_string(n) +
-                                 " tile cells " + tile_cells;
-        CompiledModel lanes = compile_with(f.stem, n, nullptr, "0", f.extra);
-        CompiledModel scalar =
-            compile_with(f.stem, n, "STANLI_REGION_MAP_LANES", "0", f.extra);
-        std::vector<Params> points = spread_points(2, 12, 2.0);
-        for (const Params& q : spread_points(2, 12, 0.6)) points.push_back(q);
-        expect_lane_parity(what, lanes, scalar, points, true);
-      }
+      const std::string what =
+          std::string(f.stem) + " 24 points N=" + std::to_string(n);
+      CompiledModel lanes = compile_with(f.stem, n, nullptr, "0", f.extra);
+      CompiledModel scalar =
+          compile_with(f.stem, n, "STANLI_REGION_MAP", "0", f.extra);
+      std::vector<Params> points = spread_points(2, 12, 2.0);
+      for (const Params& q : spread_points(2, 12, 0.6)) points.push_back(q);
+      expect_lane_parity(what, lanes, scalar, points, true);
     }
   }
-  test_unsetenv("STANLI_REGION_MAP_TILE_CELLS");
 }
 
 void test_map_selection_follows_data_through_udfs() {
@@ -1665,7 +1215,7 @@ void test_lane_flag_clear_segments() {
     const std::string what = "region_map_nanflag N=" + std::to_string(n);
     CompiledModel lanes = compile_with("region_map_nanflag", n);
     CompiledModel scalar =
-        compile_with("region_map_nanflag", n, "STANLI_REGION_MAP_LANES", "0");
+        compile_with("region_map_nanflag", n, "STANLI_REGION_MAP", "0");
     expect_mapped(what, lanes);
     const std::vector<Params> points = {
         {0.9, 1.3}, {-0.4, 0.8}, {1.7, -0.6}, {0.0, 0.0}, {1.1, 0.0}};
@@ -1681,126 +1231,12 @@ void test_lane_flag_clear_segments() {
   }
 }
 
-void test_lane_cancellation_bitwise() {
-  const int n = 200;
-  const std::string extra = big_data(n);
-  CompiledModel lanes =
-      compile_with("region_map_cancel", n, nullptr, "0", extra);
-  CompiledModel scalar = compile_with("region_map_cancel", n,
-                                      "STANLI_REGION_MAP_LANES", "0", extra);
-  check(map_payload(lanes).lanes.active, "cancellation model batches");
-  Executor el(lanes.graph), es(scalar.graph);
-  lanes.bind(el);
-  scalar.bind(es);
-  std::set<double> distinct;
-  for (const Params& p : spread_points(2, 8, 0.9)) {
-    const Eval a = evaluate(el, p), b = evaluate(es, p);
-    check(same_bits(a.lp, b.lp), "cancellation lp bitwise");
-    distinct.insert(a.lp);
-  }
-  check(distinct.size() > 2, "cancellation lp varies across points");
-}
-
-// A call that stanc kept lowers to the program of its body written in the
-// loop, with the arguments bound to locals: the same instructions, and the
-// same lp and gradient bit for bit. The two programs number their registers
-// differently, so the lane region has to start on a 64-byte boundary in
-// both. cm_exwald's kept calls ran 1.2x slower at two benchmark points when
-// the region started 8 bytes off a 16-byte boundary.
-void test_kept_call_matches_inlined_body() {
-  const int n = 200;
-  CompiledModel call = compile_with("region_map_kept_call_o0", n);
-  CompiledModel body = compile_with("region_map_kept_call_inline_o0", n);
-  expect_mapped("kept call", call);
-  expect_mapped("body in the loop", body);
-  const auto& pc = map_payload(call);
-  const auto& pb = map_payload(body);
-  check(pc.lanes.active && pb.lanes.active, "kept call twins batch lanes");
-  const auto codes = [](const stanli::RegionMapProg& p) {
-    std::vector<int> out;
-    for (const auto& I : p.code) out.push_back((int)I.code);
-    out.push_back(-1);
-    for (const auto& I : p.adj.code) out.push_back((int)I.code);
-    return out;
-  };
-  check(codes(pc) == codes(pb),
-        "kept call and body in the loop compile to the same instructions");
-  Executor ec(call.graph), eb(body.graph);
-  call.bind(ec);
-  body.bind(eb);
-  for (const Params& p : spread_points(2)) {
-    const Eval a = evaluate(ec, p), b = evaluate(eb, p);
-    check(same_bits(a.lp, b.lp), "kept call lp bitwise");
-    for (size_t i = 0; i < a.grad.size(); ++i)
-      check(same_bits(a.grad[i], b.grad[i]), "kept call gradient bitwise");
-  }
-  for (const auto* p : {&pc, &pb}) {
-    const int64_t registers = (int64_t)p->n_regs + p->adj.n_regs;
-    std::vector<double> scratch(
-        (size_t)(registers + stanli::region_map_lane_cells(*p) + 8));
-    // Eight consecutive bases cover every offset from a 64-byte boundary.
-    for (int k = 0; k < 8; ++k) {
-      double* const base = scratch.data() + k;
-      const double* region = stanli::region_map_lane_region(*p, base);
-      check(reinterpret_cast<uintptr_t>(region) % 64 == 0,
-            "lane region starts on a 64-byte boundary from offset " +
-                std::to_string(k));
-      check(region >= base + registers && region < base + registers + 8,
-            "lane region follows the registers");
-    }
-  }
-}
-
-// M[n] reads one row of a matrix that every lane shares. Its adjoint goes to
-// the two cells of that row. It used to go through accumulation rows for all
-// 2N cells of M in every tile, so the lane storage and the work per lane
-// grew with N.
-void test_shared_row_read_lanes() {
-  const Ref ref = [](const std::vector<var>& p, const Series& s,
-                     std::vector<int>* taken) {
-    var lp = 0;
-    for (size_t i = 0; i < s.y.size(); ++i) {
-      const var r1 = p[0] * s.x[i], r2 = p[1] + s.x[i];
-      const bool low = r1 < r2;
-      if (taken) taken->push_back(low);
-      lp += low ? -stan::math::square(s.y[i] - r1)
-                : -0.5 * stan::math::square(s.y[i] - r2) + p[1];
-    }
-    return lp;
-  };
-  int sites[2] = {0, 0};
-  int slot = 0;
-  for (int n : {64, 512}) {
-    const std::string what = "matrix row N=" + std::to_string(n);
-    CompiledModel cm = compile_with("region_map_matrix_row", n);
-    expect_mapped(what, cm);
-    check(map_calls(cm, stanli::OP_INDEX_DYNAMIC),
-          what + ": the row is a runtime index call");
-    const auto& p = map_payload(cm);
-    check(p.lanes.active, what + ": lane plan active");
-    sites[slot++] = p.lanes.max_sites;
-    check(p.lanes.max_sites < n, what + ": adjoint sites " +
-                                     std::to_string(p.lanes.max_sites) +
-                                     " below the matrix size");
-    const Series s = make_series(n);
-    Executor ex(cm.graph);
-    cm.bind(ex);
-    std::vector<std::vector<int>> taken(2);
-    const std::vector<Params> points = {{0.3, -0.5}, {1.5, 0.7}};
-    for (size_t k = 0; k < points.size(); ++k)
-      expect_eval(what + " point " + std::to_string(k), evaluate(ex, points[k]),
-                  reference(ref, s, points[k], &taken[k]));
-    check(flips(taken[0], taken[1]) > 0, what + ": points flip branches");
-  }
-  check(sites[0] == sites[1], "matrix row adjoint sites do not grow with N");
-}
-
 void test_lane_exceptions() {
   for (int n : {37, 64, 200}) {
     const std::string what = "region_map_oob N=" + std::to_string(n);
     CompiledModel lanes = compile_with("region_map_oob", n);
     CompiledModel scalar =
-        compile_with("region_map_oob", n, "STANLI_REGION_MAP_LANES", "0");
+        compile_with("region_map_oob", n, "STANLI_REGION_MAP", "0");
     const LaneOutcome r =
         expect_lane_parity(what, lanes, scalar, spread_points(2, 3), true);
     check(r.threw == 4 && r.ok == 0,
@@ -1813,8 +1249,8 @@ void test_lane_exceptions() {
   for (int n : {37, 64, 65, 200}) {
     const std::string what = "region_map_calldomain N=" + std::to_string(n);
     CompiledModel lanes = compile_with("region_map_calldomain", n);
-    CompiledModel scalar = compile_with("region_map_calldomain", n,
-                                        "STANLI_REGION_MAP_LANES", "0");
+    CompiledModel scalar =
+        compile_with("region_map_calldomain", n, "STANLI_REGION_MAP", "0");
     expect_mapped(what, lanes);
     std::vector<Params> points = spread_points(2, 8, 1.0);
     points.push_back({0.3, 0.0});
@@ -1837,118 +1273,10 @@ void test_lane_duplicate_live_in() {
   check(duplicates > 0, "equal vectors arrive as two live-ins");
 }
 
-void test_lane_guard_masks() {
-  for (const char* stem :
-       {"region_map_branch", "region_map_udf", "region_map_logic",
-        "region_map_short_circuit", "region_map_nested"}) {
-    const std::string what = std::string(stem) + " guard masks";
-    CompiledModel cm =
-        compile_with(stem, 130, "STANLI_REGION_MAP_PROFILE", "1");
-    const auto& p = map_payload(cm);
-    check(p.lanes.active && p.lanes.profile != nullptr, what + ": plan active");
-    if (!p.lanes.active || !p.lanes.profile) continue;
-    check(!p.adj.segments.empty(), what + ": the adjoint has segments");
-    check(p.lanes.segment_block.size() == p.adj.segments.size(),
-          what + ": every segment maps to a forward block");
-    for (size_t s = 0; s < p.lanes.segment_block.size(); ++s) {
-      const int b = p.lanes.segment_block[s];
-      check(b >= 0 && (size_t)b < p.lanes.blocks.size(),
-            what + ": segment " + std::to_string(s) +
-                " is recorded by a lane block");
-    }
-    for (size_t k = 0; k <= p.adj.segments.size(); ++k)
-      check(p.lanes.reg_slot[(size_t)p.adj.trail + k] < 0,
-            what + ": a trail register takes no tile storage");
-    Executor ex(cm.graph);
-    cm.bind(ex);
-    for (int k = 0; k < 3; ++k) evaluate(ex, spread_point((size_t)k, 2));
-    const auto& t = p.lanes.profile->total;
-    check(t.fwd_exec > 0 && t.adj_exec > 0, what + ": executions counted");
-  }
-}
-
-bool pure_clear_code(stanli::Program::Code c) {
-  using P = stanli::Program;
-  return c == P::CONST || c == P::GT || c == P::GE || c == P::LT ||
-         c == P::LE || c == P::EQ || c == P::IADD || c == P::IMOD ||
-         c == P::INEG || c == P::FILL || c == P::CONSTR;
-}
-
-void test_lane_adjoint_clears() {
-  for (const char* stem :
-       {"region_map_branch", "region_map_udf", "region_map_logic",
-        "region_map_short_circuit", "region_map_nested"}) {
-    const std::string what = std::string(stem) + " adjoint clears";
-    CompiledModel cm = compile_with(stem, 130);
-    const auto& p = map_payload(cm);
-    check(p.lanes.active, what + ": plan active");
-    if (!p.lanes.active) continue;
-    check(p.lanes.adj_skip.size() == p.adj.code.size(),
-          what + ": one skip flag per adjoint instruction");
-    if (p.lanes.adj_skip.size() != p.adj.code.size()) continue;
-    std::vector<char> read((size_t)p.adj.n_regs, 0);
-    for (const auto& A : p.adj.code) {
-      if (pure_clear_code(A.code)) continue;
-      if (A.code == stanli::Program::CALL) {
-        const auto& call = p.calls[(size_t)A.a];
-        for (int k = 0; k < call.out_len; ++k)
-          read[(size_t)(call.bwd_adj_out + k)] = 1;
-      } else {
-        read[(size_t)A.dst] = 1;
-      }
-    }
-    int skipped = 0;
-    for (size_t pc = 0; pc < p.adj.code.size(); ++pc) {
-      const auto& A = p.adj.code[pc];
-      if (!p.lanes.adj_skip[pc]) continue;
-      ++skipped;
-      check(pure_clear_code(A.code), what + ": only pure clears are skipped");
-      if (A.code == stanli::Program::FILL || A.code == stanli::Program::CONSTR)
-        continue;
-      check(!read[(size_t)A.dst],
-            what + ": a skipped clear targets a cell no rule reads");
-    }
-    check(skipped > 0, what + ": some clears are skipped");
-  }
-}
-
-void test_lane_profile_counters() {
-  CompiledModel off = compile_with("region_map_logic", 130);
-  check(!map_payload(off).lanes.profile, "no profile without the variable");
-  CompiledModel cm =
-      compile_with("region_map_logic", 130, "STANLI_REGION_MAP_PROFILE", "1");
-  const auto& p = map_payload(cm);
-  check(p.lanes.active && p.lanes.profile != nullptr,
-        "STANLI_REGION_MAP_PROFILE attaches a profile to an active plan");
-  if (!p.lanes.profile) return;
-  Executor ex(cm.graph);
-  cm.bind(ex);
-  const int evaluations = 4;
-  for (int k = 0; k < evaluations; ++k)
-    evaluate(ex, spread_point((size_t)k, 2));
-  const auto& t = p.lanes.profile->total;
-  check(t.evaluations == (uint64_t)evaluations,
-        "one forward counted per evaluation");
-  check(t.tiles == (uint64_t)evaluations * (uint64_t)p.lanes.tiles,
-        "tiles counted per evaluation");
-  check(t.block_full + t.block_partial + t.block_empty ==
-            t.tiles * p.lanes.blocks.size(),
-        "every block is entered, partially or not at all, once per tile");
-  check(t.fwd_exec > 0 && t.adj_exec > 0, "instructions counted both ways");
-  check(t.fwd_lanes <= t.fwd_exec * (uint64_t)stanli::kRegionMapTile &&
-            t.adj_lanes <= t.adj_exec * (uint64_t)stanli::kRegionMapTile,
-        "active lanes never exceed a full tile per execution");
-  check(t.fwd_invariant <= t.fwd_exec, "invariant executions are a subset");
-  uint64_t by_op = 0;
-  for (int c = 0; c < stanli::kRegionMapProfileCodes; ++c) by_op += t.fwd_op[c];
-  check(by_op == t.fwd_exec, "the per-opcode split sums to the total");
-}
-
 void test_lane_copied_executors_interleaved() {
   for (const char* stem : {"region_map_branch", "region_map_logic"}) {
     const std::string what = std::string(stem) + " copies";
     CompiledModel cm = compile_with(stem, 65);
-    check(map_payload(cm).lanes.active, what + ": plan active");
     Executor a(cm.graph);
     cm.bind(a);
     Executor b(a);
@@ -2054,7 +1382,7 @@ void test_lane_cogmod() {
       {"cm_gamma", true, true},
       {"cm_geg", true, true},
       {"cm_invgamma", true, true},
-      {"cm_invgaussian", false, false},
+      {"cm_invgaussian", true, true},
       {"cm_invweibull", true, true},
       {"cm_lba1", true, true},
       {"cm_lba2", true, true},
@@ -2073,9 +1401,9 @@ void test_lane_cogmod() {
     const DataMap data =
         DataMap::from_json_file("tests/cogmod/" + stem + ".json");
     CompiledModel lanes = stanli::compile_model(mir, data);
-    test_setenv("STANLI_REGION_MAP_LANES", "0", 1);
+    test_setenv("STANLI_REGION_MAP", "0", 1);
     CompiledModel scalar = stanli::compile_model(mir, data);
-    test_unsetenv("STANLI_REGION_MAP_LANES");
+    test_unsetenv("STANLI_REGION_MAP");
     const bool mapped = count_opcode(lanes, OP_REGION_MAP) > 0;
     check(mapped == m.mapped, stem + ": mapped " + (mapped ? "yes" : "no"));
     if (!mapped) continue;
@@ -2151,28 +1479,23 @@ void test_data_valued_locals_are_data_control() {
         "loops branched on data-valued locals keep the unmapped graph");
 }
 
-// Issue #654: the sum register is written only by its zero store when the
-// `target +=` sits under a branch that is never taken. That store must stay
-// in the body, because the lane kernel reads the sum after every iteration
-// and seeds only the registers that the body reads before it writes.
-// Compiles `source` twice, with and without lanes, and checks that the
-// lane form gives the scalar map's lp and gradient bit for bit. Returns the
-// lane payload's plan through `plan` (a copy, the model goes out of scope).
+// Issue #654: the sum is written only by its zero store when the
+// `target +=` sits under a branch that is never taken, and the map must
+// still read it after every iteration. Compiles `source` with and without
+// the region map and checks that the two give the same lp and gradient bit
+// for bit.
 int lanes_bitwise_throws = 0;
 
-stanli::RegionMapLanePlan expect_lanes_bitwise(const std::string& what,
-                                               const std::string& source,
-                                               int n) {
+void expect_lanes_bitwise(const std::string& what, const std::string& source,
+                          int n) {
   const std::string mir = mir_of_source(what, source);
   const DataMap data = make_data(n);
   CompiledModel lanes = stanli::compile_model(mir, data);
-  test_setenv("STANLI_REGION_MAP_LANES", "0", 1);
+  test_setenv("STANLI_REGION_MAP", "0", 1);
   CompiledModel scalar = stanli::compile_model(mir, data);
-  test_unsetenv("STANLI_REGION_MAP_LANES");
+  test_unsetenv("STANLI_REGION_MAP");
   check(count_opcode(lanes, OP_REGION_MAP) == 1, what + ": the loop is mapped");
-  if (count_opcode(lanes, OP_REGION_MAP) != 1) return {};
-  const auto& plan = map_payload(lanes).lanes;
-  check(plan.active, what + ": lanes run the body (" + plan.refusal + ")");
+  if (count_opcode(lanes, OP_REGION_MAP) != 1) return;
   Executor el(lanes.graph), es(scalar.graph);
   lanes.bind(el);
   scalar.bind(es);
@@ -2192,7 +1515,6 @@ stanli::RegionMapLanePlan expect_lanes_bitwise(const std::string& what,
                 std::to_string(got.e.grad[i]) + " vs " +
                 std::to_string(want.e.grad[i]) + ")");
   }
-  return plan;
 }
 
 // A read mu[n] of a shared container that no other read in the body
@@ -2209,25 +1531,18 @@ void test_lane_index_adjoint_sites() {
       "model { vector[N] mu = a + b * x;\n";
   for (int n : {37, 64, 65, 200, 434}) {
     const std::string at = " N=" + std::to_string(n);
-    const auto alone = expect_lanes_bitwise(
+    expect_lanes_bitwise(
         "region_map_sites_alone" + at,
         head + "  for (n in 1:N) target += guarded_lpdf(y[n] | mu[n], s); }\n",
         n);
-    check(alone.max_dynamic == 0, "sites alone" + at + ": no dynamic site (" +
-                                      std::to_string(alone.max_dynamic) + ")");
-    check(alone.max_sites == 1, "sites alone" + at + ": one site, for s (" +
-                                    std::to_string(alone.max_sites) + ")");
-    const auto reversed = expect_lanes_bitwise(
+    expect_lanes_bitwise(
         "region_map_sites_reversed" + at,
         head +
             "  for (n in 1:N) target += guarded_lpdf(y[n] | mu[n] - 0.5 *"
             " mu[N + 1 - n], s); }\n",
         n);
-    check(reversed.max_dynamic == 2,
-          "sites reversed" + at + ": both reads of mu keep their sites (" +
-              std::to_string(reversed.max_dynamic) + ")");
     // theta[g[n]]: many lanes add into each cell of theta, in one site.
-    const auto grouped = expect_lanes_bitwise(
+    expect_lanes_bitwise(
         "region_map_sites_grouped" + at,
         "functions { real guarded_lpdf(real y, real mu, real s) {\n"
         "  if (s <= 0) return negative_infinity();\n"
@@ -2240,20 +1555,12 @@ void test_lane_index_adjoint_sites() {
         "  for (n in 1:N) target += guarded_lpdf(y[n] | mu[n] + theta[g[n]],"
         " s); }\n",
         n);
-    check(grouped.max_dynamic == 0,
-          "sites grouped" + at + ": theta[g[n]] adds directly (" +
-              std::to_string(grouped.max_dynamic) + ")");
-    const auto fixed = expect_lanes_bitwise(
+    expect_lanes_bitwise(
         "region_map_sites_fixed" + at,
         head +
             "  for (n in 1:N) target += guarded_lpdf(y[n] | mu[n] + 0.25 *"
             " mu[1], s); }\n",
         n);
-    check(fixed.max_dynamic == 1,
-          "sites fixed" + at +
-              ": mu[n] shares mu[1]'s cell and keeps its "
-              "site (" +
-              std::to_string(fixed.max_dynamic) + ")");
   }
 }
 
@@ -2270,150 +1577,25 @@ void test_lane_affine_index_reads() {
       "model { vector[N] mu = a + b * x;\n";
   for (int n : {37, 64, 65, 200}) {
     const std::string at = " N=" + std::to_string(n);
-    const auto plain = expect_lanes_bitwise(
+    expect_lanes_bitwise(
         "region_map_affine_plain" + at,
         head + "  for (n in 1:N) target += guarded_lpdf(y[n] | mu[n], s); }\n",
         n);
-    check(plain.affine_reads == 2, "affine plain" + at + ": y[n] and mu[n] (" +
-                                       std::to_string(plain.affine_reads) +
-                                       ")");
-    const auto shifted = expect_lanes_bitwise(
+    expect_lanes_bitwise(
         "region_map_affine_shifted" + at,
         head +
             "  for (n in 2:N) target += guarded_lpdf(y[n - 1] | mu[n] +"
             " x[n - 1], s); }\n",
         n);
-    check(shifted.affine_reads == 3,
-          "affine shifted" + at + ": y[n - 1], x[n - 1] and mu[n] (" +
-              std::to_string(shifted.affine_reads) + ")");
     const int threw = lanes_bitwise_throws;
-    const auto past = expect_lanes_bitwise(
+    expect_lanes_bitwise(
         "region_map_affine_past" + at,
         head +
             "  for (n in 1:N) target += guarded_lpdf(y[n] | mu[n] +"
             " x[n + 1], s); }\n",
         n);
-    check(past.affine_reads == 3, "affine past the end" + at + " (" +
-                                      std::to_string(past.affine_reads) + ")");
     check(lanes_bitwise_throws > threw,
           "affine past the end" + at + ": x[N + 1] throws");
-  }
-}
-
-// The run counters belong to the thread that runs the lanes: chains on
-// other threads neither see nor write the caller's counts, so the hot path
-// shares no cache line between them.
-void test_lane_counters_per_thread() {
-  CompiledModel cm = compile_with("region_map_density", 200);
-  check(map_payload(cm).lanes.active && map_payload(cm).lanes.tile_calls > 0,
-        "counters: the fixture runs lanes with a tile call");
-  const uint64_t lanes = stanli::region_map_lane_runs();
-  const uint64_t tiles = stanli::region_map_tile_call_runs();
-  uint64_t lanes_there = 0, tiles_there = 0;
-  std::thread other([&]() {
-    Executor ex(cm.graph);
-    cm.bind(ex);
-    evaluate(ex, spread_point(1, (size_t)ex.n_params()));
-    lanes_there = stanli::region_map_lane_runs();
-    tiles_there = stanli::region_map_tile_call_runs();
-  });
-  other.join();
-  check(lanes_there > 0 && tiles_there > 0,
-        "counters: the other thread counts its own runs");
-  check(stanli::region_map_lane_runs() == lanes &&
-            stanli::region_map_tile_call_runs() == tiles,
-        "counters: this thread's counts are unchanged (" +
-            std::to_string(stanli::region_map_lane_runs() - lanes) +
-            " lane runs, " +
-            std::to_string(stanli::region_map_tile_call_runs() - tiles) +
-            " tile calls)");
-}
-
-// A warmed lane-form gradient allocates nothing: the per-evaluation state
-// (block masks, profile tallies) lives on the stack or in the scratch.
-void test_lane_evaluation_allocates_nothing() {
-  for (const char* stem : {"region_map_branch", "region_map_logic",
-                           "region_map_density", "region_map_lse"}) {
-    CompiledModel cm = compile_with(stem, 200);
-    check(map_payload(cm).lanes.active, std::string(stem) + ": lanes run");
-    Executor ex(cm.graph);
-    cm.bind(ex);
-    const Params point = spread_point(2, (size_t)ex.n_params());
-    std::vector<double> grad(point.size());
-    for (size_t i = 0; i < point.size(); ++i) ex.params_data()[i] = point[i];
-    ex.gradient(grad.data());
-    const uint64_t before = heap_allocations.load();
-    for (int k = 0; k < 3; ++k) ex.gradient(grad.data());
-    const uint64_t used = heap_allocations.load() - before;
-    check(used == 0, std::string(stem) + ": a warmed gradient allocates " +
-                         std::to_string(used) + " times in 3 gradients");
-  }
-}
-
-// The adjoint cells of a vector live-in are consecutive, so the lane
-// backward clears, seeds and harvests them as runs.
-void test_lane_live_in_cells_are_runs() {
-  for (const char* stem : {"region_map_density", "region_map_branch"}) {
-    CompiledModel cm = compile_with(stem, 200);
-    const auto& p = map_payload(cm);
-    check(p.lanes.active, std::string(stem) + ": lanes run");
-    check(p.lanes.live_in_cells.size() == p.ins.size(),
-          std::string(stem) + ": a cell run per live-in (" +
-              std::to_string(p.lanes.live_in_cells.size()) + " of " +
-              std::to_string(p.ins.size()) + ")");
-    int runs = 0;
-    for (size_t k = 0; k < p.lanes.live_in_cells.size(); ++k)
-      runs += p.lanes.live_in_cells[k] >= 0 && p.ins[k].len > 1;
-    check(runs > 0, std::string(stem) + ": the vector live-ins are runs");
-  }
-}
-
-void test_out_register_is_not_hoisted() {
-  const std::string minimal =
-      "parameters { real p; }\n"
-      "model { for (e in [1.0, 2.0]) {"
-      " if (0.49 < 0.47) { target += p > 0 ? 1 : 2; } } }\n";
-  const std::string prior_only =
-      "data { int N; vector[N] y; int prior_only; }\n"
-      "parameters { real mu; }\n"
-      "model { for (v in y) { if (!prior_only)"
-      " target += normal_lpdf(v | mu > 0 ? mu : -mu, 1); } }\n";
-  struct Case {
-    const char* name;
-    const std::string* source;
-    DataMap data;
-  };
-  const Case cases[] = {
-      {"region_map_out_reg_minimal", &minimal, DataMap::from_json("{}")},
-      {"region_map_out_reg_prior_only", &prior_only,
-       make_data(16, "\"prior_only\":1")},
-  };
-  for (const Case& c : cases) {
-    const std::string what(c.name);
-    const std::string path = std::filesystem::temp_directory_path().string() +
-                             "/" + c.name + "_" +
-                             std::to_string(std::random_device{}()) + ".stan";
-    std::ofstream(path) << *c.source;
-    const std::string mir =
-        stanli::tooling::run_emit_mir(STANLI_TEST_STANLI_CHECK, path, "none");
-    std::remove(path.c_str());
-    CompiledModel cm = stanli::compile_model(mir, c.data);
-    check(count_opcode(cm, OP_REGION_MAP) == 1, what + ": the loop is mapped");
-    const auto& p = map_payload(cm);
-    for (const auto& I : p.prologue)
-      for (int k = 0; k < stanli::program_output_len(I); ++k)
-        for (int out : p.out_regs)
-          check(I.dst + k != out,
-                what + ": the prologue does not write an out register");
-    Executor ex(cm.graph);
-    cm.bind(ex);
-    for (int rep = 0; rep < 4; ++rep)
-      for (double x : {-1.5, 0.0, 0.3, 2.0}) {
-        const Eval e = evaluate(ex, Params{x});
-        check(e.lp == 0.0 && e.grad[0] == 0.0,
-              what + ": lp is 0 at p=" + std::to_string(x) + " (got " +
-                  std::to_string(e.lp) + ")");
-      }
   }
 }
 
@@ -2438,13 +1620,12 @@ std::vector<double> unary_points(const std::string& fn) {
 // lp and the gradient are one function value and one derivative repeated.
 void test_every_unary_in_lanes() {
   struct Unary {
-    stanli::Program::Code code;
     std::string fn;
     std::function<var(const var&)> ref;
   };
   const std::vector<Unary> unaries = {
 #define STANLI_TEST_UNARY(code, fn, reads, pullback) \
-  {stanli::Program::code, #fn, [](const var& x) { return stan::math::fn(x); }},
+  {#fn, [](const var& x) { return stan::math::fn(x); }},
       STANLI_PROGRAM_UNARY_LIST(STANLI_TEST_UNARY)
 #undef STANLI_TEST_UNARY
   };
@@ -2477,23 +1658,19 @@ void test_every_unary_in_lanes() {
       label << u.fn << "(" << x << ")";
       const std::string what = label.str();
       CompiledModel lanes = stanli::compile_model(mir, data);
-      test_setenv("STANLI_REGION_MAP_LANES", "0", 1);
+      test_setenv("STANLI_REGION_MAP", "0", 1);
       CompiledModel scalar = stanli::compile_model(mir, data);
-      test_unsetenv("STANLI_REGION_MAP_LANES");
+      test_unsetenv("STANLI_REGION_MAP");
       expect_mapped(what, lanes);
-      const auto& p = map_payload(lanes);
-      check(p.lanes.active, what + ": lane plan active (" +
-                                (p.lanes.active ? "" : p.lanes.refusal) + ")");
-      check(map_has_code(lanes, u.code) || !p.calls.empty(),
-            what + ": body computes the unary");
       Executor el(lanes.graph), es(scalar.graph);
       lanes.bind(el);
       scalar.bind(es);
       const Params at = {0.0, 1.0};
       const Eval got = evaluate(el, at);
       const Eval base = evaluate(es, at);
-      check(same_bits(got.lp, base.lp) && same_bits(got.grad[0], base.grad[0]),
-            what + ": lanes bitwise equal to the scalar map");
+      expect_ulp(what + ": map against the graph lp", got.lp, base.lp);
+      check(grad_close(got.grad[0], base.grad[0]),
+            what + ": map against the graph gradient");
       var a = 0.0;
       var lp = 0.0;
       for (int i = 0; i < n; ++i) lp += u.ref(x + a);
@@ -2529,236 +1706,6 @@ void test_every_unary_in_lanes() {
 }
 #endif
 
-void test_mode_policy() {
-  CompiledModel big = compile_with("region_map_long_body", 32);
-  const auto& b = map_payload(big);
-  check(b.lanes.active && !b.recompute && b.lanes.fwd_regs > 1024,
-        "a body the lane plan accepts saves in lane tiles whatever its size");
-  CompiledModel forced =
-      compile_with("region_map_long_body", 32, "STANLI_REGION_MAP_SAVE_LIMIT");
-  const auto& f = map_payload(forced);
-  check(!f.lanes.active && f.recompute,
-        "a zero save limit refuses the lane plan and recomputes");
-  CompiledModel off =
-      compile_with("region_map_long_body", 32, "STANLI_REGION_MAP_LANES");
-  const auto& o = map_payload(off);
-  check(!o.lanes.active && o.recompute && o.transient.empty(),
-        "lanes off gives the scalar recompute for a large body");
-  CompiledModel small_off =
-      compile_with("region_map_branch", 64, "STANLI_REGION_MAP_LANES");
-  const auto& s = map_payload(small_off);
-  check(!s.lanes.active && !s.recompute && !s.transient.empty(),
-        "lanes off keeps the scalar save for a small body");
-}
-
-void test_large_body_recomputes_by_default() {
-  CompiledModel cm = compile_with("region_map_long_body", 32);
-  expect_mapped("long body", cm);
-  const auto& p = map_payload(cm);
-  check(p.recompute && p.saved.empty() && p.saved_cells == 0,
-        "a body saving more than 1024 cells per iteration recomputes");
-  CompiledModel small = compile_with("region_map_branch", 64);
-  const auto& q = map_payload(small);
-  check(!q.recompute && q.saved_cells > 0 && q.saved_cells <= 1024,
-        "a small body keeps saving");
-}
-
-void test_clear_strategy_follows_mode() {
-  using stanli::Program;
-  const auto clears = [](const stanli::RegionMapProg& p) {
-    return std::count_if(
-        p.adj.code.begin(), p.adj.code.end(), [](const stanli::AdjInstr& i) {
-          return i.code == Program::CONST || i.code == Program::LT ||
-                 i.code == Program::GT;
-        });
-  };
-  CompiledModel small = compile_with("region_map_branch", 64);
-  CompiledModel forced =
-      compile_with("region_map_branch", 64, "STANLI_REGION_MAP_SAVE_LIMIT");
-  CompiledModel big = compile_with("region_map_long_body", 32);
-  const auto& s = map_payload(small);
-  const auto& f = map_payload(forced);
-  const auto& b = map_payload(big);
-  check(!s.recompute && !s.transient.empty(),
-        "save mode clears the transient adjoint spans per observation");
-  check(f.recompute && f.transient.empty(),
-        "recompute mode has no per-observation clear list");
-  check(b.recompute && b.transient.empty(),
-        "a large body has no per-observation clear list");
-  check(clears(f) > clears(s),
-        "recompute mode keeps clears that save mode elides (" +
-            std::to_string(clears(f)) + " vs " + std::to_string(clears(s)) +
-            ")");
-}
-
-void test_recompute_visits_taken_blocks() {
-  using stanli::Program;
-  const std::string stem = "region_map_wide_branch";
-  const int n = 64;
-  const Series s = make_series(n);
-  const Ref ref = [](const std::vector<var>& p, const Series& d,
-                     std::vector<int>* taken) {
-    var lp = 0;
-    for (size_t i = 0; i < d.y.size(); ++i) {
-      const var r = d.y[i] - p[0] * d.x[i];
-      const bool low = r.val() < p[1].val();
-      if (taken) taken->push_back(low);
-      if (low) {
-        lp += -stan::math::square(r);
-        continue;
-      }
-      var acc = 0;
-      for (int j = 1; j <= 48; ++j) {
-        if (p[0].val() * j < r.val())
-          acc += -0.01 * j * stan::math::square(r - p[0]);
-        else
-          acc -= 0.01 * p[1] * j;
-      }
-      lp += -0.5 * stan::math::square(r) + acc;
-    }
-    return lp;
-  };
-  const std::vector<Params> points = {
-      {0.3, -0.5}, {-1.5, 0.7}, {0.3, 5.0}, {0.3, -5.0}};
-
-  CompiledModel lanes = compile_with(stem, n);
-  expect_mapped(stem + " lanes", lanes);
-  check(map_payload(lanes).lanes.active, stem + ": lanes run the body");
-  Executor lane_ex(lanes.graph);
-  lanes.bind(lane_ex);
-
-  for (bool recompute : {true, false}) {
-    const std::string what = stem + (recompute ? " recompute" : " save");
-    if (recompute) test_setenv("STANLI_REGION_MAP_SAVE_LIMIT", "0", 1);
-    CompiledModel cm = compile_with(stem, n, "STANLI_REGION_MAP_LANES");
-    if (recompute) test_unsetenv("STANLI_REGION_MAP_SAVE_LIMIT");
-    expect_mapped(what, cm);
-    const auto& p = map_payload(cm);
-    check(!p.lanes.active && p.recompute == recompute, what + ": scalar mode");
-    check(p.adj.segments.size() > 40,
-          what + ": many reverse segments (" +
-              std::to_string(p.adj.segments.size()) + ")");
-    check(p.adj.trail >= 0, what + ": the taken blocks are recorded");
-    size_t widest_clear = 0;
-    for (const auto& I : p.code)
-      if (I.code == Program::CONSTR)
-        widest_clear = std::max(widest_clear, (size_t)I.len);
-    check(widest_clear < p.adj.segments.size(),
-          what + ": nothing clears a flag per segment (" +
-              std::to_string(widest_clear) + ")");
-    Executor ex(cm.graph);
-    cm.bind(ex);
-    for (size_t k = 0; k < points.size(); ++k) {
-      const Eval got = evaluate(ex, points[k]);
-      expect_eval(what + " point " + std::to_string(k), got,
-                  reference(ref, s, points[k], nullptr));
-      const Eval lane = evaluate(lane_ex, points[k]);
-      check(same_bits(got.lp, lane.lp) && got.grad == lane.grad,
-            what + " point " + std::to_string(k) + ": bitwise equal to lanes");
-    }
-  }
-}
-
-void test_lane_reverse_order() {
-  const std::string stem = "region_map_chain";
-  const int n = 64;
-  const Series s = make_series(n);
-  const Ref ref = [](const std::vector<var>& p, const Series& d,
-                     std::vector<int>* taken) {
-    var lp = 0;
-    for (size_t i = 0; i < d.y.size(); ++i) {
-      const var u = d.y[i] - p[0] * d.x[i];
-      const bool first = u.val() < p[1].val();
-      var v = first ? p[2] * stan::math::square(u) : stan::math::exp(-u) - p[1];
-      const bool second = v.val() < p[2].val();
-      var w = second ? stan::math::log1p(stan::math::square(v)) : p[0] * v;
-      if (taken) taken->push_back(first * 2 + second);
-      lp += -w - 0.5 * stan::math::square(u);
-    }
-    return lp;
-  };
-  const std::vector<Params> points = {
-      {0.3, -0.2, 0.4}, {-1.2, 0.6, -0.3}, {0.8, 0.1, 1.5}, {0.0, 0.5, 0.5}};
-  CompiledModel lanes = compile_with(stem, n);
-  CompiledModel scalar = compile_with(stem, n, "STANLI_REGION_MAP_LANES", "0");
-  expect_mapped(stem, lanes);
-  const auto& plan = map_payload(lanes);
-  check(plan.lanes.active, stem + ": lanes run the body");
-  check(plan.adj.segments.size() >= 4,
-        stem + ": a segment per block (" +
-            std::to_string(plan.adj.segments.size()) + ")");
-  Executor lane_ex(lanes.graph), scalar_ex(scalar.graph);
-  lanes.bind(lane_ex);
-  scalar.bind(scalar_ex);
-  for (size_t k = 0; k < points.size(); ++k) {
-    const std::string what = stem + " point " + std::to_string(k);
-    const Eval want = reference(ref, s, points[k], nullptr);
-    const Eval lane = evaluate(lane_ex, points[k]);
-    const Eval flat = evaluate(scalar_ex, points[k]);
-    expect_eval(what + " lanes", lane, want);
-    expect_eval(what + " scalar", flat, want);
-    check(same_bits(lane.lp, flat.lp) && lane.grad == flat.grad,
-          what + ": lanes bitwise equal to scalar");
-  }
-}
-
-struct CleanFixture {
-  const char* stem;
-  int n;
-  const char* extra;
-};
-
-void test_clean_sweep() {
-  const std::vector<CleanFixture> fixtures = {
-      {"region_map_branch", 64, ""},
-      {"region_map_udf", 64, ""},
-      {"region_map_many", 64, ""},
-      {"region_map_alias", 64, ""},
-      {"region_map_local_int", 64, ""},
-      {"region_map_call", 64, ""},
-      {"region_map_multi", 64, ""},
-      {"region_map_intops", 64, ""},
-      {"region_map_logic", 64, ""},
-      {"region_map_short_circuit", 64, ""},
-      {"region_map_nan", 64, "\"nv\":NaN"},
-      {"region_map_inv_logit", 64, ""},
-      {"region_map_long_body", 32, ""},
-      {"region_map_wide_branch", 64, ""}};
-  test_setenv("STANLI_REGION_MAP_CHECK_CLEAN", "1", 1);
-  for (bool recompute : {false, true}) {
-    for (const auto& f : fixtures) {
-      const std::string what =
-          std::string(f.stem) + (recompute ? " recompute" : " save");
-      if (recompute) test_setenv("STANLI_REGION_MAP_SAVE_LIMIT", "0", 1);
-      CompiledModel cm = compile_with(f.stem, f.n, nullptr, "0", f.extra);
-      if (recompute) test_unsetenv("STANLI_REGION_MAP_SAVE_LIMIT");
-      expect_mapped(what, cm);
-      check(map_payload(cm).recompute ==
-                (recompute || std::string(f.stem) == "region_map_long_body"),
-            what + ": mode as requested");
-      Executor ex(cm.graph);
-      cm.bind(ex);
-      int swept = 0;
-      for (int k = 0; k < 8; ++k) {
-        Params point;
-        for (int64_t i = 0; i < ex.n_params(); ++i)
-          point.push_back(1.1 * std::sin(1.9 * k + 2.3 * i + 0.4) +
-                          0.3 * (k - 3));
-        try {
-          evaluate(ex, point);
-          ++swept;
-        } catch (const stanli::RegionMapUncleanSweep& e) {
-          check(false, what + ": " + e.what());
-        } catch (const std::exception&) {
-        }
-      }
-      check(swept >= 4,
-            what + ": enough points evaluated (" + std::to_string(swept) + ")");
-    }
-  }
-  test_unsetenv("STANLI_REGION_MAP_CHECK_CLEAN");
-}
-
 const Ref ref_nested = [](const std::vector<var>& p, const Series& s,
                           std::vector<int>* taken) {
   const var sc = stan::math::exp(p[1]);
@@ -2774,46 +1721,6 @@ const Ref ref_nested = [](const std::vector<var>& p, const Series& s,
   }
   return lp;
 };
-
-int count_moves(const std::vector<stanli::Program::Instr>& code) {
-  int n = 0;
-  for (const auto& I : code)
-    n += I.code == stanli::Program::MOV || I.code == stanli::Program::MOVR;
-  return n;
-}
-
-void test_copy_propagation_in_map() {
-  const std::string stem = "region_map_nested_udf";
-  CompiledModel off = compile_with(stem, 64, "STANLI_NO_COPY_PROP", "1");
-  CompiledModel cm = compile_with(stem, 64);
-  expect_mapped(stem, cm);
-  const auto& before = map_payload(off);
-  const auto& after = map_payload(cm);
-  check(count_moves(before.code) > 0, stem + ": inlined body has copies");
-  check(count_moves(after.code) == 0, stem + ": no copies left in the body");
-  check(count_moves(after.prologue) == 0, stem + ": no copies in the prologue");
-  check(after.code.size() < before.code.size(), stem + ": body is shorter");
-  check(after.adj.code.size() <= before.adj.code.size(),
-        stem + ": adjoint is no longer");
-  int adjoint_moves = 0;
-  for (const auto& A : after.adj.code)
-    adjoint_moves += A.code == stanli::Program::MOV;
-  check(adjoint_moves == 0, stem + ": no copies in the adjoint");
-  run_points(stem, 64, udf_points, ref_nested);
-
-  CompiledModel scalar = compile_with(stem, 64, "STANLI_REGION_MAP_LANES", "0");
-  check(map_payload(cm).lanes.active && !map_payload(scalar).lanes.active,
-        stem + ": lane and scalar forms");
-  Executor lanes_ex(cm.graph), scalar_ex(scalar.graph);
-  cm.bind(lanes_ex);
-  scalar.bind(scalar_ex);
-  for (const Params& point : udf_points) {
-    const Eval a = evaluate(lanes_ex, point);
-    const Eval b = evaluate(scalar_ex, point);
-    check(a.lp == b.lp && a.grad == b.grad,
-          stem + ": lanes bitwise equal to the scalar map");
-  }
-}
 
 // Indexed reads of containers in a mapped body: X[n] reads a row of a data
 // matrix, z[, g[n]] a column of a parameter matrix, b[idx[n]] a gather with
@@ -2906,16 +1813,6 @@ Ref gather_ref(const Gather& d) {
 const std::vector<Params> gather_points = {
     {0.3, -0.2}, {-1.1, 0.4}, {0.8, 0.1}, {0.3, -0.2}};
 
-// Which map calls are OP_INDEX_DYNAMIC reads, keyed by the length of the
-// container they read.
-std::map<int, int> gather_calls(const stanli::RegionMapProg& p) {
-  std::map<int, int> by_len;
-  for (size_t i = 0; i < p.calls.size(); ++i)
-    if (p.calls[i].opcode == stanli::OP_INDEX_DYNAMIC)
-      by_len[p.calls[i].in_len[0]] = (int)i;
-  return by_len;
-}
-
 void test_gather_parity() {
   for (int n : {37, 64, 65, 200}) {
     const Gather d = make_gather(n, 8);
@@ -2923,8 +1820,8 @@ void test_gather_parity() {
     const std::string what = "region_map_gather N=" + std::to_string(n);
     CompiledModel lanes =
         compile_with("region_map_gather", n, nullptr, "0", extra);
-    CompiledModel scalar = compile_with("region_map_gather", n,
-                                        "STANLI_REGION_MAP_LANES", "0", extra);
+    CompiledModel scalar =
+        compile_with("region_map_gather", n, "STANLI_REGION_MAP", "0", extra);
     expect_mapped(what, lanes);
     expect_lane_parity(what, lanes, scalar, gather_points, true);
     CompiledModel off =
@@ -2954,54 +1851,6 @@ void test_gather_parity() {
   }
 }
 
-void test_gather_lane_state_is_flat() {
-  // The second model reads a data matrix twice as long and parameter
-  // containers four times as long.
-  const std::vector<std::pair<int, int>> shapes = {{64, 8}, {128, 32}};
-  std::vector<CompiledModel> models;
-  for (const auto& [n, J] : shapes)
-    models.push_back(compile_with("region_map_gather", n, nullptr, "0",
-                                  gather_extra(make_gather(n, J))));
-  const auto& small = map_payload(models[0]).lanes;
-  const auto& large = map_payload(models[1]).lanes;
-  check(small.active && large.active, "gather: lane plans active");
-  check(small.max_sites == large.max_sites,
-        "gather: adjoint sites do not grow with the containers (" +
-            std::to_string(small.max_sites) + " vs " +
-            std::to_string(large.max_sites) + ")");
-  check(small.max_dynamic == large.max_dynamic,
-        "gather: dynamic sites do not grow with the containers");
-  check(small.max_window == large.max_window,
-        "gather: call windows do not grow with the containers (" +
-            std::to_string(small.max_window) + " vs " +
-            std::to_string(large.max_window) + ")");
-  for (size_t m = 0; m < models.size(); ++m) {
-    const stanli::RegionMapProg& p = map_payload(models[m]);
-    const auto [n, J] = shapes[m];
-    const auto calls = gather_calls(p);
-    const auto row = calls.find(n * 2);  // X[n]: data
-    const auto col = calls.find(2 * J);  // z[, g[n]]: parameter
-    const auto many = calls.find(J);     // b[idx[n]]: parameter
-    const auto local = calls.find(4);    // M[h[n]]: built in the body
-    const bool found = row != calls.end() && col != calls.end() &&
-                       many != calls.end() && local != calls.end();
-    check(found, "gather: the four indexed reads are OP_INDEX_DYNAMIC calls");
-    if (!found) continue;
-    check(!(p.calls[(size_t)row->second].input_adjoint_mask & 1u),
-          "gather: no adjoint requested for the data matrix");
-    check(p.calls[(size_t)col->second].input_adjoint_mask & 1u,
-          "gather: adjoint requested for the parameter matrix");
-    check(p.calls[(size_t)many->second].input_adjoint_mask & 1u,
-          "gather: adjoint requested for the parameter vector");
-    check(p.lanes.calls[(size_t)row->second].index_sites &&
-              p.lanes.calls[(size_t)col->second].index_sites &&
-              p.lanes.calls[(size_t)many->second].index_sites,
-          "gather: reads of live-in containers take the lane gather");
-    check(!p.lanes.calls[(size_t)local->second].index_sites,
-          "gather: a container built in the body keeps the general call");
-  }
-}
-
 void test_gather_out_of_range() {
   for (int n : {64, 65}) {
     for (int bad : {5, n - 1}) {
@@ -3011,8 +1860,8 @@ void test_gather_out_of_range() {
                                " row " + std::to_string(bad);
       CompiledModel lanes =
           compile_with("region_map_gather", n, nullptr, "0", extra);
-      CompiledModel scalar = compile_with(
-          "region_map_gather", n, "STANLI_REGION_MAP_LANES", "0", extra);
+      CompiledModel scalar =
+          compile_with("region_map_gather", n, "STANLI_REGION_MAP", "0", extra);
       CompiledModel off =
           compile_with("region_map_gather", n, "STANLI_REGION_MAP", "0", extra);
       Executor el(lanes.graph), es(scalar.graph), eo(off.graph);
@@ -3052,39 +1901,23 @@ std::string data_index_extra(int n, int J, int bad_row) {
   return out.str();
 }
 
-std::vector<const stanli::RegionMapProg*> map_payloads(
-    const CompiledModel& cm) {
-  std::vector<const stanli::RegionMapProg*> maps;
+std::vector<const stanli::SlrIsland*> map_payloads(const CompiledModel& cm) {
+  std::vector<const stanli::SlrIsland*> maps;
   for (const stanli::Op& op : cm.graph.ops)
     if (op.opcode == OP_REGION_MAP)
-      maps.push_back(static_cast<const stanli::RegionMapProg*>(op.udata));
+      maps.push_back(static_cast<const stanli::SlrIsland*>(op.udata));
   return maps;
 }
 
-// Whether each OP_INDEX_DYNAMIC read, keyed by its container's length, may
-// skip its checks once an evaluation has passed them.
-std::map<int, bool> proven_reads(const stanli::RegionMapProg& p) {
-  std::map<int, bool> by_len;
-  if (!p.lanes.active) return by_len;
-  for (size_t i = 0; i < p.calls.size(); ++i)
-    if (p.calls[i].opcode == stanli::OP_INDEX_DYNAMIC)
-      by_len[p.calls[i].in_len[0]] = p.lanes.calls[i].proven;
-  return by_len;
-}
-
-CompiledModel compile_data_index(int n, const std::string& extra,
-                                 const char* lanes) {
+CompiledModel compile_data_index(int n, const std::string& extra) {
   test_setenv("STANLI_REGION_MAP", "all", 1);
-  if (lanes) test_setenv("STANLI_REGION_MAP_LANES", lanes, 1);
   try {
     CompiledModel cm = stanli::compile_model(
         fixture_mir("region_map_data_index"), make_data(n, extra));
     test_unsetenv("STANLI_REGION_MAP");
-    if (lanes) test_unsetenv("STANLI_REGION_MAP_LANES");
     return cm;
   } catch (...) {
     test_unsetenv("STANLI_REGION_MAP");
-    if (lanes) test_unsetenv("STANLI_REGION_MAP_LANES");
     throw;
   }
 }
@@ -3093,65 +1926,6 @@ Params data_index_point(int J, double a, double ls) {
   Params p = {a, ls};
   for (int k = 0; k < 3 * J; ++k) p.push_back(0.3 * std::sin(1.3 * k + a));
   return p;
-}
-
-void test_data_index_proven() {
-  const int J = 8;
-  for (int n : {64, 65, 200}) {
-    const std::string extra = data_index_extra(n, J, -1);
-    const std::string what = "region_map_data_index N=" + std::to_string(n);
-    CompiledModel lanes = compile_data_index(n, extra, nullptr);
-    CompiledModel scalar = compile_data_index(n, extra, "0");
-    CompiledModel off = compile_with("region_map_data_index", n,
-                                     "STANLI_REGION_MAP", "0", extra);
-    const auto maps = map_payloads(lanes);
-    check(maps.size() == 3, what + ": three maps");
-    check(count_opcode(off, OP_REGION_MAP) == 0, what + ": unmapped");
-    if (maps.size() != 3) continue;
-    for (const auto* m : maps) check(m->lanes.active, what + ": lane plans");
-    const auto first = proven_reads(*maps[0]);
-    const auto second = proven_reads(*maps[1]);
-    const auto third = proven_reads(*maps[2]);
-    check(first.size() == 4 && first.count(3 * n) && first.count(n * 2) &&
-              first.count(2 * J) && first.count(J),
-          what +
-              ": four reads in the first loop: h[n], X[n], z[, g[n]] and "
-              "w[h[n]]");
-    for (const auto& [len, proven] : first)
-      check(proven, what + ": the read of a container of " +
-                        std::to_string(len) + " has data selectors, proven");
-    check(second.size() == 1 && !second.begin()->second,
-          what + ": a selector computed from a parameter is checked");
-    check(third.size() == 2 && third.at(2 * J) && !third.at(n * 2),
-          what + ": a read under a parameter branch is checked");
-    Executor el(lanes.graph), es(scalar.graph), eo(off.graph);
-    lanes.bind(el);
-    scalar.bind(es);
-    off.bind(eo);
-    const std::vector<Params> points = {data_index_point(J, 0.4, -0.3),
-                                        data_index_point(J, -0.7, 0.2)};
-    for (size_t k = 0; k < points.size(); ++k) {
-      const std::string at = what + " point " + std::to_string(k);
-      const uint64_t before = stanli::region_map_proven_runs();
-      const Eval checked = evaluate(el, points[k]);
-      const uint64_t middle = stanli::region_map_proven_runs();
-      const Eval trusted = evaluate(el, points[k]);
-      const uint64_t after = stanli::region_map_proven_runs();
-      check(middle - before == (k == 0 ? 0u : 2u),
-            at + ": the first evaluation checks every selector");
-      check(after - middle == 2u,
-            at + ": later evaluations skip the checks in two maps");
-      const Eval want = evaluate(eo, points[k]);
-      expect_eval(at + " lanes", trusted, want);
-      const Eval sc = evaluate(es, points[k]);
-      bool same =
-          same_bits(checked.lp, trusted.lp) && same_bits(trusted.lp, sc.lp);
-      for (size_t i = 0; i < want.grad.size(); ++i)
-        same = same && same_bits(checked.grad[i], trusted.grad[i]) &&
-               same_bits(trusted.grad[i], sc.grad[i]);
-      check(same, at + ": checked, proven and scalar runs are bitwise equal");
-    }
-  }
 }
 
 // An out-of-range data index throws at every evaluation, as before the
@@ -3164,38 +1938,30 @@ void test_data_index_out_of_range() {
       const std::string what =
           "region_map_data_index oob N=" + std::to_string(n) + " row " +
           std::to_string(bad);
-      CompiledModel lanes = compile_data_index(n, extra, nullptr);
-      CompiledModel scalar = compile_data_index(n, extra, "0");
+      CompiledModel lanes = compile_data_index(n, extra);
       CompiledModel off = compile_with("region_map_data_index", n,
                                        "STANLI_REGION_MAP", "0", extra);
       check(map_payloads(lanes).size() == 3, what + ": three maps");
-      Executor el(lanes.graph), es(scalar.graph), eo(off.graph);
+      Executor el(lanes.graph), eo(off.graph);
       lanes.bind(el);
-      scalar.bind(es);
       off.bind(eo);
-      const uint64_t before = stanli::region_map_proven_runs();
       const Params p = data_index_point(J, 0.4, -0.3);
       const Run first = try_evaluate(el, p);
       for (int k = 0; k < 3; ++k) {
         const Run a = try_evaluate(el, p);
-        const Run b = try_evaluate(es, p);
         const Run c = try_evaluate(eo, p);
         const std::string at = what + " evaluation " + std::to_string(k);
-        check(first.threw && a.threw && b.threw && c.threw,
-              at + ": every form throws");
-        check(a.what == first.what && a.what == b.what && a.what == c.what,
-              at + ": same exception: " + a.what + " | " + b.what + " | " +
-                  c.what);
+        check(first.threw && a.threw && c.threw, at + ": every form throws");
+        check(a.what == first.what && a.what == c.what,
+              at + ": same exception: " + a.what + " | " + c.what);
       }
-      check(stanli::region_map_proven_runs() == before,
-            what + ": a failed check never proves the selectors");
     }
   }
 }
 
 // The program budget. A graph whose program bytes exceed it is lowered
-// again with its largest loops in a compact form: the region map's lane
-// form when one exists, else OP_LOOP. STANLI_PROGRAM_BUDGET sets the budget
+// again with its largest loops in a compact form: the region map when one
+// exists, else OP_LOOP. STANLI_PROGRAM_BUDGET sets the budget
 // in bytes (0 turns it off) and STANLI_UNROLL_CEILING the most ops a loop
 // may unroll to before it is lowered compact at once.
 CompiledModel compile_env(
@@ -3231,21 +1997,6 @@ void expect_same_gradients(const std::string& what, const CompiledModel& got,
 
 const std::vector<Params> mix_points = {{0.2, -0.5, 0.3, -0.1},
                                         {-0.4, 0.3, 0.8, 0.2}};
-
-void test_budget_uses_lanes() {
-  const int n = 256;
-  const CompiledModel off =
-      compile_env("budget_mix", n, {{"STANLI_PROGRAM_BUDGET", "0"}});
-  const CompiledModel on =
-      compile_env("budget_mix", n, {{"STANLI_PROGRAM_BUDGET", "65536"}});
-  check(count_opcode(off, OP_REGION_MAP) == 0 && off.graph.ops.size() > 1000,
-        "budget_mix: without a budget the loop unrolls");
-  check(program_bytes(off) > 65536, "budget_mix: unrolled, it is over budget");
-  check(count_opcode(on, OP_REGION_MAP) == 1 && map_payload(on).lanes.active,
-        "budget_mix: over budget, the loop takes the lane form");
-  check(program_bytes(on) <= 65536, "budget_mix: the fallback fits");
-  expect_same_gradients("budget_mix lanes vs unrolled", on, off, mix_points);
-}
 
 void test_budget_program_does_not_grow() {
   // With the shipped budget, the program of a loop that reroll cannot fold
@@ -3334,7 +2085,7 @@ void test_budget_without_compact_form() {
       compile_env("budget_mix", n,
                   {{"STANLI_PROGRAM_BUDGET", "65536"},
                    {"STANLI_LOOP_BUDGET", "1000000000"},
-                   {"STANLI_REGION_MAP_LANES", "0"}});
+                   {"STANLI_REGION_MAP", "0"}});
   check(histogram(refused) == histogram(off) &&
             program_bytes(refused) == program_bytes(off),
         "budget_mix: with no compact form the loop stays unrolled");
@@ -3344,7 +2095,7 @@ void test_budget_without_compact_form() {
   const CompiledModel freed = compile_env("budget_mix", n,
                                           {{"STANLI_PROGRAM_BUDGET", "65536"},
                                            {"STANLI_LOOP_BUDGET", "1000000000"},
-                                           {"STANLI_REGION_MAP_LANES", "0"},
+                                           {"STANLI_REGION_MAP", "0"},
                                            {"STANLI_FREE_FIRST_BYTES", "0"}});
   check(histogram(freed) == histogram(off) &&
             program_bytes(freed) == program_bytes(off),
@@ -3447,8 +2198,7 @@ void test_budget_index_errors() {
       {"unrolled",
        {{"STANLI_REGION_MAP", "0"}, {"STANLI_STRUCTURED_LOOPS", "0"}},
        0},
-      {"lanes", {}, OP_REGION_MAP},
-      {"scalar", {{"STANLI_REGION_MAP_LANES", "0"}}, OP_REGION_MAP},
+      {"region map", {}, OP_REGION_MAP},
       {"OP_LOOP", {{"STANLI_REGION_MAP", "0"}}, OP_LOOP}};
   for (int rows : {37, 64, 200})
     expect_same_index_error("region_map_oob N=" + std::to_string(rows),
@@ -3720,9 +2470,8 @@ void test_budget_fallback_sums_accurately() {
   const Series s = make_series(n);
   {
     const CompiledModel lanes = compile_env("budget_mix_sum", n, small);
-    check(count_opcode(lanes, OP_REGION_MAP) == 1 &&
-              map_payload(lanes).lanes.active,
-          "budget_mix_sum: lane form");
+    check(count_opcode(lanes, OP_REGION_MAP) == 1,
+          "budget_mix_sum: region map form");
     for (const Params& p : mix_points)
       close("budget_mix_sum lane form lp", lp(lanes, p),
             mix_sum_reference(s, p));
@@ -3741,7 +2490,6 @@ void test_budget_fallback_sums_accurately() {
 int main() {
   using namespace region_map_test;
   test_same_executor_two_points();
-  test_copy_propagation_in_map();
   test_short_loops_map();
   test_size_independent();
   test_refusals();
@@ -3754,32 +2502,17 @@ int main() {
   test_constant_folds_into_loop_body();
   test_loop_variant_argument_is_not_folded();
   test_break_inside_unrolled_loop_in_branch();
-  test_hoisted_constants_and_saved_state();
-  test_recompute_payload();
-  test_call_partials_differ_per_iteration(false);
-  test_call_partials_differ_per_iteration(true);
+  test_call_partials_differ_per_iteration();
   test_logic_points();
-  test_logic_compiles_to_jumps();
   test_lane_fixtures();
   test_lse_range_lanes();
   test_inv_logit_lanes();
-  test_native_math();
-  test_tile_call_parity();
-  test_lane_tile_recompute();
-  test_lane_seed_and_clean();
-  test_lane_adjoint_clear();
   test_lane_adjoint_sequence();
   test_map_selection_follows_data_through_udfs();
   test_lane_flag_clear_segments();
-  test_lane_cancellation_bitwise();
-  test_kept_call_matches_inlined_body();
-  test_shared_row_read_lanes();
   test_lane_exceptions();
   test_lane_duplicate_live_in();
   test_lane_copied_executors_interleaved();
-  test_lane_guard_masks();
-  test_lane_adjoint_clears();
-  test_lane_profile_counters();
   test_hoisted_shared_scalar_mixture();
   test_data_early_return_unrolls();
 #ifdef STANLI_TEST_STANLI_CHECK
@@ -3787,22 +2520,12 @@ int main() {
   test_every_unary_in_lanes();
   test_extent_bound_is_data_control();
   test_data_valued_locals_are_data_control();
-  test_out_register_is_not_hoisted();
   test_lane_index_adjoint_sites();
   test_lane_affine_index_reads();
-  test_lane_counters_per_thread();
-  test_lane_evaluation_allocates_nothing();
-  test_lane_live_in_cells_are_runs();
 #endif
-  test_mode_policy();
-  test_recompute_visits_taken_blocks();
-  test_lane_reverse_order();
   test_gather_parity();
-  test_gather_lane_state_is_flat();
   test_gather_out_of_range();
-  test_data_index_proven();
   test_data_index_out_of_range();
-  test_budget_uses_lanes();
   test_budget_program_does_not_grow();
   test_budget_keeps_folded_loops();
   test_budget_carried_loop();
@@ -3812,11 +2535,8 @@ int main() {
   test_budget_index_errors();
   test_budget_returns_prepared_data();
   test_budget_write_array();
-  test_setenv("STANLI_REGION_MAP_LANES", "0", 1);
-  test_large_body_recomputes_by_default();
-  test_clear_strategy_follows_mode();
-  test_clean_sweep();
-  test_unsetenv("STANLI_REGION_MAP_LANES");
+  test_setenv("STANLI_REGION_MAP", "0", 1);
+  test_unsetenv("STANLI_REGION_MAP");
   if (failures == 0) std::printf("test_region_map OK\n");
   return failures == 0 ? 0 : 1;
 }

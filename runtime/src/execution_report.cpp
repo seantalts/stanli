@@ -36,7 +36,9 @@ struct Report {
   }
   void start(const char* kind) {
     w.StartObject();
-    number("schema_version", 1);
+    // 2: StanLIR replaced the register programs ("stanlir" engines and
+    // derivatives, "values" for a standalone function's frame).
+    number("schema_version", 2);
     str("kind", kind);
   }
   std::string finish() {
@@ -61,21 +63,20 @@ struct Report {
     w.EndArray();
     flag("strict_violation", t->violation);
   }
-  void program(const Program& p, const std::string& id, bool reverse,
+  void program(const ir::StanLirProgram& p, const std::string& id, bool reverse,
                int depth) {
-    number("registers", p.n_regs);
-    number("instructions", p.code.size());
+    const ir::Module& m = *p.module;
+    number("values", m.n_vals);
+    number("instructions", m.ops.size());
     w.Key("kernel_calls");
     w.StartArray();
-    for (size_t i = 0; i < p.code.size(); ++i) {
-      const auto& ins = p.code[i];
-      if (ins.code != Program::CALL) continue;
-      const auto& c = p.calls.at(static_cast<size_t>(ins.a));
+    for (size_t i = 0; i < m.sites.size(); ++i) {
+      const ir::KernelSite& c = m.sites[i];
       w.StartObject();
       str("site", id + "/call/" + std::to_string(i));
       str("operation", opcode_name(c.opcode));
       number("variant", c.variant);
-      number("input_adjoint_mask", c.input_adjoint_mask);
+      number("input_adjoint_mask", c.adjoint_mask);
       number("output_elements", c.out_len);
       str("value_engine", "kernel_call");
       const Kernel* registered = find_kernel(c.opcode);
@@ -83,7 +84,7 @@ struct Report {
       str("derivative", !reverse ? "not_used"
                         : same   ? registered->derivative_mechanism
                                  : "unclassified");
-      payload(c.opcode, c.udata_owner.get(), id + "/call/" + std::to_string(i),
+      payload(c.opcode, c.udata.get(), id + "/call/" + std::to_string(i),
               reverse, depth + 1);
       w.EndObject();
     }
@@ -94,21 +95,20 @@ struct Report {
     w.Key("callback");
     w.StartObject();
     str("name", name);
-    str("value_engine", c.prog.ok ? "register_program" : "mir_interpreter");
-    str("refusal", c.prog.why);
+    str("value_engine", c.prog ? "stanlir" : "mir_interpreter");
+    str("refusal", c.prog_why);
     str("derivative", !reverse ? "not_used" : "solver_dependent");
-    flag("fresh_interpreter_per_call", !c.prog.ok);
-    if (c.prog.ok) program(c.prog, id + "/callback", reverse, depth);
+    flag("fresh_interpreter_per_call", !c.prog);
+    if (c.prog) program(*c.prog, id + "/callback", reverse, depth);
     w.EndObject();
   }
-  void island(const IslandProg& p, const std::string& id, bool reverse,
+  void island(const ir::StanLirProgram& p, const std::string& id, bool reverse,
               int depth) {
-    str("value_engine", "register_program");
-    str("derivative", !reverse       ? "not_used"
-                      : p.native_adj ? "generated_reverse_program"
-                                     : "var_replay");
-    flag("native_adj", p.native_adj);
-    number("adjoint_instructions", p.adj.code.size());
+    const bool gradient = p.ad.fwd_fn != ir::kNone;
+    str("value_engine", "stanlir");
+    str("derivative", !reverse   ? "not_used"
+                      : gradient ? "stanlir_reverse"
+                                 : "none");
     program(p, id, reverse, depth);
   }
   void control(const StructuredLoop& loop, const StructuredLoop::Node& node,
@@ -132,7 +132,7 @@ struct Report {
     if (code == OP_ISLAND || code == OP_REGION_MAP) {
       w.Key("region");
       w.StartObject();
-      island(*static_cast<const IslandProg*>(data), id, reverse, depth);
+      island(*static_cast<const SlrIsland*>(data)->program, id, reverse, depth);
       w.EndObject();
     } else if (code == OP_LOOP) {
       const auto& loop = *static_cast<const StructuredLoop*>(data);
@@ -300,14 +300,14 @@ void report_execution_host(const char* host, const CompiledModel& cm,
   emit_diagnostic(r.finish());
 }
 void report_execution_function(const std::string& name, bool compiled,
-                               const std::string& refusal, int registers) {
+                               const std::string& refusal, int64_t values) {
   Report r;
   r.start("execution_function_selection");
   r.str("function", name);
   r.str("phase", "standalone_function");
-  r.str("value_engine", compiled ? "register_program" : "mir_interpreter");
+  r.str("value_engine", compiled ? "stanlir" : "mir_interpreter");
   r.str("refusal", refusal);
-  r.number("registers", registers);
+  r.number("values", values);
   emit_diagnostic(r.finish());
 }
 bool execution_reporting_enabled() {

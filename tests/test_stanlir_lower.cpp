@@ -1,0 +1,1372 @@
+// MIR -> StanLIR (stanlir_lower_mir.hpp) and the runner seam
+// (stanlir_runner.hpp). Each island is built from hand-written MIR, run
+// through StanLirRunner on the interpreter, and checked against a closed
+// form and against central finite differences of the values-only function.
+// The callback cases compare their values bit for bit with Stan Math's
+// double overloads and their Jacobians with the analytic ones.
+#include "expect.hpp"
+
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
+
+#include <stan/math/prim.hpp>
+
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace stanli;
+using namespace stanli::ir;
+using mir::Expr;
+using mir::FunDef;
+using mir::SizedType;
+using mir::Stmt;
+using mir::UnsizedLeaf;
+using mir::UnsizedView;
+
+namespace {
+
+const UnsizedView kInt{0, UnsizedLeaf::Int};
+const UnsizedView kReal{0, UnsizedLeaf::Real};
+const UnsizedView kVec{0, UnsizedLeaf::Vector};
+const UnsizedView kRowVec{0, UnsizedLeaf::RowVector};
+const UnsizedView kMat{0, UnsizedLeaf::Matrix};
+const UnsizedView kRealArr{1, UnsizedLeaf::Real};
+const UnsizedView kVecArr{1, UnsizedLeaf::Vector};
+
+// --- MIR construction
+
+Expr lit_int(long v) {
+  Expr e;
+  e.kind = Expr::LitInt;
+  e.lit_i = v;
+  e.unsized = kInt;
+  e.data_only = true;
+  return e;
+}
+Expr lit_real(double v) {
+  Expr e;
+  e.kind = Expr::LitReal;
+  e.lit = v;
+  e.unsized = kReal;
+  e.data_only = true;
+  return e;
+}
+Expr lit_str(std::string s) {
+  Expr e;
+  e.kind = Expr::LitStr;
+  e.lit_s = std::move(s);
+  e.data_only = true;
+  return e;
+}
+Expr var(std::string name, UnsizedView type = kReal, bool data = false) {
+  Expr e;
+  e.kind = Expr::Var;
+  e.name = std::move(name);
+  e.unsized = type;
+  e.data_only = data || type.leaf == UnsizedLeaf::Int;
+  return e;
+}
+bool all_data(const std::vector<Expr>& args) {
+  for (const Expr& a : args)
+    if (!a.data_only) return false;
+  return true;
+}
+Expr fun(std::string name, std::vector<Expr> args, UnsizedView type = kReal,
+         Expr::Lib lib = Expr::Lib::StanLib) {
+  Expr e;
+  e.kind = Expr::FunApp;
+  e.name = std::move(name);
+  e.data_only = all_data(args);
+  e.args = std::move(args);
+  e.unsized = type;
+  e.fn_lib = lib;
+  return e;
+}
+Expr add(Expr a, Expr b, UnsizedView t = kReal) {
+  return fun("Plus__", {std::move(a), std::move(b)}, t);
+}
+Expr sub(Expr a, Expr b, UnsizedView t = kReal) {
+  return fun("Minus__", {std::move(a), std::move(b)}, t);
+}
+Expr mul(Expr a, Expr b, UnsizedView t = kReal) {
+  return fun("Times__", {std::move(a), std::move(b)}, t);
+}
+Expr cmp(const char* op, Expr a, Expr b) {
+  return fun(op, {std::move(a), std::move(b)}, kInt);
+}
+Expr single(Expr i) {
+  Expr ix;
+  ix.kind = Expr::IndexSingle;
+  ix.args.push_back(std::move(i));
+  return ix;
+}
+Expr between(long lo, long hi) {
+  Expr ix;
+  ix.kind = Expr::IndexBetween;
+  ix.args = {lit_int(lo), lit_int(hi)};
+  return ix;
+}
+Expr index(Expr base, std::vector<Expr> idx, UnsizedView type = kReal) {
+  Expr e;
+  e.kind = Expr::Indexed;
+  e.data_only = base.data_only;
+  e.args.push_back(std::move(base));
+  for (Expr& i : idx) e.args.push_back(std::move(i));
+  e.unsized = type;
+  return e;
+}
+
+Stmt decl(std::string name, std::string base, std::vector<Expr> dims = {},
+          std::string elem = "") {
+  Stmt s;
+  s.kind = Stmt::Decl;
+  s.decl_id = std::move(name);
+  s.decl_type =
+      SizedType{std::move(base), std::move(dims), std::move(elem), ""};
+  return s;
+}
+Stmt assign(std::string name, Expr rhs, std::vector<Expr> idx = {}) {
+  Stmt s;
+  s.kind = Stmt::Assignment;
+  s.lhs = std::move(name);
+  s.rhs = std::move(rhs);
+  s.lhs_idx = std::move(idx);
+  return s;
+}
+Stmt block(std::vector<Stmt> body) {
+  Stmt s;
+  s.kind = Stmt::Block;
+  s.body = std::move(body);
+  return s;
+}
+Stmt for_(std::string v, Expr lo, Expr hi, std::vector<Stmt> body) {
+  Stmt s;
+  s.kind = Stmt::For;
+  s.loopvar = std::move(v);
+  s.lower = std::move(lo);
+  s.upper = std::move(hi);
+  s.body = {block(std::move(body))};
+  return s;
+}
+Stmt while_(Expr c, std::vector<Stmt> body) {
+  Stmt s;
+  s.kind = Stmt::While;
+  s.cond = std::move(c);
+  s.body = {block(std::move(body))};
+  return s;
+}
+Stmt if_(Expr c, std::vector<Stmt> then_body,
+         std::vector<Stmt> else_body = {}) {
+  Stmt s;
+  s.kind = Stmt::IfElse;
+  s.cond = std::move(c);
+  s.body.push_back(block(std::move(then_body)));
+  if (!else_body.empty()) s.body.push_back(block(std::move(else_body)));
+  return s;
+}
+Stmt target(Expr e) {
+  Stmt s;
+  s.kind = Stmt::TargetPE;
+  s.target = std::move(e);
+  return s;
+}
+Stmt internal(const char* name, std::vector<Expr> args) {
+  Stmt s;
+  s.kind = Stmt::NRFunApp;
+  s.fn_lib = Expr::Lib::Internal;
+  s.fn_name = name;
+  s.fn_args = std::move(args);
+  return s;
+}
+Stmt ret(Expr e) {
+  Stmt s;
+  s.kind = Stmt::Return;
+  s.has_init = true;
+  s.rhs = std::move(e);
+  return s;
+}
+Stmt jump(Stmt::Kind k) {
+  Stmt s;
+  s.kind = k;
+  return s;
+}
+
+// --- running
+
+OuterValue scalar_in(bool active = true) {
+  OuterValue v;
+  v.active = active;
+  v.static_var = active;
+  return v;
+}
+OuterValue int_in() {
+  OuterValue v;
+  v.is_int = true;
+  v.active = false;
+  v.static_var = false;
+  return v;
+}
+OuterValue vector_in(int64_t n, ViewKind kind = ViewKind::Vector) {
+  OuterValue v;
+  v.kind = kind;
+  v.len = n;
+  return v;
+}
+OuterValue matrix_in(int64_t r, int64_t c) {
+  OuterValue v;
+  v.kind = ViewKind::Matrix;
+  v.rows = r;
+  v.cols = c;
+  v.len = r * c;
+  return v;
+}
+
+struct Island {
+  LowerResult res;
+  std::map<std::string, std::vector<double>> values;
+  // The flat input vector, in the program's input order.
+  // A live-in that the program reads only in a window takes that window
+  // (LowerResult::in_offsets).
+  std::vector<double> inputs() const {
+    std::vector<double> in;
+    for (size_t k = 0; k < res.program->ins.size(); ++k) {
+      const LiveIn& li = res.program->ins[k];
+      const auto& v = values.at(li.name);
+      const int64_t at = k < res.in_offsets.size() ? res.in_offsets[k] : 0;
+      in.insert(in.end(), v.begin() + at, v.begin() + at + li.len);
+    }
+    return in;
+  }
+};
+
+Island lower(const Stmt& s, const std::map<std::string, OuterValue>& ext,
+             const std::map<std::string, std::vector<double>>& values,
+             std::vector<std::string> outs, const FunMap* funs = nullptr) {
+  MirIslandOptions o;
+  o.funs = funs;
+  o.bind_extern = [ext](const std::string& name, OuterValue* ov) {
+    auto it = ext.find(name);
+    if (it == ext.end()) return false;
+    *ov = it->second;
+    return true;
+  };
+  o.live_out_names = std::move(outs);
+  Island is;
+  is.res = lower_mir_island(&s, nullptr, o);
+  is.values = values;
+  return is;
+}
+
+bool lowered(const std::string& what, const Island& is) {
+  if (is.res.ok) return true;
+  ++failures;
+  std::printf("FAIL %s: refused: %s\n", what.c_str(), is.res.why.c_str());
+  return false;
+}
+
+void close(const std::string& what, double got, double want,
+           double rtol = 1e-12) {
+  if (!(std::fabs(got - want) <= rtol * std::max(1.0, std::fabs(want))))
+    report_mismatch(what, got, want, "not within tolerance");
+}
+
+// Runs forward and one reverse sweep with seeds `w` on the outputs and 1 on
+// the target; returns the outputs, target and gradient.
+struct Run {
+  std::vector<double> out;
+  double lp = 0;
+  std::vector<double> grad;
+};
+Run run(const Island& is, const std::vector<double>& in,
+        const std::vector<double>& w) {
+  StanLirRunner r(is.res.program, false);
+  Run res;
+  res.out.assign((size_t)is.res.program->n_outputs(), 0.0);
+  res.lp = r.forward(in.data(), res.out.data());
+  res.grad.assign(in.size(), 0.0);
+  r.reverse(w.data(), 1.0, res.grad.data());
+  return res;
+}
+
+// The gradient entry of the input `name` (its first element).
+double grad_of(const Island& is, const Run& r, const std::string& name) {
+  size_t at = 0;
+  for (const LiveIn& li : is.res.program->ins) {
+    if (li.name == name) return r.grad[at];
+    at += (size_t)li.len;
+  }
+  ++failures;
+  std::printf("FAIL no input %s\n", name.c_str());
+  return 0;
+}
+
+// The scalar Σ w·out + lp, values only.
+double objective(const Island& is, const std::vector<double>& in,
+                 const std::vector<double>& w) {
+  StanLirRunner r(is.res.program, false);
+  std::vector<double> out((size_t)is.res.program->n_outputs());
+  double lp = r.forward_values(in.data(), out.data());
+  for (size_t k = 0; k < out.size(); ++k) lp += w[k] * out[k];
+  return lp;
+}
+
+void check_fd(const std::string& what, const Island& is,
+              const std::vector<double>& in, const std::vector<double>& w,
+              double rtol = 1e-6) {
+  const Run r = run(is, in, w);
+  for (size_t k = 0; k < in.size(); ++k) {
+    if (!is.res.program->ins.empty()) {
+      // Inactive inputs (integers, data) get no derivative.
+      size_t at = 0, i = 0;
+      while (i < is.res.program->ins.size() &&
+             at + (size_t)is.res.program->ins[i].len <= k)
+        at += (size_t)is.res.program->ins[i++].len;
+      if (i < is.res.program->ins.size() && !is.res.program->ins[i].active) {
+        expect_eq(what + " inactive grad[" + std::to_string(k) + "]",
+                  r.grad[k] + 0.0, 0.0);
+        continue;
+      }
+    }
+    const double h = 1e-6 * std::max(1.0, std::fabs(in[k]));
+    std::vector<double> hi = in, lo = in;
+    hi[k] += h;
+    lo[k] -= h;
+    const double fd = (objective(is, hi, w) - objective(is, lo, w)) / (2 * h);
+    close(what + " fd[" + std::to_string(k) + "]", r.grad[k], fd, rtol);
+  }
+}
+
+template <typename E>
+bool throws(const std::function<void()>& f, const char* contains = nullptr) {
+  try {
+    f();
+  } catch (const E& e) {
+    return !contains ||
+           std::string(e.what()).find(contains) != std::string::npos;
+  } catch (...) {
+    return false;
+  }
+  return false;
+}
+
+// --- islands
+
+void test_if_else() {
+  // if (x > 0) y = x * x; else y = -x;
+  Stmt s = block({if_(cmp("Greater__", var("x"), lit_int(0)),
+                      {assign("y", mul(var("x"), var("x")))},
+                      {assign("y", fun("PMinus__", {var("x")}))})});
+  for (double x : {2.0, -3.0}) {
+    Island is = lower(s, {{"x", scalar_in()}, {"y", scalar_in()}},
+                      {{"x", {x}}, {"y", {0.0}}}, {"y"});
+    if (!lowered("if_else", is)) return;
+    const Run r = run(is, is.inputs(), {1.0});
+    close("if_else value", r.out[0], x > 0 ? x * x : -x);
+    close("if_else grad", grad_of(is, r, "x"), x > 0 ? 2 * x : -1.0);
+    check_fd("if_else", is, is.inputs(), {1.0});
+  }
+}
+
+void test_loops() {
+  // s = 0; for (i in 1:5) s = s + x * i;   (known bounds: unrolled)
+  {
+    Stmt s = block(
+        {assign("s", lit_real(0)),
+         for_("i", lit_int(1), lit_int(5),
+              {assign("s", add(var("s"), mul(var("x"), var("i", kInt))))})});
+    Island is = lower(s, {{"x", scalar_in()}, {"s", scalar_in()}},
+                      {{"x", {1.5}}, {"s", {0.0}}}, {"s"});
+    if (lowered("for_known", is)) {
+      const Run r = run(is, is.inputs(), {1.0});
+      close("for_known value", r.out[0], 22.5);
+      close("for_known grad", grad_of(is, r, "x"), 15.0);
+    }
+  }
+  // for (i in 1:N) s = s + x * i;  (runtime bound: one For) for N = 0, 1, 4
+  {
+    Stmt s = block(
+        {assign("s", lit_real(0)),
+         for_("i", lit_int(1), var("N", kInt),
+              {assign("s", add(var("s"), mul(var("x"), var("i", kInt))))})});
+    for (int n : {0, 1, 4}) {
+      Island is =
+          lower(s, {{"x", scalar_in()}, {"s", scalar_in()}, {"N", int_in()}},
+                {{"x", {1.5}}, {"s", {0.0}}, {"N", {(double)n}}}, {"s"});
+      if (!lowered("for_runtime", is)) return;
+      const Run r = run(is, is.inputs(), {1.0});
+      const double tri = n * (n + 1) / 2.0;
+      close("for_runtime value N=" + std::to_string(n), r.out[0], 1.5 * tri);
+      close("for_runtime grad N=" + std::to_string(n), grad_of(is, r, "x"),
+            tri);
+      check_fd("for_runtime N=" + std::to_string(n), is, is.inputs(), {1.0});
+    }
+  }
+  // while (y < 10) y = y * x;  (an active condition; 0, 1 and 4 trips)
+  {
+    Stmt s = block({while_(cmp("Less__", var("y"), lit_int(10)),
+                           {assign("y", mul(var("y"), var("x")))})});
+    struct Case {
+      double y0, x, y, dy0, dx;
+    } cases[] = {{20, 2, 20, 1, 0}, {5, 3, 15, 3, 5}, {1, 2, 16, 16, 32}};
+    for (const Case& c : cases) {
+      Island is = lower(s, {{"x", scalar_in()}, {"y", scalar_in()}},
+                        {{"x", {c.x}}, {"y", {c.y0}}}, {"y"});
+      if (!lowered("while", is)) return;
+      const Run r = run(is, is.inputs(), {1.0});
+      close("while value", r.out[0], c.y);
+      for (size_t k = 0; k < is.res.program->ins.size(); ++k)
+        close("while grad " + is.res.program->ins[k].name, r.grad[k],
+              is.res.program->ins[k].name == "x" ? c.dx : c.dy0);
+      check_fd("while", is, is.inputs(), {1.0});
+    }
+  }
+  // Nested: for (i in 1:3) for (j in 1:N) s += x * i * j
+  {
+    Stmt s = block(
+        {assign("s", lit_real(0)),
+         for_(
+             "i", lit_int(1), lit_int(3),
+             {for_("j", lit_int(1), var("N", kInt),
+                   {assign("s", add(var("s"), mul(mul(var("x"), var("i", kInt)),
+                                                  var("j", kInt))))})})});
+    Island is =
+        lower(s, {{"x", scalar_in()}, {"s", scalar_in()}, {"N", int_in()}},
+              {{"x", {0.5}}, {"s", {0.0}}, {"N", {3.0}}}, {"s"});
+    if (lowered("nested", is)) {
+      const Run r = run(is, is.inputs(), {1.0});
+      close("nested value", r.out[0], 0.5 * 6 * 6);
+      check_fd("nested", is, is.inputs(), {1.0});
+    }
+  }
+}
+
+void test_break_continue() {
+  // for (i in 1:10) { if (s > 5) break; s = s + x; }
+  const auto body = [] {
+    return std::vector<Stmt>{
+        if_(cmp("Greater__", var("s"), lit_int(5)), {jump(Stmt::Break)}),
+        assign("s", add(var("s"), var("x")))};
+  };
+  for (bool runtime_bound : {false, true}) {
+    Stmt s =
+        block({assign("s", lit_real(0)),
+               for_("i", lit_int(1),
+                    runtime_bound ? var("N", kInt) : lit_int(10), body())});
+    Island is =
+        lower(s, {{"x", scalar_in()}, {"s", scalar_in()}, {"N", int_in()}},
+              {{"x", {2.0}}, {"s", {0.0}}, {"N", {10.0}}}, {"s"});
+    const std::string what = runtime_bound ? "break_runtime" : "break_known";
+    if (!lowered(what, is)) return;
+    const Run r = run(is, is.inputs(), {1.0});
+    close(what + " value", r.out[0], 6.0);
+    for (size_t k = 0; k < is.res.program->ins.size(); ++k)
+      if (is.res.program->ins[k].name == "x")
+        close(what + " grad", r.grad[k], 3.0);
+    check_fd(what, is, is.inputs(), {1.0});
+  }
+  // for (i in 1:N) { if (x * i > 5) continue; s = s + x * i; }
+  Stmt s = block(
+      {assign("s", lit_real(0)),
+       for_("i", lit_int(1), var("N", kInt),
+            {if_(cmp("Greater__", mul(var("x"), var("i", kInt)), lit_int(5)),
+                 {jump(Stmt::Continue)}),
+             assign("s", add(var("s"), mul(var("x"), var("i", kInt))))})});
+  Island is =
+      lower(s, {{"x", scalar_in()}, {"s", scalar_in()}, {"N", int_in()}},
+            {{"x", {2.0}}, {"s", {0.0}}, {"N", {6.0}}}, {"s"});
+  if (!lowered("continue", is)) return;
+  const Run r = run(is, is.inputs(), {1.0});
+  close("continue value", r.out[0], 6.0);
+  check_fd("continue", is, is.inputs(), {1.0});
+}
+
+void test_function_return() {
+  // real f(real x) { if (x > 1) return x * x; return 3 * x; }
+  FunDef f;
+  f.name = "f";
+  f.arg_names = {"x"};
+  f.arg_views = {kReal};
+  f.arg_data_only = {false};
+  f.results = {kReal};
+  f.body = {if_(cmp("Greater__", var("x"), lit_int(1)),
+                {ret(mul(var("x"), var("x")))}),
+            ret(mul(lit_int(3), var("x")))};
+  // real g(real x, int n) { real s = 0; for (i in 1:n) { s = s + x;
+  //   if (s > 3) return s; } return -s; }
+  FunDef g;
+  g.name = "g";
+  g.arg_names = {"x", "n"};
+  g.arg_views = {kReal, kInt};
+  g.arg_data_only = {false, true};
+  g.results = {kReal};
+  g.body = {
+      decl("s", "SReal"), assign("s", lit_real(0)),
+      for_("i", lit_int(1), var("n", kInt),
+           {assign("s", add(var("s"), var("x"))),
+            if_(cmp("Greater__", var("s"), lit_int(3)), {ret(var("s"))})}),
+      ret(fun("PMinus__", {var("s")}))};
+  FunMap funs{{"f", &f}, {"g", &g}};
+  Stmt s =
+      block({assign("y", fun("f", {var("x")}, kReal, Expr::Lib::UserDefined)),
+             assign("z", fun("g", {var("x"), var("N", kInt)}, kReal,
+                             Expr::Lib::UserDefined))});
+  for (double x : {2.0, 0.5}) {
+    Island is = lower(s,
+                      {{"x", scalar_in()},
+                       {"y", scalar_in()},
+                       {"z", scalar_in()},
+                       {"N", int_in()}},
+                      {{"x", {x}}, {"y", {0}}, {"z", {0}}, {"N", {4.0}}},
+                      {"y", "z"}, &funs);
+    if (!lowered("function_return", is)) return;
+    const Run r = run(is, is.inputs(), {1.0, 0.0});
+    close("early return value", r.out[0], x > 1 ? x * x : 3 * x);
+    close("early return grad", grad_of(is, r, "x"), x > 1 ? 2 * x : 3.0);
+    // g: x = 2 returns 4 after two trips; x = 0.5 never exceeds 3, -2.
+    close("loop return value", r.out[1], x == 2.0 ? 4.0 : -2.0);
+    check_fd("function_return", is, is.inputs(), {1.0, 1.0});
+  }
+}
+
+void test_target_messages() {
+  // target += -0.5 * square(x); print("x=", x); if (x < 0) reject("neg ", x);
+  Stmt s = block(
+      {target(mul(lit_real(-0.5), fun("square", {var("x")}))),
+       internal("FnPrint", {lit_str("x="), var("x")}),
+       if_(cmp("Less__", var("x"), lit_int(0)),
+           {internal("FnReject", {lit_str("x is negative: "), var("x")})})});
+  Island is = lower(s, {{"x", scalar_in()}}, {{"x", {2.0}}}, {});
+  if (!lowered("target", is)) return;
+  expect_true("target has_target", is.res.program->has_target);
+  expect_true("target has_effect", is.res.program->has_effect);
+  StanLirRunner r(is.res.program, false);
+  std::string sink;
+  r.set_print_sink(&sink);
+  double x = 2.0;
+  const double lp = r.forward(&x, nullptr);
+  close("target lp", lp, -2.0);
+  double g = 0;
+  r.reverse(nullptr, 1.0, &g);
+  close("target grad", g, -2.0);
+  expect_true("print text '" + sink + "'",
+              sink.find("x=2") != std::string::npos);
+  x = -1.0;
+  expect_true("reject throws domain_error",
+              throws<std::domain_error>([&] { r.forward(&x, nullptr); },
+                                        "x is negative: -1"));
+  // The runner is usable after the exception.
+  x = 3.0;
+  close("after reject", r.forward(&x, nullptr), -4.5);
+}
+
+void test_indexing() {
+  // a = v[2] + M[1, 2] + v[k] + A[2, 3];  w = v; w[2:3] = v[1:2];
+  // b = w[1] + 2 * w[2] + 3 * w[3]
+  OuterValue arr;
+  arr.kind = ViewKind::Array;
+  arr.leaf = ViewKind::Vector;
+  arr.dims = {2, 3};
+  arr.len = 6;
+  Stmt s = block(
+      {assign("a", add(add(add(index(var("v", kVec), {single(lit_int(2))}),
+                               index(var("M", kMat),
+                                     {single(lit_int(1)), single(lit_int(2))})),
+                           index(var("v", kVec), {single(var("k", kInt))})),
+                       index(var("A", kVecArr),
+                             {single(lit_int(2)), single(lit_int(3))}))),
+       decl("w", "SVector", {lit_int(3)}), assign("w", var("v", kVec)),
+       assign("w", index(var("v", kVec), {between(1, 2)}, kVec),
+              {between(2, 3)}),
+       assign("b", add(add(index(var("w", kVec), {single(lit_int(1))}),
+                           mul(lit_int(2),
+                               index(var("w", kVec), {single(lit_int(2))}))),
+                       mul(lit_int(3),
+                           index(var("w", kVec), {single(lit_int(3))}))))});
+  std::map<std::string, OuterValue> ext{
+      {"v", vector_in(3)}, {"M", matrix_in(2, 2)}, {"A", arr},
+      {"k", int_in()},     {"a", scalar_in()},     {"b", scalar_in()}};
+  // M column-major: M[1,2] is storage cell 2.
+  std::map<std::string, std::vector<double>> vals{{"v", {1, 2, 3}},
+                                                  {"M", {10, 20, 30, 40}},
+                                                  {"A", {1, 2, 3, 4, 5, 6}},
+                                                  {"k", {3}},
+                                                  {"a", {0}},
+                                                  {"b", {0}}};
+  Island is = lower(s, ext, vals, {"a", "b"});
+  if (!lowered("indexing", is)) return;
+  const Run r = run(is, is.inputs(), {1.0, 1.0});
+  close("indexing a", r.out[0], 2 + 30 + 3 + 6);
+  close("indexing b", r.out[1], 1 + 2 * 1 + 3 * 2);
+  check_fd("indexing", is, is.inputs(), {1.0, 1.0});
+  // A runtime index out of range throws Stan's out_of_range.
+  Island bad = is;
+  bad.values["k"] = {5};
+  expect_true("index out of range", throws<std::out_of_range>([&] {
+                run(bad, bad.inputs(), {1.0, 1.0});
+              }));
+}
+
+void test_kernels() {
+  // target += normal_lpdf(y | mu, sigma); d = dot_product(v, v);
+  // u = M * v2;  t = sum(u)
+  Expr density =
+      fun("normal_lpdf", {var("y", kReal, true), var("mu"), var("sigma")});
+  density.fn_suffix = mir::FnSuffix::Lpdf;
+  Stmt s = block(
+      {target(density),
+       assign("d", fun("dot_product", {var("v", kVec), var("v", kVec)})),
+       assign("t", fun("sum", {mul(var("M", kMat), var("u", kVec), kVec)}))});
+  Island is = lower(s,
+                    {{"y", scalar_in(false)},
+                     {"mu", scalar_in()},
+                     {"sigma", scalar_in()},
+                     {"v", vector_in(3)},
+                     {"M", matrix_in(2, 3)},
+                     {"u", vector_in(3)},
+                     {"d", scalar_in()},
+                     {"t", scalar_in()}},
+                    {{"y", {0.3}},
+                     {"mu", {-0.2}},
+                     {"sigma", {1.7}},
+                     {"v", {1, -2, 0.5}},
+                     {"M", {1, 2, 3, 4, 5, 6}},
+                     {"u", {0.5, -1, 2}},
+                     {"d", {0}},
+                     {"t", {0}}},
+                    {"d", "t"});
+  if (!lowered("kernels", is)) return;
+  const Run r = run(is, is.inputs(), {1.0, 1.0});
+  const double z = (0.3 + 0.2) / 1.7;
+  close("normal_lpdf", r.lp,
+        -0.5 * z * z - std::log(1.7) - 0.5 * std::log(2 * M_PI), 1e-14);
+  close("dot_product", r.out[0], 1 + 4 + 0.25);
+  // M = [1 3 5; 2 4 6] column-major; M * u = [0.5-3+10, 1-4+12].
+  close("matrix product sum", r.out[1], 7.5 + 9.0);
+  check_fd("kernels", is, is.inputs(), {1.0, 1.0});
+}
+
+void test_static_var() {
+  // A data-only local feeds fmax and pow: their laws come from MIR, not
+  // from dataflow, and an inactive live-in keeps its kStaticVar.
+  Stmt d = decl("c", "SReal");
+  d.decl_data_only = true;
+  Expr fm = fun("fmax", {var("x"), var("c", kReal, true)});
+  Stmt s = block({d, assign("c", lit_real(1.0)), assign("y", fm),
+                  assign("z", mul(var("q"), var("x")))});
+  OuterValue q = scalar_in(false);
+  q.static_var = true;  // a var in CmdStan that no parameter reaches yet
+  Island is = lower(
+      s, {{"x", scalar_in()}, {"q", q}, {"y", scalar_in()}, {"z", scalar_in()}},
+      {{"x", {1.0}}, {"q", {4.0}}, {"y", {0}}, {"z", {0}}}, {"y", "z"});
+  if (!lowered("static_var", is)) return;
+  const Module& m = *is.res.program->module;
+  bool found = false;
+  for (const ir::Op& op : m.ops)
+    if (op.kind == OpKind::Binary && op.sub == (uint16_t)BinaryOp::Fmax) {
+      found = true;
+      expect_true("fmax law from MIR", op.law == 1);
+    }
+  expect_true("fmax lowered", found);
+  const Run r = run(is, is.inputs(), {1.0, 1.0});
+  // fmax(1, 1) with x the only var: the tie sends the adjoint to x.
+  for (size_t k = 0; k < is.res.program->ins.size(); ++k) {
+    const std::string& n = is.res.program->ins[k].name;
+    if (n == "x") close("fmax tie grad + q", r.grad[k], 1.0 + 4.0);
+    if (n == "q") expect_eq("inactive live-in grad", r.grad[k] + 0.0, 0.0);
+  }
+  const Function& plain = m.functions[is.res.program->plain_fn];
+  for (size_t k = 0; k < is.res.program->ins.size(); ++k)
+    if (is.res.program->ins[k].name == "q") {
+      const Type& t = m.type(plain.params[k]);
+      expect_true("inactive param keeps kStaticVar", t.has(kStaticVar));
+      expect_true("inactive param has no adjoint", !t.has(kNeedsAdjoint));
+    }
+}
+
+void test_refusals() {
+  // target() is outside the covered language: the caller keeps its path.
+  Stmt s = block({assign("y", fun("target", {}))});
+  Island is = lower(s, {{"y", scalar_in()}}, {{"y", {0}}}, {"y"});
+  expect_true("target() refused", !is.res.ok && !is.res.why.empty());
+  Stmt r = block({assign("y", fun("normal_rng", {lit_real(0), lit_real(1)}))});
+  r.body[0].rhs.fn_suffix = mir::FnSuffix::Rng;
+  Island rng = lower(r, {{"y", scalar_in()}}, {{"y", {0}}}, {"y"});
+  expect_true("rng refused", !rng.res.ok);
+}
+
+void test_reads_before_write() {
+  // s = s + x reads the caller's s; so does an unrolled loop that updates it.
+  Stmt a = block({assign("s", add(var("s"), var("x")))});
+  Stmt b = block({for_("i", lit_int(1), lit_int(3),
+                       {assign("s", add(var("s"), var("x")))})});
+  for (const Stmt* st : {&a, &b}) {
+    const double n = st == &a ? 1 : 3;
+    Island is = lower(*st, {{"x", scalar_in()}, {"s", scalar_in()}},
+                      {{"x", {0.25}}, {"s", {4.0}}}, {"s"});
+    if (!lowered("reads_before_write", is)) return;
+    expect_true("s is a live-in", is.res.program->ins.size() == 2);
+    const Run r = run(is, is.inputs(), {1.0});
+    close("s + x value", r.out[0], 4.0 + n * 0.25);
+    close("s + x grad s", grad_of(is, r, "s"), 1.0);
+    close("s + x grad x", grad_of(is, r, "x"), n);
+  }
+}
+
+int count_ops(const Module& m, OpKind kind, int sub = -1) {
+  int n = 0;
+  for (const ir::Op& op : m.ops)
+    if (op.kind == kind && (sub < 0 || op.sub == sub)) ++n;
+  return n;
+}
+
+void test_special_functions() {
+  // lgamma, log1m, log_sum_exp(a, b), log_diff_exp, lmultiply, log_mix.
+  Stmt s =
+      block({assign("r1", fun("lgamma", {var("x")})),
+             assign("r2", fun("log1m", {var("u")})),
+             assign("r3", fun("log_sum_exp", {var("x"), var("y")})),
+             assign("r4", fun("log_diff_exp", {var("x"), var("y")})),
+             assign("r5", fun("lmultiply", {var("x"), var("y")})),
+             assign("r6", fun("log_mix", {var("u"), var("x"), var("y")}))});
+  std::map<std::string, OuterValue> ext{
+      {"x", scalar_in()}, {"y", scalar_in()}, {"u", scalar_in()}};
+  std::map<std::string, std::vector<double>> vals{
+      {"x", {2.5}}, {"y", {0.75}}, {"u", {0.3}}};
+  std::vector<std::string> outs;
+  for (int k = 1; k <= 6; ++k) {
+    const std::string n = "r" + std::to_string(k);
+    ext[n] = scalar_in();
+    vals[n] = {0};
+    outs.push_back(n);
+  }
+  Island is = lower(s, ext, vals, outs);
+  if (!lowered("special_functions", is)) return;
+  const Module& m = *is.res.program->module;
+  expect_true("lgamma is a table row",
+              count_ops(m, OpKind::Unary, (int)UnaryOp::Table) > 0);
+  expect_true("log1m is native",
+              count_ops(m, OpKind::Unary, (int)UnaryOp::Log1m) > 0);
+  expect_true("log_sum_exp",
+              count_ops(m, OpKind::Binary, (int)BinaryOp::LogSumExp) > 0);
+  expect_true("log_diff_exp",
+              count_ops(m, OpKind::Binary, (int)BinaryOp::LogDiffExp) > 0);
+  expect_true("lmultiply",
+              count_ops(m, OpKind::Binary, (int)BinaryOp::MultiplyLog) > 0);
+  expect_true("log_mix",
+              count_ops(m, OpKind::Ternary, (int)TernaryOp::LogMix) > 0);
+  const Run r = run(is, is.inputs(), {1, 1, 1, 1, 1, 1});
+  close("lgamma", r.out[0], std::lgamma(2.5));
+  close("log1m", r.out[1], std::log1p(-0.3));
+  close("log_sum_exp", r.out[2], std::log(std::exp(2.5) + std::exp(0.75)));
+  close("log_diff_exp", r.out[3], std::log(std::exp(2.5) - std::exp(0.75)));
+  close("lmultiply", r.out[4], 2.5 * std::log(0.75));
+  close("log_mix", r.out[5],
+        std::log(0.3 * std::exp(2.5) + 0.7 * std::exp(0.75)));
+  check_fd("special_functions", is, is.inputs(), {1, -0.5, 1, 0.25, 1, 2});
+}
+
+void test_densities() {
+  // target += normal_lpdf(v | m, sigma) with vectors, then normal_lupdf.
+  Expr full =
+      fun("normal_lpdf", {var("v", kVec, true), var("m", kVec), var("sigma")});
+  full.fn_suffix = mir::FnSuffix::Lpdf;
+  Expr prop =
+      fun("normal_lupdf", {var("v", kVec, true), var("m", kVec), var("sigma")});
+  prop.fn_suffix = mir::FnSuffix::Lpdf;
+  prop.fn_propto = true;
+  prop.name = "normal_lpdf";
+  OuterValue data_v = vector_in(3);
+  data_v.active = false;
+  data_v.static_var = false;
+  const std::vector<double> v{0.5, -1, 2}, mu{0.25, 0.5, 1.5};
+  const double sigma = 1.3;
+  double ss = 0;
+  for (int k = 0; k < 3; ++k) ss += (v[k] - mu[k]) * (v[k] - mu[k]);
+  const double kernel = -0.5 * ss / (sigma * sigma) - 3 * std::log(sigma);
+  for (const Expr* e : {&full, &prop}) {
+    Stmt s = block({target(*e)});
+    Island is =
+        lower(s, {{"v", data_v}, {"m", vector_in(3)}, {"sigma", scalar_in()}},
+              {{"v", v}, {"m", mu}, {"sigma", {sigma}}}, {});
+    if (!lowered("densities", is)) return;
+    const Run r = run(is, is.inputs(), {});
+    const bool propto = e == &prop;
+    close(propto ? "normal_lupdf" : "normal_lpdf vector", r.lp,
+          kernel - (propto ? 0.0 : 1.5 * std::log(2 * M_PI)), 1e-14);
+    check_fd(propto ? "normal_lupdf" : "normal_lpdf", is, is.inputs(), {});
+  }
+}
+
+void test_transforms_extrema() {
+  // y = lower_bound_jacobian(x, lb) adds x to the target; m = max(v).
+  Stmt s =
+      block({assign("y", fun("lower_bound_jacobian", {var("x"), var("lb")})),
+             assign("m", fun("max", {var("v", kVec)}))});
+  Island is = lower(s,
+                    {{"x", scalar_in()},
+                     {"lb", scalar_in()},
+                     {"v", vector_in(4)},
+                     {"y", scalar_in()},
+                     {"m", scalar_in()}},
+                    {{"x", {0.4}},
+                     {"lb", {-1}},
+                     {"v", {1, 3, 3, -2}},
+                     {"y", {0}},
+                     {"m", {0}}},
+                    {"y", "m"});
+  if (!lowered("transforms_extrema", is)) return;
+  const Run r = run(is, is.inputs(), {1.0, 1.0});
+  close("lower_bound value", r.out[0], -1 + std::exp(0.4));
+  close("lower_bound jacobian", r.lp, 0.4);
+  close("max value", r.out[1], 3);
+  // The tie sends the adjoint to the first maximum.
+  size_t at = 0;
+  for (const LiveIn& li : is.res.program->ins) {
+    if (li.name == "v") {
+      expect_eq("max grad v[1]", r.grad[at + 0] + 0.0, 0.0);
+      expect_eq("max grad v[2]", r.grad[at + 1], 1.0);
+      expect_eq("max grad v[3]", r.grad[at + 2] + 0.0, 0.0);
+    }
+    at += (size_t)li.len;
+  }
+  close("lower_bound grad x", grad_of(is, r, "x"), std::exp(0.4) + 1.0);
+}
+
+void test_more_review() {
+  // ordered_jacobian: y = (x1, x1 + e^x2, ...), and the target gains x2 + x3.
+  {
+    Stmt s =
+        block({assign("y", fun("ordered_jacobian", {var("x", kVec)}, kVec))});
+    Island is = lower(s, {{"x", vector_in(3)}, {"y", vector_in(3)}},
+                      {{"x", {0.5, -1, 0.3}}, {"y", {0, 0, 0}}}, {"y"});
+    if (lowered("ordered_jacobian", is)) {
+      const Run r = run(is, is.inputs(), {1, 1, 1});
+      close("ordered y1", r.out[0], 0.5);
+      close("ordered y2", r.out[1], 0.5 + std::exp(-1.0));
+      close("ordered y3", r.out[2], 0.5 + std::exp(-1.0) + std::exp(0.3));
+      close("ordered jacobian", r.lp, -1 + 0.3);
+      check_fd("ordered_jacobian", is, is.inputs(), {1, -2, 0.5});
+    }
+  }
+  // A break in an inner runtime loop, then more statements in the outer
+  // body: each outer trip adds x once, then 10 x.
+  for (bool runtime_outer : {false, true}) {
+    Stmt s = block(
+        {assign("s", lit_real(0)),
+         for_("i", lit_int(1), runtime_outer ? var("M", kInt) : lit_int(2),
+              {for_("j", lit_int(1), var("N", kInt),
+                    {if_(cmp("Greater__", var("j", kInt), lit_int(1)),
+                         {jump(Stmt::Break)}),
+                     assign("s", add(var("s"), var("x")))}),
+               assign("s", add(var("s"), mul(lit_real(10), var("x"))))})});
+    Island is =
+        lower(s,
+              {{"x", scalar_in()},
+               {"s", scalar_in()},
+               {"N", int_in()},
+               {"M", int_in()}},
+              {{"x", {0.5}}, {"s", {0}}, {"N", {5}}, {"M", {2}}}, {"s"});
+    const std::string what =
+        runtime_outer ? "inner_break_runtime" : "inner_break";
+    if (!lowered(what, is)) continue;
+    const Run r = run(is, is.inputs(), {1.0});
+    close(what + " value", r.out[0], 22 * 0.5);
+    close(what + " grad", grad_of(is, r, "x"), 22);
+  }
+  // log1m rejects x > 1 the way Stan does.
+  {
+    Stmt s = block({assign("r", fun("log1m", {var("u")}))});
+    Island is = lower(s, {{"u", scalar_in()}, {"r", scalar_in()}},
+                      {{"u", {1.5}}, {"r", {0}}}, {"r"});
+    if (lowered("log1m_domain", is))
+      expect_true("log1m(1.5) throws", throws<std::domain_error>([&] {
+                    run(is, is.inputs(), {1.0});
+                  }));
+  }
+}
+
+// --- callbacks
+
+FunDef oscillator() {
+  // vector f(real t, vector y, real theta) { return [y[2], -theta * y[1]]'; }
+  FunDef f;
+  f.name = "osc";
+  f.arg_names = {"t", "y", "theta"};
+  f.arg_views = {kReal, kVec, kReal};
+  f.arg_data_only = {true, false, false};
+  f.results = {kVec};
+  Expr row = fun("FnMakeRowVec",
+                 {index(var("y", kVec), {single(lit_int(2))}),
+                  mul(fun("PMinus__", {var("theta")}),
+                      index(var("y", kVec), {single(lit_int(1))}))},
+                 kRowVec, Expr::Lib::Internal);
+  f.body = {ret(fun("transpose", {row}, kVec))};
+  return f;
+}
+
+void test_ode_callback() {
+  const FunDef f = oscillator();
+  const FunMap funs{{"osc", &f}};
+  std::vector<CallbackArg> args(1);
+  args[0].is_param = true;
+  args[0].len = 1;
+  const LowerResult res = compile_ode_callback(f, funs, 2, args);
+  if (!res.ok) {
+    ++failures;
+    std::printf("FAIL ode callback refused: %s\n", res.why.c_str());
+    return;
+  }
+  expect_true("ode multi_sweep", res.program->multi_sweep);
+  StanLirRunner r(res.program, false);
+  // inputs: t, y[2], theta
+  const std::vector<double> in{0.25, 0.7, -1.3, 2.5};
+  std::vector<double> out(2), jac(2 * 4);
+  r.callback_jacobian(in.data(), out.data(), jac.data());
+  close("ode f0", out[0], -1.3);
+  close("ode f1", out[1], -2.5 * 0.7);
+  const double want[2][4] = {{0, 0, 1, 0}, {0, -2.5, 0, -0.7}};
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 4; ++j)
+      close("ode jac[" + std::to_string(i) + "][" + std::to_string(j) + "]",
+            jac[(size_t)(i * 4 + j)], want[i][j]);
+  // Non-destructive: the same seed twice gives the same row.
+  std::vector<double> g1(4), g2(4);
+  const double seed[2] = {0.3, -0.9};
+  r.callback_backward(seed, g1.data());
+  r.callback_backward(seed, g2.data());
+  for (int j = 0; j < 4; ++j) expect_eq("ode sweep repeat", g1[j], g2[j]);
+}
+
+void test_dae_algebra_quadrature() {
+  // DAE residual r(t, y, yp, k) = yp + k * y.
+  FunDef dae;
+  dae.name = "res";
+  dae.arg_names = {"t", "y", "yp", "k"};
+  dae.arg_views = {kReal, kVec, kVec, kReal};
+  dae.results = {kVec};
+  dae.body = {
+      ret(add(var("yp", kVec), mul(var("k"), var("y", kVec), kVec), kVec))};
+  // Algebra f(t, x, theta) = x - theta (theta a vector), with the leading time.
+  FunDef alg;
+  alg.name = "alg";
+  alg.arg_names = {"t", "x", "theta"};
+  alg.arg_views = {kReal, kVec, kVec};
+  alg.results = {kVec};
+  alg.body = {ret(sub(var("x", kVec), var("theta", kVec), kVec))};
+  // Integrand g(x, xc, theta) = x * exp(-theta * x).
+  FunDef quad;
+  quad.name = "g";
+  quad.arg_names = {"x", "xc", "theta"};
+  quad.arg_views = {kReal, kReal, kReal};
+  quad.results = {kReal};
+  quad.body = {ret(mul(
+      var("x"), fun("exp", {mul(fun("PMinus__", {var("theta")}), var("x"))})))};
+  const FunMap funs{{"res", &dae}, {"alg", &alg}, {"g", &quad}};
+  {
+    std::vector<CallbackArg> args(1);
+    args[0].is_param = true;
+    args[0].len = 1;
+    const LowerResult res = compile_dae_callback(dae, funs, 2, args);
+    if (!res.ok) {
+      ++failures;
+      std::printf("FAIL dae refused: %s\n", res.why.c_str());
+    } else {
+      StanLirRunner r(res.program, false);
+      // t, y[2], yp[2], k
+      const std::vector<double> in{0, 1.5, -2, 0.25, 0.5, 3};
+      std::vector<double> out(2), jac(12);
+      r.callback_jacobian(in.data(), out.data(), jac.data());
+      close("dae r0", out[0], 0.25 + 4.5);
+      close("dae r1", out[1], 0.5 - 6);
+      const double want[2][6] = {{0, 3, 0, 1, 0, 1.5}, {0, 0, 3, 0, 1, -2}};
+      for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 6; ++j)
+          close("dae jac", jac[(size_t)(i * 6 + j)], want[i][j]);
+    }
+  }
+  {
+    std::vector<CallbackArg> args(1);
+    args[0].is_param = true;
+    args[0].len = 2;
+    const LowerResult res = compile_algebra_callback(alg, funs, 2, args);
+    if (!res.ok) {
+      ++failures;
+      std::printf("FAIL algebra refused: %s\n", res.why.c_str());
+    } else {
+      StanLirRunner r(res.program, false);
+      const std::vector<double> in{0, 1, 2, 0.5, 0.25};
+      std::vector<double> out(2), jac(10);
+      r.callback_jacobian(in.data(), out.data(), jac.data());
+      close("algebra f0", out[0], 0.5);
+      const double want[2][5] = {{0, 1, 0, -1, 0}, {0, 0, 1, 0, -1}};
+      for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 5; ++j)
+          close("algebra jac", jac[(size_t)(i * 5 + j)], want[i][j]);
+    }
+  }
+  {
+    std::vector<CallbackArg> args(1);
+    args[0].is_param = true;
+    args[0].len = 1;
+    const LowerResult res = compile_quadrature_callback(quad, funs, args);
+    if (!res.ok) {
+      ++failures;
+      std::printf("FAIL quadrature refused: %s\n", res.why.c_str());
+    } else {
+      StanLirRunner r(res.program, false);
+      const double x = 0.8, th = 1.25;
+      const std::vector<double> in{x, 0.0, th};
+      std::vector<double> out(1), jac(3);
+      r.callback_jacobian(in.data(), out.data(), jac.data());
+      close("integrand", out[0], x * std::exp(-th * x));
+      close("integrand d/dtheta", jac[2], -x * x * std::exp(-th * x));
+      expect_eq("integrand d/dx unused", jac[0] + 0.0, 0.0);
+    }
+  }
+}
+
+// A kernel of an outer program runs an inner callback through its own
+// StanLirRunner: the activations share nothing, and the inner reject
+// surfaces as the outer forward's error.
+struct Inner {
+  std::unique_ptr<StanLirRunner> run;
+};
+Inner* inner_of(const KernelCtx& c) {
+  return const_cast<Inner*>(static_cast<const Inner*>(c.udata));
+}
+void inner_forward(KernelCtx& c) {
+  const double in[4] = {0.0, c.in[0].data[0], c.in[0].data[1], c.in[0].data[2]};
+  inner_of(c)->run->callback_forward(in, c.out.data);
+}
+void inner_backward(KernelCtx& c) {
+  Inner* n = inner_of(c);
+  const double in[4] = {0.0, c.in[0].data[0], c.in[0].data[1], c.in[0].data[2]};
+  double f[2], g[4];
+  n->run->callback_forward(in, f);
+  n->run->callback_backward(c.out_adj_vec.data, g);
+  if (c.in_adj[0].data)
+    for (int k = 0; k < 3; ++k) c.in_adj[0].data[k] += g[k + 1];
+}
+
+void test_nested_runner() {
+  FunDef f = oscillator();
+  f.body.insert(
+      f.body.begin(),
+      if_(cmp("Less__", var("theta"), lit_int(0)),
+          {internal("FnReject", {lit_str("theta must be nonnegative")})}));
+  const FunMap funs{{"osc", &f}};
+  std::vector<CallbackArg> args(1);
+  args[0].is_param = true;
+  args[0].len = 1;
+  const LowerResult inner = compile_ode_callback(f, funs, 2, args);
+  if (!inner.ok) {
+    ++failures;
+    std::printf("FAIL nested inner refused: %s\n", inner.why.c_str());
+    return;
+  }
+  auto state = std::make_shared<Inner>();
+  state->run = std::make_unique<StanLirRunner>(inner.program, false);
+  // outer: p = (y1, y2, theta); target += f[1] + 2 f[2], f = osc(0, y, theta)
+  auto m = std::make_shared<Module>();
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId p = b.param(Type::vec(3));
+  KernelSite site;
+  site.forward = inner_forward;
+  site.backward = inner_backward;
+  site.n_in = 1;
+  site.udata = std::shared_ptr<const void>(state, state.get());
+  const ValueId fv = b.call_kernel(b.add_site(site), {p}, {Type::vec(2)})[0];
+  b.target_add(b.binary(BinaryOp::Mul, fv, b.constant_vec({1.0, 2.0})));
+  b.set_results({});
+  auto prog = std::make_shared<StanLirProgram>();
+  prog->plain_fn = fn;
+  prog->ad = build_reverse_ad(*m, fn);
+  prog->ins = {LiveIn{"p", 3, true, true}};
+  prog->module = m;
+  StanLirRunner outer(prog, false);
+  const double good[3] = {0.7, -1.3, 2.5};
+  double g[3];
+  const double lp = outer.forward(good, nullptr);
+  outer.reverse(nullptr, 1.0, g);
+  close("nested lp", lp, -1.3 + 2 * (-2.5 * 0.7));
+  close("nested d/dy1", g[0], -5.0);
+  close("nested d/dy2", g[1], 1.0);
+  close("nested d/dtheta", g[2], -1.4);
+  const double bad[3] = {0.7, -1.3, -1.0};
+  expect_true("inner reject propagates",
+              throws<std::domain_error>([&] { outer.forward(bad, nullptr); },
+                                        "theta must be nonnegative"));
+  // Both activations work afterwards.
+  close("nested lp after reject", outer.forward(good, nullptr), lp);
+  outer.reverse(nullptr, 1.0, g);
+  close("nested grad after reject", g[2], -1.4);
+  const double in[4] = {0, 1, 2, 3};
+  double fo[2];
+  state->run->callback_forward(in, fo);
+  close("inner alone", fo[1], -3.0);
+}
+
+void test_callback_parity() {
+  // Each body returns [a, b]'; the register program computes the same
+  // values, bit for bit.
+  const auto y1 = [] { return index(var("y", kVec), {single(lit_int(1))}); };
+  const auto y2 = [] { return index(var("y", kVec), {single(lit_int(2))}); };
+  const auto pair = [](Expr a, Expr b) {
+    return fun("transpose",
+               {fun("FnMakeRowVec", {std::move(a), std::move(b)}, kRowVec,
+                    Expr::Lib::Internal)},
+               kVec);
+  };
+  struct Body {
+    const char* name;
+    Expr value;
+    // Stan Math's double overloads of the same body.
+    std::function<std::vector<double>(double, double, double)> want;
+  };
+  std::vector<Body> bodies;
+  namespace sm = stan::math;
+  const auto vec2 = [](double a, double b) {
+    Eigen::VectorXd v(2);
+    v << a, b;
+    return v;
+  };
+  bodies.push_back({"sum_dot",
+                    pair(mul(fun("sum", {var("y", kVec)}), var("theta")),
+                         fun("dot_product", {var("y", kVec), var("y", kVec)})),
+                    [&](double a, double b, double th) {
+                      const Eigen::VectorXd y = vec2(a, b);
+                      return std::vector<double>{sm::sum(y) * th,
+                                                 sm::dot_product(y, y)};
+                    }});
+  bodies.push_back(
+      {"max_lse",
+       pair(fun("max", {var("y", kVec)}), fun("log_sum_exp", {var("y", kVec)})),
+       [&](double a, double b, double) {
+         const Eigen::VectorXd y = vec2(a, b);
+         return std::vector<double>{sm::max(y), sm::log_sum_exp(y)};
+       }});
+  bodies.push_back({"fma_pow",
+                    pair(fun("fma", {y1(), var("theta"), y2()}),
+                         fun("pow", {y1(), lit_real(2.5)})),
+                    [](double a, double b, double th) {
+                      return std::vector<double>{sm::fma(a, th, b),
+                                                 sm::pow(a, 2.5)};
+                    }});
+  bodies.push_back({"lgamma_exp",
+                    pair(fun("lgamma", {add(var("theta"), y1())}),
+                         fun("exp", {fun("PMinus__", {y2()})})),
+                    [](double a, double b, double th) {
+                      return std::vector<double>{sm::lgamma(th + a),
+                                                 sm::exp(-b)};
+                    }});
+  bodies.push_back({"mix_log1m",
+                    pair(fun("log_mix", {lit_real(0.3), y1(), y2()}),
+                         fun("log1m", {fun("inv_logit", {y1()})})),
+                    [](double a, double b, double) {
+                      return std::vector<double>{sm::log_mix(0.3, a, b),
+                                                 sm::log1m(sm::inv_logit(a))};
+                    }});
+  for (const Body& body : bodies) {
+    FunDef f;
+    f.name = "rhs";
+    f.arg_names = {"t", "y", "theta"};
+    f.arg_views = {kReal, kVec, kReal};
+    f.arg_data_only = {true, false, false};
+    f.results = {kVec};
+    f.body = {ret(body.value)};
+    const FunMap funs{{"rhs", &f}};
+    std::vector<CallbackArg> args(1);
+    args[0].is_param = true;
+    args[0].len = 1;
+    const LowerResult res = compile_ode_callback(f, funs, 2, args);
+    if (!res.ok) {
+      ++failures;
+      std::printf("FAIL parity %s refused: %s\n", body.name, res.why.c_str());
+      continue;
+    }
+    StanLirRunner r(res.program, false);
+    for (const double th : {0.75, 2.0}) {
+      const std::vector<double> in{0.5, 1.25, -0.375, th};
+      std::vector<double> out(2), jac(8);
+      r.callback_jacobian(in.data(), out.data(), jac.data());
+      const std::vector<double> lout = body.want(in[1], in[2], th);
+      for (int k = 0; k < 2; ++k)
+        expect_eq(
+            std::string("parity ") + body.name + "[" + std::to_string(k) + "]",
+            out[(size_t)k], lout[(size_t)k]);
+      // The forward-only path agrees with the forward of the AD pair.
+      std::vector<double> vals(2);
+      r.forward_values(in.data(), vals.data());
+      for (int k = 0; k < 2; ++k)
+        expect_eq(std::string("values ") + body.name, vals[(size_t)k],
+                  out[(size_t)k]);
+    }
+  }
+}
+
+void test_direct_and_mask() {
+  // The oscillator rounds as its var overload does; fmax does not qualify.
+  {
+    const FunDef f = oscillator();
+    const FunMap funs{{"osc", &f}};
+    std::vector<CallbackArg> args(1);
+    args[0].is_param = true;
+    args[0].len = 1;
+    const LowerResult res = compile_ode_callback(f, funs, 2, args);
+    std::string why;
+    expect_true("oscillator is exact",
+                res.ok && exact_direct_callback(*res.program, &why));
+    FunDef g = oscillator();
+    g.body = {
+        ret(fun("transpose",
+                {fun("FnMakeRowVec",
+                     {fun("fmax", {index(var("y", kVec), {single(lit_int(1))}),
+                                   var("theta")}),
+                      index(var("y", kVec), {single(lit_int(2))})},
+                     kRowVec, Expr::Lib::Internal)},
+                kVec))};
+    const FunMap gfuns{{"osc", &g}};
+    const LowerResult rg = compile_ode_callback(g, gfuns, 2, args);
+    expect_true("fmax lowers", rg.ok);
+    if (rg.ok) {
+      expect_true("fmax is not exact",
+                  !exact_direct_callback(*rg.program, &why));
+      expect_true("the reason is named", !why.empty());
+    }
+  }
+  // d = dot(a, b) with the second input's adjoint masked off.
+  {
+    GraphRunSpec spec;
+    spec.slot_len = {3, 3, 1};
+    spec.live_in = {0, 1};
+    spec.live_out = {2};
+    GraphRunOp op;
+    op.opcode = OP_DOT;
+    op.in = {0, 1};
+    op.out = 2;
+    op.adjoint_mask = 0x1;
+    spec.ops = {op};
+    const LowerResult res = lower_graph_run(spec);
+    if (!res.ok) {
+      ++failures;
+      std::printf("FAIL masked graph run refused: %s\n", res.why.c_str());
+      return;
+    }
+    StanLirRunner r(res.program, false);
+    const double in[6] = {1, 2, 3, 4, 5, 6};
+    double d = 0, g[6];
+    const double seed = 1;
+    r.forward(in, &d);
+    r.reverse(&seed, 0.0, g);
+    close("masked dot", d, 32);
+    for (int k = 0; k < 3; ++k) close("masked grad a", g[k], in[3 + k]);
+    for (int k = 3; k < 6; ++k) expect_eq("masked grad b", g[k] + 0.0, 0.0);
+  }
+}
+
+// --- the runner seam
+
+void test_reentrant_runners() {
+  // Two activations of one program interleave without sharing a frame, and
+  // an exception in one leaves the other's tape intact.
+  Stmt s = block({if_(cmp("Less__", var("x"), lit_int(0)),
+                      {internal("FnReject", {lit_str("negative")})}),
+                  assign("y", mul(var("x"), fun("exp", {var("x")})))});
+  Island is = lower(s, {{"x", scalar_in()}, {"y", scalar_in()}},
+                    {{"x", {0}}, {"y", {0}}}, {"y"});
+  if (!lowered("reentrant", is)) return;
+  StanLirRunner a(is.res.program, false), b(is.res.program, false);
+  double xa = 0.5, xb = 1.5, ya = 0, yb = 0, ga = 0, gb = 0;
+  const double seed = 1.0;
+  a.forward(&xa, &ya);
+  b.forward(&xb, &yb);
+  double bad = -1, ybad = 0;
+  StanLirRunner c(is.res.program, false);
+  expect_true(
+      "nested activation throws",
+      throws<std::domain_error>([&] { c.forward(&bad, &ybad); }, "negative"));
+  b.reverse(&seed, 0.0, &gb);
+  a.reverse(&seed, 0.0, &ga);
+  close("runner a value", ya, 0.5 * std::exp(0.5));
+  close("runner b value", yb, 1.5 * std::exp(1.5));
+  close("runner a grad", ga, (1 + 0.5) * std::exp(0.5));
+  close("runner b grad", gb, (1 + 1.5) * std::exp(1.5));
+  // The runner that threw runs again normally.
+  double xc = 2.0, yc = 0, gc = 0;
+  c.forward(&xc, &yc);
+  c.reverse(&seed, 0.0, &gc);
+  close("runner c after throw", gc, 3 * std::exp(2.0));
+}
+
+void test_graph_run() {
+  // Two graph kernels in a row: d = dot(v, v); the run's live-out.
+  GraphRunSpec spec;
+  spec.slot_len = {3, 1};
+  spec.live_in = {0};
+  spec.live_out = {1};
+  GraphRunOp op;
+  op.opcode = OP_DOT;
+  op.in = {0, 0};
+  op.out = 1;
+  spec.ops = {op};
+  const LowerResult res = lower_graph_run(spec);
+  if (!res.ok) {
+    ++failures;
+    std::printf("FAIL graph run refused: %s\n", res.why.c_str());
+    return;
+  }
+  StanLirRunner r(res.program, false);
+  const double v[3] = {1, 2, 3};
+  double d = 0, g[3];
+  const double seed = 1;
+  r.forward(v, &d);
+  r.reverse(&seed, 0.0, g);
+  close("graph run value", d, 14);
+  for (int k = 0; k < 3; ++k) close("graph run grad", g[k], 2 * v[k]);
+}
+
+}  // namespace
+
+int main() {
+  const std::pair<const char*, void (*)()> cases[] = {
+      {"if_else", test_if_else},
+      {"reads_before_write", test_reads_before_write},
+      {"special_functions", test_special_functions},
+      {"densities", test_densities},
+      {"transforms_extrema", test_transforms_extrema},
+      {"more_review", test_more_review},
+      {"loops", test_loops},
+      {"break_continue", test_break_continue},
+      {"function_return", test_function_return},
+      {"target_messages", test_target_messages},
+      {"indexing", test_indexing},
+      {"kernels", test_kernels},
+      {"static_var", test_static_var},
+      {"refusals", test_refusals},
+      {"ode_callback", test_ode_callback},
+      {"dae_algebra_quadrature", test_dae_algebra_quadrature},
+      {"nested_runner", test_nested_runner},
+      {"callback_parity", test_callback_parity},
+      {"direct_and_mask", test_direct_and_mask},
+      {"reentrant_runners", test_reentrant_runners},
+      {"graph_run", test_graph_run},
+  };
+  for (const auto& c : cases) {
+    const int before = failures;
+    try {
+      c.second();
+    } catch (const std::exception& e) {
+      ++failures;
+      std::printf("FAIL %s threw: %s\n", c.first, e.what());
+    }
+    std::printf("%s %s\n", failures == before ? "ok" : "FAILED", c.first);
+  }
+  return finish("test_stanlir_lower");
+}

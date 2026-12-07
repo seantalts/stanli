@@ -28,6 +28,7 @@
 #include <stan/math.hpp>
 
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -543,22 +544,30 @@ static void test_extrema_pass_barrier() {
   exact &= ex.value_ptr(final)[0] == (kLanes / 2) * (wants[0] + wants[1]);
   expect("standalone extrema keep pinned Stan Math values", exact);
 
-  // A distinct all-scalar graph makes the island guard diagnostic.  With
-  // EXTREMA explicitly refused, each ADD run has length one and is below the
-  // carving threshold.  Removing only that refusal admits the whole 80-op
-  // chain and produces an island.
-  Graph island_graph;
-  const int island_input = island_graph.add_slot(7, true);
-  int accumulator = island_graph.add_slot(1, true);
-  for (int lane = 0; lane < kLanes; ++lane) {
-    const int extreme = island_graph.add_slot(1, false);
-    island_graph.add_op(OP_EXTREMA_VEC, {island_input}, extreme);
-    island_graph.ops.back().variant = static_cast<uint8_t>(lane & 1);
-    const int next = island_graph.add_slot(1, false);
-    island_graph.add_op(OP_ADD, {accumulator, extreme}, next);
-    accumulator = next;
-  }
-  island_graph.result_slot = accumulator;
+  // A distinct all-scalar chain of extrema and adds. The old register
+  // machine had no extrema instruction, so the carver refused the opcode;
+  // an outlined run now calls each op's registered kernel, which for
+  // EXTREMA has a backward. The whole 80-op chain therefore becomes one
+  // island, and it must give the uncarved chain's values and gradient bit
+  // for bit.
+  const auto extrema_chain = [&](int* last) {
+    Graph chain;
+    const int input = chain.add_slot(7, true);
+    int acc = chain.add_slot(1, true);
+    for (int lane = 0; lane < kLanes; ++lane) {
+      const int extreme = chain.add_slot(1, false);
+      chain.add_op(OP_EXTREMA_VEC, {input}, extreme);
+      chain.ops.back().variant = static_cast<uint8_t>(lane & 1);
+      const int next = chain.add_slot(1, false);
+      chain.add_op(OP_ADD, {acc, extreme}, next);
+      acc = next;
+    }
+    chain.result_slot = acc;
+    *last = acc;
+    return chain;
+  };
+  int accumulator = -1;
+  Graph island_graph = extrema_chain(&accumulator);
   Fills island_fills;
   std::vector<int> island_terms;
   std::vector<int> island_roots{accumulator};
@@ -569,17 +578,32 @@ static void test_extrema_pass_barrier() {
     scalar_extrema += op.opcode == OP_EXTREMA_VEC;
     scalar_adds += op.opcode == OP_ADD;
   }
-  expect(
-      "extrema splits otherwise island-eligible scalar chain",
-      scalar_islands == 0 && scalar_extrema == kLanes && scalar_adds == kLanes);
+#ifndef STANLI_NO_DEBUG_SWITCHES
+  expect("the extrema chain outlines into one island",
+         scalar_islands == 1 && scalar_extrema == 0 && scalar_adds == 0);
+#else
+  (void)scalar_islands;
+  (void)scalar_extrema;
+  (void)scalar_adds;
+#endif
 
+  int plain_accumulator = -1;
   Executor island_ex(std::move(island_graph));
-  for (int i = 0; i < 7; ++i) island_ex.params_data()[i] = values[i];
-  island_ex.params_data()[7] = 0.25;
+  Executor plain_ex(extrema_chain(&plain_accumulator));
+  const double point[] = {0.0, -0.0, 7.0, -11.0, 7.0, -3.0, -11.0, 0.25};
+  for (int i = 0; i < 8; ++i)
+    island_ex.params_data()[i] = plain_ex.params_data()[i] = point[i];
   island_ex.run_forward_only();
-  expect("split scalar chain preserves extrema values",
+  expect("the outlined chain keeps the pinned extrema values",
          island_ex.value_ptr(accumulator)[0] ==
              0.25 + (kLanes / 2) * (wants[0] + wants[1]));
+  std::vector<double> island_grad(8), plain_grad(8);
+  const double island_lp = island_ex.gradient(island_grad.data());
+  const double plain_lp = plain_ex.gradient(plain_grad.data());
+  expect("the outlined chain matches the uncarved chain bit for bit",
+         std::memcmp(&island_lp, &plain_lp, sizeof(double)) == 0 &&
+             std::memcmp(island_grad.data(), plain_grad.data(),
+                         sizeof(double) * island_grad.size()) == 0);
 }
 
 int main() {

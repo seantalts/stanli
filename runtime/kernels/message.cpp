@@ -22,7 +22,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 #include <stanli/rejection.hpp>
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
 #include <stanli/structured_check.hpp>
 
 #include <stan/math/prim/err/check_cholesky_factor.hpp>

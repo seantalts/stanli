@@ -1,10 +1,8 @@
 #include <stanli/graph_print.hpp>
 
-#include <stanli/adjoint.hpp>
 #include <stanli/island.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/program.hpp>
-#include <stanli/program_density.hpp>
+#include <stanli/stanlir.hpp>
 
 #include <algorithm>
 #include <cstdarg>
@@ -58,121 +56,60 @@ void append_slot_list(std::string& out, const char* label,
   out += '\n';
 }
 
-void print_instr(std::string& out, const Program& p, size_t i,
-                 const Program::Instr& I) {
-  appendf(out, "  %3zu  %-9s", i, program_code_spec(I.code).name);
-  switch (I.code) {
-    case Program::CONST:
-      appendf(out, " r%d <- pool[%d] (=%g)", I.dst, I.a, p.pool[(size_t)I.a]);
-      break;
-    case Program::FILL:
-      appendf(out, " r%d..r%d <- repeat(pool[%d]=%g)", I.dst, I.dst + I.len - 1,
-              I.a, p.pool[(size_t)I.a]);
-      break;
-    case Program::CONSTR:
-      appendf(out, " r%d..r%d <- pool[%d..] (=", I.dst, I.dst + I.len - 1, I.a);
-      for (int k = 0; k < I.len; ++k)
-        appendf(out, "%s%g", k ? "," : "", p.pool[(size_t)(I.a + k)]);
-      appendf(out, ")");
-      break;
-    case Program::JZ:
-      appendf(out, " if r%d == 0 goto %d", I.a, I.dst);
-      break;
-    case Program::JMP:
-      appendf(out, " goto %d", I.dst);
-      break;
-    case Program::MOVR:
-      appendf(out, " r%d..r%d <- r%d..r%d", I.dst, I.dst + I.len - 1, I.a,
-              I.a + I.len - 1);
-      break;
-    case Program::DOT:
-      appendf(out, " r%d <- dot(r%d.., r%d.., len %d)", I.dst, I.a, I.b, I.len);
-      break;
-    case Program::DENSITY:
-      appendf(out, " r%d <- %s(r%d, r%d, r%d)", I.dst,
-              program_density_name(I.len), I.a, I.b, I.c);
-      break;
-    case Program::CALL: {
-      const Program::Call& c = p.calls[(size_t)I.a];
-      appendf(out, " %s(", opcode_name(c.opcode));
-      for (int k = 0; k < c.n_in; ++k)
-        appendf(out, "%sr%d[len %d]", k ? ", " : "", c.in[k], c.in_len[k]);
-      appendf(out, ") -> r%d[len %d], input adjoints 0x%x", c.out, c.out_len,
-              (unsigned)(c.input_adjoint_mask & ((1u << c.n_in) - 1)));
-      if (c.scratch_len)
-        appendf(out, ", scratch r%d[len %d]", c.scratch, c.scratch_len);
-      else
-        appendf(out, ", no scratch");
-      break;
-    }
-    default:
-      appendf(out, " r%d <- r%d", I.dst, I.a);
-      const bool ternary = I.code == Program::LOG_MIX || I.code == Program::FMA;
-      if ((I.code >= Program::ADD && I.code <= Program::FMIN) ||
-          (I.code >= Program::GT && I.code <= Program::NE) ||
-          I.code == Program::LSE2 || I.code == Program::LMULTIPLY || ternary)
-        appendf(out, ", r%d", I.b);
-      if (ternary) appendf(out, ", r%d", I.c);
-      if (I.len) appendf(out, " (len %d)", I.len);
+const char* op_kind_name(ir::OpKind kind) {
+  static const char* const names[] = {
+      "const",         "arg",           "unary",          "binary",
+      "ternary",       "cmp",           "select",         "cast",
+      "extract",       "insert",        "gather",         "scatter_add",
+      "broadcast",     "reshape",       "concat",         "reduce",
+      "call_kernel",   "for",           "while",          "if",
+      "yield",         "target_add",    "reject",         "fatal_error",
+      "print",         "rng",           "tape_push_f64",  "tape_pop_f64",
+      "tape_push_bit", "tape_pop_bit",  "tape_push_trip", "tape_pop_trip",
+      "tape_read_f64", "tape_read_bit", "tape_read_trip", "adj_accum",
+      "adj_zero",      "adj_read",      "copy",           "check_index"};
+  static_assert(sizeof(names) / sizeof(names[0]) ==
+                    static_cast<size_t>(ir::OpKind::Count_),
+                "op_kind_name covers every OpKind");
+  const auto k = static_cast<size_t>(kind);
+  return k < sizeof(names) / sizeof(names[0]) ? names[k] : "?";
+}
+
+void print_region(std::string& out, const ir::Module& m, uint32_t region,
+                  int depth) {
+  const ir::Region& r = m.regions[region];
+  for (uint32_t oi : r.ops) {
+    const ir::Op& op = m.ops[oi];
+    appendf(out, "  %*s%-13s", 2 * depth, "", op_kind_name(op.kind));
+    for (int k = 0; k < op.n_out; ++k)
+      appendf(out, "%sv%u", k ? "," : " ", m.out(op, k).v);
+    if (op.n_out) appendf(out, " <-");
+    for (int k = 0; k < op.n_in; ++k) appendf(out, " v%u", m.in(op, k).v);
+    if (op.sub) appendf(out, " sub=%u", (unsigned)op.sub);
+    if (op.law) appendf(out, " law=%u", (unsigned)op.law);
+    if (op.kind == ir::OpKind::CallKernel && op.aux < m.sites.size())
+      appendf(out, " %s", opcode_name(m.sites[op.aux].opcode));
+    else if (op.aux)
+      appendf(out, " aux=%u", op.aux);
+    out += '\n';
+    for (int k = 0; k < op.n_regions; ++k)
+      print_region(out, m, op.first_region + (uint32_t)k, depth + 1);
   }
-  out += '\n';
 }
 
 void print_island_body(std::string& out, const Graph& g, size_t u, int n) {
   const Op& op = g.ops[u];
-  const auto& p = *static_cast<const IslandProg*>(op.udata);
-  appendf(out,
-          "\n== island %d (graph op %zu): %zu instrs, %d regs, "
-          "%zu calls, adjoint %zu instrs, native_adj=%d\n",
-          n, u, p.code.size(), p.n_regs, p.calls.size(), p.adj.code.size(),
-          (int)p.native_adj);
-  appendf(out, "  live-ins:");
-  for (size_t k = 0; k < p.ins.size(); ++k) {
-    // Past Op::in's six descriptors, live-ins share a packed one.
-    const int input = p.ins[k].input >= 0 ? p.ins[k].input : (int)k;
-    const int slot =
-        (input >= 0 && input < op.n_in && input < 6) ? op.in[input] : -1;
-    appendf(out, " slot%d->r%d[len %d]", slot, p.ins[k].reg, p.ins[k].len);
-  }
-  appendf(out, "\n  live-outs (out_regs):");
-  for (int r : p.out_regs) appendf(out, " r%d", r);
-  appendf(out, "\n\n  FORWARD:\n");
-  for (size_t i = 0; i < p.code.size(); ++i) print_instr(out, p, i, p.code[i]);
-  // The execution form (Program::RUN) is not in the canonical listing.
-  for (size_t i = 0; i < p.fast.size(); ++i) {
-    const Program::Instr& I = p.fast[i];
-    if (I.code != Program::RUN) continue;
-    appendf(out, "  runs: fwd pc=%zu n=%d %s step=%u%s\n", i, I.c,
-            program_code_spec(static_cast<Program::Code>(I.sub)).name,
-            (unsigned)(I.bcast & 7u),
-            (I.bcast & kRunLocalDstA) ? " local" : "");
-  }
-  if (p.adj.code.empty()) return;
-  appendf(out,
-          "\n  ADJOINT (reverse order; dst/a/b/c are adjoint cells, "
-          "va/vb/vc/vd are value registers):\n");
-  for (size_t s = 0; s < p.adj.segments.size(); ++s) {
-    const auto& segment = p.adj.segments[s];
-    appendf(out, "  when path %zu: adjoint [%d, %d)\n", s, segment.begin,
-            segment.end);
-  }
-  for (size_t i = 0; i < p.adj.code.size(); ++i) {
-    const AdjInstr& A = p.adj.code[i];
-    appendf(out,
-            "  %3zu  %-9s dst=%d a=%d b=%d c=%d | va=%d vb=%d vc=%d "
-            "vd=%d\n",
-            i, program_code_spec(A.code).name, A.dst, A.a, A.b, A.c, A.va, A.vb,
-            A.vc, A.vd);
-  }
-  for (size_t i = 0; i < p.adj.fast.size(); ++i) {
-    const AdjInstr& A = p.adj.fast[i];
-    if (A.code != Program::RUN) continue;
-    appendf(
-        out, "  runs: adj pc=%zu n=%d %s step=0x%x%s\n", i, A.c,
-        program_code_spec(static_cast<Program::Code>(A.sub)).name,
-        (unsigned)(A.mask | ((A.bcast & 15u) << 8)),
-        (A.bcast & (kRunLocalDst | kRunLocalA | kRunLocalB)) ? " local" : "");
-  }
+  const auto& island = *static_cast<const SlrIsland*>(op.udata);
+  const ir::StanLirProgram& p = *island.program;
+  appendf(out, "\n== %s %d (graph op %zu): ",
+          op.opcode == OP_REGION_MAP ? "region map" : "island", n, u);
+  out += describe_island(island);
+  const ir::Module& m = *p.module;
+  const uint32_t fn = p.plain_fn != ir::kNone ? p.plain_fn : p.wa_fn;
+  if (fn == ir::kNone || fn >= m.functions.size()) return;
+  appendf(out, "  BODY (%zu ops, %zu kernel sites):\n", m.ops.size(),
+          m.sites.size());
+  print_region(out, m, m.functions[fn].body, 0);
 }
 
 }  // namespace

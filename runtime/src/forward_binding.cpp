@@ -45,8 +45,6 @@ ForwardFn resolve_forward_fn(const Op& op) {
       !op.dyn_lengths && kernel(op.opcode).forward == canonical_add_n_forward) {
     return pick_add_n_arity(op.n_in);
   }
-  if (op.opcode == OP_ISLAND && op.variant == kIslandCallVariant)
-    return island_calls_fwd;
   return kernel(op.opcode).forward;
 }
 

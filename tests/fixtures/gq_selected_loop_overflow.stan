@@ -15,8 +15,8 @@ generated quantities {
       k += 1;
     }
     if (step > 0) {
-      matrix[1100, 1000] big = rep_matrix(mu, 1100, 1000);
-      draws[n] = big[1, 1] + normal_rng(mu, 1.0);
+      real w = csr_extract_w([[mu]])[1];
+      draws[n] = w + normal_rng(mu, 1.0);
     } else {
       draws[n] = normal_rng(-mu, 1.0);
     }

@@ -18,9 +18,8 @@ Three kinds of file, and the reason each is a header:
   subsystem ([`island.hpp`](island.hpp), [`nuts.hpp`](nuts.hpp), ...)
   declaring what its `.cpp` in `runtime/src/` defines.
 - **Templates that must instantiate in more than one TU.** The MIR
-  interpreter ([`mir_interp.hpp`](mir_interp.hpp)) and the register
-  machine ([`program.hpp`](program.hpp)) are templated on the scalar
-  and run on both `double` and stan-math's `var`; the recording
+  interpreter ([`mir_interp.hpp`](mir_interp.hpp)) is templated on the
+  scalar and runs on both `double` and stan-math's `var`; the recording
   scalar ([`recorder.hpp`](recorder.hpp)) and the X-macro op tables
   ([`optable.hpp`](optable.hpp)) generate code into whichever TU
   includes them. Header-only is not a style choice for these; it is

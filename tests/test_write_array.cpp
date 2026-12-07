@@ -1255,11 +1255,10 @@ stanli::DataMap alternating_y(int n) {
   return data;
 }
 
-// A data-bounded for loop, large enough that one iteration's if/else island
-// alone exceeds mir_prog.hpp's register cap, computes a transformed
-// parameter vector in the model log_prob already retains as OP_LOOP under
-// the default automatic policy. write_array has to retain the same loop
-// rather than fall back to the per-draw interpreter.
+// A large data-bounded for loop with an if/else island in each iteration
+// computes a transformed parameter vector in the model. log_prob already
+// retains it as OP_LOOP under the default automatic policy. write_array has to
+// retain the same loop rather than fall back to the per-draw interpreter.
 void test_write_array_retained_loop() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
   expect_retained_write_array_loop("structured_wa_region", alternating_y(32));
@@ -2046,12 +2045,12 @@ void test_write_array_selected_loop_refused() {
   cross_checked_row(cross, pex, wex, {0.4}, 9, "gq_selected_loop_refused");
 }
 
-// The same shape, but the refused loop's body also declares a
-// register-program-sized local. The whole-loop island fallback then
-// overflows too, and write_array has to fall back to the interpreter for
-// generated quantities specifically rather than raise a compile error.
-// At N=1 the rollback leaves only the parameter's slot, and one of the
-// slots it removed held the graph's first 0.0 constant.
+// The same shape, but the refused loop's body also calls csr_extract_w on
+// a parameter matrix, which StanLIR does not lower. The whole-loop island
+// fallback then fails too, and write_array has to fall back to the interpreter
+// for generated quantities specifically rather than raise a compile error. At
+// N=1 the rollback leaves only the parameter's slot, and one of the slots it
+// removed held the graph's first 0.0 constant.
 void test_write_array_selected_loop_overflow() {
   using namespace stanli;
   const std::string text =
@@ -3694,7 +3693,10 @@ static void expect_reduction_interp(const std::string& text,
 
 // A runtime statement that writes nothing outside itself compiles to an
 // island after the graph's runtime sum, rather than folding the sum.
-static void expect_reduction_island(const std::string& text, const char* what) {
+// `may_vanish`: the region has no effect and no live-out, so lowering may
+// drop it instead of running it as an island.
+static void expect_reduction_island(const std::string& text, const char* what,
+                                    bool may_vanish = false) {
   using namespace stanli;
   const CompiledModel cm = compile_model(text, reduction_data());
   int sums = 0, islands = 0;
@@ -3703,9 +3705,13 @@ static void expect_reduction_island(const std::string& text, const char* what) {
       sums += op.opcode == OP_SUM_VEC;
       islands += op.opcode == OP_ISLAND;
     }
-  if (!cm.write_array || cm.write_array->interp || sums != 1 || islands != 1) {
+  if (!cm.write_array || cm.write_array->interp || sums != 1 ||
+      !(islands == 1 || (may_vanish && islands == 0))) {
     ++failures;
-    std::printf("FAIL %s: sums %d, islands %d\n", what, sums, islands);
+    std::printf("FAIL %s: sums %d, islands %d, fallback [%s]\n", what, sums,
+                islands,
+                cm.write_array ? cm.write_array->truncated.value_or("").c_str()
+                               : "no write_array");
   }
 }
 
@@ -4290,7 +4296,8 @@ void test_runtime_int_sum_is_not_compile_time() {
   loop.upper = total;
   loop.body = {pw::block({pw::skip()})};
   expect_reduction_island(after_total(loop),
-                          "unused runtime loop runs as an island");
+                          "unused runtime loop runs as an island or vanishes",
+                          true);
 
   mir::Stmt condition;
   condition.kind = mir::Stmt::IfElse;

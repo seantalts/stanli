@@ -6,7 +6,7 @@
 #include <stanli/builtin_registry.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
 
 #include <stan/math.hpp>
 
@@ -845,7 +845,7 @@ void test_program_call_var_replay() {
     const int32_t y_len = static_cast<int32_t>(d.y.size());
     const int32_t p_len = static_cast<int32_t>(packed.size());
 
-    Program::Call call;
+    KernelCall call;
     call.opcode = OP_GAUSSIAN_DLM_OBS_LPDF;
     call.variant = 0;
     call.input_adjoint_mask = 3u;

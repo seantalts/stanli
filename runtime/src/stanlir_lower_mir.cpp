@@ -1,0 +1,5106 @@
+// MIR -> StanLIR (stanlir_lower_mir.hpp).
+//
+// Values. Every MIR value lowers to one StanLIR value: a language scalar to
+// a rank-0 value (I32 for an int, F64 for a real), and every container to a
+// rank-1 F64 vector in graph storage order (arrays outer-major, matrix
+// leaves column-major). Integer containers hold exact integers as F64, as
+// graph slots do. A value can also be known at compile time; it then has no
+// StanLIR value until an op needs one, and each use materializes its own
+// constant in the current region, so a constant never escapes the region
+// that defines it.
+//
+// Environment. Names live in a stack of scopes. Scope 0 holds the caller's
+// names (live-ins, and outer locals that the region assigns); an inlined
+// function starts a frame that sees only its own scopes. Control-flow flags
+// (break, continue, return) are I32 pseudo-names in the same scopes, so the
+// If and loop merges carry them like any other variable.
+#include <stanli/stanlir_lower_mir.hpp>
+
+#include <stanli/assign_size.hpp>
+#include <stanli/builtin_registry.hpp>
+#include <stanli/callable_transform.hpp>
+#include <stanli/callback.hpp>
+#include <stanli/graph.hpp>
+#include <stanli/density_registry.hpp>
+#include <stanli/extrema_grouping.hpp>
+#include <tuple>
+#include <stanli/function_registry.hpp>
+#include <stanli/int_arith.hpp>
+#include <stanli/rng_family.hpp>
+#include <stanli/message.hpp>
+#include <stanli/mir_message.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/pairwise_sum.hpp>
+
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace stanli {
+namespace ir {
+namespace {
+
+// A construct outside what this lowerer covers. The caller keeps its other
+// path; nothing about the model is wrong.
+struct Refuse {
+  std::string why;
+};
+[[noreturn]] void refuse(std::string why) { throw Refuse{std::move(why)}; }
+
+// The first whole assignment to a container whose size is not known yet:
+// an outer name of deferred size (MirIslandOptions::deferred_outer), or a
+// local the region declares with size zero, as stanc3 declares an inlined
+// function's return value. Slots do not resize, so the region is lowered
+// again with the name declared at this shape, which then holds on every
+// path, as the graph lowering adopts it.
+struct AdoptShape {
+  std::string name;
+  OuterValue view;
+  bool local = false;
+};
+
+// Loops with known bounds unroll up to this many trips (each copy then has
+// static extents); longer loops become one StanLIR For.
+constexpr int64_t kUnrollMax = 256;
+// A region refused with that limit (most often because a rolled body needs
+// the loop variable as a compile-time integer: an integer outcome, a size
+// or a static index) is lowered again with loops unrolled up to this many
+// trips, as the register programs that preceded StanLIR did.
+constexpr int64_t kUnrollRetryMax = 1 << 16;
+// A loop whose body may break or return under runtime control unrolls only
+// this far: every copy nests inside an If on the flags.
+constexpr int64_t kUnrollFlagsMax = 32;
+constexpr int kInlineDepthMax = 32;
+
+size_t leaf_rank(ViewKind leaf) {
+  if (leaf == ViewKind::Matrix) return 2;
+  if (leaf == ViewKind::Vector || leaf == ViewKind::RowVector) return 1;
+  return 0;
+}
+
+ViewKind leaf_of_base(const std::string& base) {
+  if (base == "SVector") return ViewKind::Vector;
+  if (base == "SRowVector") return ViewKind::RowVector;
+  if (base == "SMatrix") return ViewKind::Matrix;
+  return ViewKind::Flat;
+}
+
+ViewKind leaf_of_unsized(mir::UnsizedLeaf leaf) {
+  switch (leaf) {
+    case mir::UnsizedLeaf::Vector:
+      return ViewKind::Vector;
+    case mir::UnsizedLeaf::RowVector:
+      return ViewKind::RowVector;
+    case mir::UnsizedLeaf::Matrix:
+      return ViewKind::Matrix;
+    default:
+      return ViewKind::Flat;
+  }
+}
+
+struct Val {
+  ValueId v;
+  ViewKind kind = ViewKind::Flat;
+  ViewKind leaf = ViewKind::Flat;
+  int64_t len = 1;
+  int64_t rows = 0, cols = 0;
+  // Arrays: the outer extents, then the leaf's (the register-program Range
+  // convention).
+  std::vector<int64_t> dims;
+  bool is_int = false;
+  // The value is known at compile time: kv holds it in storage order.
+  bool known = false;
+  std::vector<double> kv;
+
+  bool scalar() const { return kind == ViewKind::Flat; }
+  size_t array_depth() const {
+    return kind == ViewKind::Array ? dims.size() - leaf_rank(leaf) : 0;
+  }
+};
+
+Val val_of(const OuterValue& ov) {
+  Val v;
+  v.kind = ov.kind;
+  v.leaf = ov.leaf;
+  v.len = ov.len;
+  v.rows = ov.rows;
+  v.cols = ov.cols;
+  v.dims = ov.dims;
+  if (v.kind == ViewKind::Array && v.dims.empty()) v.dims = {v.len};
+  v.is_int = ov.is_int;
+  return v;
+}
+
+// The shape of a value as the caller sees it.
+OuterValue outer_of(const Val& v) {
+  OuterValue o;
+  o.kind = v.kind;
+  o.leaf = v.leaf;
+  o.len = v.scalar() ? 1 : v.len;
+  o.rows = v.rows;
+  o.cols = v.cols;
+  o.dims = v.dims;
+  o.is_int = v.is_int;
+  return o;
+}
+
+Val known_scalar(double x, bool is_int) {
+  Val r;
+  r.is_int = is_int;
+  r.known = true;
+  r.kv = {x};
+  return r;
+}
+
+// A declared variable before its first assignment: NaN, or INT_MIN for an
+// int, as Stan initializes it.
+Val filler(Val shape) {
+  shape.v = ValueId{};
+  shape.known = true;
+  shape.kv.assign(shape.scalar() ? 1 : (size_t)shape.len,
+                  shape.is_int ? (double)INT_MIN
+                               : std::numeric_limits<double>::quiet_NaN());
+  return shape;
+}
+
+// An array's extents; a caller may describe a one-dimensional array by its
+// length alone.
+std::vector<int64_t> array_dims(const Val& v) {
+  if (v.kind == ViewKind::Array && v.dims.empty()) return {v.len};
+  return v.dims;
+}
+
+// The extents stan::model::assign compares: the array extents, then the
+// leaf's (none for a scalar, the length for a vector, rows and columns for a
+// matrix).
+std::vector<int64_t> assign_dims(const Val& v) {
+  switch (v.kind) {
+    case ViewKind::Array:
+      return array_dims(v);
+    case ViewKind::Matrix:
+      return {v.rows, v.cols};
+    case ViewKind::Vector:
+    case ViewKind::RowVector:
+      return {v.len};
+    case ViewKind::Flat:
+      break;
+  }
+  return {};
+}
+
+// CmdStan's message for a whole assignment of `src` to `dst`, or "" where
+// the sizes agree or the message is not reproduced.
+std::string whole_assign_message(const std::string& name, const Val& dst,
+                                 const Val& src) {
+  const ViewKind leaf = dst.kind == ViewKind::Array ? dst.leaf : dst.kind;
+  const AssignLeaf assign_leaf = leaf == ViewKind::Matrix   ? AssignLeaf::Matrix
+                                 : leaf == ViewKind::Vector ? AssignLeaf::Vector
+                                 : leaf == ViewKind::RowVector
+                                     ? AssignLeaf::RowVector
+                                     : AssignLeaf::Scalar;
+  const size_t rank = leaf_rank(leaf);
+  const std::vector<int64_t> dst_dims = assign_dims(dst);
+  if (dst_dims.size() < rank) return "";
+  return assign_size_mismatch(name, assign_leaf, dst_dims.size() - rank,
+                              dst_dims, assign_dims(src));
+}
+
+bool same_shape(const Val& a, const Val& b) {
+  return a.kind == b.kind && a.leaf == b.leaf && a.len == b.len &&
+         a.rows == b.rows && a.cols == b.cols && array_dims(a) == array_dims(b);
+}
+
+// Two bindings hold the same value: the same StanLIR value, or the same
+// known contents.
+bool same_value(const Val& a, const Val& b) {
+  if (a.known && b.known)
+    return a.is_int == b.is_int && a.kv.size() == b.kv.size() &&
+           std::equal(a.kv.begin(), a.kv.end(), b.kv.begin(),
+                      [](double x, double y) {
+                        return std::memcmp(&x, &y, sizeof x) == 0;
+                      });
+  if (a.known != b.known) return false;
+  return a.v == b.v;
+}
+
+FunctionArgumentShape shape_of(const Val& v, bool integer) {
+  return make_view_function_shape(
+      integer ? FunctionArgumentKind::Integer : FunctionArgumentKind::Real,
+      v.kind, v.leaf, v.dims, v.len, v.rows, v.cols);
+}
+
+// The view of a result the registries describe.
+Val shaped(Val out, const FunctionArgumentShape& shape) {
+  out.kind = function_view_kind(shape.container);
+  out.rows = out.cols = 0;
+  out.dims.clear();
+  out.leaf = ViewKind::Flat;
+  out.len = shape.storage_size;
+  if (out.kind == ViewKind::Matrix) {
+    out.rows = shape.dimensions[0];
+    out.cols = shape.dimensions[1];
+  } else if (out.kind == ViewKind::Array) {
+    out.dims = shape.dimensions;
+    out.leaf = function_view_kind(shape.array_leaf);
+  }
+  return out;
+}
+
+// Stan's serialized order (first index fastest) to graph order.
+std::vector<double> serialized_to_graph(const std::vector<int>& values,
+                                        const std::vector<int64_t>& dims) {
+  std::vector<double> out;
+  out.reserve(values.size());
+  if (dims.size() <= 1) {
+    for (int x : values) out.push_back((double)x);
+    return out;
+  }
+  std::vector<int64_t> stride(dims.size(), 1);
+  for (size_t d = 1; d < dims.size(); ++d)
+    stride[d] = stride[d - 1] * dims[d - 1];
+  std::function<void(size_t, int64_t)> walk = [&](size_t d, int64_t src) {
+    if (d == dims.size()) {
+      out.push_back((double)values.at((size_t)src));
+      return;
+    }
+    for (int64_t k = 0; k < dims[d]; ++k) walk(d + 1, src + k * stride[d]);
+  };
+  walk(0, 0);
+  return out;
+}
+
+MessageError message_error_of(const std::exception& e) {
+  if (dynamic_cast<const std::out_of_range*>(&e))
+    return MessageError::OutOfRange;
+  if (dynamic_cast<const std::domain_error*>(&e)) return MessageError::Domain;
+  if (dynamic_cast<const std::invalid_argument*>(&e))
+    return MessageError::InvalidArgument;
+  return MessageError::Runtime;
+}
+
+const std::string kBreak =
+    "\x01"
+    "break";
+const std::string kContinue =
+    "\x01"
+    "continue";
+const std::string kReturn =
+    "\x01"
+    "return";
+const std::string kResult =
+    "\x01"
+    "result";
+// The k-th result of a function with several (a tuple, which stanc splits
+// into its leaves): kResult for the first.
+std::string result_key(size_t k) {
+  return k == 0 ? kResult : kResult + "#" + std::to_string(k);
+}
+// The target that the region has added so far, when the region reads
+// target(): a hidden local of scope 0 that control flow carries.
+const std::string kTargetDelta =
+    "\x01"
+    "target_delta";
+// Under compensate_terms: the target terms that this iteration of the
+// region map's loop has added, in order, from zero.
+const std::string kIterTerm =
+    "\x01"
+    "iteration_term";
+
+// Does the code read target(), directly or in a function it calls?
+bool reads_target(const mir::Expr& e, const FunMap* funs,
+                  std::set<std::string>* seen);
+bool reads_target(const mir::Stmt& s, const FunMap* funs,
+                  std::set<std::string>* seen) {
+  bool found = false;
+  mir::for_each_expr(s, [&](const mir::Expr& e) {
+    found = found || reads_target(e, funs, seen);
+  });
+  for (const mir::Stmt& child : s.body)
+    found = found || reads_target(child, funs, seen);
+  return found;
+}
+bool reads_target(const mir::Expr& e, const FunMap* funs,
+                  std::set<std::string>* seen) {
+  if (mir::stateful_intrinsic_kind(e)) return true;
+  if (e.kind == mir::Expr::FunApp && e.fn_lib == mir::Expr::Lib::UserDefined &&
+      funs) {
+    const std::string key = mir::function_key(e);
+    const auto f = funs->find(key);
+    if (f != funs->end() && seen->insert(key).second)
+      for (const mir::Stmt& st : f->second->body)
+        if (reads_target(st, funs, seen)) return true;
+  }
+  for (const mir::Expr& a : e.args)
+    if (reads_target(a, funs, seen)) return true;
+  return false;
+}
+
+// Does the expression print or draw random numbers, itself or in a function
+// it calls? A for loop's upper bound runs again before every iteration, as
+// in the C++ that stanc emits. Without these effects it gives the same
+// value every time, so it can run once.
+bool has_effect(const mir::Expr& e, const FunMap* funs,
+                std::set<std::string>* seen);
+bool has_effect(const mir::Stmt& s, const FunMap* funs,
+                std::set<std::string>* seen) {
+  if (s.kind == mir::Stmt::NRFunApp && s.fn_name == "FnPrint") return true;
+  bool found = false;
+  mir::for_each_expr(s, [&](const mir::Expr& e) {
+    found = found || has_effect(e, funs, seen);
+  });
+  for (const mir::Stmt& child : s.body)
+    found = found || has_effect(child, funs, seen);
+  return found;
+}
+bool has_effect(const mir::Expr& e, const FunMap* funs,
+                std::set<std::string>* seen) {
+  if (e.kind == mir::Expr::FunApp && e.name.size() > 4 &&
+      e.name.compare(e.name.size() - 4, 4, "_rng") == 0)
+    return true;
+  if (e.kind == mir::Expr::FunApp && e.fn_lib == mir::Expr::Lib::UserDefined &&
+      funs) {
+    const std::string key = mir::function_key(e);
+    const auto f = funs->find(key);
+    if (f != funs->end() && seen->insert(key).second)
+      for (const mir::Stmt& st : f->second->body)
+        if (has_effect(st, funs, seen)) return true;
+  }
+  for (const mir::Expr& a : e.args)
+    if (has_effect(a, funs, seen)) return true;
+  return false;
+}
+
+struct Binding {
+  Val val;
+  // CmdStan holds the variable as a var.
+  bool var_type = false;
+};
+using Scope = std::map<std::string, Binding>;
+using Scopes = std::vector<Scope>;
+
+// One inlined function body (or a callback's).
+struct Frame {
+  size_t scope_base = 0;
+  bool has_return = false;  // the frame declared kReturn
+  // Whether each formal is a var, and whether locals are.
+  std::map<std::string, bool> formals;
+  bool locals = true;
+  bool propto = true;
+  // The formals map is authoritative (a function body, or a caller that
+  // passed CallTypes); otherwise every variable counts as a var.
+  bool typed = false;
+  // A non-void function's declared result.
+  std::optional<mir::UnsizedView> result_view;
+  // Every declared result, in order: one, or a tuple's leaves.
+  std::vector<mir::UnsizedView> result_views;
+};
+
+class Lowerer {
+ public:
+  Lowerer(Module& m, const FunMap* funs) : m_(m), b_(m), funs_(funs) {}
+
+  // --- set up
+  Builder& builder() { return b_; }
+  Module& module() { return m_; }
+  void begin(FunctionRole role) {
+    fn_ = b_.begin_function(role);
+    scopes_.assign(1, Scope{});
+    frames_.assign(1, Frame{});
+  }
+  ValueId param(const Val& shape, bool static_var, bool active) {
+    Type t = shape.scalar() ? Type::scalar(shape.is_int ? Elem::I32 : Elem::F64)
+                            : Type::vec((int32_t)shape.len);
+    return b_.param(t, static_var, active);
+  }
+  void bind(const std::string& name, Val v, bool var_type) {
+    scopes_.back()[name] = Binding{std::move(v), var_type};
+  }
+  void bind_outer(const std::string& name, const Val& v, bool var_type) {
+    // Snapshots of the scopes (taken before a branch) see the new caller
+    // value too.
+    for (Scopes* snapshot : snapshots_)
+      if (!snapshot->empty()) (*snapshot)[0][name] = Binding{v, var_type};
+    scopes_.front()[name] = Binding{v, var_type};
+  }
+  Frame& frame() { return frames_.back(); }
+
+  MirIslandOptions opts;
+  std::vector<std::string> assigned_outer;
+  // Every name that the region's statement assigns anywhere. A loop may
+  // assign a name after the statement that reads it, so only a name outside
+  // this set certainly holds the caller's value throughout.
+  std::set<std::string> region_assigned_;
+  int64_t unroll_max = kUnrollMax;
+  // Zero-size local declarations and the shapes that an earlier pass
+  // learned for them (AdoptShape).
+  std::map<std::string, OuterValue> local_shapes;
+  // A zero-size local's key in local_shapes: its name and how many
+  // declarations of that name came before it in this pass. Lowering is
+  // deterministic, so the key names the same declaration in every pass.
+  std::map<std::string, std::string> zero_decls_;
+  // Locals whose size came from local_shapes, not their declaration.
+  std::set<std::string> adopted_;
+  std::map<std::string, int> decl_count_;
+  // The region reads target(): target_add also updates kTargetDelta.
+  bool track_target_ = false;
+  // compensate_terms: the next rolled loop is the region map's, and
+  // add_to_target then adds into kIterTerm.
+  bool compensate_next_loop_ = false;
+  // MirIslandOptions::roll_outer_loop: the next for loop stays rolled.
+  bool roll_next_loop_ = false;
+  bool iter_terms_ = false;
+  // Starts tracking when the code reads target().
+  void track_target(const mir::Stmt* s, const mir::Expr* e) {
+    if (opts.in_write_array) return;
+    std::set<std::string> seen;
+    if ((s && reads_target(*s, funs_, &seen)) ||
+        (e && reads_target(*e, funs_, &seen))) {
+      track_target_ = true;
+      scopes_.front()[kTargetDelta] = Binding{known_scalar(0.0, false), true};
+    }
+  }
+
+  // --- values
+  ValueId materialize(const Val& x);
+  ValueId as_real(const Val& x);
+  ValueId as_i1(const Val& x);
+  Val to_real(Val x);
+  Val expr(const mir::Expr& e);
+
+  // --- statements
+  void stmts(const std::vector<mir::Stmt>& list, size_t from = 0);
+  void stmt(const mir::Stmt& s);
+  // The body of a function frame; the result (kResult) if it has one.
+  // `result`, when given, is the shape that the caller knows the result
+  // has, so that a return inside a loop can carry it.
+  std::optional<Val> function_body(const mir::FunDef& f,
+                                   const std::vector<Val>& args,
+                                   const std::vector<bool>& arg_var,
+                                   bool propto, const Val* result = nullptr);
+  Binding* lookup(const std::string& name);
+
+  // --- scopes and flags
+  void push_scope() { scopes_.emplace_back(); }
+  void pop_scope() { scopes_.pop_back(); }
+  Binding* find_local(const std::string& name);
+  // Replaces each read of a known integer local with its literal. False
+  // when the expression reads any other local.
+  bool literalize_locals(mir::Expr* e);
+  // `read`: the region needs the caller's value. An outer name that the
+  // region first overwrites whole, unconditionally, needs only its view.
+  Binding* extern_binding(const std::string& name, bool read = true);
+  enum class FlagState { Clear, Set, Runtime };
+  FlagState flags();
+  ValueId flags_clear();
+  void set_flag(const std::string& name, int value);
+  void set_only_flag();
+  // Inside the If on flags_clear(): every flag is known to be 0 there, so
+  // later statements nest no deeper.
+  void clear_flags();
+
+  // --- control flow
+  void runtime_if(ValueId c, const std::function<void()>& then_branch,
+                  const std::function<void()>& else_branch);
+  Val value_if(ValueId c, const std::function<Val()>& then_value,
+               const std::function<Val()>& else_value);
+  void for_stmt(const mir::Stmt& s);
+  void while_stmt(const mir::Stmt& s);
+  void unroll(const mir::Stmt& s, long k, long hi);
+  void rolled_for(const mir::Stmt& s, const Val& lo, const Val& hi);
+  void compensated_for(const mir::Stmt& s, const Val& lo, const Val& hi);
+  void while_loop(const mir::Stmt* for_stmt, const mir::Stmt& body,
+                  const mir::Expr* cond, const Val* lo);
+  std::vector<std::string> carried_names(const mir::Stmt& body);
+
+  // --- zero-size locals that a branch on parameters sizes
+  // The binding of `name`'s empty status, or null when nothing tracks it.
+  // An outer local's status binds on first use.
+  Binding* empty_status(const std::string& name);
+  // A read of `name`: stops the evaluation where no path assigned it.
+  void require_assigned(const std::string& name);
+  // A whole assignment of `name`: it is assigned on this path.
+  void note_assigned(const std::string& name);
+
+  // --- statements
+  void declare(const mir::Stmt& s);
+  void assign(const mir::Stmt& s);
+  // `s` with `rhs` as its value, already lowered.
+  void assign_value(const mir::Stmt& s, Val rhs);
+  // `(a, b, ...) = f(...)`: each result of f to one variable, whole.
+  void multi_assign(const mir::Stmt& s);
+  // The results of the last function_body of a function with several.
+  std::vector<Val> results_;
+  void target_add(const mir::Stmt& s);
+  void add_to_target(const Val& v);
+  void message(const mir::Stmt& s, MessageAction action);
+  void deferred_error(MessageError error, const std::string& text);
+
+  // --- expressions
+  Val var(const mir::Expr& e);
+  Val indexed(const mir::Expr& e);
+  Val call(const mir::Expr& e);
+  Val user_call(const mir::Expr& e, const mir::FunDef& f, bool void_call);
+  bool autodiff(const mir::Expr& e) const;
+  long int_of(const mir::Expr& e);
+  bool try_int(const mir::Expr& e, long* out);
+  std::vector<long> ints_of(const mir::Expr& e);
+
+  // Index resolution: a flat 0-based offset per selected cell, and the view
+  // of the selection.
+  struct Selection {
+    std::vector<int64_t> offsets;  // static part, one per cell
+    ValueId shift;                 // runtime I32 added to every offset
+    // Runtime I32 vector, one per cell, added to the offsets: the part of
+    // a multi-index whose values are known only at run time.
+    ValueId cell_shift;
+    Val shape;               // view of the result (no value)
+    bool collapsed = false;  // a single cell selected by Single indices
+  };
+  Selection select(const Val& base, const std::vector<mir::Expr>& idx,
+                   bool assign);
+  // CmdStan's message for an indexed assignment whose selection and value
+  // differ in size.
+  std::string slice_assign_message(const std::string& name, const Val& base,
+                                   const std::vector<mir::Expr>& idx,
+                                   const Selection& sel, const Val& rhs);
+  ValueId offset_vector(const Selection& sel);
+  Val gather(const Val& base, const Selection& sel);
+
+  // --- calls
+  Val kernel(uint16_t opcode, const std::vector<Val>& args, Val out,
+             uint8_t variant, uint8_t adjoint_mask, std::vector<int32_t> idata,
+             const std::string& name,
+             std::shared_ptr<const void> udata = nullptr);
+  // A random number generator call in generated quantities (OP_RNG).
+  Val rng(const mir::Expr& e);
+  // map_rect, with its callback inlined once per job.
+  Val map_rect(const mir::Expr& e);
+  Val reduce_sum(const mir::Expr& e);
+  // `len` values of `base` from storage offset `at`, viewed as `shape`.
+  Val sub_range(const Val& base, int64_t at, int64_t len, Val shape);
+  // log_sum_exp(v[lo:hi]) of a vector whose slice bounds are runtime
+  // integers (OP_LOG_SUM_EXP_RANGE); nothing for any other call.
+  std::optional<Val> log_sum_exp_range(const mir::Expr& e);
+  Val elementwise_unary(UnaryOp op, uint32_t aux, const Val& a, bool integer);
+  Val elementwise_binary(BinaryOp op, const Val& a, const Val& b, uint8_t law,
+                         bool integer);
+  Val compare(CmpOp op, const Val& a, const Val& b);
+  Val density(const mir::Expr& e, const DensitySpec& spec);
+  Val builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec);
+  // A MatrixOp builtin. A function that returns a tuple (qr, svd, ...)
+  // needs `parts`, which receives each result.
+  Val matrix_builtin(const mir::Expr& e, const BuiltinSpec& spec,
+                     std::vector<Val>* parts);
+  Val fold_or_defer(const std::function<double()>& f, bool is_int);
+  Val make_array(const mir::Expr& e);
+  // Two container operands of a binary operator differ in shape: Stan
+  // Math's check_matching_dims message where the operator has one.
+  [[noreturn]] void refuse_view_mismatch(const mir::Expr& e, const Val& a,
+                                         const Val& b);
+  Val transform(const mir::Expr& e, const CallableTransformSpec& spec);
+  // A structured inverse transform (`simplex_unconstrain`, ...) through
+  // OP_FREE_STRUCTURED.
+  Val free_structured(const mir::Expr& e, const CallableTransformSpec& spec);
+  Val extrema(const mir::Expr& e, const mir::ExtremaCall& call);
+  Val sum(const Val& a, bool integer);
+
+  Module& m_;
+  Builder b_;
+  const FunMap* funs_;
+  std::vector<LiveIn> ins_;
+  // An expression island's value, for its view.
+  Val expr_view_;
+  uint32_t fn_ = kNone;
+  Scopes scopes_;
+  std::vector<Frame> frames_;
+  // Environments that a runtime If will restore; an extern bound while they
+  // are saved is added to each.
+  std::vector<Scopes*> snapshots_;
+  int inline_depth_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Names
+
+Binding* Lowerer::find_local(const std::string& name) {
+  for (size_t k = scopes_.size(); k-- > frame().scope_base;) {
+    auto it = scopes_[k].find(name);
+    if (it != scopes_[k].end()) return &it->second;
+  }
+  return nullptr;
+}
+
+Binding* Lowerer::lookup(const std::string& name) {
+  if (name == kTargetDelta || name == kIterTerm) {
+    auto it = scopes_.front().find(name);
+    return it == scopes_.front().end() ? nullptr : &it->second;
+  }
+  if (Binding* b = find_local(name)) return b;
+  if (frames_.size() == 1) return extern_binding(name);
+  return nullptr;
+}
+
+// A caller's name, bound when the region first reads it.
+Binding* Lowerer::extern_binding(const std::string& name, bool read) {
+  if (name.empty() || (name[0] == '\x01' && name != kTargetPrefix &&
+                       name.rfind(kEmptyStatusPrefix, 0) != 0))
+    return nullptr;
+  const auto known = opts.known_ints.find(name);
+  if (known != opts.known_ints.end()) {
+    bind_outer(name, known_scalar((double)known->second, true), false);
+    return &scopes_.front()[name];
+  }
+  const auto known_real = opts.known_reals.find(name);
+  if (known_real != opts.known_reals.end()) {
+    bind_outer(name, known_scalar(known_real->second, false), false);
+    return &scopes_.front()[name];
+  }
+  OuterValue ov;
+  if (!opts.bind_extern || !opts.bind_extern(name, &ov)) return nullptr;
+  Val v;
+  v.kind = ov.kind;
+  v.leaf = ov.leaf;
+  v.len = ov.len;
+  v.rows = ov.rows;
+  v.cols = ov.cols;
+  v.dims = ov.dims;
+  v.is_int = ov.is_int;
+  if (v.kind == ViewKind::Flat && v.len != 1)
+    refuse("live-in " + name + " has no container view");
+  if (v.len == 0) {
+    v.known = true;
+  } else if (!read) {
+    v = filler(v);
+  } else {
+    v.v = param(v, ov.static_var, ov.active && !ov.is_int);
+    ins_.push_back(LiveIn{name, v.len, ov.active && !ov.is_int, ov.static_var});
+  }
+  bind_outer(name, v, ov.static_var);
+  return &scopes_.front()[name];
+}
+
+Lowerer::FlagState Lowerer::flags() {
+  FlagState state = FlagState::Clear;
+  for (const std::string* name : {&kBreak, &kContinue, &kReturn}) {
+    const Binding* b = find_local(*name);
+    if (!b) continue;
+    if (b->val.known) {
+      if (b->val.kv[0] != 0.0) return FlagState::Set;
+    } else {
+      state = FlagState::Runtime;
+    }
+  }
+  return state;
+}
+
+// I1: no flag of the current frame is set.
+ValueId Lowerer::flags_clear() {
+  ValueId all;
+  for (const std::string* name : {&kBreak, &kContinue, &kReturn}) {
+    const Binding* b = find_local(*name);
+    if (!b || b->val.known) continue;
+    const ValueId clear = b_.cmp(CmpOp::Eq, b->val.v, b_.constant_i32(0));
+    all = all.valid() ? b_.binary(BinaryOp::And, all, clear) : clear;
+  }
+  return all;
+}
+
+void Lowerer::clear_flags() {
+  for (const std::string* name : {&kBreak, &kContinue, &kReturn})
+    if (Binding* b = find_local(*name))
+      if (!b->val.known) b->val = known_scalar(0, true);
+}
+
+// Where flags_clear() is false and only one flag is not known to be clear,
+// that flag is set: it holds 0 or 1. Code after a return that every path
+// reaches then folds away.
+void Lowerer::set_only_flag() {
+  Binding* only = nullptr;
+  for (const std::string* name : {&kBreak, &kContinue, &kReturn}) {
+    Binding* b = find_local(*name);
+    if (!b || (b->val.known && b->val.kv[0] == 0.0)) continue;
+    if (only) return;
+    only = b;
+  }
+  if (only) only->val = known_scalar(1, true);
+}
+
+void Lowerer::set_flag(const std::string& name, int value) {
+  Binding* b = find_local(name);
+  if (!b)
+    refuse(name == kReturn ? "return outside a function"
+                           : "break or continue outside a loop");
+  b->val = known_scalar(value, true);
+}
+
+// ---------------------------------------------------------------------------
+// Values
+
+ValueId Lowerer::materialize(const Val& x) {
+  if (!x.known) {
+    if (!x.v.valid()) refuse("internal: a value has no definition");
+    return x.v;
+  }
+  if (x.scalar())
+    return x.is_int ? b_.constant_i32((int32_t)x.kv.at(0))
+                    : b_.constant(x.kv.at(0));
+  // A container stays rank 1 even with one element.
+  const uint32_t at = (uint32_t)m_.pool.size();
+  m_.pool.insert(m_.pool.end(), x.kv.begin(), x.kv.end());
+  Type t = Type::vec((int32_t)x.kv.size());
+  t.flags = kData;
+  return b_.emit1(OpKind::Const, 0, {}, t, at);
+}
+
+Val Lowerer::to_real(Val x) {
+  if (!x.is_int) return x;
+  x.is_int = false;
+  if (x.scalar() && !x.known) x.v = b_.cast(CastOp::ToF64, x.v);
+  return x;
+}
+
+ValueId Lowerer::as_real(const Val& x) { return materialize(to_real(x)); }
+
+ValueId Lowerer::as_i1(const Val& x) {
+  if (!x.scalar()) refuse("a condition must be a scalar");
+  const ValueId v = materialize(x);
+  const ValueId zero = x.is_int ? b_.constant_i32(0) : b_.constant(0.0);
+  return b_.cmp(CmpOp::Ne, v, zero);
+}
+
+// ---------------------------------------------------------------------------
+// Structured control flow
+
+namespace {
+const Binding* find_in(const Scopes& env, size_t si, const std::string& name) {
+  if (si >= env.size()) return nullptr;
+  auto it = env[si].find(name);
+  return it == env[si].end() ? nullptr : &it->second;
+}
+
+struct SnapshotGuard {
+  std::vector<Scopes*>& stack;
+  size_t size;
+  ~SnapshotGuard() { stack.resize(size); }
+};
+}  // namespace
+
+// Both branches compile against the same environment; every name of an
+// enclosing scope whose binding a branch changes becomes an output of the
+// If. A function result that only one branch defines takes a NaN (or
+// INT_MIN) placeholder on the other: the return flag that the same branch
+// sets keeps it from being read.
+void Lowerer::runtime_if(ValueId c, const std::function<void()>& then_branch,
+                         const std::function<void()>& else_branch) {
+  const uint32_t parent = b_.current_region();
+  const uint32_t rt = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  m_.regions.emplace_back();
+  Scopes env0 = scopes_;
+  Scopes env1;
+  SnapshotGuard guard{snapshots_, snapshots_.size()};
+  snapshots_.push_back(&env0);
+  snapshots_.push_back(&env1);
+  b_.set_region(rt);
+  push_scope();
+  then_branch();
+  pop_scope();
+  env1 = scopes_;
+  scopes_ = env0;
+  b_.set_region(rt + 1);
+  push_scope();
+  else_branch();
+  pop_scope();
+  Scopes env2 = std::move(scopes_);
+  scopes_ = env0;
+
+  struct Merge {
+    size_t scope;
+    std::string name;
+    Val a, b;
+  };
+  std::vector<Merge> merges, known_merges;
+  for (size_t si = 0; si < env0.size(); ++si) {
+    for (const auto& entry : env0[si]) {
+      const Binding* b1 = find_in(env1, si, entry.first);
+      const Binding* b2 = find_in(env2, si, entry.first);
+      const Val& v0 = entry.second.val;
+      const Val& v1 = b1 ? b1->val : v0;
+      const Val& v2 = b2 ? b2->val : v0;
+      if (same_value(v1, v0) && same_value(v2, v0)) continue;
+      if (v1.known && v2.known && same_value(v1, v2) &&
+          v1.is_int == v2.is_int && same_shape(v1, v2)) {
+        // Both branches leave the same known value: no yield.
+        known_merges.push_back(Merge{si, entry.first, v1, v2});
+        continue;
+      }
+      merges.push_back(Merge{si, entry.first, v1, v2});
+    }
+    if (si < frame().scope_base) continue;
+    const size_t n_results = std::max<size_t>(1, frame().result_views.size());
+    for (size_t k = 0; k < n_results; ++k) {
+      const std::string key = result_key(k);
+      const Binding* r1 = find_in(env1, si, key);
+      const Binding* r2 = find_in(env2, si, key);
+      if (!env0[si].count(key) && (r1 || r2))
+        merges.push_back(Merge{si, key, r1 ? r1->val : filler(r2->val),
+                               r2 ? r2->val : filler(r1->val)});
+    }
+  }
+  std::vector<ValueId> y1, y2;
+  b_.set_region(rt);
+  for (Merge& mg : merges) {
+    if (!same_shape(mg.a, mg.b) || mg.a.is_int != mg.b.is_int)
+      refuse("the branches leave " + mg.name + " with different types");
+    y1.push_back(materialize(mg.a));
+  }
+  b_.emit(OpKind::Yield, 0, y1, {});
+  b_.set_region(rt + 1);
+  for (Merge& mg : merges) y2.push_back(materialize(mg.b));
+  b_.emit(OpKind::Yield, 0, y2, {});
+  b_.set_region(parent);
+  std::vector<ValueId> outs;
+  for (size_t k = 0; k < merges.size(); ++k) {
+    Type t = m_.type(y1[k]);
+    t.flags = (uint8_t)((t.flags | m_.type(y2[k]).flags) & kStaticVar);
+    outs.push_back(b_.new_value(t));
+  }
+  b_.emit(OpKind::If, 0, {c}, outs, 0, 0, 0, 2, rt);
+  for (size_t k = 0; k < merges.size(); ++k) {
+    Val v = merges[k].a;
+    v.known = false;
+    v.kv.clear();
+    v.v = outs[k];
+    auto it = scopes_[merges[k].scope].find(merges[k].name);
+    if (it != scopes_[merges[k].scope].end())
+      it->second.val = v;
+    else
+      scopes_[merges[k].scope][merges[k].name] = Binding{v, false};
+  }
+  for (const Merge& mg : known_merges) scopes_[mg.scope][mg.name].val = mg.a;
+}
+
+// An expression whose two arms must not both run (?:, && and ||).
+Val Lowerer::value_if(ValueId c, const std::function<Val()>& then_value,
+                      const std::function<Val()>& else_value) {
+  const uint32_t parent = b_.current_region();
+  const uint32_t rt = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  m_.regions.emplace_back();
+  b_.set_region(rt);
+  const Val a = then_value();
+  const ValueId ya = materialize(a);
+  b_.emit(OpKind::Yield, 0, {ya}, {});
+  b_.set_region(rt + 1);
+  const Val e = else_value();
+  if (!same_shape(a, e) || a.is_int != e.is_int)
+    refuse("conditional arms of different logical views");
+  const ValueId ye = materialize(e);
+  b_.emit(OpKind::Yield, 0, {ye}, {});
+  b_.set_region(parent);
+  Type t = m_.type(ya);
+  t.flags = (uint8_t)((t.flags | m_.type(ye).flags) & kStaticVar);
+  const ValueId out = b_.new_value(t);
+  b_.emit(OpKind::If, 0, {c}, {out}, 0, 0, 0, 2, rt);
+  Val r = a;
+  r.known = false;
+  r.kv.clear();
+  r.v = out;
+  return r;
+}
+
+namespace {
+void assigned_in(const mir::Stmt& s, std::vector<std::string>* names,
+                 std::set<std::string>* declared) {
+  if (s.kind == mir::Stmt::Decl) declared->insert(s.decl_id);
+  if (s.kind == mir::Stmt::For) declared->insert(s.loopvar);
+  mir::for_each_assigned(s, [&](const std::string& name) {
+    if (std::find(names->begin(), names->end(), name) == names->end())
+      names->push_back(name);
+  });
+  for (const mir::Stmt& child : s.body) assigned_in(child, names, declared);
+}
+
+bool contains(const mir::Stmt& s, mir::Stmt::Kind kind, bool into_loops) {
+  if (s.kind == kind) return true;
+  if (!into_loops && (s.kind == mir::Stmt::For || s.kind == mir::Stmt::While))
+    return false;
+  for (const mir::Stmt& child : s.body)
+    if (contains(child, kind, into_loops)) return true;
+  return false;
+}
+
+bool contains(const std::vector<mir::Stmt>& body, mir::Stmt::Kind kind,
+              bool into_loops) {
+  for (const mir::Stmt& s : body)
+    if (contains(s, kind, into_loops)) return true;
+  return false;
+}
+
+bool reads_any(const mir::Expr& e, const std::vector<std::string>& names) {
+  if (e.kind == mir::Expr::Var &&
+      std::find(names.begin(), names.end(), e.name) != names.end())
+    return true;
+  for (const mir::Expr& a : e.args)
+    if (reads_any(a, names)) return true;
+  return false;
+}
+}  // namespace
+
+// The names of enclosing scopes that the loop body assigns, bound now (an
+// outer name that the region has not read yet becomes a live-in here).
+std::vector<std::string> Lowerer::carried_names(const mir::Stmt& body) {
+  std::vector<std::string> names;
+  std::set<std::string> declared;
+  assigned_in(body, &names, &declared);
+  std::vector<std::string> carried;
+  for (const std::string& name : names) {
+    if (declared.count(name)) continue;
+    if (!lookup(name)) refuse("assignment to unknown variable " + name);
+    carried.push_back(name);
+  }
+  for (const std::string& name : names) {
+    if (declared.count(name)) continue;
+    if (empty_status(name)) carried.push_back(kEmptyStatusPrefix + name);
+  }
+  if (track_target_) carried.push_back(kTargetDelta);
+  if (iter_terms_) carried.push_back(kIterTerm);
+  return carried;
+}
+
+void Lowerer::for_stmt(const mir::Stmt& s) {
+  const Val lo = expr(s.lower);
+  if (!lo.scalar() || !lo.is_int) refuse("loop bounds must be integers");
+  // A bound that prints or draws is first evaluated by the loop's own test.
+  std::set<std::string> seen;
+  const bool effect_bound = has_effect(s.upper, funs_, &seen);
+  const Val hi = effect_bound ? known_scalar(0, true) : expr(s.upper);
+  if (!hi.scalar() || !hi.is_int) refuse("loop bounds must be integers");
+  mir::Stmt body;
+  body.kind = mir::Stmt::SList;
+  body.body = s.body;
+  std::vector<std::string> assigned;
+  std::set<std::string> declared;
+  assigned_in(body, &assigned, &declared);
+  const bool exits = contains(s.body, mir::Stmt::Break, false) ||
+                     contains(s.body, mir::Stmt::Return, true);
+  const bool moving_bound = reads_any(s.upper, assigned) || effect_bound;
+  const bool roll = opts.roll_loops || roll_next_loop_;
+  roll_next_loop_ = false;
+  if (lo.known && hi.known && !roll && !moving_bound) {
+    const long first = (long)lo.kv[0], last = (long)hi.kv[0];
+    if (last < first) return;
+    const int64_t trips = (int64_t)last - first + 1;
+    if (trips <= unroll_max && (!exits || trips <= kUnrollFlagsMax)) {
+      push_scope();
+      bind(kBreak, known_scalar(0, true), false);
+      bind(kContinue, known_scalar(0, true), false);
+      unroll(s, first, last);
+      pop_scope();
+      return;
+    }
+  }
+  if ((exits || moving_bound) && compensate_next_loop_)
+    refuse("a budget region map that may exit early");
+  if (exits || moving_bound)
+    while_loop(&s, body, nullptr, &lo);
+  else
+    rolled_for(s, lo, hi);
+}
+
+void Lowerer::unroll(const mir::Stmt& s, long k, long hi) {
+  for (; k <= hi; ++k) {
+    push_scope();
+    bind(s.loopvar, known_scalar((double)k, true), false);
+    stmts(s.body);
+    pop_scope();
+    set_flag(kContinue, 0);
+    const FlagState state = flags();
+    if (state == FlagState::Set) return;
+    if (state == FlagState::Runtime) {
+      if (k == hi) return;
+      const long next = k + 1;
+      runtime_if(
+          flags_clear(),
+          [&] {
+            clear_flags();
+            unroll(s, next, hi);
+          },
+          [&] { set_only_flag(); });
+      return;
+    }
+  }
+}
+
+void Lowerer::rolled_for(const mir::Stmt& s, const Val& lo, const Val& hi) {
+  if (compensate_next_loop_) {
+    compensate_next_loop_ = false;
+    compensated_for(s, lo, hi);
+    return;
+  }
+  mir::Stmt body;
+  body.kind = mir::Stmt::SList;
+  body.body = s.body;
+  const std::vector<std::string> names = carried_names(body);
+  std::vector<Val> shapes;
+  std::vector<ValueId> init;
+  for (const std::string& name : names) {
+    shapes.push_back(lookup(name)->val);
+    init.push_back(materialize(shapes.back()));
+  }
+  const ValueId lo_v = materialize(lo), hi_v = materialize(hi);
+  const auto rebind = [&](const std::vector<ValueId>& values) {
+    for (size_t k = 0; k < names.size(); ++k) {
+      Val v = shapes[k];
+      v.known = false;
+      v.kv.clear();
+      v.v = values[k];
+      lookup(names[k])->val = v;
+    }
+  };
+  const std::vector<ValueId> outs = b_.for_loop(
+      lo_v, hi_v, init, [&](ValueId i, const std::vector<ValueId>& carried) {
+        rebind(carried);
+        push_scope();
+        bind(kBreak, known_scalar(0, true), false);
+        bind(kContinue, known_scalar(0, true), false);
+        Val iv;
+        iv.is_int = true;
+        iv.v = i;
+        bind(s.loopvar, iv, false);
+        stmts(s.body);
+        pop_scope();
+        std::vector<ValueId> ys;
+        for (size_t k = 0; k < names.size(); ++k) {
+          const Val cur = lookup(names[k])->val;
+          if (!same_shape(cur, shapes[k]) || cur.is_int != shapes[k].is_int)
+            refuse("loop changes the type of " + names[k]);
+          ys.push_back(materialize(cur));
+        }
+        return ys;
+      });
+  rebind(outs);
+}
+
+// The region map's loop under compensate_terms. Each iteration adds its
+// target terms in order, from zero, into one term (kIterTerm), and the loop
+// adds the terms as CompensatedSum does (pairwise_sum.hpp): term k goes to
+// lane k % 4 with Knuth's two-sum, and the lanes combine pairwise at the
+// end. The carried lanes rotate by one each iteration, so the term always
+// goes to the first of them; after n iterations lane j is at (j - n) mod 4.
+// Up to kPlainSumMax terms are added in order instead, as sum_grouped does.
+void Lowerer::compensated_for(const mir::Stmt& s, const Val& lo,
+                              const Val& hi) {
+  if (!lo.known || !hi.known) refuse("a budget region map needs known bounds");
+  if (track_target_) refuse("target() in a budget region map");
+  const int64_t n =
+      std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1);
+  const bool plain = n <= kPlainSumMax;
+  mir::Stmt body;
+  body.kind = mir::Stmt::SList;
+  body.body = s.body;
+  const std::vector<std::string> names = carried_names(body);
+  std::vector<Val> shapes;
+  std::vector<ValueId> init;
+  for (const std::string& name : names) {
+    shapes.push_back(lookup(name)->val);
+    init.push_back(materialize(shapes.back()));
+  }
+  const size_t n_sums = plain ? 1 : 8;
+  for (size_t k = 0; k < n_sums; ++k) init.push_back(b_.constant(0.0));
+  const ValueId lo_v = materialize(lo), hi_v = materialize(hi);
+  const auto rebind = [&](const std::vector<ValueId>& values) {
+    for (size_t k = 0; k < names.size(); ++k) {
+      Val v = shapes[k];
+      v.known = false;
+      v.kv.clear();
+      v.v = values[k];
+      lookup(names[k])->val = v;
+    }
+  };
+  iter_terms_ = true;
+  const std::vector<ValueId> outs = b_.for_loop(
+      lo_v, hi_v, init, [&](ValueId i, const std::vector<ValueId>& carried) {
+        rebind(carried);
+        scopes_.front()[kIterTerm] = Binding{known_scalar(0.0, false), true};
+        push_scope();
+        bind(kBreak, known_scalar(0, true), false);
+        bind(kContinue, known_scalar(0, true), false);
+        Val iv;
+        iv.is_int = true;
+        iv.v = i;
+        bind(s.loopvar, iv, false);
+        stmts(s.body);
+        pop_scope();
+        std::vector<ValueId> ys;
+        for (size_t k = 0; k < names.size(); ++k) {
+          const Val cur = lookup(names[k])->val;
+          if (!same_shape(cur, shapes[k]) || cur.is_int != shapes[k].is_int)
+            refuse("loop changes the type of " + names[k]);
+          ys.push_back(materialize(cur));
+        }
+        const ValueId term = materialize(scopes_.front()[kIterTerm].val);
+        const ValueId* sums = carried.data() + names.size();
+        if (plain) {
+          ys.push_back(b_.binary(BinaryOp::Add, sums[0], term));
+          return ys;
+        }
+        const ValueId a = sums[0];
+        const ValueId sum = b_.binary(BinaryOp::Add, a, term);
+        const ValueId part = b_.binary(BinaryOp::Sub, sum, a);
+        const ValueId error = b_.binary(
+            BinaryOp::Add,
+            b_.binary(BinaryOp::Sub, a, b_.binary(BinaryOp::Sub, sum, part)),
+            b_.binary(BinaryOp::Sub, term, part));
+        for (int k : {1, 2, 3}) ys.push_back(sums[k]);
+        ys.push_back(sum);
+        for (int k : {5, 6, 7}) ys.push_back(sums[k]);
+        ys.push_back(b_.binary(BinaryOp::Add, sums[4], error));
+        return ys;
+      });
+  iter_terms_ = false;
+  scopes_.front().erase(kIterTerm);
+  rebind(outs);
+  const ValueId* sums = outs.data() + names.size();
+  if (plain) {
+    b_.target_add(sums[0]);
+    return;
+  }
+  ValueId lane[4], err[4];
+  for (int j = 0; j < 4; ++j) {
+    const int at = (int)(((j - n) % 4 + 4) % 4);
+    lane[j] = sums[at];
+    err[j] = sums[4 + at];
+  }
+  for (int width = 4; width > 1; width /= 2) {
+    for (int j = 0; j < width / 2; ++j) {
+      const ValueId x = lane[2 * j], y = lane[2 * j + 1];
+      const ValueId sum = b_.binary(BinaryOp::Add, x, y);
+      const ValueId part = b_.binary(BinaryOp::Sub, sum, x);
+      const ValueId e = b_.binary(
+          BinaryOp::Add,
+          b_.binary(BinaryOp::Sub, x, b_.binary(BinaryOp::Sub, sum, part)),
+          b_.binary(BinaryOp::Sub, y, part));
+      lane[j] = sum;
+      err[j] =
+          b_.binary(BinaryOp::Add,
+                    b_.binary(BinaryOp::Add, err[2 * j], err[2 * j + 1]), e);
+    }
+  }
+  // An infinite or NaN total keeps no correction: lane - lane is NaN then.
+  const ValueId gap = b_.binary(BinaryOp::Sub, lane[0], lane[0]);
+  b_.target_add(b_.select(b_.cmp(CmpOp::Eq, gap, gap),
+                          b_.binary(BinaryOp::Add, lane[0], err[0]), lane[0]));
+}
+
+// A While for `while (cond)`, and for a for loop that may exit early or
+// whose bound may change: the condition re-reads the bound, as the C++ that
+// stanc emits does, and tests the break and return flags (Fable A1.2).
+void Lowerer::while_loop(const mir::Stmt* loop, const mir::Stmt& body,
+                         const mir::Expr* cond, const Val* lo) {
+  push_scope();
+  bind(kBreak, known_scalar(0, true), false);
+  std::vector<std::string> names = carried_names(body);
+  names.push_back(kBreak);
+  const std::string counter =
+      "\x01"
+      "i" +
+      std::to_string(scopes_.size());
+  if (loop) {
+    bind(counter, *lo, false);
+    names.push_back(counter);
+  }
+  if (contains(body, mir::Stmt::Return, true)) {
+    if (!find_local(kReturn)) refuse("return outside a function");
+    names.push_back(kReturn);
+    const size_t n_results = std::max<size_t>(1, frame().result_views.size());
+    for (size_t k = 0; k < n_results; ++k) {
+      if (!find_local(result_key(k)))
+        refuse("a loop returns a value whose type is not known before it");
+      names.push_back(result_key(k));
+    }
+  }
+  std::vector<Val> shapes;
+  std::vector<ValueId> init;
+  for (const std::string& name : names) {
+    shapes.push_back(lookup(name)->val);
+    init.push_back(materialize(shapes.back()));
+  }
+  const auto rebind = [&](const std::vector<ValueId>& values) {
+    for (size_t k = 0; k < names.size(); ++k) {
+      Val v = shapes[k];
+      v.known = false;
+      v.kv.clear();
+      v.v = values[k];
+      lookup(names[k])->val = v;
+    }
+  };
+  const std::vector<ValueId> outs = b_.while_loop(
+      init,
+      [&](const std::vector<ValueId>& carried) {
+        rebind(carried);
+        ValueId c;
+        if (loop) {
+          const Val hi = expr(loop->upper);
+          if (!hi.scalar() || !hi.is_int) refuse("loop bound must be an int");
+          c = b_.cmp(CmpOp::Le, lookup(counter)->val.v, materialize(hi));
+        } else {
+          c = as_i1(expr(*cond));
+        }
+        const ValueId clear = flags_clear();
+        if (clear.valid()) c = b_.binary(BinaryOp::And, c, clear);
+        return std::make_pair(c, carried);
+      },
+      [&](const std::vector<ValueId>& forwarded) {
+        rebind(forwarded);
+        push_scope();
+        bind(kContinue, known_scalar(0, true), false);
+        if (loop) {
+          Val iv;
+          iv.is_int = true;
+          iv.v = lookup(counter)->val.v;
+          bind(loop->loopvar, iv, false);
+          stmts(body.body);
+        } else {
+          stmts(body.body);
+        }
+        pop_scope();
+        if (loop) {
+          Binding* i = lookup(counter);
+          i->val.v = b_.binary(BinaryOp::IAdd, i->val.v, b_.constant_i32(1));
+        }
+        std::vector<ValueId> ys;
+        for (size_t k = 0; k < names.size(); ++k) {
+          const Val cur = lookup(names[k])->val;
+          if (!same_shape(cur, shapes[k]) || cur.is_int != shapes[k].is_int)
+            refuse("loop changes the type of " + names[k]);
+          ys.push_back(materialize(cur));
+        }
+        return ys;
+      });
+  rebind(outs);
+  pop_scope();
+}
+
+void Lowerer::while_stmt(const mir::Stmt& s) {
+  mir::Stmt body;
+  body.kind = mir::Stmt::SList;
+  body.body = s.body;
+  while_loop(nullptr, body, &s.cond, nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+
+// After a statement that may set a flag at run time, the rest of the list
+// runs inside an If on the flags; after one that sets a flag for certain, it
+// does not run at all.
+void Lowerer::stmts(const std::vector<mir::Stmt>& list, size_t from) {
+  for (size_t k = from; k < list.size(); ++k) {
+    stmt(list[k]);
+    const FlagState state = flags();
+    if (state == FlagState::Set) return;
+    if (state == FlagState::Runtime) {
+      if (k + 1 == list.size()) return;
+      runtime_if(
+          flags_clear(),
+          [&] {
+            clear_flags();
+            stmts(list, k + 1);
+          },
+          [&] { set_only_flag(); });
+      return;
+    }
+  }
+}
+
+void Lowerer::stmt(const mir::Stmt& s) {
+  switch (s.kind) {
+    case mir::Stmt::Decl:
+      declare(s);
+      return;
+    case mir::Stmt::Assignment:
+      assign(s);
+      return;
+    case mir::Stmt::TargetPE:
+      target_add(s);
+      return;
+    case mir::Stmt::Block:
+    case mir::Stmt::SList:
+      push_scope();
+      stmts(s.body);
+      pop_scope();
+      return;
+    case mir::Stmt::For:
+      for_stmt(s);
+      return;
+    case mir::Stmt::While:
+      while_stmt(s);
+      return;
+    case mir::Stmt::IfElse: {
+      if (s.body.empty()) return;
+      const Val c = expr(s.cond);
+      if (!c.scalar()) refuse("an if condition must be a scalar");
+      const auto branch = [&](size_t k) {
+        if (k >= s.body.size()) return;
+        push_scope();
+        stmt(s.body[k]);
+        pop_scope();
+      };
+      if (c.known) {
+        branch(c.kv[0] != 0.0 ? 0 : 1);
+        return;
+      }
+      runtime_if(as_i1(c), [&] { branch(0); }, [&] { branch(1); });
+      return;
+    }
+    case mir::Stmt::NRFunApp: {
+      if (mir::internal_name(s) == "FnValidateSize") return;
+      if (const auto action = message_action(mir::internal_name(s))) {
+        message(s, *action);
+        return;
+      }
+      if (const auto call = mir::user_defined_statement_call(s)) {
+        if (!funs_) refuse("user function " + call->name + " without bodies");
+        auto it = funs_->find(mir::function_key(*call));
+        if (it == funs_->end()) refuse("unknown function " + call->name);
+        (void)user_call(*call, *it->second, true);
+        return;
+      }
+      refuse("statement function " + s.fn_name);
+    }
+    case mir::Stmt::Return: {
+      if (frames_.size() == 1 || !find_local(kReturn))
+        refuse("return outside a function");
+      if (!s.fn_args.empty()) {
+        // A tuple's leaves, each to its own result.
+        if (s.fn_args.size() != frame().result_views.size())
+          refuse("a return of the wrong number of values");
+        std::vector<Val> values;
+        for (const mir::Expr& value : s.fn_args) values.push_back(expr(value));
+        for (size_t k = 0; k < values.size(); ++k) {
+          Val v = values[k];
+          if (frame().result_views[k].leaf != mir::UnsizedLeaf::Int)
+            v = to_real(v);
+          const std::string key = result_key(k);
+          const Binding* prior = find_local(key);
+          if (prior &&
+              (!same_shape(prior->val, v) || prior->val.is_int != v.is_int))
+            refuse("function returns values of different types");
+          scopes_[frame().scope_base][key] = Binding{v, false};
+        }
+        set_flag(kReturn, 1);
+        return;
+      }
+      if (s.has_init) {
+        Val v = expr(s.rhs);
+        const Binding* prior = find_local(kResult);
+        if (frame().result_view &&
+            frame().result_view->leaf != mir::UnsizedLeaf::Int)
+          v = to_real(v);
+        if (prior &&
+            (!same_shape(prior->val, v) || prior->val.is_int != v.is_int))
+          refuse("function returns values of different types");
+        scopes_[frame().scope_base][kResult] = Binding{v, false};
+      }
+      set_flag(kReturn, 1);
+      return;
+    }
+    case mir::Stmt::Break:
+      set_flag(kBreak, 1);
+      return;
+    case mir::Stmt::Continue:
+      set_flag(kContinue, 1);
+      return;
+    case mir::Stmt::Skip:
+      return;
+    case mir::Stmt::MultiAssign:
+      multi_assign(s);
+      return;
+    default:
+      refuse("statement " + s.raw);
+  }
+}
+
+void Lowerer::declare(const mir::Stmt& s) {
+  if (s.read_transform) refuse("parameter read in a region");
+  const mir::SizedType& type = s.decl_type;
+  Val v;
+  if (type.base.empty() && type.unsized.leaf != mir::UnsizedLeaf::Unknown) {
+    // An unsized declaration (stanc3's temporaries): the initializer, or
+    // else the first whole assignment, gives the shape. The reader
+    // normalizes scalars to SInt/SReal.
+    const mir::UnsizedView view = type.unsized;
+    if (view.leaf == mir::UnsizedLeaf::Complex)
+      refuse("complex unsized declaration " + s.decl_id);
+    const ViewKind leaf = leaf_of_unsized(view.leaf);
+    if (view.depth == 0 && leaf == ViewKind::Flat)
+      refuse("scalar unsized declaration " + s.decl_id);
+    v.kind = view.depth == 0 ? leaf : ViewKind::Array;
+    v.leaf = view.depth == 0 ? ViewKind::Flat : leaf;
+    v.is_int = view.leaf == mir::UnsizedLeaf::Int;
+    v.len = 0;
+    if (v.kind == ViewKind::Array)
+      v.dims.assign(view.depth + leaf_rank(leaf), 0);
+    if (s.has_init && s.init.kind != mir::Expr::Unsupported) {
+      Val init = expr(s.init);
+      if (!v.is_int) init = to_real(init);
+      if (init.is_int != v.is_int || init.kind != v.kind ||
+          init.leaf != v.leaf ||
+          (v.kind == ViewKind::Array && init.array_depth() != view.depth))
+        refuse("initializer of " + s.decl_id + " does not match its type");
+      zero_decls_.erase(s.decl_id);
+      bind(s.decl_id, init,
+           !s.decl_data_only && frame().locals && !opts.in_write_array &&
+               !v.is_int);
+      return;
+    }
+  } else if (type.base == "SInt") {
+    v.is_int = true;
+  } else if (type.base == "SReal") {
+  } else if (type.base == "SVector" || type.base == "SRowVector") {
+    if (type.dims.size() != 1) refuse("vector declaration without a size");
+    v.kind = leaf_of_base(type.base);
+    v.len = int_of(type.dims[0]);
+  } else if (type.base == "SMatrix") {
+    if (type.dims.size() != 2) refuse("matrix declaration without a size");
+    v.kind = ViewKind::Matrix;
+    v.rows = int_of(type.dims[0]);
+    v.cols = int_of(type.dims[1]);
+    v.len = v.rows * v.cols;
+  } else if (type.base == "SArray") {
+    const ViewKind leaf = leaf_of_base(type.elem_base);
+    if (type.elem_base != "SReal" && type.elem_base != "SInt" &&
+        leaf == ViewKind::Flat)
+      refuse("declaration of an array of " + type.elem_base);
+    v.kind = ViewKind::Array;
+    v.leaf = leaf;
+    v.is_int = type.elem_base == "SInt";
+    v.len = 1;
+    for (const mir::Expr& d : type.dims) {
+      const long n = int_of(d);
+      v.dims.push_back(n < 0 ? 0 : n);
+      v.len *= n < 0 ? 0 : n;
+    }
+    if (v.dims.size() <= leaf_rank(leaf))
+      refuse("array declaration without its leaf extents");
+    if (leaf == ViewKind::Matrix) {
+      v.rows = v.dims[v.dims.size() - 2];
+      v.cols = v.dims.back();
+    }
+  } else {
+    refuse("declaration of type " + type.base);
+  }
+  if (v.len < 0) v.len = 0;
+  if (v.kind == ViewKind::Matrix) {
+    if (v.rows < 0) v.rows = 0;
+    if (v.cols < 0) v.cols = 0;
+    v.len = v.rows * v.cols;
+  }
+  zero_decls_.erase(s.decl_id);
+  adopted_.erase(s.decl_id);
+  if (v.len == 0 && !v.scalar()) {
+    const std::string key =
+        s.decl_id + "#" + std::to_string(decl_count_[s.decl_id]++);
+    const auto learned = local_shapes.find(key);
+    if (learned != local_shapes.end() && learned->second.kind == v.kind &&
+        learned->second.leaf == v.leaf) {
+      const bool is_int = v.is_int;
+      v = val_of(learned->second);
+      v.is_int = is_int;
+      adopted_.insert(s.decl_id);
+      if (v.len != 0)
+        bind(kEmptyStatusPrefix + s.decl_id, known_scalar(1.0, false), false);
+    } else {
+      zero_decls_[s.decl_id] = key;
+    }
+  }
+  const bool var_type =
+      !s.decl_data_only && frame().locals && !opts.in_write_array && !v.is_int;
+  if (s.has_init && s.init.kind != mir::Expr::Unsupported) {
+    Val init = expr(s.init);
+    if (!v.is_int) init = to_real(init);
+    if (init.scalar() != v.scalar() || init.len != v.len ||
+        init.is_int != v.is_int)
+      refuse("initializer of " + s.decl_id + " does not match its type");
+    init.kind = v.kind;
+    init.leaf = v.leaf;
+    init.rows = v.rows;
+    init.cols = v.cols;
+    init.dims = v.dims;
+    bind(s.decl_id, init, var_type);
+    return;
+  }
+  bind(s.decl_id, filler(v), var_type);
+}
+
+void Lowerer::assign(const mir::Stmt& s) {
+  if (s.read_transform) refuse("parameter read in a region");
+  // The right-hand side first: it may read the caller's value of the name.
+  assign_value(s, expr(s.rhs));
+}
+
+void Lowerer::multi_assign(const mir::Stmt& s) {
+  const mir::Expr& call = s.rhs;
+  if (call.kind != mir::Expr::FunApp)
+    refuse("assignment of several results from " + call.name);
+  std::vector<Val> values;
+  if (call.fn_lib != mir::Expr::Lib::UserDefined) {
+    const BuiltinSpec* matrix = shaped_builtin_spec(
+        call.name, call.args.size(), BuiltinShapePolicy::MatrixOp);
+    if (!matrix) refuse("assignment of several results from " + call.name);
+    (void)matrix_builtin(call, *matrix, &values);
+  } else {
+    if (!funs_) refuse("user function " + call.name + " without bodies");
+    const auto it = funs_->find(mir::function_key(call));
+    if (it == funs_->end()) refuse("unknown function " + call.name);
+    const mir::FunDef& f = *it->second;
+    if (f.results.size() != s.fn_args.size())
+      refuse("assignment of " + std::to_string(f.results.size()) +
+             " results to " + std::to_string(s.fn_args.size()) + " variables");
+    (void)user_call(call, f, true);
+    values = results_;
+  }
+  if (values.size() != s.fn_args.size())
+    refuse(call.name + " returned the wrong number of values");
+  // Stan evaluates the call, then assigns each result whole.
+  for (size_t k = 0; k < values.size(); ++k) {
+    const mir::Expr& target = s.fn_args[k];
+    if (target.kind != mir::Expr::Var)
+      refuse("assignment of several results to an indexed target");
+    mir::Stmt one;
+    one.kind = mir::Stmt::Assignment;
+    one.lhs = target.name;
+    one.raw = s.raw;
+    assign_value(one, values[k]);
+  }
+}
+
+void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
+  // A whole assignment in the region's straight-line code does not read the
+  // caller's value, so the name need not be a live-in.
+  const bool straight = frames_.size() == 1 && snapshots_.empty() &&
+                        b_.current_region() == m_.functions[fn_].body;
+  Binding* target = find_local(s.lhs);
+  if (!target && frames_.size() == 1)
+    target = extern_binding(s.lhs, !(s.lhs_idx.empty() && straight));
+  if (!target) refuse("assignment to unknown variable " + s.lhs);
+  bool outer = frames_.size() == 1 && scopes_.front().count(s.lhs) != 0;
+  for (size_t k = 1; outer && k < scopes_.size(); ++k)
+    if (scopes_[k].count(s.lhs)) outer = false;
+  if (outer && std::find(assigned_outer.begin(), assigned_outer.end(), s.lhs) ==
+                   assigned_outer.end())
+    assigned_outer.push_back(s.lhs);
+  const Val base = target->val;
+  if (!base.is_int) rhs = to_real(rhs);
+  if (rhs.is_int != base.is_int)
+    refuse("assignment of a real to the integer " + s.lhs);
+  if (s.lhs_idx.empty()) {
+    if (base.len == 0 && !base.scalar() && rhs.len != 0) {
+      const bool deferred = outer && opts.deferred_outer.count(s.lhs);
+      const bool local = !outer && zero_decls_.count(s.lhs);
+      if (deferred || local) {
+        if (rhs.kind != base.kind || rhs.leaf != base.leaf)
+          refuse("assignment to " + s.lhs + " changes its type");
+        OuterValue view = outer_of(rhs);
+        view.static_var = target->var_type;
+        throw AdoptShape{local ? zero_decls_[s.lhs] : s.lhs, view, local};
+      }
+    }
+    if (rhs.scalar() != base.scalar())
+      refuse("assignment to " + s.lhs + " changes its size");
+    if (rhs.len != base.len || !same_shape(rhs, base)) {
+      // A size that an earlier assignment chose (AdoptShape) is not Stan's:
+      // Stan resizes an empty container, so this one takes two sizes.
+      const bool adopted = outer ? opts.entered_empty.count(s.lhs) != 0 ||
+                                       opts.empty_status_in.count(s.lhs) != 0
+                                 : adopted_.count(s.lhs) != 0;
+      if (adopted) refuse(s.lhs + " is given containers of different sizes");
+      // stan::model::assign rejects this when the statement runs, which in
+      // a region may be never.
+      const std::string message = whole_assign_message(s.lhs, base, rhs);
+      if (!message.empty()) {
+        deferred_error(MessageError::InvalidArgument, message);
+        return;
+      }
+      if (rhs.len != base.len)
+        refuse("assignment to " + s.lhs + " changes its size");
+    }
+    Val v = rhs;
+    v.kind = base.kind;
+    v.leaf = base.leaf;
+    v.rows = base.rows;
+    v.cols = base.cols;
+    v.dims = base.dims;
+    target->val = v;
+    note_assigned(s.lhs);
+    return;
+  }
+  require_assigned(s.lhs);
+  const Selection sel = select(base, s.lhs_idx, true);
+  target = lookup(s.lhs);
+  const int64_t cells = (int64_t)sel.offsets.size();
+  if (sel.collapsed) {
+    if (!rhs.scalar()) refuse("assignment of a container to one element");
+  } else if (rhs.scalar()) {
+    refuse("assignment of a scalar to a slice of " + s.lhs);
+  } else if (rhs.len != cells) {
+    deferred_error(MessageError::InvalidArgument,
+                   slice_assign_message(s.lhs, base, s.lhs_idx, sel, rhs));
+    return;
+  }
+  if (cells == 0) return;
+  // Fold an assignment of known values into a known container.
+  if (base.known && rhs.known && !sel.shift.valid() &&
+      !sel.cell_shift.valid()) {
+    Val v = base;
+    for (int64_t k = 0; k < cells; ++k)
+      v.kv[(size_t)sel.offsets[(size_t)k]] =
+          rhs.kv[sel.collapsed ? 0 : (size_t)k];
+    target->val = v;
+    return;
+  }
+  if (base.scalar()) refuse("indexed assignment to a scalar");
+  ValueId x = materialize(base);
+  const ValueId r = sel.collapsed ? ValueId{} : materialize(rhs);
+  for (int64_t k = 0; k < cells; ++k) {
+    ValueId at = b_.constant_i32((int32_t)sel.offsets[(size_t)k]);
+    if (sel.shift.valid()) at = b_.binary(BinaryOp::IAdd, at, sel.shift);
+    if (sel.cell_shift.valid())
+      at = b_.binary(BinaryOp::IAdd, at,
+                     b_.extract(sel.cell_shift, {b_.constant_i32((int32_t)k)}));
+    ValueId value;
+    if (sel.collapsed) {
+      value = materialize(rhs);
+      if (rhs.is_int) value = b_.cast(CastOp::ToF64, value);
+    } else {
+      value = b_.extract(r, {b_.constant_i32((int32_t)k)});
+    }
+    x = b_.insert(x, {at}, value);
+  }
+  Val v = base;
+  v.known = false;
+  v.kv.clear();
+  v.v = x;
+  target->val = v;
+}
+
+void Lowerer::target_add(const mir::Stmt& s) {
+  if (m_.functions[fn_].role == FunctionRole::Callback)
+    refuse("target += in a callback");
+  if (opts.in_write_array) refuse("target += outside the model block");
+  const Val v = to_real(expr(s.target));
+  if (!v.scalar() && v.len == 0) return;
+  if (!v.scalar() && v.len > kPlainSumMax) {
+    Val out;
+    const Val total = kernel(OP_SUM_VEC, {v}, out, 0, 0x1, {}, "target");
+    add_to_target(total);
+    return;
+  }
+  add_to_target(v);
+}
+
+void Lowerer::add_to_target(const Val& v) {
+  const ValueId x = materialize(v);
+  if (iter_terms_) {
+    // TargetAdd's order: the elements one at a time.
+    Binding& term = scopes_.front()[kIterTerm];
+    ValueId acc = materialize(term.val);
+    if (v.scalar()) {
+      acc = b_.binary(BinaryOp::Add, acc, x);
+    } else {
+      for (int64_t k = 0; k < v.len; ++k)
+        acc = b_.binary(BinaryOp::Add, acc,
+                        b_.extract(x, {b_.constant_i32((int32_t)k)}));
+    }
+    Val next = known_scalar(0.0, false);
+    next.known = false;
+    next.kv.clear();
+    next.v = acc;
+    term.val = next;
+    return;
+  }
+  b_.target_add(x);
+  if (!track_target_) return;
+  // TargetAdd adds the elements one at a time, in order.
+  Binding& delta = scopes_.front()[kTargetDelta];
+  ValueId acc = materialize(delta.val);
+  if (v.scalar()) {
+    acc = b_.binary(BinaryOp::Add, acc, x);
+  } else {
+    for (int64_t k = 0; k < v.len; ++k)
+      acc = b_.binary(BinaryOp::Add, acc,
+                      b_.extract(x, {b_.constant_i32((int32_t)k)}));
+  }
+  Val next = known_scalar(0.0, false);
+  next.known = false;
+  next.kv.clear();
+  next.v = acc;
+  delta.val = next;
+}
+
+Binding* Lowerer::empty_status(const std::string& name) {
+  if (name.empty() || name[0] == '\x01') return nullptr;
+  const std::string key = kEmptyStatusPrefix + name;
+  if (Binding* b = find_local(key)) return b;
+  // A local of the region (or an inlined body) that shadows the outer name
+  // has no outer status.
+  if (frames_.size() != 1) return nullptr;
+  for (size_t k = 1; k < scopes_.size(); ++k)
+    if (scopes_[k].count(name)) return nullptr;
+  if (opts.entered_empty.count(name)) {
+    bind_outer(key, known_scalar(1.0, false), false);
+    return &scopes_.front()[key];
+  }
+  if (opts.empty_status_in.count(name)) return extern_binding(key, true);
+  return nullptr;
+}
+
+void Lowerer::require_assigned(const std::string& name) {
+  Binding* status = empty_status(name);
+  if (!status) return;
+  const Val st = status->val;
+  if (st.known && st.kv[0] == 0.0) return;
+  const std::string text =
+      "stanli does not support a local whose size depends on a branch on "
+      "parameters: " +
+      name + " was not assigned on this path";
+  // stanli's limit, not a Stan error: the check is not an effect of the
+  // program, so a region map can still take a loop whose status lowering
+  // cannot decide (an inlined function's return through a break).
+  MessageSpec spec;
+  spec.chunks = {text};
+  spec.error = MessageError::Runtime;
+  if (st.known) {
+    b_.unsupported_check(spec);
+  } else {
+    const ValueId unassigned =
+        b_.cmp(CmpOp::Ne, materialize(st), b_.constant(0.0));
+    runtime_if(unassigned, [&] { b_.unsupported_check(spec); }, [] {});
+  }
+  // The paths that continue past the check have it assigned.
+  note_assigned(name);
+}
+
+void Lowerer::note_assigned(const std::string& name) {
+  if (Binding* status = empty_status(name))
+    status->val = known_scalar(0.0, false);
+}
+
+void Lowerer::deferred_error(MessageError error, const std::string& text) {
+  MessageSpec spec;
+  spec.chunks = {text};
+  spec.error = error;
+  b_.message(OpKind::Reject, spec, {});
+}
+
+void Lowerer::message(const mir::Stmt& s, MessageAction action) {
+  std::vector<ValueId> values;
+  std::vector<MessageShape> shapes;
+  MessageSpec spec = lower_message_arguments(
+      s.fn_args, s.print_layout, [&](const mir::Expr& argument) {
+        const Val v = expr(argument);
+        values.push_back(materialize(v));
+        MessageShape shape;
+        shape.integer = message_integer(argument);
+        if (v.kind == ViewKind::Array) {
+          shape.dims = v.dims;
+          shape.matrix_leaf = v.leaf == ViewKind::Matrix;
+        } else if (v.kind == ViewKind::Matrix) {
+          shape.dims = {v.rows, v.cols};
+          shape.matrix_leaf = true;
+        } else if (!v.scalar()) {
+          shape.dims = {v.len};
+        }
+        shapes.push_back(std::move(shape));
+      });
+  spec.error = message_error(action);
+  spec.shapes = std::move(shapes);
+  const OpKind kind = action == MessageAction::Print    ? OpKind::Print
+                      : action == MessageAction::Reject ? OpKind::Reject
+                                                        : OpKind::FatalError;
+  b_.message(kind, spec, values);
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+
+namespace {
+Val known_int_array(const std::vector<long>& values,
+                    std::vector<int64_t> dims) {
+  if (dims.empty()) dims = {(int64_t)values.size()};
+  std::vector<int> narrow;
+  narrow.reserve(values.size());
+  for (long x : values) {
+    if (x < INT_MIN || x > INT_MAX) refuse("integer array value out of range");
+    narrow.push_back((int)x);
+  }
+  Val r;
+  r.kind = ViewKind::Array;
+  r.dims = dims;
+  r.len = (int64_t)values.size();
+  r.is_int = true;
+  r.known = true;
+  r.kv = serialized_to_graph(narrow, dims);
+  return r;
+}
+}  // namespace
+
+Val Lowerer::expr(const mir::Expr& e) {
+  if (e.unsized.leaf == mir::UnsizedLeaf::Complex) refuse("complex values");
+  Val r;
+  switch (e.kind) {
+    case mir::Expr::LitInt:
+      if (e.lit_i < INT_MIN || e.lit_i > INT_MAX)
+        refuse("integer literal out of range");
+      r = known_scalar((double)e.lit_i, true);
+      break;
+    case mir::Expr::LitReal:
+      r = known_scalar(e.lit, false);
+      break;
+    case mir::Expr::Var:
+      r = var(e);
+      break;
+    case mir::Expr::FunApp:
+      r = call(e);
+      break;
+    case mir::Expr::Indexed:
+      r = indexed(e);
+      break;
+    case mir::Expr::TernaryIf: {
+      if (e.args.size() != 3) refuse("malformed conditional expression");
+      const bool real = e.unsized.leaf != mir::UnsizedLeaf::Int;
+      const auto arm = [&](const mir::Expr& x) {
+        Val v = expr(x);
+        return real ? to_real(v) : v;
+      };
+      const Val c = expr(e.args[0]);
+      if (!c.scalar()) refuse("a condition must be a scalar");
+      if (c.known) {
+        r = arm(e.args[c.kv[0] != 0.0 ? 1 : 2]);
+        break;
+      }
+      r = value_if(
+          as_i1(c), [&] { return arm(e.args[1]); },
+          [&] { return arm(e.args[2]); });
+      break;
+    }
+    case mir::Expr::EAnd:
+    case mir::Expr::EOr: {
+      if (e.args.size() != 2) refuse("malformed logical expression");
+      const bool is_and = e.kind == mir::Expr::EAnd;
+      const auto rhs = [&] {
+        return compare(CmpOp::Ne, expr(e.args[1]), known_scalar(0, true));
+      };
+      const Val a = expr(e.args[0]);
+      if (!a.scalar()) refuse("a condition must be a scalar");
+      if (a.known) {
+        const bool set = a.kv[0] != 0.0;
+        if (is_and && !set) {
+          r = known_scalar(0, true);
+        } else if (!is_and && set) {
+          r = known_scalar(1, true);
+        } else {
+          r = rhs();
+        }
+        break;
+      }
+      if (is_and)
+        r = value_if(as_i1(a), rhs, [] { return known_scalar(0, true); });
+      else
+        r = value_if(as_i1(a), [] { return known_scalar(1, true); }, rhs);
+      break;
+    }
+    default:
+      refuse("expression " + e.raw);
+  }
+  if (r.is_int && e.unsized.leaf != mir::UnsizedLeaf::Int &&
+      e.unsized.leaf != mir::UnsizedLeaf::Unknown)
+    r = to_real(r);
+  return r;
+}
+
+Val Lowerer::var(const mir::Expr& e) {
+  if (e.fn_type) refuse("a function used as a value");
+  require_assigned(e.name);
+  if (Binding* b = find_local(e.name)) return b->val;
+  if (frames_.size() == 1) {
+    if (e.data_only && e.unsized.leaf == mir::UnsizedLeaf::Int) {
+      if (e.unsized.depth == 0 && opts.extern_int) {
+        long v;
+        if (opts.extern_int(e, &v)) return known_scalar((double)v, true);
+      }
+      if (e.unsized.depth > 0 && opts.extern_ints) {
+        std::vector<long> values;
+        std::vector<int64_t> dims;
+        if (opts.extern_ints(e, &values, &dims))
+          return known_int_array(values, dims);
+      }
+    }
+    // A data-only real scalar that the host can evaluate folds, so that a
+    // branch on it compiles only the arm it takes.
+    if (e.data_only && mir::is_unsized(e, mir::UnsizedLeaf::Real) &&
+        opts.extern_real) {
+      double value = 0;
+      if (opts.extern_real(e, &value)) {
+        bind_outer(e.name, known_scalar(value, false), false);
+        return scopes_.front()[e.name].val;
+      }
+    }
+    if (Binding* b = extern_binding(e.name)) return b->val;
+  }
+  refuse("unknown name " + e.name);
+}
+
+long Lowerer::int_of(const mir::Expr& e) {
+  const Val v = expr(e);
+  if (!v.known || !v.is_int || !v.scalar())
+    refuse("an extent or index is not an integer known at compile time");
+  return (long)v.kv[0];
+}
+
+bool Lowerer::try_int(const mir::Expr& e, long* out) {
+  try {
+    const Val v = expr(e);
+    if (!v.known || !v.is_int || !v.scalar()) return false;
+    *out = (long)v.kv[0];
+    return true;
+  } catch (const Refuse&) {
+    return false;
+  }
+}
+
+std::vector<long> Lowerer::ints_of(const mir::Expr& e) {
+  const Val v = expr(e);
+  if (!v.known || !v.is_int) refuse("integer values must be known");
+  return std::vector<long>(v.kv.begin(), v.kv.end());
+}
+
+Val Lowerer::indexed(const mir::Expr& e) {
+  if (e.args.empty()) refuse("malformed index expression");
+  const mir::Expr& base_e = e.args[0];
+  // The host evaluates the read only once the region has resolved its
+  // indices: an index that reads a local the region assigns (a loop
+  // counter) does not have the host's value.
+  mir::Expr resolved;
+  if (frames_.size() == 1 && e.data_only &&
+      e.unsized.leaf == mir::UnsizedLeaf::Int &&
+      base_e.kind == mir::Expr::Var && !find_local(base_e.name) &&
+      (resolved = e, literalize_locals(&resolved))) {
+    if (e.unsized.depth == 0 && opts.extern_int) {
+      long v;
+      if (opts.extern_int(resolved, &v)) return known_scalar((double)v, true);
+    }
+    if (e.unsized.depth > 0 && opts.extern_ints) {
+      std::vector<long> values;
+      std::vector<int64_t> dims;
+      if (opts.extern_ints(resolved, &values, &dims))
+        return known_int_array(values, dims);
+    }
+  }
+  const Val base = expr(base_e);
+  const std::vector<mir::Expr> idx(e.args.begin() + 1, e.args.end());
+  const Selection sel = select(base, idx, false);
+  return gather(base, sel);
+}
+
+// Stan's indexing over graph storage: array axes outer-major, then the
+// leaf's axes (a matrix column-major). Each Single index either is known
+// (a fixed position, with a CheckIndex that always throws when it is out of
+// range, since Stan only throws when the statement runs) or adds a runtime
+// shift after its own CheckIndex.
+std::string Lowerer::slice_assign_message(const std::string& name,
+                                          const Val& base,
+                                          const std::vector<mir::Expr>& idx,
+                                          const Selection& sel,
+                                          const Val& rhs) {
+  const int64_t cells = (int64_t)sel.offsets.size();
+  const mir::Expr::Kind first = idx.at(0).kind;
+  const bool between = first == mir::Expr::IndexBetween;
+  const bool upfrom = first == mir::Expr::IndexUpfrom;
+  if (base.kind == ViewKind::Array) {
+    const int64_t want =
+        sel.shape.kind == ViewKind::Array ? array_dims(sel.shape).at(0) : cells;
+    const int64_t got =
+        rhs.kind == ViewKind::Array ? array_dims(rhs).at(0) : rhs.len;
+    if (first != mir::Expr::IndexSingle && want != got)
+      return selected_assign_size_message(name, between, upfrom, true, want,
+                                          got);
+    return "array assignment width mismatch for " + name + ": " +
+           std::to_string(cells) + " selected, " + std::to_string(rhs.len) +
+           " assigned";
+  }
+  if (base.kind == ViewKind::Matrix)
+    return "matrix assignment width mismatch for " + name + ": " +
+           std::to_string(cells) + " selected, " + std::to_string(rhs.len) +
+           " assigned";
+  return selected_assign_size_message(name, between, upfrom, false, cells,
+                                      rhs.len);
+}
+
+Lowerer::Selection Lowerer::select(const Val& base,
+                                   const std::vector<mir::Expr>& idx,
+                                   bool assign) {
+  std::vector<int64_t> ext;
+  size_t depth = 0;
+  ViewKind leaf = ViewKind::Flat;
+  if (base.kind == ViewKind::Array) {
+    ext = base.dims;
+    leaf = base.leaf;
+    depth = ext.size() - leaf_rank(leaf);
+  } else if (base.kind == ViewKind::Matrix) {
+    ext = {base.rows, base.cols};
+    leaf = ViewKind::Matrix;
+  } else if (base.kind == ViewKind::Vector ||
+             base.kind == ViewKind::RowVector) {
+    ext = {base.len};
+    leaf = base.kind;
+  } else {
+    refuse("indexing a scalar");
+  }
+  if (idx.size() > ext.size()) refuse("too many indexes");
+  const size_t n_axes = ext.size();
+  std::vector<int64_t> stride(n_axes, 1);
+  int64_t leaf_size = 1;
+  for (size_t a = depth; a < n_axes; ++a) leaf_size *= ext[a];
+  int64_t st = leaf_size;
+  for (size_t a = depth; a-- > 0;) {
+    stride[a] = st;
+    st *= ext[a];
+  }
+  if (leaf == ViewKind::Matrix) stride[depth + 1] = ext[depth];
+
+  Selection sel;
+  std::vector<std::vector<int64_t>> pos(n_axes);
+  // The axis of a multi-index with runtime values: pos lists positions in
+  // dyn_values there, not cells.
+  int dyn_axis = -1;
+  ValueId dyn_values;
+  std::vector<bool> collapse(n_axes, false);
+  const auto add_shift = [&](ValueId term) {
+    sel.shift =
+        sel.shift.valid() ? b_.binary(BinaryOp::IAdd, sel.shift, term) : term;
+  };
+  // Stan Math's name for a single or multi index into axis k
+  // (stan/model/indexing/rvalue.hpp and assign.hpp; the same labels as
+  // mir_interp.hpp). Empty where its message is not reproduced.
+  const auto label = [&](size_t k, bool multi) -> std::string {
+    if (k < depth) {
+      if (multi) return assign ? "" : "array[..., ...] index";
+      return assign ? "array[uni,...] assign" : "array[uni, ...] index";
+    }
+    if (leaf == ViewKind::Vector || leaf == ViewKind::RowVector) {
+      if (multi) return assign ? "" : "vector[multi] indexing";
+      return assign ? "vector[uni] assign" : "vector[uni] indexing";
+    }
+    if (leaf == ViewKind::Matrix && !assign && !multi) {
+      // As structured_loop.cpp labels them: the other axis's index decides.
+      const auto kind_of = [&](size_t a) {
+        return a < idx.size() ? idx[a].kind : mir::Expr::IndexAll;
+      };
+      if (k == depth) {
+        const auto column = kind_of(depth + 1);
+        if (column == mir::Expr::IndexAll) return "matrix[uni] indexing";
+        if (column == mir::Expr::IndexSingle)
+          return "matrix[uni,uni] row indexing";
+        return "";
+      }
+      const auto row = kind_of(depth);
+      if (row == mir::Expr::IndexSingle)
+        return "matrix[uni,uni] column indexing";
+      if (row != mir::Expr::IndexMulti)
+        return "matrix[..., uni] column indexing";
+    }
+    return "";
+  };
+  const auto known_position = [&](long i, int64_t extent, size_t k,
+                                  bool multi) -> int64_t {
+    if (i < 1 || i > extent) {
+      b_.check_index(
+          b_.constant_i32((int32_t)std::clamp<long>(i, INT_MIN, INT_MAX)),
+          extent, label(k, multi));
+      return 0;
+    }
+    return i - 1;
+  };
+  for (size_t k = 0; k < n_axes; ++k) {
+    if (k >= idx.size() || idx[k].kind == mir::Expr::IndexAll) {
+      for (int64_t p = 0; p < ext[k]; ++p) pos[k].push_back(p);
+      continue;
+    }
+    const mir::Expr& ix = idx[k];
+    switch (ix.kind) {
+      case mir::Expr::IndexSingle: {
+        if (ix.args.size() != 1) refuse("malformed index");
+        const Val iv = expr(ix.args[0]);
+        if (!iv.scalar() || !iv.is_int) refuse("an index must be an int");
+        collapse[k] = true;
+        if (iv.known) {
+          pos[k] = {known_position((long)iv.kv[0], ext[k], k, false)};
+          break;
+        }
+        b_.check_index(iv.v, ext[k], label(k, false));
+        ValueId term = b_.binary(BinaryOp::ISub, iv.v, b_.constant_i32(1));
+        if (stride[k] != 1)
+          term = b_.binary(BinaryOp::IMul, term,
+                           b_.constant_i32((int32_t)stride[k]));
+        add_shift(term);
+        pos[k] = {0};
+        break;
+      }
+      case mir::Expr::IndexUpfrom:
+      case mir::Expr::IndexBetween: {
+        const bool upfrom = ix.kind == mir::Expr::IndexUpfrom;
+        if (ix.args.size() != (upfrom ? 1u : 2u)) refuse("malformed range");
+        long lo, hi = 0;
+        if (!try_int(ix.args[0], &lo) || (!upfrom && !try_int(ix.args[1], &hi)))
+          refuse("a range index with runtime bounds");
+        const SelectorSite site =
+            selector_site(k, depth, leaf == ViewKind::Matrix);
+        const RangeSelection rs = resolve_range_selector(
+            site, ext[k], lo,
+            upfrom ? std::optional<int64_t>() : std::optional<int64_t>(hi));
+        if (!rs.ok()) {
+          if (assign && rs.count < 0)
+            refuse("a range assignment of negative size");
+          const RangeSelectorError err =
+              range_selector_error(rs, site, upfrom, assign, ext[k]);
+          deferred_error(err.out_of_range ? MessageError::OutOfRange
+                                          : MessageError::Domain,
+                         err.message);
+          break;
+        }
+        for (int64_t c = 0; c < rs.count; ++c)
+          pos[k].push_back(rs.first - 1 + c);
+        break;
+      }
+      case mir::Expr::IndexMulti: {
+        if (ix.args.size() != 1) refuse("malformed multi-index");
+        const Val iv = expr(ix.args[0]);
+        if (!iv.is_int) refuse("a multi-index of reals");
+        if (iv.known) {
+          for (double x : iv.kv)
+            pos[k].push_back(known_position((long)x, ext[k], k, true));
+          break;
+        }
+        // Values known only at run time: each is checked in order, as
+        // Stan does, and contributes (value - 1) * stride to its cells.
+        if (iv.kind != ViewKind::Array || array_dims(iv).size() != 1)
+          refuse("a multi-index that is not a one-dimensional array");
+        if (dyn_axis >= 0) refuse("two multi-indexes with runtime values");
+        dyn_axis = (int)k;
+        const ValueId values = materialize(iv);
+        for (int64_t j = 0; j < iv.len; ++j) {
+          b_.check_index(
+              b_.cast(CastOp::ToI32,
+                      b_.extract(values, {b_.constant_i32((int32_t)j)})),
+              ext[k], label(k, true));
+          pos[k].push_back(j);
+        }
+        dyn_values = values;
+        break;
+      }
+      default:
+        refuse("index kind");
+    }
+  }
+  // Cells in storage order: array axes outer-major, a matrix column-major.
+  std::vector<size_t> order;
+  for (size_t a = 0; a < depth; ++a) order.push_back(a);
+  if (leaf == ViewKind::Matrix) {
+    order.push_back(depth + 1);
+    order.push_back(depth);
+  } else if (leaf_rank(leaf) == 1) {
+    order.push_back(depth);
+  }
+  std::vector<int32_t> dyn_of_cell;
+  std::function<void(size_t, int64_t, int64_t)> walk =
+      [&](size_t d, int64_t off, int64_t j) {
+        if (d == order.size()) {
+          sel.offsets.push_back(off);
+          dyn_of_cell.push_back((int32_t)j);
+          return;
+        }
+        const size_t a = order[d];
+        for (int64_t p : pos[a]) {
+          if ((int)a == dyn_axis)
+            walk(d + 1, off, p);
+          else
+            walk(d + 1, off + p * stride[a], j);
+        }
+      };
+  walk(0, 0, 0);
+  if (dyn_axis >= 0 && !sel.offsets.empty()) {
+    // (values[j] - 1) * stride for each cell's position j.
+    ValueId t = b_.gather(dyn_values, b_.constant_ivec(dyn_of_cell));
+    t = b_.binary(BinaryOp::Sub, t, b_.constant(1.0));
+    if (stride[(size_t)dyn_axis] != 1)
+      t = b_.binary(BinaryOp::Mul, t,
+                    b_.constant((double)stride[(size_t)dyn_axis]));
+    sel.cell_shift = b_.cast(CastOp::ToI32, t);
+  }
+
+  Val shape;
+  shape.is_int = base.is_int;
+  std::vector<int64_t> kept;
+  for (size_t a = 0; a < depth; ++a)
+    if (!collapse[a]) kept.push_back((int64_t)pos[a].size());
+  ViewKind rleaf = ViewKind::Flat;
+  std::vector<int64_t> leaf_dims;
+  int64_t rows = 0, cols = 0;
+  if (leaf == ViewKind::Matrix) {
+    const bool rk = !collapse[depth], ck = !collapse[depth + 1];
+    rows = (int64_t)pos[depth].size();
+    cols = (int64_t)pos[depth + 1].size();
+    if (rk && ck) {
+      rleaf = ViewKind::Matrix;
+      leaf_dims = {rows, cols};
+    } else if (rk) {
+      rleaf = ViewKind::Vector;
+      leaf_dims = {rows};
+    } else if (ck) {
+      rleaf = ViewKind::RowVector;
+      leaf_dims = {cols};
+    }
+  } else if (leaf_rank(leaf) == 1 && !collapse[depth]) {
+    rleaf = leaf;
+    leaf_dims = {(int64_t)pos[depth].size()};
+  }
+  shape.len = (int64_t)sel.offsets.size();
+  if (!kept.empty()) {
+    shape.kind = ViewKind::Array;
+    shape.leaf = rleaf;
+    shape.dims = kept;
+    shape.dims.insert(shape.dims.end(), leaf_dims.begin(), leaf_dims.end());
+    if (rleaf == ViewKind::Matrix) {
+      shape.rows = rows;
+      shape.cols = cols;
+    }
+  } else {
+    shape.kind = rleaf;
+    if (rleaf == ViewKind::Matrix) {
+      shape.rows = rows;
+      shape.cols = cols;
+    }
+  }
+  sel.collapsed = shape.kind == ViewKind::Flat;
+  if (sel.collapsed && sel.offsets.size() != 1)
+    refuse("internal: scalar index");
+  if (sel.collapsed) shape.len = 1;
+  sel.shape = shape;
+  return sel;
+}
+
+ValueId Lowerer::offset_vector(const Selection& sel) {
+  std::vector<int32_t> offsets;
+  offsets.reserve(sel.offsets.size());
+  for (int64_t o : sel.offsets) offsets.push_back((int32_t)o);
+  ValueId idx = b_.constant_ivec(offsets);
+  if (sel.shift.valid()) idx = b_.binary(BinaryOp::IAdd, idx, sel.shift);
+  if (sel.cell_shift.valid())
+    idx = b_.binary(BinaryOp::IAdd, idx, sel.cell_shift);
+  return idx;
+}
+
+Val Lowerer::gather(const Val& base, const Selection& sel) {
+  Val r = sel.shape;
+  const bool static_offsets = !sel.shift.valid() && !sel.cell_shift.valid();
+  bool in_bounds = true;
+  for (int64_t o : sel.offsets)
+    if (o < 0 || o >= base.len) in_bounds = false;
+  if (sel.collapsed) {
+    if (base.known && static_offsets) {
+      // A failed CheckIndex runs first; the placeholder is never read.
+      r.known = true;
+      r.kv = {in_bounds ? base.kv[(size_t)sel.offsets[0]]
+                        : std::numeric_limits<double>::quiet_NaN()};
+      if (r.is_int && !in_bounds) r.kv = {0.0};
+      return r;
+    }
+    ValueId at = b_.constant_i32((int32_t)sel.offsets[0]);
+    if (sel.shift.valid()) at = b_.binary(BinaryOp::IAdd, at, sel.shift);
+    ValueId v = b_.extract(materialize(base), {at});
+    if (base.is_int) v = b_.cast(CastOp::ToI32, v);
+    r.v = v;
+    return r;
+  }
+  if (sel.offsets.empty()) {
+    r.known = true;
+    r.kv.clear();
+    return r;
+  }
+  if (base.known && static_offsets && in_bounds) {
+    r.known = true;
+    for (int64_t o : sel.offsets) r.kv.push_back(base.kv[(size_t)o]);
+    return r;
+  }
+  bool identity = static_offsets && (int64_t)sel.offsets.size() == base.len;
+  for (size_t k = 0; identity && k < sel.offsets.size(); ++k)
+    identity = sel.offsets[k] == (int64_t)k;
+  if (identity) {
+    r.known = base.known;
+    r.kv = base.kv;
+    r.v = base.v;
+    return r;
+  }
+  r.v = b_.gather(materialize(base), offset_vector(sel));
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+bool Lowerer::autodiff(const mir::Expr& e) const {
+  if (opts.in_write_array) return false;
+  const Frame& f = frames_.back();
+  return mir::instantiated_autodiff(e, f.locals, [&](const mir::Expr& v) {
+    if (!f.typed) return true;
+    const auto it = f.formals.find(v.name);
+    return it != f.formals.end() ? it->second : f.locals;
+  });
+}
+
+// A CallKernel on the graph kernel `opcode`, bound exactly as the graph
+// executor binds an op with these slot lengths.
+Val Lowerer::kernel(uint16_t opcode, const std::vector<Val>& args, Val out,
+                    uint8_t variant, uint8_t adjoint_mask,
+                    std::vector<int32_t> idata, const std::string& name,
+                    std::shared_ptr<const void> udata) {
+  if (args.size() > 6) refuse(name + ": too many kernel arguments");
+  const bool integer = out.is_int;
+  if (!out.scalar() && out.len == 0) {
+    out.known = true;
+    out.kv.clear();
+    return out;
+  }
+  std::vector<ValueId> ins;
+  std::vector<int64_t> lens;
+  for (const Val& a : args) {
+    ins.push_back(materialize(a));
+    lens.push_back(a.scalar() ? 1 : a.len);
+  }
+  KernelSite site;
+  if (!bind_kernel_site(opcode, variant, lens, out.scalar() ? 1 : out.len,
+                        std::move(idata), std::move(udata), &site))
+    refuse(name + ": graph kernel is unavailable");
+  site.adjoint_mask = adjoint_mask;
+  const uint32_t at = b_.add_site(std::move(site));
+  const Type t = out.scalar() ? Type::scalar() : Type::vec((int32_t)out.len);
+  ValueId y = b_.call_kernel(at, ins, {t})[0];
+  if (integer && out.scalar()) y = b_.cast(CastOp::ToI32, y);
+  out.v = y;
+  out.known = false;
+  out.kv.clear();
+  return out;
+}
+
+Val Lowerer::sub_range(const Val& base, int64_t at, int64_t len, Val shape) {
+  shape.len = len;
+  shape.is_int = base.is_int;
+  if (len == 0) {
+    shape.known = true;
+    return shape;
+  }
+  if (base.known) {
+    shape.known = true;
+    shape.kv.assign(base.kv.begin() + at, base.kv.begin() + at + len);
+    return shape;
+  }
+  std::vector<int32_t> idx;
+  for (int64_t k = 0; k < len; ++k) idx.push_back((int32_t)(at + k));
+  shape.v = b_.gather(materialize(base), b_.constant_ivec(idx));
+  return shape;
+}
+
+// Serial reduce_sum: one call of the partial sum over the whole slice, with
+// bounds 1 and size(slice), as CmdStan's serial path does.
+Val Lowerer::reduce_sum(const mir::Expr& e) {
+  if (e.args.size() < 3)
+    refuse(
+        "reduce_sum: expected a partial-sum function, a sliced argument, "
+        "and a grainsize");
+  if (e.args[0].kind != mir::Expr::Var)
+    refuse("reduce_sum: the partial-sum argument is not a function name");
+  if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Real)
+    refuse("reduce_sum: result is not a real");
+  if (!funs_) refuse("reduce_sum without function bodies");
+  const auto found = funs_->find(mir::function_key(e.args[0]));
+  if (found == funs_->end())
+    refuse("reduce_sum: unknown partial-sum function " + e.args[0].name);
+  const mir::FunDef& f = *found->second;
+  if (f.arg_names.size() != e.args.size())
+    refuse("reduce_sum: partial-sum arity does not match the call");
+
+  const Val slice = expr(e.args[1]);
+  if (slice.kind != ViewKind::Array || slice.dims.empty())
+    refuse("reduce_sum: the sliced argument is not an array");
+  const Val grainsize = expr(e.args[2]);
+  if (!grainsize.scalar() || !grainsize.is_int)
+    refuse("reduce_sum: grainsize is not an integer scalar");
+  // The shared arguments are evaluated before the empty-slice return, as
+  // in C++.
+  std::vector<Val> args{slice, Val{}, Val{}};
+  std::vector<bool> vars{autodiff(e.args[1]), false, false};
+  for (size_t k = 3; k < e.args.size(); ++k) {
+    args.push_back(expr(e.args[k]));
+    vars.push_back(!args.back().is_int && autodiff(e.args[k]));
+  }
+  const std::string positive = "reduce_sum grainsize must be positive";
+  if (grainsize.known) {
+    if (grainsize.kv[0] < 1) deferred_error(MessageError::Domain, positive);
+  } else {
+    runtime_if(
+        b_.cmp(CmpOp::Lt, materialize(grainsize), b_.constant_i32(1)),
+        [&] { deferred_error(MessageError::Domain, positive); }, [] {});
+  }
+  const int64_t n = slice.dims.front();
+  if (n == 0) return known_scalar(0.0, false);
+  if (n > std::numeric_limits<int32_t>::max())
+    refuse("reduce_sum: slice bound exceeds the Stan integer range");
+  args[1] = known_scalar(1, true);
+  args[2] = known_scalar((double)n, true);
+  if (inline_depth_ >= kInlineDepthMax) refuse("function inlining too deep");
+  ++inline_depth_;
+  // An _lupdf functor inherits the caller's normalization; an _lpdf one
+  // forces the normalized density.
+  const std::optional<Val> out =
+      function_body(f, args, vars, frame().propto && e.args[0].fn_propto);
+  --inline_depth_;
+  if (!out || !out->scalar() || out->is_int)
+    refuse("reduce_sum: partial sum is not a real");
+  return *out;
+}
+
+Val Lowerer::map_rect(const mir::Expr& e) {
+  if (e.args.size() != 5)
+    refuse(
+        "map_rect: expected function, shared parameters, job parameters, "
+        "real data, and integer data");
+  if (e.args[0].kind != mir::Expr::Var)
+    refuse("map_rect: callback argument is not a function name");
+  if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Vector)
+    refuse("map_rect: result is not a vector");
+  if (!funs_) refuse("map_rect without function bodies");
+  const auto found = funs_->find(mir::function_key(e.args[0]));
+  if (found == funs_->end())
+    refuse("map_rect: unknown callback function " + e.args[0].name);
+  const mir::FunDef& f = *found->second;
+  if (f.arg_names.size() != 4)
+    refuse("map_rect: callback arity does not match the call");
+
+  const Val shared = expr(e.args[1]);
+  const Val jobs = expr(e.args[2]);
+  const Val real_data = expr(e.args[3]);
+  const Val ints = expr(e.args[4]);
+  if (shared.kind != ViewKind::Vector)
+    refuse("map_rect: shared parameters are not a vector");
+  const std::vector<int64_t> job_dims = array_dims(jobs);
+  const std::vector<int64_t> real_dims = array_dims(real_data);
+  if (jobs.kind != ViewKind::Array || jobs.leaf != ViewKind::Vector ||
+      job_dims.size() != 2)
+    refuse("map_rect: job parameters are not an array of vectors");
+  if (real_data.kind != ViewKind::Array || real_data.leaf != ViewKind::Flat ||
+      real_dims.size() != 2)
+    refuse("map_rect: real data are not a two-dimensional array");
+  if (!ints.known || !ints.is_int || ints.kind != ViewKind::Array ||
+      e.args[4].unsized.depth != 2)
+    refuse("map_rect: integer data are not known at compile time");
+  const std::vector<int64_t> int_dims = array_dims(ints);
+  const int64_t n = job_dims[0];
+  // A stored integer array may omit a trailing singleton dimension; the
+  // value count recovers it.
+  const int64_t int_width = int_dims.size() == 2
+                                ? int_dims[1]
+                                : (n == 0 ? 0 : (int64_t)ints.kv.size() / n);
+  if (n != real_dims[0] || (int_dims.size() == 2 && n != int_dims[0]) ||
+      (int64_t)ints.kv.size() != n * int_width)
+    refuse("map_rect: job parameters and job data sizes do not match");
+  const int64_t job_width = job_dims[1];
+  const int64_t real_width = real_dims[1];
+
+  const bool shared_var = autodiff(e.args[1]);
+  const bool jobs_var = autodiff(e.args[2]);
+  std::vector<ValueId> parts;
+  int64_t total = 0;
+  for (int64_t job = 0; job < n; ++job) {
+    Val job_shape;
+    job_shape.kind = ViewKind::Vector;
+    Val real_shape;
+    real_shape.kind = ViewKind::Array;
+    real_shape.dims = {real_width};
+    std::vector<Val> args{
+        shared, sub_range(jobs, job * job_width, job_width, job_shape),
+        sub_range(real_data, job * real_width, real_width, real_shape)};
+    // Arrays are stored outer-major, so one job's integers are contiguous.
+    std::vector<long> row(ints.kv.begin() + job * int_width,
+                          ints.kv.begin() + (job + 1) * int_width);
+    args.push_back(known_int_array(row, {int_width}));
+    if (inline_depth_ >= kInlineDepthMax) refuse("function inlining too deep");
+    ++inline_depth_;
+    const std::optional<Val> out = function_body(
+        f, args, {shared_var, jobs_var, false, false}, frame().propto);
+    --inline_depth_;
+    if (!out || out->kind != ViewKind::Vector)
+      refuse("map_rect: callback result is not a vector");
+    if (out->len == 0) continue;
+    parts.push_back(as_real(*out));
+    total += out->len;
+  }
+  Val r;
+  r.kind = ViewKind::Vector;
+  r.len = total;
+  if (total == 0) {
+    r.known = true;
+    return r;
+  }
+  r.v = parts.size() == 1 ? parts[0] : b_.concat(parts);
+  return r;
+}
+
+std::optional<Val> Lowerer::log_sum_exp_range(const mir::Expr& e) {
+  if (e.fn_lib != mir::Expr::Lib::StanLib || e.name != "log_sum_exp" ||
+      e.args.size() != 1 || e.args[0].kind != mir::Expr::Indexed)
+    return std::nullopt;
+  const mir::Expr& slice = e.args[0];
+  if (slice.args.size() != 2 || slice.args[1].kind != mir::Expr::IndexBetween ||
+      slice.args[1].args.size() != 2 ||
+      !(mir::is_unsized(slice.args[0], mir::UnsizedLeaf::Vector) ||
+        mir::is_unsized(slice.args[0], mir::UnsizedLeaf::RowVector)))
+    return std::nullopt;
+  long lo_known, hi_known;
+  if (try_int(slice.args[1].args[0], &lo_known) &&
+      try_int(slice.args[1].args[1], &hi_known))
+    return std::nullopt;  // a static slice
+  const Val base = expr(slice.args[0]);
+  const Val lo = expr(slice.args[1].args[0]);
+  const Val hi = expr(slice.args[1].args[1]);
+  if (base.scalar() || !lo.scalar() || !hi.scalar() || !lo.is_int || !hi.is_int)
+    refuse("log_sum_exp: malformed runtime slice");
+  if (base.len == 0) refuse("log_sum_exp: runtime slice of an empty vector");
+  Val out;
+  return kernel(OP_LOG_SUM_EXP_RANGE, {base, to_real(lo), to_real(hi)}, out, 0,
+                autodiff(slice.args[0]) ? 0x1 : 0x0, {}, e.name);
+}
+
+Val Lowerer::rng(const mir::Expr& e) {
+  // Only generated quantities draw. A callback or a standalone function has
+  // no generator bound.
+  if (!opts.in_write_array)
+    refuse("random number generator " + e.name +
+           " outside generated "
+           "quantities");
+  const bool known_family =
+      scalar_rng_family(e.name) != nullptr || e.name == "categorical_rng" ||
+      e.name == "categorical_logit_rng" || e.name == "poisson_binomial_rng" ||
+      e.name == "multi_normal_cholesky_rng" || e.name == "multi_normal_rng" ||
+      e.name == "dirichlet_rng";
+  if (!known_family) refuse("random number generator " + e.name);
+  std::vector<Val> args;
+  for (const mir::Expr& a : e.args) args.push_back(expr(a));
+  const auto vector_of = [](const Val& v) {
+    return v.kind == ViewKind::Vector;
+  };
+
+  uint8_t variant = 0;
+  Val out;
+  std::vector<int32_t> idata;
+  if (const ScalarRng* family = scalar_rng_family(e.name)) {
+    // Draws stay runtime values: nothing folds them, and an integer draw
+    // used as a size or index is refused like any other runtime integer.
+    const bool int_family = scalar_rng_is_int(*family);
+    const auto leaf =
+        int_family ? mir::UnsizedLeaf::Int : mir::UnsizedLeaf::Real;
+    const bool promoted_int =
+        int_family && e.promoted && e.unsized.leaf == mir::UnsizedLeaf::Real;
+    if (e.unsized.depth > 1 || (e.unsized.leaf != leaf && !promoted_int))
+      refuse(e.name + ": result type does not match scalar RNG family");
+    if (args.size() != scalar_rng_arity(*family))
+      refuse(e.name + ": wrong number of arguments");
+    if ((*family == ScalarRng::Binomial ||
+         *family == ScalarRng::BetaBinomial) &&
+        e.args[0].unsized.leaf != mir::UnsizedLeaf::Int)
+      refuse(e.name + ": first argument must be int");
+    int container_mask = 0;
+    int64_t out_len = 1;
+    for (size_t k = 0; k < args.size(); ++k) {
+      const auto& type = e.args[k].unsized;
+      const bool scalar =
+          type.depth == 0 && (type.leaf == mir::UnsizedLeaf::Real ||
+                              type.leaf == mir::UnsizedLeaf::Int);
+      const bool array =
+          type.depth == 1 && (type.leaf == mir::UnsizedLeaf::Real ||
+                              type.leaf == mir::UnsizedLeaf::Int);
+      if (scalar) {
+        if (!args[k].scalar()) refuse(e.name + ": expected scalar storage");
+      } else {
+        if (!array &&
+            !(type.depth == 0 && (type.leaf == mir::UnsizedLeaf::Vector ||
+                                  type.leaf == mir::UnsizedLeaf::RowVector)))
+          refuse(e.name + ": expected scalar or one-dimensional arguments");
+        if (container_mask != 0 && args[k].len != out_len)
+          refuse(e.name + ": argument lengths disagree");
+        container_mask |= 1 << k;
+        out_len = args[k].len;
+      }
+    }
+    if ((e.unsized.depth == 1) != (container_mask != 0))
+      refuse(e.name + ": result shape does not match RNG arguments");
+    if (container_mask != 0) {
+      idata.push_back(container_mask);
+      out.kind = ViewKind::Array;
+      out.len = out_len;
+      out.dims = {out_len};
+    }
+    out.is_int = int_family && !promoted_int;
+    variant = static_cast<uint8_t>(*family);
+  } else if (e.name == "categorical_rng" || e.name == "categorical_logit_rng" ||
+             e.name == "poisson_binomial_rng") {
+    const bool promoted_int =
+        e.promoted && e.unsized.leaf == mir::UnsizedLeaf::Real;
+    if (e.unsized.depth != 0 ||
+        (e.unsized.leaf != mir::UnsizedLeaf::Int && !promoted_int) ||
+        args.size() != 1 || !vector_of(args[0]))
+      refuse(e.name + ": expected a vector argument and scalar integer result");
+    variant = e.name == "categorical_logit_rng"  ? kCategoricalLogitRngVariant
+              : e.name == "poisson_binomial_rng" ? kPoissonBinomialRngVariant
+                                                 : kCategoricalRngVariant;
+    out.is_int = !promoted_int;
+  } else if (e.name == "dirichlet_rng") {
+    if (args.size() != 1 || !vector_of(args[0]) || args[0].len <= 0)
+      refuse("dirichlet_rng: expected one concentration vector");
+    variant = kDirichletRngVariant;
+    out.kind = ViewKind::Vector;
+    out.len = args[0].len;
+  } else {
+    if (args.size() != 2 || !vector_of(args[0]) ||
+        args[1].kind != ViewKind::Matrix)
+      refuse(
+          "multi_normal_rng: expected a location vector and a covariance "
+          "matrix");
+    if (args[1].rows != args[0].len || args[1].cols != args[0].len)
+      refuse("multi_normal_rng: covariance shape must match the location");
+    variant = e.name == "multi_normal_cholesky_rng"
+                  ? kMultiNormalCholeskyRngVariant
+                  : kMultiNormalRngVariant;
+    out.kind = ViewKind::Vector;
+    out.len = args[0].len;
+    idata.push_back((int32_t)out.len);
+  }
+
+  if (args.size() > 6) refuse(e.name + ": too many kernel arguments");
+  std::vector<ValueId> ins;
+  std::vector<int64_t> lens;
+  for (const Val& a : args) {
+    ValueId x = materialize(a);
+    // The kernel reads doubles; integer arguments widen exactly.
+    if (a.scalar() && a.is_int) x = b_.cast(CastOp::ToF64, x);
+    ins.push_back(x);
+    lens.push_back(a.scalar() ? 1 : a.len);
+  }
+  const int64_t out_len = out.scalar() ? 1 : out.len;
+  KernelSite site;
+  if (!bind_kernel_site(OP_RNG, variant, lens, out_len, std::move(idata),
+                        nullptr, &site))
+    refuse(e.name + ": graph kernel is unavailable");
+  site.adjoint_mask = 0;
+  const uint32_t at = b_.add_site(std::move(site));
+  const Type t = out.scalar() ? Type::scalar() : Type::vec((int32_t)out_len);
+  ValueId y = b_.rng(at, ins, {t})[0];
+  if (out.is_int && out.scalar()) y = b_.cast(CastOp::ToI32, y);
+  out.v = y;
+  return out;
+}
+
+Val Lowerer::fold_or_defer(const std::function<double()>& f, bool is_int) {
+  try {
+    return known_scalar(f(), is_int);
+  } catch (const std::logic_error& e) {
+    if (!dynamic_cast<const std::domain_error*>(&e) &&
+        !dynamic_cast<const std::out_of_range*>(&e) &&
+        !dynamic_cast<const std::invalid_argument*>(&e))
+      throw;
+    // Stan throws when the expression runs, which may be never.
+    deferred_error(message_error_of(e), e.what());
+    return known_scalar(0, is_int);
+  } catch (const std::exception& e) {
+    deferred_error(message_error_of(e), e.what());
+    return known_scalar(0, is_int);
+  }
+}
+
+Val Lowerer::elementwise_unary(UnaryOp op, uint32_t aux, const Val& a,
+                               bool integer) {
+  Val r = a;
+  r.known = false;
+  r.kv.clear();
+  if (integer) {
+    if (!a.scalar() || !a.is_int) refuse("integer operation on containers");
+    if (a.known) {
+      const int x = (int)a.kv[0];
+      if (op == UnaryOp::INeg)
+        return fold_or_defer([&] { return (double)int_negate(x); }, true);
+      if (op == UnaryOp::IAbs)
+        return known_scalar(x < 0 ? -(double)x : x, true);
+    }
+    r.v = b_.emit1(OpKind::Unary, (uint16_t)op, {materialize(a)},
+                   Type::scalar(Elem::I32), aux);
+    r.is_int = true;
+    return r;
+  }
+  const ValueId x = as_real(a);
+  Type t = m_.type(x);
+  t.flags &= kStaticVar;
+  r.v = b_.emit1(OpKind::Unary, (uint16_t)op, {x}, t, aux);
+  r.is_int = false;
+  return r;
+}
+
+Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
+                                uint8_t law, bool integer) {
+  if (!a.scalar() && !b.scalar() && a.len != b.len)
+    refuse("elementwise operands of different sizes");
+  Val r = a.scalar() ? b : a;
+  r.known = false;
+  r.kv.clear();
+  if (integer) {
+    if (!a.scalar() || !b.scalar() || !a.is_int || !b.is_int)
+      refuse("integer operation on containers");
+    if (a.known && b.known) {
+      const int x = (int)a.kv[0], y = (int)b.kv[0];
+      IntOp iop;
+      switch (op) {
+        case BinaryOp::IAdd:
+          iop = IntOp::Add;
+          break;
+        case BinaryOp::ISub:
+          iop = IntOp::Sub;
+          break;
+        case BinaryOp::IMul:
+          iop = IntOp::Mul;
+          break;
+        case BinaryOp::IDiv:
+          iop = IntOp::Div;
+          break;
+        default:
+          iop = IntOp::Mod;
+          break;
+      }
+      return fold_or_defer([&] { return (double)int_arith(iop, x, y); }, true);
+    }
+    r.v = b_.binary(op, materialize(a), materialize(b));
+    r.is_int = true;
+    return r;
+  }
+  // Known real scalars fold: one IEEE operation gives the same bits now as
+  // at run time, and a branch on the result then lowers only its arm (a
+  // recursive function of a known argument ends).
+  if (a.known && b.known && a.scalar() && b.scalar() &&
+      (op == BinaryOp::Add || op == BinaryOp::Sub || op == BinaryOp::Mul ||
+       op == BinaryOp::Div)) {
+    const double x = a.kv[0], y = b.kv[0];
+    const double z = op == BinaryOp::Add   ? x + y
+                     : op == BinaryOp::Sub ? x - y
+                     : op == BinaryOp::Mul ? x * y
+                                           : x / y;
+    return known_scalar(z, false);
+  }
+  const ValueId x = as_real(a), y = as_real(b);
+  Type t = m_.type(x).size() >= m_.type(y).size() ? m_.type(x) : m_.type(y);
+  t.elem = Elem::F64;
+  t.flags = (uint8_t)((m_.type(x).flags | m_.type(y).flags) & kStaticVar);
+  r.v = b_.emit1(OpKind::Binary, (uint16_t)op, {x, y}, t, 0, law);
+  r.is_int = false;
+  return r;
+}
+
+Val Lowerer::compare(CmpOp op, const Val& a, const Val& b) {
+  if (!a.scalar() || !b.scalar()) refuse("comparison of containers");
+  if (a.known && b.known) {
+    const double x = a.kv[0], y = b.kv[0];
+    bool c = false;
+    switch (op) {
+      case CmpOp::Lt:
+        c = x < y;
+        break;
+      case CmpOp::Le:
+        c = x <= y;
+        break;
+      case CmpOp::Gt:
+        c = x > y;
+        break;
+      case CmpOp::Ge:
+        c = x >= y;
+        break;
+      case CmpOp::Eq:
+        c = x == y;
+        break;
+      default:
+        c = x != y;
+        break;
+    }
+    return known_scalar(c ? 1 : 0, true);
+  }
+  const bool ints = a.is_int && b.is_int;
+  const ValueId x = ints ? materialize(a) : as_real(a);
+  const ValueId y = ints ? materialize(b) : as_real(b);
+  Val r;
+  r.is_int = true;
+  r.v = b_.cast(CastOp::ToI32, b_.cmp(op, x, y));
+  return r;
+}
+
+Val Lowerer::sum(const Val& a, bool integer) {
+  if (a.scalar()) return a;
+  if (a.known) {
+    double total = 0.0;
+    if (integer) {
+      int acc = 0;
+      for (double x : a.kv) acc = int_arith(IntOp::Add, acc, (int)x);
+      return known_scalar(acc, true);
+    }
+    (void)total;
+  }
+  if (a.len == 0) return known_scalar(0, integer);
+  if (a.len == 1) {
+    // One element is its own sum, -0.0 included.
+    Val r;
+    r.is_int = integer;
+    r.v = b_.extract(materialize(a), {b_.constant_i32(0)});
+    if (integer) r.v = b_.cast(CastOp::ToI32, r.v);
+    return r;
+  }
+  if (integer) {
+    Val r;
+    r.is_int = true;
+    r.v = b_.cast(CastOp::ToI32, b_.reduce(ReduceOp::Sum, materialize(a),
+                                           SumGrouping::InOrder));
+    return r;
+  }
+  if (a.len > kPlainSumMax)
+    return kernel(OP_SUM_VEC, {a}, Val{}, 0, 0x1, {}, "sum");
+  Val r;
+  r.v = b_.reduce(ReduceOp::Sum, materialize(a), SumGrouping::InOrder);
+  return r;
+}
+
+Val Lowerer::make_array(const mir::Expr& e) {
+  std::vector<Val> parts;
+  for (const mir::Expr& a : e.args) parts.push_back(expr(a));
+  const bool row_vec = e.name == "FnMakeRowVec";
+  const bool real = e.unsized.leaf != mir::UnsizedLeaf::Int;
+  if (real)
+    for (Val& p : parts) p = to_real(p);
+  Val out;
+  out.is_int = !real;
+  // A matrix literal: row vectors, column-major once built. MirInterp
+  // reads FnMakeArray with a matrix type the same way.
+  if (mir::is_unsized(e, mir::UnsizedLeaf::Matrix)) {
+    if (parts.empty()) refuse("matrix literal has no rows");
+    for (const Val& q : parts)
+      if (q.kind != ViewKind::RowVector || q.len != parts.front().len)
+        refuse("matrix literal rows differ");
+    const int64_t rows = (int64_t)parts.size(), cols = parts.front().len;
+    out.kind = ViewKind::Matrix;
+    out.rows = rows;
+    out.cols = cols;
+    out.len = rows * cols;
+    std::vector<int64_t> offsets;
+    for (int64_t j = 0; j < cols; ++j)
+      for (int64_t i = 0; i < rows; ++i) offsets.push_back(i * cols + j);
+    std::vector<ValueId> runs;
+    bool all_known = true;
+    for (const Val& q : parts) all_known = all_known && q.known;
+    if (all_known) {
+      out.known = true;
+      for (int64_t o : offsets)
+        out.kv.push_back(parts[(size_t)(o / cols)].kv[(size_t)(o % cols)]);
+      return out;
+    }
+    for (const Val& q : parts) runs.push_back(materialize(q));
+    const ValueId flat = b_.concat(runs);
+    std::vector<int32_t> idx(offsets.begin(), offsets.end());
+    out.v = b_.gather(flat, b_.constant_ivec(idx));
+    return out;
+  }
+  out.kind = row_vec ? ViewKind::RowVector : ViewKind::Array;
+  int64_t total = 0;
+  for (const Val& q : parts) total += q.scalar() ? 1 : q.len;
+  out.len = total;
+  if (!row_vec) {
+    out.dims = {(int64_t)parts.size()};
+    if (!parts.empty() && !parts.front().scalar()) {
+      const Val& f = parts.front();
+      for (const Val& q : parts)
+        if (!same_shape(q, f)) refuse("array literal elements differ");
+      if (f.kind == ViewKind::Array) {
+        out.leaf = f.leaf;
+        out.dims.insert(out.dims.end(), f.dims.begin(), f.dims.end());
+      } else if (f.kind == ViewKind::Matrix) {
+        out.leaf = ViewKind::Matrix;
+        out.rows = f.rows;
+        out.cols = f.cols;
+        out.dims.push_back(f.rows);
+        out.dims.push_back(f.cols);
+      } else {
+        out.leaf = f.kind;
+        out.dims.push_back(f.len);
+      }
+    } else {
+      for (const Val& q : parts)
+        if (!q.scalar()) refuse("array literal mixes scalars and containers");
+    }
+  }
+  if (parts.empty() || total == 0) {
+    out.known = true;
+    return out;
+  }
+  bool all_known = true;
+  for (const Val& q : parts) all_known = all_known && q.known;
+  if (all_known) {
+    out.known = true;
+    for (const Val& q : parts)
+      out.kv.insert(out.kv.end(), q.kv.begin(), q.kv.end());
+    return out;
+  }
+  std::vector<ValueId> runs;
+  for (const Val& q : parts) {
+    if (!q.scalar() && q.len == 0) continue;
+    ValueId v = materialize(q);
+    if (q.scalar() && q.is_int) v = b_.cast(CastOp::ToF64, v);
+    runs.push_back(v);
+  }
+  out.v = runs.size() == 1 && !parts.front().scalar() ? runs.front()
+                                                      : b_.concat(runs);
+  return out;
+}
+
+Val Lowerer::matrix_builtin(const mir::Expr& e, const BuiltinSpec& spec,
+                            std::vector<Val>* parts) {
+  std::vector<Val> args;
+  std::vector<FunctionArgumentShape> shapes;
+  for (const mir::Expr& a : e.args) {
+    args.push_back(to_real(expr(a)));
+    shapes.push_back(shape_of(args.back(), false));
+  }
+  BuiltinMatrixMap map;
+  try {
+    map = builtin_matrix_map(spec, shapes);
+  } catch (const std::invalid_argument& error) {
+    refuse(e.name + ": " + error.what());
+  }
+  if (map.parts.empty() != (parts == nullptr))
+    refuse(map.parts.empty() ? e.name + " does not return a tuple"
+                             : e.name + " returns a tuple");
+  bool active = false;
+  for (const mir::Expr& a : e.args)
+    if (!a.data_only && !opts.in_write_array) active = true;
+  Val out = shaped(Val{}, map.result);
+  if (out.scalar()) out.len = 1;
+  std::vector<int32_t> idata(map.idata.begin(), map.idata.end());
+  out = kernel(spec.opcode, args, out,
+               (uint8_t)(map.variant | (active ? map.active_variant : 0u)),
+               spec.activity_mask, std::move(idata), e.name);
+  if (!parts) return out;
+  // The kernel writes each result after the one before it.
+  int64_t at = 0;
+  for (const BuiltinArgumentShape& part : map.parts) {
+    parts->push_back(
+        sub_range(out, at, part.storage_size, shaped(Val{}, part)));
+    at += part.storage_size;
+  }
+  return out;
+}
+
+Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec) {
+  if (e.args.size() != spec.arity) refuse(e.name + ": wrong arity");
+  std::vector<Val> args;
+  std::vector<FunctionArgumentShape> shapes;
+  for (const mir::Expr& a : e.args) {
+    args.push_back(expr(a));
+    shapes.push_back(
+        shape_of(args.back(), a.unsized.leaf == mir::UnsizedLeaf::Int));
+  }
+  BuiltinLayout layout;
+  try {
+    layout =
+        builtin_layout(spec, shapes, e.name,
+                       !opts.in_write_array && mir::any_argument_active(e));
+  } catch (const std::invalid_argument& error) {
+    refuse(builtin_error_message(e.name, error));
+  }
+  Val out = args[layout.result_argument];
+  out.known = false;
+  out.kv.clear();
+  if (spec.shape == BuiltinShapePolicy::Ordering) {
+    out.kind = ViewKind::Flat;
+    out.rows = out.cols = 0;
+    out.dims.clear();
+    out.leaf = ViewKind::Flat;
+    if (spec.ordering != BuiltinOrdering::Rank) {
+      out.kind = ViewKind::Array;
+      out.dims = {out.len};
+    } else {
+      out.len = 1;
+    }
+  }
+  out.is_int = spec.result == FunctionArgumentKind::Integer;
+  if (out.scalar()) out.len = 1;
+  std::vector<int32_t> idata;
+  if (layout.groups >= 0)
+    idata = {(int32_t)layout.groups, (int32_t)layout.group_width, 0};
+  if (layout.integer_matrix_rows != 0)
+    idata = {(int32_t)layout.integer_matrix_rows,
+             (int32_t)layout.integer_matrix_cols};
+  uint8_t activity = spec.activity_mask;
+  for (size_t k = 0; k < args.size(); ++k)
+    if (e.args[k].data_only || args[k].is_int) activity &= (uint8_t)~(1u << k);
+  uint8_t variant = 0;
+  if (spec.opcode == OP_ORDERING) {
+    variant = (uint8_t)spec.ordering;
+    activity = 0;
+  }
+  return kernel(spec.opcode, args, out, variant, activity, std::move(idata),
+                e.name);
+}
+
+Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
+  const DensitySpec* spec = &spec_in;
+  mir::Expr rewritten;
+  const mir::Expr* e = &call;
+  if (spec->opcode == OP_MULTINOMIAL_LPMF)
+    if (const mir::Expr* logits = mir::multinomial_softmax_logits(call)) {
+      rewritten = call;
+      rewritten.args[1] = *logits;
+      e = &rewritten;
+      spec = &multinomial_softmax_density();
+    }
+  if ((int)e->args.size() != spec->arity) refuse(e->name + ": wrong arity");
+  std::vector<Val> args;
+  std::vector<DensityCallArgument> plan_arguments;
+  try {
+    for (size_t k = 0; k < e->args.size(); ++k) {
+      const mir::Expr& source = e->args[k];
+      DensityCallArgument argument;
+      if (spec->evaluation == DensityEvaluationPolicy::AllInteger ||
+          k < (size_t)spec->integer_args) {
+        const Val v = expr(source);
+        if (!v.known || !v.is_int)
+          refuse(e->name + ": integer outcomes must be known");
+        std::vector<int> values;
+        for (double x : v.kv) values.push_back((int)x);
+        // The MIR type decides, as in lower_funapp.cpp: a known integer
+        // array can be held flat.
+        argument = integer_density_argument(values, source.unsized.depth == 0,
+                                            source.data_only);
+      } else {
+        // Same rule as lower_funapp.cpp.
+        argument.scalar = source.unsized.depth == 0;
+        argument.data_only = source.data_only;
+        argument.active = autodiff(source);
+        // An integer outcome (categorical) reaches the kernel as reals but
+        // keeps its integer type for validation.
+        args.push_back(to_real(expr(source)));
+        argument.shape =
+            shape_of(args.back(), source.unsized.leaf == mir::UnsizedLeaf::Int);
+      }
+      plan_arguments.push_back(std::move(argument));
+    }
+    const DensityCallPlan plan = density_call_plan(
+        *spec, plan_arguments, e->fn_propto && frame().propto);
+    if (plan.empty_result) return known_scalar(0.0, false);
+    if (plan.data_term) args.push_back(known_scalar(*plan.data_term, false));
+    std::vector<int32_t> idata(plan.idata.begin(), plan.idata.end());
+    return kernel(spec->opcode, args, Val{}, plan.variant, plan.activity_mask,
+                  std::move(idata), e->name);
+  } catch (const DensitySizeError& error) {
+    deferred_error(MessageError::InvalidArgument,
+                   e->name + ": " + error.what());
+    return known_scalar(0.0, false);
+  } catch (const Refuse&) {
+    throw;
+  } catch (const std::invalid_argument& error) {
+    refuse(builtin_error_message(e->name, error));
+  }
+}
+
+Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
+                       bool void_call) {
+  if (f.arg_names.size() != e.args.size())
+    refuse("call of " + f.name + " with the wrong number of arguments");
+  if (inline_depth_ >= kInlineDepthMax) refuse("function inlining too deep");
+  std::vector<Val> args;
+  std::vector<bool> vars;
+  for (const mir::Expr& a : e.args) {
+    args.push_back(expr(a));
+    vars.push_back(!args.back().is_int && autodiff(a));
+  }
+  ++inline_depth_;
+  const std::optional<Val> out =
+      function_body(f, args, vars, frame().propto && mir::inherits_propto(e));
+  --inline_depth_;
+  if (void_call) return known_scalar(0, true);
+  if (!out) refuse(f.name + " returned no value");
+  return *out;
+}
+
+std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
+                                          const std::vector<Val>& args,
+                                          const std::vector<bool>& arg_var,
+                                          bool propto, const Val* result) {
+  Frame fr;
+  fr.scope_base = scopes_.size();
+  fr.typed = true;
+  fr.locals = false;
+  for (size_t k = 0; k < f.arg_names.size(); ++k) {
+    fr.formals[f.arg_names[k]] = arg_var[k];
+    fr.locals = fr.locals || arg_var[k];
+  }
+  fr.propto = propto;
+  if (!f.results.empty()) fr.result_view = f.results[0];
+  fr.result_views = f.results;
+  frames_.push_back(fr);
+  push_scope();
+  for (size_t k = 0; k < f.arg_names.size(); ++k)
+    bind(f.arg_names[k], args[k], arg_var[k]);
+  bind(kReturn, known_scalar(0, true), false);
+  for (size_t k = 0; k < f.results.size(); ++k) {
+    const mir::UnsizedView& view = f.results[k];
+    if (view.depth == 0 && (view.leaf == mir::UnsizedLeaf::Real ||
+                            view.leaf == mir::UnsizedLeaf::Int))
+      bind(result_key(k),
+           filler(known_scalar(0, view.leaf == mir::UnsizedLeaf::Int)), false);
+    else if (k == 0 && result && f.results.size() == 1)
+      bind(kResult, filler(*result), false);
+  }
+  stmts(f.body);
+  std::optional<Val> out;
+  if (const Binding* r = find_local(kResult)) out = r->val;
+  results_.clear();
+  for (size_t k = 0; f.results.size() > 1 && k < f.results.size(); ++k) {
+    const Binding* r = find_local(result_key(k));
+    if (!r) refuse(f.name + " returned no value");
+    results_.push_back(r->val);
+  }
+  scopes_.resize(fr.scope_base);
+  frames_.pop_back();
+  return out;
+}
+
+// min and max. An int pair selects; a container reduces in ascending order
+// with strict comparisons, keeping the first extremum, as the register
+// program's EXTREMA_RANGE does for var and int operands; its reverse rule
+// sends the adjoint to that element. A data container whose source layout
+// lets Eigen group its traversal is refused.
+Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
+  const bool maximum = call.kind == mir::ExtremaKind::Max;
+  if (call.surface == mir::ExtremaSurface::IntPair) {
+    const Val a = expr(e.args[0]), b = expr(e.args[1]);
+    if (!a.scalar() || !b.scalar()) refuse(e.name + " of an int pair");
+    if (a.known && b.known)
+      return known_scalar(
+          maximum ? std::max(a.kv[0], b.kv[0]) : std::min(a.kv[0], b.kv[0]),
+          true);
+    const ValueId x = materialize(a), y = materialize(b);
+    const ValueId lt = b_.cmp(CmpOp::Lt, x, y);
+    Val r;
+    r.is_int = true;
+    r.v = maximum ? b_.select(lt, y, x) : b_.select(lt, x, y);
+    return r;
+  }
+  const bool integer = call.surface == mir::ExtremaSurface::IntArray;
+  const Val a = expr(e.args[0]);
+  if (a.scalar()) refuse(e.name + " of a scalar");
+  if (a.len == 0) {
+    if (integer) {
+      deferred_error(MessageError::InvalidArgument,
+                     e.name + ": int array is empty");
+      return known_scalar(0, true);
+    }
+    return known_scalar(maximum ? -std::numeric_limits<double>::infinity()
+                                : std::numeric_limits<double>::infinity(),
+                        false);
+  }
+  if (a.known) {
+    double r = a.kv[0];
+    for (double x : a.kv)
+      if (maximum ? r < x : x < r) r = x;
+    return known_scalar(r, integer);
+  }
+  // Matrix<var>, vector<var> and std::vector<var> reduce in ascending
+  // order; a data container keeps the grouping of its source expression's
+  // double evaluator (Lowering::reduction_grouping).
+  const bool active = !opts.in_write_array && !e.args[0].data_only;
+  SumGrouping grouping = SumGrouping::InOrder;
+  int64_t phase = 0;
+  if (!integer && !active) {
+    const ExpressionLayout layout = mir::source_expression_layout(e.args[0]);
+    if (!layout.known()) refuse(e.name + ": expression grouping is not native");
+    std::tie(grouping, phase) = sum_grouping(layout);
+    phase %= extrema_phase_modulus();
+  }
+  Val r;
+  r.is_int = integer;
+  r.v = b_.reduce(maximum ? ReduceOp::Max : ReduceOp::Min, materialize(a),
+                  grouping, phase);
+  if (integer) r.v = b_.cast(CastOp::ToI32, r.v);
+  return r;
+}
+
+// The transforms that Stan exposes as functions (`lower_bound_jacobian`,
+// `simplex_constrain`, ...): the graph's declaration kernels, with the log
+// Jacobian as their second output. `_jacobian` adds it to the target.
+void Lowerer::refuse_view_mismatch(const mir::Expr& e, const Val& a,
+                                   const Val& b) {
+  const char* matrix_operator =
+      e.name == "Plus__" || e.name == "add"                ? "add"
+      : e.name == "Minus__" || e.name == "subtract"        ? "subtract"
+      : e.name == "EltTimes__" || e.name == "elt_multiply" ? "elt_multiply"
+      : e.name == "EltDivide__" || e.name == "elt_divide"  ? "elt_divide"
+                                                           : nullptr;
+  const auto extents = [](const Val& v) -> std::pair<int64_t, int64_t> {
+    if (v.kind == ViewKind::Matrix) return {v.rows, v.cols};
+    if (v.kind == ViewKind::RowVector) return {1, v.len};
+    return {v.len, 1};
+  };
+  if (matrix_operator && e.args.size() == 2 && a.kind != ViewKind::Array &&
+      b.kind != ViewKind::Array) {
+    // The rev overloads of add and subtract name their arguments a and b.
+    const std::string op = matrix_operator;
+    const bool rev = (!e.args[0].data_only || !e.args[1].data_only) &&
+                     (op == "add" || op == "subtract");
+    const auto [ra, ca] = extents(a);
+    const auto [rb, cb] = extents(b);
+    refuse(op + ": " + (rev ? "a" : "m1") + " (" + std::to_string(ra) + ", " +
+           std::to_string(ca) + ") and " + (rev ? "b" : "m2") + " (" +
+           std::to_string(rb) + ", " + std::to_string(cb) +
+           ") must match in size");
+  }
+  refuse(e.name + " on different logical views");
+}
+
+Val Lowerer::free_structured(const mir::Expr& e,
+                             const CallableTransformSpec& tr) {
+  const Val raw = to_real(expr(e.args[0]));
+  ViewKind leaf = raw.kind;
+  std::vector<int64_t> dims;
+  if (raw.kind == ViewKind::Array) {
+    dims = array_dims(raw);
+    leaf = raw.leaf;
+  } else if (raw.kind == ViewKind::Matrix) {
+    dims = {raw.rows, raw.cols};
+  } else if (raw.kind == ViewKind::Vector || raw.kind == ViewKind::RowVector) {
+    dims = {raw.len};
+  }
+  if (leaf != ViewKind::Vector && leaf != ViewKind::Matrix)
+    refuse(e.name + ": expected a vector or matrix");
+  const size_t outer_rank = dims.size() - leaf_rank(leaf);
+  int64_t batch = 1;
+  for (size_t i = 0; i < outer_rank; ++i) batch *= dims[i];
+  const int64_t in_rows = dims[outer_rank];
+  const int64_t in_cols = leaf == ViewKind::Matrix ? dims.back() : 0;
+  int64_t rows = 0, cols = 0;
+  bool out_matrix = false;
+  if (!free_leaf_shape(tr.kind, in_rows, in_cols, &rows, &cols, &out_matrix) ||
+      rows < 0 || cols < 0)
+    refuse(e.name + ": invalid input container");
+  Val out;
+  out.len = batch * (out_matrix ? rows * cols : rows);
+  if (outer_rank) {
+    out.kind = ViewKind::Array;
+    out.leaf = out_matrix ? ViewKind::Matrix : ViewKind::Vector;
+    out.dims.assign(dims.begin(), dims.begin() + (long)outer_rank);
+    out.dims.push_back(rows);
+    if (out_matrix) {
+      out.dims.push_back(cols);
+      out.rows = rows;
+      out.cols = cols;
+    }
+  } else if (out_matrix) {
+    out.kind = ViewKind::Matrix;
+    out.rows = rows;
+    out.cols = cols;
+  } else {
+    out.kind = ViewKind::Vector;
+  }
+  return kernel(OP_FREE_STRUCTURED, {raw}, out, 0, 0x1,
+                {(int32_t)tr.kind, (int32_t)in_rows, (int32_t)in_cols,
+                 (int32_t)batch, (int32_t)rows, (int32_t)cols},
+                e.name);
+}
+
+Val Lowerer::transform(const mir::Expr& e, const CallableTransformSpec& tr) {
+  if (e.args.size() != tr.arity) refuse(e.name + ": wrong number of arguments");
+  if (tr.direction == TransformDirection::Unconstrain) {
+    if (!tr.structured) refuse(e.name + ": an unconstraining transform");
+    return free_structured(e, tr);
+  }
+  std::vector<Val> args;
+  Val out;
+  std::vector<int32_t> idata;
+  uint16_t opcode = tr.opcode;
+  uint8_t variant = 0;
+  if (!tr.structured) {
+    for (const mir::Expr& a : e.args) args.push_back(to_real(expr(a)));
+    const int64_t n = args[0].scalar() ? 1 : args[0].len;
+    for (const Val& a : args)
+      if ((a.scalar() ? 1 : a.len) != 1 && (a.scalar() ? 1 : a.len) != n)
+        refuse(e.name + ": bound is neither one value nor one per element");
+    out = args[0];
+    if (tr.kind == CallableTransformKind::OffsetMultiplier &&
+        out.kind == ViewKind::Matrix)
+      idata = {(int32_t)out.rows};
+  } else {
+    const Val raw = to_real(expr(e.args[0]));
+    args.push_back(raw);
+    ViewKind leaf = raw.kind;
+    std::vector<int64_t> dims;
+    if (raw.kind == ViewKind::Array) {
+      dims = raw.dims;
+      leaf = raw.leaf;
+    } else if (raw.kind == ViewKind::Matrix) {
+      dims = {raw.rows, raw.cols};
+    } else if (raw.kind == ViewKind::Vector ||
+               raw.kind == ViewKind::RowVector) {
+      dims = {raw.len};
+    }
+    const size_t rank = leaf_rank(leaf);
+    if (rank == 0 || dims.size() < rank)
+      refuse(e.name + ": first argument has an invalid container type");
+    const size_t outer_rank = dims.size() - rank;
+    int64_t batch = 1;
+    for (size_t i = 0; i < outer_rank; ++i) batch *= dims[i];
+    const int64_t raw_rows =
+        leaf == ViewKind::Matrix ? dims[dims.size() - 2] : 0;
+    const int64_t raw_cols = leaf == ViewKind::Matrix ? dims.back() : 0;
+    int64_t rows = 0, cols = 0;
+    ViewKind out_leaf = leaf;
+    switch (tr.kind) {
+      case CallableTransformKind::Ordered:
+      case CallableTransformKind::PositiveOrdered:
+      case CallableTransformKind::UnitVector:
+        if (leaf != ViewKind::Vector) refuse(e.name + ": expected vector");
+        rows = dims.back();
+        break;
+      case CallableTransformKind::Simplex:
+        if (leaf != ViewKind::Vector) refuse(e.name + ": expected vector");
+        rows = dims.back() + 1;
+        break;
+      case CallableTransformKind::SumToZero:
+        if (leaf == ViewKind::Vector) {
+          rows = dims.back() + 1;
+        } else if (leaf == ViewKind::Matrix) {
+          rows = raw_rows + 1;
+          cols = raw_cols + 1;
+          opcode = OP_CONSTRAIN_SUM_TO_ZERO_MAT;
+        } else {
+          refuse(e.name + ": expected vector or matrix");
+        }
+        break;
+      case CallableTransformKind::StochasticColumn:
+      case CallableTransformKind::StochasticRow:
+        if (leaf != ViewKind::Matrix) refuse(e.name + ": expected matrix");
+        rows = raw_rows + (tr.kind == CallableTransformKind::StochasticColumn);
+        cols = raw_cols + (tr.kind == CallableTransformKind::StochasticRow);
+        break;
+      case CallableTransformKind::CholeskyFactorCorr:
+      case CallableTransformKind::CorrMatrix:
+      case CallableTransformKind::CovMatrix:
+        if (leaf != ViewKind::Vector) refuse(e.name + ": expected vector");
+        out_leaf = ViewKind::Matrix;
+        rows = cols = int_of(e.args[1]);
+        break;
+      case CallableTransformKind::CholeskyFactorCov:
+        if (leaf != ViewKind::Vector) refuse(e.name + ": expected vector");
+        out_leaf = ViewKind::Matrix;
+        rows = int_of(e.args[1]);
+        cols = int_of(e.args[2]);
+        break;
+      default:
+        refuse(e.name + ": invalid structured transform");
+    }
+    if (rows < 0 || cols < 0) refuse(e.name + ": negative result dimension");
+    const int64_t inner_raw =
+        leaf == ViewKind::Matrix ? raw_rows * raw_cols : dims.back();
+    const int64_t inner_con = out_leaf == ViewKind::Matrix ? rows * cols : rows;
+    out = Val{};
+    out.len = batch * inner_con;
+    if (outer_rank != 0) {
+      out.kind = ViewKind::Array;
+      out.leaf = out_leaf;
+      out.dims.assign(dims.begin(), dims.begin() + (long)outer_rank);
+      out.dims.push_back(rows);
+      if (out_leaf == ViewKind::Matrix) {
+        out.dims.push_back(cols);
+        out.rows = rows;
+        out.cols = cols;
+      }
+    } else if (out_leaf == ViewKind::Matrix) {
+      out.kind = ViewKind::Matrix;
+      out.rows = rows;
+      out.cols = cols;
+    } else {
+      out.kind = out_leaf == ViewKind::RowVector ? ViewKind::RowVector
+                                                 : ViewKind::Vector;
+    }
+    idata = {(int32_t)batch, (int32_t)inner_raw,
+             (int32_t)(out_leaf == ViewKind::Matrix ? rows : inner_con)};
+    if (out_leaf == ViewKind::Matrix) idata.push_back((int32_t)cols);
+    if (opcode == OP_CONSTRAIN_UNIT_VECTOR && !autodiff(e.args[0]))
+      variant = kUnitVectorChecksNorm;
+  }
+  out.known = false;
+  out.kv.clear();
+  out.is_int = false;
+  std::vector<ValueId> ins;
+  std::vector<int64_t> lens;
+  for (const Val& a : args) {
+    ins.push_back(materialize(a));
+    lens.push_back(a.scalar() ? 1 : a.len);
+  }
+  const int64_t out_len = out.scalar() ? 1 : out.len;
+  KernelSite site;
+  if (!bind_kernel_site(opcode, variant, lens, out_len, std::move(idata),
+                        nullptr, &site))
+    refuse(e.name + ": graph kernel is unavailable");
+  const uint32_t at = b_.add_site(std::move(site));
+  const Type t = out.scalar() ? Type::scalar() : Type::vec((int32_t)out_len);
+  const std::vector<ValueId> ys = b_.call_kernel(at, ins, {t, Type::scalar()});
+  if (tr.direction == TransformDirection::Jacobian && !opts.in_write_array) {
+    if (m_.functions[fn_].role == FunctionRole::Callback)
+      refuse(e.name + ": a Jacobian term in a callback");
+    Val jac = known_scalar(0.0, false);
+    jac.known = false;
+    jac.kv.clear();
+    jac.v = ys[1];
+    add_to_target(jac);
+  }
+  out.v = ys[0];
+  return out;
+}
+
+namespace {
+Val from_region(const RegionValue& r) {
+  Val v = val_of(r.view);
+  v.v = r.v;
+  v.known = r.known;
+  v.kv = r.kv;
+  return v;
+}
+
+RegionValue region_value(const Val& v) {
+  RegionValue r;
+  r.v = v.v;
+  r.view = outer_of(v);
+  r.known = v.known;
+  r.kv = v.kv;
+  return r;
+}
+
+// The lowerer as a higher-order hook sees it.
+class LowererCalls final : public RegionCalls {
+ public:
+  explicit LowererCalls(Lowerer& L) : L_(L) {}
+  RegionValue value(const mir::Expr& e) override {
+    return region_value(L_.expr(e));
+  }
+  ValueId materialize(const RegionValue& v) override {
+    return L_.materialize(from_region(v));
+  }
+  Builder& builder() override { return L_.builder(); }
+  RegionValue kernel(uint16_t opcode, const std::vector<RegionValue>& args,
+                     const OuterValue& out, uint8_t variant,
+                     uint8_t adjoint_mask, std::vector<int32_t> idata,
+                     std::shared_ptr<const void> udata,
+                     const std::string& name) override {
+    std::vector<Val> vals;
+    for (const RegionValue& a : args) vals.push_back(from_region(a));
+    return region_value(L_.kernel(opcode, vals, val_of(out), variant,
+                                  adjoint_mask, std::move(idata), name,
+                                  std::move(udata)));
+  }
+  [[noreturn]] void refuse(const std::string& why) override {
+    stanli::ir::refuse(why);
+  }
+
+ private:
+  Lowerer& L_;
+};
+}  // namespace
+
+bool Lowerer::literalize_locals(mir::Expr* e) {
+  if (e->kind == mir::Expr::Var) {
+    // A caller's name that the region reads but has not assigned still
+    // holds the caller's value, which the host evaluates itself.
+    const bool caller_value =
+        frames_.size() == 1 && scopes_.front().count(e->name) != 0 &&
+        !region_assigned_.count(e->name) &&
+        std::find(assigned_outer.begin(), assigned_outer.end(), e->name) ==
+            assigned_outer.end();
+    bool shadowed = false;
+    for (size_t k = 1; caller_value && k < scopes_.size(); ++k)
+      shadowed |= scopes_[k].count(e->name) != 0;
+    if (const Binding* b = find_local(e->name)) {
+      const Val& v = b->val;
+      if (!v.known || !v.is_int || !v.scalar())
+        return caller_value && !shadowed;
+      const long value = (long)v.kv[0];
+      *e = mir::Expr{};
+      e->kind = mir::Expr::LitInt;
+      e->lit_i = value;
+      e->unsized = {0, mir::UnsizedLeaf::Int};
+      e->data_only = true;
+      return true;
+    }
+  }
+  for (mir::Expr& arg : e->args)
+    if (!literalize_locals(&arg)) return false;
+  return true;
+}
+
+Val Lowerer::call(const mir::Expr& e) {
+  if (mir::stateful_intrinsic_kind(e)) {
+    if (!track_target_) refuse("target() in this context");
+    // The caller's target before the region, plus the region's own terms.
+    Binding* prefix = scopes_.front().count(kTargetPrefix)
+                          ? &scopes_.front()[kTargetPrefix]
+                          : extern_binding(kTargetPrefix, true);
+    if (!prefix || !prefix->val.scalar() || prefix->val.is_int)
+      refuse("target() is unavailable in this context");
+    Val out = known_scalar(0.0, false);
+    out.known = false;
+    out.kv.clear();
+    out.v = b_.binary(BinaryOp::Add, materialize(prefix->val),
+                      materialize(scopes_.front()[kTargetDelta].val));
+    return out;
+  }
+  if (const auto c = mir::nullary_constant(e)) return known_scalar(*c, false);
+  if (const auto ho = mir::higher_order_call(e)) {
+    if (ho->family == mir::HigherOrderFamily::MapRect) return map_rect(e);
+    if (ho->family == mir::HigherOrderFamily::ReduceSum) return reduce_sum(e);
+    if (opts.higher_order) {
+      LowererCalls calls(*this);
+      RegionValue out;
+      if (opts.higher_order(e, calls, &out)) return from_region(out);
+    }
+    refuse("higher-order call " + e.name);
+  }
+  if (e.fn_lib == mir::Expr::Lib::UserDefined) {
+    if (!funs_) refuse("user function " + e.name + " without bodies");
+    auto it = funs_->find(mir::function_key(e));
+    if (it == funs_->end()) refuse("unknown function " + e.name);
+    if (opts.extern_real && e.data_only &&
+        mir::is_unsized(e, mir::UnsizedLeaf::Real)) {
+      mir::Expr literal = e;
+      double value = 0;
+      if (literalize_locals(&literal) && opts.extern_real(literal, &value))
+        return known_scalar(value, false);
+    }
+    return user_call(e, *it->second, false);
+  }
+  const auto arg_shape = [&](const mir::Expr& a) {
+    if (a.kind == mir::Expr::Var)
+      if (const Binding* b = find_local(a.name)) return b->val;
+    return expr(a);
+  };
+  if (e.fn_lib == mir::Expr::Lib::Internal) {
+    if (e.name == "FnMakeArray" || e.name == "FnMakeRowVec")
+      return make_array(e);
+    if (e.name == "FnLength" && e.args.size() == 1) {
+      const Val v = arg_shape(e.args[0]);
+      const BuiltinSpec* q =
+          shaped_builtin_spec("size", 1, BuiltinShapePolicy::ShapeQuery);
+      try {
+        return known_scalar((double)builtin_shape_query(
+                                *q, shape_of(v, e.args[0].unsized.leaf ==
+                                                    mir::UnsizedLeaf::Int))
+                                .front(),
+                            true);
+      } catch (const std::invalid_argument& error) {
+        refuse(e.name + ": " + error.what());
+      }
+    }
+    refuse("internal function " + e.name);
+  }
+  if (e.fn_suffix == mir::FnSuffix::Rng) return rng(e);
+  if (std::optional<Val> lse = log_sum_exp_range(e)) return *lse;
+  CallableTransformSpec transform_spec;
+  if (callable_transform(e.name, &transform_spec))
+    return transform(e, transform_spec);
+  if (e.args.size() == 1)
+    if (const BuiltinSpec* q =
+            shaped_builtin_spec(e.name, 1, BuiltinShapePolicy::ShapeQuery)) {
+      const Val v = arg_shape(e.args[0]);
+      std::vector<int64_t> extents;
+      try {
+        extents = builtin_shape_query(
+            *q, shape_of(v, e.args[0].unsized.leaf == mir::UnsizedLeaf::Int));
+      } catch (const std::invalid_argument& error) {
+        refuse(e.name + ": " + error.what());
+      }
+      if (q->shape_query != BuiltinShapeQueryKind::Dims)
+        return known_scalar((double)extents.front(), true);
+      return known_int_array(std::vector<long>(extents.begin(), extents.end()),
+                             {});
+    }
+  if (e.name == "eval" && e.args.size() == 1) return expr(e.args[0]);
+
+  const FunctionSpec* registered = function_spec(e);
+  const BuiltinSpec* builtin =
+      registered != nullptr ? registered->builtin() : nullptr;
+
+  if (const BuiltinSpec* ctor = shaped_builtin_spec(
+          e.name, e.args.size(), BuiltinShapePolicy::Constructor)) {
+    std::vector<double> values;
+    for (size_t k = 0; k < e.args.size(); ++k) {
+      const Val v = expr(e.args[k]);
+      if (!v.known || !v.scalar()) refuse(e.name + ": arguments must be known");
+      values.push_back(v.kv[0]);
+    }
+    ConstructorValue built;
+    try {
+      built = evaluate_constructor_builtin(*ctor, values);
+    } catch (const std::domain_error& error) {
+      refuse(e.name + ": " + error.what());
+    } catch (const std::invalid_argument& error) {
+      refuse(e.name + ": " + error.what());
+    }
+    Val out;
+    out.known = true;
+    out.kv = built.values;
+    out.len = (int64_t)built.values.size();
+    out.is_int = e.unsized.leaf == mir::UnsizedLeaf::Int;
+    if (out.is_int && out.kv.empty())
+      for (int x : built.integers) out.kv.push_back(x);
+    out.len = (int64_t)out.kv.size();
+    switch (ctor->constructor_container) {
+      case FunctionContainerKind::Vector:
+        out.kind = ViewKind::Vector;
+        break;
+      case FunctionContainerKind::RowVector:
+        out.kind = ViewKind::RowVector;
+        break;
+      case FunctionContainerKind::Matrix:
+        out.kind = ViewKind::Matrix;
+        out.rows = built.dimensions[0];
+        out.cols = built.dimensions[1];
+        break;
+      default:
+        out.kind = ViewKind::Array;
+        out.dims = built.dimensions;
+        break;
+    }
+    return out;
+  }
+
+  if (const BuiltinSpec* slice = shaped_builtin_spec(
+          e.name, e.args.size(), BuiltinShapePolicy::SliceView)) {
+    const bool integer = e.unsized.leaf == mir::UnsizedLeaf::Int;
+    const Val a = expr(e.args[0]);
+    Val b;
+    BuiltinSliceMap map;
+    const bool append = builtin_slice_is_append(slice->slice);
+    try {
+      if (append) {
+        b = expr(e.args[1]);
+        map = builtin_append_map(*slice, shape_of(a, integer),
+                                 shape_of(b, integer),
+                                 SliceStorageOrder::OuterMajor);
+      } else {
+        std::vector<int64_t> indexes;
+        for (size_t k = 1; k < e.args.size(); ++k)
+          indexes.push_back(int_of(e.args[k]));
+        map = builtin_slice_map(*slice, shape_of(a, integer), indexes,
+                                SliceStorageOrder::OuterMajor);
+      }
+    } catch (const Refuse&) {
+      throw;
+    } catch (const std::logic_error& error) {
+      if (!dynamic_cast<const std::domain_error*>(&error) &&
+          !dynamic_cast<const std::out_of_range*>(&error) &&
+          !dynamic_cast<const std::invalid_argument*>(&error))
+        refuse(e.name + ": " + error.what());
+      // Stan Math throws when the call runs, which in a region may be never;
+      // until then the value is an empty container of the declared type.
+      deferred_error(message_error_of(error), error.what());
+      Val empty;
+      empty.len = 0;
+      empty.is_int = integer;
+      empty.known = true;
+      const ViewKind leaf = leaf_of_unsized(e.unsized.leaf);
+      if (e.unsized.depth > 0) {
+        empty.kind = ViewKind::Array;
+        empty.leaf = leaf;
+        empty.dims.assign(e.unsized.depth + leaf_rank(leaf), 0);
+      } else if (leaf != ViewKind::Flat) {
+        empty.kind = leaf;
+      } else {
+        return known_scalar(0, integer);
+      }
+      return empty;
+    } catch (const std::exception& error) {
+      refuse(e.name + ": " + error.what());
+    }
+    Val out = shaped(Val{}, map.result);
+    out.is_int = integer;
+    if (out.scalar()) out.len = 1;
+    if (builtin_slice_is_reshape(slice->slice) &&
+        map.kind == BuiltinSliceMap::Kind::Contiguous && map.count == a.len) {
+      out.v = a.v;
+      out.known = a.known;
+      out.kv = a.kv;
+      return out;
+    }
+    const auto source_cell = [&](int64_t k) -> int64_t {
+      switch (map.kind) {
+        case BuiltinSliceMap::Kind::Contiguous:
+          return map.offset + k;
+        case BuiltinSliceMap::Kind::Strided:
+          return map.offset + k * map.stride;
+        case BuiltinSliceMap::Kind::Transpose: {
+          const int64_t rows = map.result.dimensions[0];
+          const int64_t cols = map.result.dimensions[1];
+          return k / rows + cols * (k % rows);
+        }
+        case BuiltinSliceMap::Kind::Gather:
+          break;
+      }
+      return map.gather[(size_t)k];
+    };
+    Val src = a;
+    if (append) {
+      src.kind = ViewKind::Vector;
+      src.len = a.len + b.len;
+      if (a.known && b.known) {
+        src.kv.insert(src.kv.end(), b.kv.begin(), b.kv.end());
+      } else {
+        std::vector<ValueId> runs;
+        for (const Val* q : {&a, static_cast<const Val*>(&b)}) {
+          if (!q->scalar() && q->len == 0) continue;
+          ValueId v = materialize(*q);
+          if (q->scalar() && q->is_int) v = b_.cast(CastOp::ToF64, v);
+          runs.push_back(v);
+        }
+        src.known = false;
+        src.kv.clear();
+        src.v = runs.size() == 1 ? runs[0] : b_.concat(runs);
+      }
+    }
+    Selection sel;
+    for (int64_t k = 0; k < map.count; ++k)
+      sel.offsets.push_back(source_cell(k));
+    sel.shape = out;
+    sel.collapsed = out.scalar();
+    if (src.scalar()) {
+      // A one-cell source (a scalar argument): every cell repeats it.
+      if (src.known) {
+        out.known = true;
+        out.kv.assign((size_t)map.count, src.kv[0]);
+        if (out.scalar()) out.kv.resize(1);
+        return out;
+      }
+      if (out.scalar()) {
+        out.v = src.v;
+        return out;
+      }
+      ValueId x = materialize(to_real(src));
+      out.v = b_.broadcast(x, Type::vec((int32_t)map.count));
+      return out;
+    }
+    return gather(src, sel);
+  }
+
+  if (const BuiltinSpec* paired = shaped_builtin_spec(
+          e.name, e.args.size(), BuiltinShapePolicy::PairedReduction)) {
+    const Val a = to_real(expr(e.args[0]));
+    const Val b = paired->arity == 2 ? to_real(expr(e.args[1])) : a;
+    try {
+      std::vector<FunctionArgumentShape> shapes{shape_of(a, false)};
+      if (paired->arity == 2) shapes.push_back(shape_of(b, false));
+      (void)builtin_layout(*paired, shapes, e.name,
+                           !opts.in_write_array && mir::any_argument_active(e));
+    } catch (const std::invalid_argument& error) {
+      refuse(builtin_error_message(e.name, error));
+    }
+    if (paired->difference) {
+      const Val d = elementwise_binary(BinaryOp::Sub, a, b, 0, false);
+      return kernel(OP_DOT, {d, d}, Val{}, 0, 0x3, {}, e.name);
+    }
+    return kernel(OP_DOT, {a, b}, Val{}, 0, 0x3, {}, e.name);
+  }
+
+  if (const BuiltinSpec* grouped = shaped_builtin_spec(
+          e.name, e.args.size(), BuiltinShapePolicy::GroupedReduction)) {
+    const Val a = to_real(expr(e.args[0]));
+    const Val b = grouped->arity == 2 ? to_real(expr(e.args[1])) : a;
+    BuiltinGroupedDotMap map;
+    try {
+      map = builtin_grouped_dot_map(*grouped, shape_of(a, false),
+                                    shape_of(b, false));
+    } catch (const std::invalid_argument& error) {
+      refuse(e.name + ": " + error.what());
+    }
+    Val out;
+    out.kind = function_view_kind(map.result.container);
+    out.len = map.groups;
+    if (out.scalar() && out.len != 1) out.kind = ViewKind::Vector;
+    return kernel(OP_GROUP_DOT, {a, b}, out, 0, 0x3,
+                  {(int32_t)map.groups, (int32_t)map.width,
+                   (int32_t)map.group_stride, (int32_t)map.cell_stride},
+                  e.name);
+  }
+
+  if (const BuiltinSpec* matrix = shaped_builtin_spec(
+          e.name, e.args.size(), BuiltinShapePolicy::MatrixOp))
+    return matrix_builtin(e, *matrix, nullptr);
+
+  if (const BuiltinSpec* reduction =
+          reduction_builtin_spec(e.name, e.args.size())) {
+    builtin = nullptr;
+    if (reduction->opcode != OP_SUM_VEC &&
+        reduction->opcode != OP_LOG_SUM_EXP) {
+      const Val a = to_real(expr(e.args[0]));
+      try {
+        (void)builtin_layout(
+            *reduction, {shape_of(a, false)}, e.name,
+            !opts.in_write_array && mir::any_argument_active(e));
+      } catch (const std::invalid_argument& error) {
+        refuse(builtin_error_message(e.name, error));
+      }
+      std::pair<SumGrouping, int64_t> grouping{SumGrouping::InOrder, 0};
+      if (reduction->opcode == OP_MEAN &&
+          (opts.in_write_array || e.args[0].data_only))
+        grouping = sum_grouping(mir::eigen_leaf(e.args[0]) &&
+                                        e.args[0].unsized.depth == 0
+                                    ? mir::source_expression_layout(e.args[0])
+                                    : ExpressionLayout::direct());
+      std::vector<int32_t> idata;
+      if (grouping.first == SumGrouping::Phased)
+        idata.push_back((int32_t)grouping.second);
+      const bool var_array = reduction->opcode == OP_VARIANCE &&
+                             e.args[0].unsized.depth == 1 &&
+                             !opts.in_write_array && !e.args[0].data_only;
+      return kernel(reduction->opcode, {a}, Val{},
+                    var_array ? kVarianceOfVarArray : (uint8_t)grouping.first,
+                    reduction->activity_mask, std::move(idata), e.name);
+    }
+  }
+
+  if (builtin != nullptr && builtin->shape != BuiltinShapePolicy::Predicate &&
+      builtin->shape != BuiltinShapePolicy::Product &&
+      builtin->shape != BuiltinShapePolicy::Solve &&
+      !(e.name == "Divide__" && e.args.size() == 2 &&
+        mir::is_unsized(e.args[1], mir::UnsizedLeaf::Matrix))) {
+    if (builtin->shape == BuiltinShapePolicy::Ordering)
+      return builtin_kernel(e, *builtin);
+    const bool integer = builtin->result == FunctionArgumentKind::Integer;
+    const uint16_t op = builtin->opcode;
+    if (e.args.size() == 1) {
+      const Val a = expr(e.args[0]);
+      if (op == OP_TO_INT) {
+        if (a.is_int) return a;
+        if (a.known && a.scalar())
+          return fold_or_defer(
+              [&] {
+                return (double)evaluate_real_to_integer_builtin(*builtin,
+                                                                a.kv[0]);
+              },
+              true);
+        // The graph's kernel: stan::math::to_int, with its message.
+        Val out = a;
+        out.is_int = true;
+        out.known = false;
+        out.kv.clear();
+        return kernel(OP_TO_INT, {a}, out, 0, 0x0, {}, "to_int");
+      }
+      if (integer) {
+        if (op == OP_NEG) return elementwise_unary(UnaryOp::INeg, 0, a, true);
+        if (op == OP_ABS) return elementwise_unary(UnaryOp::IAbs, 0, a, true);
+        refuse("integer function " + e.name);
+      }
+      switch (op) {
+        case OP_NEG:
+          return elementwise_unary(UnaryOp::Neg, 0, a, false);
+        case OP_EXPV:
+          return elementwise_unary(UnaryOp::Exp, 0, a, false);
+        case OP_LOGV:
+          return elementwise_unary(UnaryOp::Log, 0, a, false);
+        case OP_SQRT:
+          return elementwise_unary(UnaryOp::Sqrt, 0, a, false);
+        case OP_SQUARE:
+          return elementwise_unary(UnaryOp::Square, 0, a, false);
+        case OP_INV:
+          return elementwise_unary(UnaryOp::Inv, 0, a, false);
+        case OP_ABS:
+          return elementwise_unary(UnaryOp::Fabs, 0, a, false);
+        case OP_INV_LOGIT:
+          return elementwise_unary(UnaryOp::InvLogit, 0, a, false);
+        case OP_LOG1M:
+          return elementwise_unary(UnaryOp::Log1m, 0, a, false);
+        default:
+          break;
+      }
+      if (is_table_unary(op))
+        return elementwise_unary(UnaryOp::Table, op, a, false);
+    } else if (e.args.size() == 2) {
+      const Val a = expr(e.args[0]), b = expr(e.args[1]);
+      std::optional<BinaryOp> bop;
+      uint8_t law = 0;
+      switch (op) {
+        case OP_ADD:
+          bop = integer ? BinaryOp::IAdd : BinaryOp::Add;
+          break;
+        case OP_SUB:
+          bop = integer ? BinaryOp::ISub : BinaryOp::Sub;
+          break;
+        case OP_MUL:
+          bop = integer ? BinaryOp::IMul : BinaryOp::Mul;
+          break;
+        case OP_DIV:
+          bop = integer ? BinaryOp::IDiv : BinaryOp::Div;
+          break;
+        case OP_POW:
+          bop = BinaryOp::Pow;
+          law = mir::pow_zero_base_law(e.args[0], e.args[1],
+                                       !e.args[1].data_only);
+          break;
+        case OP_FMAX:
+        case OP_FMIN:
+          bop = op == OP_FMAX ? BinaryOp::Fmax : BinaryOp::Fmin;
+          law = (uint8_t)((e.args[0].data_only ? 0 : 1) |
+                          (e.args[1].data_only ? 0 : 2));
+          break;
+        case OP_LSE2:
+          bop = BinaryOp::LogSumExp;
+          break;
+        case OP_LOG_DIFF_EXP:
+          bop = BinaryOp::LogDiffExp;
+          break;
+        case OP_LMULTIPLY:
+          bop = BinaryOp::MultiplyLog;
+          break;
+        default:
+          break;
+      }
+      if (bop) {
+        if (!integer &&
+            (a.kind == ViewKind::Array || b.kind == ViewKind::Array))
+          refuse("array arithmetic");
+        if (!a.scalar() && !b.scalar() && !same_shape(a, b))
+          refuse_view_mismatch(e, a, b);
+        if (integer && a.known && b.known &&
+            (op == OP_DIV || op == OP_ADD || op == OP_SUB || op == OP_MUL))
+          return fold_or_defer(
+              [&] {
+                return (double)evaluate_integer_binary_builtin(op, (int)a.kv[0],
+                                                               (int)b.kv[0]);
+              },
+              true);
+        return elementwise_binary(*bop, a, b, law, integer);
+      }
+      if (integer && a.known && b.known)
+        return fold_or_defer(
+            [&] {
+              return (double)evaluate_integer_binary_builtin(
+                  *builtin, (int)a.kv[0], (int)b.kv[0]);
+            },
+            true);
+    }
+    return builtin_kernel(e, *builtin);
+  }
+
+  if (const auto wiener = wiener_form(e.name, e.args.size())) {
+    // As lower_funapp.cpp packs it: the real arguments, all scalars or all
+    // vectors of one length, one after another, then the precision.
+    const int nargs = wiener->reals;
+    std::vector<Val> args;
+    for (int k = 0; k < nargs; ++k) args.push_back(to_real(expr(e.args[k])));
+    int64_t lanes = 1;
+    for (const Val& a : args) lanes = std::max(lanes, a.scalar() ? 1 : a.len);
+    int active = 0;
+    std::vector<ValueId> parts;
+    for (int k = 0; k < nargs; ++k) {
+      if ((args[k].scalar() ? 1 : args[k].len) != lanes)
+        refuse(e.name + ": arguments differ in length");
+      if (autodiff(e.args[k])) active |= 1 << k;
+      parts.push_back(materialize(args[k]));
+    }
+    Val packed;
+    packed.kind = ViewKind::Vector;
+    packed.len = nargs * lanes;
+    packed.v = b_.concat(parts);
+    const Val precision = wiener->has_precision
+                              ? to_real(expr(e.args[nargs]))
+                              : known_scalar(wiener->default_precision, false);
+    const bool propto_density =
+        wiener->kind == WienerKind::Lpdf && e.fn_propto && frame().propto;
+    return kernel(OP_WIENER_PACKED_LPDF, {packed, precision}, Val{}, 0,
+                  active ? 0x1 : 0,
+                  {nargs, (int32_t)lanes, active, propto_density ? 1 : 0,
+                   (int32_t)wiener->kind},
+                  e.name);
+  }
+  if (registered != nullptr && registered->density() != nullptr)
+    return density(e, *registered->density());
+
+  {
+    const BuiltinSpec* solve =
+        shaped_builtin_spec(e.name, e.args.size(), BuiltinShapePolicy::Solve);
+    if (solve == nullptr && e.name == "Divide__" && e.args.size() == 2 &&
+        mir::is_unsized(e.args[1], mir::UnsizedLeaf::Matrix))
+      solve =
+          shaped_builtin_spec("mdivide_right", 2, BuiltinShapePolicy::Solve);
+    if (solve != nullptr) {
+      std::vector<Val> args;
+      for (const mir::Expr& a : e.args) args.push_back(to_real(expr(a)));
+      BuiltinSolveMap map;
+      try {
+        map = builtin_solve_map(*solve, shape_of(args[0], false),
+                                shape_of(args[1], false));
+      } catch (const std::invalid_argument& error) {
+        refuse(e.name + ": " + error.what());
+      }
+      const size_t dividend = solve->solve_left ? 1 : 0;
+      const bool divisor_active = !e.args[1 - dividend].data_only;
+      const bool dividend_active = !e.args[dividend].data_only;
+      const bool dm = args[dividend].kind == ViewKind::Matrix;
+      Val out = shaped(Val{}, map.result);
+      const uint8_t variant =
+          (uint8_t)(((divisor_active || dividend_active) ? 1u : 0u) |
+                    (dm ? 0u : 2u) | (divisor_active ? 4u : 0u) |
+                    (dividend_active ? 8u : 0u));
+      return kernel(solve->opcode, args, out, variant, solve->activity_mask,
+                    {(int32_t)map.order, (int32_t)map.columns}, e.name);
+    }
+  }
+
+  const mir::ExtremaCall extremum = mir::extrema_call(e);
+  if (extremum.kind != mir::ExtremaKind::Legacy) return extrema(e, extremum);
+
+  if (e.name == "fma" && e.args.size() == 3) {
+    const Val a = to_real(expr(e.args[0])), b = to_real(expr(e.args[1])),
+              c = to_real(expr(e.args[2]));
+    Val shape = a;
+    for (const Val* x : {&a, &b, &c}) {
+      if (x->kind == ViewKind::Array) refuse("array arithmetic");
+      if (x->scalar()) continue;
+      if (!shape.scalar() && shape.len != x->len)
+        refuse("fma on different lengths");
+      shape = *x;
+    }
+    shape.known = false;
+    shape.kv.clear();
+    shape.v = b_.fma(materialize(a), materialize(b), materialize(c));
+    return shape;
+  }
+  if (e.name == "log_mix" && e.args.size() == 3) {
+    const Val t = to_real(expr(e.args[0])), a = to_real(expr(e.args[1])),
+              b = to_real(expr(e.args[2]));
+    if (!t.scalar() || !a.scalar() || !b.scalar())
+      refuse("log_mix on containers");
+    const ValueId x = materialize(t), y = materialize(a), z = materialize(b);
+    Type ty = Type::scalar();
+    ty.flags =
+        (uint8_t)((m_.type(x).flags | m_.type(y).flags | m_.type(z).flags) &
+                  kStaticVar);
+    Val r;
+    r.v = b_.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix, {x, y, z}, ty);
+    return r;
+  }
+
+  if (e.args.size() == 2) {
+    const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
+    if ((e.name == "Times__" || e.name == "multiply") &&
+        !mir::language_scalar(e.args[0]) && !mir::language_scalar(e.args[1])) {
+      const Val a = to_real(expr(e.args[0])), b = to_real(expr(e.args[1]));
+      BuiltinProductMap map;
+      try {
+        map = builtin_product_map(shape_of(a, false), shape_of(b, false));
+      } catch (const std::invalid_argument& error) {
+        refuse(builtin_error_message(e.name, error));
+      }
+      Val out = shaped(Val{}, map.result);
+      if (out.scalar()) out.len = 1;
+      if (map.kind == BuiltinProductMap::Kind::Inner)
+        return kernel(OP_DOT, {a, b}, out, 0, 0x3, {}, e.name);
+      if (map.kind == BuiltinProductMap::Kind::MatVec && e.args[0].data_only &&
+          b.kind == ViewKind::Vector)
+        return kernel(OP_MATVEC, {a, b}, out, 0, 0x2,
+                      {(int32_t)map.m, (int32_t)map.k}, e.name);
+      return kernel(OP_GEMM, {a, b}, out, 0, 0x3,
+                    {(int32_t)map.m, (int32_t)map.k, (int32_t)map.n}, e.name);
+    }
+    if (e.name == "diag_pre_multiply" || e.name == "diag_post_multiply") {
+      // Stan Math's own expressions (OP_DIAG_MULTIPLY), which keep its
+      // grouping of the reverse-mode row or column sums.
+      const bool pre = e.name == "diag_pre_multiply";
+      const Val a = to_real(expr(e.args[0])), b = to_real(expr(e.args[1]));
+      const Val& v = pre ? a : b;
+      const Val& m = pre ? b : a;
+      if (v.scalar() || v.kind == ViewKind::Array ||
+          v.kind == ViewKind::Matrix || m.kind != ViewKind::Matrix)
+        refuse(e.name + " of these types");
+      if ((pre ? m.rows : m.cols) != v.len)
+        refuse(e.name + ": the vector and the matrix do not conform");
+      Val out;
+      out.kind = ViewKind::Matrix;
+      out.rows = m.rows;
+      out.cols = m.cols;
+      out.len = m.len;
+      const uint8_t mask = (uint8_t)((autodiff(e.args[0]) ? 1 : 0) |
+                                     (autodiff(e.args[1]) ? 2 : 0));
+      return kernel(OP_DIAG_MULTIPLY, {a, b}, out, pre ? 0 : 1, mask,
+                    {(int32_t)m.rows, (int32_t)m.cols}, e.name);
+    }
+    const Val a = expr(e.args[0]), b = expr(e.args[1]);
+    if (const BuiltinSpec* pred =
+            shaped_builtin_spec(e.name, 2, BuiltinShapePolicy::Predicate)) {
+      switch (pred->predicate) {
+        case BuiltinPredicate::Gt:
+          return compare(CmpOp::Gt, a, b);
+        case BuiltinPredicate::Gte:
+          return compare(CmpOp::Ge, a, b);
+        case BuiltinPredicate::Lt:
+          return compare(CmpOp::Lt, a, b);
+        case BuiltinPredicate::Lte:
+          return compare(CmpOp::Le, a, b);
+        case BuiltinPredicate::Eq:
+          return compare(CmpOp::Eq, a, b);
+        case BuiltinPredicate::Neq:
+          return compare(CmpOp::Ne, a, b);
+        case BuiltinPredicate::And:
+        case BuiltinPredicate::Or: {
+          const Val x = compare(CmpOp::Ne, a, known_scalar(0, true));
+          const Val y = compare(CmpOp::Ne, b, known_scalar(0, true));
+          if (x.known && y.known) {
+            const bool both = x.kv[0] != 0 && y.kv[0] != 0;
+            const bool any = x.kv[0] != 0 || y.kv[0] != 0;
+            return known_scalar(
+                (pred->predicate == BuiltinPredicate::And ? both : any) ? 1 : 0,
+                true);
+          }
+          const ValueId xi = as_i1(x), yi = as_i1(y);
+          Val r;
+          r.is_int = true;
+          r.v = b_.cast(
+              CastOp::ToI32,
+              b_.binary(pred->predicate == BuiltinPredicate::And ? BinaryOp::And
+                                                                 : BinaryOp::Or,
+                        xi, yi));
+          return r;
+        }
+        default:
+          break;
+      }
+    }
+    if (a.kind == ViewKind::Array || b.kind == ViewKind::Array)
+      refuse("array arithmetic");
+    if (!a.scalar() && !b.scalar() && !same_shape(a, b))
+      refuse_view_mismatch(e, a, b);
+    std::optional<BinaryOp> op;
+    uint8_t law = 0;
+    if (e.name == "Plus__" || e.name == "add")
+      op = integer ? BinaryOp::IAdd : BinaryOp::Add;
+    else if (e.name == "Minus__" || e.name == "subtract")
+      op = integer ? BinaryOp::ISub : BinaryOp::Sub;
+    else if (e.name == "Times__" || e.name == "EltTimes__" ||
+             e.name == "multiply" || e.name == "elt_multiply")
+      op = integer ? BinaryOp::IMul : BinaryOp::Mul;
+    else if (e.name == "IntDivide__" || e.name == "Modulo__" ||
+             (e.name == "Divide__" && a.is_int && b.is_int && a.scalar() &&
+              b.scalar())) {
+      // Integer operators: stanc types a promoted result as real, but the
+      // operation is on the integers, and the promotion comes after.
+      if (!a.is_int || !b.is_int) refuse(e.name + " of a real operand");
+      const Val r = elementwise_binary(
+          e.name == "Modulo__" ? BinaryOp::IMod : BinaryOp::IDiv, a, b, 0,
+          true);
+      return integer ? r : to_real(r);
+    } else if (e.name == "Divide__" || e.name == "EltDivide__" ||
+               e.name == "divide" || e.name == "elt_divide")
+      op = integer ? BinaryOp::IDiv : BinaryOp::Div;
+    else if (e.name == "Pow__" || e.name == "pow") {
+      op = BinaryOp::Pow;
+      law = mir::pow_zero_base_law(e.args[0], e.args[1], !e.args[1].data_only);
+    } else if (e.name == "fmax" || e.name == "fmin") {
+      op = e.name == "fmax" ? BinaryOp::Fmax : BinaryOp::Fmin;
+      law = (uint8_t)((e.args[0].data_only ? 0 : 1) |
+                      (e.args[1].data_only ? 0 : 2));
+    } else if (e.name == "log_sum_exp") {
+      op = BinaryOp::LogSumExp;
+    } else if (e.name == "log_diff_exp") {
+      op = BinaryOp::LogDiffExp;
+    }
+    if (op) {
+      const bool int_op = *op == BinaryOp::IAdd || *op == BinaryOp::ISub ||
+                          *op == BinaryOp::IMul || *op == BinaryOp::IDiv ||
+                          *op == BinaryOp::IMod;
+      if (int_op && !integer) refuse("integer operator on reals");
+      return elementwise_binary(*op, a, b, law, int_op);
+    }
+    refuse("function " + e.name);
+  }
+
+  if (e.args.size() == 1) {
+    const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
+    const Val a = expr(e.args[0]);
+    if (e.name == "sum") return sum(integer ? a : to_real(a), integer);
+    if (e.name == "log_sum_exp") {
+      if (a.scalar()) return to_real(a);
+      if (a.len == 0)
+        return known_scalar(-std::numeric_limits<double>::infinity(), false);
+      Val r;
+      r.v = b_.reduce(ReduceOp::LogSumExp, as_real(a));
+      return r;
+    }
+    if (const BuiltinSpec* pred =
+            shaped_builtin_spec(e.name, 1, BuiltinShapePolicy::Predicate)) {
+      if (!a.scalar()) refuse(e.name + " of a container");
+      switch (pred->predicate) {
+        case BuiltinPredicate::Negation:
+          return compare(CmpOp::Eq, a, known_scalar(0, true));
+        case BuiltinPredicate::IntStep:
+          return compare(CmpOp::Gt, a, known_scalar(0, true));
+        case BuiltinPredicate::IsNan: {
+          if (a.known) return known_scalar(std::isnan(a.kv[0]) ? 1 : 0, true);
+          const ValueId x = as_real(a);
+          Val r;
+          r.is_int = true;
+          r.v = b_.cast(CastOp::ToI32, b_.cmp(CmpOp::Ne, x, x));
+          return r;
+        }
+        case BuiltinPredicate::IsInf: {
+          if (a.known) return known_scalar(std::isinf(a.kv[0]) ? 1 : 0, true);
+          const ValueId x = b_.unary(UnaryOp::Fabs, as_real(a));
+          Val r;
+          r.is_int = true;
+          r.v = b_.cast(
+              CastOp::ToI32,
+              b_.cmp(CmpOp::Eq, x,
+                     b_.constant(std::numeric_limits<double>::infinity())));
+          return r;
+        }
+        default:
+          break;
+      }
+    }
+    if (e.name == "PMinus__")
+      return elementwise_unary(integer ? UnaryOp::INeg : UnaryOp::Neg, 0, a,
+                               integer);
+    if (e.name == "PPlus__") return a;
+    static const std::pair<const char*, UnaryOp> kUnary[] = {
+        {"exp", UnaryOp::Exp},    {"log", UnaryOp::Log},
+        {"sqrt", UnaryOp::Sqrt},  {"square", UnaryOp::Square},
+        {"inv", UnaryOp::Inv},    {"fabs", UnaryOp::Fabs},
+        {"abs", UnaryOp::Fabs},   {"inv_logit", UnaryOp::InvLogit},
+        {"log1m", UnaryOp::Log1m}};
+    for (const auto& entry : kUnary)
+      if (e.name == entry.first) {
+        if (integer && entry.second == UnaryOp::Fabs)
+          return elementwise_unary(UnaryOp::IAbs, 0, a, true);
+        return elementwise_unary(entry.second, 0, a, false);
+      }
+  }
+  refuse("function " + e.name);
+}
+
+// ---------------------------------------------------------------------------
+// Programs
+
+bool has_op(const Module& m, std::initializer_list<OpKind> kinds) {
+  for (const ir::Op& op : m.ops)
+    for (OpKind k : kinds)
+      if (op.kind == k) return true;
+  return false;
+}
+
+// Runs AD (unless the program only evaluates values) and wraps the module.
+std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
+                                               uint32_t fn, bool gradient,
+                                               bool multi_sweep) {
+  auto p = std::make_shared<StanLirProgram>();
+  p->plain_fn = fn;
+  p->multi_sweep = multi_sweep;
+  if (gradient) {
+    AdOptions opt;
+    opt.multi_sweep = multi_sweep;
+    p->ad = build_reverse_ad(*m, fn, opt);
+  } else {
+    layout_values(*m);
+  }
+  p->has_target = has_op(*m, {OpKind::TargetAdd});
+  // A Reject without kEffect is an unsupported-program check
+  // (Builder::unsupported_check), which may throw but is not an effect.
+  p->has_effect = false;
+  for (const ir::Op& op : m->ops)
+    if ((op.kind == OpKind::Print || op.kind == OpKind::Reject ||
+         op.kind == OpKind::FatalError) &&
+        (op.flags & kEffect))
+      p->has_effect = true;
+  p->module = std::move(m);
+  return p;
+}
+
+// A vector live-in that the program reads only through Extracts at constant
+// positions needs only the window between the first and last of them: the
+// caller then copies that window in, and the indices count from its start.
+// Each constant belongs to one op (Builder does not share them), so an index
+// used once can move in place. Returns each live-in's offset.
+std::vector<int64_t> window_live_ins(Module& m, uint32_t fn,
+                                     std::vector<LiveIn>& ins,
+                                     std::vector<bool>* windowed) {
+  Function& f = m.functions[fn];
+  std::vector<int64_t> offsets(ins.size(), 0);
+  windowed->assign(ins.size(), false);
+  if (f.params.size() != ins.size()) return offsets;
+  std::vector<uint32_t> uses(m.types.size(), 0);
+  std::vector<int64_t> def(m.types.size(), -1);
+  for (size_t k = 0; k < m.ops.size(); ++k) {
+    const Op& op = m.ops[k];
+    for (int i = 0; i < op.n_in; ++i) ++uses[m.in(op, i).v];
+    for (int i = 0; i < op.n_out; ++i) def[m.out(op, i).v] = (int64_t)k;
+  }
+  for (const ValueId& r : f.results) ++uses[r.v];
+  for (size_t k = 0; k < ins.size(); ++k) {
+    const ValueId p = f.params[k];
+    const Type t = m.type(p);
+    if (t.rank != 1 || t.elem != Elem::F64 || t.size() < 2) continue;
+    std::vector<size_t> extracts;
+    bool eligible = uses[p.v] > 0;
+    for (size_t j = 0; eligible && j < m.ops.size(); ++j) {
+      const Op& op = m.ops[j];
+      bool reads = false;
+      for (int i = 0; i < op.n_in; ++i) reads = reads || m.in(op, i) == p;
+      if (!reads) continue;
+      if (op.kind != OpKind::Extract || op.n_in != 2 || m.in(op, 0) != p ||
+          m.in(op, 1) == p) {
+        eligible = false;
+        break;
+      }
+      const ValueId at = m.in(op, 1);
+      const int64_t d = def[at.v];
+      if (d < 0 || m.ops[(size_t)d].kind != OpKind::Const || uses[at.v] != 1 ||
+          m.type(at).elem != Elem::I32) {
+        eligible = false;
+        break;
+      }
+      extracts.push_back(j);
+    }
+    // Every use of the parameter is one of these Extracts.
+    if (!eligible || extracts.size() != uses[p.v]) continue;
+    int64_t lo = t.size(), hi = -1;
+    for (size_t j : extracts) {
+      const Op& c = m.ops[(size_t)def[m.in(m.ops[j], 1).v]];
+      const int64_t at = (int64_t)m.pool[c.aux];
+      lo = std::min(lo, at);
+      hi = std::max(hi, at);
+    }
+    if (lo < 0 || hi >= t.size()) continue;
+    const int64_t width = hi - lo + 1;
+    if (width >= t.size()) continue;
+    for (size_t j : extracts) {
+      const Op& c = m.ops[(size_t)def[m.in(m.ops[j], 1).v]];
+      m.pool[c.aux] -= (double)lo;
+    }
+    Type narrowed = t;
+    narrowed.dims[0] = (int32_t)width;
+    m.types[p.v] = narrowed;
+    ins[k].len = width;
+    offsets[k] = lo;
+    (*windowed)[k] = true;
+  }
+  return offsets;
+}
+
+LowerResult refused(std::string why) {
+  LowerResult r;
+  r.why = std::move(why);
+  return r;
+}
+
+LowerResult lower_island_once(
+    const mir::Stmt* s, const mir::Expr* e, const MirIslandOptions& options,
+    ProgramKind kind, int64_t unroll_max,
+    const std::map<std::string, OuterValue>& local_shapes) {
+  auto m = std::make_shared<Module>();
+  Lowerer L(*m, options.funs);
+  L.opts = options;
+  L.unroll_max = unroll_max;
+  L.local_shapes = local_shapes;
+  if (s) {
+    std::vector<std::string> names;
+    std::set<std::string> declared;
+    assigned_in(*s, &names, &declared);
+    L.region_assigned_.insert(names.begin(), names.end());
+  }
+  try {
+    L.begin(FunctionRole::LogProb);
+    Frame& top = L.frame();
+    top.propto = options.propto;
+    if (options.formal_autodiff) {
+      top.typed = true;
+      top.formals = *options.formal_autodiff;
+      top.locals = options.locals_autodiff;
+    }
+    for (const auto& entry : options.undeclared_outer)
+      L.bind_outer(entry.first, filler(val_of(entry.second)),
+                   entry.second.static_var);
+    L.track_target(s, e);
+    L.compensate_next_loop_ = options.compensate_terms;
+    L.roll_next_loop_ = options.roll_outer_loop;
+    std::vector<ValueId> results;
+    std::vector<LiveOut> outs;
+    if (s) L.stmt(*s);
+    if (L.compensate_next_loop_) refuse("the budget region map has no loop");
+    if (e) {
+      const Val v = L.expr(*e);
+      L.expr_view_ = v;
+      results.push_back(L.materialize(v));
+      outs.push_back(LiveOut{"value", v.scalar() ? 1 : v.len, v.is_int});
+    }
+    const std::vector<std::string>& names = options.live_out_names.empty()
+                                                ? L.assigned_outer
+                                                : options.live_out_names;
+    std::vector<OuterValue> views;
+    std::map<std::string, long> folded;
+    if (e) {
+      // The expression's own view was recorded with its value above.
+      const Val v = L.expr_view_;
+      OuterValue ov;
+      ov.kind = v.kind;
+      ov.leaf = v.leaf;
+      ov.len = v.scalar() ? 1 : v.len;
+      ov.rows = v.rows;
+      ov.cols = v.cols;
+      ov.dims = v.dims;
+      ov.is_int = v.is_int;
+      views.push_back(ov);
+    }
+    for (const std::string& name : names) {
+      const Binding* b = L.lookup(name);
+      if (!b) refuse("live-out " + name + " has no value");
+      const Val& v = b->val;
+      if (options.live_out_names.empty() && v.is_int && v.scalar() && v.known &&
+          v.kv.size() == 1 && options.known_ints.count(name)) {
+        folded[name] = (long)v.kv[0];
+        continue;
+      }
+      results.push_back(L.materialize(v));
+      outs.push_back(LiveOut{name, v.scalar() ? 1 : v.len, v.is_int});
+      OuterValue ov;
+      ov.kind = v.kind;
+      ov.leaf = v.leaf;
+      ov.len = v.scalar() ? 1 : v.len;
+      ov.rows = v.rows;
+      ov.cols = v.cols;
+      ov.dims = v.dims;
+      ov.is_int = v.is_int;
+      ov.static_var = b->var_type;
+      views.push_back(ov);
+    }
+    // The empty status of each live-out that a path may leave unassigned,
+    // after the values.
+    if (options.live_out_names.empty()) {
+      for (const std::string& name : names) {
+        const auto found = L.scopes_.front().find(kEmptyStatusPrefix + name);
+        if (found == L.scopes_.front().end()) continue;
+        const Val& st = found->second.val;
+        if (st.known && st.kv[0] == 0.0) continue;
+        results.push_back(L.materialize(st));
+        outs.push_back(LiveOut{kEmptyStatusPrefix + name, 1, false});
+        views.push_back(OuterValue{});
+        views.back().static_var = false;
+      }
+    }
+    L.builder().set_results(results);
+    std::vector<int64_t> in_offsets(L.ins_.size(), 0);
+    std::vector<bool> in_windowed(L.ins_.size(), false);
+    if (kind == ProgramKind::Island)
+      in_offsets = window_live_ins(*m, L.fn_, L.ins_, &in_windowed);
+    if (options.max_plain_ops != 0 && m->ops.size() > options.max_plain_ops)
+      return refused(
+          "body program too large: " + std::to_string(m->ops.size()) + " ops");
+    if (options.max_plain_cells != 0) {
+      int64_t cells = 0;
+      for (const Type& t : m->types) cells += t.size();
+      if (cells > options.max_plain_cells)
+        return refused("body program too large: " + std::to_string(cells) +
+                       " value cells");
+    }
+    auto p = finish_program(m, L.fn_, !options.in_write_array, false);
+    if (options.in_write_array) p->wa_fn = L.fn_;
+    p->kind = kind;
+    p->ins = L.ins_;
+    p->outs = std::move(outs);
+    LowerResult r;
+    r.in_offsets = std::move(in_offsets);
+    r.in_windowed = std::move(in_windowed);
+    r.ok = true;
+    r.program = std::move(p);
+    r.out_views = std::move(views);
+    r.folded_ints = std::move(folded);
+    return r;
+  } catch (const Refuse& r) {
+    return refused(r.why);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& error) {
+    return refused(error.what());
+  }
+}
+
+LowerResult lower_island(const mir::Stmt* s, const mir::Expr* e,
+                         const MirIslandOptions& options, ProgramKind kind,
+                         int64_t unroll_max = kUnrollMax) {
+  MirIslandOptions o = options;
+  std::map<std::string, OuterValue> local_shapes;
+  // Each pass sizes one more name, so this ends.
+  while (true) {
+    try {
+      return lower_island_once(s, e, o, kind, unroll_max, local_shapes);
+    } catch (const AdoptShape& adopt) {
+      if (adopt.local) {
+        if (!local_shapes.emplace(adopt.name, adopt.view).second)
+          return refused("internal: " + adopt.name + " sized twice");
+      } else {
+        if (!o.deferred_outer.erase(adopt.name))
+          return refused("internal: " + adopt.name + " sized twice");
+        o.undeclared_outer[adopt.name] = adopt.view;
+        if (adopt.view.len != 0) o.entered_empty.insert(adopt.name);
+      }
+    }
+  }
+}
+
+bool supported_callback_view(const mir::UnsizedView& view) {
+  return view.leaf == mir::UnsizedLeaf::Real ||
+         view.leaf == mir::UnsizedLeaf::Int ||
+         view.leaf == mir::UnsizedLeaf::Vector ||
+         view.leaf == mir::UnsizedLeaf::RowVector ||
+         view.leaf == mir::UnsizedLeaf::Matrix;
+}
+
+// The view of a formal bound to `len` packed values.
+Val callback_view(const mir::UnsizedView& view, int64_t len,
+                  const CallbackArg* argument) {
+  Val v;
+  v.len = len;
+  if (view.depth) {
+    CallbackArg inferred;
+    inferred.len = (int)len;
+    v.kind = ViewKind::Array;
+    v.leaf = leaf_of_unsized(view.leaf);
+    v.dims = callback_array_dimensions(argument ? *argument : inferred, view);
+    if (v.leaf == ViewKind::Matrix) {
+      v.rows = v.dims[v.dims.size() - 2];
+      v.cols = v.dims.back();
+    }
+  } else if (view.leaf == mir::UnsizedLeaf::Vector) {
+    v.kind = ViewKind::Vector;
+  } else if (view.leaf == mir::UnsizedLeaf::RowVector) {
+    v.kind = ViewKind::RowVector;
+  } else if (view.leaf == mir::UnsizedLeaf::Matrix) {
+    if (!argument) refuse("matrix callback state has no logical dimensions");
+    const std::vector<int64_t> dims = callback_matrix_dimensions(*argument);
+    v.kind = ViewKind::Matrix;
+    v.rows = dims[0];
+    v.cols = dims[1];
+  } else if (len != 1) {
+    refuse("a scalar formal bound to several values");
+  }
+  return v;
+}
+
+enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
+
+LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
+                           const std::vector<CallbackArg>& args,
+                           CallbackFamily family) {
+  const bool dae = family == CallbackFamily::Dae;
+  const bool quadrature = family == CallbackFamily::Quadrature;
+  const char* what = dae                                 ? "DAE residual"
+                     : quadrature                        ? "integrand"
+                     : family == CallbackFamily::Algebra ? "algebra system"
+                                                         : "right-hand side";
+  const size_t lead = dae ? 3 : 2;
+  if (f.arg_names.size() != args.size() + lead)
+    return refused(
+        std::string(what) + " takes " + std::to_string(f.arg_names.size()) +
+        " arguments, the call passes " + std::to_string(args.size() + lead));
+  if (f.arg_views.size() != f.arg_names.size())
+    return refused(std::string(what) + " has incomplete argument metadata");
+  for (size_t i = 0; i < f.arg_views.size(); ++i)
+    if (!supported_callback_view(f.arg_views[i]))
+      return refused(std::string(what) + " argument " + std::to_string(i + 1) +
+                     " has an unsupported logical view");
+  auto m = std::make_shared<Module>();
+  Lowerer L(*m, &funs);
+  try {
+    L.begin(FunctionRole::Callback);
+    int64_t n_th = 0, n_xr = 0;
+    for (const CallbackArg& a : args) {
+      if (a.is_int && !a.is_param) continue;
+      (a.is_param ? n_th : n_xr) += a.len;
+    }
+    Builder& b = L.builder();
+    std::vector<LiveIn> ins;
+    // t: the solvers never need its derivative.
+    const ValueId t = b.param(Type::scalar(), false, false);
+    ins.push_back(LiveIn{"t", 1, false, false});
+    const auto state = [&](const char* name) {
+      const bool scalar = quadrature;
+      const ValueId v =
+          b.param(scalar ? Type::scalar() : Type::vec(n_y), true, true);
+      ins.push_back(LiveIn{name, scalar ? 1 : n_y, true, true});
+      return v;
+    };
+    const ValueId y = state("y");
+    const ValueId yp = dae ? state("yp") : ValueId{};
+    const ValueId th =
+        n_th ? b.param(Type::vec((int32_t)n_th), true, true) : ValueId{};
+    if (n_th) ins.push_back(LiveIn{"theta", n_th, true, true});
+    const ValueId xr =
+        n_xr ? b.param(Type::vec((int32_t)n_xr), false, false) : ValueId{};
+    if (n_xr) ins.push_back(LiveIn{"x_r", n_xr, false, false});
+
+    std::vector<Val> vals;
+    std::vector<bool> vars;
+    Val tv;
+    tv.v = t;
+    vals.push_back(tv);
+    vars.push_back(false);
+    Val yv = quadrature ? Val{} : callback_view(f.arg_views[1], n_y, nullptr);
+    yv.v = y;
+    vals.push_back(yv);
+    vars.push_back(true);
+    if (dae) {
+      Val ypv = callback_view(f.arg_views[2], n_y, nullptr);
+      ypv.v = yp;
+      vals.push_back(ypv);
+      vars.push_back(true);
+    }
+    int64_t th_at = 0, xr_at = 0;
+    for (size_t k = 0; k < args.size(); ++k) {
+      const CallbackArg& a = args[k];
+      const mir::UnsizedView& view = f.arg_views[k + lead];
+      if (a.is_int && !a.is_param) {
+        if (view.depth) {
+          const std::vector<int64_t> dims = callback_array_dimensions(a, view);
+          std::vector<long> values(a.ints.begin(), a.ints.end());
+          vals.push_back(known_int_array(values, dims));
+        } else {
+          if (a.ints.size() != 1)
+            refuse("an integer formal with several values");
+          vals.push_back(known_scalar(a.ints[0], true));
+        }
+        vars.push_back(false);
+        continue;
+      }
+      const ValueId src = a.is_param ? th : xr;
+      int64_t& at = a.is_param ? th_at : xr_at;
+      Val v = callback_view(view, a.len, &a);
+      v.is_int = a.is_int;
+      if (v.scalar()) {
+        ValueId x = b.extract(src, {b.constant_i32((int32_t)at)});
+        if (a.is_int) x = b.cast(CastOp::ToI32, x);
+        v.v = x;
+      } else if (a.len == 0) {
+        v.known = true;
+      } else if (at == 0 && a.len == (a.is_param ? n_th : n_xr)) {
+        v.v = src;
+      } else {
+        std::vector<int32_t> idx;
+        for (int64_t i = 0; i < a.len; ++i) idx.push_back((int32_t)(at + i));
+        v.v = b.gather(src, b.constant_ivec(idx));
+      }
+      at += a.len;
+      vals.push_back(v);
+      vars.push_back(a.is_param && !a.is_int);
+    }
+    if (quadrature) vals[1].v = y;
+    // f returns n_y values, as its state does: a vector, or an array of
+    // reals in the integrate_ode_* interface (an integrand returns a real).
+    std::optional<Val> shape;
+    if (!quadrature && f.results.size() == 1 &&
+        (mir::is_unsized(f.results[0], mir::UnsizedLeaf::Vector) ||
+         (f.results[0].depth == 1 &&
+          f.results[0].leaf == mir::UnsizedLeaf::Real)))
+      shape = callback_view(f.results[0], n_y, nullptr);
+    const std::optional<Val> out =
+        L.function_body(f, vals, vars, false, shape ? &*shape : nullptr);
+    if (!out) refuse(std::string(what) + " returns no value");
+    const int64_t n_out = out->scalar() ? 1 : out->len;
+    const int64_t want = quadrature ? 1 : n_y;
+    if (n_out != want)
+      refuse(std::string(what) + " returns " + std::to_string(n_out) +
+             " values for " + std::to_string(want) + " states");
+    b.set_results({L.as_real(*out)});
+    auto p = finish_program(m, L.fn_, true, true);
+    p->kind = ProgramKind::Callback;
+    p->ins = std::move(ins);
+    p->outs = {LiveOut{"f", n_out, false}};
+    p->callback.n_y = quadrature ? 1 : n_y;
+    p->callback.n_yp = dae ? n_y : 0;
+    p->callback.n_theta = n_th;
+    p->callback.n_xr = n_xr;
+    p->callback.dae = dae;
+    LowerResult r;
+    r.ok = true;
+    r.program = std::move(p);
+    return r;
+  } catch (const Refuse& r) {
+    return refused(r.why);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& error) {
+    return refused(error.what());
+  }
+}
+
+}  // namespace
+
+LowerResult lower_empty_check(const std::string& name, bool in_write_array) {
+  auto m = std::make_shared<Module>();
+  Lowerer L(*m, nullptr);
+  try {
+    L.begin(FunctionRole::LogProb);
+    L.opts.in_write_array = in_write_array;
+    const std::string key = kEmptyStatusPrefix + name;
+    Val status = known_scalar(0.0, false);
+    status.known = false;
+    status.kv.clear();
+    status.v = L.builder().param(Type::scalar(), false, false);
+    L.ins_.push_back(LiveIn{key, 1, false, false});
+    L.bind(key, status, false);
+    L.require_assigned(name);
+    L.builder().set_results({});
+    auto p = finish_program(m, L.fn_, !in_write_array, false);
+    if (in_write_array) p->wa_fn = L.fn_;
+    p->kind = ProgramKind::Island;
+    p->ins = L.ins_;
+    LowerResult r;
+    r.ok = true;
+    r.program = std::move(p);
+    return r;
+  } catch (const Refuse& r) {
+    return refused(r.why);
+  }
+}
+
+LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
+                             const MirIslandOptions& options) {
+  LowerResult r = lower_island(s, e, options, ProgramKind::Island);
+  if (r.ok) return r;
+  LowerResult unrolled =
+      lower_island(s, e, options, ProgramKind::Island, kUnrollRetryMax);
+  return unrolled.ok ? unrolled : r;
+}
+
+LowerResult lower_mir_region_map(const mir::Stmt& loop,
+                                 const MirIslandOptions& options,
+                                 const std::string& accumulator) {
+  if (loop.kind != mir::Stmt::For)
+    return refused("a region map needs a for loop");
+  MirIslandOptions o = options;
+  o.roll_loops = true;
+  if (!accumulator.empty()) o.live_out_names = {accumulator};
+  if (o.compensate_terms && !accumulator.empty())
+    return refused("a budget region map with an accumulator");
+  LowerResult r = lower_island(&loop, nullptr, o, ProgramKind::RegionMap);
+  if (r.ok) return r;
+  // The body may need an inner loop's variable as a compile-time integer
+  // (a range `1:d`). Unroll the inner loops and keep the map's loop rolled.
+  o.roll_loops = false;
+  o.roll_outer_loop = true;
+  LowerResult unrolled =
+      lower_island(&loop, nullptr, o, ProgramKind::RegionMap);
+  return unrolled.ok ? unrolled : r;
+}
+
+LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
+                                 int n_y,
+                                 const std::vector<CallbackArg>& args) {
+  return lower_callback(f, funs, n_y, args, CallbackFamily::Ode);
+}
+
+LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
+                                 int n_y,
+                                 const std::vector<CallbackArg>& args) {
+  return lower_callback(f, funs, n_y, args, CallbackFamily::Dae);
+}
+
+LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
+                                     const FunMap& funs, int n_x,
+                                     const std::vector<CallbackArg>& args) {
+  return lower_callback(f_with_time, funs, n_x, args, CallbackFamily::Algebra);
+}
+
+LowerResult compile_quadrature_callback(const mir::FunDef& f,
+                                        const FunMap& funs,
+                                        const std::vector<CallbackArg>& args) {
+  return lower_callback(f, funs, 1, args, CallbackFamily::Quadrature);
+}
+
+std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
+                                             uint32_t fn, bool gradient,
+                                             bool multi_sweep) {
+  return finish_program(std::move(m), fn, gradient, multi_sweep);
+}
+
+LowerResult compile_standalone_function(const mir::FunDef& f,
+                                        const FunMap& funs,
+                                        const std::vector<CallbackArg>& args) {
+  if (f.arg_names.size() != args.size() ||
+      f.arg_views.size() != f.arg_names.size())
+    return refused("standalone function arguments do not match its formals");
+  for (const mir::UnsizedView& view : f.arg_views)
+    if (!supported_callback_view(view))
+      return refused("standalone argument has unsupported type metadata");
+  auto m = std::make_shared<Module>();
+  Lowerer L(*m, &funs);
+  try {
+    L.begin(FunctionRole::Callback);
+    Builder& b = L.builder();
+    std::vector<LiveIn> ins;
+    std::vector<Val> vals;
+    std::vector<bool> vars;
+    for (size_t k = 0; k < args.size(); ++k) {
+      const CallbackArg& a = args[k];
+      const mir::UnsizedView& view = f.arg_views[k];
+      vars.push_back(false);
+      if (a.is_int) {
+        if (view.depth) {
+          std::vector<long> values(a.ints.begin(), a.ints.end());
+          vals.push_back(
+              known_int_array(values, callback_array_dimensions(a, view)));
+        } else {
+          if (a.ints.size() != 1)
+            refuse("an integer formal with several values");
+          vals.push_back(known_scalar(a.ints[0], true));
+        }
+        continue;
+      }
+      Val v = callback_view(view, a.len, &a);
+      if (v.scalar()) {
+        v.v = b.param(Type::scalar(), false, false);
+        ins.push_back(LiveIn{f.arg_names[k], 1, false, false});
+      } else if (a.len == 0) {
+        v.known = true;
+      } else {
+        v.v = b.param(Type::vec((int32_t)a.len), false, false);
+        ins.push_back(LiveIn{f.arg_names[k], a.len, false, false});
+      }
+      vals.push_back(v);
+    }
+    const std::optional<Val> out = L.function_body(f, vals, vars, false);
+    if (!out) refuse("standalone function returns no value");
+    b.set_results({L.as_real(*out)});
+    auto p = finish_program(m, L.fn_, false, false);
+    p->kind = ProgramKind::Function;
+    p->ins = std::move(ins);
+    const int64_t n_out = out->scalar() ? 1 : out->len;
+    p->outs = {LiveOut{"result", n_out, out->is_int}};
+    OuterValue view;
+    view.kind = out->kind;
+    view.leaf = out->leaf;
+    view.len = n_out;
+    view.rows = out->rows;
+    view.cols = out->cols;
+    view.dims = out->dims;
+    view.is_int = out->is_int;
+    view.active = false;
+    view.static_var = false;
+    LowerResult r;
+    r.ok = true;
+    r.program = std::move(p);
+    r.out_views = {std::move(view)};
+    return r;
+  } catch (const Refuse& r) {
+    return refused(r.why);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& error) {
+    return refused(error.what());
+  }
+}
+
+LowerResult lower_graph_run(const GraphRunSpec& spec) {
+  auto m = std::make_shared<Module>();
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const size_t n_slots = spec.slot_len.size();
+  std::vector<ValueId> slot(n_slots);
+  const auto type_of = [&](int s) {
+    const int64_t len = spec.slot_len[(size_t)s];
+    return len == 1 ? Type::scalar() : Type::vec((int32_t)len);
+  };
+  const auto valid_slot = [&](int s) { return s >= 0 && (size_t)s < n_slots; };
+  std::vector<LiveIn> ins;
+  for (size_t k = 0; k < spec.live_in.size(); ++k) {
+    const int s = spec.live_in[k];
+    if (!valid_slot(s)) return refused("live-in slot out of range");
+    const bool active =
+        spec.live_in_active.empty() || spec.live_in_active[k] != 0;
+    slot[(size_t)s] = b.param(type_of(s), active, active);
+    ins.push_back(LiveIn{"slot" + std::to_string(s), spec.slot_len[(size_t)s],
+                         active, active});
+  }
+  for (const GraphRunOp& op : spec.ops) {
+    std::vector<ValueId> args;
+    std::vector<int64_t> lens;
+    for (int s : op.in) {
+      if (!valid_slot(s) || !slot[(size_t)s].valid())
+        return refused("an op reads a slot that the run does not define");
+      if (s == op.out || s == op.out2)
+        return refused("an in-place op needs Insert lowering");
+      args.push_back(slot[(size_t)s]);
+      lens.push_back(spec.slot_len[(size_t)s]);
+    }
+    if (!valid_slot(op.out)) return refused("an op without an output slot");
+    KernelSite site;
+    if (!bind_kernel_site(op.opcode, op.variant, lens,
+                          spec.slot_len[(size_t)op.out], op.idata, op.udata,
+                          &site))
+      return refused("graph kernel " + std::to_string(op.opcode) +
+                     " is unavailable");
+    site.unit_seed = op.unit_seed;
+    site.adjoint_mask = op.adjoint_mask;
+    std::vector<Type> outs{type_of(op.out)};
+    if (op.out2 >= 0) {
+      if (!valid_slot(op.out2)) return refused("second output out of range");
+      outs.push_back(type_of(op.out2));
+    }
+    const std::vector<ValueId> ys =
+        b.call_kernel(b.add_site(std::move(site)), args, outs);
+    slot[(size_t)op.out] = ys[0];
+    if (op.out2 >= 0) slot[(size_t)op.out2] = ys[1];
+  }
+  for (int s : spec.target_slots) {
+    if (!valid_slot(s) || !slot[(size_t)s].valid())
+      return refused("a target slot that the run does not define");
+    b.target_add(slot[(size_t)s]);
+  }
+  std::vector<ValueId> results;
+  std::vector<LiveOut> outs;
+  for (int s : spec.live_out) {
+    if (!valid_slot(s) || !slot[(size_t)s].valid())
+      return refused("a live-out slot that the run does not define");
+    results.push_back(slot[(size_t)s]);
+    outs.push_back(
+        LiveOut{"slot" + std::to_string(s), spec.slot_len[(size_t)s], false});
+  }
+  b.set_results(results);
+  try {
+    auto p = finish_program(m, fn, true, spec.multi_sweep);
+    p->kind = ProgramKind::Function;
+    p->ins = std::move(ins);
+    p->outs = std::move(outs);
+    LowerResult r;
+    r.ok = true;
+    r.program = std::move(p);
+    return r;
+  } catch (const std::logic_error& error) {
+    return refused(error.what());
+  }
+}
+
+bool exact_direct_callback(const StanLirProgram& program, std::string* why) {
+  const auto no = [&](const std::string& reason) {
+    if (why) *why = reason;
+    return false;
+  };
+  if (why) why->clear();
+  if (!program.module || program.plain_fn == kNone)
+    return no("no plain function");
+  const Module& m = *program.module;
+  std::vector<uint32_t> stack{m.functions[program.plain_fn].body};
+  while (!stack.empty()) {
+    const Region& r = m.regions[stack.back()];
+    stack.pop_back();
+    for (uint32_t oi : r.ops) {
+      const ir::Op& op = m.ops[oi];
+      for (int k = 0; k < op.n_regions; ++k)
+        stack.push_back(op.first_region + (uint32_t)k);
+      switch (op.kind) {
+        case OpKind::Const:
+        case OpKind::Arg:
+        case OpKind::Copy:
+        case OpKind::Cmp:
+        case OpKind::Select:
+        case OpKind::Cast:
+        case OpKind::Extract:
+        case OpKind::Insert:
+        case OpKind::Gather:
+        case OpKind::Concat:
+        case OpKind::Broadcast:
+        case OpKind::Reshape:
+        case OpKind::For:
+        case OpKind::While:
+        case OpKind::If:
+        case OpKind::Yield:
+        case OpKind::Print:
+        case OpKind::CheckIndex:
+          break;
+        case OpKind::Unary:
+          switch ((UnaryOp)op.sub) {
+            case UnaryOp::Neg:
+            case UnaryOp::Exp:
+            case UnaryOp::Log:
+            case UnaryOp::Sqrt:
+            case UnaryOp::Square:
+            case UnaryOp::Inv:
+            case UnaryOp::Fabs:
+            case UnaryOp::InvLogit:
+            case UnaryOp::Log1m:
+            case UnaryOp::Tanh:
+            case UnaryOp::INeg:
+            case UnaryOp::IAbs:
+            case UnaryOp::Not:
+              break;
+            case UnaryOp::Table:
+              if (op.aux == OP_LOG1P_EXP) break;
+              return no("unary table row " + std::to_string(op.aux));
+            default:
+              return no("unary op " + std::to_string(op.sub));
+          }
+          break;
+        case OpKind::Binary:
+          switch ((BinaryOp)op.sub) {
+            case BinaryOp::Fmax:
+            case BinaryOp::Fmin:
+            case BinaryOp::Atan2:
+            case BinaryOp::Hypot:
+            case BinaryOp::LogDiffExp:
+            case BinaryOp::MultiplyLog:
+              return no("binary op " + std::to_string(op.sub));
+            default:
+              break;
+          }
+          break;
+        case OpKind::Ternary:
+          break;
+        case OpKind::Reduce:
+          if ((SumGrouping)op.law != SumGrouping::InOrder)
+            return no("a grouped reduction");
+          break;
+        default:
+          return no("op kind " + std::to_string((int)op.kind));
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace ir
+}  // namespace stanli

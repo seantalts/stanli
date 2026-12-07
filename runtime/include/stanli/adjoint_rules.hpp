@@ -54,12 +54,11 @@ inline ExtremumRoute extremum_route(bool maximum, bool a_active, bool b_active,
 // (ties to b) where var,double compares `a >= b` (ties to the var),
 // and a mixed call whose constant side wins returns a fresh constant
 // that carries no adjoint at all. `law` holds the operands' activity
-// from lowering (bit 0: a, bit 1: b; 0 is the legacy all-var form),
-// matching program_extremum's replay. NaN needs saying separately --
-// `a > b` is false when either is NaN, so the plain comparison would
-// hand fmax(x, NaN) to the NaN, where stan-math returns x. A local
-// declared and never assigned is NaN (mir_prog.hpp), so this is
-// reachable and not hypothetical.
+// from lowering (bit 0: a, bit 1: b; 0 is the legacy all-var form).
+// NaN needs saying separately -- `a > b` is false when either is NaN, so
+// the plain comparison would hand fmax(x, NaN) to the NaN, where
+// stan-math returns x. A local declared and never assigned is NaN, so
+// this is reachable and not hypothetical.
 inline void extremum_rule(bool maximum, uint8_t law, double t, double x,
                           double y, double& adj_a, double& adj_b) {
   const bool a_active = law == 0 || (law & 0x1u) != 0;

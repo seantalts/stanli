@@ -18,7 +18,7 @@ at the time of each measurement. The corpus has grown since the early ones;
 [`TESTING.md`](../../TESTING.md#every-model) has the current count. The file names
 below that have no directory are in
 `runtime/src/`, except the kernels, which are in `runtime/kernels/`, and
-headers such as `mir_prog.hpp`, which are in `runtime/include/stanli/`.
+headers such as `stanlir.hpp`, which are in `runtime/include/stanli/`.
 
 ## Data input preload (`lower.cpp`, disable: `STANLI_NO_DATA_PRELOAD=1`)
 
@@ -940,7 +940,7 @@ families below (`categorical_rng`, `categorical_logit_rng`,
 still select the whole-section interpreter. Scalar
 integer results live exactly in one double slot. The runtime-control tranche
 below admits that value only as a checked flat-array/vector index or a branch
-input inside a structured register program; loop bounds, shapes, integer
+input inside a StanLIR program; loop bounds, shapes, integer
 division, and other dynamic-integer operations still refuse lowering.
 
 An exact census of the 24 corpus models that previously used `WaInterp` moved
@@ -1135,7 +1135,10 @@ saving 0.2934362 s per 1,000 rows. Construction also improved from 5864.792 to
 5368.583 us, so there is no setup break-even penalty. These targeted results
 do not refresh `docs/internal/artifacts/corpus-bench.tsv` or the generated full-corpus table.
 
-## Compiled generated-quantities runtime control (`mir_prog.hpp`, `lower.cpp`)
+## Compiled generated-quantities runtime control (`stanlir_lower_mir.cpp`, `lower.cpp`)
+
+This section describes the register program as it was measured. StanLIR
+programs replaced it in Milestone 1; the measurements are historical.
 
 The final five interpreted write arrays were four Viterbi decoders and
 `iohmm_reg`. Their shapes and loop bounds are compile-time values, but their
@@ -1191,39 +1194,29 @@ pre-existing graph/interpreter transformed-input difference, bounded by
 These targeted medians do not refresh `docs/internal/artifacts/corpus-bench.tsv` or the generated
 full-corpus table.
 
-## Control flow that depends on a parameter (`lower.cpp`, `mir_prog.hpp`)
+## Control flow that depends on a parameter (`lower.cpp`, `stanlir_lower_mir.cpp`)
 
 `if (theta > 0) ...` cannot become ops: the op list is fixed at load
 time, and this statement picks its branch anew at every evaluation. The
-region (just the conditional, not the model around it) is translated
-into the same instruction list the ODE right-hand sides use, and one op
-runs it: on plain numbers for the value, and for the derivatives either
-a generated backward (the same one that tape islands use, below) or, when
-none can be generated or `STANLI_NO_NATIVE_ADJ` is set, a replay under
-stan-math's own autodiff. Both give the derivatives of whichever branch
-ran. That is what CmdStan's generated C++ does for the
-same statement. This is not an optimization and no switch turns it off;
+region (just the conditional, not the model around it) is lowered to a
+StanLIR program, the same IR that the ODE right-hand sides use, and one
+op runs it. Reverse-mode AD keeps the program's branches, so the
+backward differentiates whichever branch ran, as CmdStan's generated C++
+does for the same statement. This is not an optimization and no switch turns it off;
 without it the model does not run. A loop over many observations whose
 body branches on a parameter has its own op, described in the next section.
 
-One refusal: `y ~ normal(mu, 1)` inside such a region is rejected with
-a message saying to write `target += normal_lpdf(y | mu, 1)` instead.
-The `~` form drops terms based on which arguments are parameters, a
-distinction the instruction list cannot make because it binds every
-value the same way. Getting it wrong would leave the gradient perfect
-and the log density off by a constant, so it is refused rather than
-approximated.
+`y ~ normal(mu, 1)` inside such a region drops the same constants as
+outside it: the lowerer plans each density call from its arguments'
+activity (`density_call_plan`), as the graph does. The register machine
+that StanLIR replaced bound every value the same way, so it refused the
+`~` form.
 
-Because the region has to translate or the model does not compile at
-all, anything the instruction list cannot say is a hard error rather
-than a slow path -- which is why its density vocabulary is the runtime's
-whole list and not a subset of it. It used to be twelve hand-picked
-ones, and `target += chi_square_lpdf(y | nu)` inside an `if` on a
-parameter did not compile while the identical line outside the `if`
-did. One list now
-([`program_density.hpp`](../include/stanli/program_density.hpp)), shared
-with the MIR interpreter and with the generated derivatives, so a
-density added to the runtime arrives in all three at once.
+Because the region has to lower or the model does not compile at all,
+anything the lowerer cannot say is a hard error rather than a slow
+path. A density or other function without a StanLIR form therefore runs
+as a call of the graph's own kernel, so the region's vocabulary is the
+runtime's whole list.
 
 ### Ternaries as a select (`lower_stmt.cpp`, disable: `STANLI_NO_SELECT=1`)
 
@@ -1275,11 +1268,12 @@ loop, which the design note measured at about thirty times the cost of a replay.
 move on every step, so observations near a threshold flip and the loop
 re-records on nearly every gradient.
 
-`OP_REGION_MAP` is one graph op for the whole loop. Its body is compiled once
-into a register program, by the compiler that handles the regions above, with
-the loop variable held in a register. The op runs that program for each
-iteration and adds up the target terms. Its backward is a generated adjoint
-program. It records nothing, so it does not matter which branch each
+`OP_REGION_MAP` is one graph op for the whole loop. Lowering turns the loop
+once into a StanLIR program with one `For` (`lower_mir_region_map`), using
+the lowerer that handles the regions above. The op runs it as an island
+does (`kernels/island.cpp`) and adds up the target terms; its backward is the
+program's reverse function, which runs the loop backwards. It records
+nothing on stan-math's tape, so it does not matter which branch each
 observation takes. The op is on by default.
 
 Lowering maps a loop when all of these hold (`lower_region_map.cpp`):
@@ -1288,14 +1282,9 @@ Lowering maps a loop when all of these hold (`lower_region_map.cpp`):
   fixed at lowering, and the loop runs at least twice. A model compiled with
   `STANLI_STRUCTURED_LOOPS=1` or `=force` never maps. A short loop maps too.
   Unrolled, such a loop gets one island per iteration, so it pays one graph
-  op and one program dispatch per iteration where the map pays one op and
-  runs its body once per 64-lane tile. Two costs do not shrink with the trip
-  count. The tile holds 64 lanes of the forward registers, and the body is
-  compiled for every iteration, so it reads by index what the unrolled form
-  knew at compile time. A 3-trip outer loop over a 100-trip inner loop (an
-  experiment, not a corpus model) became one map of 2,002 instructions with
-  300 dynamic-index calls per lane and a tile of about 616 KB, against 300
-  islands of about 19 instructions.
+  op and one program dispatch per iteration where the map pays one op. The
+  body is lowered once for every iteration, so it reads by index what the
+  unrolled form knew at compile time.
 - The body branches on a parameter: an `if`, a ternary, an `&&` or `||`, or a
   `while` whose condition depends on one. A name from outside the loop depends
   on a parameter when its lowered value does. A name declared in the loop or in
@@ -1310,60 +1299,27 @@ Lowering maps a loop when all of these hold (`lower_region_map.cpp`):
   `continue` or `return`, the body has no effect (`print`, `reject`, an RNG
   call), no enclosing loop scales the target, and no call returns several
   values.
-- The body compiles to at most 16,384 instructions, and a generated backward
-  exists for all of them.
+- The StanLIR lowerer accepts the body, and the body's plain function has at
+  most 16,384 ops (`kMaxRegionMapPlainOps`). The limit is checked before
+  reverse-mode AD runs, so an oversized body costs no adjoint. The largest
+  body that the cogmod models map has about 6,200 ops (`cm_lnr`).
 
 A loop that is refused lowers as it did before. A loop that carries a value
 between iterations stays on the retained-loop path.
-`STANLI_REGION_MAP_DIAGNOSTICS=1` prints the reason for each refusal and the
-form each mapped loop got.
+`STANLI_REGION_MAP_DIAGNOSTICS=1` prints the reason for each refusal.
 
-There are three forms. In the lane form, iterations run in tiles of 64: each
-instruction runs once over a tile instead of once per iteration, and a branch
-splits a 64-bit lane mask so that a block runs for the lanes that reach it and
-is skipped when none do. In the scalar-save form, one iteration runs at a time
-and its registers are saved for the backward. In the scalar-recompute form the
-backward reruns each iteration's forward instead of reading saved registers;
-lowering picks it when the saved state is large, more than 1,024 cells per
-iteration or more than 2^24 cells in all (`STANLI_REGION_MAP_SAVE_LIMIT` changes
-the second limit). Lowering tries the lane form first and falls back to the other two when the
-lane plan refuses the program, for example because it holds an opcode that the
-lanes do not batch. `STANLI_REGION_MAP_LANES=0` skips the lane form.
-
-A read such as `X[n]` or `z[, g[n]]` of a container that every iteration
-shares reads the selected elements where the container lies in the lane form,
-and its backward logs one addition per selected element (below). Neither the
-forward nor the backward copies the container into the call's window, so the
-work per lane grows with the number of selected elements and does not depend
-on the container's length. A container that no parameter reaches gets no
-adjoint at all. Lowering marks a live-in of the map active only when a
-parameter reaches it, and the adjoint generator then clears the input adjoint
-of an index read or write, a dot product or a sum whose input no parameter
-reaches. Islands get the same masks from the carver's activity. Re-rolling
-folds issue #657's loop, so for that loop the lane form is only the fallback
-(below).
-
-The lane form checks the index of each read in every lane. The backward does
-not check again, because the forward of the same evaluation checked the same
-index values. The forward skips its checks too when the index values are the
-same in every evaluation: they come only from the loop variable, constants and
-data, and no branch on a parameter decides whether the read runs
-(`find_proven_gathers` in `region_map_lanes.cpp`). The first evaluation of each
-executor runs every check. When it succeeds, the region map sets one cell of
-its scratch, and later evaluations of that executor skip the checks. An
-out-of-range index therefore throws the same error at the same evaluation as
-before, and keeps throwing, because a failed evaluation never sets the cell.
+The register program that this op ran before StanLIR had three forms: a
+lane form that ran iterations in tiles of 64, a scalar form that saved each
+iteration's registers, and a scalar form that recomputed them. StanLIR
+programs replaced all three in Milestone 1. The measurements in the notes
+below were taken with those forms. A container that no parameter reaches
+gets no adjoint at all: lowering marks a live-in of the map active only when
+a parameter reaches it.
 
 Each iteration computes the same scalar operations as the unrolled graph. The
 op adds the iteration terms in order and then adds that total to the rest of
-the target, which regroups the sum within the ULP policy. In the lane form,
-iterations that add into one shared adjoint cell (a scalar parameter that every
-iteration reads) log their additions, and the tile replays them in scalar
-order, so the lane gradient equals the scalar one bit for bit. An index read
-such as `M[n]` from a shared matrix logs one addition per selected cell. It
-used to log one per cell of `M`, which made a 572-row loop over a 572 x 3
-matrix about 40x slower than the unmapped loop. The design, the
-lane plan and the measurements are in
+the target, which regroups the sum within the ULP policy. The design, the
+former lane plan and the measurements are in
 [`notes/execution/2026-10-03-region-map-design.md`](../../notes/execution/2026-10-03-region-map-design.md),
 [`2026-10-02-region-map-lanes.md`](../../notes/execution/2026-10-02-region-map-lanes.md)
 and
@@ -1391,10 +1347,10 @@ Lowering chooses the form of each outermost loop in this order:
    that survived the passes. Then it lowers the graph again with the largest
    of these loops in a compact form, until the rest fits. It keeps the second
    graph only if its program is smaller.
-3. The compact form is the region map's lane form, when the region map can
-   take the loop's shape. Here the loop does not need to branch on a
-   parameter.
-4. If the program is larger than 32 MiB, a loop that the lane form refuses
+3. The compact form is the region map, when the region map can take the
+   loop's shape. Here the loop does not need to branch on a parameter, and
+   the map adds the iteration terms with compensation (below).
+4. If the program is larger than 32 MiB, a loop that the region map refuses
    becomes `OP_LOOP` instead.
 5. Otherwise the loop stays unrolled.
 
@@ -1407,7 +1363,8 @@ The two budgets come from measurements of the corpus models that a single
 cores; time per gradient of the compact form against the unrolled one, with
 each copy on its own thread). The rows marked * were measured on the build
 with only the 8 MiB budget and plain sums, before these models stopped
-changing; the others on the final build. The
+changing; the others on the final build. "Lane form" is the region map's
+form before StanLIR replaced its register program (see above). The
 `examplemodels_probit_multi_good` row was measured again on main at
 5fcbdee5a. On the earlier base it was 1.45x, 1.33x and 2.60x faster. In a
 profile on 5fcbdee5a, the Eigen matrix product in the lane form's register
@@ -1516,230 +1473,27 @@ raises `structured index out of range`.
 
 Some code cannot be vectorized by anyone: an HMM's forward recursion
 computes step t from step t-1, and every step depends on parameters.
-Re-rolling correctly refuses these. This pass runs last, so what it
-sees is by construction what nothing else could help. It compiles each
-long stretch of leftover scalar ops into a single instruction list run
-by one op, forward on plain numbers.
+Re-rolling correctly refuses these. This pass runs last, so what it sees is
+by construction what nothing else could help. It outlines each run of at
+least four such ops into one `OP_ISLAND` whose StanLIR program
+(`lower_graph_run`) calls each op's own kernel, with the op's variant and
+payload, so the island computes the same values and adjoints as the ops it
+replaces. Each call gives a partial only to inputs that a parameter
+reaches. A run ends at a meta op (an island, a solver, a message, an RNG),
+a density in the dropped-constants form, an op with a second output or
+dynamic lengths, an in-place update, an op that CSE shares, and an op that
+produces a target term.
 
-The backward used to re-execute that same list under stan-math's
-autodiff on a scratch tape and read the derivatives out. That gave the
-right answer by construction -- the same arithmetic CmdStan performs for
-those statements -- and it cost what CmdStan costs, which was the whole
-problem. Collapsing thousands of ops into one sounds like it must be
-faster, and with that backward it mostly was not: measured on all
-fourteen corpus models with a big enough region, it was faster on one, a
-wash on four, and up to 20x slower on nine. The op count was never the
-cost; scalar ops are about as cheap as the arithmetic inside them, and
-replaying under autodiff is not.
+Because every op still calls its kernel, the pass has no speed to offer
+yet, and it carves only under `STANLI_ISLAND_ALWAYS=1`, which the tests use.
+A cost model returns with native StanLIR ops for the scalar vocabulary.
 
-So the backward is *generated* instead (`adjoint.cpp`): the compiler
-reads the instruction list once and writes a second instruction list
-that computes the derivatives directly, in plain numbers, allocating
-nothing. Each rule is the matching stan-math derivative transcribed
-expression for expression, so the two still agree to the last bit on
-almost every region, and `STANLI_NO_NATIVE_ADJ=1` switches back to the
-autodiff replay to check that they do.
-
-That changed the class rather than improving it. On the corpus
-models with a region big enough to compile, every one is faster
-generated than replayed, and models that were a wash became real wins:
-one HMM collapses 42,926 ops into 11 and went from 0.92x to 1.60x. The
-model whose steps copy a 1,500-element state vector -- memory traffic
-the register file makes free, which is why it was the one winner before
--- went from 2.5x to 4.7x.
-
-The pass still estimates both sides before committing, because one shape
-is still wrong for it: a region carrying far more state than it
-computes, where the register file costs more to write and read back than
-the ops ever moved. Value and adjoint storage are accounted separately.
-Every value or checkpoint register other than CALL scratch is charged for
-its forward write and backward read. Checkpoints have no adjoint cell, and
-copies that share a stan-math vari share an adjoint equivalence class; those
-classes are packed densely and charged once for the runtime's zeroing pass.
-The estimate then adds both instruction lists, the graph's per-op dispatch
-cost, and a cost-neutral correction for calls to graph kernels. This is the
-same layout the native island backward allocates and clears, rather than a
-fixed weight per forward register.
-
-The adjoint generator keeps every forward instruction and only adds
-registers. So the forward part of the estimate is a lower bound on the
-whole, and a run whose graph cost is below that bound stays on the graph
-without generating its adjoint. The decision is the same as with the full
-estimate: no corpus model's prepared program changes. It takes the island
-pass on `examplemodels_ms` from 263 to 131 ms. `STANLI_DEBUG_ISLAND` prices
-every run in full, so its estimate lines keep their values.
-
-The constants behind that estimate (5 for `kOpCost`, 2 for `kValueRegWeight`,
-and a bare 3 for each live-out element in `island.cpp`) are calibrated on corpus
-timing, not on instruction dispatch. A micro-benchmark of one graph op
-against one island instruction and of a live-in and a live-out element
-measured ratios of 1.458, 0.131 and 0.684, and setting the constants to
-those values (rounded to 1) lost 46 islands across a 254-model corpus run
-and made `iohmm_reg` 1.82x slower per gradient; the constants stand for what
-an island saves beyond dispatch, and the only recalibration that holds is a
-corpus sweep.
-
-On `iohmm_reg`, 95,424 forward register ids contain only 39,000 distinct
-adjoint classes, while 4,488 checkpoint registers are value-only. Correct
-accounting moves the estimate from 389,640 to 328,728 against a graph cost of
-361,045, so the default path now takes the same 27-op island as
-`STANLI_ISLAND_ALWAYS=1`. A targeted seven-run Release A/B measured
-498.612 -> 241.453 us/gradient (2.065x). A default/disabled/forced census of
-all 21 corpus models with compilable regions changed only this decision and
-preserved every known refusal, including `bones_model`, `dugongs_model`,
-`Survey_model`, and both `covid19imperial` models. The environment switch
-still skips the estimate, which is how to ask why a region was left alone.
-
-Vocabulary is no longer a refusal for scalar work. The machine has its
-own instructions for the arithmetic a recurrence is made of, and
-anything else with a single-number result -- a cdf, a discrete density,
-a special function -- compiles as a *call to the graph's own kernel*,
-the exact code the op would have run, partials and derivative included.
-So one op the machine has no instruction for stops ending a run, which
-used to split regions in half; a call buys continuity, never speed, and
-the estimate charges it accordingly. Elementwise vector ops compile at any
-width, with length-1 operands broadcast, and a run that holds them is priced
-both whole and split at them. A call must have a single-number result, so any
-other op with a vector result still ends a run.
-
-CSE (above) can let copies of an op share its value. The carver used to
-leave the op that computes the shared value on the graph. A recursion that
-reads the same element several times, as `iohmm_reg`'s forward step reads
-`logA[t][i]` once for each j, has such an op every few ops. No run reached 32
-ops, the recursion stayed as graph ops, and CSE made `iohmm_reg` about 2x
-slower. Now a run takes shared ops too, and the island computes each copy
-again, which is what the graph without CSE does. A run stops before a shared
-op that has a copy after the run. That op stays on the graph, and the later
-copies keep sharing its value. Such a cut can still put a shared op in an
-island and leave some of its copies on the graph. The first of those copies
-then computes the value for the others. A shared op that the island could
-only run as a call to its graph kernel stays on the graph. The call costs what
-the graph op costs, while on the graph each copy skips its forward. Taking 29
-shared `lgamma` calls into one island made `epinow2_estimate_infections`
-1.06x slower. For the same reason the estimate charges a copy on the graph
-half an op, since it runs only its backward. A run that is mostly copies can
-then stay on the graph: 44,354 of the 68,252 ops in `ch14_m14_11`'s one run
-are copies, and its graph with CSE is faster than the island on an idle
-machine.
-
-A region with more distinct inputs than an op's six descriptors packs the
-leading ones with an `OP_CONCAT2` chain, as necessity lowering does, and
-the estimate charges each link as one op plus the elements it copies forward
-and back.
-
-The pass still refuses outright: short runs (under 32 ops), densities in the
-dropped-constants form (see the refusal above), and regions producing target
-entries. The generated
-backward supports forward-only branches by recording which basic blocks ran
-and reversing only those blocks. Back edges, malformed jump targets,
-unsupported derivatives, and paths that can read an uninitialized register
-retain the autodiff replay.
-
-### Register-program compaction (`program.cpp`, disable: `STANLI_NO_ISLAND_COMPACT=1`)
-
-A region's instruction list arrives full of the MIR's declaration
-bookkeeping: a fill of the language-level default, then a copy of the real
-initializer, then more copies through return temporaries. Across the ten
-corpus models with a compiled region, 39% of the instructions were copies.
-The same pass that removed them from ODE right-hand sides
-(`compact_program`) now runs over islands too, before the adjoint generator
-reads the forward -- so the backward is generated from the compacted
-program rather than remapped onto it -- and it drops the registers that
-leaves unreferenced, which shrinks the value file the forward writes and
-the backward reads.
-
-The copy test is deliberately the same one `gen_adjoint` applies before
-letting two registers share an adjoint cell, and a copy this pass will not
-remove keeps the fill that made `gen_adjoint` refuse it. Both halves of
-that are what keeps the generated backward's arithmetic identical: the
-whole corpus is byte-for-byte unchanged with the switch on and off.
-
-Measured (Release, median of nine interleaved runs): `iohmm_reg` 40,968 ->
-31,968 forward instructions and 56,501 -> 43,488 registers, 1.040x;
-`hmm_example` 1.057x; `hmm_gaussian` 1.025x; `hmm_drive_0` 1.015x. `garch11`
-and both `accel_*` models are unchanged, their copies being the ones the
-rule declines.
-
-What is left for this class is the per-instruction cost itself. Both
-directions read one instruction at a time and decide what to do with it,
-where CmdStan's compiler has inlined the equivalent straight into the
-model's machine code.
-
-### Instruction runs (`program.cpp`, disable: `STANLI_NO_PROGRAM_RUNS=1`)
-
-After `gen_adjoint`, `fuse_program_runs` looks for at least eight
-consecutive instructions with the same opcode whose fields move by a fixed
-step: elementwise `ADD`, `SUB`, `MUL`, `DIV`, `NEG` and the scalar unary
-list in the forward, and their adjoint rules in the backward. It writes a
-`RUN` header over the first instruction of each such stretch in a copy of
-the code (`Program::fast` and `AdjProgram::fast`), and the interpreters
-then run the whole stretch in one loop. Every index stays where it was, so
-jump targets and checkpoint segments need no remapping, and the canonical
-`code` that every other pass reads stays as it was. A run never starts or
-continues across a jump target or a segment boundary. Each lane runs the
-same rule template as the one-instruction case, in the same order, on the
-same cells, so values, adjoints and exceptions keep their bits; a throwing
-lane leaves the earlier lanes' writes in place, as before. When a chain
-accumulates into one cell, the loop keeps that cell in a local and stores
-it after each lane. In the forward it does so only for the IEEE operations,
-which cannot throw.
-
-With runs of four lanes, `stanguide_map_rect_logistic` was 1-1.5% slower,
-so a run needs eight. In the corpus, `dump_islands` then shows runs only
-in `aalto_gpareto`. On 2026-12-05, in four alternating pairs against main's
-runtime (`f6df3de1`), its warm gradient went from 375-385 ns to 320-326 ns
-(0.69-0.70x to 0.81-0.82x of CmdStan). `ch14_m14_8` also got about 9%
-faster with an unchanged program; the rewritten single-instruction cases of
-the interpreters are the likely cause, which was not verified.
-
-### Guard-chain merge (`lower_stmt.cpp`, disable: `STANLI_NO_ISLAND_MERGE=1`)
-
-Argument checks such as `if (b <= 0) reject(...)` each compile to their own
-island in front of the branchy density that follows them. When at least
-two such guards come in a row, followed by an `if` that rejects in one arm,
-`lower_guard_chain` lowers them once as separate statements, then rolls
-the lowering back and lowers them again as one statement. It keeps the
-merged island only when the check proves that the result is the same
-program: every piece of the merged adjoint must match the adjoint of the
-separate statement, instruction for instruction, with one consistent map
-of cells and registers. The check also refuses an active live-in that the
-chain writes, more than six inputs, two names on one slot, and different
-live-outs. Otherwise it restores the snapshot and lowers the statements
-separately as before; `STANLI_DEBUG_ISLAND` prints the reason. This is a
-rollback rather than a refusal mode inside `lower_island`, because the
-folds that `lower_island` applies cannot be undone in place.
-
-A reject, a print or a `max()`/`min()` (`EXTREMA_RANGE`) has no adjoint,
-so `finalize_island_program` turns copy propagation off for any island
-that holds one. A guard brings such an opcode into the merged island,
-while the last statement alone may have none and get copy propagation:
-alone, the first term of `sum(w)` reads `w[1]`'s live-in register, but
-merged, a `MOV` copies it into the accumulator first. Copy propagation
-already models these opcodes' registers exactly
-(`program_copy_modelled`): a message's value registers are rewritten like
-any operand, unless two instructions share the message, and a reject that
-throws is treated as falling through, which can only keep more copies.
-`EXTREMA_RANGE` keeps its operand. So when the adjoint check refuses the
-first merged lowering, `lower_guard_chain` rolls back and lowers the chain
-once more with `copies_across_checks`, which lets copy propagation run
-across these opcodes in that program only. The same check then decides.
-Every other island keeps the passes it had: copy propagation can change
-the order in which an adjoint is summed (a copy with two readers adds both
-contributions to its source at once), so turning it on for islands that
-the check does not cover could change their gradients' last bits.
-`STANLI_NO_GUARD_CHAIN_COPY_PROP` turns the second attempt off. Compaction
-and constant removal stay off in the merged program: in a trial build that
-turned compaction on under the same scope, `aalto_gpareto`'s time did not
-change.
-
-A merged island counts as having an effect, so every pass treats it as
-one: CSE never merges islands, dead-code removal keeps every op that has a
-payload, and constant folding and partitioning treat effectful islands as
-barriers. In the corpus, only `aalto_gpareto` merges, on the second
-attempt: its first guard holds a `max()` and both guards reject. In six
-alternating pairs, its gradient went from a median of 387 ns (0.685x of
-CmdStan) to 260 ns (1.021x; 1.014-1.028x per pair), and `stanli_check`
-prints the same lp and gradients as without the merge.
+Before Milestone 1 the pass compiled runs for the register machine, with a
+generated backward, a cost estimate, register-program compaction,
+instruction runs and a guard-chain merge. On the corpus that version made
+`iohmm_reg` about 2.1x faster per gradient and one HMM 1.6x faster. The
+full description and its measurements are in
+[`OPTIMIZATIONS.md` at 112fd28975](https://github.com/seantalts/stanli/blob/112fd28975/runtime/src/OPTIMIZATIONS.md#tape-islands-islandcpp-disable-stanli_no_island1).
 
 ## Native symmetric eigendecomposition pullbacks (`matrix_fns.cpp`)
 
@@ -1801,7 +1555,7 @@ down (`accel_gp` 12 to 2, `accel_splines` 119 to 3, `prophet` 11520 to 256),
 since CmdStan runs the same Eigen gemv. Against the previous kernel the
 change is 1-4 ULP per element, inside the 10 ULP reassociation budget.
 
-## Compiled ODE right-hand sides (`ode_prog.cpp`)
+## Compiled ODE right-hand sides (`callback_compile.cpp`, `stanlir_lower_mir.cpp`)
 
 An ODE model passes a user function (the right-hand side) to a solver
 that decides at run time when to call it, so this one function cannot
@@ -1810,14 +1564,16 @@ syntax tree per call, with a map lookup per variable and an allocation
 per intermediate: about 6 us per call, hundreds of calls per gradient,
 97% of the total time on the ODE models.
 
-Now the function is translated once, at load, into a flat instruction
-list: variables become numbered cells, known-bound loops unroll,
-run-time conditions become jumps, and a call is one loop over the
-instructions with no lookups and no allocation. Anything the translator
-cannot handle falls back to the old interpreter (slower, never less
-supported); the model's interpreter-fallback warning names the function. A test runs
-every supported construct through both implementations and requires
-bit-identical results.
+Now the function is lowered once, at load, to a StanLIR program:
+variables become typed values, known-bound loops unroll, run-time
+conditions stay structured branches, and a call runs the program with no
+lookups and no allocation. Anything the lowerer cannot handle falls back
+to the old interpreter (slower, never less supported); the model's
+interpreter-fallback warning names the function. A test runs every
+supported construct through both implementations and requires
+bit-identical results (`test_ode_prog.cpp`). Until Milestone 1 the
+function compiled to a flat register program instead; the measurements
+below were taken with that program.
 
 Separately, the gradient used to solve the ODE system twice, once for
 values and once for derivatives. The first solve already computes
@@ -1908,7 +1664,7 @@ S_theta'       = J_theta + J_y S_theta
 The complete coupled vector still enters the adaptive error norm. The runtime
 uses the pinned Dopri5 or Cash--Karp Boost tableau, controller, initial step,
 output schedule, tolerances, and maximum-step checker. For each callback it
-runs the compiled RHS once on doubles, runs its generated reverse once per RHS
+runs the compiled RHS once on doubles, runs its reverse function once per RHS
 output to obtain `J_y` and `J_theta`, and propagates the active sensitivity
 lanes in Stan Math's scalar order. Thread-local register, adjoint, Jacobian,
 state, and time buffers are reused across callbacks. The observer writes
@@ -1916,19 +1672,19 @@ solution values and the dense solution Jacobian directly into the `OP_ODE`
 output and scratch regions; the existing `OP_ODE` backward remains the same
 matrix-vector pullback.
 
-Eligibility is deliberately narrower than either the RHS register compiler or
-`gen_adjoint`. The RHS must compile, use RK45 or CKRK, contain no runtime
-control flow, and consist entirely of an explicit exact-grouping opcode
-whitelist. A newly added opcode therefore fails closed. Jumps, `DOT` (whose
-double packet reduction can group differently from the `var` replay),
-`FMAX`/`FMIN` (whose signed-zero tie choice differs), kernel calls, densities,
-and other unproved operations keep the current Stan Math solve. BDF and Adams
+Eligibility is deliberately narrower than what the lowerer accepts. The RHS
+must compile, use RK45 or CKRK, and pass `exact_direct_callback`: every op
+must round as its `var` overload does. A newly added op therefore fails
+closed. Kernel calls (whose double and `var` overloads may group
+differently), `fmax`/`fmin` (whose signed-zero tie choice differs), Table
+unaries outside the core list, reductions that are not in order, and other
+unproved operations keep the current Stan Math solve. BDF and Adams
 also keep that solve. Data-only ODEs retain their cheaper ordinary double
 solve because they have no sensitivity lanes to accelerate.
 
-The generated payload is made from a clone of the canonical RHS. The
-canonical program is never checkpoint-mutated and remains the exact nested
-autodiff oracle and structural fallback. `STANLI_NO_ODE_DIRECT_RK=1`, read when
+The direct path runs the same StanLIR program as the canonical solve, whose
+Stan Math solve remains the exact oracle and structural fallback.
+`STANLI_NO_ODE_DIRECT_RK=1`, read when
 the model is lowered, selects that oracle while still building the same
 payload and recording the same eligibility/refusal result. This makes the
 switch both an emergency escape hatch and a same-binary A/B control. Runtime
@@ -2194,7 +1950,7 @@ silently. Three layers:
 
 Some of the env switches (`STANLI_NO_DATA_PRELOAD`, `STANLI_NO_INPLACE`,
 `STANLI_NO_CONSTFOLD`, `STANLI_NO_REROLL`, `STANLI_NO_ISLAND`,
-`STANLI_NO_ISLAND_COMPACT`, `STANLI_NO_ODE_DIRECT_RK`, and the others in
+`STANLI_NO_ODE_DIRECT_RK`, and the others in
 [Developer switches](#developer-switches)) exist so a wrong result
 can be attributed to one optimization quickly, and they are how each one is
 measured: every speed number is the same build with one variable set and
@@ -2227,34 +1983,18 @@ Graph passes:
 | `STANLI_NO_EIGEN_SHARE` | solve `eigenvalues_sym` and `eigenvectors_sym` of one matrix separately again | `eigen_share.cpp` |
 | `STANLI_NO_SELECT` | keep every ternary whose condition depends on a parameter in a region, instead of lowering the safe ones to `OP_COMPARE` and `OP_SELECT` | `lower_stmt.cpp` |
 | `STANLI_NO_LIVE_IN_ACTIVITY` | bind every live-in of a statement or ternary island as active again, instead of only those that a parameter reaches | `lower_stmt.cpp` |
-| `STANLI_NO_DENSITY_MASK` | bind every density argument in a generated backward as a recorder scalar again, instead of by its activity mask | `adjoint.cpp` |
 | `STANLI_NO_ACCELERATE` | keep every op on the plain kernels in a `STANLI_ACCELERATE` build: no matrix product, matrix-vector product, Cholesky factor or `multi_normal_cholesky` gets an accelerated opcode | `dense_blas.cpp` |
 | `STANLI_PERFORMANCE_CORES=n` | the number of performance cores that the `parallel_blas` model option compares with the number of parallel chains, in place of `hw.perflevel0.physicalcpu` | `blas_threads.cpp` |
 | `STANLI_NO_FUSED_DENSITY` | use Stan Math's kernels instead of the fused kernels for the seven fused densities; acts when the value is set, nonempty and not `0`; ignored, with a notice, in a build with CMake option `STANLI_STAN_DENSITY_ORACLE=OFF` | `density_fused.cpp` |
 
-Islands and register programs:
+Islands and StanLIR programs:
 
 | switch | effect | read in |
 | --- | --- | --- |
 | `STANLI_NO_ISLAND` | turn off the island carver | `island.cpp` |
-| `STANLI_NO_ISLAND_COMPACT` | turn off register-program compaction for islands | `island.cpp` |
-| `STANLI_NO_ISLAND_LIVENESS` | turn off the liveness search that splits a run of ops into several islands | `island.cpp` |
-| `STANLI_NO_ISLAND_JOIN_GUARD` | turn off the cost-floor shortcuts that decide between one joined island and several separate ones without compiling both | `island.cpp` |
-| `STANLI_NO_ISLAND_PRICING_CACHE` | do not cache the prices of candidate splits, which are a speed-up of the search | `island.cpp` |
-| `STANLI_ISLAND_PRICING_BUDGET` | unset or `1`: bound speculative pricing to the larger of 65,536 and four times the span; any other value removes the bound | `island.cpp` |
-| `STANLI_ISLAND_ALWAYS` | skip the cost estimate and carve every run that compiles | `island.cpp` |
-| `STANLI_DEBUG_ISLAND` | print the carver's decisions and cost estimates | `island.cpp` |
-| `STANLI_NO_NATIVE_ADJ` | replay islands and regions under stan-math's autodiff instead of running a generated backward | `island.cpp`, `lower_stmt.cpp` |
-| `STANLI_NO_PROGRAM_DEST_FORWARD` | do not redirect a producer to write the destination of the copy that follows it | `program.cpp`, `island.cpp` |
-| `STANLI_NO_FILL_SINK` | do not delay a constant fill until a path reads it | `program.cpp` |
-| `STANLI_NO_PROGRAM_RUNS` | run every register-program instruction on its own instead of in fused runs | `program.cpp` |
-| `STANLI_NO_ISLAND_MERGE` | keep each statement of a guard chain in its own island | `lower_stmt.cpp` |
-| `STANLI_NO_GUARD_CHAIN_COPY_PROP` | do not lower a refused guard chain a second time with copy propagation across its rejects, prints and `max()`/`min()` | `lower_stmt.cpp` |
-| `STANLI_NO_CFG_DEAD_CONSTANTS` | do not remove unreachable instructions and constant stores that are overwritten before any read | `program.cpp` |
-| `STANLI_NO_COPY_PROP` | turn off copy propagation in register programs | `program.cpp` |
-| `STANLI_NO_NATIVE_MATH` | compile `erfc`, `log1p`, `log1m_exp` and `inv_square` as calls to the graph's kernels, with no register-program instruction of their own | `mir_prog.hpp` |
+| `STANLI_ISLAND_ALWAYS` | outline every run that lowers; without it the carver leaves the graph unchanged | `island.cpp` |
+| `STANLI_DEBUG_ISLAND` | print each island that the carver outlines and why it leaves a run as ops | `island.cpp` |
 | `STANLI_NO_REGION_DIRECT_OUTPUT` | extract a region's only live-out through an op instead of reading the region's output slot directly | `lower_stmt.cpp` |
-| `STANLI_NO_REPLAY_REUSE` | do not reuse the register workspace of an island that replays under autodiff | `kernels/island.cpp` |
 | `STANLI_NO_ODE_DIRECT_RK` | solve ODEs through Stan Math's autodiff solve instead of the direct RK sensitivities | `lower_higher_order.cpp` |
 
 Region map:
@@ -2263,12 +2003,6 @@ Region map:
 | --- | --- | --- |
 | `STANLI_REGION_MAP=0` | never map a loop; `all` also maps loops that do not branch on a parameter (for measurement); any other value keeps the default | `lower_region_map.cpp` |
 | `STANLI_REGION_MAP_DIAGNOSTICS` | print why each loop was refused or mapped, and the form it got | `lower_region_map.cpp` |
-| `STANLI_REGION_MAP_LANES=0` | skip the lane form | `lower_region_map.cpp` |
-| `STANLI_REGION_MAP_SAVE_LIMIT=n` | the limit on saved cells for all iterations, default 2^24 | `lower_region_map.cpp` |
-| `STANLI_REGION_MAP_CHECK_CLEAN` | check after each iteration or tile that the adjoint cells are zero again, and throw if not | `lower_region_map.cpp` |
-| `STANLI_REGION_MAP_TILE_CALLS=0` | turn off the tiled form of kernel calls in the lane form | `region_map_lanes.cpp` |
-| `STANLI_REGION_MAP_TILE_CELLS=n` | recompute each tile's forward registers in the backward when it needs more than `n` registers, instead of saving every tile's | `region_map_lanes.cpp` |
-| `STANLI_REGION_MAP_PROFILE` | print occupancy and per-opcode counts for the lane form when the process exits | `region_map_lanes.cpp` |
 | `STANLI_PROGRAM_BUDGET`, `STANLI_LOOP_BUDGET`, `STANLI_UNROLL_CEILING` | the program budget, the size past which a loop may become `OP_LOOP`, and the most ops one loop may unroll to (see [Keeping each chain's program small](#keeping-each-chains-program-small-lowercpp-disable-stanli_program_budget0)) | `lower.cpp` |
 
 Lowering policy and write_array:

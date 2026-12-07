@@ -3,9 +3,14 @@
 #ifndef STANLI_CALLBACK_HPP
 #define STANLI_CALLBACK_HPP
 
-#include <stanli/mir.hpp>
-#include <stanli/ode_prog.hpp>
+#include <stanli/callback_runner.hpp>
 #include <stanli/container_shape.hpp>
+#include <stanli/mir.hpp>
+#include <stanli/rhs_arg.hpp>
+
+#include <stan/math/rev/fun/value_of.hpp>
+
+#include <memory>
 
 #include <map>
 #include <limits>
@@ -171,12 +176,15 @@ struct RetainedCallback {
   // the kernel's theta input and preparation constants into x_r. Scalar AD
   // activity is selected separately by the kernel variant. Constant integers
   // remain in each RhsArg; value-only solves may pass runtime integers in the
-  // same inactive theta buffer. The register compiler uses these bindings to
-  // reconstruct the callback's original positional signature.
+  // same inactive theta buffer. The StanLIR callback compiler uses these
+  // bindings to reconstruct the callback's original positional signature.
   std::vector<RhsArg> args;
   std::vector<double> x_r;
   std::vector<int> x_i;
-  RhsProgram prog;
+  // The compiled callback (callback_runner.hpp), or null when the compiler
+  // refused it; `prog_why` then says why, and the kernels interpret the MIR.
+  std::shared_ptr<const ir::StanLirProgram> prog;
+  std::string prog_why;
 
   void adopt(const std::map<std::string, const mir::FunDef*>& src) {
     for (const auto& [name, def] : src) owned[name] = *def;
@@ -195,10 +203,35 @@ struct RetainedCallback {
   }
 };
 
+enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
+
+// Compile `f` for `spec` into spec.prog, or leave it null and say why in
+// spec.prog_why. `args` are the callback's bound arguments after its
+// leading formals; an algebra system gets its synthetic leading time
+// formal here (with_leading_time). Returns whether it compiled.
+bool compile_callback_program(RetainedCallback& spec, CallbackFamily family,
+                              const mir::FunDef& f, int n_y,
+                              const std::vector<RhsArg>& args);
+
+// spec.prog again when the solvers may use its own double Jacobian instead
+// of a nested var evaluation (exact_direct_callback); null otherwise, with
+// the reason in *why.
+std::shared_ptr<const ir::StanLirProgram> direct_callback_program(
+    const RetainedCallback& spec, std::string* why);
+
+// The callback that a solver kernel's payload carries (OP_ODE,
+// OP_ODE_ADJOINT, OP_DAE, OP_ALGEBRA_SOLVER, OP_QUADRATURE), or null for
+// other kernels.
+const RetainedCallback* solver_callback(uint16_t opcode, const void* udata);
+
+// Whether a solver kernel's callback may print or reject. A callback that
+// did not compile runs in the interpreter, whose effects are not known, so
+// it counts as one that may.
+bool solver_callback_has_effect(uint16_t opcode, const void* udata);
+
 // Backend-neutral classification and packing of retained callback arguments.
-// A backend supplies only value acquisition: graph lowering returns Val
-// parts, Program lowering returns Range parts, and both receive identical
-// RhsArg/x_r ordering and validation.
+// A backend supplies only value acquisition and receives the RhsArg/x_r
+// ordering and validation that the callback compiler expects.
 template <typename Active, typename GetActive, typename GetReals,
           typename GetInts, typename Fail>
 std::vector<Active> pack_callback_arguments(

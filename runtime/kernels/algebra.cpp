@@ -1,6 +1,6 @@
 // Legacy algebra_solver.  stan-math performs the Powell solve and its
 // implicit differentiation; the model's algebraic system is evaluated from
-// retained MIR, through the ODE register program when it compiled and the
+// retained MIR, through its compiled StanLIR program when it compiled and the
 // MIR interpreter otherwise.
 //
 // Stan's legacy signature intentionally differentiates only with respect to
@@ -11,7 +11,6 @@
 #include <stanli/algebra.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/mir_interp.hpp>
-#include <stanli/ode_prog.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 
@@ -27,7 +26,7 @@ namespace {
 struct MirSystem {
   const AlgebraSpec* spec;
   EvalState* eval_state = nullptr;
-  mutable RhsWorkspace workspace;
+  mutable CallbackRunner runner{spec->prog};
 
   template <typename T_x, typename T_y>
   Eigen::Matrix<stan::return_type_t<typename T_x::Scalar, typename T_y::Scalar>,
@@ -36,12 +35,14 @@ struct MirSystem {
              const std::vector<int>& x_i, std::ostream* = nullptr) const {
     using T = stan::return_type_t<typename T_x::Scalar, typename T_y::Scalar>;
     std::vector<T> result;
-    if (spec->prog.ok) {
-      // RhsProgram's leading time register is the synthetic unused formal
-      // installed by lowering.  The remaining regions are exactly unknown,
+    if (spec->prog) {
+      // The program's leading time input is the synthetic unused formal
+      // installed by lowering. The remaining inputs are exactly unknown,
       // parameters, and real data.
-      run_rhs<T>(spec->prog, 0.0, x.data(), y.data(), (size_t)y.size(),
-                 x_r.data(), result, workspace.get<T>(), eval_state);
+      result.resize((size_t)spec->prog->n_outputs());
+      run_callback<T>(runner, 0.0, x.data(),
+                      static_cast<const double*>(nullptr), y.data(), x_r.data(),
+                      result.data());
     } else {
       const mir::FunDef* system = spec->system();
       if (!system)
@@ -66,7 +67,7 @@ struct MirSystem {
 struct MirVariadicSystem {
   const AlgebraSpec* spec;
   EvalState* eval_state = nullptr;
-  mutable RhsWorkspace workspace;
+  mutable CallbackRunner runner{spec->prog};
 
   template <typename T_x, typename T_theta>
   Eigen::Matrix<
@@ -76,9 +77,11 @@ struct MirVariadicSystem {
     using T =
         stan::return_type_t<typename T_x::Scalar, typename T_theta::Scalar>;
     std::vector<T> result;
-    if (spec->prog.ok) {
-      run_rhs<T>(spec->prog, 0.0, x.data(), theta.data(), (size_t)theta.size(),
-                 spec->x_r.data(), result, workspace.get<T>(), eval_state);
+    if (spec->prog) {
+      result.resize((size_t)spec->prog->n_outputs());
+      run_callback<T>(runner, 0.0, x.data(),
+                      static_cast<const double*>(nullptr), theta.data(),
+                      spec->x_r.data(), result.data());
     } else {
       const mir::FunDef* system = spec->system();
       if (!system) throw std::runtime_error("solve: missing algebraic system");

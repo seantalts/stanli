@@ -129,8 +129,8 @@ int main() {
   expect_true("empty map_rect never lowers its rejecting UDF", n_reject == 0);
   expect_true("active algebra spec is retained", active_spec != nullptr);
   if (active_spec) {
-    expect_true("algebraic MIR system compiles to a register program",
-                active_spec->prog.ok);
+    expect_true("algebraic MIR system compiles to a StanLIR program",
+                active_spec->prog != nullptr);
     check_kernel(*active_spec, "compiled callback");
 
     AlgebraSpec fallback;
@@ -141,8 +141,8 @@ int main() {
     fallback.relative_tolerance = active_spec->relative_tolerance;
     fallback.function_tolerance = active_spec->function_tolerance;
     fallback.max_num_steps = active_spec->max_num_steps;
-    expect_true("fallback spec deliberately has no register program",
-                !fallback.prog.ok);
+    expect_true("fallback spec deliberately has no StanLIR program",
+                fallback.prog == nullptr);
     check_kernel(fallback, "interpreter callback");
   }
 

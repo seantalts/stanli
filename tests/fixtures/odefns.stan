@@ -1,6 +1,6 @@
 // Right-hand-side shapes for tests/test_ode_prog.cpp. Not a real model: the
-// functions exist to be compiled by compile_rhs and cross-checked against the
-// MIR interpreter that compile_rhs replaces.
+// functions exist to be compiled by compile_ode_callback and cross-checked
+// against the MIR interpreter that the compiled callback replaces.
 functions {
   // Straight-line arithmetic, the common case (this is lotka_volterra's).
   array[] real f_lin(real t, array[] real z, array[] real theta,

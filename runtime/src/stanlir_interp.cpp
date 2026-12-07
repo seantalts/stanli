@@ -1,6 +1,7 @@
 // The portable StanLIR interpreter, the tape storage, and the noexcept
 // runtime callouts that generated code shares with it.
 #include <stanli/adjoint_rules.hpp>
+#include <stanli/builtin_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/rejection.hpp>
@@ -137,6 +138,8 @@ stanli_jit_frame_offsets make_frame_offsets() {
   o.mode = byte_offset(f, f.mode);
   o.reverse_ready = byte_offset(f, f.reverse_ready);
   o.multi_sweep = byte_offset(f, f.multi_sweep);
+  o.states = byte_offset(f, f.states);
+  o.module = byte_offset(f, f.module);
   o.ctx_size = (uint32_t)sizeof(KernelCtx);
   o.ctx_in = byte_offset(c, c.in);
   o.ctx_n_in = byte_offset(c, c.n_in);
@@ -147,6 +150,7 @@ stanli_jit_frame_offsets make_frame_offsets() {
   o.ctx_n_idata = byte_offset(c, c.n_idata);
   o.ctx_udata = byte_offset(c, c.udata);
   o.ctx_eval_state = byte_offset(c, c.eval_state);
+  o.ctx_state = byte_offset(c, c.state);
   o.ctx_out2 = byte_offset(c, c.out2);
   o.ctx_in_adj = byte_offset(c, c.in_adj);
   o.ctx_out_adj = byte_offset(c, c.out_adj);
@@ -160,6 +164,95 @@ stanli_jit_frame_offsets make_frame_offsets() {
 
 // ---------------------------------------------------------------------------
 // The interpreter
+
+// The rows of STANLI_SCALAR_UNARY_LIST, by graph opcode: the same value and
+// pullback expressions the graph kernels and the register programs use.
+double table_value(uint32_t opcode, double x) {
+  switch (opcode) {
+#define STANLI_IR_TABLE_VALUE(code, name, VAL, DELTA, TOPOLOGY) \
+  case code:                                                    \
+    return (VAL);
+    STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_VALUE)
+#undef STANLI_IR_TABLE_VALUE
+    default:
+      break;
+  }
+  throw std::logic_error("StanLIR: opcode " + std::to_string(opcode) +
+                         " is not a scalar unary table row");
+}
+
+bool is_table_unary(uint32_t opcode) {
+  switch (opcode) {
+#define STANLI_IR_TABLE_CASE(code, name, VAL, DELTA, TOPOLOGY) case code:
+    STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_CASE)
+#undef STANLI_IR_TABLE_CASE
+    return true;
+    default:
+      return false;
+  }
+}
+
+void table_pullback(uint32_t opcode, double x, double y, double seed,
+                    double& acc) {
+  switch (opcode) {
+#define STANLI_IR_TABLE_PULLBACK(code, name, VAL, DELTA, TOPOLOGY) \
+  case code:                                                       \
+    if (unary_has_pullback(UnaryRule<code>::topology, x))          \
+      acc += UnaryRule<code>::delta(x, y, seed);                   \
+    return;
+    STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_PULLBACK)
+#undef STANLI_IR_TABLE_PULLBACK
+    default:
+      break;
+  }
+  throw std::logic_error("StanLIR: opcode " + std::to_string(opcode) +
+                         " is not a scalar unary table row");
+}
+
+double special_value(uint32_t id, double a, double b, double c) {
+  switch (id) {
+    case STANLI_JIT_SPECIAL_LOG1M:
+      return stan::math::log1m(a);
+    case STANLI_JIT_SPECIAL_LOG_SUM_EXP:
+      return stan::math::log_sum_exp(a, b);
+    case STANLI_JIT_SPECIAL_LOG_DIFF_EXP:
+      return stan::math::log_diff_exp(a, b);
+    case STANLI_JIT_SPECIAL_MULTIPLY_LOG:
+      return stan::math::multiply_log(a, b);
+    case STANLI_JIT_SPECIAL_LOG_MIX:
+      return stan::math::log_mix(a, b, c);
+    default:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad special function");
+}
+
+// The partials of special_value, times t, into adj[0..2]. Each is the
+// register program's rule (adjoint_rules.hpp, program.hpp).
+void special_pullback(uint32_t id, double a, double b, double c, double y,
+                      double t, double* adj) {
+  (void)y;
+  switch (id) {
+    case STANLI_JIT_SPECIAL_LOG1M:
+      adj[0] += t / (a - 1.0);
+      return;
+    case STANLI_JIT_SPECIAL_LOG_SUM_EXP:
+      lse2_rule(t, a, b, adj[0], adj[1]);
+      return;
+    case STANLI_JIT_SPECIAL_LOG_DIFF_EXP:
+      log_diff_exp_rule(t, a, b, adj[0], adj[1]);
+      return;
+    case STANLI_JIT_SPECIAL_MULTIPLY_LOG:
+      lmultiply_rule(t, a, b, adj[0], adj[1]);
+      return;
+    case STANLI_JIT_SPECIAL_LOG_MIX:
+      log_mix_rule(t, a, b, c, adj[0], adj[1], adj[2]);
+      return;
+    default:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad special function");
+}
 
 namespace {
 
@@ -181,7 +274,7 @@ int64_t checked_index(double raw, int64_t size) {
 
 int to_int(double x) { return static_cast<int>(x); }
 
-double unary_value(UnaryOp op, double x) {
+double unary_value(UnaryOp op, uint32_t aux, double x) {
   switch (op) {
     case UnaryOp::Neg:
       return -x;
@@ -241,14 +334,26 @@ double unary_value(UnaryOp op, double x) {
       return (double)int_negate(to_int(x));
     case UnaryOp::Not:
       return x == 0.0 ? 1.0 : 0.0;
+    case UnaryOp::Log1m:
+      return special_value(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0);
+    case UnaryOp::IAbs: {
+      const int v = to_int(x);
+      return (double)(v < 0 ? -v : v);
+    }
+    case UnaryOp::Table:
+      return table_value(aux, x);
     case UnaryOp::Count_:
       break;
   }
   throw std::logic_error("StanLIR: bad unary op");
 }
 
-void unary_pullback(UnaryOp op, double x, double y, double t, double& acc) {
-  constexpr double kTwoOverSqrtPi = 1.12837916709551257390;
+// Where the graph has a table row for an op, the pullback is that row, so
+// that StanLIR and the graph kernel agree bitwise (Inv, Expm1, Erf, Erfc,
+// Atan, Asin and Acos group their arithmetic differently from the textbook
+// form).
+void unary_pullback(UnaryOp op, uint32_t aux, double x, double y, double t,
+                    double& acc) {
   switch (op) {
     case UnaryOp::Neg:
       acc -= t;
@@ -263,7 +368,7 @@ void unary_pullback(UnaryOp op, double x, double y, double t, double& acc) {
       acc += t / (1.0 + x);
       break;
     case UnaryOp::Expm1:
-      acc += t * (y + 1.0);
+      table_pullback(OP_EXPM1, x, y, t, acc);
       break;
     case UnaryOp::Sin:
       acc += t * std::cos(x);
@@ -295,25 +400,34 @@ void unary_pullback(UnaryOp op, double x, double y, double t, double& acc) {
       acc += t * std::sinh(x);
       break;
     case UnaryOp::Atan:
-      acc += t / (1.0 + x * x);
+      table_pullback(OP_ATAN, x, y, t, acc);
       break;
     case UnaryOp::Asin:
-      acc += t / std::sqrt(1.0 - x * x);
+      table_pullback(OP_ASIN, x, y, t, acc);
       break;
     case UnaryOp::Acos:
-      acc += t / -std::sqrt(1.0 - x * x);
+      table_pullback(OP_ACOS, x, y, t, acc);
       break;
     case UnaryOp::Lgamma:
       acc += t * stan::math::digamma(x);
       break;
     case UnaryOp::Erf:
-      acc += t * kTwoOverSqrtPi * std::exp(-(x * x));
+      table_pullback(OP_ERF, x, y, t, acc);
       break;
     case UnaryOp::Erfc:
-      acc += t * -kTwoOverSqrtPi * std::exp(-(x * x));
+      table_pullback(OP_ERFC, x, y, t, acc);
       break;
     case UnaryOp::Inv:
-      acc += -t / (x * x);
+      table_pullback(OP_INV, x, y, t, acc);
+      break;
+    case UnaryOp::Log1m: {
+      double adj[3] = {acc, 0.0, 0.0};
+      special_pullback(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0, y, t, adj);
+      acc = adj[0];
+      break;
+    }
+    case UnaryOp::Table:
+      table_pullback(aux, x, y, t, acc);
       break;
     case UnaryOp::InvLogit:
       acc += t * logistic_slope(x, y);
@@ -362,6 +476,12 @@ double binary_value(BinaryOp op, double a, double b) {
       return (a != 0.0 || b != 0.0) ? 1.0 : 0.0;
     case BinaryOp::TripCount:
       return (double)std::max<int64_t>(0, (int64_t)b - (int64_t)a + 1);
+    case BinaryOp::LogSumExp:
+      return special_value(STANLI_JIT_SPECIAL_LOG_SUM_EXP, a, b, 0.0);
+    case BinaryOp::LogDiffExp:
+      return special_value(STANLI_JIT_SPECIAL_LOG_DIFF_EXP, a, b, 0.0);
+    case BinaryOp::MultiplyLog:
+      return special_value(STANLI_JIT_SPECIAL_MULTIPLY_LOG, a, b, 0.0);
     case BinaryOp::Count_:
       break;
   }
@@ -412,6 +532,19 @@ void binary_pullback(BinaryOp op, uint8_t law, double a, double b, double y,
       ca += t * a / y;
       cb += t * b / y;
       break;
+    case BinaryOp::LogSumExp:
+    case BinaryOp::LogDiffExp:
+    case BinaryOp::MultiplyLog: {
+      const uint32_t id =
+          op == BinaryOp::LogSumExp    ? STANLI_JIT_SPECIAL_LOG_SUM_EXP
+          : op == BinaryOp::LogDiffExp ? STANLI_JIT_SPECIAL_LOG_DIFF_EXP
+                                       : STANLI_JIT_SPECIAL_MULTIPLY_LOG;
+      double adj[3] = {ca, cb, 0.0};
+      special_pullback(id, a, b, 0.0, y, t, adj);
+      ca = adj[0];
+      cb = adj[1];
+      break;
+    }
     default:
       break;
   }
@@ -540,7 +673,17 @@ class Exec {
     return r;
   }
 
+  const MessageSpec* spec_of(const Op& op) const {
+    if (op.aux >= m_.message_specs.size()) return nullptr;
+    const MessageSpec& spec = m_.message_specs[op.aux];
+    return spec.chunks.empty() ? nullptr : &spec;
+  }
   std::string message(const Op& op) const {
+    if (const MessageSpec* spec = spec_of(op))
+      return render_message(
+          *spec, (size_t)op.n_in,
+          [&](size_t k) -> const MessageShape& { return spec->shapes.at(k); },
+          [&](size_t k, int64_t i) { return V(in(op, (int)k))[i]; });
     std::ostringstream s;
     s << m_.messages[op.aux];
     for (int k = 0; k < op.n_in; ++k)
@@ -591,7 +734,7 @@ int32_t Exec::exec(const Op& op) {
       const double* xv = V(x);
       double* yv = V(y);
       for (int64_t n = 0, len = L(y); n < len; ++n)
-        yv[n] = unary_value((UnaryOp)op.sub, xv[n]);
+        yv[n] = unary_value((UnaryOp)op.sub, op.aux, xv[n]);
       return 0;
     }
     case OpKind::Binary: {
@@ -608,9 +751,13 @@ int32_t Exec::exec(const Op& op) {
       const ValueId a = in(op, 0), b = in(op, 1), c = in(op, 2), y = out(op);
       const int64_t la = L(a), lb = L(b), lc = L(c);
       double* yv = V(y);
-      for (int64_t n = 0, len = L(y); n < len; ++n)
-        yv[n] = std::fma(V(a)[la == 1 ? 0 : n], V(b)[lb == 1 ? 0 : n],
-                         V(c)[lc == 1 ? 0 : n]);
+      const bool mix = (TernaryOp)op.sub == TernaryOp::LogMix;
+      for (int64_t n = 0, len = L(y); n < len; ++n) {
+        const double av = V(a)[la == 1 ? 0 : n], bv = V(b)[lb == 1 ? 0 : n],
+                     cv = V(c)[lc == 1 ? 0 : n];
+        yv[n] = mix ? special_value(STANLI_JIT_SPECIAL_LOG_MIX, av, bv, cv)
+                    : std::fma(av, bv, cv);
+      }
       return 0;
     }
     case OpKind::Cmp: {
@@ -717,6 +864,21 @@ int32_t Exec::exec(const Op& op) {
         case ReduceOp::Max:
         case ReduceOp::Min: {
           const bool mx = (ReduceOp)op.sub == ReduceOp::Max;
+          const SumGrouping grouping = (SumGrouping)op.law;
+          if (n > 0 && grouping == SumGrouping::Phased) {
+            // A data container read at an offset into its owner: replay
+            // Eigen's packets from that phase.
+            r = extrema_phased(xv, n, (int64_t)op.aux, mx);
+            break;
+          }
+          if (n > 0 && grouping == SumGrouping::Packet) {
+            // Stan Math reduces a data container with Eigen's packets.
+            const Eigen::Map<const Eigen::VectorXd> input(xv, (Eigen::Index)n);
+            const auto owning = input.unaryExpr(
+                Eigen::internal::core_cast_op<double, double>());
+            r = mx ? stan::math::max(owning) : stan::math::min(owning);
+            break;
+          }
           r = mx ? -std::numeric_limits<double>::infinity()
                  : std::numeric_limits<double>::infinity();
           if (n > 0) r = xv[0];
@@ -747,18 +909,35 @@ int32_t Exec::exec(const Op& op) {
       return 0;
     case OpKind::TargetAdd: {
       const ValueId x = in(op, 0);
-      double s = 0.0;
-      for (int64_t n = 0, len = L(x); n < len; ++n) s += V(x)[n];
-      f_.lp += s;
+      // One addition per element, in order, as the register program adds
+      // each element of `target += v` to its target register.
+      for (int64_t n = 0, len = L(x); n < len; ++n) f_.lp += V(x)[n];
       return 0;
     }
-    case OpKind::Reject:
-      throw std::domain_error(message(op));
+    case OpKind::Reject: {
+      const MessageSpec* spec = spec_of(op);
+      throw_message(spec ? spec->error : MessageError::Domain, message(op));
+    }
     case OpKind::FatalError:
       throw FatalError(message(op));
     case OpKind::Print:
-      if (f_.print_sink) *f_.print_sink += message(op) + "\n";
+      if (f_.print_sink)
+        *f_.print_sink += message(op) + "\n";
+      else
+        execute_message(MessageAction::Print, message(op));
       return 0;
+    case OpKind::CheckIndex: {
+      const double raw = V(in(op, 0))[0];
+      const int64_t size = (int64_t)op.aux;
+      if (!(raw >= 1.0 && raw <= (double)size)) {
+        if (raw != raw) throw std::domain_error("StanLIR: index is NaN");
+        if (op.sub)
+          throw std::out_of_range(index_out_of_range_message(
+              m_.messages[op.sub - 1u].c_str(), size, (int64_t)raw));
+        index_error((int64_t)raw - 1, size);
+      }
+      return 0;
+    }
     case OpKind::TapePushF64:
       for (int k = 0; k < op.n_in; ++k)
         f_.tape.push_f64(V(in(op, k)), L(in(op, k)));
@@ -874,6 +1053,7 @@ int32_t Exec::exec_kernel(const Op& op) {
   ctx.udata = site.udata.get();
   ctx.eval_state = f_.eval_state;
   ctx.unit_seed = site.unit_seed ? 1 : 0;
+  ctx.state = f_.states ? f_.states[op.aux] : nullptr;
   const KernelCall call = (KernelCall)op.sub;
   const bool backward =
       call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
@@ -913,7 +1093,8 @@ int32_t Exec::exec_kernel(const Op& op) {
   for (int k = 0; k < n; ++k) {
     const ValueId orig = in(op, k), val = in(op, n + k);
     ctx.in[k] = Desc{V(val), L(val)};
-    ctx.in_adj[k] = Desc{has_cell(orig) ? C(orig) : nullptr, L(orig)};
+    const bool receives = has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
+    ctx.in_adj[k] = Desc{receives ? C(orig) : nullptr, L(orig)};
   }
   ctx.n_in = n;
   const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
@@ -1089,7 +1270,8 @@ void Exec::exec_adj_accum(const Op& op) {
       const ValueId seed = in(op, 3);
       double* c = C(dst);
       for (int64_t n = 0, len = L(seed); n < len; ++n)
-        unary_pullback((UnaryOp)op.aux, V(x)[n], V(y)[n], V(seed)[n], c[n]);
+        unary_pullback((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16, V(x)[n],
+                       V(y)[n], V(seed)[n], c[n]);
       return;
     }
     case AdjMode::BinaryRule: {
@@ -1111,19 +1293,31 @@ void Exec::exec_adj_accum(const Op& op) {
       return;
     }
     case AdjMode::TernaryRule: {
-      // Fma: a*b + c.
+      // Fma: a*b + c. LogMix: log_mix_rule.
       const ValueId a = in(op, 3), b = in(op, 4), c = in(op, 5);
-      const ValueId seed = in(op, 7);
+      const ValueId y = in(op, 6), seed = in(op, 7);
       const int64_t la = L(a), lb = L(b), lc = L(c);
       double* ca = ((op.aux >> 16) & 1u) ? C(in(op, 0)) : nullptr;
       double* cb = ((op.aux >> 17) & 1u) ? C(in(op, 1)) : nullptr;
       double* cc = ((op.aux >> 18) & 1u) ? C(in(op, 2)) : nullptr;
+      const bool mix = (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
       for (int64_t n = 0, len = L(seed); n < len; ++n) {
         const double t = V(seed)[n];
-        const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n;
+        const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n,
+                      ic = lc == 1 ? 0 : n;
+        if (mix) {
+          double adj[3] = {ca ? ca[ia] : 0.0, cb ? cb[ib] : 0.0,
+                           cc ? cc[ic] : 0.0};
+          special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, V(a)[ia], V(b)[ib],
+                           V(c)[ic], V(y)[n], t, adj);
+          if (ca) ca[ia] = adj[0];
+          if (cb) cb[ib] = adj[1];
+          if (cc) cc[ic] = adj[2];
+          continue;
+        }
         if (ca) ca[ia] += t * V(b)[ib];
         if (cb) cb[ib] += t * V(a)[ia];
-        if (cc) cc[lc == 1 ? 0 : n] += t;
+        if (cc) cc[ic] += t;
       }
       return;
     }
@@ -1148,10 +1342,17 @@ void Exec::exec_adj_accum(const Op& op) {
           }
           break;
         }
-        case ReduceOp::LogSumExp:
-          for (int64_t k = 0; k < n; ++k)
-            c[k] += t * std::exp(V(x)[k] - V(y)[0]);
+        case ReduceOp::LogSumExp: {
+          // Stan Math's reverse mode (and OP_LOG_SUM_EXP) takes the partials
+          // as one Eigen array exp, whose packet exp can round a last bit
+          // away from std::exp.
+          const Eigen::ArrayXd partials =
+              (Eigen::Map<const Eigen::ArrayXd>(V(x), (Eigen::Index)n) -
+               V(y)[0])
+                  .exp();
+          for (int64_t k = 0; k < n; ++k) c[k] += t * partials[k];
           break;
+        }
         default:
           throw std::logic_error("StanLIR: bad reduction");
       }
@@ -1189,9 +1390,31 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
   if (ad.bwd_fn != kNone)
     adj_.assign((size_t)m.functions[ad.bwd_fn].n_adj, 0.0);
   ctxs_.resize(m.sites.size());
-  for (const KernelSite& s : m.sites) {
+  states_.resize(m.sites.size());
+  state_ptrs_.assign(m.sites.size(), nullptr);
+  for (size_t k = 0; k < m.sites.size(); ++k) {
+    const KernelSite& s = m.sites[k];
     site_fns_.push_back(reinterpret_cast<const void*>(s.forward));
     site_fns_.push_back(reinterpret_cast<const void*>(s.backward));
+    if (s.make_state) {
+      // The same Op and slot lengths the graph executor would bind.
+      stanli::Op op;
+      op.opcode = s.opcode;
+      op.variant = s.variant;
+      op.n_in = s.n_in;
+      op.out = s.n_in;
+      op.idata = s.idata.empty() ? nullptr : s.idata.data();
+      op.n_idata = (int64_t)s.idata.size();
+      op.udata = s.udata.get();
+      std::vector<Slot> slots((size_t)s.n_in + 1);
+      for (int j = 0; j < s.n_in; ++j) {
+        op.in[j] = j;
+        slots[(size_t)j].len = s.in_len[(size_t)j];
+      }
+      slots.back().len = s.out_len;
+      states_[k].reset(s.make_state(op, slots.data()));
+      state_ptrs_[k] = states_[k].get();
+    }
   }
   frame_.vals = vals_.data();
   frame_.n_vals = (int64_t)vals_.size();
@@ -1205,18 +1428,25 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
   frame_.site_fns = site_fns_.data();
   frame_.eval_state = &eval_;
   frame_.multi_sweep = ad.bwd_fn != kNone && m.functions[ad.bwd_fn].multi_sweep;
+  frame_.states = state_ptrs_.data();
+  frame_.module = &m;
 }
 
 int64_t InterpRunner::n_params() const {
-  const uint32_t fn = ad_.fwd_fn != kNone ? ad_.fwd_fn : lp_fn_;
+  const uint32_t fn = ad_.fwd_fn != kNone ? ad_.fwd_fn
+                      : lp_fn_ != kNone   ? lp_fn_
+                                          : wa_fn_;
   int64_t n = 0;
   for (ValueId p : m_.functions[fn].params) n += m_.type(p).size();
   return n;
 }
 
 int64_t InterpRunner::n_results() const {
+  const uint32_t fn = ad_.fwd_fn != kNone ? ad_.fwd_fn
+                      : lp_fn_ != kNone   ? lp_fn_
+                                          : wa_fn_;
   int64_t n = 0;
-  for (ValueId r : m_.functions[ad_.fwd_fn].results) n += m_.type(r).size();
+  for (ValueId r : m_.functions[fn].results) n += m_.type(r).size();
   return n;
 }
 
@@ -1259,7 +1489,8 @@ double InterpRunner::forward(const double* params) {
   return frame_.lp;
 }
 
-void InterpRunner::run_backward(const double* seeds, double* grad) {
+void InterpRunner::run_backward(const double* seeds, double lp_adj,
+                                double* grad, bool continue_params) {
   if (!frame_.reverse_ready)
     throw std::logic_error(
         "StanLIR: a reverse sweep needs a successful forward first");
@@ -1270,10 +1501,27 @@ void InterpRunner::run_backward(const double* seeds, double* grad) {
     frame_.tape.rewind_cursors();
   else
     frame_.reverse_ready = false;
-  frame_.lp_adj = seeds ? 0.0 : 1.0;
+  frame_.lp_adj = lp_adj;
   frame_.mode = 0;
+  std::vector<bool> seen(bwd.n_adj_cells, false);
+  if (continue_params) {
+    // The parameters' adjoints so far come first: everything this sweep
+    // adds to them happens after them, as in the caller's own order.
+    const double* start = grad;
+    for (ValueId p : fwd.params) {
+      const int64_t len = m_.type(p).size();
+      const uint32_t cell =
+          p.v < bwd.val_to_adj_cell.size() ? bwd.val_to_adj_cell[p.v] : kNone;
+      if (cell != kNone) {
+        double* c = adj_.data() + bwd.adj_cell_offset[cell];
+        for (int64_t k = 0; k < len; ++k)
+          c[k] = seen[cell] ? c[k] + start[k] : start[k];
+        seen[cell] = true;
+      }
+      start += len;
+    }
+  }
   if (seeds) {
-    std::vector<bool> seen(bwd.n_adj_cells, false);
     for (ValueId r : fwd.results) {
       const int64_t len = m_.type(r).size();
       const uint32_t cell =
@@ -1295,12 +1543,31 @@ void InterpRunner::run_backward(const double* seeds, double* grad) {
     for (int64_t k = 0; k < len; ++k)
       grad[k] = cell != kNone
                     ? adj_[(size_t)bwd.adj_cell_offset[cell] + (size_t)k]
-                    : 0.0;
+                : continue_params ? grad[k]
+                                  : 0.0;
     grad += len;
   }
 }
 
-void InterpRunner::backward(double* grad) { run_backward(nullptr, grad); }
+void InterpRunner::backward(double* grad) { run_backward(nullptr, 1.0, grad); }
+
+void InterpRunner::reverse(const double* seeds, double lp_adj, double* grad) {
+  run_backward(seeds, lp_adj, grad);
+}
+
+void InterpRunner::reverse_continue(const double* seeds, double lp_adj,
+                                    double* grad) {
+  run_backward(seeds, lp_adj, grad, true);
+}
+
+void InterpRunner::read_results(uint32_t fn, double* out) const {
+  for (ValueId r : m_.functions[fn].results) {
+    const int64_t len = m_.type(r).size();
+    std::memcpy(out, vals_.data() + m_.val_offset[r.v],
+                (size_t)len * sizeof(double));
+    out += len;
+  }
+}
 
 double InterpRunner::forward_double(const double* params) {
   const uint32_t fn = lp_fn_ != kNone ? lp_fn_ : ad_.fwd_fn;
@@ -1339,7 +1606,7 @@ void InterpRunner::callback_forward(const double* params, double* results) {
 }
 
 void InterpRunner::callback_backward(const double* seeds, double* grad) {
-  run_backward(seeds, grad);
+  run_backward(seeds, 0.0, grad);
 }
 
 }  // namespace ir
@@ -1462,6 +1729,68 @@ extern "C" double jit_pow(double x, double y) noexcept {
   return std::pow(x, y);
 }
 
+extern "C" double jit_table_value(uint32_t opcode, double x) noexcept {
+  try {
+    return stanli::ir::table_value(opcode, x);
+  } catch (...) {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+}
+extern "C" double jit_table_pullback(uint32_t opcode, double x, double y,
+                                     double seed, double acc) noexcept {
+  try {
+    stanli::ir::table_pullback(opcode, x, y, seed, acc);
+  } catch (...) {
+    acc = std::numeric_limits<double>::quiet_NaN();
+  }
+  return acc;
+}
+extern "C" double jit_special_value(uint32_t id, double a, double b,
+                                    double c) noexcept {
+  try {
+    return stanli::ir::special_value(id, a, b, c);
+  } catch (...) {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+}
+extern "C" void jit_special_pullback(uint32_t id, double a, double b, double c,
+                                     double y, double seed,
+                                     double* adj) noexcept {
+  try {
+    stanli::ir::special_pullback(id, a, b, c, y, seed, adj);
+  } catch (...) {
+    adj[0] = adj[1] = adj[2] = std::numeric_limits<double>::quiet_NaN();
+  }
+}
+extern "C" int32_t jit_message_spec(stanli_jit_frame* frame, int32_t kind,
+                                    uint32_t message, uint32_t n_values,
+                                    const double* const* values) noexcept {
+  try {
+    IrFrame* f = as_frame(frame);
+    const auto* m = static_cast<const stanli::ir::Module*>(f->module);
+    if (!m || message >= m->message_specs.size())
+      throw std::logic_error("StanLIR: message template is unavailable");
+    const stanli::MessageSpec& spec = m->message_specs[message];
+    const std::string text = stanli::render_message(
+        spec, n_values,
+        [&](size_t k) -> const stanli::MessageShape& {
+          return spec.shapes.at(k);
+        },
+        [&](size_t k, int64_t i) { return values[k][i]; });
+    if (kind == 0) {
+      if (f->print_sink)
+        f->print_sink->append(text).append("\n");
+      else
+        stanli::execute_message(stanli::MessageAction::Print, text);
+      return 0;
+    }
+    if (kind == 2) throw stanli::FatalError(text);
+    stanli::throw_message(spec.error, text);
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+
 template <typename F>
 const void* fn_ptr(F* f) {
   return reinterpret_cast<const void*>(f);
@@ -1471,15 +1800,39 @@ const void* fn_ptr(F* f) {
 
 extern "C" const void* const* stanli_jit_default_fns() noexcept {
   static const void* const table[STANLI_JIT_FN_COUNT] = {
-      fn_ptr(&jit_call_kernel), fn_ptr(&jit_tape_grow), fn_ptr(&jit_reject),
-      fn_ptr(&jit_print),       fn_ptr(&jit_div_zero),  fn_ptr(&jit_index_err),
-      fn_ptr(&jit_exp),         fn_ptr(&jit_log),       fn_ptr(&jit_log1p),
-      fn_ptr(&jit_expm1),       fn_ptr(&jit_sin),       fn_ptr(&jit_cos),
-      fn_ptr(&jit_tan),         fn_ptr(&jit_sqrt),      fn_ptr(&jit_pow),
-      fn_ptr(&jit_lgamma),      fn_ptr(&jit_erf),       fn_ptr(&jit_erfc),
-      fn_ptr(&jit_floor),       fn_ptr(&jit_ceil),      fn_ptr(&jit_trunc),
-      fn_ptr(&jit_round),       fn_ptr(&jit_fabs),      fn_ptr(&jit_tanh),
-      fn_ptr(&jit_sinh),        fn_ptr(&jit_cosh),      fn_ptr(&jit_atan),
-      fn_ptr(&jit_asin),        fn_ptr(&jit_acos)};
+      fn_ptr(&jit_call_kernel),
+      fn_ptr(&jit_tape_grow),
+      fn_ptr(&jit_reject),
+      fn_ptr(&jit_print),
+      fn_ptr(&jit_div_zero),
+      fn_ptr(&jit_index_err),
+      fn_ptr(&jit_exp),
+      fn_ptr(&jit_log),
+      fn_ptr(&jit_log1p),
+      fn_ptr(&jit_expm1),
+      fn_ptr(&jit_sin),
+      fn_ptr(&jit_cos),
+      fn_ptr(&jit_tan),
+      fn_ptr(&jit_sqrt),
+      fn_ptr(&jit_pow),
+      fn_ptr(&jit_lgamma),
+      fn_ptr(&jit_erf),
+      fn_ptr(&jit_erfc),
+      fn_ptr(&jit_floor),
+      fn_ptr(&jit_ceil),
+      fn_ptr(&jit_trunc),
+      fn_ptr(&jit_round),
+      fn_ptr(&jit_fabs),
+      fn_ptr(&jit_tanh),
+      fn_ptr(&jit_sinh),
+      fn_ptr(&jit_cosh),
+      fn_ptr(&jit_atan),
+      fn_ptr(&jit_asin),
+      fn_ptr(&jit_acos),
+      fn_ptr(&jit_table_value),
+      fn_ptr(&jit_table_pullback),
+      fn_ptr(&jit_special_value),
+      fn_ptr(&jit_special_pullback),
+      fn_ptr(&jit_message_spec)};
   return table;
 }

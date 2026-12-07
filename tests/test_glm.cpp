@@ -4,7 +4,8 @@
 #include "expect.hpp"
 #include "models.hpp"
 #include <stanli/density_registry.hpp>
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
+#include <stanli/pairwise_sum.hpp>
 
 #include <stan/math.hpp>
 #include <cmath>

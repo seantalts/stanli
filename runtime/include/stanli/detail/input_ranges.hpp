@@ -53,7 +53,10 @@ inline bool compact_imports(stanli::Graph& graph, Fills& fills,
     const auto* k = find_kernel(op.opcode);
     const bool transparent_payload =
         has_op_trait(op.opcode, op_trait::kWholeInputPayload);
-    if (!k || !k->forward || k->make_state ||
+    // A region map's state is its StanLIR runner, which each executor makes
+    // afresh and which depends on nothing the import ranges change.
+    const bool private_state = op.opcode == OP_REGION_MAP;
+    if (!k || !k->forward || (k->make_state && !private_state) ||
         (op.udata && !transparent_payload) || op.dyn_extent_in != -1 ||
         op.dyn_lengths || op.dyn_capacity || op.opcode == OP_DYNAMIC_SLICE ||
         op.opcode == OP_INDEX_DYNAMIC || op.opcode == OP_SET_INDEX_DYNAMIC ||

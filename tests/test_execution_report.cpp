@@ -7,6 +7,7 @@
 #include <stanli/wa_interp.hpp>
 #include "../runtime/src/rapidjson.hpp"
 #include "env_helpers.hpp"
+#include "graph_helpers.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -74,43 +75,44 @@ int main() {
             "quoted\"context\n",
         "JSON escapes diagnostic contexts");
 
-  // A generated region still invokes a taped kernel. A value-only copy has
-  // no backward consumer even if its native_adj flag happens to be set.
-  CompiledModel synthetic;
-  auto region = std::make_shared<IslandProg>();
-  region->native_adj = true;
-  const Kernel* log_softmax = find_kernel(OP_LOG_SOFTMAX);
-  Program::Call call;
-  call.opcode = OP_LOG_SOFTMAX;
-  call.forward = log_softmax->forward;
-  call.backward = log_softmax->backward;
-  call.out_len = 2;
-  region->calls.push_back(call);
-  region->code.emplace_back(Program::CALL, 0, 0);
-  int slot = synthetic.graph.add_slot(2, true);
-  synthetic.graph.add_op(OP_ISLAND, {slot}, slot);
-  synthetic.graph.ops.back().udata = region.get();
-  synthetic.graph.udata_pool.push_back(region);
-  synthetic.write_array = CompiledModel::WriteArray{};
-  synthetic.write_array->graph = synthetic.graph;
-  auto report = parse(execution_report(synthetic));
+  // A StanLIR region still invokes a taped kernel, whose own derivative
+  // mechanism the report names. A value-only copy has no backward consumer.
+  const auto softmax_region = [](bool registered_backward) {
+    return testutil::make_island({2}, [&](ir::Builder& b,
+                                          const std::vector<ir::ValueId>& x) {
+      ir::KernelSite site;
+      if (!ir::bind_kernel_site(OP_LOG_SOFTMAX, 0, {2}, 2, {}, nullptr, &site))
+        std::abort();
+      // Metadata belongs to the registered function; a different
+      // retained function pointer must not borrow its classification.
+      if (!registered_backward) site.backward = nullptr;
+      return b.call_kernel(b.add_site(std::move(site)), {x[0]},
+                           {ir::Type::vec(2)});
+    });
+  };
+  const auto synthetic_report = [](std::shared_ptr<SlrIsland> region) {
+    CompiledModel synthetic;
+    int slot = synthetic.graph.add_slot(2, true);
+    synthetic.graph.add_op(OP_ISLAND, {slot}, slot);
+    synthetic.graph.ops.back().udata = region.get();
+    synthetic.graph.udata_pool.push_back(region);
+    synthetic.write_array = CompiledModel::WriteArray{};
+    synthetic.write_array->graph = synthetic.graph;
+    return execution_report(synthetic);
+  };
+  auto report = parse(synthetic_report(softmax_region(true)));
   auto& selected = report["log_prob"]["operations"][0]["region"];
-  check(std::string(selected["derivative"].GetString()) ==
-            "generated_reverse_program",
-        "generated region classification");
+  check(std::string(selected["value_engine"].GetString()) == "stanlir",
+        "StanLIR region engine");
+  check(std::string(selected["derivative"].GetString()) == "stanlir_reverse",
+        "StanLIR region classification");
   check(std::string(selected["kernel_calls"][0]["derivative"].GetString()) ==
             "nested_tape",
-        "generated reverse does not hide taped child");
+        "StanLIR reverse does not hide taped child");
   auto& wa = report["write_array"]["graph"]["operations"][0]["region"];
   check(std::string(wa["derivative"].GetString()) == "not_used",
-        "GQ derivative is unused, not var replay");
-  region->native_adj = false;
-  check(has(execution_report(synthetic), "var_replay"),
-        "var replay classification");
-  // Metadata belongs to the registered function; a different retained
-  // function pointer must not borrow its classification.
-  region->calls[0].backward = nullptr;
-  auto replaced = parse(execution_report(synthetic));
+        "GQ derivative is unused");
+  auto replaced = parse(synthetic_report(softmax_region(false)));
   check(std::string(replaced["log_prob"]["operations"][0]["region"]
                             ["kernel_calls"][0]["derivative"]
                                 .GetString()) == "unclassified",
@@ -188,8 +190,8 @@ int main() {
     check(has(selected, "OP_REGION_MAP") == (mode == 1 || mode == 3),
           "hypergeometric region map selection");
     if (mode == 1)
-      check(has(selected, "register_program"),
-            "hypergeometric runtime register CALL selection");
+      check(has(selected, "\"value_engine\":\"stanlir\""),
+            "hypergeometric runtime StanLIR region selection");
     check(has(selected, "nested_tape"),
           "hypergeometric upstream derivative tape is reported");
     check(cm.interpreter_fallbacks.empty() && cm.write_array &&

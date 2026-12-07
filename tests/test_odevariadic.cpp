@@ -26,6 +26,8 @@
 #include <stanli/ode.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/quadrature.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 
 #include <stan/math.hpp>
 
@@ -625,10 +627,11 @@ int main() {
                     mixed_rk45_spec->direct_rk_enabled);
     expect_true("mixed-data RK45 exposes one real datum and three parameters",
                 mixed_rk45_spec->x_r.size() == 1 &&
-                    mixed_rk45_spec->prog.n_xr == 1 &&
-                    mixed_rk45_spec->prog.n_th == 3);
-    if (mixed_rk45_spec->x_r.size() == 1 && mixed_rk45_spec->prog.n_xr == 1 &&
-        mixed_rk45_spec->prog.n_th == 3) {
+                    mixed_rk45_spec->prog->callback.n_xr == 1 &&
+                    mixed_rk45_spec->prog->callback.n_theta == 3);
+    if (mixed_rk45_spec->x_r.size() == 1 &&
+        mixed_rk45_spec->prog->callback.n_xr == 1 &&
+        mixed_rk45_spec->prog->callback.n_theta == 3) {
       OdeSpec invalid = *mixed_rk45_spec;
       invalid.x_r[0] = std::numeric_limits<double>::quiet_NaN();
       check_error_parity(invalid, "RK45 nonfinite real data", test_y0,
@@ -753,41 +756,45 @@ int main() {
     // Build a compiled normal-density integrand:
     //   f(x, xc, mu, sigma) = exp(-0.5 * ((x - mu) / sigma)^2)
     //                         / (sqrt(2 * pi) * sigma)
-    // Registers: 0=x (t_reg), 1=xc (y0), 2=mu (th0), 3=sigma (th0+1).
+    // Inputs: t = x, y = xc, theta = (mu, sigma).
     QuadratureSpec base_spec;
     base_spec.parameter_count = 2;
-    RhsProgram& p = base_spec.prog;
-    p.t_reg = 0;
-    p.y0 = 1;
-    p.n_y = 1;
-    p.th0 = 2;
-    p.n_th = 2;
-    p.xr0 = 4;
-    p.n_xr = 0;
-    p.pool = {1.0, 2.0, stan::math::pi(), 0.5};
-    p.n_regs = 20;
-    p.code = {
-        {Program::CONST, 4, 0, 0, 0, 1},   // 1.0
-        {Program::CONST, 5, 1, 0, 0, 1},   // 2.0
-        {Program::CONST, 6, 2, 0, 0, 1},   // pi
-        {Program::MUL, 7, 5, 6, 0, 0},     // 2*pi
-        {Program::SQRT, 8, 7, 0, 0, 0},    // sqrt(2*pi)
-        {Program::MUL, 9, 8, 3, 0, 0},     // sqrt(2*pi)*sigma
-        {Program::DIV, 10, 4, 9, 0, 0},    // 1/(sqrt(2*pi)*sigma)
-        {Program::CONST, 11, 3, 0, 0, 1},  // 0.5
-        {Program::NEG, 12, 11, 0, 0, 0},   // -0.5
-        {Program::SUB, 13, 0, 2, 0, 0},    // x - mu
-        {Program::DIV, 14, 13, 3, 0, 0},   // (x - mu)/sigma
-        {Program::CONST, 15, 1, 0, 0, 1},  // 2.0
-        {Program::POW, 16, 14, 15, 0, 1},  // z^2
-        {Program::MUL, 17, 12, 16, 0, 0},  // -0.5*z^2
-        {Program::EXP, 18, 17, 0, 0, 0},   // exp(-0.5*z^2)
-        {Program::MUL, 19, 10, 18, 0, 0},  // pdf
-    };
-    p.out_regs = {19};
-    p.ok = true;
-    base_spec.direct_adj = make_rhs_adjoint_program(
-        base_spec.prog, &base_spec.direct_adj_why, /*y_active=*/false);
+    {
+      auto m = std::make_shared<ir::Module>();
+      ir::Builder b(*m);
+      const uint32_t fn = b.begin_function(ir::FunctionRole::Callback);
+      const ir::ValueId x = b.param(ir::Type::scalar(), false, false);
+      b.param(ir::Type::scalar(), true, true);  // xc, unused
+      const ir::ValueId th = b.param(ir::Type::vec(2), true, true);
+      const ir::ValueId mu = b.extract(th, {b.constant_i32(0)});
+      const ir::ValueId sigma = b.extract(th, {b.constant_i32(1)});
+      using ir::BinaryOp;
+      const ir::ValueId norm =
+          b.binary(BinaryOp::Div, b.constant(1.0),
+                   b.binary(BinaryOp::Mul,
+                            b.unary(ir::UnaryOp::Sqrt,
+                                    b.binary(BinaryOp::Mul, b.constant(2.0),
+                                             b.constant(stan::math::pi()))),
+                            sigma));
+      const ir::ValueId z =
+          b.binary(BinaryOp::Div, b.binary(BinaryOp::Sub, x, mu), sigma);
+      const ir::ValueId kernel = b.unary(
+          ir::UnaryOp::Exp,
+          b.binary(BinaryOp::Mul, b.unary(ir::UnaryOp::Neg, b.constant(0.5)),
+                   b.binary(BinaryOp::Pow, z, b.constant(2.0))));
+      b.set_results({b.binary(BinaryOp::Mul, norm, kernel)});
+      auto program = ir::make_program(m, fn, true, true);
+      program->kind = ir::ProgramKind::Callback;
+      program->ins = {ir::LiveIn{"t", 1, false, false},
+                      ir::LiveIn{"y", 1, true, true},
+                      ir::LiveIn{"theta", 2, true, true}};
+      program->outs = {ir::LiveOut{"f", 1, false}};
+      program->callback.n_y = 1;
+      program->callback.n_theta = 2;
+      base_spec.prog = std::move(program);
+    }
+    base_spec.direct_adj =
+        direct_callback_program(base_spec, &base_spec.direct_adj_why);
     expect_true("quadrature direct_adj compiled cleanly",
                 (bool)base_spec.direct_adj && base_spec.direct_adj_why.empty());
 

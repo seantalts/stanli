@@ -1,11 +1,14 @@
-// Keep graph, MIR double/var, and ODE-program unary semantics aligned with
+// Keep graph, MIR double/var, and StanLIR callback unary semantics aligned with
 // Stan Math. Raw finite bits pin the shared pullback expression's ordering;
 // NaNs are compared by category because payload bits are not Stan semantics.
 #include <stanli/graph.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/ode.hpp>
-#include <stanli/ode_prog.hpp>
+#include <stanli/callback.hpp>
+#include <stanli/callback_runner.hpp>
+#include <stanli/rhs_arg.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/optable.hpp>
 
 #include <stan/math.hpp>
@@ -36,9 +39,7 @@ const UnsizedView kMatrix{0, UnsizedLeaf::Matrix};
 const UnsizedView kRealArray{1, UnsizedLeaf::Real};
 const UnsizedView kIntArray{1, UnsizedLeaf::Int};
 
-using stanli::compile_rhs;
 using stanli::MirInterp;
-using stanli::RhsProgram;
 using stanli::mir::Expr;
 using stanli::mir::FunDef;
 using stanli::mir::Stmt;
@@ -218,21 +219,33 @@ Observation graph(uint16_t opcode, double x, std::optional<double> seed = {}) {
   });
 }
 
+// integrate_ode_*'s (theta, x_r, x_i) with one theta, one x_r and x_i = {2}.
+std::vector<stanli::RhsArg> ode_args() {
+  std::vector<stanli::RhsArg> args(3);
+  args[0].is_param = true;
+  args[0].len = 1;
+  args[1].len = 1;
+  args[2].is_int = true;
+  args[2].ints = {2};
+  return args;
+}
+
 Observation program(const std::string& name, double x, double seed) {
   return capture([&] {
     FunDef f = unary_rhs(name, seed);
     const std::map<std::string, const FunDef*> defs{{f.name, &f}};
-    const std::vector<int> x_i{2};
-    const RhsProgram p = compile_rhs(f, defs, 1, 1, 1, x_i);
-    if (!p.ok) throw std::runtime_error("Program refused: " + p.why);
-    stan::math::nested_rev_autodiff nested;
-    stan::math::var t = 0, y = 1, theta = x;
-    const double x_r = 1.25;
-    std::vector<stan::math::var> out;
-    std::vector<stan::math::var> rhs_registers;
-    stanli::run_rhs(p, t, &y, &theta, &x_r, out, rhs_registers);
-    stan::math::grad(out.at(0).vi_);
-    return std::pair{out[0].val(), theta.adj()};
+    const stanli::ir::LowerResult r =
+        stanli::ir::compile_ode_callback(f, defs, 1, ode_args());
+    if (!r.ok) throw std::runtime_error("Program refused: " + r.why);
+    // Inputs t, y, theta, x_r; d f / d theta is the third column.
+    stanli::CallbackRunner run(r.program);
+    run.in = {0.0, 1.0, x, 1.25};
+    if (r.program->n_inputs() != 4)
+      throw std::runtime_error("callback inputs do not match");
+    double f_value = 0;
+    double jacobian[4] = {};
+    run.jacobian(&f_value, jacobian);
+    return std::pair{f_value, jacobian[2]};
   });
 }
 
@@ -498,13 +511,14 @@ void test_ode_program() {
   spec->args[1].len = 1;
   spec->args[2].is_int = true;
   spec->args[2].ints = x_i;
-  spec->prog = compile_rhs(f, defs, 1, 1, 1, x_i);
+  stanli::compile_callback_program(*spec, stanli::CallbackFamily::Ode, f, 1,
+                                   spec->args);
 
   const double want = 1.1 * std::exp(std::sin(0.2) * 0.4);
-  if (!spec->prog.ok) {
+  if (!spec->prog) {
     ++failures;
     std::printf("FAIL ODE did not inherit unary dispatch: %s\n",
-                spec->prog.why.c_str());
+                spec->prog_why.c_str());
   }
 
   const auto run = [&](uint8_t variant, const char* label) {

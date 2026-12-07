@@ -132,12 +132,11 @@ static void test_folds_region_without_inputs() {
   Graph g;
   Fills fills;
   const int p = g.add_slot(1, true);
-  auto prog = std::make_shared<IslandProg>();
-  prog->n_regs = 2;
-  prog->pool = {2.0, 3.0};
-  prog->code = {
-      {Program::CONST, 0, 0}, {Program::CONST, 1, 1}, {Program::ADD, 0, 0, 1}};
-  prog->out_regs = {0};
+  auto prog = testutil::make_island(
+      {}, [](ir::Builder& b, const std::vector<ir::ValueId>&) {
+        return std::vector<ir::ValueId>{
+            b.binary(ir::BinaryOp::Add, b.constant(2.0), b.constant(3.0))};
+      });
   const int c = g.add_slot(1, false);
   const int island = g.add_op(OP_ISLAND, {}, c);
   g.ops[(size_t)island].udata = prog.get();

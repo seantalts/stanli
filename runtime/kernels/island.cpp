@@ -1,252 +1,197 @@
-// OP_ISLAND: one op for a compiled region of scalar residue (island.hpp).
+// OP_ISLAND: one op for a region that runs as a StanLIR program (island.hpp).
 //
-// Forward runs the program on doubles. Backward has two forms and the
-// program says which:
+// The payload is immutable and shared by every executor of the model; each
+// executor's op owns a StanLirRunner (in its KernelState), so the frame and
+// the tape of one activation never meet another's. The forward records the
+// tape, and the backward replays it once: graph ops are a DAG, so an island
+// op never runs a second forward before its backward. Islands do not occur
+// inside structured loop bodies (lower_structured_loop.cpp refuses them),
+// the one place where an op runs more than once per sweep.
 //
-//   * **generated** (adjoint.hpp), when the region compiled one: a second
-//     double pass over the adjoint register file. No vari, no nested tape,
-//     no allocation. The forward's register file is kept in the op's own
-//     scratch so the backward can read the values it needs -- which is also
-//     why the live-in snapshot the replay needs is not a separate copy here:
-//     the register file IS the snapshot.
-//   * **replayed**, otherwise: the program re-executed under stan-math
-//     nested autodiff with the live-ins bound as var, seeded via the dot
-//     trick (sum of out vars times their adjoints). It stays as the oracle
-//     the generated form is verified against, and STANLI_NO_NATIVE_ADJ=1
-//     selects it for every island.
+// The forward reads its inputs into a contiguous buffer before it runs, so
+// the backward never reads the arena: the in-place pass may have licensed a
+// later overwrite of an input buffer.
 //
-// Either way the backward reads values snapshotted at forward time, never
-// the arena: the in-place pass ran before islands existed and may have
-// licensed a destructive overwrite of a live-in buffer on the strength of
-// the replaced ops' scratch-only backwards.
-#include <stanli/debug_switch.hpp>
-#include <stanli/adjoint.hpp>
+// The backward continues each input's adjoint from the value it already has
+// (StanLirRunner::reverse_continue), so the contributions of the region add
+// in the order in which CmdStan's vars would add them, after those of later
+// ops. That is only valid when no two inputs share adjoint storage; when
+// they do, the region's adjoint is added as one subtotal per input.
 #include <stanli/graph.hpp>
+#include <stanli/callback.hpp>
 #include <stanli/island.hpp>
 #include <stanli/optable.hpp>
-
-#include <stan/math.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <sstream>
 #include <vector>
 
 namespace stanli {
 namespace {
 
-struct ReplayState : KernelState {
-  std::vector<stan::math::var> buffer;
+struct IslandRun : KernelState {
+  std::optional<ir::StanLirRunner> runner;
+  std::vector<double> in;
+  std::vector<double> out;
+  std::vector<double> adj;
+  bool ran_forward = false;
+
+  ir::StanLirRunner& get(const SlrIsland& island) {
+    if (!runner) runner.emplace(island.program);
+    return *runner;
+  }
 };
 
-// Cache constructed handles, not autodiff values. The Program contract writes
-// every register before reading it; assignment of a var replaces its pointer
-// without inspecting the old one. Taking ownership leaves the op's cache
-// empty, so a nested island gets a distinct buffer. Returning it by RAII also
-// covers exceptions. Nothing here owns or extends a vari's arena lifetime.
-class ReplayWorkspace {
-  using Buffer = std::vector<stan::math::var>;
-  ReplayState* cached_;
-  Buffer registers_;
-
- public:
-  ReplayWorkspace(KernelState* state, size_t size)
-      : cached_(static_cast<ReplayState*>(state)) {
-    if (cached_) registers_.swap(cached_->buffer);
-    size =
-        std::max(size, size_t{1});  // Pointer offsets are valid even if empty.
-    if (registers_.size() < size) registers_.resize(size);
-  }
-  ~ReplayWorkspace() {
-    if (cached_) registers_.swap(cached_->buffer);
-  }
-  ReplayWorkspace(const ReplayWorkspace&) = delete;
-  ReplayWorkspace& operator=(const ReplayWorkspace&) = delete;
-  stan::math::var* data() { return registers_.data(); }
-};
-
-KernelState* island_state(const Op& op, const Slot*) {
-  const auto& p = *static_cast<const IslandProg*>(op.udata);
-  if (p.native_adj || debug_env("STANLI_NO_REPLAY_REUSE")) return nullptr;
-  if (p.replay_initialized.has_value())
-    return *p.replay_initialized ? new ReplayState : nullptr;
-  std::vector<std::pair<int, int>> seeded;
-  for (const auto& input : p.ins) seeded.emplace_back(input.reg, input.len);
-  return program_initializes_reads(p, seeded) ? new ReplayState : nullptr;
+const SlrIsland& payload(const void* udata) {
+  return *static_cast<const SlrIsland*>(udata);
 }
 
-int64_t island_scratch(const Op& op, const Slot* slots) {
-  const auto& p = *static_cast<const IslandProg*>(op.udata);
-  // The generated backward reads the whole register file, so the forward
-  // runs in scratch and leaves it there. n_regs covers the live-ins, which
-  // occupy registers of their own. Backward has a separate adjoint region;
-  // replay uses an input snapshot followed by its forward registers.
-  if (p.native_adj) return (int64_t)p.n_regs + p.adj.n_regs;
-  return sum_in_lens(op, slots) + p.n_regs;
+KernelState* island_state(const Op&, const Slot*) { return new IslandRun; }
+
+void gather_inputs(const SlrIsland& island, const KernelCtx& ctx,
+                   std::vector<double>& in) {
+  int64_t total = 0;
+  for (const auto& k : island.ins) total += k.len;
+  in.resize((size_t)total);
+  int64_t at = 0;
+  for (const auto& k : island.ins) {
+    const double* src = ctx.in[k.input].data + k.offset;
+    std::copy(src, src + k.len, in.begin() + at);
+    at += k.len;
+  }
 }
 
-template <bool ReuseCallCtx>
-void island_fwd_impl(KernelCtx& ctx) {
-  const auto& p = *static_cast<const IslandProg*>(ctx.udata);
-  if (p.native_adj) {
-    for (size_t k = 0; k < p.ins.size(); ++k) {
-      const auto& li = p.ins[k];
-      const int input = li.input >= 0 ? li.input : (int)k;
-      for (int i = 0; i < li.len; ++i)
-        ctx.scratch[li.reg + i] = ctx.in[input].data[li.offset + i];
-    }
-    run_program_impl<ReuseCallCtx>(p, ctx.scratch, ctx.eval_state);
-    for (size_t m = 0; m < p.out_regs.size(); ++m)
-      ctx.out.data[m] = ctx.scratch[p.out_regs[m]];
-    return;
+void island_fwd(KernelCtx& ctx) {
+  const SlrIsland& island = payload(ctx.udata);
+  const ir::StanLirProgram& program = *island.program;
+  auto* run = static_cast<IslandRun*>(ctx.state);
+  if (!run) throw std::logic_error("OP_ISLAND: no kernel state");
+  ir::StanLirRunner& runner = run->get(island);
+  gather_inputs(island, ctx, run->in);
+  const int64_t n_out = program.n_outputs();
+  double* out = ctx.out.data;
+  run->ran_forward = false;
+  double lp = 0.0;
+  if (program.wa_fn != ir::kNone && program.ad.fwd_fn == ir::kNone) {
+    run->out.resize((size_t)std::max<int64_t>(n_out, 1));
+    runner.write_array(run->in.data(), run->out.data(),
+                       ctx.eval_state ? ctx.eval_state->wa_rng : nullptr);
+    std::copy(run->out.begin(), run->out.begin() + n_out, out);
+  } else if (program.ad.fwd_fn == ir::kNone ||
+             (ctx.eval_state &&
+              (ctx.eval_state->values_only || ctx.eval_state->no_reverse))) {
+    lp = runner.forward_values(run->in.data(), out);
+  } else {
+    lp = runner.forward(run->in.data(), out);
+    run->ran_forward = true;
   }
-  const double* in[6];
-  int64_t off = 0;
-  for (int k = 0; k < ctx.n_in; ++k) {
-    for (int64_t i = 0; i < ctx.in[k].len; ++i)
-      ctx.scratch[off + i] = ctx.in[k].data[i];
-    in[k] = ctx.scratch + off;
-    off += ctx.in[k].len;
-  }
-  run_island<double>(p, in, ctx.out.data, ctx.scratch + off, ctx.eval_state);
+  if (island.target_out) out[n_out] = lp;
 }
 
-void island_fwd(KernelCtx& ctx) { island_fwd_impl<false>(ctx); }
-
-}  // namespace
-
-// Shared input descriptors and mutable registers retain the additive boundary:
-// their separate local cells do not represent one persistent external adjoint.
-bool continue_input_adjoints(const IslandProg& p, const KernelCtx& ctx) {
-  if (p.adj.empty()) return false;
-  for (int i = 0; i < ctx.n_in; ++i) {
-    if (!ctx.in_adj[i].data) continue;
-    const uintptr_t a = reinterpret_cast<uintptr_t>(ctx.in_adj[i].data);
-    for (int j = 0; j < i; ++j) {
-      if (!ctx.in_adj[j].data) continue;
-      const uintptr_t b = reinterpret_cast<uintptr_t>(ctx.in_adj[j].data);
-      if (a < b + ctx.in_adj[j].len * sizeof(double) &&
-          b < a + ctx.in_adj[i].len * sizeof(double))
-        return false;
-    }
+// Whether two inputs that receive an adjoint share storage, so that the
+// adjoint of one cannot be continued separately from the other's.
+bool inputs_alias(const SlrIsland& island, const KernelCtx& ctx) {
+  struct Span {
+    uintptr_t lo, hi;
+  };
+  std::vector<Span> spans;
+  for (const auto& k : island.ins) {
+    const Desc& d = ctx.in_adj[k.input];
+    if (!d.data || k.len == 0) continue;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(d.data + k.offset);
+    spans.push_back({lo, lo + (uintptr_t)k.len * sizeof(double)});
   }
-  return true;
-}
-
-namespace {
-
-// The generated backward: seed the live-outs, sweep, harvest the live-ins.
-void island_bwd_native(const IslandProg& p, KernelCtx& ctx) {
-  const bool continuing = continue_input_adjoints(p, ctx);
-  double* adj = ctx.scratch + p.n_regs;
-  // gen_adjoint elides clears on first-write private non-differentiable ops
-  // (CONST, FILL, comparisons) under the contract that each invocation starts
-  // with a zeroed adjoint file.
-  std::fill_n(adj, p.adj.n_regs, 0.0);
-  // A region's input may already have contributions from later graph ops.
-  // Continue those accumulations in source order, rather than summing from
-  // zero here and adding one rounded subtotal at the boundary.
-  const auto& map = p.adj.adj_reg;
-  for (size_t k = 0; k < p.ins.size(); ++k) {
-    const auto& li = p.ins[k];
-    const int input = li.input >= 0 ? li.input : (int)k;
-    if (!continuing || !li.immutable || !ctx.in_adj[input].data) continue;
-    for (int i = 0; i < li.len; ++i)
-      adj[(size_t)map[(size_t)(li.reg + i)]] =
-          ctx.in_adj[input].data[li.offset + i];
-  }
-  // Through the sharing map, since a live-out register need not own its
-  // adjoint cell. Descending, because two live-out slots can share a
-  // register range (the carver aliases a dead copy-then-modify chain onto
-  // its base) and the replay's seeding sum unwinds in that order.
-  for (size_t m = p.out_regs.size(); m-- > 0;)
-    adj[(size_t)map[(size_t)p.out_regs[m]]] += ctx.out_adj_vec.data[m];
-  run_adjoint(p, p.adj, ctx.scratch, adj);
-  for (size_t k = 0; k < p.ins.size(); ++k) {
-    const auto& li = p.ins[k];
-    const int input = li.input >= 0 ? li.input : (int)k;
-    if (!ctx.in_adj[input].data) continue;
-    for (int i = 0; i < li.len; ++i) {
-      const double contribution = adj[(size_t)map[(size_t)(li.reg + i)]];
-      if (continuing && li.immutable)
-        ctx.in_adj[input].data[li.offset + i] = contribution;
-      else
-        ctx.in_adj[input].data[li.offset + i] += contribution;
-    }
-  }
+  for (size_t i = 0; i < spans.size(); ++i)
+    for (size_t j = 0; j < i; ++j)
+      if (spans[i].lo < spans[j].hi && spans[j].lo < spans[i].hi) return true;
+  return false;
 }
 
 void island_bwd(KernelCtx& ctx) {
-  const auto& p = *static_cast<const IslandProg*>(ctx.udata);
-  if (p.native_adj) {
-    island_bwd_native(p, ctx);
-    return;
-  }
-  stan::math::nested_rev_autodiff nested;
-  const bool continuing = continue_input_adjoints(p, ctx);
-  using stan::math::var;
-  int64_t total = 0;
-  for (int k = 0; k < ctx.n_in; ++k) total += ctx.in[k].len;
-  ReplayWorkspace workspace(ctx.state,
-                            (size_t)total + p.n_regs + p.out_regs.size());
-  var* const vin = workspace.data();
-  var* const reg = vin + total;
-  var* const vout = reg + p.n_regs;
-  const var* in[6];
-  int64_t input_offsets[6];
-  int64_t off = 0;
-  for (int k = 0; k < ctx.n_in; ++k) {
-    input_offsets[k] = off;
-    for (int64_t i = 0; i < ctx.in[k].len; ++i)
-      vin[(size_t)(off + i)] = ctx.scratch[off + i];
-    in[k] = vin + off;
-    off += ctx.in[k].len;
-  }
-  run_island<var>(p, in, vout, reg);
-  var j = 0.0;
-  for (size_t m = 0; m < p.out_regs.size(); ++m)
-    j += vout[m] * ctx.out_adj_vec.data[m];
-  for (size_t k = 0; k < p.ins.size(); ++k) {
-    const auto& li = p.ins[k];
-    const int input = li.input >= 0 ? li.input : (int)k;
-    if (continuing && li.immutable && ctx.in_adj[input].data)
-      for (int i = 0; i < li.len; ++i)
-        vin[(size_t)(input_offsets[input] + li.offset + i)].adj() =
-            ctx.in_adj[input].data[li.offset + i];
-  }
-  stan::math::grad(j.vi_);
-  for (size_t k = 0; k < p.ins.size(); ++k) {
-    const auto& li = p.ins[k];
-    const int input = li.input >= 0 ? li.input : (int)k;
-    if (!ctx.in_adj[input].data) continue;
-    for (int i = 0; i < li.len; ++i) {
-      const double contribution =
-          vin[(size_t)(input_offsets[input] + li.offset + i)].adj();
-      if (continuing && li.immutable)
-        ctx.in_adj[input].data[li.offset + i] = contribution;
-      else
-        ctx.in_adj[input].data[li.offset + i] += contribution;
+  const SlrIsland& island = payload(ctx.udata);
+  const ir::StanLirProgram& program = *island.program;
+  auto* run = static_cast<IslandRun*>(ctx.state);
+  if (!run || !run->ran_forward) return;  // a value-only forward
+  ir::StanLirRunner& runner = *run->runner;
+  run->ran_forward = false;
+  const int64_t n_out = program.n_outputs();
+  const double* seeds = ctx.out_adj_vec.data;
+  double scalar_seed[2] = {ctx.out_adj, 0.0};
+  if (!seeds && island.out_len() == 1) seeds = scalar_seed;
+  const double lp_adj = island.target_out && seeds ? seeds[n_out] : 0.0;
+  run->adj.assign((size_t)program.n_inputs(), 0.0);
+  const bool alias = inputs_alias(island, ctx);
+  if (!alias) {
+    int64_t at = 0;
+    for (const auto& k : island.ins) {
+      const Desc& d = ctx.in_adj[k.input];
+      if (d.data)
+        std::copy(d.data + k.offset, d.data + k.offset + k.len,
+                  run->adj.begin() + at);
+      at += k.len;
     }
+    runner.reverse_continue(n_out ? seeds : nullptr, lp_adj, run->adj.data());
+  } else {
+    runner.reverse(n_out ? seeds : nullptr, lp_adj, run->adj.data());
+  }
+  int64_t at = 0;
+  for (const auto& k : island.ins) {
+    const Desc& d = ctx.in_adj[k.input];
+    if (d.data) {
+      double* dst = d.data + k.offset;
+      for (int64_t i = 0; i < k.len; ++i) {
+        if (alias)
+          dst[i] += run->adj[(size_t)(at + i)];
+        else
+          dst[i] = run->adj[(size_t)(at + i)];
+      }
+    }
+    at += k.len;
   }
 }
 
 }  // namespace
 
-void island_calls_fwd(KernelCtx& ctx) { island_fwd_impl<true>(ctx); }
-
-bool island_has_effect(const Program& p) {
-  for (const Program::Instr& I : p.code) {
-    if (I.code == Program::PRINT || I.code == Program::REJECT) return true;
-    if (I.code != Program::CALL) continue;
-    // A payload index out of range is malformed rather than pure; refusing
-    // to fold is the safe answer either way.
-    if (I.a < 0 || (size_t)I.a >= p.calls.size()) return true;
-    if (is_effectful_op(p.calls[(size_t)I.a].opcode)) return true;
-  }
+bool island_has_effect(const SlrIsland& island) {
+  if (!island.program) return false;
+  if (island.program->has_effect) return true;
+  // A solver that the region calls may print or reject in its callback.
+  for (const ir::KernelSite& site : island.program->module->sites)
+    if (solver_callback_has_effect(site.opcode, site.udata.get())) return true;
   return false;
+}
+
+std::string describe_island(const SlrIsland& island) {
+  std::ostringstream out;
+  const ir::StanLirProgram& p = *island.program;
+  out << "stanlir " << (p.ad.fwd_fn != ir::kNone ? "reverse" : "values") << ", "
+      << p.ins.size() << " inputs (" << p.n_inputs() << " values), "
+      << p.outs.size() << " outputs (" << p.n_outputs() << " values)"
+      << (island.target_out ? " + target" : "")
+      << (p.has_effect ? ", effects" : "") << "\n  live-ins:";
+  for (size_t k = 0; k < p.ins.size() && k < island.ins.size(); ++k)
+    out << " " << p.ins[k].name << "[in" << island.ins[k].input << "+"
+        << island.ins[k].offset << " len " << island.ins[k].len
+        << (p.ins[k].active ? "" : " data") << "]";
+  out << "\n  live-outs:";
+  for (const auto& o : p.outs) out << " " << o.name << "[len " << o.len << "]";
+  out << "\n";
+  return out.str();
+}
+
+void island_kernel_forward(KernelCtx& ctx) { island_fwd(ctx); }
+void island_kernel_backward(KernelCtx& ctx) { island_bwd(ctx); }
+KernelState* island_kernel_state(const Op& op, const Slot* slots) {
+  return island_state(op, slots);
 }
 
 void register_island_kernel() {
   register_kernel(OP_ISLAND,
-                  Kernel{island_fwd, island_bwd, island_scratch, island_state});
+                  Kernel{island_fwd, island_bwd, nullptr, island_state});
 }
 
 }  // namespace stanli

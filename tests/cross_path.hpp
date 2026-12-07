@@ -48,7 +48,6 @@
 #include <stanli/message_sink.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/region_map.hpp>
 #include <stanli/wa_interp.hpp>
 
 #include <algorithm>
@@ -232,12 +231,6 @@ inline const std::vector<Config>& configs() {
       {"default", {"STANLI_WA_FORCE_INTERP"}},
       {"no_island", {"STANLI_NO_ISLAND"}},
       {"island_always", {"STANLI_ISLAND_ALWAYS"}},
-      {"no_island_compact", {"STANLI_NO_ISLAND_COMPACT"}},
-      {"island_always_no_compact",
-       {"STANLI_ISLAND_ALWAYS", "STANLI_NO_ISLAND_COMPACT"},
-       Requires::Nothing,
-       "island_always"},
-      {"no_native_adj", {"STANLI_NO_NATIVE_ADJ"}},
       {"no_ode_direct_rk", {"STANLI_NO_ODE_DIRECT_RK"}},
       {"passes_off",
        {"STANLI_NO_REROLL", "STANLI_NO_PARTITION", "STANLI_NO_INPLACE",
@@ -246,19 +239,6 @@ inline const std::vector<Config>& configs() {
       {"no_cse", {"STANLI_NO_CSE"}},
       {"no_data_preload", {"STANLI_NO_DATA_PRELOAD"}},
       {"no_region_map", {"STANLI_REGION_MAP=0"}, Requires::RegionMap},
-      {"region_map_recompute",
-       {"STANLI_REGION_MAP_SAVE_LIMIT=0", "STANLI_REGION_MAP_CHECK_CLEAN"},
-       Requires::RegionMap},
-      {"region_map_checked",
-       {"STANLI_REGION_MAP_TILE_CELLS=1000000000",
-        "STANLI_REGION_MAP_CHECK_CLEAN"},
-       Requires::RegionMap},
-      {"region_map_no_lanes",
-       {"STANLI_REGION_MAP_LANES=0"},
-       Requires::RegionMap},
-      {"region_map_tile_recompute",
-       {"STANLI_REGION_MAP_TILE_CELLS=0", "STANLI_REGION_MAP_CHECK_CLEAN"},
-       Requires::RegionMap},
       // Retaining a loop is not bitwise-neutral: forced retention differs
       // from the default by 1-10 ULP on a dozen fixtures. What must be
       // exact is every execution choice inside a retained loop, so those
@@ -337,7 +317,6 @@ struct Paths {
   // STANLI_NO_ISLAND. Zero until the matrix has that second compile.
   int necessity = 0;
   int carved = 0;
-  int native_adj = 0;  // islands running their generated backward
   int ode = 0;
   int ode_prog = 0;         // right-hand side compiled
   int ode_direct_rk = 0;    // eligible and enabled coupled RK45/CKRK path
@@ -348,11 +327,11 @@ struct Paths {
   std::string line() const {
     char buf[256];
     std::snprintf(buf, sizeof(buf),
-                  "islands %d (%d necessity, %d carved), native_adj %d/%d, "
+                  "islands %d (%d necessity, %d carved), "
                   "region maps %d, loops %d, wa %s, ode %d (%d program, %d "
                   "direct RK, %d interp)",
-                  islands, necessity, carved, native_adj, islands, region_maps,
-                  loops, wa.c_str(), ode, ode_prog, ode_direct_rk, ode_interp);
+                  islands, necessity, carved, region_maps, loops, wa.c_str(),
+                  ode, ode_prog, ode_direct_rk, ode_interp);
     return buf;
   }
 };
@@ -371,27 +350,21 @@ inline void scan_graph(const Graph& g, Paths* p) {
   for (const Op& op : g.ops) {
     if (op.opcode == OP_REGION_MAP) {
       ++p->region_maps;
-      const auto* m = static_cast<const RegionMapProg*>(op.udata);
-      text += "\nregion_map recompute=" + std::to_string(m->recompute) +
-              " saved=" + std::to_string(m->saved_cells) +
-              " lanes=" + std::to_string(m->lanes.active) +
-              " tile_recompute=" + std::to_string(m->lanes.tile_recompute) +
-              " " + m->lanes.refusal;
     } else if (op.opcode == OP_LOOP) {
       ++p->loops;
     }
     if (op.opcode == OP_ISLAND) {
       ++p->islands;
-      if (static_cast<const IslandProg*>(op.udata)->native_adj) ++p->native_adj;
     } else if (op.opcode == OP_ODE) {
       ++p->ode;
       const auto* spec = static_cast<const OdeSpec*>(op.udata);
-      if (spec->prog.ok)
+      if (spec->prog)
         ++p->ode_prog;
       else
         ++p->ode_interp;
       if (spec->direct_rk && spec->direct_rk_enabled) ++p->ode_direct_rk;
-      text += "\node program=" + std::to_string(spec->prog.ok) + " direct_rk=" +
+      text += "\node program=" + std::to_string(spec->prog != nullptr) +
+              " direct_rk=" +
               std::to_string(spec->direct_rk && spec->direct_rk_enabled);
     }
   }

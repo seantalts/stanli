@@ -3,10 +3,16 @@
 #define STANLI_TESTS_GRAPH_HELPERS_HPP
 
 #include <stanli/graph.hpp>
+#include <stanli/island.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -160,6 +166,42 @@ inline RunResult run_op_sum(uint16_t opcode, int64_t out_len,
   r.grad.assign(n_par, 0.0);
   r.value = ex.gradient(r.grad.data());
   return r;
+}
+
+// An island payload built directly in StanLIR. Parameter k is a vector
+// (or a scalar when its length is 1) of in_lens[k] values that reads all of
+// op input k. `body` returns the program's results, which become the op's
+// output in order.
+inline std::shared_ptr<SlrIsland> make_island(
+    const std::vector<int64_t>& in_lens,
+    const std::function<std::vector<ir::ValueId>(
+        ir::Builder&, const std::vector<ir::ValueId>&)>& body,
+    bool gradient = true) {
+  auto m = std::make_shared<ir::Module>();
+  ir::Builder b(*m);
+  const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
+  std::vector<ir::ValueId> params;
+  std::vector<ir::LiveIn> ins;
+  auto island = std::make_shared<SlrIsland>();
+  for (size_t k = 0; k < in_lens.size(); ++k) {
+    const int64_t n = in_lens[k];
+    params.push_back(
+        b.param(n == 1 ? ir::Type::scalar() : ir::Type::vec((int32_t)n)));
+    ins.push_back(ir::LiveIn{"x" + std::to_string(k), n, true, true});
+    island->ins.push_back(SlrIsland::Input{(int)k, 0, n});
+  }
+  const std::vector<ir::ValueId> results = body(b, params);
+  b.set_results(results);
+  std::vector<ir::LiveOut> outs;
+  for (size_t r = 0; r < results.size(); ++r)
+    outs.push_back(ir::LiveOut{"y" + std::to_string(r),
+                               m->types[results[r].v].size(), false});
+  auto program = ir::make_program(m, fn, gradient, false);
+  program->kind = ir::ProgramKind::Island;
+  program->ins = std::move(ins);
+  program->outs = std::move(outs);
+  island->program = std::move(program);
+  return island;
 }
 
 }  // namespace testutil

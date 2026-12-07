@@ -740,26 +740,61 @@ void Lowering::forget_runtime_ints(const mir::Stmt& s) {
   if (!writes_int || decided_statically(s)) return;
   visit_assigned(s, [&](const std::string& n) { scan_erase_int(n); });
 }
-void Lowering::configure_island_compiler(ProgramCompiler& c,
-                                         IslandProg& prog_ref,
-                                         IslandRegion& region,
-                                         const std::set<std::string>& names,
-                                         const mir::Stmt* s) {
-  IslandProg* const prog = &prog_ref;
-  IslandRegion* const reg = &region;
-  c.propto_ctx = td.propto_context();
+namespace {
+// The names that the code reads as scalar integers, by their Stan type.
+void int_scalar_reads(const mir::Expr& e, std::set<std::string>* names) {
+  if (e.kind == mir::Expr::Var && e.unsized.depth == 0 &&
+      e.unsized.leaf == mir::UnsizedLeaf::Int)
+    names->insert(e.name);
+  for (const mir::Expr& arg : e.args) int_scalar_reads(arg, names);
+}
+void int_scalar_reads(const mir::Stmt& s, std::set<std::string>* names) {
+  mir::for_each_expr(s,
+                     [&](const mir::Expr& e) { int_scalar_reads(e, names); });
+  for (const mir::Stmt& child : s.body) int_scalar_reads(child, names);
+}
+}  // namespace
+
+ir::MirIslandOptions Lowering::island_options(
+    const std::set<std::string>& names, const mir::Stmt* s,
+    std::vector<std::pair<std::string, int>>* bound, const mir::Expr* e) {
+  ir::MirIslandOptions o;
+  o.max_plain_cells = kMaxIslandPlainCells;
+  // A runtime integer has no integer marker in its slot; its Stan type in
+  // the region's reads says what it is.
+  auto int_reads = std::make_shared<std::set<std::string>>();
+  if (s) int_scalar_reads(*s, int_reads.get());
+  if (e) int_scalar_reads(*e, int_reads.get());
+  o.funs = &fun_defs;
+  o.in_write_array = in_write_array;
+  o.propto = td.propto_context();
   if (udf_depth > 0) {
-    c.call_types =
-        ProgramCompiler::CallTypes{udf_formal_autodiff, udf_autodiff_ctx};
+    o.formal_autodiff = udf_formal_autodiff;
+    o.locals_autodiff = udf_autodiff_ctx;
   }
   for (const std::string& name : names)
     if (const auto found = int_env.find(name); found != int_env.end())
-      c.ints[name] = {found->second};
-  // Data the region reads as a compile-time integer, answered by the
-  // same interpreter that answers a size expression. The region has
-  // already resolved the indices, so what arrives is a literal read of a
-  // data-only value -- nothing here depends on the region's own scope.
-  c.extern_int = [&](const mir::Expr& x, long* out) {
+      o.known_ints[name] = found->second;
+  {
+    // A real scalar whose value lowering knows and the region does not
+    // assign folds in the region, as an integer does.
+    std::vector<std::string> region_assigned;
+    if (s) assigned_names(*s, &region_assigned);
+    const std::set<std::string> reassigned(region_assigned.begin(),
+                                           region_assigned.end());
+    for (const std::string& name : names) {
+      const auto found = scope.find(name);
+      if (found == scope.end() || reassigned.count(name)) continue;
+      const Val& value = found->second;
+      if (value.slot < 0 || value.slot >= (int)g.slots.size() ||
+          !is_scalar(value))
+        continue;
+      const DataMap::Entry* known = observation(value);
+      if (known && !known->is_int && known->r.size() == 1)
+        o.known_reals[name] = known->r[0];
+    }
+  }
+  o.extern_int = [this](const mir::Expr& x, long* out) {
     if (!x.data_only) return false;
     auto evaluated = try_eval_pure(x);
     if (!evaluated || !evaluated->is_int || evaluated->i.size() != 1)
@@ -767,8 +802,19 @@ void Lowering::configure_island_compiler(ProgramCompiler& c,
     *out = evaluated->i[0];
     return true;
   };
-  c.extern_ints = [&](const mir::Expr& x, std::vector<long>* values,
-                      std::vector<int64_t>* dims) {
+  o.extern_real = [this](const mir::Expr& x, double* value) {
+    auto evaluated = try_eval_pure(x);
+    if (!evaluated || evaluated->is_int || evaluated->r.size() != 1)
+      return false;
+    *value = evaluated->r[0];
+    return true;
+  };
+  o.higher_order = [this](const mir::Expr& x, ir::RegionCalls& c,
+                          ir::RegionValue* out) {
+    return region_higher_order(x, c, out);
+  };
+  o.extern_ints = [this](const mir::Expr& x, std::vector<long>* values,
+                         std::vector<int64_t>* dims) {
     if (!x.data_only || x.unsized.depth == 0 ||
         x.unsized.leaf != mir::UnsizedLeaf::Int)
       return false;
@@ -780,188 +826,126 @@ void Lowering::configure_island_compiler(ProgramCompiler& c,
     *dims = evaluated->dims;
     return true;
   };
-  c.extern_real = [&](const mir::Expr& x, double* value) {
-    if (!mir::is_unsized(x, mir::UnsizedLeaf::Real)) return false;
-    auto evaluated = try_eval_pure(x);
-    if (!evaluated || evaluated->is_int || evaluated->r.size() != 1)
-      return false;
-    *value = evaluated->r[0];
-    return true;
-  };
-  c.lower_higher_order = [&](const mir::Expr& x, Range* result) {
-    return lower_program_higher_order(c, x, result);
-  };
-  {
-    std::vector<std::string> region_assigned;
-    if (s) assigned_names(*s, &region_assigned);
-    const std::set<std::string> reassigned(region_assigned.begin(),
-                                           region_assigned.end());
-    for (const std::string& name : names) {
-      const auto found = scope.find(name);
-      if (found == scope.end()) continue;
-      const Val& value = found->second;
-      if (reassigned.count(name) || value.slot < 0 ||
-          value.slot >= (int)g.slots.size() || !is_scalar(value))
-        continue;
-      const DataMap::Entry* known = observation(value);
-      if (known && !known->is_int && known->r.size() == 1)
-        c.known_reals[name] = known->r[0];
+  // Live-ins are read where the island op will go, after every op so far:
+  // a slot that no parameter reaches yet holds data there and takes no
+  // adjoint (mark_live_in_activity).
+  const bool use_activity = !in_write_array && !region_current &&
+                            !debug_env("STANLI_NO_LIVE_IN_ACTIVITY");
+  // The target before the region, reduced once however often lowering
+  // retries.
+  auto target_slot = std::make_shared<int>(-1);
+  o.bind_extern = [this, bound, use_activity, target_slot, int_reads](
+                      const std::string& name, ir::OuterValue* ov) {
+    if (name == ir::kTargetPrefix) {
+      if (in_write_array) return false;
+      if (*target_slot < 0) *target_slot = current_target_slot();
+      const int slot = *target_slot;
+      *ov = ir::OuterValue{};
+      ov->len = 1;
+      ov->static_var = true;
+      ov->active = !use_activity || slot_activity()[(size_t)slot] != 0;
+      if (bound) bound->emplace_back(name, slot);
+      return true;
     }
-  }
-  c.bind_extern = [this, &c, prog, reg](const std::string& name, Range* r) {
+    if (name.rfind(ir::kEmptyStatusPrefix, 0) == 0) {
+      const auto found =
+          empty_status_slots.find(name.substr(ir::kEmptyStatusPrefix.size()));
+      if (found == empty_status_slots.end()) return false;
+      *ov = ir::OuterValue{};
+      ov->len = 1;
+      ov->static_var = false;
+      ov->active = false;
+      if (bound) bound->emplace_back(name, found->second);
+      return true;
+    }
     auto sc = scope.find(name);
     int slot = sc != scope.end() ? sc->second.slot : env_slot(name);
     if (slot < 0) slot = uninitialized_decl_slot(name);
     if (slot < 0) return false;
-    const int64_t len = g.slots[slot].len;
-    r->reg = c.alloc((int)len);
-    r->len = (int)len;
-    const SlotInfo& si = scope.at(name).si;
-    r->rows = si.rows;
-    r->cols = si.cols;
-    r->kind = si.kind;
+    const auto bound_val = scope.find(name);
+    if (bound_val == scope.end()) return false;
+    const Val& value = bound_val->second;
+    const SlotInfo& si = value.si;
+    ov->len = g.slots[(size_t)slot].len;
+    ov->kind = si.kind;
+    ov->rows = si.rows;
+    ov->cols = si.cols;
     if (is_array(si)) {
       const ArrayShape& arr = array_shape(si);
-      r->dims = arr.dims;
-      r->leaf = arr.leaf;
+      ov->dims = arr.dims;
+      ov->leaf = arr.leaf;
     }
-    if (len > 0) {
-      prog->ins.push_back(IslandProg::LiveIn{r->reg, (int)len});
-      reg->in_slots.push_back(slot);
-    }
-    if (const auto dl = decls.find(name);
-        dl != decls.end() && dl->second.sized_by_region)
-      c.region_sized.insert(name);
+    // A local declared real stays real even when a literal of integers
+    // initialized it; otherwise the observed value decides.
+    bool is_int =
+        int_locals.count(name) != 0 ||
+        (int_reads->count(name) && ov->len == 1 && ov->kind == ViewKind::Flat);
+    const auto dl = decls.find(name);
+    const bool real_local = dl != decls.end() && dl->second.real_typed &&
+                            !prepared_names.count(name);
+    if (dl != decls.end()) is_int = is_int || dl->second.int_array;
+    if (const DataMap::Entry* known = observation(value); known && !real_local)
+      is_int = is_int || known->is_int;
+    ov->is_int = is_int;
+    ov->static_var = value.autodiff;
+    ov->active = !in_write_array &&
+                 (!use_activity || slot_activity()[(size_t)slot] != 0);
+    if (bound) bound->emplace_back(name, slot);
     return true;
   };
-  c.bind_empty_status = [this, &c, prog, reg](const std::string& name,
-                                              int* status) {
-    const auto found = empty_status_slots.find(name);
-    if (found == empty_status_slots.end()) return false;
-    *status = c.alloc(1);
-    prog->ins.push_back(IslandProg::LiveIn{*status, 1});
-    reg->in_slots.push_back(found->second);
-    return true;
-  };
-  // A container that comes into the region empty, or with the empty status
-  // of an earlier region, is bound before the region's first branch, so
-  // that every path through the region knows it.
-  for (const std::string& name : names) {
-    const auto bound = scope.find(name);
-    if (bound == scope.end() || bound->second.slot < 0 || c.reals.count(name) ||
-        c.ints.count(name) ||
-        (!empty_status_slots.count(name) &&
-         g.slots[bound->second.slot].len != 0))
-      continue;
-    Range r;
-    if (c.bind_outer(name, &r)) {
-      c.reals[name] = r;
-      c.extern_bound.insert(name);
-    }
-  }
-}
-// A pass whose program is already longer than max_code skips gen_adjoint,
-// which keeps every forward instruction and so could only make it longer.
-// Without copy propagation a program can come out shorter, and whether that
-// pass runs depends on the first pass's adjoint, so both adjoints are skipped
-// only when both programs are too long; otherwise the passes run as before.
-void Lowering::finalize_island_program(IslandProg& prog, bool native,
-                                       bool keep_every_clear,
-                                       bool propagate_copies, size_t max_code,
-                                       int64_t* adjoints,
-                                       bool copies_across_checks) {
-  if (propagate_copies && native) {
-    const IslandProg before = prog;
-    finalize_island_program_once(prog, native, keep_every_clear, true, max_code,
-                                 adjoints, copies_across_checks);
-    if (prog.native_adj) return;
-    if (prog.code.size() > max_code) {
-      IslandProg plain = before;
-      finalize_island_program_once(plain, native, keep_every_clear, false,
-                                   max_code, adjoints, false);
-      if (plain.code.size() > max_code) {
-        static_cast<IslandProg&>(prog) = std::move(plain);
-        return;
+  for (const std::string& name : names)
+    if (empty_status_slots.count(name)) o.empty_status_in.insert(name);
+  if (s) {
+    std::vector<std::string> pre;
+    outer_assigned_names(*s, &pre);
+    for (const std::string& name : pre) {
+      if (scope.count(name) || int_locals.count(name)) continue;
+      const auto dl = decls.find(name);
+      if (dl == decls.end()) continue;
+      ir::OuterValue ov;
+      ov.len = dl->second.len;
+      ov.kind = dl->second.si.kind;
+      ov.rows = dl->second.si.rows;
+      ov.cols = dl->second.si.cols;
+      if (is_array(dl->second.si)) {
+        const ArrayShape& arr = array_shape(dl->second.si);
+        ov.dims = arr.dims;
+        ov.leaf = arr.leaf;
       }
-      static_cast<IslandProg&>(prog) = before;
-      finalize_island_program_once(prog, native, keep_every_clear, true,
-                                   std::numeric_limits<size_t>::max(), adjoints,
-                                   copies_across_checks);
-      if (!prog.native_adj) static_cast<IslandProg&>(prog) = std::move(plain);
-      return;
+      ov.is_int = dl->second.int_array;
+      ov.static_var = dl->second.autodiff;
+      if (dl->second.deferred_shape) {
+        // No size yet: an empty value of the declared kind, which the
+        // region's first whole assignment sizes.
+        const mir::UnsizedView view = dl->second.unsized;
+        const ViewKind leaf =
+            view.leaf == mir::UnsizedLeaf::Vector      ? ViewKind::Vector
+            : view.leaf == mir::UnsizedLeaf::RowVector ? ViewKind::RowVector
+            : view.leaf == mir::UnsizedLeaf::Matrix    ? ViewKind::Matrix
+                                                       : ViewKind::Flat;
+        const size_t leaf_rank = leaf == ViewKind::Matrix ? 2
+                                 : leaf == ViewKind::Flat ? 0
+                                                          : 1;
+        if (view.depth > 0 || leaf != ViewKind::Flat) {
+          ov = ir::OuterValue{};
+          ov.len = 0;
+          ov.kind = view.depth > 0 ? ViewKind::Array : leaf;
+          ov.leaf = view.depth > 0 ? leaf : ViewKind::Flat;
+          if (view.depth > 0) ov.dims.assign(view.depth + leaf_rank, 0);
+          ov.is_int = view.leaf == mir::UnsizedLeaf::Int;
+          ov.static_var = dl->second.autodiff;
+        }
+        o.deferred_outer.insert(name);
+      } else if (ov.len == 0 && ov.kind != ViewKind::Flat) {
+        // An empty container: stan::model::assign checks sizes only when
+        // the destination is not empty, so the region's first whole
+        // assignment gives it a shape here too.
+        o.deferred_outer.insert(name);
+      }
+      o.undeclared_outer[name] = ov;
     }
-    static_cast<IslandProg&>(prog) = before;
   }
-  finalize_island_program_once(prog, native, keep_every_clear, false, max_code,
-                               adjoints, false);
-}
-void Lowering::finalize_island_program_once(IslandProg& prog, bool native,
-                                            bool keep_every_clear,
-                                            bool propagate_copies,
-                                            size_t max_code, int64_t* adjoints,
-                                            bool copies_across_checks) {
-  // Forward-only branches can record the executed path for generated
-  // adjoints. Unsupported derivatives and loops retain the replay.
-  // The register compactor's liveness analysis is straight-line (with
-  // forward branches as barriers).  A while adds a back edge, so retaining
-  // the uncompact program is the correctness-first choice: a state register
-  // written in one iteration is necessarily live at the next head.
-  bool has_back_edge = false;
-  bool has_unmodelled_ranges = false;
-  // Copy propagation also sees the spans of a few opcodes without an
-  // adjoint, such as REJECT and EXTREMA_RANGE (program_copy_modelled). With
-  // copies_across_checks, a guard then does not turn it off for the
-  // statements that share its island.
-  bool has_unmodelled_copy_ranges = false;
-  for (size_t pc = 0; pc < prog.code.size(); ++pc) {
-    const Program::Instr& instr = prog.code[pc];
-    const bool jump = instr.code == Program::JZ || instr.code == Program::JMP;
-    if (!jump && program_code_spec(instr.code).has(kProgramNoAdjoint)) {
-      has_unmodelled_ranges = true;
-      if (!copies_across_checks || !program_copy_modelled(instr.code))
-        has_unmodelled_copy_ranges = true;
-    }
-    if (jump && instr.dst <= static_cast<int>(pc)) has_back_edge = true;
-  }
-  if (propagate_copies && !has_back_edge && !has_unmodelled_copy_ranges) {
-    std::vector<std::pair<int, int>> seeded;
-    for (const auto& input : prog.ins)
-      seeded.emplace_back(input.reg, input.len);
-    propagate_program_copies(prog, seeded);
-  }
-  if (!has_back_edge && !has_unmodelled_ranges)
-    elide_acyclic_program_constants(prog);
-  // Narrow input windows before register compaction. Otherwise an unused
-  // vector prefix/suffix is pinned by the seed range and survives in every
-  // invocation's scratch. Offsets stay relative to the graph descriptor;
-  // emit_island adds any descriptor-packing offset later.
-  std::vector<std::pair<int, int>> input_ranges;
-  for (const auto& input : prog.ins)
-    input_ranges.emplace_back(input.reg, input.len);
-  const auto used_inputs = used_program_inputs(prog, input_ranges);
-  for (size_t k = 0; k < prog.ins.size(); ++k) {
-    auto& input = prog.ins[k];
-    input.offset += used_inputs[k].first - input.reg;
-    input.reg = used_inputs[k].first;
-    input.len = used_inputs[k].second;
-  }
-  // The straight-line compactor derives every range width from Instr::len.
-  // Structured matrix calls use that field for the result width while
-  // their operands can have different widths, so retain the original
-  // register numbering until those instructions carry explicit spans.
-  if (!has_back_edge && !has_unmodelled_ranges) compact_island(prog);
-  if (has_back_edge) {
-    sink_program_fills(prog);
-    elide_program_dead_constants(prog);
-  }
-  if (prog.code.size() > max_code) {
-    prog.native_adj = false;
-    return;
-  }
-  if (native && adjoints) ++*adjoints;
-  // Generated quantities have no backward consumer.
-  prog.native_adj = native && gen_adjoint(prog, keep_every_clear) &&
-                    !debug_env("STANLI_NO_NATIVE_ADJ");
+  return o;
 }
 const std::vector<char>& Lowering::slot_activity() {
   if (swept_activity_ops > g.ops.size()) {
@@ -981,231 +965,113 @@ const std::vector<char>& Lowering::slot_activity() {
   }
   return swept_slot_active;
 }
-void Lowering::mark_live_in_activity(IslandProg& prog,
-                                     const std::vector<int>& in_slots) {
-  if (in_write_array || region_current || prog.ins.size() != in_slots.size() ||
-      debug_env("STANLI_NO_LIVE_IN_ACTIVITY"))
-    return;
-  const std::vector<char>& active = slot_activity();
-  for (size_t k = 0; k < in_slots.size(); ++k)
-    prog.ins[k].active = active[(size_t)in_slots[k]] != 0;
-}
-// Compile `s` (a statement region) or `e` (a ternary) into a program.
+// Compile `s` (a statement region) or `e` (a ternary) into a StanLIR
+// program (stanlir_lower_mir.hpp).
 void Lowering::lower_island(const mir::Stmt* s, const mir::Expr* e,
-                            IslandRegion* reg, Range* expr_out,
-                            std::shared_ptr<IslandProg>* prog_out,
-                            bool copies_across_checks) {
-  auto prog = std::make_shared<IslandProg>();
-  ProgramCompiler c{*prog, fun_defs};
-  c.in_write_array = in_write_array;
-  c.checked_region = s;
-  // Non-returning statement calls may print or reject. A register program
-  // would replay them during reverse mode, so ProgramCompiler refuses them
-  // until necessity islands have an execute-once effect path.
+                            IslandRegion* reg, ir::OuterValue* expr_out,
+                            std::shared_ptr<SlrIsland>* prog_out) {
   std::set<std::string> names;
   if (s) mir::collect_names(*s, &names);
   if (e) mir::collect_names(*e, &names);
-  configure_island_compiler(c, *prog, *reg, names, s);
-  if (!in_write_array) {
-    c.bind_target = [&](Range* r) {
-      const int slot = current_target_slot();
-      r->reg = c.alloc(1);
-      r->len = 1;
-      prog->ins.push_back(IslandProg::LiveIn{r->reg, 1});
-      reg->in_slots.push_back(slot);
-      return true;
-    };
+  std::vector<std::pair<std::string, int>> bound;
+  const ir::MirIslandOptions options = island_options(names, s, &bound, e);
+  ir::LowerResult r = ir::lower_mir_island(s, e, options);
+  if (!r.ok) fail("runtime-control region: " + r.why, s ? s->raw : e->raw);
+  const std::map<std::string, int> slot_of(bound.begin(), bound.end());
+  auto island = std::make_shared<SlrIsland>();
+  island->program = r.program;
+  const ir::StanLirProgram& program = *r.program;
+  for (size_t k = 0; k < program.ins.size(); ++k) {
+    const ir::LiveIn& in = program.ins[k];
+    const int64_t offset = k < r.in_offsets.size() ? r.in_offsets[k] : 0;
+    const bool window = k < r.in_windowed.size() && r.in_windowed[k];
+    const auto found = slot_of.find(in.name);
+    if (found == slot_of.end())
+      fail("runtime-control region: live-in " + in.name + " has no slot",
+           s ? s->raw : e->raw);
+    if (window ? g.slots[(size_t)found->second].len < offset + in.len
+               : g.slots[(size_t)found->second].len != in.len)
+      fail("runtime-control region: live-in " + in.name +
+               " does not match its slot",
+           s ? s->raw : e->raw);
+    island->ins.push_back(SlrIsland::Input{0, offset, in.len});
+    reg->in_slots.push_back(found->second);
   }
-  std::set<std::string> outer_names, outer_int_names;
-  // `target +=` inside the region accumulates into a register of its
-  // own, seeded to zero, and the total leaves as one more live-out that
-  // lowering registers as a target term. A `~` statement cannot go here
-  // (its dropped constants depend on argument types the program binds
-  // uniformly), and stanc lowers `~` to TargetPE with the propto form
-  // already chosen, so the compiler refuses what it cannot reproduce.
-  int target_reg = -1;
   if (s) {
-    target_reg = c.alloc(1);
-    const double zero = 0.0;
-    c.emit_const(target_reg, &zero, 1);
-    c.target_reg = target_reg;
-  }
-  // The names the statement assigns that it does not declare itself.
-  std::vector<std::string> pre;
-  // The integers among them that leave the region folded, not as live-outs.
-  std::set<std::string> folded_out;
-  if (s) outer_assigned_names(*s, &pre);
-  try {
-    if (s) {
-      // A local declared before the region but never assigned has no
-      // slot yet (lowering makes one on first assignment), so there is
-      // no outside value to read: the region declares it itself. Stan
-      // initializes a local to NaN, and an arm that does not assign it
-      // has to leave it that way.
-      for (const std::string& name : pre) {
-        if (scope.count(name) || decls.count(name)) outer_names.insert(name);
-        if (int_locals.count(name)) outer_int_names.insert(name);
+    for (size_t k = 0; k < program.outs.size(); ++k) {
+      const std::string& name = program.outs[k].name;
+      if (name.rfind(ir::kEmptyStatusPrefix, 0) == 0) {
+        reg->empty_status_names.push_back(
+            name.substr(ir::kEmptyStatusPrefix.size()));
+        continue;
       }
-      for (const std::string& name : pre) {
-        if (scope.count(name) || int_locals.count(name)) continue;
-        auto dl = decls.find(name);
-        if (dl == decls.end()) continue;
-        Range view;
-        view.rows = dl->second.si.rows;
-        view.cols = dl->second.si.cols;
-        view.kind = dl->second.si.kind;
-        if (is_array(dl->second.si)) {
-          const ArrayShape& arr = array_shape(dl->second.si);
-          view.dims = arr.dims;
-          view.leaf = arr.leaf;
-        }
-        const double fill =
-            dl->second.int_array
-                ? static_cast<double>(std::numeric_limits<int>::min())
-                : std::numeric_limits<double>::quiet_NaN();
-        c.declare(name, (int)dl->second.len, view, fill);
-      }
-      c.stmt(*s);
-      std::vector<std::string> assigned;
-      outer_assigned_names(*s, &assigned);
-      for (const std::string& name : assigned) {
-        const bool is_outer_int = outer_int_names.count(name) != 0;
-        if (!outer_names.count(name) && !is_outer_int) continue;
-        auto it = c.reals.find(name);
-        if (it == c.reals.end()) continue;
-        reg->out_names.push_back(name);
-        reg->out_is_int.push_back(is_outer_int);
-        reg->out_views.push_back(it->second);
-        for (int k = 0; k < it->second.len; ++k)
-          prog->out_regs.push_back(it->second.reg + k);
-      }
-      if (has_target_pe(*s)) {
-        reg->has_target = true;
-        prog->out_regs.push_back(target_reg);
-      }
-      for (size_t k = 0; k < reg->out_names.size(); ++k) {
-        if (reg->out_is_int[k] || !c.may_be_empty(reg->out_names[k])) continue;
-        reg->out_empty_status.push_back(k);
-        prog->out_regs.push_back(c.empty_status_register(reg->out_names[k]));
-      }
-      // An integer the region folded is one this lowering holds a copy
-      // of, and the copy is a compile-time constant every later size,
-      // index and read would keep using. The region compiler folds only
-      // what certainly happens, so the value it ends with is the one
-      // every path through the region leaves behind. Nothing carries an
-      // integer out of the program itself: a live-out is a register, and
-      // registers hold doubles.
-      for (const std::string& name : assigned) {
-        auto folded = c.ints.find(name);
-        auto held = int_env.find(name);
-        if (folded != c.ints.end() && folded->second.size() == 1 &&
-            held != int_env.end()) {
-          held->second = folded->second[0];
-          folded_out.insert(name);
-        }
-      }
-    } else {
-      *expr_out = c.expr(*e);
-      for (int k = 0; k < expr_out->len; ++k)
-        prog->out_regs.push_back(expr_out->reg + k);
+      reg->out_names.push_back(program.outs[k].name);
+      reg->out_is_int.push_back(program.outs[k].is_int &&
+                                int_locals.count(program.outs[k].name));
+      reg->out_views.push_back(r.out_views[k]);
     }
-    c.finish();
-  } catch (Bail& b) {
-    fail("runtime-control region: " + b.why, s ? s->raw : e->raw);
-  }
-  // No live-out register is legitimate when the region found live-outs
-  // and every one of them is zero-width: the data made the values empty,
-  // as `matrix[0, 0]` from a dimension table does, so there is nothing
-  // for the program to carry out. Finding no live-out at all is the
-  // mistake this catches -- a region that lost what it was to produce --
-  // unless the region's entire purpose was a conditional effect: that has
-  // no data output by design, its value being the output or exception.
-  // A statement that assigns nothing outside itself has nothing to lose.
-  // Neither does one whose outer writes all leave as folded integers or
-  // were never compiled, as in a loop that runs no times. It still runs,
-  // because its checks can reject.
-  reg->has_effect = island_has_effect(*prog);
-  const bool loses_assignment =
-      std::any_of(pre.begin(), pre.end(), [&](const std::string& name) {
-        return (c.reals.count(name) || c.ints.count(name)) &&
-               !folded_out.count(name);
-      });
-  if (prog->out_regs.empty() && !(e && expr_out->len == 0) &&
-      (s == nullptr || (reg->out_names.empty() && loses_assignment)) &&
-      !reg->has_effect)
-    fail("runtime-control region produces nothing", s ? s->raw : e->raw);
-  // The live-ins are read where the island op will go, after every op so
-  // far, so a slot that no parameter reaches yet holds data there. Stan
-  // holds such a value as a double, so it takes no adjoint, and dropping
-  // its adjoint code moves no op and changes no other adjoint.
-  mark_live_in_activity(*prog, reg->in_slots);
-  finalize_island_program(*prog, !in_write_array, false, true,
-                          std::numeric_limits<size_t>::max(), nullptr,
-                          copies_across_checks);
-  *prog_out = std::move(prog);
-}
-std::vector<int> Lowering::pack_island_inputs(IslandProg& prog,
-                                              std::vector<int> inputs) {
-  if (inputs.size() <= 6) {
-    for (size_t k = 0; k < inputs.size(); ++k) {
-      prog.ins[k].input = (int)k;
+    // An integer the region folded is one this lowering holds a copy of,
+    // and the copy is a compile-time constant every later size, index and
+    // read keeps using. The lowerer folds only a value that every path
+    // through the region leaves behind.
+    for (const auto& [name, value] : r.folded_ints) {
+      auto held = int_env.find(name);
+      if (held != int_env.end()) held->second = value;
     }
+    island->target_out = program.has_target;
+    reg->has_target = program.has_target;
   } else {
-    // Op::in is deliberately compact. Pack just enough leading live-ins
-    // to leave five ordinary descriptors; the program's LiveIn records
-    // retain the individual register ranges and point into the packed one.
-    const size_t packed_count = inputs.size() - 5;
-    for (size_t k = 0; k < packed_count; ++k) {
-      auto& input = prog.ins[k];
-      if (input.len == 0 || input.len == g.slots[inputs[k]].len) continue;
-      inputs[k] = emit_raw(input.len == 1 ? OP_INDEX : OP_SLICE, {inputs[k]},
-                           input.len, {}, {input.offset})
-                      .slot;
-      input.offset = 0;
-    }
-    int packed = inputs[0];
-    int64_t packed_len = g.slots[packed].len;
-    for (size_t k = 1; k < packed_count; ++k) {
-      packed_len += g.slots[inputs[k]].len;
-      packed = emit_raw(OP_CONCAT2, {packed, inputs[k]}, packed_len, {}).slot;
-    }
-    int offset = 0;
-    for (size_t k = 0; k < packed_count; ++k) {
-      prog.ins[k].input = 0;
-      prog.ins[k].offset += offset;
-      offset += g.slots[inputs[k]].len;
-    }
-    std::vector<int> compact{packed};
-    for (size_t k = packed_count; k < inputs.size(); ++k) {
-      prog.ins[k].input = (int)compact.size();
-      compact.push_back(inputs[k]);
-    }
-    inputs = std::move(compact);
+    *expr_out = r.out_views.at(0);
   }
-  return inputs;
+  reg->has_effect = island_has_effect(*island);
+  *prog_out = std::move(island);
+}
+std::vector<int> Lowering::pack_island_inputs(SlrIsland& island,
+                                              std::vector<int> inputs) {
+  // An input's offset starts as its window in its own slot.
+  if (inputs.size() <= 6) {
+    for (size_t k = 0; k < inputs.size(); ++k) island.ins[k].input = (int)k;
+    return inputs;
+  }
+  // Op::in is deliberately compact. Pack just enough leading live-ins to
+  // leave five ordinary descriptors; the island's inputs point into the
+  // packed one.
+  const size_t packed_count = inputs.size() - 5;
+  int packed = inputs[0];
+  int64_t packed_len = g.slots[packed].len;
+  for (size_t k = 1; k < packed_count; ++k) {
+    packed_len += g.slots[inputs[k]].len;
+    packed = emit_raw(OP_CONCAT2, {packed, inputs[k]}, packed_len, {}).slot;
+  }
+  int64_t offset = 0;
+  for (size_t k = 0; k < packed_count; ++k) {
+    island.ins[k].input = 0;
+    island.ins[k].offset += offset;
+    offset += g.slots[inputs[k]].len;
+  }
+  std::vector<int> compact{packed};
+  for (size_t k = packed_count; k < inputs.size(); ++k) {
+    island.ins[k].input = (int)compact.size();
+    compact.push_back(inputs[k]);
+  }
+  return compact;
 }
 // The OP_ISLAND for a compiled region, plus one extraction per live-out.
-void Lowering::emit_island(const std::shared_ptr<IslandProg>& prog,
+void Lowering::emit_island(const std::shared_ptr<SlrIsland>& island,
                            const IslandRegion& reg,
                            const std::vector<int>& out_lens,
-                           std::vector<int>* out_slots) {
+                           std::vector<int>* out_slots, uint16_t opcode) {
   int64_t packed = 0;
   for (int len : out_lens) packed += len;
   Op is;
-  is.opcode = OP_ISLAND;
-  std::vector<int> inputs = pack_island_inputs(*prog, reg.in_slots);
+  is.opcode = opcode;
+  std::vector<int> inputs = pack_island_inputs(*island, reg.in_slots);
   for (int slot : inputs) prep.island_inputs += g.slots[slot].len;
-  if (!prog->native_adj) {
-    std::vector<std::pair<int, int>> input_ranges;
-    for (const auto& input : prog->ins)
-      input_ranges.emplace_back(input.reg, input.len);
-    prog->replay_initialized = program_initializes_reads(*prog, input_ranges);
-  }
   is.n_in = (int)inputs.size();
   for (int k = 0; k < is.n_in; ++k) is.in[k] = inputs[k];
   is.out = add_slot(packed, false);
-  is.udata = prog.get();
-  g.udata_pool.push_back(prog);
+  is.udata = island.get();
+  g.udata_pool.push_back(island);
   g.ops.push_back(is);
   // A single nonempty live-out already occupies this entire fresh slot.
   // Keep it distinct from all live-ins, but avoid an identity extraction.
@@ -1229,48 +1095,46 @@ void Lowering::lower_runtime_ifelse(const mir::Stmt& s) {
   if (s.kind == mir::Stmt::IfElse && has_loop_control(s))
     throw LoopControlInBranch{};
   IslandRegion reg;
-  std::shared_ptr<IslandProg> prog;
-  Range ignored;
-  lower_island(&s, nullptr, &reg, &ignored, &prog);
+  std::shared_ptr<SlrIsland> island;
+  ir::OuterValue ignored;
+  lower_island(&s, nullptr, &reg, &ignored, &island);
   if (wa_trial_armed && &s != wa_trial_loop) {
     int64_t width = 0;
     for (int slot : reg.in_slots) width += g.slots[slot].len;
     if (width > kWideTripIsland) throw WideTripIsland{};
   }
-  if (runtime_island_log) runtime_island_log->push_back({&s, prog, reg, false});
-  commit_island_region(prog, reg);
+  commit_island_region(island, reg);
 }
-void Lowering::commit_island_region(const std::shared_ptr<IslandProg>& prog,
+SlotInfo Lowering::outer_view_info(const ir::OuterValue& v) {
+  if (v.kind == ViewKind::Array) return array_view(v.dims, v.leaf);
+  SlotInfo si;
+  si.rows = v.rows;
+  si.cols = v.cols;
+  si.kind = v.kind;
+  return si;
+}
+void Lowering::commit_island_region(const std::shared_ptr<SlrIsland>& island,
                                     const IslandRegion& reg) {
-  // Widths come from the region compiler's own registers: they are what
-  // out_regs packs, and they already reflect a zero-size declaration the
-  // region's assignment sized.
   std::vector<int> out_lens;
-  for (const Range& v : reg.out_views) out_lens.push_back(v.len);
+  int64_t total = 0;
+  for (const ir::OuterValue& v : reg.out_views) {
+    out_lens.push_back((int)v.len);
+    total += v.len;
+  }
+  out_lens.insert(out_lens.end(), reg.empty_status_names.size(), 1);
+  total += (int64_t)reg.empty_status_names.size();
   if (reg.has_target) out_lens.push_back(1);
-  out_lens.insert(out_lens.end(), reg.out_empty_status.size(), 1);
-  const auto region_view = [&](size_t k) {
-    const Range& out_view = reg.out_views[k];
-    if (out_view.kind == ViewKind::Array)
-      return array_view(out_view.dims, out_view.leaf);
-    SlotInfo si;
-    si.rows = out_view.rows;
-    si.cols = out_view.cols;
-    si.kind = out_view.kind;
-    return si;
-  };
   // Nothing to carry out and no target to accumulate: every live-out is
-  // zero-width, so the region has no observable effect and its values
-  // keep the empty shape they already have outside. A `target +=` would
-  // have put its own register here, so this cannot drop one -- and a
-  // print()/reject() have no live-out by design, so it cannot either.
-  // An unsized local that the region assigned only empty values still
-  // takes their shape, so a later read sees an empty container.
-  if (prog->out_regs.empty() && !reg.out_names.empty() && !reg.has_effect) {
+  // zero-width, so the region has no observable effect and its values keep
+  // the empty shape they already have outside. An unsized local that the
+  // region assigned only empty values still takes their shape, so a later
+  // read sees an empty container.
+  if (total == 0 && !reg.has_target && !reg.out_names.empty() &&
+      !reg.has_effect) {
     for (size_t k = 0; k < reg.out_names.size(); ++k) {
       auto dl = decls.find(reg.out_names[k]);
       if (dl != decls.end() && dl->second.deferred_shape) {
-        dl->second.si = region_view(k);
+        dl->second.si = outer_view_info(reg.out_views[k]);
         dl->second.deferred_shape = false;
         dl->second.sized_by_region = true;
       }
@@ -1278,19 +1142,16 @@ void Lowering::commit_island_region(const std::shared_ptr<IslandProg>& prog,
     return;
   }
   std::vector<int> out_slots;
-  emit_island(prog, reg, out_lens, &out_slots);
-  if (runtime_island_log && !runtime_island_log->empty() &&
-      runtime_island_log->back().prog == prog)
-    runtime_island_log->back().emitted = true;
+  emit_island(island, reg, out_lens, &out_slots);
   // Later statements read the island's results, not the old values.
   for (size_t k = 0; k < reg.out_names.size(); ++k) {
     const std::string& name = reg.out_names[k];
     SlotInfo si;
     if (reg.out_is_int[k]) {
-      // This local was an SInt before the loop.  Its loop-carried value is
-      // now a register-program result; retain the UInt type but make it a
-      // graph-local runtime value so later branches and scalar reads use
-      // the value the loop actually produced.
+      // This local was an SInt before the region. Its value is now a
+      // program result; retain the UInt type but make it a graph-local
+      // runtime value so later branches and scalar reads use the value the
+      // region actually produced.
       si = view_of(mir::UnsizedView{0, mir::UnsizedLeaf::Int});
       si.param_free = false;
       scope[name] = Val{out_slots[k], false, si};
@@ -1314,8 +1175,8 @@ void Lowering::commit_island_region(const std::shared_ptr<IslandProg>& prog,
     }
     if (!shaped_outside) {
       // The outside declaration was zero-size, which Stan's assignment
-      // resizes; the region's registers carry the real shape.
-      si = region_view(k);
+      // resizes; the region's view carries the real shape.
+      si = outer_view_info(reg.out_views[k]);
       auto dl = decls.find(name);
       if (dl != decls.end()) {
         dl->second.len = reg.out_views[k].len;
@@ -1333,492 +1194,39 @@ void Lowering::commit_island_region(const std::shared_ptr<IslandProg>& prog,
   }
   for (const std::string& name : reg.out_names) empty_status_slots.erase(name);
   size_t next = reg.out_views.size();
-  if (reg.has_target) push_target_term(out_slots[next++]);
-  for (size_t k : reg.out_empty_status)
-    empty_status_slots[reg.out_names[k]] = out_slots[next++];
-}
-namespace {
-
-// Whether the merged island's generated adjoint is the separate islands'
-// adjoints, last statement first, instruction for instruction: the same
-// opcode and immediates, cells and value registers related by one map,
-// segments at the corresponding places, and the same live-out cells. Two
-// statements share a merged cell or register only where both are the same
-// element of a live-in slot. The merged program can be finalized with other
-// passes than a statement alone (a reject gates constant removal and
-// compaction, and, unless the merged lowering asks for copies_across_checks,
-// copy propagation), and this check is what proves that it was not changed
-// by that.
-class AdjointCorrespondence {
- public:
-  // Slots numbered from `fresh` on were created by the lowering itself (a
-  // data value is materialized on first use), so the separate and the
-  // merged lowering number them differently; they are matched one to one.
-  AdjointCorrespondence(const IslandProg& merged,
-                        const std::vector<int>& merged_slots, int fresh)
-      : merged_(merged),
-        fresh_(fresh),
-        why_(),
-        cell_owner_((size_t)merged.adj.n_regs, -1),
-        reg_owner_((size_t)merged.n_regs, -1),
-        merged_cell_in_(live_in_cells(merged, merged_slots)),
-        merged_reg_in_(live_in_regs(merged, merged_slots)) {}
-
-  // Piece `k` is the statement's own program; its code must follow next.
-  bool add_piece(int k, const IslandProg& piece,
-                 const std::vector<int>& piece_slots) {
-    const AdjProgram& a = piece.adj;
-    const AdjProgram& m = merged_.adj;
-    if (a.empty() || !piece.calls.empty())
-      return fail("a statement has no adjoint or has a call");
-    std::vector<int> cells((size_t)a.n_regs, -1),
-        regs((size_t)piece.n_regs, -1);
-    const auto cell_in = live_in_cells(piece, piece_slots);
-    const auto reg_in = live_in_regs(piece, piece_slots);
-    const auto bind = [&](std::vector<int>& map, std::vector<int>& owner,
-                          const std::vector<std::pair<int, int>>& from_in,
-                          const std::vector<std::pair<int, int>>& to_in, int x,
-                          int y, int width) {
-      for (int i = 0; i < width; ++i) {
-        const int u = x + i, v = y + i;
-        if (u < 0 || v < 0 || (size_t)u >= map.size() ||
-            (size_t)v >= owner.size())
-          return fail("register out of range");
-        if (map[(size_t)u] >= 0) {
-          if (map[(size_t)u] != v) return fail("inconsistent map");
-          continue;
-        }
-        // A live-in element maps to the same element of the same slot.
-        if (!same_element(from_in[(size_t)u], to_in[(size_t)v]))
-          return fail("live-in element differs");
-        const bool live_in = from_in[(size_t)u].first >= 0;
-        // Within one statement the map is one to one; across statements
-        // only a live-in element is shared.
-        if (owner[(size_t)v] >= 0 && (owner[(size_t)v] == k || !live_in))
-          return fail("two cells share a merged cell");
-        map[(size_t)u] = v;
-        owner[(size_t)v] = k;
-      }
-      return true;
-    };
-    const auto cell = [&](int x, int y, int width) {
-      return bind(cells, cell_owner_, cell_in, merged_cell_in_, x, y, width);
-    };
-    const auto reg = [&](int x, int y, int width) {
-      return bind(regs, reg_owner_, reg_in, merged_reg_in_, x, y, width);
-    };
-    const int begin = pos_;
-    for (const AdjInstr& A : a.code) {
-      if ((size_t)pos_ >= m.code.size())
-        return fail("merged adjoint is shorter");
-      const AdjInstr& B = m.code[(size_t)pos_++];
-      if (A.code != B.code || A.len != B.len || A.mask != B.mask ||
-          A.sub != B.sub || A.bcast != B.bcast || A.code == Program::CALL)
-        return fail("instruction differs");
-      int width[4] = {0, 0, 0, 0};  // dst, a, b, c
-      if (!field_widths(A, width)) return fail("unknown field widths");
-      const int xa[4] = {A.dst, A.a, A.b, A.c}, xb[4] = {B.dst, B.a, B.b, B.c};
-      const int va[4] = {A.vd, A.va, A.vb, A.vc},
-                vb[4] = {B.vd, B.va, B.vb, B.vc};
-      for (int f = 0; f < 4; ++f) {
-        if (width[f] == 0) {
-          // EXTREMA_RANGE keeps immediates in b and c.
-          if (A.code == Program::EXTREMA_RANGE && f > 1 && xa[f] != xb[f])
-            return fail("immediate differs");
-          continue;
-        }
-        if (!cell(xa[f], xb[f], width[f]) || !reg(va[f], vb[f], width[f]))
-          return false;  // bind said why
-      }
-    }
-    // Segments at the corresponding places. A statement without control
-    // runs its whole adjoint; inside the merged program that is one block.
-    if (a.segments.empty()) {
-      if (pos_ > begin) expected_.push_back({k, {begin, pos_}});
-    } else {
-      for (const auto& seg : a.segments)
-        expected_.push_back({k, {seg.begin + begin, seg.end + begin}});
-    }
-    pieces_.push_back({&piece, std::move(cells), std::move(regs)});
-    return true;
-  }
-
-  const std::string& why() const { return why_; }
-  bool fail(const char* why) const {
-    why_ = why;
-    return false;
-  }
-
-  // After every piece: nothing left over, the segments in forward order,
-  // and the last statement's live-outs on the merged live-out cells.
-  bool finish(const IslandProg& last) const {
-    const AdjProgram& m = merged_.adj;
-    if ((size_t)pos_ != m.code.size() || pieces_.empty())
-      return fail("merged adjoint is longer");
-    // Forward order is statement order, which is the reverse of the order
-    // the pieces were added in (last statement first).
-    std::vector<AdjProgram::Segment> want;
-    for (size_t k = pieces_.size(); k-- > 0;)
-      for (const auto& e : expected_)
-        if ((size_t)e.first == k) want.push_back(e.second);
-    if (m.segments.empty()) {
-      if (want.size() > 1) return fail("segments differ");
-      if (want.size() == 1 && !(want[0].begin == 0 && want[0].end == pos_))
-        return fail("segments differ");
-    } else {
-      if (want.size() != m.segments.size())
-        return fail("segment count differs");
-      for (size_t s = 0; s < want.size(); ++s)
-        if (want[s].begin != m.segments[s].begin ||
-            want[s].end != m.segments[s].end)
-          return fail("segments differ");
-    }
-    const Piece& p = pieces_.front();
-    if (last.out_regs.size() != merged_.out_regs.size())
-      return fail("live-out count differs");
-    for (size_t q = 0; q < last.out_regs.size(); ++q) {
-      const int cell =
-          p.cells[(size_t)last.adj.adj_reg[(size_t)last.out_regs[q]]];
-      const int want_cell = m.adj_reg[(size_t)merged_.out_regs[q]];
-      if (cell >= 0 && cell != want_cell) return fail("live-out cell differs");
-      if (cell < 0 && cell_owner_[(size_t)want_cell] >= 0)
-        return fail("live-out cell differs");
-    }
-    return true;
-  }
-
- private:
-  struct Piece {
-    const IslandProg* prog;
-    std::vector<int> cells, regs;
-  };
-
-  // (slot, element) of every live-in register or cell; (-1, -1) elsewhere.
-  static std::vector<std::pair<int, int>> live_in_regs(
-      const IslandProg& p, const std::vector<int>& slots) {
-    std::vector<std::pair<int, int>> out((size_t)p.n_regs, {-1, -1});
-    for (size_t k = 0; k < p.ins.size() && k < slots.size(); ++k)
-      for (int i = 0; i < p.ins[k].len; ++i)
-        out[(size_t)(p.ins[k].reg + i)] = {slots[k], p.ins[k].offset + i};
-    return out;
-  }
-  static std::vector<std::pair<int, int>> live_in_cells(
-      const IslandProg& p, const std::vector<int>& slots) {
-    std::vector<std::pair<int, int>> out((size_t)p.adj.n_regs, {-1, -1});
-    for (size_t k = 0; k < p.ins.size() && k < slots.size(); ++k)
-      for (int i = 0; i < p.ins[k].len; ++i)
-        out[(size_t)p.adj.adj_reg[(size_t)(p.ins[k].reg + i)]] = {
-            slots[k], p.ins[k].offset + i};
-    return out;
-  }
-
-  // The width of each register field an adjoint instruction names, as
-  // gen_adjoint mapped it; zero where the field is not a register.
-  static bool field_widths(const AdjInstr& A, int* w) {
-    Program::Instr probe;
-    probe.code = A.code;
-    probe.len = A.len;
-    probe.sub = A.sub;
-    probe.bcast = A.bcast;
-    probe.c = A.c;
-    const ProgramOpSpec& spec = program_spec_of(probe);
-    w[0] = program_output_len(probe);
-    if (A.code == Program::DENSITY) {
-      const int ar = program_density_arity(A.len);
-      if (ar > 3) {
-        w[1] = ar;
-      } else {
-        w[1] = 1;
-        w[2] = ar > 1 ? 1 : 0;
-        w[3] = ar > 2 ? 1 : 0;
-      }
-      return true;
-    }
-    if (A.code == Program::DYN_INDEX) {
-      w[1] = A.len;
-      return true;
-    }
-    if (A.code == Program::EXTREMA_RANGE) {
-      w[1] = A.len;
-      return true;
-    }
-    if (spec.has(kProgramNoInputs)) return true;
-    w[1] = program_input_len(probe, 0);
-    w[2] = program_reads(probe, 1) ? program_input_len(probe, 1) : 0;
-    w[3] = program_reads(probe, 2) ? program_input_len(probe, 2) : 0;
-    return true;
-  }
-
-  bool same_element(std::pair<int, int> x, std::pair<int, int> y) {
-    if (x.first < 0 || y.first < 0) return x.first < 0 && y.first < 0;
-    if (x.second != y.second) return false;
-    if (x.first < fresh_ || y.first < fresh_) return x.first == y.first;
-    const auto [at, added] = fresh_map_.emplace(x.first, y.first);
-    if (!added) return at->second == y.first;
-    return fresh_taken_.insert(y.first).second;
-  }
-
-  const IslandProg& merged_;
-  const int fresh_;
-  std::map<int, int> fresh_map_;
-  std::set<int> fresh_taken_;
-  mutable std::string why_;
-  std::vector<int> cell_owner_, reg_owner_;
-  std::vector<std::pair<int, int>> merged_cell_in_, merged_reg_in_;
-  std::vector<std::pair<int, AdjProgram::Segment>> expected_;
-  std::vector<Piece> pieces_;
-  int pos_ = 0;
-};
-
-}  // namespace
-
-// Guard-chain merge. A user function often starts with argument checks,
-// `if (bad) reject(...)`, and continues with a branch that produces the
-// result. Each check becomes an island with no live-out of its own, and each
-// island pays for its live-in copies, its adjoint file and an executor step.
-// A chain of such guards and the runtime `if` after them compile to one
-// island, which runs the same statement bodies in source order.
-//
-// The chain is first lowered exactly as before, one statement at a time,
-// which is also what decides that each statement reaches
-// lower_runtime_ifelse. When the separate programs prove the merge exact
-// (below), the lowering rolls back to the first statement and commits one
-// island for the whole chain. A refused merge rolls back again and lowers the
-// statements one at a time once more, so its graph is the one it was.
-//
-// Exactness. Every guard assigns no outer name, adds no target term and has
-// an effect, so no statement reads what an earlier one wrote and the target
-// term keeps its one position. Every statement has a generated adjoint whose
-// active live-ins are immutable: island_bwd_native then continues each
-// slot's adjoint from the slot (load, the terms in reverse instruction
-// order, store), so the separate islands form one chain per slot, and the
-// merged island adds the same terms in the same order between one load and
-// one store. Each statement has an active live-in, so constfold could not
-// have folded any of them. The merged island must again have a generated
-// adjoint with immutable active live-ins, at most six inputs (no packing),
-// no slot bound twice, and the last statement's live-outs, target term and
-// empty statuses. Each guard emitted only its island, so the merged island's
-// effect sits where the first guard's did, and partition sees the same
-// barrier (an island never joins a fused lane).
-bool Lowering::guard_chain_candidate(const std::vector<mir::Stmt>& body,
-                                     size_t i) {
-  const auto runtime_if = [&](const mir::Stmt& s) {
-    return s.kind == mir::Stmt::IfElse && !has_loop_control(s);
-  };
-  if (i + 1 >= body.size() || !runtime_if(body[i]) || !runtime_if(body[i + 1]))
-    return false;
-  if (in_write_array || region_current || structured_unroll_depth > 0 ||
-      bounded_specialization || debug_env("STANLI_NO_ISLAND_MERGE"))
-    return false;
-  // The first statement must be a guard, which assigns no outer name, and
-  // must reach lower_runtime_ifelse (lower_stmt_impl asks the same question).
-  std::vector<std::string> assigned;
-  outer_assigned_names(body[i], &assigned);
-  return assigned.empty() && !try_eval_pure(body[i].cond);
+  for (const std::string& name : reg.empty_status_names)
+    empty_status_slots[name] = out_slots[next++];
+  if (reg.has_target) push_target_term(out_slots[next]);
 }
 
-Lowering::Flow Lowering::lower_guard_chain(const std::vector<mir::Stmt>& body,
-                                           size_t i, size_t* next) {
-  // The statements that could join: consecutive runtime `if`s.
-  size_t limit = i;
-  while (limit < body.size() && body[limit].kind == mir::Stmt::IfElse &&
-         !has_loop_control(body[limit]))
-    ++limit;
-  std::set<std::string> mentioned, written;
-  for (size_t k = i; k < limit; ++k) {
-    mir::collect_names(body[k], &mentioned);
-    std::vector<std::string> assigned;
-    assigned_names(body[k], &assigned);
-    written.insert(assigned.begin(), assigned.end());
-  }
-  mentioned.insert(written.begin(), written.end());
-  const WaSnapshot before = wa_snapshot(mentioned, &written);
-  const std::map<std::string, int> empty_before = empty_status_slots;
-  const auto roll_back = [&] {
-    WaSnapshot copy = before;
-    wa_restore(copy);
-    empty_status_slots = empty_before;
-  };
-
-  // The separate lowering, recording what each statement compiled to.
-  struct Alone {
-    RuntimeIsland island;
-    bool island_only = false;  // one island op and nothing else
-    bool joinable = false;     // native adjoint, immutable active live-ins
-    bool guard = false;
-  };
-  std::vector<Alone> alone;
-  std::vector<RuntimeIsland> log;
-  Flow flow = Flow::Next;
-  size_t k = i;
-  for (; k < limit; ++k) {
-    // Only a statement that goes straight to lower_runtime_ifelse is lowered
-    // here, so a rollback undoes nothing but islands. A decided condition
-    // ends the chain before its statement.
-    if (k > i && try_eval_pure(body[k].cond)) break;
-    log.clear();
-    const size_t ops_before = g.ops.size();
-    std::vector<RuntimeIsland>* const outer_log = runtime_island_log;
-    runtime_island_log = &log;
-    try {
-      flow = lower_stmt(body[k]);
-    } catch (...) {
-      runtime_island_log = outer_log;
-      throw;
-    }
-    runtime_island_log = outer_log;
-    Alone a;
-    if (log.size() == 1 && log[0].stmt == &body[k] && log[0].emitted) {
-      a.island = log[0];
-      const IslandProg& p = *a.island.prog;
-      bool any_active = false;
-      a.joinable = p.native_adj;
-      for (const auto& li : p.ins)
-        if (li.active) {
-          any_active = true;
-          a.joinable = a.joinable && li.immutable;
-        }
-      a.joinable = a.joinable && any_active;
-      a.island_only = g.ops.size() == ops_before + 1;
-      std::vector<std::string> assigned;
-      outer_assigned_names(body[k], &assigned);
-      a.guard = a.joinable && a.island_only && assigned.empty() &&
-                a.island.reg.out_names.empty() && p.out_regs.empty() &&
-                !a.island.reg.has_target && a.island.reg.has_effect;
-    }
-    alone.push_back(std::move(a));
-    if (flow != Flow::Next || !alone.back().guard) {
-      ++k;
-      break;
-    }
-  }
-  *next = k;
-  // The chain: guards, then the statement after them if it can join.
-  size_t m = 0;
-  while (m < alone.size() && alone[m].guard) ++m;
-  if (m < alone.size() && alone[m].joinable && flow == Flow::Next) ++m;
-  if (m < 2) return flow;
-
-  // Compile the chain as one statement list, from the state before it.
-  roll_back();
-  mir::Stmt chain;
-  chain.kind = mir::Stmt::SList;
-  chain.raw = body[i].raw;
-  for (size_t j = 0; j < m; ++j) chain.body.push_back(body[i + j]);
-  // The first attempt finalizes the merged program as any island. A reject
-  // or a max() in a guard turns copy propagation off for that whole program,
-  // while a last statement without them gets it alone, so when the adjoint
-  // check refuses the first attempt, the second propagates copies across
-  // them (finalize_island_program's copies_across_checks). Both attempts
-  // are checked against the same separate statements, so a chain that
-  // merges on the first attempt gets the program that it got before.
-  IslandRegion reg;
-  std::shared_ptr<IslandProg> prog;
-  std::string refusal;
-  bool adjoint_refused = false;
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    if (attempt > 0) {
-      if (!adjoint_refused || debug_env("STANLI_NO_GUARD_CHAIN_COPY_PROP"))
-        break;
-      roll_back();
-      reg = IslandRegion{};
-      prog.reset();
-      refusal.clear();
-      adjoint_refused = false;
-    }
-    try {
-      Range ignored;
-      lower_island(&chain, nullptr, &reg, &ignored, &prog, attempt > 0);
-      const RuntimeIsland& last = alone[m - 1].island;
-      const std::set<int> slots(reg.in_slots.begin(), reg.in_slots.end());
-      bool immutable = true;
-      for (const auto& li : prog->ins) immutable &= !li.active || li.immutable;
-      if (!prog->native_adj)
-        refusal = "no generated adjoint";
-      else if (!immutable)
-        refusal = "an active live-in is written";
-      else if (reg.in_slots.size() > 6)
-        refusal = "more than six inputs";
-      else if (slots.size() != reg.in_slots.size())
-        refusal = "two names on one slot";
-      else if (!reg.has_effect || reg.out_names != last.reg.out_names ||
-               reg.out_is_int != last.reg.out_is_int ||
-               reg.has_target != last.reg.has_target ||
-               reg.out_empty_status != last.reg.out_empty_status)
-        refusal = "live-outs differ from the last statement's";
-      if (refusal.empty()) {
-        AdjointCorrespondence same(*prog, reg.in_slots, (int)before.n_slots);
-        for (size_t j = m; refusal.empty() && j-- > 0;)
-          if (!same.add_piece((int)(m - 1 - j), *alone[j].island.prog,
-                              alone[j].island.reg.in_slots))
-            refusal = "adjoint of statement " + std::to_string(j + 1) +
-                      " differs: " + same.why();
-        if (refusal.empty() && !same.finish(*alone[m - 1].island.prog))
-          refusal = "adjoint layout differs: " + same.why();
-        adjoint_refused = !refusal.empty();
-      }
-    } catch (const std::exception& error) {
-      // A compile refusal (CompileError) or an internal limit of the region
-      // compiler: keep the separate islands.
-      refusal = std::string("compile: ") + error.what();
-    }
-    if (refusal.empty()) break;
-  }
-  const bool merged = refusal.empty();
-  if (merged) {
-    commit_island_region(prog, reg);
-    *next = i + m;
-    return Flow::Next;
-  }
-  // Refused: the statements as they were, one at a time.
-  roll_back();
-  if (debug_env("STANLI_DEBUG_ISLAND"))
-    emit_diagnostic("island: guard chain of " + std::to_string(m) +
-                    " statements kept separate: " + refusal);
-  for (k = i; k < *next; ++k)
-    if (const Flow f = lower_stmt(body[k]); f != Flow::Next) {
-      *next = k + 1;
-      return f;
-    }
-  return flow;
-}
+// Graph code runs on every path: a read of a local that a branch on
+// parameters may have left empty checks its status once, and after the
+// check the local is assigned.
 void Lowering::require_assigned(const std::string& name) {
   if (empty_status_slots.empty()) return;
   const auto found = empty_status_slots.find(name);
   if (found == empty_status_slots.end()) return;
   IslandRegion reg;
   reg.in_slots.push_back(found->second);
-  reg.has_effect = true;
-  // Graph code runs on every path, so after this check it is assigned.
   empty_status_slots.erase(found);
-  auto prog = std::make_shared<IslandProg>();
-  ProgramCompiler c{*prog, fun_defs};
-  const int status = c.alloc(1);
-  prog->ins.push_back(IslandProg::LiveIn{status, 1});
-  c.emit_empty_check(name, status);
-  mark_live_in_activity(*prog, reg.in_slots);
-  finalize_island_program(*prog, !in_write_array, false, true);
-  std::vector<int> out_slots;
-  emit_island(prog, reg, {}, &out_slots);
+  ir::LowerResult r = ir::lower_empty_check(name, in_write_array);
+  if (!r.ok) fail("empty-status check: " + r.why, name);
+  auto island = std::make_shared<SlrIsland>();
+  island->program = r.program;
+  island->ins.push_back(SlrIsland::Input{0, 0, 1});
+  reg.has_effect = true;
+  commit_island_region(island, reg);
 }
 // `<not known while building the graph> ? a : b`
 Lowering::Val Lowering::lower_runtime_ternary(const mir::Expr& e) {
   if (structured_unroll_depth > 0) throw SpecializationRefused{};
   IslandRegion reg;
-  std::shared_ptr<IslandProg> prog;
-  Range value;
-  lower_island(nullptr, &e, &reg, &value, &prog);
+  std::shared_ptr<SlrIsland> island;
+  ir::OuterValue value;
+  lower_island(nullptr, &e, &reg, &value, &island);
   std::vector<int> out_slots;
-  emit_island(prog, reg, {value.len}, &out_slots);
-  SlotInfo si;
-  if (value.kind == ViewKind::Array) {
-    si = array_view(value.dims, value.leaf, false);
-  } else {
-    si.rows = value.rows;
-    si.cols = value.cols;
-    si.kind = value.kind;
-  }
-  return {out_slots[0], scalar_autodiff(), si};
+  emit_island(island, reg, {(int)value.len}, &out_slots);
+  return {out_slots[0], scalar_autodiff(), outer_view_info(value)};
 }
 // Stan evaluates only the taken arm of a ternary. A select evaluates both,
 // so each arm must be safe to run when it is not taken:
@@ -1923,22 +1331,12 @@ std::optional<Lowering::Val> Lowering::try_lower_select(const mir::Expr& e) {
 // binder and one kernel path instead of growing a second graph-only parser.
 Lowering::Val Lowering::lower_program_expression(const mir::Expr& e) {
   IslandRegion reg;
-  std::shared_ptr<IslandProg> prog;
-  Range value;
-  lower_island(nullptr, &e, &reg, &value, &prog);
+  std::shared_ptr<SlrIsland> island;
+  ir::OuterValue value;
+  lower_island(nullptr, &e, &reg, &value, &island);
   std::vector<int> out_slots;
-  emit_island(prog, reg, {value.len}, &out_slots);
-  SlotInfo si;
-  if (value.kind == ViewKind::Array)
-    si = array_view(value.dims, value.leaf, e.data_only);
-  else {
-    si = view_of(e.unsized);
-    si.rows = value.rows;
-    si.cols = value.cols;
-    si.kind = value.kind;
-    si.param_free = e.data_only;
-  }
-  return {out_slots[0], expression_autodiff(e), si};
+  emit_island(island, reg, {(int)value.len}, &out_slots);
+  return {out_slots[0], scalar_autodiff(), outer_view_info(value)};
 }
 bool Lowering::stmt_effectful(const mir::Stmt& s) {
   return stmt_effects(s) != 0;
@@ -2341,7 +1739,9 @@ void Lowering::lower_simple_stmt(const mir::Stmt& s) {
         sh.autodiff = s.decl_type.unsized.leaf != mir::UnsizedLeaf::Int &&
                       !s.decl_data_only && scalar_autodiff();
         sh.int_array = s.decl_type.unsized.leaf == mir::UnsizedLeaf::Int;
+        sh.real_typed = !sh.int_array;
         sh.deferred_shape = true;
+        sh.unsized = s.decl_type.unsized;
         if (s.has_init) {
           Val v = lower_expr(s.init);
           sh.len = g.slots[v.slot].len;
@@ -2371,6 +1771,7 @@ void Lowering::lower_simple_stmt(const mir::Stmt& s) {
         // independent of rank.
         sh.int_array =
             s.decl_type.base == "SArray" && s.decl_type.elem_base == "SInt";
+        sh.real_typed = s.decl_type.base != "SInt" && !sh.int_array;
         if (s.has_init) {
           Val v = lower_expr(s.init);
           if (sh.len == 0 && takes_value_shape(v, sh.si, s.decl_id)) {

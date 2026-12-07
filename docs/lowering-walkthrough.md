@@ -279,6 +279,11 @@ fast path can stay small.
 
 ## Part 2: a branch on a parameter
 
+> **Out of date.** Parts 2 and 3 show the register machine that StanLIR
+> programs replaced (see [hacking.md](hacking.md#stanlir-programs)). The
+> dumps below come from that version, and the carver in Part 3 now
+> outlines runs only under `STANLI_ISLAND_ALWAYS=1`. Part 1 is current.
+
 ### The model
 
 ```stan

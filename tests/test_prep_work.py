@@ -654,10 +654,10 @@ SMALL_BUDGET = {"STANLI_PROGRAM_BUDGET": "65536",
 
 
 def check_budget_refused_loop_stops(measure):
-    # With the lane form off, the loop that the budget chooses has no
+    # With the region map off, the loop that the budget chooses has no
     # compact form, so the second lowering stops at it.
     rows = measure("budget_refused", *mixture_loops(1, 256),
-                   switches=dict(SMALL_BUDGET, STANLI_REGION_MAP_LANES="0"))
+                   switches=dict(SMALL_BUDGET, STANLI_REGION_MAP="0"))
     started = rows["starts"].get("budget_log_prob", 0)
     finished = rows["lowerings"].get("budget_log_prob", 0)
     print(f"budget, no compact form: second lowering started {started} "
@@ -674,7 +674,7 @@ def check_budget_refused_loop_stops(measure):
     # Past STANLI_FREE_FIRST_BYTES the first graph is freed and lowered a
     # third time, and the result is the same model.
     freed = measure("budget_refused_freed", *mixture_loops(1, 256),
-                    switches=dict(SMALL_BUDGET, STANLI_REGION_MAP_LANES="0",
+                    switches=dict(SMALL_BUDGET, STANLI_REGION_MAP="0",
                                   STANLI_FREE_FIRST_BYTES="0"))
     again = freed["lowerings"].get("log_prob", 0)
     print(f"budget, no compact form, first graph freed: log_prob lowered "

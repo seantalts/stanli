@@ -16,6 +16,7 @@
 #define STANLI_STANLIR_HPP
 
 #include <stanli/kernel_types.hpp>
+#include <stanli/message.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
 
@@ -122,7 +123,7 @@ enum class OpKind : uint16_t {
   While,       // (init..) regions [before, after]
   If,          // (c) regions [then, else]
   Yield,       // region terminator
-  TargetAdd,   // lp += sum(x)
+  TargetAdd,   // lp += x[0]; lp += x[1]; ... (one addition per element)
   Reject,      // aux: message; operands are printed after it
   FatalError,  // aux: message
   Print,       // aux: message
@@ -140,6 +141,9 @@ enum class OpKind : uint16_t {
   AdjZero,   // (v[, idx..]): the whole cell or indexed elements
   AdjRead,   // (v[, idx..]) -> the cell or one indexed element
   Copy,
+  // (i): Stan's 1-based index i must lie in [1, aux]; otherwise throws
+  // std::out_of_range with Stan Math's message. No result.
+  CheckIndex,
   Count_
 };
 
@@ -173,6 +177,11 @@ enum class UnaryOp : uint16_t {
   Logit,
   INeg,  // I32
   Not,   // I1
+  Log1m,
+  IAbs,  // I32
+  // aux: a graph opcode of STANLI_SCALAR_UNARY_LIST (optable.hpp); value
+  // and pullback are that table's row, so they match the graph kernel.
+  Table,
   Count_
 };
 
@@ -193,11 +202,18 @@ enum class BinaryOp : uint16_t {
   IMod,
   And,  // I1
   Or,
-  TripCount,  // (lo, hi) -> max(0, hi - lo + 1), exact in int64
+  TripCount,    // (lo, hi) -> max(0, hi - lo + 1), exact in int64
+  LogSumExp,    // stan::math::log_sum_exp(a, b)
+  LogDiffExp,   // stan::math::log_diff_exp(a, b)
+  MultiplyLog,  // stan::math::multiply_log(a, b)
   Count_
 };
 
-enum class TernaryOp : uint16_t { Fma, Count_ };
+enum class TernaryOp : uint16_t {
+  Fma,
+  LogMix,  // stan::math::log_mix(theta, lambda1, lambda2)
+  Count_
+};
 enum class CmpOp : uint16_t { Lt, Le, Gt, Ge, Eq, Ne, Count_ };
 enum class ReduceOp : uint16_t { Sum, Max, Min, LogSumExp, Count_ };
 // ToI32 rejects NaN and values outside int's range; it truncates.
@@ -264,7 +280,9 @@ inline uint8_t unary_reads(UnaryOp op) {
     case UnaryOp::Sqrt:
       return kReadsY;
     case UnaryOp::InvLogit:
+    case UnaryOp::Table:
       return kReadsA | kReadsY;
+    case UnaryOp::IAbs:
     case UnaryOp::Neg:
     case UnaryOp::Floor:
     case UnaryOp::Ceil:
@@ -287,6 +305,7 @@ inline bool unary_has_pullback(UnaryOp op) {
     case UnaryOp::Trunc:
     case UnaryOp::Round:
     case UnaryOp::INeg:
+    case UnaryOp::IAbs:
     case UnaryOp::Not:
     case UnaryOp::Count_:
       return false;
@@ -303,6 +322,9 @@ inline uint8_t binary_reads(BinaryOp op) {
     case BinaryOp::Fmax:
     case BinaryOp::Fmin:
     case BinaryOp::Atan2:
+    case BinaryOp::LogSumExp:
+    case BinaryOp::LogDiffExp:
+    case BinaryOp::MultiplyLog:
       return kReadsA | kReadsB;
     default:
       return kReadsA | kReadsB | kReadsY;
@@ -355,6 +377,11 @@ struct Function {
   std::vector<ValueId> results;
   FunctionRole role = FunctionRole::LogProb;
   bool multi_sweep = false;
+  // Per parameter: 0 when the caller holds it as data (an island live-in
+  // that no parameter reaches yet). Such a parameter keeps its kStaticVar
+  // (overloads and laws stay those of its MIR type) but gets no adjoint.
+  // Empty means every parameter is active.
+  std::vector<uint8_t> param_active;
   // Adjoint cells (Fwd and Bwd of one AD pair carry the same map). Values in
   // one class share a cell; kNone has none.
   uint32_t n_adj_cells = 0;
@@ -362,6 +389,8 @@ struct Function {
   std::vector<int64_t> adj_cell_offset;
   int64_t n_adj = 0;
 };
+
+using MakeStateFn = KernelState* (*)(const stanli::Op&, const Slot*);
 
 // One CallKernel's kernel and its fixed contract.
 struct KernelSite {
@@ -379,7 +408,28 @@ struct KernelSite {
   bool may_throw = true;
   // Used when primal_reads is null: bits 0..5 inputs, bits 6..7 outputs.
   uint8_t primal_read_mask = 0xFF;
+  // The inputs that may receive an adjoint (the graph op's
+  // input_adjoint_mask). Activity does not flow through the others, and the
+  // Bwd passes them no adjoint buffer, so an integer or data slot of an
+  // active kernel stays without a derivative.
+  uint8_t adjoint_mask = 0x3F;
+  // Kernel::make_state for a stateful kernel, and the bound lengths it is
+  // sized from. Every runner creates its own state per site.
+  MakeStateFn make_state = nullptr;
+  std::array<int64_t, 6> in_len{};
+  int64_t out_len = 0;
 };
+
+// Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
+bool is_table_unary(uint32_t opcode);
+
+// A KernelSite bound to the registered kernel for `opcode`, sized exactly as
+// the graph executor sizes an op with these slot lengths (scratch, state,
+// primal reads). Returns false when no kernel is registered.
+bool bind_kernel_site(uint16_t opcode, uint8_t variant,
+                      const std::vector<int64_t>& in_len, int64_t out_len,
+                      std::vector<int32_t> idata,
+                      std::shared_ptr<const void> udata, KernelSite* site);
 
 struct Module {
   std::vector<Type> types;  // one per value
@@ -390,6 +440,11 @@ struct Module {
   std::vector<double> pool;  // constants
   std::vector<KernelSite> sites;
   std::vector<std::string> messages;
+  // Optional templates, by message index: when present (non-empty chunks),
+  // the message renders its operands the way Stan prints them and Reject
+  // throws the template's error class. `messages` then holds the plain text
+  // with the values left out.
+  std::vector<MessageSpec> message_specs;
   std::vector<int32_t> idata;
   std::vector<double> data_pool;  // default IrFrame::data
   // Filled by layout_values. Values that share storage (an in-place Insert)
@@ -500,6 +555,10 @@ struct IrFrame {
   bool multi_sweep = false;
   std::exception_ptr exception;
   std::string* print_sink = nullptr;
+  // One per KernelSite: the runner's state for a stateful kernel, or null.
+  KernelState* const* states = nullptr;
+  // The Module being run; the message-template callout reads it.
+  const void* module = nullptr;
 };
 
 static_assert(std::is_standard_layout<TapeArena>::value,
@@ -520,13 +579,16 @@ class Builder {
   // Starts a function and makes its body the current region.
   uint32_t begin_function(FunctionRole role);
   uint32_t current_function() const { return fn_; }
-  ValueId param(Type t);  // marked kStaticVar
+  // A parameter. `static_var` says whether the MIR type is a var; `active`
+  // whether it may receive an adjoint (see Function::param_active).
+  ValueId param(Type t, bool static_var = true, bool active = true);
   void set_results(const std::vector<ValueId>& results);
 
   ValueId new_value(Type t);
   void mark_static_var(ValueId v) { m_.types[v.v].flags |= kStaticVar; }
   uint32_t add_site(KernelSite site);
   uint32_t add_message(std::string text);
+  uint32_t add_message(const MessageSpec& spec);
 
   ValueId constant(double x);
   ValueId constant_i32(int32_t x);
@@ -556,11 +618,27 @@ class Builder {
   std::vector<ValueId> call_kernel(uint32_t site,
                                    const std::vector<ValueId>& ins,
                                    const std::vector<Type>& outs);
+  // A draw from the RNG kernel at `site`: a CallKernel that is an effect,
+  // so it runs exactly once, in order, even when its value is unused.
+  std::vector<ValueId> rng(uint32_t site, const std::vector<ValueId>& ins,
+                           const std::vector<Type>& outs);
   void target_add(ValueId x);
   void reject(const std::string& msg, const std::vector<ValueId>& args = {});
   void fatal_error(const std::string& msg,
                    const std::vector<ValueId>& args = {});
   void print(const std::string& msg, const std::vector<ValueId>& args = {});
+  // The same three effects with a Stan message template.
+  void message(OpKind kind, const MessageSpec& spec,
+               const std::vector<ValueId>& args);
+  // A Reject that reports a program stanli cannot lower, not a Stan
+  // error. Like CheckIndex it may throw and dead-code elimination keeps it,
+  // but it is not an effect: the program need not run for it alone.
+  void unsupported_check(const MessageSpec& spec);
+  // Throws std::out_of_range unless 1 <= i <= extent (Stan's index rule).
+  // A non-empty `label` is Stan Math's name for the indexing, such as
+  // "vector[uni] indexing", and the message is Stan's; sub holds its
+  // message index plus one.
+  void check_index(ValueId i, int64_t extent, const std::string& label = {});
 
   using ForBody = std::function<std::vector<ValueId>(
       ValueId i, const std::vector<ValueId>& carried)>;
@@ -653,6 +731,15 @@ class InterpRunner {
   // seed. Multi-sweep pairs allow any number of backward sweeps.
   void callback_forward(const double* params, double* results);
   void callback_backward(const double* seeds, double* grad);
+  // One reverse sweep seeded with `seeds` on the results (null: zero) and
+  // `lp_adj` on the accumulated target; writes the parameter gradient.
+  void reverse(const double* seeds, double lp_adj, double* grad);
+  // The same sweep with each parameter's adjoint cell starting from
+  // grad's value instead of zero; grad receives the totals.
+  void reverse_continue(const double* seeds, double lp_adj, double* grad);
+  // The results that the last forward of the AD pair (or write_array) left.
+  void read_results(uint32_t fn, double* out) const;
+  uint32_t fwd_fn() const { return ad_.fwd_fn; }
 
   IrFrame& frame() { return frame_; }
   const EvalState& eval_state() const { return eval_; }
@@ -663,7 +750,8 @@ class InterpRunner {
   void prepare(int32_t mode, bool values_only);
   void load_params(const Function& fn, const double* params);
   void run_or_throw(uint32_t fn);
-  void run_backward(const double* seeds, double* grad);
+  void run_backward(const double* seeds, double lp_adj, double* grad,
+                    bool continue_params = false);
 
   const Module& m_;
   AdResult ad_;
@@ -672,6 +760,8 @@ class InterpRunner {
   std::vector<double> vals_;
   std::vector<double> adj_;
   std::vector<KernelCtx> ctxs_;
+  std::vector<std::unique_ptr<KernelState>> states_;
+  std::vector<KernelState*> state_ptrs_;
   std::vector<const void*> site_fns_;
   EvalState eval_;
   IrFrame frame_;

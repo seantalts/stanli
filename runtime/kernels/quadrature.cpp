@@ -1,10 +1,9 @@
 // One runtime kernel for the complete one-dimensional quadrature family.
 // Algorithm selection and tolerances live in QuadratureSpec; callback
-// execution is shared with ODE/algebra through RetainedCallback/RhsProgram.
+// execution is shared with ODE/algebra through RetainedCallback and its
+// compiled StanLIR program (callback_runner.hpp).
 #include <stanli/graph.hpp>
-#include <stanli/island.hpp>
 #include <stanli/mir_interp.hpp>
-#include <stanli/ode_prog.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/quadrature.hpp>
 
@@ -33,9 +32,10 @@ struct QuadratureNodeEntry {
 };
 
 struct QuadratureWorkspace {
-  std::vector<double> values;
-  std::vector<double> adjoints;
-  RhsWorkspace fallback;
+  // The direct path's runner and one Jacobian row; the var path's runner.
+  CallbackRunner callback;
+  std::vector<double> row;
+  CallbackRunner fallback;
   // Per-solve open-addressed cache of (x, xc) -> (f, df/dtheta[0..P-1]).
   // Boost's quadrature rules visit the same deterministic node sequence for f
   // and for each component integral df/dtheta[j], and one reverse pass produces
@@ -245,15 +245,15 @@ KernelState* make_quadrature_state(const Op&, const Slot*) {
 struct MirIntegrand {
   const QuadratureSpec* spec;
   EvalState* eval_state = nullptr;
-  mutable RhsWorkspace* workspace = nullptr;
-  mutable RhsWorkspace local_workspace;
+  mutable CallbackRunner* workspace = nullptr;
+  mutable CallbackRunner local_workspace;
 
   template <typename Theta>
   auto operator()(double x, double xc, std::ostream*,
                   const Theta& theta_expr) const {
     using DecayedTheta = std::decay_t<Theta>;
     using T = typename DecayedTheta::Scalar;
-    RhsWorkspace& ws = workspace ? *workspace : local_workspace;
+    CallbackRunner& ws = workspace ? *workspace : local_workspace;
     const T* theta_ptr = nullptr;
     Eigen::Matrix<T, Eigen::Dynamic, 1> theta_copy;
     if constexpr (std::is_base_of_v<Eigen::PlainObjectBase<DecayedTheta>,
@@ -265,13 +265,13 @@ struct MirIntegrand {
         theta_copy(i) = theta_expr.coeff(i);
       theta_ptr = theta_copy.data();
     }
-    if (spec->prog.ok) {
-      if (spec->prog.out_regs.size() != 1)
+    if (spec->prog) {
+      if (spec->prog->n_outputs() != 1)
         throw std::runtime_error("quadrature: integrand must return one real");
+      if (!ws) ws.reset(spec->prog);
       T out;
-      run_rhs_into<T>(spec->prog, x, &xc, theta_ptr,
-                      static_cast<size_t>(spec->parameter_count),
-                      spec->x_r.data(), &out, ws.get<T>(), eval_state);
+      run_callback<T>(ws, x, &xc, static_cast<const double*>(nullptr),
+                      theta_ptr, spec->x_r.data(), &out);
       return out;
     }
     const mir::FunDef* callback = spec->callback();
@@ -290,7 +290,7 @@ template <typename T_a, typename T_b, typename T_theta>
 auto integrate(const QuadratureSpec& spec, const T_a& a, const T_b& b,
                const Eigen::Matrix<T_theta, Eigen::Dynamic, 1>& theta,
                const double* controls, EvalState* state,
-               RhsWorkspace* workspace) {
+               CallbackRunner* workspace) {
   const double relative = controls ? controls[0] : spec.relative_tolerance;
   const bool modern = spec.method != mir::QuadratureMethod::Integrate1D;
   const double absolute =
@@ -313,18 +313,14 @@ auto integrate(const QuadratureSpec& spec, const T_a& a, const T_b& b,
 
 bool direct_quadrature_shape_ok(const KernelCtx& ctx,
                                 const QuadratureSpec& spec, bool need_adjoint) {
-  if (!spec.prog.ok || spec.parameter_count < 0 ||
-      ctx.in[2].len < spec.parameter_count || spec.prog.n_y != 1 ||
-      spec.prog.n_th != spec.parameter_count ||
-      static_cast<size_t>(spec.prog.n_xr) != spec.x_r.size() ||
-      spec.prog.out_regs.size() != 1 || spec.prog.n_regs < 0)
+  if (!spec.prog || spec.parameter_count < 0 ||
+      ctx.in[2].len < spec.parameter_count || spec.prog->callback.n_y != 1 ||
+      spec.prog->callback.n_theta != spec.parameter_count ||
+      static_cast<size_t>(spec.prog->callback.n_xr) != spec.x_r.size() ||
+      spec.prog->n_outputs() != 1)
     return false;
-  if (need_adjoint) {
-    if (!spec.direct_adj_enabled || !spec.direct_adj) return false;
-    if (spec.direct_adj->out_regs.size() != 1 || spec.direct_adj->n_regs < 0 ||
-        spec.direct_adj->adj.n_regs < 0)
-      return false;
-  }
+  if (need_adjoint && (!spec.direct_adj_enabled || !spec.direct_adj))
+    return false;
   return true;
 }
 
@@ -396,28 +392,37 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
     throw std::logic_error("quadrature: unknown method");
   };
 
-  const RhsProgram& rhs = spec.prog;
   const size_t n_th = static_cast<size_t>(spec.parameter_count);
   const double* x_r = spec.x_r.data();
-  const int out_reg = rhs.out_regs[0];
-  ws.values.resize(static_cast<size_t>(rhs.n_regs));
+  CallbackRunner& cb = ws.callback;
+  if (!cb) cb.reset(spec.prog);
 
   auto eval_f_plain = [&](double x, double xc) -> double {
-    detail::seed_rhs_regs<double>(rhs, x, &xc, theta, n_th, x_r, ws.values);
-    run_program(static_cast<const Program&>(rhs), ws.values, ctx.eval_state);
-    return ws.values[static_cast<size_t>(out_reg)];
+    double out = 0.0;
+    run_callback<double>(cb, x, &xc, static_cast<const double*>(nullptr), theta,
+                         x_r, &out);
+    return out;
   };
 
   if constexpr (ActiveTheta) {
-    const IslandProg& generated = *spec.direct_adj;
-    const AdjProgram& reverse = generated.adj;
-    const int gen_out_reg = generated.out_regs[0];
-    const int gen_out_adj = reverse.adj_reg[static_cast<size_t>(gen_out_reg)];
+    // Inputs x, xc, theta, x_r: parameter j's partial is at 2 + j.
+    const int64_t n_in = spec.prog->n_inputs();
     const bool use_cache = spec.parameter_count > 0 &&
                            n_th <= QuadratureWorkspace::kNodeCacheMaxParams &&
-                           generated.messages.empty();
-    ws.values.resize(static_cast<size_t>(generated.n_regs));
-    ws.adjoints.resize(static_cast<size_t>(reverse.n_regs));
+                           !spec.direct_adj->has_effect;
+    ws.row.resize(static_cast<size_t>(n_in));
+    // f at (x, xc), leaving d f / d input in ws.row.
+    auto eval_gradient = [&](double x, double xc) -> double {
+      cb.in.resize(static_cast<size_t>(n_in));
+      size_t at = 0;
+      cb.in[at++] = x;
+      cb.in[at++] = xc;
+      for (size_t p = 0; p < n_th; ++p) cb.in[at++] = theta[p];
+      for (size_t p = 0; p < spec.x_r.size(); ++p) cb.in[at++] = x_r[p];
+      double fx = 0.0;
+      cb.jacobian(&fx, ws.row.data());
+      return fx;
+    };
 
     if (use_cache) {
       ws.reset_node_cache(n_th);
@@ -443,13 +448,7 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
             return true;
           }
         }
-        detail::seed_rhs_regs<double>(rhs, x, &xc, theta, n_th, x_r, ws.values);
-        run_program(static_cast<const Program&>(generated), ws.values,
-                    ctx.eval_state);
-        const double fx = ws.values[static_cast<size_t>(gen_out_reg)];
-        std::fill(ws.adjoints.begin(), ws.adjoints.end(), 0.0);
-        ws.adjoints[static_cast<size_t>(gen_out_adj)] = 1.0;
-        run_adjoint(generated, reverse, ws.values.data(), ws.adjoints.data());
+        const double fx = eval_gradient(x, xc);
         *out_f = fx;
         if (empty_slot < QuadratureWorkspace::kNodeCacheSize) {
           auto& entry = ws.node_cache[empty_slot];
@@ -459,8 +458,7 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
           entry.gen = gen;
           double* gdst = ws.node_grads.data() + empty_slot * n_th;
           for (size_t p = 0; p < n_th; ++p) {
-            double g = ws.adjoints[static_cast<size_t>(
-                reverse.adj_reg[static_cast<size_t>(rhs.th0 + p)])];
+            double g = ws.row[2 + p];
             if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
             gdst[p] = g;
           }
@@ -487,12 +485,11 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
         if (!stan::math::is_inf(b)) ctx.scratch[1] = eval_f_plain(b, 0.0);
       }
       for (size_t j = 0; j < n_th; ++j) {
-        const int param_adj = reverse.adj_reg[static_cast<size_t>(rhs.th0 + j)];
         auto eval_grad = [&](double x, double xc) -> double {
           double fx = 0.0;
           const double* g = nullptr;
           if (eval_node(x, xc, &fx, &g)) return g[j];
-          double gj = ws.adjoints[static_cast<size_t>(param_adj)];
+          double gj = ws.row[2 + j];
           if (stan::math::is_nan(gj) && fx == 0.0) gj = 0.0;
           return gj;
         };
@@ -516,16 +513,9 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
       if (!stan::math::is_inf(b)) ctx.scratch[1] = eval_f_plain(b, 0.0);
     }
     for (int j = 0; j < spec.parameter_count; ++j) {
-      const int param_adj = reverse.adj_reg[static_cast<size_t>(rhs.th0 + j)];
       auto eval_grad = [&](double x, double xc) -> double {
-        detail::seed_rhs_regs<double>(rhs, x, &xc, theta, n_th, x_r, ws.values);
-        run_program(static_cast<const Program&>(generated), ws.values,
-                    ctx.eval_state);
-        const double fx = ws.values[static_cast<size_t>(gen_out_reg)];
-        std::fill(ws.adjoints.begin(), ws.adjoints.end(), 0.0);
-        ws.adjoints[static_cast<size_t>(gen_out_adj)] = 1.0;
-        run_adjoint(generated, reverse, ws.values.data(), ws.adjoints.data());
-        double g = ws.adjoints[static_cast<size_t>(param_adj)];
+        const double fx = eval_gradient(x, xc);
+        double g = ws.row[2 + (size_t)j];
         if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
         return g;
       };
@@ -559,7 +549,7 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
       quadrature_eval_direct<false, false, false>(ctx, spec);
       return;
     }
-    RhsWorkspace* ws =
+    CallbackRunner* ws =
         ctx.state
             ? &static_cast<QuadratureState*>(ctx.state)->workspace.fallback
             : nullptr;
@@ -580,7 +570,7 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
     using A = std::conditional_t<ActiveA, stan::math::var, double>;
     using B = std::conditional_t<ActiveB, stan::math::var, double>;
     using T = std::conditional_t<ActiveTheta, stan::math::var, double>;
-    RhsWorkspace* ws =
+    CallbackRunner* ws =
         ctx.state
             ? &static_cast<QuadratureState*>(ctx.state)->workspace.fallback
             : nullptr;

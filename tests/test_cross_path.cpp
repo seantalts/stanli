@@ -174,7 +174,6 @@ int main() {
 
   int driven = 0, skipped = 0, comparisons = 0, declared = 0;
   int with_islands = 0, with_carved = 0, with_necessity = 0;
-  int with_native_adj = 0, with_replay_adj = 0;
   int with_wa_graph = 0, with_wa_interp = 0, with_ode = 0;
   int with_ode_direct_rk = 0, with_ode_interp = 0;
   int wa_columns_compared = 0, wa_rng_excluded = 0;
@@ -237,8 +236,6 @@ int main() {
     if (any(&cross::Paths::islands) > 0) ++with_islands;
     if (any(&cross::Paths::carved) > 0) ++with_carved;
     if (r.paths.necessity > 0) ++with_necessity;
-    if (any(&cross::Paths::native_adj) > 0) ++with_native_adj;
-    if (r.paths.islands > r.paths.native_adj) ++with_replay_adj;
     if (any(&cross::Paths::ode) > 0) ++with_ode;
     if (r.paths.ode_direct_rk > 0) ++with_ode_direct_rk;
     if (any(&cross::Paths::ode_interp) > 0) ++with_ode_interp;
@@ -273,11 +270,10 @@ int main() {
   std::printf("  unit data generated for %d fixtures, %d of them drive\n",
               unit_data_fixtures, unit_data_driven);
   std::printf(
-      "  engines: %d with islands (%d necessity, %d carved), %d with a "
-      "generated adjoint, %d with a var replay, %d with an ODE (%d direct "
-      "RK, %d falling back to the interpreter)\n",
-      with_islands, with_necessity, with_carved, with_native_adj,
-      with_replay_adj, with_ode, with_ode_direct_rk, with_ode_interp);
+      "  engines: %d with islands (%d necessity, %d carved), %d with an ODE "
+      "(%d direct RK, %d falling back to the interpreter)\n",
+      with_islands, with_necessity, with_carved, with_ode, with_ode_direct_rk,
+      with_ode_interp);
   std::printf(
       "  write_array: %d complete graphs, %d truncated, %d columns "
       "compared against the interpreter, %d excluded as RNG-tainted\n",
@@ -299,9 +295,6 @@ int main() {
              std::to_string(with_necessity));
   expect(with_carved >= 7, "at least 7 fixtures reach a carved island, got " +
                                std::to_string(with_carved));
-  expect(with_native_adj >= 79,
-         "at least 79 fixtures run a generated adjoint, got " +
-             std::to_string(with_native_adj));
   expect(with_ode >= 28, "at least 28 fixtures reach the ODE integrator, got " +
                              std::to_string(with_ode));
   expect(with_ode_direct_rk >= 13,
@@ -319,32 +312,22 @@ int main() {
   // environment variable would make its comparison compare a configuration
   // with itself, and nothing else in this file would notice. `ran` counts
   // the fixtures a configuration was compared on, `changed` those it
-  // compiled or ran differently from its baseline. region_map_checked only
-  // adds an assertion, so it has no change to show. Nor has no_data_preload
-  // since stanc3 reads each input with one FnReadData statement: the
-  // interpreter then binds the same values the preload does.
+  // compiled or ran differently from its baseline. no_data_preload has no
+  // change to show, since stanc3 reads each input with one FnReadData
+  // statement: the interpreter then binds the same values the preload does.
+  // Nor has no_island: the carver runs only under STANLI_ISLAND_ALWAYS
+  // (island.cpp), so the default compilation carves nothing to turn off.
+  // island_always shows that the carver still runs.
   struct Floor {
     const char* config;
     int ran, changed;
   };
   const Floor floors[] = {
-      {"no_island", 430, 2},
-      {"island_always", 430, 1},
-      {"no_island_compact", 430, 55},
-      {"island_always_no_compact", 430, 56},
-      {"no_native_adj", 430, 120},
-      {"no_ode_direct_rk", 430, 13},
-      {"passes_off", 430, 127},
-      {"no_partition", 430, 1},
-      {"no_cse", 430, 43},
-      {"no_data_preload", 430, 0},
-      {"no_region_map", 46, 46},
-      {"region_map_recompute", 46, 46},
-      {"region_map_checked", 46, 0},
-      {"region_map_no_lanes", 46, 46},
-      {"region_map_tile_recompute", 46, 45},
-      {"structured_forced", 430, 191},
-      {"structured_no_memo", 430, 17},
+      {"no_island", 430, 0},           {"island_always", 430, 1},
+      {"no_ode_direct_rk", 430, 13},   {"passes_off", 430, 127},
+      {"no_partition", 430, 1},        {"no_cse", 430, 43},
+      {"no_data_preload", 430, 0},     {"no_region_map", 46, 46},
+      {"structured_forced", 430, 191}, {"structured_no_memo", 430, 17},
       {"structured_plain", 430, 191},
   };
   for (const cross::Config& c : cross::configs()) {

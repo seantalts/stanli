@@ -323,7 +323,7 @@ PartitionStats partition_lanes(Graph& g, Fills& fills,
     if (is_effectful_op(op.opcode)) return true;
     if (op.udata == nullptr) return false;
     return op.opcode != OP_ISLAND ||
-           island_has_effect(*static_cast<const IslandProg*>(op.udata));
+           island_has_effect(*static_cast<const SlrIsland*>(op.udata));
   };
   std::vector<size_t> effects;
   for (size_t u = 0; u < n_ops; ++u)

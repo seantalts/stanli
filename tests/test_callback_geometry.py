@@ -37,7 +37,7 @@ def main(check, dump_ops):
             for node in selected:
                 callback = node["callback"]
                 assert callback["value_engine"] == (
-                    "mir_interpreter" if suffix else "register_program"), callback
+                    "mir_interpreter" if suffix else "stanlir"), callback
             # Runtime data-only reals stay in the output graph. A refused callback
             # remains local to the solver instead of rejecting the whole block.
             wa = report["write_array"]
@@ -46,7 +46,7 @@ def main(check, dump_ops):
             assert len(wa_callbacks) == 5, wa
             for node in wa_callbacks:
                 assert node["callback"]["value_engine"] == (
-                    "mir_interpreter" if suffix else "register_program"), node
+                    "mir_interpreter" if suffix else "stanlir"), node
                 # Generated quantities solve on data: no input is active.
                 assert node["variant"] == 0, node
     for name in ("ode_runtime_for", "for_bound_semantics", "ode_integer_arithmetic",
@@ -60,7 +60,7 @@ def main(check, dump_ops):
             assert report[phase].get("value_engine") != "mir_interpreter", report
             selected = list(callbacks(report[phase]))
             assert selected, (phase, report)
-            assert all(n["callback"]["value_engine"] == "register_program"
+            assert all(n["callback"]["value_engine"] == "stanlir"
                        for n in selected), (phase, selected)
 
     for name in ("gq_callback_runtime_integer", "gq_callback_runtime_control",
@@ -78,7 +78,7 @@ def main(check, dump_ops):
                           "gq_callback_runtime_integer": 1, "gq_callback_runtime_control": 1}.get(name, 5)
         assert len(selected) == expected_count, wa
         for node in selected:
-            expected = "mir_interpreter" if name.endswith("_fallback") else "register_program"
+            expected = "mir_interpreter" if name.endswith("_fallback") else "stanlir"
             assert node["callback"]["value_engine"] == expected, node
             assert node.get("input_adjoint_mask", 0) == 0, node
 
@@ -105,7 +105,7 @@ def main(check, dump_ops):
             [dump_ops, str(stem.with_suffix(".mir")),
              str(stem.with_suffix(".json")), "--execution-json"], text=True))
         selected = list(callbacks(report["log_prob"]))
-        assert selected and all(n["callback"]["value_engine"] == "register_program" for n in selected)
+        assert selected and all(n["callback"]["value_engine"] == "stanlir" for n in selected)
         assert all(n["direct_rk_enabled"] for n in selected)
         for point in range(3):
             results = []

@@ -17,7 +17,6 @@
 #include <stanli/graph_print.hpp>
 #include <stanli/inplace.hpp>
 #include <stanli/mir_message.hpp>
-#include <stanli/mir_prog.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/mir_decode.hpp>
 #include <stanli/message_sink.hpp>
@@ -26,6 +25,7 @@
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/island.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/structured_loop.hpp>
 #include <stanli/partition.hpp>
 #include <stanli/quadrature.hpp>
@@ -557,6 +557,11 @@ struct DeclView {
   // A runtime-control region chose this local's size, which may come from
   // a branch that did not run.
   bool sized_by_region = false;
+  // The declared kind of a deferred_shape local.
+  mir::UnsizedView unsized;
+  // Declared with a real type: a value that holds integral numbers, such as
+  // a literal of integers, is still real.
+  bool real_typed = false;
 };
 
 // A lifetime-bound view of the prepared facts handed from the completed
@@ -1766,12 +1771,10 @@ struct Lowering {
   // A region whose control flow is not known when the graph is built has no
   // op-graph form: `if (theta > 0)` picks its arm at evaluation time, while a
   // DataOnly graph-local predicate may be unavailable to the data interpreter.
-  // Such a region compiles
-  // instead into a register program (mir_prog.hpp) that one OP_ISLAND
-  // runs -- forward on doubles, backward replayed under stan-math's
-  // nested autodiff, which differentiates the arm that actually ran.
-  // That is what CmdStan's generated C++ does for the same statement,
-  // because it is the same autodiff over the same arithmetic.
+  // Such a region lowers instead to a StanLIR program
+  // (stanlir_lower_mir.hpp) that one OP_ISLAND runs, and whose reverse pass
+  // differentiates the arm that actually ran, as CmdStan's autodiff does
+  // for the same statement.
   //
   // Unlike the carver's islands (island.cpp) this is not an optimization
   // and STANLI_NO_ISLAND does not disable it: without it the model does
@@ -1789,17 +1792,17 @@ struct Lowering {
     // scalar slots and subsequent lowering must stop treating them as folded
     // compile-time values.
     std::vector<bool> out_is_int;
-    // The register view of each live-out as the region compiler left it:
-    // the authority on shape when the outside declaration was zero-size
-    // and the region's assignment sized it.
-    std::vector<Range> out_views;
-    // The live-outs whose empty status also leaves the region, as indices
-    // into out_names; the status registers follow the target's.
-    std::vector<size_t> out_empty_status;
+    // The view of each live-out as the region lowerer left it: the
+    // authority on shape when the outside declaration was zero-size and the
+    // region's assignment sized it.
+    std::vector<ir::OuterValue> out_views;
     bool has_target = false;  // the region contributed to the target
     // A print or reject is observable even when every data live-out is empty,
     // so an emitter must not treat the region as having nothing to produce.
     bool has_effect = false;
+    // Locals whose empty status (kEmptyStatusPrefix) leaves the region, one
+    // live-out each after the values.
+    std::vector<std::string> empty_status_names;
   };
   static bool expr_adds_to_target(const mir::Expr& e);
 
@@ -1832,6 +1835,11 @@ struct Lowering {
   // trip until one would emit an island that takes in more than
   // kWideTripIsland elements, and then lowered again as one island.
   static constexpr int64_t kWideTripIsland = 64;
+  // The most value cells that a runtime-control region's plain StanLIR
+  // function may hold (MirIslandOptions::max_plain_cells): 8 MB of doubles,
+  // the register cap of the island compiler that StanLIR replaced. A region
+  // past it is refused, so its statements lower one at a time instead.
+  static constexpr int64_t kMaxIslandPlainCells = int64_t{1} << 20;
   struct WideTripIsland {};  // not a CompileError: no fallback may catch it
   const mir::Stmt* wa_trial_loop = nullptr;
   bool wa_trial_armed = false;
@@ -2026,44 +2034,34 @@ struct Lowering {
     }
     return true;
   }
-  // Data-only operands of a retained call are folded while the Program is
-  // compiled, as their graph counterparts are.
-  DataMap::Entry program_constant(ProgramCompiler& c, const mir::Expr& arg,
-                                  const std::string& role) {
-    auto value = try_eval_pure(arg);
-    if (!value) c.bail(role + " must be data-only and known at compile time");
-    return std::move(*value);
-  }
-  double program_scalar_real(ProgramCompiler& c, const mir::Expr& arg,
-                             const std::string& role) {
-    const DataMap::Entry value = program_constant(c, arg, role);
-    if (value.is_int) {
-      if (value.i.size() != 1) c.bail(role + " must be one real");
-      return static_cast<double>(value.i[0]);
-    }
-    if (value.r.size() != 1) c.bail(role + " must be one real");
-    return value.r[0];
-  }
-  long program_scalar_int(ProgramCompiler& c, const mir::Expr& arg,
-                          const std::string& role) {
-    const DataMap::Entry value = program_constant(c, arg, role);
-    if (!value.is_int || value.i.size() != 1)
-      c.bail(role + " must be one integer");
-    return value.i[0];
-  }
-  std::vector<double> program_vector_real(ProgramCompiler& c,
-                                          const mir::Expr& arg,
-                                          const std::string& role) {
-    DataMap::Entry value = program_constant(c, arg, role);
-    if (value.is_int) c.bail(role + " must be a real vector");
-    return std::move(value.r);
-  }
-  // Bind callback arguments [begin, end) of a retained call compiled in a
-  // Program. Data arguments fold into the spec; active ones are copied into
-  // one register run, which the kernel receives as theta.
-  Range program_callback_theta(ProgramCompiler& c, const mir::Expr& e,
-                               size_t begin, size_t end, RetainedCallback& spec,
-                               int* parameter_count);
+  // A higher-order call inside a StanLIR region, retained as the graph
+  // kernel it would be outside one (MirIslandOptions::higher_order).
+  bool region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
+                           ir::RegionValue* out);
+  bool region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
+                               ir::RegionValue* out);
+  bool region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
+                         ir::RegionValue* out);
+  bool region_ode(const mir::Expr& e, ir::RegionCalls& c, ir::RegionValue* out);
+  bool region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
+                          ir::RegionValue* out);
+  bool region_dae(const mir::Expr& e, ir::RegionCalls& c, ir::RegionValue* out);
+  // Callback arguments [begin, end): data arguments fold into the spec,
+  // active ones are packed into one vector, which the kernel receives as
+  // theta.
+  ir::RegionValue region_callback_theta(ir::RegionCalls& c, const mir::Expr& e,
+                                        size_t begin, size_t end,
+                                        RetainedCallback& spec,
+                                        int* parameter_count);
+  // Data-only operands of a retained call fold at compile time, as their
+  // graph counterparts do.
+  double region_scalar_real(ir::RegionCalls& c, const mir::Expr& arg,
+                            const std::string& role);
+  long region_scalar_int(ir::RegionCalls& c, const mir::Expr& arg,
+                         const std::string& role);
+  std::vector<double> region_vector_real(ir::RegionCalls& c,
+                                         const mir::Expr& arg,
+                                         const std::string& role);
 
   static OdeSpec::Solver ode_solver(mir::OdeMethod method) {
     switch (method) {
@@ -2077,69 +2075,27 @@ struct Lowering {
         return OdeSpec::RK45;
     }
   }
-  // Retained higher-order algorithms use the graph kernel ABI even when
-  // their call site sits in a runtime-control Program. The Program owns the
-  // same specification object a graph Op would own, while kernel_call owns
-  // all register binding, scratch sizing, and reverse-mode wiring.
-  bool lower_program_variadic_algebra(ProgramCompiler& c, const mir::Expr& e,
-                                      Range* out_range);
-
-  bool lower_program_quadrature(ProgramCompiler& c, const mir::Expr& e,
-                                Range* out_range);
-
-  bool lower_program_ode(ProgramCompiler& c, const mir::Expr& e,
-                         Range* out_range);
-
-  bool lower_program_ode_adjoint(ProgramCompiler& c, const mir::Expr& e,
-                                 Range* out_range);
-
-  bool lower_program_dae(ProgramCompiler& c, const mir::Expr& e,
-                         Range* out_range);
-
-  bool lower_program_higher_order(ProgramCompiler& c, const mir::Expr& e,
-                                  Range* out_range);
-
-  // Compile `s` (a statement region) or `e` (a ternary) into a program.
-  // `copies_across_checks` is finalize_island_program's argument.
+  // Compile `s` (a statement region) or `e` (a ternary) into a StanLIR
+  // program; fails the lowering when the region lowerer refuses it.
   void lower_island(const mir::Stmt* s, const mir::Expr* e, IslandRegion* reg,
-                    Range* expr_out, std::shared_ptr<IslandProg>* prog_out,
-                    bool copies_across_checks = false);
+                    ir::OuterValue* expr_out,
+                    std::shared_ptr<SlrIsland>* prog_out);
 
-  void configure_island_compiler(ProgramCompiler& c, IslandProg& prog,
-                                 IslandRegion& region,
-                                 const std::set<std::string>& names,
-                                 const mir::Stmt* s);
-  // A caller that refuses a program longer than max_code passes it, and
-  // `adjoints` counts the adjoints that gen_adjoint was asked for. With
-  // `copies_across_checks`, copy propagation also runs in a program that
-  // holds a PRINT, REJECT or EXTREMA_RANGE (program_copy_modelled). Only
-  // the guard-chain merge asks for it, because its correspondence check
-  // proves that the result has the separate statements' adjoints; any other
-  // island keeps the summation order that it had without it.
-  void finalize_island_program(
-      IslandProg& prog, bool native, bool keep_every_clear = false,
-      bool propagate_copies = false,
-      size_t max_code = std::numeric_limits<size_t>::max(),
-      int64_t* adjoints = nullptr, bool copies_across_checks = false);
-  void finalize_island_program_once(IslandProg& prog, bool native,
-                                    bool keep_every_clear,
-                                    bool propagate_copies, size_t max_code,
-                                    int64_t* adjoints,
-                                    bool copies_across_checks);
-  std::vector<int> pack_island_inputs(IslandProg& prog,
+  // The hooks that the StanLIR region lowerer (stanlir_lower_mir.hpp) needs
+  // from this lowering: how outer names bind, which integers are known, and
+  // the static types of the enclosing function. Each live-in that the
+  // lowerer binds is recorded in *bound as (name, slot), in binding order.
+  ir::MirIslandOptions island_options(
+      const std::set<std::string>& names, const mir::Stmt* s,
+      std::vector<std::pair<std::string, int>>* bound,
+      const mir::Expr* e = nullptr);
+  std::vector<int> pack_island_inputs(SlrIsland& island,
                                       std::vector<int> inputs);
   // Which graph slots a parameter reaches, found as the island carver and
   // the region map find it: forward from the parameter slots through every
   // op so far. Swept incrementally; wa_rollback discards the sweep, because
   // it removes ops whose slots later lowering reuses.
   const std::vector<char>& slot_activity();
-  // Mark live-in k of `prog` active only when a parameter reaches
-  // in_slots[k], so that gen_adjoint generates no adjoint for data. Leaves
-  // the all-active default where the graph's parameter slots do not
-  // describe activity (a structured-loop trial imports every outer value
-  // as a non-parameter slot) or where the live-ins and slots differ.
-  void mark_live_in_activity(IslandProg& prog,
-                             const std::vector<int>& in_slots);
   bool lower_region_map(const mir::Stmt& s, long lo, long hi);
   // Why the region map cannot take the loop, from its MIR alone, or empty.
   // Sets the real that collects the terms, if the body does not add to the
@@ -2148,9 +2104,9 @@ struct Lowering {
                                const mir::Expr** accumulator_read);
 
   // The OP_ISLAND for a compiled region, plus one extraction per live-out.
-  void emit_island(const std::shared_ptr<IslandProg>& prog,
+  void emit_island(const std::shared_ptr<SlrIsland>& island,
                    const IslandRegion& reg, const std::vector<int>& out_lens,
-                   std::vector<int>* out_slots);
+                   std::vector<int>* out_slots, uint16_t opcode = OP_ISLAND);
 
   void push_target_term(int slot) {
     if (target_scale != 1.0)
@@ -2169,22 +2125,10 @@ struct Lowering {
   // `if (<not known while building the graph>) ... else ...`
   void lower_runtime_ifelse(const mir::Stmt& s);
   // Emit a compiled region's island and bind its live-outs and target term.
-  void commit_island_region(const std::shared_ptr<IslandProg>& prog,
+  void commit_island_region(const std::shared_ptr<SlrIsland>& island,
                             const IslandRegion& reg);
-  // What lower_runtime_ifelse compiled for a statement, while a guard chain
-  // listens (runtime_island_log).
-  struct RuntimeIsland {
-    const mir::Stmt* stmt = nullptr;
-    std::shared_ptr<IslandProg> prog;
-    IslandRegion reg;
-    bool emitted = false;
-  };
-  std::vector<RuntimeIsland>* runtime_island_log = nullptr;
-  // Guard-chain merge (lower_stmt.cpp): whether body[i] and body[i + 1] can
-  // start a chain, and the lowering of the chain that starts at body[i].
-  bool guard_chain_candidate(const std::vector<mir::Stmt>& body, size_t i);
-  Flow lower_guard_chain(const std::vector<mir::Stmt>& body, size_t i,
-                         size_t* next);
+  // The slot view of a value that a StanLIR region produced.
+  SlotInfo outer_view_info(const ir::OuterValue& v);
 
   // `<not known while building the graph> ? a : b`
   Val lower_runtime_ternary(const mir::Expr& e);
@@ -2621,10 +2565,11 @@ struct Lowering {
   // before first binding.
   std::map<std::string, DeclView> decls;
   // A container that a region gave its size in a branch that may not have
-  // run: the slot holding its empty status, 1 while it is empty. A later
-  // region reads the status; the first read in graph code checks it.
+  // run. The StanLIR region lowerer refuses such a region, so no region
+  // registers one; the map stays for the structured-loop lowering.
   std::map<std::string, int> empty_status_slots;
-  // Raises an error at run time if `name` is still empty here.
+  // Raises an error at run time if `name` is still empty here (a no-op
+  // while no region registers an empty status).
   void require_assigned(const std::string& name);
 
   void count_data_copy(const std::map<std::string, DataMap::Entry>& env) {
@@ -3065,14 +3010,6 @@ struct Lowering {
   // Lowers `body` in order up to the first statement that leaves it.
   Flow lower_stmts(const std::vector<mir::Stmt>& body) {
     for (size_t i = 0; i < body.size();) {
-      if (guard_chain_candidate(body, i)) {
-        size_t next = i + 1;
-        if (const Flow flow = lower_guard_chain(body, i, &next);
-            flow != Flow::Next)
-          return flow;
-        i = next;
-        continue;
-      }
       if (const Flow flow = lower_stmt(body[i]); flow != Flow::Next)
         return flow;
       ++i;

@@ -1030,7 +1030,7 @@ To run the post-merge jobs on a branch, use
 
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
-| [cross-path matrix](#comparing-stanlis-execution-paths) | every fixture at 3 points and the 22 cogmod models at 13, under 19 execution configurations | each other, in every bit, with a ledger | PR on Linux x86-64, in the build with developer switches. Post-merge under AddressSanitizer and on Windows ARM64 | transformed data, which has one engine, and an error that every path shares |
+| [cross-path matrix](#comparing-stanlis-execution-paths) | every fixture at 3 points and the 22 cogmod models at 13, under 12 execution configurations | each other, in every bit, with a ledger | PR on Linux x86-64, in the build with developer switches. Post-merge under AddressSanitizer and on Windows ARM64 | transformed data, which has one engine, and an error that every path shares |
 | [posteriordb cross-path](#comparing-stanlis-execution-paths) | the posteriordb models under the same configurations plus one pass-off set | each other, within 1e-11 | by hand after pass changes | an error present in both cells |
 | [compiler producer parity](#stan-language-coverage) | compact MIR bytes from the native, JavaScript and Windows (`stanli-compile.exe`) compilers | each other, byte for byte | PR | numerical behavior |
 | [interpreter oracle](#the-interpreter-oracle) | every fixture, lit case and regression model at 5 points: log density, gradient at 2 of them, `write_array`, printed output and errors | the MIR interpreter on `--passes none` MIR, with a ledger | PR (CTest) | solver models below the solver's tolerance, gradients of models with more than 200 parameters, and a bug that the interpreter shares |
@@ -1153,11 +1153,11 @@ source from before the fix.
 ### Comparing stanli's execution paths
 
 stanli can run a model in three ways: graph lowering, the MIR interpreter and
-the register program. Each one implements Stan's operations separately, so
+StanLIR programs. Each one implements Stan's operations separately, so
 one can be wrong while another is right.
 
 [`tests/cross_path.hpp`](tests/cross_path.hpp) compiles a model once for each
-of 19 configurations and compares the results at three points. Every bit must
+of 12 configurations and compares the results at three points. Every bit must
 match. [`tests/cross_path_ledger.json`](tests/cross_path_ledger.json) lists
 the exceptions, each with a cause and a bound in ULP. A full run fails if an
 entry excuses nothing.

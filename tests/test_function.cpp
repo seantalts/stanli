@@ -41,8 +41,7 @@ stanli::DataMap::Entry compiled_call(stanli::Function& function,
   auto result = function(args);
   const auto report = diagnostic.finish();
   const bool compiled =
-      report.find("\"value_engine\":\"register_program\"") !=
-          std::string::npos &&
+      report.find("\"value_engine\":\"stanlir\"") != std::string::npos &&
       report.find("\"interpreter_events\":[]") != std::string::npos &&
       report.find("\"event\":") == std::string::npos;
   if (!compiled)

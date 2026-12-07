@@ -26,7 +26,7 @@ def main(host):
     selections = [r for r in reports if r.get('kind') == 'execution_function_selection']
     traces = [r for r in reports if r.get('kind') == 'execution_trace']
     assert len(selections) == len(traces) == 4, run.stderr
-    assert all(r['value_engine'] == 'register_program' for r in selections), run.stderr
+    assert all(r['value_engine'] == 'stanlir' for r in selections), run.stderr
     assert all(not r['interpreter_events'] for r in traces), run.stderr
     worst = 0
     rows = [json.loads(line) for line in run.stdout.splitlines()]

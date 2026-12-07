@@ -311,7 +311,11 @@ class Functions(unittest.TestCase):
     def tearDown(self):
         mp.dps = self._dps
 
-    def close(self, a, b, tol=mpf(10) ** -50):
+    def close(self, a, b, tol=None):
+        # The default is computed here: a default argument runs when the class
+        # is defined, which raises NameError when mpmath is missing.
+        if tol is None:
+            tol = mpf(10) ** -50
         self.assertLess(abs(a - b), tol, (a, b))
 
     def test_csr_matrix_times_vector(self):

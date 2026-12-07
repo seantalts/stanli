@@ -5,7 +5,7 @@
 
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
 
 #include <stan/math.hpp>
 #include <cfloat>
@@ -1097,7 +1097,7 @@ static void test_long_jacobian_sums() {
 }
 
 // A callable bound transform (lower_bound_jacobian, ...) runs on the graph
-// kernel, or through run_program_transform in an island or the interpreter,
+// kernel, or through run_transform_call in an island or the interpreter,
 // and both must give the same bits: the values, the log Jacobian and, on
 // vars, the adjoints of x and of each bound. The cases cover a scalar and a
 // container longer than kPairwiseBlock, shared and per-element bounds,
@@ -1145,7 +1145,7 @@ static void check_paths(const PathCase& c) {
   k.backward(ctx);
   // The register program: x, the bounds, the result and the Jacobian in one
   // register file.
-  Program::Transform tr;
+  TransformCall tr;
   tr.kind = c.kind;
   tr.direction = TransformDirection::Jacobian;
   tr.n_in = two ? 3 : 2;
@@ -1167,7 +1167,7 @@ static void check_paths(const PathCase& c) {
   };
   std::vector<double> dreg(tr.jac + 1, 0.0);
   fill(dreg.data());
-  run_program_transform(tr, dreg.data());
+  run_transform_call(tr, dreg.data());
   const std::string tag = std::string("paths ") + c.name;
   for (int64_t i = 0; i < n; ++i)
     expect_eq(tag + " double value " + std::to_string(i), dreg[tr.out + i],
@@ -1177,7 +1177,7 @@ static void check_paths(const PathCase& c) {
     stan::math::nested_rev_autodiff nested;
     std::vector<var> vreg(tr.jac + 1, var(0.0));
     fill(vreg.data());
-    run_program_transform(tr, vreg.data());
+    run_transform_call(tr, vreg.data());
     var objective = jac_adj * vreg[tr.jac];
     for (int64_t i = 0; i < n; ++i)
       objective = objective + dout[i] * vreg[tr.out + i];

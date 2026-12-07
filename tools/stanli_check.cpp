@@ -42,7 +42,6 @@
 #include <stanli/compile.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/large_stack.hpp>
-#include <stanli/region_map.hpp>
 #include <stanli/wa_interp.hpp>
 #include <stanli/builtin_registry.hpp>
 
@@ -777,8 +776,6 @@ int main(int argc, char** argv) {
             std::fill(grad.begin(), grad.end(), 0.0);
             print_sweep_point(k, ex.gradient(grad.data()), grad);
             ++evaluated;
-          } catch (const stanli::RegionMapUncleanSweep&) {
-            throw;
           } catch (const std::exception&) {
           }
         }

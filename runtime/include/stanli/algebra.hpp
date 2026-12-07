@@ -1,7 +1,7 @@
 // Compile-time description of a legacy algebra_solver call.  The algebraic
 // system remains callable after lowering because the root finder chooses the
 // unknown vector values at runtime.  This owns the MIR function table, data,
-// tolerances, and (when possible) a compiled register program for the system.
+// tolerances, and (when possible) a compiled StanLIR program for the system.
 #ifndef STANLI_ALGEBRA_HPP
 #define STANLI_ALGEBRA_HPP
 
@@ -39,9 +39,9 @@ struct AlgebraSpec : RetainedCallback {
   }
 };
 
-// Algebra systems take (unknown, ...) while RhsProgram seeds a leading
-// scalar time. A synthetic, unused time formal lets the ODE register
-// machine compile the system unchanged; the retained definition keeps the
+// Algebra systems take (unknown, ...) while the callback convention leads
+// with a scalar time. A synthetic, unused time formal lets the callback
+// compiler take the system unchanged; the retained definition keeps the
 // source signature for the interpreter fallback.
 inline mir::FunDef with_leading_time(const mir::FunDef& system) {
   mir::FunDef adapted = system;

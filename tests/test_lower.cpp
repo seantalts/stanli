@@ -11,11 +11,11 @@
 #include <stanli/function_registry.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/island.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/structured_loop.hpp>
 #include <stanli/packet.hpp>
-#include <stanli/region_map.hpp>
 #include <stanli/wa_interp.hpp>
 
 #include <stan/io/dump.hpp>
@@ -942,6 +942,9 @@ static void test_bounded_specialization() {
       const auto data = DataMap::from_json(json.str());
       const auto compile = [&](const char* flag) {
         test_setenv("STANLI_BOUNDED_SPECIALIZATION", flag, 1);
+        // A region map can run this loop whole, before specialization is
+        // tried; this test is about specialization.
+        test_setenv("STANLI_REGION_MAP", "0", 1);
         if (n == 1 && mode == 0 && std::string(flag) == "0")
           test_setenv("STANLI_STRUCTURED_LOOPS", "1", 1);
         stanli_test::StdoutCapture output;
@@ -949,6 +952,7 @@ static void test_bounded_specialization() {
         test_unsetenv("STANLI_STRUCTURED_LOOPS");
         const auto text = output.finish();
         test_unsetenv("STANLI_BOUNDED_SPECIALIZATION");
+        test_unsetenv("STANLI_REGION_MAP");
         check(text == "prepared once\n", "specialization prepares data once");
         check(cm.transformed_data_draws,
               "specialization retains TD RNG metadata");
@@ -1038,8 +1042,9 @@ static void test_udf_tail_branch() {
         "udf tail branch unrolls to one region per observation");
   for (const Op& op : unrolled.graph.ops)
     if (op.opcode == OP_ISLAND)
-      check(static_cast<const IslandProg*>(op.udata)->n_regs < n,
-            "udf tail branch region registers independent of N");
+      check((int64_t)static_cast<const SlrIsland*>(op.udata)
+                    ->program->module->types.size() < n,
+            "udf tail branch region values independent of N");
   const std::vector<double>& y = data.at("y").r;
   for (const double mu0 : {0.3, -1.5}) {
     stan::math::var mu = mu0;
@@ -1136,16 +1141,28 @@ static void test_region_dynamic_index(bool map) {
   for (const Op& op : cm.graph.ops) {
     if (op.opcode != region) continue;
     ++islands;
-    const auto& prog = *static_cast<const IslandProg*>(op.udata);
-    const bool indexed =
-        std::any_of(prog.code.begin(), prog.code.end(),
-                    [](const auto& i) { return i.code == Program::DYN_INDEX; });
+    const ir::StanLirProgram& prog =
+        *static_cast<const SlrIsland*>(op.udata)->program;
+    const ir::Module& m = *prog.module;
+    // An Extract whose index is computed at run time.
+    bool indexed = false;
+    for (const ir::Op& o : m.ops) {
+      if (o.kind != ir::OpKind::Extract) continue;
+      for (uint32_t k = 1; k < o.n_in; ++k) {
+        const ir::ValueId idx = m.in(o, (int)k);
+        bool constant = false;
+        for (const ir::Op& d : m.ops)
+          if (d.kind == ir::OpKind::Const && d.n_out == 1 && m.out(d) == idx)
+            constant = true;
+        indexed |= !constant;
+      }
+    }
     dynamic += indexed;
-    native += indexed && prog.native_adj;
+    native += indexed && prog.ad.bwd_fn != ir::kNone;
   }
   check(islands > 0 && dynamic == islands,
-        "dynamic index regions lower through DYN_INDEX");
-  check(native == dynamic, "dynamic index regions get a native adjoint");
+        "dynamic index regions lower through a run-time Extract");
+  check(native == dynamic, "dynamic index regions get a reverse sweep");
   const std::vector<double>& y = data.at("y").r;
   const double points[][4] = {{0.4, -0.2, 0.7, 0.6},
                               {-0.3, 0.8, 0.1, -0.5},
@@ -1198,8 +1215,9 @@ static void test_udf_constant_branch() {
   for (const Op& op : cm.graph.ops) {
     if (op.opcode != OP_ISLAND) continue;
     ++islands;
-    const auto& prog = *static_cast<const IslandProg*>(op.udata);
-    check(prog.calls.empty(), "udf constant branch drops the unused arm");
+    const auto& prog = *static_cast<const SlrIsland*>(op.udata)->program;
+    check(prog.module->sites.empty(),
+          "udf constant branch drops the unused arm");
   }
   check(islands > 0, "udf constant branch lowers through regions");
   const std::vector<double>& y = data.at("y").r;
@@ -6225,12 +6243,10 @@ int main() {
   // Parameter-dependent truncation must retain its real normalizer. These
   // CmdStan values/gradients are from the independent conformance oracle:
   // https://github.com/seantalts/stanli/actions/runs/36575332712
-  // Exercise generated reverse and var replay, including support rejection.
-  for (bool replay : {false, true}) {
-    if (replay) test_setenv("STANLI_NO_NATIVE_ADJ", "1", 1);
+  // Includes support rejection.
+  {
     auto tm = compile_model(slurp("tests/fixtures/trunc_param.mir"),
                             DataMap::from_json("{}"));
-    if (replay) test_unsetenv("STANLI_NO_NATIVE_ADJ");
     Executor tex(std::move(tm.graph));
     tm.bind(tex);
     const double points[][2] = {{0.0, 0.0}, {0.25, -0.2}};
@@ -6909,6 +6925,14 @@ int main() {
       // (optable.hpp), not Stan Math's y * (1 - y); the reference spells
       // them the same way, and tests/test_mir_unary_fallback.cpp holds both
       // to their true values.
+      // inv_logit with logistic_slope's derivative.
+      const auto inv_logit_slope = [](const var& x) {
+        const double v = x.val();
+        const double y = stan::math::inv_logit(v);
+        return stan::math::make_callback_var(y, [x, v, y](auto& vi) mutable {
+          x.adj() += vi.adj() * stanli::logistic_slope(v, y);
+        });
+      };
       const auto phi_approx = [](const var& x) {
         const double v = x.val();
         const double w = 0.07056 * v * (v * v) + 1.5976 * v;
@@ -6919,7 +6943,7 @@ int main() {
             });
       };
       for (int i = 0; i < 3; ++i) {
-        u.push_back(stanli::program_inv_logit(a[i]));
+        u.push_back(inv_logit_slope(a[i]));
         lu.push_back(stan::math::log(u[i]));
         wm.push_back(-0.2 * u[i]);
         pos.push_back(stan::math::exp(a[i]));
@@ -7326,13 +7350,13 @@ int main() {
     int dae_calls = 0;
     for (const Op& op : dm.graph.ops) {
       if (op.opcode != OP_ISLAND) continue;
-      const auto* program = static_cast<const IslandProg*>(op.udata);
-      for (const Program::Call& call : program->calls) {
+      const auto* island = static_cast<const SlrIsland*>(op.udata);
+      for (const ir::KernelSite& call : island->program->module->sites) {
         if (call.opcode != OP_DAE) continue;
         ++dae_calls;
-        const auto* spec = static_cast<const DaeSpec*>(call.udata_owner.get());
-        check(spec != nullptr && spec->prog.ok,
-              "DAE retained callback register program");
+        const auto* spec = static_cast<const DaeSpec*>(call.udata.get());
+        check(spec != nullptr && spec->prog != nullptr,
+              "DAE retained callback StanLIR program");
       }
     }
     check(dae_calls == 2, "DAE and DAE_tol use shared kernel calls");
@@ -7442,14 +7466,13 @@ int main() {
     int adjoint_calls = 0;
     for (const Op& op : am.graph.ops) {
       if (op.opcode != OP_ISLAND) continue;
-      const auto* program = static_cast<const IslandProg*>(op.udata);
-      for (const Program::Call& call : program->calls) {
+      const auto* island = static_cast<const SlrIsland*>(op.udata);
+      for (const ir::KernelSite& call : island->program->module->sites) {
         if (call.opcode != OP_ODE_ADJOINT) continue;
         ++adjoint_calls;
-        const auto* spec =
-            static_cast<const OdeAdjointSpec*>(call.udata_owner.get());
-        check(spec != nullptr && spec->prog.ok,
-              "adjoint ODE retained callback register program");
+        const auto* spec = static_cast<const OdeAdjointSpec*>(call.udata.get());
+        check(spec != nullptr && spec->prog != nullptr,
+              "adjoint ODE retained callback StanLIR program");
       }
     }
     check(adjoint_calls == 2, "adjoint ODE shared kernel calls");

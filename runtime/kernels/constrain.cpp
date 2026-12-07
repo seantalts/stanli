@@ -9,6 +9,7 @@
 //
 // out = constrained values, out2 = summed log-jacobian term.
 #include <stanli/graph.hpp>
+#include <stanli/kernel_call.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 #include <stanli/bound_transform.hpp>
@@ -611,9 +612,60 @@ void check_lub_free_fwd(KernelCtx& ctx) {
   ctx.out.data[0] = 0.0;
 }
 
+// The structured inverse transforms (`simplex_unconstrain`, ...), with Stan
+// Math's *_free functions through the same TransformCall the interpreter
+// runs. in[0] holds the constrained leaves in graph order; idata is
+// {kind, in_rows, in_cols, batch, out_rows, out_cols}. Stan Math has no rev
+// overloads for these, so the pullback differentiates the same templated
+// arithmetic on a nested tape, as CmdStan's autodiff does.
+TransformCall free_structured_call(const KernelCtx& ctx) {
+  TransformCall tr;
+  tr.kind = static_cast<CallableTransformKind>(ctx.idata[0]);
+  tr.direction = TransformDirection::Unconstrain;
+  tr.n_in = 1;
+  tr.in_rows = ctx.idata[1];
+  tr.in_cols = ctx.idata[2];
+  tr.batch = ctx.idata[3];
+  tr.out_rows = ctx.idata[4];
+  tr.out_cols = ctx.idata[5];
+  tr.inner_raw = tr.in_cols ? tr.in_rows * tr.in_cols : tr.in_rows;
+  tr.in[0] = 0;
+  tr.in_len[0] = (int32_t)ctx.in[0].len;
+  tr.out = (int32_t)ctx.in[0].len;
+  tr.out_len = (int32_t)ctx.out.len;
+  tr.jac = tr.out + tr.out_len;
+  return tr;
+}
+void free_structured_fwd(KernelCtx& ctx) {
+  const TransformCall tr = free_structured_call(ctx);
+  std::vector<double> reg((size_t)tr.jac + 1, 0.0);
+  std::copy(ctx.in[0].data, ctx.in[0].data + ctx.in[0].len, reg.begin());
+  run_transform_call(tr, reg.data());
+  std::copy(reg.begin() + tr.out, reg.begin() + tr.out + tr.out_len,
+            ctx.out.data);
+}
+void free_structured_bwd(KernelCtx& ctx) {
+  if (ctx.in_adj[0].data == nullptr || ctx.out.len == 0) return;
+  using stan::math::var;
+  const TransformCall tr = free_structured_call(ctx);
+  stan::math::nested_rev_autodiff nested;
+  std::vector<var> reg((size_t)tr.jac + 1, var(0.0));
+  for (int64_t i = 0; i < ctx.in[0].len; ++i)
+    reg[(size_t)i] = ctx.in[0].data[i];
+  run_transform_call(tr, reg.data());
+  var seeded = 0.0;
+  for (int32_t i = 0; i < tr.out_len; ++i)
+    seeded += ctx.out_adj_vec.data[i] * reg[(size_t)(tr.out + i)];
+  stan::math::grad(seeded.vi_);
+  for (int64_t i = 0; i < ctx.in[0].len; ++i)
+    ctx.in_adj[0].data[i] += reg[(size_t)i].adj();
+}
+
 }  // namespace
 
 void register_constrain_kernels() {
+  register_kernel(OP_FREE_STRUCTURED,
+                  Kernel{free_structured_fwd, free_structured_bwd, nullptr});
   register_kernel(OP_CHECK_OFFSET_MULTIPLIER,
                   Kernel{check_offset_multiplier_fwd, nullptr, nullptr});
   register_kernel(OP_CHECK_LUB_FREE,

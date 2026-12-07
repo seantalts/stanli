@@ -81,14 +81,11 @@ static void test_opaque_payload_not_hoisted() {
   const int values = g.add_slot(6, false);
   fills.emplace_back(values, std::vector<double>(6, 0.));
   for (int lane = 0; lane < 6; ++lane) {
-    auto p = std::make_shared<IslandProg>();
-    p->n_regs = 3;
-    p->ins = {{0, 1}};
-    p->pool = {double(lane + 1)};
-    p->code = {{Program::CONST, 1, 0}, {Program::MUL, 2, 0, 1}};
-    p->out_regs = {2};
-    expect("opaque adjoint generated", gen_adjoint(*p));
-    p->native_adj = true;
+    auto p = testutil::make_island(
+        {1}, [&](ir::Builder& b, const std::vector<ir::ValueId>& x) {
+          return std::vector<ir::ValueId>{
+              b.binary(ir::BinaryOp::Mul, x[0], b.constant(double(lane + 1)))};
+        });
     const int value = g.add_slot(1, false);
     const int op = g.add_op(OP_ISLAND, {x}, value);
     g.ops[op].udata = p.get();

@@ -43,34 +43,14 @@
 namespace stanli {
 namespace {
 
-// The user function a solver op calls back into, or null for other ops.
-const RetainedCallback* solver_callback(const Op& op) {
-  switch (op.opcode) {
-    case OP_ODE:
-      return static_cast<const OdeSpec*>(op.udata);
-    case OP_ODE_ADJOINT:
-      return static_cast<const OdeAdjointSpec*>(op.udata);
-    case OP_DAE:
-      return static_cast<const DaeSpec*>(op.udata);
-    case OP_ALGEBRA_SOLVER:
-      return static_cast<const AlgebraSpec*>(op.udata);
-    case OP_QUADRATURE:
-      return static_cast<const QuadratureSpec*>(op.udata);
-    default:
-      return nullptr;
-  }
-}
-
 // Whether the program that an op's payload carries can print or reject. A
 // callback that did not compile runs in the interpreter, whose effects are
 // not known here, so it counts as one that can.
 bool payload_has_effect(const Op& op) {
   if (op.udata == nullptr) return false;
   if (op.opcode == OP_ISLAND)
-    return island_has_effect(*static_cast<const IslandProg*>(op.udata));
-  if (const RetainedCallback* callback = solver_callback(op))
-    return !callback->prog.ok || island_has_effect(callback->prog);
-  return false;
+    return island_has_effect(*static_cast<const SlrIsland*>(op.udata));
+  return solver_callback_has_effect(op.opcode, op.udata);
 }
 
 // True for each op whose inputs are all data, constants, or the outputs of

@@ -1,607 +1,12 @@
 #include "lower_internal.hpp"
 #include <stanli/debug_switch.hpp>
 #include <stanli/reduce_sum.hpp>
-#include <stanli/region_map.hpp>
 #include <stanli/detail/input_ranges.hpp>
 #include <stanli/threading.hpp>
 
 namespace stanli {
 namespace lower_detail {
 
-namespace {
-Range scalar_solver_controls(ProgramCompiler& c, const mir::Expr& e,
-                             size_t begin, size_t count = 3) {
-  Range controls{c.alloc(static_cast<int>(count)), static_cast<int>(count)};
-  for (size_t k = 0; k < count; ++k) {
-    const Range value = c.expr(e.args[begin + k]);
-    if (!c.is_scalar(value)) c.bail(e.name + ": solver control must be scalar");
-    c.emit(Program::MOV, controls.reg + static_cast<int>(k), value.reg);
-  }
-  return controls;
-}
-}  // namespace
-
-// Bind callback arguments [begin, end) of a retained call compiled in a
-// Program. Data arguments fold into the spec; active ones are copied into
-// one register run, which the kernel receives as theta.
-Range Lowering::program_callback_theta(ProgramCompiler& c, const mir::Expr& e,
-                                       size_t begin, size_t end,
-                                       RetainedCallback& spec,
-                                       int* parameter_count) {
-  std::vector<Range> active = pack_callback_arguments<Range>(
-      spec, e.args, begin, end,
-      [&](size_t i, RhsArg& binding) {
-        Range value = c.expr(e.args[i]);
-        if (e.args[i].unsized.depth) binding.dims = value.dims;
-        if (value.kind == ViewKind::Matrix) {
-          binding.rows = value.rows;
-          binding.cols = value.cols;
-        }
-        return std::make_pair(value, value.len);
-      },
-      [&](size_t i, RhsArg& binding) {
-        DataMap::Entry value =
-            program_constant(c, e.args[i], e.name + " data argument");
-        if (value.is_int)
-          c.bail(e.name + ": real data argument is integer-valued");
-        if (e.args[i].unsized.depth) binding.dims = value.dims;
-        const bool matrix = e.args[i].unsized.depth == 0 &&
-                            e.args[i].unsized.leaf == mir::UnsizedLeaf::Matrix;
-        if (matrix) {
-          if (value.dims.size() != 2)
-            c.bail(
-                e.name +
-                ": matrix callback argument has incomplete logical dimensions");
-          binding.rows = value.dims[0];
-          binding.cols = value.dims[1];
-        }
-        const bool nested_matrix =
-            e.args[i].unsized.depth != 0 &&
-            e.args[i].unsized.leaf == mir::UnsizedLeaf::Matrix;
-        return graph_order(value, matrix, nested_matrix);
-      },
-      [&](size_t i, RhsArg& binding) -> std::optional<std::vector<int>> {
-        const auto& arg = e.args[i];
-        std::vector<long> values;
-        if (arg.unsized.depth == 0) {
-          long value;
-          if (!c.try_cint(arg, &value)) return std::nullopt;
-          values = {value};
-        } else if (!c.external_int_array(arg, &values, &binding.dims)) {
-          if (!c.try_cints(arg, &values)) return std::nullopt;
-          Range shape;
-          if (!c.static_view(arg, &shape)) return std::nullopt;
-          binding.dims =
-              shape.dims.empty() ? std::vector<int64_t>{shape.len} : shape.dims;
-        }
-        return std::vector<int>(values.begin(), values.end());
-      },
-      [&](const std::string& message) { c.bail(e.name + ": " + message); },
-      in_write_array);
-  int total = 0;
-  for (const Range& value : active) {
-    if (value.len > ProgramCompiler::kMaxRegs - total)
-      c.bail(e.name + ": active callback arguments are too large");
-    total += value.len;
-  }
-  *parameter_count = total;
-  Range theta{total == 0 ? c.konst(0.0) : c.alloc(total),
-              total == 0 ? 1 : total};
-  theta.kind = ViewKind::Vector;
-  int at = 0;
-  for (const Range& value : active)
-    for (int k = 0; k < value.len; ++k)
-      c.emit(Program::MOV, theta.reg + at++, value.reg + k);
-  return theta;
-}
-// Retained higher-order algorithms use the graph kernel ABI even when
-// their call site sits in a runtime-control Program. The Program owns the
-// same specification object a graph Op would own, while kernel_call owns
-// all register binding, scratch sizing, and reverse-mode wiring.
-bool Lowering::lower_program_variadic_algebra(ProgramCompiler& c,
-                                              const mir::Expr& e,
-                                              Range* out_range) {
-  const auto call = mir::algebra_call(e.name);
-  if (!call || call->legacy) return false;
-  if (e.args.size() < call->callback_args_begin ||
-      e.args[0].kind != mir::Expr::Var)
-    c.bail(e.name + ": expected a callback and an initial guess");
-  if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Vector)
-    c.bail(e.name + ": result must be a vector");
-
-  std::vector<mir::UnsizedView> views{{0, mir::UnsizedLeaf::Vector}};
-  for (size_t i = call->callback_args_begin; i < e.args.size(); ++i)
-    views.push_back(e.args[i].unsized);
-  const mir::FunDef* system = mir::find_function(fun_defs, e.args[0]);
-  if (system == nullptr)
-    c.bail(e.name + ": unknown algebraic system " + e.args[0].name);
-
-  auto spec = std::make_shared<AlgebraSpec>();
-  spec->adopt(fun_defs);
-  spec->system_name = mir::function_key(*system);
-  spec->select(*call);
-  Range controls;
-  const bool runtime_controls = in_write_array && call->with_tolerance;
-  if (runtime_controls) {
-    controls = scalar_solver_controls(c, e, 2);
-  } else if (call->with_tolerance) {
-    spec->relative_tolerance =
-        program_scalar_real(c, e.args[2], e.name + " relative tolerance");
-    spec->function_tolerance =
-        program_scalar_real(c, e.args[3], e.name + " function tolerance");
-    spec->max_num_steps =
-        program_scalar_int(c, e.args[4], e.name + " maximum steps");
-  }
-
-  int parameter_count = 0;
-  const Range theta = program_callback_theta(
-      c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
-  const Range x = c.expr(e.args[1]);
-  if (x.kind != ViewKind::Vector)
-    c.bail(e.name + ": initial guess must be a vector");
-  spec->prog = compile_rhs_args(with_leading_time(*spec->system()),
-                                *spec->funs(), x.len, spec->args);
-  if (!spec->prog.ok)
-    note_interpreter_fallback("the algebraic system " + spec->system_name,
-                              spec->prog.why);
-
-  Range result{0, x.len};
-  result.kind = ViewKind::Vector;
-  std::vector<Range> inputs{x, theta};
-  if (runtime_controls) inputs.push_back(controls);
-  *out_range = c.kernel_call(OP_ALGEBRA_SOLVER, inputs, result,
-                             in_write_array || parameter_count == 0 ? 0u : 0x1u,
-                             in_write_array ? 0u : 0x2u, {}, spec, e.name);
-  return true;
-}
-bool Lowering::lower_program_quadrature(ProgramCompiler& c, const mir::Expr& e,
-                                        Range* out_range) {
-  const auto call = mir::quadrature_call(e.name);
-  if (!call) return false;
-  if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Real)
-    c.bail(e.name + ": result must be a real");
-
-  size_t callback_end = e.args.size();
-  if (call->legacy) {
-    if (e.args.size() != 6 && e.args.size() != 7)
-      c.bail(e.name + ": expected 6 or 7 arguments");
-    callback_end = 6;
-  } else if (call->with_tolerance) {
-    if (e.args.size() < 6)
-      c.bail(e.name + ": expected controls followed by callback arguments");
-  } else if (e.args.size() < 3) {
-    c.bail(e.name + ": expected callback and integration bounds");
-  }
-  if (e.args[0].kind != mir::Expr::Var)
-    c.bail(e.name + ": integrand is not a function name");
-
-  std::vector<mir::UnsizedView> views{{0, mir::UnsizedLeaf::Real},
-                                      {0, mir::UnsizedLeaf::Real}};
-  for (size_t i = call->callback_args_begin; i < callback_end; ++i)
-    views.push_back(e.args[i].unsized);
-  const mir::FunDef* integrand = mir::find_function(fun_defs, e.args[0]);
-  if (!integrand) c.bail(e.name + ": unknown integrand " + e.args[0].name);
-
-  auto spec = std::make_shared<QuadratureSpec>();
-  spec->adopt(fun_defs);
-  spec->callback_name = mir::function_key(*integrand);
-  spec->method = call->method;
-  Range controls;
-  const bool runtime_controls =
-      in_write_array &&
-      (call->legacy ? e.args.size() == 7 : call->with_tolerance);
-  if (runtime_controls) {
-    controls = scalar_solver_controls(c, e, call->legacy ? 6 : 3,
-                                      call->legacy ? 1 : 3);
-  } else if (call->legacy && e.args.size() == 7) {
-    spec->relative_tolerance =
-        program_scalar_real(c, e.args[6], "quadrature tolerance");
-  } else if (call->with_tolerance) {
-    spec->relative_tolerance =
-        program_scalar_real(c, e.args[3], "quadrature relative tolerance");
-    spec->absolute_tolerance =
-        program_scalar_real(c, e.args[4], "quadrature absolute tolerance");
-    spec->max_steps = static_cast<int>(
-        program_scalar_int(c, e.args[5], "quadrature maximum steps"));
-  }
-
-  const Range theta =
-      program_callback_theta(c, e, call->callback_args_begin, callback_end,
-                             *spec, &spec->parameter_count);
-  spec->prog =
-      compile_rhs_args(*spec->callback(), *spec->funs(), 1, spec->args);
-  if (!spec->prog.ok)
-    note_interpreter_fallback("the quadrature integrand " + spec->callback_name,
-                              spec->prog.why);
-  else if (!in_write_array) {
-    spec->direct_adj = make_rhs_adjoint_program(
-        spec->prog, &spec->direct_adj_why, /*y_active=*/false);
-    spec->direct_adj_enabled =
-        spec->direct_adj && !debug_env("STANLI_NO_QUADRATURE_DIRECT");
-  }
-
-  const Range a = c.expr(e.args[1]);
-  const Range b = c.expr(e.args[2]);
-  if (!c.is_scalar(a) || !c.is_scalar(b))
-    c.bail(e.name + ": integration bounds must be scalar");
-  const uint8_t variant =
-      in_write_array
-          ? 0u
-          : static_cast<uint8_t>((!e.args[1].data_only ? 0x1u : 0u) |
-                                 (!e.args[2].data_only ? 0x2u : 0u) |
-                                 (spec->parameter_count != 0 ? 0x4u : 0u));
-  Range result{0, 1};
-  std::vector<Range> inputs{a, b, theta};
-  if (runtime_controls) inputs.push_back(controls);
-  *out_range = c.kernel_call(OP_QUADRATURE, inputs, result, variant, variant,
-                             {}, spec, e.name);
-  return true;
-}
-bool Lowering::lower_program_ode(ProgramCompiler& c, const mir::Expr& e,
-                                 Range* out_range) {
-  const auto call = mir::ode_call(e.name);
-  if (!call || call->method == mir::OdeMethod::Adjoint) return false;
-  if (e.args.size() < call->callback_args_begin ||
-      e.args[0].kind != mir::Expr::Var)
-    c.bail(e.name + ": expected a right-hand side, state, and times");
-
-  auto spec = std::make_shared<OdeSpec>();
-  spec->adopt(fun_defs);
-  spec->rhs_name = mir::function_key(e.args[0]);
-  if (!spec->rhs())
-    c.bail(e.name + ": unknown right-hand side " + spec->rhs_name);
-  spec->solver = ode_solver(call->method);
-  spec->legacy = call->legacy;
-  spec->stiff = spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS;
-  stamp_ode_defaults(*spec);
-  const Range z0 = c.expr(e.args[1]);
-  if ((!call->legacy && z0.kind != ViewKind::Vector) ||
-      (call->legacy && z0.kind != ViewKind::Array))
-    c.bail(e.name + ": initial state has the wrong logical type");
-  const int S = z0.len;
-  Range t0{0, 1}, ts;
-  if (call->legacy) {
-    spec->t0 = program_scalar_real(c, e.args[2], "ODE initial time");
-    spec->ts = program_vector_real(c, e.args[3], "ODE output times");
-  } else {
-    t0 = c.expr(e.args[2]);
-    ts = c.expr(e.args[3]);
-    if (!c.is_scalar(t0)) c.bail("ODE initial time must be scalar");
-    if (ts.kind != ViewKind::Array) c.bail("ODE output times must be an array");
-    spec->ts.resize((size_t)ts.len);
-  }
-  const int64_t N = call->legacy ? (int64_t)spec->ts.size() : ts.len;
-  if (S < 0 || N < 0 || (N && S > ProgramCompiler::kMaxRegs / N))
-    c.bail(e.name + ": result is too large");
-
-  Range theta, controls;
-  const bool runtime_controls =
-      in_write_array &&
-      (call->legacy ? e.args.size() == 10 : call->with_tolerance);
-  const auto bind_controls = [&](size_t first) {
-    controls = scalar_solver_controls(c, e, first);
-  };
-  bool theta_active = false;
-  if (call->legacy) {
-    if (e.args.size() != 7 && e.args.size() != 10)
-      c.bail(e.name + ": expected 7 or 10 arguments");
-    theta = c.expr(e.args[4]);
-    if (theta.kind != ViewKind::Array)
-      c.bail(e.name + ": parameters are not an array");
-    theta_active = !e.args[4].data_only;
-    spec->x_r = program_vector_real(c, e.args[5], "ODE real data");
-    DataMap::Entry xi = program_constant(c, e.args[6], "ODE integer data");
-    if (!xi.is_int) c.bail(e.name + ": integer data is real-valued");
-    spec->x_i.assign(xi.i.begin(), xi.i.end());
-    if (runtime_controls) {
-      bind_controls(7);
-    } else if (e.args.size() == 10) {
-      spec->rtol = program_scalar_real(c, e.args[7], "ODE relative tolerance");
-      spec->atol = program_scalar_real(c, e.args[8], "ODE absolute tolerance");
-      spec->max_steps = static_cast<long>(
-          program_scalar_real(c, e.args[9], "ODE maximum steps"));
-    }
-    spec->args.resize(3);
-    spec->args[0].is_param = true;
-    spec->args[0].len = theta.len;
-    spec->args[1].len = (int)spec->x_r.size();
-    spec->args[2].is_int = true;
-    spec->args[2].ints = spec->x_i;
-    spec->prog = compile_rhs(*spec->rhs(), *spec->funs(), S, theta.len,
-                             (int)spec->x_r.size(), spec->x_i);
-    if (!spec->prog.ok)
-      note_interpreter_fallback("the ODE right-hand side " + spec->rhs_name,
-                                spec->prog.why);
-  } else {
-    if (runtime_controls) {
-      bind_controls(4);
-    } else if (call->with_tolerance) {
-      spec->rtol = program_scalar_real(c, e.args[4], "ODE relative tolerance");
-      spec->atol = program_scalar_real(c, e.args[5], "ODE absolute tolerance");
-      spec->max_steps = program_scalar_int(c, e.args[6], "ODE maximum steps");
-    }
-    int parameter_count = 0;
-    theta = program_callback_theta(c, e, call->callback_args_begin,
-                                   e.args.size(), *spec, &parameter_count);
-    theta_active = parameter_count != 0;
-    spec->prog = compile_rhs_args(*spec->rhs(), *spec->funs(), S, spec->args);
-    if (!spec->prog.ok)
-      note_interpreter_fallback("the ODE right-hand side " + spec->rhs_name,
-                                spec->prog.why);
-  }
-
-  Range result{0, (int)(N * S)};
-  result.kind = ViewKind::Array;
-  result.dims = {N, S};
-  result.leaf = call->legacy ? ViewKind::Flat : ViewKind::Vector;
-  const uint8_t activity =
-      in_write_array
-          ? 0u
-          : static_cast<uint8_t>(
-                (e.args[1].data_only ? 0u : 0x1u) | (theta_active ? 0x2u : 0u) |
-                (!call->legacy && !e.args[2].data_only ? 0x4u : 0u) |
-                (!call->legacy && !e.args[3].data_only ? 0x8u : 0u));
-  if (call->legacy) {
-    std::vector<Range> inputs{z0, theta};
-    if (runtime_controls) inputs.push_back(controls);
-    *out_range =
-        c.kernel_call(OP_ODE, inputs, result, SolverActivity{activity}.byte(),
-                      activity, {(int)N, S}, spec, e.name);
-  } else {
-    std::vector<Range> inputs{z0, theta, t0, ts};
-    if (runtime_controls) inputs.push_back(controls);
-    *out_range =
-        c.kernel_call(OP_ODE, inputs, result, SolverActivity{activity}.byte(),
-                      activity, {(int)N, S}, spec, e.name);
-  }
-  return true;
-}
-bool Lowering::lower_program_ode_adjoint(ProgramCompiler& c, const mir::Expr& e,
-                                         Range* out_range) {
-  const auto call = mir::ode_call(e.name);
-  if (!call || call->method != mir::OdeMethod::Adjoint) return false;
-  if (e.args.size() < call->callback_args_begin ||
-      e.args[0].kind != mir::Expr::Var)
-    c.bail(e.name + ": expected a right-hand side and solver controls");
-
-  auto spec = std::make_shared<OdeAdjointSpec>();
-  spec->adopt(fun_defs);
-  spec->rhs_name = mir::function_key(e.args[0]);
-  spec->callback_name = spec->rhs_name;
-  if (!spec->rhs())
-    c.bail(e.name + ": unknown right-hand side " + spec->rhs_name);
-  const auto real = [&](size_t i, const char* role) {
-    return program_scalar_real(c, e.args[i],
-                               std::string("adjoint ODE ") + role);
-  };
-  const auto reals = [&](size_t i, const char* role) {
-    return program_vector_real(c, e.args[i],
-                               std::string("adjoint ODE ") + role);
-  };
-  const auto integer = [&](size_t i, const char* role) {
-    return program_scalar_int(c, e.args[i], std::string("adjoint ODE ") + role);
-  };
-  if (!in_write_array) {
-    spec->relative_tolerance_forward = real(4, "forward relative tolerance");
-    spec->absolute_tolerance_forward = reals(5, "forward absolute tolerance");
-    spec->relative_tolerance_backward = real(6, "backward relative tolerance");
-    spec->absolute_tolerance_backward = reals(7, "backward absolute tolerance");
-    spec->relative_tolerance_quadrature =
-        real(8, "quadrature relative tolerance");
-    spec->absolute_tolerance_quadrature =
-        real(9, "quadrature absolute tolerance");
-    spec->max_num_steps = integer(10, "maximum steps");
-    spec->num_steps_between_checkpoints = integer(11, "checkpoint interval");
-    spec->interpolation_polynomial =
-        (int)integer(12, "interpolation polynomial");
-    spec->solver_forward = (int)integer(13, "forward solver");
-    spec->solver_backward = (int)integer(14, "backward solver");
-  }
-
-  const Range y0 = c.expr(e.args[1]);
-  const Range t0 = c.expr(e.args[2]);
-  const Range ts = c.expr(e.args[3]);
-  if (y0.kind != ViewKind::Vector)
-    c.bail(e.name + ": initial state must be a vector");
-  if (!c.is_scalar(t0)) c.bail(e.name + ": initial time must be scalar");
-  if (ts.kind != ViewKind::Array)
-    c.bail(e.name + ": output times must be an array");
-  const int S = y0.len;
-  const int N = ts.len;
-  if (!in_write_array && ((int)spec->absolute_tolerance_forward.size() != S ||
-                          (int)spec->absolute_tolerance_backward.size() != S))
-    c.bail(e.name + ": absolute tolerance vectors must match state size");
-  if (S < 0 || N < 0 || (N && S > ProgramCompiler::kMaxRegs / N))
-    c.bail(e.name + ": result is too large");
-
-  Range controls;
-  if (in_write_array) {
-    if (S > (ProgramCompiler::kMaxRegs - 9) / 2)
-      c.bail("adjoint ODE controls are too large");
-    controls = Range{c.alloc(2 * S + 9), 2 * S + 9};
-    int at = 0;
-    for (size_t k = 4; k < 15; ++k) {
-      const Range value = c.expr(e.args[k]);
-      const bool vector = k == 5 || k == 7;
-      if (vector ? value.kind != ViewKind::Vector || value.len != S
-                 : !c.is_scalar(value))
-        c.bail("adjoint ODE control shape mismatch");
-      for (int j = 0; j < value.len; ++j)
-        c.emit(Program::MOV, controls.reg + at++, value.reg + j);
-    }
-  }
-
-  int parameter_count = 0;
-  const Range theta = program_callback_theta(
-      c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
-  spec->prog = compile_rhs_args(*spec->rhs(), *spec->funs(), S, spec->args);
-  if (!spec->prog.ok)
-    note_interpreter_fallback(
-        "the adjoint ODE right-hand side " + spec->rhs_name, spec->prog.why);
-
-  Range result{0, N * S};
-  result.kind = ViewKind::Array;
-  result.dims = {N, S};
-  result.leaf = ViewKind::Vector;
-  const uint8_t activity =
-      in_write_array ? 0u
-                     : static_cast<uint8_t>((!e.args[1].data_only ? 0x1u : 0u) |
-                                            (!e.args[2].data_only ? 0x2u : 0u) |
-                                            (!e.args[3].data_only ? 0x4u : 0u) |
-                                            (parameter_count != 0 ? 0x8u : 0u));
-  std::vector<Range> inputs{y0, t0, ts, theta};
-  if (in_write_array) inputs.push_back(controls);
-  *out_range = c.kernel_call(OP_ODE_ADJOINT, inputs, result,
-                             SolverActivity{activity}.byte(), activity, {N, S},
-                             spec, e.name);
-  return true;
-}
-bool Lowering::lower_program_dae(ProgramCompiler& c, const mir::Expr& e,
-                                 Range* out_range) {
-  const auto call = mir::dae_call(e.name);
-  if (!call) return false;
-  if (e.args.size() < call->callback_args_begin ||
-      e.args[0].kind != mir::Expr::Var)
-    c.bail(e.name + ": expected a residual, initial conditions, and times");
-
-  auto spec = std::make_shared<DaeSpec>();
-  spec->adopt(fun_defs);
-  spec->residual_name = mir::function_key(e.args[0]);
-  spec->callback_name = spec->residual_name;
-  if (!spec->residual())
-    c.bail(e.name + ": unknown residual " + spec->residual_name);
-  spec->t0 = program_scalar_real(c, e.args[3], "DAE initial time");
-  spec->ts = program_vector_real(c, e.args[4], "DAE output times");
-  Range controls;
-  const bool runtime_controls = in_write_array && call->with_tolerance;
-  if (runtime_controls) {
-    controls = scalar_solver_controls(c, e, 5);
-  } else if (call->with_tolerance) {
-    spec->rtol = program_scalar_real(c, e.args[5], "DAE relative tolerance");
-    spec->atol = program_scalar_real(c, e.args[6], "DAE absolute tolerance");
-    spec->max_steps = program_scalar_int(c, e.args[7], "DAE maximum steps");
-  }
-
-  const Range y0 = c.expr(e.args[1]);
-  const Range yp0 = c.expr(e.args[2]);
-  if (y0.kind != ViewKind::Vector || yp0.kind != ViewKind::Vector)
-    c.bail(e.name + ": initial state and derivative must be vectors");
-  if (y0.len != yp0.len)
-    c.bail(e.name + ": initial state and derivative sizes differ");
-  const int S = y0.len;
-  const int64_t N = (int64_t)spec->ts.size();
-  if (S < 0 || N < 0 || (N && S > ProgramCompiler::kMaxRegs / N))
-    c.bail(e.name + ": result is too large");
-
-  int parameter_count = 0;
-  const Range theta = program_callback_theta(
-      c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
-  spec->prog =
-      compile_dae_args(*spec->residual(), *spec->funs(), S, spec->args);
-  if (!spec->prog.ok)
-    note_interpreter_fallback("the DAE residual " + spec->residual_name,
-                              spec->prog.why);
-
-  Range result{0, (int)(N * S)};
-  result.kind = ViewKind::Array;
-  result.dims = {N, S};
-  result.leaf = ViewKind::Vector;
-  const uint8_t activity =
-      in_write_array ? 0u
-                     : static_cast<uint8_t>((!e.args[1].data_only ? 0x1u : 0u) |
-                                            (!e.args[2].data_only ? 0x2u : 0u) |
-                                            (parameter_count != 0 ? 0x4u : 0u));
-  std::vector<Range> inputs{y0, yp0, theta};
-  if (runtime_controls) inputs.push_back(controls);
-  *out_range =
-      c.kernel_call(OP_DAE, inputs, result, SolverActivity{activity}.byte(),
-                    activity, {(int)N, S}, spec, e.name);
-  return true;
-}
-bool Lowering::lower_program_higher_order(ProgramCompiler& c,
-                                          const mir::Expr& e,
-                                          Range* out_range) {
-  const auto higher_order = mir::higher_order_call(e);
-  if (!higher_order) return false;
-  if (higher_order->family == mir::HigherOrderFamily::Integrate1D)
-    return lower_program_quadrature(c, e, out_range);
-  if (higher_order->family == mir::HigherOrderFamily::Ode)
-    return lower_program_ode_adjoint(c, e, out_range) ||
-           lower_program_ode(c, e, out_range);
-  if (higher_order->family == mir::HigherOrderFamily::Dae)
-    return lower_program_dae(c, e, out_range);
-  if (higher_order->family != mir::HigherOrderFamily::Algebra) return false;
-  if (lower_program_variadic_algebra(c, e, out_range)) return true;
-  if ((e.name != "algebra_solver" && e.name != "algebra_solver_newton"))
-    return false;
-  if (e.args.size() != 5 && e.args.size() != 8)
-    c.bail("algebra_solver: expected 5 or 8 arguments");
-  if (e.args[0].kind != mir::Expr::Var)
-    c.bail("algebra_solver: system is not a function name");
-  if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Vector)
-    c.bail("algebra_solver: result must be a vector");
-
-  const std::vector<mir::UnsizedView> views{{0, mir::UnsizedLeaf::Vector},
-                                            {0, mir::UnsizedLeaf::Vector},
-                                            {1, mir::UnsizedLeaf::Real},
-                                            {1, mir::UnsizedLeaf::Int}};
-  const mir::FunDef* system = mir::find_function(fun_defs, e.args[0]);
-  if (system == nullptr)
-    c.bail("algebra_solver: unknown algebraic system " + e.args[0].name);
-  if (system->arg_names.size() != views.size())
-    c.bail("algebra_solver: system argument metadata is incomplete");
-
-  auto spec = std::make_shared<AlgebraSpec>();
-  spec->adopt(fun_defs);
-  spec->system_name = mir::function_key(*system);
-  spec->select(*mir::algebra_call(e.name));
-  spec->x_r = program_vector_real(c, e.args[3], "algebra_solver x_r");
-  DataMap::Entry xi = program_constant(c, e.args[4], "algebra_solver x_i");
-  if (!xi.is_int || xi.i.size() != xi.r.size())
-    c.bail("algebra_solver: malformed integer data argument");
-  spec->x_i.assign(xi.i.begin(), xi.i.end());
-  Range controls;
-  const bool runtime_controls = in_write_array && e.args.size() == 8;
-  if (runtime_controls) {
-    controls = scalar_solver_controls(c, e, 5);
-  } else if (e.args.size() == 8) {
-    spec->relative_tolerance =
-        program_scalar_real(c, e.args[5], "algebra_solver relative tolerance");
-    spec->function_tolerance =
-        program_scalar_real(c, e.args[6], "algebra_solver function tolerance");
-    spec->max_num_steps =
-        program_scalar_int(c, e.args[7], "algebra_solver maximum steps");
-  }
-
-  const Range x = c.expr(e.args[1]);
-  const Range y = c.expr(e.args[2]);
-  if (x.kind != ViewKind::Vector || y.kind != ViewKind::Vector)
-    c.bail("algebra_solver: initial guess and parameters must be vectors");
-  if (x.len < 0 || y.len < 0 ||
-      spec->x_r.size() > (size_t)std::numeric_limits<int>::max())
-    c.bail("algebra_solver: argument is too large");
-
-  std::vector<RhsArg> args(3);
-  args[0].is_param = true;
-  args[0].len = y.len;
-  args[1].len = (int)spec->x_r.size();
-  args[2].is_int = true;
-  args[2].ints = spec->x_i;
-  spec->prog = compile_rhs_args(with_leading_time(*spec->system()),
-                                *spec->funs(), x.len, args);
-  if (!spec->prog.ok)
-    note_interpreter_fallback("the algebraic system " + spec->system_name,
-                              spec->prog.why);
-
-  Range result{0, x.len};
-  result.kind = ViewKind::Vector;
-  const uint8_t active = in_write_array || e.args[2].data_only ? 0u : 0x1u;
-  std::vector<Range> inputs{x, y};
-  if (runtime_controls) inputs.push_back(controls);
-  *out_range = c.kernel_call(OP_ALGEBRA_SOLVER, inputs, result, active,
-                             in_write_array ? 0u : 0x2u, {}, spec, e.name);
-  return true;
-}
 // map_rect checks that the three job arrays have matching OUTER sizes and
 // returns an empty vector before touching the shared parameters or the UDF
 // when that size is zero.  This is the one map_rect case which needs no
@@ -686,14 +91,37 @@ namespace {
 constexpr double kNsPerRegionInstruction = 0.3;
 constexpr double kNsPerElement = 0.8;
 
+// The ops that one forward evaluation of the program's plain function can
+// run, other than constants and yields: its body and every region nested in
+// it, each counted once.
+double forward_ops(const ir::StanLirProgram& program) {
+  const ir::Module& m = *program.module;
+  const uint32_t body = m.functions.at(program.plain_fn).body;
+  double count = 0;
+  std::vector<uint32_t> regions{body};
+  while (!regions.empty()) {
+    const uint32_t r = regions.back();
+    regions.pop_back();
+    for (uint32_t at : m.regions.at(r).ops) {
+      const ir::Op& op = m.ops[at];
+      // Constants are laid out once; a yield only names values.
+      if (op.kind != ir::OpKind::Const && op.kind != ir::OpKind::Yield)
+        count += 1;
+      for (uint32_t k = 0; k < op.n_regions; ++k)
+        regions.push_back(op.first_region + k);
+    }
+  }
+  return count;
+}
+
 double reduce_sum_work_ns(const Graph& graph, size_t begin, size_t end) {
   double ns = 0;
   for (size_t i = begin; i < end; ++i) {
     const Op& op = graph.ops[i];
     if (op.opcode == OP_REGION_MAP && op.udata) {
-      const auto& prog = *static_cast<const RegionMapProg*>(op.udata);
-      ns += kNsPerRegionInstruction * double(prog.count) *
-            double(prog.code.size());
+      const auto& island = *static_cast<const SlrIsland*>(op.udata);
+      ns += kNsPerRegionInstruction * double(island.trips) *
+            forward_ops(*island.program);
       continue;
     }
     int64_t elements = std::max<int64_t>(1, graph.slots[size_t(op.out)].len);
@@ -1259,14 +687,13 @@ Lowering::Val Lowering::lower_quadrature_fn(const mir::Expr& e,
       spec->parameter_count += static_cast<int>(add);
     }
   }
-  spec->prog =
-      compile_rhs_args(*spec->callback(), *spec->funs(), 1, spec->args);
-  if (!spec->prog.ok)
+  compile_callback_program(*spec, CallbackFamily::Quadrature, *spec->callback(),
+                           1, spec->args);
+  if (!spec->prog)
     note_interpreter_fallback("the quadrature integrand " + spec->callback_name,
-                              spec->prog.why);
+                              spec->prog_why);
   else if (!in_write_array) {
-    spec->direct_adj = make_rhs_adjoint_program(
-        spec->prog, &spec->direct_adj_why, /*y_active=*/false);
+    spec->direct_adj = direct_callback_program(*spec, &spec->direct_adj_why);
     spec->direct_adj_enabled =
         spec->direct_adj && !debug_env("STANLI_NO_QUADRATURE_DIRECT");
   }
@@ -1363,11 +790,11 @@ Lowering::Val Lowering::lower_algebra_fn(const mir::Expr& e,
   args[1].len = (int)spec->x_r.size();
   args[2].is_int = true;
   args[2].ints = spec->x_i;
-  spec->prog = compile_rhs_args(with_leading_time(*spec->system()),
-                                *spec->funs(), (int)n, args);
-  if (!spec->prog.ok)
+  compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
+                           (int)n, args);
+  if (!spec->prog)
     note_interpreter_fallback("the algebraic system " + spec->system_name,
-                              spec->prog.why);
+                              spec->prog_why);
 
   SlotInfo si = view_of(e.unsized);
   si.param_free = x.si.param_free && y.si.param_free;
@@ -1384,14 +811,13 @@ Lowering::Val Lowering::emit_ode(std::shared_ptr<OdeSpec> spec, const Val& z0,
                                  const Val& theta, int64_t N, int64_t S,
                                  SlotInfo result_si, std::optional<Val> t0,
                                  std::optional<Val> ts) {
-  if (!spec->prog.ok)
+  if (!spec->prog)
     note_interpreter_fallback("the ODE right-hand side " + spec->rhs_name,
-                              spec->prog.why);
-  if (spec->prog.ok &&
+                              spec->prog_why);
+  if (spec->prog &&
       (spec->solver == OdeSpec::RK45 || spec->solver == OdeSpec::CKRK ||
        spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS)) {
-    spec->direct_rk =
-        make_rhs_adjoint_program(spec->prog, &spec->direct_rk_why);
+    spec->direct_rk = direct_callback_program(*spec, &spec->direct_rk_why);
     spec->direct_rk_enabled =
         spec->direct_rk && !debug_env("STANLI_NO_ODE_DIRECT_RK");
   }
@@ -1564,10 +990,11 @@ std::optional<Lowering::Val> Lowering::lower_ode_variadic(
   }
 
   spec->args = rargs;
-  spec->prog = compile_rhs_args(*spec->rhs(), *spec->funs(), (int)S, rargs);
-  if (!spec->prog.ok)
+  compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
+                           rargs);
+  if (!spec->prog)
     note_interpreter_fallback("the ODE right-hand side " + spec->rhs_name,
-                              spec->prog.why);
+                              spec->prog_why);
   if (runtime_times)
     return emit_ode(std::move(spec), z0, theta, N, S, ode_result_view(e, N, S),
                     t0, ts);
@@ -1634,12 +1061,650 @@ std::optional<Lowering::Val> Lowering::lower_ode_fn(const mir::Expr& e,
     spec->args[1].len = (int)spec->x_r.size();
     spec->args[2].is_int = true;
     spec->args[2].ints = spec->x_i;
-    spec->prog = compile_rhs(*spec->rhs(), *spec->funs(), (int)S,
-                             (int)g.slots[theta.slot].len,
-                             (int)spec->x_r.size(), spec->x_i);
+    compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
+                             spec->args);
     return emit_ode(std::move(spec), z0, theta, N, S, ode_result_view(e, N, S));
   }
   return std::nullopt;
 }
+
+// ---------------------------------------------------------------------------
+// Higher-order calls inside a StanLIR region
+//
+// A solver call inside a necessity island stays the graph kernel that the
+// same call becomes outside one: the region emits a CallKernel that owns
+// the same specification object a graph op would own, and the kernel's
+// binder sizes its scratch and wires its reverse mode.
+
+namespace {
+bool region_scalar(const ir::RegionValue& v) {
+  return v.view.kind == ViewKind::Flat;
+}
+
+ir::RegionValue region_vector(ir::ValueId v, int64_t len) {
+  ir::RegionValue r;
+  r.v = v;
+  r.view.kind = ViewKind::Vector;
+  r.view.len = len;
+  return r;
+}
+
+// Solver controls [begin, begin + count) packed into one vector.
+ir::RegionValue region_solver_controls(ir::RegionCalls& c, const mir::Expr& e,
+                                       size_t begin, size_t count = 3) {
+  std::vector<ir::ValueId> parts;
+  for (size_t k = 0; k < count; ++k) {
+    const ir::RegionValue value = c.value(e.args[begin + k]);
+    if (!region_scalar(value))
+      c.refuse(e.name + ": solver control must be scalar");
+    ir::ValueId x = c.materialize(value);
+    if (value.view.is_int) x = c.builder().cast(ir::CastOp::ToF64, x);
+    parts.push_back(x);
+  }
+  return region_vector(c.builder().concat(parts), (int64_t)count);
+}
+}  // namespace
+
+ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
+                                                const mir::Expr& e,
+                                                size_t begin, size_t end,
+                                                RetainedCallback& spec,
+                                                int* parameter_count) {
+  std::vector<ir::RegionValue> active =
+      pack_callback_arguments<ir::RegionValue>(
+          spec, e.args, begin, end,
+          [&](size_t i, RhsArg& binding) {
+            ir::RegionValue value = c.value(e.args[i]);
+            if (e.args[i].unsized.depth) binding.dims = value.view.dims;
+            if (value.view.kind == ViewKind::Matrix) {
+              binding.rows = value.view.rows;
+              binding.cols = value.view.cols;
+            }
+            const int64_t len = value.view.len;
+            return std::make_pair(std::move(value), len);
+          },
+          [&](size_t i, RhsArg& binding) {
+            auto evaluated = try_eval_pure(e.args[i]);
+            if (!evaluated)
+              c.refuse(e.name +
+                       " data argument must be data-only and known at compile "
+                       "time");
+            const DataMap::Entry& value = *evaluated;
+            if (value.is_int)
+              c.refuse(e.name + ": real data argument is integer-valued");
+            if (e.args[i].unsized.depth) binding.dims = value.dims;
+            const bool matrix =
+                e.args[i].unsized.depth == 0 &&
+                e.args[i].unsized.leaf == mir::UnsizedLeaf::Matrix;
+            if (matrix) {
+              if (value.dims.size() != 2)
+                c.refuse(e.name +
+                         ": matrix callback argument has incomplete logical "
+                         "dimensions");
+              binding.rows = value.dims[0];
+              binding.cols = value.dims[1];
+            }
+            const bool nested_matrix =
+                e.args[i].unsized.depth != 0 &&
+                e.args[i].unsized.leaf == mir::UnsizedLeaf::Matrix;
+            return graph_order(value, matrix, nested_matrix);
+          },
+          [&](size_t i, RhsArg& binding) -> std::optional<std::vector<int>> {
+            const ir::RegionValue value = c.value(e.args[i]);
+            if (!value.known || !value.view.is_int) return std::nullopt;
+            std::vector<int> ints(value.kv.begin(), value.kv.end());
+            if (e.args[i].unsized.depth == 0) return ints;
+            binding.dims = value.view.dims.empty()
+                               ? std::vector<int64_t>{value.view.len}
+                               : value.view.dims;
+            // Integer constants keep Stan's serialized order (rhs_arg.hpp).
+            if (binding.dims.size() > 1)
+              ints = serialized_container_order(ints, binding.dims,
+                                                binding.dims.size());
+            return ints;
+          },
+          [&](const std::string& message) {
+            c.refuse(e.name + ": " + message);
+          },
+          in_write_array);
+  int64_t total = 0;
+  std::vector<ir::ValueId> parts;
+  for (const ir::RegionValue& value : active) {
+    if (value.view.len > std::numeric_limits<int>::max() - total)
+      c.refuse(e.name + ": active callback arguments are too large");
+    total += value.view.len;
+    if (value.view.len == 0) continue;
+    ir::ValueId x = c.materialize(value);
+    if (value.view.is_int) x = c.builder().cast(ir::CastOp::ToF64, x);
+    parts.push_back(x);
+  }
+  *parameter_count = (int)total;
+  if (total == 0) {
+    ir::RegionValue zero;
+    zero.known = true;
+    zero.kv = {0.0};
+    zero.view.kind = ViewKind::Vector;
+    zero.view.len = 1;
+    return zero;
+  }
+  return region_vector(parts.size() == 1 ? parts[0] : c.builder().concat(parts),
+                       total);
+}
+
+bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
+                                       ir::RegionValue* out) {
+  const auto call = mir::algebra_call(e.name);
+  if (!call || call->legacy) return false;
+  if (e.args.size() < call->callback_args_begin ||
+      e.args[0].kind != mir::Expr::Var)
+    c.refuse(e.name + ": expected a callback and an initial guess");
+  if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Vector)
+    c.refuse(e.name + ": result must be a vector");
+  const mir::FunDef* system = mir::find_function(fun_defs, e.args[0]);
+  if (system == nullptr)
+    c.refuse(e.name + ": unknown algebraic system " + e.args[0].name);
+
+  auto spec = std::make_shared<AlgebraSpec>();
+  spec->adopt(fun_defs);
+  spec->system_name = mir::function_key(*system);
+  spec->select(*call);
+  ir::RegionValue controls;
+  const bool runtime_controls = in_write_array && call->with_tolerance;
+  if (runtime_controls) {
+    controls = region_solver_controls(c, e, 2);
+  } else if (call->with_tolerance) {
+    spec->relative_tolerance =
+        region_scalar_real(c, e.args[2], e.name + " relative tolerance");
+    spec->function_tolerance =
+        region_scalar_real(c, e.args[3], e.name + " function tolerance");
+    spec->max_num_steps =
+        region_scalar_int(c, e.args[4], e.name + " maximum steps");
+  }
+
+  int parameter_count = 0;
+  const ir::RegionValue theta = region_callback_theta(
+      c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
+  const ir::RegionValue x = c.value(e.args[1]);
+  if (x.view.kind != ViewKind::Vector)
+    c.refuse(e.name + ": initial guess must be a vector");
+  compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
+                           (int)x.view.len, spec->args);
+  if (!spec->prog)
+    note_interpreter_fallback("the algebraic system " + spec->system_name,
+                              spec->prog_why);
+
+  ir::OuterValue result;
+  result.kind = ViewKind::Vector;
+  result.len = x.view.len;
+  std::vector<ir::RegionValue> inputs{x, theta};
+  if (runtime_controls) inputs.push_back(controls);
+  *out = c.kernel(OP_ALGEBRA_SOLVER, inputs, result,
+                  in_write_array || parameter_count == 0 ? 0u : 0x1u,
+                  in_write_array ? 0u : 0x2u, {}, spec, e.name);
+  return true;
+}
+
+bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
+                                 ir::RegionValue* out) {
+  const auto call = mir::quadrature_call(e.name);
+  if (!call) return false;
+  if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Real)
+    c.refuse(e.name + ": result must be a real");
+
+  size_t callback_end = e.args.size();
+  if (call->legacy) {
+    if (e.args.size() != 6 && e.args.size() != 7)
+      c.refuse(e.name + ": expected 6 or 7 arguments");
+    callback_end = 6;
+  } else if (call->with_tolerance) {
+    if (e.args.size() < 6)
+      c.refuse(e.name + ": expected controls followed by callback arguments");
+  } else if (e.args.size() < 3) {
+    c.refuse(e.name + ": expected callback and integration bounds");
+  }
+  if (e.args[0].kind != mir::Expr::Var)
+    c.refuse(e.name + ": integrand is not a function name");
+  const mir::FunDef* integrand = mir::find_function(fun_defs, e.args[0]);
+  if (!integrand) c.refuse(e.name + ": unknown integrand " + e.args[0].name);
+
+  auto spec = std::make_shared<QuadratureSpec>();
+  spec->adopt(fun_defs);
+  spec->callback_name = mir::function_key(*integrand);
+  spec->method = call->method;
+  ir::RegionValue controls;
+  const bool runtime_controls =
+      in_write_array &&
+      (call->legacy ? e.args.size() == 7 : call->with_tolerance);
+  if (runtime_controls) {
+    controls = region_solver_controls(c, e, call->legacy ? 6 : 3,
+                                      call->legacy ? 1 : 3);
+  } else if (call->legacy && e.args.size() == 7) {
+    spec->relative_tolerance =
+        region_scalar_real(c, e.args[6], "quadrature tolerance");
+  } else if (call->with_tolerance) {
+    spec->relative_tolerance =
+        region_scalar_real(c, e.args[3], "quadrature relative tolerance");
+    spec->absolute_tolerance =
+        region_scalar_real(c, e.args[4], "quadrature absolute tolerance");
+    spec->max_steps = static_cast<int>(
+        region_scalar_int(c, e.args[5], "quadrature maximum steps"));
+  }
+
+  const ir::RegionValue theta =
+      region_callback_theta(c, e, call->callback_args_begin, callback_end,
+                            *spec, &spec->parameter_count);
+  compile_callback_program(*spec, CallbackFamily::Quadrature, *spec->callback(),
+                           1, spec->args);
+  if (!spec->prog) {
+    note_interpreter_fallback("the quadrature integrand " + spec->callback_name,
+                              spec->prog_why);
+  } else if (!in_write_array) {
+    spec->direct_adj = direct_callback_program(*spec, &spec->direct_adj_why);
+    spec->direct_adj_enabled =
+        spec->direct_adj && !debug_env("STANLI_NO_QUADRATURE_DIRECT");
+  }
+
+  const ir::RegionValue a = c.value(e.args[1]);
+  const ir::RegionValue b = c.value(e.args[2]);
+  if (!region_scalar(a) || !region_scalar(b))
+    c.refuse(e.name + ": integration bounds must be scalar");
+  const uint8_t variant =
+      in_write_array
+          ? 0u
+          : static_cast<uint8_t>((!e.args[1].data_only ? 0x1u : 0u) |
+                                 (!e.args[2].data_only ? 0x2u : 0u) |
+                                 (spec->parameter_count != 0 ? 0x4u : 0u));
+  ir::OuterValue result;
+  std::vector<ir::RegionValue> inputs{a, b, theta};
+  if (runtime_controls) inputs.push_back(controls);
+  *out = c.kernel(OP_QUADRATURE, inputs, result, variant, variant, {}, spec,
+                  e.name);
+  return true;
+}
+
+bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
+                          ir::RegionValue* out) {
+  const auto call = mir::ode_call(e.name);
+  if (!call || call->method == mir::OdeMethod::Adjoint) return false;
+  if (e.args.size() < call->callback_args_begin ||
+      e.args[0].kind != mir::Expr::Var)
+    c.refuse(e.name + ": expected a right-hand side, state, and times");
+
+  auto spec = std::make_shared<OdeSpec>();
+  spec->adopt(fun_defs);
+  spec->rhs_name = mir::function_key(e.args[0]);
+  if (!spec->rhs())
+    c.refuse(e.name + ": unknown right-hand side " + spec->rhs_name);
+  spec->solver = ode_solver(call->method);
+  spec->legacy = call->legacy;
+  spec->stiff = spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS;
+  stamp_ode_defaults(*spec);
+  const ir::RegionValue z0 = c.value(e.args[1]);
+  if ((!call->legacy && z0.view.kind != ViewKind::Vector) ||
+      (call->legacy && z0.view.kind != ViewKind::Array))
+    c.refuse(e.name + ": initial state has the wrong logical type");
+  const int64_t S = z0.view.len;
+  ir::RegionValue t0, ts;
+  if (call->legacy) {
+    spec->t0 = region_scalar_real(c, e.args[2], "ODE initial time");
+    spec->ts = region_vector_real(c, e.args[3], "ODE output times");
+  } else {
+    t0 = c.value(e.args[2]);
+    ts = c.value(e.args[3]);
+    if (!region_scalar(t0)) c.refuse("ODE initial time must be scalar");
+    if (ts.view.kind != ViewKind::Array)
+      c.refuse("ODE output times must be an array");
+    spec->ts.resize((size_t)ts.view.len);
+  }
+  const int64_t N = call->legacy ? (int64_t)spec->ts.size() : ts.view.len;
+  if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
+    c.refuse(e.name + ": result is too large");
+
+  ir::RegionValue theta, controls;
+  const bool runtime_controls =
+      in_write_array &&
+      (call->legacy ? e.args.size() == 10 : call->with_tolerance);
+  bool theta_active = false;
+  if (call->legacy) {
+    if (e.args.size() != 7 && e.args.size() != 10)
+      c.refuse(e.name + ": expected 7 or 10 arguments");
+    theta = c.value(e.args[4]);
+    if (theta.view.kind != ViewKind::Array)
+      c.refuse(e.name + ": parameters are not an array");
+    theta_active = !e.args[4].data_only;
+    spec->x_r = region_vector_real(c, e.args[5], "ODE real data");
+    auto xi = try_eval_pure(e.args[6]);
+    if (!xi) c.refuse("ODE integer data must be data-only and known");
+    if (!xi->is_int) c.refuse(e.name + ": integer data is real-valued");
+    spec->x_i.assign(xi->i.begin(), xi->i.end());
+    if (runtime_controls) {
+      controls = region_solver_controls(c, e, 7);
+    } else if (e.args.size() == 10) {
+      spec->rtol = region_scalar_real(c, e.args[7], "ODE relative tolerance");
+      spec->atol = region_scalar_real(c, e.args[8], "ODE absolute tolerance");
+      spec->max_steps = static_cast<long>(
+          region_scalar_real(c, e.args[9], "ODE maximum steps"));
+    }
+    spec->args.resize(3);
+    spec->args[0].is_param = true;
+    spec->args[0].len = (int)theta.view.len;
+    spec->args[1].len = (int)spec->x_r.size();
+    spec->args[2].is_int = true;
+    spec->args[2].ints = spec->x_i;
+  } else {
+    if (runtime_controls) {
+      controls = region_solver_controls(c, e, 4);
+    } else if (call->with_tolerance) {
+      spec->rtol = region_scalar_real(c, e.args[4], "ODE relative tolerance");
+      spec->atol = region_scalar_real(c, e.args[5], "ODE absolute tolerance");
+      spec->max_steps = region_scalar_int(c, e.args[6], "ODE maximum steps");
+    }
+    int parameter_count = 0;
+    theta = region_callback_theta(c, e, call->callback_args_begin,
+                                  e.args.size(), *spec, &parameter_count);
+    theta_active = parameter_count != 0;
+  }
+  compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
+                           spec->args);
+  if (!spec->prog)
+    note_interpreter_fallback("the ODE right-hand side " + spec->rhs_name,
+                              spec->prog_why);
+
+  ir::OuterValue result;
+  result.kind = ViewKind::Array;
+  result.len = N * S;
+  result.dims = {N, S};
+  result.leaf = call->legacy ? ViewKind::Flat : ViewKind::Vector;
+  const uint8_t activity =
+      in_write_array
+          ? 0u
+          : static_cast<uint8_t>(
+                (e.args[1].data_only ? 0u : 0x1u) | (theta_active ? 0x2u : 0u) |
+                (!call->legacy && !e.args[2].data_only ? 0x4u : 0u) |
+                (!call->legacy && !e.args[3].data_only ? 0x8u : 0u));
+  std::vector<ir::RegionValue> inputs{z0, theta};
+  if (!call->legacy) {
+    inputs.push_back(t0);
+    inputs.push_back(ts);
+  }
+  if (runtime_controls) inputs.push_back(controls);
+  *out = c.kernel(OP_ODE, inputs, result, SolverActivity{activity}.byte(),
+                  activity, {(int32_t)N, (int32_t)S}, spec, e.name);
+  return true;
+}
+
+bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
+                                  ir::RegionValue* out) {
+  const auto call = mir::ode_call(e.name);
+  if (!call || call->method != mir::OdeMethod::Adjoint) return false;
+  if (e.args.size() < call->callback_args_begin ||
+      e.args[0].kind != mir::Expr::Var)
+    c.refuse(e.name + ": expected a right-hand side and solver controls");
+
+  auto spec = std::make_shared<OdeAdjointSpec>();
+  spec->adopt(fun_defs);
+  spec->rhs_name = mir::function_key(e.args[0]);
+  spec->callback_name = spec->rhs_name;
+  if (!spec->rhs())
+    c.refuse(e.name + ": unknown right-hand side " + spec->rhs_name);
+  const auto real = [&](size_t i, const char* role) {
+    return region_scalar_real(c, e.args[i], std::string("adjoint ODE ") + role);
+  };
+  const auto reals = [&](size_t i, const char* role) {
+    return region_vector_real(c, e.args[i], std::string("adjoint ODE ") + role);
+  };
+  const auto integer = [&](size_t i, const char* role) {
+    return region_scalar_int(c, e.args[i], std::string("adjoint ODE ") + role);
+  };
+  if (!in_write_array) {
+    spec->relative_tolerance_forward = real(4, "forward relative tolerance");
+    spec->absolute_tolerance_forward = reals(5, "forward absolute tolerance");
+    spec->relative_tolerance_backward = real(6, "backward relative tolerance");
+    spec->absolute_tolerance_backward = reals(7, "backward absolute tolerance");
+    spec->relative_tolerance_quadrature =
+        real(8, "quadrature relative tolerance");
+    spec->absolute_tolerance_quadrature =
+        real(9, "quadrature absolute tolerance");
+    spec->max_num_steps = integer(10, "maximum steps");
+    spec->num_steps_between_checkpoints = integer(11, "checkpoint interval");
+    spec->interpolation_polynomial =
+        (int)integer(12, "interpolation polynomial");
+    spec->solver_forward = (int)integer(13, "forward solver");
+    spec->solver_backward = (int)integer(14, "backward solver");
+  }
+
+  const ir::RegionValue y0 = c.value(e.args[1]);
+  const ir::RegionValue t0 = c.value(e.args[2]);
+  const ir::RegionValue ts = c.value(e.args[3]);
+  if (y0.view.kind != ViewKind::Vector)
+    c.refuse(e.name + ": initial state must be a vector");
+  if (!region_scalar(t0)) c.refuse(e.name + ": initial time must be scalar");
+  if (ts.view.kind != ViewKind::Array)
+    c.refuse(e.name + ": output times must be an array");
+  const int64_t S = y0.view.len;
+  const int64_t N = ts.view.len;
+  if (!in_write_array &&
+      ((int64_t)spec->absolute_tolerance_forward.size() != S ||
+       (int64_t)spec->absolute_tolerance_backward.size() != S))
+    c.refuse(e.name + ": absolute tolerance vectors must match state size");
+  if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
+    c.refuse(e.name + ": result is too large");
+
+  ir::RegionValue controls;
+  if (in_write_array) {
+    std::vector<ir::ValueId> parts;
+    for (size_t k = 4; k < 15; ++k) {
+      const ir::RegionValue value = c.value(e.args[k]);
+      const bool vector = k == 5 || k == 7;
+      if (vector ? value.view.kind != ViewKind::Vector || value.view.len != S
+                 : !region_scalar(value))
+        c.refuse("adjoint ODE control shape mismatch");
+      if (value.view.len == 0) continue;
+      ir::ValueId x = c.materialize(value);
+      if (value.view.is_int) x = c.builder().cast(ir::CastOp::ToF64, x);
+      parts.push_back(x);
+    }
+    controls = region_vector(c.builder().concat(parts), 2 * S + 9);
+  }
+
+  int parameter_count = 0;
+  const ir::RegionValue theta = region_callback_theta(
+      c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
+  compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
+                           spec->args);
+  if (!spec->prog)
+    note_interpreter_fallback(
+        "the adjoint ODE right-hand side " + spec->rhs_name, spec->prog_why);
+
+  ir::OuterValue result;
+  result.kind = ViewKind::Array;
+  result.len = N * S;
+  result.dims = {N, S};
+  result.leaf = ViewKind::Vector;
+  const uint8_t activity =
+      in_write_array ? 0u
+                     : static_cast<uint8_t>((!e.args[1].data_only ? 0x1u : 0u) |
+                                            (!e.args[2].data_only ? 0x2u : 0u) |
+                                            (!e.args[3].data_only ? 0x4u : 0u) |
+                                            (parameter_count != 0 ? 0x8u : 0u));
+  std::vector<ir::RegionValue> inputs{y0, t0, ts, theta};
+  if (in_write_array) inputs.push_back(controls);
+  *out =
+      c.kernel(OP_ODE_ADJOINT, inputs, result, SolverActivity{activity}.byte(),
+               activity, {(int32_t)N, (int32_t)S}, spec, e.name);
+  return true;
+}
+
+bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
+                          ir::RegionValue* out) {
+  const auto call = mir::dae_call(e.name);
+  if (!call) return false;
+  if (e.args.size() < call->callback_args_begin ||
+      e.args[0].kind != mir::Expr::Var)
+    c.refuse(e.name + ": expected a residual, initial conditions, and times");
+
+  auto spec = std::make_shared<DaeSpec>();
+  spec->adopt(fun_defs);
+  spec->residual_name = mir::function_key(e.args[0]);
+  spec->callback_name = spec->residual_name;
+  if (!spec->residual())
+    c.refuse(e.name + ": unknown residual " + spec->residual_name);
+  spec->t0 = region_scalar_real(c, e.args[3], "DAE initial time");
+  spec->ts = region_vector_real(c, e.args[4], "DAE output times");
+  ir::RegionValue controls;
+  const bool runtime_controls = in_write_array && call->with_tolerance;
+  if (runtime_controls) {
+    controls = region_solver_controls(c, e, 5);
+  } else if (call->with_tolerance) {
+    spec->rtol = region_scalar_real(c, e.args[5], "DAE relative tolerance");
+    spec->atol = region_scalar_real(c, e.args[6], "DAE absolute tolerance");
+    spec->max_steps = region_scalar_int(c, e.args[7], "DAE maximum steps");
+  }
+
+  const ir::RegionValue y0 = c.value(e.args[1]);
+  const ir::RegionValue yp0 = c.value(e.args[2]);
+  if (y0.view.kind != ViewKind::Vector || yp0.view.kind != ViewKind::Vector)
+    c.refuse(e.name + ": initial state and derivative must be vectors");
+  if (y0.view.len != yp0.view.len)
+    c.refuse(e.name + ": initial state and derivative sizes differ");
+  const int64_t S = y0.view.len;
+  const int64_t N = (int64_t)spec->ts.size();
+  if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
+    c.refuse(e.name + ": result is too large");
+
+  int parameter_count = 0;
+  const ir::RegionValue theta = region_callback_theta(
+      c, e, call->callback_args_begin, e.args.size(), *spec, &parameter_count);
+  compile_callback_program(*spec, CallbackFamily::Dae, *spec->residual(),
+                           (int)S, spec->args);
+  if (!spec->prog)
+    note_interpreter_fallback("the DAE residual " + spec->residual_name,
+                              spec->prog_why);
+
+  ir::OuterValue result;
+  result.kind = ViewKind::Array;
+  result.len = N * S;
+  result.dims = {N, S};
+  result.leaf = ViewKind::Vector;
+  const uint8_t activity =
+      in_write_array ? 0u
+                     : static_cast<uint8_t>((!e.args[1].data_only ? 0x1u : 0u) |
+                                            (!e.args[2].data_only ? 0x2u : 0u) |
+                                            (parameter_count != 0 ? 0x4u : 0u));
+  std::vector<ir::RegionValue> inputs{y0, yp0, theta};
+  if (runtime_controls) inputs.push_back(controls);
+  *out = c.kernel(OP_DAE, inputs, result, SolverActivity{activity}.byte(),
+                  activity, {(int32_t)N, (int32_t)S}, spec, e.name);
+  return true;
+}
+
+bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
+                                   ir::RegionValue* out) {
+  const auto higher_order = mir::higher_order_call(e);
+  if (!higher_order) return false;
+  if (higher_order->family == mir::HigherOrderFamily::Integrate1D)
+    return region_quadrature(e, c, out);
+  if (higher_order->family == mir::HigherOrderFamily::Ode)
+    return region_ode_adjoint(e, c, out) || region_ode(e, c, out);
+  if (higher_order->family == mir::HigherOrderFamily::Dae)
+    return region_dae(e, c, out);
+  if (higher_order->family != mir::HigherOrderFamily::Algebra) return false;
+  if (region_variadic_algebra(e, c, out)) return true;
+  if (e.name != "algebra_solver" && e.name != "algebra_solver_newton")
+    return false;
+  if (e.args.size() != 5 && e.args.size() != 8)
+    c.refuse("algebra_solver: expected 5 or 8 arguments");
+  if (e.args[0].kind != mir::Expr::Var)
+    c.refuse("algebra_solver: system is not a function name");
+  if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Vector)
+    c.refuse("algebra_solver: result must be a vector");
+  const mir::FunDef* system = mir::find_function(fun_defs, e.args[0]);
+  if (system == nullptr)
+    c.refuse("algebra_solver: unknown algebraic system " + e.args[0].name);
+  if (system->arg_names.size() != 4)
+    c.refuse("algebra_solver: system argument metadata is incomplete");
+
+  auto spec = std::make_shared<AlgebraSpec>();
+  spec->adopt(fun_defs);
+  spec->system_name = mir::function_key(*system);
+  spec->select(*mir::algebra_call(e.name));
+  spec->x_r = region_vector_real(c, e.args[3], "algebra_solver x_r");
+  auto xi = try_eval_pure(e.args[4]);
+  if (!xi || !xi->is_int || xi->i.size() != xi->r.size())
+    c.refuse("algebra_solver: malformed integer data argument");
+  spec->x_i.assign(xi->i.begin(), xi->i.end());
+  ir::RegionValue controls;
+  const bool runtime_controls = in_write_array && e.args.size() == 8;
+  if (runtime_controls) {
+    controls = region_solver_controls(c, e, 5);
+  } else if (e.args.size() == 8) {
+    spec->relative_tolerance =
+        region_scalar_real(c, e.args[5], "algebra_solver relative tolerance");
+    spec->function_tolerance =
+        region_scalar_real(c, e.args[6], "algebra_solver function tolerance");
+    spec->max_num_steps =
+        region_scalar_int(c, e.args[7], "algebra_solver maximum steps");
+  }
+
+  const ir::RegionValue x = c.value(e.args[1]);
+  const ir::RegionValue y = c.value(e.args[2]);
+  if (x.view.kind != ViewKind::Vector || y.view.kind != ViewKind::Vector)
+    c.refuse("algebra_solver: initial guess and parameters must be vectors");
+  if (spec->x_r.size() > (size_t)std::numeric_limits<int>::max())
+    c.refuse("algebra_solver: argument is too large");
+
+  std::vector<RhsArg> args(3);
+  args[0].is_param = true;
+  args[0].len = (int)y.view.len;
+  args[1].len = (int)spec->x_r.size();
+  args[2].is_int = true;
+  args[2].ints = spec->x_i;
+  compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
+                           (int)x.view.len, args);
+  if (!spec->prog)
+    note_interpreter_fallback("the algebraic system " + spec->system_name,
+                              spec->prog_why);
+
+  ir::OuterValue result;
+  result.kind = ViewKind::Vector;
+  result.len = x.view.len;
+  const uint8_t active = in_write_array || e.args[2].data_only ? 0u : 0x1u;
+  std::vector<ir::RegionValue> inputs{x, y};
+  if (runtime_controls) inputs.push_back(controls);
+  *out = c.kernel(OP_ALGEBRA_SOLVER, inputs, result, active,
+                  in_write_array ? 0u : 0x2u, {}, spec, e.name);
+  return true;
+}
+
+double Lowering::region_scalar_real(ir::RegionCalls& c, const mir::Expr& arg,
+                                    const std::string& role) {
+  auto value = try_eval_pure(arg);
+  if (!value) c.refuse(role + " must be data-only and known at compile time");
+  if (value->is_int) {
+    if (value->i.size() != 1) c.refuse(role + " must be one real");
+    return static_cast<double>(value->i[0]);
+  }
+  if (value->r.size() != 1) c.refuse(role + " must be one real");
+  return value->r[0];
+}
+
+long Lowering::region_scalar_int(ir::RegionCalls& c, const mir::Expr& arg,
+                                 const std::string& role) {
+  auto value = try_eval_pure(arg);
+  if (!value) c.refuse(role + " must be data-only and known at compile time");
+  if (!value->is_int || value->i.size() != 1)
+    c.refuse(role + " must be one integer");
+  return value->i[0];
+}
+
+std::vector<double> Lowering::region_vector_real(ir::RegionCalls& c,
+                                                 const mir::Expr& arg,
+                                                 const std::string& role) {
+  auto value = try_eval_pure(arg);
+  if (!value) c.refuse(role + " must be data-only and known at compile time");
+  if (value->is_int) c.refuse(role + " must be a real vector");
+  return std::move(value->r);
+}
+
 }  // namespace lower_detail
 }  // namespace stanli

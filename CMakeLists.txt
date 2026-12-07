@@ -407,15 +407,8 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/ode.cpp
   runtime/kernels/dae.cpp
   runtime/kernels/ode_adjoint.cpp
-  runtime/src/ode_prog.cpp
-  runtime/src/mir_prog.cpp
-  runtime/src/mir_prog_fold.cpp
-  runtime/src/mir_prog_index.cpp
-  runtime/src/mir_prog_expr.cpp
-  runtime/src/mir_prog_call.cpp
-  runtime/src/mir_prog_stmt.cpp
   runtime/src/higher_order_eval.cpp
-  runtime/src/program.cpp
+  runtime/src/callback_compile.cpp
   runtime/src/program_transform.cpp
   runtime/kernels/constrain.cpp
   runtime/kernels/eltwise_expr.cpp
@@ -424,13 +417,10 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/rng.cpp
   runtime/kernels/island.cpp
   runtime/kernels/region_map.cpp
-  runtime/kernels/region_map_lanes.cpp
   runtime/src/island.cpp
-  runtime/src/adjoint.cpp
   runtime/src/builtin_registry.cpp
   runtime/src/density_registry.cpp
   runtime/src/function_registry.cpp
-  runtime/src/program_density.cpp
   runtime/src/nuts.cpp
   runtime/src/walnuts.cpp
   runtime/src/diagnose.cpp
@@ -462,6 +452,8 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/wa_interp.cpp
   runtime/src/stanlir_ad.cpp
   runtime/src/stanlir_interp.cpp
+  runtime/src/stanlir_lower_mir.cpp
+  runtime/src/stanlir_runner.cpp
   runtime/src/message_sink.cpp
   runtime/src/executor_pool.cpp
   runtime/src/reroll.cpp
@@ -1569,7 +1561,7 @@ set(STANLI_TESTS
   test_model_adapter test_sampler_parity
   test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
   test_sum_accuracy
-  test_lower test_region_map test_copy_prop test_dynamic_index
+  test_lower test_region_map test_dynamic_index
   test_lower_views
   test_native_matrix_pullbacks test_gp_cross
   test_dlm_obs
@@ -1584,7 +1576,7 @@ set(STANLI_TESTS
   test_partition
   test_solve test_solve_forwards test_solve_reuse test_cross_path
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture test_island
-  test_stanlir
+  test_stanlir test_stanlir_lower
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_reduce_sum

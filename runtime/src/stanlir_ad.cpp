@@ -57,10 +57,14 @@ ValueId Builder::new_value(Type t) {
   return v;
 }
 
-ValueId Builder::param(Type t) {
-  t.flags |= kStaticVar;
+ValueId Builder::param(Type t, bool static_var, bool active) {
+  t.flags = static_var ? kStaticVar : kNoTypeFlags;
   const ValueId v = new_value(t);
-  m_.functions[fn_].params.push_back(v);
+  Function& f = m_.functions[fn_];
+  if (!active && f.param_active.empty())
+    f.param_active.assign(f.params.size(), 1);
+  f.params.push_back(v);
+  if (!f.param_active.empty()) f.param_active.push_back(active ? 1 : 0);
   return v;
 }
 
@@ -76,6 +80,93 @@ uint32_t Builder::add_site(KernelSite site) {
 uint32_t Builder::add_message(std::string text) {
   m_.messages.push_back(std::move(text));
   return (uint32_t)m_.messages.size() - 1;
+}
+
+uint32_t Builder::add_message(const MessageSpec& spec) {
+  std::string text;
+  for (const std::string& chunk : spec.chunks) text += chunk;
+  const uint32_t at = add_message(std::move(text));
+  if (m_.message_specs.size() <= at) m_.message_specs.resize(at + 1);
+  m_.message_specs[at] = spec;
+  return at;
+}
+
+void Builder::message(OpKind kind, const MessageSpec& spec,
+                      const std::vector<ValueId>& args) {
+  if (kind != OpKind::Print && kind != OpKind::Reject &&
+      kind != OpKind::FatalError)
+    throw std::logic_error("StanLIR: not a message op");
+  if (spec.shapes.size() != args.size())
+    throw std::logic_error("StanLIR: message template takes " +
+                           std::to_string(spec.shapes.size()) + " values");
+  const uint8_t flags =
+      kind == OpKind::Print ? kEffect : (uint8_t)(kEffect | kMayThrow);
+  emit(kind, 0, args, {}, add_message(spec), 0, flags);
+}
+
+void Builder::unsupported_check(const MessageSpec& spec) {
+  if (!spec.shapes.empty())
+    throw std::logic_error(
+        "StanLIR: an unsupported-program check has no "
+        "values");
+  emit(OpKind::Reject, 0, {}, {}, add_message(spec), 0, kMayThrow);
+}
+
+void Builder::check_index(ValueId i, int64_t extent, const std::string& label) {
+  if (extent < 0 || extent > (int64_t)UINT32_MAX)
+    throw std::logic_error("StanLIR: index extent out of range");
+  uint16_t sub = 0;
+  if (!label.empty()) {
+    const uint32_t at = add_message(label);
+    if (at >= UINT16_MAX) throw std::logic_error("StanLIR: too many messages");
+    sub = (uint16_t)(at + 1);
+  }
+  emit(OpKind::CheckIndex, sub, {i}, {}, (uint32_t)extent, 0,
+       kEffect | kMayThrow);
+}
+
+bool bind_kernel_site(uint16_t opcode, uint8_t variant,
+                      const std::vector<int64_t>& in_len, int64_t out_len,
+                      std::vector<int32_t> idata,
+                      std::shared_ptr<const void> udata, KernelSite* site) {
+  if (in_len.size() > 6) return false;
+  const Kernel* k = find_kernel(opcode);
+  if (k == nullptr || k->forward == nullptr) return false;
+  KernelSite s;
+  s.opcode = opcode;
+  s.variant = variant;
+  s.n_in = (uint8_t)in_len.size();
+  s.forward = k->forward;
+  s.backward = k->backward;
+  s.primal_reads = k->primal_reads;
+  s.idata = std::move(idata);
+  s.udata = std::move(udata);
+  for (size_t j = 0; j < in_len.size(); ++j) s.in_len[j] = in_len[j];
+  s.out_len = out_len;
+  s.make_state = k->make_state;
+  s.stateful = k->make_state != nullptr;
+  if (k->scratch_size) {
+    // The Op and slot lengths the graph executor would bind (as
+    // kernel_call_scratch does for a register-program CALL).
+    stanli::Op op;
+    op.opcode = opcode;
+    op.variant = variant;
+    op.n_in = s.n_in;
+    op.out = s.n_in;
+    op.idata = s.idata.empty() ? nullptr : s.idata.data();
+    op.n_idata = (int64_t)s.idata.size();
+    op.udata = s.udata.get();
+    std::vector<Slot> slots(in_len.size() + 1);
+    for (size_t j = 0; j < in_len.size(); ++j) {
+      op.in[j] = (int)j;
+      slots[j].len = in_len[j];
+    }
+    slots.back().len = out_len;
+    s.scratch_len = k->scratch_size(op, slots.data());
+    if (s.scratch_len < 0) return false;
+  }
+  *site = std::move(s);
+  return true;
 }
 
 uint32_t Builder::emit(OpKind kind, uint16_t sub,
@@ -289,6 +380,16 @@ std::vector<ValueId> Builder::call_kernel(uint32_t site,
   for (Type t : outs) ys.push_back(new_value(plain(t, t.elem, sv)));
   emit(OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins, ys, site, 0,
        m_.sites[site].may_throw ? kMayThrow : 0);
+  return ys;
+}
+
+std::vector<ValueId> Builder::rng(uint32_t site,
+                                  const std::vector<ValueId>& ins,
+                                  const std::vector<Type>& outs) {
+  std::vector<ValueId> ys;
+  for (Type t : outs) ys.push_back(new_value(plain(t, t.elem, 0)));
+  emit(OpKind::Rng, (uint16_t)KernelCall::Forward, ins, ys, site, 0,
+       kEffect | kMayThrow);
   return ys;
 }
 
@@ -537,6 +638,13 @@ void compute_activity(Module& m, uint32_t fn_idx) {
         break;
       case OpKind::Yield:
         break;
+      case OpKind::CallKernel: {
+        const uint8_t mask = m.sites[op.aux].adjoint_mask;
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < op.n_in; ++j)
+            if ((mask >> j) & 1u) edge(m.in(op, j), m.out(op, k));
+        break;
+      }
       default:
         for (int k = 0; k < op.n_out; ++k)
           for (int j = 0; j < op.n_in; ++j) edge(m.in(op, j), m.out(op, k));
@@ -560,8 +668,12 @@ void compute_activity(Module& m, uint32_t fn_idx) {
     return seen;
   };
   std::vector<uint32_t> roots;
-  for (ValueId p : fn.params)
-    if (is_f64(m, p)) roots.push_back(p.v);
+  for (size_t k = 0; k < fn.params.size(); ++k) {
+    const ValueId p = fn.params[k];
+    const bool param_active =
+        fn.param_active.empty() || fn.param_active.at(k) != 0;
+    if (param_active && is_f64(m, p)) roots.push_back(p.v);
+  }
   std::vector<uint32_t> f64_sinks;
   for (uint32_t s : sinks)
     if (is_f64(m, ValueId{s})) f64_sinks.push_back(s);
@@ -1061,6 +1173,12 @@ bool ReverseAd::plan_rev(uint32_t oi) {
   if (op.kind == OpKind::CallKernel && pb_[oi] &&
       m_.sites[op.aux].scratch_len > 0)
     scratch_push_[oi] = 1;
+  // One KernelState per site and runner: a second trip would overwrite the
+  // state that the reverse of the first trip needs (plan section 2.4).
+  if (op.kind == OpKind::CallKernel && pb_[oi] && m_.sites[op.aux].stateful &&
+      info_.region_repeated[info_.op_region[oi]])
+    throw std::logic_error(
+        "StanLIR: a stateful kernel inside a loop has no reverse sweep");
   rev_[oi] = rev ? 1 : 0;
   return rev;
 }
@@ -1210,7 +1328,7 @@ void ReverseAd::gen_op(uint32_t oi, ValueMap& map) {
       accum(AdjMode::UnaryRule,
             {in(0), val(in(0), reads(op, kReadsA)), val(y, reads(op, kReadsY)),
              seed},
-            op.sub);
+            (uint32_t)op.sub | (op.aux << 16));
       return;
     case OpKind::Binary: {
       const uint32_t aux = (uint32_t)op.sub | (act(in(0)) ? 1u << 16 : 0u) |
@@ -1564,6 +1682,9 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
     w.u8(f.multi_sweep ? 1 : 0);
     w.u32((uint32_t)f.params.size());
     for (ValueId p : f.params) w.u32(p.v);
+    // SLR1 v2: one activity byte per parameter.
+    for (size_t k = 0; k < f.params.size(); ++k)
+      w.u8(f.param_active.empty() ? 1 : f.param_active[k]);
     w.u32((uint32_t)f.results.size());
     for (ValueId r : f.results) w.u32(r.v);
     w.i64(f.n_adj);
@@ -1592,12 +1713,32 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
     }
     w.u8(in_mask);
     w.u8(out_mask);
+    // SLR1 v2: the inputs that receive an adjoint (KernelSite::adjoint_mask).
+    w.u8(s.adjoint_mask);
     w.i64(s.scratch_len);
     w.u32((uint32_t)s.idata.size());
     for (int32_t x : s.idata) w.i32(x);
   }
   w.u32((uint32_t)m.messages.size());
   for (const std::string& s : m.messages) w.str(s);
+  // SLR1 v2: the message templates, by message index (zero chunks: none).
+  for (size_t k = 0; k < m.messages.size(); ++k) {
+    static const MessageSpec kNoSpec;
+    const MessageSpec& spec =
+        k < m.message_specs.size() ? m.message_specs[k] : kNoSpec;
+    w.u8((uint8_t)spec.error);
+    w.u32((uint32_t)spec.chunks.size());
+    for (const std::string& c : spec.chunks) w.str(c);
+    w.u32((uint32_t)spec.shapes.size());
+    for (const MessageShape& sh : spec.shapes) {
+      w.u8((uint8_t)((sh.matrix_leaf ? 1 : 0) | (sh.column_major ? 2 : 0) |
+                     (sh.integer ? 4 : 0)));
+      w.u32((uint32_t)sh.dims.size());
+      for (int64_t d : sh.dims) w.i64(d);
+    }
+    // Tuple layouts render through the runtime callout only.
+    w.u8(spec.items.empty() ? 0 : 1);
+  }
   return std::move(w.out);
 }
 

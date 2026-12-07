@@ -2,7 +2,7 @@
 #include <stanli/debug_switch.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
 #include <stanli/packet.hpp>
 
 #include <algorithm>
@@ -78,12 +78,13 @@ const Kernel* find_kernel(uint16_t opcode) {
   return k.forward ? &k : nullptr;
 }
 
-// CALL support (program.hpp): the register machine invoking a graph kernel.
+// Kernel-call support (kernel_call.hpp): the MIR interpreter invoking a graph
+// kernel over a flat buffer.
 // Only pointer fields vary with a register-file base. Dispatch and the
 // integer/shape metadata are immutable call-site facts, so builders resolve
 // the former once and a program invocation reuses one context packet across
 // all of its CALL instructions.
-void bind_call_fwd_ctx(const Program::Call& call, double* reg, KernelCtx& ctx,
+void bind_call_fwd_ctx(const KernelCall& call, double* reg, KernelCtx& ctx,
                        EvalState* state) {
   ctx.n_in = call.n_in;
   for (int k = 0; k < call.n_in; ++k)
@@ -99,7 +100,7 @@ void bind_call_fwd_ctx(const Program::Call& call, double* reg, KernelCtx& ctx,
   ctx.eval_state = state;
 }
 
-bool bind_call(Program::Call& call) {
+bool bind_call(KernelCall& call) {
   call.forward = nullptr;
   call.backward = nullptr;
   const Kernel* k = find_kernel(call.opcode);
@@ -132,11 +133,11 @@ int64_t kernel_call_scratch(int64_t (*scratch_size)(const Op&, const Slot*),
   return scratch_size(op, slots.data());
 }
 
-void run_call_var(const Program::Call& call, stan::math::var* reg) {
+void run_call_var(const KernelCall& call, stan::math::var* reg) {
   using ArenaDoubles = stan::arena_t<std::vector<double>>;
   using ArenaVaris = stan::arena_t<std::vector<stan::math::vari*>>;
   if (call.forward == nullptr || call.backward == nullptr)
-    throw std::logic_error("unbound Program::CALL var replay");
+    throw std::logic_error("unbound kernel call var replay");
 
   std::array<int32_t, 6> in_offset{};
   int32_t total = 0;
@@ -241,15 +242,15 @@ void run_call_var(const Program::Call& call, stan::math::var* reg) {
   });
 }
 
-void run_call(const Program::Call& call, double* reg, KernelCtx& ctx,
+void run_call(const KernelCall& call, double* reg, KernelCtx& ctx,
               EvalState* state) {
   if (call.forward == nullptr)
-    throw std::logic_error("unbound Program::CALL forward");
+    throw std::logic_error("unbound kernel call forward");
   bind_call_fwd_ctx(call, reg, ctx, state);
   call.forward(ctx);
 }
 
-void run_call(const Program::Call& call, double* reg, EvalState* state) {
+void run_call(const KernelCall& call, double* reg, EvalState* state) {
   KernelCtx ctx;
   run_call(call, reg, ctx, state);
 }

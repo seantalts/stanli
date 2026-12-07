@@ -141,18 +141,18 @@ int main() {
       if (op.opcode == OP_ODE) ++ode_inputs[op.n_in];
     }
     if (op.opcode == OP_ISLAND) {
-      const auto& program = *static_cast<const IslandProg*>(op.udata);
-      for (const auto& call : program.calls) {
+      const auto& island = *static_cast<const SlrIsland*>(op.udata);
+      for (const auto& call : island.program->module->sites) {
         if (!solver(call.opcode)) continue;
         expect_true("value-only CALL has no scratch registers",
                     call.scratch_len == 0);
         expect_true("value-only CALL has no differentiated inputs",
-                    call.input_adjoint_mask == 0);
+                    call.adjoint_mask == 0);
         Op nested;
         nested.opcode = call.opcode;
         nested.variant = call.variant;
         nested.n_in = call.n_in;
-        nested.udata = call.udata_owner.get();
+        nested.udata = call.udata.get();
         check(nested);
         ++seen[nested.opcode];
         if (nested.opcode == OP_ODE) ++ode_inputs[nested.n_in];

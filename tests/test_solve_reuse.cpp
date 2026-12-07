@@ -2,6 +2,7 @@
 // Compare retained factors with recomputation across replay, frames and clones.
 #include "expect.hpp"
 #include "env_helpers.hpp"
+#include "graph_helpers.hpp"
 #include "stdout_capture.hpp"
 #include <stanli/graph.hpp>
 #include <stanli/island.hpp>
@@ -109,8 +110,8 @@ static bool identical(const std::vector<double>& a,
          std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
 }
 
-// Cover Executor scratch directly, generated island adjoints, and repeated
-// var CALLs whose same register range holds a new divisor on each iteration.
+// Cover Executor scratch directly, and a StanLIR region that calls the solve
+// once and repeatedly, with a new divisor on each trip.
 static Graph call_graph(int n, int k, int path) {
   Graph g;
   const int a = g.add_slot(n * n, true), b = g.add_slot(n * k, true);
@@ -123,66 +124,51 @@ static Graph call_graph(int n, int k, int path) {
     g.add_op(OP_SUM_VEC, {solved}, g.result_slot);
     return g;
   }
-  auto p = std::make_shared<IslandProg>();
-  p->ins = {{0, n * n}, {n * n, n * k}};
-  const int solved = n * n + n * k, sum = solved + n * k;
-  const int total = sum + 1, count = total + 1, one = count + 1;
-  const int limit = one + 1, step = limit + 1, condition = step + 1;
-  const int scratch = condition + 1;
-  Op shape;
-  const int dims[] = {n, k};
-  shape.variant = variant;
-  shape.idata = dims;
-  shape.n_idata = 2;
-  const Kernel solve = *find_kernel(OP_MDIVIDE_LEFT);
-  const int saved = solve.scratch_size ? solve.scratch_size(shape, nullptr) : 0;
-  p->n_regs = scratch + saved;
-  Program::Call divide;
-  divide.opcode = OP_MDIVIDE_LEFT;
-  divide.variant = variant;
-  divide.n_in = 2;
-  divide.in[0] = 0;
-  divide.in_len[0] = n * n;
-  divide.in[1] = n * n;
-  divide.in_len[1] = n * k;
-  divide.out = solved;
-  divide.out_len = n * k;
-  divide.scratch = scratch;
-  divide.scratch_len = saved;
-  divide.idata = {n, k};
-  divide.forward = solve.forward;
-  divide.backward = solve.backward;
-  Program::Call reduce;
-  reduce.opcode = OP_SUM_VEC;
-  reduce.n_in = 1;
-  reduce.in[0] = solved;
-  reduce.in_len[0] = n * k;
-  reduce.out = sum;
-  reduce.out_len = 1;
-  reduce.forward = find_kernel(OP_SUM_VEC)->forward;
-  reduce.backward = find_kernel(OP_SUM_VEC)->backward;
-  p->calls = {divide, reduce};
-  if (path == 1) {
-    p->code = {{Program::CALL, 0, 0}, {Program::CALL, 0, 1}};
-    p->out_regs = {sum};
-    check(gen_adjoint(*p), "solve CALL supports a generated island adjoint");
-    p->native_adj = true;
-  } else {
-    p->pool = {0, 1, 3, .125};
-    p->code = {{Program::CONST, total, 0}, {Program::CONST, count, 0},
-               {Program::CONST, one, 1},   {Program::CONST, limit, 2},
-               {Program::CONST, step, 3},  {Program::CALL, 0, 0},
-               {Program::CALL, 0, 1},      {Program::ADD, total, total, sum}};
-    for (int i = 0; i < n; ++i)
-      p->code.push_back({Program::ADD, i * (n + 1), i * (n + 1), step});
-    p->code.push_back({Program::ADD, count, count, one});
-    p->code.push_back({Program::LT, condition, count, limit});
-    const int exit = static_cast<int>(p->code.size()) + 2;
-    p->code.push_back({Program::JZ, exit, condition});
-    p->code.push_back({Program::JMP, 5});
-    p->out_regs = {total};
-    check(!gen_adjoint(*p), "looping solve CALLs use private var replay tapes");
-  }
+  // A StanLIR region calls the solve kernel and sums its result: once
+  // (path 1), or in a loop whose every trip shifts the matrix's diagonal and
+  // solves again, adding each sum to a total (path 2). The loop's reverse
+  // sweep gives each trip's backward the factor its own forward saved.
+  const auto sites = [&](ir::Builder& bld) {
+    ir::KernelSite solve, reduce;
+    check(ir::bind_kernel_site(OP_MDIVIDE_LEFT, variant, {n * n, n * k}, n * k,
+                               {n, k}, nullptr, &solve),
+          "solve kernel binds in a region");
+    check(ir::bind_kernel_site(OP_SUM_VEC, 0, {n * k}, 1, {}, nullptr, &reduce),
+          "sum kernel binds in a region");
+    return std::make_pair(bld.add_site(std::move(solve)),
+                          bld.add_site(std::move(reduce)));
+  };
+  const auto solve_sum = [&](ir::Builder& bld, std::pair<uint32_t, uint32_t> at,
+                             ir::ValueId A, ir::ValueId B) {
+    const ir::ValueId solved =
+        bld.call_kernel(at.first, {A, B}, {ir::Type::vec(n * k)})[0];
+    return bld.call_kernel(at.second, {solved}, {ir::Type::scalar()})[0];
+  };
+  auto p = testutil::make_island(
+      {(int64_t)n * n, (int64_t)n * k},
+      [&](ir::Builder& bld, const std::vector<ir::ValueId>& x) {
+        const auto at = sites(bld);
+        if (path == 1)
+          return std::vector<ir::ValueId>{solve_sum(bld, at, x[0], x[1])};
+        const std::vector<ir::ValueId> out = bld.for_loop(
+            bld.constant_i32(1), bld.constant_i32(3), {x[0], bld.constant(0.0)},
+            [&](ir::ValueId, const std::vector<ir::ValueId>& carried) {
+              const ir::ValueId total =
+                  bld.binary(ir::BinaryOp::Add, carried[1],
+                             solve_sum(bld, at, carried[0], x[1]));
+              ir::ValueId A = carried[0];
+              for (int i = 0; i < n; ++i) {
+                const std::vector<ir::ValueId> at_diag{
+                    bld.constant_i32(i * (n + 1))};
+                A = bld.insert(
+                    A, at_diag,
+                    bld.binary(ir::BinaryOp::Add, bld.extract(A, at_diag),
+                               bld.constant(0.125)));
+              }
+              return std::vector<ir::ValueId>{A, total};
+            });
+        return std::vector<ir::ValueId>{out[1]};
+      });
   g.add_op(OP_ISLAND, {a, b}, g.result_slot);
   g.ops.back().udata = p.get();
   g.udata_pool.push_back(p);

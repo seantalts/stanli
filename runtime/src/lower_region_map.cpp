@@ -1,5 +1,4 @@
 #include <stanli/debug_switch.hpp>
-#include <stanli/region_map.hpp>
 
 #include <cstdlib>
 #include <functional>
@@ -193,99 +192,10 @@ class ParameterControl {
   }
 };
 
-constexpr size_t kMaxRegionMapCode = 16384;
-constexpr int64_t kMaxRegionMapSavedCells = int64_t{1} << 24;
-constexpr int kRegionMapMaxSavedPerIteration = 1024;
-
-template <typename F>
-void each_written_span(const Program& p, const Program::Instr& I, F fn) {
-  if (I.code == Program::CALL) {
-    const Program::Call& call = p.calls[(size_t)I.a];
-    fn(call.out, call.out_len);
-    fn(call.scratch, call.scratch_len);
-    return;
-  }
-  if (I.code == Program::TRANSFORM) {
-    const Program::Transform& tr = p.transforms[(size_t)I.a];
-    fn(tr.out, tr.out_len);
-    fn(tr.jac, 1);
-    return;
-  }
-  const int len = program_output_len(I);
-  if (len > 0) fn(I.dst, len);
-}
-
-bool is_constant_store(Program::Code code) {
-  return code == Program::CONST || code == Program::CONSTR ||
-         code == Program::FILL;
-}
-
-void split_prologue(RegionMapProg& p) {
-  const size_t n = p.code.size();
-  std::vector<int> writes((size_t)p.n_regs, 0);
-  for (const auto& I : p.code)
-    each_written_span(p, I, [&](int reg, int len) {
-      for (int k = 0; k < len; ++k) ++writes[(size_t)(reg + k)];
-    });
-  std::vector<char> live((size_t)p.n_regs, 0);
-  for (const auto& li : p.ins)
-    for (int k = 0; k < li.len; ++k) live[(size_t)(li.reg + k)] = 1;
-  // The kernel reads each out register after every iteration, so its store
-  // stays in the body like a live-in's.
-  for (int reg : p.out_regs) live[(size_t)reg] = 1;
-
-  std::vector<char> hoist(n, 0);
-  for (size_t i = 0; i < n; ++i) {
-    const Program::Instr& I = p.code[i];
-    if (!is_constant_store(I.code)) continue;
-    const int len = program_output_len(I);
-    bool single = len > 0;
-    for (int k = 0; k < len && single; ++k)
-      single = writes[(size_t)(I.dst + k)] == 1 && !live[(size_t)(I.dst + k)];
-    hoist[i] = single;
-  }
-
-  std::vector<int> new_index(n + 1, 0);
-  std::vector<Program::Instr> body;
-  for (size_t i = 0; i < n; ++i) {
-    new_index[i] = static_cast<int>(body.size());
-    if (hoist[i])
-      p.prologue.push_back(p.code[i]);
-    else
-      body.push_back(p.code[i]);
-  }
-  new_index[n] = static_cast<int>(body.size());
-  for (auto& I : body)
-    if (I.code == Program::JZ || I.code == Program::JMP)
-      I.dst = new_index[(size_t)I.dst];
-  p.code = std::move(body);
-  // The runs were found over the code before the split.
-  fuse_program_runs(p);
-
-  std::vector<char> written((size_t)p.n_regs, 0);
-  for (const auto& I : p.code)
-    each_written_span(p, I, [&](int reg, int len) {
-      for (int k = 0; k < len; ++k) written[(size_t)(reg + k)] = 1;
-    });
-  for (int reg = 0; reg < p.n_regs;) {
-    if (!written[(size_t)reg]) {
-      ++reg;
-      continue;
-    }
-    int end = reg;
-    while (end < p.n_regs && written[(size_t)end]) ++end;
-    if (!p.saved.empty() &&
-        reg - (p.saved.back().first + p.saved.back().second) <=
-            kRegionMapSavedGap) {
-      p.saved_cells += end - (p.saved.back().first + p.saved.back().second);
-      p.saved.back().second = end - p.saved.back().first;
-    } else {
-      p.saved.emplace_back(reg, end - reg);
-      p.saved_cells += end - reg;
-    }
-    reg = end;
-  }
-}
+// The largest region-map body, in ops of its plain function, that gets a
+// reverse-mode adjoint. Past it the loop is refused before AD runs. The
+// largest body that the cogmod models map is about 6,200 ops (cm_lnr).
+constexpr size_t kMaxRegionMapPlainOps = 16384;
 
 bool reads_name(const mir::Stmt& s, const std::string& name) {
   const auto refs = [&](const mir::Expr& e) {
@@ -391,8 +301,8 @@ bool Lowering::lower_region_map(const mir::Stmt& s, long lo, long hi) {
   };
   if (structured_outer_depth != 1) return false;
   if (hi - lo + 1 < 2) return refuse("fewer than two iterations");
-  // A loop that the program budget sends here takes the lane form or
-  // nothing; it never branches on a parameter (unrolled_loops).
+  // A loop that the program budget sends here takes the compensated region
+  // map or nothing; it never branches on a parameter (unrolled_loops).
   const bool budget = lowering_compact && !region_map_switches.all;
   if (!region_map_switches.all && !budget && !loop_has_parameter_control(s))
     return refuse("no parameter-dependent control");
@@ -413,222 +323,53 @@ bool Lowering::lower_region_map(const mir::Stmt& s, long lo, long hi) {
     return refuse(why);
   };
 
-  auto prog = std::make_shared<RegionMapProg>();
+  std::vector<std::pair<std::string, int>> bound;
+  ir::MirIslandOptions options = island_options(names, &loop, &bound);
+  // A loop that the program budget sends here adds its terms with
+  // compensation, as its lane form did (MirIslandOptions::compensate_terms).
+  options.compensate_terms = budget;
+  options.max_plain_ops = kMaxRegionMapPlainOps;
+  ir::LowerResult r = ir::lower_mir_region_map(loop, options, accumulator);
+  if (!r.ok) return abandon(r.why);
+  ++prep.region_map_adjoints;
+  const ir::StanLirProgram& program = *r.program;
+  if (program.has_effect) return abandon("program has effects");
+  if (program.ins.empty()) return abandon("no live-in values");
+  const int64_t n_out = program.n_outputs();
+  if (accumulator.empty() ? (n_out != 0 || !program.has_target)
+                          : (n_out != 1 || program.has_target))
+    return abandon("unexpected live-outs");
+  const std::map<std::string, int> slot_of(bound.begin(), bound.end());
+  auto island = std::make_shared<SlrIsland>();
+  island->program = r.program;
+  island->target_out = program.has_target;
+  island->trips = hi - lo + 1;
   IslandRegion reg;
-  ProgramCompiler c{*prog, fun_defs};
-  c.checked_region = &loop;
-  configure_island_compiler(c, *prog, reg, names, &loop);
-  try {
-    const int sum_reg = c.alloc(1);
-    const double zero = 0.0;
-    c.emit_const(sum_reg, &zero, 1);
-    if (accumulator.empty())
-      c.target_reg = sum_reg;
-    else
-      c.accumulator = ProgramCompiler::Accumulator{accumulator, sum_reg};
-    const int iter = c.alloc(1);
-    c.compile_loop_body(loop, iter);
-    prog->out_regs.push_back(sum_reg);
-    c.finish();
-    prog->ins.push_back(IslandProg::LiveIn{iter, 1, -1, 0, false});
-  } catch (Bail& b) {
-    return abandon(b.why);
-  } catch (const CompileError& e) {
-    return abandon(e.what());
+  for (const ir::LiveIn& in : program.ins) {
+    const auto found = slot_of.find(in.name);
+    if (found == slot_of.end() || g.slots[(size_t)found->second].len != in.len)
+      return abandon("live-in " + in.name + " has no matching slot");
+    island->ins.push_back(SlrIsland::Input{0, 0, in.len});
+    reg.in_slots.push_back(found->second);
   }
-  if (reg.in_slots.empty()) return abandon("no live-in values");
-  // Which live-ins carry a parameter, found the way the island carver finds
-  // it: from the parameter slots forward through the ops so far. The
-  // adjoint generator then requests no adjoint for a data container.
-  if (prog->ins.size() == reg.in_slots.size() + 1) {
-    const std::vector<char>& active = slot_activity();
-    for (size_t k = 0; k < reg.in_slots.size(); ++k)
-      prog->ins[k].active = active[(size_t)reg.in_slots[k]] != 0;
-  }
-  if (island_has_effect(*prog)) return abandon("program has effects");
-  prog->label = loop.loopvar;
-  prog->compensated = budget;
-  prog->check_clean = debug_env("STANLI_REGION_MAP_CHECK_CLEAN") != nullptr;
-  const RegionMapProg pristine = *prog;
-  int64_t save_limit = kMaxRegionMapSavedCells;
-  if (const char* limit = debug_env("STANLI_REGION_MAP_SAVE_LIMIT"))
-    save_limit = std::strtoll(limit, nullptr, 10);
-  const int64_t count = static_cast<int64_t>(hi) - lo + 1;
-  std::vector<char> persistent;
-  int saved_per_iteration = 0;
-
-  const auto build = [&](bool recompute, bool keep_every_clear) -> std::string {
-    *prog = pristine;
-    finalize_island_program(*prog, true, keep_every_clear, true,
-                            kMaxRegionMapCode, &prep.region_map_adjoints);
-    if (prog->code.size() > kMaxRegionMapCode) return "body program too large";
-    if (!prog->native_adj) {
-      std::string why = "no generated adjoint";
-      if (diagnostics) {
-        std::set<int> codes;
-        for (const auto& I : prog->code)
-          if (I.code != Program::JZ && I.code != Program::JMP &&
-              program_code_spec(I.code).has(kProgramNoAdjoint))
-            codes.insert(static_cast<int>(I.code));
-        for (int code : codes) why += " program_code=" + std::to_string(code);
-        for (const auto& call : prog->calls)
-          if (call.backward == nullptr) why += " call_without_backward";
-        why += " instructions=" + std::to_string(prog->code.size());
-      }
-      return why;
-    }
-    for (const auto& li : prog->ins)
-      if (!li.immutable) return "program writes a live-in register";
-
-    const auto& map = prog->adj.adj_reg;
-    const int n_cells = prog->adj.n_regs;
-    persistent.assign((size_t)n_cells, 0);
-    for (size_t k = 0; k + 1 < prog->ins.size(); ++k) {
-      const auto& li = prog->ins[k];
-      for (int i = 0; i < li.len; ++i)
-        persistent[(size_t)map[(size_t)(li.reg + i)]] = 1;
-    }
-    const auto touches_persistent = [&](int dst, int width) {
-      for (int k = 0; k < width; ++k)
-        if (dst + k >= 0 && dst + k < n_cells && persistent[(size_t)(dst + k)])
-          return true;
-      return false;
-    };
-    for (const auto& A : prog->adj.code) {
-      if (A.code == Program::CALL) {
-        const Program::Call& call = prog->calls[(size_t)A.a];
-        if (touches_persistent(call.bwd_adj_out, call.out_len))
-          return "adjoint clears a live-in cell";
-        continue;
-      }
-      Program::Instr probe;
-      probe.code = A.code;
-      probe.len = A.len;
-      probe.c = A.c;
-      probe.sub = A.sub;
-      if (touches_persistent(A.dst, program_output_len(probe)))
-        return "adjoint clears a live-in cell";
-    }
-
-    prog->iter_reg = prog->ins.back().reg;
-    prog->lo = lo;
-    prog->count = count;
-    split_prologue(*prog);
-    saved_per_iteration = prog->saved_cells;
-    prog->recompute = recompute;
-    return "";
-  };
-  const auto too_large = [&] {
-    return saved_per_iteration > kRegionMapMaxSavedPerIteration ||
-           count * saved_per_iteration > save_limit;
-  };
-
-  const char* lanes_env = debug_env("STANLI_REGION_MAP_LANES");
-  const bool lanes_enabled = !(lanes_env && std::string_view(lanes_env) == "0");
-  bool use_lanes = false;
-  std::string lane_refusal = "off";
-  if (lanes_enabled) {
-    const std::string why = build(false, true);
-    if (why.empty()) {
-      plan_region_map_lanes(*prog, true, save_limit);
-      use_lanes = prog->lanes.active;
-      lane_refusal = prog->lanes.refusal;
-    } else {
-      lane_refusal = why;
-    }
-  }
-
-  bool recompute = false;
-  {
-    std::vector<char> written((size_t)pristine.n_regs, 0);
-    for (const auto& li : pristine.ins)
-      for (int k = 0; k < li.len; ++k) written[(size_t)(li.reg + k)] = 1;
-    int64_t body_written = 0;
-    for (const auto& I : pristine.code)
-      each_written_span(pristine, I, [&](int r, int len) {
-        for (int k = 0; k < len; ++k)
-          if (!written[(size_t)(r + k)]) {
-            written[(size_t)(r + k)] = 1;
-            ++body_written;
-          }
-      });
-    recompute = body_written > kRegionMapMaxSavedPerIteration ||
-                count * body_written > save_limit;
-  }
-  bool downgraded = false;
-  while (!use_lanes) {
-    const std::string why = build(recompute, recompute);
-    if (!why.empty()) return abandon(why);
-    if (too_large() && !recompute) {
-      recompute = true;
-    } else if (!too_large() && recompute && !downgraded) {
-      downgraded = true;
-      recompute = false;
-    } else {
-      break;
-    }
-  }
-  if (!use_lanes) prog->lanes.refusal = lane_refusal;
-  if (budget && !use_lanes)
-    return abandon("the program budget needs the lane form (" + lane_refusal +
-                   ")");
-  if (use_lanes || prog->recompute) {
-    prog->saved.clear();
-    prog->saved_cells = 0;
-  } else {
-    const int n_cells = prog->adj.n_regs;
-    for (int cell = 0; cell < n_cells;) {
-      if (persistent[(size_t)cell]) {
-        ++cell;
-        continue;
-      }
-      int end = cell;
-      while (end < n_cells && !persistent[(size_t)end]) ++end;
-      prog->transient.emplace_back(cell, end - cell);
-      cell = end;
-    }
-  }
-
-  const std::vector<int> inputs = pack_island_inputs(*prog, reg.in_slots);
-  Op op;
-  op.opcode = OP_REGION_MAP;
-  op.n_in = static_cast<int>(inputs.size());
-  for (int k = 0; k < op.n_in; ++k) op.in[k] = inputs[(size_t)k];
-  op.out = add_slot(1, false);
-  op.udata = prog.get();
-  g.udata_pool.push_back(prog);
-  g.ops.push_back(op);
+  std::vector<int> out_slots;
+  emit_island(island, reg, {1}, &out_slots, OP_REGION_MAP);
   if (accumulator.empty()) {
-    push_target_term(op.out);
+    push_target_term(out_slots[0]);
   } else {
     SlotInfo si = view_of(mir::UnsizedView{0, mir::UnsizedLeaf::Real});
     si.param_free = false;
-    const Val sum{op.out, scalar_autodiff(), si};
-    assign_value(accumulator,
-                 add_real_scalars(lower_expr(*accumulator_read), sum),
+    assign_value(accumulator, Val{out_slots[0], scalar_autodiff(), si},
                  loop.raw);
     td_erase(accumulator);
   }
+  (void)accumulator_read;
   int_env.erase(loop.loopvar);
   if (diagnostics)
-    emit_diagnostic(
-        "stanli_region_map selected (" + loop.loopvar +
-        "): iterations=" + std::to_string(prog->count) +
-        " prologue=" + std::to_string(prog->prologue.size()) +
-        " body=" + std::to_string(prog->code.size()) +
-        " saved_cells=" + std::to_string(saved_per_iteration) +
-        " saved_spans=" + std::to_string(prog->saved.size()) +
-        (prog->recompute ? " recompute" : "") +
-        (prog->lanes.active
-             ? std::string(prog->lanes.tile_recompute ? " lanes=tile-recompute"
-                                                      : " lanes=save") +
-                   " seeded=" + std::to_string(prog->lanes.seed_regs.size()) +
-                   " adj_cells=" + std::to_string(prog->lanes.adj_cells) +
-                   " fwd_regs=" + std::to_string(prog->lanes.fwd_regs) +
-                   " tiles=" + std::to_string(prog->lanes.tiles)
-             : " lanes=no(" + prog->lanes.refusal + ")") +
-        " registers=" + std::to_string(prog->n_regs) + " live_ins=" +
-        std::to_string(prog->ins.size()) + region_map_call_summary(*prog));
+    emit_diagnostic("stanli_region_map selected (" + loop.loopvar +
+                    "): iterations=" + std::to_string(hi - lo + 1) +
+                    " ops=" + std::to_string(program.module->ops.size()) +
+                    " live_ins=" + std::to_string(program.ins.size()));
   return true;
 }
 

@@ -1,5 +1,5 @@
 // DAE solve op. Stan Math's IDAS wrapper performs the state solve and forward
-// sensitivities; the retained callback is evaluated by the shared register
+// sensitivities; the retained callback is evaluated by its compiled StanLIR
 // program, with the MIR interpreter as the coverage-preserving fallback.
 #include <stanli/dae.hpp>
 #include <stanli/graph.hpp>
@@ -20,7 +20,7 @@ using stan::math::var;
 struct DaeResidual {
   const DaeSpec* spec;
   EvalState* eval_state = nullptr;
-  mutable RhsWorkspace workspace;
+  mutable CallbackRunner runner{spec->prog};
 
   template <typename T_y, typename T_yp, typename T_param>
   Eigen::Matrix<stan::return_type_t<T_y, T_yp, T_param>, Eigen::Dynamic, 1>
@@ -31,10 +31,9 @@ struct DaeResidual {
              const std::vector<int>& x_i) const {
     using T = stan::return_type_t<T_y, T_yp, T_param>;
     Eigen::Matrix<T, Eigen::Dynamic, 1> out(y.size());
-    if (spec->prog.ok) {
-      run_dae_into<T>(spec->prog, t, y.data(), yp.data(), theta.data(),
-                      theta.size(), x_r.data(), out.data(), workspace.get<T>(),
-                      eval_state);
+    if (spec->prog) {
+      run_callback<T>(runner, t, y.data(), yp.data(), theta.data(), x_r.data(),
+                      out.data());
       return out;
     }
 

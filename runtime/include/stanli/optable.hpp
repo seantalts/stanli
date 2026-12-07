@@ -240,7 +240,10 @@ namespace stanli {
   X(OP_EIGENDECOMPOSE_SYM)            \
   X(OP_SVD)                           \
   X(OP_MULTINOMIAL_SOFTMAX_LPMF)      \
-  X(OP_LINSPACED_INT_DYNAMIC)
+  X(OP_LINSPACED_INT_DYNAMIC)         \
+  X(OP_LOG_SUM_EXP_RANGE)             \
+  X(OP_DIAG_MULTIPLY)                 \
+  X(OP_FREE_STRUCTURED)
 
 // Scalar densities, one line each: this list generates the opcode, the
 // name, the kernel, its registration, and the lowering table entry
@@ -595,18 +598,17 @@ enum GroupDotVariant : uint8_t {
   kGroupDotAsDot = 1,
 };
 
-// Which DIV reverse-mode grouping an instruction carries: a Program::Instr's
-// `len` (scalar) or a RANGE's `law` (ranged), as for PowZeroBaseLaw.
+// Which DIV reverse-mode grouping a StanLIR Div carries in its law, as for
+// PowZeroBaseLaw.
 enum DivLaw : uint8_t {
-  // -(u*a)/(b*b): stan-math's own var/var operator/, so a Program this
-  // grouping runs over stays bitwise identical to running it under
-  // stan-math autodiff instead -- the contract ode_prog.cpp's generated
-  // right-hand side needs against its own var interpreter fallback.
+  // -(u*a)/(b*b): stan-math's own var/var operator/, so a program that
+  // runs this grouping stays bitwise identical to running it under
+  // stan-math autodiff -- the contract a solver callback needs against
+  // its var interpreter fallback.
   kDivReplayGrouping = 0,
-  // da=u/b; db=-out*da: the graph elementwise division kernel's grouping.
-  // Set by the island carver so a carved DIV agrees with the graph kernel
-  // it replaces at magnitudes where squaring b would overflow or underflow
-  // and the quotient itself would not.
+  // da=u/b; db=-out*da: the graph elementwise division kernel's grouping,
+  // so a DIV agrees with the graph kernel at magnitudes where squaring b
+  // would overflow or underflow and the quotient itself would not.
   kDivSafeGrouping = 1,
 };
 

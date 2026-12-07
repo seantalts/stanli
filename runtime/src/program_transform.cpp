@@ -1,5 +1,5 @@
 #include <stanli/bound_transform.hpp>
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
 
 #include <stan/math.hpp>
 
@@ -13,8 +13,7 @@ namespace {
 // per-element bounds or non-Eigen inputs reach the scalar overloads, which
 // name nothing.
 template <typename T, typename Check>
-void check_eigen_input(const Program::Transform& tr, const T* reg,
-                       Check&& check) {
+void check_eigen_input(const TransformCall& tr, const T* reg, Check&& check) {
   if (tr.eigen == 0 || tr.out_len == 0 || tr.in_len[1] != 1 ||
       (tr.n_in > 2 && tr.in_len[2] != 1))
     return;
@@ -41,8 +40,8 @@ void check_eigen_input(const Program::Transform& tr, const T* reg,
 using BoundForward = void (*)(const bound::Args&);
 using BoundBackward = void (*)(const bound::Args&, const bound::Adjoints&);
 
-void bound_constrain(const Program::Transform& tr, double* reg,
-                     BoundForward forward, BoundBackward) {
+void bound_constrain(const TransformCall& tr, double* reg, BoundForward forward,
+                     BoundBackward) {
   const int64_t n = tr.out_len;
   const auto copy = [&](int32_t at, int64_t len) {
     return std::vector<double>(reg + at, reg + at + len);
@@ -70,7 +69,7 @@ void bound_constrain(const Program::Transform& tr, double* reg,
   reg[tr.jac] = jac;
 }
 
-void bound_constrain(const Program::Transform& tr, stan::math::var* reg,
+void bound_constrain(const TransformCall& tr, stan::math::var* reg,
                      BoundForward forward, BoundBackward backward) {
   using stan::math::var;
   using stan::math::vari;
@@ -144,8 +143,7 @@ void bound_constrain(const Program::Transform& tr, stan::math::var* reg,
 // Stan Math's scalar offset_multiplier_constrain checks each element's
 // offset and multiplier, naming neither by index.
 template <typename T>
-void check_offset_multiplier_elements(const Program::Transform& tr,
-                                      const T* reg) {
+void check_offset_multiplier_elements(const TransformCall& tr, const T* reg) {
   for (int i = 0; i < tr.in_len[1]; ++i)
     stan::math::check_finite("offset_multiplier_constrain", "offset",
                              stan::math::value_of(reg[tr.in[1] + i]));
@@ -156,7 +154,7 @@ void check_offset_multiplier_elements(const Program::Transform& tr,
 }
 
 template <typename T>
-void run_transform(const Program::Transform& tr, T* reg) {
+void run_transform(const TransformCall& tr, T* reg) {
   T lp = 0.0;
   const bool unconstrain = tr.direction == TransformDirection::Unconstrain;
   const auto bound = [&](int k, int i) -> const T& {
@@ -352,11 +350,11 @@ void run_transform(const Program::Transform& tr, T* reg) {
 
 }  // namespace
 
-void run_program_transform(const Program::Transform& tr, double* reg) {
+void run_transform_call(const TransformCall& tr, double* reg) {
   run_transform(tr, reg);
 }
 
-void run_program_transform(const Program::Transform& tr, stan::math::var* reg) {
+void run_transform_call(const TransformCall& tr, stan::math::var* reg) {
   run_transform(tr, reg);
 }
 

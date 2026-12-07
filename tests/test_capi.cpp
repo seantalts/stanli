@@ -4262,9 +4262,10 @@ void test_branch_sized_locals() {
     stanli_model_free(m);
   }
 
-  // The read at the top of the loop is compiled for the empty v of the
-  // first trip, and the statement after it gives v three elements for the
-  // later trips. CmdStan gives lp 4.375 at mu = 0.5; stanli reports v.
+  // The statement after the read at the top of the loop gives v three
+  // elements, so stanli compiles v with three elements and the first trip
+  // reads it unassigned. CmdStan gives lp 4.375 at mu = 0.5; stanli
+  // reports v.
   stanli_model* m = from_stan(
       "parameters { real mu; }\n"
       "model {\n  vector[0] v;\n  real acc = 0;\n  real k = 0;\n"
@@ -4277,8 +4278,7 @@ void test_branch_sized_locals() {
   const int rc = stanli_grad_err(m, &mu, &lp, &grad, err, sizeof err);
   expect_true(std::string("a loop that sizes v after reading it: ") + err,
               rc == STANLI_EVAL_FAILED &&
-                  std::string(err).find(
-                      ": v was assigned on an earlier trip of a loop") !=
+                  std::string(err).find(": v was not assigned on this path") !=
                       std::string::npos);
   stanli_model_free(m);
 
@@ -4781,7 +4781,7 @@ int main() {
   expect_interpreter_policy("tests/fixtures/wanames.mir", nullptr);
   expect_interpreter_policy("tests/fixtures/wa_literal_write.mir", nullptr);
   expect_interpreter_policy("tests/fixtures/interp_fallback_region.mir",
-                            "oversized shape");
+                            "function csr_extract_w");
   expect_interpreter_policy("tests/fixtures/interp_fallback_ode.mir",
                             "the ODE right-hand side rhs");
   test_interpreter_probe_failure();

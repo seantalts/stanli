@@ -900,6 +900,55 @@ void qf_bwd(KernelCtx& ctx) { qf_bwd_impl(ctx, ctx.variant & 1u); }
 
 // ---- add_diag(A, d) -------------------------------------------------------
 // idata = {rows, cols}; variant 0 is a vector diagonal, 1 is a scalar.
+// ---- diag_pre_multiply(v, M) and diag_post_multiply(M, v) ---------------
+// Variant 0: in = {v (rows), M}; variant 1: in = {M, v (cols)}.
+// idata = {rows, cols}. The adjoints follow Stan Math's reverse callbacks
+// (rev/fun/diag_*_multiply.hpp). Their operands are var views, which Eigen
+// cannot load as packets, so each row or column sum runs in coefficient
+// order from the first coefficient; the loops below keep that order.
+void diag_multiply_fwd(KernelCtx& ctx) {
+  const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
+  const bool pre = ctx.variant == 0;
+  const double* v = ctx.in[pre ? 0 : 1].data;
+  const double* m = ctx.in[pre ? 1 : 0].data;
+  for (int64_t j = 0; j < cols; ++j)
+    for (int64_t i = 0; i < rows; ++i)
+      ctx.out.data[j * rows + i] = (pre ? v[i] : v[j]) * m[j * rows + i];
+}
+void diag_multiply_bwd(KernelCtx& ctx) {
+  const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
+  if (rows == 0 || cols == 0) return;
+  const bool pre = ctx.variant == 0;
+  const double* g = ctx.out_adj_vec.data;
+  const double* v = ctx.in[pre ? 0 : 1].data;
+  const double* m = ctx.in[pre ? 1 : 0].data;
+  double* v_adj = ctx.in_adj[pre ? 0 : 1].data;
+  double* m_adj = ctx.in_adj[pre ? 1 : 0].data;
+  if (v_adj) {
+    if (pre) {
+      // m.cwiseProduct(ret.adj()).rowwise().sum()
+      for (int64_t i = 0; i < rows; ++i) {
+        double sum = m[i] * g[i];
+        for (int64_t j = 1; j < cols; ++j)
+          sum += m[j * rows + i] * g[j * rows + i];
+        v_adj[i] += sum;
+      }
+    } else {
+      // m.cwiseProduct(ret.adj()).colwise().sum()
+      for (int64_t j = 0; j < cols; ++j) {
+        double sum = m[j * rows] * g[j * rows];
+        for (int64_t i = 1; i < rows; ++i)
+          sum += m[j * rows + i] * g[j * rows + i];
+        v_adj[j] += sum;
+      }
+    }
+  }
+  if (m_adj)
+    for (int64_t j = 0; j < cols; ++j)
+      for (int64_t i = 0; i < rows; ++i)
+        m_adj[j * rows + i] += (pre ? v[i] : v[j]) * g[j * rows + i];
+}
+
 void add_diag_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
   MapM out(ctx.out.data, rows, cols);
@@ -3880,6 +3929,8 @@ void register_matrix_kernels() {
                   Kernel{log_det_fwd, log_det_bwd, nullptr});
   register_kernel(OP_QUAD_FORM, Kernel{qf_fwd, qf_bwd, nullptr});
   register_kernel(OP_ADD_DIAG, Kernel{add_diag_fwd, add_diag_bwd, nullptr});
+  register_kernel(OP_DIAG_MULTIPLY,
+                  Kernel{diag_multiply_fwd, diag_multiply_bwd, nullptr});
   register_kernel(OP_QUAD_FORM_SYM, Kernel{qfs_fwd, qfs_bwd, nullptr});
   register_kernel(
       OP_MULTI_NORMAL_CHOL_LPDF,

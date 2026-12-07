@@ -361,45 +361,29 @@ Not every loop is independent. An HMM forward recursion computes the state at
 time `t` from the state at time `t - 1`. Evaluating all time steps as one
 vector would change the calculation.
 
-After the vector passes, stanli may combine a scalar region into one
-*island*, when that is worth doing. An island is a compact list of
-instructions over numbered registers. stanli fixes the register locations and
-sizes when the model loads. The forward pass then runs on plain doubles and
-does not look up graph context for each scalar instruction. An island with a
-generated adjoint keeps its forward values and checkpoints in preallocated
-scratch. Its backward pass uses a reusable adjoint buffer for each thread.
-That buffer may grow on the first call that needs more room.
+Some code cannot live in a fixed list of ops. When control flow depends on
+a parameter, the branch that runs may change between evaluations, and an ODE
+solver calls the right-hand side at times that it picks during integration.
+stanli lowers such code at model load to a StanLIR program: a small
+structured IR with typed values, loops and branches. Reverse-mode
+differentiation keeps the program's branches, so the reverse pass runs on
+plain doubles and differentiates the branch that actually ran, as CmdStan's
+autodiff does. An operation without a StanLIR form calls the graph's own
+kernel. One op, an *island*, runs such a program inside the graph.
 
-Most of the gain comes from the island's reverse pass. Earlier, stanli
-replayed each island under `stan::math::var` at every gradient. That built an
-inner autodiff tape, so most models did not get faster and several got slower
-even though the outer graph had fewer ops. Now, for an eligible
-island with no branches, stanli generates a second instruction list at model
-load. This list computes the pullback (the reverse-mode derivative) directly
-on doubles ([`runtime/src/adjoint.cpp`](../runtime/src/adjoint.cpp)).
+An earlier version of stanli also combined long scalar regions, such as an
+HMM's forward recursion, into islands for speed. That version compiled them
+to a register machine with a generated reverse pass, and on `hmm_gaussian` it
+measured 1.60x the graph baseline. StanLIR does not yet compile those regions
+to native code, so stanli leaves them as ordinary graph ops for now.
 
-This gives a direct comparison with building a tape at each call. In the
-targeted A/B test of islands, `hmm_gaussian` falls from 42,926 graph ops to
-11. Replaying the island with a nested Stan Math tape measured 0.92x the
-graph baseline. The generated reverse program measured 1.60x. Replay reran the
-forward calculation while it built and traversed its nested tape. The
-generated path ran only the derivative program.
-
-Islands still pay dispatch for each scalar instruction, so they are likely to
-gain less than vector operations do. A cost model leaves a region as ordinary
-graph ops when it has too little work or too much register traffic.
-
-When control flow depends on a parameter, stanli uses a runtime region, where
-the sequence of branches may change between evaluations. The generated
-reverse pass does not apply there, so that path replays with nested autodiff.
-
-ODE right-hand sides that the register compiler accepts use a related
-program, because the solver calls them at times that it picks during
-integration. The state solve runs on doubles, and the Jacobian uses Stan Math
-autodiff. Unsupported right-hand sides fall back to the MIR interpreter
-described in the appendix. stanli pays register dispatch on every call from
-the solver, while CmdStan can inline native code for the right-hand side. The
-[corpus table](benchmarks.md#full-corpus) reports the resulting timings.
+ODE right-hand sides that the lowerer accepts run as StanLIR programs too. The
+state solve runs on doubles, and the Jacobian comes from the program's
+reverse pass or from Stan Math autodiff. Unsupported right-hand sides fall
+back to the MIR interpreter described in the appendix. stanli interprets the
+program on every call from the solver, while CmdStan can inline native code
+for the right-hand side. The [corpus table](benchmarks.md#full-corpus)
+reports the resulting timings.
 
 ## Retained loops
 
@@ -499,7 +483,7 @@ stanli tests correctness separately from performance. The
 [corpus replay](../TESTING.md#every-model) compares stanli with recorded CmdStan
 output: the log density, every gradient component and, where available, the
 complete `write_array` output, including generated quantities. Cross-path
-tests compare the graph, register-machine and MIR interpreter paths with each
+tests compare the graph, StanLIR and MIR interpreter paths with each
 other. [`TESTING.md`](../TESTING.md) has the evidence and the known limits.
 
 ## Appendix: where the MIR interpreter fits
@@ -513,8 +497,8 @@ places:
 - transformed data, at model load;
 - a whole transformed parameters or generated quantities section, when the
   forward-only `write_array` graph cannot lower that section;
-- ODE right-hand sides and algebraic-system callbacks that the register
-  compiler does not accept.
+- ODE right-hand sides and algebraic-system callbacks that the StanLIR
+  lowerer does not accept.
 
 MIR is not a general fallback for the log density. If a graph optimization
 does not apply, the original graph ops stay. Log-density control flow that

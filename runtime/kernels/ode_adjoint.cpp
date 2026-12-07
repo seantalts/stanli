@@ -20,7 +20,7 @@ using stan::math::var;
 struct AdjointRhs {
   const OdeAdjointSpec* spec;
   EvalState* eval_state = nullptr;
-  mutable RhsWorkspace workspace;
+  mutable CallbackRunner runner{spec->prog};
 
   template <typename T_time, typename T_y, typename T_param>
   Eigen::Matrix<
@@ -34,9 +34,10 @@ struct AdjointRhs {
     using T_state = typename std::decay_t<T_y>::Scalar;
     const Eigen::Matrix<T_state, Eigen::Dynamic, 1> state = y;
     Eigen::Matrix<T, Eigen::Dynamic, 1> out(state.size());
-    if (spec->prog.ok) {
-      run_rhs_into<T>(spec->prog, t, state.data(), theta.data(), theta.size(),
-                      x_r.data(), out.data(), workspace.get<T>(), eval_state);
+    if (spec->prog) {
+      run_callback<T>(runner, t, state.data(),
+                      static_cast<const double*>(nullptr), theta.data(),
+                      x_r.data(), out.data());
       return out;
     }
 

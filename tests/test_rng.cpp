@@ -144,8 +144,8 @@ void scalar_family(int family, int region) {
   const auto manifest = execution_report(cm);
   require(manifest.find("OP_RNG") != std::string::npos, "missing selected RNG");
   if (region)
-    require(manifest.find("register_program") != std::string::npos,
-            "runtime loop did not select register program");
+    require(manifest.find("\"value_engine\":\"stanlir\"") != std::string::npos,
+            "runtime loop did not select a StanLIR region");
   Executor graph(std::move(cm.write_array->graph));
   cm.write_array->bind(graph);
   Env env;
@@ -253,8 +253,8 @@ void vector_family(int family, int region, int n) {
   const auto manifest = execution_report(cm);
   require(manifest.find("OP_RNG") != std::string::npos, "missing selected RNG");
   if (region)
-    require(manifest.find("register_program") != std::string::npos,
-            "runtime loop did not select register program");
+    require(manifest.find("\"value_engine\":\"stanlir\"") != std::string::npos,
+            "runtime loop did not select a StanLIR region");
   Executor graph(std::move(cm.write_array->graph));
   cm.write_array->bind(graph);
   Env env;
@@ -415,8 +415,9 @@ void container_family(int family, int mode, int region, std::vector<double> a,
           label + ": unexpected admission: " +
               cm.write_array->truncated.value_or(""));
   if (admitted && region)
-    require(execution_report(cm).find("register_program") != std::string::npos,
-            label + ": missing register program");
+    require(execution_report(cm).find("\"value_engine\":\"stanlir\"") !=
+                std::string::npos,
+            label + ": missing StanLIR region");
   Executor graph(std::move(cm.write_array->graph));
   cm.write_array->bind(graph);
   for (size_t k = 0; k < a.size(); ++k) graph.params_data()[k] = a[k];
