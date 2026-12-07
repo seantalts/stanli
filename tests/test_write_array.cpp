@@ -1606,7 +1606,9 @@ void expect_bounded_output(const std::string& fixture,
       std::printf("  retained: %s; unrolled: %s\n", graph_message.c_str(),
                   unrolled_message.c_str());
       for (size_t k = 0; k < actual.size() && k < expected.size(); ++k)
-        if (actual[k] != expected[k]) std::printf("  PROBE col %zu %.17g vs %.17g\n", k, actual[k], expected[k]);
+        if (actual[k] != expected[k])
+          std::printf("  PROBE col %zu %.17g vs %.17g\n", k, actual[k],
+                      expected[k]);
       for (const char* name : {"mode", "lower_size", "upper_size", "repeats",
                                "shift", "width", "depth"})
         if (data.has(name)) std::printf("  %s=%d", name, data.at(name).i[0]);

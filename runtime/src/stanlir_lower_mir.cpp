@@ -31,6 +31,7 @@
 #include <stanli/mir_message.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/structured_check.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -569,6 +570,10 @@ class Lowerer {
   void target_add(const mir::Stmt& s);
   void add_to_target(const Val& v);
   void message(const mir::Stmt& s, MessageAction action);
+  // A constraint check of a transformed parameter or generated quantity
+  // (FnCheck): the graph's check kernel, in statement order.
+  void check(const mir::Stmt& s);
+  void check_matching_dims(const mir::Stmt& s);
   void deferred_error(MessageError error, const std::string& text);
 
   // --- expressions
@@ -650,6 +655,10 @@ class Lowerer {
   Val free_structured(const mir::Expr& e, const CallableTransformSpec& spec);
   Val extrema(const mir::Expr& e, const mir::ExtremaCall& call);
   Val sum(const Val& a, bool integer);
+  // Matrix library functions that the graph lowering builds from several
+  // kernels (tcrossprod, quad_form_diag, the GP covariances,
+  // csr_matrix_times_vector, gaussian_dlm_obs_lpdf), with the same kernels.
+  std::optional<Val> matrix_function(const mir::Expr& e);
 
   Module& m_;
   Builder b_;
@@ -1492,6 +1501,14 @@ void Lowerer::stmt(const mir::Stmt& s) {
     }
     case mir::Stmt::NRFunApp: {
       if (mir::internal_name(s) == "FnValidateSize") return;
+      if (mir::internal_name(s) == "FnCheck") {
+        check(s);
+        return;
+      }
+      if (mir::library_name(s) == "check_matching_dims") {
+        check_matching_dims(s);
+        return;
+      }
       if (const auto action = message_action(mir::internal_name(s))) {
         message(s, *action);
         return;
@@ -1921,6 +1938,99 @@ void Lowerer::require_assigned(const std::string& name) {
 void Lowerer::note_assigned(const std::string& name) {
   if (Binding* status = empty_status(name))
     status->val = known_scalar(0.0, false);
+}
+
+namespace {
+
+CheckGeometry check_geometry_of(const Val& v) {
+  CheckGeometry geometry;
+  if (v.kind == ViewKind::Array) {
+    geometry.dims = v.dims;
+    geometry.leaf_rank = std::max<size_t>(1, leaf_rank(v.leaf));
+  } else if (v.kind == ViewKind::Matrix) {
+    geometry.dims = {v.rows, v.cols};
+    geometry.leaf_rank = 2;
+  } else if (v.kind == ViewKind::Vector || v.kind == ViewKind::RowVector) {
+    geometry.dims = {v.len};
+    geometry.leaf_rank = 1;
+  }
+  return geometry;
+}
+
+}  // namespace
+
+void Lowerer::check(const mir::Stmt& s) {
+  if (!s.check_transform) refuse("malformed FnCheck");
+  const std::string name =
+      s.check_var_name.empty() ? s.fn_args.at(0).name : s.check_var_name;
+  Val out;
+  if (mir::is_structured_check(s.check_transform->kind)) {
+    if (!s.check_transform->args.empty() || s.fn_args.size() != 1)
+      refuse("malformed structured FnCheck");
+    const Val value = to_real(expr(s.fn_args[0]));
+    auto spec = std::make_shared<StructuredCheckSpec>();
+    spec->kind = s.check_transform->kind;
+    spec->name = name;
+    if (value.kind == ViewKind::Array) {
+      spec->dims = value.dims;
+      if (value.leaf == ViewKind::Vector)
+        spec->leaf = StructuredLeaf::Vector;
+      else if (value.leaf == ViewKind::Matrix)
+        spec->leaf = StructuredLeaf::Matrix;
+      else
+        refuse("structured FnCheck requires vector or matrix leaves");
+    } else if (value.kind == ViewKind::Vector) {
+      spec->dims = {value.len};
+      spec->leaf = StructuredLeaf::Vector;
+    } else if (value.kind == ViewKind::Matrix) {
+      spec->dims = {value.rows, value.cols};
+      spec->leaf = StructuredLeaf::Matrix;
+    } else {
+      refuse("structured FnCheck requires a vector or matrix");
+    }
+    const bool matrix_only = mir::is_matrix_only_check(spec->kind);
+    const bool vector_only =
+        spec->kind != mir::Transform::SumToZero && !matrix_only;
+    if ((matrix_only && spec->leaf != StructuredLeaf::Matrix) ||
+        (vector_only && spec->leaf != StructuredLeaf::Vector))
+      refuse("structured FnCheck transform and leaf disagree");
+    (void)kernel(OP_CHECK_STRUCTURED, {value}, out, 0, 0, {}, "FnCheck",
+                 std::move(spec));
+    return;
+  }
+  if (s.check_transform->args.size() != 1 || s.fn_args.size() != 2)
+    refuse("malformed FnCheck");
+  const uint16_t opcode =
+      s.check_transform->kind == mir::Transform::Lower   ? OP_CHECK_LOWER
+      : s.check_transform->kind == mir::Transform::Upper ? OP_CHECK_UPPER
+                                                         : 0;
+  if (opcode == 0) refuse("this constraint check is not supported yet");
+  const Val value = to_real(expr(s.fn_args[0]));
+  const Val bound = to_real(expr(s.fn_args[1]));
+  auto spec = std::make_shared<BoundCheckSpec>();
+  spec->name = name;
+  spec->bound_is_scalar = bound.scalar();
+  spec->shapes_match = value.scalar()
+                           ? bound.scalar()
+                           : bound.scalar() || same_shape(value, bound);
+  spec->geometry = check_geometry_of(value);
+  (void)kernel(opcode, {value, bound}, out, 0, 0, {}, "FnCheck",
+               std::move(spec));
+}
+
+void Lowerer::check_matching_dims(const mir::Stmt& s) {
+  if (s.fn_args.size() != 5 || s.fn_args[0].kind != mir::Expr::LitStr ||
+      s.fn_args[1].kind != mir::Expr::LitStr ||
+      s.fn_args[3].kind != mir::Expr::LitStr)
+    refuse("malformed check_matching_dims");
+  const Val value = to_real(expr(s.fn_args[2]));
+  const Val bound = to_real(expr(s.fn_args[4]));
+  auto spec = std::make_shared<BoundCheckSpec>();
+  spec->name = s.fn_args[1].lit_s;
+  spec->shapes_match = same_shape(value, bound);
+  Val out;
+  (void)kernel(OP_CHECK_MATCHING_DIMS, {value, bound}, out, 0, 0, {},
+               "check_matching_dims", std::move(spec));
 }
 
 void Lowerer::deferred_error(MessageError error, const std::string& text) {
@@ -3790,6 +3900,10 @@ class LowererCalls final : public RegionCalls {
                                   adjoint_mask, std::move(idata), name,
                                   std::move(udata)));
   }
+  bool literal(const mir::Expr& e, mir::Expr* out) override {
+    *out = e;
+    return L_.literalize_locals(out);
+  }
   [[noreturn]] void refuse(const std::string& why) override {
     stanli::ir::refuse(why);
   }
@@ -3827,6 +3941,151 @@ bool Lowerer::literalize_locals(mir::Expr* e) {
   for (mir::Expr& arg : e->args)
     if (!literalize_locals(&arg)) return false;
   return true;
+}
+
+std::optional<Val> Lowerer::matrix_function(const mir::Expr& e) {
+  const auto matrix = [](int64_t rows, int64_t cols) {
+    Val v;
+    v.kind = ViewKind::Matrix;
+    v.rows = rows;
+    v.cols = cols;
+    v.len = rows * cols;
+    return v;
+  };
+  const auto vector = [](int64_t len) {
+    Val v;
+    v.kind = ViewKind::Vector;
+    v.len = len;
+    return v;
+  };
+  if (e.name == "tcrossprod" && e.args.size() == 1) {
+    const Val a = to_real(expr(e.args[0]));
+    if (a.kind != ViewKind::Matrix) refuse("tcrossprod: needs a matrix");
+    const Val t = kernel(OP_TRANSPOSE, {a}, matrix(a.cols, a.rows), 0, 0x1,
+                         {(int32_t)a.rows, (int32_t)a.cols}, e.name);
+    return kernel(OP_GEMM, {a, t}, matrix(a.rows, a.rows), 0, 0x3,
+                  {(int32_t)a.rows, (int32_t)a.cols, (int32_t)a.rows}, e.name);
+  }
+  if (e.name == "quad_form_diag" && e.args.size() == 2) {
+    // diag(v) * M * diag(v), as the graph lowering builds it.
+    const Val m = to_real(expr(e.args[0]));
+    const Val v = to_real(expr(e.args[1]));
+    if (m.kind != ViewKind::Matrix) refuse("quad_form_diag: needs a matrix");
+    if (v.scalar() || v.kind == ViewKind::Array || v.kind == ViewKind::Matrix)
+      refuse("quad_form_diag: needs a vector");
+    const int64_t n = v.len;
+    if (m.rows != n || m.cols != n)
+      refuse("quad_form_diag: the matrix and the vector do not conform");
+    const Val d = kernel(OP_DIAG_MATRIX, {v}, matrix(n, n), 0, 0x1, {}, e.name);
+    const Val left = kernel(OP_GEMM, {d, m}, matrix(n, n), 0, 0x3,
+                            {(int32_t)n, (int32_t)n, (int32_t)n}, e.name);
+    return kernel(OP_GEMM, {left, d}, matrix(n, n), 0, 0x3,
+                  {(int32_t)n, (int32_t)n, (int32_t)n}, e.name);
+  }
+  if (const std::optional<GpCov> gp = gp_cov_family(e.name);
+      gp && ((int)e.args.size() == 1 + gp_cov_hyperparameters(*gp) ||
+             (int)e.args.size() == 2 + gp_cov_hyperparameters(*gp))) {
+    const bool cross = (int)e.args.size() == 2 + gp_cov_hyperparameters(*gp);
+    const int h = cross ? 2 : 1;
+    std::vector<Val> args;
+    for (const mir::Expr& a : e.args) args.push_back(to_real(expr(a)));
+    const auto points = [](const Val& v) -> std::pair<int64_t, int64_t> {
+      if (v.kind == ViewKind::Array && v.dims.size() == 2)
+        return {v.dims[0], v.dims[1]};
+      return {v.scalar() ? 1 : v.len, 1};
+    };
+    const auto [N, D] = points(args[0]);
+    int64_t M = N;
+    if (cross) {
+      const auto [M2, D2] = points(args[1]);
+      if (D2 != D)
+        refuse(e.name + ": the two location arrays need the same dimension");
+      M = M2;
+    }
+    std::vector<int32_t> idata = {(int32_t)N, (int32_t)D};
+    if (cross) idata.push_back((int32_t)M);
+    const bool periodic = *gp == kGpPeriodic;
+    const Val& rho = args[(size_t)h + 1];
+    const bool per_dimension =
+        e.args[(size_t)h + 1].unsized.depth == 1 || rho.len != 1;
+    if (per_dimension && periodic)
+      refuse(e.name + ": the length scale must be a scalar");
+    return kernel(OP_GP_COV, args, matrix(N, M),
+                  GpCovMode{*gp, per_dimension, cross}.byte(),
+                  (uint8_t)((1u << args.size()) - 1), std::move(idata), e.name);
+  }
+  if (e.name == "csr_matrix_times_vector" && e.args.size() == 6) {
+    const Val rows_v = expr(e.args[0]), cols_v = expr(e.args[1]);
+    if (!rows_v.known || !cols_v.known) refuse(e.name + ": unknown extents");
+    const int64_t rows = (int64_t)rows_v.kv[0], cols = (int64_t)cols_v.kv[0];
+    if (rows <= 0 || cols <= 0)
+      refuse(e.name + ": row and column counts must be positive");
+    const Val w = to_real(expr(e.args[2]));
+    const Val b = to_real(expr(e.args[5]));
+    const Val v = expr(e.args[3]), u = expr(e.args[4]);
+    if (!v.known || !u.known) refuse(e.name + ": unknown sparsity pattern");
+    if (w.kind != ViewKind::Vector || b.kind != ViewKind::Vector)
+      refuse(e.name + ": w and b must be vectors");
+    if (b.len != cols) refuse(e.name + ": column count does not match");
+    const int64_t nnz = w.len;
+    if ((int64_t)v.kv.size() != nnz) refuse(e.name + ": w and v sizes differ");
+    if ((int64_t)u.kv.size() != rows + 1 || u.kv.front() != 1 ||
+        (int64_t)u.kv.back() != nnz + 1)
+      refuse(e.name + ": u does not describe the requested rows");
+    std::vector<int32_t> offsets, gather;
+    for (int64_t row = 0; row < rows; ++row) {
+      const int64_t begin = (int64_t)u.kv[(size_t)row] - 1;
+      const int64_t end = (int64_t)u.kv[(size_t)row + 1] - 1;
+      if (begin < 0 || end < begin || end > nnz)
+        refuse(e.name + ": u is not monotone or is out of range");
+      offsets.push_back((int32_t)begin);
+    }
+    offsets.push_back((int32_t)nnz);
+    for (double c : v.kv) {
+      if (c < 1 || c > cols) refuse(e.name + ": v has an out-of-range column");
+      gather.push_back((int32_t)c - 1);
+    }
+    if (nnz == 0) {
+      Val z = vector(rows);
+      z.known = true;
+      z.kv.assign((size_t)rows, 0.0);
+      return z;
+    }
+    Val picked = vector(nnz);
+    picked.v = b_.gather(materialize(b), b_.constant_ivec(gather));
+    const Val products = elementwise_binary(BinaryOp::Mul, w, picked, 0, false);
+    return kernel(OP_SEGMENT_SUM, {products}, vector(rows), 0, 0x1,
+                  std::move(offsets), e.name);
+  }
+  if (e.name == "gaussian_dlm_obs_lpdf" && e.args.size() == 7) {
+    std::vector<Val> a;
+    bool active = false;
+    for (const mir::Expr& x : e.args) {
+      a.push_back(to_real(expr(x)));
+      active = active || autodiff(x);
+    }
+    if (a[0].kind != ViewKind::Matrix || a[2].kind != ViewKind::Matrix)
+      refuse(e.name + ": y and G must be matrices");
+    // Op::in holds six inputs, so the six model matrices travel as one.
+    std::vector<ValueId> parts;
+    int64_t len = 0;
+    for (size_t k = 1; k < 7; ++k) {
+      parts.push_back(materialize(a[k]));
+      len += a[k].scalar() ? 1 : a[k].len;
+    }
+    Val packed = vector(len);
+    packed.v = b_.concat(parts);
+    const bool propto = e.fn_propto && frame().propto;
+    Val out;
+    return kernel(OP_GAUSSIAN_DLM_OBS_LPDF, {a[0], packed}, out,
+                  (uint8_t)((propto ? 1u : 0u) |
+                            (propto && active ? kMatrixActiveForward : 0u)),
+                  0x3,
+                  {(int32_t)a[0].rows, (int32_t)a[0].cols, (int32_t)a[2].rows,
+                   a[3].kind == ViewKind::Matrix ? 1 : 0},
+                  e.name);
+  }
+  return std::nullopt;
 }
 
 Val Lowerer::call(const mir::Expr& e) {
@@ -3916,6 +4175,7 @@ Val Lowerer::call(const mir::Expr& e) {
     }
   if (e.name == "eval" && e.args.size() == 1) return expr(e.args[0]);
 
+  if (std::optional<Val> m = matrix_function(e)) return *m;
   const FunctionSpec* registered = function_spec(e);
   const BuiltinSpec* builtin =
       registered != nullptr ? registered->builtin() : nullptr;

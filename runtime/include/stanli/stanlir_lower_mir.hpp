@@ -135,6 +135,11 @@ class RegionCalls {
                              uint8_t adjoint_mask, std::vector<int32_t> idata,
                              std::shared_ptr<const void> udata,
                              const std::string& name) = 0;
+  // `e` with each read of a known integer local of the region replaced by
+  // its literal, so that the host can evaluate it: false when `e` reads
+  // any other name that the region binds (an inlined function's formal, a
+  // region local), whose value the host does not have.
+  virtual bool literal(const mir::Expr& e, mir::Expr* out) = 0;
   // Abandons the region with this reason.
   [[noreturn]] virtual void refuse(const std::string& why) = 0;
 };

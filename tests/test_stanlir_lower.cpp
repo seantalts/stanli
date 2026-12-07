@@ -651,6 +651,51 @@ void test_kernels() {
   check_fd("kernels", is, is.inputs(), {1.0, 1.0});
 }
 
+void test_checks_and_matrix_functions() {
+  // FnCheck(x >= 0) in a region rejects a negative x where it runs, and
+  // tcrossprod and quad_form_diag use the graph lowering's kernels.
+  Stmt check = internal("FnCheck", {var("x"), lit_real(0.0)});
+  check.check_transform = mir::Transform{};
+  check.check_transform->kind = mir::Transform::Lower;
+  check.check_transform->args = {lit_real(0.0)};
+  check.check_var_name = "x";
+  Stmt s = block(
+      {check,
+       assign("t", fun("sum", {fun("tcrossprod", {var("M", kMat)}, kMat)})),
+       assign("q", fun("sum", {fun("quad_form_diag",
+                                   {var("S", kMat), var("v", kVec)}, kMat)})),
+       target(mul(var("x"), var("t")))});
+  Island is = lower(s,
+                    {{"x", scalar_in()},
+                     {"M", matrix_in(2, 3)},
+                     {"S", matrix_in(2, 2)},
+                     {"v", vector_in(2)},
+                     {"t", scalar_in()},
+                     {"q", scalar_in()}},
+                    {{"x", {2.0}},
+                     {"M", {1, 2, 3, 4, 5, 6}},
+                     {"S", {1, 2, 3, 4}},
+                     {"v", {0.5, -2}},
+                     {"t", {0}},
+                     {"q", {0}}},
+                    {"t", "q"});
+  if (!lowered("checks and matrix functions", is)) return;
+  const Run r = run(is, is.inputs(), {1.0, 1.0});
+  // M = [1 3 5; 2 4 6]: M M' = [35 44; 44 56], whose sum is 179.
+  close("tcrossprod", r.out[0], 179.0);
+  // diag(v) S diag(v) with S = [1 3; 2 4]: [0.25 -3; -2 16], sum 11.25.
+  close("quad_form_diag", r.out[1], 11.25);
+  close("target", r.lp, 2.0 * 179.0);
+  check_fd("checks and matrix functions", is, is.inputs(), {1.0, 1.0});
+  std::vector<double> in = is.inputs();
+  in[0] = -1.0;
+  StanLirRunner runner(is.res.program, false);
+  std::vector<double> out(2);
+  expect_true("FnCheck rejects a negative x",
+              throws<std::domain_error>(
+                  [&] { runner.forward(in.data(), out.data()); }, "x"));
+}
+
 void test_static_var() {
   // A data-only local feeds fmax and pow: their laws come from MIR, not
   // from dataflow, and an inactive live-in keeps its kStaticVar.
@@ -1348,6 +1393,7 @@ int main() {
       {"target_messages", test_target_messages},
       {"indexing", test_indexing},
       {"kernels", test_kernels},
+      {"checks_and_matrix_functions", test_checks_and_matrix_functions},
       {"static_var", test_static_var},
       {"refusals", test_refusals},
       {"ode_callback", test_ode_callback},

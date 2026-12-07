@@ -1,0 +1,127 @@
+# 2026-12-07 · M5C.1c: direct MIR-to-StanLIR lowering meets the frozen truth ledger
+
+Branch `feat/stanlir-unified-engine` at `bd7ddca9` (base `origin/HEAD` =
+`f68a927b`, an ancestor). Build `build-rel`, macOS arm64. This note records
+an experiment, not shipped code: the probe and the experiment switch were
+local edits to `runtime/src/lower.cpp` that were not committed.
+
+## Question
+
+M5C.1c asks for one direct lowering of `log_prob` and `write_array` from
+MIR to StanLIR, with no flat `Graph`, reroll or partition, and for
+`STANLI_STRICT=1` to keep passing `verify_refs.py` on all 482 models.
+Before writing the new entry point, we measured two things:
+
+1. How much of each model the existing region lowerer
+   (`lower_mir_island`) already lowers.
+2. Whether its order of operations passes the strict gate. That order is
+   CmdStan's: target terms one at a time, adjoints one use at a time.
+
+## Method
+
+- **Probe.** After the parameter reads, all remaining `log_prob` statements
+  went to `lower_mir_island` as one `SList`, using the graph lowering's
+  `island_options`. The probe recorded the refusal reason and exited.
+  Driver: run `stanli_check MODEL DATA --point 0` for each posteriordb
+  model with a reference.
+- **Experiment.** The same region was committed as the model's single
+  island. Parameter reads stayed as graph ops, with their Jacobians added
+  last, as before. `write_array` was unchanged. Then:
+  - `STANLI_STRICT=1 tools/verify_refs.py deps/posteriordb --check build-rel/stanli_check --jobs 8`
+  - the same command with `--corpus fixtures` and with `--corpus oncobayes2`
+  - `ctest -R signature_refs`
+  - `--fast-math` instead of `STANLI_STRICT=1`
+- **Second sum rule.** A variant added each target-adding loop of more than
+  `kPlainSumMax` trips with `CompensatedSum`'s grouping (`compensate_loops`
+  in `MirIslandOptions`, `compensated_unroll`/`compensated_total` in the
+  lowerer). Graph lowering gets the same grouping when reroll turns such a
+  loop into one vector kernel.
+
+## Results
+
+Baseline at `bd7ddca9`: strict posteriordb passes 416/416 in 41 s.
+
+**Coverage.** 345 of 416 posteriordb `log_prob` bodies lower as one region.
+The probe output is in
+[data/2026-12-07-m5c1c-region-probe-posteriordb.tsv](data/2026-12-07-m5c1c-region-probe-posteriordb.tsv).
+The 71 refusals:
+
+| Refusals | Reason |
+| ---: | --- |
+| 34 | `statement function FnCheck` (checks in transformed parameters) |
+| 9 | `quad_form_diag on different logical views` |
+| 9 | `gp_exp_quad_cov` (8), `gp_matern32_cov` (1) |
+| 5 | frame larger than `max_plain_cells` (1.3M to 99M value cells) |
+| 3 | `tcrossprod` |
+| 3 | an extent or index that is not a compile-time integer |
+| 2 each | `gaussian_dlm_obs_lpdf`, `csr_matrix_times_vector`, a parameter read after other statements |
+| 1 each | `check_matching_dims`, `prod` |
+
+The region programs are large because known loops of up to 256 trips are
+unrolled. For example, `ch12_m12_5` has 427k ops and the radon models have
+88k to 176k.
+
+**Numerics, plain (CmdStan) order:**
+
+| Corpus | Result |
+| --- | --- |
+| Signatures | 74/74 |
+| Fixtures | 61/63 (both failures are refusals of `gp_*_cov`) |
+| oncobayes2 | 0/3 (all refusals) |
+| Fast-math posteriordb | 345/416. The 71 failures are exactly the refusals, with no numeric failures. |
+| Strict posteriordb | 298/416: 71 refusals, 44 models fail `TRUTH_GATE`, 3 fail `ULP_GATE` |
+
+The 186 values that fail `TRUTH_GATE` are in
+[data/2026-12-07-m5c1c-plain-order-truth-failures.tsv](data/2026-12-07-m5c1c-plain-order-truth-failures.tsv).
+**168 of them are bit-identical to CmdStan's value.** Most of the rest are
+1 or 2 ULP from it. `examplemodels_probit_multi_good` lp and
+`election88_full` gradients are the exceptions, at 27 to 150 raw ULP.
+
+The truth gate (`truth_gate` in `verify_refs.py`) checks each value that
+has an entry in `tests/ulp_ledger.json` against its 80-digit true value,
+within `max(bound, 10)` scaled ULP, whatever CmdStan's value is. The
+bounds record the graph engine's accuracy. Reroll and partition turned
+loops into vector kernels, and those kernels sum the target and the
+adjoint of a broadcast scalar with `CompensatedSum` once they have more
+than 32 terms (`elementwise.cpp`, `pairwise_sum.hpp`). Those values are
+closer to the truth than CmdStan's. For example, `M0_model` lp is 1 scaled
+ULP from the truth with the graph engine and 60 with CmdStan's order.
+
+The 3 `ULP_GATE` models differ from CmdStan by a little more than allowed:
+`radon_hierarchical_intercept_noncentered` grad[388] by 17 against an
+allowed 16, `s2_sar` and `s2_sar_error` grad[4] by 12 and 15. These are
+real differences in the lowerer's order. They are not explained yet.
+
+**Numerics, compensated loop sums:** 297/416. 36 models fail
+`TRUTH_GATE`, mostly on gradients, because the adjoints still accumulate
+in plain order. 12 models fail `ULP_GATE` against CmdStan with no ledger
+entry. Examples: `sw_acat` lp at 26 scaled ULP, `sw_cratio` at 28,
+`normal_mixture_k` at 14. In those models graph lowering did not vectorize
+the loop, so it matched CmdStan's plain sum. Compensated summation moves
+the value away from CmdStan.
+
+## Conclusion
+
+Neither summation rule passes the strict posteriordb gate while
+`tests/ulp_ledger.json` stays frozen:
+
+- CmdStan's order fails the truth entries that record the graph's better
+  accuracy.
+- Compensating every long loop fails models where the graph kept CmdStan's
+  order.
+
+Which loops need compensation follows from what reroll and partition
+happened to vectorize. A direct lowerer would therefore have to reproduce
+those passes' lane matching, which the M5C.1c task rules out.
+
+Each way out gives up one stated constraint:
+
+1. Keep CmdStan's order in the strict tier and re-measure the truth entries
+   of the ledger. 168 of the 186 values would equal CmdStan exactly.
+2. Compensate long loops (target and broadcast adjoints) and add ledger
+   entries for models such as `sw_acat`.
+3. Reproduce the old vector reductions in strict mode, which is a lane
+   matcher on StanLIR.
+
+The fast-math gate and the signature and fixture corpora are not affected
+by this conflict. Their only failures were refusals.

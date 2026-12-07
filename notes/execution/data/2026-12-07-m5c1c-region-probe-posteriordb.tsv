@@ -1,0 +1,416 @@
+GLM_Poisson_model	ok ops=17
+GLM_Binomial_model	ok ops=34
+GLMM_Poisson_model	ok ops=61
+M0_model	ok ops=3507
+Mh_model	ok ops=7588
+2pl_latent_reg_irt	ok ops=156
+GLMM1_model	ok ops=18664
+Mt_model	ok ops=3507
+Rate_1_model	ok ops=12
+Mb_model	REFUSED runtime-control region: statement function FnCheck
+Rate_2_model	REFUSED runtime-control region: statement function FnCheck
+Rate_3_model	ok ops=17
+Rate_4_model	ok ops=19
+Rate_5_model	ok ops=17
+aalto_bern	ok ops=12
+aalto_binom	ok ops=12
+aalto_binom2	ok ops=24
+aalto_binomb	ok ops=13
+aalto_gpareto	ok ops=114
+Mtbh_model	ok ops=15026
+aalto_grp_prior_mean	ok ops=35
+aalto_grp_aov	ok ops=23
+aalto_grp_prior_mean_var	ok ops=52
+aalto_lin	ok ops=30
+Survey_model	ok ops=5379
+aalto_lin_std	ok ops=30
+aalto_lin_std_t	ok ops=37
+aalto_poisson_simple	ok ops=11
+aalto_poisson_hurdle	ok ops=10087
+arK	ok ops=11136
+accel_gp	REFUSED runtime-control region: statement function FnCheck
+accel_splines	ok ops=1042
+blr	ok ops=21
+arma11	ok ops=5830
+beeguts_guts_sd	REFUSED runtime-control region: statement function FnCheck
+bmgarch_bekk_arma	REFUSED runtime-control region: quad_form_diag on different logical views
+bym2_offset_only	ok ops=89
+bmgarch_ccc	REFUSED runtime-control region: quad_form_diag on different logical views
+ch09_m5_8s	ok ops=744
+bayesdfa_dfa_gp	REFUSED runtime-control region: function gp_exp_quad_cov
+ch09_m5_8s2	ok ops=744
+bayesdfa_dfa	REFUSED runtime-control region: statement function FnCheck
+ch09_m9_1	ok ops=1233
+ch09_m9_1_chains4	ok ops=1233
+ch09_m9_2	ok ops=18
+ch09_m9_4	ok ops=28
+ch09_m9_5	ok ops=28
+ch09_m9_3	ok ops=18
+ch09_mp	ok ops=14
+ch11_m11_10	ok ops=178
+ch11_m11_11	ok ops=268
+ch11_m11_6	ok ops=513
+ch11_m11_8	ok ops=241
+ch11_m11_7	ok ops=227
+ch11_m11_9	ok ops=15
+ch11_m11_4	ok ops=8605
+ch11_m11_5	ok ops=8619
+ch11_m_pois	ok ops=30
+ch12_m12_1	ok ops=247
+ch12_m12_2	ok ops=274
+ch12_m12_3	ok ops=3661
+ch12_m12_3_alt	ok ops=3661
+ch13_m13_1	ok ops=835
+ch13_m13_2	ok ops=846
+ch13_m13_3	ok ops=1050
+ch12_m12_4	ok ops=59587
+ch13_m13_4	ok ops=8635
+Mth_model	ok ops=21199
+ch13_m13_4b	ok ops=8635
+ch13_m13_4nc	ok ops=8643
+ch13_m13_7	ok ops=16
+ch13_m13_7nc	ok ops=14
+ch13_m13_5	ok ops=8616
+ch13_m13_6	ok ops=8640
+ch14_m14_1	REFUSED runtime-control region: quad_form_diag on different logical views
+ch14_m14_10	ok ops=1104
+ch14_m14_2	REFUSED runtime-control region: quad_form_diag on different logical views
+bones_model	ok ops=32981
+ch14_m14_3	ok ops=226
+ch14_m14_4	ok ops=3533
+ch14_m14_6	REFUSED runtime-control region: quad_form_diag on different logical views
+ch14_m14_4x	ok ops=3533
+ch14_m14_5	ok ops=3544
+ch14_m14_8	ok ops=1474
+ch14_m14_6x	REFUSED runtime-control region: quad_form_diag on different logical views
+ch14_m14_7	REFUSED runtime-control region: quad_form_diag on different logical views
+ch14_m14_8nc	ok ops=1659
+ch14_m14_9	ok ops=1104
+ch15_m15_2	ok ops=411
+ch15_m15_1	ok ops=399
+ch15_m15_5	ok ops=352
+ch15_m15_6	ok ops=181
+ch15_m15_7	REFUSED runtime-control region: quad_form_diag on different logical views
+ch15_m15_8	ok ops=3751
+ch15_m15_9	ok ops=3751
+ch15_m15_4	ok ops=13970
+ch15_m15_3	ok ops=17030
+ch16_m16_4	ok ops=643
+ch16_m16_1	ok ops=9294
+cm_betadiscrete	ok ops=9139
+cm_betagate	ok ops=54865
+cm_bisa	ok ops=41857
+cm_exgaussian	ok ops=48246
+cm_ddm	ok ops=127025
+cm_gamma	ok ops=34266
+cm_choco	ok ops=147325
+cm_invgamma	ok ops=33666
+cm_geg	ok ops=86061
+cm_invweibull	ok ops=33666
+cm_exwald	ok ops=235672
+cm_lba1	ok ops=87096
+cm_lnr_bench	ok ops=875
+cm_lba2	ok ops=144119
+cm_loggamma	ok ops=68275
+cm_logstudent	ok ops=36278
+cm_logweibull	ok ops=32863
+cm_lognormal	ok ops=198078
+cm_weibull	ok ops=33666
+cm_lnr	ok ops=777504
+cm_rdm	ok ops=901695
+ctsem_ctsm	REFUSED runtime-control region: function tcrossprod
+ctsem_ctsm_400	REFUSED runtime-control region: function tcrossprod
+ctsem_ctsm_post4_100	REFUSED runtime-control region: function tcrossprod
+diamonds	ok ops=38
+dogs	ok ops=6189
+dogs_hierarchical	ok ops=13500
+dogs_log	ok ops=6144
+dogs_nonhierarchical	REFUSED runtime-control region: quad_form_diag on different logical views
+dugongs_model	ok ops=369
+earn_height	ok ops=17
+ecoensemble_hierarchical_withdrivers	REFUSED runtime-control region: statement function FnCheck
+ecoensemble_hierarchical_withdrivers_conj	REFUSED runtime-control region: statement function FnCheck
+eight_schools_centered	ok ops=24
+eight_schools_noncentered	ok ops=30
+covid19imperial_v2	REFUSED runtime-control region: body program too large: 1257400 value cells
+empty_return_shape	ok ops=323
+epinow2_estimate_infections	REFUSED interleaved parameter read
+epinow2_estimate_secondary	REFUSED interleaved parameter read
+examplemodels_arch1	ok ops=2376
+examplemodels_cjs_cov_raneff	REFUSED runtime-control region: statement function FnCheck
+examplemodels_cjs_mnl_ran	REFUSED runtime-control region: function prod
+covid19imperial_v3	REFUSED runtime-control region: body program too large: 1257400 value cells
+examplemodels_covid_sens_spec	REFUSED runtime-control region: statement function FnCheck
+examplemodels_dlm_fx_equicorr	REFUSED runtime-control region: statement function FnCheck
+examplemodels_dlm_fx_factor	REFUSED runtime-control region: function gaussian_dlm_obs_lpdf
+examplemodels_dlm_nile	REFUSED runtime-control region: function gaussian_dlm_obs_lpdf
+examplemodels_gp_fit_multi_output	REFUSED runtime-control region: function gp_exp_quad_cov
+examplemodels_irt_1pl_hier	ok ops=152
+examplemodels_hmm_marginal	ok ops=3700
+examplemodels_irt_multilevel	ok ops=1755
+examplemodels_kidney	ok ops=3336
+examplemodels_mr_ss	REFUSED runtime-control region: statement function FnCheck
+examplemodels_ode_one_comp_mm	ok ops=45
+examplemodels_probit_multi_good	ok ops=562
+examplemodels_radon_group	ok ops=50
+examplemodels_roaches_overdispersion	ok ops=17
+examplemodels_ssm	REFUSED runtime-control region: statement function FnCheck
+examplemodels_stagnant2	ok ops=1103
+examplemodels_stochvol_optimized	ok ops=122
+examplemodels_sum_to_zero_binomial	ok ops=103
+examplemodels_sur	ok ops=2530
+examplemodels_ms	REFUSED runtime-control region: statement function FnCheck
+extra_hurdle_poisson	ok ops=123
+gp_pois_regr	REFUSED runtime-control region: function gp_exp_quad_cov
+garch11	ok ops=5783
+gp_regr	REFUSED runtime-control region: function gp_exp_quad_cov
+grsm_latent_reg_irt	ok ops=175
+hbayesdm_dd_hyperbolic	REFUSED runtime-control region: statement function FnCheck
+hbayesdm_gng_m4	REFUSED runtime-control region: statement function FnCheck
+hbayesdm_igt_pvl_delta	REFUSED runtime-control region: statement function FnCheck
+hbayesdm_prl_rp	REFUSED runtime-control region: statement function FnCheck
+hdbayes_lm_npp	REFUSED runtime-control region: statement function check_matching_dims
+gpcm_latent_reg_irt	ok ops=165142
+hdbayes_pwe_npp	REFUSED runtime-control region: statement function FnCheck
+hier_2pl	ok ops=1365
+hierarchical_gp	REFUSED runtime-control region: function gp_exp_quad_cov
+hmm_drive_0	REFUSED runtime-control region: statement function FnCheck
+hmm_drive_1	REFUSED runtime-control region: statement function FnCheck
+hmm_example	REFUSED runtime-control region: statement function FnCheck
+hmm_gaussian	ok ops=723
+i319_gauss_re	ok ops=2435
+i319_negbin_fixed	ok ops=21
+i319_negbin_re	ok ops=2424
+i319_pois_fixed	ok ops=13
+i319_pois_re	ok ops=2416
+i319_pois_re2	ok ops=1748
+i320_gp_expquad	REFUSED runtime-control region: function gp_exp_quad_cov
+i320_gp_matern32	REFUSED runtime-control region: function gp_matern32_cov
+i320_mi_nhanes	ok ops=407
+i320_pois_trunc_both	ok ops=6864
+i320_pois_trunc_ub	ok ops=4504
+i320_sratio_cs	ok ops=296
+i320_sratio_plain	ok ops=269
+irt_2pl	ok ops=425
+iohmm_reg	ok ops=1400
+kidscore_interaction	ok ops=40
+kidscore_interaction_c	ok ops=33
+kidscore_interaction_c2	ok ops=33
+kidscore_interaction_z	ok ops=33
+kidscore_mom_work	ok ops=33
+kidscore_momhs	ok ops=24
+kidscore_momhsiq	ok ops=32
+kidscore_momiq	ok ops=24
+kilpisjarvi	ok ops=23
+ldaK2	ok ops=190
+kronecker_gp	REFUSED runtime-control region: statement function FnCheck
+log10earn_height	ok ops=17
+ldaK5	ok ops=926
+logearn_height	ok ops=17
+logearn_height_male	ok ops=25
+logearn_interaction	ok ops=33
+logearn_interaction_z	ok ops=33
+logearn_logheight_male	ok ops=25
+logistic_regression_rhs	ok ops=81
+logmesquite	ok ops=57
+logmesquite_logva	ok ops=33
+logmesquite_logvas	ok ops=57
+logmesquite_logvash	ok ops=49
+logmesquite_logvolume	ok ops=17
+losscurve_sislob	ok ops=689
+lotka_volterra	ok ops=84
+low_dim_gauss_mix	ok ops=81
+low_dim_gauss_mix_collapse	ok ops=81
+mesquite	ok ops=57
+lsat_model	ok ops=101
+mlumr_survival_mspline_relaxed	ok ops=56776
+multi_occupancy	ok ops=14542
+multinma_ndmm_mspline	ok ops=3492
+multinma_smoking_re	REFUSED runtime-control region: function csr_matrix_times_vector
+nes	ok ops=73
+nes_logit_model	ok ops=5
+nn_rbm1bJ10	ok ops=1080
+mlumr_survival_relaxed	ok ops=298447
+normal_mixture	ok ops=66
+normal_mixture_k	ok ops=233
+oncobayes2_blrm_exnex_combo2	REFUSED runtime-control region: statement function FnCheck
+oncobayes2_blrm_exnex_combo3	REFUSED runtime-control region: statement function FnCheck
+oncobayes2_blrm_exnex_sa	REFUSED runtime-control region: statement function FnCheck
+one_comp_mm_elim_abs	ok ops=44
+partition_shared_store	ok ops=147
+pilots	ok ops=332
+prophet	ok ops=75
+nn_rbm1bJ100	REFUSED runtime-control region: body program too large: 99290313 value cells
+ch12_m12_7	ok ops=317797
+ch12_m12_6	ok ops=363316
+election88_full	ok ops=81082
+radon_county	ok ops=88036
+ch12_m12_5	ok ops=427036
+radon_pooled	ok ops=30
+radon_county_intercept	ok ops=88049
+radon_partially_pooled_centered	ok ops=88050
+radon_partially_pooled_noncentered	ok ops=88056
+radon_variable_intercept_centered	ok ops=88061
+radon_variable_intercept_noncentered	ok ops=88067
+radon_hierarchical_intercept_centered	ok ops=176088
+rats_model	ok ops=3474
+rbioacc_odetk	REFUSED runtime-control region: statement function FnCheck
+rbmi_mmrm	REFUSED runtime-control region: statement function FnCheck
+radon_hierarchical_intercept_noncentered	ok ops=176094
+reject_udf_data_size	ok ops=16
+rstanarm_glmer_bernoulli	REFUSED runtime-control region: function csr_matrix_times_vector
+rstanarm_glm_gaussian	ok ops=69
+rstanarm_glmer_nb_count	ok ops=94
+rstanarm_polr	ok ops=2800
+s2_beta_binomial	ok ops=43
+s2_ar_cov	ok ops=565
+s2_car	ok ops=537
+s2_car_esicar	ok ops=530
+s2_car_icar	ok ops=382
+s2_categorical_re	ok ops=2675
+s2_cens_interval	ok ops=596
+s2_cosy	ok ops=393
+s2_com_poisson	REFUSED runtime-control region: body program too large: 3208858 value cells
+s2_cox	ok ops=48
+s2_cox_cens	ok ops=92
+s2_cumulative_cauchit	ok ops=1819
+s2_cumulative_cloglog	ok ops=1331
+s2_cumulative_probit	ok ops=374
+s2_custom_vint	ok ops=788
+s2_custom_vreal	ok ops=676
+s2_dirichlet	ok ops=2045
+s2_discrete_weibull	ok ops=1068
+s2_dist_sigma_re	ok ops=477
+s2_fcor	ok ops=44
+s2_frechet	ok ops=56
+s2_gev	ok ops=3408
+s2_gp_approx	ok ops=192
+s2_gp_by_approx	ok ops=633
+s2_gp_by_gr	REFUSED runtime-control region: function gp_exp_quad_cov
+s2_gr_by	ok ops=475
+s2_gr_student	ok ops=506
+s2_hurdle_cumulative	ok ops=518
+s2_hurdle_negbin	ok ops=1353
+s2_index_mi	ok ops=501
+s2_invgaussian	ok ops=66
+s2_logistic_normal	ok ops=2605
+s2_me2	ok ops=381
+s2_me2_nomecor	ok ops=381
+s2_mi_lognormal	ok ops=98
+s2_mi_trunc_lb	ok ops=1091
+s2_mixture_theta	ok ops=3533
+s2_mm	ok ops=1630
+s2_mm_weights	ok ops=1630
+s2_mo_simo_prior	ok ops=970
+s2_mmc	ok ops=2845
+s2_multinomial	ok ops=1797
+s2_mv_shared_re	ok ops=935
+s2_mv_subset	ok ops=65
+s2_nl_noloop	ok ops=57
+s2_nlf	ok ops=626
+s2_rate	ok ops=25
+s2_s_cc	ok ops=72
+s2_s_by	ok ops=221
+s2_sar	ok ops=81
+s2_sar_error	ok ops=81
+s2_shifted_lognormal	ok ops=66
+s2_t2_by	ok ops=181
+s2_threading	ok ops=32
+s2_unstr	REFUSED runtime-control region: an extent or index is not an integer known at compile time
+s2_weights_trunc	ok ops=1636
+s2_wiener	ok ops=621
+s2_zi_asymlaplace	ok ops=3412
+s2_zi_beta	ok ops=2356
+s2_zoi_beta	ok ops=3604
+seeds_centered_model	ok ops=66
+seeds_model	REFUSED runtime-control region: statement function FnCheck
+seeds_stanified_model	ok ops=61
+sesame_one_pred_a	ok ops=17
+sir	REFUSED runtime-control region: statement function FnCheck
+soil_incubation	ok ops=441
+stanguide_cjs_history	REFUSED runtime-control region: statement function FnCheck
+stanguide_copula	ok ops=3062
+stanguide_integrate_1d_normal	ok ops=42
+stanguide_map_rect_logistic	ok ops=75
+stanguide_ode_adjoint	ok ops=130
+state_space_stochastic_level_stochastic_seasonal	ok ops=7438
+surgical_model	REFUSED runtime-control region: statement function FnCheck
+sw_acat	ok ops=89
+sw_acat_cs	ok ops=108
+sw_ar	ok ops=1408
+sw_arma	ok ops=2045
+sw_asymlaplace	ok ops=2404
+sw_bernoulli	ok ops=13
+sw_beta	ok ops=43
+sw_binomial	ok ops=22
+sw_categorical	ok ops=44
+sw_cens	ok ops=65
+sw_cratio	ok ops=261
+sw_cratio_cs	ok ops=280
+sw_cumulative	ok ops=13
+sw_cumulative_cs	ok ops=221
+sw_dist_sigma	ok ops=43
+sw_exgaussian	ok ops=55
+sw_gamma	ok ops=36
+sw_gaussian	ok ops=32
+sw_gp	REFUSED runtime-control region: function gp_exp_quad_cov
+sw_hurdle_gamma	ok ops=1596
+sw_hurdle_lognormal	ok ops=1484
+sw_hurdle_pois	ok ops=1085
+sw_lognormal	ok ops=41
+sw_ma	ok ops=1405
+sw_me	ok ops=466
+sw_mi	ok ops=89
+sw_mixture	REFUSED runtime-control region: statement function FnCheck
+sw_mono	ok ops=952
+sw_mv_norescor	ok ops=65
+sw_mv_rescor	ok ops=1134
+sw_negbinomial	ok ops=21
+sw_nonlinear	ok ops=344
+sw_poisson	ok ops=13
+sw_re_bern	ok ops=456
+sw_re_gauss	ok ops=475
+sw_re_negbin	ok ops=464
+sw_re_pois	ok ops=456
+sw_re_slope	ok ops=383
+sw_se	ok ops=22
+sw_skewnormal	ok ops=489
+sw_spline_s	ok ops=77
+sw_spline_t2	ok ops=111
+sw_sratio	ok ops=261
+sw_student	ok ops=58
+sw_trunc	ok ops=1436
+sw_vonmises	ok ops=37
+sw_weibull	ok ops=47
+sw_weights	ok ops=676
+sw_zi_binomial	ok ops=625
+sw_zi_negbin	ok ops=639
+sw_zi_poisson	ok ops=631
+tuple_array_params	REFUSED runtime-control region: statement function FnCheck
+tuple_coef_cont	ok ops=273
+tuple_decompositions	ok ops=124
+tuple_decompositions_more	ok ops=267
+tuple_effect_once	ok ops=7
+tuple_loops	REFUSED runtime-control region: statement function FnCheck
+tuple_reduce_sum	ok ops=124
+tuple_return_slices	ok ops=1243
+walker_rw1_model	ok ops=5668
+walker_rw1_model_naive	ok ops=3326
+wells_daae_c_model	ok ops=5
+wells_dae_c_model	ok ops=5
+wells_dae_inter_model	ok ops=5
+wells_dae_model	ok ops=5
+wells_dist	ok ops=17
+wells_dist100_model	ok ops=5
+wells_dist100ars_model	ok ops=5
+wells_interaction_c_model	ok ops=5
+wells_interaction_model	ok ops=5
+while_counter_size	REFUSED runtime-control region: an extent or index is not an integer known at compile time
+while_udf_slices	REFUSED runtime-control region: an extent or index is not an integer known at compile time
+radon_variable_intercept_slope_centered	ok ops=88077
+radon_variable_intercept_slope_noncentered	ok ops=88089
+radon_variable_slope_centered	ok ops=88061
+radon_variable_slope_noncentered	ok ops=88067
+cm_invgaussian	REFUSED runtime-control region: body program too large: 23438247 value cells
+stanguide_changepoint	ok ops=163090
+ch14_m14_11	ok ops=273970

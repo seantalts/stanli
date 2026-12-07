@@ -2093,6 +2093,11 @@ struct Lowering {
                                         int* parameter_count);
   // Data-only operands of a retained call fold at compile time, as their
   // graph counterparts do.
+  // A data argument of a call in a StanLIR region, evaluated by the host
+  // once the region has substituted its known integer locals; nothing when
+  // the argument reads another name that the region binds.
+  std::optional<DataMap::Entry> region_eval(ir::RegionCalls& c,
+                                            const mir::Expr& arg);
   double region_scalar_real(ir::RegionCalls& c, const mir::Expr& arg,
                             const std::string& role);
   long region_scalar_int(ir::RegionCalls& c, const mir::Expr& arg,

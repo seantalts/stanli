@@ -1191,7 +1191,7 @@ ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
             return std::make_pair(std::move(value), len);
           },
           [&](size_t i, RhsArg& binding) {
-            auto evaluated = try_eval_pure(e.args[i]);
+            auto evaluated = region_eval(c, e.args[i]);
             if (!evaluated)
               c.refuse(e.name +
                        " data argument must be data-only and known at compile "
@@ -1440,7 +1440,7 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
       c.refuse(e.name + ": parameters are not an array");
     theta_active = !e.args[4].data_only;
     spec->x_r = region_vector_real(c, e.args[5], "ODE real data");
-    auto xi = try_eval_pure(e.args[6]);
+    auto xi = region_eval(c, e.args[6]);
     if (!xi) c.refuse("ODE integer data must be data-only and known");
     if (!xi->is_int) c.refuse(e.name + ": integer data is real-valued");
     spec->x_i.assign(xi->i.begin(), xi->i.end());
@@ -1695,7 +1695,7 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
   spec->system_name = mir::function_key(*system);
   spec->select(*mir::algebra_call(e.name));
   spec->x_r = region_vector_real(c, e.args[3], "algebra_solver x_r");
-  auto xi = try_eval_pure(e.args[4]);
+  auto xi = region_eval(c, e.args[4]);
   if (!xi || !xi->is_int || xi->i.size() != xi->r.size())
     c.refuse("algebra_solver: malformed integer data argument");
   spec->x_i.assign(xi->i.begin(), xi->i.end());
@@ -1742,9 +1742,16 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
   return true;
 }
 
+std::optional<DataMap::Entry> Lowering::region_eval(ir::RegionCalls& c,
+                                                    const mir::Expr& arg) {
+  mir::Expr literal;
+  if (!c.literal(arg, &literal)) return std::nullopt;
+  return try_eval_pure(literal);
+}
+
 double Lowering::region_scalar_real(ir::RegionCalls& c, const mir::Expr& arg,
                                     const std::string& role) {
-  auto value = try_eval_pure(arg);
+  auto value = region_eval(c, arg);
   if (!value) c.refuse(role + " must be data-only and known at compile time");
   if (value->is_int) {
     if (value->i.size() != 1) c.refuse(role + " must be one real");
@@ -1756,7 +1763,7 @@ double Lowering::region_scalar_real(ir::RegionCalls& c, const mir::Expr& arg,
 
 long Lowering::region_scalar_int(ir::RegionCalls& c, const mir::Expr& arg,
                                  const std::string& role) {
-  auto value = try_eval_pure(arg);
+  auto value = region_eval(c, arg);
   if (!value) c.refuse(role + " must be data-only and known at compile time");
   if (!value->is_int || value->i.size() != 1)
     c.refuse(role + " must be one integer");
@@ -1766,7 +1773,7 @@ long Lowering::region_scalar_int(ir::RegionCalls& c, const mir::Expr& arg,
 std::vector<double> Lowering::region_vector_real(ir::RegionCalls& c,
                                                  const mir::Expr& arg,
                                                  const std::string& role) {
-  auto value = try_eval_pure(arg);
+  auto value = region_eval(c, arg);
   if (!value) c.refuse(role + " must be data-only and known at compile time");
   if (value->is_int) c.refuse(role + " must be a real vector");
   return std::move(value->r);

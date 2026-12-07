@@ -171,6 +171,7 @@ paths and hashes in raw records unchanged.
 | [2026-09-29 · Local fallbacks and a route to broad Stan coverage](../../notes/execution/2026-09-29-local-fallback-and-coverage-strategy.md) | Strategic proposal: contain fallbacks, extend existing engines, define compatibility and performance gates. |
 | [2026-09-29 · Fable review: local fallback and long-term coverage](../../notes/execution/2026-09-29-fable-local-fallback-review.md) | Read-only strategic review, lead's source corrections and full returned text. |
 | [2026-12-07 · StanLIR MIR lowerer and runner (M1 phase 1)](../../notes/execution/2026-12-07-stanlir-mir-lowerer.md) | The StanLIR program/runner seam, MIR lowering model, callback and graph-run lowering, the refusal list, test evidence and open risks. |
+| [2026-12-07 · M5C.1c: direct lowering and the frozen truth ledger](../../notes/execution/2026-12-07-m5c1c-direct-lowering-order.md) | Whole-model region lowering experiment: 345/416 posteriordb bodies lower, the refusal histogram, and why neither CmdStan's order nor compensated loop sums passes strict posteriordb with `tests/ulp_ledger.json` frozen. Data: [probe](../../notes/execution/data/2026-12-07-m5c1c-region-probe-posteriordb.tsv), [truth failures](../../notes/execution/data/2026-12-07-m5c1c-plain-order-truth-failures.tsv). |
 
 ## Loops and ctsem
 
