@@ -1725,82 +1725,123 @@ gate.
 ## Retained loops
 
 `OP_LOOP` keeps a loop whose body has a `while` or a parameter branch as one
-graph op (`lower.cpp`, `structured_loop.cpp`, `structured_recording.inc`). A
+graph op (`lower.cpp`, `structured_loop.cpp`, `stanlir_lower_loop.cpp`). A
 loop of independent iterations with a parameter branch goes to
 [`OP_REGION_MAP`](#parameter-branch-loops-over-many-observations-lower_region_mapcpp-disable-stanli_region_map0)
 first, and only a loop that op refuses reaches this path.
 In `write_array` it also keeps a loop that carries a value between
 iterations once the graph is large (`write_array_loop_retained`).
-[How it works](../../docs/how-it-works.md#retained-loops) explains selection,
-recording and guarded replay. Large recordings are sealed into per-iteration
-numerical frames, and frame admission enables a temporary recording program
-with data-only specializations. A trip whose program and recorder state
-repeat an earlier trip's is built from that trip's frame instead of being
-recorded: its data operations rerun with relocated operands, skipping those
-whose inputs repeat, and its frame then runs forward. The
-[recording-site experiment](../../docs/internal/archive/plans/2026-09-20-ctsem-index-recording.md)
-and the [ctsem memory record](../../docs/internal/archive/plans/2026-09-19-ctsem-memory.md)
-have the proofs and ctsem measurements.
+[How it works](../../docs/how-it-works.md#retained-loops) explains selection
+and the StanLIR loop engine. `make_loop_state` in `structured_loop.cpp`
+creates a `LoopEngine` (`stanlir_lower_loop.cpp`). On the first evaluation in
+each mode (gradient, or values only), the engine lowers the prepared body tree
+to a StanLIR function, runs `build_reverse_ad` on it and keeps the resulting
+programs for later evaluations. An active import becomes a parameter of the
+function, and every other import becomes an argument in the data buffer. The
+target is a plain chain of additions. A plan that sums with a compensated sum
+also carries the `CompensatedSum` state, and the engine uses its result once
+the loop has added more than 32 terms.
 
-A pure call in the body whose inputs keep one value through an entry into
-an enclosing loop computes its value the first time it is reached in that
-entry and reuses it on later trips (`classify` in `structured_loop.cpp`).
-An active call still records its own adjoint and reverse call on each trip,
-so the order of contributions to shared inputs stays Stan's. An input keeps
-its value if the loop does not write it, or if its last write before the
-read is itself such a cached value (or an alias of one), that write
-dominates the read in the same trip, and no inner loop around the read
-writes it again. Chains of such calls are therefore cached whole. A call
-whose only enclosing loops below its invariant loop run one trip (the
-wrapper of an inlined function) is not cached, since the cache could never
-be hit, but its value still counts as invariant for later readers. Before
-2026-12 only a call whose inputs the loop never wrote was cached.
+**Native scalars.** A scalar `ADD`, `SUB`, `MUL`, `NEG`, `COMPARE` or
+`SELECT` call becomes StanLIR arithmetic when its node runs the built-in
+kernel (`builtin_scalar_call`). The check compares the node's forward and
+backward with the implementations that the table entry's `fwd_micro_forward`
+and `cached_micro_backward` describe, so a replaced forward or backward keeps
+the call. Values and finite adjoints keep their bits. The interpreter can
+add two NaN adjoint contributions in another order than the kernel calls do,
+so the sign and payload of a NaN gradient can differ.
 
-An active index read that the frozen stream records as a gather keeps that
-older rule: it is cached only where the loop writes none of its inputs. A
-cached active primal still allocates an adjoint and a tape record on every
-trip and replays as a generic adjoint call, so for a gather the cache saves
-only the copy of the selected cells. Caching
-`po[k, i, t - 1, y[i, t]]` in the innermost loop of `examplemodels_ms` made
-its warm gradient about 50% slower (1.17 ms to 1.76 ms). The read still
-counts as invariant for later readers.
+**Data-only tables.** A slot is data-only at a point of the body when its
+value there depends only on fills, data-only imports and iterators of loops
+whose bounds are data-only, under control that depends on them alone. A
+pure call whose inputs are all data-only is computed ahead; its outputs have
+no value in the loop program until a read materializes them. Every
+materialization is an event at a fixed program point. The engine lowers the
+data-only slice of the body to a probe program and runs it twice when it
+binds the loop. The first run counts the visits of each event and finds the
+events whose value is the same at every visit; these become arguments. The
+second run records the other events' values, in visit order, into the table.
+The loop program reads them with `table_read` at a cursor that its loops and
+branches carry. The reverse pass recomputes a table read instead of saving
+it, since the table does not change during an evaluation.
 
-After the first successful replay of a frozen stream, its scalar kernel
-calls run as micro-ops (`build_stream_micros` in `structured_loop.cpp`).
-The forward of `ADD`, `SUB`, `MUL`, `DIV`, `NEG`, `SQUARE`, `SQRT`, `EXPV`,
-`COMPARE` and the scalar unary list becomes one step built from the
-kernel's `fwd_micro`, and `GuardIf` checks join the same runs. The backward
-uses each kernel's `cached_micro`, the description that the executor's
-fused backward already uses. Every other instruction keeps its place
-between runs, so the same operations run in the same order on the same
-cells, and values and gradients keep their bits. One exception is known:
-the sign bit of a NaN adjoint can differ between a kernel's backward and
-its `cached_micro` for some unary and CDF kernels. `tests/test_micro.cpp`
-lists them, the cause is not verified, and the executor's fused backward
-has the same property. None of these opcodes fuses in the backward of a
-corpus loop model. A call stays a kernel call when its node or
-table entry has a replaced forward or backward, when it has a second
-output or dynamic lengths, or, in the backward, when an operand's adjoint
-is an import. A run needs two micro-ops. On 2026-12-05, in two
-alternating pairs against main's runtime (`ca15a1bd`), this took
-`cm_invgaussian` from 0.76-0.77x to 1.13-1.15x of CmdStan and
-`mlumr_survival_mspline_relaxed` from 0.98x to 1.30x.
+A one-cell `OP_INDEX_DYNAMIC` or `OP_SET_INDEX_DYNAMIC` with a static
+selection and data-only selectors is split: the probe records the selected
+cell, and the loop program applies `Extract` or `Insert` at it. A `for` with
+`break` or `continue` or with bounds that are not data-only, a `while` with
+`break` or `continue` or with a guard that is not data-only, and a branch on
+a value that is not data-only run as written; the probe writes nothing for
+the slots that they write.
+
+**Idle trips.** A trip of a loop is idle when it reaches no event and runs
+no call that the table pass leaves in the loop program. The first probe run
+counts each loop's trips and idle trips. A loop with at least a quarter of
+its trips idle is compacted: the table holds its count of busy trips and the
+iterator of each busy trip, and the loop program runs only those trips. A
+`while` whose guard is data-only and whose body has work at run time always
+runs this way, as a `for` over its busy trips. In `ctsem_ctsm_post4_100`,
+25 loops are compacted and 28.4M of about 29M trips per evaluation are
+skipped; most of them are the idle trips of `for whichout in 1:185` and
+`for ri in 1:1440` in `parvectform`. The probe still runs every trip twice
+when it binds the loop.
+
+**Container versions.** An Insert, an If join and a loop carry each produce
+a new version of a container. `coalesce_versions` and the reverse-mode pass
+put versions in one storage class when no two of them are live at once and
+the reverse sweep reads none of them, so an update writes in place and a
+join or carry copies nothing. Two more rules keep this sound. Every op that
+reads one member and defines another must be an Insert of that member or a
+`for` whose initial value it is. In a copy that the interpreter makes one
+value at a time (an If join, a loop's initial values or results), a
+destination shares storage only with its own source. Versions that had their
+own adjoint cells share one cell; the reverse sweep zeroes it where one
+version's adjoint ends.
+
+The engine rebuilds the table when a data-only import changes. It lowers the
+loop without a table when no call is data-only, when the probe throws, or
+when the table would need more than 64 MB (`LoopLowerOptions`). A probe that
+throws leaves the loop program to throw the same error in Stan's order. The
+probe assumes that the kernels it runs are deterministic, as Stan's are.
+
+This engine replaced the recording engine (stream recording, guarded
+replay, numerical frames and frame instances, the data-loop memo, active
+loop-invariant caching, and scalar micro-ops) in 2026-12. The design and
+measurements of that engine are in Git history before that change (the
+retained-loop section of this file at `16990d91`).
+
+**Measured cost.** On 2026-12-06, warm gradients of the retained ctsem loops
+took about 7.8 ms for `ctsem_ctsm` (0.45 ms with the recording engine) and
+about 134 ms for `ctsem_ctsm_400` (4.1 ms). Small retained loops were 5-10x
+slower. The interpreter dispatches about a million StanLIR ops per
+`ctsem_ctsm` gradient, copies loop-carried values, and runs the control that
+the table pass leaves opaque: inlined function returns that become a `for`
+with `break`, `while` loops, and loops whose bounds depend on parameters.
+
+On 2026-12-07, with compacted loops and shared container versions,
+`ctsem_ctsm` took about 3.3 ms per warm gradient (0.42 ms with the recording
+engine), 38 ms for preparation and the first gradient (10 ms) and 129 MB
+peak RSS (114 MB); `ctsem_ctsm_400` was not measured again.
+`ctsem_ctsm_post4_100` took about 336 ms per warm gradient
+(22.5 ms with the recording engine) and 6.2 s for preparation and the first
+gradient (0.30 s), on a machine with a load average of 9-12; on a quieter
+machine the same pair was 312 ms and 19.4 ms. Its table holds 5.18M doubles
+(41 MB); peak RSS is 231 MB, 184 MB with the table pass off, and 200 MB with
+the recording engine. Before compaction, the table would have needed 32.7M
+doubles, more than the 64 MB cap, and a warm gradient took 14.6 s without
+it. One gradient and one forward-only evaluation together still interpret
+about 67M StanLIR ops, about 5 ns each. Most of the hot ops are in the busy
+trips of `ksolve`: those trips are busy because `is_nan(O[z,y])` reads a
+parameter-dependent matrix on every trip, but most of each trip's ops are
+table reads, cursor increments and branches on data-only conditions.
+Preparation runs every trip of the data-only slice twice in the probe.
 
 | switch | effect | source |
 | --- | --- | --- |
 | `STANLI_STRUCTURED_LOOPS=0` / `=1` / `=force` | retain no loops / prefer retaining loops / retain every loop; `auto` or unset is the default policy | `lower.cpp` |
-| `STANLI_NO_STRUCTURED_REPLAY=1` | walk the control tree on every evaluation | `structured_loop.cpp` |
-| `STANLI_NO_STRUCTURED_MICRO=1` | replay every call of a frozen stream as a kernel call instead of micro-ops | `structured_loop.cpp` |
-| `STANLI_NO_STRUCTURED_CELL_CONSTANTS=1` | disable the per-cell data proof for updated containers | `structured_loop.cpp` |
-| `STANLI_STRUCTURED_FRAMES=0` / `=1` | disable frames / force them on eligible plans | `structured_loop.cpp` |
-| `STANLI_NO_STRUCTURED_FRAME_INSTANCE=1` | record every frame instead of building repeated frames from a template | `structured_loop.cpp` |
-| `STANLI_STRUCTURED_CHECK_FRAME_INSTANCE=1` | also record each instantiated frame and require the same frame and recorder state | `structured_loop.cpp` |
-| `STANLI_STRUCTURED_COMPILED_RECORDING=0` | record with the tree walk instead of the temporary program | `structured_instance_run.inc` |
-| `STANLI_NO_DATA_LOOP_MEMO=1` | do not compile memoization for data-controlled loops | `structured_recording.inc` |
-| `STANLI_DATA_LOOP_MEMO_MIN_WORK=n` | minimum executed steps before a data-loop memo is kept (default 256) | `structured_recording.inc` |
-| `STANLI_DATA_LOOP_MEMO_MIN_RATIO=n` | minimum executed steps per recorded event for a kept memo (default 8) | `structured_recording.inc` |
-| `STANLI_STRUCTURED_CHECK_REMAP=1` | check that no recorded pointer still refers to a released arena block | `structured_loop.cpp` |
-| `STANLI_STRUCTURED_LOOP_DIAGNOSTICS=1` | print selection, recording and frame diagnostics to stderr (also enables the remap check) | `structured_loop.cpp`, `lower_structured_loop.cpp`, `lower_stmt.cpp` |
+| `STANLI_NO_LOOP_TABLES=1` | lower every retained loop without the data-only table pass | `stanlir_lower_loop.cpp` |
+| `STANLI_NO_LOOP_NATIVE_SCALARS=1` | keep scalar `ADD`, `SUB`, `MUL`, `NEG`, `COMPARE` and `SELECT` calls as kernel calls | `stanlir_lower_loop.cpp` |
+| `STANLI_LOOP_DUMP=1` | print each loop's body tree and its StanLIR functions before and after reverse-mode AD | `stanlir_lower_loop.cpp` |
+| `STANLI_STRUCTURED_LOOP_DIAGNOSTICS=1` | print selection diagnostics, and one line for each StanLIR loop program that the engine builds | `stanlir_lower_loop.cpp`, `lower_structured_loop.cpp`, `lower_stmt.cpp` |
 | `STANLI_NO_REGION_RANGE_CACHE=1` | do not cache the range of an integer index expression over its loop-variable grid | `lower_structured_loop.cpp` |
 | `STANLI_NO_STRUCTURED_DIRECT_INDEX_INPUTS=1` | pass indexed region inputs through the packed layout instead of directly | `lower_structured_loop.cpp` |
 

@@ -27,6 +27,18 @@ extern "C" {
 #define STANLI_SLR1_MAGIC 0x31524C53u
 #define STANLI_SLR1_VERSION 2u
 
+/* Reserved kernel site opcodes (the SLR1 site record's opcode). Generated
+ * code may compute these runtime kernels inline and call the kernel only
+ * when the inline checks fail; a generator that does not know them calls
+ * the kernel.
+ *   TABLE_READ: forward (cursor) -> out[len]. KernelCtx::udata points to
+ *     { const double* data; int64_t size; }. When cursor >= 0 and
+ *     (int64_t)cursor <= size - len, out = data[cursor, cursor + len).
+ *   LOOP_BOUNDS: forward (lo, hi) -> (lo, hi). When both are integers in
+ *     int32_t's range, the outputs are the inputs. */
+#define STANLI_JIT_SITE_TABLE_READ 0xFFFFu
+#define STANLI_JIT_SITE_LOOP_BOUNDS 0xFFFEu
+
 /* stanli_jit_options.flags */
 #define STANLI_JIT_FLAG_FAST_MODE (1u << 0)
 #define STANLI_JIT_FLAG_VECTORIZE (1u << 1)
@@ -193,10 +205,27 @@ typedef enum stanli_jit_fn_id {
   /* Reject/FatalError/Print of a message with a template (Module::
    * message_specs): renders the operand values the way Stan prints them. */
   STANLI_JIT_FN_MESSAGE_SPEC, /* stanli_jit_message_spec_fn */
+  /* A kernel call of a site with KernelSite::dyn_lengths: applies
+   * apply_dynamic_length to the context first, and on a forward zeroes the
+   * output's tail past the live length. */
+  STANLI_JIT_FN_CALL_KERNEL_DYN, /* stanli_jit_call_kernel_dyn_fn */
+  /* The failure of OpKind::CheckIndex (Stan's 1-based index rule). */
+  STANLI_JIT_FN_CHECK_INDEX, /* stanli_jit_check_index_fn */
+  /* The interpreter's own unary_value, unary_pullback, binary_value,
+   * binary_pullback and reductions, for ops whose bits the generator must
+   * not compute differently (Stan Math functions and table rows). */
+  STANLI_JIT_FN_UNARY_VALUE,     /* stanli_jit_unary_value_fn */
+  STANLI_JIT_FN_UNARY_PULLBACK,  /* stanli_jit_unary_pullback_fn */
+  STANLI_JIT_FN_BINARY_VALUE,    /* stanli_jit_binary_value_fn */
+  STANLI_JIT_FN_BINARY_PULLBACK, /* stanli_jit_binary_pullback_fn */
+  STANLI_JIT_FN_REDUCE_VALUE,    /* stanli_jit_reduce_value_fn */
+  STANLI_JIT_FN_REDUCE_PULLBACK, /* stanli_jit_reduce_pullback_fn */
   STANLI_JIT_FN_COUNT
 } stanli_jit_fn_id;
 
-/* Runs a kernel (`ctx` is a KernelCtx*, `fn` a void (*)(KernelCtx&)). */
+/* Runs a kernel (`ctx` is a KernelCtx*, `fn` a void (*)(KernelCtx&)). A
+ * kernel reads and writes memory only through `ctx`: the call never changes
+ * the frame's tapes, and on failure it stores the exception in the frame. */
 typedef int32_t (*stanli_jit_call_kernel_fn)(void* ctx, const void* fn,
                                              stanli_jit_frame* frame);
 /* Grows tape stack `which` (0 f64, 1 bits, 2 trips) to hold `need` items. */
@@ -213,7 +242,11 @@ typedef int32_t (*stanli_jit_div_zero_fn)(stanli_jit_frame* frame);
 typedef int32_t (*stanli_jit_index_err_fn)(stanli_jit_frame* frame,
                                            int64_t index, int64_t size);
 typedef double (*stanli_jit_unary_fn)(double x);
-typedef double (*stanli_jit_table_value_fn)(uint32_t opcode, double x);
+/* Value callouts that may fail return 0 with the result in *y, or 1 with
+ * the exception stored in the frame (the interpreter's throw). */
+typedef int32_t (*stanli_jit_table_value_fn)(stanli_jit_frame* frame,
+                                             uint32_t opcode, double x,
+                                             double* y);
 /* Returns acc plus the row's pullback (acc unchanged for a disconnected
  * row; NaN where the row assigns NaN). */
 typedef double (*stanli_jit_table_pullback_fn)(uint32_t opcode, double x,
@@ -226,18 +259,56 @@ typedef enum stanli_jit_special_id {
   STANLI_JIT_SPECIAL_MULTIPLY_LOG = 3,
   STANLI_JIT_SPECIAL_LOG_MIX = 4
 } stanli_jit_special_id;
-typedef double (*stanli_jit_special_value_fn)(uint32_t id, double a, double b,
-                                              double c);
+typedef int32_t (*stanli_jit_special_value_fn)(stanli_jit_frame* frame,
+                                               uint32_t id, double a, double b,
+                                               double c, double* y);
 /* Adds the partials times `seed` into adj[0..2] (operand order). */
 typedef void (*stanli_jit_special_pullback_fn)(uint32_t id, double a, double b,
                                                double c, double y, double seed,
                                                double* adj);
-/* kind: 0 print, 1 reject, 2 fatal error. values[k] points at operand k's
- * n_values elements. Returns 0 (print) or 1 with the exception stored. */
+/* Reject, FatalError or Print (kind 0 print, 1 reject, 2 fatal error) of
+ * message `message`, with operand k's lens[k] values at values[k]: the text
+ * and the exception class are the interpreter's, with or without a
+ * template (Module::message_specs). Returns 0 (print) or 1 with the
+ * exception stored. */
 typedef int32_t (*stanli_jit_message_spec_fn)(stanli_jit_frame* frame,
                                               int32_t kind, uint32_t message,
                                               uint32_t n_values,
-                                              const double* const* values);
+                                              const double* const* values,
+                                              const int64_t* lens);
+/* `dyn`: bits 0..7 KernelSite::dyn_lengths, bits 8..15 dyn_extent_in,
+ * bit 16 set for a forward call. */
+typedef int32_t (*stanli_jit_call_kernel_dyn_fn)(void* ctx, const void* fn,
+                                                 stanli_jit_frame* frame,
+                                                 uint32_t dyn,
+                                                 int64_t capacity);
+/* Stores the error of CheckIndex for index `raw` against `size` (`sub` is
+ * the op's sub: a message index plus one, or 0); returns 1. */
+typedef int32_t (*stanli_jit_check_index_fn)(stanli_jit_frame* frame,
+                                             double raw, int64_t size,
+                                             uint32_t sub);
+/* `op` is UnaryOp in bits 0..15 and the op's table opcode in 16..31 (the
+ * AdjAccum aux encoding). */
+typedef int32_t (*stanli_jit_unary_value_fn)(stanli_jit_frame* frame,
+                                             uint32_t op, double x, double* y);
+typedef double (*stanli_jit_unary_pullback_fn)(uint32_t op, double x, double y,
+                                               double seed, double acc);
+typedef int32_t (*stanli_jit_binary_value_fn)(stanli_jit_frame* frame,
+                                              uint32_t op, double a, double b,
+                                              double* y);
+/* Adds the partials into adj[0] and adj[1]. */
+typedef void (*stanli_jit_binary_pullback_fn)(uint32_t op, uint32_t law,
+                                              double a, double b, double y,
+                                              double seed, double* adj);
+/* ReduceOp `op` with the op's law (SumGrouping) and aux over x[0, n). */
+typedef int32_t (*stanli_jit_reduce_value_fn)(stanli_jit_frame* frame,
+                                              uint32_t op, uint32_t law,
+                                              uint32_t aux, const double* x,
+                                              int64_t n, double* y);
+/* The reduction's pullback, added into adj[0, n). */
+typedef void (*stanli_jit_reduce_pullback_fn)(uint32_t op, const double* x,
+                                              int64_t n, double y, double seed,
+                                              double* adj);
 typedef double (*stanli_jit_binary_fn)(double x, double y);
 
 /* Compiles an SLR1 buffer. Returns a STANLI_JIT_* status and writes a

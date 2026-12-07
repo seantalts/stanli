@@ -98,9 +98,9 @@ struct StructuredLoop {
   std::vector<Import> imports;
   std::vector<int> outputs;
   bool has_target = false;  // one scalar output after `outputs`
-  // Small bounded output blocks use the ordinary tree execution directly:
-  // recording a reusable path costs more when local extents change per draw.
-  // Existing loop plans retain their replay policy.
+  // Lowering clears this for small bounded output blocks, whose local
+  // extents change per draw. The recording engine used it to skip recording
+  // a reusable path; the StanLIR loop engine ignores it.
   bool cache_execution_path = true;
   // Add the target terms with compensation once there are more than
   // kPlainSumMax of them (pairwise_sum.hpp), as the unrolled graph does. Set
@@ -151,6 +151,14 @@ void index_trusted_read(KernelCtx& c);
 // `selectors` is the number of selectors that the read wrote.
 void label_dynamic_index(DynamicIndexSpec& spec, int leaf_rank,
                          size_t selectors);
+
+// Whether a call's forward and backward are the built-in implementations of
+// a scalar ADD, SUB, MUL, NEG, COMPARE or SELECT, whose values and adjoints
+// StanLIR arithmetic reproduces. A test that replaces `forward` or
+// `backward` in a copy of the table entry keeps the old fwd_micro_forward
+// and cached_micro_backward, so the comparison rejects the replacement.
+bool builtin_scalar_call(uint16_t opcode, void (*forward)(KernelCtx&),
+                         void (*backward)(KernelCtx&));
 
 void register_structured_loop_kernel();
 

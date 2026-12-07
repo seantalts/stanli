@@ -11,10 +11,15 @@
 // the inner activation never touches the outer frame, and an exception in
 // the inner one unwinds through its own runner only.
 //
-// The engine is chosen once, when the runner is built, from the program
-// alone: the interpreter, or the native code that a registered JIT backend
-// supplies. Nothing about timing decides it, so two runs of one model take
-// the same path (Fable A3.5).
+// The engine: a registered native backend when one accepts the program,
+// otherwise the interpreter, which switches to the program's Cranelift code
+// (JitRunner, rust/stanli_jit) once the program has run a fixed number of
+// times for its kind: once for a solver callback, a few times for a region
+// map or an island (stanlir_runner.cpp, compile_after_runs). The count
+// depends only on the program and its runs, never on timing, and both
+// paths give the same bits. STANLI_DISABLE_JIT=1, STANLI_JIT_FORCE=1 and
+// STANLI_JIT_STATS=1 apply (JitPolicy::apply_env); a build without the
+// crate, or a process that refuses executable memory, interprets.
 #ifndef STANLI_STANLIR_RUNNER_HPP
 #define STANLI_STANLIR_RUNNER_HPP
 
@@ -88,9 +93,10 @@ struct StanLirProgram {
   // The Bwd may run many times after one Fwd (callbacks).
   bool multi_sweep = false;
   CallbackLayout callback;
-  // A slot for the JIT backend to cache its compiled code with the
-  // program. The program is otherwise immutable; this is written at most
-  // once, by the backend, under its own lock.
+  // The program's JIT state (a JitSlot of stanlir_runner.cpp: the run
+  // count and the compiled code), shared by every runner of the program.
+  // The program is otherwise immutable; this is written once, under a
+  // lock, when the first runner is built.
   mutable std::shared_ptr<const void> native_code;
 
   int64_t n_inputs() const;
@@ -146,6 +152,7 @@ class StanLirRunner {
   StanLirRunner(StanLirRunner&&) = default;
   StanLirRunner& operator=(StanLirRunner&&) = default;
 
+  // Native once this runner runs generated code.
   Engine engine() const { return backend_->engine(); }
   const StanLirProgram& program() const { return *program_; }
   void set_print_sink(std::string* sink) { backend_->set_print_sink(sink); }

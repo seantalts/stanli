@@ -327,8 +327,8 @@ int main() {
       {"no_ode_direct_rk", 430, 13},   {"passes_off", 430, 127},
       {"no_partition", 430, 1},        {"no_cse", 430, 43},
       {"no_data_preload", 430, 0},     {"no_region_map", 46, 46},
-      {"structured_forced", 430, 191}, {"structured_no_memo", 430, 17},
-      {"structured_plain", 430, 191},
+      {"structured_forced", 430, 191}, {"structured_no_tables", 430, 147},
+      {"structured_plain", 430, 116},
   };
   for (const cross::Config& c : cross::configs()) {
     if (c.name == "default") continue;

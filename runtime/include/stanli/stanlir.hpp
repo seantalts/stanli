@@ -418,6 +418,17 @@ struct KernelSite {
   MakeStateFn make_state = nullptr;
   std::array<int64_t, 6> in_len{};
   int64_t out_len = 0;
+  // Op::dyn_lengths, dyn_extent_in and dyn_capacity: operands that are
+  // logical views into a fixed capacity. Each call applies
+  // apply_dynamic_length to its own context; a forward zeroes the output's
+  // tail past the live length.
+  uint8_t dyn_lengths = 0;
+  int8_t dyn_extent_in = -1;
+  int64_t dyn_capacity = 0;
+  // A cheap, deterministic forward without a pullback (a read of an
+  // immutable table). The Bwd may run it again from the same operands
+  // instead of saving its result on the tape.
+  bool rematerializable = false;
 };
 
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
@@ -696,6 +707,12 @@ void compute_activity(Module& m, uint32_t fn_idx);
 // kMayThrow, nor a Yield) and removal of adjoint updates to values without
 // kNeedsAdjoint. No algebraic folding: x+0, x*0, x-x and 0/x stay.
 void run_cleanup_passes(Module& m, uint32_t fn_idx);
+// Lets SSA versions of a container (an Insert's base and result, a
+// branch's results and yields, a loop's carried values) share storage
+// where the old version is dead, through Module::storage_of. Call before
+// layout_values, on a function without a reverse sweep; build_reverse_ad
+// does the same for the functions that it generates.
+void coalesce_versions(Module& m, uint32_t fn_idx);
 // Assigns IrFrame::vals offsets to every value of the module.
 void layout_values(Module& m);
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt = {});
@@ -706,6 +723,8 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
 
 // Runs a function of `m` on `frame`: 0, or 1 with frame.exception set.
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
+
+class JitRunner;
 
 // Owns one IrFrame and runs the functions of an AD pair (and, optionally,
 // the plain log density and a write_array function) on it.
@@ -743,6 +762,12 @@ class InterpRunner {
 
   IrFrame& frame() { return frame_; }
   const EvalState& eval_state() const { return eval_; }
+  // Runs every function through `code` from now on: its generated code
+  // where it has an entry, the interpreter otherwise. Both give the same
+  // bits. `code` must have been compiled from this runner's module; null
+  // goes back to the interpreter.
+  void set_jit(std::shared_ptr<const JitRunner> code);
+  const JitRunner* jit() const { return jit_.get(); }
   int64_t n_params() const;
   int64_t n_results() const;
 
@@ -765,6 +790,7 @@ class InterpRunner {
   std::vector<const void*> site_fns_;
   EvalState eval_;
   IrFrame frame_;
+  std::shared_ptr<const JitRunner> jit_;
 };
 
 }  // namespace ir

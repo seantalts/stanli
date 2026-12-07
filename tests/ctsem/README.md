@@ -58,22 +58,21 @@ subjects and 200 rows (131 KiB). Rerunning
     Rscript tools/gen_ctsem_data.R tests/ctsem/ctsem_ctsm_post4_100.json --generator post4 --subjects 100
 
 reproduces it byte for byte, and `--subjects 2000` gives the post's data
-(equal as numbers to the post's `write_stan_json` output). The two entries above
-record no frames on the first gradient with default settings; this one does,
-so the data-loop memo runs. 100 subjects is the smallest size tried with
-margin: frames are recorded at 60 subjects and not at 50, and at 100 the memo
-hits 953 times against 32 misses on the first gradient. With saved O0 MIR that
-gradient takes 0.34 s, against 0.67 s with `STANLI_NO_DATA_LOOP_MEMO=1`.
+(equal as numbers to the post's `write_stan_json` output). This entry was
+sized for the recording engine that ran retained loops until 2026-12: it was
+the smallest size at which that engine recorded frames and its data-loop
+memo ran. With the StanLIR loop engine, its data-only table holds about
+41 MB, because the loop program skips the trips that do no work at run time
+(without that, the table would need about 260 MB, more than the 64 MB cap).
 
-[`tests/test_ctsem_engine.py`](../test_ctsem_engine.py) pins the engine for all
-three entries. The numerical replay cannot tell a retained loop from the same
+[`tests/test_ctsem_engine.py`](../test_ctsem_engine.py) checks the engine on the
+first two entries; it no longer runs the post #4 entry. The numerical replay cannot tell a retained loop from the same
 computation unrolled, because the answers agree and only preparation time and
 memory grow with the data. The test compiles the first two entries and checks
 that the final `log_prob` graph holds exactly one `LOOP` and at most 2000 ops.
-For the post #4 entry it runs the first gradient with default settings and
-checks that frames are recorded, that the data-loop memo hits, and that the log
-density and all 580 gradients equal a `STANLI_NO_DATA_LOOP_MEMO=1` run bit for
-bit.
+For `ctsem_ctsm` it runs the first gradient with default settings and checks
+that the loop program uses the data-only table pass, and that the log density
+and all gradients equal a `STANLI_NO_LOOP_TABLES=1` run bit for bit.
 
 The models go through the same oracle as the rest of the corpus: CmdStan's
 recorded log density and full gradient in

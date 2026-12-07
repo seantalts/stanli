@@ -321,6 +321,191 @@ if(EMSCRIPTEN AND STANLI_WASM_SIDE)
   add_compile_definitions(SUNDIALS_STATIC_DEFINE)
 endif()
 
+# The Cranelift JIT (rust/stanli_jit, StanLIR milestone 0B): a Rust static
+# library behind the runtime's C ABI (rust/stanli_jit/include/stanli_jit.h, a
+# copy of runtime/include/stanli/stanli_jit.h, and stanli_jit_exec.h). The
+# browser builds have no JIT. On macOS and Linux it defaults to ON when cargo
+# and rustc are on the PATH and to OFF otherwise; on Windows it is opt-in. An
+# explicit -DSTANLI_ENABLE_JIT=ON without them is an error rather than a
+# silently different binary.
+set(_stanli_jit_possible ON)
+if(EMSCRIPTEN OR STANLI_WASM_SIDE)
+  set(_stanli_jit_possible OFF)
+endif()
+if(_stanli_jit_possible)
+  find_program(STANLI_CARGO cargo)
+  find_program(STANLI_RUSTC rustc)
+endif()
+set(_stanli_jit_default OFF)
+if(_stanli_jit_possible AND STANLI_CARGO AND STANLI_RUSTC AND NOT WIN32)
+  set(_stanli_jit_default ON)
+endif()
+# Windows is opt-in until it has been built and tested: a runner's cargo
+# usually targets MSVC rather than MinGW, and the prelink step below needs
+# relocatable linking, which lld does not offer for COFF.
+set(_stanli_jit_why "cargo/rustc not found; install Rust to build the Cranelift JIT")
+if(WIN32 AND STANLI_CARGO AND STANLI_RUSTC)
+  set(_stanli_jit_why "not yet supported on Windows by default; pass -DSTANLI_ENABLE_JIT=ON to try it")
+endif()
+# A value that this file chose (rather than the user) is re-derived on every
+# configure, so installing or removing cargo later changes the default.
+if(DEFINED STANLI_ENABLE_JIT AND DEFINED _STANLI_ENABLE_JIT_AUTO
+   AND NOT STANLI_ENABLE_JIT STREQUAL _STANLI_ENABLE_JIT_AUTO)
+  unset(_STANLI_ENABLE_JIT_AUTO CACHE)  # the user changed it
+endif()
+if(NOT DEFINED STANLI_ENABLE_JIT OR DEFINED _STANLI_ENABLE_JIT_AUTO)
+  set(STANLI_ENABLE_JIT ${_stanli_jit_default} CACHE BOOL
+      "Build the Cranelift JIT (needs cargo and rustc)" FORCE)
+  set(_STANLI_ENABLE_JIT_AUTO ${_stanli_jit_default} CACHE INTERNAL "")
+  if(NOT _stanli_jit_default AND _stanli_jit_possible)
+    message(STATUS "STANLI_ENABLE_JIT: OFF (${_stanli_jit_why})")
+  endif()
+elseif(STANLI_ENABLE_JIT AND NOT _stanli_jit_possible)
+  message(WARNING "STANLI_ENABLE_JIT is not supported for Emscripten builds; "
+                  "turning it OFF")
+  set(STANLI_ENABLE_JIT OFF CACHE BOOL
+      "Build the Cranelift JIT (needs cargo and rustc)" FORCE)
+elseif(STANLI_ENABLE_JIT AND NOT (STANLI_CARGO AND STANLI_RUSTC))
+  message(FATAL_ERROR
+    "-DSTANLI_ENABLE_JIT=ON needs cargo and rustc, which were not found "
+    "(STANLI_CARGO=${STANLI_CARGO}, STANLI_RUSTC=${STANLI_RUSTC}). Install "
+    "Rust (https://rustup.rs) or configure with -DSTANLI_ENABLE_JIT=OFF.")
+endif()
+if(NOT _stanli_jit_possible)
+  set(STANLI_ENABLE_JIT OFF)
+endif()
+
+if(STANLI_ENABLE_JIT)
+  set(_stanli_jit_dir ${CMAKE_CURRENT_SOURCE_DIR}/rust/stanli_jit)
+  # Empty builds for the host. macOS cross builds pick the triple from
+  # CMAKE_OSX_ARCHITECTURES so the Rust objects match the C++ ones.
+  set(STANLI_RUST_TARGET "" CACHE STRING
+      "Rust target triple for the JIT crate (empty: the host)")
+  set(_stanli_rust_target "${STANLI_RUST_TARGET}")
+  list(LENGTH CMAKE_OSX_ARCHITECTURES _stanli_osx_arch_count)
+  if(_stanli_osx_arch_count GREATER 1)
+    message(FATAL_ERROR "STANLI_ENABLE_JIT does not support universal builds "
+                        "(CMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}); "
+                        "build each architecture separately")
+  endif()
+  if(NOT _stanli_rust_target AND APPLE)
+    if(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+      set(_stanli_rust_target x86_64-apple-darwin)
+    elseif(CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+      set(_stanli_rust_target aarch64-apple-darwin)
+    endif()
+  endif()
+  set(_stanli_jit_cargo_dir ${CMAKE_BINARY_DIR}/rust)
+  set(_stanli_jit_args build --release --locked
+      --manifest-path ${_stanli_jit_dir}/Cargo.toml
+      --target-dir ${_stanli_jit_cargo_dir})
+  if(_stanli_rust_target)
+    list(APPEND _stanli_jit_args --target ${_stanli_rust_target})
+    set(_stanli_jit_out ${_stanli_jit_cargo_dir}/${_stanli_rust_target}/release)
+  else()
+    set(_stanli_jit_out ${_stanli_jit_cargo_dir}/release)
+  endif()
+  set(_stanli_jit_lib
+      ${_stanli_jit_out}/${CMAKE_STATIC_LIBRARY_PREFIX}stanli_jit${CMAKE_STATIC_LIBRARY_SUFFIX})
+  # Without the deployment target, the Rust objects would claim a newer
+  # macOS than the C++ objects that they are linked with. Cargo's [env]
+  # passes it to rustc; a `cmake -E env` wrapper would also work, but it
+  # closes make's jobserver descriptors before cargo starts.
+  set(_stanli_jit_config)
+  if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(_stanli_jit_config --config
+        "env.MACOSX_DEPLOYMENT_TARGET=\"${CMAKE_OSX_DEPLOYMENT_TARGET}\"")
+  endif()
+  # Let cargo share make's job slots (CMake 3.28+).
+  set(_stanli_jit_jobserver)
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
+    set(_stanli_jit_jobserver JOB_SERVER_AWARE TRUE)
+  endif()
+  # Prelink the Rust archive into one object in which only the seven
+  # stanli_jit_* entry points of stanli_jit.h and stanli_jit_exec.h stay
+  # global. Rust's archive carries its own copies of C
+  # runtime helpers (compiler_builtins: __muldc3, __divdc3, ...). Linked
+  # as-is, it comes before compiler-rt/libgcc on the link line, so the C++
+  # runtime's complex arithmetic would silently switch to Rust's helpers.
+  # Measured on macOS arm64: without this step libstanli.dylib defined
+  # Rust's ___muldc3 in place of libSystem's.
+  set(_stanli_jit_api compile code_free version available exec_install
+      exec_run exec_free)
+  set(_stanli_jit_object ${_stanli_jit_out}/stanli_jit_prelinked.o)
+  set(_stanli_jit_final ${_stanli_jit_cargo_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}stanli_jit_prelinked${CMAKE_STATIC_LIBRARY_SUFFIX})
+  set(_stanli_jit_prelink ${CMAKE_C_COMPILER} -r -nostdlib)
+  if(APPLE)
+    set(_stanli_jit_exports ${_stanli_jit_cargo_dir}/stanli_jit_exports.txt)
+    set(_stanli_jit_list "")
+    foreach(_f IN LISTS _stanli_jit_api)
+      string(APPEND _stanli_jit_list "_stanli_jit_${_f}\n")
+      list(APPEND _stanli_jit_prelink "-Wl,-u,_stanli_jit_${_f}")
+    endforeach()
+    file(WRITE ${_stanli_jit_exports} "${_stanli_jit_list}")
+    if(CMAKE_OSX_ARCHITECTURES)
+      list(APPEND _stanli_jit_prelink -arch ${CMAKE_OSX_ARCHITECTURES})
+    endif()
+    if(CMAKE_OSX_DEPLOYMENT_TARGET)
+      # Otherwise the driver stamps the object with the build machine's OS.
+      list(APPEND _stanli_jit_prelink
+           -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET})
+    endif()
+    # ld64 -r makes the symbols missing from the list static.
+    list(APPEND _stanli_jit_prelink
+         -Wl,-exported_symbols_list,${_stanli_jit_exports}
+         -o ${_stanli_jit_object} ${_stanli_jit_lib})
+    set(_stanli_jit_localize)
+  else()
+    foreach(_f IN LISTS _stanli_jit_api)
+      list(APPEND _stanli_jit_prelink "-Wl,-u,stanli_jit_${_f}")
+    endforeach()
+    list(APPEND _stanli_jit_prelink -o ${_stanli_jit_object} ${_stanli_jit_lib})
+    if(NOT CMAKE_OBJCOPY)
+      message(FATAL_ERROR "STANLI_ENABLE_JIT needs objcopy (CMAKE_OBJCOPY)")
+    endif()
+    set(_stanli_jit_keep)
+    foreach(_f IN LISTS _stanli_jit_api)
+      list(APPEND _stanli_jit_keep "--keep-global-symbol=stanli_jit_${_f}")
+    endforeach()
+    set(_stanli_jit_localize COMMAND ${CMAKE_OBJCOPY} ${_stanli_jit_keep}
+        ${_stanli_jit_object})
+  endif()
+  file(GLOB _stanli_jit_sources CONFIGURE_DEPENDS ${_stanli_jit_dir}/src/*.rs)
+  add_custom_command(
+    OUTPUT ${_stanli_jit_final}
+    COMMAND ${STANLI_CARGO} ${_stanli_jit_config} ${_stanli_jit_args}
+    COMMAND ${_stanli_jit_prelink}
+    ${_stanli_jit_localize}
+    COMMAND ${CMAKE_COMMAND} -E rm -f ${_stanli_jit_final}
+    COMMAND ${CMAKE_AR} qc ${_stanli_jit_final} ${_stanli_jit_object}
+    COMMAND ${CMAKE_RANLIB} ${_stanli_jit_final}
+    DEPENDS ${_stanli_jit_sources} ${_stanli_jit_dir}/Cargo.toml
+            ${_stanli_jit_dir}/Cargo.lock
+    COMMENT "Building the Cranelift JIT (rust/stanli_jit) with cargo"
+    ${_stanli_jit_jobserver}
+    VERBATIM)
+  add_custom_target(stanli_jit_cargo DEPENDS ${_stanli_jit_final})
+  add_library(stanli_jit STATIC IMPORTED GLOBAL)
+  # The native libraries that the prelinked object still needs. macOS needs
+  # only libSystem, which every link has; cargo's native-static-libs list
+  # adds iconv, which the prelinked object does not reference. Linux
+  # unwinding comes from the C++ runtime's libgcc_eh, which stanli_shared
+  # already links statically.
+  if(APPLE)
+    set(_stanli_jit_native)
+  elseif(WIN32)
+    set(_stanli_jit_native ws2_32 userenv bcrypt ntdll)
+  else()
+    set(_stanli_jit_native dl pthread m)
+  endif()
+  set_target_properties(stanli_jit PROPERTIES
+    IMPORTED_LOCATION ${_stanli_jit_final}
+    INTERFACE_INCLUDE_DIRECTORIES ${_stanli_jit_dir}/include
+    INTERFACE_LINK_LIBRARIES "${_stanli_jit_native}")
+  add_dependencies(stanli_jit stanli_jit_cargo)
+  message(STATUS "STANLI_ENABLE_JIT: ON (${STANLI_CARGO})")
+endif()
+
 # The distributable shared library: C ABI + all kernels, TBB stubbed
 # (single-threaded until the payload ships real TBB).
 # SUNDIALS (CVODES) for the ODE integrators: the same translation units
@@ -454,6 +639,8 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
+  runtime/src/stanlir_lower_loop.cpp
+  runtime/src/stanlir_jit_runner.cpp
   runtime/src/message_sink.cpp
   runtime/src/executor_pool.cpp
   runtime/src/reroll.cpp
@@ -481,6 +668,13 @@ endif()
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
+if(STANLI_ENABLE_JIT)
+  # stanlir_jit_runner.cpp calls the crate under STANLI_HAS_JIT and includes
+  # stanli_jit_exec.h. Every library built from these objects links
+  # stanli_jit below.
+  target_link_libraries(stanli_runtime_objects PRIVATE stanli_jit)
+  target_compile_definitions(stanli_runtime_objects PRIVATE STANLI_HAS_JIT=1)
+endif()
 if(NOT EMSCRIPTEN)
   # Preserve Threads::Threads' compile requirements (notably -pthread on
   # Linux) now that these sources are compiled outside their final targets.
@@ -614,6 +808,27 @@ elseif(UNIX)
   target_link_options(stanli_shared PRIVATE
     -static-libstdc++ -static-libgcc)
 endif()
+if(STANLI_ENABLE_JIT)
+  # The archive holds one prelinked object in which every Rust and Cranelift
+  # symbol is already local. Its seven stanli_jit_* entry points, which
+  # stanlir_jit_runner.cpp calls, match the stanli_* export pattern, so the
+  # link hides them: ld64 loads the archive with -load_hidden, and ELF
+  # linkers drop its symbols from the exports with --exclude-libs.
+  if(APPLE)
+    add_dependencies(stanli_shared stanli_jit_cargo)
+    target_link_options(stanli_shared PRIVATE
+      "LINKER:-load_hidden,$<TARGET_FILE:stanli_jit>")
+    set_property(TARGET stanli_shared APPEND PROPERTY LINK_DEPENDS
+      $<TARGET_FILE:stanli_jit>)
+  else()
+    target_link_libraries(stanli_shared PRIVATE stanli_jit)
+    if(NOT WIN32)
+      target_link_options(stanli_shared PRIVATE
+        "LINKER:--exclude-libs,$<TARGET_FILE_NAME:stanli_jit>")
+    endif()
+  endif()
+  target_compile_definitions(stanli_shared PRIVATE STANLI_HAS_JIT=1)
+endif()
 
 # In-process stanc3: link the OCaml-compiled embed object
 # (tools/stanc_embed/build.sh produces deps/stanc3/embed/<key>/stanc_embed.o,
@@ -727,6 +942,13 @@ if(NOT EMSCRIPTEN)
   target_compile_definitions(stanli PUBLIC BRIDGESTAN_EXPORT=1)
 endif()
 target_link_libraries(stanli PUBLIC stanmath sundials)
+if(STANLI_ENABLE_JIT)
+  # PRIVATE: consumers get the archive on their link line (CMake carries a
+  # static library's private links as link-only), but not its include path
+  # or the definition, so toggling the JIT does not recompile every test.
+  target_link_libraries(stanli PRIVATE stanli_jit)
+  target_compile_definitions(stanli PRIVATE STANLI_HAS_JIT=1)
+endif()
 if(NOT EMSCRIPTEN)
   # ${CMAKE_DL_LIBS}: the embedded OCaml runtime uses dlopen. Not under
   # Emscripten, whose libc already carries it.
@@ -770,6 +992,9 @@ if(STANLI_SHARED_TEST_RUNTIME AND NOT STANLI_SANITIZE AND
   if(APPLE)
     target_link_options(stanli_test_runtime PRIVATE
                         -Wl,-undefined,dynamic_lookup)
+  endif()
+  if(STANLI_ENABLE_JIT)
+    target_link_libraries(stanli_test_runtime PRIVATE stanli_jit)
   endif()
   set(STANLI_TEST_RUNTIME_TARGET stanli_test_runtime)
 endif()
@@ -1163,6 +1388,15 @@ add_executable(bench_grad tools/bench_grad.cpp
 add_executable(test_benchmark_timer tests/test_benchmark_timer.cpp)
 target_compile_options(test_benchmark_timer PRIVATE -ffp-contract=off)
 add_test(NAME test_benchmark_timer COMMAND test_benchmark_timer)
+if(STANLI_ENABLE_JIT)
+  # Self-contained: the JIT crate's C ABI only, no Stan runtime. No FP
+  # contraction, so the scalar GLM reference rounds like the JIT, which never
+  # fuses a multiply-add.
+  add_executable(test_stanli_jit tests/test_stanli_jit.cpp)
+  target_link_libraries(test_stanli_jit PRIVATE stanli_jit)
+  target_compile_options(test_stanli_jit PRIVATE -ffp-contract=off)
+  add_test(NAME test_stanli_jit COMMAND test_stanli_jit)
+endif()
 target_link_libraries(bench_grad PRIVATE stanli)
 add_dependencies(bench_grad stanli_mir_fixtures)
 add_executable(bench_mir_decode tools/bench_mir_decode.cpp
@@ -1576,7 +1810,7 @@ set(STANLI_TESTS
   test_partition
   test_solve test_solve_forwards test_solve_reuse test_cross_path
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture test_island
-  test_stanlir test_stanlir_lower
+  test_stanlir test_stanlir_lower test_stanlir_loops
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_reduce_sum
@@ -2114,6 +2348,7 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS
   test_structured_loop ${STANLI_STRUCTURED_LARGE_TESTS}
   test_constfold test_collapse test_cse test_fast_math
   test_partition test_solve_reuse test_cross_path test_write_array
+  test_stanlir_loops
   test_island test_odevariadic test_algebra test_brmsmono
   test_wa_parallel_switches test_pass_dump_switches
   test_prep_profile_reroll_dispositions test_write_array_semantics

@@ -418,13 +418,14 @@ cannot fold such a chain of dependent steps. In a graph that large, each
 unrolled operation also costs about three times more per draw than in a small
 graph. For covid19imperial, the generated quantities go from 587,557
 operations to 45,581. Preparation is 5.5x faster, peak memory is 3.6x lower,
-and draws are 2.6x faster. The first draw records the loops and takes about
-50 ms.
+and draws are 2.6x faster. These numbers were measured with the loop engine
+that recorded and replayed the loop body, which stanli used until 2026-12.
 
 `log_prob` keeps such a loop too once the graph is very large. Each unrolled
 operation costs about 6 ns per gradient in a small graph and about 15 ns once
-the graph passes a million operations, while a retained loop replays each
-instruction for about 10 ns. stanli unrolls the loop first and counts what it
+the graph passes a million operations, while a retained loop replayed each
+instruction for about 10 ns with the engine that these thresholds were
+measured with. stanli unrolls the loop first and counts what it
 added. It keeps the loop instead when the graph then holds at least 524,288
 operations, the loop added at least 16,384 of them, and it added at least 32
 per trip. The loop must also carry a value between iterations and must not
@@ -433,34 +434,35 @@ may need that count for its size. An array that each iteration overwrites in
 full before reading it, such as the per-component terms of a mixture, does
 not count as a carried value.
 
-A retained loop keeps its own tape. stanli decides at compile time how to
-store each kernel call in the body:
+A retained loop runs as a StanLIR program. The first time the loop op runs,
+stanli lowers its body tree into a StanLIR function. Each kernel call stays a
+kernel call. Sequences, branches and loops become structured regions, and a
+`break` or `continue` becomes a flag that the loop carries. A scalar add,
+subtraction, multiplication, negation, comparison or select that runs the
+built-in kernel becomes StanLIR arithmetic. StanLIR's reverse-mode pass then
+builds two programs from the function: a forward program that also saves
+what the reverse pass needs, and the reverse program. stanli's interpreter
+runs both.
 
-- A call whose result does not feed a reverse pass writes into one fixed
-  cell.
-- A call whose result does feed a reverse pass appends its operands and
-  scratch to an arena that grows.
-- An indexed write into a container that the loop owns changes it in place.
-  stanli logs the old value so that the reverse pass can undo the write.
-- A call whose inputs no iteration writes runs once each time the loop
-  starts.
-
-stanli records the first evaluation. Every kernel call, in-place write and
-container read goes into a stream. A call whose inputs are all data is
-evaluated once and kept as a constant. A condition that depends only on data
-leaves nothing in the stream. On ctsem, 97% of the kernel calls were data
-bookkeeping. stanli then replays the frozen stream forward and backward,
-without walking the tree.
-
-During recording, some branches, loop conditions and indexes depend on a
-parameter. Each of these gets a guard that holds the value it took. During
-replay, stanli checks each guard when it reaches it. At the first mismatch,
-stanli discards the stream and records again. `write_array` replays the same
-loops forward only. stanli stores large recordings as numerical frames, one
-per iteration.
+Much of the work in such a loop is data bookkeeping that the parameters never
+change. On ctsem, 97% of the kernel calls were. Before it builds the
+programs, stanli works out which slots hold values that depend only on data
+at each point of the body. A kernel call whose inputs all depend only on
+data is computed ahead. stanli runs this data-only part of the body once
+and records each value at the points where the rest of the body reads it.
+The loop program then reads the values back from a table, in the same order,
+instead of making the calls again. A value that is the same at every visit
+becomes a constant instead. When at least a quarter of a loop's trips
+do no work at run time, the table also lists the trips that do, and the loop
+program runs only those. A `while` whose guard depends only on data runs the
+same way. A loop with `break` or `continue`, and a branch or loop that a
+parameter controls, run as written, and the calls inside them are not
+computed ahead. stanli rebuilds the table when the data
+changes. It runs the loop without a table when the data-only part throws,
+or when the table would need more than 64 MB. `write_array` runs the same
+kind of program forward only.
 [`OPTIMIZATIONS.md`](../runtime/src/OPTIMIZATIONS.md#retained-loops)
-describes how the frames work, the specializations made during recording,
-their switches and the ctsem measurements.
+describes the table pass, its switches and the measurements.
 
 ## Measured behavior and limits
 

@@ -244,22 +244,24 @@ inline const std::vector<Config>& configs() {
       // exact is every execution choice inside a retained loop, so those
       // compare against the forced one.
       {"structured_forced",
-       {"STANLI_STRUCTURED_LOOPS=1", "STANLI_STRUCTURED_FRAMES=1",
-        "STANLI_STRUCTURED_LOOP_DIAGNOSTICS"},
+       {"STANLI_STRUCTURED_LOOPS=1", "STANLI_STRUCTURED_LOOP_DIAGNOSTICS"},
        Requires::Nothing,
        ""},
-      {"structured_no_memo",
-       {"STANLI_STRUCTURED_LOOPS=1", "STANLI_STRUCTURED_FRAMES=1",
-        "STANLI_STRUCTURED_LOOP_DIAGNOSTICS", "STANLI_NO_DATA_LOOP_MEMO"},
+      // The loop's data-only table pass reads values that it computed
+      // ahead; without it every call runs at run time.
+      {"structured_no_tables",
+       {"STANLI_STRUCTURED_LOOPS=1", "STANLI_STRUCTURED_LOOP_DIAGNOSTICS",
+        "STANLI_NO_LOOP_TABLES"},
        Requires::Nothing,
        "structured_forced"},
+      // Every body call as a kernel call: no tables and no native scalar
+      // arithmetic, comparisons or selects. It compares against the run
+      // without tables, so that its changes come from the native switch.
       {"structured_plain",
-       {"STANLI_STRUCTURED_LOOPS=1", "STANLI_STRUCTURED_FRAMES=0",
-        "STANLI_NO_STRUCTURED_REPLAY", "STANLI_STRUCTURED_COMPILED_RECORDING=0",
-        "STANLI_NO_STRUCTURED_FRAME_INSTANCE",
-        "STANLI_NO_STRUCTURED_CELL_CONSTANTS"},
+       {"STANLI_STRUCTURED_LOOPS=1", "STANLI_STRUCTURED_LOOP_DIAGNOSTICS",
+        "STANLI_NO_LOOP_TABLES", "STANLI_NO_LOOP_NATIVE_SCALARS"},
        Requires::Nothing,
-       "structured_forced"},
+       "structured_no_tables"},
   };
   return c;
 }
@@ -308,9 +310,10 @@ struct Paths {
   int region_maps = 0;
   int loops = 0;
   // The structured-loop diagnostics of every evaluation, hashed, and the
-  // data-loop memo hits they report; zero unless the config turns them on.
+  // body calls that the loops' table pass computed ahead; zero unless the
+  // config turns diagnostics on.
   uint64_t diagnostics = 0;
-  int64_t memo_hits = 0;
+  int64_t table_calls = 0;
   int islands = 0;
   // Necessity islands are not distinguishable from carved ones on the
   // island itself, so the split is derived: it is what survives
@@ -508,7 +511,7 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
     r.check = at([](int64_t i) { return check_point(i, 0); });
     r.has_check = true;
   }
-  r.paths.memo_hits = diagnostics.sum("memo_hits=");
+  r.paths.table_calls = diagnostics.sum("data_only_calls=");
   r.paths.diagnostics = fnv1a(diagnostics.text());
   if (!r.evaluated) return r;
 

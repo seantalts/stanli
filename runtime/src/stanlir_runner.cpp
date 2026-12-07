@@ -1,7 +1,10 @@
 // StanLirRunner and the interpreter backend (stanlir_runner.hpp).
 #include <stanli/stanlir_runner.hpp>
 
+#include <stanli/stanlir_jit_runner.hpp>
+
 #include <atomic>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -24,18 +27,125 @@ namespace {
 
 std::atomic<NativeBackendFactory> g_native_factory{nullptr};
 
+// The runs of a program after which StanLirRunner compiles it under
+// JitMode::Auto (every program compiles on its first run under
+// JitMode::Force). A solver calls its callback hundreds of times in the
+// first gradient, so a callback compiles on its first run. A region map
+// runs a whole loop per call, and an island runs once per gradient; both
+// wait a few runs so that a block that runs once (transformed data, a
+// one-off log density) never pays for a compile. The count is per program
+// and never depends on timing, and both paths give the same bits.
+uint32_t compile_after_runs(ProgramKind kind, const JitPolicy& policy) {
+  if (policy.mode == JitMode::Force) return 1;
+  switch (kind) {
+    case ProgramKind::Callback:
+      return 1;
+    case ProgramKind::RegionMap:
+      return 4;
+    case ProgramKind::Island:
+    case ProgramKind::Function:
+      break;
+  }
+  return policy.min_runs;
+}
+
+const char* kind_name(ProgramKind kind) {
+  switch (kind) {
+    case ProgramKind::Island:
+      return "island";
+    case ProgramKind::Callback:
+      return "callback";
+    case ProgramKind::RegionMap:
+      return "region_map";
+    case ProgramKind::Function:
+      break;
+  }
+  return "function";
+}
+
+// A program's compiled code, made once at the program's
+// compile_after_runs()-th run and shared by every runner of the program
+// (chains, solver copies, reduce_sum workers), possibly on other threads.
+// It lives in StanLirProgram::native_code.
+struct JitSlot {
+  JitPolicy policy;
+  uint32_t after = 1;
+  std::mutex mu;
+  std::atomic<int64_t> runs{0};
+  std::atomic<bool> done{false};
+  std::shared_ptr<const JitRunner> jit;  // set under mu before done
+
+  // Counts a run and compiles at the threshold. A thread that finds
+  // another one compiling keeps interpreting.
+  std::shared_ptr<const JitRunner> on_run(const StanLirProgram& p) {
+    if (done.load(std::memory_order_acquire)) return jit;
+    if (runs.fetch_add(1, std::memory_order_relaxed) + 1 < (int64_t)after)
+      return nullptr;
+    std::unique_lock<std::mutex> lock(mu, std::try_to_lock);
+    if (!lock.owns_lock()) return nullptr;
+    if (!done.load(std::memory_order_relaxed)) {
+      JitEntries e;
+      e.fwd = p.ad.fwd_fn;
+      e.bwd = p.ad.bwd_fn;
+      e.write_array = p.wa_fn;
+      // The crate ignores a function's role, so the plain function takes
+      // the remaining slot.
+      e.jvp = p.plain_fn;
+      try {
+        jit = JitRunner::compile(*p.module, e, policy,
+                                 std::string("stanlir ") + kind_name(p.kind));
+      } catch (...) {
+        jit = nullptr;  // out of memory: keep interpreting
+      }
+      if (jit && !jit->compiled()) jit = nullptr;
+      done.store(true, std::memory_order_release);
+    }
+    return jit;
+  }
+};
+
+// The program's slot, made with the policy of the environment when its
+// first runner is built; null when the JIT is off.
+std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  if (!program.native_code) {
+    auto slot = std::make_shared<JitSlot>();
+    slot->policy.apply_env();
+    if (slot->policy.mode == JitMode::Off || !jit_compiled_in()) {
+      // Remember the decision: an empty slot that never compiles.
+      slot->done.store(true, std::memory_order_relaxed);
+      if (slot->policy.mode == JitMode::Off && slot->policy.stats)
+        (void)JitRunner::compile(
+            *program.module, JitEntries{}, slot->policy,
+            std::string("stanlir ") + kind_name(program.kind));
+    }
+    // Every module compiles whatever its size: the run count decides.
+    slot->policy.min_ops = 1;
+    slot->policy.loop_min_ops = 1;
+    slot->after = compile_after_runs(program.kind, slot->policy);
+    program.native_code = std::static_pointer_cast<const void>(slot);
+  }
+  return std::const_pointer_cast<JitSlot>(
+      std::static_pointer_cast<const JitSlot>(program.native_code));
+}
+
 class InterpBackend final : public RunnerBackend {
  public:
-  explicit InterpBackend(std::shared_ptr<const StanLirProgram> program)
+  InterpBackend(std::shared_ptr<const StanLirProgram> program, bool jit)
       : program_(std::move(program)),
         interp_(*program_->module, program_->ad, program_->plain_fn,
-                program_->wa_fn) {}
+                program_->wa_fn),
+        slot_(jit ? jit_slot(*program_) : nullptr) {}
 
-  Engine engine() const override { return Engine::Interp; }
+  Engine engine() const override {
+    return interp_.jit() ? Engine::Native : Engine::Interp;
+  }
 
   double forward(const double* in, double* out) override {
     if (program_->ad.fwd_fn == kNone)
       throw std::logic_error("StanLIR: the program has no gradient function");
+    on_run();
     const double lp = interp_.forward(in);
     if (out) interp_.read_results(program_->ad.fwd_fn, out);
     return lp;
@@ -61,12 +171,14 @@ class InterpBackend final : public RunnerBackend {
         program_->plain_fn != kNone ? program_->plain_fn : program_->ad.fwd_fn;
     if (fn == kNone)
       throw std::logic_error("StanLIR: the program has no value function");
+    on_run();
     const double lp = interp_.forward_double(in);
     if (out) interp_.read_results(fn, out);
     return lp;
   }
 
   void write_array(const double* in, double* out, WaRng* rng) override {
+    on_run();
     interp_.write_array(in, out, rng);
   }
 
@@ -75,8 +187,18 @@ class InterpBackend final : public RunnerBackend {
   }
 
  private:
+  // Counts a run of the program, and attaches its compiled code once there
+  // is some. Reverse sweeps follow a forward, so only forwards count.
+  void on_run() {
+    if (!slot_) return;
+    if (std::shared_ptr<const JitRunner> code = slot_->on_run(*program_))
+      interp_.set_jit(std::move(code));
+    if (slot_->done.load(std::memory_order_acquire)) slot_.reset();
+  }
+
   std::shared_ptr<const StanLirProgram> program_;
   InterpRunner interp_;
+  std::shared_ptr<JitSlot> slot_;
 };
 
 }  // namespace
@@ -91,7 +213,7 @@ NativeBackendFactory native_backend_factory() {
 
 std::unique_ptr<RunnerBackend> make_interp_backend(
     std::shared_ptr<const StanLirProgram> program) {
-  return std::make_unique<InterpBackend>(std::move(program));
+  return std::make_unique<InterpBackend>(std::move(program), false);
 }
 
 StanLirRunner::StanLirRunner(std::shared_ptr<const StanLirProgram> program,
@@ -102,7 +224,10 @@ StanLirRunner::StanLirRunner(std::shared_ptr<const StanLirProgram> program,
   if (allow_native)
     if (const NativeBackendFactory factory = native_backend_factory())
       backend_ = factory(program_);
-  if (!backend_) backend_ = make_interp_backend(program_);
+  // The default: the interpreter, which runs the program's Cranelift code
+  // once the program has compiled (JitRunner).
+  if (!backend_)
+    backend_ = std::make_unique<InterpBackend>(program_, allow_native);
 }
 
 void StanLirRunner::callback_jacobian(const double* in, double* out,
