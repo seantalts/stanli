@@ -22,7 +22,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/executor_pool.hpp>
 #include <stanli/nuts.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 #include <stanli/whiten.hpp>
 
 #include <atomic>
@@ -407,8 +407,7 @@ void test_constrain_interp() {
   bs_rng_destruct(b);
   bs_model_destruct(m);
 
-  // A runtime RNG outcome cannot become categorical's compile-time integer
-  // payload, so the whole section uses WaInterp; the categorical call must
+  // A runtime RNG outcome reaches categorical at run time; the call must
   // remain available through BridgeStan.
   const std::string categorical = categorical_write_array_mir(
       slurp("tests/fixtures/cat.mir"), "categorical_logit_lpmf", false, false,

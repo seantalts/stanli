@@ -913,10 +913,16 @@ medians, not the later full-corpus warmed means of 0.121131 ms (11.04x CmdStan)
 and 0.070870 ms (10.75x CmdStan) after lane partitioning in
 `docs/internal/artifacts/corpus-bench.tsv`.
 
-## Compiled scalar generated-quantities RNGs (`rng.cpp`, `wa_interp.cpp`)
+## Compiled scalar generated-quantities RNGs (`rng.cpp`, `rng_draw.cpp`)
+
+Since M5C.1b, write_array has no interpreter. The per-draw interpreter
+that this section and the ones after it compare against is deleted. Each top-level generated-quantities statement lowers to graph ops
+or to one StanLIR region, and a statement that does neither makes
+compile_model refuse the model. The RNG helpers that both paths shared now
+live in `rng_draw.hpp`.
 
 The write-array graph used to stop at every RNG call. Drivers then selected
-`WaInterp`, which starts the whole section from statement zero for every saved
+the per-draw interpreter, which starts the whole section from statement zero for every saved
 draw; even a late scalar draw therefore reinterpreted constrained parameters,
 transformed parameters, and all earlier generated quantities.
 
@@ -943,7 +949,8 @@ below admits that value only as a checked flat-array/vector index or a branch
 input inside a StanLIR program; loop bounds, shapes, integer
 division, and other dynamic-integer operations still refuse lowering.
 
-An exact census of the 24 corpus models that previously used `WaInterp` moved
+An exact census of the 24 corpus models that previously used the per-draw
+interpreter moved
 12 to the graph in this tranche: `GLMM1_model`, both `covid19imperial` models, both `dogs`
 models, `hierarchical_gp`, `lotka_volterra`, `one_comp_mm_elim_abs`, `M0_model`,
 `Mb_model`, `Rate_4_model`, and `Rate_5_model`. The other 12 remained
@@ -1015,7 +1022,7 @@ parameters: `Mtbh_model` is within two ULP and `Mth_model` within one, while the
 compiled graph is closer to live CmdStan at the shared point. These are
 targeted medians; the committed full-corpus timing table remains unchanged.
 
-## Compiled categorical generated-quantities RNG (`rng.cpp`, `wa_interp.cpp`)
+## Compiled categorical generated-quantities RNG (`rng.cpp`, `rng_draw.cpp`)
 
 `categorical_rng` is the first graph-native RNG with a nonscalar argument but a
 scalar result. It reuses `OP_RNG`: the scalar-family variants retain their
@@ -1028,7 +1035,8 @@ The lowering gate is deliberately exact: write-array only, one `UVector`
 argument, and one `UInt` result. It marks the result initialized but does not
 infer the valid `[1, K]` interval, avoiding any expansion of integer range
 proofs. `Survey_model` therefore completed its graph first; at that stage
-`iohmm_reg` passed the categorical call and still selected `WaInterp` at its
+`iohmm_reg` passed the categorical call and still selected the per-draw
+interpreter at its
 dynamic index. The later checked-index surface below completes it without
 changing categorical lowering.
 
@@ -1074,7 +1082,8 @@ the same address-independent grouping that the pinned Stan Math
 implementation applies to an owning Eigen value, while retaining its
 empty-real results: positive infinity for `min` and negative infinity for
 `max`. An argument whose grouping is not known, and any other call that
-the lowering cannot place, remain in `WaInterp`.
+the lowering cannot place, make compile_model refuse the model, because
+write_array has had no interpreter since M5C.1b.
 
 The opcode carries the `kVariantGrouped` trait, because its variant bits pick
 the reduction grouping. That excludes it from reroll matching, CSE, collapse,
@@ -1086,7 +1095,7 @@ covariance-form multivariate-normal tranche below advances the census to
 19 / 5, and runtime control finishes it at 24 / 0. All 24 census models and all
 119 compiling corpus models retained
 complete rows. Its 1,218-op graph contains exactly one length-10 min opcode and
-one length-10 max opcode, and writes 384 columns. Graph and `WaInterp` output
+one length-10 max opcode, and writes 384 columns. Graph and per-draw interpreter output
 was bitwise exact for all 1,536/1,536 compared values, and the same-input pinned
 Stan Math oracle matched 8/8 cases.
 Against 1,200 stored CmdStan values, the worst difference was 4.44e-16, or
@@ -1099,7 +1108,7 @@ from 4107.375 to 5291.959 us, a 1184.584 us setup increase that amortizes after
 `docs/internal/artifacts/corpus-bench.tsv` or the generated full-corpus table in
 `docs/benchmarks.md`.
 
-## Compiled covariance-form multivariate-normal RNG (`rng.cpp`, `wa_interp.cpp`)
+## Compiled covariance-form multivariate-normal RNG (`rng.cpp`, `rng_draw.cpp`)
 
 The vector-result `multi_normal_rng(vector, matrix)` write-array surface reuses
 `OP_RNG` rather than adding a second effect vocabulary. Its variant reads a
@@ -1107,7 +1116,7 @@ length-`K` mean and a column-major `K` by `K` covariance, and writes a
 length-`K` vector. Lowering admits only an exact non-array `UVector` result,
 one non-array `UVector` mean, and one square `UMatrix` covariance whose known
 dimensions match. Row-vector/array overloads and mismatched or unknown shapes
-still select `WaInterp`. Single-vector square `multi_normal_cholesky_rng`
+are refused at compile time. Single-vector square `multi_normal_cholesky_rng`
 now uses the same compiled route; see the
 [remaining RNG coverage follow-up](../../notes/execution/2026-09-28-vector-rng-implementation.md).
 
@@ -2053,7 +2062,6 @@ Lowering policy and write_array:
 | `STANLI_BOUNDED_SPECIALIZATION` | unset or `1`: for a model with a loop whose branch or `while` condition is not data-only, first try a second lowering with retained loops turned off, and use it when it succeeds; any other value skips the attempt | `lower.cpp` |
 | `STANLI_PARALLEL_WA` | lower `write_array` beside the log density: `auto` or empty is the default, `1` or `force` always uses a second thread, any other value lowers them one after the other; `CompileOptions::parallel_write_array` does this in every build | `lower.cpp` |
 | `STANLI_SHARE_WRITE_ARRAY` | with several chains, `1` shares one `write_array` graph's storage across them and any other value copies it; unset shares when copying would cost 1 GiB or more | `executor.cpp` |
-| `STANLI_WA_FORCE_INTERP` | attach the per-draw interpreter to a model whose graph covers `write_array`; for the cross-path harness only, because drivers prefer the interpreter when it is there | `lower.cpp` |
 | `STANLI_NO_INTERPRETER` | refuse a model that has a part without a compiled path; acts when the value is nonempty and not `0` | `lower.cpp` |
 | `STANLI_ISA` | `avx2` runs the AVX2 copies of the matrix kernels on x86-64; unset uses the baseline copies | `isa_dispatch.cpp` |
 
@@ -2233,7 +2241,7 @@ headline historical measurements follow:
   next refresh.
 - **Compiled categorical generated-quantities RNGs** extend the same
   scalar-result `OP_RNG` path to `categorical_rng(vector)`. The graph and
-  `WaInterp` each copy their materialized probability vector into one shared
+  the per-draw interpreter each copied their materialized probability vector into one shared
   helper and call the pinned Stan Math implementation, preserving its simplex
   validation order, one-based int result, and exact caller-owned stream
   consumption. Lowering marks the int initialized but deliberately does not
@@ -2267,7 +2275,7 @@ headline historical measurements follow:
   it with the same address-independent grouping that pinned Stan Math uses for
   an owning Eigen value. Empty-real results are preserved: `min` is positive
   infinity and `max` is negative infinity. Arrays, matrices, indexed views,
-  expressions, and UDF calls still select `WaInterp`.
+  expressions, and UDF calls are refused at compile time.
   The opcode is excluded from reroll matching and interpreter islands by its
   `kVariantGrouped` trait.
 
@@ -2277,7 +2285,7 @@ headline historical measurements follow:
   runtime-control tranche completes it at 24 / 0. All 24 census models and all
   119 compiling corpus models retained complete rows. Its 1,218-op graph
   contains exactly one length-10 min opcode
-  and one length-10 max opcode, and writes 384 columns. Graph and `WaInterp` matched
+  and one length-10 max opcode, and writes 384 columns. Graph and the per-draw interpreter matched
   bitwise for all 1,536/1,536 compared values; the same-input pinned Stan Math
   check matched 8/8 cases.
   Against 1,200 stored CmdStan values, the worst difference was 4.44e-16, or
@@ -2292,7 +2300,7 @@ headline historical measurements follow:
 - **Compiled covariance-form multivariate-normal RNGs** extend `OP_RNG` to
   the audited `multi_normal_rng(vector, matrix) -> vector` write-array surface.
   The mean length and square covariance shape are fixed by lowering, and both
-  the graph and `WaInterp` copy their column-major inputs into the same owning
+  the graph and the per-draw interpreter copied their column-major inputs into the same owning
   Eigen values before calling pinned Stan Math. This preserves its finite,
   symmetry, and positive-definiteness validation order and its exact normal
   draw schedule. Array overloads, non-square or mismatched shapes, and

@@ -607,8 +607,7 @@ IntRange Lowering::prove_runtime_int_extrema(const mir::Expr& e,
          e.raw);
   // Stan Math raises for an empty integer container; the forward graph
   // kernel cannot reproduce that exception at execution time.
-  if (len == 0)
-    fail("min/max over an empty int array stays on WaInterp", e.raw);
+  if (len == 0) fail("min/max over an empty int array is not supported", e.raw);
   if (value.si.param_free)
     fail("min/max needs a runtime-produced int array", e.raw);
   const auto initialized = int_initialized_prefix.find(value.slot);

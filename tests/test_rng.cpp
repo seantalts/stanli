@@ -1,5 +1,5 @@
-// RNG lowering: the compiled graph, the MIR interpreter and a direct Stan
-// Math call on the same generator must produce the same draw bytes, the same
+// RNG lowering: the compiled graph and a direct Stan Math call on the same
+// generator must produce the same draw bytes, the same
 // rejection class and message, and leave the stream in the same place, for
 // scalar, vector and container families.
 #include "expect.hpp"
@@ -7,7 +7,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/execution_report.hpp>
 #include <stanli/mir_decode.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 #include <stan/math.hpp>
 
 #include <cmath>
@@ -19,7 +19,6 @@
 
 namespace {
 using namespace stanli;
-using Env = std::map<std::string, DataMap::Entry>;
 
 void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error(what);
@@ -45,19 +44,6 @@ bool same(const std::vector<double>& a, const std::vector<double>& b) {
          (a.empty() ||
           std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
 }
-void emit_everything(Env& env) {
-  for (const char* flag :
-       {"emit_transformed_parameters__", "emit_generated_quantities__"}) {
-    env[flag].is_int = true;
-    env[flag].i = {1};
-    env[flag].r = {1};
-  }
-}
-void set_int(Env& env, const char* name, int value) {
-  env[name].is_int = true;
-  env[name].i = {value};
-  env[name].r = {double(value)};
-}
 std::vector<double> row_of(const Executor& graph, const CompiledModel& cm) {
   std::vector<double> row;
   for (const auto& col : cm.write_array->columns)
@@ -74,9 +60,6 @@ std::vector<double> run_graph_only(Executor& graph, const CompiledModel& cm,
   graph.run_forward_only(EvalState{&rng});
   trace.check();
   return row_of(graph, cm);
-}
-std::shared_ptr<mir::Program> program_of(const std::string& text) {
-  return std::make_shared<mir::Program>(stanli::decode_program(text));
 }
 
 double scalar_upstream(int family, double a, double b, WaRng& stream) {
@@ -112,8 +95,7 @@ double scalar_upstream(int family, double a, double b, WaRng& stream) {
 void scalar_container_guard() {
   auto container = compile_model(
       slurp("tests/fixtures/gq_scalar_rng_container_guard.mir"), DataMap{});
-  require(container.write_array && !container.write_array->interp,
-          "container RNG fell back");
+  require(container.write_array.has_value(), "container RNG has no output");
   Executor container_graph(std::move(container.write_array->graph));
   container.write_array->bind(container_graph);
   container_graph.params_data()[0] = 0.1;
@@ -135,12 +117,7 @@ void scalar_family(int family, int region) {
       DataMap::from_json("{\"family\":" + std::to_string(family) +
                          ",\"region\":" + std::to_string(region) + "}");
   auto cm = compile_model(text, data);
-  if (cm.write_array && cm.write_array->interp)
-    std::fprintf(stderr, "family %d region %d: %s\n", family, region,
-                 cm.write_array->truncated.value_or("").c_str());
-  require(
-      cm.write_array && !cm.write_array->interp && !cm.write_array->truncated,
-      "scalar RNG fell back during lowering");
+  require(cm.write_array.has_value(), "scalar RNG has no output");
   const auto manifest = execution_report(cm);
   require(manifest.find("OP_RNG") != std::string::npos, "missing selected RNG");
   if (region)
@@ -148,20 +125,12 @@ void scalar_family(int family, int region) {
             "runtime loop did not select a StanLIR region");
   Executor graph(std::move(cm.write_array->graph));
   cm.write_array->bind(graph);
-  Env env;
-  set_int(env, "family", family);
-  set_int(env, "region", region);
-  emit_everything(env);
-  WaInterp interp(program_of(text), env);
-  Env params;
   double a = 2.3, b = 1.7;
   const auto set = [&](double aa, double bb) {
     a = aa;
     b = bb;
     graph.params_data()[0] = a;
     graph.params_data()[1] = b;
-    params["a"].r = {a};
-    params["b"].r = {b};
   };
   set(a, b);
   const auto compiled = [&](WaRng& rng) {
@@ -174,15 +143,12 @@ void scalar_family(int family, int region) {
     return std::vector<double>{a, b, before, draw, after};
   };
   for (unsigned chain : {0u, 3u}) {
-    WaRng gr(1234, chain), ir(1234, chain), dr(1234, chain);
+    WaRng gr(1234, chain), dr(1234, chain);
     for (int i = 0; i < 12; ++i) {
       set(0.8 + i * 0.2, 1.7);
       auto got = compiled(gr);
-      require(same(got, interp.eval(params, ir)),
-              "compiled/interpreted draw bytes differ");
       require(same(got, direct(dr)), "compiled/upstream draw bytes differ");
-      require(gr.gen() == ir.gen() && gr.gen() == dr.gen(),
-              "RNG continuation differs");
+      require(gr.gen() == dr.gen(), "RNG continuation differs");
     }
   }
   // Invalid parameters include nonfinite inputs and each family's domain.
@@ -197,20 +163,16 @@ void scalar_family(int family, int region) {
                     {2.3, nan},
                     {0, 0}}) {
     set(pair.first, pair.second);
-    WaRng gr(781), ir(781), dr(781);
+    WaRng gr(781), dr(781);
     const auto ge = failure([&] { compiled(gr); });
-    const auto ie = failure([&] { interp.eval(params, ir); });
     const auto de = failure([&] { direct(dr); });
-    require(ge == ie && ge == de, "RNG rejection class/message differs");
-    require(gr.gen() == ir.gen() && gr.gen() == dr.gen(),
-            "rejection stream differs");
+    require(ge == de, "RNG rejection class/message differs");
+    require(gr.gen() == dr.gen(), "rejection stream differs");
     set(2.3, 1.7);
     const auto recovered = compiled(gr);
-    require(
-        same(recovered, interp.eval(params, ir)) && same(recovered, direct(dr)),
-        "recovery after rejected draw differs");
-    require(gr.gen() == ir.gen() && gr.gen() == dr.gen(),
-            "recovery stream differs");
+    require(same(recovered, direct(dr)),
+            "recovery after rejected draw differs");
+    require(gr.gen() == dr.gen(), "recovery stream differs");
   }
 }
 
@@ -244,12 +206,7 @@ void vector_family(int family, int region, int n) {
                                        ",\"region\":" + std::to_string(region) +
                                        ",\"N\":" + std::to_string(n) + "}");
   auto cm = compile_model(text, data);
-  if (cm.write_array && cm.write_array->interp)
-    std::fprintf(stderr, "family %d region %d: %s\n", family, region,
-                 cm.write_array->truncated.value_or("").c_str());
-  require(
-      cm.write_array && !cm.write_array->interp && !cm.write_array->truncated,
-      "vector RNG fell back during lowering");
+  require(cm.write_array.has_value(), "vector RNG has no output");
   const auto manifest = execution_report(cm);
   require(manifest.find("OP_RNG") != std::string::npos, "missing selected RNG");
   if (region)
@@ -257,22 +214,11 @@ void vector_family(int family, int region, int n) {
             "runtime loop did not select a StanLIR region");
   Executor graph(std::move(cm.write_array->graph));
   cm.write_array->bind(graph);
-  Env env;
-  set_int(env, "family", family);
-  set_int(env, "region", region);
-  set_int(env, "N", n);
-  emit_everything(env);
-  WaInterp interp(program_of(text), env);
-  Env params;
   Eigen::VectorXd p(n);
   Eigen::MatrixXd L(n, n);
   const auto set = [&] {
     for (int i = 0; i < n; ++i) graph.params_data()[i] = p[i];
     for (int i = 0; i < n * n; ++i) graph.params_data()[n + i] = L.data()[i];
-    params["p"].r.assign(p.data(), p.data() + n);
-    params["p"].dims = {n};
-    params["L"].r.assign(L.data(), L.data() + n * n);
-    params["L"].dims = {n, n};
   };
   const auto valid = [&](int i) {
     p = Eigen::VectorXd::Constant(n, 1.0 / std::max(1, n));
@@ -298,21 +244,18 @@ void vector_family(int family, int region, int n) {
     return row;
   };
   for (unsigned chain : {0u, 3u}) {
-    WaRng gr(1234, chain), ir(1234, chain), dr(1234, chain);
+    WaRng gr(1234, chain), dr(1234, chain);
     for (int i = 0; i < 12; ++i) {
       valid(i);
-      std::vector<double> got, interpreted, expected;
+      std::vector<double> got, expected;
       auto ge = failure([&] { got = compiled(gr); });
-      auto ie = failure([&] { interpreted = interp.eval(params, ir); });
       auto de = failure([&] { expected = direct(dr); });
-      require(ge == ie && ge == de, "valid/empty exception differs");
+      require(ge == de, "valid/empty exception differs");
       if (family == 1 && n == 0)
         require(ge.kind == typeid(std::invalid_argument).name(),
                 "empty logit RNG must reject with invalid_argument");
-      require(same(got, interpreted), "compiled/interpreted draw bytes differ");
       require(same(got, expected), "compiled/upstream draw bytes differ");
-      require(gr.gen() == ir.gen() && gr.gen() == dr.gen(),
-              "RNG continuation differs");
+      require(gr.gen() == dr.gen(), "RNG continuation differs");
     }
   }
   // Invalid input must preserve both the consumed prefix and the absence of
@@ -329,29 +272,23 @@ void vector_family(int family, int region, int n) {
       else if (n > 1)
         L(0, 1) = 1;
       set();
-      WaRng gr(781), ir(781), dr(781);
-      std::vector<double> mutated_graph, mutated_interp, mutated_direct;
+      WaRng gr(781), dr(781);
+      std::vector<double> mutated_graph, mutated_direct;
       auto ge = failure([&] { mutated_graph = compiled(gr); });
-      auto ie = failure([&] { mutated_interp = interp.eval(params, ir); });
       auto de = failure([&] { mutated_direct = direct(dr); });
-      if (!(ge == ie && ge == de))
-        std::fprintf(stderr,
-                     "family %d region %d n %d mutation %d: %s / %s / %s\n",
+      if (!(ge == de))
+        std::fprintf(stderr, "family %d region %d n %d mutation %d: %s / %s\n",
                      family, region, n, mutation, ge.message.c_str(),
-                     ie.message.c_str(), de.message.c_str());
-      require(ge == ie && ge == de, "invalid-argument exception differs");
+                     de.message.c_str());
+      require(ge == de, "invalid-argument exception differs");
       if (ge.kind.empty())
-        require(same(mutated_graph, mutated_interp) &&
-                    same(mutated_graph, mutated_direct),
+        require(same(mutated_graph, mutated_direct),
                 "accepted mutation output bytes differ");
-      require(gr.gen() == ir.gen() && gr.gen() == dr.gen(),
-              "rejection stream differs");
+      require(gr.gen() == dr.gen(), "rejection stream differs");
       valid(0);
       const auto got = compiled(gr);
-      require(same(got, interp.eval(params, ir)) && same(got, direct(dr)),
-              "recovery row differs");
-      require(gr.gen() == ir.gen() && gr.gen() == dr.gen(),
-              "recovery stream differs");
+      require(same(got, direct(dr)), "recovery row differs");
+      require(gr.gen() == dr.gen(), "recovery stream differs");
     }
 }
 
@@ -359,19 +296,13 @@ void udf_effect(bool early_exits) {
   const auto text = slurp(early_exits ? "tests/fixtures/gq_function_exits.mir"
                                       : "tests/fixtures/gq_rng_udf_effect.mir");
   auto cm = compile_model(text, DataMap{});
-  require(cm.write_array && !cm.write_array->interp,
-          "UDF effect fixture did not compile");
-  Env env;
-  emit_everything(env);
-  WaInterp interp(program_of(text), env);
+  require(cm.write_array.has_value(), "UDF effect fixture has no output");
   Executor graph(std::move(cm.write_array->graph));
   cm.write_array->bind(graph);
   for (unsigned chain : {0u, 3u}) {
-    WaRng gr(1234, chain), ir(1234, chain), dr(1234, chain);
+    WaRng gr(1234, chain), dr(1234, chain);
     for (int i = 0; i < 12; ++i) {
       const double x = early_exits ? -1.1 + 0.2 * i : 0.1 * i;
-      Env params;
-      params["x"].r = {x};
       graph.params_data()[0] = x;
       std::vector<double> expected{x, stan::math::normal_rng(0, 1, dr.gen())};
       const double draw = !early_exits || x > 0
@@ -382,20 +313,15 @@ void udf_effect(bool early_exits) {
       expected.push_back(draw);
       if (early_exits) expected.push_back(1);  // exported loop counter
       expected.push_back(stan::math::normal_rng(0, 1, dr.gen()));
-      const auto interpreted = interp.eval(params, ir);
-      require(same(interpreted, expected),
-              "UDF interpreter argument evaluated more than once");
       require(same(run_graph_only(graph, cm, gr), expected),
               "UDF compiled argument evaluated more than once");
-      require(gr.gen() == ir.gen() && gr.gen() == dr.gen(),
-              "UDF argument stream differs");
+      require(gr.gen() == dr.gen(), "UDF argument stream differs");
     }
   }
 }
 
 void container_family(int family, int mode, int region, std::vector<double> a,
-                      std::vector<double> b, std::vector<int> counts,
-                      bool admitted = true) {
+                      std::vector<double> b, std::vector<int> counts) {
   const auto text = slurp("tests/fixtures/gq_container_rng_edges.mir");
   DataMap data;
   data.set_int("N", a.size());
@@ -411,21 +337,17 @@ void container_family(int family, int mode, int region, std::vector<double> a,
       " region=" + std::to_string(region) + " N=" + std::to_string(a.size()) +
       " M=" + std::to_string(b.size());
   require(cm.write_array.has_value(), label + ": missing output");
-  require(bool(cm.write_array->interp) != admitted,
-          label + ": unexpected admission: " +
-              cm.write_array->truncated.value_or(""));
-  if (admitted && region)
+  // Lengths that disagree make the call a compiled reject, which needs no
+  // region; every other call in the loop runs as a StanLIR region.
+  const bool lengths_disagree =
+      mode == 3 && (family == 1 ? counts.size() : a.size()) != b.size();
+  if (region && !lengths_disagree)
     require(execution_report(cm).find("\"value_engine\":\"stanlir\"") !=
                 std::string::npos,
             label + ": missing StanLIR region");
   Executor graph(std::move(cm.write_array->graph));
   cm.write_array->bind(graph);
   for (size_t k = 0; k < a.size(); ++k) graph.params_data()[k] = a[k];
-  DataMap params;
-  params.set_real_array("a", a);
-  auto env = data.entries();
-  emit_everything(env);
-  WaInterp interp(program_of(text), env);
   const auto direct = [&](WaRng& stream) {
     auto& g = stream.gen();
     std::vector<double> row = a;
@@ -457,27 +379,20 @@ void container_family(int family, int mode, int region, std::vector<double> a,
     return row;
   };
   const auto compiled = [&](WaRng& stream) {
-    if (!admitted)
-      return cm.write_array->interp->eval(params.entries(), stream);
     graph.run_forward_only(EvalState{&stream});
     return row_of(graph, cm);
   };
   for (unsigned seed : {1u, 432u, 1234u}) {
-    WaRng gr(seed), ir(seed), dr(seed);
+    WaRng gr(seed), dr(seed);
     for (int repeat = 0; repeat < 3; ++repeat) {
-      std::vector<double> actual, interpreted, expected;
+      std::vector<double> actual, expected;
       const auto ge = failure([&] { actual = compiled(gr); });
-      const auto ie =
-          failure([&] { interpreted = interp.eval(params.entries(), ir); });
       const auto de = failure([&] { expected = direct(dr); });
-      require(ge == de && ie == de,
-              label + ": rejection differs\ngraph: " + ge.str() +
-                  "\ninterp: " + ie.str() + "\nupstream: " + de.str());
+      require(ge == de, label + ": rejection differs\ngraph: " + ge.str() +
+                            "\nupstream: " + de.str());
       if (de.kind.empty())
-        require(same(actual, expected) && same(interpreted, expected),
-                label + ": output differs");
-      require(gr.gen() == dr.gen() && ir.gen() == dr.gen(),
-              label + ": stream differs after call");
+        require(same(actual, expected), label + ": output differs");
+      require(gr.gen() == dr.gen(), label + ": stream differs after call");
     }
   }
 }
@@ -497,10 +412,10 @@ void container_families() {
       container_family(family, 3, region, {1.3, -1}, {0.4, -1}, {7, -2});
       container_family(family, 3, region, {1.3, 1.7},
                        {0.4, std::numeric_limits<double>::quiet_NaN()}, {7, 9});
-      // Length-one containers do not broadcast. Refusal still reaches
-      // upstream validation through MIR, rather than silently accepting.
-      container_family(family, 3, region, {1.3}, {0.4, 0.7}, {7}, false);
-      container_family(family, 3, region, {}, {0.4}, {}, false);
+      // Length-one containers do not broadcast. The compiled section
+      // rejects the draw with Stan Math's own size check.
+      container_family(family, 3, region, {1.3}, {0.4, 0.7}, {7});
+      container_family(family, 3, region, {}, {0.4}, {});
     }
   }
 }

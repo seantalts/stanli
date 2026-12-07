@@ -42,7 +42,7 @@
 #include <stanli/nuts.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/rejection.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 #include <stanli/whiten.hpp>
 
 #include "build_id.hpp"
@@ -141,11 +141,10 @@ class bs_model {
     whiten->to_z(q.data(), out);
   }
 
-  // The write_array side: a second graph plus its own pool, or the
-  // per-draw interpreter for the sections the graph cannot express.
+  // The write_array side: a second, forward-only graph plus its own pool.
+  // Each lease owns its runner over the one shared StanLIR program.
   std::unique_ptr<stanli::Executor> wa_ex;
   std::unique_ptr<stanli::ExecutorPool> wa_pool;
-  std::shared_ptr<stanli::WaInterp> wa_interp;
 
   // Every CSV column in order, and where its three sections meet.
   // Everything before n_tp_start is a constrained parameter,
@@ -187,26 +186,12 @@ class bs_model {
   std::vector<double> full_row(const double* theta_unc,
                                stanli::WaRng* rng) const {
     std::vector<double> row;
-    if (wa_interp) {
-      auto lease = pool->acquire();
-      stanli::copy_doubles(lease->params_data(), theta_unc, lease->n_params());
-      lease->run_forward_only();
-      // The interpreter has no per-section switch: one eval produces the
-      // whole row, generated quantities included. A caller who asked for
-      // no generated quantities passes no stream, so the discarded draws
-      // come off a scratch one rather than off anybody's.
-      stanli::WaRng scratch(1);
-      // Safe to share one WaInterp between threads: its column discovery
-      // ran at construction, and eval keeps its per-draw state local.
-      return wa_interp->eval(cm.constrained_env(*lease),
-                             rng == nullptr ? scratch : *rng);
-    }
     stanli::ExecutorPool& p = wa_pool ? *wa_pool : *pool;
     auto lease = p.acquire();
     stanli::copy_doubles(lease->params_data(), theta_unc, lease->n_params());
-    // The compiled graph, like WaInterp above, always evaluates the complete
-    // row. Discarded generated quantities therefore draw from a scratch
-    // stream when the caller did not request them.
+    // The compiled graph always evaluates the complete row. Discarded generated
+    // quantities therefore draw from a scratch stream when the caller did not
+    // request them.
     stanli::WaRng scratch(1);
     lease->run_forward_only(stanli::EvalState{rng == nullptr ? &scratch : rng});
     for (const auto& c : cols) {
@@ -441,19 +426,9 @@ bs_model* model_from_data(
     }
     m->pool.reset(new stanli::ExecutorPool(*m->ex));
 
-    std::string probe_failure;
     if (m->cm.write_array) {
       auto& wa = *m->cm.write_array;
-      if (wa.interp) {
-        auto lease = m->pool->acquire();
-        if (stanli::probe_wa_columns(*wa.interp, m->cm, *lease,
-                                     probe_failure) >= 0) {
-          m->wa_interp = wa.interp;
-          m->cols = m->wa_interp->columns();
-          m->n_tp_start = m->wa_interp->n_tp_start();
-          m->n_gq_start = m->wa_interp->n_gq_start();
-        }
-      } else if (!wa.columns.empty()) {
+      if (!wa.columns.empty()) {
         m->wa_ex.reset(new stanli::Executor(std::move(wa.graph)));
         wa.bind(*m->wa_ex);
         wa.fills = {};
@@ -464,12 +439,8 @@ bs_model* model_from_data(
         m->n_gq_start = wa.n_gq_start;
       }
     }
-    stanli::report_execution_host("bridgestan", m->cm, m->wa_interp != nullptr,
-                                  m->wa_ex != nullptr, "parameters_only",
-                                  probe_failure);
-    if (!probe_failure.empty())
-      throw std::runtime_error(
-          stanli::interpreter_probe_error(m->cm, probe_failure));
+    stanli::report_execution_host("bridgestan", m->cm, m->wa_ex != nullptr,
+                                  "parameters_only");
     {
       const std::string note = stanli::interpreter_warning(m->cm);
       if (!note.empty()) stanli::emit_message(note);

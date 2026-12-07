@@ -1,4 +1,4 @@
-// multiply_lower_tri_self_transpose in a runtime-control region -> WaInterp.
+// multiply_lower_tri_self_transpose in a runtime-control region.
 data {
   int<lower=1> M;
 }

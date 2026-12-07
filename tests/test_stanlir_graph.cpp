@@ -23,7 +23,7 @@
 #include <stanli/stanlir_parfor.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/threading.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <algorithm>
 #include <atomic>

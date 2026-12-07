@@ -253,14 +253,11 @@ std::string execution_report(const CompiledModel& model,
   else {
     const auto& wa = *model.write_array;
     r.w.StartObject();
-    r.str("value_engine", wa.interp ? "mir_interpreter" : "bound_graph");
-    r.str("status", wa.interp ? "attached_unprobed" : "lowered");
-    r.str("refusal", wa.truncated.value_or(""));
-    // Partial or forced-interpreter graphs are not the driver-selected path.
-    if (!wa.interp) {
-      r.w.Key("graph");
-      r.graph(wa.graph, "write_array", false);
-    }
+    r.str("value_engine", "bound_graph");
+    r.str("status", "lowered");
+    r.str("refusal", "");
+    r.w.Key("graph");
+    r.graph(wa.graph, "write_array", false);
     r.w.EndObject();
   }
   r.w.Key("transform_inits");
@@ -281,22 +278,16 @@ std::string execution_report(const CompiledModel& model,
   return r.finish();
 }
 void report_execution_host(const char* host, const CompiledModel& cm,
-                           bool interpreter, bool bound_graph,
-                           const char* neither, const std::string& reason) {
+                           bool bound_graph, const char* neither) {
   if (!cm.execution_report) return;
-  const char* value_engine = interpreter   ? "mir_interpreter"
-                             : bound_graph ? "bound_graph"
-                                           : neither;
-  const char* probe_status = cm.write_array && cm.write_array->interp
-                                 ? (interpreter ? "passed" : "failed")
-                                 : "not_required";
+  const char* value_engine = bound_graph ? "bound_graph" : neither;
   Report r;
   r.start("execution_host_selection");
   r.str("host", host);
   r.str("phase", "write_array");
   r.str("value_engine", value_engine);
-  r.str("probe_status", probe_status);
-  r.str("reason", reason);
+  r.str("probe_status", "not_required");
+  r.str("reason", "");
   emit_diagnostic(r.finish());
 }
 void report_execution_function(const std::string& name, bool compiled,

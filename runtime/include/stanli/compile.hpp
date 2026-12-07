@@ -25,8 +25,6 @@
 
 namespace stanli {
 
-class WaInterp;
-
 struct CompileError : std::runtime_error {
   explicit CompileError(const std::string& what) : std::runtime_error(what) {}
 };
@@ -147,8 +145,8 @@ struct CompiledModel {
 
   // Materialize constrained declarations in the MIR interpreter's logical
   // first-index-fast layout. Hosts must use this boundary instead of handing
-  // arena storage directly to WaInterp: arrays use different physical order
-  // on the two sides.
+  // arena storage directly to an interpreter: arrays use different physical
+  // order on the two sides.
   std::map<std::string, DataMap::Entry> constrained_env(
       const Executor& ex) const {
     std::map<std::string, DataMap::Entry> env;
@@ -281,16 +279,11 @@ struct CompiledModel {
     size_t n_gq_start = 0;
     std::vector<std::pair<int, std::vector<double>>> fills;
     int64_t n_unconstrained = 0;  // must agree with the log_prob graph's
-    // Set when lowering stopped early (an unsupported RNG family or
-    // draw-dependent branch, say), to what stopped it. `columns` then holds
-    // the prefix that did lower -- silently short CSV rows would be worse.
+    // What stopped lowering early, while lowering retries the section with
+    // more loops unrolled. compile_model refuses the model with this reason
+    // when it is still set at the end: there is no interpreted write_array,
+    // so a compiled model always carries the whole section.
     std::optional<std::string> truncated;
-    // Set alongside `truncated`: the per-draw interpreter that runs the
-    // whole section, unsupported RNG draws and draw-dependent branches
-    // included.
-    // Drivers prefer it over the truncated graph (see wa_interp.hpp);
-    // the graph remains the fast path whenever lowering completes.
-    std::shared_ptr<WaInterp> interp;
     // Lowered on a second thread, beside the log_prob lowering. For tests;
     // nothing branches on it.
     bool lowered_in_parallel = false;
@@ -335,7 +328,7 @@ struct CompiledModel {
 // from create_rng(seed, 0), exactly as CmdStan's generated constructor does.
 // The section runs once here and its values are baked into both graphs, so
 // a different seed means a different compiled model. Generated-quantities
-// draws are unrelated; those streams are the caller's (see wa_interp.hpp).
+// draws are unrelated; those streams are the caller's (see rng_draw.hpp).
 // The default matches the reference drivers and BridgeStan's convention.
 // Native opt-in. Retained fixed-shape reductions reuse caller-owned teams;
 // unsupported/small calls keep whole-slice lowering. See reduce_sum.hpp.
@@ -380,10 +373,6 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
 // the compile error STANLI_NO_INTERPRETER turns it into.
 std::string interpreter_error(const CompiledModel& cm);
 std::string interpreter_warning(const CompiledModel& cm);
-// The error a host raises when the interpreter threw `failure` at every
-// probe point, leaving no columns to report.
-std::string interpreter_probe_error(const CompiledModel& cm,
-                                    const std::string& failure);
 
 // The unconstrained point for constrained `inits` keyed by parameter name,
 // written to `out` (n_unconstrained values). Throws std::runtime_error saying

@@ -10,7 +10,7 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/graph.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -144,7 +144,7 @@ inline std::string describe(const CompiledModel& cm) {
     << " fills=" << fills_hash(w.fills) << "\n";
   o << "wa n_unconstrained " << w.n_unconstrained << " n_tp_start "
     << w.n_tp_start << " n_gq_start " << w.n_gq_start << " truncated ["
-    << w.truncated.value_or("") << "] interp=" << (w.interp != nullptr) << "\n";
+    << w.truncated.value_or("") << "]\n";
   put_views(o, "col", w.columns);
   o << "csv";
   for (const auto& n : CompiledModel::csv_names(w.columns)) o << " " << n;
@@ -185,14 +185,7 @@ inline std::string describe_values_at(const CompiledModel& cm, int variant) {
     o << "\ngrad";
     for (double g : grad) put_bits(o, g);
     o << "\n";
-    if (cm.write_array && cm.write_array->interp) {
-      WaRng rng(1234);
-      const std::vector<double> row =
-          cm.write_array->interp->eval(cm.constrained_env(ex), rng);
-      o << "wa_interp";
-      for (double v : row) put_bits(o, v);
-      o << "\n";
-    } else if (cm.write_array && !cm.write_array->columns.empty()) {
+    if (cm.write_array && !cm.write_array->columns.empty()) {
       Executor wex(Graph(cm.write_array->graph));
       cm.write_array->bind(wex);
       for (int64_t i = 0; i < wex.n_params(); ++i)

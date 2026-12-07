@@ -625,6 +625,9 @@ class Lowerer {
   std::optional<Val> var_pow(const Val& a, const Val& b);
   Val compare(CmpOp op, const Val& a, const Val& b);
   Val density(const mir::Expr& e, const DensitySpec& spec);
+  // A density whose integer arguments write_array computes as it runs
+  // (OP_RUNTIME_INT_DENSITY, density_registry.hpp).
+  Val runtime_int_density(const mir::Expr& e, const DensitySpec& spec);
   Val builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec);
   // A MatrixOp builtin. A function that returns a tuple (qr, svd, ...)
   // needs `parts`, which receives each result.
@@ -3309,6 +3312,9 @@ Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
       if (spec->evaluation == DensityEvaluationPolicy::AllInteger ||
           k < (size_t)spec->integer_args) {
         const Val v = expr(source);
+        if (!v.known && v.is_int && opts.in_write_array &&
+            spec->shape != DensityShape::Categorical)
+          return runtime_int_density(*e, *spec);
         if (!v.known || !v.is_int)
           refuse(e->name + ": integer outcomes must be known");
         std::vector<int> values;
@@ -3346,6 +3352,47 @@ Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
   } catch (const std::invalid_argument& error) {
     refuse(builtin_error_message(e->name, error));
   }
+}
+
+Val Lowerer::runtime_int_density(const mir::Expr& e, const DensitySpec& spec) {
+  auto call = std::make_shared<RuntimeIntDensity>();
+  call->spec = &spec;
+  call->name = e.name;
+  call->propto = e.fn_propto && frame().propto;
+  std::vector<Val> args;
+  std::vector<ValueId> integers;
+  int64_t offset = 0;
+  for (size_t k = 0; k < e.args.size(); ++k) {
+    const mir::Expr& source = e.args[k];
+    RuntimeIntDensity::Argument argument;
+    argument.scalar = source.unsized.depth == 0;
+    argument.data_only = source.data_only;
+    if (spec.evaluation == DensityEvaluationPolicy::AllInteger ||
+        k < (size_t)spec.integer_args) {
+      const Val v = expr(source);
+      if (!v.is_int || v.array_depth() > 1)
+        refuse(e.name + ": expected an int or array[] int argument");
+      argument.integer = true;
+      argument.offset = offset;
+      argument.len = v.scalar() ? 1 : v.len;
+      offset += argument.len;
+      integers.push_back(materialize(to_real(v)));
+    } else {
+      args.push_back(to_real(expr(source)));
+      argument.plan.scalar = argument.scalar;
+      argument.plan.data_only = source.data_only;
+      argument.plan.shape =
+          shape_of(args.back(), source.unsized.leaf == mir::UnsizedLeaf::Int);
+    }
+    call->arguments.push_back(std::move(argument));
+  }
+  Val packed;
+  packed.kind = ViewKind::Vector;
+  packed.len = offset;
+  packed.v = b_.concat(integers);
+  args.insert(args.begin(), packed);
+  return kernel(OP_RUNTIME_INT_DENSITY, args, Val{}, 0, 0, {}, e.name,
+                std::move(call));
 }
 
 Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,

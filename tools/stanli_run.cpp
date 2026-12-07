@@ -35,7 +35,7 @@
 #include <stanli/reduce_sum.hpp>
 #include <stanli/optable.hpp>
 #include <algorithm>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include "chain_csv.hpp"
 #include "stanc_embedded.hpp"
@@ -214,26 +214,12 @@ int main(int argc, char** argv) {
           executor->set_reduce_context(reduce_teams.back().get());
         }
     }
-    // Discover interpreted columns with a scratch stream, never the sampler's
-    // RNG. Once discovered, WaInterp evaluation has no shared mutable state.
-    auto wi = cm.write_array ? cm.write_array->interp : nullptr;
-    const bool have_wa =
-        !wi && cm.write_array && !cm.write_array->columns.empty();
+    const bool have_wa = cm.write_array && !cm.write_array->columns.empty();
     const std::string note = stanli::interpreter_warning(cm);
     if (!note.empty()) std::fprintf(stderr, "%s\n", note.c_str());
-    // The real chain may reach support where all probe points fail. Such
-    // chains discover their columns independently on their first successful
-    // row; failed prefixes stay in bounded CSV spools.
-    std::string probe_failure;
-    const bool columns_known =
-        !wi || stanli::probe_wa_columns(*wi, cm, ex, probe_failure) >= 0;
-    std::vector<std::string> col_names =
-        columns_known
-            ? stanli::CompiledModel::csv_names(wi ? wi->columns()
-                                               : have_wa
-                                                   ? cm.write_array->columns
-                                                   : cm.views)
-            : std::vector<std::string>{};
+    // The compiled write_array fixes its columns when it is lowered.
+    std::vector<std::string> col_names = stanli::CompiledModel::csv_names(
+        have_wa ? cm.write_array->columns : cm.views);
     const auto print_header = [&] {
       std::string header;
       if (want_stats)
@@ -246,7 +232,7 @@ int main(int argc, char** argv) {
       }
       std::printf("%s\n", header.c_str());
     };
-    if (columns_known) print_header();
+    print_header();
 
     std::vector<std::unique_ptr<stanli::Executor>> wa_execs;
     if (have_wa) {
@@ -265,13 +251,9 @@ int main(int argc, char** argv) {
       return *wa_execs[share_wa ? 0 : (size_t)c];
     };
     struct ChainOutput {
-      std::shared_ptr<stanli::WaInterp> interp;
       std::unique_ptr<stanli::tooling::ChainCsv> csv;
       std::vector<double> row;
       std::vector<std::string> names;
-      std::vector<double> late_summary;
-      bool known = false;
-      size_t pending_errors = 0;
       size_t errors = 0;
       int64_t stored = 0;
       std::string first_error;
@@ -281,17 +263,13 @@ int main(int argc, char** argv) {
         ((int64_t)cfg.samples + thin - 1) / thin +
         (cfg.save_warmup ? ((int64_t)cfg.warmup + thin - 1) / thin : 0);
     std::vector<double> summary_draws;
-    if (want_summary && columns_known)
+    if (want_summary)
       summary_draws.resize((size_t)n_chains * expected * col_names.size());
     std::vector<ChainOutput> output((size_t)n_chains);
     for (int c = 0; c < n_chains; ++c) {
       auto& o = output[(size_t)c];
-      o.known = columns_known;
       o.names = col_names;
-      o.interp =
-          wi && !columns_known ? std::make_shared<stanli::WaInterp>(*wi) : wi;
-      o.csv =
-          std::make_unique<stanli::tooling::ChainCsv>(columns_known && c == 0);
+      o.csv = std::make_unique<stanli::tooling::ChainCsv>(c == 0);
     }
     const stanli::StoredDrawWriter write =
         [&](int c, int64_t index, const double* q, stanli::WaRng& rng,
@@ -303,19 +281,7 @@ int main(int argc, char** argv) {
           stanli::Executor& model_ex = *execs[(size_t)c];
           bool stream_arena = false;
           try {
-            if (o.interp) {
-              std::copy_n(q, model_ex.n_params(), model_ex.params_data());
-              model_ex.run_forward_only();
-              o.row = o.interp->eval(cm.constrained_env(model_ex), rng);
-              if (!o.known) {
-                o.names = stanli::CompiledModel::csv_names(o.interp->columns());
-                o.known = true;
-                if (want_summary)
-                  o.late_summary.assign(
-                      o.pending_errors * o.names.size(),
-                      std::numeric_limits<double>::quiet_NaN());
-              }
-            } else {
+            {
               stanli::Executor& out = have_wa ? wa_exec(c) : model_ex;
               std::copy_n(q, out.n_params(), out.params_data());
               out.run_forward_only(stanli::EvalState{&rng});
@@ -336,7 +302,6 @@ int main(int argc, char** argv) {
               throw std::domain_error("write_array changed its output width");
           } catch (const std::domain_error& e) {
             if (o.errors++ == 0) o.first_error = e.what();
-            if (!o.known) ++o.pending_errors;
             o.row.assign(o.names.size(),
                          std::numeric_limits<double>::quiet_NaN());
           }
@@ -355,15 +320,10 @@ int main(int argc, char** argv) {
             for (double value : o.row) csv.value(value);
           }
           csv.end_row();
-          if (want_summary && o.known) {
-            if (columns_known)
-              std::copy(o.row.begin(), o.row.end(),
-                        summary_draws.begin() +
-                            ((int64_t)c * expected + index) * col_names.size());
-            else
-              o.late_summary.insert(o.late_summary.end(), o.row.begin(),
-                                    o.row.end());
-          }
+          if (want_summary)
+            std::copy(o.row.begin(), o.row.end(),
+                      summary_draws.begin() +
+                          ((int64_t)c * expected + index) * col_names.size());
         };
 
     const auto prepared = want_timings ? Clock::now() : Clock::time_point{};
@@ -378,27 +338,10 @@ int main(int argc, char** argv) {
                                  ": " + chain_res[c].error);
     }
     const int64_t per_chain = output.empty() ? 0 : output[0].stored;
-    if (!columns_known) {
-      bool discovered = false;
-      for (const auto& o : output)
-        if (o.known) {
-          col_names = o.names;
-          discovered = true;
-          break;
-        }
-      if (!discovered && per_chain > 0)
-        throw std::runtime_error(
-            "write_array column discovery failed on every probe and stored "
-            "draw");
-      print_header();
-    }
     stanli::SamplerStats stats;
     for (size_t c = 0; c < output.size(); ++c) {
       auto& o = output[c];
-      if (o.known && o.names != col_names)
-        throw std::runtime_error(
-            "write_array column names differ between chains");
-      o.csv->copy_to(stdout, o.pending_errors, col_names.size());
+      o.csv->copy_to(stdout);
       if (o.errors)
         std::fprintf(
             stderr,
@@ -409,13 +352,6 @@ int main(int argc, char** argv) {
       if (want_summary) {
         stats.rows.insert(stats.rows.end(), chain_res[c].stats.rows.begin(),
                           chain_res[c].stats.rows.end());
-        if (!columns_known) {
-          if (!o.known)
-            o.late_summary.assign(o.stored * col_names.size(),
-                                  std::numeric_limits<double>::quiet_NaN());
-          summary_draws.insert(summary_draws.end(), o.late_summary.begin(),
-                               o.late_summary.end());
-        }
       }
     }
 

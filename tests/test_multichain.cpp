@@ -13,7 +13,7 @@
 #include <stanli/diagnose.hpp>
 #include <stanli/nuts.hpp>
 #include <stanli/threading.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <algorithm>
 #include <cmath>

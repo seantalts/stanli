@@ -234,6 +234,79 @@ unsigned Lowering::fun_effects(const std::string& name) {
 }
 // Integer argument of a density/pmf: values must be known at compile
 // time (int data, loop variables, or compile-time expressions).
+// Whether an integer argument of a density call is not known while the
+// graph is built: write_array then plans the call when it runs
+// (OP_RUNTIME_INT_DENSITY).
+bool Lowering::runtime_integer_arguments(const stanli::DensitySpec& spec,
+                                         CallArguments& actuals) {
+  for (size_t i = 0; i < actuals.size(); ++i) {
+    if (spec.evaluation != stanli::DensityEvaluationPolicy::AllInteger &&
+        i >= static_cast<size_t>(spec.integer_args))
+      continue;
+    try {
+      (void)int_arg_values(actuals.at(i));
+    } catch (const StanMathCompileError&) {
+      throw;
+    } catch (const CompileError&) {
+      return true;
+    }
+  }
+  return false;
+}
+Lowering::Val Lowering::lower_runtime_int_density(
+    const mir::Expr& e, const stanli::DensitySpec& spec,
+    CallArguments& actuals) {
+  auto call = std::make_shared<stanli::RuntimeIntDensity>();
+  call->spec = &spec;
+  call->name = e.name;
+  call->propto = propto(e);
+  std::vector<int> reals;
+  std::vector<Val> integers;
+  int64_t offset = 0;
+  for (size_t i = 0; i < actuals.size(); ++i) {
+    LoweredArgument& actual = actuals.at(i);
+    const mir::Expr& source = actual.expr();
+    stanli::RuntimeIntDensity::Argument argument;
+    argument.scalar = source.unsized.depth == 0;
+    argument.data_only = source.data_only;
+    const Val value = actual.value();
+    if (has_runtime_shape(value))
+      fail(e.name + ": an argument with a runtime extent", e.raw);
+    if (spec.evaluation == stanli::DensityEvaluationPolicy::AllInteger ||
+        i < static_cast<size_t>(spec.integer_args)) {
+      if (source.unsized.leaf != mir::UnsizedLeaf::Int ||
+          source.unsized.depth > 1)
+        fail(e.name + ": expected an int or array[] int argument", e.raw);
+      argument.integer = true;
+      argument.offset = offset;
+      argument.len = g.slots[value.slot].len;
+      offset += argument.len;
+      integers.push_back(value);
+    } else {
+      argument.plan.scalar = argument.scalar;
+      argument.plan.data_only = source.data_only;
+      argument.plan.shape = builtin_argument_shape(source, value);
+      reals.push_back(value.slot);
+    }
+    call->arguments.push_back(std::move(argument));
+  }
+  if (reals.size() + 1 > 6) fail(e.name + ": too many arguments", e.raw);
+  Val packed = integers.at(0);
+  int64_t packed_len = g.slots[packed.slot].len;
+  for (size_t k = 1; k < integers.size(); ++k) {
+    packed_len += g.slots[integers[k].slot].len;
+    packed = emit_value(OP_CONCAT2, {packed, integers[k]}, packed_len,
+                        view_of(mir::UnsizedView{1, mir::UnsizedLeaf::Int}));
+  }
+  std::vector<int> ins{packed.slot};
+  ins.insert(ins.end(), reals.begin(), reals.end());
+  Val dv = emit_raw(OP_RUNTIME_INT_DENSITY, ins, 1, SlotInfo{0, 0, false}, {},
+                    -1, false);
+  g.ops.back().udata = call.get();
+  g.udata_pool.push_back(std::move(call));
+  dv.layout = ExpressionLayout::scalar();
+  return dv;
+}
 std::vector<int> Lowering::int_arg_values(LoweredArgument& actual) {
   const mir::Expr& oc = actual.expr();
   const auto ints = [&](const DataMap::Entry& en) {
@@ -804,7 +877,11 @@ Lowering::Val Lowering::lower_call_udf(const mir::Expr& e,
   if (before_body) before_body();
   if (specialize)
     if (auto result = specialize(binds)) return *result;
-  if (++udf_depth > 64) {
+  // Inlining is the only way a user function runs in a compiled section, so
+  // the cap is a backstop against runaway recursion, not a choice of path:
+  // compiles run on a large stack (large_stack.hpp), and a chain of 250
+  // one-line functions (tests/fixtures/wapar_deep.stan) fits well within it.
+  if (++udf_depth > kMaxUdfDepth) {
     --udf_depth;
     fail("UDF recursion too deep in " + e.name);
   }
@@ -1033,6 +1110,25 @@ Lowering::Val Lowering::lower_multi_normal_rng(const mir::Expr& e,
                                                CallArguments& actuals) {
   if (!in_write_array)
     fail("multi_normal_rng is supported only in generated quantities", e.raw);
+  const bool cholesky = e.name == "multi_normal_cholesky_rng";
+  if (e.args.size() == 2 && e.unsized.depth == 1 &&
+      e.unsized.leaf == mir::UnsizedLeaf::Vector) {
+    // An empty array of locations: Stan Math compares the location size
+    // with the covariance before it draws, so every evaluation rejects.
+    const Val location = actuals.at(0).value();
+    const Val covariance = actuals.at(1).value();
+    if (g.slots[location.slot].len == 0 && is_matrix(covariance.si)) {
+      const int64_t rows = covariance.si.rows, cols = covariance.si.cols;
+      const std::vector<double> sigma((size_t)(rows * cols), 0.0);
+      WaRng scratch(1);
+      if (emit_stan_math_check([&] {
+            multi_normal_rng_draw(nullptr, 0, sigma.data(), sigma.size(),
+                                  (size_t)rows, (size_t)cols, nullptr, 0,
+                                  scratch, cholesky);
+          }))
+        return unreachable_value(array_view({0, rows}, ViewKind::Vector), 0);
+    }
+  }
   if (e.args.size() != 2 || !mir::is_unsized(e, mir::UnsizedLeaf::Vector) ||
       e.unsized.leaf != mir::UnsizedLeaf::Vector || e.unsized.depth != 0)
     fail("multi_normal_rng: expected one vector result", e.raw);
@@ -1086,6 +1182,13 @@ Lowering::Val Lowering::lower_dirichlet_rng(const mir::Expr& e,
   if (!is_vector(alpha.si))
     fail("dirichlet_rng: argument is not a logical vector", e.raw);
   const int64_t k = g.slots[alpha.slot].len;
+  if (k == 0) {
+    // Stan Math rejects an empty concentration vector on every draw.
+    WaRng scratch(1);
+    if (emit_stan_math_check(
+            [&] { dirichlet_rng_draw(nullptr, 0, nullptr, 0, scratch); }))
+      return unreachable_value(view_of(e.unsized), 0);
+  }
   if (k <= 0 || k > std::numeric_limits<int>::max())
     fail("dirichlet_rng: concentration vector must have a positive length",
          e.raw);
@@ -1271,6 +1374,7 @@ Lowering::Val Lowering::lower_scalar_rng(const mir::Expr& e,
   args.reserve(arity);
   int64_t n = 1;
   int container_mask = 0;
+  bool lengths_disagree = false;
   for (size_t i = 0; i < actuals.size(); ++i) {
     const mir::Expr& arg = actuals.at(i).expr();
     const bool scalar =
@@ -1292,11 +1396,30 @@ Lowering::Val Lowering::lower_scalar_rng(const mir::Expr& e,
     if (scalar) {
       if (!is_scalar(v)) fail(e.name + ": expected scalar storage", e.raw);
     } else {
-      if (container_mask != 0 && len != n)
-        fail(e.name + ": argument lengths disagree", e.raw);
+      if (container_mask != 0 && len != n) lengths_disagree = true;
       n = len;
       container_mask |= 1 << i;
     }
+  }
+  if (lengths_disagree) {
+    // Stan Math checks that the container arguments agree in size before it
+    // draws, so the call rejects on every evaluation. Its own check, on
+    // arguments of these sizes, gives the message.
+    std::vector<std::vector<double>> ones(args.size());
+    std::vector<RngArgument> shaped(args.size());
+    for (size_t i = 0; i < args.size(); ++i) {
+      const bool container = container_mask >> i & 1;
+      ones[i].assign(container ? (size_t)g.slots[args[i].slot].len : 1, 1.0);
+      shaped[i] = {ones[i].data(), ones[i].size(), !container};
+    }
+    std::vector<double> drawn((size_t)n);
+    WaRng scratch(1);
+    if (emit_stan_math_check([&] {
+          container_rng_draw(family, shaped.data(), shaped.size(), drawn.data(),
+                             drawn.size(), scratch);
+        }))
+      return unreachable_value(array_view({n}, ViewKind::Flat, false), n);
+    fail(e.name + ": argument lengths disagree", e.raw);
   }
   if ((e.unsized.depth == 1) != (container_mask != 0))
     fail(e.name + ": result shape does not match RNG arguments", e.raw);
@@ -1777,6 +1900,9 @@ std::optional<Lowering::Val> Lowering::lower_density_fn(
         fail(e.name + ": MIR adlevel contradicts lowered dependencies", e.raw);
     }
 
+    if (in_write_array && spec.shape != stanli::DensityShape::Categorical &&
+        runtime_integer_arguments(spec, actuals))
+      return lower_runtime_int_density(e, spec, actuals);
     try {
       for (size_t i = 0; i < actuals.size(); ++i) {
         LoweredArgument& actual = actuals.at(i);
@@ -2561,7 +2687,7 @@ std::optional<Lowering::Val> Lowering::lower_eltwise_fn(
     }
     const mir::ExtremaCall call = mir::extrema_call(e);
     if (call.kind == mir::ExtremaKind::Legacy)
-      fail("min/max expression surface stays on WaInterp", e.raw);
+      fail("min/max expression surface is not supported", e.raw);
     return call.surface == mir::ExtremaSurface::IntPair
                ? lower_extrema_pair(e, actuals, call.kind)
                : lower_extrema_reduction(e, actuals, call);

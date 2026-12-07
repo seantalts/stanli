@@ -636,7 +636,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/dense_blas.cpp
   runtime/src/init_interp.cpp
   runtime/src/unconstrain.cpp
-  runtime/src/wa_interp.cpp
+  runtime/src/rng_draw.cpp
   runtime/src/stanlir_ad.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_passes.cpp

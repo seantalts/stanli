@@ -24,10 +24,12 @@ def main(tool, host):
         report = json.loads(result.stdout)
         assert report["kind"] == "execution_manifest"
         assert report["host_probe"] == "not_run"
-        assert report["write_array"]["status"] == "attached_unprobed"
+        assert report["write_array"]["status"] == "lowered"
+        assert report["write_array"]["value_engine"] == "bound_graph"
         assert report["interpreter_events"]
-        # The existing policy allows mandatory preparation, while the explicit
-        # strict diagnostic rejects even constructing its interpreter.
+        # Transformed data still runs the MIR interpreter. The existing policy
+        # allows that preparation, while the explicit strict diagnostic
+        # rejects even constructing the interpreter.
         strict = subprocess.run(command + ["--forbid-mir"], text=True, capture_output=True)
         assert strict.returncode == 1
         assert json.loads(strict.stdout)["strict_violation"]
@@ -37,21 +39,13 @@ def main(tool, host):
         assert nested.returncode == 1
         assert json.loads(nested.stdout)["strict_violation"]
 
-    for name, engine, probe in [
-        ("execution_rng", "mir_interpreter", "passed"),
-        ("execution_rng_reject", "unavailable_or_empty", "failed"),
-        ("execution_legacy_ode", "bound_graph", "not_required"),
-    ]:
+    # write_array is always compiled, so no host probes it. A draw that
+    # rejects (execution_rng_reject) does so when it runs, not when the
+    # model loads.
+    for name in ["execution_rng", "execution_rng_reject", "execution_legacy_ode"]:
         command = [host, str(fixtures / (name + ".mir"))]
-        # A failed probe still reports the selection, then refuses the model.
-        run = run_checked if probe != "failed" else (
-            lambda c, **kw: subprocess.run(c, text=True, capture_output=True, **kw))
-        ordinary = run(command)
-        observed = run(command + ["--execution-report"])
-        if probe == "failed":
-            for result in (ordinary, observed):
-                assert result.returncode == 1, result
-                assert "failed at every probe point" in result.stderr, result.stderr
+        ordinary = run_checked(command)
+        observed = run_checked(command + ["--execution-report"])
         assert ordinary.stdout == observed.stdout
         assert '"kind":"execution_' not in ordinary.stderr
         events = [json.loads(line) for line in observed.stderr.splitlines()
@@ -59,10 +53,9 @@ def main(tool, host):
         manifests = [e for e in events if e["kind"] == "execution_manifest"]
         selections = [e for e in events if e["kind"] == "execution_host_selection"]
         assert len(manifests) == len(selections) == 1
-        assert selections[0]["value_engine"] == engine, selections
-        assert selections[0]["probe_status"] == probe, selections
-        if probe == "failed":
-            assert selections[0]["reason"]
+        assert selections[0]["value_engine"] == "bound_graph", selections
+        assert selections[0]["probe_status"] == "not_required", selections
+        assert not selections[0]["reason"], selections
     print("execution report CLI/C API checks passed")
 
 

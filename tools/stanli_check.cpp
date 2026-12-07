@@ -42,7 +42,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/large_stack.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 #include <stanli/builtin_registry.hpp>
 
 #include "interp_oracle.hpp"
@@ -390,11 +390,9 @@ int main(int argc, char** argv) {
     }
     std::printf(
         "CROSS %s %s variant %d: %d comparisons, %d failures, %d declared; "
-        "write_array %d columns compared, %d rng-excluded, %d "
-        "name-set-excluded\n",
+        "write_array %s\n",
         r.ok ? "OK" : "FAIL", name.c_str(), r.variant, r.comparisons,
-        r.failures, r.declared, r.wa_compared, r.wa_rng_excluded,
-        r.wa_name_excluded);
+        r.failures, r.declared, r.wa_ran ? "evaluated" : "not evaluated");
     if (opt.rel_tol > 0.0)
       std::printf("  %d mismatches within --cross-rel-tol %g\n", r.within_tol,
                   opt.rel_tol);
@@ -452,11 +450,10 @@ int main(int argc, char** argv) {
                    ms(t0, Clock::now()));
       if (grad_max != nullptr && m->n_free > std::atoll(grad_max))
         gradient = false;
-      status.write(
-          {{"record", "compile"},
-           {"ok", true},
-           {"interpreter_fallbacks", Json::array()},
-           {"write_array", {{"section", m->wa ? "interpreted" : "none"}}}});
+      status.write({{"record", "compile"},
+                    {"ok", true},
+                    {"interpreter_fallbacks", Json::array()},
+                    {"write_array", {{"section", "none"}}}});
       const auto at = [&](int v, bool multi) -> int {
         const auto msg = [multi](const std::string& s) {
           return multi ? one_line(s) : s;
@@ -475,42 +472,8 @@ int main(int argc, char** argv) {
                                      v) != grad_points.end()),
               &lp_end);
           const auto t2 = Clock::now();
-          if (!m->wa) {
-            std::fprintf(stderr, "write_array: no section\n");
-          } else {
-            try {
-              stanli::WaRng rng(1234);
-              const std::vector<double> row =
-                  m->wa->eval(stanli::oracle::constrained(*m, theta), rng);
-              int64_t bad = 0;
-              for (double x : row)
-                if (!std::isfinite(x)) ++bad;
-              record["write_array"] = {{"ok", true},
-                                       {"columns", m->wa->columns().size()},
-                                       {"values", (int64_t)row.size()},
-                                       {"nonfinite", bad}};
-              if (wa_values) {
-                std::string joined;
-                for (const auto& nm :
-                     stanli::CompiledModel::csv_names(m->wa->columns())) {
-                  if (!joined.empty()) joined += ',';
-                  joined += nm;
-                }
-                std::printf("WANAMES %s\nWAVALS", joined.c_str());
-                for (double x : row) print_real(x);
-                std::printf("\n");
-              }
-            } catch (const std::exception& we) {
-              std::fprintf(stderr, "write_array interpreter threw: %s\n",
-                           we.what());
-              record["write_array"] = {{"ok", false},
-                                       {"error", error_kind(we)},
-                                       {"message", we.what()}};
-              if (wa_values)
-                std::printf("WANAMES FAIL %s\nWAVALS FAIL\n",
-                            msg(we.what()).c_str());
-            }
-          }
+          // The interpreter oracle runs no generated quantities.
+          std::fprintf(stderr, "write_array: not interpreted\n");
           std::fprintf(stderr,
                        "INTERP_TIME point %d lp_ms %.3f grad_ms %.3f "
                        "wa_ms %.3f\n",
@@ -580,13 +543,9 @@ int main(int argc, char** argv) {
   {
     Json wa = {{"section", "none"}};
     if (cm.write_array) {
-      wa = {{"section", cm.write_array->interp ? "interpreted" : "graph"},
-            {"columns", cm.write_array->interp
-                            ? cm.write_array->interp->columns().size()
-                            : cm.write_array->columns.size()},
-            {"truncated", cm.write_array->truncated
-                              ? Json(*cm.write_array->truncated)
-                              : Json()}};
+      wa = {{"section", "graph"},
+            {"columns", cm.write_array->columns.size()},
+            {"truncated", Json()}};
     }
     status.write({{"record", "compile"},
                   {"ok", true},
@@ -598,10 +557,9 @@ int main(int argc, char** argv) {
   // comparison against CmdStan's (verify_refs.py --wa-headers).
   if (columns_only) {
     if (!cm.write_array || cm.write_array->columns.empty()) {
-      std::printf("NO_COLUMNS %s\n",
-                  cm.write_array
-                      ? cm.write_array->truncated.value_or("").c_str()
-                      : "no generate_quantities section");
+      std::printf("NO_COLUMNS %s\n", cm.write_array
+                                         ? "write_array has no columns"
+                                         : "no generate_quantities section");
       return 1;
     }
     std::string h;
@@ -611,9 +569,6 @@ int main(int argc, char** argv) {
       h += n;
     }
     std::printf("%s\n", h.c_str());
-    if (cm.write_array->truncated.has_value())
-      std::fprintf(stderr, "write_array truncated: %s\n",
-                   cm.write_array->truncated.value_or("").c_str());
     return 0;
   }
 
@@ -688,38 +643,8 @@ int main(int argc, char** argv) {
       };
       if (!cm.write_array) {
         std::fprintf(stderr, "write_array: no section\n");
-      } else if (cm.write_array->interp) {
-        // The graph could not express the whole section; the per-draw
-        // interpreter runs all of it. Failures stay on stderr; the final
-        // machine-readable status is emitted after this section so a Stan
-        // print whose text begins with OK/EVAL_FAIL cannot shadow it.
-        try {
-          stanli::WaInterp& wi = *cm.write_array->interp;
-          stanli::WaRng rng(1234);
-          const std::vector<double> row = wi.eval(cm.constrained_env(ex), rng);
-          int64_t bad = 0;
-          for (double x : row)
-            if (!std::isfinite(x)) ++bad;
-          wa_done(wi.columns().size(), (int64_t)row.size(), bad);
-          if (wa_values) {
-            std::string joined;
-            for (const auto& nm :
-                 stanli::CompiledModel::csv_names(wi.columns())) {
-              if (!joined.empty()) joined += ',';
-              joined += nm;
-            }
-            std::printf("WANAMES %s\nWAVALS", joined.c_str());
-            for (double x : row) print_real(x);
-            std::printf("\n");
-          }
-        } catch (const std::exception& we) {
-          std::fprintf(stderr, "write_array interpreter threw: %s\n",
-                       we.what());
-          wa_failed(we);
-        }
       } else if (cm.write_array->columns.empty()) {
-        std::fprintf(stderr, "write_array: no columns: %s\n",
-                     cm.write_array->truncated.value_or("").c_str());
+        std::fprintf(stderr, "write_array: no columns\n");
       } else {
         try {
           if (!wex_store) {

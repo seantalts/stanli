@@ -13,7 +13,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <stan/math.hpp>
 #include <stan/services/util/create_rng.hpp>
@@ -53,8 +53,7 @@ static void test_fixed_param_stream() {
   Executor ex(std::move(cm.graph));
   cm.bind(ex);
   expect("noparam has no parameters", ex.n_params() == 0);
-  if (!cm.write_array || cm.write_array->interp ||
-      cm.write_array->columns.empty()) {
+  if (!cm.write_array || cm.write_array->columns.empty()) {
     ++failures;
     std::printf("FAIL noparam: expected a compiled write_array graph\n");
     return;

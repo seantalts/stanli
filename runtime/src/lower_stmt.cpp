@@ -759,7 +759,7 @@ ir::MirIslandOptions Lowering::island_options(
     const std::set<std::string>& names, const mir::Stmt* s,
     std::vector<std::pair<std::string, int>>* bound, const mir::Expr* e) {
   ir::MirIslandOptions o;
-  o.max_plain_cells = kMaxIslandPlainCells;
+  o.max_plain_cells = wa_last_region ? 0 : kMaxIslandPlainCells;
   // A runtime integer has no integer marker in its slot; its Stan type in
   // the region's reads says what it is.
   auto int_reads = std::make_shared<std::set<std::string>>();

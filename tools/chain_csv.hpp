@@ -4,8 +4,6 @@
 
 #include <array>
 #include <cstdint>
-#include <cstring>
-#include <limits>
 #include <memory>
 
 #ifdef _WIN32
@@ -31,29 +29,11 @@ class ChainCsv {
   CsvWriter& writer() { return writer_; }
   void finish() { writer_.flush(); }
 
-  // Before an interpreter discovers its columns, rejected rows contain only
-  // sampler diagnostics. Fill their missing output columns at finalization.
-  void copy_to(std::FILE* output, size_t pending_errors, size_t width) {
+  // Copies a buffered chain's rows to `output`, after the chains before it.
+  void copy_to(std::FILE* output) {
     if (file_.get() == output) return;
     if (std::fflush(file_.get()) || std::fseek(file_.get(), 0, SEEK_SET))
       throw std::runtime_error("cannot rewind chain CSV");
-    CsvWriter padding(output);
-    for (size_t i = 0; i < pending_errors; ++i) {
-      char prefix[512];  // at most seven sampler values, independent of width
-      if (!std::fgets(prefix, sizeof(prefix), file_.get()))
-        throw std::runtime_error("missing rejected chain CSV row");
-      const size_t n = std::strlen(prefix);
-      if (n == 0 || prefix[n - 1] != '\n')
-        throw std::runtime_error("invalid rejected chain CSV row");
-      if (std::fwrite(prefix, 1, n - 1, output) != n - 1)
-        throw std::runtime_error("CSV output write failed");
-      if (n > 1 && width && std::fputc(',', output) == EOF)
-        throw std::runtime_error("CSV output write failed");
-      for (size_t j = 0; j < width; ++j)
-        padding.value(std::numeric_limits<double>::quiet_NaN());
-      padding.end_row();
-      padding.flush();
-    }
     std::array<char, 65536> buffer;
     while (const size_t n =
                std::fread(buffer.data(), 1, buffer.size(), file_.get()))

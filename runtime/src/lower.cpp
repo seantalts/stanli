@@ -1093,6 +1093,107 @@ void Lowering::run_passes(const std::vector<int>& roots, const PassPlan& plan) {
   accelerate_dense_ops(g);
   g.parallel_blas = compile_options.parallel_blas;
 }
+// A Stan Math rejection that lowering found in a write_array statement: Stan
+// Math's own message, without the statement text lowering appends.
+static std::string stan_math_message(const StanMathCompileError& e) {
+  std::string what = e.what();
+  const size_t at = what.find(" | in: ");
+  if (at != std::string::npos) what.resize(at);
+  return what;
+}
+// One top-level statement of write_array: as graph ops, or, when the graph
+// cannot express it, as one StanLIR region (lower_runtime_ifelse), which
+// covers run-time sized locals, draw-dependent control and calls that only
+// the region lowerer has. A Stan Math rejection that lowering finds in a
+// statement that always runs (no branch, loop, short circuit or user
+// function decides what part of it runs) is the error CmdStan raises at
+// every draw that reaches the statement: it becomes an ordered reject op,
+// and the statements after it still lower so the columns stay complete.
+// False, with the reasons in `why`, when neither form lowers.
+bool Lowering::lower_wa_top_stmt(const mir::Stmt& s, std::string* why) {
+  LoopNames scratch;
+  const LoopNames& names = loop_names(s, &scratch);
+  WaSnapshot before = wa_snapshot(names.mentioned, &names.written);
+  // A declaration still binds its name after the reject, so that the
+  // statements after it lower; they never run.
+  const auto bare_decl = [&] {
+    mir::Stmt decl = s;
+    decl.has_init = false;
+    decl.init = mir::Expr{};
+    return decl;
+  };
+  const bool unconditional = always_runs(s);
+  const auto rejected = [&](const StanMathCompileError& e) {
+    WaSnapshot copy = before;
+    wa_restore(copy);
+    emit_error(e.error, stan_math_message(e));
+    if (s.kind == mir::Stmt::Decl && !s.read_transform)
+      lower_top_stmt(bare_decl());
+  };
+  try {
+    lower_top_stmt(s);
+    return true;
+  } catch (const StanMathCompileError& e) {
+    if (unconditional) {
+      rejected(e);
+      return true;
+    }
+    *why = e.what();
+  } catch (const CompileError& e) {
+    *why = e.what();
+  } catch (const std::logic_error& e) {
+    *why = e.what();
+  }
+  WaSnapshot copy = before;
+  wa_restore(copy);
+  // A region carries out only the names that exist before it, so a
+  // declaration whose initializer needs a region is lowered as the bare
+  // declaration followed by an assignment of the initializer.
+  if (s.kind == mir::Stmt::Decl) {
+    if (!s.has_init || s.read_transform) return false;
+    mir::Stmt assign;
+    assign.kind = mir::Stmt::Assignment;
+    assign.lhs = s.decl_id;
+    assign.rhs = s.init;
+    assign.raw = s.raw;
+    std::string assign_why;
+    try {
+      lower_top_stmt(bare_decl());
+      if (lower_wa_top_stmt(assign, &assign_why)) return true;
+      *why += "; as an assignment: " + assign_why;
+    } catch (const CompileError& e) {
+      *why += std::string("; as a bare declaration: ") + e.what();
+    } catch (const std::logic_error& e) {
+      *why += std::string("; as a bare declaration: ") + e.what();
+    }
+    copy = before;
+    wa_restore(copy);
+    return false;
+  }
+  struct LastRegion {
+    bool& flag;
+    explicit LastRegion(bool& f) : flag(f) { flag = true; }
+    ~LastRegion() { flag = false; }
+  };
+  try {
+    LastRegion last(wa_last_region);
+    lower_runtime_ifelse(s);
+    return true;
+  } catch (const StanMathCompileError& e) {
+    if (unconditional) {
+      rejected(e);
+      return true;
+    }
+    *why += std::string("; as a StanLIR region: ") + e.what();
+  } catch (const CompileError& e) {
+    *why += std::string("; as a StanLIR region: ") + e.what();
+  } catch (const std::logic_error& e) {
+    *why += std::string("; as a StanLIR region: ") + e.what();
+  }
+  copy = before;
+  wa_restore(copy);
+  return false;
+}
 CompiledModel::WriteArray Lowering::run_write_array(const mir::Program& p) {
   const auto total_time = prep.start();
   for (const auto& f : p.fun_defs) fun_defs[mir::function_key(f)] = &f;
@@ -1130,21 +1231,14 @@ CompiledModel::WriteArray Lowering::run_write_array(const mir::Program& p) {
               ? "transformed parameters"
               : "write_array";
       wa_rollback(mark);
-      // Keep the valid prefix for diagnostics, but drivers select WaInterp
-      // whenever this marker is set and it evaluates the whole section from
-      // statement zero. There is no continuation frame for an arbitrary
-      // nested failure or its lexical live-outs.
+      // Lowering retries the section with more loops unrolled while this is
+      // set; compile_model refuses the model if it stays set.
       wa.truncated = std::string(section) + " (" + what + ")";
     };
-    try {
-      lower_top_stmt(s);
-    } catch (const CompileError& e) {
-      fail_section(e.what());
-      break;
-    } catch (const std::logic_error& e) {
-      fail_section(e.what());
-      break;
-    }
+    std::string why;
+    if (lower_wa_top_stmt(s, &why)) continue;
+    fail_section(why);
+    break;
   }
   std::vector<int> roots = jac_slots;
   for (const auto& v : out.views) roots.push_back(v.slot);
@@ -1553,7 +1647,6 @@ class WriteArrayLowering {
       } else {
         w = lower(log_prob, {}, {}, budget_.ceiling);
       }
-      fallbacks_ = wa_->out.interpreter_fallbacks;
     } catch (const Lowering::UnrollCeiling& c) {
       past_ceiling = c.loop;
     }
@@ -1564,7 +1657,6 @@ class WriteArrayLowering {
             return lower(log_prob, compact, required, ceiling,
                          "budget_write_array");
           }));
-      fallbacks_ = wa_->out.interpreter_fallbacks;
     }
     // A size that reads an integer a retained loop produced cannot be laid
     // out. Lower write_array again with those loops unrolled, so the section
@@ -1580,15 +1672,10 @@ class WriteArrayLowering {
       unrolled_ = std::move(unrolled);
       unroll_int_loops_ = attempt == 2;
       w = lower(log_prob, {}, {}, 0);
-      fallbacks_ = wa_->out.interpreter_fallbacks;
     }
     if (!w.truncated) keep_under_budget(log_prob, w);
     prep.append(std::move(trace_));
     return w;
-  }
-
-  const std::vector<std::string>& interpreter_fallbacks() const {
-    return fallbacks_;
   }
 
  private:
@@ -1641,13 +1728,11 @@ class WriteArrayLowering {
         Executor::program_bytes(compact->graph) < first_bytes) {
       compact->lowered_in_parallel = want.lowered_in_parallel;
       w = std::move(*compact);
-      fallbacks_ = wa_->out.interpreter_fallbacks;
       return;
     }
     if (freed) {
       w = lower(log_prob, {}, {}, 0);
       w.lowered_in_parallel = want.lowered_in_parallel;
-      fallbacks_ = wa_->out.interpreter_fallbacks;
     }
   }
 
@@ -1723,7 +1808,6 @@ class WriteArrayLowering {
   ProgramBudget budget_;
   std::set<const mir::Stmt*> unrolled_;
   bool unroll_int_loops_ = false;
-  std::vector<std::string> fallbacks_;
   std::vector<std::string> bound_env_, bound_decls_;
   std::optional<Lowering> wa_;
   std::optional<CompiledModel::WriteArray> result_;
@@ -1898,48 +1982,21 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
     // The write_array lowering has its own options; the program property
     // is the model's.
     w.graph.parallel_blas = options.parallel_blas;
-    for (const std::string& note : wa_lowering->interpreter_fallbacks())
-      add_interpreter_fallback(cm, note);
     wa_lowering.reset();
-    if (w.n_unconstrained != cm.n_unconstrained) {
-      // The two graphs read the same draw; if they disagree on its length the
-      // write_array cannot be driven at all. Keep the model, drop the columns,
-      // and say so rather than emitting a silently misaligned CSV.
-      w.truncated = "write_array reads " + std::to_string(w.n_unconstrained) +
-                    " unconstrained values, log_prob reads " +
-                    std::to_string(cm.n_unconstrained) +
-                    (w.truncated ? "; " + *w.truncated : "");
-      w.columns.clear();
-      w.n_tp_start = w.n_gq_start = 0;
-    }
-    // STANLI_WA_FORCE_INTERP is a TEST-ONLY hook: it attaches the
-    // interpreter beside a graph that lowered the whole section, so the
-    // cross-path harness (tests/cross_path.hpp) can read both engines off
-    // one model and hold them against each other on the same draw. It
-    // changes which objects are retained, never what either engine
-    // computes -- the graph above is built identically either way. Never
-    // set it in a shipped environment: drivers PREFER an attached
-    // interpreter (capi.cpp, bridgestan_abi.cpp), so it moves every caller
-    // onto the slow per-draw path.
-    if (w.truncated || debug_env("STANLI_WA_FORCE_INTERP")) {
-      // The graph could not express the whole section; hand the model the
-      // per-draw interpreter, seeded with data + transformed data and the
-      // emission flags the guard blocks test.
-      std::map<std::string, DataMap::Entry> flags;
-      for (const char* flag :
-           {"emit_transformed_parameters__", "emit_generated_quantities__"}) {
-        DataMap::Entry one;
-        one.is_int = true;
-        one.i = {1};
-        one.r = {1.0};
-        flags[flag] = one;
-      }
-      w.interp = std::make_shared<WaInterp>(prog, shared_interp_env(),
-                                            std::move(flags));
-    }
+    if (w.n_unconstrained != cm.n_unconstrained)
+      // The two graphs read the same draw; if they disagree on its length
+      // the write_array cannot be driven at all.
+      throw CompileError("write_array reads " +
+                         std::to_string(w.n_unconstrained) +
+                         " unconstrained values, log_prob reads " +
+                         std::to_string(cm.n_unconstrained) +
+                         (w.truncated ? "; " + *w.truncated : ""));
+    // There is no interpreted write_array: a section that does not lower
+    // completely refuses the model, as a solver callback that StanLIR
+    // cannot express does.
+    if (w.truncated)
+      throw CompileError("write_array cannot be compiled: " + *w.truncated);
     cm.write_array = std::move(w);
-    if (cm.write_array->truncated)
-      add_interpreter_fallback(cm, *cm.write_array->truncated);
   }
   {
     // The inverse parameter transforms. Nothing is interpreted here: the
@@ -2069,18 +2126,6 @@ std::string interpreter_warning(const CompiledModel& cm) {
          "the MIR interpreter, which is far slower: " +
          fallback_items(cm) + ". " + report_request() +
          " Set STANLI_NO_INTERPRETER=1 to refuse such models.";
-}
-
-std::string interpreter_probe_error(const CompiledModel& cm,
-                                    const std::string& failure) {
-  return "stanli: transformed parameters and generated quantities run "
-         "through the MIR interpreter here, and it failed at every probe "
-         "point (" +
-         failure + "), so their columns cannot be found. " +
-         (cm.interpreter_fallbacks.empty()
-              ? std::string()
-              : "No compiled path because: " + fallback_items(cm) + ". ") +
-         report_request();
 }
 
 }  // namespace stanli

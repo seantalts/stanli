@@ -10,7 +10,6 @@
 #include <stanli/mir_decode.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/mir_interp.hpp>
-#include <stanli/wa_interp.hpp>
 
 #include <stan/math.hpp>
 
@@ -33,8 +32,6 @@ using stanli::CompiledModel;
 using stanli::DataMap;
 using stanli::Executor;
 using stanli::MirInterp;
-using stanli::WaInterp;
-using stanli::WaRng;
 using stanli::mir::Expr;
 using stanli::mir::Stmt;
 using stanli::mir::Transform;
@@ -573,24 +570,6 @@ void test_data_arrays() {
         "wrong-depth generated-quantity check fails construction");
 }
 
-std::map<std::string, DataMap::Entry> wa_env(const DataMap& data) {
-  std::map<std::string, DataMap::Entry> env;
-  for (const char* name :
-       {"B", "d_simplex", "d_ordered", "d_positive_ordered", "d_unit_vector",
-        "d_sum_to_zero_vector", "d_corr", "d_cov", "d_cholesky_corr",
-        "d_cholesky_cov", "d_sum_to_zero_matrix"})
-    env[name] = data.at(name);
-  for (const char* flag :
-       {"emit_transformed_parameters__", "emit_generated_quantities__"}) {
-    DataMap::Entry one;
-    one.is_int = true;
-    one.i = {1};
-    one.r = {1.0};
-    env[flag] = std::move(one);
-  }
-  return env;
-}
-
 void test_runtime_phases() {
   const std::string mir = slurp("tests/fixtures/structured_checks.mir");
   const DataMap data =
@@ -612,9 +591,9 @@ void test_runtime_phases() {
         "structured check precedes a later failing scalar declaration");
 
   CompiledModel wa = stanli::compile_model(mir, data);
-  check(wa.write_array && !wa.write_array->interp,
+  check(wa.write_array.has_value(),
         "structured-check fixture has compiled write_array");
-  if (wa.write_array && !wa.write_array->interp) {
+  if (wa.write_array) {
     Executor wex(std::move(wa.write_array->graph));
     wa.write_array->bind(wex);
     wex.params_data()[0] = 0.0;
@@ -622,17 +601,6 @@ void test_runtime_phases() {
     check(outcome([&] { wex.run_forward_only(); }) == Outcome::Domain,
           "generated-quantity structured check rejects compiled write_array");
   }
-
-  auto prog =
-      std::make_shared<stanli::mir::Program>(stanli::decode_program(mir));
-  WaInterp interpreted(prog, wa_env(data));
-  std::map<std::string, DataMap::Entry> params;
-  params["tp_shift"].r = {0.0};
-  params["gq_shift"].r = {1.0};
-  WaRng rng(1234);
-  check(
-      outcome([&] { (void)interpreted.eval(params, rng); }) == Outcome::Domain,
-      "generated-quantity structured check rejects direct MirInterp");
 }
 
 struct Captured {

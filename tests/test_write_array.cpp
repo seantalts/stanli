@@ -23,7 +23,7 @@
 #include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/structured_loop.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <stan/math.hpp>
 #include <stan/model/indexing.hpp>
@@ -88,29 +88,6 @@ stanli::DataMap bound_check_data(int N = 1, int M = 1, int R = 1, int C = 1,
   return d;
 }
 
-// A WaInterp base environment: the listed data entries plus both emit flags.
-std::map<std::string, stanli::DataMap::Entry> emit_env(
-    const stanli::DataMap& data = stanli::DataMap(),
-    std::initializer_list<const char*> keys = {}) {
-  std::map<std::string, stanli::DataMap::Entry> env;
-  for (const char* key : keys) env[key] = data.at(key);
-  for (const char* flag :
-       {"emit_transformed_parameters__", "emit_generated_quantities__"}) {
-    stanli::DataMap::Entry one;
-    one.is_int = true;
-    one.i = {1};
-    one.r = {1.0};
-    env[flag] = one;
-  }
-  return env;
-}
-
-std::map<std::string, stanli::DataMap::Entry> bound_check_env(
-    const stanli::DataMap& data) {
-  return emit_env(
-      data, {"d", "raw", "N", "M", "lo", "R", "C", "BR", "BC", "matrix_lo"});
-}
-
 std::vector<double> read_row(
     const std::vector<stanli::CompiledModel::ParamView>& columns,
     const stanli::Executor& ex) {
@@ -124,8 +101,7 @@ std::vector<double> read_row(
 
 bool compiled_completely(const stanli::CompiledModel& cm,
                          const std::string& what) {
-  if (cm.write_array && !cm.write_array->interp && !cm.write_array->truncated)
-    return true;
+  if (cm.write_array && !cm.write_array->truncated) return true;
   ++failures;
   std::printf("FAIL %s did not compile completely: %s\n", what.c_str(),
               cm.write_array ? cm.write_array->truncated.value_or("").c_str()
@@ -152,39 +128,36 @@ bool expect_rejected(const std::string& text, const stanli::DataMap& data,
   return false;
 }
 
-// The mutated MIR must compile, and write_array must fall back to the
-// interpreter with `reason` (when non-empty) in its truncation note.
-bool expect_interpreted(const std::string& text, const stanli::DataMap& data,
-                        const std::string& reason, const std::string& what,
-                        stanli::CompiledModel* out = nullptr) {
-  stanli::CompiledModel cm;
+// write_array has no interpreted fallback: compile_model must refuse the
+// model with a CompileError that names `reason` (when non-empty).
+bool expect_wa_refused(const std::string& text, const stanli::DataMap& data,
+                       const std::string& reason, const std::string& what) {
   try {
-    cm = stanli::compile_model(text, data);
-  } catch (const std::exception& e) {
+    (void)stanli::compile_model(text, data);
+  } catch (const stanli::CompileError& e) {
+    const std::string message = e.what();
+    if (message.find("write_array cannot be compiled") != std::string::npos &&
+        (reason.empty() || message.find(reason) != std::string::npos))
+      return true;
     ++failures;
-    std::printf("FAIL %s: mutation did not parse/compile: %s\n", what.c_str(),
+    std::printf("FAIL %s: refused for another reason: %s\n", what.c_str(),
                 e.what());
     return false;
-  }
-  if (!cm.write_array || !cm.write_array->interp ||
-      (!reason.empty() && cm.write_array->truncated.value_or("").find(reason) ==
-                              std::string::npos)) {
+  } catch (const std::exception& e) {
     ++failures;
-    std::printf("FAIL %s: got %s\n", what.c_str(),
-                cm.write_array ? cm.write_array->truncated.value_or("").c_str()
-                               : "no write_array");
+    std::printf("FAIL %s: unexpected error: %s\n", what.c_str(), e.what());
     return false;
   }
-  if (out) *out = std::move(cm);
-  return true;
+  ++failures;
+  std::printf("FAIL %s: write_array compiled\n", what.c_str());
+  return false;
 }
 
 void expect_compiled(const std::string& text, const stanli::DataMap& data,
                      const std::string& what) {
   try {
     const stanli::CompiledModel cm = stanli::compile_model(text, data);
-    if (cm.write_array && !cm.write_array->interp && !cm.write_array->truncated)
-      return;
+    if (cm.write_array && !cm.write_array->truncated) return;
     ++failures;
     std::printf("FAIL %s: got %s\n", what.c_str(),
                 cm.write_array ? cm.write_array->truncated.value_or("").c_str()
@@ -202,38 +175,37 @@ bool same_double_bytes(const std::vector<double>& a,
           std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
 }
 
-// Evaluates write_array at q on the graph and on its forced interpreter with
-// equal seeds; the rows must match bitwise. A build without developer
-// switches attaches no interpreter, and then only the graph runs. Returns the
-// graph row.
-std::vector<double> cross_checked_row(const stanli::CompiledModel& cm,
-                                      stanli::Executor& pex,
-                                      stanli::Executor& wex,
-                                      const std::vector<double>& q,
-                                      unsigned seed, const std::string& what) {
-  std::copy(q.begin(), q.end(), pex.params_data());
-  pex.run_forward_only();
+// Evaluates the write_array graph at q with a generator seeded by `seed`
+// and returns the row.
+std::vector<double> graph_row(const stanli::CompiledModel& cm,
+                              const std::vector<double>& q, unsigned seed) {
+  stanli::Executor wex(stanli::Graph(cm.write_array->graph));
+  cm.write_array->bind(wex);
   std::copy(q.begin(), q.end(), wex.params_data());
-  stanli::WaRng graph_rng(seed);
-  wex.run_forward_only(stanli::EvalState{&graph_rng});
-  std::vector<double> row = read_row(cm.write_array->columns, wex);
-  if (!cm.write_array->interp) {
-    if (debug_switches_available()) {
-      ++failures;
-      std::printf("FAIL %s: no interpreter attached\n", what.c_str());
-    } else {
-      std::printf("SKIP %s interpreter comparison: needs developer switches\n",
-                  what.c_str());
-    }
-    return row;
-  }
-  stanli::WaRng interp_rng(seed);
-  if (!same_double_bytes(row, cm.write_array->interp->eval(
-                                  cm.constrained_env(pex), interp_rng))) {
+  stanli::WaRng rng(seed);
+  wex.run_forward_only(stanli::EvalState{&rng});
+  return read_row(cm.write_array->columns, wex);
+}
+
+// The rows of `cm` and of the same model with structured loops turned off
+// (every loop unrolled) must agree bit for bit at q with equal seeds.
+void expect_unrolled_rows(const std::string& text, const stanli::DataMap& data,
+                          const std::vector<double>& row,
+                          const std::vector<double>& q, unsigned seed,
+                          const std::string& what) {
+  test_setenv("STANLI_STRUCTURED_LOOPS", "0");
+  stanli::CompiledModel unrolled = stanli::compile_model(text, data);
+  test_unsetenv("STANLI_STRUCTURED_LOOPS");
+  if (!unrolled.write_array || unrolled.write_array->truncated) {
     ++failures;
-    std::printf("FAIL %s: graph and interpreter rows differ\n", what.c_str());
+    std::printf("FAIL %s: unrolled write_array did not compile\n",
+                what.c_str());
+    return;
   }
-  return row;
+  if (!same_double_bytes(row, graph_row(unrolled, q, seed))) {
+    ++failures;
+    std::printf("FAIL %s: rows differ from the unrolled loops\n", what.c_str());
+  }
 }
 
 std::string joined(const std::vector<stanli::CompiledModel::ParamView>& cols) {
@@ -345,34 +317,20 @@ void test_wanames_pipeline() {
     }
 }
 
-// Run the same write-array MIR directly through the broad interpreter. The
-// graph and interpreter intentionally store values differently; what they
-// must share is the logical column schema and the observable row.
-void test_wanames_interpreter_schema() {
+// The whole write_array row of wanames, including the constrained
+// parameters in CmdStan's column order.
+void test_wanames_row() {
   using namespace stanli;
-  auto prog = std::make_shared<mir::Program>(
-      stanli::decode_program(slurp("tests/fixtures/wanames.mir")));
-
-  std::map<std::string, DataMap::Entry> base = emit_env();
-  WaInterp wi(prog, std::move(base));
-
-  std::map<std::string, DataMap::Entry> params;
-  params["s"].r = {0.375};
-  params["v"].r = {5.0};
-  params["v"].dims = {1};
-  params["M"].r = {11.0, 12.0, 13.0, 14.0, 15.0, 16.0};
-  params["M"].dims = {2, 3};
-
-  WaRng rng(1234);
-  const std::vector<double> row = wi.eval(params, rng);
-  expect_eq("wanames interpreted header", joined(wi.columns()),
-            "s,v.1,M.1.1,M.2.1,M.1.2,M.2.2,M.1.3,M.2.3,"
-            "gq.1.1,gq.2.1,gq.1.2,gq.2.2");
+  CompiledModel cm =
+      compile_model(slurp("tests/fixtures/wanames.mir"), DataMap());
+  if (!compiled_completely(cm, "wanames")) return;
+  const std::vector<double> row =
+      graph_row(cm, {0.375, 5.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0}, 1234);
   const std::vector<double> want{0.375, 5.0,  11.0,   12.0,   13.0,   14.0,
                                  15.0,  16.0, 11.375, 21.375, 12.375, 22.375};
   if (row != want) {
     ++failures;
-    std::printf("FAIL wanames interpreted row\n");
+    std::printf("FAIL wanames row\n");
     const size_t n = std::max(row.size(), want.size());
     for (size_t i = 0; i < n; ++i) {
       const double got = i < row.size() ? row[i] : NAN;
@@ -386,32 +344,21 @@ void test_wanames_interpreter_schema() {
 // CmdStan's write_array adds `target +=` to an accumulator that starts at 0,
 // and target() reads it back: the generated C++ calls
 // f_lp<propto__>(lp__, lp_accum__, pstream__) and then
-// t = get_lp(lp__, lp_accum__). The interpreter used to refuse the statement.
-void test_interpreter_target_increment() {
+// t = get_lp(lp__, lp_accum__). Here t = 0.5.
+void test_write_array_target_increment() {
   using namespace stanli;
-  auto prog = std::make_shared<mir::Program>(
-      stanli::decode_program(slurp("tests/fixtures/wa_interp_target.mir")));
-  WaInterp wi(prog, emit_env());
-  std::map<std::string, DataMap::Entry> params;
-  params["p"].r = {0.25};
-  WaRng rng(1234);
-  std::vector<double> row;
-  try {
-    row = wi.eval(params, rng);
-  } catch (const std::exception& e) {
+  CompiledModel cm =
+      compile_model(slurp("tests/fixtures/wa_interp_target.mir"), DataMap());
+  if (!compiled_completely(cm, "wa_interp_target")) return;
+  expect_eq("target increment header", joined(cm.write_array->columns), "p,t");
+  if (graph_row(cm, {0.25}, 1234) != std::vector<double>{0.25, 0.5}) {
     ++failures;
-    std::printf("FAIL interpreted target increment threw: %s\n", e.what());
-    return;
-  }
-  expect_eq("interpreted target increment header", joined(wi.columns()), "p,t");
-  if (row != std::vector<double>{0.25, 0.5}) {
-    ++failures;
-    std::printf("FAIL interpreted target increment row\n");
+    std::printf("FAIL target increment row\n");
   }
 }
 
 // A bare real container is NaN in every element the block never assigns,
-// which is what CmdStan writes and what the interpreter already produced.
+// which is what CmdStan writes.
 void test_gq_bare_fill_is_nan() {
   using namespace stanli;
   DataMap data;
@@ -486,20 +433,6 @@ void test_gq_name_shadowing() {
     row.insert(row.end(), p, p + c.len);
   }
   expect_row("compiled", row);
-
-  // A stale three-wide `x` in the base environment must not widen the row.
-  auto prog = std::make_shared<mir::Program>(
-      stanli::decode_program(slurp("tests/fixtures/gqshadow.mir")));
-  std::map<std::string, DataMap::Entry> base = emit_env();
-  base["x"].r = {1.0, 1.0, 1.0};
-  base["x"].dims = {3};
-  WaInterp interpreted(prog, std::move(base));
-  std::map<std::string, DataMap::Entry> params;
-  params["mu"].r = {0.375};
-  WaRng rng(1234);
-  expect_row("interpreted", interpreted.eval(params, rng));
-  expect_eq("gqshadow interpreted header", joined(interpreted.columns()),
-            "mu,x.1,x.2");
 }
 
 // CmdStan's write_array runs `target +=` into its own accumulator, which
@@ -527,18 +460,6 @@ void test_write_array_target_lp() {
     wex.run_forward_only();
     expect_row("compiled", read_row(cm.write_array->columns, wex));
   }
-
-  auto prog = std::make_shared<mir::Program>(stanli::decode_program(text));
-  WaInterp interpreted(prog, emit_env());
-  std::map<std::string, DataMap::Entry> params;
-  params["x"].r = {0.25};
-  WaRng rng(1);
-  try {
-    expect_row("interpreted", interpreted.eval(params, rng));
-  } catch (const std::exception& e) {
-    ++failures;
-    std::printf("FAIL wa_target_lp interpreted threw: %s\n", e.what());
-  }
 }
 
 // The `~` statement adds a target term to the write_array graph before the
@@ -565,30 +486,29 @@ void test_write_array_tp_lp_refused() {
   }
 }
 
-// WaInterp remains the independent oracle for caller-owned RNG and runtime
-// control now that the same section can also compile completely.
-void test_interpreted_gq() {
+// Caller-owned RNG and runtime control in one compiled section.
+void test_gqrng_graph() {
   using namespace stanli;
   DataMap data;
   data.set_int("N", 5);
   const std::string text = slurp("tests/fixtures/gqrng.mir");
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "gqrng")) return;
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  std::map<std::string, DataMap::Entry> base = emit_env(data, {"N"});
-  WaInterp wi(program, std::move(base));
-  std::map<std::string, DataMap::Entry> params;
-  DataMap::Entry sig;
-  sig.r = {1.7};
-  params["sigma"] = sig;
+  expect_eq("gqrng header", joined(cm.write_array->columns),
+            "sigma,yrep,crep,branchy,p");
+  // One constrained parameter, no transformed parameters, the rest
+  // generated quantities.
+  expect_idx("gqrng n_tp_start", cm.write_array->n_tp_start, 1);
+  expect_idx("gqrng n_gq_start", cm.write_array->n_gq_start, 1);
+  Executor wex(Graph(cm.write_array->graph));
+  cm.write_array->bind(wex);
+  wex.params_data()[0] = std::log(1.7);  // sigma's unconstrained form
   WaRng rng(42);
-  const std::vector<double> r1 = wi.eval(params, rng);
-  expect_eq("gqrng header", joined(wi.columns()), "sigma,yrep,crep,branchy,p");
-  // The interpreter discovers the same section boundaries the graph
-  // lowering records: one constrained parameter, no transformed
-  // parameters, the rest generated quantities.
-  expect_idx("gqrng interp n_tp_start", wi.n_tp_start(), 1);
-  expect_idx("gqrng interp n_gq_start", wi.n_gq_start(), 1);
+  const auto draw = [&] {
+    wex.run_forward_only(EvalState{&rng});
+    return read_row(cm.write_array->columns, wex);
+  };
+  const std::vector<double> r1 = draw();
   if (r1.size() != 5) {
     ++failures;
     std::printf("FAIL gqrng: row size %zu\n", r1.size());
@@ -600,21 +520,22 @@ void test_interpreted_gq() {
       std::printf("FAIL gqrng %s: got %.17g want %.17g\n", what, got, want);
     }
   };
-  expect_val("sigma passthrough", r1[0], 1.7);
+  const double sigma = std::exp(std::log(1.7));
+  WaRng ref(42);
+  const double want_yrep = stan::math::normal_rng(0, sigma, ref.gen());
+  const int want_crep = stan::math::binomial_rng(5, 0.5, ref.gen());
+  expect_val("sigma passthrough", r1[0], sigma);
+  expect_val("yrep", r1[1], want_yrep);
+  expect_val("crep", r1[2], (double)want_crep);
   expect_val("branchy (sigma > 1)", r1[3], 1.0);
   expect_val("prod", r1[4], 6.0);
-  const double crep = r1[2];
-  if (crep != std::floor(crep) || crep < 0.0 || crep > 5.0) {
-    ++failures;
-    std::printf("FAIL gqrng crep: %.17g not an int in [0,5]\n", crep);
-  }
   rng.seed(42);
-  const std::vector<double> r2 = wi.eval(params, rng);
+  const std::vector<double> r2 = draw();
   if (r1 != r2) {
     ++failures;
     std::printf("FAIL gqrng: same seed, different row\n");
   }
-  const std::vector<double> r3 = wi.eval(params, rng);
+  const std::vector<double> r3 = draw();
   if (r3[1] == r1[1]) {
     ++failures;
     std::printf("FAIL gqrng: RNG stream did not advance across draws\n");
@@ -622,13 +543,10 @@ void test_interpreted_gq() {
 }
 
 // gumbel_rng, dirichlet_rng and beta_binomial_rng all now have graph
-// opcodes, so the whole generated-quantities section compiles completely --
-// no WaInterp fallback. Drive the compiled graph and check every draw
-// matches stan-math on a parallel WaRng consumed in the same source order:
-// gumbel first, then the whole-vector dirichlet, then the integer
-// beta_binomial. A separately constructed WaInterp on the same MIR is the
-// second witness, so a graph/interpreter divergence cannot hide behind
-// agreement with only one of the two.
+// opcodes, so the whole generated-quantities section compiles completely. Drive
+// the compiled graph and check every draw matches stan-math on a parallel WaRng
+// consumed in the same source order: gumbel first, then the whole-vector
+// dirichlet, then the integer beta_binomial.
 void test_compiled_extra_rng() {
   using namespace stanli;
   DataMap data;
@@ -647,21 +565,8 @@ void test_compiled_extra_rng() {
     return read_row(cm.write_array->columns, wex);
   };
 
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  std::map<std::string, DataMap::Entry> base = emit_env(data, {"N"});
-  WaInterp wi(program, std::move(base));
-  std::map<std::string, DataMap::Entry> params;
-  DataMap::Entry sig;
-  sig.r = {1.3};
-  params["sigma"] = sig;
-
-  WaRng graph_rng(7), interp_rng(7), ref(7);
+  WaRng graph_rng(7), ref(7);
   const std::vector<double> row = graph_row(graph_rng);
-  const std::vector<double> interp_row = wi.eval(params, interp_rng);
-  if (row != interp_row) {
-    ++failures;
-    std::printf("FAIL gqrng_extra: graph and interpreter rows differ\n");
-  }
   if (row.size() != 6) {
     ++failures;
     std::printf("FAIL gqrng_extra: row size %zu\n", row.size());
@@ -695,9 +600,8 @@ void test_compiled_extra_rng() {
 
 // RNG draws inside a runtime-control region: the section compiles to the
 // register machine, which runs the graph's own OP_RNG kernel through
-// Program::CALL. The interpreter is the reference for what the section used
-// to do -- same draws, same order, same positions in one stream -- and
-// stan-math for what each draw is.
+// Program::CALL. stan-math on a parallel stream is the reference: the same
+// draws, in the same order, at the same positions in one stream.
 void test_compiled_region_rng() {
   using namespace stanli;
   DataMap data;
@@ -716,19 +620,6 @@ void test_compiled_region_rng() {
   wex.run_forward_only(EvalState{&graph_rng});
   std::vector<double> row = read_row(cm.write_array->columns, wex);
 
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  std::map<std::string, DataMap::Entry> base = emit_env(data, {"K"});
-  WaInterp wi(program, std::move(base));
-  std::map<std::string, DataMap::Entry> params;
-  DataMap::Entry sig;
-  sig.r = {sigma};
-  params["sigma"] = sig;
-  WaRng interp_rng(11);
-  const std::vector<double> interp_row = wi.eval(params, interp_rng);
-  if (row != interp_row) {
-    ++failures;
-    std::printf("FAIL gqrngregion: graph and interpreter rows differ\n");
-  }
   if (row.size() != 10) {
     ++failures;
     std::printf("FAIL gqrngregion: row size %zu\n", row.size());
@@ -805,30 +696,19 @@ void test_region_rng_is_not_folded() {
 }
 
 // neg_binomial_2_lpmf and multi_normal_lpdf as value-returning densities in
-// a runtime-control region: no graph opcode, so the whole section runs on
-// WaInterp. Check the accumulated values against stan-math directly.
-void test_interpreted_gq_densities() {
+// a runtime-control region, where the integer outcome is known only at run
+// time. Check the accumulated values against stan-math directly.
+void test_compiled_gq_densities() {
   using namespace stanli;
   DataMap data = DataMap::from_json_file("tests/fixtures/gqdensity.json");
   const std::string text = slurp("tests/fixtures/gqdensity.mir");
   CompiledModel cm = compile_model(text, data);
-  if (!cm.write_array || !cm.write_array->interp) {
-    ++failures;
-    std::printf("FAIL gqdensity: expected an attached interpreter\n");
-    return;
-  }
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  std::map<std::string, DataMap::Entry> base =
-      emit_env(data, {"K", "counts", "y", "Sigma"});
-  WaInterp wi(program, std::move(base));
-  std::map<std::string, DataMap::Entry> params;
-  DataMap::Entry mu;
-  mu.dims = {2};
-  mu.r = {0.4, -0.7};
-  params["mu"] = mu;
-  WaRng rng(11);
-  const std::vector<double> row = wi.eval(params, rng);
-  expect_eq("gqdensity header", joined(wi.columns()), "mu.1,mu.2,nb,mvn,i");
+  if (!compiled_completely(cm, "gqdensity")) return;
+  const std::vector<double> row = graph_row(cm, {0.4, -0.7}, 11);
+  expect_eq("gqdensity header", joined(cm.write_array->columns),
+            "mu.1,mu.2,nb,mvn,i");
+  expect_idx("gqdensity row width", row.size(), 5);
+  if (row.size() != 5) return;
 
   const std::vector<int> counts = {3, 0};
   double want_nb = 0.0;
@@ -851,32 +731,28 @@ void test_interpreted_gq_densities() {
   expect_close("multi_normal accumulation", row[3], want_mvn);
 }
 
-// The interpreter's own closed forms for the GP covariances, over
-// array[N] vector[D] coordinates.
-void test_interpreted_gq_gp_covariances() {
+// The GP covariances over array[N] vector[D] coordinates.
+void test_compiled_gq_gp_covariances() {
   using namespace stanli;
-  const std::string text = slurp("tests/fixtures/gpmatern.mir");
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  std::map<std::string, DataMap::Entry> base = emit_env();
-  WaInterp wi(program, std::move(base));
+  CompiledModel cm =
+      compile_model(slurp("tests/fixtures/gpmatern.mir"), DataMap());
+  if (!compiled_completely(cm, "gpmatern")) return;
 
   std::vector<Eigen::VectorXd> pts(3, Eigen::VectorXd(2));
   pts[0] << 0.3, -0.7;
   pts[1] << 1.1, -0.2;
   pts[2] << 0.4, 0.9;
-  const double alpha = 0.85, rho = 1.3;
-  std::map<std::string, DataMap::Entry> params;
-  DataMap::Entry x;
-  x.dims = {3, 2};
-  for (int d = 0; d < 2; ++d)
-    for (int n = 0; n < 3; ++n) x.r.push_back(pts[(size_t)n](d));
-  params["x"] = x;
-  params["alpha"].r = {alpha};
-  params["rho"].r = {rho};
+  // alpha and rho have lower bounds of zero, so their unconstrained values
+  // are logs.
+  const double alpha = std::exp(std::log(0.85)), rho = std::exp(std::log(1.3));
+  std::vector<double> q;
+  for (int n = 0; n < 3; ++n)
+    for (int d = 0; d < 2; ++d) q.push_back(pts[(size_t)n](d));
+  q.push_back(std::log(0.85));
+  q.push_back(std::log(1.3));
 
-  WaRng rng(7);
-  const std::vector<double> row = wi.eval(params, rng);
-  expect_idx("gpmatern interpreted row width", row.size(), 44);
+  const std::vector<double> row = graph_row(cm, q, 7);
+  expect_idx("gpmatern row width", row.size(), 44);
   if (row.size() != 44) return;
 
   const Eigen::MatrixXd want[4] = {
@@ -900,8 +776,8 @@ void test_interpreted_gq_gp_covariances() {
 }
 
 // multiply_lower_tri_self_transpose in a runtime-control region. The register
-// machine carries it now, so the whole section compiles; the interpreter runs
-// beside it here because both still have to agree. The function zeros A's
+// machine carries it now, so the whole section compiles. The function zeros
+// A's
 // upper triangle before forming L L', so a full A * A' would disagree on
 // every entry that touches a dropped element.
 void test_compiled_multiply_lower_tri() {
@@ -920,21 +796,6 @@ void test_compiled_multiply_lower_tri() {
   WaRng graph_rng(3);
   wex.run_forward_only(EvalState{&graph_rng});
   std::vector<double> row = read_row(cm.write_array->columns, wex);
-
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  std::map<std::string, DataMap::Entry> base = emit_env(data, {"M"});
-  WaInterp wi(program, std::move(base));
-  std::map<std::string, DataMap::Entry> params;
-  DataMap::Entry A;
-  A.dims = {3, 3};
-  A.r.assign(a, a + 9);
-  params["A"] = A;
-  WaRng interp_rng(3);
-  const std::vector<double> interp_row = wi.eval(params, interp_rng);
-  if (row != interp_row) {
-    ++failures;
-    std::printf("FAIL mlt: graph and interpreter rows differ\n");
-  }
 
   Eigen::MatrixXd Am(3, 3);
   for (int c = 0; c < 3; ++c)
@@ -967,11 +828,6 @@ void test_array_of_matrix_columns() {
     std::printf("FAIL amatwa: no write_array\n");
     return;
   }
-  Executor pex(std::move(cm.graph));
-  cm.bind(pex);
-  for (int64_t k = 0; k < pex.n_params(); ++k) pex.params_data()[k] = (double)k;
-  pex.run_forward_only();
-
   Executor wex(std::move(cm.write_array->graph));
   cm.write_array->bind(wex);
   // Distinct values, so any misplaced element names itself.
@@ -1008,65 +864,37 @@ void test_array_of_matrix_columns() {
         // and so does the data it copied
         expect_val("gd" + ix, (double)(100 * k + 10 * i + j));
       }
-
-  // The fallback interpreter has a different physical layout. Feed it
-  // through CompiledModel's one arena-to-logical boundary and require the
-  // exact same named row, including the rank-three parameter that the old
-  // boundary rejected outright.
-  auto prog = std::make_shared<mir::Program>(
-      stanli::decode_program(slurp("tests/fixtures/amatwa.mir")));
-  std::map<std::string, DataMap::Entry> base = emit_env(data, {"d"});
-  WaInterp interpreted(prog, std::move(base));
-  WaRng rng(1234);
-  const std::vector<double> interpreted_values =
-      interpreted.eval(cm.constrained_env(pex), rng);
-  const std::vector<std::string> interpreted_names =
-      CompiledModel::csv_names(interpreted.columns());
-  std::map<std::string, double> interpreted_row;
-  for (size_t i = 0; i < interpreted_values.size(); ++i)
-    interpreted_row[interpreted_names.at(i)] = interpreted_values[i];
-  if (interpreted_row != row) {
-    ++failures;
-    std::printf("FAIL amatwa: interpreted and compiled rows differ\n");
-    for (const auto& [name, value] : row) {
-      auto it = interpreted_row.find(name);
-      if (it == interpreted_row.end())
-        std::printf("  missing interpreted column %s\n", name.c_str());
-      else if (it->second != value)
-        std::printf("  %s got %.17g want %.17g\n", name.c_str(), it->second,
-                    value);
-    }
-  }
 }
 
-// The RNG state belongs to the CALLER, not to the model. One WaInterp
-// serves any number of independent streams, which is what lets concurrent
-// chains draw generated quantities through one shared model without
-// sharing a stream -- the thing a model-owned member cannot express.
+// The RNG state belongs to the CALLER, not to the model. One write_array
+// executor serves any number of independent streams, which is what lets
+// concurrent chains draw generated quantities through one shared model
+// without sharing a stream -- the thing a model-owned member cannot express.
 void test_caller_owned_rng() {
   using namespace stanli;
   DataMap data;
   data.set_int("N", 5);
-  auto program = std::make_shared<mir::Program>(
-      stanli::decode_program(slurp("tests/fixtures/gqrng.mir")));
-  std::map<std::string, DataMap::Entry> base = emit_env(data, {"N"});
-  WaInterp wi(program, std::move(base));
-  std::map<std::string, DataMap::Entry> params;
-  DataMap::Entry sig;
-  sig.r = {1.7};
-  params["sigma"] = sig;
+  CompiledModel cm = compile_model(slurp("tests/fixtures/gqrng.mir"), data);
+  if (!compiled_completely(cm, "gqrng")) return;
+  Executor wex(Graph(cm.write_array->graph));
+  cm.write_array->bind(wex);
+  wex.params_data()[0] = std::log(1.7);
+  const auto eval = [&](WaRng& rng) {
+    wex.run_forward_only(EvalState{&rng});
+    return read_row(cm.write_array->columns, wex);
+  };
 
-  // Two states, same seed, interleaved through ONE interpreter: each
+  // Two states, same seed, interleaved through ONE executor: each
   // advances on its own, so the two sequences agree draw for draw.
   WaRng a(42), b(42);
-  const std::vector<double> a1 = wi.eval(params, a);
-  const std::vector<double> b1 = wi.eval(params, b);
+  const std::vector<double> a1 = eval(a);
+  const std::vector<double> b1 = eval(b);
   if (a1 != b1) {
     ++failures;
     std::printf("FAIL caller-owned rng: same seed, different first draw\n");
   }
-  const std::vector<double> a2 = wi.eval(params, a);
-  const std::vector<double> b2 = wi.eval(params, b);
+  const std::vector<double> a2 = eval(a);
+  const std::vector<double> b2 = eval(b);
   if (a2 != b2) {
     ++failures;
     std::printf("FAIL caller-owned rng: streams diverged on the second draw\n");
@@ -1077,7 +905,7 @@ void test_caller_owned_rng() {
   }
   // A distinct seed is a distinct stream.
   WaRng c(43);
-  const std::vector<double> c1 = wi.eval(params, c);
+  const std::vector<double> c1 = eval(c);
   if (c1[1] == a1[1]) {
     ++failures;
     std::printf("FAIL caller-owned rng: seed 43 matched seed 42\n");
@@ -1089,7 +917,7 @@ void test_transformed_parameter_checks() {
   const std::string mir = slurp("tests/fixtures/data_and_tp_checks.mir");
   DataMap data = bound_check_data();
   CompiledModel cm = compile_model(mir, data);
-  if (!cm.write_array || cm.write_array->interp) {
+  if (!cm.write_array) {
     ++failures;
     std::printf("FAIL bound-check fixture has no compiled write_array\n");
     return;
@@ -1109,27 +937,11 @@ void test_transformed_parameter_checks() {
     std::printf("FAIL compiled write_array did not enforce z lower bound\n");
   }
 
-  auto prog = std::make_shared<mir::Program>(stanli::decode_program(mir));
-  WaInterp interpreted(prog, bound_check_env(data));
-  std::map<std::string, DataMap::Entry> params;
-  params["x"].r = {-1.0};
-  WaRng rng(1234);
-  bool interp_rejected = false;
-  try {
-    (void)interpreted.eval(params, rng);
-  } catch (const std::domain_error& e) {
-    interp_rejected = std::string(e.what()).find("z") != std::string::npos;
-  }
-  if (!interp_rejected) {
-    ++failures;
-    std::printf("FAIL interpreted write_array did not enforce z lower bound\n");
-  }
-
   auto compiled_shape_rejects = [&](DataMap mismatch, double x,
                                     const std::string& name) {
     try {
       CompiledModel bad = compile_model(mir, mismatch);
-      if (!bad.write_array || bad.write_array->interp) return false;
+      if (!bad.write_array) return false;
       Executor ex(std::move(bad.write_array->graph));
       bad.write_array->bind(ex);
       ex.params_data()[0] = x;
@@ -1142,36 +954,17 @@ void test_transformed_parameter_checks() {
     }
     return false;
   };
-  auto interpreted_shape_rejects = [&](DataMap mismatch, double x,
-                                       const std::string& name) {
-    try {
-      WaInterp wi(prog, bound_check_env(mismatch));
-      std::map<std::string, DataMap::Entry> p;
-      p["x"].r = {x};
-      WaRng local_rng(1234);
-      try {
-        (void)wi.eval(p, local_rng);
-      } catch (const std::invalid_argument& e) {
-        return std::string(e.what()).find(name) != std::string::npos;
-      }
-    } catch (const std::exception&) {
-    }
-    return false;
-  };
   const DataMap vector_mismatch = bound_check_data(1, 2);
   const DataMap matrix_mismatch = bound_check_data(1, 1, 1, 2, 2, 1);
-  if (!compiled_shape_rejects(vector_mismatch, 0.0, "bounded") ||
-      !interpreted_shape_rejects(vector_mismatch, 0.0, "bounded")) {
+  if (!compiled_shape_rejects(vector_mismatch, 0.0, "bounded")) {
     ++failures;
     std::printf("FAIL write_array vector-bound mismatch phase\n");
   }
-  if (!compiled_shape_rejects(vector_mismatch, -1.0, "bounded") ||
-      !interpreted_shape_rejects(vector_mismatch, -1.0, "bounded")) {
+  if (!compiled_shape_rejects(vector_mismatch, -1.0, "bounded")) {
     ++failures;
     std::printf("FAIL write_array dimension-check ordering\n");
   }
-  if (!compiled_shape_rejects(matrix_mismatch, 0.0, "bounded_matrix") ||
-      !interpreted_shape_rejects(matrix_mismatch, 0.0, "bounded_matrix")) {
+  if (!compiled_shape_rejects(matrix_mismatch, 0.0, "bounded_matrix")) {
     ++failures;
     std::printf("FAIL write_array matrix-bound mismatch phase\n");
   }
@@ -1188,11 +981,12 @@ const stanli::StructuredLoop* find_retained_loop(const stanli::Graph& g) {
 }
 }  // namespace
 
-// write_array retains the same data-bounded loop log_prob retains as
-// OP_LOOP, and its rows match the forced interpreter at three points.
-void expect_retained_write_array_loop(const std::string& stem,
-                                      const stanli::DataMap& data) {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
+// write_array retains the same data-bounded loop that log_prob retains as
+// OP_LOOP, and its rows match `want` (the row at mu from a generator seeded
+// by 7) at three points.
+void expect_retained_write_array_loop(
+    const std::string& stem, const stanli::DataMap& data,
+    const std::function<std::vector<double>(double, stanli::WaRng&)>& want) {
   using namespace stanli;
   const std::string text = slurp("tests/fixtures/" + stem + ".mir");
 
@@ -1220,37 +1014,29 @@ void expect_retained_write_array_loop(const std::string& stem,
         stem.c_str());
   }
 
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
-  CompiledModel cross = compile_model(text, data);
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
-  if (!cross.write_array || !cross.write_array->interp) {
-    ++failures;
-    std::printf("FAIL %s: no interpreter attached for cross-check\n",
-                stem.c_str());
-    return;
-  }
-
-  Executor pex(cross.graph);
-  cross.bind(pex);
-  Executor wex(std::move(cross.write_array->graph));
-  cross.write_array->bind(wex);
-
   std::vector<std::vector<double>> graph_rows;
-  for (double mu : {1.3, -0.7, 0.05})
-    graph_rows.push_back(cross_checked_row(
-        cross, pex, wex, {mu}, 7, stem + " at mu=" + std::to_string(mu)));
+  for (double mu : {1.3, -0.7, 0.05}) {
+    graph_rows.push_back(graph_row(cm, {mu}, 7));
+    WaRng rng(7);
+    if (!same_double_bytes(graph_rows.back(), want(mu, rng))) {
+      ++failures;
+      std::printf("FAIL %s at mu=%g: row differs from Stan Math\n",
+                  stem.c_str(), mu);
+    }
+  }
   if (graph_rows[0] == graph_rows[1] || graph_rows[1] == graph_rows[2]) {
     ++failures;
     std::printf("FAIL %s: draws did not vary\n", stem.c_str());
   }
 }
 
+double alternating(int i) { return (i % 2 == 0) ? 1.5 : -1.5; }
+
 stanli::DataMap alternating_y(int n) {
   stanli::DataMap data;
   data.set_int("N", n);
   std::vector<double> y(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i)
-    y[static_cast<size_t>(i)] = (i % 2 == 0) ? 1.5 : -1.5;
+  for (int i = 0; i < n; ++i) y[static_cast<size_t>(i)] = alternating(i);
   data.set_real_array("y", y);
   return data;
 }
@@ -1258,15 +1044,24 @@ stanli::DataMap alternating_y(int n) {
 // A large data-bounded for loop with an if/else island in each iteration
 // computes a transformed parameter vector in the model. log_prob already
 // retains it as OP_LOOP under the default automatic policy. write_array has to
-// retain the same loop rather than fall back to the per-draw interpreter.
+// retain the same loop rather than unroll it.
 void test_write_array_retained_loop() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  expect_retained_write_array_loop("structured_wa_region", alternating_y(32));
+  const int n = 32;
+  expect_retained_write_array_loop(
+      "structured_wa_region", alternating_y(n),
+      [](double mu, stanli::WaRng& rng) {
+        std::vector<double> row{mu}, noisy;
+        for (int i = 0; i < n; ++i) {
+          const double y = alternating(i);
+          const double z = mu * y > 0 ? mu + y : -mu + y;
+          row.push_back(z);
+          noisy.push_back(stan::math::normal_rng(z, 1.0, rng.gen()));
+        }
+        row.insert(row.end(), noisy.begin(), noisy.end());
+        return row;
+      });
 }
 
-// A loop that carries a value from one iteration to the next is retained in
-// write_array once the graph is already large, and unrolled otherwise. Both
-// forms produce the interpreter's rows.
 // write_array only runs forward, so its executor keeps no adjoint for any
 // slot, and a copy of it keeps none either. Asking it for a gradient is an
 // error rather than a read of storage it never allocated.
@@ -1370,6 +1165,9 @@ void test_write_array_reused_values() {
   }
 }
 
+// A loop that carries a value from one iteration to the next is retained in
+// write_array once the graph is already large, and unrolled otherwise. Both
+// forms give the same rows.
 void test_write_array_carried_loop() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
@@ -1396,41 +1194,10 @@ void test_write_array_carried_loop() {
       std::printf("FAIL structured_wa_carried T=%d: retained=%d\n", t,
                   retained ? 1 : 0);
     }
-    test_setenv("STANLI_WA_FORCE_INTERP", "1");
-    CompiledModel cross = compile_model(text, data);
-    test_unsetenv("STANLI_WA_FORCE_INTERP");
-    if (!cross.write_array || !cross.write_array->interp) {
-      ++failures;
-      std::printf("FAIL structured_wa_carried T=%d: no interpreter\n", t);
-      continue;
-    }
-    Executor pex(cm.graph);
-    cm.bind(pex);
-    Executor wex(std::move(cm.write_array->graph));
-    cm.write_array->bind(wex);
-    for (const double mu : {0.4, -1.1, 2.0}) {
-      pex.params_data()[0] = mu;
-      pex.run_forward_only();
-      wex.params_data()[0] = mu;
-      WaRng graph_rng(3);
-      wex.run_forward_only(EvalState{&graph_rng});
-      std::vector<double> row;
-      for (const auto& c : cm.write_array->columns) {
-        const double* p = wex.value_ptr(c.slot);
-        for (int64_t i = 0; i < c.len; ++i)
-          row.push_back(p[c.storage_index(i)]);
-      }
-      WaRng interp_rng(3);
-      const std::vector<double> interp_row = cross.write_array->interp->eval(
-          cross.constrained_env(pex), interp_rng);
-      if (!same_double_bytes(row, interp_row)) {
-        ++failures;
-        std::printf(
-            "FAIL structured_wa_carried T=%d: graph/interp rows differ at "
-            "mu=%g\n",
-            t, mu);
-      }
-    }
+    for (const double mu : {0.4, -1.1, 2.0})
+      expect_unrolled_rows(text, data, graph_row(cm, {mu}, 3), {mu}, 3,
+                           "structured_wa_carried T=" + std::to_string(t) +
+                               " mu=" + std::to_string(mu));
   }
 }
 
@@ -1440,17 +1207,26 @@ void test_write_array_carried_loop() {
 // sibling forced the whole block through one register-program island
 // before write_array tried the loop as its own region.
 void test_write_array_block_order() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  stanli::DataMap data = alternating_y(32);
+  const int n = 32;
+  stanli::DataMap data = alternating_y(n);
   data.set_int("lim", 3);
   data.set_int_array("whenmat", std::vector<int>(40, 1), {8, 5});
-  expect_retained_write_array_loop("structured_wa_block_order", data);
+  // The while loop leaves acc at lim, and every whenmat entry is 1.
+  expect_retained_write_array_loop(
+      "structured_wa_block_order", data, [](double mu, stanli::WaRng&) {
+        std::vector<double> row{mu};
+        for (int i = 0; i < n; ++i) {
+          const double y = alternating(i);
+          row.push_back(mu * y > 0 ? mu + 3.0 : -mu * y + 3.0);
+        }
+        return row;
+      });
 }
 
 // normal_rng(vector, vector) and normal_rng(vector, real) both return
 // array[] real. The scalar RNG lowering has to broadcast each argument
-// (scalar or vector-length) and draw one element at a time from the same
-// stream order the interpreter's vectorized fallback uses.
+// (scalar or vector-length) and draw one element at a time in Stan's
+// stream order.
 void test_write_array_vector_rng() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
@@ -1468,28 +1244,21 @@ void test_write_array_vector_rng() {
   compiled_completely(cm_no_loops,
                       "gqrng_vector with STANLI_STRUCTURED_LOOPS=0");
 
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
-  CompiledModel cross = compile_model(text, data);
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
-  if (!cross.write_array || !cross.write_array->interp) {
-    ++failures;
-    std::printf("FAIL gqrng_vector: no interpreter attached for cross-check\n");
+  if (!cm.write_array || cm.write_array->truncated ||
+      !cm_no_loops.write_array || cm_no_loops.write_array->truncated)
     return;
-  }
-
-  Executor pex(cross.graph);
-  cross.bind(pex);
-  Executor wex(std::move(cross.write_array->graph));
-  cross.write_array->bind(wex);
-
   std::vector<std::vector<double>> graph_rows;
   for (int draw = 0; draw < 3; ++draw) {
-    std::vector<double> q(static_cast<size_t>(pex.n_params()));
+    std::vector<double> q(static_cast<size_t>(cm.n_unconstrained));
     for (size_t j = 0; j < q.size(); ++j)
       q[j] = 0.2 * static_cast<double>(draw + 1) + 0.1 * static_cast<double>(j);
-    graph_rows.push_back(
-        cross_checked_row(cross, pex, wex, q, 11 + draw,
-                          "gqrng_vector draw " + std::to_string(draw)));
+    graph_rows.push_back(graph_row(cm, q, 11 + draw));
+    if (!same_double_bytes(graph_rows.back(),
+                           graph_row(cm_no_loops, q, 11 + draw))) {
+      ++failures;
+      std::printf("FAIL gqrng_vector draw %d: rows differ without loops\n",
+                  draw);
+    }
   }
   if (graph_rows[0] == graph_rows[1] || graph_rows[1] == graph_rows[2]) {
     ++failures;
@@ -1731,8 +1500,10 @@ void test_write_array_compare_size() {
   }
 }
 
-// Require both selection and repeated whole-row parity. The forced interpreter
-// is an oracle alongside the complete graph, never evidence of admission.
+// Require both selection and repeated whole-row parity. The same model with
+// every loop unrolled is the oracle for a retained loop. A model whose loop
+// is not retained either compiles to the graph that it would have without
+// the retention trial, or is refused with the same message.
 void expect_bounded_output(const std::string& fixture,
                            const stanli::DataMap& data, bool compiled,
                            bool early_refusal = false) {
@@ -1740,41 +1511,47 @@ void expect_bounded_output(const std::string& fixture,
   using namespace stanli;
   const std::string text = slurp("tests/fixtures/" + fixture + ".mir");
   ExecutionTrace normal_trace, disabled_trace;
-  const auto prepare = [&](ExecutionTrace& trace) {
+  const auto prepare = [&](ExecutionTrace& trace, std::string* refusal) {
     ExecutionTraceScope tracing(trace);
-    return compile_model(text, data);
+    try {
+      return compile_model(text, data);
+    } catch (const CompileError& e) {
+      *refusal = e.what();
+      return CompiledModel();
+    }
   };
-  const auto normal = prepare(normal_trace);
-  if (!normal.write_array || bool(normal.write_array->interp) == compiled ||
-      (compiled && !find_retained_loop(normal.write_array->graph))) {
+  std::string normal_refusal, disabled_refusal;
+  const auto normal = prepare(normal_trace, &normal_refusal);
+  const bool retained =
+      normal.write_array && find_retained_loop(normal.write_array->graph);
+  if (retained != compiled) {
     ++failures;
-    std::printf("FAIL %s bounded selection: expected compiled=%d, %s\n",
-                fixture.c_str(), compiled,
-                normal.write_array
-                    ? normal.write_array->truncated.value_or("").c_str()
-                    : "missing outputs");
+    std::printf(
+        "FAIL %s bounded selection: expected compiled=%d, %s\n",
+        fixture.c_str(), compiled,
+        normal.write_array ? "no retained loop" : normal_refusal.c_str());
     return;
   }
   if (!compiled) {
     test_setenv("STANLI_STRUCTURED_LOOPS", "0");
-    const auto disabled = prepare(disabled_trace);
+    const auto disabled = prepare(disabled_trace, &disabled_refusal);
     test_unsetenv("STANLI_STRUCTURED_LOOPS");
-    if (!disabled.write_array) {
-      ++failures;
-      std::printf("FAIL %s missing refusal baseline\n", fixture.c_str());
-      return;
+    if (!normal.write_array || !disabled.write_array) {
+      expect_eq(fixture + " refused trial gives the same refusal",
+                normal_refusal, disabled_refusal);
+    } else {
+      const auto describe = [](const CompiledModel::WriteArray& wa) {
+        GraphPrintInfo info;
+        info.fills = &wa.fills;
+        for (const auto& column : wa.columns)
+          info.views.emplace_back(column.name, column.slot);
+        std::string result;
+        print_graph(result, wa.graph, info);
+        return result;
+      };
+      expect_eq(fixture + " refused trial preserves prefix",
+                describe(*normal.write_array), describe(*disabled.write_array));
     }
-    const auto describe = [](const CompiledModel::WriteArray& wa) {
-      GraphPrintInfo info;
-      info.fills = &wa.fills;
-      for (const auto& column : wa.columns)
-        info.views.emplace_back(column.name, column.slot);
-      std::string result;
-      print_graph(result, wa.graph, info);
-      return result;
-    };
-    expect_eq(fixture + " refused trial preserves prefix",
-              describe(*normal.write_array), describe(*disabled.write_array));
     if (early_refusal) {
       const auto event = std::make_pair(std::string("prepare_data"),
                                         std::string("construction"));
@@ -1788,51 +1565,56 @@ void expect_bounded_output(const std::string& fixture,
     std::printf("FAIL %s output block records a reusable execution path\n",
                 fixture.c_str());
   }
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
-  auto model = compile_model(text, data);
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
-  Executor pex(model.graph), wex(model.write_array->graph);
-  model.bind(pex);
-  model.write_array->bind(wex);
-  WaRng graph_rng(1234), interp_rng(1234);
+  test_setenv("STANLI_STRUCTURED_LOOPS", "0");
+  const auto unrolled = prepare(disabled_trace, &disabled_refusal);
+  test_unsetenv("STANLI_STRUCTURED_LOOPS");
+  if (!unrolled.write_array) {
+    ++failures;
+    std::printf("FAIL %s unrolled write_array refused: %s\n", fixture.c_str(),
+                disabled_refusal.c_str());
+    return;
+  }
+  Executor wex(normal.write_array->graph), uex(unrolled.write_array->graph);
+  normal.write_array->bind(wex);
+  unrolled.write_array->bind(uex);
+  WaRng graph_rng(1234), unrolled_rng(1234);
+  const auto run = [](const CompiledModel& m, Executor& ex, WaRng& rng,
+                      std::vector<double>* row, std::string* message) {
+    try {
+      ex.run_forward_only(EvalState{&rng});
+      *row = read_row(m.write_array->columns, ex);
+      return false;
+    } catch (const std::exception& e) {
+      *message = e.what();
+      return true;
+    }
+  };
   for (double x : {-0.3, 0.2, 0.0, -0.4, 0.3, -0.3}) {
-    for (int64_t i = 0; i < pex.n_params(); ++i)
-      pex.params_data()[i] = wex.params_data()[i] = x;
-    pex.run_forward_only();
-    bool graph_error = false, interp_error = false;
-    std::string graph_message, interp_message;
+    for (int64_t i = 0; i < wex.n_params(); ++i)
+      wex.params_data()[i] = uex.params_data()[i] = x;
+    std::string graph_message, unrolled_message;
     std::vector<double> actual, expected;
-    try {
-      wex.run_forward_only(EvalState{&graph_rng});
-      for (const auto& col : model.write_array->columns)
-        for (int64_t i = 0; i < col.len; ++i)
-          actual.push_back(wex.value_ptr(col.slot)[col.storage_index(i)]);
-    } catch (const std::exception& e) {
-      graph_error = true;
-      graph_message = e.what();
-    }
-    try {
-      expected = model.write_array->interp->eval(model.constrained_env(pex),
-                                                 interp_rng);
-    } catch (const std::exception& e) {
-      interp_error = true;
-      interp_message = e.what();
-    }
-    if (graph_error != interp_error ||
+    const bool graph_error =
+        run(normal, wex, graph_rng, &actual, &graph_message);
+    const bool unrolled_error =
+        run(unrolled, uex, unrolled_rng, &expected, &unrolled_message);
+    if (graph_error != unrolled_error ||
         (!graph_error && !same_double_bytes(actual, expected))) {
       ++failures;
       std::printf("FAIL %s bounded row/error parity at x=%g\n", fixture.c_str(),
                   x);
-      std::printf("  graph: %s; interpreter: %s\n", graph_message.c_str(),
-                  interp_message.c_str());
+      std::printf("  retained: %s; unrolled: %s\n", graph_message.c_str(),
+                  unrolled_message.c_str());
+      for (size_t k = 0; k < actual.size() && k < expected.size(); ++k)
+        if (actual[k] != expected[k]) std::printf("  PROBE col %zu %.17g vs %.17g\n", k, actual[k], expected[k]);
       for (const char* name : {"mode", "lower_size", "upper_size", "repeats",
                                "shift", "width", "depth"})
         if (data.has(name)) std::printf("  %s=%d", name, data.at(name).i[0]);
       std::printf("\n");
     }
     // Compare continuation state even after an error. An exception must not
-    // retry MIR, duplicate the preceding draw, or execute the following draw.
-    if (graph_rng.gen()() != interp_rng.gen()()) {
+    // duplicate the preceding draw or execute the following draw.
+    if (graph_rng.gen()() != unrolled_rng.gen()()) {
       ++failures;
       std::printf("FAIL %s bounded RNG continuation at x=%g\n", fixture.c_str(),
                   x);
@@ -2031,29 +1813,18 @@ void test_write_array_selected_loop_refused() {
         small_ops, large_ops);
   }
 
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
-  CompiledModel cross = compile_at(32);
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
-  if (!cross.write_array || !cross.write_array->interp) {
+  const std::vector<double> row = graph_row(small, {0.4}, 9);
+  if (row.empty()) {
     ++failures;
-    std::printf(
-        "FAIL gq_selected_loop_refused: no interpreter attached for "
-        "cross-check\n");
-    return;
+    std::printf("FAIL gq_selected_loop_refused: empty row\n");
   }
-  Executor pex(cross.graph);
-  cross.bind(pex);
-  Executor wex(std::move(cross.write_array->graph));
-  cross.write_array->bind(wex);
-  cross_checked_row(cross, pex, wex, {0.4}, 9, "gq_selected_loop_refused");
 }
 
 // The same shape, but the refused loop's body also calls csr_extract_w on
-// a parameter matrix, which StanLIR does not lower. The whole-loop island
-// fallback then fails too, and write_array has to fall back to the interpreter
-// for generated quantities specifically rather than raise a compile error. At
-// N=1 the rollback leaves only the parameter's slot, and one of the slots it
-// removed held the graph's first 0.0 constant.
+// a parameter matrix, which neither the graph nor StanLIR lowers. The
+// whole-loop island fails too, and compile_model refuses the model. At N=1
+// the rollback leaves only the parameter's slot, and one of the slots that
+// it removed held the graph's first 0.0 constant.
 void test_write_array_selected_loop_overflow() {
   using namespace stanli;
   const std::string text =
@@ -2066,56 +1837,21 @@ void test_write_array_selected_loop_overflow() {
     for (int i = 0; i < n; ++i)
       y[static_cast<size_t>(i)] = (i % 2 == 0) ? 1.5 : -1.5;
     data.set_real_array("y", y);
-    CompiledModel cm = compile_model(text, data);
-    if (!cm.write_array) {
-      ++failures;
-      std::printf("FAIL %s: no write_array\n", what.c_str());
-      continue;
-    }
-    if (!cm.write_array->truncated ||
-        cm.write_array->truncated.value_or("").find("generated quantities") ==
-            std::string::npos) {
-      ++failures;
-      std::printf("FAIL %s: truncated message is [%s]\n", what.c_str(),
-                  cm.write_array->truncated.value_or("").c_str());
-    }
-    if (!cm.write_array->interp) {
-      ++failures;
-      std::printf("FAIL %s: no interpreter attached\n", what.c_str());
-    }
-    // The truncated prefix is still a graph, and its result has to name
-    // one of its own slots, holding 0.0.
-    const Graph& wg = cm.write_array->graph;
-    if (wg.result_slot < 0 || (size_t)wg.result_slot >= wg.slots.size()) {
-      ++failures;
-      std::printf("FAIL %s: result slot %d of %zu slots\n", what.c_str(),
-                  wg.result_slot, wg.slots.size());
-      continue;
-    }
-    for (const auto& [slot, values] : cm.write_array->fills)
-      if (slot == wg.result_slot && values != std::vector<double>{0.0}) {
-        ++failures;
-        std::printf("FAIL %s: result slot %d is not 0.0\n", what.c_str(), slot);
-      }
+    expect_wa_refused(text, data, "generated quantities", what);
   }
 }
 
 // A generated quantity the optimizer folds to a constant: --O1 replaces
 // the FnWriteParam's variable reference with the literal value, so the
-// column's name has to come from the program's output_vars instead. Both
-// engines name it that way; the graph lowers the value like any other
-// expression.
+// column's name has to come from the program's output_vars instead. The
+// graph lowers the value like any other expression.
 void test_constant_folded_gq_column() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   DataMap data;
   data.set_real_array("rectangular", {1.0, 2.0, 3.0, 4.0, 5.0, 6.0}, {3, 2});
   const std::string text = slurp("tests/fixtures/gqconst.mir");
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
   CompiledModel cm = compile_model(text, data);
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
-  if (!cm.write_array || !cm.write_array->interp ||
-      cm.write_array->truncated.has_value()) {
+  if (!cm.write_array || cm.write_array->truncated.has_value()) {
     ++failures;
     std::printf("FAIL gqconst did not compile completely: %s\n",
                 cm.write_array ? cm.write_array->truncated.value_or("").c_str()
@@ -2125,12 +1861,7 @@ void test_constant_folded_gq_column() {
   expect_eq("gqconst header", joined(cm.write_array->columns),
             "x,z,extracted.1,extracted.2");
 
-  Executor pex(cm.graph);
-  cm.bind(pex);
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
-  const std::vector<double> row =
-      cross_checked_row(cm, pex, wex, {0.25}, 1, "gqconst");
+  const std::vector<double> row = graph_row(cm, {0.25}, 1);
   if (row.size() != 4 || row[0] != 0.25 || row[1] != 3.0 || row[2] != 1.0 ||
       row[3] != 5.0) {
     ++failures;
@@ -2146,9 +1877,7 @@ void test_mean_grouping() {
   using namespace stanli;
   DataMap data = DataMap::from_json_file("tests/fixtures/mean_grouping.json");
   const std::string text = slurp("tests/fixtures/mean_grouping.mir");
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
   CompiledModel cm = compile_model(text, data);
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
   if (!cm.write_array || cm.write_array->truncated.has_value()) {
     ++failures;
     std::printf("FAIL mean_grouping did not compile completely\n");
@@ -2163,10 +1892,7 @@ void test_mean_grouping() {
     ++failures;
     std::printf("FAIL mean_grouping lp %.17g grad %.17g\n", lp, grad);
   }
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
-  const std::vector<double> row =
-      cross_checked_row(cm, pex, wex, {0.1}, 1, "mean_grouping");
+  const std::vector<double> row = graph_row(cm, {0.1}, 1);
   const std::vector<double> want{0.5, 0.5, 0.5, 0.25, 0.5};
   if (row.size() != 18) {
     ++failures;
@@ -2185,28 +1911,16 @@ void test_mean_grouping() {
 // naming the folded write "the variable after the last one written" calls
 // it z. The writes' widths against output_vars name it w.
 void test_constant_folded_gq_after_empty_output() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   DataMap data;
   data.set_int("N", 0);
   const std::string text = slurp("tests/fixtures/gqconst_after_empty.mir");
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
   CompiledModel cm = compile_model(text, data);
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
-  if (!cm.write_array || !cm.write_array->interp) {
-    ++failures;
-    std::printf("FAIL gqconst_after_empty did not compile\n");
-    return;
-  }
+  if (!compiled_completely(cm, "gqconst_after_empty")) return;
   expect_eq("gqconst_after_empty graph header", joined(cm.write_array->columns),
             "mu,w");
-  Executor pex(cm.graph);
-  cm.bind(pex);
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
-  (void)cross_checked_row(cm, pex, wex, {0.25}, 1, "gqconst_after_empty");
-  expect_eq("gqconst_after_empty interpreted header",
-            joined(cm.write_array->interp->columns()), "mu,w");
+  expect_idx("gqconst_after_empty row width", graph_row(cm, {0.25}, 1).size(),
+             2);
 }
 
 struct RngException {
@@ -2349,19 +2063,6 @@ static stanli::DataMap categorical_data(int k) {
   return data;
 }
 
-static std::map<std::string, stanli::DataMap::Entry> categorical_base(
-    const stanli::DataMap& data) {
-  return emit_env(data, {"K"});
-}
-
-static stanli::DataMap::Entry categorical_parameter(
-    const std::vector<double>& probabilities) {
-  stanli::DataMap::Entry p;
-  p.r = probabilities;
-  p.dims = {static_cast<int64_t>(probabilities.size())};
-  return p;
-}
-
 static std::vector<double> categorical_direct_row(
     const std::vector<double>& probabilities, stanli::WaRng& rng,
     bool with_tail) {
@@ -2415,33 +2116,22 @@ void test_compiled_categorical_rng() {
     return read_row(cm.write_array->columns, graph);
   };
 
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  WaInterp interpreted(program, categorical_base(data));
-  std::map<std::string, DataMap::Entry> params;
   const std::vector<double> valid{0.125, 0.25, 0.375, 0.25};
   set_graph_probabilities(valid);
-  params["p"] = categorical_parameter(valid);
 
-  // Feed both modes the same already-materialized probability vector. Survey
-  // computes that vector through softmax, whose graph/interpreter last bits
-  // can differ independently of RNG correctness; that mode boundary is not
-  // a categorical_rng oracle.
-  WaRng graph_rng(42), interp_rng(42), direct_rng(42);
+  // Feed the graph and Stan Math the same already-materialized probability
+  // vector.
+  WaRng graph_rng(42), direct_rng(42);
   const std::vector<double> graph_first = graph_row(graph_rng);
-  const std::vector<double> interp_first = interpreted.eval(params, interp_rng);
   const std::vector<double> direct_first =
       categorical_direct_row(valid, direct_rng, true);
   const std::vector<double> graph_second = graph_row(graph_rng);
-  const std::vector<double> interp_second =
-      interpreted.eval(params, interp_rng);
   const std::vector<double> direct_second =
       categorical_direct_row(valid, direct_rng, true);
   const auto graph_next = graph_rng.gen()();
-  const auto interp_next = interp_rng.gen()();
   const auto direct_next = direct_rng.gen()();
-  if (graph_first != interp_first || graph_first != direct_first ||
-      graph_second != interp_second || graph_second != direct_second ||
-      graph_next != interp_next || graph_next != direct_next) {
+  if (graph_first != direct_first || graph_second != direct_second ||
+      graph_next != direct_next) {
     ++failures;
     std::printf("FAIL categorical rng sequential row/stream parity\n");
   }
@@ -2452,45 +2142,34 @@ void test_compiled_categorical_rng() {
   }
 
   // The invalid call must throw before consuming a uniform. Reusing the same
-  // executor and all three streams must therefore recover at the exact draw
-  // direct Stan Math would have produced from the original seed.
+  // executor and both streams must therefore recover at the exact draw
+  // that direct Stan Math would have produced from the original seed.
   const std::vector<double> invalid{1.0, -0.25, 0.25, 0.0};
   set_graph_probabilities(invalid);
-  params["p"] = categorical_parameter(invalid);
-  WaRng graph_failing(211), interp_failing(211), direct_failing(211);
+  WaRng graph_failing(211), direct_failing(211);
   const RngException graph_error =
       capture_rng_exception([&] { (void)graph_row(graph_failing); });
-  const RngException interp_error = capture_rng_exception(
-      [&] { (void)interpreted.eval(params, interp_failing); });
   const RngException direct_error = capture_rng_exception([&] {
     (void)stan::math::categorical_rng(categorical_theta(invalid),
                                       direct_failing.gen());
   });
-  if (graph_error.kind == 0 || graph_error.kind != interp_error.kind ||
-      graph_error.kind != direct_error.kind ||
-      graph_error.message != interp_error.message ||
+  if (graph_error.kind == 0 || graph_error.kind != direct_error.kind ||
       graph_error.message != direct_error.message) {
     ++failures;
     std::printf("FAIL categorical rng invalid exception parity\n");
   }
 
   set_graph_probabilities(valid);
-  params["p"] = categorical_parameter(valid);
   const RngException missing_state =
       capture_rng_exception([&] { graph.run_forward_only(); });
   const std::vector<double> graph_recovered = graph_row(graph_failing);
-  const std::vector<double> interp_recovered =
-      interpreted.eval(params, interp_failing);
   const std::vector<double> direct_recovered =
       categorical_direct_row(valid, direct_failing, true);
   const auto graph_recovered_next = graph_failing.gen()();
-  const auto interp_recovered_next = interp_failing.gen()();
   const auto direct_recovered_next = direct_failing.gen()();
   if (missing_state.kind != 3 ||
       missing_state.message.find("caller-owned") == std::string::npos ||
-      graph_recovered != interp_recovered ||
       graph_recovered != direct_recovered ||
-      graph_recovered_next != interp_recovered_next ||
       graph_recovered_next != direct_recovered_next) {
     ++failures;
     std::printf("FAIL categorical rng exception/reuse contract\n");
@@ -2506,27 +2185,17 @@ void test_categorical_rng_empty_vector() {
 
   Executor graph(std::move(cm.write_array->graph));
   cm.write_array->bind(graph);
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  WaInterp interpreted(program, categorical_base(data));
-  std::map<std::string, DataMap::Entry> params;
-  params["p"] = categorical_parameter({});
-
-  WaRng graph_rng(71), interp_rng(71), direct_rng(71);
+  WaRng graph_rng(71), direct_rng(71);
   const RngException graph_error = capture_rng_exception(
       [&] { graph.run_forward_only(EvalState{&graph_rng}); });
-  const RngException interp_error = capture_rng_exception(
-      [&] { (void)interpreted.eval(params, interp_rng); });
   const RngException direct_error = capture_rng_exception([&] {
     (void)stan::math::categorical_rng(categorical_theta({}), direct_rng.gen());
   });
   const auto graph_next = graph_rng.gen()();
-  const auto interp_next = interp_rng.gen()();
   const auto direct_next = direct_rng.gen()();
-  if (graph_error.kind != 1 || graph_error.kind != interp_error.kind ||
-      graph_error.kind != direct_error.kind ||
-      graph_error.message != interp_error.message ||
+  if (graph_error.kind != 1 || graph_error.kind != direct_error.kind ||
       graph_error.message != direct_error.message ||
-      graph_next != interp_next || graph_next != direct_next) {
+      graph_next != direct_next) {
     ++failures;
     std::printf("FAIL empty categorical validation/stream parity\n");
   }
@@ -2580,23 +2249,6 @@ void test_categorical_rng_dynamic_index() {
   }
 }
 
-static std::map<std::string, stanli::DataMap::Entry> multi_normal_base() {
-  return emit_env();
-}
-
-static stanli::DataMap::Entry real_entry(double value) {
-  stanli::DataMap::Entry out;
-  out.r = {value};
-  return out;
-}
-
-static stanli::DataMap::Entry vector_entry(std::vector<double> values) {
-  stanli::DataMap::Entry out;
-  out.dims = {static_cast<int64_t>(values.size())};
-  out.r = std::move(values);
-  return out;
-}
-
 static std::vector<double> multi_normal_direct_row(
     const std::vector<double>& mu, const std::vector<double>& sigma, double rho,
     stanli::WaRng& rng) {
@@ -2647,9 +2299,9 @@ void test_multi_normal_rng_lowering_guards() {
     for (mir::Expr& dim : decl->decl_type.dims) dim.lit_i = extent;
   };
 
-  const auto expect_interp = [](const std::string& mir,
-                                const std::string& reason, const char* label) {
-    expect_interpreted(mir, DataMap{}, reason, label);
+  const auto expect_refused = [](const std::string& mir,
+                                 const std::string& reason, const char* label) {
+    expect_wa_refused(mir, DataMap{}, reason, label);
   };
   const auto expect_reject = [](const std::string& mir,
                                 const std::string& reason,
@@ -2710,9 +2362,9 @@ void test_multi_normal_rng_lowering_guards() {
   const auto mismatched_covariance = [&](mir::Program& program, mir::Expr&) {
     set_extents(declaration(program, "inline_cov_matrix_2d_covariance2__"), 3);
   };
-  expect_interp(mutated(mismatched_covariance),
-                "covariance shape must match the location",
-                "multi-normal known dimension mismatch stays interpreted");
+  expect_refused(mutated(mismatched_covariance),
+                 "covariance shape must match the location",
+                 "multi-normal known dimension mismatch is refused");
 
   {
     CompiledModel cm =
@@ -2721,7 +2373,7 @@ void test_multi_normal_rng_lowering_guards() {
                       }),
                       DataMap{});
     std::string thrown;
-    if (cm.write_array && !cm.write_array->interp) {
+    if (cm.write_array) {
       Executor wex(std::move(cm.write_array->graph));
       cm.write_array->bind(wex);
       WaRng rng(1234);
@@ -2746,12 +2398,12 @@ void test_multi_normal_rng_lowering_guards() {
                                    DataMap{});
   compiled_completely(cholesky_cm, "multi-normal Cholesky");
   // A new family must not weaken the shared geometry proof.
-  expect_interp(mutated([&](mir::Program& program, mir::Expr& call) {
-                  mismatched_covariance(program, call);
-                  call.name = "multi_normal_cholesky_rng";
-                }),
-                "covariance shape must match the location",
-                "Cholesky mismatched geometry stays interpreted");
+  expect_refused(mutated([&](mir::Program& program, mir::Expr& call) {
+                   mismatched_covariance(program, call);
+                   call.name = "multi_normal_cholesky_rng";
+                 }),
+                 "covariance shape must match the location",
+                 "Cholesky mismatched geometry is refused");
 }
 
 void test_compiled_multi_normal_rng() {
@@ -2797,37 +2449,25 @@ void test_compiled_multi_normal_rng() {
   };
 
   // Obtain the exact constrained parameter bits produced by the graph; those
-  // are the write_array interpreter's public input contract.
+  // are the input to direct Stan Math.
   WaRng probe_rng(999);
   const std::vector<double> probe = graph_row(probe_rng);
   const std::vector<double> mu{probe[0], probe[1]};
   const std::vector<double> sigma{probe[2], probe[3]};
   const double rho = probe[4];
-  std::map<std::string, DataMap::Entry> params;
-  params["mu"] = vector_entry(mu);
-  params["sigma"] = vector_entry(sigma);
-  params["rho"] = real_entry(rho);
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  WaInterp interpreted(program, multi_normal_base());
 
-  WaRng graph_rng(42), interp_rng(42), direct_rng(42);
+  WaRng graph_rng(42), direct_rng(42);
   const std::vector<double> graph_first = graph_row(graph_rng);
-  const std::vector<double> interp_first = interpreted.eval(params, interp_rng);
   const std::vector<double> direct_first =
       multi_normal_direct_row(mu, sigma, rho, direct_rng);
   const std::vector<double> graph_second = graph_row(graph_rng);
-  const std::vector<double> interp_second =
-      interpreted.eval(params, interp_rng);
   const std::vector<double> direct_second =
       multi_normal_direct_row(mu, sigma, rho, direct_rng);
   const auto graph_next = graph_rng.gen()();
-  const auto interp_next = interp_rng.gen()();
   const auto direct_next = direct_rng.gen()();
-  if (!same_double_bytes(graph_first, interp_first) ||
-      !same_double_bytes(graph_first, direct_first) ||
-      !same_double_bytes(graph_second, interp_second) ||
+  if (!same_double_bytes(graph_first, direct_first) ||
       !same_double_bytes(graph_second, direct_second) ||
-      graph_next != interp_next || graph_next != direct_next) {
+      graph_next != direct_next) {
     ++failures;
     std::printf("FAIL multi-normal sequential row/stream parity\n");
   }
@@ -2840,12 +2480,9 @@ void test_compiled_multi_normal_rng() {
   std::vector<double> invalid_q = unconstrained;
   invalid_q[0] = std::numeric_limits<double>::infinity();
   std::copy(invalid_q.begin(), invalid_q.end(), graph.params_data());
-  params["mu"] = vector_entry({std::numeric_limits<double>::infinity(), mu[1]});
-  WaRng graph_failing(211), interp_failing(211), direct_failing(211);
+  WaRng graph_failing(211), direct_failing(211);
   const RngException graph_error =
       capture_rng_exception([&] { (void)graph_row(graph_failing); });
-  const RngException interp_error = capture_rng_exception(
-      [&] { (void)interpreted.eval(params, interp_failing); });
   const RngException direct_error = capture_rng_exception([&] {
     const std::vector<double> covariance = {
         sigma[0] * sigma[0], sigma[0] * sigma[1] * rho,
@@ -2854,31 +2491,23 @@ void test_compiled_multi_normal_rng() {
         {std::numeric_limits<double>::infinity(), mu[1]}, covariance, 2, 2,
         direct_failing);
   });
-  if (graph_error.kind == 0 || graph_error.kind != interp_error.kind ||
-      graph_error.kind != direct_error.kind ||
-      graph_error.message != interp_error.message ||
+  if (graph_error.kind == 0 || graph_error.kind != direct_error.kind ||
       graph_error.message != direct_error.message) {
     ++failures;
     std::printf("FAIL multi-normal invalid exception parity\n");
   }
 
   std::copy(unconstrained.begin(), unconstrained.end(), graph.params_data());
-  params["mu"] = vector_entry(mu);
   const RngException missing_state =
       capture_rng_exception([&] { graph.run_forward_only(); });
   const std::vector<double> graph_recovered = graph_row(graph_failing);
-  const std::vector<double> interp_recovered =
-      interpreted.eval(params, interp_failing);
   const std::vector<double> direct_recovered =
       multi_normal_direct_row(mu, sigma, rho, direct_failing);
   const auto graph_recovered_next = graph_failing.gen()();
-  const auto interp_recovered_next = interp_failing.gen()();
   const auto direct_recovered_next = direct_failing.gen()();
   if (missing_state.kind != 3 ||
       missing_state.message.find("caller-owned") == std::string::npos ||
-      !same_double_bytes(graph_recovered, interp_recovered) ||
       !same_double_bytes(graph_recovered, direct_recovered) ||
-      graph_recovered_next != interp_recovered_next ||
       graph_recovered_next != direct_recovered_next) {
     ++failures;
     std::printf("FAIL multi-normal exception/reuse contract\n");
@@ -2901,36 +2530,36 @@ void test_binomial_rng_lowering_guards() {
     change(*call);
     return portable_writer::write_v2(program);
   };
-  const auto expect_interp = [](const std::string& mir,
-                                const std::string& reason, const char* what) {
-    expect_interpreted(mir, DataMap{}, reason, what);
+  const auto expect_refused = [](const std::string& mir,
+                                 const std::string& reason, const char* what) {
+    expect_wa_refused(mir, DataMap{}, reason, what);
   };
 
-  expect_interp(mutated([](mir::Expr& call) {
-                  mir::Expr& trials = call.args[0];
-                  trials.kind = mir::Expr::LitReal;
-                  trials.lit = 5.0;
-                  trials.unsized = {0, mir::UnsizedLeaf::Real};
-                }),
-                "first argument must be int",
-                "binomial real trials stay interpreted");
-  expect_interp(mutated([](mir::Expr& call) {
-                  mir::Expr array;
-                  array.kind = mir::Expr::FunApp;
-                  array.fn_lib = mir::Expr::Lib::Internal;
-                  array.name = "FnMakeArray";
-                  array.data_only = true;
-                  array.unsized = {1, mir::UnsizedLeaf::Int};
-                  array.args = {call.args[0]};
-                  call.args[0] = array;
-                }),
-                "result shape does not match RNG arguments",
-                "binomial container argument with scalar result refuses");
-  expect_interp(mutated([](mir::Expr& call) {
-                  call.unsized = {1, mir::UnsizedLeaf::Int};
-                }),
-                "result shape does not match RNG arguments",
-                "binomial scalar arguments with container result refuses");
+  expect_refused(mutated([](mir::Expr& call) {
+                   mir::Expr& trials = call.args[0];
+                   trials.kind = mir::Expr::LitReal;
+                   trials.lit = 5.0;
+                   trials.unsized = {0, mir::UnsizedLeaf::Real};
+                 }),
+                 "first argument must be int",
+                 "binomial real trials are refused");
+  expect_refused(mutated([](mir::Expr& call) {
+                   mir::Expr array;
+                   array.kind = mir::Expr::FunApp;
+                   array.fn_lib = mir::Expr::Lib::Internal;
+                   array.name = "FnMakeArray";
+                   array.data_only = true;
+                   array.unsized = {1, mir::UnsizedLeaf::Int};
+                   array.args = {call.args[0]};
+                   call.args[0] = array;
+                 }),
+                 "result shape does not match RNG arguments",
+                 "binomial container argument with scalar result refuses");
+  expect_refused(mutated([](mir::Expr& call) {
+                   call.unsized = {1, mir::UnsizedLeaf::Int};
+                 }),
+                 "result shape does not match RNG arguments",
+                 "binomial scalar arguments with container result refuses");
 }
 
 void test_compiled_scalar_rng() {
@@ -2959,22 +2588,32 @@ void test_compiled_scalar_rng() {
     return read_row(cm.write_array->columns, wex);
   };
 
-  auto prog = std::make_shared<mir::Program>(stanli::decode_program(text));
-  std::map<std::string, DataMap::Entry> base = emit_env();
-  WaInterp interp(prog, std::move(base));
-  std::map<std::string, DataMap::Entry> params;
-  params["x"].r = {x};
+  // Stan Math's draws in the order of the source statements.
+  const auto direct_row = [](double at, WaRng& rng) {
+    auto& g = rng.gen();
+    std::vector<double> row{at};
+    row.push_back(stan::math::poisson_log_rng(0.3, g));
+    row.push_back(stan::math::uniform_rng(-2, 3, g));
+    row.push_back(stan::math::bernoulli_rng(0.4, g));
+    row.push_back(stan::math::normal_rng(at, 1.2, g));
+    row.push_back(stan::math::lognormal_rng(0.2, 0.7, g));
+    row.push_back(2 +
+                  stan::math::binomial_rng(5, stan::math::inv_logit(at), g));
+    row.push_back(stan::math::gumbel_rng(0.5, 1.3, g));
+    row.push_back(stan::math::exponential_rng(1.6, g));
+    return row;
+  };
 
-  WaRng graph_rng(42), interp_rng(42);
+  WaRng graph_rng(42), direct_rng(42);
   const std::vector<double> graph_first = graph_row(graph_rng);
-  const std::vector<double> interp_first = interp.eval(params, interp_rng);
-  if (graph_first != interp_first) {
+  const std::vector<double> direct_first = direct_row(x, direct_rng);
+  if (graph_first != direct_first) {
     ++failures;
-    std::printf("FAIL scalar rng: graph/interpreter first rows differ\n");
+    std::printf("FAIL scalar rng: graph/Stan Math first rows differ\n");
   }
   const std::vector<double> graph_second = graph_row(graph_rng);
-  const std::vector<double> interp_second = interp.eval(params, interp_rng);
-  if (graph_second != interp_second || graph_second == graph_first) {
+  const std::vector<double> direct_second = direct_row(x, direct_rng);
+  if (graph_second != direct_second || graph_second == graph_first) {
     ++failures;
     std::printf("FAIL scalar rng: consecutive stream rows disagree\n");
   }
@@ -3021,18 +2660,17 @@ void test_compiled_scalar_rng() {
     std::printf("FAIL scalar rng: missing evaluation state was accepted\n");
   }
   wex.params_data()[0] = std::numeric_limits<double>::infinity();
-  params["x"].r = {std::numeric_limits<double>::infinity()};
-  WaRng failing(17), interp_failing(17);
-  bool domain = false, interp_domain = false;
+  WaRng failing(17), direct_failing(17);
+  bool domain = false, direct_domain = false;
   try {
     (void)graph_row(failing);
   } catch (const std::domain_error&) {
     domain = true;
   }
   try {
-    (void)interp.eval(params, interp_failing);
+    (void)direct_row(std::numeric_limits<double>::infinity(), direct_failing);
   } catch (const std::domain_error&) {
-    interp_domain = true;
+    direct_domain = true;
   }
   wex.params_data()[0] = x;
   bool restored = false;
@@ -3041,11 +2679,9 @@ void test_compiled_scalar_rng() {
   } catch (const std::logic_error& e) {
     restored = std::string(e.what()).find("caller-owned") != std::string::npos;
   }
-  params["x"].r = {x};
   const std::vector<double> recovered = graph_row(failing);
-  const std::vector<double> interp_recovered =
-      interp.eval(params, interp_failing);
-  if (!domain || !interp_domain || !restored || recovered != interp_recovered) {
+  const std::vector<double> direct_recovered = direct_row(x, direct_failing);
+  if (!domain || !direct_domain || !restored || recovered != direct_recovered) {
     ++failures;
     std::printf("FAIL scalar rng: exception/reuse contract\n");
   }
@@ -3074,9 +2710,30 @@ static stanli::DataMap reduction_data() {
   return data;
 }
 
-static std::map<std::string, stanli::DataMap::Entry> reduction_base(
-    const stanli::DataMap& data) {
-  return emit_env(data, {"d", "counts"});
+// The write_array row of gq_reductions from Stan Math at pad and x, with the
+// draws taken from `rng` in source order. Default local ints hold INT_MIN.
+// With `poisson`, z[2] is poisson_log_rng(pr) instead of bernoulli_rng(pr).
+static std::vector<double> reduction_direct_row(double pad,
+                                                const std::vector<double>& x,
+                                                stanli::WaRng& rng,
+                                                bool poisson = false) {
+  Eigen::VectorXd xv(static_cast<Eigen::Index>(x.size()));
+  std::copy(x.begin(), x.end(), xv.data());
+  const double pr = stan::math::prod(xv);
+  auto& g = rng.gen();
+  const int z2 = poisson ? stan::math::poisson_log_rng(pr, g)
+                         : stan::math::bernoulli_rng(pr, g);
+  const int t2 = stan::math::bernoulli_rng(0.7, g);
+  const double lowest = static_cast<double>(std::numeric_limits<int>::min());
+  std::vector<double> row{pad};
+  row.insert(row.end(), x.begin(), x.end());
+  row.push_back(pr);
+  for (double v : {1.0, double(z2), 0.0, 0.0, double(t2)}) row.push_back(v);
+  row.push_back(0.0);
+  row.push_back(double(t2));
+  for (double v : {7.0, lowest, lowest, lowest}) row.push_back(v);
+  row.push_back(1.0 + z2 + t2);
+  return row;
 }
 
 void test_layout_materialization_boundaries() {
@@ -3135,9 +2792,12 @@ void test_layout_materialization_boundaries() {
   const double owned_product = stan::math::prod(owned);
   const double tail_product = stan::math::prod(owned.segment(1, 4));
   const std::map<std::string, double> want = {
-      {"initialized_prod", owned_product}, {"assigned_prod", owned_product},
-      {"returned_prod", owned_product},    {"inner_prod", owned_product},
+      {"initialized_prod", owned_product},
+      {"assigned_prod", owned_product},
+      {"returned_prod", owned_product},
+      {"inner_prod", owned_product},
       {"inner_tail_prod", tail_product},
+      {"exp_gather_min", stan::math::min(stan::math::exp(owned))},
   };
   for (const auto& expected : want) {
     const auto actual = got.find(expected.first);
@@ -3148,42 +2808,14 @@ void test_layout_materialization_boundaries() {
     std::printf("FAIL materialization value %s\n", expected.first.c_str());
   }
 
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  std::map<std::string, DataMap::Entry> base = emit_env(data, {"idx"});
-  WaInterp interp(program, std::move(base));
-  std::map<std::string, DataMap::Entry> params;
-  params["x"].r = x;
-  params["x"].dims = {5};
-  for (size_t i = 0; i < av0.size(); ++i) {
-    params["av"].r.push_back(av0[i]);
-    params["av"].r.push_back(av1[i]);
-  }
-  params["av"].dims = {2, 5};
-  WaRng rng(1234);
-  const std::vector<double> interpreted = interp.eval(params, rng);
-  if (interpreted.size() != names.size()) {
-    ++failures;
-    std::printf("FAIL materialization interpreter row width\n");
-  } else {
-    for (size_t i = 0; i < names.size(); ++i) {
-      const auto actual = got.find(names[i]);
-      if (actual != got.end() &&
-          same_reduction_value(actual->second, interpreted[i]))
-        continue;
-      ++failures;
-      std::printf("FAIL materialization graph/interpreter %s\n",
-                  names[i].c_str());
-    }
-  }
-
   const std::string udf_text = slurp("tests/fixtures/gq_udf_return_layout.mir");
   CompiledModel udf = compile_model(udf_text, data);
   int udf_packet_products = 0;
   if (udf.write_array)
     for (const Op& op : udf.write_array->graph.ops)
       udf_packet_products += op.opcode == OP_PROD_VEC && op.variant == 0;
-  if (!udf.write_array || udf.write_array->interp ||
-      udf.write_array->truncated.has_value() || udf_packet_products != 1) {
+  if (!udf.write_array || udf.write_array->truncated.has_value() ||
+      udf_packet_products != 1) {
     ++failures;
     std::printf("FAIL container UDF return did not compile as owning: %s\n",
                 udf.write_array
@@ -3280,22 +2912,14 @@ void test_main_index_layout_metadata() {
   }
 }
 
-void test_matrix_transpose_extrema_fallback() {
+// min over a matrix transpose groups its comparisons as Eigen's transposed
+// traversal does. The graph does not reproduce that grouping, so it must not
+// compile the call with some other grouping: either the model is refused, or
+// the value matches Stan Math bit for bit.
+void test_matrix_transpose_extrema() {
   using namespace stanli;
   const std::string text =
       slurp("tests/fixtures/gq_matrix_transpose_extrema.mir");
-  DataMap data;
-  CompiledModel cm = compile_model(text, data);
-  if (!cm.write_array || !cm.write_array->interp ||
-      cm.write_array->truncated.value_or("").find("grouping is not native") ==
-          std::string::npos) {
-    ++failures;
-    std::printf("FAIL matrix transpose extrema did not fail closed: %s\n",
-                cm.write_array ? cm.write_array->truncated.value_or("").c_str()
-                               : "no write_array");
-    return;
-  }
-
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const std::vector<double> values = {0.0, -0.0, 2.0, -3.0, 2.0,
                                       nan, -0.0, 0.0, -4.0, 9.0};
@@ -3303,29 +2927,30 @@ void test_matrix_transpose_extrema_fallback() {
   std::copy(values.begin(), values.end(), matrix.data());
   const double want = stan::math::min(matrix.transpose());
 
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  std::map<std::string, DataMap::Entry> base = emit_env();
-  WaInterp interp(program, std::move(base));
-  std::map<std::string, DataMap::Entry> params;
-  params["m"].r = values;
-  params["m"].dims = {5, 2};
-  WaRng rng(1234);
-  const std::vector<double> row = interp.eval(params, rng);
+  CompiledModel cm;
+  try {
+    cm = compile_model(text, DataMap());
+  } catch (const CompileError& e) {
+    if (std::string(e.what()).find("grouping is not native") ==
+        std::string::npos) {
+      ++failures;
+      std::printf("FAIL matrix transpose extrema refused: %s\n", e.what());
+    }
+    return;
+  }
+  if (!compiled_completely(cm, "matrix transpose extrema")) return;
+  const std::vector<double> row = graph_row(cm, values, 1234);
   const std::vector<std::string> names =
-      CompiledModel::csv_names(interp.columns());
+      CompiledModel::csv_names(cm.write_array->columns);
   const auto found = std::find(names.begin(), names.end(), "transpose_min");
-  if (found == names.end() ||
-      !same_reduction_value(row[static_cast<size_t>(found - names.begin())],
-                            want)) {
+  const double got = found == names.end() || row.size() != names.size()
+                         ? std::numeric_limits<double>::quiet_NaN()
+                         : row[static_cast<size_t>(found - names.begin())];
+  if (found == names.end() || !same_reduction_value(got, want)) {
     ++failures;
-    const double got = found == names.end()
-                           ? std::numeric_limits<double>::quiet_NaN()
-                           : row[static_cast<size_t>(found - names.begin())];
-    std::printf(
-        "FAIL matrix transpose extrema interpreter value: got=%llx "
-        "want=%llx\n",
-        static_cast<unsigned long long>(reduction_bits(got)),
-        static_cast<unsigned long long>(reduction_bits(want)));
+    std::printf("FAIL matrix transpose extrema value: got=%llx want=%llx\n",
+                static_cast<unsigned long long>(reduction_bits(got)),
+                static_cast<unsigned long long>(reduction_bits(want)));
   }
 }
 
@@ -3349,8 +2974,7 @@ void test_compiled_gq_extrema() {
     data.set_int("N", static_cast<long>(x.size()));
     data.set_real_array("d", x, {static_cast<int64_t>(x.size())});
     CompiledModel cm = compile_model(text, data);
-    if (!cm.write_array || cm.write_array->interp ||
-        cm.write_array->truncated.has_value()) {
+    if (!cm.write_array || cm.write_array->truncated.has_value()) {
       ++failures;
       std::printf("FAIL extrema fixture case %zu did not compile: %s\n", c,
                   cm.write_array
@@ -3380,25 +3004,29 @@ void test_compiled_gq_extrema() {
     graph.run_forward_only();
     std::vector<double> graph_row = read_row(cm.write_array->columns, graph);
 
-    auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-    std::map<std::string, DataMap::Entry> base = emit_env(data, {"N", "d"});
-    WaInterp interp(program, std::move(base));
-    std::map<std::string, DataMap::Entry> params;
-    params["x"].r = x;
-    params["x"].dims = {static_cast<int64_t>(x.size())};
-    params["xr"].r = xr;
-    params["xr"].dims = {static_cast<int64_t>(xr.size())};
-    WaRng rng(1234);
-    const std::vector<double> interp_row = interp.eval(params, rng);
-    if (graph_row.size() != interp_row.size()) {
+    // Stan Math reduces owned, aligned Eigen vectors.
+    const auto vec = [](const std::vector<double>& v) {
+      Eigen::VectorXd out(static_cast<Eigen::Index>(v.size()));
+      std::copy(v.begin(), v.end(), out.data());
+      return out;
+    };
+    const Eigen::VectorXd ex = vec(x), ed = vec(x);
+    const Eigen::RowVectorXd er = vec(xr).transpose();
+    std::vector<double> want_row = x;
+    want_row.insert(want_row.end(), xr.begin(), xr.end());
+    for (double v :
+         {stan::math::min(ex), stan::math::max(ex), stan::math::min(er),
+          stan::math::max(er), stan::math::min(ed), stan::math::max(ed)})
+      want_row.push_back(v);
+    if (graph_row.size() != want_row.size()) {
       ++failures;
       std::printf("FAIL extrema fixture row width case %zu\n", c);
       continue;
     }
     for (size_t i = 0; i < graph_row.size(); ++i) {
-      if (same_reduction_value(graph_row[i], interp_row[i])) continue;
+      if (same_reduction_value(graph_row[i], want_row[i])) continue;
       ++failures;
-      std::printf("FAIL extrema graph/interpreter case %zu column %zu\n", c, i);
+      std::printf("FAIL extrema graph/Stan Math case %zu column %zu\n", c, i);
       break;
     }
 
@@ -3432,8 +3060,8 @@ static stanli::DataMap extrema_guard_data() {
   return data;
 }
 
-static void expect_extrema_interp(const std::string& text, const char* what) {
-  expect_interpreted(text, extrema_guard_data(), "", what);
+static void expect_extrema_refused(const std::string& text, const char* what) {
+  expect_wa_refused(text, extrema_guard_data(), "", what);
 }
 
 void test_gq_extrema_lowering_guards() {
@@ -3499,9 +3127,9 @@ void test_gq_extrema_lowering_guards() {
   expect_rejected(mutated([](mir::Expr& call) { call.args.clear(); }),
                   extrema_guard_data(), "expected 1 or 2 argument(s), got 0",
                   "zero-argument min is rejected");
-  expect_extrema_interp(
+  expect_extrema_refused(
       mutated([](mir::Expr& call) { call.args.push_back(call.args[0]); }),
-      "two-argument dynamic min stays interpreted");
+      "two-argument dynamic min is refused");
   expect_rejected(mutated([](mir::Expr& call) {
                     call.unsized = {0, mir::UnsizedLeaf::Vector};
                   }),
@@ -3611,21 +3239,15 @@ void test_compiled_gq_reductions() {
     return read_row(cm.write_array->columns, graph);
   };
 
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  WaInterp interpreted(program, reduction_base(data));
-  std::map<std::string, DataMap::Entry> params;
-  params["pad"].r = {0.25};
-  params["x"].r = std::vector<double>(5, 0.5);
-  params["x"].dims = {5};
-
-  WaRng graph_rng(2026), interp_rng(2026);
+  const std::vector<double> x(5, 0.5);
+  WaRng graph_rng(2026), direct_rng(2026);
   const std::vector<double> got = graph_row(graph_rng);
-  const std::vector<double> want = interpreted.eval(params, interp_rng);
+  const std::vector<double> want = reduction_direct_row(0.25, x, direct_rng);
   const auto graph_next = graph_rng.gen()();
-  const auto interp_next = interp_rng.gen()();
-  if (got != want || graph_next != interp_next) {
+  const auto direct_next = direct_rng.gen()();
+  if (!same_double_bytes(got, want) || graph_next != direct_next) {
     ++failures;
-    std::printf("FAIL reductions graph/interpreter row or next RNG state\n");
+    std::printf("FAIL reductions graph/Stan Math row or next RNG state\n");
   }
   const std::vector<std::string> names =
       CompiledModel::csv_names(cm.write_array->columns);
@@ -3652,12 +3274,12 @@ void test_compiled_gq_reductions() {
   }
 
   // Consecutive rows consume exactly the same stream on both paths too.
-  WaRng graph_stream(91), interp_stream(91);
+  WaRng graph_stream(91), direct_stream(91);
   const std::vector<double> g1 = graph_row(graph_stream);
-  const std::vector<double> i1 = interpreted.eval(params, interp_stream);
+  const std::vector<double> i1 = reduction_direct_row(0.25, x, direct_stream);
   const std::vector<double> g2 = graph_row(graph_stream);
-  const std::vector<double> i2 = interpreted.eval(params, interp_stream);
-  if (g1 != i1 || g2 != i2) {
+  const std::vector<double> i2 = reduction_direct_row(0.25, x, direct_stream);
+  if (!same_double_bytes(g1, i1) || !same_double_bytes(g2, i2)) {
     ++failures;
     std::printf("FAIL reductions consecutive RNG stream rows\n");
   }
@@ -3676,22 +3298,58 @@ static bool replace_reduction_after(std::string& text, size_t after,
   return true;
 }
 
-static void expect_reduction_interp(const std::string& text,
-                                    const std::string& reason, const char* what,
-                                    bool sum_prefix = false) {
+// write_array has no fallback for a shape that only a runtime int sum
+// could give, so compile_model refuses the model and names `reason`.
+static void expect_reduction_refused(const std::string& text,
+                                     const std::string& reason,
+                                     const char* what) {
+  expect_wa_refused(text, reduction_data(), reason, what);
+}
+
+// The rows of a gq_reductions variant at pad = 0.25 and x = 0.5 for seeds
+// 1 to 4. A row is empty and `errors` holds the message when the draw
+// throws.
+static std::vector<std::vector<double>> reduction_rows(
+    const std::string& text, const char* what,
+    std::vector<std::string>* errors) {
   using namespace stanli;
+  std::vector<std::vector<double>> rows;
   CompiledModel cm;
-  if (!expect_interpreted(text, reduction_data(), reason, what, &cm)) return;
-  if (sum_prefix) {
-    int sums = 0;
-    for (const Op& op : cm.write_array->graph.ops)
-      if (op.opcode == OP_SUM_VEC) ++sums;
-    if (sums != 1) {
-      ++failures;
-      std::printf("FAIL %s: runtime sum was not retained in graph prefix\n",
-                  what);
+  try {
+    cm = compile_model(text, reduction_data());
+  } catch (const std::exception& e) {
+    ++failures;
+    std::printf("FAIL %s did not compile: %s\n", what, e.what());
+    return rows;
+  }
+  if (!compiled_completely(cm, what)) return rows;
+  std::vector<double> q(6, 0.5);
+  q[0] = 0.25;
+  for (unsigned seed = 1; seed <= 4; ++seed) {
+    try {
+      rows.push_back(graph_row(cm, q, seed));
+      errors->emplace_back();
+    } catch (const std::exception& e) {
+      rows.emplace_back();
+      errors->push_back(e.what());
     }
   }
+  return rows;
+}
+
+// A write that is out of range compiles, and every draw throws Stan's
+// message, as CmdStan's write_array does.
+static void expect_reduction_throws(const std::string& text,
+                                    const std::string& reason,
+                                    const char* what) {
+  std::vector<std::string> errors;
+  reduction_rows(text, what, &errors);
+  for (const std::string& error : errors)
+    if (error.find(reason) == std::string::npos) {
+      ++failures;
+      std::printf("FAIL %s: got '%s'\n", what, error.c_str());
+      return;
+    }
 }
 
 // A runtime statement that writes nothing outside itself compiles to an
@@ -3708,7 +3366,7 @@ static void expect_reduction_island(const std::string& text, const char* what,
       sums += op.opcode == OP_SUM_VEC;
       islands += op.opcode == OP_ISLAND;
     }
-  if (!cm.write_array || cm.write_array->interp || sums != 1 ||
+  if (!cm.write_array || sums != 1 ||
       !(islands == 1 || (may_vanish && islands == 0))) {
     ++failures;
     std::printf("FAIL %s: sums %d, islands %d, fallback [%s]\n", what, sums,
@@ -3718,20 +3376,16 @@ static void expect_reduction_island(const std::string& text, const char* what,
   }
 }
 
-static std::vector<double> eval_reduction_interp(
+// The compiled write_array row of a gq_reductions variant at pad = 0.25 and
+// x = 0.5, with the generator seeded by 44.
+static std::vector<double> eval_reduction_graph(
     const std::string& text, std::vector<std::string>* names) {
   using namespace stanli;
-  const DataMap data = reduction_data();
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  WaInterp interp(program, reduction_base(data));
-  std::map<std::string, DataMap::Entry> params;
-  params["pad"].r = {0.25};
-  params["x"].r = std::vector<double>(5, 0.5);
-  params["x"].dims = {5};
-  WaRng rng(44);
-  std::vector<double> row = interp.eval(params, rng);
-  *names = CompiledModel::csv_names(interp.columns());
-  return row;
+  const CompiledModel cm = compile_model(text, reduction_data());
+  *names = CompiledModel::csv_names(cm.write_array->columns);
+  std::vector<double> q(6, 0.5);
+  q[0] = 0.25;
+  return graph_row(cm, q, 44);
 }
 
 void test_gq_reduction_lowering_guards() {
@@ -3753,49 +3407,43 @@ void test_gq_reduction_lowering_guards() {
         packet_products += op.variant == 0;
         scalar_products += op.variant == 1;
       }
-    if (!surface.write_array || surface.write_array->interp || products != 3 ||
-        packet_products != 2 || scalar_products != 1) {
+    if (!surface.write_array || products != 3 || packet_products != 2 ||
+        scalar_products != 1) {
       ++failures;
       std::printf(
           "FAIL exact product surfaces did not select packet/scalar "
           "variants\n");
     } else {
-      // Execute all three admitted syntactic surfaces through both engines.
-      // In particular, `prod(1 - x')` must be classified Packet rather than
-      // silently emitted as variant 0 from a Legacy classifier result.
-      Executor graph(std::move(surface.write_array->graph));
-      surface.write_array->bind(graph);
+      // Execute all three admitted syntactic surfaces against Stan Math as
+      // CmdStan calls it. In particular, `prod(1 - x')` must be classified
+      // Packet rather than silently emitted as variant 0 from a Legacy
+      // classifier result.
       const std::vector<double> x = {0.5, -0.25, 2.0, -1.0,
                                      std::nextafter(1.0, 0.0)};
       const std::vector<double> p = {0.25, 0.11, 0.25, 0.37, 0.25,
                                      0.43, 0.25, 0.59, 0.25, 0.73};
-      std::copy(x.begin(), x.end(), graph.params_data());
-      std::copy(p.begin(), p.end(), graph.params_data() + x.size());
-      graph.run_forward_only();
-      std::vector<double> graph_row =
-          read_row(surface.write_array->columns, graph);
-
-      auto program =
-          std::make_shared<mir::Program>(stanli::decode_program(udf_fixture));
-      std::map<std::string, DataMap::Entry> base_env = emit_env();
-      WaInterp interp(program, std::move(base_env));
-      std::map<std::string, DataMap::Entry> params;
-      params["x"].r = x;
-      params["x"].dims = {5};
-      params["p"].r = p;
-      params["p"].dims = {2, 5};
-      WaRng rng(1234);
-      const std::vector<double> interp_row = interp.eval(params, rng);
-      if (graph_row.size() != interp_row.size()) {
+      std::vector<double> q = x;
+      q.insert(q.end(), p.begin(), p.end());
+      const std::vector<double> graph_row_values = graph_row(surface, q, 1234);
+      Eigen::VectorXd xv(5);
+      std::copy(x.begin(), x.end(), xv.data());
+      Eigen::MatrixXd pm(2, 5);
+      std::copy(p.begin(), p.end(), pm.data());
+      std::vector<double> want = q;
+      want.push_back(stan::math::prod(xv));
+      want.push_back(stan::math::prod(
+          stan::math::subtract(1.0, stan::math::transpose(xv))));
+      want.push_back(stan::math::prod(stan::math::subtract(
+          stan::math::rep_vector(1.0, 5), stan::math::transpose(pm.row(1)))));
+      if (graph_row_values.size() != want.size()) {
         ++failures;
         std::printf("FAIL exact product surface row widths differ\n");
       } else {
-        for (size_t i = 0; i < graph_row.size(); ++i)
-          if (reduction_bits(graph_row[i]) != reduction_bits(interp_row[i])) {
+        for (size_t i = 0; i < want.size(); ++i)
+          if (reduction_bits(graph_row_values[i]) != reduction_bits(want[i])) {
             ++failures;
             std::printf(
-                "FAIL exact product surface graph/interpreter bits at %zu\n",
-                i);
+                "FAIL exact product surface graph/Stan Math bits at %zu\n", i);
             break;
           }
       }
@@ -3833,7 +3481,7 @@ void test_gq_reduction_lowering_guards() {
       DataMap no_data;
       CompiledModel cm = compile_model(pw::write_v2(program), no_data);
       std::string thrown;
-      if (cm.write_array && !cm.write_array->interp) {
+      if (cm.write_array) {
         Executor wex(std::move(cm.write_array->graph));
         cm.write_array->bind(wex);
         WaRng rng(1234);
@@ -3853,9 +3501,9 @@ void test_gq_reduction_lowering_guards() {
 
   // The fixture's compile inlines generated-quantities UDF calls.  Restore
   // the call at its retained function definition to pin the lower_call_udf
-  // guard: a formal vector may be bound to a shifted Eigen Block, so dynamic
-  // prod in a UDF must remain on WaInterp even when the caller's syntax is a
-  // Var.
+  // guard: a formal vector may be bound to a shifted Eigen Block, so the
+  // dynamic prod in a UDF must not take a grouping from the caller's Var
+  // syntax.
   {
     mir::Program program = decode_program(udf_fixture);
     mir::Expr* inlined =
@@ -3959,8 +3607,7 @@ void test_gq_reduction_lowering_guards() {
   };
   {
     CompiledModel cm = compile_model(product_of(transposed), reduction_data());
-    if (!cm.write_array || cm.write_array->interp ||
-        count_products(cm, nullptr) != 1) {
+    if (!cm.write_array || count_products(cm, nullptr) != 1) {
       ++failures;
       std::printf("FAIL bare row-vector product did not compile\n");
     }
@@ -3976,8 +3623,7 @@ void test_gq_reduction_lowering_guards() {
   };
   {
     CompiledModel cm = compile_model(product_of(one_minus), reduction_data());
-    if (!cm.write_array || cm.write_array->interp ||
-        count_products(cm, nullptr) != 1) {
+    if (!cm.write_array || count_products(cm, nullptr) != 1) {
       ++failures;
       std::printf("FAIL audited outer-subtraction product did not compile\n");
     }
@@ -3992,8 +3638,7 @@ void test_gq_reduction_lowering_guards() {
                                      }),
                                      reduction_data());
     int packets = 0;
-    if (!cm.write_array || cm.write_array->interp ||
-        count_products(cm, &packets) != 1 || packets != 1) {
+    if (!cm.write_array || count_products(cm, &packets) != 1 || packets != 1) {
       ++failures;
       std::printf(
           "FAIL transposed outer-subtraction product did not compile as "
@@ -4096,38 +3741,71 @@ void test_gq_reduction_lowering_guards() {
                   "variable type disagrees with its binding for z",
                   "nested int sum is rejected");
 
-  expect_reduction_interp(
-      after_product([&](std::vector<mir::Stmt>& body, size_t at) {
-        mir::Expr* rng = nullptr;
-        for (size_t i = at; i < body.size() && rng == nullptr; ++i)
-          rng = pw::find_expr(body[i], [](const mir::Expr& e) {
-            return calls(e, "bernoulli_rng");
-          });
-        rng->name = "poisson_log_rng";
-      }),
-      "unproved integral slot values", "unproved runtime int sum fallback");
-
-  expect_reduction_interp(
-      after_product([&](std::vector<mir::Stmt>& body, size_t at) {
-        z_writes(body, at).at(0)->rhs.lit_i = 2147483647;
-      }),
-      "overflow int32", "overflowing runtime int sum fallback");
+  // A draw that the graph cannot prove integral, a sum that may overflow and
+  // a sum over a sentinel all lower as a StanLIR region. Stan Math is the
+  // oracle for each row.
+  const std::vector<double> half(5, 0.5);
+  {
+    std::vector<std::string> errors;
+    const auto rows = reduction_rows(
+        after_product([&](std::vector<mir::Stmt>& body, size_t at) {
+          mir::Expr* rng = nullptr;
+          for (size_t i = at; i < body.size() && rng == nullptr; ++i)
+            rng = pw::find_expr(body[i], [](const mir::Expr& e) {
+              return calls(e, "bernoulli_rng");
+            });
+          rng->name = "poisson_log_rng";
+        }),
+        "unproved runtime int sum", &errors);
+    for (size_t k = 0; k < rows.size(); ++k) {
+      WaRng direct(static_cast<unsigned>(k + 1));
+      if (!same_double_bytes(rows[k],
+                             reduction_direct_row(0.25, half, direct, true))) {
+        ++failures;
+        std::printf("FAIL unproved runtime int sum seed %zu: %s\n", k + 1,
+                    errors[k].c_str());
+      }
+    }
+  }
+  {
+    // z[1] = 2147483647, so the sum overflows int whenever a draw is 1.
+    // CmdStan's int sum overflows silently; the region throws instead.
+    std::vector<std::string> errors;
+    const auto rows = reduction_rows(
+        after_product([&](std::vector<mir::Stmt>& body, size_t at) {
+          z_writes(body, at).at(0)->rhs.lit_i = 2147483647;
+        }),
+        "overflowing runtime int sum", &errors);
+    for (size_t k = 0; k < rows.size(); ++k) {
+      WaRng direct(static_cast<unsigned>(k + 1));
+      std::vector<double> want = reduction_direct_row(0.25, half, direct);
+      const double draws = want.back() - 1.0;
+      want[7] = 2147483647.0;
+      want.back() = 2147483647.0 + draws;
+      const bool overflow = draws > 0;
+      if (overflow
+              ? errors[k].find("out of the range of int") == std::string::npos
+              : !same_double_bytes(rows[k], want)) {
+        ++failures;
+        std::printf("FAIL overflowing runtime int sum seed %zu: '%s'\n", k + 1,
+                    errors[k].c_str());
+      }
+    }
+  }
 
   // Default local ints are INT_MIN sentinels, not zero.  Re-target the z[3]
-  // write to z[2], leaving one element definitely uninitialized: a range hull
-  // over the written values alone must not authorize the sum.
+  // write to z[2], leaving one element definitely uninitialized: the sum
+  // must include the sentinel.
   {
     const std::string partial =
         after_product([&](std::vector<mir::Stmt>& body, size_t at) {
           z_writes(body, at).at(2)->lhs_idx.at(0).args.at(0).lit_i = 2;
         });
-    expect_reduction_interp(partial, "not definitely initialized",
-                            "partially initialized runtime int sum fallback");
     std::vector<std::string> names;
-    const std::vector<double> row = eval_reduction_interp(partial, &names);
+    const std::vector<double> row = eval_reduction_graph(partial, &names);
     double z_sum = 0.0, total = 0.0;
     bool found_uninitialized = false, found_total = false;
-    for (size_t i = 0; i < row.size(); ++i) {
+    for (size_t i = 0; i < row.size() && i < names.size(); ++i) {
       if (names[i].rfind("z.", 0) == 0) z_sum += row[i];
       if (names[i] == "z.3")
         found_uninitialized =
@@ -4140,7 +3818,7 @@ void test_gq_reduction_lowering_guards() {
     if (!found_uninitialized || !found_total || total != z_sum) {
       ++failures;
       std::printf(
-          "FAIL partially initialized interpreter did not preserve the "
+          "FAIL partially initialized write_array did not preserve the "
           "INT_MIN sentinel\n");
     }
   }
@@ -4153,7 +3831,7 @@ void test_gq_reduction_lowering_guards() {
                                 sum.args[0].unsized);
     });
     // The empty slice folds to a compile-time zero and the model stays on
-    // the graph path; row parity with the interpreter is the guard.
+    // the graph path; row parity with Stan Math is the guard.
     CompiledModel em;
     bool compiled = true;
     try {
@@ -4163,36 +3841,24 @@ void test_gq_reduction_lowering_guards() {
       compiled = false;
       std::printf("FAIL empty direct int sum: %s\n", e.what());
     }
-    if (compiled && (!em.write_array || em.write_array->interp)) {
-      ++failures;
-      std::printf("FAIL empty direct int sum stayed interpreted\n");
-    } else if (compiled) {
-      Executor eex(std::move(em.write_array->graph));
-      em.write_array->bind(eex);
-      eex.params_data()[0] = 0.25;
-      for (int i = 0; i < 5; ++i) eex.params_data()[1 + i] = 0.5;
-      WaRng erng(2026), irng(2026);
-      eex.run_forward_only(EvalState{&erng});
-      std::vector<double> got = read_row(em.write_array->columns, eex);
-      auto eprogram =
-          std::make_shared<mir::Program>(stanli::decode_program(empty_sum));
-      WaInterp einterp(eprogram, reduction_base(reduction_data()));
-      std::map<std::string, DataMap::Entry> eparams;
-      eparams["pad"].r = {0.25};
-      eparams["x"].r = std::vector<double>(5, 0.5);
-      eparams["x"].dims = {5};
-      const std::vector<double> want = einterp.eval(eparams, irng);
-      if (got != want) {
+    if (compiled && compiled_completely(em, "empty direct int sum")) {
+      const std::vector<double> x(5, 0.5);
+      std::vector<double> q = x;
+      q.insert(q.begin(), 0.25);
+      WaRng direct(2026);
+      std::vector<double> want = reduction_direct_row(0.25, x, direct);
+      want.back() = 0.0;
+      if (!same_double_bytes(graph_row(em, q, 2026), want)) {
         ++failures;
-        std::printf("FAIL empty direct int sum graph/interpreter row\n");
+        std::printf("FAIL empty direct int sum graph/Stan Math row\n");
       }
     }
   }
 
   // The generated fixture's reversed 10:0 write proves that arbitrary
   // reversed ranges are harmless empty updates.  Mutate its later 4:5 write
-  // to pin both sides of the bounds check and a width mismatch; every case
-  // must fail closed to WaInterp, which then reports the same invalid write.
+  // to pin both sides of the bounds check and a width mismatch; every draw
+  // must throw Stan's message for the invalid write.
   // z[4:5] is spelled Upfrom(4); write it as Between(lo, hi).
   const auto tail_write = [&](long lo, long hi, const std::string& lhs) {
     return after_product([&](std::vector<mir::Stmt>& body, size_t at) {
@@ -4222,14 +3888,7 @@ void test_gq_reduction_lowering_guards() {
   const auto expect_invalid_range = [&](long lo, long hi, const char* reason,
                                         const char* what) {
     const std::string mutated = tail_write(lo, hi, "z");
-    expect_reduction_interp(mutated, reason, what);
-    try {
-      std::vector<std::string> names;
-      (void)eval_reduction_interp(mutated, &names);
-      ++failures;
-      std::printf("FAIL %s: interpreter accepted invalid range\n", what);
-    } catch (const std::exception&) {
-    }
+    expect_reduction_throws(mutated, reason, what);
   };
   expect_invalid_range(0, 1,
                        "array[multi, ...] assign: accessing element out of "
@@ -4239,16 +3898,18 @@ void test_gq_reduction_lowering_guards() {
                        "array[multi, ...] assign: accessing element out of "
                        "range. index 6 out of range",
                        "high OOB range assignment");
-  expect_invalid_range(4, 4, "width mismatch",
+  expect_invalid_range(4, 4,
+                       "array[multi, ...] assign: assigning variable z (1) "
+                       "and right hand side size (2) must match in size",
                        "range assignment RHS width mismatch");
 
   // A single range index on a 2-D value selects rows; 4:5 is outside the
-  // base's two rows, so the write falls closed to WaInterp.
-  expect_reduction_interp(
+  // base's two rows, so every draw throws.
+  expect_reduction_throws(
       tail_write(4, 5, "partial_matrix"),
       "array[multi, ...] assign: accessing element out of range. index 4 "
       "out of range",
-      "out-of-bounds row-range assignment falls back");
+      "out-of-bounds row-range assignment throws");
 }
 
 // gq_reductions with `statement` inserted after int total = sum(z).
@@ -4282,15 +3943,15 @@ void test_runtime_int_sum_is_not_compile_time() {
     if (cm.write_array)
       for (const Op& op : cm.write_array->graph.ops)
         dynamic_slices += op.opcode == OP_DYNAMIC_SLICE;
-    if (!cm.write_array || cm.write_array->interp || dynamic_slices != 1) {
+    if (!cm.write_array || dynamic_slices != 1) {
       ++failures;
       std::printf("FAIL runtime sum did not provide a dynamic index\n");
     }
   }
 
-  expect_reduction_interp(
+  expect_reduction_refused(
       after_total(pw::declare("shaped", "SVector", {total})),
-      "unknown int total", "runtime sum cannot provide a shape", true);
+      "unknown int total", "runtime sum cannot provide a shape");
 
   mir::Stmt loop;
   loop.kind = mir::Stmt::For;
@@ -4318,7 +3979,7 @@ void test_runtime_int_sum_redeclaration_shadowing() {
   literal_decl.init = pw::lit_int(2);
   const std::string literal = after_total(literal_decl);
   CompiledModel cm = compile_model(literal, reduction_data());
-  if (!cm.write_array || cm.write_array->interp) {
+  if (!cm.write_array) {
     ++failures;
     std::printf("FAIL same-id literal int redeclaration did not compile: %s\n",
                 cm.write_array ? cm.write_array->truncated.value_or("").c_str()
@@ -4356,35 +4017,17 @@ void test_runtime_int_sum_redeclaration_shadowing() {
   expect_compiled(uninitialized, reduction_data(),
                   "same-id uninitialized int sentinel");
   std::vector<std::string> names;
-  const std::vector<double> row = eval_reduction_interp(uninitialized, &names);
+  const std::vector<double> row = eval_reduction_graph(uninitialized, &names);
   bool found_sentinel = false;
-  for (size_t i = 0; i < row.size(); ++i)
+  for (size_t i = 0; i < row.size() && i < names.size(); ++i)
     if (names[i] == "total" &&
         row[i] == static_cast<double>(std::numeric_limits<int>::min()))
       found_sentinel = true;
   if (!found_sentinel) {
     ++failures;
     std::printf(
-        "FAIL uninitialized scalar interpreter did not preserve the "
+        "FAIL uninitialized scalar redeclaration did not preserve the "
         "INT_MIN sentinel\n");
-  }
-  CompiledModel sentinel = compile_model(uninitialized, reduction_data());
-  if (sentinel.write_array && !sentinel.write_array->interp) {
-    Executor graph(std::move(sentinel.write_array->graph));
-    sentinel.write_array->bind(graph);
-    graph.params_data()[0] = 0.25;
-    for (int i = 0; i < 5; ++i) graph.params_data()[1 + i] = 0.5;
-    WaRng rng(44);
-    graph.run_forward_only(EvalState{&rng});
-    std::vector<double> compiled;
-    for (const auto& column : sentinel.write_array->columns)
-      for (int64_t i = 0; i < column.len; ++i)
-        compiled.push_back(
-            graph.value_ptr(column.slot)[column.storage_index(i)]);
-    if (!same_double_bytes(compiled, row)) {
-      ++failures;
-      std::printf("FAIL scalar redeclaration graph/interpreter rows differ\n");
-    }
   }
 }
 
@@ -4392,16 +4035,12 @@ void test_runtime_int_sum_redeclaration_shadowing() {
 // argument is the enclosing loop variable, which is how brms lays out the
 // upper triangle of a group-level correlation matrix.
 void test_choose_index_gq() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   DataMap data;
   data.set_int("M", 4);
   const std::string text = slurp("tests/fixtures/choosesize.mir");
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
   CompiledModel cm = compile_model(text, data);
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
-  if (!cm.write_array || !cm.write_array->interp ||
-      cm.write_array->truncated.has_value()) {
+  if (!cm.write_array || cm.write_array->truncated.has_value()) {
     ++failures;
     std::printf("FAIL choosesize did not compile completely: %s\n",
                 cm.write_array ? cm.write_array->truncated.value_or("").c_str()
@@ -4411,12 +4050,7 @@ void test_choose_index_gq() {
   std::vector<double> q(22);
   for (size_t i = 0; i < q.size(); ++i) q[i] = 0.25 * (double)i - 1.0;
 
-  Executor pex(cm.graph);
-  cm.bind(pex);
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
-  const std::vector<double> row =
-      cross_checked_row(cm, pex, wex, q, 5, "choosesize");
+  const std::vector<double> row = graph_row(cm, q, 5);
   expect_eq("choosesize header", joined(cm.write_array->columns),
             "z.1,z.2,z.3,z.4,z.5,z.6,A.1.1,A.2.1,A.3.1,A.4.1,A.1.2,A.2.2,"
             "A.3.2,A.4.2,A.1.3,A.2.3,A.3.3,A.4.3,A.1.4,A.2.4,A.3.4,A.4.4,"
@@ -4431,32 +4065,18 @@ void test_choose_index_gq() {
     }
 }
 
-// The LKJ densities on the per-draw path. lkj_corr_cholesky is what brms
-// puts on every correlated group-level effect, so the interpreter meets it
-// whenever the rest of the section sends the graph home.
-void test_interpreted_lkj() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
+// The LKJ densities in generated quantities. lkj_corr_cholesky is what brms
+// puts on every correlated group-level effect.
+void test_compiled_lkj() {
   using namespace stanli;
   DataMap data = DataMap::from_json_file("tests/fixtures/gqlkj.json");
   const std::string text = slurp("tests/fixtures/gqlkj.mir");
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
   CompiledModel cm = compile_model(text, data);
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
-  if (!cm.write_array || !cm.write_array->interp) {
-    ++failures;
-    std::printf("FAIL gqlkj: expected an attached interpreter\n");
-    return;
-  }
-  const double q[4] = {0.3, -0.6, 0.45, std::log(1.4)};
-  Executor pex(cm.graph);
-  cm.bind(pex);
-  std::copy(q, q + 4, pex.params_data());
-  pex.run_forward_only();
-  WaRng rng(19);
+  if (!compiled_completely(cm, "gqlkj")) return;
   const std::vector<double> row =
-      cm.write_array->interp->eval(cm.constrained_env(pex), rng);
+      graph_row(cm, {0.3, -0.6, 0.45, std::log(1.4)}, 19);
   const std::vector<std::string> names =
-      CompiledModel::csv_names(cm.write_array->interp->columns());
+      CompiledModel::csv_names(cm.write_array->columns);
   const auto column = [&](const std::string& name) {
     for (size_t i = 0; i < names.size(); ++i)
       if (names[i] == name) return row.at(i);
@@ -4513,55 +4133,98 @@ void test_runtime_control_write_array() {
 
   Executor graph(cm.write_array->graph);
   cm.write_array->bind(graph);
-  Executor params(cm.graph);
-  cm.bind(params);
   const std::vector<double> q = {
       0.2,           -0.3,          0.1,  -0.2, 1.0,  2.0,  3.0,  4.0,
       std::log(1.1), std::log(1.7), 0.25, -0.5, 0.75, -1.0, 1.25, -1.5};
-  if (graph.n_params() != (int64_t)q.size() ||
-      params.n_params() != (int64_t)q.size()) {
+  if (graph.n_params() != (int64_t)q.size()) {
     ++failures;
     std::printf("FAIL runtime-control unconstrained width\n");
     return;
   }
   std::copy(q.begin(), q.end(), graph.params_data());
-  std::copy(q.begin(), q.end(), params.params_data());
-  params.run_forward_only();
-
-  std::map<std::string, DataMap::Entry> base = emit_env();
-  auto program = std::make_shared<mir::Program>(stanli::decode_program(text));
-  WaInterp interpreted(program, std::move(base));
-  const auto env = cm.constrained_env(params);
+  const std::vector<std::string> names =
+      CompiledModel::csv_names(cm.write_array->columns);
   const auto graph_row = [&](WaRng& rng) {
     graph.run_forward_only(EvalState{&rng});
     return read_row(cm.write_array->columns, graph);
   };
 
-  WaRng graph_rng(81), interp_rng(81);
+  // Stan Math on the constrained parameters that the row reports. Arrays of
+  // vectors are named with the array index varying fastest.
+  const auto direct_row = [&](const std::vector<double>& got, WaRng& rng) {
+    std::map<std::string, double> value;
+    for (size_t i = 0; i < names.size() && i < got.size(); ++i)
+      value[names[i]] = got[i];
+    const auto at = [&](const std::string& name) { return value.at(name); };
+    const auto nested = [&](const std::string& name, int a, int b) {
+      return at(name + "." + std::to_string(a) + "." + std::to_string(b));
+    };
+    auto& g = rng.gen();
+    Eigen::VectorXd initial(2);
+    initial << at("initial.1"), at("initial.2");
+    const int state =
+        stan::math::categorical_rng(stan::math::softmax(initial), g);
+    std::map<std::string, double> want = value;
+    want["state"] = state;
+    want["chosen.1"] = nested("choice", state, 1);
+    want["chosen.2"] = nested("choice", state, 2);
+    want["chosen_scale"] = at("scale." + std::to_string(state));
+    want["static_branch_draw.1"] = stan::math::normal_rng(0, 1, g);
+    want["static_branch_draw.2"] = stan::math::normal_rng(1, 1, g);
+    double best[4][2];
+    int back[4][2] = {};
+    for (int k = 0; k < 2; ++k) best[0][k] = initial[k];
+    for (int t = 1; t < 4; ++t)
+      for (int k = 0; k < 2; ++k) {
+        best[t][k] = stan::math::negative_infinity();
+        for (int j = 0; j < 2; ++j) {
+          const double candidate =
+              best[t - 1][j] + std::log(nested("transition", j + 1, k + 1));
+          if (candidate > best[t][k]) {
+            back[t][k] = j + 1;
+            best[t][k] = candidate;
+          }
+        }
+      }
+    double score = std::max(best[3][0], best[3][1]);
+    int path[4] = {};
+    for (int k = 0; k < 2; ++k)
+      if (best[3][k] == score) path[3] = k + 1;
+    for (int t = 1; t <= 3; ++t) path[3 - t] = back[4 - t][path[4 - t] - 1];
+    score += at("aux1") + at("aux2") + at("aux3") + at("aux4") + at("aux5") +
+             at("aux6");
+    for (int t = 0; t < 4; ++t) want["path." + std::to_string(t + 1)] = path[t];
+    want["score"] = score;
+    std::vector<double> row;
+    for (const auto& name : names)
+      row.push_back(want.count(name) ? want[name] : NAN);
+    return row;
+  };
+
+  WaRng graph_rng(81), direct_rng(81);
   const std::vector<double> graph_first = graph_row(graph_rng);
-  const std::vector<double> interp_first = interpreted.eval(env, interp_rng);
+  const std::vector<double> direct_first = direct_row(graph_first, direct_rng);
   const std::vector<double> graph_second = graph_row(graph_rng);
-  const std::vector<double> interp_second = interpreted.eval(env, interp_rng);
+  const std::vector<double> direct_second =
+      direct_row(graph_second, direct_rng);
   const auto graph_next = graph_rng.gen()();
-  const auto interp_next = interp_rng.gen()();
-  if (!same_double_bytes(graph_first, interp_first) ||
-      !same_double_bytes(graph_second, interp_second) ||
-      graph_next != interp_next) {
+  const auto direct_next = direct_rng.gen()();
+  if (!same_double_bytes(graph_first, direct_first) ||
+      !same_double_bytes(graph_second, direct_second) ||
+      graph_next != direct_next) {
     ++failures;
     std::printf("FAIL runtime-control row/stream parity\n");
   }
 }
 
 void test_integer_rng_control() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
+  const double lookup[3] = {1.25, 2.5, 4.0};
   for (int n : {0, 1, 9}) {
     DataMap data;
     data.set_int("N", n);
-    test_setenv("STANLI_WA_FORCE_INTERP", "1");
     auto cm =
         compile_model(slurp("tests/fixtures/gq_rng_integer_control.mir"), data);
-    test_unsetenv("STANLI_WA_FORCE_INTERP");
     if (!cm.write_array || cm.write_array->truncated.has_value()) {
       ++failures;
       std::printf("FAIL integer RNG control did not compile: %s\n",
@@ -4573,23 +4236,40 @@ void test_integer_rng_control() {
     Executor ex(cm.write_array->graph);
     cm.write_array->bind(ex);
     Executor copy(ex);
-    WaRng graph_rng(91), interp_rng(91), copy_rng(91);
+    WaRng graph_rng(91), direct_rng(91), copy_rng(91);
+    // Stan Math in source order: x, draws, predictive, score, lookup.
+    const auto direct = [&](double x) {
+      auto& g = direct_rng.gen();
+      std::vector<double> draws, predictive;
+      double score = 0;
+      for (int i = 0; i < n; ++i) {
+        int w = stan::math::poisson_rng(std::exp(x), g);
+        int attempts = 0;
+        while (w == 0 && attempts < 20) {
+          w = stan::math::poisson_rng(std::exp(x), g);
+          attempts += 1;
+        }
+        draws.push_back(w);
+        if (stan::math::bernoulli_rng(stan::math::inv_logit(x), g)) {
+          const int k = 1 + stan::math::binomial_rng(2, 0.5, g);
+          score += lookup[k - 1];
+        }
+        predictive.push_back(stan::math::student_t_rng(5, x, 1.25, g));
+      }
+      std::vector<double> row{x};
+      row.insert(row.end(), draws.begin(), draws.end());
+      row.insert(row.end(), predictive.begin(), predictive.end());
+      row.push_back(score);
+      row.insert(row.end(), lookup, lookup + 3);
+      return row;
+    };
     for (int draw = 0; draw < 30; ++draw) {
       const double x = 0.5 * ((draw % 5) - 2);
       ex.params_data()[0] = copy.params_data()[0] = x;
-      std::map<std::string, DataMap::Entry> params;
-      params["x"].r = {x};
-      const auto expected = cm.write_array->interp->eval(params, interp_rng);
+      const auto expected = direct(x);
       const auto evaluate = [&](Executor& engine, WaRng& rng) {
         engine.run_forward_only(EvalState{&rng});
-        std::vector<double> row;
-        for (const auto& c : cm.write_array->columns) {
-          const double* values =
-              static_cast<const Executor&>(engine).value_ptr(c.slot);
-          for (int64_t i = 0; i < c.len; ++i)
-            row.push_back(values[c.storage_index(i)]);
-        }
-        return row;
+        return read_row(cm.write_array->columns, engine);
       };
       if (!same_double_bytes(evaluate(ex, graph_rng), expected) ||
           !same_double_bytes(evaluate(copy, copy_rng), expected)) {
@@ -4598,38 +4278,21 @@ void test_integer_rng_control() {
                     n, draw);
       }
     }
-    const auto next = interp_rng.gen()();
+    const auto next = direct_rng.gen()();
     if (graph_rng.gen()() != next || copy_rng.gen()() != next) {
       ++failures;
       std::printf("FAIL integer RNG control consumed the wrong stream\n");
     }
   }
 
+  // A local whose extent comes from a draw has no bound that lowering can
+  // prove, so compile_model refuses the model.
   DataMap data;
-  auto dynamic =
-      compile_model(slurp("tests/fixtures/gq_rng_dynamic_shape.mir"), data);
-  if (!dynamic.write_array || !dynamic.write_array->interp ||
-      !dynamic.write_array->truncated) {
-    ++failures;
-    std::printf("FAIL RNG-dependent local extent must stay interpreted\n");
-  } else {
-    WaRng rng(8), oracle(8);
-    std::map<std::string, DataMap::Entry> params;
-    params["x"].r = {0.5};
-    const auto row = dynamic.write_array->interp->eval(params, rng);
-    const double expected =
-        0.5 * (2 + stan::math::poisson_rng(std::exp(0.5), oracle.gen()) +
-               stan::math::poisson_rng(std::exp(0.5), oracle.gen()));
-    if (row.at(1) != expected || rng.gen()() != oracle.gen()()) {
-      ++failures;
-      std::printf("FAIL dynamic-shape fallback value/stream\n");
-    }
-  }
+  expect_wa_refused(slurp("tests/fixtures/gq_rng_dynamic_shape.mir"), data, "",
+                    "RNG-dependent local extent");
 
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
   auto bad =
       compile_model(slurp("tests/fixtures/gq_rng_invalid_index.mir"), data);
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
   if (!bad.write_array || bad.write_array->truncated.has_value()) {
     ++failures;
     std::printf("FAIL RNG checked-index fixture did not compile\n");
@@ -4637,43 +4300,32 @@ void test_integer_rng_control() {
     Executor ex(bad.write_array->graph);
     bad.write_array->bind(ex);
     ex.params_data()[0] = 0;
-    WaRng graph_rng(9), interp_rng(9);
-    std::map<std::string, DataMap::Entry> params;
-    params["x"].r = {0};
-    bool graph_threw = false, interp_threw = false;
+    WaRng graph_rng(9), direct_rng(9);
+    bool graph_threw = false;
     try {
       ex.run_forward_only(EvalState{&graph_rng});
     } catch (const std::exception&) {
       graph_threw = true;
     }
-    try {
-      (void)bad.write_array->interp->eval(params, interp_rng);
-    } catch (const std::exception&) {
-      interp_threw = true;
-    }
-    if (!graph_threw || !interp_threw ||
-        graph_rng.gen()() != interp_rng.gen()()) {
+    // The index 3 + bernoulli_rng(0.5) is out of range after one draw.
+    (void)stan::math::bernoulli_rng(0.5, direct_rng.gen());
+    if (!graph_threw || graph_rng.gen()() != direct_rng.gen()()) {
       ++failures;
       std::printf("FAIL RNG invalid index must throw after the same draw\n");
     }
   }
 }
 
-// Check compiled selection as well as values: the MIR comparison alone would
-// otherwise allow the complete output block to fall back unnoticed.
+// Check compiled selection as well as values against Stan Math.
 void test_integer_expressions() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   const std::string source = slurp("tests/fixtures/gq_integer_expressions.mir");
   for (int divisor : {2, -2, 1, -1, std::numeric_limits<int>::max(),
                       std::numeric_limits<int>::min(), 0}) {
     DataMap data;
     data.set_int("divisor", divisor);
-    test_setenv("STANLI_WA_FORCE_INTERP", "1");
     auto model = compile_model(source, data);
-    test_unsetenv("STANLI_WA_FORCE_INTERP");
-    if (!model.write_array || !model.write_array->interp ||
-        model.write_array->truncated.has_value()) {
+    if (!model.write_array || model.write_array->truncated.has_value()) {
       ++failures;
       std::printf("FAIL integer expressions did not compile\n");
       continue;
@@ -4682,14 +4334,12 @@ void test_integer_expressions() {
     model.write_array->bind(ex);
     for (double x : {-3.0, 0.4, 3.0}) {
       ex.params_data()[0] = x;
-      std::map<std::string, DataMap::Entry> params;
-      params["x"].r = {x};
       for (unsigned seed : {1u, 1234u, 2026u}) {
-        WaRng graph_rng(seed), interp_rng(seed), oracle(seed);
+        WaRng graph_rng(seed), oracle(seed);
         const int draw =
             stan::math::binomial_rng(9, stan::math::inv_logit(x), oracle.gen());
-        std::vector<double> graph_row, interp_row;
-        bool graph_error = false, interp_error = false;
+        std::vector<double> graph_row;
+        bool graph_error = false;
         try {
           ex.run_forward_only(EvalState{&graph_rng});
           for (const auto& column : model.write_array->columns)
@@ -4699,15 +4349,10 @@ void test_integer_expressions() {
         } catch (const std::domain_error&) {
           graph_error = true;
         }
-        try {
-          interp_row = model.write_array->interp->eval(params, interp_rng);
-        } catch (const std::domain_error&) {
-          interp_error = true;
-        }
-        if (graph_error != (divisor == 0) || interp_error != graph_error ||
-            graph_row != interp_row || !(graph_rng.gen() == interp_rng.gen())) {
+        if (graph_error != (divisor == 0)) {
           ++failures;
-          std::printf("FAIL integer expression row/error/stream parity\n");
+          std::printf("FAIL integer expression error for divisor %d\n",
+                      divisor);
         }
         if (divisor == 0) {
           if (!(graph_rng.gen() == oracle.gen())) {
@@ -4744,17 +4389,39 @@ void test_integer_expressions() {
     }
   }
 
-  const auto refused = [&](const std::string& text, const char* reason) {
-    DataMap data;
-    data.set_int("divisor", 2);
-    auto model = compile_model(text, data);
-    if (!model.write_array || !model.write_array->interp ||
-        model.write_array->truncated.value_or("").find(reason) ==
-            std::string::npos) {
-      ++failures;
-      std::printf("FAIL direct integer sum lost guard: %s\n", reason);
-    }
-  };
+  // A mutated fixture lowers as a StanLIR region. `check` compares each
+  // row, or the message of a draw that throws, with Stan Math.
+  const auto variant =
+      [&](const std::string& text, const char* what,
+          const std::function<bool(double, unsigned, const std::vector<double>&,
+                                   const std::string&)>& check) {
+        DataMap data;
+        data.set_int("divisor", 2);
+        CompiledModel model;
+        try {
+          model = compile_model(text, data);
+        } catch (const std::exception& e) {
+          ++failures;
+          std::printf("FAIL %s did not compile: %s\n", what, e.what());
+          return;
+        }
+        if (!compiled_completely(model, what)) return;
+        for (double x : {-3.0, 0.4, 3.0})
+          for (unsigned seed : {1u, 1234u, 2026u}) {
+            std::vector<double> row;
+            std::string error;
+            try {
+              row = graph_row(model, {x}, seed);
+            } catch (const std::exception& e) {
+              error = e.what();
+            }
+            if (!check(x, seed, row, error)) {
+              ++failures;
+              std::printf("FAIL %s at x=%g seed=%u: '%s'\n", what, x, seed,
+                          error.c_str());
+            }
+          }
+      };
   // The fixture with the first expression that `match` accepts changed by
   // `change`.
   const auto mutated = [&](const std::function<bool(const mir::Expr&)>& match,
@@ -4769,13 +4436,30 @@ void test_integer_expressions() {
     change(*found);
     return portable_writer::write_v2(program);
   };
-  refused(mutated(
+  // choice = poisson_log_rng(inv_logit(x)) is not proved to be 0 or 1.
+  variant(mutated(
               [](const mir::Expr& e) {
                 return portable_writer::calls(e, "bernoulli_rng");
               },
               [](mir::Expr& e) { e.name = "poisson_log_rng"; }),
-          "unproved integral slot values");
-  refused(
+          "integer expressions with a Poisson choice",
+          [](double x, unsigned seed, const std::vector<double>& row,
+             const std::string&) {
+            WaRng oracle(seed);
+            auto& g = oracle.gen();
+            const int draw =
+                stan::math::binomial_rng(9, stan::math::inv_logit(x), g);
+            const int choice =
+                stan::math::poisson_log_rng(stan::math::inv_logit(x), g);
+            const double after = stan::math::normal_rng(0, 1, g);
+            return row.size() == 15 && row[1] == draw && row[10] == choice &&
+                   row[11] == 2 * choice + 1 &&
+                   row[12] == std::min(choice, 2) &&
+                   row[13] == std::max(choice, 2) && row[14] == after;
+          });
+  // sum({choice, choice, 2147483647}) overflows int whenever choice is 1.
+  // CmdStan's int sum overflows silently; the region throws instead.
+  variant(
       mutated(
           [](const mir::Expr& e) { return portable_writer::calls(e, "sum"); },
           [](mir::Expr& sum) {
@@ -4790,7 +4474,18 @@ void test_integer_expressions() {
             };
             raise(sum);
           }),
-      "overflow int32");
+      "integer expressions with an overflowing sum",
+      [](double x, unsigned seed, const std::vector<double>& row,
+         const std::string& error) {
+        WaRng oracle(seed);
+        auto& g = oracle.gen();
+        (void)stan::math::binomial_rng(9, stan::math::inv_logit(x), g);
+        const int choice =
+            stan::math::bernoulli_rng(stan::math::inv_logit(x), g);
+        if (choice == 1)
+          return error.find("out of the range of int") != std::string::npos;
+        return row.size() == 15 && row[10] == 0 && row[11] == 2147483647.0;
+      });
 }
 
 // Memoization of needs_runtime_control must invalidate whenever a local int's
@@ -4800,7 +4495,6 @@ void test_integer_expressions() {
 // must become runtime control instead of reusing iteration 1's cached static
 // result.
 void test_write_array_scan_memoization() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   namespace pw = portable_writer;
   const mir::Expr flag = pw::var("flag", pw::view(mir::UnsizedLeaf::Int));
@@ -4835,11 +4529,8 @@ void test_write_array_scan_memoization() {
   loop.body = {pw::block({set_runtime_on_second, branch})};
 
   const std::string mir = after_total(pw::block({decl_flag, loop}));
-  test_setenv("STANLI_WA_FORCE_INTERP", "1");
   CompiledModel cm = compile_model(mir, reduction_data());
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
-  if (!cm.write_array || cm.write_array->truncated.has_value() ||
-      !cm.write_array->interp) {
+  if (!cm.write_array || cm.write_array->truncated.has_value()) {
     ++failures;
     std::printf("FAIL scan memoization invalidation did not compile: %s\n",
                 cm.write_array ? cm.write_array->truncated.value_or("").c_str()
@@ -4848,7 +4539,7 @@ void test_write_array_scan_memoization() {
   }
   Executor graph(std::move(cm.write_array->graph));
   cm.write_array->bind(graph);
-  WaRng graph_rng(17), interp_rng(17);
+  WaRng graph_rng(17), direct_rng(17);
   for (int draw = 0; draw < 12; ++draw) {
     const double x0 = -0.5 + 0.1 * draw;
     graph.params_data()[0] = x0;
@@ -4856,12 +4547,10 @@ void test_write_array_scan_memoization() {
     for (int i = 0; i < 5; ++i) graph.params_data()[1 + i] = xvec[(size_t)i];
     graph.run_forward_only(EvalState{&graph_rng});
     const std::vector<double> got = read_row(cm.write_array->columns, graph);
-    std::map<std::string, DataMap::Entry> params;
-    params["pad"].r = {x0};
-    params["x"].r = xvec;
-    params["x"].dims = {5};
-    const std::vector<double> want =
-        cm.write_array->interp->eval(params, interp_rng);
+    // On the second iteration flag holds total, so pr gains 10 when the
+    // runtime sum exceeds 2.
+    std::vector<double> want = reduction_direct_row(x0, xvec, direct_rng);
+    if (want.back() > 2) want[6] += 10.0;
     if (!same_double_bytes(got, want)) {
       ++failures;
       std::printf(
@@ -4924,22 +4613,22 @@ int main() {
   test_integer_rng_control();
   test_naming_rules();
   test_wanames_pipeline();
-  test_wanames_interpreter_schema();
-  test_interpreter_target_increment();
+  test_wanames_row();
+  test_write_array_target_increment();
   test_array_of_matrix_columns();
   test_gq_bare_fill_is_nan();
   test_gq_name_shadowing();
   test_write_array_target_lp();
   test_write_array_tp_lp_refused();
-  test_interpreted_gq();
+  test_gqrng_graph();
   test_compiled_extra_rng();
   test_compiled_region_rng();
   test_region_rng_is_not_folded();
-  test_interpreted_gq_densities();
-  test_interpreted_gq_gp_covariances();
+  test_compiled_gq_densities();
+  test_compiled_gq_gp_covariances();
   test_compiled_multiply_lower_tri();
   test_choose_index_gq();
-  test_interpreted_lkj();
+  test_compiled_lkj();
   test_constant_folded_gq_column();
   test_constant_folded_gq_after_empty_output();
   test_mean_grouping();
@@ -4953,7 +4642,7 @@ int main() {
   test_compiled_scalar_rng();
   test_layout_materialization_boundaries();
   test_main_index_layout_metadata();
-  test_matrix_transpose_extrema_fallback();
+  test_matrix_transpose_extrema();
   test_compiled_gq_extrema();
   test_gq_extrema_lowering_guards();
   test_gq_extrema_view_lowering_guards();

@@ -4,7 +4,7 @@
 #include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/message_sink.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 #include "../runtime/src/rapidjson.hpp"
 #include "env_helpers.hpp"
 #include "graph_helpers.hpp"
@@ -138,30 +138,43 @@ int main() {
   {
     auto rng_model =
         compile_model(slurp("tests/fixtures/execution_rng.mir"), data);
-    check(rng_model.write_array && rng_model.write_array->interp,
-          "dynamic-storage RNG fixture retains interpreter");
+    // A local sized by a parameter's branch lowers once per extent; the
+    // section never enters the MIR interpreter.
+    check(rng_model.write_array.has_value(),
+          "dynamic-storage RNG fixture compiles its write_array");
     check(rng_model.transform_inits && rng_model.transform_inits->interp,
           "initialization fixture retains interpreter");
-    if (!rng_model.write_array || !rng_model.write_array->interp ||
-        !rng_model.transform_inits || !rng_model.transform_inits->interp)
+    if (!rng_model.write_array || !rng_model.transform_inits ||
+        !rng_model.transform_inits->interp)
       return 1;
+    auto rng_report = parse(execution_report(rng_model));
+    check(rng_report["write_array"].HasMember("graph"),
+          "the compiled write_array graph is reported");
     ExecutionTrace entries;
     DataMap::Entry rate;
     rate.r = {2.0};
     std::map<std::string, DataMap::Entry> params{{"rate", rate}};
-    WaRng rng(1234);
     {
       ExecutionTraceScope scope(entries);
       rng_model.transform_inits->interp->eval(params);
-      rng_model.write_array->interp->eval(params, rng);
     }
     check(entries.events.count({"transform_inits", "construction"}) == 1,
           "constrained initialization is observable");
-    check(entries.events.count({"write_array", "construction"}) == 1,
-          "interpreted RNG execution is observable");
-    auto rng_report = parse(execution_report(rng_model));
-    check(!rng_report["write_array"].HasMember("graph"),
-          "unselected partial GQ graph is not reported as executing");
+    Executor wa(std::move(rng_model.write_array->graph));
+    rng_model.write_array->bind(wa);
+    ExecutionTrace compiled;
+    compiled.forbid_mir = true;
+    WaRng rng(1234);
+    {
+      ExecutionTraceScope scope(compiled);
+      for (double q : {0.7, -0.4}) {
+        wa.params_data()[0] = q;
+        wa.run_forward_only(EvalState{&rng});
+      }
+      compiled.check();
+    }
+    check(compiled.events.empty(),
+          "write_array runs without entering the MIR interpreter");
   }
   // One registry entry supplies ordinary graph calls, retained-loop calls,
   // and register CALL instructions without a model-level MIR fallback.
@@ -194,8 +207,7 @@ int main() {
             "hypergeometric runtime StanLIR region selection");
     check(has(selected, "nested_tape"),
           "hypergeometric upstream derivative tape is reported");
-    check(cm.interpreter_fallbacks.empty() && cm.write_array &&
-              !cm.write_array->interp,
+    check(cm.interpreter_fallbacks.empty() && cm.write_array,
           "hypergeometric model and outputs are compiled");
     Executor executor(std::move(cm.graph));
     cm.bind(executor);

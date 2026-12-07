@@ -285,7 +285,7 @@ CASES = [
      """parameters { real r; }
         model { r ~ normal(0, 1); }
         generated quantities { array[2] complex z = {1, 3}; complex w = 2; }""",
-     {}, {"wa_fail": "complex numbers are not supported yet"}),
+     {}, {"compile_fail": "complex numbers are not supported yet"}),
     ("a static index on a short-circuited operand is not evaluated",
      """data { int k; }
         parameters { vector[2] v; }

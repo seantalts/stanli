@@ -344,6 +344,7 @@
   "cause": "compiled refuses csr_extract_w of a parameter matrix",
   "models": [
    "fixtures/interp_fallback_ode",
+   "fixtures/interp_fallback_region",
    "lit/library_functions/csr_extract_w_parameter"
   ],
   "state": "compiled_refused"
@@ -417,6 +418,14 @@
   "state": "compiled_refused"
  },
  {
+  "cause": "write_array has no interpreter, so it refuses what neither the graph nor a StanLIR region holds: min/max of an expression whose grouping is not known (a matrix transpose), and a local whose size is drawn at run time",
+  "models": [
+   "fixtures/gq_matrix_transpose_extrema",
+   "fixtures/gq_rng_dynamic_shape"
+  ],
+  "state": "compiled_refused"
+ },
+ {
   "cause": "compiled refuses at run time a local whose size depends on a branch on parameters",
   "models": [
    "lit/runtime_control/zero_size_local_untaken_branch"
@@ -450,6 +459,14 @@
    "lit/passes/reject_before_vectorized_density"
   ],
   "state": "message_same_class"
+ },
+ {
+  "cause": "write_array has no interpreter, so --interp does not run generated quantities and misses their prints",
+  "models": [
+   "lit/regions/empty_array_assigned_in_branch",
+   "regressions/tuple_effect_once"
+  ],
+  "state": "output_differs"
  },
  {
   "cause": "the compiled path refuses the size; the interpreter runs the while loop until the int overflows, about 2^31 iterations",

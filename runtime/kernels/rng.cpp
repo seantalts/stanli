@@ -14,7 +14,7 @@
 // compiled model without sharing or resetting a stream.
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <algorithm>
 #include <cstddef>

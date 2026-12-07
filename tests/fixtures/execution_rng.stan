@@ -4,8 +4,9 @@ model { rate ~ normal(0, 1); }
 generated quantities {
   array[2] real draw;
   {
-    // Runtime-sized local storage deliberately exercises output fallback.
-    array[rate > 0 ? 2 : 3] real temporary = gamma_rng(rep_vector(rate, rate > 0 ? 2 : 3), 1.5);
+    // A local whose size is known only at run time.
+    int n = rate > 0 ? 2 : 3;
+    array[n] real temporary = gamma_rng(rep_vector(rate, n), 1.5);
     draw = temporary[1:2];
   }
 }

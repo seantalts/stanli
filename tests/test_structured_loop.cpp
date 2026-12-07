@@ -8,7 +8,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/rng_family.hpp>
 #include <stanli/structured_loop.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 #include <stan/math.hpp>
 
 #include <algorithm>
@@ -3722,12 +3722,9 @@ static void ragged_parity_tests(const std::string& fixture,
   compare_gradients(*native, legacy, points, (label + " target parity").c_str(),
                     (label + " gradient parity").c_str());
 
-  check(native->write_array && !native->write_array->interp &&
-            legacy.write_array && !legacy.write_array->interp,
+  check(native->write_array && legacy.write_array,
         (label + " outputs compile").c_str());
-  if (!native->write_array || native->write_array->interp ||
-      !legacy.write_array || legacy.write_array->interp)
-    return;
+  if (!native->write_array || !legacy.write_array) return;
   check(std::any_of(native->write_array->graph.ops.begin(),
                     native->write_array->graph.ops.end(),
                     [](const Op& op) { return op.opcode == OP_LOOP; }),
@@ -3808,9 +3805,8 @@ static void runtime_local_shape_tests() {
         compile_fixture("structured_local_shape", DataMap{}, mode);
     check(retained(model) != nullptr,
           "runtime local shape uses the existing structured engine");
-    check(model.write_array && !model.write_array->interp,
-          "runtime local shape outputs compile");
-    if (!model.write_array || model.write_array->interp) continue;
+    check(model.write_array.has_value(), "runtime local shape outputs compile");
+    if (!model.write_array) continue;
     Executor ex(model.graph), wa(model.write_array->graph);
     model.bind(ex);
     model.write_array->bind(wa);
@@ -3846,15 +3842,7 @@ static double written_s(const CompiledModel& model,
   model.bind(ex);
   std::copy(point.begin(), point.end(), ex.params_data());
   ex.run_forward_only();
-  if (model.write_array && model.write_array->interp) {
-    WaRng rng(1234);
-    const std::vector<double> row =
-        model.write_array->interp->eval(model.constrained_env(ex), rng);
-    const std::vector<std::string> names =
-        CompiledModel::csv_names(model.write_array->interp->columns());
-    for (size_t i = 0; i < names.size() && i < row.size(); ++i)
-      if (names[i] == "s") return row[i];
-  } else if (model.write_array && !model.write_array->truncated) {
+  if (model.write_array && !model.write_array->truncated) {
     Executor wex(model.write_array->graph);
     model.write_array->bind(wex);
     std::copy(point.begin(), point.end(), wex.params_data());

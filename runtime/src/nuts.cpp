@@ -3,7 +3,7 @@
 #include <stanli/dense_blas.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/model_adapter.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include "initialize.hpp"
 

@@ -18,9 +18,9 @@
 // driver requires each one to change some model, so a switch that stops
 // switching fails instead of comparing a configuration with itself.
 //
-// The default compile also sets STANLI_WA_FORCE_INTERP, the one new switch:
-// it attaches WaInterp beside a COMPLETE write_array graph, so both engines
-// produce the same CSV row from one model and the rows can be differenced.
+// write_array has one engine, the compiled graph, and no second engine to
+// difference it against here; the default configuration still evaluates it
+// at the draw, so a section that throws or stops lowering fails the run.
 //
 // The gate is bitwise for every row. A divergence fails unless
 // tests/cross_path_ledger.json declares it, with a bound and a cause naming
@@ -48,7 +48,7 @@
 #include <stanli/message_sink.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -108,14 +108,23 @@ inline std::string fmt_value(double d) {
 
 // Deterministic and index-generated, so a failure is reproduced by naming
 // the variant rather than by pasting 21 floats. Variant 0 is test_solve's
-// spread point (no two parameters share a value); 1..3 are the three
-// wa_probe_point variants the drivers already walk, which is what gives a
-// model that is out of support at one point a real comparison at another.
+// spread point (no two parameters share a value); 1..3 are three more
+// spreads, which is what gives a model that is out of support at one point
+// a real comparison at another.
 inline constexpr int kDrawVariants = 4;
 
 inline double draw_point(int64_t i, int variant) {
-  if (variant <= 0) return 0.07 * (double)i - 0.6;
-  return wa_probe_point(i, variant - 1);
+  switch (variant) {
+    case 1:
+      return 0.1 + 0.05 * static_cast<double>(i % 7) -
+             0.15 * static_cast<double>(i % 3);
+    case 2:
+      return 0.02 * static_cast<double>((i % 5) - 2);
+    case 3:
+      return 0.0;
+    default:
+      return 0.07 * (double)i - 0.6;
+  }
 }
 
 // Point 0 is the variant's draw; point k > 0 moves every coordinate by a
@@ -225,10 +234,7 @@ class EnvScope {
 
 inline const std::vector<Config>& configs() {
   static const std::vector<Config> c = {
-      // The default compile is the one that also carries the interpreted
-      // write_array, because row 5 differences two engines inside a single
-      // configuration rather than across two.
-      {"default", {"STANLI_WA_FORCE_INTERP"}},
+      {"default", {}},
       {"no_island", {"STANLI_NO_ISLAND"}},
       {"island_always", {"STANLI_ISLAND_ALWAYS"}},
       {"no_ode_direct_rk", {"STANLI_NO_ODE_DIRECT_RK"}},
@@ -396,16 +402,11 @@ struct Run {
   PointRun check;
   Paths paths;
 
-  // Row 5's two engines, filled only for the configuration that asked for
-  // them. Names come from CompiledModel::csv_names on each side, because a
-  // column-set difference is itself a finding.
+  // The write_array row, filled only for the configuration that asked for
+  // it.
   bool have_graph_row = false;
   std::vector<std::string> graph_names;
   std::vector<double> graph_row;
-  bool have_interp_row = false;
-  std::vector<std::string> interp_names;
-  std::vector<double> interp_row;    // seed A
-  std::vector<double> interp_row_b;  // seed B, for RNG-taint detection
   std::string wa_error;
 };
 
@@ -467,14 +468,10 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
   }
   r.compiled = true;
   scan_graph(cm.graph, &r.paths);
-  if (!cm.write_array) {
+  if (!cm.write_array)
     r.paths.wa = "none";
-  } else if (cm.write_array->interp) {
-    r.paths.wa =
-        !cm.write_array->truncated ? "graph+interp" : "truncated+interp";
-  } else {
+  else
     r.paths.wa = cm.write_array->columns.empty() ? "empty" : "graph";
-  }
 
   std::unique_ptr<Executor> ex;
   try {
@@ -524,8 +521,6 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
         ex->gradient(grad.data());
       }
       auto& wa = *cm.write_array;
-      // The graph side, if any of the section lowered. A truncated graph
-      // still holds a real prefix and the prefix is worth differencing.
       if (!wa.columns.empty()) {
         try {
           Executor wex(std::move(wa.graph));
@@ -544,25 +539,7 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
           r.wa_error = std::string("graph write_array: ") + e.what();
         }
       }
-      if (wa.interp) {
-        try {
-          // Two seeds, one interpreter: the columns that move between them
-          // are the RNG-tainted ones, and they are excluded rather than
-          // compared. Column DISCOVERY happens on the first eval, so the
-          // second eval is guaranteed the same column list.
-          WaRng rng_a(1234);
-          r.interp_row = wa.interp->eval(cm.constrained_env(*ex), rng_a);
-          r.interp_names = CompiledModel::csv_names(wa.interp->columns());
-          WaRng rng_b(987654321u);
-          r.interp_row_b = wa.interp->eval(cm.constrained_env(*ex), rng_b);
-          r.have_interp_row = true;
-        } catch (const std::exception& e) {
-          r.wa_error += std::string(r.wa_error.empty() ? "" : "; ") +
-                        "interp write_array: " + e.what();
-        }
-      }
-      r.paths.wa_columns =
-          r.have_graph_row ? r.graph_names.size() : r.interp_names.size();
+      r.paths.wa_columns = r.graph_names.size();
     }
   } catch (const std::exception& e) {
     r.wa_error += std::string(r.wa_error.empty() ? "" : "; ") + e.what();
@@ -733,11 +710,7 @@ struct Result {
   int failures = 0;
   int declared = 0;
   int within_tol = 0;
-  // Row 5's accounting, so a fully RNG-tainted section reports zero columns
-  // compared instead of passing vacuously.
-  int wa_compared = 0;
-  int wa_rng_excluded = 0;
-  int wa_name_excluded = 0;
+  // The default configuration evaluated a write_array row.
   bool wa_ran = false;
   Paths paths;  // the default configuration's
   // Per configuration, because "which engines does this model reach" has a
@@ -829,7 +802,7 @@ class Matrix {
           base.paths.diagnostics != runs[i].paths.diagnostics;
       if (!baseline.empty()) compare_run(base, runs[i]);
     }
-    if (want("wa")) compare_write_array(runs[0]);
+    if (want("wa")) check_write_array(runs[0]);
     if (opt_.only.empty() && opt_.variant < 0 &&
         opt_.points >= kDefaultPoints && debug_switches_available())
       report_unused_entries();
@@ -898,83 +871,22 @@ class Matrix {
     }
   }
 
-  // Row 5: the write_array graph against the interpreted write_array, same
-  // model, same draw, both engines attached by STANLI_WA_FORCE_INTERP.
-  void compare_write_array(const Run& a) {
-    const std::string pair = "graph/wa_interp";
-    if (!a.have_graph_row && !a.have_interp_row) return;  // no section
-    if (a.have_graph_row && !a.have_interp_row) {
-      // A truncated graph evaluated only a prefix, so success says nothing
-      // about a rejection in the unlowered suffix. Keep complete-graph
-      // outcome comparisons strict; report this incomplete comparison.
-      if (a.paths.wa == "truncated+interp") {
-        line(
-            "CROSS NOTE " + opt_.model +
-            " write_array prefix succeeded but the full interpreter refused: " +
-            a.wa_error);
-        return;
-      }
-      // The graph lowered the section and the interpreter refused it. That
-      // is the loud form of the gap this axis exists to find: a
-      // generated-quantities function one vocabulary table has and another
-      // does not, so the section has one implementation rather than two and
-      // no cross-check at all. Declarable, like any other divergence, but
-      // never silent.
-      if (const LedgerEntry* e = led_.find(opt_.model, "write_array", pair)) {
-        used_.insert(e);
-        ++res_.declared;
-        return;
-      }
-      emit_pair(pair, "write_array", "graph", "produced a row", "wa_interp",
-                a.wa_error.empty() ? "produced no row" : a.wa_error, a.paths);
+  // Row 5: the write_array graph evaluates at the draw. There is no second
+  // write_array engine to difference it against, so this only requires a
+  // row whenever the section lowered and the log density evaluated.
+  void check_write_array(const Run& a) {
+    if (!a.have_graph_row && a.wa_error.empty()) return;  // no section
+    if (a.have_graph_row) {
+      res_.wa_ran = true;
       return;
     }
-    if (!a.have_graph_row) {
-      // The mirror case is not a failure: a section the graph could not
-      // lower at all is reported as truncation on the coverage line, and
-      // the interpreter being its only engine is the thing that line says.
-      line("CROSS NOTE " + opt_.model +
-           " write_array is interpreter-only, no graph row to compare");
+    if (const LedgerEntry* e = led_.find(opt_.model, "write_array", "graph")) {
+      used_.insert(e);
+      ++res_.declared;
       return;
     }
-    res_.wa_ran = true;
-    // Name sets first: an RNG draw feeding an integer size or index moves
-    // the column SET, not just values, and intersecting without saying so
-    // would hide that.
-    std::map<std::string, size_t> gi, ii;
-    for (size_t k = 0; k < a.graph_names.size(); ++k) gi[a.graph_names[k]] = k;
-    for (size_t k = 0; k < a.interp_names.size(); ++k)
-      ii[a.interp_names[k]] = k;
-    std::vector<std::string> only_graph, only_interp;
-    for (const auto& [n, k] : gi)
-      if (!ii.count(n)) only_graph.push_back(n);
-    for (const auto& [n, k] : ii)
-      if (!gi.count(n)) only_interp.push_back(n);
-    res_.wa_name_excluded = (int)(only_graph.size() + only_interp.size());
-    if (res_.wa_name_excluded > 0)
-      line("CROSS NOTE " + opt_.model + " write_array column sets differ: " +
-           std::to_string(only_graph.size()) + " graph-only" +
-           (only_graph.empty() ? "" : " (" + only_graph.front() + " ...)") +
-           ", " + std::to_string(only_interp.size()) + " interp-only" +
-           (only_interp.empty() ? "" : " (" + only_interp.front() + " ...)"));
-
-    for (const auto& [name, k] : gi) {
-      auto it = ii.find(name);
-      if (it == ii.end()) continue;
-      const size_t j = it->second;
-      if (k >= a.graph_row.size() || j >= a.interp_row.size()) continue;
-      // RNG taint: the interpreter drew this column from a stream, so the
-      // two seeds moved it. The graph receives the first interpreter seed,
-      // which tests exact same-stream behavior separately; this matrix still
-      // excludes stochastic values so it compares only deterministic columns.
-      if (!same_bits(a.interp_row[j], a.interp_row_b[j])) {
-        ++res_.wa_rng_excluded;
-        continue;
-      }
-      ++res_.wa_compared;
-      check_values(pair, name, a.graph_row[k], a.interp_row[j], "graph",
-                   "wa_interp", a.paths);
-    }
+    line("CROSS NOTE " + opt_.model +
+         " write_array threw at the draw: " + a.wa_error);
   }
 
   void check(const Run& a, const Run& b, const std::string& pair,
@@ -1051,8 +963,6 @@ class Matrix {
     const std::string right =
         slash == std::string::npos ? pair : pair.substr(slash + 1);
     std::string prefix = env_prefix(right);
-    if (right == "wa_interp" || right == "graph")
-      prefix = "STANLI_WA_FORCE_INTERP=1 ";
     const size_t w =
         name_a.size() > name_b.size() ? name_a.size() : name_b.size();
     line("CROSS FAIL " + opt_.model + " " + quantity + " " +
@@ -1110,14 +1020,11 @@ inline Paths path_report(const std::string& mir_text, const DataMap& data,
                          std::string* error) {
   Paths p;
   {
-    EnvScope env({"STANLI_WA_FORCE_INTERP"});
     try {
       CompiledModel cm = compile_model(mir_text, data);
       scan_graph(cm.graph, &p);
       if (!cm.write_array)
         p.wa = "none";
-      else if (cm.write_array->interp)
-        p.wa = !cm.write_array->truncated ? "graph+interp" : "truncated+interp";
       else
         p.wa = cm.write_array->columns.empty() ? "empty" : "graph";
       p.wa_columns =

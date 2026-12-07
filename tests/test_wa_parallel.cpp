@@ -452,24 +452,25 @@ void test_errors(const std::vector<Fixture>& fixtures) {
   if (!lp || !wa || !both) return;
   const int before = live_threads();
   const std::string lp_message = "append_row column mismatch";
-  const std::string no_path = "STANLI_NO_INTERPRETER is set";
 
   // log_prob fails; write_array lowers cleanly beside it.
   same_thrown_both_ways(*lp, "log_prob error", lp_message);
-  // write_array falls back to the interpreter: a note on the model, and under
-  // STANLI_NO_INTERPRETER the construction error.
+  // write_array has no interpreter fallback: this model's run-time integer
+  // density lowers completely, so it constructs the same way in parallel,
+  // in sequence and under STANLI_NO_INTERPRETER, with no fallback noted.
   {
     const Run par = construct_parallel(*wa);
     const Run seq = construct_sequential(*wa);
-    expect_same("write_array fallback: parallel vs sequential", par.text,
-                seq.text);
-    expect(
-        par.text.find("fallbacks [generated quantities") != std::string::npos,
-        "write_array fallback is noted");
+    expect_same("write_array without fallback: parallel vs sequential",
+                par.text, seq.text);
+    expect(par.text.find("fallbacks [") == std::string::npos,
+           "write_array needs no fallback");
     expect(par.parallel == kThreaded,
-           "the fallback model lowered on the second thread");
+           "the write_array model lowered on the second thread");
     EnvGuard strict("STANLI_NO_INTERPRETER", "1");
-    same_thrown_both_ways(*wa, "STANLI_NO_INTERPRETER", no_path);
+    const Run strict_run = construct_parallel(*wa);
+    expect_same("STANLI_NO_INTERPRETER constructs the same model",
+                strict_run.text, par.text);
   }
   // Both sides have something to say: the log_prob error is the one a
   // sequential construction reaches first, with or without the strict switch.

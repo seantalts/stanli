@@ -5,8 +5,10 @@ For each model this runs stanli_check at the same points twice: once
 through the compiled path on the shipping MIR, and once with --interp,
 which runs the whole model through the MIR interpreter on doubles with a
 finite-difference gradient. It compares lp, the gradient (within the error
-the interpreter estimates for it), the write_array row, the printed output
-and the error messages.
+the interpreter estimates for it), the printed output and the error
+messages. write_array has no interpreter, so --interp reports no row and
+the compiled row has nothing to be compared with; a row from an older
+stanli_check that still interprets write_array is compared.
 
 Without --out this is the test: the interpreter reads the `--passes none`
 MIR, the models are tests/fixtures, tests/lit and tests/regressions, and
@@ -340,6 +342,8 @@ def compare(c, i):
                     g_bad.append(k)
                     g_gap = max(g_gap, gap)
             cw, iw = cp.get("wa"), ip.get("wa")
+            if iw is None:
+                cw = None
             # No write_array line and an empty row both mean no columns.
             if cw is None and iw and iw.get("names") == []:
                 iw = None

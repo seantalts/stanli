@@ -1679,8 +1679,8 @@ class CorpusOptionsTest(unittest.TestCase):
                                         interpreted=True)[1], "INTERPRETER")
         self.assertEqual(self.run_check(self.row("1 2", interp), wa=False,
                                         interpreted=True)[1], "OK")
-        wa_interp = compiled(section="interpreted")
-        self.assertEqual(self.run_check(self.row("1 2", wa_interp),
+        wa_interpreted = compiled(section="interpreted")
+        self.assertEqual(self.run_check(self.row("1 2", wa_interpreted),
                                         wa=False)[1], "INTERPRETER")
         note = 'echo "write_array interpreted" >&2\n'
         self.assertEqual(self.run_check(self.row("1 2", note), wa=False)[1],

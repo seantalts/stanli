@@ -177,6 +177,7 @@ namespace stanli {
   X(OP_CHECK_UPPER)                   \
   X(OP_CATEGORICAL)                   \
   X(OP_ALL_INTEGER_DENSITY)           \
+  X(OP_RUNTIME_INT_DENSITY)           \
   X(OP_REJECT)                        \
   X(OP_PRINT)                         \
   X(OP_DIRICHLET_LPDF)                \
@@ -1054,6 +1055,7 @@ constexpr bool is_effectful_op(uint16_t opcode) {
     case OP_CHECK_LUB_FREE:
     case OP_CATEGORICAL:
     case OP_ALL_INTEGER_DENSITY:
+    case OP_RUNTIME_INT_DENSITY:
     case OP_RNG:
     case OP_PRINT:
     case OP_REJECT:

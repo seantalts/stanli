@@ -179,9 +179,8 @@ int main() {
 
   int driven = 0, skipped = 0, comparisons = 0, declared = 0;
   int with_islands = 0, with_carved = 0, with_necessity = 0;
-  int with_wa_graph = 0, with_wa_interp = 0, with_ode = 0;
+  int with_wa_graph = 0, with_ode = 0;
   int with_ode_direct_rk = 0, with_ode_interp = 0;
-  int wa_columns_compared = 0, wa_rng_excluded = 0;
   std::vector<std::string> skips;
   std::set<std::string> skipped_names;
   std::map<std::string, int> changed, ran;
@@ -222,8 +221,6 @@ int main() {
     if (!generated.empty() && generated != "{}") ++unit_data_driven;
     comparisons += r.comparisons;
     declared += r.declared;
-    wa_columns_compared += r.wa_compared;
-    wa_rng_excluded += r.wa_rng_excluded;
     expect(r.ok, "cross-path agreement for " + name);
 
     // Engine coverage is asked of EVERY configuration, not just the
@@ -244,8 +241,7 @@ int main() {
     if (any(&cross::Paths::ode) > 0) ++with_ode;
     if (r.paths.ode_direct_rk > 0) ++with_ode_direct_rk;
     if (any(&cross::Paths::ode_interp) > 0) ++with_ode_interp;
-    if (r.paths.wa == "graph+interp") ++with_wa_graph;
-    if (r.paths.wa == "truncated+interp") ++with_wa_interp;
+    if (r.paths.wa == "graph") ++with_wa_graph;
     for (const auto& [cfg, did] : r.changed) {
       ++ran[cfg];
       if (did) ++changed[cfg];
@@ -279,10 +275,7 @@ int main() {
       "(%d direct RK, %d falling back to the interpreter)\n",
       with_islands, with_necessity, with_carved, with_ode, with_ode_direct_rk,
       with_ode_interp);
-  std::printf(
-      "  write_array: %d complete graphs, %d truncated, %d columns "
-      "compared against the interpreter, %d excluded as RNG-tainted\n",
-      with_wa_graph, with_wa_interp, wa_columns_compared, wa_rng_excluded);
+  std::printf("  write_array: %d complete graphs\n", with_wa_graph);
   // Engine-coverage floors. These are measured values, not aspirations:
   // each is what the corpus reaches today, so a vocabulary regression that
   // moves work off a path (a carve that stops carving, an ODE right-hand
@@ -308,10 +301,6 @@ int main() {
   expect(with_wa_graph >= 428,
          "at least 428 fixtures lower their whole write_array section, got " +
              std::to_string(with_wa_graph));
-  expect(wa_columns_compared >= 3836,
-         "at least 3836 write_array columns are differenced against the "
-         "interpreter, got " +
-             std::to_string(wa_columns_compared));
 
   // Every configuration has to still switch something: a renamed
   // environment variable would make its comparison compare a configuration

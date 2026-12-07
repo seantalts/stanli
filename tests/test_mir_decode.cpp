@@ -5,7 +5,7 @@
 #include <stanli/mir_interp.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/mir_decode.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include "../runtime/src/mir_tuples.hpp"
 #include "portable_mir_writer.hpp"
@@ -796,9 +796,7 @@ void check_full_span_assignment_lowering() {
     check(fixture_model.write_array && written_model.write_array,
           "full-span generated-vector write_array exists");
     if (fixture_model.write_array && written_model.write_array) {
-      check(!fixture_model.write_array->interp &&
-                !fixture_model.write_array->truncated &&
-                !written_model.write_array->interp &&
+      check(!fixture_model.write_array->truncated &&
                 !written_model.write_array->truncated,
             "full-span generated-vector write_array lowers completely");
       check(CompiledModel::csv_names(fixture_model.write_array->columns) ==

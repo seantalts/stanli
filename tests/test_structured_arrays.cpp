@@ -11,7 +11,6 @@
 #include <stanli/bridgestan_internal.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/mir.hpp>
-#include <stanli/wa_interp.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -132,7 +131,7 @@ void test_graph_and_write_array(int B, const std::string& mir) {
     fail(tag + " has no compiled write_array");
     return;
   }
-  if (cm.write_array->truncated.has_value() || cm.write_array->interp)
+  if (cm.write_array->truncated.has_value())
     fail(tag + " unexpectedly fell back from compiled write_array");
   Executor wex(std::move(cm.write_array->graph));
   cm.write_array->bind(wex);
@@ -144,29 +143,6 @@ void test_graph_and_write_array(int B, const std::string& mir) {
   expect_values(tag + " compiled write_array",
                 materialize(wex, cm.write_array->columns),
                 oracle::write_values(B));
-
-  auto prog = std::make_shared<mir::Program>(stanli::decode_program(mir));
-  std::map<std::string, DataMap::Entry> base;
-  DataMap::Entry b;
-  b.is_int = true;
-  b.i = {B};
-  b.r = {(double)B};
-  base["B"] = b;
-  for (const char* flag :
-       {"emit_transformed_parameters__", "emit_generated_quantities__"}) {
-    DataMap::Entry one;
-    one.is_int = true;
-    one.i = {1};
-    one.r = {1.0};
-    base[flag] = one;
-  }
-  WaInterp interpreted(prog, std::move(base));
-  WaRng rng(1234);
-  const std::vector<double> row = interpreted.eval(cm.constrained_env(ex), rng);
-  expect_names(tag + " interpreted write_array",
-               CompiledModel::csv_names(interpreted.columns()),
-               oracle::write_names(B));
-  expect_values(tag + " interpreted write_array", row, oracle::write_values(B));
 }
 
 void test_bridgestan(int B, const std::string& mir) {

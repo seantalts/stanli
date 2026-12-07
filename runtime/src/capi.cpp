@@ -16,7 +16,7 @@
 #include <stanli/reduce_sum.hpp>
 #include <stanli/rejection.hpp>
 #include <stanli/walnuts.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 #include <stanli/laplace.hpp>
 #include <stanli/sparse_factor.hpp>
 #include <stanli/whiten.hpp>
@@ -198,17 +198,17 @@ struct stanli_model {
   std::unique_ptr<stanli::Executor> ex;
   std::vector<std::string> flat_names;  // constrained, flattened
   int64_t n_con = 0;
-  // write_array: either a second executor over the write_array graph, or
-  // the per-draw interpreter for the sections the graph cannot express.
+  // write_array: a second executor over the forward-only write_array
+  // graph, which runs as one StanLIR program.
   std::unique_ptr<stanli::Executor> wa_ex;
   std::vector<stanli::CompiledModel::ParamView> wa_cols;
-  std::shared_ptr<stanli::WaInterp> wa_interp;
   std::vector<std::string> wa_names;  // CSV order, flattened
   int64_t wa_n = 0;
   int64_t wa_gq_start = 0;
   // The stream stanli_wa_seed sets and stanli_wa_row draws from. This ABI
   // names one stream per model, so the model holds it; callers wanting a
-  // stream per thread use WaInterp::eval directly with their own WaRng.
+  // stream per thread copy the write_array Executor and pass their own
+  // WaRng to run_forward_only.
   // Seeded rather than default-constructed so a caller who never calls
   // stanli_wa_seed still gets the same rows every run.
   stanli::WaRng wa_rng{1};
@@ -295,17 +295,7 @@ const std::vector<std::string>& row_names(const stanli_model& m) {
 void write_row(const stanli_model& m, stanli::Executor& ex,
                stanli::Executor* wa_ex, const double* q, double* out,
                stanli::WaRng& rng) {
-  if (m.wa_interp) {
-    copy_doubles(ex.params_data(), q, ex.n_params());
-    ex.run_forward_only();
-    const auto row = m.wa_interp->eval(m.cm.constrained_env(ex), rng);
-    const int64_t width = row_width(m);
-    if ((int64_t)row.size() != width)
-      throw std::runtime_error("write_array produced " +
-                               std::to_string(row.size()) +
-                               " columns, expected " + std::to_string(width));
-    copy_doubles(out, row.data(), width);
-  } else if (wa_ex) {
+  if (wa_ex) {
     copy_doubles(wa_ex->params_data(), q, wa_ex->n_params());
     wa_ex->run_forward_only(stanli::EvalState{&rng});
     int64_t at = 0;
@@ -623,25 +613,9 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     m->flat_names = stanli::CompiledModel::csv_names(m->cm.views);
     m->con_vars = variables_of(m->cm.views);
     annotate(m->con_vars, m->cm.annotations);
-    // compile_model makes its own stack. The probe below evaluates the model.
-    const HandleStack stack(*m);
-    std::string probe_failure;
     if (m->cm.write_array) {
       auto& wa = *m->cm.write_array;
-      if (wa.interp) {
-        const int64_t n =
-            stanli::probe_wa_columns(*wa.interp, m->cm, *m->ex, probe_failure);
-        if (n >= 0) {
-          m->wa_interp = wa.interp;
-          m->wa_n = n;
-          const auto& cols = m->wa_interp->columns();
-          m->wa_names = stanli::CompiledModel::csv_names(cols);
-          m->wa_vars = variables_of(cols);
-          annotate(m->wa_vars, m->cm.annotations);
-          m->wa_gq_start =
-              scalar_column_start(cols, m->wa_interp->n_gq_start());
-        }
-      } else if (!wa.columns.empty()) {
+      if (!wa.columns.empty()) {
         m->wa_ex = std::make_unique<stanli::Executor>(std::move(wa.graph));
         wa.bind(*m->wa_ex);
         wa.fills = {};
@@ -654,12 +628,8 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
       }
     }
     m->warnings = stanli::interpreter_warning(m->cm);
-    stanli::report_execution_host("capi", m->cm, m->wa_interp != nullptr,
-                                  m->wa_ex != nullptr, "unavailable_or_empty",
-                                  probe_failure);
-    if (!probe_failure.empty())
-      throw std::runtime_error(
-          stanli::interpreter_probe_error(m->cm, probe_failure));
+    stanli::report_execution_host("capi", m->cm, m->wa_ex != nullptr,
+                                  "unavailable_or_empty");
     return m.release();
   } catch (const std::exception& e) {
     put_err(err, err_len, e.what());
@@ -1248,7 +1218,6 @@ stanli_model* stanli_model_whiten_lowrank(
     m->flat_names = inner->flat_names;
     m->n_con = inner->n_con;
     m->wa_cols = inner->wa_cols;
-    m->wa_interp = inner->wa_interp;
     m->wa_names = inner->wa_names;
     m->wa_n = inner->wa_n;
     m->wa_gq_start = inner->wa_gq_start;
@@ -3067,7 +3036,7 @@ void stanli_wa_seed_chain(stanli_model* m, uint32_t seed, uint32_t chain) {
 }
 
 int stanli_wa_row(stanli_model* m, const double* q, double* out) {
-  if (m == nullptr || (!m->wa_interp && !m->wa_ex)) return 1;
+  if (m == nullptr || !m->wa_ex) return 1;
   if ((m->ex->n_params() > 0 && q == nullptr) ||
       (m->wa_n > 0 && out == nullptr))
     return 1;

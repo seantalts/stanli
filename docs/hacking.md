@@ -203,8 +203,8 @@ ones through every stage, op list included.
 | [`runtime/src/inplace.cpp`](../runtime/src/inplace.cpp), [`constfold.cpp`](../runtime/src/constfold.cpp), [`reroll.cpp`](../runtime/src/reroll.cpp), [`island.cpp`](../runtime/src/island.cpp) | The graph passes, in pipeline order. |
 | [`runtime/src/executor.cpp`](../runtime/src/executor.cpp) | Runs the op list. `STANLI_PROFILE=1` prints per-opcode time accounting. |
 | [`runtime/kernels/`](../runtime/kernels/) | The kernels: [`densities.cpp`](../runtime/kernels/densities.cpp), [`elementwise.cpp`](../runtime/kernels/elementwise.cpp), [`constrain.cpp`](../runtime/kernels/constrain.cpp), and friends. [`ode.cpp`](../runtime/kernels/ode.cpp) owns the canonical Stan Math solves and the direct all-double coupled RK path. [`matrix_fns.cpp`](../runtime/kernels/matrix_fns.cpp) and [`legacy_fns.cpp`](../runtime/kernels/legacy_fns.cpp) wrap stan-math functions that have no native kernel yet. |
-| [`runtime/include/stanli/mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp) | The MIR interpreter: runs MIR directly, without lowering to ops. Used where the op graph cannot go: transformed data at load time, unsupported ODE right-hand-side fallbacks, interpreted `write_array`. |
-| [`runtime/src/wa_interp.cpp`](../runtime/src/wa_interp.cpp) | Interpreted per-draw generated quantities for unsupported/container-result RNGs and dynamic geometry. Fixed-shape draw-dependent branches, checked one-level runtime indexing, and Viterbi backtracking compile; all 119 compiling corpus models currently have graph-backed write arrays. |
+| [`runtime/include/stanli/mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp) | The MIR interpreter: runs MIR directly, without lowering to ops. Used where the op graph cannot go: transformed data at load time, constrained inits, and unsupported ODE right-hand-side fallbacks. |
+| [`runtime/src/rng_draw.cpp`](../runtime/src/rng_draw.cpp) | The RNG draws that the compiled `write_array` and transformed data share. `write_array` has no interpreter: each generated-quantities statement lowers to graph ops or to a StanLIR region, or the model is refused. |
 | [`runtime/include/stanli/stanlir.hpp`](../runtime/include/stanli/stanlir.hpp), [`stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp), [`stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp) | StanLIR: the IR for code the op graph cannot hold, its MIR lowerer, its reverse-mode AD and its interpreter. An operation without a StanLIR form runs as a call of its graph kernel. |
 | [`runtime/src/nuts.cpp`](../runtime/src/nuts.cpp) | The sampler: Stan's own `adapt_diag_e_nuts`, configured to match CmdStan exactly. |
 | [`runtime/src/capi.cpp`](../runtime/src/capi.cpp), [`capi.h`](../runtime/include/stanli/capi.h) | The C ABI. [`python/stanli/__init__.py`](../python/stanli/__init__.py) is a thin ctypes wrapper over it. |
@@ -626,13 +626,14 @@ and a green run that tested nothing.
 First decide where the function needs to run.
 
 **Interpreter only.** A function that appears only in transformed
-data, ODE right-hand sides, or generated quantities never needs an op
-or a kernel, because none of those places need stanli's gradient. Add
-a branch to `eval_fun` in
+data or ODE right-hand sides never needs an op or a kernel, because
+neither place needs stanli's gradient. Add a branch to `eval_fun` in
 [`mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp), or for
-`_rng` functions to `rng_fun` in
-[`wa_interp.cpp`](../runtime/src/wa_interp.cpp). Both fail loudly on
-anything unhandled, and `python3 tools/verify_refs.py deps/posteriordb
+`_rng` functions to
+[`rng_draw.cpp`](../runtime/src/rng_draw.cpp). Generated quantities
+have no interpreter, so a function that they call needs a forward
+kernel or a StanLIR form. The interpreter fails loudly on anything
+unhandled, and `python3 tools/verify_refs.py deps/posteriordb
 --wa-report --check build-rel/stanli_check` reports what the corpus needs
 that is still missing.
 

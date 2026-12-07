@@ -1985,22 +1985,43 @@ void expect_callback_refused(const char* fixture, const char* callback,
                   error.find("StanLIR") != std::string::npos);
 }
 
-// When the interpreter throws at every probe point there are no columns for
-// transformed parameters or generated quantities. Construction fails rather
-// than returning a model whose draws silently lack them (#523).
-void test_interpreter_probe_failure() {
+// A draw whose generated quantities reject (gamma_rng with a negative
+// shape) does not stop the model from loading: write_array is compiled, so
+// its columns are known, and each row fails when it runs, as in CmdStan.
+void test_rejecting_write_array_loads() {
   const std::string mir = slurp("tests/fixtures/execution_rng_reject.mir");
   char err[8192]{};
   stanli_model* model =
       stanli_model_new_with_opts(mir.c_str(), "{}", nullptr, err, sizeof err);
+  expect_true(std::string("rejecting write_array loads: ") + err,
+              model != nullptr);
+  if (model == nullptr) return;
+  expect_true("rejecting write_array has its columns",
+              stanli_wa_n_columns(model) == 3);
+  std::vector<double> row((size_t)stanli_wa_n_columns(model));
+  const double q = 0.1;
+  stanli_wa_seed(model, 1);
+  expect_true("each write_array row rejects",
+              stanli_wa_row(model, &q, row.data()) != 0);
+  stanli_model_free(model);
+}
+
+// A write_array statement that neither the graph nor a StanLIR region can
+// hold refuses the model under every option: write_array has no
+// interpreter.
+void expect_write_array_refused(const char* fixture, const char* reason) {
+  const std::string mir = slurp(fixture);
+  const std::string tag(fixture);
+  char err[8192]{};
+  stanli_model* model =
+      stanli_model_new_with_opts(mir.c_str(), "{}", nullptr, err, sizeof err);
   const std::string error(err);
-  expect_true("probe failure refuses the model", model == nullptr);
+  expect_true(tag + " refused by default", model == nullptr);
   if (model != nullptr) stanli_model_free(model);
-  expect_true("probe failure error carries the interpreter's error: " + error,
-              error.find("Shape parameter") != std::string::npos);
   expect_true(
-      "probe failure error points at the issue tracker: " + error,
-      error.find("github.com/seantalts/stanli/issues") != std::string::npos);
+      tag + " error carries the reason: " + error,
+      error.find("write_array cannot be compiled") != std::string::npos &&
+          error.find(reason) != std::string::npos);
 }
 
 // Null options build with seed 1; only the same construction seed reproduces
@@ -3602,38 +3623,29 @@ void test_bridgestan_constrain_skips_blocks() {
       "skip_blocks.stan");
   expect_true("skip-blocks model compiles: " + c.error, c.ok);
   if (!c.ok) return;
-  for (bool interpreted : {false, true}) {
-    if (interpreted && !debug_switches_available()) continue;
-    if (interpreted) test_setenv("STANLI_WA_FORCE_INTERP", "1");
-    char message[256] = "";
-    char* payload = stanli_bridgestan_data(nullptr, c.mir.c_str(), "skip",
-                                           message, sizeof message);
-    char* err = nullptr;
-    bs_model* m = payload ? bs_model_construct(payload, 1, &err) : nullptr;
-    stanli_string_free(payload);
-    if (interpreted) test_unsetenv("STANLI_WA_FORCE_INTERP");
-    expect_true(std::string("skip-blocks model constructs: ") + message +
-                    (err ? err : ""),
-                m != nullptr);
+  char message[256] = "";
+  char* payload = stanli_bridgestan_data(nullptr, c.mir.c_str(), "skip",
+                                         message, sizeof message);
+  char* err = nullptr;
+  bs_model* m = payload ? bs_model_construct(payload, 1, &err) : nullptr;
+  stanli_string_free(payload);
+  expect_true(std::string("skip-blocks model constructs: ") + message +
+                  (err ? err : ""),
+              m != nullptr);
+  bs_free_error_msg(err);
+  err = nullptr;
+  if (m == nullptr) return;
+  for (double mu : {1.0, 0.5}) {
+    double theta = 0;
+    const int rc =
+        bs_param_constrain(m, false, false, &mu, &theta, nullptr, &err);
+    expect_true("constrain without tp or gq at mu = " + std::to_string(mu) +
+                    ": " + (err ? err : ""),
+                rc == 0 && theta == mu);
     bs_free_error_msg(err);
     err = nullptr;
-    if (m == nullptr) continue;
-    const std::string tag = interpreted ? " (interpreter)" : " (graph)";
-    // The interpreter reads the parameters from the log_prob graph, so it
-    // still runs the model block.
-    for (double mu : {1.0, 0.5}) {
-      if (interpreted && mu == 0.5) continue;
-      double theta = 0;
-      const int rc =
-          bs_param_constrain(m, false, false, &mu, &theta, nullptr, &err);
-      expect_true("constrain without tp or gq at mu = " + std::to_string(mu) +
-                      tag + ": " + (err ? err : ""),
-                  rc == 0 && theta == mu);
-      bs_free_error_msg(err);
-      err = nullptr;
-    }
-    bs_model_destruct(m);
   }
+  bs_model_destruct(m);
 }
 
 // An array of tuples as parameters, nested and constrained. The names, the
@@ -4506,9 +4518,9 @@ void test_models_on_separate_threads() {
 // Under STAN_THREADS each thread has its own autodiff stack, and a thread
 // that a binding starts has none. lkj_corr_cholesky uses the stack even in a
 // double evaluation, so the bound on b needs it to unconstrain an init. The
-// oversized local sends write_array to the interpreter, and construction
-// then evaluates the model to probe it. Each call runs on a new thread of its
-// own and must match the main thread.
+// oversized local makes write_array lower that branch as one large StanLIR
+// region. Each call runs on a new thread of its own and must match the main
+// thread.
 void test_evaluation_on_new_threads() {
   if (!stanli_has_embedded_stanc()) return;
   const char* code = R"(
@@ -4802,12 +4814,12 @@ int main() {
   test_transformed_data_seed();
   expect_interpreter_policy("tests/fixtures/wanames.mir", nullptr);
   expect_interpreter_policy("tests/fixtures/wa_literal_write.mir", nullptr);
-  expect_interpreter_policy("tests/fixtures/interp_fallback_region.mir",
-                            "function csr_extract_w");
+  expect_write_array_refused("tests/fixtures/interp_fallback_region.mir",
+                             "function csr_extract_w");
   expect_callback_refused("tests/fixtures/interp_fallback_ode.mir",
                           "the ODE right-hand side rhs",
                           "function csr_extract_w");
-  test_interpreter_probe_failure();
+  test_rejecting_write_array_loads();
   expect_unconstrain_inits_round_trip();
   expect_init_shapes_follow_cmdstan();
   expect_scalar_init_for_length_one();

@@ -11,7 +11,7 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/stanlir_runner.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <stan/math.hpp>
 #include <algorithm>
@@ -2276,13 +2276,11 @@ void test_budget_index_errors() {
 }
 
 // The second lowering borrows the prepared data and gives it back, so
-// write_array, lowered after it, and the write_array interpreter read the
-// same data and transformed data as without a budget.
-std::vector<double> write_array_row(const char* interp, const char* budget,
-                                    const Params& p) {
+// write_array, lowered after it, reads the same data and transformed data as
+// without a budget.
+std::vector<double> write_array_row(const char* budget, const Params& p) {
   std::vector<std::pair<const char*, const char*>> env = {
       {"STANLI_PROGRAM_BUDGET", budget}};
-  if (interp) env.push_back({"STANLI_WA_FORCE_INTERP", "1"});
   CompiledModel cm = compile_env("budget_gq", 256, env);
   check(count_opcode(cm, OP_REGION_MAP) == (budget[0] == '0' ? 0 : 1),
         std::string("budget_gq: budget ") + budget + " form");
@@ -2295,11 +2293,6 @@ std::vector<double> write_array_row(const char* interp, const char* budget,
     return row;
   }
   stanli::WaRng rng(7);
-  if (interp) {
-    check(cm.write_array->interp != nullptr, "budget_gq: interpreter");
-    if (!cm.write_array->interp) return row;
-    return cm.write_array->interp->eval(cm.constrained_env(ex), rng);
-  }
   Executor wex(cm.write_array->graph);
   cm.write_array->bind(wex);
   std::copy(ex.params_data(), ex.params_data() + p.size(), wex.params_data());
@@ -2313,14 +2306,10 @@ std::vector<double> write_array_row(const char* interp, const char* budget,
 
 void test_budget_returns_prepared_data() {
   const Params p = {0.2, -0.5, 0.3, -0.1};
-  for (const char* interp : {(const char*)nullptr, "1"}) {
-    const std::string what =
-        std::string("budget_gq write_array") + (interp ? " interpreter" : "");
-    const std::vector<double> off = write_array_row(interp, "0", p);
-    const std::vector<double> on = write_array_row(interp, "65536", p);
-    check(!off.empty() && on == off,
-          what + ": same values with and without the budget");
-  }
+  const std::vector<double> off = write_array_row("0", p);
+  const std::vector<double> on = write_array_row("65536", p);
+  check(!off.empty() && on == off,
+        "budget_gq write_array: same values with and without the budget");
 }
 
 // The program budget applies to the write_array graph too. Its only compact
@@ -2354,23 +2343,15 @@ std::map<uint16_t, int> wa_histogram(const CompiledModel& cm) {
   return h;
 }
 
-// The rows of `draws` consecutive draws from one generator, from the graph
-// or from the interpreter.
+// The rows of `draws` consecutive draws from one generator.
 std::vector<std::vector<double>> wa_rows(const CompiledModel& cm,
-                                         const Params& p, int draws,
-                                         bool interp) {
+                                         const Params& p, int draws) {
   std::vector<std::vector<double>> rows;
   if (!cm.write_array || cm.write_array->truncated) return rows;
   Executor ex(cm.graph);
   cm.bind(ex);
   (void)evaluate(ex, p);
   stanli::WaRng rng(11);
-  if (interp) {
-    if (!cm.write_array->interp) return rows;
-    for (int d = 0; d < draws; ++d)
-      rows.push_back(cm.write_array->interp->eval(cm.constrained_env(ex), rng));
-    return rows;
-  }
   Executor wex(cm.write_array->graph);
   cm.write_array->bind(wex);
   std::copy(ex.params_data(), ex.params_data() + p.size(), wex.params_data());
@@ -2400,10 +2381,10 @@ bool same_rows(const std::vector<std::vector<double>>& a,
 const std::vector<Params> wa_points = {{0.2, -0.5}, {-0.4, 0.3}};
 
 void expect_same_rows(const std::string& what, const CompiledModel& got,
-                      const CompiledModel& want, bool interp = false) {
+                      const CompiledModel& want) {
   for (size_t k = 0; k < wa_points.size(); ++k)
-    check(same_rows(wa_rows(got, wa_points[k], 6, false),
-                    wa_rows(want, wa_points[k], 6, interp)),
+    check(same_rows(wa_rows(got, wa_points[k], 6),
+                    wa_rows(want, wa_points[k], 6)),
           what + " point " + std::to_string(k) +
               ": six draws in a row are equal bit for bit");
 }
@@ -2472,12 +2453,6 @@ void test_budget_write_array() {
           what + ": a write_array loop past the ceiling becomes OP_LOOP");
     expect_same_rows(what + " ceiling vs unrolled", capped, off);
   }
-  // The interpreter takes the same draws.
-  const CompiledModel on = compile_env("budget_wa", n, small);
-  const CompiledModel interp = compile_env(
-      "budget_wa", n,
-      {{"STANLI_PROGRAM_BUDGET", "0"}, {"STANLI_WA_FORCE_INTERP", "1"}});
-  expect_same_rows("budget_wa OP_LOOP vs interpreter", on, interp, true);
 }
 
 // A budget fallback adds a long target sum with compensation

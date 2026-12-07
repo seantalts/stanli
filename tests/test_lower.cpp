@@ -16,7 +16,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/structured_loop.hpp>
 #include <stanli/packet.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <stan/io/dump.hpp>
 #include <stan/math.hpp>
@@ -86,32 +86,15 @@ static std::string slurp(const std::string& path) {
   return ss.str();
 }
 
-// One write_array row in column order from the compiled graph, or from the
-// interpreter when `interp` forces it. Empty when that path is unavailable.
+// One write_array row in column order from the compiled graph. Empty when
+// the model has no complete write_array.
 static std::vector<double> write_array_row(const std::string& mir,
                                            const stanli::DataMap& data,
-                                           const std::vector<double>& params,
-                                           bool interp) {
+                                           const std::vector<double>& params) {
   using namespace stanli;
-  if (interp) test_setenv("STANLI_WA_FORCE_INTERP", "1", 1);
   CompiledModel lm = compile_model(mir, data);
-  if (interp) test_unsetenv("STANLI_WA_FORCE_INTERP");
   std::vector<double> out;
   if (!lm.write_array) return out;
-  if (interp) {
-    if (!lm.write_array->interp) return out;
-    Executor ex(std::move(lm.graph));
-    lm.bind(ex);
-    std::copy(params.begin(), params.end(), ex.params_data());
-    ex.run_forward_only();
-    WaRng rng(1234);
-    const std::vector<double> row =
-        lm.write_array->interp->eval(lm.constrained_env(ex), rng);
-    for (const auto& col : lm.write_array->interp->columns())
-      out.insert(out.end(), row.begin() + col.slot,
-                 row.begin() + col.slot + col.len);
-    return out;
-  }
   if (lm.write_array->truncated.has_value()) return out;
   Executor wex(std::move(lm.write_array->graph));
   lm.write_array->bind(wex);
@@ -122,6 +105,32 @@ static std::vector<double> write_array_row(const std::string& mir,
     out.insert(out.end(), value, value + col.len);
   }
   return out;
+}
+
+// Run the compiled write_array once with every parameter at zero and the
+// caller's generator. Returns the value of column `name`, or sets `error`
+// to the message of the exception that the run raised.
+static double write_array_column_at_zero(stanli::CompiledModel& lm,
+                                         stanli::WaRng& rng,
+                                         const std::string& name,
+                                         std::string* error = nullptr) {
+  using namespace stanli;
+  check(lm.write_array && !lm.write_array->truncated,
+        name + " write_array compiles");
+  if (!lm.write_array || lm.write_array->truncated) return NAN;
+  Executor wex(Graph(lm.write_array->graph));
+  lm.write_array->bind(wex);
+  std::fill(wex.params_data(), wex.params_data() + wex.n_params(), 0.0);
+  try {
+    wex.run_forward_only(EvalState{&rng});
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return NAN;
+  }
+  for (const auto& col : lm.write_array->columns)
+    if (col.name == name) return wex.value_ptr(col.slot)[0];
+  check(false, name + " write_array column");
+  return NAN;
 }
 
 static stanli::CompiledModel compile_without_optional_islands(
@@ -1418,8 +1427,8 @@ static void test_write_array_call_matches_inlined(const std::string& name,
             std::to_string(count_islands(inlined)) + ")");
   for (double q : {0.4, -1.3}) {
     const std::vector<double> params{q, 0.5 * q, 1.5 * q};
-    const auto a = write_array_row(call_mir, data, params, false);
-    const auto b = write_array_row(inlined_mir, data, params, false);
+    const auto a = write_array_row(call_mir, data, params);
+    const auto b = write_array_row(inlined_mir, data, params);
     check(!a.empty() && a.size() == b.size(), name + " write_array row size");
     for (size_t i = 0; i < a.size() && i < b.size(); ++i)
       expect_ulp(name + " write_array", a[i], b[i], 0);
@@ -1561,16 +1570,11 @@ static void test_udf_lpdf_folded_normalized() {
 
   const std::vector<double> want = {q, t, t,
                                     stan::math::normal_lpdf(0.75, 0.5, 0.5)};
-  for (bool interp : {false, true}) {
-    if (interp && !debug_switches_available()) continue;
-    const std::string path = interp ? "interpreted" : "compiled";
-    const std::vector<double> row = write_array_row(mir, data, {q}, interp);
-    check(row.size() == want.size(), "udf lpdf folded write_array " + path);
-    for (size_t i = 0; i < row.size() && i < want.size(); ++i)
-      expect_ulp(
-          "udf lpdf folded write_array " + path + " " + std::to_string(i),
-          row[i], want[i], 10);
-  }
+  const std::vector<double> row = write_array_row(mir, data, {q});
+  check(row.size() == want.size(), "udf lpdf folded write_array");
+  for (size_t i = 0; i < row.size() && i < want.size(); ++i)
+    expect_ulp("udf lpdf folded write_array " + std::to_string(i), row[i],
+               want[i], 10);
 }
 
 // The pinned stanc before 4b8c5f4c0 typed the cdf calls that it writes for
@@ -2101,36 +2105,27 @@ static void test_udf_void_statements() {
 
   const std::vector<double> want = {q[0], q[1],        q[2],
                                     q[3], q[3] * q[3], q[3] * q[3] + 1};
-  for (bool interp : {false, true}) {
-    if (interp && !debug_switches_available()) continue;
-    const std::vector<double> row = write_array_row(mir, data, q, interp);
-    check(row.size() == want.size(),
-          std::string("udf void statements write_array ") +
-              (interp ? "interpreted" : "compiled"));
-    for (size_t i = 0; i < row.size() && i < want.size(); ++i)
-      expect_eq("udf void statements write_array " + std::to_string(i), row[i],
-                want[i]);
-  }
+  const std::vector<double> row = write_array_row(mir, data, q);
+  check(row.size() == want.size(), "udf void statements write_array");
+  for (size_t i = 0; i < row.size() && i < want.size(); ++i)
+    expect_eq("udf void statements write_array " + std::to_string(i), row[i],
+              want[i]);
 }
 
 // The model block's v_1dim__ is a local; the generated quantities' v_1dim__
-// is transformed data. Lowering log_prob must leave the latter for the
-// interpreted write_array.
+// is transformed data. Lowering log_prob must leave the latter for
+// write_array.
 static void test_write_array_shadowed_size() {
   using namespace stanli;
   const std::string mir = slurp("tests/fixtures/wa_shadowed_size.mir");
   const DataMap data = DataMap::from_json(R"({"N":3,"r":1})");
   const std::vector<double> q{0.25};
   const std::vector<double> want{0.25, 0.5, 0.5, 0.5};
-  for (bool interp : {false, true}) {
-    if (interp && !debug_switches_available()) continue;
-    const std::string what = std::string("shadowed size write_array ") +
-                             (interp ? "interpreted" : "compiled");
-    try {
-      check(write_array_row(mir, data, q, interp) == want, what);
-    } catch (const std::exception& e) {
-      check(false, what + " threw: " + e.what());
-    }
+  const std::string what = "shadowed size write_array";
+  try {
+    check(write_array_row(mir, data, q) == want, what);
+  } catch (const std::exception& e) {
+    check(false, what + " threw: " + e.what());
   }
 }
 
@@ -2141,15 +2136,11 @@ static void test_write_array_foreach_array() {
   const DataMap data = DataMap::from_json(R"({"av":[[1,2,3],[4,5,6]]})");
   const std::vector<double> q{0.25};
   const std::vector<double> want{0.25, 21.0};
-  for (bool interp : {false, true}) {
-    if (interp && !debug_switches_available()) continue;
-    const std::string what = std::string("foreach array write_array ") +
-                             (interp ? "interpreted" : "compiled");
-    try {
-      check(write_array_row(mir, data, q, interp) == want, what);
-    } catch (const std::exception& e) {
-      check(false, what + " threw: " + e.what());
-    }
+  const std::string what = "foreach array write_array";
+  try {
+    check(write_array_row(mir, data, q) == want, what);
+  } catch (const std::exception& e) {
+    check(false, what + " threw: " + e.what());
   }
 }
 
@@ -4201,64 +4192,50 @@ int main() {
     }
   }
 
-  // A runtime RNG outcome cannot become categorical's compile-time integer
-  // payload, so it selects the interpreted write_array for the whole section.
-  // Scalar/array and normalized/propto semantics remain intact there.
+  // A runtime RNG outcome is evaluated once, at run time, and keeps
+  // Stan's scalar/array and normalized/propto semantics.
   for (const std::string& fn : {"categorical_lpmf", "categorical_logit_lpmf"}) {
     for (bool propto : {false, true}) {
       for (int outcome_count : {1, 3}) {
         DataMap d = DataMap::from_json(R"({"K":3,"y":2,"ys":[3,1,3]})");
-        const std::string interpreted_mir = categorical_write_array_mir(
+        const std::string runtime_mir = categorical_write_array_mir(
             slurp("tests/fixtures/cat.mir"), fn, propto, false, false, true,
             outcome_count);
-        CompiledModel lm = compile_model(interpreted_mir, d);
+        CompiledModel lm = compile_model(runtime_mir, d);
         const std::string tag =
             fn + std::string(propto ? " propto" : " normalized") +
             (outcome_count == 1 ? " scalar" : " array");
-        check(lm.write_array && lm.write_array->interp,
-              tag + " interpreted write_array selected");
-        if (!lm.write_array || !lm.write_array->interp) continue;
-        Executor ex(std::move(lm.graph));
-        lm.bind(ex);
-        std::fill(ex.params_data(), ex.params_data() + ex.n_params(), 0.0);
-        ex.run_forward_only();
         WaRng rng(1234);
-        const std::vector<double> row =
-            lm.write_array->interp->eval(lm.constrained_env(ex), rng);
-        bool found = false;
-        for (const auto& col : lm.write_array->interp->columns()) {
-          if (col.name != "categorical_value") continue;
-          found = true;
-          Eigen::VectorXd arg(3);
-          if (fn == "categorical_lpmf")
-            arg.setConstant(1.0 / 3.0);
-          else
-            arg.setZero();
-          const std::vector<int> outcomes((size_t)outcome_count, 1);
-          const double want =
-              outcome_count == 1
-                  ? (propto ? categorical_density<true>(fn, 1, arg)
-                            : categorical_density<false>(fn, 1, arg))
-                  : (propto ? categorical_density<true>(fn, outcomes, arg)
-                            : categorical_density<false>(fn, outcomes, arg));
-          expect_eq(tag + " interpreted value", row.at((size_t)col.slot), want);
-        }
-        check(found, tag + " interpreted column");
+        const double got =
+            write_array_column_at_zero(lm, rng, "categorical_value");
+        Eigen::VectorXd arg(3);
+        if (fn == "categorical_lpmf")
+          arg.setConstant(1.0 / 3.0);
+        else
+          arg.setZero();
+        const std::vector<int> outcomes((size_t)outcome_count, 1);
+        const double want =
+            outcome_count == 1
+                ? (propto ? categorical_density<true>(fn, 1, arg)
+                          : categorical_density<false>(fn, 1, arg))
+                : (propto ? categorical_density<true>(fn, outcomes, arg)
+                          : categorical_density<false>(fn, outcomes, arg));
+        expect_eq(tag + " runtime outcome value", got, want);
 
         // The outcome expression is evaluated exactly once. Compare the next
         // draw with a stream on which the same callbacks were invoked once.
         WaRng reference_rng(1234);
         for (int i = 0; i < outcome_count; ++i)
           (void)stan::math::binomial_rng(1, 1.0, reference_rng.gen());
-        expect_eq(tag + " interpreted RNG position",
+        expect_eq(tag + " runtime outcome RNG position",
                   stan::math::uniform_rng(0.0, 1.0, rng.gen()),
                   stan::math::uniform_rng(0.0, 1.0, reference_rng.gen()));
       }
     }
   }
 
-  // Propto still validates on the interpreted route. A runtime RNG outcome
-  // keeps the section in WaInterp while producing an out-of-range category.
+  // Propto still validates when a runtime RNG outcome produces an
+  // out-of-range category.
   for (const std::string& fn : {"categorical_lpmf", "categorical_logit_lpmf"}) {
     // The generated categorical's random outcome draws from 4 trials.
     mir::Program program = categorical_mir::write_array_program(
@@ -4270,20 +4247,10 @@ int main() {
     const std::string mir = portable_writer::write_v2(program);
     DataMap d = DataMap::from_json(R"({"K":3,"y":2,"ys":[3,1,3]})");
     CompiledModel lm = compile_model(mir, d);
-    check(lm.write_array && lm.write_array->interp,
-          fn + " invalid interpreted write_array selected");
-    if (!lm.write_array || !lm.write_array->interp) continue;
-    Executor ex(std::move(lm.graph));
-    lm.bind(ex);
-    std::fill(ex.params_data(), ex.params_data() + ex.n_params(), 0.0);
-    ex.run_forward_only();
     WaRng rng_state(1234);
     std::string got_message;
-    try {
-      (void)lm.write_array->interp->eval(lm.constrained_env(ex), rng_state);
-    } catch (const std::domain_error& e) {
-      got_message = e.what();
-    }
+    (void)write_array_column_at_zero(lm, rng_state, "categorical_value",
+                                     &got_message);
     Eigen::VectorXd arg = Eigen::VectorXd::Constant(3, 1.0 / 3.0);
     std::string want_message;
     try {
@@ -4291,14 +4258,14 @@ int main() {
     } catch (const std::domain_error& e) {
       want_message = e.what();
     }
-    check(!got_message.empty(), fn + " interpreted propto validates");
+    check(!got_message.empty(), fn + " runtime outcome propto validates");
     check(got_message == want_message,
-          fn + " interpreted propto exception message");
+          fn + " runtime outcome propto exception message");
   }
 
   // Equal flattened widths do not make a scalar the shape owner. With K=1,
-  // scalar-left multiplication must retain the vector's logical geometry in
-  // the interpreter before the categorical runtime check.
+  // scalar-left multiplication must retain the vector's logical geometry
+  // before the categorical runtime check.
   for (const std::string& fn : {"categorical_lpmf", "categorical_logit_lpmf"}) {
     // The generated categorical's vector argument is 1.0 * theta.
     mir::Program program = categorical_mir::write_array_program(
@@ -4313,30 +4280,15 @@ int main() {
     const std::string mir = portable_writer::write_v2(program);
     DataMap d = DataMap::from_json(R"({"K":1,"y":1,"ys":[1,1,1]})");
     CompiledModel lm = compile_model(mir, d);
-    check(lm.write_array && lm.write_array->interp,
-          fn + " scalar-left interpreted write_array selected");
-    if (!lm.write_array || !lm.write_array->interp) continue;
-    Executor ex(std::move(lm.graph));
-    lm.bind(ex);
-    ex.run_forward_only();
     WaRng rng(1234);
-    const std::vector<double> row =
-        lm.write_array->interp->eval(lm.constrained_env(ex), rng);
-    bool found = false;
-    for (const auto& col : lm.write_array->interp->columns()) {
-      if (col.name != "categorical_value") continue;
-      found = true;
-      expect_eq(fn + " scalar-left vector value", row.at((size_t)col.slot),
-                0.0);
-    }
-    check(found, fn + " scalar-left vector column");
+    expect_eq(fn + " scalar-left vector value",
+              write_array_column_at_zero(lm, rng, "categorical_value"), 0.0);
   }
 
-  // A shaped zero-width operand also owns the broadcast geometry. An
-  // forced interpreter keeps this interpreter-specific oracle on WaInterp;
-  // Stan's empty-outcome logit overload returns zero without indexing either
-  // the outcomes or the empty vector.
-  if (debug_switches_available()) {
+  // A shaped zero-width operand also owns the broadcast geometry. Stan's
+  // empty-outcome logit overload returns zero without indexing either the
+  // outcomes or the empty vector.
+  {
     const std::string fn = "categorical_logit_lpmf";
     // The generated categorical's vector argument is
     // gamma_rng(1.0, 1.0) * head(theta, 0).
@@ -4356,27 +4308,10 @@ int main() {
                  {draw, pw::call("head", arg.unsized, {arg, pw::lit_int(0)})});
     const std::string mir = pw::write_v2(program);
     DataMap d = DataMap::from_json(R"({"K":3,"y":2,"ys":[3,1,3]})");
-    test_setenv("STANLI_WA_FORCE_INTERP", "1");
     CompiledModel lm = compile_model(mir, d);
-    test_unsetenv("STANLI_WA_FORCE_INTERP");
-    check(lm.write_array && lm.write_array->interp,
-          "empty scalar-left interpreted write_array selected");
-    if (lm.write_array && lm.write_array->interp) {
-      Executor ex(std::move(lm.graph));
-      lm.bind(ex);
-      ex.run_forward_only();
-      WaRng rng(1234);
-      const std::vector<double> row =
-          lm.write_array->interp->eval(lm.constrained_env(ex), rng);
-      bool found = false;
-      for (const auto& col : lm.write_array->interp->columns()) {
-        if (col.name != "categorical_value") continue;
-        found = true;
-        expect_eq("empty scalar-left vector value", row.at((size_t)col.slot),
-                  0.0);
-      }
-      check(found, "empty scalar-left vector column");
-    }
+    WaRng rng(1234);
+    expect_eq("empty scalar-left vector value",
+              write_array_column_at_zero(lm, rng, "categorical_value"), 0.0);
   }
 
   // rep_matrix on parameters (row-vector across rows, scalar fill) with
@@ -4655,30 +4590,22 @@ int main() {
     for (int copy = 0; copy < 3; ++copy)
       want_row.insert(want_row.end(), q.begin(), q.end());
     want_row.push_back(q[1]);
-    check(write_array_row(mir, d, q, false) == want_row,
+    check(write_array_row(mir, d, q) == want_row,
           "to_array_2d write_array graph");
-    if (debug_switches_available())
-      check(write_array_row(mir, d, q, true) == want_row,
-            "to_array_2d write_array interp");
   }
 
-  // A density of an empty integer outcome is 0, as in Stan Math, also when
-  // the interpreter evaluates it.
+  // A density of an empty integer outcome is 0, as in Stan Math.
   {
     const std::string mir = slurp("tests/fixtures/empty_int_outcome.mir");
     DataMap d =
         DataMap::from_json(slurp("tests/fixtures/empty_int_outcome.json"));
     const std::vector<double> q{0.75};
     const std::vector<double> want_row{0.75, 0, 0};
-    for (bool interp : {false, true}) {
-      if (interp && !debug_switches_available()) continue;
-      const std::string what = std::string("empty int outcome write_array ") +
-                               (interp ? "interp" : "graph");
-      try {
-        check(write_array_row(mir, d, q, interp) == want_row, what);
-      } catch (const std::exception& error) {
-        check(false, what + ": " + error.what());
-      }
+    const std::string what = "empty int outcome write_array";
+    try {
+      check(write_array_row(mir, d, q) == want_row, what);
+    } catch (const std::exception& error) {
+      check(false, what + ": " + error.what());
     }
   }
 
@@ -4701,11 +4628,7 @@ int main() {
     expect_eq("to_int grad", grad[0], -0.75 - 2833172);
     // Columns q, tq = 3q, gi and gl (column-major), b = gl[2, 1].
     const std::vector<double> want_row{0.75, 2.25, 1, 3, -2, 0, 1, 3, 2, 4, 3};
-    check(write_array_row(mir, d, q, false) == want_row,
-          "to_int write_array graph");
-    if (debug_switches_available())
-      check(write_array_row(mir, d, q, true) == want_row,
-            "to_int write_array interp");
+    check(write_array_row(mir, d, q) == want_row, "to_int write_array graph");
   }
 
   // Compare acceptance against Stan Math independently of the flat gather
@@ -5235,8 +5158,8 @@ int main() {
   // min/max of a contiguous `v[lo:hi]` range slice of a parameter vector or
   // row-vector (unsupported_minmax_expression, generalized): the classifier
   // used to accept only a bare vector variable for the native OP_EXTREMA_VEC
-  // opcode, so a sliced argument fell all the way back to WaInterp, which has
-  // no log_prob path at all.
+  // opcode, so a sliced argument fell all the way back to an interpreter,
+  // which has no log_prob path at all.
   {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/sliceminmax.json"));
     CompiledModel lm =
@@ -7030,8 +6953,7 @@ int main() {
       params.insert(params.end(), v.begin(), v.end());
       params.push_back(s);
       const std::string at = " s=" + std::to_string(s);
-      const std::vector<double> row =
-          write_array_row(mir, DataMap(), params, false);
+      const std::vector<double> row = write_array_row(mir, DataMap(), params);
       // probe, v, s; then the graph copies (5 vectors of 12, 2 scalars) and
       // the branch copies in the same order.
       constexpr size_t kFirst = 14, kCopy = 5 * 12 + 2;
@@ -7039,13 +6961,6 @@ int main() {
       for (size_t k = 0; k < kCopy && kFirst + kCopy + k < row.size(); ++k)
         expect_eq("bound_paths branch " + std::to_string(k) + at,
                   row[kFirst + kCopy + k], row[kFirst + k]);
-      if (!debug_switches_available()) continue;
-      const std::vector<double> interp =
-          write_array_row(mir, DataMap(), params, true);
-      check(interp.size() == row.size(), "bound_paths interp size" + at);
-      for (size_t k = 0; k < row.size() && k < interp.size(); ++k)
-        expect_eq("bound_paths interp " + std::to_string(k) + at, interp[k],
-                  row[k]);
     }
   }
 
@@ -7229,11 +7144,9 @@ int main() {
           "transformed-data HOF lp");
     check(std::fabs(gradient[0] - expected) < 1e-7,
           "transformed-data HOF gradient");
-    check(
-        hm.write_array && !hm.write_array->interp && !hm.write_array->truncated,
-        "higher-order write_array compiled completely");
-    if (hm.write_array && !hm.write_array->interp &&
-        !hm.write_array->truncated) {
+    check(hm.write_array && !hm.write_array->truncated,
+          "higher-order write_array compiled completely");
+    if (hm.write_array && !hm.write_array->truncated) {
       Executor wex(std::move(hm.write_array->graph));
       hm.write_array->bind(wex);
       wex.params_data()[0] = 0.0;
@@ -7296,11 +7209,9 @@ int main() {
     for (double value : gradient)
       check(std::isfinite(value), "all-context HOF taken gradient");
 
-    check(
-        hm.write_array && !hm.write_array->interp && !hm.write_array->truncated,
-        "all-context HOF write_array compiled completely");
-    if (hm.write_array && !hm.write_array->interp &&
-        !hm.write_array->truncated) {
+    check(hm.write_array && !hm.write_array->truncated,
+          "all-context HOF write_array compiled completely");
+    if (hm.write_array && !hm.write_array->truncated) {
       Executor wex(std::move(hm.write_array->graph));
       hm.write_array->bind(wex);
       for (int i = 0; i < 7; ++i) wex.params_data()[i] = hex.params_data()[i];
@@ -9442,23 +9353,13 @@ int main() {
       expect_eq("add_diag gradient " + std::to_string(i), gradient[i], want[i]);
   }
 
-  // Transformed data and write_array recovery run MirInterp rather than the
-  // graph kernels. Both new functions must exist there as well. The test-only
-  // hook attaches the same interpreter used by ordinary late-truncation
-  // recovery beside this fixture's complete write_array graph.
-  if (debug_switches_available()) {
+  // Transformed data runs MirInterp rather than the graph kernels, and the
+  // compiled write_array runs StanLIR. Both new functions must exist on
+  // both paths.
+  {
     DataMap d = DataMap::from_json(R"({"a":[7],"m":[[0,0],[0,0]]})");
-    check(test_setenv("STANLI_WA_FORCE_INTERP", "1", 1) == 0,
-          "enable new-functions write_array interpreter");
-    CompiledModel fm;
-    try {
-      fm = compile_model(slurp("tests/fixtures/interp_new_functions.mir"), d);
-    } catch (...) {
-      test_unsetenv("STANLI_WA_FORCE_INTERP");
-      throw;
-    }
-    check(test_unsetenv("STANLI_WA_FORCE_INTERP") == 0,
-          "disable new-functions write_array interpreter");
+    CompiledModel fm =
+        compile_model(slurp("tests/fixtures/interp_new_functions.mir"), d);
     Executor fex(std::move(fm.graph));
     fm.bind(fex);
     fex.params_data()[0] = 0.3;
@@ -9466,21 +9367,27 @@ int main() {
     expect_eq("interpreter functions lp", fex.gradient(gradient), 3.3);
     expect_eq("interpreter functions gradient", gradient[0], 11.0);
 
-    check(fm.write_array && fm.write_array->interp,
-          "new functions interpreted write_array selected");
-    if (fm.write_array && fm.write_array->interp) {
-      fex.params_data()[0] = 0.3;
-      fex.run_forward_only();
+    check(fm.write_array && !fm.write_array->truncated,
+          "new functions write_array compiles");
+    if (fm.write_array) {
+      Executor wex(Graph(fm.write_array->graph));
+      fm.write_array->bind(wex);
+      wex.params_data()[0] = 0.3;
       WaRng rng(1234);
-      const std::vector<double> row =
-          fm.write_array->interp->eval(fm.constrained_env(fex), rng);
+      wex.run_forward_only(EvalState{&rng});
+      std::vector<double> row;
+      for (const auto& c : fm.write_array->columns) {
+        const double* p = wex.value_ptr(c.slot);
+        row.insert(row.end(), p, p + c.len);
+      }
       const std::vector<std::string> names =
-          CompiledModel::csv_names(fm.write_array->interp->columns());
+          CompiledModel::csv_names(fm.write_array->columns);
       const auto expect_column = [&](const std::string& name, double want) {
         const auto it = std::find(names.begin(), names.end(), name);
-        check(it != names.end(), "interpreted column " + name);
-        if (it != names.end())
-          expect_eq("interpreted value " + name,
+        check(it != names.end() && row.size() == names.size(),
+              "write_array column " + name);
+        if (it != names.end() && row.size() == names.size())
+          expect_eq("write_array value " + name,
                     row.at((size_t)std::distance(names.begin(), it)), want);
       };
       expect_column("g_joined.1", 0.3);
@@ -9694,9 +9601,9 @@ int main() {
     double grad[1] = {};
     expect_eq("local shape query lp", ex.gradient(grad), 423.5);
     expect_eq("local shape query grad", grad[0], 1.0);
-    check(cm.write_array && !cm.write_array->interp,
+    check(cm.write_array.has_value(),
           "local shape query write_array lowers to the graph");
-    if (cm.write_array && !cm.write_array->interp) {
+    if (cm.write_array) {
       Executor wx(std::move(cm.write_array->graph));
       cm.write_array->bind(wx);
       wx.params_data()[0] = 0.5;

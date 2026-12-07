@@ -1,10 +1,10 @@
 // The generated-quantities RNG vocabulary, shared by everything that has to
-// agree on it: the graph lowering, the register program's region compiler,
-// the OP_RNG kernel, and the write_array interpreter. One enum and one set of
+// agree on it: the graph lowering, the StanLIR region lowerer, the OP_RNG
+// kernel, and the transformed-data interpreter. One enum and one set of
 // classifiers, so no two of them can disagree about which Stan function a
 // draw is, how many arguments it takes, or whether its result is an integer.
 //
-// The draw helpers themselves live in wa_interp.hpp, because they need the
+// The draw helpers themselves live in rng_draw.hpp, because they need the
 // caller-owned stream; a compiler only needs to classify, so it can include
 // this and nothing else.
 #ifndef STANLI_RNG_FAMILY_HPP

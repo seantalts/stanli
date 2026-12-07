@@ -34,7 +34,7 @@
 #include <stanli/debug_switch.hpp>
 #include "lower_work.hpp"
 #include <stanli/structured_check.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include "mir_tuples.hpp"
 #include "reroll_profile.hpp"
@@ -1273,9 +1273,7 @@ struct Lowering {
     return g.add_slot(len, is_param);
   }
   // A solver callback that StanLIR cannot express is a compile error, not
-  // an interpreted solver callback. In generated quantities the error
-  // still truncates the section to WaInterp (run_write_array) until that
-  // fallback is removed too.
+  // an interpreted solver callback, in write_array as everywhere else.
   [[noreturn]] void refuse_callback(const std::string& what,
                                     const std::string& why) {
     fail(what + " cannot be lowered to StanLIR (" + why + ")");
@@ -1358,6 +1356,15 @@ struct Lowering {
     en.r = {v};
     observe(out, std::move(en));
     return out;
+  }
+  // A value that a reject op always precedes: storage of the right shape,
+  // which nothing reads, so later lowering of the statement can go on.
+  Val unreachable_value(const SlotInfo& si, int64_t len) {
+    const int slot = add_slot(len, false);
+    out.fills.emplace_back(slot, std::vector<double>((size_t)len, 0.0));
+    SlotInfo shaped = si;
+    shaped.param_free = false;
+    return Val{slot, false, shaped, owning_layout(shaped)};
   }
   void set_int_range(const Val& v, int64_t lo, int64_t hi) {
     int_initialized_prefix[v.slot] =
@@ -1675,6 +1682,29 @@ struct Lowering {
                                                const SlotInfo& expected,
                                                const std::string& name);
   void emit_error(MessageError error, const std::string& message);
+  // Runs `check`, a Stan Math call on arguments whose shapes fail at every
+  // evaluation, and emits what it throws as an ordered reject op: the error
+  // CmdStan raises when the statement runs, after its arguments have been
+  // evaluated. False when it does not throw.
+  template <class F>
+  bool emit_stan_math_check(F&& check) {
+    try {
+      check();
+    } catch (const std::domain_error& error) {
+      emit_error(MessageError::Domain, error.what());
+      return true;
+    } catch (const std::invalid_argument& error) {
+      emit_error(MessageError::InvalidArgument, error.what());
+      return true;
+    } catch (const std::out_of_range& error) {
+      emit_error(MessageError::OutOfRange, error.what());
+      return true;
+    } catch (const std::exception& error) {
+      emit_error(MessageError::Runtime, error.what());
+      return true;
+    }
+    return false;
+  }
   MessageShape message_shape(const mir::Expr& e, const Val& v) {
     MessageShape shape;
     shape.integer = message_integer(e);
@@ -1844,6 +1874,10 @@ struct Lowering {
   // the register cap of the island compiler that StanLIR replaced. A region
   // past it is refused, so its statements lower one at a time instead.
   static constexpr int64_t kMaxIslandPlainCells = int64_t{1} << 20;
+  // Set while a write_array statement lowers as one region because the
+  // graph cannot hold it. That region is the statement's last form, and it
+  // runs values only, so the cap above does not apply to it.
+  bool wa_last_region = false;
   struct WideTripIsland {};  // not a CompileError: no fallback may catch it
   const mir::Stmt* wa_trial_loop = nullptr;
   bool wa_trial_armed = false;
@@ -2323,6 +2357,11 @@ struct Lowering {
   // Integer argument of a density/pmf: values must be known at compile
   // time (int data, loop variables, or compile-time expressions).
   std::vector<int> int_arg_values(LoweredArgument& actual);
+  bool runtime_integer_arguments(const stanli::DensitySpec& spec,
+                                 CallArguments& actuals);
+  Val lower_runtime_int_density(const mir::Expr& e,
+                                const stanli::DensitySpec& spec,
+                                CallArguments& actuals);
 
   // Matrix shape of an elementwise result: whichever operand carries one
   // (both must agree when both do).
@@ -3047,6 +3086,9 @@ struct Lowering {
     if (lower_stmt(s) != Flow::Next)
       fail("break, continue or return outside a loop or function", s.raw);
   }
+  bool lower_wa_top_stmt(const mir::Stmt& s, std::string* why);
+  // How deeply user functions inline into one another (lower_funapp).
+  static constexpr int kMaxUdfDepth = 256;
   Flow lower_stmt_impl(const mir::Stmt& s);
   void lower_simple_stmt(const mir::Stmt& s);
 

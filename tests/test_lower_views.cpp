@@ -296,8 +296,6 @@ void test_write_array_receives_data_views() {
   if (!model.write_array) return;
   check(!model.write_array->truncated,
         "GQ data-view lowering stays on compiled path");
-  check(!model.write_array->interp,
-        "GQ data-view lowering needs no interpreter fallback");
   Executor ex(std::move(model.write_array->graph));
   model.write_array->bind(ex);
   ex.run_forward_only();
@@ -335,8 +333,6 @@ void test_empty_data_array_matrix() {
   if (!model.write_array) return;
   check(!model.write_array->truncated,
         "empty array-matrix stays on graph write_array path");
-  check(!model.write_array->interp,
-        "empty array-matrix needs no write_array fallback");
   stanli::Executor wx(std::move(model.write_array->graph));
   model.write_array->bind(wx);
   wx.params_data()[0] = 0.25;

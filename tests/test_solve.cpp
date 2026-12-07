@@ -23,7 +23,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <stan/math.hpp>
 #include <algorithm>
@@ -188,7 +188,6 @@ int main() {
   check(cm.write_array.has_value(), "solve has a write_array");
   check(!cm.write_array->truncated, "solve write_array not truncated: " +
                                         cm.write_array->truncated.value_or(""));
-  check(cm.write_array->interp == nullptr, "solve needs no interpreter");
 
   const auto names = CompiledModel::csv_names(cm.write_array->columns);
   std::vector<double> row;
@@ -232,8 +231,6 @@ int main() {
     CompiledModel im = compile_model(slurp("tests/fixtures/solverng.mir"), d);
     check(im.write_array && !im.write_array->truncated,
           "solverng write_array compiles");
-    check(im.write_array && im.write_array->interp == nullptr,
-          "solverng stays on graph");
     Executor ex(std::move(im.write_array->graph));
     im.write_array->bind(ex);
     for (size_t i = 0; i < q.size(); ++i) ex.params_data()[i] = q[i];

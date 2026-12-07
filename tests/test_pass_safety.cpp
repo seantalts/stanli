@@ -23,7 +23,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/partition.hpp>
 #include <stanli/reroll.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <stan/math.hpp>
 

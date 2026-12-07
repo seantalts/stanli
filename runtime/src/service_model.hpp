@@ -18,7 +18,7 @@
 #define STANLI_SERVICE_MODEL_HPP
 
 #include <stanli/model_adapter.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <stan/callbacks/interrupt.hpp>
 #include <stan/callbacks/logger.hpp>
