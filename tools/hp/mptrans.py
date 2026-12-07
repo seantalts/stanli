@@ -85,6 +85,17 @@ def sum_to_zero(y):
     return z, mpf(0)
 
 
+def unit_vector(y):
+    """Stan Math's unit_vector_constrain with its Jacobian term -0.5 y'y."""
+    if not y:
+        raise StanReject("unit_vector of size 0")
+    sn = mp.fsum(e * e for e in y)
+    if not (sn > 0 and mp.isfinite(sn)):
+        raise StanReject("unit_vector norm is not positive and finite")
+    r = mp.sqrt(sn)
+    return [e / r for e in y], -sn / 2
+
+
 def corr_constrain(u):
     x = mp.tanh(u)
     return x, mp.log1p(-x * x)

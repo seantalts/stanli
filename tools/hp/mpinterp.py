@@ -7,9 +7,10 @@ import sys
 from mpmath import matrix, mp, mpf
 
 import mpdens
+import mpdense
 import mptrans
 from mpfun import F, divide, minus, plus
-from mpvals import (Mat, RVec, StanReject, Unsupported, Vec, copy, flat, is_scalar, map1,
+from mpvals import (TERM_LOG, Mat, Packed, RVec, StanReject, Unsupported, Vec, copy, flat, is_scalar, map1,
                     map2, mat_cols, matmul, to_real, transpose)
 from sexp import field
 
@@ -149,6 +150,20 @@ def sel(idx, n):
 def get_idx(base, idxs):
     if not idxs:
         return base
+    if isinstance(base, Packed):
+        # Make only the rows (or the entry) that the index reads.
+        rs = sel(idxs[0], len(base))
+        if len(idxs) == 2 and isinstance(rs, int):
+            cs = sel(idxs[1], base.ncols())
+            if isinstance(cs, int):
+                if not (1 <= rs <= len(base) and 1 <= cs <= base.ncols()):
+                    raise StanReject("index out of range")
+                return base.entry(rs - 1, cs - 1)
+        if isinstance(rs, int):
+            if not 1 <= rs <= len(base):
+                raise StanReject("index out of range")
+            return get_idx(Mat([base[rs - 1]]), [("S", 1)] + list(idxs[1:]))
+        return get_idx(Mat([base[r - 1] for r in rs]), [("A",)] + list(idxs[1:]))
     if isinstance(base, Mat):
         rs = sel(idxs[0], len(base))
         if len(idxs) == 1:
@@ -174,6 +189,8 @@ def get_idx(base, idxs):
 def set_idx(base, idxs, val):
     if not idxs:
         return copy(val)
+    if isinstance(base, Packed):
+        base = base.materialize()
     if isinstance(base, Mat):
         rs = sel(idxs[0], len(base))
         if len(idxs) == 1:
@@ -239,6 +256,12 @@ class Interp:
         self.dyn = [True]
         self.frames = [{}]
         self.cache = {}
+        self.terms = None
+        self._mark = 0
+        # Functions that approximate by design (solvers, quadrature, ODEs,
+        # wiener's series) that an evaluation has called: their values carry
+        # CmdStan's method error (contract.check's `method`).
+        self.methods = set()
         for fd in field(mir, "functions_block"):
             name = field(fd, "fdname")
             self.funcs.setdefault(name, []).append(fd)
@@ -246,16 +269,42 @@ class Interp:
         for s in field(mir, "prepare_data"):
             self.stmt(s)(self.env)
 
-    def logp(self, theta):
+    def logp(self, theta, record=False):
+        """The log density at unconstrained theta. With record, self.terms
+        holds afterwards the terms that make up the target, in program
+        order: each term of a density whose value went straight into the
+        target, and otherwise each increment as one term (see add_target)."""
         self.theta = theta
         self.pos = 0
         self.target = mpf(0)
+        self.terms = [] if record else None
+        self._mark = 0
+        TERM_LOG[0] = self.terms
         env = dict(self.env)
-        for s in field(self.mir, "log_prob"):
-            self.stmt(s)(env)
+        try:
+            for s in field(self.mir, "log_prob"):
+                self.stmt(s)(env)
+        finally:
+            TERM_LOG[0] = None
+            if self.terms is not None:
+                del self.terms[self._mark:]
         if self.pos != len(theta):
             raise RuntimeError("consumed %d of %d unconstrained" % (self.pos, len(theta)))
         return self.target
+
+    def add_target(self, v):
+        """target += v. While recording, keep the density terms logged since
+        the last increment if they add up to v, and otherwise replace them
+        by v itself, so that the terms always sum to the target."""
+        self.target += v
+        log = self.terms
+        if log is None:
+            return
+        new = log[self._mark:]
+        if not (new and _sums_to(new, v)):
+            del log[self._mark:]
+            log.append(mpf(v))
+        self._mark = len(log)
 
     def write_array(self, theta):
         """The write_array row at unconstrained theta: its transformed
@@ -269,6 +318,7 @@ class Interp:
         self.theta = theta
         self.pos = 0
         self.target = mpf(0)
+        self.terms = None
         self.row, self.refused, stopped = [], {}, None
         env = dict(self.env)
         env["emit_transformed_parameters__"] = 1
@@ -293,6 +343,7 @@ class Interp:
         env = dict(self.env)
         self.pos = 0
         self.target = mpf(0)
+        self.terms = None
         self.theta = _Zeros()
         try:
             for s in field(self.mir, "log_prob"):
@@ -468,7 +519,29 @@ class Interp:
             ev2 = [sl, lambda env: 1, lambda env: len(sl(env))] + ev[3:]
             flags2 = [self.ad(args[1]), lambda: False, lambda: False] + [self.ad(a) for a in args[3:]]
             return self.user_call(pat(args[0])[1], fn, None, ev2, flags2)
+        if name in METHOD_FUNCTIONS:
+            inner = self._funapp_method(name, fn, args, ev)
+            methods = self.methods
+
+            def marked(env):
+                methods.add(name)
+                return inner(env)
+            return marked
         suffix = fn[2]
+        return self._funapp_rest(node, fn, name, args, ev, suffix)
+
+    def _funapp_method(self, name, fn, args, ev):
+        if pat(args[0])[0] != "Var":
+            raise Unsupported("fn " + name)
+        if name in SOLVERS:
+            return self.solver(name, pat(args[0])[1], fn, ev[1:])
+        if name in QUADRATURES:
+            return self.integrate_1d(name, pat(args[0])[1], fn, ev[1:])
+        return self.ode(name, pat(args[0])[1], fn, ev[1:])
+
+    def _funapp_rest(self, node, fn, name, args, ev, suffix):
+        if name == "map_rect" and pat(args[0])[0] == "Var":
+            return self.map_rect(pat(args[0])[1], fn, ev[1:])
         flags = [self.ad(a) for a in args]
         if isinstance(suffix, list) and suffix[0] in ("FnDist", "FnLpdf", "FnLpmf"):
             propto = (suffix[2] == "Unnormalized" if suffix[0] == "FnDist"
@@ -492,7 +565,136 @@ class Interp:
             return draw
         if f is None:
             raise Unsupported("fn " + name)
+        if ty_of(node) == "UInt":
+            # An int-valued call (the sum of an empty int array, say) can
+            # come back as an mpf when the value alone does not show its type.
+            def int_call(env):
+                r = f(*[e(env) for e in ev])
+                return r if isinstance(r, int) else int(r)
+            return int_call
         return lambda env: f(*[e(env) for e in ev])
+
+    def call_with(self, udf, fn, values):
+        """Call the user function udf with the given values as arguments."""
+        ev = [(lambda env, x=x: x) for x in values]
+        flags = [(lambda: True) for _ in values]
+        return self.user_call(udf, fn, None, ev, flags)({})
+
+    def solver(self, name, udf, fn, ev):
+        """algebra_solver, solve_newton and solve_powell: the root of the
+        system near the guess, by Newton's method at the working precision
+        (mpsolve.newton). Stan's solvers stop at their tolerances; this one
+        stops when the root is exact to the working precision, so it is the
+        true root that CmdStan approximates."""
+        import mpsolve
+        legacy = name.startswith("algebra_solver")
+        ntail = 0
+        if legacy:
+            ntail = max(0, len(ev) - 4)  # rel_tol, f_tol, max_steps
+        elif name.endswith("_tol"):
+            ntail = 3  # scaling_step or rel_tol, f_tol, max_steps
+        guess_e = ev[0]
+        if name.endswith("_tol"):
+            rest = ev[4:]
+        else:
+            rest = ev[1:len(ev) - ntail] if ntail else ev[1:]
+
+        def run(env):
+            guess = Vec(to_real(guess_e(env)))
+            extra = [r(env) for r in rest]
+
+            def f(x):
+                return flat(self.call_with(udf, fn, [Vec(x)] + extra))
+            return Vec(mpsolve.newton(f, list(guess)))
+        return run
+
+    def integrate_1d(self, name, udf, fn, ev):
+        """integrate_1d(f, a, b, theta, x_r, x_i[, rel_tol]) and the variadic
+        integrate_1d_double_exponential and integrate_1d_gauss_kronrod
+        (f, a, b, [rel_tol, abs_tol, max_steps,] args...) by mpmath's
+        tanh-sinh quadrature at the working precision. xc is Stan Math's:
+        the signed distance to the nearest limit of the piece (a - x, -x or
+        b - x, splitting at 0 an integral that crosses it), NaN when a limit
+        is infinite, and always NaN for Gauss-Kronrod. The tolerances are
+        Stan's and are not used."""
+        legacy = name == "integrate_1d"
+        nan_xc = name.startswith("integrate_1d_gauss_kronrod")
+        ntol = 3 if name.endswith("_tol") else 0
+
+        def run(env):
+            a, b = mpf(ev[0](env)), mpf(ev[1](env))
+            if legacy:
+                extra = [e(env) for e in ev[2:5]]
+            else:
+                extra = [e(env) for e in ev[2 + ntol:]]
+            if a == b:
+                return mpf(0)
+            infinite = not (mp.isfinite(a) and mp.isfinite(b))
+
+            def piece(lo, hi):
+                def g(x):
+                    if infinite or nan_xc:
+                        xc = mpf("nan")
+                    else:
+                        xc = (lo - x) if x - lo < hi - x else (hi - x)
+                    return self.call_with(udf, fn, [x, xc] + extra)
+                return mp.quad(g, [lo, hi])
+            if not infinite and a < 0 < b:
+                return piece(a, mpf(0)) + piece(mpf(0), b)
+            return piece(a, b)
+        return run
+
+    def ode(self, name, udf, fn, ev):
+        """The non-stiff and stiff ODE solvers (ode_rk45, ode_bdf, ode_adams,
+        ode_ckrk, their _tol forms and integrate_ode_*): the solution at each
+        output time by mpmath's Taylor-series integrator (mp.odefun) at the
+        working precision, which is the exact solution that Stan's solvers
+        approximate within their tolerances. Too slow for stiff systems,
+        which then reach the timeout. The adjoint solver is not supported.
+
+        A Taylor series is exact only where the right-hand side is smooth.
+        A kink, such as linear interpolation of data or a branch, makes
+        mp.odefun wrong without warning, so check_ode compares its solution
+        with an independent integrator and refuses a disagreement."""
+        legacy = name.startswith("integrate_ode")
+        if legacy:
+            ntail = 3 if len(ev) == 9 else 0  # rel_tol, abs_tol, max_num_steps
+        else:
+            ntail = 3 if name.endswith("_tol") else 0
+
+        def run(env):
+            y0 = [mpf(e) for e in flat(ev[0](env))]
+            t0 = mpf(ev[1](env))
+            ts = [mpf(t) for t in flat(ev[2](env))]
+            if legacy:
+                extra = [e(env) for e in ev[3:6]]
+            else:
+                extra = [e(env) for e in ev[3 + ntail:]]
+            if any(t <= t0 for t in ts) or any(b < a for a, b in zip(ts, ts[1:])):
+                raise StanReject("ODE output times must increase and follow t0")
+
+            def F(t, y):
+                arg = list(y) if legacy else Vec(y)
+                return flat(self.call_with(udf, fn, [t, arg] + extra))
+            sol = mp.odefun(F, t0, y0)
+            ys = []
+            for t in ts:
+                y = sol(t)
+                ys.append(list(y) if isinstance(y, (list, tuple)) else [y])
+            check_ode(F, t0, y0, ts, ys)
+            return [list(y) if legacy else Vec(y) for y in ys]
+        return run
+
+    def map_rect(self, udf, fn, ev):
+        """map_rect(f, shared, job_params, x_r, x_i): the concatenated f of
+        each job."""
+        def run(env):
+            shared, jobs, xr, xi = [e(env) for e in ev]
+            out = []
+            for j in range(len(jobs)):
+                out.extend(flat(self.call_with(udf, fn, [shared, jobs[j], xr[j], xi[j]])))
+            return Vec(out)
+        return run
 
     def cdf(self, name, ev):
         from mpextra import CDFS
@@ -502,6 +704,14 @@ class Interp:
         return lambda env: f(*[e(env) for e in ev])
 
     def density(self, base, ev, flags, propto):
+        if base == "wiener":
+            g = EXTRA_DENS[base]
+            methods = self.methods
+
+            def wiener(env):
+                methods.add("wiener_lpdf")
+                return g([e(env) for e in ev], [f() for f in flags], propto)
+            return wiener
         if base not in mpdens.TERMS:
             if base in EXTRA_DENS:
                 g = EXTRA_DENS[base]
@@ -642,7 +852,7 @@ class Interp:
                     xs = []
                     for u in take(n):
                         x, j = el(u, bnd())
-                        self.target += j
+                        self.add_target(j)
                         xs.append(x)
                     return shape(xs)
                 n = idims[0] if idims else 1
@@ -654,22 +864,29 @@ class Interp:
                     x, j = mptrans.simplex(take(n - 1))
                 elif kind == "SumToZero":
                     x, j = mptrans.sum_to_zero(take(n - 1))
+                elif kind == "UnitVector":
+                    u = take(n)
+                    if isinstance(th, _Zeros):
+                        # nparams counts with zeros, which a unit vector
+                        # rejects; any nonzero vector counts the same.
+                        u = [mpf(1)] * n
+                    x, j = mptrans.unit_vector(u)
                 elif kind == "CholeskyCorr":
                     m, j = mptrans.cholesky_corr(take(n * (n - 1) // 2), n)
-                    self.target += j
+                    self.add_target(j)
                     return m
                 elif kind == "Correlation":
                     m, j = mptrans.corr_matrix(take(n * (n - 1) // 2), n)
-                    self.target += j
+                    self.add_target(j)
                     return m
                 elif kind == "CholeskyCov":
                     M, N = idims[0], idims[1]
                     m, j = mptrans.cholesky_cov(take(N * (N + 1) // 2 + (M - N) * N), M, N)
-                    self.target += j
+                    self.add_target(j)
                     return m
                 else:
                     raise Unsupported("transform " + kind)
-                self.target += j
+                self.add_target(j)
                 return Vec(x) if bt != "URowVector" else RVec(x)
 
             def shape(xs):
@@ -755,7 +972,13 @@ class Interp:
             return lambda env: RVec([mpf("nan")] * e(env))
         if k == "SMatrix":
             r, c = self.expr(s[2]), self.expr(s[3])
-            return lambda env: Mat([[mpf("nan")] * c(env) for _ in range(r(env))])
+
+            def smat(env):
+                nr, nc = r(env), c(env)
+                if mpdense.enabled() and nr * nc >= mpdense.DMAT_MIN:
+                    return mpdense.DMat(mpdense.np.full((nr, nc), mpdense.np.nan))
+                return Mat([[mpf("nan")] * nc for _ in range(nr)])
+            return smat
         if k == "SArray":
             inner = self.decl_default(s[1])
             n = self.expr(s[2])
@@ -823,7 +1046,8 @@ class Interp:
 
             def tpe(env):
                 v = e(env)
-                self.target += v
+                # target += of a container adds the sum of its elements.
+                self.add_target(mp.fsum(flat(v)) if isinstance(v, list) else v)
             return tpe
         if k == "For":
             var = field(p, "loopvar")
@@ -941,10 +1165,24 @@ class Interp:
             value = jflat(value, isinstance(template, int))[0]
             return value
 
+        def holds_none(template):
+            if isinstance(template, list):
+                return all(holds_none(t) for t in template)
+            if isinstance(template, (Vec, RVec, Mat)):
+                return len(flat(template)) == 0
+            return False
+
         def fill(template, value):
+            if isinstance(value, list) and not value and holds_none(template):
+                # Stan's JSON may write an array[2, 0] or a matrix[3, 0] as
+                # []; the declared default already has the shape.
+                return template
             if isinstance(template, (Vec, RVec)):
                 return type(template)([scalar(mpf(0), v) for v in value])
             if isinstance(template, Mat):
+                packed = mpdense.from_data(value, len(template), mat_cols(template))
+                if packed is not None:
+                    return packed
                 return Mat([[scalar(mpf(0), v) for v in row] for row in value])
             if isinstance(template, list):
                 inner = template[0] if template else None
@@ -966,6 +1204,102 @@ class Interp:
 
 from mpextra import EXTRA_DENS  # noqa: E402
 
+ODES = ("ode_rk45", "ode_bdf", "ode_adams", "ode_ckrk", "ode_rk45_tol", "ode_bdf_tol",
+        "ode_adams_tol", "ode_ckrk_tol", "integrate_ode_rk45", "integrate_ode_bdf",
+        "integrate_ode_adams", "integrate_ode")
+# Dormand-Prince 5(4) coefficients: c, a (lower triangle), b5, b4.
+_DP_C = ("0", "1/5", "3/10", "4/5", "8/9", "1", "1")
+_DP_A = (
+    (),
+    ("1/5",),
+    ("3/40", "9/40"),
+    ("44/45", "-56/15", "32/9"),
+    ("19372/6561", "-25360/2187", "64448/6561", "-212/729"),
+    ("9017/3168", "-355/33", "46732/5247", "49/176", "-5103/18656"),
+    ("35/384", "0", "500/1113", "125/192", "-2187/6784", "11/84"),
+)
+_DP_B5 = ("35/384", "0", "500/1113", "125/192", "-2187/6784", "11/84", "0")
+_DP_B4 = ("5179/57600", "0", "7571/16695", "393/640", "-92097/339200", "187/2100", "1/40")
+ODE_CHECK_TOL = 1e-12  # relative to the largest |y| of each component
+ODE_CHECK_STEP_TOL = mpf("1e-16")  # the integrator's tolerance per step
+ODE_CHECK_MAX_STEPS = 200000
+
+
+def _q(x):
+    n, _, d = x.partition("/")
+    return mpf(int(n)) / int(d or 1)
+
+
+def dormand_prince(F, t0, y0, ts, tol, scale):
+    """y at each of ts by the Dormand-Prince 5(4) pair with error control at
+    tolerance tol. A kink in F only shortens the steps near it, so the result
+    stays within about tol * scale of the solution, unlike a Taylor series.
+    scale is one number for every component, or one for each."""
+    C = [_q(c) for c in _DP_C]
+    A = [[_q(a) for a in row] for row in _DP_A]
+    B5 = [_q(b) for b in _DP_B5]
+    B4 = [_q(b) for b in _DP_B4]
+    t, y = mpf(t0), [mpf(v) for v in y0]
+    h = (mpf(ts[-1]) - t) / 100
+    scales = list(scale) if isinstance(scale, (list, tuple)) else [scale] * len(y)
+    out, steps = [], 0
+    for target in ts:
+        target = mpf(target)
+        while t < target:
+            steps += 1
+            if steps > ODE_CHECK_MAX_STEPS:
+                raise Unsupported("ODE check: too many steps")
+            h = min(h, target - t)
+            k = []
+            for i in range(7):
+                yi = [y[j] + h * sum(A[i][m] * k[m][j] for m in range(i)) for j in range(len(y))]
+                k.append([mpf(v) for v in F(t + C[i] * h, yi)])
+            y5 = [y[j] + h * sum(B5[m] * k[m][j] for m in range(7)) for j in range(len(y))]
+            y4 = [y[j] + h * sum(B4[m] * k[m][j] for m in range(7)) for j in range(len(y))]
+            err = max(abs(a - b) / (tol * max(abs(a), sc))
+                      for a, b, sc in zip(y5, y4, scales))
+            if not mp.isfinite(err):
+                raise Unsupported("ODE check: non-finite step")
+            if err <= 1:
+                t, y = t + h, y5
+            h = h * min(5, max(mpf("0.2"), mpf("0.9") * (1 / max(err, mpf(10) ** -10)) ** mpf("0.2")))
+        out.append(y)
+    return out
+
+
+def check_ode(F, t0, y0, ts, ys):
+    """Refuse the Taylor solution ys when an independent Dormand-Prince
+    solution at a tolerance of 1e-16 per step differs from it, in any
+    component, by more than ODE_CHECK_TOL times that component's largest |y|
+    (over y0 and the output times). A component that is 0 throughout uses the
+    largest |y| of any component. One scale for the whole solution would
+    check a state of size 1e-3 beside one of size 1e6 only to 1e-6."""
+    n = len(y0)
+    big = max([abs(mpf(v)) for v in y0] + [abs(v) for y in ys for v in y])
+    if not big or not mp.isfinite(big):
+        return
+    scales = [max([abs(mpf(y0[j]))] + [abs(y[j]) for y in ys]) or big for j in range(n)]
+    with mp.workprec(80):
+        ref = dormand_prince(F, t0, y0, ts, ODE_CHECK_STEP_TOL, scales)
+    for t, a, b in zip(ts, ys, ref):
+        if any(abs(u - v) > ODE_CHECK_TOL * sc for u, v, sc in zip(a, b, scales)):
+            raise Unsupported("ODE right-hand side is not smooth enough for a "
+                              "Taylor series: the solution at t=%s differs from "
+                              "an independent integrator" % mp.nstr(t, 6))
+
+
+METHOD_FUNCTIONS = None  # set below
+SOLVERS = ("algebra_solver", "algebra_solver_newton", "solve_newton", "solve_powell",
+           "solve_newton_tol", "solve_powell_tol")
+
+
+def _sums_to(terms, v):
+    if not mp.isfinite(v):
+        return False
+    total = mp.fsum(terms)
+    mag = mp.fsum(abs(t) for t in terms)
+    return mp.isfinite(mag) and abs(total - v) <= mag * mpf(2) ** (8 - mp.prec)
+
 
 class _Zeros:
     def __getitem__(self, i):
@@ -973,3 +1307,7 @@ class _Zeros:
 
     def __len__(self):
         return 1 << 30
+QUADRATURES = ("integrate_1d", "integrate_1d_double_exponential",
+               "integrate_1d_double_exponential_tol", "integrate_1d_gauss_kronrod",
+               "integrate_1d_gauss_kronrod_tol")
+METHOD_FUNCTIONS = frozenset(SOLVERS + ODES + QUADRATURES)

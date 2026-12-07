@@ -1,4 +1,5 @@
 from mpmath import mp, mpf
+import mpdense
 from mpvals import (Mat, RVec, StanReject, Unsupported, Vec, copy, flat, is_scalar, map1, map2,
                     mat_cols, matmul, to_real, transpose)
 from mpdens import lg, log1m, log_inv_logit, log1m_inv_logit
@@ -137,6 +138,9 @@ def cumsum(x):
 
 
 def append_row(a, b):
+    packed = mpdense.append_row(a, b)
+    if packed is not None:
+        return packed
     if isinstance(a, RVec) and isinstance(b, RVec):
         return Mat([list(a), list(b)])
     if isinstance(a, Mat) or isinstance(b, Mat):
@@ -149,6 +153,9 @@ def append_row(a, b):
 
 
 def append_col(a, b):
+    packed = mpdense.append_col(a, b)
+    if packed is not None:
+        return packed
     if isinstance(a, Vec) and isinstance(b, Vec):
         return Mat([[x, y] for x, y in zip(a, b)])
     if isinstance(a, Mat) or isinstance(b, Mat):
