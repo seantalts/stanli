@@ -696,6 +696,137 @@ void test_checks_and_matrix_functions() {
                   [&] { runner.forward(in.data(), out.data()); }, "x"));
 }
 
+Stmt fn_check(mir::Transform::Kind kind, std::vector<Expr> args,
+              std::vector<Expr> bounds, const char* name) {
+  Stmt check = internal("FnCheck", std::move(args));
+  check.check_transform = mir::Transform{};
+  check.check_transform->kind = kind;
+  check.check_transform->args = std::move(bounds);
+  check.check_var_name = name;
+  return check;
+}
+
+Expr int_array(const std::vector<long>& values) {
+  std::vector<Expr> items;
+  for (long v : values) items.push_back(lit_int(v));
+  return fun("FnMakeArray", std::move(items), UnsizedView{1, UnsizedLeaf::Int},
+             Expr::Lib::Internal);
+}
+
+void test_more_checks_and_kernels() {
+  // An upper bound, a simplex and matching dimensions, each rejecting only
+  // where its condition fails; a GP covariance and a CSR product through
+  // their graph kernels; a scalar times a long vector through OP_MUL.
+  Stmt dims = internal("check_matching_dims",
+                       {lit_str("x"), lit_str("v"), var("v", kVec),
+                        lit_str("w"), var("w", kVec)});
+  dims.fn_lib = Expr::Lib::StanLib;
+  dims.fn_name = "check_matching_dims";
+  Expr gp =
+      fun("gp_exp_quad_cov", {var("xs", kRealArr), var("a"), var("r")}, kMat);
+  Expr csr = fun("csr_matrix_times_vector",
+                 {lit_int(2), lit_int(3), var("cw", kVec), int_array({1, 3, 2}),
+                  int_array({1, 3, 4}), var("cb", kVec)},
+                 kVec);
+  Stmt s = block(
+      {fn_check(mir::Transform::Upper, {var("x"), lit_real(1.0)},
+                {lit_real(1.0)}, "x"),
+       dims, assign("g", fun("sum", {gp})), assign("c", fun("sum", {csr})),
+       assign("m", fun("sum", {mul(var("x"), var("big", kVec), kVec)}))});
+  std::vector<double> big(20);
+  for (size_t k = 0; k < big.size(); ++k) big[k] = 0.1 * (double)k - 0.7;
+  Island is = lower(s,
+                    {{"x", scalar_in()},
+                     {"p", vector_in(2)},
+                     {"v", vector_in(2)},
+                     {"w", vector_in(2)},
+                     {"xs", vector_in(3, ViewKind::Array)},
+                     {"a", scalar_in()},
+                     {"r", scalar_in()},
+                     {"cw", vector_in(3)},
+                     {"cb", vector_in(3)},
+                     {"big", vector_in(20)},
+                     {"g", scalar_in()},
+                     {"c", scalar_in()},
+                     {"m", scalar_in()}},
+                    {{"x", {0.5}},
+                     {"p", {0.25, 0.75}},
+                     {"v", {1, 2}},
+                     {"w", {3, 4}},
+                     {"xs", {0.0, 1.0, 3.0}},
+                     {"a", {1.5}},
+                     {"r", {2.0}},
+                     {"cw", {1, 2, 3}},
+                     {"cb", {10, 20, 30}},
+                     {"big", big},
+                     {"g", {0}},
+                     {"c", {0}},
+                     {"m", {0}}},
+                    {"g", "c", "m"});
+  if (!lowered("more checks and kernels", is)) return;
+  const Run r = run(is, is.inputs(), {1.0, 1.0, 1.0});
+  double want_g = 0;
+  const double xs[3] = {0.0, 1.0, 3.0};
+  for (double xi : xs)
+    for (double xj : xs)
+      want_g += 1.5 * 1.5 * std::exp(-(xi - xj) * (xi - xj) / (2 * 2.0 * 2.0));
+  close("gp_exp_quad_cov", r.out[0], want_g, 1e-14);
+  // Rows {w1 b1 + w2 b3, w3 b2} = {1*10 + 2*30, 3*20}.
+  close("csr_matrix_times_vector", r.out[1], 70.0 + 60.0);
+  double sum_big = 0;
+  for (double b : big) sum_big += b;
+  close("scalar times vector", r.out[2], 0.5 * sum_big, 1e-14);
+  check_fd("more checks and kernels", is, is.inputs(), {1.0, 1.0, 1.0});
+  StanLirRunner runner(is.res.program, false);
+  std::vector<double> out(3);
+  {
+    std::vector<double> in = is.inputs();
+    int64_t at = 0;
+    for (const LiveIn& li : is.res.program->ins) {
+      if (li.name == "x") break;
+      at += li.len;
+    }
+    in[(size_t)at] = 2.0;
+    expect_true("upper bound rejects x > 1", throws<std::domain_error>([&] {
+                  runner.forward(in.data(), out.data());
+                }));
+  }
+  Island simplex =
+      lower(fn_check(mir::Transform::Simplex, {var("p", kVec)}, {}, "p"),
+            {{"p", vector_in(2)}}, {{"p", {0.25, 0.75}}}, {});
+  if (!lowered("simplex check", simplex)) return;
+  StanLirRunner sr(simplex.res.program, false);
+  std::vector<double> p = {0.25, 0.75};
+  sr.forward_values(p.data(), nullptr);
+  p[0] = 0.5;
+  expect_true("simplex rejects a vector that does not sum to one",
+              throws<std::domain_error>(
+                  [&] { sr.forward_values(p.data(), nullptr); }, "simplex"));
+  Island mismatch = lower(s,
+                          {{"x", scalar_in()},
+                           {"p", vector_in(2)},
+                           {"v", vector_in(2)},
+                           {"w", vector_in(3)},
+                           {"xs", vector_in(3, ViewKind::Array)},
+                           {"a", scalar_in()},
+                           {"r", scalar_in()},
+                           {"cw", vector_in(3)},
+                           {"cb", vector_in(3)},
+                           {"big", vector_in(20)},
+                           {"g", scalar_in()},
+                           {"c", scalar_in()},
+                           {"m", scalar_in()}},
+                          {}, {"g", "c", "m"});
+  if (!lowered("check_matching_dims of different sizes", mismatch)) return;
+  StanLirRunner bad(mismatch.res.program, false);
+  std::vector<double> in((size_t)mismatch.res.program->n_inputs(), 0.25);
+  expect_true("check_matching_dims rejects different sizes",
+              throws<std::invalid_argument>(
+                  [&] { bad.forward(in.data(), out.data()); }) ||
+                  throws<std::domain_error>(
+                      [&] { bad.forward(in.data(), out.data()); }));
+}
+
 void test_static_var() {
   // A data-only local feeds fmax and pow: their laws come from MIR, not
   // from dataflow, and an inactive live-in keeps its kStaticVar.
@@ -1394,6 +1525,7 @@ int main() {
       {"indexing", test_indexing},
       {"kernels", test_kernels},
       {"checks_and_matrix_functions", test_checks_and_matrix_functions},
+      {"more_checks_and_kernels", test_more_checks_and_kernels},
       {"static_var", test_static_var},
       {"refusals", test_refusals},
       {"ode_callback", test_ode_callback},

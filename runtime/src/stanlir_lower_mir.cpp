@@ -3142,6 +3142,22 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
     if (zero(b)) return to_real(a);
     if (op == BinaryOp::Add && zero(a)) return to_real(b);
   }
+  // A run-time scalar against a container of more than kPairwiseBlock
+  // elements takes the graph's elementwise kernel. Its pullback adds the
+  // scalar's adjoint as add_sum does (pairwise_sum.hpp), where the native
+  // op adds one term at a time.
+  const Val& scalar_operand = a.scalar() ? a : b;
+  if ((op == BinaryOp::Add || op == BinaryOp::Sub || op == BinaryOp::Mul) &&
+      a.scalar() != b.scalar() && r.len > kPairwiseBlock &&
+      !scalar_operand.known) {
+    const uint16_t opcode = op == BinaryOp::Add   ? OP_ADD
+                            : op == BinaryOp::Sub ? OP_SUB
+                                                  : OP_MUL;
+    Val out = r;
+    out.is_int = false;
+    return kernel(opcode, {to_real(a), to_real(b)}, out, 0, 0x3, {},
+                  "elementwise");
+  }
   const ValueId x = as_real(a), y = as_real(b);
   Type t = m_.type(x).size() >= m_.type(y).size() ? m_.type(x) : m_.type(y);
   t.elem = Elem::F64;
