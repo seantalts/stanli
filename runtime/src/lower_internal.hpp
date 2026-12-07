@@ -1823,6 +1823,20 @@ struct Lowering {
   std::optional<Flow> unroll_or_region(
       const mir::Stmt& loop,
       const std::function<std::optional<Flow>()>& unroll);
+  // In generated quantities every expression is data, including one that
+  // reads a parameter, so region_runtime_control cannot tell that a branch
+  // there is decided at run time. Lowering finds out per trip, and each
+  // such trip becomes an island. An island that takes in a container the
+  // loop fills copies it on every trip, which costs trips times its size on
+  // every draw. So a long loop at the top of write_array is lowered trip by
+  // trip until one would emit an island that takes in more than
+  // kWideTripIsland elements, and then lowered again as one island.
+  static constexpr int64_t kWideTripIsland = 64;
+  struct WideTripIsland {};  // not a CompileError: no fallback may catch it
+  const mir::Stmt* wa_trial_loop = nullptr;
+  bool wa_trial_armed = false;
+  std::optional<Flow> lower_wa_loop_or_region(const mir::Stmt& loop,
+                                              int64_t trips);
   // The names that the rollback of an unrolled loop saves: every name the
   // loop spells, and every name it declares or assigns. Both depend on the
   // statement alone. A loop of the program outlives lowering, so its names

@@ -613,6 +613,41 @@ std::optional<Lowering::Flow> Lowering::unroll_or_region(
   lower_runtime_ifelse(loop);
   return Flow::Next;
 }
+std::optional<Lowering::Flow> Lowering::lower_wa_loop_or_region(
+    const mir::Stmt& loop, int64_t trips) {
+  if (!in_write_array || wa_trial_loop || bounded_specialization ||
+      structured_unroll_depth > 0 || structured_policy == StructuredMode::Off ||
+      structured_outer_depth != 1 || trips < 32 || stmt_contains_return(loop))
+    return std::nullopt;
+  LoopNames scratch;
+  const LoopNames& names = loop_names(loop, &scratch);
+  const WaSnapshot before = wa_snapshot(names.mentioned, &names.written);
+  const auto lower_trips = [&](bool armed) {
+    wa_trial_loop = &loop;
+    wa_trial_armed = armed;
+    const ScopeExit leave{[&] {
+      wa_trial_loop = nullptr;
+      wa_trial_armed = false;
+    }};
+    return lower_stmt_impl(loop);
+  };
+  try {
+    return lower_trips(true);
+  } catch (const WideTripIsland&) {
+  }
+  WaSnapshot copy = before;
+  wa_restore(copy);
+  try {
+    lower_runtime_ifelse(loop);
+    return Flow::Next;
+  } catch (const CompileError&) {
+  } catch (const std::logic_error&) {
+  }
+  // The loop cannot be one island; its trips keep their own.
+  copy = before;
+  wa_restore(copy);
+  return lower_trips(false);
+}
 // A Break/Continue selected by a runtime condition cannot be lowered as a
 // standalone conditional island: its jump target belongs to the enclosing
 // loop. Promote that whole loop to the necessity island instead. Nested
@@ -1197,6 +1232,11 @@ void Lowering::lower_runtime_ifelse(const mir::Stmt& s) {
   std::shared_ptr<IslandProg> prog;
   Range ignored;
   lower_island(&s, nullptr, &reg, &ignored, &prog);
+  if (wa_trial_armed && &s != wa_trial_loop) {
+    int64_t width = 0;
+    for (int slot : reg.in_slots) width += g.slots[slot].len;
+    if (width > kWideTripIsland) throw WideTripIsland{};
+  }
   if (runtime_island_log) runtime_island_log->push_back({&s, prog, reg, false});
   commit_island_region(prog, reg);
 }
@@ -3047,6 +3087,8 @@ Lowering::Flow Lowering::lower_stmt_impl(const mir::Stmt& s) {
           static_cast<long double>(hi) - lo + 1 >
               specialization_step_limit - specialization_steps)
         throw SpecializationRefused{};
+      if (const auto flow = lower_wa_loop_or_region(s, hi - lo + 1))
+        return *flow;
       // Both the pre-control target fold and the ordinary path ask the same
       // structural question.  A nonselected automatic candidate reaches
       // both sites, so retain the answer for this lowering encounter rather
