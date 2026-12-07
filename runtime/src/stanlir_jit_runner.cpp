@@ -3,6 +3,7 @@
 #include <stanli/stanlir_jit_runner.hpp>
 
 #include <stanli/message_sink.hpp>
+#include <stanli/stanli_jit.h>
 
 #include <algorithm>
 #include <atomic>
@@ -80,6 +81,104 @@ void JitPolicy::apply_env() {
   if (mode != JitMode::Off && env_true(std::getenv("STANLI_JIT_FORCE")))
     mode = JitMode::Force;
   if (env_true(std::getenv("STANLI_JIT_STATS"))) stats = true;
+}
+
+namespace {
+
+constexpr uint64_t kWorkCap = uint64_t(1) << 48;
+
+uint64_t sat_add(uint64_t a, uint64_t b) {
+  return a > kWorkCap - std::min(b, kWorkCap) ? kWorkCap : a + b;
+}
+uint64_t sat_mul(uint64_t a, uint64_t b) {
+  if (a == 0 || b == 0) return 0;
+  return a > kWorkCap / b ? kWorkCap : a * b;
+}
+
+struct WorkWalker {
+  const Module& m;
+  std::vector<uint32_t> def;  // value -> the op that defines it, or kNone
+  bool dynamic = false;
+
+  explicit WorkWalker(const Module& mod)
+      : m(mod), def(mod.types.size(), kNone) {
+    for (uint32_t k = 0; k < (uint32_t)m.ops.size(); ++k) {
+      const Op& op = m.ops[k];
+      for (uint16_t j = 0; j < op.n_out; ++j) {
+        const ValueId v = m.out(op, j);
+        if (v.v < def.size()) def[v.v] = k;
+      }
+    }
+  }
+  // A scalar Const's value, also through the checked bounds of a For
+  // (STANLI_JIT_SITE_LOOP_BOUNDS returns its operands unchanged).
+  bool constant(ValueId v, double* x) const {
+    for (int hops = 0; hops < 4; ++hops) {
+      if (v.v >= def.size() || def[v.v] == kNone) return false;
+      const Op& d = m.ops[def[v.v]];
+      if (d.kind == OpKind::Const) {
+        if (d.aux >= m.pool.size()) return false;
+        *x = m.pool[d.aux];
+        return true;
+      }
+      if (d.kind != OpKind::CallKernel || d.aux >= m.sites.size() ||
+          m.sites[d.aux].opcode != STANLI_JIT_SITE_LOOP_BOUNDS || d.n_in != 2 ||
+          d.n_out != 2)
+        return false;
+      v = m.in(d, m.out(d, 0) == v ? 0 : 1);
+    }
+    return false;
+  }
+  uint64_t region(uint32_t r) {
+    uint64_t w = 0;
+    for (uint32_t k : m.regions[r].ops) w = sat_add(w, op(m.ops[k]));
+    return w;
+  }
+  uint64_t op(const Op& op) {
+    if (op.kind == OpKind::For) {
+      const uint64_t body = region(op.first_region);
+      double lo = 0, hi = 0, trip = 0;
+      bool known = false;
+      if (op.law & kForReverse) {
+        known = constant(m.in(op, 0), &trip);
+      } else if (constant(m.in(op, 0), &lo) && constant(m.in(op, 1), &hi)) {
+        known = true;
+        trip = hi - lo + 1;
+      }
+      if (known && !(trip != trip)) {
+        const double t = std::min(std::max(trip, 0.0), (double)kWorkCap);
+        return sat_add(1, sat_mul((uint64_t)t, body));
+      }
+      dynamic = true;
+      return sat_add(1, body);
+    }
+    if (op.kind == OpKind::While) dynamic = true;
+    uint64_t w = 1;
+    for (uint16_t k = 0; k < op.n_regions; ++k)
+      w = sat_add(w, region(op.first_region + k));
+    return w;
+  }
+};
+
+}  // namespace
+
+WorkEstimate estimate_work(const Module& m, const uint32_t* fns, size_t n_fns) {
+  WorkEstimate e;
+  WorkWalker walk(m);
+  for (size_t k = 0; k < n_fns; ++k) {
+    if (fns[k] == kNone || fns[k] >= m.functions.size()) continue;
+    const uint32_t body = m.functions[fns[k]].body;
+    if (body == kNone || body >= m.regions.size()) continue;
+    e.ops = std::max(e.ops, walk.region(body));
+  }
+  e.dynamic_loop = walk.dynamic;
+  return e;
+}
+
+uint32_t jit_compile_after(const WorkEstimate& w, const JitPolicy& policy) {
+  if (policy.mode != JitMode::Auto) return 1;
+  if (w.dynamic_loop || w.ops >= kJitEagerWork) return 1;
+  return std::max<uint32_t>(1, policy.min_runs);
 }
 
 bool jit_compiled_in() noexcept {

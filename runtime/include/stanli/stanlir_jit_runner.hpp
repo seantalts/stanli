@@ -55,12 +55,14 @@ struct JitPolicy {
   // (200 ops on average) of test_structured_loop.
   uint64_t loop_min_ops = 1;
   uint64_t max_ir_bytes = STANLI_JIT_MAX_IR_BYTES;
-  // Under JitMode::Auto, a caller that runs a module repeatedly (the loop
-  // engine) compiles it at its min_runs-th forward and interprets the ones
-  // before. A compile costs about 0.15 ms per op, so a model evaluated a
-  // handful of times (a test, a one-off log density) never pays for it,
-  // while a sampler compiles during its first iterations. Both paths give
-  // the same bits, so the count changes only speed.
+  // Under JitMode::Auto, a caller that runs a short module repeatedly (the
+  // loop engine, StanLirRunner) compiles it at its min_runs-th forward and
+  // interprets the ones before; a long one compiles on its first forward
+  // (jit_compile_after). A compile costs about 0.15 ms per op, so a short
+  // model evaluated a handful of times (a test, a one-off log density)
+  // never pays for it, while a sampler compiles during its first
+  // iterations. Both paths give the same bits, so the count changes only
+  // speed.
   uint32_t min_runs = 16;
   // One diagnostic line per compile, and a summary at exit.
   bool stats = false;
@@ -86,6 +88,33 @@ struct JitEntries {
   uint32_t write_array = kNone;
   uint32_t jvp = kNone;
 };
+
+// The static work of one run of a module's functions, read from the ops
+// alone (never from data), so two runs of one model decide alike.
+struct WorkEstimate {
+  // Ops executed per run: an op in the body of a For whose bounds are
+  // constants counts once per trip. Saturates instead of overflowing.
+  uint64_t ops = 0;
+  // A While, or a For whose trip count only the data knows.
+  bool dynamic_loop = false;
+};
+// The largest estimate over `fns` (kNone entries are skipped). Pass the
+// forward functions: a reverse sweep's loops take their trip counts from
+// the tape, so they always look dynamic.
+WorkEstimate estimate_work(const Module& m, const uint32_t* fns, size_t n_fns);
+
+// A run with this much work, or with a loop of unknown length, compiles on
+// its first run: waiting min_runs runs would cost more interpreted time
+// than the compile (about 0.15 ms per op, see JitPolicy::loop_min_ops).
+inline constexpr uint64_t kJitEagerWork = 500;
+
+// The run at which JitMode::Auto compiles a program that a caller runs
+// repeatedly: 1 when `w` is heavy (kJitEagerWork, or a dynamic loop),
+// otherwise policy.min_runs, so that a small block that runs once (a test,
+// transformed data) never pays for a compile while a small log density
+// that a sampler runs thousands of times still compiles. JitMode::Force
+// and JitMode::Off give 1 (Off then records why it interprets).
+uint32_t jit_compile_after(const WorkEstimate& w, const JitPolicy& policy);
 
 // True when the runtime was built with the crate (STANLI_HAS_JIT).
 bool jit_compiled_in() noexcept;

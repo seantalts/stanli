@@ -278,10 +278,29 @@ int64_t checked_index(double raw, int64_t size) {
 int to_int(double x) { return static_cast<int>(x); }
 
 // A contracted multiply-add (kFmaContracted): one rounding where the
-// hardware fuses, two where it cannot, never a software fma.
+// hardware fuses, two where it cannot, never a software fma. The JIT
+// (rust/stanli_jit, make_isa) fuses on x86-64 when CPUID reports FMA3 and
+// AVX, even in a baseline SSE2 build, so the interpreter asks the CPU the
+// same question to give the same bits.
+#if !defined(__aarch64__) && !defined(__FMA__) && defined(__x86_64__) && \
+    (defined(__clang__) || defined(__GNUC__))
+#define STANLI_INTERP_RUNTIME_FMA 1
+__attribute__((target("fma"))) double hardware_fma(double a, double b,
+                                                   double c) {
+  return std::fma(a, b, c);
+}
+bool cpu_has_fma() {
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("fma") && __builtin_cpu_supports("avx");
+}
+#endif
+
 inline double contracted_fma(double a, double b, double c) {
 #if defined(__aarch64__) || defined(__FMA__)
   return std::fma(a, b, c);
+#elif defined(STANLI_INTERP_RUNTIME_FMA)
+  static const bool has_fma = cpu_has_fma();
+  return has_fma ? hardware_fma(a, b, c) : a * b + c;
 #else
   return a * b + c;
 #endif

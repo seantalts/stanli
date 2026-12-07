@@ -2467,6 +2467,14 @@ std::unique_ptr<LoopProgram> build_loop_program(
 // ---------------------------------------------------------------------------
 // The engine
 
+uint32_t JitLoopRunner::compile_after_runs(
+    const LoopProgram& prog) const noexcept {
+  // The reverse sweep mirrors the forward's loops (its trip counts come off
+  // the tape), so the forward functions measure the work.
+  const uint32_t fns[] = {prog.ad.fwd_fn, prog.primal_fn};
+  return jit_compile_after(estimate_work(prog.m, fns, 2), policy_);
+}
+
 std::shared_ptr<const JitRunner> JitLoopRunner::compile(
     const LoopProgram& prog) {
   JitEntries e;
@@ -2493,6 +2501,7 @@ struct LoopEngine::JitSlot {
   std::mutex mu;
   std::atomic<int64_t> runs{0};
   std::atomic<bool> done{false};
+  std::atomic<uint32_t> after{0};        // the runner's count, once known
   std::shared_ptr<const JitRunner> jit;  // set under mu before done
 
   const JitRunner* current() const {
@@ -2502,8 +2511,12 @@ struct LoopEngine::JitSlot {
   // finds another one compiling keeps interpreting.
   const JitRunner* on_forward(LoopRunner& runner, const LoopProgram& prog) {
     if (done.load(std::memory_order_acquire)) return jit.get();
-    if (runs.fetch_add(1, std::memory_order_relaxed) + 1 <
-        (int64_t)runner.compile_after_runs())
+    uint32_t at = after.load(std::memory_order_relaxed);
+    if (at == 0) {
+      at = std::max<uint32_t>(1, runner.compile_after_runs(prog));
+      after.store(at, std::memory_order_relaxed);
+    }
+    if (runs.fetch_add(1, std::memory_order_relaxed) + 1 < (int64_t)at)
       return nullptr;
     std::unique_lock<std::mutex> lock(mu, std::try_to_lock);
     if (!lock.owns_lock()) return nullptr;
@@ -2697,8 +2710,8 @@ LoopEngine::Bound& LoopEngine::bind(KernelCtx& ctx, LoopProgramKind kind) {
           " hoisted_doubles=" + std::to_string(t.hoisted_doubles) +
           " compacted_loops=" + std::to_string(t.compacted_loops) +
           " skipped_trips=" + std::to_string(t.skipped_trips) +
-          " runner=" + runner_->name() +
-          " jit_after_runs=" + std::to_string(runner_->compile_after_runs()));
+          " runner=" + runner_->name() + " jit_after_runs=" +
+          std::to_string(runner_->compile_after_runs(*prog)));
     }
     slot = std::make_unique<Bound>(std::move(prog), nullptr, p);
     // From now on the gradient program runs the no-reverse forwards.

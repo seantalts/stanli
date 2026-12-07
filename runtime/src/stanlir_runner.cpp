@@ -4,6 +4,7 @@
 
 #include <stanli/stanlir_jit_runner.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <stdexcept>
@@ -28,27 +29,35 @@ namespace {
 
 std::atomic<NativeBackendFactory> g_native_factory{nullptr};
 
-// The runs of a program after which StanLirRunner compiles it under
+// The run of a program at which StanLirRunner compiles it under
 // JitMode::Auto (every program compiles on its first run under
-// JitMode::Force). A solver calls its callback hundreds of times in the
-// first gradient, so a callback compiles on its first run. A region map
-// runs a whole loop per call, and an island runs once per gradient; both
-// wait a few runs so that a block that runs once (transformed data, a
-// one-off log density) never pays for a compile. The count is per program
-// and never depends on timing, and both paths give the same bits.
-uint32_t compile_after_runs(ProgramKind kind, const JitPolicy& policy) {
-  if (policy.mode == JitMode::Force) return 1;
-  switch (kind) {
+// JitMode::Force). The count comes from the program's static work
+// (estimate_work, jit_compile_after): a program with a While, a loop of
+// unknown length or at least kJitEagerWork ops per run compiles on its
+// first run, and a smaller one at policy.min_runs, so that a block that
+// runs once (transformed data, a one-off log density) never pays for a
+// compile. A solver calls its callback hundreds of times in the first
+// gradient, so a callback compiles on its first run, and a region map,
+// which runs a whole loop per call, waits at most 4 runs. The count never
+// depends on timing or data, and both paths give the same bits.
+uint32_t compile_after_runs(const StanLirProgram& p, const JitPolicy& policy) {
+  if (policy.mode != JitMode::Auto) return 1;
+  // The reverse sweep mirrors the forward's loops (its trip counts come off
+  // the tape), so the forward functions measure the work.
+  const uint32_t fns[] = {p.ad.fwd_fn, p.wa_fn, p.plain_fn};
+  const uint32_t after =
+      jit_compile_after(estimate_work(*p.module, fns, 3), policy);
+  switch (p.kind) {
     case ProgramKind::Callback:
       return 1;
     case ProgramKind::RegionMap:
-      return 4;
+      return std::min<uint32_t>(after, 4);
     case ProgramKind::Island:
     case ProgramKind::Function:
     case ProgramKind::Graph:
       break;
   }
-  return policy.min_runs;
+  return after;
 }
 
 const char* kind_name(ProgramKind kind) {
@@ -127,7 +136,7 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
     // Every module compiles whatever its size: the run count decides.
     slot->policy.min_ops = 1;
     slot->policy.loop_min_ops = 1;
-    slot->after = compile_after_runs(program.kind, slot->policy);
+    slot->after = compile_after_runs(program, slot->policy);
     program.native_code = std::static_pointer_cast<const void>(slot);
   }
   return std::const_pointer_cast<JitSlot>(

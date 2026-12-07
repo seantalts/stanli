@@ -1704,6 +1704,105 @@ static CompiledModel compile_kalman(const char* structured) {
 
 // STANLI_STRUCTURED_LOOPS forces the loop to be retained; a build without
 // developer switches would unroll it.
+// The static work estimate that picks the compile count (jit_compile_after):
+// constant-length loops count their trips, other loops are dynamic.
+static void work_estimate_tests() {
+  using ir::ValueId;
+  ir::JitPolicy auto_policy;
+  auto_policy.mode = JitMode::Auto;
+  auto_policy.min_runs = 16;
+  auto estimate = [](const IrModel& M) {
+    const uint32_t fns[] = {M.ad.fwd_fn};
+    return ir::estimate_work(M.m, fns, 1);
+  };
+  auto chain = [](int n) {
+    return ir_model([n](ir::Builder& b, ValueId th) {
+      ValueId x = th;
+      for (int k = 0; k < n; ++k) x = b.binary(ir::BinaryOp::Mul, x, th);
+      b.target_add(x);
+    });
+  };
+  auto counted_loop = [](int32_t hi) {
+    return ir_model([hi](ir::Builder& b, ValueId th) {
+      const auto acc = b.for_loop(
+          b.constant_i32(1), b.constant_i32(hi), {b.constant(0.0)},
+          [&](ValueId, const std::vector<ValueId>& c) {
+            return std::vector<ValueId>{b.binary(ir::BinaryOp::Add, c[0], th)};
+          });
+      b.target_add(acc[0]);
+    });
+  };
+  {
+    const auto M = chain(10);
+    const ir::WorkEstimate w = estimate(*M);
+    check(!w.dynamic_loop && w.ops > 10 && w.ops < ir::kJitEagerWork &&
+              ir::jit_compile_after(w, auto_policy) == 16,
+          "a short straight-line program waits for min_runs");
+  }
+  {
+    const auto M = chain((int)ir::kJitEagerWork);
+    const ir::WorkEstimate w = estimate(*M);
+    check(!w.dynamic_loop && w.ops >= ir::kJitEagerWork &&
+              ir::jit_compile_after(w, auto_policy) == 1,
+          "a long straight-line program compiles on its first run");
+  }
+  {
+    const auto small = counted_loop(5), big = counted_loop(1000);
+    const ir::WorkEstimate ws = estimate(*small), wb = estimate(*big);
+    check(!ws.dynamic_loop && ws.ops >= 5 && ws.ops < ir::kJitEagerWork &&
+              ir::jit_compile_after(ws, auto_policy) == 16,
+          "a short constant loop waits for min_runs");
+    check(!wb.dynamic_loop && wb.ops >= 1000 &&
+              ir::jit_compile_after(wb, auto_policy) == 1,
+          "a long constant loop counts its trips and compiles at once");
+    // The reverse sweep takes its trip counts off the tape.
+    const uint32_t bwd[] = {big->ad.bwd_fn};
+    check(ir::estimate_work(big->m, bwd, 1).dynamic_loop,
+          "a reverse sweep's loop looks dynamic");
+  }
+  {
+    const auto M = ir_model([](ir::Builder& b, ValueId th) {
+      const ValueId hi = b.cast(ir::CastOp::ToI32, th);
+      const auto acc = b.for_loop(
+          b.constant_i32(1), hi, {b.constant(0.0)},
+          [&](ValueId, const std::vector<ValueId>& c) {
+            return std::vector<ValueId>{b.binary(ir::BinaryOp::Add, c[0], th)};
+          });
+      b.target_add(acc[0]);
+    });
+    const ir::WorkEstimate w = estimate(*M);
+    check(w.dynamic_loop && ir::jit_compile_after(w, auto_policy) == 1,
+          "a loop of unknown length compiles at once");
+  }
+  {
+    const auto M = ir_model([](ir::Builder& b, ValueId th) {
+      const auto out = b.while_loop(
+          {th},
+          [&](const std::vector<ValueId>& c) {
+            return std::make_pair(b.cmp(ir::CmpOp::Lt, c[0], b.constant(1.0)),
+                                  c);
+          },
+          [&](const std::vector<ValueId>& f) {
+            return std::vector<ValueId>{
+                b.binary(ir::BinaryOp::Add, f[0], b.constant(1.0))};
+          });
+      b.target_add(out[0]);
+    });
+    const ir::WorkEstimate w = estimate(*M);
+    check(w.dynamic_loop && ir::jit_compile_after(w, auto_policy) == 1,
+          "a While compiles at once");
+  }
+  {
+    ir::JitPolicy p = auto_policy;
+    const ir::WorkEstimate small{3, false};
+    p.mode = JitMode::Force;
+    check(ir::jit_compile_after(small, p) == 1, "Force compiles at once");
+    p.mode = JitMode::Off;
+    check(ir::jit_compile_after(small, p) == 1,
+          "Off decides (and records why) at once");
+  }
+}
+
 static void kalman_tests() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
   const CompiledModel retained = compile_kalman("force");
@@ -1791,6 +1890,7 @@ int main() {
   jit_clone_tests();
   jit_error_tests();
   jit_runner_direct_tests();
+  work_estimate_tests();
   kalman_tests();
   if (failures == 0) std::printf("test_stanlir_loops OK\n");
   return failures != 0;

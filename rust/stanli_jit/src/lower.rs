@@ -275,34 +275,35 @@ fn make_isa(opt: &Options) -> Result<Target, Fail> {
     #[allow(unused_mut)] // mutated only on x86_64
     let mut ib = cranelift_codegen::isa::lookup(triple.clone())
         .map_err(|e| cg(format!("no Cranelift backend for {triple}: {e}")))?;
-    #[allow(unused_mut)]
-    let mut native_round = true;
-    #[allow(unused_mut)]
-    let mut native_fma = cfg!(target_arch = "aarch64");
-    #[cfg(target_arch = "x86_64")]
-    {
-        // The baseline is SSE2. Enable SSE3-4.2 only when this CPU has
-        // them. FMA (with the AVX encoding it needs) is on when the CPU has
-        // it, for contracted multiply-adds; other code never uses AVX.
-        let has = [
-            ("has_sse3", std::is_x86_feature_detected!("sse3")),
-            ("has_ssse3", std::is_x86_feature_detected!("ssse3")),
-            ("has_sse41", std::is_x86_feature_detected!("sse4.1")),
-            ("has_sse42", std::is_x86_feature_detected!("sse4.2")),
-        ];
-        for (name, on) in has {
-            ib.set(name, if on { "true" } else { "false" })
-                .map_err(|e| cg(format!("setting {name}: {e}")))?;
+    let (native_round, native_fma) = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // The baseline is SSE2. Enable SSE3-4.2 only when this CPU has
+            // them. FMA (with the AVX encoding it needs) is on when the CPU has
+            // it, for contracted multiply-adds; other code never uses AVX.
+            let has = [
+                ("has_sse3", std::is_x86_feature_detected!("sse3")),
+                ("has_ssse3", std::is_x86_feature_detected!("ssse3")),
+                ("has_sse41", std::is_x86_feature_detected!("sse4.1")),
+                ("has_sse42", std::is_x86_feature_detected!("sse4.2")),
+            ];
+            for (name, on) in has {
+                ib.set(name, if on { "true" } else { "false" })
+                    .map_err(|e| cg(format!("setting {name}: {e}")))?;
+            }
+            let fma = std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("avx");
+            for (name, on) in [("has_avx", fma), ("has_avx2", false), ("has_fma", fma)] {
+                ib.set(name, if on { "true" } else { "false" })
+                    .map_err(|e| cg(format!("setting {name}: {e}")))?;
+            }
+            // Without SSE4.1, Cranelift lowers rounding to a libcall.
+            (has[2].1, fma)
         }
-        let fma = std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("avx");
-        for (name, on) in [("has_avx", fma), ("has_avx2", false), ("has_fma", fma)] {
-            ib.set(name, if on { "true" } else { "false" })
-                .map_err(|e| cg(format!("setting {name}: {e}")))?;
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            (true, cfg!(target_arch = "aarch64"))
         }
-        // Without SSE4.1, Cranelift lowers rounding to a libcall.
-        native_round = has[2].1;
-        native_fma = fma;
-    }
+    };
     let isa = ib
         .finish(flags)
         .map_err(|e| cg(format!("building the ISA: {e}")))?;

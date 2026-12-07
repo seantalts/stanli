@@ -132,7 +132,9 @@ class LoopRunner {
   virtual std::shared_ptr<const JitRunner> compile(const LoopProgram&) {
     return nullptr;
   }
-  virtual uint32_t compile_after_runs() const noexcept { return 1; }
+  virtual uint32_t compile_after_runs(const LoopProgram&) const noexcept {
+    return 1;
+  }
   // 0, or 1 with frame.exception set. Never throws.
   virtual int32_t run(const Module& m, uint32_t fn,
                       IrFrame& frame) noexcept = 0;
@@ -154,11 +156,11 @@ class JitLoopRunner final : public LoopRunner {
  public:
   explicit JitLoopRunner(JitPolicy policy = {}) : policy_(policy) {}
   std::shared_ptr<const JitRunner> compile(const LoopProgram& prog) override;
-  // JitPolicy::min_runs under JitMode::Auto; the first forward otherwise,
-  // where Force compiles and Off records why it does not.
-  uint32_t compile_after_runs() const noexcept override {
-    return policy_.mode == JitMode::Auto ? policy_.min_runs : 1;
-  }
+  // Under JitMode::Auto, the first forward for a program with a loop of
+  // unknown length or at least kJitEagerWork ops per run, and
+  // JitPolicy::min_runs for a smaller one (jit_compile_after). The first
+  // forward otherwise, where Force compiles and Off records why it does not.
+  uint32_t compile_after_runs(const LoopProgram& prog) const noexcept override;
   int32_t run(const Module& m, uint32_t fn, IrFrame& frame) noexcept override {
     return interpret(m, fn, frame);
   }
