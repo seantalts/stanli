@@ -1262,6 +1262,72 @@ fn run_once(b: &Builder, data: &[f64], setup: &dyn Fn(&mut TestFrame)) -> (i32, 
     (rc, t)
 }
 
+/// A light loop keeps the scalars that only its body defines in variables
+/// and never stores them (`Lower::local_slots`), in a counted loop and in
+/// an unrolled one; the carried value, the result and the tape are as the
+/// interpreter leaves them.
+#[test]
+fn loop_temporaries_stay_in_registers() {
+    const SENTINEL: f64 = 12345.5;
+    let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
+    for (bound_from_data, level) in [(true, 0), (true, 2), (false, 0), (false, 2)] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let lo = b.konst(0.0);
+        // A bound read from the data gives a counted loop; a constant one
+        // of 6 trips is unrolled.
+        let hi = if bound_from_data {
+            let nb = b.arg(1, xs.len() as u32);
+            b.extract(nb, lo)
+        } else {
+            b.konst((xs.len() - 1) as f64)
+        };
+        let z = b.konst(0.0);
+        let two = b.konst(2.0);
+        let mut temps = Vec::new();
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let u = b.binary(B_MUL, xi, xi);
+            let w = b.binary(B_MUL, u, two);
+            b.push(w);
+            temps = vec![u, w];
+            vec![b.binary(B_ADD, c[0], w)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        let mut data = xs.to_vec();
+        data.push((xs.len() - 1) as f64);
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, 0, data, &table);
+        for &v in &temps {
+            t.vals[b.types[v as usize].2 as usize] = SENTINEL;
+        }
+        assert_eq!(t.run(&j, 0), 0);
+        let mut acc = 0.0f64;
+        let mut pushed = Vec::new();
+        for xi in xs {
+            let w = xi * xi * 2.0;
+            pushed.push(w);
+            acc += w;
+        }
+        let tag = format!("bound_from_data {bound_from_data} level {level}");
+        assert_eq!(t.f.lp.to_bits(), acc.to_bits(), "{tag}: lp");
+        assert_eq!(
+            t.vals[b.types[out[0] as usize].2 as usize].to_bits(),
+            acc.to_bits(),
+            "{tag}: result"
+        );
+        assert_eq!(&t.tape[..t.f.f64_top as usize], &pushed[..], "{tag}: tape");
+        for &v in &temps {
+            let at = b.types[v as usize].2 as usize;
+            assert_eq!(t.vals[at], SENTINEL, "{tag}: value {v} was stored");
+        }
+    }
+}
+
 /// TargetAdd adds each element to lp in order, as the interpreter does,
 /// not their sum.
 #[test]

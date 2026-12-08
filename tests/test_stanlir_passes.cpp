@@ -377,6 +377,45 @@ void test_const_fold_scalar_and_vector() {
                {{0.7}, {-2.0}, {kInf}, {kNaN}, {-0.0}});
 }
 
+// Ne(Cast<ToI32>(b), 0) for an I1 b, the chain that lowering emits for a
+// Stan condition that is a comparison, becomes b, and the cast goes.
+void test_const_fold_condition_chain() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto acc = b.for_loop(
+        i32(b, 0), i32(b, 4), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId x = mul(b, th, b.cast(CastOp::ToF64, i));
+          const ValueId gt = b.cmp(CmpOp::Gt, x, b.constant(1.0));
+          const ValueId le = b.cmp(CmpOp::Le, x, b.constant(-0.5));
+          // Both operand orders.
+          const ValueId c1 =
+              b.cmp(CmpOp::Ne, b.cast(CastOp::ToI32, gt), i32(b, 0));
+          const ValueId c2 =
+              b.cmp(CmpOp::Ne, i32(b, 0), b.cast(CastOp::ToI32, le));
+          const auto r = b.if_else(
+              c1, [&] { return std::vector<ValueId>{mul(b, x, x)}; },
+              [&] {
+                return b.if_else(
+                    c2, [&] { return std::vector<ValueId>{add(b, x, th)}; },
+                    [&] { return std::vector<ValueId>{x}; });
+              });
+          return std::vector<ValueId>{add(b, c[0], r[0])};
+        });
+    b.target_add(acc[0]);
+  });
+  for (const FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    Prog p = before;
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(mode));
+    pass_dce_and_cleanup(p.m, p.fn);
+    expect_count("condition casts gone", count(p, OpKind::Cast, CastOp::ToI32),
+                 0);
+    expect_count("Ne 0 gone", count(p, OpKind::Cmp, CmpOp::Ne), 0);
+    check_parity("condition chain", before, p,
+                 {{0.3}, {0.7}, {-0.4}, {kInf}, {kNaN}});
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Data-only values, inside loops and branches
 
@@ -579,6 +618,52 @@ void test_licm_for_and_while() {
     expect_count("may-throw cast hoisted from a loop that runs",
                  count_in(t.m, tf->first_region, OpKind::Cast, -1, true), 0);
   check_parity("licm may-throw", thr, t, {{2.5}, {kNaN}, {1e300}}, 1e-15);
+
+  // Constants in the branches of Ifs in a loop body (here a 20-element
+  // table and the constants of a nested If) leave the loop; the JIT and
+  // the interpreter would otherwise copy the table from the pool on every
+  // trip that takes the branch. The carried vector that the branch
+  // updates in place keeps its values.
+  const Prog tab = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    std::vector<double> t(20);
+    for (int k = 0; k < 20; ++k) t[(size_t)k] = 0.25 * k - 1.0;
+    const auto f3 = b.for_loop(
+        i32(b, 1), i32(b, 8), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId i0 = b.binary(BinaryOp::ISub, i, i32(b, 1));
+          const ValueId go = b.cmp(CmpOp::Gt, i, i32(b, 2));
+          return b.if_else(
+              go,
+              [&] {
+                const ValueId table = b.constant_vec(t);
+                const ValueId v = mul(b, b.extract(table, {i0}), th);
+                const ValueId k = b.binary(BinaryOp::IMod, i0, i32(b, 4));
+                const ValueId odd = b.cmp(CmpOp::Eq, k, i32(b, 1));
+                const auto w = b.if_else(
+                    odd,
+                    [&] {
+                      const ValueId two = b.constant_vec({2.0, 3.0});
+                      return std::vector<ValueId>{
+                          mul(b, v, b.extract(two, {i32(b, 1)}))};
+                    },
+                    [&] { return std::vector<ValueId>{v}; });
+                return std::vector<ValueId>{
+                    b.insert(c[0], {k}, add(b, b.extract(c[0], {k}), w[0]))};
+              },
+              [&] { return std::vector<ValueId>{c[0]}; });
+        });
+    b.target_add(b.reduce(ReduceOp::Sum, f3[0]));
+  });
+  Prog tl = tab;
+  PassStats tst;
+  pass_const_fold_and_licm(tl.m, tl.fn, mode_options(FpMode::Strict), &tst);
+  const ir::Op* tlf = nth_loop(tl, OpKind::For, 0);
+  expect_true("table loop present", tlf != nullptr);
+  if (tlf)
+    expect_count("constants in branches leave the loop",
+                 count_in(tl.m, tlf->first_region, OpKind::Const, -1, true), 0);
+  check_parity("licm branch constants", tab, tl, {{0.3}, {-1.7}, {kNaN}});
 }
 
 // ---------------------------------------------------------------------------
@@ -1863,6 +1948,7 @@ void test_unswitch_loops() {
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
+      {"const_fold_condition_chain", test_const_fold_condition_chain},
       {"const_fold_data_only_in_loops", test_const_fold_data_only_in_loops},
       {"licm_for_and_while", test_licm_for_and_while},
       {"cse_nested_scopes_and_pr755", test_cse_nested_scopes_and_pr755},

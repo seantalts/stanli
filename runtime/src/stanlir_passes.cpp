@@ -740,6 +740,15 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
         ++changed;
         break;
       }
+      case OpKind::Cast: {
+        // ToI32 of an I1 (0 or 1) is never NaN or out of range.
+        if (!(op.flags & kMayThrow) || (CastOp)op.sub != CastOp::ToI32 ||
+            m.type(m.in(op, 0)).elem != Elem::I1)
+          break;
+        op.flags = (uint8_t)(op.flags & ~kMayThrow);
+        ++changed;
+        break;
+      }
       default:
         break;
     }
@@ -861,6 +870,26 @@ int algebraic_identities(Module& m, uint32_t fn_idx, FpMode mode,
       case OpKind::Reshape:
         forward_to(y, m.in(op, 0));
         break;
+      case OpKind::Cmp: {
+        // Ne(Cast<ToI32>(b), 0) is b for an I1 b: the cast gives 0 or 1,
+        // so it cannot throw, and the comparison gives b back. Lowering
+        // emits this chain for a Stan condition that is itself a
+        // comparison.
+        if ((CmpOp)op.sub != CmpOp::Ne) break;
+        for (int side = 0; side < 2; ++side) {
+          const ValueId c = m.in(op, side), z = m.in(op, 1 - side);
+          if (!const_all(m, I, z, 0.0)) continue;
+          const uint32_t d = I.def(c);
+          if (d == kNone) continue;
+          const Op& cast = m.ops[d];
+          if (cast.kind != OpKind::Cast || (CastOp)cast.sub != CastOp::ToI32)
+            continue;
+          const ValueId b = m.in(cast, 0);
+          if (m.type(b).elem != Elem::I1) continue;
+          if (forward_to(y, b)) break;
+        }
+        break;
+      }
       default:
         break;
     }
@@ -1284,6 +1313,7 @@ class Licm {
           ++hoisted_;
           continue;
         }
+        if (op.kind == OpKind::If) lift_consts(oi, inside, up);
         keep.push_back(oi);
         if ((op.flags & (kEffect | kMayThrow)) || is_control(op.kind) ||
             op.kind == OpKind::Rng || op.kind == OpKind::CheckIndex ||
@@ -1293,6 +1323,34 @@ class Licm {
       m_.regions[r].ops = std::move(keep);
     }
     return up;
+  }
+
+  // Moves the Consts in the branches of If `if_oi` (and of the Ifs nested
+  // in them) to `up`. A Const reads nothing, has no effect and cannot
+  // throw, so it may run before the loop whether or not the branch runs.
+  // The interpreter and the JIT copy a long constant from the pool each
+  // time its op runs; in a branch inside a loop, that copy would repeat
+  // on every trip. Loops nested in the branches have already lifted their
+  // own Consts into the branch.
+  void lift_consts(uint32_t if_oi, std::unordered_set<uint32_t>& inside,
+                   vector<uint32_t>& up) {
+    const Op op = m_.ops[if_oi];
+    for (int k = 0; k < op.n_regions; ++k) {
+      const uint32_t r = op.first_region + (uint32_t)k;
+      vector<uint32_t> keep;
+      for (uint32_t oi : m_.regions[r].ops) {
+        const Op& x = m_.ops[oi];
+        if (x.kind == OpKind::Const && !(x.flags & (kEffect | kMayThrow))) {
+          up.push_back(oi);
+          for (int j = 0; j < x.n_out; ++j) inside.erase(m_.out(x, j).v);
+          ++hoisted_;
+          continue;
+        }
+        if (x.kind == OpKind::If) lift_consts(oi, inside, up);
+        keep.push_back(oi);
+      }
+      m_.regions[r].ops = std::move(keep);
+    }
   }
 
   bool can_hoist(const Op& op, const std::unordered_set<uint32_t>& inside,

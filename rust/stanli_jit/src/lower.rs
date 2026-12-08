@@ -359,6 +359,7 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
     let mut code = Pieces::default();
     let mut entry_offset = [NO_ENTRY; 4];
     let mut chunks = Chunks::new();
+    let facts = slot_facts(m);
     for k in 0..4 {
         let fi = m.entries[k];
         if fi == NONE {
@@ -379,13 +380,14 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
             target: &target,
             code: &mut code,
             chunks: &mut chunks,
+            facts: &facts,
         };
         // A light body runs inline whole, as a light loop does, and never
         // calls a chunk.
         if !light_body(m, f) {
             plan.region(f.body, &mut on_stack, 0).map_err(ctx)?;
         }
-        let bytes = compile_fn(m, fi, &target, FnBody::Whole, &chunks).map_err(ctx)?;
+        let bytes = compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts).map_err(ctx)?;
         entry_offset[k] = code.place(bytes)?;
     }
     Ok(Compiled {
@@ -436,6 +438,7 @@ struct Planner<'p> {
     target: &'p Target,
     code: &'p mut Pieces,
     chunks: &'p mut Chunks,
+    facts: &'p SlotFacts,
 }
 
 impl Planner<'_> {
@@ -481,6 +484,7 @@ impl Planner<'_> {
                 self.target,
                 FnBody::Range(r, a, b),
                 self.chunks,
+                self.facts,
                 true,
             )?;
             let mut prev = None;
@@ -512,6 +516,7 @@ impl Planner<'_> {
                 self.target,
                 FnBody::Range(r, a, b),
                 self.chunks,
+                self.facts,
                 false,
             )?;
             let bytes = finish_fn(func, self.target)?;
@@ -559,8 +564,9 @@ fn compile_fn(
     target: &Target,
     body: FnBody,
     chunks: &Chunks,
+    facts: &SlotFacts,
 ) -> Result<Vec<u8>, Fail> {
-    finish_fn(build(m, fi, target, body, chunks, false)?.0, target)
+    finish_fn(build(m, fi, target, body, chunks, facts, false)?.0, target)
 }
 
 /// The Cranelift function for `body` of function `fi`, not yet compiled.
@@ -572,6 +578,7 @@ fn build(
     target: &Target,
     body: FnBody,
     chunks: &Chunks,
+    facts: &SlotFacts,
     measure: bool,
 ) -> Result<(Function, Vec<usize>), Fail> {
     let isa = &*target.isa;
@@ -686,6 +693,9 @@ fn build(
             light_base: 0,
             site_uses: Vec::new(),
             chunks,
+            facts,
+            local_slots: Default::default(),
+            unrolled: Vec::new(),
             code_base,
             op_insts: measure.then(Vec::new),
         };
@@ -833,6 +843,143 @@ fn multi_vals(m: &Module) -> Vec<(i64, i64)> {
             .map(|t| (t.off, t.off + t.len))
             .collect(),
     )
+}
+
+/// Module facts that decide which promoted slots a loop never needs to
+/// store (see `Lower::local_slots`).
+#[derive(Default)]
+struct SlotFacts {
+    /// Values that some function reads outside every scope where it
+    /// defines them: another function's values (the Bwd reads the Fwd's
+    /// slots) and any read that region scoping does not cover.
+    escapes: std::collections::HashSet<u32>,
+    /// The number of scalar values in each `vals` slot.
+    in_slot: std::collections::HashMap<i64, u32>,
+}
+
+fn slot_facts(m: &Module) -> SlotFacts {
+    use std::collections::HashSet;
+    struct Walk<'a> {
+        m: &'a Module,
+        visible: HashSet<u32>,
+        escapes: HashSet<u32>,
+        on_stack: Vec<bool>,
+    }
+    impl Walk<'_> {
+        /// Walks region `r`; the values that it defines are visible in it
+        /// and in its nested regions, and nowhere else.
+        fn region(&mut self, r: u32, depth: u32) {
+            let m = self.m;
+            let ri = r as usize;
+            if ri >= m.regions.len() || self.on_stack[ri] || depth >= MAX_DEPTH {
+                return;
+            }
+            self.on_stack[ri] = true;
+            let mut defined = Vec::new();
+            for &a in &m.regions[ri].args {
+                if self.visible.insert(a) {
+                    defined.push(a);
+                }
+            }
+            for &oi in &m.regions[ri].ops {
+                let o = m.ops[oi as usize];
+                for k in 0..o.n_in as usize {
+                    let v = m.input(&o, k);
+                    if !self.visible.contains(&v) {
+                        self.escapes.insert(v);
+                    }
+                }
+                for k in 0..o.n_regions as usize {
+                    self.region(m.region_of(&o, k), depth + 1);
+                }
+                for k in 0..o.n_out as usize {
+                    let v = m.output(&o, k);
+                    if self.visible.insert(v) {
+                        defined.push(v);
+                    }
+                }
+            }
+            for v in defined {
+                self.visible.remove(&v);
+            }
+            self.on_stack[ri] = false;
+        }
+    }
+    let mut w = Walk {
+        m,
+        visible: HashSet::new(),
+        escapes: HashSet::new(),
+        on_stack: vec![false; m.regions.len()],
+    };
+    for f in &m.functions {
+        w.region(f.body, 0);
+    }
+    let mut in_slot = std::collections::HashMap::<i64, u32>::new();
+    for t in &m.types {
+        if t.len == 1 {
+            *in_slot.entry(t.off).or_default() += 1;
+        }
+    }
+    SlotFacts {
+        escapes: w.escapes,
+        in_slot,
+    }
+}
+
+/// The scalar `vals` slots that only values defined inside region `body`
+/// occupy (not its arguments), none of which escapes its scope
+/// (`SlotFacts`). Nothing after `body` reads such a slot.
+fn loop_local_slots(m: &Module, facts: &SlotFacts, body: u32) -> std::collections::HashSet<i64> {
+    fn defs(
+        m: &Module,
+        r: u32,
+        args: bool,
+        out: &mut std::collections::HashSet<u32>,
+        on_stack: &mut Vec<bool>,
+        depth: u32,
+    ) {
+        let ri = r as usize;
+        if ri >= m.regions.len() || on_stack[ri] || depth >= MAX_DEPTH {
+            return;
+        }
+        on_stack[ri] = true;
+        if args {
+            out.extend(m.regions[ri].args.iter().copied());
+        }
+        for &oi in &m.regions[ri].ops {
+            let o = m.ops[oi as usize];
+            for k in 0..o.n_out as usize {
+                out.insert(m.output(&o, k));
+            }
+            for k in 0..o.n_regions as usize {
+                defs(m, m.region_of(&o, k), true, out, on_stack, depth + 1);
+            }
+        }
+        on_stack[ri] = false;
+    }
+    let mut inside = std::collections::HashSet::new();
+    let mut on_stack = vec![false; m.regions.len()];
+    defs(m, body, false, &mut inside, &mut on_stack, 0);
+    // A slot qualifies when the values defined inside that do not escape
+    // are all of its values.
+    let mut found = std::collections::HashMap::<i64, u32>::new();
+    let mut spoiled = std::collections::HashSet::<i64>::new();
+    for &v in &inside {
+        if (v as usize) >= m.types.len() || m.ty(v).len != 1 {
+            continue;
+        }
+        let slot = m.ty(v).off;
+        if facts.escapes.contains(&v) {
+            spoiled.insert(slot);
+        } else {
+            *found.entry(slot).or_default() += 1;
+        }
+    }
+    found
+        .into_iter()
+        .filter(|(slot, n)| !spoiled.contains(slot) && facts.in_slot.get(slot) == Some(n))
+        .map(|(slot, _)| slot)
+        .collect()
 }
 
 /// The adjoint cell offset of value `v` in function `f`, if it has one.
@@ -1136,8 +1283,10 @@ const EXACT_F64_INT: i64 = 1 << 53;
 /// count); a write inside a loop marks the slot dirty, and the loop stores
 /// its dirty slots once per iteration. So at every loop iteration boundary, at
 /// the exit of a light loop and at the return, memory holds what the
-/// interpreter would have written. Failing paths leave promoted slots stale:
-/// a failed call's values are not used.
+/// interpreter would have written, except in slots that nothing after the
+/// light loop reads (`Lower::local_slots`): their values die with the loop
+/// body that defines them, and the loop never stores them. Failing paths
+/// leave promoted slots stale: a failed call's values are not used.
 ///
 /// Light loops call no kernel: a variable that lived across kernel calls
 /// would be spilled around each one, cost a store per iteration anyway, and
@@ -1276,6 +1425,12 @@ struct Lower<'a, 'b> {
     light_base: usize,
     /// The chunks of this function's regions (see `compile`).
     chunks: &'a Chunks,
+    facts: &'a SlotFacts,
+    /// Loop bodies being unrolled (`lower_for_body`), outermost first, with
+    /// the length of `scopes` at each.
+    unrolled: Vec<(u32, usize)>,
+    /// Per loop body, the slots that `local_slots` finds.
+    local_slots: std::collections::HashMap<u32, std::rc::Rc<std::collections::HashSet<i64>>>,
     /// With `Some`, `region_range` records the instruction count after
     /// each op.
     op_insts: Option<Vec<usize>>,
@@ -1479,6 +1634,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                     }
                 }
                 None => {
+                    if key.0 == Sp::Vals && self.unrolled_local(key.1) {
+                        return;
+                    }
                     let (p, k) = self.addr(m, i);
                     self.b.ins().store(mem(), x, p, k);
                 }
@@ -1491,6 +1649,44 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn unmark(&mut self, slot: i64) {
         self.marks.remove(&slot);
     }
+    /// The promoted `vals` slots that no code outside the outermost light
+    /// loop around this point reads, so its iterations need not store
+    /// them: every scalar value of the slot is defined inside a loop body
+    /// of that light loop (not as an argument of the body), and no read of
+    /// it escapes its scope (`SlotFacts`). Code inside the light loop reads
+    /// such a slot from its variable, and memory holds the value only for
+    /// readers after the loop, of which there are none. The body is the
+    /// outermost For body around this point inside the light loop.
+    fn local_slots(&mut self) -> std::rc::Rc<std::collections::HashSet<i64>> {
+        let base = self.light_base.min(self.scopes.len());
+        let Some(body) = self.scopes[base..]
+            .iter()
+            .find(|s| s.is_loop && s.body != NONE)
+            .map(|s| s.body)
+        else {
+            return Default::default();
+        };
+        self.local_set(body)
+    }
+    /// `loop_local_slots` of `body`, cached.
+    fn local_set(&mut self, body: u32) -> std::rc::Rc<std::collections::HashSet<i64>> {
+        if let Some(l) = self.local_slots.get(&body) {
+            return l.clone();
+        }
+        let local = std::rc::Rc::new(loop_local_slots(self.m, self.facts, body));
+        self.local_slots.insert(body, local.clone());
+        local
+    }
+    /// Whether `slot` is local (`local_slots`) to the body of a loop that
+    /// is being unrolled inside the outermost light loop: a write there
+    /// that no loop scope defers needs no store either.
+    fn unrolled_local(&mut self, slot: i64) -> bool {
+        let base = self.light_base;
+        let Some(&(body, _)) = self.unrolled.iter().find(|u| u.1 >= base) else {
+            return false;
+        };
+        self.local_set(body).contains(&slot)
+    }
     /// Stores the slots that the innermost loop body has left dirty.
     fn flush_loop(&mut self) {
         let Some(s) = self.scopes.iter_mut().rev().find(|s| s.is_loop) else {
@@ -1501,7 +1697,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         if s.fast {
             return;
         }
+        let local = self.local_slots();
         for key in dirty {
+            if key.0 == Sp::Vals && local.contains(&key.1) {
+                continue;
+            }
             let v = self.var_of(key);
             let x = self.b.use_var(v);
             let (p, k) = self.slot_addr(key);
@@ -4437,6 +4637,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         if let Some(n) = unroll {
             // A short loop with constant bounds becomes straight-line code,
             // with the induction variable a constant in each copy.
+            self.unrolled.push((body, self.scopes.len()));
             for k in 0..n {
                 let i = lr.0 + k;
                 let s = self.iconst(i);
@@ -4446,6 +4647,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let ys = self.yield_of(oi, o, y, 0, carried.len())?;
                 self.assign(oi, o, &ys, &carried)?;
             }
+            self.unrolled.pop();
         } else {
             self.kill_written(&[body]);
             let ahead = f64_pushes(self.m, body);
