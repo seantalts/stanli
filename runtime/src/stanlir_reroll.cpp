@@ -42,6 +42,18 @@
 // from one concatenation. A gather of a gather by constant indices reads the
 // first gather's source.
 //
+// Outside FpMode::Strict, a run whose lanes compute few distinct terms (the
+// same outcome and equal arguments, ch12_m12_4's 9,930 lanes of 7 terms)
+// stays scalar: pass_cse merges the equal calls and pass_split_target_sums
+// adds each distinct term once, times its count.
+//
+// Outside FpMode::Strict, the lanes of a partial credit model
+// (gpcm_latent_reg_irt), categorical(y | softmax(cumsum(append_row(0,
+// a * b - seg)))) with one item's thresholds seg and slope a, become one
+// categorical_logit_glm per item (Reroller::CatLane), as lane partitioning
+// rewrote them before StanLIR. The GLM normalizes each row's logits in its
+// own order, so the result moves by rounding.
+//
 // FpMode::Strict keeps the adjoint of every parameter-dependent value
 // accumulating as the scalar program does: lanes never share a value that
 // each computed, a lane that reads one element of a container reads it
@@ -51,6 +63,7 @@
 // an element's derivative differently from the scalar kernel, within the
 // strict tier's 10 ULP.
 #include <stanli/debug_switch.hpp>
+#include <stanli/density_registry.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -62,6 +75,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -74,6 +88,11 @@ namespace {
 constexpr size_t kMaxLanes = 0xFFFF;
 // Lane expressions deeper than this are concatenated from their lanes.
 constexpr int kMaxDepth = 48;
+// Outside strict mode, a run stays scalar for pass_cse when its lanes
+// compute at most this many distinct terms, each at least kRepeatsMin
+// times on average (Reroller::repeats).
+constexpr size_t kRepeatedLanesMax = 64;
+constexpr size_t kRepeatsMin = 8;
 
 bool has_int_groups(uint16_t opcode) {
   return opcode == OP_BINOMIAL_LPMF || opcode == OP_BINOMIAL_LOGIT_LPMF ||
@@ -113,9 +132,19 @@ class Reroller {
         index();
       }
     }
-    Splice splice;
-    for (const Run& run : find_runs()) done += rewrite(run, splice);
-    if (!splice.gone.empty()) apply(splice);
+    {
+      Splice splice;
+      for (const Run& run : find_runs()) done += rewrite(run, splice);
+      if (!splice.gone.empty()) {
+        apply(splice);
+        index();
+      }
+    }
+    if (!strict_) {
+      Splice splice;
+      for (const Item& item : find_items()) done += rewrite(item, splice);
+      if (!splice.gone.empty()) apply(splice);
+    }
     return done;
   }
 
@@ -133,6 +162,30 @@ class Reroller {
   struct Chain {
     std::vector<size_t> at;     // body positions of the Inserts
     std::vector<ValueId> vals;  // the stored values, in element order
+  };
+  // One lane of a partial credit model (gpcm_latent_reg_irt's pcm):
+  //
+  //   p = a * b                    (two scalars)
+  //   d = p - seg                  (seg: a vector of m thresholds)
+  //   z = cumsum(concat(0, d))     (length m + 1)
+  //   lp = categorical(y | softmax(z))  or  categorical_logit(y | z)
+  //   target += lp
+  //
+  // Since cumsum is linear, z[j] = j * p - sum_{i <= j} seg[i]: the lanes
+  // of one item, which share seg and one of the two factors (the slope s),
+  // are the rows of categorical_logit_glm(y | x, -cumsum(concat(0, seg)),
+  // s * [0, 1, ..., m]) with x the other factor of each lane.
+  struct CatLane {
+    size_t at = 0;        // body position of the TargetAdd
+    ValueId mul;          // p
+    ValueId seg;          // the thresholds
+    int32_t outcome = 0;  // 1-based
+    uint8_t propto = 0;
+    std::vector<size_t> own;  // body positions of the lane's own ops
+  };
+  struct Item {
+    std::vector<CatLane> lanes;
+    int slope = 0;  // the operand of p that every lane shares
   };
   // New ops by the body position that they go before, and the body
   // positions that go.
@@ -172,6 +225,13 @@ class Reroller {
   }
 
   int rewrite(const Run& run, Splice& splice) {
+    if (repeats(run)) {
+      if (trace_)
+        std::fprintf(stderr,
+                     "reroll: %s x%zu left to CSE: few distinct lanes\n",
+                     opcode_name(m_.sites[run.site].opcode), run.at.size());
+      return 0;
+    }
     const Pending p = start();
     if (!emit(run)) {
       b_.rollback(p.mark);
@@ -221,6 +281,227 @@ class Reroller {
                    "reroll: insert chain x%zu leaves=%d gathers=%d "
                    "vector_ops=%d\n",
                    chain.at.size(), leaves_, gathers_, vector_ops_);
+    return 1;
+  }
+
+  // Outside FpMode::Strict, whether a run's lanes compute few distinct
+  // terms: the same outcome and equal arguments (by value numbering) in
+  // most lanes. pass_cse then merges the equal calls, and
+  // pass_split_target_sums adds each distinct term once, times its count,
+  // which costs far less than a vector call that evaluates every lane
+  // (ch12_m12_4: 9,930 lanes of 7 terms).
+  bool repeats(const Run& run) {
+    if (strict_) return false;
+    std::set<std::vector<int64_t>> distinct;
+    std::vector<int64_t> key;
+    for (size_t q : run.at) {
+      const Op& call = *def(m_.in(m_.ops[body_ops_[q]], 0));
+      const KernelSite& s = m_.sites[call.aux];
+      key.assign(s.idata.begin(), s.idata.end());
+      for (int k = 0; k < call.n_in; ++k) {
+        const uint32_t x = number(m_.in(call, k));
+        if (x == kNone) return false;
+        key.push_back(x);
+      }
+      distinct.insert(key);
+      if (distinct.size() > kRepeatedLanesMax) return false;
+    }
+    return distinct.size() <= kRepeatedLanesMax &&
+           distinct.size() * kRepeatsMin <= run.at.size();
+  }
+
+  // The single-output kernel call that defines v, read only `readers`
+  // times.
+  const Op* kernel_def(ValueId v, uint16_t opcode, uint32_t readers) const {
+    const Op* op = def(v);
+    if (!op || def_pos_[v.v] < 0 || op->kind != OpKind::CallKernel ||
+        op->sub != (uint16_t)KernelCall::Forward || op->n_out != 1 ||
+        uses_[v.v] != readers)
+      return nullptr;
+    const KernelSite& site = m_.sites[op->aux];
+    if (site.opcode != opcode || site.udata || site.stateful) return nullptr;
+    return op;
+  }
+
+  bool cat_lane(size_t at, CatLane* out) const {
+    const Op& ta = m_.ops[body_ops_[at]];
+    if (ta.kind != OpKind::TargetAdd || ta.n_in != 1) return false;
+    CatLane c;
+    c.at = at;
+    c.own.push_back(at);
+    const Op* cat = kernel_def(m_.in(ta, 0), OP_CATEGORICAL, 1);
+    if (!cat || cat->n_in != 2) return false;
+    c.own.push_back((size_t)def_pos_[m_.in(ta, 0).v]);
+    const uint8_t variant = m_.sites[cat->aux].variant;
+    if (!(variant & kCategoricalScalarOutcome) ||
+        (variant & kCategoricalRows) || !(variant & kCategoricalArgAutodiff))
+      return false;
+    c.propto = (variant & kCategoricalPropto) ? 1 : 0;
+    double y;
+    if (!const_scalar(m_.in(*cat, 0), &y)) return false;
+    ValueId z = m_.in(*cat, 1);
+    if (!(variant & kCategoricalLogit)) {
+      const Op* sm = kernel_def(z, OP_SOFTMAX, 1);
+      if (!sm || sm->n_in != 1) return false;
+      c.own.push_back((size_t)def_pos_[z.v]);
+      z = m_.in(*sm, 0);
+    }
+    const Op* cs = kernel_def(z, OP_CUMSUM, 1);
+    if (!cs || cs->n_in != 1 || m_.sites[cs->aux].variant != 0) return false;
+    c.own.push_back((size_t)def_pos_[z.v]);
+    // The concatenation: lowering may compute its cumsum more than once,
+    // the copies unread.
+    const ValueId cc = m_.in(*cs, 0);
+    const Op* concat = def(cc);
+    if (!concat || def_pos_[cc.v] < 0 || concat->kind != OpKind::Concat ||
+        concat->n_in != 2)
+      return false;
+    uint32_t readers = 0;
+    for (size_t q = (size_t)def_pos_[cc.v] + 1; q <= at; ++q) {
+      const Op& op = m_.ops[body_ops_[q]];
+      bool reads = false;
+      for (int k = 0; k < op.n_in; ++k) reads |= m_.in(op, k) == cc;
+      if (!reads) continue;
+      ++readers;
+      if (q == (size_t)def_pos_[z.v]) continue;
+      if (op.kind != OpKind::CallKernel || op.n_out != 1 ||
+          uses_[m_.out(op).v] != 0 || m_.sites[op.aux].opcode != OP_CUMSUM)
+        return false;
+      c.own.push_back(q);
+    }
+    if (readers != uses_[cc.v]) return false;
+    c.own.push_back((size_t)def_pos_[cc.v]);
+    double zero;
+    if (!const_scalar(m_.in(*concat, 0), &zero) || zero != 0.0) return false;
+    const ValueId d = m_.in(*concat, 1);
+    const Op* sub = def(d);
+    if (!sub || def_pos_[d.v] < 0 || uses_[d.v] != 1 ||
+        sub->kind != OpKind::Binary || sub->sub != (uint16_t)BinaryOp::Sub ||
+        sub->n_in != 2)
+      return false;
+    c.own.push_back((size_t)def_pos_[d.v]);
+    c.mul = m_.in(*sub, 0);
+    c.seg = m_.in(*sub, 1);
+    const Type st = m_.type(c.seg);
+    if (st.size_class != SizeClass::Static || st.elem != Elem::F64 ||
+        st.rank != 1 || m_.type(d).size() != st.size())
+      return false;
+    const Op* mul = def(c.mul);
+    if (!mul || def_pos_[c.mul.v] < 0 || uses_[c.mul.v] != 1 ||
+        mul->kind != OpKind::Binary || mul->sub != (uint16_t)BinaryOp::Mul ||
+        mul->n_in != 2 || !scalar_f64(c.mul) || !scalar_f64(m_.in(*mul, 0)) ||
+        !scalar_f64(m_.in(*mul, 1)))
+      return false;
+    c.own.push_back((size_t)def_pos_[c.mul.v]);
+    if (!(y >= 1 && y <= (double)st.size() + 1) || y != (double)(int32_t)y)
+      return false;
+    c.outcome = (int32_t)y;
+    *out = std::move(c);
+    return true;
+  }
+
+  // The lanes of each item, in body order, between which no op prints,
+  // stops the program or adds to the target in a region.
+  std::vector<Item> find_items() {
+    std::vector<Item> items;
+    std::map<std::pair<uint32_t, uint8_t>, size_t> item_of;
+    std::vector<bool> open;
+    for (size_t p = 0; p < body_ops_.size(); ++p) {
+      CatLane c;
+      if (cat_lane(p, &c)) {
+        const uint32_t k = number(c.seg);
+        if (k == kNone) continue;
+        const auto it =
+            item_of.emplace(std::make_pair(k, c.propto), items.size());
+        if (it.second || !open[it.first->second]) {
+          it.first->second = items.size();
+          items.emplace_back();
+          open.push_back(true);
+        }
+        items[it.first->second].lanes.push_back(std::move(c));
+      } else if (barrier(body_ops_[p])) {
+        std::fill(open.begin(), open.end(), false);
+      }
+    }
+    std::vector<Item> out;
+    for (Item& item : items) {
+      if ((int64_t)item.lanes.size() <= kPlainSumMax ||
+          item.lanes.size() > kMaxLanes)
+        continue;
+      // The slope is the factor that every lane of the item shares.
+      bool held[2];
+      for (int k = 0; k < 2; ++k) {
+        const uint32_t first = number(m_.in(*def(item.lanes[0].mul), k));
+        held[k] = first != kNone;
+        for (const CatLane& c : item.lanes)
+          held[k] = held[k] && number(m_.in(*def(c.mul), k)) == first;
+      }
+      if (held[0] == held[1]) continue;
+      item.slope = held[0] ? 0 : 1;
+      out.push_back(std::move(item));
+    }
+    return out;
+  }
+
+  int rewrite(const Item& item, Splice& splice) {
+    const Pending p = start();
+    const size_t n = item.lanes.size();
+    const CatLane& first = item.lanes[0];
+    const int64_t m = m_.type(first.seg).size();
+    std::vector<ValueId> xs(n);
+    for (size_t l = 0; l < n; ++l)
+      xs[l] = m_.in(*def(item.lanes[l].mul), 1 - item.slope);
+    const Lanes x = lanes(xs, 0);
+    if (!x.v.valid() || x.invariant) {
+      b_.rollback(p.mark);
+      return 0;
+    }
+    const ValueId slope = m_.in(*def(first.mul), item.slope);
+    // alpha = -cumsum(concat(0, seg)), beta = slope * [0, 1, ..., m].
+    KernelSite cs;
+    if (!bind_kernel_site(OP_CUMSUM, 0, {m + 1}, m + 1, {}, nullptr, &cs)) {
+      b_.rollback(p.mark);
+      return 0;
+    }
+    cs.adjoint_mask = m_.type(first.seg).has(kStaticVar) ? 1 : 0;
+    const ValueId padded = b_.concat({b_.constant_vec({0.0}), first.seg});
+    const ValueId sums = b_.call_kernel(b_.add_site(std::move(cs)), {padded},
+                                        {Type::vec((int32_t)(m + 1))})[0];
+    const ValueId alpha = b_.unary(UnaryOp::Neg, sums);
+    std::vector<double> steps((size_t)(m + 1));
+    for (int64_t j = 0; j <= m; ++j) steps[(size_t)j] = (double)j;
+    const ValueId beta =
+        b_.binary(BinaryOp::Mul, slope, b_.constant_vec(steps));
+    std::vector<int32_t> idata;
+    for (const CatLane& c : item.lanes) idata.push_back(c.outcome);
+    idata.insert(idata.end(), {(int32_t)n, 1, 0});
+    const ValueId ins[3] = {x.v, alpha, beta};
+    uint8_t mask = 0;
+    for (int k = 0; k < 3; ++k)
+      if (m_.type(ins[k]).has(kStaticVar)) mask |= (uint8_t)(1u << k);
+    KernelSite site;
+    if (!bind_kernel_site(
+            OP_CATEGORICAL_LOGIT_GLM_LPMF,
+            DensityMode{(uint8_t)(mask ? 0x7u : 0u), false, first.propto != 0}
+                .byte(),
+            {(int64_t)n, m + 1, m + 1}, 1, std::move(idata), nullptr, &site)) {
+      b_.rollback(p.mark);
+      return 0;
+    }
+    site.adjoint_mask = mask;
+    const ValueId lp = b_.call_kernel(b_.add_site(std::move(site)),
+                                      {x.v, alpha, beta}, {Type::scalar()})[0];
+    const CatLane& last = item.lanes.back();
+    b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0,
+            m_.ops[body_ops_[last.at]].flags);
+    finish(p, last.at, splice);
+    for (const CatLane& c : item.lanes)
+      for (size_t q : c.own) splice.gone.insert(q);
+    if (trace_)
+      std::fprintf(stderr,
+                   "reroll: categorical item x%zu width %lld leaves=%d "
+                   "gathers=%d vector_ops=%d\n",
+                   n, (long long)(m + 1), leaves_, gathers_, vector_ops_);
     return 1;
   }
 

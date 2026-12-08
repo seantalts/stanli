@@ -7,6 +7,7 @@
 // keeps its bits unless a case says otherwise.
 #include "expect.hpp"
 
+#include <stanli/density_registry.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
@@ -352,6 +353,131 @@ void test_insert_chain() {
   }
 }
 
+void test_repeated_lanes_stay() {
+  // Every lane reads theta[0] and has one of two outcomes: two distinct
+  // terms. Default mode leaves them to pass_cse, which adds each once,
+  // times its count. Strict mode merges nothing, so the run becomes one
+  // vector call.
+  const int n = 40;
+  const auto run = [&] {
+    return build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(2));
+      const uint8_t variant = DensityMode{1, false, false}.byte();
+      for (int k = 0; k < n; ++k) {
+        const uint32_t s =
+            b.add_site(site_for(OP_POISSON_LOG_LPMF, variant, {1}, {k % 2}));
+        b.target_add(b.call_kernel(s, {b.extract(th, {i32(b, 0)})},
+                                   {Type::scalar()})[0]);
+      }
+    });
+  };
+  {
+    Prog p = run();
+    expect_count("repeated lanes not rerolled",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+    expect_count("repeated lanes target adds", count(p, OpKind::TargetAdd), n);
+  }
+  {
+    Prog p = run();
+    expect_count("strict repeated lanes rerolled",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Strict), 1);
+    expect_count("strict repeated lanes target adds",
+                 count(p, OpKind::TargetAdd), 1);
+  }
+}
+
+KernelSite vector_site(uint16_t opcode, int64_t len) {
+  KernelSite s;
+  if (!bind_kernel_site(opcode, 0, {len}, len, {}, nullptr, &s))
+    throw std::logic_error("no kernel for opcode " + std::to_string(opcode));
+  s.adjoint_mask = 1;
+  return s;
+}
+
+// A partial credit model unrolled over n responses, as lowering leaves
+// gpcm_latent_reg_irt's pcm: response k of person j = k % persons to item
+// i = k % 2 adds categorical(y | softmax(cumsum(append_row(0,
+// theta[j] * alpha[i] - beta[pos_i : pos_i + m_i - 1])))), or with `logit`
+// categorical_logit of the cumsum. The two items interleave and have 2 and
+// 3 thresholds.
+Prog partial_credit(int n, int persons, bool logit) {
+  const int widths[2] = {2, 3};
+  return build([&](Builder& b) {
+    const ValueId theta = b.param(Type::vec(persons));
+    const ValueId alpha = b.param(Type::vec(2));
+    const ValueId beta = b.param(Type::vec(widths[0] + widths[1]));
+    const uint8_t variant =
+        (uint8_t)(kCategoricalArgAutodiff | kCategoricalScalarOutcome |
+                  (logit ? kCategoricalLogit : 0u));
+    for (int k = 0; k < n; ++k) {
+      const int i = k % 2, m = widths[i];
+      std::vector<int32_t> idx;
+      for (int t = 0; t < m; ++t) idx.push_back(i * widths[0] + t);
+      const ValueId p =
+          b.binary(BinaryOp::Mul, b.extract(theta, {i32(b, k % persons)}),
+                   b.extract(alpha, {i32(b, i)}));
+      const ValueId seg = b.gather(beta, b.constant_ivec(idx));
+      const ValueId z =
+          b.concat({b.constant_vec({0.0}), b.binary(BinaryOp::Sub, p, seg)});
+      ValueId c = b.call_kernel(b.add_site(vector_site(OP_CUMSUM, m + 1)), {z},
+                                {Type::vec(m + 1)})[0];
+      if (!logit)
+        c = b.call_kernel(b.add_site(vector_site(OP_SOFTMAX, m + 1)), {c},
+                          {Type::vec(m + 1)})[0];
+      KernelSite cat;
+      if (!bind_kernel_site(OP_CATEGORICAL, variant, {1, m + 1}, 1, {}, nullptr,
+                            &cat))
+        throw std::logic_error("no categorical kernel");
+      cat.adjoint_mask = 2;
+      const double y = 1 + (k * 7) % (m + 1);
+      b.target_add(b.call_kernel(b.add_site(std::move(cat)), {b.constant(y), c},
+                                 {Type::scalar()})[0]);
+    }
+  });
+}
+
+void test_partial_credit_items() {
+  const int n = 80, persons = 40, params = persons + 2 + 5;
+  const std::vector<std::vector<double>> pts = {point(params, 0.5, 0.0),
+                                                point(params, 1.5, 1.0)};
+  for (bool logit : {false, true}) {
+    const std::string tag = logit ? "logit " : "softmax ";
+    const Prog before = partial_credit(n, persons, logit);
+    {
+      // One categorical_logit_glm per item, whose rows are the persons.
+      Prog p = before;
+      expect_count(tag + "items rewritten",
+                   pass_reroll_densities(p.m, p.fn, FpMode::Default), 2);
+      expect_count(tag + "target adds", count(p, OpKind::TargetAdd), 2);
+      int glm = 0, cumsum = 0, other = 0;
+      for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+        const ir::Op& op = p.m.ops[oi];
+        if (op.kind != OpKind::CallKernel) continue;
+        const uint16_t opcode = p.m.sites[op.aux].opcode;
+        if (opcode == OP_CATEGORICAL_LOGIT_GLM_LPMF)
+          ++glm;
+        else if (opcode == OP_CUMSUM)
+          ++cumsum;
+        else
+          ++other;
+      }
+      expect_count(tag + "glm calls", glm, 2);
+      expect_count(tag + "cumsum calls", cumsum, 2);
+      expect_count(tag + "other calls", other, 0);
+      // The GLM computes each row's logits as alpha + x * beta and
+      // normalizes them once, which rounds differently.
+      check_parity(tag + "partial credit", before, p, pts, 1e-13, 1e-12);
+    }
+    {
+      // Strict keeps each response's own chain.
+      Prog p = before;
+      expect_count(tag + "strict items kept",
+                   pass_reroll_densities(p.m, p.fn, FpMode::Strict), 0);
+      expect_count(tag + "strict target adds", count(p, OpKind::TargetAdd), n);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -362,6 +488,8 @@ int main() {
       {"vector_argument_stays", test_vector_argument_stays},
       {"shared_parameter", test_shared_parameter},
       {"insert_chain", test_insert_chain},
+      {"repeated_lanes_stay", test_repeated_lanes_stay},
+      {"partial_credit_items", test_partial_credit_items},
   };
   for (const auto& c : cases) {
     const int before = failures;
