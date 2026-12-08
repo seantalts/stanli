@@ -81,11 +81,13 @@ void test_active_duplicates_merge() {
   const Run slow = run("fast_math_cse", off);
   const Run fast = run("fast_math_cse", on);
   expect_true("default options match explicit false", same_bits(base, slow));
-  // Every duplicate here ends at the target, so default merges them too
-  // (cse.cpp); test_cse covers the duplicates only fast mode merges. The
-  // twelve observations need two Bernoulli evaluations, not one per trip.
-  expect_true("default merges Bernoulli duplicates",
-              slow.bernoulli == 2 && slow.bernoulli_in_loops == 0);
+  // Default keeps CmdStan's order: the loop stays, and each trip evaluates
+  // its branch's Bernoulli call and pulls its gradient back on its own
+  // (merging them would add their adjoints in another order). Fast mode
+  // unrolls the twelve trips (pass_unroll_density_loops), so the branches
+  // fold on the data and CSE leaves two Bernoulli evaluations.
+  expect_true("default keeps a Bernoulli call per branch in the loop",
+              slow.bernoulli == 0 && slow.bernoulli_in_loops == 2);
   expect_true("fast merges Bernoulli duplicates",
               fast.bernoulli == 2 && fast.bernoulli_in_loops == 0);
   expect_true("fast graph is no larger", fast.ops <= slow.ops);

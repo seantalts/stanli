@@ -6567,6 +6567,7 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     coalesce_versions(*m, fn);
     layout_values(*m);
   }
+  compact_pool(*m);
   p->has_target = has_op(*m, {OpKind::TargetAdd});
   // A Reject without kEffect is an unsupported-program check
   // (Builder::unsupported_check), which may throw but is not an effect.
@@ -7075,6 +7076,10 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   // CmdStan's order of evaluation, as the strict tier does.
   opt.fp_mode =
       passes.fast_math && !passes.strict ? FpMode::Fast : FpMode::Strict;
+  if (!forward_only && opt.fp_mode == FpMode::Fast) {
+    pass_unroll_density_loops(m, fn, opt);
+    stage("unroll_density_loops");
+  }
   if (!forward_only) {
     pass_loop_data_tables(m, fn, opt);
     stage("loop_data_tables");

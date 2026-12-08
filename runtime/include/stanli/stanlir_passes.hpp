@@ -78,6 +78,7 @@ struct PassStats {
   int carried_pruned = 0;
   int ops_removed = 0;
   int data_tables = 0;
+  int compacted_loops = 0;
 };
 
 // Fast: a scalar sum a + b + ... whose partial sums nothing else reads
@@ -146,6 +147,16 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx,
                           PassStats* stats = nullptr);
 
+// Drops the constants that no op of any function reads from Module::pool.
+// Passes append a new constant for every value they fold and never free the
+// old one, so a pool can grow to many times what the program reads; the JIT
+// serializes the whole pool (SLR1), and a large one makes it refuse the
+// module. Every Const op that a function body reaches keeps its values at a
+// new offset. A Const that no body reaches is never run; it points at a
+// shared block of zeros so that its offset stays in range. Returns the
+// number of doubles removed.
+int64_t compact_pool(Module& m);
+
 struct LoopTableOptions {
   // Largest total size of the tables, over every loop of the function.
   int64_t cap_bytes = int64_t{64} << 20;
@@ -154,8 +165,14 @@ struct LoopTableOptions {
   int64_t max_evals = int64_t{1} << 24;
 };
 
-// The per-trip data table pass on StanLIR, the static form of the loop
-// engine's probe (stanlir_lower_loop.hpp). In a For loop with constant
+// The per-trip data table pass on StanLIR: the compile-time probe of loops
+// with constant bounds. First, active-trip compaction: a For loop whose body
+// does all its work under one guard If, where the guard can only hold when
+// data-only values of the trip are nonzero and its else branch passes the
+// carried values through, runs only the trips where those values are
+// nonzero, in ascending order, reading the trip index from a table. It
+// applies when that skips at least half the trips; a loop with no active
+// trip runs zero times. Then the tables: in a For loop with constant
 // bounds, a scalar that depends only on the trip index, constants and data
 // (the Arg data that pass_const_fold_and_licm reads), and that takes more
 // than indexing to compute, is computed for every trip at compile time with
@@ -164,10 +181,24 @@ struct LoopTableOptions {
 // log density and its gradient do not change. A loop where any trip of the
 // data-only slice throws stays as it is, so it throws at run time; so does a
 // loop over LoopTableOptions' limits. Innermost loops go first. Not part of
-// run_stanlir_passes. Returns the number of values tabled.
+// run_stanlir_passes. Returns the number of values tabled plus the number
+// of loops compacted.
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);
+
+// Fast mode: a For loop with at most `max_trips` trips, whose bounds are
+// constants or scalar data, whose body calls a density and holds no loop, no
+// stateful kernel and no Rng, and whose trips hold at most `max_ops` ops in
+// all, is unrolled. Its trips then run every op in the same order, effects
+// included, so the values do not change; the later passes see one
+// straight-line copy per trip, so a branch on data folds and fast-mode CSE
+// merges the calls that repeat.
+// Returns the number of loops unrolled.
+int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
+                              const PassOptions& opt, int64_t max_trips = 32,
+                              int64_t max_ops = 4096,
+                              PassStats* stats = nullptr);
 
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
 // (already differentiated) are left alone.

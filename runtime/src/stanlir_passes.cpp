@@ -21,6 +21,7 @@
 // contributions in a different grouping. FpMode::Strict refuses such
 // rewrites for parameter-dependent F64 values; Default and Fast allow them.
 #include <stanli/dense_blas.hpp>
+#include <stanli/optable.hpp>
 #include <stanli/stanlir_passes.hpp>
 
 #include <algorithm>
@@ -2411,6 +2412,52 @@ bool table_cheap(const Op& op) {
   }
 }
 
+// The data-only slice of a loop body: the ops of `body`'s own region whose
+// operands are the trip index `iv`, constants and data, in order. kind[v] is
+// 1 for a value that is the same at every trip (constants, data) and 2 for
+// one that depends on the trip. Values defined outside the body count only
+// when a Const or a data Arg defines them; those defining ops are `sources`.
+struct DataSlice {
+  vector<uint8_t> kind;
+  vector<uint32_t> sources;
+  vector<uint32_t> cone;
+};
+
+DataSlice data_slice(const Module& m, const FnInfo& I, uint32_t body,
+                     ValueId iv, const double* data, int64_t data_size) {
+  DataSlice ds;
+  ds.kind.assign(m.types.size(), 0);
+  std::unordered_set<uint32_t> source_set;
+  ds.kind[iv.v] = 2;
+  const auto outside = [&](ValueId v) -> uint8_t {
+    const uint32_t d = I.def(v);
+    if (d == kNone || I.within(I.op_region[d], body)) return 0;
+    const Op& op = m.ops[d];
+    const bool ok =
+        op.kind == OpKind::Const || (op.kind == OpKind::Arg && data &&
+                                     (int64_t)op.aux + len(m, v) <= data_size);
+    if (!ok) return 0;
+    if (source_set.insert(d).second) ds.sources.push_back(d);
+    return 1;
+  };
+  for (uint32_t oi : m.regions[body].ops) {
+    const Op& op = m.ops[oi];
+    if (op.n_regions != 0 || op.kind == OpKind::Yield ||
+        (op.kind != OpKind::CheckIndex && !pure_kind(m, op)))
+      continue;
+    uint8_t k = 1;
+    for (int j = 0; j < op.n_in && k; ++j) {
+      const ValueId v = m.in(op, j);
+      const uint8_t kv = ds.kind[v.v] ? ds.kind[v.v] : outside(v);
+      k = kv ? std::max(k, kv) : 0;
+    }
+    if (!k) continue;
+    for (int j = 0; j < op.n_out; ++j) ds.kind[m.out(op, j).v] = k;
+    ds.cone.push_back(oi);
+  }
+  return ds;
+}
+
 // One For loop's tables; returns the number of values tabled.
 int table_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
                const PassOptions& opt, int64_t* cap_doubles, int64_t cap_evals,
@@ -2431,40 +2478,10 @@ int table_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
     data_size = (int64_t)m.data_pool.size();
   }
 
-  // 1: the same at every trip (constants, data); 2: data that depends on
-  // the trip. Values defined outside the body count only when a Const or a
-  // data Arg defines them.
-  vector<uint8_t> kind(m.types.size(), 0);
-  vector<uint32_t> sources;
-  std::unordered_set<uint32_t> source_set;
-  kind[iv.v] = 2;
-  const auto outside = [&](ValueId v) -> uint8_t {
-    const uint32_t d = I.def(v);
-    if (d == kNone || I.within(I.op_region[d], body)) return 0;
-    const Op& op = m.ops[d];
-    const bool ok =
-        op.kind == OpKind::Const || (op.kind == OpKind::Arg && data &&
-                                     (int64_t)op.aux + len(m, v) <= data_size);
-    if (!ok) return 0;
-    if (source_set.insert(d).second) sources.push_back(d);
-    return 1;
-  };
-  vector<uint32_t> cone;  // data-only ops of the body, in order
-  for (uint32_t oi : R.ops) {
-    const Op& op = m.ops[oi];
-    if (op.n_regions != 0 || op.kind == OpKind::Yield ||
-        (op.kind != OpKind::CheckIndex && !pure_kind(m, op)))
-      continue;
-    uint8_t k = 1;
-    for (int j = 0; j < op.n_in && k; ++j) {
-      const ValueId v = m.in(op, j);
-      const uint8_t kv = kind[v.v] ? kind[v.v] : outside(v);
-      k = kv ? std::max(k, kv) : 0;
-    }
-    if (!k) continue;
-    for (int j = 0; j < op.n_out; ++j) kind[m.out(op, j).v] = k;
-    cone.push_back(oi);
-  }
+  DataSlice ds = data_slice(m, I, body, iv, data, data_size);
+  vector<uint8_t>& kind = ds.kind;
+  vector<uint32_t>& sources = ds.sources;
+  vector<uint32_t>& cone = ds.cone;
   // The values that the trip's other work reads: a scalar that depends on
   // the trip and is computed by more than indexing.
   const auto body_def = [&](ValueId v) {
@@ -2571,6 +2588,353 @@ int table_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
   return (int)tabled.size();
 }
 
+// Active-trip compaction: a For loop with constant bounds that does all its
+// work under guards runs only the trips where the guards can hold.
+//
+// The guards form a chain. At level 0 the region is the loop body; at each
+// level the region ends with an If G and a Yield. Every carried value that
+// the region yields is either the value carried in or an output of G whose
+// else branch yields the value carried in (G's else branch holds nothing
+// but its Yield). Level l + 1 is G_l's then branch, while the same holds
+// there. The ops before G at each level ("pre-ops") either belong to the
+// probe, or are pure and cannot throw. A trip on which some G_l condition is
+// false therefore leaves every carried value as it was and has no effect.
+//
+// The probe is the slice of pre-ops whose operands are the trip index,
+// constants, data, and with `outer` also the trip index of the enclosing
+// For loop, which must have constant bounds too. An If that holds only pure
+// ops belongs to it when all it reads does. `necessary` collects probed
+// values that must all be nonzero for some G_l condition to hold (the
+// condition itself, through Cmp Ne 0, Cast, and an If or Select whose other
+// side is 0). The probe runs at compile time at every trip (every pair of
+// trips with `outer`); one that throws leaves the loop alone. An If before G
+// that the probe does not cover, and that may throw or has an effect, is
+// allowed only when its condition is the single necessary value, since a
+// skipped trip then takes its else branch, which must be safe.
+//
+// The loop then iterates over the trips where every necessary value is
+// nonzero, in ascending order, and reads its trip index from a table; with
+// `outer`, a second table gives each outer trip's range of the first. Those
+// trips run the original body, so values and their order of evaluation do
+// not change. With no active trip the loop runs zero times. Only a loop
+// that skips at least half its trips changes. Returns 1 when it changes.
+int compact_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
+                 const PassOptions& opt, int64_t* cap_doubles,
+                 int64_t cap_evals, bool outer, PassStats* st) {
+  const FnInfo I = analyze(m, fn_idx);
+  const Op fo = m.ops[for_oi];
+  if (fo.law != 0) return 0;
+  int64_t lo = 0, hi = 0;
+  if (!for_bounds(m, I, fo, &lo, &hi) || hi <= lo) return 0;
+  const int64_t T = hi - lo + 1;
+  const uint32_t body = fo.first_region;
+  const size_t n_carried =
+      m.regions[body].args.empty() ? 0 : m.regions[body].args.size() - 1;
+  if (m.regions[body].args.empty() || m.regions[body].ops.size() < 2 ||
+      m.type(m.regions[body].args[0]).elem != Elem::I32 ||
+      fo.n_in != 2 + n_carried)
+    return 0;
+  const ValueId iv = m.regions[body].args[0];
+  const vector<ValueId> carried(m.regions[body].args.begin() + 1,
+                                m.regions[body].args.end());
+
+  // The enclosing For loop, when the probe also runs over its trips.
+  ValueId oiv;
+  int64_t olo = 0, ohi = 0;
+  if (outer) {
+    uint32_t r = I.op_region[for_oi];
+    uint32_t outer_oi = kNone;
+    while (r != kNone && I.region_owner[r] != kNone) {
+      const uint32_t owner = I.region_owner[r];
+      if (m.ops[owner].kind == OpKind::For) {
+        outer_oi = owner;
+        break;
+      }
+      if (m.ops[owner].kind != OpKind::If) return 0;
+      r = I.op_region[owner];
+    }
+    if (outer_oi == kNone) return 0;
+    const Op& of = m.ops[outer_oi];
+    if (of.law != 0 || !for_bounds(m, I, of, &olo, &ohi) || ohi < olo ||
+        m.regions[of.first_region].args.empty())
+      return 0;
+    oiv = m.regions[of.first_region].args[0];
+    if (m.type(oiv).elem != Elem::I32) return 0;
+  }
+  const int64_t TO = outer ? ohi - olo + 1 : 1;
+
+  const double* data = opt.data_ptr;
+  int64_t data_size = opt.data_size;
+  if (!data && !m.data_pool.empty()) {
+    data = m.data_pool.data();
+    data_size = (int64_t)m.data_pool.size();
+  }
+  vector<uint8_t> known(m.types.size(), 0);
+  known[iv.v] = 1;
+  if (outer) known[oiv.v] = 1;
+  vector<uint32_t> sources, probe;
+  std::unordered_set<uint32_t> source_set;
+  const auto is_known = [&](ValueId v) {
+    if (known[v.v]) return true;
+    const uint32_t d = I.def(v);
+    if (d == kNone || I.within(I.op_region[d], body)) return false;
+    const Op& op = m.ops[d];
+    if (!(op.kind == OpKind::Const ||
+          (op.kind == OpKind::Arg && data &&
+           (int64_t)op.aux + len(m, v) <= data_size)))
+      return false;
+    if (source_set.insert(d).second) sources.push_back(d);
+    known[v.v] = 1;
+    return true;
+  };
+  // An If whose branches hold only pure ops, index checks and such Ifs: the
+  // probe may run it, and a check that fails stops the compaction.
+  std::function<bool(const Op&)> probe_subtree = [&](const Op& op) {
+    if (op.kind != OpKind::If || (op.flags & kEffect)) return false;
+    for (int k = 0; k < op.n_regions; ++k)
+      for (uint32_t x : m.region(op, k).ops) {
+        const Op& e = m.ops[x];
+        if (e.kind == OpKind::Yield || e.kind == OpKind::CheckIndex) continue;
+        if (e.n_regions ? !probe_subtree(e) : !pure_kind(m, e)) return false;
+      }
+    return true;
+  };
+  const auto include = [&](uint32_t oi) {
+    const Op& op = m.ops[oi];
+    if (op.n_regions == 0) {
+      if (op.kind == OpKind::Yield ||
+          (op.kind != OpKind::CheckIndex && !pure_kind(m, op)))
+        return false;
+      for (int j = 0; j < op.n_in; ++j)
+        if (!is_known(m.in(op, j))) return false;
+    } else {
+      if (op.kind != OpKind::If || !probe_subtree(op)) return false;
+      for (ValueId v : all_reads(m, op))
+        if (!is_known(v)) return false;
+    }
+    for (int j = 0; j < op.n_out; ++j) known[m.out(op, j).v] = 1;
+    probe.push_back(oi);
+    return true;
+  };
+  const auto safe = [&](const Op& op) {
+    // A Cast of an integer or a boolean cannot throw, whatever its flags.
+    if (op.kind == OpKind::Cast && !(op.flags & kEffect) &&
+        m.type(m.in(op, 0)).elem != Elem::F64)
+      return true;
+    if (op.flags & (kMayThrow | kEffect)) return false;
+    if (is_control(op.kind))
+      return op.kind == OpKind::If && pure_subtree(m, op, false);
+    return pure_kind(m, op);
+  };
+
+  // Data-only scalars that are all nonzero whenever `v` is nonzero.
+  vector<ValueId> necessary;
+  std::function<void(ValueId, int)> collect = [&](ValueId v, int depth) {
+    if (depth > 16 || len(m, v) != 1) return;
+    if (known[v.v]) {
+      if (I.def(v) != kNone && !I.within(I.op_region[I.def(v)], body)) return;
+      necessary.push_back(v);
+      return;
+    }
+    const uint32_t d = I.def(v);
+    if (d == kNone || !I.within(I.op_region[d], body)) return;
+    const Op& op = m.ops[d];
+    switch (op.kind) {
+      case OpKind::Cast:
+        collect(m.in(op, 0), depth + 1);
+        return;
+      case OpKind::Cmp:
+        if ((CmpOp)op.sub != CmpOp::Ne) return;
+        if (const_all(m, I, m.in(op, 1), 0.0))
+          collect(m.in(op, 0), depth + 1);
+        else if (const_all(m, I, m.in(op, 0), 0.0))
+          collect(m.in(op, 1), depth + 1);
+        return;
+      case OpKind::Select:
+        if (const_all(m, I, m.in(op, 2), 0.0)) collect(m.in(op, 0), depth + 1);
+        return;
+      case OpKind::If: {
+        int k = 0;
+        while (k < op.n_out && m.out(op, k) != v) ++k;
+        const Op& ey = m.ops[m.region(op, 1).ops.back()];
+        if (k < op.n_out && ey.kind == OpKind::Yield && ey.n_in == op.n_out &&
+            const_all(m, I, m.in(ey, k), 0.0))
+          collect(m.in(op, 0), depth + 1);
+        return;
+      }
+      default:
+        return;
+    }
+  };
+
+  // Walk the guard chain.
+  vector<ValueId> conditional;  // conditions of the unprobed Ifs
+  vector<int> pos(n_carried);
+  for (size_t j = 0; j < n_carried; ++j) pos[j] = (int)j;
+  uint32_t reg = body;
+  for (int level = 0;; ++level) {
+    const vector<uint32_t> ops = m.regions[reg].ops;
+    if (ops.size() < 2) break;
+    const Op& y = m.ops[ops.back()];
+    const Op& g = m.ops[ops[ops.size() - 2]];
+    if (y.kind != OpKind::Yield || g.kind != OpKind::If || g.n_regions != 2)
+      break;
+    const vector<uint32_t>& els = m.region(g, 1).ops;
+    if (els.size() != 1 || m.ops[els[0]].kind != OpKind::Yield ||
+        m.ops[els[0]].n_in != g.n_out)
+      break;
+    const Op& ey = m.ops[els[0]];
+    vector<int> next(n_carried, -1);
+    bool ok = true;
+    for (size_t j = 0; j < n_carried && ok; ++j) {
+      if (pos[j] < 0) continue;
+      if (pos[j] >= y.n_in) {
+        ok = false;
+        break;
+      }
+      const ValueId yv = m.in(y, pos[j]);
+      if (yv == carried[j]) continue;
+      int k = 0;
+      while (k < g.n_out && m.out(g, k) != yv) ++k;
+      if (k == g.n_out || m.in(ey, k) != carried[j]) ok = false;
+      next[j] = k;
+    }
+    if (!ok) break;
+    // The pre-ops of this level.
+    const size_t probed = probe.size();
+    const size_t had_conditional = conditional.size();
+    for (size_t p = 0; p + 2 < ops.size() && ok; ++p) {
+      const uint32_t oi = ops[p];
+      if (include(oi) || safe(m.ops[oi])) continue;
+      const Op& op = m.ops[oi];
+      if (op.kind == OpKind::If) {
+        bool else_safe = true;
+        for (uint32_t x : m.region(op, 1).ops)
+          if (m.ops[x].kind != OpKind::Yield && !safe(m.ops[x]))
+            else_safe = false;
+        if (else_safe) {
+          conditional.push_back(m.in(op, 0));
+          continue;
+        }
+      }
+      ok = false;
+    }
+    if (!ok) {
+      // This level's pre-ops run only when the earlier guards hold.
+      for (size_t p = probed; p < probe.size(); ++p)
+        for (int j = 0; j < m.ops[probe[p]].n_out; ++j)
+          known[m.out(m.ops[probe[p]], j).v] = 0;
+      probe.resize(probed);
+      conditional.resize(had_conditional);
+      break;
+    }
+    collect(m.in(g, 0), 0);
+    pos = next;
+    reg = g.first_region;
+  }
+  if (necessary.empty()) return 0;
+  for (ValueId c : conditional)
+    if (necessary.size() != 1 || c != necessary[0]) return 0;
+  if (T * TO * (int64_t)(probe.size() + sources.size() + 2) > cap_evals)
+    return 0;
+
+  // The probe at every trip, with the indices as constants.
+  vector<int32_t> active;
+  vector<int32_t> start;  // with `outer`: per outer trip, into active
+  {
+    const double first = (double)lo;
+    const uint32_t iv_op = const_op_for(m, iv, &first);
+    const uint32_t iv_at = m.ops[iv_op].aux;
+    vector<uint32_t> run{iv_op};
+    uint32_t oiv_at = 0;
+    if (outer) {
+      const double ofirst = (double)olo;
+      const uint32_t oiv_op = const_op_for(m, oiv, &ofirst);
+      oiv_at = m.ops[oiv_op].aux;
+      run.push_back(oiv_op);
+    }
+    run.insert(run.end(), sources.begin(), sources.end());
+    run.insert(run.end(), probe.begin(), probe.end());
+    FoldEvaluator ev(m, data);
+    for (int64_t w = 0; w < TO; ++w) {
+      if (outer) {
+        m.pool[oiv_at] = (double)(olo + w);
+        start.push_back((int32_t)active.size());
+      }
+      for (int64_t t = 0; t < T; ++t) {
+        m.pool[iv_at] = (double)(lo + t);
+        // A trip that throws keeps the loop as it is: it throws at run time.
+        if (!ev.run(run)) return 0;
+        bool on = true;
+        for (ValueId v : necessary) on = on && ev.value(v)[0] != 0.0;
+        if (on) active.push_back((int32_t)(lo + t));
+      }
+    }
+    if (outer) start.push_back((int32_t)active.size());
+  }
+  // Worth an indirection only when it skips at least half the trips.
+  if ((int64_t)active.size() * 2 > T * TO) return 0;
+  if ((int64_t)(active.size() + start.size()) > *cap_doubles) return 0;
+  *cap_doubles -= (int64_t)(active.size() + start.size());
+
+  // For idx in first .. last { iv = active[idx]; body }.
+  const uint32_t parent = I.op_region[for_oi];
+  vector<uint32_t> before;
+  const Type tb = m.type(m.in(fo, 0));
+  Type ti = m.type(iv);
+  ti.flags = 0;
+  const auto table_of = [&](const vector<int32_t>& v) {
+    vector<double> x(v.begin(), v.end());
+    if (x.empty()) x.push_back((double)lo);
+    Type tt = Type::vec((int32_t)x.size());
+    tt.elem = m.type(iv).elem;
+    const auto c = new_const(m, tt, x.data());
+    before.push_back(c.first);
+    return c.second;
+  };
+  ValueId first, last;
+  if (!outer) {
+    const double zero = 0.0, end = (double)active.size() - 1.0;
+    const auto c_lo = new_const(m, tb, &zero);
+    const auto c_hi = new_const(m, tb, &end);
+    before.push_back(c_lo.first);
+    before.push_back(c_hi.first);
+    first = c_lo.second;
+    last = c_hi.second;
+  } else {
+    // first = start[w - olo], last = start[w - olo + 1] - 1.
+    const ValueId starts = table_of(start);
+    const double one = 1.0, base = (double)olo;
+    const auto c_one = new_const(m, ti, &one);
+    const auto c_base = new_const(m, ti, &base);
+    before.push_back(c_one.first);
+    before.push_back(c_base.first);
+    const ValueId w = add_value(m, ti), w1 = add_value(m, ti);
+    before.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                            {oiv, c_base.second}, {w}));
+    before.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                            {w, c_one.second}, {w1}));
+    first = add_value(m, ti);
+    const ValueId end = add_value(m, ti);
+    last = add_value(m, ti);
+    before.push_back(add_op(m, OpKind::Extract, 0, {starts, w}, {first}));
+    before.push_back(add_op(m, OpKind::Extract, 0, {starts, w1}, {end}));
+    before.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                            {end, c_one.second}, {last}));
+  }
+  const ValueId trips = table_of(active);
+  const ValueId idx = add_value(m, ti);
+  const uint32_t read = add_op(m, OpKind::Extract, 0, {trips, idx}, {iv});
+  m.regions[body].ops.insert(m.regions[body].ops.begin(), read);
+  m.regions[body].args[0] = idx;
+  m.operands[m.ops[for_oi].first_in + 0] = first;
+  m.operands[m.ops[for_oi].first_in + 1] = last;
+  vector<uint32_t>& pops = m.regions[parent].ops;
+  pops.insert(pops.begin() + I.op_pos[for_oi], before.begin(), before.end());
+  if (st) ++st->compacted_loops;
+  return 1;
+}
+
 }  // namespace
 
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
@@ -2584,13 +2948,64 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
     if (m.ops[oi].kind == OpKind::For && !(m.ops[oi].law & kForReverse))
       loops.push_back(oi);
   int64_t budget = topt.cap_bytes / (int64_t)sizeof(double);
+  // Compaction first, innermost loops first: a compacted loop's tables then
+  // hold only its active trips.
+  int compacted = 0;
+  for (auto it = loops.rbegin(); it != loops.rend(); ++it)
+    for (bool outer : {false, true})
+      if (compact_loop(m, fn_idx, *it, opt, &budget, topt.max_evals, outer,
+                       stats)) {
+        ++compacted;
+        break;
+      }
   for (auto it = loops.rbegin(); it != loops.rend(); ++it)
     total += table_loop(m, fn_idx, *it, opt, &budget, topt.max_evals, stats);
+  total += compacted;
   if (total) {
     const int removed = dead_code(m, fn_idx);
     if (stats) stats->ops_removed += removed;
   }
   return total;
+}
+
+int64_t compact_pool(Module& m) {
+  vector<uint8_t> reached(m.ops.size(), 0);
+  for (const Function& f : m.functions)
+    if (f.body != kNone)
+      walk_regions(m, f.body, [&](uint32_t r) {
+        for (uint32_t oi : m.regions[r].ops) reached[oi] = 1;
+      });
+  vector<double> pool;
+  std::map<std::pair<uint32_t, int64_t>, uint32_t> moved;
+  int64_t dead_len = 0;
+  for (size_t oi = 0; oi < m.ops.size(); ++oi) {
+    const Op& op = m.ops[oi];
+    if (op.kind != OpKind::Const || op.n_out != 1) continue;
+    const int64_t n = m.type(m.out(op)).size();
+    if (!reached[oi]) {
+      dead_len = std::max(dead_len, n);
+      continue;
+    }
+    if ((int64_t)op.aux + n > (int64_t)m.pool.size()) return 0;
+    const auto key = std::make_pair(op.aux, n);
+    if (moved.count(key)) continue;
+    moved[key] = (uint32_t)pool.size();
+    pool.insert(pool.end(), m.pool.begin() + op.aux,
+                m.pool.begin() + op.aux + n);
+  }
+  const int64_t zeros_at = (int64_t)pool.size();
+  if ((int64_t)m.pool.size() <= zeros_at + dead_len) return 0;
+  pool.resize((size_t)(zeros_at + dead_len), 0.0);
+  for (size_t oi = 0; oi < m.ops.size(); ++oi) {
+    Op& op = m.ops[oi];
+    if (op.kind != OpKind::Const || op.n_out != 1) continue;
+    op.aux = reached[oi] ? moved.at({op.aux, m.type(m.out(op)).size()})
+                         : (uint32_t)zeros_at;
+  }
+  const int64_t removed = (int64_t)m.pool.size() - (int64_t)pool.size();
+  m.pool = std::move(pool);
+  m.pool.shrink_to_fit();
+  return removed;
 }
 
 void pass_cse(Module& m, uint32_t fn_idx, const PassOptions& opt,
@@ -3056,6 +3471,162 @@ void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Unrolling small density loops (fast mode)
+
+namespace {
+
+// Copies region `src` into the empty region `dst`: new values for its
+// arguments and every op's outputs, new regions for nested ops, and a new
+// site for each kernel call. Values defined outside `src` stay as they are.
+void clone_region(Module& m, uint32_t src, uint32_t dst,
+                  std::unordered_map<uint32_t, ValueId>& vmap) {
+  const auto map = [&](ValueId v) {
+    const auto it = vmap.find(v.v);
+    return it == vmap.end() ? v : it->second;
+  };
+  for (ValueId a : m.regions[src].args) {
+    const ValueId na = add_value(m, m.type(a));
+    vmap[a.v] = na;
+    m.regions[dst].args.push_back(na);
+  }
+  const vector<uint32_t> ops = m.regions[src].ops;
+  for (uint32_t oi : ops) {
+    const Op op = m.ops[oi];
+    vector<ValueId> ins, outs;
+    for (int k = 0; k < op.n_in; ++k) ins.push_back(map(m.in(op, k)));
+    for (int k = 0; k < op.n_out; ++k) {
+      const ValueId y = m.out(op, k);
+      const ValueId ny = add_value(m, m.type(y));
+      vmap[y.v] = ny;
+      outs.push_back(ny);
+    }
+    uint32_t aux = op.aux;
+    if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng) {
+      m.sites.push_back(m.sites[op.aux]);
+      aux = (uint32_t)m.sites.size() - 1;
+    }
+    uint32_t first_region = 0;
+    if (op.n_regions) {
+      first_region = (uint32_t)m.regions.size();
+      m.regions.resize(m.regions.size() + op.n_regions);
+      for (uint16_t k = 0; k < op.n_regions; ++k)
+        clone_region(m, op.first_region + k, first_region + k, vmap);
+    }
+    const uint32_t no =
+        add_op(m, op.kind, op.sub, ins, outs, aux, op.law, op.flags);
+    m.ops[no].n_regions = op.n_regions;
+    m.ops[no].first_region = first_region;
+    m.regions[dst].ops.push_back(no);
+  }
+}
+
+}  // namespace
+
+int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
+                              const PassOptions& opt, int64_t max_trips,
+                              int64_t max_ops, PassStats* stats) {
+  const double* data = opt.data_ptr;
+  int64_t data_size = opt.data_size;
+  if (!data && !m.data_pool.empty()) {
+    data = m.data_pool.data();
+    data_size = (int64_t)m.data_pool.size();
+  }
+  // A bound that a Const or a scalar data Arg defines.
+  const auto bounds = [&](const FnInfo& I, const Op& op, int64_t* lo,
+                          int64_t* hi) {
+    int64_t b[2];
+    for (int k = 0; k < 2; ++k) {
+      const ValueId v = m.in(op, k);
+      double x;
+      const uint32_t d = I.def(v);
+      if (const_scalar(m, I, v, &x)) {
+      } else if (d != kNone && m.ops[d].kind == OpKind::Arg && data &&
+                 len(m, v) == 1 && (int64_t)m.ops[d].aux < data_size) {
+        x = data[m.ops[d].aux];
+      } else {
+        return false;
+      }
+      if (x != std::trunc(x) || !fits_i32((int64_t)x)) return false;
+      b[k] = (int64_t)x;
+    }
+    *lo = b[0];
+    *hi = b[1];
+    return true;
+  };
+  const FnInfo I = analyze(m, fn_idx);
+  vector<uint32_t> loops;
+  for (uint32_t oi : I.ops) {
+    const Op& op = m.ops[oi];
+    int64_t lo = 0, hi = 0;
+    if (op.kind != OpKind::For || op.law != 0 || op.n_regions != 1 ||
+        !bounds(I, op, &lo, &hi) || hi <= lo || hi - lo + 1 > max_trips)
+      continue;
+    const Region& body = m.region(op, 0);
+    if (body.args.empty() || (size_t)op.n_in != body.args.size() + 1) continue;
+    bool ok = true, density = false;
+    int64_t n_ops = 0;
+    walk_region(m, op.first_region, [&](uint32_t x, uint32_t) {
+      const Op& e = m.ops[x];
+      ++n_ops;
+      // The copies run every op in its original order, effects included;
+      // a kernel with state keeps it per site, so its copies would not
+      // share it.
+      if (is_loop(e.kind) || stateful_kernel(m, e) || e.kind == OpKind::Rng)
+        ok = false;
+      if (e.kind == OpKind::CallKernel &&
+          has_op_trait(m.sites[e.aux].opcode, op_trait::kRerollAnyDensity))
+        density = true;
+    });
+    if (ok && density && n_ops * (hi - lo + 1) <= max_ops) loops.push_back(oi);
+  }
+  int unrolled = 0;
+  for (uint32_t oi : loops) {
+    // Trips lo .. hi - 1 become one-trip copies before the loop, each fed by
+    // the one before; the loop itself keeps trip hi. pass_dce_and_cleanup
+    // then inlines every one-trip loop.
+    const FnInfo J = analyze(m, fn_idx);
+    int64_t lo = 0, hi = 0;
+    if (!bounds(J, m.ops[oi], &lo, &hi)) continue;
+    const uint32_t parent = J.op_region[oi];
+    const Type tb = m.type(m.in(m.ops[oi], 0));
+    vector<ValueId> carried;
+    for (int k = 2; k < m.ops[oi].n_in; ++k)
+      carried.push_back(m.in(m.ops[oi], k));
+    vector<uint32_t> before;
+    for (int64_t t = lo; t < hi; ++t) {
+      const double x = (double)t;
+      const auto c = new_const(m, tb, &x);
+      before.push_back(c.first);
+      std::unordered_map<uint32_t, ValueId> vmap;
+      const uint32_t r = (uint32_t)m.regions.size();
+      m.regions.emplace_back();
+      clone_region(m, m.ops[oi].first_region, r, vmap);
+      vector<ValueId> ins{c.second, c.second};
+      ins.insert(ins.end(), carried.begin(), carried.end());
+      vector<ValueId> outs;
+      for (int k = 0; k < m.ops[oi].n_out; ++k)
+        outs.push_back(add_value(m, m.type(m.out(m.ops[oi], k))));
+      const uint32_t f = add_op(m, OpKind::For, 0, ins, outs);
+      m.ops[f].n_regions = 1;
+      m.ops[f].first_region = r;
+      before.push_back(f);
+      carried = outs;
+    }
+    const double last = (double)hi;
+    const auto c = new_const(m, tb, &last);
+    before.push_back(c.first);
+    vector<ValueId> ins{c.second, c.second};
+    ins.insert(ins.end(), carried.begin(), carried.end());
+    set_ins(m, oi, ins);
+    vector<uint32_t>& pops = m.regions[parent].ops;
+    pops.insert(pops.begin() + J.op_pos[oi], before.begin(), before.end());
+    ++unrolled;
+  }
+  if (unrolled) pass_dce_and_cleanup(m, fn_idx, stats);
+  return unrolled;
+}
+
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
                              const PassOptions& opt) {
   PassStats st;
@@ -3079,6 +3650,13 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
     if (opt.cse) pass_cse(m, fn_idx, opt, &st);
     if (std::memcmp(&before, &st, sizeof st) == 0) break;
+  }
+  // Fast mode: CSE can make TargetAdds of one value out of TargetAdds of
+  // different ones (the copies of an unrolled loop), which merge now.
+  if (opt.target_sums && role == FunctionRole::LogProb &&
+      opt.fp_mode == FpMode::Fast) {
+    pass_split_target_sums(m, fn_idx, opt, &st);
+    if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
   }
   if (opt.gp_cov_fusion) pass_fuse_gp_diagonal_updates(m, fn_idx, &st);
   if (opt.eigen_share) pass_eigen_share(m, fn_idx, &st);

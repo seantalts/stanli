@@ -1463,6 +1463,147 @@ void test_loop_data_tables() {
   expect_count("active", pass_loop_data_tables(pa.m, pa.fn, PassOptions{}), 0);
 }
 
+// ---------------------------------------------------------------------------
+// Active-trip compaction
+
+// for (i in 1:20) if (y[i] != 0) acc += log(th * i) * y[i]; with an optional
+// print before the guard, and an optional index check of J[i] that some trip
+// fails.
+Prog compaction_program(const std::vector<double>& y, bool print,
+                        bool bad_index) {
+  std::vector<double> data = y;
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId yv = b.data(Type::vec(20), 0);
+        std::vector<int32_t> j(20, 1);
+        if (bad_index) j[7] = 40;
+        const ValueId J = b.constant_ivec(j);
+        const auto acc = b.for_loop(
+            i32(b, 1), i32(b, 20), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId i0 = b.binary(BinaryOp::ISub, i, i32(b, 1));
+              if (print) b.print("trip", {i});
+              if (bad_index) b.check_index(b.extract(J, {i0}), 20);
+              const ValueId yi = b.extract(yv, {i0});
+              const ValueId on = b.cmp(CmpOp::Ne, yi, b.constant(0.0));
+              return b.if_else(
+                  on,
+                  [&] {
+                    const ValueId l = b.unary(
+                        UnaryOp::Log, mul(b, th, b.cast(CastOp::ToF64, i)));
+                    return std::vector<ValueId>{add(b, c[0], mul(b, l, yi))};
+                  },
+                  [&] { return std::vector<ValueId>{c[0]}; });
+            });
+        b.target_add(acc[0]);
+      },
+      data);
+}
+
+// for (w in 1:4) { done = 0; for (r in 1:20) if (done == 0) if (key[r] == w)
+// { acc += th * r; done = 1; } }: the inner guard depends on the outer trip.
+Prog keyed_program() {
+  std::vector<double> key(20, 0.0);
+  key[2] = 1;
+  key[5] = 3;
+  key[11] = 1;
+  key[17] = 4;
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId kv = b.data(Type::vec(20), 0);
+        const auto outer = b.for_loop(
+            i32(b, 1), i32(b, 4), {b.constant(0.0)},
+            [&](ValueId w, const std::vector<ValueId>& oc) {
+              const auto inner = b.for_loop(
+                  i32(b, 1), i32(b, 20), {oc[0], i32(b, 0)},
+                  [&](ValueId r, const std::vector<ValueId>& c) {
+                    const ValueId fresh = b.cmp(CmpOp::Eq, c[1], i32(b, 0));
+                    return b.if_else(
+                        fresh,
+                        [&] {
+                          const ValueId kr = b.extract(
+                              kv, {b.binary(BinaryOp::ISub, r, i32(b, 1))});
+                          const ValueId hit =
+                              b.cmp(CmpOp::Eq, kr, b.cast(CastOp::ToF64, w));
+                          return b.if_else(
+                              hit,
+                              [&] {
+                                const ValueId t =
+                                    mul(b, th, b.cast(CastOp::ToF64, r));
+                                return std::vector<ValueId>{add(b, c[0], t),
+                                                            i32(b, 1)};
+                              },
+                              [&] { return std::vector<ValueId>{c[0], c[1]}; });
+                        },
+                        [&] { return std::vector<ValueId>{c[0], c[1]}; });
+                  });
+              return std::vector<ValueId>{inner[0]};
+            });
+        b.target_add(outer[0]);
+      },
+      key);
+}
+
+void test_loop_compaction() {
+  std::vector<double> sparse(20, 0.0);
+  sparse[3] = 2.0;
+  sparse[14] = 0.5;
+  sparse[19] = 1.0;
+  const std::vector<std::vector<double>> points{{0.3}, {1.7}, {-0.2}, {kNaN}};
+
+  const Prog before = compaction_program(sparse, false, false);
+  Prog p = before;
+  PassStats st;
+  pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, &st);
+  expect_count("compacted", st.compacted_loops, 1);
+  check_parity("compaction", before, p, points);
+
+  // No active trip: the loop runs zero times.
+  const Prog none =
+      compaction_program(std::vector<double>(20, 0.0), false, false);
+  Prog pn = none;
+  PassStats sn;
+  pass_loop_data_tables(pn.m, pn.fn, PassOptions{}, {}, &sn);
+  expect_count("zero active trips: compacted", sn.compacted_loops, 1);
+  check_parity("compaction, zero active trips", none, pn, points);
+
+  // Every trip active: nothing to skip.
+  const Prog full =
+      compaction_program(std::vector<double>(20, 1.0), false, false);
+  Prog pf = full;
+  PassStats sf;
+  pass_loop_data_tables(pf.m, pf.fn, PassOptions{}, {}, &sf);
+  expect_count("all active: kept", sf.compacted_loops, 0);
+
+  // A print before the guard runs on every trip: the loop stays.
+  const Prog printing = compaction_program(sparse, true, false);
+  Prog pp = printing;
+  PassStats sp;
+  pass_loop_data_tables(pp.m, pp.fn, PassOptions{}, {}, &sp);
+  expect_count("effect outside the guard: kept", sp.compacted_loops, 0);
+  check_parity("compaction, effect outside the guard", printing, pp, points);
+
+  // A trip whose index check fails: the probe throws and the loop stays, so
+  // it still throws at run time.
+  const Prog bad = compaction_program(sparse, false, true);
+  Prog pb = bad;
+  PassStats sb;
+  pass_loop_data_tables(pb.m, pb.fn, PassOptions{}, {}, &sb);
+  expect_count("throwing probe: kept", sb.compacted_loops, 0);
+  check_parity("compaction, throwing probe", bad, pb, points);
+
+  // The inner guard depends on the outer trip: one range of the trip table
+  // per outer trip.
+  const Prog keyed = keyed_program();
+  Prog pk = keyed;
+  PassStats sk;
+  pass_loop_data_tables(pk.m, pk.fn, PassOptions{}, {}, &sk);
+  expect_count("keyed: compacted", sk.compacted_loops, 1);
+  check_parity("compaction, keyed by the outer trip", keyed, pk, points);
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -1479,6 +1620,7 @@ int main() {
       {"vectorize_for_interp", test_vectorize_for_interp},
       {"full_pipeline_complex_model", test_full_pipeline_complex_model},
       {"loop_data_tables", test_loop_data_tables},
+      {"loop_compaction", test_loop_compaction},
   };
   for (const auto& c : cases) {
     const int before = failures;
