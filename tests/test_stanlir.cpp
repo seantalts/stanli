@@ -1453,6 +1453,119 @@ void test_unit_seed_marking() {
 }
 
 // ---------------------------------------------------------------------------
+// 10b. The summed density pullback runs inline, without a kernel call.
+
+int count_call(const Module& m, uint32_t region, KernelCall sub) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == OpKind::CallKernel && op.sub == (uint16_t)sub) ++n;
+    for (int r = 0; r < op.n_regions; ++r)
+      n += count_call(m, op.first_region + (uint32_t)r, sub);
+  }
+  return n;
+}
+
+ValueId normal_site(Builder& b, const std::vector<ValueId>& ins, uint8_t active,
+                    uint8_t adjoint_mask = 0) {
+  std::vector<int64_t> lens;
+  for (ValueId v : ins) lens.push_back(b.module().type(v).size());
+  KernelSite s;
+  if (!bind_kernel_site(OP_NORMAL_LPDF,
+                        DensityMode{active, false, false}.byte(), lens, 1, {},
+                        nullptr, &s))
+    throw std::logic_error("no normal_lpdf kernel");
+  s.adjoint_mask = adjoint_mask ? adjoint_mask : active;
+  return b.call_kernel(b.add_site(std::move(s)), ins, {Type::scalar()})[0];
+}
+
+void test_density_pullback_inline() {
+  const std::vector<double> yv = {0.3, -1.1, 2.0};
+  const std::vector<double> x = {0.9, -0.4, 1.3, 0.4};  // th[3], ls
+  const double half_log_2pi = 0.5 * std::log(2 * M_PI);
+  // The log density and its gradient, by hand. The fourth term's sigma is
+  // a parameter that its variant marks inactive: the term adds no partial
+  // for it.
+  double want_lp = 0;
+  std::vector<double> want_g(4, 0.0);
+  const double s = std::exp(x[3]);
+  for (int i = 0; i < 3; ++i) {
+    const double z1 = (yv[i] - x[i]) / s;
+    const double z2 = (x[i] - x[3]) / 1.5;
+    want_lp += 2 * (-0.5 * z1 * z1 - x[3] - half_log_2pi);
+    want_lp += -0.5 * z2 * z2 - std::log(1.5) - half_log_2pi;
+    want_g[i] += 2 * z1 / s - z2 / 1.5;
+    want_g[3] += (z1 * z1 - 1) + z2 / 1.5;
+  }
+  want_lp += -std::log(x[3]) - half_log_2pi;
+  want_g[3] += -1 / x[3];
+
+  std::vector<double> g_first;
+  for (bool multi : {false, true}) {
+    AdOptions opt;
+    opt.multi_sweep = multi;
+    auto M = make(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId ls = b.param(Type::scalar());
+          const ValueId y = b.constant_vec(yv);
+          const ValueId sig = b.unary(UnaryOp::Exp, ls);
+          // Data outcome, vector location, scalar scale.
+          b.target_add(normal_site(b, {y, th, sig}, 0x6));
+          // A scalar location broadcast over a vector outcome.
+          b.target_add(normal_site(b, {th, ls, b.constant(1.5)}, 0x3));
+          // One cell behind all three inputs.
+          b.target_add(normal_site(b, {ls, ls, ls}, 0x7));
+          // An input that the variant marks inactive, though the adjoint
+          // mask lets every input through.
+          b.target_add(normal_site(b, {y, th, sig}, 0x2, 0x7));
+        },
+        opt);
+    const std::string tag = multi ? "multi-sweep" : "single sweep";
+    const uint32_t body = M->m.functions[M->ad.bwd_fn].body;
+    const KernelCall want = multi ? KernelCall::DensityBackwardRead
+                                  : KernelCall::DensityBackwardPop;
+    expect_eq(tag + " inline pullbacks", (double)count_call(M->m, body, want),
+              4.0);
+    expect_eq(tag + " no backward kernel calls",
+              (double)(count_call(M->m, body, KernelCall::BackwardPop) +
+                       count_call(M->m, body, KernelCall::BackwardRead)),
+              0.0);
+    for (bool native : {false, true}) {
+      if (native && !jit_available()) continue;
+      const std::string t = tag + (native ? " jit" : " interp");
+      auto r = runner(*M);
+      if (native) {
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = M->ad.fwd_fn;
+        e.bwd = M->ad.bwd_fn;
+        auto code = JitRunner::compile(M->m, e, policy, "density_pullback");
+        expect_true(t + " compiles", code && code->compiled());
+        if (!code || !code->compiled()) continue;
+        r->set_jit(code);
+      }
+      double lp = 0;
+      const std::vector<double> g = gradient(*r, x, &lp);
+      // A multi-sweep backward reads the tape and leaves it for the next
+      // sweep.
+      expect_true(t + " tape", (r->frame().tape.f64_top == 0) != multi);
+      expect_ulp(t + " lp", lp, want_lp, 64);
+      for (size_t k = 0; k < x.size(); ++k)
+        expect_close(t + " g[" + std::to_string(k) + "]", g[k], want_g[k],
+                     1e-13);
+      // Both sweeps and both engines add the same products in the same
+      // order.
+      if (g_first.empty())
+        g_first = g;
+      else
+        expect_true(t + " same bits", g == g_first);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 11. Integer division and modulus never trap.
 
 void test_int_guards() {
@@ -1642,6 +1755,7 @@ int main() {
       {"cleanup_and_slr1", test_cleanup_and_slr1},
       {"while_version_coalescing", test_while_version_coalescing},
       {"unit_seed_marking", test_unit_seed_marking},
+      {"density_pullback_inline", test_density_pullback_inline},
   };
   for (const auto& c : cases) {
     const int before = failures;

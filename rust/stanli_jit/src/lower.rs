@@ -228,6 +228,16 @@ const CALL_FORWARD: u16 = 0;
 const CALL_FORWARD_SAVE_SCRATCH: u16 = 1;
 const CALL_BACKWARD_POP: u16 = 2;
 const CALL_BACKWARD_READ: u16 = 3;
+const CALL_DENSITY_BACKWARD_POP: u16 = 4;
+const CALL_DENSITY_BACKWARD_READ: u16 = 5;
+
+/// A density's summed pullback (KernelCall::DensityBackwardPop and
+/// DensityBackwardRead), which `density_backward` computes inline: it
+/// reads the scratch and the adjoint cells and calls nothing.
+fn density_pullback(o: &Op) -> bool {
+    o.kind == op::CALL_KERNEL
+        && (o.sub == CALL_DENSITY_BACKWARD_POP || o.sub == CALL_DENSITY_BACKWARD_READ)
+}
 
 fn bad<T>(oi: u32, o: &Op, msg: impl std::fmt::Display) -> Result<T, Fail> {
     Err((ERR_BAD_IR, format!("op {oi} ({}): {msg}", op::name(o.kind))))
@@ -853,7 +863,8 @@ fn reduce_callout(o: &Op, n: i64) -> bool {
 /// that `plan` must keep them in memory.
 fn passes_pointers(m: &Module, o: &Op) -> bool {
     match o.kind {
-        op::CALL_KERNEL | op::RNG | op::REJECT | op::FATAL_ERROR | op::PRINT => true,
+        op::CALL_KERNEL => !density_pullback(o),
+        op::RNG | op::REJECT | op::FATAL_ERROR | op::PRINT => true,
         op::REDUCE => o.n_in >= 1 && reduce_callout(o, m.ty(m.input(o, 0)).len),
         op::ADJ_ACCUM => {
             (o.sub == adj::REDUCE_RULE && o.aux == REDUCE_LOG_SUM_EXP as u32)
@@ -1123,7 +1134,7 @@ pub(crate) fn straight_kernel_calls(m: &Module) -> usize {
                 continue;
             };
             match o.kind {
-                op::CALL_KERNEL | op::RNG => *n += 1,
+                op::CALL_KERNEL | op::RNG if !density_pullback(&o) => *n += 1,
                 op::FOR | op::WHILE => {}
                 _ => {
                     for k in 0..o.n_regions as usize {
@@ -4265,6 +4276,9 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// inline when its checks pass, and call the kernel otherwise, which
     /// fails as the interpreter does.
     fn kernel(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        if density_pullback(o) {
+            return self.density_backward(oi, o);
+        }
         if let Some(site) = self.m.sites.get(o.aux as usize) {
             if o.sub == CALL_FORWARD && site.scratch_len == 0 && site.dyn_lengths == 0 {
                 match site.opcode {
@@ -4387,7 +4401,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             let m = self.m;
             let mut uses = vec![SiteUse::default(); m.sites.len()];
             for o in &m.ops {
-                if o.kind != op::CALL_KERNEL && o.kind != op::RNG {
+                if (o.kind != op::CALL_KERNEL && o.kind != op::RNG) || density_pullback(o) {
                     continue;
                 }
                 let Some(u) = uses.get_mut(o.aux as usize) else {
@@ -4415,6 +4429,92 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.site_uses = uses;
         }
         self.site_uses.get(k).copied().unwrap_or(SiteUse::ALL)
+    }
+
+    /// The scratch block of `len` doubles that a forward left on the f64
+    /// tape (`[pad][scratch][pad as a double]`), for a backward call:
+    /// popped, or (`read`) read at the cursor, as the interpreter does.
+    /// Returns its address.
+    fn scratch_back(&mut self, read: bool, len: i64) -> Result<Value, Fail> {
+        let o_ = self.o;
+        let pos_off = if read {
+            o_.tape_f64_cursor
+        } else {
+            o_.tape_f64_top
+        };
+        let pos = self.load_i64(pos_off);
+        let short = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, pos, len + 1);
+        self.raise_if(short, b"StanLIR: scratch underflow")?;
+        let data = self.field_mut(o_.tape_f64);
+        let sh = self.b.ins().ishl_imm_s(pos, 3);
+        let end = self.b.ins().iadd(data, sh);
+        let padf = self.b.ins().load(F64, mem(), end, -8);
+        let pad = self.as_i64(padf);
+        let scratch = self.b.ins().iadd_imm_s(end, -8 * (len + 1));
+        let p = self.b.ins().iadd_imm_s(pos, -(len + 1));
+        let p = self.b.ins().isub(p, pad);
+        self.store_i64(p, pos_off);
+        Ok(scratch)
+    }
+
+    /// A density's summed pullback (KernelCall::DensityBackwardPop and
+    /// DensityBackwardRead), as the interpreter's `exec_density_backward`
+    /// computes it: the scratch holds the partials of the inputs in order
+    /// and then a flag. Unless the flag is 0, every input that is active in
+    /// the site's variant and adjoint mask, and has a cell, gets
+    /// `cell[i] += seed * partial[i]`, with seed the output's adjoint (0
+    /// without a cell). The inputs go in order and each update reloads its
+    /// cell, so a cell that two inputs share gets both updates in the
+    /// kernel's order.
+    fn density_backward(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let Some(site) = self.m.sites.get(o.aux as usize) else {
+            return bad(oi, o, format!("kernel site {} does not exist", o.aux));
+        };
+        let (variant, mask, len) = (site.variant, site.adjoint_mask, site.scratch_len);
+        let n = o.law as usize;
+        if n == 0 || n > 6 || o.n_in as usize != 2 * n + 2 || o.n_out != 0 {
+            return bad(oi, o, "a density pullback takes 2n + 2 operands");
+        }
+        let lens: Vec<i64> = (0..n).map(|k| self.len(self.m.input(o, n + k))).collect();
+        if lens.iter().sum::<i64>() + 1 != len {
+            return bad(oi, o, "a density pullback's scratch holds its partials");
+        }
+        let scratch = self.scratch_back(o.sub == CALL_DENSITY_BACKWARD_READ, len)?;
+        let s = Mem::raw(scratch, 0);
+        let flag = self.ld(s, Ix::C(len - 1));
+        let zero = self.fconst(0.0);
+        let skip = self.b.ins().fcmp(FloatCC::Equal, flag, zero);
+        let body = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(skip, done, &[], body, &[]);
+        self.b.switch_to_block(body);
+        self.push_scope(false, false);
+        let out0 = self.m.input(o, 2 * n);
+        let seed = if self.has_cell(out0) && self.len(out0) > 0 {
+            let c = self.cell(oi, o, out0)?;
+            self.ld(c, Ix::C(0))
+        } else {
+            zero
+        };
+        let mut off = 0;
+        for (k, &lk) in lens.iter().enumerate() {
+            let orig = self.m.input(o, k);
+            if (variant >> k) & 1 != 0 && (mask >> k) & 1 != 0 && self.has_cell(orig) {
+                let c = self.cell(oi, o, orig)?;
+                let p = s.shift(off);
+                self.each(lk, &mut |l, i| {
+                    let x = l.ld(p, i);
+                    let y = l.b.ins().fmul(seed, x);
+                    l.acc(c, i, y);
+                    Ok(())
+                })?;
+            }
+            off += lk;
+        }
+        self.pop_scope();
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Ok(())
     }
 
     fn kernel_call(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
@@ -4602,26 +4702,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .store(mem(), scratch, ctx, o_.ctx_scratch as i32);
                 saved = Some((start, pad, s0));
             } else {
-                let pos_off = if call == CALL_BACKWARD_READ {
-                    o_.tape_f64_cursor
-                } else {
-                    o_.tape_f64_top
-                };
-                let pos = self.load_i64(pos_off);
-                let short = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, pos, len + 1);
-                self.raise_if(short, b"StanLIR: scratch underflow")?;
-                let data = self.field_mut(o_.tape_f64);
-                let sh = self.b.ins().ishl_imm_s(pos, 3);
-                let end = self.b.ins().iadd(data, sh);
-                let padf = self.b.ins().load(F64, mem(), end, -8);
-                let pad = self.as_i64(padf);
-                let scratch = self.b.ins().iadd_imm_s(end, -8 * (len + 1));
+                let scratch = self.scratch_back(call == CALL_BACKWARD_READ, len)?;
                 self.b
                     .ins()
                     .store(mem(), scratch, ctx, o_.ctx_scratch as i32);
-                let p = self.b.ins().iadd_imm_s(pos, -(len + 1));
-                let p = self.b.ins().isub(p, pad);
-                self.store_i64(p, pos_off);
             }
         }
 
