@@ -2370,5 +2370,229 @@ class WriteRefsTest(unittest.TestCase):
         self.assertEqual(sorted(self.models()), ["m1", "m2"])
 
 
+class ThreeTierContractTest(unittest.TestCase):
+    """PR #752 three-tier numerical contract (strict, default, fast)."""
+
+    def test_resolve_tier_selects_strict_default_and_fast(self):
+        self.assertEqual(verify_refs.resolve_tier(env={}), verify_refs.TIER_DEFAULT)
+        self.assertEqual(verify_refs.resolve_tier(env={"STANLI_STRICT": "0"}),
+                         verify_refs.TIER_DEFAULT)
+        self.assertEqual(verify_refs.resolve_tier(strict_flag=True, env={}),
+                         verify_refs.TIER_STRICT)
+        self.assertEqual(verify_refs.resolve_tier(env={"STANLI_STRICT": "1"}),
+                         verify_refs.TIER_STRICT)
+        self.assertEqual(verify_refs.resolve_tier(fast_math=True, env={}),
+                         verify_refs.TIER_FAST)
+        # --fast-math wins over ambient STANLI_STRICT unless --strict is also passed.
+        self.assertEqual(
+            verify_refs.resolve_tier(fast_math=True, env={"STANLI_STRICT": "1"}),
+            verify_refs.TIER_FAST)
+        with self.assertRaises(ValueError):
+            verify_refs.resolve_tier(strict_flag=True, fast_math=True, env={})
+
+    def test_default_truth_gate_passes_when_closer_to_truth_than_cmdstan(self):
+        # Mirrors examplemodels_probit_multi_good pt 2 lp: stanli is 3x closer
+        # to the 80-digit value than CmdStan, though > strict bound (10 ULP).
+        truth = {
+            "lp": {
+                "bound": 1,
+                "method": "direct",
+                "platform": "Darwin arm64",
+                "points": {
+                    "2": {
+                        "lp": {
+                            "value": "-4158.883083359671856503",
+                            "scale": 4158.8830833594675,
+                        }
+                    }
+                },
+            }
+        }
+        stanli_val = -4158.883083359604
+        cmdstan_val = -4158.8830833594675
+        # Strict truth_gate rejects it (74.7 ULP > allowed 10).
+        strict_fail = verify_refs.truth_gate(
+            truth, 2, {"lp": stanli_val}, platform="Darwin arm64",
+            cmdstan_ulps={"lp": 150})
+        self.assertEqual(len(strict_fail), 1)
+        self.assertEqual(strict_fail[0].status, "TRUTH_GATE")
+        # Default contract accepts it because |y - t| <= |c - t|.
+        default_fail = verify_refs.default_truth_gate(
+            truth, 2, {"lp": stanli_val}, platform="Darwin arm64",
+            cmdstan_values={"lp": cmdstan_val})
+        self.assertEqual(default_fail, [])
+        # Moving farther from truth than BOTH K*U*S and CmdStan fails.
+        bad_val = -4158.8830833590
+        bad_fail = verify_refs.default_truth_gate(
+            truth, 2, {"lp": bad_val}, platform="Darwin arm64",
+            cmdstan_values={"lp": cmdstan_val})
+        self.assertEqual(len(bad_fail), 1)
+        self.assertEqual(bad_fail[0].status, "TRUTH_GATE")
+
+    def test_default_truth_gate_enforces_k20_and_kappa_cap(self):
+        t = 100.0
+        u = 2.0 ** -53
+        truth = {
+            "lp": {
+                "bound": 1,
+                "method": "direct",
+                "platform": "Darwin arm64",
+                "points": {
+                    "0": {
+                        "lp": {
+                            "value": "100.0",
+                            "scale": 100.0,
+                        }
+                    }
+                },
+            }
+        }
+        # Within K=20 * U * |t| passes even without a CmdStan value.
+        self.assertEqual(
+            verify_refs.default_truth_gate(truth, 0, {"lp": t + 19 * u * t}),
+            [])
+        # Beyond K=20 * U * |t| (and farther than CmdStan) fails.
+        failed = verify_refs.default_truth_gate(
+            truth, 0, {"lp": t + 25 * u * t}, cmdstan_values={"lp": t})
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].status, "TRUTH_GATE")
+        # Missing value fails.
+        missing = verify_refs.default_truth_gate(truth, 0, {})
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(missing[0].status, "TRUTH_GATE")
+        # Condition scale A widens up to KAPPA_CAP = 2^19, then caps.
+        truth["lp"]["points"]["0"]["lp"]["A"] = 1e10  # kappa = 1e8 > 2^19
+        capped_s = verify_refs.hp_contract.KAPPA_CAP * t
+        self.assertEqual(
+            verify_refs.default_truth_gate(
+                truth, 0, {"lp": t + 19 * u * capped_s}, cmdstan_values={"lp": t}),
+            [])
+        over_cap = verify_refs.default_truth_gate(
+            truth, 0, {"lp": t + 25 * u * capped_s}, cmdstan_values={"lp": t})
+        self.assertEqual(len(over_cap), 1)
+        self.assertEqual(over_cap[0].status, "TRUTH_GATE")
+
+    def test_default_truth_gate_uses_gradient_floor_and_nests_strict_tier(self):
+        # Gradient entry near 0 uses stored["scale"] as floor F.
+        truth = {
+            "grad[1]": {
+                "bound": 1,
+                "method": "fd",
+                "platform": "Darwin arm64",
+                "points": {
+                    "0": {
+                        "grad[1]": {
+                            "value": "1e-6",
+                            "scale": 1000.0,
+                        }
+                    }
+                },
+            }
+        }
+        u = 2.0 ** -53
+        # Error of 15 * U * 1000 is huge relative to 1e-6, but within K*U*F.
+        self.assertEqual(
+            verify_refs.default_truth_gate(
+                truth, 0, {"grad[1]": 1e-6 + 15 * u * 1000.0},
+                cmdstan_values={"grad[1]": 1e-6}),
+            [])
+        # Nesting strict tier: within 10 ULP of CmdStan passes even if both are
+        # far from the 80-digit value.
+        c = 1.0
+        y = c + 5 * math.ulp(c)
+        self.assertEqual(
+            verify_refs.default_truth_gate(
+                truth, 0, {"grad[1]": y}, cmdstan_values={"grad[1]": c}),
+            [])
+
+    def test_truth_excused_in_default_tier(self):
+        truth = {
+            "lp": {
+                "bound": 50,
+                "method": "direct",
+                "platform": "Darwin arm64",
+                "points": {
+                    "0": {
+                        "lp": {
+                            "value": "-100.0",
+                            "scale": 100.0,
+                        }
+                    }
+                },
+            }
+        }
+        # In strict tier, bound=50 > DEFAULT_ULP_BOUND (10) so not excused.
+        self.assertEqual(
+            verify_refs.truth_excused(truth, 0, {"lp": -100.0},
+                                      default_tier=False),
+            {})
+        # In default tier, exact match to 80-digit truth is excused even when
+        # CmdStan is far away.
+        excused = verify_refs.truth_excused(
+            truth, 0, {"lp": -100.0}, default_tier=True,
+            cmdstan_values={"lp": -100.1})
+        self.assertIn("lp", excused)
+
+    def test_three_tiers_end_to_end_with_check_model(self):
+        # Reference has lp=-10.0, grad=[1.0, -2.0], wa theta=0.5.
+        ref = {
+            "data": "d",
+            "primary": 0,
+            "recorded": {"platform": "Darwin arm64"},
+            "points": {
+                str(p): {
+                    "values": [-10.0, 1.0, -2.0],
+                    "wa": {"names": "theta", "values": ["0.5"]},
+                }
+                for p in verify_refs.POINTS
+            },
+        }
+        # A 16-ULP FMA-like shift on lp (still ~3.5e-15 relative, well under 1e-9).
+        shifted_lp = -10.0 + 16 * math.ulp(-10.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            # Stub checks STANLI_STRICT env var and --fast-math flag.
+            check_bin = stub(
+                tmp,
+                f'if [ "${{STANLI_STRICT:-}}" = "1" ]; then\n'
+                f'  echo "WANAMES theta"\n'
+                f'  echo "WAVALS 0.5"\n'
+                f'  echo "OK -10.0 1.0 -2.0"\n'
+                f'else\n'
+                f'  echo "WANAMES theta"\n'
+                f'  echo "WAVALS 0.5"\n'
+                f'  echo "OK {shifted_lp!r} 1.0 -2.0"\n'
+                f'fi',
+            )
+            stan = pathlib.Path(tmp) / "m.stan"
+            dj = pathlib.Path(tmp) / "d.json"
+            stan.write_text("parameters { real theta; }\n")
+            dj.write_text("{}\n")
+            opts = verify_refs.Replay(stan, dj)
+            # 1. Strict tier sets STANLI_STRICT=1 in child env and passes 10-ULP gate.
+            res_strict = check_model(
+                MODEL, ref, None, check_bin, pathlib.Path(tmp), 60, 1e-9,
+                opts=opts, ulp_entries={}, default_tier=False, strict_env=True)
+            self.assertEqual(res_strict[1], "OK")
+            # 2. Without strict_env, strict ulp_entries catches the 16-ULP shift.
+            with unittest.mock.patch.dict(verify_refs.os.environ, {"STANLI_STRICT": "0"}):
+                res_strict_fail = check_model(
+                    MODEL, ref, None, check_bin, pathlib.Path(tmp), 60, 1e-9,
+                    opts=opts, ulp_entries={}, default_tier=False,
+                    strict_env=False)
+            self.assertEqual(res_strict_fail[1], "ULP_GATE")
+            # 3. Default tier allows the 16-ULP FMA shift (within 1e-9 & contract).
+            with unittest.mock.patch.dict(verify_refs.os.environ, {"STANLI_STRICT": "0"}):
+                res_default = check_model(
+                    MODEL, ref, None, check_bin, pathlib.Path(tmp), 60, 1e-9,
+                    opts=opts, ulp_entries=None, default_tier=True,
+                    strict_env=False)
+            self.assertEqual(res_default[1], "OK")
+            # 4. Fast tier passes --fast-math and enforces FAST_MAX_REL (1e-12).
+            res_fast = check_model(
+                MODEL, ref, None, check_bin, pathlib.Path(tmp), 60,
+                verify_refs.FAST_MAX_REL, fast_math=True, opts=opts)
+            self.assertEqual(res_fast[1], "OK")
+
+
 if __name__ == "__main__":
     unittest.main()

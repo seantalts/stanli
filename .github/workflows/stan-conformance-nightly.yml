@@ -49,6 +49,19 @@ jobs:
           tools/with_retry.sh sh -c \
             'sudo apt-get update && sudo apt-get install -y clang'
 
+      - name: Set up Rust toolchain for Cranelift JIT
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo crates
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-conformance-linux-x86_64-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
+          restore-keys: cargo-conformance-linux-x86_64-
+
       # deps/pins.env is in the key, so advancing any pin rolls this cache.
       - name: Restore pinned Stan and CmdStan sources
         uses: actions/cache@v4
@@ -101,6 +114,7 @@ jobs:
         run: |
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
             -DSTANLI_STAN_DENSITY_ORACLE=OFF -DSTANLI_DEBUG_SWITCHES=OFF \
+            -DSTANLI_ENABLE_JIT=ON \
             -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
             -DSTANLI_STANC_EXECUTABLE="$PWD/deps/stanc3/stanc-pinned"
           cmake --build build-rel --target stanli_shared -j2

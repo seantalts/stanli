@@ -21,6 +21,7 @@ on:
       - tools/dev_setup.sh
       - harnesses/conformance/build_stanc.sh
       - runtime/**
+      - rust/**
       - tests/**/*.cpp
       - tests/**/*.hpp
       - tools/**/*.cpp
@@ -64,6 +65,19 @@ jobs:
 
       - name: Install the PR compiler
         run: manylinux-install-clang
+
+      - name: Set up Rust toolchain for Cranelift JIT
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo crates
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-manylinux_2_28_x86_64-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
+          restore-keys: cargo-manylinux_2_28_x86_64-
 
       - name: Fingerprint Clang
         id: toolchain
@@ -139,6 +153,7 @@ jobs:
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
             -DSTANLI_STAN_DENSITY_ORACLE=OFF \
             -DSTANLI_DEBUG_SWITCHES=OFF \
+            -DSTANLI_ENABLE_JIT=ON \
             -DCMAKE_C_COMPILER="$CC" \
             -DCMAKE_CXX_COMPILER="$CXX" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
@@ -180,6 +195,7 @@ jobs:
           cmake -B build-oracle -DCMAKE_BUILD_TYPE=Release \
             -DSTANLI_STAN_DENSITY_ORACLE=ON \
             -DSTANLI_DEBUG_SWITCHES=ON \
+            -DSTANLI_ENABLE_JIT=ON \
             -DCMAKE_C_COMPILER="$CC" \
             -DCMAKE_CXX_COMPILER="$CXX" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
