@@ -513,9 +513,9 @@ class DirectHost {
     ir::ModelPasses mp;
     mp.strict = ir::strict_math();
     mp.fast_math = options_.fast_math;
-    const char* no_jit = std::getenv("STANLI_DISABLE_JIT");
-    mp.vectorize_for_interp =
-        !ir::jit_compiled_in() || (no_jit && std::strcmp(no_jit, "0") != 0);
+    // Generated code runs a vectorized loop's whole-container ops faster
+    // than it runs the scalar loop, so every build vectorizes.
+    mp.vectorize_for_interp = true;
     return mp;
   }
 

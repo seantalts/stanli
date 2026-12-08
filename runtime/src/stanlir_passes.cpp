@@ -20,7 +20,10 @@
 // parameter-dependent values, or hoists one out of a loop, sums those
 // contributions in a different grouping. FpMode::Strict and Default refuse
 // such rewrites for parameter-dependent F64 values; Fast allows them.
-// Default makes one exception, for adjoints that are whole numbers (Cse).
+// Default makes two exceptions: adjoints that are whole numbers (Cse), and
+// the adjoint of a loop-invariant scalar that a vectorized loop reads on
+// every trip, or of an element that it gathers on two trips
+// (pass_vectorize_for_interp).
 #include <stanli/dense_blas.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
@@ -3650,7 +3653,128 @@ void pass_dense_blas(Module& m, uint32_t fn_idx, PassStats* stats) {
 #endif
 }
 
-void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
+namespace {
+
+// A Unary op on at least this many elements runs as its vector kernel.
+constexpr int64_t kUnaryKernelMinLen = 16;
+// A loop of up to this many trips may evaluate its index values for every
+// trip while it is vectorized.
+constexpr int64_t kKnownLanesMax = int64_t{1} << 16;
+
+// The vector kernel that computes a Unary op with the op's own bits, value
+// and pullback (unary_value and unary_pullback in stanlir_interp.cpp), and
+// the primal values that its backward reads (KernelSite::primal_read_mask:
+// bit 0 the input, bit 6 the output). The kernels of Exp and Tanh call the
+// same libm function for each element in both directions, Sqrt and Square
+// are exact, and OP_LOG1M calls stan::math::log1m for each element, which
+// throws as the Unary op does. OP_LOGV is Eigen's packet log, an ULP off
+// libm on some arguments, so only Fast takes it. OP_INV_LOGIT and OP_LOGIT
+// compute other bits than the Unary ops (e / (1 + e) for a vector; a
+// pullback that divides by x * (1 - x)), so no mode takes them.
+struct UnaryKernel {
+  uint16_t opcode;
+  uint8_t reads;
+  bool may_throw;
+};
+
+bool unary_kernel(UnaryOp op, FpMode mode, UnaryKernel* k) {
+  constexpr uint8_t kIn = 0x01, kOut = 0x40;
+  switch (op) {
+    case UnaryOp::Exp:
+      *k = {OP_EXPV, kOut, false};
+      return true;
+    case UnaryOp::Tanh:
+      *k = {OP_TANHV, kIn, false};
+      return true;
+    case UnaryOp::Sqrt:
+      *k = {OP_SQRT, kOut, false};
+      return true;
+    case UnaryOp::Square:
+      *k = {OP_SQUARE, kIn, false};
+      return true;
+    case UnaryOp::Log1m:
+      *k = {OP_LOG1M, kIn, true};
+      return true;
+    case UnaryOp::Log:
+      if (mode != FpMode::Fast) return false;
+      *k = {OP_LOGV, kIn, false};
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Rewrites each Unary op on kUnaryKernelMinLen or more real elements that
+// unary_kernel maps into a call of the vector kernel, which keeps the op's
+// operands and results. A Callback function keeps its Unary ops: the exact
+// callback runner takes no kernel calls (exact_direct_callback).
+int vectorize_unary(Module& m, uint32_t fn_idx, FpMode mode) {
+  if (m.functions[fn_idx].role == FunctionRole::Callback) return 0;
+  vector<uint32_t> ops;
+  walk_region(m, m.functions[fn_idx].body,
+              [&](uint32_t oi, uint32_t) { ops.push_back(oi); });
+  int n = 0;
+  for (uint32_t oi : ops) {
+    const Op op = m.ops[oi];
+    if (op.kind != OpKind::Unary || op.n_in != 1 || op.n_out != 1 ||
+        op.aux != 0)
+      continue;
+    const ValueId x = m.in(op, 0), y = m.out(op, 0);
+    UnaryKernel k;
+    if (!f64(m, x) || !f64(m, y) || len(m, y) < kUnaryKernelMinLen ||
+        len(m, x) != len(m, y) || !unary_kernel((UnaryOp)op.sub, mode, &k))
+      continue;
+    KernelSite s;
+    if (!bind_kernel_site(k.opcode, 0, {len(m, x)}, len(m, y), {}, nullptr, &s))
+      continue;
+    s.may_throw = k.may_throw || (op.flags & kMayThrow);
+    s.primal_read_mask = k.reads;
+    s.adjoint_mask = 0x01;
+    m.sites.push_back(std::move(s));
+    Op& w = m.ops[oi];
+    w.kind = OpKind::CallKernel;
+    w.sub = (uint16_t)KernelCall::Forward;
+    w.aux = (uint32_t)m.sites.size() - 1;
+    w.law = 0;
+    if (m.sites.back().may_throw) w.flags |= kMayThrow;
+    ++n;
+  }
+  return n;
+}
+
+// Whether the values all differ.
+bool distinct(vector<double> v) {
+  std::sort(v.begin(), v.end());
+  return std::adjacent_find(v.begin(), v.end()) == v.end();
+}
+
+// pass_vectorize_for_interp, in `mode`. Beyond the elementwise ops whose
+// operands are lanes (element i - lo of a loop-invariant container, or an
+// earlier lane) or inactive loop-invariant scalars, a body may hold:
+//
+// - Index values known for every trip: the loop index, constants, elements
+//   of constant containers, and integer arithmetic and casts of these. A
+//   CheckIndex of a known value that passes on every trip goes away; one
+//   that fails on some trip keeps the loop. A known value read by a lane op
+//   becomes a constant.
+// - An Extract of a loop-invariant container at a known index that is in
+//   range on every trip: a Gather of the trips' indices, which cannot throw.
+// - A call of a real-argument density (op_trait::kMergeableDensity) on lanes
+//   and loop-invariant scalars: one call of its elementwise form
+//   (DensityMode::elementwise), whose element i is trip i's value and
+//   partials bit for bit. A TargetAdd of the lanes adds them in trip order.
+// - Active loop-invariant scalars, outside Strict. Their adjoint then sums
+//   the trips' contributions in ascending order rather than in the loop's
+//   descending order; Strict keeps the loop. Strict also keeps a loop whose
+//   density reads an active scalar (the elementwise backward sums its
+//   contributions before adding them), or that gathers an element of an
+//   active container on two trips.
+//
+// At most one op of a vectorized body may throw, so the first error that a
+// failing call raises stays the same.
+int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
+  const bool strict = mode == FpMode::Strict;
+  const bool kernels = m.functions[fn_idx].role != FunctionRole::Callback;
   const FnInfo I = analyze(m, fn_idx);
   std::unordered_map<uint32_t, vector<uint32_t>> replace;
   Remap rm;
@@ -3688,22 +3812,136 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
              flat_index_affine(m, I, op, first, count, t, &a) && a.iv == iv.v &&
              a.coef == 1 && a.off == -lo;
     };
+    auto lane_type = [&](Elem e, uint8_t flags) {
+      Type t = lane;
+      t.elem = e;
+      t.flags = flags;
+      return t;
+    };
     std::unordered_map<uint32_t, ValueId> vec;  // lane scalar -> container
+    // Index values known for every trip, as the interpreter holds them.
+    std::unordered_map<uint32_t, vector<double>> known;
+    std::unordered_map<uint32_t, ValueId> materialized;
+    // Gather indices, by the index value that the trips' Extracts read.
+    std::unordered_map<uint32_t, ValueId> gather_index;
     vector<uint32_t> emitted;
     vector<ValueId> slot_value((size_t)loop.n_out);
-    int target_adds = 0;
+    int target_adds = 0, throwing = 0;
     bool ok = true;
+    const bool can_know = trip <= kKnownLanesMax;
+    // The trips' values of v, or null when they are not known.
+    auto known_of = [&](ValueId v) -> const vector<double>* {
+      if (!can_know) return nullptr;
+      const auto it = known.find(v.v);
+      if (it != known.end()) return &it->second;
+      vector<double> lanes;
+      double x;
+      if (v == iv) {
+        for (int64_t k = 0; k < trip; ++k) lanes.push_back((double)(lo + k));
+      } else if (outside(v) && const_scalar(m, I, v, &x)) {
+        lanes.assign((size_t)trip, x);
+      } else {
+        return nullptr;
+      }
+      return &(known[v.v] = std::move(lanes));
+    };
+    // Each trip's value of a pure op of known operands, as the interpreter
+    // computes it; false when some trip would throw or the op is not one of
+    // these.
+    auto evaluate = [&](const Op& op) {
+      if (!can_know || op.n_out != 1 || len(m, m.out(op, 0)) != 1) return false;
+      const ValueId out0 = m.out(op, 0);
+      vector<double> lanes((size_t)trip);
+      double x;
+      switch (op.kind) {
+        case OpKind::Const:
+          if (!const_scalar(m, I, out0, &x)) return false;
+          lanes.assign((size_t)trip, x);
+          break;
+        case OpKind::Cast: {
+          const vector<double>* a = known_of(m.in(op, 0));
+          if (!a) return false;
+          for (int64_t k = 0; k < trip; ++k) {
+            const double v = (*a)[(size_t)k];
+            switch ((CastOp)op.sub) {
+              case CastOp::ToF64:
+                lanes[(size_t)k] = v;
+                break;
+              case CastOp::ToI32:
+                if (!(v >= (double)INT_MIN && v <= (double)INT_MAX))
+                  return false;
+                lanes[(size_t)k] = std::trunc(v);
+                break;
+              default:
+                return false;
+            }
+          }
+          break;
+        }
+        case OpKind::Binary: {
+          const BinaryOp b = (BinaryOp)op.sub;
+          if (b != BinaryOp::IAdd && b != BinaryOp::ISub && b != BinaryOp::IMul)
+            return false;
+          const vector<double>* a = known_of(m.in(op, 0));
+          const vector<double>* c = known_of(m.in(op, 1));
+          if (!a || !c) return false;
+          for (int64_t k = 0; k < trip; ++k) {
+            const int64_t u = (int64_t)(*a)[(size_t)k];
+            const int64_t w = (int64_t)(*c)[(size_t)k];
+            const int64_t r = b == BinaryOp::IAdd   ? u + w
+                              : b == BinaryOp::ISub ? u - w
+                                                    : u * w;
+            if (!fits_i32(r)) return false;
+            lanes[(size_t)k] = (double)r;
+          }
+          break;
+        }
+        case OpKind::Extract: {
+          // An element of a constant container.
+          const ValueId c = m.in(op, 0);
+          const double* p = const_data(m, I, c);
+          const vector<double>* at =
+              op.n_in == 2 ? known_of(m.in(op, 1)) : nullptr;
+          if (!p || !at || m.type(c).rank > 1) return false;
+          for (int64_t k = 0; k < trip; ++k) {
+            const double j = (*at)[(size_t)k];
+            if (!(j >= 0 && j < (double)len(m, c))) return false;
+            lanes[(size_t)k] = p[(int64_t)j];
+          }
+          break;
+        }
+        default:
+          return false;
+      }
+      known[out0.v] = std::move(lanes);
+      return true;
+    };
     auto operand = [&](ValueId v, ValueId* out) {
       const auto it = vec.find(v.v);
       if (it != vec.end()) {
         *out = it->second;
         return true;
       }
-      if (outside(v) && len(m, v) == 1 && !I.act(v)) {
-        *out = v;  // an inactive invariant scalar broadcasts
+      if (outside(v) && len(m, v) == 1 && (!strict || !I.act(v))) {
+        *out = v;  // a loop-invariant scalar broadcasts
         return true;
       }
-      return false;
+      const auto kt = known.find(v.v);
+      if (kt == known.end() || len(m, v) != 1) return false;
+      const auto mt = materialized.find(v.v);
+      if (mt != materialized.end()) {
+        *out = mt->second;
+        return true;
+      }
+      const vector<double>& lanes = kt->second;
+      const bool uniform = std::all_of(lanes.begin(), lanes.end(),
+                                       [&](double x) { return x == lanes[0]; });
+      const Elem e = m.type(v).elem;
+      const auto c = new_const(m, uniform ? Type::scalar(e) : lane_type(e, 0),
+                               lanes.data());
+      emitted.push_back(c.first);
+      *out = materialized[v.v] = c.second;
+      return true;
     };
     for (uint32_t oi : body.ops) {
       if (!ok) break;
@@ -3712,8 +3950,17 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
         case OpKind::Yield:
           break;
         case OpKind::Const:
-          // Index arithmetic: only index operands may read it.
+          // Index arithmetic, or a constant that a lane op broadcasts.
+          evaluate(op);
           break;
+        case OpKind::CheckIndex: {
+          const vector<double>* at =
+              op.n_in == 1 ? known_of(m.in(op, 0)) : nullptr;
+          ok = at && std::all_of(at->begin(), at->end(), [&](double raw) {
+                 return raw >= 1.0 && raw <= (double)op.aux;
+               });
+          break;
+        }
         case OpKind::Binary:
         case OpKind::Unary:
         case OpKind::Ternary:
@@ -3721,6 +3968,7 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
         case OpKind::Select:
         case OpKind::Cast: {
           const ValueId out0 = m.out(op, 0);
+          if (evaluate(op)) break;  // index arithmetic, known on every trip
           Affine a;
           if (m.type(out0).elem == Elem::I32 && affine_of(m, I, out0, &a))
             break;  // index arithmetic
@@ -3739,38 +3987,116 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
               ok = false;
               break;
             }
-            any_lane = any_lane || vec.count(m.in(op, k).v);
+            any_lane = any_lane || len(m, v) != 1;
             ins.push_back(v);
           }
           if (!ok || !any_lane) {
             ok = false;
             break;
           }
-          Type t = lane;
-          t.elem = m.type(out0).elem;
-          t.flags = (uint8_t)(m.type(out0).flags & kStaticVar);
-          const ValueId w = add_value(m, t);
+          const ValueId w = add_value(
+              m, lane_type(m.type(out0).elem,
+                           (uint8_t)(m.type(out0).flags & kStaticVar)));
           emitted.push_back(
               add_op(m, op.kind, op.sub, ins, {w}, op.aux, op.law, op.flags));
           vec[out0.v] = w;
           break;
         }
         case OpKind::Extract: {
-          const ValueId x = m.in(op, 0);
-          if (!outside(x) || !lane_index(op, 1, op.n_in - 1, m.type(x))) {
+          const ValueId x = m.in(op, 0), out0 = m.out(op, 0);
+          if (outside(x) && lane_index(op, 1, op.n_in - 1, m.type(x))) {
+            evaluate(op);  // an element of constant data may be an index
+            if (same_shape(m.type(x), lane) || m.type(x).rank <= 1) {
+              vec[out0.v] = x;
+            } else {
+              const ValueId w = add_value(
+                  m, lane_type(m.type(x).elem,
+                               (uint8_t)(m.type(x).flags & kStaticVar)));
+              emitted.push_back(add_op(m, OpKind::Reshape, 0, {x}, {w}));
+              vec[out0.v] = w;
+            }
+            break;
+          }
+          if (evaluate(op)) break;  // an element of a constant
+          // An element at a known index of a loop-invariant container.
+          const vector<double>* at =
+              op.n_in == 2 ? known_of(m.in(op, 1)) : nullptr;
+          const int64_t size = len(m, x);
+          if (!at || !outside(x) || m.type(x).rank > 1 || len(m, out0) != 1 ||
+              !std::all_of(
+                  at->begin(), at->end(),
+                  [&](double j) { return j >= 0 && j < (double)size; }) ||
+              (strict && I.act(x) && !distinct(*at))) {
             ok = false;
             break;
           }
-          if (same_shape(m.type(x), lane) || m.type(x).rank <= 1) {
-            vec[m.out(op, 0).v] = x;
-          } else {
-            Type t = lane;
-            t.elem = m.type(x).elem;
-            t.flags = (uint8_t)(m.type(x).flags & kStaticVar);
-            const ValueId w = add_value(m, t);
-            emitted.push_back(add_op(m, OpKind::Reshape, 0, {x}, {w}));
-            vec[m.out(op, 0).v] = w;
+          ValueId& idx = gather_index[m.in(op, 1).v];
+          if (!idx.valid()) {
+            const auto c =
+                new_const(m, Type::vec((int32_t)trip, Elem::I32), at->data());
+            emitted.push_back(c.first);
+            idx = c.second;
           }
+          Type gt = Type::vec((int32_t)trip, m.type(x).elem);
+          gt.flags = (uint8_t)(m.type(x).flags & kStaticVar);
+          const ValueId g = add_value(m, gt);
+          emitted.push_back(add_op(m, OpKind::Gather, 0, {x, idx}, {g}));
+          if (same_shape(gt, lane)) {
+            vec[out0.v] = g;
+          } else {
+            const ValueId w = add_value(m, lane_type(gt.elem, gt.flags));
+            emitted.push_back(add_op(m, OpKind::Reshape, 0, {g}, {w}));
+            vec[out0.v] = w;
+          }
+          break;
+        }
+        case OpKind::CallKernel: {
+          // A real-argument density, as its elementwise form.
+          const ValueId out0 = op.n_out == 1 ? m.out(op, 0) : ValueId{};
+          const KernelSite* site =
+              op.aux < m.sites.size() ? &m.sites[op.aux] : nullptr;
+          if (!kernels || !site || op.n_out != 1 ||
+              (KernelCall)op.sub != KernelCall::Forward ||
+              !has_op_trait(site->opcode, op_trait::kMergeableDensity) ||
+              !site->idata.empty() || site->stateful || site->dyn_lengths ||
+              (site->variant & DensityMode::kElementwiseBit) ||
+              (op.flags & kEffect) || len(m, out0) != 1 || !f64(m, out0)) {
+            ok = false;
+            break;
+          }
+          vector<ValueId> ins;
+          vector<int64_t> lens;
+          bool any_lane = false;
+          for (int k = 0; ok && k < op.n_in; ++k) {
+            const ValueId u = m.in(op, k);
+            ValueId v;
+            if (!f64(m, u) || !operand(u, &v) ||
+                (strict && len(m, v) == 1 && I.act(u))) {
+              ok = false;
+              break;
+            }
+            any_lane = any_lane || len(m, v) != 1;
+            ins.push_back(v);
+            lens.push_back(len(m, v));
+          }
+          KernelSite s;
+          if (!ok || !any_lane ||
+              !rebind(*site, site->opcode,
+                      (uint8_t)(site->variant | DensityMode::kElementwiseBit),
+                      lens, trip, &s) ||
+              ((op.flags & kMayThrow) && ++throwing > 1)) {
+            ok = false;
+            break;
+          }
+          s.unit_seed = false;
+          m.sites.push_back(std::move(s));
+          const ValueId w = add_value(
+              m,
+              lane_type(Elem::F64, (uint8_t)(m.type(out0).flags & kStaticVar)));
+          emitted.push_back(add_op(m, OpKind::CallKernel, op.sub, ins, {w},
+                                   (uint32_t)m.sites.size() - 1, op.law,
+                                   op.flags));
+          vec[out0.v] = w;
           break;
         }
         case OpKind::Insert: {
@@ -3840,7 +4166,7 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
     replace[li] = std::move(emitted);
     ++n_loops;
   }
-  if (!n_loops) return;
+  if (!n_loops) return 0;
   vector<uint32_t> regions;
   walk_regions(m, m.functions[fn_idx].body,
                [&](uint32_t r) { regions.push_back(r); });
@@ -3858,6 +4184,24 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
   apply_remap(m, fn_idx, rm);
   dead_code(m, fn_idx);
   if (stats) stats->loops_vectorized += n_loops;
+  return n_loops;
+}
+
+// Both rewrites of pass_vectorize_for_interp: the loops first, so that the
+// whole-container ops they make can take their vector kernels.
+void vectorize_for_interp(Module& m, uint32_t fn_idx, FpMode mode,
+                          PassStats* stats) {
+  vectorize_loops(m, fn_idx, mode, stats);
+  vectorize_unary(m, fn_idx, mode);
+}
+
+}  // namespace
+
+void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
+  // Called without PassOptions (the whole-model lowering, after GLM fusion):
+  // the mode that STANLI_STRICT selects, and Default otherwise.
+  vectorize_for_interp(m, fn_idx,
+                       strict_math() ? FpMode::Strict : FpMode::Default, stats);
 }
 
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
@@ -4412,7 +4756,8 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   }
   if (opt.gp_cov_fusion) pass_fuse_gp_diagonal_updates(m, fn_idx, &st);
   if (opt.eigen_share) pass_eigen_share(m, fn_idx, &st);
-  if (opt.vectorize_for_interp) pass_vectorize_for_interp(m, fn_idx, &st);
+  if (opt.vectorize_for_interp)
+    vectorize_for_interp(m, fn_idx, opt.fp_mode, &st);
   pass_fuse_fma(m, fn_idx, allow_fma, &st);
   if (opt.dense_blas) pass_dense_blas(m, fn_idx, &st);
   if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);

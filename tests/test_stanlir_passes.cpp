@@ -1541,6 +1541,219 @@ void test_vectorize_for_interp() {
                {{0.1, -0.5, 2.0, 0.0}, {kNaN, 1.0, -kInf, 3.0}});
 }
 
+// Calls of kernel `opcode` in the function, and how many of them run the
+// elementwise form of a density.
+int count_kernel(const Prog& p, uint16_t opcode, int* elementwise = nullptr) {
+  int n = 0;
+  if (elementwise) *elementwise = 0;
+  std::vector<uint32_t> stack{p.m.functions[p.fn].body};
+  while (!stack.empty()) {
+    const Region& r = p.m.regions[stack.back()];
+    stack.pop_back();
+    for (uint32_t oi : r.ops) {
+      const ir::Op& op = p.m.ops[oi];
+      for (int k = 0; k < op.n_regions; ++k)
+        stack.push_back(op.first_region + (uint32_t)k);
+      if (op.kind != OpKind::CallKernel || p.m.sites[op.aux].opcode != opcode)
+        continue;
+      ++n;
+      if (elementwise &&
+          (p.m.sites[op.aux].variant & DensityMode::kElementwiseBit))
+        ++*elementwise;
+    }
+  }
+  return n;
+}
+
+// Long Unary ops run as vector kernels where a kernel has the op's bits.
+void test_vectorize_unary_kernels() {
+  const int n = 20;
+  const auto program = [&](FunctionRole role) {
+    Prog p;
+    Builder b(p.m);
+    p.fn = b.begin_function(role);
+    const ValueId x = b.param(Type::vec(n));
+    const ValueId s = b.param(Type::vec(8));
+    std::vector<double> w;
+    for (int k = 0; k < n; ++k) w.push_back(0.25 * k - 1.5);
+    const ValueId wv = b.constant_vec(w);
+    for (UnaryOp op :
+         {UnaryOp::Exp, UnaryOp::Tanh, UnaryOp::Sqrt, UnaryOp::Square,
+          UnaryOp::Log1m, UnaryOp::Log, UnaryOp::InvLogit, UnaryOp::Logit})
+      b.target_add(b.reduce(ReduceOp::Sum, mul(b, b.unary(op, x), wv)));
+    // Too short for a kernel.
+    b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, s)));
+    return p;
+  };
+  std::vector<std::vector<double>> pts(2);
+  for (int k = 0; k < n + 8; ++k) {
+    pts[0].push_back(0.03 + 0.045 * k);               // in (0, 1)
+    pts[1].push_back(k == 7 ? 1.5 : 0.5 - 0.02 * k);  // log1m(1.5) throws
+  }
+  const Prog before = program(FunctionRole::LogProb);
+  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Strict ? "strict "
+                            : mode == FpMode::Fast ? "fast "
+                                                   : "default ";
+    Prog p = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(p.m, p.fn, o);
+    for (uint16_t code : {OP_EXPV, OP_TANHV, OP_SQRT, OP_SQUARE, OP_LOG1M})
+      expect_count(tag + "kernel " + std::to_string(code),
+                   count_kernel(p, code), 1);
+    for (UnaryOp op :
+         {UnaryOp::Tanh, UnaryOp::Sqrt, UnaryOp::Square, UnaryOp::Log1m})
+      expect_count(tag + "no unary " + std::to_string((int)op),
+                   count(p, OpKind::Unary, op), 0);
+    expect_count(tag + "short exp stays", count(p, OpKind::Unary, UnaryOp::Exp),
+                 1);
+    // The vector inv_logit and logit kernels have other bits; the packet log
+    // only in Fast.
+    expect_count(tag + "inv_logit stays",
+                 count(p, OpKind::Unary, UnaryOp::InvLogit), 1);
+    expect_count(tag + "logit stays", count(p, OpKind::Unary, UnaryOp::Logit),
+                 1);
+    expect_count(tag + "log", count(p, OpKind::Unary, UnaryOp::Log),
+                 mode == FpMode::Fast ? 0 : 1);
+    expect_count(tag + "log kernel", count_kernel(p, OP_LOGV),
+                 mode == FpMode::Fast ? 1 : 0);
+    if (mode == FpMode::Fast) {
+      check_parity(tag + "unary kernels", before, p, pts, 1e-15);
+    } else {
+      check_parity(tag + "unary kernels", before, p, pts);
+      check_parity(tag + "unary kernels native", before, p, pts, 0.0, true);
+    }
+  }
+  // A callback keeps its Unary ops.
+  Prog cb = program(FunctionRole::Callback);
+  pass_vectorize_for_interp(cb.m, cb.fn);
+  expect_count("callback keeps unary ops", count(cb, OpKind::Unary), 9);
+  expect_count("callback has no tanh kernel", count_kernel(cb, OP_TANHV), 0);
+}
+
+// A loop of density terms over indexed elements, as `y[i] ~ normal(alpha[g[i]]
+// + 0.5 * x[i], sigma)`, with g a constant array of 1-based groups. With
+// `sigma_param`, sigma is an active parameter; without, the constant 1.5.
+// With `weighted`, each term is scaled by w[i] first.
+Prog density_loop_program(const std::vector<double>& groups, bool sigma_param,
+                          bool weighted) {
+  const int n = (int)groups.size(), k = 5;
+  std::vector<double> data;
+  for (int i = 0; i < n; ++i) data.push_back(std::sin(1.7 * i) + 0.1 * i);
+  for (int i = 0; i < n; ++i) data.push_back(0.3 * i - 2.0);
+  for (int i = 0; i < n; ++i) data.push_back(0.5 + 0.05 * i);
+  return build(
+      [&](Builder& b) {
+        const ValueId alpha = b.param(Type::vec(k));
+        const ValueId sigma =
+            sigma_param ? b.param(Type::scalar()) : b.constant(1.5);
+        const ValueId y = b.data(Type::vec(n), 0);
+        const ValueId x = b.data(Type::vec(n), n);
+        const ValueId w = b.data(Type::vec(n), 2 * n);
+        const ValueId g = b.constant_vec(groups);
+        KernelSite s;
+        const uint8_t active = sigma_param ? 6 : 2;
+        if (!bind_kernel_site(OP_NORMAL_LPDF, active, {1, 1, 1}, 1, {}, nullptr,
+                              &s))
+          throw std::runtime_error("no normal_lpdf kernel");
+        s.adjoint_mask = active;
+        const uint32_t site = b.add_site(s);
+        b.for_loop(
+            i32(b, 0), i32(b, n - 1), {},
+            [&](ValueId i, const std::vector<ValueId>&) {
+              const ValueId g1 = b.cast(CastOp::ToI32, b.extract(g, {i}));
+              b.check_index(g1, k);
+              const ValueId gi = b.binary(BinaryOp::ISub, g1, i32(b, 1));
+              const ValueId mu =
+                  add(b, b.extract(alpha, {gi}),
+                      mul(b, b.extract(x, {i}), b.constant(0.5)));
+              ValueId d = b.call_kernel(site, {b.extract(y, {i}), mu, sigma},
+                                        {Type::scalar()})[0];
+              if (weighted) d = mul(b, b.extract(w, {i}), d);
+              b.target_add(d);
+              return std::vector<ValueId>{};
+            });
+        b.target_add(b.reduce(ReduceOp::Sum, alpha));
+      },
+      data);
+}
+
+// A loop's density terms over gathered elements become one call of the
+// density's elementwise form.
+void test_vectorize_density_loops() {
+  std::vector<double> groups, perm;
+  for (int i = 0; i < 24; ++i) groups.push_back(1 + (i * 3) % 5);
+  for (int i = 0; i < 5; ++i) perm.push_back(1 + (i * 2) % 5);
+  const std::vector<std::vector<double>> pts = {
+      {0.1, -0.4, 0.8, 1.2, -1.0, 1.3},
+      {2.0, 0.5, -0.3, 0.0, 0.25, 0.7},
+      {0.1, 0.2, 0.3, 0.4, 0.5, -1.0}};  // sigma < 0 throws
+  const auto vectorized = [&](const Prog& before, FpMode mode, Prog* out) {
+    *out = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    const PassStats st = run_stanlir_passes(out->m, out->fn, o);
+    return st.loops_vectorized;
+  };
+  for (bool weighted : {false, true}) {
+    const std::string tag = weighted ? "weighted " : "";
+    const Prog before = density_loop_program(groups, true, weighted);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog p;
+      expect_count(tag + "loop vectorized", vectorized(before, mode, &p), 1);
+      int elt = 0;
+      expect_count(tag + "no loop", count(p, OpKind::For), 0);
+      expect_count(tag + "one density", count_kernel(p, OP_NORMAL_LPDF, &elt),
+                   1);
+      expect_count(tag + "elementwise density", elt, 1);
+      expect_count(tag + "gather", count(p, OpKind::Gather), 1);
+      expect_count(tag + "no check", count(p, OpKind::CheckIndex), 0);
+      // Each term keeps its bits and adds in trip order; only the adjoints
+      // of sigma and of the groups' alphas sum in another order.
+      check_parity(tag + "density loop", before, p, pts, 1e-14);
+      check_parity(tag + "density loop native", before, p, pts, 1e-14, true);
+      const auto a = compile(before), c = compile(p);
+      for (const auto& pt : pts) {
+        const Outcome want = evaluate(*a, pt), got = evaluate(*c, pt);
+        if (!want.threw) expect_match(tag + "lp bits", got.lp, want.lp, 0.0);
+      }
+    }
+    // Strict keeps the loop: sigma is active, and alphas are read on more
+    // than one trip.
+    Prog s;
+    expect_count(tag + "strict keeps loop",
+                 vectorized(before, FpMode::Strict, &s), 0);
+    expect_count(tag + "strict loop", count(s, OpKind::For), 1);
+    check_parity(tag + "strict density loop", before, s, pts);
+  }
+  {
+    // A constant sigma and distinct groups: Strict vectorizes too, with
+    // the same bits in value and gradient.
+    const Prog before = density_loop_program(perm, false, false);
+    Prog p;
+    expect_count("strict exact loop vectorized",
+                 vectorized(before, FpMode::Strict, &p), 1);
+    expect_count("strict exact no loop", count(p, OpKind::For), 0);
+    const std::vector<std::vector<double>> five = {
+        {0.1, -0.4, 0.8, 1.2, -1.0}, {kNaN, 0.5, -0.3, kInf, 0.25}};
+    check_parity("strict exact density loop", before, p, five);
+    check_parity("strict exact density loop native", before, p, five, 0.0,
+                 true);
+  }
+  {
+    // A group out of range on one trip keeps the loop, which throws there.
+    std::vector<double> bad = groups;
+    bad[17] = 6;
+    const Prog before = density_loop_program(bad, true, false);
+    Prog p;
+    expect_count("bad index keeps loop",
+                 vectorized(before, FpMode::Default, &p), 0);
+    expect_count("bad index loop", count(p, OpKind::For), 1);
+    check_parity("bad index", before, p, pts);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The whole pipeline
 
@@ -2105,6 +2318,8 @@ int main() {
       {"dce_constant_if_zero_for_dead_carried",
        test_dce_constant_if_zero_for_dead_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},
+      {"vectorize_unary_kernels", test_vectorize_unary_kernels},
+      {"vectorize_density_loops", test_vectorize_density_loops},
       {"full_pipeline_complex_model", test_full_pipeline_complex_model},
       {"loop_data_tables", test_loop_data_tables},
       {"loop_compaction", test_loop_compaction},
