@@ -14,6 +14,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/packet_unary.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 
@@ -30,6 +31,11 @@
 
 using namespace stanli;
 using namespace stanli::ir;
+
+// stanlir_passes.cpp; run_model_passes calls it last, outside Strict.
+namespace stanli::ir {
+int pass_gather_kernels(Module& m, uint32_t fn_idx);
+}
 
 namespace {
 
@@ -1624,6 +1630,59 @@ void test_fuse_run_dots() {
   }
 }
 
+// Long Gathers of an active container at constant indices, sorted (as an
+// index by group) and unsorted, become calls of OP_GATHER, whose pullback
+// sums each element's adjoints in another order. A short Gather, a run
+// Gather, a Gather of data and a Gather with an index out of range stay.
+int count_kernel(const Prog& p, uint16_t opcode, int* elementwise);
+
+void test_gather_kernels() {
+  std::vector<double> x;
+  for (int k = 0; k < 40; ++k) x.push_back(0.4 + 0.05 * k);
+  for (bool bad : {false, true}) {
+    const Prog before = build(
+        [bad](Builder& b) {
+          const ValueId th = b.param(Type::vec(20));
+          const ValueId xd = b.data(Type::vec(40), 0);
+          std::vector<int32_t> sorted, mixed, small, inactive;
+          for (int k = 0; k < 40; ++k) {
+            sorted.push_back(k * 20 / 40);
+            mixed.push_back((k * 7 + 3) % 20);
+            inactive.push_back((k * 3) % 40);
+          }
+          if (bad) mixed[17] = 20;
+          for (int k = 0; k < 5; ++k) small.push_back(19 - 2 * k);
+          const auto term = [&](ValueId v, ValueId w) {
+            b.target_add(
+                b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, mul(b, v, w))));
+          };
+          term(b.gather(th, b.constant_ivec(sorted)), xd);
+          term(b.gather(th, b.constant_ivec(mixed)),
+               b.gather(xd, b.constant_ivec(inactive)));
+          term(b.gather(th, b.constant_ivec(small)),
+               b.gather_run(th, i32(b, 3), 5));
+          term(b.gather_run(th, i32(b, 1), 18),
+               b.gather_run(th, i32(b, 2), 18));
+        },
+        x);
+    std::vector<std::vector<double>> pts;
+    for (int q = 0; q < 3; ++q) {
+      std::vector<double> t;
+      for (int k = 0; k < 20; ++k) t.push_back(std::sin(1.3 * k + q) * (q + 1));
+      pts.push_back(t);
+    }
+    const std::string tag = bad ? "gather kernels bad index" : "gather kernels";
+    Prog p = before;
+    const int made = pass_gather_kernels(p.m, p.fn);
+    expect_count(tag + " made", made, bad ? 1 : 2);
+    expect_count(tag + " kernels", count_kernel(p, OP_GATHER, nullptr),
+                 bad ? 1 : 2);
+    expect_count(tag + " Gathers left", count(p, OpKind::Gather), bad ? 6 : 5);
+    check_parity(tag, before, p, pts, 1e-14);
+    check_parity(tag + " native", before, p, pts, 1e-14, true);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // DCE and control folding
 
@@ -1753,9 +1812,10 @@ void test_vectorize_for_interp() {
                {{0.1, -0.5, 2.0, 0.0}, {kNaN, 1.0, -kInf, 3.0}});
 }
 
-// A loop that scales data by an active scalar. The vectorized loop reads
-// the scalar through a Gather, whose pullback adds the trips' contributions
-// in the loop's descending order, so the gradient keeps the loop's bits.
+// A loop that divides data by an active scalar. Division has no
+// elementwise kernel, so the vectorized loop reads the scalar through a
+// Gather, whose pullback adds the trips' contributions in the loop's
+// descending order, and the gradient keeps the loop's bits.
 void test_vectorize_active_scalar_order() {
   std::vector<double> data;
   for (int k = 0; k < 64; ++k)
@@ -1767,12 +1827,14 @@ void test_vectorize_active_scalar_order() {
         const ValueId u = b.extract(th, {i32(b, 1)});
         const ValueId x = b.data(Type::vec(64), 0);
         std::vector<double> zeros(64, 0.0);
-        const auto acc = b.for_loop(
-            i32(b, 0), i32(b, 63), {b.constant_vec(zeros)},
-            [&](ValueId i, const std::vector<ValueId>& c) {
-              const ValueId y = add(b, mul(b, s, b.extract(x, {i})), u);
-              return std::vector<ValueId>{b.insert(c[0], {i}, y)};
-            });
+        const auto acc =
+            b.for_loop(i32(b, 0), i32(b, 63), {b.constant_vec(zeros)},
+                       [&](ValueId i, const std::vector<ValueId>& c) {
+                         const ValueId y = b.binary(
+                             BinaryOp::Div,
+                             b.binary(BinaryOp::Div, b.extract(x, {i}), s), u);
+                         return std::vector<ValueId>{b.insert(c[0], {i}, y)};
+                       });
         b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, acc[0])));
       },
       data);
@@ -1786,6 +1848,75 @@ void test_vectorize_active_scalar_order() {
                {{0.3, -1.7}, {1e-3, 2.5}, {-4.0, 1e6}});
 }
 
+int count_kernel(const Prog& p, uint16_t opcode, int* elementwise);
+
+// y[i] = s * x[i] + u and z[i] = x[i] * b[2] - x[i], with active scalars s
+// and u and an element b[2] that every trip reads. Each add, subtract and
+// multiply of more than kPairwiseBlock lanes becomes its elementwise
+// kernel, which takes a loop-invariant scalar without a Gather: each lane
+// keeps the native op's bits, and the scalar's adjoint is the pairwise sum
+// of the lanes' contributions (pairwise_sum.hpp), within a few ULP of the
+// loop's descending sum for these well-conditioned terms. b[2] is read
+// once, before the loop. Short loops keep the Binary ops; Strict keeps
+// the loop.
+void test_vectorize_scalar_kernels() {
+  for (int trip : {64, 6}) {
+    std::vector<double> data;
+    for (int k = 0; k < trip; ++k) data.push_back(0.5 + 0.03 * k);
+    const Prog before = build(
+        [trip](Builder& b) {
+          const ValueId th = b.param(Type::vec(5));
+          const ValueId s = b.extract(th, {i32(b, 0)});
+          const ValueId u = b.extract(th, {i32(b, 1)});
+          const ValueId x = b.data(Type::vec(trip), 0);
+          std::vector<double> zeros((size_t)trip, 0.0);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, trip - 1),
+              {b.constant_vec(zeros), b.constant_vec(zeros)},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId xi = b.extract(x, {i});
+                const ValueId y = add(b, mul(b, s, xi), u);
+                const ValueId z = b.binary(
+                    BinaryOp::Sub, mul(b, xi, b.extract(th, {i32(b, 2)})), xi);
+                return std::vector<ValueId>{b.insert(c[0], {i}, y),
+                                            b.insert(c[1], {i}, z)};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, acc[0])));
+          b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, acc[1])));
+        },
+        data);
+    const std::string tag = "trip " + std::to_string(trip) + " ";
+    const std::vector<std::vector<double>> pts = {
+        {0.3, -1.7, 0.2, 0, 0}, {1.1, 2.5, -0.4, 0, 0}, {-4.0, 0.5, 1.5, 0, 0}};
+    Prog p = before;
+    PassStats st;
+    pass_vectorize_for_interp(p.m, p.fn, &st);
+    pass_dce_and_cleanup(p.m, p.fn);
+    expect_count(tag + "loops vectorized", st.loops_vectorized, 1);
+    const bool long_loop = trip > (int)kPairwiseBlock;
+    expect_count(tag + "mul kernels", count_kernel(p, OP_MUL, nullptr),
+                 long_loop ? 2 : 0);
+    expect_count(tag + "add kernels", count_kernel(p, OP_ADD, nullptr),
+                 long_loop ? 1 : 0);
+    expect_count(tag + "sub kernels", count_kernel(p, OP_SUB, nullptr),
+                 long_loop ? 1 : 0);
+    // b[2] is one Extract before the loop, not a Gather of it per trip.
+    expect_count(tag + "gathers", count(p, OpKind::Gather), long_loop ? 0 : 3);
+    check_parity(tag + "scalar kernels", before, p, pts,
+                 long_loop ? 1e-14 : 0.0);
+    check_parity(tag + "scalar kernels native", before, p, pts,
+                 long_loop ? 1e-14 : 0.0, true);
+    Prog q = before;
+    run_stanlir_passes(q.m, q.fn, [] {
+      PassOptions o = mode_options(FpMode::Strict);
+      o.vectorize_for_interp = true;
+      return o;
+    }());
+    expect_count(tag + "strict keeps loop", count(q, OpKind::For), 1);
+    check_parity(tag + "strict scalar kernels", before, q, pts);
+  }
+}
+
 // log_omega[k, n] = normal_lpdf(y[n] | mu[k], sigma) for three states, as
 // an HMM's emission matrix is written: each trip stores three calls into
 // a column of a 3 x N matrix. The loop becomes one elementwise call over
@@ -1796,7 +1927,9 @@ void test_vectorize_active_scalar_order() {
 // y[t - k]; target += normal_lpdf(y[t] | mu, 0.5); }. Outside Strict the
 // three-trip inner loop is unrolled, so the outer loop vectorizes, and the
 // shifted reads of y fold into constants once they are whole vectors.
-// Strict keeps both loops.
+// Each b[k] is read once, before the loop, and the terms become one vector
+// normal_lpdf call, whose error names the element that failed. Strict
+// keeps both loops.
 void test_vectorize_unrolled_inner_loop() {
   std::vector<double> y;
   for (int k = 0; k < 16; ++k) y.push_back(std::sin(0.7 * k) + 0.1 * k);
@@ -1844,13 +1977,24 @@ void test_vectorize_unrolled_inner_loop() {
       pass_vectorize_for_interp(p.m, p.fn, &st);
       pass_dce_and_cleanup(p.m, p.fn);
       expect_count("unrolled loops vectorized", st.loops_vectorized, 1);
-      expect_count("no data reads left", count(p, OpKind::Extract), 1);
+      // a and b[1..3]; no element of y.
+      expect_count("no data reads left", count(p, OpKind::Extract), 4);
+      expect_count("no gathers", count(p, OpKind::Gather), 0);
     }
     expect_count(std::string(strict ? "strict" : "default") + " loops",
                  count(p, OpKind::For), strict ? 2 : 0);
-    check_parity(
-        std::string(strict ? "strict" : "default") + " unrolled inner loop",
-        before, p, pts);
+    if (strict) {
+      check_parity("strict unrolled inner loop", before, p, pts);
+      continue;
+    }
+    check_parity("default unrolled inner loop", before, p, {pts[0], pts[2]},
+                 1e-14);
+    const auto a = compile(before), c = compile(p);
+    const Outcome want = evaluate(*a, pts[1]), got = evaluate(*c, pts[1]);
+    expect_true("default nan throws", want.threw && got.threw);
+    expect_true(
+        "default nan domain error",
+        got.error.rfind("St12domain_error: normal_lpdf: Location", 0) == 0);
   }
 }
 
@@ -2119,8 +2263,11 @@ Prog density_loop_program(const std::vector<double>& groups, bool sigma_param,
       data);
 }
 
-// A loop's density terms over gathered elements become one call of the
-// density's elementwise form.
+// A loop's density terms over gathered elements become one density call.
+// Outside Strict, a term that only its TargetAdd reads becomes the vector
+// call, which adds the terms in its own order, as pass_reroll_densities'
+// call does; a term that something else reads first (`weighted`) becomes
+// the elementwise form, whose lanes the TargetAdd adds in trip order.
 void test_vectorize_density_loops() {
   std::vector<double> groups, perm;
   for (int i = 0; i < 24; ++i) groups.push_back(1 + (i * 3) % 5);
@@ -2146,13 +2293,16 @@ void test_vectorize_density_loops() {
       expect_count(tag + "no loop", count(p, OpKind::For), 0);
       expect_count(tag + "one density", count_kernel(p, OP_NORMAL_LPDF, &elt),
                    1);
-      expect_count(tag + "elementwise density", elt, 1);
+      expect_count(tag + "elementwise density", elt, weighted ? 1 : 0);
       expect_count(tag + "gather", count(p, OpKind::Gather), 1);
       expect_count(tag + "no check", count(p, OpKind::CheckIndex), 0);
-      // Each term keeps its bits and adds in trip order; only the adjoints
-      // of sigma and of the groups' alphas sum in another order.
+      // The adjoints of sigma and of the groups' alphas sum in another
+      // order, and so do the vector call's terms.
       check_parity(tag + "density loop", before, p, pts, 1e-14);
       check_parity(tag + "density loop native", before, p, pts, 1e-14, true);
+      if (!weighted) continue;
+      // The elementwise form keeps each term's bits and adds them in trip
+      // order.
       const auto a = compile(before), c = compile(p);
       for (const auto& pt : pts) {
         const Outcome want = evaluate(*a, pt), got = evaluate(*c, pt);
@@ -2175,6 +2325,9 @@ void test_vectorize_density_loops() {
     expect_count("strict exact loop vectorized",
                  vectorized(before, FpMode::Strict, &p), 1);
     expect_count("strict exact no loop", count(p, OpKind::For), 0);
+    int elt = 0;
+    count_kernel(p, OP_NORMAL_LPDF, &elt);
+    expect_count("strict exact elementwise density", elt, 1);
     const std::vector<std::vector<double>> five = {
         {0.1, -0.4, 0.8, 1.2, -1.0}, {kNaN, 0.5, -0.3, kInf, 0.25}};
     check_parity("strict exact density loop", before, p, five);
@@ -2764,6 +2917,7 @@ int main() {
        test_dce_constant_if_zero_for_dead_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},
       {"vectorize_active_scalar_order", test_vectorize_active_scalar_order},
+      {"vectorize_scalar_kernels", test_vectorize_scalar_kernels},
       {"vectorize_unary_kernels", test_vectorize_unary_kernels},
       {"vectorize_density_loops", test_vectorize_density_loops},
       {"vectorize_interleaved_store", test_vectorize_interleaved_store},
@@ -2774,6 +2928,7 @@ int main() {
       {"loop_data_tables", test_loop_data_tables},
       {"loop_compaction", test_loop_compaction},
       {"fuse_run_dots", test_fuse_run_dots},
+      {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},
   };
   for (const auto& c : cases) {

@@ -21,6 +21,7 @@
 #include "oplist.hpp"
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
 
 #include <algorithm>
@@ -1107,6 +1108,9 @@ struct IrCase {
   bool bad_y = false;     // a negative count
   bool inf_beta = false;  // beta[1] = inf
   bool vector_form = false;
+  // alpha from a loop that stores base[n] + terms into a new vector, which
+  // the loop vectorizer can lift.
+  bool lane_loop = false;
   Miss miss = kNoMiss;
 };
 
@@ -1199,6 +1203,29 @@ GlmFn build_glm_fn(const IrCase& c) {
       const ValueId s1 = b.binary(BinaryOp::Add, base, term(0));
       alpha = b.binary(BinaryOp::Add, s1, term(1));
     }
+  } else if (c.gathers >= 1 && c.lane_loop) {
+    std::vector<int32_t> J[2] = {std::vector<int32_t>((size_t)N),
+                                 std::vector<int32_t>((size_t)N)};
+    for (int64_t n = 0; n < N; ++n) {
+      J[0][(size_t)n] = (int32_t)((n * 5) % c.G1);
+      J[1][(size_t)n] = (int32_t)((n * 3) % c.G2);
+    }
+    const ValueId Jc[2] = {b.constant_ivec(J[0]), b.constant_ivec(J[1])};
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32((int32_t)N - 1),
+        {b.constant_vec(std::vector<double>((size_t)N, 0.0))},
+        [&](ValueId n, const std::vector<ValueId>& cr) {
+          const auto term = [&](int k) {
+            const ValueId rj = b.extract(r[k], {b.extract(Jc[k], {n})});
+            if (zk[k] == kNoZ) return rj;
+            return b.binary(BinaryOp::Mul, rj,
+                            zk[k] == kVectorZ ? b.extract(Z[k], {n}) : Z[k]);
+          };
+          ValueId val = b.binary(BinaryOp::Add, b.extract(base, {n}), term(0));
+          if (c.gathers == 2) val = b.binary(BinaryOp::Add, val, term(1));
+          return std::vector<ValueId>{b.insert(cr[0], {n}, val)};
+        });
+    alpha = out[0];
   } else if (c.gathers >= 1) {
     std::vector<double> J1((size_t)N);
     std::vector<int32_t> J2((size_t)N);
@@ -1423,6 +1450,47 @@ void check_ir(const IrCase& c, int want_gathers) {
   }
 }
 
+// The whole-model passes vectorize loops before the GLM fusion
+// (run_model_passes): the loop that builds alpha becomes whole-vector
+// Gather, multiply and add ops, which take the elementwise kernels for
+// N > kPairwiseBlock, and the fusion then takes its gathers as it takes
+// those that lowering lifted. Nothing of alpha's terms is left.
+void check_vectorize_then_fuse() {
+  for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::NormalId})
+    for (int g = 1; g <= 2; ++g) {
+      IrCase c;
+      c.fam = fam;
+      c.gathers = g;
+      c.contract = false;
+      c.lane_loop = true;
+      c.name = std::string("vectorized loop ") + glm_family_name(fam) + " g" +
+               std::to_string(g);
+      ++cases_run;
+      const GlmFn plain = build_glm_fn(c);
+      const IrRun ref = run_ir(program_of(plain), plain.x, false);
+      GlmFn f = plain;
+      ir::PassStats st;
+      ir::pass_vectorize_for_interp(f.m, f.fn, &st);
+      expect_true(c.name + ": loop vectorized", st.loops_vectorized == 1);
+      expect_true(c.name + ": no loop", count_kind(f, OpKind::For) == 0);
+      expect_true(c.name + ": add kernels", count_sites(f, OP_ADD) > 0);
+      expect_true(c.name + ": one site",
+                  pass_fuse_glm_gather(f.m, f.fn, FuseGlmOptions{}) == 1);
+      int n_gathers = -1;
+      for (const ir::KernelSite& s : f.m.sites)
+        if (s.opcode == OP_FUSED_GLM_GATHER)
+          n_gathers = fused_glm_layout(s.idata.data(), (int64_t)s.idata.size())
+                          .n_gathers;
+      expect_true(c.name + ": gathers " + std::to_string(n_gathers),
+                  n_gathers == g);
+      ir::pass_dce_and_cleanup(f.m, f.fn);
+      expect_true(c.name + ": terms gone", count_kind(f, OpKind::Gather) == 0 &&
+                                               count_sites(f, OP_ADD) == 0 &&
+                                               count_sites(f, OP_MUL) == 0);
+      expect_close(c.name, run_ir(program_of(f), f.x, false), ref, (double)c.N);
+    }
+}
+
 }  // namespace irglm
 
 void check_stanlir_pass() {
@@ -1535,6 +1603,7 @@ int main() {
   check_env();
   check_vectorize();
   check_stanlir_pass();
+  irglm::check_vectorize_then_fuse();
   std::printf("%d cases\n", cases_run);
   print_ulp_stats();
   return finish("test_stanlir_fuse_glm");

@@ -895,6 +895,28 @@ class IrGlmFuser {
     return true;
   }
 
+  // Add or Mul for a Binary of two operands, or for a plain call of the
+  // elementwise OP_ADD or OP_MUL kernel, which lowering and the loop
+  // vectorizer give an op of more than kPairwiseBlock elements: each
+  // element has the native op's bits either way. Pow otherwise.
+  BinaryOp binary_of(const ir::Op& op) const {
+    if (op.n_in != 2 || op.n_out != 1 || op.n_regions != 0)
+      return BinaryOp::Pow;
+    if (op.kind == OpKind::Binary && ((BinaryOp)op.sub == BinaryOp::Add ||
+                                      (BinaryOp)op.sub == BinaryOp::Mul))
+      return (BinaryOp)op.sub;
+    if (op.kind != OpKind::CallKernel ||
+        (ir::KernelCall)op.sub != ir::KernelCall::Forward)
+      return BinaryOp::Pow;
+    const ir::KernelSite& s = m_.sites[op.aux];
+    if (s.variant != 0 || s.udata != nullptr || s.stateful ||
+        s.dyn_lengths != 0)
+      return BinaryOp::Pow;
+    return s.opcode == OP_ADD   ? BinaryOp::Add
+           : s.opcode == OP_MUL ? BinaryOp::Mul
+                                : BinaryOp::Pow;
+  }
+
   // The vector form of the same alpha, as lowering writes brms's loop when
   // it lifts it to whole vectors: Add (or Fma) of the base and terms
   // Gather(r, J) or Gather(r, J) * Z, where J is a constant index vector of
@@ -912,8 +934,8 @@ class IrGlmFuser {
                       (depth == 0 || uses_[v.v] == 1);
     if (here) {
       const ir::Op& op = m_.ops[d];
-      if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
-          op.n_in == 2) {
+      const BinaryOp bop = binary_of(op);
+      if (bop == BinaryOp::Add) {
         nd.kind = Node::Sum;
         nd.lhs = parse_vec(m_.in(op, 0), N, nodes, depth + 1);
         nd.rhs = parse_vec(m_.in(op, 1), N, nodes, depth + 1);
@@ -930,8 +952,7 @@ class IrGlmFuser {
         nd.kind = Node::Sum;
         nd.lhs = (int)nodes->size() - 1;
         nd.rhs = parse_vec(m_.in(op, 2), N, nodes, depth + 1);
-      } else if (op.kind == OpKind::Binary &&
-                 (BinaryOp)op.sub == BinaryOp::Mul && op.n_in == 2) {
+      } else if (bop == BinaryOp::Mul) {
         nd.kind = Node::Prod;
         nd.a = m_.in(op, 0);
         nd.b = m_.in(op, 1);

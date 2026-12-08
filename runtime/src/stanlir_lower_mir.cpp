@@ -4845,17 +4845,33 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
   // elements takes the graph's elementwise kernel. Its pullback adds the
   // scalar's adjoint as add_sum does (pairwise_sum.hpp), where the native
   // op adds one term at a time.
+  // Two containers of more than kPairwiseBlock elements take it too: each
+  // element gets the native op's bits, and the kernel runs a long vector
+  // faster than generated code runs the elementwise op.
   const Val& scalar_operand = a.scalar() ? a : b;
   if ((op == BinaryOp::Add || op == BinaryOp::Sub || op == BinaryOp::Mul) &&
-      a.scalar() != b.scalar() && r.len > kPairwiseBlock &&
-      !scalar_operand.known) {
+      r.len > kPairwiseBlock &&
+      ((a.scalar() != b.scalar() && !scalar_operand.known) ||
+       (!a.scalar() && !b.scalar()))) {
     const uint16_t opcode = op == BinaryOp::Add   ? OP_ADD
                             : op == BinaryOp::Sub ? OP_SUB
                                                   : OP_MUL;
     Val out = r;
     out.is_int = false;
-    return kernel(opcode, {to_real(a), to_real(b)}, out, 0, 0x3, {},
-                  "elementwise");
+    out = kernel(opcode, {to_real(a), to_real(b)}, out, 0, 0x3, {},
+                 "elementwise");
+    // The operands' lengths are fixed and agree, so the call cannot throw:
+    // dead code removal may drop it once nothing reads it (as when the GLM
+    // fusion takes the terms of mu).
+    if (!out.known && !m_.ops.empty()) {
+      Op& call = m_.ops.back();
+      if (call.kind == OpKind::CallKernel && call.n_out == 1 &&
+          m_.out(call, 0) == out.v) {
+        call.flags &= ~kMayThrow;
+        m_.sites[call.aux].may_throw = false;
+      }
+    }
+    return out;
   }
   const ValueId x = as_real(a), y = as_real(b);
   Type t = m_.type(x).size() >= m_.type(y).size() ? m_.type(x) : m_.type(y);
@@ -7632,6 +7648,10 @@ LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
   return unrolled.ok ? unrolled : r;
 }
 
+// stanlir_passes.cpp: outside Strict, a long Gather of an active real
+// container at constant in-range indices becomes a call of OP_GATHER.
+int pass_gather_kernels(Module& m, uint32_t fn_idx);
+
 namespace {
 
 // The passes of a whole-model program, on its plain function before AD.
@@ -7690,14 +7710,17 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     pass_collapse(m, fn);
     stage("collapse");
   }
+  // Before the GLM fusion, which then sees the whole-container ops of a
+  // vectorized loop (mu[n] += r[J[n]] * Z[n]) as it sees those that the
+  // compiler vectorized.
+  if (passes.vectorize_for_interp) {
+    pass_vectorize_for_interp(m, fn);
+    stage("vectorize_for_interp");
+  }
   const FuseGlmOptions glm = fuse_glm_options_from_env();
   if (glm.enabled && !passes.strict) {
     pass_fuse_glm_gather(m, fn, glm);
     stage("fuse_glm_gather");
-  }
-  if (passes.vectorize_for_interp) {
-    pass_vectorize_for_interp(m, fn);
-    stage("vectorize_for_interp");
   }
   if (passes.fast_math && !passes.strict) {
     pass_fuse_fma(m, fn, true);
@@ -7705,6 +7728,10 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   }
   pass_fuse_run_dots(m, fn, true);
   stage("fuse_run_dots");
+  if (!passes.strict) {
+    pass_gather_kernels(m, fn);
+    stage("gather_kernels");
+  }
 }
 
 LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,

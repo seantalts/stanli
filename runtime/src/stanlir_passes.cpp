@@ -4423,12 +4423,28 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
 //   and loop-invariant scalars: one call of its elementwise form
 //   (DensityMode::elementwise), whose element i is trip i's value and
 //   partials bit for bit. A TargetAdd of the lanes adds them in trip order.
-// - Active loop-invariant scalars, outside Strict. Their adjoint then sums
-//   the trips' contributions in ascending order rather than in the loop's
-//   descending order; Strict keeps the loop. Strict also keeps a loop whose
-//   density reads an active scalar (the elementwise backward sums its
-//   contributions before adding them), or that gathers an element of an
-//   active container on two trips.
+// - Active loop-invariant scalars, outside Strict. An elementwise op reads
+//   such a scalar through a Gather of it per trip, whose pullback adds the
+//   trips' contributions in the loop's descending order (Default mode).
+//   Strict keeps the loop. Strict also keeps a loop whose density reads an
+//   active scalar (the elementwise backward sums its contributions before
+//   adding them), or that gathers an element of an active container on two
+//   trips.
+//
+// Outside Strict, three more rules apply:
+//
+// - A real add, subtract or multiply of more than kPairwiseBlock lanes
+//   becomes a call of the OP_ADD, OP_SUB or OP_MUL kernel, as lowering
+//   writes such an op of whole containers. A loop-invariant scalar operand
+//   then needs no Gather: its adjoint is the pairwise sum of the lanes'
+//   contributions (pairwise_sum.hpp).
+// - An Extract of a loop-invariant container at an index that is the same
+//   on every trip reads that element once, before the loop; the ops that
+//   use it take it as a loop-invariant scalar.
+// - A density call whose lanes only its TargetAdd reads becomes the
+//   density's vector call, which adds the terms in its own order, as
+//   pass_reroll_densities' call does. Its error names the element that
+//   failed, as the vector call's errors do.
 //
 // At most one op of a vectorized body may throw, so the first error that a
 // failing call raises stays the same.
@@ -4587,13 +4603,35 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       return std::any_of(spread.begin(), spread.end(),
                          [&](const auto& kv) { return kv.second.v == w.v; });
     };
+    // A trip's element of a loop-invariant container at one index that
+    // every trip reads: that element, read once before the loop, and
+    // whether the container is active.
+    std::unordered_map<uint32_t, std::pair<ValueId, bool>> uniform;
+    // The elementwise density calls emitted for the body, by their lanes:
+    // the call's place in `emitted`, the scalar call's site and result, and
+    // the operands' lengths.
+    struct Density {
+      size_t at;
+      uint32_t site;
+      ValueId out;
+      vector<int64_t> lens;
+    };
+    std::unordered_map<uint32_t, Density> densities;
     auto operand = [&](ValueId v, ValueId* out, bool lane_op) {
       const auto it = vec.find(v.v);
       if (it != vec.end()) {
         *out = it->second;
         return true;
       }
-      if (outside(v) && len(m, v) == 1 && !strict && I.act(v) && lane_op &&
+      bool invariant = outside(v) && len(m, v) == 1;
+      bool active = invariant && I.act(v);
+      const auto ut = uniform.find(v.v);
+      if (ut != uniform.end()) {
+        v = ut->second.first;
+        invariant = true;
+        active = ut->second.second;
+      }
+      if (invariant && !strict && active && lane_op &&
           mode == FpMode::Default) {
         ValueId& g = spread[v.v];
         if (!g.valid()) {
@@ -4617,7 +4655,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
         *out = g;
         return true;
       }
-      if (outside(v) && len(m, v) == 1 && (!strict || !I.act(v))) {
+      if (invariant && (!strict || !active)) {
         *out = v;  // a loop-invariant scalar broadcasts
         return true;
       }
@@ -4694,6 +4732,43 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
             ok = false;
             break;
           }
+          // A real add, subtract or multiply of more than kPairwiseBlock
+          // lanes takes the elementwise kernel, as the lowering gives such
+          // an op of whole containers (elementwise_binary): each lane gets
+          // the bits of the native op, and a loop-invariant scalar operand
+          // gets its adjoint as pairwise_sum adds the lanes, which bounds
+          // the error of that sum by a multiple of log2(trip) rather than
+          // trip.
+          if (op.kind == OpKind::Binary && kernels && !strict &&
+              trip > kPairwiseBlock && f64(m, out0) &&
+              ((BinaryOp)op.sub == BinaryOp::Add ||
+               (BinaryOp)op.sub == BinaryOp::Sub ||
+               (BinaryOp)op.sub == BinaryOp::Mul)) {
+            ValueId x, y;
+            KernelSite s;
+            if (operand(m.in(op, 0), &x, false) &&
+                operand(m.in(op, 1), &y, false) && f64(m, x) && f64(m, y) &&
+                (len(m, x) == trip || len(m, x) == 1) &&
+                (len(m, y) == trip || len(m, y) == 1) &&
+                (len(m, x) != 1 || len(m, y) != 1) &&
+                bind_kernel_site((BinaryOp)op.sub == BinaryOp::Add   ? OP_ADD
+                                 : (BinaryOp)op.sub == BinaryOp::Sub ? OP_SUB
+                                                                     : OP_MUL,
+                                 0, {len(m, x), len(m, y)}, trip, {}, nullptr,
+                                 &s)) {
+              s.adjoint_mask = 0x3;
+              s.may_throw = false;
+              m.sites.push_back(std::move(s));
+              const ValueId w = add_value(
+                  m, lane_type(Elem::F64,
+                               (uint8_t)(m.type(out0).flags & kStaticVar)));
+              emitted.push_back(
+                  add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                         {x, y}, {w}, (uint32_t)m.sites.size() - 1, 0, 0));
+              vec[out0.v] = w;
+              break;
+            }
+          }
           vector<ValueId> ins;
           bool any_lane = false;
           for (int k = 0; ok && k < op.n_in; ++k) {
@@ -4745,6 +4820,22 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
                   [&](double j) { return j >= 0 && j < (double)size; }) ||
               (strict && I.act(x) && !distinct(*at))) {
             ok = false;
+            break;
+          }
+          // One index on every trip: that element, read once. Each op that
+          // reads it then takes it as a loop-invariant scalar.
+          if (std::all_of(at->begin(), at->end(),
+                          [&](double j) { return j == (*at)[0]; })) {
+            const int32_t j = (int32_t)(*at)[0];
+            const double jd = (double)j;
+            const auto c = new_const(m, Type::scalar(Elem::I32), &jd);
+            emitted.push_back(c.first);
+            Type st = Type::scalar(m.type(x).elem);
+            st.flags = (uint8_t)(m.type(x).flags & kStaticVar);
+            const ValueId s = add_value(m, st);
+            emitted.push_back(
+                add_op(m, OpKind::Extract, 0, {x, c.second}, {s}));
+            uniform[out0.v] = {s, I.act(x)};
             break;
           }
           ValueId& idx = gather_index[m.in(op, 1).v];
@@ -4814,6 +4905,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
                                    (uint32_t)m.sites.size() - 1, op.law,
                                    op.flags));
           vec[out0.v] = w;
+          densities[w.v] = {emitted.size() - 1, op.aux, out0, lens};
           break;
         }
         case OpKind::Insert: {
@@ -4841,6 +4933,30 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
           if (it == vec.end() || ++target_adds > 1) {
             ok = false;
             break;
+          }
+          // Outside Strict, a density term that only this TargetAdd reads
+          // becomes the density's vector call, which adds the trips' terms
+          // in its own order, as pass_reroll_densities' call does for the
+          // trips of an unrolled loop.
+          const auto dt = densities.find(it->second.v);
+          if (dt != densities.end() && !strict &&
+              I.n_uses(dt->second.out) == 1) {
+            const Density& d = dt->second;
+            const Op dop = m.ops[emitted[d.at]];
+            const KernelSite old = m.sites[d.site];
+            KernelSite s;
+            if (rebind(old, old.opcode, old.variant, d.lens, 1, &s)) {
+              m.sites.push_back(std::move(s));
+              const ValueId lp = add_value(m, m.type(d.out));
+              vector<ValueId> ins;
+              for (int k = 0; k < dop.n_in; ++k) ins.push_back(m.in(dop, k));
+              emitted[d.at] =
+                  add_op(m, OpKind::CallKernel, dop.sub, ins, {lp},
+                         (uint32_t)m.sites.size() - 1, dop.law, dop.flags);
+              emitted.push_back(
+                  add_op(m, OpKind::TargetAdd, 0, {lp}, {}, 0, 0, op.flags));
+              break;
+            }
           }
           emitted.push_back(add_op(m, OpKind::TargetAdd, 0, {it->second}, {}, 0,
                                    0, op.flags));
@@ -4873,7 +4989,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
         ValueId u;
         if (!operand(v, &u, false)) return false;
         if (len(m, u) == 1) {
-          if (!I.act(u) || (!strict && (!lane_op || mode == FpMode::Fast))) {
+          const auto ut = uniform.find(v.v);
+          const bool active =
+              ut != uniform.end() ? ut->second.second : I.act(u);
+          if (!active || (!strict && (!lane_op || mode == FpMode::Fast))) {
             *w = u;
             return true;
           }
@@ -5756,6 +5875,68 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     pass_forward_stores_and_inplace(m, fn_idx, o, &st);
   }
   return st;
+}
+
+// Outside Strict, a Gather of an active real container at constant indices
+// becomes a call of the OP_GATHER kernel, which the graph engine ran for
+// the same op. The forward copies the same elements. The kernel's pullback
+// adds the adjoints that one source element receives in ascending order,
+// in a register over each run of equal indices, or by scatter_add's
+// compensated sum when the indices outnumber the source 32 to 1
+// (gather_bwd); the Gather's pullback adds them one at a time in descending
+// order. The kernel reads its indices as integers and does not check them,
+// so every index must be in range, and the call cannot throw.
+//
+// It runs last, after every pass that reads a Gather (GLM fusion, the run
+// dots, CSE and the loop vectorizer). A short Gather stays: generated code
+// copies a few elements faster than it calls a kernel.
+int pass_gather_kernels(Module& m, uint32_t fn_idx) {
+  const FunctionRole role = m.functions.at(fn_idx).role;
+  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
+      role == FunctionRole::Jvp)
+    return 0;
+  constexpr int64_t kMinLen = 16;
+  // Each call counts toward the generated code's limit on kernel calls
+  // outside loops; a few hundred long gathers are far below it.
+  constexpr int kMaxCalls = 256;
+  const FnInfo I = analyze(m, fn_idx);
+  int n = 0;
+  for (uint32_t oi : I.ops) {
+    if (n >= kMaxCalls) break;
+    const Op op = m.ops[oi];
+    if (op.kind != OpKind::Gather || (op.law & kGatherRun) || op.n_in != 2 ||
+        op.n_out != 1 || op.n_regions != 0)
+      continue;
+    const ValueId x = m.in(op, 0), idx = m.in(op, 1), y = m.out(op, 0);
+    const int64_t size = len(m, x), ny = len(m, y);
+    if (m.type(x).elem != Elem::F64 || m.type(y).elem != Elem::F64 ||
+        !I.act(x) || ny < kMinLen || len(m, idx) != ny || !fits_i32(size))
+      continue;
+    const double* p = const_data(m, I, idx);
+    if (!p) continue;
+    vector<int32_t> at((size_t)ny);
+    bool ok = true;
+    for (int64_t k = 0; ok && k < ny; ++k) {
+      ok = p[k] == std::trunc(p[k]) && p[k] >= 0 && p[k] < (double)size;
+      if (ok) at[(size_t)k] = (int32_t)p[k];
+    }
+    KernelSite s;
+    if (!ok ||
+        !bind_kernel_site(OP_GATHER, 0, {size}, ny, std::move(at), nullptr, &s))
+      continue;
+    s.adjoint_mask = 0x1;
+    s.may_throw = false;
+    m.sites.push_back(std::move(s));
+    Op& g = m.ops[oi];
+    g.kind = OpKind::CallKernel;
+    g.sub = (uint16_t)KernelCall::Forward;
+    g.n_in = 1;
+    g.aux = (uint32_t)m.sites.size() - 1;
+    g.law = 0;
+    g.flags = (uint8_t)(g.flags & ~kMayThrow);
+    ++n;
+  }
+  return n;
 }
 
 }  // namespace ir
