@@ -7372,10 +7372,13 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   };
   stage("lower");
   PassOptions opt;
-  // Only --fast-math reassociates or contracts: the default mode keeps
-  // CmdStan's order of evaluation, as the strict tier does.
-  opt.fp_mode =
-      passes.fast_math && !passes.strict ? FpMode::Fast : FpMode::Strict;
+  // Only --fast-math reassociates or contracts. The default mode keeps
+  // CmdStan's order of evaluation, as the strict tier does, except that it
+  // merges copies of a target term (FpMode::Default, pass_cse), and the
+  // strict tier (STANLI_STRICT=1) does not.
+  opt.fp_mode = passes.strict      ? FpMode::Strict
+                : passes.fast_math ? FpMode::Fast
+                                   : FpMode::Default;
   if (!forward_only && opt.fp_mode == FpMode::Fast) {
     pass_unroll_density_loops(m, fn, opt);
     stage("unroll_density_loops");
@@ -7397,7 +7400,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   // An unrolled loop of scalar density calls adds its terms as the vector
   // call that the graph engine rerolled it into did. Fast mode leaves them
   // to collapse.
-  if (opt.fp_mode == FpMode::Strict) {
+  if (opt.fp_mode != FpMode::Fast) {
     pass_sum_density_runs(m, fn);
     stage("sum_density_runs");
   }

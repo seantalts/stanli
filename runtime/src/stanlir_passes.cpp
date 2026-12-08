@@ -18,8 +18,9 @@
 // Adjoints. Each use of a value adds its contribution to the value's
 // adjoint cell, in reverse order. A rewrite that merges two
 // parameter-dependent values, or hoists one out of a loop, sums those
-// contributions in a different grouping. FpMode::Strict refuses such
-// rewrites for parameter-dependent F64 values; Default and Fast allow them.
+// contributions in a different grouping. FpMode::Strict and Default refuse
+// such rewrites for parameter-dependent F64 values; Fast allows them.
+// Default makes one exception, for adjoints that are whole numbers (Cse).
 #include <stanli/dense_blas.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
@@ -390,8 +391,10 @@ FnInfo analyze(const Module& m, uint32_t fn_idx) {
 }
 
 // Whether a pass may change how the adjoint of `v` is accumulated.
+// Only Fast mode regroups an active value's adjoint; Default mode makes
+// only the exact merges of whole-number adjoints (Cse's term phases).
 bool may_regroup(const FnInfo& I, FpMode mode, ValueId v) {
-  return mode != FpMode::Strict || !I.act(v);
+  return mode == FpMode::Fast || !I.act(v);
 }
 
 // ---------------------------------------------------------------------------
@@ -1706,8 +1709,31 @@ bool commutative(const Op& op) {
   }
 }
 
+// Default mode keeps the order in which CmdStan accumulates adjoints, as
+// Strict does, with one exception that the term phases make. A value whose
+// every use is a TargetAdd, or a scalar Add whose own output is such a
+// value, has a whole-number adjoint: each TargetAdd adds 1 to it and an Add
+// passes it on. Two such values that compute the same thing from the same
+// inputs merge into one value whose adjoint is the sum of the two whole
+// numbers, which is exact, so the merged pullback runs once with seed k
+// where the copies ran k times with seed 1. The ops that only such a value
+// reads (in its region) merge with it when they match too: they then pass
+// on the same seed k. An op that something else also reads never merges,
+// so no other adjoint is summed before its pullback. The copies' adjoints
+// still reach the shared inputs in a different order. The term list then
+// names the survivor k times, and pass_split_target_sums replaces those
+// TargetAdds with one TargetAdd of the survivor times k.
+//
+// The term phases walk the function again after the walk that merges
+// values, with the same analysis. Phase::Terms merges only values that
+// TargetAdds read directly, which keeps a term that an Add of two terms
+// reads whole for the Add to merge as one; Phase::AllTerms then merges the
+// remaining whole values. A merge only adds uses to the value that it
+// keeps, which uses_ counts, and the walks skip the ops that they drop, so
+// what the analysis says about the rest still holds.
 class Cse {
  public:
+  enum class Phase { Values, Terms, AllTerms };
   Cse(Module& m, uint32_t fn_idx, const PassOptions& opt)
       : m_(m),
         I_(analyze(m, fn_idx)),
@@ -1716,7 +1742,14 @@ class Cse {
         drop_(m.ops.size(), 0) {}
 
   int run() {
-    scope(m_.functions[fn_].body);
+    const uint32_t body = m_.functions[fn_].body;
+    scope(body);
+    if (mode_ == FpMode::Default && whole_values()) {
+      phase_ = Phase::Terms;
+      scope(body);
+      phase_ = Phase::AllTerms;
+      scope(body);
+    }
     drop_ops(m_, fn_, drop_);
     apply_remap(m_, fn_, rm_);
     return removed_;
@@ -1731,6 +1764,7 @@ class Cse {
 
   void ops(uint32_t r, vector<vector<uint64_t>>& added) {
     for (uint32_t oi : m_.regions[r].ops) {
+      if (drop_[oi]) continue;
       const Op& op = m_.ops[oi];
       for (int k = 0; k < op.n_in; ++k) {
         ValueId& v = m_.operands[op.first_in + (uint32_t)k];
@@ -1742,6 +1776,10 @@ class Cse {
       if (op.n_regions > 0) {
         for (int k = 0; k < op.n_regions; ++k)
           scope(op.first_region + (uint32_t)k);
+        continue;
+      }
+      if (phase_ != Phase::Values) {
+        term(oi, added);
         continue;
       }
       vector<uint64_t> key;
@@ -1760,7 +1798,98 @@ class Cse {
     }
   }
 
-  bool make_key(const Op& op, vector<uint64_t>& key) const {
+  // Whether `v` is active and read by one op only, in its own region.
+  bool single(ValueId v) const {
+    if (!I_.act(v) || I_.n_uses(v) != 1 || I_.users[v.v].size() != 1)
+      return false;
+    return I_.op_region[I_.users[v.v][0].first] == I_.region_of(v);
+  }
+
+  // Whether each value is whole (the comment above the class), whether
+  // only TargetAdds read it, and whether a chain of single reads leads
+  // from it to a whole value, which a tree needs. A reader follows its
+  // value in the pre-order, so a walk backwards settles a value's reader
+  // before the value. Returns whether two values are whole.
+  bool whole_values() {
+    flags_.assign(m_.types.size(), 0);
+    int found = 0;
+    for (size_t p = I_.ops.size(); p-- > 0;) {
+      const Op& op = m_.ops[I_.ops[p]];
+      if (op.n_out != 1) continue;
+      const ValueId y = m_.out(op, 0);
+      if (!I_.act(y) || !f64(m_, y) || I_.n_uses(y) == 0 ||
+          I_.n_uses(y) != I_.users[y.v].size())
+        continue;
+      bool whole = true, top = true;
+      for (const auto& use : I_.users[y.v]) {
+        const Op& u = m_.ops[use.first];
+        if (u.kind == OpKind::TargetAdd && u.n_in == 1) continue;
+        top = false;
+        whole = whole && u.kind == OpKind::Binary &&
+                (BinaryOp)u.sub == BinaryOp::Add && u.law == 0 && u.n_in == 2 &&
+                u.n_out == 1 && len(m_, y) == 1 && len(m_, m_.out(u, 0)) == 1 &&
+                (flags_[m_.out(u, 0).v] & kWhole);
+      }
+      bool reach = whole;
+      if (!reach && single(y)) {
+        const Op& u = m_.ops[I_.users[y.v][0].first];
+        reach = u.n_out == 1 && (flags_[m_.out(u, 0).v] & kReach);
+      }
+      flags_[y.v] = (uint8_t)((whole ? kWhole : 0) | (whole && top ? kTop : 0) |
+                              (reach ? kReach : 0));
+      found += whole;
+    }
+    return found >= 2;
+  }
+
+  // Whether `v`, an input of an op in region `r`, belongs to that op's
+  // tree: a single read (single()) in `r`, which no merge has given more
+  // reads, defined by an op that has a tree key.
+  bool in_tree(ValueId v, uint32_t r) const {
+    return I_.region_of(v) == r && tree_.count(v.v) && !kept_.count(v.v) &&
+           single(v);
+  }
+
+  void term(uint32_t oi, vector<vector<uint64_t>>& added) {
+    const Op& op = m_.ops[oi];
+    if (op.n_out != 1 || op.kind == OpKind::CheckIndex) return;
+    const ValueId y = m_.out(op, 0);
+    if (!(flags_[y.v] & kReach)) return;
+    key_.clear();
+    if (!make_key(op, key_, true)) return;
+    auto id = trees_.find(key_);
+    if (id == trees_.end())
+      id = trees_.emplace(key_, (uint64_t)trees_.size() + 1).first;
+    tree_[y.v] = id->second;
+    if (!(flags_[y.v] & kWhole) ||
+        (phase_ == Phase::Terms && !(flags_[y.v] & kTop)))
+      return;
+    vector<uint64_t> at = {~0ull, id->second};
+    const auto found = table_.find(at);
+    if (found == table_.end()) {
+      table_.emplace(at, oi);
+      added.push_back(std::move(at));
+      return;
+    }
+    const ValueId keep = m_.out(m_.ops[found->second], 0);
+    rm_.set(y, keep);
+    kept_.insert(keep.v);
+    drop_tree(oi);
+  }
+
+  void drop_tree(uint32_t oi) {
+    drop_[oi] = 1;
+    ++removed_;
+    const Op& op = m_.ops[oi];
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId v = m_.in(op, k);
+      if (in_tree(v, I_.op_region[oi])) drop_tree(I_.def(v));
+    }
+  }
+
+  // With `tree`, an active output may merge, and an input in the op's tree
+  // (in_tree) stands for its tree's key rather than its own value.
+  bool make_key(const Op& op, vector<uint64_t>& key, bool tree = false) const {
     if (op.kind == OpKind::CheckIndex) {
       key = {(uint64_t)op.kind, op.sub, op.aux, m_.in(op, 0).v};
       return true;
@@ -1769,7 +1898,7 @@ class Cse {
     bool all_const_idx = op.kind == OpKind::Extract;
     for (int k = 1; all_const_idx && k < op.n_in; ++k)
       all_const_idx = const_data(m_, I_, m_.in(op, k)) != nullptr;
-    for (int j = 0; j < op.n_out; ++j) {
+    for (int j = 0; j < op.n_out && !tree; ++j) {
       const ValueId y = m_.out(op, j);
       if (!may_regroup(I_, mode_, y)) return false;
       // PR #755: a static read of an active value stays next to its reader.
@@ -1812,11 +1941,15 @@ class Cse {
         key.push_back(op.aux);
         break;
     }
-    vector<uint32_t> ins((size_t)op.n_in);
-    for (int k = 0; k < op.n_in; ++k) ins[(size_t)k] = m_.in(op, k).v;
+    vector<uint64_t> ins((size_t)op.n_in);
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId v = m_.in(op, k);
+      const bool sub = tree && in_tree(v, I_.op_region[&op - m_.ops.data()]);
+      ins[(size_t)k] = sub ? 1ull << 63 | tree_.at(v.v) : v.v;
+    }
     if (commutative(op) && ins.size() == 2 && ins[0] > ins[1])
       std::swap(ins[0], ins[1]);
-    for (uint32_t v : ins) key.push_back(v);
+    for (uint64_t v : ins) key.push_back(v);
     for (int j = 0; j < op.n_out; ++j) push_type(key, m_.type(m_.out(op, j)));
     return true;
   }
@@ -1825,10 +1958,19 @@ class Cse {
   FnInfo I_;
   FpMode mode_;
   uint32_t fn_;
+  Phase phase_ = Phase::Values;
   Remap rm_;
   vector<uint8_t> drop_;
   std::unordered_map<vector<uint64_t>, uint32_t, KeyHash> table_;
   int removed_ = 0;
+  // The term phases: whole_values' flags, each value's tree key, and the
+  // values that merges gave more reads.
+  enum : uint8_t { kWhole = 1, kTop = 2, kReach = 4 };
+  vector<uint8_t> flags_;
+  std::unordered_map<uint32_t, uint64_t> tree_;
+  std::unordered_set<uint32_t> kept_;
+  std::unordered_map<vector<uint64_t>, uint64_t, KeyHash> trees_;
+  vector<uint64_t> key_;
 };
 
 // ---------------------------------------------------------------------------
@@ -2044,7 +2186,7 @@ int concat_full_extent_stores(Module& m, uint32_t fn_idx, FpMode mode,
       cur = d;
     }
     if (!ok || covered != size || chain.size() < 2) continue;
-    if (mode == FpMode::Strict) {
+    if (mode != FpMode::Fast) {
       std::unordered_set<uint32_t> seen;
       bool distinct = true;
       for (ValueId v : at)
@@ -3272,8 +3414,7 @@ int64_t compact_pool(Module& m) {
 
 void pass_cse(Module& m, uint32_t fn_idx, const PassOptions& opt,
               PassStats* stats) {
-  Cse cse(m, fn_idx, opt);
-  const int n = cse.run();
+  const int n = Cse(m, fn_idx, opt).run();
   if (stats) stats->cse_eliminated += n;
 }
 
@@ -4233,7 +4374,8 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
       role == FunctionRole::Jvp)
     return st;
-  const bool allow_fma = opt.fuse_fma && opt.fp_mode != FpMode::Strict;
+  // FMA rounds once where CmdStan rounds twice: Fast mode only.
+  const bool allow_fma = opt.fuse_fma && opt.fp_mode == FpMode::Fast;
   if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
   if (opt.target_sums && role == FunctionRole::LogProb)
     pass_split_target_sums(m, fn_idx, opt, &st);
@@ -4250,12 +4392,17 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     if (opt.cse) pass_cse(m, fn_idx, opt, &st);
     if (std::memcmp(&before, &st, sizeof st) == 0) break;
   }
-  // Fast mode: CSE can make TargetAdds of one value out of TargetAdds of
-  // different ones (the copies of an unrolled loop), which merge now.
+  // CSE can make TargetAdds of one value out of TargetAdds of different
+  // ones (the copies of an unrolled loop), which merge now.
   if (opt.target_sums && role == FunctionRole::LogProb &&
-      opt.fp_mode == FpMode::Fast) {
+      opt.fp_mode != FpMode::Strict) {
+    const PassStats before = st;
     pass_split_target_sums(m, fn_idx, opt, &st);
-    if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
+    // Default mode only scales terms, which leaves nothing dead when it
+    // scales none.
+    if (opt.dce && (opt.fp_mode == FpMode::Fast ||
+                    st.target_terms_scaled != before.target_terms_scaled))
+      pass_dce_and_cleanup(m, fn_idx, &st);
   }
   // After the rounds, so that LICM has moved loop-invariant conditions out
   // of their loops. CSE then merges what the copies compute alike.

@@ -338,7 +338,7 @@ void test_const_fold_scalar_and_vector() {
   Prog p = before;
   before.m.data_pool = {3.0};
   PassStats st;
-  pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default), &st);
+  pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Fast), &st);
   pass_dce_and_cleanup(p.m, p.fn, &st);
   p.m.data_pool = {3.0};
   expect_count("exp folded", count(p, OpKind::Unary, UnaryOp::Exp), 0);
@@ -360,7 +360,7 @@ void test_const_fold_scalar_and_vector() {
   expect_true("const_folded counted", st.const_folded >= 3);
   expect_true("identities counted", st.algebraic_rewrites >= 5);
   expect_true("ops shrink", total_ops(p) < total_ops(before));
-  check_parity("const_fold default", before, p,
+  check_parity("const_fold fast", before, p,
                {{0.7}, {-2.0}, {kInf}, {kNaN}, {0.0}}, 1e-15);
 
   // Strict: the same bits. Identities apply only where the value they
@@ -556,7 +556,7 @@ const ir::Op* nth_loop(const Prog& p, OpKind kind, int k) {
 
 void test_licm_for_and_while() {
   const Prog before = licm_program();
-  PassOptions opt = mode_options(FpMode::Default);
+  PassOptions opt = mode_options(FpMode::Fast);
   opt.const_fold = false;  // keep n a run-time value
   Prog p = before;
   PassStats st;
@@ -583,7 +583,7 @@ void test_licm_for_and_while() {
   expect_true("hoists counted", st.licm_hoisted >= 5);
   // Hoisting exp(theta) sums its 100 adjoint contributions before one
   // multiply: regrouped, so compared within a tolerance.
-  check_parity("licm default", before, p, {{0.3, 1.7}, {-1.1, 0.2}}, 1e-13);
+  check_parity("licm fast", before, p, {{0.3, 1.7}, {-1.1, 0.2}}, 1e-13);
 
   // Strict keeps parameter-dependent values in the loop, and the bits.
   Prog s = before;
@@ -732,7 +732,7 @@ void test_cse_nested_scopes_and_pr755() {
   const Prog before = cse_program();
   Prog p = before;
   PassStats st;
-  pass_cse(p.m, p.fn, mode_options(FpMode::Default), &st);
+  pass_cse(p.m, p.fn, mode_options(FpMode::Fast), &st);
   pass_dce_and_cleanup(p.m, p.fn);
   expect_count("exp: one, reused in the branch and the loop",
                count(p, OpKind::Unary, UnaryOp::Exp), 1);
@@ -927,6 +927,93 @@ void test_target_sums_split_and_scale() {
 }
 
 // ---------------------------------------------------------------------------
+// Repeated target terms in Default mode
+
+// Copies of target terms, as an unrolled loop over repeated data leaves
+// them. Each copy computes its term from its own reads of the parameters.
+Prog whole_terms_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    KernelSite site;
+    if (!bind_kernel_site(OP_NORMAL_LPDF, 0, {1, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("no OP_NORMAL_LPDF kernel");
+    const uint32_t s = b.add_site(site);
+    auto x = [&](int k) { return b.extract(th, {i32(b, k)}); };
+    // Four copies of normal_lpdf(2 * th[1] | 0.25, 1.5): one call stays.
+    for (int k = 0; k < 4; ++k) {
+      const ValueId y = mul(b, x(0), b.constant(2.0));
+      b.target_add(b.call_kernel(s, {y, b.constant(0.25), b.constant(1.5)},
+                                 {Type::scalar()})[0]);
+    }
+    // Three copies of exp(th[2]) + log(th[2]): the Add passes its seed to
+    // both terms, so one tree stays.
+    for (int k = 0; k < 3; ++k)
+      b.target_add(
+          add(b, b.unary(UnaryOp::Exp, x(1)), b.unary(UnaryOp::Log, x(1))));
+    // 3 * th[2] is a term and is read by exp: its adjoint is not whole, so
+    // that exp does not merge with the copy that has its own 3 * th[2].
+    const ValueId u = mul(b, x(1), b.constant(3.0));
+    b.target_add(u);
+    b.target_add(b.unary(UnaryOp::Exp, u));
+    b.target_add(b.unary(UnaryOp::Exp, mul(b, x(1), b.constant(3.0))));
+    // sin(th[1]) * th[1] and cos(th[1]) * th[1] are terms, and the sine is
+    // read only by its Mul, so the two copies merge. Each cosine is a term
+    // and is read by a Mul, so both stay, and so do the Muls that read them.
+    for (int k = 0; k < 2; ++k) {
+      b.target_add(mul(b, b.unary(UnaryOp::Sin, x(0)), x(0)));
+      const ValueId c = b.unary(UnaryOp::Cos, x(0));
+      b.target_add(c);
+      b.target_add(mul(b, c, x(0)));
+    }
+  });
+}
+
+void test_cse_whole_terms() {
+  const Prog before = whole_terms_program();
+  const std::vector<std::vector<double>> pts = {
+      {0.4, 1.3}, {-2.2, 0.05}, {7.0, 30.0}, {kNaN, 1.0}};
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+    Prog p = before;
+    PassStats st;
+    pass_cse(p.m, p.fn, mode_options(mode), &st);
+    pass_dce_and_cleanup(p.m, p.fn);
+    const int calls = count(p, OpKind::CallKernel);
+    const int exps = count(p, OpKind::Unary, UnaryOp::Exp);
+    const int logs = count(p, OpKind::Unary, UnaryOp::Log);
+    const int sines = count(p, OpKind::Unary, UnaryOp::Sin);
+    const int cosines = count(p, OpKind::Unary, UnaryOp::Cos);
+    if (mode == FpMode::Strict) {
+      expect_count(tag + "calls", calls, 4);
+      expect_count(tag + "exps", exps, 5);
+      expect_count(tag + "sines", sines, 2);
+      expect_count(tag + "cosines", cosines, 2);
+      check_parity(tag + "whole terms", before, p, pts);
+    } else {
+      expect_count(tag + "calls", calls, 1);
+      expect_count(tag + "exps", exps, 3);
+      expect_count(tag + "logs", logs, 1);
+      expect_count(tag + "sines", sines, 1);
+      expect_count(tag + "cosines", cosines, 2);
+      expect_count(tag + "muls: 2 * th[1], 3 * th[2] twice, sin, cos twice",
+                   count(p, OpKind::Binary, BinaryOp::Mul), 6);
+      expect_count(tag + "target adds kept", count(p, OpKind::TargetAdd), 16);
+      check_parity(tag + "whole terms", before, p, pts, 1e-15);
+    }
+    // The whole pipeline then scales the TargetAdds of one term.
+    Prog q = before;
+    const PassStats all = run_stanlir_passes(q.m, q.fn, mode_options(mode));
+    if (mode == FpMode::Strict) {
+      expect_count(tag + "nothing scaled", all.target_terms_scaled, 0);
+      check_parity(tag + "whole terms pipeline", before, q, pts);
+    } else {
+      expect_true(tag + "scaled", all.target_terms_scaled >= 5);
+      check_parity(tag + "whole terms pipeline", before, q, pts, 1e-14);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Runs of scalar density terms
 
 // 40 scalar normal_lpdf terms, each added to the target on its own, as an
@@ -1104,7 +1191,7 @@ void test_store_forward_and_dead_stores() {
   const Prog before = store_program();
   Prog p = before;
   PassStats st;
-  PassOptions o = mode_options(FpMode::Default);
+  PassOptions o = mode_options(FpMode::Fast);
   pass_const_fold_and_licm(p.m, p.fn, o);  // index proofs
   pass_forward_stores_and_inplace(p.m, p.fn, o, &st);
   pass_dce_and_cleanup(p.m, p.fn);
@@ -1116,8 +1203,7 @@ void test_store_forward_and_dead_stores() {
   expect_count("one concat", count(p, OpKind::Concat), 1);
   expect_true("inserts fewer",
               count(p, OpKind::Insert) < count(before, OpKind::Insert));
-  check_parity("store forward default", before, p, {{0.4}, {-1.3}, {kNaN}},
-               1e-15);
+  check_parity("store forward fast", before, p, {{0.4}, {-1.3}, {kNaN}}, 1e-15);
   // Strict forwards only values without an adjoint.
   Prog s = before;
   PassOptions so = mode_options(FpMode::Strict);
@@ -1142,7 +1228,7 @@ void test_store_forward_and_dead_stores() {
       },
       {5.0});
   Prog g = guard;
-  PassOptions go = mode_options(FpMode::Default);
+  PassOptions go = mode_options(FpMode::Fast);
   go.const_fold = false;
   pass_forward_stores_and_inplace(g.m, g.fn, go);
   expect_count("store kept across a print", count(g, OpKind::Insert), 2);
@@ -1197,12 +1283,13 @@ void test_fuse_fma_modes() {
     Prog p = before;
     PassStats st;
     const PassOptions o = mode_options(mode);
-    pass_fuse_fma(p.m, p.fn, o.fuse_fma && mode != FpMode::Strict, &st);
-    const int want = mode == FpMode::Strict ? 0 : 5;
+    // As run_stanlir_passes: only Fast mode contracts.
+    pass_fuse_fma(p.m, p.fn, o.fuse_fma && mode == FpMode::Fast, &st);
+    const int want = mode == FpMode::Fast ? 5 : 0;
     expect_count(tag + "fma count", count(p, OpKind::Ternary, TernaryOp::Fma),
                  want);
     expect_count(tag + "fma_fused", st.fma_fused, want);
-    if (mode == FpMode::Strict) {
+    if (mode != FpMode::Fast) {
       check_parity(tag + "fma", before, p, pts);
     } else {
       // The same bits as the same program written with fma by hand.
@@ -1555,7 +1642,8 @@ void test_full_pipeline_complex_model() {
     expect_count(tag + "in-range CheckIndex removed",
                  count(p, OpKind::CheckIndex), 0);
     expect_true(tag + "data folded", st.data_folded >= 1);
-    if (mode == FpMode::Strict) {
+    if (mode != FpMode::Fast) {
+      // Default mode keeps CmdStan's order, as Strict does.
       expect_count(tag + "no fma", st.fma_fused, 0);
       check_parity(tag + "pipeline", before, p, pts);
     } else {
@@ -2009,6 +2097,7 @@ int main() {
       {"cse_nested_scopes_and_pr755", test_cse_nested_scopes_and_pr755},
       {"eigen_share_flat_and_nested", test_eigen_share_flat_and_nested},
       {"target_sums_split_and_scale", test_target_sums_split_and_scale},
+      {"cse_whole_terms", test_cse_whole_terms},
       {"sum_density_runs", test_sum_density_runs},
       {"gp_cov_fusion", test_gp_cov_fusion},
       {"store_forward_and_dead_stores", test_store_forward_and_dead_stores},
