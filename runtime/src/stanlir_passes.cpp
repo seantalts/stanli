@@ -3847,6 +3847,8 @@ int table_carried(Module& m, uint32_t fn_idx, uint32_t for_oi,
   return 1;
 }
 
+bool calls_checked_math(const Op& op);  // defined below
+
 // Trip-sliced elementwise ops: in a For loop with constant bounds lo..hi
 // (T trips), a trip slice is a run Gather of L elements of a loop-invariant
 // vector X from (iv - lo) * L + s0 on, so that the trips' slices are the
@@ -3861,8 +3863,8 @@ int table_carried(Module& m, uint32_t fn_idx, uint32_t for_oi,
 // computed as before, from the same operands, and receives the same
 // adjoint. An invariant scalar's adjoint becomes one sum over all trips
 // where the loop added each trip's sum: Strict keeps the loop when such a
-// scalar is active. An op that may throw stays. Returns the number of ops
-// moved.
+// scalar is active. An op that may throw, or that calls a checked Stan Math
+// function, stays. Returns the number of ops moved.
 int hoist_trip_slices(Module& m, uint32_t fn_idx, uint32_t for_oi,
                       FpMode mode) {
   const FnInfo I = analyze(m, fn_idx);
@@ -3896,7 +3898,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, uint32_t for_oi,
     // An Extract at an index that cannot leave the container cannot throw
     // (prove_no_throw, which runs later, would say so).
     const bool safe =
-        !(op.flags & kMayThrow) ||
+        (!(op.flags & kMayThrow) && !calls_checked_math(op)) ||
         (op.kind == OpKind::Extract && op.n_in >= 2 &&
          const_flat_index(m, I, op, 1, op.n_in - 1, m.type(m.in(op, 0))) >= 0);
     if (op.n_out != 1 || op.n_regions != 0 || !safe || !pure_kind(m, op) ||
@@ -3974,7 +3976,9 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, uint32_t for_oi,
     } else if (op.kind != OpKind::Ternary) {
       continue;
     }
-    if (op.flags & (kMayThrow | kEffect)) continue;
+    // A read op of a checked Stan Math function has no kMayThrow, but
+    // moving it would raise its error before earlier trips run.
+    if ((op.flags & (kMayThrow | kEffect)) || calls_checked_math(op)) continue;
     const bool scalars_ok = kernel || op.kind == OpKind::Binary;
     const Slice* first = nullptr;
     bool ok = true;

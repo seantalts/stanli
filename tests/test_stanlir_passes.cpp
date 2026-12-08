@@ -3045,10 +3045,12 @@ void test_loop_data_tables() {
 // each v[k] to p[12 + ...] (a source element that feeds two elements);
 // `bad_trip` checks an index that trip 2 fails; `read_cnt` adds cnt[0] to
 // the target as well, so that a data slot is read after the loop.
+// `checked` applies log1m to the slice of th, an op that may reject its
+// argument although nothing flags it kMayThrow.
 enum class Scale { Param, Constant, Slice };
 
 Prog carried_copy_program(Scale scale, bool dup, bool bad_trip,
-                          bool read_cnt = false) {
+                          bool read_cnt = false, bool checked = false) {
   constexpr int T = 4, L = 3, N = T * L;
   std::vector<double> y(N);
   for (int e = 0; e < N; ++e) y[(size_t)e] = 1 + (e * 5) % 7;
@@ -3070,9 +3072,10 @@ Prog carried_copy_program(Scale scale, bool dup, bool bad_trip,
               if (bad_trip) b.check_index(b.extract(J, {i}), T);
               const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, L));
               const ValueId cnt = add(b, c[0], b.gather_run(yv, at, L));
-              const ValueId v = scale == Scale::Slice
-                                    ? mul(b, cnt, b.gather_run(th, at, L))
-                                    : mul(b, sc, cnt);
+              ValueId slice = b.gather_run(th, at, L);
+              if (checked) slice = b.unary(UnaryOp::Log1m, slice);
+              const ValueId v =
+                  scale == Scale::Slice ? mul(b, cnt, slice) : mul(b, sc, cnt);
               ValueId p = c[1];
               for (int k = 0; k < L; ++k) {
                 const ValueId e = b.extract(v, {i32(b, k)});
@@ -3161,6 +3164,19 @@ void test_loop_carried_tables() {
     const Prog d = tables(before, FpMode::Default);
     expect_count("duplicate: loop gone", count(d, OpKind::For), 0);
     check_parity("duplicate", before, d, pts, 1e-14);
+  }
+  // A checked Stan Math call stays in its trip, so that a trip that rejects
+  // its argument does so after the trips before it have run.
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    const Prog before =
+        carried_copy_program(Scale::Slice, false, false, false, true);
+    const Prog p = tables(before, mode);
+    const uint32_t body = p.m.functions[p.fn].body;
+    expect_count("checked: loop kept", count(p, OpKind::For), 1);
+    expect_count("checked: log1m not hoisted",
+                 count_in(p.m, body, OpKind::Unary, (int)UnaryOp::Log1m, false),
+                 0);
+    check_parity("checked", before, p, pts);
   }
   // A trip that throws leaves the loop as it is.
   {
