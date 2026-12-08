@@ -3326,26 +3326,25 @@ void clglm_fwd(KernelCtx& ctx) {
   });
   ctx.out.data[0] = s.value;
 }
+// The fast path's scratch: the flag below in the connection slot, one
+// derivative of the log density per row's location in the first `rows`
+// cells of X's partials, then d/d beta and d/d cuts. The forward cannot see
+// which inputs receive an adjoint, so olglm_bwd forms X's partials
+// (location derivative times beta, as Stan Math does) only when X has one.
+// olglm_slow's sink writes 1.0 there instead, with X's partials in full.
+constexpr double kOlglmLocationScratch = 2.0;
 void olglm_fwd(KernelCtx& ctx) {
   const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
   const int64_t rows = layout.rows, cols = layout.cols;
   const int64_t n_cuts = ctx.in[2].len;
   const unsigned active_mask = density_mode(ctx).active & 0x7u;
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
-  const bool bound_adjs = ctx.out_adj_vec.data != nullptr;
-  const bool need_x =
-      need_grad && (!bound_adjs || ctx.in_adj[0].data != nullptr);
-  const bool need_beta =
-      need_grad && (!bound_adjs || ctx.in_adj[1].data != nullptr);
-  const bool need_cuts =
-      need_grad && (!bound_adjs || ctx.in_adj[2].data != nullptr);
-  // Direct single-pass path when design matrix X is data (no dL/dX needed):
-  // avoids allocating 13 Eigen temporaries, skips dL/dX, precomputes the C-1
-  // interior cutpoint difference terms once, and evaluates exp(-|cut|) once
-  // per active bound.
+  // Single-pass path: avoids allocating 13 Eigen temporaries, precomputes
+  // the C-1 interior cutpoint difference terms once, and evaluates
+  // exp(-|cut|) once per active bound.
   const bool scalar_y = layout.scalar_outcome(0);
   const int64_t n_y = scalar_y ? 1 : rows;
-  if (need_x || rows <= 0 || n_cuts <= 0 || n_cuts > 64 ||
+  if (rows <= 0 || cols <= 0 || n_cuts <= 0 || n_cuts > 64 ||
       (layout.flags & kGlmRowVectorDesign) != 0 || layout.n_outcomes != n_y ||
       ctx.in[1].len != cols || ctx.in[0].len != rows * cols) {
     olglm_slow(ctx, layout);
@@ -3371,11 +3370,8 @@ void olglm_fwd(KernelCtx& ctx) {
   }
   constexpr int64_t kStackRows = 1024;
   double loc_stack[kStackRows];
-  double dloc_stack[kStackRows];
   std::vector<double> loc_heap;
-  std::vector<double> dloc_heap;
   double* loc = loc_stack;
-  double* dloc = dloc_stack;
   if (rows > kStackRows) {
     loc_heap.resize(static_cast<size_t>(rows));
     loc = loc_heap.data();
@@ -3389,10 +3385,8 @@ void olglm_fwd(KernelCtx& ctx) {
     olglm_slow(ctx, layout);
     return;
   }
-  if (need_beta && rows > kStackRows) {
-    dloc_heap.resize(static_cast<size_t>(rows));
-    dloc = dloc_heap.data();
-  }
+  // X's partials hold rows * cols >= rows cells.
+  double* dloc = need_grad ? ctx.scratch : nullptr;
   double log1m_exp_diff[64];
   double inv_ediff_m1[64];
   double inv_1m_ediff[64];
@@ -3405,7 +3399,7 @@ void olglm_fwd(KernelCtx& ctx) {
   }
   double* d_beta = need_grad ? (ctx.scratch + ctx.in[0].len) : nullptr;
   double* d_cuts = need_grad ? (d_beta + ctx.in[1].len) : nullptr;
-  if (need_cuts) std::fill_n(d_cuts, n_cuts, 0.0);
+  if (need_grad) std::fill_n(d_cuts, n_cuts, 0.0);
   double logp = 0.0;
   for (int64_t i = 0; i < rows; ++i) {
     const int c = scalar_y ? y[0] : y[i];
@@ -3414,20 +3408,20 @@ void olglm_fwd(KernelCtx& ctx) {
       const double cut1 = li - cut[0];
       const double e1 = std::exp(-std::fabs(cut1));
       logp += (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
-      if (need_beta || need_cuts) {
+      if (need_grad) {
         const double inv1 = (cut1 > 0.0 ? e1 : 1.0) / (1.0 + e1);
         const double d2 = 1.0 - inv1;
-        if (need_beta) dloc[i] = -d2;
-        if (need_cuts) d_cuts[0] += d2;
+        dloc[i] = -d2;
+        d_cuts[0] += d2;
       }
     } else if (c == n_classes) {
       const double cut2 = li - cut[n_cuts - 1];
       const double e2 = std::exp(-std::fabs(cut2));
       logp += (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
-      if (need_beta || need_cuts) {
+      if (need_grad) {
         const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
-        if (need_beta) dloc[i] = inv2;
-        if (need_cuts) d_cuts[n_cuts - 1] -= inv2;
+        dloc[i] = inv2;
+        d_cuts[n_cuts - 1] -= inv2;
       }
     } else {
       const double cut1 = li - cut[c - 1];
@@ -3437,27 +3431,49 @@ void olglm_fwd(KernelCtx& ctx) {
       const double m1 = (cut1 > 0.0 ? -cut1 : 0.0) - std::log1p(e1);
       const double m2 = (cut2 <= 0.0 ? cut2 : 0.0) - std::log1p(e2);
       logp += m2 + log1m_exp_diff[c - 2] + m1;
-      if (need_beta || need_cuts) {
+      if (need_grad) {
         const double inv1 = (cut1 > 0.0 ? e1 : 1.0) / (1.0 + e1);
         const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
         const double d1 = inv2 - inv_ediff_m1[c - 2];
         const double d2 = inv_1m_ediff[c - 2] - inv1;
-        if (need_beta) dloc[i] = d1 - d2;
-        if (need_cuts) {
-          d_cuts[c - 1] += d2;
-          d_cuts[c - 2] -= d1;
-        }
+        dloc[i] = d1 - d2;
+        d_cuts[c - 1] += d2;
+        d_cuts[c - 2] -= d1;
       }
     }
   }
-  if (need_beta)
-    Eigen::Map<VecD>(d_beta, cols) = X.transpose() * CMapV(dloc, rows);
   if (need_grad) {
-    if (!need_beta) std::fill_n(d_beta, cols, 0.0);
-    if (!need_cuts) std::fill_n(d_cuts, n_cuts, 0.0);
-    ctx.scratch[conn_off] = (need_beta || need_cuts) ? 1.0 : 0.0;
+    Eigen::Map<VecD>(d_beta, cols) = X.transpose() * CMapV(dloc, rows);
+    ctx.scratch[conn_off] = kOlglmLocationScratch;
   }
   ctx.out.data[0] = logp;
+}
+
+void olglm_bwd(KernelCtx& ctx) {
+  const int64_t conn_off = ctx.in[0].len + ctx.in[1].len + ctx.in[2].len;
+  const double flag = ctx.scratch[conn_off];
+  if (flag == 0.0) return;
+  if (flag != kOlglmLocationScratch) {
+    tail_density_bwd<3>(ctx);
+    return;
+  }
+  const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
+  const int64_t rows = layout.rows, cols = layout.cols;
+  const double w = ctx.out_adj;
+  const double* s = ctx.scratch;
+  if (ctx.in_adj[0].data) {
+    const CMapV dloc(s, rows);
+    const CMapV beta(ctx.in[1].data, cols);
+    MapM(ctx.in_adj[0].data, rows, cols) +=
+        w * (dloc * beta.transpose()).eval();
+  }
+  s += ctx.in[0].len;
+  for (int k = 1; k < 3; ++k) {
+    if (ctx.in_adj[k].data)
+      Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[k].data, ctx.in[k].len) +=
+          w * Eigen::Map<const Eigen::ArrayXd>(s, ctx.in[k].len);
+    s += ctx.in[k].len;
+  }
 }
 
 // ---- the cdfs the recorder cannot take ---------------------------------
@@ -3912,9 +3928,8 @@ void register_matrix_kernels() {
   register_kernel(
       OP_CATEGORICAL_LOGIT_GLM_LPMF,
       Kernel{clglm_fwd, recorded_tail_bwd<3>, recorded_tail_scratch<3>});
-  register_kernel(
-      OP_ORDERED_LOGISTIC_GLM_LPMF,
-      Kernel{olglm_fwd, recorded_tail_bwd<3>, recorded_tail_scratch<3>});
+  register_kernel(OP_ORDERED_LOGISTIC_GLM_LPMF,
+                  Kernel{olglm_fwd, olglm_bwd, recorded_tail_scratch<3>});
   register_kernel(OP_DIAG_MATRIX, Kernel{diag_fwd, diag_bwd, nullptr});
   register_kernel(OP_CHOLESKY, Kernel{chol_fwd, chol_bwd, nullptr});
   register_kernel(OP_MATRIX_EXP,

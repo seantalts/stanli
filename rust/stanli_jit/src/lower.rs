@@ -51,6 +51,57 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
+/// rustc's Fx hash: one rotate, xor and multiply per word. The lowering's
+/// maps are keyed by value, op and slot numbers of one module, so they need
+/// neither SipHash's resistance to chosen keys nor its cost, which was the
+/// largest part of compiling a big module. The seed is fixed, so iteration
+/// orders no longer change from run to run.
+#[derive(Default, Clone, Copy)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        // The keys are integers, which take the word methods below.
+        for &b in bytes {
+            self.add(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
+type HashMap<K, V> = std::collections::HashMap<K, V, FxBuild>;
+type HashSet<K> = std::collections::HashSet<K, FxBuild>;
+
 const PTR: Type = types::I64;
 const F64: Type = types::F64;
 const F64X2: Type = types::F64X2;
@@ -354,7 +405,7 @@ struct Chunk {
     end: usize,
     offset: u64,
 }
-type Chunks = std::collections::HashMap<u32, Vec<Chunk>>;
+type Chunks = HashMap<u32, Vec<Chunk>>;
 
 /// What a generated function runs: a whole Stan function, or ops
 /// `[start, end)` of a region.
@@ -382,8 +433,9 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
     let target = make_isa(opt)?;
     let mut code = Pieces::default();
     let mut entry_offset = [NO_ENTRY; 4];
-    let mut chunks = Chunks::new();
+    let mut chunks = Chunks::default();
     let facts = slot_facts(m);
+    let vals = multi_vals(m);
     let straight = straight_kernel_calls(m);
     if straight > MAX_STRAIGHT_KERNEL_CALLS {
         return Err((
@@ -404,6 +456,7 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
         let Some(f) = m.functions.get(fi as usize) else {
             return Err((ERR_BAD_IR, format!("entry {k} names function {fi}")));
         };
+        let plans = Plans::of(m, f, &vals);
         let mut on_stack = vec![false; m.regions.len()];
         let mut plan = Planner {
             m,
@@ -412,13 +465,15 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
             code: &mut code,
             chunks: &mut chunks,
             facts: &facts,
+            plans: &plans,
         };
         // A light body runs inline whole, as a light loop does, and never
         // calls a chunk.
         if !light_body(m, f) {
             plan.region(f.body, &mut on_stack, 0).map_err(ctx)?;
         }
-        let bytes = compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts).map_err(ctx)?;
+        let bytes =
+            compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts, &plans).map_err(ctx)?;
         entry_offset[k] = code.place(bytes)?;
     }
     Ok(Compiled {
@@ -470,6 +525,28 @@ struct Planner<'p> {
     code: &'p mut Pieces,
     chunks: &'p mut Chunks,
     facts: &'p SlotFacts,
+    plans: &'p Plans,
+}
+
+/// The promotion plans of one function (see `plan`): one for a range of a
+/// region and for a whole body that is not light, and one for a light
+/// whole body. Every `build` of the function shares them, so the planner's
+/// many measuring builds do not each scan the whole function again.
+struct Plans {
+    range: std::rc::Rc<Promo>,
+    whole: std::rc::Rc<Promo>,
+}
+
+impl Plans {
+    fn of(m: &Module, f: &crate::slr1::Func, vals: &[(i64, i64)]) -> Plans {
+        let range = std::rc::Rc::new(plan(m, f, vals.to_vec(), false));
+        let whole = if light_body(m, f) {
+            std::rc::Rc::new(plan(m, f, vals.to_vec(), true))
+        } else {
+            range.clone()
+        };
+        Plans { range, whole }
+    }
 }
 
 impl Planner<'_> {
@@ -516,6 +593,7 @@ impl Planner<'_> {
                 FnBody::Range(r, a, b),
                 self.chunks,
                 self.facts,
+                self.plans,
                 true,
             )?;
             let mut prev = None;
@@ -548,6 +626,7 @@ impl Planner<'_> {
                 FnBody::Range(r, a, b),
                 self.chunks,
                 self.facts,
+                self.plans,
                 false,
             )?;
             let bytes = finish_fn(func, self.target)?;
@@ -604,13 +683,18 @@ fn compile_fn(
     body: FnBody,
     chunks: &Chunks,
     facts: &SlotFacts,
+    plans: &Plans,
 ) -> Result<Vec<u8>, Fail> {
-    finish_fn(build(m, fi, target, body, chunks, facts, false)?.0, target)
+    finish_fn(
+        build(m, fi, target, body, chunks, facts, plans, false)?.0,
+        target,
+    )
 }
 
 /// The Cranelift function for `body` of function `fi`, not yet compiled.
 /// With `measure`, also the function's instruction count after each op
 /// of a `FnBody::Range`.
+#[allow(clippy::too_many_arguments)]
 fn build(
     m: &Module,
     fi: u32,
@@ -618,6 +702,7 @@ fn build(
     body: FnBody,
     chunks: &Chunks,
     facts: &SlotFacts,
+    plans: &Plans,
     measure: bool,
 ) -> Result<(Function, Vec<usize>), Fail> {
     let isa = &*target.isa;
@@ -716,7 +801,11 @@ fn build(
             tmp: None,
             fail,
             uses_adj: false,
-            promo: plan(m, f, multi_vals(m), light),
+            promo: if light {
+                plans.whole.clone()
+            } else {
+                plans.range.clone()
+            },
             vars: Default::default(),
             shadows: Default::default(),
             marks: Default::default(),
@@ -823,9 +912,9 @@ fn finish_fn(func: Function, target: &Target) -> Result<Vec<u8>, Fail> {
 #[derive(Default)]
 struct LazyPlan {
     /// Ops that run inside a Select's arm instead of in region order.
-    deferred: std::collections::HashSet<u32>,
+    deferred: HashSet<u32>,
     /// Select op -> the ops of its first and second arm, in region order.
-    selects: std::collections::HashMap<u32, (Vec<u32>, Vec<u32>)>,
+    selects: HashMap<u32, (Vec<u32>, Vec<u32>)>,
 }
 
 /// Whether op `o` computes its output from its inputs alone, cannot fail,
@@ -896,13 +985,13 @@ struct SlotFacts {
     /// Values that some function reads outside every scope where it
     /// defines them: another function's values (the Bwd reads the Fwd's
     /// slots) and any read that region scoping does not cover.
-    escapes: std::collections::HashSet<u32>,
+    escapes: HashSet<u32>,
     /// The number of scalar values in each `vals` slot.
-    in_slot: std::collections::HashMap<i64, u32>,
+    in_slot: HashMap<i64, u32>,
     /// Values that generated code reads where they come from, in the pool
     /// (`Sp::Pool`) or the data (`Sp::Data`) at the given offset, instead
     /// of from `vals` (see `sources`).
-    sources: std::collections::HashMap<u32, (Sp, i64)>,
+    sources: HashMap<u32, (Sp, i64)>,
 }
 
 /// The outputs of Const and Arg ops whose `vals` slots hold a copy of the
@@ -918,7 +1007,7 @@ struct SlotFacts {
 /// and kernels only their outputs and adjoints. The runtime's InterpRunner
 /// fills the same slots of its own `vals` once (stanlir_interp.cpp), for
 /// readers outside generated code.
-fn sources(m: &Module) -> std::collections::HashMap<u32, (Sp, i64)> {
+fn sources(m: &Module) -> HashMap<u32, (Sp, i64)> {
     let nv = m.types.len();
     let mut writers = vec![0u32; nv];
     let mut bump = |v: u32| {
@@ -956,7 +1045,7 @@ fn sources(m: &Module) -> std::collections::HashMap<u32, (Sp, i64)> {
         }
         reach = reach.max(end);
     }
-    let mut out = std::collections::HashMap::new();
+    let mut out = HashMap::default();
     for o in &m.ops {
         if (o.kind != op::CONST && o.kind != op::ARG) || o.n_out < 1 {
             continue;
@@ -986,7 +1075,6 @@ pub(crate) fn sourced_values(m: &Module) -> Vec<u32> {
 }
 
 fn slot_facts(m: &Module) -> SlotFacts {
-    use std::collections::HashSet;
     struct Walk<'a> {
         m: &'a Module,
         visible: HashSet<u32>,
@@ -1035,14 +1123,14 @@ fn slot_facts(m: &Module) -> SlotFacts {
     }
     let mut w = Walk {
         m,
-        visible: HashSet::new(),
-        escapes: HashSet::new(),
+        visible: HashSet::default(),
+        escapes: HashSet::default(),
         on_stack: vec![false; m.regions.len()],
     };
     for f in &m.functions {
         w.region(f.body, 0);
     }
-    let mut in_slot = std::collections::HashMap::<i64, u32>::new();
+    let mut in_slot = HashMap::<i64, u32>::default();
     for t in &m.types {
         if t.len == 1 {
             *in_slot.entry(t.off).or_default() += 1;
@@ -1058,12 +1146,12 @@ fn slot_facts(m: &Module) -> SlotFacts {
 /// The scalar `vals` slots that only values defined inside region `body`
 /// occupy (not its arguments), none of which escapes its scope
 /// (`SlotFacts`). Nothing after `body` reads such a slot.
-fn loop_local_slots(m: &Module, facts: &SlotFacts, body: u32) -> std::collections::HashSet<i64> {
+fn loop_local_slots(m: &Module, facts: &SlotFacts, body: u32) -> HashSet<i64> {
     fn defs(
         m: &Module,
         r: u32,
         args: bool,
-        out: &mut std::collections::HashSet<u32>,
+        out: &mut HashSet<u32>,
         on_stack: &mut Vec<bool>,
         depth: u32,
     ) {
@@ -1086,13 +1174,13 @@ fn loop_local_slots(m: &Module, facts: &SlotFacts, body: u32) -> std::collection
         }
         on_stack[ri] = false;
     }
-    let mut inside = std::collections::HashSet::new();
+    let mut inside = HashSet::default();
     let mut on_stack = vec![false; m.regions.len()];
     defs(m, body, false, &mut inside, &mut on_stack, 0);
     // A slot qualifies when the values defined inside that do not escape
     // are all of its values.
-    let mut found = std::collections::HashMap::<i64, u32>::new();
-    let mut spoiled = std::collections::HashSet::<i64>::new();
+    let mut found = HashMap::<i64, u32>::default();
+    let mut spoiled = HashSet::<i64>::default();
     for &v in &inside {
         if (v as usize) >= m.types.len() || m.ty(v).len != 1 {
             continue;
@@ -1198,7 +1286,6 @@ fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
 /// `light`, the whole body is light (`light_body`) and is lowered whole, so
 /// its scalars are promoted as a light loop's are.
 fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: bool) -> Promo {
-    use std::collections::HashSet;
     struct Scan<'a> {
         m: &'a Module,
         f: &'a crate::slr1::Func,
@@ -1254,8 +1341,8 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
     let mut s = Scan {
         m,
         f,
-        loop_slots: HashSet::new(),
-        pinned: HashSet::new(),
+        loop_slots: HashSet::default(),
+        pinned: HashSet::default(),
         on_stack: vec![false; m.regions.len()],
     };
     s.region(f.body, light, 0);
@@ -1463,7 +1550,7 @@ const EXACT_F64_INT: i64 = 1 << 53;
 /// lengthen register allocation with the size of the function.
 #[derive(Default)]
 struct Promo {
-    slots: std::collections::HashSet<(Sp, i64)>,
+    slots: HashSet<(Sp, i64)>,
     /// Sorted, disjoint `[start, end)` ranges of `vals` covered by a value
     /// of two or more elements.
     multi_vals: Vec<(i64, i64)>,
@@ -1500,7 +1587,7 @@ struct Scope {
     body: u32,
     /// Promoted slots written since the last store, in first-write order.
     dirty: Vec<(Sp, i64)>,
-    dirty_set: std::collections::HashSet<(Sp, i64)>,
+    dirty_set: HashSet<(Sp, i64)>,
     /// Slots given an integer shadow fact in this scope.
     marked: Vec<i64>,
 }
@@ -1552,18 +1639,18 @@ struct Lower<'a, 'b> {
     tmp: Option<cranelift_codegen::ir::StackSlot>,
     fail: Block,
     uses_adj: bool,
-    promo: Promo,
+    promo: std::rc::Rc<Promo>,
     /// Variables of promoted slots.
-    vars: std::collections::HashMap<(Sp, i64), Variable>,
+    vars: HashMap<(Sp, i64), Variable>,
     /// Native i64 shadows of integer-valued `vals` slots. `marks[slot]`
     /// holds where the current value of a slot's shadow is exact: the slot's
     /// double equals the shadow rounded to a double, and the shadow lies in
     /// the range. A slot without a mark has no usable shadow here.
-    shadows: std::collections::HashMap<i64, Variable>,
-    marks: std::collections::HashMap<i64, Range>,
+    shadows: HashMap<i64, Variable>,
+    marks: HashMap<i64, Range>,
     scopes: Vec<Scope>,
     /// Scalar `vals` slots that a region (with its nested regions) writes.
-    written: std::collections::HashMap<u32, std::rc::Rc<Vec<i64>>>,
+    written: HashMap<u32, std::rc::Rc<Vec<i64>>>,
     /// The f64 tape's data, top, cap and cursor fields, held in variables.
     tape: [(u32, Variable); 4],
     tape_used: bool,
@@ -1576,7 +1663,7 @@ struct Lower<'a, 'b> {
     peel: bool,
     /// Integer constants in slots that this function never writes, found
     /// on first need (see `foreign_consts`).
-    foreign: Option<std::collections::HashMap<i64, i64>>,
+    foreign: Option<HashMap<i64, i64>>,
     /// Inside a loop copy chosen by a check of such constants.
     guarded: bool,
     /// The f64 pushes of the current loop body have their room reserved at
@@ -1584,8 +1671,8 @@ struct Lower<'a, 'b> {
     reserved_ahead: bool,
     /// Uses of each value in this function, and the number of scalar values
     /// in each slot, counted on first need.
-    uses: Option<(Vec<u32>, std::collections::HashMap<i64, u32>)>,
-    lazy_plans: std::collections::HashMap<u32, std::rc::Rc<LazyPlan>>,
+    uses: Option<(Vec<u32>, HashMap<i64, u32>)>,
+    lazy_plans: HashMap<u32, std::rc::Rc<LazyPlan>>,
     /// Light loops around the current point (see `Promo`).
     light_depth: u32,
     /// The length of `scopes` when the outermost light loop was entered.
@@ -1600,7 +1687,7 @@ struct Lower<'a, 'b> {
     /// the length of `scopes` at each.
     unrolled: Vec<(u32, usize)>,
     /// Per loop body, the slots that `local_slots` finds.
-    local_slots: std::collections::HashMap<u32, std::rc::Rc<std::collections::HashSet<i64>>>,
+    local_slots: HashMap<u32, std::rc::Rc<HashSet<i64>>>,
     /// With `Some`, `region_range` records the instruction count after
     /// each op.
     op_insts: Option<Vec<usize>>,
@@ -1858,7 +1945,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// such a slot from its variable, and memory holds the value only for
     /// readers after the loop, of which there are none. The body is the
     /// outermost For body around this point inside the light loop.
-    fn local_slots(&mut self) -> std::rc::Rc<std::collections::HashSet<i64>> {
+    fn local_slots(&mut self) -> std::rc::Rc<HashSet<i64>> {
         let base = self.light_base.min(self.scopes.len());
         let Some(body) = self.scopes[base..]
             .iter()
@@ -1870,7 +1957,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.local_set(body)
     }
     /// `loop_local_slots` of `body`, cached.
-    fn local_set(&mut self, body: u32) -> std::rc::Rc<std::collections::HashSet<i64>> {
+    fn local_set(&mut self, body: u32) -> std::rc::Rc<HashSet<i64>> {
         if let Some(l) = self.local_slots.get(&body) {
             return l.clone();
         }
@@ -2940,7 +3027,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             let mut uses = vec![0u32; m.types.len()];
             let mut on_stack = vec![false; m.regions.len()];
             count_uses(m, self.f.body, &mut uses, &mut on_stack, 0);
-            let mut owners = std::collections::HashMap::<i64, u32>::new();
+            let mut owners = HashMap::<i64, u32>::default();
             for t in m.types.iter().filter(|t| t.len == 1) {
                 *owners.entry(t.off).or_default() += 1;
             }
@@ -2949,7 +3036,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let (uses, owners) = self.uses.as_ref().unwrap();
         let ops = &m.regions[r as usize].ops;
         // Position of the op that defines each value of this region.
-        let mut def = std::collections::HashMap::new();
+        let mut def = HashMap::default();
         for (k, &oi) in ops.iter().enumerate() {
             let o = &m.ops[oi as usize];
             if o.n_out == 1 {
@@ -3001,7 +3088,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             if !costly {
                 continue;
             }
-            let chain: std::collections::HashSet<usize> = arms.iter().flatten().copied().collect();
+            let chain: HashSet<usize> = arms.iter().flatten().copied().collect();
             let first = *chain.iter().min().unwrap();
             // Slots that the chains read from outside them.
             let mut leaves = Vec::new();
@@ -4502,12 +4589,33 @@ impl<'a, 'b> Lower<'a, 'b> {
             if (variant >> k) & 1 != 0 && (mask >> k) & 1 != 0 && self.has_cell(orig) {
                 let c = self.cell(oi, o, orig)?;
                 let p = s.shift(off);
-                self.each(lk, &mut |l, i| {
+                let mut one = |l: &mut Self, i: Ix| {
                     let x = l.ld(p, i);
                     let y = l.b.ins().fmul(seed, x);
                     l.acc(c, i, y);
                     Ok(())
-                })?;
+                };
+                // The scratch lives on the tape and the cell in the
+                // adjoints, so two lanes at a time add the same products to
+                // the same elements: each lane rounds its product and then
+                // its sum, as `one` does.
+                if lk >= 2 * COPY_CHUNK && self.unpromoted(c, lk) {
+                    let seeds = self.b.ins().splat(F64X2, seed);
+                    self.each_x2(
+                        lk,
+                        &mut |l, i| {
+                            let x = l.ld2(p, i);
+                            let y = l.b.ins().fmul(seeds, x);
+                            let a = l.ld2(c, i);
+                            let t = l.b.ins().fadd(a, y);
+                            l.st2(c, i, t);
+                            Ok(())
+                        },
+                        &mut one,
+                    )?;
+                } else {
+                    self.each(lk, &mut one)?;
+                }
             }
             off += lk;
         }
@@ -4857,7 +4965,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let m = self.m;
         let body = self.f.body as usize;
         let mut keys = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::default();
         let mut on_stack = vec![false; m.regions.len()];
         on_stack[body] = true;
         for &a in &m.regions[body].args {
@@ -4891,7 +4999,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let enter = self.light_depth == 0 && !self.promo.slots.is_empty() && light_loop(self.m, o);
         if enter {
             let mut keys = Vec::new();
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::default();
             let mut on_stack = vec![false; self.m.regions.len()];
             self.touched(o, &mut keys, &mut seen, &mut on_stack, 0);
             self.load_promoted(keys);
@@ -4919,7 +5027,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         &self,
         o: &Op,
         keys: &mut Vec<(Sp, i64)>,
-        seen: &mut std::collections::HashSet<(Sp, i64)>,
+        seen: &mut HashSet<(Sp, i64)>,
         on_stack: &mut Vec<bool>,
         depth: u32,
     ) {
@@ -4950,12 +5058,7 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// Adds the promoted slots of scalar `v` (its value and adjoint cell)
     /// to `keys`, in first-touch order.
-    fn touched_value(
-        &self,
-        v: u32,
-        keys: &mut Vec<(Sp, i64)>,
-        seen: &mut std::collections::HashSet<(Sp, i64)>,
-    ) {
+    fn touched_value(&self, v: u32, keys: &mut Vec<(Sp, i64)>, seen: &mut HashSet<(Sp, i64)>) {
         let t = self.m.ty(v);
         if t.len != 1 {
             return;
@@ -4977,9 +5080,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             let mut written = Vec::new();
             let mut on_stack = vec![false; m.regions.len()];
             written_scalars(m, self.f.body, &mut written, &mut on_stack, 0);
-            let written: std::collections::HashSet<i64> = written.into_iter().collect();
+            let written: HashSet<i64> = written.into_iter().collect();
             // Slots whose only writer in the module is an integer Const.
-            let mut consts = std::collections::HashMap::<i64, Option<i64>>::new();
+            let mut consts = HashMap::<i64, Option<i64>>::default();
             for co in &m.ops {
                 for k in 0..co.n_out as usize {
                     let t = m.ty(m.output(co, k));
@@ -5009,7 +5112,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let known = self.foreign.as_ref().unwrap();
         let mut found: Vec<(u32, i64)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::default();
         let mut visit = |v: u32, found: &mut Vec<(u32, i64)>| {
             let t = m.ty(v);
             if t.len == 1 && !covered(&self.promo.multi_vals, t.off) && seen.insert(t.off) {

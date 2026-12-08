@@ -139,6 +139,41 @@ void prod_vec_bwd_fallback(KernelCtx& ctx) {
     ctx.in_adj[0].data[i] += input(i).adj();
 }
 
+// The products of prod_vec_bwd below without its checks, when no check can
+// fail: every |x| lies in [2^-K, 2^K] with K = 900 / n and |dout| in
+// [2^-64, 2^64], so each prefix, suffix and partial is a product of at most
+// n factors and stays a finite normal far from either limit. The products
+// are formed in the same order as below, so the adjoints are the same bits.
+// NaN fails both comparisons. Returns whether it added the adjoints.
+bool prod_vec_bwd_in_range(const double* x, int64_t n, double dout,
+                           double* adj) {
+  constexpr int64_t kMax = 128;
+  if (n > kMax) return false;
+  const double ad = std::fabs(dout);
+  if (!(ad >= 0x1p-64 && ad <= 0x1p64)) return false;
+  const double hi = std::ldexp(1.0, static_cast<int>(900 / n));
+  const double lo = 1.0 / hi;
+  bool ok = true;
+  for (int64_t i = 0; i < n; ++i) {
+    const double a = std::fabs(x[i]);
+    ok &= (a >= lo) & (a <= hi);
+  }
+  if (!ok) return false;
+  double pre[kMax];
+  double p = 1.0;
+  for (int64_t i = 0; i < n; ++i) {
+    pre[i] = p;
+    p *= x[i];
+  }
+  double s = dout;
+  for (int64_t i = n; i-- > 0;) {
+    pre[i] *= s;
+    s *= x[i];
+  }
+  for (int64_t i = 0; i < n; ++i) adj[i] += pre[i];
+  return true;
+}
+
 void prod_vec_bwd(KernelCtx& ctx) {
   double* adj = ctx.in_adj[0].data;
   if (!adj) return;
@@ -150,6 +185,7 @@ void prod_vec_bwd(KernelCtx& ctx) {
     return;
   }
   const double* x = ctx.in[0].data;
+  if (prod_vec_bwd_in_range(x, n, dout, adj)) return;
   constexpr double kMinNormal = std::numeric_limits<double>::min();
   if (!std::isfinite(dout) || (dout != 0.0 && std::fabs(dout) < kMinNormal)) {
     prod_vec_bwd_fallback(ctx);

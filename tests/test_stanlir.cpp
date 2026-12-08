@@ -5,6 +5,7 @@
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/density_layout.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
@@ -1565,6 +1566,52 @@ void test_density_pullback_inline() {
   }
 }
 
+// The JIT adds a long density pullback two lanes at a time: the gradient
+// must keep the interpreter's bits, for odd lengths too.
+void test_density_pullback_long() {
+  for (int n : {17, 37}) {
+    std::vector<double> yv, x;
+    for (int i = 0; i < n; ++i) yv.push_back(std::sin(0.7 * i) * 2.0);
+    for (int i = 0; i < n; ++i) x.push_back(std::cos(0.3 * i) - 0.2);
+    x.push_back(0.35);  // log sigma
+    for (bool multi : {false, true}) {
+      AdOptions opt;
+      opt.multi_sweep = multi;
+      auto M = make(
+          [&](Builder& b) {
+            const ValueId th = b.param(Type::vec(n));
+            const ValueId ls = b.param(Type::scalar());
+            const ValueId y = b.constant_vec(yv);
+            const ValueId sig = b.unary(UnaryOp::Exp, ls);
+            b.target_add(normal_site(b, {y, th, sig}, 0x6));
+            b.target_add(normal_site(b, {th, y, sig}, 0x5));
+          },
+          opt);
+      const std::string tag =
+          "n=" + std::to_string(n) + (multi ? " multi-sweep" : " single sweep");
+      auto r = runner(*M);
+      double lp_interp = 0;
+      const std::vector<double> g_interp = gradient(*r, x, &lp_interp);
+      check_fd("density pullback " + tag, *r, x);
+      if (!jit_available()) continue;
+      JitPolicy policy;
+      policy.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M->ad.fwd_fn;
+      e.bwd = M->ad.bwd_fn;
+      auto code = JitRunner::compile(M->m, e, policy, "density_pullback_long");
+      expect_true(tag + " compiles", code && code->compiled());
+      if (!code || !code->compiled()) continue;
+      auto rj = runner(*M);
+      rj->set_jit(code);
+      double lp_jit = 0;
+      const std::vector<double> g_jit = gradient(*rj, x, &lp_jit);
+      expect_true(tag + " jit lp same bits", lp_jit == lp_interp);
+      expect_true(tag + " jit gradient same bits", g_jit == g_interp);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 11. Integer division and modulus never trap.
 
@@ -1736,6 +1783,147 @@ void test_cleanup_and_slr1() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// 12. ordered_logistic_glm's single-pass path, whose forward cannot see
+// which inputs receive an adjoint: X's partials come from the per-row
+// location derivatives that the scratch keeps. The loop changes beta on
+// every trip, so each backward must read its own trip's beta.
+
+struct OlglmCase {
+  int rows, cols, n_cuts;
+  bool scalar_y, x_active;
+};
+
+// The log density of three trips (beta scaled by 1, 2, 3) and its gradient
+// in x = (X, beta, cuts), by hand in long double.
+double olglm_reference(const OlglmCase& c, const std::vector<int>& y,
+                       const std::vector<double>& x, std::vector<double>& g) {
+  const int R = c.rows, P = c.cols, K = c.n_cuts;
+  const double* X = x.data();
+  const double* beta = X + (size_t)R * P;
+  const double* cut = beta + P;
+  g.assign(x.size(), 0.0);
+  std::vector<long double> gl(x.size(), 0.0L);
+  long double lp = 0;
+  auto sig = [](long double t) { return 1.0L / (1.0L + std::exp(-t)); };
+  for (int trip = 1; trip <= 3; ++trip) {
+    for (int i = 0; i < R; ++i) {
+      long double eta = 0;
+      for (int j = 0; j < P; ++j)
+        eta += (long double)X[(size_t)j * R + i] * (trip * beta[j]);
+      const int k = c.scalar_y ? y[0] : y[(size_t)i];
+      long double d_eta = 0;
+      if (k == 1) {
+        const long double a = sig(eta - cut[0]);
+        lp += std::log(1.0L - a);
+        d_eta = -a;
+        gl[(size_t)R * P + P] += a;
+      } else if (k == K + 1) {
+        const long double b = sig(eta - cut[K - 1]);
+        lp += std::log(b);
+        d_eta = 1.0L - b;
+        gl[(size_t)R * P + P + K - 1] -= 1.0L - b;
+      } else {
+        const long double a = sig(eta - cut[k - 2]), b = sig(eta - cut[k - 1]);
+        lp += std::log(a - b);
+        d_eta = (a * (1 - a) - b * (1 - b)) / (a - b);
+        gl[(size_t)R * P + P + k - 2] -= a * (1 - a) / (a - b);
+        gl[(size_t)R * P + P + k - 1] += b * (1 - b) / (a - b);
+      }
+      for (int j = 0; j < P; ++j) {
+        gl[(size_t)j * R + i] += d_eta * trip * beta[j];
+        gl[(size_t)R * P + j] += d_eta * trip * X[(size_t)j * R + i];
+      }
+    }
+  }
+  for (size_t k = 0; k < x.size(); ++k) g[k] = (double)gl[k];
+  return (double)lp;
+}
+
+void test_ordered_logistic_glm_location_scratch() {
+  const OlglmCase cases[] = {{7, 2, 3, false, true},
+                             {7, 2, 3, false, false},
+                             {5, 3, 1, true, true},
+                             {1100, 2, 2, false, true}};
+  for (const OlglmCase& c : cases) {
+    const int R = c.rows, P = c.cols, K = c.n_cuts;
+    const std::string tag = "olglm rows=" + std::to_string(R) +
+                            (c.scalar_y ? " scalar_y" : "") +
+                            (c.x_active ? " X active" : " X data");
+    std::vector<int> y((size_t)(c.scalar_y ? 1 : R));
+    for (size_t i = 0; i < y.size(); ++i) y[i] = 1 + (int)((i * 7) % (K + 1));
+    if (c.scalar_y) y[0] = K;  // an interior class when K > 1
+    std::vector<int32_t> idata(y.begin(), y.end());
+    std::vector<int> layout;
+    append_glm_layout(layout, R, P, c.scalar_y ? kGlmScalarFirstOutcome : 0);
+    idata.insert(idata.end(), layout.begin(), layout.end());
+    std::vector<double> x;
+    for (int j = 0; j < P; ++j)
+      for (int i = 0; i < R; ++i) x.push_back(std::sin(0.37 * i + 1.3 * j));
+    for (int j = 0; j < P; ++j) x.push_back(0.3 - 0.2 * j);
+    for (int k = 0; k < K; ++k) x.push_back(-0.9 + 0.7 * k);
+    const std::vector<double> Xd(x.begin(), x.begin() + (size_t)R * P);
+
+    auto M = make([&](Builder& b) {
+      const ValueId X =
+          c.x_active ? b.param(Type::vec((int64_t)R * P)) : b.constant_vec(Xd);
+      if (!c.x_active) (void)b.param(Type::vec((int64_t)R * P));
+      const ValueId beta = b.param(Type::vec(P));
+      const ValueId cuts = b.param(Type::vec(K));
+      KernelSite s;
+      if (!bind_kernel_site(OP_ORDERED_LOGISTIC_GLM_LPMF,
+                            DensityMode::all_active(3).byte(),
+                            {(int64_t)R * P, P, K}, 1, idata, nullptr, &s))
+        throw std::logic_error("no ordered_logistic_glm kernel");
+      s.adjoint_mask = c.x_active ? 0x7 : 0x6;
+      const uint32_t site = b.add_site(std::move(s));
+      const auto acc =
+          b.for_loop(b.constant_i32(1), b.constant_i32(3), {b.constant(0.0)},
+                     [&](ValueId i, const std::vector<ValueId>& carried) {
+                       const ValueId scale =
+                           b.broadcast(b.cast(CastOp::ToF64, i), Type::vec(P));
+                       const ValueId bt = b.binary(BinaryOp::Mul, beta, scale);
+                       const ValueId lp = b.call_kernel(site, {X, bt, cuts},
+                                                        {Type::scalar()})[0];
+                       return std::vector<ValueId>{
+                           b.binary(BinaryOp::Add, carried[0], lp)};
+                     });
+      b.target_add(acc[0]);
+    });
+    std::vector<double> want_g;
+    const double want_lp = olglm_reference(c, y, x, want_g);
+    if (!c.x_active)
+      std::fill(want_g.begin(), want_g.begin() + (ptrdiff_t)R * P, 0.0);
+    std::vector<double> g_first;
+    for (bool native : {false, true}) {
+      if (native && !jit_available()) continue;
+      const std::string t = tag + (native ? " jit" : " interp");
+      auto r = runner(*M);
+      if (native) {
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = M->ad.fwd_fn;
+        e.bwd = M->ad.bwd_fn;
+        auto code = JitRunner::compile(M->m, e, policy, "olglm");
+        expect_true(t + " compiles", code && code->compiled());
+        if (!code || !code->compiled()) continue;
+        r->set_jit(code);
+      }
+      double lp = 0;
+      const std::vector<double> g = gradient(*r, x, &lp);
+      expect_close(t + " lp", lp, want_lp, 1e-13);
+      for (size_t k = 0; k < x.size(); ++k)
+        expect_close(t + " g[" + std::to_string(k) + "]", g[k], want_g[k],
+                     1e-12);
+      if (g_first.empty())
+        g_first = g;
+      else
+        expect_true(t + " same bits", g == g_first);
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -1756,6 +1944,9 @@ int main() {
       {"while_version_coalescing", test_while_version_coalescing},
       {"unit_seed_marking", test_unit_seed_marking},
       {"density_pullback_inline", test_density_pullback_inline},
+      {"density_pullback_long", test_density_pullback_long},
+      {"ordered_logistic_glm_location_scratch",
+       test_ordered_logistic_glm_location_scratch},
   };
   for (const auto& c : cases) {
     const int before = failures;
