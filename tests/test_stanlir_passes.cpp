@@ -3038,6 +3038,273 @@ void test_loop_data_tables() {
   expect_count("active", pass_loop_data_tables(pa.m, pa.fn, PassOptions{}), 0);
 }
 
+// The shape of dogs: for (i in 0:3) { cnt += y[i * 3 : i * 3 + 2];
+// v = scale * cnt; p[perm(i, k)] = v[k] for k < 3 } with cnt a carried
+// data vector, scale a scalar (th[0] or a constant) or a slice of th, and
+// p a carried copy target, then target += sum(p .* p). `dup` also copies
+// each v[k] to p[12 + ...] (a source element that feeds two elements);
+// `bad_trip` checks an index that trip 2 fails; `read_cnt` adds cnt[0] to
+// the target as well, so that a data slot is read after the loop.
+enum class Scale { Param, Constant, Slice };
+
+Prog carried_copy_program(Scale scale, bool dup, bool bad_trip,
+                          bool read_cnt = false) {
+  constexpr int T = 4, L = 3, N = T * L;
+  std::vector<double> y(N);
+  for (int e = 0; e < N; ++e) y[(size_t)e] = 1 + (e * 5) % 7;
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::vec(N));
+        const ValueId yv = b.data(Type::vec(N), 0);
+        const ValueId sc = scale == Scale::Param ? b.extract(th, {i32(b, 0)})
+                                                 : b.constant(0.75);
+        std::vector<int32_t> j(T, 1);
+        if (bad_trip) j[2] = 9;
+        const ValueId J = b.constant_ivec(j);
+        const int width = dup ? 2 * N : N;
+        const auto out = b.for_loop(
+            i32(b, 0), i32(b, T - 1),
+            {b.constant_vec(std::vector<double>(L, 0.0)),
+             b.constant_vec(std::vector<double>((size_t)width, 0.0))},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              if (bad_trip) b.check_index(b.extract(J, {i}), T);
+              const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, L));
+              const ValueId cnt = add(b, c[0], b.gather_run(yv, at, L));
+              const ValueId v = scale == Scale::Slice
+                                    ? mul(b, cnt, b.gather_run(th, at, L))
+                                    : mul(b, sc, cnt);
+              ValueId p = c[1];
+              for (int k = 0; k < L; ++k) {
+                const ValueId e = b.extract(v, {i32(b, k)});
+                // Element k of trip i goes to k * T + i (a transpose).
+                const ValueId to = b.binary(BinaryOp::IAdd, i32(b, k * T), i);
+                p = b.insert(p, {to}, e);
+                if (dup)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, to, i32(b, N))}, e);
+              }
+              return std::vector<ValueId>{cnt, p};
+            });
+        b.target_add(b.reduce(ReduceOp::Sum, mul(b, out[1], out[1])));
+        if (read_cnt) b.target_add(b.extract(out[0], {i32(b, 0)}));
+      },
+      y);
+}
+
+std::vector<std::vector<double>> carried_points() {
+  std::vector<std::vector<double>> pts;
+  for (double s : {0.3, -1.25, kInf, kNaN}) {
+    std::vector<double> x(12);
+    for (int e = 0; e < 12; ++e) x[(size_t)e] = s + 0.125 * e;
+    pts.push_back(x);
+  }
+  return pts;
+}
+
+// The For ops of a function, and the number of values that they carry.
+int carried_slots(const Prog& p) {
+  int n = 0;
+  std::function<void(uint32_t)> walk = [&](uint32_t r) {
+    for (uint32_t oi : p.m.regions[r].ops) {
+      const ir::Op& op = p.m.ops[oi];
+      if (op.kind == OpKind::For) n += op.n_out;
+      for (int k = 0; k < op.n_regions; ++k)
+        walk(op.first_region + (uint32_t)k);
+    }
+  };
+  walk(p.m.functions[p.fn].body);
+  return n;
+}
+
+void test_loop_carried_tables() {
+  const auto pts = carried_points();
+  const auto tables = [](const Prog& before, FpMode mode) {
+    Prog p = before;
+    pass_loop_data_tables(p.m, p.fn, mode_options(mode));
+    return p;
+  };
+  // Default: cnt becomes a table, the product moves before the loop as one
+  // op over all trips, and the loop that is left only copies: a Gather.
+  {
+    const Prog before = carried_copy_program(Scale::Param, false, false);
+    const Prog p = tables(before, FpMode::Default);
+    expect_count("copy loop gone", count(p, OpKind::For), 0);
+    expect_count("one product", count(p, OpKind::Binary, BinaryOp::Mul), 2);
+    expect_true("copy is a gather", count(p, OpKind::Gather) >= 1);
+    // th[0]'s adjoint is one sum over all trips.
+    check_parity("carried copy", before, p, pts, 1e-14);
+    check_parity("carried copy native", before, p, pts, 1e-14, true);
+  }
+  // Strict with an active scalar: cnt is still tabled (the same bits), but
+  // the product stays in the loop, which keeps its copy target.
+  {
+    const Prog before = carried_copy_program(Scale::Param, false, false);
+    const Prog p = tables(before, FpMode::Strict);
+    expect_count("strict: loop kept", count(p, OpKind::For), 1);
+    expect_count("strict: only p carried", carried_slots(p), 1);
+    check_parity("strict carried", before, p, pts);
+  }
+  // Strict with slices only: every element is computed as before, and each
+  // copy has one source element, so the loop becomes a Gather.
+  {
+    const Prog before = carried_copy_program(Scale::Slice, false, false);
+    const Prog p = tables(before, FpMode::Strict);
+    expect_count("strict slices: loop gone", count(p, OpKind::For), 0);
+    check_parity("strict slices", before, p, pts);
+  }
+  // A source element that feeds two elements: Strict keeps the copy loop,
+  // whose adjoints the Gather would add in its own order; Default takes it.
+  {
+    const Prog before = carried_copy_program(Scale::Slice, true, false);
+    const Prog s = tables(before, FpMode::Strict);
+    expect_count("strict duplicate: loop kept", count(s, OpKind::For), 1);
+    check_parity("strict duplicate", before, s, pts);
+    const Prog d = tables(before, FpMode::Default);
+    expect_count("duplicate: loop gone", count(d, OpKind::For), 0);
+    check_parity("duplicate", before, d, pts, 1e-14);
+  }
+  // A trip that throws leaves the loop as it is.
+  {
+    const Prog before = carried_copy_program(Scale::Param, false, true);
+    const Prog p = tables(before, FpMode::Default);
+    expect_count("throwing trip: loop kept", count(p, OpKind::For), 1);
+    expect_count("throwing trip: slots kept", carried_slots(p), 2);
+    check_parity("throwing trip", before, p, {pts[0]});
+  }
+  // A data slot that is read after the loop becomes its final constant.
+  {
+    const Prog before = carried_copy_program(Scale::Param, false, false, true);
+    const Prog p = tables(before, FpMode::Default);
+    expect_count("read slot: loop gone", count(p, OpKind::For), 0);
+    check_parity("read slot", before, p, pts, 1e-14);
+  }
+  // With a constant scale, nothing in the loop depends on parameters: such
+  // a loop is constant folding's, and this pass leaves it alone.
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    const Prog before = carried_copy_program(Scale::Constant, false, false);
+    const Prog p = tables(before, mode);
+    expect_count("constant scale: slots kept", carried_slots(p), 2);
+    check_parity("constant scale", before, p, pts);
+  }
+  // Without data, cnt is unknown: nothing changes.
+  {
+    Prog nd = carried_copy_program(Scale::Param, false, false);
+    nd.m.data_pool.clear();
+    pass_loop_data_tables(nd.m, nd.fn, mode_options(FpMode::Default));
+    expect_count("no data: slots kept", carried_slots(nd), 2);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ifs that only choose, and ops on few distinct data values
+
+// for (s in 0:5) acc += a * b, where (a, b) = s > 2 ? (exp(th0), th0) :
+// (th1, th1) is an If of two outputs that only chooses, and c = s > 3 ?
+// exp(th1) : th0 computes in a branch.
+Prog choice_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    const ValueId t0 = b.extract(th, {i32(b, 0)});
+    const ValueId t1 = b.extract(th, {i32(b, 1)});
+    const ValueId e0 = b.unary(UnaryOp::Exp, t0);
+    const auto acc = b.for_loop(
+        i32(b, 0), i32(b, 5), {b.constant(0.0)},
+        [&](ValueId s, const std::vector<ValueId>& c) {
+          const auto ab = b.if_else(
+              b.cmp(CmpOp::Lt, i32(b, 2), s),
+              [&] { return std::vector<ValueId>{e0, t0}; },
+              [&] { return std::vector<ValueId>{t1, t1}; });
+          const ValueId cc = b.if_else(
+              b.cmp(CmpOp::Lt, i32(b, 3), s),
+              [&] { return std::vector<ValueId>{b.unary(UnaryOp::Exp, t1)}; },
+              [&] { return std::vector<ValueId>{t0}; })[0];
+          return std::vector<ValueId>{
+              add(b, c[0], mul(b, mul(b, ab[0], ab[1]), cc))};
+        });
+    b.target_add(acc[0]);
+  });
+}
+
+void test_ifs_to_selects() {
+  const Prog before = choice_program();
+  const std::vector<std::vector<double>> pts = {
+      {0.3, -0.7}, {kInf, 0.5}, {0.25, kNaN}, {800.0, -kInf}};
+  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+    Prog p = before;
+    run_stanlir_passes(p.m, p.fn, mode_options(mode));
+    // The If that only chooses is two Selects; the other stays.
+    expect_count("choice: one If left", count(p, OpKind::If), 1);
+    expect_count("choice: selects", count(p, OpKind::Select), 2);
+    // The Select gives the same value and adjoint as the If, even where
+    // the value not taken is infinite or NaN.
+    if (mode != FpMode::Fast) {
+      check_parity("choice", before, p, pts);
+      check_parity("choice native", before, p, pts, 0.0, true);
+    }
+  }
+}
+
+// target += sum(f(th0, k)) for a constant k of 64 elements with
+// `distinct` different values.
+Prog few_values_program(BinaryOp op, int distinct) {
+  return build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(1));
+    const ValueId t = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 0)}));
+    std::vector<double> k(64);
+    for (int e = 0; e < 64; ++e) k[(size_t)e] = (e * 7) % distinct;
+    b.target_add(b.reduce(ReduceOp::Sum, b.binary(op, t, b.constant_vec(k))));
+  });
+}
+
+// The length of the first Binary `op` of p.
+int64_t binary_len(const Prog& p, BinaryOp op) {
+  std::function<int64_t(uint32_t)> walk = [&](uint32_t r) -> int64_t {
+    for (uint32_t oi : p.m.regions[r].ops) {
+      const ir::Op& o = p.m.ops[oi];
+      if (o.kind == OpKind::Binary && o.sub == (uint16_t)op)
+        return p.m.type(p.m.out(o, 0)).size();
+    }
+    return -1;
+  };
+  return walk(p.m.functions[p.fn].body);
+}
+
+void test_distinct_data_operands() {
+  const std::vector<std::vector<double>> pts = {
+      {0.3}, {-2.0}, {kInf}, {-kInf}, {kNaN}};
+  const auto run = [](const Prog& before, FpMode mode) {
+    Prog p = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(p.m, p.fn, o);
+    return p;
+  };
+  {
+    // pow(t, k) for 3 distinct k: 3 calls of pow and a Gather.
+    const Prog before = few_values_program(BinaryOp::Pow, 3);
+    const Prog p = run(before, FpMode::Default);
+    expect_count("pow on distinct values", (int)binary_len(p, BinaryOp::Pow),
+                 3);
+    expect_count("pow gathered", count(p, OpKind::Gather), 1);
+    // t's adjoint adds the equal values' terms first.
+    check_parity("distinct pow", before, p, pts, 1e-13);
+    check_parity("distinct pow native", before, p, pts, 1e-13, true);
+    // Strict keeps the order of t's adjoint.
+    const Prog s = run(before, FpMode::Strict);
+    expect_count("strict pow kept", (int)binary_len(s, BinaryOp::Pow), 64);
+    check_parity("strict pow", before, s, pts);
+  }
+  {
+    // A product costs less than the Gather; many distinct values do not
+    // pay either.
+    const Prog mul_p =
+        run(few_values_program(BinaryOp::Mul, 3), FpMode::Default);
+    expect_count("mul kept", (int)binary_len(mul_p, BinaryOp::Mul), 64);
+    const Prog many =
+        run(few_values_program(BinaryOp::Pow, 20), FpMode::Default);
+    expect_count("many values kept", (int)binary_len(many, BinaryOp::Pow), 64);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Active-trip compaction
 
@@ -3336,6 +3603,9 @@ int main() {
       {"reroll_add_chains", test_reroll_add_chains},
       {"full_pipeline_complex_model", test_full_pipeline_complex_model},
       {"loop_data_tables", test_loop_data_tables},
+      {"loop_carried_tables", test_loop_carried_tables},
+      {"ifs_to_selects", test_ifs_to_selects},
+      {"distinct_data_operands", test_distinct_data_operands},
       {"loop_compaction", test_loop_compaction},
       {"fuse_run_dots", test_fuse_run_dots},
       {"gather_kernels", test_gather_kernels},
