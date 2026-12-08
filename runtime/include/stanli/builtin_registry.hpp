@@ -297,9 +297,14 @@ std::string matrix_dims_mismatch_message(const std::string& function,
 
 // Stan Math's message for a 1-based index outside a container of `size`
 // elements, worded as `function` (an indexing label such as
-// "array[uni, ...] index") reports it.
+// "array[uni, ...] index") reports it. A label made by index_check_label
+// also carries the text that Stan Math appends after the bounds.
 std::string index_out_of_range_message(const char* function, int64_t size,
                                        int64_t index);
+
+// A label for index_out_of_range_message: Stan Math's function name and the
+// text that its check appends (check_slice_index's " for rows of i").
+std::string index_check_label(const char* function, const char* suffix);
 
 // How Stan resolves a range selector on one axis of `extent` positions:
 // `lo:hi` (stanc also spells `:hi` as `1:hi`) or `lo:` (no `hi`).

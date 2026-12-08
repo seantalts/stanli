@@ -713,6 +713,8 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
         bool ok = true;
         for (int64_t k = 0, n = len(m, idx); ok && k < n; ++k)
           ok = p[k] == std::trunc(p[k]) && p[k] >= 0 && p[k] < size;
+        if (op.kind == OpKind::Gather && (op.law & kGatherRun))
+          ok = ok && p[0] + (double)len(m, m.out(op, 0)) <= (double)size;
         if (op.kind == OpKind::ScatterAdd) {
           const int64_t lv = len(m, m.in(op, 2));
           ok = ok && (lv == 1 || lv >= len(m, idx));
@@ -963,7 +965,9 @@ int scalarize_uniform_constants(Module& m, uint32_t fn_idx) {
 // afterwards; nothing may be appended to the pool meanwhile.
 class FoldEvaluator {
  public:
-  FoldEvaluator(Module& m, const double* data) : m_(m) {
+  // `ops`: every op that run() may be given.
+  FoldEvaluator(Module& m, const double* data, const vector<uint32_t>& ops)
+      : m_(m) {
     saved_storage_ = m.storage_of;
     saved_offset_ = m.val_offset;
     saved_n_ = m.n_vals;
@@ -974,8 +978,7 @@ class FoldEvaluator {
     f.role = FunctionRole::LogProb;
     f.body = region_;
     m.functions.push_back(f);
-    m.storage_of.clear();
-    layout_values(m);
+    layout(ops);
     AdResult ad;
     ad.fwd_fn = fn_;
     runner_ = std::make_unique<InterpRunner>(m, ad);
@@ -1004,11 +1007,50 @@ class FoldEvaluator {
     }
   }
   const double* value(ValueId v) const {
+    if (!used_[v.v])
+      throw std::logic_error("StanLIR: fold value outside the evaluated ops");
     return runner_->frame().vals + m_.val_offset[v.v];
   }
 
  private:
+  // Storage of its own for each value that `ops` (and the regions in them)
+  // read or define, as layout_values gives every value; the others are
+  // never run and share offset 0. A module's other values may be many and
+  // large, and a frame for all of them would cost far more than the
+  // folding.
+  void layout(const vector<uint32_t>& ops) {
+    const size_t nv = m_.types.size();
+    vector<uint8_t>& used = used_;
+    used.assign(nv, 0);
+    std::function<void(uint32_t)> mark = [&](uint32_t oi) {
+      const Op& op = m_.ops[oi];
+      for (int k = 0; k < op.n_in; ++k) used[m_.in(op, k).v] = 1;
+      for (int k = 0; k < op.n_out; ++k) used[m_.out(op, k).v] = 1;
+      for (int r = 0; r < op.n_regions; ++r) {
+        const Region& region = m_.regions[op.first_region + (uint32_t)r];
+        for (ValueId a : region.args) used[a.v] = 1;
+        for (uint32_t child : region.ops) mark(child);
+      }
+    };
+    for (uint32_t oi : ops) mark(oi);
+    m_.storage_of.resize(nv);
+    for (size_t v = 0; v < nv; ++v) m_.storage_of[v] = (uint32_t)v;
+    // Containers start on a 16-byte boundary, as in layout_values.
+    constexpr int64_t kAlign = 2;
+    m_.val_offset.assign(nv, 0);
+    int64_t n = 0;
+    for (size_t v = 0; v < nv; ++v) {
+      if (!used[v]) continue;
+      const int64_t size = m_.types[v].size();
+      if (size >= kAlign) n = (n + kAlign - 1) / kAlign * kAlign;
+      m_.val_offset[v] = n;
+      n += size;
+    }
+    m_.n_vals = n;
+  }
+
   Module& m_;
+  vector<uint8_t> used_;
   uint32_t fn_ = kNone, region_ = kNone;
   vector<uint32_t> saved_storage_;
   vector<int64_t> saved_offset_;
@@ -1082,9 +1124,9 @@ int fold_constants(Module& m, uint32_t fn_idx, const PassOptions& opt,
   std::unordered_set<uint32_t> ok;
   vector<vector<double>> values(candidates.size());
   {
-    FoldEvaluator ev(m, data);
     vector<uint32_t> all = sources;
     all.insert(all.end(), candidates.begin(), candidates.end());
+    FoldEvaluator ev(m, data, all);
     if (ev.run(all)) {
       ok.insert(candidates.begin(), candidates.end());
     } else {
@@ -2532,7 +2574,7 @@ int table_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
     vector<uint32_t> run{iv_op};
     run.insert(run.end(), sources.begin(), sources.end());
     run.insert(run.end(), cone.begin(), cone.end());
-    FoldEvaluator ev(m, data);
+    FoldEvaluator ev(m, data, run);
     for (int64_t t = 0; t < T; ++t) {
       m.pool[iv_at] = (double)(lo + t);
       // A trip that throws keeps the loop as it is: it throws at run time.
@@ -2855,7 +2897,7 @@ int compact_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
     }
     run.insert(run.end(), sources.begin(), sources.end());
     run.insert(run.end(), probe.begin(), probe.end());
-    FoldEvaluator ev(m, data);
+    FoldEvaluator ev(m, data, run);
     for (int64_t w = 0; w < TO; ++w) {
       if (outer) {
         m.pool[oiv_at] = (double)(olo + w);

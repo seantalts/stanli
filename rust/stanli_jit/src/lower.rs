@@ -53,6 +53,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
 const PTR: Type = types::I64;
 const F64: Type = types::F64;
+const F64X2: Type = types::F64X2;
 const I64: Type = types::I64;
 const I32: Type = types::I32;
 
@@ -99,6 +100,9 @@ const LOOP_PUSH_TRIP: u8 = 1 << 1;
 const IF_PUSH_BIT: u8 = 1 << 1;
 const INSERT_SAVE_OLD: u8 = 1 << 0;
 const DESCENDING: u8 = 1 << 0;
+/// Op::law of Gather and AdjAccum Scatter (kGatherRun): the index operand
+/// is one start, and element n of the run is start + n.
+const GATHER_RUN: u8 = 1 << 1;
 const DIV_SAFE_GROUPING: u8 = 1;
 
 // UnaryOp.
@@ -1679,6 +1683,52 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.count_loop(n, body)
     }
 
+    /// Whether no element of `m[0..n]` lives in a promoted slot, so that
+    /// vector loads and stores may address its memory directly.
+    fn unpromoted(&self, m: Mem, n: i64) -> bool {
+        m.sp == Sp::Other
+            || self.light_depth == 0
+            || (0..n).all(|c| self.slot_of(m, Ix::C(c)).is_none())
+    }
+    /// The two elements of unpromoted `m` at `i` and `i + 1`.
+    fn ld2(&mut self, m: Mem, i: Ix) -> Value {
+        let (p, k) = self.addr(m, i);
+        self.b.ins().load(F64X2, mem().with_aligned(false), p, k)
+    }
+    fn st2(&mut self, m: Mem, i: Ix, x: Value) {
+        let (p, k) = self.addr(m, i);
+        self.b.ins().store(mem().with_aligned(false), x, p, k);
+    }
+    /// for i in 0..len over lanes of two: `two` at each even i (four
+    /// elements per trip of a loop), then `one` at the last element of an
+    /// odd `len`. The lanes are independent, so the results are those of
+    /// `each`; only memory that `unpromoted` admits may be addressed.
+    fn each_x2(
+        &mut self,
+        len: i64,
+        two: &mut Body<'_, 'a, 'b>,
+        one: &mut Body<'_, 'a, 'b>,
+    ) -> Result<(), Fail> {
+        let quads = len / 4;
+        if quads > 0 {
+            let n = self.iconst(quads);
+            self.count_loop(n, &mut |l, q| {
+                let Ix::D(q) = q else { unreachable!() };
+                let i = l.b.ins().ishl_imm_s(q, 2);
+                two(l, Ix::D(i))?;
+                let j = l.b.ins().iadd_imm_s(i, 2);
+                two(l, Ix::D(j))
+            })?;
+        }
+        if len % 4 >= 2 {
+            two(self, Ix::C(quads * 4))?;
+        }
+        if len % 2 == 1 {
+            one(self, Ix::C(len - 1))?;
+        }
+        Ok(())
+    }
+
     /// `len - 1 - i`.
     fn rev(&mut self, len: i64, i: Ix) -> Ix {
         match i {
@@ -1844,6 +1894,29 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.ins().jump(cont, &[]);
         self.b.switch_to_block(cont);
         Ok(i)
+    }
+
+    /// The start of a run of `n` elements of a value of `size` (kGatherRun),
+    /// checked as the interpreter checks it: the start, then the end.
+    fn run_start(&mut self, im: Mem, n: i64, size: i64) -> Result<Value, Fail> {
+        let raw = self.ld(im, Ix::C(0));
+        let start = self.checked_index(raw, size)?;
+        let last = self.b.ins().iadd_imm_s(start, n - 1);
+        let past = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, last, size);
+        self.cold_if(past, false, |l| {
+            let at = l.fconst(size as f64);
+            let i = l.iconst(size);
+            l.checked_index_slow(at, i, size)
+        })?;
+        Ok(start)
+    }
+
+    /// `start + i`, element `i` of a run.
+    fn run_index(&mut self, start: Value, i: Ix) -> Value {
+        match i {
+            Ix::C(c) => self.b.ins().iadd_imm_s(start, c),
+            Ix::D(v) => self.b.ins().iadd(start, v),
+        }
     }
 
     /// The interpreter's checks of an index, in its order and with its
@@ -2598,6 +2671,36 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.st(ym, Ix::C(0), v);
             }
             op::INSERT => self.insert(oi, o)?,
+            op::GATHER if o.law & GATHER_RUN != 0 => {
+                need(2, 1)?;
+                let (x, idx, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
+                if self.len(idx) != 1 {
+                    return bad(oi, o, "a run gather takes one start");
+                }
+                let (n, size) = (self.len(y), self.len(x));
+                let (xm, im, ym) = (self.vm(x), self.vm(idx), self.vm(y));
+                let start = self.run_start(im, n, size)?;
+                let mut one = |l: &mut Self, i: Ix| {
+                    let at = l.run_index(start, i);
+                    let v = l.ld(xm, Ix::D(at));
+                    l.st(ym, i, v);
+                    Ok(())
+                };
+                if n >= 2 * COPY_CHUNK && self.unpromoted(xm, size) && self.unpromoted(ym, n) {
+                    self.each_x2(
+                        n,
+                        &mut |l, i| {
+                            let at = l.run_index(start, i);
+                            let v = l.ld2(xm, Ix::D(at));
+                            l.st2(ym, i, v);
+                            Ok(())
+                        },
+                        &mut one,
+                    )?;
+                } else {
+                    self.each(n, &mut one)?;
+                }
+            }
             op::GATHER => {
                 need(2, 1)?;
                 let (x, idx, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
@@ -2828,7 +2931,20 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let c = self.cell(oi, o, v)?;
                 let lv = self.len(v);
                 let zero = self.fconst(0.0);
-                if o.n_in == 1 {
+                if o.n_in == 1 && lv >= 2 * COPY_CHUNK && self.unpromoted(c, lv) {
+                    let zeros = self.b.ins().splat(F64X2, zero);
+                    self.each_x2(
+                        lv,
+                        &mut |l, i| {
+                            l.st2(c, i, zeros);
+                            Ok(())
+                        },
+                        &mut |l, i| {
+                            l.st(c, i, zero);
+                            Ok(())
+                        },
+                    )?;
+                } else if o.n_in == 1 {
                     self.each(lv, &mut |l, i| {
                         l.st(c, i, zero);
                         Ok(())
@@ -4421,6 +4537,40 @@ impl<'a, 'b> Lower<'a, 'b> {
                     l.acc(c, i, x);
                     Ok(())
                 })?;
+            }
+            adj::SCATTER if o.law & GATHER_RUN != 0 => {
+                need(3)?;
+                let (dst, src, idx) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
+                if self.len(idx) != 1 {
+                    return bad(oi, o, "a run scatter takes one start");
+                }
+                let (ls, size) = (self.len(src), self.len(dst));
+                let c = self.cell(oi, o, dst)?;
+                let (sm, im) = (self.vm(src), self.vm(idx));
+                let start = self.run_start(im, ls, size)?;
+                // Distinct cells: the order of the additions does not matter.
+                let mut one = |l: &mut Self, n: Ix| {
+                    let at = l.run_index(start, n);
+                    let x = l.ld(sm, n);
+                    l.acc(c, Ix::D(at), x);
+                    Ok(())
+                };
+                if ls >= 2 * COPY_CHUNK && self.unpromoted(c, size) && self.unpromoted(sm, ls) {
+                    self.each_x2(
+                        ls,
+                        &mut |l, n| {
+                            let at = Ix::D(l.run_index(start, n));
+                            let x = l.ld2(sm, n);
+                            let y = l.ld2(c, at);
+                            let s = l.b.ins().fadd(y, x);
+                            l.st2(c, at, s);
+                            Ok(())
+                        },
+                        &mut one,
+                    )?;
+                } else {
+                    self.each(ls, &mut one)?;
+                }
             }
             adj::SCATTER => {
                 need(3)?;

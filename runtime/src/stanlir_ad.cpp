@@ -239,16 +239,40 @@ ValueId Builder::constant_i32(int32_t x) {
                at);
 }
 
-ValueId Builder::constant_vec(const std::vector<double>& x) {
+uint32_t Builder::pool_offset(const std::vector<double>& x) {
+  // Short runs are cheaper to copy than to look up.
+  constexpr size_t kShared = 8;
+  if (x.size() < kShared) {
+    const uint32_t at = (uint32_t)m_.pool.size();
+    m_.pool.insert(m_.pool.end(), x.begin(), x.end());
+    return at;
+  }
+  uint64_t h = 1469598103934665603ull ^ x.size();
+  for (double v : x) {
+    uint64_t bits;
+    std::memcpy(&bits, &v, sizeof bits);
+    h = (h ^ bits) * 1099511628211ull;
+  }
+  std::vector<uint32_t>& seen = pooled_[h];
+  for (uint32_t at : seen)
+    if (at + x.size() <= m_.pool.size() &&
+        std::memcmp(m_.pool.data() + at, x.data(), x.size() * sizeof(double)) ==
+            0)
+      return at;
   const uint32_t at = (uint32_t)m_.pool.size();
   m_.pool.insert(m_.pool.end(), x.begin(), x.end());
+  seen.push_back(at);
+  return at;
+}
+
+ValueId Builder::constant_vec(const std::vector<double>& x) {
+  const uint32_t at = pool_offset(x);
   const Type t = x.size() == 1 ? Type::scalar() : Type::vec((int32_t)x.size());
   return emit1(OpKind::Const, 0, {}, plain(t, Elem::F64, kData), at);
 }
 
 ValueId Builder::constant_ivec(const std::vector<int32_t>& x) {
-  const uint32_t at = (uint32_t)m_.pool.size();
-  for (int32_t v : x) m_.pool.push_back((double)v);
+  const uint32_t at = pool_offset(std::vector<double>(x.begin(), x.end()));
   return emit1(OpKind::Const, 0, {},
                plain(Type::vec((int32_t)x.size()), Elem::I32, kData), at);
 }
@@ -345,6 +369,14 @@ ValueId Builder::gather(ValueId x, ValueId idx) {
                plain(Type::vec((int32_t)m_.type(idx).size()), m_.type(x).elem,
                      static_var_of({x})),
                0, 0, kMayThrow);
+}
+
+ValueId Builder::gather_run(ValueId x, ValueId start, int32_t n) {
+  if (m_.type(start).size() != 1)
+    throw std::logic_error("StanLIR: a run gather takes one start");
+  return emit1(OpKind::Gather, 0, {x, start},
+               plain(Type::vec(n), m_.type(x).elem, static_var_of({x})),
+               0, kGatherRun, kMayThrow);
 }
 
 ValueId Builder::scatter_add(ValueId base, ValueId idx, ValueId v) {
@@ -2118,7 +2150,8 @@ void ReverseAd::gen_op(uint32_t oi, ValueMap& map) {
       return;
     }
     case OpKind::Gather:
-      accum(AdjMode::Scatter, {in(0), seed, P(in(1))}, 0, kDescending);
+      accum(AdjMode::Scatter, {in(0), seed, P(in(1))}, 0,
+            (uint8_t)(kDescending | (op.law & kGatherRun)));
       return;
     case OpKind::ScatterAdd:
       if (act(in(0))) accum(AdjMode::Whole, {in(0), seed});

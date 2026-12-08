@@ -108,6 +108,23 @@ struct AdoptShape {
   bool local = false;
 };
 
+// The matrix axis that index argument `k` of a slice names a position on
+// (1 the rows, 2 the columns), or 0 for an extent or another slice. Only
+// these positions may be known at run time alone (Lowerer::slice_shift).
+int slice_position_axis(BuiltinSlice slice, size_t k) {
+  switch (slice) {
+    case BuiltinSlice::Col:
+      return k == 0 ? 2 : 0;
+    case BuiltinSlice::Row:
+      return k == 0 ? 1 : 0;
+    case BuiltinSlice::SubCol:
+    case BuiltinSlice::Block:
+      return k == 0 ? 1 : k == 1 ? 2 : 0;
+    default:
+      return 0;
+  }
+}
+
 // Loops with known bounds unroll up to this many trips (each copy then has
 // static extents); longer loops become one StanLIR For.
 constexpr int64_t kUnrollMax = 256;
@@ -804,6 +821,14 @@ class Lowerer {
                                    const Selection& sel, const Val& rhs);
   ValueId offset_vector(const Selection& sel);
   Val gather(const Val& base, const Selection& sel);
+  // The runtime offset of a matrix slice (col, row, sub_col, block) whose
+  // positions runtime[k] are known only at run time; indexes holds 1 for
+  // them and the known arguments. Emits Stan Math's out_of_range checks of
+  // those positions in its order.
+  ValueId slice_position_shift(const std::string& name, BuiltinSlice slice,
+                               const Val& matrix,
+                               const std::vector<int64_t>& indexes,
+                               const std::vector<Val>& runtime);
 
   // --- calls
   Val kernel(uint16_t opcode, const std::vector<Val>& args, Val out,
@@ -1087,8 +1112,7 @@ ValueId Lowerer::materialize(const Val& x) {
     return x.is_int ? b_.constant_i32((int32_t)x.kv.at(0))
                     : b_.constant(x.kv.at(0));
   // A container stays rank 1 even with one element.
-  const uint32_t at = (uint32_t)m_.pool.size();
-  m_.pool.insert(m_.pool.end(), x.kv.begin(), x.kv.end());
+  const uint32_t at = b_.pool_offset(x.kv);
   Type t = Type::vec((int32_t)x.kv.size());
   t.flags = kData;
   return b_.emit1(OpKind::Const, 0, {}, t, at);
@@ -3533,6 +3557,54 @@ ValueId Lowerer::offset_vector(const Selection& sel) {
   return idx;
 }
 
+ValueId Lowerer::slice_position_shift(const std::string& name,
+                                      BuiltinSlice slice, const Val& matrix,
+                                      const std::vector<int64_t>& indexes,
+                                      const std::vector<Val>& runtime) {
+  const int64_t rows = matrix.rows, cols = matrix.cols;
+  // check_slice_index of position k plus `extra`, against the extent of
+  // its axis, when the position is known only at run time.
+  const auto check = [&](size_t k, int64_t extra, const char* suffix) {
+    if (!runtime[k].v.valid()) return;
+    ValueId at = runtime[k].v;
+    if (extra != 0)
+      at = b_.binary(BinaryOp::IAdd, at, b_.constant_i32((int32_t)extra));
+    b_.check_index(at, slice_position_axis(slice, k) == 1 ? rows : cols,
+                   index_check_label(name.c_str(), suffix));
+  };
+  switch (slice) {
+    case BuiltinSlice::Col:
+      check(0, 0, " for columns of j");
+      break;
+    case BuiltinSlice::Row:
+      check(0, 0, " for rows of i");
+      break;
+    case BuiltinSlice::SubCol:
+      check(0, 0, " for rows of i");
+      if (indexes[2] > 0) check(0, indexes[2] - 1, " for rows of i+nrows-1");
+      check(1, 0, " for columns of j");
+      break;
+    case BuiltinSlice::Block:
+      check(0, 0, " for rows of i");
+      check(0, indexes[2] - 1, " for rows of i+nrows-1");
+      check(1, 0, " for columns of j");
+      check(1, indexes[3] - 1, " for columns of j+ncols-1");
+      break;
+    default:
+      refuse("internal: " + name + " has no runtime position");
+  }
+  ValueId shift;
+  for (size_t k = 0; k < runtime.size(); ++k) {
+    if (!runtime[k].v.valid()) continue;
+    ValueId term =
+        b_.binary(BinaryOp::ISub, runtime[k].v, b_.constant_i32(1));
+    if (slice_position_axis(slice, k) == 2 && rows != 1)
+      term = b_.binary(BinaryOp::IMul, term, b_.constant_i32((int32_t)rows));
+    shift = shift.valid() ? b_.binary(BinaryOp::IAdd, shift, term) : term;
+  }
+  return shift;
+}
+
 Val Lowerer::gather(const Val& base, const Selection& sel) {
   Val r = sel.shape;
   const bool static_offsets = !sel.shift.valid() && !sel.cell_shift.valid();
@@ -3572,6 +3644,20 @@ Val Lowerer::gather(const Val& base, const Selection& sel) {
     r.known = base.known;
     r.kv = base.kv;
     r.v = base.v;
+    return r;
+  }
+  // Consecutive cells from a runtime start: one run, not an index each.
+  bool run = sel.shift.valid() && !sel.cell_shift.valid() &&
+             sel.offsets.size() > 1;
+  for (size_t k = 1; run && k < sel.offsets.size(); ++k)
+    run = sel.offsets[k] == sel.offsets[0] + (int64_t)k;
+  if (run) {
+    ValueId start = sel.shift;
+    if (sel.offsets[0] != 0)
+      start = b_.binary(BinaryOp::IAdd, b_.constant_i32((int32_t)sel.offsets[0]),
+                        sel.shift);
+    r.v = b_.gather_run(materialize(base), start,
+                        (int32_t)sel.offsets.size());
     return r;
   }
   r.v = b_.gather(materialize(base), offset_vector(sel));
@@ -5762,6 +5848,10 @@ Val Lowerer::call(const mir::Expr& e) {
     Val b;
     BuiltinSliceMap map;
     const bool append = builtin_slice_is_append(slice->slice);
+    // A matrix slice whose row or column position is known only at run
+    // time and whose extents are known: the static map at position 1,
+    // shifted at run time, after Stan Math's checks of the positions.
+    ValueId shift;
     try {
       if (append) {
         b = expr(e.args[1]);
@@ -5770,10 +5860,48 @@ Val Lowerer::call(const mir::Expr& e) {
                                  SliceStorageOrder::OuterMajor);
       } else {
         std::vector<int64_t> indexes;
-        for (size_t k = 1; k < e.args.size(); ++k)
-          indexes.push_back(int_of(e.args[k]));
-        map = builtin_slice_map(*slice, shape_of(a, integer), indexes,
-                                SliceStorageOrder::OuterMajor);
+        std::vector<Val> runtime(e.args.size() - 1);
+        bool all_known = true;
+        for (size_t k = 1; k < e.args.size(); ++k) {
+          const Val v = expr(e.args[k]);
+          if (v.known && v.is_int && v.scalar()) {
+            indexes.push_back((long)v.kv[0]);
+            continue;
+          }
+          if (!v.scalar() || !v.is_int ||
+              !slice_position_axis(slice->slice, k - 1))
+            refuse_unknown_int(
+                "an extent or index is not an integer known at compile "
+                "time" +
+                brief(e.args[k]));
+          runtime[k - 1] = v;
+          indexes.push_back(1);
+          all_known = false;
+        }
+        if (all_known) {
+          map = builtin_slice_map(*slice, shape_of(a, integer), indexes,
+                                  SliceStorageOrder::OuterMajor);
+        } else {
+          // The known positions join the runtime ones, so that Stan Math's
+          // checks of all of them run in its order and the static map at
+          // position 1 checks only the extents.
+          for (size_t k = 0; k < runtime.size(); ++k) {
+            if (runtime[k].v.valid() || !slice_position_axis(slice->slice, k))
+              continue;
+            runtime[k].v = b_.constant_i32((int32_t)indexes[k]);
+            indexes[k] = 1;
+          }
+          try {
+            map = builtin_slice_map(*slice, shape_of(a, integer), indexes,
+                                    SliceStorageOrder::OuterMajor);
+          } catch (const std::exception&) {
+            // An extent fails a check that a position check might
+            // precede.
+            refuse_unknown_int(e.name + ": extents with a runtime position");
+          }
+          shift = slice_position_shift(e.name, slice->slice, a, indexes,
+                                       runtime);
+        }
       }
     } catch (const Refuse&) {
       throw;
@@ -5851,6 +5979,7 @@ Val Lowerer::call(const mir::Expr& e) {
     Selection sel;
     for (int64_t k = 0; k < map.count; ++k)
       sel.offsets.push_back(source_cell(k));
+    sel.shift = shift;
     sel.shape = out;
     sel.collapsed = out.scalar();
     if (src.scalar()) {

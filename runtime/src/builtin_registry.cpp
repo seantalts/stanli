@@ -316,11 +316,23 @@ std::string builtin_error_message(const std::string& function,
   return function + ": " + error.what();
 }
 
+// Separates the function name from the suffix in an index_check_label.
+constexpr char kIndexLabelSuffix = '\x1f';
+
+std::string index_check_label(const char* function, const char* suffix) {
+  return std::string(function) + kIndexLabelSuffix + suffix;
+}
+
 std::string index_out_of_range_message(const char* function, int64_t size,
                                        int64_t index) {
+  const std::string label = function;
+  const size_t split = label.find(kIndexLabelSuffix);
+  const std::string name = label.substr(0, split);
+  const std::string suffix =
+      split == std::string::npos ? std::string() : label.substr(split + 1);
   try {
-    stan::math::out_of_range(function, static_cast<int>(size),
-                             static_cast<int>(index));
+    stan::math::out_of_range(name.c_str(), static_cast<int>(size),
+                             static_cast<int>(index), suffix.c_str());
   } catch (const std::out_of_range& error) {
     return error.what();
   }

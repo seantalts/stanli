@@ -2732,7 +2732,8 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
       if (removable(op)) return true;
       switch (op.kind) {
         case OpKind::Gather:
-          return in_range(m.in(op, 1), m.type(m.in(op, 0)).size());
+          return !(op.law & kGatherRun) &&
+                 in_range(m.in(op, 1), m.type(m.in(op, 0)).size());
         case OpKind::Extract:
           return op.n_in == 2 &&
                  in_range(m.in(op, 1), m.type(m.in(op, 0)).size());

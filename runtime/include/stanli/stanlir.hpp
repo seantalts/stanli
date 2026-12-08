@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -112,7 +113,7 @@ enum class OpKind : uint16_t {
   Cast,        // sub: CastOp
   Extract,     // (x, i0[, i1..]) -> scalar x[i0, i1, ..]
   Insert,      // (x, idx.., v) -> x'; law: kInsertSaveOld
-  Gather,      // (x, idx) -> y[n] = x[idx[n]]
+  Gather,      // (x, idx) -> y[n] = x[idx[n]]; law: kGatherRun
   ScatterAdd,  // (base, idx, v) -> y = base; y[idx[n]] += v[n]
   Broadcast,   // (scalar) -> container of the output type
   Reshape,     // (x) -> same elements, new type
@@ -260,6 +261,11 @@ inline constexpr uint8_t kIfPushBit = 1u << 1;
 inline constexpr uint8_t kInsertSaveOld = 1u << 0;
 // Op::law of AdjAccum Scatter and of ScatterAdd: visit n in descending order.
 inline constexpr uint8_t kDescending = 1u << 0;
+// Op::law of Gather and of AdjAccum Scatter: idx is one I32 start s, and
+// element n of the run is s + n (y[n] = x[s + n]; adj[dst][s + n] +=
+// src[n]). A slice at a runtime offset reads a contiguous run, which this
+// copies without an index per element.
+inline constexpr uint8_t kGatherRun = 1u << 1;
 
 // AdjAccum's sub. Operand 0 (and 1, 2 for the rules) name the values whose
 // adjoint cells receive the update; the remaining operands are values.
@@ -270,7 +276,7 @@ enum class AdjMode : uint16_t {
   Index,       // (dst, src, i0[, i1..]): adj[dst][i] += src
   Slice,       // (dst, src): adj[dst][k] += src[aux + k]
   Scatter,     // (dst, src, idx): adj[dst][idx[n]] += src[n]; law
-               // kDescending
+               // kDescending, kGatherRun
   GatherFrom,  // (dst, src, idx): adj[dst][n] += src[idx[n]]
   InsertPull,  // (dst_v, cell_x', idx): for k descending,
                // adj[v][k] += adj[x'][idx[k]], then adj[x'][idx[k]] = 0
@@ -636,6 +642,8 @@ class Builder {
   ValueId extract(ValueId x, const std::vector<ValueId>& idx);
   ValueId insert(ValueId x, const std::vector<ValueId>& idx, ValueId v);
   ValueId gather(ValueId x, ValueId idx);
+  // A Gather of kGatherRun: the n elements of x from the I32 start on.
+  ValueId gather_run(ValueId x, ValueId start, int32_t n);
   ValueId scatter_add(ValueId base, ValueId idx, ValueId v);
   ValueId broadcast(ValueId x, Type t);
   ValueId reshape(ValueId x, Type t);
@@ -698,11 +706,19 @@ class Builder {
   uint32_t current_region() const { return region_; }
   void set_region(uint32_t r) { region_ = r; }
 
+  // The pool offset of a run of values that this builder added before, or
+  // of `x` appended now. A program reads the same data container (a
+  // matrix of setup rows, a table of indexes) at many sites, and a copy
+  // in the pool for each would grow it far beyond the data. Its values
+  // must not be changed in place.
+  uint32_t pool_offset(const std::vector<double>& x);
+
  private:
   uint8_t static_var_of(std::initializer_list<ValueId> ins) const;
   Module& m_;
   uint32_t fn_ = kNone;
   uint32_t region_ = kNone;
+  std::unordered_map<uint64_t, std::vector<uint32_t>> pooled_;
 };
 
 // ---------------------------------------------------------------------------

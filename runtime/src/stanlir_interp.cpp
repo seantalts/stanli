@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
 #include <cstddef>
 #include <cmath>
 #include <cstring>
@@ -27,25 +28,30 @@ namespace ir {
 
 namespace {
 
-constexpr std::align_val_t kTapeAlign{64};
-
+// The tape lives in malloc storage so that growing it can use realloc,
+// which can extend a large block in place or move it by remapping pages
+// (mremap on Linux, vm_copy on macOS) instead of copying it into a second
+// buffer. On ctsem_ctsm_post4_100 that removed about half of the peak that
+// the old copy-and-free growth added (235 MB to 225 MB; a tape sized up
+// front peaks at 215 MB).
 template <typename T>
 T* tape_alloc(int64_t n) {
-  return static_cast<T*>(::operator new((size_t)n * sizeof(T), kTapeAlign));
+  void* p = std::malloc((size_t)n * sizeof(T));
+  if (!p) throw std::bad_alloc();
+  return static_cast<T*>(p);
 }
 
 template <typename T>
 void tape_free(T* p) noexcept {
-  if (p) ::operator delete(static_cast<void*>(p), kTapeAlign);
+  std::free(p);
 }
 
 template <typename T>
-void tape_regrow(T*& data, int64_t& cap, int64_t used, int64_t need) {
+void tape_regrow(T*& data, int64_t& cap, int64_t need) {
   int64_t n = std::max<int64_t>({need, cap * 2, 64});
-  T* fresh = tape_alloc<T>(n);
-  if (used > 0) std::memcpy(fresh, data, (size_t)used * sizeof(T));
-  tape_free(data);
-  data = fresh;
+  void* fresh = std::realloc(data, (size_t)n * sizeof(T));
+  if (!fresh) throw std::bad_alloc();
+  data = static_cast<T*>(fresh);
   cap = n;
 }
 
@@ -80,17 +86,17 @@ void TapeArena::release() noexcept {
 void TapeArena::grow(int which, int64_t need) {
   switch (which) {
     case 0:
-      if (need > f64_cap) tape_regrow(f64, f64_cap, f64_top, need);
+      if (need > f64_cap) tape_regrow(f64, f64_cap, need);
       break;
     case 1:
       if (need > bit_cap) {
         int64_t words = bit_cap / 64;
-        tape_regrow(bits, words, (bit_top + 63) / 64, (need + 63) / 64);
+        tape_regrow(bits, words, (need + 63) / 64);
         bit_cap = words * 64;
       }
       break;
     case 2:
-      if (need > trip_cap) tape_regrow(trips, trip_cap, trip_top, need);
+      if (need > trip_cap) tape_regrow(trips, trip_cap, need);
       break;
     default:
       throw std::logic_error("StanLIR: unknown tape stack");
@@ -732,6 +738,7 @@ void reduce_pullback(ReduceOp op, const double* x, int64_t n, double y,
   throw std::logic_error("StanLIR: bad reduction");
 }
 
+
 class Exec {
  public:
   Exec(const Module& m, const Function& fn, IrFrame& f)
@@ -963,6 +970,12 @@ int32_t Exec::exec(const Op& op) {
     case OpKind::Gather: {
       const ValueId x = in(op, 0), idx = in(op, 1), y = out(op);
       const int64_t size = L(x);
+      if (op.law & kGatherRun) {
+        const int64_t start = checked_index(V(idx)[0], size), len = L(y);
+        if (len > size - start) checked_index((double)size, size);
+        std::memcpy(V(y), V(x) + start, (size_t)len * sizeof(double));
+        return 0;
+      }
       for (int64_t n = 0, len = L(y); n < len; ++n)
         V(y)[n] = V(x)[checked_index(V(idx)[n], size)];
       return 0;
@@ -1337,6 +1350,13 @@ void Exec::exec_adj_accum(const Op& op) {
       const ValueId dst = in(op, 0), src = in(op, 1), idx = in(op, 2);
       double* c = C(dst);
       const int64_t n_idx = L(idx), ls = L(src), size = L(dst);
+      if (op.law & kGatherRun) {
+        // Distinct cells: the order of the additions does not matter.
+        const int64_t start = checked_index(V(idx)[0], size);
+        if (ls > size - start) checked_index((double)size, size);
+        for (int64_t n = 0; n < ls; ++n) c[start + n] += V(src)[n];
+        return;
+      }
       for (int64_t k = 0; k < n_idx; ++k) {
         const int64_t n = (op.law & kDescending) ? n_idx - 1 - k : k;
         c[checked_index(V(idx)[n], size)] += V(src)[ls == 1 ? 0 : n];
