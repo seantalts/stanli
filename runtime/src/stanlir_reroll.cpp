@@ -143,6 +143,14 @@ class Reroller {
     if (!strict_) {
       Splice splice;
       for (const Item& item : find_items()) done += rewrite(item, splice);
+      if (!splice.gone.empty()) {
+        apply(splice);
+        index();
+      }
+    }
+    if (!strict_) {
+      Splice splice;
+      for (const Compound& c : find_compounds()) done += rewrite(c, splice);
       if (!splice.gone.empty()) apply(splice);
     }
     return done;
@@ -186,6 +194,12 @@ class Reroller {
   struct Item {
     std::vector<CatLane> lanes;
     int slope = 0;  // the operand of p that every lane shares
+  };
+  // The lanes of one compound term shape (find_compounds): the body
+  // positions of their TargetAdds and the terms that the TargetAdds read.
+  struct Compound {
+    std::vector<size_t> at;
+    std::vector<ValueId> roots;
   };
   // New ops by the body position that they go before, and the body
   // positions that go.
@@ -672,10 +686,10 @@ class Reroller {
     return found;
   }
 
-  std::vector<Run> find_runs() const {
-    // pass_sum_density_runs's depth: the longest chain of body ops that
-    // leads to an op. A term that a value carried from trip to trip reaches
-    // is deeper on every trip, so a recurrence does not form a run.
+  // pass_sum_density_runs's depth: the longest chain of body ops that leads
+  // to an op. A term that a value carried from trip to trip reaches is
+  // deeper on every trip, so a recurrence does not form a run.
+  std::vector<int64_t> depths() const {
     std::vector<int64_t> depth(body_ops_.size(), 0);
     for (size_t p = 0; p < body_ops_.size(); ++p) {
       const Op& op = m_.ops[body_ops_[p]];
@@ -686,6 +700,11 @@ class Reroller {
       }
       depth[p] = d;
     }
+    return depth;
+  }
+
+  std::vector<Run> find_runs() const {
+    const std::vector<int64_t> depth = depths();
     std::vector<Run> runs;
     Run cur;
     int64_t cur_depth = 0;
@@ -999,6 +1018,490 @@ class Reroller {
         b_.emit1(first->kind, first->sub, ins, vec_type((int64_t)n, flags),
                  first->aux, first->law, first->flags);
     return Lanes{y, false};
+  }
+
+  // ---- Compound terms (outside FpMode::Strict) ----
+  //
+  // A TargetAdd whose term combines density calls with elementwise ops, as
+  // an unrolled loop over a data-dependent branch leaves them:
+  //
+  //   target += bernoulli_lpmf(1 | omega) + binomial_logit_lpmf(y[i] | T, e[i])
+  //   target += log_sum_exp(bernoulli_lpmf(1 | omega)
+  //                         + bernoulli_logit_lpmf(y[i] | p[i]),
+  //                         bernoulli_lpmf(0 | omega))
+  //
+  // The term is a tree of nodes: scalars that only their parent reads,
+  // computed by an elementwise op (those that compute() vectorizes) or by a
+  // density call whose lane adds w elements (each argument has 1 or w
+  // elements, each outcome group 1 or w). Everything else is a leaf, which
+  // lanes() computes. TargetAdds whose terms have the same shape (the same
+  // ops, sites and argument lengths, in the same tree, equally deep) are
+  // lanes of one computation, collected as find_items collects an item's
+  // lanes: between two barriers, whatever lies between them. With more
+  // than kPlainSumMax lanes, each node becomes one vector op over the
+  // lanes: an elementwise op the same op on its operands' vectors, a
+  // density call its elementwise form over the n * w elements (the lanes'
+  // outcomes concatenated, group by group), followed by a sum of each
+  // lane's w elements. A density column whose lanes make the same call of
+  // equal values (by number()) is one scalar call that the vector ops
+  // broadcast. The lanes' terms are then summed pairwise, as main's graph
+  // engine summed such a vector, into one TargetAdd. That adds the terms,
+  // and the adjoints of shared values, in another order, which Strict
+  // does not allow.
+  //
+  // Each vector call evaluates every lane where the scalar program
+  // evaluated them lane by lane, so a call whose arguments are out of their
+  // support still throws, Stan Math's std::domain_error, though possibly
+  // for another lane or another density of the term, as the vector call
+  // of a run reports another element.
+
+  static bool elementwise_node(const Module& m, const Op& op) {
+    if (op.n_out != 1 || op.n_regions != 0 || (op.flags & kEffect) ||
+        (op.kind != OpKind::Unary && op.kind != OpKind::Binary &&
+         op.kind != OpKind::Ternary))
+      return false;
+    if (op.kind == OpKind::Binary) {
+      const BinaryOp bop = (BinaryOp)op.sub;
+      if (bop >= BinaryOp::IAdd && bop <= BinaryOp::TripCount) return false;
+    }
+    if (op.kind == OpKind::Unary) {
+      const UnaryOp uop = (UnaryOp)op.sub;
+      if (uop == UnaryOp::INeg || uop == UnaryOp::Not || uop == UnaryOp::IAbs)
+        return false;
+    }
+    for (int k = 0; k < op.n_in; ++k) {
+      const Type& t = m.type(m.in(op, k));
+      if (t.size() != 1 || t.elem != Elem::F64) return false;
+    }
+    return true;
+  }
+
+  // The outcomes in a density site's idata: none for a real density, one
+  // group, or the two integer groups of the binomials (density_layout.hpp's
+  // [count, values..., count, values..., scalar_mask]).
+  static bool outcome_groups(const KernelSite& s,
+                             std::vector<std::vector<int32_t>>* out) {
+    out->clear();
+    const std::vector<int32_t>& d = s.idata;
+    if (!has_op_trait(s.opcode, op_trait::kMergeableIdataDensity))
+      return d.empty();
+    if (!has_int_groups(s.opcode)) {
+      if (d.empty()) return false;
+      out->push_back(d);
+      return true;
+    }
+    if (d.empty()) return false;
+    const int32_t mask = d.back();
+    const size_t end = d.size() - 1;
+    size_t at = 0;
+    for (int k = 0; k < 2; ++k) {
+      if (at >= end) return false;
+      const int64_t c = d[at++];
+      if (c < 1 || (size_t)c > end - at) return false;
+      if (((mask >> k) & 1) && c != 1) return false;
+      out->emplace_back(d.begin() + (ptrdiff_t)at,
+                        d.begin() + (ptrdiff_t)(at + (size_t)c));
+      at += (size_t)c;
+    }
+    return at == end && (mask >> 2) == 0;
+  }
+
+  // A density call that a compound term may hold, and the w elements that
+  // its lane adds.
+  bool density_node(const Op& op, int64_t* width) const {
+    if (op.kind != OpKind::CallKernel ||
+        op.sub != (uint16_t)KernelCall::Forward || op.n_out != 1 ||
+        (op.flags & kEffect) || !scalar_f64(m_.out(op)))
+      return false;
+    const KernelSite& s = m_.sites[op.aux];
+    if (!has_op_trait(s.opcode, op_trait::kMergeableAnyDensity) || s.udata ||
+        s.stateful || s.dyn_lengths != 0 ||
+        DensityMode::of(s.variant).elementwise ||
+        outcome_idata_header(s.opcode) != 0)
+      return false;
+    int64_t w = 1;
+    const auto widen = [&](int64_t n) {
+      if (n == 1) return true;
+      if (n < 1 || (w != 1 && n != w)) return false;
+      w = n;
+      return true;
+    };
+    for (int k = 0; k < op.n_in; ++k) {
+      const Type& t = m_.type(m_.in(op, k));
+      if (t.size_class != SizeClass::Static || t.elem != Elem::F64 ||
+          !widen(t.size()))
+        return false;
+    }
+    std::vector<std::vector<int32_t>> groups;
+    if (!outcome_groups(s, &groups)) return false;
+    for (const auto& g : groups)
+      if (!widen((int64_t)g.size())) return false;
+    *width = w;
+    return true;
+  }
+
+  bool is_node(ValueId x) const {
+    if (!scalar_f64(x) || uses_[x.v] != 1 || def_pos_[x.v] < 0) return false;
+    const Op& op = m_.ops[def_op_[x.v]];
+    int64_t w;
+    return elementwise_node(m_, op) || density_node(op, &w);
+  }
+
+  // Appends the shape of node `x` to `key`, and its body position and its
+  // nodes' to `own`. Counts the density calls; `wide` when one adds more
+  // than one element or reads integer groups.
+  void shape(ValueId x, std::vector<int64_t>& key, std::vector<size_t>& own,
+             int* densities, bool* wide) const {
+    const Op& op = m_.ops[def_op_[x.v]];
+    own.push_back((size_t)def_pos_[x.v]);
+    int64_t w = 1;
+    if (density_node(op, &w)) {
+      const KernelSite& s = m_.sites[op.aux];
+      ++*densities;
+      *wide = *wide || w != 1 || has_int_groups(s.opcode);
+      key.insert(key.end(),
+                 {-2, s.opcode, s.variant, s.adjoint_mask, op.n_in, w});
+      std::vector<std::vector<int32_t>> groups;
+      outcome_groups(s, &groups);
+      key.push_back((int64_t)groups.size());
+      for (const auto& g : groups) key.push_back((int64_t)g.size());
+      if (has_int_groups(s.opcode)) key.push_back(s.idata.back());
+      for (int k = 0; k < op.n_in; ++k)
+        key.push_back(m_.type(m_.in(op, k)).size());
+      return;
+    }
+    key.insert(key.end(), {-3, (int64_t)op.kind, op.sub, op.aux, op.law,
+                           op.flags, op.n_in});
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId c = m_.in(op, k);
+      if (is_node(c))
+        shape(c, key, own, densities, wide);
+      else
+        key.push_back(-4);
+    }
+  }
+
+  std::vector<Compound> find_compounds() const {
+    const std::vector<int64_t> depth = depths();
+    std::vector<Compound> groups;
+    std::map<std::vector<int64_t>, size_t> group_of;
+    std::vector<bool> open;
+    std::vector<int64_t> key;
+    std::vector<size_t> own;
+    for (size_t p = 0; p < body_ops_.size(); ++p) {
+      const Op& op = m_.ops[body_ops_[p]];
+      if (op.kind == OpKind::TargetAdd && op.n_in == 1 &&
+          is_node(m_.in(op, 0))) {
+        const ValueId x = m_.in(op, 0);
+        key.clear();
+        own.clear();
+        int densities = 0;
+        bool wide = false;
+        shape(x, key, own, &densities, &wide);
+        // A lone scalar density call is find_runs' term.
+        if (densities == 0 || (own.size() == 1 && !wide)) continue;
+        key.push_back(depth[(size_t)def_pos_[x.v]]);
+        const auto it = group_of.emplace(key, groups.size());
+        if (it.second || !open[it.first->second]) {
+          it.first->second = groups.size();
+          groups.emplace_back();
+          open.push_back(true);
+        }
+        Compound& c = groups[it.first->second];
+        c.at.push_back(p);
+        c.roots.push_back(x);
+      } else if (barrier(body_ops_[p])) {
+        std::fill(open.begin(), open.end(), false);
+      }
+    }
+    std::vector<Compound> out;
+    for (Compound& c : groups)
+      if ((int64_t)c.at.size() > kPlainSumMax && c.at.size() <= kMaxLanes)
+        out.push_back(std::move(c));
+    return out;
+  }
+
+  // Appends to `key` what names the value of node `x`: its ops, the
+  // outcomes and the numbers of its leaves. False when a leaf has no
+  // number.
+  bool lane_name(ValueId x, std::vector<int64_t>& key) {
+    const Op& op = m_.ops[def_op_[x.v]];
+    int64_t w = 1;
+    if (density_node(op, &w)) {
+      const KernelSite& s = m_.sites[op.aux];
+      key.insert(key.end(), {-2, (int64_t)s.idata.size()});
+      key.insert(key.end(), s.idata.begin(), s.idata.end());
+    } else {
+      key.insert(key.end(), {-3, (int64_t)op.kind, op.sub, op.aux});
+    }
+    for (int k = 0; k < op.n_in; ++k) {
+      const ValueId c = m_.in(op, k);
+      if (!(op.kind == OpKind::CallKernel) && is_node(c)) {
+        if (!lane_name(c, key)) return false;
+        continue;
+      }
+      const uint32_t v = number(c);
+      if (v == kNone) return false;
+      key.push_back(v);
+    }
+    return true;
+  }
+
+  int rewrite(const Compound& c, Splice& splice) {
+    // Lanes that compute equal terms (ch12_m12_4's repeated lanes, or
+    // multi_occupancy's J copies of one site's term): each distinct term
+    // once, times its count, when at most half the lanes are distinct.
+    std::vector<ValueId> roots = c.roots;
+    std::vector<double> counts;
+    {
+      std::map<std::vector<int64_t>, size_t> seen;
+      std::vector<ValueId> reps;
+      std::vector<int64_t> key;
+      bool named = true;
+      for (size_t k = 0; named && k < c.roots.size(); ++k) {
+        key.clear();
+        named = lane_name(c.roots[k], key);
+        const auto it = seen.emplace(key, reps.size());
+        if (it.second) {
+          reps.push_back(c.roots[k]);
+          counts.push_back(0.0);
+        }
+        counts[it.first->second] += 1.0;
+      }
+      if (named && reps.size() * 2 <= c.roots.size())
+        roots = std::move(reps);
+      else
+        counts.clear();
+    }
+    const Pending p = start();
+    const Lanes l = node_lanes(roots);
+    if (!l.v.valid() || (l.invariant && counts.empty())) {
+      b_.rollback(p.mark);
+      return 0;
+    }
+    ValueId terms = l.v;
+    if (!counts.empty()) {
+      const ValueId k =
+          counts.size() == 1 ? b_.constant(counts[0]) : b_.constant_vec(counts);
+      terms = b_.binary(BinaryOp::Mul, terms, k);
+    }
+    const ValueId lp =
+        m_.type(terms).size() == 1
+            ? terms
+            : b_.reduce(ReduceOp::Sum, terms, SumGrouping::Pairwise);
+    b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0,
+            m_.ops[body_ops_[c.at.back()]].flags);
+    finish(p, c.at.back(), splice);
+    std::vector<int64_t> key;
+    std::vector<size_t> own;
+    for (size_t k = 0; k < c.at.size(); ++k) {
+      splice.gone.insert(c.at[k]);
+      int densities = 0;
+      bool wide = false;
+      key.clear();
+      own.clear();
+      shape(c.roots[k], key, own, &densities, &wide);
+      for (size_t q : own) splice.gone.insert(q);
+    }
+    if (trace_)
+      std::fprintf(stderr,
+                   "reroll: compound term x%zu leaves=%d gathers=%d "
+                   "vector_ops=%d\n",
+                   c.at.size(), leaves_, gathers_, vector_ops_);
+    return 1;
+  }
+
+  // One vector (or one shared scalar) for the node column `xs`.
+  Lanes node_lanes(const std::vector<ValueId>& xs) {
+    const size_t n = xs.size();
+    const Op first = *def(xs[0]);  // a copy: emitting may move m_.ops
+    int64_t w = 1;
+    if (density_node(first, &w)) return density_lanes(xs, w);
+    std::vector<Lanes> args;
+    bool all_invariant = true;
+    for (int k = 0; k < first.n_in; ++k) {
+      std::vector<ValueId> col(n);
+      for (size_t l = 0; l < n; ++l) col[l] = m_.in(*def(xs[l]), k);
+      const Lanes a = is_node(col[0]) ? node_lanes(col) : lanes(col, 0);
+      if (!a.v.valid()) return Lanes{};
+      all_invariant = all_invariant && a.invariant;
+      args.push_back(a);
+    }
+    std::vector<ValueId> ins;
+    uint8_t flags = 0;
+    for (const Lanes& a : args) {
+      ValueId v = a.v;
+      if (!all_invariant && a.invariant && first.kind != OpKind::Binary)
+        v = b_.broadcast(v, vec_type((int64_t)n, m_.type(v).flags));
+      flags |= m_.type(v).flags;
+      ins.push_back(v);
+    }
+    if (all_invariant) {
+      // The same op of the same values in every lane.
+      Type t = Type::scalar();
+      t.flags = (uint8_t)(flags & kStaticVar);
+      return Lanes{b_.emit1(first.kind, first.sub, ins, t, first.aux, first.law,
+                            first.flags),
+                   true};
+    }
+    ++vector_ops_;
+    return Lanes{
+        b_.emit1(first.kind, first.sub, ins, vec_type((int64_t)n, flags),
+                 first.aux, first.law, first.flags),
+        false};
+  }
+
+  // The w-element arguments `xs` of the lanes, concatenated: the elements
+  // that every lane's gather of one container reads, or the lanes' values.
+  ValueId wide_lanes(const std::vector<ValueId>& xs, int64_t w) {
+    uint8_t sv = 0;
+    for (ValueId x : xs) {
+      const Type& t = m_.type(x);
+      if (t.size_class != SizeClass::Static || t.elem != Elem::F64 ||
+          t.size() != w)
+        return ValueId{};
+      sv |= (uint8_t)(t.flags & kStaticVar);
+    }
+    // A gather takes its source's kStaticVar; the lanes' values had theirs.
+    const ValueId v = wide_values(xs, w);
+    if (v.valid()) m_.types[v.v].flags |= sv;
+    return v;
+  }
+
+  ValueId wide_values(const std::vector<ValueId>& xs, int64_t w) {
+    const size_t n = xs.size();
+    bool equal = true;
+    for (ValueId x : xs) equal = equal && x == xs[0];
+    const auto flat = [&](ValueId x) {
+      const Type& t = m_.type(x);
+      return t.rank == 1 ? x : b_.reshape(x, vec_type(t.size(), t.flags));
+    };
+    if (equal) {
+      std::vector<int32_t> idx;
+      for (size_t l = 0; l < n; ++l)
+        for (int64_t j = 0; j < w; ++j) idx.push_back((int32_t)j);
+      ++gathers_;
+      return b_.gather(flat(xs[0]), b_.constant_ivec(idx));
+    }
+    const Op* g0 = def(xs[0]);
+    if (g0 && g0->kind == OpKind::Gather && g0->law == 0 && g0->n_in == 2) {
+      const ValueId base = m_.in(*g0, 0);
+      const Type bt = m_.type(base);
+      bool ok = bt.size_class == SizeClass::Static && bt.elem == Elem::F64 &&
+                bt.rank == 1;
+      std::vector<int32_t> idx;
+      for (size_t l = 0; ok && l < n; ++l) {
+        const Op* g = def(xs[l]);
+        ok = g && g->kind == OpKind::Gather && g->law == 0 && g->n_in == 2 &&
+             m_.in(*g, 0) == base;
+        const Op* c = ok ? def(m_.in(*g, 1)) : nullptr;
+        ok = ok && c && c->kind == OpKind::Const &&
+             m_.type(m_.in(*g, 1)).size() == w;
+        for (int64_t j = 0; ok && j < w; ++j) {
+          const double i = m_.pool[c->aux + (uint32_t)j];
+          ok = i >= 0 && i < (double)bt.size() && i == (double)(int32_t)i;
+          idx.push_back((int32_t)i);
+        }
+      }
+      if (ok) {
+        ++gathers_;
+        return b_.gather(base, b_.constant_ivec(idx));
+      }
+    }
+    ++leaves_;
+    std::vector<ValueId> parts;
+    for (ValueId x : xs) parts.push_back(flat(x));
+    return b_.concat(parts);
+  }
+
+  // One vector of the lanes' terms (or one shared scalar term) for the
+  // density column `xs`, each lane adding w elements.
+  Lanes density_lanes(const std::vector<ValueId>& xs, int64_t w) {
+    const size_t n = xs.size();
+    std::vector<Op> calls;
+    for (ValueId x : xs) calls.push_back(*def(x));
+    const KernelSite site0 = m_.sites[calls[0].aux];
+    // The same call of equal values in every lane: once.
+    bool same = true;
+    for (size_t l = 1; same && l < n; ++l) {
+      same = m_.sites[calls[l].aux].idata == site0.idata;
+      for (int k = 0; same && k < calls[0].n_in; ++k) {
+        const uint32_t a = number(m_.in(calls[0], k));
+        same = a != kNone && number(m_.in(calls[l], k)) == a;
+      }
+    }
+    if (same) {
+      std::vector<ValueId> ins;
+      for (int k = 0; k < calls[0].n_in; ++k) ins.push_back(m_.in(calls[0], k));
+      const ValueId v =
+          b_.call_kernel(b_.add_site(site0), ins, {Type::scalar()})[0];
+      return Lanes{v, true};
+    }
+    const int64_t total = (int64_t)n * w;
+    if (total > INT32_MAX) return Lanes{};
+    std::vector<ValueId> ins;
+    std::vector<int64_t> lens;
+    for (int k = 0; k < calls[0].n_in; ++k) {
+      std::vector<ValueId> col(n);
+      for (size_t l = 0; l < n; ++l) col[l] = m_.in(calls[l], k);
+      ValueId v;
+      if (m_.type(col[0]).size() == 1) {
+        const Lanes a = lanes(col, 0);
+        if (!a.v.valid()) return Lanes{};
+        v = a.v;
+        if (!a.invariant && w > 1) {
+          // Each lane's scalar, once for each of its elements.
+          std::vector<int32_t> idx;
+          for (size_t l = 0; l < n; ++l)
+            for (int64_t j = 0; j < w; ++j) idx.push_back((int32_t)l);
+          ++gathers_;
+          v = b_.gather(v, b_.constant_ivec(idx));
+        }
+      } else {
+        v = wide_lanes(col, w);
+        if (!v.valid()) return Lanes{};
+      }
+      ins.push_back(v);
+      lens.push_back(m_.type(v).size());
+    }
+    std::vector<int32_t> idata;
+    std::vector<std::vector<std::vector<int32_t>>> outcomes(n);
+    for (size_t l = 0; l < n; ++l)
+      if (!outcome_groups(m_.sites[calls[l].aux], &outcomes[l])) return Lanes{};
+    const size_t n_groups = outcomes[0].size();
+    const bool grouped = has_int_groups(site0.opcode);
+    for (size_t g = 0; g < n_groups; ++g) {
+      if (grouped) idata.push_back((int32_t)total);
+      for (size_t l = 0; l < n; ++l) {
+        const std::vector<int32_t>& o = outcomes[l][g];
+        for (int64_t j = 0; j < w; ++j)
+          idata.push_back(o[o.size() == 1 ? 0 : (size_t)j]);
+      }
+    }
+    if (grouped) idata.push_back(0);  // no group broadcasts
+    KernelSite s;
+    if (!bind_kernel_site(
+            site0.opcode,
+            (uint8_t)(site0.variant | DensityMode::kElementwiseBit), lens,
+            total, std::move(idata), nullptr, &s))
+      return Lanes{};
+    s.adjoint_mask = site0.adjoint_mask;
+    s.unit_seed = false;
+    ValueId e = b_.call_kernel(b_.add_site(std::move(s)), ins,
+                               {Type::vec((int32_t)total)})[0];
+    ++vector_ops_;
+    if (w > 1) {
+      KernelSite r;
+      if (!bind_kernel_site(OP_SUM_ROWS, 0, {total}, (int64_t)n, {(int32_t)w},
+                            nullptr, &r))
+        return Lanes{};
+      // Activity analysis prunes the pullback where nothing needs it;
+      // kStaticVar, the MIR's type, is not set on every active value.
+      r.adjoint_mask = 1;
+      e = b_.call_kernel(b_.add_site(std::move(r)), {e},
+                         {Type::vec((int32_t)n)})[0];
+    }
+    return Lanes{e, false};
   }
 
   bool emit(const Run& run) {

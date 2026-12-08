@@ -140,6 +140,18 @@ KernelSite site_for(uint16_t opcode, uint8_t variant,
   return s;
 }
 
+int kernel_calls(const Prog& p, uint16_t opcode, int64_t* out_len = nullptr) {
+  int n = 0;
+  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+    const ir::Op& op = p.m.ops[oi];
+    if (op.kind != OpKind::CallKernel || p.m.sites[op.aux].opcode != opcode)
+      continue;
+    ++n;
+    if (out_len) *out_len = p.m.type(p.m.out(op, 0)).size();
+  }
+  return n;
+}
+
 std::vector<double> point(int n, double scale, double shift) {
   std::vector<double> x((size_t)n);
   for (int k = 0; k < n; ++k) x[(size_t)k] = scale * std::sin(0.7 * k + shift);
@@ -239,9 +251,11 @@ void test_print_ends_run() {
   expect_count("print target adds", count(p, OpKind::TargetAdd), n);
 }
 
-void test_vector_argument_stays() {
+void test_vector_argument() {
   // normal_lpdf(y | theta[k], 1) with one vector y in every lane: each lane
-  // adds 8 terms, which one call over the lanes' locations would not.
+  // adds 8 terms, which one call over the lanes' locations would not. It is
+  // not a run but a compound term of width 8: the elementwise call over
+  // the lanes' 8 elements each, then each lane's sum.
   const int n = 40, len = 8;
   std::vector<double> data;
   for (int k = 0; k < len; ++k) data.push_back(0.25 * k);
@@ -259,9 +273,25 @@ void test_vector_argument_stays() {
         }
       },
       data);
-  expect_count("vector argument not rerolled",
-               pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
-  expect_count("vector argument target adds", count(p, OpKind::TargetAdd), n);
+  const Prog before = p;
+  expect_count("vector argument rerolled",
+               pass_reroll_densities(p.m, p.fn, FpMode::Default), 1);
+  expect_count("vector argument target adds", count(p, OpKind::TargetAdd), 1);
+  int64_t elements = 0;
+  expect_count("vector argument calls",
+               kernel_calls(p, OP_NORMAL_LPDF, &elements), 1);
+  expect_count("vector argument elements", (int)elements, n * len);
+  expect_count("vector argument row sums", kernel_calls(p, OP_SUM_ROWS), 1);
+  check_parity("vector argument", before, p,
+               {point(n, 0.5, 0.0), point(n, 1.5, 1.0)}, 1e-13, 1e-13);
+  {
+    // Strict keeps the lanes.
+    Prog q = before;
+    expect_count("strict vector argument not rerolled",
+                 pass_reroll_densities(q.m, q.fn, FpMode::Strict), 0);
+    expect_count("strict vector argument target adds",
+                 count(q, OpKind::TargetAdd), n);
+  }
 }
 
 // normal_lpdf(x_k | mu * w_k, sigma_k) with data x and w, a shared location
@@ -478,6 +508,152 @@ void test_partial_credit_items() {
   }
 }
 
+// Compound terms, as an unrolled occupancy model leaves them (Mh_model,
+// Mth_model): lane k adds, by k % 2,
+//
+//   bernoulli(1 | omega) + binomial_logit(y_k | N_k, theta[j])
+//   log_sum_exp(bernoulli(1 | omega)
+//               + bernoulli_logit(z_k | theta[j .. j + 4]), bernoulli(0 |
+//               omega))
+//
+// with omega = theta[0] (unconstrained, so a point may put it out of its
+// support), j = 1 + (k / 2) % 21 for the binomial and the 5-element run
+// gathered from `rows`, a copy of theta[1..25] * 0.5. With `distinct`
+// lanes, lane k reads index k % distinct instead, so lanes repeat. With
+// `bare_rows`, the copy is not a Stan var (kStaticVar), as a loop's
+// output may not be. A print after lane `print_at` (-1: none) separates
+// the lanes before it from those after.
+Prog occupancy(int n, int distinct, bool bare_rows, int print_at) {
+  const int params = 26;
+  return build([&](Builder& b) {
+    const ValueId theta = b.param(Type::vec(params));
+    const ValueId omega = b.extract(theta, {i32(b, 0)});
+    std::vector<int32_t> run;
+    for (int k = 1; k <= 25; ++k) run.push_back(k);
+    const ValueId rows = b.binary(
+        BinaryOp::Mul, b.gather(theta, b.constant_ivec(run)), b.constant(0.5));
+    if (bare_rows) b.module().types[rows.v].flags &= (uint8_t)~kStaticVar;
+    const uint8_t one = DensityMode{1, false, false}.byte();
+    const auto bern = [&](int32_t y) {
+      return b.call_kernel(
+          b.add_site(site_for(OP_BERNOULLI_LPMF, one, {1}, {y})), {omega},
+          {Type::scalar()})[0];
+    };
+    for (int k = 0; k < n; ++k) {
+      if (k == print_at) b.print("halfway");
+      const int lane = distinct > 0 ? k % distinct : k;
+      const int j = 1 + (lane / 2) % 21;
+      if (k % 2 == 0) {
+        const int32_t N = 3 + lane % 4, y = lane % (N + 1);
+        const uint32_t s = b.add_site(
+            site_for(OP_BINOMIAL_LOGIT_LPMF, one, {1}, {1, y, 1, N, 3}));
+        const ValueId t = b.call_kernel(s, {b.extract(theta, {i32(b, j)})},
+                                        {Type::scalar()})[0];
+        b.target_add(b.binary(BinaryOp::Add, bern(1), t));
+      } else {
+        std::vector<int32_t> idx, z;
+        for (int t = 0; t < 5; ++t) {
+          idx.push_back(j - 1 + t);
+          z.push_back((lane + t) % 3 == 0 ? 1 : 0);
+        }
+        const ValueId x = b.gather(rows, b.constant_ivec(idx));
+        const uint32_t s =
+            b.add_site(site_for(OP_BERNOULLI_LOGIT_LPMF, one, {5}, z));
+        const ValueId t = b.call_kernel(s, {x}, {Type::scalar()})[0];
+        b.target_add(b.binary(BinaryOp::LogSumExp,
+                              b.binary(BinaryOp::Add, bern(1), t), bern(0)));
+      }
+    }
+  });
+}
+
+std::vector<std::vector<double>> occupancy_points() {
+  std::vector<double> good = point(26, 0.75, 0.25);
+  good[0] = 0.375;
+  std::vector<double> bad = good;
+  bad[0] = 1.5;  // omega out of [0, 1]: every bernoulli call throws
+  std::vector<double> nan = good;
+  nan[4] = std::nan("");  // binomial_logit rejects a NaN logit
+  return {good, point(26, 0.25, 1.0), bad, nan};
+}
+
+void test_compound_terms() {
+  const int n = 80;
+  const auto pts = occupancy_points();
+  for (bool bare : {false, true}) {
+    const std::string tag = bare ? "bare rows " : "";
+    const Prog before = occupancy(n, 0, bare, -1);
+    Prog p = before;
+    expect_count(tag + "compound shapes rewritten",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 2);
+    expect_count(tag + "compound target adds", count(p, OpKind::TargetAdd), 2);
+    // bernoulli(1 | omega) once per shape, bernoulli(0 | omega) once.
+    expect_count(tag + "bernoulli calls", kernel_calls(p, OP_BERNOULLI_LPMF),
+                 3);
+    int64_t len = 0;
+    expect_count(tag + "binomial calls",
+                 kernel_calls(p, OP_BINOMIAL_LOGIT_LPMF, &len), 1);
+    expect_count(tag + "binomial lanes", (int)len, n / 2);
+    expect_count(tag + "bernoulli_logit calls",
+                 kernel_calls(p, OP_BERNOULLI_LOGIT_LPMF, &len), 1);
+    expect_count(tag + "bernoulli_logit elements", (int)len, 5 * n / 2);
+    expect_count(tag + "row sums", kernel_calls(p, OP_SUM_ROWS, &len), 1);
+    expect_count(tag + "row sum lanes", (int)len, n / 2);
+    // The terms and the shared bernoulli's adjoint are summed in another
+    // order.
+    check_parity(tag + "compound", before, p, pts, 1e-13, 1e-13);
+  }
+  {
+    // Strict keeps CmdStan's order of the terms and of omega's adjoint.
+    Prog p = occupancy(n, 0, false, -1);
+    expect_count("strict compound kept",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Strict), 0);
+    expect_count("strict compound target adds", count(p, OpKind::TargetAdd), n);
+  }
+  {
+    // 40 lanes on each side of a print: no shape has more than
+    // kPlainSumMax lanes between barriers.
+    Prog p = occupancy(n, 0, false, n / 2);
+    expect_count("print splits compound lanes",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+    expect_count("print compound target adds", count(p, OpKind::TargetAdd), n);
+  }
+}
+
+void test_compound_repeated_lanes() {
+  // Lanes repeat with period 6: each shape has 3 distinct terms, each
+  // computed once and weighted by its count.
+  const int n = 80;
+  const Prog before = occupancy(n, 6, false, -1);
+  Prog p = before;
+  expect_count("repeated compound rewritten",
+               pass_reroll_densities(p.m, p.fn, FpMode::Default), 2);
+  int64_t len = 0;
+  expect_count("repeated binomial calls",
+               kernel_calls(p, OP_BINOMIAL_LOGIT_LPMF, &len), 1);
+  expect_count("repeated binomial lanes", (int)len, 3);
+  expect_count("repeated bernoulli_logit calls",
+               kernel_calls(p, OP_BERNOULLI_LOGIT_LPMF, &len), 1);
+  expect_count("repeated bernoulli_logit elements", (int)len, 15);
+  check_parity("repeated compound", before, p, occupancy_points(), 1e-13,
+               1e-13);
+}
+
+void test_compound_without_density_stays() {
+  // Terms that are only arithmetic are not density lanes.
+  const int n = 40;
+  Prog p = build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(n));
+    for (int k = 0; k < n; ++k)
+      b.target_add(b.binary(BinaryOp::Mul,
+                            b.unary(UnaryOp::Exp, b.extract(th, {i32(b, k)})),
+                            b.constant(2.0)));
+  });
+  expect_count("arithmetic terms not rerolled",
+               pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+  expect_count("arithmetic target adds", count(p, OpKind::TargetAdd), n);
+}
+
 }  // namespace
 
 int main() {
@@ -485,11 +661,14 @@ int main() {
       {"run_becomes_vector_call", test_run_becomes_vector_call},
       {"recurrence_and_short_runs_stay", test_recurrence_and_short_runs_stay},
       {"print_ends_run", test_print_ends_run},
-      {"vector_argument_stays", test_vector_argument_stays},
+      {"vector_argument", test_vector_argument},
       {"shared_parameter", test_shared_parameter},
       {"insert_chain", test_insert_chain},
       {"repeated_lanes_stay", test_repeated_lanes_stay},
       {"partial_credit_items", test_partial_credit_items},
+      {"compound_terms", test_compound_terms},
+      {"compound_repeated_lanes", test_compound_repeated_lanes},
+      {"compound_without_density_stays", test_compound_without_density_stays},
   };
   for (const auto& c : cases) {
     const int before = failures;
