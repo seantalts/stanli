@@ -39,6 +39,16 @@ def main(tool, host):
         assert nested.returncode == 1
         assert json.loads(nested.stdout)["strict_violation"]
 
+        # A write_array that cannot be lowered keeps log_prob and names why;
+        # the drivers that write draws refuse it (test_capi).
+        refused = run_checked([tool, str(fixtures / "interp_fallback_region.mir"),
+                               str(data)])
+        section = json.loads(refused.stdout)["write_array"]
+        assert section["status"] == "refused", section
+        assert section["value_engine"] == "unavailable", section
+        assert "csr_extract_w" in section["refusal"], section
+        assert section["program"] is None, section
+
     # write_array is always compiled, so no host probes it. A draw that
     # rejects (execution_rng_reject) does so when it runs, not when the
     # model loads.

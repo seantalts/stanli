@@ -177,6 +177,14 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx,
                           PassStats* stats = nullptr);
 
+// Sets kKeepUnread and kMayThrow on each op whose value nothing reads and
+// that Stan would still evaluate to some effect: a Stan Math function that
+// may reject its arguments, or (outside forward-only programs) an op of
+// parameter-dependent values whose pullback may meet a non-finite partial.
+// Call it once on a freshly lowered function, before any pass makes ops
+// dead by rewriting their readers. Returns the number of ops marked.
+int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only);
+
 // Drops the constants that no op of any function reads from Module::pool.
 // Passes append a new constant for every value they fold and never free the
 // old one, so a pool can grow to many times what the program reads; the JIT

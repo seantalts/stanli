@@ -420,6 +420,10 @@ bool reads_target(const mir::Stmt& s, const FunMap* funs,
   mir::for_each_expr(s, [&](const mir::Expr& e) {
     found = found || reads_target(e, funs, seen);
   });
+  // A call statement (foo_lp(...);): for_each_expr sees only its
+  // arguments, not the function that it calls.
+  if (const auto call = mir::user_defined_statement_call(s))
+    found = found || reads_target(*call, funs, seen);
   for (const mir::Stmt& child : s.body)
     found = found || reads_target(child, funs, seen);
   return found;
@@ -671,6 +675,11 @@ struct Frame {
   // integers as literals and only data names left (literalize_locals). Stan
   // never assigns a formal, so the formal stands for it throughout.
   std::map<std::string, mir::Expr> formal_exprs;
+  // The region where function_body bound kResult to a stand-in of the
+  // shape that the caller expects, until the first return. A return there
+  // replaces the stand-in, whatever its shape: the caller (a solver)
+  // checks the size at run time, as Stan Math does.
+  uint32_t seeded_region = kNone;
 };
 
 class Lowerer {
@@ -1032,6 +1041,11 @@ class Lowerer {
   // The text of the last deferred_error, which a refusal can name.
   std::string last_deferred_;
   uint32_t reject_region_ = kNone;
+  // Whether a deferred error earlier in the current region always throws
+  // before the code that is lowered now runs.
+  bool unreachable() const {
+    return rejects_ != 0 && reject_region_ == b_.current_region();
+  }
   Val transform(const mir::Expr& e, const CallableTransformSpec& spec);
   // A structured inverse transform (`simplex_unconstrain`, ...) through
   // OP_FREE_STRUCTURED.
@@ -2610,11 +2624,13 @@ void Lowerer::stmt(const mir::Stmt& s) {
         if (frame().result_view &&
             frame().result_view->leaf != mir::UnsizedLeaf::Int)
           v = to_real(v);
-        if (prior &&
+        const bool replaces_seed = frame().seeded_region == b_.current_region();
+        if (prior && !replaces_seed &&
             (!same_shape(prior->val, v) || prior->val.is_int != v.is_int))
           refuse("function returns values of different types");
         scopes_[frame().scope_base][kResult] = Binding{v, false};
       }
+      frame().seeded_region = kNone;
       set_flag(kReturn, 1);
       return;
     }
@@ -3641,7 +3657,21 @@ Val Lowerer::expr(const mir::Expr& e) {
 Val Lowerer::var(const mir::Expr& e) {
   if (e.fn_type) refuse("a function used as a value");
   require_assigned(e.name);
-  if (Binding* b = find_local(e.name)) return b->val;
+  if (Binding* b = find_local(e.name)) {
+    // An integer data array that a promoted (real) read has bound as pool
+    // data (data_binding) is still known: an integer read takes its values,
+    // as it does when nothing has bound the name yet.
+    if (frames_.size() == 1 && !b->val.known && b->val.v.valid() &&
+        data_names_.count(b->val.v.v) && e.data_only &&
+        e.unsized.leaf == mir::UnsizedLeaf::Int && e.unsized.depth > 0 &&
+        opts.extern_ints) {
+      std::vector<long> values;
+      std::vector<int64_t> dims;
+      if (opts.extern_ints(e, &values, &dims))
+        return known_int_array(values, dims);
+    }
+    return b->val;
+  }
   if (frames_.size() == 1) {
     if (e.data_only && e.unsized.leaf == mir::UnsizedLeaf::Int) {
       if (e.unsized.depth == 0 && opts.extern_int) {
@@ -4925,9 +4955,18 @@ Val Lowerer::rng(const mir::Expr& e) {
              e.name == "poisson_binomial_rng") {
     const bool promoted_int =
         e.promoted && e.unsized.leaf == mir::UnsizedLeaf::Real;
+    // poisson_binomial_rng also takes a row_vector or an array[] real,
+    // which the kernel reads as the same flat probabilities.
+    const bool probabilities =
+        args.size() == 1 &&
+        (vector_of(args[0]) ||
+         (e.name == "poisson_binomial_rng" &&
+          (args[0].kind == ViewKind::RowVector ||
+           (args[0].kind == ViewKind::Array && args[0].array_depth() == 1 &&
+            leaf_rank(args[0].leaf) == 0 && !args[0].is_int))));
     if (e.unsized.depth != 0 ||
         (e.unsized.leaf != mir::UnsizedLeaf::Int && !promoted_int) ||
-        args.size() != 1 || !vector_of(args[0]))
+        !probabilities)
       refuse(e.name + ": expected a vector argument and scalar integer result");
     variant = e.name == "categorical_logit_rng"  ? kCategoricalLogitRngVariant
               : e.name == "poisson_binomial_rng" ? kPoissonBinomialRngVariant
@@ -4939,11 +4978,24 @@ Val Lowerer::rng(const mir::Expr& e) {
     if (args.size() != spec->arity)
       refuse(e.name + ": expected " + std::to_string(spec->arity) +
              " arguments");
+    // multi_student_t_rng also takes an array of locations, which Stan Math
+    // draws in one call: one mixing variable for all of them. idata gives
+    // the location argument the number of locations and their length.
+    const bool student_t = spec->family == LibraryRng::MultiStudentT ||
+                           spec->family == LibraryRng::MultiStudentTCholesky;
+    const bool locations = student_t && args.size() > 1 &&
+                           args[1].kind == ViewKind::Array &&
+                           args[1].array_depth() == 1 &&
+                           (args[1].leaf == ViewKind::Vector ||
+                            args[1].leaf == ViewKind::RowVector) &&
+                           !args[1].dims.empty() && args[1].dims[0] > 0;
+    const bool row_design = spec->family == LibraryRng::BernoulliLogitGlm;
     for (size_t k = 0; k < spec->arity; ++k) {
       const mir::UnsizedView& type = e.args[k].unsized;
       const bool scalar_type = type.leaf == mir::UnsizedLeaf::Real ||
                                type.leaf == mir::UnsizedLeaf::Int;
-      bool matches = type.depth == 0;
+      const bool location_array = locations && k == 1;
+      bool matches = type.depth == (location_array ? 1u : 0u);
       switch (spec->args[k]) {
         case RngArgumentKind::Real:
           matches = matches && scalar_type && args[k].scalar();
@@ -4957,12 +5009,27 @@ Val Lowerer::rng(const mir::Expr& e) {
                                 type.leaf == mir::UnsizedLeaf::RowVector);
           break;
         case RngArgumentKind::Matrix:
-          matches = matches && type.leaf == mir::UnsizedLeaf::Matrix &&
-                    args[k].kind == ViewKind::Matrix;
+          // Stan Math's GLM RNG also takes a row vector design matrix, which
+          // it reads as one row.
+          matches = matches && ((type.leaf == mir::UnsizedLeaf::Matrix &&
+                                 args[k].kind == ViewKind::Matrix) ||
+                                (row_design && k == 0 &&
+                                 type.leaf == mir::UnsizedLeaf::RowVector &&
+                                 args[k].kind == ViewKind::RowVector));
           break;
       }
       if (!matches) refuse(e.name + ": unsupported argument types");
       const bool matrix = spec->args[k] == RngArgumentKind::Matrix;
+      if (matrix && args[k].kind == ViewKind::RowVector) {
+        idata.push_back(1);
+        idata.push_back((int32_t)args[k].len);
+        continue;
+      }
+      if (location_array) {
+        idata.push_back((int32_t)args[k].dims[0]);
+        idata.push_back((int32_t)(args[k].len / args[k].dims[0]));
+        continue;
+      }
       idata.push_back(matrix ? (int32_t)args[k].rows : 0);
       idata.push_back(matrix ? (int32_t)args[k].cols : 0);
     }
@@ -5016,6 +5083,11 @@ Val Lowerer::rng(const mir::Expr& e) {
                        ? ViewKind::RowVector
                        : ViewKind::Vector;
         out.len = rows;
+        if (locations) {
+          out.kind = ViewKind::Array;
+          out.leaf = ViewKind::Vector;
+          out.dims = {idata[2], idata[3]};
+        }
         break;
       case RngResultKind::Matrix:
         out.kind = ViewKind::Matrix;
@@ -5061,16 +5133,55 @@ Val Lowerer::rng(const mir::Expr& e) {
       empty.v = ValueId{};
       return empty;
     }
-    if (args.size() != 2 || !vector_of(args[0]) ||
-        args[1].kind != ViewKind::Matrix)
+    // A location is a vector or a row_vector (the draw is a vector either
+    // way), or an array of them.
+    const auto location = [](ViewKind k) {
+      return k == ViewKind::Vector || k == ViewKind::RowVector;
+    };
+    const bool located =
+        args.size() == 2 && args[1].kind == ViewKind::Matrix &&
+        (location(args[0].kind) ||
+         (args[0].kind == ViewKind::Array && args[0].array_depth() == 1 &&
+          location(args[0].leaf)));
+    if (!located)
       refuse(
           "multi_normal_rng: expected a location vector and a covariance "
           "matrix");
-    if (args[1].rows != args[0].len || args[1].cols != args[0].len)
-      refuse("multi_normal_rng: covariance shape must match the location");
     variant = e.name == "multi_normal_cholesky_rng"
                   ? kMultiNormalCholeskyRngVariant
                   : kMultiNormalRngVariant;
+    if (args[0].kind == ViewKind::Array) {
+      // Stan Math checks every location, factors the covariance once and
+      // then draws each location's normals in order: the same values as
+      // one draw per location.
+      const int64_t k_locations = args[0].dims.at(0);
+      const int64_t n = k_locations > 0 ? args[0].len / k_locations : 0;
+      if (n <= 0 || args[1].rows != n || args[1].cols != n)
+        refuse("multi_normal_rng: covariance shape must match the location");
+      const ValueId mu = materialize(args[0]);
+      const ValueId sigma = materialize(args[1]);
+      std::vector<ValueId> draws;
+      for (int64_t k = 0; k < k_locations; ++k) {
+        KernelSite site;
+        if (!bind_kernel_site(OP_RNG, variant, {n, n * n}, n, {(int32_t)n},
+                              nullptr, &site))
+          refuse(e.name + ": graph kernel is unavailable");
+        site.adjoint_mask = 0;
+        const uint32_t at = b_.add_site(std::move(site));
+        const ValueId loc =
+            b_.gather_run(mu, b_.constant_i32((int32_t)(k * n)), (int32_t)n);
+        draws.push_back(b_.rng(at, {loc, sigma}, {Type::vec((int32_t)n)})[0]);
+      }
+      Val drawn = args[0];
+      drawn.leaf = ViewKind::Vector;
+      drawn.known = false;
+      drawn.kv.clear();
+      drawn.is_int = false;
+      drawn.v = draws.size() == 1 ? draws[0] : b_.concat(draws);
+      return drawn;
+    }
+    if (args[1].rows != args[0].len || args[1].cols != args[0].len)
+      refuse("multi_normal_rng: covariance shape must match the location");
     out.kind = ViewKind::Vector;
     out.len = args[0].len;
     idata.push_back((int32_t)out.len);
@@ -6010,8 +6121,10 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
                             view.leaf == mir::UnsizedLeaf::Int))
       bind(result_key(k),
            filler(known_scalar(0, view.leaf == mir::UnsizedLeaf::Int)), false);
-    else if (k == 0 && result && f.results.size() == 1)
+    else if (k == 0 && result && f.results.size() == 1) {
       bind(kResult, filler(*result), false);
+      frames_.back().seeded_region = b_.current_region();
+    }
   }
   stmts(f.body);
   std::optional<Val> out;
@@ -6174,7 +6287,15 @@ Val Lowerer::free_bound(const mir::Expr& e, const CallableTransformSpec& tr) {
     spec->name = name;
     spec->bound_is_scalar = a[1].scalar() || a[1].len == 1;
     spec->shapes_match = true;
-    spec->geometry = check_geometry_of(a[0]);
+    // Stan Math checks an Eigen value against a scalar bound as a whole,
+    // which names the failing element, and an array leaf by leaf. A
+    // container bound and a scalar value go element by element through the
+    // scalar overload, which names none.
+    const ViewKind leaf = a[0].kind == ViewKind::Array ? a[0].leaf : a[0].kind;
+    if (a[1].scalar() && leaf_rank(leaf) > 0) {
+      spec->geometry = check_geometry_of(a[0]);
+      spec->geometry.name_outer = false;
+    }
     (void)kernel(op, {a[0], a[1]}, Val{}, 0, 0, {}, e.name, std::move(spec));
   };
   switch (opcode) {
@@ -6447,6 +6568,7 @@ class LowererCalls final : public RegionCalls {
   [[noreturn]] void refuse(const std::string& why) override {
     stanli::ir::refuse(why);
   }
+  bool unreachable() const override { return L_.unreachable(); }
 
  private:
   Lowerer& L_;
@@ -7480,7 +7602,30 @@ Val Lowerer::call(const mir::Expr& e) {
       try {
         map = builtin_product_map(shape_of(a, false), shape_of(b, false));
       } catch (const std::invalid_argument& error) {
-        refuse(builtin_error_message(e.name, error));
+        // After an error that this region always throws first (an earlier
+        // size mismatch, whose stand-in result can give this product the
+        // wrong shape), the product never runs, as in Stan: it takes a
+        // stand-in of the shape that its operands' kinds give.
+        if (!unreachable()) refuse(builtin_error_message(e.name, error));
+        const int64_t rows = a.kind == ViewKind::Matrix ? a.rows : a.len;
+        const int64_t cols = b.kind == ViewKind::Matrix ? b.cols : b.len;
+        Val out;
+        if (a.kind == ViewKind::RowVector && b.kind == ViewKind::Vector) {
+          out.kind = ViewKind::Flat;
+          out.len = 1;
+        } else if (b.kind == ViewKind::Vector) {
+          out.kind = ViewKind::Vector;
+          out.len = rows;
+        } else if (a.kind == ViewKind::RowVector) {
+          out.kind = ViewKind::RowVector;
+          out.len = cols;
+        } else {
+          out.kind = ViewKind::Matrix;
+          out.rows = rows;
+          out.cols = cols;
+          out.len = rows * cols;
+        }
+        return filler(out);
       }
       Val out = shaped(Val{}, map.result);
       if (out.scalar()) out.len = 1;
@@ -8218,7 +8363,11 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
     if (!out) refuse(std::string(what) + " returns no value");
     const int64_t n_out = out->scalar() ? 1 : out->len;
     const int64_t want = quadrature ? 1 : n_y;
-    if (n_out != want)
+    // An ODE right-hand side or an algebraic system of the wrong size
+    // compiles: the solver, as Stan Math's, rejects the size when it runs.
+    const bool solver_checks =
+        family == CallbackFamily::Ode || family == CallbackFamily::Algebra;
+    if (n_out != want && !solver_checks)
       refuse(std::string(what) + " returns " + std::to_string(n_out) +
              " values for " + std::to_string(want) + " states");
     b.set_results({L.as_real(*out)});
@@ -8408,6 +8557,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
       if (has_op(*m, {OpKind::TargetAdd}))
         refuse("callback changes target/Jacobian state");
       L.builder().set_results({L.materialize(*out)});
+      mark_unread_ops(*m, L.fn_, false);
       run_model_passes(*m, L.fn_, chunk_passes, false);
       auto p = finish_program(m, L.fn_, true, false, !passes.strict);
       p->kind = ProgramKind::Function;
@@ -8531,6 +8681,9 @@ LowerResult lower_model_once(
     if (options.max_plain_ops != 0 && m->ops.size() > options.max_plain_ops)
       return refused(
           "body program too large: " + std::to_string(m->ops.size()) + " ops");
+    // Before any pass: the ops that nothing reads now are the model's own,
+    // which Stan evaluates; a pass may later leave its own ops unread.
+    mark_unread_ops(*m, L.fn_, wa);
     run_model_passes(*m, L.fn_, passes, wa);
     // The default tier contracts multiply-adds into FMA; the strict tier
     // (STANLI_STRICT=1) keeps CmdStan's order of evaluation.

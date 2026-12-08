@@ -174,6 +174,8 @@ int main(int argc, char** argv) {
     compile_options.fast_math = fast_math;
     stanli::CompiledModel cm =
         stanli::compile_model(mir, data, cfg.seed, compile_options);
+    // The CSV carries the whole section; refuse rather than write short rows.
+    if (cm.write_array) cm.write_array->require();
     const auto reductions = (std::ptrdiff_t)cm.reduce_sum_chunks.size();
     stanli::Executor ex(std::move(cm.program));
     // One executor per chain: the arenas are per-evaluation mutable

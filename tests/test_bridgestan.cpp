@@ -1364,6 +1364,23 @@ void test_construct_errors() {
   }
   bs_free_error_msg(err);
 
+  // A write_array that cannot be lowered refuses the model with the reason:
+  // param_names and param_constrain would otherwise drop its columns.
+  err = nullptr;
+  const std::string wa_refused =
+      slurp("tests/fixtures/interp_fallback_region.mir");
+  m = bs_model_from_mir(wa_refused.c_str(), "{}", 1, &err);
+  if (m != nullptr) {
+    fail("bs_model_from_mir accepted a write_array it cannot lower");
+    bs_model_destruct(m);
+  } else if (err == nullptr ||
+             std::string(err).find("write_array cannot be compiled: "
+                                   "csr_extract_w") == std::string::npos) {
+    fail(std::string("write_array refusal without its reason: ") +
+         (err ? err : "(null)"));
+  }
+  bs_free_error_msg(err);
+
   // A constrained transformed parameter is checked per draw on both the
   // density and write_array surfaces. Construction itself still succeeds.
   err = nullptr;

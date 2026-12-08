@@ -176,6 +176,9 @@ class RegionCalls {
   virtual bool literal(const mir::Expr& e, mir::Expr* out) = 0;
   // Abandons the region with this reason.
   [[noreturn]] virtual void refuse(const std::string& why) = 0;
+  // Whether an error that the region always throws first precedes the
+  // call: the call never runs, so it needs only a stand-in value.
+  virtual bool unreachable() const = 0;
 };
 
 // The live-in that holds a whole-model program's unconstrained parameters

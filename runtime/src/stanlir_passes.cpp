@@ -1428,9 +1428,10 @@ bool dce_root(const Op& op) {
 
 // Live values of the ops in `ops` (pre-order, with nested ops), given
 // `live` on entry; marks live_op. A live control op makes every operand of
-// its Yields live.
+// its Yields live. `root` says which ops are live whatever reads them.
 void liveness(const Module& m, const vector<uint32_t>& ops,
-              vector<uint8_t>& live_op, vector<uint8_t>& live_val) {
+              vector<uint8_t>& live_op, vector<uint8_t>& live_val,
+              bool (*root)(const Op&) = dce_root) {
   std::function<bool(const Op&)> nested_live = [&](const Op& op) {
     for (int k = 0; k < op.n_regions; ++k)
       for (uint32_t oi : m.region(op, k).ops)
@@ -1444,7 +1445,7 @@ void liveness(const Module& m, const vector<uint32_t>& ops,
       const uint32_t oi = ops[p];
       const Op& op = m.ops[oi];
       if (live_op[oi] || op.kind == OpKind::Yield) continue;
-      bool live = dce_root(op);
+      bool live = root(op);
       for (int k = 0; !live && k < op.n_out; ++k)
         live = live_val[m.out(op, k).v] != 0;
       if (!live && is_control(op.kind)) live = nested_live(op);
@@ -5736,6 +5737,133 @@ void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
     changed += removed;
     if (!changed) break;
   }
+}
+
+namespace {
+
+// An op computed by a Stan Math function that may reject its arguments
+// (stanlir_interp.cpp: unary_value, binary_value, special_value). Every
+// table row is one. A kernel call that may throw has kMayThrow already.
+bool calls_checked_math(const Op& op) {
+  switch (op.kind) {
+    case OpKind::Unary:
+      switch ((UnaryOp)op.sub) {
+        case UnaryOp::Log1p:
+          return op.aux == kLog1pChecked;
+        case UnaryOp::Log1m:
+        case UnaryOp::Lgamma:
+        case UnaryOp::InvLogit:
+        case UnaryOp::Logit:
+        case UnaryOp::Table:
+          return true;
+        default:
+          return false;
+      }
+    case OpKind::Binary:
+      switch ((BinaryOp)op.sub) {
+        case BinaryOp::LogSumExp:
+        case BinaryOp::LogDiffExp:
+        case BinaryOp::MultiplyLog:
+          return true;
+        default:
+          return false;
+      }
+    case OpKind::Ternary:
+      return (TernaryOp)op.sub == TernaryOp::LogMix;
+    default:
+      return false;
+  }
+}
+
+// An op whose pullback multiplies the adjoint by a partial that depends on
+// the operands' values, and so may be infinite or NaN. Additions,
+// subtractions, negation, rounding, comparisons and the ops that only move
+// elements pass the adjoint on unchanged (or drop it).
+bool value_dependent_pullback(const Module& m, const Op& op) {
+  switch (op.kind) {
+    case OpKind::Unary:
+      switch ((UnaryOp)op.sub) {
+        case UnaryOp::Neg:
+        case UnaryOp::Floor:
+        case UnaryOp::Ceil:
+        case UnaryOp::Trunc:
+        case UnaryOp::Round:
+        case UnaryOp::INeg:
+        case UnaryOp::Not:
+        case UnaryOp::IAbs:
+          return false;
+        default:
+          return true;
+      }
+    case OpKind::Binary:
+      switch ((BinaryOp)op.sub) {
+        case BinaryOp::Add:
+        case BinaryOp::Sub:
+        case BinaryOp::IAdd:
+        case BinaryOp::ISub:
+        case BinaryOp::IMul:
+        case BinaryOp::IDiv:
+        case BinaryOp::IMod:
+        case BinaryOp::And:
+        case BinaryOp::Or:
+        case BinaryOp::TripCount:
+          return false;
+        default:
+          return true;
+      }
+    case OpKind::Ternary:
+      return true;
+    case OpKind::Reduce:
+      return (ReduceOp)op.sub != ReduceOp::Sum;
+    case OpKind::CallKernel:
+      return (KernelCall)op.sub == KernelCall::Forward &&
+             m.sites[op.aux].backward != nullptr;
+    default:
+      return false;
+  }
+}
+
+// An op that changes what the program returns or does: the roots of the
+// values that the model reads. A check (kMayThrow, CheckIndex) is not one:
+// the ops whose values only a check reads are still unread, and a loop
+// that holds only checks does not make the values that it carries read.
+bool value_root(const Op& op) {
+  if (op.kind == OpKind::CheckIndex) return false;
+  if (op.flags & kEffect) return true;
+  switch (op.kind) {
+    case OpKind::TargetAdd:
+    case OpKind::Reject:
+    case OpKind::FatalError:
+    case OpKind::Print:
+    case OpKind::Rng:
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only) {
+  const FnInfo I = analyze(m, fn_idx);
+  vector<uint8_t> live_op(m.ops.size(), 0), live_val(m.types.size(), 0);
+  for (ValueId r : m.functions[fn_idx].results) live_val[r.v] = 1;
+  liveness(m, I.ops, live_op, live_val, value_root);
+  int marked = 0;
+  for (uint32_t oi : I.ops) {
+    Op& op = m.ops[oi];
+    if (live_op[oi] || op.kind == OpKind::Yield || is_control(op.kind))
+      continue;
+    bool var = false;
+    for (int k = 0; k < op.n_out; ++k)
+      var = var || m.type(m.out(op, k)).has(kStaticVar);
+    const bool keep = calls_checked_math(op) ||
+                      (!forward_only && var && value_dependent_pullback(m, op));
+    if (!keep) continue;
+    op.flags = (uint8_t)(op.flags | kMayThrow | kKeepUnread);
+    ++marked;
+  }
+  return marked;
 }
 
 // ---------------------------------------------------------------------------

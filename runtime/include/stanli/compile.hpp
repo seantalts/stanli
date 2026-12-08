@@ -269,11 +269,18 @@ struct CompiledModel {
     size_t n_tp_start = 0;
     size_t n_gq_start = 0;
     int64_t n_unconstrained = 0;  // must agree with the log_prob program's
-    // What stopped lowering early, while lowering retries the section with
-    // more loops unrolled. compile_model refuses the model with this reason
-    // when it is still set at the end: there is no interpreted write_array,
-    // so a compiled model always carries the whole section.
+    // Why the section could not be lowered, when it could not. There is no
+    // interpreted write_array, so `columns` is then empty and `program` holds
+    // nothing; log_prob still runs. Anything that writes draws must call
+    // require() first: a CSV without the transformed parameters and
+    // generated quantities would be silently short.
     std::optional<std::string> truncated;
+    // Throws the CompileError that names why the section could not be
+    // lowered, when it could not.
+    void require() const {
+      if (truncated)
+        throw CompileError("write_array cannot be compiled: " + *truncated);
+    }
     // Lowered on a second thread, beside the log_prob lowering. For tests;
     // nothing branches on it.
     bool lowered_in_parallel = false;

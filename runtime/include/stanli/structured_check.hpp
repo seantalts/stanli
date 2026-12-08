@@ -36,6 +36,10 @@ struct CheckGeometry {
   std::vector<int64_t> dims;
   size_t leaf_rank = 0;
   StructuredStorage storage = StructuredStorage::ContiguousLeaves;
+  // Whether a message names the leaf's position in the array. Stan Math's
+  // lb_free and ub_free check each leaf of an array on its own, so they
+  // name only the element within the leaf.
+  bool name_outer = true;
 };
 
 // Stan Math prefixes every validator message with the calling function's name.

@@ -438,9 +438,11 @@ void check_bound_value(const double* values, int64_t len, const double* bound,
     gather(values, leaf, y_leaf);
     if (!scalar_bound) gather(bound, leaf, b_leaf);
     std::string element_name = name;
-    for (size_t d = 0; d < outer_rank; ++d)
-      element_name += (d == 0 ? "[" : ", ") + std::to_string(index[d] + 1);
-    if (outer_rank > 0) element_name += "]";
+    if (geometry.name_outer) {
+      for (size_t d = 0; d < outer_rank; ++d)
+        element_name += (d == 0 ? "[" : ", ") + std::to_string(index[d] + 1);
+      if (outer_rank > 0) element_name += "]";
+    }
     using Vec = Eigen::Map<const Eigen::VectorXd>;
     using Mat = Eigen::Map<const Eigen::MatrixXd>;
     const auto with_bound = [&](const auto& y, auto make) {

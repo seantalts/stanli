@@ -764,6 +764,10 @@ void compute_activity(Module& m, uint32_t fn_idx) {
           for (int j = 0; j < op.n_in; ++j) edge(m.in(op, j), m.out(op, k));
         break;
     }
+    // An op that the model computes but never reads (mark_unread_ops):
+    // its pullback runs with a zero adjoint, as Stan's does.
+    if (op.flags & kKeepUnread)
+      for (int k = 0; k < op.n_out; ++k) sinks.push_back(m.out(op, k).v);
   }
   for (ValueId r : fn.results) sinks.push_back(r.v);
   auto flood = [&](std::vector<uint32_t> stack,
@@ -2275,23 +2279,49 @@ void ReverseAd::gen_op(uint32_t oi, ValueMap& map) {
             (uint32_t)op.sub | (op.aux << 16));
       return;
     case OpKind::Binary: {
-      const uint32_t aux = (uint32_t)op.sub | (act(in(0)) ? 1u << 16 : 0u) |
-                           (act(in(1)) ? 1u << 17 : 0u);
-      accum(AdjMode::BinaryRule,
-            {in(0), in(1), val(in(0), reads(op, kReadsA)),
-             val(in(1), reads(op, kReadsB)), val(y, reads(op, kReadsY)), seed},
-            aux, op.law);
+      uint32_t active = (act(in(0)) ? 1u : 0u) | (act(in(1)) ? 2u : 0u);
+      const std::vector<ValueId> ins{in(0),
+                                     in(1),
+                                     val(in(0), reads(op, kReadsA)),
+                                     val(in(1), reads(op, kReadsB)),
+                                     val(y, reads(op, kReadsY)),
+                                     seed};
+      // The rules that run through binary_pullback (log_sum_exp,
+      // log_diff_exp, lmultiply) read both cells before they write either,
+      // so when both operands are one value, the second write would drop
+      // the first partial. Each side then gets its own rule, a's first, as
+      // Stan Math's chain() adds a's partial and then b's to one adjoint.
+      const BinaryOp bop = (BinaryOp)op.sub;
+      if (active == 3u && in(0) == in(1) &&
+          (bop == BinaryOp::LogSumExp || bop == BinaryOp::LogDiffExp ||
+           bop == BinaryOp::MultiplyLog)) {
+        accum(AdjMode::BinaryRule, ins, (uint32_t)op.sub | 1u << 16, op.law);
+        active = 2u;
+      }
+      accum(AdjMode::BinaryRule, ins, (uint32_t)op.sub | active << 16, op.law);
       return;
     }
     case OpKind::Ternary: {
       const bool fma = op.sub == (uint16_t)TernaryOp::Fma;
-      const uint32_t aux =
-          (uint32_t)op.sub | (act(in(0)) ? 1u << 16 : 0u) |
-          (act(in(1)) ? 1u << 17 : 0u) | (act(in(2)) ? 1u << 18 : 0u) |
+      const uint32_t flags =
           (fma && (op.aux & kFmaNegProduct) ? kRuleNegProduct : 0u) |
           (fma && (op.aux & kFmaNegAddend) ? kRuleNegAddend : 0u);
-      accum(AdjMode::TernaryRule,
-            {in(0), in(1), in(2), P(in(0)), P(in(1)), P(in(2)), y, seed}, aux,
+      const uint32_t active = (act(in(0)) ? 1u : 0u) | (act(in(1)) ? 2u : 0u) |
+                              (act(in(2)) ? 4u : 0u);
+      const std::vector<ValueId> ins{in(0),    in(1),    in(2), P(in(0)),
+                                     P(in(1)), P(in(2)), y,     seed};
+      // log_mix_rule runs through special_pullback, which reads every cell
+      // before it writes any: as for a Binary above, operands that are one
+      // value each get their own rule, in operand order.
+      const bool shared = in(0) == in(1) || in(0) == in(2) || in(1) == in(2);
+      if (!fma && shared) {
+        for (uint32_t k = 0; k < 3; ++k)
+          if (active & (1u << k))
+            accum(AdjMode::TernaryRule, ins,
+                  (uint32_t)op.sub | (1u << k) << 16 | flags, op.law);
+        return;
+      }
+      accum(AdjMode::TernaryRule, ins, (uint32_t)op.sub | active << 16 | flags,
             op.law);
       return;
     }

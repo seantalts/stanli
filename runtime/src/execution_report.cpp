@@ -211,11 +211,14 @@ std::string execution_report(const CompiledModel& model,
   else {
     const auto& wa = *model.write_array;
     r.w.StartObject();
-    r.str("value_engine", "stanlir");
-    r.str("status", "lowered");
-    r.str("refusal", "");
+    r.str("value_engine", wa.truncated ? "unavailable" : "stanlir");
+    r.str("status", wa.truncated ? "refused" : "lowered");
+    r.str("refusal", wa.truncated.value_or(""));
     r.w.Key("program");
-    r.model(wa.program, "write_array", false);
+    if (wa.truncated)
+      r.w.Null();
+    else
+      r.model(wa.program, "write_array", false);
     r.w.EndObject();
   }
   r.w.Key("transform_inits");

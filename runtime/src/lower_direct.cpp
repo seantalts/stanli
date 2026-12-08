@@ -564,7 +564,31 @@ class DirectHost {
     cm.reduce_sum_notice = r.reduce_sum_notice;
   }
 
+  // A section that cannot be lowered leaves log_prob usable: the model
+  // keeps a write_array that names why (WriteArray::truncated), and the
+  // drivers that write draws refuse it with that reason. Only a plain
+  // CompileError, which says stanli lacks a construct, is kept; Stan Math
+  // rejecting the values (StanMathCompileError) and any other error fail
+  // compile_model as before.
   void lower_write_array(CompiledModel& cm) {
+    try {
+      lower_write_array_section(cm);
+    } catch (const StanMathCompileError&) {
+      throw;
+    } catch (const CompileError& e) {
+      static constexpr std::string_view kPrefix =
+          "write_array cannot be compiled: ";
+      std::string why = e.what();
+      if (std::string_view(why).substr(0, kPrefix.size()) == kPrefix)
+        why.erase(0, kPrefix.size());
+      CompiledModel::WriteArray wa;
+      wa.n_unconstrained = n_unconstrained_;
+      wa.truncated = std::move(why);
+      cm.write_array = std::move(wa);
+    }
+  }
+
+  void lower_write_array_section(CompiledModel& cm) {
     // The solver hooks (region_higher_order) read this: generated
     // quantities take runtime solver controls and double callbacks.
     lo_.in_write_array = true;

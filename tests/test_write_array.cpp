@@ -127,29 +127,45 @@ bool expect_rejected(const std::string& text, const stanli::DataMap& data,
   return false;
 }
 
-// write_array has no interpreted fallback: compile_model must refuse the
-// model with a CompileError that names `reason` (when non-empty).
+// write_array has no interpreted fallback. compile_model keeps log_prob and
+// records why the section could not be lowered, naming `reason` (when
+// non-empty); WriteArray::require(), which every driver that writes draws
+// calls, refuses the model with that reason.
 bool expect_wa_refused(const std::string& text, const stanli::DataMap& data,
                        const std::string& reason, const std::string& what) {
   try {
-    (void)stanli::compile_model(text, data);
-  } catch (const stanli::CompileError& e) {
-    const std::string message = e.what();
-    if (message.find("write_array cannot be compiled") != std::string::npos &&
-        (reason.empty() || message.find(reason) != std::string::npos))
-      return true;
+    const stanli::CompiledModel cm = stanli::compile_model(text, data);
+    if (!cm.write_array || !cm.write_array->truncated) {
+      ++failures;
+      std::printf("FAIL %s: write_array compiled\n", what.c_str());
+      return false;
+    }
+    if (!cm.write_array->columns.empty()) {
+      ++failures;
+      std::printf("FAIL %s: a refused write_array kept columns\n",
+                  what.c_str());
+      return false;
+    }
+    try {
+      cm.write_array->require();
+    } catch (const stanli::CompileError& e) {
+      const std::string message = e.what();
+      if (message.find("write_array cannot be compiled") != std::string::npos &&
+          (reason.empty() || message.find(reason) != std::string::npos))
+        return true;
+      ++failures;
+      std::printf("FAIL %s: refused for another reason: %s\n", what.c_str(),
+                  e.what());
+      return false;
+    }
     ++failures;
-    std::printf("FAIL %s: refused for another reason: %s\n", what.c_str(),
-                e.what());
+    std::printf("FAIL %s: require() did not refuse\n", what.c_str());
     return false;
   } catch (const std::exception& e) {
     ++failures;
-    std::printf("FAIL %s: unexpected error: %s\n", what.c_str(), e.what());
+    std::printf("FAIL %s: compile_model threw: %s\n", what.c_str(), e.what());
     return false;
   }
-  ++failures;
-  std::printf("FAIL %s: write_array compiled\n", what.c_str());
-  return false;
 }
 
 void expect_compiled(const std::string& text, const stanli::DataMap& data,
@@ -2260,6 +2276,11 @@ void test_matrix_transpose_extrema() {
     }
     return;
   }
+  // A refused write_array keeps the model and names why.
+  if (cm.write_array && cm.write_array->truncated &&
+      cm.write_array->truncated->find("grouping is not native") !=
+          std::string::npos)
+    return;
   if (!compiled_completely(cm, "matrix transpose extrema")) return;
   const std::vector<double> row = wa_row(cm, values, 1234);
   const std::vector<std::string> names =

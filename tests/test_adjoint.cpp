@@ -9,6 +9,7 @@
 #include "expect.hpp"
 
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_passes.hpp>
 
 #include <stan/math.hpp>
 
@@ -49,8 +50,10 @@ struct Built {
 };
 
 // The target is the sum of the body's TargetAdds.
+// `unread` runs mark_unread_ops first, as the MIR lowering does.
 std::unique_ptr<Built> build(size_t n, const IrBody& body,
-                             const std::vector<int64_t>& lens = {}) {
+                             const std::vector<int64_t>& lens = {},
+                             bool unread = false) {
   auto b = std::make_unique<Built>();
   Builder builder(b->m);
   b->fn = builder.begin_function(FunctionRole::LogProb);
@@ -61,6 +64,7 @@ std::unique_ptr<Built> build(size_t n, const IrBody& body,
         builder.param(len ? Type::vec((int32_t)len) : Type::scalar()));
   }
   body(builder, params);
+  if (unread) mark_unread_ops(b->m, b->fn, false);
   b->ad = build_reverse_ad(b->m, b->fn);
   return b;
 }
@@ -69,9 +73,10 @@ std::unique_ptr<Built> build(size_t n, const IrBody& body,
 // against the var reference.
 void check(const std::string& what, const IrBody& ir, const VarBody& ref,
            const std::vector<double>& x, int evaluations = 1,
-           const std::vector<int64_t>& lens = {}, uint64_t grad_ulps = 0) {
+           const std::vector<int64_t>& lens = {}, uint64_t grad_ulps = 0,
+           bool unread = false) {
   size_t n_params = lens.empty() ? x.size() : lens.size();
-  const auto b = build(n_params, ir, lens);
+  const auto b = build(n_params, ir, lens, unread);
   InterpRunner runner(b->m, b->ad, b->fn);
   double want_lp;
   std::vector<double> want_grad;
@@ -259,6 +264,63 @@ void test_nan_operands() {
   }
 }
 
+// A binary op whose operands are the same value: its pullback adds both
+// partials into one adjoint. Stan Math adds them in operand order.
+void test_aliased_operands() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (double p : {0.0, 0.7, 2.5, nan}) {
+    check(
+        "lmultiply(p, p)",
+        [](Builder& b, const std::vector<ValueId>& v) {
+          b.target_add(b.binary(BinaryOp::MultiplyLog, v[0], v[0]));
+        },
+        [](const std::vector<var>& v) {
+          return stan::math::multiply_log(v[0], v[0]);
+        },
+        {p});
+    check(
+        "log_sum_exp(p, p)",
+        [](Builder& b, const std::vector<ValueId>& v) {
+          b.target_add(b.binary(BinaryOp::LogSumExp, v[0], v[0]));
+        },
+        [](const std::vector<var>& v) {
+          return stan::math::log_sum_exp(v[0], v[0]);
+        },
+        {p});
+  }
+}
+
+// A value that nothing reads still runs its pullback in Stan Math, with a
+// zero adjoint: 0 * inf is NaN, so the unread product makes the gradient
+// NaN.
+void test_unread_values() {
+  const double inf = std::numeric_limits<double>::infinity();
+  check(
+      "unread product",
+      [](Builder& b, const std::vector<ValueId>& v) {
+        (void)b.binary(BinaryOp::Mul, v[0], v[1]);
+        b.target_add(b.binary(BinaryOp::Add, v[0], v[1]));
+      },
+      [](const std::vector<var>& v) {
+        const var unused = v[0] * v[1];
+        (void)unused;
+        return v[0] + v[1];
+      },
+      {inf, 0.5}, 1, {}, 0, true);
+  check(
+      "unread product, finite",
+      [](Builder& b, const std::vector<ValueId>& v) {
+        (void)b.binary(BinaryOp::Mul, v[0], v[1]);
+        b.target_add(b.binary(BinaryOp::Add, v[0], v[1]));
+      },
+      [](const std::vector<var>& v) {
+        const var unused = v[0] * v[1];
+        (void)unused;
+        return v[0] + v[1];
+      },
+      {1.5, 0.5}, 2, {}, 0, true);
+}
+
 // ---- reductions ------------------------------------------------------------
 
 void test_reductions() {
@@ -358,6 +420,8 @@ int main() {
   test_fma();
   test_integer_ops();
   test_nan_operands();
+  test_aliased_operands();
+  test_unread_values();
   test_reductions();
   test_recurrence();
   test_branching_repeated_eval();

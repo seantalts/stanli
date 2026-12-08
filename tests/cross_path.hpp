@@ -423,7 +423,9 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
   if (!cm.write_array)
     r.paths.wa = "none";
   else
-    r.paths.wa = cm.write_array->columns.empty() ? "empty" : "graph";
+    r.paths.wa = cm.write_array->truncated         ? "refused"
+                 : cm.write_array->columns.empty() ? "empty"
+                                                   : "graph";
 
   std::unique_ptr<Executor> ex;
   try {
@@ -472,7 +474,10 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
         ex->gradient(grad.data());
       }
       auto& wa = *cm.write_array;
-      if (!wa.columns.empty()) {
+      if (wa.truncated)
+        r.wa_error = "graph write_array: write_array cannot be compiled: " +
+                     *wa.truncated;
+      if (!wa.truncated && !wa.columns.empty()) {
         try {
           Executor wex(std::move(wa.program));
           for (int64_t i = 0; i < wex.n_params(); ++i)
@@ -958,7 +963,9 @@ inline Paths path_report(const std::string& mir_text, const DataMap& data,
       if (!cm.write_array)
         p.wa = "none";
       else
-        p.wa = cm.write_array->columns.empty() ? "empty" : "graph";
+        p.wa = cm.write_array->truncated         ? "refused"
+               : cm.write_array->columns.empty() ? "empty"
+                                                 : "graph";
       p.wa_columns =
           cm.write_array ? cm.write_array->columns.size() : (size_t)0;
     } catch (const std::exception& e) {

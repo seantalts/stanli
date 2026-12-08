@@ -545,7 +545,9 @@ int main(int argc, char** argv) {
     if (cm.write_array) {
       wa = {{"section", "graph"},
             {"columns", cm.write_array->columns.size()},
-            {"truncated", Json()}};
+            {"truncated", cm.write_array->truncated
+                              ? Json(*cm.write_array->truncated)
+                              : Json()}};
     }
     status.write({{"record", "compile"},
                   {"ok", true},
@@ -557,9 +559,11 @@ int main(int argc, char** argv) {
   // comparison against CmdStan's (verify_refs.py --wa-headers).
   if (columns_only) {
     if (!cm.write_array || cm.write_array->columns.empty()) {
-      std::printf("NO_COLUMNS %s\n", cm.write_array
-                                         ? "write_array has no columns"
-                                         : "no generate_quantities section");
+      std::printf("NO_COLUMNS %s\n", !cm.write_array
+                                         ? "no generate_quantities section"
+                                     : cm.write_array->truncated
+                                         ? cm.write_array->truncated->c_str()
+                                         : "write_array has no columns");
       return 1;
     }
     std::string h;
@@ -636,6 +640,15 @@ int main(int argc, char** argv) {
       };
       if (!cm.write_array) {
         std::fprintf(stderr, "write_array: no section\n");
+      } else if (cm.write_array->truncated) {
+        // The section could not be lowered; every point reports why, as
+        // the unsupported construct it is.
+        try {
+          cm.write_array->require();
+        } catch (const stanli::CompileError& we) {
+          std::fprintf(stderr, "write_array refused: %s\n", we.what());
+          wa_failed(we);
+        }
       } else if (cm.write_array->columns.empty()) {
         std::fprintf(stderr, "write_array: no columns\n");
       } else {

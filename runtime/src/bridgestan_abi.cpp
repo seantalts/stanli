@@ -416,6 +416,9 @@ bs_model* model_from_data(
     // Reference BridgeStan seeds transformed-data RNG calls with this, and
     // so does stanli's compile: the section runs once here, at construction.
     m->cm = stanli::compile_model(mir, dm, seed);
+    // param_names and param_constrain cover the whole section, so a model
+    // whose write_array could not be lowered is refused, with the reason.
+    if (m->cm.write_array) m->cm.write_array->require();
     dm = stanli::DataMap();
     m->ex.reset(new stanli::Executor(std::move(m->cm.program)));
     if (whiten) {

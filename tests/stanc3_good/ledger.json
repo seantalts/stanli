@@ -69,6 +69,16 @@
   "cause": "unsupported function laplace_marginal_poisson_log_lpmf",
   "status": "unsupported"
  },
+ "code-gen/promotion.stan": {
+  "cause": "CmdStan's write_array throws an out-of-range index error on zs[0] before emitting zi; stanli's write_array lowering refuses the complex variable zi at compile time.",
+  "points": {
+   "0": "message_mismatch",
+   "1": "message_mismatch",
+   "2": "message_mismatch",
+   "3": "message_mismatch",
+   "4": "message_mismatch"
+  }
+ },
  "code-gen/return-position-types.stan": {
   "cause": "complex numbers are not supported yet (in variable z2)",
   "status": "unsupported"
@@ -96,10 +106,6 @@
  "compiler-optimizations/mem_patterns/complex-fails.stan": {
   "cause": "complex numbers are not supported yet (in variable A_complex_tp) | in: (SComplexMatrix ((pattern (Lit Int 10)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Lit Int 10)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
- },
- "compiler-optimizations/mem_patterns/indexing.stan": {
-  "cause": "The model multiplies and adds containers whose sizes come from data and never match. stanli sees the sizes when it binds the data and refuses the model with Stan Math's message; CmdStan throws the same kind of error at every evaluation.",
-  "status": "one_side_threw"
  },
  "compiler-optimizations/mem_patterns/reductions_allowed.stan": {
   "cause": "tp_matrix_aos_from_mix takes a branch on sum(soa_x) > 0 for a matrix of 50 values. At point 1 the values cancel exactly: their exact sum is 0, CmdStan's in-order sum is 6.9e-18, and stanli's compensated sum is 0, so CmdStan takes the first branch (aos_x + aos_y) and stanli the second (aos_y), which is the branch of the exact sum.",

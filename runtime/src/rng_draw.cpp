@@ -490,6 +490,18 @@ Eigen::MatrixXd rng_matrix(const RngArgument& arg) {
   return Eigen::Map<const Eigen::MatrixXd>(arg.data, arg.rows, arg.cols);
 }
 int rng_int(const RngArgument& arg) { return static_cast<int>(arg.data[0]); }
+// An array of `rows` locations, each of `cols` values, stored one after
+// another.
+std::vector<Eigen::VectorXd> rng_locations(const RngArgument& arg) {
+  if (arg.rows * arg.cols != arg.size)
+    throw std::logic_error("malformed library RNG location array");
+  std::vector<Eigen::VectorXd> out;
+  out.reserve(arg.rows);
+  for (size_t k = 0; k < arg.rows; ++k)
+    out.emplace_back(Eigen::Map<const Eigen::VectorXd>(
+        arg.data + k * arg.cols, static_cast<Eigen::Index>(arg.cols)));
+  return out;
+}
 
 RngDraw rng_result(int value) { return {{static_cast<double>(value)}, 1, 1}; }
 RngDraw rng_result(const std::vector<int>& values) {
@@ -499,6 +511,15 @@ RngDraw rng_result(const std::vector<int>& values) {
 RngDraw rng_result(const Eigen::MatrixXd& values) {
   return {std::vector<double>(values.data(), values.data() + values.size()),
           values.rows(), values.cols()};
+}
+// One draw per location, one after another.
+RngDraw rng_result(const std::vector<Eigen::VectorXd>& draws) {
+  RngDraw out;
+  for (const Eigen::VectorXd& d : draws)
+    out.values.insert(out.values.end(), d.data(), d.data() + d.size());
+  out.rows = draws.empty() ? 0 : draws[0].size();
+  out.cols = static_cast<int64_t>(draws.size());
+  return out;
 }
 }  // namespace
 
@@ -544,9 +565,15 @@ RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
       return rng_result(m::hmm_latent_rng(log_omegas, Gamma, rho, g));
     }
     case LibraryRng::MultiStudentT:
+      if (a[1].rows != 0)
+        return rng_result(m::multi_student_t_rng(
+            a[0].data[0], rng_locations(a[1]), rng_matrix(a[2]), g));
       return rng_result(m::multi_student_t_rng(a[0].data[0], rng_vector(a[1]),
                                                rng_matrix(a[2]), g));
     case LibraryRng::MultiStudentTCholesky:
+      if (a[1].rows != 0)
+        return rng_result(m::multi_student_t_cholesky_rng(
+            a[0].data[0], rng_locations(a[1]), rng_matrix(a[2]), g));
       return rng_result(m::multi_student_t_cholesky_rng(
           a[0].data[0], rng_vector(a[1]), rng_matrix(a[2]), g));
     case LibraryRng::OrderedLogistic:
@@ -587,7 +614,7 @@ RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
 namespace {
 // A library RNG call in the interpreter, with the same argument rules as the
 // graph lowering: the containers are single vectors and matrices, and a row
-// vector design matrix is left unsupported.
+// vector design matrix for the GLM RNG is one row.
 bool interpreted_library_rng(const LibraryRngSpec& spec, const mir::Expr& e,
                              const std::vector<DataMap::Entry>& av,
                              DataMap::Entry* out, WaRng& rng) {
@@ -601,6 +628,12 @@ bool interpreted_library_rng(const LibraryRngSpec& spec, const mir::Expr& e,
                spec.args[k] == RngArgumentKind::Real ||
                    spec.args[k] == RngArgumentKind::Int};
     if (spec.args[k] == RngArgumentKind::Matrix) {
+      if (spec.family == LibraryRng::BernoulliLogitGlm && k == 0 &&
+          type.leaf == mir::UnsizedLeaf::RowVector && v.dims.size() == 1) {
+        args[k].rows = 1;
+        args[k].cols = static_cast<size_t>(v.dims[0]);
+        continue;
+      }
       if (type.leaf != mir::UnsizedLeaf::Matrix || v.dims.size() != 2)
         return false;
       args[k].rows = static_cast<size_t>(v.dims[0]);

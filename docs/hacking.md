@@ -194,7 +194,12 @@ Step by step:
    programs for its partial sums
    ([`reduce_sum.hpp`](../runtime/include/stanli/reduce_sum.hpp),
    [native-reduce-sum.md](native-reduce-sum.md)). When the lowerer does
-   not cover some code, it refuses the model with the reason.
+   not cover some code, it refuses the model with the reason. For code in
+   `write_array` only, `compile_model` keeps `log_prob` and records the
+   reason in `WriteArray::truncated`; the C API, BridgeStan and
+   `stanli_run` then refuse the model with that reason, because their
+   draws must carry every column, and `stanli_check` reports it at each
+   point.
 
 5. **The passes rewrite each program, and AD differentiates it.**
    `run_model_passes` in `stanlir_lower_mir.cpp` sets the order. For

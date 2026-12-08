@@ -385,6 +385,12 @@ enum OpFlags : uint8_t {
   kMayThrow = 1u << 1,
   kNoAdjoint = 1u << 2,
   kParallelSafe = 1u << 3,
+  // The model computes this op's value but nothing reads it. Stan Math
+  // still evaluates it, so it may reject its arguments, and runs its
+  // pullback with a zero adjoint, which turns a non-finite partial into a
+  // NaN gradient. mark_unread_ops sets it with kMayThrow, which keeps the
+  // op where it is; its outputs are activity sinks (compute_activity).
+  kKeepUnread = 1u << 4,
 };
 
 struct Op {

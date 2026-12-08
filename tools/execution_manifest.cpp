@@ -156,7 +156,10 @@ int print_programs(const char* mir, const stanli::DataMap& data) {
   try {
     const auto cm = stanli::compile_model(mir, data, 1);
     std::string text = program_text("log_prob", cm.program);
-    if (cm.write_array)
+    if (cm.write_array && cm.write_array->truncated)
+      text +=
+          "program write_array refused: " + *cm.write_array->truncated + "\n";
+    else if (cm.write_array)
       text += program_text("write_array", cm.write_array->program);
     else
       text += "program write_array none\n";

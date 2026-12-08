@@ -358,7 +358,6 @@
   "cause": "compiled refuses csr_extract_w of a parameter matrix",
   "models": [
    "fixtures/interp_fallback_ode",
-   "fixtures/interp_fallback_region",
    "lit/library_functions/csr_extract_w_parameter"
   ],
   "state": "compiled_refused"
@@ -414,14 +413,6 @@
    "fixtures/viewc_eigen_zero_rect",
    "fixtures/wapar_both_error",
    "fixtures/wapar_lp_error"
-  ],
-  "state": "compiled_refused"
- },
- {
-  "cause": "write_array has no interpreter, so it refuses what neither the graph nor a StanLIR region holds: min/max of an expression whose grouping is not known (a matrix transpose), and a local whose size is drawn at run time",
-  "models": [
-   "fixtures/gq_matrix_transpose_extrema",
-   "fixtures/gq_rng_dynamic_shape"
   ],
   "state": "compiled_refused"
  },

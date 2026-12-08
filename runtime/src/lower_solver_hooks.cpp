@@ -60,9 +60,13 @@ ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
               c.refuse(e.name +
                        " data argument must be data-only and known at compile "
                        "time");
-            const DataMap::Entry& value = *evaluated;
-            if (value.is_int)
-              c.refuse(e.name + ": real data argument is integer-valued");
+            // An integer argument for a real formal promotes, as in Stan.
+            DataMap::Entry& value = *evaluated;
+            if (value.is_int) {
+              value.r.assign(value.i.begin(), value.i.end());
+              value.i.clear();
+              value.is_int = false;
+            }
             if (e.args[i].unsized.depth) binding.dims = value.dims;
             const bool matrix =
                 e.args[i].unsized.depth == 0 &&
@@ -291,6 +295,17 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
   const int64_t N = call->legacy ? (int64_t)spec->ts.size() : ts.view.len;
   if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
     c.refuse(e.name + ": result is too large");
+  if (c.unreachable()) {
+    // An earlier error always throws first, as Stan's does, so the solver
+    // never runs and its right-hand side need not compile.
+    out->view.kind = ViewKind::Array;
+    out->view.len = N * S;
+    out->view.dims = {N, S};
+    out->view.leaf = call->legacy ? ViewKind::Flat : ViewKind::Vector;
+    out->known = true;
+    out->kv.assign((size_t)(N * S), std::numeric_limits<double>::quiet_NaN());
+    return true;
+  }
   if (S == 0 || N == 0) {
     // Stan Math's check_nonzero_size, which the solver runs before it
     // integrates, naming the function that the model called. The result
@@ -663,8 +678,19 @@ std::vector<double> Lowering::region_vector_real(ir::RegionCalls& c,
                                                  const mir::Expr& arg,
                                                  const std::string& role) {
   auto value = region_eval(c, arg);
-  if (!value) c.refuse(role + " must be data-only and known at compile time");
-  if (value->is_int) c.refuse(role + " must be a real vector");
+  if (!value) {
+    // An argument that Stan Math rejects (segment(ts, 0, N)) lowers to an
+    // error that the region throws before the call runs, and a known
+    // stand-in value.
+    const ir::RegionValue lowered = c.value(arg);
+    if (!lowered.known)
+      c.refuse(role + " must be data-only and known at compile time");
+    return lowered.kv;
+  }
+  // An integer array promotes to real, as in Stan (x_r of algebra_solver
+  // takes an array[] int).
+  if (value->is_int)
+    return std::vector<double>(value->i.begin(), value->i.end());
   return std::move(value->r);
 }
 

@@ -583,6 +583,9 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
         throw std::invalid_argument("unknown parallel_write_array");
     }
     m->cm = stanli::compile_model(mir_text, data, seed, options);
+    // Draws always carry the whole section, so a model whose write_array
+    // could not be lowered is refused here, with the reason.
+    if (m->cm.write_array) m->cm.write_array->require();
     data = stanli::DataMap();
     // Resume records name the posterior they continue: the program text, the
     // data text, fast_math, and the construction seed only when transformed
