@@ -268,6 +268,7 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
     c.refuse(e.name + ": unknown right-hand side " + spec->rhs_name);
   spec->solver = ode_solver(call->method);
   spec->legacy = call->legacy;
+  spec->with_tolerance = call->with_tolerance;
   spec->stiff = spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS;
   stamp_ode_defaults(*spec);
   const ir::RegionValue z0 = c.value(e.args[1]);

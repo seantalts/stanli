@@ -248,9 +248,16 @@
   "cause": "the file expects this error (STANLI-LIT-EXPECT), and both sides give it",
   "models": [
    "fixtures/viewa_zero_product_mismatch",
+   "fixtures/viewc_append_col_matrix_vector_bad",
+   "fixtures/viewc_append_col_mismatch",
+   "fixtures/viewc_append_row_mismatch",
+   "fixtures/viewc_append_row_row_matrix_bad",
    "fixtures/viewc_array_bind_mismatch",
+   "fixtures/viewc_array_matrix_prefix_mismatch",
    "fixtures/viewc_array_matrix_single_index_transpose_mismatch",
+   "fixtures/viewc_negative_range_assignment_mismatch",
    "fixtures/viewc_row_broadcast_graph",
+   "fixtures/viewc_to_matrix_mismatch",
    "fixtures/viewc_vec_broadcast_graph",
    "lit/assignment_size/model_local_vector",
    "lit/assignment_size/tp_matrix_columns",
@@ -263,6 +270,7 @@
    "lit/densities/size_one_vector_lpmf",
    "lit/densities/size_one_vector_stan_math",
    "lit/densities/size_one_vector_taken_branch",
+   "lit/indexing/assign_uni_range_model",
    "lit/indexing/range_branch_array_upfrom_negative_size",
    "lit/indexing/range_branch_vector_upfrom_past_end",
    "lit/indexing/range_model_array_of_vectors_leaf_upfrom_past_end",
@@ -271,11 +279,14 @@
    "lit/indexing/range_model_matrix_columns_upfrom_past_end",
    "lit/indexing/range_model_matrix_rows_upfrom_past_end",
    "lit/indexing/range_model_row_vector_upfrom_past_end",
+   "lit/indexing/range_model_vector_assign_upfrom_past_end",
    "lit/indexing/range_model_vector_upfrom_far_past_end",
    "lit/indexing/range_model_vector_upfrom_past_end",
+   "lit/indexing/range_retained_loop_upfrom_past_end",
    "lit/indexing/read_array_uni_model",
    "lit/indexing/read_matrix_row_model",
    "lit/indexing/read_vector_param_model",
+   "lit/indexing/uninitialized_int_index",
    "lit/issue_257/multi_normal_cholesky_location_rows",
    "lit/issue_257/multi_normal_covariance_rows",
    "lit/issue_257/multi_normal_long_random_variable",
@@ -290,12 +301,14 @@
    "lit/messages/mean_empty_data",
    "lit/messages/mean_empty_local",
    "lit/messages/mean_empty_parameter",
+   "lit/messages/negative_dimension_model",
    "lit/messages/offset_multiplier_matrix_element",
    "lit/messages/offset_multiplier_unconstrain_matrix_element",
    "lit/messages/sd_empty",
    "lit/messages/variance_empty",
    "lit/messages/variance_empty_data_array",
    "lit/messages/variance_empty_parameter_array",
+   "lit/passes/array_vector_index_oob",
    "lit/passes/empty_range_assignment_evaluates_rhs",
    "lit/passes/multinomial_softmax_empty",
    "lit/passes/reject_between_lanes",
@@ -311,6 +324,7 @@
    "lit/sort_builtins/nan_parameter_sort_asc",
    "lit/sort_builtins/nan_parameter_sort_desc",
    "lit/sort_builtins/rank_out_of_range_parameter",
+   "lit/transforms/lb_free_below_bound",
    "lit/transforms/lub_equal_bounds",
    "lit/transforms/lub_free_outside_bounds",
    "lit/transforms/ub_free_above_bound",
@@ -396,24 +410,10 @@
   "cause": "the compiled path finds the size error while it prepares the model and fails to load; the interpreter throws at every point",
   "models": [
    "fixtures/structured_ragged_matvec_mismatch",
-   "fixtures/viewc_append_col_matrix_vector_bad",
-   "fixtures/viewc_append_col_mismatch",
-   "fixtures/viewc_append_row_mismatch",
-   "fixtures/viewc_append_row_row_matrix_bad",
-   "fixtures/viewc_array_matrix_prefix_mismatch",
    "fixtures/viewc_cholesky_zero_rect",
-   "fixtures/viewc_column_assignment_mismatch",
    "fixtures/viewc_eigen_zero_rect",
-   "fixtures/viewc_negative_range_assignment_mismatch",
-   "fixtures/viewc_to_matrix_mismatch",
    "fixtures/wapar_both_error",
-   "fixtures/wapar_lp_error",
-   "lit/indexing/assign_uni_range_model",
-   "lit/indexing/range_model_vector_assign_upfrom_past_end",
-   "lit/indexing/uninitialized_int_index",
-   "lit/messages/negative_dimension_model",
-   "lit/passes/array_vector_index_oob",
-   "lit/passes/matrix_cell_write_oob"
+   "fixtures/wapar_lp_error"
   ],
   "state": "compiled_refused"
  },
@@ -440,18 +440,12 @@
   "state": "gradient_only"
  },
  {
-  "cause": "compiled-path message wording: lb_free names the variable without [1]",
+  "cause": "the compiled path gives stan::model::assign's message (Stan's labels and sizes); the interpreter's multi-index assignment message is generic",
   "models": [
-   "lit/transforms/lb_free_below_bound"
+   "fixtures/viewc_column_assignment_mismatch",
+   "lit/passes/matrix_cell_write_oob"
   ],
-  "state": "message_same_class"
- },
- {
-  "cause": "compiled-path message wording: structured index out of range",
-  "models": [
-   "lit/indexing/range_retained_loop_upfrom_past_end"
-  ],
-  "state": "message_same_class"
+  "state": "message_differ"
  },
  {
   "cause": "vectorize_loops moves the density before the reject, so the shipping MIR throws the density's error and the --passes none MIR reaches the reject",

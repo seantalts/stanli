@@ -40,6 +40,10 @@ struct OdeSpec : RetainedCallback {
   // deprecated Stan Math wrappers delegate to, avoiding their per-callback
   // std::vector/Eigen adapter.
   bool legacy = false;
+  // True when the model called the *_tol form. Stan's messages name the
+  // function that the model called, so an ode_rk45 call reports "ode_rk45"
+  // although both forms run ode_rk45_tol.
+  bool with_tolerance = false;
   // The right-hand side's arguments after (t, y), in declaration order.
   // The deprecated interface always fills this with exactly three --
   // theta, x_r, x_i -- and the variadic ode_* interface with however many

@@ -178,6 +178,7 @@ std::shared_ptr<OdeSpec> ode_spec(
   spec->rhs_name = mir::function_key(callback(funs, e.args.at(0), e.name));
   spec->callback_name = spec->rhs_name;
   spec->legacy = meta->legacy;
+  spec->with_tolerance = meta->with_tolerance;
   switch (meta->method) {
     case mir::OdeMethod::Bdf:
       spec->solver = OdeSpec::BDF;

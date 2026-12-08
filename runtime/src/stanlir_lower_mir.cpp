@@ -1029,6 +1029,8 @@ class Lowerer {
   // How many deferred errors lowering has emitted, and the region of the
   // last one: code that follows it in that region never runs.
   size_t rejects_ = 0;
+  // The text of the last deferred_error, which a refusal can name.
+  std::string last_deferred_;
   uint32_t reject_region_ = kNone;
   Val transform(const mir::Expr& e, const CallableTransformSpec& spec);
   // A structured inverse transform (`simplex_unconstrain`, ...) through
@@ -1062,6 +1064,13 @@ class Lowerer {
   std::map<uint32_t, std::string> data_names_;
   // And where its values start in Module::data_pool.
   std::map<uint32_t, int64_t> data_at_;
+  // A scalar read of data at a compile-time offset, by value id: its value.
+  // Data never changes, so a comparison of such reads folds (a loop that
+  // counts observations then gives its counters values at compile time).
+  // The read itself stays an op, so arithmetic still reads the data.
+  std::map<uint32_t, double> data_scalars_;
+  // A scalar's value at compile time: known, or a data read.
+  std::optional<double> fixed_scalar(const Val& v) const;
   // The passes that the program runs, which reduce_sum's chunk programs run
   // too (null outside lower_mir_model).
   const ModelPasses* passes_ = nullptr;
@@ -1130,7 +1139,7 @@ class Lowerer {
   // the whole model again with the loop in unroll_loops_. Only state that
   // the loop's lowering can change is kept. The module grows only by
   // appends (Builder::Mark); value_sets_ is restored from value_set_log_,
-  // and data_names_ and data_at_ lose the values made since.
+  // and data_names_, data_at_ and data_scalars_ lose the values made since.
   struct LoopSnapshot {
     Builder::Mark module;
     ScopeMark scopes;
@@ -1518,13 +1527,21 @@ Val Lowerer::value_if(ValueId c, const std::function<Val()>& then_value,
   m_.regions.emplace_back();
   m_.regions.emplace_back();
   b_.set_region(rt);
+  const size_t rejects = rejects_;
   const Val a = then_value();
   const ValueId ya = materialize(a);
   b_.emit(OpKind::Yield, 0, {ya}, {});
+  const bool then_rejects = rejects_ != rejects;
+  const std::string then_error = last_deferred_;
   b_.set_region(rt + 1);
   const Val e = else_value();
-  if (!same_shape(a, e) || a.is_int != e.is_int)
+  if (!same_shape(a, e) || a.is_int != e.is_int) {
+    // An arm whose own error (such as add's size check) gave it the wrong
+    // view: name that error, which Stan throws when the arm runs.
+    if (then_rejects && !then_error.empty()) refuse(then_error);
+    if (rejects_ != rejects && !last_deferred_.empty()) refuse(last_deferred_);
     refuse("conditional arms of different logical views");
+  }
   const ValueId ye = materialize(e);
   b_.emit(OpKind::Yield, 0, {ye}, {});
   b_.set_region(parent);
@@ -1984,6 +2001,8 @@ void Lowerer::restore_snapshot(LoopSnapshot& at) {
   value_set_log_.resize(at.value_set_log);
   data_names_.erase(data_names_.lower_bound(first_value), data_names_.end());
   data_at_.erase(data_at_.lower_bound(first_value), data_at_.end());
+  data_scalars_.erase(data_scalars_.lower_bound(first_value),
+                      data_scalars_.end());
   undo_scopes(at.scopes, false);
   frames_ = std::move(at.frames);
   results_ = std::move(at.results);
@@ -3472,6 +3491,7 @@ void Lowerer::deferred_error(MessageError error, const std::string& text) {
   b_.message(OpKind::Reject, spec, {});
   ++rejects_;
   reject_region_ = b_.current_region();
+  last_deferred_ = text;
 }
 
 void Lowerer::message(const mir::Stmt& s, MessageAction action) {
@@ -3892,10 +3912,33 @@ std::string Lowerer::slice_assign_message(const std::string& name,
            std::to_string(cells) + " selected, " + std::to_string(rhs.len) +
            " assigned";
   }
-  if (base.kind == ViewKind::Matrix)
+  if (base.kind == ViewKind::Matrix) {
+    // stan::model::assign of one column hands the selected rows to the
+    // vector overload for the row index; one row checks the columns itself.
+    const auto kind = [&](size_t k) {
+      return k < idx.size() ? idx[k].kind : mir::Expr::IndexAll;
+    };
+    const mir::Expr::Kind row = kind(0), column = kind(1);
+    if (column == mir::Expr::IndexSingle && row == mir::Expr::IndexAll)
+      return "vector[omni] assign: assigning variable " + name + " (" +
+             std::to_string(cells) + ") and right hand side (" +
+             std::to_string(rhs.len) + ") must match in size";
+    if (column == mir::Expr::IndexSingle &&
+        (row == mir::Expr::IndexMulti || between || upfrom))
+      return selected_assign_size_message(name, between, upfrom, false, cells,
+                                          rhs.len);
+    if (row == mir::Expr::IndexSingle && column == mir::Expr::IndexAll)
+      return "matrix[uni] assign columns: assigning variable " + name + " (" +
+             std::to_string(cells) + ") and right hand side size (" +
+             std::to_string(rhs.len) + ") must match in size";
+    if (row == mir::Expr::IndexSingle && column == mir::Expr::IndexMulti)
+      return "matrix[uni, multi] assign: assigning variable " + name + " (" +
+             std::to_string(cells) + ") and right hand side (" +
+             std::to_string(rhs.len) + ") must match in size";
     return "matrix assignment width mismatch for " + name + ": " +
            std::to_string(cells) + " selected, " + std::to_string(rhs.len) +
            " assigned";
+  }
   return selected_assign_size_message(name, between, upfrom, false, cells,
                                       rhs.len);
 }
@@ -3955,11 +3998,25 @@ Lowerer::Selection Lowerer::select(const Val& base,
       if (multi) return assign ? "" : "vector[multi] indexing";
       return assign ? "vector[uni] assign" : "vector[uni] indexing";
     }
+    // The other axis's index decides a matrix's label.
+    const auto kind_of = [&](size_t a) {
+      return a < idx.size() ? idx[a].kind : mir::Expr::IndexAll;
+    };
+    if (leaf == ViewKind::Matrix && assign && !multi) {
+      if (k == depth) {
+        const auto column = kind_of(depth + 1);
+        if (column == mir::Expr::IndexAll) return "matrix[uni] assign row";
+        if (column == mir::Expr::IndexSingle)
+          return "matrix[uni,uni] assign row";
+        if (column == mir::Expr::IndexMulti)
+          return "matrix[uni, multi] assign row";
+        return "";
+      }
+      if (kind_of(depth) == mir::Expr::IndexSingle)
+        return "matrix[uni,uni] assign column";
+      return "matrix[..., uni] assign column";
+    }
     if (leaf == ViewKind::Matrix && !assign && !multi) {
-      // The other axis's index decides the label.
-      const auto kind_of = [&](size_t a) {
-        return a < idx.size() ? idx[a].kind : mir::Expr::IndexAll;
-      };
       if (k == depth) {
         const auto column = kind_of(depth + 1);
         if (column == mir::Expr::IndexAll) return "matrix[uni] indexing";
@@ -4276,6 +4333,12 @@ Val Lowerer::gather(const Val& base, const Selection& sel) {
     ValueId v = b_.extract(materialize(base), {at});
     if (base.is_int) v = b_.cast(CastOp::ToI32, v);
     r.v = v;
+    if (static_offsets && in_bounds && base.v.valid()) {
+      const auto data = data_at_.find(base.v.v);
+      if (data != data_at_.end())
+        data_scalars_[v.v] =
+            m_.data_pool[(size_t)(data->second + sel.offsets[0])];
+    }
     return r;
   }
   if (sel.offsets.empty()) {
@@ -5315,10 +5378,20 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
   return r;
 }
 
+std::optional<double> Lowerer::fixed_scalar(const Val& v) const {
+  if (v.known) return v.kv[0];
+  if (!v.v.valid()) return std::nullopt;
+  const auto data = data_scalars_.find(v.v.v);
+  if (data == data_scalars_.end()) return std::nullopt;
+  return data->second;
+}
+
 Val Lowerer::compare(CmpOp op, const Val& a, const Val& b) {
   if (!a.scalar() || !b.scalar()) refuse("comparison of containers");
-  if (a.known && b.known) {
-    const double x = a.kv[0], y = b.kv[0];
+  const std::optional<double> fixed_a = fixed_scalar(a);
+  const std::optional<double> fixed_b = fixed_scalar(b);
+  if (fixed_a && fixed_b) {
+    const double x = *fixed_a, y = *fixed_b;
     bool c = false;
     switch (op) {
       case CmpOp::Lt:
@@ -5555,6 +5628,23 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec,
   }
   out.is_int = spec.result == FunctionArgumentKind::Integer;
   if (out.scalar()) out.len = 1;
+  // An elementwise result is one-dimensional when its lanes come from a
+  // vector, a row vector or an array of scalars; stanc's type then names the
+  // view. student_t_qf returns a vector even for array or row-vector
+  // arguments, so the view of the argument that sets the lanes can be wrong.
+  const bool one_dimensional =
+      out.kind == ViewKind::Vector || out.kind == ViewKind::RowVector ||
+      (out.kind == ViewKind::Array && out.dims.size() == 1 &&
+       out.leaf == ViewKind::Flat);
+  if (spec.shape == BuiltinShapePolicy::Elementwise && one_dimensional &&
+      e.unsized.depth == 0 &&
+      (e.unsized.leaf == mir::UnsizedLeaf::Vector ||
+       e.unsized.leaf == mir::UnsizedLeaf::RowVector)) {
+    out.kind = leaf_of_unsized(e.unsized.leaf);
+    out.leaf = ViewKind::Flat;
+    out.dims.clear();
+    out.rows = out.cols = 0;
+  }
   std::vector<int32_t> idata;
   if (layout.groups >= 0)
     idata = {(int32_t)layout.groups, (int32_t)layout.group_width, 0};

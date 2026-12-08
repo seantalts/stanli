@@ -128,6 +128,32 @@ long checked_max_steps(const char* function_name, const double* controls,
   return static_cast<long>(raw);
 }
 
+// The Stan function that the model called; its checks and messages use this
+// name.
+const char* direct_rk_function_name(const OdeSpec& spec) {
+  if (spec.legacy) {
+    switch (spec.solver) {
+      case OdeSpec::BDF:
+        return "integrate_ode_bdf";
+      case OdeSpec::ADAMS:
+        return "integrate_ode_adams";
+      default:
+        return "integrate_ode_rk45";
+    }
+  }
+  const bool tol = spec.with_tolerance;
+  switch (spec.solver) {
+    case OdeSpec::BDF:
+      return tol ? "ode_bdf_tol" : "ode_bdf";
+    case OdeSpec::ADAMS:
+      return tol ? "ode_adams_tol" : "ode_adams";
+    case OdeSpec::CKRK:
+      return tol ? "ode_ckrk_tol" : "ode_ckrk";
+    default:
+      return tol ? "ode_rk45_tol" : "ode_rk45";
+  }
+}
+
 // in = {z_init, theta} for fixed times, or {z_init, theta, t0, ts} when
 // modern solve times are runtime operands. Data x_r / x_i and tolerances live
 // in the spec.
@@ -152,48 +178,35 @@ std::vector<std::vector<stan::return_type_t<T_y0, T_theta, T_t0, T_ts>>> solve(
   // the Eigen convention, so call the same underlying solver implementation
   // with the legacy function name retained for validation and error messages.
   // This changes only container marshalling, not the solver or its defaults.
+  // The ode_* and ode_*_tol wrappers also call *_tol_impl and differ only in
+  // the name that validation and error messages use.
+  const char* name = direct_rk_function_name(s);
   std::vector<Eigen::Matrix<T, Eigen::Dynamic, 1>> res;
-  if (s.legacy) {
-    switch (s.solver) {
-      case OdeSpec::BDF:
-        res = stan::math::ode_bdf_tol_impl("integrate_ode_bdf", f, y0, t0, ts,
-                                           rtol, atol, max_steps, nullptr,
-                                           theta, s.x_r, s.x_i);
-        break;
-      case OdeSpec::ADAMS:
-        res = stan::math::ode_adams_tol_impl("integrate_ode_adams", f, y0, t0,
-                                             ts, rtol, atol, max_steps, nullptr,
-                                             theta, s.x_r, s.x_i);
-        break;
-      default:
-        res = stan::math::ode_rk45_tol_impl("integrate_ode_rk45", f, y0, t0, ts,
-                                            rtol, atol, max_steps, nullptr,
-                                            theta, s.x_r, s.x_i);
-        break;
-    }
-  } else {
-    // Dispatch on the solver the model actually named. Mapping adams onto
-    // bdf (or ckrk onto rk45) agrees to tolerance on an easy system and is
-    // still the wrong integrator for the user who picked one for its
-    // stability, so each gets its own call.
-    switch (s.solver) {
-      case OdeSpec::BDF:
-        res = stan::math::ode_bdf_tol(f, y0, t0, ts, rtol, atol, max_steps,
-                                      nullptr, theta, s.x_r, s.x_i);
-        break;
-      case OdeSpec::ADAMS:
-        res = stan::math::ode_adams_tol(f, y0, t0, ts, rtol, atol, max_steps,
-                                        nullptr, theta, s.x_r, s.x_i);
-        break;
-      case OdeSpec::CKRK:
-        res = stan::math::ode_ckrk_tol(f, y0, t0, ts, rtol, atol, max_steps,
-                                       nullptr, theta, s.x_r, s.x_i);
-        break;
-      default:
-        res = stan::math::ode_rk45_tol(f, y0, t0, ts, rtol, atol, max_steps,
-                                       nullptr, theta, s.x_r, s.x_i);
-        break;
-    }
+  // Dispatch on the solver the model actually named. Mapping adams onto bdf
+  // (or ckrk onto rk45) agrees to tolerance on an easy system and is still
+  // the wrong integrator for the user who picked one for its stability, so
+  // each gets its own call.
+  switch (s.solver) {
+    case OdeSpec::BDF:
+      res =
+          stan::math::ode_bdf_tol_impl(name, f, y0, t0, ts, rtol, atol,
+                                       max_steps, nullptr, theta, s.x_r, s.x_i);
+      break;
+    case OdeSpec::ADAMS:
+      res = stan::math::ode_adams_tol_impl(name, f, y0, t0, ts, rtol, atol,
+                                           max_steps, nullptr, theta, s.x_r,
+                                           s.x_i);
+      break;
+    case OdeSpec::CKRK:
+      res = stan::math::ode_ckrk_tol_impl(name, f, y0, t0, ts, rtol, atol,
+                                          max_steps, nullptr, theta, s.x_r,
+                                          s.x_i);
+      break;
+    default:
+      res = stan::math::ode_rk45_tol_impl(name, f, y0, t0, ts, rtol, atol,
+                                          max_steps, nullptr, theta, s.x_r,
+                                          s.x_i);
+      break;
   }
   std::vector<std::vector<T>> out;
   out.reserve(res.size());
@@ -398,29 +411,6 @@ class DirectRkSystem {
   const double* x_r_;
   DirectRkWorkspace& workspace_;
 };
-
-const char* direct_rk_function_name(const OdeSpec& spec) {
-  if (spec.legacy) {
-    switch (spec.solver) {
-      case OdeSpec::BDF:
-        return "integrate_ode_bdf";
-      case OdeSpec::ADAMS:
-        return "integrate_ode_adams";
-      default:
-        return "integrate_ode_rk45";
-    }
-  }
-  switch (spec.solver) {
-    case OdeSpec::BDF:
-      return "ode_bdf_tol";
-    case OdeSpec::ADAMS:
-      return "ode_adams_tol";
-    case OdeSpec::CKRK:
-      return "ode_ckrk_tol";
-    default:
-      return "ode_rk45_tol";
-  }
-}
 
 void validate_direct_rk(const char* function_name, const OdeSpec& spec,
                         const double* y0, size_t states, const double* theta,

@@ -328,7 +328,11 @@ static void check_error_parity(
 
 // Runtime controls must reach the same pinned Stan validation and solver,
 // while leaving the shared prepared spec unchanged between evaluations.
-static void check_runtime_controls(const stanli::OdeSpec& shared) {
+static void check_runtime_controls(const stanli::OdeSpec& fixture) {
+  // Only an ode_*_tol call passes its controls at run time, and Stan's
+  // messages then name the _tol function, as the reference's direct call does.
+  stanli::OdeSpec shared = fixture;
+  shared.with_tolerance = true;
   for (int trial = 0; trial < 7; ++trial) {
     stanli::OdeSpec reference = shared;
     reference.rtol = trial == 0 ? 1e-8 : 1e-10;
