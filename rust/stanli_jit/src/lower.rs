@@ -90,6 +90,17 @@ const CONST_IMMEDIATE: i64 = 16;
 const ENTRY_ALIGN: usize = 16;
 /// Deepest region nesting that the recursive lowering accepts.
 const MAX_DEPTH: u32 = 200;
+/// Most kernel calls (`CALL_KERNEL` and `RNG` ops) that the entry
+/// functions may hold outside loops. A module past this is a long unrolled
+/// sequence of kernel calls: compiling it costs seconds and tens of MB of
+/// code, and each call site then runs once per evaluation, so the compiled
+/// code saves little over the interpreter and can be slower once it misses
+/// the instruction cache. On an Apple M2 Ultra, 4,169 and 6,225 such sites
+/// compiled in 2.6 s and 1.2 s and ran gradients 4.5 and 2.0 times as fast
+/// as the interpreter; 60,518 sites took 16 s, gave 33 MB of code and ran
+/// 1.3 times slower. Loop bodies do not count, so modules with loops still
+/// compile however many iterations they run.
+pub(crate) const MAX_STRAIGHT_KERNEL_CALLS: usize = 16384;
 /// Largest stack buffer (bytes) for a message or a parallel assignment.
 const MAX_STACK_BUF: i64 = 1 << 20;
 /// Largest code buffer that a compile may return.
@@ -363,6 +374,13 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
     let mut entry_offset = [NO_ENTRY; 4];
     let mut chunks = Chunks::new();
     let facts = slot_facts(m);
+    let straight = straight_kernel_calls(m);
+    if straight > MAX_STRAIGHT_KERNEL_CALLS {
+        return Err((
+            ERR_TOO_LARGE,
+            format!("{straight} kernel calls outside loops exceed {MAX_STRAIGHT_KERNEL_CALLS}"),
+        ));
+    }
     for k in 0..4 {
         let fi = m.entries[k];
         if fi == NONE {
@@ -1089,6 +1107,42 @@ fn cell_at(f: &crate::slr1::Func, v: u32) -> Option<i64> {
         return None;
     }
     f.adj_cell_offset.get(c as usize).copied()
+}
+
+/// The kernel calls (`CALL_KERNEL` and `RNG` ops) in the distinct entry
+/// functions outside For and While bodies (see `MAX_STRAIGHT_KERNEL_CALLS`).
+/// If arms count, since each holds its own code.
+pub(crate) fn straight_kernel_calls(m: &Module) -> usize {
+    fn count(m: &Module, r: u32, depth: u32, n: &mut usize) {
+        let ri = r as usize;
+        if ri >= m.regions.len() || depth >= MAX_DEPTH {
+            return;
+        }
+        for &oi in &m.regions[ri].ops {
+            let Some(&o) = m.ops.get(oi as usize) else {
+                continue;
+            };
+            match o.kind {
+                op::CALL_KERNEL | op::RNG => *n += 1,
+                op::FOR | op::WHILE => {}
+                _ => {
+                    for k in 0..o.n_regions as usize {
+                        count(m, m.region_of(&o, k), depth + 1, n);
+                    }
+                }
+            }
+        }
+    }
+    let mut n = 0;
+    for (k, &fi) in m.entries.iter().enumerate() {
+        if fi == NONE || m.entries[..k].contains(&fi) {
+            continue;
+        }
+        if let Some(f) = m.functions.get(fi as usize) {
+            count(m, f.body, 0, &mut n);
+        }
+    }
+    n
 }
 
 /// Whether For or While `o` is a light loop (see `Promo`): its regions
@@ -2001,6 +2055,85 @@ impl<'a, 'b> Lower<'a, 'b> {
         let k = self.iconst(n);
         self.bulk2(fns::BULK_ADD_ADJ, d, p, k);
         true
+    }
+    /// `c[idx[n]] += s[n]` for every n of `n_idx`, in ascending order or
+    /// (`desc`) descending, as `acc` adds them one at a time, with the sum
+    /// of a run of equal indices kept in a register and stored when the
+    /// index changes. Each cell receives the same additions in the same
+    /// order as before, so the result is the same bit for bit; only the
+    /// round trips through memory go, whose store-to-load latency bounds a
+    /// scatter of sorted indices (a group's rows next to each other). `c`
+    /// must not overlap `s` or `idx`, and none of them may be promoted.
+    #[allow(clippy::too_many_arguments)]
+    fn scatter_runs(
+        &mut self,
+        c: Mem,
+        sm: Mem,
+        im: Mem,
+        ls: i64,
+        n_idx: i64,
+        size: i64,
+        desc: bool,
+    ) -> Result<(), Fail> {
+        let first = if desc { n_idx - 1 } else { 0 };
+        let raw = self.ld(im, Ix::C(first));
+        let at0 = self.checked_index(raw, size)?;
+        let x0 = self.ld(sm, bix(ls, Ix::C(first)));
+        let c0 = self.ld(c, Ix::D(at0));
+        let s0 = self.b.ins().fadd(c0, x0);
+        let prev = self.b.declare_var(I64);
+        let acc = self.b.declare_var(F64);
+        self.b.def_var(prev, at0);
+        self.b.def_var(acc, s0);
+        let rest = self.iconst(n_idx - 1);
+        self.count_loop(rest, &mut |l, k| {
+            // Trips 1.. of the order: element k + 1, or n_idx - 2 - k.
+            let n = if desc {
+                l.rev(n_idx - 1, k)
+            } else {
+                match k {
+                    Ix::D(v) => Ix::D(l.b.ins().iadd_imm_s(v, 1)),
+                    Ix::C(v) => Ix::C(v + 1),
+                }
+            };
+            let raw = l.ld(im, n);
+            // A bad index raises after the run so far is stored, as adding
+            // one element at a time leaves the cells.
+            let at = l.as_i64(raw);
+            let back = l.i_to_f(at);
+            let whole = l.b.ins().fcmp(FloatCC::Equal, back, raw);
+            let inside = l.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, at, size);
+            let ok = l.b.ins().band(whole, inside);
+            let bad = l.b.ins().bxor_imm_u(ok, 1);
+            l.cold_if(bad, false, |l| {
+                let p = l.b.use_var(prev);
+                let a = l.b.use_var(acc);
+                l.st(c, Ix::D(p), a);
+                l.checked_index_slow(raw, at, size)
+            })?;
+            let x = l.ld(sm, bix(ls, n));
+            let p = l.b.use_var(prev);
+            let same = l.b.ins().icmp(IntCC::Equal, at, p);
+            let switch = l.b.create_block();
+            let join = l.b.create_block();
+            l.b.append_block_param(join, F64);
+            let a = l.b.use_var(acc);
+            l.b.ins().brif(same, join, &[a.into()], switch, &[]);
+            l.b.switch_to_block(switch);
+            l.st(c, Ix::D(p), a);
+            let fresh = l.ld(c, Ix::D(at));
+            l.b.ins().jump(join, &[fresh.into()]);
+            l.b.switch_to_block(join);
+            let base = l.b.block_params(join)[0];
+            let s = l.b.ins().fadd(base, x);
+            l.b.def_var(acc, s);
+            l.b.def_var(prev, at);
+            Ok(())
+        })?;
+        let p = self.b.use_var(prev);
+        let a = self.b.use_var(acc);
+        self.st(c, Ix::D(p), a);
+        Ok(())
     }
     /// `m[i] -= x`.
     fn dec(&mut self, m: Mem, i: Ix, x: Value) {
@@ -5210,6 +5343,13 @@ impl<'a, 'b> Lower<'a, 'b> {
                 {
                     let (d, p) = (self.mem_ptr(c), self.mem_ptr(sm));
                     self.bulk_index(fns::BULK_SCATTER_ADD, d, p, size, im, n_idx)?;
+                } else if n_idx > UNROLL
+                    && self.unpromoted(c, size)
+                    && self.unpromoted(sm, ls)
+                    && self.unpromoted(im, n_idx)
+                    && Self::apart(c, size, sm, ls)
+                {
+                    self.scatter_runs(c, sm, im, ls, n_idx, size, desc)?;
                 } else {
                     self.each(n_idx, &mut |l, k| {
                         let n = if desc { l.rev(n_idx, k) } else { k };
