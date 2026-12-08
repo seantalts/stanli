@@ -97,6 +97,9 @@ struct WorkEstimate {
   uint64_t ops = 0;
   // A While, or a For whose trip count only the data knows.
   bool dynamic_loop = false;
+  // The operand and result elements of the kernel calls per run, counted
+  // as `ops` counts ops.
+  double kernel_elements = 0.0;
 };
 // The largest estimate over `fns` (kNone entries are skipped). Pass the
 // forward functions: a reverse sweep's loops take their trip counts from

@@ -8,18 +8,25 @@
 // ops: the programs come from lower_mir_model alone, and the Graph each one
 // travels in carries no ops (Graph::direct).
 #include "lower_internal.hpp"
+#include "lower_work.hpp"
+#include "lower_worker.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/debug_switch.hpp>
+#include <stanli/execution_report.hpp>
+#include <stanli/large_stack.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/threading.hpp>
 
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace stanli {
@@ -163,12 +170,79 @@ class DirectHost {
     cm.param_names = param_names_;
     cm.unc_params = unc_params_;
     cm.n_unconstrained = n_unconstrained_;
+    if (p_.generate_quantities.empty()) {
+      lower_log_prob(cm);
+      return cm;
+    }
+    if (!write_array_alongside()) {
+      lower_log_prob(cm);
+      lower_write_array(cm);
+      return cm;
+    }
+    // write_array lowers on a second thread, in a copy of the host that
+    // this thread does not touch while it runs. The worker is declared
+    // last, so an error here joins it before the copy goes away; a
+    // log_prob error wins over the worker's, as in sequence.
+    Lowering wa_lo = lo_.fork_region_trial();
+    wa_lo.tuples = lo_.tuples;
+    DirectHost wa_host(wa_lo, p_, options_);
+    wa_host.copy_layout(*this);
+    CompiledModel wa_cm;
+    LowerWorker worker;
+    const bool started =
+        worker.start([&] { wa_host.lower_write_array(wa_cm); });
     lower_log_prob(cm);
-    if (!p_.generate_quantities.empty()) lower_write_array(cm);
+    if (!started) {
+      lower_write_array(cm);
+      return cm;
+    }
+    worker.rethrow_if_failed();
+    cm.write_array = std::move(wa_cm.write_array);
+    cm.write_array->lowered_in_parallel = true;
     return cm;
   }
 
  private:
+  // The parameter layout of `other`, which has laid out the same program.
+  void copy_layout(const DirectHost& other) {
+    params_ = other.params_;
+    tuple_layouts_ = other.tuple_layouts_;
+    order_ = other.order_;
+    param_names_ = other.param_names_;
+    unc_params_ = other.unc_params_;
+    n_unconstrained_ = other.n_unconstrained_;
+  }
+
+  // Whether write_array lowers on a second thread while log_prob lowers
+  // (CompileOptions::parallel_write_array, STANLI_PARALLEL_WA). Auto takes
+  // the second thread when both sections have enough to lower and the
+  // data that the copy of the host duplicates is not large.
+  bool write_array_alongside() const {
+    ParallelWriteArray policy = options_.parallel_write_array;
+    if (policy == ParallelWriteArray::Auto) {
+      const char* v = debug_env("STANLI_PARALLEL_WA");
+      if (v && *v && std::string_view(v) != "auto")
+        policy = std::string_view(v) == "1" || std::string_view(v) == "force"
+                     ? ParallelWriteArray::Force
+                     : ParallelWriteArray::Off;
+    }
+    // The pass dumper, the preparation trace and an execution trace record
+    // on this thread only. A program this deep lowers on the large stack,
+    // which the second thread does not have.
+    if (policy == ParallelWriteArray::Off || !thread_safe_build() ||
+        std::thread::hardware_concurrency() == 1 || lo_.dumper.enabled() ||
+        lo_.prep.enabled() || execution_trace_active() ||
+        p_.nesting > kInlineNesting)
+      return false;
+    if (policy == ParallelWriteArray::Force) return true;
+    constexpr uint64_t kMinWork = 1000;
+    constexpr uint64_t kMaxDataBytes = uint64_t{64} << 20;
+    if (data_payload_bytes(lo_.td.env()) > kMaxDataBytes) return false;
+    LoweringWork work(p_, lo_.int_env_data, lo_.td.env(), kMinWork);
+    return work.of(p_.generate_quantities) >= kMinWork &&
+           work.of(p_.log_prob) >= kMinWork;
+  }
+
   struct Param {
     const mir::Stmt* stmt = nullptr;
     Lowering::ParamShape shape;
@@ -189,16 +263,15 @@ class DirectHost {
 
   void lay_out_tuple(const mir::detail::TupleLeaf& leaf,
                      const std::string& raw) {
-    const std::vector<std::string>& names =
-        lo_.tuples->leaves_of.at(leaf.base);
+    const std::vector<std::string>& names = lo_.tuples->leaves_of.at(leaf.base);
     CompiledModel::UncParam u;
     u.name = leaf.base;
     for (const std::string& name : names) {
       const mir::detail::TupleLeaf& other = lo_.tuples->leaves.at(name);
       if (!other.read_transform)
-        lo_.fail("the tuple parameter " + leaf.base +
-                     " has a leaf without a read",
-                 raw);
+        lo_.fail(
+            "the tuple parameter " + leaf.base + " has a leaf without a read",
+            raw);
       const Lowering::ParamShape shape = lo_.param_shape(
           other.type, *other.read_transform, other.read_dims, raw);
       CompiledModel::UncParam::Leaf free;
@@ -241,8 +314,8 @@ class DirectHost {
       if (s.kind != mir::Stmt::Decl || !s.read_transform) continue;
       Param param;
       param.stmt = &s;
-      param.shape = lo_.param_shape(s.decl_type, *s.read_transform,
-                                    s.read_dims, s.raw);
+      param.shape =
+          lo_.param_shape(s.decl_type, *s.read_transform, s.read_dims, s.raw);
       param.si = lo_.view_of(s.decl_type);
       if (lo_.sized_len(s.decl_type, nullptr, nullptr, s.decl_id) !=
           param.shape.con_len)
@@ -288,6 +361,17 @@ class DirectHost {
     o.in_write_array = write_array;
     o.propto = lo_.td.propto_context();
     o.params_len = n_unconstrained_;
+    if (!write_array) {
+      o.reduce_sum.enabled = true;
+#if defined(__EMSCRIPTEN__)
+      o.reduce_sum.thread_safe = false;
+#else
+      o.reduce_sum.thread_safe = thread_safe_build();
+#endif
+      o.reduce_sum.threads = options_.reduce_sum_threads;
+      o.reduce_sum.min_chunk_ns = options_.reduce_sum_min_chunk_ns;
+      o.reduce_sum.max_chunks = options_.reduce_sum_max_chunks;
+    }
     o.extern_int = [this](const mir::Expr& x, long* out) {
       if (!x.data_only) return false;
       auto evaluated = lo_.try_eval_pure(x);
@@ -301,6 +385,52 @@ class DirectHost {
       if (!evaluated || evaluated->is_int || evaluated->r.size() != 1)
         return false;
       *value = evaluated->r[0];
+      return true;
+    };
+    o.extern_value = [this](const mir::Expr& x, ir::OuterValue* ov,
+                            std::vector<double>* values) {
+      const bool integer = x.unsized.leaf == mir::UnsizedLeaf::Int;
+      if (!integer && x.unsized.leaf != mir::UnsizedLeaf::Real &&
+          x.unsized.leaf != mir::UnsizedLeaf::Vector &&
+          x.unsized.leaf != mir::UnsizedLeaf::RowVector &&
+          x.unsized.leaf != mir::UnsizedLeaf::Matrix)
+        return false;
+      auto evaluated = lo_.try_eval_pure(x);
+      if (!evaluated || evaluated->is_int != integer) return false;
+      DataMap::Entry& en = *evaluated;
+      if (integer) en.r.assign(en.i.begin(), en.i.end());
+      const size_t depth = x.unsized.depth;
+      const bool matrix = x.unsized.leaf == mir::UnsizedLeaf::Matrix;
+      const size_t leaf_rank =
+          integer || x.unsized.leaf == mir::UnsizedLeaf::Real ? 0
+          : matrix                                            ? 2
+                                                              : 1;
+      if (en.dims.size() != depth + leaf_rank) return false;
+      int64_t len = 1;
+      for (int64_t d : en.dims) len *= d;
+      if ((int64_t)en.r.size() != len) return false;
+      *ov = ir::OuterValue{};
+      ov->len = len;
+      ov->is_int = integer;
+      ov->static_var = false;
+      ov->active = false;
+      const ViewKind leaf =
+          x.unsized.leaf == mir::UnsizedLeaf::Vector      ? ViewKind::Vector
+          : x.unsized.leaf == mir::UnsizedLeaf::RowVector ? ViewKind::RowVector
+          : matrix                                        ? ViewKind::Matrix
+                                                          : ViewKind::Flat;
+      if (matrix) {
+        ov->rows = en.dims[depth];
+        ov->cols = en.dims[depth + 1];
+      }
+      if (depth > 0) {
+        ov->kind = ViewKind::Array;
+        ov->leaf = leaf;
+        ov->dims = en.dims;
+      } else {
+        ov->kind = leaf;
+      }
+      *values = graph_order(en, depth == 0 && matrix, depth > 0 && matrix);
       return true;
     };
     o.extern_ints = [this](const mir::Expr& x, std::vector<long>* values,
@@ -365,8 +495,7 @@ class DirectHost {
       }
       return ok;
     };
-    o.read_param = [this, write_array](const mir::Stmt& s,
-                                       ir::ParamRead* pr) {
+    o.read_param = [this, write_array](const mir::Stmt& s, ir::ParamRead* pr) {
       const auto found = params_.find(s.decl_id);
       if (found == params_.end()) return false;
       const Param& param = found->second;
@@ -398,10 +527,9 @@ class DirectHost {
         ir::lower_mir_model(p_.log_prob, base_options(false), passes());
     if (!r.ok) throw CompileError("log_prob cannot be compiled: " + r.why);
     if (r.out_views.size() != order_.size())
-      throw CompileError("log_prob returned " +
-                         std::to_string(r.out_views.size()) +
-                         " parameters, expected " +
-                         std::to_string(order_.size()));
+      throw CompileError(
+          "log_prob returned " + std::to_string(r.out_views.size()) +
+          " parameters, expected " + std::to_string(order_.size()));
     Graph g;
     g.add_slot(n_unconstrained_, true);
     for (size_t k = 0; k < order_.size(); ++k) {
@@ -434,6 +562,9 @@ class DirectHost {
     g.parallel_blas = options_.parallel_blas;
     g.direct = r.program;
     cm.graph = std::move(g);
+    cm.reduce_sum_fallbacks = r.reduce_sum_fallbacks;
+    cm.reduce_sum_chunks = r.reduce_sum_chunks;
+    cm.reduce_sum_notice = r.reduce_sum_notice;
   }
 
   void lower_write_array(CompiledModel& cm) {
@@ -446,8 +577,7 @@ class DirectHost {
     o.write_columns = true;
     const ir::LowerResult r =
         ir::lower_mir_model(p_.generate_quantities, o, passes());
-    if (!r.ok)
-      throw CompileError("write_array cannot be compiled: " + r.why);
+    if (!r.ok) throw CompileError("write_array cannot be compiled: " + r.why);
     CompiledModel::WriteArray wa;
     wa.n_unconstrained = n_unconstrained_;
     Graph g;
@@ -458,9 +588,9 @@ class DirectHost {
     using Naming = CompiledModel::ParamView::Naming;
     for (const ir::WriteColumn& col : r.columns) {
       const int64_t len = col.view.len;
-      const mir::detail::TupleLeaf* leaf =
-          lo_.tuples && !col.base.empty() ? lo_.tuples->leaf(col.base)
-                                          : nullptr;
+      const mir::detail::TupleLeaf* leaf = lo_.tuples && !col.base.empty()
+                                               ? lo_.tuples->leaf(col.base)
+                                               : nullptr;
       const mir::OutputVar* owner = cursor.take(
           leaf ? leaf->base : col.base,
           mir::detail::leaf_index(lo_.tuples, leaf), len,
@@ -473,16 +603,16 @@ class DirectHost {
                 lo_.sized_len(var.type, nullptr, nullptr, var.name)};
           });
       if (owner == nullptr)
-        throw CompileError("write_array cannot be compiled: FnWriteParam "
-                           "matches no output variable: " +
-                           col.raw);
+        throw CompileError(
+            "write_array cannot be compiled: FnWriteParam "
+            "matches no output variable: " +
+            col.raw);
       if (owner->block != mir::OutputVar::Block::Parameters && !n_tp_start)
         n_tp_start = wa.columns.size();
       if (owner->block == mir::OutputVar::Block::GeneratedQuantities &&
           !n_gq_start)
         n_gq_start = wa.columns.size();
-      leaf = mir::detail::output_leaf(lo_.tuples, *owner, leaf,
-                                      cursor.part());
+      leaf = mir::detail::output_leaf(lo_.tuples, *owner, leaf, cursor.part());
       if (!leaf && mir::detail::is_tuple(owner->type))
         throw CompileError(
             "write_array cannot be compiled: cannot name a write of part of "

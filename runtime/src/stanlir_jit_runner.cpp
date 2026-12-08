@@ -99,6 +99,10 @@ struct WorkWalker {
   const Module& m;
   std::vector<uint32_t> def;  // value -> the op that defines it, or kNone
   bool dynamic = false;
+  // The trips of the loops around the op being counted, and the kernel
+  // elements so far (WorkEstimate::kernel_elements).
+  double trips = 1.0;
+  double elements = 0.0;
 
   explicit WorkWalker(const Module& mod)
       : m(mod), def(mod.types.size(), kNone) {
@@ -136,7 +140,6 @@ struct WorkWalker {
   }
   uint64_t op(const Op& op) {
     if (op.kind == OpKind::For) {
-      const uint64_t body = region(op.first_region);
       double lo = 0, hi = 0, trip = 0;
       bool known = false;
       if (op.law & kForReverse) {
@@ -145,12 +148,23 @@ struct WorkWalker {
         known = true;
         trip = hi - lo + 1;
       }
-      if (known && !(trip != trip)) {
-        const double t = std::min(std::max(trip, 0.0), (double)kWorkCap);
-        return sat_add(1, sat_mul((uint64_t)t, body));
-      }
+      known = known && !(trip != trip);
+      const double t =
+          known ? std::min(std::max(trip, 0.0), (double)kWorkCap) : 1.0;
+      const double outer = trips;
+      trips *= t;
+      const uint64_t body = region(op.first_region);
+      trips = outer;
+      if (known) return sat_add(1, sat_mul((uint64_t)t, body));
       dynamic = true;
       return sat_add(1, body);
+    }
+    if (op.kind == OpKind::CallKernel && op.aux < m.sites.size()) {
+      const KernelSite& s = m.sites[op.aux];
+      double n = (double)s.out_len;
+      for (uint8_t j = 0; j < s.n_in && j < s.in_len.size(); ++j)
+        n += (double)s.in_len[j];
+      elements += trips * n;
     }
     if (op.kind == OpKind::While) dynamic = true;
     uint64_t w = 1;
@@ -170,6 +184,8 @@ WorkEstimate estimate_work(const Module& m, const uint32_t* fns, size_t n_fns) {
     const uint32_t body = m.functions[fns[k]].body;
     if (body == kNone || body >= m.regions.size()) continue;
     e.ops = std::max(e.ops, walk.region(body));
+    e.kernel_elements = std::max(e.kernel_elements, walk.elements);
+    walk.elements = 0.0;
   }
   e.dynamic_loop = walk.dynamic;
   return e;

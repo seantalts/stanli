@@ -9,7 +9,8 @@
 namespace stanli {
 namespace ir {
 class ParForTeam;
-}
+struct StanLirProgram;
+}  // namespace ir
 // One context per concurrently evaluated chain. The caller participates;
 // threads is the total concurrency, not the number of helper threads.
 // Reuse across evaluations and reductions, but never concurrently. Children
@@ -44,11 +45,25 @@ struct ReduceSumSpec {
     int block = -1;
     int64_t offset = 0;
   };
+  // A window of operand `input` that a StanLIR child reads: `len` values
+  // from `offset`, copied to position `at` of the child's flat input. An
+  // active window takes the child's gradient.
+  struct Window {
+    int input = -1;
+    int64_t offset = 0;
+    int64_t len = 0;
+    int64_t at = 0;
+    bool active = false;
+  };
+  // A child is a graph (imports, shared) or, when `program` is set, a
+  // StanLIR program whose one output is the partial sum (windows).
   struct Child {
     Graph graph;
     std::vector<std::pair<int, std::vector<double>>> fills;
     std::vector<Import> imports;
     std::vector<Shared> shared;
+    std::shared_ptr<const ir::StanLirProgram> program;
+    std::vector<Window> windows;
   };
   std::vector<Child> children;
   std::vector<std::vector<double>> blocks;

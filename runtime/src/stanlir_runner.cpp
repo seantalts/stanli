@@ -199,6 +199,10 @@ class InterpBackend final : public RunnerBackend {
     interp_.set_print_sink(sink);
   }
 
+  void set_reduce_context(ReduceExecutionContext* context) override {
+    interp_.set_reduce_context(context);
+  }
+
   bool jacobian(const double* in, double* out, double* jac) override {
     if (program_->ad.fwd_fn == kNone || program_->ad.bwd_fn == kNone)
       throw std::logic_error("StanLIR: the program has no gradient function");

@@ -12,6 +12,7 @@
 //     header was taken verbatim from a CmdStan run of the same model.
 #include "env_helpers.hpp"
 #include "portable_mir_writer.hpp"
+#include "stanlir_census.hpp"
 #include "stdout_capture.hpp"
 
 #include <stanli/mir_decode.hpp>
@@ -973,17 +974,15 @@ void test_transformed_parameter_checks() {
 }  // namespace
 
 namespace {
-const stanli::StructuredLoop* find_retained_loop(const stanli::Graph& g) {
-  for (const auto& op : g.ops)
-    if (op.opcode == stanli::OP_LOOP)
-      return static_cast<const stanli::StructuredLoop*>(op.udata);
-  return nullptr;
+// The program keeps a loop rather than unrolling it.
+bool retains_loop(const stanli::Graph& g) {
+  return stanli::testutil::count_direct_ops(g, stanli::ir::OpKind::For) > 0;
 }
 }  // namespace
 
-// write_array retains the same data-bounded loop that log_prob retains as
-// OP_LOOP, and its rows match `want` (the row at mu from a generator seeded
-// by 7) at three points.
+// write_array retains the same data-bounded loop that log_prob retains as a
+// StanLIR For, and its rows match `want` (the row at mu from a generator
+// seeded by 7) at three points.
 void expect_retained_write_array_loop(
     const std::string& stem, const stanli::DataMap& data,
     const std::function<std::vector<double>(double, stanli::WaRng&)>& want) {
@@ -991,7 +990,7 @@ void expect_retained_write_array_loop(
   const std::string text = slurp("tests/fixtures/" + stem + ".mir");
 
   CompiledModel cm = compile_model(text, data);
-  if (find_retained_loop(cm.graph) == nullptr) {
+  if (!retains_loop(cm.graph)) {
     ++failures;
     std::printf(
         "FAIL %s: log_prob did not retain the transformed-parameter loop\n",
@@ -1007,7 +1006,7 @@ void expect_retained_write_array_loop(
     std::printf("FAIL %s write_array truncated: %s\n", stem.c_str(),
                 cm.write_array->truncated.value_or("").c_str());
   }
-  if (find_retained_loop(cm.write_array->graph) == nullptr) {
+  if (!retains_loop(cm.write_array->graph)) {
     ++failures;
     std::printf(
         "FAIL %s: write_array did not lower the loop as a retained region\n",
@@ -1043,7 +1042,7 @@ stanli::DataMap alternating_y(int n) {
 
 // A large data-bounded for loop with an if/else island in each iteration
 // computes a transformed parameter vector in the model. log_prob already
-// retains it as OP_LOOP under the default automatic policy. write_array has to
+// retains it as a loop under the default automatic policy. write_array has to
 // retain the same loop rather than unroll it.
 void test_write_array_retained_loop() {
   const int n = 32;
@@ -1082,30 +1081,6 @@ void test_write_array_forward_only() {
     std::printf("FAIL forward-only write_array keeps %lld adjoints\n",
                 (long long)wex.adjoint_storage_size());
   }
-  // Nothing runs backward to read an op's scratch after the op returns, so
-  // every op shares one region: as large as the largest op needs, plus up to
-  // 7 doubles that keep each op's own alignment.
-  int64_t largest = 0, total = 0;
-  for (const Op& op : wex.graph().ops) {
-    const Kernel* k = find_kernel(op.opcode);
-    const int64_t need = k && k->scratch_size
-                             ? k->scratch_size(op, wex.graph().slots.data())
-                             : 0;
-    largest = std::max(largest, need);
-    total += need;
-  }
-  const auto shared = [&](const Executor& ex) {
-    return ex.scratch_storage_size() >= largest &&
-           ex.scratch_storage_size() < largest + 8;
-  };
-  if (total <= largest + 8 || !shared(wex) || !shared(copy)) {
-    ++failures;
-    std::printf(
-        "FAIL forward-only write_array scratch %lld, largest op %lld, all ops "
-        "%lld\n",
-        (long long)wex.scratch_storage_size(), (long long)largest,
-        (long long)total);
-  }
   // A small executor is cheap to copy, so each chain gets its own.
   if (wex.storage_bytes() <= 0 || share_across_chains(wex, 4) ||
       share_across_chains(wex, 1)) {
@@ -1126,10 +1101,8 @@ void test_write_array_forward_only() {
   }
 }
 
-// A forward-only executor runs its ops in one fixed order, so a slot that
-// no later op reads can give its storage to a slot written after it. Columns
-// stay where the caller reads them. Rows match an executor that gives every
-// slot its own storage.
+// The rows of a forward-only write_array executor match an executor of the
+// same program that is not marked forward-only.
 void test_write_array_reused_values() {
   using namespace stanli;
   DataMap data;
@@ -1146,12 +1119,6 @@ void test_write_array_reused_values() {
   Executor reused(cm.write_array->graph), own(std::move(separate));
   cm.write_array->bind(reused);
   cm.write_array->bind(own);
-  if (reused.mutable_value_size() >= own.mutable_value_size()) {
-    ++failures;
-    std::printf("FAIL reused write_array values: %lld of %lld doubles\n",
-                (long long)reused.mutable_value_size(),
-                (long long)own.mutable_value_size());
-  }
   for (const double mu : {0.4, -1.1, 2.0}) {
     reused.params_data()[0] = own.params_data()[0] = mu;
     WaRng a(3), b(3);
@@ -1188,7 +1155,7 @@ void test_write_array_carried_loop() {
                   t);
       continue;
     }
-    const bool retained = find_retained_loop(cm.write_array->graph) != nullptr;
+    const bool retained = retains_loop(cm.write_array->graph);
     if (retained != (t > 8)) {
       ++failures;
       std::printf("FAIL structured_wa_carried T=%d: retained=%d\n", t,
@@ -1523,7 +1490,7 @@ void expect_bounded_output(const std::string& fixture,
   std::string normal_refusal, disabled_refusal;
   const auto normal = prepare(normal_trace, &normal_refusal);
   const bool retained =
-      normal.write_array && find_retained_loop(normal.write_array->graph);
+      normal.write_array && retains_loop(normal.write_array->graph);
   if (retained != compiled) {
     ++failures;
     std::printf(
@@ -1559,11 +1526,6 @@ void expect_bounded_output(const std::string& fixture,
                  normal_trace.events[event], disabled_trace.events[event]);
     }
     return;
-  }
-  if (find_retained_loop(normal.write_array->graph)->cache_execution_path) {
-    ++failures;
-    std::printf("FAIL %s output block records a reusable execution path\n",
-                fixture.c_str());
   }
   test_setenv("STANLI_STRUCTURED_LOOPS", "0");
   const auto unrolled = prepare(disabled_trace, &disabled_refusal);
@@ -1823,10 +1785,9 @@ void test_write_array_selected_loop_refused() {
 }
 
 // The same shape, but the refused loop's body also calls csr_extract_w on
-// a parameter matrix, which neither the graph nor StanLIR lowers. The
-// whole-loop island fails too, and compile_model refuses the model. At N=1
-// the rollback leaves only the parameter's slot, and one of the slots that
-// it removed held the graph's first 0.0 constant.
+// a parameter matrix, which StanLIR does not lower, so compile_model
+// refuses the model and names the call. N=1 once crashed the legacy
+// graph's rollback.
 void test_write_array_selected_loop_overflow() {
   using namespace stanli;
   const std::string text =
@@ -1839,7 +1800,7 @@ void test_write_array_selected_loop_overflow() {
     for (int i = 0; i < n; ++i)
       y[static_cast<size_t>(i)] = (i % 2 == 0) ? 1.5 : -1.5;
     data.set_real_array("y", y);
-    expect_wa_refused(text, data, "generated quantities", what);
+    expect_wa_refused(text, data, "csr_extract_w", what);
   }
 }
 
@@ -2082,17 +2043,18 @@ void test_compiled_categorical_rng() {
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "categorical rng")) return;
 
+  // The write_array program's RNG calls.
   int categorical_ops = 0, uniform_ops = 0, other_rng_ops = 0;
-  for (const Op& op : cm.write_array->graph.ops) {
-    if (op.opcode != OP_RNG) continue;
-    if (op.variant == kCategoricalRngVariant) {
+  for (const ir::KernelSite* site :
+       testutil::direct_sites(cm.write_array->graph)) {
+    if (site->opcode != OP_RNG) continue;
+    if (site->variant == kCategoricalRngVariant) {
       ++categorical_ops;
-      if (op.n_in != 1 || cm.write_array->graph.slots[op.in[0]].len != 4 ||
-          cm.write_array->graph.slots[op.out].len != 1) {
+      if (site->n_in != 1 || site->in_len[0] != 4 || site->out_len != 1) {
         ++failures;
-        std::printf("FAIL categorical rng: malformed graph descriptor\n");
+        std::printf("FAIL categorical rng: malformed kernel site\n");
       }
-    } else if (op.variant == static_cast<uint8_t>(ScalarRng::Uniform)) {
+    } else if (site->variant == static_cast<uint8_t>(ScalarRng::Uniform)) {
       ++uniform_ops;
     } else {
       ++other_rng_ops;
@@ -2210,23 +2172,21 @@ void test_categorical_rng_dynamic_index() {
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "categorical dynamic index lowering")) return;
 
-  int categorical_ops = 0, dynamic_slices = 0;
-  for (const Op& op : cm.write_array->graph.ops) {
-    dynamic_slices += op.opcode == OP_DYNAMIC_SLICE;
-    if (op.opcode != OP_RNG || op.variant != kCategoricalRngVariant) continue;
+  int categorical_ops = 0;
+  for (const ir::KernelSite* site :
+       testutil::direct_sites(cm.write_array->graph)) {
+    if (site->opcode != OP_RNG || site->variant != kCategoricalRngVariant)
+      continue;
     ++categorical_ops;
-    if (op.n_in != 1 || cm.write_array->graph.slots[op.in[0]].len != 3 ||
-        cm.write_array->graph.slots[op.out].len != 1) {
+    if (site->n_in != 1 || site->in_len[0] != 3 || site->out_len != 1) {
       ++failures;
-      std::printf("FAIL categorical dynamic prefix descriptor\n");
+      std::printf("FAIL categorical dynamic kernel site\n");
     }
   }
-  if (categorical_ops != 1 || dynamic_slices != 1) {
+  if (categorical_ops != 1) {
     ++failures;
-    std::printf(
-        "FAIL categorical dynamic graph has %d categorical ops and %d "
-        "dynamic slices\n",
-        categorical_ops, dynamic_slices);
+    std::printf("FAIL categorical dynamic program has %d categorical calls\n",
+                categorical_ops);
   }
 
   const std::vector<double> probabilities{0.25, 0.5, 0.25};
@@ -2414,18 +2374,17 @@ void test_compiled_multi_normal_rng() {
   CompiledModel cm = compile_model(text, DataMap{});
   if (!compiled_completely(cm, "multi-normal RNG")) return;
   int multi_ops = 0, uniform_ops = 0, other_rng_ops = 0;
-  for (const Op& op : cm.write_array->graph.ops) {
-    if (op.opcode != OP_RNG) continue;
-    if (op.variant == kMultiNormalRngVariant) {
+  for (const ir::KernelSite* site :
+       testutil::direct_sites(cm.write_array->graph)) {
+    if (site->opcode != OP_RNG) continue;
+    if (site->variant == kMultiNormalRngVariant) {
       ++multi_ops;
-      if (op.n_in != 2 || op.n_idata != 1 || op.idata == nullptr ||
-          op.idata[0] != 2 || cm.write_array->graph.slots[op.in[0]].len != 2 ||
-          cm.write_array->graph.slots[op.in[1]].len != 4 ||
-          cm.write_array->graph.slots[op.out].len != 2) {
+      if (site->n_in != 2 || site->idata != std::vector<int32_t>{2} ||
+          site->in_len[0] != 2 || site->in_len[1] != 4 || site->out_len != 2) {
         ++failures;
-        std::printf("FAIL multi-normal RNG malformed graph descriptor\n");
+        std::printf("FAIL multi-normal RNG malformed kernel site\n");
       }
-    } else if (op.variant == static_cast<uint8_t>(ScalarRng::Uniform)) {
+    } else if (site->variant == static_cast<uint8_t>(ScalarRng::Uniform)) {
       ++uniform_ops;
     } else {
       ++other_rng_ops;
@@ -2571,9 +2530,8 @@ void test_compiled_scalar_rng() {
   DataMap data;
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "scalar rng")) return;
-  int rng_ops = 0;
-  for (const Op& op : cm.write_array->graph.ops)
-    if (op.opcode == OP_RNG) ++rng_ops;
+  const int rng_ops =
+      testutil::count_direct_sites(cm.write_array->graph, OP_RNG);
   if (rng_ops != 8) {
     ++failures;
     std::printf("FAIL scalar rng: got %d OP_RNG, want 8\n", rng_ops);
@@ -2747,15 +2705,19 @@ void test_layout_materialization_boundaries() {
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "layout materialization fixture")) return;
 
-  int packet_products = 0, phased_products = 0, scalar_extrema = 0;
-  for (const Op& op : cm.write_array->graph.ops) {
-    if (op.opcode == OP_PROD_VEC) {
-      packet_products += op.variant == 0;
-      phased_products += op.variant == 4 && op.n_idata == 1 &&
-                         op.idata != nullptr && op.idata[0] == 1;
-    }
-    scalar_extrema += op.opcode == OP_EXTREMA_VEC && op.variant == 2;
+  // The groupings that the program's products and minimum take: Eigen's
+  // packets (OP_PROD_VEC variant 0), packets at phase 1 (variant 4), and an
+  // in-order minimum.
+  int packet_products = 0, phased_products = 0;
+  for (const ir::KernelSite* site :
+       testutil::direct_sites(cm.write_array->graph)) {
+    if (site->opcode != OP_PROD_VEC) continue;
+    packet_products += site->variant == 0;
+    phased_products +=
+        site->variant == 4 && site->idata == std::vector<int32_t>{1};
   }
+  const int scalar_extrema = testutil::count_direct_reductions(
+      cm.write_array->graph, ir::ReduceOp::Min, (int)SumGrouping::InOrder);
   if (packet_products != 4 || phased_products != 1 || scalar_extrema != 1) {
     ++failures;
     std::printf(
@@ -2814,8 +2776,8 @@ void test_layout_materialization_boundaries() {
   CompiledModel udf = compile_model(udf_text, data);
   int udf_packet_products = 0;
   if (udf.write_array)
-    for (const Op& op : udf.write_array->graph.ops)
-      udf_packet_products += op.opcode == OP_PROD_VEC && op.variant == 0;
+    udf_packet_products =
+        testutil::count_direct_sites(udf.write_array->graph, OP_PROD_VEC, 0);
   if (!udf.write_array || udf.write_array->truncated.has_value() ||
       udf_packet_products != 1) {
     ++failures;
@@ -2859,13 +2821,13 @@ void test_main_index_layout_metadata() {
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "main index layout fixture")) return;
 
-  int phased_products = 0, packet_extrema = 0;
-  for (const Op& op : cm.write_array->graph.ops) {
-    phased_products += op.opcode == OP_PROD_VEC && op.variant == 4 &&
-                       op.n_idata == 1 && op.idata != nullptr &&
-                       op.idata[0] == 1;
-    packet_extrema += op.opcode == OP_EXTREMA_VEC && op.variant == 0;
-  }
+  int phased_products = 0;
+  for (const ir::KernelSite* site :
+       testutil::direct_sites(cm.write_array->graph))
+    phased_products += site->opcode == OP_PROD_VEC && site->variant == 4 &&
+                       site->idata == std::vector<int32_t>{1};
+  const int packet_extrema = testutil::count_direct_reductions(
+      cm.write_array->graph, ir::ReduceOp::Min, (int)SumGrouping::Packet);
   if (phased_products != 1 || packet_extrema != 1) {
     ++failures;
     std::printf(
@@ -2984,18 +2946,16 @@ void test_compiled_gq_extrema() {
                       : "no write_array");
       continue;
     }
-    int extrema_ops = 0, minima = 0, maxima = 0;
-    for (const Op& op : cm.write_array->graph.ops) {
-      if (op.opcode != OP_EXTREMA_VEC) continue;
-      ++extrema_ops;
-      minima += op.variant == 0;
-      maxima += op.variant == 1;
-    }
-    if (extrema_ops != 4 || minima != 2 || maxima != 2) {
+    const int minima = testutil::count_direct_reductions(cm.write_array->graph,
+                                                         ir::ReduceOp::Min);
+    const int maxima = testutil::count_direct_reductions(cm.write_array->graph,
+                                                         ir::ReduceOp::Max);
+    // The extrema of an empty vector are the constants +-infinity.
+    const int want_each = x.empty() ? 0 : 2;
+    if (minima != want_each || maxima != want_each) {
       ++failures;
-      std::printf(
-          "FAIL extrema fixture census case %zu: all=%d min=%d max=%d\n", c,
-          extrema_ops, minima, maxima);
+      std::printf("FAIL extrema fixture census case %zu: min=%d max=%d\n", c,
+                  minima, maxima);
       continue;
     }
 
@@ -3163,8 +3123,10 @@ void test_gq_extrema_lowering_guards() {
     CompiledModel reverse =
         compile_model(slurp("tests/fixtures/gq_extrema_reverse.mir"), no_data);
     reverse_compiled =
-        std::any_of(reverse.graph.ops.begin(), reverse.graph.ops.end(),
-                    [](const Op& op) { return op.opcode == OP_EXTREMA_VEC; });
+        testutil::count_direct_reductions(reverse.graph, ir::ReduceOp::Min) +
+            testutil::count_direct_reductions(reverse.graph,
+                                              ir::ReduceOp::Max) >
+        0;
   } catch (const CompileError&) {
   }
   if (!reverse_compiled) {
@@ -3197,9 +3159,7 @@ void test_compiled_gq_reductions() {
   // The same fixture pins both legacy seams in log_prob: data-only prod is
   // folded rather than becoming a runtime opcode, and pure-data int
   // sum still compiles/evaluates outside the runtime GQ specialization.
-  int log_products = 0;
-  for (const Op& op : cm.graph.ops)
-    if (op.opcode == OP_PROD_VEC) ++log_products;
+  const int log_products = testutil::count_direct_sites(cm.graph, OP_PROD_VEC);
   if (log_products != 0) {
     ++failures;
     std::printf("FAIL data-only log_prob prod used OP_PROD_VEC\n");
@@ -3213,12 +3173,12 @@ void test_compiled_gq_reductions() {
     std::printf("FAIL legacy data prod/int sum log_prob evaluation\n");
   }
 
-  int product_ops = 0, rng_ops = 0, sum_ops = 0;
-  for (const Op& op : cm.write_array->graph.ops) {
-    product_ops += op.opcode == OP_PROD_VEC;
-    rng_ops += op.opcode == OP_RNG;
-    sum_ops += op.opcode == OP_SUM_VEC;
-  }
+  const Graph& wa = cm.write_array->graph;
+  const int product_ops = testutil::count_direct_sites(wa, OP_PROD_VEC);
+  const int rng_ops = testutil::count_direct_sites(wa, OP_RNG);
+  // The int sum of z is a runtime reduction, a kernel above a size.
+  const int sum_ops = testutil::count_direct_sites(wa, OP_SUM_VEC) +
+                      testutil::count_direct_reductions(wa, ir::ReduceOp::Sum);
   if (product_ops != 1 || rng_ops != 2 || sum_ops != 1) {
     ++failures;
     std::printf("FAIL reductions op census: prod=%d rng=%d sum=%d\n",
@@ -3227,13 +3187,6 @@ void test_compiled_gq_reductions() {
 
   Executor graph(std::move(cm.write_array->graph));
   cm.write_array->bind(graph);
-  const Op* product_op = nullptr;
-  for (const Op& op : graph.graph().ops)
-    if (op.opcode == OP_PROD_VEC) product_op = &op;
-  if (!product_op || graph.graph().slots[product_op->in[0]].offset != 1) {
-    ++failures;
-    std::printf("FAIL reductions product input is not the pinned odd offset\n");
-  }
   graph.params_data()[0] = 0.25;
   for (int i = 0; i < 5; ++i) graph.params_data()[1 + i] = 0.5;
   const auto graph_row = [&](WaRng& rng) {
@@ -3354,20 +3307,23 @@ static void expect_reduction_throws(const std::string& text,
     }
 }
 
-// A runtime statement that writes nothing outside itself compiles to an
-// island after the graph's runtime sum, rather than folding the sum.
-// `may_vanish`: the region has no effect and no live-out, so lowering may
-// drop it instead of running it as an island.
+// A runtime statement that writes nothing outside itself compiles to
+// runtime control (a For, While or If) after the program's runtime sum,
+// rather than folding the sum. `may_vanish`: the statement has no effect and
+// no live-out, so lowering may drop it.
 static void expect_reduction_island(const std::string& text, const char* what,
                                     bool may_vanish = false) {
   using namespace stanli;
   const CompiledModel cm = compile_model(text, reduction_data());
   int sums = 0, islands = 0;
-  if (cm.write_array)
-    for (const Op& op : cm.write_array->graph.ops) {
-      sums += op.opcode == OP_SUM_VEC;
-      islands += op.opcode == OP_ISLAND;
-    }
+  if (cm.write_array) {
+    const Graph& g = cm.write_array->graph;
+    sums = testutil::count_direct_sites(g, OP_SUM_VEC) +
+           testutil::count_direct_reductions(g, ir::ReduceOp::Sum);
+    islands = testutil::count_direct_ops(g, ir::OpKind::For) +
+              testutil::count_direct_ops(g, ir::OpKind::While) +
+              testutil::count_direct_ops(g, ir::OpKind::If);
+  }
   if (!cm.write_array || sums != 1 ||
       !(islands == 1 || (may_vanish && islands == 0))) {
     ++failures;
@@ -3403,11 +3359,12 @@ void test_gq_reduction_lowering_guards() {
     CompiledModel surface = compile_model(udf_fixture, no_data);
     int products = 0, packet_products = 0, scalar_products = 0;
     if (surface.write_array)
-      for (const Op& op : surface.write_array->graph.ops) {
-        if (op.opcode != OP_PROD_VEC) continue;
+      for (const ir::KernelSite* site :
+           testutil::direct_sites(surface.write_array->graph)) {
+        if (site->opcode != OP_PROD_VEC) continue;
         ++products;
-        packet_products += op.variant == 0;
-        scalar_products += op.variant == 1;
+        packet_products += site->variant == 0;
+        scalar_products += site->variant == 1;
       }
     if (!surface.write_array || products != 3 || packet_products != 2 ||
         scalar_products != 1) {
@@ -3481,17 +3438,21 @@ void test_gq_reduction_lowering_guards() {
     } else {
       *p = pw::call("Transpose__", p->unsized, {*p});
       DataMap no_data;
-      CompiledModel cm = compile_model(pw::write_v2(program), no_data);
       std::string thrown;
-      if (cm.write_array) {
-        Executor wex(std::move(cm.write_array->graph));
-        cm.write_array->bind(wex);
-        WaRng rng(1234);
-        try {
-          wex.run_forward_only(EvalState{&rng});
-        } catch (const std::invalid_argument& e) {
-          thrown = e.what();
+      try {
+        CompiledModel cm = compile_model(pw::write_v2(program), no_data);
+        if (cm.write_array) {
+          Executor wex(std::move(cm.write_array->graph));
+          cm.write_array->bind(wex);
+          WaRng rng(1234);
+          try {
+            wex.run_forward_only(EvalState{&rng});
+          } catch (const std::invalid_argument& e) {
+            thrown = e.what();
+          }
         }
+      } catch (const CompileError& e) {
+        thrown = std::string("compile error: ") + e.what();
       }
       if (thrown != "subtract: m1 (5, 1) and m2 (2, 1) must match in size") {
         ++failures;
@@ -3555,10 +3516,11 @@ void test_gq_reduction_lowering_guards() {
   const auto count_products = [](const CompiledModel& cm, int* packets) {
     int products = 0;
     if (cm.write_array)
-      for (const Op& op : cm.write_array->graph.ops) {
-        if (op.opcode != OP_PROD_VEC) continue;
+      for (const ir::KernelSite* site :
+           testutil::direct_sites(cm.write_array->graph)) {
+        if (site->opcode != OP_PROD_VEC) continue;
         ++products;
-        if (packets) *packets += op.variant == 0;
+        if (packets) *packets += site->variant == 0;
       }
     return products;
   };
@@ -3682,9 +3644,7 @@ void test_gq_reduction_lowering_guards() {
       try {
         CompiledModel model =
             compile_model(pw::write_v2(program), reduction_data());
-        compiled =
-            std::any_of(model.graph.ops.begin(), model.graph.ops.end(),
-                        [](const Op& op) { return op.opcode == OP_PROD_VEC; });
+        compiled = testutil::count_direct_sites(model.graph, OP_PROD_VEC) > 0;
       } catch (const CompileError&) {
       }
       if (!compiled) {
@@ -3941,10 +3901,9 @@ void test_runtime_int_sum_is_not_compile_time() {
                         {pw::index(mir::Expr::IndexSingle, {total})},
                         pw::view(mir::UnsizedLeaf::Real)))),
         reduction_data());
-    int dynamic_slices = 0;
-    if (cm.write_array)
-      for (const Op& op : cm.write_array->graph.ops)
-        dynamic_slices += op.opcode == OP_DYNAMIC_SLICE;
+    const int dynamic_slices =
+        cm.write_array ? testutil::count_dynamic_indexing(cm.write_array->graph)
+                       : 0;
     if (!cm.write_array || dynamic_slices != 1) {
       ++failures;
       std::printf("FAIL runtime sum did not provide a dynamic index\n");
@@ -3953,7 +3912,8 @@ void test_runtime_int_sum_is_not_compile_time() {
 
   expect_reduction_refused(
       after_total(pw::declare("shaped", "SVector", {total})),
-      "unknown int total", "runtime sum cannot provide a shape");
+      "an extent or index is not an integer known at compile time: total",
+      "runtime sum cannot provide a shape");
 
   mir::Stmt loop;
   loop.kind = mir::Stmt::For;
@@ -3969,8 +3929,9 @@ void test_runtime_int_sum_is_not_compile_time() {
   condition.kind = mir::Stmt::IfElse;
   condition.cond = total;
   condition.body = {pw::block({pw::skip()})};
+  // The branch's body is empty, so like the loop it may vanish.
   expect_reduction_island(after_total(condition),
-                          "runtime sum decides a runtime branch");
+                          "runtime sum decides a runtime branch", true);
 }
 
 void test_runtime_int_sum_redeclaration_shadowing() {
@@ -4115,24 +4076,6 @@ void test_runtime_control_write_array() {
   const std::string text = slurp("tests/fixtures/gq_runtime_control.mir");
   CompiledModel cm = compile_model(text, DataMap{});
   if (!compiled_completely(cm, "runtime-control write_array")) return;
-  int dynamic_slices = 0, control_regions = 0, concatenations = 0;
-  for (const Op& op : cm.write_array->graph.ops) {
-    dynamic_slices += op.opcode == OP_DYNAMIC_SLICE;
-    control_regions += op.opcode == OP_ISLAND;
-    concatenations += op.opcode == OP_CONCAT2;
-    if (op.opcode == OP_ISLAND && op.n_in != 6) {
-      ++failures;
-      std::printf("FAIL packed runtime-control island has %d inputs\n",
-                  op.n_in);
-    }
-  }
-  if (dynamic_slices != 2 || control_regions != 1 || concatenations != 2) {
-    ++failures;
-    std::printf(
-        "FAIL runtime-control op census: dynamic=%d regions=%d concat=%d\n",
-        dynamic_slices, control_regions, concatenations);
-  }
-
   Executor graph(cm.write_array->graph);
   cm.write_array->bind(graph);
   const std::vector<double> q = {

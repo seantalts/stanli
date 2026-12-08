@@ -1,5 +1,6 @@
 #include "expect.hpp"
 #include "env_helpers.hpp"
+#include "stanlir_census.hpp"
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/optable.hpp>
@@ -17,9 +18,12 @@ namespace {
 
 using namespace stanli;
 
+// Kernel calls of the log density's StanLIR program. A call inside a loop
+// runs once per trip, so the Bernoulli calls are counted apart there.
 struct Run {
   size_t ops = 0;
   int bernoulli = 0;
+  int bernoulli_in_loops = 0;
   int normal = 0;
   int quadratic = 0;
   double lp = 0;
@@ -27,9 +31,8 @@ struct Run {
 };
 
 int count_opcode(const Graph& g, uint16_t opcode) {
-  int n = 0;
-  for (const Op& op : g.ops) n += op.opcode == opcode;
-  return n;
+  const testutil::CallCount c = testutil::count_direct_calls(g, opcode);
+  return c.outside + c.inside;
 }
 
 Run run(const std::string& name, const CompileOptions& options) {
@@ -37,8 +40,11 @@ Run run(const std::string& name, const CompileOptions& options) {
   const DataMap data = DataMap::from_json(slurp(stem + ".json"));
   CompiledModel cm = compile_model(slurp(stem + ".mir"), data, 1, options);
   Run r;
-  r.ops = cm.graph.ops.size();
-  r.bernoulli = count_opcode(cm.graph, OP_BERNOULLI_LPMF);
+  r.ops = testutil::direct_ops(cm.graph).size();
+  const testutil::CallCount bernoulli =
+      testutil::count_direct_calls(cm.graph, OP_BERNOULLI_LPMF);
+  r.bernoulli = bernoulli.outside;
+  r.bernoulli_in_loops = bernoulli.inside;
   r.normal = count_opcode(cm.graph, OP_NORMAL_LPDF);
   r.quadratic = count_opcode(cm.graph, OP_LINEAR_GAUSSIAN_LPDF);
   Executor ex(std::move(cm.graph));
@@ -76,9 +82,12 @@ void test_active_duplicates_merge() {
   const Run fast = run("fast_math_cse", on);
   expect_true("default options match explicit false", same_bits(base, slow));
   // Every duplicate here ends at the target, so default merges them too
-  // (cse.cpp); test_cse covers the duplicates only fast mode merges.
-  expect_true("default merges Bernoulli duplicates", slow.bernoulli == 2);
-  expect_true("fast merges Bernoulli duplicates", fast.bernoulli == 2);
+  // (cse.cpp); test_cse covers the duplicates only fast mode merges. The
+  // twelve observations need two Bernoulli evaluations, not one per trip.
+  expect_true("default merges Bernoulli duplicates",
+              slow.bernoulli == 2 && slow.bernoulli_in_loops == 0);
+  expect_true("fast merges Bernoulli duplicates",
+              fast.bernoulli == 2 && fast.bernoulli_in_loops == 0);
   expect_true("fast graph is no larger", fast.ops <= slow.ops);
   expect_true("fast cse gradient matches default", close(fast, slow));
 }

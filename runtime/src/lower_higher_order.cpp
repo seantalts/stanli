@@ -1426,6 +1426,23 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
   const int64_t N = call->legacy ? (int64_t)spec->ts.size() : ts.view.len;
   if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
     c.refuse(e.name + ": result is too large");
+  if (S == 0 || N == 0) {
+    // Stan Math's check_nonzero_size, which the solver runs before it
+    // integrates, naming the function that the model called. The result
+    // has no values, so no kernel runs to raise it.
+    MessageSpec reject;
+    reject.chunks = {e.name + ": " + (S == 0 ? "initial state" : "times") +
+                     " has size 0, but must have a non-zero size"};
+    reject.error = MessageError::InvalidArgument;
+    c.builder().message(ir::OpKind::Reject, reject, {});
+    out->view.kind = ViewKind::Array;
+    out->view.len = 0;
+    out->view.dims = {N, S};
+    out->view.leaf = call->legacy ? ViewKind::Flat : ViewKind::Vector;
+    out->known = true;
+    out->kv.clear();
+    return true;
+  }
 
   ir::RegionValue theta, controls;
   const bool runtime_controls =
@@ -1476,6 +1493,13 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
   if (!spec->prog)
     refuse_callback("the ODE right-hand side " + spec->rhs_name,
                     spec->prog_why);
+  // The generated derivative program, as emit_ode attaches it.
+  if (spec->solver == OdeSpec::RK45 || spec->solver == OdeSpec::CKRK ||
+      spec->solver == OdeSpec::BDF || spec->solver == OdeSpec::ADAMS) {
+    spec->direct_rk = direct_callback_program(*spec, &spec->direct_rk_why);
+    spec->direct_rk_enabled =
+        spec->direct_rk && !debug_env("STANLI_NO_ODE_DIRECT_RK");
+  }
 
   ir::OuterValue result;
   result.kind = ViewKind::Array;

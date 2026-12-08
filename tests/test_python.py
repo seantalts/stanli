@@ -2542,7 +2542,7 @@ def test_interpreter_note_is_one_runtime_warning():
 def test_construction_errors_raise_runtime_error():
     lp_error = (FIXTURES / "wapar_lp_error.stan").read_text()
     _, error, notes = _build_and_warn(lp_error, None)
-    assert error is not None and "append_row column mismatch" in error, error
+    assert error is not None and "log_prob cannot be compiled: an extent or index is not an integer known at compile time" in error, error
     assert notes == []
     fallback = (FIXTURES / "wapar_wa_fallback.stan").read_text()
     with mock.patch.dict(os.environ, {"STANLI_NO_INTERPRETER": "1"}):

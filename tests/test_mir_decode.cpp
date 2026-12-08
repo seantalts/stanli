@@ -421,6 +421,28 @@ bool expect_error(const std::string& text, const std::string& needle,
   return false;
 }
 
+// The program compiles, and its first gradient throws `needle`, as
+// CmdStan's log_prob does when the statement runs.
+bool expect_eval_error(const std::string& text, const std::string& needle,
+                       const std::string& what) {
+  try {
+    DataMap data;
+    CompiledModel model = compile_model(text, data);
+    Executor executor(std::move(model.graph));
+    model.bind(executor);
+    std::fill_n(executor.params_data(), executor.n_params(), 0.25);
+    std::vector<double> gradient(static_cast<size_t>(executor.n_params()));
+    (void)executor.gradient(gradient.data());
+  } catch (const std::exception& error) {
+    const bool found =
+        std::string(error.what()).find(needle) != std::string::npos;
+    check(found, what + " diagnostic: " + error.what());
+    return true;
+  }
+  check(false, what + " was accepted");
+  return false;
+}
+
 bool expect_compile_error(const std::string& text, const std::string& needle,
                           const std::string& what) {
   try {
@@ -697,8 +719,10 @@ void check_full_span_assignment_lowering() {
         };
     check(shorten(mismatch.log_prob),
           "full-span mismatch fixture found its assignment");
-    expect_compile_error(write_v2(mismatch), "assignment width mismatch for x",
-                         "full-span row-vector width mismatch");
+    expect_eval_error(write_v2(mismatch),
+                      "vector[omni] assign: assigning variable x (4) and right "
+                      "hand side (3) must match in size",
+                      "full-span row-vector width mismatch");
 
     mir::Program wrong_view = decoded.second;
     std::function<bool(std::vector<mir::Stmt>&)> reorient =

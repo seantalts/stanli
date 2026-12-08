@@ -594,11 +594,7 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     hash.add(&fast, 1);
     if (m->cm.transformed_data_draws) hash.add(&seed, sizeof seed);
     m->resume_hash = hash.h;
-    m->reduce_sum_count =
-        (int)std::count_if(m->cm.graph.ops.begin(), m->cm.graph.ops.end(),
-                           [](const stanli::Op& op) {
-                             return op.opcode == stanli::OP_REDUCE_SUM;
-                           });
+    m->reduce_sum_count = (int)m->cm.reduce_sum_chunks.size();
     m->reduce_sum_fallbacks.assign(m->cm.reduce_sum_fallbacks.begin(),
                                    m->cm.reduce_sum_fallbacks.end());
     m->ex = std::make_unique<stanli::Executor>(std::move(m->cm.graph));

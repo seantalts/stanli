@@ -2,6 +2,7 @@
 #include <stanli/dense_blas.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_parfor.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <algorithm>
 #include <stdexcept>
 
@@ -35,6 +36,10 @@ struct ReductionState : KernelState {
   };
   struct Child {
     std::unique_ptr<Executor> executor;
+    // A StanLIR child: its runner and flat input. Bindings then point into
+    // `input`, and `gradient` holds d(partial sum)/d(input).
+    std::unique_ptr<ir::StanLirRunner> runner;
+    std::vector<double> input;
     std::vector<Binding> bindings;
     std::vector<double> gradient;
     double value = 0;
@@ -55,6 +60,10 @@ struct ReductionState : KernelState {
     std::call_once(spec.prototypes_built, [&] {
       std::vector<std::unique_ptr<Executor>> built;
       for (const auto& program : spec.children) {
+        if (program.program) {
+          built.push_back(nullptr);
+          continue;
+        }
         std::vector<Executor::Borrow> borrows;
         for (const auto& view : program.shared) {
           if (view.slot < 0 ||
@@ -78,6 +87,10 @@ struct ReductionState : KernelState {
     });
     for (size_t c = 0; c < spec.children.size(); ++c) {
       const auto& program = spec.children[c];
+      if (program.program) {
+        children.push_back(program_child(program, op, slots));
+        continue;
+      }
       Child child;
       // Writing an import into a data slot (value_ptr below) detaches this
       // copy's data from the prototype's, so chains never share a write.
@@ -135,9 +148,46 @@ struct ReductionState : KernelState {
       partials[size_t(k)].assign(size_t(slots[op.in[k]].len), 0.0);
     }
   }
+  // The runner of a StanLIR child, its windows as bindings.
+  static Child program_child(const ReduceSumSpec::Child& program, const Op& op,
+                             const Slot* slots) {
+    Child child;
+    const ir::StanLirProgram& p = *program.program;
+    if (p.n_outputs() != 1 || p.has_target)
+      throw std::logic_error("reduction child must return a scalar");
+    child.runner = std::make_unique<ir::StanLirRunner>(program.program);
+    child.input.assign(size_t(p.n_inputs()), 0.0);
+    child.gradient.assign(child.input.size(), 0.0);
+    for (const auto& w : program.windows) {
+      if (w.input < 0 || w.input >= op.n_in || w.offset < 0 || w.len < 0 ||
+          w.at < 0 || w.offset > slots[op.in[w.input]].len ||
+          w.len > slots[op.in[w.input]].len - w.offset ||
+          w.at > int64_t(child.input.size()) ||
+          w.len > int64_t(child.input.size()) - w.at)
+        throw std::logic_error("invalid reduction window");
+      child.bindings.push_back({child.input.data() + w.at, -1, w.input,
+                                w.offset, w.len, w.active ? w.at : -1, nullptr,
+                                false});
+    }
+    return child;
+  }
   static void forward_job(void* state, size_t i) {
     auto& self = *static_cast<ReductionState*>(state);
     auto& child = self.children[i];
+    if (child.runner) {
+      for (const auto& in : child.bindings)
+        std::copy_n(self.context->in[in.input].data + in.offset, in.len,
+                    in.value);
+      if (self.values_only) {
+        child.runner->forward_values(child.input.data(), &child.value);
+        return;
+      }
+      // As below: the chunk's unit-seed gradient while it is in cache.
+      child.runner->forward(child.input.data(), &child.value);
+      const double one = 1.0;
+      child.runner->reverse(&one, 0.0, child.gradient.data());
+      return;
+    }
     for (auto& in : child.bindings) {
       if (!in.len) continue;
       const double* src = self.context->in[in.input].data + in.offset;

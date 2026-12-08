@@ -801,6 +801,11 @@ class InterpRunner {
 
   IrFrame& frame() { return frame_; }
   const EvalState& eval_state() const { return eval_; }
+  // The chain's reduce_sum team, which an OP_REDUCE_SUM site runs its
+  // children on (null: the calling thread alone).
+  void set_reduce_context(ReduceExecutionContext* context) {
+    eval_.reduce = context;
+  }
   // Runs every function through `code` from now on: its generated code
   // where it has an entry, the interpreter otherwise. Both give the same
   // bits. `code` must have been compiled from this runner's module; null

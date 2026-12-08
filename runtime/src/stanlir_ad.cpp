@@ -699,6 +699,24 @@ void compute_activity(Module& m, uint32_t fn_idx) {
     flags = (uint8_t)(flags & ~kNeedsAdjoint);
     if (from_param[v] && to_sink[v]) flags |= kNeedsAdjoint;
   }
+  // A kernel's pullback reads the adjoint of every output it has: when one
+  // output of a multi-output kernel receives an adjoint (the Jacobian of
+  // `lower_bound_jacobian`, say) and another does not (its value, unused),
+  // the other still gets a cell, which stays zero.
+  for (uint32_t oi : info.ops) {
+    const Op& op = m.ops[oi];
+    if (op.kind != OpKind::CallKernel || op.n_out < 2 ||
+        m.sites[op.aux].backward == nullptr)
+      continue;
+    bool any = false;
+    for (int k = 0; k < op.n_out; ++k)
+      any = any || m.type(m.out(op, k)).has(kNeedsAdjoint);
+    if (!any) continue;
+    for (int k = 0; k < op.n_out; ++k) {
+      const ValueId y = m.out(op, k);
+      if (is_f64(m, y) && from_param[y.v]) m.types[y.v].flags |= kNeedsAdjoint;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

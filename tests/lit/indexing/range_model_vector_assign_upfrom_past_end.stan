@@ -1,5 +1,5 @@
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: COMPILE_FAIL vector[min] assign: accessing element out of range. index 4 out of range; expecting index to be between 1 and 3
+// STANLI-LIT-EXPECT: EVAL_FAIL vector[min] assign: accessing element out of range. index 4 out of range; expecting index to be between 1 and 3
 // STANLI-LIT-DATA: {"N": 3, "y": [0.4, -1.1, 0.7]}
 data {
   int N;

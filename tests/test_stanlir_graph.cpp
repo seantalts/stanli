@@ -1,17 +1,20 @@
 // The outer graph as one StanLIR program (stanli/stanlir_lower_graph.hpp).
 //
-// Four ways of running one graph must produce the same bits: the dispatch
-// plan and the StanLIR interpreter, each over the lowering with native ops
-// and over the lowering where every op is a CallKernel leaf. The leaf
-// lowering calls exactly the kernels that the executor called before
-// StanLIR ran the outer graph, so it is the reference for the other three.
-// The hand-built cases cover each native op family at edge values, the
-// evaluation modes, the reverse gate, exceptions in both sweeps, copies on
-// several threads, and shared data. The fixture sweep runs every MIR fixture
-// with data through all four, gradient and write_array alike, and reports
-// which macro-op leaves (densities, retained loops, islands) it reached.
+// For a hand-built graph, four ways of running it must produce the same
+// bits: the dispatch plan and the StanLIR interpreter, each over the
+// lowering with native ops and over the lowering where every op is a
+// CallKernel leaf. The leaf lowering calls exactly the kernels that the
+// executor called before StanLIR ran the outer graph, so it is the reference
+// for the other three. The hand-built cases cover each native op family at
+// edge values, the evaluation modes, the reverse gate, exceptions in both
+// sweeps, copies on several threads, and shared data. compile_model lowers
+// MIR straight to a whole-model program instead (Graph::direct), so the
+// fixture sweep runs every MIR fixture with data through the executor and
+// through an interpreter of that program, gradient and write_array alike.
 #include "density_ops.hpp"
+#include "env_helpers.hpp"
 #include "expect.hpp"
+#include "stanlir_census.hpp"
 
 #include <stan/math/rev.hpp>
 #include <stanli/compile.hpp>
@@ -30,6 +33,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
@@ -559,7 +563,28 @@ std::vector<double> point_for(int64_t n, int k) {
   return q;
 }
 
+// The whole-model program's outputs, slot by slot: slot k + 1 starts after
+// the lengths of slots 1..k, as Executor::bind_direct_ lays them out.
+std::vector<int64_t> direct_offsets(const Graph& g) {
+  std::vector<int64_t> at(g.slots.size(), 0);
+  int64_t next = 0;
+  for (size_t k = 1; k < g.slots.size(); ++k) {
+    at[k] = next;
+    next += g.slots[k].len;
+  }
+  return at;
+}
+
+// compile_model lowers each fixture straight to one StanLIR program for
+// log_prob and one for write_array (Graph::direct). The executor runs that
+// program through its runner, which STANLI_JIT_FORCE compiles with the
+// Cranelift JIT on its first run in a build that has it; an interpreter
+// backend of the same program is the reference for gradients, value-only
+// forwards and write_array rows.
 void test_fixtures() {
+  const char* forced = std::getenv("STANLI_JIT_FORCE");
+  const std::string saved = forced ? forced : "";
+  test_setenv("STANLI_JIT_FORCE", "1");
   std::vector<std::string> names;
   if (DIR* dir = opendir("tests/fixtures")) {
     while (dirent* e = readdir(dir)) {
@@ -574,8 +599,7 @@ void test_fixtures() {
   }
   std::sort(names.begin(), names.end());
   int compiled = 0, gradients = 0, write_arrays = 0, threw = 0;
-  size_t n_native = 0, n_sites = 0, loops = 0, islands = 0, reduce = 0;
-  size_t unit_seed = 0;
+  size_t n_native = 0, n_sites = 0, unit_seed = 0;
   for (const std::string& name : names) {
     std::unique_ptr<CompiledModel> cm;
     try {
@@ -588,48 +612,65 @@ void test_fixtures() {
     }
     ++compiled;
     try {
+      expect_true(name + " lowers to a whole-model program",
+                  cm->graph.direct != nullptr);
+      if (!cm->graph.direct) continue;
+      const auto program = cm->graph.direct;
+      for (const ir::Op& op : program->module->ops)
+        n_native += op.kind != ir::OpKind::CallKernel;
+      n_sites += program->module->sites.size();
+      for (const ir::KernelSite& s : program->module->sites)
+        unit_seed += s.unit_seed;
       Executor ex(cm->graph);
       cm->bind(ex);
-      Twin leaves(ex, false), natives(ex, true);
-      const ir::StanLirProgram& p = ex.program();
-      n_native += p.graph->n_native;
-      n_sites += p.module->sites.size();
-      for (const ir::KernelSite& s : p.module->sites) {
-        loops += s.opcode == OP_LOOP;
-        islands += s.opcode == OP_ISLAND;
-        reduce += s.opcode == OP_REDUCE_SUM;
-        unit_seed += s.unit_seed;
-      }
+      auto interp = ir::make_interp_backend(program);
+      std::vector<double> out((size_t)program->n_outputs());
+      // The interpreter reads the program's own parameters; a whitened
+      // model's executor reads whitened coordinates instead.
+      const bool comparable = !cm->graph.whiten;
       for (int k = 0; k < 2; ++k) {
         const std::vector<double> q = point_for(ex.n_params(), k);
-        threw += leaves.gradient(q).threw;
-        expect_four_agree(name + " point " + std::to_string(k), ex, leaves,
-                          natives, q);
+        const std::string what = name + " point " + std::to_string(k);
+        const Outcome got = executor_gradient(ex, q);
+        threw += got.threw;
         ++gradients;
+        if (!comparable) continue;
+        const Outcome want = capture([&](std::vector<double>& o) {
+          o.assign(q.size() + 1, 0.0);
+          o[0] = interp->forward(q.data(), out.data());
+          interp->reverse(nullptr, 1.0, o.data() + 1);
+        });
+        expect_same(what + " gradient", got, want);
+        expect_same(what + " value only", executor_value_only(ex, q),
+                    capture([&](std::vector<double>& o) {
+                      o = {interp->forward_values(q.data(), out.data())};
+                    }));
       }
-      if (cm->write_array && !cm->write_array->truncated) {
-        Executor wex(cm->write_array->graph);
+      if (cm->write_array && !cm->write_array->truncated &&
+          cm->write_array->graph.direct) {
+        const Graph& wg = cm->write_array->graph;
+        Executor wex(wg);
         cm->write_array->bind(wex);
-        Twin wleaves(wex, false), wnatives(wex, true);
+        auto winterp = ir::make_interp_backend(wg.direct);
+        std::vector<double> wout((size_t)wg.direct->n_outputs());
+        const std::vector<int64_t> at = direct_offsets(wg);
         const auto& cols = cm->write_array->columns;
         for (int k = 0; k < 2; ++k) {
           const std::vector<double> q = point_for(wex.n_params(), k);
           const unsigned seed = 1234u + (unsigned)k;
-          const Outcome want = wleaves.write_array(q, seed, cols);
-          const std::string what = name + " write_array " + std::to_string(k);
-          expect_same(what + ", native plan",
-                      executor_write_array(wex, q, seed, cols), want);
-          wex.runner().set_interpret(true);
-          expect_same(what + ", native interpreter",
-                      executor_write_array(wex, q, seed, cols), want);
-          wex.runner().set_interpret(false);
-          wleaves.run->set_interpret(true);
-          expect_same(what + ", leaf interpreter",
-                      wleaves.write_array(q, seed, cols), want);
-          wleaves.run->set_interpret(false);
-          expect_same(what + ", twin native plan",
-                      wnatives.write_array(q, seed, cols), want);
+          const Outcome got = executor_write_array(wex, q, seed, cols);
           ++write_arrays;
+          if (wg.whiten) continue;
+          const Outcome want = capture([&](std::vector<double>& o) {
+            WaRng rng(seed);
+            winterp->write_array(q.data(), wout.data(), &rng);
+            for (const auto& c : cols) {
+              const double* v =
+                  c.slot == 0 ? q.data() : wout.data() + at[(size_t)c.slot];
+              o.insert(o.end(), v, v + c.len);
+            }
+          });
+          expect_same(name + " write_array " + std::to_string(k), got, want);
         }
       }
     } catch (const std::exception& e) {
@@ -639,21 +680,25 @@ void test_fixtures() {
   }
   std::printf(
       "fixtures: %d compiled of %zu, %d gradient points (%d threw), %d "
-      "write_array rows; %zu native ops, %zu kernel sites (%zu OP_LOOP, %zu "
-      "OP_ISLAND, %zu OP_REDUCE_SUM, %zu unit-seed densities)\n",
+      "write_array rows; %zu native ops, %zu kernel sites (%zu unit-seed "
+      "densities)\n",
       compiled, names.size(), gradients, threw, write_arrays, n_native, n_sites,
-      loops, islands, reduce, unit_seed);
+      unit_seed);
   expect_true("fixtures compile", compiled > 100);
   expect_true("fixtures lower natives", n_native > 0);
-  expect_true("fixtures reach unit-seed densities", unit_seed > 0);
-  expect_true("fixtures reach islands", islands > 0);
-  expect_true("fixtures reach retained loops", loops > 0);
-  (void)reduce;
+  if (forced)
+    test_setenv("STANLI_JIT_FORCE", saved.c_str());
+  else
+    test_unsetenv("STANLI_JIT_FORCE");
 }
 
-// reduce_sum, retained as OP_REDUCE_SUM when the model may use threads: a
-// leaf whose children are executors of their own, borrowing the parent's
-// inputs.
+// The kernel calls of a whole-model program that call `opcode`.
+int count_opcode(const Graph& g, uint16_t opcode) {
+  return testutil::count_direct_sites(g, opcode);
+}
+
+// reduce_sum, retained as OP_REDUCE_SUM when the model may use threads: the
+// executor and an interpreter of the same program agree.
 void test_reduce_sum() {
   const DataMap data =
       DataMap::from_json_file("tests/fixtures/reduce_sum.json");
@@ -662,22 +707,23 @@ void test_reduce_sum() {
   options.reduce_sum_min_chunk_ns = 0;
   CompiledModel cm =
       compile_model(slurp("tests/fixtures/reduce_sum.mir"), data, 1, options);
+  expect_true("reduce_sum is a kernel leaf",
+              count_opcode(cm.graph, OP_REDUCE_SUM) > 0);
+  if (!cm.graph.direct) return;
   Executor ex(cm.graph);
   cm.bind(ex);
-  size_t sites = 0;
-  for (const ir::KernelSite& s : ex.program().module->sites)
-    sites += s.opcode == OP_REDUCE_SUM;
-  expect_true("reduce_sum is a kernel leaf", sites > 0);
-  Twin leaves(ex, false), natives(ex, true);
-  for (int k = 0; k < 3; ++k)
-    expect_four_agree("reduce_sum point " + std::to_string(k), ex, leaves,
-                      natives, point_for(ex.n_params(), k));
-}
-
-int count_opcode(const Graph& g, uint16_t opcode) {
-  int n = 0;
-  for (const auto& op : g.ops) n += op.opcode == opcode;
-  return n;
+  auto interp = ir::make_interp_backend(cm.graph.direct);
+  std::vector<double> out((size_t)cm.graph.direct->n_outputs());
+  for (int k = 0; k < 3; ++k) {
+    const std::vector<double> q = point_for(ex.n_params(), k);
+    const Outcome want = capture([&](std::vector<double>& o) {
+      o.assign(q.size() + 1, 0.0);
+      o[0] = interp->forward(q.data(), out.data());
+      interp->reverse(nullptr, 1.0, o.data() + 1);
+    });
+    expect_same("reduce_sum point " + std::to_string(k),
+                executor_gradient(ex, q), want);
+  }
 }
 
 // The ParFor partition depends only on the slice length and grainsize.

@@ -451,7 +451,9 @@ void test_errors(const std::vector<Fixture>& fixtures) {
   const Fixture* both = find(fixtures, "wapar_both_error");
   if (!lp || !wa || !both) return;
   const int before = live_threads();
-  const std::string lp_message = "append_row column mismatch";
+  const std::string lp_message =
+      "log_prob cannot be compiled: an extent or index is not an integer known "
+      "at compile time";
 
   // log_prob fails; write_array lowers cleanly beside it.
   same_thrown_both_ways(*lp, "log_prob error", lp_message);

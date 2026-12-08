@@ -1598,223 +1598,6 @@ std::string report_request() {
          std::string(runtime_build_id()) + ".";
 }
 
-constexpr uint64_t kParallelWriteArrayMinWork = 1000;
-constexpr uint64_t kParallelWriteArrayMaxDataBytes = uint64_t{64} << 20;
-
-ParallelWriteArray parallel_write_array(const CompileOptions& options) {
-  if (options.parallel_write_array != ParallelWriteArray::Auto)
-    return options.parallel_write_array;
-  const char* v = debug_env("STANLI_PARALLEL_WA");
-  if (!v || !*v || std::string_view(v) == "auto")
-    return ParallelWriteArray::Auto;
-  if (std::string_view(v) == "1" || std::string_view(v) == "force")
-    return ParallelWriteArray::Force;
-  return ParallelWriteArray::Off;
-}
-
-class WriteArrayLowering {
- public:
-  WriteArrayLowering(const DataMap& data, const mir::Program& prog,
-                     bool trace_prep, PassDumper& dumper,
-                     ParallelWriteArray policy, const ProgramBudget& budget)
-      : data_(data),
-        prog_(prog),
-        trace_(trace_prep),
-        dumper_(dumper),
-        policy_(policy),
-        budget_(budget) {}
-
-  void begin(Lowering& log_prob) {
-    for (const auto& e : log_prob.td.env()) bound_env_.push_back(e.first);
-    for (const auto& d : log_prob.decls) bound_decls_.push_back(d.first);
-    if (!should_run_alongside(log_prob)) return;
-    wa_.emplace(data_, trace_, off_, "write_array",
-                log_prob.prepared_context());
-    wa_->unroll_ceiling = budget_.ceiling;
-    started_ = worker_.start([this] { result_ = wa_->run_write_array(prog_); });
-  }
-
-  CompiledModel::WriteArray finish(Lowering& log_prob, PrepTrace& prep) {
-    CompiledModel::WriteArray w;
-    const mir::Stmt* past_ceiling = nullptr;
-    try {
-      if (started_) {
-        worker_.rethrow_if_failed();
-        w = std::move(*result_);
-        w.lowered_in_parallel = true;
-      } else if (wa_) {
-        w = wa_->run_write_array(prog_);
-      } else {
-        w = lower(log_prob, {}, {}, budget_.ceiling);
-      }
-    } catch (const Lowering::UnrollCeiling& c) {
-      past_ceiling = c.loop;
-    }
-    if (past_ceiling) {
-      w = std::move(*lower_compact(
-          {}, {past_ceiling}, budget_.ceiling,
-          [&](const auto& compact, const auto& required, size_t ceiling) {
-            return lower(log_prob, compact, required, ceiling,
-                         "budget_write_array");
-          }));
-    }
-    // A size that reads an integer a retained loop produced cannot be laid
-    // out. Lower write_array again with those loops unrolled, so the section
-    // stays in the graph instead of falling back to the interpreter. The
-    // second attempt lowers further and may retain another such loop past
-    // the point where the first stopped, so a third unrolls all of them.
-    for (int attempt = 1; attempt <= 2 && w.truncated; ++attempt) {
-      std::set<const mir::Stmt*> unrolled = wa_->write_array_unrolled_loops;
-      const size_t before = unrolled.size();
-      unrolled.insert(wa_->write_array_int_loops.begin(),
-                      wa_->write_array_int_loops.end());
-      if (unrolled.size() == before) break;
-      unrolled_ = std::move(unrolled);
-      unroll_int_loops_ = attempt == 2;
-      w = lower(log_prob, {}, {}, 0);
-    }
-    if (!w.truncated) keep_under_budget(log_prob, w);
-    prep.append(std::move(trace_));
-    return w;
-  }
-
- private:
-  // Lowers write_array again after log_prob, in a fresh Lowering that
-  // borrows log_prob's environment, with the loops that the attempts above
-  // unrolled and `compact` lowered compact (lower_compact).
-  CompiledModel::WriteArray lower(Lowering& log_prob,
-                                  const std::set<const mir::Stmt*>& compact,
-                                  const std::set<const mir::Stmt*>& required,
-                                  size_t ceiling,
-                                  const char* graph_name = "write_array") {
-    build_after_log_prob(log_prob, graph_name);
-    const ScopeExit give_back{[&] { return_environment(log_prob); }};
-    wa_->write_array_unrolled_loops = unrolled_;
-    wa_->write_array_unroll_int_loops = unroll_int_loops_;
-    wa_->compact_loops = compact;
-    wa_->required_compact = required;
-    wa_->unroll_ceiling = ceiling;
-    return wa_->run_write_array(prog_);
-  }
-
-  // The program budget of compile_model, for the write_array graph. Its
-  // only compact form is OP_LOOP, so it changes a graph only past the second
-  // budget. The compact graph replaces `w` when it lays out the same columns
-  // in a smaller program.
-  void keep_under_budget(Lowering& log_prob, CompiledModel::WriteArray& w) {
-    const int64_t first_bytes = Executor::program_bytes(w.graph);
-    const bool op_loop = first_bytes > budget_.loop;
-    const auto loops = loops_over_budget(wa_->unrolled_loops, w.graph,
-                                         budget_.program, op_loop);
-    if (loops.empty()) return;
-    const bool freed = fill_bytes(w) > budget_.free_first;
-    CompiledModel::WriteArray first;
-    if (freed) {
-      first.columns = std::move(w.columns);
-      first.n_tp_start = w.n_tp_start;
-      first.n_gq_start = w.n_gq_start;
-      first.n_unconstrained = w.n_unconstrained;
-      first.lowered_in_parallel = w.lowered_in_parallel;
-      w = CompiledModel::WriteArray{};
-    }
-    const CompiledModel::WriteArray& want = freed ? first : w;
-    auto compact = lower_compact(
-        loops, {}, budget_.ceiling,
-        [&](const auto& chosen, const auto& required, size_t ceiling) {
-          return lower(log_prob, chosen, required, ceiling,
-                       "budget_write_array");
-        });
-    if (compact && same_layout(*compact, want) &&
-        Executor::program_bytes(compact->graph) < first_bytes) {
-      compact->lowered_in_parallel = want.lowered_in_parallel;
-      w = std::move(*compact);
-      return;
-    }
-    if (freed) {
-      w = lower(log_prob, {}, {}, 0);
-      w.lowered_in_parallel = want.lowered_in_parallel;
-    }
-  }
-
-  static bool same_layout(const CompiledModel::WriteArray& a,
-                          const CompiledModel::WriteArray& b) {
-    if (a.truncated || a.n_unconstrained != b.n_unconstrained ||
-        a.n_tp_start != b.n_tp_start || a.n_gq_start != b.n_gq_start ||
-        a.columns.size() != b.columns.size())
-      return false;
-    for (size_t k = 0; k < a.columns.size(); ++k)
-      if (a.columns[k].name != b.columns[k].name ||
-          a.columns[k].len != b.columns[k].len)
-        return false;
-    return true;
-  }
-
-  bool should_run_alongside(Lowering& log_prob) {
-    const ParallelWriteArray policy = policy_;
-    if (policy == ParallelWriteArray::Off || !thread_safe_build() ||
-        std::thread::hardware_concurrency() == 1 || dumper_.enabled() ||
-        execution_trace_active())
-      return false;
-    // A program this deep is being lowered on the large stack, which the
-    // second thread does not have.
-    if (prog_.nesting > kInlineNesting) return false;
-    if (policy == ParallelWriteArray::Force) return true;
-    if (data_payload_bytes(log_prob.td.env()) > kParallelWriteArrayMaxDataBytes)
-      return false;
-    LoweringWork work(prog_, log_prob.int_env_data, log_prob.td.env(),
-                      kParallelWriteArrayMinWork);
-    return work.of(prog_.generate_quantities) >= kParallelWriteArrayMinWork &&
-           work.of(prog_.log_prob) >= kParallelWriteArrayMinWork;
-  }
-
-  void build_after_log_prob(Lowering& log_prob, const char* graph_name) {
-    const std::map<std::string, DataMap::Entry> no_environment;
-    const std::map<std::string, DeclView> no_declarations;
-    wa_.emplace(
-        data_, trace_, dumper_, graph_name,
-        PreparedContext{log_prob.td_rng, log_prob.shape_pool, no_environment,
-                        log_prob.int_env_data, no_declarations,
-                        log_prob.reshaped_data, log_prob.prepared_names});
-    const auto select_time = trace_.start();
-    // Moved, not copied: log_prob is done with them, and finish() moves
-    // them back.
-    for (const std::string& name : bound_env_) {
-      const auto it = log_prob.td.env().find(name);
-      if (it != log_prob.td.env().end())
-        wa_->td.env().emplace(name, std::move(it->second));
-    }
-    for (const std::string& name : bound_decls_) {
-      const auto it = log_prob.decls.find(name);
-      if (it != log_prob.decls.end()) wa_->decls.emplace(name, it->second);
-    }
-    trace_.plain("write_array", "env_select", select_time);
-  }
-
-  // Moves back the data environment that build_after_log_prob lent.
-  void return_environment(Lowering& log_prob) {
-    for (const std::string& name : bound_env_) {
-      const auto it = wa_->td.env().find(name);
-      if (it != wa_->td.env().end())
-        log_prob.td.env()[name] = std::move(it->second);
-    }
-  }
-
-  const DataMap& data_;
-  const mir::Program& prog_;
-  PrepTrace trace_;
-  PassDumper off_{nullptr, nullptr};
-  PassDumper& dumper_;
-  ParallelWriteArray policy_;
-  ProgramBudget budget_;
-  std::set<const mir::Stmt*> unrolled_;
-  bool unroll_int_loops_ = false;
-  std::vector<std::string> bound_env_, bound_decls_;
-  std::optional<Lowering> wa_;
-  std::optional<CompiledModel::WriteArray> result_;
-  bool started_ = false;
-  LowerWorker worker_;
-};
-
 // Whether a user function can reach itself through calls, directly or
 // through other functions. Any spelling of a defined function's key counts
 // as a call, which includes a callback passed to a higher-order function.
@@ -1860,44 +1643,43 @@ bool has_recursive_functions(const mir::Program& p) {
 CompiledModel::TransformInits transform_inits_of(
     const CompiledModel& cm, const std::shared_ptr<mir::Program>& prog,
     std::shared_ptr<const std::map<std::string, DataMap::Entry>> env) {
-    // The inverse parameter transforms. Nothing is interpreted here: the
-    // section runs only when a caller actually supplies constrained starting
-    // values, so a model nobody inits by name never pays for a bound
-    // expression this build cannot evaluate.
-    CompiledModel::TransformInits ti;
-    std::vector<InitParam> params;
-    for (const CompiledModel::ParamLeaf& leaf : cm.param_leaves) {
-      const CompiledModel::ParamView& view = cm.leaf_view(leaf);
-      InitParam p;
-      p.name = view.key();
-      p.key = leaf.init_key;
-      p.dims = view.dims;
-      p.constrained_len = view.len;
-      p.free_len = leaf.free_len;
-      // The leaf is the unit the arena keeps contiguous inside each
-      // element of the surrounding array. An innermost matrix is one
-      // whatever the transform is -- the arena stores it column-major
-      // while a serial init lists it first-index-fastest, and an
-      // elementwise transform over an array of matrices has to cross that
-      // permutation too. Otherwise only a structured transform has a leaf;
-      // an elementwise one treats each value on its own, which for a
-      // vector or a plain array is the same enumeration either way.
-      p.leaf_rank = view.matrix_storage                   ? 2
-                    : is_structured_check(leaf.transform) ? 1
-                                                          : 0;
-      if ((size_t)p.leaf_rank > p.dims.size()) {
-        ti.truncated = view.name +
-                       " declares fewer dimensions than its "
-                       "transform needs";
-        break;
-      }
-      params.push_back(std::move(p));
+  // The inverse parameter transforms. Nothing is interpreted here: the
+  // section runs only when a caller actually supplies constrained starting
+  // values, so a model nobody inits by name never pays for a bound
+  // expression this build cannot evaluate.
+  CompiledModel::TransformInits ti;
+  std::vector<InitParam> params;
+  for (const CompiledModel::ParamLeaf& leaf : cm.param_leaves) {
+    const CompiledModel::ParamView& view = cm.leaf_view(leaf);
+    InitParam p;
+    p.name = view.key();
+    p.key = leaf.init_key;
+    p.dims = view.dims;
+    p.constrained_len = view.len;
+    p.free_len = leaf.free_len;
+    // The leaf is the unit the arena keeps contiguous inside each
+    // element of the surrounding array. An innermost matrix is one
+    // whatever the transform is -- the arena stores it column-major
+    // while a serial init lists it first-index-fastest, and an
+    // elementwise transform over an array of matrices has to cross that
+    // permutation too. Otherwise only a structured transform has a leaf;
+    // an elementwise one treats each value on its own, which for a
+    // vector or a plain array is the same enumeration either way.
+    p.leaf_rank = view.matrix_storage                   ? 2
+                  : is_structured_check(leaf.transform) ? 1
+                                                        : 0;
+    if ((size_t)p.leaf_rank > p.dims.size()) {
+      ti.truncated = view.name +
+                     " declares fewer dimensions than its "
+                     "transform needs";
+      break;
     }
-    if (!ti.truncated)
-      ti.interp = std::make_shared<InitInterp>(prog, env,
-                                               std::move(params));
-    return ti;
+    params.push_back(std::move(p));
   }
+  if (!ti.truncated)
+    ti.interp = std::make_shared<InitInterp>(prog, env, std::move(params));
+  return ti;
+}
 
 }  // namespace
 

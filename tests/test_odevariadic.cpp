@@ -21,6 +21,7 @@
 //      further away.
 #include "expect.hpp"
 #include "env_helpers.hpp"
+#include "stanlir_census.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/ode.hpp>
@@ -37,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -497,15 +499,29 @@ static void check_precomputed_jacobian_harvest() {
   }
 }
 
+// The fixture's times: every call integrates from 0 to these.
+const std::vector<double> fixture_ts{0.5, 1.0, 1.5};
+
+// The OdeSpec of the first call of `solver` on `rhs_name` in the log
+// density's program. The program passes a modern call's times to the kernel
+// as inputs, so the spec holds placeholders; the kernel-level checks below
+// call the kernel with the spec alone, so the copy returned holds the
+// fixture's times.
 static const stanli::OdeSpec* fixture_spec(
     const stanli::Graph& graph, stanli::OdeSpec::Solver solver,
     const std::string& rhs_name = "rhs") {
   using namespace stanli;
-  for (const Op& op : graph.ops)
-    if (op.opcode == OP_ODE) {
-      const auto* spec = static_cast<const OdeSpec*>(op.udata);
-      if (!spec->legacy && spec->solver == solver && spec->rhs_name == rhs_name)
-        return spec;
+  static std::deque<OdeSpec> copies;
+  for (const ir::KernelSite* site : testutil::direct_sites(graph))
+    if (site->opcode == OP_ODE) {
+      const auto* spec = static_cast<const OdeSpec*>(site->udata.get());
+      if (spec->legacy || spec->solver != solver || spec->rhs_name != rhs_name)
+        continue;
+      if (site->n_in < 4) return spec;
+      copies.push_back(*spec);
+      copies.back().t0 = 0.0;
+      copies.back().ts = fixture_ts;
+      return &copies.back();
     }
   return nullptr;
 }
@@ -549,11 +565,11 @@ int main() {
                 !oracle_rk45_spec->direct_rk_enabled);
 
   bool log_has_vv = false, log_has_vd = false, log_has_dv = false;
-  for (const Op& op : cm.graph.ops)
-    if (op.opcode == OP_ODE) {
-      log_has_vv = log_has_vv || op.variant == 0x3u;
-      log_has_vd = log_has_vd || op.variant == 0x1u;
-      log_has_dv = log_has_dv || op.variant == 0x2u;
+  for (const ir::KernelSite* site : testutil::direct_sites(cm.graph))
+    if (site->opcode == OP_ODE) {
+      log_has_vv = log_has_vv || site->variant == 0x3u;
+      log_has_vd = log_has_vd || site->variant == 0x1u;
+      log_has_dv = log_has_dv || site->variant == 0x2u;
     }
   expect_true("log_prob contains a var/var ODE", log_has_vv);
   expect_true("log_prob contains an active-y/data-theta ODE", log_has_vd);
@@ -561,10 +577,10 @@ int main() {
 
   bool write_has_dd = false;
   if (cm.write_array)
-    for (const Op& op : cm.write_array->graph.ops)
-      if (op.opcode == OP_ODE) {
-        write_has_dd = write_has_dd || op.variant == 0;
-      }
+    for (const ir::KernelSite* site :
+         testutil::direct_sites(cm.write_array->graph))
+      if (site->opcode == OP_ODE)
+        write_has_dd = write_has_dd || site->variant == 0;
   expect_true("write_array contains a double/double ODE", write_has_dd);
 
   check_precomputed_jacobian_harvest();

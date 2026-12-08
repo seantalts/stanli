@@ -1,7 +1,7 @@
-// STANLI-LIT: XFAIL
-// STANLI-LIT-EXPECT: ode_rk45_tol: times has size 0
-// CmdStan names the function that the model called, here ode_rk45. The
-// kernel always calls the _tol form, so stanli reports ode_rk45_tol.
+// STANLI-LIT: PASS
+// STANLI-LIT-EXPECT: EVAL_FAIL ode_rk45: times has size 0
+// CmdStan names the function that the model called, here ode_rk45, not the
+// _tol form that the kernel calls.
 functions {
   vector rhs(real t, vector y, real k) { return -k * y; }
 }

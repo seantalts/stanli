@@ -6,6 +6,7 @@
 #include <stanli/packet.hpp>
 #include <stanli/stanlir_lower_graph.hpp>
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/whiten.hpp>
 
 #include <algorithm>
 #include <array>
@@ -494,7 +495,8 @@ void Executor::bind_direct_() {
     throw std::invalid_argument(
         "a whole-model program reads other inputs than the parameters");
   direct_in_.assign((size_t)n_params_, 0.0);
-  direct_grad_.assign((size_t)n_params_, 0.0);
+  // A forward-only program (write_array) has no gradient to hold.
+  direct_grad_.assign(g.forward_only ? 0 : (size_t)n_params_, 0.0);
   direct_at_.clear();
   int64_t at = 0;
   for (size_t k = 1; k < g.slots.size(); ++k) {
@@ -503,8 +505,14 @@ void Executor::bind_direct_() {
   }
   if (at != program_->n_outputs())
     throw std::invalid_argument(
-        "a whole-model program's outputs do not match its slots");
+        "a whole-model program's outputs do not match its slots: " +
+        std::to_string(program_->n_outputs()) + " values, slots hold " +
+        std::to_string(at));
   direct_out_.assign((size_t)at, 0.0);
+  if (g.whiten) {
+    direct_q_.assign((size_t)n_params_, 0.0);
+    direct_w_.assign((size_t)(n_params_ + g.whiten->k), 0.0);
+  }
   values_ = direct_in_.data();
   forward_only_ = g.forward_only;
   parallel_blas_ = g.parallel_blas;
@@ -595,6 +603,25 @@ void Executor::bind_() {
   parallel_blas_ = p.graph.parallel_blas;
   result_slot_ = p.graph.result_slot;
   result_ptr_ = result_slot_ >= 0 ? slot_data_(result_slot_) : nullptr;
+}
+
+// The program's parameters: z itself, or q of a whitened model.
+const double* Executor::direct_params_() {
+  const WhitenSpec* s = direct_graph_->whiten.get();
+  if (!s) return direct_in_.data();
+  s->to_q(direct_in_.data(), direct_q_.data());
+  return direct_q_.data();
+}
+
+// d/dz from d/dq, in place: the reverse of whiten_fwd (whiten_bwd).
+void Executor::direct_unwhiten_(double* grad) {
+  const WhitenSpec* s = direct_graph_->whiten.get();
+  if (!s) return;
+  double* w = direct_w_.data();
+  for (int64_t i = 0; i < s->n; ++i) w[i] = grad[s->perm[(size_t)i]];
+  s->solve_lower(w);
+  if (s->has_c()) s->solve_c(w, w + s->n);
+  std::copy_n(w, s->n, grad);
 }
 
 const Graph& Executor::graph() const {
@@ -715,12 +742,12 @@ void Executor::run_forward_only(EvalState state) {
   state.no_reverse = state.no_reverse || forward_only_;
   if (direct_) {
     const ParallelBlasScope parallel_blas(parallel_blas_);
+    runner_->set_reduce_context(state.reduce);
     if (program_->wa_fn != ir::kNone)
-      runner_->write_array(direct_in_.data(), direct_out_.data(),
-                           state.wa_rng);
+      runner_->write_array(direct_params_(), direct_out_.data(), state.wa_rng);
     else
       direct_lp_ =
-          runner_->forward_values(direct_in_.data(), direct_out_.data());
+          runner_->forward_values(direct_params_(), direct_out_.data());
     return;
   }
   std::optional<ParallelBlasScope> parallel_blas;
@@ -743,7 +770,8 @@ double Executor::forward() {
       throw std::logic_error("a forward-only graph has no log density");
     reverse_ready_ = false;
     const ParallelBlasScope parallel_blas(parallel_blas_);
-    direct_lp_ = runner_->forward(direct_in_.data(), direct_out_.data());
+    runner_->set_reduce_context(reduce_context_);
+    direct_lp_ = runner_->forward(direct_params_(), direct_out_.data());
     reverse_ready_ = true;
     return direct_lp_;
   }
@@ -764,10 +792,11 @@ double Executor::gradient(double* grad_out) {
   reverse_ready_ = false;
   if (direct_) {
     const ParallelBlasScope parallel_blas(parallel_blas_);
-    const double lp =
-        runner_->forward(direct_in_.data(), direct_out_.data());
-    runner_->reverse(nullptr, 1.0,
-                     grad_out ? grad_out : direct_grad_.data());
+    runner_->set_reduce_context(reduce_context_);
+    const double lp = runner_->forward(direct_params_(), direct_out_.data());
+    double* grad = grad_out ? grad_out : direct_grad_.data();
+    runner_->reverse(nullptr, 1.0, grad);
+    direct_unwhiten_(grad);
     return lp;
   }
   std::optional<ParallelBlasScope> parallel_blas;
@@ -783,7 +812,9 @@ void Executor::reverse(double* grad_out, double seed) {
   reverse_ready_ = false;
   if (direct_) {
     const ParallelBlasScope parallel_blas(parallel_blas_);
-    runner_->reverse(nullptr, seed, grad_out ? grad_out : direct_grad_.data());
+    double* grad = grad_out ? grad_out : direct_grad_.data();
+    runner_->reverse(nullptr, seed, grad);
+    direct_unwhiten_(grad);
     return;
   }
   std::optional<ParallelBlasScope> parallel_blas;

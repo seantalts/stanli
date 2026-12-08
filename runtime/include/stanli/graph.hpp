@@ -24,6 +24,7 @@ namespace stanli {
 namespace ir {
 struct StanLirProgram;
 }  // namespace ir
+struct WhitenSpec;
 
 // Non-owning view over integer op payload data so lowering call sites can pass
 // `{offset}` or an existing std::vector<int> without heap-allocating a
@@ -78,6 +79,9 @@ struct Graph {
   // the program's output k (a constrained parameter of log_prob, or a
   // column of write_array).
   std::shared_ptr<const ir::StanLirProgram> direct;
+  // With `direct`: the change of variables of whiten_graph. Slot 0 then
+  // holds z, and the executor gives the program q = q_hat + P^T L^{-T} z.
+  std::shared_ptr<const WhitenSpec> whiten;
 
   Graph() = default;
 
@@ -90,6 +94,7 @@ struct Graph {
         forward_only(src.forward_only),
         parallel_blas(src.parallel_blas),
         direct(src.direct),
+        whiten(src.whiten),
         idata_slab_arrays_(src.idata_slab_arrays_),
         compact_idata_(src.compact_idata_) {
     // Finalized graphs usually have no mutable pool or slabs: their raw idata
@@ -422,6 +427,10 @@ class Executor {
   bool direct_ = false;
   std::shared_ptr<const Graph> direct_graph_;
   std::vector<double> direct_in_, direct_out_, direct_grad_;
+  // With Graph::whiten: q for the program, and scratch for the reverse map.
+  std::vector<double> direct_q_, direct_w_;
+  const double* direct_params_();
+  void direct_unwhiten_(double* grad);
   std::vector<int64_t> direct_at_;
   double direct_lp_ = 0.0;
 

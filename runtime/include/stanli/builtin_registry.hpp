@@ -348,6 +348,10 @@ struct RangeSelectorError {
 RangeSelectorError range_selector_error(const RangeSelection& selection,
                                         SelectorSite site, bool upfrom,
                                         bool assign, int64_t extent);
+// The label of Stan Math's out-of-range error for the lower (or, with
+// `upper`, the upper) bound of a range index.
+const char* range_selector_label(SelectorSite site, bool upfrom, bool upper,
+                                 bool assign);
 
 // Validate one selected overload and resolve its lane broadcasts and result
 // geometry once for every backend. A one-element container is deliberately

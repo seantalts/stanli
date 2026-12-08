@@ -66,6 +66,12 @@ Run evaluate(stanli::CompiledModel& cm) {
   return run;
 }
 
+// The reduce_sum calls that run as an OP_REDUCE_SUM kernel over chunk
+// programs.
+int retained(const stanli::CompiledModel& cm) {
+  return int(cm.reduce_sum_chunks.size());
+}
+
 int count_opcode(const stanli::Graph& g, uint16_t opcode) {
   int n = 0;
   for (const stanli::Op& op : g.ops)
@@ -158,8 +164,7 @@ void shapes_and_overloads(bool parallel = false) {
   CompiledModel cm = compile_model(
       slurp("tests/fixtures/reduce_sum_shapes.mir"), DataMap{}, 1, options);
   if (parallel && thread_safe_build())
-    expect_true("nested outer reduction retained",
-                count_opcode(cm.graph, OP_REDUCE_SUM) == 2);
+    expect_true("nested outer reduction retained", retained(cm) == 2);
   Executor ex(std::move(cm.graph));
   cm.bind(ex);
   expect_true("shape fixture parameter count", ex.n_params() == 4);
@@ -193,8 +198,7 @@ void native_review_regressions() {
   const auto discrete = slurp("tests/fixtures/reduce_sum_native_discrete.mir");
   auto data = DataMap::from_json("{\"N\":7,\"y\":[0,1,2,3,4,5,6]}");
   auto cm = compile_model(discrete, data, 1, options);
-  expect_true("integer density two retained sites",
-              count_opcode(cm.graph, OP_REDUCE_SUM) == 2);
+  expect_true("integer density two retained sites", retained(cm) == 2);
   Executor ex(std::move(cm.graph));
   cm.bind(ex);
   ex.set_reduce_context(&team);
@@ -220,7 +224,7 @@ void native_review_regressions() {
   const auto bounded = slurp("tests/fixtures/reduce_sum_native_bounded.mir");
   auto bc = compile_model(bounded, data, 1, options);
   expect_true("bounded specialization retains threading option",
-              count_opcode(bc.graph, OP_REDUCE_SUM) == 1);
+              retained(bc) == 1);
   Executor be(std::move(bc.graph));
   bc.bind(be);
   be.set_reduce_context(&team);
@@ -236,8 +240,7 @@ void native_review_regressions() {
   auto refused = compile_model(bounded, data, 1, options);
   expect_true("budget refusal is reported",
               !refused.reduce_sum_fallbacks.empty());
-  expect_true("budget refusal is serial",
-              count_opcode(refused.graph, OP_REDUCE_SUM) == 0);
+  expect_true("budget refusal is serial", retained(refused) == 0);
 }
 
 void native_lifecycle() {
@@ -351,10 +354,11 @@ void native_corners() {
             ",\"dynamic_index\":" + std::to_string(dynamic) + "}");
         auto cm = compile_model(mir, data, 1, options);
         auto ref = compile_model(mir, data);
-        const bool retained = !dynamic && grain < 13;
-        expect_true("corners retain/refuse",
-                    count_opcode(cm.graph, OP_REDUCE_SUM) == int(retained));
-        if (!retained) {
+        // A chunk program indexes with runtime values too, so only a
+        // grainsize that selects one chunk keeps the serial call.
+        const bool kept = grain < 13;
+        expect_true("corners retain/refuse", retained(cm) == int(kept));
+        if (!kept) {
           expect_true("refusal reason is reported",
                       !cm.reduce_sum_fallbacks.empty());
           std::string a, b;
@@ -415,8 +419,7 @@ void native_corners() {
   auto data = DataMap::from_json_file("tests/fixtures/reduce_sum.json");
   auto cm =
       compile_model(slurp("tests/fixtures/reduce_sum.mir"), data, 1, options);
-  expect_true("propto retained calls",
-              count_opcode(cm.graph, OP_REDUCE_SUM) > 0);
+  expect_true("propto retained calls", retained(cm) > 0);
   auto serial = compile_model(slurp("tests/fixtures/reduce_sum.mir"), data);
   const auto got = evaluate(cm), want = evaluate(serial);
   expect_true("parallel propto lp",
@@ -450,7 +453,7 @@ void native_parallel() {
         options.reduce_sum_min_chunk_ns = 0;
         auto cm = compile_model(mir, data, 1, options);
         expect_true("native retained opcode n=" + std::to_string(n),
-                    count_opcode(cm.graph, OP_REDUCE_SUM) == (n > 1 ? 1 : 0));
+                    retained(cm) == (n > 1 ? 1 : 0));
         auto serial = compile_model(mir, data);
         Executor reference(std::move(serial.graph));
         serial.bind(reference);
@@ -538,34 +541,15 @@ void native_region_map() {
   options.reduce_sum_min_chunk_ns = 0;
   options.reduce_sum_threads = 4;
   auto cm = compile_model(mir, whole, 1, options);
-  expect_true("region-map body retains one reduction",
-              count_opcode(cm.graph, OP_REDUCE_SUM) == 1);
+  expect_true("region-map body retains one reduction", retained(cm) == 1);
   std::string reasons;
   for (const auto& reason : cm.reduce_sum_fallbacks) reasons += " " + reason;
   expect_true("region-map body has no fallback:" + reasons,
               cm.reduce_sum_fallbacks.empty());
-  for (const auto& op : cm.graph.ops)
-    if (op.opcode == OP_REDUCE_SUM) {
-      const auto& spec = *static_cast<const ReduceSumSpec*>(op.udata);
-      // The partition depends on the slice and grainsize, not on the thread
-      // count: 256 elements at grainsize 1 fill the 32-chunk cap.
-      expect_true("thirty-two children", spec.children.size() == 32);
-      for (const auto& child : spec.children) {
-        expect_true("child runs a region map",
-                    count_opcode(child.graph, OP_REGION_MAP) == 1);
-        // The body never reads its slice of seq. Constant folding turns the
-        // data-only part of the body into a small per-chunk fill, so each
-        // child views at most the two data vectors.
-        expect_true("child views the data",
-                    !child.shared.empty() && child.shared.size() <= 2);
-        for (const auto& fill : child.fills)
-          expect_true("child keeps no copy of the data",
-                      fill.second.size() < 64);
-      }
-      expect_true("chunks share the data blocks",
-                  !spec.blocks.empty() && spec.blocks.size() <= 2);
-      expect_true("data arguments are not op inputs", op.n_in == 2);
-    }
+  // The partition depends on the slice and grainsize, not on the thread
+  // count: 256 elements at grainsize 1 fill the 32-chunk cap.
+  expect_true("thirty-two children",
+              cm.reduce_sum_chunks == std::vector<int64_t>{32});
 
   auto serial = compile_model(mir, whole);
   Executor reference(std::move(serial.graph));
@@ -620,8 +604,7 @@ void native_region_map() {
 
   options.reduce_sum_max_chunks = 2;
   auto halves = compile_model(mir, whole, 1, options);
-  expect_true("two-chunk region-map reduction",
-              count_opcode(halves.graph, OP_REDUCE_SUM) == 1);
+  expect_true("two-chunk region-map reduction", retained(halves) == 1);
   Executor split(std::move(halves.graph));
   halves.bind(split);
   ReduceExecutionContext pair(2);
@@ -660,16 +643,7 @@ void native_local_store() {
   std::string reasons;
   for (const auto& reason : cm.reduce_sum_fallbacks) reasons += " " + reason;
   expect_true("local-store callback retains one reduction:" + reasons,
-              count_opcode(cm.graph, OP_REDUCE_SUM) == 1 &&
-                  cm.reduce_sum_fallbacks.empty());
-  size_t stores = 0;
-  for (const auto& op : cm.graph.ops)
-    if (op.opcode == OP_REDUCE_SUM)
-      for (const auto& child :
-           static_cast<const ReduceSumSpec*>(op.udata)->children)
-        stores += count_opcode(child.graph, OP_SET_INDEX_INPLACE);
-  expect_true("children store in place", stores > 0);
-
+              retained(cm) == 1 && cm.reduce_sum_fallbacks.empty());
   auto serial = compile_model(mir, data);
   Executor reference(std::move(serial.graph));
   serial.bind(reference);
@@ -744,11 +718,7 @@ void serial_notice() {
 }
 
 int retained_children(const stanli::CompiledModel& cm) {
-  for (const auto& op : cm.graph.ops)
-    if (op.opcode == stanli::OP_REDUCE_SUM)
-      return int(
-          static_cast<const stanli::ReduceSumSpec*>(op.udata)->children.size());
-  return 0;
+  return cm.reduce_sum_chunks.empty() ? 0 : int(cm.reduce_sum_chunks[0]);
 }
 
 void work_cutoff() {
@@ -804,8 +774,7 @@ void region_map_domain_error() {
   auto cm = compile_model(mir, data, 1, options);
   auto serial = compile_model(mir, data);
   expect_true("domain fixture retains the reduction",
-              count_opcode(cm.graph, OP_REDUCE_SUM) == 1 &&
-                  cm.reduce_sum_fallbacks.empty());
+              retained(cm) == 1 && cm.reduce_sum_fallbacks.empty());
   Executor reference(std::move(serial.graph));
   serial.bind(reference);
   Executor ex(std::move(cm.graph));
@@ -870,14 +839,6 @@ std::string inplace_data(int n, int direct) {
   return json.str();
 }
 
-bool has_inplace_store(const stanli::Graph& g) {
-  using namespace stanli;
-  return count_opcode(g, OP_SET_INDEX_INPLACE) +
-             count_opcode(g, OP_SET_SLICE_INPLACE) +
-             count_opcode(g, OP_SET_SLICE_STRIDED_INPLACE) >
-         0;
-}
-
 // A partial sum that writes its own local vectors in place threads, and
 // matches both the serial call and the program without reduce_sum.
 void native_inplace_stores() {
@@ -891,13 +852,7 @@ void native_inplace_stores() {
   auto cm = compile_model(mir, data, 1, options);
   std::string reasons;
   for (const auto& reason : cm.reduce_sum_fallbacks) reasons += " " + reason;
-  expect_true("in-place partial sum threads:" + reasons,
-              count_opcode(cm.graph, OP_REDUCE_SUM) == 1);
-  for (const auto& op : cm.graph.ops)
-    if (op.opcode == OP_REDUCE_SUM)
-      for (const auto& child :
-           static_cast<const ReduceSumSpec*>(op.udata)->children)
-        expect_true("child stores in place", has_inplace_store(child.graph));
+  expect_true("in-place partial sum threads:" + reasons, retained(cm) == 1);
   auto serial = compile_model(mir, data);
   auto direct =
       compile_model(mir, DataMap::from_json(inplace_data(257, 1)), 1, options);

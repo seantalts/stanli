@@ -154,6 +154,10 @@ class RunnerBackend {
   // The runner of a ProgramKind::Graph program, which the graph executor
   // binds and drives directly; null for every other backend.
   virtual GraphRunner* as_graph() { return nullptr; }
+  // The team that the program's reduce_sum kernels run their children on.
+  virtual void set_reduce_context(ReduceExecutionContext* context) {
+    (void)context;
+  }
 };
 
 // A JIT backend registers a factory. It returns null to decline a program,
@@ -178,6 +182,9 @@ class StanLirRunner {
   GraphRunner* graph_runner() { return backend_->as_graph(); }
   const StanLirProgram& program() const { return *program_; }
   void set_print_sink(std::string* sink) { backend_->set_print_sink(sink); }
+  void set_reduce_context(ReduceExecutionContext* context) {
+    backend_->set_reduce_context(context);
+  }
 
   // Islands and region maps.
   double forward(const double* in, double* out) {

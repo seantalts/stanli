@@ -9,6 +9,7 @@
 #include <stanli/optable.hpp>
 
 #include "expect.hpp"
+#include "stanlir_census.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -100,15 +101,19 @@ int main() {
       compile_model(slurp("tests/fixtures/algebra.mir"),
                     DataMap::from_json_file("tests/fixtures/algebra.json"));
 
+  // The solver calls and rejections of the log density's StanLIR program.
   int n_solver = 0, n_active = 0, n_inactive = 0, n_reject = 0;
   const AlgebraSpec* active_spec = nullptr;
-  for (const Op& op : cm.graph.ops) {
-    if (op.opcode == OP_REJECT) ++n_reject;
-    if (op.opcode != OP_ALGEBRA_SOLVER) continue;
+  for (const ir::Op* op : testutil::direct_ops(cm.graph))
+    n_reject +=
+        op->kind == ir::OpKind::Reject || op->kind == ir::OpKind::FatalError;
+  for (const ir::KernelSite* site : testutil::direct_sites(cm.graph)) {
+    if (site->opcode != OP_ALGEBRA_SOLVER) continue;
     ++n_solver;
-    if (op.variant & 1u) {
+    if (site->variant & 1u) {
       ++n_active;
-      if (!active_spec) active_spec = static_cast<const AlgebraSpec*>(op.udata);
+      if (!active_spec)
+        active_spec = static_cast<const AlgebraSpec*>(site->udata.get());
     } else {
       ++n_inactive;
     }

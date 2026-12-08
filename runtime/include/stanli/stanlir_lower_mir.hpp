@@ -72,7 +72,6 @@ struct OuterValue {
   bool static_var = true;
 };
 
-
 // One CSV column of write_array (an FnWriteParam), in emission order: the
 // variable the write names (empty when the optimizer replaced it), the
 // literal index path of an element write (outermost first), how CmdStan
@@ -106,6 +105,27 @@ struct LowerResult {
   std::vector<bool> in_windowed;
   // Whole-model write_array programs: each column, parallel to the outputs.
   std::vector<WriteColumn> columns;
+  // Whole-model log_prob programs (ReduceSumPolicy): why each reduce_sum
+  // that could run its chunks in parallel stays one serial call, the number
+  // of chunks of each that does not, and a note for a serial compile.
+  std::vector<std::string> reduce_sum_fallbacks;
+  std::vector<int64_t> reduce_sum_chunks;
+  std::string reduce_sum_notice;
+};
+
+// How a whole-model log_prob program lowers reduce_sum. Nothing here
+// changes the program with the thread count: `threads` only selects which
+// notes the caller gets, so a chain's draws do not depend on it.
+struct ReduceSumPolicy {
+  // Split a reduce_sum into chunk programs that one OP_REDUCE_SUM kernel
+  // runs on the chain's team (reduce_sum.hpp). Off: one serial call.
+  bool enabled = false;
+  // The build can run workers within a chain (thread_safe_build).
+  bool thread_safe = false;
+  int threads = 1;
+  // A chunk must have at least this much estimated work (0: no minimum).
+  int64_t min_chunk_ns = 30000;
+  int64_t max_chunks = 1024;
 };
 
 using FunMap = std::map<std::string, const mir::FunDef*>;
@@ -217,6 +237,12 @@ struct MirIslandOptions {
   // integer locals first; it does not call the hook for an expression that
   // reads any other local.
   std::function<bool(const mir::Expr&, double*)> extern_real;
+  // A data-only call (real, or an integer array) that the lowerer has no
+  // rule for, such as csr_extract_w of data: its values in graph order and
+  // its view, evaluated once by the host's data interpreter. The same
+  // substitution of known integer locals applies as for extern_real.
+  std::function<bool(const mir::Expr&, OuterValue*, std::vector<double>*)>
+      extern_value;
   // Outer locals that the region assigns but that have no value yet; the
   // region declares them (NaN, or INT_MIN for integers) as Stan does.
   std::map<std::string, OuterValue> undeclared_outer;
@@ -280,6 +306,7 @@ struct MirIslandOptions {
   std::function<bool(const mir::Stmt&, const std::vector<OuterValue>&,
                      std::vector<std::vector<double>>*)>
       fold_results;
+  ReduceSumPolicy reduce_sum;
 };
 
 // The StanLIR passes that a whole-model program runs before reverse AD

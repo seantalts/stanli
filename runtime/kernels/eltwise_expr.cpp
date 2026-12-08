@@ -363,9 +363,9 @@ void dot_fwd(KernelCtx& ctx) {
   }
   if (ctx.variant == kDotEigen) {
     const int64_t n = ctx.in[0].len;
-    ctx.out.data[0] = Eigen::Map<const Eigen::VectorXd>(ctx.in[0].data, n)
-                          .dot(Eigen::Map<const Eigen::VectorXd>(
-                              ctx.in[1].data, n));
+    ctx.out.data[0] =
+        Eigen::Map<const Eigen::VectorXd>(ctx.in[0].data, n)
+            .dot(Eigen::Map<const Eigen::VectorXd>(ctx.in[1].data, n));
     return;
   }
   ctx.out.data[0] = (in_a(ctx, 0) * in_a(ctx, 1)).sum();

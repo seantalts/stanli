@@ -261,6 +261,19 @@ void register_whiten_kernel() {
 
 Graph whiten_graph(const Graph& inner, std::shared_ptr<const WhitenSpec> spec) {
   Graph g(inner);
+  if (g.direct) {
+    // A whole-model program: slot 0 holds the parameters, now z, and the
+    // executor maps them to q (Graph::whiten).
+    if (g.whiten) throw std::invalid_argument("the model is already whitened");
+    const int64_t total = g.slots.empty() ? 0 : g.slots[0].len;
+    if (total != spec->n)
+      throw std::invalid_argument(
+          "the model has " + std::to_string(total) +
+          " unconstrained parameters but the whitening is for " +
+          std::to_string(spec->n));
+    g.whiten = std::move(spec);
+    return g;
+  }
   std::vector<int> params;
   int64_t total = 0;
   for (size_t i = 0; i < g.slots.size(); ++i)

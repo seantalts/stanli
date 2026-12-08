@@ -174,10 +174,7 @@ int main(int argc, char** argv) {
     compile_options.fast_math = fast_math;
     stanli::CompiledModel cm =
         stanli::compile_model(mir, data, cfg.seed, compile_options);
-    const auto reductions = std::count_if(
-        cm.graph.ops.begin(), cm.graph.ops.end(), [](const stanli::Op& op) {
-          return op.opcode == stanli::OP_REDUCE_SUM;
-        });
+    const auto reductions = (std::ptrdiff_t)cm.reduce_sum_chunks.size();
     stanli::Executor ex(std::move(cm.graph));
     cm.bind(ex);
     // STANLI_PROFILE=1: per-opcode accounting for the whole sampling run,
