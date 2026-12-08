@@ -747,6 +747,16 @@ void compute_activity(Module& m, uint32_t fn_idx) {
         for (int k = 0; k < op.n_out; ++k)
           for (int j = 0; j < op.n_in; ++j)
             if ((mask >> j) & 1u) edge(m.in(op, j), m.out(op, k));
+        // Stan Math runs the pullback of every vari on the tape, one that
+        // nothing reads with a zero adjoint, which still turns a
+        // non-finite partial into NaN (mdivide_left of a singular matrix
+        // in an unused transformed parameter). A kernel call that no op
+        // reads stays only for its checks (dead_code), so its pullback
+        // runs as Stan's would: its outputs are sinks.
+        if (mask != 0)
+          for (int k = 0; k < op.n_out; ++k)
+            if (info.uses[m.out(op, k).v].empty())
+              sinks.push_back(m.out(op, k).v);
         break;
       }
       default:

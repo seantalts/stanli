@@ -713,9 +713,11 @@ void check_full_span_assignment_lowering() {
         };
     check(shorten(mismatch.log_prob),
           "full-span mismatch fixture found its assignment");
+    // stanc's C++ drops an lhs whose indexes are all `:` and assigns the
+    // whole variable, so CmdStan reports the row vector's columns.
     expect_eval_error(write_v2(mismatch),
-                      "vector[omni] assign: assigning variable x (4) and right "
-                      "hand side (3) must match in size",
+                      "vector assign columns: assigning variable x (4) and "
+                      "right hand side columns (3) must match in size",
                       "full-span row-vector width mismatch");
 
     mir::Program wrong_view = decoded.second;

@@ -955,7 +955,7 @@ class MirInterp {
         plan_arguments.push_back(std::move(argument));
       }
     } catch (const std::exception& error) {
-      fail(e.name + ": " + error.what(), e.raw);
+      fail_builtin(e.name, error, e.raw);
     }
     DensityCallPlan plan;
     try {
@@ -1265,7 +1265,7 @@ class MirInterp {
       // index): exactly the rejection CmdStan throws, so pass it through.
       throw;
     } catch (const std::invalid_argument& error) {
-      fail(e.name + ": " + error.what(), e.raw);
+      fail_builtin(e.name, error, e.raw);
     }
     Value o;
     o.dims = built.dimensions;
@@ -1332,7 +1332,7 @@ class MirInterp {
           spec, function_argument_shape(e.args[0], a),
           function_argument_shape(e.args[spec.arity == 2 ? 1 : 0], b));
     } catch (const std::invalid_argument& error) {
-      fail(e.name + ": " + error.what(), e.raw);
+      fail_builtin(e.name, error, e.raw);
     }
     uint8_t activity = 0;
     if constexpr (!std::is_same_v<T, double>) {
@@ -1373,7 +1373,7 @@ class MirInterp {
         shapes.push_back(function_argument_shape(e.args[k], values[k]));
       map = builtin_matrix_map(spec, shapes);
     } catch (const std::invalid_argument& error) {
-      fail(e.name + ": " + error.what(), e.raw);
+      fail_builtin(e.name, error, e.raw);
     }
     uint8_t activity = 0;
     bool active = false;
@@ -1688,6 +1688,15 @@ class MirInterp {
     if (dynamic_cast<const StanMathError*>(&error))
       reject(MessageError::InvalidArgument,
              builtin_error_message(function, error), raw);
+    // A Stan Math check (check_size_match, ...) that the resolver ran
+    // names the function itself ("append_col: rows of A ...",
+    // "to_matrix(matrix): ..."): CmdStan raises it as is when the
+    // statement runs, as the compiled program does.
+    const std::string what = error.what();
+    if (what.size() > function.size() &&
+        what.compare(0, function.size(), function) == 0 &&
+        (what[function.size()] == ':' || what[function.size()] == '('))
+      reject(MessageError::InvalidArgument, what, raw);
     fail(builtin_error_message(function, error), raw);
   }
 
@@ -3180,7 +3189,7 @@ class MirInterp {
                                   indexes, SliceStorageOrder::FirstIndexFast);
         }
       } catch (const std::invalid_argument& error) {
-        fail(e.name + ": " + error.what(), e.raw);
+        fail_builtin(e.name, error, e.raw);
       }
       const bool integer = a.is_int &&
                            map.result.value == FunctionArgumentKind::Integer &&
@@ -3547,7 +3556,7 @@ class MirInterp {
             *query,
             function_argument_shape(e.args[0], a.is_int, dims, storage));
       } catch (const std::invalid_argument& error) {
-        fail(e.name + ": " + error.what(), e.raw);
+        fail_builtin(e.name, error, e.raw);
       }
       r.is_int = true;
       if (query->shape_query == BuiltinShapeQueryKind::Dims)

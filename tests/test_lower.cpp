@@ -2467,7 +2467,17 @@ int main() {
   }
 
   // For loops unroll: scalar-loop normal model vs per-term var reference.
-  {
+  // The strict tier keeps Stan's order, so it is held bitwise. The default
+  // tier vectorizes the loop, which sums the adjoint of mu, a scalar that
+  // every trip reads, in another grouping (pass_vectorize_for_interp), so
+  // the gradient is held to the project's ULP budget there.
+  const char* const strict_env = std::getenv("STANLI_STRICT");
+  const std::string strict_saved = strict_env ? strict_env : "";
+  for (const bool strict : {true, false}) {
+    if (strict)
+      test_setenv("STANLI_STRICT", "1", 1);
+    else
+      test_unsetenv("STANLI_STRICT");
     DataMap d;
     d.set_int("N", 3);
     d.set_real_array("y", {1.0, 2.0, 3.0});
@@ -2475,6 +2485,10 @@ int main() {
     Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.4;
     double g = 0, lp = lex.gradient(&g);
+    if (strict_env)
+      test_setenv("STANLI_STRICT", strict_saved.c_str(), 1);
+    else
+      test_unsetenv("STANLI_STRICT");
 
     using stan::math::var;
     var mu = 0.4;
@@ -2483,8 +2497,12 @@ int main() {
     for (int n = 0; n < 3; ++n)
       acc = acc + stan::math::normal_lpdf<true>(yv[n], mu, 1.0);
     acc.grad();
-    expect_eq("loopy lp", lp, acc.val());
-    expect_eq("loopy dmu", g, mu.adj());
+    const std::string tier = strict ? " strict" : " default";
+    expect_eq("loopy lp" + tier, lp, acc.val());
+    if (strict)
+      expect_eq("loopy dmu" + tier, g, mu.adj());
+    else
+      expect_ulp("loopy dmu" + tier, g, mu.adj());
     stan::math::recover_memory();
   }
 
@@ -5227,14 +5245,22 @@ int main() {
     run({1}, 1.0, "indexed shape guard row and column");
     run({2, 2}, 2.0, "indexed shape guard duplicate");
 
+    // Stan raises the index error when the log density runs, and so does
+    // the compiled program: the selector is checked where it is reached.
     DataMap bad;
     bad.set_int("K", 2);
     bad.set_int_array("idx", {1, 4});
     bool threw = false;
     try {
-      (void)compile_model(mir, bad);
-    } catch (const CompileError& e) {
-      threw = std::string(e.what()).find("out of bounds") != std::string::npos;
+      CompiledModel cm = compile_model(mir, bad);
+      Executor ex(std::move(cm.program));
+      for (int i = 0; i < 10; ++i) ex.params_data()[i] = 0.1 * (i + 1);
+      double grad[10] = {};
+      (void)ex.gradient(grad);
+    } catch (const std::exception& e) {
+      threw = std::string(e.what()).find(
+                  "index 4 out of range; expecting index to be between 1 "
+                  "and 3") != std::string::npos;
     }
     check(threw, "indexed shape guard rejects reached out-of-bounds index");
   }
@@ -6055,10 +6081,20 @@ int main() {
     d.set_int_array("counts", {1, 2, 3});
     d.set_real_array("mat", matv, {2, 3});
     CompiledModel lm = compile_model(slurp("tests/fixtures/lsepair.mir"), d);
-    check(count_opcode(lm, OP_LSE2) > 0,
-          "lsepair: two-argument log_sum_exp uses its direct opcode");
-    check(count_opcode(lm, OP_LOG_DIFF_EXP) > 0,
-          "lsepair: log_diff_exp uses its direct opcode");
+    // StanLIR computes both as elementwise Binary ops: count the ones whose
+    // result is a container, which the width-1 lowering never produced.
+    const auto container_binaries = [&](stanli::ir::BinaryOp op) {
+      const stanli::ir::Module& m = *lm.program.program->module;
+      int n = 0;
+      for (const stanli::ir::Op* o : stanli::testutil::direct_ops(lm.program))
+        n += o->kind == stanli::ir::OpKind::Binary && o->sub == (uint16_t)op &&
+             o->n_out == 1 && m.type(m.out(*o, 0)).rank > 0;
+      return n;
+    };
+    check(container_binaries(stanli::ir::BinaryOp::LogSumExp) >= 3,
+          "lsepair: two-argument log_sum_exp is elementwise on containers");
+    check(container_binaries(stanli::ir::BinaryOp::LogDiffExp) >= 3,
+          "lsepair: log_diff_exp is elementwise on containers");
     Executor lex(std::move(lm.program));
     // Declaration order: a[3], b.
     const double pts[2][4] = {{0.4, -0.7, 0.25, 0.6},
