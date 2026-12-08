@@ -1425,10 +1425,35 @@ void Exec::exec_adj_accum(const Op& op) {
         for (int64_t n = 0; n < ls; ++n) c[start + n] += V(src)[n];
         return;
       }
+      // A run of equal indices adds to a register and stores once: each
+      // cell gets the same additions in the same order, bit for bit,
+      // without a store-to-load round trip per element (sorted group
+      // indices put a group's rows next to each other).
+      const double* iv = V(idx);
+      const double* sv = V(src);
+      const bool desc = (op.law & kDescending) != 0;
+      int64_t prev = -1;
+      double acc = 0.0;
       for (int64_t k = 0; k < n_idx; ++k) {
-        const int64_t n = (op.law & kDescending) ? n_idx - 1 - k : k;
-        c[checked_index(V(idx)[n], size)] += V(src)[ls == 1 ? 0 : n];
+        const int64_t n = desc ? n_idx - 1 - k : k;
+        const double raw = iv[n];
+        // A bad index raises after the run so far is stored, as adding
+        // one element at a time leaves the cells.
+        if (!(raw >= 0.0 && raw < (double)size && raw == std::trunc(raw))) {
+          if (prev >= 0) c[prev] = acc;
+          checked_index(raw, size);
+        }
+        const int64_t at = (int64_t)raw;
+        const double x = sv[ls == 1 ? 0 : n];
+        if (at == prev) {
+          acc += x;
+        } else {
+          if (prev >= 0) c[prev] = acc;
+          acc = c[at] + x;
+          prev = at;
+        }
       }
+      if (prev >= 0) c[prev] = acc;
       return;
     }
     case AdjMode::GatherFrom: {
@@ -2427,11 +2452,26 @@ extern "C" int64_t jit_bulk_scatter_add(double* __restrict dst,
                                         int64_t size,
                                         const double* __restrict idx,
                                         int64_t n) noexcept {
+  // A run of equal indices adds to a register and stores once, with the
+  // same additions per cell in the same order (as the interpreter's
+  // AdjMode::Scatter).
+  int64_t prev = -1;
+  double acc = 0.0;
   for (int64_t k = 0; k < n; ++k) {
     const int64_t i = bulk_index(idx[k], size);
-    if (i < 0) return k;
-    dst[i] += src[k];
+    if (i < 0) {
+      if (prev >= 0) dst[prev] = acc;
+      return k;
+    }
+    if (i == prev) {
+      acc += src[k];
+    } else {
+      if (prev >= 0) dst[prev] = acc;
+      acc = dst[i] + src[k];
+      prev = i;
+    }
   }
+  if (prev >= 0) dst[prev] = acc;
   return n;
 }
 

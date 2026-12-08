@@ -1866,3 +1866,201 @@ fn a_const_that_an_insert_overwrites_is_copied_every_run() {
         }
     }
 }
+
+// ---- scatter runs and the kernel-call cap ----------------------------------
+
+const A_SCATTER: u16 = 4;
+const DESCENDING: u8 = 1;
+
+/// A Scatter adjoint into a cell of `size` from `src` (length `ls`) at
+/// `idx`, in a function of its own; the cell starts at `base`. Returns the
+/// status, the adjoints and the errors.
+/// With `const_idx`, the indices are a pooled constant instead of data.
+fn scatter(
+    base: &[f64],
+    src: &[f64],
+    idx: &[f64],
+    law: u8,
+    const_idx: bool,
+) -> (i32, Vec<f64>, Vec<String>) {
+    let size = base.len() as i32;
+    let mut b = Builder::new();
+    let bwd = b.begin_function();
+    let dst = b.vec(size);
+    let s = b.arg(src.len() as i32, 0);
+    let i = if const_idx {
+        b.konst_vec(idx)
+    } else {
+        b.arg(idx.len() as i32, src.len() as u32)
+    };
+    b.emit(op::ADJ_ACCUM, A_SCATTER, law, &[dst, s, i], &[], 0, 0, 0);
+    b.cells(bwd, &[dst]);
+    b.entries[0] = bwd;
+    let n_adj = b.functions[bwd as usize].n_adj;
+    let data = [src, idx].concat();
+    let setup = |t: &mut TestFrame| t.adj[..base.len()].copy_from_slice(base);
+    let rc = same_at_levels(&b, n_adj, &data, &setup, &[0])[0];
+    let j = jit(&b.serialize(&offsets()), 2);
+    let table = callouts();
+    let mut t = TestFrame::new(&b, n_adj, data.clone(), &table);
+    setup(&mut t);
+    assert_eq!(t.run(&j, 0), rc);
+    (rc, t.adj[..base.len()].to_vec(), t.errors.clone())
+}
+
+/// What the interpreter leaves: each element added to its cell in order,
+/// up to the first bad index.
+fn scatter_want(base: &[f64], src: &[f64], idx: &[f64], desc: bool) -> Vec<f64> {
+    let mut c = base.to_vec();
+    let n = idx.len();
+    for k in 0..n {
+        let at = if desc { n - 1 - k } else { k };
+        let raw = idx[at];
+        if !(raw >= 0.0 && raw < c.len() as f64 && raw == raw.trunc()) {
+            break;
+        }
+        c[raw as usize] += src[if src.len() == 1 { 0 } else { at }];
+    }
+    c
+}
+
+/// The Scatter adjoint keeps a run of equal indices in a register and
+/// stores it when the index changes; the cells match adding each element
+/// in turn, bit for bit, ascending and descending, from a vector or a
+/// scalar, with runs and with indices that come back after a gap, and with
+/// indices from the data or from a pooled constant.
+#[test]
+fn scatter_runs_match_adding_in_order() {
+    const SIZE: usize = 12;
+    let base = noise(21, SIZE);
+    // Short of BULK_MIN, so the inline loop runs even ascending.
+    let idx: Vec<f64> = [3, 3, 3, 0, 0, 7, 3, 11, 11, 5, 5, 5, 5, 2]
+        .iter()
+        .map(|&k| k as f64)
+        .collect();
+    let src = noise(22, idx.len());
+    for (s, law, const_idx) in [
+        (src.clone(), 0, false),
+        (src.clone(), DESCENDING, false),
+        (vec![0.37], 0, false),
+        (vec![-1.5], DESCENDING, false),
+        (src.clone(), 0, true),
+        (src.clone(), DESCENDING, true),
+    ] {
+        let (rc, got, errs) = scatter(&base, &s, &idx, law, const_idx);
+        assert_eq!((rc, errs), (0, vec![]), "law {law}");
+        let want = scatter_want(&base, &s, &idx, law == DESCENDING);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "law {law} ls {}", s.len());
+    }
+}
+
+/// A bad index in the middle of a run stops the Scatter adjoint: the run
+/// so far is stored, and nothing at or after the bad index is added.
+#[test]
+fn scatter_runs_store_the_run_before_a_bad_index() {
+    const SIZE: usize = 8;
+    let base = noise(23, SIZE);
+    let src = noise(24, 10);
+    for (bad, err) in [
+        (SIZE as f64, format!("index {SIZE} of {SIZE}")),
+        (-1.0, format!("index -1 of {SIZE}")),
+        (2.5, "StanLIR: index is not an integer".to_string()),
+    ] {
+        for law in [0, DESCENDING] {
+            let mut idx: Vec<f64> = [1, 4, 4, 4, 4, 4, 6, 6, 0, 0]
+                .iter()
+                .map(|&k| k as f64)
+                .collect();
+            idx[if law == DESCENDING { 3 } else { 5 }] = bad;
+            let (rc, got, errs) = scatter(&base, &src, &idx, law, false);
+            assert_eq!(rc, 1, "{bad} law {law}");
+            assert_eq!(errs, vec![err.clone()], "{bad} law {law}");
+            let want = scatter_want(&base, &src, &idx, law == DESCENDING);
+            for k in 0..SIZE {
+                assert_eq!(
+                    got[k].to_bits(),
+                    want[k].to_bits(),
+                    "{bad} law {law} cell {k}"
+                );
+            }
+        }
+    }
+}
+
+/// The status and message of compiling `b`.
+fn compile_status(b: &Builder) -> (i32, String) {
+    let slr = b.serialize(&offsets());
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: 0,
+        opt_level: 2,
+        reserved: 0,
+    };
+    let mut code: Code = crate::empty_code();
+    let mut err = [0u8; 512];
+    let rc = unsafe {
+        crate::stanli_jit_compile(
+            slr.as_ptr(),
+            slr.len(),
+            &opt,
+            &mut code,
+            err.as_mut_ptr() as *mut std::ffi::c_char,
+            err.len(),
+        )
+    };
+    unsafe { crate::stanli_jit_code_free(&mut code) };
+    let len = err.iter().position(|&c| c == 0).unwrap_or(err.len());
+    (rc, String::from_utf8_lossy(&err[..len]).into_owned())
+}
+
+/// A module of `n` kernel calls, straight or in a loop body.
+fn kernel_calls(n: usize, in_loop: bool) -> Builder {
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.konst(1.0);
+    let call = |b: &mut Builder| {
+        for _ in 0..n {
+            let y = b.scalar();
+            b.emit(op::CALL_KERNEL, 0, 0, &[x], &[y], 0, 0, 0);
+        }
+    };
+    if in_loop {
+        let lo = b.konst(0.0);
+        let hi = b.konst(1.0);
+        b.for_loop(lo, hi, &[], |b, _, _| {
+            call(b);
+            vec![]
+        });
+    } else {
+        call(&mut b);
+    }
+    b.entries[0] = fwd;
+    b
+}
+
+/// A module with more kernel calls outside loops than the cap is refused
+/// as too large before anything is compiled; calls in a loop body do not
+/// count.
+#[test]
+fn kernel_calls_outside_loops_are_capped() {
+    let cap = crate::lower::MAX_STRAIGHT_KERNEL_CALLS;
+    let (rc, msg) = compile_status(&kernel_calls(cap + 1, false));
+    assert_eq!(rc, crate::ERR_TOO_LARGE, "{msg}");
+    assert!(
+        msg.contains(&format!("{} kernel calls outside loops", cap + 1)),
+        "{msg}"
+    );
+    let slr = |b: &Builder| crate::slr1::decode(&b.serialize(&offsets())).unwrap();
+    assert_eq!(
+        crate::lower::straight_kernel_calls(&slr(&kernel_calls(cap, false))),
+        cap
+    );
+    assert_eq!(
+        crate::lower::straight_kernel_calls(&slr(&kernel_calls(cap + 1, true))),
+        0
+    );
+    let (rc, msg) = compile_status(&kernel_calls(64, false));
+    assert_eq!(rc, 0, "{msg}");
+}
