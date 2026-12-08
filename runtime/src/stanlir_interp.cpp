@@ -768,10 +768,20 @@ void reduce_pullback(ReduceOp op, const double* x, int64_t n, double y,
     case ReduceOp::LogSumExp: {
       // Stan Math's reverse mode (and OP_LOG_SUM_EXP) takes the partials as
       // one Eigen array exp, whose packet exp can round a last bit away
-      // from std::exp.
-      const Eigen::ArrayXd partials =
-          (Eigen::Map<const Eigen::ArrayXd>(x, (Eigen::Index)n) - y).exp();
-      for (int64_t k = 0; k < n; ++k) c[k] += t * partials[k];
+      // from std::exp. The partials go through an aligned stack buffer in
+      // chunks whose length is a multiple of every packet size, so the
+      // same elements take the packet exp and the scalar tail as in one
+      // aligned ArrayXd of length n, without allocating on every call.
+      constexpr int64_t kChunk = 64;
+      alignas(64) double partials[kChunk];
+      for (int64_t at = 0; at < n; at += kChunk) {
+        const int64_t m = std::min(kChunk, n - at);
+        Eigen::Map<Eigen::ArrayXd, Eigen::AlignedMax>(partials,
+                                                      (Eigen::Index)m) =
+            (Eigen::Map<const Eigen::ArrayXd>(x + at, (Eigen::Index)m) - y)
+                .exp();
+        for (int64_t k = 0; k < m; ++k) c[at + k] += t * partials[k];
+      }
       return;
     }
     default:
