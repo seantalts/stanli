@@ -157,6 +157,14 @@ class JitRunner {
   // Stores each site's idata and udata in frame.ctxs.
   static void bind_sites(const Module& m, IrFrame& frame) noexcept;
 
+  // The native entries of an AD pair (JitDirect). Empty when either
+  // function lacks a native entry, when the code is not installed in this
+  // process, or when the policy counts runs (direct calls are not counted).
+  JitDirect direct(uint32_t fwd, uint32_t bwd) const noexcept;
+  // Whether `d`'s code may run in this process and fork epoch. After a
+  // fork, run() installs the code again and direct() gives the new entries.
+  static bool current(const JitDirect& d) noexcept;
+
  private:
   JitRunner();
   struct Impl;

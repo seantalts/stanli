@@ -70,6 +70,23 @@ int32_t stanli_jit_exec_install(const stanli_jit_code* code,
 int32_t stanli_jit_exec_run(const stanli_jit_exec* exec, uint32_t entry_idx,
                             stanli_jit_frame* frame);
 
+/* An entry point that a caller runs directly: entry(frame, base) returns
+ * STANLI_JIT_OK or STANLI_JIT_ERR_RUNTIME, as stanli_jit_exec_run does. */
+typedef int32_t (*stanli_jit_entry_fn)(stanli_jit_frame* frame,
+                                       const void* base);
+
+/* For a caller that runs one entry many times (a solver callback): the
+ * address of entry `entry_idx` in *fn and the base that it takes in *base.
+ * Returns STANLI_JIT_OK or a negative STANLI_JIT_EXEC_ERR_* code. The
+ * address stays valid while `exec` lives; call it only while
+ * stanli_jit_exec_current(exec) returns 1. */
+int32_t stanli_jit_exec_entry(const stanli_jit_exec* exec, uint32_t entry_idx,
+                              const void** fn, const void** base);
+
+/* 1 when `exec` was installed in this process and fork epoch, else 0: the
+ * check that stanli_jit_exec_run makes before every call. */
+int32_t stanli_jit_exec_current(const stanli_jit_exec* exec);
+
 /* Unmaps the code. NULL is allowed. */
 void stanli_jit_exec_free(stanli_jit_exec* exec);
 

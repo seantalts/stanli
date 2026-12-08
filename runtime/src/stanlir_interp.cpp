@@ -1555,6 +1555,14 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     };
     param_cells_ = cells(m.functions[ad.fwd_fn].params);
     result_cells_ = cells(m.functions[ad.fwd_fn].results);
+    const auto values = [&](const std::vector<ValueId>& vs) {
+      std::vector<CellAt> out;
+      for (ValueId v : vs)
+        out.push_back({(int64_t)m.val_offset[v.v], m.type(v).size()});
+      return out;
+    };
+    param_vals_ = values(m.functions[ad.fwd_fn].params);
+    result_vals_ = values(m.functions[ad.fwd_fn].results);
   }
   ctxs_.resize(m.sites.size());
   states_.resize(m.sites.size());
@@ -1653,20 +1661,27 @@ void InterpRunner::load_params(const Function& fn, const double* params) {
 
 void InterpRunner::set_jit(std::shared_ptr<const JitRunner> code) {
   jit_ = std::move(code);
+  direct_ = JitDirect();
   // Generated code reads each site's idata and udata from the frame.
-  if (jit_) JitRunner::bind_sites(m_, frame_);
+  if (jit_) {
+    JitRunner::bind_sites(m_, frame_);
+    if (ad_.fwd_fn != kNone && ad_.bwd_fn != kNone)
+      direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
+  }
+}
+
+void InterpRunner::throw_failure() {
+  frame_.reverse_ready = false;
+  std::exception_ptr e = frame_.exception;
+  frame_.exception = nullptr;
+  if (!e) throw std::logic_error("StanLIR: failure without an exception");
+  std::rethrow_exception(e);
 }
 
 void InterpRunner::run_or_throw(uint32_t fn) {
   const int32_t status =
       jit_ ? jit_->run(m_, fn, frame_) : interpret(m_, fn, frame_);
-  if (status != 0) {
-    frame_.reverse_ready = false;
-    std::exception_ptr e = frame_.exception;
-    frame_.exception = nullptr;
-    if (!e) throw std::logic_error("StanLIR: failure without an exception");
-    std::rethrow_exception(e);
-  }
+  if (status != 0) throw_failure();
 }
 
 double InterpRunner::forward(const double* params) {
@@ -1782,9 +1797,66 @@ void InterpRunner::callback_backward(const double* seeds, double* grad) {
   run_backward(seeds, 0.0, grad);
 }
 
+void InterpRunner::jacobian_direct(const double* params, double* results,
+                                   double* jac) {
+  // callback_jacobian's steps, in its order, with the entries called
+  // directly. A solver calls this a few hundred times per gradient on a
+  // program of a few dozen scalar ops, where JitRunner::run's dispatch, and
+  // calls to memset and memcpy for a few doubles, cost as much as the code.
+  prepare(0, false);
+  for (const CellAt& p : param_vals_) {
+    copy_values(vals_.data() + p.off, params, p.len);
+    params += p.len;
+  }
+  if (direct_.fwd(&frame_, direct_.base) != 0) throw_failure();
+  frame_.reverse_ready = true;
+  for (const CellAt& r : result_vals_) {
+    copy_values(results, vals_.data() + r.off, r.len);
+    results += r.len;
+  }
+  const bool multi_sweep = frame_.multi_sweep;
+  double* const adj = adj_.data();
+  const size_t n_adj = adj_.size();
+  for (const CellAt& r : result_cells_) {
+    for (int64_t k = 0; k < r.len; ++k) {
+      if (!frame_.reverse_ready)
+        throw std::logic_error(
+            "StanLIR: a reverse sweep needs a successful forward first");
+      std::memset(adj, 0, n_adj * sizeof(double));
+      if (multi_sweep)
+        frame_.tape.rewind_cursors();
+      else
+        frame_.reverse_ready = false;
+      frame_.lp_adj = 0.0;
+      frame_.mode = 0;
+      if (r.off >= 0) adj[r.off + k] = 1.0;
+      if (direct_.bwd(&frame_, direct_.base) != 0) throw_failure();
+      for (const CellAt& p : param_cells_) {
+        if (p.off >= 0)
+          copy_values(jac, adj + p.off, p.len);
+        else
+          for (int64_t j = 0; j < p.len; ++j) jac[j] = 0.0;
+        jac += p.len;
+      }
+    }
+  }
+}
+
 void InterpRunner::callback_jacobian(const double* params, double* results,
                                      double* jac) {
-  callback_forward(params, results);
+  if (direct_) {
+    if (JitRunner::current(direct_)) {
+      jacobian_direct(params, results, jac);
+      return;
+    }
+    // Installed before a fork: run() below installs the code again, and
+    // the next call takes its new entries.
+    direct_ = JitDirect();
+    callback_forward(params, results);
+    direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
+  } else {
+    callback_forward(params, results);
+  }
   const Function& bwd = m_.functions[ad_.bwd_fn];
   int64_t width = 0;
   for (const CellAt& p : param_cells_) width += p.len;

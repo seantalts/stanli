@@ -448,5 +448,51 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
   return interpret(m, fn, frame);
 }
 
+JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
+  JitDirect d;
+#ifdef STANLI_HAS_JIT
+  const Impl& I = *impl_;
+  if (!I.fallback.empty() || I.count ||
+      I.broken.load(std::memory_order_acquire))
+    return d;
+  int fwd_entry = -1, bwd_entry = -1;
+  for (int k = 0; k < STANLI_JIT_ENTRY_COUNT; ++k) {
+    if (fwd_entry < 0 && I.entry_fn[k] == fwd) fwd_entry = k;
+    if (bwd_entry < 0 && I.entry_fn[k] == bwd) bwd_entry = k;
+  }
+  stanli_jit_exec* exec = I.exec.load(std::memory_order_acquire);
+  if (fwd_entry < 0 || bwd_entry < 0 || !exec || !stanli_jit_exec_current(exec))
+    return d;
+  const void* f = nullptr;
+  const void* b = nullptr;
+  const void* base = nullptr;
+  const void* base_b = nullptr;
+  if (stanli_jit_exec_entry(exec, (uint32_t)fwd_entry, &f, &base) !=
+          STANLI_JIT_OK ||
+      stanli_jit_exec_entry(exec, (uint32_t)bwd_entry, &b, &base_b) !=
+          STANLI_JIT_OK ||
+      base != base_b)
+    return d;
+  d.exec = exec;
+  d.fwd = reinterpret_cast<JitDirect::EntryFn>(const_cast<void*>(f));
+  d.bwd = reinterpret_cast<JitDirect::EntryFn>(const_cast<void*>(b));
+  d.base = base;
+#else
+  (void)fwd;
+  (void)bwd;
+#endif
+  return d;
+}
+
+bool JitRunner::current(const JitDirect& d) noexcept {
+#ifdef STANLI_HAS_JIT
+  return d.exec &&
+         stanli_jit_exec_current(static_cast<const stanli_jit_exec*>(d.exec));
+#else
+  (void)d;
+  return false;
+#endif
+}
+
 }  // namespace ir
 }  // namespace stanli

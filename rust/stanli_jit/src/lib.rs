@@ -384,6 +384,56 @@ pub unsafe extern "C" fn stanli_jit_exec_run(
     })
 }
 
+/// The address of entry `entry_idx` and the base address that its code
+/// takes as its second argument, for a caller that runs the entry many times
+/// (a solver callback). The address stays valid while `exec` lives, but only
+/// in the process and fork epoch where `stanli_jit_exec_current` returns 1.
+///
+/// # Safety
+/// `exec` must come from `stanli_jit_exec_install` and be live; `out_fn` and
+/// `out_base` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn stanli_jit_exec_entry(
+    exec: *const Exec,
+    entry_idx: u32,
+    out_fn: *mut *const u8,
+    out_base: *mut *const u8,
+) -> i32 {
+    if exec.is_null() || out_fn.is_null() || out_base.is_null() {
+        return EXEC_ERR_INVALID;
+    }
+    guard_or(EXEC_ERR_PANIC, || {
+        let e = unsafe { &*exec };
+        let Some(&off) = e.entry_offset.get(entry_idx as usize) else {
+            return EXEC_ERR_NO_ENTRY;
+        };
+        if off == NO_ENTRY {
+            return EXEC_ERR_NO_ENTRY;
+        }
+        let base = e.mem.ptr();
+        unsafe {
+            *out_fn = base.add(off as usize);
+            *out_base = base;
+        }
+        OK
+    })
+}
+
+/// 1 when `exec` was installed in this process and fork epoch, so that its
+/// entries may run; 0 otherwise. This is the check that
+/// `stanli_jit_exec_run` makes on every call.
+///
+/// # Safety
+/// `exec` must be NULL or live.
+#[no_mangle]
+pub unsafe extern "C" fn stanli_jit_exec_current(exec: *const Exec) -> i32 {
+    if exec.is_null() {
+        return 0;
+    }
+    let e = unsafe { &*exec };
+    i32::from(e.mem.origin().is_current())
+}
+
 /// Frees an exec.
 ///
 /// # Safety

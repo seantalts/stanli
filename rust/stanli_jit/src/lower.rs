@@ -380,7 +380,11 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
             code: &mut code,
             chunks: &mut chunks,
         };
-        plan.region(f.body, &mut on_stack, 0).map_err(ctx)?;
+        // A light body runs inline whole, as a light loop does, and never
+        // calls a chunk.
+        if !light_body(m, f) {
+            plan.region(f.body, &mut on_stack, 0).map_err(ctx)?;
+        }
         let bytes = compile_fn(m, fi, &target, FnBody::Whole, &chunks).map_err(ctx)?;
         entry_offset[k] = code.place(bytes)?;
     }
@@ -642,6 +646,11 @@ fn build(
             o.tape_f64_cursor,
         ]
         .map(|off| (off, b.declare_var(I64)));
+        // A light body is lowered as a light loop's body is: its promoted
+        // scalars live in variables from the entry, which loads those that
+        // it touches, and every write outside a nested loop also stores at
+        // once, so memory holds the interpreter's values at the return.
+        let light = matches!(body, FnBody::Whole) && light_body(m, f);
         let mut l = Lower {
             b,
             m,
@@ -657,7 +666,7 @@ fn build(
             tmp: None,
             fail,
             uses_adj: false,
-            promo: plan(m, f, multi_vals(m)),
+            promo: plan(m, f, multi_vals(m), light),
             vars: Default::default(),
             shadows: Default::default(),
             marks: Default::default(),
@@ -681,11 +690,18 @@ fn build(
             op_insts: measure.then(Vec::new),
         };
         l.b.switch_to_block(start);
+        let light = light && !l.promo.slots.is_empty();
+        if light {
+            l.enter_light_body();
+        }
         match body {
             FnBody::Whole => {
                 l.region(f.body)?;
             }
             FnBody::Range(r, start, end) => l.region_range(r, start, end)?,
+        }
+        if light {
+            l.light_depth -= 1;
         }
         debug_assert!(l.scopes.is_empty());
         after = l.op_insts.take().unwrap_or_default();
@@ -831,6 +847,20 @@ fn cell_at(f: &crate::slr1::Func, v: u32) -> Option<i64> {
 /// Whether For or While `o` is a light loop (see `Promo`): its regions
 /// call no kernel and hold fewer than `LIGHT_OPS` ops.
 fn light_loop(m: &Module, o: &Op) -> bool {
+    light_regions(m, (0..o.n_regions as usize).map(|k| m.region_of(o, k)))
+}
+
+/// Whether the whole body of function `f` is light, as a light loop's
+/// regions are: it calls no kernel and holds fewer than `LIGHT_OPS` ops.
+/// Such a body (a solver callback's right-hand side, typically) keeps its
+/// promoted scalars in variables from its entry (see `Promo`).
+fn light_body(m: &Module, f: &crate::slr1::Func) -> bool {
+    light_regions(m, std::iter::once(f.body))
+}
+
+/// Whether regions `rs` call no kernel and hold fewer than `LIGHT_OPS` ops
+/// together.
+fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
     fn calls(m: &Module, r: u32, depth: u32) -> bool {
         let ri = r as usize;
         if ri >= m.regions.len() || depth >= MAX_DEPTH {
@@ -843,8 +873,7 @@ fn light_loop(m: &Module, o: &Op) -> bool {
         })
     }
     let mut n = 0;
-    for k in 0..o.n_regions as usize {
-        let r = m.region_of(o, k);
+    for r in rs {
         if calls(m, r, 0) {
             return false;
         }
@@ -853,8 +882,10 @@ fn light_loop(m: &Module, o: &Op) -> bool {
     n < LIGHT_OPS
 }
 
-/// Chooses the promoted slots of function `f` (see `Promo`).
-fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>) -> Promo {
+/// Chooses the promoted slots of function `f` (see `Promo`). With
+/// `light`, the whole body is light (`light_body`) and is lowered whole, so
+/// its scalars are promoted as a light loop's are.
+fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: bool) -> Promo {
     use std::collections::HashSet;
     struct Scan<'a> {
         m: &'a Module,
@@ -915,7 +946,7 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>) -> Promo
         pinned: HashSet::new(),
         on_stack: vec![false; m.regions.len()],
     };
-    s.region(f.body, false, 0);
+    s.region(f.body, light, 0);
     let multi_adj = merge_ranges(
         (0..f.val_to_adj_cell.len() as u32)
             .filter(|&v| (v as usize) < m.types.len() && m.ty(v).len >= 2)
@@ -4111,6 +4142,41 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(())
     }
 
+    /// Enters a light function body (`light_body`): loads the variables of
+    /// the promoted slots that the body touches, as a light loop's preheader
+    /// does, and lowers the body inside the light scope.
+    fn enter_light_body(&mut self) {
+        let m = self.m;
+        let body = self.f.body as usize;
+        let mut keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut on_stack = vec![false; m.regions.len()];
+        on_stack[body] = true;
+        for &a in &m.regions[body].args {
+            self.touched_value(a, &mut keys, &mut seen);
+        }
+        for &qi in &m.regions[body].ops {
+            let q = m.ops[qi as usize];
+            self.touched(&q, &mut keys, &mut seen, &mut on_stack, 1);
+        }
+        self.load_promoted(keys);
+        self.light_depth += 1;
+        self.light_base = self.scopes.len();
+    }
+
+    /// Defines the variables of promoted slots `keys` from memory.
+    fn load_promoted(&mut self, keys: Vec<(Sp, i64)>) {
+        for key in keys {
+            if key.0 == Sp::Adj {
+                self.uses_adj = true;
+            }
+            let v = self.var_of(key);
+            let (p, at) = self.slot_addr(key);
+            let x = self.b.ins().load(F64, mem(), p, at);
+            self.b.def_var(v, x);
+        }
+    }
+
     /// A For or While. The outermost light loop around a point loads the
     /// variables of the promoted slots that it touches (see `Promo`).
     fn lower_loop(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
@@ -4120,15 +4186,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             let mut seen = std::collections::HashSet::new();
             let mut on_stack = vec![false; self.m.regions.len()];
             self.touched(o, &mut keys, &mut seen, &mut on_stack, 0);
-            for key in keys {
-                if key.0 == Sp::Adj {
-                    self.uses_adj = true;
-                }
-                let v = self.var_of(key);
-                let (p, at) = self.slot_addr(key);
-                let x = self.b.ins().load(F64, mem(), p, at);
-                self.b.def_var(v, x);
-            }
+            self.load_promoted(keys);
             self.light_depth += 1;
         }
         let outer_base = self.light_base;
@@ -4170,16 +4228,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             inner.push(ri);
         }
         for v in vals {
-            let t = m.ty(v);
-            if t.len != 1 {
-                continue;
-            }
-            let cell = cell_at(self.f, v).map(|at| (Sp::Adj, at));
-            for key in std::iter::once((Sp::Vals, t.off)).chain(cell) {
-                if self.promo.slots.contains(&key) && seen.insert(key) {
-                    keys.push(key);
-                }
-            }
+            self.touched_value(v, keys, seen);
         }
         for ri in inner {
             on_stack[ri] = true;
@@ -4188,6 +4237,26 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.touched(&q, keys, seen, on_stack, depth + 1);
             }
             on_stack[ri] = false;
+        }
+    }
+
+    /// Adds the promoted slots of scalar `v` (its value and adjoint cell)
+    /// to `keys`, in first-touch order.
+    fn touched_value(
+        &self,
+        v: u32,
+        keys: &mut Vec<(Sp, i64)>,
+        seen: &mut std::collections::HashSet<(Sp, i64)>,
+    ) {
+        let t = self.m.ty(v);
+        if t.len != 1 {
+            return;
+        }
+        let cell = cell_at(self.f, v).map(|at| (Sp::Adj, at));
+        for key in std::iter::once((Sp::Vals, t.off)).chain(cell) {
+            if self.promo.slots.contains(&key) && seen.insert(key) {
+                keys.push(key);
+            }
         }
     }
 

@@ -19,13 +19,17 @@ which the StanLIR loop engine uses by default; its other client is
   header again when 0A changes it.
 - [`include/stanli_jit_exec.h`](include/stanli_jit_exec.h) is this crate's
   own companion header. It declares `stanli_jit_available`,
-  `stanli_jit_exec_install`, `stanli_jit_exec_run` and
+  `stanli_jit_exec_install`, `stanli_jit_exec_run`,
+  `stanli_jit_exec_entry`, `stanli_jit_exec_current` and
   `stanli_jit_exec_free`, which put a compiled `stanli_jit_code` into W^X
-  memory and run one of its entries. A module has four entries (Fwd, Bwd,
+  memory and run one of its entries. `stanli_jit_exec_entry` gives an
+  entry's address to a caller that runs it many times, such as a solver
+  callback; that caller checks `stanli_jit_exec_current` once per batch of
+  calls instead of once per call. A module has four entries (Fwd, Bwd,
   WriteArray, Jvp). An entry that the module lacks has the offset
   `STANLI_JIT_NO_ENTRY` (`UINT64_MAX`), and running it returns
   `STANLI_JIT_EXEC_ERR_NO_ENTRY`.
-- `src/lib.rs` implements these seven functions, and they are the only
+- `src/lib.rs` implements these nine functions, and they are the only
   global symbols of the prelinked archive.
 
 ## How a compile works

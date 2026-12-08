@@ -1739,6 +1739,127 @@ void test_loop_compaction() {
   check_parity("compaction, keyed by the outer trip", keyed, pk, points);
 }
 
+// ---------------------------------------------------------------------------
+// Loop unswitching
+
+// The shape of an inlined function with early returns, called in a loop:
+// an outer loop over data status[j] and an inner loop whose body tests
+// status[j] == 0 and a test of a parameter made before both loops, neither
+// of which changes per trip, then tests a value that changes per trip.
+Prog unswitch_program() {
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::vec(2));
+        const ValueId status = b.data(Type::vec(3), 0);
+        const ValueId t0 = b.extract(th, {i32(b, 0)});
+        const ValueId t1 = b.extract(th, {i32(b, 1)});
+        const ValueId pos = b.cmp(CmpOp::Gt, t1, b.constant(0.0));
+        const auto outer = b.for_loop(
+            i32(b, 0), i32(b, 2), {b.constant(0.0)},
+            [&](ValueId j, const std::vector<ValueId>& co) {
+              const ValueId sj = b.extract(status, {j});
+              const ValueId is0 = b.cmp(CmpOp::Eq, sj, b.constant(0.0));
+              const auto inner = b.for_loop(
+                  i32(b, 1), i32(b, 6), {b.constant(0.0)},
+                  [&](ValueId i, const std::vector<ValueId>& c) {
+                    const ValueId xi = mul(b, b.cast(CastOp::ToF64, i), t0);
+                    // dH == 0 ? negative_infinity() : log(dH) + eta
+                    const ValueId l = b.if_else(
+                        pos,
+                        [&] {
+                          return std::vector<ValueId>{
+                              add(b, b.unary(UnaryOp::Log, t1), xi)};
+                        },
+                        [&] {
+                          return std::vector<ValueId>{b.constant(-kInf)};
+                        })[0];
+                    // if (status == 0) return -exp(l);
+                    const auto r = b.if_else(
+                        is0,
+                        [&] {
+                          return std::vector<ValueId>{
+                              b.unary(UnaryOp::Neg, b.unary(UnaryOp::Exp, l)),
+                              i32(b, 1)};
+                        },
+                        [&] {
+                          return std::vector<ValueId>{b.constant(0.0),
+                                                      i32(b, 0)};
+                        });
+                    const ValueId done = b.cmp(CmpOp::Ne, r[1], i32(b, 0));
+                    // return log1p(t0 * t0) + xi - exp(l);
+                    const ValueId v = b.if_else(
+                        done, [&] { return std::vector<ValueId>{r[0]}; },
+                        [&] {
+                          const ValueId h =
+                              b.unary(UnaryOp::Log1p, mul(b, t0, t0));
+                          return std::vector<ValueId>{
+                              b.binary(BinaryOp::Sub, add(b, h, xi),
+                                       b.unary(UnaryOp::Exp, l))};
+                        })[0];
+                    // Changes per trip: stays in the loop.
+                    const ValueId big = b.cmp(CmpOp::Gt, xi, b.constant(1.0));
+                    const ValueId w = b.if_else(
+                        big,
+                        [&] {
+                          return std::vector<ValueId>{
+                              mul(b, v, b.constant(2.0))};
+                        },
+                        [&] { return std::vector<ValueId>{v}; })[0];
+                    return std::vector<ValueId>{add(b, c[0], w)};
+                  });
+              return std::vector<ValueId>{add(b, co[0], inner[0])};
+            });
+        b.target_add(outer[0]);
+      },
+      {0.0, 1.0, 0.0});
+}
+
+// Whether every innermost For body of region `r` holds exactly `n_if` Ifs.
+bool innermost_ifs(const Module& m, uint32_t r, int n_if, int* loops) {
+  bool ok = true;
+  for (uint32_t oi : m.regions[r].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == OpKind::For &&
+        count_in(m, op.first_region, OpKind::For, -1, true) == 0) {
+      ++*loops;
+      ok = ok && count_in(m, op.first_region, OpKind::If, -1, true) == n_if;
+      continue;
+    }
+    for (int k = 0; k < op.n_regions; ++k)
+      ok = innermost_ifs(m, op.first_region + (uint32_t)k, n_if, loops) && ok;
+  }
+  return ok;
+}
+
+void test_unswitch_loops() {
+  const Prog before = unswitch_program();
+  const std::vector<std::vector<double>> points = {
+      {0.4, 0.8}, {0.3, -0.5}, {0.2, 0.0}, {-0.1, 2.5}};
+  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Strict    ? "strict "
+                            : mode == FpMode::Default ? "default "
+                                                      : "fast ";
+    Prog p = before;
+    const PassStats st = run_stanlir_passes(p.m, p.fn, mode_options(mode));
+    expect_true(tag + "loops unswitched", st.loops_unswitched >= 2);
+    int loops = 0;
+    expect_true(tag + "only the per-trip test stays in each inner loop",
+                innermost_ifs(p.m, p.m.functions[p.fn].body, 1, &loops));
+    expect_true(tag + "one inner loop per case", loops >= 4);
+    // Unswitching moves no arithmetic: strict keeps every bit, in the
+    // interpreter and in generated code.
+    const double rtol = mode == FpMode::Strict ? 0.0 : 1e-13;
+    check_parity(tag + "unswitch", before, p, points, rtol);
+    check_parity(tag + "unswitch native", before, p, points, rtol, true);
+  }
+  // Off: nothing moves.
+  Prog q = before;
+  PassOptions off = mode_options(FpMode::Strict);
+  off.unswitch = false;
+  const PassStats st = run_stanlir_passes(q.m, q.fn, off);
+  expect_count("unswitch off", st.loops_unswitched, 0);
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -1757,6 +1878,7 @@ int main() {
       {"loop_data_tables", test_loop_data_tables},
       {"loop_compaction", test_loop_compaction},
       {"fuse_run_dots", test_fuse_run_dots},
+      {"unswitch_loops", test_unswitch_loops},
   };
   for (const auto& c : cases) {
     const int before = failures;

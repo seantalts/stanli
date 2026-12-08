@@ -3519,15 +3519,51 @@ void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
 
 namespace {
 
-// Copies region `src` into the empty region `dst`: new values for its
-// arguments and every op's outputs, new regions for nested ops, and a new
-// site for each kernel call. Values defined outside `src` stay as they are.
 void clone_region(Module& m, uint32_t src, uint32_t dst,
+                  std::unordered_map<uint32_t, ValueId>& vmap);
+
+// Copies op `oi`: new values for its outputs, new regions (cloned) for its
+// regions, and a new site for a kernel call. Inputs map through `vmap`;
+// values that it does not map stay as they are. Returns the new op.
+uint32_t clone_op(Module& m, uint32_t oi,
                   std::unordered_map<uint32_t, ValueId>& vmap) {
   const auto map = [&](ValueId v) {
     const auto it = vmap.find(v.v);
     return it == vmap.end() ? v : it->second;
   };
+  const Op op = m.ops[oi];
+  vector<ValueId> ins, outs;
+  for (int k = 0; k < op.n_in; ++k) ins.push_back(map(m.in(op, k)));
+  for (int k = 0; k < op.n_out; ++k) {
+    const ValueId y = m.out(op, k);
+    const ValueId ny = add_value(m, m.type(y));
+    vmap[y.v] = ny;
+    outs.push_back(ny);
+  }
+  uint32_t aux = op.aux;
+  if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng) {
+    m.sites.push_back(m.sites[op.aux]);
+    aux = (uint32_t)m.sites.size() - 1;
+  }
+  uint32_t first_region = 0;
+  if (op.n_regions) {
+    first_region = (uint32_t)m.regions.size();
+    m.regions.resize(m.regions.size() + op.n_regions);
+    for (uint16_t k = 0; k < op.n_regions; ++k)
+      clone_region(m, op.first_region + k, first_region + k, vmap);
+  }
+  const uint32_t no =
+      add_op(m, op.kind, op.sub, ins, outs, aux, op.law, op.flags);
+  m.ops[no].n_regions = op.n_regions;
+  m.ops[no].first_region = first_region;
+  return no;
+}
+
+// Copies region `src` into the empty region `dst`: new values for its
+// arguments and every op's outputs, new regions for nested ops, and a new
+// site for each kernel call. Values defined outside `src` stay as they are.
+void clone_region(Module& m, uint32_t src, uint32_t dst,
+                  std::unordered_map<uint32_t, ValueId>& vmap) {
   for (ValueId a : m.regions[src].args) {
     const ValueId na = add_value(m, m.type(a));
     vmap[a.v] = na;
@@ -3535,31 +3571,7 @@ void clone_region(Module& m, uint32_t src, uint32_t dst,
   }
   const vector<uint32_t> ops = m.regions[src].ops;
   for (uint32_t oi : ops) {
-    const Op op = m.ops[oi];
-    vector<ValueId> ins, outs;
-    for (int k = 0; k < op.n_in; ++k) ins.push_back(map(m.in(op, k)));
-    for (int k = 0; k < op.n_out; ++k) {
-      const ValueId y = m.out(op, k);
-      const ValueId ny = add_value(m, m.type(y));
-      vmap[y.v] = ny;
-      outs.push_back(ny);
-    }
-    uint32_t aux = op.aux;
-    if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng) {
-      m.sites.push_back(m.sites[op.aux]);
-      aux = (uint32_t)m.sites.size() - 1;
-    }
-    uint32_t first_region = 0;
-    if (op.n_regions) {
-      first_region = (uint32_t)m.regions.size();
-      m.regions.resize(m.regions.size() + op.n_regions);
-      for (uint16_t k = 0; k < op.n_regions; ++k)
-        clone_region(m, op.first_region + k, first_region + k, vmap);
-    }
-    const uint32_t no =
-        add_op(m, op.kind, op.sub, ins, outs, aux, op.law, op.flags);
-    m.ops[no].n_regions = op.n_regions;
-    m.ops[no].first_region = first_region;
+    const uint32_t no = clone_op(m, oi, vmap);
     m.regions[dst].ops.push_back(no);
   }
 }
@@ -3865,6 +3877,136 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
   return fused;
 }
 
+// ---------------------------------------------------------------------------
+// Loop unswitching
+
+namespace {
+
+// A loop body larger than this is not copied.
+constexpr int64_t kUnswitchMaxLoopOps = 512;
+// The ops that one function's unswitching may copy in all.
+constexpr int64_t kUnswitchBudgetOps = 4096;
+constexpr int kUnswitchMaxRounds = 16;
+
+int64_t subtree_size(const Module& m, uint32_t r) {
+  int64_t n = 0;
+  walk_region(m, r, [&](uint32_t, uint32_t) { ++n; });
+  return n;
+}
+
+// One round: every For whose body holds, at its top level, an If on a
+// condition that the loop does not define becomes If(c) { the loop with c
+// true } else { the loop with c false }. Each copy reads a constant in place
+// of c, so the cleanup that follows folds the branch in it. Inner loops go
+// first. Returns the number of loops unswitched.
+int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
+  int n = 0;
+  const auto try_loop = [&](uint32_t li) -> uint32_t {
+    const Op loop = m.ops[li];
+    if (loop.kind != OpKind::For || loop.law != 0 || loop.n_regions != 1)
+      return kNone;
+    const uint32_t body = loop.first_region;
+    std::unordered_set<uint32_t> inside;
+    walk_regions(m, body, [&](uint32_t r) {
+      for (ValueId a : m.regions[r].args) inside.insert(a.v);
+      for (uint32_t oi : m.regions[r].ops) {
+        const Op& x = m.ops[oi];
+        for (int j = 0; j < x.n_out; ++j) inside.insert(m.out(x, j).v);
+      }
+    });
+    ValueId cond{kNone};
+    for (uint32_t oi : m.regions[body].ops) {
+      const Op& x = m.ops[oi];
+      if (x.kind != OpKind::If || x.n_regions != 2 || x.n_in < 1) continue;
+      const ValueId c = m.in(x, 0);
+      if (!inside.count(c.v) && len(m, c) == 1 && m.type(c).elem == Elem::I1) {
+        cond = c;
+        break;
+      }
+    }
+    if (cond.v == kNone) return kNone;
+    const int64_t size = subtree_size(m, body) + 1;
+    if (size > kUnswitchMaxLoopOps || 2 * size > *budget) return kNone;
+    *budget -= 2 * size;
+    const uint32_t arms = (uint32_t)m.regions.size();
+    m.regions.resize(m.regions.size() + 2);
+    vector<ValueId> loop_outs = outs_of(m, loop);
+    for (uint32_t arm = 0; arm < 2; ++arm) {
+      const double x = arm == 0 ? 1.0 : 0.0;
+      const auto [cop, c] = new_const(m, m.type(cond), &x);
+      std::unordered_map<uint32_t, ValueId> vmap{{cond.v, c}};
+      const uint32_t copy = clone_op(m, li, vmap);
+      vector<ValueId> ys;
+      for (ValueId y : loop_outs) ys.push_back(vmap.at(y.v));
+      const uint32_t yield = add_op(m, OpKind::Yield, 0, ys, {});
+      m.regions[arms + arm].ops = {cop, copy, yield};
+    }
+    vector<ValueId> outs;
+    for (ValueId y : loop_outs) outs.push_back(add_value(m, m.type(y)));
+    const uint32_t branch = add_op(m, OpKind::If, 0, {cond}, outs);
+    m.ops[branch].n_regions = 2;
+    m.ops[branch].first_region = arms;
+    // At once: a loop around this one may be copied later in this round,
+    // and its copies must read the If's results.
+    Remap rm;
+    for (size_t k = 0; k < outs.size(); ++k) rm.set(loop_outs[k], outs[k]);
+    apply_remap(m, fn_idx, rm);
+    ++n;
+    return branch;
+  };
+  std::function<void(uint32_t)> region = [&](uint32_t r) {
+    const vector<uint32_t> ops = m.regions[r].ops;
+    vector<uint32_t> out;
+    out.reserve(ops.size());
+    for (uint32_t oi : ops) {
+      const Op op = m.ops[oi];
+      for (int k = 0; k < op.n_regions; ++k)
+        region(op.first_region + (uint32_t)k);
+      const uint32_t branch = try_loop(oi);
+      out.push_back(branch != kNone ? branch : oi);
+    }
+    m.regions[r].ops = std::move(out);
+  };
+  region(m.functions[fn_idx].body);
+  return n;
+}
+
+}  // namespace
+
+int pass_unswitch_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                        PassStats* stats) {
+  int64_t budget = kUnswitchBudgetOps;
+  int total = 0;
+  for (int round = 0; round < kUnswitchMaxRounds; ++round) {
+    const int n = unswitch_round(m, fn_idx, &budget);
+    if (!n) break;
+    total += n;
+    // One light step per round: fold the branch in each copy, then its
+    // flags (an inlined function's early returns), and let LICM move the
+    // conditions that they decided out of the loop for the next round. A
+    // chain of early returns takes one round per return, so the full
+    // cleanup, which costs several times as much, runs once at the end.
+    fold_control(m, fn_idx, stats);
+    copy_propagate(m, fn_idx);
+    if (opt.const_fold) fold_constants(m, fn_idx, opt, stats);
+    if (opt.licm) {
+      Licm licm(m, fn_idx, opt);
+      const int up = licm.run();
+      if (stats) stats->licm_hoisted += up;
+    }
+    const int dead = dead_code(m, fn_idx);
+    if (stats) stats->ops_removed += dead;
+  }
+  if (total) {
+    pass_dce_and_cleanup(m, fn_idx, stats);
+    if (opt.const_fold || opt.licm)
+      pass_const_fold_and_licm(m, fn_idx, opt, stats);
+    pass_dce_and_cleanup(m, fn_idx, stats);
+  }
+  if (stats) stats->loops_unswitched += total;
+  return total;
+}
+
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
                              const PassOptions& opt) {
   PassStats st;
@@ -3894,6 +4036,12 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   if (opt.target_sums && role == FunctionRole::LogProb &&
       opt.fp_mode == FpMode::Fast) {
     pass_split_target_sums(m, fn_idx, opt, &st);
+    if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
+  }
+  // After the rounds, so that LICM has moved loop-invariant conditions out
+  // of their loops. CSE then merges what the copies compute alike.
+  if (opt.unswitch && pass_unswitch_loops(m, fn_idx, opt, &st) && opt.cse) {
+    pass_cse(m, fn_idx, opt, &st);
     if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
   }
   if (opt.gp_cov_fusion) pass_fuse_gp_diagonal_updates(m, fn_idx, &st);

@@ -792,6 +792,20 @@ int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
 
 class JitRunner;
 
+// The native forward and reverse entries of an AD pair, for a caller that
+// runs them many times (a solver callback's Jacobian) without
+// JitRunner::run's per-call entry search and fork check
+// (JitRunner::direct). Each entry takes the frame and `base` and returns
+// what JitRunner::run returns.
+struct JitDirect {
+  using EntryFn = int32_t (*)(IrFrame* frame, const void* base);
+  const void* exec = nullptr;
+  EntryFn fwd = nullptr;
+  EntryFn bwd = nullptr;
+  const void* base = nullptr;
+  explicit operator bool() const { return fwd != nullptr; }
+};
+
 // Owns one IrFrame and runs the functions of an AD pair (and, optionally,
 // the plain log density and a write_array function) on it.
 class InterpRunner {
@@ -851,6 +865,10 @@ class InterpRunner {
   void run_or_throw(uint32_t fn);
   void run_backward(const double* seeds, double lp_adj, double* grad,
                     bool continue_params = false);
+  // callback_jacobian through direct_: the same sweeps, without the
+  // per-run entry search and fork check.
+  void jacobian_direct(const double* params, double* results, double* jac);
+  [[noreturn]] void throw_failure();
 
   const Module& m_;
   AdResult ad_;
@@ -865,6 +883,9 @@ class InterpRunner {
     int64_t len;
   };
   std::vector<CellAt> param_cells_, result_cells_;
+  // The same for the values of the forward function's parameters and
+  // results: their offsets in vals_.
+  std::vector<CellAt> param_vals_, result_vals_;
   std::vector<KernelCtx> ctxs_;
   std::vector<std::unique_ptr<KernelState>> states_;
   std::vector<KernelState*> state_ptrs_;
@@ -872,6 +893,9 @@ class InterpRunner {
   EvalState eval_;
   IrFrame frame_;
   std::shared_ptr<const JitRunner> jit_;
+  // jit_'s entries for the AD pair, which callback_jacobian calls directly;
+  // empty without native code for both functions.
+  JitDirect direct_;
 };
 
 }  // namespace ir

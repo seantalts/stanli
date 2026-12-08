@@ -421,7 +421,7 @@ if(STANLI_ENABLE_JIT)
   if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
     set(_stanli_jit_jobserver JOB_SERVER_AWARE TRUE)
   endif()
-  # Prelink the Rust archive into one object in which only the seven
+  # Prelink the Rust archive into one object in which only the nine
   # stanli_jit_* entry points of stanli_jit.h and stanli_jit_exec.h stay
   # global. Rust's archive carries its own copies of C
   # runtime helpers (compiler_builtins: __muldc3, __divdc3, ...). Linked
@@ -430,7 +430,7 @@ if(STANLI_ENABLE_JIT)
   # Measured on macOS arm64: without this step libstanli.dylib defined
   # Rust's ___muldc3 in place of libSystem's.
   set(_stanli_jit_api compile code_free version available exec_install
-      exec_run exec_free)
+      exec_run exec_entry exec_current exec_free)
   set(_stanli_jit_object ${_stanli_jit_out}/stanli_jit_prelinked.o)
   set(_stanli_jit_final ${_stanli_jit_cargo_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}stanli_jit_prelinked${CMAKE_STATIC_LIBRARY_SUFFIX})
   set(_stanli_jit_prelink ${CMAKE_C_COMPILER} -r -nostdlib)

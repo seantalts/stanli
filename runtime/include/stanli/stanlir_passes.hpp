@@ -39,6 +39,8 @@ struct PassOptions {
   FpMode fp_mode = FpMode::Default;
   bool const_fold = true;
   bool licm = true;
+  // Loop unswitching (pass_unswitch_loops).
+  bool unswitch = true;
   bool cse = true;
   bool eigen_share = true;
   bool target_sums = true;
@@ -75,6 +77,7 @@ struct PassStats {
   int dense_blas_rewrites = 0;
   int loops_vectorized = 0;
   int branches_folded = 0;
+  int loops_unswitched = 0;
   int carried_pruned = 0;
   int ops_removed = 0;
   int data_tables = 0;
@@ -187,6 +190,20 @@ struct LoopTableOptions {
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);
+
+// Loop unswitching. A For whose body holds, at its top level, an If on a
+// condition that the loop does not define (data, or a test of a value
+// computed before the loop) becomes If(c) { the loop } else { the loop },
+// and each copy folds the branch, so the condition is tested once instead
+// of once per trip; the folding then reaches the flags with which an
+// inlined function returns early, and the conditions that those decide.
+// The pass moves no arithmetic, so the strict mode keeps the bits of every
+// value and gradient. In the other modes, the passes that may contract or
+// regroup arithmetic see the copies and can round differently. Copies are
+// bounded per loop and per function. Returns the number of loops
+// unswitched.
+int pass_unswitch_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                        PassStats* stats = nullptr);
 
 // Fast mode: a For loop with at most `max_trips` trips, whose bounds are
 // constants or scalar data, whose body calls a density and holds no loop, no

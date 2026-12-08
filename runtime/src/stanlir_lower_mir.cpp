@@ -7185,6 +7185,9 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     pass_loop_data_tables(m, fn, opt);
     stage("loop_data_tables");
   }
+  // A forward-only program runs once per draw, which does not repay the
+  // preparation time and code size of copying loops.
+  opt.unswitch = !forward_only;
   run_stanlir_passes(m, fn, opt);
   stage("stanlir_passes");
   if (forward_only) {

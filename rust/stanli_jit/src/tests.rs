@@ -1437,3 +1437,60 @@ fn kernel_sites_follow_their_contract() {
     assert_ne!(in_adj(1), 0, "input 1 receives an adjoint");
     assert_ne!(t.ctx_u64(1, CTX_IN), 0);
 }
+
+/// An entry from `stanli_jit_exec_entry`, called directly, leaves the same
+/// frame as `stanli_jit_exec_run`; the function is straight-line, so its
+/// body is light (`lower::light_body`) and keeps its scalars in variables.
+#[test]
+fn direct_entry_matches_exec_run() {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.arg(3, 0);
+    let i0 = b.konst(0.0);
+    let i1 = b.konst(1.0);
+    let x0 = b.extract(x, i0);
+    let x1 = b.extract(x, i1);
+    let p = b.binary(B_MUL, x0, x1);
+    let e = b.unary(U_EXP, p);
+    let s = b.binary(B_ADD, e, x0);
+    let d = b.binary(B_SUB, s, x1);
+    b.target_add(d);
+    b.entries[0] = fwd;
+    let data = noise(7, 3);
+    let off = offsets();
+    let slr = b.serialize(&off);
+    let table = callouts();
+    let j = jit(&slr, 2);
+
+    let mut by_run = TestFrame::new(&b, 0, data.clone(), &table);
+    assert_eq!(by_run.run(&j, 0), 0);
+
+    let mut f: *const u8 = std::ptr::null();
+    let mut base: *const u8 = std::ptr::null();
+    let rc = unsafe { crate::stanli_jit_exec_entry(j.exec, 0, &mut f, &mut base) };
+    assert_eq!(rc, crate::OK);
+    assert!(!f.is_null() && !base.is_null());
+    assert_eq!(unsafe { crate::stanli_jit_exec_current(j.exec) }, 1);
+    let entry: extern "C" fn(*mut u8, *const u8) -> i32 = unsafe { std::mem::transmute(f) };
+    let mut direct = TestFrame::new(&b, 0, data.clone(), &table);
+    // Twice: a second call starts from the frame that the first left.
+    for _ in 0..2 {
+        direct.f.lp = 0.0;
+        assert_eq!(entry(&mut *direct as *mut TestFrame as *mut u8, base), 0);
+    }
+    assert_eq!(by_run.state(), direct.state());
+    let want = (data[0] * data[1]).exp() + data[0] - data[1];
+    assert_eq!(direct.f.lp.to_bits(), want.to_bits());
+
+    // The module has no Bwd entry; bad arguments are refused.
+    let rc = unsafe { crate::stanli_jit_exec_entry(j.exec, 1, &mut f, &mut base) };
+    assert_eq!(rc, crate::EXEC_ERR_NO_ENTRY);
+    let rc = unsafe { crate::stanli_jit_exec_entry(j.exec, 99, &mut f, &mut base) };
+    assert_eq!(rc, crate::EXEC_ERR_NO_ENTRY);
+    let rc = unsafe { crate::stanli_jit_exec_entry(std::ptr::null(), 0, &mut f, &mut base) };
+    assert_eq!(rc, crate::EXEC_ERR_INVALID);
+    assert_eq!(
+        unsafe { crate::stanli_jit_exec_current(std::ptr::null()) },
+        0
+    );
+}
