@@ -74,10 +74,9 @@ generated quantities {
 }
 """, {}, {"error": "laplace_latent_rng"}),
     # Scalar cells of a matrix and of a 2-D array, read and updated in a
-    # retained loop, take the short path for one cell (fixed_scalar_cell).
-    # s = 2 * sum_i i * i (i + 1) / 2 = 6734 for N = 12. The second case
-    # reads one column past the end and must report Stan's message.
-    ("retained_loop_matrix_cells", """
+    # loop. s = 2 * sum_i i * i (i + 1) / 2 = 6734 for N = 12. The second
+    # case reads one column past the end and must report Stan's message.
+    ("loop_matrix_cells", """
 data {
   int<lower=1> N;
 }
@@ -105,9 +104,8 @@ generated quantities {
     }
   }
 }
-""", {"N": 12}, {"names": ["mu", "s"], "s": 6734.0,
-                  "env": {"STANLI_STRUCTURED_LOOPS": "force"}}),
-    ("retained_loop_matrix_cell_out_of_range", """
+""", {"N": 12}, {"names": ["mu", "s"], "s": 6734.0}),
+    ("loop_matrix_cell_out_of_range", """
 data {
   int<lower=1> N;
 }
@@ -137,8 +135,7 @@ generated quantities {
 }
 """, {"N": 12}, {"error": "matrix[uni,uni] column indexing: accessing "
                   "element out of range. index 13 out of range; expecting "
-                  "index to be between 1 and 12",
-                  "env": {"STANLI_STRUCTURED_LOOPS": "force"}}),
+                  "index to be between 1 and 12"}),
 ]
 
 

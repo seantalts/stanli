@@ -1,11 +1,11 @@
-// Hand-built model graphs shared by the parity and sampling tests: the
-// structure lower.cpp emits from the MIR, fixed here so executor and
-// sampler tests do not depend on the lowering.
+// Hand-built models shared by the parity and sampling tests, as kernel op
+// lists (oplist.hpp), so executor and sampler tests do not depend on the
+// lowering.
 #ifndef STANLI_TESTS_MODELS_HPP
 #define STANLI_TESTS_MODELS_HPP
 
 #include "density_ops.hpp"
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
 
 #include <vector>
@@ -15,8 +15,8 @@ namespace testmodels {
 
 // x ~ normal(0, 1) for a D-vector x. Slot 1 holds the mean and slot 2 the
 // scale; callers fill them.
-inline Graph std_normal(int D) {
-  Graph g;
+inline OpList std_normal(int D) {
+  OpList g;
   const int x = g.add_slot(D, true);
   const int zero = g.add_slot(1, false);
   const int one = g.add_slot(1, false);
@@ -33,7 +33,7 @@ inline Graph std_normal(int D) {
 //   lp = normal(y | theta, sigma) + normal(theta_tilde | 0, 1)
 //      + normal(mu | 0, 5) + cauchy(tau | 0, 5) + log_tau   (jacobian)
 struct EightSchools {
-  Graph graph;
+  OpList graph;
   int mu, log_tau, theta_tilde;  // parameter slots
   int y, sigma;                  // data slots
   int zero, one, five;           // constant slots
@@ -44,7 +44,7 @@ struct EightSchools {
 
 inline EightSchools eight_schools() {
   EightSchools m;
-  Graph& g = m.graph;
+  OpList& g = m.graph;
   m.mu = g.add_slot(1, true);
   m.log_tau = g.add_slot(1, true);
   m.theta_tilde = g.add_slot(EightSchools::J, true);
@@ -75,8 +75,8 @@ inline EightSchools eight_schools() {
   return m;
 }
 
-// Fills data + constant slots. Call once after constructing the Executor.
-inline void fill_eight_schools_data(const EightSchools& m, Executor& ex) {
+// Fills data + constant slots. Call once after constructing the runner.
+inline void fill_eight_schools_data(const EightSchools& m, OpListRunner& ex) {
   for (int i = 0; i < EightSchools::J; ++i) {
     ex.value_ptr(m.y)[i] = EightSchools::kY[i];
     ex.value_ptr(m.sigma)[i] = EightSchools::kSigma[i];
@@ -91,7 +91,7 @@ inline void fill_eight_schools_data(const EightSchools& m, Executor& ex) {
 //   eta = X * beta + alpha
 //   lp = bernoulli_logit(y | eta) + normal(beta | 0, 2.5) + normal(alpha|0,5)
 struct LogisticGlm {
-  Graph graph;
+  OpList graph;
   int alpha, beta;
   int X;
   int zero, p25, five;  // constant slots
@@ -113,7 +113,7 @@ inline const int LogisticGlm::kYint[LogisticGlm::N] = {
 
 inline LogisticGlm logistic_glm() {
   LogisticGlm m;
-  Graph& g = m.graph;
+  OpList& g = m.graph;
   m.alpha = g.add_slot(1, true);
   m.beta = g.add_slot(LogisticGlm::K, true);
   m.X = g.add_slot(LogisticGlm::N * LogisticGlm::K, false);
@@ -140,7 +140,7 @@ inline LogisticGlm logistic_glm() {
   return m;
 }
 
-inline void fill_logistic_glm_data(const LogisticGlm& m, Executor& ex) {
+inline void fill_logistic_glm_data(const LogisticGlm& m, OpListRunner& ex) {
   for (int i = 0; i < LogisticGlm::N * LogisticGlm::K; ++i)
     ex.value_ptr(m.X)[i] = LogisticGlm::kX[i];
   ex.value_ptr(m.zero)[0] = 0.0;

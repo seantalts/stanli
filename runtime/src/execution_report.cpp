@@ -3,12 +3,11 @@
 #include <stanli/compile.hpp>
 #include <stanli/algebra.hpp>
 #include <stanli/dae.hpp>
-#include <stanli/island.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/quadrature.hpp>
 #include <stanli/reduce_sum.hpp>
-#include <stanli/structured_loop.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/json_writer.hpp>
@@ -102,25 +101,15 @@ struct Report {
     if (c.prog) program(*c.prog, id + "/callback", reverse, depth);
     w.EndObject();
   }
-  void island(const ir::StanLirProgram& p, const std::string& id, bool reverse,
-              int depth) {
+  // A StanLIR program: its engine, its derivative and its kernel calls.
+  void stanlir(const ir::StanLirProgram& p, const std::string& id, bool reverse,
+               int depth) {
     const bool gradient = p.ad.fwd_fn != ir::kNone;
     str("value_engine", "stanlir");
     str("derivative", !reverse   ? "not_used"
                       : gradient ? "stanlir_reverse"
                                  : "none");
     program(p, id, reverse, depth);
-  }
-  void control(const StructuredLoop& loop, const StructuredLoop::Node& node,
-               const std::string& id, bool reverse, int depth) {
-    using Node = StructuredLoop::Node;
-    if (node.kind == Node::KernelCall) {
-      op(loop.body, loop.body.ops.at(static_cast<size_t>(node.op)), id,
-         reverse && node.active, depth);
-    }
-    for (size_t i = 0; i < node.children.size(); ++i)
-      control(loop, node.children[i], id + "/" + std::to_string(i), reverse,
-              depth);
   }
   void payload(uint16_t code, const void* data, const std::string& id,
                bool reverse, int depth) {
@@ -129,26 +118,17 @@ struct Report {
       str("children_status", "depth_limit");
       return;
     }
-    if (code == OP_ISLAND || code == OP_REGION_MAP) {
-      w.Key("region");
-      w.StartObject();
-      island(*static_cast<const SlrIsland*>(data)->program, id, reverse, depth);
-      w.EndObject();
-    } else if (code == OP_LOOP) {
-      const auto& loop = *static_cast<const StructuredLoop*>(data);
-      str("control_engine", "structured_loop");
-      str("control_selection", "runtime");
-      w.Key("retained_sites");
-      w.StartArray();
-      control(loop, loop.root, id + "/body", reverse, depth + 1);
-      w.EndArray();
-    } else if (code == OP_REDUCE_SUM) {
+    if (code == OP_REDUCE_SUM) {
       const auto& reduction = *static_cast<const ReduceSumSpec*>(data);
       w.Key("children");
       w.StartArray();
-      for (size_t i = 0; i < reduction.children.size(); ++i)
-        graph(reduction.children[i].graph, id + "/child/" + std::to_string(i),
-              reverse, depth + 1);
+      for (size_t i = 0; i < reduction.children.size(); ++i) {
+        w.StartObject();
+        str("site", id + "/child/" + std::to_string(i));
+        stanlir(*reduction.children[i].program,
+                id + "/child/" + std::to_string(i), reverse, depth + 1);
+        w.EndObject();
+      }
       w.EndArray();
     } else if (code == OP_ODE) {
       const auto& c = *static_cast<const OdeSpec*>(data);
@@ -172,37 +152,15 @@ struct Report {
       callback(c, c.callback_name, id, reverse, depth);
     }
   }
-  void op(const Graph& g, const Op& o, const std::string& id, bool reverse,
-          int depth) {
+  // A whole-model program, or null when the model has none.
+  void model(const ModelProgram& mp, const std::string& id, bool reverse) {
+    if (!mp.program) {
+      w.Null();
+      return;
+    }
     w.StartObject();
     str("site", id);
-    str("operation", opcode_name(o.opcode));
-    number("variant", o.variant);
-    str("value_engine", "bound_graph_kernel");
-    const auto* k = find_kernel(o.opcode);
-    str("derivative", !reverse ? "not_used"
-                      : k      ? k->derivative_mechanism
-                               : "unclassified");
-    number("output_elements", o.out < 0 ? 0 : g.slots.at(o.out).len);
-    // Slot lengths do not preserve full logical shapes or transitive activity.
-    w.Key("logical_shape");
-    w.Null();
-    w.Key("input_elements");
-    w.StartArray();
-    for (int i = 0; i < o.n_in; ++i) w.Int64(g.slots.at(o.in[i]).len);
-    w.EndArray();
-    payload(o.opcode, o.udata, id, reverse, depth + 1);
-    w.EndObject();
-  }
-  void graph(const Graph& g, const std::string& id, bool reverse,
-             int depth = 0) {
-    w.StartObject();
-    str("site", id);
-    w.Key("operations");
-    w.StartArray();
-    for (size_t i = 0; i < g.ops.size(); ++i)
-      op(g, g.ops[i], id + "/op/" + std::to_string(i), reverse, depth);
-    w.EndArray();
+    stanlir(*mp.program, id, reverse, 0);
     w.EndObject();
   }
 };
@@ -246,18 +204,18 @@ std::string execution_report(const CompiledModel& model,
   r.str("evidence", "selected_structure_not_execution_counts");
   r.trace(trace);
   r.w.Key("log_prob");
-  r.graph(model.graph, "log_prob", true);
+  r.model(model.program, "log_prob", true);
   r.w.Key("write_array");
   if (!model.write_array)
     r.w.Null();
   else {
     const auto& wa = *model.write_array;
     r.w.StartObject();
-    r.str("value_engine", "bound_graph");
+    r.str("value_engine", "stanlir");
     r.str("status", "lowered");
     r.str("refusal", "");
-    r.w.Key("graph");
-    r.graph(wa.graph, "write_array", false);
+    r.w.Key("program");
+    r.model(wa.program, "write_array", false);
     r.w.EndObject();
   }
   r.w.Key("transform_inits");
@@ -278,9 +236,9 @@ std::string execution_report(const CompiledModel& model,
   return r.finish();
 }
 void report_execution_host(const char* host, const CompiledModel& cm,
-                           bool bound_graph, const char* neither) {
+                           bool compiled, const char* neither) {
   if (!cm.execution_report) return;
-  const char* value_engine = bound_graph ? "bound_graph" : neither;
+  const char* value_engine = compiled ? "stanlir" : neither;
   Report r;
   r.start("execution_host_selection");
   r.str("host", host);

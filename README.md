@@ -7,8 +7,8 @@ real models. On the median model, gradients are **<!--gen:corpus_median-->2.31x<
 faster than CmdStan's and total end-to-end compilation+sampling is **<!--gen:corpus_total_median-->24x<!--/gen-->**
 faster ([benchmarks](docs/benchmarks.md)).
 
-stanli lowers each model into an optimized graph of operations over precompiled Stan Math
-kernels. Stan's own NUTS sampler then runs on that graph. We check log
+stanli lowers each model into an optimized program that calls precompiled Stan Math
+kernels. Stan's own NUTS sampler then runs that program. We check log
 densities and gradients against CmdStan's on hundreds of models.
 
 [![PyPI](https://img.shields.io/pypi/v/stanli.svg)](https://pypi.org/project/stanli/)
@@ -104,13 +104,16 @@ constraint transforms, linear algebra and elementwise math. stanli ships
 those operations precompiled.
 
 stanc3, the official Stan compiler, parses and optimizes the model. stanli
-then converts the result into a static graph of operations over flat
-buffers. Passes over the graph rewrite per-observation loops into vectorized
-operations. stanli also uses the graph for automatic differentiation. A
-forward pass computes the log density and a reverse pass computes the
-gradient. Stan's NUTS sampler calls this graph. A second graph, which runs
-forward only, writes every column that CmdStan would write, in CmdStan's
-order. Loading a model takes milliseconds.
+then translates the result into a program in its own small language,
+StanLIR, which calls those operations. Passes over the program use the
+loaded data to fold constants and remove repeated work. When the model
+loads, stanli also writes the reverse program for automatic
+differentiation: a forward run computes the log density and a reverse run
+computes the gradient. Stan's NUTS sampler calls this program. A second
+program, which runs forward only, writes every column that CmdStan would
+write, in CmdStan's order. stanli's interpreter runs both programs, and
+builds that include the Cranelift JIT translate a program that runs often
+into machine code. Loading a model takes milliseconds.
 
 [docs/how-it-works.md](docs/how-it-works.md) explains why this can be faster
 than a compiled model, and [docs/hacking.md](docs/hacking.md) describes the
@@ -145,7 +148,7 @@ The full index is [docs/README.md](docs/README.md).
 - [How it works](docs/how-it-works.md), for statisticians
 - [Lowering walkthrough](docs/lowering-walkthrough.md), three small models
   traced through every layer
-- [Graph optimizations](runtime/src/OPTIMIZATIONS.md)
+- [Graph optimizations (archived: the deleted op-graph engine)](docs/internal/archive/graph-engine-optimizations.md)
 - [Install size](docs/install-size.md)
 
 ### Contribute

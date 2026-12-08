@@ -37,7 +37,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/execution_report.hpp>
 #include <stanli/executor_pool.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/nuts.hpp>
 #include <stanli/optable.hpp>
@@ -399,7 +399,7 @@ std::unique_ptr<stanli::Executor> whitened_executor(
                                 " parameters, the model has " +
                                 std::to_string(inner.n_params()));
   return std::make_unique<stanli::Executor>(
-      stanli::whiten_graph(inner.graph(), spec), inner);
+      stanli::whiten_program(inner.model(), spec));
 }
 
 bs_model* model_from_data(
@@ -417,9 +417,7 @@ bs_model* model_from_data(
     // so does stanli's compile: the section runs once here, at construction.
     m->cm = stanli::compile_model(mir, dm, seed);
     dm = stanli::DataMap();
-    m->ex.reset(new stanli::Executor(std::move(m->cm.graph)));
-    m->cm.bind(*m->ex);
-    m->cm.fills = {};
+    m->ex.reset(new stanli::Executor(std::move(m->cm.program)));
     if (whiten) {
       m->ex = whitened_executor(*m->ex, whiten);
       m->whiten = whiten;
@@ -429,9 +427,7 @@ bs_model* model_from_data(
     if (m->cm.write_array) {
       auto& wa = *m->cm.write_array;
       if (!wa.columns.empty()) {
-        m->wa_ex.reset(new stanli::Executor(std::move(wa.graph)));
-        wa.bind(*m->wa_ex);
-        wa.fills = {};
+        m->wa_ex.reset(new stanli::Executor(std::move(wa.program)));
         if (whiten) m->wa_ex = whitened_executor(*m->wa_ex, whiten);
         m->wa_pool.reset(new stanli::ExecutorPool(*m->wa_ex));
         m->cols = wa.columns;

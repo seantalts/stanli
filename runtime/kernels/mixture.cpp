@@ -9,7 +9,7 @@
 //
 // The partial forms are stan-math's own reverse-mode chains, written out.
 #include <stanli/extrema_grouping.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 
 #include <stan/math.hpp>
@@ -144,7 +144,7 @@ void sum_rows_bwd(KernelCtx& ctx) {
 // Shape dispatch matches the elementwise binaries: each argument is len 1
 // (broadcast) or len N, out is len N, out[n] applies the scalar stan-math
 // function to element n. N == 1 is exactly the old scalar kernel; the len-N
-// form is the re-rolled body of a per-observation mixture loop.
+// form is the vectorized body of a per-observation mixture loop.
 //
 // Scratch is NArgs partials per element, [n * NArgs + k]. `f` writes that
 // element's partials and returns its value.

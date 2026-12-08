@@ -47,8 +47,7 @@ A thread count above one needs a thread-safe runtime.
 
 The reduction count is the number of `reduce_sum` calls that stay parallel.
 Zero means that every call uses the ordinary serial path. The fallback reasons
-say why a call stays serial. Both describe graph lowering only, and
-they do not cover opaque runtime regions.
+say why a call stays serial.
 
 `stanli_run` prints the count and the reasons. If a model with a large
 `reduce_sum` runs on one thread, `stanli_run` prints a note that names the
@@ -70,8 +69,7 @@ its own team. `stanli_reduce_sum_count`, `stanli_n_reduce_sum_fallbacks` and
 stanli::CompileOptions options;
 options.reduce_sum_threads = 4;
 auto model = stanli::compile_model(mir, data, 1, options);
-stanli::Executor executor(std::move(model.graph));
-model.bind(executor);
+stanli::Executor executor(std::move(model.program));
 stanli::ReduceExecutionContext workers(4);
 executor.set_reduce_context(&workers);
 // Use executor.gradient(...) or pass executor to the native sampler.
@@ -81,7 +79,7 @@ In C++, the caller owns the context. The context must outlive the evaluations
 that use it. Give each executor that runs concurrently its own context. A
 clone rebuilds its private child state and starts with no context attached.
 
-Without a context, a parallel graph runs its chunks one after another, with
+Without a context, a parallel program runs its chunks one after another, with
 the same partition and summation order. In a thread-safe build, a model that
 you compile with one thread keeps the same chunks too, so it gives the same
 draws as a model with more threads. A build without threads, such as the web
@@ -93,10 +91,10 @@ the fallback reasons from `CompiledModel::reduce_sum_fallbacks`.
 
 A call can run in parallel if it has fixed shapes, a known positive grainsize
 and a pure callback. Stanli must also be able to bound, before running, the
-inputs that each child graph reads.
+inputs that each chunk reads.
 
 The callback may contain immutable bound and dimension checks. It may also
-contain loops over observations that lower to a region map. Partial sums from
+contain loops over observations. Partial sums from
 brms `threading()` take this form.
 
 These keep a call serial:
@@ -107,8 +105,8 @@ These keep a call serial:
 - side effects in the callback
 - child layouts that stanli does not support
 
-Calls inside retained control-flow regions and in generated quantities also
-stay serial. A reduction nested inside a parallel outer child runs serially.
+Calls inside run-time control flow and in generated quantities also stay
+serial. A reduction nested inside a parallel outer child runs serially.
 Stanli evaluates the arguments and checks the grainsize once per call.
 
 `reduce_sum_static` uses chunks of exactly the grainsize. For `reduce_sum`,
@@ -133,7 +131,7 @@ bottleneck. The bound is part of the partition, so changing it later
 changes the summation order and the draws.
 
 Stanli estimates the work from the first child. The estimate is 0.3 ns per
-region-map instruction per iteration, plus 0.8 ns for each element that any
+StanLIR instruction per iteration, plus 0.8 ns for each element that any
 other operation touches. So a small slice stays serial, and a moderate one
 uses a few chunks.
 

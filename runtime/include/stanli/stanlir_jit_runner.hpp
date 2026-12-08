@@ -52,7 +52,7 @@ struct JitPolicy {
   // only the data knows, so any loop is worth compiling once the module
   // has run min_runs times. Measured on an M-series Mac: about 3 ms for 17
   // to 124 ops, 40 ms for 280, and 30 ms on average for the 6662 programs
-  // (200 ops on average) of test_structured_loop.
+  // (200 ops on average) of a since-deleted loop test.
   uint64_t loop_min_ops = 1;
   uint64_t max_ir_bytes = STANLI_JIT_MAX_IR_BYTES;
   // Under JitMode::Auto, a caller that runs a short module repeatedly (the

@@ -1,11 +1,13 @@
 // MIR -> StanLIR (stanlir_lower_mir.hpp) and the runner seam
-// (stanlir_runner.hpp). Each island is built from hand-written MIR, run
+// (stanlir_runner.hpp). Each MIR island is built from hand-written MIR, run
 // through StanLirRunner on the interpreter, and checked against a closed
 // form and against central finite differences of the values-only function.
 // The callback cases compare their values bit for bit with Stan Math's
 // double overloads and their Jacobians with the analytic ones.
 #include "expect.hpp"
 
+#include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -19,6 +21,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace stanli {
+void ensure_kernels_registered();  // kernel_registry.cpp
+}  // namespace stanli
 
 using namespace stanli;
 using namespace stanli::ir;
@@ -678,7 +684,7 @@ void test_kernels() {
 
 void test_checks_and_matrix_functions() {
   // FnCheck(x >= 0) in a region rejects a negative x where it runs, and
-  // tcrossprod and quad_form_diag use the graph lowering's kernels.
+  // tcrossprod and quad_form_diag use their registered kernels.
   Stmt check = internal("FnCheck", {var("x"), lit_real(0.0)});
   check.check_transform = mir::Transform{};
   check.check_transform->kind = mir::Transform::Lower;
@@ -741,7 +747,7 @@ Expr int_array(const std::vector<long>& values) {
 void test_more_checks_and_kernels() {
   // An upper bound, a simplex and matching dimensions, each rejecting only
   // where its condition fails; a GP covariance and a CSR product through
-  // their graph kernels; a scalar times a long vector through OP_MUL.
+  // their registered kernels; a scalar times a long vector through OP_MUL.
   Stmt dims = internal("check_matching_dims",
                        {lit_str("x"), lit_str("v"), var("v", kVec),
                         lit_str("w"), var("w", kVec)});
@@ -853,8 +859,8 @@ void test_more_checks_and_kernels() {
 }
 
 void test_dot_self_variant() {
-  // An active dot_self of a vector takes OP_DOT variant 1, as the graph
-  // lowering does (the Matrix<var> overload: squares summed in source
+  // An active dot_self of a vector takes OP_DOT variant 1
+  // (the Matrix<var> overload: squares summed in source
   // order, adjoint (2 * seed) * x); a dot_product keeps variant 0.
   Stmt s = block(
       {assign("d", fun("dot_self", {var("v", kVec)})),
@@ -1442,6 +1448,33 @@ void test_callback_parity() {
   }
 }
 
+// A program that calls the OP_DOT kernel once on 3-vectors, bound the way
+// compile_model binds a kernel call. With `same_input` the program has one
+// input v and computes dot(v, v); otherwise it has inputs a and b and
+// computes dot(a, b). `mask` selects the kernel inputs that get an adjoint.
+std::shared_ptr<StanLirProgram> dot_program(bool same_input, uint8_t mask) {
+  stanli::ensure_kernels_registered();
+  auto m = std::make_shared<Module>();
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId x = b.param(Type::vec(3), true, true);
+  const ValueId y = same_input ? x : b.param(Type::vec(3), true, true);
+  KernelSite site;
+  if (!bind_kernel_site(OP_DOT, 0, {3, 3}, 1, {}, nullptr, &site))
+    throw std::logic_error("no OP_DOT kernel");
+  site.adjoint_mask = mask;
+  const std::vector<ValueId> d =
+      b.call_kernel(b.add_site(std::move(site)), {x, y}, {Type::scalar()});
+  b.set_results({d[0]});
+  auto p = make_program(m, fn, true, false);
+  p->kind = ProgramKind::Function;
+  p->ins = {LiveIn{"a", 3, true, true}};
+  if (!same_input) p->ins.push_back(LiveIn{"b", 3, true, true});
+  p->outs = {LiveOut{"d", 1, false}};
+  p->has_target = false;
+  return p;
+}
+
 void test_direct_and_mask() {
   // The oscillator rounds as its var overload does; fmax does not qualify.
   {
@@ -1474,23 +1507,8 @@ void test_direct_and_mask() {
   }
   // d = dot(a, b) with the second input's adjoint masked off.
   {
-    GraphRunSpec spec;
-    spec.slot_len = {3, 3, 1};
-    spec.live_in = {0, 1};
-    spec.live_out = {2};
-    GraphRunOp op;
-    op.opcode = OP_DOT;
-    op.in = {0, 1};
-    op.out = 2;
-    op.adjoint_mask = 0x1;
-    spec.ops = {op};
-    const LowerResult res = lower_graph_run(spec);
-    if (!res.ok) {
-      ++failures;
-      std::printf("FAIL masked graph run refused: %s\n", res.why.c_str());
-      return;
-    }
-    StanLirRunner r(res.program, false);
+    const auto prog = dot_program(false, 0x1);
+    StanLirRunner r(prog, false);
     const double in[6] = {1, 2, 3, 4, 5, 6};
     double d = 0, g[6];
     const double seed = 1;
@@ -1536,31 +1554,17 @@ void test_reentrant_runners() {
   close("runner c after throw", gc, 3 * std::exp(2.0));
 }
 
-void test_graph_run() {
-  // Two graph kernels in a row: d = dot(v, v); the run's live-out.
-  GraphRunSpec spec;
-  spec.slot_len = {3, 1};
-  spec.live_in = {0};
-  spec.live_out = {1};
-  GraphRunOp op;
-  op.opcode = OP_DOT;
-  op.in = {0, 0};
-  op.out = 1;
-  spec.ops = {op};
-  const LowerResult res = lower_graph_run(spec);
-  if (!res.ok) {
-    ++failures;
-    std::printf("FAIL graph run refused: %s\n", res.why.c_str());
-    return;
-  }
-  StanLirRunner r(res.program, false);
+void test_kernel_call() {
+  // d = dot(v, v) through one bound kernel call; d is the program's output.
+  const auto prog = dot_program(true, 0x3);
+  StanLirRunner r(prog, false);
   const double v[3] = {1, 2, 3};
   double d = 0, g[3];
   const double seed = 1;
   r.forward(v, &d);
   r.reverse(&seed, 0.0, g);
-  close("graph run value", d, 14);
-  for (int k = 0; k < 3; ++k) close("graph run grad", g[k], 2 * v[k]);
+  close("kernel call value", d, 14);
+  for (int k = 0; k < 3; ++k) close("kernel call grad", g[k], 2 * v[k]);
 }
 
 }  // namespace
@@ -1590,7 +1594,7 @@ int main() {
       {"callback_parity", test_callback_parity},
       {"direct_and_mask", test_direct_and_mask},
       {"reentrant_runners", test_reentrant_runners},
-      {"graph_run", test_graph_run},
+      {"kernel_call", test_kernel_call},
   };
   for (const auto& c : cases) {
     const int before = failures;

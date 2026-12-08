@@ -18,12 +18,10 @@
 #include <stanli/mir_decode.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/execution_report.hpp>
-#include <stanli/graph.hpp>
-#include <stanli/graph_print.hpp>
+#include "oplist.hpp"
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/structured_loop.hpp>
 #include <stanli/rng_draw.hpp>
 
 #include <stan/math.hpp>
@@ -176,37 +174,15 @@ bool same_double_bytes(const std::vector<double>& a,
           std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
 }
 
-// Evaluates the write_array graph at q with a generator seeded by `seed`
+// Evaluates the write_array program at q with a generator seeded by `seed`
 // and returns the row.
-std::vector<double> graph_row(const stanli::CompiledModel& cm,
-                              const std::vector<double>& q, unsigned seed) {
-  stanli::Executor wex(stanli::Graph(cm.write_array->graph));
-  cm.write_array->bind(wex);
+std::vector<double> wa_row(const stanli::CompiledModel& cm,
+                           const std::vector<double>& q, unsigned seed) {
+  stanli::Executor wex(cm.write_array->program);
   std::copy(q.begin(), q.end(), wex.params_data());
   stanli::WaRng rng(seed);
   wex.run_forward_only(stanli::EvalState{&rng});
   return read_row(cm.write_array->columns, wex);
-}
-
-// The rows of `cm` and of the same model with structured loops turned off
-// (every loop unrolled) must agree bit for bit at q with equal seeds.
-void expect_unrolled_rows(const std::string& text, const stanli::DataMap& data,
-                          const std::vector<double>& row,
-                          const std::vector<double>& q, unsigned seed,
-                          const std::string& what) {
-  test_setenv("STANLI_STRUCTURED_LOOPS", "0");
-  stanli::CompiledModel unrolled = stanli::compile_model(text, data);
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  if (!unrolled.write_array || unrolled.write_array->truncated) {
-    ++failures;
-    std::printf("FAIL %s: unrolled write_array did not compile\n",
-                what.c_str());
-    return;
-  }
-  if (!same_double_bytes(row, graph_row(unrolled, q, seed))) {
-    ++failures;
-    std::printf("FAIL %s: rows differ from the unrolled loops\n", what.c_str());
-  }
 }
 
 std::string joined(const std::vector<stanli::CompiledModel::ParamView>& cols) {
@@ -287,10 +263,9 @@ void test_wanames_pipeline() {
   expect_idx("wanames n_tp_start", cm.write_array->n_tp_start, 3);
   expect_idx("wanames n_gq_start", cm.write_array->n_gq_start, 3);
 
-  // And the write_array graph computes the right VALUES, not just names:
+  // And the write_array program computes the right VALUES, not just names:
   // gq[i][j] = s + 10*i + j is exact arithmetic on the draw.
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   const double s = 0.375;
   wex.params_data()[0] = s;  // s is the first unconstrained parameter
   wex.run_forward_only();
@@ -326,7 +301,7 @@ void test_wanames_row() {
       compile_model(slurp("tests/fixtures/wanames.mir"), DataMap());
   if (!compiled_completely(cm, "wanames")) return;
   const std::vector<double> row =
-      graph_row(cm, {0.375, 5.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0}, 1234);
+      wa_row(cm, {0.375, 5.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0}, 1234);
   const std::vector<double> want{0.375, 5.0,  11.0,   12.0,   13.0,   14.0,
                                  15.0,  16.0, 11.375, 21.375, 12.375, 22.375};
   if (row != want) {
@@ -352,7 +327,7 @@ void test_write_array_target_increment() {
       compile_model(slurp("tests/fixtures/wa_interp_target.mir"), DataMap());
   if (!compiled_completely(cm, "wa_interp_target")) return;
   expect_eq("target increment header", joined(cm.write_array->columns), "p,t");
-  if (graph_row(cm, {0.25}, 1234) != std::vector<double>{0.25, 0.5}) {
+  if (wa_row(cm, {0.25}, 1234) != std::vector<double>{0.25, 0.5}) {
     ++failures;
     std::printf("FAIL target increment row\n");
   }
@@ -374,8 +349,7 @@ void test_gq_bare_fill_is_nan() {
   expect_eq("gqbarefill header", joined(cm.write_array->columns),
             "mu,q.1,q.2,q.3");
 
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   wex.params_data()[0] = 0.375;
   wex.run_forward_only();
   std::vector<double> row;
@@ -424,8 +398,7 @@ void test_gq_name_shadowing() {
     }
   };
 
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   wex.params_data()[0] = 0.375;
   wex.run_forward_only();
   std::vector<double> row;
@@ -455,26 +428,23 @@ void test_write_array_target_lp() {
 
   CompiledModel cm = compile_model(text, DataMap());
   if (compiled_completely(cm, "wa_target_lp")) {
-    Executor wex(std::move(cm.write_array->graph));
-    cm.write_array->bind(wex);
+    Executor wex(std::move(cm.write_array->program));
     wex.params_data()[0] = 0.25;
     wex.run_forward_only();
     expect_row("compiled", read_row(cm.write_array->columns, wex));
   }
 }
 
-// The `~` statement adds a target term to the write_array graph before the
-// `||` on a parameter. That `||` used to refuse, and the rollback had to
-// remove the term with the slots it named: a stale term made CSE write past
-// its slot tables, which crashed fuzz seeds 530 and 4962. The `||` now
-// lowers, so the graph gives the row.
+// The `~` statement adds a target term to write_array before the `||` on a
+// parameter. With the legacy graph engine, that `||` refused, and a stale
+// target term left by the rollback crashed fuzz seeds 530 and 4962. The `||`
+// now lowers, so the program gives the row.
 void test_write_array_tp_lp_refused() {
   using namespace stanli;
   const std::string text = slurp("tests/fixtures/wa_tp_lp_refused.mir");
   CompiledModel cm = compile_model(text, DataMap());
   if (!compiled_completely(cm, "wa_tp_lp_refused")) return;
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   for (const double p : {0.25, 1.0, 3.0}) {
     wex.params_data()[0] = p;
     wex.run_forward_only();
@@ -488,7 +458,7 @@ void test_write_array_tp_lp_refused() {
 }
 
 // Caller-owned RNG and runtime control in one compiled section.
-void test_gqrng_graph() {
+void test_gqrng_compiled() {
   using namespace stanli;
   DataMap data;
   data.set_int("N", 5);
@@ -501,8 +471,7 @@ void test_gqrng_graph() {
   // generated quantities.
   expect_idx("gqrng n_tp_start", cm.write_array->n_tp_start, 1);
   expect_idx("gqrng n_gq_start", cm.write_array->n_gq_start, 1);
-  Executor wex(Graph(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(cm.write_array->program);
   wex.params_data()[0] = std::log(1.7);  // sigma's unconstrained form
   WaRng rng(42);
   const auto draw = [&] {
@@ -543,9 +512,9 @@ void test_gqrng_graph() {
   }
 }
 
-// gumbel_rng, dirichlet_rng and beta_binomial_rng all now have graph
-// opcodes, so the whole generated-quantities section compiles completely. Drive
-// the compiled graph and check every draw matches stan-math on a parallel WaRng
+// gumbel_rng, dirichlet_rng and beta_binomial_rng all have kernels, so the
+// whole generated-quantities section compiles completely. Drive the compiled
+// program and check every draw matches stan-math on a parallel WaRng
 // consumed in the same source order: gumbel first, then the whole-vector
 // dirichlet, then the integer beta_binomial.
 void test_compiled_extra_rng() {
@@ -558,16 +527,15 @@ void test_compiled_extra_rng() {
   expect_eq("gqrng_extra columns", joined(cm.write_array->columns),
             "sigma,g,d.1,d.2,d.3,bb");
 
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   wex.params_data()[0] = std::log(1.3);  // sigma's unconstrained log_sd form
-  const auto graph_row = [&](WaRng& rng) {
+  const auto wa_row = [&](WaRng& rng) {
     wex.run_forward_only(EvalState{&rng});
     return read_row(cm.write_array->columns, wex);
   };
 
-  WaRng graph_rng(7), ref(7);
-  const std::vector<double> row = graph_row(graph_rng);
+  WaRng wa_rng(7), ref(7);
+  const std::vector<double> row = wa_row(wa_rng);
   if (row.size() != 6) {
     ++failures;
     std::printf("FAIL gqrng_extra: row size %zu\n", row.size());
@@ -599,10 +567,10 @@ void test_compiled_extra_rng() {
   }
 }
 
-// RNG draws inside a runtime-control region: the section compiles to the
-// register machine, which runs the graph's own OP_RNG kernel through
-// Program::CALL. stan-math on a parallel stream is the reference: the same
-// draws, in the same order, at the same positions in one stream.
+// RNG draws inside a runtime-control region: the section compiles, and the
+// program runs its OP_RNG kernel inside the region. stan-math on a parallel
+// stream is the reference: the same draws, in the same order, at the same
+// positions in one stream.
 void test_compiled_region_rng() {
   using namespace stanli;
   DataMap data;
@@ -614,11 +582,10 @@ void test_compiled_region_rng() {
             "sigma,e,n,d.1,d.2,d.3,mn.1,mn.2,mn.3,i");
 
   const double sigma = 1.4;
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   wex.params_data()[0] = std::log(sigma);  // sigma's unconstrained form
-  WaRng graph_rng(11);
-  wex.run_forward_only(EvalState{&graph_rng});
+  WaRng wa_rng(11);
+  wex.run_forward_only(EvalState{&wa_rng});
   std::vector<double> row = read_row(cm.write_array->columns, wex);
 
   if (row.size() != 10) {
@@ -666,8 +633,7 @@ void test_region_rng_is_not_folded() {
   const std::string text = slurp("tests/fixtures/gqrngfold.mir");
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "gqrngfold")) return;
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   WaRng rng(5);
   const auto draw_row = [&]() {
     wex.run_forward_only(EvalState{&rng});
@@ -705,7 +671,7 @@ void test_compiled_gq_densities() {
   const std::string text = slurp("tests/fixtures/gqdensity.mir");
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "gqdensity")) return;
-  const std::vector<double> row = graph_row(cm, {0.4, -0.7}, 11);
+  const std::vector<double> row = wa_row(cm, {0.4, -0.7}, 11);
   expect_eq("gqdensity header", joined(cm.write_array->columns),
             "mu.1,mu.2,nb,mvn,i");
   expect_idx("gqdensity row width", row.size(), 5);
@@ -752,7 +718,7 @@ void test_compiled_gq_gp_covariances() {
   q.push_back(std::log(0.85));
   q.push_back(std::log(1.3));
 
-  const std::vector<double> row = graph_row(cm, q, 7);
+  const std::vector<double> row = wa_row(cm, q, 7);
   expect_idx("gpmatern row width", row.size(), 44);
   if (row.size() != 44) return;
 
@@ -776,11 +742,10 @@ void test_compiled_gq_gp_covariances() {
       }
 }
 
-// multiply_lower_tri_self_transpose in a runtime-control region. The register
-// machine carries it now, so the whole section compiles. The function zeros
-// A's
-// upper triangle before forming L L', so a full A * A' would disagree on
-// every entry that touches a dropped element.
+// multiply_lower_tri_self_transpose in a runtime-control region. The whole
+// section compiles. The function zeros A's upper triangle before forming L L',
+// so a full A * A' would disagree on every entry that touches a dropped
+// element.
 void test_compiled_multiply_lower_tri() {
   using namespace stanli;
   DataMap data;
@@ -791,11 +756,10 @@ void test_compiled_multiply_lower_tri() {
   // Column-major A with a non-zero upper triangle that must be ignored.
   const double a[9] = {1.0, 0.4, -0.2, 5.0, 2.0, 0.7, 9.0, 8.0, 3.0};
 
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   std::copy(a, a + 9, wex.params_data());
-  WaRng graph_rng(3);
-  wex.run_forward_only(EvalState{&graph_rng});
+  WaRng wa_rng(3);
+  wex.run_forward_only(EvalState{&wa_rng});
   std::vector<double> row = read_row(cm.write_array->columns, wex);
 
   Eigen::MatrixXd Am(3, 3);
@@ -829,8 +793,7 @@ void test_array_of_matrix_columns() {
     std::printf("FAIL amatwa: no write_array\n");
     return;
   }
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   // Distinct values, so any misplaced element names itself.
   for (int64_t k = 0; k < wex.n_params(); ++k) wex.params_data()[k] = (double)k;
   wex.run_forward_only();
@@ -877,8 +840,7 @@ void test_caller_owned_rng() {
   data.set_int("N", 5);
   CompiledModel cm = compile_model(slurp("tests/fixtures/gqrng.mir"), data);
   if (!compiled_completely(cm, "gqrng")) return;
-  Executor wex(Graph(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(cm.write_array->program);
   wex.params_data()[0] = std::log(1.7);
   const auto eval = [&](WaRng& rng) {
     wex.run_forward_only(EvalState{&rng});
@@ -924,16 +886,15 @@ void test_transformed_parameter_checks() {
     return;
   }
 
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   wex.params_data()[0] = -1.0;
-  bool graph_rejected = false;
+  bool wa_rejected = false;
   try {
     wex.run_forward_only();
   } catch (const std::domain_error& e) {
-    graph_rejected = std::string(e.what()).find("z") != std::string::npos;
+    wa_rejected = std::string(e.what()).find("z") != std::string::npos;
   }
-  if (!graph_rejected) {
+  if (!wa_rejected) {
     ++failures;
     std::printf("FAIL compiled write_array did not enforce z lower bound\n");
   }
@@ -943,8 +904,7 @@ void test_transformed_parameter_checks() {
     try {
       CompiledModel bad = compile_model(mir, mismatch);
       if (!bad.write_array) return false;
-      Executor ex(std::move(bad.write_array->graph));
-      bad.write_array->bind(ex);
+      Executor ex(std::move(bad.write_array->program));
       ex.params_data()[0] = x;
       try {
         ex.run_forward_only();
@@ -975,7 +935,7 @@ void test_transformed_parameter_checks() {
 
 namespace {
 // The program keeps a loop rather than unrolling it.
-bool retains_loop(const stanli::Graph& g) {
+bool retains_loop(const stanli::ModelProgram& g) {
   return stanli::testutil::count_direct_ops(g, stanli::ir::OpKind::For) > 0;
 }
 }  // namespace
@@ -990,7 +950,7 @@ void expect_retained_write_array_loop(
   const std::string text = slurp("tests/fixtures/" + stem + ".mir");
 
   CompiledModel cm = compile_model(text, data);
-  if (!retains_loop(cm.graph)) {
+  if (!retains_loop(cm.program)) {
     ++failures;
     std::printf(
         "FAIL %s: log_prob did not retain the transformed-parameter loop\n",
@@ -1006,24 +966,23 @@ void expect_retained_write_array_loop(
     std::printf("FAIL %s write_array truncated: %s\n", stem.c_str(),
                 cm.write_array->truncated.value_or("").c_str());
   }
-  if (!retains_loop(cm.write_array->graph)) {
+  if (!retains_loop(cm.write_array->program)) {
     ++failures;
-    std::printf(
-        "FAIL %s: write_array did not lower the loop as a retained region\n",
-        stem.c_str());
+    std::printf("FAIL %s: write_array did not keep the loop as a StanLIR For\n",
+                stem.c_str());
   }
 
-  std::vector<std::vector<double>> graph_rows;
+  std::vector<std::vector<double>> wa_rows;
   for (double mu : {1.3, -0.7, 0.05}) {
-    graph_rows.push_back(graph_row(cm, {mu}, 7));
+    wa_rows.push_back(wa_row(cm, {mu}, 7));
     WaRng rng(7);
-    if (!same_double_bytes(graph_rows.back(), want(mu, rng))) {
+    if (!same_double_bytes(wa_rows.back(), want(mu, rng))) {
       ++failures;
       std::printf("FAIL %s at mu=%g: row differs from Stan Math\n",
                   stem.c_str(), mu);
     }
   }
-  if (graph_rows[0] == graph_rows[1] || graph_rows[1] == graph_rows[2]) {
+  if (wa_rows[0] == wa_rows[1] || wa_rows[1] == wa_rows[2]) {
     ++failures;
     std::printf("FAIL %s: draws did not vary\n", stem.c_str());
   }
@@ -1040,10 +999,9 @@ stanli::DataMap alternating_y(int n) {
   return data;
 }
 
-// A large data-bounded for loop with an if/else island in each iteration
-// computes a transformed parameter vector in the model. log_prob already
-// retains it as a loop under the default automatic policy. write_array has to
-// retain the same loop rather than unroll it.
+// A large data-bounded for loop with an if/else in each iteration computes
+// a transformed parameter vector in the model. log_prob keeps it as a loop,
+// and write_array has to keep the same loop rather than unroll it.
 void test_write_array_retained_loop() {
   const int n = 32;
   expect_retained_write_array_loop(
@@ -1073,8 +1031,7 @@ void test_write_array_forward_only() {
   CompiledModel cm =
       compile_model(slurp("tests/fixtures/wa_scratch.mir"), data);
   if (!compiled_completely(cm, "forward-only write_array")) return;
-  Executor wex(cm.write_array->graph);
-  cm.write_array->bind(wex);
+  Executor wex(cm.write_array->program);
   const Executor copy(wex);
   if (wex.adjoint_storage_size() != 0 || copy.adjoint_storage_size() != 0) {
     ++failures;
@@ -1114,11 +1071,9 @@ void test_write_array_reused_values() {
   CompiledModel cm =
       compile_model(slurp("tests/fixtures/structured_wa_carried.mir"), data);
   if (!compiled_completely(cm, "reused write_array values")) return;
-  Graph separate = cm.write_array->graph;
+  ModelProgram separate = cm.write_array->program;
   separate.forward_only = false;
-  Executor reused(cm.write_array->graph), own(std::move(separate));
-  cm.write_array->bind(reused);
-  cm.write_array->bind(own);
+  Executor reused(cm.write_array->program), own(std::move(separate));
   for (const double mu : {0.4, -1.1, 2.0}) {
     reused.params_data()[0] = own.params_data()[0] = mu;
     WaRng a(3), b(3);
@@ -1132,47 +1087,10 @@ void test_write_array_reused_values() {
   }
 }
 
-// A loop that carries a value from one iteration to the next is retained in
-// write_array once the graph is already large, and unrolled otherwise. Both
-// forms give the same rows.
-void test_write_array_carried_loop() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  using namespace stanli;
-  const std::string text = slurp("tests/fixtures/structured_wa_carried.mir");
-  for (const int t : {8, 20000}) {
-    DataMap data;
-    const int n = 64;
-    data.set_int("N", n);
-    data.set_int("T", t);
-    std::vector<double> x(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i)
-      x[static_cast<size_t>(i)] = 0.25 * (i % 5) - 0.5;
-    data.set_real_array("x", x);
-    CompiledModel cm = compile_model(text, data);
-    if (!cm.write_array || cm.write_array->truncated.has_value()) {
-      ++failures;
-      std::printf("FAIL structured_wa_carried T=%d: no compiled write_array\n",
-                  t);
-      continue;
-    }
-    const bool retained = retains_loop(cm.write_array->graph);
-    if (retained != (t > 8)) {
-      ++failures;
-      std::printf("FAIL structured_wa_carried T=%d: retained=%d\n", t,
-                  retained ? 1 : 0);
-    }
-    for (const double mu : {0.4, -1.1, 2.0})
-      expect_unrolled_rows(text, data, graph_row(cm, {mu}, 3), {mu}, 3,
-                           "structured_wa_carried T=" + std::to_string(t) +
-                               " mu=" + std::to_string(mu));
-  }
-}
-
 // The transformed-parameter block carries a data-only sibling statement
 // (an is_nan check on a value a preceding while loop produced, so it is
-// not foldable) beside the 32-plus-trip parameter-branching loop. That
-// sibling forced the whole block through one register-program island
-// before write_array tried the loop as its own region.
+// not foldable) beside the 32-plus-trip parameter-branching loop. The
+// sibling must not stop write_array from keeping the loop as a loop.
 void test_write_array_block_order() {
   const int n = 32;
   stanli::DataMap data = alternating_y(n);
@@ -1192,602 +1110,56 @@ void test_write_array_block_order() {
 
 // normal_rng(vector, vector) and normal_rng(vector, real) both return
 // array[] real. The scalar RNG lowering has to broadcast each argument
-// (scalar or vector-length) and draw one element at a time in Stan's
-// stream order.
+// (scalar or vector-length) and draw one element at a time in Stan's stream
+// order. The reference makes the same two calls with Stan Math on a
+// generator with the same seed, at the mu and sigma of the compiled row.
 void test_write_array_vector_rng() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   const int k = 4;
   DataMap data;
   data.set_int("K", k);
-  const std::string text = slurp("tests/fixtures/gqrng_vector.mir");
-
-  CompiledModel cm = compile_model(text, data);
-  compiled_completely(cm, "gqrng_vector");
-
-  test_setenv("STANLI_STRUCTURED_LOOPS", "0");
-  CompiledModel cm_no_loops = compile_model(text, data);
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  compiled_completely(cm_no_loops,
-                      "gqrng_vector with STANLI_STRUCTURED_LOOPS=0");
-
-  if (!cm.write_array || cm.write_array->truncated ||
-      !cm_no_loops.write_array || cm_no_loops.write_array->truncated)
-    return;
-  std::vector<std::vector<double>> graph_rows;
+  CompiledModel cm =
+      compile_model(slurp("tests/fixtures/gqrng_vector.mir"), data);
+  if (!compiled_completely(cm, "gqrng_vector")) return;
+  std::vector<std::vector<double>> wa_rows;
   for (int draw = 0; draw < 3; ++draw) {
     std::vector<double> q(static_cast<size_t>(cm.n_unconstrained));
     for (size_t j = 0; j < q.size(); ++j)
       q[j] = 0.2 * static_cast<double>(draw + 1) + 0.1 * static_cast<double>(j);
-    graph_rows.push_back(graph_row(cm, q, 11 + draw));
-    if (!same_double_bytes(graph_rows.back(),
-                           graph_row(cm_no_loops, q, 11 + draw))) {
+    wa_rows.push_back(wa_row(cm, q, 11 + draw));
+    const std::vector<double>& row = wa_rows.back();
+    if (row.size() != static_cast<size_t>(3 * k + 1)) {
       ++failures;
-      std::printf("FAIL gqrng_vector draw %d: rows differ without loops\n",
+      std::printf("FAIL gqrng_vector draw %d: row has %zu columns\n", draw,
+                  row.size());
+      return;
+    }
+    Eigen::VectorXd mu(k);
+    for (int i = 0; i < k; ++i) mu(i) = row[static_cast<size_t>(i)];
+    const double sigma = row[static_cast<size_t>(k)];
+    WaRng rng(11 + draw);
+    const std::vector<double> vv = stan::math::normal_rng(
+        mu, Eigen::VectorXd::Constant(k, sigma), rng.gen());
+    const std::vector<double> vr = stan::math::normal_rng(mu, sigma, rng.gen());
+    std::vector<double> want(row.begin(), row.begin() + k + 1);
+    want.insert(want.end(), vv.begin(), vv.end());
+    want.insert(want.end(), vr.begin(), vr.end());
+    if (!same_double_bytes(row, want)) {
+      ++failures;
+      std::printf("FAIL gqrng_vector draw %d: row differs from Stan Math\n",
                   draw);
     }
   }
-  if (graph_rows[0] == graph_rows[1] || graph_rows[1] == graph_rows[2]) {
+  if (wa_rows[0] == wa_rows[1] || wa_rows[1] == wa_rows[2]) {
     ++failures;
     std::printf("FAIL gqrng_vector: draws did not vary\n");
   }
 }
 
-size_t retained_rng_loops(const stanli::Graph& g) {
-  size_t loops = 0;
-  for (const auto& op : g.ops) {
-    if (op.opcode != stanli::OP_LOOP) continue;
-    const auto& body =
-        static_cast<const stanli::StructuredLoop*>(op.udata)->body.ops;
-    loops += std::any_of(body.begin(), body.end(), [](const stanli::Op& o) {
-      return o.opcode == stanli::OP_RNG;
-    });
-  }
-  return loops;
-}
-
-// A retained loop that draws must leave the stream exactly where the unrolled
-// loops leave it. One stream advances through every draw, so a draw that a
-// later execution repeated or skipped would shift every later value.
-void expect_rng_loop_parity(const std::string& label, int pad,
-                            const char* structured, size_t want_loops) {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  using namespace stanli;
-  const int n = 40, k = 3;
-  DataMap data;
-  data.set_int("N", n);
-  data.set_int("K", k);
-  data.set_int("T", pad);
-  std::vector<double> x(n);
-  std::vector<int> len(n);
-  for (int i = 0; i < n; ++i) {
-    x[static_cast<size_t>(i)] = 0.3 * std::sin(1.3 * i);
-    len[static_cast<size_t>(i)] = 1 + (i * 7) % k;
-  }
-  data.set_real_array("x", x);
-  data.set_int_array("len", len);
-  const std::string text = slurp("tests/fixtures/wa_rng_loops.mir");
-  if (structured)
-    test_setenv("STANLI_STRUCTURED_LOOPS", structured);
-  else
-    test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  // The program budget would lower the padding loop compact, which leaves
-  // the graph too small for the loops below to be retained. With the budget,
-  // the draws must still match the unrolled loops.
-  CompiledModel budgeted = compile_model(text, data);
-  test_setenv("STANLI_PROGRAM_BUDGET", "0");
-  CompiledModel retained = compile_model(text, data);
-  test_setenv("STANLI_STRUCTURED_LOOPS", "0");
-  CompiledModel unrolled = compile_model(text, data);
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  test_unsetenv("STANLI_PROGRAM_BUDGET");
-  if (!compiled_completely(retained, label) ||
-      !compiled_completely(budgeted, label + " budget") ||
-      !compiled_completely(unrolled, label + " unrolled"))
-    return;
-  const size_t loops = retained_rng_loops(retained.write_array->graph);
-  if (loops != want_loops) {
-    ++failures;
-    std::printf("FAIL %s: %zu retained loops draw, want %zu\n", label.c_str(),
-                loops, want_loops);
-  }
-  for (const CompiledModel* form : {&retained, &budgeted}) {
-    const std::string what = label + (form == &budgeted ? " budget" : "");
-    Executor rex(form->write_array->graph), uex(unrolled.write_array->graph);
-    form->write_array->bind(rex);
-    unrolled.write_array->bind(uex);
-    WaRng rrng(2026), urng(2026);
-    for (int draw = 0; draw < 200; ++draw) {
-      const double q[] = {0.8 * std::sin(0.37 * draw), 0.5 * std::cos(draw)};
-      for (Executor* ex : {&rex, &uex}) std::copy_n(q, 2, ex->params_data());
-      rex.run_forward_only(EvalState{&rrng});
-      uex.run_forward_only(EvalState{&urng});
-      const auto got = read_row(form->write_array->columns, rex);
-      const auto want = read_row(unrolled.write_array->columns, uex);
-      if (!same_double_bytes(got, want)) {
-        ++failures;
-        std::printf("FAIL %s: draw %d differs from the unrolled loops\n",
-                    what.c_str(), draw);
-        break;
-      }
-    }
-  }
-}
-
-void test_write_array_rng_loops() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  expect_rng_loop_parity("wa_rng_loops prefer", 0, "1", 5);
-  expect_rng_loop_parity("wa_rng_loops auto", 20000, nullptr, 5);
-}
-
-// Retains `want` carried loops once 20,000 padding loops make write_array
-// large, none without them. Every draw matches the unrolled program. The
-// first draw builds one forward-only StanLIR program for each retained loop,
-// and later draws run those programs again without building new ones.
-void expect_retained_write_array_loops(const std::string& stem,
-                                       std::ptrdiff_t want) {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  using namespace stanli;
-  const int n = 64;
-  const std::string text = slurp("tests/fixtures/" + stem + ".mir");
-  for (const int t : {8, 20000}) {
-    const std::string label = stem + " T=" + std::to_string(t);
-    DataMap data;
-    data.set_int("N", n);
-    data.set_int("T", t);
-    std::vector<double> x(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i)
-      x[static_cast<size_t>(i)] = 0.25 * (i % 5) - 0.5;
-    data.set_real_array("x", x);
-    // The program budget would lower the padding loop compact, which leaves
-    // the graph too small for the carried loops to be retained.
-    test_setenv("STANLI_PROGRAM_BUDGET", "0");
-    CompiledModel retained = compile_model(text, data);
-    test_setenv("STANLI_STRUCTURED_LOOPS", "0");
-    CompiledModel unrolled = compile_model(text, data);
-    test_unsetenv("STANLI_STRUCTURED_LOOPS");
-    test_unsetenv("STANLI_PROGRAM_BUDGET");
-    if (!compiled_completely(retained, label) ||
-        !compiled_completely(unrolled, label + " unrolled"))
-      continue;
-    const auto& ops = retained.write_array->graph.ops;
-    const auto loops = std::count_if(ops.begin(), ops.end(), [](const Op& op) {
-      return op.opcode == OP_LOOP;
-    });
-    if (loops != (t > 8 ? want : 0)) {
-      ++failures;
-      std::printf("FAIL %s: %td retained loops\n", label.c_str(), loops);
-    }
-    test_setenv("STANLI_STRUCTURED_LOOP_DIAGNOSTICS", "1");
-    Executor rex(retained.write_array->graph);
-    test_unsetenv("STANLI_STRUCTURED_LOOP_DIAGNOSTICS");
-    Executor uex(unrolled.write_array->graph);
-    retained.write_array->bind(rex);
-    unrolled.write_array->bind(uex);
-    for (int draw = 0; draw < 4; ++draw) {
-      const double mu = 0.9 * std::sin(1.3 * draw + 0.2);
-      rex.params_data()[0] = uex.params_data()[0] = mu;
-      WaRng rrng(9), urng(9);
-      stanli_test::StdoutCapture captured(stderr);
-      rex.run_forward_only(EvalState{&rrng});
-      const std::string diagnostics = captured.finish();
-      uex.run_forward_only(EvalState{&urng});
-      if (!same_double_bytes(read_row(retained.write_array->columns, rex),
-                             read_row(unrolled.write_array->columns, uex))) {
-        ++failures;
-        std::printf("FAIL %s: draw %d differs from the unrolled loops\n",
-                    label.c_str(), draw);
-      }
-      const std::string built_line =
-          "stanli_structured stanlir: mode=no_reverse";
-      size_t built = 0;
-      for (size_t at = diagnostics.find(built_line); at != std::string::npos;
-           at = diagnostics.find(built_line, at + 1))
-        ++built;
-      const size_t expected = draw == 0 ? static_cast<size_t>(loops) : 0;
-      if (built != expected) {
-        ++failures;
-        std::printf("FAIL %s: draw %d built %zu loop programs, expected %zu\n",
-                    label.c_str(), draw, built, expected);
-      }
-    }
-  }
-}
-
-// Each carried loop starts from a value that depends only on data (an
-// accumulator set to zero, a copy of a data vector, an integer counter, a
-// vector with only its first element set) and updates it with a value that
-// depends on mu. The import holds the same bits on every draw.
-void test_write_array_data_start() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  expect_retained_write_array_loops("structured_wa_data_start", 4);
-}
-
-// Two carried loops branch on data only: on the sign of x[n], and on the
-// inner index against the outer one. Their decisions are the same on every
-// draw. A third loop branches on mu * x[n] and stays unrolled.
-void test_write_array_data_branch() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  expect_retained_write_array_loops("structured_wa_data_branch", 2);
-}
-
-// The first two carried loops count into integers that later declarations use
-// as sizes. Retained, a loop produces its counts only at run time, too late to
-// lay out those declarations, so write_array is lowered again with both loops
-// unrolled. The third loop carries only a real and stays retained.
-void test_write_array_counted_size() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  expect_retained_write_array_loops("structured_wa_counted_size", 1);
-}
-
-// An inlined function declares a matrix whose row count multiplies a
-// comparison of two fixed integers by a data sum. Inside a retained loop the
-// comparison is a graph value, and its range has to be the one value it can
-// take for the declaration to have a fixed size.
-void test_write_array_compare_size() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  using namespace stanli;
-  DataMap data;
-  data.set_int("N", 40);
-  data.set_int("R", 3);
-  data.set_int_array("sizes", {2, 1, 3});
-  const std::string text = slurp("tests/fixtures/structured_compare_size.mir");
-  test_setenv("STANLI_STRUCTURED_LOOPS", "1");
-  CompiledModel retained = compile_model(text, data);
-  test_setenv("STANLI_STRUCTURED_LOOPS", "0");
-  CompiledModel unrolled = compile_model(text, data);
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  if (!compiled_completely(retained, "structured_compare_size") ||
-      !compiled_completely(unrolled, "structured_compare_size unrolled"))
-    return;
-  const auto& ops = retained.write_array->graph.ops;
-  const auto loops = std::count_if(ops.begin(), ops.end(), [](const Op& op) {
-    return op.opcode == OP_LOOP;
-  });
-  if (loops != 1) {
-    ++failures;
-    std::printf(
-        "FAIL structured_compare_size: %td retained loops, want the outer "
-        "one only\n",
-        loops);
-  }
-  Executor rex(retained.write_array->graph), uex(unrolled.write_array->graph);
-  retained.write_array->bind(rex);
-  unrolled.write_array->bind(uex);
-  for (const double mu : {-0.7, 0.2, 1.9}) {
-    rex.params_data()[0] = uex.params_data()[0] = mu;
-    WaRng rrng(5), urng(5);
-    rex.run_forward_only(EvalState{&rrng});
-    uex.run_forward_only(EvalState{&urng});
-    if (!same_double_bytes(read_row(retained.write_array->columns, rex),
-                           read_row(unrolled.write_array->columns, uex))) {
-      ++failures;
-      std::printf("FAIL structured_compare_size: rows differ at mu=%g\n", mu);
-    }
-  }
-}
-
-// Require both selection and repeated whole-row parity. The same model with
-// every loop unrolled is the oracle for a retained loop. A model whose loop
-// is not retained either compiles to the graph that it would have without
-// the retention trial, or is refused with the same message.
-void expect_bounded_output(const std::string& fixture,
-                           const stanli::DataMap& data, bool compiled,
-                           bool early_refusal = false) {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  using namespace stanli;
-  const std::string text = slurp("tests/fixtures/" + fixture + ".mir");
-  ExecutionTrace normal_trace, disabled_trace;
-  const auto prepare = [&](ExecutionTrace& trace, std::string* refusal) {
-    ExecutionTraceScope tracing(trace);
-    try {
-      return compile_model(text, data);
-    } catch (const CompileError& e) {
-      *refusal = e.what();
-      return CompiledModel();
-    }
-  };
-  std::string normal_refusal, disabled_refusal;
-  const auto normal = prepare(normal_trace, &normal_refusal);
-  const bool retained =
-      normal.write_array && retains_loop(normal.write_array->graph);
-  if (retained != compiled) {
-    ++failures;
-    std::printf(
-        "FAIL %s bounded selection: expected compiled=%d, %s\n",
-        fixture.c_str(), compiled,
-        normal.write_array ? "no retained loop" : normal_refusal.c_str());
-    return;
-  }
-  if (!compiled) {
-    test_setenv("STANLI_STRUCTURED_LOOPS", "0");
-    const auto disabled = prepare(disabled_trace, &disabled_refusal);
-    test_unsetenv("STANLI_STRUCTURED_LOOPS");
-    if (!normal.write_array || !disabled.write_array) {
-      expect_eq(fixture + " refused trial gives the same refusal",
-                normal_refusal, disabled_refusal);
-    } else {
-      const auto describe = [](const CompiledModel::WriteArray& wa) {
-        GraphPrintInfo info;
-        info.fills = &wa.fills;
-        for (const auto& column : wa.columns)
-          info.views.emplace_back(column.name, column.slot);
-        std::string result;
-        print_graph(result, wa.graph, info);
-        return result;
-      };
-      expect_eq(fixture + " refused trial preserves prefix",
-                describe(*normal.write_array), describe(*disabled.write_array));
-    }
-    if (early_refusal) {
-      const auto event = std::make_pair(std::string("prepare_data"),
-                                        std::string("construction"));
-      expect_idx(fixture + " rejects budget before constructing a trial",
-                 normal_trace.events[event], disabled_trace.events[event]);
-    }
-    return;
-  }
-  test_setenv("STANLI_STRUCTURED_LOOPS", "0");
-  const auto unrolled = prepare(disabled_trace, &disabled_refusal);
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  if (!unrolled.write_array) {
-    ++failures;
-    std::printf("FAIL %s unrolled write_array refused: %s\n", fixture.c_str(),
-                disabled_refusal.c_str());
-    return;
-  }
-  Executor wex(normal.write_array->graph), uex(unrolled.write_array->graph);
-  normal.write_array->bind(wex);
-  unrolled.write_array->bind(uex);
-  WaRng graph_rng(1234), unrolled_rng(1234);
-  const auto run = [](const CompiledModel& m, Executor& ex, WaRng& rng,
-                      std::vector<double>* row, std::string* message) {
-    try {
-      ex.run_forward_only(EvalState{&rng});
-      *row = read_row(m.write_array->columns, ex);
-      return false;
-    } catch (const std::exception& e) {
-      *message = e.what();
-      return true;
-    }
-  };
-  for (double x : {-0.3, 0.2, 0.0, -0.4, 0.3, -0.3}) {
-    for (int64_t i = 0; i < wex.n_params(); ++i)
-      wex.params_data()[i] = uex.params_data()[i] = x;
-    std::string graph_message, unrolled_message;
-    std::vector<double> actual, expected;
-    const bool graph_error =
-        run(normal, wex, graph_rng, &actual, &graph_message);
-    const bool unrolled_error =
-        run(unrolled, uex, unrolled_rng, &expected, &unrolled_message);
-    if (graph_error != unrolled_error ||
-        (!graph_error && !same_double_bytes(actual, expected))) {
-      ++failures;
-      std::printf("FAIL %s bounded row/error parity at x=%g\n", fixture.c_str(),
-                  x);
-      std::printf("  retained: %s; unrolled: %s\n", graph_message.c_str(),
-                  unrolled_message.c_str());
-      for (size_t k = 0; k < actual.size() && k < expected.size(); ++k)
-        if (actual[k] != expected[k])
-          std::printf("  PROBE col %zu %.17g vs %.17g\n", k, actual[k],
-                      expected[k]);
-      for (const char* name : {"mode", "lower_size", "upper_size", "repeats",
-                               "shift", "width", "depth"})
-        if (data.has(name)) std::printf("  %s=%d", name, data.at(name).i[0]);
-      std::printf("\n");
-    }
-    // Compare continuation state even after an error. An exception must not
-    // duplicate the preceding draw or execute the following draw.
-    if (graph_rng.gen()() != unrolled_rng.gen()()) {
-      ++failures;
-      std::printf("FAIL %s bounded RNG continuation at x=%g\n", fixture.c_str(),
-                  x);
-    }
-  }
-}
-
-void test_write_array_bounded_blocks() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  using namespace stanli;
-  DataMap partial;
-  partial.set_int("K", 3);
-  partial.set_int_array("trials", {5, 6, 7});
-  expect_bounded_output("gq_partial_fallback", partial, true);
-  expect_bounded_output("gq_bounded_many", DataMap{}, true);
-  const auto data = [](int mode, int lo, int hi, int repeats = 1) {
-    DataMap d;
-    d.set_int("mode", mode);
-    d.set_int("lower_size", lo);
-    d.set_int("upper_size", hi);
-    d.set_int("repeats", repeats);
-    return d;
-  };
-  for (int mode = 0; mode <= 4; ++mode)
-    expect_bounded_output("gq_bounded_block", data(mode, 1, 2), true);
-  expect_bounded_output("gq_bounded_block", data(0, 0, 2), true);
-  expect_bounded_output("gq_bounded_block", data(0, 0, 1), true);
-  expect_bounded_output("gq_bounded_block", data(0, 1, 8, 3), true);
-  // Refuse before capacity/fill allocation or excessive recording. Negative
-  // extents keep their runtime validation in MIR.
-  expect_bounded_output("gq_bounded_block", data(0, -1, 2), false);
-  expect_bounded_output("gq_bounded_block", data(0, 1, 100000000), false);
-  expect_bounded_output("gq_bounded_block", data(0, 1, 2, 1000000), false);
-  for (const std::string fixture :
-       {"gq_bounded_vector", "gq_bounded_row_vector"}) {
-    for (int mode = 0; mode <= 5; ++mode)
-      expect_bounded_output(fixture, data(mode, 1, 8), true);
-    expect_bounded_output(fixture, data(0, 0, 2), true);
-    expect_bounded_output(fixture, data(0, 0, 1), true);
-    expect_bounded_output(fixture, data(5, 0, 8, 3), true);
-    expect_bounded_output(fixture, data(0, -1, 2), false);
-    expect_bounded_output(fixture, data(0, 1, 100000000), false);
-    expect_bounded_output(fixture, data(0, 1, 2, 1000000), false);
-  }
-  for (int mode = 0; mode <= 4; ++mode) {
-    DataMap d;
-    d.set_int("mode", mode);
-    // Mode 1, an int array filled in a loop, is a bounded block.
-    expect_bounded_output("gq_bounded_refusals", d, mode == 1);
-  }
-  for (int mode = 0; mode <= 4; ++mode) {
-    for (int capacity : {1, 2, 8}) {
-      auto d = data(mode, 0, capacity);
-      d.set_int("shift", mode == 3 ? 0 : -3);
-      expect_bounded_output("gq_bounded_integer", d, true);
-    }
-  }
-  for (int mode : {0, 4}) {
-    auto overflow = data(mode, 1, 2);
-    for (int shift : {1073741823, INT32_MIN + 1}) {
-      overflow.set_int("shift", shift);
-      expect_bounded_output("gq_bounded_integer", overflow, false);
-    }
-  }
-  for (int mode = 0; mode <= 9; ++mode) {
-    DataMap d;
-    d.set_int("mode", mode);
-    expect_bounded_output("gq_bounded_integer_refusals", d, mode == 1);
-    expect_bounded_output("gq_integer_fill_paths_refusals", d, false);
-  }
-  for (int mode = 0; mode <= 8; ++mode) {
-    for (int capacity : {1, 2, 8, 32}) {
-      auto d = data(mode, 0, capacity);
-      d.set_int("shift", 3);
-      expect_bounded_output("gq_integer_fill_paths", d, true);
-    }
-  }
-  for (int mode : {0, 1}) {
-    for (int capacity : {128, 512}) {
-      auto d = data(mode, 0, capacity);
-      d.set_int("shift", 3);
-      expect_bounded_output("gq_integer_fill_paths", d, capacity == 128);
-    }
-  }
-  for (int mode : {0, 1, 2, 3, 4}) {
-    auto d = data(mode, 1, 3);
-    for (int shift : {1073741824, -1073741825}) {
-      d.set_int("shift", shift);
-      expect_bounded_output("gq_integer_fill_paths", d, false);
-    }
-  }
-  for (const std::string fixture :
-       {"gq_bounded_nested", "gq_bounded_nested3", "gq_bounded_nested5"}) {
-    for (int mode = 0; mode <= 7; ++mode) {
-      for (int width : {0, 1, 3}) {
-        auto d = data(mode, 0, 2);
-        d.set_int("width", width);
-        d.set_int("depth", 2);
-        expect_bounded_output(fixture, d, true);
-      }
-    }
-    for (int depth : {0, 1, 2}) {
-      auto d = data(0, 1, 8, 2);
-      d.set_int("width", 3);
-      d.set_int("depth", depth);
-      expect_bounded_output(fixture, d, true);
-    }
-    for (int mode : {0, 6}) {
-      auto d = data(mode, 0, 1);
-      d.set_int("width", 0);
-      d.set_int("depth", 0);
-      expect_bounded_output(fixture, d, true);
-    }
-    for (int width : {-1, 100000000}) {
-      auto d = data(0, 1, 2);
-      d.set_int("width", width);
-      d.set_int("depth", 2);
-      expect_bounded_output(fixture, d, false);
-    }
-    // Resource refusal must preserve the complete parent prefix too.
-    auto over_budget = data(0, 0, 128);
-    over_budget.set_int("width", 3);
-    over_budget.set_int("depth", 2);
-    expect_bounded_output(fixture, over_budget, false, true);
-    // Capacity alone is not a refusal: empty loops and empty inner dimensions
-    // remove the costly writes. Narrow containers also fit at this length.
-    auto large = over_budget;
-    large.set_int("repeats", 0);
-    expect_bounded_output(fixture, large, true);
-    large = over_budget;
-    large.set_int("width", 0);
-    expect_bounded_output(fixture, large, true);
-    large = over_budget;
-    large.set_int("width", 1);
-    large.set_int("depth", 1);
-    expect_bounded_output(fixture, large, true);
-    // An iterator-dependent branch needs the normal trial and its rollback.
-    large = over_budget;
-    large.set_int("mode", 3);
-    expect_bounded_output(fixture, large, false);
-    auto negative = data(0, -1, 2);
-    negative.set_int("width", 3);
-    negative.set_int("depth", 2);
-    expect_bounded_output(fixture, negative, false);
-  }
-  for (int mode = 0; mode <= 7; ++mode) {
-    DataMap d;
-    d.set_int("mode", mode);
-    expect_bounded_output("gq_bounded_nested_refusals", d, false);
-  }
-  for (int mode = 0; mode < 4; ++mode) {
-    DataMap d;
-    d.set_int("mode", mode);
-    expect_bounded_output("gq_bounded_vector_refusals", d, false);
-  }
-}
-
-// A loop region_auto_profitable selects (32-plus trips, a nested while so
-// region_runtime_control sees retained control despite write_array's
-// DataOnly-everywhere MIR) whose body calls normal_rng -- a region always
-// refuses a stateful call. The refused trial must fall back to one
-// whole-loop island rather than per-iteration unrolling: with the fix the
-// op count does not grow with N, and it did before it.
-void test_write_array_selected_loop_refused() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
-  using namespace stanli;
-  const std::string text = slurp("tests/fixtures/gq_selected_loop_refused.mir");
-  const auto compile_at = [&](int n) {
-    DataMap data;
-    data.set_int("N", n);
-    std::vector<double> y(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i)
-      y[static_cast<size_t>(i)] = (i % 2 == 0) ? 1.5 : -1.5;
-    data.set_real_array("y", y);
-    return compile_model(text, data);
-  };
-  CompiledModel small = compile_at(32);
-  CompiledModel large = compile_at(64);
-  if (!small.write_array || !large.write_array) {
-    ++failures;
-    std::printf("FAIL gq_selected_loop_refused: no write_array\n");
-    return;
-  }
-  if (small.write_array->truncated.has_value()) {
-    ++failures;
-    std::printf("FAIL gq_selected_loop_refused: truncated at N=32: %s\n",
-                small.write_array->truncated.value_or("").c_str());
-  }
-  const size_t small_ops = small.write_array->graph.ops.size();
-  const size_t large_ops = large.write_array->graph.ops.size();
-  if (large_ops > small_ops + small_ops / 2) {
-    ++failures;
-    std::printf(
-        "FAIL gq_selected_loop_refused: op count scales with N (N=32 "
-        "ops=%zu, N=64 ops=%zu)\n",
-        small_ops, large_ops);
-  }
-
-  const std::vector<double> row = graph_row(small, {0.4}, 9);
-  if (row.empty()) {
-    ++failures;
-    std::printf("FAIL gq_selected_loop_refused: empty row\n");
-  }
-}
-
-// The same shape, but the refused loop's body also calls csr_extract_w on
-// a parameter matrix, which StanLIR does not lower, so compile_model
-// refuses the model and names the call. N=1 once crashed the legacy
-// graph's rollback.
+// A loop over the data whose body calls csr_extract_w on a parameter
+// matrix, which StanLIR does not lower, so compile_model refuses the model
+// and names the call. N=1 once crashed the rollback of
+// the legacy graph engine.
 void test_write_array_selected_loop_overflow() {
   using namespace stanli;
   const std::string text =
@@ -1807,7 +1179,7 @@ void test_write_array_selected_loop_overflow() {
 // A generated quantity the optimizer folds to a constant: --O1 replaces
 // the FnWriteParam's variable reference with the literal value, so the
 // column's name has to come from the program's output_vars instead. The
-// graph lowers the value like any other expression.
+// program lowers the value like any other expression.
 void test_constant_folded_gq_column() {
   using namespace stanli;
   DataMap data;
@@ -1824,7 +1196,7 @@ void test_constant_folded_gq_column() {
   expect_eq("gqconst header", joined(cm.write_array->columns),
             "x,z,extracted.1,extracted.2");
 
-  const std::vector<double> row = graph_row(cm, {0.25}, 1);
+  const std::vector<double> row = wa_row(cm, {0.25}, 1);
   if (row.size() != 4 || row[0] != 0.25 || row[1] != 3.0 || row[2] != 1.0 ||
       row[3] != 5.0) {
     ++failures;
@@ -1846,8 +1218,7 @@ void test_mean_grouping() {
     std::printf("FAIL mean_grouping did not compile completely\n");
     return;
   }
-  Executor pex(cm.graph);
-  cm.bind(pex);
+  Executor pex(cm.program);
   pex.params_data()[0] = 0.1;
   double grad = 1.0;
   const double lp = pex.gradient(&grad);
@@ -1855,7 +1226,7 @@ void test_mean_grouping() {
     ++failures;
     std::printf("FAIL mean_grouping lp %.17g grad %.17g\n", lp, grad);
   }
-  const std::vector<double> row = graph_row(cm, {0.1}, 1);
+  const std::vector<double> row = wa_row(cm, {0.1}, 1);
   const std::vector<double> want{0.5, 0.5, 0.5, 0.25, 0.5};
   if (row.size() != 18) {
     ++failures;
@@ -1880,10 +1251,9 @@ void test_constant_folded_gq_after_empty_output() {
   const std::string text = slurp("tests/fixtures/gqconst_after_empty.mir");
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "gqconst_after_empty")) return;
-  expect_eq("gqconst_after_empty graph header", joined(cm.write_array->columns),
-            "mu,w");
-  expect_idx("gqconst_after_empty row width", graph_row(cm, {0.25}, 1).size(),
-             2);
+  expect_eq("gqconst_after_empty compiled header",
+            joined(cm.write_array->columns), "mu,w");
+  expect_idx("gqconst_after_empty row width", wa_row(cm, {0.25}, 1).size(), 2);
 }
 
 struct RngException {
@@ -1999,21 +1369,20 @@ void test_categorical_rng_lowering_guards() {
   CompiledModel logit_cm = compile_model(logit, logit_data);
   if (!compiled_completely(logit_cm, "categorical_logit_rng")) return;
 
-  Executor logit_graph(std::move(logit_cm.write_array->graph));
-  logit_cm.write_array->bind(logit_graph);
+  Executor logit_wa(std::move(logit_cm.write_array->program));
   const std::vector<double> theta{-1.0, 0.5, 2.0, 0.0};
   for (size_t i = 0; i < theta.size(); ++i)
-    logit_graph.params_data()[i] = theta[i];
+    logit_wa.params_data()[i] = theta[i];
 
-  WaRng graph_rng(17), ref_rng(17);
-  logit_graph.run_forward_only(EvalState{&graph_rng});
+  WaRng wa_rng(17), ref_rng(17);
+  logit_wa.run_forward_only(EvalState{&wa_rng});
   const CompiledModel::ParamView* draw_column = nullptr;
   for (const auto& column : logit_cm.write_array->columns)
     if (column.name == "draw") draw_column = &column;
   const int want = stan::math::categorical_rng(
       stan::math::softmax(categorical_theta(theta)), ref_rng.gen());
   if (draw_column == nullptr ||
-      logit_graph.value_ptr(draw_column->slot)[draw_column->storage_index(0)] !=
+      logit_wa.value_ptr(draw_column->slot)[draw_column->storage_index(0)] !=
           want) {
     ++failures;
     std::printf("FAIL categorical_logit_rng draw mismatch vs softmax\n");
@@ -2046,7 +1415,7 @@ void test_compiled_categorical_rng() {
   // The write_array program's RNG calls.
   int categorical_ops = 0, uniform_ops = 0, other_rng_ops = 0;
   for (const ir::KernelSite* site :
-       testutil::direct_sites(cm.write_array->graph)) {
+       testutil::direct_sites(cm.write_array->program)) {
     if (site->opcode != OP_RNG) continue;
     if (site->variant == kCategoricalRngVariant) {
       ++categorical_ops;
@@ -2070,37 +1439,36 @@ void test_compiled_categorical_rng() {
   expect_eq("categorical rng columns", joined(cm.write_array->columns),
             "p.1,p.2,p.3,p.4,draw,tail");
 
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
-  const auto set_graph_probabilities = [&](const std::vector<double>& p) {
-    for (size_t i = 0; i < p.size(); ++i) graph.params_data()[i] = p[i];
+  Executor wa_ex(std::move(cm.write_array->program));
+  const auto set_wa_probabilities = [&](const std::vector<double>& p) {
+    for (size_t i = 0; i < p.size(); ++i) wa_ex.params_data()[i] = p[i];
   };
-  const auto graph_row = [&](WaRng& rng) {
-    graph.run_forward_only(EvalState{&rng});
-    return read_row(cm.write_array->columns, graph);
+  const auto wa_row = [&](WaRng& rng) {
+    wa_ex.run_forward_only(EvalState{&rng});
+    return read_row(cm.write_array->columns, wa_ex);
   };
 
   const std::vector<double> valid{0.125, 0.25, 0.375, 0.25};
-  set_graph_probabilities(valid);
+  set_wa_probabilities(valid);
 
-  // Feed the graph and Stan Math the same already-materialized probability
+  // Feed the program and Stan Math the same already-materialized probability
   // vector.
-  WaRng graph_rng(42), direct_rng(42);
-  const std::vector<double> graph_first = graph_row(graph_rng);
+  WaRng wa_rng(42), direct_rng(42);
+  const std::vector<double> wa_first = wa_row(wa_rng);
   const std::vector<double> direct_first =
       categorical_direct_row(valid, direct_rng, true);
-  const std::vector<double> graph_second = graph_row(graph_rng);
+  const std::vector<double> wa_second = wa_row(wa_rng);
   const std::vector<double> direct_second =
       categorical_direct_row(valid, direct_rng, true);
-  const auto graph_next = graph_rng.gen()();
+  const auto wa_next = wa_rng.gen()();
   const auto direct_next = direct_rng.gen()();
-  if (graph_first != direct_first || graph_second != direct_second ||
-      graph_next != direct_next) {
+  if (wa_first != direct_first || wa_second != direct_second ||
+      wa_next != direct_next) {
     ++failures;
     std::printf("FAIL categorical rng sequential row/stream parity\n");
   }
-  graph_rng.seed(42);
-  if (graph_row(graph_rng) != graph_first) {
+  wa_rng.seed(42);
+  if (wa_row(wa_rng) != wa_first) {
     ++failures;
     std::printf("FAIL categorical rng reseed did not reproduce first row\n");
   }
@@ -2109,32 +1477,32 @@ void test_compiled_categorical_rng() {
   // executor and both streams must therefore recover at the exact draw
   // that direct Stan Math would have produced from the original seed.
   const std::vector<double> invalid{1.0, -0.25, 0.25, 0.0};
-  set_graph_probabilities(invalid);
-  WaRng graph_failing(211), direct_failing(211);
-  const RngException graph_error =
-      capture_rng_exception([&] { (void)graph_row(graph_failing); });
+  set_wa_probabilities(invalid);
+  WaRng wa_failing(211), direct_failing(211);
+  const RngException wa_error =
+      capture_rng_exception([&] { (void)wa_row(wa_failing); });
   const RngException direct_error = capture_rng_exception([&] {
     (void)stan::math::categorical_rng(categorical_theta(invalid),
                                       direct_failing.gen());
   });
-  if (graph_error.kind == 0 || graph_error.kind != direct_error.kind ||
-      graph_error.message != direct_error.message) {
+  if (wa_error.kind == 0 || wa_error.kind != direct_error.kind ||
+      wa_error.message != direct_error.message) {
     ++failures;
     std::printf("FAIL categorical rng invalid exception parity\n");
   }
 
-  set_graph_probabilities(valid);
+  set_wa_probabilities(valid);
   const RngException missing_state =
-      capture_rng_exception([&] { graph.run_forward_only(); });
-  const std::vector<double> graph_recovered = graph_row(graph_failing);
+      capture_rng_exception([&] { wa_ex.run_forward_only(); });
+  const std::vector<double> wa_recovered = wa_row(wa_failing);
   const std::vector<double> direct_recovered =
       categorical_direct_row(valid, direct_failing, true);
-  const auto graph_recovered_next = graph_failing.gen()();
+  const auto wa_recovered_next = wa_failing.gen()();
   const auto direct_recovered_next = direct_failing.gen()();
   if (missing_state.kind != 3 ||
       missing_state.message.find("caller-owned") == std::string::npos ||
-      graph_recovered != direct_recovered ||
-      graph_recovered_next != direct_recovered_next) {
+      wa_recovered != direct_recovered ||
+      wa_recovered_next != direct_recovered_next) {
     ++failures;
     std::printf("FAIL categorical rng exception/reuse contract\n");
   }
@@ -2147,19 +1515,17 @@ void test_categorical_rng_empty_vector() {
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "empty categorical vector")) return;
 
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
-  WaRng graph_rng(71), direct_rng(71);
-  const RngException graph_error = capture_rng_exception(
-      [&] { graph.run_forward_only(EvalState{&graph_rng}); });
+  Executor wa_ex(std::move(cm.write_array->program));
+  WaRng wa_rng(71), direct_rng(71);
+  const RngException wa_error = capture_rng_exception(
+      [&] { wa_ex.run_forward_only(EvalState{&wa_rng}); });
   const RngException direct_error = capture_rng_exception([&] {
     (void)stan::math::categorical_rng(categorical_theta({}), direct_rng.gen());
   });
-  const auto graph_next = graph_rng.gen()();
+  const auto wa_next = wa_rng.gen()();
   const auto direct_next = direct_rng.gen()();
-  if (graph_error.kind != 1 || graph_error.kind != direct_error.kind ||
-      graph_error.message != direct_error.message ||
-      graph_next != direct_next) {
+  if (wa_error.kind != 1 || wa_error.kind != direct_error.kind ||
+      wa_error.message != direct_error.message || wa_next != direct_next) {
     ++failures;
     std::printf("FAIL empty categorical validation/stream parity\n");
   }
@@ -2174,7 +1540,7 @@ void test_categorical_rng_dynamic_index() {
 
   int categorical_ops = 0;
   for (const ir::KernelSite* site :
-       testutil::direct_sites(cm.write_array->graph)) {
+       testutil::direct_sites(cm.write_array->program)) {
     if (site->opcode != OP_RNG || site->variant != kCategoricalRngVariant)
       continue;
     ++categorical_ops;
@@ -2190,24 +1556,23 @@ void test_categorical_rng_dynamic_index() {
   }
 
   const std::vector<double> probabilities{0.25, 0.5, 0.25};
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
-  std::copy(probabilities.begin(), probabilities.end(), graph.params_data());
-  WaRng graph_rng(303), direct_rng(303);
-  graph.run_forward_only(EvalState{&graph_rng});
-  std::vector<double> got = read_row(cm.write_array->columns, graph);
+  Executor wa_ex(std::move(cm.write_array->program));
+  std::copy(probabilities.begin(), probabilities.end(), wa_ex.params_data());
+  WaRng wa_rng(303), direct_rng(303);
+  wa_ex.run_forward_only(EvalState{&wa_rng});
+  std::vector<double> got = read_row(cm.write_array->columns, wa_ex);
   std::vector<double> want = probabilities;
   const int draw = stan::math::categorical_rng(categorical_theta(probabilities),
                                                direct_rng.gen());
   want.push_back(static_cast<double>(draw));
   want.push_back(probabilities[static_cast<size_t>(draw - 1)]);
-  const auto graph_next = graph_rng.gen()();
+  const auto wa_next = wa_rng.gen()();
   const auto direct_next = direct_rng.gen()();
   expect_eq("categorical dynamic columns", joined(cm.write_array->columns),
             "p.1,p.2,p.3,draw,picked");
-  if (got != want || graph_next != direct_next) {
+  if (got != want || wa_next != direct_next) {
     ++failures;
-    std::printf("FAIL categorical dynamic graph row/stream\n");
+    std::printf("FAIL categorical dynamic compiled row/stream\n");
   }
 }
 
@@ -2336,8 +1701,7 @@ void test_multi_normal_rng_lowering_guards() {
                       DataMap{});
     std::string thrown;
     if (cm.write_array) {
-      Executor wex(std::move(cm.write_array->graph));
-      cm.write_array->bind(wex);
+      Executor wex(std::move(cm.write_array->program));
       WaRng rng(1234);
       try {
         wex.run_forward_only(EvalState{&rng});
@@ -2375,7 +1739,7 @@ void test_compiled_multi_normal_rng() {
   if (!compiled_completely(cm, "multi-normal RNG")) return;
   int multi_ops = 0, uniform_ops = 0, other_rng_ops = 0;
   for (const ir::KernelSite* site :
-       testutil::direct_sites(cm.write_array->graph)) {
+       testutil::direct_sites(cm.write_array->program)) {
     if (site->opcode != OP_RNG) continue;
     if (site->variant == kMultiNormalRngVariant) {
       ++multi_ops;
@@ -2399,51 +1763,49 @@ void test_compiled_multi_normal_rng() {
   expect_eq("multi-normal RNG columns", joined(cm.write_array->columns),
             "mu.1,mu.2,sigma.1,sigma.2,rho,draw.1,draw.2,shifted,tail");
 
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
+  Executor wa_ex(std::move(cm.write_array->program));
   const std::vector<double> unconstrained = {0.5, -1.25, std::log(1.3),
                                              std::log(0.8), 0.73};
-  std::copy(unconstrained.begin(), unconstrained.end(), graph.params_data());
-  const auto graph_row = [&](WaRng& rng) {
-    graph.run_forward_only(EvalState{&rng});
-    return read_row(cm.write_array->columns, graph);
+  std::copy(unconstrained.begin(), unconstrained.end(), wa_ex.params_data());
+  const auto wa_row = [&](WaRng& rng) {
+    wa_ex.run_forward_only(EvalState{&rng});
+    return read_row(cm.write_array->columns, wa_ex);
   };
 
-  // Obtain the exact constrained parameter bits produced by the graph; those
+  // Obtain the exact constrained parameter bits produced by the program; those
   // are the input to direct Stan Math.
   WaRng probe_rng(999);
-  const std::vector<double> probe = graph_row(probe_rng);
+  const std::vector<double> probe = wa_row(probe_rng);
   const std::vector<double> mu{probe[0], probe[1]};
   const std::vector<double> sigma{probe[2], probe[3]};
   const double rho = probe[4];
 
-  WaRng graph_rng(42), direct_rng(42);
-  const std::vector<double> graph_first = graph_row(graph_rng);
+  WaRng wa_rng(42), direct_rng(42);
+  const std::vector<double> wa_first = wa_row(wa_rng);
   const std::vector<double> direct_first =
       multi_normal_direct_row(mu, sigma, rho, direct_rng);
-  const std::vector<double> graph_second = graph_row(graph_rng);
+  const std::vector<double> wa_second = wa_row(wa_rng);
   const std::vector<double> direct_second =
       multi_normal_direct_row(mu, sigma, rho, direct_rng);
-  const auto graph_next = graph_rng.gen()();
+  const auto wa_next = wa_rng.gen()();
   const auto direct_next = direct_rng.gen()();
-  if (!same_double_bytes(graph_first, direct_first) ||
-      !same_double_bytes(graph_second, direct_second) ||
-      graph_next != direct_next) {
+  if (!same_double_bytes(wa_first, direct_first) ||
+      !same_double_bytes(wa_second, direct_second) || wa_next != direct_next) {
     ++failures;
     std::printf("FAIL multi-normal sequential row/stream parity\n");
   }
-  graph_rng.seed(42);
-  if (graph_row(graph_rng) != graph_first) {
+  wa_rng.seed(42);
+  if (wa_row(wa_rng) != wa_first) {
     ++failures;
     std::printf("FAIL multi-normal reseed did not reproduce first row\n");
   }
 
   std::vector<double> invalid_q = unconstrained;
   invalid_q[0] = std::numeric_limits<double>::infinity();
-  std::copy(invalid_q.begin(), invalid_q.end(), graph.params_data());
-  WaRng graph_failing(211), direct_failing(211);
-  const RngException graph_error =
-      capture_rng_exception([&] { (void)graph_row(graph_failing); });
+  std::copy(invalid_q.begin(), invalid_q.end(), wa_ex.params_data());
+  WaRng wa_failing(211), direct_failing(211);
+  const RngException wa_error =
+      capture_rng_exception([&] { (void)wa_row(wa_failing); });
   const RngException direct_error = capture_rng_exception([&] {
     const std::vector<double> covariance = {
         sigma[0] * sigma[0], sigma[0] * sigma[1] * rho,
@@ -2452,24 +1814,24 @@ void test_compiled_multi_normal_rng() {
         {std::numeric_limits<double>::infinity(), mu[1]}, covariance, 2, 2,
         direct_failing);
   });
-  if (graph_error.kind == 0 || graph_error.kind != direct_error.kind ||
-      graph_error.message != direct_error.message) {
+  if (wa_error.kind == 0 || wa_error.kind != direct_error.kind ||
+      wa_error.message != direct_error.message) {
     ++failures;
     std::printf("FAIL multi-normal invalid exception parity\n");
   }
 
-  std::copy(unconstrained.begin(), unconstrained.end(), graph.params_data());
+  std::copy(unconstrained.begin(), unconstrained.end(), wa_ex.params_data());
   const RngException missing_state =
-      capture_rng_exception([&] { graph.run_forward_only(); });
-  const std::vector<double> graph_recovered = graph_row(graph_failing);
+      capture_rng_exception([&] { wa_ex.run_forward_only(); });
+  const std::vector<double> wa_recovered = wa_row(wa_failing);
   const std::vector<double> direct_recovered =
       multi_normal_direct_row(mu, sigma, rho, direct_failing);
-  const auto graph_recovered_next = graph_failing.gen()();
+  const auto wa_recovered_next = wa_failing.gen()();
   const auto direct_recovered_next = direct_failing.gen()();
   if (missing_state.kind != 3 ||
       missing_state.message.find("caller-owned") == std::string::npos ||
-      !same_double_bytes(graph_recovered, direct_recovered) ||
-      graph_recovered_next != direct_recovered_next) {
+      !same_double_bytes(wa_recovered, direct_recovered) ||
+      wa_recovered_next != direct_recovered_next) {
     ++failures;
     std::printf("FAIL multi-normal exception/reuse contract\n");
   }
@@ -2531,7 +1893,7 @@ void test_compiled_scalar_rng() {
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "scalar rng")) return;
   const int rng_ops =
-      testutil::count_direct_sites(cm.write_array->graph, OP_RNG);
+      testutil::count_direct_sites(cm.write_array->program, OP_RNG);
   if (rng_ops != 8) {
     ++failures;
     std::printf("FAIL scalar rng: got %d OP_RNG, want 8\n", rng_ops);
@@ -2539,11 +1901,10 @@ void test_compiled_scalar_rng() {
   expect_eq("scalar rng columns", joined(cm.write_array->columns),
             "x,p,u,b,n,l,k,gm,ex");
 
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   const double x = 0.25;
   wex.params_data()[0] = x;
-  const auto graph_row = [&](WaRng& rng) {
+  const auto wa_row = [&](WaRng& rng) {
     wex.run_forward_only(EvalState{&rng});
     return read_row(cm.write_array->columns, wex);
   };
@@ -2564,21 +1925,21 @@ void test_compiled_scalar_rng() {
     return row;
   };
 
-  WaRng graph_rng(42), direct_rng(42);
-  const std::vector<double> graph_first = graph_row(graph_rng);
+  WaRng wa_rng(42), direct_rng(42);
+  const std::vector<double> wa_first = wa_row(wa_rng);
   const std::vector<double> direct_first = direct_row(x, direct_rng);
-  if (graph_first != direct_first) {
+  if (wa_first != direct_first) {
     ++failures;
-    std::printf("FAIL scalar rng: graph/Stan Math first rows differ\n");
+    std::printf("FAIL scalar rng: compiled/Stan Math first rows differ\n");
   }
-  const std::vector<double> graph_second = graph_row(graph_rng);
+  const std::vector<double> wa_second = wa_row(wa_rng);
   const std::vector<double> direct_second = direct_row(x, direct_rng);
-  if (graph_second != direct_second || graph_second == graph_first) {
+  if (wa_second != direct_second || wa_second == wa_first) {
     ++failures;
     std::printf("FAIL scalar rng: consecutive stream rows disagree\n");
   }
-  graph_rng.seed(42);
-  if (graph_row(graph_rng) != graph_first) {
+  wa_rng.seed(42);
+  if (wa_row(wa_rng) != wa_first) {
     ++failures;
     std::printf("FAIL scalar rng: reseed did not reproduce first row\n");
   }
@@ -2586,10 +1947,10 @@ void test_compiled_scalar_rng() {
   // Two caller-owned streams stay independent even when interleaved through
   // the same mutable executor.
   WaRng a(91), b(91);
-  const auto a1 = graph_row(a);
-  const auto b1 = graph_row(b);
-  const auto a2 = graph_row(a);
-  const auto b2 = graph_row(b);
+  const auto a1 = wa_row(a);
+  const auto b1 = wa_row(b);
+  const auto a2 = wa_row(a);
+  const auto b2 = wa_row(b);
   if (a1 != b1 || a2 != b2 || a1 == a2) {
     ++failures;
     std::printf("FAIL scalar rng: independent streams diverged or stalled\n");
@@ -2601,8 +1962,8 @@ void test_compiled_scalar_rng() {
     return read_row(cm.write_array->columns, clone);
   };
   WaRng original_stream(123), clone_stream(123);
-  if (graph_row(original_stream) != clone_row(clone_stream) ||
-      graph_row(original_stream) != clone_row(clone_stream)) {
+  if (wa_row(original_stream) != clone_row(clone_stream) ||
+      wa_row(original_stream) != clone_row(clone_stream)) {
     ++failures;
     std::printf("FAIL scalar rng: executor copy did not rebind state\n");
   }
@@ -2623,7 +1984,7 @@ void test_compiled_scalar_rng() {
   WaRng failing(17), direct_failing(17);
   bool domain = false, direct_domain = false;
   try {
-    (void)graph_row(failing);
+    (void)wa_row(failing);
   } catch (const std::domain_error&) {
     domain = true;
   }
@@ -2639,7 +2000,7 @@ void test_compiled_scalar_rng() {
   } catch (const std::logic_error& e) {
     restored = std::string(e.what()).find("caller-owned") != std::string::npos;
   }
-  const std::vector<double> recovered = graph_row(failing);
+  const std::vector<double> recovered = wa_row(failing);
   const std::vector<double> direct_recovered = direct_row(x, direct_failing);
   if (!domain || !direct_domain || !restored || recovered != direct_recovered) {
     ++failures;
@@ -2710,14 +2071,14 @@ void test_layout_materialization_boundaries() {
   // in-order minimum.
   int packet_products = 0, phased_products = 0;
   for (const ir::KernelSite* site :
-       testutil::direct_sites(cm.write_array->graph)) {
+       testutil::direct_sites(cm.write_array->program)) {
     if (site->opcode != OP_PROD_VEC) continue;
     packet_products += site->variant == 0;
     phased_products +=
         site->variant == 4 && site->idata == std::vector<int32_t>{1};
   }
   const int scalar_extrema = testutil::count_direct_reductions(
-      cm.write_array->graph, ir::ReduceOp::Min, (int)SumGrouping::InOrder);
+      cm.write_array->program, ir::ReduceOp::Min, (int)SumGrouping::InOrder);
   if (packet_products != 4 || phased_products != 1 || scalar_extrema != 1) {
     ++failures;
     std::printf(
@@ -2728,25 +2089,24 @@ void test_layout_materialization_boundaries() {
   const std::vector<double> x = {1e200, 1e200, 1e-200, 1e-200, 3.0};
   const std::vector<double> av0 = {0.5, -0.25, 2.0, -1.0, 4.0};
   const std::vector<double> av1 = x;
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
-  if (graph.n_params() != 15) {
+  Executor wa_ex(std::move(cm.write_array->program));
+  if (wa_ex.n_params() != 15) {
     ++failures;
     std::printf("FAIL materialization parameter width: got %lld want 15\n",
-                static_cast<long long>(graph.n_params()));
+                static_cast<long long>(wa_ex.n_params()));
     return;
   }
-  std::copy(x.begin(), x.end(), graph.params_data());
-  std::copy(av0.begin(), av0.end(), graph.params_data() + x.size());
+  std::copy(x.begin(), x.end(), wa_ex.params_data());
+  std::copy(av0.begin(), av0.end(), wa_ex.params_data() + x.size());
   std::copy(av1.begin(), av1.end(),
-            graph.params_data() + x.size() + av0.size());
-  graph.run_forward_only();
+            wa_ex.params_data() + x.size() + av0.size());
+  wa_ex.run_forward_only();
   std::map<std::string, double> got;
   const std::vector<std::string> names =
       CompiledModel::csv_names(cm.write_array->columns);
   size_t position = 0;
   for (const auto& column : cm.write_array->columns) {
-    const double* values = graph.value_ptr(column.slot);
+    const double* values = wa_ex.value_ptr(column.slot);
     for (int64_t i = 0; i < column.len; ++i)
       got[names[position++]] = values[column.storage_index(i)];
   }
@@ -2777,7 +2137,7 @@ void test_layout_materialization_boundaries() {
   int udf_packet_products = 0;
   if (udf.write_array)
     udf_packet_products =
-        testutil::count_direct_sites(udf.write_array->graph, OP_PROD_VEC, 0);
+        testutil::count_direct_sites(udf.write_array->program, OP_PROD_VEC, 0);
   if (!udf.write_array || udf.write_array->truncated.has_value() ||
       udf_packet_products != 1) {
     ++failures;
@@ -2786,10 +2146,9 @@ void test_layout_materialization_boundaries() {
                     ? udf.write_array->truncated.value_or("").c_str()
                     : "no write_array");
   } else {
-    Executor udf_graph(std::move(udf.write_array->graph));
-    udf.write_array->bind(udf_graph);
-    std::copy(x.begin(), x.end(), udf_graph.params_data());
-    udf_graph.run_forward_only();
+    Executor udf_wa(std::move(udf.write_array->program));
+    std::copy(x.begin(), x.end(), udf_wa.params_data());
+    udf_wa.run_forward_only();
     const std::vector<std::string> udf_names =
         CompiledModel::csv_names(udf.write_array->columns);
     const auto returned =
@@ -2802,7 +2161,7 @@ void test_layout_materialization_boundaries() {
         for (int64_t i = 0; i < column.len; ++i, ++cursor) {
           if (cursor != target) continue;
           matched = same_reduction_value(
-              udf_graph.value_ptr(column.slot)[column.storage_index(i)],
+              udf_wa.value_ptr(column.slot)[column.storage_index(i)],
               owned_product);
         }
       }
@@ -2823,11 +2182,11 @@ void test_main_index_layout_metadata() {
 
   int phased_products = 0;
   for (const ir::KernelSite* site :
-       testutil::direct_sites(cm.write_array->graph))
+       testutil::direct_sites(cm.write_array->program))
     phased_products += site->opcode == OP_PROD_VEC && site->variant == 4 &&
                        site->idata == std::vector<int32_t>{1};
   const int packet_extrema = testutil::count_direct_reductions(
-      cm.write_array->graph, ir::ReduceOp::Min, (int)SumGrouping::Packet);
+      cm.write_array->program, ir::ReduceOp::Min, (int)SumGrouping::Packet);
   if (phased_products != 1 || packet_extrema != 1) {
     ++failures;
     std::printf(
@@ -2836,26 +2195,25 @@ void test_main_index_layout_metadata() {
         phased_products, packet_extrema);
   }
 
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
-  if (graph.n_params() != 32) {
+  Executor wa_ex(std::move(cm.write_array->program));
+  if (wa_ex.n_params() != 32) {
     ++failures;
     std::printf("FAIL main index layout parameter width: got %lld want 32\n",
-                static_cast<long long>(graph.n_params()));
+                static_cast<long long>(wa_ex.n_params()));
     return;
   }
   std::vector<double> params(32);
   for (size_t i = 0; i < params.size(); ++i)
     params[i] = static_cast<double>(i + 1);
-  std::copy(params.begin(), params.end(), graph.params_data());
-  graph.run_forward_only();
+  std::copy(params.begin(), params.end(), wa_ex.params_data());
+  wa_ex.run_forward_only();
 
   std::map<std::string, double> got;
   const std::vector<std::string> names =
       CompiledModel::csv_names(cm.write_array->columns);
   size_t position = 0;
   for (const auto& column : cm.write_array->columns) {
-    const double* values = graph.value_ptr(column.slot);
+    const double* values = wa_ex.value_ptr(column.slot);
     for (int64_t i = 0; i < column.len; ++i)
       got[names[position++]] = values[column.storage_index(i)];
   }
@@ -2877,7 +2235,7 @@ void test_main_index_layout_metadata() {
 }
 
 // min over a matrix transpose groups its comparisons as Eigen's transposed
-// traversal does. The graph does not reproduce that grouping, so it must not
+// traversal does. The program does not reproduce that grouping, so it must not
 // compile the call with some other grouping: either the model is refused, or
 // the value matches Stan Math bit for bit.
 void test_matrix_transpose_extrema() {
@@ -2903,7 +2261,7 @@ void test_matrix_transpose_extrema() {
     return;
   }
   if (!compiled_completely(cm, "matrix transpose extrema")) return;
-  const std::vector<double> row = graph_row(cm, values, 1234);
+  const std::vector<double> row = wa_row(cm, values, 1234);
   const std::vector<std::string> names =
       CompiledModel::csv_names(cm.write_array->columns);
   const auto found = std::find(names.begin(), names.end(), "transpose_min");
@@ -2946,10 +2304,10 @@ void test_compiled_gq_extrema() {
                       : "no write_array");
       continue;
     }
-    const int minima = testutil::count_direct_reductions(cm.write_array->graph,
-                                                         ir::ReduceOp::Min);
-    const int maxima = testutil::count_direct_reductions(cm.write_array->graph,
-                                                         ir::ReduceOp::Max);
+    const int minima = testutil::count_direct_reductions(
+        cm.write_array->program, ir::ReduceOp::Min);
+    const int maxima = testutil::count_direct_reductions(
+        cm.write_array->program, ir::ReduceOp::Max);
     // The extrema of an empty vector are the constants +-infinity.
     const int want_each = x.empty() ? 0 : 2;
     if (minima != want_each || maxima != want_each) {
@@ -2959,12 +2317,11 @@ void test_compiled_gq_extrema() {
       continue;
     }
 
-    Executor graph(std::move(cm.write_array->graph));
-    cm.write_array->bind(graph);
-    std::copy(x.begin(), x.end(), graph.params_data());
-    std::copy(xr.begin(), xr.end(), graph.params_data() + x.size());
-    graph.run_forward_only();
-    std::vector<double> graph_row = read_row(cm.write_array->columns, graph);
+    Executor wa_ex(std::move(cm.write_array->program));
+    std::copy(x.begin(), x.end(), wa_ex.params_data());
+    std::copy(xr.begin(), xr.end(), wa_ex.params_data() + x.size());
+    wa_ex.run_forward_only();
+    std::vector<double> wa_row = read_row(cm.write_array->columns, wa_ex);
 
     // Stan Math reduces owned, aligned Eigen vectors.
     const auto vec = [](const std::vector<double>& v) {
@@ -2980,15 +2337,16 @@ void test_compiled_gq_extrema() {
          {stan::math::min(ex), stan::math::max(ex), stan::math::min(er),
           stan::math::max(er), stan::math::min(ed), stan::math::max(ed)})
       want_row.push_back(v);
-    if (graph_row.size() != want_row.size()) {
+    if (wa_row.size() != want_row.size()) {
       ++failures;
       std::printf("FAIL extrema fixture row width case %zu\n", c);
       continue;
     }
-    for (size_t i = 0; i < graph_row.size(); ++i) {
-      if (same_reduction_value(graph_row[i], want_row[i])) continue;
+    for (size_t i = 0; i < wa_row.size(); ++i) {
+      if (same_reduction_value(wa_row[i], want_row[i])) continue;
       ++failures;
-      std::printf("FAIL extrema graph/Stan Math case %zu column %zu\n", c, i);
+      std::printf("FAIL extrema compiled/Stan Math case %zu column %zu\n", c,
+                  i);
       break;
     }
 
@@ -2998,14 +2356,14 @@ void test_compiled_gq_extrema() {
       for (size_t i = 0; i < names.size(); ++i) {
         if ((names[i] == "x_min" || names[i] == "xr_min" ||
              names[i] == "d_min") &&
-            reduction_bits(graph_row[i]) !=
+            reduction_bits(wa_row[i]) !=
                 reduction_bits(std::numeric_limits<double>::infinity())) {
           ++failures;
           std::printf("FAIL empty %s is not +infinity\n", names[i].c_str());
         }
         if ((names[i] == "x_max" || names[i] == "xr_max" ||
              names[i] == "d_max") &&
-            reduction_bits(graph_row[i]) !=
+            reduction_bits(wa_row[i]) !=
                 reduction_bits(-std::numeric_limits<double>::infinity())) {
           ++failures;
           std::printf("FAIL empty %s is not -infinity\n", names[i].c_str());
@@ -3123,8 +2481,8 @@ void test_gq_extrema_lowering_guards() {
     CompiledModel reverse =
         compile_model(slurp("tests/fixtures/gq_extrema_reverse.mir"), no_data);
     reverse_compiled =
-        testutil::count_direct_reductions(reverse.graph, ir::ReduceOp::Min) +
-            testutil::count_direct_reductions(reverse.graph,
+        testutil::count_direct_reductions(reverse.program, ir::ReduceOp::Min) +
+            testutil::count_direct_reductions(reverse.program,
                                               ir::ReduceOp::Max) >
         0;
   } catch (const CompileError&) {
@@ -3159,13 +2517,13 @@ void test_compiled_gq_reductions() {
   // The same fixture pins both legacy seams in log_prob: data-only prod is
   // folded rather than becoming a runtime opcode, and pure-data int
   // sum still compiles/evaluates outside the runtime GQ specialization.
-  const int log_products = testutil::count_direct_sites(cm.graph, OP_PROD_VEC);
+  const int log_products =
+      testutil::count_direct_sites(cm.program, OP_PROD_VEC);
   if (log_products != 0) {
     ++failures;
     std::printf("FAIL data-only log_prob prod used OP_PROD_VEC\n");
   }
-  Executor log_ex(std::move(cm.graph));
-  cm.bind(log_ex);
+  Executor log_ex(std::move(cm.program));
   log_ex.params_data()[0] = 0.25;
   for (int i = 0; i < 5; ++i) log_ex.params_data()[1 + i] = 0.5;
   if (!std::isfinite(log_ex.forward())) {
@@ -3173,7 +2531,7 @@ void test_compiled_gq_reductions() {
     std::printf("FAIL legacy data prod/int sum log_prob evaluation\n");
   }
 
-  const Graph& wa = cm.write_array->graph;
+  const ModelProgram& wa = cm.write_array->program;
   const int product_ops = testutil::count_direct_sites(wa, OP_PROD_VEC);
   const int rng_ops = testutil::count_direct_sites(wa, OP_RNG);
   // The int sum of z is a runtime reduction, a kernel above a size.
@@ -3185,24 +2543,23 @@ void test_compiled_gq_reductions() {
                 product_ops, rng_ops, sum_ops);
   }
 
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
-  graph.params_data()[0] = 0.25;
-  for (int i = 0; i < 5; ++i) graph.params_data()[1 + i] = 0.5;
-  const auto graph_row = [&](WaRng& rng) {
-    graph.run_forward_only(EvalState{&rng});
-    return read_row(cm.write_array->columns, graph);
+  Executor wa_ex(std::move(cm.write_array->program));
+  wa_ex.params_data()[0] = 0.25;
+  for (int i = 0; i < 5; ++i) wa_ex.params_data()[1 + i] = 0.5;
+  const auto wa_row = [&](WaRng& rng) {
+    wa_ex.run_forward_only(EvalState{&rng});
+    return read_row(cm.write_array->columns, wa_ex);
   };
 
   const std::vector<double> x(5, 0.5);
-  WaRng graph_rng(2026), direct_rng(2026);
-  const std::vector<double> got = graph_row(graph_rng);
+  WaRng wa_rng(2026), direct_rng(2026);
+  const std::vector<double> got = wa_row(wa_rng);
   const std::vector<double> want = reduction_direct_row(0.25, x, direct_rng);
-  const auto graph_next = graph_rng.gen()();
+  const auto wa_next = wa_rng.gen()();
   const auto direct_next = direct_rng.gen()();
-  if (!same_double_bytes(got, want) || graph_next != direct_next) {
+  if (!same_double_bytes(got, want) || wa_next != direct_next) {
     ++failures;
-    std::printf("FAIL reductions graph/Stan Math row or next RNG state\n");
+    std::printf("FAIL reductions compiled/Stan Math row or next RNG state\n");
   }
   const std::vector<std::string> names =
       CompiledModel::csv_names(cm.write_array->columns);
@@ -3229,10 +2586,10 @@ void test_compiled_gq_reductions() {
   }
 
   // Consecutive rows consume exactly the same stream on both paths too.
-  WaRng graph_stream(91), direct_stream(91);
-  const std::vector<double> g1 = graph_row(graph_stream);
+  WaRng wa_stream(91), direct_stream(91);
+  const std::vector<double> g1 = wa_row(wa_stream);
   const std::vector<double> i1 = reduction_direct_row(0.25, x, direct_stream);
-  const std::vector<double> g2 = graph_row(graph_stream);
+  const std::vector<double> g2 = wa_row(wa_stream);
   const std::vector<double> i2 = reduction_direct_row(0.25, x, direct_stream);
   if (!same_double_bytes(g1, i1) || !same_double_bytes(g2, i2)) {
     ++failures;
@@ -3282,7 +2639,7 @@ static std::vector<std::vector<double>> reduction_rows(
   q[0] = 0.25;
   for (unsigned seed = 1; seed <= 4; ++seed) {
     try {
-      rows.push_back(graph_row(cm, q, seed));
+      rows.push_back(wa_row(cm, q, seed));
       errors->emplace_back();
     } catch (const std::exception& e) {
       rows.emplace_back();
@@ -3311,24 +2668,24 @@ static void expect_reduction_throws(const std::string& text,
 // runtime control (a For, While or If) after the program's runtime sum,
 // rather than folding the sum. `may_vanish`: the statement has no effect and
 // no live-out, so lowering may drop it.
-static void expect_reduction_island(const std::string& text, const char* what,
-                                    bool may_vanish = false) {
+static void expect_reduction_control(const std::string& text, const char* what,
+                                     bool may_vanish = false) {
   using namespace stanli;
   const CompiledModel cm = compile_model(text, reduction_data());
-  int sums = 0, islands = 0;
+  int sums = 0, controls = 0;
   if (cm.write_array) {
-    const Graph& g = cm.write_array->graph;
+    const ModelProgram& g = cm.write_array->program;
     sums = testutil::count_direct_sites(g, OP_SUM_VEC) +
            testutil::count_direct_reductions(g, ir::ReduceOp::Sum);
-    islands = testutil::count_direct_ops(g, ir::OpKind::For) +
-              testutil::count_direct_ops(g, ir::OpKind::While) +
-              testutil::count_direct_ops(g, ir::OpKind::If);
+    controls = testutil::count_direct_ops(g, ir::OpKind::For) +
+               testutil::count_direct_ops(g, ir::OpKind::While) +
+               testutil::count_direct_ops(g, ir::OpKind::If);
   }
   if (!cm.write_array || sums != 1 ||
-      !(islands == 1 || (may_vanish && islands == 0))) {
+      !(controls == 1 || (may_vanish && controls == 0))) {
     ++failures;
-    std::printf("FAIL %s: sums %d, islands %d, fallback [%s]\n", what, sums,
-                islands,
+    std::printf("FAIL %s: sums %d, control ops %d, fallback [%s]\n", what, sums,
+                controls,
                 cm.write_array ? cm.write_array->truncated.value_or("").c_str()
                                : "no write_array");
   }
@@ -3336,14 +2693,14 @@ static void expect_reduction_island(const std::string& text, const char* what,
 
 // The compiled write_array row of a gq_reductions variant at pad = 0.25 and
 // x = 0.5, with the generator seeded by 44.
-static std::vector<double> eval_reduction_graph(
-    const std::string& text, std::vector<std::string>* names) {
+static std::vector<double> eval_reduction_row(const std::string& text,
+                                              std::vector<std::string>* names) {
   using namespace stanli;
   const CompiledModel cm = compile_model(text, reduction_data());
   *names = CompiledModel::csv_names(cm.write_array->columns);
   std::vector<double> q(6, 0.5);
   q[0] = 0.25;
-  return graph_row(cm, q, 44);
+  return wa_row(cm, q, 44);
 }
 
 void test_gq_reduction_lowering_guards() {
@@ -3360,7 +2717,7 @@ void test_gq_reduction_lowering_guards() {
     int products = 0, packet_products = 0, scalar_products = 0;
     if (surface.write_array)
       for (const ir::KernelSite* site :
-           testutil::direct_sites(surface.write_array->graph)) {
+           testutil::direct_sites(surface.write_array->program)) {
         if (site->opcode != OP_PROD_VEC) continue;
         ++products;
         packet_products += site->variant == 0;
@@ -3383,7 +2740,7 @@ void test_gq_reduction_lowering_guards() {
                                      0.43, 0.25, 0.59, 0.25, 0.73};
       std::vector<double> q = x;
       q.insert(q.end(), p.begin(), p.end());
-      const std::vector<double> graph_row_values = graph_row(surface, q, 1234);
+      const std::vector<double> wa_row_values = wa_row(surface, q, 1234);
       Eigen::VectorXd xv(5);
       std::copy(x.begin(), x.end(), xv.data());
       Eigen::MatrixXd pm(2, 5);
@@ -3394,15 +2751,16 @@ void test_gq_reduction_lowering_guards() {
           stan::math::subtract(1.0, stan::math::transpose(xv))));
       want.push_back(stan::math::prod(stan::math::subtract(
           stan::math::rep_vector(1.0, 5), stan::math::transpose(pm.row(1)))));
-      if (graph_row_values.size() != want.size()) {
+      if (wa_row_values.size() != want.size()) {
         ++failures;
         std::printf("FAIL exact product surface row widths differ\n");
       } else {
         for (size_t i = 0; i < want.size(); ++i)
-          if (reduction_bits(graph_row_values[i]) != reduction_bits(want[i])) {
+          if (reduction_bits(wa_row_values[i]) != reduction_bits(want[i])) {
             ++failures;
             std::printf(
-                "FAIL exact product surface graph/Stan Math bits at %zu\n", i);
+                "FAIL exact product surface compiled/Stan Math bits at %zu\n",
+                i);
             break;
           }
       }
@@ -3413,7 +2771,7 @@ void test_gq_reduction_lowering_guards() {
   // col-major stride (transpose(M) is the simplest counterexample).  Only an
   // Indexed bare matrix variable belongs to the audited scalar surface.
   // Here the transposed row has 2 elements against rep_vector(1.0, 5), so
-  // the graph throws Stan's subtract size error instead of computing.
+  // the program throws Stan's subtract size error instead of computing.
   namespace pw = portable_writer;
   using pw::calls;
   const auto vector = pw::view(mir::UnsizedLeaf::Vector);
@@ -3442,8 +2800,7 @@ void test_gq_reduction_lowering_guards() {
       try {
         CompiledModel cm = compile_model(pw::write_v2(program), no_data);
         if (cm.write_array) {
-          Executor wex(std::move(cm.write_array->graph));
-          cm.write_array->bind(wex);
+          Executor wex(std::move(cm.write_array->program));
           WaRng rng(1234);
           try {
             wex.run_forward_only(EvalState{&rng});
@@ -3517,7 +2874,7 @@ void test_gq_reduction_lowering_guards() {
     int products = 0;
     if (cm.write_array)
       for (const ir::KernelSite* site :
-           testutil::direct_sites(cm.write_array->graph)) {
+           testutil::direct_sites(cm.write_array->program)) {
         if (site->opcode != OP_PROD_VEC) continue;
         ++products;
         if (packets) *packets += site->variant == 0;
@@ -3611,7 +2968,7 @@ void test_gq_reduction_lowering_guards() {
   }
 
   // Eigen's IndexedView for a gather clears PacketAccess. The layout carried
-  // by the materialized graph value therefore selects scalar grouping.
+  // by the materialized program value therefore selects scalar grouping.
   const auto gathered = [&](const mir::Expr& x) {
     return pw::indexed(
         x,
@@ -3644,7 +3001,7 @@ void test_gq_reduction_lowering_guards() {
       try {
         CompiledModel model =
             compile_model(pw::write_v2(program), reduction_data());
-        compiled = testutil::count_direct_sites(model.graph, OP_PROD_VEC) > 0;
+        compiled = testutil::count_direct_sites(model.program, OP_PROD_VEC) > 0;
       } catch (const CompileError&) {
       }
       if (!compiled) {
@@ -3703,7 +3060,7 @@ void test_gq_reduction_lowering_guards() {
                   "variable type disagrees with its binding for z",
                   "nested int sum is rejected");
 
-  // A draw that the graph cannot prove integral, a sum that may overflow and
+  // A draw that the program cannot prove integral, a sum that may overflow and
   // a sum over a sentinel all lower as a StanLIR region. Stan Math is the
   // oracle for each row.
   const std::vector<double> half(5, 0.5);
@@ -3764,7 +3121,7 @@ void test_gq_reduction_lowering_guards() {
           z_writes(body, at).at(2)->lhs_idx.at(0).args.at(0).lit_i = 2;
         });
     std::vector<std::string> names;
-    const std::vector<double> row = eval_reduction_graph(partial, &names);
+    const std::vector<double> row = eval_reduction_row(partial, &names);
     double z_sum = 0.0, total = 0.0;
     bool found_uninitialized = false, found_total = false;
     for (size_t i = 0; i < row.size() && i < names.size(); ++i) {
@@ -3793,7 +3150,7 @@ void test_gq_reduction_lowering_guards() {
                                 sum.args[0].unsized);
     });
     // The empty slice folds to a compile-time zero and the model stays on
-    // the graph path; row parity with Stan Math is the guard.
+    // the program path; row parity with Stan Math is the guard.
     CompiledModel em;
     bool compiled = true;
     try {
@@ -3810,9 +3167,9 @@ void test_gq_reduction_lowering_guards() {
       WaRng direct(2026);
       std::vector<double> want = reduction_direct_row(0.25, x, direct);
       want.back() = 0.0;
-      if (!same_double_bytes(graph_row(em, q, 2026), want)) {
+      if (!same_double_bytes(wa_row(em, q, 2026), want)) {
         ++failures;
-        std::printf("FAIL empty direct int sum graph/Stan Math row\n");
+        std::printf("FAIL empty direct int sum compiled/Stan Math row\n");
       }
     }
   }
@@ -3902,8 +3259,9 @@ void test_runtime_int_sum_is_not_compile_time() {
                         pw::view(mir::UnsizedLeaf::Real)))),
         reduction_data());
     const int dynamic_slices =
-        cm.write_array ? testutil::count_dynamic_indexing(cm.write_array->graph)
-                       : 0;
+        cm.write_array
+            ? testutil::count_dynamic_indexing(cm.write_array->program)
+            : 0;
     if (!cm.write_array || dynamic_slices != 1) {
       ++failures;
       std::printf("FAIL runtime sum did not provide a dynamic index\n");
@@ -3921,17 +3279,16 @@ void test_runtime_int_sum_is_not_compile_time() {
   loop.lower = pw::lit_int(1);
   loop.upper = total;
   loop.body = {pw::block({pw::skip()})};
-  expect_reduction_island(after_total(loop),
-                          "unused runtime loop runs as an island or vanishes",
-                          true);
+  expect_reduction_control(
+      after_total(loop), "unused runtime loop stays a loop or vanishes", true);
 
   mir::Stmt condition;
   condition.kind = mir::Stmt::IfElse;
   condition.cond = total;
   condition.body = {pw::block({pw::skip()})};
   // The branch's body is empty, so like the loop it may vanish.
-  expect_reduction_island(after_total(condition),
-                          "runtime sum decides a runtime branch", true);
+  expect_reduction_control(after_total(condition),
+                           "runtime sum decides a runtime branch", true);
 }
 
 void test_runtime_int_sum_redeclaration_shadowing() {
@@ -3948,18 +3305,17 @@ void test_runtime_int_sum_redeclaration_shadowing() {
                 cm.write_array ? cm.write_array->truncated.value_or("").c_str()
                                : "no write_array");
   } else {
-    Executor graph(std::move(cm.write_array->graph));
-    cm.write_array->bind(graph);
-    graph.params_data()[0] = 0.25;
-    for (int i = 0; i < 5; ++i) graph.params_data()[1 + i] = 0.5;
+    Executor wa_ex(std::move(cm.write_array->program));
+    wa_ex.params_data()[0] = 0.25;
+    for (int i = 0; i < 5; ++i) wa_ex.params_data()[1 + i] = 0.5;
     WaRng rng(44);
-    graph.run_forward_only(EvalState{&rng});
+    wa_ex.run_forward_only(EvalState{&rng});
     const std::vector<std::string> names =
         CompiledModel::csv_names(cm.write_array->columns);
     bool found = false;
     size_t at = 0;
     for (const auto& column : cm.write_array->columns) {
-      const double* values = graph.value_ptr(column.slot);
+      const double* values = wa_ex.value_ptr(column.slot);
       for (int64_t i = 0; i < column.len; ++i, ++at) {
         if (names[at] != "total") continue;
         found = true;
@@ -3980,7 +3336,7 @@ void test_runtime_int_sum_redeclaration_shadowing() {
   expect_compiled(uninitialized, reduction_data(),
                   "same-id uninitialized int sentinel");
   std::vector<std::string> names;
-  const std::vector<double> row = eval_reduction_graph(uninitialized, &names);
+  const std::vector<double> row = eval_reduction_row(uninitialized, &names);
   bool found_sentinel = false;
   for (size_t i = 0; i < row.size() && i < names.size(); ++i)
     if (names[i] == "total" &&
@@ -4013,7 +3369,7 @@ void test_choose_index_gq() {
   std::vector<double> q(22);
   for (size_t i = 0; i < q.size(); ++i) q[i] = 0.25 * (double)i - 1.0;
 
-  const std::vector<double> row = graph_row(cm, q, 5);
+  const std::vector<double> row = wa_row(cm, q, 5);
   expect_eq("choosesize header", joined(cm.write_array->columns),
             "z.1,z.2,z.3,z.4,z.5,z.6,A.1.1,A.2.1,A.3.1,A.4.1,A.1.2,A.2.2,"
             "A.3.2,A.4.2,A.1.3,A.2.3,A.3.3,A.4.3,A.1.4,A.2.4,A.3.4,A.4.4,"
@@ -4037,7 +3393,7 @@ void test_compiled_lkj() {
   CompiledModel cm = compile_model(text, data);
   if (!compiled_completely(cm, "gqlkj")) return;
   const std::vector<double> row =
-      graph_row(cm, {0.3, -0.6, 0.45, std::log(1.4)}, 19);
+      wa_row(cm, {0.3, -0.6, 0.45, std::log(1.4)}, 19);
   const std::vector<std::string> names =
       CompiledModel::csv_names(cm.write_array->columns);
   const auto column = [&](const std::string& name) {
@@ -4076,22 +3432,21 @@ void test_runtime_control_write_array() {
   const std::string text = slurp("tests/fixtures/gq_runtime_control.mir");
   CompiledModel cm = compile_model(text, DataMap{});
   if (!compiled_completely(cm, "runtime-control write_array")) return;
-  Executor graph(cm.write_array->graph);
-  cm.write_array->bind(graph);
+  Executor wa_ex(cm.write_array->program);
   const std::vector<double> q = {
       0.2,           -0.3,          0.1,  -0.2, 1.0,  2.0,  3.0,  4.0,
       std::log(1.1), std::log(1.7), 0.25, -0.5, 0.75, -1.0, 1.25, -1.5};
-  if (graph.n_params() != (int64_t)q.size()) {
+  if (wa_ex.n_params() != (int64_t)q.size()) {
     ++failures;
     std::printf("FAIL runtime-control unconstrained width\n");
     return;
   }
-  std::copy(q.begin(), q.end(), graph.params_data());
+  std::copy(q.begin(), q.end(), wa_ex.params_data());
   const std::vector<std::string> names =
       CompiledModel::csv_names(cm.write_array->columns);
-  const auto graph_row = [&](WaRng& rng) {
-    graph.run_forward_only(EvalState{&rng});
-    return read_row(cm.write_array->columns, graph);
+  const auto wa_row = [&](WaRng& rng) {
+    wa_ex.run_forward_only(EvalState{&rng});
+    return read_row(cm.write_array->columns, wa_ex);
   };
 
   // Stan Math on the constrained parameters that the row reports. Arrays of
@@ -4146,17 +3501,15 @@ void test_runtime_control_write_array() {
     return row;
   };
 
-  WaRng graph_rng(81), direct_rng(81);
-  const std::vector<double> graph_first = graph_row(graph_rng);
-  const std::vector<double> direct_first = direct_row(graph_first, direct_rng);
-  const std::vector<double> graph_second = graph_row(graph_rng);
-  const std::vector<double> direct_second =
-      direct_row(graph_second, direct_rng);
-  const auto graph_next = graph_rng.gen()();
+  WaRng wa_rng(81), direct_rng(81);
+  const std::vector<double> wa_first = wa_row(wa_rng);
+  const std::vector<double> direct_first = direct_row(wa_first, direct_rng);
+  const std::vector<double> wa_second = wa_row(wa_rng);
+  const std::vector<double> direct_second = direct_row(wa_second, direct_rng);
+  const auto wa_next = wa_rng.gen()();
   const auto direct_next = direct_rng.gen()();
-  if (!same_double_bytes(graph_first, direct_first) ||
-      !same_double_bytes(graph_second, direct_second) ||
-      graph_next != direct_next) {
+  if (!same_double_bytes(wa_first, direct_first) ||
+      !same_double_bytes(wa_second, direct_second) || wa_next != direct_next) {
     ++failures;
     std::printf("FAIL runtime-control row/stream parity\n");
   }
@@ -4178,10 +3531,9 @@ void test_integer_rng_control() {
                       : "no write_array");
       continue;
     }
-    Executor ex(cm.write_array->graph);
-    cm.write_array->bind(ex);
+    Executor ex(cm.write_array->program);
     Executor copy(ex);
-    WaRng graph_rng(91), direct_rng(91), copy_rng(91);
+    WaRng wa_rng(91), direct_rng(91), copy_rng(91);
     // Stan Math in source order: x, draws, predictive, score, lookup.
     const auto direct = [&](double x) {
       auto& g = direct_rng.gen();
@@ -4216,7 +3568,7 @@ void test_integer_rng_control() {
         engine.run_forward_only(EvalState{&rng});
         return read_row(cm.write_array->columns, engine);
       };
-      if (!same_double_bytes(evaluate(ex, graph_rng), expected) ||
+      if (!same_double_bytes(evaluate(ex, wa_rng), expected) ||
           !same_double_bytes(evaluate(copy, copy_rng), expected)) {
         ++failures;
         std::printf("FAIL integer RNG control row/copy parity N=%d draw=%d\n",
@@ -4224,7 +3576,7 @@ void test_integer_rng_control() {
       }
     }
     const auto next = direct_rng.gen()();
-    if (graph_rng.gen()() != next || copy_rng.gen()() != next) {
+    if (wa_rng.gen()() != next || copy_rng.gen()() != next) {
       ++failures;
       std::printf("FAIL integer RNG control consumed the wrong stream\n");
     }
@@ -4242,19 +3594,18 @@ void test_integer_rng_control() {
     ++failures;
     std::printf("FAIL RNG checked-index fixture did not compile\n");
   } else {
-    Executor ex(bad.write_array->graph);
-    bad.write_array->bind(ex);
+    Executor ex(bad.write_array->program);
     ex.params_data()[0] = 0;
-    WaRng graph_rng(9), direct_rng(9);
-    bool graph_threw = false;
+    WaRng wa_rng(9), direct_rng(9);
+    bool wa_threw = false;
     try {
-      ex.run_forward_only(EvalState{&graph_rng});
+      ex.run_forward_only(EvalState{&wa_rng});
     } catch (const std::exception&) {
-      graph_threw = true;
+      wa_threw = true;
     }
     // The index 3 + bernoulli_rng(0.5) is out of range after one draw.
     (void)stan::math::bernoulli_rng(0.5, direct_rng.gen());
-    if (!graph_threw || graph_rng.gen()() != direct_rng.gen()()) {
+    if (!wa_threw || wa_rng.gen()() != direct_rng.gen()()) {
       ++failures;
       std::printf("FAIL RNG invalid index must throw after the same draw\n");
     }
@@ -4275,32 +3626,31 @@ void test_integer_expressions() {
       std::printf("FAIL integer expressions did not compile\n");
       continue;
     }
-    Executor ex(model.write_array->graph);
-    model.write_array->bind(ex);
+    Executor ex(model.write_array->program);
     for (double x : {-3.0, 0.4, 3.0}) {
       ex.params_data()[0] = x;
       for (unsigned seed : {1u, 1234u, 2026u}) {
-        WaRng graph_rng(seed), oracle(seed);
+        WaRng wa_rng(seed), oracle(seed);
         const int draw =
             stan::math::binomial_rng(9, stan::math::inv_logit(x), oracle.gen());
-        std::vector<double> graph_row;
-        bool graph_error = false;
+        std::vector<double> wa_row;
+        bool wa_error = false;
         try {
-          ex.run_forward_only(EvalState{&graph_rng});
+          ex.run_forward_only(EvalState{&wa_rng});
           for (const auto& column : model.write_array->columns)
             for (int64_t i = 0; i < column.len; ++i)
-              graph_row.push_back(
+              wa_row.push_back(
                   ex.value_ptr(column.slot)[column.storage_index(i)]);
         } catch (const std::domain_error&) {
-          graph_error = true;
+          wa_error = true;
         }
-        if (graph_error != (divisor == 0)) {
+        if (wa_error != (divisor == 0)) {
           ++failures;
           std::printf("FAIL integer expression error for divisor %d\n",
                       divisor);
         }
         if (divisor == 0) {
-          if (!(graph_rng.gen() == oracle.gen())) {
+          if (!(wa_rng.gen() == oracle.gen())) {
             ++failures;
             std::printf("FAIL zero divisor consumed a later RNG draw\n");
           }
@@ -4326,7 +3676,7 @@ void test_integer_expressions() {
                                            double(choice),
                                            2,
                                            after};
-        if (graph_row != expected || !(graph_rng.gen() == oracle.gen())) {
+        if (wa_row != expected || !(wa_rng.gen() == oracle.gen())) {
           ++failures;
           std::printf("FAIL integer expression Stan oracle\n");
         }
@@ -4356,7 +3706,7 @@ void test_integer_expressions() {
             std::vector<double> row;
             std::string error;
             try {
-              row = graph_row(model, {x}, seed);
+              row = wa_row(model, {x}, seed);
             } catch (const std::exception& e) {
               error = e.what();
             }
@@ -4482,16 +3832,15 @@ void test_write_array_scan_memoization() {
                                : "no write_array");
     return;
   }
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
-  WaRng graph_rng(17), direct_rng(17);
+  Executor wa_ex(std::move(cm.write_array->program));
+  WaRng wa_rng(17), direct_rng(17);
   for (int draw = 0; draw < 12; ++draw) {
     const double x0 = -0.5 + 0.1 * draw;
-    graph.params_data()[0] = x0;
+    wa_ex.params_data()[0] = x0;
     std::vector<double> xvec(5, 0.4 + 0.04 * draw);
-    for (int i = 0; i < 5; ++i) graph.params_data()[1 + i] = xvec[(size_t)i];
-    graph.run_forward_only(EvalState{&graph_rng});
-    const std::vector<double> got = read_row(cm.write_array->columns, graph);
+    for (int i = 0; i < 5; ++i) wa_ex.params_data()[1 + i] = xvec[(size_t)i];
+    wa_ex.run_forward_only(EvalState{&wa_rng});
+    const std::vector<double> got = read_row(cm.write_array->columns, wa_ex);
     // On the second iteration flag holds total, so pr gains 10 when the
     // runtime sum exceeds 2.
     std::vector<double> want = reduction_direct_row(x0, xvec, direct_rng);
@@ -4565,7 +3914,7 @@ int main() {
   test_gq_name_shadowing();
   test_write_array_target_lp();
   test_write_array_tp_lp_refused();
-  test_gqrng_graph();
+  test_gqrng_compiled();
   test_compiled_extra_rng();
   test_compiled_region_rng();
   test_region_rng_is_not_folded();
@@ -4601,16 +3950,8 @@ int main() {
   test_write_array_retained_loop();
   test_write_array_forward_only();
   test_write_array_reused_values();
-  test_write_array_carried_loop();
   test_write_array_block_order();
   test_write_array_vector_rng();
-  test_write_array_rng_loops();
-  test_write_array_data_start();
-  test_write_array_data_branch();
-  test_write_array_counted_size();
-  test_write_array_compare_size();
-  test_write_array_bounded_blocks();
-  test_write_array_selected_loop_refused();
   test_write_array_selected_loop_overflow();
   test_write_array_scan_memoization();
   test_write_array_overload_cache();

@@ -9,8 +9,7 @@
 // records y's scalar activity in the variant and this kernel never scatters
 // into input 0.
 #include <stanli/algebra.hpp>
-#include <stanli/graph.hpp>
-#include <stanli/mir_interp.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 
@@ -32,32 +31,16 @@ struct MirSystem {
   Eigen::Matrix<stan::return_type_t<typename T_x::Scalar, typename T_y::Scalar>,
                 Eigen::Dynamic, 1>
   operator()(const T_x& x, const T_y& y, const std::vector<double>& x_r,
-             const std::vector<int>& x_i, std::ostream* = nullptr) const {
+             const std::vector<int>&, std::ostream* = nullptr) const {
     using T = stan::return_type_t<typename T_x::Scalar, typename T_y::Scalar>;
     std::vector<T> result;
-    if (spec->prog) {
-      // The program's leading time input is the synthetic unused formal
-      // installed by lowering. The remaining inputs are exactly unknown,
-      // parameters, and real data.
-      result.resize((size_t)spec->prog->n_outputs());
-      run_callback<T>(runner, 0.0, x.data(),
-                      static_cast<const double*>(nullptr), y.data(), x_r.data(),
-                      result.data());
-    } else {
-      const mir::FunDef* system = spec->system();
-      if (!system)
-        throw std::runtime_error("algebra_solver: missing algebraic system");
-      std::vector<std::vector<T>> reals(3);
-      reals[0].reserve((size_t)x.size());
-      reals[1].reserve((size_t)y.size());
-      for (Eigen::Index i = 0; i < x.size(); ++i) reals[0].push_back(T(x(i)));
-      for (Eigen::Index i = 0; i < y.size(); ++i) reals[1].push_back(T(y(i)));
-      reals[2].reserve(x_r.size());
-      for (double value : x_r) reals[2].push_back(T(value));
-      std::vector<std::vector<int>> ints{x_i};
-      MirInterp<T> ev(*spec->funs(), "algebraic system");
-      result = ev.call(*system, reals, ints);
-    }
+    if (!spec->prog) missing_callback_program("algebraic system");
+    // The program's leading time input is the synthetic unused formal
+    // installed by lowering. The remaining inputs are exactly unknown,
+    // parameters, and real data.
+    result.resize((size_t)spec->prog->n_outputs());
+    run_callback<T>(runner, 0.0, x.data(), static_cast<const double*>(nullptr),
+                    y.data(), x_r.data(), result.data());
     Eigen::Matrix<T, Eigen::Dynamic, 1> out((Eigen::Index)result.size());
     for (size_t i = 0; i < result.size(); ++i) out((Eigen::Index)i) = result[i];
     return out;

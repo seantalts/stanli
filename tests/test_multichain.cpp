@@ -3,9 +3,9 @@
 // result.
 //
 // The load-bearing claim here is that a cloned executor is the SAME
-// model. Binding zeroes the arena and the data fills live in the arena,
-// so a clone that copied only the graph would sample a model with all-zero
-// data -- which does not crash, does not fail to converge, and produces a
+// model. The data lives in the program as constants, and the executor owns
+// its own buffers, so a clone that lost either would sample a model with
+// wrong data -- which does not crash, does not fail to converge, and produces a
 // perfectly plausible wrong posterior. The gradient equality check below
 // is what stands between that and a silent wrong answer.
 #include "models.hpp"
@@ -25,6 +25,13 @@
 #include <vector>
 
 static int failures = 0;
+
+// A D-dimensional standard normal as an Executor, with its scale filled.
+static stanli::Executor std_normal_executor(int D) {
+  stanli::OpListRunner runner(stanli::testmodels::std_normal(D));
+  runner.value_ptr(2)[0] = 1.0;
+  return stanli::Executor(runner.executor());
+}
 
 static void expect(const std::string& what, bool ok) {
   if (!ok) {
@@ -46,12 +53,13 @@ int main() {
   using namespace stanli;
 
   // ---- a clone is the same model ----------------------------------------
-  // Eight schools has real data in its arena, which is the case a
-  // graph-only clone gets wrong.
+  // Eight schools has real data, which is the case a clone that lost the
+  // data would get wrong.
   {
     auto m = testmodels::eight_schools();
-    Executor src(std::move(m.graph));
-    testmodels::fill_eight_schools_data(m, src);
+    OpListRunner runner(std::move(m.graph));
+    testmodels::fill_eight_schools_data(m, runner);
+    Executor src(runner.executor());
 
     Executor clone(src);
     expect("clone has the same parameter count",
@@ -94,9 +102,9 @@ int main() {
 
   // Exercise the complete bound-executor lifetime as a black box. This
   // model combines matrix metadata, integer-valued observations, density
-  // scratch, multiple reverse kernels, and immutable data in the arena. The
-  // clone must remain a usable model after both the source executor and the
-  // graph builder that supplied its metadata have died. Repetition also
+  // scratch, multiple reverse kernels, and data constants. The clone must
+  // remain a usable model after both the source executor and the op list
+  // runner that built its program have died. Repetition also
   // checks that forward/reverse scratch and adjoints are safely reusable.
   {
     std::unique_ptr<Executor> survivor;
@@ -105,8 +113,9 @@ int main() {
     double want_lp = 0.0;
     {
       auto m = testmodels::logistic_glm();
-      Executor src(std::move(m.graph));
-      testmodels::fill_logistic_glm_data(m, src);
+      OpListRunner runner(std::move(m.graph));
+      testmodels::fill_logistic_glm_data(m, runner);
+      Executor src(runner.executor());
       const int64_t n = src.n_params();
       q.resize((size_t)n);
       want_grad.resize((size_t)n);
@@ -132,8 +141,7 @@ int main() {
   // This is what makes the multi-chain path trustworthy: it must be the
   // single-chain path, N times, with the chain id walked.
   {
-    Executor base(testmodels::std_normal(3));
-    base.value_ptr(2)[0] = 1.0;
+    Executor base = std_normal_executor(3);
     auto clones = clone_executors(base, 2);
     std::vector<Executor*> execs{&base, clones[0].get(), clones[1].get()};
 
@@ -149,8 +157,7 @@ int main() {
            res[0].draws.size() == 150 && res[2].draws.size() == 150);
     expect("each chain has stats", res[0].stats.rows.size() == 150);
 
-    Executor solo(testmodels::std_normal(3));
-    solo.value_ptr(2)[0] = 1.0;
+    Executor solo = std_normal_executor(3);
     NutsConfig c2 = cfg;
     c2.chain_id = 3;  // what chain index 2 should have used
     auto solo_draws = run_nuts(solo, c2);
@@ -172,14 +179,12 @@ int main() {
   // segfaulted in start_nested() until run_nuts_chains did it itself.
   {
     const int C = 4;
-    Executor a(testmodels::std_normal(3));
-    a.value_ptr(2)[0] = 1.0;
+    Executor a = std_normal_executor(3);
     auto ca = clone_executors(a, C - 1);
     std::vector<Executor*> ea{&a};
     for (auto& c : ca) ea.push_back(c.get());
 
-    Executor b(testmodels::std_normal(3));
-    b.value_ptr(2)[0] = 1.0;
+    Executor b = std_normal_executor(3);
     auto cb = clone_executors(b, C - 1);
     std::vector<Executor*> eb{&b};
     for (auto& c : cb) eb.push_back(c.get());
@@ -205,8 +210,7 @@ int main() {
     std::vector<double> inits((size_t)(C * D));
     for (size_t i = 0; i < inits.size(); ++i) inits[i] = 0.2 * (double)i - 1.0;
 
-    Executor a(testmodels::std_normal(D));
-    a.value_ptr(2)[0] = 1.0;
+    Executor a = std_normal_executor(D);
     auto ca = clone_executors(a, C - 1);
     std::vector<Executor*> ea{&a};
     for (auto& c : ca) ea.push_back(c.get());
@@ -220,8 +224,7 @@ int main() {
 
     bool same = par.size() == (size_t)C;
     for (int c = 0; same && c < C; ++c) {
-      Executor solo(testmodels::std_normal(D));
-      solo.value_ptr(2)[0] = 1.0;
+      Executor solo = std_normal_executor(D);
       NutsConfig one = cfg;
       one.chain_id = cfg.chain_id + c;
       one.init = inits.data() + (size_t)(c * D);
@@ -244,8 +247,7 @@ int main() {
         metrics[(size_t)c * stride + at] = 0.5 + 0.25 * c + 0.1 * i;
       }
 
-    Executor a(testmodels::std_normal(D));
-    a.value_ptr(2)[0] = 1.0;
+    Executor a = std_normal_executor(D);
     auto ca = clone_executors(a, C - 1);
     std::vector<Executor*> ea{&a};
     for (auto& c : ca) ea.push_back(c.get());
@@ -262,8 +264,7 @@ int main() {
     bool same = par.size() == (size_t)C;
     bool distinct = true;
     for (int c = 0; same && c < C; ++c) {
-      Executor solo(testmodels::std_normal(D));
-      solo.value_ptr(2)[0] = 1.0;
+      Executor solo = std_normal_executor(D);
       NutsConfig one = cfg;
       one.chain_id = cfg.chain_id + c;
       one.inv_metric = metrics.data() + (size_t)c * stride;
@@ -316,14 +317,12 @@ int main() {
                !should_report_progress(schedule, 2, false, 0));
 
     const int C = 2;
-    Executor quiet_base(testmodels::std_normal(3));
-    quiet_base.value_ptr(2)[0] = 1.0;
+    Executor quiet_base = std_normal_executor(3);
     auto quiet_clones = clone_executors(quiet_base, C - 1);
     std::vector<Executor*> quiet_execs{&quiet_base};
     for (auto& c : quiet_clones) quiet_execs.push_back(c.get());
 
-    Executor observed_base(testmodels::std_normal(3));
-    observed_base.value_ptr(2)[0] = 1.0;
+    Executor observed_base = std_normal_executor(3);
     auto observed_clones = clone_executors(observed_base, C - 1);
     std::vector<Executor*> observed_execs{&observed_base};
     for (auto& c : observed_clones) observed_execs.push_back(c.get());
@@ -361,8 +360,7 @@ int main() {
     expect("progress callbacks run on the caller thread", caller_thread);
     expect("progress does not change draws or sampler stats", same);
 
-    Executor throwing_base(testmodels::std_normal(3));
-    throwing_base.value_ptr(2)[0] = 1.0;
+    Executor throwing_base = std_normal_executor(3);
     auto throwing_clones = clone_executors(throwing_base, C - 1);
     std::vector<Executor*> throwing_execs{&throwing_base};
     for (auto& c : throwing_clones) throwing_execs.push_back(c.get());
@@ -384,8 +382,7 @@ int main() {
     NutsConfig empty_cfg = cfg;
     empty_cfg.warmup = 0;
     empty_cfg.samples = 0;
-    Executor empty_base(testmodels::std_normal(3));
-    empty_base.value_ptr(2)[0] = 1.0;
+    Executor empty_base = std_normal_executor(3);
     auto empty_clones = clone_executors(empty_base, C - 1);
     std::vector<Executor*> empty_execs{&empty_base};
     for (auto& c : empty_clones) empty_execs.push_back(c.get());
@@ -399,10 +396,8 @@ int main() {
 
   // ---- reports cover transitions that thinning does not store -----------
   {
-    Executor full_ex(testmodels::std_normal(2));
-    full_ex.value_ptr(2)[0] = 1.0;
-    Executor thin_ex(testmodels::std_normal(2));
-    thin_ex.value_ptr(2)[0] = 1.0;
+    Executor full_ex = std_normal_executor(2);
+    Executor thin_ex = std_normal_executor(2);
     NutsConfig full_cfg;
     full_cfg.seed = 9191;
     full_cfg.warmup = 30;
@@ -446,13 +441,11 @@ int main() {
     const auto check = [&](const std::string& label, const NutsConfig& cfg,
                            int threads) {
       const int C = 2;
-      Executor quiet_base(testmodels::std_normal(3));
-      quiet_base.value_ptr(2)[0] = 1.0;
+      Executor quiet_base = std_normal_executor(3);
       auto quiet_clones = clone_executors(quiet_base, C - 1);
       std::vector<Executor*> quiet_execs{&quiet_base};
       for (auto& c : quiet_clones) quiet_execs.push_back(c.get());
-      Executor base(testmodels::std_normal(3));
-      base.value_ptr(2)[0] = 1.0;
+      Executor base = std_normal_executor(3);
       auto clones = clone_executors(base, C - 1);
       std::vector<Executor*> execs{&base};
       for (auto& c : clones) execs.push_back(c.get());
@@ -516,8 +509,7 @@ int main() {
 
   // ---- explicit inits ---------------------------------------------------
   {
-    Executor ex(testmodels::std_normal(3));
-    ex.value_ptr(2)[0] = 1.0;
+    Executor ex = std_normal_executor(3);
     const double init[3] = {0.5, -0.25, 1.5};
     NutsConfig cfg;
     cfg.seed = 5;
@@ -529,8 +521,7 @@ int main() {
 
     // An init outside the support must fail with a message that says so
     // rather than silently falling back to a random draw.
-    Executor bad(testmodels::std_normal(1));
-    bad.value_ptr(2)[0] = 1.0;
+    Executor bad = std_normal_executor(1);
     const double nan_init[1] = {std::nan("")};
     NutsConfig bcfg;
     bcfg.seed = 5;
@@ -553,8 +544,7 @@ int main() {
   // ---- end to end: four chains of a standard normal look converged ------
   {
     const int D = 2, C = 4, N = 500;
-    Executor base(testmodels::std_normal(D));
-    base.value_ptr(2)[0] = 1.0;
+    Executor base = std_normal_executor(D);
     auto clones = clone_executors(base, C - 1);
     std::vector<Executor*> execs{&base};
     for (auto& c : clones) execs.push_back(c.get());

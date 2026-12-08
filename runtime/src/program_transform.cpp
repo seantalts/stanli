@@ -32,9 +32,9 @@ void check_eigen_input(const TransformCall& tr, const T* reg, Check&& check) {
 }
 
 // The constrain direction of the lower, upper, lower-upper and
-// offset-multiplier transforms, with the graph kernels' arithmetic
-// (bound_transform.hpp), so a callable transform gives the same bits in an
-// island or the interpreter as on the graph. On vars the values and the
+// offset-multiplier transforms, with the constraint kernels' arithmetic
+// (bound_transform.hpp), so a callable transform gives the same bits as the
+// kernels. On vars the values and the
 // Jacobian are new vars, and one reverse callback runs the kernels' reverse
 // pass over their adjoints.
 using BoundForward = void (*)(const bound::Args&);

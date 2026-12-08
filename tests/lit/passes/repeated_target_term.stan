@@ -1,11 +1,8 @@
 // STANLI-LIT: PASS
 // STANLI-LIT-EXPECT: OK
 // STANLI-LIT-DATA: {"N": 40, "y": [0, 2, 0, 4, 0, 0, 0, 4, 0, 2, 0, 4, 0, 2, 0, 0, 0, 2, 0, 4, 0, 2, 0, 4, 0, 0, 0, 4, 0, 2, 0, 4, 0, 2, 0, 0, 0, 2, 0, 4]}
-// STANLI-LIT-DUMP: log_prob:cse
-// STANLI-LIT-CHECK-NOT: = INDEX
-// STANLI-LIT-CHECK: = BERNOULLI_LPMF.v=0x01 s{{[0-9]+}}[1] idata=[1]
-// STANLI-LIT-CHECK-NOT: = BERNOULLI_LPMF.v=0x01 s{{[0-9]+}}[1] idata=[1]
-// STANLI-LIT-CHECK-NOT: = INDEX
+// Its checks of the legacy graph engine's pass dumps were removed with
+// that engine; the case now checks the result only.
 // The zeros of a hurdle model each add the same term, and each passes an
 // element of mu that its branch never reads.
 functions {

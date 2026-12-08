@@ -1,7 +1,7 @@
 #ifndef STANLI_INITIALIZE_HPP
 #define STANLI_INITIALIZE_HPP
 
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/rejection.hpp>
 
 #include <boost/random/uniform_real_distribution.hpp>

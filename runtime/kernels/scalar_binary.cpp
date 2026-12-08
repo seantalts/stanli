@@ -12,7 +12,7 @@
 // is what makes a broadcast scalar's adjoint accumulate in the same
 // order there and here.
 #include <stanli/adjoint_rules.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/builtin_registry.hpp>
 #include <stanli/optable.hpp>
 

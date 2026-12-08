@@ -1,12 +1,11 @@
 // MIR -> StanLIR.
 //
-// One lowerer serves every place that runs MIR as a program rather than as
-// graph ops: necessity islands (regions whose control flow depends on a
-// parameter), solver callbacks (ODE right-hand sides, DAE residuals, algebra
-// systems, 1D integrands), region-map loop bodies, and runs of graph ops
-// that the island carver outlines. It writes structured
-// StanLIR through ir::Builder, runs reverse AD on it, and returns an
-// immutable StanLirProgram (stanlir_runner.hpp).
+// One lowerer serves every place that runs MIR: a whole model's log_prob and
+// write_array (lower_mir_model), statement regions (lower_mir_island),
+// solver callbacks (ODE right-hand sides, DAE residuals, algebra systems, 1D
+// integrands) and standalone functions. It writes structured StanLIR through
+// ir::Builder, runs reverse AD on it, and returns an immutable
+// StanLirProgram (stanlir_runner.hpp).
 //
 // What the lowerer keeps from the register-program compiler that it
 // replaced:
@@ -14,9 +13,9 @@
 //   declaration sized by the loop variable gets a fixed size in each copy;
 //   loops whose bounds are runtime values become a StanLIR For (or a While,
 //   when the bound may change in the body or the body can leave early).
-// - Kernel bindings. A call that is not a native scalar op calls the graph
-//   kernel through the shared registries (builtin, density, function), with
-//   the same variant, idata and scratch sizing as the graph executor.
+// - Kernel bindings. A call that is not a native scalar op calls its
+//   registered kernel through the shared registries (builtin, density,
+//   function), with the kernel's variant, idata and scratch sizing.
 // - Static types. Overload-dependent rules come from the MIR, never from
 //   dataflow: fmax/fmin and pow take their laws from the operands' adlevels,
 //   densities their variant from density_call_plan with CmdStan's
@@ -32,7 +31,7 @@
 // tests the flags (Fable A1.2).
 //
 // Anything outside the covered language returns ok == false with the reason,
-// and the caller keeps its existing path (graph lowering or MirInterp).
+// and compile_model refuses the model with it.
 #ifndef STANLI_STANLIR_LOWER_MIR_HPP
 #define STANLI_STANLIR_LOWER_MIR_HPP
 
@@ -153,7 +152,7 @@ struct RegionValue {
 };
 
 // What the region lowerer offers the hook that retains a higher-order call
-// (an ODE, DAE, algebra or quadrature solver) as a graph kernel.
+// (an ODE, DAE, algebra or quadrature solver) as a kernel call.
 class RegionCalls {
  public:
   virtual ~RegionCalls() = default;
@@ -162,8 +161,8 @@ class RegionCalls {
   // The value as a StanLIR value; a known one becomes a constant.
   virtual ValueId materialize(const RegionValue& v) = 0;
   virtual Builder& builder() = 0;
-  // A CallKernel on the graph kernel `opcode`, bound as the graph executor
-  // binds an op with these argument lengths, `udata` as its payload.
+  // A CallKernel on the kernel `opcode`, bound with these argument lengths,
+  // `udata` as its payload.
   virtual RegionValue kernel(uint16_t opcode,
                              const std::vector<RegionValue>& args,
                              const OuterValue& out, uint8_t variant,
@@ -206,8 +205,8 @@ struct ParamRead {
   std::vector<double> constants;
 };
 
-// What a necessity island needs from the surrounding lowering (the hooks
-// that ProgramCompiler takes today).
+// What a lowering needs from the surrounding compiler: hooks into the MIR
+// host and the options of one lowering.
 struct MirIslandOptions {
   const FunMap* funs = nullptr;
   bool in_write_array = false;
@@ -278,8 +277,7 @@ struct MirIslandOptions {
   // Refuses a program whose frame holds more value cells than this, counted
   // after container versions share storage, plus its largest adjoint array
   // (0: no limit): a backstop against a pathological unroll or a huge
-  // local, as the register cap of the island compiler that StanLIR replaced
-  // was.
+  // local.
   int64_t max_plain_cells = 0;
   // Retains a higher-order call as a kernel call. Returns false for a call
   // that it does not handle, which the lowerer then refuses.
@@ -339,18 +337,6 @@ LowerResult lower_mir_model(const std::vector<mir::Stmt>& body,
 LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
                              const MirIslandOptions& options);
 
-// A check of a zero-size local's empty status (the one live-in, named
-// kEmptyStatusPrefix + name): rejects where it is nonzero.
-LowerResult lower_empty_check(const std::string& name, bool in_write_array);
-
-// A region-map loop: the loop itself rolled into one StanLIR For, whose body
-// adds to the target or to `accumulator` (a scalar local of the caller that
-// the body updates as `acc = acc + term`). The accumulator, when named,
-// leaves as the only live-out.
-LowerResult lower_mir_region_map(const mir::Stmt& loop,
-                                 const MirIslandOptions& options,
-                                 const std::string& accumulator = "");
-
 // One argument of a callback after its leading formals (rhs_arg.hpp)
 // RhsArg. Real arguments pack in source order into theta (is_param) or x_r
 // (data); integer arguments bind as compile-time constants unless is_param.
@@ -364,7 +350,7 @@ LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
 LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
                                  int n_y, const std::vector<CallbackArg>& args);
 // f(x, args...) -> vector[n_x], called through the ODE convention on a
-// definition with a leading time formal (lower_higher_order's
+// definition with a leading time formal (algebra.hpp's
 // with_leading_time). `f` must already have that formal.
 LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
                                      const FunMap& funs, int n_x,
@@ -390,47 +376,6 @@ std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
 LowerResult compile_standalone_function(const mir::FunDef& f,
                                         const FunMap& funs,
                                         const std::vector<CallbackArg>& args);
-
-// A run of graph ops that the island carver outlines (Phase 2,
-// runtime/src/island.cpp). An op that graph_op_is_native accepts becomes
-// the StanLIR op with the graph kernel's value and adjoint, bit for bit;
-// every other op becomes a CallKernel on its registered kernel with the
-// op's own variant, idata and udata. Live-in slots become parameters and
-// live-out slots results.
-struct GraphRunOp {
-  uint16_t opcode = 0;
-  uint8_t variant = 0;
-  bool unit_seed = false;
-  std::vector<int> in;  // slot indices
-  int out = -1;
-  int out2 = -1;
-  std::vector<int32_t> idata;
-  std::shared_ptr<const void> udata;
-  // The graph op's input_adjoint_mask.
-  uint8_t adjoint_mask = 0x3F;
-};
-struct GraphRunSpec {
-  std::vector<int64_t> slot_len;
-  std::vector<int> live_in;
-  std::vector<uint8_t> live_in_active;  // empty: all active
-  std::vector<int> live_out;
-  // Slots that hold constant data: the program reads these values instead
-  // of a live-in.
-  std::vector<std::pair<int, const std::vector<double>*>> constants;
-  std::vector<GraphRunOp> ops;
-  // Ops whose output adds to the target, in op order.
-  std::vector<int> target_slots;
-  bool multi_sweep = false;
-};
-LowerResult lower_graph_run(const GraphRunSpec& spec);
-
-// Whether lower_graph_run lowers a graph op to native StanLIR ops rather
-// than a kernel call: scalar add, sub, mul, neg, square, sqrt, exp and log,
-// and a constant-index read (OP_INDEX) or write (OP_SET_INDEX and its
-// in-place form) of one element. `in_len` holds the input slots' lengths.
-bool graph_op_is_native(uint16_t opcode, uint8_t variant,
-                        const std::vector<int64_t>& in_len, int64_t out_len,
-                        const std::vector<int32_t>& idata);
 
 // Whether a callback program may take the solvers' direct RK adjoint path,
 // which replays the double forward against a var evaluation and so needs

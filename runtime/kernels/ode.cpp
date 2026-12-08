@@ -22,7 +22,7 @@
 // yields one Jacobian row without walking its sibling output nodes. After one
 // initial tape reset, only that output and those inputs need clearing between
 // rows; the graph backward later applies the rows in Stan's reverse order.
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/packet.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/ode.hpp>

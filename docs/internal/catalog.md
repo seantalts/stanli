@@ -171,7 +171,6 @@ paths and hashes in raw records unchanged.
 | [2026-09-29 · Local fallbacks and a route to broad Stan coverage](../../notes/execution/2026-09-29-local-fallback-and-coverage-strategy.md) | Strategic proposal: contain fallbacks, extend existing engines, define compatibility and performance gates. |
 | [2026-09-29 · Fable review: local fallback and long-term coverage](../../notes/execution/2026-09-29-fable-local-fallback-review.md) | Read-only strategic review, lead's source corrections and full returned text. |
 | [2026-12-07 · StanLIR MIR lowerer and runner (M1 phase 1)](../../notes/execution/2026-12-07-stanlir-mir-lowerer.md) | The StanLIR program/runner seam, MIR lowering model, callback and graph-run lowering, the refusal list, test evidence and open risks. |
-| [2026-12-07 · M5C.1c: direct lowering and the frozen truth ledger](../../notes/execution/2026-12-07-m5c1c-direct-lowering-order.md) | Whole-model region lowering experiment: 345/416, then 397/416 posteriordb bodies lower (383 without the unroll retry), the refusal histogram, and why neither CmdStan's order nor compensated loop sums passes strict posteriordb with `tests/ulp_ledger.json` frozen. Data: [probe](../../notes/execution/data/2026-12-07-m5c1c-region-probe-posteriordb.tsv), [probe after 4d3b8775](../../notes/execution/data/2026-12-07-m5c1c-region-probe-posteriordb-after.tsv), [truth failures](../../notes/execution/data/2026-12-07-m5c1c-plain-order-truth-failures.tsv), [probe without the unroll retry](../../notes/execution/data/2026-12-07-m5c1c-region-probe-posteriordb-noretry.tsv), [probe with every loop rolled](../../notes/execution/data/2026-12-07-m5c1c-region-probe-posteriordb-rolled.tsv). |
 
 ## Loops and ctsem
 
@@ -238,7 +237,7 @@ paths and hashes in raw records unchanged.
 | [2026-10-08 · Lane fusion asked `beta_binomial_lpmf` for a form it did not have](../../notes/execution/2026-10-08-beta-binomial-lane-fusion.md) | Bug record: wrong gradients (and log density for weighted terms) in default mode, releases 0.9.1 through 0.19.1, for loops that use `beta_binomial_lpmf` without adding it straight to the target; affected shapes, evidence on released wheels, the regression test. |
 | [2026-10-09 · Stan's other inference algorithms: fixed_param, Laplace, Pathfinder, ADVI](../../notes/execution/2026-10-09-other-inference-algorithms.md) | Design and results: which Stan service each algorithm calls, the model adapter that makes that possible, the C API and R functions, the brms backend, agreement with `rstan::vb()` under one seed, each algorithm against NUTS on seven brms models, limits, and why multi-path Pathfinder is held (out-of-bounds read in Stan 2.40's `multi.hpp`, line 348). |
 | [runtime/include/stanli](../../runtime/include/stanli/README.md) | Public C++ header map. |
-| [Graph optimizations and performance work](../../runtime/src/OPTIMIZATIONS.md) | Production optimization proofs, refusal boundaries and historical evidence. |
+| [Graph optimizations and performance work (archived)](archive/graph-engine-optimizations.md) | The deleted op-graph engine: its passes, proofs, refusal boundaries and measured evidence. Historical. |
 | [runtime/src](../../runtime/src/README.md) | Runtime source ownership and execution components. |
 
 ## Numerics and performance history

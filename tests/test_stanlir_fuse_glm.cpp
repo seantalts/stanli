@@ -1,11 +1,12 @@
-// fuse_glm_gather, OP_FUSED_GLM_GATHER, build_fused_glm_stanlir_program and
-// vectorize_stanlir_loops.
+// OP_FUSED_GLM_GATHER, build_fused_glm_stanlir_program,
+// vectorize_stanlir_loops and pass_fuse_glm_gather.
 //
-// Each case builds the graph that lowering produces for a brms GLM (ADD,
-// GATHER and MUL ops for alpha, then the GLM op) and compares three
+// Each kernel case builds the op list that lowering produces for a brms GLM
+// (ADD, GATHER and MUL ops for alpha, then the GLM op) and compares three
 // evaluations of it:
-//   - the unfused graph, whose GLM op is Stan Math's own function;
-//   - the same graph after fuse_glm_gather;
+//   - the unfused list, whose GLM op is Stan Math's own function;
+//   - a list with one OP_FUSED_GLM_GATHER op in place of the GLM op and the
+//     ops that build alpha, laid out as pass_fuse_glm_gather lays it out;
 //   - the StanLIR program of the same site, on the interpreter.
 // The fused kernel and the StanLIR loop add their terms in other orders than
 // Stan Math, so the log density is compared with the default tier's bound,
@@ -17,7 +18,7 @@
 #include "expect.hpp"
 
 #include <stanli/density_layout.hpp>
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -88,7 +89,8 @@ uint16_t opcode_of(GlmFamily f) {
   return 0;
 }
 
-// The values of every argument, shared by the graph and the StanLIR program.
+// The values of every argument, shared by the op lists and the StanLIR
+// program.
 struct Values {
   std::vector<double> X, beta, base, a, r1, Z1, r2, Z2, aux, y_real;
   std::vector<int> y_int, J1, J2;
@@ -168,17 +170,17 @@ Values values_of(const Case& c) {
   return v;
 }
 
-// ---- the unfused graph
-// -------------------------------------------------------
+// ---- the unfused op list
+// -----------------------------------------------------
 struct Built {
-  Graph g;
+  OpList g;
   int X = -1, beta = -1, base = -1, a = -1, r1 = -1, Z1 = -1, r2 = -1, Z2 = -1,
       aux = -1, y = -1, alpha = -1, lp = -1;
 };
 
-Built build(const Case& c, const Values& v, bool extra_use = false) {
+Built build(const Case& c, const Values& v) {
   Built b;
-  Graph& g = b.g;
+  OpList& g = b.g;
   const int64_t N = c.N, K = c.K;
   std::vector<int> idata;
   if (c.fam != GlmFamily::NormalId) idata = v.y_int;
@@ -257,31 +259,133 @@ Built build(const Case& c, const Values& v, bool extra_use = false) {
     op = g.add_op(opcode_of(c.fam), {b.X, alpha, b.beta}, b.lp, idata);
   }
   g.ops[(size_t)op].variant = DensityMode{active, false, c.propto}.byte();
-  int result = b.lp;
-  if (extra_use) {
-    // Another reader of alpha: the chain is no longer private.
-    const int s = g.add_slot(1, false);
-    g.add_op(OP_SUM_VEC, {alpha}, s);
-    result = g.add_slot(1, false);
-    g.add_op(OP_ADD, {b.lp, s}, result);
+  g.result_slot = b.lp;
+  return b;
+}
+
+// The list with the GLM op and every op that builds alpha replaced by one
+// OP_FUSED_GLM_GATHER op that writes the GLM's output: alpha's base, the
+// scalar a and each gather term (r, J, Z) become the fused op's roles, with
+// the operand layout of pass_fuse_glm_gather (stanli/stanlir_fuse_glm.hpp).
+// The parameter slots stay as they are, so the parameter vector and the
+// gradient are indexed as in the unfused list.
+Built build_fused(const Case& c, const Values& v) {
+  Built b = build(c, v);
+  OpList& g = b.g;
+  const Op glm = [&] {
+    for (const Op& op : g.ops)
+      if (op.opcode == opcode_of(c.fam)) return op;
+    throw std::logic_error("no GLM op");
+  }();
+  // The outputs of the replaced ops are no longer written.
+  for (const Op& op : g.ops)
+    if (op.out != b.lp) g.slots[(size_t)op.out].len = 0;
+  g.ops.clear();
+  const auto slot_len = [&](int s) { return g.slots[(size_t)s].len; };
+  int role_slot[kFusedGlmRoles];
+  std::fill(role_slot, role_slot + kFusedGlmRoles, -1);
+  if (c.fam == GlmFamily::NormalId) role_slot[kRoleY] = b.y;
+  if (has_aux(c.fam)) role_slot[kRoleAux] = b.aux;
+  role_slot[kRoleA] = b.a;
+  if (c.gathers >= 1) {
+    role_slot[kRoleR1] = b.r1;
+    role_slot[kRoleZ1] = b.Z1;
   }
-  g.result_slot = result;
+  if (c.gathers >= 2) {
+    role_slot[kRoleR2] = b.r2;
+    role_slot[kRoleZ2] = b.Z2;
+  }
+  std::vector<int> present;
+  for (int r = 0; r < kFusedGlmRoles; ++r)
+    if (role_slot[r] >= 0) present.push_back(r);
+  int role_input[kFusedGlmRoles];
+  int64_t role_offset[kFusedGlmRoles] = {};
+  std::fill(role_input, role_input + kFusedGlmRoles, -1);
+  std::vector<int> ins{b.X, b.beta, b.base};
+  if (present.size() <= 3) {
+    for (int r : present) {
+      role_input[r] = (int)ins.size();
+      ins.push_back(role_slot[r]);
+    }
+  } else {
+    // The two longest roles stay direct; the rest go into one input that a
+    // chain of OP_CONCAT2 packs.
+    std::vector<int> by_len = present;
+    std::stable_sort(by_len.begin(), by_len.end(), [&](int x, int y) {
+      return slot_len(role_slot[x]) > slot_len(role_slot[y]);
+    });
+    std::vector<char> direct(kFusedGlmRoles, 0);
+    direct[(size_t)by_len[0]] = direct[(size_t)by_len[1]] = 1;
+    for (int r : present)
+      if (direct[(size_t)r]) {
+        role_input[r] = (int)ins.size();
+        ins.push_back(role_slot[r]);
+      }
+    int packed = -1;
+    int64_t at = 0;
+    for (int r : present) {
+      if (direct[(size_t)r]) continue;
+      role_offset[r] = at;
+      role_input[r] = (int)ins.size();
+      if (packed < 0) {
+        packed = role_slot[r];
+      } else {
+        const int out =
+            g.add_slot(slot_len(packed) + slot_len(role_slot[r]), false);
+        g.add_op(OP_CONCAT2, {packed, role_slot[r]}, out);
+        packed = out;
+      }
+      at += slot_len(role_slot[r]);
+    }
+    ins.push_back(packed);
+  }
+  std::vector<int> idata;
+  if (c.gathers >= 1) idata = v.J1;
+  if (c.gathers >= 2) idata.insert(idata.end(), v.J2.begin(), v.J2.end());
+  idata.insert(idata.end(), glm.idata, glm.idata + glm.n_idata);
+  idata.push_back(static_cast<int>(c.fam));
+  idata.push_back(c.gathers);
+  idata.push_back(c.grouped ? kFusedGlmGroupedTerms : 0);
+  idata.push_back(static_cast<int>(glm.n_idata));
+  idata.push_back(glm.variant);
+  for (int r = 0; r < kFusedGlmRoles; ++r) {
+    idata.push_back(role_input[r]);
+    idata.push_back(static_cast<int>(role_offset[r]));
+    idata.push_back(role_slot[r] >= 0 ? static_cast<int>(slot_len(role_slot[r]))
+                                      : 0);
+  }
+  Op fused;
+  fused.opcode = OP_FUSED_GLM_GATHER;
+  fused.out = b.lp;
+  fused.n_in = 0;
+  for (int s : ins) fused.in[fused.n_in++] = s;
+  g.idata_pool.push_back(std::move(idata));
+  fused.idata = g.idata_pool.back().data();
+  fused.n_idata = (int64_t)g.idata_pool.back().size();
+  if (c.fam == GlmFamily::PoissonLog || c.fam == GlmFamily::NegBinomial2Log) {
+    auto od = std::make_shared<FusedGlmOutcomeData>(
+        fused_glm_outcome_data(c.fam, v.y_int.data(), c.N));
+    fused.udata = od.get();
+    g.udata_pool.push_back(std::move(od));
+  }
+  g.ops.push_back(fused);
+  g.result_slot = b.lp;
   return b;
 }
 
 struct Run {
   double lp = 0;
-  std::vector<double> grad;  // indexed like Executor::params_data
+  std::vector<double> grad;  // indexed like OpListRunner::params_data
   std::string error;
   std::vector<double> param_values;
 };
 
-void fill(Executor& ex, int slot, const std::vector<double>& v) {
+void fill(OpListRunner& ex, int slot, const std::vector<double>& v) {
   if (slot < 0 || v.empty()) return;
   std::copy(v.begin(), v.end(), ex.value_ptr(slot));
 }
 
-void fill_all(Executor& ex, const Built& b, const Values& v) {
+void fill_all(OpListRunner& ex, const Built& b, const Values& v) {
   fill(ex, b.X, v.X);
   fill(ex, b.beta, v.beta);
   fill(ex, b.base, v.base);
@@ -294,9 +398,9 @@ void fill_all(Executor& ex, const Built& b, const Values& v) {
   fill(ex, b.y, v.y_real);
 }
 
-Run run(Graph g, const Built& b, const Values& v) {
+Run run(OpList g, const Built& b, const Values& v) {
   Run out;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   fill_all(ex, b, v);
   out.grad.assign((size_t)ex.n_params(), 0.0);
   out.param_values.assign(ex.params_data(), ex.params_data() + ex.n_params());
@@ -308,15 +412,9 @@ Run run(Graph g, const Built& b, const Values& v) {
   return out;
 }
 
-int count(const Graph& g, uint16_t opcode) {
-  int k = 0;
-  for (const Op& op : g.ops) k += op.opcode == opcode;
-  return k;
-}
-
-// The parameter offset of a slot in Executor::params_data.
-int64_t param_offset(const Graph& g, int slot) {
-  Executor ex(g);
+// The parameter offset of a slot in OpListRunner::params_data.
+int64_t param_offset(const OpList& g, int slot) {
+  OpListRunner ex(g);
   return ex.param_ptr(slot) - ex.params_data();
 }
 
@@ -430,7 +528,7 @@ FusedGlmSpec spec_of(const Case& c, const Values& v) {
   return s;
 }
 
-// The program's inputs, in its order, and the graph slot of each.
+// The program's inputs, in its order, and the list slot of each.
 std::vector<double> program_inputs(
     const Case& c, const Values& v, const Built& b,
     std::vector<std::pair<int, int64_t>>* where) {
@@ -476,9 +574,9 @@ IrRun run_program(const std::shared_ptr<ir::StanLirProgram>& p,
   return out;
 }
 
-// The program's adjoints rearranged like the executor's gradient.
+// The program's adjoints rearranged like the runner's gradient.
 std::vector<double> as_gradient(const Case& c, const Values& v, const Built& b,
-                                const Graph& g, const std::vector<double>& adj,
+                                const OpList& g, const std::vector<double>& adj,
                                 int64_t n_params) {
   std::vector<std::pair<int, int64_t>> where;
   program_inputs(c, v, b, &where);
@@ -540,16 +638,8 @@ void check(const Case& c) {
   ++cases_run;
   const Values v = values_of(c);
   Built plain = build(c, v);
-  Built fused = build(c, v);
-  FuseGlmOptions on;
-  const int replaced = fuse_glm_gather(fused.g, {}, on);
-  expect_true(c.name + ": one site fused", replaced == 1);
-  expect_true(c.name + ": GLM and chain replaced",
-              count(fused.g, opcode_of(c.fam)) == 0 &&
-                  count(fused.g, OP_GATHER) == 0 &&
-                  count(fused.g, OP_MUL) == 0 &&
-                  count(fused.g, OP_FUSED_GLM_GATHER) == 1);
-  const Graph plain_graph = plain.g;
+  Built fused = build_fused(c, v);
+  const OpList plain_list = plain.g;
   const Run a = run(std::move(plain.g), plain, v);
   const Run f = run(fused.g, fused, v);
   const auto program = [&]() -> std::shared_ptr<ir::StanLirProgram> {
@@ -577,7 +667,7 @@ void check(const Case& c) {
   }
   {
     // The value alone, without the reverse pass's sums.
-    Executor pe(plain_graph), fe(fused.g);
+    OpListRunner pe(plain_list), fe(fused.g);
     fill_all(pe, plain, v);
     fill_all(fe, fused, v);
     expect_lp(c.name + ": value-only lp", fe.forward_value_only(),
@@ -619,16 +709,15 @@ void check(const Case& c) {
   record_ulp(c, 1, ir.lp, a.lp);
   expect_lp(c.name + ": StanLIR lp vs fused", ir.lp, f.lp, S);
   const std::vector<double> g =
-      as_gradient(c, v, plain, plain_graph, ir.adj, (int64_t)a.grad.size());
+      as_gradient(c, v, plain, plain_list, ir.adj, (int64_t)a.grad.size());
   expect_grad(c.name + ": StanLIR", g, a.grad);
 }
 
-// Central differences of the fused graph's log density.
+// Central differences of the fused op's log density.
 void check_fd(const Case& c) {
   const Values v = values_of(c);
-  Built fused = build(c, v);
-  fuse_glm_gather(fused.g, {}, FuseGlmOptions{});
-  Executor ex(fused.g);
+  Built fused = build_fused(c, v);
+  OpListRunner ex(fused.g);
   fill_all(ex, fused, v);
   std::vector<double> grad((size_t)ex.n_params());
   ex.gradient(grad.data());
@@ -831,92 +920,26 @@ void family_matrix(GlmFamily fam) {
   }
 }
 
-void check_declines() {
-  {
-    // alpha read by another op: the chain stays, the GLM is fused alone.
-    const Case c = base_case("shared alpha", GlmFamily::BernoulliLogit);
-    const Values v = values_of(c);
-    Built plain = build(c, v, true);
-    Built fused = build(c, v, true);
-    const int n = fuse_glm_gather(fused.g, {}, FuseGlmOptions{});
-    expect_true("shared alpha: fused without the chain",
-                n == 1 && count(fused.g, OP_GATHER) == 1 &&
-                    count(fused.g, OP_MUL) == 1);
-    const Run a = run(std::move(plain.g), plain, v);
-    const Run f = run(std::move(fused.g), fused, v);
-    expect_lp("shared alpha lp", f.lp, a.lp, term_scale(c, v) + 1e3);
-    expect_grad("shared alpha", f.grad, a.grad);
-  }
-  {
-    // An elementwise GLM is not a sum: declined.
-    Case c = base_case("elementwise", GlmFamily::PoissonLog);
-    const Values v = values_of(c);
-    Built b = build(c, v);
-    for (Op& op : b.g.ops)
-      if (op.opcode == OP_POISSON_LOG_GLM_LPMF)
-        op.variant = elementwise_density(op.variant);
-    expect_true("elementwise declined",
-                fuse_glm_gather(b.g, {}, FuseGlmOptions{}) == 0);
-  }
-  {
-    // N = 0 and K = 0: declined.
-    for (int which = 0; which < 2; ++which) {
-      Graph g;
-      const int64_t N = which == 0 ? 0 : 5, K = which == 0 ? 2 : 0;
-      std::vector<int> idata(N, 1);
-      append_glm_layout(idata, (int)N, (int)K, 0);
-      const int X = g.add_slot(N * K, false), alpha = g.add_slot(1, true),
-                beta = g.add_slot(K, true), lp = g.add_slot(1, false);
-      g.add_op(OP_BERNOULLI_LOGIT_GLM_LPMF, {X, alpha, beta}, lp, idata);
-      g.result_slot = lp;
-      expect_true("empty design declined",
-                  fuse_glm_gather(g, {}, FuseGlmOptions{}) == 0);
-    }
-  }
-  {
-    // Disabled by options: the graph is untouched.
-    const Case c = base_case("disabled", GlmFamily::NormalId);
-    const Values v = values_of(c);
-    Built b = build(c, v);
-    FuseGlmOptions off;
-    off.enabled = false;
-    const size_t ops = b.g.ops.size();
-    expect_true("disabled: nothing fused",
-                fuse_glm_gather(b.g, {}, off) == 0 && b.g.ops.size() == ops);
-  }
-}
-
 // The environment switches. STANLI_STRICT is read in every build; the
 // others need developer switches.
 void check_env() {
-  const Case c = base_case("env", GlmFamily::NegBinomial2Log);
-  const Values v = values_of(c);
+  expect_true("fusion on by default", fuse_glm_options_from_env().enabled);
   {
     test_setenv("STANLI_STRICT", "1");
-    Built b = build(c, v);
     expect_true("STANLI_STRICT turns fusion off",
-                fuse_glm_gather(b.g, {}) == 0);
+                !fuse_glm_options_from_env().enabled);
     test_unsetenv("STANLI_STRICT");
   }
   if (!skip_without_debug_switches("STANLI_DISABLE_FUSED_GLM")) {
     test_setenv("STANLI_DISABLE_FUSED_GLM", "1");
-    Built plain = build(c, v);
-    Built b = build(c, v);
     expect_true("STANLI_DISABLE_FUSED_GLM turns fusion off",
-                fuse_glm_gather(b.g, {}) == 0);
+                !fuse_glm_options_from_env().enabled);
     test_unsetenv("STANLI_DISABLE_FUSED_GLM");
-    const Run x = run(std::move(plain.g), plain, v);
-    const Run y = run(std::move(b.g), b, v);
-    expect_true("disabled: 0 ULP", same_bits(x.lp, y.lp));
-    bool same = x.grad.size() == y.grad.size();
-    for (size_t i = 0; same && i < x.grad.size(); ++i)
-      same = same_bits(x.grad[i], y.grad[i]);
-    expect_true("disabled: gradient 0 ULP", same);
   }
   if (!skip_without_debug_switches("STANLI_FUSED_GLM_DIAG")) {
     test_setenv("STANLI_FUSED_GLM_DIAG", "1");
-    Built b = build(c, v);
-    expect_true("diagnostics: still fuses", fuse_glm_gather(b.g, {}) == 1);
+    const FuseGlmOptions o = fuse_glm_options_from_env();
+    expect_true("diagnostics: on and still fusing", o.enabled && o.diagnostics);
     test_unsetenv("STANLI_FUSED_GLM_DIAG");
   }
 }
@@ -1043,12 +1066,12 @@ void check_vectorize() {
 }
 
 // ---- pass_fuse_glm_gather ---------------------------------------------------
-// Islands in the shape that lowering gives brms's GLMs:
+// Functions in the shape that lowering gives brms's GLMs:
 //   mu = rep_vector(0, N) + Intercept;
 //   for (n in 1:N) mu[n] = mu[n] + r_1[J_1[n]] * Z_1[n] (+ ...);
 //   target += <family>_glm_lpmf(y | X, mu, b [, aux]);
 // with the index checks and 0-based index arithmetic of the lowering, and
-// contract_fma run as the pipeline runs it. The unfused island, whose GLM
+// contract_fma run as the pipeline runs it. The unfused function, whose GLM
 // kernel is Stan Math's, is the reference.
 namespace irglm {
 
@@ -1083,7 +1106,7 @@ struct IrCase {
   Miss miss = kNoMiss;
 };
 
-struct Island {
+struct GlmFn {
   ir::Module m;
   uint32_t fn = ir::kNone;
   std::vector<ir::LiveIn> ins;
@@ -1101,8 +1124,8 @@ bool has_aux_arg(GlmFamily f) {
   return f == GlmFamily::NormalId || f == GlmFamily::NegBinomial2Log;
 }
 
-Island build_island(const IrCase& c) {
-  Island I;
+GlmFn build_glm_fn(const IrCase& c) {
+  GlmFn I;
   uint64_t seed = 12345 + (uint64_t)c.fam * 7 + (uint64_t)c.gathers;
   const int64_t N = c.N, K = c.K;
   const bool normal = c.fam == GlmFamily::NormalId;
@@ -1256,17 +1279,17 @@ int count_ops(const ir::Module& m, uint32_t r,
   }
   return n;
 }
-int count_sites(const Island& I, uint16_t opcode) {
+int count_sites(const GlmFn& I, uint16_t opcode) {
   return count_ops(I.m, I.m.functions[I.fn].body, [&](const ir::Op& op) {
     return op.kind == OpKind::CallKernel && I.m.sites[op.aux].opcode == opcode;
   });
 }
-int count_kind(const Island& I, OpKind kind) {
+int count_kind(const GlmFn& I, OpKind kind) {
   return count_ops(I.m, I.m.functions[I.fn].body,
                    [&](const ir::Op& op) { return op.kind == kind; });
 }
 
-std::shared_ptr<ir::StanLirProgram> program_of(const Island& I) {
+std::shared_ptr<ir::StanLirProgram> program_of(const GlmFn& I) {
   auto m = std::make_shared<ir::Module>(I.m);
   auto p = std::make_shared<ir::StanLirProgram>();
   p->kind = ir::ProgramKind::Island;
@@ -1283,9 +1306,9 @@ std::shared_ptr<ir::StanLirProgram> program_of(const Island& I) {
 
 // Evaluations through StanLirRunner; with `native`, the runner may compile
 // the program, and *native_ran tells whether its last runs were native.
-IrRun run_island(const std::shared_ptr<ir::StanLirProgram>& p,
-                 const std::vector<double>& x, bool native,
-                 bool* native_ran = nullptr) {
+IrRun run_ir(const std::shared_ptr<ir::StanLirProgram>& p,
+             const std::vector<double>& x, bool native,
+             bool* native_ran = nullptr) {
   IrRun out;
   try {
     ir::StanLirRunner r(p, native);
@@ -1313,14 +1336,14 @@ void expect_close(const std::string& what, const IrRun& got, const IrRun& want,
 
 void check_ir(const IrCase& c, int want_gathers) {
   ++cases_run;
-  const Island plain = build_island(c);
-  const IrRun ref = run_island(program_of(plain), plain.x, false);
+  const GlmFn plain = build_glm_fn(c);
+  const IrRun ref = run_ir(program_of(plain), plain.x, false);
   const uint16_t glm = opcode_of(c.fam);
   const int loops = count_kind(plain, OpKind::For);
   for (FusedGlmForm form : {FusedGlmForm::Kernel, FusedGlmForm::Loop}) {
     const std::string tag =
         c.name + (form == FusedGlmForm::Kernel ? " [kernel]" : " [loop]");
-    Island f = plain;
+    GlmFn f = plain;
     FuseGlmOptions o;
     o.form = form;
     expect_true(tag + ": one site", pass_fuse_glm_gather(f.m, f.fn, o) == 1);
@@ -1347,7 +1370,7 @@ void check_ir(const IrCase& c, int want_gathers) {
                   n_gathers == want_gathers);
     }
     const auto p = program_of(f);
-    const IrRun got = run_island(p, f.x, false);
+    const IrRun got = run_ir(p, f.x, false);
     if (!ref.error.empty()) {
       if (loop_form) {
         // The loop form does not repeat Stan Math's finiteness checks of
@@ -1365,7 +1388,7 @@ void check_ir(const IrCase& c, int want_gathers) {
     expect_close(tag, got, ref, (double)c.N);
     if (loop_form && ir::jit_available()) {
       bool native = false;
-      const IrRun jit = run_island(p, f.x, true, &native);
+      const IrRun jit = run_ir(p, f.x, true, &native);
       const char* env = std::getenv("STANLI_DISABLE_JIT");
       if (!(env && env[0] == '1'))
         expect_true(tag + ": the JIT runs the loop form", native);
@@ -1437,7 +1460,7 @@ void check_stanlir_pass() {
   {
     IrCase c;
     c.name = "stanlir off";
-    Island I = build_island(c);
+    GlmFn I = build_glm_fn(c);
     FuseGlmOptions o;
     o.enabled = false;
     expect_true("stanlir off: nothing",
@@ -1455,7 +1478,6 @@ int main() {
   family_matrix(GlmFamily::PoissonLog);
   family_matrix(GlmFamily::NormalId);
   family_matrix(GlmFamily::NegBinomial2Log);
-  check_declines();
   check_env();
   check_vectorize();
   check_stanlir_pass();

@@ -87,10 +87,7 @@ namespace stanli {
   X(OP_QUADRATURE)                    \
   X(OP_ODE)                           \
   X(OP_RNG)                           \
-  X(OP_ISLAND)                        \
-  X(OP_LOOP)                          \
   X(OP_REDUCE_SUM)                    \
-  X(OP_REGION_MAP)                    \
   X(OP_COMPARE)                       \
   X(OP_INT_ARITH)                     \
   X(OP_SELECT)                        \
@@ -235,7 +232,6 @@ namespace stanli {
   X(OP_CSR_MATRIX_TIMES_VECTOR)       \
   X(OP_CSR_TO_DENSE_MATRIX)           \
   X(OP_CHECK_LUB_FREE)                \
-  X(OP_AFFINE_WHITEN)                 \
   X(OP_QR)                            \
   X(OP_QR_THIN)                       \
   X(OP_EIGENDECOMPOSE_SYM)            \
@@ -580,7 +576,7 @@ enum DivVariant : uint8_t {
   kDivMatrixScalar = 1,
   kDivMatrixActive = 2,
   kDivScalarActive = 4,
-  // Independent source scalar calls retain scalar arithmetic when rerolled.
+  // Independent source scalar calls keep scalar arithmetic when vectorized.
   kDivScalarLanes = 8,
 };
 
@@ -906,12 +902,16 @@ constexpr BackwardPrimalReads backward_reads_inputs_only(uint8_t variant) {
   return BackwardPrimalReads{BackwardPrimalReads::kAllInputs, 0};
 }
 
-// Opt-in facts shared by graph rewrites. An unknown/new opcode has none.
+// Opt-in facts that the StanLIR rewrites (stanlir_collapse.cpp,
+// stanlir_passes.cpp) share. An unknown or new opcode has none. The
+// kMergeable traits mark opcodes whose scalar calls a pass may merge into
+// one vector call.
 namespace op_trait {
-constexpr uint8_t kRerollDensity = 1 << 0;
-constexpr uint8_t kRerollIdataDensity = 1 << 1;
-constexpr uint8_t kRerollAnyDensity = kRerollDensity | kRerollIdataDensity;
-constexpr uint8_t kRerollWidenable = 1 << 2;
+constexpr uint8_t kMergeableDensity = 1 << 0;
+constexpr uint8_t kMergeableIdataDensity = 1 << 1;
+constexpr uint8_t kMergeableAnyDensity =
+    kMergeableDensity | kMergeableIdataDensity;
+constexpr uint8_t kWidenable = 1 << 2;
 // Backward reads adjoints/scratch only, never input or output value buffers.
 constexpr uint8_t kBackwardValueFree = 1 << 3;
 constexpr uint8_t kVariantGrouped = 1 << 4;
@@ -920,7 +920,7 @@ constexpr uint8_t kVariantGrouped = 1 << 4;
 constexpr uint8_t kWholeInputPayload = 1 << 5;
 }  // namespace op_trait
 
-// Immediates after a kRerollIdataDensity op's outcomes: the vectorized
+// Immediates after a kMergeableIdataDensity op's outcomes: the vectorized
 // layout's header (density_layout.hpp), identical in every scalar lane.
 constexpr int64_t outcome_idata_header(uint16_t opcode) {
   return (opcode == OP_ORDERED_LOGISTIC_LPMF ||
@@ -933,13 +933,13 @@ constexpr uint8_t op_traits(uint16_t opcode) {
   switch (opcode) {
     // Every real-argument lpdf in the scalar list has the same summed and
     // elementwise density_fwd_v contract. Generate the rewrite trait from
-    // that list too, so adding a scalar kernel cannot leave re-roll and
-    // partition silently narrower. Ordered/vector-argument and special
+    // that list too, so adding a scalar kernel cannot leave the vectorizing
+    // passes silently narrower. Ordered/vector-argument and special
     // density shapes live outside this list and remain excluded.
 #define STANLI_SCALAR_DENSITY_TRAIT(code, fn, arity, tier) case code:
     STANLI_SCALAR_DENSITY_LIST(STANLI_SCALAR_DENSITY_TRAIT)
 #undef STANLI_SCALAR_DENSITY_TRAIT
-    return op_trait::kRerollDensity;
+    return op_trait::kMergeableDensity;
 
     // Integer-outcome lpmfs whose scalar-lane idata can be concatenated.
     // ordered_logistic and ordered_probit carry outcomes followed by a shared
@@ -952,24 +952,23 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     case OP_POISSON_LOG_LPMF:
     case OP_NEG_BINOMIAL_2_LPMF:
     // Two integer groups rather than one, so their lanes concatenate group by
-    // group. Only partition.cpp does that; legacy re-roll's one-immediate
-    // path refuses them.
+    // group.
     case OP_BINOMIAL_LPMF:
     case OP_BINOMIAL_LOGIT_LPMF:
     case OP_BETA_BINOMIAL_LPMF:
 #define STANLI_INT_DENSITY_TRAIT(code, fn, nreal, tier) case code:
       STANLI_INT_DENSITY_LIST(STANLI_INT_DENSITY_TRAIT)
 #undef STANLI_INT_DENSITY_TRAIT
-      return op_trait::kRerollIdataDensity;
+      return op_trait::kMergeableIdataDensity;
 
     // Native mixture kernels both widen lane-wise and stash all partials
     // needed by reverse mode, so their backward does not reread inputs.
     case OP_LOG_MIX:
     case OP_LSE2:
-      return op_trait::kRerollWidenable | op_trait::kBackwardValueFree;
+      return op_trait::kWidenable | op_trait::kBackwardValueFree;
 
     case OP_ADD:
-      return op_trait::kRerollWidenable | op_trait::kBackwardValueFree;
+      return op_trait::kWidenable | op_trait::kBackwardValueFree;
 
     // A comparison and a select of two already-computed values. Both take
     // every mix of len-1 and len-n operands, so scalar lanes widen to one
@@ -977,7 +976,7 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     // not value-free.
     case OP_COMPARE:
     case OP_SELECT:
-      return op_trait::kRerollWidenable;
+      return op_trait::kWidenable;
 
     // Shape-dispatched elementwise ops that can widen scalar lanes in place.
     case OP_SUB:
@@ -1000,7 +999,7 @@ constexpr uint8_t op_traits(uint16_t opcode) {
 #define STANLI_SCALAR_BINARY_WIDENABLE(code, fn, name) case code:
       STANLI_SCALAR_BINARY_LIST(STANLI_SCALAR_BINARY_WIDENABLE)
 #undef STANLI_SCALAR_BINARY_WIDENABLE
-      return op_trait::kRerollWidenable;
+      return op_trait::kWidenable;
 
     // Backward routes adjoints without rereading input OR output values. This
     // permits a later destructive update to reuse an input buffer, and a
@@ -1029,7 +1028,6 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     case OP_CHECK_UPPER:
     case OP_CHECK_MATCHING_DIMS:
     case OP_CHECK_LUB_FREE:
-    case OP_REGION_MAP:
       return op_trait::kWholeInputPayload;
     default:
       return 0;
@@ -1040,11 +1038,11 @@ constexpr bool has_op_trait(uint16_t opcode, uint8_t trait) {
   return (op_traits(opcode) & trait) != 0;
 }
 
-// Ops no rewrite may run a different number of times than the graph says.
+// Ops no rewrite may run a different number of times than the program says.
 // A merged print prints once, a hoisted draw returns the same number twice,
 // and a folded check throws at compile time. OP_CATEGORICAL remains a boundary
-// because its runtime outcome/check topology is consumed by lane partitioning;
-// its call contract itself is now comparable in the variant byte.
+// because its runtime outcome checks must run as written; its call contract
+// itself is comparable in the variant byte.
 constexpr bool is_effectful_op(uint16_t opcode) {
   switch (opcode) {
     case OP_CHECK_STRUCTURED:
@@ -1059,9 +1057,7 @@ constexpr bool is_effectful_op(uint16_t opcode) {
     case OP_RNG:
     case OP_PRINT:
     case OP_REJECT:
-    case OP_LOOP:
     case OP_REDUCE_SUM:
-    case OP_REGION_MAP:
       return true;
     default:
       return false;
@@ -1145,8 +1141,8 @@ struct Kernel {
   void (*backward)(KernelCtx&) = nullptr;
   // Scratch doubles needed, given bound slot shapes. Null means zero.
   int64_t (*scratch_size)(const Op&, const Slot* slots) = nullptr;
-  // Optional mutable state, created once per bound Executor/op. Graph udata
-  // remains immutable and safely shared by executor copies.
+  // Optional mutable state, created once per runner and kernel site. The
+  // site's udata remains immutable and safely shared by runner copies.
   KernelState* (*make_state)(const Op&, const Slot* slots) = nullptr;
   // Null is the conservative default: backward may read every primal. The
   // callback lives on the registered implementation so replacing a kernel
@@ -1193,8 +1189,8 @@ inline int64_t sum_in_lens(const Op& op, const Slot* slots) {
 
 // The table entry itself. Tests assign through it to swap a kernel.
 Kernel& kernel(uint16_t opcode);
-// Called from ensure_registered() in executor.cpp. Throws std::logic_error
-// if the opcode already has a kernel.
+// Called from ensure_registered() in kernel_registry.cpp. Throws
+// std::logic_error if the opcode already has a kernel.
 void register_kernel(uint16_t opcode, Kernel k);
 
 // The registered kernel for an opcode, or null. Registers the built-in

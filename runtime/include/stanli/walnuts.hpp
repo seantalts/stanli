@@ -1,7 +1,7 @@
 #ifndef STANLI_WALNUTS_HPP
 #define STANLI_WALNUTS_HPP
 
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/nuts.hpp>  // DrawObserver, shared with NUTS on purpose
 
 #include <cstdint>

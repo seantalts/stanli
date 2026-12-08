@@ -1,9 +1,8 @@
 // STANLI-LIT: PASS
 // STANLI-LIT-EXPECT: OK
 // STANLI-LIT-DATA: {"N": 3, "last": [2, 3, 5]}
-// STANLI-LIT-DUMP: log_prob:reduce
-// STANLI-LIT-CHECK: ops=20 slots=
-// STANLI-LIT-CHECK-NOT: SUM_VEC
+// Its checks of the legacy graph engine's pass dumps were removed with
+// that engine; the case now checks the result only.
 // The shape of cell_prob in examplemodels_mr_ss. The data never selects
 // pr[6], so the store of 1 - sum(...) into it is never read. The store, the
 // sum and the slice that feeds it are dropped after reroll, in the

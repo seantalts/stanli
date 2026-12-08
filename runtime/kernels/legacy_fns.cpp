@@ -1,7 +1,7 @@
 // Legacy ops: kernels of exactly this shape wrap any stan-math signature
 // that has no native port yet.
 #include <stanli/density_layout.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/recorder.hpp>
 #include <stanli/legacy.hpp>
 #include <stanli/optable.hpp>

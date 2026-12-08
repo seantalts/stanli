@@ -30,7 +30,7 @@ language: [Python](../python/README.md), [R](../r/README.md) or
 | --- | --- |
 | [How it works](how-it-works.md) | You want to know why an interpreter can be faster than compiled C++. |
 | [Lowering walkthrough](lowering-walkthrough.md) | You want to follow three small models through every layer. |
-| [Graph optimizations](../runtime/src/OPTIMIZATIONS.md) | You want the list of graph passes, their switches and their measured effect. |
+| [Graph optimizations (archived)](internal/archive/graph-engine-optimizations.md) | You want the history of the deleted op-graph engine: its passes, switches and measured effect. |
 | [Install size](install-size.md) | You want to know what makes up the shared library. |
 
 ## Contribute

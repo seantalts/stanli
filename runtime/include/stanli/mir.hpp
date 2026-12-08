@@ -179,7 +179,7 @@ inline const Expr* multinomial_softmax_logits(const Expr& e) {
 // stanc leaves these calls in MIR rather than folding them: four have
 // non-finite/platform values, while the mathematical constants are still part
 // of the same language surface. Keep name recognition and values together so
-// graph lowering, the register compiler, and MirInterp cannot grow different
+// the StanLIR lowering and MirInterp cannot grow different
 // subsets. FnNegInf is the optimizer's internal spelling of the same
 // negative-infinity constant.
 enum class NullaryConstantKind : uint8_t {

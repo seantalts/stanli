@@ -1,7 +1,7 @@
-// What a whole-model StanLIR program (Graph::direct) calls.
+// What a whole-model StanLIR program (ModelProgram::program) calls.
 //
 // compile_model lowers MIR straight to one StanLIR program for log_prob and
-// one for write_array; their graphs hold no ops. Tests that checked which
+// one for write_array. Tests that checked which
 // kernels a model reached count the program's kernel sites instead: the
 // distinct KernelSite of every CallKernel and Rng op that the program's
 // entry function reaches (write_array's function, or the log density
@@ -9,7 +9,7 @@
 #ifndef STANLI_TESTS_STANLIR_CENSUS_HPP
 #define STANLI_TESTS_STANLIR_CENSUS_HPP
 
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -41,13 +41,12 @@ inline uint32_t direct_entry(const ir::StanLirProgram& p) {
   return p.ad.fwd_fn;
 }
 
-// The kernel sites that the entry function of g's program reaches; empty
-// when g holds no whole-model program.
-inline std::vector<const ir::KernelSite*> direct_sites(const Graph& g) {
+// The kernel sites that the entry function of g.s program reaches.
+inline std::vector<const ir::KernelSite*> direct_sites(const ModelProgram& g) {
   std::vector<const ir::KernelSite*> out;
-  if (!g.direct || !g.direct->module) return out;
-  const ir::Module& m = *g.direct->module;
-  const uint32_t fn = direct_entry(*g.direct);
+  if (!g.program || !g.program->module) return out;
+  const ir::Module& m = *g.program->module;
+  const uint32_t fn = direct_entry(*g.program);
   if (fn == ir::kNone) return out;
   std::set<uint32_t> sites;
   collect_ops(m, m.functions[fn].body, sites, nullptr);
@@ -56,11 +55,11 @@ inline std::vector<const ir::KernelSite*> direct_sites(const Graph& g) {
 }
 
 // The ops that the entry function reaches, nested regions included.
-inline std::vector<const ir::Op*> direct_ops(const Graph& g) {
+inline std::vector<const ir::Op*> direct_ops(const ModelProgram& g) {
   std::vector<const ir::Op*> ops;
-  if (!g.direct || !g.direct->module) return ops;
-  const ir::Module& m = *g.direct->module;
-  const uint32_t fn = direct_entry(*g.direct);
+  if (!g.program || !g.program->module) return ops;
+  const ir::Module& m = *g.program->module;
+  const uint32_t fn = direct_entry(*g.program);
   if (fn == ir::kNone) return ops;
   std::set<uint32_t> sites;
   collect_ops(m, m.functions[fn].body, sites, &ops);
@@ -69,7 +68,7 @@ inline std::vector<const ir::Op*> direct_ops(const Graph& g) {
 
 // Reduce ops of `op` (Sum, Min, Max, ...) with the grouping `grouping`
 // (Op::law), or any grouping when it is negative.
-inline int count_direct_reductions(const Graph& g, ir::ReduceOp op,
+inline int count_direct_reductions(const ModelProgram& g, ir::ReduceOp op,
                                    int grouping = -1) {
   int n = 0;
   for (const ir::Op* o : direct_ops(g))
@@ -79,7 +78,7 @@ inline int count_direct_reductions(const Graph& g, ir::ReduceOp op,
 }
 
 // Ops of `kind`.
-inline int count_direct_ops(const Graph& g, ir::OpKind kind) {
+inline int count_direct_ops(const ModelProgram& g, ir::OpKind kind) {
   int n = 0;
   for (const ir::Op* o : direct_ops(g)) n += o->kind == kind;
   return n;
@@ -87,9 +86,9 @@ inline int count_direct_ops(const Graph& g, ir::OpKind kind) {
 
 // Extract and Insert ops with an index that is a runtime value rather than
 // a constant.
-inline int count_dynamic_indexing(const Graph& g) {
-  if (!g.direct || !g.direct->module) return 0;
-  const ir::Module& m = *g.direct->module;
+inline int count_dynamic_indexing(const ModelProgram& g) {
+  if (!g.program || !g.program->module) return 0;
+  const ir::Module& m = *g.program->module;
   std::vector<const ir::Op*> def(m.types.size(), nullptr);
   for (const ir::Op& op : m.ops)
     for (uint16_t k = 0; k < op.n_out; ++k) {
@@ -137,18 +136,18 @@ struct CallCount {
   int inside = 0;
 };
 
-inline CallCount count_direct_calls(const Graph& g, uint16_t opcode) {
+inline CallCount count_direct_calls(const ModelProgram& g, uint16_t opcode) {
   CallCount c;
-  if (!g.direct || !g.direct->module) return c;
-  const ir::Module& m = *g.direct->module;
-  const uint32_t fn = direct_entry(*g.direct);
+  if (!g.program || !g.program->module) return c;
+  const ir::Module& m = *g.program->module;
+  const uint32_t fn = direct_entry(*g.program);
   if (fn == ir::kNone) return c;
   count_calls_in(m, m.functions[fn].body, opcode, false, &c.outside, &c.inside);
   return c;
 }
 
 // Sites that call `opcode`, of `variant` when it is not negative.
-inline int count_direct_sites(const Graph& g, uint16_t opcode,
+inline int count_direct_sites(const ModelProgram& g, uint16_t opcode,
                               int variant = -1) {
   int n = 0;
   for (const ir::KernelSite* s : direct_sites(g))

@@ -4,7 +4,7 @@
 // Shape dispatch is runtime: len==1 broadcasts.
 #include <stanli/builtin_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -391,7 +391,7 @@ void dot_bwd(KernelCtx& ctx) {
 // backward accumulates both terms, the same convention OP_DOT's dot_self
 // call relies on.
 // Variant kGroupDotAsDot reduces each contiguous group with OP_DOT's own
-// expression, so a re-rolled run of scalar dots keeps their values.
+// expression, so a vectorized run of scalar dots keeps their values.
 void group_dot_fwd(KernelCtx& ctx) {
   const int64_t groups = ctx.idata[0], width = ctx.idata[1];
   const int64_t gs = ctx.idata[2], cs = ctx.idata[3];
@@ -840,7 +840,7 @@ bool unary_list_micro(const KernelCtx& ctx, std::vector<BwdMicro>& out) {
 
 // Generated from STANLI_SCALAR_UNARY_LIST (optable.hpp): the value in the
 // forward, the ordered delta and its pullback topology in the backward.
-// Shape-preserving and elementwise, so a re-rolled vector arrives here as one
+// Shape-preserving and elementwise, so a vectorized loop arrives here as one
 // op. Skipping disconnected pullbacks is observably different from 0*dout for
 // non-finite upstream adjoints.
 #define STANLI_DEFINE_UNARY(code, name, VAL, DELTA, TOPOLOGY)                \

@@ -2,10 +2,10 @@
 // generated C++ would run: value and every gradient lane, bitwise, across
 // the four shape combos (vv, vs, sv, ss). In-support inputs per function.
 #include "expect.hpp"
-#include "graph_helpers.hpp"
+#include "oplist.hpp"
 
 #include <stanli/builtin_registry.hpp>
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
 
 #include <stan/math.hpp>

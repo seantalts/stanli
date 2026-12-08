@@ -13,7 +13,7 @@
 #ifndef STANLI_LEGACY_HPP
 #define STANLI_LEGACY_HPP
 
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/math.hpp>
 

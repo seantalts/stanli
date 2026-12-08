@@ -7,7 +7,7 @@
 // pins three things at once.
 //
 //   * the discriminator: a matrix divisor is a solve, a scalar divisor and
-//     `./` are not, and the graph must pick the same one the MIR
+//     `./` are not, and the compiled program must pick the same one the MIR
 //     interpreter picks (mir_interp.hpp, `LDivide__`);
 //   * the numbers: lp and gradient against a var reference that calls the
 //     same stan::math functions CmdStan's generated code would, in the same
@@ -21,7 +21,8 @@
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
+#include "stanlir_census.hpp"
 #include <stanli/optable.hpp>
 #include <stanli/rng_draw.hpp>
 
@@ -99,7 +100,7 @@ int main() {
   const std::vector<double> q = draw();
 
   // forward_value_only() is the model's double instantiation, not merely a
-  // gradient graph with its backward sweep skipped. That distinction matters
+  // gradient program with its backward sweep skipped. That distinction matters
   // for mdivide_left: stan-math's active overload uses HouseholderQR, while
   // the prim overload uses FullPivLU. A Hilbert matrix makes the two value
   // paths observably different and pins each Executor entry point to the one
@@ -121,7 +122,7 @@ int main() {
           "value-only solve fixture distinguishes LU from QR");
     stan::math::recover_memory();
 
-    Graph g;
+    OpList g;
     const int as = g.add_slot(n * n, true);
     const int bs = g.add_slot(n, true);
     const int solved = g.add_slot(n, false);
@@ -130,17 +131,19 @@ int main() {
     g.ops.back().variant = 1u | 2u | 4u | 8u;
     g.add_op(OP_SUM_VEC, {solved}, total);
     g.result_slot = total;
-    Graph output_graph = g;
-    output_graph.forward_only = true;
-    output_graph.slots[total].pinned = true;
-    Executor output_ex(std::move(output_graph));
-    Executor sex(std::move(g));
+    // The same list lowered for forward runs only, as write_array is. That
+    // program has no adjoints, so the solve takes the prim path, as CmdStan's
+    // double write_array does. (The legacy engine kept the active path for a
+    // forward-only graph.)
+    Executor output_ex(lower_oplist(g, {}, /*gradient=*/false));
+    const int total_out = (int)oplist_layout(g).at[(size_t)total];
+    OpListRunner sex(std::move(g));
     for (int i = 0; i < n * n; ++i) sex.params_data()[i] = a.data()[i];
     for (int i = 0; i < n; ++i) sex.params_data()[n * n + i] = b(i);
     std::copy_n(sex.params_data(), n * n + n, output_ex.params_data());
     output_ex.run_forward_only();
-    expect_eq("forward-only solve retains active arithmetic",
-              output_ex.value_ptr(total)[0], active_ref);
+    expect_eq("forward-only solve uses double arithmetic",
+              output_ex.value_ptr(total_out)[0], double_ref);
     expect_eq("active solve forward", sex.forward(), active_ref);
     expect_eq("active solve value-only", sex.forward_value_only(), double_ref);
   }
@@ -148,22 +151,21 @@ int main() {
   CompiledModel cm = compile_model(slurp("tests/fixtures/solve.mir"), d);
   check(cm.n_unconstrained == 21, "solve 21 unconstrained");
 
-  // The discriminator, read back off the graph. Eight divisions in the
-  // model block: six solves (three each way, covering all four shapes) and
-  // the two that stay elementwise, `B / 2.0` and `B ./ A`.
-  std::map<std::string, int> ops;
-  for (const Op& op : cm.graph.ops) ops[opcode_name(op.opcode)]++;
-  check(ops["OP_MDIVIDE_RIGHT"] == 3,
-        "three right solves, got " + std::to_string(ops["OP_MDIVIDE_RIGHT"]));
-  check(ops["OP_MDIVIDE_LEFT"] == 3,
-        "three left solves, got " + std::to_string(ops["OP_MDIVIDE_LEFT"]));
-  check(ops["OP_DIV"] == 2,
-        "two elementwise divisions, got " + std::to_string(ops["OP_DIV"]));
+  // The discriminator, read back off the compiled program. Eight divisions
+  // in the model block: six solves (three each way, covering all four
+  // shapes) and the two that stay elementwise, `B / 2.0` and `B ./ A`. The
+  // elementwise ones may lower to plain arithmetic rather than a kernel
+  // call, so only the solve calls are counted.
+  const int n_right =
+      testutil::count_direct_calls(cm.program, OP_MDIVIDE_RIGHT).outside;
+  const int n_left =
+      testutil::count_direct_calls(cm.program, OP_MDIVIDE_LEFT).outside;
+  check(n_right == 3, "three right solves, got " + std::to_string(n_right));
+  check(n_left == 3, "three left solves, got " + std::to_string(n_left));
 
   // lp and gradient.
   {
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     for (size_t i = 0; i < q.size(); ++i) ex.params_data()[i] = q[i];
     std::vector<double> grad(21, 0.0);
     const double lp = ex.gradient(grad.data());
@@ -181,8 +183,8 @@ int main() {
       expect_ulp("grad[" + std::to_string(i) + "]", grad[i], gref[i], 2);
   }
 
-  // Generated quantities: the whole section lowers, so the graph -- not the
-  // per-draw interpreter -- produces the CSV row. That is the point of
+  // Generated quantities: the whole section lowers, so the compiled program --
+  // not the per-draw interpreter -- produces the CSV row. That is the point of
   // giving the solves kernels at all; a truncated write_array drags the
   // entire section through mir_interp.hpp for every draw.
   check(cm.write_array.has_value(), "solve has a write_array");
@@ -192,8 +194,7 @@ int main() {
   const auto names = CompiledModel::csv_names(cm.write_array->columns);
   std::vector<double> row;
   {
-    Executor wex(std::move(cm.write_array->graph));
-    cm.write_array->bind(wex);
+    Executor wex(std::move(cm.write_array->program));
     for (size_t i = 0; i < q.size(); ++i) wex.params_data()[i] = q[i];
     wex.run_forward_only();
     for (const auto& c : cm.write_array->columns) {
@@ -224,15 +225,14 @@ int main() {
     }
   }
 
-  // The same generated quantities plus a trailing graph-native normal draw.
+  // The same generated quantities plus a trailing compiled normal draw.
   // Every deterministic column must remain bitwise equal, and reseeding the
   // caller-owned stream must reproduce the stochastic column.
   {
     CompiledModel im = compile_model(slurp("tests/fixtures/solverng.mir"), d);
     check(im.write_array && !im.write_array->truncated,
           "solverng write_array compiles");
-    Executor ex(std::move(im.write_array->graph));
-    im.write_array->bind(ex);
+    Executor ex(std::move(im.write_array->program));
     for (size_t i = 0; i < q.size(); ++i) ex.params_data()[i] = q[i];
     WaRng rng(1);
     const auto draw = [&] {

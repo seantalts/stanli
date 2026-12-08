@@ -113,7 +113,7 @@ double point(int64_t i) { return 0.3 - 0.17 * (double)(i % 5); }
 // ---------------------------------------------------------------------------
 
 // conj: two parameters, one transformed parameter, three generated
-// quantities, and a write_array the graph can express end to end.
+// quantities, and a write_array that compiles end to end.
 void test_density_matches_executor() {
   using namespace stanli;
   const std::string mir = slurp("tests/fixtures/conj.mir");
@@ -121,8 +121,7 @@ void test_density_matches_executor() {
   // The reference: the same model the ordinary way.
   DataMap data = DataMap::from_json_file("tests/fixtures/conj.json");
   CompiledModel cm = compile_model(mir, data);
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
   const int64_t n = ex.n_params();
 
   // The facade, given the data as a PATH (one of the four `data` forms).
@@ -259,18 +258,18 @@ void test_unc_names() {
 // surface is a separate contract: the first logical index is written fastest.
 // Literal expectations keep this test independent of stanli's Executor and
 // ParamView implementations.
-// The graph write_array path, checked against the same graph run directly.
-void test_constrain_graph() {
+// bs_param_constrain, checked against the compiled write_array program run
+// directly.
+void test_constrain_write_array() {
   using namespace stanli;
   const std::string mir = slurp("tests/fixtures/conj.mir");
   DataMap data = DataMap::from_json_file("tests/fixtures/conj.json");
   CompiledModel cm = compile_model(mir, data);
   if (!cm.write_array || cm.write_array->columns.empty()) {
-    fail("conj: no graph write_array");
+    fail("conj: no compiled write_array");
     return;
   }
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   const int64_t n = wex.n_params();
   std::vector<double> q((size_t)n);
   for (int64_t i = 0; i < n; ++i) q[(size_t)i] = point(i);
@@ -444,7 +443,7 @@ void test_constrain_interp() {
 // Transformed data draws come from the construction seed, once, when the
 // model is built: the same seed builds the same model, a different seed
 // different draws, and every draw reaches write_array like any other
-// generated quantity. The fixture spans interpreter-only, graph-native,
+// generated quantity. The fixture spans interpreter-only, natively compiled,
 // container, broadcast and user-function RNG spellings.
 void test_transformed_data_rng() {
   const std::string mir = slurp("tests/fixtures/tdrng.mir");
@@ -520,7 +519,7 @@ void test_constrain_compiled_rng() {
       a2 != b2 || a1 == a2)
     fail("compiled BridgeStan RNG streams are shared, stalled, or divergent");
 
-  // No generated quantities requested: null is legal and the graph's
+  // No generated quantities requested: null is legal and the program's
   // discarded effects run on an internal scratch stream.
   double x = 0.0;
   expect_eq_int("compiled scalar RNG no-gq null stream",
@@ -630,8 +629,8 @@ void test_unsupported() {
           back.data(), &err),
       &err, "not_a_parameter");
 
-  // Density flags: only (propto=true, jacobian=true) is the quantity a
-  // stanli graph computes, so the other three refuse rather than serve a
+  // Density flags: only (propto=true, jacobian=true) is the quantity that a
+  // stanli program computes, so the other three refuse rather than serve a
   // different number.
   const std::string flags = "propto=true, jacobian=true";
   err = nullptr;
@@ -1114,9 +1113,8 @@ void check_whitened_bridge(const std::string& label, int64_t k) {
 
   DataMap data = DataMap::from_json_file("tests/fixtures/conj.json");
   CompiledModel cm = compile_model(mir, data);
-  Executor inner(std::move(cm.graph));
-  cm.bind(inner);
-  Executor ref(whiten_graph(inner.graph(), spec), inner);
+  Executor inner(std::move(cm.program));
+  Executor ref(whiten_program(inner.model(), spec));
 
   char* err = nullptr;
   bs_model* plain =
@@ -1483,7 +1481,7 @@ int main() {
   test_density_matches_executor();
   test_param_num_and_names();
   test_unc_names();
-  test_constrain_graph();
+  test_constrain_write_array();
   test_constrain_interp();
   test_constrain_compiled_rng();
   test_transformed_data_rng();

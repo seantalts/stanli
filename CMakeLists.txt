@@ -566,7 +566,8 @@ set_source_files_properties(runtime/src/build_id.cpp PROPERTIES
 # used to make a clean native build do the expensive half of its work twice.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/execution_report.cpp
-  runtime/src/executor.cpp
+  runtime/src/kernel_registry.cpp
+  runtime/src/stanlir_model_runner.cpp
   runtime/kernels/elementwise.cpp
   runtime/kernels/densities.cpp
   runtime/kernels/density_fused.cpp
@@ -601,9 +602,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/mixture.cpp
   runtime/kernels/message.cpp
   runtime/kernels/rng.cpp
-  runtime/kernels/island.cpp
-  runtime/kernels/region_map.cpp
-  runtime/src/island.cpp
   runtime/src/builtin_registry.cpp
   runtime/src/density_registry.cpp
   runtime/src/function_registry.cpp
@@ -621,13 +619,8 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/mir_tuples.cpp
   runtime/src/lower.cpp
   runtime/src/lower_direct.cpp
-  runtime/src/lower_expr.cpp
-  runtime/src/lower_stmt.cpp
-  runtime/src/lower_region_map.cpp
-  runtime/src/lower_structured_loop.cpp
-  runtime/src/lower_funapp.cpp
-  runtime/src/lower_higher_order.cpp
-  runtime/src/structured_loop.cpp
+  runtime/src/lower_host.cpp
+  runtime/src/lower_solver_hooks.cpp
   runtime/src/whiten.cpp
   runtime/src/sparse_factor.cpp
   runtime/src/laplace.cpp
@@ -643,27 +636,14 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/stanlir_passes.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
-  runtime/src/stanlir_lower_loop.cpp
-  runtime/src/stanlir_lower_graph.cpp
   runtime/src/stanlir_jit_runner.cpp
   runtime/src/message_sink.cpp
   runtime/src/executor_pool.cpp
-  runtime/src/reroll.cpp
-  runtime/src/inplace.cpp
-  runtime/src/constfold.cpp
-  runtime/src/cse.cpp
-  runtime/src/eigen_share.cpp
-  runtime/src/gp_cov_fusion.cpp
   runtime/src/stanlir_fuse_glm.cpp
-  runtime/src/target_sums.cpp
-  runtime/src/graph_print.cpp
-  runtime/src/partition.cpp
   runtime/src/data.cpp
   runtime/src/data_var_context.cpp
-  runtime/src/forward_binding.cpp
   # Fast-mode observation collapse. Last, so that adding to it does not move
   # the code the default path runs.
-  runtime/src/collapse.cpp
   runtime/src/collapse_linear.cpp
   runtime/kernels/collapse_kernels.cpp
   runtime/src/stanlir_collapse.cpp)
@@ -1439,22 +1419,6 @@ set_tests_properties(test_prep_profile PROPERTIES
   ENVIRONMENT "STANLI_PROFILE_PREP=1"
   PASS_REGULAR_EXPRESSION
     "stanli_prep graph=driver stage=total ns=[0-9]+")
-add_test(NAME test_prep_profile_reroll_dispositions
-         COMMAND bench_grad tests/fixtures/ar1.mir
-                 tests/fixtures/ar1.json --prep
-         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-set_tests_properties(test_prep_profile_reroll_dispositions PROPERTIES
-  ENVIRONMENT "STANLI_PROFILE_PREP=1"
-  PASS_REGULAR_EXPRESSION
-    "packed_rows=[0-9]+ term_density=[0-9]+ element_density=[0-9]+ term_widen=[0-9]+ element_store=[0-9]+")
-add_executable(bench_opcost tools/bench_opcost.cpp
-  $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_link_libraries(bench_opcost PRIVATE stanli)
-# Developer-only Executor metadata/clone evaluator. Fresh baseline/candidate
-# processes make its peak-RSS output comparable across layout changes.
-add_executable(bench_executor_clone EXCLUDE_FROM_ALL
-  tools/bench_executor_clone.cpp tests/tbb_stub.cpp)
-target_link_libraries(bench_executor_clone PRIVATE stanli)
 # Crossover sweep behind the thresholds of the accelerated dense kernels.
 add_executable(bench_dense_blas EXCLUDE_FROM_ALL
   tools/bench_dense_blas.cpp tests/tbb_stub.cpp)
@@ -1477,13 +1441,10 @@ if(APPLE)
   target_link_libraries(stress_blas_threads_new_lapack PRIVATE
     "-framework Accelerate")
 endif()
-add_test(NAME test_bench_opcost_smoke COMMAND bench_opcost --smoke)
-set_tests_properties(test_bench_opcost_smoke PROPERTIES
-  PASS_REGULAR_EXPRESSION "sink=")
-add_executable(dump_ops tools/dump_ops.cpp
+add_executable(execution_manifest tools/execution_manifest.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_link_libraries(dump_ops PRIVATE stanli)
-add_dependencies(dump_ops stanli_mir_fixtures)
+target_link_libraries(execution_manifest PRIVATE stanli)
+add_dependencies(execution_manifest stanli_mir_fixtures)
 if(NOT EMSCRIPTEN)
   add_test(NAME scalar_rng_reference
     COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus fixtures
@@ -1552,16 +1513,10 @@ if(NOT EMSCRIPTEN)
               --check $<TARGET_FILE:stanli_check> --model ${fixture}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endforeach()
-  foreach(engine auto register structured)
-    add_test(NAME hypergeometric_1f0_${engine}_reference
-      COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus fixtures
-              --check $<TARGET_FILE:stanli_check> --model hypergeometric_1f0
-      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  endforeach()
-  set_tests_properties(hypergeometric_1f0_register_reference PROPERTIES
-    ENVIRONMENT "STANLI_STRUCTURED_LOOPS=0")
-  set_tests_properties(hypergeometric_1f0_structured_reference PROPERTIES
-    ENVIRONMENT "STANLI_BOUNDED_SPECIALIZATION=0")
+  add_test(NAME hypergeometric_1f0_reference
+    COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus fixtures
+            --check $<TARGET_FILE:stanli_check> --model hypergeometric_1f0
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME rng_udf_effect_reference
     COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus fixtures
             --check $<TARGET_FILE:stanli_check> --model gq_rng_udf_effect
@@ -1585,19 +1540,10 @@ if(NOT EMSCRIPTEN)
       COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus fixtures
               --check $<TARGET_FILE:stanli_check> --model ${exit_fixture}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    if(exit_fixture MATCHES "^structured_callback_")
-      set_tests_properties(${exit_fixture}_reference PROPERTIES
-        ENVIRONMENT "STANLI_STRUCTURED_LOOPS=force")
-      list(APPEND STANLI_DEBUG_SWITCH_TESTS ${exit_fixture}_reference)
-    endif()
   endforeach()
   add_test(NAME callback_geometry
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_callback_geometry.py
-            $<TARGET_FILE:stanli_check> $<TARGET_FILE:dump_ops>
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME dump_ops_loops
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dump_ops_loops.py
-            $<TARGET_FILE:dump_ops>
+            $<TARGET_FILE:stanli_check> $<TARGET_FILE:execution_manifest>
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # Native hosts initialize the sanitizer runtime before the C ABI library;
   # an ordinary Python interpreter cannot load that library with ctypes.
@@ -1606,12 +1552,9 @@ if(NOT EMSCRIPTEN)
   add_dependencies(capi_execution_report stanli_mir_fixtures)
   add_test(NAME execution_report_cli
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_execution_report_cli.py
-            $<TARGET_FILE:dump_ops> $<TARGET_FILE:capi_execution_report>
+            $<TARGET_FILE:execution_manifest> $<TARGET_FILE:capi_execution_report>
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
-add_executable(dump_islands tools/dump_islands.cpp
-  $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_link_libraries(dump_islands PRIVATE stanli)
 add_executable(dump_function_specs tools/dump_function_specs.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
 target_link_libraries(dump_function_specs PRIVATE stanli)
@@ -1805,22 +1748,19 @@ set(STANLI_TESTS
   test_model_adapter test_sampler_parity
   test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
   test_sum_accuracy
-  test_lower test_region_map test_dynamic_index
+  test_lower test_dynamic_index
   test_lower_views
   test_native_matrix_pullbacks test_gp_cross
   test_dlm_obs
-  test_data test_e2e
-  test_reroll test_profile test_inplace test_pass_safety test_sampling
+  test_data test_e2e test_sampling
   test_ode_prog test_mir_program_conformance
   test_structured_checks
   test_mir_unary_fallback test_mir_binary_fallback test_mir_reduction_fallback
-  test_constfold test_collapse test_cse test_fast_math test_graph_print test_pass_dump
-  test_add_n_binding
+  test_fast_math test_pass_dump
   test_function_registry test_function_shape
-  test_partition
   test_solve test_solve_forwards test_solve_reuse test_cross_path
-  test_write_array test_wa_parallel test_pool test_bridgestan test_mixture test_island
-  test_stanlir test_stanlir_passes test_stanlir_collapse test_stanlir_lower test_stanlir_loops test_stanlir_fuse_glm test_stanlir_graph
+  test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
+  test_stanlir test_stanlir_passes test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_reduce_sum
@@ -1836,24 +1776,7 @@ endforeach()
 # contracts multiply-adds.
 set_tests_properties(test_adjoint test_odevariadic PROPERTIES
                      ENVIRONMENT "STANLI_STRICT=1")
-# Large unrolled graphs need separate processes to release their allocations
-# before the next case. Serialize only these cases with each other, so a
-# parallel sanitizer run does not keep several large graphs live at once.
-stanli_add_test(test_structured_loop ARGS --without-large-loops)
 stanli_add_test(test_micro)
-set(STANLI_STRUCTURED_LARGE_TESTS)
-foreach(_case recursion refused sized scratch)
-  set(_test test_structured_loop_large_${_case})
-  add_test(NAME ${_test} COMMAND test_structured_loop --large-loop-case ${_case}
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(${_test} PROPERTIES RESOURCE_LOCK structured_large_graph)
-  list(APPEND STANLI_STRUCTURED_LARGE_TESTS ${_test})
-endforeach()
-# The bounded output-loop path is shipped behavior and must also run in
-# builds that disable the developer switches used by the rest of this suite.
-add_test(NAME test_structured_loop_forward
-         COMMAND test_structured_loop --forward-without-history
-         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 if(STANLI_STAN_DENSITY_ORACLE)
   stanli_add_test(test_density_fused OPTIMIZED)
   # CI selects the tests of an oracle build by label (ctest -L).
@@ -1865,12 +1788,6 @@ foreach(_stanli_split test_wa_parallel test_pass_dump)
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
 set_tests_properties(test_ode_prog PROPERTIES TIMEOUT 180)
-target_link_libraries(test_region_map PRIVATE stanli_stanc_process)
-target_include_directories(test_region_map PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_dependencies(test_region_map stanli_check)
-target_compile_definitions(test_region_map PRIVATE
-  STANLI_TEST_STANLI_CHECK="$<TARGET_FILE:stanli_check>"
-  STANLI_TEST_O1_PASSES="${STANLI_FIXTURE_O1_PASSES}")
 
 # The C ABI lives only in the shared library. Test it through that shipped
 # boundary rather than compiling capi.cpp into the C++ unit-test library.
@@ -2044,13 +1961,9 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_toolchain
            COMMAND ${Python3_EXECUTABLE} tests/test_toolchain.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_ctsem_engine
-           COMMAND ${Python3_EXECUTABLE} tests/test_ctsem_engine.py
-                   $<TARGET_FILE:stanli_check>
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_data_loop_memo
-           COMMAND ${Python3_EXECUTABLE} tests/test_data_loop_memo.py
-                   $<TARGET_FILE:stanli_check>
+  add_test(NAME test_ctsem_program
+           COMMAND ${Python3_EXECUTABLE} tests/test_ctsem_program.py
+                   $<TARGET_FILE:stanli_check> $<TARGET_FILE:execution_manifest>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # Only the preparation timings need to run alone; compiling the models
   # is most of the work and can share the machine.
@@ -2079,11 +1992,6 @@ if(Python3_Interpreter_FOUND)
                    $<TARGET_FILE:bench_grad> $<TARGET_FILE:stanli_check>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(test_prep_loop_body PROPERTIES RUN_SERIAL TRUE)
-  add_test(NAME test_prep_work
-           COMMAND ${Python3_EXECUTABLE} tests/test_prep_work.py
-                   $<TARGET_FILE:bench_grad> $<TARGET_FILE:stanli_check>
-                   $<TARGET_FILE:stanli_run>
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_missing_data
            COMMAND ${Python3_EXECUTABLE} tests/test_missing_data.py
                    $<TARGET_FILE:bench_grad> $<TARGET_FILE:stanli_check>
@@ -2358,25 +2266,18 @@ endif()
 # case that needs one skips itself there; the tests listed as switch-only
 # have no case left to run and are disabled in an OFF build.
 list(APPEND STANLI_DEBUG_SWITCH_TESTS
-  test_execution_report test_sampler_parity test_lower test_region_map
-  test_reroll test_inplace test_pass_safety test_structured_checks
-  test_structured_loop ${STANLI_STRUCTURED_LARGE_TESTS}
-  test_constfold test_collapse test_cse test_fast_math
-  test_partition test_solve_reuse test_cross_path test_write_array
-  test_stanlir_loops
-  test_island test_odevariadic test_algebra test_brmsmono
+  test_execution_report test_sampler_parity test_lower
+  test_structured_checks
+  test_fast_math
+  test_solve_reuse test_cross_path test_write_array
+  test_odevariadic test_algebra test_brmsmono
   test_wa_parallel_switches test_pass_dump_switches
-  test_prep_profile_reroll_dispositions test_write_array_semantics
-  hypergeometric_1f0_register_reference
-  hypergeometric_1f0_structured_reference callback_geometry
-  test_run_rng test_ctsem_engine test_data_loop_memo test_prep_work
-  test_eigen)
+  test_write_array_semantics
+  callback_geometry
+  test_run_rng test_eigen)
 list(APPEND STANLI_DEBUG_SWITCH_ONLY_TESTS
-  test_region_map test_structured_loop ${STANLI_STRUCTURED_LARGE_TESTS}
   test_cross_path
-  test_wa_parallel_switches test_pass_dump_switches
-  test_prep_profile_reroll_dispositions test_ctsem_engine
-  test_data_loop_memo test_prep_work)
+  test_wa_parallel_switches test_pass_dump_switches)
 foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_TESTS)
   if(TEST ${_stanli_switch_test})
     set_property(TEST ${_stanli_switch_test} APPEND PROPERTY
@@ -2412,16 +2313,11 @@ set(STANLI_LONG_TESTS
   test_wa_parallel 60
   test_density_fused 60
   test_interp_oracle 50
-  test_structured_loop_large_refused 45
   test_write_array 45
-  test_ctsem_engine 45
   test_cross_path 40
-  test_prep_work 40
   test_lower 35
   test_cross_path_cm_ddm 35
-  test_structured_loop_large_sized 30
   test_mir_decode 30
-  test_region_map 30
   test_laplace 30
   test_density_signature_model_generation 30)
 list(LENGTH STANLI_LONG_TESTS _stanli_long_count)

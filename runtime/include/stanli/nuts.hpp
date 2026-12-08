@@ -1,7 +1,7 @@
 #ifndef STANLI_NUTS_HPP
 #define STANLI_NUTS_HPP
 
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/threading.hpp>
 
 #include <array>

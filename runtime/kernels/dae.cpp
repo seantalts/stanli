@@ -2,7 +2,7 @@
 // sensitivities; the retained callback is evaluated by its compiled StanLIR
 // program, with the MIR interpreter as the coverage-preserving fallback.
 #include <stanli/dae.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>

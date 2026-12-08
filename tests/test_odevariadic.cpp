@@ -402,10 +402,11 @@ static void check_runtime_controls(const stanli::OdeSpec& shared) {
   }
 }
 
-// OdeSpec and its generated derivative payload are graph-owned and shared by
-// executor copies. The mutable register/Jacobian buffers must remain private
-// to each solve: otherwise two chains can agree in a serial test and corrupt
-// each other as soon as multiple chains evaluate the same model concurrently.
+// OdeSpec and its generated derivative payload belong to the program, and
+// executor copies share them. The mutable register/Jacobian buffers must
+// remain private to each solve: otherwise two chains can agree in a serial
+// test and corrupt each other as soon as multiple chains evaluate the same
+// model concurrently.
 static void check_shared_spec_threads(const stanli::OdeSpec& spec,
                                       bool use_direct) {
   stanli::OdeSpec direct_spec = spec;
@@ -508,11 +509,11 @@ const std::vector<double> fixture_ts{0.5, 1.0, 1.5};
 // call the kernel with the spec alone, so the copy returned holds the
 // fixture's times.
 static const stanli::OdeSpec* fixture_spec(
-    const stanli::Graph& graph, stanli::OdeSpec::Solver solver,
+    const stanli::ModelProgram& program, stanli::OdeSpec::Solver solver,
     const std::string& rhs_name = "rhs") {
   using namespace stanli;
   static std::deque<OdeSpec> copies;
-  for (const ir::KernelSite* site : testutil::direct_sites(graph))
+  for (const ir::KernelSite* site : testutil::direct_sites(program))
     if (site->opcode == OP_ODE) {
       const auto* spec = static_cast<const OdeSpec*>(site->udata.get());
       if (spec->legacy || spec->solver != solver || spec->rhs_name != rhs_name)
@@ -548,16 +549,16 @@ int main() {
   const std::string mir_text = slurp("tests/fixtures/odevariadic.mir");
   CompiledModel cm = compile_ode_fixture(mir_text, data, false);
   CompiledModel oracle_cm = compile_ode_fixture(mir_text, data, true);
-  const OdeSpec* rk45_spec = fixture_spec(cm.graph, OdeSpec::RK45);
-  const OdeSpec* ckrk_spec = fixture_spec(cm.graph, OdeSpec::CKRK);
+  const OdeSpec* rk45_spec = fixture_spec(cm.program, OdeSpec::RK45);
+  const OdeSpec* ckrk_spec = fixture_spec(cm.program, OdeSpec::CKRK);
   const OdeSpec* mixed_rk45_spec =
-      fixture_spec(cm.graph, OdeSpec::RK45, "rhs_mixed");
+      fixture_spec(cm.program, OdeSpec::RK45, "rhs_mixed");
   expect_true("fixture exposes a modern rk45 rhs", rk45_spec != nullptr);
   expect_true("fixture exposes a modern ckrk rhs", ckrk_spec != nullptr);
   expect_true("fixture exposes a mixed-data rk45 rhs",
               mixed_rk45_spec != nullptr);
   const OdeSpec* oracle_rk45_spec =
-      fixture_spec(oracle_cm.graph, OdeSpec::RK45);
+      fixture_spec(oracle_cm.program, OdeSpec::RK45);
   expect_true("oracle fixture exposes a modern rk45 rhs",
               oracle_rk45_spec != nullptr);
   if (oracle_rk45_spec && debug_switches_available())
@@ -565,7 +566,7 @@ int main() {
                 !oracle_rk45_spec->direct_rk_enabled);
 
   bool log_has_vv = false, log_has_vd = false, log_has_dv = false;
-  for (const ir::KernelSite* site : testutil::direct_sites(cm.graph))
+  for (const ir::KernelSite* site : testutil::direct_sites(cm.program))
     if (site->opcode == OP_ODE) {
       log_has_vv = log_has_vv || site->variant == 0x3u;
       log_has_vd = log_has_vd || site->variant == 0x1u;
@@ -578,7 +579,7 @@ int main() {
   bool write_has_dd = false;
   if (cm.write_array)
     for (const ir::KernelSite* site :
-         testutil::direct_sites(cm.write_array->graph))
+         testutil::direct_sites(cm.write_array->program))
       if (site->opcode == OP_ODE)
         write_has_dd = write_has_dd || site->variant == 0;
   expect_true("write_array contains a double/double ODE", write_has_dd);
@@ -667,7 +668,7 @@ int main() {
   for (const auto& [solver, label] :
        std::vector<std::pair<OdeSpec::Solver, std::string>>{
            {OdeSpec::BDF, "BDF"}, {OdeSpec::ADAMS, "ADAMS"}}) {
-    const OdeSpec* cv_spec = fixture_spec(cm.graph, solver);
+    const OdeSpec* cv_spec = fixture_spec(cm.program, solver);
     expect_true("fixture exposes a modern " + label + " rhs",
                 cv_spec != nullptr);
     if (!cv_spec) continue;
@@ -974,8 +975,7 @@ int main() {
     }
   }
 
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
 
   // a, b, p[2], y0[2]
   const int64_t n = ex.n_params();
@@ -1057,15 +1057,14 @@ int main() {
   }
 
   // ---- the solvers agree -----------------------------------------------
-  // Transformed parameters live in the write_array graph, not in the
+  // Transformed parameters live in the write_array program, not in the
   // log_prob one -- log_prob computes only what the target reads, and it
   // reads sums rather than the arrays themselves.
   if (!cm.write_array || cm.write_array->columns.empty()) {
-    std::printf("FAIL no write_array graph for the transformed parameters\n");
+    std::printf("FAIL no write_array program for the transformed parameters\n");
     return 1;
   }
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   for (int64_t i = 0; i < n; ++i) wex.params_data()[i] = q[(size_t)i];
   wex.run_forward_only();
   const auto col = [&](const std::string& name) {

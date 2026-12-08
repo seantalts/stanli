@@ -1,5 +1,5 @@
-// Observation collapse on StanLIR. See stanli/stanlir_collapse.hpp, and
-// collapse.cpp for the graph pass that this one follows term for term.
+// Observation collapse on StanLIR. See stanli/stanlir_collapse.hpp and the
+// shared evaluators in stanli/collapse.hpp.
 //
 // Analysis. Every element that a likelihood term reads gets an expression
 // id. Ids are assigned by exact lookup of the expression's words (its op,
@@ -26,7 +26,6 @@
 #include <stanli/stanlir_collapse.hpp>
 
 #include "collapse_linear.hpp"
-#include "pass_util.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -39,28 +38,21 @@
 #include <vector>
 
 namespace stanli {
+void register_collapse_kernels();  // collapse_kernels.cpp
 namespace ir {
 namespace {
 
 // ---------------------------------------------------------------------------
 // Kernel registration
 
-// The graph pass registers the collapse kernels behind its own once_flag,
-// and a second registration throws. This pass therefore never registers
-// them itself: it runs the graph pass on an empty graph, which consumes
-// that flag. When STANLI_NO_COLLAPSE switches the graph pass off, the
-// kernels stay unregistered, and this pass collapses nothing, even with
-// ignore_env; registering them here would make a later graph pass throw.
+// The kernels that this pass emits are registered on first use, after the
+// built-in ones, and not with them.
 bool ensure_collapse_kernels() {
-  static std::mutex lock;
-  const std::lock_guard<std::mutex> hold(lock);
-  find_kernel(OP_ADD);  // the built-in kernels first
-  if (find_kernel(OP_LINEAR_GAUSSIAN_LPDF) == nullptr) {
-    Graph g;
-    Fills fills;
-    std::vector<int> terms, roots;
-    collapse_observations(g, fills, terms, roots);
-  }
+  static std::once_flag once;
+  std::call_once(once, [] {
+    find_kernel(OP_ADD);  // the built-in kernels first
+    register_collapse_kernels();
+  });
   return find_kernel(OP_LINEAR_GAUSSIAN_LPDF) != nullptr;
 }
 
@@ -77,7 +69,7 @@ bool has_statistic(uint16_t opcode) {
 }
 
 bool is_density(uint16_t opcode) {
-  return has_op_trait(opcode, op_trait::kRerollAnyDensity);
+  return has_op_trait(opcode, op_trait::kMergeableAnyDensity);
 }
 
 // The GLM densities over integer outcomes, and the family of each (-1: by
@@ -101,8 +93,7 @@ bool count_glm(uint16_t opcode, int* kind) {
   }
 }
 
-// The integer outcomes of a density site, read from its idata as
-// collapse.cpp reads them from a graph op's.
+// The integer outcomes of a density site, read from its idata.
 struct Outcomes {
   bool ok = true;
   bool grouped = false;
@@ -115,7 +106,7 @@ struct Outcomes {
 
 Outcomes outcomes_of(uint16_t opcode, const std::vector<int32_t>& idata) {
   Outcomes o;
-  if (!has_op_trait(opcode, op_trait::kRerollIdataDensity)) return o;
+  if (!has_op_trait(opcode, op_trait::kMergeableIdataDensity)) return o;
   const int* d = idata.data();
   const int64_t n = (int64_t)idata.size();
   if (!has_int_groups(opcode)) {
@@ -882,7 +873,7 @@ std::vector<std::vector<Ex>> eval_op(Ctx& c, const Op& op, Env* env, Eval& ev) {
         return outs;
       }
       // A kernel applied element by element.
-      if (has_op_trait(s.opcode, op_trait::kRerollWidenable) && op.n_in >= 1 &&
+      if (has_op_trait(s.opcode, op_trait::kWidenable) && op.n_in >= 1 &&
           op.n_in <= 3 && s.idata.empty()) {
         std::vector<const std::vector<Ex>*> in((size_t)op.n_in);
         bool fits = true;
@@ -1202,9 +1193,19 @@ struct Analysis {
   std::vector<Loop> loops;
 };
 
+// Densities whose elementwise form (densities_lpmf.cpp) costs per element
+// what their summed one does pay the recorder's ratio; the others trade one
+// vectorized call for W native calls.
 int64_t ratio_of(uint16_t opcode) {
-  return lane_elt_costs_per_element(opcode) ? kCollapseRecorderRatio
-                                            : kCollapseNativeRatio;
+  switch (opcode) {
+    case OP_BERNOULLI_LPMF:
+    case OP_BERNOULLI_LOGIT_LPMF:
+    case OP_BINOMIAL_LPMF:
+    case OP_BINOMIAL_LOGIT_LPMF:
+      return kCollapseNativeRatio;
+    default:
+      return kCollapseRecorderRatio;
+  }
 }
 
 void refuse(CollapseTerm& t, const char* why) {
@@ -2181,7 +2182,7 @@ struct Emitter {
       case OpKind::CallKernel: {
         const KernelSite& s = c.m.sites[op.aux];
         return s.opcode == OP_MATVEC ||
-               has_op_trait(s.opcode, op_trait::kRerollWidenable);
+               has_op_trait(s.opcode, op_trait::kWidenable);
       }
       default:
         return false;
@@ -2739,7 +2740,7 @@ CollapseStats pass_collapse(Module& m, uint32_t fn_idx,
           const KernelSite& s = m.sites[op.aux];
           if (s.stateful || s.udata != nullptr) return false;
           if (s.opcode == OP_MATVEC) return true;
-          return has_op_trait(s.opcode, op_trait::kRerollWidenable) &&
+          return has_op_trait(s.opcode, op_trait::kWidenable) &&
                  !is_density(s.opcode);
         }
         default:

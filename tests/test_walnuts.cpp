@@ -26,14 +26,14 @@ int main() {
   // ---- 10-dim standard normal: mean 0, sd 1 ------------------------------
   {
     const int D = 10;
-    Graph g;
+    OpList g;
     const int x = g.add_slot(D, true);
     const int zero = g.add_slot(1, false);
     const int one = g.add_slot(1, false);
     const int lp = g.add_slot(1, false);
     stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
     g.result_slot = lp;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(zero)[0] = 0.0;
     ex.value_ptr(one)[0] = 1.0;
 
@@ -41,7 +41,7 @@ int main() {
     cfg.seed = 20260811;
     cfg.warmup = 1000;
     cfg.samples = 2000;
-    auto draws = run_walnuts(ex, cfg);
+    auto draws = run_walnuts(ex.executor(), cfg);
     if ((int)draws.size() != cfg.samples) {
       std::printf("FAIL draw count %zu\n", draws.size());
       return 1;
@@ -60,14 +60,14 @@ int main() {
   // ---- eight schools: posterior locations, no NaNs -----------------------
   {
     auto m = testmodels::eight_schools();
-    Executor ex(std::move(m.graph));
+    OpListRunner ex(std::move(m.graph));
     testmodels::fill_eight_schools_data(m, ex);
 
     WalnutsConfig cfg;
     cfg.seed = 8675309;
     cfg.warmup = 1000;
     cfg.samples = 2000;
-    auto draws = run_walnuts(ex, cfg);
+    auto draws = run_walnuts(ex.executor(), cfg);
 
     double mu_mean = 0, tau_mean = 0;
     int nan_count = 0;
@@ -86,14 +86,14 @@ int main() {
 
   // ---- determinism: same seed, same chain; new seed, new chain -----------
   {
-    Graph g;
+    OpList g;
     const int x = g.add_slot(3, true);
     const int zero = g.add_slot(1, false);
     const int one = g.add_slot(1, false);
     const int lp = g.add_slot(1, false);
     stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
     g.result_slot = lp;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(zero)[0] = 0.0;
     ex.value_ptr(one)[0] = 1.0;
 
@@ -101,10 +101,10 @@ int main() {
     cfg.seed = 42;
     cfg.warmup = 200;
     cfg.samples = 100;
-    auto a = run_walnuts(ex, cfg);
-    auto b = run_walnuts(ex, cfg);
+    auto a = run_walnuts(ex.executor(), cfg);
+    auto b = run_walnuts(ex.executor(), cfg);
     cfg.seed = 43;
-    auto c = run_walnuts(ex, cfg);
+    auto c = run_walnuts(ex.executor(), cfg);
     bool same = a == b;
     expect_in("same seed identical", same ? 1 : 0, 1, 1);
     bool differ = a != c;
@@ -123,7 +123,7 @@ int main() {
   // walnutpie's own convention for a throwing density.
   {
     for (uint32_t seed = 1; seed <= 5; ++seed) {
-      Graph g;
+      OpList g;
       const int x = g.add_slot(1, true);
       const int nx = g.add_slot(1, false);
       g.add_op(OP_NEG, {x}, nx);
@@ -136,7 +136,7 @@ int main() {
       const int lp = g.add_slot(1, false);
       g.add_op(OP_ADD, {nlp, lx}, lp);
       g.result_slot = lp;
-      Executor ex(std::move(g));
+      OpListRunner ex(std::move(g));
       ex.value_ptr(zero)[0] = 0.0;
       ex.value_ptr(one)[0] = 1.0;
 
@@ -147,7 +147,7 @@ int main() {
       bool threw = false;
       int bad = 0;
       try {
-        auto draws = run_walnuts(ex, cfg);
+        auto draws = run_walnuts(ex.executor(), cfg);
         for (const auto& q : draws)
           if (!(q[0] < 0.0)) ++bad;  // outside support, or NaN
       } catch (const std::exception&) {
@@ -161,14 +161,14 @@ int main() {
 
   // ---- observer: sees every stored draw, phases in order -----------------
   {
-    Graph g;
+    OpList g;
     const int x = g.add_slot(2, true);
     const int zero = g.add_slot(1, false);
     const int one = g.add_slot(1, false);
     const int lp = g.add_slot(1, false);
     stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
     g.result_slot = lp;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(zero)[0] = 0.0;
     ex.value_ptr(one)[0] = 1.0;
 
@@ -178,7 +178,7 @@ int main() {
     cfg.samples = 60;
     int n_warm = 0, n_samp = 0;
     auto draws = run_walnuts(
-        ex, cfg, nullptr,
+        ex.executor(), cfg, nullptr,
         [&](int64_t, bool warm, const double*) { (warm ? n_warm : n_samp)++; });
     expect_in("observer warmup", n_warm, 50, 50);
     expect_in("observer samples", n_samp, 60, 60);
@@ -192,20 +192,20 @@ int main() {
   // The first-draw check works because both consume the init before
   // anything else touches their streams.
   {
-    Graph g;
+    OpList g;
     const int x = g.add_slot(4, true);
     const int zero = g.add_slot(1, false);
     const int one = g.add_slot(1, false);
     const int lp = g.add_slot(1, false);
     stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
     g.result_slot = lp;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(zero)[0] = 0.0;
     ex.value_ptr(one)[0] = 1.0;
 
-    const auto p1 = cmdstan_init_point(ex, 99, 1, 2.0, nullptr);
-    const auto p2 = cmdstan_init_point(ex, 99, 1, 2.0, nullptr);
-    const auto p3 = cmdstan_init_point(ex, 99, 2, 2.0, nullptr);
+    const auto p1 = cmdstan_init_point(ex.executor(), 99, 1, 2.0, nullptr);
+    const auto p2 = cmdstan_init_point(ex.executor(), 99, 1, 2.0, nullptr);
+    const auto p3 = cmdstan_init_point(ex.executor(), 99, 2, 2.0, nullptr);
     expect_in("init deterministic", p1 == p2 ? 1 : 0, 1, 1);
     expect_in("init chain-distinct", p1 != p3 ? 1 : 0, 1, 1);
     for (double v : p1) expect_in("init in radius", v, -2.0, 2.0);
@@ -213,14 +213,14 @@ int main() {
 
   // ---- chain_id streams and the stats rows -------------------------------
   {
-    Graph g;
+    OpList g;
     const int x = g.add_slot(3, true);
     const int zero = g.add_slot(1, false);
     const int one = g.add_slot(1, false);
     const int lp = g.add_slot(1, false);
     stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
     g.result_slot = lp;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(zero)[0] = 0.0;
     ex.value_ptr(one)[0] = 1.0;
 
@@ -229,9 +229,9 @@ int main() {
     cfg.warmup = 100;
     cfg.samples = 50;
     SamplerStats stats;
-    auto a = run_walnuts(ex, cfg, &stats);
+    auto a = run_walnuts(ex.executor(), cfg, &stats);
     cfg.chain_id = 2;
-    auto b = run_walnuts(ex, cfg);
+    auto b = run_walnuts(ex.executor(), cfg);
     expect_in("chain_id 2 differs", a != b ? 1 : 0, 1, 1);
     expect_in("stats rows", (double)stats.rows.size(), 50, 50);
     std::vector<double> grad(3);

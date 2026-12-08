@@ -1,7 +1,6 @@
 // Resolvers for probability functions over the one function table in
-// function_registry.cpp. Graph lowering, the
-// runtime-control register machine, and MIR interpretation use these same
-// descriptors; backends only differ in how they materialize an argument.
+// function_registry.cpp. StanLIR lowering and MIR interpretation use these
+// same descriptors; they differ only in how they materialize an argument.
 #ifndef STANLI_DENSITY_REGISTRY_HPP
 #define STANLI_DENSITY_REGISTRY_HPP
 
@@ -184,9 +183,11 @@ struct DensitySpec {
 inline constexpr uint8_t kCategoricalArgAutodiff = 1u << 0;
 inline constexpr uint8_t kCategoricalLogit = 1u << 1;
 inline constexpr uint8_t kCategoricalScalarOutcome = 1u << 2;
-// Set only by lane partitioning, with kCategoricalScalarOutcome: input 0
-// holds one outcome per row and input 1 the rows end to end, each row the
-// scalar-outcome call. The output is the rows' lps summed in order.
+// With kCategoricalScalarOutcome: input 0 holds one outcome per row and
+// input 1 the rows end to end, each row the scalar-outcome call. The output
+// is the rows' lps summed in order. Lane partitioning set it; nothing sets
+// it since that pass was deleted with the graph engine, but the kernel still
+// honors it.
 inline constexpr uint8_t kCategoricalRows = 1u << 3;
 inline constexpr uint8_t kCategoricalPropto = DensityMode::kProptoBit;
 std::vector<int> pack_all_integer_density_arguments(

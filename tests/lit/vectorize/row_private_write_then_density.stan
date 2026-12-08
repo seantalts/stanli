@@ -1,12 +1,8 @@
 // STANLI-LIT: PASS
 // STANLI-LIT-EXPECT: OK
 // STANLI-LIT-DATA: {"N": 6, "J": 2, "j": [1, 2, 1, 2, 2, 1], "x": [0.5, -1.0, 0.25, 2.0, -0.5, 1.5], "y": [0.1, 0.4, -0.3, 1.2, 0.0, 0.7]}
-// STANLI-LIT-DUMP: log_prob:lower
-// STANLI-LIT-CHECK: ops=6
-// STANLI-LIT-CHECK: s{{[0-9]+}}[6] = GATHER s{{[0-9]+}}[2,P] idata=[0,1,0,1,1,0]
-// STANLI-LIT-CHECK: s{{[0-9]+}}[6] = SET_SLICE s{{[0-9]+}}[6] s{{[0-9]+}}[6] idata=[0]
-// STANLI-LIT-CHECK-NEXT: s{{[0-9]+}}[1] = NORMAL_LPDF.v=0x06 s{{[0-9]+}}[6] s{{[0-9]+}}[6] s{{[0-9]+}}[1]
-// STANLI-LIT-CHECK-NOT: LOOP
+// Its checks of the legacy graph engine's pass dumps were removed with
+// that engine; the case now checks the result only.
 // stanc3 turns this loop into two vector statements, because every mention
 // of mu in it is the element mu[n]. Lowering sees no loop, so the program
 // has six ops at any N and never meets the unroll ceiling. The ranges

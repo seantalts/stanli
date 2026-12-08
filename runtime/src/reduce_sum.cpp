@@ -26,18 +26,16 @@ ir::ParForTeam& ReduceExecutionContext::team() { return impl_->team; }
 
 namespace {
 struct ReductionState : KernelState {
+  // Operand `input`'s values [offset, offset + len) go to `value`; the
+  // child's gradient for them starts at `gradient` (-1: inactive).
   struct Binding {
     double* value;
-    int slot;
     int input;
     int64_t offset, len, gradient;
-    const double* borrowed = nullptr;
-    bool can_borrow = false;
   };
+  // A child: its runner and flat input. Bindings point into `input`, and
+  // `gradient` holds d(partial sum)/d(input).
   struct Child {
-    std::unique_ptr<Executor> executor;
-    // A StanLIR child: its runner and flat input. Bindings then point into
-    // `input`, and `gradient` holds d(partial sum)/d(input).
     std::unique_ptr<ir::StanLirRunner> runner;
     std::vector<double> input;
     std::vector<Binding> bindings;
@@ -57,81 +55,11 @@ struct ReductionState : KernelState {
                           const Slot* slots) {
     if (spec.children.empty())
       throw std::logic_error("empty retained reduction");
-    std::call_once(spec.prototypes_built, [&] {
-      std::vector<std::unique_ptr<Executor>> built;
-      for (const auto& program : spec.children) {
-        if (program.program) {
-          built.push_back(nullptr);
-          continue;
-        }
-        std::vector<Executor::Borrow> borrows;
-        for (const auto& view : program.shared) {
-          if (view.slot < 0 ||
-              size_t(view.slot) >= program.graph.slots.size() ||
-              view.block < 0 || size_t(view.block) >= spec.blocks.size())
-            throw std::logic_error("invalid reduction data binding");
-          const auto& block = spec.blocks[size_t(view.block)];
-          const int64_t len = program.graph.slots[size_t(view.slot)].len;
-          if (view.offset < 0 || size_t(view.offset) > block.size() ||
-              size_t(len) > block.size() - size_t(view.offset))
-            throw std::logic_error("reduction data binding exceeds block");
-          borrows.push_back({view.slot, block.data() + view.offset});
-        }
-        built.push_back(
-            std::make_unique<Executor>(program.graph, std::move(borrows)));
-        for (const auto& fill : program.fills)
-          built.back()->set_values(fill.first, fill.second.data(),
-                                   fill.second.size());
-      }
-      spec.prototypes = std::move(built);
-    });
     for (size_t c = 0; c < spec.children.size(); ++c) {
       const auto& program = spec.children[c];
-      if (program.program) {
-        children.push_back(program_child(program, op, slots));
-        continue;
-      }
-      Child child;
-      // Writing an import into a data slot (value_ptr below) detaches this
-      // copy's data from the prototype's, so chains never share a write.
-      child.executor = std::make_unique<Executor>(*spec.prototypes[c]);
-      const auto& graph = child.executor->graph();
-      if (graph.result_slot < 0 || graph.slots.at(graph.result_slot).len != 1)
-        throw std::logic_error("reduction child must return a scalar");
-      std::vector<char> written(graph.slots.size(), 0);
-      for (const auto& cop : graph.ops) {
-        if (cop.out >= 0) written[(size_t)cop.out] = 1;
-        if (cop.out2 >= 0) written[(size_t)cop.out2] = 1;
-      }
-      int64_t parameters = 0;
-      std::vector<int64_t> parameter_offset(graph.slots.size(), -1);
-      for (size_t s = 0; s < graph.slots.size(); ++s)
-        if (graph.slots[s].is_param) {
-          parameter_offset[s] = parameters;
-          parameters += graph.slots[s].len;
-        }
-      std::vector<bool> bound(graph.slots.size(), false);
-      for (const auto& in : program.imports) {
-        if (in.slot < 0 || size_t(in.slot) >= graph.slots.size() ||
-            bound[in.slot] || in.input < 0 || in.input >= op.n_in ||
-            in.offset < 0)
-          throw std::logic_error("invalid reduction import");
-        const auto len = graph.slots[in.slot].len;
-        if (in.offset > slots[op.in[in.input]].len ||
-            len > slots[op.in[in.input]].len - in.offset)
-          throw std::logic_error("reduction import exceeds input");
-        bound[in.slot] = true;
-        const bool borrowable = len >= 64 && !written[(size_t)in.slot] &&
-                                in.slot != graph.result_slot;
-        child.bindings.push_back(
-            {child.executor->value_ptr(in.slot), in.slot, in.input, in.offset,
-             len, parameter_offset[in.slot], nullptr, borrowable});
-      }
-      for (size_t s = 0; s < graph.slots.size(); ++s)
-        if (graph.slots[s].is_param && graph.slots[s].len && !bound[s])
-          throw std::logic_error("unbound reduction parameter");
-      child.gradient.resize(parameters);
-      children.push_back(std::move(child));
+      if (!program.program)
+        throw std::logic_error("reduction child has no StanLIR program");
+      children.push_back(program_child(program, op, slots));
     }
     partials.resize(size_t(op.n_in));
     touched.assign(size_t(op.n_in), {0, 0});
@@ -148,7 +76,7 @@ struct ReductionState : KernelState {
       partials[size_t(k)].assign(size_t(slots[op.in[k]].len), 0.0);
     }
   }
-  // The runner of a StanLIR child, its windows as bindings.
+  // A child's runner, its windows as bindings.
   static Child program_child(const ReduceSumSpec::Child& program, const Op& op,
                              const Slot* slots) {
     Child child;
@@ -165,55 +93,28 @@ struct ReductionState : KernelState {
           w.at > int64_t(child.input.size()) ||
           w.len > int64_t(child.input.size()) - w.at)
         throw std::logic_error("invalid reduction window");
-      child.bindings.push_back({child.input.data() + w.at, -1, w.input,
-                                w.offset, w.len, w.active ? w.at : -1, nullptr,
-                                false});
+      child.bindings.push_back({child.input.data() + w.at, w.input, w.offset,
+                                w.len, w.active ? w.at : -1});
     }
     return child;
   }
   static void forward_job(void* state, size_t i) {
     auto& self = *static_cast<ReductionState*>(state);
     auto& child = self.children[i];
-    if (child.runner) {
-      for (const auto& in : child.bindings)
-        std::copy_n(self.context->in[in.input].data + in.offset, in.len,
-                    in.value);
-      if (self.values_only) {
-        child.runner->forward_values(child.input.data(), &child.value);
-        return;
-      }
-      // As below: the chunk's unit-seed gradient while it is in cache.
-      child.runner->forward(child.input.data(), &child.value);
-      const double one = 1.0;
-      child.runner->reverse(&one, 0.0, child.gradient.data());
-      return;
-    }
-    for (auto& in : child.bindings) {
-      if (!in.len) continue;
-      const double* src = self.context->in[in.input].data + in.offset;
-      if (in.can_borrow) {
-        if (in.borrowed != src) {
-          if (child.executor->rebind_read_only_slot(in.slot, src)) {
-            in.borrowed = src;
-            continue;
-          }
-          in.can_borrow = false;
-        } else {
-          continue;
-        }
-      }
-      std::copy_n(src, in.len, in.value);
-    }
+    for (const auto& in : child.bindings)
+      std::copy_n(self.context->in[in.input].data + in.offset, in.len,
+                  in.value);
     if (self.values_only) {
-      child.value = child.executor->forward_value_only();
+      child.runner->forward_values(child.input.data(), &child.value);
       return;
     }
     // Stan Math's reduce_sum takes each slice's gradient with unit seed
     // while it evaluates the slice, and the outer reverse scales the summed
     // partials by the result's adjoint. Do the same: the chunk's reverse
     // runs while its values are still in cache.
-    child.value = child.executor->forward();
-    child.executor->reverse(child.gradient.data(), 1.0);
+    child.runner->forward(child.input.data(), &child.value);
+    const double one = 1.0;
+    child.runner->reverse(&one, 0.0, child.gradient.data());
   }
   // Adds the children's gradients for elements [begin, end) of one
   // input's partials, in chunk order.

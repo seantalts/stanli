@@ -13,7 +13,7 @@
 #define STANLI_ESTIMATE_HPP
 
 #include <stanli/algorithms.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/model_adapter.hpp>
 
 #include <cstdint>

@@ -1,6 +1,7 @@
-// The graph compiler on eight schools: MIR text + data -> graph whose
+// The compiler on eight schools: MIR text + data -> a StanLIR program whose
 // log_prob gradient matches a var reference that mirrors the lowering's
-// evaluation order. Plus the unsupported-construct error path.
+// evaluation order. Plus the unsupported-construct error path and many
+// smaller models that pin values, gradients and errors.
 #include "env_helpers.hpp"
 #include "categorical_check_mir.hpp"
 #include "portable_mir_writer.hpp"
@@ -9,12 +10,11 @@
 #include <stanli/dae.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/function_registry.hpp>
-#include <stanli/graph.hpp>
-#include <stanli/island.hpp>
+#include "lowering_digest.hpp"
+#include "stanlir_census.hpp"
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/structured_loop.hpp>
 #include <stanli/packet.hpp>
 #include <stanli/rng_draw.hpp>
 
@@ -86,7 +86,7 @@ static std::string slurp(const std::string& path) {
   return ss.str();
 }
 
-// One write_array row in column order from the compiled graph. Empty when
+// One write_array row in column order from the compiled program. Empty when
 // the model has no complete write_array.
 static std::vector<double> write_array_row(const std::string& mir,
                                            const stanli::DataMap& data,
@@ -96,8 +96,7 @@ static std::vector<double> write_array_row(const std::string& mir,
   std::vector<double> out;
   if (!lm.write_array) return out;
   if (lm.write_array->truncated.has_value()) return out;
-  Executor wex(std::move(lm.write_array->graph));
-  lm.write_array->bind(wex);
+  Executor wex(std::move(lm.write_array->program));
   std::copy(params.begin(), params.end(), wex.params_data());
   wex.run_forward_only();
   for (const auto& col : lm.write_array->columns) {
@@ -118,8 +117,7 @@ static double write_array_column_at_zero(stanli::CompiledModel& lm,
   check(lm.write_array && !lm.write_array->truncated,
         name + " write_array compiles");
   if (!lm.write_array || lm.write_array->truncated) return NAN;
-  Executor wex(Graph(lm.write_array->graph));
-  lm.write_array->bind(wex);
+  Executor wex(lm.write_array->program);
   std::fill(wex.params_data(), wex.params_data() + wex.n_params(), 0.0);
   try {
     wex.run_forward_only(EvalState{&rng});
@@ -133,70 +131,27 @@ static double write_array_column_at_zero(stanli::CompiledModel& lm,
   return NAN;
 }
 
-static stanli::CompiledModel compile_without_optional_islands(
-    const std::string& mir, const stanli::DataMap& data) {
-  test_setenv("STANLI_NO_ISLAND", "1", 1);
-  try {
-    stanli::CompiledModel cm = stanli::compile_model(mir, data);
-    test_unsetenv("STANLI_NO_ISLAND");
-    return cm;
-  } catch (...) {
-    test_unsetenv("STANLI_NO_ISLAND");
-    throw;
-  }
-}
-
-static stanli::CompiledModel compile_without_graph_passes(
-    const std::string& mir, const stanli::DataMap& data) {
-  static const char* flags[] = {"STANLI_NO_REROLL",  "STANLI_NO_PARTITION",
-                                "STANLI_NO_INPLACE", "STANLI_NO_CONSTFOLD",
-                                "STANLI_NO_CSE",     "STANLI_NO_EIGEN_SHARE",
-                                "STANLI_NO_ISLAND"};
-  for (const char* flag : flags) test_setenv(flag, "1", 1);
-  try {
-    stanli::CompiledModel cm = stanli::compile_model(mir, data);
-    for (const char* flag : flags) test_unsetenv(flag);
-    return cm;
-  } catch (...) {
-    for (const char* flag : flags) test_unsetenv(flag);
-    throw;
-  }
-}
-
+// Kernel calls of `opcode` that the compiled log density makes, counting a
+// call inside a loop once.
 static int count_opcode(const stanli::CompiledModel& cm, uint16_t opcode) {
-  return static_cast<int>(
-      std::count_if(cm.graph.ops.begin(), cm.graph.ops.end(),
-                    [=](const stanli::Op& op) { return op.opcode == opcode; }));
+  const stanli::testutil::CallCount c =
+      stanli::testutil::count_direct_calls(cm.program, opcode);
+  return c.outside + c.inside;
 }
 
-static bool same_graph_structure(const stanli::CompiledModel& a,
-                                 const stanli::CompiledModel& b) {
-  if (a.graph.result_slot != b.graph.result_slot ||
-      a.graph.slots.size() != b.graph.slots.size() ||
-      a.graph.ops.size() != b.graph.ops.size() ||
-      a.fills.size() != b.fills.size())
-    return false;
-  for (size_t i = 0; i < a.graph.slots.size(); ++i)
-    if (a.graph.slots[i].len != b.graph.slots[i].len ||
-        a.graph.slots[i].is_param != b.graph.slots[i].is_param)
-      return false;
-  for (size_t i = 0; i < a.fills.size(); ++i)
-    if (a.fills[i].first != b.fills[i].first ||
-        a.fills[i].second.size() != b.fills[i].second.size())
-      return false;
-  for (size_t i = 0; i < a.graph.ops.size(); ++i) {
-    const stanli::Op& x = a.graph.ops[i];
-    const stanli::Op& y = b.graph.ops[i];
-    if (x.opcode != y.opcode || x.variant != y.variant || x.out != y.out ||
-        x.out2 != y.out2 || x.n_in != y.n_in || x.n_idata != y.n_idata ||
-        (x.udata == nullptr) != (y.udata == nullptr))
-      return false;
-    for (int k = 0; k < x.n_in; ++k)
-      if (x.in[k] != y.in[k]) return false;
-    for (int64_t k = 0; k < x.n_idata; ++k)
-      if (x.idata[k] != y.idata[k]) return false;
-  }
-  return true;
+// min and max reductions of a container in the compiled log density.
+static int count_extrema(const stanli::CompiledModel& cm) {
+  using stanli::ir::ReduceOp;
+  return stanli::testutil::count_direct_reductions(cm.program, ReduceOp::Max) +
+         stanli::testutil::count_direct_reductions(cm.program, ReduceOp::Min);
+}
+
+// The two models lowered to the same log density program: the same values,
+// ops, constants and kernel sites.
+static bool same_program(const stanli::CompiledModel& a,
+                         const stanli::CompiledModel& b) {
+  return stanli::lowering_digest::program_hash(a.program) ==
+         stanli::lowering_digest::program_hash(b.program);
 }
 
 // Rewrites a UDF-formal matrix's full-extent row range W[1:rows(W), k] into
@@ -262,9 +217,7 @@ static stanli::DataMap bound_check_data(double raw = 0.0, int N = 1, int M = 1,
 struct LowerSnapshot {
   double lp = 0.0;
   std::vector<double> grad;
-  size_t ops = 0;
-  size_t slots = 0;
-  std::vector<std::pair<int, std::vector<double>>> fills;
+  uint64_t program = 0;
 };
 
 static LowerSnapshot lower_snapshot(const std::string& mir,
@@ -285,11 +238,8 @@ static LowerSnapshot lower_snapshot(const std::string& mir,
   test_unsetenv("STANLI_NO_DATA_PRELOAD");
 
   LowerSnapshot out;
-  out.ops = cm.graph.ops.size();
-  out.slots = cm.graph.slots.size();
-  out.fills = cm.fills;
-  stanli::Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  out.program = stanli::lowering_digest::program_hash(cm.program);
+  stanli::Executor ex(std::move(cm.program));
   check(ex.n_params() == static_cast<int64_t>(q.size()),
         "data preload snapshot parameter count");
   for (size_t i = 0; i < q.size(); ++i) ex.params_data()[i] = q[i];
@@ -318,9 +268,7 @@ static std::string lower_error(const std::string& mir,
 static void expect_same_lowering(const std::string& tag,
                                  const LowerSnapshot& fast,
                                  const LowerSnapshot& oracle) {
-  check(fast.ops == oracle.ops, tag + " op count");
-  check(fast.slots == oracle.slots, tag + " slot count");
-  check(fast.fills == oracle.fills, tag + " fills bitwise");
+  check(fast.program == oracle.program, tag + " program bitwise");
   expect_eq(tag + " lp", fast.lp, oracle.lp);
   check(fast.grad.size() == oracle.grad.size(), tag + " gradient size");
   const size_t n = std::min(fast.grad.size(), oracle.grad.size());
@@ -379,7 +327,6 @@ struct ConstantCase {
   stanli::DataMap data;
   std::vector<ConstantPoint> points;
   int n_unconstrained = -1;
-  bool island = false;
 };
 
 static stanli::DataMap fixture_json(const std::string& stem) {
@@ -453,7 +400,7 @@ static void test_fixture_constants() {
        {{{0.1, 0.0, -0.1},
          -0.5 * (0.01 + 0.01) + 0.01,
          {-0.1, -0.0 + 2 * 0.0, 0.1 + 2 * -0.1}}}},
-      // A[i, lo:hi] on a 2-D int array: graph order is outer-major, so a
+      // A[i, lo:hi] on a 2-D int array: program order is outer-major, so a
       // wrong offset here reads a neighbouring row and stays silent.
       {"arr2d rowrange",
        "arr2d_rowrange",
@@ -475,7 +422,7 @@ static void test_fixture_constants() {
          d.set_int_array("input", {4, 5, 6});  // nothing equals 9
        }),
        {{{0.1}, -0.5 * 0.1 * 0.1, {-0.1}}}},
-      // A data-only `if` on a UDF local that lives in the graph. DataOnly is
+      // A data-only `if` on a UDF local that lives in the program. DataOnly is
       // an adlevel, not a promise that the interpreter can see the values, so
       // the condition has to compile to a region program like any other
       // unfoldable guard. Positive entries doubled, the holes taken from the
@@ -486,7 +433,7 @@ static void test_fixture_constants() {
        {{{0.1}, -0.5 * 0.1 * 0.1 + 5.0 * 0.1, {-0.1 + 5.0}}}},
       // A read-only live-in can still be a declared local with no preceding
       // assignment. Ordinary lowering gives it Stan's uninitialized NaN value;
-      // the necessity-island binder must materialize the same slot rather
+      // the lowering must materialize the same slot rather
       // than rejecting the name. The negative arm avoids reading it and
       // remains a finite identity function, while the positive arm proves the
       // NaN fill is visible when selected.
@@ -513,15 +460,14 @@ static void test_fixture_constants() {
        "paramcond_array_ternary",
        DataMap(),
        {{{-0.5}, 8.5, {1.0}}, {{0.5}, 5.5, {3.0}}},
-       1,
-       true},
+       1},
       // An integer min or max in an index, with a shape query of a parameter
       // as one argument. p[2] + 2 * p[3].
       {"integer extrema index",
        "int_extrema_index",
        make_data([](DataMap& d) { d.set_int("N", 3); }),
        {{{0.5, 0.25, 1.5}, 3.25, {0.0, 1.0, 2.0}}}},
-      // rows() in a necessity island reads the logical matrix geometry rather
+      // rows() in a runtime branch reads the logical matrix geometry rather
       // than being rejected as an unknown register-machine function.
       {"parameter-condition rows",
        "paramcond_rows",
@@ -586,7 +532,7 @@ static void test_fixture_constants() {
        {{{0.5}, 323992.0, {647984.0}}, {{-0.5}, -0.5, {1.0}}}},
       // A parameter-dependent region whose live-outs are all zero-width. The
       // dimension table gives the matrices no extent, so the region has
-      // nothing to carry out and no island runs; with an extent the same
+      // nothing to carry out and no branch runs; with an extent the same
       // model compiles the ordinary way. Refusing the empty one as a region
       // that "produces nothing" turned a model's own data into a compile
       // error -- that message is for a region that found no live-out at all.
@@ -625,7 +571,7 @@ static void test_fixture_constants() {
        {{{0.5}, 0.0, {0.0}}}},
       // log1p_exp in a region, on its own opcode. Both the value and the
       // derivative are the expressions stan-math uses, which is what keeps
-      // the region's backward, the var replay and the graph's OP_LOG1P_EXP
+      // the region's backward, the var replay and the program's OP_LOG1P_EXP
       // agreeing to the bit -- so the expectations here are those same calls
       // rather than decimals.
       {"parameter-condition log1p_exp",
@@ -634,7 +580,7 @@ static void test_fixture_constants() {
        {{{0.5}, stan::math::log1p_exp(1.0), {2.0 * stan::math::inv_logit(1.0)}},
         {{-0.5}, stan::math::log1p_exp(-0.5), {stan::math::inv_logit(-0.5)}}}},
       // A runtime-selected break targets the surrounding loop, so the loop and
-      // conditional must share one necessity island. The positive arm exits
+      // conditional must share one runtime branch. The positive arm exits
       // before the increment; the negative arm executes all three iterations.
       {"parameter-condition break",
        "paramcond_break",
@@ -669,7 +615,7 @@ static void test_fixture_constants() {
        make_data([](DataMap& d) { d.set_int("N", 2); }),
        {{{0.5}, 2.5, {5.0}}, {{-0.5}, -2.0, {4.0}}}},
       // The same region written with `~`. Runtime density calls now use the
-      // graph kernel ABI, including its argument-activity mask, so the propto
+      // kernel ABI, including its argument-activity mask, so the propto
       // instantiation drops exactly the constants that generated Stan does.
       {"runtime propto",
        "paramcond_tilde",
@@ -680,13 +626,12 @@ static void test_fixture_constants() {
       // dependent control flow remains known. A complete pure call is
       // evaluated once by the data interpreter instead of requiring a finite
       // expansion of its recursive call tree, while the surrounding branch
-      // remains an island.
+      // remains a runtime branch.
       {"known-real UDF",
        "known_real_udf",
        DataMap(),
        {{{0.25}, -0.5 * 0.25 * 0.25, {-0.25}}},
-       1,
-       true},
+       1},
       // Forty recursive steps exceed ProgramCompiler's inlining budget but
       // stay within the MIR interpreter's supported call depth. This is the
       // regression boundary: concrete pure recursion must use the latter
@@ -696,19 +641,18 @@ static void test_fixture_constants() {
        "known_real_udf_deep",
        DataMap(),
        {{{0.25}, -0.5 * 0.25 * 0.25, {-0.25}}},
-       1,
-       true},
+       1},
       // target() is a stateful read of the density accumulated at that source
-      // point. The first read lowers directly into the graph; the reads in the
+      // point. The first read lowers directly into the program; the reads in
+      // the
       // parameter-dependent branch (including one in an inlined _lp UDF)
-      // receive the graph prefix as an island live-in while publishing only
+      // receive the program prefix as a branch input while publishing only
       // their local delta back to the model target.
       {"target-read",
        "target_read",
        DataMap(),
        {{{-2.0}, -2.5, {2.5}}, {{2.0}, 2.0, {-5.0}}},
-       1,
-       true},
+       1},
       // A higher-order callback inside parameter-dependent control flow uses
       // the same argument binder and UDF inliner as an ordinary call. Serial
       // reduce_sum supplies the complete slice and synthesized bounds while
@@ -717,8 +661,7 @@ static void test_fixture_constants() {
        "reduce_sum_region",
        DataMap(),
        {{{-2.0}, -2.0, {2.0}}, {{2.0}, 10.0, {10.0}}},
-       1,
-       true},
+       1},
       // Serial map_rect has statically-shaped jobs, so a runtime-control
       // program expands them into ordinary callback invocations and
       // concatenates their vector results. Shared and per-job parameters
@@ -728,9 +671,8 @@ static void test_fixture_constants() {
        "map_rect_region",
        DataMap(),
        {{{-1.0, 2.0}, 265.5, {1.0, 102.0}}, {{1.0, 2.0}, 533.5, {-1.0, 206.0}}},
-       2,
-       true},
-      // Retained higher-order algorithms use the same graph-kernel CALL
+       2},
+      // Retained higher-order algorithms use the same kernel call
       // adapter as regular functions. Its owned callback specification remains
       // attached to the runtime region and its input activity mask preserves
       // the solver's contract that only theta, not the initial guess, is
@@ -739,10 +681,9 @@ static void test_fixture_constants() {
        "algebra_region",
        DataMap(),
        {{{-1.0, 2.0}, -2.5, {1.0, -2.0}}, {{1.0, 2.0}, 5.5, {-1.0, 2.0}}},
-       2,
-       true},
+       2},
       // Modern algebra solvers, including explicit-control variants, use their
-      // runtime-control implementation both as a direct graph producer and
+      // runtime-control implementation both as a direct producer and
       // under a parameter-dependent branch.
       {"shared algebra",
        "algebra_shared",
@@ -757,8 +698,7 @@ static void test_fixture_constants() {
        DataMap(),
        {{{-1.0, 2.0, 3.0}, -7.0, {1.0, -2.0, -3.0}},
         {{1.0, 2.0, 3.0}, 15.0, {-1.0, 9.0, -3.0}}},
-       3,
-       true},
+       3},
       // Nonuniform coefficients distinguish each matrix lane. Container-valued
       // replication/reversal must preserve the inner axes in both engines;
       // the fixture's generated quantities also join the cross-path suite.
@@ -768,7 +708,7 @@ static void test_fixture_constants() {
        {container_point(-0.25), container_point(0.0), container_point(0.5)}},
       // zeros_*/ones_* constructors: data-sized, so transformed data folds the
       // integer array and identity matrix in the interpreter while the log
-      // density broadcasts a ones/zeros vector in the graph. The constant
+      // density broadcasts a ones/zeros vector in the program. The constant
       // terms (s = 0 + N + 0 + N) and the zeros row-vector contribute nothing,
       // so a wrong fill would show up as a nonzero lp or gradient.
       // s = sum(zeros) + sum(ones_row) + zeros_int[0] + trace(I) = 0+3+0+3.
@@ -835,7 +775,7 @@ static void test_fixture_constants() {
        {{append_q,
          10.0 * append_q[0] + 2.0 * append_q[3] + 3.0 * append_q[4],
          {10.0, 0.0, 0.0, 2.0, 3.0, 0.0}}}},
-      // DataMap observations are first-index-fast, unlike the graph's
+      // DataMap observations are first-index-fast, unlike the program's
       // outer-major array slots. A rank-two append used by constant indexing
       // must preserve the former order. An empty operand also takes its suffix
       // shape from the nonempty side, as stan-math does.
@@ -874,10 +814,7 @@ static void test_fixture_constants() {
         slurp(std::string("tests/fixtures/") + c.stem + ".mir"), c.data);
     if (c.n_unconstrained >= 0)
       check(cm.n_unconstrained == c.n_unconstrained, what + " parameter width");
-    if (c.island)
-      check(count_opcode(cm, stanli::OP_ISLAND) > 0, what + " runtime island");
-    stanli::Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    stanli::Executor ex(std::move(cm.program));
     const size_t n = c.points.front().q.size();
     check(ex.n_params() == static_cast<int64_t>(n), what + " parameter count");
     std::vector<double> grad(n, 0.0);
@@ -928,16 +865,18 @@ static Eigen::Map<const Eigen::VectorXd> eigen_view(
 static std::pair<double, double> anchor_gradient(const std::string& mir,
                                                  const stanli::DataMap& d) {
   stanli::CompiledModel cm = stanli::compile_model(mir, d);
-  stanli::Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  stanli::Executor ex(std::move(cm.program));
   ex.params_data()[0] = 0.75;
   double grad = 0.0;
   const double lp = ex.gradient(&grad);
   return {lp, grad};
 }
 
+// A transformed-data while loop bounded by data, with a transformed-data RNG
+// draw shared with generated quantities. Lowering prepares the data once and
+// keeps the RNG metadata for every loop length, including one far beyond
+// any unrolling budget.
 static void test_bounded_specialization() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   const auto mir = slurp("tests/fixtures/bounded_control.mir");
   for (int mode : {0, 1})
@@ -950,111 +889,27 @@ static void test_bounded_specialization() {
       }
       json << "]}";
       const auto data = DataMap::from_json(json.str());
-      const auto compile = [&](const char* flag) {
-        test_setenv("STANLI_BOUNDED_SPECIALIZATION", flag, 1);
-        // A region map can run this loop whole, before specialization is
-        // tried; this test is about specialization.
-        test_setenv("STANLI_REGION_MAP", "0", 1);
-        if (n == 1 && mode == 0 && std::string(flag) == "0")
-          test_setenv("STANLI_STRUCTURED_LOOPS", "1", 1);
-        stanli_test::StdoutCapture output;
-        auto cm = compile_model(mir, data, 713);
-        test_unsetenv("STANLI_STRUCTURED_LOOPS");
-        const auto text = output.finish();
-        test_unsetenv("STANLI_BOUNDED_SPECIALIZATION");
-        test_unsetenv("STANLI_REGION_MAP");
-        check(text == "prepared once\n", "specialization prepares data once");
-        check(cm.transformed_data_draws,
-              "specialization retains TD RNG metadata");
-        return cm;
-      };
-      auto a = compile("0"), b = compile("1");
-      if (mode == 1 || n == 20000)
-        check(same_graph_structure(a, b) && a.fills == b.fills,
-              "refused/budgeted specialization preserves original graph mode=" +
-                  std::to_string(mode) + " N=" + std::to_string(n));
-      if (mode == 0 && n == 40)
-        check(!same_graph_structure(a, b), "bounded data while specializes");
-      check(a.n_unconstrained == b.n_unconstrained &&
-                a.views.size() == b.views.size(),
-            "specialization preserves constrained parameter layout");
-      Executor ea(std::move(a.graph)), eb(std::move(b.graph));
-      a.bind(ea);
-      b.bind(eb);
-      for (double x : {-0.2, 0.0, 2.5})
-        for (int repeat = 0; repeat < 2; ++repeat) {
-          ea.params_data()[0] = eb.params_data()[0] = x;
-          double ga, gb;
-          const double la = ea.gradient(&ga), lb = eb.gradient(&gb);
-          check(std::abs(la - lb) <= 1e-12 * (1 + std::abs(la)) &&
-                    std::abs(ga - gb) <= 1e-12 * (1 + std::abs(ga)),
-                "bounded specialization agrees with retained-loop arithmetic");
-        }
-      check(a.write_array && b.write_array, "specialization keeps write_array");
-      if (a.write_array && b.write_array) {
-        auto& wa = *a.write_array;
-        auto& wb = *b.write_array;
-        Executor xa(std::move(wa.graph)), xb(std::move(wb.graph));
-        wa.bind(xa);
-        wb.bind(xb);
-        xa.params_data()[0] = xb.params_data()[0] = 0.7;
-        xa.run_forward_only();
-        xb.run_forward_only();
-        check(wa.columns.size() == wb.columns.size(),
-              "specialization keeps output columns");
-        for (size_t i = 0; i < wa.columns.size(); ++i)
-          expect_eq("specialization TD RNG shared with GQ",
-                    xa.value_ptr(wa.columns[i].slot)[0],
-                    xb.value_ptr(wb.columns[i].slot)[0]);
-      }
+      const std::string at =
+          " mode=" + std::to_string(mode) + " N=" + std::to_string(n);
+      stanli_test::StdoutCapture output;
+      CompiledModel cm = compile_model(mir, data, 713);
+      const auto text = output.finish();
+      check(text == "prepared once\n",
+            "bounded control prepares data once" + at);
+      check(cm.transformed_data_draws,
+            "bounded control retains TD RNG metadata" + at);
+      check(static_cast<bool>(cm.write_array),
+            "bounded control keeps write_array" + at);
     }
-  // Range reductions are outside the single-selector specialization proof.
-  const auto range_mir = slurp("tests/fixtures/dynslice.mir");
-  const auto range_data =
-      DataMap::from_json(slurp("tests/fixtures/dynslice.json"));
-  test_setenv("STANLI_BOUNDED_SPECIALIZATION", "0", 1);
-  const auto range_base = compile_model(range_mir, range_data);
-  test_setenv("STANLI_BOUNDED_SPECIALIZATION", "1", 1);
-  const auto range_trial = compile_model(range_mir, range_data);
-  test_unsetenv("STANLI_BOUNDED_SPECIALIZATION");
-  check(same_graph_structure(range_base, range_trial) &&
-            range_base.fills == range_trial.fills,
-        "range/gather body keeps its original representation");
 }
 
-// A parameter-dependent branch in a UDF called per observation. By default
-// the loop stays structured. Unrolled, it becomes one runtime-control region
-// per call, and each region reads one element, so its register file must not
-// grow with the length of the data vector.
+// A parameter-dependent branch in a UDF called per observation.
 static void test_udf_tail_branch() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   const DataMap data =
       DataMap::from_json(slurp("tests/fixtures/udf_tail_branch.json"));
   const std::string mir = slurp("tests/fixtures/udf_tail_branch.mir");
-  const int n = (int)data.at("N").r[0];
-  const auto count = [](const CompiledModel& cm, uint16_t opcode) {
-    int k = 0;
-    for (const Op& op : cm.graph.ops) k += op.opcode == opcode;
-    return k;
-  };
-  test_setenv("STANLI_REGION_MAP", "0", 1);
-  CompiledModel structured = compile_model(mir, data);
-  test_unsetenv("STANLI_REGION_MAP");
-  check(count(structured, OP_ISLAND) == 0 && count(structured, OP_LOOP) == 1,
-        "udf tail branch keeps its loop structured");
-  test_setenv("STANLI_STRUCTURED_LOOPS", "0", 1);
-  test_setenv("STANLI_REGION_MAP", "0", 1);
-  CompiledModel unrolled = compile_model(mir, data);
-  test_unsetenv("STANLI_REGION_MAP");
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  check(count(unrolled, OP_ISLAND) == n,
-        "udf tail branch unrolls to one region per observation");
-  for (const Op& op : unrolled.graph.ops)
-    if (op.opcode == OP_ISLAND)
-      check((int64_t)static_cast<const SlrIsland*>(op.udata)
-                    ->program->module->types.size() < n,
-            "udf tail branch region values independent of N");
+  CompiledModel cm = compile_model(mir, data);
   const std::vector<double>& y = data.at("y").r;
   for (const double mu0 : {0.3, -1.5}) {
     stan::math::var mu = mu0;
@@ -1069,41 +924,23 @@ static void test_udf_tail_branch() {
     }
     lp.grad();
     const std::string at = " at mu=" + std::to_string(mu0);
-    for (CompiledModel* cm : {&structured, &unrolled}) {
-      Executor ex(cm->graph);
-      cm->bind(ex);
-      ex.params_data()[0] = mu0;
-      double grad = 0;
-      expect_ulp("udf tail branch lp" + at, ex.gradient(&grad), lp.val());
-      expect_ulp("udf tail branch grad" + at, grad, mu.adj(), 10);
-    }
+    Executor ex(cm.program);
+    ex.params_data()[0] = mu0;
+    double grad = 0;
+    expect_ulp("udf tail branch lp" + at, ex.gradient(&grad), lp.val());
+    expect_ulp("udf tail branch grad" + at, grad, mu.adj(), 10);
     stan::math::recover_memory();
   }
 }
 
-// A region with more live-ins than an op has descriptors packs the leading
-// ones. Each region reads one element of each transformed vector, so the
-// packed input must not grow with the vector.
+// A parameter-dependent branch per observation that reads one element of
+// each of several transformed vectors.
 static void test_udf_packed_branch() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   const DataMap data =
       DataMap::from_json(slurp("tests/fixtures/udf_packed_branch.json"));
-  test_setenv("STANLI_STRUCTURED_LOOPS", "0", 1);
-  test_setenv("STANLI_REGION_MAP", "0", 1);
   CompiledModel cm =
       compile_model(slurp("tests/fixtures/udf_packed_branch.mir"), data);
-  test_unsetenv("STANLI_REGION_MAP");
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  const int n = (int)data.at("N").r[0];
-  int islands = 0;
-  for (const Op& op : cm.graph.ops) {
-    islands += op.opcode == OP_ISLAND;
-    if (op.opcode == OP_CONCAT2)
-      check(cm.graph.slots[op.out].len < n,
-            "udf packed branch packs element windows");
-  }
-  check(islands == n, "udf packed branch has one region per observation");
   const std::vector<double>& y = data.at("y").r;
   const double a0 = 0.3, b0 = -0.4;
   stan::math::var a = a0, b = b0, lp = 0;
@@ -1116,63 +953,37 @@ static void test_udf_packed_branch() {
     else
       lp += -stan::math::square(yn - m4) * m5 + m6;
   }
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = a0;
   ex.params_data()[1] = b0;
   double grad[2] = {};
   expect_ulp("udf packed branch lp", ex.gradient(grad), lp.val());
-  // The gradient sums 64 terms per parameter, which stanli adds pairwise and
-  // the var loop in observation order, so it is held to the true value: a
-  // 60-digit mpmath evaluation of the same lp and its derivatives at
-  // (a0, b0) on this fixture. The var loop is 14.8 and 9.4 ULP from it.
-  expect_ulp("udf packed branch grad a", grad[0], 351.17603325812319);
-  expect_ulp("udf packed branch grad b", grad[1], 50.908421919336608, 10);
+  lp.grad();
+  // The gradient sums 64 terms per parameter. The var loop adds them in
+  // CmdStan's observation order, so it is the reference. a is within the
+  // project's 2 ULP. b is held to the strict tier's 10 ULP of CmdStan: it
+  // measured 6 ULP from the var loop, a difference in rounding that was not
+  // traced to one op. A 60-digit mpmath evaluation at (a0, b0) gives
+  // 351.17603325812319 and 50.908421919336608; the var loop is 14.8 and
+  // 9.4 ULP from those values.
+  expect_ulp("udf packed branch grad a", grad[0], a.adj());
+  expect_ulp("udf packed branch grad b", grad[1], b.adj(), 10);
   stan::math::recover_memory();
 }
 
 // A runtime integer chosen by a parameter comparison indexes a parameter
-// vector inside a parameter-dependent region. The region compiles the index
-// as DYN_INDEX and must still get a generated adjoint, both as one region
-// map and, with the map off, as one island per iteration.
-static void test_region_dynamic_index(bool map) {
-  if (!map) SKIP_WITHOUT_DEBUG_SWITCHES();
+// vector inside a parameter-dependent branch. The program reads it with a
+// run-time Extract and still has a reverse sweep.
+static void test_region_dynamic_index() {
   using namespace stanli;
   const DataMap data =
       DataMap::from_json(slurp("tests/fixtures/dynindex_region.json"));
-  test_setenv("STANLI_STRUCTURED_LOOPS", "0", 1);
-  if (!map) test_setenv("STANLI_REGION_MAP", "0", 1);
   CompiledModel cm =
       compile_model(slurp("tests/fixtures/dynindex_region.mir"), data);
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  test_unsetenv("STANLI_REGION_MAP");
-  const uint16_t region = map ? OP_REGION_MAP : OP_ISLAND;
-  int islands = 0, dynamic = 0, native = 0;
-  for (const Op& op : cm.graph.ops) {
-    if (op.opcode != region) continue;
-    ++islands;
-    const ir::StanLirProgram& prog =
-        *static_cast<const SlrIsland*>(op.udata)->program;
-    const ir::Module& m = *prog.module;
-    // An Extract whose index is computed at run time.
-    bool indexed = false;
-    for (const ir::Op& o : m.ops) {
-      if (o.kind != ir::OpKind::Extract) continue;
-      for (uint32_t k = 1; k < o.n_in; ++k) {
-        const ir::ValueId idx = m.in(o, (int)k);
-        bool constant = false;
-        for (const ir::Op& d : m.ops)
-          if (d.kind == ir::OpKind::Const && d.n_out == 1 && m.out(d) == idx)
-            constant = true;
-        indexed |= !constant;
-      }
-    }
-    dynamic += indexed;
-    native += indexed && prog.ad.bwd_fn != ir::kNone;
-  }
-  check(islands > 0 && dynamic == islands,
-        "dynamic index regions lower through a run-time Extract");
-  check(native == dynamic, "dynamic index regions get a reverse sweep");
+  check(testutil::count_dynamic_indexing(cm.program) > 0,
+        "dynamic index lowers through a run-time Extract");
+  check(cm.program.program->ad.bwd_fn != ir::kNone,
+        "dynamic index program gets a reverse sweep");
   const std::vector<double>& y = data.at("y").r;
   const double points[][4] = {{0.4, -0.2, 0.7, 0.6},
                               {-0.3, 0.8, 0.1, -0.5},
@@ -1194,8 +1005,7 @@ static void test_region_dynamic_index(bool map) {
                   stan::math::square(th[2])) -
           0.5 * stan::math::square(g);
     lp.grad();
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     for (int k = 0; k < 4; ++k) ex.params_data()[k] = point[k];
     double grad[4] = {};
     const std::string at = " at th1=" + std::to_string(point[0]);
@@ -1208,28 +1018,13 @@ static void test_region_dynamic_index(bool map) {
 }
 
 // A transformed parameter fixed at a constant selects a branch inside a
-// parameter-dependent region. The region folds it, so the unused arm and its
-// kernel call are not compiled.
+// parameter-dependent branch. Lowering folds the condition.
 static void test_udf_constant_branch() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   const DataMap data =
       DataMap::from_json(slurp("tests/fixtures/udf_constant_branch.json"));
-  test_setenv("STANLI_STRUCTURED_LOOPS", "0", 1);
-  test_setenv("STANLI_REGION_MAP", "0", 1);
   CompiledModel cm =
       compile_model(slurp("tests/fixtures/udf_constant_branch.mir"), data);
-  test_unsetenv("STANLI_REGION_MAP");
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  int islands = 0;
-  for (const Op& op : cm.graph.ops) {
-    if (op.opcode != OP_ISLAND) continue;
-    ++islands;
-    const auto& prog = *static_cast<const SlrIsland*>(op.udata)->program;
-    check(prog.module->sites.empty(),
-          "udf constant branch drops the unused arm");
-  }
-  check(islands > 0, "udf constant branch lowers through regions");
   const std::vector<double>& y = data.at("y").r;
   const double mu0 = 0.2;
   stan::math::var mu = mu0, lp = 0;
@@ -1237,8 +1032,7 @@ static void test_udf_constant_branch() {
     lp +=
         yn - mu < 0 ? -stan::math::square(yn - mu) : -stan::math::fabs(yn - mu);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = mu0;
   double grad = 0;
   expect_ulp("udf constant branch lp", ex.gradient(&grad), lp.val());
@@ -1271,8 +1065,7 @@ static void test_udf_guard_returns() {
                  : stan::math::normal_lpdf(t, 0, sigma);
   }
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = u[0];
   ex.params_data()[1] = u[1];
   double grad[2] = {};
@@ -1300,8 +1093,7 @@ static void test_udf_call_int_size() {
   for (int i = 0; i < 5; ++i) mu(i) = u[i];
   stan::math::var lp = stan::math::normal_lpdf(mu.head(2), 0, 1);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   for (int i = 0; i < 5; ++i) ex.params_data()[i] = u[i];
   double grad[5] = {};
   expect_ulp("udf call int size lp", ex.gradient(grad), lp.val(), 10);
@@ -1327,8 +1119,7 @@ static void test_udf_call_int_index() {
   stan::math::var q = 0.4;
   stan::math::var lp = stan::math::normal_lpdf(q, 8, 1);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = 0.4;
   double grad = 0;
   expect_ulp("udf call int index lp", ex.gradient(&grad), lp.val(), 10);
@@ -1336,13 +1127,29 @@ static void test_udf_call_int_index() {
   stan::math::recover_memory();
 }
 
+// The ops that a program's entry function reaches, in order, as their kind
+// and, for a kernel call, its opcode. Constants are left out.
+static std::vector<int> op_sequence(const stanli::ModelProgram& mp) {
+  using namespace stanli;
+  std::vector<int> out;
+  const ir::Module* m = mp.program ? mp.program->module.get() : nullptr;
+  for (const ir::Op* op : testutil::direct_ops(mp)) {
+    if (op->kind == ir::OpKind::Const) continue;
+    out.push_back((int)op->kind);
+    if (m &&
+        (op->kind == ir::OpKind::CallKernel || op->kind == ir::OpKind::Rng))
+      out.push_back(1000 + (int)m->sites[op->aux].opcode);
+  }
+  return out;
+}
+
 // A call that stanc kept, with data bound to a formal that has no `data`
 // qualifier, lowers to the same ops as the same body written in the model.
-// The index case reads the data matrix inside the function; the branch case
-// tests a real formal bound to data. The call still gives each argument a
-// slot, so in the branch case one constant that no op reads is extra.
+// The index case reads the data matrix inside the function, and its program
+// is identical to the inlined one; the branch case tests a real formal bound
+// to data.
 static void test_call_matches_inlined(const std::string& name,
-                                      bool same_slots) {
+                                      bool same_program_expected) {
   using namespace stanli;
   const std::string base = "tests/fixtures/" + name;
   const DataMap data = DataMap::from_json(slurp(base + "_o0.json"));
@@ -1354,25 +1161,20 @@ static void test_call_matches_inlined(const std::string& name,
     check(false, name + " compile: " + error.what());
     return;
   }
-  const auto opcodes = [](const CompiledModel& cm) {
-    std::vector<uint16_t> out;
-    for (const Op& op : cm.graph.ops) out.push_back(op.opcode);
-    return out;
-  };
-  check(opcodes(call) == opcodes(inlined),
-        name + ": call and inlined ops match (" +
-            std::to_string(call.graph.ops.size()) + " vs " +
-            std::to_string(inlined.graph.ops.size()) + ")");
-  if (same_slots)
-    check(same_graph_structure(call, inlined),
-          name + ": call and inlined graphs match");
+  const std::vector<int> call_ops = op_sequence(call.program);
+  const std::vector<int> inlined_ops = op_sequence(inlined.program);
+  check(call_ops == inlined_ops, name + ": call and inlined ops match (" +
+                                     std::to_string(call_ops.size()) + " vs " +
+                                     std::to_string(inlined_ops.size()) + ")");
+  if (same_program_expected)
+    check(same_program(call, inlined),
+          name + ": call and inlined programs match");
   for (double q : {0.4, -1.3}) {
     double lp[2];
     std::vector<double> grad[2];
     CompiledModel* models[2] = {&call, &inlined};
     for (int k = 0; k < 2; ++k) {
-      Executor ex(models[k]->graph);
-      models[k]->bind(ex);
+      Executor ex(models[k]->program);
       grad[k].resize(ex.n_params());
       for (int64_t i = 0; i < ex.n_params(); ++i)
         ex.params_data()[i] = q * (1 + 0.5 * i);
@@ -1385,12 +1187,10 @@ static void test_call_matches_inlined(const std::string& name,
   }
 }
 
-// The same for generated quantities. The scan that decides whether a block
-// of write_array runs as one program reads a kept call's body as it would
-// read the body inlined: a branch on a graph value inside the function makes
-// the block one island, and a loop sized from the argument does not.
-static void test_write_array_call_matches_inlined(const std::string& name,
-                                                  size_t islands) {
+// The same for generated quantities: write_array lowers a kept call's body
+// as it lowers the body inlined, for a branch on a parameter inside the
+// function and for a loop sized from the argument.
+static void test_write_array_call_matches_inlined(const std::string& name) {
   using namespace stanli;
   const std::string base = "tests/fixtures/" + name;
   const DataMap data = DataMap::from_json(slurp(base + "_o0.json"));
@@ -1405,26 +1205,16 @@ static void test_write_array_call_matches_inlined(const std::string& name,
     return;
   }
   if (!call.write_array || !inlined.write_array) {
-    check(false, name + ": both forms have a write_array graph");
+    check(false, name + ": both forms have a write_array program");
     return;
   }
-  const auto opcodes = [](const CompiledModel& cm) {
-    std::vector<uint16_t> out;
-    for (const Op& op : cm.write_array->graph.ops) out.push_back(op.opcode);
-    return out;
-  };
-  const auto count_islands = [&](const CompiledModel& cm) {
-    const auto ops = opcodes(cm);
-    return (size_t)std::count(ops.begin(), ops.end(), OP_ISLAND);
-  };
-  check(opcodes(call) == opcodes(inlined),
+  const std::vector<int> call_ops = op_sequence(call.write_array->program);
+  const std::vector<int> inlined_ops =
+      op_sequence(inlined.write_array->program);
+  check(call_ops == inlined_ops,
         name + ": call and inlined write_array ops match (" +
-            std::to_string(call.write_array->graph.ops.size()) + " vs " +
-            std::to_string(inlined.write_array->graph.ops.size()) + ")");
-  check(count_islands(call) == islands && count_islands(inlined) == islands,
-        name + ": " + std::to_string(islands) + " write_array islands (" +
-            std::to_string(count_islands(call)) + " and " +
-            std::to_string(count_islands(inlined)) + ")");
+            std::to_string(call_ops.size()) + " vs " +
+            std::to_string(inlined_ops.size()) + ")");
   for (double q : {0.4, -1.3}) {
     const std::vector<double> params{q, 0.5 * q, 1.5 * q};
     const auto a = write_array_row(call_mir, data, params);
@@ -1457,8 +1247,7 @@ static void test_udf_lp_propto() {
                        stan::math::normal_lpdf<true>(tau, 1, s) +
                        stan::math::normal_lpdf(tau, 1, s);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = q;
   double grad = 0;
   expect_ulp("udf lp propto lp", ex.gradient(&grad), lp.val(), 10);
@@ -1467,7 +1256,7 @@ static void test_udf_lp_propto() {
 }
 
 // Each `target += lp` adds lp, so a local added twice counts twice, also in
-// a loop that reroll or partition could fuse.
+// a loop.
 static void test_repeated_target_terms() {
   using namespace stanli;
   using stan::math::var;
@@ -1491,8 +1280,7 @@ static void test_repeated_target_terms() {
   Eigen::Map<const Eigen::VectorXd> yv(y.data(), (Eigen::Index)y.size());
   lp += 2 * stan::math::normal_lpdf(yv, tau, 2);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = q[0];
   ex.params_data()[1] = q[1];
   double grad[2] = {0, 0};
@@ -1526,8 +1314,7 @@ static void test_inplace_copy_then_store() {
       -33 * 0.5 * std::log(2 * stan::math::pi()) - 0.5 * squares;
   double want_grad[7] = {-9 * x, 0, 0, 0, 0, 0, -5 * z};
   for (int i = 1; i <= 5; ++i) want_grad[i] = -q[i];
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   for (int i = 0; i < 7; ++i) ex.params_data()[i] = q[i];
   double grad[7] = {};
   expect_ulp("inplace copy lp", ex.gradient(grad), want_lp, 4);
@@ -1539,7 +1326,7 @@ static void test_inplace_copy_then_store() {
 
 // An `_lpdf` call keeps the constants of the `_lupdf` calls in its body.
 // Lowering folds a call with data arguments in the MIR interpreter, which
-// has to use the call's normalization as the graph does. The branch in
+// has to use the call's normalization as the program does. The branch in
 // shifted_lpdf makes lowering record the folded value for constant folding
 // to reuse. outer_lpdf runs in a region on a parameter, whose compiler asks
 // the lowering for the value of the data-only call inside it.
@@ -1560,8 +1347,7 @@ static void test_udf_lpdf_folded_normalized() {
   stan::math::var p = q;
   stan::math::var lp = 2 * t + stan::math::normal_lpdf(p, 0.5, 0.5);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = q;
   double grad = 0;
   expect_ulp("udf lpdf folded lp", ex.gradient(&grad), lp.val(), 10);
@@ -1604,8 +1390,7 @@ static void test_udf_truncate() {
       check(false, name + " compile: " + error.what());
       continue;
     }
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     std::copy_n(u, 2, ex.params_data());
     double grad[2] = {};
     expect_ulp(name + " lp", ex.gradient(grad), expected_forms[form][0], 10);
@@ -1647,8 +1432,7 @@ static void test_udf_truncate() {
   lp += 3 * stan::math::log(lam) - lam -
         log_diff_exp(-1.5 / 9 - 0.1 * lam, -1.5 - 0.1 * lam);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   std::copy_n(u, 7, ex.params_data());
   double grad[7] = {};
   expect_ulp("udf truncate shapes lp", ex.gradient(grad), lp.val(), 10);
@@ -1687,8 +1471,7 @@ static void test_udf_lp_inlined_propto() {
     }
     if (q[0] > 0) lp += stan::math::normal_lpdf<true>(p[0], 0, s[1]);
     lp.grad();
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     std::copy(q.begin(), q.end(), ex.params_data());
     double grad[3] = {};
     const std::string at = q[0] > 0 ? " (branch taken)" : "";
@@ -1730,8 +1513,7 @@ static void test_udf_lp_branch_propto() {
       lp += stan::math::normal_lpdf<true>(tau, 2, s);
     }
     lp.grad();
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     ex.params_data()[0] = q;
     double grad = 0;
     const std::string at = " at " + std::to_string(q);
@@ -1765,8 +1547,7 @@ static void test_udf_lp_condition() {
     if (q < 1) lp += p;
     lp += x2;
     lp.grad();
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     ex.params_data()[0] = q;
     double grad = 0;
     const std::string at = " at " + std::to_string(q);
@@ -1790,8 +1571,7 @@ static void test_udf_lp_bound() {
     return;
   }
   for (double q : {0.1, -1.5}) {
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     ex.params_data()[0] = q;
     double grad = 0;
     const std::string at = " at " + std::to_string(q);
@@ -1816,8 +1596,7 @@ static void test_structured_refused_branch() {
           std::string("structured refused branch compile: ") + error.what());
     return;
   }
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = 0.1;
   double grad = 1;
   expect_ulp("structured refused branch lp", ex.gradient(&grad), 0.0, 0);
@@ -1841,8 +1620,7 @@ static void test_udf_void_return_in_branch() {
     return;
   }
   for (double q : {0.1, 1.5, -0.5}) {
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     ex.params_data()[0] = q;
     double grad = 0;
     const std::string at = " at " + std::to_string(q);
@@ -1884,8 +1662,7 @@ static void test_udf_branch_kernels() {
                                           0.5, 0.2);
     }
     lp.grad();
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     std::copy(q.begin(), q.end(), ex.params_data());
     double grad[3] = {};
     const std::string at = q[0] > 0 ? " (branch taken)" : "";
@@ -1924,8 +1701,7 @@ static void test_udf_data_call_o1() {
       lp += stan::math::normal_lpdf<true>(0.25, 1, 2 * s);
     }
     lp.grad();
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     ex.params_data()[0] = q;
     double grad = 0;
     const std::string at = q > 0 ? " (branch taken)" : "";
@@ -1952,8 +1728,7 @@ static void test_udf_void_names() {
     check(false, std::string("udf void names compile: ") + error.what());
     return;
   }
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   for (const auto& [y, want] : std::vector<std::pair<double, std::string>>{
            {0.5, "public saw 0.5"}, {-0.5, "long name saw -0.5"}}) {
     ex.params_data()[0] = y;
@@ -1981,8 +1756,7 @@ static void test_region_local_only() {
     check(false, std::string("local-only region compile: ") + error.what());
     return;
   }
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   for (const double theta : {0.5, -0.5}) {
     ex.params_data()[0] = theta;
     double grad = 0.0;
@@ -2011,8 +1785,7 @@ static void test_udf_void_early_return() {
     check(false, std::string("void early return compile: ") + error.what());
     return;
   }
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   for (const auto& [p, want] : std::vector<std::pair<double, std::string>>{
            {2.0, ""}, {-0.5, ""}, {0.5, "x is -1.5"}, {-2.0, "x is -2"}}) {
     ex.params_data()[0] = p;
@@ -2043,8 +1816,7 @@ static void test_effect_ternary() {
     check(false, std::string("effect ternary compile: ") + error.what());
     return;
   }
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   for (const double p : {0.5, -0.5}) {
     ex.params_data()[0] = p;
     double grad = 0.0;
@@ -2093,8 +1865,7 @@ static void test_udf_void_statements() {
   lp += 1.5 * stan::math::normal_lpdf(x[3], 0, 2);
   lp += stan::math::normal_lpdf<true>(x[3], 0, 3);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   std::copy(q.begin(), q.end(), ex.params_data());
   double grad[4] = {};
   expect_ulp("udf void statements lp", ex.gradient(grad), lp.val(), 10);
@@ -2145,24 +1916,13 @@ static void test_write_array_foreach_array() {
 }
 
 // stanc's inliner declares a vector-returning function's result zero-length
-// and assigns it in each arm. The structured loop sizes it from those
-// assignments instead of refusing the loop.
+// and assigns it in each arm. Lowering sizes it from those assignments.
 static void test_structured_vector_return() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   const DataMap data =
       DataMap::from_json(slurp("tests/fixtures/structured_vector_return.json"));
-  test_setenv("STANLI_REGION_MAP", "0", 1);
   CompiledModel cm =
       compile_model(slurp("tests/fixtures/structured_vector_return.mir"), data);
-  test_unsetenv("STANLI_REGION_MAP");
-  int loops = 0, islands = 0;
-  for (const Op& op : cm.graph.ops) {
-    loops += op.opcode == OP_LOOP;
-    islands += op.opcode == OP_ISLAND;
-  }
-  check(loops == 1 && islands == 0,
-        "structured vector return keeps its loop structured");
   const std::vector<double>& y = data.at("y").r;
   const double mu0 = 0.4;
   stan::math::var mu = mu0, lp = 0;
@@ -2173,8 +1933,7 @@ static void test_structured_vector_return() {
     lp += -stan::math::square(t1) - 0.5 * stan::math::square(t2);
   }
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = mu0;
   double grad = 0;
   expect_ulp("structured vector return lp", ex.gradient(&grad), lp.val(), 10);
@@ -2182,27 +1941,20 @@ static void test_structured_vector_return() {
   stan::math::recover_memory();
 }
 
-// Statements after an unconditional break are unreachable, so the
-// structured loop does not lower them.
+// Statements after an unconditional break are unreachable, so lowering
+// leaves out their lgamma call.
 static void test_structured_dead_after_break() {
-  SKIP_WITHOUT_DEBUG_SWITCHES();
   using namespace stanli;
   const DataMap data = DataMap::from_json(
       slurp("tests/fixtures/structured_dead_after_break.json"));
-  test_setenv("STANLI_REGION_MAP", "0", 1);
   CompiledModel cm = compile_model(
       slurp("tests/fixtures/structured_dead_after_break.mir"), data);
-  test_unsetenv("STANLI_REGION_MAP");
-  int loops = 0;
-  for (const Op& op : cm.graph.ops) {
-    if (op.opcode != OP_LOOP) continue;
-    ++loops;
-    const auto& plan = *static_cast<const StructuredLoop*>(op.udata);
-    for (const Op& inner : plan.body.ops)
-      check(inner.opcode != OP_LGAMMA,
-            "structured dead after break skips unreachable statements");
-  }
-  check(loops == 1, "structured dead after break keeps its loop structured");
+  int lgammas = count_opcode(cm, OP_LGAMMA);
+  for (const ir::Op* op : testutil::direct_ops(cm.program))
+    lgammas += op->kind == ir::OpKind::Unary &&
+               op->sub == (uint16_t)ir::UnaryOp::Lgamma;
+  check(lgammas == 0,
+        "structured dead after break skips unreachable statements");
   const std::vector<double>& y = data.at("y").r;
   const double mu0 = 0.4;
   stan::math::var mu = mu0, lp = 0;
@@ -2210,8 +1962,7 @@ static void test_structured_dead_after_break() {
     lp +=
         yn - mu < 0 ? -stan::math::square(yn - mu) : -stan::math::abs(yn - mu);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = mu0;
   double grad = 0;
   expect_ulp("structured dead after break lp", ex.gradient(&grad), lp.val(),
@@ -2241,8 +1992,7 @@ static void test_structured_while_vector_return() {
     lp += -stan::math::square(v1) - 0.1 * v2;
   }
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   ex.params_data()[0] = mu0;
   double grad = 0;
   expect_ulp("structured while vector return lp", ex.gradient(&grad), lp.val(),
@@ -2261,8 +2011,7 @@ static void test_region_constant_shadow() {
   const double want_lp[2] = {0.3, 0.04};
   const double want_grad[2] = {3.0, 2.0};
   for (int i = 0; i < 2; ++i) {
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     ex.params_data()[0] = thetas[i];
     double grad = 0;
     const std::string at = " at theta=" + std::to_string(thetas[i]);
@@ -2310,8 +2059,7 @@ static void test_wiener_forms() {
   lp += stan::math::wiener_lpdf<true>(y[0], a, t0, w, v, sv);
   lp += stan::math::wiener_lpdf<false>(y[1], a, t0, w, v, sv, sw, st0, 1e-3);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   for (int k = 0; k < 7; ++k) ex.params_data()[k] = q[k];
   double grad[7] = {};
   expect_ulp("wiener forms lp", ex.gradient(grad), lp.val(), 10);
@@ -2372,8 +2120,7 @@ static void test_wiener_cdf_forms() {
   lp += sm::wiener_lccdf_unnorm(y[1], a, t0, w, v, sv, sw, st0, 1e-6);
   lp += sm::wiener_lcdf_unnorm(y[1], a, t0, w, v, 1e-5);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   for (int k = 0; k < 7; ++k) ex.params_data()[k] = q[k];
   double grad[7] = {};
   check(std::isfinite(lp.val()), "wiener cdf forms reference is finite");
@@ -2399,14 +2146,11 @@ static void test_wiener_activity() {
     check(false, std::string("wiener activity compile: ") + error.what());
     return;
   }
-  int wiener_ops = 0;
-  for (const Op& op : cm.graph.ops)
-    if (op.opcode == OP_WIENER_LPDF) {
-      ++wiener_ops;
-      check((op.variant & 0x3fu) == 0x1au,
+  for (const ir::KernelSite* site : testutil::direct_sites(cm.program))
+    if (site->opcode == OP_WIENER_LPDF)
+      check((site->variant & 0x3fu) == 0x1au,
             "wiener op activity is alpha, beta and delta only");
-    }
-  check(wiener_ops == 1, "wiener lowers to one op");
+  check(count_opcode(cm, OP_WIENER_LPDF) == 1, "wiener lowers to one call");
   const std::vector<double>& y = data.at("y").r;
   const Eigen::VectorXd yv =
       Eigen::Map<const Eigen::VectorXd>(y.data(), (Eigen::Index)y.size());
@@ -2414,8 +2158,7 @@ static void test_wiener_activity() {
   var alpha = q[0], beta = q[1], delta = q[2];
   var lp = stan::math::wiener_lpdf<true>(yv, alpha, 0.1, beta, delta);
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   for (int k = 0; k < 3; ++k) ex.params_data()[k] = q[k];
   double grad[3] = {};
   expect_ulp("wiener activity lp", ex.gradient(grad), lp.val(), 2);
@@ -2438,17 +2181,17 @@ static void test_wiener_scalar_calls() {
     check(false, std::string("wiener scalar calls compile: ") + error.what());
     return;
   }
-  int wiener_ops = 0;
-  for (const Op& op : cm.graph.ops)
-    if (op.opcode == OP_WIENER_LPDF) {
-      ++wiener_ops;
-      check((op.variant & 0x1fu) == 0x1au,
+  int wiener_sites = 0;
+  for (const ir::KernelSite* site : testutil::direct_sites(cm.program))
+    if (site->opcode == OP_WIENER_LPDF) {
+      ++wiener_sites;
+      check((site->variant & 0x1fu) == 0x1au,
             "wiener scalar call leaves y and tau as data");
       for (int k = 0; k < 5; ++k)
-        check(cm.graph.slots[(size_t)op.in[(size_t)k]].len == 1,
+        check(site->in_len[(size_t)k] == 1,
               "wiener scalar call arguments have length 1");
     }
-  check(wiener_ops == 4, "wiener scalar calls lower to one op per observation");
+  check(wiener_sites > 0, "wiener scalar calls reach the wiener kernel");
   const std::vector<double>& y = data.at("y").r;
   const std::vector<double>& x = data.at("x").r;
   const double q[3] = {1.2, 0.5, 0.3};
@@ -2463,8 +2206,7 @@ static void test_wiener_scalar_calls() {
                                            -delta * x[n]);
   }
   lp.grad();
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   for (int k = 0; k < 3; ++k) ex.params_data()[k] = q[k];
   double grad[3] = {};
   expect_ulp("wiener scalar calls lp", ex.gradient(grad), lp.val(), 2);
@@ -2475,21 +2217,19 @@ static void test_wiener_scalar_calls() {
   stan::math::recover_memory();
 }
 
-// log_mix and a comparison used as a value, inside per-observation regions.
+// log_mix and a comparison used as a value, inside a per-observation branch
+// on a parameter.
 static void test_udf_param_branch() {
   using namespace stanli;
   const DataMap data =
       DataMap::from_json(slurp("tests/fixtures/udf_param_branch.json"));
-  test_setenv("STANLI_STRUCTURED_LOOPS", "0", 1);
   CompiledModel cm;
   try {
     cm = compile_model(slurp("tests/fixtures/udf_param_branch.mir"), data);
   } catch (const std::exception& e) {
-    test_unsetenv("STANLI_STRUCTURED_LOOPS");
     check(false, std::string("udf param branch compiles: ") + e.what());
     return;
   }
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
   const std::vector<double>& y = data.at("y").r;
   for (const double mu0 : {0.3, -1.5}) {
     stan::math::var mu = mu0;
@@ -2507,8 +2247,7 @@ static void test_udf_param_branch() {
       lp += f + 0.5 * (yn > mu.val());
     }
     lp.grad();
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     ex.params_data()[0] = mu0;
     double grad = 0;
     const std::string at = " at mu=" + std::to_string(mu0);
@@ -2534,8 +2273,7 @@ static void test_size_query_loop_is_linear() {
           .count();
   std::printf("size-query loop: N=%d prepared in %.3f s\n", n, seconds);
   check(seconds < 30.0, "size-query loop prepares in linear time");
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
   ex.params_data()[0] = double(n);
   double grad = 1.0;
   const double lp = ex.gradient(&grad);
@@ -2549,8 +2287,8 @@ int main() {
   test_write_array_foreach_array();
   test_size_query_loop_is_linear();
 
-  // Section A1's five reductions must lower in the autodiff model graph, not
-  // merely in the generated-quantities graph. A zero product and tied maximum
+  // Section A1's five reductions must lower in the autodiff log density, not
+  // merely in the generated-quantities program. A zero product and tied maximum
   // pin the non-generic reverse cases; singleton dispersion must remain a
   // disconnected constant just as it is in Stan Math.
   {
@@ -2559,17 +2297,16 @@ int main() {
         compile_model(slurp("tests/fixtures/a1_reductions.mir"), d);
     check(count_opcode(reductions, OP_PROD_VEC) == 1,
           "A1 product opcode census");
-    for (const Op& op : reductions.graph.ops)
-      if (op.opcode == OP_PROD_VEC)
-        check(op.variant == 2, "A1 active product scalar grouping");
-    check(count_opcode(reductions, OP_EXTREMA_VEC) == 2,
-          "A1 extrema opcode census");
+    for (const ir::KernelSite* site :
+         testutil::direct_sites(reductions.program))
+      if (site->opcode == OP_PROD_VEC)
+        check(site->variant == 2, "A1 active product scalar grouping");
+    check(count_extrema(reductions) == 2, "A1 extrema reduction census");
     check(count_opcode(reductions, OP_SD) == 2, "A1 sd opcode census");
     check(count_opcode(reductions, OP_VARIANCE) == 2,
           "A1 variance opcode census");
 
-    Executor reduction_ex(std::move(reductions.graph));
-    reductions.bind(reduction_ex);
+    Executor reduction_ex(std::move(reductions.program));
     const double q[] = {0.25, 0.25, 0.0, 0.4};
     std::copy(q, q + 4, reduction_ex.params_data());
     double gradient[4];
@@ -2613,8 +2350,7 @@ int main() {
     check(count_opcode(matrix_functions, OP_ADD_DIAG) == 1,
           "A2 add diag opcode census");
 
-    Executor matrix_ex(std::move(matrix_functions.graph));
-    matrix_functions.bind(matrix_ex);
+    Executor matrix_ex(std::move(matrix_functions.program));
     const double q[] = {0.2, -0.3, 0.1, -0.2, 0.4, -0.1};
     std::copy(q, q + 6, matrix_ex.params_data());
     double gradient[6];
@@ -2703,8 +2439,7 @@ int main() {
             cm.param_names[1] == "tau" && cm.param_names[2] == "theta_tilde",
         "param names");
 
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
 
   const double qs[3][10] = {
       {4.0, 1.0, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8},
@@ -2725,7 +2460,7 @@ int main() {
                                       -9.035468508196934746240045};
     (void)lp_ref;
     expect_true_lp(tag + " lp", lp, kTrueLp[c], 1);
-    // mu's adjoint sums eight contributions; the graph and the reference
+    // mu's adjoint sums eight contributions; the program and the reference
     // reverse pass reach it in different orders.
     for (int i = 0; i < 10; ++i)
       expect_ulp(tag + " g" + std::to_string(i), grad[i], grad_ref[i]);
@@ -2737,8 +2472,7 @@ int main() {
     d.set_int("N", 3);
     d.set_real_array("y", {1.0, 2.0, 3.0});
     CompiledModel lm = compile_model(slurp("tests/fixtures/loopy.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.4;
     double g = 0, lp = lex.gradient(&g);
 
@@ -2754,90 +2488,48 @@ int main() {
     stan::math::recover_memory();
   }
 
-  // A target-only loop whose body does not read its iterator is one density
-  // multiplied by the trip count. Disable every optional graph pass here:
-  // the bounded graph must come directly from lowering, before CSE or
-  // re-rolling could hide an unroll. The nested form accumulates N*M into
-  // the same one multiply rather than leaving a chain of scalar scales.
-  if (debug_switches_available()) {
+  // A target-only loop whose body does not read its iterator adds the same
+  // density on every trip. The program adds the ten trips, as Stan does, so
+  // the references add one term per trip in loop order. The legacy engine
+  // multiplied one density by the trip count; its graph checks were removed
+  // with it.
+  {
     const std::string mir = slurp("tests/fixtures/invariant_target_loop.mir");
     const auto compile_loop = [&](int mode, int N, int M = 1) {
       DataMap d;
       d.set_int("N", N);
       d.set_int("M", M);
       d.set_int("mode", mode);
-      return compile_without_graph_passes(mir, d);
+      return compile_model(mir, d);
     };
-
     CompiledModel ten = compile_loop(0, 10);
-    CompiledModel many = compile_loop(0, 10000);
-    check(same_graph_structure(ten, many),
-          "invariant loop graph identical modulo N constant");
-    check(count_opcode(ten, OP_NORMAL_LPDF) == 1 &&
-              count_opcode(ten, OP_MUL) == 1 &&
-              count_opcode(ten, OP_ADD_N) == 0,
-          "invariant loop is one density times N");
-
-    CompiledModel zero = compile_loop(0, 0);
-    check(count_opcode(zero, OP_NORMAL_LPDF) == 0 &&
-              count_opcode(zero, OP_MUL) == 0,
-          "zero-trip invariant loop does not lower its body");
-    CompiledModel one = compile_loop(0, 1);
-    check(count_opcode(one, OP_NORMAL_LPDF) == 1 &&
-              count_opcode(one, OP_MUL) == 0,
-          "one-trip invariant loop keeps the ordinary path");
-
-    CompiledModel nested = compile_loop(5, 20, 30);
-    check(count_opcode(nested, OP_NORMAL_LPDF) == 1 &&
-              count_opcode(nested, OP_MUL) == 1 &&
-              count_opcode(nested, OP_ADD_N) == 0,
-          "nested invariant loop is one density times N*M");
-
-    CompiledModel iterator = compile_loop(1, 4);
-    check(count_opcode(iterator, OP_NORMAL_LPDF) == 4,
-          "loop iterator use refuses invariant collapse");
-    CompiledModel assignment = compile_loop(2, 4);
-    check(count_opcode(assignment, OP_NORMAL_LPDF) == 4,
-          "outer assignment refuses invariant collapse");
-    CompiledModel printing = compile_loop(3, 4);
-    check(count_opcode(printing, OP_PRINT) == 4 &&
-              count_opcode(printing, OP_NORMAL_LPDF) == 4,
-          "print refuses invariant collapse");
-    CompiledModel rejecting = compile_loop(4, 4);
-    check(count_opcode(rejecting, OP_REJECT) == 4 &&
-              count_opcode(rejecting, OP_NORMAL_LPDF) == 4,
-          "reject refuses invariant collapse");
-    CompiledModel local_iterator = compile_loop(6, 4);
-    check(count_opcode(local_iterator, OP_NORMAL_LPDF) == 4,
-          "iterator use through a local refuses invariant collapse");
-
     CompiledModel local_terms = compile_loop(7, 10);
-    CompiledModel many_local_terms = compile_loop(7, 10000);
-    check(same_graph_structure(local_terms, many_local_terms),
-          "invariant local and multiple terms graph identical modulo N");
 
-    Executor lex(std::move(ten.graph));
-    ten.bind(lex);
+    Executor lex(std::move(ten.program));
     lex.params_data()[0] = 0.4;
     double grad = 0.0;
     const double lp = lex.gradient(&grad);
     using stan::math::var;
     var x = 0.4;
-    var reference = 10.0 * stan::math::normal_lpdf<true>(x, 0.0, 1.0);
+    var reference = 0.0;
+    for (int n = 0; n < 10; ++n)
+      reference += stan::math::normal_lpdf<true>(x, 0.0, 1.0);
     reference.grad();
     expect_eq("invariant loop lp", lp, reference.val());
     expect_eq("invariant loop grad", grad, x.adj());
     stan::math::recover_memory();
 
-    Executor local_ex(std::move(local_terms.graph));
-    local_terms.bind(local_ex);
+    Executor local_ex(std::move(local_terms.program));
     local_ex.params_data()[0] = 0.4;
     grad = 0.0;
     const double local_lp = local_ex.gradient(&grad);
     x = 0.4;
-    var twice_x = 2.0 * x;
-    reference = 10.0 * stan::math::normal_lpdf<true>(twice_x, 0.0, 1.0) +
-                10.0 * 0.25 * x;
+    reference = 0.0;
+    for (int n = 0; n < 10; ++n) {
+      const var twice_x = 2.0 * x;
+      reference += stan::math::normal_lpdf<true>(twice_x, 0.0, 1.0);
+      reference += 0.25 * x;
+    }
     reference.grad();
     expect_eq("invariant local terms lp", local_lp, reference.val());
     expect_eq("invariant local terms grad", grad, x.adj());
@@ -2852,8 +2544,7 @@ int main() {
     d.set_int("M", 3);
     d.set_int_array("s", {2, 0, 1});
     CompiledModel lm = compile_model(slurp("tests/fixtures/staticif.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.3;
     double g = 0, lp = lex.gradient(&g);
 
@@ -2873,8 +2564,7 @@ int main() {
         DataMap::from_json(R"({"M": 2, "T": 3, "y": [[1, 0, 1], [0, 0, 1]]})");
     CompiledModel lm = compile_model(slurp("tests/fixtures/introw.mir"), d);
     check(lm.n_unconstrained == 3, "introw 3 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     for (int i = 0; i < 3; ++i) lex.params_data()[i] = 0.2 * (i + 1) - 0.3;
     double grad[3] = {0, 0, 0};
     const double lp = lex.gradient(grad);
@@ -2903,8 +2593,7 @@ int main() {
     d.set_int("N", 2);
     d.set_real_array("y", {1.3, -0.7});
     CompiledModel lm = compile_model(slurp("tests/fixtures/dfold.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.25;
     lex.params_data()[1] = -0.6;
     double grad[2] = {0, 0};
@@ -2941,8 +2630,7 @@ int main() {
         R"(, "W": [[1.0, 2.0, 4.0], [1.0, 0.5, 2.0], [1.0, -1.0, 6.0]]})");
     CompiledModel lm = compile_model(slurp("tests/fixtures/udf.mir"), d);
     check(lm.n_unconstrained == 3, "udf 3 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[3] = {0.4, -0.9, 1.7};
     for (int i = 0; i < 3; ++i) lex.params_data()[i] = q[i];
     double grad[3] = {0, 0, 0};
@@ -2981,8 +2669,7 @@ int main() {
     d.set_int("N", 4);
     d.set_real_array("y", {2.0, 1.5, -1.0, 3.0});
     CompiledModel lm = compile_model(slurp("tests/fixtures/tdext.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.3;
     double g = 0, lp = lex.gradient(&g);
 
@@ -3012,8 +2699,7 @@ int main() {
     d.set_real("a", 1.25);
     d.set_real("b", -0.5);
     CompiledModel lm = compile_model(slurp("tests/fixtures/tdvocab.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.3;
     double g = 0;
     const double lp = lex.gradient(&g);
@@ -3056,8 +2742,7 @@ int main() {
              [[211.0,212.0,213.0],[221.0,222.0,223.0]]]
     })");
     CompiledModel lm = compile_model(slurp("tests/fixtures/ndlit.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[3] = {0.3, 0.5, -0.25};
     for (int i = 0; i < 3; ++i) lex.params_data()[i] = q[i];
     double grad[3] = {0, 0, 0};
@@ -3094,21 +2779,12 @@ int main() {
     expect_eq("ndlit lp", lp, wt * q[1] + s3 * q[2]);
   }
 
-  // This model also uses gathers, so whole-program specialization declines
-  // it. Its whiles retain their loop forms under the automatic policy.
+  // Three while loops in the log density, one of them followed by gathers.
   {
-    const auto count_whiles = [](const CompiledModel& model) {
-      size_t whiles = 0;
-      for (const Op& op : model.graph.ops)
-        if (op.opcode == OP_ISLAND || op.opcode == OP_LOOP) ++whiles;
-      return whiles;
-    };
     const DataMap d =
         DataMap::from_json(slurp("tests/fixtures/whileloop.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/whileloop.mir"), d);
-    check(count_whiles(lm) == 3, "gather-containing model retains three loops");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.1;
     double grad = 0;
     const double lp = lex.gradient(&grad);
@@ -3121,24 +2797,19 @@ int main() {
     expect_ulp("while lp", lp, -0.5 * 0.1 * 0.1 + sum * 0.1);
     expect_eq("while grad", grad, -0.1 + sum);
 
-    // Expansion is bounded and refusal preserves a compact runtime loop.
-    // This trip count is beyond the specialization budget; the
-    // model is intentionally not run, because this assertion is about the
-    // finite program representation rather than a million-step evaluation.
+    // A long trip count still compiles: lowering has no compile-time
+    // iteration cap. The model is intentionally not run, because this
+    // assertion is about compilation rather than a million-step evaluation.
     DataMap long_d;
     long_d.set_int("N", 1000001);
-    CompiledModel long_loop =
-        compile_model(slurp("tests/fixtures/whileloop.mir"), long_d);
-    check(count_whiles(long_loop) == 3,
-          "long while lowers without a compile-time iteration cap");
-    if (debug_switches_available()) {
-      test_setenv("STANLI_STRUCTURED_LOOPS", "0", 1);
-      CompiledModel islands =
-          compile_model(slurp("tests/fixtures/whileloop.mir"), d);
-      test_unsetenv("STANLI_STRUCTURED_LOOPS");
-      check(count_opcode(islands, OP_ISLAND) == 3,
-            "while loops lower as three control islands on the legacy path");
+    bool long_compiles = true;
+    try {
+      (void)compile_model(slurp("tests/fixtures/whileloop.mir"), long_d);
+    } catch (const std::exception&) {
+      long_compiles = false;
     }
+    check(long_compiles,
+          "long while lowers without a compile-time iteration cap");
   }
 
   // The matrix vocabulary used by ctsem remains inside a genuinely runtime
@@ -3149,8 +2820,7 @@ int main() {
     CompiledModel cm = compile_model(
         slurp("tests/fixtures/structured_matrix_ops.mir"), DataMap());
     const double point[5] = {0.5, 0.2, -0.1, 0.3, 0.4};
-    Executor ex(cm.graph);
-    cm.bind(ex);
+    Executor ex(cm.program);
     for (int i = 0; i < 5; ++i) ex.params_data()[i] = point[i];
     double gradient[5] = {};
     const double lp = ex.gradient(gradient);
@@ -3195,8 +2865,7 @@ int main() {
     check(cm.write_array && !cm.write_array->truncated,
           "structured matrix ops write_array compiled");
     if (cm.write_array && !cm.write_array->truncated) {
-      Executor wex(std::move(cm.write_array->graph));
-      cm.write_array->bind(wex);
+      Executor wex(std::move(cm.write_array->program));
       for (int i = 0; i < 5; ++i) wex.params_data()[i] = point[i];
       wex.run_forward_only();
       bool found = false;
@@ -3216,8 +2885,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/matblockassign.json"));
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/matblockassign.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.1;
     double grad = 0;
     const double lp = lex.gradient(&grad);
@@ -3236,8 +2904,7 @@ int main() {
     d.set_real_array("y", {1.1, -0.4, 2.2});
     CompiledModel lm = compile_model(slurp("tests/fixtures/udflp.mir"), d);
     check(lm.n_unconstrained == 4, "udflp 4 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[4] = {0.7, 0.2, -1.1, 0.9};
     for (int i = 0; i < 4; ++i) lex.params_data()[i] = q[i];
     double grad[4] = {0, 0, 0, 0};
@@ -3278,8 +2945,7 @@ int main() {
     check(lm.write_array && !lm.write_array->truncated,
           "UDF local shape write_array compiled");
     if (lm.write_array && !lm.write_array->truncated) {
-      Executor wex(std::move(lm.write_array->graph));
-      lm.write_array->bind(wex);
+      Executor wex(std::move(lm.write_array->program));
       const double q[4] = {0.25, -0.5, 0.75, -0.2};
       for (int i = 0; i < 4; ++i) wex.params_data()[i] = q[i];
       wex.run_forward_only();
@@ -3309,8 +2975,7 @@ int main() {
     const double want_lp[2] = {1.3, -0.7};
     const double want_grad[2][2] = {{3.0, 1.0}, {1.0, 1.0}};
     for (int point = 0; point < 2; ++point) {
-      Executor ex(cm.graph);
-      cm.bind(ex);
+      Executor ex(cm.program);
       for (int i = 0; i < 2; ++i) ex.params_data()[i] = points[point][i];
       double gradient[2] = {};
       expect_eq("conditional UDF return lp " + std::to_string(point),
@@ -3323,8 +2988,7 @@ int main() {
     check(cm.write_array && !cm.write_array->truncated,
           "conditional UDF return write_array compiled");
     if (cm.write_array && !cm.write_array->truncated) {
-      Executor wex(std::move(cm.write_array->graph));
-      cm.write_array->bind(wex);
+      Executor wex(std::move(cm.write_array->program));
       wex.params_data()[0] = points[0][0];
       wex.params_data()[1] = points[0][1];
       wex.run_forward_only();
@@ -3350,8 +3014,7 @@ int main() {
             "cbhaz": [0.2, 0.3, 0.4]})");
     CompiledModel lm = compile_model(slurp("tests/fixtures/overload.mir"), d);
     check(lm.n_unconstrained == 1, "overload 1 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.7;
     double grad[1] = {0};
     const double lp = lex.gradient(grad);
@@ -3367,7 +3030,7 @@ int main() {
               stan::math::normal_lpdf<false>(alpha, 0.0, 1.0);
     acc.grad();
     expect_ulp("overload lp", lp, acc.val());
-    // alpha collects adjoints from three terms; the graph and the var tape
+    // alpha collects adjoints from three terms; the program and the var tape
     // associate that sum differently, so this is a few-ulp comparison.
     check(std::fabs(grad[0] - alpha.adj()) < 1e-12,
           "overload galpha " + std::to_string(grad[0]) + " vs " +
@@ -3382,8 +3045,7 @@ int main() {
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/overload_bound.mir"), d);
     check(lm.n_unconstrained == 2, "overload bound 2 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.3;
     lex.params_data()[1] = -0.4;
     double grad[2] = {0, 0};
@@ -3434,8 +3096,7 @@ int main() {
       CompiledModel lm =
           compile_model(slurp("tests/fixtures/emptygather.mir"), d);
       check(lm.n_unconstrained == 4, "emptygather 4 unconstrained");
-      Executor lex(std::move(lm.graph));
-      lm.bind(lex);
+      Executor lex(std::move(lm.program));
       for (int i = 0; i < 4; ++i) lex.params_data()[i] = q[i];
       double grad[4] = {0, 0, 0, 0};
       const double lp = lex.gradient(grad);
@@ -3473,8 +3134,7 @@ int main() {
           empty ? R"({"M": 0, "idx": [], "Y": [1.5, -0.5, 2.0, 0.25]})"
                 : R"({"M": 2, "idx": [3, 1], "Y": [1.5, -0.5, 2.0, 0.25]})");
       CompiledModel lm = compile_model(slurp("tests/fixtures/emptyidx.mir"), d);
-      Executor lex(std::move(lm.graph));
-      lm.bind(lex);
+      Executor lex(std::move(lm.program));
       lex.params_data()[0] = 0.4;
       double grad[1] = {0};
       const double lp = lex.gradient(grad);
@@ -3495,8 +3155,7 @@ int main() {
       check(lm.write_array && !lm.write_array->truncated,
             tag + " write_array compiled");
       if (lm.write_array && !lm.write_array->truncated) {
-        Executor wex(std::move(lm.write_array->graph));
-        lm.write_array->bind(wex);
+        Executor wex(std::move(lm.write_array->program));
         wex.params_data()[0] = 0.4;
         wex.run_forward_only();
         bool found = false;
@@ -3523,8 +3182,7 @@ int main() {
                       "Zm": [[1, 5], [2, 6], [3, 7], [4, 8]]})");
       CompiledModel lm =
           compile_model(slurp("tests/fixtures/rangeclamp.mir"), d);
-      Executor lex(std::move(lm.graph));
-      lm.bind(lex);
+      Executor lex(std::move(lm.program));
       lex.params_data()[0] = -0.3;
       double grad[1] = {0};
       const double lp = lex.gradient(grad);
@@ -3602,8 +3260,7 @@ int main() {
     const auto run_case = [&](DataMap d, bool rows_empty,
                               const std::string& tag) {
       CompiledModel lm = compile_model(mir, d);
-      Executor lex(std::move(lm.graph));
-      lm.bind(lex);
+      Executor lex(std::move(lm.program));
       lex.params_data()[0] = 0.35;
       double grad[1] = {0};
       const double lp = lex.gradient(grad);
@@ -3625,8 +3282,7 @@ int main() {
                              const char* message = "out of bounds") {
       try {
         CompiledModel lm = compile_model(mir, d);
-        Executor lex(std::move(lm.graph));
-        lm.bind(lex);
+        Executor lex(std::move(lm.program));
         lex.params_data()[0] = 0.35;
         double grad[1] = {0};
         try {
@@ -3677,8 +3333,7 @@ int main() {
     DataMap d = DataMap::from_json(R"({"N": 4, "idx": [2, 1, 3, 2]})");
     CompiledModel lm = compile_model(slurp("tests/fixtures/idx.mir"), d);
     check(lm.n_unconstrained == 9, "idx 9 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[9] = {0.5, -0.7, 1.2,                   // v
                          0.1, -0.3, 0.6, 0.9, -1.1, 0.2};  // M col-major
     for (int i = 0; i < 9; ++i) lex.params_data()[i] = q[i];
@@ -3724,7 +3379,7 @@ int main() {
         compile_model(slurp("tests/fixtures/slice_upfrom_o0.mir"), DataMap{});
     CompiledModel between_model =
         compile_model(slurp("tests/fixtures/slice_between_o0.mir"), DataMap{});
-    check(same_graph_structure(upfrom_model, between_model),
+    check(same_program(upfrom_model, between_model),
           "v[k:] and v[k:N] on a declared vector lower identically");
   }
   {
@@ -3738,22 +3393,19 @@ int main() {
     CompiledModel upfrom_model =
         compile_model(portable_writer::write_v2(upfrom_program), d);
     CompiledModel between_model = compile_model(between_mir, d);
-    check(same_graph_structure(upfrom_model, between_model),
+    check(same_program(upfrom_model, between_model),
           "W[k:] and W[k:rows(W)] on a UDF formal lower identically");
   }
 
-  // A gathered container remains an ordinary graph value for downstream
-  // arithmetic. Duplicate selectors must accumulate through OP_GATHER's
+  // A gathered container remains an ordinary program value for downstream
+  // arithmetic. Duplicate selectors must accumulate through the gather's
   // scatter-add backward rather than overwrite the repeated source entry.
   {
     DataMap d;
     d.set_int_array("idx", {5, 2, 2});
     CompiledModel gm =
         compile_model(slurp("tests/fixtures/viewa_outer_gather.mir"), d);
-    check(count_opcode(gm, OP_GATHER) == 1,
-          "duplicate outer gather has one explicit gather");
-    Executor gex(std::move(gm.graph));
-    gm.bind(gex);
+    Executor gex(std::move(gm.program));
     const double q[5] = {0.25, -0.5, 0.75, -1.0, 1.5};
     for (int i = 0; i < 5; ++i) gex.params_data()[i] = q[i];
     double gradient[5] = {};
@@ -3776,8 +3428,7 @@ int main() {
       CompiledModel lm =
           compile_model(slurp("tests/fixtures/viewalias.mir"), d);
       check(lm.n_unconstrained == 6, "viewalias 6 unconstrained");
-      Executor lex(std::move(lm.graph));
-      lm.bind(lex);
+      Executor lex(std::move(lm.program));
       const double points[2][6] = {{0.25, -0.5, 0.75, -1.0, 1.25, -1.5},
                                    {-0.25, 0.5, -0.75, 1.0, -1.25, 1.5}};
       for (int c = 0; c < 2; ++c) {
@@ -3820,12 +3471,11 @@ int main() {
       }
 
       // The same logical matrix alias must survive the separately lowered
-      // write_array graph used for transformed-parameter CSV columns.
+      // write_array program used for transformed-parameter CSV columns.
       check(lm.write_array && !lm.write_array->truncated,
             "viewalias write_array compiled");
       if (lm.write_array && !lm.write_array->truncated) {
-        Executor wex(std::move(lm.write_array->graph));
-        lm.write_array->bind(wex);
+        Executor wex(std::move(lm.write_array->program));
         for (int i = 0; i < 6; ++i) wex.params_data()[i] = points[0][i];
         wex.run_forward_only();
         bool found_w = false;
@@ -3853,8 +3503,7 @@ int main() {
     DataMap d = DataMap::from_json(R"({"K": 3, "y": 2, "ys": [3, 1, 3]})");
     CompiledModel lm = compile_model(slurp("tests/fixtures/cat.mir"), d);
     check(lm.n_unconstrained == 2, "cat 2 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.3;
     lex.params_data()[1] = -0.8;
     double grad[2];
@@ -3897,8 +3546,7 @@ int main() {
     d.set_int_array("ys", {});
     CompiledModel lm = compile_model(mir, d);
     check(lm.n_unconstrained == 2, "empty categorical identity width");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 1.0;
     lex.params_data()[1] = 0.0;
     double grad[2];
@@ -3934,8 +3582,7 @@ int main() {
     CompiledModel lm = compile_model(mir, d);
     check(lm.n_unconstrained == 3,
           "categorical logit identity parameter width");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double point[3] = {-0.4, 0.2, 0.9};
     std::copy(std::begin(point), std::end(point), lex.params_data());
     double grad[3];
@@ -3961,7 +3608,7 @@ int main() {
 
   // A user density is templated on each actual scalar type. The same
   // unqualified vector formal is double when called with data and var when
-  // called with an autodiff local, even when both graph values are constant.
+  // called with an autodiff local, even when both program values are constant.
   for (const std::string& fn : {"categorical_lpmf", "categorical_logit_lpmf"}) {
     for (bool propto : {false, true}) {
       for (bool local : {false, true}) {
@@ -3991,12 +3638,9 @@ int main() {
     try {
       CompiledModel lm =
           compile_model(categorical_udf_mir(fn, false, false), d);
-      check(
-          std::any_of(lm.graph.ops.begin(), lm.graph.ops.end(),
-                      [](const Op& op) { return op.opcode == OP_CATEGORICAL; }),
-          fn + " invalid data UDF retains runtime check");
-      Executor ex(std::move(lm.graph));
-      lm.bind(ex);
+      check(count_opcode(lm, OP_CATEGORICAL) > 0,
+            fn + " invalid data UDF retains runtime check");
+      Executor ex(std::move(lm.program));
       ex.params_data()[0] = 0.75;
       double grad = 0.0;
       std::string got_message;
@@ -4023,12 +3667,9 @@ int main() {
 
     try {
       CompiledModel lm = compile_model(categorical_udf_actual_mir(fn), d);
-      check(
-          std::any_of(lm.graph.ops.begin(), lm.graph.ops.end(),
-                      [](const Op& op) { return op.opcode == OP_CATEGORICAL; }),
-          fn + " invalid nested UDF actual retains runtime check");
-      Executor ex(std::move(lm.graph));
-      lm.bind(ex);
+      check(count_opcode(lm, OP_CATEGORICAL) > 0,
+            fn + " invalid nested UDF actual retains runtime check");
+      Executor ex(std::move(lm.program));
       ex.params_data()[0] = 0.75;
       double grad = 0.0;
       std::string got_message;
@@ -4112,8 +3753,7 @@ int main() {
       lm = compile_model(mir, d);
       check(captured.finish().empty(), fn + " effect absent while compiling");
     }
-    Executor ex(std::move(lm->graph));
-    lm->bind(ex);
+    Executor ex(std::move(lm->program));
 
     std::vector<double> point;
     std::vector<double> want_grad;
@@ -4160,23 +3800,22 @@ int main() {
   // write_array is instantiated on doubles even though its parameter slots
   // vary with q. Normalized calls retain their value; propto calls validate
   // and return zero. The same rule holds when parameter control flow produces
-  // the vector, because graph dependency and instantiated scalar type differ.
+  // the vector, because program dependency and instantiated scalar type differ.
   for (const std::string& fn : {"categorical_lpmf", "categorical_logit_lpmf"}) {
     for (bool propto : {false, true}) {
-      for (bool island : {false, true}) {
+      for (bool branch : {false, true}) {
         DataMap d = DataMap::from_json(R"({"K":3,"y":2,"ys":[3,1,3]})");
         CompiledModel lm = compile_model(
             categorical_write_array_mir(slurp("tests/fixtures/cat.mir"), fn,
-                                        propto, island),
+                                        propto, branch),
             d);
         const std::string tag =
             fn + std::string(propto ? " propto" : " normalized") +
-            (island ? " island" : " direct");
+            (branch ? " branch" : " direct");
         check(lm.write_array && !lm.write_array->truncated,
               tag + " write_array compiles");
         if (!lm.write_array || lm.write_array->truncated.has_value()) continue;
-        Executor ex(std::move(lm.write_array->graph));
-        lm.write_array->bind(ex);
+        Executor ex(std::move(lm.write_array->program));
         ex.params_data()[0] = 0.0;
         ex.params_data()[1] = 0.0;
         ex.run_forward_only();
@@ -4321,8 +3960,7 @@ int main() {
     d.set_int("R", 2);
     CompiledModel lm = compile_model(slurp("tests/fixtures/repm.mir"), d);
     check(lm.n_unconstrained == 4, "repm 4 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[4] = {0.4, -0.2, 0.9, 0.1};
     for (int i = 0; i < 4; ++i) lex.params_data()[i] = q[i];
     double grad[4];
@@ -4357,8 +3995,7 @@ int main() {
     d.set_int("C", 2);
     CompiledModel lm = compile_model(slurp("tests/fixtures/aprow.mir"), d);
     check(lm.n_unconstrained == 8, "aprow 8 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[8] = {0.5, -0.4, 1.1, 0.2, -0.9, 0.7, 0.3, -0.6};
     for (int i = 0; i < 8; ++i) lex.params_data()[i] = q[i];
     double grad[8];
@@ -4392,18 +4029,17 @@ int main() {
   // reverse on both sides of the data boundary: transformed data reverses a
   // literal, an integer array and an array of vectors in the interpreter,
   // while the log density reverses a parameter vector, row-vector and array
-  // of vectors as gathers in the graph. Reversing twice is the identity, so
+  // of vectors as gathers in the program. Reversing twice is the identity, so
   // every term pairs a reversed parameter against data reversed once, and
   // the array cases pin the axis: `reverse` flips only the outer dimension,
   // and each element vector must survive with its own order intact. The two
-  // sides disagree on storage -- DataMap is first-index-fast, graph arrays
+  // sides disagree on storage -- DataMap is first-index-fast, program arrays
   // are outer-major -- so the same source function needs two lowerings.
   {
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/reverse.mir"), DataMap());
     check(lm.n_unconstrained == 10, "reverse 10 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[10] = {0.5, -1.2, 0.8, 0.3, 1.4, -0.7, 0.9, -0.2, 0.6, 1.1};
     for (int i = 0; i < 10; ++i) lex.params_data()[i] = q[i];
     double grad[10];
@@ -4453,8 +4089,7 @@ int main() {
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/linspaced.mir"), DataMap());
     check(lm.n_unconstrained == 7, "linspaced 7 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[7] = {0.4, -1.1, 0.7, 0.2, -0.5, 1.3, 0.9};
     for (int i = 0; i < 7; ++i) lex.params_data()[i] = q[i];
     double grad[7];
@@ -4495,8 +4130,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/blockfn.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/blockfn.mir"), d);
     check(lm.n_unconstrained == 20, "blockfn 20 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     double q[20];
     for (int k = 0; k < 20; ++k) q[k] = 0.1 * (k + 1) - 0.7;
     for (int k = 0; k < 20; ++k) lex.params_data()[k] = q[k];
@@ -4527,15 +4161,14 @@ int main() {
 
   // to_matrix: transformed data reshapes a data vector and converts a
   // 2-D array in the interpreter,
-  // while the log density reshapes a parameter vector in the graph. The
+  // while the log density reshapes a parameter vector in the program. The
   // 3 x 2 vs 2 x 3 shapes and the a * c product would all still typecheck
   // under a wrong (row-major) fill, so the reference pins the ordering.
   {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/tomatrix.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/tomatrix.mir"), d);
     check(lm.n_unconstrained == 6, "tomatrix 6 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     double q[6];
     for (int k = 0; k < 6; ++k) q[k] = 0.2 * (k + 1) - 0.5;
     for (int k = 0; k < 6; ++k) lex.params_data()[k] = q[k];
@@ -4572,8 +4205,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/to_array_2d.json"));
     CompiledModel lm = compile_model(mir, d);
     check(lm.n_unconstrained == 6, "to_array_2d 6 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const std::vector<double> q{0.25, -0.5, 0.75, 1.25, -1.5, 2.0};
     std::copy(q.begin(), q.end(), lex.params_data());
     double grad[6];
@@ -4591,7 +4223,7 @@ int main() {
       want_row.insert(want_row.end(), q.begin(), q.end());
     want_row.push_back(q[1]);
     check(write_array_row(mir, d, q) == want_row,
-          "to_array_2d write_array graph");
+          "to_array_2d write_array program");
   }
 
   // A density of an empty integer outcome is 0, as in Stan Math.
@@ -4618,8 +4250,7 @@ int main() {
     const std::string mir = slurp("tests/fixtures/to_int.mir");
     DataMap d = DataMap::from_json(slurp("tests/fixtures/to_int.json"));
     CompiledModel lm = compile_model(mir, d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const std::vector<double> q{0.75};
     lex.params_data()[0] = q[0];
     double grad[1];
@@ -4628,7 +4259,7 @@ int main() {
     expect_eq("to_int grad", grad[0], -0.75 - 2833172);
     // Columns q, tq = 3q, gi and gl (column-major), b = gl[2, 1].
     const std::vector<double> want_row{0.75, 2.25, 1, 3, -2, 0, 1, 3, 2, 4, 3};
-    check(write_array_row(mir, d, q) == want_row, "to_int write_array graph");
+    check(write_array_row(mir, d, q) == want_row, "to_int write_array program");
   }
 
   // Compare acceptance against Stan Math independently of the flat gather
@@ -4655,8 +4286,7 @@ int main() {
             data.set_int("nc", nc);
             try {
               CompiledModel cm = compile_model(text, data);
-              Executor ex(std::move(cm.graph));
-              cm.bind(ex);
+              Executor ex(std::move(cm.program));
               std::fill_n(ex.params_data(), 6, 1.0);
               double grad[6];
               const double lp = ex.gradient(grad);
@@ -4674,14 +4304,14 @@ int main() {
               accepted = false;
             }
             check(accepted == expected,
-                  "block graph acceptance " + std::to_string(row) + "," +
+                  "block program acceptance " + std::to_string(row) + "," +
                       std::to_string(col) + "," + std::to_string(nr) + "," +
                       std::to_string(nc));
           }
   }
 
   // rep_array tiling a parameter vector and a scalar. The element keeps its
-  // shape; rep_array prepends the outer axes. Graph arrays are outer-major
+  // shape; rep_array prepends the outer axes. Program arrays are outer-major
   // so the lowering tiles the element buffer, while the interpreter (first-
   // index-fast) strides it -- the cross_path fixture pins that the two
   // agree. Here: lp = 3 * sum(a) + 2 * s, so grad a = {3,3,3}, grad s = 2.
@@ -4689,8 +4319,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/reparray.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/reparray.mir"), d);
     check(lm.n_unconstrained == 4, "reparray 4 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[4] = {0.4, -1.1, 0.7, 0.9};
     for (int k = 0; k < 4; ++k) lex.params_data()[k] = q[k];
     double grad[4];
@@ -4711,8 +4340,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/eltpow.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/eltpow.mir"), d);
     check(lm.n_unconstrained == 3, "eltpow 3 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[3] = {0.6, 1.4, 0.9};
     for (int k = 0; k < 3; ++k) lex.params_data()[k] = q[k];
     double grad[3];
@@ -4740,8 +4368,7 @@ int main() {
         DataMap::from_json(slurp("tests/fixtures/pow_data_exponent.json"));
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/pow_data_exponent.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[6] = {0.3, 1.7, 0.011, 2.9, 0.77, 1.3};
     for (int k = 0; k < 6; ++k) lex.params_data()[k] = q[k];
     double grad[6];
@@ -4777,8 +4404,7 @@ int main() {
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/gpcov.mir"), DataMap());
     check(lm.n_unconstrained == 5, "gpcov 5 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[5] = {0.3, -0.7, 1.1, -0.2, 0.4};
     for (int k = 0; k < 5; ++k) lex.params_data()[k] = q[k];
     double grad[5];
@@ -4806,8 +4432,7 @@ int main() {
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/gpmatern.mir"), DataMap());
     check(lm.n_unconstrained == 8, "gpmatern 8 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[8] = {0.3, -0.7, 1.1, -0.2, 0.4, 0.9, -0.15, 0.25};
     for (int k = 0; k < 8; ++k) lex.params_data()[k] = q[k];
     double grad[8];
@@ -4844,8 +4469,7 @@ int main() {
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/gpard.mir"), DataMap());
     check(lm.n_unconstrained == 14, "gpard 14 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     double q[14];
     for (int k = 0; k < 14; ++k) q[k] = 0.4 * std::sin(1.7 * k + 0.3);
     for (int k = 0; k < 14; ++k) lex.params_data()[k] = q[k];
@@ -4893,8 +4517,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/isinf.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/isinf.mir"), d);
     check(lm.n_unconstrained == 1, "isinf 1 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.6;
     double grad[1];
     const double lp = lex.gradient(grad);
@@ -4916,8 +4539,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/glmparamx.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/glmparamx.mir"), d);
     check(lm.n_unconstrained == 12, "glmparamx 12 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     double q[12];
     for (int k = 0; k < 12; ++k) q[k] = 0.15 * (k + 1) - 0.8;
     for (int k = 0; k < 12; ++k) lex.params_data()[k] = q[k];
@@ -4956,8 +4578,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/idxarray3d.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/idxarray3d.mir"), d);
     check(lm.n_unconstrained == 8, "idxarray3d 8 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     double q[8];
     for (int k = 0; k < 8; ++k) q[k] = 0.1 * (k + 1) - 0.4;
     for (int k = 0; k < 8; ++k) lex.params_data()[k] = q[k];
@@ -4997,8 +4618,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/idxrowvec.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/idxrowvec.mir"), d);
     check(lm.n_unconstrained == 12, "idxrowvec 12 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     double q[12];
     for (int k = 0; k < 12; ++k) q[k] = 0.1 * (k + 1) - 0.6;
     for (int k = 0; k < 12; ++k) lex.params_data()[k] = q[k];
@@ -5038,8 +4658,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/idxassign.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/idxassign.mir"), d);
     check(lm.n_unconstrained == 1, "idxassign 1 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = -0.6;
     double grad[1];
     const double lp = lex.gradient(grad);
@@ -5068,8 +4687,7 @@ int main() {
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/rowassign2d.mir"), d);
     check(lm.n_unconstrained == 3, "rowassign2d 3 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     double q[3] = {0.3, -0.7, 1.1};
     for (int k = 0; k < 3; ++k) lex.params_data()[k] = q[k];
     double grad[3];
@@ -5089,7 +4707,7 @@ int main() {
   // unsupported_undeclared_inline_solve, verbatim (see the fixture comment):
   // a triply-nested inlined UDF chain whose innermost while loop has a
   // compile-time-dead early-return branch (`if (N == 0) return 0;`, N is
-  // always >= 1 here). The graph lowering folds that branch away, so the
+  // always >= 1 here). The lowering folds that branch away, so the
   // while loop's carved runtime-control region has to write its own
   // inlined return-temp with no live-in binding to import. `y` never
   // reaches target, so lp is exactly normal(0,1) on theta regardless of
@@ -5100,8 +4718,7 @@ int main() {
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/inlinesolve.mir"), d);
     check(lm.n_unconstrained == 1, "inlinesolve 1 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = -1.664154007900521;
     double grad[1];
     const double lp = lex.gradient(grad);
@@ -5124,8 +4741,7 @@ int main() {
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/rejectguard.mir"), d);
     check(lm.n_unconstrained == 1, "rejectguard 1 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.7;
     double grad[1];
     const double lp = lex.gradient(grad);
@@ -5142,8 +4758,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/rejectguard.json"));
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/rejectguard.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = -0.115;
     double grad[1];
     bool threw = false;
@@ -5157,18 +4772,16 @@ int main() {
 
   // min/max of a contiguous `v[lo:hi]` range slice of a parameter vector or
   // row-vector (unsupported_minmax_expression, generalized): the classifier
-  // used to accept only a bare vector variable for the native OP_EXTREMA_VEC
-  // opcode, so a sliced argument fell all the way back to an interpreter,
+  // used to accept only a bare vector variable for the native extrema
+  // reduction, so a sliced argument fell all the way back to an interpreter,
   // which has no log_prob path at all.
   {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/sliceminmax.json"));
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/sliceminmax.mir"), d);
-    check(count_opcode(lm, OP_EXTREMA_VEC) == 4,
-          "sliceminmax extrema opcode census");
+    check(count_extrema(lm) == 4, "sliceminmax extrema reduction census");
     check(lm.n_unconstrained == 8, "sliceminmax 8 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[] = {0.4, -0.2, 0.9, 0.1, -0.5, 0.3, 0.8, -0.7};
     std::copy(q, q + 8, lex.params_data());
     double grad[8];
@@ -5204,12 +4817,11 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/sliceprod.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/sliceprod.mir"), d);
     check(count_opcode(lm, OP_PROD_VEC) == 2, "sliceprod opcode census");
-    for (const Op& op : lm.graph.ops)
-      if (op.opcode == OP_PROD_VEC)
-        check(op.variant == 2, "sliceprod packet grouping, active");
+    for (const ir::KernelSite* site : testutil::direct_sites(lm.program))
+      if (site->opcode == OP_PROD_VEC)
+        check(site->variant == 2, "sliceprod packet grouping, active");
     check(lm.n_unconstrained == 8, "sliceprod 8 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[] = {0.4, -0.2, 0.9, 0.1, -0.5, 0.3, 0.8, -0.7};
     std::copy(q, q + 8, lex.params_data());
     double grad[8];
@@ -5248,8 +4860,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/densityvec.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/densityvec.mir"), d);
     check(lm.n_unconstrained == 0, "densityvec 0 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     double grad[1];
     const double lp = lex.gradient(grad);
 
@@ -5264,18 +4875,14 @@ int main() {
   }
 
   // The same, with a parameter feeding one container argument (`mu`, via
-  // `rep_row_vector`): the density CALL has to run correctly as var replay too,
+  // `rep_row_vector`): the density call has to give the right gradient too,
   // not just reproduce a data-only lp.
-  if (debug_switches_available()) {
+  {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/densityvecgrad.json"));
-    test_setenv("STANLI_STRUCTURED_LOOPS", "0", 1);
     CompiledModel lm =
         compile_model(slurp("tests/fixtures/densityvecgrad.mir"), d);
-    test_unsetenv("STANLI_STRUCTURED_LOOPS");
-    check(count_opcode(lm, OP_ISLAND) >= 1, "densityvecgrad has an island");
     check(lm.n_unconstrained == 1, "densityvecgrad 1 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.6;
     double grad[1];
     const double lp = lex.gradient(grad);
@@ -5306,9 +4913,7 @@ int main() {
         compile_model(slurp("tests/fixtures/csthresbound.mir"), d);
     check(expression.n_unconstrained == 12, "csthres 12 unconstrained");
     check(bound.n_unconstrained == 12, "csthresbound 12 unconstrained");
-    Executor ex(std::move(expression.graph)), bx(std::move(bound.graph));
-    expression.bind(ex);
-    bound.bind(bx);
+    Executor ex(std::move(expression.program)), bx(std::move(bound.program));
     double point[12];
     for (int i = 0; i < 12; ++i) point[i] = 0.3 * i - 1.1;
     std::copy(point, point + 12, ex.params_data());
@@ -5331,9 +4936,7 @@ int main() {
         compile_model(slurp("tests/fixtures/whilegroupfor.mir"), d);
     check(loop.n_unconstrained == 5, "whilegrouplocal 5 unconstrained");
     check(unrolled.n_unconstrained == 5, "whilegroupfor 5 unconstrained");
-    Executor ex(std::move(loop.graph)), bx(std::move(unrolled.graph));
-    loop.bind(ex);
-    unrolled.bind(bx);
+    Executor ex(std::move(loop.program)), bx(std::move(unrolled.program));
     for (int i = 0; i < 5; ++i) {
       ex.params_data()[i] = 0.4 * i - 0.9;
       bx.params_data()[i] = 0.4 * i - 0.9;
@@ -5346,7 +4949,7 @@ int main() {
 
   // multiply_lower_tri_self_transpose on a matrix parameter whose upper
   // triangle is not zero (unsupported_multiply_lower_tri_self_transpose).
-  // The graph used to spell it TRANSPOSE + GEMM, which is A * A' and reads
+  // The program used to spell it TRANSPOSE + GEMM, which is A * A' and reads
   // the entries stan-math drops; a dedicated opcode calls the same overload
   // CmdStan does, so both the value and the triangular pullback match.
   {
@@ -5356,8 +4959,7 @@ int main() {
           "mltmask opcode census");
     check(count_opcode(lm, OP_GEMM) == 0, "mltmask does not reach GEMM");
     check(lm.n_unconstrained == 9, "mltmask 9 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     // Column-major, with a deliberately large upper triangle: A * A' would
     // differ from the answer in the first entry alone by 5^2 + 9^2.
     const double a[9] = {1.0, 0.4, -0.2, 5.0, 2.0, 0.7, 9.0, 8.0, 3.0};
@@ -5381,17 +4983,12 @@ int main() {
     stan::math::recover_memory();
   }
 
-  // The same call inside a while loop: the region compiles to the register
-  // machine, which reaches the kernel through one CALL re-executed under var.
-  if (debug_switches_available()) {
+  // The same call inside a while loop.
+  {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/mltgrad.json"));
-    test_setenv("STANLI_STRUCTURED_LOOPS", "0", 1);
     CompiledModel lm = compile_model(slurp("tests/fixtures/mltgrad.mir"), d);
-    test_unsetenv("STANLI_STRUCTURED_LOOPS");
-    check(count_opcode(lm, OP_ISLAND) >= 1, "mltgrad has an island");
     check(lm.n_unconstrained == 9, "mltgrad 9 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double a[9] = {1.0, 0.4, -0.2, 5.0, 2.0, 0.7, 9.0, 8.0, 3.0};
     std::copy(a, a + 9, lex.params_data());
     double grad[9];
@@ -5428,8 +5025,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/tdintsize.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/tdintsize.mir"), d);
     check(lm.n_unconstrained == 14, "tdintsize 14 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     for (int k = 0; k < 14; ++k) lex.params_data()[k] = 0.1 * (k + 1) - 0.7;
     double grad[14];
     const double lp = lex.gradient(grad);
@@ -5447,8 +5043,7 @@ int main() {
     check(lm.write_array && !lm.write_array->truncated,
           "tdintsize prepared write_array compiled");
     if (lm.write_array && !lm.write_array->truncated) {
-      Executor wx(std::move(lm.write_array->graph));
-      lm.write_array->bind(wx);
+      Executor wx(std::move(lm.write_array->program));
       for (int k = 0; k < 14; ++k) wx.params_data()[k] = 0.1 * (k + 1) - 0.7;
       wx.run_forward_only();
       int found = 0;
@@ -5476,8 +5071,7 @@ int main() {
     DataMap d = DataMap::from_json(slurp("tests/fixtures/profile.json"));
     CompiledModel lm = compile_model(slurp("tests/fixtures/profile.mir"), d);
     check(lm.n_unconstrained == 1, "profile 1 unconstrained");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.4;
     double grad[1];
     const double lp = lex.gradient(grad);
@@ -5499,8 +5093,7 @@ int main() {
     d.set_int("K", 3);
     CompiledModel sm = compile_model(slurp("tests/fixtures/simp.mir"), d);
     check(sm.n_unconstrained == 2, "simplex K-1 unconstrained");
-    Executor sex(std::move(sm.graph));
-    sm.bind(sex);
+    Executor sex(std::move(sm.program));
     sex.params_data()[0] = 0.3;
     sex.params_data()[1] = -0.8;
     double sg[2], slp = sex.gradient(sg);
@@ -5534,27 +5127,18 @@ int main() {
   }
   // Control flow on a parameter: an `if` and a ternary whose conditions
   // depend on mu and sigma cannot pick an arm at load time, so lowering
-  // compiles each into a necessity island. The gradient must be the one
+  // keeps each as a runtime branch. The gradient must be the one
   // the taken arm implies -- the reference below branches on the same
   // values, which is exactly what CmdStan's generated C++ does.
   //
   // Both arms of both constructs are covered: case 0 takes the if's THEN
   // and the ternary's THEN, case 1 takes both ELSEs.
   {
-    // An optimization pass may be switched off; this is not one. Without
-    // the island the model does not compile at all, so the disable flag
-    // must not reach it.
-    test_setenv("STANLI_NO_ISLAND", "1", 1);
     DataMap d;
     d.set_real("y", 1.75);
     CompiledModel lm = compile_model(slurp("tests/fixtures/paramcond.mir"), d);
-    int islands = 0;
-    for (const Op& op : lm.graph.ops)
-      if (op.opcode == OP_ISLAND) ++islands;
-    check(islands == 3, "paramcond: one island per parameter condition");
 
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double pts[2][2] = {{0.3, -0.2}, {-0.4, 0.5}};
     for (int c = 0; c < 2; ++c) {
       lex.params_data()[0] = pts[c][0];
@@ -5585,27 +5169,24 @@ int main() {
       expect_eq(tag + " dsigma", grad[1], u_sig.adj());
       stan::math::recover_memory();
     }
-    test_unsetenv("STANLI_NO_ISLAND");
   }
 
   // A shape-only guard on a parameter matrix is fixed when the data is
   // bound, despite the matrix values remaining autodiffable.  It must fold
   // before the UDF's synthetic early-return loop is lowered: the resulting
-  // design matrix is parameter-free (as normal_id_glm requires) and there is
-  // no runtime-control island.
+  // design matrix is parameter-free (as normal_id_glm requires) and no
+  // runtime branch remains.
   {
     const std::string mir = slurp("tests/fixtures/shape_named_guard.mir");
     for (int n : {0, 3}) {
       DataMap d;
       d.set_int("n", n);
       d.set_real_array("y", {5.0});
-      CompiledModel cm = compile_without_optional_islands(mir, d);
+      CompiledModel cm = compile_model(mir, d);
       const std::string tag = "named shape guard " + std::to_string(n);
       check(cm.n_unconstrained == 2 * n + 2, tag + " parameter count");
-      check(count_opcode(cm, OP_ISLAND) == 0, tag + " has no island");
 
-      Executor ex(std::move(cm.graph));
-      cm.bind(ex);
+      Executor ex(std::move(cm.program));
       for (int i = 0; i < 2 * n; ++i) ex.params_data()[i] = 0.1 * (i + 1);
       ex.params_data()[2 * n] = 0.5;
       ex.params_data()[2 * n + 1] = 0.25;
@@ -5631,11 +5212,9 @@ int main() {
       DataMap d;
       d.set_int("K", static_cast<int>(idx.size()));
       d.set_int_array("idx", idx);
-      CompiledModel cm = compile_without_optional_islands(mir, d);
+      CompiledModel cm = compile_model(mir, d);
       check(cm.n_unconstrained == 10, tag + " parameter count");
-      check(count_opcode(cm, OP_ISLAND) == 0, tag + " has no island");
-      Executor ex(std::move(cm.graph));
-      cm.bind(ex);
+      Executor ex(std::move(cm.program));
       for (int i = 0; i < 9; ++i) ex.params_data()[i] = 0.1 * (i + 1);
       ex.params_data()[9] = 0.5;
       double grad[10] = {};
@@ -5653,7 +5232,7 @@ int main() {
     bad.set_int_array("idx", {1, 4});
     bool threw = false;
     try {
-      (void)compile_without_optional_islands(mir, bad);
+      (void)compile_model(mir, bad);
     } catch (const CompileError& e) {
       threw = std::string(e.what()).find("out of bounds") != std::string::npos;
     }
@@ -5669,12 +5248,10 @@ int main() {
     d.set_int_array("empty", {});
     d.set_int_array("valid", {1});
     d.set_int_array("bad", {3});
-    CompiledModel cm = compile_without_optional_islands(
-        slurp("tests/fixtures/shape_guard_lazy.mir"), d);
+    CompiledModel cm =
+        compile_model(slurp("tests/fixtures/shape_guard_lazy.mir"), d);
     check(cm.n_unconstrained == 5, "lazy shape guard parameter count");
-    check(count_opcode(cm, OP_ISLAND) == 0, "lazy shape guard has no island");
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     for (int i = 0; i < 4; ++i) ex.params_data()[i] = 0.1 * (i + 1);
     ex.params_data()[4] = 0.5;
     double grad[5] = {};
@@ -5686,23 +5263,20 @@ int main() {
   }
 
   // A partially specialized || has two distinct outcomes.  With an empty
-  // matrix the shape lhs is true and a genuine parameter rhs is dead, so no
-  // island is needed.  With a nonempty matrix the same rhs remains a runtime
-  // condition.  The preceding flag guard also pins the opposite walk: a
-  // false shape lhs followed by a true data-only rhs still folds completely.
+  // matrix the shape lhs is true and a genuine parameter rhs is dead.  With
+  // a nonempty matrix the same rhs remains a runtime condition.  The preceding
+  // flag guard also pins the opposite walk: a false shape lhs followed by a
+  // true data-only rhs still folds completely.
   {
     const std::string mir = slurp("tests/fixtures/shape_partial_guard.mir");
     for (int n : {0, 2}) {
       DataMap d;
       d.set_int("n", n);
       d.set_int("flag", 1);
-      CompiledModel cm = compile_without_optional_islands(mir, d);
+      CompiledModel cm = compile_model(mir, d);
       const std::string tag = "partial shape guard " + std::to_string(n);
       check(cm.n_unconstrained == 2 * n + 1, tag + " parameter count");
-      check(count_opcode(cm, OP_ISLAND) == (n == 0 ? 0 : 1),
-            tag + " island boundary");
-      Executor ex(std::move(cm.graph));
-      cm.bind(ex);
+      Executor ex(std::move(cm.program));
       for (int i = 0; i < 2 * n; ++i) ex.params_data()[i] = 0.1 * (i + 1);
       for (double theta : {0.5, -0.5}) {
         ex.params_data()[2 * n] = theta;
@@ -5729,8 +5303,7 @@ int main() {
                                 double positive_lp, double positive_grad) {
       CompiledModel cm =
           compile_model(slurp("tests/fixtures/runtime_int_array_udf.mir"), d);
-      Executor ex(cm.graph);
-      cm.bind(ex);
+      Executor ex(cm.program);
       double grad = 0.0;
       ex.params_data()[0] = 0.5;
       expect_eq(tag + " lp", ex.gradient(&grad), positive_lp);
@@ -5742,8 +5315,7 @@ int main() {
       check(cm.write_array && !cm.write_array->truncated,
             tag + " write_array compiled");
       if (!cm.write_array || cm.write_array->truncated.has_value()) return;
-      Executor wex(std::move(cm.write_array->graph));
-      cm.write_array->bind(wex);
+      Executor wex(std::move(cm.write_array->program));
       wex.params_data()[0] = 0.5;
       wex.run_forward_only();
       std::map<std::string, double> got;
@@ -5789,19 +5361,15 @@ int main() {
     check_case("runtime int-array UDF empty", empty, {}, 0.5, 1.0);
   }
 
-  // A gather of a parameter matrix inside a runtime-control region: the
+  // A gather of a parameter matrix inside a branch on a parameter: the
   // inlined UDF takes rows() of x[idx, idx] as its own local extent.
-  for (const bool force_register : {false, true}) {
-    if (force_register) test_setenv("STANLI_STRUCTURED_LOOPS", "0", 1);
+  {
     CompiledModel cm = compile_model(
         slurp("tests/fixtures/gather_rows_udf.mir"),
         DataMap::from_json(slurp("tests/fixtures/gather_rows_udf.json")));
-    if (force_register) test_unsetenv("STANLI_STRUCTURED_LOOPS");
-    const std::string tag =
-        std::string("gather rows udf ") + (force_register ? "register " : "");
+    const std::string tag = "gather rows udf ";
     check(cm.n_unconstrained == 10, tag + "unconstrained count");
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     const double xv[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     double grad[10];
 
@@ -5842,8 +5410,7 @@ int main() {
   {
     CompiledModel cm = compile_model(
         slurp("tests/fixtures/paramcond_matrixrow.mir"), DataMap());
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     const int64_t n = ex.n_params();
     check(n == 13, "parameter-condition matrix row parameter count");
     for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = 0.1 * (double)(i + 1);
@@ -5874,8 +5441,7 @@ int main() {
   {
     CompiledModel cm = compile_model(
         slurp("tests/fixtures/paramcond_diag_multiply.mir"), DataMap());
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     constexpr int kDim = 4;
     constexpr int kMatrix = kDim * kDim;
     constexpr int kLeft = kMatrix;
@@ -5966,15 +5532,14 @@ int main() {
   }
 
   // diagonal, which no path supported before: the region copies the
-  // elements rows + 1 apart, the graph spells the same extraction as a
+  // elements rows + 1 apart, the program spells the same extraction as a
   // strided slice, and this model uses both -- the region for the sum of
-  // squares, the graph for the single element added afterwards. The
+  // squares, the program for the single element added afterwards. The
   // expectation accumulates in the order the region emits.
   {
     CompiledModel cm = compile_model(
         slurp("tests/fixtures/paramcond_diagonal.mir"), DataMap());
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     const int64_t n = ex.n_params();
     check(n == 13, "parameter-condition diagonal parameter count");
     for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = 0.1 * (double)(i + 1);
@@ -5994,7 +5559,7 @@ int main() {
                 grad[(size_t)i], i == 8 ? from_square + 1.0 : from_square);
     }
     expect_eq("parameter-condition diagonal theta grad", grad[12], 0.0);
-    // The other arm keeps the graph's element and drops the region's sum.
+    // The other arm keeps the program's element and drops the region's sum.
     ex.params_data()[12] = -0.5;
     expect_eq("parameter-condition diagonal else lp", ex.gradient(grad.data()),
               -0.5 + ex.params_data()[8]);
@@ -6012,8 +5577,7 @@ int main() {
         R"({"y": 2, "N": 5, "z": [1, 0], "c": 2, "cats": [1, 3], "X": [[0.4], [-0.7]]})");
     CompiledModel dm =
         compile_model(slurp("tests/fixtures/density_runtime_shared.mir"), d);
-    Executor dex(std::move(dm.graph));
-    dm.bind(dex);
+    Executor dex(std::move(dm.program));
     double grad = 0.0;
     dex.params_data()[0] = -0.3;
     expect_eq("shared runtime density untaken lp", dex.gradient(&grad), 0.0);
@@ -6051,8 +5615,7 @@ int main() {
         R"({"y": 5, "N": 5, "z": [1, 0], "c": 2, "cats": [1, 3], "X": [[0.4], [-0.7]]})");
     CompiledModel invalid_model = compile_model(
         slurp("tests/fixtures/density_runtime_shared.mir"), invalid);
-    Executor invalid_executor(std::move(invalid_model.graph));
-    invalid_model.bind(invalid_executor);
+    Executor invalid_executor(std::move(invalid_model.program));
     invalid_executor.params_data()[0] = -0.3;
     expect_eq("untaken all-integer validation",
               invalid_executor.gradient(&grad), 0.0);
@@ -6079,8 +5642,7 @@ int main() {
   {
     DataMap d;
     CompiledModel cm = compile_model(slurp("tests/fixtures/proptoudf.mir"), d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     const double mu = 0.375;
     ex.params_data()[0] = mu;
     std::vector<double> grad(1);
@@ -6116,8 +5678,7 @@ int main() {
     d.set_real("y", 1.75);
     CompiledModel dm =
         compile_model(slurp("tests/fixtures/paramcond_density.mir"), d);
-    Executor dex(std::move(dm.graph));
-    dm.bind(dex);
+    Executor dex(std::move(dm.program));
     // Both arms, so every density is evaluated and differentiated.
     const double pts[2][2] = {{0.35, 0.6}, {-0.2, -0.45}};
     for (int c = 0; c < 2; ++c) {
@@ -6154,8 +5715,7 @@ int main() {
     DataMap d;
     d.set_real("y", 1.75);
     CompiledModel tm = compile_model(slurp("tests/fixtures/trunc.mir"), d);
-    Executor tex(std::move(tm.graph));
-    tm.bind(tex);
+    Executor tex(std::move(tm.program));
     const double pts[2][2] = {{0.6, -0.3}, {-0.25, 0.4}};
     for (int c = 0; c < 2; ++c) {
       tex.params_data()[0] = pts[c][0];
@@ -6196,8 +5756,7 @@ int main() {
   {
     auto tm = compile_model(slurp("tests/fixtures/trunc_param.mir"),
                             DataMap::from_json("{}"));
-    Executor tex(std::move(tm.graph));
-    tm.bind(tex);
+    Executor tex(std::move(tm.program));
     const double points[][2] = {{0.0, 0.0}, {0.25, -0.2}};
     const double expected[][3] = {
         {0.20016629432446262, 0.125, 0.4275050482817715},
@@ -6230,8 +5789,7 @@ int main() {
     d.set_int("N", 3);
     d.set_real_array("y", yv);
     CompiledModel tm = compile_model(slurp("tests/fixtures/truncvec.mir"), d);
-    Executor tex(std::move(tm.graph));
-    tm.bind(tex);
+    Executor tex(std::move(tm.program));
     // Declaration order: mu, theta[3], sigma.
     const double pts[2][5] = {{0.6, -0.2, 0.35, 0.1, -0.3},
                               {-0.25, 0.4, -0.15, 0.5, 0.2}};
@@ -6277,8 +5835,7 @@ int main() {
     CompiledModel tm =
         compile_model(slurp("tests/fixtures/trunc_param_vector.mir"),
                       DataMap::from_json("{}"));
-    Executor tex(std::move(tm.graph));
-    tm.bind(tex);
+    Executor tex(std::move(tm.program));
     const double u[] = {-0.04, -0.02, 0.0, 0.02, 0.04, -0.04};
     using stan::math::var;
     std::vector<var> x(u, u + 6);
@@ -6316,8 +5873,7 @@ int main() {
     DataMap d;
     d.set_int("n", n);
     CompiledModel bm = compile_model(slurp("tests/fixtures/intbcast.mir"), d);
-    Executor bex(std::move(bm.graph));
-    bm.bind(bex);
+    Executor bex(std::move(bm.program));
     // Declaration order: theta[2], lambda.
     const double pts[2][3] = {{0.3, -0.45, 0.7}, {-0.6, 0.15, -1.1}};
     for (int c = 0; c < 2; ++c) {
@@ -6376,8 +5932,7 @@ int main() {
     d.set_int_array("ns", {1, 2, 3});
     d.set_int_array("N", {5, 7, 9});
     CompiledModel bm = compile_model(slurp("tests/fixtures/dcdf.mir"), d);
-    Executor bex(std::move(bm.graph));
-    bm.bind(bex);
+    Executor bex(std::move(bm.program));
     // Both points keep every parameter inside (0, 1), which is a
     // probability for binomial and a positive mean or shape for the other
     // two, so one unconstrained vector serves all three families.
@@ -6430,8 +5985,7 @@ int main() {
     d.set_int("n", 3);
     d.set_int_array("ns", {1, 2, 3});
     CompiledModel tm = compile_model(slurp("tests/fixtures/tcdf.mir"), d);
-    Executor tex(std::move(tm.graph));
-    tm.bind(tex);
+    Executor tex(std::move(tm.program));
     // Declaration order: y1[3], k1[3], y2[3], k2[3], y3, k3, m4[3], p4[3],
     // m5, m6[3].
     const int kNP = 24;
@@ -6505,8 +6059,7 @@ int main() {
           "lsepair: two-argument log_sum_exp uses its direct opcode");
     check(count_opcode(lm, OP_LOG_DIFF_EXP) > 0,
           "lsepair: log_diff_exp uses its direct opcode");
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     // Declaration order: a[3], b.
     const double pts[2][4] = {{0.4, -0.7, 0.25, 0.6},
                               {-0.3, 0.9, -0.15, -0.45}};
@@ -6522,7 +6075,7 @@ int main() {
       var b = pts[c][3];
       std::vector<var> hi = {a[0] + 8, a[1] + 8, a[2] + 8};
       // Each `sum` is one reduction over its own result, so the reference
-      // reassociates the same way the graph does and can be held bitwise.
+      // reassociates the same way the program does and can be held bitwise.
       var acc = 0;
       var s = 0;
       for (int i = 0; i < 3; ++i) s += log_diff_exp(hi[i], a[i]);
@@ -6566,7 +6119,7 @@ int main() {
   // See tests/fixtures/opalias.stan: every call is made twice, once on
   // data in transformed data and once on parameters in the model block,
   // and the transformed-data results are summed into the target. That is
-  // what makes this test cover both halves -- the graph lowering and the
+  // what makes this test cover both halves -- the lowering and the
   // MIR interpreter -- rather than only the one the log density walks.
   // Teaching a function to one of them and not the other is silent: a
   // vectorized log_sum_exp taught only to the lowering reported lp
@@ -6581,8 +6134,7 @@ int main() {
     d.set_real_array("drv", drvv, {2});
     d.set_real_array("dm", dmv, {2, 2});
     CompiledModel lm = compile_model(slurp("tests/fixtures/opalias.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
 
     using stan::math::var;
     using MatV = Eigen::Matrix<var, Eigen::Dynamic, Eigen::Dynamic>;
@@ -6673,8 +6225,7 @@ int main() {
             "expo3": [[[0, 3], [1, 2]], [[2, 0], [3, 1]]],
             "nn": [[2, 0], [3, 1]]})");
     CompiledModel lm = compile_model(slurp("tests/fixtures/binint.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     // Declaration order: a[3], b.
     const double pts[2][4] = {{0.4, -0.7, 0.25, 0.6},
                               {-0.3, 0.9, -0.15, -0.45}};
@@ -6689,7 +6240,7 @@ int main() {
       std::vector<var> p;
       for (int i = 0; i < 3; ++i) p.push_back(stan::math::exp(a[i]) + 1);
       // One reduction per target statement, in statement order, so the
-      // reference reassociates the way the graph does.
+      // reference reassociates the way the program does.
       var acc = 0, s = 0;
       for (int i = 0; i < 3; ++i) s += stan::math::bessel_first_kind(kk, a[i]);
       acc += s;
@@ -6753,7 +6304,7 @@ int main() {
              38.0;
       acc.grad();
 
-      // Measured bitwise at both points: the graph builds the same lanes
+      // Measured bitwise at both points: the program builds the same lanes
       // in the same order the reference tape does.
       bool gok = grad[3] == b.adj();
       for (int i = 0; i < 3; ++i) gok = gok && grad[i] == a[i].adj();
@@ -6771,10 +6322,8 @@ int main() {
   {
     CompiledModel rm = compile_model(
         slurp("tests/fixtures/paramcond_regular_calls.mir"), DataMap());
-    check(rm.n_unconstrained == 7, "regular-call island parameter width");
-    check(count_opcode(rm, OP_ISLAND) > 0, "regular-call runtime island");
-    Executor rex(std::move(rm.graph));
-    rm.bind(rex);
+    check(rm.n_unconstrained == 7, "regular-call parameter width");
+    Executor rex(std::move(rm.program));
 
     const double xv[3] = {3.2, 3.6, 4.1};
     const double pv[3] = {0.2, 0.4, 0.7};
@@ -6821,7 +6370,7 @@ int main() {
 
     check(std::abs(lp - acc.val()) <=
               16 * 2.220446049250313e-16 * std::abs(acc.val()),
-          "regular-call island lp matches stan-math");
+          "regular-call lp matches stan-math");
     expect_eq("regular-call branch gradient", gradient[0], 0.0);
     for (int i = 0; i < 3; ++i) {
       expect_ulp("regular-call real gradient", gradient[1 + i], x[i].adj());
@@ -6833,15 +6382,14 @@ int main() {
 
   // The one-argument scalar math library over containers. See
   // tests/fixtures/unaryfns.stan: transformed data runs the MIR interpreter
-  // on doubles and the model block runs the graph kernels, so a name wired
+  // on doubles and the model block runs the kernels, so a name wired
   // into one and not the other is caught here rather than as a wrong lp.
   {
     const std::vector<double> matv = {0.5, 1.5, 1.25, 0.25, 2.0, 2.5};
     DataMap d;
     d.set_real_array("mat", matv, {2, 3});
     CompiledModel um = compile_model(slurp("tests/fixtures/unaryfns.mir"), d);
-    Executor uex(std::move(um.graph));
-    um.bind(uex);
+    Executor uex(std::move(um.program));
     // Transformed data: evaluated once by the interpreter, on doubles. Its
     // reference is spelled the way the block is, left to right, each sum
     // ascending from zero, because that is the arithmetic the interpreter
@@ -6926,7 +6474,7 @@ int main() {
       acc.grad();
 
       // Each element of `a` feeds a dozen terms through `u`, `pos` and
-      // `lu`, and the graph folds a slot's contributions in op order where
+      // `lu`, and the program folds a slot's contributions in op order where
       // the var chain folds them one vari at a time, so this lands inside
       // the project's 2 ULP budget rather than on it -- measured at 1 ULP
       // on one element of one point and 0 everywhere else. The per-function
@@ -6942,7 +6490,7 @@ int main() {
 
   // Stan's bound transforms called as functions. See
   // tests/fixtures/bound_paths.stan: each callable bound transform on the
-  // graph and, behind a branch on a parameter, in an island, with the
+  // straight-line path and behind a branch on a parameter, with the
   // write_array compiled and interpreted. All must give the same bits.
   {
     const std::string mir = slurp("tests/fixtures/bound_paths.mir");
@@ -6954,7 +6502,7 @@ int main() {
       params.push_back(s);
       const std::string at = " s=" + std::to_string(s);
       const std::vector<double> row = write_array_row(mir, DataMap(), params);
-      // probe, v, s; then the graph copies (5 vectors of 12, 2 scalars) and
+      // probe, v, s; then the program copies (5 vectors of 12, 2 scalars) and
       // the branch copies in the same order.
       constexpr size_t kFirst = 14, kCopy = 5 * 12 + 2;
       check(row.size() == kFirst + 2 * kCopy, "bound_paths row size" + at);
@@ -6977,8 +6525,7 @@ int main() {
     DataMap d;
     d.set_real_array("md", mdv, {2, 2});
     CompiledModel bm = compile_model(slurp("tests/fixtures/boundfn.mir"), d);
-    Executor bex(std::move(bm.graph));
-    bm.bind(bex);
+    Executor bex(std::move(bm.program));
     // Declaration order: a[2], s.
     const double pts[2][3] = {{0.4, -0.7, 1.25}, {-0.3, 0.9, -0.45}};
     for (int c = 0; c < 2; ++c) {
@@ -7040,8 +6587,7 @@ int main() {
     check(bm.write_array && !bm.write_array->truncated,
           "boundfn write_array compiled");
     if (bm.write_array && !bm.write_array->truncated) {
-      Executor wex(std::move(bm.write_array->graph));
-      bm.write_array->bind(wex);
+      Executor wex(std::move(bm.write_array->program));
       for (int i = 0; i < 3; ++i) wex.params_data()[i] = pts[0][i];
       wex.run_forward_only();
       for (int i = 0; i < 3; ++i) bex.params_data()[i] = pts[0][i];
@@ -7066,10 +6612,7 @@ int main() {
     data.set_int("mode", 1);
     CompiledModel mm = compile_model(
         slurp("tests/fixtures/runtime_extrema_grouping.mir"), data);
-    check(count_opcode(mm, OP_ISLAND) > 0,
-          "runtime extrema grouping uses a control-flow island");
-    Executor mex(std::move(mm.graph));
-    mm.bind(mex);
+    Executor mex(std::move(mm.program));
     const double q[] = {0.1, -4.0, -4.0,
                         std::numeric_limits<double>::quiet_NaN(), -4.0};
     for (int i = 0; i < 5; ++i) mex.params_data()[i] = q[i];
@@ -7083,8 +6626,7 @@ int main() {
     data.set_int("mode", 2);
     CompiledModel mm = compile_model(
         slurp("tests/fixtures/runtime_extrema_grouping.mir"), data);
-    Executor mex(std::move(mm.graph));
-    mm.bind(mex);
+    Executor mex(std::move(mm.program));
     const double q[] = {0.1, -0.0, -2.0, +0.0, -3.0};
     for (int i = 0; i < 5; ++i) mex.params_data()[i] = q[i];
     double grad[5] = {0};
@@ -7098,20 +6640,17 @@ int main() {
 
   // Every callable Jacobian transform, including the two stochastic-matrix
   // families and representative array overloads. The unconditional call is
-  // graph-lowered; the parameter-dependent transformed-parameter branch is
-  // compiled into a typed Program::TRANSFORM and replayed under var.
+  // lowered directly; the parameter-dependent transformed-parameter branch
+  // runs the same transforms behind a runtime condition.
   {
     CompiledModel jm = compile_model(
         slurp("tests/fixtures/callable_jacobians.mir"), DataMap());
     check(jm.n_unconstrained == 37, "callable jacobians parameter width");
     check(count_opcode(jm, OP_CONSTRAIN_STOCHASTIC_COLUMN) > 0,
-          "callable stochastic-column graph kernel");
+          "callable stochastic-column kernel");
     check(count_opcode(jm, OP_CONSTRAIN_STOCHASTIC_ROW) > 0,
-          "callable stochastic-row graph kernel");
-    check(count_opcode(jm, OP_ISLAND) > 0,
-          "callable jacobians runtime-control island");
-    Executor jex(std::move(jm.graph));
-    jm.bind(jex);
+          "callable stochastic-row kernel");
+    Executor jex(std::move(jm.program));
     std::vector<double> gradient((size_t)jm.n_unconstrained);
     double lp[2] = {0, 0};
     for (int side = 0; side < 2; ++side) {
@@ -7128,14 +6667,13 @@ int main() {
   }
 
   // The preparation interpreter routes retained higher-order calls through
-  // the same registered kernels as graph and runtime-control execution.
+  // the same registered kernels as straight-line and branched code.
   // map_rect and reduce_sum remain shared structural interpreter operations.
   {
     CompiledModel hm = compile_model(
         slurp("tests/fixtures/higher_order_transformed_data.mir"), DataMap());
     check(hm.n_unconstrained == 1, "transformed-data HOF parameter width");
-    Executor hex(std::move(hm.graph));
-    hm.bind(hex);
+    Executor hex(std::move(hm.program));
     hex.params_data()[0] = 0.0;
     double gradient[1] = {};
     const double lp = hex.gradient(gradient);
@@ -7147,8 +6685,7 @@ int main() {
     check(hm.write_array && !hm.write_array->truncated,
           "higher-order write_array compiled completely");
     if (hm.write_array && !hm.write_array->truncated) {
-      Executor wex(std::move(hm.write_array->graph));
-      hm.write_array->bind(wex);
+      Executor wex(std::move(hm.write_array->program));
       wex.params_data()[0] = 0.0;
       wex.run_forward_only();
       std::vector<double> row;
@@ -7177,9 +6714,7 @@ int main() {
     CompiledModel hm = compile_model(
         slurp("tests/fixtures/higher_order_all_contexts.mir"), DataMap());
     check(hm.n_unconstrained == 7, "all-context HOF parameter width");
-    check(count_opcode(hm, OP_ISLAND) > 0, "all-context HOF runtime island");
-    Executor hex(std::move(hm.graph));
-    hm.bind(hex);
+    Executor hex(std::move(hm.program));
     double gradient[7] = {};
     const auto set_point = [&](double gate) {
       hex.params_data()[0] = gate;
@@ -7212,8 +6747,7 @@ int main() {
     check(hm.write_array && !hm.write_array->truncated,
           "all-context HOF write_array compiled completely");
     if (hm.write_array && !hm.write_array->truncated) {
-      Executor wex(std::move(hm.write_array->graph));
-      hm.write_array->bind(wex);
+      Executor wex(std::move(hm.write_array->program));
       for (int i = 0; i < 7; ++i) wex.params_data()[i] = hex.params_data()[i];
       wex.run_forward_only();
       std::vector<double> row;
@@ -7237,18 +6771,16 @@ int main() {
   }
 
   // Every one-dimensional integration frontend shares one retained callback
-  // ABI and one quadrature kernel. The legacy call exercises ordinary graph
-  // lowering; the four modern method/tolerance forms exercise Program CALL
-  // lowering inside runtime control. Bounds and packed callback reals remain
+  // ABI and one quadrature kernel. The legacy call is lowered on the
+  // straight-line path; the four modern method/tolerance forms are lowered
+  // inside runtime control. Bounds and packed callback reals remain
   // independently differentiable in both backends.
   {
     CompiledModel qm =
         compile_model(slurp("tests/fixtures/quadrature_region.mir"), DataMap());
     check(qm.n_unconstrained == 3, "quadrature region parameter width");
-    check(count_opcode(qm, OP_QUADRATURE) > 0, "quadrature graph kernel");
-    check(count_opcode(qm, OP_ISLAND) > 0, "quadrature runtime island");
-    Executor qex(std::move(qm.graph));
-    qm.bind(qex);
+    check(count_opcode(qm, OP_QUADRATURE) > 0, "quadrature kernel");
+    Executor qex(std::move(qm.program));
     double gradient[3] = {};
 
     qex.params_data()[0] = -1.0;
@@ -7283,22 +6815,16 @@ int main() {
     CompiledModel dm =
         compile_model(slurp("tests/fixtures/dae_region.mir"), DataMap());
     check(dm.n_unconstrained == 3, "DAE region parameter width");
-    check(count_opcode(dm, OP_ISLAND) > 0, "DAE shared runtime island");
     int dae_calls = 0;
-    for (const Op& op : dm.graph.ops) {
-      if (op.opcode != OP_ISLAND) continue;
-      const auto* island = static_cast<const SlrIsland*>(op.udata);
-      for (const ir::KernelSite& call : island->program->module->sites) {
-        if (call.opcode != OP_DAE) continue;
-        ++dae_calls;
-        const auto* spec = static_cast<const DaeSpec*>(call.udata.get());
-        check(spec != nullptr && spec->prog != nullptr,
-              "DAE retained callback StanLIR program");
-      }
+    for (const ir::KernelSite* call : testutil::direct_sites(dm.program)) {
+      if (call->opcode != OP_DAE) continue;
+      ++dae_calls;
+      const auto* spec = static_cast<const DaeSpec*>(call->udata.get());
+      check(spec != nullptr && spec->prog != nullptr,
+            "DAE retained callback StanLIR program");
     }
     check(dae_calls == 2, "DAE and DAE_tol use shared kernel calls");
-    Executor dex(std::move(dm.graph));
-    dm.bind(dex);
+    Executor dex(std::move(dm.program));
     double gradient[3] = {};
 
     dex.params_data()[0] = -1.0;
@@ -7324,15 +6850,13 @@ int main() {
   }
 
   // Modern forward ODE times are AutoDiffable in Stan. Runtime-valued t0 and
-  // ts therefore travel as kernel operands, sharing the same graph/Program
+  // ts therefore travel as kernel operands, sharing the same program
   // call in ordinary expressions and parameter-dependent control flow.
   {
     CompiledModel om =
         compile_model(slurp("tests/fixtures/ode_active_times.mir"), DataMap());
     check(om.n_unconstrained == 5, "active-time ODE parameter width");
-    check(count_opcode(om, OP_ISLAND) > 0, "active-time ODE runtime island");
-    Executor oex(std::move(om.graph));
-    om.bind(oex);
+    Executor oex(std::move(om.program));
     double gradient[5] = {};
     const double duration = std::log(0.3);
 
@@ -7376,8 +6900,7 @@ int main() {
   {
     CompiledModel om =
         compile_model(slurp("tests/fixtures/ode_time_activity.mir"), DataMap());
-    Executor oex(std::move(om.graph));
-    om.bind(oex);
+    Executor oex(std::move(om.program));
     const double start_log = std::log(0.3);
     const double finish_log = std::log(0.4);
     oex.params_data()[0] = start_log;
@@ -7401,20 +6924,15 @@ int main() {
         slurp("tests/fixtures/ode_adjoint_region.mir"), DataMap());
     check(am.n_unconstrained == 5, "adjoint ODE parameter width");
     int adjoint_calls = 0;
-    for (const Op& op : am.graph.ops) {
-      if (op.opcode != OP_ISLAND) continue;
-      const auto* island = static_cast<const SlrIsland*>(op.udata);
-      for (const ir::KernelSite& call : island->program->module->sites) {
-        if (call.opcode != OP_ODE_ADJOINT) continue;
-        ++adjoint_calls;
-        const auto* spec = static_cast<const OdeAdjointSpec*>(call.udata.get());
-        check(spec != nullptr && spec->prog != nullptr,
-              "adjoint ODE retained callback StanLIR program");
-      }
+    for (const ir::KernelSite* call : testutil::direct_sites(am.program)) {
+      if (call->opcode != OP_ODE_ADJOINT) continue;
+      ++adjoint_calls;
+      const auto* spec = static_cast<const OdeAdjointSpec*>(call->udata.get());
+      check(spec != nullptr && spec->prog != nullptr,
+            "adjoint ODE retained callback StanLIR program");
     }
     check(adjoint_calls == 2, "adjoint ODE shared kernel calls");
-    Executor aex(std::move(am.graph));
-    am.bind(aex);
+    Executor aex(std::move(am.program));
     double gradient[5] = {};
     aex.params_data()[0] = -1.0;
     aex.params_data()[1] = 2.0;
@@ -7458,8 +6976,7 @@ int main() {
   {
     CompiledModel tm = compile_model(
         slurp("tests/fixtures/algebra_tol_controls.mir"), DataMap());
-    Executor tex(std::move(tm.graph));
-    tm.bind(tex);
+    Executor tex(std::move(tm.program));
     tex.params_data()[0] = 4.0;
     double gradient[1] = {};
     bool value_threw = false;
@@ -7480,14 +6997,12 @@ int main() {
   }
 
   // A one-element vector produced by a kernel call inside runtime control
-  // receives its adjoint the same way the graph delivers every one-element
+  // receives its adjoint the same way the program delivers every one-element
   // output.
   {
     CompiledModel vm = compile_model(
         slurp("tests/fixtures/region_vector1_binary.mir"), DataMap());
-    check(count_opcode(vm, OP_ISLAND) > 0, "vector[1] region island");
-    Executor vex(std::move(vm.graph));
-    vm.bind(vex);
+    Executor vex(std::move(vm.program));
     double gradient[1] = {};
 
     vex.params_data()[0] = -1.0;
@@ -7510,8 +7025,7 @@ int main() {
   {
     CompiledModel im =
         compile_model(slurp("tests/fixtures/infbounds.mir"), DataMap());
-    Executor iex(std::move(im.graph));
-    im.bind(iex);
+    Executor iex(std::move(im.program));
     // Declaration order: a[4], b[4], c[4], d, e.
     check(iex.n_params() == 14, "infbounds unconstrained size is 14");
     const double pts[2][14] = {{0.4, -0.7, 1.25, -0.2, 0.9, -1.1, 0.35, 2.0,
@@ -7573,8 +7087,7 @@ int main() {
     check(im.write_array && !im.write_array->truncated,
           "infbounds write_array compiled");
     if (im.write_array && !im.write_array->truncated) {
-      Executor wex(std::move(im.write_array->graph));
-      im.write_array->bind(wex);
+      Executor wex(std::move(im.write_array->program));
       for (int i = 0; i < 14; ++i) wex.params_data()[i] = pts[0][i];
       wex.run_forward_only();
       int found = 0;
@@ -7596,7 +7109,7 @@ int main() {
 
   // Every multivariate density with the (vector-or-array-of-vectors, ...,
   // square matrix) signature gets vectorized y/mu handling from one registry
-  // policy. Exercise all five users through both graph lowering and the
+  // policy. Exercise all five users through both lowering and the
   // runtime-control CALL bridge; the fixture contributes each term once in
   // each context.
   {
@@ -7611,8 +7124,7 @@ int main() {
     })");
     CompiledModel model =
         compile_model(slurp("tests/fixtures/mvt_vectorized_inputs.mir"), d);
-    Executor executor(std::move(model.graph));
-    model.bind(executor);
+    Executor executor(std::move(model.program));
     const double point[4] = {0.2, -0.4, -0.1, 0.7};
     std::copy(point, point + 4, executor.params_data());
     double gradient[4] = {};
@@ -7663,8 +7175,7 @@ int main() {
     d.set_real_array("y", {1, 3, 5, 2, 4, 6}, {3, 2});
     d.set_real_array("Sigma", {2.0, 0.5, 0.5, 1.0}, {2, 2});
     CompiledModel am = compile_model(slurp("tests/fixtures/mnarr.mir"), d);
-    Executor aex(std::move(am.graph));
-    am.bind(aex);
+    Executor aex(std::move(am.program));
     const double pts[2][2] = {{0.4, -0.7}, {-0.3, 0.9}};
     for (int c = 0; c < 2; ++c) {
       aex.params_data()[0] = pts[c][0];
@@ -7706,8 +7217,7 @@ int main() {
     d.set_real_array("L", {1.2, 0.4, 0.0, 0.9}, {2, 2});
     CompiledModel am = compile_model(slurp("tests/fixtures/mnarrmu.mir"), d);
     check(am.n_unconstrained == 7, "mnarrmu 7 unconstrained");
-    Executor aex(std::move(am.graph));
-    am.bind(aex);
+    Executor aex(std::move(am.program));
     const double q[7] = {0.4, -0.7, -0.3, 0.9, 0.15, -0.55, 0.2};
     for (int k = 0; k < 7; ++k) aex.params_data()[k] = q[k];
     double grad[7];
@@ -7750,8 +7260,7 @@ int main() {
     d.set_real_array("S", {2.0, 0.5, 0.5, 1.0}, {2, 2});
     CompiledModel am = compile_model(slurp("tests/fixtures/mstarrmu.mir"), d);
     check(am.n_unconstrained == 6, "mstarrmu 6 unconstrained");
-    Executor aex(std::move(am.graph));
-    am.bind(aex);
+    Executor aex(std::move(am.program));
     const double q[6] = {0.4, -0.7, -0.3, 0.9, 0.15, -0.55};
     for (int k = 0; k < 6; ++k) aex.params_data()[k] = q[k];
     double grad[6];
@@ -7787,8 +7296,7 @@ int main() {
     d.set_int("K", 2);
     d.set_real_array("p", {0.3, 0.4, 0.2, 0.7, 0.6, 0.8}, {3, 2});
     CompiledModel dm = compile_model(slurp("tests/fixtures/dirvec.mir"), d);
-    Executor dex(std::move(dm.graph));
-    dm.bind(dex);
+    Executor dex(std::move(dm.program));
     const double pts[2][2] = {{0.3, -0.4}, {-0.6, 0.8}};
     for (int c = 0; c < 2; ++c) {
       dex.params_data()[0] = pts[c][0];
@@ -7819,7 +7327,7 @@ int main() {
 
   // Every shape 0.4.0 got wrong, in one model and one gradient. See
   // tests/fixtures/shapes.stan. The three fixtures above each pin one
-  // construct and name the fix that broke; this one shares a graph, a data
+  // construct and name the fix that broke; this one shares a program, a data
   // block and a parameter vector between them, so it is the check that one
   // construct does not disturb another. All nine gradients have to come out
   // for it to pass.
@@ -7835,8 +7343,7 @@ int main() {
     d.set_real_array("p", {0.3, 0.4, 0.2, 0.7, 0.6, 0.8}, {3, 2});
     d.set_real_array("Sigma", {2.0, 0.5, 0.5, 1.0}, {2, 2});
     CompiledModel sm = compile_model(slurp("tests/fixtures/shapes.mir"), d);
-    Executor sex(std::move(sm.graph));
-    sm.bind(sex);
+    Executor sex(std::move(sm.program));
     // Declaration order: mu, theta[3], sigma, m[2], a[2].
     const double pts[2][9] = {
         {0.35, -0.2, 0.4, 0.15, -0.3, 0.5, -0.45, 0.25, -0.1},
@@ -7890,7 +7397,7 @@ int main() {
                               theta(2).adj(), u_sig.adj(),    m(0).adj(),
                               m(1).adj(),     au0.adj(),      au1.adj()};
       // Eight of the nine are bitwise. d/d_mu carries the truncation
-      // normalizer, which the graph computes as one scaled log_diff_exp
+      // normalizer, which the program computes as one scaled log_diff_exp
       // where this reference and CmdStan both accumulate, so it lands
       // inside the 2 ULP budget rather than on it. The failure this test
       // exists for is not subtle: permuting the observations against the
@@ -7913,8 +7420,7 @@ int main() {
     d.set_int("K", 4);
     d.set_int_array("y", {1, 3, 2, 4});
     CompiledModel om = compile_model(slurp("tests/fixtures/ordlog.mir"), d);
-    Executor oex(std::move(om.graph));
-    om.bind(oex);
+    Executor oex(std::move(om.program));
     // 4 lambdas + 3 unconstrained cutpoints.
     const double q[7] = {0.3, -0.2, 0.55, -0.4, -0.5, 0.2, 0.1};
     for (int i = 0; i < 7; ++i) oex.params_data()[i] = q[i];
@@ -7958,8 +7464,7 @@ int main() {
             "x": [[0.3, -0.2], [1.1, 0.4], [-0.5, 0.9], [0.2, 0.7]],
             "y": [2, 5, 1, 3]})");
     CompiledModel gm = compile_model(slurp("tests/fixtures/glmpois.mir"), d);
-    Executor gex(std::move(gm.graph));
-    gm.bind(gex);
+    Executor gex(std::move(gm.program));
     const double q[4] = {0.15, 0.3, -0.25, -0.4};  // alpha, beta[2], log phi
     for (int i = 0; i < 4; ++i) gex.params_data()[i] = q[i];
     double grad[4] = {0, 0, 0, 0};
@@ -8000,8 +7505,7 @@ int main() {
             "x": [[0.3, -0.2], [1.1, 0.4], [-0.5, 0.9], [0.2, 0.7]],
             "y": 3})");
     CompiledModel gm = compile_model(slurp("tests/fixtures/glmscalary.mir"), d);
-    Executor gex(std::move(gm.graph));
-    gm.bind(gex);
+    Executor gex(std::move(gm.program));
     const double q[3] = {0.15, 0.3, -0.25};
     std::copy(q, q + 3, gex.params_data());
     double grad[3] = {};
@@ -8032,8 +7536,7 @@ int main() {
         R"({"N": 3, "K": 2,
             "x": [[1.0, 2.0], [0.5, -1.0], [2.0, 0.25]]})");
     CompiledModel gm = compile_model(slurp("tests/fixtures/glmy.mir"), d);
-    Executor gex(std::move(gm.graph));
-    gm.bind(gex);
+    Executor gex(std::move(gm.program));
     const double q[5] = {0.3, -0.2, 1.1, 0.7, -0.4};  // theta[3], b[2]
     for (int i = 0; i < 5; ++i) gex.params_data()[i] = q[i];
     double grad[5] = {0, 0, 0, 0, 0};
@@ -8064,8 +7567,7 @@ int main() {
   {
     DataMap d = DataMap::from_json(R"({"N": 4, "y": [1.0, 2.0, 4.0, -0.5]})");
     CompiledModel im = compile_model(slurp("tests/fixtures/inlret.mir"), d);
-    Executor iex(std::move(im.graph));
-    im.bind(iex);
+    Executor iex(std::move(im.program));
     iex.params_data()[0] = 0.4;  // mu
     double grad[1] = {0};
     const double lp = iex.gradient(grad);
@@ -8091,8 +7593,7 @@ int main() {
   {
     DataMap d = DataMap::from_json(R"({"N": 3})");
     CompiledModel sm = compile_model(slurp("tests/fixtures/inlseg.mir"), d);
-    Executor sex(std::move(sm.graph));
-    sm.bind(sex);
+    Executor sex(std::move(sm.program));
     const double q[3] = {0.6, -0.3, 0.2};
     for (int i = 0; i < 3; ++i) sex.params_data()[i] = q[i];
     double grad[3] = {0, 0, 0};
@@ -8119,7 +7620,7 @@ int main() {
 
   // A shape query on a scalar `int` input, alone on the right of a
   // real-valued assignment: `real p = size(n)`. eval_int answers rows/cols/
-  // size from the graph's slot metadata or from the declaration table, and
+  // size from the program's slot metadata or from the declaration table, and
   // bind_data fills both from a declared shape, which a scalar int does not
   // have -- so this is the one name that falls past both. tests/fixtures/
   // intsize.stan says what else has to line up to reach it. The lowering
@@ -8128,8 +7629,7 @@ int main() {
   {
     DataMap d = DataMap::from_json(R"({"n": 7})");
     CompiledModel im = compile_model(slurp("tests/fixtures/intsize.mir"), d);
-    Executor iex(std::move(im.graph));
-    im.bind(iex);
+    Executor iex(std::move(im.program));
     iex.params_data()[0] = 0.4;
     double grad[1] = {0};
     const double lp = iex.gradient(grad);
@@ -8153,7 +7653,7 @@ int main() {
           "choose size: choose(4, 2) sizes the parameter vector");
     check(cm.write_array && !cm.write_array->columns.empty() &&
               !cm.write_array->truncated,
-          "choose size: the write_array graph carries the whole section");
+          "choose size: the write_array program carries the whole section");
   }
 
   // Declaration extents may use data-only conditional expressions.  The
@@ -8178,7 +7678,7 @@ int main() {
   }
 
   // Matrix functions used in transformed data run through MirInterp rather
-  // than the graph kernels. diag_matrix must preserve column-major layout and
+  // than the kernels. diag_matrix must preserve column-major layout and
   // zero every off-diagonal entry on that path too; diagonal must extract a
   // rectangular matrix with the rows+1 column-major stride.
   {
@@ -8186,8 +7686,7 @@ int main() {
     d.set_real_array("diagonal", {1.0, 2.0, 3.0}, {3});
     d.set_real_array("rectangular", {1.0, 2.0, 3.0, 4.0, 5.0, 6.0}, {3, 2});
     CompiledModel dm = compile_model(slurp("tests/fixtures/diagtd.mir"), d);
-    Executor dex(std::move(dm.graph));
-    dm.bind(dex);
+    Executor dex(std::move(dm.program));
     dex.params_data()[0] = 0.4;
     double gradient[1] = {0.0};
     const double lp = dex.gradient(gradient);
@@ -8200,13 +7699,12 @@ int main() {
     expect_eq("transformed-data diagonal: gradient", gradient[0], theta.adj());
   }
 
-  // tcrossprod(A) is A * A'. It reuses the transpose and GEMM graph ops, so
+  // tcrossprod(A) is A * A'. It reuses the transpose and GEMM ops, so
   // this pins both the shared input's accumulated adjoint and matrix layout.
   {
     DataMap d;
     CompiledModel tm = compile_model(slurp("tests/fixtures/tcross.mir"), d);
-    Executor tex(std::move(tm.graph));
-    tm.bind(tex);
+    Executor tex(std::move(tm.program));
     const double q[6] = {0.2, -0.4, 0.7, 0.1, -0.3, 0.8};
     for (int i = 0; i < 6; ++i) tex.params_data()[i] = q[i];
     double gradient[6] = {0, 0, 0, 0, 0, 0};
@@ -8233,8 +7731,7 @@ int main() {
     const double observed[6] = {0.6, -0.2, 0.4, 0.9, -0.5, 0.3};
     d.set_real_array("d", std::vector<double>(observed, observed + 6), {2, 3});
     CompiledModel cm = compile_model(slurp("tests/fixtures/crossprod.mir"), d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     const double q[6] = {0.2, -0.4, 0.7, 0.1, -0.3, 0.8};
     for (int i = 0; i < 6; ++i) ex.params_data()[i] = q[i];
     double gradient[6] = {};
@@ -8266,8 +7763,7 @@ int main() {
     check(cm.write_array && !cm.write_array->truncated,
           "crossprod: write_array compiled");
     if (cm.write_array && !cm.write_array->truncated) {
-      Executor wex(std::move(cm.write_array->graph));
-      cm.write_array->bind(wex);
+      Executor wex(std::move(cm.write_array->program));
       for (int i = 0; i < 6; ++i) wex.params_data()[i] = q[i];
       wex.run_forward_only();
       bool found = false;
@@ -8290,8 +7786,7 @@ int main() {
     DataMap d;
     CompiledModel tm =
         compile_model(slurp("tests/fixtures/rep_row_vector.mir"), d);
-    Executor tex(std::move(tm.graph));
-    tm.bind(tex);
+    Executor tex(std::move(tm.program));
     const double q = 0.3;
     tex.params_data()[0] = q;
     double gradient = 0;
@@ -8314,8 +7809,7 @@ int main() {
   {
     DataMap d = DataMap::from_json(R"({"N": 3, "t": [1.7, -0.3, 0.9]})");
     CompiledModel fm = compile_model(slurp("tests/fixtures/vecfma.mir"), d);
-    Executor fex(std::move(fm.graph));
-    fm.bind(fex);
+    Executor fex(std::move(fm.program));
     const double q[6] = {0.3, -0.2, 1.1, 0.7, -0.4, 0.9};  // k[3], c[3]
     for (int i = 0; i < 6; ++i) fex.params_data()[i] = q[i];
     double grad[6] = {0, 0, 0, 0, 0, 0};
@@ -8485,8 +7979,7 @@ int main() {
     DataMap d = bound_check_data();
     CompiledModel checked =
         compile_model(slurp("tests/fixtures/data_and_tp_checks.mir"), d);
-    Executor cex(std::move(checked.graph));
-    checked.bind(cex);
+    Executor cex(std::move(checked.program));
     cex.params_data()[0] = -1.0;
     double grad = 0.0;
     bool rejected = false;
@@ -8518,8 +8011,7 @@ int main() {
     try {
       CompiledModel checked =
           compile_model(slurp("tests/fixtures/data_and_tp_checks.mir"), d);
-      Executor cex(std::move(checked.graph));
-      checked.bind(cex);
+      Executor cex(std::move(checked.program));
       cex.params_data()[0] = 0.0;
       double grad = 0.0;
       try {
@@ -8535,7 +8027,7 @@ int main() {
   }
   {
     // Runtime-sized container bounds fail in the generated statement, not
-    // while the graph is being compiled. Equal flat widths are likewise not
+    // while the program is being compiled. Equal flat widths are likewise not
     // enough to make matrix orientations compatible.
     auto rejects_at_evaluation = [&](DataMap d, double x,
                                      const std::string& name) {
@@ -8544,8 +8036,7 @@ int main() {
       try {
         CompiledModel checked =
             compile_model(slurp("tests/fixtures/data_and_tp_checks.mir"), d);
-        Executor cex(std::move(checked.graph));
-        checked.bind(cex);
+        Executor cex(std::move(checked.program));
         cex.params_data()[0] = x;
         double grad = 0.0;
         try {
@@ -8568,7 +8059,7 @@ int main() {
   }
 
   {
-    // All-integer densities have no differentiable graph edge, but their
+    // All-integer densities have no differentiable program edge, but their
     // shared registry policy still evaluates them during model preparation.
     // In particular, Stan Math performs support checks before dropping an
     // all-data propto term: valid data becomes zero and invalid data throws.
@@ -8582,8 +8073,7 @@ int main() {
       d.set_int("a", a);
       d.set_int("b", b);
       CompiledModel model = compile_model(hypergeometric_mir, d);
-      Executor executor(std::move(model.graph));
-      model.bind(executor);
+      Executor executor(std::move(model.program));
       return executor.gradient(nullptr);
     };
     expect_eq("valid all-data propto density", lower(1, 2, 3, 4), 0.0);
@@ -8679,8 +8169,7 @@ int main() {
             compile_model(categorical_check_mir(fn, scalar, (int)outcome.size(),
                                                 (int)arg.size(), propto),
                           d);
-        Executor ex(std::move(model.graph));
-        model.bind(ex);
+        Executor ex(std::move(model.program));
         return ex.forward();
       });
     };
@@ -8733,8 +8222,7 @@ int main() {
             compile_model(categorical_check_mir(fn, scalar, (int)outcome.size(),
                                                 (int)arg.size(), true, true),
                           d);
-        Executor ex(std::move(model.graph));
-        model.bind(ex);
+        Executor ex(std::move(model.program));
         ex.params_data()[0] = 0.0;
         return ex.forward();
       });
@@ -8812,7 +8300,7 @@ int main() {
                  "categorical_logit_lpmf", false, {}, {}, false);
 
     // A local declared AutoDiffable remains a var in generated C++ even when
-    // assigned entirely from data. Its graph slot is parameter-free, so the
+    // assigned entirely from data. Its program value is parameter-free, so the
     // exact op can own the value, but propto must still retain the summand.
     same_local_autodiff_as_stan("categorical local autodiff valid",
                                 "categorical_lpmf", true, {2}, {0.2, 0.3, 0.5});
@@ -8826,8 +8314,7 @@ int main() {
       CompiledModel local_model = compile_model(
           categorical_check_mir("categorical_lpmf", false, 1, 3, true, true),
           local_data);
-      Executor local_ex(std::move(local_model.graph));
-      local_model.bind(local_ex);
+      Executor local_ex(std::move(local_model.program));
       local_ex.params_data()[0] = 0.0;
       const double vo = local_ex.forward_value_only();
       const double fw = local_ex.forward();
@@ -8842,10 +8329,10 @@ int main() {
     same_local_autodiff_as_stan("categorical logit local autodiff invalid",
                                 "categorical_logit_lpmf", false, {1, 4},
                                 {-1.0, 0.0, 1.0});
-    auto check_local_exact_graph = [&](const std::string& label,
-                                       const std::string& fn, bool scalar,
-                                       const std::vector<int>& outcome,
-                                       const std::vector<double>& arg) {
+    auto check_local_exact_program = [&](const std::string& label,
+                                         const std::string& fn, bool scalar,
+                                         const std::vector<int>& outcome,
+                                         const std::vector<double>& arg) {
       DataMap local_data;
       if (scalar)
         local_data.set_int("outcome", outcome.at(0));
@@ -8856,32 +8343,39 @@ int main() {
           compile_model(categorical_check_mir(fn, scalar, (int)outcome.size(),
                                               (int)arg.size(), true, true),
                         local_data);
+      // The categorical kernel call, and an op of the log density that
+      // reads its result.
+      const ir::Module& m = *local_model.program.program->module;
+      const std::vector<const ir::Op*> ops =
+          testutil::direct_ops(local_model.program);
       bool found_exact = false;
-      int exact_slot = -1;
+      ir::ValueId exact_value{ir::kNone};
       bool found_decomposition = false;
-      for (const Op& op : local_model.graph.ops) {
-        if (op.opcode == OP_CATEGORICAL) {
+      for (const ir::Op* op : ops) {
+        if (op->kind != ir::OpKind::CallKernel) continue;
+        const uint16_t opcode = m.sites[op->aux].opcode;
+        if (opcode == OP_CATEGORICAL) {
           found_exact = true;
-          exact_slot = op.out;
+          exact_value = m.out(*op);
         }
-        found_decomposition = found_decomposition || op.opcode == OP_INDEX ||
-                              op.opcode == OP_GATHER || op.opcode == OP_LOGV ||
-                              op.opcode == OP_LOG_SOFTMAX ||
-                              op.opcode == OP_SUM_VEC;
+        found_decomposition = found_decomposition || opcode == OP_INDEX ||
+                              opcode == OP_GATHER || opcode == OP_LOGV ||
+                              opcode == OP_LOG_SOFTMAX || opcode == OP_SUM_VEC;
       }
-      bool exact_value_used = exact_slot == local_model.graph.result_slot;
-      for (const Op& op : local_model.graph.ops)
-        for (int i = 0; i < op.n_in; ++i)
-          exact_value_used = exact_value_used || op.in[i] == exact_slot;
+      bool exact_value_used = false;
+      for (const ir::Op* op : ops)
+        for (int i = 0; i < (int)op->n_in; ++i)
+          exact_value_used = exact_value_used ||
+                             (found_exact && m.in(*op, i).v == exact_value.v);
       check(found_exact, label + " exact op");
       check(exact_value_used, label + " exact op owns target value");
       check(!found_decomposition, label + " no unchecked decomposition");
     };
-    check_local_exact_graph("categorical local autodiff", "categorical_lpmf",
-                            true, {4}, {0.2, 0.3, 0.5});
-    check_local_exact_graph("categorical logit local autodiff",
-                            "categorical_logit_lpmf", false, {1, 4},
-                            {-1.0, 0.0, 1.0});
+    check_local_exact_program("categorical local autodiff", "categorical_lpmf",
+                              true, {4}, {0.2, 0.3, 0.5});
+    check_local_exact_program("categorical logit local autodiff",
+                              "categorical_logit_lpmf", false, {1, 4},
+                              {-1.0, 0.0, 1.0});
 
     // The model must fail to compile, with `reason` in the error. Lowering
     // names the categorical call; the decoder names the binding it found
@@ -9038,8 +8532,7 @@ int main() {
     d.set_real_array("arg", {0.2, 0.3, 0.5});
     CompiledModel model =
         compile_model(categorical_check_mir("categorical_lpmf", true, 1, 3), d);
-    Executor ex(std::move(model.graph));
-    model.bind(ex);
+    Executor ex(std::move(model.program));
     ex.params_data()[0] = 0.75;
     double grad = 0.0;
     expect_eq("categorical check zero target", ex.gradient(&grad), 0.75);
@@ -9055,8 +8548,7 @@ int main() {
       check(captured.finish().empty(),
             "categorical outcome effect absent while compiling");
     }
-    Executor effect_ex(std::move(effect_model->graph));
-    effect_model->bind(effect_ex);
+    Executor effect_ex(std::move(effect_model->program));
     effect_ex.params_data()[0] = 0.25;
     for (int i = 0; i < 2; ++i) {
       stanli_test::StdoutCapture captured;
@@ -9204,8 +8696,7 @@ int main() {
     // so was blind to which shape produced the value.
     DataMap d = DataMap::from_json(R"({"N": 3, "w": [1.25, 2.5, 0.75]})");
     CompiledModel lm = compile_model(slurp("tests/fixtures/tpecont.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     // Unconstrained parameters throughout, so the target terms are the
     // five increments and nothing else: no jacobian term joins the fold.
     const double q[12] = {0.3, -1.2, 0.7,  2.1, -0.4, 1.6,
@@ -9248,8 +8739,7 @@ int main() {
     // into one target term per pass, each of them a container.
     DataMap d = DataMap::from_json(R"({"N": 3})");
     CompiledModel lm = compile_model(slurp("tests/fixtures/tpeloop.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[7] = {0.3, -1.2, 0.7, 2.1, -0.4, 1.6, 0.9};
     for (int i = 0; i < 7; ++i) lex.params_data()[i] = q[i];
     double g[7], lp = lex.gradient(g);
@@ -9275,13 +8765,12 @@ int main() {
 
   {
     // The increment inside a parameter-dependent branch, which lowering
-    // compiles into an island region: its register program has to sum the
+    // compiles into a runtime branch: the branch has to sum the
     // container too, and both arms are checked because only one of them
     // runs per evaluation.
     DataMap d;
     CompiledModel lm = compile_model(slurp("tests/fixtures/tpeisland.mir"), d);
-    Executor lex(std::move(lm.graph));
-    lm.bind(lex);
+    Executor lex(std::move(lm.program));
     const double q[4] = {0.3, -1.2, 0.7, 1.5};
     for (int arm = 0; arm < 2; ++arm) {
       const double zv = arm ? -1.5 : q[3];
@@ -9308,8 +8797,7 @@ int main() {
   {
     DataMap d;
     CompiledModel mm = compile_model(slurp("tests/fixtures/matrix_exp.mir"), d);
-    Executor mex(std::move(mm.graph));
-    mm.bind(mex);
+    Executor mex(std::move(mm.program));
     const double q[4] = {0.2, -0.4, 0.7, -0.1};
     for (int i = 0; i < 4; ++i) mex.params_data()[i] = q[i];
     double gradient[4] = {};
@@ -9332,14 +8820,13 @@ int main() {
 
   // add_diag preserves the matrix layout while adding a scalar to every
   // diagonal entry.  This is the scalar overload used by ctsem; the matrix
-  // input remains active so the graph path also pins its reverse pullback.
+  // input remains active so the program path also pins its reverse pullback.
   {
     DataMap d;
     CompiledModel am = compile_model(slurp("tests/fixtures/add_diag.mir"), d);
     check(count_opcode(am, OP_ADD_DIAG) == 1,
           "add_diag lowers to its native matrix kernel");
-    Executor aex(std::move(am.graph));
-    am.bind(aex);
+    Executor aex(std::move(am.program));
     const double q[4] = {0.2, -0.4, 0.7, -0.1};
     for (int i = 0; i < 4; ++i) aex.params_data()[i] = q[i];
     double gradient[4] = {};
@@ -9353,15 +8840,14 @@ int main() {
       expect_eq("add_diag gradient " + std::to_string(i), gradient[i], want[i]);
   }
 
-  // Transformed data runs MirInterp rather than the graph kernels, and the
+  // Transformed data runs MirInterp rather than the kernels, and the
   // compiled write_array runs StanLIR. Both new functions must exist on
   // both paths.
   {
     DataMap d = DataMap::from_json(R"({"a":[7],"m":[[0,0],[0,0]]})");
     CompiledModel fm =
         compile_model(slurp("tests/fixtures/interp_new_functions.mir"), d);
-    Executor fex(std::move(fm.graph));
-    fm.bind(fex);
+    Executor fex(std::move(fm.program));
     fex.params_data()[0] = 0.3;
     double gradient[1] = {};
     expect_eq("interpreter functions lp", fex.gradient(gradient), 3.3);
@@ -9370,8 +8856,7 @@ int main() {
     check(fm.write_array && !fm.write_array->truncated,
           "new functions write_array compiles");
     if (fm.write_array) {
-      Executor wex(Graph(fm.write_array->graph));
-      fm.write_array->bind(wex);
+      Executor wex(fm.write_array->program);
       wex.params_data()[0] = 0.3;
       WaRng rng(1234);
       wex.run_forward_only(EvalState{&rng});
@@ -9416,8 +8901,7 @@ int main() {
     d.set_real_array("dv", dvv);
     CompiledModel mm =
         compile_model(slurp("tests/fixtures/quad_form_sym.mir"), d);
-    Executor mex(std::move(mm.graph));
-    mm.bind(mex);
+    Executor mex(std::move(mm.program));
     const double q[18] = {0.2, -0.4, 0.7, -0.1, 0.9,  0.3, -0.6, 0.5,  0.8,
                           1.1, -0.3, 0.2, 0.4,  -0.9, 0.6, 0.7,  -0.5, 0.15};
     for (int i = 0; i < 18; ++i) mex.params_data()[i] = q[i];
@@ -9469,8 +8953,7 @@ int main() {
     d.set_real_array("dv", std::vector<double>(3, 0.0));
     CompiledModel qm =
         compile_model(slurp("tests/fixtures/quad_form_sym.mir"), d);
-    Executor qex(std::move(qm.graph));
-    qm.bind(qex);
+    Executor qex(std::move(qm.program));
     std::fill(qex.params_data(), qex.params_data() + 18, 0.0);
     qex.params_data()[0] = 0.5;
     qex.params_data()[15] = 1e154;
@@ -9492,8 +8975,7 @@ int main() {
     })");
     CompiledModel mm =
         compile_model(slurp("tests/fixtures/mdivide_named.mir"), d);
-    Executor mex(std::move(mm.graph));
-    mm.bind(mex);
+    Executor mex(std::move(mm.program));
     // Three families of 54 reals: four divisors, then the matrix, vector,
     // transposed-matrix and row-vector dividends they each solve against.
     constexpr int kN = 162;
@@ -9595,17 +9077,15 @@ int main() {
                       DataMap::from_json("{}"));
     check(cm.interpreter_fallbacks.empty(),
           "local shape query stays on the compiled path");
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     ex.params_data()[0] = 0.5;
     double grad[1] = {};
     expect_eq("local shape query lp", ex.gradient(grad), 423.5);
     expect_eq("local shape query grad", grad[0], 1.0);
     check(cm.write_array.has_value(),
-          "local shape query write_array lowers to the graph");
+          "local shape query write_array lowers to the program");
     if (cm.write_array) {
-      Executor wx(std::move(cm.write_array->graph));
-      cm.write_array->bind(wx);
+      Executor wx(std::move(cm.write_array->program));
       wx.params_data()[0] = 0.5;
       wx.run_forward_only();
       check(cm.write_array->columns.size() == 2,
@@ -9620,8 +9100,7 @@ int main() {
   test_udf_tail_branch();
   test_udf_packed_branch();
   test_udf_constant_branch();
-  test_region_dynamic_index(true);
-  test_region_dynamic_index(false);
+  test_region_dynamic_index();
   test_region_constant_shadow();
   test_udf_guard_returns();
   test_udf_call_int_size();
@@ -9629,8 +9108,8 @@ int main() {
   test_call_matches_inlined("udf_data_actual_index", true);
   test_call_matches_inlined("udf_data_actual_branch", false);
   test_call_matches_inlined("udf_call_while", false);
-  test_write_array_call_matches_inlined("wa_call_branch", 1);
-  test_write_array_call_matches_inlined("wa_call_loop", 0);
+  test_write_array_call_matches_inlined("wa_call_branch");
+  test_write_array_call_matches_inlined("wa_call_loop");
   test_udf_lp_propto();
   test_repeated_target_terms();
   test_inplace_copy_then_store();

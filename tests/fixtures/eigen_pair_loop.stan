@@ -1,7 +1,5 @@
 // As eigen_pair.stan, but a loop over the data changes the diagonal of A
 // between the two calls, so the second call must solve its own matrix.
-// test_eigen also compiles it with STANLI_STRUCTURED_LOOPS=force, which keeps
-// the loop as one op.
 data {
   int<lower=2> N;
   matrix[N, N] X;

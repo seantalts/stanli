@@ -2,7 +2,7 @@
 // Algorithm selection and tolerances live in QuadratureSpec; callback
 // execution is shared with ODE/algebra through RetainedCallback and its
 // compiled StanLIR program (callback_runner.hpp).
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/quadrature.hpp>

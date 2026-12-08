@@ -152,13 +152,10 @@ def render():
     # when a new function is wired up. A mention is not proof of support,
     # hence the explicit, reviewed refusals below.
     inventory_names = {s.name for s in signatures}
-    # graph_print.cpp spells StanLIR op kinds ("arg", "const", ...) for
-    # dumps; it dispatches no Stan function.
     runtime = "\n".join(p.read_text() for base in
                         (REPO / "runtime/src", REPO / "runtime/include/stanli")
                         for p in sorted(base.iterdir())
-                        if p.suffix in (".cpp", ".hpp")
-                        and p.name != "graph_print.cpp")
+                        if p.suffix in (".cpp", ".hpp"))
     literals = set(re.findall(r'"([A-Za-z][A-Za-z0-9_]+)"', runtime))
     macros = set(re.findall(r"X\(OP_[A-Z_0-9]+,\s*([A-Za-z_0-9]+),", runtime))
     candidates = inventory_names & (literals | macros)

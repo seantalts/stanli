@@ -1,6 +1,6 @@
 // The numerical preparation behind the observation collapse's closed forms.
-// Not installed. Kept apart from collapse.cpp so the graph pass does not
-// compile a linear-algebra library.
+// Not installed. Kept apart from stanlir_collapse.cpp so the pass itself
+// does not compile a linear-algebra library.
 #ifndef STANLI_COLLAPSE_LINEAR_HPP
 #define STANLI_COLLAPSE_LINEAR_HPP
 

@@ -1,18 +1,18 @@
-// The graph compiler: portable or legacy transformed-MIR text -> executable
-// graph, sized against a concrete dataset. Scope: straight-line log_prob;
-// unsupported constructs raise CompileError naming the construct.
+// The model compiler: portable or legacy transformed-MIR text -> one StanLIR
+// program for log_prob and one for write_array, sized against a concrete
+// dataset. Unsupported constructs raise CompileError naming the construct.
 //
 // Generated lower/upper checks keep their source phase: prepare_data checks
-// run at construction, while log_prob/write_array checks stay ordered graph
-// effects. Structural value checks remain an explicit compatibility seam.
+// run at construction, while log_prob/write_array checks stay ordered
+// effects of the programs.
 #ifndef STANLI_COMPILE_HPP
 #define STANLI_COMPILE_HPP
 
 #include <stanli/data.hpp>
 #include <stanli/init_interp.hpp>
-#include <stanli/graph.hpp>
 #include <stanli/message.hpp>
 #include <stanli/mir.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <optional>
 #include <map>
@@ -40,7 +40,7 @@ struct StanMathCompileError : CompileError {
 };
 
 struct CompiledModel {
-  Graph graph;
+  ModelProgram program;
   std::vector<std::string> param_names;  // declaration order (flat)
   // Output variables that carry declaration annotations, by name, in
   // declaration order; unannotated variables are absent.
@@ -254,31 +254,21 @@ struct CompiledModel {
   const ParamView& leaf_view(const ParamLeaf& leaf) const {
     return leaf.column >= 0 ? views[(size_t)leaf.column] : leaf.own;
   }
-  // Slot fills for data + constants, applied after Executor construction.
-  std::vector<std::pair<int, std::vector<double>>> fills;
-
-  void bind(Executor& ex) const {
-    for (const auto& f : fills) {
-      ex.set_values(f.first, f.second.data(), f.second.size());
-    }
-  }
-
-  // CmdStan's write_array: a second, forward-only graph over the same
+  // CmdStan's write_array: a second, forward-only program over the same
   // unconstrained draw that produces every CSV column -- constrained
   // parameters, transformed parameters, generated quantities -- in CmdStan's
-  // column order. The log_prob graph deliberately does not compute these:
+  // column order. The log_prob program deliberately does not compute these:
   // nothing in the target depends on a transformed parameter that the target
   // does not already read, and generated quantities never reach it at all.
   struct WriteArray {
-    Graph graph;
+    ModelProgram program;
     std::vector<ParamView> columns;  // CSV order
     // Index into `columns` where each section starts. Everything before
     // n_tp_start is a constrained parameter, [n_tp_start, n_gq_start) is a
     // transformed parameter, the rest is a generated quantity.
     size_t n_tp_start = 0;
     size_t n_gq_start = 0;
-    std::vector<std::pair<int, std::vector<double>>> fills;
-    int64_t n_unconstrained = 0;  // must agree with the log_prob graph's
+    int64_t n_unconstrained = 0;  // must agree with the log_prob program's
     // What stopped lowering early, while lowering retries the section with
     // more loops unrolled. compile_model refuses the model with this reason
     // when it is still set at the end: there is no interpreted write_array,
@@ -287,12 +277,6 @@ struct CompiledModel {
     // Lowered on a second thread, beside the log_prob lowering. For tests;
     // nothing branches on it.
     bool lowered_in_parallel = false;
-
-    void bind(Executor& ex) const {
-      for (const auto& f : fills) {
-        ex.set_values(f.first, f.second.data(), f.second.size());
-      }
-    }
   };
   std::optional<WriteArray> write_array;
 
@@ -329,7 +313,7 @@ struct CompiledModel {
 
 // `seed` is the model-construction seed: transformed data's RNG calls draw
 // from create_rng(seed, 0), exactly as CmdStan's generated constructor does.
-// The section runs once here and its values are baked into both graphs, so
+// The section runs once here and its values are baked into both programs, so
 // a different seed means a different compiled model. Generated-quantities
 // draws are unrelated; those streams are the caller's (see rng_draw.hpp).
 // The default matches the reference drivers and BridgeStan's convention.

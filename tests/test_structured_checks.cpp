@@ -3,7 +3,7 @@
 // These are not parameter transforms: stanc emits FnCheck after a data,
 // transformed-parameter, or generated-quantity declaration. The value may be
 // an array, whose JSON/interpreter storage interleaves leaves even though the
-// lowered graph keeps each leaf contiguous.
+// lowered program keeps each leaf contiguous.
 #include "env_helpers.hpp"
 #include "portable_mir_writer.hpp"
 
@@ -360,12 +360,12 @@ void test_nested_layout_and_malformed() {
         }) == Outcome::Accepted,
         "zero outer batch does not allocate one leaf's scratch storage");
 
-  stanli::StructuredCheckSpec graph_spec;
-  graph_spec.kind = Transform::Simplex;
-  graph_spec.leaf = stanli::StructuredLeaf::Vector;
-  graph_spec.storage = stanli::StructuredStorage::ContiguousLeaves;
-  graph_spec.name = "x";
-  graph_spec.dims = dims;
+  stanli::StructuredCheckSpec lowered_spec;
+  lowered_spec.kind = Transform::Simplex;
+  lowered_spec.leaf = stanli::StructuredLeaf::Vector;
+  lowered_spec.storage = stanli::StructuredStorage::ContiguousLeaves;
+  lowered_spec.name = "x";
+  lowered_spec.dims = dims;
   std::vector<double> contiguous;
   for (int64_t leaf = 0; leaf < batch; ++leaf) {
     const double a = 0.1 + 0.01 * (double)leaf;
@@ -373,20 +373,20 @@ void test_nested_layout_and_malformed() {
   }
   check(outcome([&] {
           stanli::check_structured_value(
-              contiguous.data(), (int64_t)contiguous.size(), graph_spec);
+              contiguous.data(), (int64_t)contiguous.size(), lowered_spec);
         }) == Outcome::Accepted,
-        "graph-contiguous nested structured leaves are accepted");
+        "contiguous lowered nested structured leaves are accepted");
   contiguous[3 + 2] += 0.1;
-  bool graph_named_second = false;
+  bool lowered_named_second = false;
   try {
     stanli::check_structured_value(contiguous.data(),
-                                   (int64_t)contiguous.size(), graph_spec);
+                                   (int64_t)contiguous.size(), lowered_spec);
   } catch (const std::domain_error& e) {
-    graph_named_second =
+    lowered_named_second =
         std::string(e.what()).find("x[1][2]") != std::string::npos;
   }
-  check(graph_named_second,
-        "graph-contiguous nested leaves retain failure order and name");
+  check(lowered_named_second,
+        "contiguous lowered nested leaves retain failure order and name");
 
   Stmt wrong_arity = nested;
   wrong_arity.fn_args.push_back(var("x", UnsizedLeaf::Vector, 2));
@@ -576,8 +576,7 @@ void test_runtime_phases() {
       DataMap::from_json_file("tests/fixtures/structured_checks.json");
 
   CompiledModel density = stanli::compile_model(mir, data);
-  Executor dex(std::move(density.graph));
-  density.bind(dex);
+  Executor dex(std::move(density.program));
   dex.params_data()[0] = -0.25;
   dex.params_data()[1] = 0.0;
   double grad[2]{};
@@ -594,8 +593,7 @@ void test_runtime_phases() {
   check(wa.write_array.has_value(),
         "structured-check fixture has compiled write_array");
   if (wa.write_array) {
-    Executor wex(std::move(wa.write_array->graph));
-    wa.write_array->bind(wex);
+    Executor wex(std::move(wa.write_array->program));
     wex.params_data()[0] = 0.0;
     wex.params_data()[1] = 1.0;
     check(outcome([&] { wex.run_forward_only(); }) == Outcome::Domain,

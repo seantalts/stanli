@@ -36,7 +36,7 @@ namespace ir {
 inline constexpr uint32_t kNone = UINT32_MAX;
 
 // Kernel scratch on the tape starts on a multiple of this many doubles
-// (64 bytes), as executor.cpp aligns graph scratch.
+// (64 bytes).
 inline constexpr int64_t kScratchAlignment = 8;
 
 using KernelFn = void (*)(KernelCtx&);
@@ -446,20 +446,14 @@ struct KernelSite {
   // immutable table). The Bwd may run it again from the same operands
   // instead of saving its result on the tape.
   bool rematerializable = false;
-  // The caller binds this site's KernelCtx (IrFrame::ctxs) once, with its
-  // buffers, scratch, idata, udata and state, as the graph executor bound an
-  // op; the interpreter then runs the bound context as it is, and the Fwd and
-  // Bwd share it. Its scratch persists between them, so it never goes on the
-  // tape. The outer graph program (stanlir_lower_graph.hpp) uses this.
-  bool prebound = false;
 };
 
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
 bool is_table_unary(uint32_t opcode);
 
-// A KernelSite bound to the registered kernel for `opcode`, sized exactly as
-// the graph executor sizes an op with these slot lengths (scratch, state,
-// primal reads). Returns false when no kernel is registered.
+// A KernelSite bound to the registered kernel for `opcode` and sized for
+// these input and output lengths (scratch, state, primal reads). Returns
+// false when no kernel is registered.
 bool bind_kernel_site(uint16_t opcode, uint8_t variant,
                       const std::vector<int64_t>& in_len, int64_t out_len,
                       std::vector<int32_t> idata,

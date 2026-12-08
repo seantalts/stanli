@@ -39,8 +39,7 @@ int main() {
   {
     DataMap d = data_for(3, 2.5);
     CompiledModel cm = compile_model(mir, d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     expect_true("3 parameters", ex.n_params() == 3);
     for (int64_t i = 0; i < ex.n_params(); ++i) ex.params_data()[i] = 0.1;
     std::vector<double> g((size_t)ex.n_params());
@@ -71,8 +70,7 @@ int main() {
   {
     DataMap d = data_for(200, 2.5);
     CompiledModel cm = compile_model(mir, d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     for (int64_t i = 0; i < ex.n_params(); ++i) ex.params_data()[i] = 0.1;
     std::vector<double> g((size_t)ex.n_params());
     bool threw = false;
@@ -107,8 +105,7 @@ int main() {
                 msg.find("N is -2") != std::string::npos);
     for (const double x : {0.5, 20.0}) {
       CompiledModel cm = compile_model(fatal, n(x > 10 ? 3 : 200));
-      Executor ex(std::move(cm.graph));
-      cm.bind(ex);
+      Executor ex(std::move(cm.program));
       ex.params_data()[0] = x;
       std::vector<double> g(1);
       msg.clear();
@@ -139,8 +136,7 @@ int main() {
     });
     DataMap d = data_for(7, 2.5);
     CompiledModel cm = compile_model(mir, d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     for (int64_t i = 0; i < ex.n_params(); ++i) ex.params_data()[i] = 0.25;
     std::vector<double> g((size_t)ex.n_params());
     ex.gradient(g.data());
@@ -165,8 +161,7 @@ int main() {
   {
     DataMap d = data_for(8, 2.5);
     CompiledModel cm = compile_model(mir, d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     for (int64_t i = 0; i < ex.n_params(); ++i) ex.params_data()[i] = 0.1;
     std::vector<double> g((size_t)ex.n_params());
     bool threw = false;
@@ -211,8 +206,7 @@ int main() {
     DataMap d;
     d.set_int("mode", 1);
     CompiledModel cm = compile_model(effect_mir, d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     std::vector<double> g((size_t)ex.n_params());
     std::vector<std::string> lines;
     set_message_sink([&lines](const char* text, size_t len) {
@@ -246,8 +240,7 @@ int main() {
         slurp("tests/fixtures/necessity_print_only.mir");
     DataMap d;
     CompiledModel cm = compile_model(print_only_mir, d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     std::vector<double> g((size_t)ex.n_params());
     std::vector<std::string> lines;
     set_message_sink([&lines](const char* text, size_t len) {
@@ -270,8 +263,7 @@ int main() {
     d.set_int("mode", 2);
     CompiledModel cm =
         compile_model(slurp("tests/fixtures/necessity_effects.mir"), d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     std::vector<double> g((size_t)ex.n_params());
 
     ex.params_data()[0] = 0.1;
@@ -301,8 +293,7 @@ int main() {
     DataMap d;
     CompiledModel cm =
         compile_model(slurp("tests/fixtures/known_real_udf_effect.mir"), d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     std::vector<double> g((size_t)ex.n_params());
 
     ex.params_data()[0] = 0.25;

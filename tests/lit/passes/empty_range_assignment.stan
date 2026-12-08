@@ -1,8 +1,8 @@
 // STANLI-LIT: PASS
 // STANLI-LIT-EXPECT: OK
 // STANLI-LIT-DATA: {"N": 3, "y": [0.4, -1.1, 0.7]}
-// STANLI-LIT-DUMP: log_prob:lower
-// STANLI-LIT-CHECK-NOT: SET_
+// Its checks of the legacy graph engine's pass dumps were removed with
+// that engine; the case now checks the result only.
 data {
   int N;
   vector[N] y;

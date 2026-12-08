@@ -156,8 +156,8 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
   s.make_state = k->make_state;
   s.stateful = k->make_state != nullptr;
   if (k->scratch_size) {
-    // The Op and slot lengths the graph executor would bind (as
-    // kernel_call_scratch does for a register-program CALL).
+    // The kernel's scratch_size reads its sizes from an Op and its slots,
+    // so describe the call that way.
     stanli::Op op;
     op.opcode = opcode;
     op.variant = variant;

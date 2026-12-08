@@ -178,8 +178,7 @@ int main() {
   expect(!names.empty(), "found fixtures in " + dir);
 
   int driven = 0, skipped = 0, comparisons = 0, declared = 0;
-  int with_islands = 0, with_carved = 0, with_necessity = 0;
-  int with_wa_graph = 0, with_ode = 0;
+  int with_wa_program = 0, with_ode = 0;
   int with_ode_direct_rk = 0, with_ode_interp = 0;
   std::vector<std::string> skips;
   std::set<std::string> skipped_names;
@@ -223,25 +222,18 @@ int main() {
     declared += r.declared;
     expect(r.ok, "cross-path agreement for " + name);
 
-    // Engine coverage is asked of EVERY configuration, not just the
-    // default: on fixtures this small the carver's cost estimate declines
-    // almost everywhere, so carved islands -- and the generated adjoints
-    // that come with them -- exist only under STANLI_ISLAND_ALWAYS. That
-    // is still the carver's compiler and the carver's vocabulary running
-    // over real models, which is the thing worth having covered.
+    // Engine coverage is asked of every configuration, not just the
+    // default.
     const auto any = [&r](int cross::Paths::* field) {
       int best = 0;
       for (const auto& [name, p] : r.by_config)
         if (p.*field > best) best = p.*field;
       return best;
     };
-    if (any(&cross::Paths::islands) > 0) ++with_islands;
-    if (any(&cross::Paths::carved) > 0) ++with_carved;
-    if (r.paths.necessity > 0) ++with_necessity;
     if (any(&cross::Paths::ode) > 0) ++with_ode;
     if (r.paths.ode_direct_rk > 0) ++with_ode_direct_rk;
     if (any(&cross::Paths::ode_interp) > 0) ++with_ode_interp;
-    if (r.paths.wa == "graph") ++with_wa_graph;
+    if (r.paths.wa == "graph") ++with_wa_program;
     for (const auto& [cfg, did] : r.changed) {
       ++ran[cfg];
       if (did) ++changed[cfg];
@@ -271,36 +263,28 @@ int main() {
   std::printf("  unit data generated for %d fixtures, %d of them drive\n",
               unit_data_fixtures, unit_data_driven);
   std::printf(
-      "  engines: %d with islands (%d necessity, %d carved), %d with an ODE "
-      "(%d direct RK, %d falling back to the interpreter)\n",
-      with_islands, with_necessity, with_carved, with_ode, with_ode_direct_rk,
-      with_ode_interp);
-  std::printf("  write_array: %d complete graphs\n", with_wa_graph);
+      "  engines: %d with an ODE (%d direct RK, %d falling back to the "
+      "interpreter)\n",
+      with_ode, with_ode_direct_rk, with_ode_interp);
+  std::printf("  write_array: %d complete programs\n", with_wa_program);
   // Engine-coverage floors. These are measured values, not aspirations:
   // each is what the corpus reaches today, so a vocabulary regression that
-  // moves work off a path (a carve that stops carving, an ODE right-hand
-  // side that stops compiling, a write_array section that starts
-  // truncating) fails here instead of silently shifting to a slower engine.
+  // moves work off a path (an ODE right-hand side that stops compiling, a
+  // write_array section that starts truncating) fails here instead of
+  // silently shifting to a slower engine.
   expect(driven >= 430, "at least 430 fixtures drive the matrix, got " +
                             std::to_string(driven));
   expect(unit_data_driven >= 65,
          "at least 65 fixtures drive on generated unit data, got " +
              std::to_string(unit_data_driven));
-  expect(with_islands >= 91, "at least 91 fixtures reach an island, got " +
-                                 std::to_string(with_islands));
-  expect(with_necessity >= 84,
-         "at least 84 fixtures reach a necessity island, got " +
-             std::to_string(with_necessity));
-  expect(with_carved >= 7, "at least 7 fixtures reach a carved island, got " +
-                               std::to_string(with_carved));
   expect(with_ode >= 28, "at least 28 fixtures reach the ODE integrator, got " +
                              std::to_string(with_ode));
   expect(with_ode_direct_rk >= 13,
          "at least 13 fixtures reach the direct RK path, got " +
              std::to_string(with_ode_direct_rk));
-  expect(with_wa_graph >= 428,
+  expect(with_wa_program >= 428,
          "at least 428 fixtures lower their whole write_array section, got " +
-             std::to_string(with_wa_graph));
+             std::to_string(with_wa_program));
 
   // Every configuration has to still switch something: a renamed
   // environment variable would make its comparison compare a configuration
@@ -309,20 +293,13 @@ int main() {
   // compiled or ran differently from its baseline. no_data_preload has no
   // change to show, since stanc3 reads each input with one FnReadData
   // statement: the interpreter then binds the same values the preload does.
-  // Nor has no_island: the carver runs only under STANLI_ISLAND_ALWAYS
-  // (island.cpp), so the default compilation carves nothing to turn off.
-  // island_always shows that the carver still runs.
   struct Floor {
     const char* config;
     int ran, changed;
   };
   const Floor floors[] = {
-      {"no_island", 430, 0},           {"island_always", 430, 1},
-      {"no_ode_direct_rk", 430, 13},   {"passes_off", 430, 127},
-      {"no_partition", 430, 1},        {"no_cse", 430, 43},
-      {"no_data_preload", 430, 0},     {"no_region_map", 46, 46},
-      {"structured_forced", 430, 191}, {"structured_no_tables", 430, 147},
-      {"structured_plain", 430, 116},
+      {"no_ode_direct_rk", 430, 13},
+      {"no_data_preload", 430, 0},
   };
   for (const cross::Config& c : cross::configs()) {
     if (c.name == "default") continue;

@@ -1,6 +1,6 @@
 #include "expect.hpp"
 
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
 
 #include <stan/math.hpp>
@@ -236,7 +236,7 @@ int main() {
   // evaluation modes to catch retained mode state.
   for (int size : {0, 1, 2, 4, 8}) {
     const int raw = size * (size - 1) / 2, width = size * size;
-    Graph g;
+    OpList g;
     const int input = g.add_slot(nb * raw, true);
     const int output = g.add_slot(nb * width, false);
     const int jac = g.add_slot(1, false);
@@ -255,7 +255,7 @@ int main() {
     g.add_op(OP_SUM_VEC, {output}, sum);
     g.add_op(OP_ADD_N, {sum, jac}, lp);
     g.result_slot = lp;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     for (int i = 0; i < nb * raw; ++i)
       ex.param_ptr(input)[i] = 0.07 * ((i % 9) - 4);
     stan::math::nested_rev_autodiff nested;

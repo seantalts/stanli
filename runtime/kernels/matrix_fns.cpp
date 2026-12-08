@@ -10,7 +10,7 @@
 // pipeline, so a flat slot maps straight onto Map<MatrixXd>.
 #include "density_fused.hpp"
 
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/recorder.hpp>
@@ -1141,8 +1141,8 @@ double* tail_stash(double* s, const std::vector<VarV>& xs) {
 // forward clears `ready` before it evaluates, so a forward that throws or
 // does not grad leaves nothing for a backward to use. An op without
 // the mark gets no scratch, does no extra work, and replays as before; that
-// covers every call made outside the main executor, such as structured loop
-// bodies, islands and nested programs, which do not copy the mark.
+// covers every call that does not carry the mark, such as a call in a nested
+// program.
 template <int NArgs>
 int64_t unit_seed_scratch(const Op& op, const Slot* slots) {
   if (!op.unit_seed || op.n_in < NArgs) return 0;
@@ -1621,7 +1621,7 @@ void mnc_fwd(KernelCtx& ctx) {
 
 // ---- general matrix product: out = A * B ----------------------------------
 // idata = {rows_a, cols_a, cols_b}; either side may carry adjoints.
-// A retained loop can give a matrix-vector product a live row count below
+// Dynamic lengths can give a matrix-vector product a live row count below
 // idata[0]; the left operand then holds its live entries packed at the front.
 int64_t gemm_rows(const KernelCtx& ctx, int64_t live) {
   return ctx.dyn_lengths ? live : ctx.idata[0];
@@ -1991,13 +1991,13 @@ void transpose_bwd(KernelCtx& ctx) {
 // idata = {n}. Values ascending, vectors as columns, matching Eigen's
 // SelfAdjointEigenSolver, which is what stan-math uses.
 //
-// When both functions of one matrix run, share_symmetric_eigensolves
-// (eigen_share.cpp) gives the first op an out2 for the half it otherwise keeps
-// only in scratch, and makes the second op a reader: variant kEigFromPair,
-// in = {A, vectors, values}. Outside values_only both forwards run the same
-// statements on a copy of the same input, so the reader copies exactly the
-// bytes its own solve would produce. Under values_only the reader solves as
-// before and the owner writes no out2. The backwards are unchanged.
+// When both functions of one matrix run, pass_eigen_share
+// (stanlir_passes.cpp) gives the first op an out2 for the half it otherwise
+// keeps only in scratch, and makes the second op a reader: variant
+// kEigFromPair, in = {A, vectors, values}. Outside values_only both forwards
+// run the same statements on a copy of the same input, so the reader copies
+// exactly the bytes its own solve would produce. Under values_only the reader
+// solves as before and the owner writes no out2. The backwards are unchanged.
 bool eigen_from_pair(const KernelCtx& ctx) {
   return (ctx.variant & kEigFromPair) != 0 && !values_only(ctx);
 }
@@ -3536,9 +3536,9 @@ STANLI_TAIL_INT_CDF_LIST(STANLI_TAIL_INT_CDF_KERNEL)
 
 #ifdef STANLI_ACCELERATE
 // ---- accelerated forms of the large dense kernels -------------------------
-// accelerate_dense_ops (runtime/src/dense_blas.cpp) gives an op one of these
+// pass_dense_blas (runtime/src/stanlir_passes.cpp) gives an op one of these
 // opcodes only when its static sizes reach the threshold in
-// blas::thresholds(), and never inside a retained loop (dyn_lengths), so
+// blas::thresholds(), and never with dynamic lengths (dyn_lengths), so
 // the plain kernels above still run every smaller op. The results agree with
 // the plain kernels to rounding; they are not bitwise equal.
 

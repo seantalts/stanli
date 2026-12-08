@@ -19,13 +19,13 @@ def main(tool, host):
     with tempfile.TemporaryDirectory() as directory:
         data = Path(directory) / "empty.json"
         data.write_text("{}")
-        command = [tool, str(fixture), str(data), "--execution-json"]
+        command = [tool, str(fixture), str(data)]
         result = run_checked(command)
         report = json.loads(result.stdout)
         assert report["kind"] == "execution_manifest"
         assert report["host_probe"] == "not_run"
         assert report["write_array"]["status"] == "lowered"
-        assert report["write_array"]["value_engine"] == "bound_graph"
+        assert report["write_array"]["value_engine"] == "stanlir"
         assert report["interpreter_events"]
         # Transformed data still runs the MIR interpreter. The existing policy
         # allows that preparation, while the explicit strict diagnostic
@@ -53,7 +53,7 @@ def main(tool, host):
         manifests = [e for e in events if e["kind"] == "execution_manifest"]
         selections = [e for e in events if e["kind"] == "execution_host_selection"]
         assert len(manifests) == len(selections) == 1
-        assert selections[0]["value_engine"] == "bound_graph", selections
+        assert selections[0]["value_engine"] == "stanlir", selections
         assert selections[0]["probe_status"] == "not_required", selections
         assert not selections[0]["reason"], selections
     print("execution report CLI/C API checks passed")

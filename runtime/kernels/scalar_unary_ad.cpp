@@ -15,7 +15,7 @@
 // The cost is real and it is the point: one nested tape per backward call,
 // batched across all lanes of the op the way scalar_binary.cpp batches its
 // own, against a straight loop for every other unary.
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 
 #include <stan/math.hpp>

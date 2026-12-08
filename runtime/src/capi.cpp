@@ -7,7 +7,7 @@
 #include <stanli/execution_report.hpp>
 #include <stanli/diagnose.hpp>
 #include <stanli/estimate.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/mir_decode.hpp>
 #include <stanli/nuts.hpp>
@@ -597,9 +597,7 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     m->reduce_sum_count = (int)m->cm.reduce_sum_chunks.size();
     m->reduce_sum_fallbacks.assign(m->cm.reduce_sum_fallbacks.begin(),
                                    m->cm.reduce_sum_fallbacks.end());
-    m->ex = std::make_unique<stanli::Executor>(std::move(m->cm.graph));
-    m->cm.bind(*m->ex);
-    m->cm.fills = {};
+    m->ex = std::make_unique<stanli::Executor>(std::move(m->cm.program));
     if (m->reduce_sum_count > 0) {
       m->reduce_team =
           std::make_unique<stanli::ReduceExecutionContext>(threads_per_chain);
@@ -612,9 +610,7 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     if (m->cm.write_array) {
       auto& wa = *m->cm.write_array;
       if (!wa.columns.empty()) {
-        m->wa_ex = std::make_unique<stanli::Executor>(std::move(wa.graph));
-        wa.bind(*m->wa_ex);
-        wa.fills = {};
+        m->wa_ex = std::make_unique<stanli::Executor>(std::move(wa.program));
         m->wa_cols = wa.columns;
         m->wa_names = stanli::CompiledModel::csv_names(wa.columns);
         m->wa_vars = variables_of(wa.columns);
@@ -1223,7 +1219,7 @@ stanli_model* stanli_model_whiten_lowrank(
     m->wa_vars = inner->wa_vars;
     m->whiten = spec;
     m->ex = std::make_unique<stanli::Executor>(
-        stanli::whiten_graph(inner->ex->graph(), spec), *inner->ex);
+        stanli::whiten_program(inner->ex->model(), spec));
     if (m->reduce_sum_count > 0) {
       m->reduce_team = std::make_unique<stanli::ReduceExecutionContext>(
           m->threads_per_chain);
@@ -1231,7 +1227,7 @@ stanli_model* stanli_model_whiten_lowrank(
     }
     if (inner->wa_ex)
       m->wa_ex = std::make_unique<stanli::Executor>(
-          stanli::whiten_graph(inner->wa_ex->graph(), spec), *inner->wa_ex);
+          stanli::whiten_program(inner->wa_ex->model(), spec));
     Fnv1a hash;
     hash.add(&inner->resume_hash, sizeof inner->resume_hash);
     hash.add(spec->q_hat.data(), sizeof(double) * spec->q_hat.size());

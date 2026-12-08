@@ -1,7 +1,7 @@
 // Native elementwise / structural ops with hand-written vjps.
 #include "add_n_fold.hpp"
 #include <stanli/extrema_grouping.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
 
@@ -35,7 +35,7 @@ void add_n_bwd(KernelCtx& ctx) {
 
 // OP_MATVEC: out = X * beta, X data laid out COLUMN-major (Stan/Eigen
 // convention), idata = {rows, cols}. X as a parameter is out of scope.
-// Inside a retained loop the output may carry a live row count below the
+// With dynamic lengths the output may carry a live row count below the
 // capacity in idata, with X's live entries packed at the front.
 void matvec_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.dyn_lengths ? ctx.out.len : ctx.idata[0];
@@ -98,8 +98,8 @@ void segment_sum_bwd(KernelCtx& ctx) {
 // the same ascending scalar order even for a contiguous named vector.
 // Bit 2 carries a known nonzero phase for a contiguous direct view.
 // Eigen's redux normally chooses its packet boundary from the input address.
-// Graph slots share one arena, so that would make the arithmetic grouping
-// depend on every slot laid out before this one.  The explicit same-type
+// Values share one arena, so that would make the arithmetic grouping
+// depend on every value laid out before this one.  The explicit same-type
 // CwiseUnary expression has no DirectAccessBit but retains packet access:
 // first_default_aligned is consequently lane zero, matching the Eigen value
 // CmdStan passes to stan::math::prod without allocating a copy here.
@@ -419,8 +419,8 @@ void gather_fwd(KernelCtx& ctx) {
     ctx.out.data[k] = ctx.in[0].data[ctx.idata[k]];
 }
 // A source element that receives many adjoints, as theta does in
-// log(theta[doc[n], k]) once reroll merges the loop over n, needs a
-// compensated sum.
+// log(theta[doc[n], k]) once the loop over n becomes one vector gather, needs
+// a compensated sum.
 STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   double* in_adj = ctx.in_adj[0].data;

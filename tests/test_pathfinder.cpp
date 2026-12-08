@@ -37,20 +37,20 @@ int main() {
 
   // ---- determinism -----------------------------------------------------
   {
-    Executor ex(testmodels::std_normal(3));
+    OpListRunner ex(testmodels::std_normal(3));
     ex.value_ptr(1)[0] = 0.0;
     ex.value_ptr(2)[0] = 1.0;
 
     PathfinderConfig a;
     a.seed = 7;
     a.num_draws = 50;
-    PathfinderResult r1 = run_pathfinder(ex, a);
-    PathfinderResult r2 = run_pathfinder(ex, a);
+    PathfinderResult r1 = run_pathfinder(ex.executor(), a);
+    PathfinderResult r2 = run_pathfinder(ex.executor(), a);
     expect("same seed, same draws", r1.draws == r2.draws);
 
     PathfinderConfig b = a;
     b.seed = 8;
-    PathfinderResult r3 = run_pathfinder(ex, b);
+    PathfinderResult r3 = run_pathfinder(ex.executor(), b);
     expect("new seed, new draws", r1.draws != r3.draws);
   }
 
@@ -60,7 +60,7 @@ int main() {
   // draws, so a NUTS-vs-Pathfinder run compares methods and not starting
   // places. Path iterate 0 is that point, so its lp is the oracle.
   {
-    Executor ex(testmodels::std_normal(4));
+    OpListRunner ex(testmodels::std_normal(4));
     ex.value_ptr(1)[0] = 0.0;
     ex.value_ptr(2)[0] = 1.0;
 
@@ -68,8 +68,8 @@ int main() {
     cfg.seed = 99;
     cfg.chain_id = 3;
     cfg.num_draws = 50;
-    PathfinderResult r = run_pathfinder(ex, cfg);
-    const auto p = cmdstan_init_point(ex, cfg.seed, cfg.chain_id,
+    PathfinderResult r = run_pathfinder(ex.executor(), cfg);
+    const auto p = cmdstan_init_point(ex.executor(), cfg.seed, cfg.chain_id,
                                       cfg.init_radius, nullptr);
     for (size_t i = 0; i < p.size(); ++i) ex.params_data()[i] = p[i];
     const double init_lp = ex.forward();
@@ -81,7 +81,7 @@ int main() {
 
   // ---- explicit init ---------------------------------------------------
   {
-    Executor ex(testmodels::std_normal(2));
+    OpListRunner ex(testmodels::std_normal(2));
     ex.value_ptr(1)[0] = 0.0;
     ex.value_ptr(2)[0] = 1.0;
 
@@ -90,7 +90,7 @@ int main() {
     cfg.seed = 11;
     cfg.num_draws = 50;
     cfg.init = start;
-    PathfinderResult r = run_pathfinder(ex, cfg);
+    PathfinderResult r = run_pathfinder(ex.executor(), cfg);
     ex.params_data()[0] = start[0];
     ex.params_data()[1] = start[1];
     const double want = ex.forward();
@@ -103,7 +103,7 @@ int main() {
   // ---- per-iterate observer fires live ---------------------------------
   {
     auto m = testmodels::eight_schools();
-    Executor ex(std::move(m.graph));
+    OpListRunner ex(std::move(m.graph));
     testmodels::fill_eight_schools_data(m, ex);
 
     std::vector<PathIterate> seen;
@@ -111,7 +111,7 @@ int main() {
     cfg.seed = 4242;
     cfg.num_draws = 100;
     PathfinderResult r = run_pathfinder(
-        ex, cfg, [&](const PathIterate& it) { seen.push_back(it); });
+        ex.executor(), cfg, [&](const PathIterate& it) { seen.push_back(it); });
     expect("observer saw every iterate", seen.size() == r.path.size());
     // The ELBO picks an iterate on the way up, never the starting point.
     expect("selected iterate past the start",
@@ -128,12 +128,12 @@ int main() {
   // for fewer draws than that changes neither the selection nor the ELBO.
   {
     auto m = testmodels::eight_schools();
-    Executor ex(std::move(m.graph));
+    OpListRunner ex(std::move(m.graph));
     testmodels::fill_eight_schools_data(m, ex);
     PathfinderConfig cfg;
     cfg.seed = 4242;
     cfg.num_draws = 100;
-    const PathfinderResult r = run_pathfinder(ex, cfg);
+    const PathfinderResult r = run_pathfinder(ex.executor(), cfg);
     Eigen::ArrayXd ratio(cfg.num_elbo_draws);
     for (int i = 0; i < cfg.num_elbo_draws; ++i)
       ratio(i) = r.lp[(size_t)i] - r.lp_approx[(size_t)i];
@@ -142,7 +142,7 @@ int main() {
 
     PathfinderConfig few = cfg;
     few.num_draws = 10;
-    const PathfinderResult s = run_pathfinder(ex, few);
+    const PathfinderResult s = run_pathfinder(ex.executor(), few);
     expect("fewer draws than ELBO draws keeps num_draws",
            s.draws.size() == (size_t)few.num_draws);
     expect("fewer draws keeps the selected iterate",

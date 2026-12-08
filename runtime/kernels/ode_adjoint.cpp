@@ -2,7 +2,7 @@
 // Reverse mode reruns the solve on a nested tape and contracts every solution
 // with the graph's output adjoints, allowing Stan Math to perform one adjoint
 // integration instead of storing a dense forward-sensitivity Jacobian.
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>

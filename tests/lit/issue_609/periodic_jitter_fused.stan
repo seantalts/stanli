@@ -1,8 +1,7 @@
 // STANLI-LIT: PASS
 // STANLI-LIT-EXPECT: OK
-// STANLI-LIT-DUMP: log_prob:inplace
-// STANLI-LIT-CHECK: GP_COV.v=0x04 s{{[0-9]+}}[3] s{{[0-9]+}}[1] s{{[0-9]+}}[1] s{{[0-9]+}}[1] s{{[0-9]+}}[1] idata=[3,1]
-// STANLI-LIT-CHECK-NOT: SET_INDEX
+// Its checks of the legacy graph engine's pass dumps were removed with
+// that engine; the case now checks the result only.
 parameters {
   real<lower=0> sigma;
   real<lower=0> l;

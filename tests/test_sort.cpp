@@ -1,5 +1,5 @@
 #include "expect.hpp"
-#include "graph_helpers.hpp"
+#include "oplist.hpp"
 
 #include <stanli/builtin_registry.hpp>
 
@@ -14,8 +14,8 @@
 namespace {
 
 using stan::math::var;
-using stanli::Executor;
-using stanli::Graph;
+using stanli::OpList;
+using stanli::OpListRunner;
 
 void expect(bool ok, const std::string& what) {
   if (ok) return;
@@ -34,7 +34,7 @@ void check_sort_gradient(const std::string& tag, uint16_t opcode,
   const size_t n = x.size();
   const std::vector<double> w = weights_for(n);
 
-  Graph g;
+  OpList g;
   const int xs = g.add_slot(static_cast<int64_t>(n), true);
   const int ws = g.add_slot(static_cast<int64_t>(n), false);
   const int sorted = g.add_slot(static_cast<int64_t>(n), false);
@@ -67,7 +67,7 @@ void check_sort_gradient(const std::string& tag, uint16_t opcode,
 std::vector<double> run_ordering(stanli::BuiltinOrdering kind,
                                  const std::vector<double>& x, int64_t out_len,
                                  const std::vector<double>* position) {
-  Graph g;
+  OpList g;
   const int xs = g.add_slot(static_cast<int64_t>(x.size()), false);
   const int ps = position ? g.add_slot(1, false) : -1;
   const int out = g.add_slot(out_len, false);
@@ -77,7 +77,7 @@ std::vector<double> run_ordering(stanli::BuiltinOrdering kind,
   g.ops[static_cast<size_t>(op)].variant = static_cast<uint8_t>(kind);
   g.add_op(stanli::OP_SUM_VEC, {out}, lp);
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (size_t k = 0; k < x.size(); ++k) ex.value_ptr(xs)[k] = x[k];
   if (position) ex.value_ptr(ps)[0] = (*position)[0];
   double unused = 0;

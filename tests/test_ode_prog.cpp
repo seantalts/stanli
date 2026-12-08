@@ -10,6 +10,7 @@
 //
 // The other half is the fallback: return paths with incompatible logical
 // shapes and malformed geometry still refuse, with a reason.
+#include "callback_oracle.hpp"
 #include "env_helpers.hpp"
 #include "expect.hpp"
 

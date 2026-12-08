@@ -30,7 +30,7 @@ struct Run {
   std::vector<double> grad;
 };
 
-int count_opcode(const Graph& g, uint16_t opcode) {
+int count_opcode(const ModelProgram& g, uint16_t opcode) {
   const testutil::CallCount c = testutil::count_direct_calls(g, opcode);
   return c.outside + c.inside;
 }
@@ -40,15 +40,14 @@ Run run(const std::string& name, const CompileOptions& options) {
   const DataMap data = DataMap::from_json(slurp(stem + ".json"));
   CompiledModel cm = compile_model(slurp(stem + ".mir"), data, 1, options);
   Run r;
-  r.ops = testutil::direct_ops(cm.graph).size();
+  r.ops = testutil::direct_ops(cm.program).size();
   const testutil::CallCount bernoulli =
-      testutil::count_direct_calls(cm.graph, OP_BERNOULLI_LPMF);
+      testutil::count_direct_calls(cm.program, OP_BERNOULLI_LPMF);
   r.bernoulli = bernoulli.outside;
   r.bernoulli_in_loops = bernoulli.inside;
-  r.normal = count_opcode(cm.graph, OP_NORMAL_LPDF);
-  r.quadratic = count_opcode(cm.graph, OP_LINEAR_GAUSSIAN_LPDF);
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  r.normal = count_opcode(cm.program, OP_NORMAL_LPDF);
+  r.quadratic = count_opcode(cm.program, OP_LINEAR_GAUSSIAN_LPDF);
+  Executor ex(std::move(cm.program));
   const int64_t n = ex.n_params();
   r.grad.assign((size_t)n, 0.0);
   for (int64_t i = 0; i < n; ++i)
@@ -90,7 +89,7 @@ void test_active_duplicates_merge() {
               slow.bernoulli == 0 && slow.bernoulli_in_loops == 2);
   expect_true("fast merges Bernoulli duplicates",
               fast.bernoulli == 2 && fast.bernoulli_in_loops == 0);
-  expect_true("fast graph is no larger", fast.ops <= slow.ops);
+  expect_true("fast program is no larger", fast.ops <= slow.ops);
   expect_true("fast cse gradient matches default", close(fast, slow));
 }
 
@@ -108,7 +107,7 @@ void test_shared_parameter_fuses() {
   expect_true("default options match explicit false", same_bits(base, slow));
   expect_true("default keeps every scalar density", slow.normal == 16);
   expect_true("fast fuses the loop", fast.normal == 1);
-  expect_true("fast graph is smaller", fast.ops < slow.ops);
+  expect_true("fast program is smaller", fast.ops < slow.ops);
   expect_true("fast fused gradient matches default", close(fast, slow));
 }
 

@@ -175,14 +175,9 @@ int main(int argc, char** argv) {
     stanli::CompiledModel cm =
         stanli::compile_model(mir, data, cfg.seed, compile_options);
     const auto reductions = (std::ptrdiff_t)cm.reduce_sum_chunks.size();
-    stanli::Executor ex(std::move(cm.graph));
-    cm.bind(ex);
-    // STANLI_PROFILE=1: per-opcode accounting for the whole sampling run,
-    // printed to stderr alongside the gradient-evaluation count.
-    const char* prof_env = std::getenv("STANLI_PROFILE");
-    if (prof_env && prof_env[0] != '0') ex.set_profile(true);
+    stanli::Executor ex(std::move(cm.program));
     // One executor per chain: the arenas are per-evaluation mutable
-    // state, and cloning copies the bound graph rather than lowering the
+    // state, and cloning shares the compiled program rather than lowering the
     // model again. Chain 0 runs on `ex` itself, so a one-chain run
     // allocates nothing extra and behaves exactly as it always has.
     auto clones = stanli::clone_executors(ex, n_chains - 1);
@@ -233,9 +228,8 @@ int main(int argc, char** argv) {
 
     std::vector<std::unique_ptr<stanli::Executor>> wa_execs;
     if (have_wa) {
-      wa_execs.push_back(
-          std::make_unique<stanli::Executor>(std::move(cm.write_array->graph)));
-      cm.write_array->bind(*wa_execs[0]);
+      wa_execs.push_back(std::make_unique<stanli::Executor>(
+          std::move(cm.write_array->program)));
     }
     // A large write_array executor is shared: chains take turns with it
     // rather than each holding a copy.
@@ -373,8 +367,6 @@ int main(int argc, char** argv) {
     // claims and can move in opposite directions.
     std::fprintf(stderr, "stanli_run: %lld gradient evaluations\n",
                  (long long)ex.n_grad_evals());
-    const std::string prof = ex.profile_report();
-    if (!prof.empty()) std::fprintf(stderr, "%s", prof.c_str());
     if (want_timings) {
       // Generated quantities and CSV formatting now run during sampling.
       // Output time covers ordered spool copying and the final flush.

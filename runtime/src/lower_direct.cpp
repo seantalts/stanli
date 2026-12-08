@@ -1,13 +1,12 @@
 // compile_model's direct path: MIR -> one StanLIR program for log_prob and
 // one for write_array (stanlir_lower_mir.hpp, lower_mir_model).
 //
-// The Lowering here is a host only. It prepares the data (transformed data
-// runs once in the MIR interpreter), evaluates sizes and data-only
-// expressions, lays out the parameters and names the columns, and supplies
-// the solver hooks (region_higher_order). It lowers no statement to graph
-// ops: the programs come from lower_mir_model alone, and the Graph each one
-// travels in carries no ops (Graph::direct).
-#include "lower_internal.hpp"
+// The Lowering here is a host only (lower_host.hpp). It prepares the data
+// (transformed data runs once in the MIR interpreter), evaluates sizes and
+// data-only expressions, lays out the parameters and names the columns, and
+// supplies the solver hooks (region_higher_order). The programs come from
+// lower_mir_model alone.
+#include "lower_host.hpp"
 #include "lower_work.hpp"
 #include "lower_worker.hpp"
 
@@ -52,8 +51,7 @@ ir::OuterValue outer_of_slot(const Lowering& lo, const SlotInfo& si,
   return ov;
 }
 
-// The graph's constrain kernel for a parameter read, as lower_read_param
-// binds it.
+// The constrain kernel of a parameter read.
 void constrain_kernel(Lowering& lo, const mir::Stmt& s,
                       const Lowering::ParamShape& shape, bool write_array,
                       ir::ParamRead* pr) {
@@ -530,14 +528,13 @@ class DirectHost {
       throw CompileError(
           "log_prob returned " + std::to_string(r.out_views.size()) +
           " parameters, expected " + std::to_string(order_.size()));
-    Graph g;
-    g.add_slot(n_unconstrained_, true);
+    ModelProgram mp;
+    mp.add_slot(n_unconstrained_);
     for (size_t k = 0; k < order_.size(); ++k) {
       const Param& param = params_.at(order_[k]);
-      const int slot = g.add_slot(r.out_views[k].len, false);
+      const int slot = mp.add_slot(r.out_views[k].len);
       if (param.leaf) {
-        // A tuple parameter's columns once its last leaf is read, as the
-        // graph lowering names them.
+        // A tuple parameter's columns once its last leaf is read.
         Lowering::TupleBlock& block = lo_.tuple_blocks[param.leaf->base];
         block.constrained[order_[k]] = {slot, param.shape};
         if (block.constrained.size() ==
@@ -559,9 +556,9 @@ class DirectHost {
       cm.views.push_back(
           lo_.parameter_view(*param.stmt, slot, param.shape.con_len));
     }
-    g.parallel_blas = options_.parallel_blas;
-    g.direct = r.program;
-    cm.graph = std::move(g);
+    mp.parallel_blas = options_.parallel_blas;
+    mp.program = r.program;
+    cm.program = std::move(mp);
     cm.reduce_sum_fallbacks = r.reduce_sum_fallbacks;
     cm.reduce_sum_chunks = r.reduce_sum_chunks;
     cm.reduce_sum_notice = r.reduce_sum_notice;
@@ -580,8 +577,8 @@ class DirectHost {
     if (!r.ok) throw CompileError("write_array cannot be compiled: " + r.why);
     CompiledModel::WriteArray wa;
     wa.n_unconstrained = n_unconstrained_;
-    Graph g;
-    g.add_slot(n_unconstrained_, true);
+    ModelProgram mp;
+    mp.add_slot(n_unconstrained_);
     mir::OutputCursor cursor(p_.output_vars,
                              mir::detail::whole_leaf_tuples(lo_.tuples));
     std::optional<size_t> n_tp_start, n_gq_start;
@@ -622,7 +619,7 @@ class DirectHost {
       if (!named)
         throw CompileError("write_array cannot be compiled: a column of " +
                            owner->name + " has no name");
-      const int slot = g.add_slot(len, false);
+      const int slot = mp.add_slot(len);
       CompiledModel::ParamView pv{std::move(named->name), slot, len};
       pv.variable = std::move(named->variable);
       pv.index = std::move(named->index);
@@ -647,10 +644,10 @@ class DirectHost {
     }
     wa.n_gq_start = n_gq_start.value_or(wa.columns.size());
     wa.n_tp_start = n_tp_start.value_or(wa.n_gq_start);
-    g.forward_only = true;
-    g.parallel_blas = options_.parallel_blas;
-    g.direct = r.program;
-    wa.graph = std::move(g);
+    mp.forward_only = true;
+    mp.parallel_blas = options_.parallel_blas;
+    mp.program = r.program;
+    wa.program = std::move(mp);
     cm.write_array = std::move(wa);
   }
 
@@ -670,7 +667,6 @@ class DirectHost {
 CompiledModel lower_direct(Lowering& lo, const mir::Program& p,
                            const CompileOptions& options) {
   for (const auto& f : p.fun_defs) lo.fun_defs[mir::function_key(f)] = &f;
-  lo.index_program_loops(p);
   lo.tuples = p.tuples.get();
   lo.bind_data(p);
   DirectHost host(lo, p, options);

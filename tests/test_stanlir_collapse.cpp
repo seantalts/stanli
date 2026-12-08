@@ -1015,21 +1015,26 @@ bool collapsed(const Module& m, uint32_t fn) {
          count_kernel(m, fn, OP_POISSON_LOG_LPMF) == 0;
 }
 
-// Runs first, while the collapse kernels are still unregistered.
-// STANLI_NO_COLLAPSE stops the pass, and with ignore_env it still collapses
-// nothing, because the graph pass that registers the kernels is off too.
-// A later graph pass must then register them without a duplicate error.
+// STANLI_NO_COLLAPSE stops the pass. With ignore_env the pass registers
+// its kernels on first use and collapses as usual.
 void test_env_switch() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
   test_setenv("STANLI_NO_COLLAPSE", "1", 1);
-  for (const bool ignore : {false, true}) {
+  {
     Module m;
     const uint32_t fn = switch_model(m);
     CollapseOptions opt;
-    opt.ignore_env = ignore;
     const CollapseStats st = pass_collapse(m, fn, opt);
-    expect_true(ignore ? "switch, ignore_env: nothing" : "switch: nothing",
+    expect_true("switch: nothing",
                 st.statistic_terms == 0 && !collapsed(m, fn));
+  }
+  {
+    Module m;
+    const uint32_t fn = switch_model(m);
+    CollapseOptions opt;
+    opt.ignore_env = true;
+    pass_collapse(m, fn, opt);
+    expect_true("switch, ignore_env: collapsed", collapsed(m, fn));
   }
   test_unsetenv("STANLI_NO_COLLAPSE");
   Module m;
@@ -1037,26 +1042,6 @@ void test_env_switch() {
   CollapseOptions opt;
   pass_collapse(m, fn, opt);
   expect_true("switch off again: collapsed", collapsed(m, fn));
-}
-
-// The graph pass, run after this pass, registers nothing twice.
-void test_graph_pass_after() {
-  Module m;
-  const uint32_t fn = switch_model(m);
-  CollapseOptions opt;
-  opt.ignore_env = true;
-  pass_collapse(m, fn, opt);
-  expect_true("graph pass after: collapsed", collapsed(m, fn));
-  Graph g;
-  std::vector<std::pair<int, std::vector<double>>> fills;
-  std::vector<int> terms, roots;
-  bool threw = false;
-  try {
-    collapse_observations(g, fills, terms, roots);
-  } catch (const std::exception&) {
-    threw = true;
-  }
-  expect_true("graph pass after: no duplicate registration", !threw);
 }
 
 void test_analyze_only() {
@@ -1102,7 +1087,6 @@ int main() {
       {"refusals", test_refusals},
       {"propto_difference", test_propto_difference},
       {"analyze_only", test_analyze_only},
-      {"graph_pass_after", test_graph_pass_after},
   };
   for (const auto& c : cases) {
     const int before = failures;

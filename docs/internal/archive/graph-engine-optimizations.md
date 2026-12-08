@@ -1,21 +1,30 @@
-# Graph optimizations and performance work
+# Graph optimizations and performance work (archived)
+
+> **Archived.** This document describes the op-graph engine and its passes
+> (`executor.cpp`, `reroll.cpp`, `island.cpp`, `constfold.cpp`, `cse.cpp`,
+> `inplace.cpp`, structured loops, region maps), which StanLIR replaced and
+> which milestone 5C pass 3C deleted. Its switches no longer exist. It stays
+> as the record of what each pass bought and how it was measured. The
+> StanLIR passes are in `runtime/src/stanlir_passes.cpp`; the last version of
+> this file beside the code is
+> [`runtime/src/OPTIMIZATIONS.md` at 0f053b73](https://github.com/seantalts/stanli/blob/0f053b73/runtime/src/OPTIMIZATIONS.md).
 
 What stanli does to a model's op graph before running it, written for
 people who have not worked on compilers. Each section says what the
 problem is, what the pass does, and how to turn it off when debugging.
 Targeted measurements are included where available. Current absolute results
 across the model corpus are in
-[`docs/benchmarks.md`](../../docs/benchmarks.md).
+[`docs/benchmarks.md`](../../benchmarks.md).
 
 The switches in this file are developer switches. They work only in a build
 configured with `-DSTANLI_DEBUG_SWITCHES=ON`, which the wheels, the R runtime
 and the browser builds do not use
-([`docs/hacking.md`](../../docs/hacking.md#building)). A switch that is set in
+([`docs/hacking.md`](../../hacking.md#building)). A switch that is set in
 another build is ignored, with a one-time notice. [Developer
 switches](#developer-switches) lists every switch, what it does and the file
 that reads it. Corpus sizes and model counts in the measurements are the ones
 at the time of each measurement. The corpus has grown since the early ones;
-[`TESTING.md`](../../TESTING.md#every-model) has the current count. The file names
+[`TESTING.md`](../../../TESTING.md#every-model) has the current count. The file names
 below that have no directory are in
 `runtime/src/`, except the kernels, which are in `runtime/kernels/`, and
 headers such as `stanlir.hpp`, which are in `runtime/include/stanli/`.
@@ -470,7 +479,7 @@ runs only in fast mode (`CompileOptions::fast_math`), after re-rolling has
 built the vector terms and before partitioning, CSE and the island carver,
 which then work on what is left. The design, the corpus census behind it and
 the numerical checks are in
-[`notes/performance/2026-10-06-sufficient-statistic-collapse.md`](../../notes/performance/2026-10-06-sufficient-statistic-collapse.md).
+[`notes/performance/2026-10-06-sufficient-statistic-collapse.md`](../../../notes/performance/2026-10-06-sufficient-statistic-collapse.md).
 
 **Finding equal rows.** Every element that can reach a density argument or a
 target term gets a value number: two elements get the same number only if
@@ -576,7 +585,7 @@ per element; groups 2 times fewer; the linear form is used when its
 triangular products are at most half the work of forming the locations.
 `STANLI_COLLAPSE_REPORT=1` prints each term with its observations, rows,
 groups, the form chosen or the reason it was left alone;
-[`harnesses/collapse_census.py`](../../harnesses/collapse_census.py) runs
+[`harnesses/collapse_census.py` at 0f053b73](https://github.com/seantalts/stanli/blob/0f053b73/harnesses/collapse_census.py) runs
 that over the corpus.
 
 **Rejection.** The closed forms run Stan's own argument checks under the
@@ -613,7 +622,7 @@ is most of a short preparation. Sampling eighteen of the collapsed models
 with four chains gave posterior means within 0.12 posterior standard
 deviations of default mode on every parameter (`election88_full` the
 largest), and whole runs up to 50x shorter. The fast-mode gate in
-[`TESTING.md`](../../TESTING.md#fast-mode) passes with the pass on; the
+[`TESTING.md`](../../../TESTING.md#fast-mode) passes with the pass on; the
 largest deviation in the corpus is `election88_full` at 1.6e-13.
 
 Default mode against `main` before the pass (`614db5e1`), 339 models, 7
@@ -720,7 +729,7 @@ own region pricing uses). The island carver uses the same per-op cost
 element moved, and a density element is charged `kLaneDensityElem = 6`
 element units, a little more than one op dispatch. The reasons for that reading
 are in
-[`notes/performance/audit-2026-11-20-open-questions.md`](../../notes/performance/audit-2026-11-20-open-questions.md).
+[`notes/performance/audit-2026-11-20-open-questions.md`](../../../notes/performance/audit-2026-11-20-open-questions.md).
 Two measured pessimizations live in that model rather
 than in the shipped graph. Lanes identical down to their immediates and
 their external slots are one op once CSE runs, so fusing them re-expands
@@ -753,7 +762,7 @@ the number of target terms listed more than once. Re-rolling tries several
 periods at one position and reports each attempt that counted enough lanes.
 `tools/lane_declines.py` prepares every corpus model under the switch and
 ranks the reasons by models and collections;
-[`notes/performance/2026-11-20-lane-declines.md`](../../notes/performance/2026-11-20-lane-declines.md)
+[`notes/performance/2026-11-20-lane-declines.md`](../../../notes/performance/2026-11-20-lane-declines.md)
 has the table.
 
 ## Eliding full-extent stores (`inplace.cpp`, disable: `STANLI_NO_INPLACE=1`)
@@ -1118,7 +1127,7 @@ one non-array `UVector` mean, and one square `UMatrix` covariance whose known
 dimensions match. Row-vector/array overloads and mismatched or unknown shapes
 are refused at compile time. Single-vector square `multi_normal_cholesky_rng`
 now uses the same compiled route; see the
-[remaining RNG coverage follow-up](../../notes/execution/2026-09-28-vector-rng-implementation.md).
+[remaining RNG coverage follow-up](../../../notes/execution/2026-09-28-vector-rng-implementation.md).
 
 The graph and interpreter call one helper. It reconstructs the same owning
 Eigen vector and column-major matrix accepted by pinned Stan Math, invokes
@@ -1329,10 +1338,10 @@ Each iteration computes the same scalar operations as the unrolled graph. The
 op adds the iteration terms in order and then adds that total to the rest of
 the target, which regroups the sum within the ULP policy. The design, the
 former lane plan and the measurements are in
-[`notes/execution/2026-10-03-region-map-design.md`](../../notes/execution/2026-10-03-region-map-design.md),
-[`2026-10-02-region-map-lanes.md`](../../notes/execution/2026-10-02-region-map-lanes.md)
+[`notes/execution/2026-10-03-region-map-design.md`](../../../notes/execution/2026-10-03-region-map-design.md),
+[`2026-10-02-region-map-lanes.md`](../../../notes/execution/2026-10-02-region-map-lanes.md)
 and
-[`notes/performance/2026-10-03-cogmod-sampling.md`](../../notes/performance/2026-10-03-cogmod-sampling.md).
+[`notes/performance/2026-10-03-cogmod-sampling.md`](../../../notes/performance/2026-10-03-cogmod-sampling.md).
 
 ## Keeping each chain's program small (`lower.cpp`, disable: `STANLI_PROGRAM_BUDGET=0`)
 
@@ -1343,7 +1352,7 @@ Values and adjoints come on top. A loop that unrolls to 100,000 ops therefore
 costs about 45 MB in every chain. With twelve chains on one machine, unrolled
 programs of 10 to 24 MB per executor made each gradient 2.4 to 3.0 times as
 slow as one chain alone, while programs up to 5 MB cost 1.1 to 1.3 times
-([boundary study](../../notes/triage/2026-11-24-issue-657-region-map-boundary.md),
+([boundary study](../../../notes/triage/2026-11-24-issue-657-region-map-boundary.md),
 issue #657).
 
 Lowering chooses the form of each outermost loop in this order:
@@ -1740,7 +1749,7 @@ loop of independent iterations with a parameter branch goes to
 first, and only a loop that op refuses reaches this path.
 In `write_array` it also keeps a loop that carries a value between
 iterations once the graph is large (`write_array_loop_retained`).
-[How it works](../../docs/how-it-works.md#retained-loops) explains selection
+[How it works](../../how-it-works.md#retained-loops) explains selection
 and the StanLIR loop engine. `make_loop_state` in `structured_loop.cpp`
 creates a `LoopEngine` (`stanlir_lower_loop.cpp`). On the first evaluation in
 each mode (gradient, or values only), the engine lowers the prepared body tree
@@ -1908,7 +1917,7 @@ describe the current code. The candidates below change summation order
 rather than any elementwise result. Each was measured or profiled during the 2026-08-25 precision survey
 and is unblocked under the 10 ULP budget for reassociation-class changes.
 Implementations must state that budget in the commit message and update
-[`TESTING.md`](../../TESTING.md#every-model) and the conformance
+[`TESTING.md`](../../../TESTING.md#every-model) and the conformance
 baseline in the same commit. Re-profile before implementing any of them, since
 profile share is a ceiling on the win and the `pow` entry below shows how a
 large share can still yield nothing.
@@ -2079,7 +2088,7 @@ Reports and dumps:
 This appendix preserves the optimization-specific material that originally
 lived in `docs/benchmarks.md`. These are dated, targeted A/B medians used to
 attribute a change to one mechanism; they are not replacements for the current
-absolute corpus results in [`docs/benchmarks.md`](../../docs/benchmarks.md).
+absolute corpus results in [`docs/benchmarks.md`](../../benchmarks.md).
 Some results repeat measurements alongside the implementation sections above
 so that none of the historical performance record is lost. Each entry describes
 the code at its own date, so the eligibility rules in it can be narrower than
@@ -2165,7 +2174,7 @@ headline historical measurements follow:
   the categorical-logit RBM controls were unchanged. Lane partitioning later
   replaced those per-item categorical calls with one
   `categorical_logit_glm_lpmf` each, so the current full-corpus warmed means in
-  [`docs/benchmarks.md`](../../docs/benchmarks.md) are 121.1 us (11.0x CmdStan)
+  [`docs/benchmarks.md`](../../benchmarks.md) are 121.1 us (11.0x CmdStan)
   and 70.9 us (10.8x).
 - **Compiled scalar generated-quantities RNGs** keep caller-owned chain state
   on the forward-only write-array graph for scalar `poisson_log`, `uniform`,
@@ -2268,7 +2277,7 @@ headline historical measurements follow:
   routing the identical probability vector through the shared helper and the
   direct pinned Stan Math call, then comparing the next engine state. These
   targeted results do not refresh `docs/internal/artifacts/corpus-bench.tsv` or the current
-  [full-corpus table](../../docs/benchmarks.md#full-corpus).
+  [full-corpus table](../../benchmarks.md#full-corpus).
 - **Compiled generated-quantities extrema** add the
   `OP_EXTREMA_VEC` min/max variants. Lowering admits only a top-level
   write-array call on a direct `UVector` or `URowVector` `Var` and evaluates
@@ -2296,7 +2305,7 @@ headline historical measurements follow:
   moved from 4107.375 to 5291.959 us, a 1184.584 us setup increase that
   amortizes after 3.627 rows, or four whole rows. These targeted results do not
   refresh `docs/internal/artifacts/corpus-bench.tsv` or the current
-  [full-corpus table](../../docs/benchmarks.md#full-corpus).
+  [full-corpus table](../../benchmarks.md#full-corpus).
 - **Compiled covariance-form multivariate-normal RNGs** extend `OP_RNG` to
   the audited `multi_normal_rng(vector, matrix) -> vector` write-array surface.
   The mean length and square covariance shape are fixed by lowering, and both
@@ -2305,7 +2314,7 @@ headline historical measurements follow:
   symmetry, and positive-definiteness validation order and its exact normal
   draw schedule. Array overloads, non-square or mismatched shapes, and
   rectangular Cholesky forms remain on the whole-section interpreter.
-  The [RNG follow-up](../../notes/execution/2026-09-28-vector-rng-implementation.md)
+  The [RNG follow-up](../../../notes/execution/2026-09-28-vector-rng-implementation.md)
   adds square single-vector Cholesky, Poisson-binomial, and categorical
   register-region coverage. It also documents an explicit empty-logit guard
   around upstream categorical-logit RNG, whose empty case has an unchecked read.
@@ -2323,7 +2332,7 @@ headline historical measurements follow:
   (54.4512x), saving 0.2934362 s per 1,000 rows. Construction also improved,
   from 5864.792 to 5368.583 us, so there is no setup break-even penalty. These
   targeted results do not refresh `docs/internal/artifacts/corpus-bench.tsv` or the current
-  [full-corpus table](../../docs/benchmarks.md#full-corpus).
+  [full-corpus table](../../benchmarks.md#full-corpus).
 - **Compiled generated-quantities runtime control** completes the last five
   interpreted write arrays: `hmm_drive_0`, `hmm_drive_1`, `hmm_example`,
   `hmm_gaussian`, and `iohmm_reg`. Their shapes and loop bounds are static, but
@@ -2355,7 +2364,7 @@ headline historical measurements follow:
   pre-existing transformed-input boundary, bounded by 8.89e-16. Exact later
   state draws confirm stream alignment. These targeted results do not refresh
   `docs/internal/artifacts/corpus-bench.tsv` or the current
-  [full-corpus table](../../docs/benchmarks.md#full-corpus).
+  [full-corpus table](../../benchmarks.md#full-corpus).
 - **Compiled scalar integer RNG control** extends the register-machine path
   to generated-quantity branches, rejection loops and checked indices driven
   by integer draws. Effectful integer initializers cannot run during lexical
@@ -2369,7 +2378,7 @@ headline historical measurements follow:
   end. All 52 complete CSVs (13 models, four seeds) matched the old binary
   byte for byte. All 13 models clear the 0.5x vectorized CmdStan wall-time
   floor, including Stanli source compilation. See the
-  [full educational results](../../tests/educational/RESULTS.md) for the
+  [full educational results](../../../tests/educational/RESULTS.md) for the
   preparation tradeoff, phase measurements and raw observations.
 - **Allocation-free ODE right-hand-side input seeding** removes the promoted
   `y` and `theta` staging vectors built on every solver callback and seeds the
@@ -2386,7 +2395,7 @@ headline historical measurements follow:
   put the saving at a consistent 38.5-39.3 ns/callback. LP and gradient
   results were bitwise identical for all 63/63 checked scalars across three
   points. This targeted A/B attributes the direct-seeding change; the current
-  corpus rows in [`docs/benchmarks.md`](../../docs/benchmarks.md) are the later
+  corpus rows in [`docs/benchmarks.md`](../../benchmarks.md) are the later
   end-to-end refresh.
 - **Direct ODE Jacobian-row harvest plus scalar RHS cleanup.** Stan Math's ODE
   outputs are already precomputed-gradient nodes directly connected to active
@@ -2527,7 +2536,7 @@ from 498.612 to 241.453 us/gradient (2.065x internally), within 0.3% of the
 forced-island path and 1.33x faster than the retained 320.335 us CmdStan
 reference. This is a targeted A/B; at the time, the warmed corpus table was the
 last full-corpus run pending the next benchmark refresh. The current absolute
-corpus result remains in [`docs/benchmarks.md`](../../docs/benchmarks.md).
+corpus result remains in [`docs/benchmarks.md`](../../benchmarks.md).
 
 `STANLI_NO_NATIVE_ADJ=1` restores the replay. It changes nothing else --
 the adjoint is still generated, the estimate still assumes it, and the
@@ -2598,7 +2607,7 @@ Jacobian-harvest work described earlier in this appendix, the full-corpus
 warmed means were 523 us for `one_comp_mm_elim_abs`, 47.6 us for
 `lotka_volterra`, and 67.8 us for `soil_incubation`, or 0.90x, 0.87x, and
 0.90x CmdStan. Current absolute values remain in
-[`docs/benchmarks.md`](../../docs/benchmarks.md).
+[`docs/benchmarks.md`](../../benchmarks.md).
 
 Preparation scales too: the largest corpus model (`nn_rbm1bJ100`, MNIST,
 60,000 rows, 79,411 parameters) lowers to a 132,024-op graph. Its old 23.80 s

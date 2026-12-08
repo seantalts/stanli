@@ -21,7 +21,7 @@
 #include <stanli/builtin_registry.hpp>
 #include <stanli/callable_transform.hpp>
 #include <stanli/callback.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
 #include <tuple>
@@ -3280,7 +3280,7 @@ Lowerer::Selection Lowerer::select(const Val& base,
       return assign ? "vector[uni] assign" : "vector[uni] indexing";
     }
     if (leaf == ViewKind::Matrix && !assign && !multi) {
-      // As structured_loop.cpp labels them: the other axis's index decides.
+      // The other axis's index decides the label.
       const auto kind_of = [&](size_t a) {
         return a < idx.size() ? idx[a].kind : mir::Expr::IndexAll;
       };
@@ -4104,10 +4104,12 @@ Val Lowerer::rng(const mir::Expr& e) {
             !(type.depth == 0 && (type.leaf == mir::UnsizedLeaf::Vector ||
                                   type.leaf == mir::UnsizedLeaf::RowVector)))
           refuse(e.name + ": expected scalar or one-dimensional arguments");
-        if (container_mask != 0 && args[k].len != out_len)
-          refuse(e.name + ": argument lengths disagree");
+        // Containers whose lengths disagree still lower: the kernel calls
+        // Stan Math with each argument's own length, and Stan Math rejects
+        // the call before it draws, as CmdStan does at run time. The output
+        // takes the first container's length.
+        if (container_mask == 0) out_len = args[k].len;
         container_mask |= 1 << k;
-        out_len = args[k].len;
       }
     }
     if ((e.unsized.depth == 1) != (container_mask != 0))
@@ -5887,8 +5889,8 @@ Val Lowerer::call(const mir::Expr& e) {
       return kernel(OP_DOT, {d, d}, Val{}, 0, 0x3, {}, e.name);
     }
     // The Matrix<var> dot_self overload sums squares in source order and
-    // contributes (2 * seed) * x once, unlike a two-input dot product; the
-    // graph lowering (lower_funapp.cpp) selects variant 1 for it too.
+    // contributes (2 * seed) * x once, unlike a two-input dot product, so it
+    // takes variant 1.
     // A double dot_product is Eigen's dot() (kDotEigen); Eigen 5 folds it
     // with four fused multiply-add packet accumulators.
     const bool active = !opts.in_write_array && mir::any_argument_active(e);
@@ -7013,34 +7015,6 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
 
 }  // namespace
 
-LowerResult lower_empty_check(const std::string& name, bool in_write_array) {
-  auto m = std::make_shared<Module>();
-  Lowerer L(*m, nullptr);
-  try {
-    L.begin(FunctionRole::LogProb);
-    L.opts.in_write_array = in_write_array;
-    const std::string key = kEmptyStatusPrefix + name;
-    Val status = known_scalar(0.0, false);
-    status.known = false;
-    status.kv.clear();
-    status.v = L.builder().param(Type::scalar(), false, false);
-    L.ins_.push_back(LiveIn{key, 1, false, false});
-    L.bind(key, status, false);
-    L.require_assigned(name);
-    L.builder().set_results({});
-    auto p = finish_program(m, L.fn_, !in_write_array, false);
-    if (in_write_array) p->wa_fn = L.fn_;
-    p->kind = ProgramKind::Island;
-    p->ins = L.ins_;
-    LowerResult r;
-    r.ok = true;
-    r.program = std::move(p);
-    return r;
-  } catch (const Refuse& r) {
-    return refused(r.why);
-  }
-}
-
 LowerResult lower_mir_island(const mir::Stmt* s, const mir::Expr* e,
                              const MirIslandOptions& options) {
   LowerResult r = lower_island(s, e, options, ProgramKind::Island, kUnrollMax,
@@ -7368,27 +7342,6 @@ LowerResult lower_mir_model(const std::vector<mir::Stmt>& body,
   return lower_model(body, options, passes, kUnrollMax, 0);
 }
 
-LowerResult lower_mir_region_map(const mir::Stmt& loop,
-                                 const MirIslandOptions& options,
-                                 const std::string& accumulator) {
-  if (loop.kind != mir::Stmt::For)
-    return refused("a region map needs a for loop");
-  MirIslandOptions o = options;
-  o.roll_loops = true;
-  if (!accumulator.empty()) o.live_out_names = {accumulator};
-  if (o.compensate_terms && !accumulator.empty())
-    return refused("a budget region map with an accumulator");
-  LowerResult r = lower_island(&loop, nullptr, o, ProgramKind::RegionMap);
-  if (r.ok) return r;
-  // The body may need an inner loop's variable as a compile-time integer
-  // (a range `1:d`). Unroll the inner loops and keep the map's loop rolled.
-  o.roll_loops = false;
-  o.roll_outer_loop = true;
-  LowerResult unrolled =
-      lower_island(&loop, nullptr, o, ProgramKind::RegionMap);
-  return unrolled.ok ? unrolled : r;
-}
-
 LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
                                  int n_y,
                                  const std::vector<CallbackArg>& args) {
@@ -7492,171 +7445,6 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
   } catch (const std::bad_alloc&) {
     throw;
   } catch (const std::exception& error) {
-    return refused(error.what());
-  }
-}
-
-bool graph_op_is_native(uint16_t opcode, uint8_t variant,
-                        const std::vector<int64_t>& in_len, int64_t out_len,
-                        const std::vector<int32_t>& idata) {
-  if (variant != 0) return false;
-  const auto all_scalar = [&](size_t n) {
-    if (in_len.size() != n || out_len != 1) return false;
-    for (int64_t len : in_len)
-      if (len != 1) return false;
-    return true;
-  };
-  switch (opcode) {
-    case OP_ADD:
-    case OP_SUB:
-    case OP_MUL:
-      return all_scalar(2);
-    case OP_NEG:
-    case OP_SQUARE:
-    case OP_SQRT:
-    case OP_EXPV:
-    case OP_LOGV:
-      return all_scalar(1);
-    case OP_INDEX:
-      // index_fwd: out = in[idata[0]].
-      return in_len.size() == 1 && out_len == 1 && idata.size() == 1 &&
-             idata[0] >= 0 && idata[0] < in_len[0];
-    case OP_SET_INDEX:
-    case OP_SET_INDEX_INPLACE:
-      // set_index_fwd: out = in[0] with out[idata[0]] = in[1].
-      return in_len.size() == 2 && in_len[1] == 1 && out_len == in_len[0] &&
-             idata.size() == 1 && idata[0] >= 0 && idata[0] < out_len;
-    default:
-      return false;
-  }
-}
-
-LowerResult lower_graph_run(const GraphRunSpec& spec) {
-  auto m = std::make_shared<Module>();
-  Builder b(*m);
-  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
-  const size_t n_slots = spec.slot_len.size();
-  std::vector<ValueId> slot(n_slots);
-  const auto type_of = [&](int s) {
-    const int64_t len = spec.slot_len[(size_t)s];
-    return len == 1 ? Type::scalar() : Type::vec((int32_t)len);
-  };
-  const auto valid_slot = [&](int s) { return s >= 0 && (size_t)s < n_slots; };
-  std::vector<LiveIn> ins;
-  for (size_t k = 0; k < spec.live_in.size(); ++k) {
-    const int s = spec.live_in[k];
-    if (!valid_slot(s)) return refused("live-in slot out of range");
-    const bool active =
-        spec.live_in_active.empty() || spec.live_in_active[k] != 0;
-    slot[(size_t)s] = b.param(type_of(s), active, active);
-    ins.push_back(LiveIn{"slot" + std::to_string(s), spec.slot_len[(size_t)s],
-                         active, active});
-  }
-  for (const auto& [s, values] : spec.constants) {
-    if (!valid_slot(s) || (int64_t)values->size() != spec.slot_len[(size_t)s])
-      return refused("a constant that does not match its slot");
-    slot[(size_t)s] = values->size() == 1 ? b.constant((*values)[0])
-                                          : b.constant_vec(*values);
-  }
-  for (const GraphRunOp& op : spec.ops) {
-    std::vector<ValueId> args;
-    std::vector<int64_t> lens;
-    for (int s : op.in) {
-      if (!valid_slot(s) || !slot[(size_t)s].valid())
-        return refused("an op reads a slot that the run does not define");
-      args.push_back(slot[(size_t)s]);
-      lens.push_back(spec.slot_len[(size_t)s]);
-    }
-    if (!valid_slot(op.out)) return refused("an op without an output slot");
-    if (op.out2 < 0 &&
-        graph_op_is_native(op.opcode, op.variant, lens,
-                           spec.slot_len[(size_t)op.out], op.idata)) {
-      // The graph kernels' rules: eltwise_expr.cpp and elementwise.cpp
-      // (index_bwd, set_index_bwd), and the scalar unary rules of
-      // adjoint_rules.hpp, which the StanLIR ops share. An in-place write
-      // is the copying one on SSA values.
-      ValueId y;
-      switch (op.opcode) {
-        case OP_ADD:
-          y = b.binary(BinaryOp::Add, args[0], args[1]);
-          break;
-        case OP_SUB:
-          y = b.binary(BinaryOp::Sub, args[0], args[1]);
-          break;
-        case OP_MUL:
-          y = b.binary(BinaryOp::Mul, args[0], args[1]);
-          break;
-        case OP_NEG:
-          y = b.unary(UnaryOp::Neg, args[0]);
-          break;
-        case OP_SQUARE:
-          y = b.unary(UnaryOp::Square, args[0]);
-          break;
-        case OP_SQRT:
-          y = b.unary(UnaryOp::Sqrt, args[0]);
-          break;
-        case OP_EXPV:
-          y = b.unary(UnaryOp::Exp, args[0]);
-          break;
-        case OP_LOGV:
-          y = b.unary(UnaryOp::Log, args[0]);
-          break;
-        case OP_INDEX:
-          y = b.extract(args[0], {b.constant_i32(op.idata[0])});
-          break;
-        default:  // OP_SET_INDEX, OP_SET_INDEX_INPLACE
-          y = b.insert(args[0], {b.constant_i32(op.idata[0])}, args[1]);
-          break;
-      }
-      slot[(size_t)op.out] = y;
-      continue;
-    }
-    for (int s : op.in)
-      if (s == op.out || s == op.out2)
-        return refused("an in-place op that is not an element write");
-    KernelSite site;
-    if (!bind_kernel_site(op.opcode, op.variant, lens,
-                          spec.slot_len[(size_t)op.out], op.idata, op.udata,
-                          &site))
-      return refused("graph kernel " + std::to_string(op.opcode) +
-                     " is unavailable");
-    site.unit_seed = op.unit_seed;
-    site.adjoint_mask = op.adjoint_mask;
-    std::vector<Type> outs{type_of(op.out)};
-    if (op.out2 >= 0) {
-      if (!valid_slot(op.out2)) return refused("second output out of range");
-      outs.push_back(type_of(op.out2));
-    }
-    const std::vector<ValueId> ys =
-        b.call_kernel(b.add_site(std::move(site)), args, outs);
-    slot[(size_t)op.out] = ys[0];
-    if (op.out2 >= 0) slot[(size_t)op.out2] = ys[1];
-  }
-  for (int s : spec.target_slots) {
-    if (!valid_slot(s) || !slot[(size_t)s].valid())
-      return refused("a target slot that the run does not define");
-    b.target_add(slot[(size_t)s]);
-  }
-  std::vector<ValueId> results;
-  std::vector<LiveOut> outs;
-  for (int s : spec.live_out) {
-    if (!valid_slot(s) || !slot[(size_t)s].valid())
-      return refused("a live-out slot that the run does not define");
-    results.push_back(slot[(size_t)s]);
-    outs.push_back(
-        LiveOut{"slot" + std::to_string(s), spec.slot_len[(size_t)s], false});
-  }
-  b.set_results(results);
-  try {
-    auto p = finish_program(m, fn, true, spec.multi_sweep);
-    p->kind = ProgramKind::Function;
-    p->ins = std::move(ins);
-    p->outs = std::move(outs);
-    LowerResult r;
-    r.ok = true;
-    r.program = std::move(p);
-    return r;
-  } catch (const std::logic_error& error) {
     return refused(error.what());
   }
 }

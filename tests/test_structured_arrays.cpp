@@ -1,7 +1,7 @@
 // Outer arrays of structured parameter transforms, against literals produced
 // by generated Stan and Reference BridgeStan. This test keeps raw sampler
 // order, constrained serialization order, and unconstrained naming separate
-// across Graph, compiled/direct-interpreted write_array, and BridgeStan.
+// across OpList, compiled/direct-interpreted write_array, and BridgeStan.
 #include "portable_mir_writer.hpp"
 #include "structured_array_oracles.hpp"
 
@@ -105,7 +105,7 @@ std::vector<double> materialize(
   return out;
 }
 
-void test_graph_and_write_array(int B, const std::string& mir) {
+void test_log_prob_and_write_array(int B, const std::string& mir) {
   using namespace stanli;
   const std::string tag = "B=" + std::to_string(B);
   DataMap data;
@@ -115,8 +115,7 @@ void test_graph_and_write_array(int B, const std::string& mir) {
 
   expect_count(tag + " compiled unconstrained", cm.n_unconstrained,
                oracle::n_unc(B));
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
   expect_count(tag + " executor parameters", ex.n_params(), oracle::n_unc(B));
   for (size_t i = 0; i < q.size(); ++i) ex.params_data()[i] = q[i];
   std::vector<double> grad(q.size());
@@ -133,8 +132,7 @@ void test_graph_and_write_array(int B, const std::string& mir) {
   }
   if (cm.write_array->truncated.has_value())
     fail(tag + " unexpectedly fell back from compiled write_array");
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   for (size_t i = 0; i < q.size(); ++i) wex.params_data()[i] = q[i];
   wex.run_forward_only();
   expect_names(tag + " compiled write_array",
@@ -303,7 +301,7 @@ int main() {
   const std::string mir = slurp("tests/fixtures/structured_arrays.mir");
   for (int B = 0; B <= 2; ++B) {
     try {
-      test_graph_and_write_array(B, mir);
+      test_log_prob_and_write_array(B, mir);
       test_bridgestan(B, mir);
     } catch (const std::exception& e) {
       fail("B=" + std::to_string(B) + " threw: " + e.what());

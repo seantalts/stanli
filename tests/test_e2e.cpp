@@ -27,8 +27,7 @@ int main() {
   DataMap data = DataMap::from_json_file("tests/fixtures/eight_schools.json");
   CompiledModel cm = compile_model(slurp("tests/fixtures/es.mir"), data);
 
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
 
   NutsConfig cfg;
   cfg.seed = 8675309;

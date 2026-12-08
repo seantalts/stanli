@@ -29,8 +29,8 @@ inline void pow_rule(uint8_t law, double t, double va, double vb, double vd,
 // autodiff variables. kNone covers a winning constant (the mixed overloads
 // return a fresh var that carries no adjoint); kBothNaN is the callback var
 // that stan-math builds for two NaN operands, which assigns NaN to the
-// adjoint of each active operand. The graph kernel (scalar_binary.cpp), the
-// island sweeps and the region map all route through this one rule.
+// adjoint of each active operand. The kernel (scalar_binary.cpp) and the
+// StanLIR reverse sweep both route through this one rule.
 enum class ExtremumRoute : uint8_t { kA, kB, kNone, kBothNaN };
 
 inline ExtremumRoute extremum_route(bool maximum, bool a_active, bool b_active,

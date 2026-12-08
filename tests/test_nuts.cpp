@@ -29,7 +29,7 @@ int main() {
   // way accel_gp did on 3 of 5 seeds.
   {
     for (uint32_t seed = 1; seed <= 8; ++seed) {
-      Graph g;
+      OpList g;
       const int x = g.add_slot(1, true);
       const int nx = g.add_slot(1, false);
       g.add_op(OP_NEG, {x}, nx);
@@ -42,7 +42,7 @@ int main() {
           stanli::testutil::add_density(g, OP_NORMAL_LPDF, {lx, zero, one}, lp);
       g.ops[(size_t)id].variant = 0x01;  // outcome active
       g.result_slot = lp;
-      Executor ex(std::move(g));
+      OpListRunner ex(std::move(g));
       ex.value_ptr(zero)[0] = 0.0;
       ex.value_ptr(one)[0] = 1.0;
 
@@ -51,7 +51,7 @@ int main() {
       cfg.warmup = 100;
       cfg.samples = 50;
       try {
-        auto draws = run_nuts(ex, cfg);
+        auto draws = run_nuts(ex.executor(), cfg);
         expect_in("init-retry draws seed " + std::to_string(seed),
                   (double)draws.size(), cfg.samples, cfg.samples);
         for (const auto& q : draws)
@@ -69,7 +69,7 @@ int main() {
   // A target that is non-finite EVERYWHERE must fail with the clear
   // initialization error, not a stepsize mystery.
   {
-    Graph g;
+    OpList g;
     const int x = g.add_slot(1, true);
     const int nanc = g.add_slot(1, false);
     const int one = g.add_slot(1, false);
@@ -78,7 +78,7 @@ int main() {
         stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, nanc, one}, lp);
     g.ops[(size_t)id].variant = 0x01;
     g.result_slot = lp;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(nanc)[0] = std::nan("");
     ex.value_ptr(one)[0] = 1.0;
     NutsConfig cfg;
@@ -87,7 +87,7 @@ int main() {
     cfg.samples = 5;
     bool threw_init = false;
     try {
-      run_nuts(ex, cfg);
+      run_nuts(ex.executor(), cfg);
     } catch (const std::exception& e) {
       threw_init =
           std::string(e.what()).find("initialization") != std::string::npos;
@@ -101,7 +101,7 @@ int main() {
   // was finite.
   {
     for (double radius : {2.0, 0.0}) {
-      Graph g;
+      OpList g;
       const int x = g.add_slot(1, true);
       const int zero = g.add_slot(1, false);
       const int bad = g.add_slot(1, false);
@@ -110,7 +110,7 @@ int main() {
           stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, bad}, lp);
       g.ops[(size_t)id].variant = 0x01;
       g.result_slot = lp;
-      Executor ex(std::move(g));
+      OpListRunner ex(std::move(g));
       ex.value_ptr(zero)[0] = 0.0;
       ex.value_ptr(bad)[0] = -1.0;
       NutsConfig cfg;
@@ -120,7 +120,7 @@ int main() {
       cfg.init_radius = radius;
       std::string what;
       try {
-        run_nuts(ex, cfg);
+        run_nuts(ex.executor(), cfg);
       } catch (const std::exception& e) {
         what = e.what();
       }

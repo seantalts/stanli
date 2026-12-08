@@ -33,14 +33,14 @@
 //
 // Two other modes, both stanli-against-itself rather than stanli against
 // CmdStan (tests/cross_path.hpp has the full account):
-//   --paths   which engines this model reaches -- islands, adjoints,
-//             write_array mode, ODE mode
+//   --paths   which engines this model reaches -- write_array mode, ODE
+//             mode
 //   --cross   the cross-path agreement matrix: recompile once per engine
 //             configuration and demand the answers agree bitwise
 #include "../tests/cross_path.hpp"
 
 #include <stanli/compile.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/large_stack.hpp>
 #include <stanli/rng_draw.hpp>
 #include <stanli/builtin_registry.hpp>
@@ -583,8 +583,7 @@ int main(int argc, char** argv) {
       if (!ex_store) {
         if (!ex_error.empty()) throw std::runtime_error(ex_error);
         try {
-          ex_store = std::make_unique<stanli::Executor>(std::move(cm.graph));
-          cm.bind(*ex_store);
+          ex_store = std::make_unique<stanli::Executor>(std::move(cm.program));
         } catch (const std::exception& e) {
           ex_error = e.what();
           ex_store.reset();
@@ -592,10 +591,6 @@ int main(int argc, char** argv) {
         }
       }
       stanli::Executor& ex = *ex_store;
-      // STANLI_PROFILE=1: per-opcode accounting for the single gradient
-      // evaluation, printed to stderr. Same switch as stanli_run.
-      const char* prof_env = std::getenv("STANLI_PROFILE");
-      if (prof_env && prof_env[0] != '0') ex.set_profile(true);
       const int64_t n = ex.n_params();
       for (int64_t i = 0; i < n; ++i)
         ex.params_data()[i] = check_point(i, variant);
@@ -619,8 +614,6 @@ int main(int argc, char** argv) {
       if (!std::isfinite(lp) || n_bad > 0)
         std::fprintf(stderr, "stanli_check: nonfinite lp=%d gradients=%d\n",
                      std::isfinite(lp) ? 0 : 1, n_bad);
-      if (prof_env && prof_env[0] != '0')
-        std::fprintf(stderr, "%s", ex.profile_report().c_str());
 
       // The write_array graph, exercised at the same point. The outcome goes
       // in the point's status record, which verify_refs.py --wa-report reads
@@ -651,8 +644,7 @@ int main(int argc, char** argv) {
             if (!wex_error.empty()) throw std::runtime_error(wex_error);
             try {
               wex_store = std::make_unique<stanli::Executor>(
-                  std::move(cm.write_array->graph));
-              cm.write_array->bind(*wex_store);
+                  std::move(cm.write_array->program));
             } catch (const std::exception& e) {
               wex_error = e.what();
               wex_store.reset();

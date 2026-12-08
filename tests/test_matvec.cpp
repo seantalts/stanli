@@ -3,7 +3,7 @@
 #include "density_ops.hpp"
 #include "expect.hpp"
 
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
 
 #include <stan/math.hpp>
@@ -19,7 +19,7 @@ static void run_case(const std::string& name, int R, int C,
   using namespace stanli;
   using stan::math::var;
 
-  Graph g;
+  OpList g;
   const int b = g.add_slot(C, true);
   const int Xs = g.add_slot(R * C, false);
   const int ys = g.add_slot(R, false);
@@ -30,7 +30,7 @@ static void run_case(const std::string& name, int R, int C,
   stanli::testutil::add_density(g, OP_NORMAL_LPDF, {ys, eta, one}, lp);
   g.result_slot = lp;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (int i = 0; i < R * C; ++i) ex.value_ptr(Xs)[i] = X[i];
   for (int i = 0; i < R; ++i) ex.value_ptr(ys)[i] = y[i];
   ex.value_ptr(one)[0] = 1.0;

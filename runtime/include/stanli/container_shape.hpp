@@ -25,7 +25,7 @@ inline int64_t checked_container_size(const std::vector<int64_t>& dims,
 }
 
 // MIR/DataMap buffers follow Stan's serialized order: the first declared
-// index is fastest. Graph buffers keep every outer-array element contiguous,
+// index is fastest. Kernel buffers keep every outer-array element contiguous,
 // with vector leaves contiguous and matrix leaves column-major. Keep the
 // permutation here so every bridge between the two representations agrees.
 template <typename T>

@@ -1,9 +1,9 @@
 // Legacy algebra_solver end to end and at the kernel seam.  This pins the
 // easy-to-miss contract that the initial guess can select a root but receives
 // no adjoint; only the y/theta vector is differentiated.  It also exercises
-// the compiled MIR callback, its interpreter fallback, explicit tolerances,
-// data-only y, and map_rect's zero-job early return from stanc3's mother
-// model.
+// the compiled MIR callback, the refusal of a system without one, explicit
+// tolerances, data-only y, and map_rect's zero-job early return from stanc3's
+// mother model.
 #include <stanli/algebra.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/optable.hpp>
@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -104,10 +105,10 @@ int main() {
   // The solver calls and rejections of the log density's StanLIR program.
   int n_solver = 0, n_active = 0, n_inactive = 0, n_reject = 0;
   const AlgebraSpec* active_spec = nullptr;
-  for (const ir::Op* op : testutil::direct_ops(cm.graph))
+  for (const ir::Op* op : testutil::direct_ops(cm.program))
     n_reject +=
         op->kind == ir::OpKind::Reject || op->kind == ir::OpKind::FatalError;
-  for (const ir::KernelSite* site : testutil::direct_sites(cm.graph)) {
+  for (const ir::KernelSite* site : testutil::direct_sites(cm.program)) {
     if (site->opcode != OP_ALGEBRA_SOLVER) continue;
     ++n_solver;
     if (site->variant & 1u) {
@@ -138,11 +139,19 @@ int main() {
     fallback.max_num_steps = active_spec->max_num_steps;
     expect_true("fallback spec deliberately has no StanLIR program",
                 fallback.prog == nullptr);
-    check_kernel(fallback, "interpreter callback");
+    // The kernel has no interpreter fallback: a system without a compiled
+    // program is a lowering bug, and the kernel says so.
+    bool refused = false;
+    try {
+      check_kernel(fallback, "interpreter callback");
+    } catch (const std::logic_error& e) {
+      refused =
+          std::string(e.what()).find("no StanLIR program") != std::string::npos;
+    }
+    expect_true("a system without a StanLIR program is refused", refused);
   }
 
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
   expect_true("guess and theta contribute four parameters", ex.n_params() == 4);
   const std::vector<double> q{0.4, 1.2, 0.3, -0.2};
   for (size_t i = 0; i < q.size(); ++i) ex.params_data()[i] = q[i];
@@ -182,8 +191,7 @@ int main() {
     const std::vector<std::string> names =
         CompiledModel::csv_names(cm.write_array->columns);
     std::vector<double> row;
-    Executor wex(Graph(cm.write_array->graph));
-    cm.write_array->bind(wex);
+    Executor wex(cm.write_array->program);
     for (size_t i = 0; i < q.size(); ++i) wex.params_data()[i] = q[i];
     wex.run_forward_only();
     for (const auto& c : cm.write_array->columns) {

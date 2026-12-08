@@ -34,8 +34,8 @@ namespace {
 #endif
 
 // An unoptimized build gives every local its own stack slot: one nesting
-// level of graph lowering (lower_expr_impl, lower_funapp, lower_eltwise_fn)
-// takes about 56 KB at -O0 on arm64, against the 24 KB below.
+// level of the old graph lowering took about 56 KB at -O0 on arm64, against
+// the 24 KB below.
 #if (defined(__GNUC__) && !defined(__OPTIMIZE__)) || \
     (defined(_MSC_VER) && defined(_DEBUG))
 #define STANLI_UNOPTIMIZED 1

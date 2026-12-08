@@ -50,6 +50,6 @@ std::string execution_trace_report(const ExecutionTrace& trace);
 // Optional host-selection event through the existing diagnostic sink. No
 // environment lookup is added to evaluation/gradient loops.
 void report_execution_host(const char* host, const CompiledModel& cm,
-                           bool bound_graph, const char* neither);
+                           bool compiled, const char* neither);
 }  // namespace stanli
 #endif

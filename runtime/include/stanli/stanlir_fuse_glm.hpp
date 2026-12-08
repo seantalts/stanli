@@ -5,8 +5,8 @@
 //   mu = rep_vector(0, N) + Intercept;
 //   for (n in 1:N) mu[n] += r_1[J_1[n]] * Z_1[n] (+ r_2[J_2[n]] * Z_2[n]);
 //   target += <family>_glm_lpmf(Y | X, mu, b [, aux]);
-// After reroll the graph holds ADD, GATHER and MUL ops for mu and then one
-// GLM op. fuse_glm_gather replaces those ops with one OP_FUSED_GLM_GATHER.
+// The StanLIR program then holds ADD, GATHER and MUL ops for mu and one GLM
+// call. pass_fuse_glm_gather replaces them with one OP_FUSED_GLM_GATHER.
 // Its kernel (runtime/kernels/fused_glm_gather.cpp) builds alpha, eta, the
 // family's terms, and the sums for the reverse pass in one blocked pass over
 // X, so the reverse pass never reads X again.
@@ -19,7 +19,7 @@
 #ifndef STANLI_STANLIR_FUSE_GLM_HPP
 #define STANLI_STANLIR_FUSE_GLM_HPP
 
-#include <stanli/graph.hpp>
+#include <stanli/kernel_types.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -114,10 +114,10 @@ struct FusedGlmOutcomeData {
 FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
                                            int64_t N);
 
-// ---- the graph pass --------------------------------------------------------
+// ---- options --------------------------------------------------------------
 // What pass_fuse_glm_gather emits for a site.
 enum class FusedGlmForm : uint8_t {
-  // One CallKernel of OP_FUSED_GLM_GATHER, as the graph pass emits: the
+  // One CallKernel of OP_FUSED_GLM_GATHER: the
   // interpreter and WebAssembly run its blocked kernel.
   Kernel,
   // A StanLIR For loop over the rows (build_fused_glm_module's), for the
@@ -138,21 +138,6 @@ struct FuseGlmOptions {
 // developer switch) and STANLI_STRICT=1 (read in every build) turn the pass
 // off; STANLI_FUSED_GLM_DIAG=1 (a developer switch) prints each site.
 FuseGlmOptions fuse_glm_options_from_env();
-
-// Replace each fusable GLM op, and the private ADD, MUL and GATHER ops that
-// build its alpha, by OP_FUSED_GLM_GATHER. A site is fusable when its
-// design is a column-major matrix with N > 0 rows and K > 0 columns, it
-// sums its terms (not elementwise), its outcome is a vector, and, for
-// normal_id_glm, the accelerated BLAS kernel would not take it. An op that
-// builds alpha is folded in only when nothing else reads its output. The
-// pass reads alpha's tree of ADD ops with either operand of each ADD in
-// either role (addition commutes exactly) but keeps its grouping, and takes
-// the split that folds in the most ops. A term is r[J] (* Z), or a vector
-// of length N (* Z) as an identity gather. Returns the number of GLM ops
-// replaced.
-int fuse_glm_gather(Graph& g, const std::vector<int>& roots,
-                    const FuseGlmOptions& options);
-int fuse_glm_gather(Graph& g, const std::vector<int>& roots);
 
 // ---- the StanLIR form ------------------------------------------------------
 // One fused site as a StanLIR program. Inputs, in order: X (N x K,
@@ -209,7 +194,7 @@ FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec);
 // ---- the StanLIR pass ------------------------------------------------------
 // fuse_glm_gather on StanLIR, in function fn (before AD; Fwd, Bwd and Jvp
 // functions are left alone). A site is a CallKernel of one of the four GLM
-// kernels with the graph pass's conditions on its shapes and mode. Its
+// kernels with the fusion's conditions on its shapes and mode. Its
 // alpha may come from a For loop over the rows, as lowering emits brms's
 //   for (n in 1:N) mu[n] += r_1[J_1[n]] * Z_1[n] (+ r_2[J_2[n]] * Z_2[n]);
 // with the terms added by Add or a contracted Fma, in the shapes

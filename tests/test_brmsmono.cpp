@@ -10,14 +10,10 @@
 // every model with an `mo()` term failed to compile. The corpus models
 // sw_mono and s2_mo_simo_prior carry the same function and are replayed
 // against CmdStan, which pins the folded constant. What stays here is
-// what that replay cannot see: island activation on this fixture, and
-// repeated evaluation at one point.
+// what that replay cannot see: repeated evaluation at one point.
 #include <stanli/compile.hpp>
-#include <stanli/island.hpp>
-#include <stanli/optable.hpp>
 
 #include "expect.hpp"
-#include "env_helpers.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -32,35 +28,7 @@ int main() {
   DataMap data = DataMap::from_json_file("tests/fixtures/brmsmono.json");
   const std::string mir = slurp("tests/fixtures/brmsmono.mir");
   CompiledModel cm = compile_model(mir, data);
-  auto island_count = [](const Graph& g) {
-    int n = 0;
-    for (const Op& op : g.ops)
-      if (op.opcode == OP_ISLAND) ++n;
-    return n;
-  };
-  // The carved island measures slower than the graph, so the default
-  // compilation does not carve it.
-  expect_true("the default compilation does not carve a marginal island",
-              island_count(cm.graph) == 0);
-  // CSE shares the loop's sum calls, and a shared call stays on the graph,
-  // which leaves no run long enough to carve. Without CSE, forcing the
-  // carver outlines the loop's runs. The carver outlines any op with a
-  // registered kernel, not only the scalar vocabulary of the register
-  // machine it replaced, so the loop gives several islands rather than one.
-  test_setenv("STANLI_NO_CSE", "1", 1);
-  CompiledModel unshared = compile_model(mir, data);
-  test_setenv("STANLI_ISLAND_ALWAYS", "1", 1);
-  CompiledModel forced = compile_model(mir, data);
-  test_unsetenv("STANLI_ISLAND_ALWAYS");
-  test_unsetenv("STANLI_NO_CSE");
-  if (debug_switches_available()) {
-    expect_true("the unshared run is not carved by default",
-                island_count(unshared.graph) == 0);
-    expect_true("marginal islands remain available when forced",
-                island_count(forced.graph) >= 1);
-  }
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
 
   // Intercept, sigma, bsp_1, and simo_1 (a simplex[2], so 1 free).
   const int64_t n = ex.n_params();

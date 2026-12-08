@@ -1,8 +1,7 @@
 // Differential checks against the previously used nested Stan Math tape.
 #include "expect.hpp"
 
-#include <stanli/graph.hpp>
-#include <stanli/gp_cov_fusion.hpp>
+#include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 #include <stan/math.hpp>
@@ -137,49 +136,6 @@ static void gp(int n, int d, int active, uint8_t variant, bool repeated,
     check(jadj, 0.125 + j.adj(), "GP diagonal increment", exact);
 }
 
-static void gp_diagonal_fusion_proof(uint8_t variant) {
-  using namespace stanli;
-  const bool periodic = GpCovMode::of(variant).family == kGpPeriodic;
-  for (int refusal = 0; refusal < 5; ++refusal) {
-    Graph g;
-    const int n = 3;
-    const int x = g.add_slot(n, false), sigma = g.add_slot(1, true);
-    const int rho = g.add_slot(1, true), jitter = g.add_slot(1, false);
-    const int period = g.add_slot(1, true);
-    const int covariance = g.add_slot(n * n, false);
-    if (periodic)
-      g.add_op(OP_GP_COV, {x, sigma, rho, period}, covariance, {n, 1});
-    else
-      g.add_op(OP_GP_COV, {x, sigma, rho}, covariance, {n, 1});
-    g.ops.back().variant = variant;
-    int current = covariance, interior = -1;
-    for (int i = 0; i < n; ++i) {
-      const int index = refusal == 3 ? (n - 1 - i) * (n + 1) : i * (n + 1);
-      const int read = g.add_slot(1, false), add = g.add_slot(1, false);
-      const int write = g.add_slot(n * n, false);
-      g.add_op(OP_INDEX, {current}, read, {index});
-      g.add_op(refusal == 4 ? OP_SUB : OP_ADD, {read, jitter}, add);
-      g.add_op(OP_SET_INDEX, {current, add}, write, {index});
-      if (i == 0) interior = add;
-      current = write;
-    }
-    g.result_slot = current;
-    std::vector<int> roots;
-    if (refusal == 1) roots.push_back(covariance);
-    if (refusal == 2) roots.push_back(interior);
-    const int fused = fuse_gp_diagonal_updates(g, roots);
-    check(fused, refusal == 0 ? 1 : 0, "GP fusion proof", true);
-    if (!refusal) {
-      check(g.ops.size(), 1, "GP fused op count", true);
-      check(g.ops[0].n_in, periodic ? 5 : 4, "GP fused scalar input", true);
-      check(g.ops[0].in[periodic ? 4 : 3], jitter, "GP fused jitter", true);
-      if (periodic) check(g.ops[0].in[3], period, "GP fused period", true);
-      check(g.ops[0].out, current, "GP output identity", true);
-      check(g.ops[0].variant, variant, "GP fused variant", true);
-      check(g.slots[covariance].len, 0, "GP releases intermediate", true);
-    }
-  }
-}
 // Length scales given per dimension: Stan Math's std::vector overloads.
 // active bits: 1 x, 2 sigma, 4 length scales, 8 jitter.
 static void gp_per_dimension(int n, int d, int active, stanli::GpCov family,
@@ -1189,9 +1145,6 @@ int main(int argc, char** argv) {
         gp(n, d, mask, stanli::kGpPeriodic, false);
         gp(n, d, mask, stanli::kGpPeriodic, true);
       }
-  gp_diagonal_fusion_proof(stanli::kGpMatern32);
-  gp_diagonal_fusion_proof(stanli::kGpPeriodic);
-  gp_diagonal_fusion_proof(stanli::GpCovMode{stanli::kGpMatern32, true}.byte());
   for (auto family : {stanli::kGpExpQuad, stanli::kGpMatern32,
                       stanli::kGpMatern52, stanli::kGpExponential}) {
     for (int n : {0, 1, 5, 12})

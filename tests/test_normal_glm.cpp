@@ -3,7 +3,7 @@
 #include "density_ops.hpp"
 #include "expect.hpp"
 
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 #include <stan/math.hpp>
@@ -218,7 +218,7 @@ static void check(int n, int cols, unsigned mask, unsigned scalar, bool row_x,
     }
   }
   if (n == 5 && cols == 3 && mask == 31 && scalar == 6 && !row_x) {
-    Graph graph;
+    OpList graph;
     std::vector<int> slots;
     for (int k = 0; k < 5; ++k) slots.push_back(graph.add_slot(lens[k], true));
     const int out = graph.add_slot(1, false);
@@ -228,7 +228,7 @@ static void check(int n, int cols, unsigned mask, unsigned scalar, bool row_x,
         testutil::glm_idata({}, rows, cols));
     graph.ops.back().variant = ctx.variant;
     graph.result_slot = out;
-    Executor ex(std::move(graph));
+    OpListRunner ex(std::move(graph));
     for (int k = 0; k < 5; ++k)
       std::copy(inputs[k].begin(), inputs[k].end(), ex.param_ptr(slots[k]));
     expect_eq_or_both_nan(tag + " value only", ex.forward_value_only(),

@@ -1,5 +1,5 @@
-// Observation collapse (fast mode) on StanLIR: the graph pass of
-// stanli/collapse.hpp, run on one function of a Module before reverse AD.
+// Observation collapse (fast mode) on StanLIR, run on one function of a
+// Module before reverse AD. The evaluators are in stanli/collapse.hpp.
 //
 // Many likelihood terms evaluate the same expression for many observations.
 // With the data in hand, this pass finds the terms whose observations repeat
@@ -12,7 +12,7 @@
 //   - a For loop with constant bounds whose body adds densities to the
 //     target, evaluated trip by trip at preparation time.
 //
-// Each term is rewritten with the same three evaluators as the graph pass:
+// Each term is rewritten with one of three evaluators:
 // "linear" (OP_LINEAR_GAUSSIAN_LPDF, a quadratic form in the values that its
 // locations are affine in), "groups" (OP_NORMAL_GROUPED_LPDF or
 // OP_FAMILY_GROUPED_LPDF from per-group sufficient statistics), or "rows"

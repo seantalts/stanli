@@ -3,9 +3,8 @@
 // brms categorical in miniature: one logit row per observation, then one
 // categorical_logit per row. Partitioning makes the rows one op.
 // STANLI-LIT-DATA: {"N": 8, "Y": [1, 3, 2, 2, 3, 1, 1, 3], "x": [0.5, -1.0, 0.25, 2.0, -0.75, 1.5, 0.0, -2.0]}
-// STANLI-LIT-DUMP: log_prob:partition
-// STANLI-LIT-CHECK: s{{[0-9]+}}[1] = CATEGORICAL.v=0x0f s{{[0-9]+}}[8] s{{[0-9]+}}[24]
-// STANLI-LIT-CHECK-NOT: CATEGORICAL
+// Its checks of the legacy graph engine's pass dumps were removed with
+// that engine; the case now checks the result only.
 data {
   int N;
   array[N] int Y;

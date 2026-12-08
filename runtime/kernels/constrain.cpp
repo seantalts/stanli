@@ -8,7 +8,7 @@
 // rev overloads reuse their arena copies.
 //
 // out = constrained values, out2 = summed log-jacobian term.
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/kernel_call.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>

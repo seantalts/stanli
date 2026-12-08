@@ -230,8 +230,8 @@ double special_value(uint32_t id, double a, double b, double c) {
   throw std::logic_error("StanLIR: bad special function");
 }
 
-// The partials of special_value, times t, into adj[0..2]. Each is the
-// register program's rule (adjoint_rules.hpp, program.hpp).
+// The partials of special_value, times t, into adj[0..2]. Each is the rule
+// in adjoint_rules.hpp.
 void special_pullback(uint32_t id, double a, double b, double c, double y,
                       double t, double* adj) {
   (void)y;
@@ -1150,21 +1150,6 @@ void Exec::exec_insert(const Op& op) {
 int32_t Exec::exec_kernel(const Op& op) {
   const KernelSite& site = m_.sites[op.aux];
   KernelCtx& ctx = f_.ctxs[op.aux];
-  if (site.prebound) {
-    const KernelCall call = (KernelCall)op.sub;
-    if (call != KernelCall::BackwardPop && call != KernelCall::BackwardRead)
-      return stanli_ir_call(&ctx, site.forward, &f_);
-    // The scalar adjoints are the only fields that move between sweeps;
-    // kernels take them by value.
-    if (ctx.out_adj_vec.len == 1 && ctx.out_adj_vec.data)
-      ctx.out_adj = ctx.out_adj_vec.data[0];
-    const int n = op.law;
-    if ((op.n_in - 2 * n) / 2 > 1) {
-      const ValueId out1 = in(op, 2 * n + 1);
-      ctx.out2_adj = has_cell(out1) ? C(out1)[0] : 0.0;
-    }
-    return stanli_ir_call(&ctx, site.backward, &f_);
-  }
   ctx = KernelCtx{};
   ctx.variant = site.variant;
   ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
@@ -1529,7 +1514,7 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     site_fns_.push_back(reinterpret_cast<const void*>(s.forward));
     site_fns_.push_back(reinterpret_cast<const void*>(s.backward));
     if (s.make_state) {
-      // The same Op and slot lengths the graph executor would bind.
+      // The Op and slot lengths that make_state sizes its state from.
       stanli::Op op;
       op.opcode = s.opcode;
       op.variant = s.variant;

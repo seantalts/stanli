@@ -1,7 +1,7 @@
 // Elementwise expression ops vs the stan-math var operations that stanc3's
 // C++ backend would emit for the same MIR node. lp = sum(op(args)).
 #include "expect.hpp"
-#include "graph_helpers.hpp"
+#include "oplist.hpp"
 
 #include <stanli/expression_layout.hpp>
 #include <stanli/extrema_grouping.hpp>
@@ -306,7 +306,7 @@ static std::vector<double> run_gather_dot(const std::vector<int>& idx,
                                           const std::vector<double>& weights,
                                           int64_t j, bool param_source) {
   using namespace stanli;
-  Graph g;
+  OpList g;
   const int src = g.add_slot(j, param_source);
   const int weight = g.add_slot((int64_t)weights.size(), false);
   const int gathered = g.add_slot((int64_t)idx.size(), false);
@@ -337,7 +337,7 @@ static std::vector<double> run_gather_dot(const std::vector<int>& idx,
   }
   g.result_slot = lp;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   double* wp = ex.value_ptr(weight);
   std::copy(weights.begin(), weights.end(), wp);
   if (param_source) {
@@ -567,12 +567,12 @@ static void test_product_exact_grouping() {
   // Direct kernel calls need the one-time registration normally performed by
   // Executor construction.
   {
-    Graph graph;
+    OpList graph;
     const int in = graph.add_slot(1, true);
     const int out = graph.add_slot(1, false);
     graph.add_op(OP_EXPV, {in}, out);
     graph.result_slot = out;
-    Executor warm(std::move(graph));
+    OpListRunner warm(std::move(graph));
   }
 
   const Kernel& product = kernel(OP_PROD_VEC);
@@ -921,7 +921,7 @@ static void test_reduction_view_grouping() {
   }
 
   {
-    Graph graph;
+    OpList graph;
     const int source = graph.add_slot(3, true);
     const int gathered = graph.add_slot(4, false);
     const int out = graph.add_slot(1, false);
@@ -929,7 +929,7 @@ static void test_reduction_view_grouping() {
     const int product_op = graph.add_op(OP_PROD_VEC, {gathered}, out);
     graph.ops[product_op].variant = 1;
     graph.result_slot = out;
-    Executor executor(std::move(graph));
+    OpListRunner executor(std::move(graph));
     const std::array<double, 3> values = {2.0, 3.0, 5.0};
     std::copy(values.begin(), values.end(), executor.params_data());
     double adj[3] = {};
@@ -940,7 +940,7 @@ static void test_reduction_view_grouping() {
     }
   }
   {
-    Graph graph;
+    OpList graph;
     const int source = graph.add_slot(3, true);
     const int gathered = graph.add_slot(4, false);
     const int out = graph.add_slot(1, false);
@@ -948,7 +948,7 @@ static void test_reduction_view_grouping() {
     const int extrema_op = graph.add_op(OP_EXTREMA_VEC, {gathered}, out);
     graph.ops[extrema_op].variant = 2;
     graph.result_slot = out;
-    Executor executor(std::move(graph));
+    OpListRunner executor(std::move(graph));
     const std::array<double, 3> values = {5.0, 2.0, 7.0};
     std::copy(values.begin(), values.end(), executor.params_data());
     double adj[3] = {};
@@ -1400,7 +1400,7 @@ int main() {
   }
   {
     constexpr double seed = 0x1.4bc8f7f1101b4p-1;
-    Graph graph;
+    OpList graph;
     const int input = graph.add_slot((int64_t)product_values.size(), true);
     const int product = graph.add_slot(1, false);
     const int weight = graph.add_slot(1, false);
@@ -1409,7 +1409,7 @@ int main() {
     graph.ops.back().variant = 2;
     graph.add_op(OP_MUL, {product, weight}, lp);
     graph.result_slot = lp;
-    Executor ex(std::move(graph));
+    OpListRunner ex(std::move(graph));
     std::copy(product_values.begin(), product_values.end(), ex.params_data());
     ex.value_ptr(weight)[0] = seed;
     std::vector<double> got(product_values.size());

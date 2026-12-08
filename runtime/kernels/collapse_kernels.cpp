@@ -1,4 +1,5 @@
-// Kernels the fast-mode observation collapse emits (runtime/src/collapse.cpp).
+// Kernels that the fast-mode observation collapse emits
+// (runtime/src/stanlir_collapse.cpp).
 #include <stanli/collapse.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>

@@ -1,8 +1,10 @@
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
-#include <stanli/graph.hpp>
 #include <stanli/packet.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <stan/math.hpp>
 
@@ -158,8 +160,7 @@ std::vector<double> point(const Csr& m, uint64_t seed, bool exact = false) {
 Eval evaluate(const Csr& m, const std::vector<double>& q) {
   stanli::CompiledModel cm = compile_csr(m);
   check((size_t)cm.n_unconstrained == q.size(), "parameter count");
-  stanli::Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  stanli::Executor ex(std::move(cm.program));
   for (size_t i = 0; i < q.size(); ++i) ex.params_data()[i] = q[i];
   Eval out;
   out.grad.assign(q.size(), 0.0);
@@ -474,9 +475,12 @@ void test_values() {
                               make_csr(3, {3, 4, 2, 0, 5}, 9, true, true));
 }
 
-size_t arena_length(const stanli::Graph& g) {
-  size_t total = 0;
-  for (const auto& s : g.slots) total += (size_t)s.len;
+// Doubles and integers that the program stores: every value's extent plus
+// the constant, data and integer pools.
+size_t program_storage(const stanli::ModelProgram& p) {
+  const stanli::ir::Module& m = *p.program->module;
+  size_t total = m.pool.size() + m.data_pool.size() + m.idata.size();
+  for (const auto& t : m.types) total += (size_t)t.size();
   return total;
 }
 
@@ -486,13 +490,14 @@ void test_linear_growth() {
     for (int r = 0; r < rows; ++r) lens.push_back(r % 7 == 2 ? 0 : 1 + r % 4);
     const Csr m = make_csr(200, lens, 12);
     stanli::CompiledModel cm = compile_csr(m);
-    return arena_length(cm.graph);
+    return program_storage(cm.program);
   };
   const auto small = shape(500);
   const auto large = shape(2000);
   const double growth = (double)large / (double)small;
-  check(growth < 4.5, "slot storage grows linearly with rows (4x rows gave " +
-                          std::to_string(growth) + "x)");
+  check(growth < 4.5,
+        "program storage grows linearly with rows (4x rows gave " +
+            std::to_string(growth) + "x)");
 }
 
 }  // namespace

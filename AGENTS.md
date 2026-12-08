@@ -101,21 +101,21 @@ dependency warning cleanup.
 
 Any change to the compiler pipeline requires a corpus benchmark before merge
 against the current remote-default-branch baseline. This includes
-source-to-MIR compilation, MIR decoding/lowering, graph passes, preparation,
+source-to-MIR compilation, MIR decoding/lowering, StanLIR passes, preparation,
 kernels, producer/backend selection, compiler pins, and pass flags or budgets.
 Follow [`docs/benchmarks.md`](docs/benchmarks.md#how-we-measure):
 run both revisions with the shipped configuration, matched hardware/toolchains,
 and retained raw results. A focused benchmark or a passing numerical corpus
 replay does not substitute for this run.
 
-A change to graph passes, lowering, preparation or kernels (`runtime/`), or to
+A change to StanLIR passes, lowering, preparation or kernels (`runtime/`), or to
 the stanc3 pin (`STANC3_SRC_SHA` in `deps/pins.env`), may time a selected set
 of models instead of the full corpus.
 [`tools/bench_select.py`](tools/bench_select.py) prepares every corpus model
 with both builds and selects:
 
-1. every model whose prepared program (`dump_ops` and `dump_islands` output)
-   differs;
+1. every model whose prepared program (`execution_manifest --program`
+   output) differs;
 2. every model that runs an opcode whose kernel the change edits. The author
    names these opcodes with `--opcodes`, because a tool cannot infer them
    reliably;

@@ -65,14 +65,14 @@ memo ran. With the StanLIR loop engine, its data-only table holds about
 41 MB, because the loop program skips the trips that do no work at run time
 (without that, the table would need about 260 MB, more than the 64 MB cap).
 
-[`tests/test_ctsem_engine.py`](../test_ctsem_engine.py) checks the engine on the
-first two entries; it no longer runs the post #4 entry. The numerical replay cannot tell a retained loop from the same
-computation unrolled, because the answers agree and only preparation time and
-memory grow with the data. The test compiles the first two entries and checks
-that the final `log_prob` graph holds exactly one `LOOP` and at most 2000 ops.
-For `ctsem_ctsm` it runs the first gradient with default settings and checks
-that the loop program uses the data-only table pass, and that the log density
-and all gradients equal a `STANLI_NO_LOOP_TABLES=1` run bit for bit.
+[`tests/test_ctsem_program.py`](../test_ctsem_program.py) checks the prepared
+program on the first two entries; it does not run the post #4 entry. The
+numerical replay cannot tell a retained loop from the same computation
+unrolled, because the answers agree and only preparation time and memory grow
+with the data. The test prints the `log_prob` program of each entry with
+`execution_manifest --program` and checks that the two programs hold the same
+number of `For` loops and ops, and at most 8000 ops (6308 when it was
+written).
 
 The models go through the same oracle as the rest of the corpus: CmdStan's
 recorded log density and full gradient in

@@ -3575,7 +3575,7 @@ int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
       if (is_loop(e.kind) || stateful_kernel(m, e) || e.kind == OpKind::Rng)
         ok = false;
       if (e.kind == OpKind::CallKernel &&
-          has_op_trait(m.sites[e.aux].opcode, op_trait::kRerollAnyDensity))
+          has_op_trait(m.sites[e.aux].opcode, op_trait::kMergeableAnyDensity))
         density = true;
     });
     if (ok && density && n_ops * (hi - lo + 1) <= max_ops) loops.push_back(oi);

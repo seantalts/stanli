@@ -1,4 +1,4 @@
-// RNG lowering: the compiled graph and a direct Stan Math call on the same
+// RNG lowering: the compiled program and a direct Stan Math call on the same
 // generator must produce the same draw bytes, the same
 // rejection class and message, and leave the stream in the same place, for
 // scalar, vector and container families.
@@ -44,22 +44,22 @@ bool same(const std::vector<double>& a, const std::vector<double>& b) {
          (a.empty() ||
           std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
 }
-std::vector<double> row_of(const Executor& graph, const CompiledModel& cm) {
+std::vector<double> row_of(const Executor& wex, const CompiledModel& cm) {
   std::vector<double> row;
   for (const auto& col : cm.write_array->columns)
     for (int64_t i = 0; i < col.len; ++i)
-      row.push_back(graph.value_ptr(col.slot)[col.storage_index(i)]);
+      row.push_back(wex.value_ptr(col.slot)[col.storage_index(i)]);
   return row;
 }
-// The graph run with the MIR interpreter forbidden.
-std::vector<double> run_graph_only(Executor& graph, const CompiledModel& cm,
-                                   WaRng& rng) {
+// The compiled program run with the MIR interpreter forbidden.
+std::vector<double> run_compiled_only(Executor& wex, const CompiledModel& cm,
+                                      WaRng& rng) {
   ExecutionTrace trace;
   trace.forbid_mir = true;
   ExecutionTraceScope scope(trace);
-  graph.run_forward_only(EvalState{&rng});
+  wex.run_forward_only(EvalState{&rng});
   trace.check();
-  return row_of(graph, cm);
+  return row_of(wex, cm);
 }
 
 double scalar_upstream(int family, double a, double b, WaRng& stream) {
@@ -96,16 +96,15 @@ void scalar_container_guard() {
   auto container = compile_model(
       slurp("tests/fixtures/gq_scalar_rng_container_guard.mir"), DataMap{});
   require(container.write_array.has_value(), "container RNG has no output");
-  Executor container_graph(std::move(container.write_array->graph));
-  container.write_array->bind(container_graph);
-  container_graph.params_data()[0] = 0.1;
-  container_graph.params_data()[1] = 0.2;
+  Executor container_wex(std::move(container.write_array->program));
+  container_wex.params_data()[0] = 0.1;
+  container_wex.params_data()[1] = 0.2;
   WaRng fallback_rng(1234), direct_rng(1234);
   const std::vector<double> expected = {
       0.1, 0.2, stan::math::gamma_rng(std::exp(0.1), 1.5, direct_rng.gen()),
       stan::math::gamma_rng(std::exp(0.2), 1.5, direct_rng.gen())};
-  container_graph.run_forward_only(EvalState{&fallback_rng});
-  require(same(row_of(container_graph, container), expected),
+  container_wex.run_forward_only(EvalState{&fallback_rng});
+  require(same(row_of(container_wex, container), expected),
           "container RNG changed");
   require(fallback_rng.gen() == direct_rng.gen(),
           "container fallback stream differs");
@@ -123,18 +122,17 @@ void scalar_family(int family, int region) {
   if (region)
     require(manifest.find("\"value_engine\":\"stanlir\"") != std::string::npos,
             "runtime loop did not select a StanLIR region");
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
+  Executor wex(std::move(cm.write_array->program));
   double a = 2.3, b = 1.7;
   const auto set = [&](double aa, double bb) {
     a = aa;
     b = bb;
-    graph.params_data()[0] = a;
-    graph.params_data()[1] = b;
+    wex.params_data()[0] = a;
+    wex.params_data()[1] = b;
   };
   set(a, b);
   const auto compiled = [&](WaRng& rng) {
-    return run_graph_only(graph, cm, rng);
+    return run_compiled_only(wex, cm, rng);
   };
   const auto direct = [&](WaRng& rng) {
     const double before = stan::math::normal_rng(0, 1, rng.gen());
@@ -212,13 +210,12 @@ void vector_family(int family, int region, int n) {
   if (region)
     require(manifest.find("\"value_engine\":\"stanlir\"") != std::string::npos,
             "runtime loop did not select a StanLIR region");
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
+  Executor wex(std::move(cm.write_array->program));
   Eigen::VectorXd p(n);
   Eigen::MatrixXd L(n, n);
   const auto set = [&] {
-    for (int i = 0; i < n; ++i) graph.params_data()[i] = p[i];
-    for (int i = 0; i < n * n; ++i) graph.params_data()[n + i] = L.data()[i];
+    for (int i = 0; i < n; ++i) wex.params_data()[i] = p[i];
+    for (int i = 0; i < n * n; ++i) wex.params_data()[n + i] = L.data()[i];
   };
   const auto valid = [&](int i) {
     p = Eigen::VectorXd::Constant(n, 1.0 / std::max(1, n));
@@ -230,7 +227,7 @@ void vector_family(int family, int region, int n) {
   };
   valid(0);
   const auto compiled = [&](WaRng& rng) {
-    return run_graph_only(graph, cm, rng);
+    return run_compiled_only(wex, cm, rng);
   };
   const auto direct = [&](WaRng& rng) {
     std::vector<double> row;
@@ -273,8 +270,8 @@ void vector_family(int family, int region, int n) {
         L(0, 1) = 1;
       set();
       WaRng gr(781), dr(781);
-      std::vector<double> mutated_graph, mutated_direct;
-      auto ge = failure([&] { mutated_graph = compiled(gr); });
+      std::vector<double> mutated_compiled, mutated_direct;
+      auto ge = failure([&] { mutated_compiled = compiled(gr); });
       auto de = failure([&] { mutated_direct = direct(dr); });
       if (!(ge == de))
         std::fprintf(stderr, "family %d region %d n %d mutation %d: %s / %s\n",
@@ -282,7 +279,7 @@ void vector_family(int family, int region, int n) {
                      de.message.c_str());
       require(ge == de, "invalid-argument exception differs");
       if (ge.kind.empty())
-        require(same(mutated_graph, mutated_direct),
+        require(same(mutated_compiled, mutated_direct),
                 "accepted mutation output bytes differ");
       require(gr.gen() == dr.gen(), "rejection stream differs");
       valid(0);
@@ -297,13 +294,12 @@ void udf_effect(bool early_exits) {
                                       : "tests/fixtures/gq_rng_udf_effect.mir");
   auto cm = compile_model(text, DataMap{});
   require(cm.write_array.has_value(), "UDF effect fixture has no output");
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
+  Executor wex(std::move(cm.write_array->program));
   for (unsigned chain : {0u, 3u}) {
     WaRng gr(1234, chain), dr(1234, chain);
     for (int i = 0; i < 12; ++i) {
       const double x = early_exits ? -1.1 + 0.2 * i : 0.1 * i;
-      graph.params_data()[0] = x;
+      wex.params_data()[0] = x;
       std::vector<double> expected{x, stan::math::normal_rng(0, 1, dr.gen())};
       const double draw = !early_exits || x > 0
                               ? stan::math::normal_rng(x, 1, dr.gen())
@@ -313,7 +309,7 @@ void udf_effect(bool early_exits) {
       expected.push_back(draw);
       if (early_exits) expected.push_back(1);  // exported loop counter
       expected.push_back(stan::math::normal_rng(0, 1, dr.gen()));
-      require(same(run_graph_only(graph, cm, gr), expected),
+      require(same(run_compiled_only(wex, cm, gr), expected),
               "UDF compiled argument evaluated more than once");
       require(gr.gen() == dr.gen(), "UDF argument stream differs");
     }
@@ -345,9 +341,8 @@ void container_family(int family, int mode, int region, std::vector<double> a,
     require(execution_report(cm).find("\"value_engine\":\"stanlir\"") !=
                 std::string::npos,
             label + ": missing StanLIR region");
-  Executor graph(std::move(cm.write_array->graph));
-  cm.write_array->bind(graph);
-  for (size_t k = 0; k < a.size(); ++k) graph.params_data()[k] = a[k];
+  Executor wex(std::move(cm.write_array->program));
+  for (size_t k = 0; k < a.size(); ++k) wex.params_data()[k] = a[k];
   const auto direct = [&](WaRng& stream) {
     auto& g = stream.gen();
     std::vector<double> row = a;
@@ -379,8 +374,8 @@ void container_family(int family, int mode, int region, std::vector<double> a,
     return row;
   };
   const auto compiled = [&](WaRng& stream) {
-    graph.run_forward_only(EvalState{&stream});
-    return row_of(graph, cm);
+    wex.run_forward_only(EvalState{&stream});
+    return row_of(wex, cm);
   };
   for (unsigned seed : {1u, 432u, 1234u}) {
     WaRng gr(seed), dr(seed);
@@ -388,7 +383,7 @@ void container_family(int family, int mode, int region, std::vector<double> a,
       std::vector<double> actual, expected;
       const auto ge = failure([&] { actual = compiled(gr); });
       const auto de = failure([&] { expected = direct(dr); });
-      require(ge == de, label + ": rejection differs\ngraph: " + ge.str() +
+      require(ge == de, label + ": rejection differs\ncompiled: " + ge.str() +
                             "\nupstream: " + de.str());
       if (de.kind.empty())
         require(same(actual, expected), label + ": output differs");
@@ -636,7 +631,7 @@ static void test_categorical_rng_helper_contract() {
     }
   }
 
-  // This is the graph/helper ABI guard, not a Stan language input: a nonempty
+  // This is the kernel/helper ABI guard, not a Stan language input: a nonempty
   // descriptor must carry storage. It must fail before touching the engine.
   WaRng malformed(991), untouched(991);
   const RngException null_input = capture_rng_exception(

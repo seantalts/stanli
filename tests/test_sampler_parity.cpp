@@ -43,21 +43,21 @@ std::unique_ptr<stanli::Executor> make_executor(bool schools) {
   using namespace stanli;
   if (schools) {
     auto m = testmodels::eight_schools();
-    auto ex = std::make_unique<Executor>(std::move(m.graph));
-    testmodels::fill_eight_schools_data(m, *ex);
-    return ex;
+    OpListRunner runner(std::move(m.graph));
+    testmodels::fill_eight_schools_data(m, runner);
+    return std::make_unique<Executor>(runner.executor());
   }
-  Graph g;
+  OpList g;
   const int x = g.add_slot(4, true);
   const int zero = g.add_slot(1, false);
   const int one = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
   stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
   g.result_slot = lp;
-  auto ex = std::make_unique<Executor>(std::move(g));
-  ex->value_ptr(zero)[0] = 0.0;
-  ex->value_ptr(one)[0] = 1.0;
-  return ex;
+  OpListRunner runner(std::move(g));
+  runner.value_ptr(zero)[0] = 0.0;
+  runner.value_ptr(one)[0] = 1.0;
+  return std::make_unique<Executor>(runner.executor());
 }
 
 // The reference side of an explicit start: Stan's initialize reads it by
@@ -462,11 +462,9 @@ bool compare_rng(int mode, int scenario) {
   std::ostringstream source;
   source << f.rdbuf();
   auto cm = compile_model(source.str(), DataMap{});
-  Executor ours(std::move(cm.graph));
-  cm.bind(ours);
+  Executor ours(std::move(cm.program));
   Executor reference(ours);
-  auto wa = std::make_unique<Executor>(std::move(cm.write_array->graph));
-  cm.write_array->bind(*wa);
+  auto wa = std::make_unique<Executor>(std::move(cm.write_array->program));
   auto evaluate = [&](const double* q, WaRng& rng) {
     wa->params_data()[0] = q[0];
     wa->run_forward_only(EvalState{&rng});

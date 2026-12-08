@@ -13,9 +13,12 @@ Three kinds of file, and the reason each is a header:
   compatibility promise; everything else is internal and moves
   freely.
 - **Shared types and entry points.** The IR
-  ([`graph.hpp`](graph.hpp): `Slot` + `Op` over flat arenas), the MIR
-  types ([`mir.hpp`](mir.hpp)), and one small header per pass or
-  subsystem ([`island.hpp`](island.hpp), [`nuts.hpp`](nuts.hpp), ...)
+  ([`stanlir.hpp`](stanlir.hpp)), the kernel calling convention
+  ([`kernel_types.hpp`](kernel_types.hpp): `Slot`, `Op` and `KernelCtx`),
+  a compiled model's program and its runner
+  ([`stanlir_model_runner.hpp`](stanlir_model_runner.hpp)), the MIR types
+  ([`mir.hpp`](mir.hpp)), and one small header per pass or subsystem
+  ([`stanlir_passes.hpp`](stanlir_passes.hpp), [`nuts.hpp`](nuts.hpp), ...)
   declaring what its `.cpp` in `runtime/src/` defines.
 - **Templates that must instantiate in more than one TU.** The MIR
   interpreter ([`mir_interp.hpp`](mir_interp.hpp)) is templated on the

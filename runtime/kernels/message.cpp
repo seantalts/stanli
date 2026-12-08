@@ -15,7 +15,7 @@
 // the runtime values of the op's inputs, assembled at forward time
 // because that is the only time the values exist. CmdStan formats a
 // vector as `[1,2,3]` and a scalar bare, and so does this.
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/message.hpp>
 #include <stanli/message_sink.hpp>

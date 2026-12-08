@@ -1,8 +1,8 @@
 // STANLI-LIT: PASS
 // STANLI-LIT-EXPECT: OK
-// STANLI-LIT-DUMP: log_prob:reduce
+// Its checks of the legacy graph engine's pass dumps were removed with
+// that engine; the case now checks the result only.
 // The branch reads x[3], x[5] and x[7], so the island takes only x[3:7].
-// STANLI-LIT-CHECK: live-ins: x[in0+2 len 5]
 parameters { vector[8] x; }
 model {
   real selected;

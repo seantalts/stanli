@@ -1,7 +1,7 @@
 // Keep graph, MIR double/var, and StanLIR callback unary semantics aligned with
 // Stan Math. Raw finite bits pin the shared pullback expression's ordering;
 // NaNs are compared by category because payload bits are not Stan semantics.
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/ode.hpp>
@@ -198,7 +198,7 @@ Observation mir_var(const std::string& name, double x,
 
 Observation graph(uint16_t opcode, double x, std::optional<double> seed = {}) {
   return capture([&] {
-    stanli::Graph g;
+    stanli::OpList g;
     const int input = g.add_slot(1, true);
     const int unary = g.add_slot(1, false);
     int multiplier = -1;
@@ -211,7 +211,7 @@ Observation graph(uint16_t opcode, double x, std::optional<double> seed = {}) {
     } else {
       g.result_slot = unary;
     }
-    stanli::Executor executor(std::move(g));
+    stanli::OpListRunner executor(std::move(g));
     *executor.param_ptr(input) = x;
     if (seed) *executor.value_ptr(multiplier) = *seed;
     double gradient = 0;
@@ -522,7 +522,7 @@ void test_ode_program() {
   }
 
   const auto run = [&](uint8_t variant, const char* label) {
-    stanli::Graph g;
+    stanli::OpList g;
     const int initial = g.add_slot(1, false);
     const int parameter = g.add_slot(1, true);
     const int solution = g.add_slot(1, false);
@@ -532,7 +532,7 @@ void test_ode_program() {
     g.ops[(size_t)op].udata = spec.get();
     g.udata_pool.push_back(spec);
     g.result_slot = solution;
-    stanli::Executor executor(std::move(g));
+    stanli::OpListRunner executor(std::move(g));
     *executor.value_ptr(initial) = 1.1;
     *executor.param_ptr(parameter) = 0.2;
     double gradient = 0;

@@ -23,13 +23,13 @@ def callbacks(node):
             yield from callbacks(value)
 
 
-def main(check, dump_ops):
+def main(check, manifest):
     for family in ("matrix_callback_contexts", "nested_callback_contexts"):
         for suffix in ("", "_fallback"):
             stem = ROOT / "tests/fixtures" / (family + suffix)
             report = json.loads(subprocess.check_output(
-                [dump_ops, str(stem.with_suffix(".mir")),
-                 str(stem.with_suffix(".json")), "--execution-json"], text=True))
+                [manifest, str(stem.with_suffix(".mir")),
+                 str(stem.with_suffix(".json"))], text=True))
             selected = list(callbacks(report["log_prob"]))
             assert Counter(node["operation"] for node in selected) == {
                 "OP_ODE": 2, "OP_DAE": 2, "OP_ALGEBRA_SOLVER": 2,
@@ -53,8 +53,8 @@ def main(check, dump_ops):
                  "ode_constant_loop", "ode_retained_loop", "ode_nested_for"):
         stem = ROOT / "tests/fixtures" / name
         report = json.loads(subprocess.check_output(
-            [dump_ops, str(stem.with_suffix(".mir")),
-             str(stem.with_suffix(".json")), "--execution-json"], text=True))
+            [manifest, str(stem.with_suffix(".mir")),
+             str(stem.with_suffix(".json"))], text=True))
         for phase in ("log_prob", "write_array"):
             assert report[phase].get("value_engine") != "mir_interpreter", report
             selected = list(callbacks(report[phase]))
@@ -68,8 +68,8 @@ def main(check, dump_ops):
                  "gq_callback_integer_contexts_fallback"):
         stem = ROOT / "tests/fixtures" / name
         report = json.loads(subprocess.check_output(
-            [dump_ops, str(stem.with_suffix(".mir")),
-             str(stem.with_suffix(".json")), "--execution-json"], text=True))
+            [manifest, str(stem.with_suffix(".mir")),
+             str(stem.with_suffix(".json"))], text=True))
         wa = report["write_array"]
         assert wa.get("value_engine") != "mir_interpreter", wa
         selected = list(callbacks(wa))
@@ -82,8 +82,8 @@ def main(check, dump_ops):
 
     stem = ROOT / "tests/fixtures/gq_callback_shared_function"
     report = json.loads(subprocess.check_output(
-        [dump_ops, str(stem.with_suffix(".mir")),
-         str(stem.with_suffix(".json")), "--execution-json"], text=True))
+        [manifest, str(stem.with_suffix(".mir")),
+         str(stem.with_suffix(".json"))], text=True))
     selected = list(callbacks(report["write_array"]))
     assert Counter(n["operation"] for n in selected) == {"OP_ODE": 1, "OP_ALGEBRA_SOLVER": 1}
     for node in selected:
@@ -92,16 +92,16 @@ def main(check, dump_ops):
 
     stem = ROOT / "tests/fixtures/matrix_callback_value_fallback"
     report = json.loads(subprocess.check_output(
-        [dump_ops, str(stem.with_suffix(".mir")),
-         str(stem.with_suffix(".json")), "--execution-json"], text=True))
+        [manifest, str(stem.with_suffix(".mir")),
+         str(stem.with_suffix(".json"))], text=True))
     # Its generated quantities size a local at run time too, and lower.
     assert report["write_array"].get("value_engine") != "mir_interpreter", report
 
     for name in ("ode_matrix_callback", "ode_matrix_callback_flat"):
         stem = ROOT / "tests/fixtures" / name
         report = json.loads(subprocess.check_output(
-            [dump_ops, str(stem.with_suffix(".mir")),
-             str(stem.with_suffix(".json")), "--execution-json"], text=True))
+            [manifest, str(stem.with_suffix(".mir")),
+             str(stem.with_suffix(".json"))], text=True))
         selected = list(callbacks(report["log_prob"]))
         assert selected and all(n["callback"]["value_engine"] == "stanlir" for n in selected)
         assert all(n["direct_rk_enabled"] for n in selected)

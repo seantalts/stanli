@@ -16,7 +16,7 @@
 #ifndef STANLI_ALGORITHMS_HPP
 #define STANLI_ALGORITHMS_HPP
 
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <cstdint>
 #include <functional>
