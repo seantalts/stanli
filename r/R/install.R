@@ -93,7 +93,7 @@ stanli_available <- function() {
 #'   that the package was installed from, for a package installed from
 #'   the main branch on GitHub. A package without a recorded commit gets
 #'   the newest dev runtime. The runtime for a commit appears about an
-#'   hour after the commit lands on main, and only the newest ten are
+#'   hour after the commit lands on main, and only the newest one is
 #'   kept. Installing the dev runtime removes the release runtime from
 #'   the cache, and installing a release removes the dev runtime, so the
 #'   one installed last is used.
@@ -221,15 +221,26 @@ dev_release_tag <- function(sha = installed_commit(), quiet = FALSE) {
   json <- tryCatch(github_releases_json(), error = function(e)
     stop("could not list stanli's releases on GitHub to find a development ",
          "runtime: ", conditionMessage(e), call. = FALSE))
-  found <- regmatches(json, regexec('"tag_name"\\s*:\\s*"(dev-[0-9a-f]{12})"',
-                                    json))[[1]]
-  if (length(found) != 2)
+  tag <- first_dev_tag(json)
+  if (is.na(tag))
     stop("GitHub lists no development runtime for stanli. Install a release ",
          "with stanli_install() instead.", call. = FALSE)
   if (!quiet)
     message("this package does not record the commit it was installed from; ",
-            "using the newest development runtime, ", found[2])
-  found[2]
+            "using the newest development runtime, ", tag)
+  tag
+}
+
+first_dev_tag <- function(json) {
+  found <- regmatches(json, regexec('"tag_name"\\s*:\\s*"(dev-[0-9a-f]{12})"',
+                                    json))[[1]]
+  if (length(found) == 2) found[2] else NA_character_
+}
+
+# The newest published dev release, or NA when GitHub cannot be asked.
+newest_dev_tag <- function() {
+  tryCatch(first_dev_tag(github_releases_json()),
+           error = function(e) NA_character_)
 }
 
 # TRUE when the release page exists, FALSE when GitHub answers 404 for it,
@@ -244,18 +255,28 @@ release_published <- function(base, version) {
 download_failure_message <- function(url, version, asset, reason,
                                      release_found,
                                      paired = identical(version,
-                                                        stanli_runtime_release)) {
-  if (isFALSE(release_found) && startsWith(version, "dev-"))
+                                                        stanli_runtime_release),
+                                     newest_dev = newest_dev_tag()) {
+  if (isFALSE(release_found) && startsWith(version, "dev-")) {
+    newest <- if (is.na(newest_dev)) NA_character_ else substring(newest_dev, 5)
     return(paste0(
       "the stanli runtime for commit ", substring(version, 5), " is not ",
-      "published. A runtime appears about an hour after a commit lands on ",
-      "main, and only commits on main get one. When several commits land ",
-      "close together, some of them get no runtime. A runtime is removed ",
-      "once 10 newer commits on main have one. Reinstall the package from ",
-      "main with remotes::install_github(\"seantalts/stanli\", subdir = \"r\") ",
-      "to get a newer commit, or install a release with ",
-      "remotes::install_github(\"seantalts/stanli@*release\", subdir = \"r\") ",
-      "and run stanli_install()."))
+      "published. Only the newest commit on main that has a runtime keeps ",
+      "it, and a commit's runtime appears about an hour after the commit ",
+      "lands on main.\n",
+      if (!is.na(newest)) paste0(
+        "The newest runtime is for commit ", newest, ". To use it, install ",
+        "the package from that commit and run stanli_install(\"dev\") again:\n",
+        "  remotes::install_github(\"seantalts/stanli@", newest,
+        "\", subdir = \"r\")\n")
+      else paste0(
+        "Reinstall the package from main and run stanli_install(\"dev\") ",
+        "again once that commit's runtime is published:\n",
+        "  remotes::install_github(\"seantalts/stanli\", subdir = \"r\")\n"),
+      "Or install the latest release instead:\n",
+      "  remotes::install_github(\"seantalts/stanli@*release\", subdir = \"r\")\n",
+      "  stanli::stanli_install()"))
+  }
   if (isFALSE(release_found))
     return(paste0(
       "stanli release ", version, " is not published on GitHub, so its ",

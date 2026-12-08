@@ -65,16 +65,42 @@ test_that("no published dev release is an error", {
   expect_error(stanli:::dev_release_tag(quiet = TRUE), "no development runtime")
 })
 
-test_that("a dev runtime that is not published explains why", {
+test_that("a dev runtime that is not published names the commit that has one", {
   url <- "https://github.com/seantalts/stanli/releases/download/dev-0123456789ab/a.tar.gz"
   msg <- stanli:::download_failure_message(url, "dev-0123456789ab", "a.tar.gz",
-    "HTTP status was '404 Not Found'", release_found = FALSE)
-  expect_match(msg, "commit 0123456789ab", fixed = TRUE)
+    "HTTP status was '404 Not Found'", release_found = FALSE,
+    newest_dev = "dev-bbbbbbbbbbbb")
+  expect_match(msg, "commit 0123456789ab is not published", fixed = TRUE)
   expect_match(msg, "about an hour", fixed = TRUE)
-  expect_match(msg, "10 newer", fixed = TRUE)
-  expect_match(msg, "subdir = \"r\")", fixed = TRUE)
-  expect_match(msg, "stanli_install()", fixed = TRUE)
+  expect_match(msg, "The newest runtime is for commit bbbbbbbbbbbb", fixed = TRUE)
+  expect_match(msg, "remotes::install_github(\"seantalts/stanli@bbbbbbbbbbbb\", subdir = \"r\")",
+               fixed = TRUE)
+  expect_match(msg, "stanli_install(\"dev\") again", fixed = TRUE)
+  expect_match(msg, "stanli@*release", fixed = TRUE)
   expect_no_match(msg, "pairs with", fixed = TRUE)
+})
+
+test_that("without GitHub's list, a missing dev runtime says to reinstall from main", {
+  url <- "https://github.com/seantalts/stanli/releases/download/dev-0123456789ab/a.tar.gz"
+  msg <- stanli:::download_failure_message(url, "dev-0123456789ab", "a.tar.gz",
+    "HTTP status was '404 Not Found'", release_found = FALSE,
+    newest_dev = NA_character_)
+  expect_match(msg, "remotes::install_github(\"seantalts/stanli\", subdir = \"r\")",
+               fixed = TRUE)
+  expect_no_match(msg, "newest runtime is for", fixed = TRUE)
+  expect_match(msg, "stanli@*release", fixed = TRUE)
+})
+
+test_that("the newest dev tag is NA when GitHub cannot be asked or lists none", {
+  local_mocked_bindings(github_releases_json = function() stop("offline"),
+                        .package = "stanli")
+  expect_identical(stanli:::newest_dev_tag(), NA_character_)
+  local_mocked_bindings(github_releases_json = function() releases_json,
+                        .package = "stanli")
+  expect_identical(stanli:::newest_dev_tag(), "dev-bbbbbbbbbbbb")
+  local_mocked_bindings(github_releases_json = function() '[{"tag_name": "v0.30.0"}]',
+                        .package = "stanli")
+  expect_identical(stanli:::newest_dev_tag(), NA_character_)
 })
 
 test_that("the pinned runtime is found first, then the dev one", {

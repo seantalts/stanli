@@ -3080,7 +3080,7 @@ jobs:
   # The runtime for each main commit, so an R package installed from that
   # commit can run stanli_install("dev"). Published assets are immutable and
   # a deleted release's tag can never be reused, so every commit gets a new
-  # prerelease and only the newest ten are kept. Main runs share one
+  # prerelease and only the newest one is kept. Main runs share one
   # concurrency group without cancelling, so two of these never overlap.
   dev-runtime-release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -3145,7 +3145,7 @@ jobs:
           gh release list --limit 1000 --exclude-drafts \
               --json tagName,publishedAt |
             jq -r '[.[] | select(.tagName | startswith("dev-"))]
-                   | sort_by(.publishedAt) | reverse | .[10:] | .[].tagName' |
+                   | sort_by(.publishedAt) | reverse | .[1:] | .[].tagName' |
             while read -r tag; do
               gh release delete "$tag" --cleanup-tag --yes ||
                 echo "::warning::could not delete $tag"

@@ -855,7 +855,7 @@ class DevRuntimeReleaseTest(unittest.TestCase):
         self.assertNotEqual(status, 0)
         self.assertNotIn("gh release create", log)
 
-    def test_prune_keeps_the_newest_ten_dev_releases(self):
+    def test_prune_keeps_only_the_newest_dev_release(self):
         releases = [{"tagName": "dev-%012x" % i,
                      "publishedAt": "2026-11-%02dT00:00:00Z" % (i + 1)}
                     for i in range(13)]
@@ -868,8 +868,8 @@ class DevRuntimeReleaseTest(unittest.TestCase):
                                     listing=json.dumps(releases))
         self.assertEqual(status, 0)
         deleted = sorted(re.findall(r"gh release delete (\S+)", log))
-        self.assertEqual(deleted, ["dev-%012x" % i for i in range(3)])
-        self.assertEqual(log.count("--cleanup-tag --yes"), 3)
+        self.assertEqual(deleted, ["dev-%012x" % i for i in range(12)])
+        self.assertEqual(log.count("--cleanup-tag --yes"), 12)
         self.assertIn("--exclude-drafts", log)
 
 
