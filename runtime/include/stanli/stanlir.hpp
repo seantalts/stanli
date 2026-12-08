@@ -252,6 +252,17 @@ enum class KernelCall : uint16_t {
   // primal outputs. Pops (or, Read, reads) the scratch block.
   BackwardPop = 2,
   BackwardRead = 3,
+  // The summed pullback of dens::density_bwd, without the kernel call;
+  // operands and scratch as BackwardPop's and BackwardRead's, one scalar
+  // output. The scratch holds the partials of the inputs in order, then a
+  // flag that is 0 when the result does not depend on any active input.
+  // When the flag is not 0, every input that is active in the site's
+  // variant and adjoint mask, and has a cell, gets cell[i] += seed *
+  // partial[i], where seed is the output's adjoint (0 without a cell).
+  // Only ReverseAd emits these, for a site whose backward it has
+  // identified as that function (summed_density_pullback).
+  DensityBackwardPop = 4,
+  DensityBackwardRead = 5,
 };
 
 // Op::law of For.

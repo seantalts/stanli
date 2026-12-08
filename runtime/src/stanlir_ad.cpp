@@ -36,6 +36,9 @@
 // cell is skipped.
 #include <stanli/stanlir.hpp>
 
+// dens::density_bwd, whose summed pullback gen_kernel can emit inline.
+#include "../kernels/densities_impl.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -2333,6 +2336,29 @@ void ReverseAd::gen_op(uint32_t oi, ValueMap& map) {
   }
 }
 
+// Whether the backward of the forward call `op` is dens::density_bwd<N>
+// with N = op.n_in, run on the layout that KernelCall::DensityBackwardPop
+// describes: the summed variant with one scalar output, no state, no
+// dynamic lengths and no unit seed (whose forward adds the gradient
+// itself), and a scratch of the inputs' partials and the flag. The site's
+// backward function is compared, never its opcode, so a kernel that
+// replaces the backward keeps its own call.
+bool summed_density_pullback(const Module& m, const Op& op) {
+  static const KernelFn kPullbacks[6] = {
+      &dens::density_bwd<1>, &dens::density_bwd<2>, &dens::density_bwd<3>,
+      &dens::density_bwd<4>, &dens::density_bwd<5>, &dens::density_bwd<6>};
+  const KernelSite& s = m.sites[op.aux];
+  if (op.n_out != 1 || op.n_in < 1 || op.n_in > 6 ||
+      s.backward != kPullbacks[op.n_in - 1])
+    return false;
+  if (DensityMode::of(s.variant).elementwise || s.unit_seed || s.stateful ||
+      s.make_state || s.dyn_lengths != 0 || m.type(m.out(op)).size() != 1)
+    return false;
+  int64_t partials = 0;
+  for (int k = 0; k < op.n_in; ++k) partials += m.type(m.in(op, k)).size();
+  return s.scratch_len == partials + 1;
+}
+
 void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
   const KernelSite& s = m_.sites[op.aux];
   uint8_t in_mask = (uint8_t)(s.primal_read_mask & 0x3Fu);
@@ -2350,6 +2376,13 @@ void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
   for (int k = 0; k < op.n_out; ++k)
     ins.push_back((out_mask >> k) & 1u ? pv(map, m_.out(op, k))
                                        : m_.out(op, k));
+  if (summed_density_pullback(m_, op)) {
+    const KernelCall call = opt_.multi_sweep ? KernelCall::DensityBackwardRead
+                                             : KernelCall::DensityBackwardPop;
+    b_.emit(OpKind::CallKernel, (uint16_t)call, ins, {}, op.aux,
+            (uint8_t)op.n_in, kEffect);
+    return;
+  }
   const KernelCall call =
       opt_.multi_sweep ? KernelCall::BackwardRead : KernelCall::BackwardPop;
   b_.emit(OpKind::CallKernel, (uint16_t)call, ins, {}, op.aux, (uint8_t)op.n_in,

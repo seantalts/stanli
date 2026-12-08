@@ -906,6 +906,7 @@ class Exec {
 
   int32_t exec(const Op& op);
   int32_t exec_kernel(const Op& op);
+  void exec_density_backward(const Op& op);
   int32_t exec_for(const Op& op);
   int32_t exec_while(const Op& op);
   int32_t exec_if(const Op& op);
@@ -1228,10 +1229,48 @@ void Exec::exec_insert(const Op& op) {
   }
 }
 
+// KernelCall::DensityBackwardPop and DensityBackwardRead: what
+// dens::density_bwd does for the summed variant, without its context. A
+// one-element input adds seed * partial as accumulate_partial does, and a
+// longer one adds it element by element, as density_bwd's Eigen expression
+// does; the inputs go in order, so a cell that two of them share gets
+// their updates in the kernel's order.
+void Exec::exec_density_backward(const Op& op) {
+  const KernelSite& site = m_.sites[op.aux];
+  const int n = op.law;
+  const int64_t len = site.scratch_len;
+  int64_t& pos = f64_pos((KernelCall)op.sub == KernelCall::DensityBackwardRead);
+  if (pos < len + 1) throw std::logic_error("StanLIR: scratch underflow");
+  TapeArena& tape = f_.tape;
+  const int64_t pad = (int64_t)tape.f64[pos - 1];
+  const double* scratch = tape.f64 + (pos - 1 - len);
+  pos -= len + 1 + pad;
+  // The flag follows the partials (density_bwd's scratch[n_partials]).
+  if (scratch[len - 1] == 0.0) return;
+  const ValueId out0 = in(op, 2 * n);
+  const double seed = has_cell(out0) ? C(out0)[0] : 0.0;
+  const DensityMode mode = DensityMode::of(site.variant);
+  int64_t off = 0;
+  for (int k = 0; k < n; ++k) {
+    const ValueId orig = in(op, k);
+    const int64_t lk = L(in(op, n + k));
+    if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
+        has_cell(orig)) {
+      double* c = C(orig);
+      for (int64_t i = 0; i < lk; ++i) c[i] += seed * scratch[off + i];
+    }
+    off += lk;
+  }
+}
+
 int32_t Exec::exec_kernel(const Op& op) {
+  if (op.kind == OpKind::CallKernel &&
+      op.sub >= (uint16_t)KernelCall::DensityBackwardPop) {
+    exec_density_backward(op);
+    return 0;
+  }
   const KernelSite& site = m_.sites[op.aux];
   KernelCtx& ctx = f_.ctxs[op.aux];
-  ctx = KernelCtx{};
   ctx.variant = site.variant;
   ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
   ctx.n_idata = (int64_t)site.idata.size();
@@ -1239,6 +1278,9 @@ int32_t Exec::exec_kernel(const Op& op) {
   ctx.eval_state = f_.eval_state;
   ctx.unit_seed = site.unit_seed ? 1 : 0;
   ctx.state = f_.states ? f_.states[op.aux] : nullptr;
+  ctx.dyn_lengths = site.dyn_lengths;
+  ctx.dyn_extent_in = site.dyn_lengths ? site.dyn_extent_in : (int8_t)-1;
+  ctx.dyn_capacity = site.dyn_lengths ? site.dyn_capacity : 0;
   const KernelCall call = (KernelCall)op.sub;
   const bool backward =
       call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
@@ -1249,11 +1291,12 @@ int32_t Exec::exec_kernel(const Op& op) {
     for (int k = 0; k < n; ++k) ctx.in[k] = Desc{V(in(op, k)), L(in(op, k))};
     ctx.n_in = n;
     ctx.out = Desc{V(out(op, 0)), L(out(op, 0))};
-    if (op.n_out > 1) ctx.out2 = Desc{V(out(op, 1)), L(out(op, 1))};
+    ctx.out2 =
+        op.n_out > 1 ? Desc{V(out(op, 1)), L(out(op, 1))} : Desc{nullptr, 0};
+    ctx.out_adj = 0.0;
+    ctx.out_adj_vec = Desc{nullptr, 0};
+    ctx.out2_adj = 0.0;
     if (site.dyn_lengths) {
-      ctx.dyn_lengths = site.dyn_lengths;
-      ctx.dyn_extent_in = site.dyn_extent_in;
-      ctx.dyn_capacity = site.dyn_capacity;
       apply_dynamic_length(ctx);
       // The tail past the live length is not a value; keep it defined.
       const int64_t cap = L(out(op, 0));
@@ -1267,6 +1310,8 @@ int32_t Exec::exec_kernel(const Op& op) {
       pad = (kScratchAlignment - start % kScratchAlignment) % kScratchAlignment;
       tape.reserve_f64(start + pad + len + 1);
       ctx.scratch = tape.f64 + start + pad;
+    } else {
+      ctx.scratch = nullptr;
     }
     const int32_t status = stanli_ir_call(&ctx, site.forward, &f_);
     if (status != 0) return status;
@@ -1300,16 +1345,17 @@ int32_t Exec::exec_kernel(const Op& op) {
     ctx.out_adj = L(out0) > 0 ? C(out0)[0] : 0.0;
   } else {
     ctx.out_adj_vec = Desc{nullptr, L(out0)};
+    ctx.out_adj = 0.0;
   }
   if (k_out > 1) {
     const ValueId out1 = in(op, 2 * n + 1), val1 = in(op, 2 * n + k_out + 1);
     ctx.out2 = Desc{V(val1), L(val1)};
     ctx.out2_adj = has_cell(out1) && L(out1) > 0 ? C(out1)[0] : 0.0;
+  } else {
+    ctx.out2 = Desc{nullptr, 0};
+    ctx.out2_adj = 0.0;
   }
   if (site.dyn_lengths) {
-    ctx.dyn_lengths = site.dyn_lengths;
-    ctx.dyn_extent_in = site.dyn_extent_in;
-    ctx.dyn_capacity = site.dyn_capacity;
     apply_dynamic_length(ctx);
   }
   const int64_t len = site.scratch_len;
@@ -1319,6 +1365,8 @@ int32_t Exec::exec_kernel(const Op& op) {
     const int64_t pad = (int64_t)tape.f64[pos - 1];
     ctx.scratch = tape.f64 + (pos - 1 - len);
     pos -= len + 1 + pad;
+  } else {
+    ctx.scratch = nullptr;
   }
   return stanli_ir_call(&ctx, site.backward, &f_);
 }
