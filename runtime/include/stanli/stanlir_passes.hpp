@@ -83,6 +83,7 @@ struct PassStats {
   int data_tables = 0;
   int compacted_loops = 0;
   int dots_fused = 0;
+  int target_terms_summed = 0;
 };
 
 // Fast: a scalar sum a + b + ... whose partial sums nothing else reads
@@ -91,6 +92,29 @@ struct PassStats {
 // TargetAdd of k * value. Strict: no change.
 void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
                             PassStats* stats = nullptr);
+
+// Strict and default modes. A run of more than kPlainSumMax TargetAdds in
+// the function's top-level region becomes one TargetAdd of the sum of their
+// terms, placed where the last one was. Each term must be a scalar call of
+// one density kernel (the same opcode and variant), read only by its own
+// TargetAdd, and every term must have the same depth: the longest chain of
+// top-level ops that leads to it. Such a run is a loop of scalar density
+// calls that lowering unrolled, for instance because the call needs its
+// integer outcome at compile time. The graph engine rerolled such a loop
+// into one vector call, which adds its terms with pairwise_sum
+// (pairwise_sum.hpp), and the tests/ulp_ledger.json bounds of those models
+// were measured on that sum. The sum here is pairwise_sum's, op for op,
+// which is what the vector bernoulli_logit_lpmf adds. Some other vector
+// densities group a long sum in blocks (sum_of_terms in density_fused.cpp),
+// so their targets can differ in the last bits. A term that a value
+// carried from trip to trip reaches is one level deeper on each trip, so a
+// recurrence stays in CmdStan's order, as it did when the graph engine
+// could not reroll it. A TargetAdd of another term, a change of kernel or
+// of depth, or an op whose regions add to the target ends a run. The terms'
+// adjoints are 1 either way, so the gradient does not change. Returns the
+// number of runs summed.
+int pass_sum_density_runs(Module& m, uint32_t fn_idx,
+                          PassStats* stats = nullptr);
 
 // A GP covariance kernel (OP_GP_COV, square form) whose result then gets one
 // scalar added to each diagonal element, in an unrolled chain or a For loop

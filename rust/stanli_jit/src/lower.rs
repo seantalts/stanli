@@ -2142,7 +2142,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         let raw = self.ld(im, Ix::C(0));
         let start = self.checked_index(raw, size)?;
         let last = self.b.ins().iadd_imm_s(start, n - 1);
-        let past = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, last, size);
+        let past = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, last, size);
         self.cold_if(past, false, |l| {
             let at = l.fconst(size as f64);
             let i = l.iconst(size);
@@ -3116,7 +3119,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let f = self.fn_ptr(fns::DOT_VALUE);
                 let nv = self.iconst(n);
                 let var = self.b.ins().iconst(I32, o.sub as i64);
-                let c = self.b.ins().call_indirect(self.sigs.dot_value, f, &[ap, bp, nv, var]);
+                let c = self
+                    .b
+                    .ins()
+                    .call_indirect(self.sigs.dot_value, f, &[ap, bp, nv, var]);
                 let r = self.b.inst_results(c)[0];
                 let ym = self.vm(self.m.output(o, 0));
                 self.st(ym, Ix::C(0), r);
@@ -5084,7 +5090,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let n = o.aux as i64;
                 let tm = self.vm(self.m.input(o, 6));
                 let t = self.ld(tm, Ix::C(0));
-                for (bit, dst, start, other, other_start) in [(1u8, 0, 3, 4, 5), (2u8, 1, 5, 2, 3)] {
+                for (bit, dst, start, other, other_start) in [(1u8, 0, 3, 4, 5), (2u8, 1, 5, 2, 3)]
+                {
                     if o.law & bit == 0 {
                         continue;
                     }
@@ -5101,7 +5108,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let xp = self.run_ptr(self.m.input(o, other), s1);
                     let f = self.fn_ptr(fns::DOT_PULLBACK);
                     let nv = self.iconst(n);
-                    self.b.ins().call_indirect(self.sigs.dot_pb, f, &[cp, xp, nv, t]);
+                    self.b
+                        .ins()
+                        .call_indirect(self.sigs.dot_pb, f, &[cp, xp, nv, t]);
                 }
             }
             adj::REDUCE_RULE => {

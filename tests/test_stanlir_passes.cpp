@@ -927,6 +927,61 @@ void test_target_sums_split_and_scale() {
 }
 
 // ---------------------------------------------------------------------------
+// Runs of scalar density terms
+
+// 40 scalar normal_lpdf terms, each added to the target on its own, as an
+// unrolled loop leaves them. With `carried`, each location adds the one
+// before it, as a recurrence does.
+Prog density_run_program(bool carried) {
+  return build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(40));
+    KernelSite site;
+    if (!bind_kernel_site(OP_NORMAL_LPDF, 0, {1, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("no OP_NORMAL_LPDF kernel");
+    const uint32_t s = b.add_site(site);
+    const ValueId sigma = b.constant(1.5);
+    ValueId mu = b.constant(0.25);
+    for (int k = 0; k < 40; ++k) {
+      const ValueId x = b.extract(th, {i32(b, k)});
+      const ValueId y = mul(b, x, b.constant(1.0 + 0.125 * k));
+      if (carried) mu = add(b, mu, x);
+      b.target_add(b.call_kernel(s, {y, mu, sigma}, {Type::scalar()})[0]);
+    }
+  });
+}
+
+void test_sum_density_runs() {
+  std::vector<double> pt(40);
+  for (int k = 0; k < 40; ++k) pt[(size_t)k] = 0.3 * k - 5.0;
+  {
+    const Prog before = density_run_program(false);
+    Prog p = before;
+    PassStats st;
+    expect_count("density run summed", pass_sum_density_runs(p.m, p.fn, &st),
+                 1);
+    expect_count("density run terms", st.target_terms_summed, 40);
+    expect_count("density run target adds", count(p, OpKind::TargetAdd), 1);
+    // The terms' adjoints are 1 in either order, so the gradient keeps its
+    // bits; the value moves by rounding only.
+    check_parity("density run", before, p, {pt}, 1e-14);
+    const auto a = compile(before), c = compile(p);
+    const Outcome want = evaluate(*a, pt), got = evaluate(*c, pt);
+    for (size_t k = 0; k < want.grad.size(); ++k)
+      expect_match("density run grad[" + std::to_string(k) + "] bits",
+                   got.grad[k], want.grad[k], 0.0);
+  }
+  {
+    // A carried location makes each term one level deeper than the one
+    // before, so no run forms and CmdStan's order stays.
+    const Prog before = density_run_program(true);
+    Prog p = before;
+    expect_count("recurrence not summed", pass_sum_density_runs(p.m, p.fn), 0);
+    expect_count("recurrence target adds", count(p, OpKind::TargetAdd), 40);
+    check_parity("recurrence", before, p, {pt});
+  }
+}
+
+// ---------------------------------------------------------------------------
 // GP covariance with a diagonal update
 
 void test_gp_cov_fusion() {
@@ -1954,6 +2009,7 @@ int main() {
       {"cse_nested_scopes_and_pr755", test_cse_nested_scopes_and_pr755},
       {"eigen_share_flat_and_nested", test_eigen_share_flat_and_nested},
       {"target_sums_split_and_scale", test_target_sums_split_and_scale},
+      {"sum_density_runs", test_sum_density_runs},
       {"gp_cov_fusion", test_gp_cov_fusion},
       {"store_forward_and_dead_stores", test_store_forward_and_dead_stores},
       {"fuse_fma_modes", test_fuse_fma_modes},

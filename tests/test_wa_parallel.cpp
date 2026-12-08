@@ -34,6 +34,7 @@
 #include <optional>
 #include <set>
 #include <functional>
+#include <iterator>
 #include <new>
 #include <sstream>
 #include <stdexcept>
@@ -557,7 +558,7 @@ void test_worker() {
 }
 
 // The BridgeStan facade builds its model through the same compile_model, then
-// derives the column names, the interpreter probe and the warning from it.
+// derives the column names and any messages from it.
 struct BsRun {
   std::string text;
   std::vector<std::string> messages;
@@ -654,9 +655,11 @@ void test_bridgestan_facade(const std::vector<Fixture>& fixtures) {
       refs.push_back(std::move(r));
     }
   }
-  bool saw_warning = false;
-  for (const Reference& r : refs) saw_warning |= !r.messages.empty();
-  expect(saw_warning, "the facade announces an interpreter fallback");
+  // The interpreter fallback and its warning are gone, so a model may announce
+  // nothing. What is checked is that the parallel policy announces the same
+  // messages as the sequential one.
+  expect(refs.size() == std::size(kFacadeModels),
+         "every facade model is in the fixtures");
   EnvGuard force("STANLI_PARALLEL_WA", "1");
   for (const Reference& r : refs) {
     std::vector<std::string> messages;

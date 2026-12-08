@@ -7195,6 +7195,13 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     stage("fuse_run_dots");
     return;
   }
+  // An unrolled loop of scalar density calls adds its terms as the vector
+  // call that the graph engine rerolled it into did. Fast mode leaves them
+  // to collapse.
+  if (opt.fp_mode == FpMode::Strict) {
+    pass_sum_density_runs(m, fn);
+    stage("sum_density_runs");
+  }
   // Collapse goes first: it evaluates a density once per distinct row and
   // only takes a term when that pays, and it does not read the fused GLM
   // kernel. The GLM fusion then takes the terms that collapse left.

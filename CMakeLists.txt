@@ -2078,6 +2078,12 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus functions
                    --check $<TARGET_FILE:stanli_check>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # The replay holds every value to 10 ULP of CmdStan, which is the strict
+  # tier's gate. The default tier contracts multiply-adds, and probe()'s
+  # weighted sums cancel: rng_functions' observed[23] is 0.057 from terms
+  # near 1 and 2, and moves 16 ULP with FMA.
+  set_tests_properties(test_function_models PROPERTIES
+                       ENVIRONMENT "STANLI_STRICT=1")
   if(STANLI_THREADS)
     add_test(NAME test_reduce_sum_cli
              COMMAND ${Python3_EXECUTABLE} tests/test_reduce_sum_cli.py

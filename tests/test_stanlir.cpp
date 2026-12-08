@@ -712,6 +712,10 @@ void test_fma_contraction() {
   };
 #if defined(__aarch64__) || defined(__FMA__)
   const bool fuse = true;
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+  __builtin_cpu_init();
+  const bool fuse =
+      __builtin_cpu_supports("fma") && __builtin_cpu_supports("avx");
 #else
   const bool fuse = false;
 #endif

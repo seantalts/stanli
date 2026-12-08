@@ -23,6 +23,7 @@
 #include <stanli/dense_blas.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_passes.hpp>
 
 #include <algorithm>
@@ -2222,6 +2223,166 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
     }
     m.regions[r].ops = std::move(out);
   }
+}
+
+int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
+  const uint32_t body = m.functions[fn_idx].body;
+  const FnInfo I = analyze(m, fn_idx);
+  // The density call that defines a TargetAdd's term, when the term is a
+  // scalar that only that TargetAdd reads.
+  const auto density_term = [&](const Op& ta, uint32_t* site) {
+    if (ta.kind != OpKind::TargetAdd || ta.n_in != 1) return false;
+    const ValueId x = m.in(ta, 0);
+    if (len(m, x) != 1 || !f64(m, x) || I.n_uses(x) != 1) return false;
+    const uint32_t d = I.def(x);
+    if (d == kNone || I.op_region[d] != body) return false;
+    const Op& call = m.ops[d];
+    if (call.kind != OpKind::CallKernel || call.n_out != 1) return false;
+    if (!has_op_trait(m.sites[call.aux].opcode, op_trait::kMergeableAnyDensity))
+      return false;
+    *site = call.aux;
+    return true;
+  };
+  const auto same_kernel = [&](uint32_t a, uint32_t b) {
+    return m.sites[a].opcode == m.sites[b].opcode &&
+           m.sites[a].variant == m.sites[b].variant;
+  };
+  const auto adds_to_target = [&](uint32_t oi) {
+    bool found = false;
+    for (uint16_t k = 0; k < m.ops[oi].n_regions; ++k)
+      walk_region(m, m.ops[oi].first_region + k, [&](uint32_t x, uint32_t) {
+        if (m.ops[x].kind == OpKind::TargetAdd) found = true;
+      });
+    return found;
+  };
+  const vector<uint32_t> ops = m.regions[body].ops;
+  // The longest chain of body ops that leads to each op. The trips of a loop
+  // that a vector call could stand for compute their terms the same way, so
+  // the terms are equally deep; a term that a value carried from trip to
+  // trip reaches is deeper on every trip.
+  std::unordered_map<uint32_t, int64_t> depth;
+  for (uint32_t oi : ops) {
+    int64_t d = 0;
+    const Op& op = m.ops[oi];
+    for (int k = 0; k < op.n_in; ++k) {
+      const auto it = depth.find(I.def(m.in(op, k)));
+      if (it != depth.end()) d = std::max(d, it->second + 1);
+    }
+    depth[oi] = d;
+  }
+  // Runs of TargetAdds, by position in the body, and their terms.
+  struct Run {
+    vector<size_t> at;
+    vector<ValueId> terms;
+    uint32_t site = 0;
+    int64_t depth = 0;
+  };
+  vector<Run> runs;
+  Run cur;
+  const auto close = [&] {
+    if ((int64_t)cur.terms.size() > kPlainSumMax) runs.push_back(cur);
+    cur = Run{};
+  };
+  for (size_t p = 0; p < ops.size(); ++p) {
+    const Op& op = m.ops[ops[p]];
+    if (op.kind == OpKind::TargetAdd) {
+      uint32_t site = 0;
+      if (!density_term(op, &site)) {
+        close();
+        continue;
+      }
+      const int64_t d = depth[I.def(m.in(op, 0))];
+      if (!cur.terms.empty() &&
+          (!same_kernel(cur.site, site) || cur.depth != d))
+        close();
+      cur.site = site;
+      cur.depth = d;
+      cur.at.push_back(p);
+      cur.terms.push_back(m.in(op, 0));
+    } else if (op.n_regions && adds_to_target(ops[p])) {
+      close();
+    }
+  }
+  close();
+  if (runs.empty()) return 0;
+  std::unordered_map<size_t, vector<uint32_t>> replace;
+  std::unordered_set<size_t> gone;
+  for (const Run& run : runs) {
+    uint8_t flags = 0;
+    for (ValueId t : run.terms)
+      flags |= (uint8_t)(m.type(t).flags & kStaticVar);
+    Type st = Type::scalar();
+    st.flags = flags;
+    vector<uint32_t> emitted;
+    const double zero = 0.0;
+    const auto zc = new_const(m, Type::scalar(), &zero);
+    emitted.push_back(zc.first);
+    const auto add = [&](ValueId a, ValueId b) {
+      const ValueId out = add_value(m, st);
+      emitted.push_back(
+          add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add, {a, b}, {out}));
+      return out;
+    };
+    const auto term = [&](int64_t i) { return run.terms[(size_t)i]; };
+    // pairwise_sum (pairwise_sum.hpp), op for op.
+    std::function<ValueId(int64_t, int64_t)> pairwise = [&](int64_t b,
+                                                            int64_t e) {
+      const int64_t n = e - b;
+      const auto blocks = [&](int nb) {
+        vector<int64_t> start((size_t)nb + 1);
+        start[0] = b;
+        start[(size_t)nb] = e;
+        for (int step = nb; step > 1; step /= 2)
+          for (int j = 0; j < nb; j += step)
+            start[(size_t)(j + step / 2)] =
+                start[(size_t)j] +
+                (start[(size_t)(j + step)] - start[(size_t)j]) / 2;
+        const int64_t mm = n / nb;
+        vector<ValueId> sum((size_t)nb, zc.second);
+        for (int64_t t = 0; t < mm; ++t)
+          for (int j = 0; j < nb; ++j)
+            sum[(size_t)j] = add(sum[(size_t)j], term(start[(size_t)j] + t));
+        for (int j = 0; j < nb; ++j)
+          if (start[(size_t)j] + mm < start[(size_t)j + 1])
+            sum[(size_t)j] = add(sum[(size_t)j], term(start[(size_t)j] + mm));
+        for (int width = nb; width > 1; width /= 2)
+          for (int j = 0; j < width / 2; ++j)
+            sum[(size_t)j] =
+                add(sum[(size_t)(2 * j)], sum[(size_t)(2 * j + 1)]);
+        return sum[0];
+      };
+      if (n <= kPairwiseBlock) {
+        ValueId acc = zc.second;
+        for (int64_t i = b; i < e; ++i) acc = add(acc, term(i));
+        return acc;
+      }
+      if (n <= 2 * kPairwiseBlock) return blocks(2);
+      if (n <= 4 * kPairwiseBlock && n / 2 > kPairwiseBlock) return blocks(4);
+      if (n <= 8 * kPairwiseBlock && n / 4 > kPairwiseBlock) return blocks(8);
+      const int64_t mid = b + n / 2;
+      const ValueId lo = pairwise(b, mid);
+      const ValueId hi = pairwise(mid, e);
+      return add(lo, hi);
+    };
+    const ValueId total = pairwise(0, (int64_t)run.terms.size());
+    const uint32_t last = ops[run.at.back()];
+    emitted.push_back(
+        add_op(m, OpKind::TargetAdd, 0, {total}, {}, 0, 0, m.ops[last].flags));
+    for (size_t k = 0; k + 1 < run.at.size(); ++k) gone.insert(run.at[k]);
+    replace[run.at.back()] = std::move(emitted);
+    if (stats) stats->target_terms_summed += (int)run.terms.size();
+  }
+  vector<uint32_t> out;
+  for (size_t p = 0; p < ops.size(); ++p) {
+    if (gone.count(p)) continue;
+    const auto it = replace.find(p);
+    if (it == replace.end())
+      out.push_back(ops[p]);
+    else
+      out.insert(out.end(), it->second.begin(), it->second.end());
+  }
+  m.regions[body].ops = std::move(out);
+  return (int)runs.size();
 }
 
 void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
