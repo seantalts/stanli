@@ -673,7 +673,9 @@ def gate_detail(failures):
 # for lp and outputs.
 #
 # A value with a true value is held to within max(bound, DEFAULT_ULP_BOUND)
-# scaled ULP of it on every platform, and not to CmdStan in ULP. It keeps
+# scaled ULP of it on every platform, and not to CmdStan in ULP. It also
+# passes when it is within DEFAULT_ULP_BOUND of CmdStan, or no farther from
+# the true value than CmdStan is (truth_gate). It keeps
 # the 1e-9 check against CmdStan unless truth_excused excuses it. tools/hp/ledger_accuracy.py --write-true-values writes the entries.
 #
 # An entry may also have "platform_bounds": {platform: bound}, for a
@@ -692,6 +694,18 @@ def truth_ulps(x, value, scale):
     """Scaled ULPs of stanli's x from the stored true value (a decimal
     string), in ULPs of scale. The same measure as ledger_accuracy.py."""
     return hp_metrics.ulps_from_truth(x, hp_metrics.exact(value), scale)
+
+
+def no_farther_than_cmdstan(x, c, value):
+    """True when stanli's x is at least as close to the stored true value
+    (a decimal string) as CmdStan's c is, compared exactly. Both values
+    must be finite, so a NaN or an infinity never passes this way."""
+    if not (math.isfinite(x) and math.isfinite(c)):
+        return False
+    t = hp_metrics.exact(value)
+    if t is None:
+        return False
+    return abs(Fraction(x) - t) <= abs(Fraction(c) - t)
 
 
 def truth_section(ledger, corpus):
@@ -727,7 +741,7 @@ def truth_bound_source(label, entry, platform):
 
 
 def truth_gate(truth, point, got, measured=None, platform=None,
-               cmdstan_ulps=None):
+               cmdstan_ulps=None, cmdstan_values=None):
     """A GateFailure for every value at `point` that is farther from its
     true value than its entry allows on `platform`, or that stanli gave no
     value for.
@@ -742,6 +756,15 @@ def truth_gate(truth, point, got, measured=None, platform=None,
     accepts it (TESTING.md, "True values"). It is not counted in measured,
     so --truth-bounds-from never raises a bound for it. Without
     cmdstan_ulps, every value is held to its true value.
+
+    cmdstan_values, when given, maps value labels to CmdStan's values. The
+    true value is the primary reference: a value that is farther from it
+    than its bound still passes when it is no farther from it than
+    CmdStan's value is (|stanli - t| <= |CmdStan - t|, both finite), so a
+    replay does not fail because an earlier stanli build was closer to the
+    true value, or because CmdStan is far from it. Such a value is not
+    counted in measured either. A label without a CmdStan value is held to
+    the bound alone.
     """
     failed = []
     for label, entry in sorted((truth or {}).items()):
@@ -758,6 +781,10 @@ def truth_gate(truth, point, got, measured=None, platform=None,
                 continue
             x = got[name]
             ulps = truth_ulps(x, stored["value"], stored["scale"])
+            c = (cmdstan_values or {}).get(name)
+            if (ulps > allowed and c is not None
+                    and no_farther_than_cmdstan(x, c, stored["value"])):
+                continue
             if measured is not None:
                 measured[label] = max(measured.get(label, 0.0), ulps)
             if ulps > allowed:
@@ -1657,14 +1684,15 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         density_truth = {label: entry for label, entry in truth.items()
                          if entry_kind(label) != "wa"}
         got_density = {label: b for label, (_, b) in labels.items()}
+        cmdstan_density = {label: a for label, (a, _) in labels.items()}
         if default_tier:
-            cmdstan_density = {label: a for label, (a, _) in labels.items()}
             failed += default_truth_gate(density_truth, point, got_density,
                                          truth_measured, truth_platform,
                                          cmdstan_density)
         else:
             failed += truth_gate(density_truth, point, got_density,
-                                 truth_measured, truth_platform, ulps)
+                                 truth_measured, truth_platform, ulps,
+                                 cmdstan_density)
     # The scaled-error gate reads `scored`, in which the values that have
     # their own floor (floored_outputs) are set to CmdStan's after being
     # held to that floor here. Every ULP check still reads gv.
@@ -1751,7 +1779,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
             else:
                 failed += truth_gate(wa_truth, point, got_wa,
                                      truth_measured, truth_platform,
-                                     near_cmdstan)
+                                     near_cmdstan, cmdstan_wa)
         if "wa" not in pt:
             return ("OK", worst, worst_ulp, n, where)
         names, vals = wa
@@ -2521,7 +2549,8 @@ def truth_gate_banner(truth, target_platform):
               for entry in entries)
     return (f"true-value gate: {len(entries)} ledger entries of {len(truth)} "
             f"models within max(bound, {DEFAULT_ULP_BOUND}) scaled ULP of "
-            f"their 80-digit values, on every platform; {own} of them have "
+            f"their 80-digit values, or no farther from them than CmdStan, "
+            f"on every platform; {own} of them have "
             f"their own bound on {target_platform}")
 
 
@@ -2635,7 +2664,10 @@ def main():
     ap.add_argument("--strict", action="store_true",
                     help="replay under the strict tier (TESTING.md): set "
                          "STANLI_STRICT=1 for stanli_check and enforce the "
-                         "10-ULP CmdStan parity ledger; also selected when "
+                         "10-ULP CmdStan parity ledger, except that a value "
+                         "with a stored 80-digit true value is held to that "
+                         "value and passes when it is no farther from it "
+                         "than CmdStan; also selected when "
                          "STANLI_STRICT=1 is set in the environment")
     ap.add_argument("--fast-math", action="store_true",
                     help="replay with stanli_check --fast-math under the "

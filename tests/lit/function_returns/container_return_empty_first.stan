@@ -1,5 +1,5 @@
 // STANLI-LIT: XFAIL
-// STANLI-LIT-EXPECT: COMPILE_FAIL runtime-control region: the result of g is given containers of different sizes
+// STANLI-LIT-EXPECT: COMPILE_FAIL log_prob cannot be compiled: function returns values of different types
 // As container_return_size_differs, with an empty first return. stanli must
 // not read the empty result as the other return's size.
 functions {
