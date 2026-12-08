@@ -1002,14 +1002,14 @@ void layout_values(Module& m) {
 // ---------------------------------------------------------------------------
 // Version coalescing
 //
-// An Insert, an If's join and a For's carried value each make a new SSA
-// version of a container. When the old version is dead once the new one is
-// defined, the two can live in one storage, and the interpreter's copy of
-// the whole container (an out-of-place Insert, a branch result, a carried
-// value) disappears. Two values may share storage when neither is live
-// where the other is defined. The same versions may also share one adjoint
-// cell, if every op that reads one member of a cell class and defines
-// another is an Insert of the member (whose pullback then zeroes the
+// An Insert, an If's join and a carried value of a For or a While each make
+// a new SSA version of a container. When the old version is dead once the
+// new one is defined, the two can live in one storage, and the
+// interpreter's copy of the whole container (an out-of-place Insert, a
+// branch result, a carried value) disappears. Two values may share storage when
+// neither is live where the other is defined. The same versions may also share
+// one adjoint cell, if every op that reads one member of a cell class and
+// defines another is an Insert of the member (whose pullback then zeroes the
 // overwritten element), so that each adjoint is the cell's content at the
 // point of its version.
 
@@ -1084,6 +1084,26 @@ class VersionCoalescer {
           merge(m_.in(*y, k), a, true, cell_ok);
           merge(m_.in(*y, k), m_.out(op, k), true, cell_ok);
           merge(m_.in(op, 2 + k), a, true, cell_ok);
+        }
+      } else if (op.kind == OpKind::While) {
+        // The before region's arguments take the initial values and the
+        // after region's Yield; the before region's Yield forwards
+        // (condition, values...) to the after region's arguments and, on
+        // exit, to the results. The two counts may differ.
+        const Region& before = m_.region(op, 0);
+        const Region& after = m_.region(op, 1);
+        const Op* yb = yield_of(m_, before);
+        const Op* ya = yield_of(m_, after);
+        for (int j = 0; yb && j < op.n_out && j + 1 < yb->n_in; ++j) {
+          const ValueId f = m_.in(*yb, j + 1);
+          if ((size_t)j < after.args.size())
+            merge(f, after.args[(size_t)j], true, cell_ok);
+          merge(f, m_.out(op, j), true, cell_ok);
+        }
+        for (int k = 0; k < op.n_in && (size_t)k < before.args.size(); ++k) {
+          const ValueId a = before.args[(size_t)k];
+          if (ya && k < ya->n_in) merge(m_.in(*ya, k), a, true, cell_ok);
+          merge(m_.in(op, k), a, true, cell_ok);
         }
       }
     }
@@ -1311,7 +1331,7 @@ class VersionCoalescer {
     };
     const auto allowed = [&](const Op& op, int pos) {
       return (op.kind == OpKind::Insert && pos == 0) ||
-             (op.kind == OpKind::For && pos >= 2);
+             (op.kind == OpKind::For && pos >= 2) || op.kind == OpKind::While;
     };
     for (int j : small) {
       const uint32_t v = vals_[(size_t)j];

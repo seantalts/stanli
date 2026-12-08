@@ -7,6 +7,7 @@
 
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 
 #include <climits>
 #include <cmath>
@@ -1070,6 +1071,214 @@ void test_nested_loops() {
 }
 
 // ---------------------------------------------------------------------------
+// 12. A While's carried container shares one storage and one adjoint cell
+// across its versions (VersionCoalescer), with n_in != n_out and the
+// forwarded values in another order than the before region's arguments.
+//
+//   v = th0 * [0.5, 1, 1.5, 2]; k = 0
+//   while (k < trips) {                     // before: e = th1 * v[k]
+//     v[k] = sin(v[k]) * th1 + e; k += 1    // after
+//   }
+//   target += sum(v) + e, or sum(v .* v) + e with `square`
+//
+// `insert_before` does the Insert in the before region instead (on the
+// trips that continue); `init_read_after` reads the initial vector after
+// the loop, which must keep it out of the loop's storage; `in_for` runs the
+// While twice inside a For that carries v. With `square` the reverse sweep
+// reads the result's value, which keeps the result out of the class.
+
+uint32_t storage_root_of(const Module& m, uint32_t v) {
+  while (v < m.storage_of.size() && m.storage_of[v] != v) v = m.storage_of[v];
+  return v;
+}
+
+struct WhileVecShape {
+  bool insert_before = false;
+  bool init_read_after = false;
+  bool in_for = false;
+  bool square = false;
+};
+
+double while_vec_reference(const std::vector<double>& th, int trips,
+                           const WhileVecShape& sh) {
+  double v[4] = {0.5 * th[0], 1.0 * th[0], 1.5 * th[0], 2.0 * th[0]};
+  const double v0[4] = {v[0], v[1], v[2], v[3]};
+  double e = 0;
+  for (int outer = 0; outer < (sh.in_for ? 2 : 1); ++outer) {
+    int k = 0;
+    for (;;) {
+      e = th[1] * v[k];
+      const bool go = k < trips;
+      if (sh.insert_before && go) v[k] = std::sin(v[k]) * th[1] + e;
+      if (!go) break;
+      if (!sh.insert_before) v[k] = std::sin(v[k]) * th[1] + e;
+      ++k;
+    }
+  }
+  double lp = 0;
+  for (double x : v) lp += sh.square ? x * x : x;
+  lp += e;
+  if (sh.init_read_after) {
+    double s0 = 0;
+    for (double x : v0) s0 += x;
+    lp += s0 * 0.25;
+  }
+  return lp;
+}
+
+struct WhileVecIds {
+  ValueId init, bvec, avec, yvec, out;
+};
+
+std::unique_ptr<Model> while_vec_model(int trips, const WhileVecShape& sh,
+                                       WhileVecIds* ids) {
+  return make([&](Builder& b) {
+    const ValueId th0 = b.param(Type::scalar());
+    const ValueId th1 = b.param(Type::scalar());
+    const Type vec4 = Type::vec(4);
+    const ValueId v0 = b.binary(BinaryOp::Mul, b.broadcast(th0, vec4),
+                                b.constant_vec({0.5, 1.0, 1.5, 2.0}));
+    ids->init = v0;
+    const ValueId n = b.constant_i32(trips);
+    const auto run_while = [&](ValueId v_in) {
+      return b.while_loop(
+          {b.constant_i32(0), v_in},
+          [&](const std::vector<ValueId>& x) {
+            ids->bvec = x[1];
+            const ValueId e =
+                b.binary(BinaryOp::Mul, th1, b.extract(x[1], {x[0]}));
+            const ValueId go = b.cmp(CmpOp::Lt, x[0], n);
+            ValueId v = x[1];
+            if (sh.insert_before) {
+              const auto r = b.if_else(
+                  go,
+                  [&] {
+                    const ValueId val = b.binary(
+                        BinaryOp::Add,
+                        b.binary(BinaryOp::Mul,
+                                 b.unary(UnaryOp::Sin, b.extract(v, {x[0]})),
+                                 th1),
+                        e);
+                    return std::vector<ValueId>{b.insert(v, {x[0]}, val)};
+                  },
+                  [&] { return std::vector<ValueId>{v}; });
+              v = r[0];
+            }
+            return std::make_pair(go, std::vector<ValueId>{v, x[0], e});
+          },
+          [&](const std::vector<ValueId>& y) {
+            ids->avec = y[0];
+            ValueId v = y[0];
+            if (!sh.insert_before) {
+              const ValueId val = b.binary(
+                  BinaryOp::Add,
+                  b.binary(BinaryOp::Mul,
+                           b.unary(UnaryOp::Sin, b.extract(v, {y[1]})), th1),
+                  y[2]);
+              v = b.insert(v, {y[1]}, val);
+            }
+            ids->yvec = v;
+            return std::vector<ValueId>{
+                b.binary(BinaryOp::IAdd, y[1], b.constant_i32(1)), v};
+          });
+    };
+    std::vector<ValueId> outs;
+    if (sh.in_for) {
+      const auto f = b.for_loop(b.constant_i32(1), b.constant_i32(2),
+                                {v0, b.constant(0.0)},
+                                [&](ValueId, const std::vector<ValueId>& c) {
+                                  const auto w = run_while(c[0]);
+                                  return std::vector<ValueId>{w[0], w[2]};
+                                });
+      outs = {f[0], ValueId{}, f[1]};
+    } else {
+      outs = run_while(v0);
+    }
+    ids->out = outs[0];
+    b.target_add(b.reduce(
+        ReduceOp::Sum,
+        sh.square ? b.binary(BinaryOp::Mul, outs[0], outs[0]) : outs[0]));
+    b.target_add(outs[2]);
+    if (sh.init_read_after)
+      b.target_add(b.binary(BinaryOp::Mul, b.reduce(ReduceOp::Sum, v0),
+                            b.constant(0.25)));
+  });
+}
+
+void test_while_version_coalescing() {
+  const std::vector<WhileVecShape> shapes = {
+      {false, false, false, false}, {true, false, false, false},
+      {false, true, false, false},  {false, false, true, false},
+      {true, false, true, false},   {false, false, false, true}};
+  const std::vector<double> th = {0.7, -0.4};
+  for (const WhileVecShape& sh : shapes)
+    for (int trips : {0, 1, 3}) {
+      const std::string tag =
+          std::string("while coalesce") + (sh.insert_before ? " before" : "") +
+          (sh.init_read_after ? " init-read" : "") +
+          (sh.in_for ? " in-for" : "") + (sh.square ? " square" : "") +
+          " trips " + std::to_string(trips);
+      WhileVecIds ids;
+      auto M = while_vec_model(trips, sh, &ids);
+      const Module& m = M->m;
+      const uint32_t root = storage_root_of(m, ids.bvec.v);
+      expect_true(tag + ": after args share the loop storage",
+                  storage_root_of(m, ids.avec.v) == root);
+      expect_true(tag + ": after yield shares the loop storage",
+                  storage_root_of(m, ids.yvec.v) == root);
+      if (!sh.square)
+        expect_true(tag + ": result shares the loop storage",
+                    storage_root_of(m, ids.out.v) == root);
+      if (sh.init_read_after)
+        expect_true(tag + ": a live initial value keeps its storage",
+                    storage_root_of(m, ids.init.v) != root);
+      else if (!sh.in_for && !sh.square)
+        expect_true(tag + ": a dead initial value shares the storage",
+                    storage_root_of(m, ids.init.v) == root);
+      const Function& fwd = m.functions[M->ad.fwd_fn];
+      const auto cell = [&](ValueId v) {
+        return v.v < fwd.val_to_adj_cell.size() ? fwd.val_to_adj_cell[v.v]
+                                                : kNone;
+      };
+      expect_true(tag + ": one adjoint cell",
+                  cell(ids.bvec) != kNone && cell(ids.avec) == cell(ids.bvec) &&
+                      cell(ids.yvec) == cell(ids.bvec));
+
+      auto r = runner(*M);
+      double lp = 0;
+      const std::vector<double> g = gradient(*r, th, &lp);
+      expect_ulp(tag + " lp", lp, while_vec_reference(th, trips, sh), 8);
+      const std::vector<double> fd = finite_diff(
+          [&](const std::vector<double>& p) {
+            return while_vec_reference(p, trips, sh);
+          },
+          th);
+      for (size_t k = 0; k < th.size(); ++k)
+        expect_close(tag + " fd[" + std::to_string(k) + "]", g[k], fd[k], 1e-6);
+      expect_true(tag + " tape consumed", r->frame().tape.trip_top == 0 &&
+                                              r->frame().tape.f64_top == 0);
+      // Generated code runs the same storage plan to the same bits.
+      if (jit_available()) {
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = M->ad.fwd_fn;
+        e.bwd = M->ad.bwd_fn;
+        auto code = JitRunner::compile(M->m, e, policy, "while_coalesce");
+        expect_true(tag + " compiles", code && code->compiled());
+        if (code && code->compiled()) {
+          auto rj = runner(*M);
+          rj->set_jit(code);
+          double lpj = 0;
+          const std::vector<double> gj = gradient(*rj, th, &lpj);
+          expect_true(tag + " jit lp", lpj == lp);
+          expect_true(tag + " jit gradient", gj == g);
+        }
+      }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 11. Integer division and modulus never trap.
 
 void test_int_guards() {
@@ -1227,6 +1436,7 @@ int main() {
       {"nested_loops", test_nested_loops},
       {"int_guards", test_int_guards},
       {"cleanup_and_slr1", test_cleanup_and_slr1},
+      {"while_version_coalescing", test_while_version_coalescing},
   };
   for (const auto& c : cases) {
     const int before = failures;
