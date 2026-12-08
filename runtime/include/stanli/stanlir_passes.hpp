@@ -115,6 +115,8 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
 // number of runs summed.
 int pass_sum_density_runs(Module& m, uint32_t fn_idx,
                           PassStats* stats = nullptr);
+// Runs of scalar density terms become one vector call (stanlir_reroll.cpp).
+int pass_reroll_densities(Module& m, uint32_t fn_idx, FpMode mode);
 
 // A GP covariance kernel (OP_GP_COV, square form) whose result then gets one
 // scalar added to each diagonal element, in an unrolled chain or a For loop

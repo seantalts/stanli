@@ -640,6 +640,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/message_sink.cpp
   runtime/src/executor_pool.cpp
   runtime/src/stanlir_fuse_glm.cpp
+  runtime/src/stanlir_reroll.cpp
   runtime/src/data.cpp
   runtime/src/data_var_context.cpp
   # Fast-mode observation collapse. Last, so that adding to it does not move
@@ -1761,6 +1762,7 @@ set(STANLI_TESTS
   test_solve test_solve_forwards test_solve_reuse test_cross_path
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
   test_stanlir test_stanlir_passes test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_reroll
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_reduce_sum

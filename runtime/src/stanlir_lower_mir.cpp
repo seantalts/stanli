@@ -133,6 +133,15 @@ constexpr int64_t kUnrollMax = 256;
 // or a static index) is lowered again with loops unrolled up to this many
 // trips, as the register programs that preceded StanLIR did.
 constexpr int64_t kUnrollRetryMax = 1 << 16;
+// A rolled loop whose trips carry state from one to the next (carries_state)
+// keeps a density call with an integer outcome that only the trip knows,
+// such as y[i] (runtime_outcome_density), when unrolling it would copy at
+// least this many MIR nodes (trips times the body's nodes). Such a loop's
+// density terms read the carried state, so no pass can make them one vector
+// call, and the unrolled copies would cost preparation time and code size
+// without a later gain. A shorter loop unrolls, which lets its outcomes stay
+// compile-time constants.
+constexpr int64_t kRolledOutcomeMin = int64_t(1) << 14;
 // A loop whose body may break or return under runtime control unrolls only
 // this far: every copy nests inside an If on the flags.
 constexpr int64_t kUnrollFlagsMax = 32;
@@ -619,6 +628,9 @@ class Lowerer {
   // Whole models: every for loop with known bounds stays rolled except
   // those in unroll_loops_, which a refusal inside their rolled form named.
   bool roll_first_ = false;
+  // The innermost rolled loop with known trips keeps a density call whose
+  // integer outcome only the trip knows (runtime_outcome_density).
+  bool rolled_outcomes_ = false;
   // for_stmt adds a loop that it unrolls after a refusal (LoopSnapshot).
   std::set<const mir::Stmt*>* unroll_loops_ = nullptr;
   // Whole models: the statements that version_stmt splits, which a refusal
@@ -883,6 +895,10 @@ class Lowerer {
   // A density whose integer arguments write_array computes as it runs
   // (OP_RUNTIME_INT_DENSITY, density_registry.hpp).
   Val runtime_int_density(const mir::Expr& e, const DensitySpec& spec);
+  // A density in log_prob whose scalar integer arguments are only known as
+  // the program runs (RuntimeOutcomeCall). It keeps a loop over observed
+  // outcomes rolled; the refusal it answers otherwise unrolls the loop.
+  Val runtime_outcome_density(const mir::Expr& e, const DensitySpec& spec);
   Val builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec);
   // A MatrixOp builtin. A function that returns a tuple (qr, svd, ...)
   // needs `parts`, which receives each result.
@@ -1376,6 +1392,92 @@ bool contains(const std::vector<mir::Stmt>& body, mir::Stmt::Kind kind,
   return false;
 }
 
+// The number of statements and expression nodes in `s`.
+int64_t mir_nodes(const mir::Expr& e) {
+  int64_t n = 1;
+  for (const mir::Expr& a : e.args) n += mir_nodes(a);
+  return n;
+}
+
+// The expressions that statement `s` itself evaluates, not its children's.
+template <class F>
+void each_expr(const mir::Stmt& s, F f) {
+  f(s.init);
+  for (const mir::Expr& e : s.lhs_idx) f(e);
+  f(s.rhs);
+  f(s.target);
+  for (const mir::Expr& e : s.fn_args) f(e);
+  for (const mir::Expr& e : s.read_dims) f(e);
+  f(s.cond);
+  f(s.lower);
+  f(s.upper);
+}
+
+int64_t mir_nodes(const mir::Stmt& s) {
+  int64_t n = 1;
+  each_expr(s, [&](const mir::Expr& e) { n += mir_nodes(e); });
+  for (const mir::Stmt& child : s.body) n += mir_nodes(child);
+  return n;
+}
+
+// Whether a trip of loop `s` may read what an earlier trip wrote: the body
+// reads a variable declared outside it, which the body also assigns, before
+// a statement at its top level has assigned all of it. An indexed
+// assignment `x[i] = v` writes part of x and reads none of it; once a
+// statement at the top level has written x[t], with t the loop variable,
+// the trip's reads of x[t] read its own value.
+bool carries_state(const mir::Stmt& s) {
+  std::vector<std::string> names;
+  std::set<std::string> declared;
+  for (const mir::Stmt& st : s.body) assigned_in(st, &names, &declared);
+  std::vector<std::string> unwritten;
+  for (const std::string& name : names)
+    if (!declared.count(name)) unwritten.push_back(name);
+  if (unwritten.empty()) return false;
+  std::set<std::string> own;  // x whose x[t] this trip wrote
+  const auto at_trip = [&](const mir::Expr* first, const mir::Expr* last) {
+    return last - first == 1 && first->kind == mir::Expr::IndexSingle &&
+           first->args.size() == 1 && first->args[0].kind == mir::Expr::Var &&
+           first->args[0].name == s.loopvar;
+  };
+  const std::function<bool(const mir::Expr&)> reads = [&](const mir::Expr& e) {
+    if (e.kind == mir::Expr::Indexed && !e.args.empty() &&
+        e.args[0].kind == mir::Expr::Var && own.count(e.args[0].name) &&
+        at_trip(e.args.data() + 1, e.args.data() + e.args.size()))
+      return false;
+    if (e.kind == mir::Expr::Var &&
+        std::find(unwritten.begin(), unwritten.end(), e.name) !=
+            unwritten.end())
+      return true;
+    for (const mir::Expr& a : e.args)
+      if (reads(a)) return true;
+    return false;
+  };
+  bool carried = false;
+  std::function<void(const mir::Stmt&, bool)> visit = [&](const mir::Stmt& st,
+                                                          bool top) {
+    if (carried) return;
+    each_expr(st, [&](const mir::Expr& e) { carried = carried || reads(e); });
+    if (carried) return;
+    for (const mir::Stmt& child : st.body) visit(child, false);
+    if (!top || st.kind != mir::Stmt::Assignment) return;
+    if (st.lhs_idx.empty())
+      unwritten.erase(std::remove(unwritten.begin(), unwritten.end(), st.lhs),
+                      unwritten.end());
+    else if (at_trip(st.lhs_idx.data(), st.lhs_idx.data() + st.lhs_idx.size()))
+      own.insert(st.lhs);
+  };
+  for (const mir::Stmt& st : s.body) {
+    // A block at the top level runs in full on every trip.
+    if (st.kind == mir::Stmt::Block || st.kind == mir::Stmt::SList) {
+      for (const mir::Stmt& inner : st.body) visit(inner, true);
+    } else {
+      visit(st, true);
+    }
+  }
+  return carried;
+}
+
 bool reads_any(const mir::Expr& e, const std::vector<std::string>& names) {
   if (e.kind == mir::Expr::Var &&
       std::find(names.begin(), names.end(), e.name) != names.end())
@@ -1592,7 +1694,16 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
       t_rolled_mark = mark;
     }
   } restore{t_rolled_loop, t_rolled_mark};
+  struct KeepOutcomes {
+    bool& flag;
+    bool saved;
+    ~KeepOutcomes() { flag = saved; }
+  } keep_outcomes{rolled_outcomes_, rolled_outcomes_};
   if (known_trips) {
+    const int64_t trips =
+        std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1);
+    rolled_outcomes_ = !opts.in_write_array && carries_state(s) &&
+                       trips * mir_nodes(s) >= kRolledOutcomeMin;
     t_rolled_loop = self;
     t_rolled_mark = t_int_loops.size();
     // A loop that may exit early leaves its flags and results unknown
@@ -5011,6 +5122,58 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec) {
                 e.name);
 }
 
+// The payload of a density call in log_prob whose integer arguments are
+// values that the program computes as it runs, such as an outcome y[i]
+// that a rolled loop reads. density_call_plan builds the call's idata once,
+// when the call is lowered; `slots` lists the idata positions that hold an
+// integer argument and the element of input 0 that fills each. The site runs
+// the density's registered kernel on that idata and on inputs 1.. as its
+// inputs 0.., so forward and backward are the kernel's own.
+struct RuntimeOutcomeCall {
+  const Kernel* kernel = nullptr;
+  uint8_t variant = 0;
+  std::vector<int> idata;
+  std::vector<std::pair<int32_t, int32_t>> slots;
+};
+
+// Runs `fn` of the call's kernel on a context with this evaluation's idata.
+// The idata lives on this stack frame, so runners that share the site do
+// not share it.
+void run_runtime_outcome(KernelCtx& ctx, bool backward) {
+  const auto& call = *static_cast<const RuntimeOutcomeCall*>(ctx.udata);
+  constexpr size_t kStack = 64;
+  int stack[kStack];
+  std::vector<int> heap;
+  int* idata = stack;
+  if (call.idata.size() > kStack) {
+    heap.resize(call.idata.size());
+    idata = heap.data();
+  }
+  std::copy(call.idata.begin(), call.idata.end(), idata);
+  for (const auto& [at, from] : call.slots)
+    idata[at] = static_cast<int>(ctx.in[0].data[from]);
+  KernelCtx inner = ctx;
+  inner.n_in = ctx.n_in - 1;
+  for (int k = 0; k + 1 < ctx.n_in; ++k) {
+    inner.in[k] = ctx.in[k + 1];
+    inner.in_adj[k] = ctx.in_adj[k + 1];
+  }
+  inner.in[inner.n_in] = Desc{nullptr, 0};
+  inner.in_adj[inner.n_in] = Desc{nullptr, 0};
+  inner.variant = call.variant;
+  inner.idata = call.idata.empty() ? nullptr : idata;
+  inner.n_idata = (int64_t)call.idata.size();
+  inner.udata = nullptr;
+  inner.state = nullptr;
+  if (backward)
+    call.kernel->backward(inner);
+  else
+    call.kernel->forward(inner);
+}
+
+void runtime_outcome_fwd(KernelCtx& ctx) { run_runtime_outcome(ctx, false); }
+void runtime_outcome_bwd(KernelCtx& ctx) { run_runtime_outcome(ctx, true); }
+
 Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
   const DensitySpec* spec = &spec_in;
   mir::Expr rewritten;
@@ -5035,6 +5198,8 @@ Val Lowerer::density(const mir::Expr& call, const DensitySpec& spec_in) {
         if (!v.known && v.is_int && opts.in_write_array &&
             spec->shape != DensityShape::Categorical)
           return runtime_int_density(*e, *spec);
+        if (!v.known && v.is_int && !opts.in_write_array && rolled_outcomes_)
+          return runtime_outcome_density(*e, *spec);
         if (!v.known || !v.is_int)
           refuse(e->name + ": integer outcomes must be known");
         std::vector<int> values;
@@ -5113,6 +5278,112 @@ Val Lowerer::runtime_int_density(const mir::Expr& e, const DensitySpec& spec) {
   args.insert(args.begin(), packed);
   return kernel(OP_RUNTIME_INT_DENSITY, args, Val{}, 0, 0, {}, e.name,
                 std::move(call));
+}
+
+Val Lowerer::runtime_outcome_density(const mir::Expr& e,
+                                     const DensitySpec& spec) {
+  if (spec.evaluation != DensityEvaluationPolicy::GraphKernel ||
+      spec.glm_layout || spec.shape == DensityShape::PoissonBinomial)
+    refuse(e.name + ": integer outcomes must be known");
+  // Two sets of placeholder integers that no extent or flag of a plan
+  // takes. A position of the plan's idata that holds the k-th placeholder
+  // of both sets is filled from the k-th integer when the call runs; every
+  // other position must agree between the two plans.
+  constexpr int kFirst = 1 << 29, kSecond = (1 << 29) + (1 << 28);
+  std::vector<Val> args;
+  std::vector<ValueId> integers;
+  std::vector<DensityCallArgument> first, second;
+  int count = 0;
+  for (size_t k = 0; k < e.args.size(); ++k) {
+    const mir::Expr& source = e.args[k];
+    if (k < (size_t)spec.integer_args) {
+      const Val v = expr(source);
+      if (!v.is_int || !v.scalar() || source.unsized.depth != 0)
+        refuse(e.name + ": integer outcomes must be known");
+      first.push_back(
+          integer_density_argument({kFirst + count}, true, source.data_only));
+      second.push_back(
+          integer_density_argument({kSecond + count}, true, source.data_only));
+      ++count;
+      integers.push_back(materialize(to_real(v)));
+      continue;
+    }
+    DensityCallArgument argument;
+    argument.scalar = source.unsized.depth == 0;
+    argument.data_only = source.data_only;
+    argument.active = autodiff(source);
+    args.push_back(to_real(expr(source)));
+    argument.shape =
+        shape_of(args.back(), source.unsized.leaf == mir::UnsizedLeaf::Int);
+    first.push_back(argument);
+    second.push_back(std::move(argument));
+  }
+  const bool propto = e.fn_propto && frame().propto;
+  const DensityCallPlan a = density_call_plan(spec, first, propto);
+  const DensityCallPlan b = density_call_plan(spec, second, propto);
+  if (a.empty_result && b.empty_result) return known_scalar(0.0, false);
+  if (a.empty_result != b.empty_result || a.data_term || b.data_term ||
+      a.variant != b.variant || a.activity_mask != b.activity_mask ||
+      a.idata.size() != b.idata.size() || args.size() > 5)
+    refuse(e.name + ": integer outcomes must be known");
+  auto call = std::make_shared<RuntimeOutcomeCall>();
+  call->variant = a.variant;
+  call->idata = a.idata;
+  for (size_t p = 0; p < a.idata.size(); ++p) {
+    if (a.idata[p] == b.idata[p]) continue;
+    const int64_t k = (int64_t)a.idata[p] - kFirst;
+    if (k < 0 || k >= count || (int64_t)b.idata[p] - kSecond != k)
+      refuse(e.name + ": integer outcomes must be known");
+    call->idata[p] = 0;
+    call->slots.emplace_back((int32_t)p, (int32_t)k);
+  }
+  // The density's own site for these shapes, bound with both plans: its
+  // scratch must not depend on the integers.
+  std::vector<int64_t> lens;
+  for (const Val& x : args) lens.push_back(x.scalar() ? 1 : x.len);
+  KernelSite inner, check;
+  if (!bind_kernel_site(spec.opcode, a.variant, lens, 1,
+                        std::vector<int32_t>(a.idata.begin(), a.idata.end()),
+                        nullptr, &inner) ||
+      !bind_kernel_site(spec.opcode, b.variant, lens, 1,
+                        std::vector<int32_t>(b.idata.begin(), b.idata.end()),
+                        nullptr, &check))
+    refuse(e.name + ": graph kernel is unavailable");
+  if (inner.scratch_len != check.scratch_len || inner.stateful ||
+      inner.dyn_lengths != 0 ||
+      (a.activity_mask != 0 && inner.backward == nullptr))
+    refuse(e.name + ": integer outcomes must be known");
+  call->kernel = find_kernel(spec.opcode);
+  BackwardPrimalReads reads{(uint8_t)(inner.primal_read_mask & 0x3Fu),
+                            (uint8_t)(inner.primal_read_mask >> 6)};
+  if (inner.primal_reads) reads = inner.primal_reads(a.variant);
+
+  KernelSite site;
+  site.opcode = OP_RUNTIME_INT_DENSITY;
+  site.n_in = (uint8_t)(args.size() + 1);
+  site.forward = runtime_outcome_fwd;
+  site.backward = inner.backward ? runtime_outcome_bwd : nullptr;
+  site.scratch_len = inner.scratch_len;
+  site.in_len[0] = count;
+  for (size_t k = 0; k < lens.size(); ++k) site.in_len[k + 1] = lens[k];
+  site.out_len = 1;
+  // Input 0 holds the integers, which the backward reads to rebuild idata
+  // and which never take an adjoint.
+  site.primal_read_mask = (uint8_t)(1u | ((reads.input_mask << 1) & 0x3Eu) |
+                                    ((reads.output_mask & 0x3u) << 6));
+  site.adjoint_mask = (uint8_t)((a.activity_mask << 1) & 0x3Eu);
+  site.udata = std::move(call);
+  std::vector<ValueId> ins;
+  Val packed;
+  packed.kind = ViewKind::Vector;
+  packed.len = count;
+  packed.v = count == 1 ? integers[0] : b_.concat(integers);
+  ins.push_back(packed.v);
+  for (const Val& x : args) ins.push_back(materialize(x));
+  const uint32_t at = b_.add_site(std::move(site));
+  Val out;
+  out.v = b_.call_kernel(at, ins, {Type::scalar()})[0];
+  return out;
 }
 
 Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
@@ -7390,6 +7661,14 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   // A forward-only program runs once per draw, which does not repay the
   // preparation time and code size of copying loops.
   opt.unswitch = !forward_only;
+  // An unrolled loop of scalar density calls becomes one vector call
+  // before the other passes merge or hoist parts of its trips. Fast mode
+  // keeps the scalar calls for pass_collapse, which evaluates each distinct
+  // row once.
+  if (!forward_only && opt.fp_mode != FpMode::Fast) {
+    pass_reroll_densities(m, fn, opt.fp_mode);
+    stage("reroll_densities");
+  }
   run_stanlir_passes(m, fn, opt);
   stage("stanlir_passes");
   if (forward_only) {
