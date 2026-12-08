@@ -311,7 +311,9 @@ class Functions(unittest.TestCase):
     def tearDown(self):
         mp.dps = self._dps
 
-    def close(self, a, b, tol=mpf(10) ** -50):
+    def close(self, a, b, tol=None):
+        if tol is None:
+            tol = mpf(10) ** -50
         self.assertLess(abs(a - b), tol, (a, b))
 
     def test_csr_matrix_times_vector(self):
