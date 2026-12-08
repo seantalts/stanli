@@ -5,6 +5,8 @@
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/kernel_types.hpp>
+#include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -1279,6 +1281,178 @@ void test_while_version_coalescing() {
 }
 
 // ---------------------------------------------------------------------------
+// 13. A kernel call whose output's adjoint is the sweep's seed carries
+// KernelSite::unit_seed (build_reverse_ad), and its forward then keeps the
+// gradient for the backward. lkj_corr_cholesky_lpdf(L | eta) with
+// L = [1, 0; r, sqrt(1 - r^2)]:
+//   direct:  target += lkj
+//   chain:   target += lkj + r
+//   loop:    for 3 trips, target += lkj (each trip)
+//   scaled:  target += 2 * lkj          (no mark)
+//   twice:   target += lkj; target += lkj (no mark)
+//   carried: acc = acc + lkj over 3 trips; target += acc (no mark)
+//   one:     target += lkj * 1          (no mark; the replay's reference)
+
+enum class SeedShape { Direct, Chain, Loop, Scaled, Twice, Carried, One };
+
+struct SeedModel {
+  std::unique_ptr<Model> M;
+  uint32_t site = 0;
+  int64_t plain_scratch = 0;
+};
+
+SeedModel unit_seed_model(SeedShape shape) {
+  SeedModel out;
+  out.M = make([&](Builder& b) {
+    KernelSite site;
+    const bool bound = bind_kernel_site(OP_LKJ_CORR_CHOL_LPDF,
+                                        DensityMode{0x3, false, false}.byte(),
+                                        {4, 1}, 1, {2}, nullptr, &site);
+    expect_true("lkj site binds", bound);
+    out.plain_scratch = site.scratch_len;
+    out.site = b.add_site(site);
+    const ValueId r = b.param(Type::scalar());
+    const ValueId eta = b.param(Type::scalar());
+    const auto factor = [&] {
+      const ValueId d =
+          b.unary(UnaryOp::Sqrt, b.binary(BinaryOp::Sub, b.constant(1.0),
+                                          b.binary(BinaryOp::Mul, r, r)));
+      return b.concat({b.constant(1.0), r, b.constant(0.0), d});
+    };
+    // The loop reads one factor, so that a trip saves nothing on the tape
+    // above the kernel's scratch.
+    const ValueId outer_L = shape == SeedShape::Loop ? factor() : ValueId{};
+    const auto lkj = [&] {
+      const ValueId L = outer_L.valid() ? outer_L : factor();
+      return b.call_kernel(out.site, {L, eta}, {Type::scalar()})[0];
+    };
+    switch (shape) {
+      case SeedShape::Direct:
+        b.target_add(lkj());
+        break;
+      case SeedShape::Chain:
+        b.target_add(b.binary(BinaryOp::Add, lkj(), r));
+        break;
+      case SeedShape::Loop:
+        b.for_loop(b.constant_i32(1), b.constant_i32(3), {},
+                   [&](ValueId, const std::vector<ValueId>&) {
+                     b.target_add(lkj());
+                     return std::vector<ValueId>{};
+                   });
+        break;
+      case SeedShape::Scaled:
+        b.target_add(b.binary(BinaryOp::Mul, lkj(), b.constant(2.0)));
+        break;
+      case SeedShape::Twice: {
+        const ValueId t = lkj();
+        b.target_add(t);
+        b.target_add(t);
+        break;
+      }
+      case SeedShape::Carried: {
+        const auto acc = b.for_loop(
+            b.constant_i32(1), b.constant_i32(3), {b.constant(0.0)},
+            [&](ValueId, const std::vector<ValueId>& c) {
+              return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], lkj())};
+            });
+        b.target_add(acc[0]);
+        break;
+      }
+      case SeedShape::One:
+        b.target_add(b.binary(BinaryOp::Mul, lkj(), b.constant(1.0)));
+        break;
+    }
+  });
+  return out;
+}
+
+double lkj_reference(double r, double eta) {
+  // log density of lkj_corr_cholesky for K = 2: the normalizing constant
+  // of LKJ(eta) for K = 2 plus (K - k - 1 + 2 eta - 2) log L[k][k].
+  const double d = std::sqrt(1 - r * r);
+  const double log_c = -std::log(2.0) * (2 * eta - 1) + std::lgamma(2 * eta) -
+                       2 * std::lgamma(eta);
+  return log_c + (2 * eta - 2) * std::log(d);
+}
+
+void test_unit_seed_marking() {
+  const std::vector<double> x = {0.3, 1.7};
+  struct Case {
+    SeedShape shape;
+    const char* name;
+    bool marked;
+    double lkj_terms;  // the lkj terms that the target adds
+    double r_terms;
+  };
+  const Case cases[] = {
+      {SeedShape::Direct, "direct", true, 1, 0},
+      {SeedShape::Chain, "chain", true, 1, 1},
+      {SeedShape::Loop, "loop", true, 3, 0},
+      {SeedShape::Scaled, "scaled", false, 2, 0},
+      {SeedShape::Twice, "twice", false, 2, 0},
+      {SeedShape::Carried, "carried", false, 3, 0},
+      {SeedShape::One, "one", false, 1, 0},
+  };
+  SeedModel ref = unit_seed_model(SeedShape::One);
+  auto rr = runner(*ref.M);
+  const std::vector<double> g_ref = gradient(*rr, x);
+  for (const Case& c : cases) {
+    const std::string tag = std::string("unit seed ") + c.name;
+    SeedModel sm = unit_seed_model(c.shape);
+    const KernelSite& site = sm.M->m.sites[sm.site];
+    expect_true(tag + (c.marked ? " marked" : " not marked"),
+                site.unit_seed == c.marked);
+    expect_true(tag + " scratch", c.marked
+                                      ? site.scratch_len > sm.plain_scratch
+                                      : site.scratch_len == sm.plain_scratch);
+    for (bool native : {false, true}) {
+      if (native && !jit_available()) continue;
+      const std::string t = tag + (native ? " jit" : " interp");
+      auto r = runner(*sm.M);
+      if (native) {
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = sm.M->ad.fwd_fn;
+        e.bwd = sm.M->ad.bwd_fn;
+        auto code = JitRunner::compile(sm.M->m, e, policy, "unit_seed");
+        expect_true(t + " compiles", code && code->compiled());
+        if (!code || !code->compiled()) continue;
+        r->set_jit(code);
+      }
+      const double lp = r->forward(x.data());
+      // The last call's scratch sits at the top of the tape, under its
+      // padding count and, in the loop, the trip's saved output: its first
+      // element says whether the forward kept the gradient.
+      if (c.marked) {
+        const TapeArena& tape = r->frame().tape;
+        const int64_t saved = c.shape == SeedShape::Loop ? 1 : 0;
+        const int64_t at = tape.f64_top - 1 - saved - site.scratch_len;
+        expect_true(t + " forward kept the gradient",
+                    at >= 0 && tape.f64[at] == 1.0);
+      }
+      std::vector<double> g(x.size());
+      r->backward(g.data());
+      expect_true(t + " tape consumed", r->frame().tape.f64_top == 0 &&
+                                            r->frame().tape.trip_top == 0);
+      expect_ulp(t + " lp", lp,
+                 c.lkj_terms * lkj_reference(x[0], x[1]) + c.r_terms * x[0],
+                 64);
+      const std::vector<double> fd = finite_diff(
+          [&](const std::vector<double>& p) {
+            return c.lkj_terms * lkj_reference(p[0], p[1]) + c.r_terms * p[0];
+          },
+          x);
+      for (size_t k = 0; k < x.size(); ++k)
+        expect_close(t + " fd[" + std::to_string(k) + "]", g[k], fd[k], 1e-6);
+      // The kept gradient is the replay's, bit for bit.
+      if (c.shape == SeedShape::Direct)
+        expect_true(t + " same bits as the replay", g == g_ref);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 11. Integer division and modulus never trap.
 
 void test_int_guards() {
@@ -1437,6 +1611,7 @@ int main() {
       {"int_guards", test_int_guards},
       {"cleanup_and_slr1", test_cleanup_and_slr1},
       {"while_version_coalescing", test_while_version_coalescing},
+      {"unit_seed_marking", test_unit_seed_marking},
   };
   for (const auto& c : cases) {
     const int before = failures;

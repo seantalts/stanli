@@ -135,6 +135,33 @@ void Builder::check_index(ValueId i, int64_t extent, const std::string& label) {
        kEffect | kMayThrow);
 }
 
+namespace {
+
+// The kernel's scratch_size for a call with the site's sizes; the kernel
+// reads them from an Op and its slots, so describe the call that way. With
+// `unit_seed`, the call carries Op::unit_seed. -1: the kernel refuses.
+int64_t site_scratch_len(const Kernel& k, const KernelSite& s, bool unit_seed) {
+  if (!k.scratch_size) return 0;
+  stanli::Op op;
+  op.opcode = s.opcode;
+  op.variant = s.variant;
+  op.n_in = s.n_in;
+  op.out = s.n_in;
+  op.idata = s.idata.empty() ? nullptr : s.idata.data();
+  op.n_idata = (int64_t)s.idata.size();
+  op.udata = s.udata.get();
+  op.unit_seed = unit_seed ? 1 : 0;
+  std::vector<Slot> slots((size_t)s.n_in + 1);
+  for (int j = 0; j < s.n_in; ++j) {
+    op.in[j] = j;
+    slots[(size_t)j].len = s.in_len[(size_t)j];
+  }
+  slots.back().len = s.out_len;
+  return k.scratch_size(op, slots.data());
+}
+
+}  // namespace
+
 bool bind_kernel_site(uint16_t opcode, uint8_t variant,
                       const std::vector<int64_t>& in_len, int64_t out_len,
                       std::vector<int32_t> idata,
@@ -155,26 +182,8 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
   s.out_len = out_len;
   s.make_state = k->make_state;
   s.stateful = k->make_state != nullptr;
-  if (k->scratch_size) {
-    // The kernel's scratch_size reads its sizes from an Op and its slots,
-    // so describe the call that way.
-    stanli::Op op;
-    op.opcode = opcode;
-    op.variant = variant;
-    op.n_in = s.n_in;
-    op.out = s.n_in;
-    op.idata = s.idata.empty() ? nullptr : s.idata.data();
-    op.n_idata = (int64_t)s.idata.size();
-    op.udata = s.udata.get();
-    std::vector<Slot> slots(in_len.size() + 1);
-    for (size_t j = 0; j < in_len.size(); ++j) {
-      op.in[j] = (int)j;
-      slots[j].len = in_len[j];
-    }
-    slots.back().len = out_len;
-    s.scratch_len = k->scratch_size(op, slots.data());
-    if (s.scratch_len < 0) return false;
-  }
+  s.scratch_len = site_scratch_len(*k, s, false);
+  if (s.scratch_len < 0) return false;
   *site = std::move(s);
   return true;
 }
@@ -1476,6 +1485,7 @@ class ReverseAd {
   void plan_in_place();
   void plan_cells();
   void plan_versions();
+  void plan_unit_seeds();
   void assign_cells();
   void release_defs(uint32_t oi);
   void release(ValueId v) {
@@ -1662,6 +1672,70 @@ void ReverseAd::plan_versions() {
     if (ra != rb) uf_[std::max(ra, rb)] = std::min(ra, rb);
     versioned_[a.v] = versioned_[b.v] = 1;
   });
+}
+
+// A kernel call whose scalar output's adjoint is the sweep's seed may take
+// its gradient in the forward (KernelSite::unit_seed, matrix_fns.cpp). That
+// holds for an output whose one use is a TargetAdd, or a plain scalar Add
+// whose own output holds, in the region that defines it: a TargetAdd adds
+// the seed to the adjoint once, an Add passes it on unchanged, and a use in
+// another region could run more than once per definition. Each site gets
+// the mark only when every call of it qualifies. The kernel checks the
+// adjoint again and replays its tape when it is not exactly 1, so the mark
+// changes only where the gradient is computed, never its value.
+void ReverseAd::plan_unit_seeds() {
+  const Function& fn = m_.functions[fn_idx_];
+  if (opt_.multi_sweep || fn.role != FunctionRole::LogProb) return;
+  const size_t nv = m_.types.size();
+  std::vector<uint8_t> result(nv, 0), unit(nv, 0);
+  for (ValueId r : fn.results) result[r.v] = 1;
+  const auto scalar = [&](ValueId v) {
+    return m_.type(v).elem == Elem::F64 && m_.type(v).size() == 1;
+  };
+  // Uses follow definitions in the pre-order, so walking it backwards
+  // settles an Add's output before the values that it adds.
+  for (size_t p = info_.ops.size(); p-- > 0;) {
+    const Op& op = m_.ops[info_.ops[p]];
+    if (op.n_out != 1) continue;
+    const ValueId y = m_.out(op);
+    if (!active(m_, y) || !scalar(y) || result[y.v] ||
+        info_.uses[y.v].size() != 1)
+      continue;
+    const uint32_t user = info_.uses[y.v][0].first;
+    if (info_.op_region[user] != info_.def_region[y.v]) continue;
+    const Op& u = m_.ops[user];
+    if (u.kind == OpKind::TargetAdd) {
+      unit[y.v] = u.n_in == 1;
+    } else if (u.kind == OpKind::Binary && (BinaryOp)u.sub == BinaryOp::Add &&
+               u.law == 0 && u.n_in == 2 && u.n_out == 1) {
+      const ValueId a = m_.in(u, 0), b = m_.in(u, 1);
+      unit[y.v] = a != b && scalar(a) && scalar(b) && unit[m_.out(u).v];
+    }
+  }
+  std::vector<uint32_t> calls(m_.sites.size(), 0), marked(m_.sites.size(), 0);
+  for (const Op& op : m_.ops)
+    if (op.kind == OpKind::CallKernel && op.aux < calls.size()) ++calls[op.aux];
+  for (uint32_t oi : info_.ops) {
+    const Op& op = m_.ops[oi];
+    if (op.kind == OpKind::CallKernel &&
+        op.sub == (uint16_t)KernelCall::Forward && op.n_out == 1 &&
+        unit[m_.out(op).v])
+      ++marked[op.aux];
+  }
+  for (size_t si = 0; si < m_.sites.size(); ++si) {
+    if (marked[si] == 0 || marked[si] != calls[si]) continue;
+    KernelSite& s = m_.sites[si];
+    if (s.unit_seed || s.dyn_lengths != 0 || s.udata || s.rematerializable ||
+        s.stateful || s.n_in > 6)
+      continue;
+    const Kernel* k = find_kernel(s.opcode);
+    if (k == nullptr || k->forward != s.forward) continue;
+    // A kernel without the fast path asks for no more scratch.
+    const int64_t len = site_scratch_len(*k, s, true);
+    if (len <= s.scratch_len) continue;
+    s.unit_seed = true;
+    s.scratch_len = len;
+  }
 }
 
 // A version class's cell holds the adjoint of the member that is live at
@@ -2373,6 +2447,7 @@ AdResult ReverseAd::run() {
   remat_.assign(nv, 0);
   if_remat_.assign(no, 0);
   versioned_.assign(nv, 0);
+  plan_unit_seeds();
   plan_in_place();
   plan_cells();
   for (uint32_t oi : info_.ops) pb_[oi] = pullback(m_.ops[oi]) ? 1 : 0;
