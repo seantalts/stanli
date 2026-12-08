@@ -224,6 +224,17 @@ typedef enum stanli_jit_fn_id {
    * the interpreter's dot_value and dot_pullback. */
   STANLI_JIT_FN_DOT_VALUE,    /* stanli_jit_dot_value_fn */
   STANLI_JIT_FN_DOT_PULLBACK, /* stanli_jit_dot_pullback_fn */
+  /* Bulk moves over long unpromoted values, which the interpreter makes
+   * element by element with the same results. */
+  STANLI_JIT_FN_BULK_ZERO,    /* stanli_jit_bulk_zero_fn */
+  STANLI_JIT_FN_BULK_COPY,    /* stanli_jit_bulk_copy_fn */
+  STANLI_JIT_FN_BULK_FILL,    /* stanli_jit_bulk_fill_fn */
+  STANLI_JIT_FN_BULK_ADD_ADJ, /* stanli_jit_bulk_add_adj_fn */
+  /* Gather and scatter-add through an index vector, with the checks of
+   * the interpreter's indices; on a bad index they stop and return its
+   * position, and generated code raises the interpreter's error. */
+  STANLI_JIT_FN_BULK_GATHER,      /* stanli_jit_bulk_index_fn */
+  STANLI_JIT_FN_BULK_SCATTER_ADD, /* stanli_jit_bulk_index_fn */
   STANLI_JIT_FN_COUNT
 } stanli_jit_fn_id;
 
@@ -320,6 +331,24 @@ typedef double (*stanli_jit_dot_value_fn)(const double* a, const double* b,
 /* adj[k] += 0.0 + seed * x[k] for k in [0, n). */
 typedef void (*stanli_jit_dot_pullback_fn)(double* adj, const double* x,
                                            int64_t n, double seed);
+/* dst[k] = +0.0 for k in [0, n). */
+typedef void (*stanli_jit_bulk_zero_fn)(double* dst, int64_t n);
+/* dst[k] = src[k] for k in [0, n); the ranges do not overlap. */
+typedef void (*stanli_jit_bulk_copy_fn)(double* dst, const double* src,
+                                        int64_t n);
+/* dst[k] = val for k in [0, n). */
+typedef void (*stanli_jit_bulk_fill_fn)(double* dst, double val, int64_t n);
+/* dst[k] += src[k] for k in [0, n); the ranges do not overlap. */
+typedef void (*stanli_jit_bulk_add_adj_fn)(double* dst, const double* src,
+                                           int64_t n);
+/* For k in [0, n) in order, with i = idx[k] an integer in [0, size):
+ * BULK_GATHER sets dst[k] = src[i] (src holds size elements) and
+ * BULK_SCATTER_ADD adds dst[i] += src[k] (dst holds size elements).
+ * Returns n, or the first k whose idx[k] is not such an integer, after
+ * doing elements [0, k). No two of the ranges overlap. */
+typedef int64_t (*stanli_jit_bulk_index_fn)(double* dst, const double* src,
+                                            int64_t size, const double* idx,
+                                            int64_t n);
 
 /* Compiles an SLR1 buffer. Returns a STANLI_JIT_* status and writes a
  * NUL-terminated message into err (when err_len > 0) on failure. */

@@ -1120,6 +1120,35 @@ void test_int_guards() {
               }));
 }
 
+// The runner fills the slots of a Const and of an Arg of the module's own
+// data once, and the interpreter skips their ops; other data that
+// set_data binds is copied on every run, even when it changes in place,
+// and the module's data is filled again when it comes back.
+void test_filled_values() {
+  auto M = make([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId x = b.data(Type::vec(3), 0);
+    const ValueId p = b.binary(BinaryOp::Mul, x, b.constant_vec({1, 2, 4}));
+    b.target_add(b.binary(BinaryOp::Mul, th, b.reduce(ReduceOp::Sum, p)));
+  });
+  M->m.data_pool = {1, 10, 100};
+  auto r = runner(*M);
+  const double th = 1.0;
+  expect_eq("module data", r->forward_double(&th), 421.0);
+  expect_eq("module data again", r->forward_double(&th), 421.0);
+  double lp = 0.0;
+  const std::vector<double> g = gradient(*r, {th}, &lp);
+  expect_eq("gradient lp", lp, 421.0);
+  expect_eq("gradient", g[0], 421.0);
+  std::vector<double> other = {2, 0, 0};
+  r->set_data(other.data());
+  expect_eq("other data", r->forward_double(&th), 2.0);
+  other[0] = 3;
+  expect_eq("other data changed in place", r->forward_double(&th), 3.0);
+  r->set_data(M->m.data_pool.data());
+  expect_eq("module data bound again", r->forward_double(&th), 421.0);
+}
+
 // ---------------------------------------------------------------------------
 // 12. Cleanup passes and the SLR1 header.
 
@@ -1226,6 +1255,7 @@ int main() {
       {"modes", test_modes},
       {"nested_loops", test_nested_loops},
       {"int_guards", test_int_guards},
+      {"filled_values", test_filled_values},
       {"cleanup_and_slr1", test_cleanup_and_slr1},
   };
   for (const auto& c : cases) {

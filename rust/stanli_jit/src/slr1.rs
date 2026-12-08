@@ -248,6 +248,10 @@ pub struct Region {
 #[derive(Debug, Default)]
 pub struct Func {
     pub body: u32,
+    /// The function's parameters and results (`Function::params` and
+    /// `Function::results`), which the caller writes or reads in `vals`.
+    pub params: Vec<u32>,
+    pub results: Vec<u32>,
     pub n_adj: i64,
     pub adj_cell_offset: Vec<i64>,
     pub val_to_adj_cell: Vec<u32>,
@@ -662,6 +666,8 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         }
         functions.push(Func {
             body,
+            params,
+            results,
             n_adj,
             adj_cell_offset,
             val_to_adj_cell,

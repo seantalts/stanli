@@ -78,7 +78,13 @@ pub mod fns {
     pub const REDUCE_PULLBACK: u32 = 41;
     pub const DOT_VALUE: u32 = 42;
     pub const DOT_PULLBACK: u32 = 43;
-    pub const COUNT: u32 = 44;
+    pub const BULK_ZERO: u32 = 44;
+    pub const BULK_COPY: u32 = 45;
+    pub const BULK_FILL: u32 = 46;
+    pub const BULK_ADD_ADJ: u32 = 47;
+    pub const BULK_GATHER: u32 = 48;
+    pub const BULK_SCATTER_ADD: u32 = 49;
+    pub const COUNT: u32 = 50;
 }
 
 #[repr(C)]

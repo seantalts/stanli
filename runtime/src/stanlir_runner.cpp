@@ -166,6 +166,20 @@ class InterpBackend final : public RunnerBackend {
     interp_.reverse(out_adj, lp_adj, in_adj);
   }
 
+  double gradient(ReduceExecutionContext* context, const double* in,
+                  double* out, double* grad) override {
+    if (program_->ad.fwd_fn == kNone)
+      throw std::logic_error("StanLIR: the program has no gradient function");
+    if (program_->ad.bwd_fn == kNone)
+      throw std::logic_error("StanLIR: the program has no reverse function");
+    interp_.set_reduce_context(context);
+    if (slot_) on_run();
+    const double lp = interp_.forward(in);
+    if (out) interp_.read_results(program_->ad.fwd_fn, out);
+    interp_.reverse(nullptr, 1.0, grad);
+    return lp;
+  }
+
   void reverse_continue(const double* out_adj, double lp_adj,
                         double* in_adj) override {
     if (program_->ad.bwd_fn == kNone)
