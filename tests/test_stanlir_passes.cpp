@@ -10,6 +10,7 @@
 #include "expect.hpp"
 
 #include <stanli/dense_blas.hpp>
+#include <stanli/density_registry.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
@@ -2347,6 +2348,411 @@ void test_vectorize_density_loops() {
   }
 }
 
+// A mixture loop, as normal_mixture's: each trip adds log_mix(theta,
+// normal(y[i] | mu[0], s0), normal(y[i] | mu[1], s1)). Both density calls
+// may throw. `lane_scale` 1 or 2 makes s1 or s2 the trip's element of
+// positive data instead of the scale parameter s.
+Prog mixture_loop_program(const std::vector<double>& y, int lane_scale) {
+  const int n = (int)y.size();
+  std::vector<double> data = y;
+  for (int i = 0; i < n; ++i) data.push_back(0.5 + 0.1 * i);
+  return build(
+      [&](Builder& b) {
+        const ValueId mu = b.param(Type::vec(2));
+        const ValueId s = b.param(Type::scalar());
+        const ValueId theta = b.constant(0.3);
+        const ValueId yd = b.data(Type::vec(n), 0);
+        const ValueId sd = b.data(Type::vec(n), n);
+        const auto site = [&](bool scale_active) {
+          const uint8_t active = scale_active ? 6 : 2;
+          KernelSite k;
+          if (!bind_kernel_site(OP_NORMAL_LPDF, active, {1, 1, 1}, 1, {},
+                                nullptr, &k))
+            throw std::runtime_error("no normal_lpdf kernel");
+          k.adjoint_mask = active;
+          return b.add_site(k);
+        };
+        const uint32_t s1 = site(lane_scale != 1), s2 = site(lane_scale != 2);
+        b.for_loop(
+            i32(b, 0), i32(b, n - 1), {},
+            [&](ValueId i, const std::vector<ValueId>&) {
+              const ValueId yi = b.extract(yd, {i});
+              const ValueId si = b.extract(sd, {i});
+              const ValueId a = b.call_kernel(
+                  s1,
+                  {yi, b.extract(mu, {i32(b, 0)}), lane_scale == 1 ? si : s},
+                  {Type::scalar()})[0];
+              const ValueId c = b.call_kernel(
+                  s2,
+                  {yi, b.extract(mu, {i32(b, 1)}), lane_scale == 2 ? si : s},
+                  {Type::scalar()})[0];
+              Type t = Type::scalar();
+              t.flags = kStaticVar;
+              b.target_add(b.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix,
+                                   {theta, a, c}, t));
+              return std::vector<ValueId>{};
+            });
+        b.target_add(b.reduce(ReduceOp::Sum, mu));
+      },
+      data);
+}
+
+// A loop body may hold several ops that may throw when every one but the
+// last throws on every trip or on none: a density call whose lanes are
+// finite data where it accepts any finite value, and loop-invariant
+// scalars elsewhere. The vectorized body then raises the loop's first
+// error.
+void test_vectorize_mixture_loops() {
+  std::vector<double> y;
+  for (int i = 0; i < 40; ++i) y.push_back(std::sin(0.7 * i) * 3.0);
+  const std::vector<std::vector<double>> pts = {
+      {-1.0, 2.0, 1.3},
+      {0.5, -0.25, 0.8},
+      {0.5, -0.25, -1.0},  // the scale parameter throws on every trip
+      {0.5, kNaN, 1.0},    // so does the second location
+      {kInf, 0.0, 1.0}};   // and the first
+  const auto vectorized = [&](const Prog& before, FpMode mode, Prog* out) {
+    *out = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    return run_stanlir_passes(out->m, out->fn, o).loops_vectorized;
+  };
+  for (int lane_scale : {0, 2}) {
+    const std::string tag = "mixture " + std::to_string(lane_scale) + " ";
+    const Prog before = mixture_loop_program(y, lane_scale);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog p;
+      expect_count(tag + "vectorized", vectorized(before, mode, &p), 1);
+      expect_count(tag + "no loop", count(p, OpKind::For), 0);
+      expect_count(tag + "densities", count_kernel(p, OP_NORMAL_LPDF), 2);
+      check_parity(tag + "parity", before, p, pts, 1e-14);
+      check_parity(tag + "parity native", before, p, pts, 1e-14, true);
+    }
+  }
+  {
+    // The first call reads the trip's scale: it may fail on some trips
+    // only, so the second, which can fail on all, must not run first.
+    const Prog before = mixture_loop_program(y, 1);
+    Prog p;
+    expect_count("first lane scale keeps loop",
+                 vectorized(before, FpMode::Default, &p), 0);
+    expect_count("first lane scale loop", count(p, OpKind::For), 1);
+    check_parity("first lane scale", before, p, pts);
+  }
+  {
+    // A NaN outcome makes the first call fail on one trip only.
+    std::vector<double> bad = y;
+    bad[17] = kNaN;
+    const Prog before = mixture_loop_program(bad, 0);
+    Prog p;
+    expect_count("nan data keeps loop", vectorized(before, FpMode::Default, &p),
+                 0);
+    check_parity("nan data", before, p, pts);
+  }
+}
+
+// A rating scale model, as grsm_latent_reg_irt's rsm: response i of person
+// jj[i] to item ii[i] adds categorical(y[i] + 1 | softmax(cumsum(
+// append_row(0, theta[jj[i]] * alpha[ii[i]] - beta[ii[i]] - kappa)))), or
+// with `logit` categorical_logit of the cumsum. `bad` makes one outcome
+// out of range.
+Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad) {
+  const int m = 3;
+  std::vector<int32_t> jj, ii, ys;
+  for (int i = 0; i < n; ++i) {
+    jj.push_back((i * 7) % persons);
+    ii.push_back((i * 3) % items);
+    ys.push_back((i * 5) % (m + 1));
+  }
+  if (bad) ys[n / 2] = m + 1;
+  return build([&](Builder& b) {
+    const ValueId theta = b.param(Type::vec(persons));
+    const ValueId alpha = b.param(Type::vec(items));
+    const ValueId beta = b.param(Type::vec(items));
+    const ValueId kappa = b.param(Type::vec(m));
+    const ValueId jv = b.constant_ivec(jj), iv = b.constant_ivec(ii),
+                  yv = b.constant_ivec(ys);
+    const uint8_t variant =
+        (uint8_t)(kCategoricalArgAutodiff | kCategoricalScalarOutcome |
+                  (logit ? kCategoricalLogit : 0u));
+    KernelSite cs, sm, cat;
+    if (!bind_kernel_site(OP_CUMSUM, 0, {m + 1}, m + 1, {}, nullptr, &cs) ||
+        !bind_kernel_site(OP_SOFTMAX, 0, {m + 1}, m + 1, {}, nullptr, &sm) ||
+        !bind_kernel_site(OP_CATEGORICAL, variant, {1, m + 1}, 1, {}, nullptr,
+                          &cat))
+      throw std::runtime_error("no categorical kernels");
+    cs.adjoint_mask = sm.adjoint_mask = 1;
+    cat.adjoint_mask = 2;
+    const uint32_t s_cs = b.add_site(cs), s_sm = b.add_site(sm),
+                   s_cat = b.add_site(cat);
+    b.for_loop(
+        i32(b, 0), i32(b, n - 1), {},
+        [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId j = b.extract(jv, {i}), t = b.extract(iv, {i});
+          const ValueId q =
+              b.binary(BinaryOp::Sub,
+                       mul(b, b.extract(theta, {j}), b.extract(alpha, {t})),
+                       b.extract(beta, {t}));
+          const ValueId z = b.concat(
+              {b.constant_vec({0.0}), b.binary(BinaryOp::Sub, q, kappa)});
+          ValueId c = b.call_kernel(s_cs, {z}, {Type::vec(m + 1)})[0];
+          if (!logit) c = b.call_kernel(s_sm, {c}, {Type::vec(m + 1)})[0];
+          const ValueId y =
+              b.cast(CastOp::ToF64,
+                     b.binary(BinaryOp::IAdd, b.extract(yv, {i}), i32(b, 1)));
+          b.target_add(b.call_kernel(s_cat, {y, c}, {Type::scalar()})[0]);
+          return std::vector<ValueId>{};
+        });
+  });
+}
+
+// Outside Strict, the trips of a rating scale model become one
+// categorical_logit_glm call (vectorize_loops' cat_trip), whose rows are
+// the trips' logits j * q - cumsum(append_row(0, kappa))[j].
+void test_vectorize_rating_scale_loops() {
+  const int n = 60, persons = 12, items = 4;
+  const int params = persons + 2 * items + 3;
+  std::vector<std::vector<double>> pts(2);
+  for (int k = 0; k < params; ++k) {
+    pts[0].push_back(0.3 * std::sin(1.3 * k) + 0.4);
+    pts[1].push_back(1.1 * std::cos(0.7 * k) - 0.2);
+  }
+  const auto vectorized = [&](const Prog& before, FpMode mode, Prog* out) {
+    *out = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    return run_stanlir_passes(out->m, out->fn, o).loops_vectorized;
+  };
+  for (bool logit : {false, true}) {
+    const std::string tag = logit ? "logit " : "softmax ";
+    const Prog before = rating_scale_program(n, persons, items, logit, false);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog p;
+      expect_count(tag + "rating scale vectorized",
+                   vectorized(before, mode, &p), 1);
+      expect_count(tag + "no loop", count(p, OpKind::For), 0);
+      expect_count(tag + "one glm",
+                   count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
+      expect_count(tag + "no categorical", count_kernel(p, OP_CATEGORICAL), 0);
+      expect_count(tag + "no softmax", count_kernel(p, OP_SOFTMAX), 0);
+      // The GLM normalizes each row's logits in its own order.
+      check_parity(tag + "rating scale", before, p, pts, 1e-12);
+    }
+    Prog s;
+    expect_count(tag + "strict keeps loop",
+                 vectorized(before, FpMode::Strict, &s), 0);
+    expect_count(tag + "strict categorical", count_kernel(s, OP_CATEGORICAL),
+                 1);
+    check_parity(tag + "strict rating scale", before, s, pts);
+  }
+  {
+    // An outcome out of range on one trip keeps the loop, which throws.
+    const Prog before = rating_scale_program(n, persons, items, false, true);
+    Prog p;
+    expect_count("bad outcome keeps loop",
+                 vectorized(before, FpMode::Default, &p), 0);
+    expect_count("bad outcome loop", count(p, OpKind::For), 1);
+    check_parity("bad outcome", before, p, pts);
+  }
+}
+
+// A chain of updates to one element in a loop body, as the unrolled
+// accumulation lp[s] = lp[s] + f(t) leaves it. Each Extract reads the value
+// that the Insert before it stored, which no other op reads, so even Strict
+// forwards it: the stored value's adjoint gets the same terms in the same
+// order. The overwritten stores then go.
+void test_store_forward_exact_chain() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    const ValueId t0 = b.extract(th, {i32(b, 0)});
+    const ValueId t1 = b.extract(th, {i32(b, 1)});
+    const auto acc = b.for_loop(
+        i32(b, 0), i32(b, 3), {b.constant_vec({0.25, 0.5, -1.0, 2.0})},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          ValueId cur = c[0];
+          ValueId e = b.extract(cur, {i});
+          for (int k = 1; k <= 5; ++k) {
+            const ValueId f = b.unary(
+                UnaryOp::Exp, mul(b, k % 2 ? t0 : t1, b.constant(0.1 * k)));
+            cur = b.insert(cur, {i}, add(b, e, f));
+            e = b.extract(cur, {i});
+          }
+          return std::vector<ValueId>{cur};
+        });
+    b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, acc[0])));
+  });
+  const std::vector<std::vector<double>> pts = {
+      {0.4, -1.3}, {1e3, -1e3}, {kNaN, 0.5}};
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    Prog p = before;
+    PassStats st;
+    const PassOptions o = mode_options(mode);
+    pass_const_fold_and_licm(p.m, p.fn, o);
+    pass_forward_stores_and_inplace(p.m, p.fn, o, &st);
+    pass_dce_and_cleanup(p.m, p.fn);
+    expect_true("exact chain forwarded", st.stores_forwarded >= 4);
+    expect_count("one store left", count(p, OpKind::Insert), 1);
+    expect_count("one read left", count(p, OpKind::Extract), 3);
+    check_parity("exact chain", before, p, pts);
+  }
+  {
+    // A second reader of the stored value keeps the Extract in Strict: the
+    // value's adjoint would add the two readers' terms in another order.
+    const Prog shared = build([](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId base = b.constant_vec({1.0, 2.0});
+      const ValueId v = b.unary(UnaryOp::Exp, th);
+      const ValueId u = b.insert(base, {i32(b, 0)}, v);
+      const ValueId e = b.extract(u, {i32(b, 0)});
+      b.target_add(mul(b, e, b.unary(UnaryOp::Sin, v)));
+      b.target_add(b.reduce(ReduceOp::Sum, u));
+    });
+    Prog p = shared;
+    PassStats st;
+    pass_forward_stores_and_inplace(p.m, p.fn, mode_options(FpMode::Strict),
+                                    &st);
+    expect_count("shared value kept", count(p, OpKind::Extract), 1);
+    check_parity("shared value", shared, p, {{0.3}, {-2.0}});
+  }
+}
+
+// A changepoint model, as stanguide_changepoint's: for each s, lp[s] adds
+// poisson_lpmf(D[t] | t < s ? e : l) over t, a chain of `terms` scalar
+// density calls in the loop body. `print_at` >= 0 prints before that term.
+// With `hoist`, the body makes the calls first, last term first, and prints
+// after the first that it makes, so the print comes before term 0's call.
+Prog changepoint_program(int terms, int print_at, bool hoist = false) {
+  const int trips = 6;
+  return build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    const ValueId e = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 0)}));
+    const ValueId l = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)}));
+    const auto lp = b.for_loop(
+        i32(b, 0), i32(b, trips - 1),
+        {b.broadcast(b.constant(-std::log(6.0)), Type::vec(trips))},
+        [&](ValueId s, const std::vector<ValueId>& c) {
+          const auto term = [&](int t) {
+            const ValueId rate = b.if_else(
+                b.cmp(CmpOp::Lt, i32(b, (t * trips) / terms), s),
+                [&] { return std::vector<ValueId>{e}; },
+                [&] { return std::vector<ValueId>{l}; })[0];
+            KernelSite site;
+            if (!bind_kernel_site(OP_POISSON_LPMF,
+                                  DensityMode{1, false, false}.byte(), {1}, 1,
+                                  {(t * 7) % 5}, nullptr, &site))
+              throw std::runtime_error("no poisson_lpmf kernel");
+            site.adjoint_mask = 1;
+            return b.call_kernel(b.add_site(std::move(site)), {rate},
+                                 {Type::scalar()})[0];
+          };
+          ValueId acc = b.extract(c[0], {s});
+          std::vector<ValueId> ts((size_t)terms);
+          if (hoist) {
+            for (int t = terms - 1; t >= 0; --t) {
+              ts[(size_t)t] = term(t);
+              if (t == terms - 1) b.print("at ", {acc});
+            }
+          }
+          for (int t = 0; t < terms; ++t) {
+            if (!hoist && t == print_at) b.print("at ", {acc});
+            acc = add(b, acc, hoist ? ts[(size_t)t] : term(t));
+          }
+          return std::vector<ValueId>{b.insert(c[0], {s}, acc)};
+        });
+    b.target_add(b.reduce(ReduceOp::LogSumExp, lp[0]));
+  });
+}
+
+// 40 calls of normal_lpdf(e | 0, 1) added to one value: every argument is
+// shared, so a vector call over them would hold one term, not 40.
+Prog shared_normal_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId e = b.unary(UnaryOp::Exp, th);
+    const ValueId zero = b.constant(0.0), one = b.constant(1.0);
+    ValueId acc = b.unary(UnaryOp::Sin, th);
+    for (int t = 0; t < 40; ++t) {
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{1, false, false}.byte(),
+                            {1, 1, 1}, 1, {}, nullptr, &site))
+        throw std::runtime_error("no normal_lpdf kernel");
+      site.adjoint_mask = 1;
+      acc = add(b, acc,
+                b.call_kernel(b.add_site(std::move(site)), {e, zero, one},
+                              {Type::scalar()})[0]);
+    }
+    b.target_add(acc);
+  });
+}
+
+// Outside Strict, a chain of more than kPlainSumMax density terms added to
+// one value becomes the density's vector call over the terms' lanes
+// (reroll_add_chains), whose rate argument concatenates the lanes' values.
+void test_reroll_add_chains() {
+  const std::vector<std::vector<double>> pts = {
+      {0.3, 1.2}, {-1.0, 0.5}, {2.0, -3.0}};
+  const auto run = [](const Prog& before, FpMode mode, Prog* out) {
+    *out = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(out->m, out->fn, o);
+  };
+  const Prog before = changepoint_program(40, -1);
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    Prog p;
+    run(before, mode, &p);
+    expect_count("chain: one poisson call", count_kernel(p, OP_POISSON_LPMF),
+                 1);
+    expect_count("chain: lanes concatenated", count(p, OpKind::Concat), 1);
+    expect_count("chain: loop kept", count(p, OpKind::For), 1);
+    // The vector call adds its terms in its own order.
+    check_parity("add chain", before, p, pts, 1e-13);
+    check_parity("add chain native", before, p, pts, 1e-13, true);
+  }
+  {
+    Prog s;
+    run(before, FpMode::Strict, &s);
+    expect_count("strict chain kept", count_kernel(s, OP_POISSON_LPMF), 40);
+    check_parity("strict add chain", before, s, pts);
+  }
+  {
+    // A print between the terms keeps them: the calls would move past it.
+    const Prog printed = changepoint_program(40, 20);
+    Prog p;
+    run(printed, FpMode::Default, &p);
+    expect_count("printed chain kept", count_kernel(p, OP_POISSON_LPMF), 40);
+    check_parity("printed chain", printed, p, pts);
+  }
+  {
+    // A chain of kPlainSumMax terms or fewer stays.
+    const Prog short_chain = changepoint_program((int)kPlainSumMax, -1);
+    Prog p;
+    run(short_chain, FpMode::Default, &p);
+    expect_count("short chain kept", count_kernel(p, OP_POISSON_LPMF),
+                 (int)kPlainSumMax);
+  }
+  {
+    // A print before term 0's call but after another term's keeps them.
+    const Prog hoisted = changepoint_program(40, -1, true);
+    Prog p;
+    run(hoisted, FpMode::Default, &p);
+    expect_count("hoisted chain kept", count_kernel(p, OP_POISSON_LPMF), 40);
+    check_parity("hoisted chain", hoisted, p, pts);
+  }
+  {
+    // Calls that share every argument and have no outcomes in idata keep
+    // their n terms. CSE, which would merge them, is off.
+    const Prog shared = shared_normal_program();
+    Prog p = shared;
+    PassOptions o = mode_options(FpMode::Default);
+    o.vectorize_for_interp = true;
+    o.cse = false;
+    run_stanlir_passes(p.m, p.fn, o);
+    expect_count("shared chain kept", count_kernel(p, OP_NORMAL_LPDF), 40);
+    check_parity("shared chain", shared, p, {{0.3}, {-1.0}});
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The whole pipeline
 
@@ -2924,6 +3330,10 @@ int main() {
       {"vectorize_unrolled_inner_loop", test_vectorize_unrolled_inner_loop},
       {"vectorize_invariant_op_in_loop", test_vectorize_invariant_op_in_loop},
       {"vectorize_unroll_rejected", test_vectorize_unroll_rejected},
+      {"vectorize_mixture_loops", test_vectorize_mixture_loops},
+      {"vectorize_rating_scale_loops", test_vectorize_rating_scale_loops},
+      {"store_forward_exact_chain", test_store_forward_exact_chain},
+      {"reroll_add_chains", test_reroll_add_chains},
       {"full_pipeline_complex_model", test_full_pipeline_complex_model},
       {"loop_data_tables", test_loop_data_tables},
       {"loop_compaction", test_loop_compaction},
