@@ -39,7 +39,6 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertIn(key, error.getvalue())
 
 
-@unittest.skipUnless(shutil.which("git"), "needs git")
 class CmdstanPinTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

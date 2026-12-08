@@ -603,7 +603,7 @@ def interp(model, data):
     return Interp(parse(out), data)
 
 
-@unittest.skipUnless(HAVE_MP and STANC.exists(), "needs mpmath and deps/stanc3/stanc")
+@unittest.skipUnless(HAVE_MP, "needs mpmath")
 class Interpreter(unittest.TestCase):
     """A recursive function, an overloaded one and infinite bounds."""
 

@@ -2,6 +2,8 @@
 // expected values come from stanli_hessian, the dense finite-difference
 // Hessian that does not use the builder's colouring or probes. The builder's
 // pieces are tested one by one in test_laplace.cpp.
+#include "build_expectations.hpp"
+
 #include <stanli/capi.h>
 
 #include <algorithm>
@@ -354,10 +356,7 @@ void test_brms_probe_equals_dense(const char* name,
 }  // namespace
 
 int main() {
-  if (!stanli_has_embedded_stanc()) {
-    std::printf("SKIP test_laplace_capi: this build has no embedded stanc\n");
-    return 0;
-  }
+  if (!require_embedded_stanc("test_laplace_capi")) return 1;
   test_centred_model();
   test_saddle_repairs();
   test_brms_probe_equals_dense("s2_mm", {"z_1"});

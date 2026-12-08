@@ -5,7 +5,6 @@ import hashlib
 import io
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -85,12 +84,14 @@ class UpstreamAgreementTests(unittest.TestCase):
     def setUp(self):
         self.pins = toolchain.pins()
         self.checkout = REPO / "deps" / "cmdstan"
-        try:
-            head = toolchain.git_head(self.checkout)
-        except (OSError, subprocess.CalledProcessError):
+        # CmdStan is optional: CI's ctest jobs and the static checks do not
+        # fetch it. A checkout that is present must be at the pin.
+        if not self.checkout.exists():
             self.skipTest("no CmdStan checkout")
-        if head != self.pins["CMDSTAN_SHA"]:
-            self.skipTest("deps/cmdstan is not at CMDSTAN_SHA")
+        head = toolchain.git_head(self.checkout)
+        self.assertEqual(head, self.pins["CMDSTAN_SHA"],
+                         f"deps/cmdstan is at {head}, deps/pins.env pins CMDSTAN_SHA="
+                         f"{self.pins['CMDSTAN_SHA']}; run {toolchain.SETUP_COMMAND}")
 
     def pointer(self, repo, path, rev):
         line = subprocess.check_output(["git", "-C", str(repo), "ls-tree", rev, path],
@@ -121,7 +122,6 @@ def commit_repo(path, files):
     return git(path, "rev-parse", "HEAD")
 
 
-@unittest.skipUnless(shutil.which("git"), "needs git")
 class GuardTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -226,7 +226,6 @@ class GuardTests(unittest.TestCase):
         self.assertIn("not a CmdStan git checkout", str(raised.exception))
 
 
-@unittest.skipUnless(shutil.which("git"), "needs git")
 class BuildStampTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
