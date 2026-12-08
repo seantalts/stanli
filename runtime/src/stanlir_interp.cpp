@@ -190,6 +190,10 @@ double table_value(uint32_t opcode, double x) {
                          " is not a scalar unary table row");
 }
 
+void dot_pullback(double* c, const double* x, int64_t n, double seed) noexcept {
+  for (int64_t k = 0; k < n; ++k) c[k] += 0.0 + seed * x[k];
+}
+
 bool is_table_unary(uint32_t opcode) {
   switch (opcode) {
 #define STANLI_IR_TABLE_CASE(code, name, VAL, DELTA, TOPOLOGY) case code:
@@ -282,6 +286,14 @@ int64_t checked_index(double raw, int64_t size) {
 }
 
 int to_int(double x) { return static_cast<int>(x); }
+
+// The start of a run of n elements of a value of `size` (kGatherRun),
+// checked as a run Gather checks it: the start, then the end.
+int64_t run_start(double raw, int64_t n, int64_t size) {
+  const int64_t start = checked_index(raw, size);
+  if (n > size - start) checked_index((double)size, size);
+  return start;
+}
 
 // A contracted multiply-add (kFmaContracted): one rounding where the
 // hardware fuses, two where it cannot, never a software fma. The JIT
@@ -738,7 +750,6 @@ void reduce_pullback(ReduceOp op, const double* x, int64_t n, double y,
   throw std::logic_error("StanLIR: bad reduction");
 }
 
-
 class Exec {
  public:
   Exec(const Module& m, const Function& fn, IrFrame& f)
@@ -1125,6 +1136,14 @@ int32_t Exec::exec(const Op& op) {
         V(y)[0] = c[flat_index(op, 1, op.n_in - 1, m_.type(v))];
       return 0;
     }
+    case OpKind::DotRun: {
+      const ValueId a = in(op, 0), b = in(op, 2);
+      const int64_t n = (int64_t)op.aux;
+      const int64_t sa = run_start(V(in(op, 1))[0], n, L(a));
+      const int64_t sb = run_start(V(in(op, 3))[0], n, L(b));
+      V(out(op))[0] = dot_value(V(a) + sa, V(b) + sb, n, op.sub);
+      return 0;
+    }
     case OpKind::Count_:
       break;
   }
@@ -1479,6 +1498,17 @@ void Exec::exec_adj_accum(const Op& op) {
       double* c = C(dst);
       const int64_t n = L(dst);
       reduce_pullback((ReduceOp)op.aux, V(x), n, V(y)[0], t, c);
+      return;
+    }
+    case AdjMode::DotRule: {
+      const int64_t n = (int64_t)op.aux;
+      const ValueId a = in(op, 2), b = in(op, 4);
+      const double t = V(in(op, 6))[0];
+      // The forward checked both runs.
+      const int64_t sa = (int64_t)V(in(op, 3))[0];
+      const int64_t sb = (int64_t)V(in(op, 5))[0];
+      if (op.law & 1u) dot_pullback(C(in(op, 0)) + sa, V(b) + sb, n, t);
+      if (op.law & 2u) dot_pullback(C(in(op, 1)) + sb, V(a) + sa, n, t);
       return;
     }
     case AdjMode::Count_:
@@ -2050,6 +2080,15 @@ extern "C" void jit_reduce_pullback(uint32_t op, const double* x, int64_t n,
   }
 }
 
+extern "C" double jit_dot_value(const double* a, const double* b, int64_t n,
+                                uint32_t variant) noexcept {
+  return stanli::ir::dot_value(a, b, n, variant);
+}
+extern "C" void jit_dot_pullback(double* adj, const double* x, int64_t n,
+                                 double seed) noexcept {
+  stanli::ir::dot_pullback(adj, x, n, seed);
+}
+
 template <typename F>
 const void* fn_ptr(F* f) {
   return reinterpret_cast<const void*>(f);
@@ -2083,12 +2122,14 @@ STANLI_JIT_CHECK_FN(jit_binary_value, stanli_jit_binary_value_fn);
 STANLI_JIT_CHECK_FN(jit_binary_pullback, stanli_jit_binary_pullback_fn);
 STANLI_JIT_CHECK_FN(jit_reduce_value, stanli_jit_reduce_value_fn);
 STANLI_JIT_CHECK_FN(jit_reduce_pullback, stanli_jit_reduce_pullback_fn);
+STANLI_JIT_CHECK_FN(jit_dot_value, stanli_jit_dot_value_fn);
+STANLI_JIT_CHECK_FN(jit_dot_pullback, stanli_jit_dot_pullback_fn);
 #undef STANLI_JIT_CHECK_FN
 static_assert(STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
                   STANLI_JIT_FN_MESSAGE_SPEC == 33 &&
                   STANLI_JIT_FN_CALL_KERNEL_DYN == 34 &&
                   STANLI_JIT_FN_REDUCE_PULLBACK == 41 &&
-                  STANLI_JIT_FN_COUNT == 42,
+                  STANLI_JIT_FN_DOT_PULLBACK == 43 && STANLI_JIT_FN_COUNT == 44,
               "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
 static_assert(sizeof(stanli_jit_frame_offsets) == 51 * sizeof(uint32_t),
               "frame offsets changed: update rust/stanli_jit/src/slr1.rs");
@@ -2145,6 +2186,8 @@ extern "C" const void* const* stanli_jit_default_fns() noexcept {
       fn_ptr(&jit_binary_value),
       fn_ptr(&jit_binary_pullback),
       fn_ptr(&jit_reduce_value),
-      fn_ptr(&jit_reduce_pullback)};
+      fn_ptr(&jit_reduce_pullback),
+      fn_ptr(&jit_dot_value),
+      fn_ptr(&jit_dot_pullback)};
   return table;
 }

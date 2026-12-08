@@ -76,7 +76,9 @@ pub mod fns {
     pub const BINARY_PULLBACK: u32 = 39;
     pub const REDUCE_VALUE: u32 = 40;
     pub const REDUCE_PULLBACK: u32 = 41;
-    pub const COUNT: u32 = 42;
+    pub const DOT_VALUE: u32 = 42;
+    pub const DOT_PULLBACK: u32 = 43;
+    pub const COUNT: u32 = 44;
 }
 
 #[repr(C)]

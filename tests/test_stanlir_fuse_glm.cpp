@@ -1071,7 +1071,10 @@ void check_vectorize() {
 //   for (n in 1:N) mu[n] = mu[n] + r_1[J_1[n]] * Z_1[n] (+ ...);
 //   target += <family>_glm_lpmf(y | X, mu, b [, aux]);
 // with the index checks and 0-based index arithmetic of the lowering, and
-// contract_fma run as the pipeline runs it. The unfused function, whose GLM
+// contract_fma run as the pipeline runs it. With vector_form, alpha is the
+// vector expression that lowering gives the same loop when it lifts it:
+//   mu = (rep_vector(0, N) + Intercept) + r_1[J_1] .* Z_1 (+ ...); The unfused
+//   function, whose GLM
 // kernel is Stan Math's, is the reference.
 namespace irglm {
 
@@ -1103,6 +1106,7 @@ struct IrCase {
   bool aux_vec = false;
   bool bad_y = false;     // a negative count
   bool inf_beta = false;  // beta[1] = inf
+  bool vector_form = false;
   Miss miss = kNoMiss;
 };
 
@@ -1174,7 +1178,28 @@ GlmFn build_glm_fn(const IrCase& c) {
   const ValueId base = b.binary(
       BinaryOp::Add, b.constant_vec(std::vector<double>((size_t)N, 0.0)), ic);
   ValueId alpha = base;
-  if (c.gathers >= 1) {
+  if (c.gathers >= 1 && c.vector_form) {
+    std::vector<int32_t> J[2] = {std::vector<int32_t>((size_t)N),
+                                 std::vector<int32_t>((size_t)N)};
+    for (int64_t n = 0; n < N; ++n) {
+      J[0][(size_t)n] = (int32_t)((n * 5) % c.G1);
+      J[1][(size_t)n] = (int32_t)((n * 3) % c.G2);
+    }
+    const auto term = [&](int k) {
+      const ValueId g = b.gather(r[k], b.constant_ivec(J[k]));
+      return zk[k] == kNoZ ? g : b.binary(BinaryOp::Mul, g, Z[k]);
+    };
+    if (c.gathers == 1) {
+      alpha = b.binary(BinaryOp::Add, base, term(0));
+    } else if (c.grouped) {
+      const ValueId t1 = term(0);
+      alpha =
+          b.binary(BinaryOp::Add, base, b.binary(BinaryOp::Add, t1, term(1)));
+    } else {
+      const ValueId s1 = b.binary(BinaryOp::Add, base, term(0));
+      alpha = b.binary(BinaryOp::Add, s1, term(1));
+    }
+  } else if (c.gathers >= 1) {
     std::vector<double> J1((size_t)N);
     std::vector<int32_t> J2((size_t)N);
     for (int64_t n = 0; n < N; ++n) {
@@ -1445,6 +1470,35 @@ void check_stanlir_pass() {
       c.name = "stanlir " + f + " negative outcome";
       check_ir(c, 1);
     }
+  }
+  // The vector form of alpha that lowering gives a lifted loop: the
+  // gathers fuse, and the kernel form also takes the Intercept as `a`.
+  for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::NormalId,
+                        GlmFamily::PoissonLog, GlmFamily::NegBinomial2Log}) {
+    const std::string f = glm_family_name(fam);
+    for (int g = 1; g <= 2; ++g)
+      for (bool contract : {true, false})
+        for (bool grouped : {false, true}) {
+          if (grouped && g == 1) continue;
+          IrCase c;
+          c.fam = fam;
+          c.gathers = g;
+          c.contract = contract;
+          c.grouped = grouped;
+          c.vector_form = true;
+          c.name = "stanlir vector " + f + " g" + std::to_string(g) +
+                   (contract ? " fma" : " strict") +
+                   (grouped ? " grouped" : "");
+          check_ir(c, g);
+        }
+    IrCase c;
+    c.fam = fam;
+    c.gathers = 2;
+    c.z1 = kScalarZ;
+    c.z2 = kNoZ;
+    c.vector_form = true;
+    c.name = "stanlir vector " + f + " scalar Z1, no Z2";
+    check_ir(c, 2);
   }
   // Near misses: the alpha loop stays and the GLM fuses with no gathers.
   for (Miss miss : {kJOutOfRange, kBodyEffect, kMuReadAgain, kShiftedZ}) {

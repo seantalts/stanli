@@ -49,7 +49,7 @@
 
 static_assert(sizeof(stanli_jit_frame_offsets) == 51 * sizeof(uint32_t),
               "51 offset words");
-static_assert(STANLI_JIT_FN_COUNT == 42, "42 callouts");
+static_assert(STANLI_JIT_FN_COUNT == 44, "44 callouts");
 static_assert(STANLI_JIT_ABI_VERSION == 2 && STANLI_SLR1_VERSION == 2,
               "ABI 2, SLR1 v2");
 
@@ -461,6 +461,16 @@ extern "C" void cb_reduce_pullback(uint32_t, const double*, int64_t n, double,
                                    double, double* adj) noexcept {
   for (int64_t k = 0; k < n; ++k) adj[k] = NAN;
 }
+extern "C" double cb_dot_value(const double* a, const double* b, int64_t n,
+                               uint32_t) noexcept {
+  double s = 0;
+  for (int64_t k = 0; k < n; ++k) s += a[k] * b[k];
+  return s;
+}
+extern "C" void cb_dot_pullback(double* adj, const double* x, int64_t n,
+                                double seed) noexcept {
+  for (int64_t k = 0; k < n; ++k) adj[k] += 0.0 + seed * x[k];
+}
 extern "C" int32_t cb_value_unused(stanli_jit_frame* f) noexcept {
   return store(f, std::make_exception_ptr(std::logic_error("unused")));
 }
@@ -485,7 +495,7 @@ const void* const* test_fns() {
       fp(&cb_value_unused), fp(&cb_message_spec), fp(&cb_call_kernel_dyn),
       fp(&cb_check_index), fp(&cb_unary_value), fp(&cb_unary_pullback),
       fp(&cb_binary_value), fp(&cb_binary_pullback), fp(&cb_reduce_value),
-      fp(&cb_reduce_pullback)};
+      fp(&cb_reduce_pullback), fp(&cb_dot_value), fp(&cb_dot_pullback)};
   return table;
 }
 

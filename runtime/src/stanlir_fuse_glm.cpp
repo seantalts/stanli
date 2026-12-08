@@ -488,6 +488,8 @@ using ir::OpKind;
 // The values a matched site reads, and how alpha adds its terms.
 struct IrPeel {
   ValueId base;
+  ValueId a;                     // a scalar added to the base first, or none
+  uint32_t base_op = ir::kNone;  // the OP_ADD that `a` was peeled from
   ValueId r[2], Z[2];
   std::vector<int> J[2];
   int n_gathers = 0;
@@ -893,6 +895,182 @@ class IrGlmFuser {
     return true;
   }
 
+  // The vector form of the same alpha, as lowering writes brms's loop when
+  // it lifts it to whole vectors: Add (or Fma) of the base and terms
+  // Gather(r, J) or Gather(r, J) * Z, where J is a constant index vector of
+  // length N in range for r, and Z is a vector of length N or a scalar.
+  // Fast mode's pass_fuse_fma may have turned a product and its sum into
+  // one Fma. Every value between alpha and its leaves must have no other
+  // reader, so that the fused site replaces all of them.
+  int parse_vec(ValueId v, int64_t N, std::vector<Node>* nodes,
+                int depth = 0) const {
+    Node nd;
+    nd.v = v;
+    const uint32_t d = def(v);
+    const bool here = d != ir::kNone && len(v) == N && depth < 4 &&
+                      m_.type(v).elem == Elem::F64 &&
+                      (depth == 0 || uses_[v.v] == 1);
+    if (here) {
+      const ir::Op& op = m_.ops[d];
+      if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
+          op.n_in == 2) {
+        nd.kind = Node::Sum;
+        nd.lhs = parse_vec(m_.in(op, 0), N, nodes, depth + 1);
+        nd.rhs = parse_vec(m_.in(op, 1), N, nodes, depth + 1);
+      } else if (op.kind == OpKind::Ternary &&
+                 (ir::TernaryOp)op.sub == ir::TernaryOp::Fma &&
+                 (op.aux & ~ir::kFmaContracted) == 0 &&
+                 len(m_.in(op, 0)) == N && len(m_.in(op, 1)) <= N) {
+        Node prod;
+        prod.kind = Node::Prod;
+        prod.v = v;
+        prod.a = m_.in(op, 0);
+        prod.b = m_.in(op, 1);
+        nodes->push_back(prod);
+        nd.kind = Node::Sum;
+        nd.lhs = (int)nodes->size() - 1;
+        nd.rhs = parse_vec(m_.in(op, 2), N, nodes, depth + 1);
+      } else if (op.kind == OpKind::Binary &&
+                 (BinaryOp)op.sub == BinaryOp::Mul && op.n_in == 2) {
+        nd.kind = Node::Prod;
+        nd.a = m_.in(op, 0);
+        nd.b = m_.in(op, 1);
+      }
+    }
+    nodes->push_back(nd);
+    return (int)nodes->size() - 1;
+  }
+  // Gather(r, J) of length N: r a real vector, J constant and in range.
+  bool gather_vec(ValueId v, int64_t N, ValueId* r, std::vector<int>* J) const {
+    const uint32_t d = def(v);
+    if (d == ir::kNone || len(v) != N || uses_[v.v] != 1) return false;
+    const ir::Op& op = m_.ops[d];
+    if (op.kind != OpKind::Gather || op.law != 0 || op.n_in != 2) return false;
+    const ValueId c = m_.in(op, 0), idx = m_.in(op, 1);
+    if (m_.type(c).rank != 1 || m_.type(c).elem != Elem::F64 || len(c) < 1 ||
+        m_.type(idx).elem != Elem::I32 || len(idx) != N)
+      return false;
+    const uint32_t id = def(idx);
+    if (id == ir::kNone || m_.ops[id].kind != OpKind::Const) return false;
+    const double* at = m_.pool.data() + m_.ops[id].aux;
+    J->resize((size_t)N);
+    for (int64_t t = 0; t < N; ++t) {
+      const double x = at[t];
+      if (!(x >= 0) || x >= (double)len(c) || x != std::trunc(x)) return false;
+      (*J)[(size_t)t] = (int)x;
+    }
+    *r = c;
+    return true;
+  }
+  // A term Gather(r, J) (* Z), Z real of length N or 1.
+  bool vterm(const Node& n, int64_t N, IrPeel* P, int k) const {
+    const ValueId a = n.kind == Node::Prod ? n.a : n.v;
+    const ValueId b = n.kind == Node::Prod ? n.b : ValueId{};
+    if (n.kind == Node::Sum) return false;
+    for (int s = 0; s < 2; ++s) {
+      const ValueId g = s ? b : a, z = s ? a : b;
+      if (g.v == ir::kNone || !gather_vec(g, N, &P->r[k], &P->J[k])) continue;
+      if (z.v == ir::kNone) {
+        P->Z[k] = ValueId{};
+        return true;
+      }
+      if (m_.type(z).elem == Elem::F64 && (len(z) == N || len(z) == 1)) {
+        P->Z[k] = z;
+        return true;
+      }
+    }
+    return false;
+  }
+  // A base: a leaf, or the Add of two leaves that are not gathers (brms's
+  // rep_vector(0, N) + Intercept when lowering writes it as a Binary Add).
+  bool vbase(const std::vector<Node>& nodes, const Node& n, int64_t N) const {
+    const auto leaf = [&](const Node& x) {
+      return x.kind == Node::Leaf && m_.type(x.v).elem == Elem::F64 &&
+             (len(x.v) == N || len(x.v) == 1);
+    };
+    if (leaf(n)) return true;
+    if (n.kind != Node::Sum || len(n.v) != N) return false;
+    for (int k : {n.lhs, n.rhs}) {
+      const Node& x = nodes[(size_t)k];
+      const uint32_t d = def(x.v);
+      if (!leaf(x) || (d != ir::kNone && m_.ops[d].kind == OpKind::Gather))
+        return false;
+    }
+    return true;
+  }
+  bool peel_vector(ValueId alpha, int64_t N, IrPeel* P) const {
+    if (len(alpha) != N || uses_[alpha.v] != 1) return false;
+    std::vector<Node> nodes;
+    const int root = parse_vec(alpha, N, &nodes);
+    const Node& rt = nodes[(size_t)root];
+    if (rt.kind != Node::Sum) return false;
+    IrPeel Q;
+    for (int s = 0; s < 2; ++s) {
+      const Node& x = nodes[(size_t)(s ? rt.rhs : rt.lhs)];
+      const Node& t = nodes[(size_t)(s ? rt.lhs : rt.rhs)];
+      Q = IrPeel{};
+      if (vbase(nodes, x, N)) {
+        Q.base = x.v;
+        // B + T1, or B + (T1 + T2).
+        if (vterm(t, N, &Q, 0)) {
+          Q.n_gathers = 1;
+        } else if (t.kind == Node::Sum &&
+                   vterm(nodes[(size_t)t.lhs], N, &Q, 0) &&
+                   vterm(nodes[(size_t)t.rhs], N, &Q, 1)) {
+          Q.n_gathers = 2;
+          Q.grouped = true;
+        }
+      } else if (x.kind == Node::Sum && vterm(t, N, &Q, 1)) {
+        // (B + T1) + T2.
+        for (int u = 0; u < 2 && Q.n_gathers == 0; ++u) {
+          const Node& xm = nodes[(size_t)(u ? x.rhs : x.lhs)];
+          const Node& xt = nodes[(size_t)(u ? x.lhs : x.rhs)];
+          if (vbase(nodes, xm, N) && vterm(xt, N, &Q, 0)) {
+            Q.base = xm.v;
+            Q.n_gathers = 2;
+          }
+        }
+      }
+      if (Q.n_gathers > 0) {
+        *P = std::move(Q);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A base of length N that is one OP_ADD or Add of a vector and a scalar,
+  // read nowhere else: the fused kernel adds the scalar as its `a` role,
+  // (base[n] + a) + terms, the same additions as before. brms writes this
+  // base as rep_vector(0.0, N) + Intercept.
+  void peel_scalar_add(int64_t N, IrPeel* P) const {
+    const ValueId v = P->base;
+    const uint32_t d = def(v);
+    if (d == ir::kNone || len(v) != N || uses_[v.v] != 1) return;
+    const ir::Op& op = m_.ops[d];
+    if (op.n_in != 2 || op.n_out != 1 || op.n_regions != 0) return;
+    if (op.kind == OpKind::CallKernel) {
+      if ((KernelCall)op.sub != KernelCall::Forward) return;
+      const KernelSite& s = m_.sites[op.aux];
+      if (s.opcode != OP_ADD || s.variant != 0 || s.udata != nullptr ||
+          s.stateful || s.dyn_lengths != 0)
+        return;
+    } else if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::Add ||
+               op.law != 0) {
+      return;
+    }
+    for (int k = 0; k < 2; ++k) {
+      const ValueId x = m_.in(op, k), y = m_.in(op, 1 - k);
+      if (len(x) == N && len(y) == 1 && m_.type(x).elem == Elem::F64 &&
+          m_.type(y).elem == Elem::F64) {
+        P->base = x;
+        P->a = y;
+        P->base_op = d;
+        return;
+      }
+    }
+  }
+
   bool fuse_one(uint32_t oi);
   bool emit_loop_form(uint32_t glm_oi, const IrPeel& P, GlmFamily family,
                       const GlmArgs& A, const GlmLayout& layout,
@@ -974,10 +1152,11 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
 #endif
 
   IrPeel P;
-  if (!peel_loop(alpha, N, &P)) {
+  if (!peel_loop(alpha, N, &P) && !peel_vector(alpha, N, &P)) {
     P = IrPeel{};
     P.base = alpha;
   }
+  if (opt_.form != FusedGlmForm::Loop) peel_scalar_add(N, &P);
   if (opt_.form == FusedGlmForm::Loop &&
       emit_loop_form(oi, P, family, A, layout, mode)) {
     if (opt_.diagnostics)
@@ -993,6 +1172,7 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   ValueId role[kFusedGlmRoles];
   if (A.y >= 0) role[kRoleY] = m_.in(glm, A.y);
   if (A.aux >= 0) role[kRoleAux] = m_.in(glm, A.aux);
+  if (P.a.v != ir::kNone) role[kRoleA] = P.a;
   for (int k = 0; k < P.n_gathers; ++k) {
     role[k ? kRoleR2 : kRoleR1] = P.r[k];
     role[k ? kRoleZ2 : kRoleZ1] = P.Z[k];
@@ -1072,6 +1252,10 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   m_.regions[tmp].ops.clear();
   splice(m_, op_region_[oi], oi, with);
   if (P.loop != ir::kNone) splice(m_, op_region_[P.loop], P.loop, {});
+  // The add that `a` was peeled from has no reader left. Adding a scalar to
+  // a vector of fixed length cannot throw, so dead code removal may drop
+  // it, as it drops the rest of the old alpha.
+  if (P.base_op != ir::kNone) m_.ops[P.base_op].flags &= ~ir::kMayThrow;
   if (opt_.diagnostics)
     std::fprintf(stderr,
                  "[fused_glm] stanlir kernel family=%s gathers=%d N=%lld "
@@ -1176,6 +1360,10 @@ bool IrGlmFuser::emit_loop_form(uint32_t glm_oi, const IrPeel& P,
   splice(m_, r, ta, with);
   splice(m_, r, glm_oi, {});
   if (P.loop != ir::kNone) splice(m_, op_region_[P.loop], P.loop, {});
+  // The add that `a` was peeled from has no reader left. Adding a scalar to
+  // a vector of fixed length cannot throw, so dead code removal may drop
+  // it, as it drops the rest of the old alpha.
+  if (P.base_op != ir::kNone) m_.ops[P.base_op].flags &= ~ir::kMayThrow;
   return true;
 }
 

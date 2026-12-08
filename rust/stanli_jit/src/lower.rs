@@ -182,6 +182,7 @@ mod adj {
     pub const BINARY_RULE: u16 = 10;
     pub const TERNARY_RULE: u16 = 11;
     pub const REDUCE_RULE: u16 = 12;
+    pub const DOT_RULE: u16 = 13;
 }
 
 // TernaryOp.
@@ -541,6 +542,8 @@ struct Sigs {
     special_pb: SigRef,
     reduce_value: SigRef,
     reduce_pb: SigRef,
+    dot_value: SigRef,
+    dot_pb: SigRef,
     /// A chunk: `(frame, code_base) -> status`.
     chunk: SigRef,
 }
@@ -612,6 +615,8 @@ fn build(
             special_pb: b.import_signature(mk_void(&[I32, F64, F64, F64, F64, F64, PTR])),
             reduce_value: b.import_signature(mk(&[PTR, I32, I32, I32, PTR, I64, PTR], I32)),
             reduce_pb: b.import_signature(mk_void(&[I32, PTR, I64, F64, F64, PTR])),
+            dot_value: b.import_signature(mk(&[PTR, PTR, I64, I32], F64)),
+            dot_pb: b.import_signature(mk_void(&[PTR, PTR, I64, F64])),
             chunk: b.import_signature(mk(&[PTR, PTR], I32)),
         };
         let entry = b.create_block();
@@ -791,7 +796,11 @@ fn passes_pointers(m: &Module, o: &Op) -> bool {
     match o.kind {
         op::CALL_KERNEL | op::RNG | op::REJECT | op::FATAL_ERROR | op::PRINT => true,
         op::REDUCE => o.n_in >= 1 && reduce_callout(o, m.ty(m.input(o, 0)).len),
-        op::ADJ_ACCUM => o.sub == adj::REDUCE_RULE && o.aux == REDUCE_LOG_SUM_EXP as u32,
+        op::ADJ_ACCUM => {
+            (o.sub == adj::REDUCE_RULE && o.aux == REDUCE_LOG_SUM_EXP as u32)
+                || o.sub == adj::DOT_RULE
+        }
+        op::DOT_RUN => true,
         _ => false,
     }
 }
@@ -1911,6 +1920,13 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(start)
     }
 
+    /// Pointer to element `start` of value `v`.
+    fn run_ptr(&mut self, v: u32, start: Value) -> Value {
+        let p = self.vptr(v);
+        let sh = self.b.ins().ishl_imm_s(start, 3);
+        self.b.ins().iadd(p, sh)
+    }
+
     /// `start + i`, element `i` of a run.
     fn run_index(&mut self, start: Value, i: Ix) -> Value {
         match i {
@@ -2846,6 +2862,33 @@ impl<'a, 'b> Lower<'a, 'b> {
                     l.b.ins().jump(l.fail, &[]);
                     Ok(())
                 })?;
+            }
+            op::DOT_RUN => {
+                // The interpreter's dot_value on the two runs, checked as
+                // run Gathers check them, a's first. `plan` pins a and b.
+                need(4, 1)?;
+                let (a, ia, bv, ib) = (
+                    self.m.input(o, 0),
+                    self.m.input(o, 1),
+                    self.m.input(o, 2),
+                    self.m.input(o, 3),
+                );
+                if self.len(ia) != 1 || self.len(ib) != 1 {
+                    return bad(oi, o, "a run takes one start");
+                }
+                let n = o.aux as i64;
+                let (iam, ibm) = (self.vm(ia), self.vm(ib));
+                let sa = self.run_start(iam, n, self.len(a))?;
+                let sb = self.run_start(ibm, n, self.len(bv))?;
+                let ap = self.run_ptr(a, sa);
+                let bp = self.run_ptr(bv, sb);
+                let f = self.fn_ptr(fns::DOT_VALUE);
+                let nv = self.iconst(n);
+                let var = self.b.ins().iconst(I32, o.sub as i64);
+                let c = self.b.ins().call_indirect(self.sigs.dot_value, f, &[ap, bp, nv, var]);
+                let r = self.b.inst_results(c)[0];
+                let ym = self.vm(self.m.output(o, 0));
+                self.st(ym, Ix::C(0), r);
             }
             op::TAPE_PUSH_F64 => {
                 for k in 0..o.n_in as usize {
@@ -4762,6 +4805,33 @@ impl<'a, 'b> Lower<'a, 'b> {
                     }
                     Ok(())
                 })?;
+            }
+            adj::DOT_RULE => {
+                // dot_pullback into each active side's cell at its run; the
+                // Fwd checked both runs. `plan` pins the cells and values.
+                need(7)?;
+                let n = o.aux as i64;
+                let tm = self.vm(self.m.input(o, 6));
+                let t = self.ld(tm, Ix::C(0));
+                for (bit, dst, start, other, other_start) in [(1u8, 0, 3, 4, 5), (2u8, 1, 5, 2, 3)] {
+                    if o.law & bit == 0 {
+                        continue;
+                    }
+                    let dst = self.m.input(o, dst);
+                    let sm = self.vm(self.m.input(o, start));
+                    let sv = self.ld(sm, Ix::C(0));
+                    let s0 = self.as_i64(sv);
+                    let om = self.vm(self.m.input(o, other_start));
+                    let ov = self.ld(om, Ix::C(0));
+                    let s1 = self.as_i64(ov);
+                    let cp = self.cell_ptr(oi, o, dst)?;
+                    let sh = self.b.ins().ishl_imm_s(s0, 3);
+                    let cp = self.b.ins().iadd(cp, sh);
+                    let xp = self.run_ptr(self.m.input(o, other), s1);
+                    let f = self.fn_ptr(fns::DOT_PULLBACK);
+                    let nv = self.iconst(n);
+                    self.b.ins().call_indirect(self.sigs.dot_pb, f, &[cp, xp, nv, t]);
+                }
             }
             adj::REDUCE_RULE => {
                 need(4)?;

@@ -4,6 +4,7 @@
 // Shape dispatch is runtime: len==1 broadcasts.
 #include <stanli/builtin_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
+#include <stanli/stanlir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
@@ -361,14 +362,8 @@ void dot_fwd(KernelCtx& ctx) {
     ctx.out.data[0] = sum;
     return;
   }
-  if (ctx.variant == kDotEigen) {
-    const int64_t n = ctx.in[0].len;
-    ctx.out.data[0] =
-        Eigen::Map<const Eigen::VectorXd>(ctx.in[0].data, n)
-            .dot(Eigen::Map<const Eigen::VectorXd>(ctx.in[1].data, n));
-    return;
-  }
-  ctx.out.data[0] = (in_a(ctx, 0) * in_a(ctx, 1)).sum();
+  ctx.out.data[0] =
+      ir::dot_value(ctx.in[0].data, ctx.in[1].data, ctx.in[0].len, ctx.variant);
 }
 void dot_bwd(KernelCtx& ctx) {
   if (ctx.variant == 1) {
@@ -992,5 +987,17 @@ void register_eltwise_kernels() {
   register_kernel(OP_REP_VEC_DYNAMIC,
                   Kernel{repv_dynamic_fwd, repv_dynamic_bwd, nullptr});
 }
+
+namespace ir {
+
+double dot_value(const double* a, const double* b, int64_t n,
+                 uint32_t variant) noexcept {
+  if (variant == kDotEigen)
+    return Eigen::Map<const Eigen::VectorXd>(a, n).dot(
+        Eigen::Map<const Eigen::VectorXd>(b, n));
+  return (CMapA(a, n) * CMapA(b, n)).sum();
+}
+
+}  // namespace ir
 
 }  // namespace stanli

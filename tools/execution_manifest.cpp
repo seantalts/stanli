@@ -62,7 +62,8 @@ constexpr const char* kOpKindNames[] = {
     "Yield",        "TargetAdd",   "Reject",      "FatalError",  "Print",
     "Rng",          "TapePushF64", "TapePopF64",  "TapePushBit", "TapePopBit",
     "TapePushTrip", "TapePopTrip", "TapeReadF64", "TapeReadBit", "TapeReadTrip",
-    "AdjAccum",     "AdjZero",     "AdjRead",     "Copy",        "CheckIndex"};
+    "AdjAccum",     "AdjZero",     "AdjRead",     "Copy",        "CheckIndex",
+    "DotRun"};
 static_assert(std::size(kOpKindNames) == (size_t)stanli::ir::OpKind::Count_,
               "kOpKindNames must name every OpKind");
 

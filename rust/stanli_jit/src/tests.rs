@@ -1197,7 +1197,7 @@ fn abi_matches_the_header() {
         "} stanli_jit_fn_id;",
         "STANLI_JIT_FN_",
     );
-    let want: [(&str, u32); 43] = [
+    let want: [(&str, u32); 45] = [
         ("CALL_KERNEL", fns::CALL_KERNEL),
         ("TAPE_GROW", fns::TAPE_GROW),
         ("REJECT", fns::REJECT),
@@ -1240,6 +1240,8 @@ fn abi_matches_the_header() {
         ("BINARY_PULLBACK", fns::BINARY_PULLBACK),
         ("REDUCE_VALUE", fns::REDUCE_VALUE),
         ("REDUCE_PULLBACK", fns::REDUCE_PULLBACK),
+        ("DOT_VALUE", fns::DOT_VALUE),
+        ("DOT_PULLBACK", fns::DOT_PULLBACK),
         ("COUNT", fns::COUNT),
     ];
     assert_eq!(ids.len(), want.len());

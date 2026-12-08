@@ -3596,8 +3596,7 @@ ValueId Lowerer::slice_position_shift(const std::string& name,
   ValueId shift;
   for (size_t k = 0; k < runtime.size(); ++k) {
     if (!runtime[k].v.valid()) continue;
-    ValueId term =
-        b_.binary(BinaryOp::ISub, runtime[k].v, b_.constant_i32(1));
+    ValueId term = b_.binary(BinaryOp::ISub, runtime[k].v, b_.constant_i32(1));
     if (slice_position_axis(slice, k) == 2 && rows != 1)
       term = b_.binary(BinaryOp::IMul, term, b_.constant_i32((int32_t)rows));
     shift = shift.valid() ? b_.binary(BinaryOp::IAdd, shift, term) : term;
@@ -3647,17 +3646,16 @@ Val Lowerer::gather(const Val& base, const Selection& sel) {
     return r;
   }
   // Consecutive cells from a runtime start: one run, not an index each.
-  bool run = sel.shift.valid() && !sel.cell_shift.valid() &&
-             sel.offsets.size() > 1;
+  bool run =
+      sel.shift.valid() && !sel.cell_shift.valid() && sel.offsets.size() > 1;
   for (size_t k = 1; run && k < sel.offsets.size(); ++k)
     run = sel.offsets[k] == sel.offsets[0] + (int64_t)k;
   if (run) {
     ValueId start = sel.shift;
     if (sel.offsets[0] != 0)
-      start = b_.binary(BinaryOp::IAdd, b_.constant_i32((int32_t)sel.offsets[0]),
-                        sel.shift);
-    r.v = b_.gather_run(materialize(base), start,
-                        (int32_t)sel.offsets.size());
+      start = b_.binary(BinaryOp::IAdd,
+                        b_.constant_i32((int32_t)sel.offsets[0]), sel.shift);
+    r.v = b_.gather_run(materialize(base), start, (int32_t)sel.offsets.size());
     return r;
   }
   r.v = b_.gather(materialize(base), offset_vector(sel));
@@ -5899,8 +5897,8 @@ Val Lowerer::call(const mir::Expr& e) {
             // precede.
             refuse_unknown_int(e.name + ": extents with a runtime position");
           }
-          shift = slice_position_shift(e.name, slice->slice, a, indexes,
-                                       runtime);
+          shift =
+              slice_position_shift(e.name, slice->slice, a, indexes, runtime);
         }
       }
     } catch (const Refuse&) {
@@ -7189,15 +7187,22 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   }
   run_stanlir_passes(m, fn, opt);
   stage("stanlir_passes");
-  if (forward_only) return;
+  if (forward_only) {
+    pass_fuse_run_dots(m, fn, false);
+    stage("fuse_run_dots");
+    return;
+  }
+  // Collapse goes first: it evaluates a density once per distinct row and
+  // only takes a term when that pays, and it does not read the fused GLM
+  // kernel. The GLM fusion then takes the terms that collapse left.
+  if (passes.fast_math && !passes.strict) {
+    pass_collapse(m, fn);
+    stage("collapse");
+  }
   const FuseGlmOptions glm = fuse_glm_options_from_env();
   if (glm.enabled && !passes.strict) {
     pass_fuse_glm_gather(m, fn, glm);
     stage("fuse_glm_gather");
-  }
-  if (passes.fast_math && !passes.strict) {
-    pass_collapse(m, fn);
-    stage("collapse");
   }
   if (passes.vectorize_for_interp) {
     pass_vectorize_for_interp(m, fn);
@@ -7207,6 +7212,8 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     pass_fuse_fma(m, fn, true);
     stage("fuse_fma");
   }
+  pass_fuse_run_dots(m, fn, true);
+  stage("fuse_run_dots");
 }
 
 LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,

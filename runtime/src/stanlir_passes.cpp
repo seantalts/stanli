@@ -22,6 +22,7 @@
 // rewrites for parameter-dependent F64 values; Default and Fast allow them.
 #include <stanli/dense_blas.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/packet_unary.hpp>
 #include <stanli/stanlir_passes.hpp>
 
 #include <algorithm>
@@ -3667,6 +3668,201 @@ int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
   }
   if (unrolled) pass_dce_and_cleanup(m, fn_idx, stats);
   return unrolled;
+}
+
+// ---------------------------------------------------------------------------
+// Dot products of runs
+
+int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
+                       PassStats* stats) {
+  const FunctionRole role = m.functions.at(fn_idx).role;
+  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
+      role == FunctionRole::Jvp)
+    return 0;
+  const FnInfo I = analyze(m, fn_idx);
+  // Whether region r runs more than once per call: it or an ancestor is a
+  // loop body.
+  auto repeated = [&](uint32_t r) {
+    for (int guard = 0; r != kNone && guard < 1 << 20; ++guard) {
+      const uint32_t owner = I.region_owner[r];
+      if (owner != kNone && is_loop(m.ops[owner].kind)) return true;
+      r = I.region_parent[r];
+    }
+    return false;
+  };
+  // A value that the Bwd may read where the Fwd left it: a parameter, or an
+  // Arg or Const defined once per call. Nothing overwrites these.
+  auto immutable = [&](ValueId v) {
+    if (v.v < I.is_param.size() && I.is_param[v.v]) return true;
+    const uint32_t d = I.def(v);
+    if (d == kNone || repeated(I.op_region[d])) return false;
+    return m.ops[d].kind == OpKind::Arg || m.ops[d].kind == OpKind::Const;
+  };
+  struct Side {
+    ValueId v, base, start;
+    uint32_t gather = kNone;  // the Gather that goes
+    int32_t offset = 0;       // added to start (a constant run)
+  };
+  // The run that a Gather `g` of n elements reads, as (base, start,
+  // offset): a run Gather; or a Gather at constant ascending contiguous
+  // indices c0, c0 + 1, .. that are in range (it cannot throw), of a run
+  // Gather that stays (so its check runs) or cannot throw, or of any value.
+  auto run_of = [&](uint32_t g, int64_t n, ValueId* base, ValueId* start,
+                    int32_t* offset) {
+    const Op& gop = m.ops[g];
+    if (gop.kind != OpKind::Gather || gop.n_in != 2 || gop.n_out != 1)
+      return false;
+    const ValueId x = m.in(gop, 0), idx = m.in(gop, 1);
+    if (!f64(m, x) || m.type(x).size_class != SizeClass::Static) return false;
+    if (gop.law & kGatherRun) {
+      if (m.type(idx).elem != Elem::I32 || len(m, idx) != 1) return false;
+      *base = x;
+      *start = idx;
+      *offset = 0;
+      return true;
+    }
+    if (gop.law != 0 || (gop.flags & kMayThrow) || len(m, idx) != n || n < 1 ||
+        m.type(idx).elem != Elem::I32)
+      return false;
+    const double* c = const_data(m, I, idx);
+    if (!c || !(c[0] >= 0) || c[0] + (double)n > (double)len(m, x))
+      return false;
+    for (int64_t k = 0; k < n; ++k)
+      if (c[k] != c[0] + (double)k) return false;
+    *base = x;
+    *start = ValueId{};
+    *offset = (int32_t)c[0];
+    // Through a run Gather of x: its base, at its start plus c0.
+    const uint32_t inner = I.def(x);
+    if (inner == kNone) return true;
+    const Op& iop = m.ops[inner];
+    if (iop.kind != OpKind::Gather || !(iop.law & kGatherRun) ||
+        iop.n_in != 2 || iop.n_out != 1 ||
+        ((iop.flags & kMayThrow) && I.n_uses(x) == 1))
+      return true;
+    const ValueId ib = m.in(iop, 0), is = m.in(iop, 1);
+    if (!f64(m, ib) || m.type(ib).size_class != SizeClass::Static ||
+        m.type(is).elem != Elem::I32 || len(m, is) != 1)
+      return true;
+    *base = ib;
+    *start = is;
+    return true;
+  };
+  std::unordered_map<uint32_t, vector<uint32_t>> before;  // op -> new ops
+  vector<uint8_t> drop(m.ops.size(), 0);
+  int fused = 0;
+  for (uint32_t oi : I.ops) {
+    const Op op = m.ops[oi];
+    if (op.kind != OpKind::CallKernel ||
+        op.sub != (uint16_t)KernelCall::Forward || op.n_in != 2 ||
+        op.n_out != 1 || op.n_regions != 0)
+      continue;
+    const KernelSite& site = m.sites[op.aux];
+    if (site.opcode != OP_DOT ||
+        (site.variant != 0 && site.variant != kDotEigen) ||
+        site.udata != nullptr || site.stateful || site.dyn_lengths != 0 ||
+        site.scratch_len != 0)
+      continue;
+    const ValueId y = m.out(op, 0);
+    const int64_t n = len(m, m.in(op, 0));
+    if (len(m, y) != 1 || !f64(m, y) || len(m, m.in(op, 1)) != n ||
+        n > (int64_t)UINT32_MAX)
+      continue;
+    const uint32_t r = I.op_region[oi];
+    Side side[2];
+    bool ok = true, any = false;
+    for (int k = 0; k < 2 && ok; ++k) {
+      Side& sd = side[k];
+      sd.v = m.in(op, k);
+      sd.base = sd.v;
+      const Type& t = m.type(sd.v);
+      if (t.elem != Elem::F64 || t.size_class != SizeClass::Static) ok = false;
+      const uint32_t g = I.def(sd.v);
+      if (!ok || g == kNone || I.n_uses(sd.v) != 1 || I.op_region[g] != r ||
+          I.op_pos[g] >= I.op_pos[oi])
+        continue;
+      ValueId base, start;
+      int32_t offset = 0;
+      if (!run_of(g, n, &base, &start, &offset)) continue;
+      // The Bwd reads this side's elements when the other side takes an
+      // adjoint; it may then read them in the base only if nothing
+      // overwrites the base. Otherwise the run stays copied, as before.
+      if (gradient && I.act(m.in(op, 1 - k)) && !immutable(base)) continue;
+      sd.base = base;
+      sd.start = start;
+      sd.offset = offset;
+      sd.gather = g;
+      any = true;
+    }
+    if (!ok || !any) continue;
+    // The runs' checks move to the dot: nothing that may throw or has an
+    // effect may lie between the first of them and the dot.
+    uint32_t first = I.op_pos[oi];
+    for (const Side& sd : side)
+      if (sd.gather != kNone) first = std::min(first, I.op_pos[sd.gather]);
+    const vector<uint32_t>& rops = m.regions[r].ops;
+    for (uint32_t pos = first; pos < I.op_pos[oi] && ok; ++pos) {
+      const uint32_t q = rops[pos];
+      if (q == side[0].gather || q == side[1].gather) continue;
+      const Op& qo = m.ops[q];
+      if ((qo.flags & (kEffect | kMayThrow)) || qo.n_regions != 0) ok = false;
+    }
+    if (!ok) continue;
+    // a is the run checked first, as the Gathers ran.
+    if (side[1].gather != kNone &&
+        (side[0].gather == kNone ||
+         I.op_pos[side[1].gather] < I.op_pos[side[0].gather]))
+      std::swap(side[0], side[1]);
+    uint8_t flags = 0;
+    for (Side& sd : side) {
+      if (sd.gather != kNone) {
+        flags |= (uint8_t)(m.ops[sd.gather].flags & kMayThrow);
+        drop[sd.gather] = 1;
+      }
+      if (sd.start.valid() && sd.offset == 0) continue;
+      const double at = (double)sd.offset;
+      const auto c = new_const(m, Type::scalar(Elem::I32), &at);
+      before[oi].push_back(c.first);
+      if (!sd.start.valid()) {
+        sd.start = c.second;
+        continue;
+      }
+      // The run of a run: the inner start plus the offset, which the inner
+      // Gather's check keeps in int range.
+      const ValueId sum = add_value(m, Type::scalar(Elem::I32));
+      before[oi].push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                                  {sd.start, c.second}, {sum}));
+      sd.start = sum;
+    }
+    Op& rw = m.ops[oi];
+    rw.kind = OpKind::DotRun;
+    rw.sub = site.variant;
+    rw.law = 0;
+    rw.flags = flags;
+    rw.aux = (uint32_t)n;
+    set_ins(m, oi, {side[0].base, side[0].start, side[1].base, side[1].start});
+    ++fused;
+  }
+  if (!fused) return 0;
+  drop.resize(m.ops.size(), 0);
+  drop_ops(m, fn_idx, drop);
+  if (!before.empty()) {
+    vector<uint32_t> regions;
+    walk_regions(m, m.functions[fn_idx].body,
+                 [&](uint32_t r) { regions.push_back(r); });
+    for (uint32_t r : regions) {
+      vector<uint32_t> ops;
+      for (uint32_t oi : m.regions[r].ops) {
+        const auto it = before.find(oi);
+        if (it != before.end())
+          ops.insert(ops.end(), it->second.begin(), it->second.end());
+        ops.push_back(oi);
+      }
+      m.regions[r].ops = std::move(ops);
+    }
+  }
+  if (stats) stats->dots_fused += fused;
+  return fused;
 }
 
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,

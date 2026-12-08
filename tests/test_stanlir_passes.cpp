@@ -13,6 +13,8 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/packet_unary.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 
 #include <cmath>
@@ -163,12 +165,30 @@ struct Compiled {
   std::string sink;
 };
 
-std::unique_ptr<Compiled> compile(const Prog& p) {
+// With `native`, the runner runs generated code (when the JIT is built and
+// can compile the module; *native_ran says whether it did).
+std::unique_ptr<Compiled> compile(const Prog& p, bool native = false,
+                                  bool* native_ran = nullptr) {
   auto c = std::make_unique<Compiled>();
   c->m = std::make_unique<Module>(p.m);
   c->ad = build_reverse_ad(*c->m, p.fn);
   c->r = std::make_unique<InterpRunner>(*c->m, c->ad, p.fn);
   c->r->set_print_sink(&c->sink);
+  if (native_ran) *native_ran = false;
+  if (native && jit_available()) {
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = c->ad.fwd_fn;
+    e.bwd = c->ad.bwd_fn;
+    auto code = JitRunner::compile(*c->m, e, policy, "test");
+    if (code && code->compiled()) {
+      c->r->set_jit(code);
+      if (native_ran) *native_ran = true;
+    } else if (code) {
+      std::printf("note: JIT fallback: %s\n", code->fallback().c_str());
+    }
+  }
   return c;
 }
 
@@ -231,9 +251,12 @@ void expect_match(const std::string& what, double got, double want,
 void check_parity(const std::string& name, const Prog& before,
                   const Prog& after,
                   const std::vector<std::vector<double>>& points,
-                  double rtol = 0.0) {
+                  double rtol = 0.0, bool native = false) {
   auto a = compile(before);
-  auto b = compile(after);
+  bool ran = false;
+  auto b = compile(after, native, &ran);
+  if (native && jit_available())
+    expect_true(name + " runs generated code", ran);
   for (size_t p = 0; p < points.size(); ++p) {
     const std::string at = name + " point " + std::to_string(p);
     const Outcome want = evaluate(*a, points[p]);
@@ -1051,6 +1074,118 @@ void test_fuse_fma_modes() {
 }
 
 // ---------------------------------------------------------------------------
+// Dot products of runs
+
+// target += dot(theta[sa:sa+n], d[sb:sb+n]) and friends, for runtime starts
+// read from data (sa odd and even) and lengths 1..9 and 17.
+Prog run_dot_program(int64_t n, int32_t sa, int32_t sb, uint8_t variant,
+                     int case_kind) {
+  const int64_t len = 40;
+  std::vector<double> data((size_t)len);
+  for (int64_t k = 0; k < len; ++k)
+    data[(size_t)k] = std::sin(0.7 * (double)k + 0.3) * 1e3 + (double)k / 7;
+  data.push_back((double)sa);
+  data.push_back((double)sb);
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::vec((int32_t)len));
+        const ValueId d = b.data(Type::vec((int32_t)len), 0);
+        const ValueId ia = b.data(Type::scalar(Elem::I32), len);
+        const ValueId ib = b.data(Type::scalar(Elem::I32), len + 1);
+        KernelSite site;
+        if (!bind_kernel_site(OP_DOT, variant, {n, n}, 1, {}, nullptr, &site))
+          throw std::logic_error("no OP_DOT kernel");
+        const uint32_t s = b.add_site(site);
+        auto dot = [&](ValueId x, ValueId y) {
+          return b.call_kernel(s, {x, y}, {Type::scalar()})[0];
+        };
+        // A container that no parameter or Arg is, so the Bwd cannot read it
+        // in place.
+        const ValueId scaled = mul(b, th, b.constant(1.5));
+        switch (case_kind) {
+          case 0:  // an active run and a data run: both fuse
+            b.target_add(dot(b.gather_run(th, ia, (int32_t)n),
+                             b.gather_run(d, ib, (int32_t)n)));
+            break;
+          case 1:  // two runs of a parameter, both active: both fuse
+            b.target_add(dot(b.gather_run(th, ib, (int32_t)n),
+                             b.gather_run(th, ia, (int32_t)n)));
+            break;
+          case 2:  // a run of a computed container against an active run:
+                   // the container's run is read by the Bwd, so it stays
+            b.target_add(dot(b.gather_run(scaled, ia, (int32_t)n),
+                             b.gather_run(th, ib, (int32_t)n)));
+            break;
+          case 3: {  // a run against a whole vector computed before it
+            const ValueId e =
+                b.unary(UnaryOp::Exp, b.gather_run(d, ib, (int32_t)n));
+            b.target_add(dot(b.gather_run(th, ia, (int32_t)n), e));
+            break;
+          }
+          default: {  // the same, computed after the run: the run's check
+                      // cannot move past the other run's, so nothing fuses
+            const ValueId g = b.gather_run(th, ia, (int32_t)n);
+            b.target_add(
+                dot(g, b.unary(UnaryOp::Exp, b.gather_run(d, ib, (int32_t)n))));
+            break;
+          }
+        }
+      },
+      data);
+}
+
+void test_fuse_run_dots() {
+  std::vector<double> x0(40), x1(40);
+  for (int k = 0; k < 40; ++k) {
+    x0[(size_t)k] = 0.1 * k - 1.3;
+    x1[(size_t)k] = std::cos(1.1 * k) * 1e-3 + 1e2 * (k % 3);
+  }
+  const std::vector<std::vector<double>> pts = {x0, x1};
+  for (uint8_t variant : {uint8_t{0}, kDotEigen})
+    for (int kind = 0; kind < 5; ++kind)
+      for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 17})
+        for (int32_t sa : {0, 1, 2, 3, 5}) {
+          const int32_t sb = (int32_t)(40 - n - sa % 3);
+          const std::string tag = "run dot v" + std::to_string(variant) +
+                                  " case " + std::to_string(kind) + " n" +
+                                  std::to_string(n) + " sa" +
+                                  std::to_string(sa);
+          const Prog before = run_dot_program(n, sa, sb, variant, kind);
+          Prog p = before;
+          PassStats st;
+          const int fused = pass_fuse_run_dots(p.m, p.fn, true, &st);
+          const int want = kind == 4 ? 0 : 1;
+          expect_count(tag + " fused", fused, want);
+          expect_count(tag + " dots_fused", st.dots_fused, want);
+          expect_count(tag + " DotRun", count(p, OpKind::DotRun), want);
+          // Case 2 keeps the computed container's run, cases 3 and 4 the
+          // data run under exp; the rest fuse every run.
+          expect_count(tag + " Gathers left", count(p, OpKind::Gather),
+                       kind == 4   ? 2
+                       : kind >= 2 ? 1
+                                   : 0);
+          check_parity(tag, before, p, pts);
+          check_parity(tag + " native", before, p, pts, 0.0, true);
+        }
+  // A run past the end throws the Gather's error, from the dot.
+  for (int kind : {0, 1}) {
+    const Prog before = run_dot_program(5, 37, 2, 0, kind);
+    Prog p = before;
+    expect_count("run dot out of range fused",
+                 pass_fuse_run_dots(p.m, p.fn, true), 1);
+    check_parity("run dot out of range", before, p, pts);
+    check_parity("run dot out of range native", before, p, pts, 0.0, true);
+  }
+  // Without a gradient, the computed container's run fuses too.
+  {
+    Prog p = run_dot_program(4, 3, 7, 0, 2);
+    expect_count("run dot values only", pass_fuse_run_dots(p.m, p.fn, false),
+                 1);
+    expect_count("run dot values only Gathers", count(p, OpKind::Gather), 0);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // DCE and control folding
 
 void test_dce_constant_if_zero_for_dead_carried() {
@@ -1621,6 +1756,7 @@ int main() {
       {"full_pipeline_complex_model", test_full_pipeline_complex_model},
       {"loop_data_tables", test_loop_data_tables},
       {"loop_compaction", test_loop_compaction},
+      {"fuse_run_dots", test_fuse_run_dots},
   };
   for (const auto& c : cases) {
     const int before = failures;

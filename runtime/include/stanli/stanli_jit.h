@@ -220,6 +220,10 @@ typedef enum stanli_jit_fn_id {
   STANLI_JIT_FN_BINARY_PULLBACK, /* stanli_jit_binary_pullback_fn */
   STANLI_JIT_FN_REDUCE_VALUE,    /* stanli_jit_reduce_value_fn */
   STANLI_JIT_FN_REDUCE_PULLBACK, /* stanli_jit_reduce_pullback_fn */
+  /* OpKind::DotRun's value and one side of its pullback (AdjMode::DotRule):
+   * the interpreter's dot_value and dot_pullback. */
+  STANLI_JIT_FN_DOT_VALUE,    /* stanli_jit_dot_value_fn */
+  STANLI_JIT_FN_DOT_PULLBACK, /* stanli_jit_dot_pullback_fn */
   STANLI_JIT_FN_COUNT
 } stanli_jit_fn_id;
 
@@ -310,6 +314,12 @@ typedef void (*stanli_jit_reduce_pullback_fn)(uint32_t op, const double* x,
                                               int64_t n, double y, double seed,
                                               double* adj);
 typedef double (*stanli_jit_binary_fn)(double x, double y);
+/* OP_DOT's value for a[0, n) and b[0, n) and its variant. */
+typedef double (*stanli_jit_dot_value_fn)(const double* a, const double* b,
+                                          int64_t n, uint32_t variant);
+/* adj[k] += 0.0 + seed * x[k] for k in [0, n). */
+typedef void (*stanli_jit_dot_pullback_fn)(double* adj, const double* x,
+                                           int64_t n, double seed);
 
 /* Compiles an SLR1 buffer. Returns a STANLI_JIT_* status and writes a
  * NUL-terminated message into err (when err_len > 0) on failure. */

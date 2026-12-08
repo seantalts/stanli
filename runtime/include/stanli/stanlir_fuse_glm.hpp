@@ -204,7 +204,12 @@ FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec);
 // from constants and the index) and in range for r, and every other op of
 // the loop body must be an index check that cannot fail; the loop's result
 // must have no other reader. The loop then goes, and the fused site reads
-// its parts. A site whose alpha does not match fuses with no gathers, with
+// its parts. Alpha may also come as whole-vector ops, the form in which
+// lowering writes that loop when it lifts it: the same shapes of Add (or an
+// Fma without negation) over terms Gather(r, J) or Gather(r, J) * Z, where
+// J is a constant index vector in range for r, Z has length N or 1, and
+// every value between alpha and the leaves has no other reader. A site
+// whose alpha matches neither form fuses with no gathers, with
 // alpha as its base. The kernel form adds the terms in the fused kernel's
 // order and the loop form in build_fused_glm_module's, so neither gives the
 // GLM op's bits: neither form is for the strict tier. The loop form applies

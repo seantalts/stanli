@@ -145,6 +145,13 @@ enum class OpKind : uint16_t {
   // (i): Stan's 1-based index i must lie in [1, aux]; otherwise throws
   // std::out_of_range with Stan Math's message. No result.
   CheckIndex,
+  // (a, a_start, b, b_start) -> the dot product of the runs
+  // a[a_start, a_start + aux) and b[b_start, b_start + aux), each start an
+  // I32 that is checked as a Gather of kGatherRun checks it, a's run first.
+  // sub: OP_DOT's variant (0, or kDotEigen). The value is dot_value's on
+  // the runs, which is OP_DOT's on the gathered copies, bit for bit.
+  // pass_fuse_run_dots makes it from a run Gather and OP_DOT.
+  DotRun,
   Count_
 };
 
@@ -288,6 +295,10 @@ enum class AdjMode : uint16_t {
   TernaryRule,  // (dst_a, dst_b, dst_c, a, b, c, y, seed); aux: TernaryOp |
                 // active bits << 16..18 | kRuleNegProduct | kRuleNegAddend
   ReduceRule,   // (dst, x, y, seed); aux: ReduceOp
+  // DotRun's pullback: (dst_a, dst_b, a, a_start, b, b_start, seed); aux:
+  // the run length; law bit 0: adj[dst_a][a_start + k] += 0.0 + seed *
+  // b[b_start + k], bit 1: the same for b (dot_pullback).
+  DotRule,
   Count_
 };
 
@@ -456,6 +467,15 @@ struct KernelSite {
 
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
 bool is_table_unary(uint32_t opcode);
+
+// OP_DOT's forward value for a[0, n) and b[0, n) and its variant (0 or
+// kDotEigen); the kernel itself calls this function.
+double dot_value(const double* a, const double* b, int64_t n,
+                 uint32_t variant) noexcept;
+// One side of OP_DOT's pullback, scattered into a run: c[k] += 0.0 + seed
+// * x[k] for k in [0, n). The kernel adds seed * x[k] into a zeroed
+// adjoint, which a run scatter then adds into c; this is the same sum.
+void dot_pullback(double* c, const double* x, int64_t n, double seed) noexcept;
 
 // A KernelSite bound to the registered kernel for `opcode` and sized for
 // these input and output lengths (scratch, state, primal reads). Returns

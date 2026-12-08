@@ -375,8 +375,8 @@ ValueId Builder::gather_run(ValueId x, ValueId start, int32_t n) {
   if (m_.type(start).size() != 1)
     throw std::logic_error("StanLIR: a run gather takes one start");
   return emit1(OpKind::Gather, 0, {x, start},
-               plain(Type::vec(n), m_.type(x).elem, static_var_of({x})),
-               0, kGatherRun, kMayThrow);
+               plain(Type::vec(n), m_.type(x).elem, static_var_of({x})), 0,
+               kGatherRun, kMayThrow);
 }
 
 ValueId Builder::scatter_add(ValueId base, ValueId idx, ValueId v) {
@@ -1724,6 +1724,8 @@ bool ReverseAd::pullback(const Op& op) const {
     }
     case OpKind::TargetAdd:
       return act_in(0);
+    case OpKind::DotRun:
+      return out_act && (act_in(0) || act_in(2));
     default:
       return false;
   }
@@ -1751,6 +1753,13 @@ void ReverseAd::mark_reads(const Op& op) {
       break;
     case OpKind::Insert:
       for (int k = 1; k + 1 < op.n_in; ++k) need(m_.in(op, k));
+      break;
+    case OpKind::DotRun:
+      // The starts, and each side whose other side takes an adjoint.
+      need(m_.in(op, 1));
+      need(m_.in(op, 3));
+      if (active(m_, m_.in(op, 2))) need(m_.in(op, 0));
+      if (active(m_, m_.in(op, 0))) need(m_.in(op, 2));
       break;
     case OpKind::CallKernel: {
       const KernelSite& s = m_.sites[op.aux];
@@ -2171,6 +2180,14 @@ void ReverseAd::gen_op(uint32_t oi, ValueMap& map) {
              seed},
             op.sub);
       return;
+    case OpKind::DotRun: {
+      const bool aa = act(in(0)), ab = act(in(2));
+      accum(AdjMode::DotRule,
+            {in(0), in(2), val(in(0), ab), P(in(1)), val(in(2), aa), P(in(3)),
+             seed},
+            op.aux, (uint8_t)((aa ? 1u : 0u) | (ab ? 2u : 0u)));
+      return;
+    }
     default:
       throw std::logic_error("StanLIR: no pullback for this op");
   }

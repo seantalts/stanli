@@ -79,6 +79,7 @@ struct PassStats {
   int ops_removed = 0;
   int data_tables = 0;
   int compacted_loops = 0;
+  int dots_fused = 0;
 };
 
 // Fast: a scalar sum a + b + ... whose partial sums nothing else reads
@@ -199,6 +200,21 @@ int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
                               const PassOptions& opt, int64_t max_trips = 32,
                               int64_t max_ops = 4096,
                               PassStats* stats = nullptr);
+
+// OP_DOT (variant 0 or kDotEigen) of a run Gather (kGatherRun) that only
+// the dot reads, in the same region, becomes one DotRun that reads the run
+// in the Gather's base, so the run is never copied, saved on the tape or
+// scattered back as an adjoint. The value is the same, bit for bit, and so
+// is the gradient. Each side fuses on its own; a side that is not a run, or
+// does not fuse, is a run of its whole value from 0. With `gradient`, a
+// side whose other side may take an adjoint fuses only when its base is a
+// parameter, or an Arg or Const defined outside every loop: the Bwd then
+// reads its elements in the base, which nothing overwrites. The range
+// checks of the runs move to the dot, so no op with an effect, or that may
+// throw, may lie between the first fused Gather and the dot. Run last,
+// right before AD. Returns the number of dots fused.
+int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
+                       PassStats* stats = nullptr);
 
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
 // (already differentiated) are left alone.
