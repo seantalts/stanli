@@ -1,5 +1,5 @@
 // STANLI-LIT: XFAIL
-// STANLI-LIT-EXPECT: is given containers of different sizes
+// STANLI-LIT-EXPECT: COMPILE_FAIL log_prob cannot be compiled: function returns values of different types
 // As container_return_size_differs, but stanc inlines g, so the result is
 // stanc's own unsized local.
 functions {

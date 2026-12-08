@@ -1,5 +1,5 @@
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: EVAL_FAIL structured index out of range
+// STANLI-LIT-EXPECT: EVAL_FAIL vector[min] indexing: accessing element out of range. index 4 out of range; expecting index to be between 1 and 3
 // STANLI-LIT-DATA: {"K": 4}
 data { int K; }
 parameters { real theta; }

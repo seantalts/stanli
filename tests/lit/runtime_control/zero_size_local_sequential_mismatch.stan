@@ -1,5 +1,5 @@
 // STANLI-LIT: XFAIL
-// STANLI-LIT-EXPECT: COMPILE_FAIL runtime-control region: v is given containers of different sizes
+// STANLI-LIT-EXPECT: COMPILE_FAIL log_prob cannot be compiled: v is given containers of different sizes
 // v takes size 2 and is then assigned size 3, which CmdStan rejects at run
 // time: "vector assign rows: assigning variable v (2) and right hand side
 // rows (3) must match in size". Inside one region stanli refuses the model

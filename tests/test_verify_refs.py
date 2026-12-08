@@ -20,6 +20,7 @@ from decimal import Decimal
 import json
 import math
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -901,11 +902,13 @@ class TrueValueGateTest(unittest.TestCase):
     ENTRIES = {"grad[2]": {"bound": 29, "reason": "r", "closer": "stanli"}}
 
     def gates(self, stanli):
+        """Both gates as check_point calls them, with CmdStan's value."""
         held = verify_refs.truth_labels(self.TRUTH, 0)
         ulps = {"grad[2]": verify_refs.scaled_ulp(self.CMDSTAN, stanli, 2.0)}
         cmdstan = verify_refs.ulp_gate(self.ENTRIES, ulps, 0, skip=held)
         truth = verify_refs.truth_gate(self.TRUTH, 0, {"grad[2]": stanli},
-                                       cmdstan_ulps=ulps)
+                                       cmdstan_ulps=ulps,
+                                       cmdstan_values={"grad[2]": self.CMDSTAN})
         return cmdstan, truth
 
     def test_a_move_toward_the_true_value_passes(self):
@@ -915,12 +918,13 @@ class TrueValueGateTest(unittest.TestCase):
             self.ENTRIES, {"grad[2]": 30}, 0)[0].status, "ULP_GATE")
 
     def test_a_move_away_from_the_true_value_fails(self):
-        # 19 ULP from CmdStan, within its bound, and 11 from the truth.
-        cmdstan, [truth] = self.gates(near(2.0, 19))
+        # 11 ULP from CmdStan, on the side away from the true value, and 41
+        # from the truth, which CmdStan is 30 from.
+        cmdstan, [truth] = self.gates(near(2.0, -11))
         self.assertEqual(cmdstan, [])
         self.assertEqual(truth.status, "TRUTH_GATE")
         self.assertIn("grad[2] (stanli", truth.line)
-        self.assertIn("is 11.0 scaled ULP from the true value, allowed 10",
+        self.assertIn("is 41.0 scaled ULP from the true value, allowed 10",
                       truth.line)
         self.assertIn("the bound of grad[2] is 1, measured on P", truth.line)
         self.assertEqual(self.gates(near(2.0, 20))[1], [])
@@ -934,22 +938,92 @@ class TrueValueGateTest(unittest.TestCase):
             self.TRUTH, 0, {"grad[2]": self.CMDSTAN})[0].status, "TRUTH_GATE")
 
     def test_a_value_within_10_ulp_of_cmdstan_passes_the_truth_gate(self):
+        # 10 ULP from CmdStan and 40 from the truth, farther than CmdStan,
+        # passes; 11 from CmdStan and 41 from the truth fails.
+        self.assertEqual(self.gates(near(2.0, -10)), ([], []))
+        self.assertEqual(self.gates(near(2.0, -11))[1][0].status, "TRUTH_GATE")
         # 10 ULP from CmdStan and 20 from the truth passes, and is not
         # measured; 11 from CmdStan and 19 from the truth is held to the
-        # truth and fails.
+        # truth alone without CmdStan's value, and fails.
         self.assertEqual(self.gates(near(2.0, 10)), ([], []))
         measured = {}
         self.assertEqual(verify_refs.truth_gate(
             self.TRUTH, 0, {"grad[2]": near(2.0, 10)}, measured,
             cmdstan_ulps={"grad[2]": 10}), [])
         self.assertEqual(measured, {})
-        cmdstan, [failed] = self.gates(near(2.0, 11))
-        self.assertEqual(cmdstan, [])
+        [failed] = verify_refs.truth_gate(
+            self.TRUTH, 0, {"grad[2]": near(2.0, 11)},
+            cmdstan_ulps={"grad[2]": 11})
         self.assertEqual(failed.status, "TRUTH_GATE")
         self.assertIn("is 19.0 scaled ULP from the true value", failed.line)
         # A label that density_ulps leaves out is 0 ULP from CmdStan.
         self.assertEqual(verify_refs.truth_gate(
             self.TRUTH, 0, {"grad[2]": self.CMDSTAN}, cmdstan_ulps={}), [])
+
+    def closer_gate(self, stanli, cmdstan, measured=None):
+        """truth_gate with CmdStan's value and its distance from stanli's."""
+        ulps = {"grad[2]": verify_refs.scaled_ulp(cmdstan, stanli, 2.0)}
+        return verify_refs.truth_gate(self.TRUTH, 0, {"grad[2]": stanli},
+                                      measured, cmdstan_ulps=ulps,
+                                      cmdstan_values={"grad[2]": cmdstan})
+
+    def test_a_value_closer_to_the_true_value_than_cmdstan_passes(self):
+        # 19 ULP from CmdStan and 11 from the true value, over the bound of
+        # 10, but CmdStan is 30 from it. It is not measured, so the replay
+        # does not raise the bound for it.
+        measured = {}
+        self.assertEqual(self.closer_gate(near(2.0, 19), self.CMDSTAN,
+                                          measured), [])
+        self.assertEqual(measured, {})
+        self.assertEqual(self.gates(near(2.0, 19)), ([], []))
+        # Without CmdStan's value, the bound holds it.
+        self.assertEqual(verify_refs.truth_gate(
+            self.TRUTH, 0, {"grad[2]": near(2.0, 19)})[0].status, "TRUTH_GATE")
+
+    def test_a_value_as_far_from_the_true_value_as_cmdstan_passes(self):
+        # The true value is 30 ULP above CmdStan's 2 and stanli is 30 ULP
+        # above it, 60 ULP from CmdStan.
+        self.assertEqual(self.closer_gate(near(2.0, 60), self.CMDSTAN), [])
+        # One more ULP is farther than CmdStan, and fails.
+        [failed] = self.closer_gate(near(2.0, 61), self.CMDSTAN)
+        self.assertIn("is 31.0 scaled ULP from the true value, allowed 10",
+                      failed.line)
+
+    def test_a_value_farther_from_the_true_value_than_cmdstan_fails(self):
+        # CmdStan is 5 ULP below the true value and stanli 20 below it.
+        cmdstan = near(2.0, 25)
+        [failed] = self.closer_gate(near(2.0, 10), cmdstan)
+        self.assertEqual(failed.status, "TRUTH_GATE")
+        self.assertIn("is 20.0 scaled ULP from the true value", failed.line)
+        # On the other side of the true value as well.
+        [failed] = self.closer_gate(near(2.0, 50), cmdstan)
+        self.assertIn("is 20.0 scaled ULP from the true value", failed.line)
+
+    def test_a_value_within_its_bound_is_measured_as_before(self):
+        # 25 ULP from CmdStan and 5 from the true value.
+        measured = {}
+        self.assertEqual(self.closer_gate(near(2.0, 25), self.CMDSTAN,
+                                          measured), [])
+        self.assertEqual(measured, {"grad[2]": 5.0})
+
+    def test_a_nonfinite_value_never_passes_as_closer(self):
+        for stanli, cmdstan in ((math.nan, self.CMDSTAN),
+                                (math.inf, self.CMDSTAN),
+                                (near(2.0, 19), math.nan),
+                                (near(2.0, 19), math.inf)):
+            with self.subTest(stanli=stanli, cmdstan=cmdstan):
+                [failed] = verify_refs.truth_gate(
+                    self.TRUTH, 0, {"grad[2]": stanli},
+                    cmdstan_values={"grad[2]": cmdstan})
+                self.assertEqual(failed.status, "TRUTH_GATE")
+        self.assertFalse(verify_refs.no_farther_than_cmdstan(
+            math.nan, math.nan, "2"))
+
+    def test_a_label_without_a_cmdstan_value_keeps_the_bound(self):
+        [failed] = verify_refs.truth_gate(
+            self.TRUTH, 0, {"grad[2]": near(2.0, 19)},
+            cmdstan_values={"grad[1]": self.CMDSTAN})
+        self.assertIn("is 11.0 scaled ULP from the true value", failed.line)
 
     def test_a_missing_value_fails_even_with_cmdstan_distances(self):
         [failed] = verify_refs.truth_gate(self.TRUTH, 0, {},
@@ -1012,7 +1086,20 @@ class TrueValueGateTest(unittest.TestCase):
                              1.0, Fraction(Decimal(value)), 1.0))
         self.assertAlmostEqual(verify_refs.truth_ulps(1.0, value, 1.0), 1.0)
         self.assertEqual(verify_refs.truth_ulps(math.nan, value, 1.0), math.inf)
-        self.assertNotIn("mpmath", sys.modules)
+
+    def test_the_measure_needs_no_mpmath(self):
+        # Another test module in the same process may already have imported
+        # mpmath, so a fresh interpreter checks that the replay's measure
+        # of the true value does not import it.
+        script = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(REPO / 'tools')!r})\n"
+            "import verify_refs\n"
+            "verify_refs.truth_ulps(1.0, '1.0000000000000002220446', 1.0)\n"
+            "sys.exit(1 if 'mpmath' in sys.modules else 0)\n")
+        proc = subprocess.run([sys.executable, "-c", script],
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class TrueValueLedgerTest(unittest.TestCase):
@@ -1288,11 +1375,14 @@ class TrueValueExcuseTest(unittest.TestCase):
         self.assertEqual(self.replay({}, g2=2.0, wa=self.FAR_WA)[1], "GATE")
 
     def test_a_value_outside_its_true_value_bound_still_fails(self):
-        # The true value is 11 ULP of 2 away from stanli's value.
+        # The true value is 11 ULP of 2 away from stanli's value. CmdStan's
+        # 2 is farther from it, so the true-value gate passes stanli's
+        # value, but it is not excused from the 1e-9 check.
         truth = {"grad[2]": true_entry(
             "grad[2]", {"grad[2]": (near(self.FAR, 11, 2.0), 2.0)}, 1)}
         result = self.replay(truth)
-        self.assertEqual(result[1], "TRUTH_GATE", result[5])
+        self.assertEqual(result[1], "GATE", result[5])
+        self.assertIn("1.00e-06", result[5])
         self.assertFalse(any("EXCUSES" in n for n in result[6]))
 
     def test_a_kind_entry_or_a_large_bound_keeps_the_1e9_check(self):
@@ -1358,7 +1448,11 @@ class UlpGateReplayTest(unittest.TestCase):
         truth = {"grad[2]": true_entry("grad[2]", {"grad[2]": (near(2.0, 50), 2.0)}, 3)}
         entries = {"grad[2]": {"bound": 40, "reason": "r", "closer": "stanli"}}
         toward = f'echo "OK -3.5 1e-4 {near(2.0, 45)!r}"'
-        away = f'echo "OK -3.5 1e-4 {near(2.0, 20)!r}"'
+        # 30 ULP from the true value, which is over the bound but closer
+        # to it than CmdStan.
+        closer = f'echo "OK -3.5 1e-4 {near(2.0, 20)!r}"'
+        # 11 ULP from CmdStan, on the side away from the true value.
+        away = f'echo "OK -3.5 1e-4 {near(2.0, -11)!r}"'
 
         def run(body, entries, truth, measured=None):
             with tempfile.TemporaryDirectory() as tmp:
@@ -1373,9 +1467,12 @@ class UlpGateReplayTest(unittest.TestCase):
         self.assertEqual(run(away, entries, None)[1], "OK")
         for section in (entries, None):
             with self.subTest(section=section):
+                measured = {}
+                self.assertEqual(run(closer, section, truth, measured)[1], "OK")
+                self.assertEqual(measured, {})
                 result = run(away, section, truth)
                 self.assertEqual(result[1], "TRUTH_GATE")
-                self.assertIn("is 30.0 scaled ULP from the true value, "
+                self.assertIn("is 61.0 scaled ULP from the true value, "
                               "allowed 10", result[5])
         # grad[1] has no true value and keeps the default bound.
         result = run(f'echo "OK -3.5 {1e-4 + 9e-10!r} {near(2.0, 50)!r}"',
@@ -1396,6 +1493,27 @@ class UlpGateReplayTest(unittest.TestCase):
                                      stub(tmp, body, wa=False), pathlib.Path(tmp),
                                      60, 1e-9, ulp_entries={}, truth=truth)
             self.assertEqual(result[1], status, result[5])
+
+    def test_an_output_closer_to_its_true_value_than_cmdstan_passes(self):
+        # CmdStan's wa a is 1 and its true value 50 ULP above it.
+        ref = {"primary": 0, "points": {str(p): {
+            **self.PT, "wa": {"names": "a", "values": ["1"]}} for p in POINTS}}
+        truth = {"wa a": true_entry("wa a", {"wa a": (near(1.0, 50), 1.0)}, 2)}
+        # 20 ULP from CmdStan and 30 from the true value passes; 11 ULP
+        # from CmdStan on the far side, 61 from the true value, fails.
+        for stanli, status in ((near(1.0, 20), "OK"),
+                               (near(1.0, -11), "TRUTH_GATE")):
+            body = ('echo "OK -3.5 1e-4 2"\n'
+                    'if [ -n "$wa" ]; then echo "WANAMES a"; '
+                    f'echo "WAVALS {stanli!r}"; fi')
+            with self.subTest(stanli=stanli), \
+                    tempfile.TemporaryDirectory() as tmp:
+                result = check_model(MODEL, ref, REPO / "nonexistent-pdb",
+                                     stub(tmp, body, wa=False), pathlib.Path(tmp),
+                                     60, 1e-9, ulp_entries={}, truth=truth)
+            self.assertEqual(result[1], status, result[5])
+        self.assertIn("wa a", result[5])
+        self.assertIn("is 61.0 scaled ULP from the true value", result[5])
 
     def test_a_floored_model_holds_outputs_to_their_true_value(self):
         # wa a is 30 ULP from CmdStan and 0 from its true value.
@@ -1444,7 +1562,10 @@ class UlpGateReplayTest(unittest.TestCase):
         for opts in replays:
             with self.subTest(local_corpus=opts is not None):
                 self.assertEqual(run(near(2.0, 50), opts)[1:2], ("OK",))
-                result = run(near(2.0, 36), opts)
+                # 14 ULP from the true value, which CmdStan is 50 from.
+                self.assertEqual(run(near(2.0, 36), opts)[1:2], ("OK",))
+                # 11 ULP from CmdStan and 61 from the true value.
+                result = run(near(2.0, -11), opts)
                 self.assertEqual(result[1], "TRUTH_GATE")
                 lines = result[5].split("\n")
                 self.assertEqual(len(lines), len(POINTS), result[5])
