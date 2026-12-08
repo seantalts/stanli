@@ -147,6 +147,15 @@ class RunnerBackend {
   virtual void set_reduce_context(ReduceExecutionContext* context) {
     (void)context;
   }
+  // set_reduce_context, forward and reverse(nullptr, 1, grad) in one call,
+  // with the same results.
+  virtual double gradient(ReduceExecutionContext* context, const double* in,
+                          double* out, double* grad) {
+    set_reduce_context(context);
+    const double lp = forward(in, out);
+    reverse(nullptr, 1.0, grad);
+    return lp;
+  }
 };
 
 // A JIT backend registers a factory. It returns null to decline a program,
@@ -177,6 +186,12 @@ class StanLirRunner {
   // Islands and region maps.
   double forward(const double* in, double* out) {
     return backend_->forward(in, out);
+  }
+  // A forward and a reverse sweep seeded with lp_adj = 1, as
+  // set_reduce_context(context), forward(in, out), reverse(nullptr, 1, grad).
+  double gradient(ReduceExecutionContext* context, const double* in,
+                  double* out, double* grad) {
+    return backend_->gradient(context, in, out, grad);
   }
   void reverse(const double* out_adj, double lp_adj, double* in_adj) {
     backend_->reverse(out_adj, lp_adj, in_adj);

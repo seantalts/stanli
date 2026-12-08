@@ -49,7 +49,7 @@
 
 static_assert(sizeof(stanli_jit_frame_offsets) == 51 * sizeof(uint32_t),
               "51 offset words");
-static_assert(STANLI_JIT_FN_COUNT == 44, "44 callouts");
+static_assert(STANLI_JIT_FN_COUNT == 50, "50 callouts");
 static_assert(STANLI_JIT_ABI_VERSION == 2 && STANLI_SLR1_VERSION == 2,
               "ABI 2, SLR1 v2");
 
@@ -471,6 +471,43 @@ extern "C" void cb_dot_pullback(double* adj, const double* x, int64_t n,
                                 double seed) noexcept {
   for (int64_t k = 0; k < n; ++k) adj[k] += 0.0 + seed * x[k];
 }
+extern "C" void cb_bulk_zero(double* dst, int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) dst[k] = 0.0;
+}
+extern "C" void cb_bulk_copy(double* dst, const double* src,
+                             int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) dst[k] = src[k];
+}
+extern "C" void cb_bulk_fill(double* dst, double val, int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) dst[k] = val;
+}
+extern "C" void cb_bulk_add_adj(double* dst, const double* src,
+                                int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) dst[k] += src[k];
+}
+int64_t cb_bulk_index(double raw, int64_t size) {
+  if (!(raw >= 0.0 && raw < (double)size) || raw != std::trunc(raw)) return -1;
+  return (int64_t)raw;
+}
+extern "C" int64_t cb_bulk_gather(double* dst, const double* src, int64_t size,
+                                  const double* idx, int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) {
+    const int64_t i = cb_bulk_index(idx[k], size);
+    if (i < 0) return k;
+    dst[k] = src[i];
+  }
+  return n;
+}
+extern "C" int64_t cb_bulk_scatter_add(double* dst, const double* src,
+                                       int64_t size, const double* idx,
+                                       int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) {
+    const int64_t i = cb_bulk_index(idx[k], size);
+    if (i < 0) return k;
+    dst[i] += src[k];
+  }
+  return n;
+}
 extern "C" int32_t cb_value_unused(stanli_jit_frame* f) noexcept {
   return store(f, std::make_exception_ptr(std::logic_error("unused")));
 }
@@ -495,7 +532,9 @@ const void* const* test_fns() {
       fp(&cb_value_unused), fp(&cb_message_spec), fp(&cb_call_kernel_dyn),
       fp(&cb_check_index), fp(&cb_unary_value), fp(&cb_unary_pullback),
       fp(&cb_binary_value), fp(&cb_binary_pullback), fp(&cb_reduce_value),
-      fp(&cb_reduce_pullback), fp(&cb_dot_value), fp(&cb_dot_pullback)};
+      fp(&cb_reduce_pullback), fp(&cb_dot_value), fp(&cb_dot_pullback),
+      fp(&cb_bulk_zero), fp(&cb_bulk_copy), fp(&cb_bulk_fill),
+      fp(&cb_bulk_add_adj), fp(&cb_bulk_gather), fp(&cb_bulk_scatter_add)};
   return table;
 }
 

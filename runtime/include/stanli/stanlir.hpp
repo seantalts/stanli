@@ -879,6 +879,9 @@ class InterpRunner {
  private:
   void prepare(int32_t mode, bool values_only);
   void load_params(const Function& fn, const double* params);
+  // Fills the Args' slots of prefill_ when frame_.data is the module's
+  // data, and records which data they hold (see Prefill).
+  void fill_args();
   void run_or_throw(uint32_t fn);
   void run_backward(const double* seeds, double lp_adj, double* grad,
                     bool continue_params = false);
@@ -913,6 +916,10 @@ class InterpRunner {
   // jit_'s entries for the AD pair, which callback_jacobian calls directly;
   // empty without native code for both functions.
   JitDirect direct_;
+  // The Const and Arg outputs that vals_ holds from construction on, whose
+  // ops the interpreter skips (stanlir_interp.cpp); null for none.
+  struct Prefill;
+  std::shared_ptr<Prefill> prefill_;
 };
 
 }  // namespace ir

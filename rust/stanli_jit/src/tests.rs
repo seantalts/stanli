@@ -45,6 +45,8 @@ struct OpRec {
 
 struct FnRec {
     body: u32,
+    /// Function::results.
+    results: Vec<u32>,
     n_adj: i64,
     cells: Vec<i64>,
     val_to_cell: Vec<u32>,
@@ -146,6 +148,7 @@ impl Builder {
         self.cur = vec![body];
         self.functions.push(FnRec {
             body,
+            results: Vec::new(),
             n_adj: 0,
             cells: Vec::new(),
             val_to_cell: Vec::new(),
@@ -171,6 +174,21 @@ impl Builder {
         let at = (self.pool.len() - 1) as u32;
         self.emit(op::CONST, 0, 0, &[], &[y], 0, 0, at);
         y
+    }
+    /// A Const vector of `xs`, appended to the pool.
+    fn konst_vec(&mut self, xs: &[f64]) -> u32 {
+        let at = self.pool.len() as u32;
+        self.pool.extend_from_slice(xs);
+        let y = self.vec(xs.len() as i32);
+        self.emit(op::CONST, 0, 0, &[], &[y], 0, 0, at);
+        y
+    }
+    /// A new value of `v`'s type in `v`'s slots, as version coalescing
+    /// gives an Insert's result.
+    fn same_slots(&mut self, v: u32) -> u32 {
+        let t = self.types[v as usize];
+        self.types.push(t);
+        (self.types.len() - 1) as u32
     }
     fn arg(&mut self, len: i32, at: u32) -> u32 {
         let y = self.vec(len);
@@ -320,7 +338,10 @@ impl Builder {
             u8_(&mut w, 0);
             u8_(&mut w, 0);
             u32_(&mut w, 0); // params
-            u32_(&mut w, 0); // results
+            u32_(&mut w, f.results.len() as u32);
+            for &r in &f.results {
+                u32_(&mut w, r);
+            }
             i64_(&mut w, f.n_adj);
             u32_(&mut w, f.cells.len() as u32);
             for &c in &f.cells {
@@ -576,7 +597,78 @@ fn callouts() -> Vec<usize> {
     t[fns::REDUCE_VALUE as usize] = cb_reduce_value
         as extern "C" fn(*mut u8, u32, u32, u32, *const f64, i64, *mut f64) -> i32
         as usize;
+    t[fns::BULK_ZERO as usize] = cb_bulk_zero as extern "C" fn(*mut f64, i64) as usize;
+    t[fns::BULK_COPY as usize] = cb_bulk_copy as extern "C" fn(*mut f64, *const f64, i64) as usize;
+    t[fns::BULK_FILL as usize] = cb_bulk_fill as extern "C" fn(*mut f64, f64, i64) as usize;
+    t[fns::BULK_ADD_ADJ as usize] =
+        cb_bulk_add_adj as extern "C" fn(*mut f64, *const f64, i64) as usize;
+    type Index = extern "C" fn(*mut f64, *const f64, i64, *const f64, i64) -> i64;
+    t[fns::BULK_GATHER as usize] = cb_bulk_gather as Index as usize;
+    t[fns::BULK_SCATTER_ADD as usize] = cb_bulk_scatter_add as Index as usize;
     t
+}
+
+/// `raw` as an index into `size` elements, as the interpreter accepts it.
+fn bulk_index(raw: f64, size: i64) -> Option<usize> {
+    (raw >= 0.0 && raw < size as f64 && raw == raw.trunc()).then_some(raw as usize)
+}
+extern "C" fn cb_bulk_gather(
+    dst: *mut f64,
+    src: *const f64,
+    size: i64,
+    idx: *const f64,
+    n: i64,
+) -> i64 {
+    for k in 0..n as usize {
+        // SAFETY: generated code passes n indices and outputs and size inputs.
+        let Some(i) = bulk_index(unsafe { *idx.add(k) }, size) else {
+            return k as i64;
+        };
+        unsafe { *dst.add(k) = *src.add(i) };
+    }
+    n
+}
+extern "C" fn cb_bulk_scatter_add(
+    dst: *mut f64,
+    src: *const f64,
+    size: i64,
+    idx: *const f64,
+    n: i64,
+) -> i64 {
+    for k in 0..n as usize {
+        // SAFETY: generated code passes n indices and sources and size cells.
+        let Some(i) = bulk_index(unsafe { *idx.add(k) }, size) else {
+            return k as i64;
+        };
+        unsafe { *dst.add(i) += *src.add(k) };
+    }
+    n
+}
+
+// Bulk callouts, as the runtime's.
+extern "C" fn cb_bulk_zero(dst: *mut f64, n: i64) {
+    // SAFETY: generated code passes n elements at dst.
+    unsafe { std::slice::from_raw_parts_mut(dst, n as usize) }.fill(0.0);
+}
+extern "C" fn cb_bulk_copy(dst: *mut f64, src: *const f64, n: i64) {
+    // SAFETY: generated code passes n elements at each, not overlapping.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, n as usize) };
+}
+extern "C" fn cb_bulk_fill(dst: *mut f64, val: f64, n: i64) {
+    // SAFETY: generated code passes n elements at dst.
+    unsafe { std::slice::from_raw_parts_mut(dst, n as usize) }.fill(val);
+}
+extern "C" fn cb_bulk_add_adj(dst: *mut f64, src: *const f64, n: i64) {
+    // SAFETY: generated code passes n elements at each, not overlapping.
+    let (d, s) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(dst, n as usize),
+            std::slice::from_raw_parts(src, n as usize),
+        )
+    };
+    for (a, b) in d.iter_mut().zip(s) {
+        *a += *b;
+    }
 }
 
 // ABI 2 callouts. Each records its arguments; the value callouts compute a
@@ -1084,6 +1176,80 @@ fn copies_match_across_levels() {
     }
 }
 
+/// Long gathers, scatter-adds and broadcasts (the bulk callouts) give the
+/// interpreter's element-by-element results, and a bad index stops them
+/// with its error after the elements before it.
+#[test]
+fn bulk_index_ops_match_the_interpreter() {
+    const SIZE: i32 = 40;
+    const N: i32 = 20;
+    // x | base | idx
+    let build = || {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(SIZE, 0);
+        let base = b.arg(SIZE, SIZE as u32);
+        let idx = b.arg(N, 2 * SIZE as u32);
+        let y = b.vec(N);
+        b.emit(op::GATHER, 0, 0, &[x, idx], &[y], 0, 0, 0);
+        let z = b.vec(SIZE);
+        b.emit(op::SCATTER_ADD, 0, 0, &[base, idx, y], &[z], 0, 0, 0);
+        let c = b.konst(-0.0);
+        let w = b.vec(N);
+        b.emit(op::BROADCAST, 0, 0, &[c], &[w], 0, 0, 0);
+        let one = b.konst(1.0);
+        b.target_add(one);
+        b.entries[0] = fwd;
+        (b, y, z, w)
+    };
+    let x = noise(7, SIZE as usize);
+    let base = noise(8, SIZE as usize);
+    // Repeated indices add in order.
+    let good: Vec<f64> = (0..N).map(|k| ((k * 7 + 3) % SIZE) as f64).collect();
+    let mut idx = good.clone();
+    idx[3] = idx[11];
+    let data = [x.clone(), base.clone(), idx.clone()].concat();
+    let (b, y, z, w) = build();
+    let (rc, t) = run_once(&b, &data, &|_| {});
+    assert_eq!(rc, 0);
+    let at = |v: u32, k: usize| t.vals[b.types[v as usize].2 as usize + k];
+    let mut want_z = base.clone();
+    for (k, &raw) in idx.iter().enumerate() {
+        let i = raw as usize;
+        assert_eq!(at(y, k).to_bits(), x[i].to_bits());
+        want_z[i] += x[i];
+        assert_eq!(at(w, k).to_bits(), (-0.0f64).to_bits());
+    }
+    for (k, want) in want_z.iter().enumerate() {
+        assert_eq!(at(z, k).to_bits(), want.to_bits());
+    }
+
+    for (bad, err) in [
+        (SIZE as f64, format!("index {SIZE} of {SIZE}")),
+        (-1.0, format!("index -1 of {SIZE}")),
+        (2.5, "StanLIR: index is not an integer".to_string()),
+        (f64::NAN, "StanLIR: index is not an integer".to_string()),
+    ] {
+        let mut idx = good.clone();
+        idx[9] = bad;
+        let data = [x.clone(), base.clone(), idx].concat();
+        let (b, y, _, _) = build();
+        let (rc, t) = run_once(&b, &data, &|_| {});
+        assert_eq!(rc, 1, "{bad}");
+        assert_eq!(t.errors, vec![err], "{bad}");
+        assert_eq!(t.f.lp, 0.0);
+        let off = b.types[y as usize].2 as usize;
+        for k in 0..9 {
+            assert_eq!(t.vals[off + k].to_bits(), x[good[k] as usize].to_bits());
+        }
+        assert_eq!(
+            t.vals[off + 9],
+            0.0,
+            "{bad}: nothing at or after the bad index"
+        );
+    }
+}
+
 // ---- ABI 2 -----------------------------------------------------------------
 
 /// The field names of a C struct or enum in `text`, in order.
@@ -1197,7 +1363,7 @@ fn abi_matches_the_header() {
         "} stanli_jit_fn_id;",
         "STANLI_JIT_FN_",
     );
-    let want: [(&str, u32); 45] = [
+    let want: [(&str, u32); 51] = [
         ("CALL_KERNEL", fns::CALL_KERNEL),
         ("TAPE_GROW", fns::TAPE_GROW),
         ("REJECT", fns::REJECT),
@@ -1242,6 +1408,12 @@ fn abi_matches_the_header() {
         ("REDUCE_PULLBACK", fns::REDUCE_PULLBACK),
         ("DOT_VALUE", fns::DOT_VALUE),
         ("DOT_PULLBACK", fns::DOT_PULLBACK),
+        ("BULK_ZERO", fns::BULK_ZERO),
+        ("BULK_COPY", fns::BULK_COPY),
+        ("BULK_FILL", fns::BULK_FILL),
+        ("BULK_ADD_ADJ", fns::BULK_ADD_ADJ),
+        ("BULK_GATHER", fns::BULK_GATHER),
+        ("BULK_SCATTER_ADD", fns::BULK_SCATTER_ADD),
         ("COUNT", fns::COUNT),
     ];
     assert_eq!(ids.len(), want.len());
@@ -1559,4 +1731,138 @@ fn direct_entry_matches_exec_run() {
         unsafe { crate::stanli_jit_exec_current(std::ptr::null()) },
         0
     );
+}
+
+// ---- values read from the pool and the data --------------------------------
+
+/// Fwd (entry 0) reads a Const vector `c` and an Arg vector `x` through an
+/// elementwise op, an extract, a gather, a reduce and a branch that yields
+/// `c`; a second function (entry 1) reads both without defining them.
+/// With `pinned`, they and the gather's indices are results of Fwd, which
+/// keeps them in `vals`. Returns the module and those three values.
+fn sourced(pinned: bool) -> (Builder, Vec<u32>) {
+    const N: i32 = 20;
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let c = b.konst_vec(&noise(3, N as usize));
+    let x = b.arg(N, 0);
+    let idx = b.arg(5, N as u32);
+    let p = b.emit1(op::BINARY, B_MUL, &[c, x], N);
+    let s = b.scalar();
+    b.emit(op::REDUCE, 0, 0, &[p], &[s], 0, 0, 0);
+    b.target_add(s);
+    let i3 = b.konst(3.0);
+    let e = b.extract(c, i3);
+    b.target_add(e);
+    let g = b.vec(5);
+    b.emit(op::GATHER, 0, 0, &[c, idx], &[g], 0, 0, 0);
+    b.target_add(g);
+    let one = b.konst(1.0);
+    let zero = b.konst(0.0);
+    let cond = b.cmp(C_GT, one, zero);
+    let rt = b.region(Vec::new());
+    let re = b.region(Vec::new());
+    b.cur.push(rt);
+    b.yield_(&[c]);
+    b.cur.pop();
+    b.cur.push(re);
+    b.yield_(&[x]);
+    b.cur.pop();
+    let picked = b.vec(N);
+    b.emit(op::IF, 0, 0, &[cond], &[picked], rt, 2, 0);
+    b.target_add(picked);
+    if pinned {
+        b.functions[fwd as usize].results = vec![c, x, idx];
+    }
+    let second = b.begin_function();
+    let q = b.emit1(op::BINARY, B_ADD, &[c, x], N);
+    b.target_add(q);
+    b.entries[0] = fwd;
+    b.entries[1] = second;
+    (b, vec![c, x, idx])
+}
+
+#[test]
+fn immutable_consts_and_args_are_read_in_place() {
+    let data = [
+        noise(4, 20),
+        (0..5).map(|k| ((k * 7 + 2) % 20) as f64).collect(),
+    ]
+    .concat();
+    let table = callouts();
+    for level in [0, 2] {
+        let (b, vs) = sourced(false);
+        let (r, _) = sourced(true);
+        let slr = b.serialize(&offsets());
+        let rslr = r.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let mut aliased = crate::lower::sourced_values(&m);
+        aliased.sort();
+        assert_eq!(aliased, vs);
+        let rm = crate::slr1::decode(&rslr).unwrap();
+        assert!(crate::lower::sourced_values(&rm).is_empty());
+
+        // Every slot starts as NaN: a read of c or x from vals would show.
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, 0, data.clone(), &table);
+        t.vals.fill(f64::NAN);
+        assert_eq!(t.run(&j, 0), 0);
+        assert_eq!(t.run(&j, 1), 0);
+        let rj = jit(&rslr, level);
+        let mut want = TestFrame::new(&r, 0, data.clone(), &table);
+        assert_eq!(want.run(&rj, 0), 0);
+        assert_eq!(want.run(&rj, 1), 0);
+        assert!(t.f.lp.is_finite());
+        assert_eq!(t.f.lp.to_bits(), want.f.lp.to_bits(), "level {level}");
+        assert_eq!(t.errors, want.errors);
+        // Nothing copied them into vals.
+        for &v in &vs {
+            let (_, len, off) = b.types[v as usize];
+            let slots = &t.vals[off as usize..off as usize + len as usize];
+            assert!(slots.iter().all(|s| s.is_nan()), "value {v} was copied");
+        }
+    }
+
+    // A kernel gets a pointer into the pool.
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let c = b.konst_vec(&[1.0, 2.0, 3.0]);
+    let y = b.vec(3);
+    b.emit(op::CALL_KERNEL, 0, 0, &[c], &[y], 0, 0, 0);
+    b.entries[0] = fwd;
+    let j = jit(&b.serialize(&offsets()), 2);
+    let mut t = TestFrame::new(&b, 0, Vec::new(), &table);
+    assert_eq!(t.run(&j, 0), 1);
+    assert_eq!(t.ctx_u64(0, CTX_IN) as usize, b.pool.as_ptr() as usize);
+}
+
+/// A Const whose slots an Insert's result shares is copied on every run:
+/// the second run reads the constant, not what the first run inserted.
+#[test]
+fn a_const_that_an_insert_overwrites_is_copied_every_run() {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let c = b.konst_vec(&[5.0, 6.0, 7.0, 8.0]);
+    let i0 = b.konst(0.0);
+    let e = b.extract(c, i0);
+    let one = b.konst(1.0);
+    let e1 = b.binary(B_ADD, e, one);
+    let y = b.same_slots(c);
+    b.emit(op::INSERT, 0, 0, &[c, i0, e1], &[y], 0, 0, 0);
+    let r = b.extract(y, i0);
+    b.target_add(r);
+    b.entries[0] = fwd;
+    let slr = b.serialize(&offsets());
+    assert!(crate::lower::sourced_values(&crate::slr1::decode(&slr).unwrap()).is_empty());
+    let table = callouts();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, 0, Vec::new(), &table);
+        for _ in 0..2 {
+            t.f.lp = 0.0;
+            assert_eq!(t.run(&j, 0), 0);
+            assert_eq!(t.f.lp, 6.0, "level {level}");
+        }
+    }
 }

@@ -147,10 +147,9 @@ double Executor::gradient(double* grad_out) {
   // leaves the reverse gate closed, and the sweep consumes it.
   reverse_ready_ = false;
   const ParallelBlasScope parallel_blas(model_->parallel_blas);
-  runner_->set_reduce_context(reduce_context_);
-  const double lp = runner_->forward(params_(), out_.data());
   double* grad = grad_out ? grad_out : grad_.data();
-  runner_->reverse(nullptr, 1.0, grad);
+  const double lp =
+      runner_->gradient(reduce_context_, params_(), out_.data(), grad);
   unwhiten_(grad);
   return lp;
 }

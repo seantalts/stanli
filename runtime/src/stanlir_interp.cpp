@@ -750,10 +750,20 @@ void reduce_pullback(ReduceOp op, const double* x, int64_t n, double y,
   throw std::logic_error("StanLIR: bad reduction");
 }
 
+// The Const and Arg ops whose outputs a runner's vals hold already (see
+// InterpRunner::Prefill): skip[op] is 1 for a Const and 2 for an Arg, whose
+// slots hold the data at `data` (null: none). Empty for a frame that
+// nothing filled.
+struct Skips {
+  const uint8_t* skip = nullptr;
+  size_t n = 0;
+  const double* data = nullptr;
+};
+
 class Exec {
  public:
-  Exec(const Module& m, const Function& fn, IrFrame& f)
-      : m_(m), fn_(fn), f_(f) {}
+  Exec(const Module& m, const Function& fn, IrFrame& f, Skips skips = {})
+      : m_(m), fn_(fn), f_(f), skips_(skips) {}
 
   // Runs a region up to its Yield; `yield` is that op or null.
   int32_t run_region(const Region& r, const Op*& yield) {
@@ -872,22 +882,31 @@ class Exec {
   void exec_insert(const Op& op);
   void exec_adj_accum(const Op& op);
 
+  // Whether the frame holds op's output already (Skips).
+  bool filled(const Op& op) const {
+    const size_t oi = (size_t)(&op - m_.ops.data());
+    return oi < skips_.n && skips_.skip[oi] != 0;
+  }
+
   const Module& m_;
   const Function& fn_;
   IrFrame& f_;
+  Skips skips_;
   std::vector<double> buf_;
 };
 
 int32_t Exec::exec(const Op& op) {
   switch (op.kind) {
     case OpKind::Const: {
+      if (filled(op)) return 0;
       const ValueId y = out(op);
       std::memcpy(V(y), m_.pool.data() + op.aux, (size_t)L(y) * sizeof(double));
       return 0;
     }
     case OpKind::Arg: {
-      const ValueId y = out(op);
       if (!f_.data) throw std::logic_error("StanLIR: no data bound");
+      if (f_.data == skips_.data && filled(op)) return 0;
+      const ValueId y = out(op);
       std::memcpy(V(y), f_.data + op.aux, (size_t)L(y) * sizeof(double));
       return 0;
     }
@@ -1519,16 +1538,121 @@ void Exec::exec_adj_accum(const Op& op) {
 
 }  // namespace
 
-int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept {
+namespace {
+int32_t interpret_with(const Module& m, uint32_t fn_idx, IrFrame& frame,
+                       Skips skips) noexcept {
   try {
     const Function& fn = m.functions[fn_idx];
-    Exec e(m, fn, frame);
+    Exec e(m, fn, frame, skips);
     const Op* y = nullptr;
     return e.run_region(m.regions[fn.body], y);
   } catch (...) {
     frame.exception = std::current_exception();
     return 1;
   }
+}
+}  // namespace
+
+int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept {
+  return interpret_with(m, fn_idx, frame, Skips{});
+}
+
+// ---------------------------------------------------------------------------
+// Values filled once
+
+// The outputs of Const and Arg ops whose vals slots hold a copy of the pool
+// or the data that never changes: written by that op alone in the whole
+// module (no other op output, no region argument), no other value of the
+// module overlaps the slots, and no function has the value as a parameter
+// or result, which the caller writes or reads. A Const must lie inside the
+// pool, and an Arg inside the module's data. No op writes such slots (an op
+// writes only its outputs, and a kernel only its outputs and adjoints), and
+// the runner holds the module, its pool and its data as const. So the
+// runner fills the slots once, on construction, and the interpreter skips
+// their ops. An Arg is skipped only while the module's own data is bound:
+// a caller that binds other data with set_data may change it in place
+// between runs, so its Args copy it on every run.
+//
+// The JIT (rust/stanli_jit, lower.rs `sources`) applies the same rule to
+// values of two or more elements and reads them from the pool or the data
+// on every run; these slots hold them for readers outside generated code.
+struct InterpRunner::Prefill {
+  struct Fill {
+    int64_t off;
+    int64_t len;
+    uint32_t src;
+  };
+  std::vector<uint8_t> skip;  // per op, as Skips::skip
+  std::vector<Fill> args;
+  // The module's data while it is bound and the Args' slots hold it; null
+  // otherwise.
+  const double* data = nullptr;
+};
+
+namespace {
+// Per op of `m`: 1 for a Const and 2 for an Arg whose output the rule above
+// lets a runner fill once; 0 otherwise. Empty when there is none.
+std::vector<uint8_t> fill_once_ops(const Module& m) {
+  const size_t nv = m.types.size();
+  std::vector<uint8_t> writers(nv, 0);
+  const auto bump = [&](ValueId v, int n) {
+    if (v.v < nv) writers[v.v] = (uint8_t)std::min(2, writers[v.v] + n);
+  };
+  for (const Op& op : m.ops)
+    for (int k = 0; k < op.n_out; ++k) bump(m.out(op, k), 1);
+  for (const Region& r : m.regions)
+    for (ValueId a : r.args) bump(a, 1);
+  for (const Function& f : m.functions) {
+    for (ValueId p : f.params) bump(p, 2);
+    for (ValueId r : f.results) bump(r, 2);
+  }
+  // Values that share a slot with another value.
+  std::vector<uint32_t> by_start;
+  for (uint32_t v = 0; v < (uint32_t)nv; ++v)
+    if (m.types[v].size() > 0) by_start.push_back(v);
+  std::sort(by_start.begin(), by_start.end(), [&](uint32_t a, uint32_t b) {
+    return m.val_offset[a] < m.val_offset[b];
+  });
+  std::vector<uint8_t> overlaps(nv, 0);
+  int64_t reach = std::numeric_limits<int64_t>::min();
+  for (size_t i = 0; i < by_start.size(); ++i) {
+    const uint32_t v = by_start[i];
+    const int64_t off = m.val_offset[v], end = off + m.types[v].size();
+    if (off < reach ||
+        (i + 1 < by_start.size() && m.val_offset[by_start[i + 1]] < end))
+      overlaps[v] = 1;
+    reach = std::max(reach, end);
+  }
+  std::vector<uint8_t> skip;
+  for (size_t oi = 0; oi < m.ops.size(); ++oi) {
+    const Op& op = m.ops[oi];
+    if ((op.kind != OpKind::Const && op.kind != OpKind::Arg) || op.n_out < 1)
+      continue;
+    const ValueId y = m.out(op, 0);
+    const int64_t len = m.types[y.v].size();
+    if (len < 1 || writers[y.v] != 1 || overlaps[y.v] ||
+        m.val_offset[y.v] + len > m.n_vals)
+      continue;
+    if (op.kind == OpKind::Const &&
+        (int64_t)op.aux + len > (int64_t)m.pool.size())
+      continue;
+    if (skip.empty()) skip.assign(m.ops.size(), 0);
+    skip[oi] = op.kind == OpKind::Const ? 1 : 2;
+  }
+  return skip;
+}
+}  // namespace
+
+void InterpRunner::fill_args() {
+  Prefill& p = *prefill_;
+  const bool own = frame_.data && frame_.data == m_.data_pool.data();
+  // Filled again whenever the module's data comes back: while other data
+  // was bound, the Arg ops copied that data into these slots.
+  if (own)
+    for (const Prefill::Fill& a : p.args)
+      std::memcpy(vals_.data() + a.off, frame_.data + a.src,
+                  (size_t)a.len * sizeof(double));
+  p.data = own ? frame_.data : nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -1605,6 +1729,25 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
   frame_.multi_sweep = ad.bwd_fn != kNone && m.functions[ad.bwd_fn].multi_sweep;
   frame_.states = state_ptrs_.data();
   frame_.module = &m;
+  std::vector<uint8_t> skip = fill_once_ops(m);
+  if (!skip.empty()) {
+    prefill_ = std::make_shared<Prefill>();
+    for (size_t oi = 0; oi < skip.size(); ++oi) {
+      if (!skip[oi]) continue;
+      const Op& op = m.ops[oi];
+      const ValueId y = m.out(op, 0);
+      const int64_t off = m.val_offset[y.v], len = m.types[y.v].size();
+      if (skip[oi] == 1)
+        std::memcpy(vals_.data() + off, m.pool.data() + op.aux,
+                    (size_t)len * sizeof(double));
+      else if ((size_t)op.aux + (size_t)len <= m.data_pool.size())
+        prefill_->args.push_back({off, len, op.aux});
+      else
+        skip[oi] = 0;  // outside the module's data: the op copies
+    }
+    prefill_->skip = std::move(skip);
+    fill_args();
+  }
 }
 
 int64_t InterpRunner::n_params() const {
@@ -1626,6 +1769,8 @@ int64_t InterpRunner::n_results() const {
 }
 
 void InterpRunner::prepare(int32_t mode, bool values_only) {
+  // set_data may have bound other data, or the module's again.
+  if (prefill_ && frame_.data != prefill_->data) fill_args();
   frame_.tape.reset();
   frame_.lp = 0.0;
   frame_.reverse_ready = false;
@@ -1649,7 +1794,31 @@ inline void copy_values(double* dst, const double* src, int64_t n) {
     std::memcpy(dst, src, (size_t)n * sizeof(double));
   }
 }
+// The same for zeroing: small models' adjoint arrays hold a few doubles.
+inline void zero_values(double* dst, size_t n) {
+  if (n <= 16) {
+    for (size_t k = 0; k < n; ++k) dst[k] = 0.0;
+  } else {
+    std::memset(dst, 0, n * sizeof(double));
+  }
+}
 }  // namespace
+
+// Runs fn through direct_'s entry `entry` when its code is current, and
+// through run_or_throw otherwise. A fork leaves direct_'s entries stale:
+// run_or_throw installs the code again, and direct_ takes the new entries.
+#define STANLI_RUN_DIRECT(entry, fn)                                  \
+  do {                                                                \
+    if (direct_ && JitRunner::current(direct_)) {                     \
+      if (direct_.entry(&frame_, direct_.base) != 0) throw_failure(); \
+    } else if (direct_) {                                             \
+      direct_ = JitDirect();                                          \
+      run_or_throw(fn);                                               \
+      direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);                 \
+    } else {                                                          \
+      run_or_throw(fn);                                               \
+    }                                                                 \
+  } while (0)
 
 void InterpRunner::load_params(const Function& fn, const double* params) {
   for (ValueId p : fn.params) {
@@ -1679,15 +1848,32 @@ void InterpRunner::throw_failure() {
 }
 
 void InterpRunner::run_or_throw(uint32_t fn) {
+  Skips skips;
+  if (prefill_) {
+    // A backward runs without prepare; set_data may have come between.
+    if (frame_.data != prefill_->data) fill_args();
+    skips.skip = prefill_->skip.data();
+    skips.n = prefill_->skip.size();
+    skips.data = prefill_->data;
+  }
   const int32_t status =
-      jit_ ? jit_->run(m_, fn, frame_) : interpret(m_, fn, frame_);
+      jit_ ? jit_->run(m_, fn, frame_) : interpret_with(m_, fn, frame_, skips);
   if (status != 0) throw_failure();
 }
 
 double InterpRunner::forward(const double* params) {
   prepare(0, false);
-  load_params(m_.functions[ad_.fwd_fn], params);
-  run_or_throw(ad_.fwd_fn);
+  if (ad_.bwd_fn != kNone) {
+    // param_vals_ holds the forward's parameters (the constructor's).
+    for (const CellAt& p : param_vals_) {
+      copy_values(vals_.data() + p.off, params, p.len);
+      params += p.len;
+    }
+    STANLI_RUN_DIRECT(fwd, ad_.fwd_fn);
+  } else {
+    load_params(m_.functions[ad_.fwd_fn], params);
+    run_or_throw(ad_.fwd_fn);
+  }
   frame_.reverse_ready = true;
   return frame_.lp;
 }
@@ -1697,9 +1883,8 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
   if (!frame_.reverse_ready)
     throw std::logic_error(
         "StanLIR: a reverse sweep needs a successful forward first");
-  const Function& bwd = m_.functions[ad_.bwd_fn];
-  std::fill(adj_.begin(), adj_.end(), 0.0);
-  if (bwd.multi_sweep)
+  zero_values(adj_.data(), adj_.size());
+  if (frame_.multi_sweep)
     frame_.tape.rewind_cursors();
   else
     frame_.reverse_ready = false;
@@ -1728,15 +1913,17 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
       seeds += r.len;
     }
   }
-  run_or_throw(ad_.bwd_fn);
+  STANLI_RUN_DIRECT(bwd, ad_.bwd_fn);
   for (const CellAt& p : param_cells_) {
     if (p.off >= 0)
-      std::memcpy(grad, adj_.data() + p.off, (size_t)p.len * sizeof(double));
+      copy_values(grad, adj_.data() + p.off, p.len);
     else if (!continue_params)
       std::fill(grad, grad + p.len, 0.0);
     grad += p.len;
   }
 }
+
+#undef STANLI_RUN_DIRECT
 
 void InterpRunner::backward(double* grad) { run_backward(nullptr, 1.0, grad); }
 
@@ -1750,6 +1937,14 @@ void InterpRunner::reverse_continue(const double* seeds, double lp_adj,
 }
 
 void InterpRunner::read_results(uint32_t fn, double* out) const {
+  if (fn == ad_.fwd_fn && ad_.bwd_fn != kNone) {
+    // result_vals_ holds the forward's results (the constructor's).
+    for (const CellAt& r : result_vals_) {
+      copy_values(out, vals_.data() + r.off, r.len);
+      out += r.len;
+    }
+    return;
+  }
   for (ValueId r : m_.functions[fn].results) {
     const int64_t len = m_.type(r).size();
     std::memcpy(out, vals_.data() + m_.val_offset[r.v],
@@ -2161,6 +2356,55 @@ extern "C" void jit_dot_pullback(double* adj, const double* x, int64_t n,
   stanli::ir::dot_pullback(adj, x, n, seed);
 }
 
+// Bulk moves for long values. Each element gets the bits that the
+// interpreter's element-by-element loop gives it; the compiler may
+// vectorize these loops because the ranges do not overlap.
+extern "C" void jit_bulk_zero(double* dst, int64_t n) noexcept {
+  std::memset(dst, 0, static_cast<size_t>(n) * sizeof(double));
+}
+extern "C" void jit_bulk_copy(double* dst, const double* src,
+                              int64_t n) noexcept {
+  std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(double));
+}
+extern "C" void jit_bulk_fill(double* dst, double val, int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) dst[k] = val;
+}
+extern "C" void jit_bulk_add_adj(double* __restrict dst,
+                                 const double* __restrict src,
+                                 int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) dst[k] += src[k];
+}
+// idx[k] as an index into `size` elements when checked_index accepts it;
+// -1 otherwise (generated code then raises checked_index's error).
+inline int64_t bulk_index(double raw, int64_t size) {
+  if (!(raw >= 0.0 && raw < static_cast<double>(size))) return -1;
+  const int64_t i = static_cast<int64_t>(raw);
+  return static_cast<double>(i) == raw ? i : -1;
+}
+extern "C" int64_t jit_bulk_gather(double* __restrict dst,
+                                   const double* __restrict src, int64_t size,
+                                   const double* __restrict idx,
+                                   int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) {
+    const int64_t i = bulk_index(idx[k], size);
+    if (i < 0) return k;
+    dst[k] = src[i];
+  }
+  return n;
+}
+extern "C" int64_t jit_bulk_scatter_add(double* __restrict dst,
+                                        const double* __restrict src,
+                                        int64_t size,
+                                        const double* __restrict idx,
+                                        int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) {
+    const int64_t i = bulk_index(idx[k], size);
+    if (i < 0) return k;
+    dst[i] += src[k];
+  }
+  return n;
+}
+
 template <typename F>
 const void* fn_ptr(F* f) {
   return reinterpret_cast<const void*>(f);
@@ -2196,12 +2440,22 @@ STANLI_JIT_CHECK_FN(jit_reduce_value, stanli_jit_reduce_value_fn);
 STANLI_JIT_CHECK_FN(jit_reduce_pullback, stanli_jit_reduce_pullback_fn);
 STANLI_JIT_CHECK_FN(jit_dot_value, stanli_jit_dot_value_fn);
 STANLI_JIT_CHECK_FN(jit_dot_pullback, stanli_jit_dot_pullback_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_zero, stanli_jit_bulk_zero_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_copy, stanli_jit_bulk_copy_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_fill, stanli_jit_bulk_fill_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_add_adj, stanli_jit_bulk_add_adj_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_gather, stanli_jit_bulk_index_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_scatter_add, stanli_jit_bulk_index_fn);
 #undef STANLI_JIT_CHECK_FN
 static_assert(STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
                   STANLI_JIT_FN_MESSAGE_SPEC == 33 &&
                   STANLI_JIT_FN_CALL_KERNEL_DYN == 34 &&
                   STANLI_JIT_FN_REDUCE_PULLBACK == 41 &&
-                  STANLI_JIT_FN_DOT_PULLBACK == 43 && STANLI_JIT_FN_COUNT == 44,
+                  STANLI_JIT_FN_DOT_PULLBACK == 43 &&
+                  STANLI_JIT_FN_BULK_ZERO == 44 &&
+                  STANLI_JIT_FN_BULK_ADD_ADJ == 47 &&
+                  STANLI_JIT_FN_BULK_SCATTER_ADD == 49 &&
+                  STANLI_JIT_FN_COUNT == 50,
               "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
 static_assert(sizeof(stanli_jit_frame_offsets) == 51 * sizeof(uint32_t),
               "frame offsets changed: update rust/stanli_jit/src/slr1.rs");
@@ -2260,6 +2514,12 @@ extern "C" const void* const* stanli_jit_default_fns() noexcept {
       fn_ptr(&jit_reduce_value),
       fn_ptr(&jit_reduce_pullback),
       fn_ptr(&jit_dot_value),
-      fn_ptr(&jit_dot_pullback)};
+      fn_ptr(&jit_dot_pullback),
+      fn_ptr(&jit_bulk_zero),
+      fn_ptr(&jit_bulk_copy),
+      fn_ptr(&jit_bulk_fill),
+      fn_ptr(&jit_bulk_add_adj),
+      fn_ptr(&jit_bulk_gather),
+      fn_ptr(&jit_bulk_scatter_add)};
   return table;
 }
