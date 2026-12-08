@@ -13,3 +13,27 @@ jobs:
       # drifts across clang-format major versions.
       - run: pip install clang-format==22.1.8
       - run: ./tools/format.sh --check
+  rust:
+    name: rustfmt, clippy, and stanli_jit unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Cargo crates
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-lint-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
+          restore-keys: cargo-lint-
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path rust/stanli_jit/Cargo.toml --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --locked --manifest-path rust/stanli_jit/Cargo.toml --all-targets -- -D warnings
+      - name: Run Rust unit tests
+        run: cargo test --locked --manifest-path rust/stanli_jit/Cargo.toml
