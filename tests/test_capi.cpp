@@ -5,6 +5,7 @@
 // carry row/column indices in column-major order. This test is intentionally
 // at the ABI boundary so a second flattening policy in capi.cpp cannot drift.
 #include "../runtime/ext/bridgestan.h"
+#include "build_expectations.hpp"
 #include "env_helpers.hpp"
 
 #include <stanli/capi.h>
@@ -4787,6 +4788,8 @@ void test_output_columns() {
 }
 
 int main() {
+  if (!embedded_stanc_matches_build() || !thread_safety_matches_build())
+    return 1;
   test_output_columns();
   test_single_chain_arguments();
   test_models_on_separate_threads();

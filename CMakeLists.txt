@@ -188,7 +188,7 @@ endif()
 # through the environment. The tests that use them carry the debug_switches
 # label (STANLI_DEBUG_SWITCH_TESTS below). In an OFF build a case that needs a
 # switch skips itself (tests/env_helpers.hpp), and a test whose every case
-# needs one is disabled (STANLI_DEBUG_SWITCH_ONLY_TESTS); tools/dev_setup.sh
+# needs one is built but not registered with CTest; tools/dev_setup.sh
 # configures ON. STANLI_NO_INTERPRETER, STANLI_ISA and
 # STANLI_NO_FUSED_DENSITY are not developer switches.
 option(STANLI_DEBUG_SWITCHES
@@ -197,7 +197,6 @@ if(NOT STANLI_DEBUG_SWITCHES)
   target_compile_definitions(stanmath INTERFACE STANLI_NO_DEBUG_SWITCHES=1)
 endif()
 set(STANLI_DEBUG_SWITCH_TESTS)
-set(STANLI_DEBUG_SWITCH_ONLY_TESTS)
 
 # Chains in threads. stan-math's autodiff stack is a plain static unless
 # STAN_THREADS is defined, in which case it is thread_local (__thread on
@@ -1173,8 +1172,10 @@ endif()
 # Single-threaded tests stub the one TBB symbol stan-math's rev core needs.
 # OPTIMIZED is for a test whose own code dominates its run time: it builds at
 # -O2 without the shared PCH, which costs a little compile time.
+# DEBUG_SWITCHES_ONLY: every case of the test sets a developer switch, so a
+# build without the switches compiles it but does not register it.
 function(stanli_add_test NAME)
-  cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED" "" "ARGS")
+  cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED;DEBUG_SWITCHES_ONLY" "" "ARGS")
   add_executable(${NAME} tests/${NAME}.cpp
     $<TARGET_OBJECTS:stanli_tbb_stub>)
   add_dependencies(${NAME} stanli_mir_fixtures)
@@ -1196,6 +1197,9 @@ function(stanli_add_test NAME)
       VERBATIM)
   endif()
   # Tests run from the repo root so fixture paths are stable.
+  if(_test_DEBUG_SWITCHES_ONLY AND NOT STANLI_DEBUG_SWITCHES)
+    return()
+  endif()
   add_test(NAME ${NAME} COMMAND ${NAME} ${_test_ARGS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endfunction()
@@ -1358,19 +1362,22 @@ add_test(NAME test_check_external_compiler
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_external_compiler.cmake)
 file(GLOB STANLI_COGMOD_SOURCES
      "${CMAKE_CURRENT_SOURCE_DIR}/tests/cogmod/cm_*.stan")
-foreach(_stanli_cogmod_source IN LISTS STANLI_COGMOD_SOURCES)
-  get_filename_component(_stanli_cogmod "${_stanli_cogmod_source}" NAME_WE)
-  add_test(NAME test_cross_path_${_stanli_cogmod}
-           COMMAND stanli_check tests/cogmod/${_stanli_cogmod}.stan
-                   tests/cogmod/${_stanli_cogmod}.json --cross
-                   --cross-points 13
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_cross_path_${_stanli_cogmod} PROPERTIES
-    PASS_REGULAR_EXPRESSION "CROSS OK "
-    FAIL_REGULAR_EXPRESSION "CROSS (FAIL|SKIP)")
-  list(APPEND STANLI_DEBUG_SWITCH_TESTS test_cross_path_${_stanli_cogmod})
-  list(APPEND STANLI_DEBUG_SWITCH_ONLY_TESTS test_cross_path_${_stanli_cogmod})
-endforeach()
+# The cross-path matrix forces each engine through developer switches, so it
+# is registered only in a build that reads them.
+if(STANLI_DEBUG_SWITCHES)
+  foreach(_stanli_cogmod_source IN LISTS STANLI_COGMOD_SOURCES)
+    get_filename_component(_stanli_cogmod "${_stanli_cogmod_source}" NAME_WE)
+    add_test(NAME test_cross_path_${_stanli_cogmod}
+             COMMAND stanli_check tests/cogmod/${_stanli_cogmod}.stan
+                     tests/cogmod/${_stanli_cogmod}.json --cross
+                     --cross-points 13
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_cross_path_${_stanli_cogmod} PROPERTIES
+      PASS_REGULAR_EXPRESSION "CROSS OK "
+      FAIL_REGULAR_EXPRESSION "CROSS (FAIL|SKIP)")
+    list(APPEND STANLI_DEBUG_SWITCH_TESTS test_cross_path_${_stanli_cogmod})
+  endforeach()
+endif()
 add_executable(bench_grad tools/bench_grad.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
 add_executable(test_benchmark_timer tests/test_benchmark_timer.cpp)
@@ -1759,7 +1766,7 @@ set(STANLI_TESTS
   test_mir_unary_fallback test_mir_binary_fallback test_mir_reduction_fallback
   test_fast_math test_pass_dump
   test_function_registry test_function_shape
-  test_solve test_solve_forwards test_solve_reuse test_cross_path
+  test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
   test_stanlir test_stanlir_passes test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_reroll
@@ -1773,6 +1780,7 @@ set(STANLI_TESTS
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()
+stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 # These two hold values bit for bit to references computed in CmdStan's
 # order without FMA, which is the strict tier's contract; the default tier
 # contracts multiply-adds.
@@ -1784,11 +1792,14 @@ if(STANLI_STAN_DENSITY_ORACLE)
   # CI selects the tests of an oracle build by label (ctest -L).
   set_property(TEST test_density_fused APPEND PROPERTY LABELS stan_math_oracle)
 endif()
-# The parts of these two that check the environment switches themselves.
-foreach(_stanli_split test_wa_parallel test_pass_dump)
-  add_test(NAME ${_stanli_split}_switches COMMAND ${_stanli_split} --switches
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-endforeach()
+# The parts of these two that check the environment switches themselves,
+# which only a build that reads the switches can run.
+if(STANLI_DEBUG_SWITCHES)
+  foreach(_stanli_split test_wa_parallel test_pass_dump)
+    add_test(NAME ${_stanli_split}_switches COMMAND ${_stanli_split} --switches
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  endforeach()
+endif()
 set_tests_properties(test_ode_prog PROPERTIES TIMEOUT 180)
 
 # The C ABI lives only in the shared library. Test it through that shipped
@@ -1804,55 +1815,81 @@ if(STANLI_FAST_TEST_TUS)
 endif()
 add_test(NAME test_capi COMMAND test_capi
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+# Its cases that run chains in threads need STAN_THREADS, which
+# STANLI_THREADS defines outside Emscripten, and it fails when the library
+# disagrees.
+if(STANLI_THREADS AND NOT EMSCRIPTEN)
+  target_compile_definitions(test_capi PRIVATE STANLI_TEST_EXPECT_THREAD_SAFE=1)
+else()
+  target_compile_definitions(test_capi PRIVATE STANLI_TEST_EXPECT_THREAD_SAFE=0)
+endif()
 
 # Parallel chains with dense linear algebra, through the shipped library.
-# getrusage and the thread count are POSIX-only. Without the accelerated
-# kernels (stanli_accelerated_kernels), test_blas_determinism and
-# test_blas_determinism_parallel_blas_plain run and the others skip.
+# getrusage and the thread count are POSIX-only. Every variant compiles Stan
+# source, so it needs the embedded compiler, and each one is registered only
+# in a build that has what it checks; the test fails when the library lacks
+# it. The accelerated kernels run with STANLI_ACCELERATE on macOS 15 or later
+# (Darwin 24), where tests/accelerated_kernels.hpp expects them. Without
+# them, test_blas_determinism and its _parallel_blas_plain variant run; with
+# them, its _parallel_blas variant and test_blas_chains_* run instead, the
+# latter only with threaded chains and their _parallel_* runs only with the
+# developer switch STANLI_PERFORMANCE_CORES.
+set(STANLI_TEST_ACCELERATED_KERNELS OFF)
+if(STANLI_ACCELERATE AND CMAKE_HOST_APPLE AND NOT CMAKE_CROSSCOMPILING AND
+   CMAKE_HOST_SYSTEM_VERSION VERSION_GREATER_EQUAL 24)
+  set(STANLI_TEST_ACCELERATED_KERNELS ON)
+endif()
 if(NOT WIN32)
   # The same gradient in many processes at once gives the same bits.
   add_executable(test_blas_determinism tests/test_blas_determinism.cpp)
   target_link_libraries(test_blas_determinism PRIVATE stanli_shared
                         Threads::Threads)
-  add_test(NAME test_blas_determinism COMMAND test_blas_determinism
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_blas_determinism PROPERTIES SKIP_RETURN_CODE 77)
-  add_test(NAME test_blas_determinism_parallel_blas
-           COMMAND test_blas_determinism --parallel-blas
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_blas_determinism_parallel_blas PROPERTIES
-                       SKIP_RETURN_CODE 77)
-  add_test(NAME test_blas_determinism_parallel_blas_plain
-           COMMAND test_blas_determinism --parallel-blas-plain
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_blas_determinism_parallel_blas_plain PROPERTIES
-                       SKIP_RETURN_CODE 77)
   add_executable(test_blas_chains tests/test_blas_chains.cpp)
   target_link_libraries(test_blas_chains PRIVATE stanli_shared Threads::Threads)
-  foreach(_model gp product)
-    add_test(NAME test_blas_chains_${_model} COMMAND test_blas_chains ${_model}
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_blas_chains_${_model} PROPERTIES
-                         SKIP_RETURN_CODE 77)
-    foreach(_cores free filled)
-      set(_name test_blas_chains_${_model}_parallel_${_cores})
-      add_test(NAME ${_name} COMMAND test_blas_chains ${_model} ${_cores}
-               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-      set_tests_properties(${_name} PROPERTIES SKIP_RETURN_CODE 77)
-      list(APPEND STANLI_DEBUG_SWITCH_TESTS ${_name})
-      list(APPEND STANLI_DEBUG_SWITCH_ONLY_TESTS ${_name})
-    endforeach()
+  foreach(_target test_blas_determinism test_blas_chains)
+    target_compile_definitions(${_target} PRIVATE
+      STANLI_TEST_EXPECT_EMBEDDED_STANC=$<BOOL:${STANLI_EMBED_OBJECT}>)
   endforeach()
+  if(STANLI_EMBED_OBJECT)
+    add_test(NAME test_blas_determinism COMMAND test_blas_determinism
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    if(STANLI_TEST_ACCELERATED_KERNELS)
+      add_test(NAME test_blas_determinism_parallel_blas
+               COMMAND test_blas_determinism --parallel-blas
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    else()
+      add_test(NAME test_blas_determinism_parallel_blas_plain
+               COMMAND test_blas_determinism --parallel-blas-plain
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
+  endif()
+  if(STANLI_EMBED_OBJECT AND STANLI_TEST_ACCELERATED_KERNELS AND STANLI_THREADS)
+    foreach(_model gp product)
+      add_test(NAME test_blas_chains_${_model} COMMAND test_blas_chains ${_model}
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      if(STANLI_DEBUG_SWITCHES)
+        foreach(_cores free filled)
+          set(_name test_blas_chains_${_model}_parallel_${_cores})
+          add_test(NAME ${_name} COMMAND test_blas_chains ${_model} ${_cores}
+                   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+          list(APPEND STANLI_DEBUG_SWITCH_TESTS ${_name})
+        endforeach()
+      endif()
+    endforeach()
+  endif()
 endif()
 
-# The Laplace whitening builder, through the same boundary.
+# The Laplace whitening builder, through the same boundary. Its models are
+# Stan source, so only a build with the embedded compiler registers it.
 add_executable(test_laplace_capi tests/test_laplace_capi.cpp)
 target_link_libraries(test_laplace_capi PRIVATE stanli_shared)
 if(STANLI_FAST_TEST_TUS)
   target_compile_options(test_laplace_capi PRIVATE -O0)
 endif()
-add_test(NAME test_laplace_capi COMMAND test_laplace_capi
-         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+if(STANLI_EMBED_OBJECT)
+  add_test(NAME test_laplace_capi COMMAND test_laplace_capi
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
 
 # Fuzz targets for input that arrives from callers as bytes or sizes: the
 # whitening member of the BridgeStan manifest, the low-rank whitening and
@@ -1904,6 +1941,13 @@ if(STANLI_FAST_TEST_TUS)
 endif()
 add_test(NAME test_function COMMAND test_function
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+# These C ABI tests compile Stan source in the cases that need the embedded
+# compiler, and the first three check the error path without it. Each one
+# fails when the library disagrees with the build about which it has.
+foreach(_target test_capi test_capi_algorithms test_function test_laplace_capi)
+  target_compile_definitions(${_target} PRIVATE
+    STANLI_TEST_EXPECT_EMBEDDED_STANC=$<BOOL:${STANLI_EMBED_OBJECT}>)
+endforeach()
 if(Python3_Interpreter_FOUND)
   add_executable(capi_function_reference tests/capi_function_reference.cpp)
   target_link_libraries(capi_function_reference PRIVATE stanli_shared)
@@ -1911,6 +1955,19 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME standalone_function_reference
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_function_reference.py
             $<TARGET_FILE:capi_function_reference>)
+endif()
+
+# Every checkout under deps/ that is present, deps/stanc3/*.src and the
+# stamps of the embedded compiler this build links agree with deps/pins.env
+# (tools/toolchain.py check_deps). Outside the Python 3.11 block below: a
+# drifted dependency must fail every build that runs ctest.
+add_test(NAME test_deps_pins
+         COMMAND ${Python3_EXECUTABLE} tests/test_deps_pins.py
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+if(STANLI_EMBED_OBJECT)
+  get_filename_component(_stanli_embed_dir "${STANLI_EMBED_OBJECT}" DIRECTORY)
+  set_tests_properties(test_deps_pins PROPERTIES
+    ENVIRONMENT "STANLI_EMBED_DIR=${_stanli_embed_dir}")
 endif()
 
 # The conformance gate has its own failure modes (parser drift, a broad policy
@@ -1957,6 +2014,16 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_benchmark_points
            COMMAND ${Python3_EXECUTABLE} tests/test_benchmark_points.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # The point generator's tests load this build's library into Python and
+  # run the vectorize probe built beside the embedded object; with both
+  # named, a missing one fails them. Not in a sanitizer build, whose library
+  # an ordinary interpreter cannot load, nor on Windows, where the tests do
+  # not look for a DLL.
+  if(STANLI_EMBED_OBJECT AND NOT STANLI_SANITIZE AND NOT WIN32)
+    get_filename_component(_stanli_embed_dir "${STANLI_EMBED_OBJECT}" DIRECTORY)
+    set_tests_properties(test_benchmark_points PROPERTIES ENVIRONMENT
+      "STANLI_LIB=$<TARGET_FILE:stanli_shared>;STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
+  endif()
   add_test(NAME test_corpus_inventory
            COMMAND ${Python3_EXECUTABLE} tests/test_corpus_inventory.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -2271,8 +2338,9 @@ endif()
 # Tests that set developer switches, to turn a pass off for a differential
 # check, force an engine, or read a diagnostic. They carry the debug_switches
 # label (ctest -L debug_switches). An OFF build ignores the switches, so a
-# case that needs one skips itself there; the tests listed as switch-only
-# have no case left to run and are disabled in an OFF build.
+# case that needs one skips itself there; a test with no case left to run
+# (test_cross_path, the cross-path matrix, the --switches runs and the
+# test_blas_chains_*_parallel_* runs) is not registered in an OFF build.
 list(APPEND STANLI_DEBUG_SWITCH_TESTS
   test_execution_report test_sampler_parity test_lower
   test_structured_checks
@@ -2283,22 +2351,12 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS
   test_write_array_semantics
   callback_geometry
   test_run_rng test_eigen)
-list(APPEND STANLI_DEBUG_SWITCH_ONLY_TESTS
-  test_cross_path
-  test_wa_parallel_switches test_pass_dump_switches)
 foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_TESTS)
   if(TEST ${_stanli_switch_test})
     set_property(TEST ${_stanli_switch_test} APPEND PROPERTY
                  LABELS debug_switches)
   endif()
 endforeach()
-if(NOT STANLI_DEBUG_SWITCHES)
-  foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_ONLY_TESTS)
-    if(TEST ${_stanli_switch_test})
-      set_property(TEST ${_stanli_switch_test} PROPERTY DISABLED TRUE)
-    endif()
-  endforeach()
-endif()
 
 # ctest starts the tests with the highest COST first. Without timing data
 # from an earlier run in the same build tree, which is the case in CI, all

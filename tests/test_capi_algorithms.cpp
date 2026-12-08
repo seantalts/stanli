@@ -11,6 +11,8 @@
 // to five standard errors. ADVI is stochastic optimization stopped by a
 // relative-ELBO rule, so its own error dominates and its bands are wider;
 // each is stated where it is used.
+#include "build_expectations.hpp"
+
 #include <stanli/capi.h>
 
 #include <chrono>
@@ -1442,6 +1444,7 @@ void test_fatal_errors_end_algorithms() {
 }
 
 int main() {
+  if (!embedded_stanc_matches_build()) return 1;
   test_fatal_errors_end_algorithms();
   stanli_model* m = load("alg_gauss");
   if (m != nullptr) {

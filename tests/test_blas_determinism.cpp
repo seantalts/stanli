@@ -13,10 +13,13 @@
 // parallel_blas option on, so that Accelerate may use its own threads in
 // dpotrf, dpotri and dgemv, must agree with the option off to rounding level
 // in every one of 400 gradients in one process (kParallelBlasTolerance).
-// Without the accelerated kernels the option changes nothing, so this
-// skips, and --parallel-blas-plain checks instead that the option is
-// accepted and gives the same bits at N = 151.
+// Without the accelerated kernels the option changes nothing, and
+// --parallel-blas-plain checks instead that the option is accepted and gives
+// the same bits at N = 151. CMake registers each of the two only in a build
+// where it applies, so each fails on the other kind of build, and all of
+// them fail without the embedded compiler.
 #include "accelerated_kernels.hpp"
+#include "build_expectations.hpp"
 
 #include <stanli/capi.h>
 
@@ -158,10 +161,12 @@ int parallel_blas_repeats() {
   const int state = accelerated_kernels_state();
   if (state < 0) return 1;
   if (state == 0) {
-    std::printf(
-        "SKIP: no accelerated dense kernels here, so parallel_blas changes "
-        "nothing (test_blas_determinism_parallel_blas_plain checks that)\n");
-    return 77;
+    std::fprintf(
+        stderr,
+        "FAIL --parallel-blas needs the accelerated dense kernels, which this "
+        "library does not run; CMake registers it only where they run, and "
+        "--parallel-blas-plain covers the other builds\n");
+    return 1;
   }
   const int repeats = 400;
   bool ok = true;
@@ -198,11 +203,12 @@ int parallel_blas_plain() {
   const int state = accelerated_kernels_state();
   if (state < 0) return 1;
   if (state > 0) {
-    std::printf(
-        "SKIP: the accelerated kernels are active, and "
-        "test_blas_determinism_parallel_blas compares parallel_blas on and "
-        "off\n");
-    return 77;
+    std::fprintf(
+        stderr,
+        "FAIL --parallel-blas-plain expects the plain dense kernels, but the "
+        "accelerated ones are active; CMake registers --parallel-blas for "
+        "such a build\n");
+    return 1;
   }
   stanli_model* off = model(151, false);
   stanli_model* on = model(151, true);
@@ -229,10 +235,7 @@ int parallel_blas_plain() {
 
 int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "--child") == 0) return child();
-  if (!stanli_has_embedded_stanc()) {
-    std::printf("SKIP: this build does not embed stanc\n");
-    return 77;
-  }
+  if (!require_embedded_stanc("test_blas_determinism")) return 1;
   if (argc > 1 && std::strcmp(argv[1], "--parallel-blas") == 0)
     return parallel_blas_repeats();
   if (argc > 1 && std::strcmp(argv[1], "--parallel-blas-plain") == 0)

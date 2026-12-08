@@ -1,6 +1,7 @@
 #include <stanli/function.hpp>
 #include <stanli/capi.h>
 #include <cstdlib>
+#include "build_expectations.hpp"
 #include "expect.hpp"
 #include "stdout_capture.hpp"
 
@@ -109,6 +110,7 @@ void typed_boundary(const std::string& mir) {
 int main() {
   using stanli::DataMap;
   using stanli::Function;
+  if (!embedded_stanc_matches_build()) return 1;
 
   try {
     const std::string source = slurp("tests/fixtures/standalone_compiled.stan");

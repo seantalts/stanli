@@ -14,8 +14,8 @@ import sys
 try:
     import numpy as np
 except ImportError as exc:
-    print(f"SKIP {pathlib.Path(__file__).name}: needs numpy and scipy ({exc})")
-    sys.exit(0)
+    # wheels.yml installs both before it runs this file.
+    sys.exit(f"FAIL {pathlib.Path(__file__).name}: needs numpy and scipy ({exc})")
 
 import stanli
 

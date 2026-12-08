@@ -154,8 +154,8 @@ class ControlBinaryTest(unittest.TestCase):
     def build(self, flags):
         compiler = find_tool("clang")
         objdump = find_tool("llvm-objdump", "objdump")
-        if not compiler or not objdump:
-            self.skipTest("clang and objdump are required")
+        self.assertTrue(compiler and objdump,
+                        "clang and objdump (or llvm-objdump) must be on PATH")
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp, "t.c")
             obj = pathlib.Path(tmp, "t.o")
@@ -178,8 +178,8 @@ class ControlBinaryTest(unittest.TestCase):
     def test_cli_exit_status(self):
         compiler = find_tool("clang")
         objdump = find_tool("llvm-objdump", "objdump")
-        if not compiler or not objdump:
-            self.skipTest("clang and objdump are required")
+        self.assertTrue(compiler and objdump,
+                        "clang and objdump (or llvm-objdump) must be on PATH")
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp, "t.c")
             src.write_text(CONTROL_SOURCE)

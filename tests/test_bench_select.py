@@ -142,8 +142,6 @@ class ControlTests(unittest.TestCase):
             "oncobayes2_blrm_exnex_combo3"))
 
     def test_every_control_is_quiet_in_the_published_run(self):
-        if not SUMMARY.exists():
-            self.skipTest("no published corpus run")
         spread = relative_spread(SUMMARY)
         limit = max(MAX_SPREAD, MAX_SPREAD_MULTIPLE * statistics.median(spread.values()))
         for name in select.CONTROLS:

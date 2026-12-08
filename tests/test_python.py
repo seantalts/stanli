@@ -895,9 +895,16 @@ def test_sampling_warnings_are_automatic_and_shared():
     assert "Informational" not in healthy, healthy
 
 
+def require_thread_safe():
+    # Every wheel builds with STANLI_THREADS, CMake's default, so a library
+    # that runs chains sequentially fails these tests instead of passing
+    # them unrun.
+    assert stanli.thread_safe(), \
+        "this library runs chains sequentially; wheels build with STANLI_THREADS"
+
+
 def test_unused_threads_per_chain_is_noted_once():
-    if not stanli.thread_safe():
-        return
+    require_thread_safe()
     note = ("Note: threads_per_chain = 2 has no effect on this model, "
             "which has no reduce_sum call to run in parallel.")
     m = stanli.Model(
@@ -1372,6 +1379,8 @@ def test_to_arviz_keeps_dims():
     try:
         import arviz  # noqa: F401
     except ImportError:
+        # arviz is optional and the wheel jobs do not install it.
+        print("skip: arviz not installed, to_arviz not exercised")
         return
     m = stanli.Model(stan_code=SHAPES_SOURCE)
     fit = m.sample(chains=2, seed=1, warmup=100, samples=50, refresh=0)
@@ -1985,8 +1994,7 @@ def _sample_and_deprecations(m, **kw):
 
 
 def test_sample_keeps_the_models_threads_per_chain():
-    if not stanli.thread_safe():
-        return
+    require_thread_safe()
     m = _reduce_sum_model(2)
     handle = m._m
     for given in ({}, {"threads_per_chain": 2}):
@@ -1999,8 +2007,7 @@ def test_sample_keeps_the_models_threads_per_chain():
 
 
 def test_sample_threads_per_chain_is_deprecated():
-    if not stanli.thread_safe():
-        return
+    require_thread_safe()
     m = _reduce_sum_model(2)
     fit, deprecations = _sample_and_deprecations(
         m, samples=10, **REDUCE_SUM_ARGS, threads_per_chain=1)
@@ -2013,8 +2020,7 @@ def test_sample_threads_per_chain_is_deprecated():
 
 
 def test_continue_from_threads_per_chain_is_deprecated():
-    if not stanli.thread_safe():
-        return
+    require_thread_safe()
     m = _reduce_sum_model(2)
     first = m.sample(samples=10, **REDUCE_SUM_ARGS)
     more, deprecations = _sample_and_deprecations(
@@ -2025,8 +2031,7 @@ def test_continue_from_threads_per_chain_is_deprecated():
 
 
 def test_reduce_sum_threads_preserve_transformed_data_seed():
-    if not stanli.thread_safe():
-        return
+    require_thread_safe()
     code = REDUCE_SUM_SOURCE.replace(
         "parameters {", "transformed data { real shift = normal_rng(0, 1); } parameters {")
     code = code.replace("mu ~ normal(0, 1)", "mu ~ normal(shift, 1)")

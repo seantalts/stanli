@@ -11,7 +11,6 @@ import json
 import math
 import os
 import pathlib
-import shutil
 import stat
 import subprocess
 import sys
@@ -1283,7 +1282,6 @@ class RunnerAndAggregateTests(unittest.TestCase):
         self.assertIn("missing_case_ids:2", broken.extra_gate_issues)
 
 
-@unittest.skipUnless(shutil.which("make"), "GNU Make is required")
 class ReferenceRuntimeTests(unittest.TestCase):
     # Match BridgeStan's dependency graph: the adapter alone does not need
     # the shared libraries, but every model links all of them. Refuse shared
