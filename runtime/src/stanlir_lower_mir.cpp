@@ -7156,8 +7156,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
         refuse("callback changes target/Jacobian state");
       L.builder().set_results({L.materialize(*out)});
       run_model_passes(*m, L.fn_, chunk_passes, false);
-      auto p = finish_program(m, L.fn_, true, false,
-                              passes.fast_math && !passes.strict);
+      auto p = finish_program(m, L.fn_, true, false, !passes.strict);
       p->kind = ProgramKind::Function;
       p->ins = std::move(ins);
       p->outs = {LiveOut{"value", 1, false}};
@@ -7280,11 +7279,9 @@ LowerResult lower_model_once(
       return refused(
           "body program too large: " + std::to_string(m->ops.size()) + " ops");
     run_model_passes(*m, L.fn_, passes, wa);
-    // A whole-model program keeps CmdStan's order of evaluation unless
-    // --fast-math: verify_refs holds the default mode to CmdStan, as it
-    // holds the strict tier.
-    auto p = finish_program(m, L.fn_, !wa, false,
-                            passes.fast_math && !passes.strict);
+    // The default tier contracts multiply-adds into FMA; the strict tier
+    // (STANLI_STRICT=1) keeps CmdStan's order of evaluation.
+    auto p = finish_program(m, L.fn_, !wa, false, !passes.strict);
     if (wa) p->wa_fn = L.fn_;
     p->kind = ProgramKind::Island;
     p->ins = L.ins_;
