@@ -274,6 +274,52 @@ uint32_t Builder::pool_offset(const std::vector<double>& x) {
   return at;
 }
 
+Builder::Mark Builder::mark() const {
+  Mark at;
+  at.types = m_.types.size();
+  at.ops = m_.ops.size();
+  at.operands = m_.operands.size();
+  at.regions = m_.regions.size();
+  at.functions = m_.functions.size();
+  at.pool = m_.pool.size();
+  at.sites = m_.sites.size();
+  at.messages = m_.messages.size();
+  at.message_specs = m_.message_specs.size();
+  at.idata = m_.idata.size();
+  at.data_pool = m_.data_pool.size();
+  at.storage_of = m_.storage_of.size();
+  at.fn = fn_;
+  at.region = region_;
+  if (region_ != kNone) at.region_ops = m_.regions[region_].ops.size();
+  if (fn_ != kNone) at.function = m_.functions[fn_];
+  return at;
+}
+
+void Builder::rollback(const Mark& at) {
+  m_.types.resize(at.types);
+  m_.ops.resize(at.ops);
+  m_.operands.resize(at.operands);
+  m_.regions.resize(at.regions);
+  m_.functions.resize(at.functions);
+  m_.pool.resize(at.pool);
+  m_.sites.resize(at.sites);
+  m_.messages.resize(at.messages);
+  m_.message_specs.resize(at.message_specs);
+  m_.idata.resize(at.idata);
+  m_.data_pool.resize(at.data_pool);
+  m_.storage_of.resize(at.storage_of);
+  fn_ = at.fn;
+  region_ = at.region;
+  if (region_ != kNone) m_.regions[region_].ops.resize(at.region_ops);
+  if (fn_ != kNone) m_.functions[fn_] = at.function;
+  for (auto& entry : pooled_) {
+    std::vector<uint32_t>& offsets = entry.second;
+    offsets.erase(std::remove_if(offsets.begin(), offsets.end(),
+                                 [&](uint32_t o) { return o >= at.pool; }),
+                  offsets.end());
+  }
+}
+
 ValueId Builder::constant_vec(const std::vector<double>& x) {
   const uint32_t at = pool_offset(x);
   const Type t = x.size() == 1 ? Type::scalar() : Type::vec((int32_t)x.size());

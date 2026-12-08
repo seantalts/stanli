@@ -1569,6 +1569,69 @@ void test_kernel_call() {
 
 }  // namespace
 
+// A whole model rolls its loops first. A loop whose rolled body refuses
+// (here a vector whose size is the loop variable) is unrolled where it
+// stands (Lowerer::for_stmt), or after lowering the whole model again when
+// a runtime If encloses it. Either way, the loops before and after it stay
+// rolled and read the values it leaves.
+//
+//   s = 0
+//   for (i in 1:3) s = s + x * i                              rolls
+//   for (j in 1:4) { vector[j] v = rep_vector(x, j); s = s + sum(v) * j }
+//   for (k in 1:2) s = s + x * x * k                          rolls
+//   target += s                       (36 x + 3 x^2; gradient 36 + 6 x)
+//
+// `nested` puts the refusing loop inside a rolled loop over i in 1:2 (its
+// terms then count twice), `branch` inside if (x > 0).
+void test_model_loop_refusal() {
+  for (const char* shape : {"plain", "nested", "branch"}) {
+    const std::string what = std::string("model loop refusal ") + shape;
+    Stmt refusing = for_(
+        "j", lit_int(1), lit_int(4),
+        {decl("v", "SVector", {var("j", kInt)}),
+         assign("v", fun("rep_vector", {var("x"), var("j", kInt)}, kVec)),
+         assign("s", add(var("s"),
+                         mul(fun("sum", {var("v", kVec)}), var("j", kInt))))});
+    const std::string kind = shape;
+    if (kind == "nested")
+      refusing = for_("n", lit_int(1), lit_int(2), {refusing});
+    else if (kind == "branch")
+      refusing = if_(cmp("Greater__", var("x"), lit_real(0)), {refusing});
+    std::vector<Stmt> body = {
+        decl("s", "SReal"),
+        assign("s", lit_real(0)),
+        for_("i", lit_int(1), lit_int(3),
+             {assign("s", add(var("s"), mul(var("x"), var("i", kInt))))}),
+        refusing,
+        for_("k", lit_int(1), lit_int(2),
+             {assign("s", add(var("s"),
+                              mul(mul(var("x"), var("x")), var("k", kInt))))}),
+        target(var("s"))};
+    MirIslandOptions o;
+    o.bind_extern = [](const std::string& name, OuterValue* ov) {
+      if (name != "x") return false;
+      *ov = scalar_in();
+      return true;
+    };
+    ModelPasses passes;
+    passes.enabled = false;
+    Island is;
+    is.res = lower_mir_model(body, o, passes);
+    is.values = {{"x", {0.7}}};
+    if (!lowered(what, is)) continue;
+    const Module& m = *is.res.program->module;
+    size_t fors = 0;
+    for (const ir::Op& op : m.ops) fors += op.kind == OpKind::For;
+    // The loops over i and k, and the one over n.
+    const size_t want_fors = kind == "nested" ? 3 : 2;
+    expect_true(what + ": " + std::to_string(fors) + " For", fors >= want_fors);
+    const double x = 0.7, copies = kind == "nested" ? 2 : 1;
+    const Run r = run(is, is.inputs(), {});
+    close(what + " lp", r.lp, 6 * x + copies * 30 * x + 3 * x * x);
+    close(what + " grad", grad_of(is, r, "x"), 6 + copies * 30 + 6 * x);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"if_else", test_if_else},
@@ -1578,6 +1641,7 @@ int main() {
       {"transforms_extrema", test_transforms_extrema},
       {"more_review", test_more_review},
       {"loops", test_loops},
+      {"model_loop_refusal", test_model_loop_refusal},
       {"break_continue", test_break_continue},
       {"function_return", test_function_return},
       {"target_messages", test_target_messages},

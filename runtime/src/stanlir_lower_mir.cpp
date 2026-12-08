@@ -619,7 +619,8 @@ class Lowerer {
   // Whole models: every for loop with known bounds stays rolled except
   // those in unroll_loops_, which a refusal inside their rolled form named.
   bool roll_first_ = false;
-  const std::set<const mir::Stmt*>* unroll_loops_ = nullptr;
+  // for_stmt adds a loop that it unrolls after a refusal (LoopSnapshot).
+  std::set<const mir::Stmt*>* unroll_loops_ = nullptr;
   // Whole models: the statements that version_stmt splits, which a refusal
   // for an integer that is not known named.
   const std::set<const mir::Stmt*>* version_stmts_ = nullptr;
@@ -688,6 +689,20 @@ class Lowerer {
   // more values than the run takes; an SSA value never changes, so the
   // record stays true wherever it is read.
   std::map<uint32_t, std::set<long>> value_sets_;
+  // value_sets_[key], whose earlier state is recorded while a LoopSnapshot
+  // is open.
+  std::set<long>& value_set(uint32_t key) {
+    if (open_snapshots_ > 0) {
+      const auto found = value_sets_.find(key);
+      value_set_log_.emplace_back(
+          key, found == value_sets_.end()
+                   ? std::nullopt
+                   : std::optional<std::set<long>>(found->second));
+    }
+    return value_sets_[key];
+  }
+  std::vector<std::pair<uint32_t, std::optional<std::set<long>>>>
+      value_set_log_;
   static constexpr size_t kMaxExtentVersions = 8;
   // The largest set recorded, and the most index combinations that
   // int_read_domain visits.
@@ -953,6 +968,50 @@ class Lowerer {
   // are saved is added to each.
   std::vector<Scopes*> snapshots_;
   int inline_depth_ = 0;
+
+  // A rolled loop of a whole model whose body refuses is unrolled where it
+  // stands: for_stmt returns the module and this lowerer to their state
+  // before the loop and unrolls it, as lower_model would after lowering
+  // the whole model again with the loop in unroll_loops_. Only state that
+  // the loop's lowering can change is kept. The module grows only by
+  // appends (Builder::Mark); value_sets_ is restored from value_set_log_,
+  // and data_names_ and data_at_ lose the values made since.
+  struct LoopSnapshot {
+    Builder::Mark module;
+    Scopes scopes;
+    std::vector<Frame> frames;
+    std::vector<Val> results;
+    std::vector<std::string> assigned_outer;
+    std::map<std::string, std::string> zero_decls;
+    std::set<std::string> adopted;
+    std::map<std::string, int> decl_count;
+    std::map<std::string, mir::Expr> pending_formal_exprs;
+    std::optional<Val> jac_sum;
+    Val expr_view;
+    std::string reduce_sum_notice;
+    ValueId params_in;
+    size_t rejects = 0, extent_versions = 0, value_set_log = 0;
+    size_t reduce_sum_fallbacks = 0, reduce_sum_chunks = 0, param_vals = 0;
+    size_t columns = 0, column_info = 0, ins = 0, rolled = 0;
+    uint32_t reject_region = kNone;
+    int inline_depth = 0;
+    bool track_target = false, compensate_next_loop = false;
+    bool roll_next_loop = false, iter_terms = false, prebinding = false;
+    // The refusal state (t_*) at the loop.
+    size_t int_loops = 0, refused_mark = 0;
+    const mir::Stmt* refused_loop = nullptr;
+    const mir::Stmt* version = nullptr;
+  };
+  LoopSnapshot take_snapshot() const;
+  void restore_snapshot(LoopSnapshot& at);
+  // LoopSnapshots taken and not yet released.
+  int open_snapshots_ = 0;
+  // The loops that stayed rolled, in order: a loop that refuses after
+  // another lowering of it stayed rolled goes back to lower_model, which
+  // unrolls every lowering of it.
+  std::vector<const mir::Stmt*> rolled_;
+  // try_int calls that catch a refusal: one inside them must reach them.
+  int refusal_catchers_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -1501,6 +1560,30 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
   }
   if ((exits || moving_bound) && compensate_next_loop_)
     refuse("a budget region map that may exit early");
+  // A refusal inside the rolled form that lower_model would answer by
+  // unrolling this loop is answered here (LoopSnapshot): when the loop
+  // would unroll within the limits of a retry, and has not stayed rolled
+  // elsewhere, and no enclosing runtime If or try_int could see the
+  // refusal or the restored scopes.
+  const mir::Stmt* const self = origin(&s);
+  const bool known_trips = roll_first_ && lo.known && hi.known && !moving_bound;
+  struct Open {
+    Lowerer& L;
+    std::optional<LoopSnapshot> at;
+    ~Open() {
+      if (at && --L.open_snapshots_ == 0) L.value_set_log_.clear();
+    }
+  } open{*this, std::nullopt};
+  if (known_trips && unroll_loops_ && snapshots_.empty() &&
+      refusal_catchers_ == 0 &&
+      std::find(rolled_.begin(), rolled_.end(), self) == rolled_.end()) {
+    const int64_t trips =
+        std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1);
+    if (trips <= kUnrollRetryMax && (!exits || trips <= kUnrollMax)) {
+      open.at.emplace(take_snapshot());
+      ++open_snapshots_;
+    }
+  }
   struct Restore {
     const mir::Stmt* loop;
     size_t mark;
@@ -1509,17 +1592,128 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
       t_rolled_mark = mark;
     }
   } restore{t_rolled_loop, t_rolled_mark};
-  if (roll_first_ && lo.known && hi.known && !moving_bound) {
-    t_rolled_loop = origin(&s);
+  if (known_trips) {
+    t_rolled_loop = self;
     t_rolled_mark = t_int_loops.size();
     // A loop that may exit early leaves its flags and results unknown
     // after it; unrolled, known values keep them known.
-    if (exits) t_int_loops.push_back(origin(&s));
+    if (exits) t_int_loops.push_back(self);
   }
-  if (exits || moving_bound)
-    while_loop(&s, body, nullptr, &lo);
-  else
-    rolled_for(s, lo, hi);
+  try {
+    if (exits || moving_bound)
+      while_loop(&s, body, nullptr, &lo);
+    else
+      rolled_for(s, lo, hi);
+  } catch (const Refuse& r) {
+    // lower_model_once's choice: a loop nested in this one that made a
+    // known integer unknown, then a statement to version, then this loop.
+    bool here = open.at && r.why != kOverOpBudget && t_refused_loop == self &&
+                t_version_stmt == nullptr;
+    for (size_t k = t_refused_mark; here && k < t_int_loops.size(); ++k)
+      here = unroll_loops_->count(t_int_loops[k]) != 0;
+    if (!here) throw;
+    restore_snapshot(*open.at);
+    unroll_loops_->insert(self);
+    t_rolled_loop = restore.loop;
+    t_rolled_mark = restore.mark;
+    // The unrolled form that a lowering with this loop in unroll_loops_
+    // takes (must_unroll above).
+    const long first = (long)lo.kv[0], last = (long)hi.kv[0];
+    if (last < first) return;
+    push_scope();
+    bind(kBreak, known_scalar(0, true), false);
+    bind(kContinue, known_scalar(0, true), false);
+    unroll(s, first, last);
+    pop_scope();
+    return;
+  }
+  if (known_trips) rolled_.push_back(self);
+}
+
+Lowerer::LoopSnapshot Lowerer::take_snapshot() const {
+  LoopSnapshot at;
+  at.module = b_.mark();
+  at.scopes = scopes_;
+  at.frames = frames_;
+  at.results = results_;
+  at.assigned_outer = assigned_outer;
+  at.zero_decls = zero_decls_;
+  at.adopted = adopted_;
+  at.decl_count = decl_count_;
+  at.pending_formal_exprs = pending_formal_exprs_;
+  at.jac_sum = jac_sum_;
+  at.expr_view = expr_view_;
+  at.reduce_sum_notice = reduce_sum_notice_;
+  at.params_in = params_in_;
+  at.rejects = rejects_;
+  at.extent_versions = extent_versions_;
+  at.value_set_log = value_set_log_.size();
+  at.reduce_sum_fallbacks = reduce_sum_fallbacks_.size();
+  at.reduce_sum_chunks = reduce_sum_chunks_.size();
+  at.param_vals = param_vals_.size();
+  at.columns = columns_.size();
+  at.column_info = column_info_.size();
+  at.ins = ins_.size();
+  at.rolled = rolled_.size();
+  at.reject_region = reject_region_;
+  at.inline_depth = inline_depth_;
+  at.track_target = track_target_;
+  at.compensate_next_loop = compensate_next_loop_;
+  at.roll_next_loop = roll_next_loop_;
+  at.iter_terms = iter_terms_;
+  at.prebinding = prebinding_;
+  at.int_loops = t_int_loops.size();
+  at.refused_mark = t_refused_mark;
+  at.refused_loop = t_refused_loop;
+  at.version = t_version_stmt;
+  return at;
+}
+
+void Lowerer::restore_snapshot(LoopSnapshot& at) {
+  b_.rollback(at.module);
+  const uint32_t first_value = (uint32_t)at.module.types;
+  for (size_t k = value_set_log_.size(); k-- > at.value_set_log;) {
+    auto& entry = value_set_log_[k];
+    if (entry.second)
+      value_sets_[entry.first] = std::move(*entry.second);
+    else
+      value_sets_.erase(entry.first);
+  }
+  value_set_log_.resize(at.value_set_log);
+  data_names_.erase(data_names_.lower_bound(first_value), data_names_.end());
+  data_at_.erase(data_at_.lower_bound(first_value), data_at_.end());
+  scopes_ = std::move(at.scopes);
+  frames_ = std::move(at.frames);
+  results_ = std::move(at.results);
+  assigned_outer = std::move(at.assigned_outer);
+  zero_decls_ = std::move(at.zero_decls);
+  adopted_ = std::move(at.adopted);
+  decl_count_ = std::move(at.decl_count);
+  pending_formal_exprs_ = std::move(at.pending_formal_exprs);
+  jac_sum_ = std::move(at.jac_sum);
+  expr_view_ = std::move(at.expr_view);
+  reduce_sum_notice_ = std::move(at.reduce_sum_notice);
+  params_in_ = at.params_in;
+  rejects_ = at.rejects;
+  extent_versions_ = at.extent_versions;
+  reduce_sum_fallbacks_.resize(at.reduce_sum_fallbacks);
+  reduce_sum_chunks_.resize(at.reduce_sum_chunks);
+  param_vals_.resize(at.param_vals);
+  columns_.resize(at.columns);
+  column_info_.resize(at.column_info);
+  ins_.resize(at.ins);
+  rolled_.resize(at.rolled);
+  reject_region_ = at.reject_region;
+  inline_depth_ = at.inline_depth;
+  track_target_ = at.track_target;
+  compensate_next_loop_ = at.compensate_next_loop;
+  roll_next_loop_ = at.roll_next_loop;
+  iter_terms_ = at.iter_terms;
+  prebinding_ = at.prebinding;
+  t_int_loops.resize(at.int_loops);
+  t_refused_mark = at.refused_mark;
+  t_refused_loop = at.refused_loop;
+  t_version_stmt = at.version;
 }
 
 void Lowerer::unroll(const mir::Stmt& s, long k, long hi) {
@@ -2908,7 +3102,7 @@ Val Lowerer::expr(const mir::Expr& e) {
           [&] { return counted_arm(e.args[2]); });
       if (bounded && !r.known && r.scalar() && r.is_int &&
           values.size() <= kMaxIntDomain)
-        value_sets_[r.v.v] = std::move(values);
+        value_set(r.v.v) = std::move(values);
       break;
     }
     case mir::Expr::EAnd:
@@ -3107,6 +3301,11 @@ long Lowerer::int_of(const mir::Expr& e) {
 }
 
 bool Lowerer::try_int(const mir::Expr& e, long* out) {
+  struct Catching {
+    int& n;
+    explicit Catching(int& count) : n(count) { ++n; }
+    ~Catching() { --n; }
+  } catching(refusal_catchers_);
   try {
     const Val v = expr(e);
     if (!v.known || !v.is_int || !v.scalar()) return false;
@@ -3184,14 +3383,14 @@ void Lowerer::int_read_domain(const Val& base, const std::vector<Val>& index,
     while (k > 0 && ++at[k - 1] == axes[k - 1].size()) at[--k] = 0;
     if (k == 0) break;
   }
-  value_sets_[read.v.v] = std::move(out);
+  value_set(read.v.v) = std::move(out);
 }
 
 void Lowerer::loop_index_domain(ValueId i, const Val& lo, const Val& hi) {
   if (!lo.known || !hi.known || hi.kv[0] < lo.kv[0] ||
       hi.kv[0] - lo.kv[0] >= (double)kMaxIntDomain)
     return;
-  std::set<long>& trips = value_sets_[i.v];
+  std::set<long>& trips = value_set(i.v);
   for (long t = (long)lo.kv[0]; t <= (long)hi.kv[0]; ++t)
     trips.insert(trips.end(), t);
 }
@@ -7312,7 +7511,7 @@ LowerResult lower_model_once(
     const std::vector<mir::Stmt>& body, const MirIslandOptions& options,
     const ModelPasses& passes, int64_t unroll_max, size_t op_budget,
     const std::map<std::string, OuterValue>& local_shapes,
-    const std::set<const mir::Stmt*>& unroll_loops,
+    std::set<const mir::Stmt*>& unroll_loops,
     const std::set<const mir::Stmt*>& version_stmts,
     const mir::Stmt** refused_loop, const mir::Stmt** version) {
   auto m = std::make_shared<Module>();

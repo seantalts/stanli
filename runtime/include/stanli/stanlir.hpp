@@ -726,6 +726,23 @@ class Builder {
   uint32_t current_region() const { return region_; }
   void set_region(uint32_t r) { region_ = r; }
 
+  // A point that rollback() returns the module and this builder to: the
+  // sizes of the module's tables, the current function and region, and the
+  // current region's op count. Everything that the builder added since is
+  // dropped. It assumes that the module grew only by the builder's
+  // appends: new values, ops, regions and table entries, ops at the end
+  // of the current region or of regions added since, and parameters of
+  // the current function (whose whole record the mark keeps).
+  struct Mark {
+    size_t types = 0, ops = 0, operands = 0, regions = 0, functions = 0;
+    size_t pool = 0, sites = 0, messages = 0, message_specs = 0, idata = 0;
+    size_t data_pool = 0, storage_of = 0, region_ops = 0;
+    uint32_t fn = kNone, region = kNone;
+    Function function;
+  };
+  Mark mark() const;
+  void rollback(const Mark& at);
+
   // The pool offset of a run of values that this builder added before, or
   // of `x` appended now. A program reads the same data container (a
   // matrix of setup rows, a table of indexes) at many sites, and a copy
