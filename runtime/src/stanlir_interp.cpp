@@ -19,6 +19,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 
 namespace stanli {
 namespace ir {
@@ -55,6 +58,33 @@ void tape_regrow(T*& data, int64_t& cap, int64_t need) {
   cap = n;
 }
 
+void tape_free_aligned(double* p) noexcept {
+#ifdef _WIN32
+  _aligned_free(p);
+#else
+  std::free(p);
+#endif
+}
+
+// TapeArena::f64 must be 64-byte aligned so aligned scratch slabs
+// (kScratchAlignment = 8 doubles) land on 64-byte boundaries on every
+// platform (glibc malloc/realloc only guarantees 16-byte alignment).
+void tape_regrow_aligned(double*& data, int64_t& cap, int64_t need) {
+  int64_t n = std::max<int64_t>({need, cap * 2, 64});
+  size_t bytes = (size_t)n * sizeof(double);
+  void* fresh = nullptr;
+#ifdef _WIN32
+  fresh = _aligned_malloc(bytes, 64);
+  if (!fresh) throw std::bad_alloc();
+#else
+  if (posix_memalign(&fresh, 64, bytes) != 0 || !fresh) throw std::bad_alloc();
+#endif
+  if (data && cap > 0) std::memcpy(fresh, data, (size_t)cap * sizeof(double));
+  tape_free_aligned(data);
+  data = static_cast<double*>(fresh);
+  cap = n;
+}
+
 }  // namespace
 
 void TapeArena::swap(TapeArena& o) noexcept {
@@ -73,7 +103,7 @@ void TapeArena::swap(TapeArena& o) noexcept {
 }
 
 void TapeArena::release() noexcept {
-  tape_free(f64);
+  tape_free_aligned(f64);
   tape_free(bits);
   tape_free(trips);
   f64 = nullptr;
@@ -86,7 +116,7 @@ void TapeArena::release() noexcept {
 void TapeArena::grow(int which, int64_t need) {
   switch (which) {
     case 0:
-      if (need > f64_cap) tape_regrow(f64, f64_cap, need);
+      if (need > f64_cap) tape_regrow_aligned(f64, f64_cap, need);
       break;
     case 1:
       if (need > bit_cap) {

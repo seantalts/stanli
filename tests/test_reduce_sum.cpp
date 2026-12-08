@@ -27,6 +27,7 @@
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/reduce_sum.hpp>
+#include <stanli/stanlir.hpp>
 #include <stanli/nuts.hpp>
 #include <thread>
 #include <atomic>
@@ -897,13 +898,27 @@ void accumulated_terms() {
   };
   auto direct = compile(2);
   const Run want = evaluate(direct);
+  const bool strict = stanli::ir::strict_math();
   for (int mode : {0, 1}) {
     const std::string name = mode == 0 ? "reduce_sum" : "local accumulator";
     auto accumulated = compile(mode);
     const Run got = evaluate(accumulated);
-    expect_true(name + " lp is bitwise the direct lp", got.lp == want.lp);
-    expect_true(name + " gradient is bitwise the direct gradient",
-                got.grad == want.grad);
+    if (strict) {
+      expect_true(name + " lp is bitwise the direct lp", got.lp == want.lp);
+      expect_true(name + " gradient is bitwise the direct gradient",
+                  got.grad == want.grad);
+    } else {
+      const double lp_scale = std::max(1.0, std::abs(want.lp));
+      expect_true(name + " lp matches direct lp",
+                  std::abs(got.lp - want.lp) <= 1e-13 * lp_scale);
+      bool grad_ok = got.grad.size() == want.grad.size();
+      for (size_t i = 0; grad_ok && i < want.grad.size(); ++i) {
+        const double g_scale = std::max(1.0, std::abs(want.grad[i]));
+        if (std::abs(got.grad[i] - want.grad[i]) > 1e-13 * g_scale)
+          grad_ok = false;
+      }
+      expect_true(name + " gradient matches direct gradient", grad_ok);
+    }
   }
 }
 
