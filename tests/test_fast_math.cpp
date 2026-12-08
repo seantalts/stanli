@@ -25,6 +25,7 @@ struct Run {
   int bernoulli = 0;
   int bernoulli_in_loops = 0;
   int normal = 0;
+  int normal_in_loops = 0;
   int quadratic = 0;
   double lp = 0;
   std::vector<double> grad;
@@ -46,6 +47,8 @@ Run run(const std::string& name, const CompileOptions& options) {
   r.bernoulli = bernoulli.outside;
   r.bernoulli_in_loops = bernoulli.inside;
   r.normal = count_opcode(cm.program, OP_NORMAL_LPDF);
+  r.normal_in_loops =
+      testutil::count_direct_calls(cm.program, OP_NORMAL_LPDF).inside;
   r.quadratic = count_opcode(cm.program, OP_LINEAR_GAUSSIAN_LPDF);
   Executor ex(std::move(cm.program));
   const int64_t n = ex.n_params();
@@ -93,22 +96,39 @@ void test_active_duplicates_merge() {
   expect_true("fast cse gradient matches default", close(fast, slow));
 }
 
-// The fusion on its own: the observation collapse would go on to replace
-// the fused density, so it is switched off here.
+// The fusion on its own. The strict tier keeps the loop and its scalar
+// density call, which runs once per trip, in CmdStan's order. The default
+// tier vectorizes the loop into one call (pass_vectorize_for_interp). Fast
+// mode unrolls the small density loop (pass_unroll_density_loops) for the
+// observation collapse, which test_observations_collapse checks; with the
+// collapse switched off, its gradient still agrees.
 void test_shared_parameter_fuses() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
   CompileOptions off, on;
   on.fast_math = true;
   const Run base = run("fast_math_shared", CompileOptions{});
   const Run slow = run("fast_math_shared", off);
+  test_setenv("STANLI_STRICT", "1");
+  const Run strict = run("fast_math_shared", off);
+  test_unsetenv("STANLI_STRICT");
   test_setenv("STANLI_NO_COLLAPSE", "1");
   const Run fast = run("fast_math_shared", on);
   test_unsetenv("STANLI_NO_COLLAPSE");
   expect_true("default options match explicit false", same_bits(base, slow));
-  expect_true("default keeps every scalar density", slow.normal == 16);
-  expect_true("fast fuses the loop", fast.normal == 1);
-  expect_true("fast program is smaller", fast.ops < slow.ops);
-  expect_true("fast fused gradient matches default", close(fast, slow));
+  expect_true("strict keeps the scalar density in the loop",
+              strict.normal == 1 && strict.normal_in_loops == 1);
+  expect_true("default fuses the loop",
+              slow.normal == 1 && slow.normal_in_loops == 0);
+  expect_true("default program is smaller than strict", slow.ops < strict.ops);
+  expect_true("default fused gradient matches strict", close(slow, strict));
+  expect_true("fast gradient without the collapse matches default",
+              close(fast, slow));
+  // With the collapse, as fast mode ships, the sixteen terms become one
+  // quadratic form, in a program no larger than default's fused loop.
+  const Run collapsed = run("fast_math_shared", on);
+  expect_true("fast fuses the loop",
+              collapsed.normal == 0 && collapsed.quadratic == 1);
+  expect_true("fast program is no larger", collapsed.ops <= slow.ops);
 }
 
 // Sixteen observations whose locations are mu * x[n] + mu: once fused, one
