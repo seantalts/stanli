@@ -18,7 +18,9 @@
 #include "expect.hpp"
 
 #include <stanli/density_layout.hpp>
+#include <stanli/reduce_sum.hpp>
 #include <stanli/row_kernel.hpp>
+#include <stanli/threading.hpp>
 #include "oplist.hpp"
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -995,6 +997,69 @@ void check_chunked() {
   }
 }
 
+// With a chain team (EvalState::reduce), a call whose work passes
+// kRowDispatchMinNs runs its chunks on the team's threads; the bits must be
+// those of the same chunks on one thread, for every team size.
+void check_team_bits() {
+  if (!thread_safe_build()) return;
+  const GlmFamily fams[] = {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog,
+                            GlmFamily::NormalId, GlmFamily::NegBinomial2Log};
+  for (GlmFamily fam : fams)
+    for (int sorted = 0; sorted <= 1; ++sorted) {
+      Case c = base_case(std::string(glm_family_name(fam)) + " team" +
+                             (sorted ? " sorted" : ""),
+                         fam);
+      c.gathers = 2;
+      c.sorted_j = sorted;
+      c.N = 60000;
+      c.G1 = 300;
+      c.G2 = 40;
+      c.z1 = kVectorZ;
+      c.z1_param = true;  // a backward over the rows, in chunks
+      c.base_param = true;
+      const Values v = values_of(c);
+      std::vector<Run> runs;
+      for (int threads : {1, 2, 4, 8}) {
+        Built b = build_fused(c, v);
+        OpListRunner ex(b.g);
+        fill_all(ex, b, v);
+        ReduceExecutionContext team(threads);
+        ex.executor().set_reduce_context(&team);
+        Run r;
+        r.grad.assign((size_t)ex.n_params(), 0.0);
+        r.lp = ex.gradient(r.grad.data());
+        runs.push_back(std::move(r));
+      }
+      expect_true(c.name + ": the team ran chunks",
+                row_dispatch_counts().team > 0);
+      for (size_t t = 1; t < runs.size(); ++t) {
+        bool same = same_bits(runs[t].lp, runs[0].lp) &&
+                    runs[t].grad.size() == runs[0].grad.size();
+        for (size_t i = 0; same && i < runs[0].grad.size(); ++i)
+          same = same_bits(runs[t].grad[i], runs[0].grad[i]);
+        expect_true(c.name + ": same bits with team " + std::to_string(t),
+                    same);
+      }
+      // Against the same op in one piece, within the default tier.
+      Run whole;
+      {
+        RowSplitScope one(1);
+        Built b = build_fused(c, v);
+        whole = run(b.g, b, v);
+      }
+      // The one-piece op adds neg_binomial_2_log_glm's row sums one row
+      // after another, as Stan Math does, so it is itself only within
+      // about N * 2^-53 * S of the exact sum; the chunks add them in
+      // another order.
+      const double S = term_scale(c, v);
+      const double tol = (double)(c.N + 20) * std::ldexp(1.0, -53) * S;
+      if (!(std::fabs(runs[0].lp - whole.lp) <= tol))
+        report_mismatch(c.name + ": chunked lp", runs[0].lp, whole.lp,
+                        "outside (N + 20) * 2^-53 * S");
+      expect_grad(c.name + ": chunked", runs[0].grad, whole.grad);
+    }
+}
+
 // The environment switches. STANLI_STRICT is read in every build; the
 // others need developer switches.
 void check_env() {
@@ -1678,6 +1743,7 @@ int main() {
                         GlmFamily::NormalId, GlmFamily::NegBinomial2Log})
     sorted_cases(fam);
   check_chunked();
+  check_team_bits();
   check_env();
   check_vectorize();
   check_stanlir_pass();

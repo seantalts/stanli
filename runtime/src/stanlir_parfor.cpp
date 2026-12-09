@@ -87,6 +87,13 @@ bool spin_until(const Ready& ready) {
 
 }  // namespace
 
+// A run posts its chunks by publishing (generation << 32 | 0) in claim_.
+// Every thread, the caller included, claims the next index with a
+// compare-and-swap that also checks the generation, so a worker that wakes
+// after the run is over (or while a later one runs) claims nothing and
+// touches nothing. The caller waits only for chunks that some thread has
+// claimed and is running: a worker that has not woken, or that the run
+// leaves out (max_threads), never holds it up.
 struct ParForTeam::Impl {
   explicit Impl(int threads) : threads_(threads) {
     if (threads < 1)
@@ -97,11 +104,15 @@ struct ParForTeam::Impl {
           "parallel team workers require a TLS-safe native build");
     try {
 #if defined(STAN_THREADS) && !defined(__EMSCRIPTEN__)
+      for (int i = 0; i < threads; ++i) {
+        wake_.push_back(std::make_unique<std::condition_variable>());
+        sleeping_.push_back(0);
+      }
       for (int i = 1; i < threads; ++i)
-        workers_.emplace_back([this] { worker(); });
+        workers_.emplace_back([this, i] { worker(i); });
 #endif
       std::unique_lock<std::mutex> lock(mu_);
-      done_.wait(lock, [&] { return ready_ == workers_.size(); });
+      done_cv_.wait(lock, [&] { return ready_ == workers_.size(); });
       if (startup_error_) std::rethrow_exception(startup_error_);
     } catch (...) {
       stop();
@@ -111,59 +122,78 @@ struct ParForTeam::Impl {
   ~Impl() { stop(); }
   int threads() const { return threads_; }
 
-  void run(size_t count, void* state, void (*work)(void*, size_t)) {
+  void run(size_t count, void* state, void (*work)(void*, size_t),
+           int max_threads) {
     if (busy_.test_and_set(std::memory_order_acquire))
       throw std::logic_error("parallel team already in use");
     struct Release {
       std::atomic_flag& busy;
       ~Release() { busy.clear(std::memory_order_release); }
     } release{busy_};
-    // One chunk, or no workers: nothing to share.
-    if (workers_.empty() || count <= 1) {
+    const int helpers =
+        std::min<int>((int)workers_.size(), std::max(max_threads, 1) - 1);
+    // One chunk, or no helpers: nothing to share.
+    if (helpers <= 0 || count <= 1) {
       for (size_t i = 0; i < count; ++i) run_chunk(work, state, i);
       return;
     }
-    // Every worker acknowledges every run before run() returns, so these
-    // fields stay put while any thread can read them.
+    if (count >= (size_t(1) << 32))
+      throw std::invalid_argument("parallel run has too many chunks");
+    // The fields of this run, published by the release store of claim_.
     errors_.assign(count, nullptr);
-    count_ = count;
+    count_.store(count, std::memory_order_relaxed);
     state_ = state;
     work_ = work;
-    next_.store(0, std::memory_order_relaxed);
-    remaining_.store(workers_.size(), std::memory_order_relaxed);
-    bool wake = false;
+    helpers_.store(helpers, std::memory_order_relaxed);
+    finished_.store(0, std::memory_order_relaxed);
+    const uint64_t gen = ++generation_;
     {
+      // Wake only the sleeping workers that this run takes.
       std::lock_guard<std::mutex> lock(mu_);
-      generation_.store(generation_.load(std::memory_order_relaxed) + 1,
-                        std::memory_order_release);
-      wake = sleepers_ > 0;
+      claim_.store(gen << 32, std::memory_order_release);
+      for (int w = 1; w <= helpers; ++w)
+        if (sleeping_[(size_t)w]) wake_[(size_t)w]->notify_one();
     }
-    if (wake) wake_.notify_all();
-    consume();
+    consume(gen);
+    // Every chunk is claimed; wait for those that others are running.
     const auto finished = [&] {
-      return remaining_.load(std::memory_order_acquire) == 0;
+      return finished_.load(std::memory_order_acquire) == count;
     };
-    if (!spin_until(finished)) {
-      std::unique_lock<std::mutex> lock(mu_);
-      done_.wait(lock, finished);
+    while (!finished()) {
+      cpu_relax();
+      if (!finished()) std::this_thread::yield();
     }
     for (const auto& error : errors_)
       if (error) std::rethrow_exception(error);
   }
 
  private:
-  void consume() {
-    for (size_t i = next_.fetch_add(1, std::memory_order_relaxed); i < count_;
-         i = next_.fetch_add(1, std::memory_order_relaxed)) {
+  // Claims and runs chunks of run `gen` until none is left. Returns at once
+  // when another run has been posted since.
+  void consume(uint64_t gen) {
+    for (;;) {
+      uint64_t c = claim_.load(std::memory_order_acquire);
+      for (;;) {
+        if ((c >> 32) != gen ||
+            (c & 0xffffffffu) >= count_.load(std::memory_order_relaxed))
+          return;
+        if (claim_.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel,
+                                         std::memory_order_acquire))
+          break;
+      }
+      // The chunk is ours, so the run cannot finish before it does: its
+      // fields stay put.
+      const size_t i = (size_t)(c & 0xffffffffu);
       try {
         run_chunk(work_, state_, i);
       } catch (...) {
         errors_[i] = std::current_exception();
       }
+      finished_.fetch_add(1, std::memory_order_acq_rel);
     }
   }
 
-  void worker() {
+  void worker(int id) {
     // No Stan vars survive a chunk; each thread owns its nested-tape stack.
     std::unique_ptr<stan::math::ChainableStack> tape;
     try {
@@ -172,35 +202,38 @@ struct ParForTeam::Impl {
       std::lock_guard<std::mutex> lock(mu_);
       if (!startup_error_) startup_error_ = std::current_exception();
       ++ready_;
-      done_.notify_all();
+      done_cv_.notify_all();
       return;
     }
-    size_t seen = 0;
+    uint64_t seen = 0;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      seen = generation_.load(std::memory_order_relaxed);
       ++ready_;
-      done_.notify_all();
+      done_cv_.notify_all();
     }
     const auto posted = [&] {
       return stopping_.load(std::memory_order_acquire) ||
-             generation_.load(std::memory_order_acquire) != seen;
+             (claim_.load(std::memory_order_acquire) >> 32) != seen;
     };
+    // A worker that the last run left out sleeps at once rather than
+    // spinning on cores that the run did not give it.
+    bool left_out = false;
     for (;;) {
-      if (!spin_until(posted)) {
+      if (left_out || !spin_until(posted)) {
         std::unique_lock<std::mutex> lock(mu_);
-        ++sleepers_;
-        wake_.wait(lock, posted);
-        --sleepers_;
+        sleeping_[(size_t)id] = 1;
+        // Woken by a run that takes this worker, or by stop().
+        wake_[(size_t)id]->wait(lock, [&] {
+          return stopping_.load(std::memory_order_acquire) ||
+                 ((claim_.load(std::memory_order_acquire) >> 32) != seen &&
+                  id <= helpers_.load(std::memory_order_relaxed));
+        });
+        sleeping_[(size_t)id] = 0;
       }
       if (stopping_.load(std::memory_order_acquire)) return;
-      seen = generation_.load(std::memory_order_acquire);
-      consume();
-      if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        // The caller may be asleep; it checks `remaining_` under the lock.
-        std::lock_guard<std::mutex> lock(mu_);
-        done_.notify_all();
-      }
+      seen = claim_.load(std::memory_order_acquire) >> 32;
+      left_out = id > helpers_.load(std::memory_order_relaxed);
+      if (!left_out) consume(seen);
     }
   }
 
@@ -209,7 +242,7 @@ struct ParForTeam::Impl {
       std::lock_guard<std::mutex> lock(mu_);
       stopping_.store(true, std::memory_order_release);
     }
-    wake_.notify_all();
+    for (auto& cv : wake_) cv->notify_all();
     for (auto& worker : workers_)
       if (worker.joinable()) worker.join();
   }
@@ -219,17 +252,22 @@ struct ParForTeam::Impl {
   // The current run; see run().
   void* state_ = nullptr;
   void (*work_)(void*, size_t) = nullptr;
-  size_t count_ = 0;
+  std::atomic<size_t> count_{0};
+  uint64_t generation_ = 0;
   std::vector<std::exception_ptr> errors_;
-  // Each on its own cache line: the claim counter is written for every
-  // chunk, the generation is polled by spinning workers.
-  alignas(64) std::atomic<size_t> next_{0};
-  alignas(64) std::atomic<size_t> generation_{0};
-  alignas(64) std::atomic<size_t> remaining_{0};
+  // Each on its own cache line: the claim word is written for every chunk,
+  // the finished count once per chunk.
+  alignas(64) std::atomic<uint64_t> claim_{0};
+  alignas(64) std::atomic<size_t> finished_{0};
+  alignas(64) std::atomic<int> helpers_{0};
   alignas(64) std::atomic<bool> stopping_{false};
   std::mutex mu_;
-  std::condition_variable wake_, done_;
-  size_t sleepers_ = 0, ready_ = 0;
+  // One wake-up per worker, so that a run wakes only the workers it takes;
+  // sleeping_[w] (under mu_) says that worker w waits on wake_[w].
+  std::vector<std::unique_ptr<std::condition_variable>> wake_;
+  std::vector<char> sleeping_;
+  std::condition_variable done_cv_;
+  size_t ready_ = 0;
   std::exception_ptr startup_error_;
   std::vector<std::thread> workers_;
 };
@@ -237,8 +275,9 @@ struct ParForTeam::Impl {
 ParForTeam::ParForTeam(int threads) : impl_(std::make_unique<Impl>(threads)) {}
 ParForTeam::~ParForTeam() = default;
 int ParForTeam::threads() const { return impl_->threads(); }
-void ParForTeam::run(size_t count, void* state, void (*work)(void*, size_t)) {
-  impl_->run(count, state, work);
+void ParForTeam::run(size_t count, void* state, void (*work)(void*, size_t),
+                     int max_threads) {
+  impl_->run(count, state, work, max_threads);
 }
 
 void parfor(ParForTeam* team, size_t count, void* state,

@@ -194,6 +194,13 @@ struct stanli_model {
   std::unique_ptr<stanli::ReduceExecutionContext> reduce_team;
   int threads_per_chain = 1;
   int reduce_sum_count = 0;
+  // Row-separable kernel calls that log_prob cuts into chunks.
+  int row_chunk_count = 0;
+  // Whether a chain's team could run anything: a reduce_sum, or a chunked
+  // row kernel with threads_per_chain > 1.
+  bool wants_team() const {
+    return reduce_sum_count > 0 || (threads_per_chain > 1 && row_chunk_count > 0);
+  }
   std::vector<std::string> reduce_sum_fallbacks;
   std::unique_ptr<stanli::Executor> ex;
   std::vector<std::string> flat_names;  // constrained, flattened
@@ -598,10 +605,11 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     if (m->cm.transformed_data_draws) hash.add(&seed, sizeof seed);
     m->resume_hash = hash.h;
     m->reduce_sum_count = (int)m->cm.reduce_sum_chunks.size();
+    m->row_chunk_count = (int)m->cm.row_chunks.size();
     m->reduce_sum_fallbacks.assign(m->cm.reduce_sum_fallbacks.begin(),
                                    m->cm.reduce_sum_fallbacks.end());
     m->ex = std::make_unique<stanli::Executor>(std::move(m->cm.program));
-    if (m->reduce_sum_count > 0) {
+    if (m->wants_team()) {
       m->reduce_team =
           std::make_unique<stanli::ReduceExecutionContext>(threads_per_chain);
       m->ex->set_reduce_context(m->reduce_team.get());
@@ -1209,6 +1217,7 @@ stanli_model* stanli_model_whiten_lowrank(
     m->cm = inner->cm;
     m->threads_per_chain = inner->threads_per_chain;
     m->reduce_sum_count = inner->reduce_sum_count;
+    m->row_chunk_count = inner->row_chunk_count;
     m->reduce_sum_fallbacks = inner->reduce_sum_fallbacks;
     m->flat_names = inner->flat_names;
     m->n_con = inner->n_con;
@@ -1223,7 +1232,7 @@ stanli_model* stanli_model_whiten_lowrank(
     m->whiten = spec;
     m->ex = std::make_unique<stanli::Executor>(
         stanli::whiten_program(inner->ex->model(), spec));
-    if (m->reduce_sum_count > 0) {
+    if (m->wants_team()) {
       m->reduce_team = std::make_unique<stanli::ReduceExecutionContext>(
           m->threads_per_chain);
       m->ex->set_reduce_context(m->reduce_team.get());
@@ -2066,7 +2075,7 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
 #endif
       }
     } flush_stdout;
-    if (refresh > 0 && m->threads_per_chain > 1 && m->reduce_sum_count == 0) {
+    if (refresh > 0 && m->threads_per_chain > 1 && !m->wants_team()) {
       std::string note =
           "Note: threads_per_chain = " + std::to_string(m->threads_per_chain) +
           " has no effect on this model";
@@ -2109,7 +2118,7 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     // Teams outlive the clones that borrow them. Chain 0 already owns a team.
     std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> reduce_teams;
     auto clones = stanli::clone_executors(*m->ex, n_chains - 1);
-    if (m->reduce_sum_count > 0) {
+    if (m->wants_team()) {
       for (auto& clone : clones) {
         reduce_teams.push_back(std::make_unique<stanli::ReduceExecutionContext>(
             m->threads_per_chain));

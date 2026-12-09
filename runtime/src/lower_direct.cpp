@@ -14,6 +14,8 @@
 #include <stanli/debug_switch.hpp>
 #include <stanli/execution_report.hpp>
 #include <stanli/large_stack.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/row_kernel.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -562,6 +564,15 @@ class DirectHost {
     cm.reduce_sum_fallbacks = r.reduce_sum_fallbacks;
     cm.reduce_sum_chunks = r.reduce_sum_chunks;
     cm.reduce_sum_notice = r.reduce_sum_notice;
+    if (r.program && r.program->module)
+      for (const ir::KernelSite& site : r.program->module->sites) {
+        const Kernel* k = find_kernel(site.opcode);
+        if (!k || !k->row_cost) continue;
+        const RowPlan plan = row_plan(
+            k->row_cost(site.idata.data(), (int64_t)site.idata.size(),
+                        site.in_len.data(), site.n_in));
+        if (plan.chunks > 1) cm.row_chunks.push_back(plan.chunks);
+      }
   }
 
   // A section that cannot be lowered leaves log_prob usable: the model

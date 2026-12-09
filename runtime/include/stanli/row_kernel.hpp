@@ -14,7 +14,8 @@
 // kRowSplitMinNs of estimated work the plan has one chunk, and the kernel
 // keeps its serial code and bits.
 //
-// row_for() runs the chunks.
+// row_for() runs the chunks. Whether it hands them to the team is a
+// question of speed only (row_dispatch); the chunk results are the same.
 #ifndef STANLI_ROW_KERNEL_HPP
 #define STANLI_ROW_KERNEL_HPP
 
@@ -78,11 +79,45 @@ class RowSplitScope {
   int64_t previous_;
 };
 
-// Runs fn(state, c) once for every chunk c of `plan`, in chunk order on this
-// thread. A chunk that throws stops the rest, so the exception of the lowest
-// failing chunk reaches the caller.
+// Estimated work (RowPlan::work_ns) below which row_for keeps a call on the
+// calling thread: below it, waking workers costs more than they save.
+inline constexpr double kRowDispatchMinNs = 200'000;
+
+// While it lives, one more chain of this process is running. The chain
+// pool (nuts.cpp) holds one per running chain, so that chains that finish
+// early leave their cores to the rest.
+class ActiveChainScope {
+ public:
+  ActiveChainScope();
+  ~ActiveChainScope();
+  ActiveChainScope(const ActiveChainScope&) = delete;
+  ActiveChainScope& operator=(const ActiveChainScope&) = delete;
+};
+// The running chains, at least 1.
+int active_chains();
+// The threads a row kernel of a chain may use: its team's (threads_per_chain),
+// but no more than the performance cores (dense_blas.hpp) divided between
+// the running chains, and at least 1.
+int row_threads(int team_threads);
+
+// Runs fn(state, c) once for every chunk c of `plan`. With a team in the
+// evaluation (EvalState::reduce), work_ns >= kRowDispatchMinNs and
+// row_threads > 1, the chunks go to the team, which takes only workers that
+// are free; otherwise they run in chunk order on this thread. Either way the
+// chunks are the same, so the result is too. A chunk that throws stops
+// nothing else; afterwards the exception of the lowest such chunk reaches
+// the caller, as a serial loop would give.
 void row_for(const KernelCtx& ctx, const RowPlan& plan, void* state,
              void (*fn)(void*, size_t));
+
+// Process-wide counts of row_for calls with more than one chunk: those that
+// went to a team, and those that ran on the calling thread (no team, work
+// below kRowDispatchMinNs, or row_threads of 1). For tests and benchmarks.
+struct RowDispatchCounts {
+  int64_t team = 0;
+  int64_t serial = 0;
+};
+RowDispatchCounts row_dispatch_counts();
 
 template <typename F>
 void row_for(const KernelCtx& ctx, const RowPlan& plan, F& f) {

@@ -96,6 +96,7 @@
    "fixtures/rmw_recurrence",
    "fixtures/rmw_terms16",
    "fixtures/rmw_terms25",
+   "fixtures/row_split_glm",
    "fixtures/runtime_break_data_loop",
    "fixtures/runtime_extrema_grouping",
    "fixtures/runtime_int_scan_restore",
