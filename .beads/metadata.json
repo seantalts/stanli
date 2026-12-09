@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "stanli",
+  "project_id": "a4147f41-7e12-459c-8f83-196ac7b27a36"
+}

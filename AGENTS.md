@@ -57,6 +57,13 @@ fallback when the proof does not apply. Record exploratory work and deferred
 research under `notes/`; production code and executable test fixtures belong
 outside that documentation-only directory.
 
+## Track work in beads
+
+Work items live in [beads](https://github.com/gastownhall/beads). Run
+`bd bootstrap` once per clone, then `bd prime` for the workflow and
+`bd ready` for open work. [`.beads/PRIME.md`](.beads/PRIME.md) has the rules.
+The issue database is public, so write it like a GitHub comment.
+
 ## Read the research index before proposing work
 
 Before considering research ideas, optimizations, or architectural changes,
