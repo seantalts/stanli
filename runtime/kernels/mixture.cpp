@@ -131,7 +131,7 @@ template <typename F>
 void over_rows(KernelCtx& ctx, F&& f) {
   const RowPlan plan = row_plan(
       reduce_rows_cost(ctx.idata, ctx.n_idata, &ctx.in[0].len, ctx.n_in));
-  if (plan.chunks == 1) {
+  if (!row_dispatches(ctx, plan)) {
     f(0, ctx.out.len);
     return;
   }

@@ -73,17 +73,27 @@ int row_threads(int team_threads) {
   return std::max(1, std::min(team_threads, per_chain));
 }
 
+namespace {
+// The threads that row_for would run `plan` on: more than one only with a
+// team, enough work and spare cores.
+int dispatch_threads(const KernelCtx& ctx, const RowPlan& plan) {
+  if (plan.chunks <= 1 || plan.work_ns < kRowDispatchMinNs ||
+      ctx.eval_state == nullptr || ctx.eval_state->reduce == nullptr)
+    return 1;
+  return row_threads(ctx.eval_state->reduce->team().threads());
+}
+}  // namespace
+
+bool row_dispatches(const KernelCtx& ctx, const RowPlan& plan) {
+  return dispatch_threads(ctx, plan) > 1;
+}
+
 void row_for(const KernelCtx& ctx, const RowPlan& plan, void* state,
              void (*fn)(void*, size_t)) {
-  if (plan.chunks > 1 && plan.work_ns >= kRowDispatchMinNs &&
-      ctx.eval_state != nullptr && ctx.eval_state->reduce != nullptr) {
-    ir::ParForTeam& team = ctx.eval_state->reduce->team();
-    const int threads = row_threads(team.threads());
-    if (threads > 1) {
-      g_team_runs.fetch_add(1, std::memory_order_relaxed);
-      team.run((size_t)plan.chunks, state, fn, threads);
-      return;
-    }
+  if (const int threads = dispatch_threads(ctx, plan); threads > 1) {
+    g_team_runs.fetch_add(1, std::memory_order_relaxed);
+    ctx.eval_state->reduce->team().run((size_t)plan.chunks, state, fn, threads);
+    return;
   }
   if (plan.chunks > 1) g_serial_runs.fetch_add(1, std::memory_order_relaxed);
   ir::parfor(nullptr, (size_t)plan.chunks, state, fn);

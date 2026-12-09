@@ -820,12 +820,10 @@ constexpr int64_t kGroupRowsMin = 32;
 // Kernel::row_cost: the rows, and the estimated forward plus backward cost
 // of one row in nanoseconds, a constant per family and shape (row_plan's
 // contract) near the Apple M3's.
-RowCost fused_glm_row_cost(const int* idata, int64_t n_idata, const int64_t*,
-                           int) {
-  const FusedGlmLayout L = fused_glm_layout(idata, n_idata);
-  const GlmLayout glm = glm_layout(L.glm_idata, L.n_glm_idata);
+RowCost glm_row_cost(GlmFamily family, int64_t rows, int64_t cols,
+                     int n_gathers) {
   double base = 2.0;
-  switch (L.family) {
+  switch (family) {
     case GlmFamily::BernoulliLogit:
       base = 3.0;
       break;
@@ -839,8 +837,14 @@ RowCost fused_glm_row_cost(const int* idata, int64_t n_idata, const int64_t*,
       base = 13.0;
       break;
   }
-  return {glm.rows, base + 0.4 * double(glm.cols) + 0.5 * double(L.n_gathers),
+  return {rows, base + 0.4 * double(cols) + 0.5 * double(n_gathers),
           kChunkAlign};
+}
+RowCost fused_glm_row_cost(const int* idata, int64_t n_idata, const int64_t*,
+                           int) {
+  const FusedGlmLayout L = fused_glm_layout(idata, n_idata);
+  const GlmLayout glm = glm_layout(L.glm_idata, L.n_glm_idata);
+  return glm_row_cost(L.family, glm.rows, glm.cols, L.n_gathers);
 }
 
 // One group's running sum of d * Z within a chunk: each block's run of the
@@ -878,7 +882,7 @@ struct GroupEntry {
 // The sums of one chunk.
 struct FwdSums {
   Redux4 total, dsum;
-  std::vector<Pair2> cols;
+  Pair2* cols = nullptr;  // K of them, or none
   Inner8 col1;
   Seq nb_yt, nb_lg, nb_ap, nb_phi;
   bool theta_bad = false;
@@ -931,9 +935,11 @@ void fused_glm_fwd(KernelCtx& ctx) {
   const bool beta_sums = record && s.active(s.bits.beta);
   const bool aux_partial = record && s.active(s.bits.aux);
   // The sums, in Stan Math's order (see Redux4).
+  // Chunk c's column sums are cols[c * ncols, (c + 1) * ncols); chunk 0's
+  // end up holding the whole.
   thread_local std::vector<Pair2> cols;
+  const int64_t ncols = beta_sums && K >= 2 ? K : 0;
   Inner8 col1;
-  if (beta_sums && K >= 2) cols.assign(static_cast<size_t>(K), Pair2());
   double S = 0.0, dsum_v = 0.0;
   // Family constants.
   double inv_sigma = 0.0, log_phi = 0.0;
@@ -1039,7 +1045,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
     Inner8 col1 = A.col1;
     Seq nb_yt = A.nb_yt, nb_lg = A.nb_lg, nb_ap = A.nb_ap, nb_phi = A.nb_phi;
     bool theta_bad = false;
-    std::vector<Pair2>& cols = A.cols;
+    Pair2* const cols = A.cols;
     const double* lg_memo = lg_memo_p;
     const double* dg_memo = dg_memo_p;
     alignas(64) double eta[kBlock];
@@ -1078,11 +1084,11 @@ void fused_glm_fwd(KernelCtx& ctx) {
           if (bern_block) {
             const double* x[4];
             for (int64_t c = 0; c < bern_cols; ++c) x[c] = s.X + c * N + b;
-            if (bern_block(eta, sign, lp, d, m, x, total, dsum, cols.data())) {
+            if (bern_block(eta, sign, lp, d, m, x, total, dsum, cols)) {
               summed = true;
               if (bern_cols < K && beta_sums)
                 pair_columns_block(s.X, N, bern_cols, K - bern_cols, d, b, m,
-                                   cols.data());
+                                   cols);
               break;
             }
           } else
@@ -1210,11 +1216,10 @@ void fused_glm_fwd(KernelCtx& ctx) {
       if (!summed) {
         const double* x[4];
         for (int64_t c = 0; c < sum_cols; ++c) x[c] = s.X + c * N + b;
-        sums_fn(lp, d, x, m, total, dsum, cols.data());
+        sums_fn(lp, d, x, m, total, dsum, cols);
         if (beta_sums && K == 1) col1.add(s.X + b, d, b, m, N);
         if (beta_sums && K > sum_cols && K >= 2)
-          pair_columns_block(s.X, N, sum_cols, K - sum_cols, d, b, m,
-                             cols.data());
+          pair_columns_block(s.X, N, sum_cols, K - sum_cols, d, b, m, cols);
       }
       if (part[0] || part[1]) {
         const double* dz = d;
@@ -1241,19 +1246,15 @@ void fused_glm_fwd(KernelCtx& ctx) {
     A.nb_phi = nb_phi;
     A.theta_bad = theta_bad;
   };
-  const RowPlan plan =
-      row_plan(fused_glm_row_cost(ctx.idata, ctx.n_idata, nullptr, 0));
+  const RowPlan plan = row_plan(glm_row_cost(s.family, N, K, s.n_gathers));
   // Serial bits: one chunk runs the loop exactly as before the partition.
   thread_local std::vector<FwdSums> sums;
   const int64_t P = plan.chunks;
   if ((int64_t)sums.size() < P) sums.resize((size_t)P);
+  cols.assign((size_t)(P * ncols), Pair2());
   for (int64_t c = 0; c < P; ++c) {
-    // Reset, keeping the storage of cols.
-    FwdSums& A = sums[(size_t)c];
-    std::vector<Pair2> cols_store = std::move(A.cols);
-    A = FwdSums();
-    A.cols = std::move(cols_store);
-    A.cols.assign(beta_sums && K >= 2 ? static_cast<size_t>(K) : 0, Pair2());
+    sums[(size_t)c] = FwdSums();
+    sums[(size_t)c].cols = cols.data() + c * ncols;
   }
   sums[0].nb_phi = nb_phi;
   thread_local std::vector<GroupEntry> entries[2];
@@ -1296,7 +1297,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
       A.total.a[l] += o.total.a[l];
       A.dsum.a[l] += o.dsum.a[l];
     }
-    for (size_t k = 0; k < A.cols.size(); ++k)
+    for (int64_t k = 0; k < ncols; ++k)
       for (int l = 0; l < 2; ++l) A.cols[k].a[l] += o.cols[k].a[l];
     for (int q = 0; q < 4; ++q)
       for (int l = 0; l < 2; ++l) A.col1.p[q][l] += o.col1.p[q][l];
@@ -1308,7 +1309,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
   }
   S = A.total.finish(N, sums[(size_t)P - 1].tail);
   dsum_v = A.dsum.finish(N, sc.d + N / 4 * 4);
-  if (beta_sums && K >= 2) cols = A.cols;
   col1 = A.col1;
   nb_yt = A.nb_yt;
   nb_lg = A.nb_lg;
@@ -1465,8 +1465,7 @@ void fused_glm_bwd(KernelCtx& ctx) {
   };
   need_d(x_adj || y_adj || base_adj || z_adj[0] || z_adj[1]);
   if (x_adj || aux_adj || y_adj || base_adj || z_adj[0] || z_adj[1]) {
-    const RowPlan plan =
-        row_plan(fused_glm_row_cost(ctx.idata, ctx.n_idata, nullptr, 0));
+    const RowPlan plan = row_plan(glm_row_cost(s.family, N, K, s.n_gathers));
     if (plan.chunks == 1) {
       rows(0, N);
     } else {

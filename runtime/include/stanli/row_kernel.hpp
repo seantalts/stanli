@@ -119,6 +119,10 @@ struct RowDispatchCounts {
 };
 RowDispatchCounts row_dispatch_counts();
 
+// Whether row_for would hand `plan` to a team. A kernel whose chunks give
+// the same bits as one pass (independent rows) runs in one pass otherwise.
+bool row_dispatches(const KernelCtx& ctx, const RowPlan& plan);
+
 template <typename F>
 void row_for(const KernelCtx& ctx, const RowPlan& plan, F& f) {
   row_for(ctx, plan, &f,
