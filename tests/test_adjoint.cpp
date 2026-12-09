@@ -382,7 +382,10 @@ void test_recurrence() {
         for (int i = 0; i < 5; ++i) x = x * v[1] + v[2];
         return x;
       },
-      {0.4, 0.9, 0.3});
+      // d/da folds a term per trip into a's cell, compensated
+      // (kCompensated): 3.7560000000000002, the true value rounded, where
+      // the var loop's sequential sum gives 3.7560000000000007.
+      {0.4, 0.9, 0.3}, 1, {}, 1);
 }
 
 // A loop whose body branches on a parameter, evaluated several times with

@@ -1681,8 +1681,96 @@ class ReverseAd {
   }
   void accum(AdjMode mode, const std::vector<ValueId>& ins, uint32_t aux = 0,
              uint8_t law = 0) {
-    b_.emit(OpKind::AdjAccum, (uint16_t)mode, ins, {}, aux, law, kEffect);
+    uint8_t flags = kEffect;
+    bool across_trips = false;
+    if (mode != AdjMode::Assign)
+      for (int k = 0; k < 3 && k < (int)ins.size(); ++k)
+        if (adj_writes(mode, aux, law, k) && fold(ins[(size_t)k])) {
+          flags |= kCompensated;
+          across_trips = true;
+        }
+    // An op that adds many terms to one element (a vectorized loop's sum
+    // into a scalar's cell, a broadcast operand's rule, a scatter) folds
+    // them the same way, and the compensation goes into the cell right
+    // after it, unless a loop's fold already takes it.
+    std::vector<ValueId> comps;
+    if (!across_trips && mode != AdjMode::Assign) {
+      int seed = -1;
+      switch (mode) {
+        case AdjMode::Whole:
+          seed = 1;
+          break;
+        case AdjMode::GatherFrom:
+        case AdjMode::SelectRoute:
+          seed = 2;
+          break;
+        case AdjMode::UnaryRule:
+          seed = 3;
+          break;
+        case AdjMode::BinaryRule:
+          seed = 5;
+          break;
+        case AdjMode::TernaryRule:
+          seed = 7;
+          break;
+        default:
+          break;
+      }
+      for (int k = 0; k < 3 && k < (int)ins.size(); ++k) {
+        if (!adj_writes(mode, aux, law, k)) continue;
+        const bool many = mode == AdjMode::Scatter ||
+                          (seed >= 0 && m_.type(ins[(size_t)k]).size() == 1 &&
+                           m_.type(ins[(size_t)seed]).size() > 1);
+        if (!many) continue;
+        const ValueId c = comp_value(ins[(size_t)k]);
+        if (c.v == kNone) continue;
+        flags |= kCompensated;
+        comps.push_back(ins[(size_t)k]);
+        comps.push_back(c);
+      }
+    }
+    b_.emit(OpKind::AdjAccum, (uint16_t)mode, ins, {}, aux, law, flags);
+    for (size_t k = 0; k < comps.size(); k += 2) {
+      b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
+              {comps[k], adj_read(comps[k + 1])}, {}, 0, 0, kEffect);
+      b_.emit(OpKind::AdjZero, 0, {comps[k + 1]}, {}, 0, 0, kEffect);
+    }
   }
+  // The value of v's cell's compensation cell, made on first use; kNone
+  // when v has no cell.
+  ValueId comp_value(ValueId v);
+  // Folds across loop trips (kCompensated): an addition, inside the reverse
+  // of a loop, to the cell of a value from outside the loop, whose cell no
+  // value inside the loop shares. Such a cell gets a compensation cell;
+  // the loop's reverse zeroes it before the outermost loop that adds to it
+  // and adds it to the cell after each loop that adds to it.
+  static bool adj_writes(AdjMode mode, uint32_t aux, uint8_t law, int k) {
+    switch (mode) {
+      case AdjMode::BinaryRule:
+        return k < 2 && ((aux >> (16 + k)) & 1u);
+      case AdjMode::TernaryRule:
+        return k < 3 && ((aux >> (16 + k)) & 1u);
+      case AdjMode::DotRule:
+        return k < 2 && ((law >> k) & 1u);
+      default:
+        return k == 0;
+    }
+  }
+  bool inside(uint32_t r, uint32_t body) const {
+    while (r != kNone) {
+      if (r == body) return true;
+      r = info_.region_parent[r];
+    }
+    return false;
+  }
+  bool fold(ValueId v);
+  struct OpenLoop {
+    uint32_t body;
+    std::vector<uint32_t> flush, zero;  // adjoint cells
+  };
+  std::vector<OpenLoop> loops_;  // the loops whose reverse is being emitted
+  std::map<uint32_t, ValueId> comp_value_;  // cell -> a value of its comp cell
+  std::vector<std::vector<uint32_t>> members_;  // cell -> values
   OpKind pop_kind(OpKind pop, OpKind read) const {
     return opt_.multi_sweep ? read : pop;
   }
@@ -1706,6 +1794,57 @@ class ReverseAd {
   std::vector<uint8_t> va_;                  // adjoint as a value
   ValueMap adjv_;  // value -> its adjoint so far in the Bwd being emitted
 };
+
+ValueId ReverseAd::comp_value(ValueId v) {
+  Function& fn = m_.functions[fn_idx_];
+  if (v.v >= fn.val_to_adj_cell.size() || fn.val_to_adj_cell[v.v] == kNone ||
+      !active(m_, v) || (v.v < va_.size() && va_[v.v]))
+    return ValueId{kNone};
+  const uint32_t cell = fn.val_to_adj_cell[v.v];
+  auto it = comp_value_.find(cell);
+  if (it == comp_value_.end()) {
+    // A cell beside it, of its size.
+    Type t = m_.type(v);
+    t.flags = 0;
+    const ValueId c = b_.new_value(t);
+    const uint32_t ci = (uint32_t)fn.adj_cell_offset.size();
+    fn.adj_cell_offset.push_back(fn.n_adj);
+    fn.n_adj += m_.types[c.v].size();
+    fn.n_adj_cells = (uint32_t)fn.adj_cell_offset.size();
+    fn.val_to_adj_cell.resize(m_.types.size(), kNone);
+    fn.val_to_adj_cell[c.v] = ci;
+    fn.comp_cell.resize(fn.n_adj_cells, kNone);
+    fn.comp_cell[cell] = ci;
+    it = comp_value_.emplace(cell, c).first;
+  }
+  return it->second;
+}
+
+bool ReverseAd::fold(ValueId v) {
+  if (loops_.empty() || v.v >= info_.defined.size() || !info_.defined[v.v] ||
+      !active(m_, v) || va_[v.v])
+    return false;
+  Function& fn = m_.functions[fn_idx_];
+  if (v.v >= fn.val_to_adj_cell.size() || fn.val_to_adj_cell[v.v] == kNone)
+    return false;
+  const uint32_t cell = fn.val_to_adj_cell[v.v];
+  OpenLoop& inner = loops_.back();
+  for (uint32_t u : members_[cell])
+    if (inside(info_.def_region[u], inner.body)) return false;
+  comp_value(v);
+  const auto note = [](std::vector<uint32_t>& cells, uint32_t c) {
+    if (std::find(cells.begin(), cells.end(), c) == cells.end())
+      cells.push_back(c);
+  };
+  note(inner.flush, cell);
+  // Zeroed before the outermost open loop that v is outside of.
+  for (OpenLoop& l : loops_)
+    if (!inside(info_.def_region[v.v], l.body)) {
+      note(l.zero, cell);
+      break;
+    }
+  return true;
+}
 
 bool ReverseAd::reads(const Op& op, uint8_t mask) const {
   switch (op.kind) {
@@ -1995,6 +2134,11 @@ void ReverseAd::assign_cells() {
   }
   fn.n_adj_cells = (uint32_t)fn.adj_cell_offset.size();
   fn.n_adj = offset;
+  fn.comp_cell.clear();
+  members_.assign(fn.n_adj_cells, {});
+  for (size_t v = 0; v < fn.val_to_adj_cell.size(); ++v)
+    if (fn.val_to_adj_cell[v] != kNone)
+      members_[fn.val_to_adj_cell[v]].push_back((uint32_t)v);
   owned_.assign(m_.regions.size(), {});
   for (const auto& co : class_owner)
     owned_[co.second].push_back(ValueId{co.first});
@@ -2653,17 +2797,38 @@ void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
   for (int k = 0; k < op.n_out; ++k)
     ins.push_back((out_mask >> k) & 1u ? pv(map, m_.out(op, k))
                                        : m_.out(op, k));
+  // The kernel's additions to the adjoints of its inputs fold across the
+  // loop's trips like an AdjAccum's (kCompensated).
+  uint8_t fold_flag = 0;
+  for (int k = 0; k < op.n_in; ++k)
+    if (fold(m_.in(op, k))) fold_flag = kCompensated;
   if (summed_density_pullback(m_, op)) {
     const KernelCall call = opt_.multi_sweep ? KernelCall::DensityBackwardRead
                                              : KernelCall::DensityBackwardPop;
     b_.emit(OpKind::CallKernel, (uint16_t)call, ins, {}, op.aux,
-            (uint8_t)op.n_in, kEffect);
+            (uint8_t)op.n_in, kEffect | fold_flag);
     return;
   }
   const KernelCall call =
       opt_.multi_sweep ? KernelCall::BackwardRead : KernelCall::BackwardPop;
   b_.emit(OpKind::CallKernel, (uint16_t)call, ins, {}, op.aux, (uint8_t)op.n_in,
-          kEffect | kMayThrow);
+          kEffect | kMayThrow | fold_flag);
+}
+
+// kCompensated on each TargetAdd inside a loop, and on one that adds several
+// terms: the target's fold across trips and terms is compensated
+// (IrFrame::lp_comp), whichever engine runs it.
+void mark_target_folds(Module& m, uint32_t fn_idx) {
+  const FnInfo info = analyze(m, fn_idx);
+  for (uint32_t oi : info.ops) {
+    Op& op = m.ops[oi];
+    if (op.kind != OpKind::TargetAdd) continue;
+    bool fold = m.type(m.in(op, 0)).size() > 1;
+    for (uint32_t r = info.op_region[oi]; !fold && r != kNone;
+         r = info.region_parent[r])
+      fold = info.region_repeated[r] != 0;
+    if (fold) op.flags |= kCompensated;
+  }
 }
 
 // The values of a region's Yield, copied: emission grows m_.ops.
@@ -2708,15 +2873,27 @@ void ReverseAd::gen_for(uint32_t oi, ValueMap& map) {
   std::vector<Transfer> tr;
   for (int k = 0; k < n; ++k)
     tr.push_back({args[(size_t)k], yields[(size_t)k]});
+  loops_.push_back({body_idx, {}, {}});
   gen_region(body_idx, tr, map);
   b_.emit(OpKind::Yield, 0, {}, {});
   b_.set_region(parent);
+  const OpenLoop folds = loops_.back();
+  loops_.pop_back();
+  for (uint32_t c : folds.zero)
+    b_.emit(OpKind::AdjZero, 0, {comp_value_[c]}, {}, 0, 0, kEffect);
   // A loop that the interpreter runs in blocks is reversed in the same
   // blocks (exec_block_for); aux names the forward body plus one, whose
   // values' adjoint cells belong to one trip.
   const bool block = (op.law & kForBlock) != 0;
   b_.emit(OpKind::For, 0, {trip}, {}, block ? body_idx + 1 : 0,
           (uint8_t)(kForReverse | (op.law & kForBlock)), 0, 1, rr);
+  // The folds' compensations into their cells.
+  for (uint32_t c : folds.flush) {
+    const ValueId cell_v{members_[c].front()}, comp = comp_value_[c];
+    b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
+            {cell_v, adj_read(comp)}, {}, 0, 0, kEffect);
+    b_.emit(OpKind::AdjZero, 0, {comp}, {}, 0, 0, kEffect);
+  }
   for (int k = 0; k < n; ++k) {
     const ValueId init = m_.in(op, 2 + k), a = args[(size_t)k];
     if (same_cell(init, a)) continue;
@@ -2842,6 +3019,7 @@ AdResult ReverseAd::run() {
     bwd.val_to_adj_cell = s.val_to_adj_cell;
     bwd.adj_cell_offset = s.adj_cell_offset;
     bwd.n_adj = s.n_adj;
+    bwd.comp_cell = s.comp_cell;
     bwd.val_to_adj_cell.resize(m_.types.size(), kNone);
     m_.functions[res.fwd_fn].val_to_adj_cell = bwd.val_to_adj_cell;
   }
@@ -2856,6 +3034,7 @@ AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
     run_cleanup_passes(m, fn_idx);
   else
     compute_activity(m, fn_idx);
+  mark_target_folds(m, fn_idx);
   note_strict_env_ignored();
   if (opt.contract_fma) contract_fma(m);
   ReverseAd ad(m, fn_idx, opt);
