@@ -1,5 +1,6 @@
-// OP_FUSED_GLM_GATHER, build_fused_glm_stanlir_program,
-// vectorize_stanlir_loops and pass_fuse_glm_gather.
+// OP_FUSED_GLM_GATHER, build_fused_glm_stanlir_program, pass_fuse_glm_gather
+// and, for the rating scale models of tests/fixtures, the prepared programs
+// that pass_fuse_categorical_glm gives.
 //
 // Each kernel case builds the op list that lowering produces for a brms GLM
 // (ADD, GATHER and MUL ops for alpha, then the GLM op) and compares three
@@ -12,8 +13,7 @@
 // Stan Math, so the log density is compared with the default tier's bound,
 // 20 * 2^-53 * S with S the sum of the absolute values of the terms, and
 // gradients relative to the largest gradient entry. Rejections must carry
-// the same message as the unfused op. vectorize_stanlir_loops must leave
-// the log density unchanged bit for bit.
+// the same message as the unfused op.
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
@@ -949,127 +949,6 @@ void check_env() {
   }
 }
 
-// ---- vectorize_stanlir_loops
-// ---------------------------------------------------
-struct IrResult {
-  double lp = 0;
-  std::vector<double> grad;
-};
-
-IrResult run_module(ir::Module m, uint32_t fn, const std::vector<double>& x) {
-  const ir::AdResult ad = ir::build_reverse_ad(m, fn);
-  ir::InterpRunner r(m, ad, fn);
-  IrResult out;
-  out.lp = r.forward(x.data());
-  out.grad.assign(x.size(), 0.0);
-  r.backward(out.grad.data());
-  return out;
-}
-
-void expect_vectorized_same(const std::string& what, const ir::Module& m,
-                            uint32_t fn, const std::vector<double>& x,
-                            int min_vectorized, int fused = -1) {
-  ir::Module v = m;
-  const VectorizeStats st = vectorize_stanlir_loops(v, fn);
-  expect_true(
-      what + ": loops vectorized (" + std::to_string(st.loops_vectorized) + ")",
-      st.loops_vectorized >= min_vectorized);
-  if (fused >= 0)
-    expect_true(what + ": loops fused (" + std::to_string(st.loops_fused) + ")",
-                st.loops_fused == fused);
-  int fors = 0;
-  for (uint32_t oi : v.regions[v.functions[fn].body].ops)
-    fors += v.ops[oi].kind == ir::OpKind::For;
-  const IrResult a = run_module(m, fn, x);
-  const IrResult b = run_module(v, fn, x);
-  expect_true(what + ": lp bit for bit (" + std::to_string(a.lp) + " vs " +
-                  std::to_string(b.lp) + ")",
-              same_bits(a.lp, b.lp));
-  expect_grad(what, b.grad, a.grad, 1e-13);
-  (void)fors;
-}
-
-void check_vectorize() {
-  // The fused GLM programs.
-  for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::NormalId,
-                        GlmFamily::PoissonLog, GlmFamily::NegBinomial2Log}) {
-    for (int gathers = 0; gathers <= 2; ++gathers) {
-      Case c = base_case(std::string("vectorize ") + glm_family_name(fam) +
-                             " g" + std::to_string(gathers),
-                         fam);
-      c.gathers = gathers;
-      c.z1 = kVectorZ;
-      c.z1_param = true;
-      c.x_param = true;
-      c.N = 57;
-      const Values v = values_of(c);
-      const FusedGlmModule fm = build_fused_glm_module(spec_of(c, v));
-      const Built b = build(c, v);
-      std::vector<std::pair<int, int64_t>> where;
-      const std::vector<double> x = program_inputs(c, v, b, &where);
-      expect_vectorized_same(c.name, *fm.module, fm.fn, x, 1);
-    }
-  }
-  using ir::BinaryOp;
-  using ir::Builder;
-  using ir::Type;
-  using ir::UnaryOp;
-  using ir::ValueId;
-  const int32_t N = 9;
-  std::vector<double> x;
-  for (int k = 0; k < 2 * N + 1; ++k) x.push_back(0.3 + 0.1 * k);
-  {
-    // Two adjacent loops over the same range, a matrix column and a
-    // broadcast scalar: fused, then vectorized.
-    ir::Module m;
-    Builder b(m);
-    const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
-    const ValueId u = b.param(Type::vec(N));
-    const ValueId w = b.param(Type::mat(N, 1));
-    const ValueId s = b.param(Type::scalar());
-    b.for_loop(
-        b.constant_i32(0), b.constant_i32(N - 1), {},
-        [&](ValueId n, const std::vector<ValueId>&) {
-          const ValueId un = b.extract(u, {n});
-          b.target_add(b.binary(BinaryOp::Mul, b.unary(UnaryOp::Log, un), s));
-          return std::vector<ValueId>{};
-        });
-    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
-               [&](ValueId n, const std::vector<ValueId>&) {
-                 const ValueId wn = b.extract(w, {n, b.constant_i32(0)});
-                 b.target_add(b.unary(UnaryOp::Exp, wn));
-                 b.target_add(s);  // the same scalar every row
-                 return std::vector<ValueId>{};
-               });
-    expect_vectorized_same("adjacent loops", m, fn, x, 1, 1);
-    ir::Module all = m;
-    expect_true("every function",
-                vectorize_stanlir_loops(all).loops_fused == 1);
-  }
-  {
-    // A loop that carries an accumulator is left alone.
-    ir::Module m;
-    Builder b(m);
-    const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
-    const ValueId u = b.param(Type::vec(N));
-    const auto acc =
-        b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {b.constant(0.0)},
-                   [&](ValueId n, const std::vector<ValueId>& c) {
-                     return std::vector<ValueId>{
-                         b.binary(BinaryOp::Add, c[0], b.extract(u, {n}))};
-                   });
-    b.target_add(b.unary(UnaryOp::Log, acc[0]));
-    ir::Module v = m;
-    const VectorizeStats st = vectorize_stanlir_loops(v, fn);
-    expect_true("carried loop left alone",
-                st.loops_vectorized == 0 && st.loops_fused == 0);
-    const std::vector<double> xs(x.begin(), x.begin() + N);
-    const IrResult a = run_module(m, fn, xs);
-    const IrResult c = run_module(v, fn, xs);
-    expect_true("carried loop: same lp", same_bits(a.lp, c.lp));
-  }
-}
-
 // ---- pass_fuse_glm_gather ---------------------------------------------------
 // Functions in the shape that lowering gives brms's GLMs:
 //   mu = rep_vector(0, N) + Intercept;
@@ -1676,7 +1555,6 @@ int main() {
   family_matrix(GlmFamily::NormalId);
   family_matrix(GlmFamily::NegBinomial2Log);
   check_env();
-  check_vectorize();
   check_stanlir_pass();
   irglm::check_vectorize_then_fuse();
   check_rating_scale_models();

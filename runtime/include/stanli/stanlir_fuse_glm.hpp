@@ -11,11 +11,9 @@
 // family's terms, and the sums for the reverse pass in one blocked pass over
 // X, so the reverse pass never reads X again.
 //
-// Three other entry points share the description of a fused site:
-//   - build_fused_glm_stanlir_program writes the same computation as a
-//     StanLIR For loop, for the StanLIR interpreter and JIT;
-//   - vectorize_stanlir_loops turns elementwise StanLIR For loops into
-//     vector ops.
+// build_fused_glm_stanlir_program writes the same computation as a StanLIR
+// For loop, for the StanLIR interpreter and JIT. pass_fuse_categorical_glm
+// writes the rows of a rating scale model as categorical_logit_glm calls.
 #ifndef STANLI_STANLIR_FUSE_GLM_HPP
 #define STANLI_STANLIR_FUSE_GLM_HPP
 
@@ -182,8 +180,7 @@ struct FusedGlmSpec {
 std::shared_ptr<ir::StanLirProgram> build_fused_glm_stanlir_program(
     const FusedGlmSpec& spec);
 
-// The plain (pre-AD) module and function of the same program, for callers
-// that transform it further (vectorize_stanlir_loops) before running AD.
+// The plain (pre-AD) module and function of the same program.
 struct FusedGlmModule {
   std::shared_ptr<ir::Module> module;
   uint32_t fn = ir::kNone;
@@ -246,26 +243,6 @@ int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
 // moves by rounding: callers run it outside Strict only. Returns the
 // number of rows calls rewritten.
 int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx);
-
-// ---- StanLIR loop vectorization --------------------------------------------
-struct VectorizeStats {
-  int loops_vectorized = 0;
-  int loops_fused = 0;
-};
-
-// In function fn (before AD): fuse adjacent For loops over the same
-// constant [0, N) range whose bodies have no carried values, and turn each
-// For loop over [0, N) whose body is elementwise into vector ops. A body is
-// elementwise when every op is an Extract of a length-N vector at the
-// induction variable, an Extract of a loop-invariant vector at an index
-// that is itself such an Extract (a gather), a Unary, Binary, Cmp or Select
-// of those, or a TargetAdd, and the loop carries no values. The vector form
-// adds the target in the same order, element by element, so the log
-// density is unchanged bit for bit. Loops that do not qualify are left as
-// they are.
-VectorizeStats vectorize_stanlir_loops(ir::Module& m, uint32_t fn);
-// Every function of the module.
-VectorizeStats vectorize_stanlir_loops(ir::Module& m);
 
 }  // namespace stanli
 
