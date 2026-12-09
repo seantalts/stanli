@@ -140,6 +140,19 @@ inline void block_exp(const double* in, double* out, int nb) {
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).exp();
 }
 
+// log1p of a block's lanes through Eigen's packet log1p. Stan Math's log1p
+// (aux kLog1pChecked) throws for x < -1: when a lane is below, the lanes run
+// the scalar op in order, which raises the first one's error.
+inline void block_log1p(const double* in, double* out, int nb) {
+  bool below = false;
+  for (int i = 0; i < nb; ++i) below |= in[i] < -1.0;
+  if (below)
+    for (int i = 0; i < nb; ++i)
+      out[i] = ir::unary_value_of<ir::UnaryOp::Log1p>(ir::kLog1pChecked, in[i]);
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
+}
+
 // The sum of a block's first m lanes: Eigen's reduction, a tree over its
 // packets.
 inline double block_sum(const double* v, int m) {

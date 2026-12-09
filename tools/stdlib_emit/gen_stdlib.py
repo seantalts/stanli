@@ -760,6 +760,8 @@ def emit_variant(fam, el, vid, hoist, L):
 
 HEX = re.compile(r'-?0x[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?p[+-]?\d+')
 UNARY_PACKET = {1: "block_exp", 2: "block_log"}
+# Packet forms whose op carries an aux: (UnaryOp, aux) -> function.
+UNARY_PACKET_AUX = {(3, 1): "block_log1p"}   # Log1p, kLog1pChecked
 
 
 def to_lanes(stmt, local=frozenset()):
@@ -838,10 +840,15 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             tag = ""
             if st.startswith("GRAD:"):
                 tag, st = "GRAD:", st[5:]
-            m = re.match(r'const double (v\d+) = ir::unary_value_of<\(ir::UnaryOp\)(\d+)>\(0u, (\w+(?:\[\d+\])?)\);$', st)
-            if m and int(m.group(2)) in UNARY_PACKET:
-                src = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', m.group(3))
-                pk = f"{UNARY_PACKET[int(m.group(2))]}({src}, {m.group(1)}, nb);"
+            m = re.match(r'const double (v\d+) = ir::unary_value_of<\(ir::UnaryOp\)(\d+)>\((\d+)u, (\w+(?:\[\d+\])?)\);$', st)
+            packet = None
+            if m:
+                key = (int(m.group(2)), int(m.group(3)))
+                packet = (UNARY_PACKET.get(key[0]) if key[1] == 0
+                          else UNARY_PACKET_AUX.get(key))
+            if packet:
+                src = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', m.group(4))
+                pk = f"{packet}({src}, {m.group(1)}, nb);"
                 items.append(("packet", f"if constexpr (kGrad) {pk}" if tag else pk, st))
                 continue
             g = re.match(r'if \((act & 0x[0-9a-f]+u)\) (.*)$', st)
