@@ -101,8 +101,7 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
 // calls that lowering unrolled, for instance because the call needs its
 // integer outcome at compile time. The graph engine rerolled such a loop
 // into one vector call, which adds its terms with pairwise_sum
-// (pairwise_sum.hpp), and the tests/ulp_ledger.json bounds of those models
-// were measured on that sum. The sum here is pairwise_sum's, op for op,
+// (pairwise_sum.hpp). The sum here is pairwise_sum's, op for op,
 // which is what the vector bernoulli_logit_lpmf adds. Some other vector
 // densities group a long sum in blocks (sum_of_terms in density_fused.cpp),
 // so their targets can differ in the last bits. A term that a value

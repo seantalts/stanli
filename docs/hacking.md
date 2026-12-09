@@ -835,9 +835,10 @@ runs in CI on every push, and
 [`tools/wasm_check.sh`](../tools/wasm_check.sh) drives the same replay
 through the WASM build. A change that claims to be a pure refactor
 should leave the replay's worst-deviation line exactly as it found it.
-For kernel changes, see [the rule in `TESTING.md`](../TESTING.md#the-rule):
-every value within 10 ULP of CmdStan or listed in the ULP ledger, and no more
-than 2 ULP of movement from a change that does not reorder a sum.
+For kernel changes, see [the default tier in `TESTING.md`](../TESTING.md#the-default-tier):
+every value within the default gate of its true value, or within 10 ULP of
+CmdStan, and no more than 2 ULP of movement from a change that does not
+reorder a sum.
 
 To add a CRAN package, put its `.stan`/`.json` pairs, a README and
 `licenses/` in `tests/<package>/` and its generator in
@@ -959,79 +960,30 @@ what a pass did rather than what it cost, compare the output of
 
 ### Updating the ULP ledger
 
-[`tests/ulp_ledger.json`](../tests/ulp_ledger.json) lists every value that is
-more than 10 ULP from CmdStan ([TESTING.md](../TESTING.md#the-rule)). It is
-the only place that allows a value to be farther from CmdStan. Its keys
-are the platform, then the corpus, then the model. The corpus is `main` or the
-name of a local corpus, with ` --fixture-passes` added for a replay that
-compiles with the O1 passes of the MIR fixtures.
-
-An entry covers one value, such as `lp`, `grad[3]` or `wa mu.2`. When a model
-has more than 8 such values of one kind, one `grad` or `wa` entry covers every
-value of that kind that has no entry of its own.
-
-Each entry has three fields:
-
-- `bound` is the largest distance measured, in ULP.
-- `reason` is the cause.
-- `closer` says which engine is closer to the 80-digit value. It is `stanli`,
-  `cmdstan` or `unknown`.
-
-The ledger's `true_values` key holds the true values
-([TESTING.md](../TESTING.md#true-values)). They do not depend on the
-platform, so its keys are the corpus, then the model, then the label of a
-platform entry. Each entry has four fields, and may have a fifth:
+[`tests/ulp_ledger.json`](../tests/ulp_ledger.json) holds the true values
+([TESTING.md](../TESTING.md#true-values)) under its `true_values` key. They
+do not depend on the platform, so its keys are the corpus, then the model,
+then the label of an entry: one value, such as `lp`, `grad[3]` or `wa mu.2`,
+or a `grad` or `wa` entry that covers several values of that kind. Each
+entry has four fields, and may have a fifth:
 
 - `points` maps each point to the values that the entry covers there. Each
   value has the true value as a decimal string (`value`) and the scale `S`
-  of its distance (`scale`). An entry for one value has one value per point.
-  A `grad` or `wa` entry lists every value that it covered when the tool
-  wrote it. A point where `S` is 0 has no values, and the check against
-  CmdStan stays on for it.
+  of its distance (`scale`). A `grad` or `wa` entry lists every value that
+  it covered when the tool wrote it. A point where `S` is 0 has no values.
 - `bound` is the largest distance of stanli from the true value, in ULP of
   `S`, over the points.
 - `method` is `fd` for a gradient entry (a full finite-difference gradient)
   and `direct` for `lp` and outputs.
-- `platform` is where the bound was measured. It must have the platform
-  entry, with `closer` set to `stanli`.
+- `platform` is where the bound was measured.
 - `platform_bounds`, when present, maps a platform to the largest distance
   that a replay there measured, an integer over 10. That platform uses it
   in place of `bound`. It is for a value that amplifies one rounding of a
   libm function, which rounds differently on each platform.
 
 After you change the ledger, run `python3 tools/gen_docs.py` to rewrite the
-table in TESTING.md.
-
-The bounds come only from a tool run:
-
-    tools/verify_refs.py deps/posteriordb --update-ulp-ledger
-    tools/verify_refs.py --corpus NAME [--fixture-passes] --update-ulp-ledger
-
-The run writes nothing unless every model passes every gate, including the
-ledger's current bounds. It lowers an entry to the new measurement and
-deletes an entry that is back within 10. It never raises a bound: a value
-over its bound fails the replay, and raising it means editing the entry by
-hand in a commit that says why. A model that fails the ULP gate or the
-true-value gate lists every failing value of all three points, one per line,
-with stanli's value, the reference, the measured distance and the bound, so
-one run gives every number that the entries need. If more than 50 values
-fail, it lists the 50 worst and gives the largest distance of each entry.
-A replay that measures half the bound or less prints a `ULP LEDGER` note
-asking for a rerun to tighten it.
-
-The gate holds a model on the platform that recorded its CmdStan reference,
-and holds the `fixtures` corpus on every platform. A platform or corpus with
-no section has no exceptions, and the runs above write entries only for the
-models that the gate holds there. On Linux x86-64 one entry must hold for
-the Clang and the GCC references, so a run there never lowers or deletes an
-entry: run both builds and keep the larger bound.
-
-The run does not hold a value with a true value to CmdStan, so it never
-lowers, deletes or adds a platform entry for that value. It lowers the bound
-of a true value to the new measurement, but only on the platform in the
-entry's `platform` field. A replay that measures half that bound or less
-prints a `TRUE VALUE` note. To fill `true_values` from a set of 80-digit
-results, run
+tables in TESTING.md. To refresh the entries from a set of 80-digit results,
+run
 
     PYTHONPATH=... tools/hp/ledger_accuracy.py HP_DIR --write-true-values
 
@@ -1039,10 +991,10 @@ on macOS arm64 ([tools/hp](../tools/hp/README.md#the-ulp-ledger)). It keeps
 the entries' `platform_bounds`.
 
 A replay prints one `TRUTH_MEASURED` line, a JSON object, for each entry
-that is farther from its true value than the bound on that platform allows.
-A replay that is over the 1e-9 limit at one point still runs the other
-points, so one run measures every value. To set the platform bounds from
-the logs of a CI run, give it the logs of every leg of one platform:
+that fails the default gate on that platform. A replay that is over the
+1e-9 limit at one point still runs the other points, so one run measures
+every value. To set the platform bounds from the logs of a CI run, give it
+the logs of every leg of one platform:
 
     tools/verify_refs.py --truth-bounds-from LOG...
 
@@ -1050,33 +1002,6 @@ It raises each bound to the largest distance over the logs, so a Linux
 x86-64 bound holds for the GCC and the Clang build, and it never lowers
 one. It writes nothing if a line names a value without a true value or a
 value that stanli gave no finite answer for.
-
-A value over 10 that no entry covers fails the gate, so a
-model that is new to the corpus, or a value that moved for a known reason,
-gets its entries from a separate run:
-
-    tools/verify_refs.py deps/posteriordb MODEL... --add-ulp-entries REASONS.json
-
-`REASONS.json` maps each named model to `{label: reason}`. The run replays
-those models without their ULP gate, and every other model with it, and
-replaces the named models' entries. The same run raises an entry of a model
-that has moved for a known reason, because the ledger cannot tell that from
-a regression: only the person who names the model can. A value over 10
-needs a reason in the file, unless the model has an entry for it that the
-value is within, which keeps its reason. The run writes nothing unless every
-model passes the other gates and every value over 10 has a reason, and no
-reason names a value within 10. A first run with an empty `{}` per model
-lists the values that need one.
-`--corpus NAME` takes the same flag.
-`REASONS.json` may also give `{"reason": ..., "closer": ...}` for a label. A
-plain string means `closer` is `unknown`. Score an entry against the 80-digit
-value with [`tools/hp/ledger_accuracy.py`](../tools/hp/README.md).
-
-On Linux x86-64 the 10 ULP rule against CmdStan holds for the brms models,
-which have CmdStan references recorded there, and for the `fixtures` corpus.
-Other platforms check only the `fixtures` corpus in ULP.
-The check against true values runs on every platform, with the platform's
-own bound where the entry has one.
 
 ### Tests that need developer switches
 

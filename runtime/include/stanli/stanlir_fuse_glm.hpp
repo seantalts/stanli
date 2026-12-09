@@ -209,7 +209,7 @@ FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec);
 // whose alpha matches neither form fuses with no gathers, with
 // alpha as its base. The kernel form adds the terms in the fused kernel's
 // order and the loop form in build_fused_glm_module's, so neither gives the
-// GLM op's bits: neither form is for the strict tier. The loop form applies
+// GLM op's bits. The loop form applies
 // without propto, when the GLM's value goes only to a TargetAdd with no
 // effect between them, X is a matrix and Stan Math accepts the integer
 // outcomes. Like build_fused_glm_module it does not repeat Stan Math's
