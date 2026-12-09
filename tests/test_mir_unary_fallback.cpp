@@ -243,9 +243,13 @@ Observation program(const std::string& name, double x, double seed) {
     if (r.program->n_inputs() != 4)
       throw std::runtime_error("callback inputs do not match");
     double f_value = 0;
-    double jacobian[4] = {};
-    run.jacobian(&f_value, jacobian);
-    return std::pair{f_value, jacobian[2]};
+    double d_theta = 0;
+    const double* ins[4];
+    run.packed_inputs(ins);
+    double* cols[4] = {nullptr, nullptr, &d_theta, nullptr};
+    const int64_t stride[4] = {0, 0, 1, 0};
+    run.jacobian(ins, stanli::ir::JacobianSink{&f_value, cols, stride});
+    return std::pair{f_value, d_theta};
   });
 }
 

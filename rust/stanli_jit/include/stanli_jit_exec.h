@@ -66,7 +66,9 @@ int32_t stanli_jit_exec_install(const stanli_jit_code* code,
 
 /* Calls entry `entry_idx` (STANLI_JIT_ENTRY_*) with `frame`. Returns the
  * entry's STANLI_JIT_OK or STANLI_JIT_ERR_RUNTIME, or a negative
- * STANLI_JIT_EXEC_ERR_* code without running anything. */
+ * STANLI_JIT_EXEC_ERR_* code without running anything. The Jacobian entry
+ * takes a sink, so it runs only through stanli_jit_exec_entry
+ * (STANLI_JIT_EXEC_ERR_INVALID here). */
 int32_t stanli_jit_exec_run(const stanli_jit_exec* exec, uint32_t entry_idx,
                             stanli_jit_frame* frame);
 
@@ -74,6 +76,17 @@ int32_t stanli_jit_exec_run(const stanli_jit_exec* exec, uint32_t entry_idx,
  * STANLI_JIT_OK or STANLI_JIT_ERR_RUNTIME, as stanli_jit_exec_run does. */
 typedef int32_t (*stanli_jit_entry_fn)(stanli_jit_frame* frame,
                                        const void* base);
+
+/* The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN): with the frame prepared
+ * as for a forward (empty tape, mode 0, lp_adj set), it runs the forward
+ * entry once, then for each element r of the forward's results in order:
+ * zeroes the adjoint cells that the backward can touch, adds 1 to the
+ * element's cell (if it has one), rewinds the tape cursors, runs the
+ * backward entry and writes row r into `sink`. Returns what the entries
+ * return; on 1 the rows after the failure are not written. */
+typedef int32_t (*stanli_jit_jacobian_fn)(stanli_jit_frame* frame,
+                                          const void* base,
+                                          const stanli_jit_jacobian_sink* sink);
 
 /* For a caller that runs one entry many times (a solver callback): the
  * address of entry `entry_idx` in *fn and the base that it takes in *base.

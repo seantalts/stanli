@@ -65,11 +65,20 @@ class CallbackRunner {
   // Values only: f(t, y, y', theta, x_r).
   void values(double* f) { runner().forward_values(in.data(), f); }
 
-  // f, and the Jacobian rows of the inputs selected by `want`: row r is
-  // written to jac + r * n_inputs. Inputs that `want` leaves out are not
-  // read back, so their entries are unspecified.
-  void jacobian(double* f, double* jac) {
-    runner().callback_jacobian(in.data(), f, jac);
+  // f, and the Jacobian rows d f / d input written where `sink` says.
+  // inputs[p] holds input p's values. The inputs are t, y, [y',] theta and
+  // x_r; theta and x_r are present only when they hold values.
+  void jacobian(const double* const* inputs, const ir::JacobianSink& sink) {
+    runner().callback_jacobian(inputs, sink);
+  }
+  // Each input's values in `in`, in order: inputs[p] for p below the
+  // program's input count.
+  void packed_inputs(const double** inputs) const {
+    const double* at = in.data();
+    for (const ir::LiveIn& li : program_->ins) {
+      *inputs++ = at;
+      at += li.len;
+    }
   }
 
  private:
@@ -141,8 +150,18 @@ void run_callback(CallbackRunner& cb, const TT& t, const TY* y, const TYP* yp,
       for (int64_t r = 0; r < n_out; ++r) out[r] = T(cb.out[(size_t)r]);
       return;
     }
+    // Whole rows of the y, y' and theta inputs; t and x_r carry no
+    // derivative.
     cb.grad.resize((size_t)(n_out * n_in));
-    cb.jacobian(cb.out.data(), cb.grad.data());
+    double* cols[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    const int64_t stride[5] = {n_in, n_in, n_in, n_in, n_in};
+    size_t param = 1;
+    cols[param++] = cb.grad.data() + 1;
+    if (L.dae) cols[param++] = cb.grad.data() + 1 + L.n_y;
+    if (L.n_theta) cols[param] = cb.grad.data() + 1 + L.n_y + L.n_yp;
+    const double* inputs[5];
+    cb.packed_inputs(inputs);
+    cb.jacobian(inputs, ir::JacobianSink{cb.out.data(), cols, stride});
     std::vector<double> row(operands.size());
     for (int64_t r = 0; r < n_out; ++r) {
       for (size_t k = 0; k < operands.size(); ++k)

@@ -347,7 +347,18 @@ CallbackValue evaluate_callback(
   const int64_t n_in = p.n_inputs();
   const size_t n_theta = inputs.theta.size();
   std::vector<double> jac((size_t)(p.n_outputs() * n_in));
-  run.jacobian(out.f.data(), jac.data());
+  // Whole rows: input k's columns start at its offset in the row.
+  const double* ins[5];
+  run.packed_inputs(ins);
+  double* cols[5];
+  int64_t stride[5];
+  int64_t at = 0;
+  for (size_t k = 0; k < p.ins.size(); ++k) {
+    cols[k] = jac.data() + at;
+    stride[k] = n_in;
+    at += p.ins[k].len;
+  }
+  run.jacobian(ins, stanli::ir::JacobianSink{out.f.data(), cols, stride});
   out.d_theta.assign(out.f.size() * n_theta, 0.0);
   if (p.callback.n_theta)
     for (size_t r = 0; r < out.f.size(); ++r)

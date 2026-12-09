@@ -2034,6 +2034,67 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
   }
 }
 
+void InterpRunner::callback_jacobian(const double* const* inputs,
+                                     const JacobianSink& sink) {
+  if (ad_.bwd_fn == kNone)
+    throw std::logic_error("StanLIR: the program has no reverse function");
+  prepare(0, false);
+  for (size_t p = 0; p < param_vals_.size(); ++p)
+    copy_values(vals_.data() + param_vals_[p].off, inputs[p],
+                param_vals_[p].len);
+  frame_.lp_adj = 0.0;
+  if (direct_.jac && JitRunner::current(direct_)) {
+    if (direct_.jac(&frame_, direct_.base, &sink) != 0) throw_failure();
+    frame_.reverse_ready = true;
+    return;
+  }
+  STANLI_RUN_DIRECT(fwd, ad_.fwd_fn);
+  frame_.reverse_ready = true;
+  if (double* out = sink.results)
+    for (const CellAt& r : result_vals_) {
+      copy_values(out, vals_.data() + r.off, r.len);
+      out += r.len;
+    }
+  if (!jac_zero_ready_) {
+    const Function& fwd = m_.functions[ad_.fwd_fn];
+    std::vector<ValueId> io = fwd.params;
+    io.insert(io.end(), fwd.results.begin(), fwd.results.end());
+    jac_zero_ = touched_adjoint_ranges(m_, ad_.bwd_fn, io);
+    jac_zero_ready_ = true;
+  }
+  double* const adj = adj_.data();
+  int64_t row = 0;
+  for (const CellAt& r : result_cells_) {
+    for (int64_t k = 0; k < r.len; ++k, ++row) {
+      if (!frame_.reverse_ready)
+        throw std::logic_error(
+            "StanLIR: a reverse sweep needs a successful forward first");
+      // The sweep reads and writes no cell outside jac_zero_, so this is
+      // the sweep from an all-zero array.
+      for (const AdjRange& z : jac_zero_)
+        zero_values(adj + z.begin, (size_t)(z.end - z.begin));
+      if (frame_.multi_sweep)
+        frame_.tape.rewind_cursors();
+      else
+        frame_.reverse_ready = false;
+      frame_.lp_adj = 0.0;
+      frame_.mode = 0;
+      if (r.off >= 0) adj[r.off + k] = 1.0;
+      STANLI_RUN_DIRECT(bwd, ad_.bwd_fn);
+      for (size_t p = 0; p < param_cells_.size(); ++p) {
+        double* dst = sink.cols[p];
+        if (!dst) continue;
+        dst += row * sink.row_stride[p];
+        const CellAt& c = param_cells_[p];
+        if (c.off >= 0)
+          copy_values(dst, adj + c.off, c.len);
+        else
+          for (int64_t j = 0; j < c.len; ++j) dst[j] = 0.0;
+      }
+    }
+  }
+}
+
 #undef STANLI_RUN_DIRECT
 
 void InterpRunner::backward(double* grad) { run_backward(nullptr, 1.0, grad); }
@@ -2101,96 +2162,6 @@ void InterpRunner::callback_forward(const double* params, double* results) {
 
 void InterpRunner::callback_backward(const double* seeds, double* grad) {
   run_backward(seeds, 0.0, grad);
-}
-
-void InterpRunner::jacobian_direct(const double* params, double* results,
-                                   double* jac) {
-  // callback_jacobian's steps, in its order, with the entries called
-  // directly. A solver calls this a few hundred times per gradient on a
-  // program of a few dozen scalar ops, where JitRunner::run's dispatch, and
-  // calls to memset and memcpy for a few doubles, cost as much as the code.
-  prepare(0, false);
-  for (const CellAt& p : param_vals_) {
-    copy_values(vals_.data() + p.off, params, p.len);
-    params += p.len;
-  }
-  if (direct_.fwd(&frame_, direct_.base) != 0) throw_failure();
-  frame_.reverse_ready = true;
-  for (const CellAt& r : result_vals_) {
-    copy_values(results, vals_.data() + r.off, r.len);
-    results += r.len;
-  }
-  const bool multi_sweep = frame_.multi_sweep;
-  double* const adj = adj_.data();
-  const size_t n_adj = adj_.size();
-  for (const CellAt& r : result_cells_) {
-    for (int64_t k = 0; k < r.len; ++k) {
-      if (!frame_.reverse_ready)
-        throw std::logic_error(
-            "StanLIR: a reverse sweep needs a successful forward first");
-      std::memset(adj, 0, n_adj * sizeof(double));
-      if (multi_sweep)
-        frame_.tape.rewind_cursors();
-      else
-        frame_.reverse_ready = false;
-      frame_.lp_adj = 0.0;
-      frame_.mode = 0;
-      if (r.off >= 0) adj[r.off + k] = 1.0;
-      if (direct_.bwd(&frame_, direct_.base) != 0) throw_failure();
-      for (const CellAt& p : param_cells_) {
-        if (p.off >= 0)
-          copy_values(jac, adj + p.off, p.len);
-        else
-          for (int64_t j = 0; j < p.len; ++j) jac[j] = 0.0;
-        jac += p.len;
-      }
-    }
-  }
-}
-
-void InterpRunner::callback_jacobian(const double* params, double* results,
-                                     double* jac) {
-  if (direct_) {
-    if (JitRunner::current(direct_)) {
-      jacobian_direct(params, results, jac);
-      return;
-    }
-    // Installed before a fork: run() below installs the code again, and
-    // the next call takes its new entries.
-    direct_ = JitDirect();
-    callback_forward(params, results);
-    direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
-  } else {
-    callback_forward(params, results);
-  }
-  const Function& bwd = m_.functions[ad_.bwd_fn];
-  int64_t width = 0;
-  for (const CellAt& p : param_cells_) width += p.len;
-  // One sweep per output, as run_backward(e_r) runs it: adj_ starts at
-  // zero and the output's cell holds the seed 1.
-  for (const CellAt& r : result_cells_) {
-    for (int64_t k = 0; k < r.len; ++k) {
-      if (!frame_.reverse_ready)
-        throw std::logic_error(
-            "StanLIR: a reverse sweep needs a successful forward first");
-      std::fill(adj_.begin(), adj_.end(), 0.0);
-      if (bwd.multi_sweep)
-        frame_.tape.rewind_cursors();
-      else
-        frame_.reverse_ready = false;
-      frame_.lp_adj = 0.0;
-      frame_.mode = 0;
-      if (r.off >= 0) adj_[(size_t)(r.off + k)] = 1.0;
-      run_or_throw(ad_.bwd_fn);
-      double* row = jac;
-      for (const CellAt& p : param_cells_) {
-        for (int64_t j = 0; j < p.len; ++j)
-          row[j] = p.off >= 0 ? adj_[(size_t)(p.off + j)] : 0.0;
-        row += p.len;
-      }
-      jac += width;
-    }
-  }
 }
 
 }  // namespace ir

@@ -830,10 +830,13 @@ struct AdjRange {
 std::vector<AdjRange> touched_adjoint_ranges(
     const Module& m, uint32_t fn, const std::vector<ValueId>& also = {});
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt = {});
-std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
-                                    uint32_t bwd_fn = kNone,
-                                    uint32_t wa_fn = kNone,
-                                    uint32_t jvp_fn = kNone);
+// `jacobian`, when not null, asks for STANLI_JIT_ENTRY_JACOBIAN of the pair
+// (fwd_fn, bwd_fn) and holds the adjoint cells that it zeroes before each
+// sweep (touched_adjoint_ranges).
+std::vector<uint8_t> serialize_slr1(
+    const Module& m, uint32_t fwd_fn, uint32_t bwd_fn = kNone,
+    uint32_t wa_fn = kNone, uint32_t jvp_fn = kNone,
+    const std::vector<AdjRange>* jacobian = nullptr);
 
 // Runs a function of `m` on `frame`: 0, or 1 with frame.exception set.
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
@@ -845,11 +848,16 @@ class JitRunner;
 // JitRunner::run's per-call entry search and fork check
 // (JitRunner::direct). Each entry takes the frame and `base` and returns
 // what JitRunner::run returns.
+using JacobianSink = stanli_jit_jacobian_sink;
 struct JitDirect {
   using EntryFn = int32_t (*)(IrFrame* frame, const void* base);
+  using JacobianFn = int32_t (*)(IrFrame* frame, const void* base,
+                                 const JacobianSink* sink);
   const void* exec = nullptr;
   EntryFn fwd = nullptr;
   EntryFn bwd = nullptr;
+  // The pair's Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN), when compiled.
+  JacobianFn jac = nullptr;
   const void* base = nullptr;
   explicit operator bool() const { return fwd != nullptr; }
 };
@@ -878,9 +886,14 @@ class InterpRunner {
   // seed. Multi-sweep pairs allow any number of backward sweeps.
   void callback_forward(const double* params, double* results);
   void callback_backward(const double* seeds, double* grad);
-  // callback_forward, then the Jacobian rows: row r (n_params() wide, at
-  // jac + r * n_params()) from one reverse sweep seeded with output r.
-  void callback_jacobian(const double* params, double* results, double* jac);
+  // callback_forward on the parameters (inputs[p] holds parameter p's
+  // values), then the Jacobian rows, written where `sink` says: row r from
+  // one reverse sweep with result element r's adjoint 1 and every other
+  // cell that the sweep can touch 0 (touched_adjoint_ranges), which gives
+  // the bits of callback_backward seeded with that element. A single-sweep
+  // pair allows one result element. Native code runs it through the pair's
+  // Jacobian entry when there is one.
+  void callback_jacobian(const double* const* inputs, const JacobianSink& sink);
   // One reverse sweep seeded with `seeds` on the results (null: zero) and
   // `lp_adj` on the accumulated target; writes the parameter gradient.
   void reverse(const double* seeds, double lp_adj, double* grad);
@@ -916,9 +929,6 @@ class InterpRunner {
   void run_or_throw(uint32_t fn);
   void run_backward(const double* seeds, double lp_adj, double* grad,
                     bool continue_params = false);
-  // callback_jacobian through direct_: the same sweeps, without the
-  // per-run entry search and fork check.
-  void jacobian_direct(const double* params, double* results, double* jac);
   [[noreturn]] void throw_failure();
 
   const Module& m_;
@@ -944,9 +954,14 @@ class InterpRunner {
   EvalState eval_;
   IrFrame frame_;
   std::shared_ptr<const JitRunner> jit_;
-  // jit_'s entries for the AD pair, which callback_jacobian calls directly;
-  // empty without native code for both functions.
+  // jit_'s entries for the AD pair, which forward, the reverse sweeps and
+  // callback_jacobian call directly; empty without native code for both
+  // functions.
   JitDirect direct_;
+  // The cells that callback_jacobian zeroes before each sweep, computed at
+  // its first call.
+  std::vector<AdjRange> jac_zero_;
+  bool jac_zero_ready_ = false;
   // The Const and Arg outputs that vals_ holds from construction on, whose
   // ops the interpreter skips (stanlir_interp.cpp); null for none.
   struct Prefill;

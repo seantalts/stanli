@@ -2695,16 +2695,17 @@ class Writer {
 
 std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
                                     uint32_t bwd_fn, uint32_t wa_fn,
-                                    uint32_t jvp_fn) {
+                                    uint32_t jvp_fn,
+                                    const std::vector<AdjRange>* jacobian) {
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before serializing");
   Writer w;
   w.u32(STANLI_SLR1_MAGIC);
   w.u32(STANLI_SLR1_VERSION);
   w.u32(STANLI_JIT_ABI_VERSION);
-  const uint32_t entries[STANLI_JIT_ENTRY_COUNT] = {fwd_fn, bwd_fn, wa_fn,
-                                                    jvp_fn};
-  w.u32(STANLI_JIT_ENTRY_COUNT);
+  const uint32_t entries[STANLI_SLR1_ENTRY_COUNT] = {fwd_fn, bwd_fn, wa_fn,
+                                                     jvp_fn};
+  w.u32(STANLI_SLR1_ENTRY_COUNT);
   for (uint32_t e : entries) w.u32(e);
   const stanli_jit_frame_offsets off = make_frame_offsets();
   static_assert(sizeof(off) % sizeof(uint32_t) == 0, "offsets are uint32s");
@@ -2817,6 +2818,15 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
     // Tuple layouts render through the runtime callout only.
     w.u8(spec.items.empty() ? 0 : 1);
   }
+  // SLR1 v3: whether to compile the Jacobian entry, and the adjoint cells
+  // that it zeroes before each sweep.
+  w.u8(jacobian ? 1 : 0);
+  w.u32(jacobian ? (uint32_t)jacobian->size() : 0u);
+  if (jacobian)
+    for (const AdjRange& z : *jacobian) {
+      w.i64(z.begin);
+      w.i64(z.end);
+    }
   return std::move(w.out);
 }
 

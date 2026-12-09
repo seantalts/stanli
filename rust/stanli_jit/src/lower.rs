@@ -36,7 +36,10 @@
 //! use FN_REJECT with the same text, so their exception type differs; they
 //! cannot happen for IR that build_reverse_ad produced.
 
-use crate::slr1::{op, Fail, FrameOffsets, Module, Op, NONE, SITE_LOOP_BOUNDS, SITE_TABLE_READ};
+use crate::slr1::{
+    op, Fail, FrameOffsets, Module, Op, ENTRY_COUNT, ENTRY_JACOBIAN, NONE, SITE_LOOP_BOUNDS,
+    SITE_TABLE_READ, SLR1_ENTRY_COUNT,
+};
 use crate::{fns, Options, ERR_BAD_IR, ERR_INTERNAL, ERR_RELOC, ERR_TOO_LARGE, ERR_UNSUPPORTED};
 use crate::{FLAG_VERIFY_IR, NO_ENTRY};
 use cranelift_codegen::control::ControlPlane;
@@ -303,7 +306,7 @@ fn unsupported<T>(oi: u32, o: &Op, msg: impl std::fmt::Display) -> Result<T, Fai
 
 pub struct Compiled {
     pub code: Vec<u8>,
-    pub entry_offset: [u64; 4],
+    pub entry_offset: [u64; ENTRY_COUNT],
 }
 
 /// UnaryOp::Log1p's aux for Stan Math's log1p (stanlir.hpp kLog1pChecked).
@@ -432,7 +435,7 @@ enum FnBody {
 pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
     let target = make_isa(opt)?;
     let mut code = Pieces::default();
-    let mut entry_offset = [NO_ENTRY; 4];
+    let mut entry_offset = [NO_ENTRY; ENTRY_COUNT];
     let mut chunks = Chunks::default();
     let facts = slot_facts(m);
     let vals = multi_vals(m);
@@ -443,7 +446,7 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
             format!("{straight} kernel calls outside loops exceed {MAX_STRAIGHT_KERNEL_CALLS}"),
         ));
     }
-    for k in 0..4 {
+    for k in 0..SLR1_ENTRY_COUNT {
         let fi = m.entries[k];
         if fi == NONE {
             continue;
@@ -476,10 +479,197 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
             compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts, &plans).map_err(ctx)?;
         entry_offset[k] = code.place(bytes)?;
     }
+    if let Some(zero) = &m.jacobian {
+        let bytes = jacobian_driver(m, &target, zero, entry_offset[0], entry_offset[1])
+            .map_err(|(rc, msg)| (rc, format!("the Jacobian entry: {msg}")))?;
+        entry_offset[ENTRY_JACOBIAN] = code.place(bytes)?;
+    }
     Ok(Compiled {
         code: code.join(),
         entry_offset,
     })
+}
+
+/// Elements up to this many are zeroed or copied by inline stores in the
+/// Jacobian driver; longer runs call the bulk callouts.
+const DRIVER_INLINE: i64 = 16;
+
+/// The Jacobian entry (`STANLI_JIT_ENTRY_JACOBIAN`, see stanli_jit_exec.h)
+/// of the pair in entries 0 and 1, whose code starts at `fwd_at` and
+/// `bwd_at`: `(frame, code_base, sink) -> status`. It calls the two entries
+/// as a parent calls a chunk, so their code, value placement and checks are
+/// the entries' own; the driver adds the loop over the result elements, the
+/// zeroing of `zero` before each sweep and the writes into the sink.
+fn jacobian_driver(
+    m: &Module,
+    target: &Target,
+    zero: &[(i64, i64)],
+    fwd_at: u64,
+    bwd_at: u64,
+) -> Result<Vec<u8>, Fail> {
+    let fwd = &m.functions[m.entries[0] as usize];
+    let bwd = &m.functions[m.entries[1] as usize];
+    let cell = |v: u32| cell_at(bwd, v);
+    let cc: CallConv = target.isa.default_call_conv();
+    let sig_of = |params: &[Type], ret: Option<Type>| {
+        let mut s = Signature::new(cc);
+        for &p in params {
+            s.params.push(AbiParam::new(p));
+        }
+        if let Some(r) = ret {
+            s.returns.push(AbiParam::new(r));
+        }
+        s
+    };
+    let mut func =
+        Function::with_name_signature(UserFuncName::default(), sig_of(&[PTR, PTR, PTR], Some(I32)));
+    let mut fctx = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut fctx);
+        let entry_sig = b.import_signature(sig_of(&[PTR, PTR], Some(I32)));
+        let zero_sig = b.import_signature(sig_of(&[PTR, I64], None));
+        let copy_sig = b.import_signature(sig_of(&[PTR, PTR, I64], None));
+        let start = b.create_block();
+        b.append_block_params_for_function_params(start);
+        let fail = b.create_block();
+        let status = b.append_block_param(fail, I32);
+        b.set_cold_block(fail);
+        b.switch_to_block(start);
+        let [frame, base, sink] = [0, 1, 2].map(|k| b.block_params(start)[k]);
+        let o = m.off;
+        // Runs the entry at `at`; a nonzero status returns it.
+        let call = |b: &mut FunctionBuilder, at: u64| {
+            let f = b.ins().iadd_imm_s(base, at as i64);
+            let c = b.ins().call_indirect(entry_sig, f, &[frame, base]);
+            let st = b.inst_results(c)[0];
+            let ok = b.create_block();
+            b.ins().brif(st, fail, &[st.into()], ok, &[]);
+            b.switch_to_block(ok);
+        };
+        // dst[0, n) = src[0, n), or +0.0 when `src` is None.
+        let fns_at = o.fns;
+        let fill = |b: &mut FunctionBuilder, dst: Value, src: Option<Value>, n: i64| {
+            if n <= 0 {
+                return;
+            }
+            if n > DRIVER_INLINE {
+                let table = b.ins().load(PTR, fixed(), frame, fns_at as i32);
+                let k = b.ins().iconst(I64, n);
+                match src {
+                    Some(src) => {
+                        let f = b
+                            .ins()
+                            .load(PTR, fixed(), table, (fns::BULK_COPY * 8) as i32);
+                        b.ins().call_indirect(copy_sig, f, &[dst, src, k]);
+                    }
+                    None => {
+                        let f = b
+                            .ins()
+                            .load(PTR, fixed(), table, (fns::BULK_ZERO * 8) as i32);
+                        b.ins().call_indirect(zero_sig, f, &[dst, k]);
+                    }
+                }
+                return;
+            }
+            let z = b.ins().f64const(Ieee64::with_bits(0));
+            for j in 0..n as i32 {
+                let x = match src {
+                    Some(src) => b.ins().load(F64, mem(), src, 8 * j),
+                    None => z,
+                };
+                b.ins().store(mem(), x, dst, 8 * j);
+            }
+        };
+
+        call(&mut b, fwd_at);
+        let vals = b.ins().load(PTR, fixed(), frame, o.vals as i32);
+        let adj = b.ins().load(PTR, fixed(), frame, o.adj as i32);
+        // The forward's results.
+        let results = b.ins().load(PTR, mem(), sink, 0);
+        let copy_results = b.create_block();
+        let sweeps = b.create_block();
+        b.ins().brif(results, copy_results, &[], sweeps, &[]);
+        b.switch_to_block(copy_results);
+        let mut at = 0i64;
+        for &r in &fwd.results {
+            let t = m.ty(r);
+            let src = b.ins().iadd_imm_s(vals, 8 * t.off);
+            let dst = b.ins().iadd_imm_s(results, 8 * at);
+            fill(&mut b, dst, Some(src), t.len);
+            at += t.len;
+        }
+        b.ins().jump(sweeps, &[]);
+        b.switch_to_block(sweeps);
+        // Each parameter's row 0 and row stride in bytes (null: skipped).
+        let cols = b.ins().load(PTR, mem(), sink, 8);
+        let strides = b.ins().load(PTR, mem(), sink, 16);
+        let mut sinks = Vec::with_capacity(fwd.params.len());
+        for p in 0..fwd.params.len() as i32 {
+            let dst = b.ins().load(PTR, mem(), cols, 8 * p);
+            let stride = b.ins().load(I64, mem(), strides, 8 * p);
+            let bytes = b.ins().ishl_imm_u(stride, 3);
+            sinks.push((dst, bytes));
+        }
+        let one = b.ins().f64const(Ieee64::with_bits(1.0f64.to_bits()));
+        let mut row_base = 0i64;
+        for &r in &fwd.results {
+            let len = m.ty(r).len;
+            if len == 0 {
+                continue;
+            }
+            let head = b.create_block();
+            let k = b.append_block_param(head, I64);
+            let k0 = b.ins().iconst(I64, 0);
+            b.ins().jump(head, &[k0.into()]);
+            b.switch_to_block(head);
+            // A sweep from zero in every cell that it can touch.
+            for &(lo, hi) in zero {
+                let dst = b.ins().iadd_imm_s(adj, 8 * lo);
+                fill(&mut b, dst, None, hi - lo);
+            }
+            for (top, cursor) in [
+                (o.tape_f64_top, o.tape_f64_cursor),
+                (o.tape_bit_top, o.tape_bit_cursor),
+                (o.tape_trip_top, o.tape_trip_cursor),
+            ] {
+                let x = b.ins().load(I64, mem(), frame, top as i32);
+                b.ins().store(mem(), x, frame, cursor as i32);
+            }
+            if let Some(c) = cell(r) {
+                let at = b.ins().ishl_imm_u(k, 3);
+                let at = b.ins().iadd(adj, at);
+                b.ins().store(mem(), one, at, (8 * c) as i32);
+            }
+            call(&mut b, bwd_at);
+            let row = b.ins().iadd_imm_s(k, row_base);
+            for (pi, &p) in fwd.params.iter().enumerate() {
+                let (dst, bytes) = sinks[pi];
+                let write = b.create_block();
+                let next = b.create_block();
+                b.ins().brif(dst, write, &[], next, &[]);
+                b.switch_to_block(write);
+                let off = b.ins().imul(row, bytes);
+                let dst = b.ins().iadd(dst, off);
+                let src = cell(p).map(|c| b.ins().iadd_imm_s(adj, 8 * c));
+                fill(&mut b, dst, src, m.ty(p).len);
+                b.ins().jump(next, &[]);
+                b.switch_to_block(next);
+            }
+            let k1 = b.ins().iadd_imm_s(k, 1);
+            let more = b.ins().icmp_imm_s(IntCC::SignedLessThan, k1, len);
+            let exit = b.create_block();
+            b.ins().brif(more, head, &[k1.into()], exit, &[]);
+            b.switch_to_block(exit);
+            row_base += len;
+        }
+        let ok = b.ins().iconst(I32, 0);
+        b.ins().return_(&[ok]);
+        b.switch_to_block(fail);
+        b.ins().return_(&[status]);
+        b.seal_all_blocks();
+        b.finalize(target.isa.frontend_config());
+    }
+    finish_fn(func, target)
 }
 
 /// The functions' code, in order. Joining the pieces once at the end

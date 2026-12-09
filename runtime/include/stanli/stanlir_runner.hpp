@@ -136,11 +136,12 @@ class RunnerBackend {
   // The forward-only generated-quantities function.
   virtual void write_array(const double* in, double* out, WaRng* rng) = 0;
   virtual void set_print_sink(std::string* sink) = 0;
-  // A callback's outputs and Jacobian d out / d in, row-major (n_outputs x
-  // n_inputs), from one forward and one reverse sweep per output. Returns
-  // false when the backend leaves that to forward and reverse.
-  virtual bool jacobian(const double* in, double* out, double* jac) {
-    (void)in, (void)out, (void)jac;
+  // A callback's outputs and Jacobian rows d out / d in, written where
+  // `sink` says (InterpRunner::callback_jacobian); inputs[p] holds input
+  // p's values. Returns false when the backend leaves that to forward and
+  // reverse.
+  virtual bool jacobian(const double* const* inputs, const JacobianSink& sink) {
+    (void)inputs, (void)sink;
     return false;
   }
   // The team that the program's reduce_sum kernels run their children on.
@@ -213,9 +214,11 @@ class StanLirRunner {
   void callback_backward(const double* seeds, double* grad) {
     backend_->reverse(seeds, 0.0, grad);
   }
-  // The full Jacobian d out / d in, row-major (n_outputs x n_inputs), from
-  // one forward and one reverse sweep per output.
-  void callback_jacobian(const double* in, double* out, double* jac);
+  // The outputs and the Jacobian rows d out / d in from one forward and one
+  // reverse sweep per output, written where `sink` says (InterpRunner::
+  // callback_jacobian). inputs[p] holds the values of the program's input
+  // p, and the sink's parameters are those inputs.
+  void callback_jacobian(const double* const* inputs, const JacobianSink& sink);
 
  private:
   std::shared_ptr<const StanLirProgram> program_;

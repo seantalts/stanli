@@ -12,6 +12,7 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -458,8 +459,8 @@ void test_touched_adjoint_ranges() {
             [&](ValueId, const std::vector<ValueId>& c) {
               const ValueId a = b.extract(c[0], {zero});
               const ValueId bb = b.extract(c[0], {one});
-              const ValueId na = b.binary(BinaryOp::Add, a,
-                                          b.binary(BinaryOp::Mul, p0, bb));
+              const ValueId na =
+                  b.binary(BinaryOp::Add, a, b.binary(BinaryOp::Mul, p0, bb));
               const ValueId nb =
                   b.binary(BinaryOp::Sub, bb, b.unary(UnaryOp::Sin, a));
               return std::vector<ValueId>{
@@ -469,8 +470,7 @@ void test_touched_adjoint_ranges() {
         b.set_results({r0, b.binary(BinaryOp::Mul, r0, p1)});
       },
       opt, FunctionRole::Callback);
-  check_touched("callback", *cb, {0.7, 1.9}, {{1, 0}, {0, 1}, {0.5, -2}},
-                0.0);
+  check_touched("callback", *cb, {0.7, 1.9}, {{1, 0}, {0, 1}, {0.5, -2}}, 0.0);
   // A log density with a branch, a while loop and an inactive parameter.
   auto lp = make([&](Builder& b) {
     const ValueId x = b.param(Type::vec(3));
@@ -1894,7 +1894,7 @@ void test_cleanup_and_slr1() {
                                 std::memcmp(slr.data(), "SLR1", 4) == 0);
   expect_true("SLR1 version", read_u32(slr, 4) == STANLI_SLR1_VERSION);
   expect_true("SLR1 abi", read_u32(slr, 8) == STANLI_JIT_ABI_VERSION);
-  expect_true("SLR1 entries", read_u32(slr, 12) == STANLI_JIT_ENTRY_COUNT &&
+  expect_true("SLR1 entries", read_u32(slr, 12) == STANLI_SLR1_ENTRY_COUNT &&
                                   read_u32(slr, 16) == ad.fwd_fn &&
                                   read_u32(slr, 20) == ad.bwd_fn &&
                                   read_u32(slr, 24) == kNone &&
@@ -1913,6 +1913,19 @@ void test_cleanup_and_slr1() {
               read_u32(slr, 36 + 4 * n_words) == m.types.size());
   expect_true("SLR1 deterministic",
               serialize_slr1(m, ad.fwd_fn, ad.bwd_fn) == slr);
+  // SLR1 v3 ends with the Jacobian request and its zero ranges.
+  const size_t n = slr.size();
+  expect_true("SLR1 no Jacobian request",
+              n > 5 && slr[n - 5] == 0 && read_u32(slr, n - 4) == 0);
+  const std::vector<AdjRange> zero{{0, 3}, {5, 6}};
+  const std::vector<uint8_t> jac =
+      serialize_slr1(m, ad.fwd_fn, ad.bwd_fn, kNone, kNone, &zero);
+  expect_true("SLR1 Jacobian request",
+              jac.size() == n + 32 &&
+                  std::equal(slr.begin(), slr.end() - 5, jac.begin()) &&
+                  jac[n - 5] == 1 && read_u32(jac, n - 4) == 2 &&
+                  read_u32(jac, n) == 0 && read_u32(jac, n + 8) == 3 &&
+                  read_u32(jac, n + 16) == 5 && read_u32(jac, n + 24) == 6);
   // The offsets address the real fields.
   IrFrame f;
   f.lp = 12.5;

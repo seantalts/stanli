@@ -218,7 +218,6 @@ std::vector<std::vector<stan::return_type_t<T_y0, T_theta, T_t0, T_ts>>> solve(
 // OdeSpec stays immutable and can be shared by concurrent solves.
 struct DirectRkWorkspace {
   CallbackRunner callback;
-  std::vector<double> jacobian;
   std::vector<double> f;
   std::vector<double> J_y;
   std::vector<double> J_theta;
@@ -316,34 +315,25 @@ class DirectRkDerivative {
     const ir::CallbackLayout& L = program_.callback;
     const size_t n_y = (size_t)L.n_y;
     const size_t n_th = (size_t)L.n_theta;
-    const int64_t n_in = 1 + L.n_y + L.n_yp + L.n_theta + L.n_xr;
-    CallbackRunner& cb = workspace_.callback;
-    cb.in.resize((size_t)n_in);
-    size_t at = 0;
-    cb.in[at++] = t;
-    for (size_t i = 0; i < n_y; ++i) cb.in[at++] = y[i];
-    for (size_t i = 0; i < n_th; ++i) cb.in[at++] = theta[i];
-    for (int64_t i = 0; i < L.n_xr; ++i) cb.in[at++] = x_r[i];
+    // The inputs are t, y, theta (when n_th > 0) and x_r (when present),
+    // read in place. The rows go straight into J_y and J_theta; t and x_r
+    // take none.
+    const double* inputs[4] = {&t, y, nullptr, nullptr};
+    size_t n_inputs = 2;
+    if (n_th) inputs[n_inputs++] = theta;
+    if (L.n_xr) inputs[n_inputs++] = x_r;
     workspace_.f.resize(n_y);
     workspace_.J_y.resize(n_y * n_y);
-    workspace_.jacobian.resize(n_y * (size_t)n_in);
-    cb.jacobian(workspace_.f.data(), workspace_.jacobian.data());
-    for (size_t output = 0; output < n_y; ++output) {
-      const double* row = workspace_.jacobian.data() + output * (size_t)n_in;
-      for (size_t input = 0; input < n_y; ++input)
-        workspace_.J_y[output * n_y + input] = row[1 + input];
-    }
+    double* cols[4] = {nullptr, workspace_.J_y.data(), nullptr, nullptr};
+    const int64_t stride[4] = {0, (int64_t)n_y, (int64_t)theta_source_, 0};
     if constexpr (ThetaAutodiff) {
       // Columns past n_th stay zero: no call writes them.
       if (workspace_.J_theta.size() != n_y * theta_source_)
         workspace_.J_theta.assign(n_y * theta_source_, 0.0);
-      for (size_t output = 0; output < n_y; ++output) {
-        const double* row = workspace_.jacobian.data() + output * (size_t)n_in;
-        for (size_t input = 0; input < n_th; ++input)
-          workspace_.J_theta[output * theta_source_ + input] =
-              row[1 + n_y + input];
-      }
+      if (n_th) cols[2] = workspace_.J_theta.data();
     }
+    workspace_.callback.jacobian(
+        inputs, ir::JacobianSink{workspace_.f.data(), cols, stride});
   }
 
  private:

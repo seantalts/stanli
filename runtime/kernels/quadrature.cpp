@@ -397,22 +397,24 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
   };
 
   if constexpr (ActiveTheta) {
-    // Inputs x, xc, theta, x_r: parameter j's partial is at 2 + j.
-    const int64_t n_in = spec.prog->n_inputs();
+    // ws.row[j] holds parameter j's partial.
     const bool use_cache = spec.parameter_count > 0 &&
                            n_th <= QuadratureWorkspace::kNodeCacheMaxParams &&
                            !spec.direct_adj->has_effect;
-    ws.row.resize(static_cast<size_t>(n_in));
-    // f at (x, xc), leaving d f / d input in ws.row.
+    ws.row.resize(n_th);
+    // f at (x, xc), leaving d f / d theta in ws.row.
     auto eval_gradient = [&](double x, double xc) -> double {
-      cb.in.resize(static_cast<size_t>(n_in));
-      size_t at = 0;
-      cb.in[at++] = x;
-      cb.in[at++] = xc;
-      for (size_t p = 0; p < n_th; ++p) cb.in[at++] = theta[p];
-      for (size_t p = 0; p < spec.x_r.size(); ++p) cb.in[at++] = x_r[p];
+      // The inputs are x, xc, theta (when n_th > 0) and x_r (when
+      // present), read in place.
+      const double* inputs[4] = {&x, &xc, nullptr, nullptr};
+      size_t n_inputs = 2;
+      if (n_th) inputs[n_inputs++] = theta;
+      if (!spec.x_r.empty()) inputs[n_inputs++] = x_r;
       double fx = 0.0;
-      cb.jacobian(&fx, ws.row.data());
+      double* cols[4] = {nullptr, nullptr, n_th ? ws.row.data() : nullptr,
+                         nullptr};
+      const int64_t stride[4] = {0, 0, (int64_t)n_th, 0};
+      cb.jacobian(inputs, ir::JacobianSink{&fx, cols, stride});
       return fx;
     };
 
@@ -450,7 +452,7 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
           entry.gen = gen;
           double* gdst = ws.node_grads.data() + empty_slot * n_th;
           for (size_t p = 0; p < n_th; ++p) {
-            double g = ws.row[2 + p];
+            double g = ws.row[p];
             if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
             gdst[p] = g;
           }
@@ -481,7 +483,7 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
           double fx = 0.0;
           const double* g = nullptr;
           if (eval_node(x, xc, &fx, &g)) return g[j];
-          double gj = ws.row[2 + j];
+          double gj = ws.row[j];
           if (stan::math::is_nan(gj) && fx == 0.0) gj = 0.0;
           return gj;
         };
@@ -507,7 +509,7 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
     for (int j = 0; j < spec.parameter_count; ++j) {
       auto eval_grad = [&](double x, double xc) -> double {
         const double fx = eval_gradient(x, xc);
-        double g = ws.row[2 + (size_t)j];
+        double g = ws.row[(size_t)j];
         if (stan::math::is_nan(g) && fx == 0.0) g = 0.0;
         return g;
       };
