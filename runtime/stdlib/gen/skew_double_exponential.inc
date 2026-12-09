@@ -119,7 +119,8 @@ struct skew_double_exponential_lpdf_family {
   static double support(const double*) { return 0.0; }
   // skew_double_exponential_element_8, every op per element
   template <bool kGrad>
-  static double v0(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::binary_value((ir::BinaryOp)1, x[0], x[1]);
@@ -167,7 +168,8 @@ struct skew_double_exponential_lpdf_family {
     pre[3] = v17;
   }
   template <bool kGrad>
-  static double v1(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v14 = ir::binary_value((ir::BinaryOp)1, 0x1.0000000000000p+0, x[3]);
@@ -205,7 +207,8 @@ struct skew_double_exponential_lpdf_family {
     pre[0] = v14;
   }
   template <bool kGrad>
-  static double v2(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v2(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::binary_value((ir::BinaryOp)1, x[0], x[1]);
@@ -260,7 +263,8 @@ struct skew_double_exponential_lpdf_family {
     pre[7] = v21;
   }
   template <bool kGrad>
-  static double v3(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v3(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v22 = ir::binary_value((ir::BinaryOp)3, pre[7], x[2]);
@@ -289,7 +293,8 @@ struct skew_double_exponential_lpdf_family {
   }
   // skew_double_exponential_element_10, every op per element
   template <bool kGrad>
-  static double v4(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v4(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -342,7 +347,8 @@ struct skew_double_exponential_lpdf_family {
     pre[3] = v19;
   }
   template <bool kGrad>
-  static double v5(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v5(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -387,7 +393,8 @@ struct skew_double_exponential_lpdf_family {
     pre[1] = v10;
   }
   template <bool kGrad>
-  static double v6(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v6(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v11 = ir::binary_value((ir::BinaryOp)1, x[0], x[1]);
@@ -442,7 +449,8 @@ struct skew_double_exponential_lpdf_family {
     pre[5] = v19;
   }
   template <bool kGrad>
-  static double v7(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v7(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v16 = ir::binary_value((ir::BinaryOp)1, 0x1.0000000000000p+0, x[3]);
@@ -483,7 +491,8 @@ struct skew_double_exponential_lpdf_family {
     pre[0] = v16;
   }
   template <bool kGrad>
-  static double v8(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v8(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -543,7 +552,8 @@ struct skew_double_exponential_lpdf_family {
     pre[7] = v23;
   }
   template <bool kGrad>
-  static double v9(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v9(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -586,7 +596,8 @@ struct skew_double_exponential_lpdf_family {
     pre[2] = v16;
   }
   template <bool kGrad>
-  static double v10(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v10(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v11 = ir::binary_value((ir::BinaryOp)1, x[0], x[1]);
@@ -625,7 +636,8 @@ struct skew_double_exponential_lpdf_family {
   }
   // skew_double_exponential_element_12, every op per element
   template <bool kGrad>
-  static double v11(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v11(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[3]);
@@ -679,7 +691,8 @@ struct skew_double_exponential_lpdf_family {
     pre[3] = v20;
   }
   template <bool kGrad>
-  static double v12(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v12(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[3]);
@@ -729,7 +742,8 @@ struct skew_double_exponential_lpdf_family {
     pre[3] = v17;
   }
   template <bool kGrad>
-  static double v13(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v13(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v12 = ir::binary_value((ir::BinaryOp)1, x[0], x[1]);
@@ -793,7 +807,8 @@ struct skew_double_exponential_lpdf_family {
     pre[10] = v24;
   }
   template <bool kGrad>
-  static double v14(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v14(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v25 = ir::binary_value((ir::BinaryOp)3, pre[10], x[2]);
@@ -825,7 +840,8 @@ struct skew_double_exponential_lpdf_family {
   }
   // skew_double_exponential_element_14, every op per element
   template <bool kGrad>
-  static double v15(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v15(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -884,7 +900,8 @@ struct skew_double_exponential_lpdf_family {
     pre[3] = v23;
   }
   template <bool kGrad>
-  static double v16(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v16(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -935,7 +952,8 @@ struct skew_double_exponential_lpdf_family {
     pre[1] = v10;
   }
   template <bool kGrad>
-  static double v17(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v17(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v11 = ir::unary_value((ir::UnaryOp)2, 0u, x[3]);
@@ -996,7 +1014,8 @@ struct skew_double_exponential_lpdf_family {
     pre[5] = v23;
   }
   template <bool kGrad>
-  static double v18(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v18(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v11 = ir::unary_value((ir::UnaryOp)2, 0u, x[3]);
@@ -1049,7 +1068,8 @@ struct skew_double_exponential_lpdf_family {
     pre[3] = v20;
   }
   template <bool kGrad>
-  static double v19(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v19(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -1118,7 +1138,8 @@ struct skew_double_exponential_lpdf_family {
     pre[10] = v27;
   }
   template <bool kGrad>
-  static double v20(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v20(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -1172,7 +1193,8 @@ struct skew_double_exponential_lpdf_family {
     pre[6] = v20;
   }
   template <bool kGrad>
-  static double v21(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v21(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v15 = ir::binary_value((ir::BinaryOp)1, x[0], x[1]);
@@ -1213,7 +1235,8 @@ struct skew_double_exponential_lpdf_family {
   }
   // skew_double_exponential_element_15, every op per element
   template <bool kGrad>
-  static double v22(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v22(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -1273,7 +1296,8 @@ struct skew_double_exponential_lpdf_family {
     pre[3] = v25;
   }
   template <bool kGrad>
-  static double v23(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v23(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -1327,7 +1351,8 @@ struct skew_double_exponential_lpdf_family {
     pre[2] = v12;
   }
   template <bool kGrad>
-  static double v24(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v24(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v13 = ir::unary_value((ir::UnaryOp)2, 0u, x[3]);
@@ -1390,7 +1415,8 @@ struct skew_double_exponential_lpdf_family {
     pre[6] = v25;
   }
   template <bool kGrad>
-  static double v25(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v25(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v13 = ir::unary_value((ir::UnaryOp)2, 0u, x[3]);
@@ -1443,7 +1469,8 @@ struct skew_double_exponential_lpdf_family {
     pre[3] = v22;
   }
   template <bool kGrad>
-  static double v26(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v26(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -1513,7 +1540,8 @@ struct skew_double_exponential_lpdf_family {
     pre[10] = v29;
   }
   template <bool kGrad>
-  static double v27(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v27(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -1570,7 +1598,8 @@ struct skew_double_exponential_lpdf_family {
     pre[7] = v22;
   }
   template <bool kGrad>
-  static double v28(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v28(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v17 = ir::binary_value((ir::BinaryOp)1, x[0], x[1]);

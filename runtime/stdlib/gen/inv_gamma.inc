@@ -105,7 +105,8 @@ struct inv_gamma_lpdf_family {
   }
   // inv_gamma_element_7, every op per element
   template <bool kGrad>
-  static double v0(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
@@ -142,7 +143,8 @@ struct inv_gamma_lpdf_family {
     pre[0] = v15;
   }
   template <bool kGrad>
-  static double v1(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v1(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
@@ -184,7 +186,8 @@ struct inv_gamma_lpdf_family {
     pre[3] = v14;
   }
   template <bool kGrad>
-  static double v2(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v2(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -225,7 +228,8 @@ struct inv_gamma_lpdf_family {
     pre[4] = v15;
   }
   template <bool kGrad>
-  static double v3(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v3(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -257,7 +261,8 @@ struct inv_gamma_lpdf_family {
     pre[0] = v9;
   }
   template <bool kGrad>
-  static double v4(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v4(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
@@ -295,7 +300,8 @@ struct inv_gamma_lpdf_family {
     pre[1] = v15;
   }
   template <bool kGrad>
-  static double v5(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v5(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
@@ -340,7 +346,8 @@ struct inv_gamma_lpdf_family {
     pre[5] = v14;
   }
   template <bool kGrad>
-  static double v6(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v6(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v15 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
@@ -366,7 +373,8 @@ struct inv_gamma_lpdf_family {
   }
   // inv_gamma_element_10, every op per element
   template <bool kGrad>
-  static double v7(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v7(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -397,7 +405,8 @@ struct inv_gamma_lpdf_family {
     pre[1] = v9;
   }
   template <bool kGrad>
-  static double v8(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v8(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v10 = ir::binary_value((ir::BinaryOp)3, pre[1], x[0]);
@@ -428,7 +437,8 @@ struct inv_gamma_lpdf_family {
     pre[2] = v10;
   }
   template <bool kGrad>
-  static double v9(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v9(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v11 = (x[1]) * (pre[0]) + (pre[2]);
@@ -449,7 +459,8 @@ struct inv_gamma_lpdf_family {
   }
   // inv_gamma_element_12, every op per element
   template <bool kGrad>
-  static double v10(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v10(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v8 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
@@ -482,7 +493,8 @@ struct inv_gamma_lpdf_family {
     pre[0] = v10;
   }
   template <bool kGrad>
-  static double v11(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v11(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v8 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
@@ -516,7 +528,8 @@ struct inv_gamma_lpdf_family {
     pre[1] = v9;
   }
   template <bool kGrad>
-  static double v12(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v12(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v10 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
@@ -551,7 +564,8 @@ struct inv_gamma_lpdf_family {
     pre[2] = v10;
   }
   template <bool kGrad>
-  static double v13(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v13(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v12 = ir::unary_value((ir::UnaryOp)0, 0u, x[2]);
@@ -581,7 +595,8 @@ struct inv_gamma_lpdf_family {
     pre[0] = v12;
   }
   template <bool kGrad>
-  static double v14(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v14(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v8 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
@@ -617,7 +632,8 @@ struct inv_gamma_lpdf_family {
     pre[2] = v13;
   }
   template <bool kGrad>
-  static double v15(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v15(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v8 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
@@ -651,7 +667,8 @@ struct inv_gamma_lpdf_family {
     pre[2] = v12;
   }
   template <bool kGrad>
-  static double v16(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v16(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v10 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
@@ -676,7 +693,8 @@ struct inv_gamma_lpdf_family {
   }
   // inv_gamma_element_14, every op per element
   template <bool kGrad>
-  static double v17(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v17(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -715,7 +733,8 @@ struct inv_gamma_lpdf_family {
     pre[0] = v12;
   }
   template <bool kGrad>
-  static double v18(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v18(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -755,7 +774,8 @@ struct inv_gamma_lpdf_family {
     pre[1] = v11;
   }
   template <bool kGrad>
-  static double v19(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v19(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -798,7 +818,8 @@ struct inv_gamma_lpdf_family {
     pre[3] = v13;
   }
   template <bool kGrad>
-  static double v20(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v20(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -835,7 +856,8 @@ struct inv_gamma_lpdf_family {
     pre[1] = v15;
   }
   template <bool kGrad>
-  static double v21(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v21(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v10 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
@@ -878,7 +900,8 @@ struct inv_gamma_lpdf_family {
     pre[3] = v16;
   }
   template <bool kGrad>
-  static double v22(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v22(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v10 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
@@ -919,7 +942,8 @@ struct inv_gamma_lpdf_family {
     pre[3] = v15;
   }
   template <bool kGrad>
-  static double v23(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v23(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v12 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
@@ -949,7 +973,8 @@ struct inv_gamma_lpdf_family {
   }
   // inv_gamma_element_15, every op per element
   template <bool kGrad>
-  static double v24(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v24(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
@@ -992,7 +1017,8 @@ struct inv_gamma_lpdf_family {
     pre[0] = v15;
   }
   template <bool kGrad>
-  static double v25(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v25(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
@@ -1040,7 +1066,8 @@ struct inv_gamma_lpdf_family {
     pre[3] = v14;
   }
   template <bool kGrad>
-  static double v26(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v26(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -1087,7 +1114,8 @@ struct inv_gamma_lpdf_family {
     pre[4] = v15;
   }
   template <bool kGrad>
-  static double v27(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v27(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -1127,7 +1155,8 @@ struct inv_gamma_lpdf_family {
     pre[1] = v18;
   }
   template <bool kGrad>
-  static double v28(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v28(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
@@ -1174,7 +1203,8 @@ struct inv_gamma_lpdf_family {
     pre[3] = v19;
   }
   template <bool kGrad>
-  static double v29(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v29(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
@@ -1225,7 +1255,8 @@ struct inv_gamma_lpdf_family {
     pre[6] = v18;
   }
   template <bool kGrad>
-  static double v30(const double* x, const double* pre, double* g, unsigned act) {
+  [[gnu::always_inline]] static inline double v30(const double* x, const double* pre,
+                                                 double* g, unsigned act) {
     (void)pre;
     (void)act;
     const double v15 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);

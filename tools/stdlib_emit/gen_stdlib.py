@@ -609,7 +609,8 @@ def emit_variant(fam, el, vid, hoist, L):
             L.append("    }")
         L.append("  }")
     L.append("  template <bool kGrad>")
-    L.append(f"  static double {fn}(const double* x, const double* pre, double* g, unsigned act) {{")
+    L.append(f"  [[gnu::always_inline]] static inline double {fn}(const double* x, const double* pre,")
+    L.append("                                                 double* g, unsigned act) {")
     L.append("    (void)pre;")
     L.append("    (void)act;")
     L += ["    " + b for b in body]
