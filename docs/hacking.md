@@ -215,11 +215,10 @@ Step by step:
    observation collapse in fast mode
    ([`stanlir_collapse.cpp`](../runtime/src/stanlir_collapse.cpp)), and,
    when the build has no JIT or `STANLI_DISABLE_JIT` is set, a pass that
-   turns simple loops into vector ops for the interpreter. In the default
-   tier, stanli then turns a multiply whose only use is an add or a
-   subtract in the same region, together with that add, into one fused
-   multiply-add, in both programs; `STANLI_STRICT=1` keeps CmdStan's
-   order ([TESTING.md](../TESTING.md#three-tiers)). Last, reverse-mode AD
+   turns simple loops into vector ops for the interpreter. stanli then
+   turns a multiply whose only use is an add or a subtract in the same
+   region, together with that add, into one fused multiply-add, in both
+   programs ([TESTING.md](../TESTING.md#three-tiers)). Last, reverse-mode AD
    ([`stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp)) builds the forward
    and backward functions of `log_prob`.
 
@@ -795,8 +794,8 @@ ignored, with a one-time notice. `tools/dev_setup.sh` configures both of its
 builds ON. Tests that set a switch carry the CTest label `debug_switches`. In
 an OFF build a case that needs a switch skips itself and the rest of the test
 runs; tests where no case can run are disabled. `ctest -L debug_switches` runs
-them all in an ON build. See [Tests that need developer switches](#tests-that-need-developer-switches). `STANLI_NO_INTERPRETER`, `STANLI_ISA`, `STANLI_NO_FUSED_DENSITY`,
-`STANLI_STRICT` and the three JIT switches (`STANLI_DISABLE_JIT`,
+them all in an ON build. See [Tests that need developer switches](#tests-that-need-developer-switches). `STANLI_NO_INTERPRETER`, `STANLI_ISA`, `STANLI_NO_FUSED_DENSITY`
+and the three JIT switches (`STANLI_DISABLE_JIT`,
 `STANLI_JIT_FORCE`, `STANLI_JIT_STATS`) are not developer switches and work
 in every build.
 

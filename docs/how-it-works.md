@@ -249,7 +249,7 @@ data and hoist loop-invariant values, eliminate repeated work, fuse a GP
 covariance kernel with the jitter that is added to its diagonal, share one eigendecomposition between
 its values and vectors, select Accelerate kernels for large dense calls on
 Apple silicon in builds with Accelerate, and remove dead code again. In the log density, two more
-passes follow: the fused GLM pass (not under `STANLI_STRICT=1`) and, in
+passes follow: the fused GLM pass and, in
 [fast mode](fast-mode.md) only, the
 observation collapse, which evaluates a repeated likelihood once per
 distinct row or group. The archived
@@ -257,10 +257,10 @@ distinct row or group. The archived
 describe the passes of the engine that StanLIR replaced, with their
 measurements.
 
-The default tier fuses a multiply and the add that uses it into one fused
+stanli fuses a multiply and the add that uses it into one fused
 multiply-add, so its results may differ from the scalar order in their last
-bits. `STANLI_STRICT=1` keeps CmdStan's order of evaluation. Differential and
-cross-path tests check for exact equality where it is expected, and for
+bits; they are held to the true value, not to CmdStan's order. Differential
+and cross-path tests check for exact equality where it is expected, and for
 documented bounds otherwise; see [`TESTING.md`](../TESTING.md).
 
 ## Scalar recurrences and branches on parameters
