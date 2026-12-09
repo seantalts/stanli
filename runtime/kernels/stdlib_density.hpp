@@ -22,6 +22,8 @@
 #define STANLI_KERNELS_STDLIB_DENSITY_HPP
 
 #include <stanli/kernel_types.hpp>
+#include <stanli/message.hpp>
+#include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_semantics.hpp>
 
@@ -31,7 +33,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <string_view>
+#include <vector>
 
 namespace stanli {
 namespace stdlib {
@@ -39,10 +44,31 @@ namespace stdlib {
 struct ArgView {
   const double* data = nullptr;
   int64_t len = 0;
-  Eigen::Map<const Eigen::VectorXd> vec() const {
-    return Eigen::Map<const Eigen::VectorXd>(data, len);
-  }
 };
+
+// A reject() of the family's Stan source: its message rendered as the
+// interpreter renders it, thrown as the interpreter throws it.
+[[noreturn]] inline void reject(MessageError error,
+                                std::initializer_list<const char*> chunks,
+                                std::initializer_list<bool> integer,
+                                std::initializer_list<double> values) {
+  MessageSpec spec;
+  spec.error = error;
+  for (const char* c : chunks) spec.chunks.emplace_back(c);
+  for (bool i : integer) {
+    spec.shapes.emplace_back();
+    spec.shapes.back().integer = i;
+  }
+  const std::vector<double> v(values);
+  throw_message(error,
+                render_message(
+                    spec, v.size(),
+                    [&](size_t k) -> const MessageShape& {
+                      return spec.shapes[k];
+                    },
+                    [&](size_t k, int64_t) { return v[k]; }));
+}
+
 
 // A sum with Knuth's two-sum error term, added in order. The plain sum
 // alongside it decides once a term is not finite (the error term is then
@@ -76,10 +102,6 @@ void density_fwd(KernelCtx& ctx) {
     empty = empty || a[k].len == 0;
   }
   const DensityMode mode = density_mode(ctx);
-  // Summed, the whole arguments are checked first, as one Stan Math call
-  // checks them; elementwise, each element is checked as one scalar call
-  // checks it, so the first failing element raises its error.
-  if (!mode.elementwise) F::check(a);
   const bool grad = !values_only(ctx);
   unsigned keep = 0;
   for (int t = 0; t < F::kTerms; ++t)
@@ -88,12 +110,59 @@ void density_fwd(KernelCtx& ctx) {
   const auto load = [&](int64_t n) {
     for (int k = 0; k < K; ++k) x[k] = a[k].data[a[k].len == 1 ? 0 : n];
   };
+  // Stan Math returns 0 for an empty argument, and for a propto call with
+  // no autodiff argument; each family runs its checks before or after
+  // these returns.
+  constexpr StdlibChecks kOrder = stdlib_args(F::kName)->checks;
+  const bool run_checks =
+      kOrder == StdlibChecks::First ||
+      (!empty && (kOrder == StdlibChecks::AfterEmpty || keep != 0));
+  // Summed, each check runs over the whole arguments first, as one Stan
+  // Math call runs it, naming an element of its first argument by its
+  // 1-based index when that argument is a vector; a check of an empty
+  // argument checks nothing. Elementwise, each element is checked as one
+  // scalar call checks it.
+  if (!mode.elementwise && run_checks) {
+    for (int c = 0; c < F::kChecks; ++c) {
+      int64_t len = 1;
+      for (int k = 0; k < K; ++k)
+        if ((F::kCheckArgs[c] >> k) & 1) len = a[k].len == 1 ? len : a[k].len;
+      for (int k = 0; k < K; ++k)
+        if ((F::kCheckArgs[c] >> k) & 1 && a[k].len == 0) len = 0;
+      const bool named_vector = a[F::kCheckNames[c]].len != 1;
+      for (int64_t n = 0; n < len; ++n) {
+        for (int k = 0; k < K; ++k)
+          if ((F::kCheckArgs[c] >> k) & 1)
+            x[k] = a[k].data[a[k].len == 1 ? 0 : n];
+        F::check(c, x, named_vector ? (double)(n + 1) : 0.0);
+      }
+    }
+  }
+  const auto outside_support = [&]() {
+    return F::kSupport && F::support(x) == -std::numeric_limits<double>::infinity();
+  };
+  // The ops that read only arguments of length 1 run once per call, in
+  // the prologue, when there is more than one element; the element runs
+  // the rest, in the order of the lowered element, so the bits are those of
+  // an element that ran every op.
+  unsigned scalars = 0;
+  const int64_t elements = mode.elementwise ? ctx.out.len : N;
+  if (elements > 1)
+    for (int k = 0; k < K; ++k) scalars |= (a[k].len == 1 ? 1u : 0u) << k;
+  const unsigned variant = keep ? F::variant(keep, scalars) : 0;
+  double pre[F::kPre];
+  if (keep && elements > 1 && !empty) {
+    load(0);
+    grad ? F::template prologue<true>(variant, x, pre)
+         : F::template prologue<false>(variant, x, pre);
+  }
   // One element at x: its kept terms, lowered and emitted together, with
   // every term's partials added into g.
   const auto element = [&]() {
     std::fill(g, g + K, 0.0);
-    return grad ? F::template element<true>(keep, x, g)
-                : F::template element<false>(keep, x, g);
+    if (keep == 0) return 0.0;
+    return grad ? F::template element<true>(variant, x, pre, g)
+                : F::template element<false>(variant, x, pre, g);
   };
   constexpr double kNegInf = -std::numeric_limits<double>::infinity();
   if (mode.elementwise) {
@@ -101,8 +170,9 @@ void density_fwd(KernelCtx& ctx) {
     double* connected = ctx.scratch + (int64_t)K * M;
     for (int64_t n = 0; n < M; ++n) {
       load(n);
-      F::check_element(x);
-      if (keep != 0 && F::outside_support(x)) {
+      if (run_checks)
+        for (int c = 0; c < F::kChecks; ++c) F::check(c, x, 0.0);
+      if (keep != 0 && outside_support()) {
         ctx.out.data[n] = kNegInf;
         if (grad) {
           for (int k = 0; k < K; ++k) ctx.scratch[(int64_t)k * M + n] = 0.0;
@@ -122,7 +192,7 @@ void density_fwd(KernelCtx& ctx) {
   // density, often one per trip of a loop, without the loop's bookkeeping.
   if (N == 1 && !empty) {
     load(0);
-    if (keep == 0 || F::outside_support(x)) {
+    if (keep == 0 || outside_support()) {
       ctx.out.data[0] = keep == 0 ? 0.0 : kNegInf;
       if (grad) std::fill(ctx.scratch, ctx.scratch + K + 1, 0.0);
       return;
@@ -146,9 +216,11 @@ void density_fwd(KernelCtx& ctx) {
     }
   };
   if (empty || keep == 0) return no_gradient(0.0);
-  for (int64_t n = 0; n < N; ++n) {
-    load(n);
-    if (F::outside_support(x)) return no_gradient(kNegInf);
+  if (F::kSupport) {
+    for (int64_t n = 0; n < N; ++n) {
+      load(n);
+      if (outside_support()) return no_gradient(kNegInf);
+    }
   }
   CompensatedSum lp, gs[K];
   for (int64_t n = 0; n < N; ++n) {
