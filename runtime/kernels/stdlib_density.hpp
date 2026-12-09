@@ -180,9 +180,10 @@ template <int K, class Fn>
 inline bool any_block(const ArgView* a, unsigned mask, int64_t len, Fn fn) {
   alignas(64) double same[K][kB];
   const double* xb[K] = {};
+  const int lanes = (int)std::min<int64_t>(kB, len);
   for (int k = 0; k < K; ++k)
     if ((mask >> k) & 1 && a[k].len == 1) {
-      std::fill(same[k], same[k] + kB, a[k].data[0]);
+      std::fill(same[k], same[k] + lanes, a[k].data[0]);
       xb[k] = same[k];
     }
   bool any = false;
@@ -234,29 +235,35 @@ void density_fwd(KernelCtx& ctx) {
   // argument checks nothing. Elementwise, each element is checked as one
   // scalar call checks it.
   if (!mode.elementwise && run_checks)
-    for_each_check<F>(
-        std::make_integer_sequence<int, F::kChecks>{}, [&](auto C) {
-          constexpr int c = decltype(C)::value;
-          int64_t len = 1;
-          for (int k = 0; k < K; ++k)
-            if ((F::kCheckArgs[c] >> k) & 1)
-              len = a[k].len == 1 ? len : a[k].len;
-          for (int k = 0; k < K; ++k)
-            if ((F::kCheckArgs[c] >> k) & 1 && a[k].len == 0) len = 0;
-          const bool named_vector = a[F::kCheckNames[c]].len != 1;
-          // First whether any element fails, without a branch per
-          // element; only then the check, which raises the first failure.
-          const bool bad = any_block<K>(
-              a, F::kCheckArgs[c], len, [](const double* const* xb, int nb) {
-                return F::template fails_block<c>(xb, nb);
-              });
-          for (int64_t n = 0; bad && n < len; ++n) {
-            for (int k = 0; k < K; ++k)
-              if ((F::kCheckArgs[c] >> k) & 1)
-                x[k] = a[k].data[a[k].len == 1 ? 0 : n];
-            F::template check<c>(x, named_vector ? (double)(n + 1) : 0.0);
-          }
-        });
+    for_each_check<
+        F>(std::make_integer_sequence<int, F::kChecks>{}, [&](auto C) {
+      constexpr int c = decltype(C)::value;
+      int64_t len = 1;
+      for (int k = 0; k < K; ++k)
+        if ((F::kCheckArgs[c] >> k) & 1) len = a[k].len == 1 ? len : a[k].len;
+      for (int k = 0; k < K; ++k)
+        if ((F::kCheckArgs[c] >> k) & 1 && a[k].len == 0) len = 0;
+      const bool named_vector = a[F::kCheckNames[c]].len != 1;
+      // First whether any element fails, without a branch per
+      // element; only then the check, which raises the first failure.
+      // One element (a scalar call): the predicate at it.
+      const bool bad =
+          len == 1
+              ? [&] {
+                  for (int k = 0; k < K; ++k)
+                    if ((F::kCheckArgs[c] >> k) & 1) x[k] = a[k].data[0];
+                  return F::template fails<c>(x);
+                }()
+              : any_block<K>(a, F::kCheckArgs[c], len, [](const double* const* xb, int nb) {
+                  return F::template fails_block<c>(xb, nb);
+                });
+      for (int64_t n = 0; bad && n < len; ++n) {
+        for (int k = 0; k < K; ++k)
+          if ((F::kCheckArgs[c] >> k) & 1)
+            x[k] = a[k].data[a[k].len == 1 ? 0 : n];
+        F::template check<c>(x, named_vector ? (double)(n + 1) : 0.0);
+      }
+    });
   const auto outside_support = [&]() {
     return F::kSupport &&
            F::support(x) == -std::numeric_limits<double>::infinity();
