@@ -1,0 +1,268 @@
+// The adjoint ODE op's direct solve (ode_adjoint.cpp, DirectAdjoint) against
+// stan-math's cvodes_integrator_adjoint_vari, which the op runs without a
+// kernel state: the same input adjoints, bit for bit, and the values of its
+// checkpointed forward solve rather than of a separate value-only one; also
+// when the site runs again with other inputs before its backward pass, and the
+// same error. And a var call of a callback (callback_runner.hpp): the
+// adjoints that one grad() with every output's adjoint set leaves are one
+// reverse sweep of the program seeded with those adjoints.
+#include "expect.hpp"
+#include "stanlir_census.hpp"
+
+#include <stanli/callback_runner.hpp>
+#include <stanli/compile.hpp>
+#include <stanli/ode_adjoint.hpp>
+#include <stanli/optable.hpp>
+
+#include <stan/math.hpp>
+
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace stanli;
+
+bool same_bits_all(const std::vector<double>& a, const std::vector<double>& b) {
+  return a.size() == b.size() &&
+         std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+}
+
+struct Inputs {
+  std::vector<double> y0, t0, ts, theta;
+};
+
+struct Run {
+  std::vector<double> value;
+  std::vector<std::vector<double>> adj;
+  std::string error;
+};
+
+struct Site {
+  const ir::KernelSite* site = nullptr;
+  const Kernel* kernel = nullptr;
+  Op op;
+  std::vector<Slot> slots;
+};
+
+KernelCtx context(const Site& s, Inputs& in, Run& r,
+                  const std::vector<double>& weights) {
+  KernelCtx ctx;
+  ctx.n_in = 4;
+  ctx.variant = s.site->variant;
+  ctx.udata = s.site->udata.get();
+  std::vector<double>* v[4] = {&in.y0, &in.t0, &in.ts, &in.theta};
+  r.adj.assign(4, {});
+  for (int k = 0; k < 4; ++k) {
+    ctx.in[k] = Desc{v[k]->data(), (int64_t)v[k]->size()};
+    r.adj[(size_t)k].assign(v[k]->size(), 0.25);
+    ctx.in_adj[k] = Desc{r.adj[(size_t)k].data(), (int64_t)v[k]->size()};
+  }
+  r.value.assign(in.y0.size() * in.ts.size(), 0.0);
+  ctx.out = Desc{r.value.data(), (int64_t)r.value.size()};
+  ctx.out_adj_vec =
+      Desc{const_cast<double*>(weights.data()), (int64_t)weights.size()};
+  return ctx;
+}
+
+// Forward then backward of one call; `state` null runs stan-math's solve.
+Run run(const Site& s, Inputs in, const std::vector<double>& weights,
+        KernelState* state, const Inputs* between = nullptr) {
+  Run r;
+  try {
+    KernelCtx ctx = context(s, in, r, weights);
+    ctx.state = state;
+    s.kernel->forward(ctx);
+    if (between) {
+      // The site runs again with other inputs before this call's backward.
+      Inputs other = *between;
+      Run scratch;
+      KernelCtx again = context(s, other, scratch, weights);
+      again.state = state;
+      s.kernel->forward(again);
+    }
+    s.kernel->backward(ctx);
+  } catch (const std::exception& e) {
+    r.error = e.what();
+  }
+  return r;
+}
+
+// The right-hand side as the op hands it to stan-math.
+struct Rhs {
+  const OdeAdjointSpec* spec;
+  mutable CallbackRunner runner{spec->prog};
+  template <typename T_t, typename T_y, typename T_p>
+  Eigen::Matrix<stan::return_type_t<T_t, typename T_y::Scalar, T_p>, -1, 1>
+  operator()(const T_t& t, const T_y& y, std::ostream*,
+             const std::vector<T_p>& theta, const std::vector<double>& x_r,
+             const std::vector<int>&) const {
+    using T = stan::return_type_t<T_t, typename T_y::Scalar, T_p>;
+    const auto& state = stan::math::to_ref(y);
+    Eigen::Matrix<T, -1, 1> out(state.size());
+    run_callback<T>(runner, t, state.data(),
+                    static_cast<const double*>(nullptr), theta.data(),
+                    x_r.data(), out.data());
+    return out;
+  }
+};
+
+// stan-math's adjoint solve with var y0 and theta: its values.
+std::vector<double> var_solution(const OdeAdjointSpec& spec, const Inputs& in) {
+  stan::math::nested_rev_autodiff nested;
+  Eigen::Matrix<stan::math::var, -1, 1> y0((Eigen::Index)in.y0.size());
+  for (size_t i = 0; i < in.y0.size(); ++i) y0((Eigen::Index)i) = in.y0[i];
+  std::vector<stan::math::var> theta(in.theta.begin(), in.theta.end());
+  std::vector<stan::math::var> ts(in.ts.begin(), in.ts.end());
+  stan::math::var t0 = in.t0[0];
+  const auto sol = stan::math::ode_adjoint_tol_ctl(
+      Rhs{&spec}, y0, t0, ts, spec.relative_tolerance_forward,
+      Eigen::Map<const Eigen::VectorXd>(
+          spec.absolute_tolerance_forward.data(),
+          (Eigen::Index)spec.absolute_tolerance_forward.size()),
+      spec.relative_tolerance_backward,
+      Eigen::Map<const Eigen::VectorXd>(
+          spec.absolute_tolerance_backward.data(),
+          (Eigen::Index)spec.absolute_tolerance_backward.size()),
+      spec.relative_tolerance_quadrature, spec.absolute_tolerance_quadrature,
+      spec.max_num_steps, spec.num_steps_between_checkpoints,
+      spec.interpolation_polynomial, spec.solver_forward, spec.solver_backward,
+      nullptr, theta, spec.x_r, spec.x_i);
+  std::vector<double> out;
+  for (const auto& state : sol)
+    for (Eigen::Index k = 0; k < state.size(); ++k)
+      out.push_back(state(k).val());
+  return out;
+}
+
+void check_direct(const Site& s) {
+  const OdeAdjointSpec& spec =
+      *static_cast<const OdeAdjointSpec*>(s.site->udata.get());
+  Inputs in{{0.9, -0.3}, {0.0}, {0.5, 1.0, 2.0, 3.5}, {}};
+  in.theta.assign((size_t)s.site->in_len[3], 0.0);
+  for (size_t i = 0; i < in.theta.size(); ++i) in.theta[i] = 1.1 - 0.7 * i;
+  std::vector<double> weights(in.y0.size() * in.ts.size());
+  for (size_t i = 0; i < weights.size(); ++i)
+    weights[i] = 0.3 - 0.17 * (double)i;
+
+  expect_true("the adjoint ODE kernel keeps a state", s.kernel->make_state);
+  if (!s.kernel->make_state) return;
+  std::unique_ptr<KernelState> state(
+      s.kernel->make_state(s.op, s.slots.data()));
+  const Run want = run(s, in, weights, nullptr);
+  expect_true("stan-math solve runs: " + want.error, want.error.empty());
+  const Run got = run(s, in, weights, state.get());
+  expect_true("direct solve runs: " + got.error, got.error.empty());
+  // The values are those of the checkpointed forward solve that the
+  // backward pass differentiates (stan-math with var inputs), not of a
+  // separate value-only solve.
+  const std::vector<double> checkpointed = var_solution(spec, in);
+  expect_true("solution bits", same_bits_all(got.value, checkpointed));
+  for (int k = 0; k < 4; ++k)
+    expect_true("adjoint bits of input " + std::to_string(k),
+                same_bits_all(got.adj[(size_t)k], want.adj[(size_t)k]));
+  // Again on the same state, and with another forward in between.
+  const Run again = run(s, in, weights, state.get());
+  expect_true("solution bits, state reused",
+              same_bits_all(again.value, checkpointed));
+  Inputs other = in;
+  other.y0 = {0.4, 0.6};
+  other.theta[0] = 0.5;
+  const Run interleaved = run(s, in, weights, state.get(), &other);
+  for (int k = 0; k < 4; ++k)
+    expect_true(
+        "adjoint bits after another forward, input " + std::to_string(k),
+        same_bits_all(interleaved.adj[(size_t)k], want.adj[(size_t)k]));
+
+  // An invalid call raises stan-math's error.
+  Inputs bad = in;
+  bad.ts = {0.5, 0.2, 2.0, 3.5};
+  const Run bad_want = run(s, bad, weights, nullptr);
+  const Run bad_got = run(s, bad, weights, state.get());
+  expect_true("unsorted times throw", !bad_want.error.empty());
+  expect_true("same error: " + bad_got.error, bad_got.error == bad_want.error);
+  (void)spec;
+}
+
+// A vector-Jacobian product through a var call of the callback is one
+// reverse sweep seeded with the outputs' adjoints.
+void check_vjp(const Site& s) {
+  const OdeAdjointSpec& spec =
+      *static_cast<const OdeAdjointSpec*>(s.site->udata.get());
+  const ir::CallbackLayout& L = spec.prog->callback;
+  const int64_t n_in = 1 + L.n_y + L.n_theta + L.n_xr;
+  uint64_t state = 11;
+  const auto uniform = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(state >> 11) * 0x1.0p-53 * 4 - 2;
+  };
+  int differ = 0;
+  for (int trial = 0; trial < 200; ++trial) {
+    std::vector<double> y(L.n_y), th(L.n_theta), seed(L.n_y);
+    for (double& v : y) v = uniform();
+    for (double& v : th) v = uniform();
+    for (double& v : seed) v = uniform();
+    const double t = uniform();
+    std::vector<double> want_grad(n_in);
+    {
+      CallbackRunner cb(spec.prog);
+      std::vector<double> in(n_in, 0.0), out(L.n_y);
+      in[0] = t;
+      std::copy(y.begin(), y.end(), in.begin() + 1);
+      std::copy(th.begin(), th.end(), in.begin() + 1 + L.n_y);
+      for (int64_t i = 0; i < L.n_xr; ++i)
+        in[(size_t)(1 + L.n_y + L.n_theta + i)] = spec.x_r[(size_t)i];
+      cb.runner().callback_forward(in.data(), out.data());
+      cb.runner().callback_backward(seed.data(), want_grad.data());
+    }
+    stan::math::nested_rev_autodiff nested;
+    CallbackRunner cb(spec.prog);
+    std::vector<stan::math::var> yv(y.begin(), y.end()),
+        thv(th.begin(), th.end()), out(L.n_y);
+    run_callback<stan::math::var>(cb, t, yv.data(),
+                                  static_cast<const double*>(nullptr),
+                                  thv.data(), spec.x_r.data(), out.data());
+    for (int64_t r = 0; r < L.n_y; ++r) out[(size_t)r].adj() = seed[(size_t)r];
+    stan::math::grad();
+    for (int64_t i = 0; i < L.n_y; ++i)
+      differ +=
+          !same_bits(yv[(size_t)i].adj(), 0.0 + want_grad[(size_t)(1 + i)]);
+    for (int64_t i = 0; i < L.n_theta; ++i)
+      differ += !same_bits(thv[(size_t)i].adj(),
+                           0.0 + want_grad[(size_t)(1 + L.n_y + i)]);
+  }
+  expect_eq("vector-Jacobian product bits differ", differ, 0);
+}
+
+}  // namespace
+
+int main() {
+  auto model = compile_model(
+      slurp("tests/fixtures/ode_adjoint_direct.mir"),
+      DataMap::from_json_file("tests/fixtures/ode_adjoint_direct.json"));
+  Site s;
+  for (const ir::KernelSite* site : testutil::direct_sites(model.program))
+    if (site->opcode == OP_ODE_ADJOINT) s.site = site;
+  expect_true("log_prob has an adjoint ODE site", s.site != nullptr);
+  if (!s.site) return finish("test_ode_adjoint_direct");
+  expect_true("the site's y0 and theta are active",
+              SolverActivity::of(s.site->variant).is_active(0) &&
+                  SolverActivity::of(s.site->variant).is_active(3));
+  s.kernel = find_kernel(OP_ODE_ADJOINT);
+  s.op.opcode = OP_ODE_ADJOINT;
+  s.op.variant = s.site->variant;
+  s.op.n_in = 4;
+  s.op.udata = s.site->udata.get();
+  s.slots.resize(5);
+  for (int k = 0; k < 4; ++k) {
+    s.op.in[k] = k;
+    s.slots[(size_t)k].len = s.site->in_len[(size_t)k];
+  }
+  s.op.out = 4;
+  s.slots[4].len = s.site->out_len;
+  check_direct(s);
+  check_vjp(s);
+  return finish("test_ode_adjoint_direct");
+}

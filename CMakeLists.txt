@@ -1770,6 +1770,7 @@ set(STANLI_TESTS
   test_dlm_obs
   test_data test_e2e test_sampling
   test_ode_prog test_mir_program_conformance test_fixed_nvector
+  test_ode_adjoint_direct
   test_structured_checks
   test_mir_unary_fallback test_mir_binary_fallback test_mir_reduction_fallback
   test_fast_math test_pass_dump
