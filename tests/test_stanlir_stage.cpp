@@ -1,0 +1,221 @@
+// StageMap: when each StanLIR value is first known (stanlir_stage.hpp).
+#include "expect.hpp"
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_stage.hpp>
+#include <functional>
+#include <string>
+#include <vector>
+
+using namespace stanli;
+using namespace stanli::ir;
+
+namespace {
+
+struct Prog {
+  Module m;
+  uint32_t fn = kNone;
+};
+
+Prog build(const std::function<void(Builder&)>& body,
+           const std::vector<double>& data = {}) {
+  Prog p;
+  p.m.data_pool = data;
+  Builder b(p.m);
+  p.fn = b.begin_function(FunctionRole::LogProb);
+  body(b);
+  return p;
+}
+
+void expect_count(const std::string& what, int got, int want) {
+  expect_true(what + " (" + std::to_string(got) + ", want " +
+                  std::to_string(want) + ")",
+              got == want);
+}
+
+ValueId i32(Builder& b, int32_t k) { return b.constant_i32(k); }
+
+// The op that defines v.
+uint32_t def(const Prog& p, ValueId v) {
+  for (uint32_t oi = 0; oi < p.m.ops.size(); ++oi)
+    for (int k = 0; k < p.m.ops[oi].n_out; ++k)
+      if (p.m.out(p.m.ops[oi], k) == v) return oi;
+  return kNone;
+}
+
+void expect_stage(const std::string& what, Stage got, Stage::Kind kind,
+                  uint16_t depth, uint32_t loop = kNone) {
+  expect_count(what + " kind", (int)got.kind, (int)kind);
+  expect_count(what + " depth", got.depth, depth);
+  if (loop != kNone) expect_true(what + " loop", got.loop == loop);
+}
+
+void test_kinds() {
+  ValueId c, d, th, cd, dt;
+  const Prog p = build(
+      [&](Builder& b) {
+        th = b.param(Type::scalar());
+        c = b.constant(2.0);
+        d = b.data(Type::scalar(), 0);
+        cd = b.binary(BinaryOp::Mul, c, d);
+        dt = b.binary(BinaryOp::Add, cd, th);
+        b.target_add(dt);
+      },
+      {1.5});
+  const StageMap s(p.m, p.fn);
+  expect_stage("constant", s.of(c), Stage::Build, 0);
+  expect_stage("data", s.of(d), Stage::Data, 0);
+  expect_stage("parameter", s.of(th), Stage::Gradient, 0);
+  expect_stage("constant * data", s.of(cd), Stage::Data, 0);
+  expect_stage("data + parameter", s.of(dt), Stage::Gradient, 0);
+  expect_true("data not active", !s.active(cd));
+  expect_true("parameter term active", s.active(dt));
+}
+
+// for (i) { for (j) { a = y[i] * th; b = y[j]; acc += a * b } }
+void test_loops() {
+  ValueId i_, j_, yi, a, yj, inner_acc, outer_out, pass;
+  uint32_t outer = kNone, inner = kNone;
+  const Prog p = build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId y = b.data(Type::vec(3), 0);
+        const auto r = b.for_loop(
+            i32(b, 0), i32(b, 2), {b.constant(0.0), b.constant(1.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              i_ = i;
+              pass = c[1];
+              yi = b.extract(y, {i});
+              a = b.binary(BinaryOp::Mul, yi, th);
+              const auto in = b.for_loop(
+                  i32(b, 0), i32(b, 2), {c[0]},
+                  [&](ValueId j, const std::vector<ValueId>& d) {
+                    j_ = j;
+                    yj = b.extract(y, {j});
+                    const ValueId t = b.binary(BinaryOp::Mul, a, yj);
+                    return std::vector<ValueId>{
+                        b.binary(BinaryOp::Add, d[0], t)};
+                  });
+              inner_acc = in[0];
+              return std::vector<ValueId>{in[0], c[1]};
+            });
+        outer_out = r[0];
+        b.target_add(r[0]);
+        b.target_add(r[1]);
+      },
+      {1.0, 2.0, 3.0});
+  outer = def(p, outer_out);
+  inner = def(p, inner_acc);
+  const StageMap s(p.m, p.fn);
+  expect_stage("outer index", s.of(i_), Stage::Build, 1, outer);
+  expect_stage("inner index", s.of(j_), Stage::Build, 2, inner);
+  expect_stage("y[i]", s.of(yi), Stage::Data, 1, outer);
+  expect_stage("y[i] * th", s.of(a), Stage::Gradient, 1, outer);
+  expect_stage("y[j]", s.of(yj), Stage::Data, 2, inner);
+  expect_stage("inner result", s.of(inner_acc), Stage::Gradient, 1, outer);
+  expect_stage("outer result", s.of(outer_out), Stage::Gradient, 0);
+  // A carried value that every trip passes on as it is does not vary.
+  expect_stage("passed on", s.of(pass), Stage::Build, 0);
+  expect_true("y[i] not active", !s.active(yi));
+  expect_true("y[i] * th active", s.active(a));
+}
+
+// for (i) { (u, v) = (v, th) }: u reads th only through v, from the second
+// trip on; the fixpoint finds it.
+void test_carried_fixpoint() {
+  ValueId u, v, out_u;
+  const Prog p = build([&](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto r = b.for_loop(
+        i32(b, 0), i32(b, 2), {b.constant(0.0), b.constant(1.0)},
+        [&](ValueId, const std::vector<ValueId>& c) {
+          u = c[0];
+          v = c[1];
+          return std::vector<ValueId>{c[1], th};
+        });
+    out_u = r[0];
+    b.target_add(r[0]);
+  });
+  const StageMap s(p.m, p.fn);
+  expect_stage("u", s.of(u), Stage::Gradient, 1);
+  expect_stage("v", s.of(v), Stage::Gradient, 1);
+  expect_stage("u after", s.of(out_u), Stage::Gradient, 0);
+}
+
+// If results take the condition's stage and both yields'; a While's
+// carried values vary with its trips, and its results take the stage of
+// its condition.
+void test_if_and_while() {
+  ValueId pick, w, wout;
+  const Prog p = build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId d = b.data(Type::scalar(), 0);
+        const ValueId cond = b.cmp(CmpOp::Lt, d, b.constant(1.0));
+        pick = b.if_else(
+            cond, [&] { return std::vector<ValueId>{b.constant(2.0)}; },
+            [&] { return std::vector<ValueId>{d}; })[0];
+        const auto r = b.while_loop(
+            {b.constant(0.0)},
+            [&](const std::vector<ValueId>& c) {
+              return std::make_pair(b.cmp(CmpOp::Lt, c[0], d), c);
+            },
+            [&](const std::vector<ValueId>& c) {
+              w = c[0];
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::Add, c[0], b.constant(1.0))};
+            });
+        wout = r[0];
+        b.target_add(b.binary(BinaryOp::Mul, b.binary(BinaryOp::Add, pick,
+                                                      r[0]),
+                              th));
+      },
+      {0.5});
+  const StageMap s(p.m, p.fn);
+  expect_stage("if result", s.of(pick), Stage::Data, 0);
+  // The trips' values need no data, but how many trips run does.
+  expect_stage("while value", s.of(w), Stage::Build, 1);
+  expect_stage("while result", s.of(wout), Stage::Data, 0);
+}
+
+void test_order_and_pinned() {
+  Stage b, d, g, t1, t2;
+  d.kind = Stage::Data;
+  g.kind = Stage::Gradient;
+  t1.depth = 1;
+  t2.depth = 2;
+  t2.kind = Stage::Data;
+  expect_true("build < data", b < d && !(d < b));
+  expect_true("data < gradient", d < g);
+  expect_true("gradient < trip", g < t1);
+  expect_true("trip < deeper trip", t1 < t2);
+  expect_true("irreflexive", !(g < g));
+  uint32_t add = kNone, check = kNone, target = kNone;
+  const Prog p = build([&](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId k = i32(b, 2);
+    b.check_index(k, 3);
+    const ValueId x = b.binary(BinaryOp::Add, th, th);
+    b.target_add(x);
+    add = (uint32_t)b.module().ops.size() - 2;
+  });
+  for (uint32_t oi = 0; oi < p.m.ops.size(); ++oi) {
+    if (p.m.ops[oi].kind == OpKind::CheckIndex) check = oi;
+    if (p.m.ops[oi].kind == OpKind::TargetAdd) target = oi;
+    if (p.m.ops[oi].kind == OpKind::Binary) add = oi;
+  }
+  const StageMap s(p.m, p.fn);
+  expect_true("index check pinned", s.pinned(check));
+  expect_true("target term pinned", s.pinned(target));
+  expect_true("add free", !s.pinned(add));
+}
+
+}  // namespace
+
+int main() {
+  test_kinds();
+  test_loops();
+  test_carried_fixpoint();
+  test_if_and_while();
+  test_order_and_pinned();
+  return finish("test_stanlir_stage");
+}

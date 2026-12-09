@@ -633,6 +633,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/stanlir_ad.cpp
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_passes.cpp
+  runtime/src/stanlir_stage.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
@@ -1768,7 +1769,7 @@ set(STANLI_TESTS
   test_function_registry test_function_shape
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
-  test_stanlir test_stanlir_passes test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_reroll
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono

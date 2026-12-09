@@ -1,0 +1,176 @@
+// StageMap (stanlir_stage.hpp). One walk of the function's regions, in
+// order; the body of each loop is walked again until its carried values'
+// stages stop growing (a stage only grows, and it has few values).
+#include <stanli/stanlir_stage.hpp>
+
+#include <algorithm>
+
+namespace stanli {
+namespace ir {
+
+bool operator<(Stage a, Stage b) {
+  return a.depth != b.depth ? a.depth < b.depth : a.kind < b.kind;
+}
+
+StageMap::StageMap(const Module& m, uint32_t fn_idx)
+    : m_(m),
+      kind_(m.types.size(), Stage::Build),
+      loops_(m.types.size(), 0),
+      loop_at_(m.types.size(), kNone),
+      owner_(65, kNone) {
+  for (ValueId p : m.functions[fn_idx].params) kind_[p.v] = Stage::Gradient;
+  walk(m.functions[fn_idx].body, 0);
+}
+
+Stage StageMap::of(ValueId v) const {
+  Stage s;
+  if (v.v >= kind_.size()) return s;
+  s.kind = (Stage::Kind)kind_[v.v];
+  const uint64_t l = loops_[v.v];
+  s.depth = l ? (uint16_t)(64 - __builtin_clzll(l)) : 0;
+  s.loop = l ? loop_at_[v.v] : kNone;
+  return s;
+}
+
+bool StageMap::active(ValueId v) const {
+  return v.v < kind_.size() && kind_[v.v] == Stage::Gradient &&
+         m_.types[v.v].elem == Elem::F64;
+}
+
+bool StageMap::pinned(uint32_t oi) const {
+  const Op& o = m_.ops[oi];
+  switch (o.kind) {
+    case OpKind::Print:
+    case OpKind::Reject:
+    case OpKind::FatalError:
+    case OpKind::Rng:
+    case OpKind::TargetAdd:
+    case OpKind::CheckIndex:
+      return true;
+    default:
+      return (o.flags & (kEffect | kMayThrow)) != 0;
+  }
+}
+
+// Raises v's stage to at least (kind, loops); true when it grew.
+bool StageMap::set(ValueId v, uint8_t kind, uint64_t loops) {
+  const uint8_t k = std::max(kind_[v.v], kind);
+  const uint64_t l = loops_[v.v] | loops;
+  if (k == kind_[v.v] && l == loops_[v.v]) return false;
+  kind_[v.v] = k;
+  loops_[v.v] = l;
+  loop_at_[v.v] = l ? owner_[(size_t)(63 - __builtin_clzll(l))] : kNone;
+  changed_ = true;
+  return true;
+}
+
+// Raises `to` to `from`'s stage, without the loop bits in `drop`.
+void StageMap::join(ValueId to, ValueId from, uint64_t drop) {
+  set(to, kind_[from.v], loops_[from.v] & ~drop);
+}
+
+void StageMap::walk(uint32_t r, uint16_t depth) {
+  for (uint32_t oi : m_.regions[r].ops) op(oi, depth);
+}
+
+void StageMap::op(uint32_t oi, uint16_t depth) {
+  const Op& o = m_.ops[oi];
+  switch (o.kind) {
+    case OpKind::Const:
+      return;
+    case OpKind::Arg:
+      for (int j = 0; j < o.n_out; ++j) set(m_.out(o, j), Stage::Data, 0);
+      return;
+    case OpKind::Yield:
+      return;
+    case OpKind::If: {
+      for (int k = 0; k < o.n_regions; ++k)
+        walk(o.first_region + (uint32_t)k, depth);
+      for (int j = 0; j < o.n_out; ++j) {
+        join(m_.out(o, j), m_.in(o, 0), 0);
+        for (int k = 0; k < o.n_regions; ++k) {
+          const Region& arm = m_.regions[o.first_region + (uint32_t)k];
+          const Op& y = m_.ops[arm.ops.back()];
+          join(m_.out(o, j), m_.in(y, j), 0);
+        }
+      }
+      return;
+    }
+    case OpKind::For:
+    case OpKind::While: {
+      // This loop's trips: bit `depth`; the loop at depth + 1.
+      const uint64_t bit = depth < 64 ? uint64_t{1} << depth : 0;
+      owner_[depth] = oi;
+      const bool outer_changed = changed_;
+      bool any = false;
+      const bool is_for = o.kind == OpKind::For;
+      const Region& first = m_.regions[o.first_region];
+      // The carried values start as their initial values.
+      const int n_bounds = is_for ? 2 : 0;
+      const size_t first_carried = is_for ? 1 : 0;
+      for (size_t k = first_carried; k < first.args.size(); ++k)
+        join(first.args[k], m_.in(o, n_bounds + (int)(k - first_carried)), 0);
+      if (is_for) {
+        // The induction value: the bounds' stage, varying per trip.
+        const ValueId iv = first.args[0];
+        join(iv, m_.in(o, 0), 0);
+        join(iv, m_.in(o, 1), 0);
+        set(iv, Stage::Build, bit);
+      }
+      for (;;) {
+        changed_ = false;
+        for (int k = 0; k < o.n_regions; ++k)
+          walk(o.first_region + (uint32_t)k, depth + 1);
+        if (is_for) {
+          // Each trip writes its yield into the carried values; a value
+          // that every trip passes on unchanged does not vary.
+          const Op& y = m_.ops[first.ops.back()];
+          for (size_t k = 1; k < first.args.size(); ++k) {
+            const ValueId a = first.args[k], w = m_.in(y, (int)k - 1);
+            if (w == a) continue;
+            join(a, w, 0);
+            set(a, Stage::Build, bit);
+          }
+        } else {
+          // Before: (cond, values...) -> after's args; after -> before's.
+          const Region& after = m_.regions[o.first_region + 1];
+          const Op& yb = m_.ops[first.ops.back()];
+          const Op& ya = m_.ops[after.ops.back()];
+          for (size_t k = 0; k < after.args.size(); ++k) {
+            join(after.args[k], m_.in(yb, (int)k + 1), 0);
+            set(after.args[k], Stage::Build, bit);
+          }
+          for (size_t k = 0; k < first.args.size(); ++k) {
+            join(first.args[k], m_.in(ya, (int)k), 0);
+            set(first.args[k], Stage::Build, bit);
+          }
+        }
+        any = any || changed_;
+        if (!changed_) break;
+      }
+      changed_ = outer_changed || any;
+      // The results: what the trips leave and how many there are.
+      for (int j = 0; j < o.n_out; ++j) {
+        const ValueId out = m_.out(o, j);
+        if (is_for) {
+          join(out, m_.in(o, 2 + j), bit);
+          join(out, first.args[(size_t)j + 1], bit);
+          join(out, m_.in(o, 0), 0);
+          join(out, m_.in(o, 1), 0);
+        } else {
+          const Op& yb = m_.ops[first.ops.back()];
+          join(out, m_.in(yb, j + 1), bit);
+          join(out, m_.in(yb, 0), bit);
+        }
+      }
+      return;
+    }
+    default:
+      break;
+  }
+  for (int j = 0; j < o.n_out; ++j)
+    for (int k = 0; k < o.n_in; ++k) join(m_.out(o, j), m_.in(o, k), 0);
+}
+
+}  // namespace ir
+}  // namespace stanli
