@@ -81,7 +81,7 @@ FusedGlmLayout fused_glm_layout(const int* idata, int64_t n_idata) {
   const int* h = idata + n_idata - kFusedGlmTrailer;
   FusedGlmLayout L;
   if (h[0] < 0 || h[0] > 3 || h[1] < 0 || h[1] > 2 ||
-      (h[2] & ~kFusedGlmGroupedTerms) != 0 || h[3] < kGlmHeader || h[4] < 0 ||
+      (h[2] & ~kFusedGlmFlagsAll) != 0 || h[3] < kGlmHeader || h[4] < 0 ||
       h[4] > 0xff)
     throw std::logic_error("malformed fused GLM layout");
   L.family = static_cast<GlmFamily>(h[0]);
@@ -1205,6 +1205,12 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   int64_t role_offset[kFusedGlmRoles] = {};
   std::fill(role_input, role_input + kFusedGlmRoles, -1);
   std::vector<ValueId> ins{X, beta, P.base};
+  // A value that only data defines (an Arg or a Const) has no adjoint.
+  const auto is_data_value = [&](ValueId v) {
+    const uint32_t d = def(v);
+    return d != ir::kNone && (m_.ops[d].kind == OpKind::Arg ||
+                              m_.ops[d].kind == OpKind::Const);
+  };
   const uint32_t tmp = (uint32_t)m_.regions.size();
   m_.regions.emplace_back();
   Builder b(m_);
@@ -1215,27 +1221,57 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
       ins.push_back(role[r]);
     }
   } else {
-    // Keep the two longest roles direct and pack the rest.
+    // Three inputs for more roles: some share a packed input. A pack that
+    // holds a parameter gets an adjoint as a whole, so the backward would
+    // form the adjoint of every data role in it too (for a vector Z, a pass
+    // over the rows). Data (an Arg or a Const) and other roles therefore go
+    // into separate packs; within that, the longest roles stay direct.
+    const auto is_data = [&](int r) { return is_data_value(role[r]); };
     std::vector<int> by_len = present;
     std::stable_sort(by_len.begin(), by_len.end(),
                      [&](int x, int y) { return len(role[x]) > len(role[y]); });
-    std::vector<char> direct(kFusedGlmRoles, 0);
-    direct[(size_t)by_len[0]] = direct[(size_t)by_len[1]] = 1;
+    // pack[r]: 0 direct, 1 the parameters' pack, 2 the data pack.
+    std::vector<int> pack(kFusedGlmRoles, 0);
+    int n_data = 0, n_other = 0;
+    for (int r : present) (is_data(r) ? n_data : n_other)++;
+    if (n_other >= 1 && n_data >= 1) {
+      // One input for the other roles (direct when alone); the data roles
+      // take the rest, the longest direct, the others packed.
+      int direct_data = n_data <= 2 ? n_data : 1;
+      for (int r : by_len) {
+        if (!is_data(r)) {
+          pack[(size_t)r] = n_other == 1 ? 0 : 1;
+        } else if (direct_data > 0) {
+          --direct_data;
+        } else {
+          pack[(size_t)r] = 2;
+        }
+      }
+    } else {
+      // All data or all parameters: the two longest direct, as before.
+      for (size_t i = 2; i < by_len.size(); ++i) pack[(size_t)by_len[i]] = 1;
+    }
     for (int r : present)
-      if (direct[(size_t)r]) {
+      if (pack[(size_t)r] == 0) {
         role_input[r] = (int)ins.size();
         ins.push_back(role[r]);
       }
-    std::vector<ValueId> parts;
-    int64_t at = 0;
-    for (int r : present) {
-      if (direct[(size_t)r]) continue;
-      role_offset[r] = at;
-      role_input[r] = (int)ins.size();
-      parts.push_back(role[r]);
-      at += len(role[r]);
+    for (int which = 1; which <= 2; ++which) {
+      std::vector<ValueId> parts;
+      int64_t at = 0;
+      for (int r : present) {
+        if (pack[(size_t)r] != which) continue;
+        role_offset[r] = at;
+        role_input[r] = (int)ins.size();
+        parts.push_back(role[r]);
+        at += len(role[r]);
+      }
+      if (parts.size() == 1) {
+        ins.push_back(parts[0]);
+      } else if (!parts.empty()) {
+        ins.push_back(b.concat(parts));
+      }
     }
-    ins.push_back(b.concat(parts));
   }
   std::vector<int32_t> idata;
   for (int k = 0; k < P.n_gathers; ++k)
@@ -1243,7 +1279,17 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   idata.insert(idata.end(), site.idata.begin(), site.idata.end());
   idata.push_back(static_cast<int>(family));
   idata.push_back(P.n_gathers);
-  idata.push_back(P.grouped ? kFusedGlmGroupedTerms : 0);
+  int flags = P.grouped ? kFusedGlmGroupedTerms : 0;
+  for (int k = 0; k < P.n_gathers; ++k)
+    flags |= fused_glm_sorted_flag(P.J[k].data(), (int64_t)P.J[k].size(),
+                                   k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1);
+  if (is_data_value(P.base)) flags |= kFusedGlmBaseData;
+  flags |= fused_glm_outcome_flag(family, layout.outcomes, N);
+  for (int k = 0; k < P.n_gathers; ++k)
+    if (role[k ? kRoleZ2 : kRoleZ1].v != ir::kNone &&
+        is_data_value(role[k ? kRoleZ2 : kRoleZ1]))
+      flags |= k ? kFusedGlmZ2Data : kFusedGlmZ1Data;
+  idata.push_back(flags);
   idata.push_back(static_cast<int>(site.idata.size()));
   idata.push_back(site.variant);
   for (int r = 0; r < kFusedGlmRoles; ++r) {
@@ -1280,9 +1326,10 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   if (opt_.diagnostics)
     std::fprintf(stderr,
                  "[fused_glm] stanlir kernel family=%s gathers=%d N=%lld "
-                 "K=%lld\n",
+                 "K=%lld flags=%d inputs=%d\n",
                  glm_family_name(family), P.n_gathers,
-                 static_cast<long long>(N), static_cast<long long>(K));
+                 static_cast<long long>(N), static_cast<long long>(K), flags,
+                 (int)ins.size());
   return true;
 }
 

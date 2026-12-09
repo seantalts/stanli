@@ -625,6 +625,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/laplace.cpp
   runtime/src/reduce_sum.cpp
   runtime/src/stanlir_parfor.cpp
+  runtime/src/row_kernel.cpp
   runtime/src/blas_threads.cpp
   runtime/src/dense_blas.cpp
   runtime/src/init_interp.cpp
@@ -1773,7 +1774,7 @@ set(STANLI_TESTS
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_udf_activity
-  test_reduce_sum
+  test_reduce_sum test_row_kernel
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
   test_init_interp test_constrain_structured test_csr_times_vector
   test_hmm_marginal
