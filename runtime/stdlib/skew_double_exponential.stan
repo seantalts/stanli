@@ -40,8 +40,12 @@ functions {
     return log(tau) + log1m(tau);
   }
   real skew_double_exponential_t4(real y, real mu, real sigma, real tau) {
-    // tau (y - mu) above mu and (1 - tau) (mu - y) below it, as Stan Math's
-    // (step(-sign(y - mu)) + sign(y - mu) tau) |y - mu|, without a branch.
-    return -2 * (tau * fmax(y - mu, 0) + (1 - tau) * fmax(mu - y, 0)) / sigma;
+    // Stan Math's (step(-sign(d)) + sign(d) tau) |d|, d = y - mu, without a
+    // branch: with s = 1 where d >= 0 (step(d); the checks exclude NaN), the
+    // factor is tau above mu and 1 - tau below it, each with Stan Math's one
+    // rounding, and at d = 0 the partials of y, mu and tau are 0, as there.
+    real d = y - mu;
+    real s = d >= 0;
+    return -2 * ((1 - s) + (2 * s - 1) * tau) * abs(d) / sigma;
   }
 }

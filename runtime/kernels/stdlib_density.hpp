@@ -90,6 +90,38 @@ struct CompensatedSum {
   }
 };
 
+// The lanes of a block: a summed call runs its per-element terms over blocks
+// of kB elements held as structure-of-arrays buffers (each variant's
+// v<n>_block), sums each block pairwise and the blocks compensated.
+constexpr int kB = 64;
+
+// Before each loop over a block's lanes: the lanes are independent and the
+// buffers do not overlap, which the compilers cannot prove; clang's cost
+// model also declines width-2 loops with selects that do pay.
+#if defined(__clang__)
+#define STANLI_LANES _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(__GNUC__)
+#define STANLI_LANES _Pragma("GCC ivdep")
+#else
+#define STANLI_LANES
+#endif
+
+// log and exp of a block's lanes through Eigen's packet functions.
+inline void block_log(const double* in, double* out) {
+  Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+  y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).log();
+}
+inline void block_exp(const double* in, double* out) {
+  Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+  y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).exp();
+}
+
+// The sum of a block's kB lanes: Eigen's reduction of a fixed-size array,
+// a tree over its packets (at most about log2(kB) roundings per lane).
+inline double block_sum(const double* v) {
+  return Eigen::Map<const Eigen::Array<double, kB, 1>>(v).sum();
+}
+
 // fn(std::integral_constant<int, c>{}) for each check c of F, in order.
 template <class F, class Fn, int... cs>
 inline void for_each_check(std::integer_sequence<int, cs...>, Fn&& fn) {
@@ -139,7 +171,24 @@ void density_fwd(KernelCtx& ctx) {
           for (int k = 0; k < K; ++k)
             if ((F::kCheckArgs[c] >> k) & 1 && a[k].len == 0) len = 0;
           const bool named_vector = a[F::kCheckNames[c]].len != 1;
-          for (int64_t n = 0; n < len; ++n) {
+          // First whether any element fails, without a branch per
+          // element; only then the check, which raises the first failure.
+          bool bad = false;
+          {
+            const double* p[K];
+            int64_t st[K];
+            double xl[K] = {};
+            for (int k = 0; k < K; ++k) {
+              p[k] = a[k].data;
+              st[k] = a[k].len == 1 ? 0 : 1;
+            }
+            for (int64_t n = 0; n < len; ++n) {
+              for (int k = 0; k < K; ++k)
+                if ((F::kCheckArgs[c] >> k) & 1) xl[k] = p[k][n * st[k]];
+              bad |= F::template fails<c>(xl);
+            }
+          }
+          for (int64_t n = 0; bad && n < len; ++n) {
             for (int k = 0; k < K; ++k)
               if ((F::kCheckArgs[c] >> k) & 1)
                 x[k] = a[k].data[a[k].len == 1 ? 0 : n];
@@ -231,10 +280,19 @@ void density_fwd(KernelCtx& ctx) {
   };
   if (empty || keep == 0) return no_gradient(0.0);
   if (F::kSupport) {
-    for (int64_t n = 0; n < N; ++n) {
-      load(n);
-      if (outside_support()) return no_gradient(kNegInf);
+    bool outside = false;
+    const double* p[K];
+    int64_t st[K];
+    double xl[K];
+    for (int k = 0; k < K; ++k) {
+      p[k] = a[k].data;
+      st[k] = a[k].len == 1 ? 0 : 1;
     }
+    for (int64_t n = 0; n < N; ++n) {
+      for (int k = 0; k < K; ++k) xl[k] = p[k][n * st[k]];
+      outside |= F::support(xl) == kNegInf;
+    }
+    if (outside) return no_gradient(kNegInf);
   }
   load(0);
   CompensatedSum lp, gs[K];
@@ -256,34 +314,59 @@ void density_fwd(KernelCtx& ctx) {
   // The elements, in a loop compiled for the variant. Its prologue runs
   // after the checks and the support have passed, so that it raises nothing
   // that the elements would not.
-  // The accumulators, arguments and partials are locals of the loop, so
-  // that the stores of partials to the scratch cannot alias them.
+  // The elements in blocks of kB, in a loop compiled for the variant. A
+  // block's lanes past the last element repeat its first element, and their
+  // values and partials are dropped before the sums. The prologue runs after
+  // the checks and the support have passed, so that it raises nothing that
+  // the elements would not.
   const auto loop = [&](auto E, auto G) {
     using V = decltype(E);
     constexpr bool kGrad = decltype(G)::value;
     V::template prologue<kGrad>(x, pre);
+    // A block reads a vector argument in place, a length-1 argument from a
+    // buffer of copies, and the last, partial block from a padded copy.
+    alignas(64) double xbuf[K][kB];
+    alignas(64) double gb[K][kB];
+    alignas(64) double lpb[kB];
+    const double* xb[K];
+    for (int k = 0; k < K; ++k)
+      if (a[k].len == 1) std::fill(xbuf[k], xbuf[k] + kB, a[k].data[0]);
     CompensatedSum l = lp, s[K];
-    double xv[K], gv[K];
-    const double* data[K];
-    int64_t step[K];
-    double* __restrict out[K];
-    for (int k = 0; k < K; ++k) {
-      s[k] = gs[k];
-      data[k] = a[k].data;
-      step[k] = a[k].len == 1 ? 0 : 1;
-      out[k] = ctx.scratch + off[k];
-    }
+    for (int k = 0; k < K; ++k) s[k] = gs[k];
     const unsigned act = mode.active;
-    for (int64_t n = 0; n < N; ++n) {
-      for (int k = 0; k < K; ++k) xv[k] = data[k][n * step[k]];
-      for (int k = 0; k < K; ++k) gv[k] = 0.0;
-      l.add(V::template run<kGrad>(xv, pre, gv, act));
+    for (int64_t n0 = 0; n0 < N; n0 += kB) {
+      const int m = (int)std::min<int64_t>(kB, N - n0);
+      for (int k = 0; k < K; ++k) {
+        if (a[k].len == 1) {
+          xb[k] = xbuf[k];
+        } else if (m == kB) {
+          xb[k] = a[k].data + n0;
+        } else {
+          std::copy(a[k].data + n0, a[k].data + n0 + m, xbuf[k]);
+          std::fill(xbuf[k] + m, xbuf[k] + kB, a[k].data[n0]);
+          xb[k] = xbuf[k];
+        }
+      }
+      if constexpr (kGrad)
+        for (int k = 0; k < K; ++k)
+          if ((act >> k) & 1) std::fill(gb[k], gb[k] + kB, 0.0);
+      if (kGrad && !(act & 1u))
+        V::template block<kGrad, 1u>(xb, pre, lpb, gb, act);
+      else
+        V::template block<kGrad, 0u>(xb, pre, lpb, gb, act);
+      std::fill(lpb + m, lpb + kB, 0.0);
+      l.add(block_sum(lpb));
       if constexpr (kGrad) {
+        // An argument that is not autodiff has no partial: its scratch is
+        // not read.
         for (int k = 0; k < K; ++k) {
-          if (step[k] == 0)
-            s[k].add(gv[k]);
-          else
-            out[k][n] = gv[k];
+          if (!((act >> k) & 1)) continue;
+          if (a[k].len == 1) {
+            std::fill(gb[k] + m, gb[k] + kB, 0.0);
+            s[k].add(block_sum(gb[k]));
+          } else {
+            std::copy(gb[k], gb[k] + m, ctx.scratch + off[k] + n0);
+          }
         }
       }
     }

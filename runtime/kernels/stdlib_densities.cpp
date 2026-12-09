@@ -7,6 +7,8 @@
 namespace stanli {
 namespace stdlib {
 
+#include "../stdlib/gen/inv_gamma.inc"
+#include "../stdlib/gen/skew_double_exponential.inc"
 #include "../stdlib/gen/weibull.inc"
 
 // Each family of the list has its row of the table, with its arity.
