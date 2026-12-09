@@ -1000,8 +1000,10 @@ void fused_glm_fwd(KernelCtx& ctx) {
   // Rows [r0, r1) into the sums A. Its locals shadow the caller's sums, so
   // that they stay in registers, and they read no thread_local storage: a
   // worker thread may run this.
-  const double* lg_memo_p = lg_memo.data();
-  const double* dg_memo_p = dg_memo.data();
+  // thread_local lookups cost a call on some systems: only negbin reads these.
+  const bool memo = s.family == GlmFamily::NegBinomial2Log;
+  const double* lg_memo_p = memo ? lg_memo.data() : nullptr;
+  const double* dg_memo_p = memo ? dg_memo.data() : nullptr;
   bool part[2] = {false, false};
   // Whether the backward reads d row by row. When it does not, a block
   // keeps its d in L1; the blocks with the last eight rows still store
@@ -1246,7 +1248,11 @@ void fused_glm_fwd(KernelCtx& ctx) {
   // Serial bits: one chunk runs the loop exactly as before the partition,
   // with its sums on the stack.
   const int64_t P = plan.chunks;
-  if (ncols > 0) cols.assign((size_t)(P * ncols), Pair2());
+  Pair2* col_pool = nullptr;
+  if (ncols > 0) {
+    cols.assign((size_t)(P * ncols), Pair2());
+    col_pool = cols.data();
+  }
   FwdSums one;
   FwdSums* all = &one;
   if (P > 1) {
@@ -1255,7 +1261,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
     all = pool.data();
     for (int64_t c = 0; c < P; ++c) all[c] = FwdSums();
   }
-  for (int64_t c = 0; c < P; ++c) all[c].cols = cols.data() + c * ncols;
+  for (int64_t c = 0; c < P; ++c) all[c].cols = col_pool + c * ncols;
   all[0].nb_phi = nb_phi;
   thread_local std::vector<GroupEntry> entries[2];
   if (P > 1 && record && s.active(s.bits.alpha)) {
