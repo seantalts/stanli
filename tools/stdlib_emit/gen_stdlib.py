@@ -250,9 +250,20 @@ class Code:
     """Names of values while emitting: arguments x[k], constants as
     literals, prologue values pre[j], the rest locals."""
 
-    def __init__(self, pool, consts, argat):
+    def __init__(self, pool, consts, argat, ops=()):
         self.pool, self.consts, self.argat = pool, consts, argat
         self.names = {}
+        # Values that are 0 or 1: comparisons, and casts of them.
+        self.bools = set()
+
+        def walk(ops):
+            for op in ops:
+                if op["kind"] == "Cmp" or (op["kind"] == "Cast" and
+                                           op["ins"][0] in self.bools):
+                    self.bools.update(op["outs"])
+                for _, rops in op["regions"]:
+                    walk(rops)
+        walk(ops)
 
     def __call__(self, i):
         if i in self.names:
@@ -289,6 +300,10 @@ def value_op(op, V):
         return (f"const double v{o} = ({V(ins[0])} {CMP[op['sub']]} {V(ins[1])}) "
                 "? 1.0 : 0.0;")
     if k == "Cast":
+        if op["sub"] == 1 and ins[0] not in getattr(V, "bools", ()):
+            # ToI32 rejects NaN and values out of int's range; only a cast
+            # of a comparison, which is 0 or 1, is emitted.
+            die(f"a cast to int of a value that is not a comparison")
         x = V(ins[0])
         return {0: f"const double v{o} = {x};",
                 1: f"const double v{o} = std::trunc({x});",
@@ -367,7 +382,7 @@ def emit_check(fam, c, env, L):
     for op in ops:
         if op["kind"] == "Extract" and op["ins"][0] == 0:
             argat[op["outs"][0]] = fam["args"].index(params[int(prog["pool"][consts[op["ins"][1]]])])
-    V = Code(prog["pool"], consts, argat)
+    V = Code(prog["pool"], consts, argat, ops)
     L.append(f"  // {fn}({', '.join(params)}, idx)")
     L.append(f"  static void {fn}(const double* x, double idx) {{")
     body = []
@@ -387,7 +402,7 @@ def emit_support(fam, env, L):
     for op in ops:
         if op["kind"] == "Extract" and op["ins"][0] == 0:
             argat[op["outs"][0]] = fam["args"].index(params[int(prog["pool"][consts[op["ins"][1]]])])
-    V = Code(prog["pool"], consts, argat)
+    V = Code(prog["pool"], consts, argat, ops)
     L.append(f"  // {fn}({', '.join(params)})")
     L.append("  static double support(const double* x) {")
     body = []
@@ -416,7 +431,7 @@ def lower_element(fam, keep, env):
         if op["regions"]:
             die(f"{name}: a term has control flow ({op['kind']}); terms must "
                 "be straight-line")
-    consts, argat = param_map(fwd, args, args)
+    consts, argat = param_map(fwd + bwd, args, args)
     for op in fwd:
         if op["kind"] == "Extract" and op["ins"][0] == 0:
             argat[op["outs"][0]] = int(prog["pool"][consts[op["ins"][1]]])
@@ -459,7 +474,7 @@ def hoisted(el, d, scalars):
 def emit_variant(fam, el, vid, hoist, L):
     """The prologue and the element of one (kept terms, hoisted ops)."""
     prog, args = el["prog"], fam["args"]
-    V = Code(prog["pool"], el["consts"], el["argat"])
+    V = Code(prog["pool"], el["consts"], el["argat"], el["fwd"] + el["bwd"])
     in_bwd = {o for op in el["bwd"] for o in op["outs"]}
     pre_slots = {}
     pro_fwd, pro_bwd = [], []
@@ -501,7 +516,7 @@ def emit_variant(fam, el, vid, hoist, L):
         if k == "AdjRead":
             reads[op["outs"][0]] = ins[0]
             continue
-        if op["outs"] and op["outs"][0] in hoist:
+        if k == "Const" or (op["outs"] and op["outs"][0] in hoist):
             continue
         # Values that the pullback computes (seed times a primal, ...).
         line = value_op(op, T)

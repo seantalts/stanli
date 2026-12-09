@@ -167,6 +167,7 @@ struct Weibull {
     return stan::math::weibull_lpdf<P>(a...);
   }
   static constexpr double lo[K] = {0.3, 0.3, 0.3}, hi[K] = {3.0, 3.0, 3.0};
+  static In tail() { return {}; }
   static In outside() { return {{1.0, -0.5}, {1.5}, {2.0}}; }
   static std::vector<In> bad() {
     return {{{1.0, INFINITY}, {1.5}, {2.0}},
@@ -186,6 +187,7 @@ struct ExpModNormal {
   }
   static constexpr double lo[K] = {-2.0, -1.0, 0.3, 0.3},
                           hi[K] = {2.0, 1.0, 2.0, 3.0};
+  static In tail() { return {{0.15352419913494356}, {6.0}, {0.15352419913494356}, {0.80664864657091406}}; }
   static In outside() { return {}; }
   static std::vector<In> bad() {
     return {{{1.0, NAN}, {0.5}, {1.0}, {1.0}},
@@ -205,6 +207,7 @@ struct SkewNormal {
   }
   static constexpr double lo[K] = {-2.0, -1.0, 0.3, -2.0},
                           hi[K] = {2.0, 1.0, 2.0, 2.0};
+  static In tail() { return {{0.0}, {1.0}, {1.0}, {38.0}}; }
   static In outside() { return {}; }
   static std::vector<In> bad() {
     return {{{1.0, NAN}, {0.5}, {1.0}, {1.0}},
@@ -224,6 +227,7 @@ struct SkewDoubleExponential {
   }
   static constexpr double lo[K] = {-2.0, -1.0, 0.3, 0.05},
                           hi[K] = {2.0, 1.0, 2.0, 0.95};
+  static In tail() { return {}; }
   static In outside() { return {}; }
   static std::vector<In> bad() {
     return {{{1.0, NAN}, {0.5}, {1.0}, {0.5}},
@@ -243,6 +247,7 @@ struct ParetoType2 {
   }
   static constexpr double lo[K] = {1.6, -1.0, 0.3, 0.3},
                           hi[K] = {4.0, 1.5, 2.0, 3.0};
+  static In tail() { return {}; }
   static In outside() { return {}; }
   static std::vector<In> bad() {
     return {{{1.0, 0.5}, {0.75}, {1.0}, {1.0}},
@@ -261,6 +266,7 @@ struct InvGamma {
     return stan::math::inv_gamma_lpdf<P>(a...);
   }
   static constexpr double lo[K] = {0.3, 0.3, 0.3}, hi[K] = {3.0, 3.0, 3.0};
+  static In tail() { return {}; }
   static In outside() { return {{1.0, 0.0}, {1.5}, {2.0}}; }
   static std::vector<In> bad() {
     return {{{1.0, NAN}, {1.5}, {2.0}},
@@ -333,6 +339,22 @@ void test_family() {
     for (int k = 1; k < K; ++k)
       check(got.grad[(size_t)k][0] == 0.0,
             name + " outside the support has no gradient");
+  }
+  // Far in a tail, where an intermediate such as erfc(z) is subnormal:
+  // every partial that Stan Math gives finite is finite.
+  const In tail = R::tail();
+  if (!tail.empty()) {
+    const unsigned all = (1u << K) - 1;
+    const Call got =
+        run_kernel(R::kOp, tail, DensityMode{(uint8_t)all, false, false});
+    const Call want = stan_call<R>(tail, all, false);
+    check(got.error.empty() && want.error.empty(), name + " tail runs");
+    for (int k = 0; k < K && got.error.empty(); ++k)
+      check(!std::isfinite(want.grad[(size_t)k][0]) ||
+                std::isfinite(got.grad[(size_t)k][0]),
+            name + " tail partial " + std::to_string(k) + ": " +
+                std::to_string(got.grad[(size_t)k][0]) + " want " +
+                std::to_string(want.grad[(size_t)k][0]));
   }
   // Invalid arguments: Stan Math's error, with every activity and propto,
   // which decide whether Stan Math checks before returning 0; and with an

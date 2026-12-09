@@ -211,6 +211,16 @@ struct TrueValue {
   uint64_t max_ulp;
 };
 
+// The default tier's bound, 20 * 2^-53 * S with S the sum of the absolute
+// values of the terms that form a value, in ULP of its true value. The
+// densities whose kernel is written once in Stan (runtime/stdlib) add the
+// partials of their terms rather than follow Stan Math's closed forms, so
+// their partials are held to the true value within this bound.
+static uint64_t default_tier_ulp(double truth, double S) {
+  const double ulp = std::nextafter(std::fabs(truth), INFINITY) - std::fabs(truth);
+  return (uint64_t)(20.0 * std::ldexp(1.0, -53) * S / ulp);
+}
+
 // One density op through the Executor against `ref`, bitwise: the value and
 // the gradient of every active input, in slot order.
 template <class Ref>
@@ -1873,7 +1883,10 @@ int main() {
     var valid_ref = stan::math::inv_gamma_lpdf<false>(vy, 2.0, 3.0);
     valid_ref.grad();
     expect_eq("inv_gamma valid value", valid, valid_ref.val());
-    expect_eq("inv_gamma valid dy", grad, vy.adj());
+    // d/dy = beta / y^2 - (alpha + 1) / y = -2/3 at y = 1.5.
+    expect_ulp_measured("test_densities", "inv_gamma valid dy", grad,
+                        -2.0 / 3.0,
+                        default_tier_ulp(-2.0 / 3.0, 3.0 / 2.25 + 3.0 / 1.5));
     stan::math::recover_memory();
 
     ex.params_data()[0] = -1.0;
@@ -1984,8 +1997,18 @@ int main() {
       total += lp_ref.val();
       expect_eq("inv_gamma elt value" + std::to_string(i), r.out[(size_t)i],
                 lp_ref.val());
-      expect_eq("inv_gamma elt dy" + std::to_string(i), r.grad[(size_t)i],
-                y_ref.adj());
+      // d/dy = beta / y^2 - (alpha + 1) / y: -2/3 at 1.5, -20/27 at 2.25,
+      // and no partial outside the support.
+      const double yi = yv[(size_t)i];
+      const double truth[3] = {-2.0 / 3.0, 0.0, -20.0 / 27.0};
+      if (yi > 0)
+        expect_ulp_measured(
+            "test_densities", "inv_gamma elt dy" + std::to_string(i),
+            r.grad[(size_t)i], truth[i],
+            default_tier_ulp(truth[i], 3.0 / (yi * yi) + 3.0 / yi));
+      else
+        expect_eq("inv_gamma elt dy" + std::to_string(i), r.grad[(size_t)i],
+                  y_ref.adj());
       stan::math::recover_memory();
     }
     expect_eq("inv_gamma elt sum", r.value, total);
@@ -2028,8 +2051,21 @@ int main() {
       var squared_ref = stan::math::square(lp_ref);
       squared_ref.grad();
       value_ref += squared_ref.val();
-      expect_eq("inv_gamma elt disconnected dy" + std::to_string(i), grad[i],
-                y_ref.adj());
+      // 2 lp d(lp)/dy, d(lp)/dy = beta / y^2 - (alpha + 1) / y; the true
+      // values from mpmath at 50 digits.
+      const double yi = yv[(size_t)i];
+      const double truth[3] = {1.358894329317698350858065, 0.0,
+                               2.32429541429051887764581};
+      if (yi > 0)
+        expect_ulp_measured(
+            "test_densities",
+            "inv_gamma elt disconnected dy" + std::to_string(i), grad[i],
+            truth[i],
+            default_tier_ulp(truth[i], 2.0 * std::fabs(lp_ref.val()) *
+                                           (3.0 / (yi * yi) + 3.0 / yi)));
+      else
+        expect_eq("inv_gamma elt disconnected dy" + std::to_string(i),
+                  grad[i], y_ref.adj());
       stan::math::recover_memory();
     }
     expect_eq("inv_gamma elt disconnected value", value, value_ref);

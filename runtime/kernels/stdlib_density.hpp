@@ -143,19 +143,25 @@ void density_fwd(KernelCtx& ctx) {
   };
   // The ops that read only arguments of length 1 run once per call, in
   // the prologue, when there is more than one element; the element runs
-  // the rest, in the order of the lowered element, so the bits are those of
-  // an element that ran every op.
+  // the rest, in the order of the lowered element, so the values are those
+  // of an element that ran every op. An elementwise call stands for one
+  // scalar call per element and must give its bits, NaN signs included,
+  // which the C++ compiler does not keep between two differently compiled
+  // copies of an op; it runs every op per element, as a scalar call does.
   unsigned scalars = 0;
-  const int64_t elements = mode.elementwise ? ctx.out.len : N;
+  const int64_t elements = mode.elementwise ? 1 : N;
   if (elements > 1)
     for (int k = 0; k < K; ++k) scalars |= (a[k].len == 1 ? 1u : 0u) << k;
   const unsigned variant = keep ? F::variant(keep, scalars) : 0;
+  // The prologue runs just before the first element of a summed call,
+  // after the checks and the support have passed, so that it raises
+  // nothing that the elements would not.
   double pre[F::kPre];
-  if (keep && elements > 1 && !empty) {
-    load(0);
-    grad ? F::template prologue<true>(variant, x, pre)
-         : F::template prologue<false>(variant, x, pre);
-  }
+  const auto prologue = [&]() {
+    if (keep && elements > 1)
+      grad ? F::template prologue<true>(variant, x, pre)
+           : F::template prologue<false>(variant, x, pre);
+  };
   // One element at x: its kept terms, lowered and emitted together, with
   // every term's partials added into g.
   const auto element = [&]() {
@@ -222,6 +228,8 @@ void density_fwd(KernelCtx& ctx) {
       if (outside_support()) return no_gradient(kNegInf);
     }
   }
+  load(0);
+  prologue();
   CompensatedSum lp, gs[K];
   for (int64_t n = 0; n < N; ++n) {
     load(n);
