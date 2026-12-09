@@ -577,8 +577,9 @@ void logv_bwd(KernelCtx& ctx) {
 // multiplies inheriting it. So the scalar functor is spelled out.
 void invlogit_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.out.len;
-  if (n == 1) {
-    ctx.out.data[0] = stan::math::inv_logit(ctx.in[0].data[0]);
+  if (n == 1 || (ctx.variant & kUnaryScalarExact)) {
+    for (int64_t i = 0; i < n; ++i)
+      ctx.out.data[i] = stan::math::inv_logit(ctx.in[0].data[i]);
   } else {
     const double* x = ctx.in[0].data;
     for (int64_t i = 0; i < n; ++i) {
@@ -668,7 +669,10 @@ void logitv_bwd(KernelCtx& ctx) {
   for (int64_t i = 0; i < ctx.out.len; ++i) {
     const double x = ctx.in[0].data[i];
     const double d = ctx.out.len == 1 ? ctx.out_adj : ctx.out_adj_vec.data[i];
-    ctx.in_adj[0].data[i] += d / (x * (1.0 - x));
+    if (ctx.variant & kUnaryScalarExact)
+      ctx.in_adj[0].data[i] += d / (x - x * x);
+    else
+      ctx.in_adj[0].data[i] += d / (x * (1.0 - x));
   }
 }
 

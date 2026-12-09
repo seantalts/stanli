@@ -11,6 +11,7 @@
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
 
 #include <stan/math.hpp>
 
@@ -243,9 +244,51 @@ void log_mix_fwd(KernelCtx& ctx) {
   });
 }
 
+// ---- StanLIR specials on containers -----------------------------------------
+// OP_SPECIAL_ELEMENTWISE: idata[0] is a STANLI_JIT_SPECIAL_* id, the inputs
+// (2, or 3 for log_mix) are each one element or n, and out[i] is the special
+// of element i. The forward and the pullback are the interpreter's own
+// (special_value, special_pullback) and the pullback runs in the
+// interpreter's order, i ascending and each partial added straight to its
+// cell, so the call has the bits of the StanLIR Binary or Ternary op it
+// replaces, a broadcast operand included.
+void special_ew_fwd(KernelCtx& ctx) {
+  const uint32_t id = (uint32_t)ctx.idata[0];
+  const int64_t n = ctx.out.len;
+  const auto at = [&](int k, int64_t i) {
+    return k < ctx.n_in ? ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i] : 0.0;
+  };
+  for (int64_t i = 0; i < n; ++i)
+    ctx.out.data[i] = ir::special_value(id, at(0, i), at(1, i), at(2, i));
+}
+
+void special_ew_bwd(KernelCtx& ctx) {
+  const uint32_t id = (uint32_t)ctx.idata[0];
+  const int64_t n = ctx.out.len;
+  const auto at = [&](int k, int64_t i) {
+    return k < ctx.n_in ? ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i] : 0.0;
+  };
+  double* cell[3] = {nullptr, nullptr, nullptr};
+  for (int k = 0; k < ctx.n_in && k < 3; ++k) cell[k] = ctx.in_adj[k].data;
+  for (int64_t i = 0; i < n; ++i) {
+    double* c[3];
+    double adj[3];
+    for (int k = 0; k < 3; ++k) {
+      c[k] = cell[k] ? cell[k] + (ctx.in_adj[k].len == 1 ? 0 : i) : nullptr;
+      adj[k] = c[k] ? *c[k] : 0.0;
+    }
+    ir::special_pullback(id, at(0, i), at(1, i), at(2, i), ctx.out.data[i],
+                         ctx.out_adj_vec.data[i], adj);
+    for (int k = 0; k < 3; ++k)
+      if (c[k]) *c[k] = adj[k];
+  }
+}
+
 }  // namespace
 
 void register_mixture_kernels() {
+  register_kernel(OP_SPECIAL_ELEMENTWISE,
+                  Kernel{special_ew_fwd, special_ew_bwd, nullptr});
   register_kernel(OP_LOG_SUM_EXP, Kernel{lse_fwd, lse_bwd, lse_scratch});
   register_kernel(OP_LOG_SUM_EXP_RANGE,
                   Kernel{lse_range_fwd, lse_range_bwd, lse_scratch});
