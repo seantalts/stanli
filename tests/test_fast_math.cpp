@@ -5,6 +5,8 @@
 #include <stanli/data.hpp>
 #include <stanli/optable.hpp>
 
+#include <stan/math.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -76,6 +78,28 @@ bool close(const Run& a, const Run& b) {
   return ok;
 }
 
+// fast_math_shared on Stan Math vars, at run()'s point: mu = 0.3 and
+// sigma = exp(-0.05), with the log Jacobian of sigma's lower bound and the
+// density's constants, as the compiled model's gradient includes them.
+Run shared_reference() {
+  using stan::math::var;
+  const DataMap data =
+      DataMap::from_json(slurp("tests/fixtures/fast_math_shared.json"));
+  const std::vector<double> x = data.at("x").r;
+  const std::vector<double> y = data.at("y").r;
+  var mu = 0.3, u = -0.05;
+  const var sigma = stan::math::exp(u);
+  var lp = u;
+  for (size_t n = 0; n < x.size(); ++n)
+    lp += stan::math::normal_lpdf<false>(y[n], mu * x[n] + mu, sigma);
+  lp.grad();
+  Run r;
+  r.lp = lp.val();
+  r.grad = {mu.adj(), u.adj()};
+  stan::math::recover_memory();
+  return r;
+}
+
 void test_active_duplicates_merge() {
   CompileOptions off, on;
   on.fast_math = true;
@@ -96,9 +120,9 @@ void test_active_duplicates_merge() {
   expect_true("fast cse gradient matches default", close(fast, slow));
 }
 
-// The fusion on its own. The strict tier keeps the loop and its scalar
-// density call, which runs once per trip, in CmdStan's order. The default
-// tier vectorizes the loop into one call (pass_vectorize_for_interp). Fast
+// The fusion on its own. The default tier vectorizes the loop into one
+// call (pass_vectorize_for_interp), whose gradient agrees with Stan Math's
+// loop of scalar calls on vars. Fast
 // mode unrolls the small density loop (pass_unroll_density_loops) for the
 // observation collapse, which test_observations_collapse checks; with the
 // collapse switched off, its gradient still agrees.
@@ -108,19 +132,14 @@ void test_shared_parameter_fuses() {
   on.fast_math = true;
   const Run base = run("fast_math_shared", CompileOptions{});
   const Run slow = run("fast_math_shared", off);
-  test_setenv("STANLI_STRICT", "1");
-  const Run strict = run("fast_math_shared", off);
-  test_unsetenv("STANLI_STRICT");
   test_setenv("STANLI_NO_COLLAPSE", "1");
   const Run fast = run("fast_math_shared", on);
   test_unsetenv("STANLI_NO_COLLAPSE");
   expect_true("default options match explicit false", same_bits(base, slow));
-  expect_true("strict keeps the scalar density in the loop",
-              strict.normal == 1 && strict.normal_in_loops == 1);
   expect_true("default fuses the loop",
               slow.normal == 1 && slow.normal_in_loops == 0);
-  expect_true("default program is smaller than strict", slow.ops < strict.ops);
-  expect_true("default fused gradient matches strict", close(slow, strict));
+  expect_true("default fused gradient matches Stan Math",
+              close(slow, shared_reference()));
   expect_true("fast gradient without the collapse matches default",
               close(fast, slow));
   // With the collapse, as fast mode ships, the sixteen terms become one
