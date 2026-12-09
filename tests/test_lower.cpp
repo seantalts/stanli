@@ -49,18 +49,6 @@ static void expect_eq(const std::string& what, double got, double want) {
     std::printf("FAIL %-16s got %.17g want %.17g\n", what.c_str(), got, want);
   }
 }
-
-// `got` is as close to `truth` as `want`, or one ULP of truth closer to it
-// than that.
-void expect_as_accurate(const char* what, double got, double want,
-                        double truth) {
-  const double ulp =
-      std::nextafter(std::fabs(truth), INFINITY) - std::fabs(truth);
-  if (std::fabs(got - truth) <= std::fabs(want - truth) + ulp) return;
-  std::printf("FAIL %s: %.17g, want as close to %.17g as %.17g\n", what, got,
-              truth, want);
-  ++failures;
-}
 static int64_t ulp_key(double d) {
   int64_t i;
   std::memcpy(&i, &d, sizeof(i));
@@ -2530,11 +2518,7 @@ int main() {
     for (int n = 0; n < 10; ++n)
       reference += stan::math::normal_lpdf<true>(x, 0.0, 1.0);
     reference.grad();
-    // The interpreter runs the loop in blocks and sums the terms pairwise:
-    // as close to the true value (mpmath, 60 digits) as Stan's sum, or one
-    // ULP closer.
-    expect_as_accurate("invariant loop lp", lp, reference.val(),
-                       -0.800000000000000088817842);
+    expect_eq("invariant loop lp", lp, reference.val());
     expect_eq("invariant loop grad", grad, x.adj());
     stan::math::recover_memory();
 
@@ -2550,10 +2534,8 @@ int main() {
       reference += 0.25 * x;
     }
     reference.grad();
-    expect_as_accurate("invariant local terms lp", local_lp, reference.val(),
-                       -2.200000000000000299760217);
-    expect_as_accurate("invariant local terms grad", grad, x.adj(),
-                       -13.50000000000000088817842);
+    expect_eq("invariant local terms lp", local_lp, reference.val());
+    expect_eq("invariant local terms grad", grad, x.adj());
     stan::math::recover_memory();
   }
 
