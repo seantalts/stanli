@@ -50,10 +50,11 @@
 // Outside FpMode::Strict, a run may also be the TargetAdds of a call that
 // has a rows form (rows_site: the scalar-outcome categorical), whose lanes
 // read a vector of w elements. Its lanes are those of one call shape
-// between two barriers, wherever they lie (lowering interleaves the lanes
-// of different widths, as gpcm_latent_reg_irt's items), and the vector
-// call is the rows form over the lanes' vectors laid end to end. The lanes'
-// vectors are computed as one vector of n * w elements by the same rules
+// between two barriers, wherever they lie (an unrolled loop over responses
+// to items with different numbers of categories interleaves the lanes of
+// each width), and the vector call is the rows form over the lanes'
+// vectors laid end to end. The lanes' vectors are computed as one vector
+// of n * w elements by the same rules
 // (wide_values), which also batch a Concat of pieces and the calls that
 // have a grouped form (cumsum, softmax). pass_fuse_categorical_glm may then
 // rewrite such rows as categorical_logit_glm calls.
