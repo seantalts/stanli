@@ -6416,6 +6416,53 @@ int main() {
     stan::math::recover_memory();
   }
 
+  // atan2 and hypot lower to their Binary ops, whose pullbacks are Stan
+  // Math's var rules. Each parameter appears in one term, so its gradient
+  // is the rule's value (a broadcast scalar sums it over the elements in
+  // the order Stan Math's vectorized call does) and must match bitwise.
+  {
+    CompiledModel bm = compile_model(
+        slurp("tests/fixtures/binary_atan2_hypot.mir"), DataMap());
+    check(testutil::count_direct_sites(bm.program, OP_ATAN2) == 0 &&
+              testutil::count_direct_sites(bm.program, OP_HYPOT) == 0,
+          "atan2 and hypot call no kernel");
+    const int n = 23;
+    check(bm.n_unconstrained == n, "atan2/hypot parameter width");
+    Executor bex(std::move(bm.program));
+    std::vector<double> q(n);
+    for (int i = 0; i < n; ++i) q[i] = (i % 2 ? -0.35 : 0.6) + 0.13 * i;
+    for (int i = 0; i < n; ++i) bex.params_data()[i] = q[i];
+    std::vector<double> gradient(n);
+    const double lp = bex.gradient(gradient.data());
+    using stan::math::var;
+    std::vector<var> p(q.begin(), q.end());
+    var acc = stan::math::atan2(p[0], p[1]);
+    acc += stan::math::hypot(p[2], p[3]);
+    Eigen::Matrix<var, -1, 1> u(3), w(3), x(3), z(3), h(3);
+    for (int i = 0; i < 3; ++i) {
+      u(i) = p[4 + i];
+      w(i) = p[7 + i];
+      x(i) = p[10 + i];
+      z(i) = p[13 + i];
+      h(i) = p[19 + i];
+    }
+    Eigen::VectorXd ks(3);
+    ks << 1, 2, 3;
+    acc += stan::math::sum(stan::math::atan2(u, w));
+    acc += stan::math::sum(stan::math::hypot(x, z));
+    acc += stan::math::atan2(p[16], 2.5);
+    acc += stan::math::hypot(3.5, p[17]);
+    acc += stan::math::sum(stan::math::atan2(p[18], h));
+    acc += stan::math::sum(stan::math::hypot(p[22], ks));
+    acc += stan::math::atan2(1.0, 2.0) + stan::math::hypot(2.0, 3.0);
+    acc.grad();
+    expect_ulp("atan2/hypot lp", lp, acc.val(), 4);
+    for (int i = 0; i < n; ++i)
+      expect_eq("atan2/hypot gradient " + std::to_string(i), gradient[i],
+                p[i].adj());
+    stan::math::recover_memory();
+  }
+
   // The one-argument scalar math library over containers. See
   // tests/fixtures/unaryfns.stan: transformed data runs the MIR interpreter
   // on doubles and the model block runs the kernels, so a name wired
