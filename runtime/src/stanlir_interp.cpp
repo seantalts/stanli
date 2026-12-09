@@ -4,6 +4,7 @@
 #include <stanli/builtin_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/int_arith.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/rejection.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -2079,6 +2080,7 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
   } reset{*this, b, set};
   ExecT<true> lanes(m_, fn_, f_, skips_);
   lanes.blk_ = &b;
+  std::vector<CompensatedSum> shadow_sums(b.shadows.size());
   const int64_t nb = (trip + B - 1) / B;
   for (int64_t k = 0; k < nb; ++k) {
     const int64_t s = (b.reverse ? nb - 1 - k : k) * B;
@@ -2096,16 +2098,17 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
     g_block_runs.fetch_add(1, std::memory_order_relaxed);
     const std::vector<uint8_t> all((size_t)b.n, 1);
     lanes.run_block(body, all.data());
+    // The target terms in trip order, as the scalar loop and generated code
+    // add them (a compensated sum here alone would make the two engines
+    // disagree wherever terms cancel). Each shadow's lanes go into a
+    // compensated sum in trip order, which reaches its cell after the loop.
     for (int64_t l = 0; l < b.n; ++l)
       if (!b.dead[(size_t)l])
         for (const auto& t : b.targets)
           if (t.second[(size_t)l]) f_.lp += t.first[l];
-    // The shadows' lanes into their cells, in trip order.
-    for (const auto& sh : b.shadows)
-      for (int64_t i = 0; i < b.n; ++i) {
-        const int64_t l = b.n - 1 - i;
-        if (!b.dead[(size_t)l]) *sh.second += sh.first[l];
-      }
+    for (size_t k = 0; k < b.shadows.size(); ++k)
+      for (int64_t l = b.n; l-- > 0;)
+        if (!b.dead[(size_t)l]) shadow_sums[k].add(b.shadows[k].first[l]);
     // The first failing trip in the scalar loop's order.
     for (int64_t i = 0; i < b.n; ++i) {
       const int64_t l = b.reverse ? b.n - 1 - i : i;
@@ -2115,6 +2118,8 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
       }
     }
   }
+  for (size_t k = 0; k < b.shadows.size(); ++k)
+    *b.shadows[k].second += shadow_sums[k].result();
   if (op.law & kLoopPushTrip) f_.tape.push_trip(trip);
   return 0;
 }

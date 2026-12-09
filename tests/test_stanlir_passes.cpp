@@ -301,6 +301,44 @@ void check_parity(const std::string& name, const Prog& before,
   }
 }
 
+// A block loop adds its trips' terms in another order than the scalar loop:
+// `got` must be as close to the true value as the scalar loop's `want`, or
+// within one ULP of the true value more. The true values come from mpmath
+// at 60 digits, from the doubles that the program reads.
+void expect_as_accurate(const std::string& what, double got, double want,
+                        double truth) {
+  const double ulp =
+      std::nextafter(std::fabs(truth), INFINITY) - std::fabs(truth);
+  if (std::fabs(got - truth) <= std::fabs(want - truth) + ulp) return;
+  ++failures;
+  std::printf(
+      "FAIL %s: %.17g is %.1f ULP from the true %.17g, the scalar "
+      "loop's %.17g %.1f ULP\n",
+      what.c_str(), got, std::fabs(got - truth) / ulp, truth, want,
+      std::fabs(want - truth) / ulp);
+}
+
+// expect_as_accurate for the log density and gradient of `after` against
+// `before` at each point, with truth[p] = {lp, grad...}.
+void check_accuracy(const std::string& name, const Prog& before,
+                    const Prog& after,
+                    const std::vector<std::vector<double>>& points,
+                    const std::vector<std::vector<double>>& truth) {
+  auto a = compile(before);
+  auto b = compile(after);
+  for (size_t p = 0; p < points.size(); ++p) {
+    const std::string at = name + " point " + std::to_string(p);
+    const Outcome want = evaluate(*a, points[p]);
+    const Outcome got = evaluate(*b, points[p]);
+    expect_true(at + " runs", !got.threw && !want.threw);
+    if (got.threw || want.threw) continue;
+    expect_as_accurate(at + " lp", got.lp, want.lp, truth[p][0]);
+    for (size_t k = 0; k < want.grad.size(); ++k)
+      expect_as_accurate(at + " grad[" + std::to_string(k) + "]", got.grad[k],
+                         want.grad[k], truth[p][k + 1]);
+  }
+}
+
 PassOptions mode_options(FpMode mode) {
   PassOptions o;
   o.fp_mode = mode;
@@ -2148,10 +2186,12 @@ void test_vectorize_invariant_op_in_loop() {
   Prog p = before;
   pass_vectorize_for_interp(p.m, p.fn);
   expect_count("loop with an invariant log", count(p, OpKind::For), 1);
-  // The interpreter runs the loop in blocks, which add the trips' adjoints
-  // of sigma in another order.
-  check_parity("loop with an invariant log", before, p,
-               {{0.1, 0.5}, {-2.0, -0.3}}, 1e-15);
+  check_accuracy("loop with an invariant log", before, p,
+                 {{0.1, 0.5}, {-2.0, -0.3}},
+                 {{-0.3001629757529360284768634, -4.852245277701067388830396,
+                   -11.69983702424706397152314},
+                  {33.31176669349047090398989, -10.79887046060802471197841,
+                   -38.91176669349047099280773}});
 }
 
 // An outer loop that carries a recurrence, acc = 0.5 * acc + mu, cannot
@@ -2582,10 +2622,27 @@ void test_block_loops_shared() {
   o.vectorize_for_interp = true;
   run_stanlir_passes(p.m, p.fn, o);
   const uint64_t runs = interp_block_runs();
-  // 150 terms per sum: at most 150 roundings apart.
-  check_parity("shared block loop", before, p,
-               {point(-1), point(9), point(131)}, 150 * 0x1p-52);
+  // The trips that fail: the same first error.
+  check_parity("shared block loop errors", before, p, {point(9), point(131)});
   expect_true("shared block loop ran blocks", interp_block_runs() > runs);
+  // Each trip's own parameters get one addition each, the same bits; g's
+  // get one per trip and branch, as accurate as the scalar loop's sum.
+  // True values: mpmath at 60 digits (the lp is -inf, from the trips with
+  // s <= 0).
+  auto a = compile(before);
+  auto c = compile(p);
+  const Outcome want = evaluate(*a, point(-1));
+  const Outcome got = evaluate(*c, point(-1));
+  expect_true("shared block loop runs", !got.threw && !want.threw);
+  if (got.threw || want.threw) return;
+  expect_match("shared block loop lp", got.lp, want.lp, 0.0);
+  for (int k = 0; k < 3 * n; ++k)
+    expect_match("shared block loop grad[" + std::to_string(k) + "]",
+                 got.grad[(size_t)k], want.grad[(size_t)k], 0.0);
+  expect_as_accurate("shared block loop d/dg0", got.grad[3 * (size_t)n],
+                     want.grad[3 * (size_t)n], 829.6581168584170225568127);
+  expect_as_accurate("shared block loop d/dg1", got.grad[3 * (size_t)n + 1],
+                     want.grad[3 * (size_t)n + 1], 3550.765278486484164824591);
 }
 
 // A loop of density terms over indexed elements, as `y[i] ~ normal(alpha[g[i]]
@@ -2783,7 +2840,15 @@ void test_vectorize_mixture_loops() {
     expect_count("first lane scale keeps loop",
                  vectorized(before, FpMode::Default, &p), 0);
     expect_count("first lane scale loop", count(p, OpKind::For), 1);
-    check_parity("first lane scale", before, p, pts);
+    // The loop runs in blocks: the finite points against the true values,
+    // the others for their errors.
+    check_accuracy("first lane scale", before, p, {pts[0], pts[1]},
+                   {{-90.64422827612478543406815, -1.564507334998707097885157,
+                     -2.647999480366565131116681, -1.461198655508932874341231},
+                    {-119.5051509857924866416337, 7.976646469713013213396717,
+                     -4.104319077976444064774648, 46.07846169874291474665063}});
+    check_parity("first lane scale errors", before, p,
+                 {pts[2], pts[3], pts[4]});
   }
   {
     // A NaN outcome makes the first call fail on one trip only.
