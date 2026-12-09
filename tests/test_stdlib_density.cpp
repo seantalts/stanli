@@ -302,39 +302,43 @@ void test_family() {
   constexpr int K = R::K;
   const std::string name = R::kName;
   std::mt19937_64 rng(7);
-  const int n = 37;
-  for (int shape = 0; shape < (1 << K); ++shape) {
-    In in(K);
-    for (int k = 0; k < K; ++k) {
-      std::uniform_real_distribution<double> u(R::lo[k], R::hi[k]);
-      in[(size_t)k].resize((shape >> k) & 1 ? (size_t)n : 1);
-      for (double& x : in[(size_t)k]) x = u(rng);
-    }
-    for (unsigned active = 0; active < (1u << K); ++active)
-      for (bool propto : {false, true}) {
-        const std::string tag = name + " shape " + std::to_string(shape) +
-                                " active " + std::to_string(active) +
-                                (propto ? " propto" : "");
-        DensityMode mode{(uint8_t)active, false, propto};
-        const Call got = run_kernel(R::kOp, in, mode);
-        const Call want = stan_call<R>(in, active, propto);
-        check(got.error.empty() && want.error.empty(), tag + " runs");
-        check(same_call(got, want, active),
-              tag + ": " + show(got) + " want " + show(want));
-        // Elementwise: element i is the scalar density at element i.
-        if (propto || shape == 0) continue;
-        mode.elementwise = true;
-        const Call elt = run_kernel(R::kOp, in, mode);
-        for (int i = 0; i < n; ++i) {
-          In one(K);
-          for (int k = 0; k < K; ++k)
-            one[(size_t)k] = {in[(size_t)k][in[(size_t)k].size() == 1 ? 0 : i]};
-          const Call w = stan_call<R>(one, active, false);
-          check(close(elt.elt[(size_t)i], w.lp, 1e-13),
-                tag + " elementwise " + std::to_string(i));
-        }
+  // 37 elements: one partial block of a summed call; 150: two full blocks
+  // and a partial one.
+  for (const int n : {37, 150})
+    for (int shape = 0; shape < (1 << K); ++shape) {
+      In in(K);
+      for (int k = 0; k < K; ++k) {
+        std::uniform_real_distribution<double> u(R::lo[k], R::hi[k]);
+        in[(size_t)k].resize((shape >> k) & 1 ? (size_t)n : 1);
+        for (double& x : in[(size_t)k]) x = u(rng);
       }
-  }
+      for (unsigned active = 0; active < (1u << K); ++active)
+        for (bool propto : {false, true}) {
+          const std::string tag = name + " n " + std::to_string(n) + " shape " +
+                                  std::to_string(shape) + " active " +
+                                  std::to_string(active) +
+                                  (propto ? " propto" : "");
+          DensityMode mode{(uint8_t)active, false, propto};
+          const Call got = run_kernel(R::kOp, in, mode);
+          const Call want = stan_call<R>(in, active, propto);
+          check(got.error.empty() && want.error.empty(), tag + " runs");
+          check(same_call(got, want, active),
+                tag + ": " + show(got) + " want " + show(want));
+          // Elementwise: element i is the scalar density at element i.
+          if (propto || shape == 0) continue;
+          mode.elementwise = true;
+          const Call elt = run_kernel(R::kOp, in, mode);
+          for (int i = 0; i < n; ++i) {
+            In one(K);
+            for (int k = 0; k < K; ++k)
+              one[(size_t)k] = {
+                  in[(size_t)k][in[(size_t)k].size() == 1 ? 0 : i]};
+            const Call w = stan_call<R>(one, active, false);
+            check(close(elt.elt[(size_t)i], w.lp, 1e-13),
+                  tag + " elementwise " + std::to_string(i));
+          }
+        }
+    }
   // Outside the support: -inf and no gradient.
   const In out = R::outside();
   if (!out.empty()) {
