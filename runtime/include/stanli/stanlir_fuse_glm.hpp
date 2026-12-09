@@ -221,6 +221,32 @@ FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec);
 int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
                          const FuseGlmOptions& options);
 
+// The rows of a rating scale or partial credit model as
+// categorical_logit_glm calls. vectorize_loops and pass_reroll_densities
+// batch the trips of such a model mechanically into n rows of K = m + 1
+// logits, row r the cumulative sum of (0, q[r] - t_r):
+//
+//   lp = categorical_rows(y | [softmax_rows](cumsum_rows(C)))
+//   target += lp
+//
+// where C, after Gathers by constant indices and Concats, holds 0 then
+// D[e] = Q[i(r)] - V[t(r, j)] in row r, for one Sub D over two leaves Q
+// and V. Since cumsum is linear, row r's logits are j * q[r] -
+// cumsum(concat(0, t_r))[j], so the rows that share their thresholds t_r
+// are the rows of categorical_logit_glm(y | q, -cumsum(concat(0, t_r)),
+// [0, 1, ..., m]). Each group of rows becomes one such call, with its own
+// TargetAdd in place of the rows call's. When q[r] is a product whose
+// factor is one element s for every row of a group, the call takes the
+// other factor as x and s * [0, 1, ..., m] as beta. The rewrite needs the
+// outcomes known and in [1, K], a first logit of exactly 0 in every row,
+// cumsum and softmax read only by the next op, the rows call read only by
+// its TargetAdd, and Q, V and the factors finite where they are data, so
+// that the categorical call would raise no error of its own that the GLM
+// does not. The GLM normalizes each row in its own order, so the value
+// moves by rounding: callers run it outside Strict only. Returns the
+// number of rows calls rewritten.
+int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx);
+
 // ---- StanLIR loop vectorization --------------------------------------------
 struct VectorizeStats {
   int loops_vectorized = 0;

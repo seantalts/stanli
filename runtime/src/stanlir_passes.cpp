@@ -5091,85 +5091,6 @@ bool all_finite(const double* p, int64_t n) {
   return true;
 }
 
-// One trip of a rating scale or partial credit model in a loop body, whose
-// logits are the cumulative sums of a lane scalar q less a loop-invariant
-// vector v of m thresholds:
-//
-//   d = q - v;  c = concat(0, d);  z = cumsum(c)       (length m + 1)
-//   lp = categorical(y | softmax(z))  or  categorical_logit(y | z)
-//   target += lp
-//
-// each op read only by the next. Since cumsum is linear,
-// z[j] = j * q - cumsum(concat(0, v))[j], so the trips are the rows of
-// categorical_logit_glm(y | q, -cumsum(concat(0, v)), [0, 1, ..., m]), as
-// pass_reroll_densities rewrites the unrolled trips of such a model.
-struct CatTrip {
-  uint32_t sub = kNone, concat = kNone, cumsum = kNone, softmax = kNone,
-           cat = kNone, target_add = kNone;
-  ValueId q, v, outcome;
-  bool propto = false;
-};
-
-bool cat_trip(const Module& m, const FnInfo& I, uint32_t ta, CatTrip* out) {
-  const Op& t = m.ops[ta];
-  if (t.kind != OpKind::TargetAdd || t.n_in != 1) return false;
-  auto single = [&](ValueId v, OpKind kind) -> uint32_t {
-    const uint32_t d = I.def(v);
-    if (d == kNone || m.ops[d].kind != kind || m.ops[d].n_out != 1 ||
-        I.n_uses(v) != 1 || I.op_region[d] != I.op_region[ta] ||
-        (m.ops[d].flags & kEffect))
-      return kNone;
-    return d;
-  };
-  auto kernel = [&](ValueId v, uint16_t opcode) -> uint32_t {
-    const uint32_t d = single(v, OpKind::CallKernel);
-    if (d == kNone || (KernelCall)m.ops[d].sub != KernelCall::Forward)
-      return kNone;
-    const KernelSite& s = m.sites[m.ops[d].aux];
-    if (s.opcode != opcode || s.udata || s.stateful || s.dyn_lengths)
-      return kNone;
-    return d;
-  };
-  CatTrip c;
-  c.target_add = ta;
-  c.cat = kernel(m.in(t, 0), OP_CATEGORICAL);
-  if (c.cat == kNone || m.ops[c.cat].n_in != 2) return false;
-  const uint8_t variant = m.sites[m.ops[c.cat].aux].variant;
-  if (!(variant & kCategoricalScalarOutcome) || (variant & kCategoricalRows) ||
-      !(variant & kCategoricalArgAutodiff))
-    return false;
-  c.propto = (variant & kCategoricalPropto) != 0;
-  c.outcome = m.in(m.ops[c.cat], 0);
-  ValueId z = m.in(m.ops[c.cat], 1);
-  if (!(variant & kCategoricalLogit)) {
-    c.softmax = kernel(z, OP_SOFTMAX);
-    if (c.softmax == kNone || m.ops[c.softmax].n_in != 1) return false;
-    z = m.in(m.ops[c.softmax], 0);
-  }
-  c.cumsum = kernel(z, OP_CUMSUM);
-  if (c.cumsum == kNone || m.ops[c.cumsum].n_in != 1 ||
-      m.sites[m.ops[c.cumsum].aux].variant != 0)
-    return false;
-  c.concat = single(m.in(m.ops[c.cumsum], 0), OpKind::Concat);
-  if (c.concat == kNone || m.ops[c.concat].n_in != 2) return false;
-  double zero;
-  if (!const_scalar(m, I, m.in(m.ops[c.concat], 0), &zero) || zero != 0.0)
-    return false;
-  c.sub = single(m.in(m.ops[c.concat], 1), OpKind::Binary);
-  if (c.sub == kNone || (BinaryOp)m.ops[c.sub].sub != BinaryOp::Sub ||
-      m.ops[c.sub].n_in != 2)
-    return false;
-  c.q = m.in(m.ops[c.sub], 0);
-  c.v = m.in(m.ops[c.sub], 1);
-  const Type vt = m.type(c.v);
-  if (!f64(m, c.q) || len(m, c.q) != 1 || vt.elem != Elem::F64 ||
-      vt.rank != 1 || vt.size_class != SizeClass::Static || vt.size() < 1 ||
-      len(m, m.out(m.ops[c.sub], 0)) != vt.size())
-    return false;
-  *out = c;
-  return true;
-}
-
 // A carried container that a loop body writes with C interleaved Inserts
 // (vectorize_loops), and the C chains of ops that compute what they store:
 // groups[g].ops[j] is chain j's op at position g, operands before readers.
@@ -5330,10 +5251,18 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
 //   pass_reroll_densities' call does. Its error names the element that
 //   failed, as the vector call's errors do.
 //
-// - The trips of a rating scale or partial credit model (cat_trip), whose
-//   outcomes are known on every trip, become one categorical_logit_glm
-//   call, as pass_reroll_densities rewrites the unrolled trips of such a
-//   model.
+// Outside Strict, in a function that takes kernel calls, a trip may also
+// compute vectors of a fixed width w >= 2, its row of trip * w elements in
+// trip-major order (a row lane):
+//
+// - an elementwise op whose operands are row lanes, lanes, loop-invariant
+//   scalars or loop-invariant vectors of w elements (a lane repeats w
+//   times, an invariant vector once per trip, each through a Gather);
+// - a Concat of such pieces, as one Gather of their concatenation;
+// - a call that has a rows form (rows_site): cumsum and softmax of a row
+//   lane, as one grouped call, and a categorical density of a lane outcome
+//   and a row lane that only the TargetAdd reads, as one call of its rows
+//   form, which adds the rows' terms in trip order before the target does.
 //
 // Every op of a vectorized body that may throw, except the last one in
 // body order, must throw on every trip or on none: a density call whose
@@ -5401,18 +5330,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
     vector<uint8_t> throwers;
     // Lanes whose elements are all finite constants or finite data.
     std::unordered_set<uint32_t> finite_lanes;
-    // Outside Strict, the trips of a rating scale model (cat_trip), by the
-    // TargetAdd, and the ops that their rewrite replaces.
-    std::unordered_map<uint32_t, CatTrip> cat_trips;
-    std::unordered_set<uint32_t> cat_ops;
-    if (!strict && kernels)
-      for (uint32_t oi : body.ops) {
-        CatTrip c;
-        if (!cat_trip(m, I, oi, &c) || !outside(c.v)) continue;
-        cat_ops.insert({c.sub, c.concat, c.cumsum, c.cat});
-        if (c.softmax != kNone) cat_ops.insert(c.softmax);
-        cat_trips[oi] = c;
-      }
     bool ok = true;
     const bool can_know = trip <= kKnownLanesMax;
     // The trips' values of v, or null when they are not known.
@@ -5588,6 +5505,167 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       *out = materialized[v.v] = c.second;
       return true;
     };
+    // Row lanes (see above), by the per-trip vector, and the rows calls
+    // that only the TargetAdd reads, by the per-trip term.
+    std::unordered_map<uint32_t, ValueId> rows, summed;
+    std::map<std::pair<uint32_t, int64_t>, ValueId> spread_rows;
+    auto row_type = [&](const Type& like, int64_t w) {
+      Type t = Type::vec((int32_t)(trip * w), like.elem);
+      t.flags = (uint8_t)(like.flags & kStaticVar);
+      return t;
+    };
+    auto emit_const = [&](const vector<double>& x, Elem e) {
+      const auto c = new_const(m, Type::vec((int32_t)x.size(), e), x.data());
+      emitted.push_back(c.first);
+      return c.second;
+    };
+    // v read as w elements per trip: a row lane, a lane repeated w times, a
+    // loop-invariant vector of w elements once per trip, or a scalar that
+    // the op broadcasts.
+    auto row_operand = [&](ValueId v, int64_t w, ValueId* out) {
+      const auto rt = rows.find(v.v);
+      if (rt != rows.end()) {
+        *out = rt->second;
+        return len(m, *out) == trip * w;
+      }
+      ValueId x = v;
+      if (len(m, v) == 1) {
+        if (!operand(v, &x, true)) return false;
+        if (len(m, x) == 1) {
+          *out = x;
+          return true;
+        }
+      } else if (len(m, v) != w || !outside(v)) {
+        return false;
+      }
+      ValueId& g = spread_rows[{x.v, w}];
+      if (!g.valid()) {
+        const bool repeat = len(m, v) == 1;
+        vector<double> idx((size_t)(trip * w));
+        for (int64_t e = 0; e < trip * w; ++e)
+          idx[(size_t)e] = (double)(repeat ? e / w : e % w);
+        g = add_value(m, row_type(m.type(x), w));
+        emitted.push_back(
+            add_op(m, OpKind::Gather, 0, {x, emit_const(idx, Elem::I32)}, {g}));
+      }
+      *out = g;
+      return true;
+    };
+    // 1 when op computes a row lane or a rows call, 0 when it would but
+    // cannot, -1 when it is not such an op.
+    auto row_op = [&](const Op& op) -> int {
+      if (strict || !kernels || op.n_out != 1) return -1;
+      const ValueId out0 = m.out(op, 0);
+      const Type& ot = m.type(out0);
+      KernelSite rs;
+      if (op.kind == OpKind::CallKernel &&
+          (KernelCall)op.sub == KernelCall::Forward && !(op.flags & kEffect) &&
+          rows_site(m.sites[op.aux], trip, &rs)) {
+        const int64_t w = rs.in_len[(size_t)rs.n_in - 1] / trip;
+        ValueId z, y;
+        if (!row_operand(m.in(op, op.n_in - 1), w, &z) || len(m, z) != trip * w)
+          return 0;
+        vector<ValueId> ins{z};
+        const bool density = rs.out_len == 1;
+        if (density) {
+          // The outcomes, one per trip; the term goes only to the TargetAdd.
+          if (I.n_uses(out0) != 1 || !operand(m.in(op, 0), &y, false)) return 0;
+          const Type yt = Type::vec((int32_t)trip, m.type(y).elem);
+          if (!same_shape(m.type(y), yt)) {
+            const ValueId w1 = add_value(m, yt);
+            emitted.push_back(
+                add_op(m, len(m, y) == 1 ? OpKind::Broadcast : OpKind::Reshape,
+                       0, {y}, {w1}));
+            y = w1;
+          }
+          ins.insert(ins.begin(), y);
+          if (rs.may_throw) throwers.push_back(0);
+        }
+        m.sites.push_back(std::move(rs));
+        const ValueId r = add_value(m, density ? ot : row_type(m.type(z), w));
+        emitted.push_back(add_op(
+            m, OpKind::CallKernel, op.sub, ins, {r},
+            (uint32_t)m.sites.size() - 1, op.law,
+            (uint8_t)(m.sites.back().may_throw ? op.flags
+                                               : op.flags & ~kMayThrow)));
+        (density ? summed : rows)[out0.v] = r;
+        return 1;
+      }
+      const int64_t w = ot.rank == 1 && ot.size_class == SizeClass::Static &&
+                                ot.elem == Elem::F64 && ot.size() >= 2
+                            ? ot.size()
+                            : 0;
+      if (!w) return -1;
+      switch (op.kind) {
+        case OpKind::Binary:
+        case OpKind::Unary:
+        case OpKind::Ternary:
+        case OpKind::Cmp:
+        case OpKind::Select:
+        case OpKind::Cast: {
+          if (op.flags & (kMayThrow | kEffect)) return 0;
+          vector<ValueId> ins;
+          for (int k = 0; k < op.n_in; ++k) {
+            ValueId x;
+            if (!row_operand(m.in(op, k), w, &x)) return 0;
+            ins.push_back(x);
+          }
+          const ValueId r = add_value(m, row_type(ot, w));
+          emitted.push_back(
+              add_op(m, op.kind, op.sub, ins, {r}, op.aux, op.law, op.flags));
+          rows[out0.v] = r;
+          return 1;
+        }
+        case OpKind::Concat: {
+          // Piece k: its source, the source's offset in their concatenation,
+          // its width and the step from one trip's elements to the next.
+          vector<ValueId> srcs;
+          vector<int64_t> off, wid, step;
+          int64_t total = 0;
+          uint8_t flags = 0;
+          for (int k = 0; k < op.n_in; ++k) {
+            const ValueId u = m.in(op, k);
+            ValueId x;
+            const auto rt = rows.find(u.v);
+            if (rt != rows.end()) {
+              x = rt->second;
+            } else if (len(m, u) == 1) {
+              if (!operand(u, &x, false)) return 0;
+            } else if (outside(u)) {
+              x = u;
+            } else {
+              return 0;
+            }
+            if (m.type(x).elem != Elem::F64 ||
+                (len(m, x) != len(m, u) && len(m, x) != trip * len(m, u)))
+              return 0;
+            srcs.push_back(x);
+            off.push_back(total);
+            wid.push_back(len(m, u));
+            step.push_back(len(m, x) == len(m, u) ? 0 : len(m, u));
+            total += len(m, x);
+            flags |= m.type(x).flags;
+          }
+          Type st = Type::vec((int32_t)total);
+          st.flags = (uint8_t)(flags & kStaticVar);
+          const ValueId all = add_value(m, st);
+          emitted.push_back(add_op(m, OpKind::Concat, 0, srcs, {all}));
+          vector<double> idx;
+          idx.reserve((size_t)(trip * w));
+          for (int64_t t = 0; t < trip; ++t)
+            for (size_t k = 0; k < srcs.size(); ++k)
+              for (int64_t j = 0; j < wid[k]; ++j)
+                idx.push_back((double)(off[k] + t * step[k] + j));
+          const ValueId r = add_value(m, row_type(st, w));
+          emitted.push_back(add_op(m, OpKind::Gather, 0,
+                                   {all, emit_const(idx, Elem::I32)}, {r}));
+          rows[out0.v] = r;
+          return 1;
+        }
+        default:
+          return -1;
+      }
+    };
     // Interleaved stores: a carried container of C * trip elements that
     // each trip writes with C single-element Inserts, at flat elements
     // C * (i - lo) + j for its j-th Insert in body order, of values that C
@@ -5607,96 +5685,14 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
           interleaves.push_back(std::move(il));
         }
       }
-    // The trips of a rating scale model as one categorical_logit_glm call:
-    // its rows are the trips' logits, j * q - cumsum(concat(0, v))[j] for
-    // j in 0..m, and their outcomes, known on every trip. The GLM
-    // normalizes each row's logits in its own order, so its value moves by
-    // rounding (Default and Fast only, as pass_reroll_densities' rewrite of
-    // the unrolled trips).
-    auto emit_cat = [&](const CatTrip& c) -> bool {
-      ValueId x;
-      const vector<double>* ys = known_of(c.outcome);
-      if (!ys || !operand(c.q, &x, false) || len(m, x) != trip || !f64(m, x))
-        return false;
-      const int64_t n_cuts = len(m, c.v);
-      vector<int32_t> idata;
-      idata.reserve((size_t)trip + 3);
-      for (double y : *ys) {
-        if (!(y >= 1 && y <= (double)(n_cuts + 1)) || y != std::trunc(y))
-          return false;
-        idata.push_back((int32_t)y);
-      }
-      idata.insert(idata.end(), {(int32_t)trip, 1, 0});
-      const uint8_t v_var = (uint8_t)(m.type(c.v).flags & kStaticVar);
-      const uint8_t x_var = (uint8_t)(m.type(x).flags & kStaticVar);
-      KernelSite cs;
-      if (!bind_kernel_site(OP_CUMSUM, 0, {n_cuts + 1}, n_cuts + 1, {}, nullptr,
-                            &cs))
-        return false;
-      const uint8_t mask = (uint8_t)((x_var ? 1u : 0u) | (v_var ? 2u : 0u));
-      KernelSite glm;
-      if (!bind_kernel_site(
-              OP_CATEGORICAL_LOGIT_GLM_LPMF,
-              DensityMode{(uint8_t)(mask ? 0x7u : 0u), false, c.propto}.byte(),
-              {trip, n_cuts + 1, n_cuts + 1}, 1, std::move(idata), nullptr,
-              &glm))
-        return false;
-      if (!same_shape(m.type(x), Type::vec((int32_t)trip))) {
-        Type t = Type::vec((int32_t)trip);
-        t.flags = x_var;
-        const ValueId w = add_value(m, t);
-        emitted.push_back(add_op(m, OpKind::Reshape, 0, {x}, {w}));
-        x = w;
-      }
-      Type wide = Type::vec((int32_t)(n_cuts + 1));
-      wide.flags = v_var;
-      const double zero = 0.0;
-      const auto z0 = new_const(m, Type::vec(1), &zero);
-      emitted.push_back(z0.first);
-      const ValueId padded = add_value(m, wide);
-      emitted.push_back(
-          add_op(m, OpKind::Concat, 0, {z0.second, c.v}, {padded}));
-      cs.adjoint_mask = v_var ? 1 : 0;
-      const bool cs_throws = cs.may_throw;
-      m.sites.push_back(std::move(cs));
-      const ValueId sums = add_value(m, wide);
-      emitted.push_back(add_op(
-          m, OpKind::CallKernel, (uint16_t)KernelCall::Forward, {padded},
-          {sums}, (uint32_t)m.sites.size() - 1, 0, cs_throws ? kMayThrow : 0));
-      const ValueId alpha = add_value(m, wide);
-      emitted.push_back(
-          add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Neg, {sums}, {alpha}));
-      vector<double> steps((size_t)(n_cuts + 1));
-      for (int64_t j = 0; j <= n_cuts; ++j) steps[(size_t)j] = (double)j;
-      const auto beta =
-          new_const(m, Type::vec((int32_t)(n_cuts + 1)), steps.data());
-      emitted.push_back(beta.first);
-      glm.adjoint_mask = mask;
-      const bool glm_throws = glm.may_throw;
-      m.sites.push_back(std::move(glm));
-      Type lt = Type::scalar();
-      lt.flags = mask ? kStaticVar : 0;
-      const ValueId lp = add_value(m, lt);
-      emitted.push_back(
-          add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                 {x, alpha, beta.second}, {lp}, (uint32_t)m.sites.size() - 1, 0,
-                 glm_throws ? kMayThrow : 0));
-      // The cumsum reads only v: it throws on every trip or on none.
-      if (cs_throws) throwers.push_back(1);
-      if (glm_throws) throwers.push_back(0);
-      vec[m.out(m.ops[c.cat], 0).v] = lp;
-      return true;
-    };
     for (uint32_t oi : body.ops) {
       if (!ok) break;
       if (chain_ops.count(oi)) continue;
-      if (cat_ops.count(oi)) {
-        const auto it = cat_trips.end();
-        for (auto ct = cat_trips.begin(); ct != it; ++ct)
-          if (ct->second.cat == oi) ok = emit_cat(ct->second);
+      const Op op = m.ops[oi];
+      if (const int r = row_op(op); r >= 0) {
+        ok = r == 1;
         continue;
       }
-      const Op op = m.ops[oi];
       switch (op.kind) {
         case OpKind::Yield:
           break;
@@ -5938,6 +5934,12 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
           break;
         }
         case OpKind::TargetAdd: {
+          if (const auto st = summed.find(m.in(op, 0).v); st != summed.end()) {
+            ok = ++target_adds == 1;
+            emitted.push_back(add_op(m, OpKind::TargetAdd, 0, {st->second}, {},
+                                     0, 0, op.flags));
+            break;
+          }
           const auto it = vec.find(m.in(op, 0).v);
           if (it == vec.end() || ++target_adds > 1) {
             ok = false;
@@ -6561,6 +6563,42 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, FpMode mode,
 }
 
 }  // namespace
+
+bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out) {
+  if (!s.idata.empty() || s.udata || s.stateful || s.dyn_lengths || rows < 1 ||
+      s.n_in < 1)
+    return false;
+  const int64_t w = s.in_len[(size_t)s.n_in - 1];
+  if (w < 1 || rows * w > INT_MAX) return false;
+  KernelSite r;
+  switch (s.opcode) {
+    case OP_CUMSUM:
+    case OP_SOFTMAX:
+    case OP_LOG_SOFTMAX:
+      // Each checks only that its vector is not empty.
+      if (s.n_in != 1 || s.variant != 0 || s.out_len != w ||
+          !bind_kernel_site(s.opcode, 0, {rows * w}, rows * w,
+                            {(int32_t)rows, (int32_t)w, 0}, nullptr, &r))
+        return false;
+      r.may_throw = false;
+      break;
+    case OP_CATEGORICAL:
+      if (s.n_in != 2 || s.in_len[0] != 1 || s.out_len != 1 ||
+          !(s.variant & kCategoricalScalarOutcome) ||
+          (s.variant & kCategoricalRows) ||
+          !bind_kernel_site(OP_CATEGORICAL, s.variant | kCategoricalRows,
+                            {rows, rows * w}, 1, {}, nullptr, &r))
+        return false;
+      r.may_throw = s.may_throw;
+      break;
+    default:
+      return false;
+  }
+  r.unit_seed = s.unit_seed;
+  r.adjoint_mask = s.adjoint_mask;
+  *out = std::move(r);
+  return true;
+}
 
 void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
   // Called without PassOptions (the whole-model lowering, after GLM fusion):

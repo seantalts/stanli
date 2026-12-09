@@ -16,6 +16,7 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 
@@ -2464,8 +2465,11 @@ void test_vectorize_mixture_loops() {
 // jj[i] to item ii[i] adds categorical(y[i] + 1 | softmax(cumsum(
 // append_row(0, theta[jj[i]] * alpha[ii[i]] - beta[ii[i]] - kappa)))), or
 // with `logit` categorical_logit of the cumsum. `bad` makes one outcome
-// out of range.
-Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad) {
+// out of range. With `hand`, the program computes q = theta[jj] .* alpha[ii]
+// - beta[ii] as one vector before the loop, as a model vectorized by hand
+// does, and each trip reads q[i].
+Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad,
+                          bool hand = false) {
   const int m = 3;
   std::vector<int32_t> jj, ii, ys;
   for (int i = 0; i < n; ++i) {
@@ -2494,14 +2498,23 @@ Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad) {
     cat.adjoint_mask = 2;
     const uint32_t s_cs = b.add_site(cs), s_sm = b.add_site(sm),
                    s_cat = b.add_site(cat);
+    ValueId qs;
+    if (hand)
+      qs = b.binary(BinaryOp::Sub,
+                    mul(b, b.gather(theta, jv), b.gather(alpha, iv)),
+                    b.gather(beta, iv));
     b.for_loop(
         i32(b, 0), i32(b, n - 1), {},
         [&](ValueId i, const std::vector<ValueId>&) {
-          const ValueId j = b.extract(jv, {i}), t = b.extract(iv, {i});
-          const ValueId q =
-              b.binary(BinaryOp::Sub,
-                       mul(b, b.extract(theta, {j}), b.extract(alpha, {t})),
-                       b.extract(beta, {t}));
+          ValueId q;
+          if (hand) {
+            q = b.extract(qs, {i});
+          } else {
+            const ValueId j = b.extract(jv, {i}), t = b.extract(iv, {i});
+            q = b.binary(BinaryOp::Sub,
+                         mul(b, b.extract(theta, {j}), b.extract(alpha, {t})),
+                         b.extract(beta, {t}));
+          }
           const ValueId z = b.concat(
               {b.constant_vec({0.0}), b.binary(BinaryOp::Sub, q, kappa)});
           ValueId c = b.call_kernel(s_cs, {z}, {Type::vec(m + 1)})[0];
@@ -2515,54 +2528,250 @@ Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad) {
   });
 }
 
-// Outside Strict, the trips of a rating scale model become one
-// categorical_logit_glm call (vectorize_loops' cat_trip), whose rows are
-// the trips' logits j * q - cumsum(append_row(0, kappa))[j].
-void test_vectorize_rating_scale_loops() {
-  const int n = 60, persons = 12, items = 4;
-  const int params = persons + 2 * items + 3;
+// The calls of OP_CATEGORICAL's rows form.
+int count_categorical_rows(const Prog& p) {
+  int n = 0;
+  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+    const ir::Op& op = p.m.ops[oi];
+    if (op.kind == OpKind::CallKernel &&
+        p.m.sites[op.aux].opcode == OP_CATEGORICAL &&
+        (p.m.sites[op.aux].variant & kCategoricalRows))
+      ++n;
+  }
+  return n;
+}
+
+std::vector<std::vector<double>> rating_scale_points(int params) {
   std::vector<std::vector<double>> pts(2);
   for (int k = 0; k < params; ++k) {
     pts[0].push_back(0.3 * std::sin(1.3 * k) + 0.4);
     pts[1].push_back(1.1 * std::cos(0.7 * k) - 0.2);
   }
+  return pts;
+}
+
+// Outside Strict, vectorize_loops batches the trips of a rating scale model
+// mechanically: the per-trip vectors become rows, the cumsum and softmax
+// calls their grouped forms, and the categorical calls one call of its rows
+// form. pass_fuse_categorical_glm then rewrites the rows as one
+// categorical_logit_glm call, whose rows are the trips' logits
+// j * q - cumsum(append_row(0, kappa))[j]. A loop over a q computed by hand
+// as one vector takes the same two steps.
+void test_vectorize_rating_scale_loops() {
+  const int n = 60, persons = 12, items = 4;
+  const std::vector<std::vector<double>> pts =
+      rating_scale_points(persons + 2 * items + 3);
   const auto vectorized = [&](const Prog& before, FpMode mode, Prog* out) {
     *out = before;
     PassOptions o = mode_options(mode);
     o.vectorize_for_interp = true;
     return run_stanlir_passes(out->m, out->fn, o).loops_vectorized;
   };
-  for (bool logit : {false, true}) {
-    const std::string tag = logit ? "logit " : "softmax ";
-    const Prog before = rating_scale_program(n, persons, items, logit, false);
-    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
-      Prog p;
-      expect_count(tag + "rating scale vectorized",
-                   vectorized(before, mode, &p), 1);
-      expect_count(tag + "no loop", count(p, OpKind::For), 0);
-      expect_count(tag + "one glm",
-                   count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
-      expect_count(tag + "no categorical", count_kernel(p, OP_CATEGORICAL), 0);
-      expect_count(tag + "no softmax", count_kernel(p, OP_SOFTMAX), 0);
-      // The GLM normalizes each row's logits in its own order.
-      check_parity(tag + "rating scale", before, p, pts, 1e-12);
+  for (bool hand : {false, true})
+    for (bool logit : {false, true}) {
+      const std::string tag =
+          std::string(hand ? "hand " : "") + (logit ? "logit " : "softmax ");
+      const Prog before =
+          rating_scale_program(n, persons, items, logit, false, hand);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        Prog p;
+        expect_count(tag + "rating scale vectorized",
+                     vectorized(before, mode, &p), 1);
+        expect_count(tag + "no loop", count(p, OpKind::For), 0);
+        expect_count(tag + "rows call", count_categorical_rows(p), 1);
+        expect_count(tag + "grouped cumsum", count_kernel(p, OP_CUMSUM), 1);
+        expect_count(tag + "grouped softmax", count_kernel(p, OP_SOFTMAX),
+                     logit ? 0 : 1);
+        expect_count(tag + "no glm yet",
+                     count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 0);
+        // The rows call adds the rows' terms before the target does.
+        check_parity(tag + "rows", before, p, pts, 1e-13);
+        expect_count(tag + "glm fused", pass_fuse_categorical_glm(p.m, p.fn),
+                     1);
+        expect_count(tag + "one glm",
+                     count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
+        expect_count(tag + "no categorical", count_kernel(p, OP_CATEGORICAL),
+                     0);
+        expect_count(tag + "no softmax", count_kernel(p, OP_SOFTMAX), 0);
+        // The GLM normalizes each row's logits in its own order.
+        check_parity(tag + "rating scale", before, p, pts, 1e-12, true);
+      }
+      Prog s;
+      expect_count(tag + "strict keeps loop",
+                   vectorized(before, FpMode::Strict, &s), 0);
+      expect_count(tag + "strict categorical", count_kernel(s, OP_CATEGORICAL),
+                   1);
+      expect_count(tag + "strict has no rows", count_categorical_rows(s), 0);
+      expect_count(tag + "strict not fused",
+                   pass_fuse_categorical_glm(s.m, s.fn), 0);
+      check_parity(tag + "strict rating scale", before, s, pts);
     }
-    Prog s;
-    expect_count(tag + "strict keeps loop",
-                 vectorized(before, FpMode::Strict, &s), 0);
-    expect_count(tag + "strict categorical", count_kernel(s, OP_CATEGORICAL),
-                 1);
-    check_parity(tag + "strict rating scale", before, s, pts);
-  }
   {
-    // An outcome out of range on one trip keeps the loop, which throws.
+    // An outcome out of range on one trip: the rows call throws as the
+    // loop did, at the same row, and the GLM does not take the rows.
     const Prog before = rating_scale_program(n, persons, items, false, true);
     Prog p;
-    expect_count("bad outcome keeps loop",
-                 vectorized(before, FpMode::Default, &p), 0);
-    expect_count("bad outcome loop", count(p, OpKind::For), 1);
-    check_parity("bad outcome", before, p, pts);
+    expect_count("bad outcome vectorized",
+                 vectorized(before, FpMode::Default, &p), 1);
+    expect_count("bad outcome not fused", pass_fuse_categorical_glm(p.m, p.fn),
+                 0);
+    expect_count("bad outcome rows call", count_categorical_rows(p), 1);
+    check_parity("bad outcome", before, p, pts, 1e-13);
   }
+}
+
+// The rows that the mechanical passes make of a rating scale model, built
+// directly: n rows of K = m + 1 logits, row r the cumulative sum of
+// (0, q[r] - kappa), with q = theta[jj] .* alpha[ii] - beta[ii]. Each field
+// breaks one condition of pass_fuse_categorical_glm.
+struct RowsCase {
+  bool logit = false;
+  bool propto = false;
+  bool alias = false;       // the cumsum has a second reader
+  double head = 0.0;        // the first logit of each row
+  int bad_outcome = -1;     // an outcome to put in row n / 2
+  bool k_mismatch = false;  // the softmax groups rows of another width
+  bool nan_kappa = false;   // kappa is data, with a NaN element
+  bool unread = false;      // no TargetAdd reads the rows call
+  bool product = false;     // q = theta[jj] * alpha[1]
+  bool nan_theta = false;   // with product: theta is data, with a NaN
+};
+constexpr int kRowsN = 40, kRowsPersons = 9, kRowsItems = 3, kRowsM = 3;
+
+Prog rows_program(const RowsCase& c) {
+  const int n = kRowsN, m = kRowsM, k = m + 1;
+  std::vector<int32_t> jj, ii, rep, tile, cidx;
+  std::vector<double> ys;
+  for (int r = 0; r < n; ++r) {
+    jj.push_back((r * 7) % kRowsPersons);
+    ii.push_back((r * 2) % kRowsItems);
+    ys.push_back(1 + (r * 5) % k);
+    cidx.push_back(0);
+    for (int j = 0; j < m; ++j) {
+      rep.push_back(r);
+      tile.push_back(j);
+      cidx.push_back(1 + r * m + j);
+    }
+  }
+  if (c.bad_outcome >= 0) ys[n / 2] = c.bad_outcome;
+  std::vector<double> data;
+  if (c.nan_kappa) data = {0.5, kNaN, -0.25};
+  if (c.nan_theta)
+    for (int j = 0; j < kRowsPersons; ++j)
+      data.push_back(j == 4 ? kNaN : 0.1 * j);
+  return build(
+      [&](Builder& b) {
+        const ValueId theta = c.nan_theta ? b.data(Type::vec(kRowsPersons), 0)
+                                          : b.param(Type::vec(kRowsPersons));
+        const ValueId alpha = b.param(Type::vec(kRowsItems));
+        const ValueId beta = b.param(Type::vec(kRowsItems));
+        const ValueId kappa =
+            c.nan_kappa ? b.data(Type::vec(m), 0) : b.param(Type::vec(m));
+        const ValueId iv = b.constant_ivec(ii);
+        const ValueId thetas = b.gather(theta, b.constant_ivec(jj));
+        const ValueId q =
+            c.product
+                ? mul(b, thetas, b.extract(alpha, {i32(b, 1)}))
+                : b.binary(BinaryOp::Sub, mul(b, thetas, b.gather(alpha, iv)),
+                           b.gather(beta, iv));
+        const ValueId d =
+            b.binary(BinaryOp::Sub, b.gather(q, b.constant_ivec(rep)),
+                     b.gather(kappa, b.constant_ivec(tile)));
+        const ValueId rows =
+            b.gather(b.concat({b.constant(c.head), d}), b.constant_ivec(cidx));
+        KernelSite cs, sm, cat;
+        const uint8_t variant =
+            (uint8_t)(kCategoricalArgAutodiff | kCategoricalScalarOutcome |
+                      kCategoricalRows | (c.logit ? kCategoricalLogit : 0u) |
+                      (c.propto ? kCategoricalPropto : 0u));
+        const int sm_width = c.k_mismatch ? 2 : k;
+        if (!bind_kernel_site(OP_CUMSUM, 0, {n * k}, n * k, {n, k, 0}, nullptr,
+                              &cs) ||
+            !bind_kernel_site(OP_SOFTMAX, 0, {n * k}, n * k,
+                              {n * k / sm_width, sm_width, 0}, nullptr, &sm) ||
+            !bind_kernel_site(OP_CATEGORICAL, variant, {n, n * k}, 1, {},
+                              nullptr, &cat))
+          throw std::runtime_error("no categorical kernels");
+        cs.adjoint_mask = sm.adjoint_mask = 1;
+        cs.may_throw = sm.may_throw = false;
+        cat.adjoint_mask = 2;
+        const ValueId z =
+            b.call_kernel(b.add_site(cs), {rows}, {Type::vec(n * k)})[0];
+        ValueId arg = z;
+        if (!c.logit)
+          arg = b.call_kernel(b.add_site(sm), {z}, {Type::vec(n * k)})[0];
+        const ValueId lp = b.call_kernel(
+            b.add_site(cat), {b.constant_vec(ys), arg}, {Type::scalar()})[0];
+        if (!c.unread) b.target_add(lp);
+        if (c.alias) b.target_add(b.reduce(ReduceOp::Sum, z));
+      },
+      data);
+}
+
+// pass_fuse_categorical_glm on rows built directly: it takes the rows of a
+// rating scale model, with or without the softmax and with propto, and
+// declines when the cumsum has another reader, a row's first logit is not
+// 0, an outcome is out of range or not an integer, the softmax groups rows
+// of another width, the thresholds or a factor of q are data that is not
+// finite (the categorical call then raises its own error), or no TargetAdd
+// reads the rows call, which may throw and so stays. A factor of q that is
+// one element for every row moves into beta.
+void test_categorical_glm_rows() {
+  const int params = kRowsPersons + 2 * kRowsItems + kRowsM;
+  const std::vector<std::vector<double>> pts = rating_scale_points(params);
+  for (bool logit : {false, true})
+    for (bool propto : {false, true})
+      for (bool product : {false, true}) {
+        RowsCase c;
+        c.logit = logit;
+        c.propto = propto;
+        c.product = product;
+        const std::string tag = std::string(logit ? "logit" : "softmax") +
+                                (propto ? " propto " : " ") +
+                                (product ? "product " : "");
+        const Prog before = rows_program(c);
+        Prog p = before;
+        expect_count(tag + "rows fused", pass_fuse_categorical_glm(p.m, p.fn),
+                     1);
+        expect_count(tag + "glm",
+                     count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
+        expect_count(tag + "categorical removed",
+                     count_kernel(p, OP_CATEGORICAL), 0);
+        check_parity(tag + "rows glm", before, p, pts, 1e-12, true);
+      }
+  const auto declines = [&](const std::string& what, const RowsCase& c,
+                            int n_params) {
+    const Prog before = rows_program(c);
+    Prog p = before;
+    expect_count(what + " declined", pass_fuse_categorical_glm(p.m, p.fn), 0);
+    expect_count(what + " keeps categorical", count_kernel(p, OP_CATEGORICAL),
+                 1);
+    check_parity(what, before, p, rating_scale_points(n_params));
+  };
+  RowsCase c;
+  c.alias = true;
+  declines("aliased cumsum", c, params);
+  c = RowsCase{};
+  c.head = 0.5;
+  declines("nonzero head", c, params);
+  for (int y : {kRowsM + 2, 0}) {
+    c = RowsCase{};
+    c.bad_outcome = y;
+    declines("outcome " + std::to_string(y), c, params);
+  }
+  c = RowsCase{};
+  c.k_mismatch = true;
+  declines("width mismatch", c, params);
+  c = RowsCase{};
+  c.nan_kappa = true;
+  declines("nan threshold data", c, params - kRowsM);
+  c = RowsCase{};
+  c.unread = true;
+  declines("unread rows call", c, params);
+  c = RowsCase{};
+  c.product = true;
+  c.nan_theta = true;
+  declines("nan factor data", c, params - kRowsPersons);
 }
 
 // A chain of updates to one element in a loop body, as the unrolled
@@ -3624,6 +3833,7 @@ int main() {
       {"vectorize_unroll_rejected", test_vectorize_unroll_rejected},
       {"vectorize_mixture_loops", test_vectorize_mixture_loops},
       {"vectorize_rating_scale_loops", test_vectorize_rating_scale_loops},
+      {"categorical_glm_rows", test_categorical_glm_rows},
       {"store_forward_exact_chain", test_store_forward_exact_chain},
       {"reroll_add_chains", test_reroll_add_chains},
       {"full_pipeline_complex_model", test_full_pipeline_complex_model},

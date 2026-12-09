@@ -17,10 +17,12 @@
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/compile.hpp>
 #include <stanli/density_layout.hpp>
 #include "oplist.hpp"
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -28,9 +30,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1593,6 +1597,77 @@ void check_stanlir_pass() {
   }
 }
 
+// The rating scale and partial credit models of tests/fixtures, in the three
+// shapes that reach pass_fuse_categorical_glm: the rsm function in a rolled
+// loop (vectorize_loops batches its trips), the pcm function over segments
+// of different lengths (lowering unrolls the loop and pass_reroll_densities
+// batches the trips), and a loop over a linear predictor vectorized by hand.
+// Each prepared program computes its categorical terms with
+// categorical_logit_glm. Strict keeps the categorical calls; the log density
+// and the gradient of the two programs agree to rounding.
+int count_opcode(const ir::Module& m, uint32_t region, uint16_t opcode) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == ir::OpKind::CallKernel && m.sites[op.aux].opcode == opcode)
+      ++n;
+    for (int k = 0; k < op.n_regions; ++k)
+      n += count_opcode(m, op.first_region + (uint32_t)k, opcode);
+  }
+  return n;
+}
+int count_opcode(const ir::Module& m, uint16_t opcode) {
+  int n = 0;
+  for (const ir::Function& f : m.functions)
+    if (f.body != ir::kNone) n += count_opcode(m, f.body, opcode);
+  return n;
+}
+
+std::string slurp(const std::string& path) {
+  std::ifstream f(path);
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+void check_rating_scale_models() {
+  for (const char* name :
+       {"rating_scale_glm_loop", "rating_scale_glm_vectorized",
+        "partial_credit_glm_unrolled"}) {
+    const std::string tag = name;
+    const DataMap data =
+        DataMap::from_json_file("tests/fixtures/" + tag + ".json");
+    const std::string mir = slurp("tests/fixtures/" + tag + ".mir");
+    CompiledModel fused = compile_model(mir, data);
+    test_setenv("STANLI_STRICT", "1");
+    CompiledModel strict = compile_model(mir, data);
+    test_unsetenv("STANLI_STRICT");
+    const ir::Module& fm = *fused.program.program->module;
+    const ir::Module& sm = *strict.program.program->module;
+    expect_true(tag + " has categorical_logit_glm",
+                count_opcode(fm, OP_CATEGORICAL_LOGIT_GLM_LPMF) > 0);
+    expect_true(tag + " has no categorical",
+                count_opcode(fm, OP_CATEGORICAL) == 0);
+    expect_true(tag + " strict has no categorical_logit_glm",
+                count_opcode(sm, OP_CATEGORICAL_LOGIT_GLM_LPMF) == 0);
+    expect_true(tag + " strict has categorical",
+                count_opcode(sm, OP_CATEGORICAL) > 0);
+    Executor fx(std::move(fused.program)), sx(std::move(strict.program));
+    const int64_t n = fx.n_params();
+    expect_true(tag + " same parameters", sx.n_params() == n);
+    std::vector<double> fg((size_t)n), sg((size_t)n);
+    for (int64_t k = 0; k < n; ++k)
+      fx.params_data()[k] = sx.params_data()[k] = 0.4 * std::sin(1.7 * k);
+    const double flp = fx.gradient(fg.data()), slp = sx.gradient(sg.data());
+    expect_true(tag + " lp", std::fabs(flp - slp) <= 1e-12 * std::fabs(slp));
+    double scale = 0, worst = 0;
+    for (int64_t k = 0; k < n; ++k) scale = std::max(scale, std::fabs(sg[k]));
+    for (int64_t k = 0; k < n; ++k)
+      worst = std::max(worst, std::fabs(fg[k] - sg[k]));
+    expect_true(tag + " gradient", worst <= 1e-12 * scale);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1604,6 +1679,7 @@ int main() {
   check_vectorize();
   check_stanlir_pass();
   irglm::check_vectorize_then_fuse();
+  check_rating_scale_models();
   std::printf("%d cases\n", cases_run);
   print_ulp_stats();
   return finish("test_stanlir_fuse_glm");
