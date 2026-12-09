@@ -11,9 +11,9 @@ the project run in CI on every push, on every platform.
 The primary references were generated on macOS arm64 with Apple's libm.
 Other platforms' libm implementations round transcendentals differently,
 so the cross-platform gate is deliberately looser than the 1e-10 the
-generating rig holds itself to: 1e-9 relative. On the platform that
-recorded a reference, the ULP gate (TESTING.md, "The rule") also holds every
-value to it. Every bug class that has actually reached the
+generating rig holds itself to: 1e-9 relative. A value whose 80-digit
+true value tests/ulp_ledger.json stores is also held to that (TESTING.md,
+"The default tier"). Every bug class that has actually reached the
 corpus (silent in-place corruption at 1.7e+05 relative, quadratic
 recompute, dropped tape links) sits many orders of magnitude above it,
 and honest cross-libm drift sits well below.
@@ -73,28 +73,6 @@ def _hp_module(name):
 
 hp_metrics = _hp_module("metrics")
 hp_contract = _hp_module("contract")
-
-TIER_STRICT = "strict"
-TIER_DEFAULT = "default"
-TIER_FAST = "fast"
-
-
-def resolve_tier(strict_flag=False, fast_math=False, env=None):
-    """Return the active numerical tier (TESTING.md, 'Three tiers').
-
-    strict_flag (--strict) or STANLI_STRICT=1 selects the strict tier (CmdStan
-    evaluation order, 10-ULP ledger). --fast-math selects the fast tier.
-    Otherwise the default tier applies (Pro-FMA / Cranelift JIT, judged under
-    tools/hp/contract.py with k=20, kappa_max=2^19).
-    """
-    if strict_flag and fast_math:
-        raise ValueError("--strict and --fast-math are separate modes")
-    if fast_math:
-        return TIER_FAST
-    active_env = os.environ if env is None else env
-    if strict_flag or active_env.get("STANLI_STRICT") == "1":
-        return TIER_STRICT
-    return TIER_DEFAULT
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 N_SAMPLER_COLS = 7
@@ -187,7 +165,7 @@ NONFINITE_GRAD_OK = {}
 # machine precision. Moving the GP covariates by one ulp on arm64 moves the
 # latent-GP gradients at point 2 by 1.9e-7 and 4.7e-8 relative. stanli
 # matches the arm64 recording to 4.4e-16 on arm64, and the Linux x86-64
-# recording within the ULP gate there.
+# recording within 10 ULP there.
 ILL_CONDITIONED = {
     "i320_gp_expquad": "cholesky_decompose of a jittered exp-quad "
                        "covariance whose smallest pivot is 3.7e-12",
@@ -280,7 +258,7 @@ def floored_outputs(model, pt, default):
 
 
 # The brms fixtures. Each platform in PLATFORM_REFS has its own CmdStan
-# recording of every one of them, so the ULP gate holds them there too.
+# recording of every one of them.
 BRMS_FIXTURES = frozenset(source.stem
                           for source in (REPO / "tests" / "brms").glob("*.stan"))
 PLATFORM_REFS = {
@@ -416,24 +394,6 @@ def recording_platform(ref):
     return f"Darwin {match[1]}" if match else name
 
 
-def ulp_gated(model, ref, target_platform, everywhere=False):
-    """Whether the ULP gate holds this model to its CmdStan reference.
-
-    It does on the platform that recorded the reference, and on every
-    platform for a corpus that says so (Corpus.ulp_everywhere). A sparse
-    platform reference (SPARSE_PLATFORM_REFS) leaves the gates as they were
-    and does not turn the ULP gate on.
-    """
-    sparse = SPARSE_PLATFORM_REFS.get(target_platform, ((), (), ()))[2]
-    return everywhere or (model not in sparse
-                          and recording_platform(ref) == target_platform)
-
-
-def gated_models(refs, target_platform, everywhere=False):
-    return {model for model, ref in refs.items()
-            if ulp_gated(model, ref, target_platform, everywhere)}
-
-
 def default_check_bin():
     """The stanli_check to use when the caller names none.
 
@@ -500,26 +460,16 @@ def pair_dev(a, b, floor=1.0):
     return (abs(a - b) / scale, ulp_distance(a, b))
 
 
-# The ULP gate (TESTING.md, "The rule"). Every value is held to
-# DEFAULT_ULP_BOUND, counted by scaled_ulp, unless the ledger lists a
-# larger bound measured for that model, output and platform. It applies
-# where ulp_gated says, as well as the scaled-error gate. A value with a
-# stored true value is held to that instead (truth_gate, below).
+# The ledger of true values (TESTING.md, "True values"). A value with a
+# stored true value is held to it (default_truth_gate, below).
 ULP_LEDGER_PATH = REPO / "tests" / "ulp_ledger.json"
 ULP_LEDGER_SCHEMA = 3
-# Each entry's "closer" says which engine is closer to the high-precision
-# value of that output: "stanli" (a tie counts as stanli), "cmdstan" (stanli
-# is farther), or "unknown" (no usable reference, one more than 1e6 scaled
-# ULP from both engines, or not measured).
-CLOSER = ("stanli", "cmdstan", "unknown")
+# The bound in scaled ULP that a true value allows when its entry's own
+# bound is smaller.
 DEFAULT_ULP_BOUND = 10
 # A replay that measures no more than this fraction of a ledger bound says
 # that the bound can be tightened.
 ULP_TIGHTEN_FRACTION = 0.5
-# --update-ulp-ledger lists values over the default one by one, unless one
-# output kind of a model has more of them than this; then one entry covers
-# the kind.
-LEDGER_VALUE_ENTRIES_MAX = 8
 
 
 def scaled_ulp(a, b, scale):
@@ -559,79 +509,14 @@ def entry_kind(label):
     return label if label in KIND_ENTRIES else output_kind(label)
 
 
-def entry_measured(label, entries, measured):
-    """The worst measurement that the ledger entry `label` covers."""
-    if label in KIND_ENTRIES:
-        return max([u for name, u in measured.items()
-                    if output_kind(name) == label and name not in entries]
-                   or [0])
-    return measured.get(label, 0)
-
-
-def density_ulps(rv, gv):
-    """{label: scaled ULP} for one point's lp and gradient.
-
-    lp is scored on its own magnitude, every gradient entry against the
-    largest finite CmdStan gradient entry.
-    """
-    scale = max([abs(x) for x in rv[1:] if math.isfinite(x)] or [0.0])
-    out = {}
-    for i, (a, b) in enumerate(zip(rv, gv)):
-        ulps = scaled_ulp(a, b, abs(a) if i == 0 else scale)
-        if ulps:
-            out["lp" if i == 0 else f"grad[{i}]"] = ulps
-    return out
-
-
-def write_array_ulps(names, wref, wgot):
-    """{"wa COLUMN": scaled ULP} for one write_array row. Each value is
-    scored on the magnitude of its CmdStan value, as lp is. Against a
-    CmdStan value of exactly 0 that counts the doubles between the two."""
-    out = {}
-    for name, a, b in zip(names, wref, wgot):
-        ulps = scaled_ulp(a, b, abs(a))
-        if ulps:
-            out[f"wa {name}"] = ulps
-    return out
-
-
-def ulp_bound(entries, label):
-    """(bound, reason) for one value: its own ledger entry, else its
-    output kind's, else the default."""
-    entry = entries.get(label)
-    if entry is None and output_kind(label) in KIND_ENTRIES:
-        entry = entries.get(output_kind(label))
-    if entry is None:
-        return DEFAULT_ULP_BOUND, "default"
-    return entry["bound"], entry["reason"]
-
-
-# One value that fails the ULP gate or the true-value gate. status is
-# "ULP_GATE" or "TRUTH_GATE", ulps the measured distance, entry the label of
-# the ledger entry that holds the value, and line the whole report of it.
+# One value that fails a gate. status is "TRUTH_GATE" for a value too far
+# from its true value and "ULP_GATE" for one too far from a value computed
+# from the model's outputs (INDEPENDENT_VALUES), ulps the measured distance,
+# entry the label of the entry that holds the value, and line the whole
+# report of it.
 GateFailure = collections.namedtuple("GateFailure", "status ulps entry line")
 # A failing model lists at most this many of its failing values.
 GATE_FAILURES_SHOWN = 50
-
-
-def ulp_gate(entries, ulps, point, values=None, skip=()):
-    """A GateFailure for every value over its bound. The values in `skip`
-    have a true value, and truth_gate holds them instead."""
-    failed = []
-    for label, ulps_here in ulps.items():
-        if label in skip:
-            continue
-        bound, reason = ulp_bound(entries, label)
-        if ulps_here > bound:
-            shown = ""
-            if values and label in values:
-                shown = f" (stanli {values[label][1]!r}, CmdStan {values[label][0]!r})"
-            entry = label if label in entries else output_kind(label)
-            failed.append(GateFailure(
-                "ULP_GATE", ulps_here, entry,
-                f"point {point}: {label}{shown} is {ulps_here} scaled ULP "
-                f"from CmdStan, allowed {bound} ({reason})"))
-    return failed
 
 
 def gate_status(failures):
@@ -651,7 +536,7 @@ def gate_detail(failures):
     if len(failures) > len(lines):
         largest = {}
         for f in failures:
-            key = (f.entry, "CmdStan" if f.status == "ULP_GATE"
+            key = (f.entry, "the computed value" if f.status == "ULP_GATE"
                    else "the true value")
             largest[key] = max(largest.get(key, 0), f.ulps)
         lines.append(f"{len(failures) - len(lines)} more failing values are "
@@ -661,22 +546,21 @@ def gate_detail(failures):
     return "\n    ".join(lines)
 
 
-# True values (TESTING.md, "The rule"). The ledger's "true_values" maps
-# corpus -> model -> entry label -> {bound, method, platform, points}. They
-# do not depend on the platform, so they sit outside "platforms". `points`
-# maps each point to {value label: {"value": the 80-digit value as a decimal
-# string, "scale": the scale of its scaled ULP}}. An entry for one value has
-# one label per point. A kind entry ("grad" or "wa") lists the values that it
-# covered when it was measured. `bound` is the largest distance of stanli
-# from the true value over the points, measured on `platform`. `method` is
-# "fd" for a gradient entry (a full finite-difference gradient) and "direct"
-# for lp and outputs.
+# True values (TESTING.md, "True values"). The ledger's "true_values" maps
+# corpus -> model -> entry label -> {bound, method, platform, points}.
+# `points` maps each point to {value label: {"value": the 80-digit value as
+# a decimal string, "scale": the scale of its scaled ULP}}. An entry for one
+# value has one label per point. A kind entry ("grad" or "wa") lists the
+# values that it covered when it was measured. `bound` is the largest
+# distance of stanli from the true value over the points, measured on
+# `platform`. `method` is "fd" for a gradient entry (a full
+# finite-difference gradient) and "direct" for lp and outputs.
 #
-# A value with a true value is held to within max(bound, DEFAULT_ULP_BOUND)
-# scaled ULP of it on every platform, and not to CmdStan in ULP. It also
-# passes when it is within DEFAULT_ULP_BOUND of CmdStan, or no farther from
-# the true value than CmdStan is (truth_gate). It keeps
-# the 1e-9 check against CmdStan unless truth_excused excuses it. tools/hp/ledger_accuracy.py --write-true-values writes the entries.
+# A value with a true value is held to the default contract
+# (tools/hp/contract.py), or to within max(bound, DEFAULT_ULP_BOUND) scaled
+# ULP of it on every platform (default_truth_gate). It keeps the 1e-9 check
+# against CmdStan unless truth_excused excuses it.
+# tools/hp/ledger_accuracy.py --write-true-values writes the entries.
 #
 # An entry may also have "platform_bounds": {platform: bound}, for a
 # platform whose libm puts stanli farther from the true value than
@@ -696,33 +580,9 @@ def truth_ulps(x, value, scale):
     return hp_metrics.ulps_from_truth(x, hp_metrics.exact(value), scale)
 
 
-def no_farther_than_cmdstan(x, c, value):
-    """True when stanli's x is at least as close to the stored true value
-    (a decimal string) as CmdStan's c is, compared exactly. Both values
-    must be finite, so a NaN or an infinity never passes this way."""
-    if not (math.isfinite(x) and math.isfinite(c)):
-        return False
-    t = hp_metrics.exact(value)
-    if t is None:
-        return False
-    return abs(Fraction(x) - t) <= abs(Fraction(c) - t)
-
-
 def truth_section(ledger, corpus):
     """{model: {entry label: true-value entry}} for one corpus."""
     return ledger.get("true_values", {}).get(corpus, {})
-
-
-def truth_labels(truth, point=None):
-    """The value labels that one model's true values cover at `point`, or
-    at any point, with the entry labels. These values are held to the true
-    value and not to CmdStan."""
-    labels = set(truth or {}) if point is None else set()
-    for entry in (truth or {}).values():
-        for at, values in entry["points"].items():
-            if point is None or at == str(point):
-                labels.update(values)
-    return labels
 
 
 def truth_bound(entry, platform=None):
@@ -731,84 +591,25 @@ def truth_bound(entry, platform=None):
     return own if own is not None else max(entry["bound"], DEFAULT_ULP_BOUND)
 
 
-def truth_bound_source(label, entry, platform):
-    """Where truth_bound(entry, platform) comes from, for a failure line."""
-    if platform in entry.get("platform_bounds", {}):
-        return (f"the bound of {label} on {platform} is "
-                f"{entry['platform_bounds'][platform]}")
-    return (f"the bound of {label} is {entry['bound']}, measured on "
-            f"{entry['platform']}")
-
-
-def truth_gate(truth, point, got, measured=None, platform=None,
-               cmdstan_ulps=None, cmdstan_values=None):
-    """A GateFailure for every value at `point` that is farther from its
-    true value than its entry allows on `platform`, or that stanli gave no
-    value for.
-
-    got maps value labels to stanli's values. measured, when given, keeps
-    the largest distance seen for each entry label.
-
-    cmdstan_ulps, when given, maps value labels to their scaled ULP from
-    CmdStan (density_ulps or write_array_ulps; a label that is missing is 0
-    ULP from it). A value within DEFAULT_ULP_BOUND of CmdStan passes
-    whatever its distance from the true value is, because the strict tier
-    accepts it (TESTING.md, "True values"). It is not counted in measured,
-    so --truth-bounds-from never raises a bound for it. Without
-    cmdstan_ulps, every value is held to its true value.
-
-    cmdstan_values, when given, maps value labels to CmdStan's values. The
-    true value is the primary reference: a value that is farther from it
-    than its bound still passes when it is no farther from it than
-    CmdStan's value is (|stanli - t| <= |CmdStan - t|, both finite), so a
-    replay does not fail because an earlier stanli build was closer to the
-    true value, or because CmdStan is far from it. Such a value is not
-    counted in measured either. A label without a CmdStan value is held to
-    the bound alone.
-    """
-    failed = []
-    for label, entry in sorted((truth or {}).items()):
-        allowed = truth_bound(entry, platform)
-        for name, stored in sorted(entry["points"].get(str(point), {}).items()):
-            if name not in got:
-                failed.append(GateFailure(
-                    "TRUTH_GATE", math.inf, label,
-                    f"point {point}: {name} has a true value and stanli gave "
-                    f"no value for it, allowed {allowed}"))
-                continue
-            if (cmdstan_ulps is not None
-                    and cmdstan_ulps.get(name, 0) <= DEFAULT_ULP_BOUND):
-                continue
-            x = got[name]
-            ulps = truth_ulps(x, stored["value"], stored["scale"])
-            c = (cmdstan_values or {}).get(name)
-            if (ulps > allowed and c is not None
-                    and no_farther_than_cmdstan(x, c, stored["value"])):
-                continue
-            if measured is not None:
-                measured[label] = max(measured.get(label, 0.0), ulps)
-            if ulps > allowed:
-                failed.append(GateFailure(
-                    "TRUTH_GATE", ulps, label,
-                    f"point {point}: {name} (stanli {x!r}, true value "
-                    f"{stored['value'][:22]}) is {ulps:.1f} scaled ULP "
-                    f"from the true value, allowed {allowed} "
-                    f"({truth_bound_source(label, entry, platform)})"))
-    return failed
-
-
 def default_truth_gate(truth, point, got, measured=None, platform=None,
                        cmdstan_values=None):
-    """Default-tier true-value gate (TESTING.md, 'The default tier', PR #752).
+    """A GateFailure for every value at `point` that fails the default
+    contract (TESTING.md, "The default tier") and is farther from its true
+    value than its entry allows on `platform`, or that stanli gave no value
+    for.
 
     Scores every value with an 80-digit truth entry under tools/hp/contract.py:
         |y - t| <= max(K * U * S, |c - t|)   or   |y - c| <= 10 * ulp(c)
         S = max(|t|, min(A, KAPPA_CAP * B), F),   B = max(|t|, F)
     with K = 20, U = 2^-53, KAPPA_CAP = 2^19, floor F = stored['scale'] for
-    gradient entries and 0 for lp/outputs. Also nests the strict ledger's
-    measured truth_bound(entry, platform) so the default tier never fails a
-    value accepted by the strict tier (e.g. method-error or platform libm
-    bounds).
+    gradient entries and 0 for lp/outputs. A value that fails the contract
+    still passes within truth_bound(entry, platform), the ledger's measured
+    bound (method error, or a platform's libm).
+
+    got maps value labels to stanli's values, and cmdstan_values to
+    CmdStan's. measured, when given, keeps for each entry label the largest
+    distance of a value that the contract does not pass, so that the
+    TRUTH_MEASURED lines name only the values that need the bound.
     """
     failed = []
     for label, entry in sorted((truth or {}).items()):
@@ -822,8 +623,6 @@ def default_truth_gate(truth, point, got, measured=None, platform=None,
                 continue
             x = got[name]
             ulps = truth_ulps(x, stored["value"], stored["scale"])
-            if measured is not None:
-                measured[label] = max(measured.get(label, 0.0), ulps)
             floor = float(stored["scale"]) if output_kind(name) == "grad" else 0.0
             A = float(stored.get("A", 0.0))
             c = cmdstan_values.get(name) if cmdstan_values is not None else None
@@ -831,6 +630,8 @@ def default_truth_gate(truth, point, got, measured=None, platform=None,
                                     cmdstan=c)
             if res["verdict"] in ("pass", "cmdstan"):
                 continue
+            if measured is not None:
+                measured[label] = max(measured.get(label, 0.0), ulps)
             if ulps <= allowed:
                 continue
             detail = (f"ratio {res['ratio']:.1f} > k={hp_contract.K}"
@@ -842,22 +643,21 @@ def default_truth_gate(truth, point, got, measured=None, platform=None,
                 "TRUTH_GATE", ulps, label,
                 f"point {point}: {name} (stanli {x!r}, true value "
                 f"{stored['value'][:22]}) failed default contract ({detail}; "
-                f"{ulps:.1f} scaled ULP from true value, strict bound "
+                f"{ulps:.1f} scaled ULP from true value, ledger bound "
                 f"{allowed})"))
     return failed
 
 
-def truth_excused(truth, point, got, platform=None, default_tier=False,
-                  cmdstan_values=None):
+def truth_excused(truth, point, got, platform=None, cmdstan_values=None):
     """{value label: distance from its true value} for the values at
     `point` that may miss the 1e-9 limit against CmdStan.
 
-    In strict mode, a value may when its own entry (not a kind entry) stores
-    its true value, the entry's bound on `platform` is at most
-    DEFAULT_ULP_BOUND, and stanli is within that bound of the true value here.
-    In default mode, a value with its own true-value entry is also excused when
-    it passes the default contract against the true value (within k=20 * U * S,
-    or strictly closer to the true value than CmdStan).
+    A value may when its own entry (not a kind entry) stores its true value
+    and either the entry's bound on `platform` is at most DEFAULT_ULP_BOUND
+    and stanli is within that bound of the true value here, or the value
+    passes the default contract against the true value: within k=20 * U * S
+    of it, or no farther from it than CmdStan is. A value that the contract
+    passes only because it is within 10 ULP of CmdStan is not excused.
     """
     out = {}
     for label, entry in (truth or {}).items():
@@ -868,19 +668,19 @@ def truth_excused(truth, point, got, platform=None, default_tier=False,
         ulps = truth_ulps(got[label], stored["value"], stored["scale"])
         if allowed <= DEFAULT_ULP_BOUND and ulps <= allowed:
             out[label] = ulps
-        elif default_tier:
-            floor = (float(stored["scale"]) if output_kind(label) == "grad"
-                     else 0.0)
-            A = float(stored.get("A", 0.0))
-            c = cmdstan_values.get(label) if cmdstan_values is not None else None
-            res = hp_contract.check(got[label], stored["value"], A=A,
-                                    floor=floor, cmdstan=c)
-            if res["verdict"] == "pass" or (
-                    res["verdict"] == "cmdstan"
-                    and res.get("reason") != "strict"
-                    and "cmdstan_err" in res
-                    and res["err"] <= res["cmdstan_err"]):
-                out[label] = ulps
+            continue
+        floor = (float(stored["scale"]) if output_kind(label) == "grad"
+                 else 0.0)
+        A = float(stored.get("A", 0.0))
+        c = cmdstan_values.get(label) if cmdstan_values is not None else None
+        res = hp_contract.check(got[label], stored["value"], A=A,
+                                floor=floor, cmdstan=c)
+        if res["verdict"] == "pass" or (
+                res["verdict"] == "cmdstan"
+                and res.get("reason") != "cmdstan_ulps"
+                and "cmdstan_err" in res
+                and res["err"] <= res["cmdstan_err"]):
+            out[label] = ulps
     return out
 
 
@@ -999,50 +799,15 @@ def load_ulp_ledger(path=ULP_LEDGER_PATH):
         raise SystemExit(f"{path} has keys other than schema, platforms and "
                          f"true_values")
     ledger.setdefault("true_values", {})
-    for platform_name, corpora in ledger["platforms"].items():
-        for corpus, models in corpora.items():
-            for model, entries in models.items():
-                for label, entry in entries.items():
-                    if not (isinstance(entry.get("bound"), int)
-                            and entry["bound"] > DEFAULT_ULP_BOUND
-                            and entry.get("reason")
-                            and entry.get("closer") in CLOSER):
-                        raise SystemExit(
-                            f"{path}: {platform_name} {corpus} {model} {label} "
-                            f"needs an integer bound over {DEFAULT_ULP_BOUND}, "
-                            f"a reason and a closer of {', '.join(CLOSER)}")
     problems = truth_problems(ledger)
     if problems:
         raise SystemExit(f"{path}: " + "; ".join(problems[:5]))
     return ledger
 
 
-def ulp_section(ledger, target_platform, corpus):
-    """{model: entries} for this platform and corpus. A platform or corpus
-    with no section has no exceptions."""
-    return ledger["platforms"].get(target_platform, {}).get(corpus, {})
-
-
-def keep_larger_bounds(target_platform, old, new):
-    """A model's entries `new` after a run, with every entry of `old` that is
-    larger or that `new` lacks, on a platform with compiler-specific
-    references (COMPILER_REFS). An entry there must hold for every compiler,
-    and one run sees only one of them."""
-    if all(platform != target_platform for platform, _ in COMPILER_REFS):
-        return new
-    merged = {label: dict(entry) for label, entry in old.items()}
-    for label, entry in new.items():
-        if label not in merged or entry["bound"] > merged[label]["bound"]:
-            merged[label] = entry
-    return merged
-
-
-def ledger_notes(model, entries, measured, truth=None, truth_measured=None):
-    """Notes for ledger entries that this replay beats by a wide margin.
-
-    An entry with true values gets a note only for its distance from the
-    true value, and only when its bound is over the default.
-    """
+def truth_notes(model, truth, truth_measured):
+    """Notes for true-value entries whose bound is over the default and
+    that this replay beats by a wide margin."""
     notes = []
     for label, entry in sorted((truth or {}).items()):
         got = (truth_measured or {}).get(label)
@@ -1050,228 +815,22 @@ def ledger_notes(model, entries, measured, truth=None, truth_measured=None):
                 and got <= entry["bound"] * ULP_TIGHTEN_FRACTION:
             notes.append(f"TRUE VALUE {model} {label}: measured {got:.1f} "
                          f"from the true value, recorded bound "
-                         f"{entry['bound']}; rerun with --update-ulp-ledger "
-                         f"on {entry['platform']} to lower it")
-    for label, entry in sorted(entries.items()):
-        if label in (truth or {}):
-            continue
-        got = entry_measured(label, entries, measured)
-        if got <= entry["bound"] * ULP_TIGHTEN_FRACTION:
-            notes.append(f"ULP LEDGER {model} {label}: measured {got}, "
-                         f"recorded bound {entry['bound']}; rerun with "
-                         f"--update-ulp-ledger to tighten it")
+                         f"{entry['bound']}; rerun tools/hp/ledger_accuracy.py "
+                         f"--write-true-values on {entry['platform']} to "
+                         f"lower it")
     return notes
 
 
-def updated_entries(old, measured, truth=frozenset()):
-    """The ledger entries for one model after a replay that passed.
-
-    Entries keep their reason and closer and can only go down: to the new
-    measurement, or away once it is within the default. A value over its
-    bound, or over the default with no entry, is an error: the gate fails
-    it before this runs.
-
-    truth is truth_labels() of the model. The gate does not hold those
-    values to CmdStan, so their entries stay as they are.
-    """
-    new = {label: dict(entry) for label, entry in old.items() if label in truth}
-    measured = {label: got for label, got in measured.items()
-                if label not in truth}
-    for label, got in measured.items():
-        if got > ulp_bound(old, label)[0]:
-            raise ValueError(f"{label} measured {got} over its bound")
-    for label, entry in old.items():
-        if label in truth:
-            continue
-        got = entry_measured(label, old, measured)
-        if got > DEFAULT_ULP_BOUND:
-            new[label] = {"bound": int(got), "reason": entry["reason"],
-                          "closer": entry["closer"]}
-    return new
-
-
-def uncovered_bounds(measured, per_value=frozenset()):
-    """{label: (bound, count note)} for the values over the default: one per
-    value, or one per output kind when a kind has more than
-    LEDGER_VALUE_ENTRIES_MAX of them and is not in per_value."""
-    over = collections.defaultdict(dict)
-    for label, got in measured.items():
-        if got > DEFAULT_ULP_BOUND:
-            over[output_kind(label)][label] = got
-    bounds = {}
-    for kind, values in over.items():
-        if len(values) > LEDGER_VALUE_ENTRIES_MAX and kind not in per_value:
-            bounds[kind] = (int(max(values.values())),
-                            f"; {len(values)} {kind} values over "
-                            f"{DEFAULT_ULP_BOUND}")
-        else:
-            bounds.update((label, (int(got), "")) for label, got in values.items())
-    return bounds
-
-
-# --add-ulp-entries gives a model new ledger entries, with the reasons that
-# a person wrote. It is separate from --update-ulp-ledger, which only lowers
-# bounds, because the ledger cannot tell a new model, or a value that moved
-# for a known reason, from a regression: only the person who names the
-# model can.
-def first_entries(measured, reasons, target_platform, old=None,
-                  truth=frozenset()):
-    """(entries, problems) for a model named in the --add-ulp-entries file.
-
-    reasons maps labels that the replay measured over the default to why:
-    a reason string, or {"reason": str, "closer": one of CLOSER}; a string
-    means closer "unknown". A reason for a single value keeps its kind's
-    values in entries of their own, past LEDGER_VALUE_ENTRIES_MAX. Every such label needs a reason, unless `old`
-    (the model's current entries) has an entry for that label that the
-    measurement is within: that entry keeps its reason and closer, at the
-    measured bound. A label with neither, or a reason for a label within
-    the default, is a problem, and nothing may be written.
-
-    truth is truth_labels() of the model. Those values are held to their
-    true values, so their entries in `old` are kept as they are, and they
-    need no reason.
-    """
-    old = old or {}
-    given = {label: why if isinstance(why, dict)
-             else {"reason": why, "closer": "unknown"}
-             for label, why in reasons.items()}
-    # Reasons that name single values of a kind ask for an entry per value
-    # however many there are, so that each can store a true value.
-    per_value = {output_kind(label) for label in given
-                 if output_kind(label) != label}
-    bounds = uncovered_bounds({label: got for label, got in measured.items()
-                               if label not in truth}, per_value)
-    kept = {label: {"bound": bound, "reason": old[label]["reason"],
-                    "closer": old[label]["closer"]}
-            for label, (bound, _) in bounds.items()
-            if label not in reasons and label in old
-            and bound <= old[label]["bound"]}
-    kept.update({label: dict(entry) for label, entry in old.items()
-                 if label in truth})
-    problems = [f"{label} measured {bounds[label][0]} needs a reason"
-                for label in sorted(set(bounds) - set(reasons) - set(kept))]
-    problems += [f"{label} has a reason but is within {DEFAULT_ULP_BOUND}"
-                 for label in sorted(set(reasons) - set(bounds))]
-    entries = {label: {"bound": bound,
-                       "reason": f"measured on {target_platform}; "
-                                 f"{given[label]['reason']}{count}",
-                       "closer": given[label]["closer"]}
-               for label, (bound, count) in bounds.items() if label in given}
-    return {**kept, **entries}, problems
-
-
-def first_entry_models(reasons, models, gated):
-    """Why the models named for first entries cannot have them, if any.
-    gated is the set of models that the ULP gate holds on this platform."""
-    return [f"{model} is not in this replay" if model not in models
-            else f"{model} is not under the ULP gate here: its reference was "
-                 f"recorded on another platform"
-            for model in sorted(reasons) if model not in gated]
-
-
-def first_entry_reason(why):
-    """Whether `why` is a reason string or {"reason": str, "closer": ...}."""
-    if isinstance(why, dict):
-        if set(why) != {"reason", "closer"} or why["closer"] not in CLOSER:
-            return False
-        why = why["reason"]
-    return isinstance(why, str) and bool(why)
-
-
-def load_first_entry_reasons(path):
-    """{model: {label: reason or {"reason", "closer"}}} from the
-    --add-ulp-entries file."""
-    reasons = json.loads(pathlib.Path(path).read_text())
-    if not (isinstance(reasons, dict) and all(
-            isinstance(labels, dict)
-            and all(map(first_entry_reason, labels.values()))
-            for labels in reasons.values())):
-        raise SystemExit(
-            f"{path} must map each model to {{label: reason}}, where a "
-            f"reason is a string or {{\"reason\": string, \"closer\": "
-            f"one of {', '.join(CLOSER)}}}")
-    return reasons
-
-
-def add_first_entries(ledger, target_platform, corpus, measured, reasons,
-                      path=ULP_LEDGER_PATH):
-    """Replace the entries of the models in `reasons`, or write nothing.
-
-    Returns the problems that stopped the write, if any.
-    """
-    section = ledger["platforms"].setdefault(target_platform, {}).setdefault(
-        corpus, {})
-    truth = truth_section(ledger, corpus)
-    problems, added = [], {}
-    for model, labels in sorted(reasons.items()):
-        entries, bad = first_entries(measured.get(model, {}), labels,
-                                     target_platform, section.get(model),
-                                     truth_labels(truth.get(model)))
-        problems += [f"{model}: {problem}" for problem in bad]
-        entries = keep_larger_bounds(target_platform, section.get(model, {}),
-                                     entries)
-        added[model] = dict(sorted(entries.items()))
-    if problems:
-        return problems
-    section.update({model: entries for model, entries in added.items()
-                    if entries})
-    for model in [model for model, entries in added.items() if not entries]:
-        section.pop(model, None)
-    ledger["platforms"][target_platform][corpus] = dict(sorted(section.items()))
-    path.write_text(json.dumps(ledger, indent=1, sort_keys=True) + "\n")
-    return []
-
-
-def write_ulp_ledger(ledger, target_platform, corpus, measured, ran,
-                     path=ULP_LEDGER_PATH, truth_measured=None):
-    """Ratchet this platform's section for the models that ran, which are
-    the models that the ULP gate holds here.
-
-    measured is {model: {label: worst scaled ULP over the points}}.
-    truth_measured is {model: {entry label: worst distance from the true
-    value}}. A true-value bound can only go down, and only on the platform
-    that measured it.
-    """
-    section = ledger["platforms"].setdefault(target_platform, {}).setdefault(
-        corpus, {})
-    truth = truth_section(ledger, corpus)
-    for model in ran:
-        for label, entry in truth.get(model, {}).items():
-            got = (truth_measured or {}).get(model, {}).get(label)
-            if got is not None and entry["platform"] == target_platform:
-                entry["bound"] = min(entry["bound"], math.ceil(got))
-        old = section.get(model, {})
-        entries = keep_larger_bounds(
-            target_platform, old,
-            updated_entries(old, measured.get(model, {}),
-                            truth_labels(truth.get(model))))
-        if entries:
-            section[model] = dict(sorted(entries.items()))
-        else:
-            section.pop(model, None)
-    ledger["platforms"][target_platform][corpus] = dict(sorted(section.items()))
-    path.write_text(json.dumps(ledger, indent=1, sort_keys=True) + "\n")
-
-
-def record_ulps(measured, ulps):
-    if measured is not None:
-        for label, got in ulps.items():
-            measured[label] = max(measured.get(label, 0), got)
-
-
-def run_check(cmd, timeout=None, strict_env=False):
+def run_check(cmd, timeout=None):
     """(process, CheckStatus) for one stanli_check run.
 
     The status file holds what the run found out beyond the values on
-    stdout; see tools/check_status.py. When strict_env is True, ensures
-    STANLI_STRICT=1 is set in the child process environment.
+    stdout; see tools/check_status.py.
     """
     fd, path = tempfile.mkstemp(prefix="stanli_status_", suffix=".jsonl")
     os.close(fd)
     kwargs = {"capture_output": True, "text": True, "cwd": REPO,
               "timeout": timeout}
-    if strict_env and os.environ.get("STANLI_STRICT") != "1":
-        kwargs["env"] = {**os.environ, "STANLI_STRICT": "1"}
     try:
         proc = subprocess.run([str(a) for a in cmd] + ["--status-json", path],
                               **kwargs)
@@ -1439,7 +998,7 @@ def fail_detail(proc, got):
 
 
 def probe_point(model, stan, dj, check_bin, point, timeout,
-                fast_math=False, opts=None, strict_env=False):
+                fast_math=False, opts=None):
     """Evaluate a point with no recorded reference. (status, detail).
 
     No CmdStan values means no parity check, so the bar here is only what
@@ -1480,8 +1039,6 @@ def probe_point(model, stan, dj, check_bin, point, timeout,
     """
     kwargs = {"capture_output": True, "text": True, "cwd": REPO,
               "timeout": timeout}
-    if strict_env and os.environ.get("STANLI_STRICT") != "1":
-        kwargs["env"] = {**os.environ, "STANLI_STRICT": "1"}
     try:
         proc = subprocess.run(
             [str(check_bin), str(stan), str(dj), "--point", str(point)]
@@ -1575,31 +1132,30 @@ def density_interpreted(status):
 
 
 def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
-                strict=False, fast_math=False, opts=None, ulp_entries=None,
-                measured=None, floored=None, notes=None, wa_gap=False,
-                truth=None, truth_measured=None, failed=None,
-                truth_platform=None, max_rel=WA_MAX_REL,
-                default_tier=False, strict_env=False):
+                strict=False, fast_math=False, opts=None, floored=None,
+                notes=None, wa_gap=False, truth=None, truth_measured=None,
+                failed=None, truth_platform=None, max_rel=WA_MAX_REL):
     """Replay one recorded point. (status, worst, worst_ulp, n, detail).
 
-    The values that fail the ULP or the true-value gate do not stop the
-    replay of the point. Each one is added to the list `failed` as a
-    GateFailure, and the point goes on to its other checks.
+    The values that fail the true-value gate, or an INDEPENDENT_VALUES
+    check, do not stop the replay of the point. Each one is added to the
+    list `failed` as a GateFailure, and the point goes on to its other
+    checks.
 
     truth, when given, is the model's entries in the ledger's true_values.
-    Their values are held to the true value (truth_gate), with the bounds
-    of truth_platform, and not to CmdStan (ulp_gate), and truth_measured
-    keeps their distances from it. A value that truth_excused names is
-    kept out of the worst deviation when it misses max_rel, and a note
-    says so.
+    Their values are held to the true value (default_truth_gate), with the
+    bounds of truth_platform, and truth_measured keeps their distances from
+    it. A value that truth_excused names is kept out of the worst deviation
+    when it misses max_rel, and a note says so.
+
+    strict (the reference's own "strict", or Replay.strict) makes a
+    nonfinite lp, gradient or write_array value a failure even when CmdStan
+    agrees.
 
     wa_gap (a WRITE_ARRAY gap, replayed with no_wa) lets the write_array
     section run through the interpreter, and nothing else
     (density_interpreted).
 
-    ulp_entries, when not None, are the model's ULP ledger entries, and
-    every value is held to its bound (ulp_gate). measured, when given,
-    collects each value's scaled ULP distance, keeping the worst seen.
     floored (a Floored) holds some lp/gradient values to their own
     scaled-error gate, and keeps them out of the worst deviation that the
     caller gates; a nonzero deviation there is added to notes.
@@ -1625,7 +1181,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     if want_wa:
         cmd.append("--wa-values")
     try:
-        proc, status = run_check(cmd, timeout, strict_env=strict_env)
+        proc, status = run_check(cmd, timeout)
     except subprocess.TimeoutExpired:
         return ("TIMEOUT", 0.0, 0, 0, f"point {point}")
     got = parse_status(proc.stdout)
@@ -1673,29 +1229,19 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     if strict and not all(math.isfinite(x) for x in rv + gv):
         return ("NONFINITE", 0.0, 0, 0, f"point {point}: lp/gradient is nonfinite")
     floor = opts.scale_floor if opts else 1.0
-    ulps = density_ulps(rv, gv)
-    record_ulps(measured, ulps)
-    held = truth_labels(truth, point)
     labels = {("lp" if i == 0 else f"grad[{i}]"): (a, b)
               for i, (a, b) in enumerate(zip(rv, gv))}
-    if ulp_entries is not None:
-        failed += ulp_gate(ulp_entries, ulps, point, labels, held)
     if truth:
         density_truth = {label: entry for label, entry in truth.items()
                          if entry_kind(label) != "wa"}
         got_density = {label: b for label, (_, b) in labels.items()}
         cmdstan_density = {label: a for label, (a, _) in labels.items()}
-        if default_tier:
-            failed += default_truth_gate(density_truth, point, got_density,
-                                         truth_measured, truth_platform,
-                                         cmdstan_density)
-        else:
-            failed += truth_gate(density_truth, point, got_density,
-                                 truth_measured, truth_platform, ulps,
-                                 cmdstan_density)
+        failed += default_truth_gate(density_truth, point, got_density,
+                                     truth_measured, truth_platform,
+                                     cmdstan_density)
     # The scaled-error gate reads `scored`, in which the values that have
     # their own floor (floored_outputs) are set to CmdStan's after being
-    # held to that floor here. Every ULP check still reads gv.
+    # held to that floor here. Every ULP count still reads gv.
     scored = gv
     if floored:
         kept = [i for i in floored.indices if i < len(rv)]
@@ -1716,7 +1262,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         scored = [rv[i] if i in floored.indices else v for i, v in enumerate(gv)]
     excused = truth_excused(truth, point,
                             {label: b for label, (_, b) in labels.items()},
-                            truth_platform, default_tier=default_tier,
+                            truth_platform,
                             cmdstan_values={label: a for label, (a, _) in labels.items()})
     if excused:
         scored = excuse_by_truth(model, point, rv, scored, list(labels),
@@ -1756,30 +1302,21 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
             return ("WA_FAIL", worst, worst_ulp, n,
                     f"point {point}: no or failed write_array output")
         if truth:
-            # CmdStan's row, when its columns are stanli's, lets a value
-            # within DEFAULT_ULP_BOUND of CmdStan pass (truth_gate) or supplies
-            # the CmdStan term c in default_truth_gate.
+            # CmdStan's row, when its columns are stanli's, supplies the
+            # CmdStan term c in default_truth_gate.
             wa_truth = {label: entry for label, entry in truth.items()
                         if entry_kind(label) == "wa"}
             got_wa = {f"wa {c}": float(x) for c, x in
                       zip(wa[0].split(","), wa[1])}
-            near_cmdstan = None
             cmdstan_wa = None
             if ("wa" in pt and wa[0] == pt["wa"]["names"]
                     and len(wa[1]) == len(pt["wa"]["values"])):
                 cols = wa[0].split(",")
                 ref_vals = [float(x) for x in pt["wa"]["values"]]
-                near_cmdstan = write_array_ulps(
-                    cols, ref_vals, [float(x) for x in wa[1]])
                 cmdstan_wa = {f"wa {c}": v for c, v in zip(cols, ref_vals)}
-            if default_tier:
-                failed += default_truth_gate(wa_truth, point, got_wa,
-                                             truth_measured, truth_platform,
-                                             cmdstan_wa)
-            else:
-                failed += truth_gate(wa_truth, point, got_wa,
-                                     truth_measured, truth_platform,
-                                     near_cmdstan, cmdstan_wa)
+            failed += default_truth_gate(wa_truth, point, got_wa,
+                                         truth_measured, truth_platform,
+                                         cmdstan_wa)
         if "wa" not in pt:
             return ("OK", worst, worst_ulp, n, where)
         names, vals = wa
@@ -1799,7 +1336,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         wscored = wgot
         excused = truth_excused(truth, point,
                                 {f"wa {c}": b for c, b in zip(columns, wgot)},
-                                truth_platform, default_tier=default_tier,
+                                truth_platform,
                                 cmdstan_values={f"wa {c}": a for c, a in zip(columns, wref)})
         if excused:
             wscored = excuse_by_truth(model, point, wref, wgot,
@@ -1807,11 +1344,6 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                                       max_rel, floor, notes)
         wworst, wulp = worst_pair(wref, wscored, floor)[0], worst_pair(wref, wgot, floor)[1]
         n += len(wref)
-        wulps = write_array_ulps(columns, wref, wgot)
-        record_ulps(measured, wulps)
-        if ulp_entries is not None:
-            labels = {f"wa {c}": (a, b) for c, a, b in zip(columns, wref, wgot)}
-            failed += ulp_gate(ulp_entries, wulps, point, labels, held)
         if fast_math:
             # These outputs keep the default gate, so they are judged here
             # and kept out of the deviation the fast gate reads.
@@ -1856,19 +1388,17 @@ def worst_values(rv, gv, floor, label):
 
 
 def check_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
-                no_wa=False, fast_math=False, opts=None, ulp_entries=None,
-                measured=None, truth=None, truth_measured=None,
-                truth_platform=None, default_tier=False, strict_env=False):
+                no_wa=False, fast_math=False, opts=None, truth=None,
+                truth_measured=None, truth_platform=None):
     """Replay one model, under whatever KNOWN_GAPS says about it.
 
     A WRITE_ARRAY gap replays lp and the gradient first, without the
     write_array, and any failure there is the model's result.
     """
     args = (model, ref, pdb, check_bin, tmp, timeout, max_rel)
-    rest = (fast_math, opts, ulp_entries, measured)
+    rest = (fast_math, opts)
     held = {"truth": truth, "truth_measured": truth_measured,
-            "truth_platform": truth_platform,
-            "default_tier": default_tier, "strict_env": strict_env}
+            "truth_platform": truth_platform}
     gap = KNOWN_GAPS.get(model)
     density = None
     if gap is not None and gap.excuses == WRITE_ARRAY:
@@ -1892,18 +1422,17 @@ def check_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
 
 
 def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
-                 no_wa=False, fast_math=False, opts=None, ulp_entries=None,
-                 measured=None, wa_gap=False, truth=None, truth_measured=None,
-                 truth_platform=None, default_tier=False, strict_env=False):
+                 no_wa=False, fast_math=False, opts=None, wa_gap=False,
+                 truth=None, truth_measured=None, truth_platform=None):
     """Replay every point of one model.
 
-    ulp_entries, measured, wa_gap, truth, truth_measured and truth_platform
-    are as in check_point, over all points.
+    wa_gap, truth, truth_measured and truth_platform are as in check_point,
+    over all points.
 
-    A value that fails the ULP or the true-value gate does not stop the
-    replay: the model fails with ULP_GATE, or TRUTH_GATE if any value is
-    too far from its true value, and the detail lists every failing value
-    of every point (gate_detail). Any other failure stops the replay at
+    A value that fails the true-value gate or an INDEPENDENT_VALUES check
+    does not stop the replay: the model fails with TRUTH_GATE if any value
+    is too far from its true value, else ULP_GATE, and the detail lists
+    every failing value of every point (gate_detail). Any other failure stops the replay at
     once, and its detail also lists the values that failed before it.
 
     Returns (model, status, max_rel, max_ulp, n_values, detail, notes).
@@ -1941,8 +1470,6 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                 return (model, "REFERENCE_INCOMPLETE", 0.0, 0, 0,
                         "lp/gradient and write_array references are required", [])
     worst, worst_ulp, total, notes = 0.0, 0, 0, []
-    if measured is None:
-        measured = {}
     if truth_measured is None:
         truth_measured = {}
     unnamed = [p for p, pt in ref["points"].items()
@@ -1967,16 +1494,16 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
     done = {}
     if opts:
         # One dict per point: the workers would race on a shared one.
-        point_measured = {point: {} for point in POINTS}
         point_truth = {point: {} for point in POINTS}
         with concurrent.futures.ThreadPoolExecutor(len(POINTS)) as pool:
             done = {point: pool.submit(
                         check_point, model, stan, dj, check_bin, point,
                         ref["points"][str(point)], timeout, no_wa, strict,
-                        fast_math, opts, ulp_entries,
-                        point_measured[point], floored[point], notes, wa_gap,
-                        truth, point_truth[point], point_failed[point],
-                        truth_platform, max_rel, default_tier, strict_env)
+                        fast_math, opts, floored=floored[point], notes=notes,
+                        wa_gap=wa_gap, truth=truth,
+                        truth_measured=point_truth[point],
+                        failed=point_failed[point],
+                        truth_platform=truth_platform, max_rel=max_rel)
                     for point in POINTS if str(point) in ref["points"]
                     and (model, point) not in QUARANTINED}
     for point in POINTS:
@@ -1990,15 +1517,13 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
             notes.append(f"QUARANTINE {model} point {point}: "
                          f"{QUARANTINED[(model, point)]}")
             status, detail = probe_point(model, stan, dj, check_bin, point,
-                                         timeout, fast_math, opts,
-                                         strict_env=strict_env)
+                                         timeout, fast_math, opts)
             if status != "OK":
                 return stop(status, f"point {point}: {detail}")
             continue
         if pt is None:
             status, detail = probe_point(model, stan, dj, check_bin, point,
-                                         timeout, fast_math, opts,
-                                         strict_env=strict_env)
+                                         timeout, fast_math, opts)
             if status != "OK":
                 return stop(status, f"point {point}: {detail}")
             notes.append(f"UNREFERENCED {model} point {point}: ran clean, "
@@ -2006,19 +1531,15 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
             continue
         if point in done:
             status, rel, ulp, n, detail = done[point].result()
-            for label, got in point_measured[point].items():
-                measured[label] = max(measured.get(label, 0), got)
             for label, got in point_truth[point].items():
                 truth_measured[label] = max(truth_measured.get(label, 0.0), got)
         else:
             status, rel, ulp, n, detail = check_point(
                 model, stan, dj, check_bin, point, pt, timeout, no_wa, strict,
-                fast_math, ulp_entries=ulp_entries,
-                measured=measured, floored=floored[point], notes=notes,
+                fast_math, floored=floored[point], notes=notes,
                 wa_gap=wa_gap, truth=truth, truth_measured=truth_measured,
                 failed=point_failed[point], truth_platform=truth_platform,
-                max_rel=max_rel, default_tier=default_tier,
-                strict_env=strict_env)
+                max_rel=max_rel)
         total += n
         failures += point_failed[point]
         if status != "OK":
@@ -2049,9 +1570,8 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
     if failures:
         return (model, gate_status(failures), worst, worst_ulp, total,
                 gate_detail(failures), notes)
-    if ulp_entries or truth:
-        notes += ledger_notes(model, ulp_entries or {}, measured, truth,
-                              truth_measured)
+    if truth:
+        notes += truth_notes(model, truth, truth_measured)
     return (model, "OK", worst, worst_ulp, total, "", notes)
 
 
@@ -2198,10 +1718,9 @@ def nested_rate_gradient(outputs):
 
 # Gradient entries that must be within 2 ULP of a value computed from the
 # model's own outputs: {model: {value index: function of the write_array
-# row}}. This is a check against a true value. The ledger holds the same
-# entries to CmdStan, which differs by 14 to 16 ULP in the adjoint ODE
-# sensitivity of the combined rate gradient, while both callback engines
-# agree.
+# row}}. This is a check against a true value. CmdStan differs from it by
+# 14 to 16 ULP in the adjoint ODE sensitivity of the combined rate gradient,
+# while both callback engines agree.
 INDEPENDENT_VALUES = {name: {2: nested_rate_gradient}
                       for name in ("nested_callback_contexts",
                                    "nested_callback_contexts_fallback")}
@@ -2228,9 +1747,6 @@ class Corpus:
     # labels[, manifest source hash]); None takes the models from the archive.
     models: object
     mir: bool = False
-    # The ULP gate holds the models to their references on every platform,
-    # and not only on the platform that recorded them.
-    ulp_everywhere: bool = False
     scale_floor: float = 1.0
     strict: bool = True
     case_labels: bool = False
@@ -2343,8 +1859,7 @@ CORPORA = {
     "signatures": Corpus(FUNCTIONS / "signature_references.json.gz",
                          signature_models, case_labels=True,
                          reference=signature_exact_lp),
-    "fixtures": Corpus(FIXTURES / "references.json.gz", None, mir=True,
-                       ulp_everywhere=True),
+    "fixtures": Corpus(FIXTURES / "references.json.gz", None, mir=True),
     # Lowering rewrites that only inlined O1 MIR reaches, so these also run
     # with --fixture-passes. isclose(rel 1e-9, abs 1e-12): the scaled
     # error with values below 1e-3 held to an absolute 1e-12.
@@ -2385,23 +1900,15 @@ def pin_drift(recorded, required=("cmdstan", "stan", "math")):
     return ""
 
 
-def replay_corpus(name, selected, check_bin, passes, jobs, timeout,
-                  target_platform=None, update_ledger=False, first_reasons=None,
-                  strict_tier=False):
+def replay_corpus(name, selected, check_bin, passes, jobs, timeout):
     """Replay a local corpus against its archive. Exit status.
 
-    first_reasons is the --add-ulp-entries file's content, or None.
-    When strict_tier is True (--strict or STANLI_STRICT=1), enforces the
-    strict CmdStan 10-ULP ledger; otherwise runs under the default-tier
-    contract (PR #752).
+    Every value is held to 1e-9 scaled error against CmdStan; the local
+    corpora store no true values.
     """
     corpus = CORPORA[name]
     refs, _ = load_corpus_refs(corpus)
-    target_platform = target_platform or native_platform()
-    ledger_key = name + (" --fixture-passes" if passes else "")
-    ledger = load_ulp_ledger()
-    section = ulp_section(ledger, target_platform, ledger_key)
-    measured = collections.defaultdict(dict)
+    label = name + (" --fixture-passes" if passes else "")
     with tempfile.TemporaryDirectory(prefix=f"stanli_{name}_") as tmp:
         work = pathlib.Path(tmp)
         models = (corpus.models(work) if corpus.models
@@ -2421,33 +1928,8 @@ def replay_corpus(name, selected, check_bin, passes, jobs, timeout,
         if passes and corpus.mir:
             print(f"the {name} corpus replays its build-generated MIR")
             return 2
-        all_gated = gated_models({m: refs[m] for m in models}, target_platform,
-                                 corpus.ulp_everywhere)
-        if set(section) - all_gated:
-            print("ULP ledger entries for models that this replay does not "
-                  "gate: " + " ".join(sorted(set(section) - all_gated)))
-            return 2
-        gated = all_gated if strict_tier else set()
-        if update_ledger and not gated:
-            print(f"nothing in the {name} corpus is under the ULP gate on "
-                  f"{target_platform}")
-            return 2
-        if first_reasons is not None:
-            problems = first_entry_models(first_reasons,
-                                          selected or sorted(models), gated)
-            if problems:
-                print("\n".join(problems))
-                return 2
-        if strict_tier:
-            print(ulp_gate_banner(len(gated), section, target_platform,
-                                  ledger_key))
-        else:
-            print(f"default tier ({ledger_key}): PR #752 contract "
-                  f"(k={hp_contract.K}, kappa_max=2^19) + 1e-9 scaled error; "
-                  f"strict 10-ULP CmdStan parity gate off (use --strict or "
-                  f"STANLI_STRICT=1)")
+        print(f"default tier ({label}): 1e-9 scaled error against CmdStan")
         failures, values = [], 0
-
         def one(model):
             source, data, labels, *manifest = models[model]
             ref = refs[model]
@@ -2480,14 +1962,7 @@ def replay_corpus(name, selected, check_bin, passes, jobs, timeout,
                           corpus.scale_floor, corpus.strict, labels, columns,
                           INDEPENDENT_VALUES.get(model, {}))
             return check_model(model, ref, None, check_bin, work, timeout,
-                               1e-9, opts=opts,
-                               ulp_entries=(section.get(model, {})
-                                            if model in gated
-                                            and model not in (first_reasons or {})
-                                            else None),
-                               measured=measured[model],
-                               default_tier=not strict_tier,
-                               strict_env=strict_tier)
+                               1e-9, opts=opts)
 
         leg = " with the fixture passes" if passes else ""
         with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
@@ -2507,51 +1982,8 @@ def replay_corpus(name, selected, check_bin, passes, jobs, timeout,
           f"CmdStan references{leg} ({values} values compared)")
     if failures:
         print(f"{len(failures)} FAILED: " + " ".join(failures))
-        if update_ledger or first_reasons is not None:
-            print("ULP ledger not updated: every model must pass first")
         return 1
-    if update_ledger:
-        write_ulp_ledger(ledger, target_platform, ledger_key, measured,
-                         [m for m in selected or sorted(models) if m in gated])
-        print(f"updated {ULP_LEDGER_PATH.relative_to(REPO)} for "
-              f"{target_platform}, {ledger_key}")
-    if first_reasons is not None:
-        return report_first_entries(ledger, target_platform, ledger_key,
-                                    measured, first_reasons)
     return 0
-
-
-def report_first_entries(ledger, target_platform, corpus, measured, reasons):
-    problems = add_first_entries(ledger, target_platform, corpus, measured,
-                                 reasons)
-    if problems:
-        print("\n".join(problems))
-        print("ULP ledger not updated: give every value over "
-              f"{DEFAULT_ULP_BOUND} a reason, and no other")
-        return 1
-    print(f"wrote the entries of {len(reasons)} models to "
-          f"{ULP_LEDGER_PATH.relative_to(REPO)} for {target_platform}, {corpus}")
-    return 0
-
-
-def ulp_gate_banner(gated, section, target_platform, corpus):
-    if not gated:
-        return (f"ULP gate off: no {corpus} reference was recorded on "
-                f"{target_platform}")
-    return (f"ULP gate: every value of {gated} {corpus} models within "
-            f"{DEFAULT_ULP_BOUND} scaled ULP of CmdStan, {len(section)} models "
-            f"with measured exceptions on {target_platform}")
-
-
-def truth_gate_banner(truth, target_platform):
-    entries = [entry for model in truth.values() for entry in model.values()]
-    own = sum(target_platform in entry.get("platform_bounds", {})
-              for entry in entries)
-    return (f"true-value gate: {len(entries)} ledger entries of {len(truth)} "
-            f"models within max(bound, {DEFAULT_ULP_BOUND}) scaled ULP of "
-            f"their 80-digit values, or no farther from them than CmdStan, "
-            f"on every platform; {own} of them have "
-            f"their own bound on {target_platform}")
 
 
 # A replay prints one TRUTH_MEASURED line for each true-value entry that is
@@ -2628,7 +2060,7 @@ def write_truth_bounds(paths, path=ULP_LEDGER_PATH):
     changes, problems = add_truth_bounds(ledger, found)
     if problems:
         print("\n".join(problems))
-        print("ULP ledger not updated")
+        print("ledger not updated")
         return 1
     print("\n".join(changes))
     path.write_text(json.dumps(ledger, indent=1, sort_keys=True) + "\n")
@@ -2661,19 +2093,11 @@ def main():
     ap.add_argument("--max-rel", type=float, default=None,
                     help="gate on lp and gradients (default 1e-9, or "
                          f"{FAST_MAX_REL:g} with --fast-math)")
-    ap.add_argument("--strict", action="store_true",
-                    help="replay under the strict tier (TESTING.md): set "
-                         "STANLI_STRICT=1 for stanli_check and enforce the "
-                         "10-ULP CmdStan parity ledger, except that a value "
-                         "with a stored 80-digit true value is held to that "
-                         "value and passes when it is no farther from it "
-                         "than CmdStan; also selected when "
-                         "STANLI_STRICT=1 is set in the environment")
     ap.add_argument("--fast-math", action="store_true",
                     help="replay with stanli_check --fast-math under the "
                          "fast-mode gate (TESTING.md): the gradient is "
-                         "scored against its largest entry and the ULP "
-                         "gate does not apply")
+                         "scored against its largest entry and the true "
+                         "values do not apply")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--target-platform", default=native_platform(),
                     help="runtime platform for reference selection (default: "
@@ -2695,20 +2119,6 @@ def main():
                     help="print each model's worst deviation and ULP")
     ap.add_argument("--filter", default="", metavar="SUBSTR",
                     help="with --wa-report, select model names containing this")
-    ap.add_argument("--update-ulp-ledger", action="store_true",
-                    help="after a passing replay, write the measured ULP "
-                         "exceptions for this platform into "
-                         f"{ULP_LEDGER_PATH.relative_to(REPO)}; existing "
-                         "bounds only go down")
-    ap.add_argument("--add-ulp-entries", type=pathlib.Path, metavar="REASONS",
-                    help="after a passing replay, give the models in REASONS, "
-                         "a JSON file of {model: {label: reason}}, new "
-                         "ledger entries; a reason is a string or "
-                         '{"reason": ..., "closer": "stanli", "cmdstan" or '
-                         '"unknown"}, and a string means "unknown"; each '
-                         "value over "
-                         f"{DEFAULT_ULP_BOUND} needs a reason, or an "
-                         "existing entry that it is within")
     ap.add_argument("--truth-bounds-from", type=pathlib.Path, nargs="+",
                     metavar="LOG",
                     help="raise the platform bounds of true values to the "
@@ -2717,31 +2127,12 @@ def main():
     args = ap.parse_intermixed_args()
     if args.truth_bounds_from:
         return write_truth_bounds(args.truth_bounds_from)
-    if (args.update_ulp_ledger or args.add_ulp_entries) and (
-            args.fast_math or args.no_wa):
-        ap.error("--update-ulp-ledger and --add-ulp-entries measure the "
-                 "strict build with write_array")
-    if args.update_ulp_ledger and args.add_ulp_entries:
-        ap.error("--update-ulp-ledger and --add-ulp-entries are separate runs")
-    try:
-        tier = resolve_tier(
-            args.strict or args.update_ulp_ledger or bool(args.add_ulp_entries),
-            args.fast_math)
-    except ValueError as exc:
-        ap.error(str(exc))
-    strict_tier = tier == TIER_STRICT
-    default_tier = tier == TIER_DEFAULT
-    first_reasons = (load_first_entry_reasons(args.add_ulp_entries)
-                     if args.add_ulp_entries else None)
     if args.corpus:
         if args.pdb or args.models:
             ap.error("--corpus takes models with --model")
         return replay_corpus(args.corpus, args.model, args.check.resolve(),
                              gen_fixtures.O1_PASSES if args.fixture_passes
-                             else None, args.jobs,
-                             args.timeout, args.target_platform,
-                             args.update_ulp_ledger, first_reasons,
-                             strict_tier=strict_tier)
+                             else None, args.jobs, args.timeout)
     if args.pdb is None:
         ap.error("the posteriordb checkout is required without --corpus")
     if args.max_rel is None:
@@ -2799,54 +2190,26 @@ def main():
               f"{WA_MAX_REL:.0e}")
     if compiler:
         print(f"runtime compiler: {compiler}; references selected before evaluation")
-    ledger = load_ulp_ledger()
-    section = ulp_section(ledger, args.target_platform, "main")
-    stale = set(section) - gated_models(refs, args.target_platform)
-    if stale:
-        print("ULP ledger entries for models that this replay does not gate: "
-              + " ".join(sorted(stale)))
-        return 2
-    # Strict mode enforces the CmdStan 10-ULP ledger; default mode enforces
-    # PR #752's default-tier contract (k=20, kappa_max=2^19) on true_values +
-    # 1e-9 scaled error; fast mode and --no-wa keep their own gates.
-    gated = (gated_models({m: refs[m] for m in models}, args.target_platform)
-             if strict_tier and not args.no_wa else set())
-    if args.update_ulp_ledger and not gated:
-        print(f"no model of this replay is under the ULP gate on "
-              f"{args.target_platform}")
-        return 2
-    if first_reasons is not None:
-        problems = first_entry_models(first_reasons, models, gated)
-        if problems:
-            print("\n".join(problems))
-            return 2
     if args.fast_math or args.no_wa:
-        print("ULP gate off: fast mode and --no-wa replays keep their own gates")
-    elif strict_tier:
-        print(ulp_gate_banner(len(gated), section, args.target_platform, "main"))
+        print("true values off: fast mode and --no-wa replays keep their "
+              "own gates")
     else:
         print(f"default tier: PR #752 contract (k={hp_contract.K}, "
-              f"kappa_max=2^19) + {args.max_rel:.0e} scaled error; strict "
-              f"10-ULP CmdStan parity gate off (use --strict or "
-              f"STANLI_STRICT=1)")
+              f"kappa_max=2^19) + {args.max_rel:.0e} scaled error")
     # The true values do not depend on the platform, so they hold on every
-    # platform, also for the models that the ULP gate does not hold there.
+    # platform.
     truth = ({} if args.fast_math or args.no_wa
-             else truth_section(ledger, "main"))
+             else truth_section(load_ulp_ledger(), "main"))
     if not args.models and set(truth) - set(refs):
         print("true values for models with no reference: "
               + " ".join(sorted(set(truth) - set(refs))))
         return 2
     if truth:
-        if default_tier:
-            entries = sum(len(v) for v in truth.values())
-            print(f"default true-value gate: {entries} ledger entries of "
-                  f"{len(truth)} models under PR #752 contract "
-                  f"(|y-t| <= max(k*U*S, |c-t|) or <= {DEFAULT_ULP_BOUND} "
-                  f"ULP of CmdStan, k={hp_contract.K}, kappa_max=2^19)")
-        else:
-            print(truth_gate_banner(truth, args.target_platform))
-    measured = {m: {} for m in models}
+        entries = sum(len(v) for v in truth.values())
+        print(f"default true-value gate: {entries} ledger entries of "
+              f"{len(truth)} models under PR #752 contract "
+              f"(|y-t| <= max(k*U*S, |c-t|) or <= {DEFAULT_ULP_BOUND} "
+              f"ULP of CmdStan, k={hp_contract.K}, kappa_max=2^19)")
     truth_measured = {m: {} for m in models}
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="stanli_refs_"))
     failures, values = [], 0
@@ -2854,21 +2217,18 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         futs = [pool.submit(check_model, m, refs[m], pdb, check_bin, tmp,
                             args.timeout, args.max_rel, args.no_wa,
-                            args.fast_math, None,
-                            section.get(m, {}) if m in gated
-                            and m not in (first_reasons or {}) else None,
-                            measured[m], truth.get(m), truth_measured[m],
-                            args.target_platform, default_tier, strict_tier)
+                            args.fast_math, truth=truth.get(m),
+                            truth_measured=truth_measured[m],
+                            truth_platform=args.target_platform)
                 for m in models]
         for fut in concurrent.futures.as_completed(futs):
             model, status, rel, ulp, n, detail, notes = fut.result()
             for note in notes:
                 print(note)
-            if strict_tier:
-                for line in truth_measured_lines(model, truth.get(model),
-                                                 truth_measured[model],
-                                                 args.target_platform):
-                    print(line)
+            for line in truth_measured_lines(model, truth.get(model),
+                                             truth_measured[model],
+                                             args.target_platform):
+                print(line)
             values += n
             if status != "OK":
                 failures.append((model, status, detail))
@@ -2888,18 +2248,7 @@ def main():
     if failures:
         print(f"{len(failures)} FAILED: "
               + " ".join(m for m, _, _ in failures))
-        if args.update_ulp_ledger or first_reasons is not None:
-            print("ULP ledger not updated: every model must pass first")
         return 1
-    if args.update_ulp_ledger:
-        write_ulp_ledger(ledger, args.target_platform, "main", measured,
-                         [m for m in models if m in gated],
-                         truth_measured=truth_measured)
-        print(f"updated {ULP_LEDGER_PATH.relative_to(REPO)} for "
-              f"{args.target_platform}, main")
-    if first_reasons is not None:
-        return report_first_entries(ledger, args.target_platform, "main",
-                                    measured, first_reasons)
     return 0
 
 

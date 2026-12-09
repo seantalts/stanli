@@ -96,9 +96,9 @@ point. [TESTING.md](../../TESTING.md#the-default-tier) gives the formula,
 the reasons for `k = 20` and `2^19`, and the limits of both estimates.
 
 The gate is `|y - t| <= max(20 * 2^-53 * S, |c - t|)`, or `|y - c| <=
-10 * ulp(c)` for a finite CmdStan value `c`: the second clause nests the
-strict tier in the default tier, so a value that the strict tier accepts
-passes, as `cmdstan`. Scoring CmdStan itself drops both clauses that use `c`.
+10 * ulp(c)` for a finite CmdStan value `c`: by the second clause, a value
+within 10 ULP of CmdStan passes, as `cmdstan` with the reason
+`cmdstan_ulps`. Scoring CmdStan itself drops both clauses that use `c`.
 
 **Provenance.** The calibration numbers in this README and in TESTING.md were
 measured against CmdStan on MIR from stanc3 `1083383`, not the pinned
