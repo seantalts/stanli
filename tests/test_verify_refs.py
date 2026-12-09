@@ -465,7 +465,7 @@ class CheckModelPointsTest(unittest.TestCase):
 
 
 class PairDevTest(unittest.TestCase):
-    """What the scaled-error gate accepts, and what the ULP gate adds."""
+    """What the scaled-error gate accepts."""
 
     def test_values_below_one_are_held_to_an_absolute_error(self):
         rel, ulp = verify_refs.pair_dev(1e-4, 1e-4 + 9e-10)

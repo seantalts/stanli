@@ -3,30 +3,31 @@
 stanli reimplements the Stan runtime. We test it against CmdStan at the
 versions pinned in [`deps/pins.env`](deps/pins.env). This page has five parts:
 
-- [Three tiers](#three-tiers) of numerical contract, and which one CI enforces
-- [The rule](#the-rule) that we hold every model to, and where CI enforces it
+- [Two tiers](#three-tiers) of numerical contract
+- [What the replay checks](#the-rule) for every model, and where CI runs it
 - [Every model](#every-model), with how accurate each engine is on it
 - [The checks](#the-checks) that CI and we run
 - [Known limits](#known-limits)
 
 <a id="three-tiers"></a>
 
-## Three tiers
+## Two tiers
 
-stanli's numerical contract has three tiers. Each tier names the value that
+stanli's numerical contract has two tiers. Each tier names the value that
 a result is checked against, the changes that it allows, and its gate.
 
 | tier | checked against | allows | gate | status |
 | --- | --- | --- | --- | --- |
-| `strict` | CmdStan's value, computed in CmdStan's order | nothing that moves a value more than 10 ULP from CmdStan | [the rule](#the-rule): 10 ULP from CmdStan, or the ledger's bound | CI enforces it on the shipped build today. `STANLI_STRICT=1` in the environment selects it at run time (see [multiply-add contraction](#multiply-add-contraction)). |
-| `default` | the true value, from an 80-digit evaluation ([`tools/hp`](tools/hp/README.md)) | any change that keeps every value within the gate: FMA, vectorized or blocked reductions, SIMD kernels, reassociation and other algebraic rewrites | [the default gate](#the-default-tier) | defined here and executable in [`tools/hp/contract.py`](tools/hp/contract.py); CI does not run it yet |
+| `default` | the true value, from an 80-digit evaluation ([`tools/hp`](tools/hp/README.md)), and CmdStan's value | any change that keeps every value within the gate: FMA, vectorized or blocked reductions, SIMD kernels, reassociation and other algebraic rewrites | [the default gate](#the-default-tier) on every value that the ledger stores a true value for, and 1e-9 relative error against CmdStan on every value ([the replay](#the-rule)) | CI runs it on the shipped build in every pull request and after every merge |
 | `fast` | CmdStan's value, and the true value | approximate transcendental functions and closed forms over observations | [fast mode](#fast-mode): 1e-12 relative error, and the sampling checks | opt-in, `--fast-math` |
 
-The strict tier is CmdStan's evaluation order. The default tier is mathematical
-accuracy, whatever the order. Until CI runs the default gate, a change that
-meets the default tier but not the strict tier cannot merge. The first such
-change must also add the `strict` switch and the CI job that
-[Platforms](#default-tier-platforms) describes.
+The goal is to be accurate, not to match Stan Math. stanli does not have to
+compute in CmdStan's order or match CmdStan's bits. Where the ledger stores
+a true value, a result that is at least as close to it as CmdStan's passes.
+
+There used to be a third tier, `strict`, which computed in CmdStan's order
+and held every value to within 10 ULP of CmdStan. It has been removed.
+`STANLI_STRICT=1` is ignored, and setting it prints a deprecation notice.
 
 <a id="the-default-tier"></a>
 
@@ -51,17 +52,17 @@ with `u = 2^-53`, `k = 20` and `kappa_max = 2^19`:
   near-mode and tail points) it is the largest 80-digit derivative measured
   there, which is smaller than the gradient's norm by about `sqrt(n)`, so
   these points are scored more strictly. The floor of a gradient
-  entry is the scale that [the rule](#the-ulp-gate) uses, and it keeps an
+  entry is the scale that [the distance](#the-ulp-gate) uses, and it keeps an
   entry that cancels to nearly zero from failing on rounding that is small
   next to the gradient.
 - `|c - t|` means that stanli never has to be closer to the true value than
   CmdStan. A value without a CmdStan value drops this term.
-- The second clause nests the strict tier in the default tier. A finite
-  CmdStan value `c` that `y` is within 10 ULP of (`|y - c| <= 10 * ulp(c)`,
-  the strict rule) always passes, as `cmdstan`, even when `c` is itself
-  farther from `t` than `k * u * S`. Without the clause, `t = 1000`,
-  `c = t * (1 + 25u)` and `y = c + 8 ULP` would fail a value that the strict
-  tier accepts. The price is that a `y` that matches CmdStan also passes
+- By the second clause, a value `y` within 10 ULP of a finite CmdStan value
+  `c` (`|y - c| <= 10 * ulp(c)`) always passes, as `cmdstan`, even when `c`
+  is itself farther from `t` than `k * u * S`. Without the clause,
+  `t = 1000`, `c = t * (1 + 25u)` and `y = c + 8 ULP` would fail a value
+  that differs from CmdStan only by rounding. The price is that a `y` that
+  matches CmdStan also passes
   where `t` is wrong, so the checks on the 80-digit evaluator itself carry
   that risk. When the gate scores CmdStan's own values, it drops both
   clauses that use `c`.
@@ -70,10 +71,10 @@ with `u = 2^-53`, `k = 20` and `kappa_max = 2^19`:
 
 Why `k = 20`: when `A` and `F` are at most `|t|`, the bound is
 `20 * 2^-53 * |t|`, which is between 10 and 20 ULP of `t`. So at condition
-number 1 the first clause allows what the strict rule allows, measured from
-the true value instead of from CmdStan. That alone does not make the strict
-tier a subset of the default tier, because CmdStan can be farther than that
-from `t`; the second clause does. The calibration over the corpus is in
+number 1 the first clause allows about 10 ULP, measured from the true value.
+CmdStan can be farther than that from `t`, and the `|c - t|` term and the
+second clause keep a value that matches CmdStan from failing there. The
+calibration over the corpus is in
 [the note](notes/validation/2026-12-06-default-tier-oracle.md).
 
 **Provenance of the calibration numbers.** Every number that this page and
@@ -203,19 +204,19 @@ The true values do not depend on the platform, so the default gate is the
 same formula on every platform. One libm can differ from another by an ULP
 or so in a transcendental function. At condition number 1 the bound leaves at
 least 10 ULP for that, and an amplified difference grows with `A`. FMA is
-allowed. Today the strict rule handles such libm differences with
-`platform_bounds` in the ledger.
+allowed. Where a platform's libm still moves a value past its bound, the
+ledger gives that value a bound for that platform (`platform_bounds`, see
+[true values](#true-values)).
 
-**CI.** Today the replay checks the shipped build against CmdStan on Linux
-x86-64 in each pull request, and on macOS arm64 after a merge and for a pull
-request that can move a value of the replay. Windows does not replay the
-main corpus; it runs CTest, which includes the local corpora. Before the first change that only the default tier allows, the
-replay needs 80-digit values stored for every value that it checks, as the
-ledger's `true_values` are stored now. The replay then checks the default
-build against them with `contract.check` on Linux x86-64, Windows x86-64 and
-macOS arm64, and the strict build against CmdStan as today. The CI runners'
-CPUs vary, and hosted runners do not guarantee AVX-512, so the check must
-hold on whichever CPU a runner has.
+**CI.** The replay checks the shipped build on Linux x86-64 in each pull
+request, and on macOS arm64 after a merge and for a pull request that can
+move a value of the replay. It holds every value that the ledger stores a
+true value for to the default gate, and every value to 1e-9 against
+CmdStan. A value without a stored true value is held only to 1e-9 (see
+[Known limits](#most-values-have-no-true-value)). Windows does not replay
+the main corpus; it runs CTest, which includes the local corpora. The CI
+runners' CPUs vary, and hosted runners do not guarantee AVX-512, so the
+check must hold on whichever CPU a runner has.
 
 **Identical bits.** The default tier does not promise the same bits on
 different instruction sets, operating systems or CPU models. It promises the
@@ -232,9 +233,6 @@ kernels. We have
 not compared results across CPU models, so the same bits on every CPU of a
 platform is not measured, and not promised.
 
-The strict tier uses CmdStan's order, with no FMA contraction
-(`-ffp-contract=off`) and no kernels of stanli's own chosen at run time.
-
 <a id="multiply-add-contraction"></a>
 
 **Multiply-add contraction.** In the default tier, StanLIR turns a multiply
@@ -249,29 +247,29 @@ does, and then calls libm's `fma`, which rounds once as the instruction
 does, so the interpreter and the JIT give the same bits on an FMA CPU.
 Without FMA both compute `(a*b) + c` with two roundings. Lowering also
 folds `x + 0.0` and `x - 0.0` to `x`, so the default tier does not keep the
-sign of a zero there. `STANLI_STRICT=1` turns both off. The test suites that compare
-program variants bit for bit (`test_cross_path`, `test_ode_prog`) set it
-unless the environment already sets `STANLI_STRICT`. The
+sign of a zero there. No switch turns either off: `STANLI_STRICT`, which
+once did, is ignored and prints a deprecation notice. The
 same caveats about libm and the system BLAS apply. On other operating systems,
 results can differ wherever the libms differ. To reproduce a run bit for bit,
 use the same build on the same machine.
 
 <a id="numerical-policy"></a>
+<a id="the-rule"></a>
 
-## The rule
+## What the replay checks
 
-This rule is the [strict tier](#three-tiers). Each model has three fixed test
-points in unconstrained space. At each point stanli computes the log density,
-every gradient entry and every value that a draw writes. A draw writes the constrained parameters, the transformed
-parameters and the generated quantities. The code calls these values
-`write_array`, and this page calls them outputs.
+Each model has three fixed test points in unconstrained space. At each
+point stanli computes the log density, every gradient entry and every value
+that a draw writes. A draw writes the constrained parameters, the
+transformed parameters and the generated quantities. The code calls these
+values `write_array`, and this page calls them outputs.
 
-**Each of those numbers must be within 10 ULP of the number that CmdStan
-computes. If a number is farther away, the run fails, unless
-[`tests/ulp_ledger.json`](tests/ulp_ledger.json) lists that value with the
-distance that we measured and the cause.**
+**Each of those numbers must be within 1e-9 relative error of the number
+that CmdStan computes. Where [`tests/ulp_ledger.json`](tests/ulp_ledger.json)
+stores the true value of a number, the number must also pass
+[the default gate](#the-default-tier) against it.**
 
-This rule applies to every model in every corpus. Some details:
+This applies to every model in every corpus. Some details:
 
 - A ULP is one step between adjacent doubles.
 - stanli and CmdStan call the same Stan Math with the same floating-point
@@ -286,29 +284,20 @@ This rule applies to every model in every corpus. Some details:
   finite value (`test_sum_accuracy`). The replay would report such a point
   as a failure.
 - stanli does not have to match CmdStan in every bit.
-- The bound in a ledger entry is the largest distance that we measured over
-  the three points. `tools/verify_refs.py` can lower a bound. A person has to
-  raise a bound or add an entry by hand, in a commit that gives the cause.
-- Each ledger entry says which engine is closer to the true value at the point
-  where stanli is farthest from CmdStan. It says `stanli`, `cmdstan` or
-  `unknown`. We get the true value from an 80-digit evaluation of the model
-  ([`tools/hp`](tools/hp/README.md)).
-- Most changes should move a result by 2 ULP or less. A change that adds up a
-  sum in a different order can move a result by up to 10 ULP, and its commit
-  message should say that it does. Reviewers check this. CI does not.
 
 <a id="true-values"></a>
 
-**Some ledger entries also store the true value at each point. For those
-values, the run checks stanli against the true value instead of CmdStan's
-ledger bound. stanli must be within 10 ULP of the true value, or within the
-entry's own bound if that is larger. A value within 10 ULP of CmdStan also
-passes, because it meets the strict tier: a value that equals CmdStan's
-never fails because an earlier stanli build was closer to the true value.**
+**The ledger stores the true value of some values at each point, from an
+80-digit evaluation of the model ([`tools/hp`](tools/hp/README.md)). The run
+checks each of those values with the default gate. A value that fails the
+gate still passes if it is within the bound of its ledger entry, which is
+at least 10 ULP of the true value.**
 
-- The bound of a true value is the largest distance of stanli from it that we
-  measured over the three points. `tools/verify_refs.py` can lower it, but
-  only on the platform that measured it. A person has to raise it by hand.
+- The bound of an entry is the largest distance of stanli from its true
+  values over the three points, as `tools/hp/ledger_accuracy.py
+  --write-true-values` last measured it. The bound matters only where the
+  gate is too tight for a value, such as a value that one platform's libm
+  moves.
 - Some values amplify one rounding of an input. On Linux, for example,
   glibc's `tanh` is one ULP from macOS's at two parameters of
   `GLM_Poisson_model`, and its output `log_lambda.11` sums terms near 1 to
@@ -317,101 +306,86 @@ never fails because an earlier stanli build was closer to the true value.**
   (`platform_bounds`), and that platform uses it in place of the bound. We
   have <!--gen:testing_truth_platform-->7<!--/gen--> such entries, for
   the platforms <!--gen:testing_truth_platforms-->Linux aarch64, Linux x86_64<!--/gen-->.
-- A replay prints a `TRUTH_MEASURED` line for each entry that is farther from
-  its true value than its bound on that platform. `tools/verify_refs.py
-  --truth-bounds-from LOG ...` raises the platform bounds to what those
-  lines measured, and takes the largest over the logs, so that a Linux
-  x86-64 bound holds for the GCC and the Clang build. Nothing lowers a
-  platform bound.
+- A replay prints a `TRUTH_MEASURED` line for each entry with a value that
+  fails the gate and is farther from its true value than the entry's bound
+  on that platform. `tools/verify_refs.py --truth-bounds-from LOG ...`
+  raises the platform bounds to what those lines measured, and takes the
+  largest over the logs, so that a Linux x86-64 bound holds for the GCC and
+  the Clang build. Nothing lowers a platform bound.
 - A change that moves stanli closer to the true value can move it away from
   CmdStan. With a true value, such a change passes.
-- A change that moves stanli to within 10 ULP of CmdStan passes too, even
-  if the entry's bound records a build that was closer to the true value.
-  `tools/verify_refs.py` (`truth_gate`) skips such a value and prints no
-  `TRUTH_MEASURED` line for it, so its bound does not change.
-- Only an entry whose `closer` is `stanli` can store true values. A gradient
-  entry also needs a full finite-difference gradient from the 80-digit
-  evaluation at every point that CmdStan accepts. The distances that the
-  entry's reason gives must agree with those that the tool measures again.
+- A value within 10 ULP of CmdStan passes the gate, even where CmdStan is
+  far from the true value.
+- The entries came from the earlier ledger of bounds against CmdStan. An
+  entry got true values where stanli was closer to the true value than
+  CmdStan. A gradient entry also needed a full finite-difference gradient
+  from the 80-digit evaluation at every point that CmdStan accepts.
 - <!--gen:testing_truth_entries-->455<!--/gen--> entries of <!--gen:testing_truth_models-->89<!--/gen--> models store true
   values. The bounds of <!--gen:testing_truth_over-->15<!--/gen--> of them are over 10.
-- `tools/hp/ledger_accuracy.py --write-true-values` writes them
-  ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)).
+- `tools/hp/ledger_accuracy.py --write-true-values` refreshes the existing
+  entries ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)). It adds none.
 
 <a id="the-ulp-gate"></a>
 
 ### How we count the distance
 
-Call the CmdStan value `a` and the stanli value `b`. The distance is
+Call the true value `t`, CmdStan's value `a` and stanli's value `b`. The
+distance of `b` from the true value is `|b - t| / ulp(S)`. For a gradient
+entry, `S` is the largest CmdStan gradient entry in magnitude. For the log
+density and for an output, `S` is `|a|`, so each output is measured by its
+own size.
 
-    min(doubles between a and b, ceil(|a - b| / ulp(S)))
+We need this `S` for gradient entries that cancel to nearly zero. When one
+term of such an entry rounds differently, the entry can move by millions of
+its own ULP. Measured against the largest gradient entry, the same move is a
+few ULP. `S` uses only CmdStan's values, so a wrong stanli value cannot make
+`S` larger.
 
-For a gradient entry, `S` is the largest CmdStan gradient entry in magnitude.
-For the log density and for an output, `S` is `|a|`, so each output is
-measured by its own size.
-
-We need the second term for gradient entries that cancel to nearly zero. When
-one term of such an entry rounds differently, the entry can move by millions
-of its own ULP. So we also measure it against the largest gradient entry and
-take the smaller count. `S` uses only CmdStan's values, so a wrong stanli
-value cannot make `S` larger.
-
-If CmdStan's value is exactly 0, `S` is 0 and the distance is the number of
-doubles between the two values. A stanli value of 1e-300 against 0 is then
-about 1e17 ULP away and fails, while a value one subnormal step from 0 is
-1 ULP away. If either value is NaN or infinite, the two must be the same:
-both NaN or the same infinity is 0 ULP, and anything else fails.
-
-For a value with a true value `t`, the distance is `|b - t| / ulp(S)`. The
-ledger stores `S` with `t`. We took `S` from the macOS arm64 recording of
+The ledger stores `S` with `t`. We took `S` from the macOS arm64 recording of
 CmdStan, so the distance does not depend on the CmdStan recording of the
 platform that runs the check. An output or log density that is exactly 0 in
 CmdStan but not in the true value has `S = |t|` there. One that is exactly
-0 in both has no true value at that point, and the check against CmdStan
-holds it there.
+0 in both has no true value at that point. If either value is NaN or
+infinite, the two must be the same.
 
-### Where CI enforces the rule
+<a id="where-ci-enforces-the-rule"></a>
 
-A run checks a model's values against CmdStan in ULP only on the platform
-that recorded the model's CmdStan reference. Most references come from macOS
-arm64. Linux x86-64 has its own recording of the <!--gen:testing_brms_models-->124<!--/gen--> brms models,
-with Clang and with GCC. So pull requests, which run on Linux x86-64, check
-the brms models in ULP. The `fixtures` corpus is checked in ULP on every
-platform, against its macOS arm64 recording.
+### Where CI runs the replay
 
-macOS arm64 replays the corpus after a merge to `main`. It also replays it
-for a pull request that changes a file that can move a value of the replay:
-the runtime, the compiler and its pins, the build files, `stanli_check`, the
-replay script and the modules it uses, `tools/hp`, the ULP ledger, the
-CmdStan references or a local corpus model. The `changes` job in
+Pull requests replay the main corpus on Linux x86-64. macOS arm64 replays it
+after a merge to `main`. It also replays it for a pull request that changes
+a file that can move a value of the replay: the runtime, the compiler and
+its pins, the build files, `stanli_check`, the replay script and the modules
+it uses, `tools/hp`, the ULP ledger, the CmdStan references or a local
+corpus model. The `changes` job in
 [`wheels.yml`](.github/workflows/wheels.yml) has the list.
 
-The exceptions for a platform are that platform's section of the ledger. A
-platform without a section has no exceptions. An entry for Linux x86-64 must
-hold for both compilers.
+Most CmdStan references come from macOS arm64. Linux x86-64 has its own
+recording of the <!--gen:testing_brms_models-->124<!--/gen--> brms models,
+with Clang and with GCC. Every other platform replays the macOS arm64
+recording.
 
 On every platform, the relative error `|a - b| / max(|a|, |b|, 1)` of every
 value must be below 1e-9. A true value can stand in for this check, one
 value at a time. A value may miss 1e-9 if the ledger stores its true value
-in an entry of its own (not a `grad` or `wa` entry), the entry's bound on
-this platform is 10 or less, and stanli is within 10 ULP of the true value.
-The run then prints a `TRUE VALUE EXCUSES` line with the value's distance
-from CmdStan and from its true value. Every other value keeps the 1e-9
-limit, also one with a larger bound. Fast mode, `--no-wa` and the local
-corpora use no true values, so they excuse nothing.
+in an entry of its own (not a `grad` or `wa` entry), and either the entry's
+bound on this platform is 10 or less and stanli is within it, or the value
+passes the default gate by its first clause or by being no farther from the
+true value than CmdStan. The run then prints a `TRUE VALUE EXCUSES` line
+with the value's distance from CmdStan and from its true value. Every other
+value keeps the 1e-9 limit. Fast mode, `--no-wa` and the local corpora use
+no true values, so they excuse nothing.
 
-| limit | applies to | macOS arm64 | Linux x86-64 | other platforms |
-| --- | --- | --- | --- | --- |
-| 10 ULP or the ledger bound, from the true value, or 10 ULP from CmdStan | the values whose ledger entries store true values | yes | yes, or the platform's own bound | yes, or the platform's own bound |
-| 10 ULP or the ledger bound, from CmdStan | every other value | every model | brms models and the `fixtures` corpus | the `fixtures` corpus |
-| 1e-9 relative error | every value of every model, except a value within 10 ULP of its own true value | yes | yes | yes |
-| rejections and non-finite values match | every point | yes | yes | yes |
+| limit | applies to |
+| --- | --- |
+| the default gate, or the entry's bound, from the true value | the values whose ledger entries store true values, with a platform's own bound where it has one |
+| 1e-9 relative error | every value of every model, except a value that its true value excuses |
+| rejections and non-finite values match | every point |
 
-The check against the true values runs on every platform, because the true
-values do not depend on the platform. The bounds can, through each
-platform's libm. The three points are the same
-parameter values on every platform. The replay in WebAssembly and the replay
-in fast mode do not run the checks in ULP.
+The checks are the same on every platform, because the true values do not
+depend on the platform. The bounds can, through each platform's libm. The
+three points are the same parameter values on every platform. The replay in
+WebAssembly and the replay in fast mode do not use the true values.
 
 Windows runs the `fixtures` corpus and the other local corpora in CTest. It
 does not run the main corpus.
@@ -423,9 +397,8 @@ that lists its exceptions.
 
 | comparison | limit | exceptions |
 | --- | --- | --- |
-| a model's values against CmdStan | 10 ULP | [`tests/ulp_ledger.json`](tests/ulp_ledger.json) |
-| a model's values against their true values, where the ledger stores them | 10 ULP | the bounds of `true_values` in [`tests/ulp_ledger.json`](tests/ulp_ledger.json) |
-| the same, on every platform | 1e-9 relative error | `ILL_CONDITIONED` and `MISMATCH_OUTPUTS` in [`tools/verify_refs.py`](tools/verify_refs.py), and a value within 10 ULP of its own true value. They name <!--gen:testing_floored_models-->6<!--/gen--> models, which the table below marks. |
+| a model's values against their true values, where the ledger stores them | the default gate, or at least 10 ULP | the bounds of `true_values` in [`tests/ulp_ledger.json`](tests/ulp_ledger.json) |
+| a model's values against CmdStan | 1e-9 relative error | `ILL_CONDITIONED` and `MISMATCH_OUTPUTS` in [`tools/verify_refs.py`](tools/verify_refs.py), and a value that its true value excuses. They name <!--gen:testing_floored_models-->6<!--/gen--> models, which the table below marks. |
 | two gradient entries of the `fixtures` corpus against a value computed from the model's outputs | 2 ULP | none (`INDEPENDENT_VALUES` in `tools/verify_refs.py`) |
 | a model in [fast mode](#fast-mode) against CmdStan | 1e-12 relative error | `FAST_HP_CHECKED` in `tools/verify_refs.py` (1 model) |
 | stanli's execution paths against each other | every bit | [`tests/cross_path_ledger.json`](tests/cross_path_ledger.json) |
@@ -513,18 +486,19 @@ commit <!--gen:testing_accuracy_source-->`b4900908`<!--/gen-->. CI does not meas
 - The **lp**, **gradient** and **outputs** columns come in pairs. The first
   column of a pair is CmdStan's mean distance from the true value, in ULP. The
   second is stanli's. A smaller number is more accurate. We count the distance
-  with the same `S` as in the rule.
+  as [above](#the-ulp-gate).
 - If both columns of a pair are large, double arithmetic loses digits at those
   points in both engines.
 - An empty cell means that we have no 80-digit value. The 80-digit evaluator
   gives no gradient for a model with more than 300 parameters. It does not
   implement some functions, such as the ODE solvers and the wiener density. It
   skips an output that depends on a random draw.
-- **limit** is how far stanli may be from CmdStan on macOS arm64, in ULP. `10`
-  is the rule. Any other entry is the largest ledger bound for that kind of
-  value. The ledger gives the cause of each bound. A limit marked "from the
-  true value" is for the values whose entries store true values. It says how
-  far stanli may be from the true value, on every platform.
+- **limit** gives, for each kind of value with true values, the largest
+  bound from the true value in ULP, on macOS arm64 and on each platform with
+  a larger bound of its own. A value with a true value passes within that
+  bound or by the default gate. `1e-9` means that the model has no true
+  values, so the replay holds its values only to 1e-9 relative error
+  against CmdStan.
 - **also** lists other limits on the model. An ill-conditioned model and a
   known mismatch have their own relative-error limit for the values that the
   cell names.
@@ -996,7 +970,7 @@ The tables below use these words:
 A pull request that touches only documentation runs only the static checks. A
 pull request that touches only the R package runs the static checks and the R
 tests. A pull request that can change a value of the corpus replay also
-runs that replay on macOS arm64 ([see above](#where-ci-enforces-the-rule)).
+runs that replay on macOS arm64 ([see above](#where-ci-runs-the-replay)).
 To run the post-merge jobs on a branch, use
 `gh workflow run wheels.yml --ref BRANCH`. The jobs are in
 [`.github/workflows`](.github/workflows).
@@ -1005,7 +979,7 @@ To run the post-merge jobs on a branch, use
 
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
-| [corpus replay](#every-model) | log density, gradient and `write_array` rows of <!--gen:testing_models-->416<!--/gen--> models at 3 points | recorded CmdStan values, under [the rule](#the-rule) | PR on Linux x86-64, and on macOS arm64 when the PR can change its values. Post-merge on macOS arm64 and x86-64, Linux aarch64 and Linux GCC | parameter values away from the 3 points, anything on Windows, and the 10 ULP rule on any platform but macOS arm64 |
+| [corpus replay](#every-model) | log density, gradient and `write_array` rows of <!--gen:testing_models-->416<!--/gen--> models at 3 points | recorded CmdStan values and stored true values, as [the replay](#the-rule) checks them | PR on Linux x86-64, and on macOS arm64 when the PR can change its values. Post-merge on macOS arm64 and x86-64, Linux aarch64 and Linux GCC | parameter values away from the 3 points, anything on Windows, and values without a true value beyond 1e-9 |
 | [fast-mode replay](#fast-mode) | the same models compiled in fast mode | the same references, fast-mode limits | PR and post-merge, Linux x86-64 only | macOS, Windows and ARM |
 | [local corpus replays](#the-local-corpora) | log density, gradient and outputs of the function, signature, fixture and other local models | recorded CmdStan values | PR (CTest) | signatures and sizes the generators exclude |
 | [stanc3 good models](#stan-language-coverage) | the 1,382 models in stanc3's `good` integration tests at up to 5 points | recorded CmdStan values and messages, within 1e-9, with a ledger of known differences | PR (CTest) | models whose generated data CmdStan rejects |
@@ -1221,8 +1195,8 @@ The oracle has limits:
 
 Fast mode (`fast_math`, see [docs/fast-mode.md](docs/fast-mode.md)) is the
 [fast tier](#three-tiers). It may add up sums in a different order and replace
-arithmetic over observations with closed forms. The 10 ULP rule does not apply
-to it.
+arithmetic over observations with closed forms. The true values do not
+apply to it.
 `tools/verify_refs.py --fast-math` replays the same points against the same
 CmdStan references. At each point:
 
@@ -1316,25 +1290,26 @@ the tests.
 
 ## Known limits
 
-### CI enforces the 10 ULP rule for most models on one platform
+### Most values have no true value
 
-Most CmdStan references come from macOS arm64, and the run checks a model in
-ULP only on the platform that recorded its reference. A pull request runs the
-macOS arm64 replay before merge only when it changes one of the files that
-the `changes` job lists. If someone adds a file that can move a value and
-forgets to add it to that list, a pull request can move a value by more than
-10 ULP and still merge, if the value stays within 1e-9 and is not in a brms
-model or the `fixtures` corpus. The macOS run after the merge then fails.
-Linux aarch64 and macOS x86-64 replay the corpus only after a merge.
+The replay holds a value to its true value only where the ledger stores
+one: <!--gen:testing_truth_entries-->455<!--/gen--> entries of <!--gen:testing_truth_models-->89<!--/gen--> models. Every other value is held
+only to 1e-9 relative error against CmdStan, which is far looser than
+10 ULP. When we removed the strict tier, we counted 3,921 of the 1,504,551
+values that the replay compares that were more than 10 scaled ULP from
+CmdStan in the default build on macOS arm64. They are in 117 models, and 56 of those models have such a
+value with no stored true value. Closing this gap means computing true
+values for those values with `tools/hp`.
 
-The values with true values are the exception: Linux x86-64 checks them in
-pull requests. We measured most of their bounds on macOS arm64 only, so a
-bound near 10 leaves little room for another platform's libm. An entry has
-a bound for another platform only where a replay there measured more
+A pull request runs the macOS arm64 replay before merge only when it changes
+one of the files that the `changes` job lists. If someone adds a file that
+can move a value and forgets to add it to that list, a pull request can move
+a value past its true-value bound on macOS and still merge. The macOS run
+after the merge then fails. Linux aarch64 and macOS x86-64 replay the corpus
+only after a merge. We measured most bounds on macOS arm64 only, so a bound
+near 10 leaves little room for another platform's libm. An entry has a bound
+for another platform only where a replay there measured more
 (`platform_bounds`).
-
-To close this gap, someone needs to record CmdStan references for the other
-models on Linux x86-64.
 
 ### stanli is less accurate than CmdStan for some values
 
@@ -1370,13 +1345,6 @@ compute true values at more points (`--point-profile`: stanli_check's points
 3 and 4, points near a given centre, and points far out in the tails), but
 CmdStan has no values there, and only stanli_check's points 0 to 4 can be
 scored without another engine's values.
-
-### The default gate does not run in CI
-
-[The default tier](#the-default-tier) is defined and runs in `tools/hp`, but
-no CI job checks it. CI enforces the strict tier. Until the replay stores
-true values for every value and checks them on each platform, a change that
-needs the default tier cannot merge.
 
 ### Two models have a known mismatch
 
@@ -1415,5 +1383,5 @@ values in it. The big table shows 0 in their outputs column.
 - The `cmdstan_replay` references do not record a CmdStan revision. A change
   of pin does not fail that corpus.
 - Nothing tests the R interrupt path.
-- A new release can move a value by its last bits, within the rule. The
+- A new release can move a value by its last bits, within the gates. The
   release notes give the largest distance that we measured.
