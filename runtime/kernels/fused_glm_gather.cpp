@@ -1009,7 +1009,8 @@ void fused_glm_fwd(KernelCtx& ctx) {
   // keeps its d in L1; the blocks with the last eight rows still store
   // theirs, which the sums' tails read.
   bool keep_d = true;
-  const auto rows = [&](int64_t r0, int64_t r1, FwdSums& A) {
+  const auto rows = [&](int64_t r0, int64_t r1,
+                        FwdSums& A) __attribute__((always_inline)) {
     // The caller's constants as locals of this call: read through the
     // closure, a double could alias the rows' stores and be loaded again
     // on every row.
