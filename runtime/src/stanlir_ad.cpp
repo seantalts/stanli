@@ -1610,7 +1610,6 @@ class ReverseAd {
   bool pullback(const Op& op) const;
   void mark_reads(const Op& op);
   bool remat_op(uint32_t oi) const;
-  bool cheap_op(const Op& op) const;
   bool plan_remat();
   bool has_reverse(uint32_t oi) const;
   void plan_saves();
@@ -2132,33 +2131,8 @@ bool ReverseAd::remat_op(uint32_t oi) const {
   }
 }
 
-// R2, the one cost rule: a loop body's reverse recomputes a needed value
-// instead of popping it when its op is one scalar arithmetic op or one libm
-// call (a pure Unary, Binary, Ternary, Cmp, Select or Cast) and its
-// operands are available there: popped, defined outside the loop, or
-// recomputed in turn. Each recomputed value is one op, so the reverse
-// recomputes at most what the forward computed. The same op on the same
-// operand bits gives the same bits, and a pure op that succeeded in the
-// forward cannot fail on the same operands. Table reads and integer index
-// arithmetic (remat_op) recompute too.
-bool ReverseAd::cheap_op(const Op& op) const {
-  if (op.n_out != 1 || op.n_regions != 0 || (op.flags & kEffect)) return false;
-  switch (op.kind) {
-    case OpKind::Unary:
-    case OpKind::Binary:
-    case OpKind::Ternary:
-    case OpKind::Cmp:
-    case OpKind::Select:
-    case OpKind::Cast:
-      return m_.type(m_.out(op)).rank == 0;
-    default:
-      return false;
-  }
-}
-
-// Marks needed values inside a loop that the reverse recomputes (remat_op
-// or cheap_op), and marks their operands needed in turn. Returns whether
-// anything changed.
+// Marks needed values with a rematerializable definition inside a loop, and
+// marks their operands needed in turn. Returns whether anything changed.
 bool ReverseAd::plan_remat() {
   bool any = false, changed = true;
   while (changed) {
@@ -2168,8 +2142,7 @@ bool ReverseAd::plan_remat() {
       if (op.n_out != 1) continue;
       const ValueId y = m_.out(op);
       if (!needed_[y.v] || remat_[y.v] ||
-          !info_.region_repeated[info_.op_region[oi]] ||
-          !(remat_op(oi) || cheap_op(op)))
+          !info_.region_repeated[info_.op_region[oi]] || !remat_op(oi))
         continue;
       remat_[y.v] = 1;
       for (int k = 0; k < op.n_in; ++k) needed_[m_.in(op, k).v] = 1;

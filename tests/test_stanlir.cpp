@@ -452,7 +452,7 @@ void check_touched(const std::string& what, const Model& M,
 }
 
 // ---------------------------------------------------------------------------
-// Adjoints as values (R1) and recomputation instead of the tape (R2).
+// Adjoints as values: a scalar temporary has no adjoint cell.
 
 // The first For op directly in `region`, or kNone.
 uint32_t first_for(const Module& m, uint32_t region) {
@@ -535,7 +535,7 @@ void test_adjoints_as_values() {
   expect_ulp("straight line d/dx2", g[2], (double)(x[0] * x[1] / s), 4);
 }
 
-void test_recompute_in_loops() {
+void test_loop_adjoints() {
   // lp = sum_i log(exp(a x_i) + exp(b x_i)) over data x.
   const std::vector<double> xs = {0.5, -1.25, 2.0, 0.75, -0.3};
   auto M = make([&](Builder& b) {
@@ -561,11 +561,10 @@ void test_recompute_in_loops() {
   const uint32_t bf = first_for(m, m.functions[M->ad.bwd_fn].body);
   expect_true("loop: both sweeps loop", ff != kNone && bf != kNone);
   if (ff == kNone || bf == kNone) return;
-  // The trip index, for the data read; a * x_i, the exps and their sum
-  // recompute from a, b and x_i, one op each.
+  // The trip index, both exps and their sum, as before.
   const int64_t pushed = pushed_doubles(m, m.ops[ff].first_region);
-  expect_true("loop: one double per trip, got " + std::to_string(pushed),
-              pushed == 1);
+  expect_true("loop: four doubles per trip, got " + std::to_string(pushed),
+              pushed == 4);
   // The carried sum's cell (read, zeroed, added to) and the two parameters;
   // no temporary has a cell.
   const int adj = adjoint_ops(m, m.ops[bf].first_region);
@@ -2282,7 +2281,7 @@ int main() {
       {"multi_sweep_callback", test_multi_sweep_callback},
       {"touched_adjoint_ranges", test_touched_adjoint_ranges},
       {"adjoints_as_values", test_adjoints_as_values},
-      {"recompute_in_loops", test_recompute_in_loops},
+      {"loop_adjoints", test_loop_adjoints},
       {"reentrant_nested_frame", test_reentrant_nested_frame},
       {"errors", test_errors},
       {"static_var_activity", test_static_var_activity},
