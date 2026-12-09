@@ -7,6 +7,7 @@ namespace stanli {
 using namespace dens;
 
 void register_fused_glm_gather_kernel();
+void register_stdlib_density_kernels();
 
 void register_density_kernels() {
   register_fused_glm_gather_kernel();
@@ -14,7 +15,8 @@ void register_density_kernels() {
   register_kernel(code, with_cached_micro(Kernel{fn##_fwd_gen, density_bwd<n>, \
                                                  density_scratch<n>},          \
                                           density_micro<n>));
-  STANLI_SCALAR_DENSITY_LIST(STANLI_REGISTER_DENSITY)
+  STANLI_GRID_DENSITY_LIST(STANLI_REGISTER_DENSITY)
+  register_stdlib_density_kernels();
 #undef STANLI_REGISTER_DENSITY
   // Discrete densities: the outcome sits in idata, so the real-argument
   // count is what the shared backward contracts.
