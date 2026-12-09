@@ -87,8 +87,31 @@ void JitPolicy::apply_env() {
   if (env_true(std::getenv("STANLI_DISABLE_JIT"))) mode = JitMode::Off;
   if (mode != JitMode::Off && env_true(std::getenv("STANLI_JIT_FORCE")))
     mode = JitMode::Force;
+  if (env_true(std::getenv("STANLI_JIT_SYNC"))) compile = JitCompile::Inline;
   if (env_true(std::getenv("STANLI_JIT_STATS"))) stats = true;
 }
+
+namespace {
+std::atomic<JitCompile> g_compile_default{JitCompile::Background};
+}  // namespace
+
+void set_jit_compile_default(JitCompile compile) noexcept {
+  g_compile_default.store(compile, std::memory_order_relaxed);
+}
+
+JitCompile jit_compile_default() noexcept {
+  return g_compile_default.load(std::memory_order_relaxed);
+}
+
+uint64_t jit_process_token() noexcept {
+#ifdef STANLI_HAS_JIT
+  return stanli_jit_process_token();
+#else
+  return 1;
+#endif
+}
+
+void jit_register_stats_summary() { register_summary(); }
 
 namespace {
 

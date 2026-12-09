@@ -72,6 +72,20 @@ pub fn current_pid() -> u32 {
     }
 }
 
+/// A value that differs between this process and any process forked from
+/// it: the fork epoch, and the pid as well when the atfork handler is not
+/// registered. Never 0.
+pub fn process_token() -> u64 {
+    ensure_fork_tracking();
+    let epoch = FORK_EPOCH.load(Ordering::Acquire) & 0xffff_ffff;
+    let pid = if ATFORK_OK.load(Ordering::Acquire) {
+        0
+    } else {
+        u64::from(current_pid())
+    };
+    (pid << 32) | (epoch + 1)
+}
+
 pub fn origin() -> Origin {
     Origin {
         epoch: FORK_EPOCH.load(Ordering::Acquire),

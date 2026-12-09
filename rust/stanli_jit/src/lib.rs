@@ -444,6 +444,13 @@ pub unsafe extern "C" fn stanli_jit_exec_current(exec: *const Exec) -> i32 {
     i32::from(e.mem.origin().is_current())
 }
 
+/// A value that differs between this process and any process forked from
+/// it (`memory::process_token`).
+#[no_mangle]
+pub extern "C" fn stanli_jit_process_token() -> u64 {
+    memory::process_token()
+}
+
 /// Frees an exec.
 ///
 /// # Safety

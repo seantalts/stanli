@@ -263,6 +263,11 @@ compares lp, the gradient, the write_array values and the error messages
 as text with 17 significant digits. NaN prints without its sign, which is
 the one difference that the JIT allows (rust/stanli_jit/README.md). It
 replays posteriordb too when `deps/posteriordb` holds a checkout.
+`test_stanlir_background_jit` checks the switch itself: a runner switches
+only between evaluations, every gradient before and after it has the
+interpreter's bits, and a program can be destroyed, many threads can reach
+the run count at once, and a process can fork while a compile is queued or
+running. `test_jit_unload` unloads the library while a compile runs.
 
 <a id="numerical-policy"></a>
 <a id="the-rule"></a>
