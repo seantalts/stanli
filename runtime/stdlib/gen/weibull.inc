@@ -16,18 +16,32 @@ struct weibull_lpdf_family {
     const double v4 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[0]);
     const double v6 = (v4 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v11 = (x[0] != x[0]) ? 1.0 : 0.0;
-    const double v15 = std::trunc(v11);
+    const double v15 = v11;
     const double v16 = (v6 != 0.0) ? 0x1.0000000000000p+0 : v15;
     const double v18 = (v16 != 0x0.0p+0) ? 1.0 : 0.0;
     (void)x;
     return (v18 != 0.0);
+  }
+  static bool weibull_check1_fails_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v4 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[0][i]);
+      const double v6 = (v4 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
+      const double v11 = (xb[0][i] != xb[0][i]) ? 1.0 : 0.0;
+      const double v15 = v11;
+      const double v16 = (v6 != 0.0) ? 0x1.0000000000000p+0 : v15;
+      const double v18 = (v16 != 0x0.0p+0) ? 1.0 : 0.0;
+      any |= ((v18 != 0.0)) ? 1 : 0;
+    }
+    return any != 0;
   }
   // weibull_check1(y, idx)
   [[gnu::always_inline]] static void weibull_check1(const double* x, double idx) {
     const double v4 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[0]);
     const double v6 = (v4 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v11 = (x[0] != x[0]) ? 1.0 : 0.0;
-    const double v15 = std::trunc(v11);
+    const double v15 = v11;
     const double v16 = (v6 != 0.0) ? 0x1.0000000000000p+0 : v15;
     const double v18 = (v16 != 0x0.0p+0) ? 1.0 : 0.0;
     if (v18 != 0.0) {
@@ -45,24 +59,40 @@ struct weibull_lpdf_family {
   // Whether weibull_check2 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool weibull_check2_fails(const double* x) {
     const double v5 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = std::trunc(v5);
+    const double v6 = v5;
     const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v19 = std::trunc(v15);
+    const double v19 = v15;
     const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
     const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
     (void)x;
     return (v22 != 0.0);
   }
+  static bool weibull_check2_fails_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v5 = (xb[1][i] > 0x0.0p+0) ? 1.0 : 0.0;
+      const double v6 = v5;
+      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[1][i]);
+      const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
+      const double v19 = v15;
+      const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
+      const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
+      any |= ((v22 != 0.0)) ? 1 : 0;
+    }
+    return any != 0;
+  }
   // weibull_check2(alpha, idx)
   [[gnu::always_inline]] static void weibull_check2(const double* x, double idx) {
     const double v5 = (x[1] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = std::trunc(v5);
+    const double v6 = v5;
     const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v19 = std::trunc(v15);
+    const double v19 = v15;
     const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
     const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
     if (v22 != 0.0) {
@@ -80,24 +110,40 @@ struct weibull_lpdf_family {
   // Whether weibull_check3 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool weibull_check3_fails(const double* x) {
     const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = std::trunc(v5);
+    const double v6 = v5;
     const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v19 = std::trunc(v15);
+    const double v19 = v15;
     const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
     const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
     (void)x;
     return (v22 != 0.0);
   }
+  static bool weibull_check3_fails_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v5 = (xb[2][i] > 0x0.0p+0) ? 1.0 : 0.0;
+      const double v6 = v5;
+      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[2][i]);
+      const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
+      const double v19 = v15;
+      const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
+      const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
+      any |= ((v22 != 0.0)) ? 1 : 0;
+    }
+    return any != 0;
+  }
   // weibull_check3(sigma, idx)
   [[gnu::always_inline]] static void weibull_check3(const double* x, double idx) {
     const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = std::trunc(v5);
+    const double v6 = v5;
     const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v19 = std::trunc(v15);
+    const double v19 = v15;
     const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
     const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
     if (v22 != 0.0) {
@@ -118,6 +164,15 @@ struct weibull_lpdf_family {
     else if constexpr (c == 1) return weibull_check2_fails(x);
     else if constexpr (c == 2) return weibull_check3_fails(x);
     (void)x;
+    return false;
+  }
+  template <int c>
+  static bool fails_block(const double* const* xb, int nb) {
+    if constexpr (c == 0) return weibull_check1_fails_block(xb, nb);
+    else if constexpr (c == 1) return weibull_check2_fails_block(xb, nb);
+    else if constexpr (c == 2) return weibull_check3_fails_block(xb, nb);
+    (void)xb;
+    (void)nb;
     return false;
   }
   template <int c>
@@ -145,6 +200,16 @@ struct weibull_lpdf_family {
     const double v2 = (x[0] < 0x0.0p+0) ? 1.0 : 0.0;
     const double v8 = (v2 != 0.0) ? -std::numeric_limits<double>::infinity() : 0x0.0p+0;
     return v8;
+  }
+  static bool outside_support_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v2 = (xb[0][i] < 0x0.0p+0) ? 1.0 : 0.0;
+      const double v8 = (v2 != 0.0) ? -std::numeric_limits<double>::infinity() : 0x0.0p+0;
+      any |= ((v8 == -std::numeric_limits<double>::infinity())) ? 1 : 0;
+    }
+    return any != 0;
   }
   // weibull_element_10, every op per element
   template <bool kGrad>

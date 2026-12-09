@@ -331,7 +331,8 @@ def value_op(op, V):
             die(f"a cast to int of a value that is not a comparison")
         x = V(ins[0])
         return {0: f"const double v{o} = {x};",
-                1: f"const double v{o} = std::trunc({x});",
+                # A comparison is 0 or 1 already: the cast to int is it.
+                1: f"const double v{o} = {x};",
                 2: f"const double v{o} = ({x} != 0.0) ? 1.0 : 0.0;"}[op["sub"]]
     if k == "Select":
         c, a, b = (V(i) for i in ins)
@@ -445,14 +446,14 @@ def emit_fails(ops, V, prog, fam, ind, sink):
             c = emit_fails(op["regions"][0][1], V, prog, fam, ind, sink)
             if c is None:
                 return None
-            cond = c if cond is None else f"({cond}) || ({c})"
+            cond = c if cond is None else f"({cond}) | ({c})"
             continue
         if k == "If" and not op["outs"]:
             (_, then), (_, other) = op["regions"]
             if not rejects(then) or any(o["kind"] in ("Reject", "For", "If") for o in other):
                 return None
             c = f"({V(op['ins'][0])} != 0.0)"
-            cond = c if cond is None else f"({cond}) || {c}"
+            cond = c if cond is None else f"({cond}) | {c}"
             continue
         if op["outs"] and not any(o in used for o in op["outs"]):
             continue
@@ -494,6 +495,7 @@ def emit_check(fam, c, env, L):
         L.append("    (void)x;")
         L.append(f"    return {pcond};")
     L.append("  }")
+    emit_any_lane(L, f"{fn}_fails_block", pbody, pcond)
     L.append(f"  // {fn}({', '.join(params)}, idx)")
     L.append(f"  [[gnu::always_inline]] static void {fn}(const double* x, double idx) {{")
     body = []
@@ -520,6 +522,43 @@ def emit_support(fam, env, L):
     res = emit_block(ops, V, prog, fam, "    ", body)
     L += body
     L.append(f"    return {V(res[0])};")
+    L.append("  }")
+    emit_any_lane(L, "outside_support_block", body,
+                  f"({V(res[0])} == -std::numeric_limits<double>::infinity())")
+
+
+def emit_any_lane(L, name, body, cond):
+    """Whether cond holds at any of a block's first nb lanes: the
+    straight-line body as one loop over the lanes, an OR reduction."""
+    if cond is None:
+        L.append(f"  static bool {name}(const double* const*, int) {{ return true; }}")
+        return
+    if any(re.match(r'\s*(if|double v\d+;|\})', b) or "} else {" in b for b in body):
+        # Not straight-line: the lanes one at a time.
+        L.append(f"  static bool {name}(const double* const* xb, int nb) {{")
+        L.append("    bool any = false;")
+        L.append("    for (int i = 0; i < nb; ++i) {")
+        L.append("      double x[kArgs] = {};")
+        L.append("      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;")
+        L += ["    " + b for b in body]
+        L.append(f"      any |= {cond};")
+        L.append("    }")
+        L.append("    return any;")
+        L.append("  }")
+        return
+    local = set(re.findall(r'const double (v\d+) = ', " ".join(body)))
+    L.append(f"  static bool {name}(const double* const* xb, int nb) {{")
+    L.append("    int any = 0;")
+    L.append("    STANLI_LANES")
+    L.append("    for (int i = 0; i < nb; ++i) {")
+    for b in body:
+        t = to_lanes(b.strip(), local)
+        if re.match(r'v\d+ = ', t):
+            t = "const double " + t
+        L.append(f"      {t}")
+    L.append(f"      any |= ({to_lanes(cond, local)}) ? 1 : 0;")
+    L.append("    }")
+    L.append("    return any != 0;")
     L.append("  }")
 
 
@@ -993,6 +1032,14 @@ def emit_family(fam, env):
     L.append("    return false;")
     L.append("  }")
     L.append("  template <int c>")
+    L.append("  static bool fails_block(const double* const* xb, int nb) {")
+    for c, (fn, _) in enumerate(fam["checks"]):
+        L.append(f"    {'if' if c == 0 else 'else if'} constexpr (c == {c}) return {fn}_fails_block(xb, nb);")
+    L.append("    (void)xb;")
+    L.append("    (void)nb;")
+    L.append("    return false;")
+    L.append("  }")
+    L.append("  template <int c>")
     L.append("  [[gnu::always_inline]] static void check(const double* x, double idx) {")
     for c, (fn, _) in enumerate(fam["checks"]):
         L.append(f"    {'if' if c == 0 else 'else if'} constexpr (c == {c}) {fn}(x, idx);")
@@ -1012,6 +1059,7 @@ def emit_family(fam, env):
         emit_support(fam, env, L)
     else:
         L.append("  static double support(const double*) { return 0.0; }")
+        L.append("  static bool outside_support_block(const double* const*, int) { return false; }")
     # The sets of terms that a call keeps: all of them, or with propto the
     # terms that read an autodiff argument, for every activity mask.
     keeps = set()

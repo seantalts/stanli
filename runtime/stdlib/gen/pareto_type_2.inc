@@ -14,15 +14,26 @@ struct pareto_type_2_lpdf_family {
   // Whether pareto_type_2_check1 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool pareto_type_2_check1_fails(const double* x) {
     const double v8 = (x[0] >= x[1]) ? 1.0 : 0.0;
-    const double v9 = std::trunc(v8);
+    const double v9 = v8;
     const double v11 = (v9 == 0x0.0p+0) ? 1.0 : 0.0;
     (void)x;
     return (v11 != 0.0);
   }
+  static bool pareto_type_2_check1_fails_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v8 = (xb[0][i] >= xb[1][i]) ? 1.0 : 0.0;
+      const double v9 = v8;
+      const double v11 = (v9 == 0x0.0p+0) ? 1.0 : 0.0;
+      any |= ((v11 != 0.0)) ? 1 : 0;
+    }
+    return any != 0;
+  }
   // pareto_type_2_check1(y, mu, idx)
   [[gnu::always_inline]] static void pareto_type_2_check1(const double* x, double idx) {
     const double v8 = (x[0] >= x[1]) ? 1.0 : 0.0;
-    const double v9 = std::trunc(v8);
+    const double v9 = v8;
     const double v11 = (v9 == 0x0.0p+0) ? 1.0 : 0.0;
     if (v11 != 0.0) {
       const double v22 = (idx > 0x0.0p+0) ? 1.0 : 0.0;
@@ -39,24 +50,40 @@ struct pareto_type_2_lpdf_family {
   // Whether pareto_type_2_check2 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool pareto_type_2_check2_fails(const double* x) {
     const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = std::trunc(v5);
+    const double v6 = v5;
     const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v19 = std::trunc(v15);
+    const double v19 = v15;
     const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
     const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
     (void)x;
     return (v22 != 0.0);
   }
+  static bool pareto_type_2_check2_fails_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v5 = (xb[2][i] > 0x0.0p+0) ? 1.0 : 0.0;
+      const double v6 = v5;
+      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[2][i]);
+      const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
+      const double v19 = v15;
+      const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
+      const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
+      any |= ((v22 != 0.0)) ? 1 : 0;
+    }
+    return any != 0;
+  }
   // pareto_type_2_check2(lambda, idx)
   [[gnu::always_inline]] static void pareto_type_2_check2(const double* x, double idx) {
     const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = std::trunc(v5);
+    const double v6 = v5;
     const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v19 = std::trunc(v15);
+    const double v19 = v15;
     const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
     const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
     if (v22 != 0.0) {
@@ -74,24 +101,40 @@ struct pareto_type_2_lpdf_family {
   // Whether pareto_type_2_check3 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool pareto_type_2_check3_fails(const double* x) {
     const double v5 = (x[3] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = std::trunc(v5);
+    const double v6 = v5;
     const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v19 = std::trunc(v15);
+    const double v19 = v15;
     const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
     const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
     (void)x;
     return (v22 != 0.0);
   }
+  static bool pareto_type_2_check3_fails_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v5 = (xb[3][i] > 0x0.0p+0) ? 1.0 : 0.0;
+      const double v6 = v5;
+      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[3][i]);
+      const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
+      const double v19 = v15;
+      const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
+      const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
+      any |= ((v22 != 0.0)) ? 1 : 0;
+    }
+    return any != 0;
+  }
   // pareto_type_2_check3(alpha, idx)
   [[gnu::always_inline]] static void pareto_type_2_check3(const double* x, double idx) {
     const double v5 = (x[3] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = std::trunc(v5);
+    const double v6 = v5;
     const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[3]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v19 = std::trunc(v15);
+    const double v19 = v15;
     const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
     const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
     if (v22 != 0.0) {
@@ -115,6 +158,15 @@ struct pareto_type_2_lpdf_family {
     return false;
   }
   template <int c>
+  static bool fails_block(const double* const* xb, int nb) {
+    if constexpr (c == 0) return pareto_type_2_check1_fails_block(xb, nb);
+    else if constexpr (c == 1) return pareto_type_2_check2_fails_block(xb, nb);
+    else if constexpr (c == 2) return pareto_type_2_check3_fails_block(xb, nb);
+    (void)xb;
+    (void)nb;
+    return false;
+  }
+  template <int c>
   [[gnu::always_inline]] static void check(const double* x, double idx) {
     if constexpr (c == 0) pareto_type_2_check1(x, idx);
     else if constexpr (c == 1) pareto_type_2_check2(x, idx);
@@ -135,6 +187,7 @@ struct pareto_type_2_lpdf_family {
     (void)idx;
   }
   static double support(const double*) { return 0.0; }
+  static bool outside_support_block(const double* const*, int) { return false; }
   // pareto_type_2_element_4, every op per element
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,

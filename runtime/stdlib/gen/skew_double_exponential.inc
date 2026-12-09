@@ -17,6 +17,15 @@ struct skew_double_exponential_lpdf_family {
     (void)x;
     return (v4 != 0.0);
   }
+  static bool skew_double_exponential_check1_fails_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v4 = (xb[0][i] != xb[0][i]) ? 1.0 : 0.0;
+      any |= ((v4 != 0.0)) ? 1 : 0;
+    }
+    return any != 0;
+  }
   // skew_double_exponential_check1(y, idx)
   [[gnu::always_inline]] static void skew_double_exponential_check1(const double* x, double idx) {
     const double v4 = (x[0] != x[0]) ? 1.0 : 0.0;
@@ -37,18 +46,32 @@ struct skew_double_exponential_lpdf_family {
     const double v4 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v6 = (v4 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v11 = (x[1] != x[1]) ? 1.0 : 0.0;
-    const double v15 = std::trunc(v11);
+    const double v15 = v11;
     const double v16 = (v6 != 0.0) ? 0x1.0000000000000p+0 : v15;
     const double v18 = (v16 != 0x0.0p+0) ? 1.0 : 0.0;
     (void)x;
     return (v18 != 0.0);
+  }
+  static bool skew_double_exponential_check2_fails_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v4 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[1][i]);
+      const double v6 = (v4 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
+      const double v11 = (xb[1][i] != xb[1][i]) ? 1.0 : 0.0;
+      const double v15 = v11;
+      const double v16 = (v6 != 0.0) ? 0x1.0000000000000p+0 : v15;
+      const double v18 = (v16 != 0x0.0p+0) ? 1.0 : 0.0;
+      any |= ((v18 != 0.0)) ? 1 : 0;
+    }
+    return any != 0;
   }
   // skew_double_exponential_check2(mu, idx)
   [[gnu::always_inline]] static void skew_double_exponential_check2(const double* x, double idx) {
     const double v4 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[1]);
     const double v6 = (v4 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
     const double v11 = (x[1] != x[1]) ? 1.0 : 0.0;
-    const double v15 = std::trunc(v11);
+    const double v15 = v11;
     const double v16 = (v6 != 0.0) ? 0x1.0000000000000p+0 : v15;
     const double v18 = (v16 != 0x0.0p+0) ? 1.0 : 0.0;
     if (v18 != 0.0) {
@@ -66,24 +89,40 @@ struct skew_double_exponential_lpdf_family {
   // Whether skew_double_exponential_check3 rejects at x (true when that is not straight-line).
   [[gnu::always_inline]] static bool skew_double_exponential_check3_fails(const double* x) {
     const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = std::trunc(v5);
+    const double v6 = v5;
     const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v19 = std::trunc(v15);
+    const double v19 = v15;
     const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
     const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
     (void)x;
     return (v22 != 0.0);
   }
+  static bool skew_double_exponential_check3_fails_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v5 = (xb[2][i] > 0x0.0p+0) ? 1.0 : 0.0;
+      const double v6 = v5;
+      const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
+      const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, xb[2][i]);
+      const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
+      const double v19 = v15;
+      const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
+      const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
+      any |= ((v22 != 0.0)) ? 1 : 0;
+    }
+    return any != 0;
+  }
   // skew_double_exponential_check3(sigma, idx)
   [[gnu::always_inline]] static void skew_double_exponential_check3(const double* x, double idx) {
     const double v5 = (x[2] > 0x0.0p+0) ? 1.0 : 0.0;
-    const double v6 = std::trunc(v5);
+    const double v6 = v5;
     const double v8 = (v6 == 0x0.0p+0) ? 1.0 : 0.0;
     const double v13 = ir::unary_value_of<(ir::UnaryOp)10>(0u, x[2]);
     const double v15 = (v13 == std::numeric_limits<double>::infinity()) ? 1.0 : 0.0;
-    const double v19 = std::trunc(v15);
+    const double v19 = v15;
     const double v20 = (v8 != 0.0) ? 0x1.0000000000000p+0 : v19;
     const double v22 = (v20 != 0x0.0p+0) ? 1.0 : 0.0;
     if (v22 != 0.0) {
@@ -102,17 +141,30 @@ struct skew_double_exponential_lpdf_family {
   [[gnu::always_inline]] static bool skew_double_exponential_check4_fails(const double* x) {
     const double v5 = (0x0.0p+0 <= x[3]) ? 1.0 : 0.0;
     const double v10 = (x[3] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-    const double v14 = std::trunc(v10);
+    const double v14 = v10;
     const double v16 = (v5 != 0.0) ? v14 : 0x0.0p+0;
     const double v18 = (v16 == 0x0.0p+0) ? 1.0 : 0.0;
     (void)x;
     return (v18 != 0.0);
   }
+  static bool skew_double_exponential_check4_fails_block(const double* const* xb, int nb) {
+    int any = 0;
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double v5 = (0x0.0p+0 <= xb[3][i]) ? 1.0 : 0.0;
+      const double v10 = (xb[3][i] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
+      const double v14 = v10;
+      const double v16 = (v5 != 0.0) ? v14 : 0x0.0p+0;
+      const double v18 = (v16 == 0x0.0p+0) ? 1.0 : 0.0;
+      any |= ((v18 != 0.0)) ? 1 : 0;
+    }
+    return any != 0;
+  }
   // skew_double_exponential_check4(tau, idx)
   [[gnu::always_inline]] static void skew_double_exponential_check4(const double* x, double idx) {
     const double v5 = (0x0.0p+0 <= x[3]) ? 1.0 : 0.0;
     const double v10 = (x[3] <= 0x1.0000000000000p+0) ? 1.0 : 0.0;
-    const double v14 = std::trunc(v10);
+    const double v14 = v10;
     const double v16 = (v5 != 0.0) ? v14 : 0x0.0p+0;
     const double v18 = (v16 == 0x0.0p+0) ? 1.0 : 0.0;
     if (v18 != 0.0) {
@@ -134,6 +186,16 @@ struct skew_double_exponential_lpdf_family {
     else if constexpr (c == 2) return skew_double_exponential_check3_fails(x);
     else if constexpr (c == 3) return skew_double_exponential_check4_fails(x);
     (void)x;
+    return false;
+  }
+  template <int c>
+  static bool fails_block(const double* const* xb, int nb) {
+    if constexpr (c == 0) return skew_double_exponential_check1_fails_block(xb, nb);
+    else if constexpr (c == 1) return skew_double_exponential_check2_fails_block(xb, nb);
+    else if constexpr (c == 2) return skew_double_exponential_check3_fails_block(xb, nb);
+    else if constexpr (c == 3) return skew_double_exponential_check4_fails_block(xb, nb);
+    (void)xb;
+    (void)nb;
     return false;
   }
   template <int c>
@@ -160,6 +222,7 @@ struct skew_double_exponential_lpdf_family {
     (void)idx;
   }
   static double support(const double*) { return 0.0; }
+  static bool outside_support_block(const double* const*, int) { return false; }
   // skew_double_exponential_element_8, every op per element
   template <bool kGrad>
   [[gnu::always_inline]] static inline double v0(const double* x, const double* pre,
@@ -168,7 +231,7 @@ struct skew_double_exponential_lpdf_family {
     (void)act;
     const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
     const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v12 = std::trunc(v11);
+    const double v12 = v11;
     const double v13 = v12;
     const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v13);
     const double v19 = (0x1.0000000000000p+1) * (v13) + (-(0x1.0000000000000p+0));
@@ -209,7 +272,7 @@ struct skew_double_exponential_lpdf_family {
       [[maybe_unused]] double sink = 0.0;
       const double v9 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
       const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v12 = std::trunc(v11);
+      const double v12 = v11;
       const double v13 = v12;
       const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v13);
       const double v19 = (0x1.0000000000000p+1) * (v13) + (-(0x1.0000000000000p+0));
@@ -236,7 +299,7 @@ struct skew_double_exponential_lpdf_family {
     pre[0] = v9;
     const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
     pre[1] = v11;
-    const double v12 = std::trunc(v11);
+    const double v12 = v11;
     pre[2] = v12;
     const double v13 = v12;
     pre[3] = v13;
@@ -308,7 +371,7 @@ struct skew_double_exponential_lpdf_family {
     pre[0] = v9;
     const double v11 = (v9 >= 0x0.0p+0) ? 1.0 : 0.0;
     pre[1] = v11;
-    const double v12 = std::trunc(v11);
+    const double v12 = v11;
     pre[2] = v12;
     const double v13 = v12;
     pre[3] = v13;
@@ -383,7 +446,7 @@ struct skew_double_exponential_lpdf_family {
     const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9);
     const double v11 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
     const double v13 = (v11 >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v14 = std::trunc(v13);
+    const double v14 = v13;
     const double v15 = v14;
     const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v15);
     const double v21 = (0x1.0000000000000p+1) * (v15) + (-(0x1.0000000000000p+0));
@@ -434,7 +497,7 @@ struct skew_double_exponential_lpdf_family {
       const double v10 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v9[i]);
       const double v11 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
       const double v13 = (v11 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v14 = std::trunc(v13);
+      const double v14 = v13;
       const double v15 = v14;
       const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v15);
       const double v21 = (0x1.0000000000000p+1) * (v15) + (-(0x1.0000000000000p+0));
@@ -465,7 +528,7 @@ struct skew_double_exponential_lpdf_family {
     pre[0] = v11;
     const double v13 = (v11 >= 0x0.0p+0) ? 1.0 : 0.0;
     pre[1] = v13;
-    const double v14 = std::trunc(v13);
+    const double v14 = v13;
     pre[2] = v14;
     const double v15 = v14;
     pre[3] = v15;
@@ -591,7 +654,7 @@ struct skew_double_exponential_lpdf_family {
     pre[0] = v11;
     const double v13 = (v11 >= 0x0.0p+0) ? 1.0 : 0.0;
     pre[1] = v13;
-    const double v14 = std::trunc(v13);
+    const double v14 = v13;
     pre[2] = v14;
     const double v15 = v14;
     pre[3] = v15;
@@ -683,7 +746,7 @@ struct skew_double_exponential_lpdf_family {
     const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9, v10);
     const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
     const double v14 = (v12 >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v15 = std::trunc(v14);
+    const double v15 = v14;
     const double v16 = v15;
     const double v18 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v16);
     const double v22 = (0x1.0000000000000p+1) * (v16) + (-(0x1.0000000000000p+0));
@@ -731,7 +794,7 @@ struct skew_double_exponential_lpdf_family {
       const double v11 = ir::binary_value_of<(ir::BinaryOp)0>(v9[i], v10);
       const double v12 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
       const double v14 = (v12 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v15 = std::trunc(v14);
+      const double v15 = v14;
       const double v16 = v15;
       const double v18 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v16);
       const double v22 = (0x1.0000000000000p+1) * (v16) + (-(0x1.0000000000000p+0));
@@ -761,7 +824,7 @@ struct skew_double_exponential_lpdf_family {
     pre[0] = v12;
     const double v14 = (v12 >= 0x0.0p+0) ? 1.0 : 0.0;
     pre[1] = v14;
-    const double v15 = std::trunc(v14);
+    const double v15 = v14;
     pre[2] = v15;
     const double v16 = v15;
     pre[3] = v16;
@@ -891,7 +954,7 @@ struct skew_double_exponential_lpdf_family {
     const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v13);
     const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
     const double v17 = (v15 >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v18 = std::trunc(v17);
+    const double v18 = v17;
     const double v19 = v18;
     const double v21 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v19);
     const double v25 = (0x1.0000000000000p+1) * (v19) + (-(0x1.0000000000000p+0));
@@ -949,7 +1012,7 @@ struct skew_double_exponential_lpdf_family {
       const double v14 = ir::binary_value_of<(ir::BinaryOp)0>(v10, v13);
       const double v15 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
       const double v17 = (v15 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v18 = std::trunc(v17);
+      const double v18 = v17;
       const double v19 = v18;
       const double v21 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v19);
       const double v25 = (0x1.0000000000000p+1) * (v19) + (-(0x1.0000000000000p+0));
@@ -982,7 +1045,7 @@ struct skew_double_exponential_lpdf_family {
     pre[0] = v15;
     const double v17 = (v15 >= 0x0.0p+0) ? 1.0 : 0.0;
     pre[1] = v17;
-    const double v18 = std::trunc(v17);
+    const double v18 = v17;
     pre[2] = v18;
     const double v19 = v18;
     pre[3] = v19;
@@ -1297,7 +1360,7 @@ struct skew_double_exponential_lpdf_family {
     const double v16 = ir::binary_value_of<(ir::BinaryOp)0>(v12, v15);
     const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(x[0], x[1]);
     const double v19 = (v17 >= 0x0.0p+0) ? 1.0 : 0.0;
-    const double v20 = std::trunc(v19);
+    const double v20 = v19;
     const double v21 = v20;
     const double v23 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v21);
     const double v27 = (0x1.0000000000000p+1) * (v21) + (-(0x1.0000000000000p+0));
@@ -1356,7 +1419,7 @@ struct skew_double_exponential_lpdf_family {
       const double v16 = ir::binary_value_of<(ir::BinaryOp)0>(v12, v15);
       const double v17 = ir::binary_value_of<(ir::BinaryOp)1>(xb[0][i], xb[1][i]);
       const double v19 = (v17 >= 0x0.0p+0) ? 1.0 : 0.0;
-      const double v20 = std::trunc(v19);
+      const double v20 = v19;
       const double v21 = v20;
       const double v23 = ir::binary_value_of<(ir::BinaryOp)1>(0x1.0000000000000p+0, v21);
       const double v27 = (0x1.0000000000000p+1) * (v21) + (-(0x1.0000000000000p+0));

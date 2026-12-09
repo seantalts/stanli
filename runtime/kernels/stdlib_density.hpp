@@ -119,8 +119,19 @@ constexpr int kB = 64;
 #define STANLI_LANES
 #endif
 
-// log and exp of a block's first nb lanes through Eigen's packet functions,
-// a whole block as a fixed-size array.
+// log and exp of a block's first nb lanes: Eigen's packet functions where
+// they are faster than libm's (NEON; AVX2 builds), libm's otherwise (the
+// SSE2 baseline of x86-64, where Eigen's packet log takes 4 ns an element
+// and glibc's log 2.9), a whole block as a fixed-size array. The choice is
+// the build's, so both engines take the same one.
+#if defined(__x86_64__) && !defined(__AVX2__)
+inline void block_log(const double* in, double* out, int nb) {
+  for (int i = 0; i < nb; ++i) out[i] = std::log(in[i]);
+}
+inline void block_exp(const double* in, double* out, int nb) {
+  for (int i = 0; i < nb; ++i) out[i] = std::exp(in[i]);
+}
+#else
 inline void block_log(const double* in, double* out, int nb) {
   if (nb == kB) {
     Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
@@ -139,6 +150,7 @@ inline void block_exp(const double* in, double* out, int nb) {
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).exp();
 }
+#endif
 
 // log1p of a block's lanes through Eigen's packet log1p. Stan Math's log1p
 // (aux kLog1pChecked) throws for x < -1: when a lane is below, the lanes run
@@ -158,6 +170,29 @@ inline void block_log1p(const double* in, double* out, int nb) {
 inline double block_sum(const double* v, int m) {
   if (m == kB) return Eigen::Map<const Eigen::Array<double, kB, 1>>(v).sum();
   return Eigen::Map<const Eigen::ArrayXd>(v, m).sum();
+}
+
+// Whether fn(xb, nb) holds for any block of the first len elements of the
+// arguments in mask: a block reads a vector argument in place and a length-1
+// argument from a buffer of copies, so that the predicate is one loop over
+// its lanes at a unit stride, which vectorizes.
+template <int K, class Fn>
+inline bool any_block(const ArgView* a, unsigned mask, int64_t len, Fn fn) {
+  alignas(64) double same[K][kB];
+  const double* xb[K] = {};
+  for (int k = 0; k < K; ++k)
+    if ((mask >> k) & 1 && a[k].len == 1) {
+      std::fill(same[k], same[k] + kB, a[k].data[0]);
+      xb[k] = same[k];
+    }
+  bool any = false;
+  for (int64_t n0 = 0; n0 < len; n0 += kB) {
+    const int m = (int)std::min<int64_t>(kB, len - n0);
+    for (int k = 0; k < K; ++k)
+      if ((mask >> k) & 1 && a[k].len != 1) xb[k] = a[k].data + n0;
+    any |= fn(xb, m);
+  }
+  return any;
 }
 
 // fn(std::integral_constant<int, c>{}) for each check c of F, in order.
@@ -211,21 +246,10 @@ void density_fwd(KernelCtx& ctx) {
           const bool named_vector = a[F::kCheckNames[c]].len != 1;
           // First whether any element fails, without a branch per
           // element; only then the check, which raises the first failure.
-          bool bad = false;
-          {
-            const double* p[K];
-            int64_t st[K];
-            double xl[K] = {};
-            for (int k = 0; k < K; ++k) {
-              p[k] = a[k].data;
-              st[k] = a[k].len == 1 ? 0 : 1;
-            }
-            for (int64_t n = 0; n < len; ++n) {
-              for (int k = 0; k < K; ++k)
-                if ((F::kCheckArgs[c] >> k) & 1) xl[k] = p[k][n * st[k]];
-              bad |= F::template fails<c>(xl);
-            }
-          }
+          const bool bad = any_block<K>(
+              a, F::kCheckArgs[c], len, [](const double* const* xb, int nb) {
+                return F::template fails_block<c>(xb, nb);
+              });
           for (int64_t n = 0; bad && n < len; ++n) {
             for (int k = 0; k < K; ++k)
               if ((F::kCheckArgs[c] >> k) & 1)
@@ -318,18 +342,10 @@ void density_fwd(KernelCtx& ctx) {
   };
   if (empty || keep == 0) return no_gradient(0.0);
   if (F::kSupport) {
-    bool outside = false;
-    const double* p[K];
-    int64_t st[K];
-    double xl[K];
-    for (int k = 0; k < K; ++k) {
-      p[k] = a[k].data;
-      st[k] = a[k].len == 1 ? 0 : 1;
-    }
-    for (int64_t n = 0; n < N; ++n) {
-      for (int k = 0; k < K; ++k) xl[k] = p[k][n * st[k]];
-      outside |= F::support(xl) == kNegInf;
-    }
+    const bool outside =
+        any_block<K>(a, (1u << K) - 1, N, [](const double* const* xb, int nb) {
+          return F::outside_support_block(xb, nb);
+        });
     if (outside) return no_gradient(kNegInf);
   }
   load(0);
