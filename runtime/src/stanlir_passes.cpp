@@ -7462,6 +7462,139 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
   return done;
 }
 
+// The constant flat positions that Gather or Extract `op` reads from its
+// input 0, each in range; false when they are not all known.
+bool const_read_positions(const Module& m, const FnInfo& I, const Op& op,
+                          std::set<int64_t>* pos) {
+  const Type& t = m.type(m.in(op, 0));
+  if (op.kind == OpKind::Extract) {
+    const int64_t k = const_flat_index(m, I, op, 1, op.n_in - 1, t);
+    if (k < 0) return false;
+    pos->insert(k);
+    return true;
+  }
+  if (op.kind != OpKind::Gather || op.n_in != 2) return false;
+  const ValueId idx = m.in(op, 1);
+  const double* p = const_data(m, I, idx);
+  if (!p) return false;
+  if (op.law == kGatherRun) {
+    const int64_t n = len(m, m.out(op, 0));
+    if (len(m, idx) != 1 || p[0] != std::trunc(p[0]) || p[0] < 0 ||
+        p[0] + (double)n > (double)t.size())
+      return false;
+    for (int64_t k = 0; k < n; ++k) pos->insert((int64_t)p[0] + k);
+    return true;
+  }
+  if (op.law != 0) return false;
+  for (int64_t k = 0; k < len(m, idx); ++k) {
+    if (p[k] != std::trunc(p[k]) || p[k] < 0 || p[k] >= (double)t.size())
+      return false;
+    pos->insert((int64_t)p[k]);
+  }
+  return true;
+}
+
+// A For loop whose trips all compute the same values runs one trip.
+// Conditions, on a body without regions:
+//  - every op is pure (no effect, Rng, tape or stateful kernel) and none
+//    reads the induction variable;
+//  - each carried value is yielded as a chain of single-element Inserts at
+//    constant flat positions W into the body's argument, each version read
+//    only by the next Insert (or the Yield);
+//  - every other read of a carried argument is a Gather or Extract at
+//    constant positions R with R and W disjoint.
+// Proof: let x0 be the initial values and x_t the values after trip t.
+// Trip t reads x_{t-1} only outside W, where every trip leaves x0's
+// elements, and otherwise only loop invariants; so every trip computes the
+// same values, throws (or not) as trip 1 does, and writes the same elements
+// at W: x_t = x_1 for t >= 1. The trips after the first only overwrite
+// those elements with equal values, so they change no value, and their
+// reverse sweeps add only zero adjoints (the values they computed are
+// overwritten unread). Keeping trip 1 alone keeps every value and every
+// error; an adjoint can change only in the sign of a zero.
+int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
+  const FnInfo I = analyze(m, fn_idx);
+  int n = 0;
+  for (uint32_t oi : I.ops) {
+    const Op loop = m.ops[oi];
+    if (loop.kind != OpKind::For || loop.law != 0 || loop.n_regions != 1 ||
+        loop.n_out == 0 || loop.n_in != loop.n_out + 2)
+      continue;
+    const Region& body = m.region(loop, 0);
+    if (body.args.size() != (size_t)loop.n_out + 1 || body.ops.empty() ||
+        I.n_uses(body.args[0]) != 0)
+      continue;
+    const Op& y = m.ops[body.ops.back()];
+    if (y.kind != OpKind::Yield || y.n_in != loop.n_out) continue;
+    bool ok = true;
+    for (size_t k = 0; ok && k + 1 < body.ops.size(); ++k) {
+      const Op& op = m.ops[body.ops[k]];
+      ok = op.n_regions == 0 && pure_kind(m, op);
+    }
+    std::unordered_set<uint32_t> chain;
+    for (int c = 0; ok && c < loop.n_out; ++c) {
+      const ValueId arg = body.args[(size_t)c + 1];
+      std::set<int64_t> written, read;
+      ValueId cur = m.in(y, c);
+      uint32_t first = kNone;
+      while (ok && cur != arg) {
+        const uint32_t d = I.def(cur);
+        if (d == kNone || I.op_region[d] != loop.first_region ||
+            !single_element_insert(m, m.ops[d]) || I.n_uses(cur) != 1) {
+          ok = false;
+          break;
+        }
+        const Op& w = m.ops[d];
+        const int64_t k =
+            const_flat_index(m, I, w, 1, w.n_in - 2, m.type(m.in(w, 0)));
+        if (k < 0) ok = false;
+        written.insert(k);
+        chain.insert(d);
+        first = d;
+        cur = m.in(w, 0);
+      }
+      if (!ok) break;
+      for (const auto& u : I.users[arg.v]) {
+        if (u.first == first && u.second == 0) continue;
+        if (u.first == body.ops.back()) {  // the Yield passes it through
+          if (first != kNone) ok = false;
+          continue;
+        }
+        const Op& r = m.ops[u.first];
+        if (u.second != 0 || !const_read_positions(m, I, r, &read)) ok = false;
+      }
+      for (int64_t k : read) ok = ok && !written.count(k);
+    }
+    if (!ok) continue;
+    int64_t lo = 0, hi = 0;
+    if (for_bounds(m, I, loop, &lo, &hi)) {
+      if (hi <= lo) continue;  // no trip or one already
+      const double one = (double)lo;
+      const auto c = new_const(m, m.type(m.in(loop, 0)), &one);
+      vector<ValueId> ins{c.second, c.second};
+      for (int k = 2; k < loop.n_in; ++k) ins.push_back(m.in(loop, k));
+      set_ins(m, oi, ins);
+      vector<uint32_t>& pops = m.regions[I.op_region[oi]].ops;
+      pops.insert(pops.begin() + I.op_pos[oi], c.first);
+    } else {
+      // At most one trip: hi' = hi > lo ? lo : hi.
+      const ValueId l = m.in(loop, 0), h = m.in(loop, 1);
+      Type b1 = Type::scalar();
+      b1.elem = Elem::I1;
+      const ValueId gt = add_value(m, b1);
+      const uint32_t cmp =
+          add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Gt, {h, l}, {gt});
+      const ValueId h1 = add_value(m, m.type(h));
+      const uint32_t sel = add_op(m, OpKind::Select, 0, {gt, l, h}, {h1});
+      m.operands[m.ops[oi].first_in + 1] = h1;
+      vector<uint32_t>& pops = m.regions[I.op_region[oi]].ops;
+      pops.insert(pops.begin() + I.op_pos[oi], {cmp, sel});
+    }
+    ++n;
+  }
+  if (stats) stats->loops_collapsed += n;
+  return n;
+}
 }  // namespace
 
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
@@ -7491,6 +7624,7 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     }
     if (opt.const_fold || opt.licm)
       pass_const_fold_and_licm(m, fn_idx, opt, &st);
+    if (opt.licm) collapse_idempotent_loops(m, fn_idx, &st);
     if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
     if (opt.cse) pass_cse(m, fn_idx, opt, &st);
     if (std::memcmp(&before, &st, sizeof st) == 0) break;

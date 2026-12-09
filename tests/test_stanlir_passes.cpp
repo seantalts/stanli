@@ -1787,6 +1787,57 @@ void test_dce_constant_if_zero_for_dead_carried() {
   check_parity("failing check", bad, bq, {{0.5}});
 }
 
+// A For loop whose every trip computes the same values runs once: its body
+// reads the carried container only at positions that no trip writes, and
+// writes constant positions with values made only from those reads and
+// loop invariants (mr_ss's `for (t ...) pr[15] = 1 - sum(pr[1:14])`).
+// Trip 1 leaves what every later trip leaves, so the loop keeps trip 1.
+void test_collapse_idempotent_loops() {
+  std::vector<int32_t> head(14);
+  for (int k = 0; k < 14; ++k) head[(size_t)k] = k;
+  auto make = [&](int32_t lo, int32_t hi, int32_t read_last, bool use_iv) {
+    return build([=](Builder& b) {
+      const ValueId th = b.param(Type::vec(15));
+      std::vector<int32_t> idx = head;
+      idx.back() = read_last;
+      const ValueId at = b.constant_ivec(idx);
+      const auto r = b.for_loop(
+          i32(b, lo), i32(b, hi), {th},
+          [&](ValueId i, const std::vector<ValueId>& c) {
+            ValueId v = b.binary(BinaryOp::Sub, b.constant(1.0),
+                                 b.reduce(ReduceOp::Sum, b.gather(c[0], at)));
+            if (use_iv) v = add(b, v, b.cast(CastOp::ToF64, i));
+            return std::vector<ValueId>{b.insert(c[0], {i32(b, 14)}, v)};
+          });
+      b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, r[0])));
+    });
+  };
+  const std::vector<std::vector<double>> pts{{0.1, -0.2, 0.3, 0.05, 0.4, -0.1,
+                                              0.2, 0.0, 0.15, -0.3, 0.25, 0.1,
+                                              -0.05, 0.2, 0.7}};
+  const Prog before = make(1, 14, 13, false);
+  Prog p = before;
+  const PassStats st =
+      run_stanlir_passes(p.m, p.fn, mode_options(FpMode::Strict));
+  expect_count("idempotent loop collapsed", st.loops_collapsed, 1);
+  expect_count("no For left", count(p, OpKind::For), 0);
+  check_parity("collapse", before, p, pts);
+  // Negative: a trip reads the written position, the iv, or runs no trip.
+  for (const auto& [what, prog] :
+       {std::make_pair("reads the written element", make(1, 14, 14, false)),
+        std::make_pair("reads the induction variable",
+                       make(1, 14, 13, true))}) {
+    Prog q = prog;
+    run_stanlir_passes(q.m, q.fn, mode_options(FpMode::Strict));
+    expect_count(std::string(what) + ": loop kept", count(q, OpKind::For), 1);
+    check_parity(what, prog, q, pts);
+  }
+  const Prog none = make(3, 2, 13, false);
+  Prog z = none;
+  run_stanlir_passes(z.m, z.fn, mode_options(FpMode::Strict));
+  check_parity("zero-trip loop", none, z, pts);
+}
+
 // ---------------------------------------------------------------------------
 // Vectorizing simple loops for the interpreter
 
@@ -3921,6 +3972,7 @@ int main() {
       {"gp_cov_fusion", test_gp_cov_fusion},
       {"store_forward_and_dead_stores", test_store_forward_and_dead_stores},
       {"fuse_fma_modes", test_fuse_fma_modes},
+      {"collapse_idempotent_loops", test_collapse_idempotent_loops},
       {"dce_constant_if_zero_for_dead_carried",
        test_dce_constant_if_zero_for_dead_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},

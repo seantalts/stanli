@@ -79,6 +79,9 @@ struct PassStats {
   int branches_folded = 0;
   int loops_unswitched = 0;
   int carried_pruned = 0;
+  // For loops run once because every trip computes the same values
+  // (collapse_idempotent_loops).
+  int loops_collapsed = 0;
   int ops_removed = 0;
   int data_tables = 0;
   int compacted_loops = 0;
