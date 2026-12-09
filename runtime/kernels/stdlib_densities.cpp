@@ -8,6 +8,7 @@ namespace stanli {
 namespace stdlib {
 
 #include "../stdlib/gen/inv_gamma.inc"
+#include "../stdlib/gen/pareto_type_2.inc"
 #include "../stdlib/gen/skew_double_exponential.inc"
 #include "../stdlib/gen/weibull.inc"
 

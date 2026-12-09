@@ -315,19 +315,19 @@ namespace stanli {
   X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4, 2)                     \
   X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)
 
-#define STANLI_SCALAR_DENSITY_LIST_REST_B(X)         \
-  X(OP_PARETO_TYPE_2_LPDF, pareto_type_2_lpdf, 4, 2) \
-  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)           \
-  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)         \
+#define STANLI_SCALAR_DENSITY_LIST_REST_B(X) \
+  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)   \
+  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2) \
   X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2)
 
 // The densities whose kernel comes from the Stan standard library
 // (runtime/stdlib, kernels/stdlib_densities.cpp) rather than from an
 // instantiation of Stan Math. They keep every other property of the list.
-#define STANLI_STDLIB_DENSITY_LIST(X)        \
-  X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)     \
-  X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3) \
-  X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4, 2)
+#define STANLI_STDLIB_DENSITY_LIST(X)                                    \
+  X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)                                 \
+  X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)                             \
+  X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4, 2) \
+  X(OP_PARETO_TYPE_2_LPDF, pareto_type_2_lpdf, 4, 2)
 
 // For each standard-library density: where Stan Math runs its argument
 // checks relative to its early returns of 0, for an empty argument and for
@@ -336,10 +336,11 @@ namespace stanli {
 // tools/stdlib_emit/gen_stdlib.py reads this table (execution_manifest
 // --stdlib-table) and fails on any mismatch with the functions in the
 // source.
-#define STANLI_STDLIB_DENSITY_ARGS(X)      \
-  X(weibull_lpdf, First, y, alpha, sigma)  \
-  X(inv_gamma_lpdf, First, y, alpha, beta) \
-  X(skew_double_exponential_lpdf, AfterBoth, y, mu, sigma, tau)
+#define STANLI_STDLIB_DENSITY_ARGS(X)                           \
+  X(weibull_lpdf, First, y, alpha, sigma)                       \
+  X(inv_gamma_lpdf, First, y, alpha, beta)                      \
+  X(skew_double_exponential_lpdf, AfterBoth, y, mu, sigma, tau) \
+  X(pareto_type_2_lpdf, AfterEmpty, y, mu, lambda, alpha)
 
 // First: before both returns. AfterEmpty: after the return for an empty
 // argument, before the propto one. AfterBoth: after both.
@@ -359,6 +360,24 @@ struct StdlibDensityArgs {
 inline constexpr StdlibDensityArgs kStdlibDensityArgs[] = {
     STANLI_STDLIB_DENSITY_ARGS(STANLI_STDLIB_ARGS_ROW)};
 #undef STANLI_STDLIB_ARGS_ROW
+// How a standard-library check's reject formats its last operand, the bound
+// it compares against, where Stan Math's message does not print it as a
+// Stan reject prints a real: check_greater_or_equal and its kin format the
+// bound with std::to_string ("0.750000"). One row per such check of a
+// family, by the check's number k (<family>_check<k> in its source).
+enum class StdlibBoundFormat : uint8_t { ToString };
+#define STANLI_STDLIB_CHECK_BOUND_FORMATS(X) X(pareto_type_2_lpdf, 1, ToString)
+struct StdlibCheckBoundFormat {
+  const char* fn;
+  int check;
+  StdlibBoundFormat format;
+};
+#define STANLI_STDLIB_BOUND_ROW(fn, check, format) \
+  StdlibCheckBoundFormat{#fn, check, StdlibBoundFormat::format},
+inline constexpr StdlibCheckBoundFormat kStdlibCheckBoundFormats[] = {
+    STANLI_STDLIB_CHECK_BOUND_FORMATS(STANLI_STDLIB_BOUND_ROW)};
+#undef STANLI_STDLIB_BOUND_ROW
+
 constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
   for (const StdlibDensityArgs& r : kStdlibDensityArgs)
     if (fn == r.fn) return &r;

@@ -233,6 +233,9 @@ int print_stdlib_table() {
   for (const stanli::StdlibDensityArgs& r : stanli::kStdlibDensityArgs)
     if (std::find(listed.begin(), listed.end(), r.fn) == listed.end())
       std::printf("unlisted %s\n", r.fn);
+  for (const stanli::StdlibCheckBoundFormat& r :
+       stanli::kStdlibCheckBoundFormats)
+    std::printf("bound %s check=%d format=ToString\n", r.fn, r.check);
   return 0;
 }
 

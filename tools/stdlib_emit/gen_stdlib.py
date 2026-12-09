@@ -78,8 +78,12 @@ def cstr(s):
 def read_table(manifest):
     out = subprocess.run([str(manifest), "--stdlib-table"], check=True,
                          capture_output=True, text=True).stdout
-    table = {}
+    table, bounds = {}, []
     for line in out.splitlines():
+        b = re.match(r'bound (\w+) check=(\d+) format=(\w+)$', line)
+        if b:
+            bounds.append((b.group(1), int(b.group(2)), b.group(3)))
+            continue
         if line.startswith("unlisted "):
             die(f"{line.split()[1]} has an args row but is not in "
                 "STANLI_STDLIB_DENSITY_LIST")
@@ -93,7 +97,11 @@ def read_table(manifest):
         args = [a.strip() for a in m.group(4).split(",")]
         if len(args) != arity:
             die(f"{fn}: {len(args)} argument names for arity {arity}")
-        table[fn] = dict(args=args, checks=m.group(3))
+        table[fn] = dict(args=args, checks=m.group(3), bounds={})
+    for fn, check, fmt in bounds:
+        if fn not in table:
+            die(f"a bound format names {fn}, which is not in the table")
+        table[fn]["bounds"][check] = fmt
     return table
 
 
@@ -138,7 +146,12 @@ def parse_source(path, table):
                 f"{sorted(d)}")
     if not terms:
         die(f"{path.name}: no terms")
+    for k in table[name]["bounds"]:
+        if k not in checks:
+            die(f"{path.name}: the table formats the bound of check {k}, which "
+                f"{base}_check{k} does not define")
     return dict(base=base, name=name, args=args, checks_order=table[name]["checks"],
+                bounds=table[name]["bounds"],
                 terms=[terms[k] for k in sorted(terms)],
                 checks=[checks[k] for k in sorted(checks)],
                 support=support, functions=funcs)
@@ -382,7 +395,8 @@ def emit_block(ops, V, prog, fam, ind, sink):
                 f"{ind}reject(MessageError::{MSG_ERROR[msg['error']]}, {{"
                 + ", ".join(cstr(c) for c in msg["chunks"]) + "}, {"
                 + ", ".join("true" if i else "false" for i in msg["integer"])
-                + "}, {" + ", ".join(V(i) for i in op["ins"]) + "});")
+                + "}, {" + ", ".join(V(i) for i in op["ins"]) + "}"
+                + (", true" if getattr(V, "bound_to_string", False) else "") + ");")
         elif k == "Yield":
             result = op["ins"]
         elif k == "TargetAdd":
@@ -465,6 +479,8 @@ def emit_check(fam, c, env, L):
         if op["kind"] == "Extract" and op["ins"][0] == 0:
             argat[op["outs"][0]] = fam["args"].index(params[int(prog["pool"][consts[op["ins"][1]]])])
     V = Code(prog["pool"], consts, argat, ops)
+    # The table's typed format of this check's bound (Stan Math's message).
+    V.bound_to_string = fam["bounds"].get(c + 1) == "ToString"
     pv = Code(prog["pool"], consts, argat, ops)
     pbody = []
     pcond = emit_fails(ops, pv, prog, fam, "    ", pbody)

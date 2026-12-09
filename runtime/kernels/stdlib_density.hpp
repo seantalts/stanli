@@ -49,11 +49,14 @@ struct ArgView {
 };
 
 // A reject() of the family's Stan source: its message rendered as the
-// interpreter renders it, thrown as the interpreter throws it.
+// interpreter renders it, thrown as the interpreter throws it; with
+// bound_to_string, the last operand is formatted as Stan Math formats a
+// bound (std::to_string, StdlibBoundFormat::ToString).
 [[noreturn]] inline void reject(MessageError error,
                                 std::initializer_list<const char*> chunks,
                                 std::initializer_list<bool> integer,
-                                std::initializer_list<double> values) {
+                                std::initializer_list<double> values,
+                                bool bound_to_string = false) {
   MessageSpec spec;
   spec.error = error;
   for (const char* c : chunks) spec.chunks.emplace_back(c);
@@ -61,13 +64,23 @@ struct ArgView {
     spec.shapes.emplace_back();
     spec.shapes.back().integer = i;
   }
-  const std::vector<double> v(values);
+  std::vector<double> v(values);
+  std::string tail;
+  if (bound_to_string && !v.empty()) {
+    // The bound and the chunk after it, formatted here; the rest renders
+    // as the interpreter renders it.
+    tail = std::to_string(v.back()) + spec.chunks.back();
+    v.pop_back();
+    spec.shapes.pop_back();
+    spec.chunks.pop_back();
+  }
   throw_message(error, render_message(
                            spec, v.size(),
                            [&](size_t k) -> const MessageShape& {
                              return spec.shapes[k];
                            },
-                           [&](size_t k, int64_t) { return v[k]; }));
+                           [&](size_t k, int64_t) { return v[k]; }) +
+                           tail);
 }
 
 // A sum with Knuth's two-sum error term, added in order. The plain sum
