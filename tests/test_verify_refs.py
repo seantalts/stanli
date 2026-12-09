@@ -712,12 +712,8 @@ class TrueValueGateTest(unittest.TestCase):
 class TrueValueLedgerTest(unittest.TestCase):
     """The true_values section of the ledger file, and how the tools move it."""
 
-    PLATFORM_ENTRY = {"bound": 20, "reason": "r", "closer": "stanli"}
-
-    def ledger(self, truth, closer="stanli", schema=3):
-        return {"schema": schema, "platforms": {"P": {"main": {"m": {
-            label: {**self.PLATFORM_ENTRY, "closer": closer} for label in truth}}}},
-            "true_values": {"main": {"m": truth}}}
+    def ledger(self, truth, schema=4):
+        return {"schema": schema, "true_values": {"main": {"m": truth}}}
 
     def load(self, ledger):
         with tempfile.TemporaryDirectory() as tmp:
@@ -731,7 +727,7 @@ class TrueValueLedgerTest(unittest.TestCase):
                                             "grad[2]": (2.0, 2.0)}, 12)}
         self.assertEqual(self.load(self.ledger(good))["true_values"]["main"]["m"],
                          good)
-        self.assertEqual(self.load({"schema": 3, "platforms": {}})["true_values"], {})
+        self.assertEqual(self.load({"schema": 4})["true_values"], {})
 
     def test_bad_sections_are_refused(self):
         lp = true_entry("lp", {"lp": (-3.5, 3.5)}, 0)
@@ -742,7 +738,6 @@ class TrueValueLedgerTest(unittest.TestCase):
             "method": {"lp": {**lp, "method": "fd"}},
             "directional": {"grad[1]": true_entry(
                 "grad[1]", {"grad[1]": (1.0, 1.0)}, 0, method="directional")},
-            "platform": {"lp": {**lp, "platform": "Q"}},
             "no points": {"lp": {**lp, "points": {}}},
             "point 3": {"lp": {**lp, "points": {"3": lp["points"]["0"]}}},
             "not covered": {"lp": true_entry("lp", {"grad[1]": (1.0, 1.0)}, 0)},
@@ -754,17 +749,25 @@ class TrueValueLedgerTest(unittest.TestCase):
             "not a number": {"lp": {**lp, "points": {"0": {"lp": {
                 "value": "x", "scale": 1.0}}}}},
         }
+        self.assertEqual(self.load(self.ledger({"lp": lp}))["true_values"]
+                         ["main"]["m"]["lp"], lp)
         for why, truth in bad.items():
-            with self.subTest(why=why), self.assertRaises(SystemExit):
+            with self.subTest(why=why), self.assertRaises(SystemExit) as caught:
                 self.load(self.ledger(truth))
-        for closer in ("cmdstan", "unknown"):
-            with self.subTest(closer=closer), self.assertRaises(SystemExit):
-                self.load(self.ledger({"lp": lp}, closer))
-        with self.assertRaises(SystemExit) as caught:
-            self.load(self.ledger({"lp": lp}, schema=2))
-        self.assertIn("schema 2", str(caught.exception))
-        with self.assertRaises(SystemExit):
-            self.load({**self.ledger({"lp": lp}), "extra": {}})
+            self.assertIn("true_values main m", str(caught.exception))
+        for schema in (2, 3):
+            with self.assertRaises(SystemExit) as caught:
+                self.load(self.ledger({"lp": lp}, schema=schema))
+            self.assertIn(f"schema {schema}", str(caught.exception))
+        for extra in ("platforms", "other"):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.load({**self.ledger({"lp": lp}), extra: {}})
+
+    def test_the_checked_in_ledger_loads(self):
+        ledger = verify_refs.load_ulp_ledger()
+        self.assertEqual(set(ledger), {"schema", "true_values"})
+        self.assertEqual(ledger["schema"], 4)
+        self.assertTrue(verify_refs.truth_section(ledger, "main"))
 
     def test_a_wide_margin_from_the_true_value_is_reported(self):
         truth = {"lp": true_entry("lp", {"lp": (-3.5, 3.5)}, 30),
@@ -788,9 +791,7 @@ class PlatformTruthBoundTest(unittest.TestCase):
                 **extra}
 
     def ledger(self, truth):
-        return {"schema": 3, "platforms": {"P": {"main": {"m": {
-            label: {"bound": 20, "reason": "r", "closer": "stanli"}
-            for label in truth}}}}, "true_values": {"main": {"m": truth}}}
+        return {"schema": 4, "true_values": {"main": {"m": truth}}}
 
     def test_a_platform_bound_replaces_the_bound_on_its_platform_only(self):
         entry = self.entry(platform_bounds={self.LINUX: 40})

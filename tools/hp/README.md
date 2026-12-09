@@ -230,34 +230,33 @@ recorded, after a change that moves results.
 
 ## The ULP ledger
 
-    PYTHONPATH=... tools/hp/ledger_accuracy.py HP_DIR --check build-rel/stanli_check
-    PYTHONPATH=... tools/hp/ledger_accuracy.py HP_DIR --only ldaK5 --switch NO_REROLL NO_REROLL+NO_PARTITION
+    PYTHONPATH=... tools/hp/ledger_accuracy.py --check build-rel/stanli_check
+    PYTHONPATH=... tools/hp/ledger_accuracy.py --only ldaK5 --switch NO_REROLL NO_REROLL+NO_PARTITION
     PYTHONPATH=... tools/hp/ledger_accuracy.py HP_DIR --census --only ch12_m12_5 --switch NO_REROLL
 
-Scores each `main` entry of `tests/ulp_ledger.json` against the 80-digit
-values in `HP_DIR` (write_array entries need a run with `--wa`): at the
-point and index where stanli is farthest from CmdStan, it prints how many
-ULPs of the scale each engine is from the true value, and whether stanli is
-`FARTHER` than CmdStan. `--switch` repeats the stanli run with `STANLI_<NAME>` set and scores it at the same point and
-index. `--census` scores every value of the listed models instead of the
-ledger's entries, and counts how often stanli is the closer one.
+Scores each `main` entry of the `true_values` in `tests/ulp_ledger.json`
+against the 80-digit values that the entry stores. For the value that is
+farthest from its true value, it prints how many ULPs of the stored scale
+each engine is from it, and `OVER` when stanli is farther than the entry's
+bound on this platform. `--switch` repeats the stanli run with
+`STANLI_<NAME>` set and adds a column for it. `--census` scores every value
+of the listed models against the 80-digit values in `HP_DIR` instead
+(write_array values need a run with `--wa`), and counts how often stanli is
+the closer one.
 
     PYTHONPATH=... tools/hp/ledger_accuracy.py HP_DIR --write-true-values
 
-Writes the true values of the `main` entries whose `closer` is `stanli` into
-the ledger's `true_values`, which the corpus replay checks stanli against
-([TESTING.md](../../TESTING.md#true-values)). An entry gets them when every
-point that CmdStan accepts has an 80-digit value for every value that the
-entry covers. For a gradient that has to be a full finite-difference
-gradient. The distances that the entry's reason states must also agree with
-this tool's measure, within one unit of their last digit. The bound is the
-largest distance of stanli from the true value over the points. The run
-lists every other entry with the reason that it has none: a stale
-reference, a stanli value that has moved since the reason was written,
-directional derivatives only, or no 80-digit run. `--only` limits the run to
-some models and keeps the true values of the others. A rewritten entry keeps
-its `platform_bounds`, which `tools/verify_refs.py --truth-bounds-from`
-writes from replay logs of other platforms.
+Refreshes the existing entries of the ledger's `true_values`, which the
+corpus replay checks stanli against
+([TESTING.md](../../TESTING.md#true-values)). Each entry keeps the values
+that it lists. They get their 80-digit values from `HP_DIR` again, and the
+bound becomes the largest distance of stanli from them over the points. An
+entry that cannot be refreshed keeps what it had, and the run prints why:
+no 80-digit run, directional derivatives only, a point that CmdStan
+rejects, or stanli more than 5 ULP farther from a true value than CmdStan.
+`--only` limits the run to some models. A refreshed entry keeps its
+`platform_bounds`, which `tools/verify_refs.py --truth-bounds-from` writes
+from replay logs of other platforms. The tool adds no entries.
 
 ## Attribution
 

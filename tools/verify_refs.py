@@ -463,7 +463,9 @@ def pair_dev(a, b, floor=1.0):
 # The ledger of true values (TESTING.md, "True values"). A value with a
 # stored true value is held to it (default_truth_gate, below).
 ULP_LEDGER_PATH = REPO / "tests" / "ulp_ledger.json"
-ULP_LEDGER_SCHEMA = 3
+# Schema 4 dropped "platforms", the bounds against CmdStan that the strict
+# tier kept for each platform.
+ULP_LEDGER_SCHEMA = 4
 # The bound in scaled ULP that a true value allows when its entry's own
 # bound is smaller.
 DEFAULT_ULP_BOUND = 10
@@ -730,11 +732,6 @@ def truth_problems(ledger):
                 want = "fd" if entry_kind(label) == "grad" else "direct"
                 if entry["method"] != want:
                     problems.append(f"{where} needs method {want!r}")
-                platform_entry = ledger["platforms"].get(
-                    entry["platform"], {}).get(corpus, {}).get(model, {}).get(label)
-                if platform_entry is None or platform_entry["closer"] != "stanli":
-                    problems.append(f"{where} needs an entry with closer "
-                                    f"stanli on {entry['platform']}")
                 points = entry["points"]
                 if not (isinstance(points, dict) and points
                         and set(points) <= {str(p) for p in POINTS}):
@@ -790,14 +787,13 @@ def truth_value_ok(stored):
 
 def load_ulp_ledger(path=ULP_LEDGER_PATH):
     if not path.exists():
-        return {"schema": ULP_LEDGER_SCHEMA, "platforms": {}, "true_values": {}}
+        return {"schema": ULP_LEDGER_SCHEMA, "true_values": {}}
     ledger = json.loads(path.read_text())
     if ledger.get("schema") != ULP_LEDGER_SCHEMA:
         raise SystemExit(f"{path} is schema {ledger.get('schema')!r}, "
                          f"these tools read {ULP_LEDGER_SCHEMA}")
-    if set(ledger) - {"schema", "platforms", "true_values"}:
-        raise SystemExit(f"{path} has keys other than schema, platforms and "
-                         f"true_values")
+    if set(ledger) - {"schema", "true_values"}:
+        raise SystemExit(f"{path} has keys other than schema and true_values")
     ledger.setdefault("true_values", {})
     problems = truth_problems(ledger)
     if problems:
