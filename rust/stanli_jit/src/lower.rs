@@ -125,9 +125,22 @@ const UNROLL: i64 = 4;
 const UNROLL_TRIPS: i128 = 8;
 const UNROLL_OPS: usize = 64;
 /// A counted loop whose body has fewer than `PEEL_OPS` ops gets a separate
-/// last iteration (see `counted_loop`), up to `PEEL_DEPTH` nested loops.
+/// last iteration (see `counted_loop`), up to `PEEL_DEPTH` nested loops. In
+/// a light loop (see `Promo`), the body must also hold fewer than
+/// `PEEL_NESTED_OPS` ops in nested loops: there the fast copy saves the
+/// stores of promoted slots once per iteration, which is little next to
+/// the nested loops that peeling copies (three times when they are peeled
+/// as well).
 const PEEL_OPS: usize = 256;
+const PEEL_NESTED_OPS: usize = 16;
 const PEEL_DEPTH: u32 = 2;
+// The body sizes (ops) of the loops that compiles on this thread peeled,
+// for the tests.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PEELED: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 /// A function of more Cranelift instructions than this is split into
 /// chunks (see `compile`). Compiling one takes roughly 1.5 KB per
 /// instruction at its peak, and register allocation grows faster than the
@@ -269,6 +282,9 @@ const TERNARY_LOG_MIX: u16 = 1;
 const SPECIAL_LOG_MIX: i64 = 4;
 /// Bit 16 of FN_CALL_KERNEL_DYN's `dyn`: a forward call.
 const DYN_FORWARD: i64 = 1 << 16;
+/// KernelSite::dyn_lengths bit 7 (kDynamicRange): the flagged inputs are
+/// the range in[extent]..in[extent + 1] of their slots.
+const DYN_RANGE: u8 = 1 << 7;
 
 // ReduceOp, CastOp, KernelCall.
 const REDUCE_SUM: u16 = 0;
@@ -1659,6 +1675,31 @@ fn count_uses(m: &Module, r: u32, uses: &mut [u32], on_stack: &mut Vec<bool>, de
         }
     }
     on_stack[ri] = false;
+}
+
+/// Ops in the bodies of the loops nested in region `r`, up to `cap`.
+fn nested_loop_ops(m: &Module, r: u32, cap: usize, depth: u32) -> usize {
+    let ri = r as usize;
+    if ri >= m.regions.len() || depth >= MAX_DEPTH {
+        return cap;
+    }
+    let mut n = 0;
+    for &oi in &m.regions[ri].ops {
+        let o = m.ops[oi as usize];
+        let is_loop = o.kind == op::FOR || o.kind == op::WHILE;
+        for k in 0..o.n_regions as usize {
+            let rk = m.region_of(&o, k);
+            n += if is_loop {
+                region_size(m, rk, cap, depth + 1)
+            } else {
+                nested_loop_ops(m, rk, cap, depth + 1)
+            };
+            if n >= cap {
+                return cap;
+            }
+        }
+    }
+    n
 }
 
 /// Ops in region `r` and its nested regions, up to `cap`.
@@ -4898,6 +4939,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let fzero = self.fconst(0.0);
         let mut ins: Vec<(Value, i64)> = Vec::new();
         let mut in_adj: Vec<(Value, i64)> = Vec::new();
+        let mut adj_live: Vec<bool> = Vec::new();
         let (out, out2, out_adj_vec, out_adj, out2_adj);
         if !backward {
             let n = o.n_in as usize;
@@ -4938,12 +4980,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let (orig, val) = (self.m.input(o, k), self.m.input(o, n + k));
                 ins.push((self.vptr(val), self.len(val)));
                 // Only the inputs in the site's adjoint mask receive one.
-                let p = if self.has_cell(orig) && (adjoint_mask >> k) & 1 != 0 {
+                let live = self.has_cell(orig) && (adjoint_mask >> k) & 1 != 0;
+                let p = if live {
                     self.cell_ptr(oi, o, orig)?
                 } else {
                     null
                 };
                 in_adj.push((p, self.len(orig)));
+                adj_live.push(live);
             }
             let (out0, val0) = (self.m.input(o, 2 * n), self.m.input(o, 2 * n + k_out));
             out = (self.vptr(val0), self.len(val0));
@@ -5045,10 +5089,107 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.b.ins().load(PTR, fixed(), p, 0)
         };
         let frame = self.frame;
+        // A runtime range (KernelSite kDynamicRange): what
+        // apply_dynamic_range does, inline, when the bounds are integers and
+        // lo..hi is empty or lies in [1, capacity]; any other bounds take
+        // FN_CALL_KERNEL_DYN, which raises the interpreter's error.
+        let ranged_ok = if dyn_lengths & DYN_RANGE != 0 {
+            let e = dyn_extent_in as usize;
+            if e + 1 >= ins.len() {
+                return bad(oi, o, "a range needs its bounds");
+            }
+            let lo_f = self.b.ins().load(F64, mem(), ins[e].0, 0);
+            let hi_f = self.b.ins().load(F64, mem(), ins[e + 1].0, 0);
+            let lo = self.b.ins().fcvt_to_sint_sat(I64, lo_f);
+            let hi = self.b.ins().fcvt_to_sint_sat(I64, hi_f);
+            let lo_back = self.i_to_f(lo);
+            let hi_back = self.i_to_f(hi);
+            let lo_int = self.b.ins().fcmp(FloatCC::Equal, lo_back, lo_f);
+            let hi_int = self.b.ins().fcmp(FloatCC::Equal, hi_back, hi_f);
+            let ints = self.b.ins().band(lo_int, hi_int);
+            let some = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, hi, lo);
+            let lo_ok = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, lo, 1);
+            let hi_ok = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::SignedLessThanOrEqual, hi, dyn_capacity);
+            let inside = self.b.ins().band(lo_ok, hi_ok);
+            let empty = self.b.ins().bnot(some);
+            let bounds = self.b.ins().bor(empty, inside);
+            let ok = self.b.ins().band(ints, bounds);
+            let zero = self.iconst(0);
+            let lo1 = self.b.ins().iadd_imm_s(lo, -1);
+            let begin = self.b.ins().select(some, lo1, zero);
+            let span = self.b.ins().isub(hi, lo);
+            let span1 = self.b.ins().iadd_imm_s(span, 1);
+            let n = self.b.ins().select(some, span1, zero);
+            let shift = self.b.ins().ishl_imm_s(begin, 3);
+            for k in 0..e {
+                if (dyn_lengths >> k) & 1 == 0 {
+                    continue;
+                }
+                let at = o_.ctx_in + 16 * k as u32;
+                let p = self.b.ins().iadd(ins[k].0, shift);
+                self.b.ins().store(mem(), p, ctx, at as i32);
+                self.b.ins().store(mem(), n, ctx, at as i32 + 8);
+                if backward && adj_live.get(k).copied().unwrap_or(false) {
+                    let at = o_.ctx_in_adj + 16 * k as u32;
+                    let q = self.b.ins().iadd(in_adj[k].0, shift);
+                    self.b.ins().store(mem(), q, ctx, at as i32);
+                    self.b.ins().store(mem(), n, ctx, at as i32 + 8);
+                }
+            }
+            let ne = self.b.ins().iconst(I32, e as i64);
+            self.b.ins().store(mem(), ne, ctx, o_.ctx_n_in as i32);
+            Some(ok)
+        } else {
+            None
+        };
         // A kernel sees only its context, never the frame's tapes, so the
         // tape variables stay valid across the call (stanli_jit.h); the
         // failure path stores them.
-        let c = if dyn_lengths != 0 {
+        let st = if let Some(ok) = ranged_ok {
+            let fast = self.b.create_block();
+            let slow = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.append_block_param(done, I32);
+            self.b.ins().brif(ok, fast, &[], slow, &[]);
+            self.b.switch_to_block(fast);
+            let f = self.fn_ptr(fns::CALL_KERNEL);
+            let c1 = self
+                .b
+                .ins()
+                .call_indirect(self.sigs.kernel, f, &[ctx, kfn, frame]);
+            let r1 = self.b.inst_results(c1)[0];
+            self.b.ins().jump(done, &[r1.into()]);
+            self.b.switch_to_block(slow);
+            // The dynamic-length callout reads the whole inputs again.
+            for (k, &(p, n)) in ins.iter().enumerate() {
+                self.desc(ctx, o_.ctx_in + 16 * k as u32, p, n);
+            }
+            for (k, &(p, n)) in in_adj.iter().enumerate() {
+                self.desc(ctx, o_.ctx_in_adj + 16 * k as u32, p, n);
+            }
+            let nall = self.b.ins().iconst(I32, ins.len() as i64);
+            self.b.ins().store(mem(), nall, ctx, o_.ctx_n_in as i32);
+            let f = self.fn_ptr(fns::CALL_KERNEL_DYN);
+            let bits = dyn_lengths as i64
+                | ((dyn_extent_in as u8 as i64) << 8)
+                | if backward { 0 } else { DYN_FORWARD };
+            let d = self.b.ins().iconst(I32, bits);
+            let cap = self.iconst(dyn_capacity);
+            let c2 =
+                self.b
+                    .ins()
+                    .call_indirect(self.sigs.kernel_dyn, f, &[ctx, kfn, frame, d, cap]);
+            let r2 = self.b.inst_results(c2)[0];
+            self.b.ins().jump(done, &[r2.into()]);
+            self.b.switch_to_block(done);
+            self.b.block_params(done)[0]
+        } else if dyn_lengths != 0 {
             // apply_dynamic_length, the forward's tail fill and the call.
             let f = self.fn_ptr(fns::CALL_KERNEL_DYN);
             let bits = dyn_lengths as i64
@@ -5056,16 +5197,19 @@ impl<'a, 'b> Lower<'a, 'b> {
                 | if backward { 0 } else { DYN_FORWARD };
             let d = self.b.ins().iconst(I32, bits);
             let cap = self.iconst(dyn_capacity);
-            self.b
+            let c = self
+                .b
                 .ins()
-                .call_indirect(self.sigs.kernel_dyn, f, &[ctx, kfn, frame, d, cap])
+                .call_indirect(self.sigs.kernel_dyn, f, &[ctx, kfn, frame, d, cap]);
+            self.b.inst_results(c)[0]
         } else {
             let f = self.fn_ptr(fns::CALL_KERNEL);
-            self.b
+            let c = self
+                .b
                 .ins()
-                .call_indirect(self.sigs.kernel, f, &[ctx, kfn, frame])
+                .call_indirect(self.sigs.kernel, f, &[ctx, kfn, frame]);
+            self.b.inst_results(c)[0]
         };
-        let st = self.b.inst_results(c)[0];
         self.check(st);
         // The kernel wrote its outputs through pointers.
         for k in 0..o.n_out as usize {
@@ -5148,12 +5292,19 @@ impl<'a, 'b> Lower<'a, 'b> {
     ) -> Result<(), Fail> {
         let peel = self.peel
             && self.peel_depth < PEEL_DEPTH
-            && region_size(self.m, body_region, PEEL_OPS, 0) < PEEL_OPS;
+            && region_size(self.m, body_region, PEEL_OPS, 0) < PEEL_OPS
+            && (self.light_depth == 0
+                || nested_loop_ops(self.m, body_region, PEEL_NESTED_OPS, 0) < PEEL_NESTED_OPS);
         if !peel {
             return self.count_loop(trip, &mut |l, t| {
                 let Ix::D(t) = t else { unreachable!() };
                 l.iteration(false, body_region, |l| body(l, t))
             });
+        }
+        #[cfg(test)]
+        if self.op_insts.is_none() {
+            let n = region_size(self.m, body_region, usize::MAX, 0);
+            PEELED.with(|p| p.borrow_mut().push(n));
         }
         self.peel_depth += 1;
         let last = self.b.ins().iadd_imm_s(trip, -1);

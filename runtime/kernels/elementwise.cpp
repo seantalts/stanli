@@ -104,7 +104,10 @@ void segment_sum_bwd(KernelCtx& ctx) {
 // first_default_aligned is consequently lane zero, matching the Eigen value
 // CmdStan passes to stan::math::prod without allocating a copy here.
 void prod_vec_fwd(KernelCtx& ctx) {
-  assert(ctx.in[0].len > 0);
+  if (ctx.in[0].len == 0) {  // an empty runtime range
+    ctx.out.data[0] = 1.0;
+    return;
+  }
   assert(ctx.variant <= 7);
   assert((ctx.variant & 6u) != 6u);
   if (ctx.variant & 4u) {

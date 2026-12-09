@@ -259,10 +259,14 @@ uint32_t Builder::pool_offset(const std::vector<double>& x) {
     m_.pool.insert(m_.pool.end(), x.begin(), x.end());
     return at;
   }
+  // The key hashes at most 64 evenly spaced elements: the memcmp below
+  // decides equality, so a weaker key only costs a comparison, and a
+  // large table is pooled often (each read of a known data array).
   uint64_t h = 1469598103934665603ull ^ x.size();
-  for (double v : x) {
+  const size_t step = x.size() / 64 + 1;
+  for (size_t k = 0; k < x.size(); k += step) {
     uint64_t bits;
-    std::memcpy(&bits, &v, sizeof bits);
+    std::memcpy(&bits, &x[k], sizeof bits);
     h = (h ^ bits) * 1099511628211ull;
   }
   std::vector<uint32_t>& seen = pooled_[h];
@@ -1849,7 +1853,8 @@ void ReverseAd::plan_unit_seeds() {
 // definition of a member that does not continue another member in place,
 // the cell goes back to zero before the earlier members accumulate.
 void ReverseAd::release_defs(uint32_t oi) {
-  const Op& op = m_.ops[oi];
+  // A copy: emitting the AdjZero may move m_.ops.
+  const Op op = m_.ops[oi];
   if (is_control(op.kind) || op.kind == OpKind::Yield) return;
   for (int k = 0; k < op.n_out; ++k) {
     const ValueId y = m_.out(op, k);

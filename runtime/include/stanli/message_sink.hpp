@@ -54,6 +54,17 @@ void set_diagnostic_sink(MessageSink sink);
 // profiler, and structured-loop diagnostics.
 void emit_diagnostic(const std::string& text);
 
+// emit_diagnostic with printf formatting, for trace lines built from
+// numbers. fmt carries no trailing newline.
+#if defined(__MINGW32__) && !defined(__clang__)
+// MinGW GCC checks plain printf against msvcrt, which lacks %zu and %lld;
+// libstdc++ routes vsnprintf to MinGW's C99 implementation.
+__attribute__((format(gnu_printf, 1, 2)))
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void emit_diagnosticf(const char* fmt, ...);
+
 }  // namespace stanli
 
 #endif

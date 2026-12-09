@@ -45,6 +45,10 @@ Totals& totals() {
   static Totals* t = new Totals();  // never destroyed: read at exit
   return *t;
 }
+// The summary goes straight to stderr, not through emit_diagnostic: it
+// runs from atexit, after the static diagnostic sink may be destroyed. A
+// STANLI_NO_STDIO build has no stderr, so it prints no summary.
+#ifndef STANLI_NO_STDIO
 void print_totals() {
   Totals& t = totals();
   std::fprintf(stderr,
@@ -56,9 +60,12 @@ void print_totals() {
                (double)t.compile_us.load() / 1000.0, (long long)t.ops.load(),
                (long long)t.max_ops.load());
 }
+#endif
 void register_summary() {
+#ifndef STANLI_NO_STDIO
   static std::once_flag once;
   std::call_once(once, [] { std::atexit(print_totals); });
+#endif
 }
 
 #ifdef STANLI_HAS_JIT

@@ -41,9 +41,24 @@ ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
                                                 size_t begin, size_t end,
                                                 RetainedCallback& spec,
                                                 int* parameter_count) {
+  // A real argument that is data at the call and that the host can
+  // evaluate becomes a constant of the callback. One that is data only
+  // through an inlined function's formal and that the host cannot evaluate
+  // still travels in theta.
+  std::map<size_t, DataMap::Entry> constants;
+  const auto is_data = [&](size_t i) {
+    const mir::Expr& arg = e.args[i];
+    if (arg.data_only || arg.unsized.leaf == mir::UnsizedLeaf::Int) return true;
+    if (c.autodiff(arg)) return false;
+    if (constants.count(i)) return true;
+    auto evaluated = region_eval(c, arg);
+    if (!evaluated) return false;
+    constants.emplace(i, std::move(*evaluated));
+    return true;
+  };
   std::vector<ir::RegionValue> active =
       pack_callback_arguments<ir::RegionValue>(
-          spec, e.args, begin, end,
+          spec, e.args, begin, end, is_data,
           [&](size_t i, RhsArg& binding) {
             ir::RegionValue value = c.value(e.args[i]);
             if (e.args[i].unsized.depth) binding.dims = value.view.dims;
@@ -55,7 +70,11 @@ ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
             return std::make_pair(std::move(value), len);
           },
           [&](size_t i, RhsArg& binding) {
-            auto evaluated = region_eval(c, e.args[i]);
+            const auto cached = constants.find(i);
+            auto evaluated =
+                cached != constants.end()
+                    ? std::optional<DataMap::Entry>(std::move(cached->second))
+                    : region_eval(c, e.args[i]);
             if (!evaluated)
               c.refuse(e.name +
                        " data argument must be data-only and known at compile "
@@ -246,8 +265,8 @@ bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
   const uint8_t variant =
       in_write_array
           ? 0u
-          : static_cast<uint8_t>((!e.args[1].data_only ? 0x1u : 0u) |
-                                 (!e.args[2].data_only ? 0x2u : 0u) |
+          : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
+                                 (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (spec->parameter_count != 0 ? 0x4u : 0u));
   ir::OuterValue result;
   std::vector<ir::RegionValue> inputs{a, b, theta};
@@ -335,7 +354,7 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
     theta = c.value(e.args[4]);
     if (theta.view.kind != ViewKind::Array)
       c.refuse(e.name + ": parameters are not an array");
-    theta_active = !e.args[4].data_only;
+    theta_active = c.autodiff(e.args[4]);
     spec->x_r = region_vector_real(c, e.args[5], "ODE real data");
     auto xi = region_eval(c, e.args[6]);
     if (!xi) c.refuse("ODE integer data must be data-only and known");
@@ -390,9 +409,10 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
       in_write_array
           ? 0u
           : static_cast<uint8_t>(
-                (e.args[1].data_only ? 0u : 0x1u) | (theta_active ? 0x2u : 0u) |
-                (!call->legacy && !e.args[2].data_only ? 0x4u : 0u) |
-                (!call->legacy && !e.args[3].data_only ? 0x8u : 0u));
+                (c.autodiff(e.args[1]) ? 0x1u : 0u) |
+                (theta_active ? 0x2u : 0u) |
+                (!call->legacy && c.autodiff(e.args[2]) ? 0x4u : 0u) |
+                (!call->legacy && c.autodiff(e.args[3]) ? 0x8u : 0u));
   std::vector<ir::RegionValue> inputs{z0, theta};
   if (!call->legacy) {
     inputs.push_back(t0);
@@ -493,11 +513,12 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
   result.dims = {N, S};
   result.leaf = ViewKind::Vector;
   const uint8_t activity =
-      in_write_array ? 0u
-                     : static_cast<uint8_t>((!e.args[1].data_only ? 0x1u : 0u) |
-                                            (!e.args[2].data_only ? 0x2u : 0u) |
-                                            (!e.args[3].data_only ? 0x4u : 0u) |
-                                            (parameter_count != 0 ? 0x8u : 0u));
+      in_write_array
+          ? 0u
+          : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
+                                 (c.autodiff(e.args[2]) ? 0x2u : 0u) |
+                                 (c.autodiff(e.args[3]) ? 0x4u : 0u) |
+                                 (parameter_count != 0 ? 0x8u : 0u));
   std::vector<ir::RegionValue> inputs{y0, t0, ts, theta};
   if (in_write_array) inputs.push_back(controls);
   *out =
@@ -557,10 +578,11 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
   result.dims = {N, S};
   result.leaf = ViewKind::Vector;
   const uint8_t activity =
-      in_write_array ? 0u
-                     : static_cast<uint8_t>((!e.args[1].data_only ? 0x1u : 0u) |
-                                            (!e.args[2].data_only ? 0x2u : 0u) |
-                                            (parameter_count != 0 ? 0x4u : 0u));
+      in_write_array
+          ? 0u
+          : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
+                                 (c.autodiff(e.args[2]) ? 0x2u : 0u) |
+                                 (parameter_count != 0 ? 0x4u : 0u));
   std::vector<ir::RegionValue> inputs{y0, yp0, theta};
   if (runtime_controls) inputs.push_back(controls);
   *out = c.kernel(OP_DAE, inputs, result, SolverActivity{activity}.byte(),
@@ -638,7 +660,7 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
   ir::OuterValue result;
   result.kind = ViewKind::Vector;
   result.len = x.view.len;
-  const uint8_t active = in_write_array || e.args[2].data_only ? 0u : 0x1u;
+  const uint8_t active = in_write_array || !c.autodiff(e.args[2]) ? 0u : 0x1u;
   std::vector<ir::RegionValue> inputs{x, y};
   if (runtime_controls) inputs.push_back(controls);
   *out = c.kernel(OP_ALGEBRA_SOLVER, inputs, result, active,

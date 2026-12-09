@@ -244,11 +244,12 @@ program, after cleanup and before AD, so a values-only evaluation and a
 gradient evaluation fuse the same pairs and give the same bits. The JIT
 fuses on aarch64, and on x86-64 when the CPU has FMA and AVX. The
 interpreter fuses when the compiler targets FMA (`__aarch64__` or
-`__FMA__`); otherwise both compute `(a*b) + c` with two roundings, never
-with a software `fma`. A baseline x86-64 build on an FMA CPU therefore gives
-different bits in the interpreter and the JIT. Lowering also folds `x + 0.0`
-and `x - 0.0` to `x`, so the default tier does not keep the sign of a zero
-there. `STANLI_STRICT=1` turns both off. The test suites that compare
+`__FMA__`). A baseline x86-64 build asks the CPU at run time, as the JIT
+does, and then calls libm's `fma`, which rounds once as the instruction
+does, so the interpreter and the JIT give the same bits on an FMA CPU.
+Without FMA both compute `(a*b) + c` with two roundings. Lowering also
+folds `x + 0.0` and `x - 0.0` to `x`, so the default tier does not keep the
+sign of a zero there. `STANLI_STRICT=1` turns both off. The test suites that compare
 program variants bit for bit (`test_cross_path`, `test_ode_prog`) set it
 unless the environment already sets `STANLI_STRICT`. The
 same caveats about libm and the system BLAS apply. On other operating systems,

@@ -2093,6 +2093,85 @@ fn kernel_calls_outside_loops_are_capped() {
     assert_eq!(rc, 0, "{msg}");
 }
 
+/// The body sizes of the loops that compiling `b` at opt level 2 peels.
+fn peeled(b: &Builder) -> Vec<usize> {
+    crate::lower::PEELED.with(|p| p.borrow_mut().clear());
+    let (rc, msg) = compile_status(b);
+    assert_eq!(rc, 0, "{msg}");
+    crate::lower::PEELED.with(|p| p.borrow().clone())
+}
+
+/// Peeling copies a loop's body with the loops that it nests, so a loop
+/// is peeled only when its nested loops are small; the nested loops inside
+/// its fast copy are peeled as well. Every case computes the bits of the
+/// plain lowering.
+#[test]
+fn loops_that_nest_large_loops_are_not_peeled() {
+    let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
+    for (inner_extra, want) in [(0, vec![8, 4]), (16, vec![20])] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let nb = b.arg(1, xs.len() as u32);
+        let lo = b.konst(0.0);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let inner = b.for_loop(lo, hi, &[c[0]], |b, jv, d| {
+                let mut p = b.extract(x, jv);
+                for _ in 0..inner_extra {
+                    p = b.binary(B_MUL, p, xi);
+                }
+                p = b.binary(B_MUL, xi, p);
+                vec![b.binary(B_ADD, d[0], p)]
+            });
+            vec![b.binary(B_ADD, inner[0], xi)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        let mut data = xs.to_vec();
+        data.push((xs.len() - 1) as f64);
+        // The inner body holds Extract, Mul, Add, Yield and the extra Muls;
+        // the outer body adds Extract, For, Add and Yield.
+        assert_eq!(peeled(&b), want, "{inner_extra} extra ops");
+        same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+    }
+}
+
+/// Outside light loops, a loop that nests a large loop is still peeled:
+/// its fast copy defers Select arms, which the nested size does not bound.
+/// A kernel call makes the outer loop not light.
+#[test]
+fn loops_outside_light_regions_keep_peeling() {
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.arg(6, 0);
+    let nb = b.arg(1, 6);
+    let lo = b.konst(0.0);
+    let hi = b.extract(nb, lo);
+    let z = b.konst(0.0);
+    b.for_loop(lo, hi, &[z], |b, iv, c| {
+        let xi = b.extract(x, iv);
+        let y = b.scalar();
+        b.emit(op::CALL_KERNEL, 0, 0, &[xi], &[y], 0, 0, 0);
+        let inner = b.for_loop(lo, hi, &[c[0]], |b, jv, d| {
+            let mut p = b.extract(x, jv);
+            for _ in 0..16 {
+                p = b.binary(B_MUL, p, y);
+            }
+            vec![b.binary(B_ADD, d[0], p)]
+        });
+        vec![inner[0]]
+    });
+    b.entries[0] = fwd;
+    // The inner body: Extract, 16 Muls, Add and Yield. The outer body adds
+    // Extract, CallKernel, For and Yield. The inner loop is peeled in the
+    // outer's fast copy.
+    assert_eq!(peeled(&b), vec![23, 19]);
+}
+
 // ---- the Jacobian entry ----------------------------------------------------
 
 const OP_ADJ_READ: u16 = 37;
