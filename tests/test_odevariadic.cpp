@@ -653,6 +653,23 @@ int main() {
                     mixed_rk45_spec->prog->callback.n_xr == 0 &&
                     mixed_rk45_spec->prog->callback.n_theta == 3);
   }
+  // A non-finite datum stays in x_r, where the direct path and Stan Math
+  // reject it alike. (x_r is evaluated from the data when the model is
+  // prepared, so the data set itself carries the NaN.)
+  {
+    DataMap nan_data = data;
+    nan_data.set_real("d_real", std::numeric_limits<double>::quiet_NaN());
+    CompiledModel nan_cm = compile_ode_fixture(mir_text, nan_data, false);
+    const OdeSpec* nan_spec =
+        fixture_spec(nan_cm.program, OdeSpec::RK45, "rhs_mixed");
+    expect_true("mixed-data RK45 exposes one real datum and three parameters",
+                nan_spec && nan_spec->x_r.size() == 1 &&
+                    nan_spec->prog->callback.n_xr == 1 &&
+                    nan_spec->prog->callback.n_theta == 3);
+    if (nan_spec && nan_spec->x_r.size() == 1)
+      check_error_parity(*nan_spec, "RK45 nonfinite real data", test_y0,
+                         {0.2, 0.35, 0.4});
+  }
   if (ckrk_spec) {
     expect_true("branchless CKRK has a direct derivative payload",
                 (bool)ckrk_spec->direct_rk &&
