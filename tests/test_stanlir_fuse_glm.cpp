@@ -361,7 +361,8 @@ Built build_fused(const Case& c, const Values& v) {
   idata.insert(idata.end(), glm.idata, glm.idata + glm.n_idata);
   idata.push_back(static_cast<int>(c.fam));
   idata.push_back(c.gathers);
-  int flags = c.grouped ? kFusedGlmGroupedTerms : 0;
+  // Let row_plan decide, so that a RowSplitScope can cut small calls.
+  int flags = kFusedGlmRowPlan | (c.grouped ? kFusedGlmGroupedTerms : 0);
   if (c.gathers >= 1)
     flags |= fused_glm_sorted_flag(v.J1.data(), (int64_t)v.J1.size(),
                                    kFusedGlmSortedJ1);

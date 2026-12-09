@@ -77,7 +77,11 @@ enum FusedGlmFlag : int {
   // bernoulli, >= 0 for the counts): the outcomes are data, so the kernel
   // need not check them again on every call.
   kFusedGlmOutcomesValid = 1 << 6,
-  kFusedGlmFlagsAll = (1 << 7) - 1,
+  // The call has rows enough for row_plan to cut it (row_kernel.hpp),
+  // decided at preparation from its shapes. Without it the kernel runs in
+  // one piece and never asks row_plan.
+  kFusedGlmRowPlan = 1 << 7,
+  kFusedGlmFlagsAll = (1 << 8) - 1,
 };
 
 // kFusedGlmOutcomesValid when the integer outcomes y[0, n) of `family` are

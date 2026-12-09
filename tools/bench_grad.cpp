@@ -1,8 +1,6 @@
 // Per-gradient latency at fixed points, or file-to-bound-executor latency
 // with --prep (no warmup; one gradient after the timed preparation).
 #include <stanli/compile.hpp>
-#include <stanli/reduce_sum.hpp>
-#include <stanli/row_kernel.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/model_adapter.hpp>
 
@@ -17,7 +15,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <memory>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -133,23 +130,6 @@ int benchmark_main(int argc, char** argv) {
   pt = prep_now();
   stanli::Executor ex(std::move(cm.program));
   const int64_t executor_ns = prep_ns(pt);
-  // STANLI_BENCH_THREADS=N times the gradient with a chain team of N
-  // threads, as threads_per_chain = N gives a chain.
-  std::unique_ptr<stanli::ReduceExecutionContext> team;
-  struct ReportRows {
-    ~ReportRows() {
-      if (!std::getenv("STANLI_BENCH_THREADS")) return;
-      const stanli::RowDispatchCounts c = stanli::row_dispatch_counts();
-      std::fprintf(stderr,
-                   "bench_grad: row chunks on a team %lld, serial %lld\n",
-                   (long long)c.team, (long long)c.serial);
-    }
-  } report_rows;
-  if (const char* t = std::getenv("STANLI_BENCH_THREADS");
-      t && std::atoi(t) > 1) {
-    team = std::make_unique<stanli::ReduceExecutionContext>(std::atoi(t));
-    ex.set_reduce_context(team.get());
-  }
   const auto report_driver = [&](int64_t total_ns, int64_t warm_ns,
                                  int warm_evals) {
     if (!prep_profile) return;

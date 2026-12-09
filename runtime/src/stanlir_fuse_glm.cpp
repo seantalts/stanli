@@ -1404,6 +1404,7 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
     if (role[k ? kRoleZ2 : kRoleZ1].v != ir::kNone &&
         is_data_value(role[k ? kRoleZ2 : kRoleZ1]))
       flags |= k ? kFusedGlmZ2Data : kFusedGlmZ1Data;
+  const size_t flags_at = idata.size();
   idata.push_back(flags);
   idata.push_back(static_cast<int>(site.idata.size()));
   idata.push_back(site.variant);
@@ -1412,6 +1413,16 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
     idata.push_back(static_cast<int>(role_offset[r]));
     idata.push_back(role[r].v != ir::kNone ? static_cast<int>(len(role[r]))
                                            : 0);
+  }
+  // Whether the call is large enough to cut into row chunks is known now,
+  // from its shapes, so a small call never plans per gradient.
+  if (const Kernel* k = find_kernel(OP_FUSED_GLM_GATHER); k && k->row_cost) {
+    const RowCost cost =
+        k->row_cost(idata.data(), (int64_t)idata.size(), nullptr, 0);
+    if (row_plan(cost).chunks > 1) {
+      flags |= kFusedGlmRowPlan;
+      idata[flags_at] = flags;
+    }
   }
   std::shared_ptr<const void> udata;
   if (family == GlmFamily::PoissonLog || family == GlmFamily::NegBinomial2Log)

@@ -847,6 +847,16 @@ RowCost fused_glm_row_cost(const int* idata, int64_t n_idata, const int64_t*,
   return glm_row_cost(L.family, glm.rows, glm.cols, L.n_gathers);
 }
 
+// One chunk unless the lowering found the call large enough to cut.
+RowPlan plan_of(const Site& s) {
+  if (!(s.L.flags & kFusedGlmRowPlan)) {
+    RowPlan one;
+    one.rows = s.N;
+    return one;
+  }
+  return row_plan(glm_row_cost(s.family, s.N, s.K, s.n_gathers));
+}
+
 // One group's running sum of d * Z within a chunk: each block's run of the
 // group is summed in four lanes, and the run sums go into a compensated sum.
 struct GroupRun {
@@ -1245,7 +1255,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
     A.nb_phi = nb_phi;
     A.theta_bad = theta_bad;
   };
-  const RowPlan plan = row_plan(glm_row_cost(s.family, N, K, s.n_gathers));
+  const RowPlan plan = plan_of(s);
   // Serial bits: one chunk runs the loop exactly as before the partition,
   // with its sums on the stack.
   const int64_t P = plan.chunks;
@@ -1483,7 +1493,7 @@ void fused_glm_bwd(KernelCtx& ctx) {
   };
   need_d(x_adj || y_adj || base_adj || z_adj[0] || z_adj[1]);
   if (x_adj || aux_adj || y_adj || base_adj || z_adj[0] || z_adj[1]) {
-    const RowPlan plan = row_plan(glm_row_cost(s.family, N, K, s.n_gathers));
+    const RowPlan plan = plan_of(s);
     if (plan.chunks == 1) {
       rows(0, N);
     } else {
