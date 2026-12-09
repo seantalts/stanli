@@ -45,7 +45,7 @@ pub type Fail = (i32, String);
 
 pub const SLR1_MAGIC: u32 = 0x3152_4C53;
 pub const SLR1_VERSION: u32 = 2;
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 pub const ENTRY_COUNT: usize = 4;
 /// Reserved site opcodes (stanli_jit.h): runtime kernels whose contract
 /// generated code may compute inline.
@@ -206,7 +206,9 @@ pub struct FrameOffsets {
     pub ctx_unit_seed: u32,
     pub desc_size: u32,
     pub scratch_alignment: u32,
-    pub reserved: u32,
+    /// IrFrame::ctx_bound (u64): bit `f` is set once function `f` has
+    /// filled its bound kernel contexts (`lower::bound_ctx`) in this frame.
+    pub ctx_bound: u32,
 }
 
 pub const FRAME_OFFSET_WORDS: usize = std::mem::size_of::<FrameOffsets>() / 4;
@@ -367,7 +369,7 @@ impl<'a> Reader<'a> {
 /// can address: each field lies inside its struct with room for its width.
 fn check_offsets(o: &FrameOffsets) -> Result<(), Fail> {
     let abi = |m: String| -> Result<(), Fail> { Err((ERR_BAD_ABI, m)) };
-    let frame: [(&str, u32, u32); 30] = [
+    let frame: [(&str, u32, u32); 31] = [
         ("vals", o.vals, 8),
         ("n_vals", o.n_vals, 8),
         ("adj", o.adj, 8),
@@ -398,6 +400,7 @@ fn check_offsets(o: &FrameOffsets) -> Result<(), Fail> {
         ("multi_sweep", o.multi_sweep, 1),
         ("states", o.states, 8),
         ("module", o.module, 8),
+        ("ctx_bound", o.ctx_bound, 8),
     ];
     for (name, at, width) in frame {
         if at as u64 + width as u64 > o.frame_size as u64 || at % width != 0 {

@@ -644,6 +644,10 @@ struct IrFrame {
   KernelState* const* states = nullptr;
   // The Module being run; the message-template callout reads it.
   const void* module = nullptr;
+  // Bit f: function f's generated code has stored the call-invariant
+  // fields of its kernel calls' own contexts in ctxs. Cleared whenever an
+  // address that those fields hold changes.
+  uint64_t ctx_bound = 0;
 };
 
 static_assert(std::is_standard_layout<TapeArena>::value,
@@ -652,6 +656,9 @@ static_assert(std::is_standard_layout<IrFrame>::value,
               "the JIT reads IrFrame by offset");
 
 stanli_jit_frame_offsets make_frame_offsets();
+// The CallKernel and Rng ops of `m`. Each has a KernelCtx of its own in
+// IrFrame::ctxs, after the one per KernelSite, in op order.
+size_t kernel_call_ops(const Module& m);
 
 // ---------------------------------------------------------------------------
 // Construction
@@ -863,7 +870,10 @@ class InterpRunner {
   InterpRunner(const InterpRunner&) = delete;
   InterpRunner& operator=(const InterpRunner&) = delete;
 
-  void set_data(const double* data) { frame_.data = data; }
+  void set_data(const double* data) {
+    if (data != frame_.data) frame_.ctx_bound = 0;
+    frame_.data = data;
+  }
   void set_print_sink(std::string* sink) { frame_.print_sink = sink; }
 
   // LogProb: the Fwd, recording the tape; returns lp.

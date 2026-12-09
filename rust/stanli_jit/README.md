@@ -51,9 +51,10 @@ which the StanLIR loop engine uses by default; its other client is
   through the offsets in the SLR1 header, so it never depends on the C++
   struct layout. Loop-carried values and region results are parallel
   assignments; when a source overlaps a destination, the code copies
-  through a stack buffer first. A kernel call fills the fields of
-  `ctxs[site]` that have offsets, aligns the scratch pad, and calls
-  `site_fns[2 * site + backward]`.
+  through a stack buffer first. Every CallKernel and Rng op has a
+  `KernelCtx` of its own. The entry stores the fields that stay the same
+  from call to call once per frame; a call stores its output adjoints,
+  aligns the scratch pad, and calls `site_fns[2 * site + backward]`.
 - **One buffer.** Every present entry goes into one position-independent
   buffer, aligned to 16 bytes. The compiler refuses any function whose
   code needs a relocation (`STANLI_JIT_ERR_RELOC`). All external
@@ -67,12 +68,15 @@ which the StanLIR loop engine uses by default; its other client is
 
 ### What the runtime must do before a run
 
-SLR1 carries no kernel `udata`, so the runner must load
-`ctxs[site].idata`, `ctxs[site].n_idata` and `ctxs[site].udata` from the
-module's sites before it runs an entry (`JitRunner::bind_sites`). The
-generated code writes every other `KernelCtx` field that has an offset; a
-stateful site's `state` comes from `frame.states[site]` (null when the
-frame has no states). A site with `dyn_lengths` calls
+`frame.ctxs` holds one zeroed `KernelCtx` per site, then one per CallKernel
+and Rng op in op order. SLR1 carries no kernel `udata`, so the runner must
+load `idata`, `n_idata` and `udata` into each from its site before it runs
+an entry (`JitRunner::bind_sites`). The generated code writes every other
+`KernelCtx` field that has an offset; a stateful site's `state` comes from
+`frame.states[site]` (null when the frame has no states). The entry of
+function `f` stores the call-invariant fields when bit `f` of
+`frame.ctx_bound` is clear and then sets it; the runner clears the bits when
+it changes `data`, or any other address that the contexts hold. A site with `dyn_lengths` calls
 `FN_CALL_KERNEL_DYN`, which sets the `dyn_*` fields, runs
 `apply_dynamic_length` and, on a forward, zeroes the output past the live
 length, as the interpreter does. `frame.module` must point at the
@@ -83,7 +87,7 @@ backward, rewind the tape cursors.
 
 ### What it cannot lower
 
-ABI 2 lowers every op of the IR. Where the interpreter's result comes from
+ABI 3 lowers every op of the IR. Where the interpreter's result comes from
 C++ that the generator must not re-derive, the code calls that C++ through
 a callout: `FN_UNARY_VALUE` and `FN_UNARY_PULLBACK` (Stan Math functions
 such as `inv_logit`, `log1m` and `lgamma`'s digamma rule, and the graph's

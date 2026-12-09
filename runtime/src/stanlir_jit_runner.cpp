@@ -283,14 +283,20 @@ int64_t JitRunner::interp_runs() const noexcept {
 }
 
 void JitRunner::bind_sites(const Module& m, IrFrame& frame) noexcept {
-  const size_t n = std::min(m.sites.size(), (size_t)frame.n_ctxs);
-  for (size_t k = 0; k < n; ++k) {
-    const KernelSite& s = m.sites[k];
-    KernelCtx& c = frame.ctxs[k];
+  const auto bind = [&](size_t at, const KernelSite& s) {
+    if (at >= (size_t)frame.n_ctxs) return;
+    KernelCtx& c = frame.ctxs[at];
     c.idata = s.idata.empty() ? nullptr : s.idata.data();
     c.n_idata = (int64_t)s.idata.size();
     c.udata = s.udata.get();
-  }
+  };
+  for (size_t k = 0; k < m.sites.size(); ++k) bind(k, m.sites[k]);
+  size_t at = m.sites.size();
+  for (const Op& op : m.ops)
+    if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng) {
+      if (op.aux < m.sites.size()) bind(at, m.sites[op.aux]);
+      ++at;
+    }
 }
 
 std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
