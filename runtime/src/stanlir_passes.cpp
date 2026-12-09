@@ -5658,9 +5658,17 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       emitted.push_back(c.first);
       return c.second;
     };
-    // v read as w elements per trip: a row lane, a lane repeated w times, a
-    // loop-invariant vector of w elements once per trip, or a scalar, which
-    // the op broadcasts unless it needs the `whole` rows.
+    RowEmitter re{
+        m, trip,
+        [&](OpKind kind, uint16_t sub, const vector<ValueId>& ins, Type t,
+            uint32_t aux, uint8_t law, uint8_t flags) {
+          const ValueId y = add_value(m, t);
+          emitted.push_back(add_op(m, kind, sub, ins, {y}, aux, law, flags));
+          return y;
+        },
+        [&](const vector<int32_t>& idx) {
+          return emit_const(vector<double>(idx.begin(), idx.end()), Elem::I32);
+        }};
     // Rows that an unrolled inner loop filled, column-major: the lanes of
     // its elements end to end, so element k of row r is at k * trip + r.
     // OP_REDUCE_ROWS reads them in place; any other reader takes them
@@ -5672,16 +5680,14 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       const auto ct = column_rows.find(v.v);
       if (ct == column_rows.end()) return rt;
       const int64_t w = len(m, ct->second) / trip;
-      const vector<int32_t> idx =
-          rows_concat_index(trip, vector<int64_t>((size_t)w, 1));
-      const ValueId r = add_value(m, m.type(ct->second));
-      emitted.push_back(add_op(
-          m, OpKind::Gather, 0,
-          {ct->second,
-           emit_const(vector<double>(idx.begin(), idx.end()), Elem::I32)},
-          {r}));
-      return rows.emplace(v.v, r).first;
+      return rows
+          .emplace(v.v,
+                   re.concat_rows(ct->second, vector<int64_t>((size_t)w, 1)))
+          .first;
     };
+    // v read as w elements per trip: a row lane, a lane repeated w times, a
+    // loop-invariant vector of w elements once per trip, or a scalar, which
+    // the op broadcasts unless it needs the `whole` rows.
     auto row_operand = [&](ValueId v, int64_t w, ValueId* out,
                            bool whole = false) {
       const auto rt = trip_major(v);
@@ -5700,16 +5706,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
         return false;
       }
       ValueId& g = spread_rows[{x.v, w}];
-      if (!g.valid()) {
-        vector<double> idx((size_t)(trip * w));
-        for (int64_t e = 0; e < trip * w; ++e)
-          idx[(size_t)e] = (double)(len(m, v) != 1   ? e % w
-                                    : len(m, x) == 1 ? 0
-                                                     : e / w);
-        g = add_value(m, row_type(m.type(x), w));
-        emitted.push_back(
-            add_op(m, OpKind::Gather, 0, {x, emit_const(idx, Elem::I32)}, {g}));
-      }
+      if (!g.valid()) g = re.spread(x, w, len(m, v) == 1);
       *out = g;
       return true;
     };
@@ -5823,14 +5820,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
           ins.insert(ins.begin(), y);
           if (rs.may_throw) throwers.push_back(0);
         }
-        m.sites.push_back(std::move(rs));
-        const ValueId r = add_value(m, density ? ot : row_type(m.type(z), w));
-        emitted.push_back(add_op(
-            m, OpKind::CallKernel, op.sub, ins, {r},
-            (uint32_t)m.sites.size() - 1, op.law,
-            (uint8_t)(m.sites.back().may_throw ? op.flags
-                                               : op.flags & ~kMayThrow)));
-        (density ? summed : rows)[out0.v] = r;
+        (density ? summed : rows)[out0.v] = re.call(
+            op, std::move(rs), ins, density ? ot : row_type(m.type(z), w));
         return 1;
       }
       const int64_t w = ot.rank == 1 && ot.size_class == SizeClass::Static &&
@@ -5852,10 +5843,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
             if (!row_operand(m.in(op, k), w, &x)) return 0;
             ins.push_back(x);
           }
-          const ValueId r = add_value(m, row_type(ot, w));
-          emitted.push_back(
-              add_op(m, op.kind, op.sub, ins, {r}, op.aux, op.law, op.flags));
-          rows[out0.v] = r;
+          rows[out0.v] = re.elementwise(op, ins, row_type(ot, w));
           return 1;
         }
         case OpKind::Concat: {
@@ -5870,16 +5858,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
             pieces.push_back(x);
             widths.push_back(len(m, u));
           }
-          const ValueId all = add_value(m, row_type(ot, w));
-          emitted.push_back(add_op(m, OpKind::Concat, 0, pieces, {all}));
-          const vector<int32_t> idx = rows_concat_index(trip, widths);
-          const ValueId r = add_value(m, row_type(ot, w));
-          emitted.push_back(add_op(
-              m, OpKind::Gather, 0,
-              {all,
-               emit_const(vector<double>(idx.begin(), idx.end()), Elem::I32)},
-              {r}));
-          rows[out0.v] = r;
+          rows[out0.v] = re.concat(pieces, widths, row_type(ot, w));
           return 1;
         }
         default:
@@ -6781,7 +6760,18 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, FpMode mode,
 
 }  // namespace
 
-vector<int32_t> rows_concat_index(int64_t rows, const vector<int64_t>& widths) {
+ValueId RowEmitter::spread(ValueId x, int64_t w, bool lanes) {
+  vector<int32_t> idx((size_t)(rows * w));
+  const bool one = m.type(x).size() == 1;
+  for (int64_t e = 0; e < rows * w; ++e)
+    idx[(size_t)e] = (int32_t)(one ? 0 : lanes ? e / w : e % w);
+  Type t = Type::vec((int32_t)(rows * w), m.type(x).elem);
+  t.flags = (uint8_t)(m.type(x).flags & kStaticVar);
+  return op(OpKind::Gather, 0, {x, ivec(idx)}, t, 0, 0, 0);
+}
+
+ValueId RowEmitter::concat_rows(ValueId all, const vector<int64_t>& widths) {
+  // Piece k's row r follows the earlier pieces' rows r.
   vector<int32_t> idx;
   for (int64_t r = 0; r < rows; ++r) {
     int64_t off = 0;
@@ -6790,7 +6780,25 @@ vector<int32_t> rows_concat_index(int64_t rows, const vector<int64_t>& widths) {
       off += rows * w;
     }
   }
-  return idx;
+  return op(OpKind::Gather, 0, {all, ivec(idx)}, m.type(all), 0, 0, 0);
+}
+
+ValueId RowEmitter::concat(const vector<ValueId>& pieces,
+                           const vector<int64_t>& widths, Type out) {
+  return concat_rows(op(OpKind::Concat, 0, pieces, out, 0, 0, 0), widths);
+}
+
+ValueId RowEmitter::elementwise(const Op& o, const vector<ValueId>& ins,
+                                Type out) {
+  return op(o.kind, o.sub, ins, out, o.aux, o.law, o.flags);
+}
+
+ValueId RowEmitter::call(const Op& o, KernelSite site,
+                         const vector<ValueId>& ins, Type out) {
+  const bool throws = site.may_throw;
+  m.sites.push_back(std::move(site));
+  return op(OpKind::CallKernel, o.sub, ins, out, (uint32_t)m.sites.size() - 1,
+            o.law, (uint8_t)(throws ? o.flags : o.flags & ~kMayThrow));
 }
 
 bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out) {
