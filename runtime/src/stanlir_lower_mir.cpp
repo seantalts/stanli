@@ -3043,10 +3043,10 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
   if (base.scalar()) refuse("indexed assignment to a scalar");
   ValueId x = materialize(base);
   const ValueId r = sel.collapsed ? ValueId{} : materialize(rhs);
-  // A slice of many cells at static offsets: one gather from the old
-  // values followed by the new ones, instead of an insert per cell. A
-  // later cell wins over an earlier one at the same offset, as it does
-  // when the inserts run in order.
+  // A slice of many cells at static offsets: one op instead of an insert
+  // per cell. Repeated offsets take a gather from the old values followed
+  // by the new ones, where a later cell wins over an earlier one at the same
+  // offset, as it does when the inserts run in order.
   if (!sel.collapsed && !sel.shift.valid() && !sel.cell_shift.valid() &&
       !base.is_int && cells >= kSliceGatherMin) {
     const int64_t len = base.len;
@@ -3063,12 +3063,27 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     bool identity = whole;
     for (int64_t j = 0; identity && j < len; ++j)
       if (from[(size_t)j] != len + j) identity = false;
+    // Distinct offsets that leave some old values: one multi-index Insert
+    // writes the cells, and coalesce_versions lets it update x in place, so
+    // the cost follows the slice, not the container.
+    bool distinct = true;
+    {
+      std::vector<int64_t> at = sel.offsets;
+      std::sort(at.begin(), at.end());
+      distinct = std::adjacent_find(at.begin(), at.end()) == at.end();
+    }
     ValueId y;
     if (identity) {
       y = r;
     } else if (whole) {
       for (int32_t& f : from) f -= (int32_t)len;
       y = b_.gather(r, b_.constant_ivec(from));
+    } else if (distinct) {
+      std::vector<int32_t> at;
+      at.reserve((size_t)cells);
+      for (int64_t k = 0; k < cells; ++k)
+        at.push_back((int32_t)sel.offsets[(size_t)k]);
+      y = b_.insert(x, {b_.constant_ivec(at)}, r);
     } else {
       y = b_.gather(b_.concat({x, r}), b_.constant_ivec(from));
     }

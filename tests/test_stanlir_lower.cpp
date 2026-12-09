@@ -1636,6 +1636,41 @@ void test_runtime_range_kernels() {
   expect_true("empty log_sum_exp is -inf",
               std::isinf(e.out[1]) && e.out[1] < 0);
 }
+
+// w = v; w[3:10] = u: a slice assignment writes its 8 cells with one
+// multi-index Insert that may update w in place, instead of gathering a new
+// 40-element container from w and u.
+void test_slice_assign_in_place() {
+  Stmt s =
+      block({decl("w", "SVector", {lit_int(40)}), assign("w", var("v", kVec)),
+             assign("w", var("u", kVec), {between(3, 10)}),
+             assign("a", fun("sum", {fun("exp", {var("w", kVec)}, kVec)}))});
+  std::map<std::string, OuterValue> ext{
+      {"v", vector_in(40)}, {"u", vector_in(8)}, {"a", scalar_in()}};
+  std::vector<double> v(40), u(8);
+  for (int k = 0; k < 40; ++k) v[(size_t)k] = 0.01 * k - 0.2;
+  for (int k = 0; k < 8; ++k) u[(size_t)k] = 0.5 - 0.1 * k;
+  Island is = lower(s, ext, {{"v", v}, {"u", u}, {"a", {0}}}, {"a"});
+  if (!lowered("slice_assign_in_place", is)) return;
+  const Module& m = *is.res.program->module;
+  int gathers = 0, concats = 0, multi = 0;
+  for (uint32_t oi = 0; oi < m.ops.size(); ++oi) {
+    const ir::Op& op = m.ops[oi];
+    gathers += op.kind == OpKind::Gather;
+    concats += op.kind == OpKind::Concat;
+    multi += op.kind == OpKind::Insert && op.n_in == 3 &&
+             m.type(m.in(op, 1)).rank >= 1;
+  }
+  expect_eq("no gather rebuild", gathers, 0);
+  expect_eq("no concat rebuild", concats, 0);
+  expect_eq("one multi-index insert", multi, 1);
+  double want = 0;
+  for (int k = 0; k < 40; ++k)
+    want += std::exp(k >= 2 && k < 10 ? u[(size_t)(k - 2)] : v[(size_t)k]);
+  const Run r = run(is, is.inputs(), {1.0});
+  close("slice assign value", r.out[0], want);
+  check_fd("slice_assign_in_place", is, is.inputs(), {1.0});
+}
 }  // namespace
 
 // A whole model rolls its loops first. A loop whose rolled body refuses
@@ -1729,6 +1764,7 @@ int main() {
       {"reentrant_runners", test_reentrant_runners},
       {"kernel_call", test_kernel_call},
       {"runtime_range_kernels", test_runtime_range_kernels},
+      {"slice_assign_in_place", test_slice_assign_in_place},
   };
   for (const auto& c : cases) {
     const int before = failures;
