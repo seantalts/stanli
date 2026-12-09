@@ -22,6 +22,8 @@ functions {
     return -alpha * log(sigma);
   }
   real weibull_t4(real y, real alpha, real sigma) {
-    return -pow(y / sigma, alpha);
+    // (y / sigma)^alpha from the logs that the other terms take, so that
+    // an element takes three logs and one exp, and the pullback none more.
+    return -exp(alpha * (log(y) - log(sigma)));
   }
 }

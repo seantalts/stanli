@@ -9,8 +9,8 @@
 // per argument, so the paths from the terms to an argument are combined
 // within the element, as Stan Math's analytic partials are. Over the
 // elements the value and the partial of a length-1 argument are compensated
-// sums (two-sum, in element order). A term whose arguments all have length
-// 1 runs once, and every element adds its value and partials. With propto a
+// sums (two-sum, in element order). An elementwise call computes every
+// element as a call of that one element would. With propto a
 // term none of whose arguments is autodiff is dropped (Stan Math's
 // include_summand).
 //
@@ -81,57 +81,19 @@ void density_fwd(KernelCtx& ctx) {
   // checks it, so the first failing element raises its error.
   if (!mode.elementwise) F::check(a);
   const bool grad = !values_only(ctx);
-  unsigned keep = 0, once = 0;
-  for (int t = 0; t < F::kTerms; ++t) {
-    if (mode.propto && (F::kTermArgs[t] & mode.active) == 0) continue;
-    keep |= 1u << t;
-    bool all_one = true;
-    for (int k = 0; k < K; ++k)
-      if (((F::kTermArgs[t] >> k) & 1u) && a[k].len != 1) all_one = false;
-    if (all_one) once |= 1u << t;
-  }
+  unsigned keep = 0;
+  for (int t = 0; t < F::kTerms; ++t)
+    if (!mode.propto || (F::kTermArgs[t] & mode.active) != 0) keep |= 1u << t;
   double x[K], g[K];
   const auto load = [&](int64_t n) {
     for (int k = 0; k < K; ++k) x[k] = a[k].data[a[k].len == 1 ? 0 : n];
   };
-  // One term at x: its value, and its partials from zero in tg.
-  double tg[K];
-  const auto run_term = [&](int t) {
-    std::fill(tg, tg + K, 0.0);
-    return grad ? F::template term<true>(t, x, tg)
-                : F::template term<false>(t, x, tg);
-  };
-  // A term of length-1 arguments only is the same at every element: it
-  // runs once, and each element adds the same value and partials.
-  double once_v[F::kTerms] = {}, once_g[F::kTerms][K] = {};
-  if (once && !empty) {
-    load(0);
-    for (int t = 0; t < F::kTerms; ++t) {
-      if (!((once >> t) & 1u)) continue;
-      once_v[t] = run_term(t);
-      std::copy(tg, tg + K, once_g[t]);
-    }
-  }
-  // One element at x: the kept terms in order, each term's partials added
-  // into g, so that every element, and a call of one element, adds the
-  // same numbers in the same order.
+  // One element at x: its kept terms, lowered and emitted together, with
+  // every term's partials added into g.
   const auto element = [&]() {
-    double v = 0.0;
     std::fill(g, g + K, 0.0);
-    for (int t = 0; t < F::kTerms; ++t) {
-      if (!((keep >> t) & 1u)) continue;
-      const double* pt = tg;
-      if ((once >> t) & 1u) {
-        v += once_v[t];
-        pt = once_g[t];
-      } else {
-        v += run_term(t);
-      }
-      if (grad)
-        for (int k = 0; k < K; ++k)
-          if ((F::kTermArgs[t] >> k) & 1u) g[k] += pt[k];
-    }
-    return v;
+    return grad ? F::template element<true>(keep, x, g)
+                : F::template element<false>(keep, x, g);
   };
   constexpr double kNegInf = -std::numeric_limits<double>::infinity();
   if (mode.elementwise) {

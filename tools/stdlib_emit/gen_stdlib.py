@@ -262,17 +262,35 @@ def emit_family(path, tool, manifest):
     conds = [SUPPORT[kind].format(x=f"x[{args.index(a)}]") for a, kind in fam["support"]]
     L.append("    return " + (" || ".join(conds) if conds else "false") + ";")
     L.append("  }")
+    # The sets of terms that a call keeps: all of them, or with propto the
+    # terms that read an autodiff argument, for every activity mask.
+    keeps = set()
+    for active in range(1 << len(args)):
+        keeps.add((1 << len(masks)) - 1)
+        keeps.add(sum(1 << t for t, m in enumerate(masks) if m & active))
+    keeps = sorted(k for k in keeps if k)
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
-        for term, targs in fam["terms"]:
-            L += emit_term(fam, term, targs, lower_term(fam, term, targs, tool,
-                                                        manifest, work))
+        for keep in keeps:
+            # One function per kept set: the terms of one element, summed in
+            # order and lowered together, so the pipeline shares what the
+            # terms have in common and the pullback combines every path to
+            # an argument within the element.
+            name = f"{fam['name']}_element_{keep}"
+            calls = [f"{t}({', '.join(ta)})" for k, (t, ta) in enumerate(fam["terms"])
+                     if (keep >> k) & 1]
+            elem = (f"  real {name}({', '.join('real ' + a for a in args)}) {{\n"
+                    f"    return {' + '.join(calls) if calls else '0'};\n  }}\n")
+            fam2 = dict(fam, functions=fam["functions"].rstrip()[:-1] + elem + "}\n")
+            L += emit_term(fam2, name, args,
+                           lower_term(fam2, name, args, tool, manifest, work))
+    L.append("  // The kept terms of one element at x, partials added into g.")
     L.append("  template <bool kGrad>")
-    L.append("  static double term(int t, const double* x, double* g) {")
-    L.append("    switch (t) {")
-    for k, (term, _) in enumerate(fam["terms"]):
-        L.append(f"      case {k}:")
-        L.append(f"        return {term}<kGrad>(x, g);")
+    L.append("  static double element(unsigned keep, const double* x, double* g) {")
+    L.append("    switch (keep) {")
+    for keep in keeps:
+        L.append(f"      case {keep}u:")
+        L.append(f"        return {fam['name']}_element_{keep}<kGrad>(x, g);")
     L.append("    }")
     L.append("    return 0.0;")
     L.append("  }")
