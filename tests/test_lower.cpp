@@ -21,6 +21,7 @@
 #include <stan/io/dump.hpp>
 #include <stan/math.hpp>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -30,11 +31,45 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <new>
 #include <set>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+// Bytes that operator new hands out while g_count_allocations is set. The
+// replacement routes every form through malloc and free, so allocations made
+// inside the runtime library are counted too.
+static std::atomic<bool> g_count_allocations{false};
+static std::atomic<int64_t> g_allocated_bytes{0};
+static void* counted_alloc(std::size_t n) {
+  if (g_count_allocations.load(std::memory_order_relaxed))
+    g_allocated_bytes.fetch_add(static_cast<int64_t>(n),
+                                std::memory_order_relaxed);
+  if (void* p = std::malloc(n == 0 ? 1 : n)) return p;
+  throw std::bad_alloc();
+}
+void* operator new(std::size_t n) { return counted_alloc(n); }
+void* operator new[](std::size_t n) { return counted_alloc(n); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+  try {
+    return counted_alloc(n);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+void* operator new[](std::size_t n, const std::nothrow_t& tag) noexcept {
+  return operator new(n, tag);
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept {
+  std::free(p);
+}
 
 static int failures = 0;
 static void check(bool ok, const std::string& what) {
@@ -2259,22 +2294,37 @@ static void test_udf_param_branch() {
 
 // A loop bound such as num_elements(seq) is evaluated on every trip. The
 // interpreter must read the size of a named array without copying it, or
-// brms's sequence(1, N) costs O(N^2) during preparation. At N = 10^6 a copy
-// on every trip would move 8 TB; reading the shape takes well under a second.
+// brms's sequence(1, N) costs O(N^2) during preparation. The test counts the
+// bytes allocated while preparing N and 2N elements: reading the shape makes
+// that about double, a copy on every trip makes it about four times. Counting
+// bytes instead of timing keeps the check independent of machine speed and of
+// sanitizers.
+static int64_t size_query_prep_bytes(const std::string& mir, int n) {
+  using namespace stanli;
+  DataMap data = DataMap::from_json("{\"N\":" + std::to_string(n) + "}");
+  g_allocated_bytes.store(0);
+  g_count_allocations.store(true);
+  CompiledModel cm = compile_model(mir, data);
+  g_count_allocations.store(false);
+  return g_allocated_bytes.load();
+}
+
 static void test_size_query_loop_is_linear() {
   using namespace stanli;
   const std::string mir = slurp("tests/fixtures/td_size_query_loop.mir");
-  const int n = 1000000;
-  const auto start = std::chrono::steady_clock::now();
+  const int n = 10000;
+  const int64_t small = size_query_prep_bytes(mir, n);
+  const int64_t large = size_query_prep_bytes(mir, 2 * n);
+  const double ratio = small > 0 ? double(large) / double(small) : 0.0;
+  std::printf(
+      "size-query loop: N=%d allocates %lld bytes, N=%d %lld, ratio %.2f\n", n,
+      (long long)small, 2 * n, (long long)large, ratio);
+  check(small > 0 && ratio < 3.0,
+        "size-query loop allocates linearly in N while preparing");
   CompiledModel cm = compile_model(
-      mir, DataMap::from_json("{\"N\":" + std::to_string(n) + "}"));
-  const double seconds =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-          .count();
-  std::printf("size-query loop: N=%d prepared in %.3f s\n", n, seconds);
-  check(seconds < 30.0, "size-query loop prepares in linear time");
+      mir, DataMap::from_json("{\"N\":" + std::to_string(2 * n) + "}"));
   Executor ex(std::move(cm.program));
-  ex.params_data()[0] = double(n);
+  ex.params_data()[0] = double(2 * n);
   double grad = 1.0;
   const double lp = ex.gradient(&grad);
   check(lp == 0.0 && grad == 0.0, "sequence() fills the last element");
