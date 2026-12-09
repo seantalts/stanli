@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -1693,7 +1694,34 @@ int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx) {
     return 0;
   static const FuseGlmOptions kRows;
   const int n = IrGlmFuser(m, fn_idx, kRows).run(true);
-  if (n) ir::pass_dce_and_cleanup(m, fn_idx);
+  if (!n) return 0;
+  ir::pass_dce_and_cleanup(m, fn_idx);
+  // The rows have no reader left, but every value keeps storage and every
+  // constant keeps room in the pool (compact_pool's block for the constants
+  // that no body reaches) whether read or not: a value that only unreached
+  // ops define keeps one element.
+  std::vector<uint8_t> reached(m.ops.size(), 0), live(m.types.size(), 0);
+  std::function<void(uint32_t)> mark = [&](uint32_t r) {
+    for (ir::ValueId a : m.regions[r].args) live[a.v] = 1;
+    for (uint32_t oi : m.regions[r].ops) {
+      const ir::Op& op = m.ops[oi];
+      reached[oi] = 1;
+      for (int k = 0; k < op.n_in; ++k) live[m.in(op, k).v] = 1;
+      for (int k = 0; k < op.n_out; ++k) live[m.out(op, k).v] = 1;
+      for (int k = 0; k < op.n_regions; ++k) mark(op.first_region + k);
+    }
+  };
+  for (const ir::Function& f : m.functions) {
+    if (f.body != ir::kNone) mark(f.body);
+    for (ir::ValueId v : f.params) live[v.v] = 1;
+    for (ir::ValueId v : f.results) live[v.v] = 1;
+  }
+  for (size_t oi = 0; oi < m.ops.size(); ++oi)
+    for (int k = 0; !reached[oi] && k < m.ops[oi].n_out; ++k)
+      if (!live[m.out(m.ops[oi], k).v]) {
+        ir::Type& t = m.types[m.out(m.ops[oi], k).v];
+        t = ir::Type::scalar(t.elem);
+      }
   return n;
 }
 
