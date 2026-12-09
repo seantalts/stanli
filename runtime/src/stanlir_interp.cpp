@@ -800,9 +800,35 @@ struct Skips {
   const double* data = nullptr;
 };
 
-class Exec {
+// The state of a block loop (exec_block_for): the bank offset of each
+// value and adjoint cell of the body (-1 for the others), the block's lane
+// count, the lane that a per-lane op runs on (-1: all), and the lanes that
+// threw and their errors.
+struct BlockRun {
+  int64_t n = 0, lane = -1;
+  bool reverse = false;
+  std::vector<int64_t> voff, coff;
+  std::vector<double> vbank, cbank;
+  std::vector<uint8_t> dead;
+  size_t ndead = 0;
+  std::vector<uint8_t> plan;  // run_block's choice for each op
+  std::vector<std::exception_ptr> err;
+  // The cells of size one from outside the loop that the reverse sweep
+  // adds to, one lane each in the bank (shadow) and their own (real).
+  std::vector<std::pair<double*, double*>> shadows;
+  // The block's target terms, added after it trip by trip as the scalar
+  // loop adds them.
+  std::vector<std::pair<const double*, std::vector<uint8_t>>> targets;
+  std::vector<double> saved;
+};
+
+// The interpreter. ExecT<true> runs the ops of a block loop's body
+// (exec_block_for), where a body value holds one element per lane; the
+// accessors of ExecT<false> do not look for lanes.
+template <bool kBlk>
+class ExecT {
  public:
-  Exec(const Module& m, const Function& fn, IrFrame& f, Skips skips = {})
+  ExecT(const Module& m, const Function& fn, IrFrame& f, Skips skips = {})
       : m_(m), fn_(fn), f_(f), skips_(skips) {}
 
   // Runs a region up to its Yield; `yield` is that op or null.
@@ -821,7 +847,7 @@ class Exec {
 
  private:
   [[gnu::always_inline]] double* V(ValueId v) const {
-    if (blk_ != nullptr) return block_V(v);
+    if constexpr (kBlk) return block_V(v);
     return f_.vals + m_.val_offset[v.v];
   }
   [[gnu::noinline]] double* block_V(ValueId v) const {
@@ -834,14 +860,15 @@ class Exec {
   // that runs over the block sees the block's lanes, one that runs per lane
   // sees its lane's element.
   [[gnu::always_inline]] int64_t L(ValueId v) const {
-    if (blk_ != nullptr && blk_->lane < 0 && blk_->voff[v.v] >= 0)
-      return blk_->n;
+    if constexpr (kBlk)
+      if (blk_->lane < 0 && blk_->voff[v.v] >= 0) return blk_->n;
     return m_.types[v.v].size();
   }
   // The length of v's adjoint cell, which in a block loop may hold lanes
   // when v itself does not (a shadow, exec_block_for).
   [[gnu::always_inline]] int64_t LC(ValueId v) const {
-    if (blk_ && blk_->lane < 0 && blk_->coff[v.v] >= 0) return blk_->n;
+    if constexpr (kBlk)
+      if (blk_->lane < 0 && blk_->coff[v.v] >= 0) return blk_->n;
     return m_.types[v.v].size();
   }
   ValueId in(const Op& op, int k) const { return m_.in(op, k); }
@@ -851,9 +878,10 @@ class Exec {
            fn_.val_to_adj_cell[v.v] != kNone;
   }
   [[gnu::always_inline]] double* C(ValueId v) const {
-    if (blk_ != nullptr && blk_->coff[v.v] >= 0)
-      return blk_->cbank.data() + blk_->coff[v.v] +
-             std::max<int64_t>(blk_->lane, 0);
+    if constexpr (kBlk)
+      if (blk_->coff[v.v] >= 0)
+        return blk_->cbank.data() + blk_->coff[v.v] +
+               std::max<int64_t>(blk_->lane, 0);
     if (!has_cell(v))
       throw std::logic_error("StanLIR: adjoint of a value without a cell");
     return f_.adj + fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
@@ -969,28 +997,9 @@ class Exec {
     return oi < skips_.n && skips_.skip[oi] != 0;
   }
 
-  // The state of a block loop (exec_block_for): the bank offset of each
-  // value and adjoint cell of the body (-1 for the others), the block's lane
-  // count, the lane that a per-lane op runs on (-1: all), the lanes that
-  // threw and their errors, and the ops whose effect on shared state runs
-  // after the block, lane by lane in trip order.
-  struct Block {
-    int64_t n = 0, lane = -1;
-    bool reverse = false;
-    std::vector<int64_t> voff, coff;
-    std::vector<double> vbank, cbank;
-    std::vector<uint8_t> dead;
-    size_t ndead = 0;
-    std::vector<uint8_t> plan;  // run_block's choice for each op
-    std::vector<std::exception_ptr> err;
-    // The cells of size one from outside the loop that the reverse sweep
-    // adds to, one lane each in the bank (shadow) and their own (real).
-    std::vector<std::pair<double*, double*>> shadows;
-    // The block's target terms, added after it trip by trip as the scalar
-    // loop adds them.
-    std::vector<std::pair<const double*, std::vector<uint8_t>>> targets;
-    std::vector<double> saved;
-  };
+  using Block = BlockRun;
+  template <bool>
+  friend class ExecT;
 
   const Module& m_;
   const Function& fn_;
@@ -1002,7 +1011,8 @@ class Exec {
   std::vector<uint8_t> block_plan_;
 };
 
-inline int32_t Exec::exec(const Op& op) {
+template <bool kBlk>
+inline int32_t ExecT<kBlk>::exec(const Op& op) {
   switch (op.kind) {
     case OpKind::Const: {
       if (filled(op)) return 0;
@@ -1324,7 +1334,8 @@ inline int32_t Exec::exec(const Op& op) {
   throw std::logic_error("StanLIR: bad op kind");
 }
 
-void Exec::exec_insert(const Op& op) {
+template <bool kBlk>
+void ExecT<kBlk>::exec_insert(const Op& op) {
   const ValueId x = in(op, 0), v = in(op, op.n_in - 1), y = out(op);
   const int n_idx = op.n_in - 2;
   const int64_t size = L(x), lv = L(v);
@@ -1359,7 +1370,8 @@ void Exec::exec_insert(const Op& op) {
 // longer one adds it element by element, as density_bwd's Eigen expression
 // does; the inputs go in order, so a cell that two of them share gets
 // their updates in the kernel's order.
-void Exec::exec_density_backward(const Op& op) {
+template <bool kBlk>
+void ExecT<kBlk>::exec_density_backward(const Op& op) {
   const KernelSite& site = m_.sites[op.aux];
   const int n = op.law;
   const int64_t len = site.scratch_len;
@@ -1387,7 +1399,8 @@ void Exec::exec_density_backward(const Op& op) {
   }
 }
 
-int32_t Exec::exec_kernel(const Op& op) {
+template <bool kBlk>
+int32_t ExecT<kBlk>::exec_kernel(const Op& op) {
   if (op.kind == OpKind::CallKernel &&
       op.sub >= (uint16_t)KernelCall::DensityBackwardPop) {
     exec_density_backward(op);
@@ -1500,14 +1513,17 @@ constexpr int64_t kBlockLanes = 64;
 constexpr int64_t kMaxBlockLanes = 256;
 constexpr int64_t kMinBlockTrips = 8;
 
-int32_t Exec::exec_for(const Op& op) {
-  if ((op.law & kForBlock) && !blk_) {
-    // Few trips run as the scalar loop, in both sweeps alike.
-    const int64_t trip =
-        (op.law & kForReverse)
-            ? (int64_t)V(in(op, 0))[0]
-            : (int64_t)V(in(op, 1))[0] - (int64_t)V(in(op, 0))[0] + 1;
-    if (trip >= kMinBlockTrips) return exec_block_for(op);
+template <bool kBlk>
+int32_t ExecT<kBlk>::exec_for(const Op& op) {
+  if constexpr (!kBlk) {
+    if (op.law & kForBlock) {
+      // Few trips run as the scalar loop, in both sweeps alike.
+      const int64_t trip =
+          (op.law & kForReverse)
+              ? (int64_t)V(in(op, 0))[0]
+              : (int64_t)V(in(op, 1))[0] - (int64_t)V(in(op, 0))[0] + 1;
+      if (trip >= kMinBlockTrips) return exec_block_for(op);
+    }
   }
   const Region& body = m_.region(op, 0);
   const Op* y = nullptr;
@@ -1568,7 +1584,8 @@ bool adj_writes(const Op& op, int k) {
 // Elementwise over the lanes (one call for the block): pure ops whose
 // values are lanes of the body or, where the op broadcasts, scalars from
 // outside it, and the adjoint ops on the body's cells.
-bool Exec::block_vector(const Op& op) const {
+template <bool kBlk>
+bool ExecT<kBlk>::block_vector(const Op& op) const {
   const auto lanes = [&](int first, int count) {
     for (int k = first; k < first + count; ++k)
       if (!block_local(in(op, k))) return false;
@@ -1631,7 +1648,8 @@ bool Exec::block_vector(const Op& op) const {
 
 // An op lane by lane, in trip order; a lane that throws is dead from then
 // on.
-void Exec::block_lanes(const Op& op, const uint8_t* mask) {
+template <bool kBlk>
+void ExecT<kBlk>::block_lanes(const Op& op, const uint8_t* mask) {
   Block& b = *blk_;
   for (int64_t i = 0; i < b.n; ++i) {
     const int64_t l = b.reverse ? b.n - 1 - i : i;
@@ -1654,7 +1672,8 @@ void Exec::block_lanes(const Op& op, const uint8_t* mask) {
   }
 }
 
-void Exec::block_if(const Op& op, const uint8_t* mask) {
+template <bool kBlk>
+void ExecT<kBlk>::block_if(const Op& op, const uint8_t* mask) {
   Block& b = *blk_;
   const ValueId c = in(op, 0);
   const double* cv = V(c);
@@ -1704,7 +1723,8 @@ void Exec::block_if(const Op& op, const uint8_t* mask) {
 
 // Tape pushes and pops of lane values, lane by lane in the block's order
 // (pushes ascending in the forward, pops descending in the reverse sweep).
-bool Exec::block_tape_ok(const Op& op) const {
+template <bool kBlk>
+bool ExecT<kBlk>::block_tape_ok(const Op& op) const {
   switch (op.kind) {
     case OpKind::TapePushF64:
       for (int k = 0; k < op.n_in; ++k)
@@ -1721,7 +1741,8 @@ bool Exec::block_tape_ok(const Op& op) const {
   }
 }
 
-void Exec::block_tape(const Op& op, const uint8_t* mask) {
+template <bool kBlk>
+void ExecT<kBlk>::block_tape(const Op& op, const uint8_t* mask) {
   Block& b = *blk_;
   const int64_t n = b.n;
   uint8_t on[kMaxBlockLanes];
@@ -1784,12 +1805,14 @@ void Exec::block_tape(const Op& op, const uint8_t* mask) {
 // x[i] of a vector from outside the loop at a lane index; false (the op runs
 // lane by lane, which raises each lane's error) when some index is out of
 // range.
-bool Exec::block_extract_ok(const Op& op) const {
+template <bool kBlk>
+bool ExecT<kBlk>::block_extract_ok(const Op& op) const {
   return op.n_in == 2 && !block_local(in(op, 0)) && block_local(in(op, 1)) &&
          block_local(out(op)) && m_.types[in(op, 0).v].rank <= 1;
 }
 
-bool Exec::block_extract(const Op& op, const uint8_t* mask) {
+template <bool kBlk>
+bool ExecT<kBlk>::block_extract(const Op& op, const uint8_t* mask) {
   Block& b = *blk_;
   const ValueId x = in(op, 0), idx = in(op, 1), y = out(op);
   const int64_t size = m_.types[x.v].size();
@@ -1808,7 +1831,8 @@ bool Exec::block_extract(const Op& op, const uint8_t* mask) {
 
 // An adjoint op on the lanes of `mask` alone: the op runs over the block,
 // and the cells that it writes get the other lanes' elements back.
-void Exec::block_masked_cells(const Op& op, const uint8_t* mask) {
+template <bool kBlk>
+void ExecT<kBlk>::block_masked_cells(const Op& op, const uint8_t* mask) {
   Block& b = *blk_;
   int dsts = 1;
   if (op.kind == OpKind::AdjAccum) {
@@ -1832,7 +1856,8 @@ void Exec::block_masked_cells(const Op& op, const uint8_t* mask) {
         cells[c][l] = saved[c * (size_t)b.n + (size_t)l];
 }
 
-const Op* Exec::run_block(const Region& r, const uint8_t* mask) {
+template <bool kBlk>
+const Op* ExecT<kBlk>::run_block(const Region& r, const uint8_t* mask) {
   Block& b = *blk_;
   // How each op runs depends only on the loop, so it is worked out once.
   enum Plan : uint8_t {
@@ -1913,7 +1938,8 @@ const Op* Exec::run_block(const Region& r, const uint8_t* mask) {
   return nullptr;
 }
 
-int32_t Exec::exec_block_for(const Op& op) {
+template <bool kBlk>
+int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
   const Region& body = m_.region(op, 0);
   Block b;
   b.reverse = (op.law & kForReverse) != 0;
@@ -2033,18 +2059,18 @@ int32_t Exec::exec_block_for(const Op& op) {
         {b.cbank.data() + b.coff[v.v],
          f_.adj + fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]]});
   struct Reset {
-    Exec& e;
+    ExecT& e;
     Block& b;
     const std::vector<uint32_t>& set;
     ~Reset() {
-      e.blk_ = nullptr;
       for (uint32_t v : set) b.voff[v] = b.coff[v] = -1;
       b.voff.swap(e.block_voff_);
       b.coff.swap(e.block_coff_);
       b.plan.swap(e.block_plan_);
     }
   } reset{*this, b, set};
-  blk_ = &b;
+  ExecT<true> lanes(m_, fn_, f_, skips_);
+  lanes.blk_ = &b;
   const int64_t nb = (trip + B - 1) / B;
   for (int64_t k = 0; k < nb; ++k) {
     const int64_t s = (b.reverse ? nb - 1 - k : k) * B;
@@ -2061,7 +2087,7 @@ int32_t Exec::exec_block_for(const Op& op) {
     }
     g_block_runs.fetch_add(1, std::memory_order_relaxed);
     const std::vector<uint8_t> all((size_t)b.n, 1);
-    run_block(body, all.data());
+    lanes.run_block(body, all.data());
     for (int64_t l = 0; l < b.n; ++l)
       if (!b.dead[(size_t)l])
         for (const auto& t : b.targets)
@@ -2085,7 +2111,8 @@ int32_t Exec::exec_block_for(const Op& op) {
   return 0;
 }
 
-int32_t Exec::exec_while(const Op& op) {
+template <bool kBlk>
+int32_t ExecT<kBlk>::exec_while(const Op& op) {
   const Region& before = m_.region(op, 0);
   const Region& after = m_.region(op, 1);
   assign(ins_at(op, 0), before.args.data(), before.args.size(), false);
@@ -2107,7 +2134,8 @@ int32_t Exec::exec_while(const Op& op) {
   return 0;
 }
 
-inline int32_t Exec::exec_if(const Op& op) {
+template <bool kBlk>
+inline int32_t ExecT<kBlk>::exec_if(const Op& op) {
   const bool c = V(in(op, 0))[0] != 0.0;
   const Op* y = nullptr;
   if (run_region(m_.region(op, c ? 0 : 1), y) != 0) return 1;
@@ -2116,7 +2144,8 @@ inline int32_t Exec::exec_if(const Op& op) {
   return 0;
 }
 
-inline void Exec::exec_adj_accum(const Op& op) {
+template <bool kBlk>
+inline void ExecT<kBlk>::exec_adj_accum(const Op& op) {
   const AdjMode mode = (AdjMode)op.sub;
   switch (mode) {
     case AdjMode::Whole: {
@@ -2389,7 +2418,7 @@ int32_t interpret_with(const Module& m, uint32_t fn_idx, IrFrame& frame,
                        Skips skips) noexcept {
   try {
     const Function& fn = m.functions[fn_idx];
-    Exec e(m, fn, frame, skips);
+    ExecT<false> e(m, fn, frame, skips);
     const Op* y = nullptr;
     return e.run_region(m.regions[fn.body], y);
   } catch (...) {
