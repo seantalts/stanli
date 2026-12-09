@@ -50,8 +50,8 @@
 static_assert(sizeof(stanli_jit_frame_offsets) == 51 * sizeof(uint32_t),
               "51 offset words");
 static_assert(STANLI_JIT_FN_COUNT == 50, "50 callouts");
-static_assert(STANLI_JIT_ABI_VERSION == 3 && STANLI_SLR1_VERSION == 2,
-              "ABI 3, SLR1 v2");
+static_assert(STANLI_JIT_ABI_VERSION == 4 && STANLI_SLR1_VERSION == 3,
+              "ABI 4, SLR1 v3");
 
 namespace {
 
@@ -750,7 +750,7 @@ class Slr1Builder {
   std::vector<TSite> sites;
   std::vector<std::string> messages;
   uint32_t cur = kNone;
-  uint32_t entries[STANLI_JIT_ENTRY_COUNT] = {kNone, kNone, kNone, kNone};
+  uint32_t entries[STANLI_SLR1_ENTRY_COUNT] = {kNone, kNone, kNone, kNone};
 
   uint32_t value(TType t) {
     types.push_back(t);
@@ -973,7 +973,7 @@ class Slr1Builder {
     w.u32(STANLI_SLR1_MAGIC);
     w.u32(STANLI_SLR1_VERSION);
     w.u32(STANLI_JIT_ABI_VERSION);
-    w.u32(STANLI_JIT_ENTRY_COUNT);
+    w.u32(STANLI_SLR1_ENTRY_COUNT);
     for (uint32_t e : entries) w.u32(e);
     uint32_t words[sizeof(off) / 4];
     std::memcpy(words, &off, sizeof off);
@@ -1062,6 +1062,8 @@ class Slr1Builder {
       w.u32(0);  // no shapes
       w.u8(0);   // no tuples
     }
+    w.u8(0);   // no Jacobian entry
+    w.u32(0);  // no zero ranges
     return std::move(w.out);
   }
 };

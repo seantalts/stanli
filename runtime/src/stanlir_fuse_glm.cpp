@@ -1,5 +1,6 @@
 // fuse_glm_gather, the StanLIR form of a fused GLM site, and the
 // categorical GLM rows (stanli/stanlir_fuse_glm.hpp).
+#include <stanli/message_sink.hpp>
 #include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_registry.hpp>
@@ -13,7 +14,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -1299,9 +1299,8 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   if (opt_.form == FusedGlmForm::Loop &&
       emit_loop_form(oi, P, family, A, layout, mode)) {
     if (opt_.diagnostics)
-      std::fprintf(
-          stderr,
-          "[fused_glm] stanlir loop family=%s gathers=%d N=%lld K=%lld\n",
+      ::stanli::emit_diagnosticf(
+          "[fused_glm] stanlir loop family=%s gathers=%d N=%lld K=%lld",
           glm_family_name(family), P.n_gathers, static_cast<long long>(N),
           static_cast<long long>(K));
     return true;
@@ -1396,11 +1395,11 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   // it, as it drops the rest of the old alpha.
   if (P.base_op != ir::kNone) m_.ops[P.base_op].flags &= ~ir::kMayThrow;
   if (opt_.diagnostics)
-    std::fprintf(stderr,
-                 "[fused_glm] stanlir kernel family=%s gathers=%d N=%lld "
-                 "K=%lld\n",
-                 glm_family_name(family), P.n_gathers,
-                 static_cast<long long>(N), static_cast<long long>(K));
+    ::stanli::emit_diagnosticf(
+        "[fused_glm] stanlir kernel family=%s gathers=%d N=%lld "
+        "K=%lld",
+        glm_family_name(family), P.n_gathers, static_cast<long long>(N),
+        static_cast<long long>(K));
   return true;
 }
 

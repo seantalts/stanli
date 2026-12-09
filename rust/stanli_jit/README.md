@@ -25,10 +25,16 @@ which the StanLIR loop engine uses by default; its other client is
   memory and run one of its entries. `stanli_jit_exec_entry` gives an
   entry's address to a caller that runs it many times, such as a solver
   callback; that caller checks `stanli_jit_exec_current` once per batch of
-  calls instead of once per call. A module has four entries (Fwd, Bwd,
-  WriteArray, Jvp). An entry that the module lacks has the offset
-  `STANLI_JIT_NO_ENTRY` (`UINT64_MAX`), and running it returns
-  `STANLI_JIT_EXEC_ERR_NO_ENTRY`.
+  calls instead of once per call. A module has up to five entries (Fwd,
+  Bwd, WriteArray, Jvp and, since ABI 3, the Jacobian of the Fwd/Bwd pair).
+  An entry that the module lacks has the offset `STANLI_JIT_NO_ENTRY`
+  (`UINT64_MAX`), and running it returns `STANLI_JIT_EXEC_ERR_NO_ENTRY`.
+  The Jacobian entry takes a `stanli_jit_jacobian_io` as a third argument,
+  so only `stanli_jit_exec_entry` reaches it. It loads the inputs, calls
+  the Fwd entry once and the Bwd entry once per result element, zeroes the
+  adjoint ranges that the SLR1 buffer lists before each sweep, and writes
+  each row where the io says; the runtime computes those ranges with
+  `touched_adjoint_ranges`.
 - `src/lib.rs` implements these nine functions, and they are the only
   global symbols of the prelinked archive.
 
@@ -87,7 +93,7 @@ backward, rewind the tape cursors.
 
 ### What it cannot lower
 
-ABI 3 lowers every op of the IR. Where the interpreter's result comes from
+ABI 4 lowers every op of the IR. Where the interpreter's result comes from
 C++ that the generator must not re-derive, the code calls that C++ through
 a callout: `FN_UNARY_VALUE` and `FN_UNARY_PULLBACK` (Stan Math functions
 such as `inv_logit`, `log1m` and `lgamma`'s digamma rule, and the graph's

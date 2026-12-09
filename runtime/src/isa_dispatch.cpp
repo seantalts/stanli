@@ -15,8 +15,8 @@
 // selects the AVX2 copy for the whole process, for testing and benchmarks,
 // when the CPU can run it. A model's fast_math option does not select it.
 #include <cpuid.h>
+#include <stanli/message_sink.hpp>
 
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -86,10 +86,10 @@ void register_matrix_kernels() {
   const bool wanted = want_avx2();
   const bool capable = register_matrix_kernels_avx2 && cpu_runs_x86_64_v3();
   if (wanted && !capable)
-    std::fprintf(stderr,
-                 "stanli: STANLI_ISA=avx2 requested but this CPU lacks "
-                 "AVX2/FMA/BMI2, or this build has no AVX2 kernels; using "
-                 "the baseline kernels\n");
+    ::stanli::emit_diagnostic(
+        "stanli: STANLI_ISA=avx2 requested but this CPU lacks "
+        "AVX2/FMA/BMI2, or this build has no AVX2 kernels; using "
+        "the baseline kernels");
   const bool use_avx2 = wanted && capable;
   if (use_avx2) {
     run_avx2_initializers();

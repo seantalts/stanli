@@ -3,7 +3,7 @@
  *
  * The runtime serializes one post-AD StanLIR module into an SLR1 buffer
  * (stanlir.hpp, serialize_slr1) and passes it to stanli_jit_compile, which
- * returns position-independent machine code with up to four entry points.
+ * returns position-independent machine code with up to five entry points.
  * Every entry takes one stanli_jit_frame, the runtime's per-activation
  * IrFrame. The frame's field offsets travel in the SLR1 header as a
  * stanli_jit_frame_offsets, so the generator never hardcodes C++ layout.
@@ -22,10 +22,10 @@
 extern "C" {
 #endif
 
-#define STANLI_JIT_ABI_VERSION 3u
+#define STANLI_JIT_ABI_VERSION 4u
 /* "SLR1" read as a little-endian uint32_t. */
 #define STANLI_SLR1_MAGIC 0x31524C53u
-#define STANLI_SLR1_VERSION 2u
+#define STANLI_SLR1_VERSION 3u
 
 /* Reserved kernel site opcodes (the SLR1 site record's opcode). Generated
  * code may compute these runtime kernels inline and call the kernel only
@@ -59,7 +59,12 @@ extern "C" {
 #define STANLI_JIT_ENTRY_BWD 1
 #define STANLI_JIT_ENTRY_WRITE_ARRAY 2
 #define STANLI_JIT_ENTRY_JVP 3
-#define STANLI_JIT_ENTRY_COUNT 4
+/* ABI 3: the Jacobian of the AD pair in entries FWD and BWD
+ * (stanli_jit_jacobian_fn), compiled when the SLR1 buffer asks for it. */
+#define STANLI_JIT_ENTRY_JACOBIAN 4
+#define STANLI_JIT_ENTRY_COUNT 5
+/* The functions that the SLR1 header names: entries FWD through JVP. */
+#define STANLI_SLR1_ENTRY_COUNT 4
 
 /* Whether to compile at all. The decision depends only on the module, never
  * on timing, so two runs of one model take the same path. */
@@ -159,6 +164,20 @@ typedef struct stanli_jit_frame_offsets {
   uint32_t scratch_alignment; /* in doubles */
   uint32_t ctx_bound; /* uint64_t: functions whose bound contexts are filled */
 } stanli_jit_frame_offsets;
+
+/* What the Jacobian entry (and the interpreter's callback Jacobian) reads
+ * and writes. inputs[p] holds the values of parameter p of the forward
+ * function, in order. `results` receives the forward's results in order
+ * (NULL: not written). For parameter p, element j of row r (the derivatives
+ * of the r-th result element) goes to cols[p][r * row_stride[p] + j]; a
+ * NULL cols[p] skips the parameter. A parameter without an adjoint cell
+ * gets zeros. */
+typedef struct stanli_jit_jacobian_io {
+  const double* const* inputs;
+  double* results;
+  double* const* cols;
+  const int64_t* row_stride;
+} stanli_jit_jacobian_io;
 
 /* Runtime callouts. IrFrame::fns points to a table of STANLI_JIT_FN_COUNT
  * function pointers in this order; stanli_jit_default_fns() returns the

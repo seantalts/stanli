@@ -45,6 +45,10 @@ Totals& totals() {
   static Totals* t = new Totals();  // never destroyed: read at exit
   return *t;
 }
+// The summary goes straight to stderr, not through emit_diagnostic: it
+// runs from atexit, after the static diagnostic sink may be destroyed. A
+// STANLI_NO_STDIO build has no stderr, so it prints no summary.
+#ifndef STANLI_NO_STDIO
 void print_totals() {
   Totals& t = totals();
   std::fprintf(stderr,
@@ -56,9 +60,12 @@ void print_totals() {
                (double)t.compile_us.load() / 1000.0, (long long)t.ops.load(),
                (long long)t.max_ops.load());
 }
+#endif
 void register_summary() {
+#ifndef STANLI_NO_STDIO
   static std::once_flag once;
   std::call_once(once, [] { std::atexit(print_totals); });
+#endif
 }
 
 #ifdef STANLI_HAS_JIT
@@ -223,7 +230,9 @@ struct JitRunner::Impl {
   bool stats = false;
   mutable std::atomic<int64_t> jit_runs{0}, interp_runs{0};
   // Per entry slot, the function it runs.
-  uint32_t entry_fn[STANLI_JIT_ENTRY_COUNT] = {kNone, kNone, kNone, kNone};
+  uint32_t entry_fn[STANLI_SLR1_ENTRY_COUNT] = {kNone, kNone, kNone, kNone};
+  // Whether the code has STANLI_JIT_ENTRY_JACOBIAN for entry_fn[0] and [1].
+  bool jacobian = false;
 #ifdef STANLI_HAS_JIT
   // The compiled bytes, kept so that a forked child can install them again.
   stanli_jit_code code{};
@@ -309,8 +318,11 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   I.ops = m.ops.size();
   I.stats = policy.stats;
   I.count = policy.count_runs || policy.stats;
-  const uint32_t want[STANLI_JIT_ENTRY_COUNT] = {
+  const uint32_t want[STANLI_SLR1_ENTRY_COUNT] = {
       entries.fwd, entries.bwd, entries.write_array, entries.jvp};
+  const bool jacobian = entries.jacobian && entries.fwd != kNone &&
+                        entries.bwd != kNone &&
+                        m.functions[entries.bwd].multi_sweep;
   auto finish = [&](std::string why) {
     I.fallback = std::move(why);
     if (!policy.stats) return;
@@ -366,7 +378,15 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<uint8_t> slr;
   try {
-    slr = serialize_slr1(m, want[0], want[1], want[2], want[3]);
+    std::vector<AdjRange> zero;
+    if (jacobian) {
+      const Function& fwd = m.functions[entries.fwd];
+      std::vector<ValueId> io = fwd.params;
+      io.insert(io.end(), fwd.results.begin(), fwd.results.end());
+      zero = touched_adjoint_ranges(m, entries.bwd, io);
+    }
+    slr = serialize_slr1(m, want[0], want[1], want[2], want[3],
+                         jacobian ? &zero : nullptr);
   } catch (const std::exception& e) {
     finish(std::string("error: serialize: ") + e.what());
     return r;
@@ -388,7 +408,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
     return r;
   }
   I.have_code = true;
-  for (int k = 0; k < STANLI_JIT_ENTRY_COUNT; ++k) {
+  for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
     if (want[k] == kNone) continue;
     if (k >= (int)I.code.n_entries ||
         I.code.entry_offset[k] == STANLI_JIT_NO_ENTRY) {
@@ -396,6 +416,14 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
       return r;
     }
     I.entry_fn[k] = want[k];
+  }
+  if (jacobian) {
+    if (STANLI_JIT_ENTRY_JACOBIAN >= (int)I.code.n_entries ||
+        I.code.entry_offset[STANLI_JIT_ENTRY_JACOBIAN] == STANLI_JIT_NO_ENTRY) {
+      finish("error: the Jacobian entry is missing");
+      return r;
+    }
+    I.jacobian = true;
   }
   stanli_jit_exec* exec = nullptr;
   if (stanli_jit_exec_install(&I.code, &exec, err, sizeof err) !=
@@ -420,7 +448,7 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
 #ifdef STANLI_HAS_JIT
   if (I.fallback.empty() && !I.broken.load(std::memory_order_acquire)) {
     int entry = -1;
-    for (int k = 0; k < STANLI_JIT_ENTRY_COUNT; ++k)
+    for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k)
       if (I.entry_fn[k] == fn) {
         entry = k;
         break;
@@ -462,7 +490,7 @@ JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
       I.broken.load(std::memory_order_acquire))
     return d;
   int fwd_entry = -1, bwd_entry = -1;
-  for (int k = 0; k < STANLI_JIT_ENTRY_COUNT; ++k) {
+  for (int k = 0; k < STANLI_SLR1_ENTRY_COUNT; ++k) {
     if (fwd_entry < 0 && I.entry_fn[k] == fwd) fwd_entry = k;
     if (bwd_entry < 0 && I.entry_fn[k] == bwd) bwd_entry = k;
   }
@@ -483,6 +511,15 @@ JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
   d.fwd = reinterpret_cast<JitDirect::EntryFn>(const_cast<void*>(f));
   d.bwd = reinterpret_cast<JitDirect::EntryFn>(const_cast<void*>(b));
   d.base = base;
+  // The Jacobian entry belongs to the pair in entries FWD and BWD.
+  const void* j = nullptr;
+  const void* base_j = nullptr;
+  if (I.jacobian && fwd_entry == STANLI_JIT_ENTRY_FWD &&
+      bwd_entry == STANLI_JIT_ENTRY_BWD &&
+      stanli_jit_exec_entry(exec, STANLI_JIT_ENTRY_JACOBIAN, &j, &base_j) ==
+          STANLI_JIT_OK &&
+      base_j == base)
+    d.jac = reinterpret_cast<JitDirect::JacobianFn>(const_cast<void*>(j));
 #else
   (void)fwd;
   (void)bwd;
