@@ -5061,9 +5061,10 @@ constexpr int64_t kKnownLanesMax = int64_t{1} << 16;
 // bit 0 the input, bit 6 the output). The kernels of Exp and Tanh call the
 // same libm function for each element in both directions, Sqrt and Square
 // are exact, and OP_LOG1M calls stan::math::log1m for each element, which
-// throws as the Unary op does. OP_LOGV is Eigen's packet log, an ULP off
-// libm on some arguments, so only Fast takes it. OP_INV_LOGIT and OP_LOGIT
-// compute other bits than the Unary ops (e / (1 + e) for a vector; a
+// throws as the Unary op does. OP_LOGV is Eigen's packet log, a last bit
+// off libm on some arguments: Default and Fast take it (the default tier
+// allows vectorized math), Strict keeps CmdStan's libm log. OP_INV_LOGIT and
+// OP_LOGIT compute other bits than the Unary ops (e / (1 + e) for a vector; a
 // pullback that divides by x * (1 - x)), so no mode takes them.
 struct UnaryKernel {
   uint16_t opcode;
@@ -5090,7 +5091,7 @@ bool unary_kernel(UnaryOp op, FpMode mode, UnaryKernel* k) {
       *k = {OP_LOG1M, kIn, true};
       return true;
     case UnaryOp::Log:
-      if (mode != FpMode::Fast) return false;
+      if (mode == FpMode::Strict) return false;
       *k = {OP_LOGV, kIn, false};
       return true;
     default:
@@ -5649,12 +5650,97 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       *out = g;
       return true;
     };
+    // A row that the trip builds element by element: Inserts at known
+    // positions into a loop-invariant init, by the value of each version,
+    // with the lane (or loop-invariant scalar) stored at each position.
+    struct PartialRow {
+      vector<ValueId> elem;
+    };
+    std::unordered_map<uint32_t, PartialRow> partial;
     // 1 when op computes a row lane or a rows call, 0 when it would but
     // cannot, -1 when it is not such an op.
     auto row_op = [&](const Op& op) -> int {
       if (strict || !kernels || op.n_out != 1) return -1;
       const ValueId out0 = m.out(op, 0);
       const Type ot = m.type(out0);  // a copy: add_value grows m.types
+      if (op.kind == OpKind::Insert) {
+        // A row element by element (an unrolled inner loop): once every
+        // position holds a lane or a loop-invariant scalar, the trips' rows
+        // are one Gather of the elements' lanes in trip-major order.
+        const ValueId x = m.in(op, 0);
+        const auto pt = partial.find(x.v);
+        const int64_t w = len(m, x);
+        if (pt == partial.end() &&
+            !(outside(x) && w >= 2 && f64(m, x) && ot.rank == 1))
+          return -1;
+        if (!single_element_insert(m, op) || op.n_in != 3 ||
+            m.type(m.in(op, 2)).elem != Elem::F64)
+          return 0;
+        const vector<double>* at = known_of(m.in(op, 1));
+        if (!at || !std::all_of(at->begin(), at->end(), [&](double j) {
+              return j == (*at)[0] && j >= 0 && j < (double)w;
+            }))
+          return 0;
+        ValueId v;
+        if (!operand(m.in(op, 2), &v, true)) return 0;
+        PartialRow row = pt == partial.end()
+                             ? PartialRow{vector<ValueId>((size_t)w)}
+                             : pt->second;
+        row.elem[(size_t)(*at)[0]] = v;
+        partial[out0.v] = row;
+        if (!std::all_of(row.elem.begin(), row.elem.end(),
+                         [](ValueId e) { return e.valid(); }))
+          return 1;
+        vector<ValueId> pieces;
+        for (ValueId e : row.elem) {
+          if (len(m, e) == 1) {
+            Type bt = Type::vec((int32_t)trip, Elem::F64);
+            bt.flags = (uint8_t)(m.type(e).flags & kStaticVar);
+            const ValueId b = add_value(m, bt);
+            emitted.push_back(add_op(m, OpKind::Broadcast, 0, {e}, {b}));
+            e = b;
+          } else if (len(m, e) != trip) {
+            return 0;
+          }
+          pieces.push_back(e);
+        }
+        const ValueId all = add_value(m, row_type(ot, w));
+        emitted.push_back(add_op(m, OpKind::Concat, 0, pieces, {all}));
+        const vector<int32_t> idx =
+            rows_concat_index(trip, vector<int64_t>((size_t)w, 1));
+        const ValueId r = add_value(m, row_type(ot, w));
+        emitted.push_back(add_op(
+            m, OpKind::Gather, 0,
+            {all,
+             emit_const(vector<double>(idx.begin(), idx.end()), Elem::I32)},
+            {r}));
+        rows[out0.v] = r;
+        return 1;
+      }
+      if (op.kind == OpKind::Reduce && op.n_in == 1 && len(m, out0) == 1 &&
+          op.law == 0 && op.aux == 0 &&
+          ((ReduceOp)op.sub == ReduceOp::LogSumExp ||
+           (ReduceOp)op.sub == ReduceOp::Sum)) {
+        // A reduction of each trip's row: one OP_REDUCE_ROWS call, whose
+        // row r is reduce_value of trip r's row, as the trip computed it.
+        const auto rt = rows.find(m.in(op, 0).v);
+        if (rt == rows.end()) return -1;
+        const int64_t w = len(m, m.in(op, 0));
+        KernelSite rs;
+        if (!bind_kernel_site(OP_REDUCE_ROWS, (uint8_t)op.sub, {trip * w}, trip,
+                              {(int32_t)w}, nullptr, &rs))
+          return 0;
+        rs.may_throw = false;
+        rs.adjoint_mask = 0x1;
+        m.sites.push_back(std::move(rs));
+        const ValueId r = add_value(
+            m, lane_type(Elem::F64, (uint8_t)(ot.flags & kStaticVar)));
+        emitted.push_back(add_op(m, OpKind::CallKernel,
+                                 (uint16_t)KernelCall::Forward, {rt->second},
+                                 {r}, (uint32_t)m.sites.size() - 1, 0, 0));
+        vec[out0.v] = r;
+        return 1;
+      }
       KernelSite rs;
       if (op.kind == OpKind::CallKernel &&
           (KernelCall)op.sub == KernelCall::Forward && !(op.flags & kEffect) &&
@@ -7462,6 +7548,139 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
   return done;
 }
 
+// The constant flat positions that Gather or Extract `op` reads from its
+// input 0, each in range; false when they are not all known.
+bool const_read_positions(const Module& m, const FnInfo& I, const Op& op,
+                          std::set<int64_t>* pos) {
+  const Type& t = m.type(m.in(op, 0));
+  if (op.kind == OpKind::Extract) {
+    const int64_t k = const_flat_index(m, I, op, 1, op.n_in - 1, t);
+    if (k < 0) return false;
+    pos->insert(k);
+    return true;
+  }
+  if (op.kind != OpKind::Gather || op.n_in != 2) return false;
+  const ValueId idx = m.in(op, 1);
+  const double* p = const_data(m, I, idx);
+  if (!p) return false;
+  if (op.law == kGatherRun) {
+    const int64_t n = len(m, m.out(op, 0));
+    if (len(m, idx) != 1 || p[0] != std::trunc(p[0]) || p[0] < 0 ||
+        p[0] + (double)n > (double)t.size())
+      return false;
+    for (int64_t k = 0; k < n; ++k) pos->insert((int64_t)p[0] + k);
+    return true;
+  }
+  if (op.law != 0) return false;
+  for (int64_t k = 0; k < len(m, idx); ++k) {
+    if (p[k] != std::trunc(p[k]) || p[k] < 0 || p[k] >= (double)t.size())
+      return false;
+    pos->insert((int64_t)p[k]);
+  }
+  return true;
+}
+
+// A For loop whose trips all compute the same values runs one trip.
+// Conditions, on a body without regions:
+//  - every op is pure (no effect, Rng, tape or stateful kernel) and none
+//    reads the induction variable;
+//  - each carried value is yielded as a chain of single-element Inserts at
+//    constant flat positions W into the body's argument, each version read
+//    only by the next Insert (or the Yield);
+//  - every other read of a carried argument is a Gather or Extract at
+//    constant positions R with R and W disjoint.
+// Proof: let x0 be the initial values and x_t the values after trip t.
+// Trip t reads x_{t-1} only outside W, where every trip leaves x0's
+// elements, and otherwise only loop invariants; so every trip computes the
+// same values, throws (or not) as trip 1 does, and writes the same elements
+// at W: x_t = x_1 for t >= 1. The trips after the first only overwrite
+// those elements with equal values, so they change no value, and their
+// reverse sweeps add only zero adjoints (the values they computed are
+// overwritten unread). Keeping trip 1 alone keeps every value and every
+// error; an adjoint can change only in the sign of a zero.
+int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
+  const FnInfo I = analyze(m, fn_idx);
+  int n = 0;
+  for (uint32_t oi : I.ops) {
+    const Op loop = m.ops[oi];
+    if (loop.kind != OpKind::For || loop.law != 0 || loop.n_regions != 1 ||
+        loop.n_out == 0 || loop.n_in != loop.n_out + 2)
+      continue;
+    const Region& body = m.region(loop, 0);
+    if (body.args.size() != (size_t)loop.n_out + 1 || body.ops.empty() ||
+        I.n_uses(body.args[0]) != 0)
+      continue;
+    const Op& y = m.ops[body.ops.back()];
+    if (y.kind != OpKind::Yield || y.n_in != loop.n_out) continue;
+    bool ok = true;
+    for (size_t k = 0; ok && k + 1 < body.ops.size(); ++k) {
+      const Op& op = m.ops[body.ops[k]];
+      ok = op.n_regions == 0 && pure_kind(m, op);
+    }
+    std::unordered_set<uint32_t> chain;
+    for (int c = 0; ok && c < loop.n_out; ++c) {
+      const ValueId arg = body.args[(size_t)c + 1];
+      std::set<int64_t> written, read;
+      ValueId cur = m.in(y, c);
+      uint32_t first = kNone;
+      while (ok && cur != arg) {
+        const uint32_t d = I.def(cur);
+        if (d == kNone || I.op_region[d] != loop.first_region ||
+            !single_element_insert(m, m.ops[d]) || I.n_uses(cur) != 1) {
+          ok = false;
+          break;
+        }
+        const Op& w = m.ops[d];
+        const int64_t k =
+            const_flat_index(m, I, w, 1, w.n_in - 2, m.type(m.in(w, 0)));
+        if (k < 0) ok = false;
+        written.insert(k);
+        chain.insert(d);
+        first = d;
+        cur = m.in(w, 0);
+      }
+      if (!ok) break;
+      for (const auto& u : I.users[arg.v]) {
+        if (u.first == first && u.second == 0) continue;
+        if (u.first == body.ops.back()) {  // the Yield passes it through
+          if (first != kNone) ok = false;
+          continue;
+        }
+        const Op& r = m.ops[u.first];
+        if (u.second != 0 || !const_read_positions(m, I, r, &read)) ok = false;
+      }
+      for (int64_t k : read) ok = ok && !written.count(k);
+    }
+    if (!ok) continue;
+    int64_t lo = 0, hi = 0;
+    if (for_bounds(m, I, loop, &lo, &hi)) {
+      if (hi <= lo) continue;  // no trip or one already
+      const double one = (double)lo;
+      const auto c = new_const(m, m.type(m.in(loop, 0)), &one);
+      vector<ValueId> ins{c.second, c.second};
+      for (int k = 2; k < loop.n_in; ++k) ins.push_back(m.in(loop, k));
+      set_ins(m, oi, ins);
+      vector<uint32_t>& pops = m.regions[I.op_region[oi]].ops;
+      pops.insert(pops.begin() + I.op_pos[oi], c.first);
+    } else {
+      // At most one trip: hi' = hi > lo ? lo : hi.
+      const ValueId l = m.in(loop, 0), h = m.in(loop, 1);
+      Type b1 = Type::scalar();
+      b1.elem = Elem::I1;
+      const ValueId gt = add_value(m, b1);
+      const uint32_t cmp =
+          add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Gt, {h, l}, {gt});
+      const ValueId h1 = add_value(m, m.type(h));
+      const uint32_t sel = add_op(m, OpKind::Select, 0, {gt, l, h}, {h1});
+      m.operands[m.ops[oi].first_in + 1] = h1;
+      vector<uint32_t>& pops = m.regions[I.op_region[oi]].ops;
+      pops.insert(pops.begin() + I.op_pos[oi], {cmp, sel});
+    }
+    ++n;
+  }
+  if (stats) stats->loops_collapsed += n;
+  return n;
+}
 }  // namespace
 
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
@@ -7491,6 +7710,7 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     }
     if (opt.const_fold || opt.licm)
       pass_const_fold_and_licm(m, fn_idx, opt, &st);
+    if (opt.licm) collapse_idempotent_loops(m, fn_idx, &st);
     if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
     if (opt.cse) pass_cse(m, fn_idx, opt, &st);
     if (std::memcmp(&before, &st, sizeof st) == 0) break;

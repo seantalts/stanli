@@ -1305,7 +1305,7 @@ int32_t Exec::exec_kernel(const Op& op) {
     ctx.out_adj_vec = Desc{nullptr, 0};
     ctx.out2_adj = 0.0;
     if (site.dyn_lengths) {
-      apply_dynamic_length(ctx);
+      apply_dynamic_length(ctx, true);
       // The tail past the live length is not a value; keep it defined.
       const int64_t cap = L(out(op, 0));
       std::fill(ctx.out.data + ctx.out.len, ctx.out.data + cap, 0.0);
@@ -1364,7 +1364,7 @@ int32_t Exec::exec_kernel(const Op& op) {
     ctx.out2_adj = 0.0;
   }
   if (site.dyn_lengths) {
-    apply_dynamic_length(ctx);
+    apply_dynamic_length(ctx, false);
   }
   const int64_t len = site.scratch_len;
   if (len > 0) {
@@ -1648,6 +1648,14 @@ void Exec::exec_adj_accum(const Op& op) {
 }
 
 }  // namespace
+
+double reduce_row_value(ReduceOp op, const double* x, int64_t n) {
+  return reduce_value(op, 0, 0, x, n);
+}
+void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
+                         double t, double* c) {
+  reduce_pullback(op, x, n, y, t, c);
+}
 
 namespace {
 int32_t interpret_with(const Module& m, uint32_t fn_idx, IrFrame& frame,
@@ -2377,7 +2385,7 @@ extern "C" int32_t jit_call_kernel_dyn(void* ctx, const void* fn,
     c->dyn_extent_in = (int8_t)((dyn >> 8) & 0xFFu);
     c->dyn_capacity = capacity;
     const int64_t cap = c->out.len;
-    stanli::apply_dynamic_length(*c);
+    stanli::apply_dynamic_length(*c, (dyn & (1u << 16)) != 0);
     // The tail past the live length is not a value; keep it defined.
     if (dyn & (1u << 16))
       std::fill(c->out.data + c->out.len, c->out.data + cap, 0.0);

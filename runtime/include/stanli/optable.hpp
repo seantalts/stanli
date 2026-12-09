@@ -100,6 +100,7 @@ namespace stanli {
   X(OP_LOG_SUM_EXP)                   \
   X(OP_LOG_SUM_EXP_ROWS)              \
   X(OP_SUM_ROWS)                      \
+  X(OP_REDUCE_ROWS)                   \
   X(OP_LSE2)                          \
   X(OP_LOG_DIFF_EXP)                  \
   X(OP_LOG_MIX)                       \
@@ -238,7 +239,6 @@ namespace stanli {
   X(OP_SVD)                           \
   X(OP_MULTINOMIAL_SOFTMAX_LPMF)      \
   X(OP_LINSPACED_INT_DYNAMIC)         \
-  X(OP_LOG_SUM_EXP_RANGE)             \
   X(OP_DIAG_MULTIPLY)                 \
   X(OP_FREE_STRUCTURED)
 

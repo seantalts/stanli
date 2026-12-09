@@ -1787,6 +1787,57 @@ void test_dce_constant_if_zero_for_dead_carried() {
   check_parity("failing check", bad, bq, {{0.5}});
 }
 
+// A For loop whose every trip computes the same values runs once: its body
+// reads the carried container only at positions that no trip writes, and
+// writes constant positions with values made only from those reads and
+// loop invariants (mr_ss's `for (t ...) pr[15] = 1 - sum(pr[1:14])`).
+// Trip 1 leaves what every later trip leaves, so the loop keeps trip 1.
+void test_collapse_idempotent_loops() {
+  std::vector<int32_t> head(14);
+  for (int k = 0; k < 14; ++k) head[(size_t)k] = k;
+  auto make = [&](int32_t lo, int32_t hi, int32_t read_last, bool use_iv) {
+    return build([=](Builder& b) {
+      const ValueId th = b.param(Type::vec(15));
+      std::vector<int32_t> idx = head;
+      idx.back() = read_last;
+      const ValueId at = b.constant_ivec(idx);
+      const auto r = b.for_loop(
+          i32(b, lo), i32(b, hi), {th},
+          [&](ValueId i, const std::vector<ValueId>& c) {
+            ValueId v = b.binary(BinaryOp::Sub, b.constant(1.0),
+                                 b.reduce(ReduceOp::Sum, b.gather(c[0], at)));
+            if (use_iv) v = add(b, v, b.cast(CastOp::ToF64, i));
+            return std::vector<ValueId>{b.insert(c[0], {i32(b, 14)}, v)};
+          });
+      b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, r[0])));
+    });
+  };
+  const std::vector<std::vector<double>> pts{{0.1, -0.2, 0.3, 0.05, 0.4, -0.1,
+                                              0.2, 0.0, 0.15, -0.3, 0.25, 0.1,
+                                              -0.05, 0.2, 0.7}};
+  const Prog before = make(1, 14, 13, false);
+  Prog p = before;
+  const PassStats st =
+      run_stanlir_passes(p.m, p.fn, mode_options(FpMode::Strict));
+  expect_count("idempotent loop collapsed", st.loops_collapsed, 1);
+  expect_count("no For left", count(p, OpKind::For), 0);
+  check_parity("collapse", before, p, pts);
+  // Negative: a trip reads the written position, the iv, or runs no trip.
+  for (const auto& [what, prog] :
+       {std::make_pair("reads the written element", make(1, 14, 14, false)),
+        std::make_pair("reads the induction variable",
+                       make(1, 14, 13, true))}) {
+    Prog q = prog;
+    run_stanlir_passes(q.m, q.fn, mode_options(FpMode::Strict));
+    expect_count(std::string(what) + ": loop kept", count(q, OpKind::For), 1);
+    check_parity(what, prog, q, pts);
+  }
+  const Prog none = make(3, 2, 13, false);
+  Prog z = none;
+  run_stanlir_passes(z.m, z.fn, mode_options(FpMode::Strict));
+  check_parity("zero-trip loop", none, z, pts);
+}
+
 // ---------------------------------------------------------------------------
 // Vectorizing simple loops for the interpreter
 
@@ -2203,17 +2254,17 @@ void test_vectorize_unary_kernels() {
                    count(p, OpKind::Unary, op), 0);
     expect_count(tag + "short exp stays", count(p, OpKind::Unary, UnaryOp::Exp),
                  1);
-    // The vector inv_logit and logit kernels have other bits; the packet log
-    // only in Fast.
+    // The vector inv_logit and logit kernels have other bits; the packet
+    // log, a last bit off libm on some arguments, outside Strict.
     expect_count(tag + "inv_logit stays",
                  count(p, OpKind::Unary, UnaryOp::InvLogit), 1);
     expect_count(tag + "logit stays", count(p, OpKind::Unary, UnaryOp::Logit),
                  1);
     expect_count(tag + "log", count(p, OpKind::Unary, UnaryOp::Log),
-                 mode == FpMode::Fast ? 0 : 1);
+                 mode == FpMode::Strict ? 1 : 0);
     expect_count(tag + "log kernel", count_kernel(p, OP_LOGV),
-                 mode == FpMode::Fast ? 1 : 0);
-    if (mode == FpMode::Fast) {
+                 mode == FpMode::Strict ? 0 : 1);
+    if (mode != FpMode::Strict) {
       check_parity(tag + "unary kernels", before, p, pts, 1e-15);
     } else {
       check_parity(tag + "unary kernels", before, p, pts);
@@ -2620,9 +2671,96 @@ void test_vectorize_rating_scale_loops() {
   }
 }
 
+// Outside Strict, a trip that builds a fixed-width row element by element
+// and reduces it (ldaK's `gamma[k] = log(theta[doc[n], k]) + log(phi[k,
+// w[n]]); target += log_sum_exp(gamma)`) becomes rows: the trips' rows
+// form one trip-major vector, and the reduction one OP_REDUCE_ROWS call
+// that reduces each row with the interpreter's own reduce_value, so every
+// row keeps the bits that its trip computed.
+Prog row_reduce_program(int n, ReduceOp red, bool strict_shape) {
+  const int docs = 6, K = 3, V = 7;
+  return build([=](Builder& b) {
+    const ValueId theta = b.param(Type::vec(docs * K));
+    const ValueId phi = b.param(Type::vec(K * V));
+    std::vector<int32_t> doc((size_t)n), word((size_t)n);
+    for (int t = 0; t < n; ++t) {
+      doc[(size_t)t] = (t * 5 + 1) % docs;
+      word[(size_t)t] = (t * 3 + 2) % V;
+    }
+    const ValueId dc = b.constant_ivec(doc), wc = b.constant_ivec(word);
+    const ValueId init = b.broadcast(b.constant(std::nan("")), Type::vec(K));
+    b.for_loop(
+        i32(b, 0), i32(b, n - 1), {},
+        [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId d = b.extract(dc, {i});
+          const ValueId w = b.extract(wc, {i});
+          const auto row = b.for_loop(
+              i32(b, 0), i32(b, K - 1), {init},
+              [&](ValueId k, const std::vector<ValueId>& c) {
+                const ValueId t = b.extract(
+                    theta,
+                    {b.binary(BinaryOp::IAdd,
+                              b.binary(BinaryOp::IMul, d, i32(b, K)), k)});
+                const ValueId p = b.extract(
+                    phi, {b.binary(BinaryOp::IAdd,
+                                   b.binary(BinaryOp::IMul, k, i32(b, V)), w)});
+                const ValueId v =
+                    add(b, b.unary(UnaryOp::Log, t), b.unary(UnaryOp::Log, p));
+                return std::vector<ValueId>{b.insert(c[0], {k}, v)};
+              });
+          // A read of the row after its reduction keeps the loop.
+          const ValueId r = b.reduce(red, row[0]);
+          b.target_add(strict_shape ? add(b, r, b.extract(row[0], {i32(b, 0)}))
+                                    : r);
+          return std::vector<ValueId>{};
+        });
+  });
+}
+
+void test_vectorize_row_reductions() {
+  const int n = 40;
+  std::vector<std::vector<double>> pts(2);
+  for (int k = 0; k < 6 * 3 + 3 * 7; ++k) {
+    pts[0].push_back(0.2 + 0.05 * k);
+    pts[1].push_back(1.3 + 0.37 * std::sin(1.7 * k));
+  }
+  for (ReduceOp red : {ReduceOp::LogSumExp, ReduceOp::Sum}) {
+    const std::string tag = red == ReduceOp::Sum ? "sum " : "lse ";
+    const Prog before = row_reduce_program(n, red, false);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog p = before;
+      PassOptions o = mode_options(mode);
+      o.vectorize_for_interp = true;
+      expect_count(tag + "rows vectorized",
+                   run_stanlir_passes(p.m, p.fn, o).loops_vectorized, 1);
+      expect_count(tag + "no loop", count(p, OpKind::For), 0);
+      expect_count(tag + "one rows call", count_kernel(p, OP_REDUCE_ROWS), 1);
+      // Each row reduces as its trip did; the target's terms and a gathered
+      // element's adjoints may add in another order (Default and Fast).
+      check_parity(tag + "rows", before, p, pts, 1e-13, true);
+    }
+    Prog s = before;
+    PassOptions o = mode_options(FpMode::Strict);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(s.m, s.fn, o);
+    expect_count(tag + "strict keeps loop", count(s, OpKind::For) >= 1, 1);
+    expect_count(tag + "strict has no rows", count_kernel(s, OP_REDUCE_ROWS),
+                 0);
+    // A row that outlives its trip's reduction is not a row lane.
+    const Prog read = row_reduce_program(n, red, true);
+    Prog q = read;
+    PassOptions od = mode_options(FpMode::Default);
+    od.vectorize_for_interp = true;
+    run_stanlir_passes(q.m, q.fn, od);
+    expect_count(tag + "read row: no rows call",
+                 count_kernel(q, OP_REDUCE_ROWS), 0);
+    check_parity(tag + "read row", read, q, pts, 0.0, true);
+  }
+}
+
 // A loop that vectorize_loops leaves alone leaves the module as it was: the
 // ops and constants of the attempt (here a row lane of q - kappa, before the
-// sum that no rule takes) would otherwise stay in the pool.
+// max that no rule takes) would otherwise stay in the pool.
 void test_vectorize_attempt_leaves_nothing() {
   const int n = 50, m = 4;
   const Prog before = build([&](Builder& b) {
@@ -2632,7 +2770,7 @@ void test_vectorize_attempt_leaves_nothing() {
                [&](ValueId i, const std::vector<ValueId>&) {
                  const ValueId d =
                      b.binary(BinaryOp::Sub, b.extract(q, {i}), kappa);
-                 b.target_add(b.reduce(ReduceOp::Sum, d));
+                 b.target_add(b.reduce(ReduceOp::Max, d));
                  return std::vector<ValueId>{};
                });
   });
@@ -3921,9 +4059,11 @@ int main() {
       {"gp_cov_fusion", test_gp_cov_fusion},
       {"store_forward_and_dead_stores", test_store_forward_and_dead_stores},
       {"fuse_fma_modes", test_fuse_fma_modes},
+      {"collapse_idempotent_loops", test_collapse_idempotent_loops},
       {"dce_constant_if_zero_for_dead_carried",
        test_dce_constant_if_zero_for_dead_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},
+      {"vectorize_row_reductions", test_vectorize_row_reductions},
       {"vectorize_active_scalar_order", test_vectorize_active_scalar_order},
       {"vectorize_scalar_kernels", test_vectorize_scalar_kernels},
       {"vectorize_unary_kernels", test_vectorize_unary_kernels},
