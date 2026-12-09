@@ -2543,24 +2543,23 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     // ---- loops ----
 
-    /// for i in 0..n (n an i64 value; nothing when n <= 0).
+    /// for i in 0..n (n an i64 value; nothing when n <= 0), tested at the
+    /// bottom: one branch per trip.
     fn count_loop(&mut self, n: Value, body: &mut Body<'_, 'a, 'b>) -> Result<(), Fail> {
         let var: Variable = self.b.declare_var(I64);
         let zero = self.iconst(0);
         self.b.def_var(var, zero);
-        let header = self.b.create_block();
         let bodyb = self.b.create_block();
         let exit = self.b.create_block();
-        self.b.ins().jump(header, &[]);
-        self.b.switch_to_block(header);
-        let i = self.b.use_var(var);
-        let go = self.b.ins().icmp(IntCC::SignedLessThan, i, n);
-        self.b.ins().brif(go, bodyb, &[], exit, &[]);
+        let any = self.b.ins().icmp(IntCC::SignedLessThan, zero, n);
+        self.b.ins().brif(any, bodyb, &[], exit, &[]);
         self.b.switch_to_block(bodyb);
+        let i = self.b.use_var(var);
         body(self, Ix::D(i))?;
         let next = self.b.ins().iadd_imm_s(i, 1);
         self.b.def_var(var, next);
-        self.b.ins().jump(header, &[]);
+        let more = self.b.ins().icmp(IntCC::SignedLessThan, next, n);
+        self.b.ins().brif(more, bodyb, &[], exit, &[]);
         self.b.switch_to_block(exit);
         Ok(())
     }
