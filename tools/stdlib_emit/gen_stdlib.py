@@ -853,8 +853,8 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
     for st in body + grad:
         names.update(re.findall(r'\bconst double (v\d+) = ', st))
     cells = sorted(i for i in decl if any(re.search(rf'\ba{i}\b', g_) for g_ in grad))
-    L.append("  template <bool kGrad, unsigned kSkip>")
-    L.append(f"  [[gnu::noinline]] static void {fn}_block(const double* const* xb, const double* pre,")
+    L.append("  template <bool kGrad>")
+    L.append(f"  static void {fn}_block(const double* const* xb, const double* pre,")
     L.append("                         double* __restrict lpb, double (*__restrict gb)[kB],")
     L.append("                         unsigned act, int nb) {")
     L.append("    (void)pre;")
@@ -961,7 +961,7 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             arrays |= refs[n_] - local
             pad = ind
             if gd:
-                L.append(f"{ind}if constexpr ((kSkip & 1u) == 0) {{")
+                L.append(f"{ind}if (act & 1u) {{")
                 pad = ind + "  "
             if all(lanes_ok(st[5:] if st.startswith("GRAD:") else st) for st in sts):
                 L.append(f"{pad}STANLI_LANES")
@@ -1081,6 +1081,10 @@ def emit_family(fam, env):
     full = (1 << K) - 1
     NONE = 0xFFFF
     lowered, variants, n_pre = {}, {}, 0
+    # The variants a call of one element (and the terms counted N times) run
+    # one element at a time, and those a summed call runs in blocks: each
+    # dispatch lists only its own, so that the other form is not compiled.
+    scalar_used, block_used = set(), set()
     etab, ctab = {}, {}
 
     def variant_of(terms, scalars):
@@ -1101,11 +1105,16 @@ def emit_family(fam, env):
         for scalars in range(1 << K):
             if scalars == full:
                 etab[(keep, scalars)], ctab[(keep, scalars)] = variant_of(keep, full), NONE
+                scalar_used.add(etab[(keep, scalars)])
                 continue
             once = sum(1 << t for t, m in enumerate(masks) if (m & ~scalars) == 0)
             ek, ck = keep & ~once, keep & once
             etab[(keep, scalars)] = variant_of(ek, scalars) if ek else NONE
             ctab[(keep, scalars)] = variant_of(ck, full) if ck else NONE
+            if ek:
+                block_used.add(etab[(keep, scalars)])
+            if ck:
+                scalar_used.add(ctab[(keep, scalars)])
     L.append(f"  static constexpr int kPre = {max(n_pre, 1)};")
     L.append(f"  static constexpr unsigned kNone = {NONE};")
     for fn_, tab, what in (("variant", etab, "the terms that run per element"),
@@ -1143,38 +1152,32 @@ def emit_family(fam, env):
     L.append("  static double element(unsigned v, const double* x, const double* pre,")
     L.append("                        double* g, unsigned act) {")
     L.append("    switch (v) {")
-    for vid in variants.values():
+    for vid in sorted(scalar_used):
         L.append(f"      case {vid}u:")
         L.append(f"        return v{vid}<kGrad>(x, pre, g, act);")
     L.append("    }")
     L.append("    return 0.0;")
     L.append("  }")
-    L.append("  // Each variant as a type, for visit: fn(E<v>{}) compiles a loop over the")
-    L.append("  // elements once per variant, and dispatches once per call.")
-    for (terms, h), vid in variants.items():
-        L.append(f"  struct E{vid} {{")
-        L.append("    template <bool kGrad>")
-        L.append("    [[gnu::always_inline]] static double run(const double* x, const double* pre,")
-        L.append("                                             double* g, unsigned act) {")
-        L.append(f"      return v{vid}<kGrad>(x, pre, g, act);")
-        L.append("    }")
-        L.append("    template <bool kGrad, unsigned kSkip>")
-        L.append("    static void block(const double* const* xb, const double* pre, double* lpb,")
-        L.append("                      double (*gb)[kB], unsigned act, int nb) {")
-        L.append(f"      v{vid}_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);")
-        L.append("    }")
-        L.append("    template <bool kGrad>")
-        L.append("    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {")
-        L.append(f"      {'v%d_prologue<kGrad>(x, pre);' % vid if h else '(void)x; (void)pre;'}")
-        L.append("    }")
-        L.append("  };")
-    L.append("  template <class Fn>")
-    L.append("  static void visit(unsigned v, Fn&& fn) {")
+    L.append("  // The block function and the prologue of a variant that a summed")
+    L.append("  // call runs in blocks; one loop over the blocks calls them.")
+    L.append("  template <bool kGrad>")
+    L.append("  static BlockFn block_fn(unsigned v) {")
     L.append("    switch (v) {")
-    for vid in variants.values():
+    for vid in sorted(block_used):
         L.append(f"      case {vid}u:")
-        L.append(f"        return fn(E{vid}{{}});")
+        L.append(f"        return &v{vid}_block<kGrad>;")
     L.append("    }")
+    L.append("    return nullptr;")
+    L.append("  }")
+    L.append("  template <bool kGrad>")
+    L.append("  static PrologueFn prologue_fn(unsigned v) {")
+    L.append("    switch (v) {")
+    for (terms, h), vid in variants.items():
+        if vid in block_used and h:
+            L.append(f"      case {vid}u:")
+            L.append(f"        return &v{vid}_prologue<kGrad>;")
+    L.append("    }")
+    L.append("    return nullptr;")
     L.append("  }")
     L.append("};")
     return "\n".join(L) + "\n"

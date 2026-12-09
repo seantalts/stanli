@@ -246,8 +246,8 @@ struct weibull_lpdf_family {
     }
     return v17;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v0_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v0_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -285,7 +285,7 @@ struct weibull_lpdf_family {
       const double v17 = (v8[i]) * (v9[i]) + (v16);
       lpb[i] = v17;
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) v20[i] = ir::binary_value_of<(ir::BinaryOp)2>(a17[i], v8[i]);
@@ -305,7 +305,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v12[i], v24, gb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v19[i], gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v11[i], v23[i], gb[0][i]);
@@ -353,8 +353,8 @@ struct weibull_lpdf_family {
     }
     return v17;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v1_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v1_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -388,7 +388,7 @@ struct weibull_lpdf_family {
       const double v17 = (v8[i]) * (pre[0]) + (v16);
       lpb[i] = v17;
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) v20[i] = ir::binary_value_of<(ir::BinaryOp)2>(a17[i], v8[i]);
@@ -408,7 +408,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v12[i], v24, gb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v19[i], gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], pre[1], v23[i], gb[0][i]);
@@ -455,8 +455,8 @@ struct weibull_lpdf_family {
     }
     return v17;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v2_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v2_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -489,7 +489,7 @@ struct weibull_lpdf_family {
       const double v17 = (pre[0]) * (v9[i]) + (v16);
       lpb[i] = v17;
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) v20[i] = ir::binary_value_of<(ir::BinaryOp)2>(a17[i], pre[0]);
@@ -509,7 +509,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v12[i], v24, gb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, pre[0], v19[i], gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v11[i], v23[i], gb[0][i]);
@@ -549,8 +549,8 @@ struct weibull_lpdf_family {
     }
     return v12;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v3_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v3_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -585,7 +585,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16[i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v8[i], v17, gb[2][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], pre[0], v16[i], gb[0][i]);
@@ -614,8 +614,8 @@ struct weibull_lpdf_family {
     }
     return v10;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v4_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v4_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -639,7 +639,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(a10[i], v9[i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v12, gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v13 = 0.0;
@@ -687,8 +687,8 @@ struct weibull_lpdf_family {
     }
     return v17;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v5_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v5_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -724,7 +724,7 @@ struct weibull_lpdf_family {
       const double v17 = (v8[i]) * (v9[i]) + (v16);
       lpb[i] = v17;
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) v20[i] = ir::binary_value_of<(ir::BinaryOp)2>(a17[i], v8[i]);
@@ -744,7 +744,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], pre[0], v24, gb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v19[i], gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v11[i], v23[i], gb[0][i]);
@@ -794,8 +794,8 @@ struct weibull_lpdf_family {
     }
     return v17;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v6_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v6_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -822,7 +822,7 @@ struct weibull_lpdf_family {
       const double v17 = (v8[i]) * (pre[0]) + (v16);
       lpb[i] = v17;
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) v20[i] = ir::binary_value_of<(ir::BinaryOp)2>(a17[i], v8[i]);
@@ -842,7 +842,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], pre[2], v24, gb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v19[i], gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], pre[1], v23[i], gb[0][i]);
@@ -890,8 +890,8 @@ struct weibull_lpdf_family {
     }
     return v17;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v7_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v7_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -922,7 +922,7 @@ struct weibull_lpdf_family {
       const double v17 = (pre[0]) * (v9[i]) + (v16);
       lpb[i] = v17;
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) v20[i] = ir::binary_value_of<(ir::BinaryOp)2>(a17[i], pre[0]);
@@ -942,7 +942,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], pre[1], v24, gb[2][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, pre[0], v19[i], gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v11[i], v23[i], gb[0][i]);
@@ -985,8 +985,8 @@ struct weibull_lpdf_family {
     }
     return v16;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v8_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v8_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1037,7 +1037,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v8[i], v19[i], gb[2][i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v7[i], v18[i], gb[1][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v22[i], gb[0][i]);
@@ -1083,8 +1083,8 @@ struct weibull_lpdf_family {
     }
     return v16;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v9_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v9_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1133,7 +1133,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v8[i], v19[i], gb[2][i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v7[i], v18[i], gb[1][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], pre[0], v22[i], gb[0][i]);
@@ -1179,8 +1179,8 @@ struct weibull_lpdf_family {
     }
     return v16;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v10_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v10_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1226,7 +1226,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v8[i], v19[i], gb[2][i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], pre[0], v18[i], gb[1][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v22[i], gb[0][i]);
@@ -1273,8 +1273,8 @@ struct weibull_lpdf_family {
     }
     return v16;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v11_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v11_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1318,7 +1318,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v8[i], v19[i], gb[2][i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], pre[0], v18[i], gb[1][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], pre[1], v22[i], gb[0][i]);
@@ -1365,8 +1365,8 @@ struct weibull_lpdf_family {
     }
     return v16;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v12_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v12_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1413,7 +1413,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], pre[0], v19[i], gb[2][i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v7[i], v18[i], gb[1][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v10[i], v22[i], gb[0][i]);
@@ -1462,8 +1462,8 @@ struct weibull_lpdf_family {
     }
     return v16;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v13_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v13_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1503,7 +1503,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], pre[0], v19[i], gb[2][i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v7[i], v18[i], gb[1][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], pre[1], v22[i], gb[0][i]);
@@ -1542,8 +1542,8 @@ struct weibull_lpdf_family {
     }
     return v12;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v14_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v14_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1578,7 +1578,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) v17 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v16[i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], pre[0], v17, gb[2][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[0][i], v7[i], v16[i], gb[0][i]);
@@ -1606,8 +1606,8 @@ struct weibull_lpdf_family {
     }
     return v9;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v15_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v15_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1677,8 +1677,8 @@ struct weibull_lpdf_family {
     }
     return v21;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v16_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v16_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1732,7 +1732,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) v26 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25[i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v16[i], v26, gb[2][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v28 = 0.0;
@@ -1801,8 +1801,8 @@ struct weibull_lpdf_family {
     }
     return v21;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v17_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v17_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1852,7 +1852,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) v26 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25[i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v16[i], v26, gb[2][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v28 = 0.0;
@@ -1921,8 +1921,8 @@ struct weibull_lpdf_family {
     }
     return v21;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v18_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v18_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -1969,7 +1969,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) v26 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25[i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v16[i], v26, gb[2][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v28 = 0.0;
@@ -2038,8 +2038,8 @@ struct weibull_lpdf_family {
     }
     return v21;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v19_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v19_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -2090,7 +2090,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) v26 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25[i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], pre[1], v26, gb[2][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v28 = 0.0;
@@ -2162,8 +2162,8 @@ struct weibull_lpdf_family {
     }
     return v21;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v20_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v20_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -2204,7 +2204,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) v26 = ir::unary_value_of<(ir::UnaryOp)0>(0u, v25[i]);
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], pre[3], v26, gb[2][i]);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v28 = 0.0;
@@ -2270,8 +2270,8 @@ struct weibull_lpdf_family {
     }
     return v23;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v21_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v21_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -2331,7 +2331,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v13[i], v29[i], gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v31[i], gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v32 = 0.0;
@@ -2395,8 +2395,8 @@ struct weibull_lpdf_family {
     }
     return v23;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v22_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v22_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -2452,7 +2452,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v13[i], v29[i], gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v31[i], gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v32 = 0.0;
@@ -2482,8 +2482,8 @@ struct weibull_lpdf_family {
     }
     return v7;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v23_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v23_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -2523,8 +2523,8 @@ struct weibull_lpdf_family {
     }
     return v12;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v24_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v24_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -2547,7 +2547,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) v14 = ir::binary_value_of<(ir::BinaryOp)2>(a12[i], v10[i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v14, gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v15 = 0.0;
@@ -2610,8 +2610,8 @@ struct weibull_lpdf_family {
     }
     return v23;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v25_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v25_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -2667,7 +2667,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v13[i], v29[i], gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v31[i], gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v32 = 0.0;
@@ -2734,8 +2734,8 @@ struct weibull_lpdf_family {
     }
     return v23;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v26_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v26_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -2785,7 +2785,7 @@ struct weibull_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[1][i], v13[i], v29[i], gb[1][i]);
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)1>(0, xb[1][i], 0x1.0000000000000p+0, v9[i], v31[i], gb[1][i], sink);
     }
-    if constexpr ((kSkip & 1u) == 0) {
+    if (act & 1u) {
       STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v32 = 0.0;
@@ -2822,8 +2822,8 @@ struct weibull_lpdf_family {
     }
     return v11;
   }
-  template <bool kGrad, unsigned kSkip>
-  [[gnu::noinline]] static void v27_block(const double* const* xb, const double* pre,
+  template <bool kGrad>
+  static void v27_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
                          unsigned act, int nb) {
     (void)pre;
@@ -2952,572 +2952,121 @@ struct weibull_lpdf_family {
     switch (v) {
       case 0u:
         return v0<kGrad>(x, pre, g, act);
-      case 1u:
-        return v1<kGrad>(x, pre, g, act);
-      case 2u:
-        return v2<kGrad>(x, pre, g, act);
-      case 3u:
-        return v3<kGrad>(x, pre, g, act);
       case 4u:
         return v4<kGrad>(x, pre, g, act);
-      case 5u:
-        return v5<kGrad>(x, pre, g, act);
-      case 6u:
-        return v6<kGrad>(x, pre, g, act);
-      case 7u:
-        return v7<kGrad>(x, pre, g, act);
       case 8u:
         return v8<kGrad>(x, pre, g, act);
-      case 9u:
-        return v9<kGrad>(x, pre, g, act);
-      case 10u:
-        return v10<kGrad>(x, pre, g, act);
-      case 11u:
-        return v11<kGrad>(x, pre, g, act);
-      case 12u:
-        return v12<kGrad>(x, pre, g, act);
-      case 13u:
-        return v13<kGrad>(x, pre, g, act);
-      case 14u:
-        return v14<kGrad>(x, pre, g, act);
       case 15u:
         return v15<kGrad>(x, pre, g, act);
       case 16u:
         return v16<kGrad>(x, pre, g, act);
-      case 17u:
-        return v17<kGrad>(x, pre, g, act);
-      case 18u:
-        return v18<kGrad>(x, pre, g, act);
-      case 19u:
-        return v19<kGrad>(x, pre, g, act);
-      case 20u:
-        return v20<kGrad>(x, pre, g, act);
       case 21u:
         return v21<kGrad>(x, pre, g, act);
-      case 22u:
-        return v22<kGrad>(x, pre, g, act);
       case 23u:
         return v23<kGrad>(x, pre, g, act);
       case 24u:
         return v24<kGrad>(x, pre, g, act);
-      case 25u:
-        return v25<kGrad>(x, pre, g, act);
-      case 26u:
-        return v26<kGrad>(x, pre, g, act);
       case 27u:
         return v27<kGrad>(x, pre, g, act);
     }
     return 0.0;
   }
-  // Each variant as a type, for visit: fn(E<v>{}) compiles a loop over the
-  // elements once per variant, and dispatches once per call.
-  struct E0 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v0<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v0_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      (void)x; (void)pre;
-    }
-  };
-  struct E1 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v1<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v1_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v1_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E2 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v2<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v2_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v2_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E3 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v3<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v3_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v3_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E4 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v4<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v4_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      (void)x; (void)pre;
-    }
-  };
-  struct E5 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v5<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v5_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v5_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E6 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v6<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v6_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v6_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E7 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v7<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v7_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v7_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E8 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v8<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v8_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      (void)x; (void)pre;
-    }
-  };
-  struct E9 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v9<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v9_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v9_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E10 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v10<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v10_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v10_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E11 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v11<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v11_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v11_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E12 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v12<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v12_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v12_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E13 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v13<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v13_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v13_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E14 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v14<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v14_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v14_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E15 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v15<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v15_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      (void)x; (void)pre;
-    }
-  };
-  struct E16 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v16<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v16_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      (void)x; (void)pre;
-    }
-  };
-  struct E17 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v17<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v17_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v17_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E18 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v18<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v18_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v18_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E19 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v19<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v19_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v19_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E20 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v20<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v20_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v20_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E21 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v21<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v21_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      (void)x; (void)pre;
-    }
-  };
-  struct E22 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v22<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v22_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v22_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E23 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v23<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v23_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      (void)x; (void)pre;
-    }
-  };
-  struct E24 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v24<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v24_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      (void)x; (void)pre;
-    }
-  };
-  struct E25 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v25<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v25_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v25_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E26 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v26<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v26_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      v26_prologue<kGrad>(x, pre);
-    }
-  };
-  struct E27 {
-    template <bool kGrad>
-    [[gnu::always_inline]] static double run(const double* x, const double* pre,
-                                             double* g, unsigned act) {
-      return v27<kGrad>(x, pre, g, act);
-    }
-    template <bool kGrad, unsigned kSkip>
-    static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act, int nb) {
-      v27_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
-    }
-    template <bool kGrad>
-    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
-      (void)x; (void)pre;
-    }
-  };
-  template <class Fn>
-  static void visit(unsigned v, Fn&& fn) {
+  // The block function and the prologue of a variant that a summed
+  // call runs in blocks; one loop over the blocks calls them.
+  template <bool kGrad>
+  static BlockFn block_fn(unsigned v) {
     switch (v) {
       case 0u:
-        return fn(E0{});
+        return &v0_block<kGrad>;
       case 1u:
-        return fn(E1{});
+        return &v1_block<kGrad>;
       case 2u:
-        return fn(E2{});
+        return &v2_block<kGrad>;
       case 3u:
-        return fn(E3{});
-      case 4u:
-        return fn(E4{});
+        return &v3_block<kGrad>;
       case 5u:
-        return fn(E5{});
+        return &v5_block<kGrad>;
       case 6u:
-        return fn(E6{});
+        return &v6_block<kGrad>;
       case 7u:
-        return fn(E7{});
+        return &v7_block<kGrad>;
       case 8u:
-        return fn(E8{});
+        return &v8_block<kGrad>;
       case 9u:
-        return fn(E9{});
+        return &v9_block<kGrad>;
       case 10u:
-        return fn(E10{});
+        return &v10_block<kGrad>;
       case 11u:
-        return fn(E11{});
+        return &v11_block<kGrad>;
       case 12u:
-        return fn(E12{});
+        return &v12_block<kGrad>;
       case 13u:
-        return fn(E13{});
+        return &v13_block<kGrad>;
       case 14u:
-        return fn(E14{});
-      case 15u:
-        return fn(E15{});
+        return &v14_block<kGrad>;
       case 16u:
-        return fn(E16{});
+        return &v16_block<kGrad>;
       case 17u:
-        return fn(E17{});
+        return &v17_block<kGrad>;
       case 18u:
-        return fn(E18{});
+        return &v18_block<kGrad>;
       case 19u:
-        return fn(E19{});
+        return &v19_block<kGrad>;
       case 20u:
-        return fn(E20{});
+        return &v20_block<kGrad>;
       case 21u:
-        return fn(E21{});
+        return &v21_block<kGrad>;
       case 22u:
-        return fn(E22{});
-      case 23u:
-        return fn(E23{});
-      case 24u:
-        return fn(E24{});
+        return &v22_block<kGrad>;
       case 25u:
-        return fn(E25{});
+        return &v25_block<kGrad>;
       case 26u:
-        return fn(E26{});
-      case 27u:
-        return fn(E27{});
+        return &v26_block<kGrad>;
     }
+    return nullptr;
+  }
+  template <bool kGrad>
+  static PrologueFn prologue_fn(unsigned v) {
+    switch (v) {
+      case 1u:
+        return &v1_prologue<kGrad>;
+      case 2u:
+        return &v2_prologue<kGrad>;
+      case 3u:
+        return &v3_prologue<kGrad>;
+      case 5u:
+        return &v5_prologue<kGrad>;
+      case 6u:
+        return &v6_prologue<kGrad>;
+      case 7u:
+        return &v7_prologue<kGrad>;
+      case 9u:
+        return &v9_prologue<kGrad>;
+      case 10u:
+        return &v10_prologue<kGrad>;
+      case 11u:
+        return &v11_prologue<kGrad>;
+      case 12u:
+        return &v12_prologue<kGrad>;
+      case 13u:
+        return &v13_prologue<kGrad>;
+      case 14u:
+        return &v14_prologue<kGrad>;
+      case 17u:
+        return &v17_prologue<kGrad>;
+      case 18u:
+        return &v18_prologue<kGrad>;
+      case 19u:
+        return &v19_prologue<kGrad>;
+      case 20u:
+        return &v20_prologue<kGrad>;
+      case 22u:
+        return &v22_prologue<kGrad>;
+      case 25u:
+        return &v25_prologue<kGrad>;
+      case 26u:
+        return &v26_prologue<kGrad>;
+    }
+    return nullptr;
   }
 };

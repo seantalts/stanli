@@ -108,6 +108,12 @@ struct CompensatedSum {
 // v<n>_block), sums each block pairwise and the blocks compensated.
 constexpr int kB = 64;
 
+// A variant's block function (v<n>_block) and prologue, which the loop over
+// the blocks calls through a pointer, once per block and once per call.
+using BlockFn = void (*)(const double* const* xb, const double* pre,
+                         double* lpb, double (*gb)[kB], unsigned act, int nb);
+using PrologueFn = void (*)(const double* x, double* pre);
+
 // Before each loop over a block's lanes: the lanes are independent and the
 // buffers do not overlap, which the compilers cannot prove; clang's cost
 // model also declines width-2 loops with selects that do pay.
@@ -125,14 +131,14 @@ constexpr int kB = 64;
 // and glibc's log 2.9), a whole block as a fixed-size array. The choice is
 // the build's, so both engines take the same one.
 #if defined(__x86_64__) && !defined(__AVX2__)
-inline void block_log(const double* in, double* out, int nb) {
+[[gnu::noinline]] inline void block_log(const double* in, double* out, int nb) {
   for (int i = 0; i < nb; ++i) out[i] = std::log(in[i]);
 }
-inline void block_exp(const double* in, double* out, int nb) {
+[[gnu::noinline]] inline void block_exp(const double* in, double* out, int nb) {
   for (int i = 0; i < nb; ++i) out[i] = std::exp(in[i]);
 }
 #else
-inline void block_log(const double* in, double* out, int nb) {
+[[gnu::noinline]] inline void block_log(const double* in, double* out, int nb) {
   if (nb == kB) {
     Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
     y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).log();
@@ -141,7 +147,7 @@ inline void block_log(const double* in, double* out, int nb) {
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log();
 }
-inline void block_exp(const double* in, double* out, int nb) {
+[[gnu::noinline]] inline void block_exp(const double* in, double* out, int nb) {
   if (nb == kB) {
     Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
     y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).exp();
@@ -155,7 +161,8 @@ inline void block_exp(const double* in, double* out, int nb) {
 // log1p of a block's lanes through Eigen's packet log1p. Stan Math's log1p
 // (aux kLog1pChecked) throws for x < -1: when a lane is below, the lanes run
 // the scalar op in order, which raises the first one's error.
-inline void block_log1p(const double* in, double* out, int nb) {
+[[gnu::noinline]] inline void block_log1p(const double* in, double* out,
+                                          int nb) {
   bool below = false;
   for (int i = 0; i < nb; ++i) below |= in[i] < -1.0;
   if (below)
@@ -380,10 +387,10 @@ void density_fwd(KernelCtx& ctx) {
   // values and partials are dropped before the sums. The prologue runs after
   // the checks and the support have passed, so that it raises nothing that
   // the elements would not.
-  const auto loop = [&](auto E, auto G) {
-    using V = decltype(E);
+  const auto loop = [&](auto G) {
     constexpr bool kGrad = decltype(G)::value;
-    V::template prologue<kGrad>(x, pre);
+    const BlockFn block = F::template block_fn<kGrad>(variant);
+    if (const PrologueFn p = F::template prologue_fn<kGrad>(variant)) p(x, pre);
     // A block reads a vector argument in place, a length-1 argument from a
     // buffer of copies, and the last, partial block from a padded copy.
     alignas(64) double xbuf[K][kB];
@@ -414,10 +421,7 @@ void density_fwd(KernelCtx& ctx) {
       if constexpr (kGrad)
         for (int k = 0; k < K; ++k)
           if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
-      if (kGrad && !(act & 1u))
-        V::template block<kGrad, 1u>(xb, pre, lpb, gb, act, nb);
-      else
-        V::template block<kGrad, 0u>(xb, pre, lpb, gb, act, nb);
+      block(xb, pre, lpb, gb, act, nb);
       l.add(block_sum(lpb, m));
       if constexpr (kGrad) {
         // An argument that is not autodiff has no partial: its scratch is
@@ -435,9 +439,7 @@ void density_fwd(KernelCtx& ctx) {
     for (int k = 0; k < K; ++k) gs[k] = s[k];
   };
   if (variant != F::kNone)
-    F::visit(variant, [&](auto E) {
-      grad ? loop(E, std::true_type{}) : loop(E, std::false_type{});
-    });
+    grad ? loop(std::true_type{}) : loop(std::false_type{});
   ctx.out.data[0] = lp.value();
   if (!grad) return;
   for (int k = 0; k < K; ++k)
