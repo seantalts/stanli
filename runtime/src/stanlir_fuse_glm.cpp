@@ -1697,6 +1697,11 @@ int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx) {
   if (role == ir::FunctionRole::Fwd || role == ir::FunctionRole::Bwd ||
       role == ir::FunctionRole::Jvp || role == ir::FunctionRole::Callback)
     return 0;
+  // Only the batching passes make rows calls.
+  if (std::none_of(m.sites.begin(), m.sites.end(), [](const ir::KernelSite& s) {
+        return s.opcode == OP_CATEGORICAL && (s.variant & kCategoricalRows);
+      }))
+    return 0;
   static const FuseGlmOptions kRows;
   const int n = IrGlmFuser(m, fn_idx, kRows).run(true);
   if (!n) return 0;
