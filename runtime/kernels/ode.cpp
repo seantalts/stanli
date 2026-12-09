@@ -25,6 +25,7 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/packet.hpp>
 #include <stanli/mir_interp.hpp>
+#include <stanli/fixed_nvector.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/optable.hpp>
 
@@ -696,6 +697,9 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
       cache.reset();
       throw std::runtime_error("N_VMake_Serial failed to allocate memory");
     }
+    // Before the solver and the sensitivities clone it, so that every
+    // vector of the solve takes the fixed-length operations.
+    use_fixed_length_ops(cache.nv_state);
     cache.A = SUNDenseMatrix(n_states, n_states, cache.sundials_context);
     if (cache.A == nullptr) {
       cache.reset();
