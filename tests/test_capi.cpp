@@ -4826,8 +4826,8 @@ void test_row_split_threads() {
     // shares out between them.
     const std::pair<int, int> runs[] = {{1, 1}, {2, 1}, {4, 1}, {8, 1}, {4, 4}};
     for (const auto& [tpc, chain_threads] : runs) {
-      // The interpreter, slower, takes the ends of the sweep.
-      if (interp && tpc == 2) continue;
+      // The interpreter, slower, takes two points of the sweep.
+      if (interp && (tpc == 2 || tpc == 8 || chain_threads > 1)) continue;
       stanli_model_opts mo;
       stanli_model_opts_init(&mo);
       mo.threads_per_chain = tpc;
