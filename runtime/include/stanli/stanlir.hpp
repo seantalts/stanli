@@ -802,8 +802,7 @@ class Builder {
 struct AdOptions {
   bool multi_sweep = false;
   bool run_cleanup = true;
-  // Contract multiplies into their adds (contract_fma) unless
-  // strict_math(). A whole-model program contracts only under --fast-math.
+  // Contract multiplies into their adds (contract_fma).
   bool contract_fma = true;
 };
 struct AdResult {
@@ -825,12 +824,14 @@ void run_cleanup_passes(Module& m, uint32_t fn_idx);
 // does the same for the functions that it generates.
 void coalesce_versions(Module& m, uint32_t fn_idx);
 // Assigns IrFrame::vals offsets to every value of the module.
-// Whether the strict numeric tier is on (STANLI_STRICT=1): CmdStan's order
-// of evaluation, so no multiply-add contraction (TESTING.md, three tiers).
-bool strict_math();
+// STANLI_STRICT selected a numeric tier that no longer exists. When it is
+// set to anything but 0, the first call says once, through emit_message
+// (the sink that a host's print() output takes), that it is ignored.
+// Called wherever a program is finished.
+void note_strict_env_ignored();
 // Turns each multiply whose only use is an add or subtract in the same
 // region into a contracted Fma (kFmaContracted). Every pipeline runs it
-// once, unless strict_math(), after cleanup and before AD, version
+// once, after cleanup and before AD, version
 // coalescing and layout, so a values-only forward fuses the same pairs as
 // the gradient's.
 void contract_fma(Module& m);

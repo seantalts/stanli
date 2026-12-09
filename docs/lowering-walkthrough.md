@@ -370,5 +370,4 @@ build-rel/stanli_check ex1.stan ex1.json                 # lp and gradient at on
 ```
 
 Use the same commands for `ex2` and `ex3`, with `ex23.json`.
-`STANLI_DISABLE_JIT=1` runs the interpreter alone, and `STANLI_STRICT=1`
-keeps CmdStan's order of evaluation.
+`STANLI_DISABLE_JIT=1` runs the interpreter alone.
