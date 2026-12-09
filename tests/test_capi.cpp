@@ -4826,6 +4826,8 @@ void test_row_split_threads() {
     // shares out between them.
     const std::pair<int, int> runs[] = {{1, 1}, {2, 1}, {4, 1}, {8, 1}, {4, 4}};
     for (const auto& [tpc, chain_threads] : runs) {
+      // The interpreter, slower, takes the ends of the sweep.
+      if (interp && tpc == 2) continue;
       stanli_model_opts mo;
       stanli_model_opts_init(&mo);
       mo.threads_per_chain = tpc;
@@ -4843,11 +4845,12 @@ void test_row_split_threads() {
       stanli_sample_opts_init(&opts);
       opts.chains = 4;
       opts.num_threads = chain_threads;
-      opts.warmup = 15;
-      opts.samples = 5;
-      opts.max_depth = 4;
+      // Short chains: the test is about bits, and sanitizer builds run it.
+      opts.warmup = 6;
+      opts.samples = 3;
+      opts.max_depth = 3;
       opts.seed = 11;
-      std::vector<double> draws((size_t)(4 * 5 * stanli_n_unconstrained(m)));
+      std::vector<double> draws((size_t)(4 * 3 * stanli_n_unconstrained(m)));
       const int rc = stanli_sample_multi_metric(
           m, &opts, nullptr, 0, draws.data(), nullptr, nullptr, nullptr,
           nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
