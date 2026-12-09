@@ -730,7 +730,7 @@ void work_cutoff() {
   };
   // The thread count never changes the partition, so draws stay the same
   // across threads_per_chain.
-  for (int n : {256, 10000, 100000}) {
+  for (int n : {256, 8000, 100000}) {
     std::vector<int> counts;
     for (int t : {1, 2, 4, 8}) {
       options.reduce_sum_threads = t;
@@ -747,8 +747,8 @@ void work_cutoff() {
               !tiny.reduce_sum_fallbacks.empty() &&
                   tiny.reduce_sum_fallbacks[0].find("estimated work") !=
                       std::string::npos);
-  auto some = compile(10000);
-  expect_true("moderate work uses a few chunks", retained_children(some) == 3);
+  auto some = compile(8000);
+  expect_true("moderate work uses a few chunks", retained_children(some) == 2);
   // 100000 elements need at least ceil(100000 / 4096) = 25 chunks; the work
   // estimate allows a few more.
   auto plenty = compile(100000);
