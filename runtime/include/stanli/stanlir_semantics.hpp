@@ -344,6 +344,35 @@ inline void binary_pullback(BinaryOp op, uint8_t law, double a, double b,
   }
 }
 
+// The four above for an op known at compile time (the emitted kernels of
+// runtime/stdlib): the same functions, inlined with their switch folded, so
+// that a loop of them vectorizes; GCC does not inline the switch by itself.
+#if defined(__GNUC__) && !defined(__clang__)
+#define STANLI_FOLD_OP [[gnu::always_inline, gnu::flatten]]
+#else
+#define STANLI_FOLD_OP [[gnu::always_inline]]
+#endif
+template <UnaryOp op>
+STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
+  return unary_value(op, aux, x);
+}
+template <UnaryOp op>
+STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
+                                             double t, double& acc) {
+  unary_pullback(op, aux, x, y, t, acc);
+}
+template <BinaryOp op>
+STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
+  return binary_value(op, a, b);
+}
+template <BinaryOp op>
+STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
+                                              double y, double t, double& ca,
+                                              double& cb) {
+  binary_pullback(op, law, a, b, y, t, ca, cb);
+}
+#undef STANLI_FOLD_OP
+
 }  // namespace ir
 }  // namespace stanli
 

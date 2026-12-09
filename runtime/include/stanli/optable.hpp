@@ -694,6 +694,40 @@ inline double logistic_slope(double u, double y) {
                                     : logistic_slope_from_tail(u);
 }
 
+// log(erfc(x)) and its derivative, stable where erfc(x) is subnormal or 0
+// (x above about 26.5), where log(erfc(x)) and the chain rule through it
+// give -inf and 0 / 0. Below kLogErfcTail both are libm's erfc and exp;
+// from there on, erfc(x) = exp(-x^2) / (x sqrt(pi)) S(x) with the
+// asymptotic series S = sum_k (-1)^k (2k - 1)!! / (2 x^2)^k, whose terms
+// fall below 2^-60 within eight at x >= 26. The derivative is
+// -2 / sqrt(pi) exp(-x^2) / erfc(x), which is -2 x / S there.
+inline constexpr double kLogErfcTail = 26.0;
+inline double log_erfc_series(double x) {
+  const double t = 1.0 / (2.0 * x * x);
+  // 1 - t + 3 t^2 - 15 t^3 + 105 t^4 - 945 t^5 + 10395 t^6 - 135135 t^7
+  double s = -135135.0;
+  for (const double c : {10395.0, -945.0, 105.0, -15.0, 3.0, -1.0, 1.0})
+    s = c + t * s;
+  return s;
+}
+inline double log_erfc(double x) {
+  if (!(x >= kLogErfcTail)) return std::log(std::erfc(x));
+  if (std::isinf(x)) return -x;
+  const double x2 = x * x;
+  const double x2_error = std::fma(x, x, -x2);
+  return ((-x2 - std::log(x)) - 0.5723649429247000870717136756012478) +
+         (std::log(log_erfc_series(x)) - x2_error);
+}
+inline double log_erfc_slope(double x) {
+  if (x >= kLogErfcTail) return -2.0 * x / log_erfc_series(x);
+  // exp(-x^2) with the rounding error of x^2 put back: exp(-(x2 + e)) is
+  // exp(-x2) (1 - e) to first order, and x2 reaches 676 here.
+  const double x2 = x * x;
+  const double e = std::fma(x, x, -x2);
+  return -(1.1283791670955125738961589031215452 * (std::exp(-x2) * (1.0 - e))) /
+         std::erfc(x);
+}
+
 // Scalar unary math, one line each: opcode, kernel, registration, lowering
 // entry and interpreter branch all come from here. `x` is the argument, `y`
 // the already-computed output and `seed` the upstream adjoint. Keeping the
@@ -708,7 +742,7 @@ inline double logistic_slope(double u, double y) {
 // obtained by instantiating an autodiff template. fn_sweep.py checks every one
 // against CmdStan, which is what makes hand-written derivatives safe to write
 // at this rate.
-#define STANLI_SCALAR_UNARY_LIST(X)                                            \
+#define STANLI_STAN_SCALAR_UNARY_LIST(X)                                       \
   X(OP_LGAMMA, lgamma, stan::math::lgamma(x), seed* stan::math::digamma(x),    \
     UnaryTopology::Chained)                                                    \
   X(OP_DIGAMMA, digamma, stan::math::digamma(x),                               \
@@ -813,6 +847,17 @@ inline double logistic_slope(double u, double y) {
   X(OP_ROUND, round, std::round(x), 0.0, UnaryTopology::Disconnected)          \
   X(OP_TRUNC, trunc, std::trunc(x), 0.0, UnaryTopology::Disconnected)          \
   X(OP_STEP, step, x < 0 ? 0.0 : 1.0, 0.0, UnaryTopology::Disconnected)
+
+// Rows that the runtime adds, which no Stan function names: the standard
+// library's sources (runtime/stdlib) declare them without a body. Tested
+// against true values (test_stdlib_density), not against Stan Math.
+#define STANLI_RUNTIME_SCALAR_UNARY_LIST(X)                      \
+  X(OP_LOG_ERFC, log_erfc, log_erfc(x), seed* log_erfc_slope(x), \
+    UnaryTopology::Chained)
+
+#define STANLI_SCALAR_UNARY_LIST(X) \
+  STANLI_STAN_SCALAR_UNARY_LIST(X)  \
+  STANLI_RUNTIME_SCALAR_UNARY_LIST(X)
 
 // Two-argument scalar math: opcode, language name, stan-math function.
 // Unlike the unary list, no hand-written derivative: the kernel evaluates

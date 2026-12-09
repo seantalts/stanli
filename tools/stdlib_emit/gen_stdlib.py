@@ -163,8 +163,10 @@ def lower(fam, extra, body, params, data, env):
                     "parameters {\n" + "".join(f"  real {a};\n" for a in params) +
                     "}\nmodel {\n" + body + "}\n")
     sexp = work / "probe.sexp"
-    subprocess.run([str(tool), "--vectorize-loops", "on", "--output", str(sexp),
-                    str(stan)], check=True)
+    # --allow-undefined: a function declared without a body is the
+    # runtime's primitive of that name (log_erfc).
+    subprocess.run([str(tool), "--vectorize-loops", "on", "--allow-undefined",
+                    "--output", str(sexp), str(stan)], check=True)
     dj = work / "probe.json"
     dj.write_text(json.dumps(data or {}))
     text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
@@ -289,10 +291,10 @@ def value_op(op, V):
         # A row of the scalar unary table, its opcode known here: inlined.
         return f"const double v{o} = ir::table_value_of<{op['aux']}u>({V(ins[0])});"
     if k == "Unary":
-        return (f"const double v{o} = ir::unary_value((ir::UnaryOp){op['sub']}, "
+        return (f"const double v{o} = ir::unary_value_of<(ir::UnaryOp){op['sub']}>("
                 f"{op['aux']}u, {V(ins[0])});")
     if k == "Binary":
-        return (f"const double v{o} = ir::binary_value((ir::BinaryOp){op['sub']}, "
+        return (f"const double v{o} = ir::binary_value_of<(ir::BinaryOp){op['sub']}>("
                 f"{V(ins[0])}, {V(ins[1])});")
     if k == "Ternary" and op["sub"] == 0:
         a, b, c = (V(i) for i in ins)
@@ -649,14 +651,14 @@ def emit_variant(fam, el, vid, hoist, L):
                 grad.append(f"ir::table_pullback_of<{TABLE_ROWS[op['aux'] & 0xFFFF]}>("
                             f"{V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
             else:
-                grad.append(f"ir::unary_pullback((ir::UnaryOp){op['aux'] & 0xFFFF}, "
-                        f"{op['aux'] >> 16}u, {V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
+                grad.append(f"ir::unary_pullback_of<(ir::UnaryOp){op['aux'] & 0xFFFF}>("
+                            f"{op['aux'] >> 16}u, {V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
             note(op, [dst])
         elif sub == 10:                       # BinaryRule (da, db, a, b, y, seed)
             da, db, a, b, y, seed = ins
             ca = cell(da) if (op["aux"] >> 16) & 1 else "sink"
             cb = cell(db) if (op["aux"] >> 17) & 1 else "sink"
-            grad.append(f"ir::binary_pullback((ir::BinaryOp){op['aux'] & 0xFFFF}, "
+            grad.append(f"ir::binary_pullback_of<(ir::BinaryOp){op['aux'] & 0xFFFF}>("
                         f"{op['law']}, {V(a)}, {V(b)}, {V(y)}, {T(seed)}, {ca}, {cb});")
             note(op, [c for c, bit in ((da, 16), (db, 17)) if (op["aux"] >> bit) & 1])
         elif sub == 11:                       # TernaryRule, Fma
@@ -772,16 +774,16 @@ def lanes_ok(st):
     libm call of a scalar special function)."""
     if "table_" in st:
         return False
-    for op in re.findall(r'unary_value\(\(ir::UnaryOp\)(\d+)', st):
+    for op in re.findall(r'unary_value_of<\(ir::UnaryOp\)(\d+)>', st):
         if int(op) not in CHEAP_VALUE:
             return False
-    for op in re.findall(r'unary_pullback\(\(ir::UnaryOp\)(\d+)', st):
+    for op in re.findall(r'unary_pullback_of<\(ir::UnaryOp\)(\d+)>', st):
         if int(op) not in CHEAP_PULLBACK:
             return False
     # pow, atan2, hypot call libm; a division's pullback picks between two
     # forms, both of which a vector loop would compute.
-    return not (re.search(r'binary_(value|pullback)\(\(ir::BinaryOp\)(4|7|8)\b', st) or
-                re.search(r'binary_pullback\(\(ir::BinaryOp\)3\b', st))
+    return not (re.search(r'binary_(value|pullback)_of<\(ir::BinaryOp\)(4|7|8)>', st) or
+                re.search(r'binary_pullback_of<\(ir::BinaryOp\)3>', st))
 
 
 def emit_block_schedule(L, fn, body, grad, decl, result, K):
@@ -820,7 +822,7 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             tag = ""
             if st.startswith("GRAD:"):
                 tag, st = "GRAD:", st[5:]
-            m = re.match(r'const double (v\d+) = ir::unary_value\(\(ir::UnaryOp\)(\d+), 0u, (\w+(?:\[\d+\])?)\);$', st)
+            m = re.match(r'const double (v\d+) = ir::unary_value_of<\(ir::UnaryOp\)(\d+)>\(0u, (\w+(?:\[\d+\])?)\);$', st)
             if m and int(m.group(2)) in UNARY_PACKET:
                 src = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', m.group(3))
                 pk = f"{UNARY_PACKET[int(m.group(2))]}({src}, {m.group(1)}, nb);"
