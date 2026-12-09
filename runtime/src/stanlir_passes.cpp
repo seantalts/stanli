@@ -5061,9 +5061,10 @@ constexpr int64_t kKnownLanesMax = int64_t{1} << 16;
 // bit 0 the input, bit 6 the output). The kernels of Exp and Tanh call the
 // same libm function for each element in both directions, Sqrt and Square
 // are exact, and OP_LOG1M calls stan::math::log1m for each element, which
-// throws as the Unary op does. OP_LOGV is Eigen's packet log, an ULP off
-// libm on some arguments, so only Fast takes it. OP_INV_LOGIT and OP_LOGIT
-// compute other bits than the Unary ops (e / (1 + e) for a vector; a
+// throws as the Unary op does. OP_LOGV is Eigen's packet log, a last bit
+// off libm on some arguments: Default and Fast take it (the default tier
+// allows vectorized math), Strict keeps CmdStan's libm log. OP_INV_LOGIT and
+// OP_LOGIT compute other bits than the Unary ops (e / (1 + e) for a vector; a
 // pullback that divides by x * (1 - x)), so no mode takes them.
 struct UnaryKernel {
   uint16_t opcode;
@@ -5090,7 +5091,7 @@ bool unary_kernel(UnaryOp op, FpMode mode, UnaryKernel* k) {
       *k = {OP_LOG1M, kIn, true};
       return true;
     case UnaryOp::Log:
-      if (mode != FpMode::Fast) return false;
+      if (mode == FpMode::Strict) return false;
       *k = {OP_LOGV, kIn, false};
       return true;
     default:

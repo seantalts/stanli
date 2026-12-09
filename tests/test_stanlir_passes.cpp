@@ -2254,17 +2254,17 @@ void test_vectorize_unary_kernels() {
                    count(p, OpKind::Unary, op), 0);
     expect_count(tag + "short exp stays", count(p, OpKind::Unary, UnaryOp::Exp),
                  1);
-    // The vector inv_logit and logit kernels have other bits; the packet log
-    // only in Fast.
+    // The vector inv_logit and logit kernels have other bits; the packet
+    // log, a last bit off libm on some arguments, outside Strict.
     expect_count(tag + "inv_logit stays",
                  count(p, OpKind::Unary, UnaryOp::InvLogit), 1);
     expect_count(tag + "logit stays", count(p, OpKind::Unary, UnaryOp::Logit),
                  1);
     expect_count(tag + "log", count(p, OpKind::Unary, UnaryOp::Log),
-                 mode == FpMode::Fast ? 0 : 1);
+                 mode == FpMode::Strict ? 1 : 0);
     expect_count(tag + "log kernel", count_kernel(p, OP_LOGV),
-                 mode == FpMode::Fast ? 1 : 0);
-    if (mode == FpMode::Fast) {
+                 mode == FpMode::Strict ? 0 : 1);
+    if (mode != FpMode::Strict) {
       check_parity(tag + "unary kernels", before, p, pts, 1e-15);
     } else {
       check_parity(tag + "unary kernels", before, p, pts);
