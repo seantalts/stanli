@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -1795,7 +1796,10 @@ void test_dce_constant_if_zero_for_dead_carried() {
 void test_collapse_idempotent_loops() {
   std::vector<int32_t> head(14);
   for (int k = 0; k < 14; ++k) head[(size_t)k] = k;
-  auto make = [&](int32_t lo, int32_t hi, int32_t read_last, bool use_iv) {
+  // trip t: x[14] = 1 - sum(f(x[0..13])), f the identity or (with `root`)
+  // sqrt, whose partial is infinite at 0.
+  auto make = [&](int32_t lo, int32_t hi, int32_t read_last, bool use_iv,
+                  bool root) {
     return build([=](Builder& b) {
       const ValueId th = b.param(Type::vec(15));
       std::vector<int32_t> idx = head;
@@ -1804,38 +1808,114 @@ void test_collapse_idempotent_loops() {
       const auto r = b.for_loop(
           i32(b, lo), i32(b, hi), {th},
           [&](ValueId i, const std::vector<ValueId>& c) {
+            ValueId g = b.gather(c[0], at);
+            if (root) g = b.unary(UnaryOp::Sqrt, g);
             ValueId v = b.binary(BinaryOp::Sub, b.constant(1.0),
-                                 b.reduce(ReduceOp::Sum, b.gather(c[0], at)));
+                                 b.reduce(ReduceOp::Sum, g));
             if (use_iv) v = add(b, v, b.cast(CastOp::ToF64, i));
             return std::vector<ValueId>{b.insert(c[0], {i32(b, 14)}, v)};
           });
       b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, r[0])));
     });
   };
-  const std::vector<std::vector<double>> pts{{0.1, -0.2, 0.3, 0.05, 0.4, -0.1,
-                                              0.2, 0.0, 0.15, -0.3, 0.25, 0.1,
-                                              -0.05, 0.2, 0.7}};
-  const Prog before = make(1, 14, 13, false);
-  Prog p = before;
-  const PassStats st =
-      run_stanlir_passes(p.m, p.fn, mode_options(FpMode::Strict));
-  expect_count("idempotent loop collapsed", st.loops_collapsed, 1);
-  expect_count("no For left", count(p, OpKind::For), 0);
-  check_parity("collapse", before, p, pts);
-  // Negative: a trip reads the written position, the iv, or runs no trip.
-  for (const auto& [what, prog] :
-       {std::make_pair("reads the written element", make(1, 14, 14, false)),
-        std::make_pair("reads the induction variable",
-                       make(1, 14, 13, true))}) {
-    Prog q = prog;
-    run_stanlir_passes(q.m, q.fn, mode_options(FpMode::Strict));
-    expect_count(std::string(what) + ": loop kept", count(q, OpKind::For), 1);
-    check_parity(what, prog, q, pts);
+  std::vector<double> x{0.1,  -0.2, 0.3,  0.05, 0.4,   -0.1, 0.2, 0.0,
+                        0.15, -0.3, 0.25, 0.1,  -0.05, 0.2,  0.7};
+  const std::vector<std::vector<double>> pts{x};
+  const Prog before = make(1, 14, 13, false, false);
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    Prog p = before;
+    const PassStats st = run_stanlir_passes(p.m, p.fn, mode_options(mode));
+    expect_count("idempotent loop collapsed", st.loops_collapsed, 1);
+    expect_count("no For left", count(p, OpKind::For), 0);
+    // Equal as numbers; a zero component may differ in sign (see the pass).
+    check_parity("collapse", before, p, pts);
   }
-  const Prog none = make(3, 2, 13, false);
+  // Strict keeps the loop: the sign of a zero gradient component is
+  // visible through the gradient.
+  Prog s = before;
+  const PassStats ss =
+      run_stanlir_passes(s.m, s.fn, mode_options(FpMode::Strict));
+  expect_count("strict keeps the loop", ss.loops_collapsed, 0);
+  expect_count("strict For", count(s, OpKind::For), 1);
+  // Negative: a trip reads the written position or the induction variable;
+  // an active op whose partial can be infinite (sqrt at 0: the dropped
+  // trips' 0 * inf is the loop's NaN adjoint); no trip at all.
+  std::vector<double> zero = x;
+  zero[7] = 0.0;
+  for (const auto& [what, prog] :
+       {std::make_pair("reads the written element",
+                       make(1, 14, 14, false, false)),
+        std::make_pair("reads the induction variable",
+                       make(1, 14, 13, true, false)),
+        std::make_pair("sqrt partial", make(1, 14, 13, false, true))}) {
+    Prog q = prog;
+    run_stanlir_passes(q.m, q.fn, mode_options(FpMode::Default));
+    expect_count(std::string(what) + ": loop kept", count(q, OpKind::For), 1);
+    check_parity(what, prog, q, {x, zero});
+  }
+  const Prog none = make(3, 2, 13, false, false);
   Prog z = none;
-  run_stanlir_passes(z.m, z.fn, mode_options(FpMode::Strict));
+  run_stanlir_passes(z.m, z.fn, mode_options(FpMode::Default));
   check_parity("zero-trip loop", none, z, pts);
+}
+
+// A kernel call over a runtime range (KernelSite kDynamicRange): generated
+// code applies the range inline when lo..hi is empty or in [1, capacity],
+// and calls the dynamic-length path, which throws the interpreter's error,
+// otherwise. prod(v[lo:hi]) with lo, hi read from parameters.
+void test_ranged_kernel_native() {
+  const Prog p = build([](Builder& b) {
+    const ValueId v = b.param(Type::vec(6));
+    const ValueId bounds = b.param(Type::vec(2), true, false);
+    const ValueId lo = b.cast(
+        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)})));
+    const ValueId hi = b.cast(
+        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)})));
+    KernelSite site;
+    if (!bind_kernel_site(OP_PROD_VEC, 2, {6, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("prod_vec is not registered");
+    site.primal_reads = nullptr;
+    site.primal_read_mask = 0x47;
+    site.adjoint_mask = 0x1;
+    site.dyn_lengths = (uint8_t)(0x1u | kDynamicRange);
+    site.dyn_extent_in = 1;
+    site.dyn_capacity = 6;
+    const uint32_t at = b.add_site(std::move(site));
+    const ValueId pr = b.call_kernel(at, {v, lo, hi}, {Type::scalar()})[0];
+    b.target_add(mul(b, pr, b.constant(1.5)));
+  });
+  const std::vector<double> v{0.5, -1.25, 2.0, 0.75, 3.0, -0.4};
+  std::vector<std::vector<double>> pts;
+  for (const auto& [lo, hi] : std::vector<std::pair<double, double>>{
+           {2, 4}, {1, 6}, {6, 6}, {5, 3}, {0, 3}, {3, 7}, {9, 2}}) {
+    std::vector<double> x = v;
+    x.push_back(lo);
+    x.push_back(hi);
+    pts.push_back(x);
+  }
+  bool ran = false;
+  auto a = compile(p);
+  auto c = compile(p, true, &ran);
+  if (jit_available()) expect_true("ranged call runs generated code", ran);
+  for (size_t k = 0; k < pts.size(); ++k) {
+    const Outcome want = evaluate(*a, pts[k]);
+    const Outcome got = evaluate(*c, pts[k]);
+    const std::string at = "ranged point " + std::to_string(k);
+    expect_true(at + " throws alike", got.threw == want.threw);
+    expect_true(at + " same error", got.error == want.error);
+    if (got.threw || want.threw) continue;
+    expect_true(at + " lp bits", std::memcmp(&got.lp, &want.lp, 8) == 0);
+    for (size_t i = 0; i < want.grad.size(); ++i)
+      expect_true(at + " grad bits " + std::to_string(i),
+                  std::memcmp(&got.grad[i], &want.grad[i], 8) == 0);
+  }
+  // lo = 2, hi = 4: 1.5 * (-1.25 * 2 * 0.75); out of range throws.
+  const Outcome two = evaluate(*c, pts[0]);
+  expect_match("ranged value", two.lp, 1.5 * (-1.25 * 2.0 * 0.75), 0.0);
+  expect_true("empty range is 1", evaluate(*c, pts[3]).lp == 1.5);
+  expect_true("lo 0 throws", evaluate(*c, pts[4]).threw);
+  expect_true("hi past capacity throws", evaluate(*c, pts[5]).threw);
+  expect_true("hi < lo is empty", evaluate(*c, pts[6]).lp == 1.5);
 }
 
 // ---------------------------------------------------------------------------
@@ -4151,6 +4231,7 @@ int main() {
       {"store_forward_and_dead_stores", test_store_forward_and_dead_stores},
       {"fuse_fma_modes", test_fuse_fma_modes},
       {"collapse_idempotent_loops", test_collapse_idempotent_loops},
+      {"ranged_kernel_native", test_ranged_kernel_native},
       {"dce_constant_if_zero_for_dead_carried",
        test_dce_constant_if_zero_for_dead_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},

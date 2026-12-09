@@ -7636,25 +7636,62 @@ bool const_read_positions(const Module& m, const FnInfo& I, const Op& op,
   return true;
 }
 
-// A For loop whose trips all compute the same values runs one trip.
-// Conditions, on a body without regions:
+// Whether every partial of op's pullback is a constant +-1 (or the op moves
+// values without arithmetic), so that a zero seed pulls back as zeros only,
+// whatever the operands hold.
+bool unit_partials(const Op& op) {
+  switch (op.kind) {
+    case OpKind::Extract:
+    case OpKind::Insert:
+    case OpKind::Gather:
+    case OpKind::Copy:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+    case OpKind::Concat:
+      return true;
+    case OpKind::Reduce:
+      return (ReduceOp)op.sub == ReduceOp::Sum;
+    case OpKind::Binary:
+      return (BinaryOp)op.sub == BinaryOp::Add ||
+             (BinaryOp)op.sub == BinaryOp::Sub;
+    case OpKind::Unary:
+      return (UnaryOp)op.sub == UnaryOp::Neg;
+    default:
+      return false;
+  }
+}
+
+// Outside Strict, a For loop whose trips all compute the same values runs
+// one trip. Conditions, on a body without regions:
 //  - every op is pure (no effect, Rng, tape or stateful kernel) and none
 //    reads the induction variable;
+//  - every op with an active result has unit partials (unit_partials);
 //  - each carried value is yielded as a chain of single-element Inserts at
 //    constant flat positions W into the body's argument, each version read
 //    only by the next Insert (or the Yield);
 //  - every other read of a carried argument is a Gather or Extract at
 //    constant positions R with R and W disjoint.
-// Proof: let x0 be the initial values and x_t the values after trip t.
+// Values: let x0 be the initial values and x_t the values after trip t.
 // Trip t reads x_{t-1} only outside W, where every trip leaves x0's
 // elements, and otherwise only loop invariants; so every trip computes the
 // same values, throws (or not) as trip 1 does, and writes the same elements
-// at W: x_t = x_1 for t >= 1. The trips after the first only overwrite
-// those elements with equal values, so they change no value, and their
-// reverse sweeps add only zero adjoints (the values they computed are
-// overwritten unread). Keeping trip 1 alone keeps every value and every
-// error; an adjoint can change only in the sign of a zero.
-int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
+// at W: x_t = x_1 for t >= 1. Keeping trip 1 keeps every value and error.
+// Adjoints: the values that trips 2..n compute are overwritten unread, so
+// the loop's reverse sweep seeds trip n with the real adjoint (as the kept
+// trip is seeded) and trips n-1..1 with +0 (InsertPull leaves +0 behind).
+// Through unit partials a +0 seed pulls back as +-0 terms, never NaN (a
+// partial that could be infinite, as sqrt's at 0, is why the body admits
+// no other active op: 0 * inf would turn the loop's adjoint into NaN). The
+// collapsed loop omits those +-0 terms. Adding +-0 to a cell leaves it
+// unchanged, except that -0 + +0 is +0; a cell holds -0 only after an
+// AdjMode::Assign of -0, since sums that start from +0 never give -0. So
+// the gradient keeps its bits except that a component the loop would
+// give as +0 may come out as -0. The two compare equal and the default
+// tier allows it; Strict keeps the loop, because the sign of a zero
+// gradient component is visible through the gradient API.
+int collapse_idempotent_loops(Module& m, uint32_t fn_idx, FpMode mode,
+                              PassStats* stats) {
+  if (mode == FpMode::Strict) return 0;
   const FnInfo I = analyze(m, fn_idx);
   int n = 0;
   for (uint32_t oi : I.ops) {
@@ -7671,7 +7708,10 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
     bool ok = true;
     for (size_t k = 0; ok && k + 1 < body.ops.size(); ++k) {
       const Op& op = m.ops[body.ops[k]];
-      ok = op.n_regions == 0 && pure_kind(m, op);
+      bool active = false;
+      for (int o = 0; o < op.n_out; ++o) active = active || I.act(m.out(op, o));
+      ok = op.n_regions == 0 && pure_kind(m, op) &&
+           (!active || unit_partials(op));
     }
     std::unordered_set<uint32_t> chain;
     for (int c = 0; ok && c < loop.n_out; ++c) {
@@ -7766,7 +7806,7 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     }
     if (opt.const_fold || opt.licm)
       pass_const_fold_and_licm(m, fn_idx, opt, &st);
-    if (opt.licm) collapse_idempotent_loops(m, fn_idx, &st);
+    if (opt.licm) collapse_idempotent_loops(m, fn_idx, opt.fp_mode, &st);
     if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
     if (opt.cse) pass_cse(m, fn_idx, opt, &st);
     if (std::memcmp(&before, &st, sizeof st) == 0) break;
