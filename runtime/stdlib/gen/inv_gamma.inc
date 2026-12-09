@@ -105,8 +105,9 @@ struct inv_gamma_lpdf_family {
   }
   // inv_gamma_element_7, every op per element
   template <bool kGrad>
-  static double v0(const double* x, const double* pre, double* g) {
+  static double v0(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
     const double v8 = ir::unary_value((ir::UnaryOp)0, 0u, v7);
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -119,16 +120,16 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)2, a17, v15);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, v14);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v20, g[0]);
-      const double v21 = ir::unary_value((ir::UnaryOp)0, 0u, v19);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v21, g[1], sink);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * v9;
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v22, g[2]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, a17);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v23, g[1]);
+      const double v19 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, v15)) : 0.0;
+      const double v20 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, v14)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v20, g[0]);
+      const double v21 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v19)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v21, g[1], sink);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * v9;
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a17)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v23, g[1]);
     } else {
       (void)g;
     }
@@ -141,8 +142,9 @@ struct inv_gamma_lpdf_family {
     pre[0] = v15;
   }
   template <bool kGrad>
-  static double v1(const double* x, const double* pre, double* g) {
+  static double v1(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
     const double v8 = ir::unary_value((ir::UnaryOp)0, 0u, v7);
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -154,16 +156,16 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)2, a17, pre[0]);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, v14);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[0], v20, g[0]);
-      const double v21 = ir::unary_value((ir::UnaryOp)0, 0u, v19);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v21, g[1], sink);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * v9;
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v22, g[2]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, a17);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v23, g[1]);
+      const double v19 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[0])) : 0.0;
+      const double v20 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, v14)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[0], v20, g[0]);
+      const double v21 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v19)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v21, g[1], sink);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * v9;
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a17)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v23, g[1]);
     } else {
       (void)g;
     }
@@ -182,8 +184,9 @@ struct inv_gamma_lpdf_family {
     pre[3] = v14;
   }
   template <bool kGrad>
-  static double v2(const double* x, const double* pre, double* g) {
+  static double v2(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v11 = (x[1]) * (v9) + (pre[1]);
     const double v15 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
@@ -192,16 +195,16 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)2, a17, v15);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, pre[3]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v20, g[0]);
-      const double v21 = ir::unary_value((ir::UnaryOp)0, 0u, v19);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[2], v21, g[1], sink);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * v9;
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v22, g[2]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, a17);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v23, g[1]);
+      const double v19 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, v15)) : 0.0;
+      const double v20 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[3])) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v20, g[0]);
+      const double v21 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v19)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[2], v21, g[1], sink);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * v9;
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a17)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v23, g[1]);
     } else {
       (void)g;
     }
@@ -222,8 +225,9 @@ struct inv_gamma_lpdf_family {
     pre[4] = v15;
   }
   template <bool kGrad>
-  static double v3(const double* x, const double* pre, double* g) {
+  static double v3(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v11 = (x[1]) * (v9) + (pre[1]);
     const double v17 = (pre[3]) * (pre[4]) + (v11);
@@ -231,16 +235,16 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)2, a17, pre[4]);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, pre[3]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[4], v20, g[0]);
-      const double v21 = ir::unary_value((ir::UnaryOp)0, 0u, v19);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[2], v21, g[1], sink);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * v9;
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v22, g[2]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, a17);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v23, g[1]);
+      const double v19 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[4])) : 0.0;
+      const double v20 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[3])) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[4], v20, g[0]);
+      const double v21 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v19)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[2], v21, g[1], sink);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * v9;
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a17)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v23, g[1]);
     } else {
       (void)g;
     }
@@ -253,8 +257,9 @@ struct inv_gamma_lpdf_family {
     pre[0] = v9;
   }
   template <bool kGrad>
-  static double v4(const double* x, const double* pre, double* g) {
+  static double v4(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
     const double v8 = ir::unary_value((ir::UnaryOp)0, 0u, v7);
     const double v11 = (x[1]) * (pre[0]) + (v8);
@@ -266,16 +271,16 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)2, a17, v15);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, v14);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v20, g[0]);
-      const double v21 = ir::unary_value((ir::UnaryOp)0, 0u, v19);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v21, g[1], sink);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * pre[0];
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v22, g[2]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, a17);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v23, g[1]);
+      const double v19 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, v15)) : 0.0;
+      const double v20 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, v14)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v20, g[0]);
+      const double v21 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v19)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v21, g[1], sink);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * pre[0];
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a17)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v23, g[1]);
     } else {
       (void)g;
     }
@@ -290,8 +295,9 @@ struct inv_gamma_lpdf_family {
     pre[1] = v15;
   }
   template <bool kGrad>
-  static double v5(const double* x, const double* pre, double* g) {
+  static double v5(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
     const double v8 = ir::unary_value((ir::UnaryOp)0, 0u, v7);
     const double v11 = (x[1]) * (pre[0]) + (v8);
@@ -302,16 +308,16 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)2, a17, pre[1]);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, v14);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[1], v20, g[0]);
-      const double v21 = ir::unary_value((ir::UnaryOp)0, 0u, v19);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v21, g[1], sink);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * pre[0];
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v22, g[2]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, a17);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v23, g[1]);
+      const double v19 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[1])) : 0.0;
+      const double v20 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, v14)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[1], v20, g[0]);
+      const double v21 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v19)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v21, g[1], sink);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * pre[0];
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a17)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v23, g[1]);
     } else {
       (void)g;
     }
@@ -334,24 +340,25 @@ struct inv_gamma_lpdf_family {
     pre[5] = v14;
   }
   template <bool kGrad>
-  static double v6(const double* x, const double* pre, double* g) {
+  static double v6(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v15 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
     const double v17 = (pre[5]) * (v15) + (pre[3]);
     if constexpr (kGrad) {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)2, a17, v15);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, pre[5]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v20, g[0]);
-      const double v21 = ir::unary_value((ir::UnaryOp)0, 0u, v19);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[4], v21, g[1], sink);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * pre[2];
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[2], v22, g[2]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, a17);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v23, g[1]);
+      const double v19 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, v15)) : 0.0;
+      const double v20 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[5])) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v20, g[0]);
+      const double v21 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v19)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[4], v21, g[1], sink);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * pre[2];
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[2], v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a17)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v23, g[1]);
     } else {
       (void)g;
     }
@@ -359,8 +366,9 @@ struct inv_gamma_lpdf_family {
   }
   // inv_gamma_element_10, every op per element
   template <bool kGrad>
-  static double v7(const double* x, const double* pre, double* g) {
+  static double v7(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v9 = ir::unary_value((ir::UnaryOp)0, 0u, x[2]);
     const double v10 = ir::binary_value((ir::BinaryOp)3, v9, x[0]);
@@ -369,12 +377,12 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a11 = 0.0;
       a11 += 1.0;
-      const double v13 = ir::binary_value((ir::BinaryOp)2, a11, x[1]);
-      g[1] += a11 * v7;
-      const double v14 = ir::binary_value((ir::BinaryOp)3, a11, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v9, x[0], v10, a11, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v9, v14, g[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v7, v13, g[2]);
+      const double v13 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a11, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a11 * v7;
+      const double v14 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a11, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v9, x[0], v10, a11, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v9, v14, g[2]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v7, v13, g[2]);
     } else {
       (void)g;
     }
@@ -389,20 +397,21 @@ struct inv_gamma_lpdf_family {
     pre[1] = v9;
   }
   template <bool kGrad>
-  static double v8(const double* x, const double* pre, double* g) {
+  static double v8(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v10 = ir::binary_value((ir::BinaryOp)3, pre[1], x[0]);
     const double v11 = (x[1]) * (pre[0]) + (v10);
     if constexpr (kGrad) {
       double sink = 0.0;
       double a11 = 0.0;
       a11 += 1.0;
-      const double v13 = ir::binary_value((ir::BinaryOp)2, a11, x[1]);
-      g[1] += a11 * pre[0];
-      const double v14 = ir::binary_value((ir::BinaryOp)3, a11, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[1], x[0], v10, a11, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[1], v14, g[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v13, g[2]);
+      const double v13 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a11, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a11 * pre[0];
+      const double v14 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a11, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[1], x[0], v10, a11, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[1], v14, g[2]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v13, g[2]);
     } else {
       (void)g;
     }
@@ -419,19 +428,20 @@ struct inv_gamma_lpdf_family {
     pre[2] = v10;
   }
   template <bool kGrad>
-  static double v9(const double* x, const double* pre, double* g) {
+  static double v9(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v11 = (x[1]) * (pre[0]) + (pre[2]);
     if constexpr (kGrad) {
       double sink = 0.0;
       double a11 = 0.0;
       a11 += 1.0;
-      const double v13 = ir::binary_value((ir::BinaryOp)2, a11, x[1]);
-      g[1] += a11 * pre[0];
-      const double v14 = ir::binary_value((ir::BinaryOp)3, a11, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[1], x[0], pre[2], a11, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[1], v14, g[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v13, g[2]);
+      const double v13 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a11, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a11 * pre[0];
+      const double v14 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a11, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[1], x[0], pre[2], a11, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[1], v14, g[2]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v13, g[2]);
     } else {
       (void)g;
     }
@@ -439,8 +449,9 @@ struct inv_gamma_lpdf_family {
   }
   // inv_gamma_element_12, every op per element
   template <bool kGrad>
-  static double v10(const double* x, const double* pre, double* g) {
+  static double v10(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v8 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
     const double v9 = ir::unary_value((ir::UnaryOp)0, 0u, v8);
     const double v10 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
@@ -451,14 +462,14 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a14 = 0.0;
       a14 += 1.0;
-      const double v16 = ir::binary_value((ir::BinaryOp)2, a14, v10);
-      const double v17 = ir::binary_value((ir::BinaryOp)2, a14, v9);
-      const double v18 = ir::binary_value((ir::BinaryOp)3, a14, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v12, x[0], v13, a14, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v12, v18, g[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v10, v17, g[0]);
-      const double v19 = ir::unary_value((ir::UnaryOp)0, 0u, v16);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v8, v19, g[1], sink);
+      const double v16 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a14, v10)) : 0.0;
+      const double v17 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a14, v9)) : 0.0;
+      const double v18 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a14, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v12, x[0], v13, a14, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v12, v18, g[2]);
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v10, v17, g[0]);
+      const double v19 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v16)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v8, v19, g[1], sink);
     } else {
       (void)g;
     }
@@ -471,8 +482,9 @@ struct inv_gamma_lpdf_family {
     pre[0] = v10;
   }
   template <bool kGrad>
-  static double v11(const double* x, const double* pre, double* g) {
+  static double v11(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v8 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
     const double v9 = ir::unary_value((ir::UnaryOp)0, 0u, v8);
     const double v12 = ir::unary_value((ir::UnaryOp)0, 0u, x[2]);
@@ -482,14 +494,14 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a14 = 0.0;
       a14 += 1.0;
-      const double v16 = ir::binary_value((ir::BinaryOp)2, a14, pre[0]);
-      const double v17 = ir::binary_value((ir::BinaryOp)2, a14, v9);
-      const double v18 = ir::binary_value((ir::BinaryOp)3, a14, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v12, x[0], v13, a14, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v12, v18, g[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[0], v17, g[0]);
-      const double v19 = ir::unary_value((ir::UnaryOp)0, 0u, v16);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v8, v19, g[1], sink);
+      const double v16 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a14, pre[0])) : 0.0;
+      const double v17 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a14, v9)) : 0.0;
+      const double v18 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a14, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v12, x[0], v13, a14, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v12, v18, g[2]);
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[0], v17, g[0]);
+      const double v19 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v16)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v8, v19, g[1], sink);
     } else {
       (void)g;
     }
@@ -504,8 +516,9 @@ struct inv_gamma_lpdf_family {
     pre[1] = v9;
   }
   template <bool kGrad>
-  static double v12(const double* x, const double* pre, double* g) {
+  static double v12(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v10 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
     const double v12 = ir::unary_value((ir::UnaryOp)0, 0u, x[2]);
     const double v13 = ir::binary_value((ir::BinaryOp)3, v12, x[0]);
@@ -514,14 +527,14 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a14 = 0.0;
       a14 += 1.0;
-      const double v16 = ir::binary_value((ir::BinaryOp)2, a14, v10);
-      const double v17 = ir::binary_value((ir::BinaryOp)2, a14, pre[1]);
-      const double v18 = ir::binary_value((ir::BinaryOp)3, a14, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v12, x[0], v13, a14, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v12, v18, g[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v10, v17, g[0]);
-      const double v19 = ir::unary_value((ir::UnaryOp)0, 0u, v16);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[0], v19, g[1], sink);
+      const double v16 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a14, v10)) : 0.0;
+      const double v17 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a14, pre[1])) : 0.0;
+      const double v18 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a14, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v12, x[0], v13, a14, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v12, v18, g[2]);
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v10, v17, g[0]);
+      const double v19 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v16)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[0], v19, g[1], sink);
     } else {
       (void)g;
     }
@@ -538,8 +551,9 @@ struct inv_gamma_lpdf_family {
     pre[2] = v10;
   }
   template <bool kGrad>
-  static double v13(const double* x, const double* pre, double* g) {
+  static double v13(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v12 = ir::unary_value((ir::UnaryOp)0, 0u, x[2]);
     const double v13 = ir::binary_value((ir::BinaryOp)3, v12, x[0]);
     const double v14 = (pre[1]) * (pre[2]) + (v13);
@@ -547,14 +561,14 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a14 = 0.0;
       a14 += 1.0;
-      const double v16 = ir::binary_value((ir::BinaryOp)2, a14, pre[2]);
-      const double v17 = ir::binary_value((ir::BinaryOp)2, a14, pre[1]);
-      const double v18 = ir::binary_value((ir::BinaryOp)3, a14, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v12, x[0], v13, a14, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v12, v18, g[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[2], v17, g[0]);
-      const double v19 = ir::unary_value((ir::UnaryOp)0, 0u, v16);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[0], v19, g[1], sink);
+      const double v16 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a14, pre[2])) : 0.0;
+      const double v17 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a14, pre[1])) : 0.0;
+      const double v18 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a14, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v12, x[0], v13, a14, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v12, v18, g[2]);
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[2], v17, g[0]);
+      const double v19 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v16)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[0], v19, g[1], sink);
     } else {
       (void)g;
     }
@@ -567,8 +581,9 @@ struct inv_gamma_lpdf_family {
     pre[0] = v12;
   }
   template <bool kGrad>
-  static double v14(const double* x, const double* pre, double* g) {
+  static double v14(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v8 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
     const double v9 = ir::unary_value((ir::UnaryOp)0, 0u, v8);
     const double v10 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
@@ -578,14 +593,14 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a14 = 0.0;
       a14 += 1.0;
-      const double v16 = ir::binary_value((ir::BinaryOp)2, a14, v10);
-      const double v17 = ir::binary_value((ir::BinaryOp)2, a14, v9);
-      const double v18 = ir::binary_value((ir::BinaryOp)3, a14, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[0], x[0], v13, a14, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[0], v18, g[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v10, v17, g[0]);
-      const double v19 = ir::unary_value((ir::UnaryOp)0, 0u, v16);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v8, v19, g[1], sink);
+      const double v16 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a14, v10)) : 0.0;
+      const double v17 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a14, v9)) : 0.0;
+      const double v18 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a14, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[0], x[0], v13, a14, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[0], v18, g[2]);
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v10, v17, g[0]);
+      const double v19 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v16)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v8, v19, g[1], sink);
     } else {
       (void)g;
     }
@@ -602,8 +617,9 @@ struct inv_gamma_lpdf_family {
     pre[2] = v13;
   }
   template <bool kGrad>
-  static double v15(const double* x, const double* pre, double* g) {
+  static double v15(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v8 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
     const double v9 = ir::unary_value((ir::UnaryOp)0, 0u, v8);
     const double v14 = (v9) * (pre[0]) + (pre[2]);
@@ -611,14 +627,14 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a14 = 0.0;
       a14 += 1.0;
-      const double v16 = ir::binary_value((ir::BinaryOp)2, a14, pre[0]);
-      const double v17 = ir::binary_value((ir::BinaryOp)2, a14, v9);
-      const double v18 = ir::binary_value((ir::BinaryOp)3, a14, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[1], x[0], pre[2], a14, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[1], v18, g[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[0], v17, g[0]);
-      const double v19 = ir::unary_value((ir::UnaryOp)0, 0u, v16);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v8, v19, g[1], sink);
+      const double v16 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a14, pre[0])) : 0.0;
+      const double v17 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a14, v9)) : 0.0;
+      const double v18 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a14, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[1], x[0], pre[2], a14, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[1], v18, g[2]);
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[0], v17, g[0]);
+      const double v19 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v16)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v8, v19, g[1], sink);
     } else {
       (void)g;
     }
@@ -635,8 +651,9 @@ struct inv_gamma_lpdf_family {
     pre[2] = v12;
   }
   template <bool kGrad>
-  static double v16(const double* x, const double* pre, double* g) {
+  static double v16(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v10 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
     const double v13 = ir::binary_value((ir::BinaryOp)3, pre[2], x[0]);
     const double v14 = (pre[1]) * (v10) + (v13);
@@ -644,14 +661,14 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a14 = 0.0;
       a14 += 1.0;
-      const double v16 = ir::binary_value((ir::BinaryOp)2, a14, v10);
-      const double v17 = ir::binary_value((ir::BinaryOp)2, a14, pre[1]);
-      const double v18 = ir::binary_value((ir::BinaryOp)3, a14, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[2], x[0], v13, a14, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[2], v18, g[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v10, v17, g[0]);
-      const double v19 = ir::unary_value((ir::UnaryOp)0, 0u, v16);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[0], v19, g[1], sink);
+      const double v16 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a14, v10)) : 0.0;
+      const double v17 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a14, pre[1])) : 0.0;
+      const double v18 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a14, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[2], x[0], v13, a14, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[2], v18, g[2]);
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v10, v17, g[0]);
+      const double v19 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v16)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[0], v19, g[1], sink);
     } else {
       (void)g;
     }
@@ -659,8 +676,9 @@ struct inv_gamma_lpdf_family {
   }
   // inv_gamma_element_14, every op per element
   template <bool kGrad>
-  static double v17(const double* x, const double* pre, double* g) {
+  static double v17(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v10 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
     const double v11 = ir::unary_value((ir::UnaryOp)0, 0u, v10);
@@ -674,17 +692,17 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)3, a17, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v15, x[0], v16, a17, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v15, v19, g[2]);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * v7;
-      const double v21 = ir::binary_value((ir::BinaryOp)2, a17, v12);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, v11);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v12, v22, g[0]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, v21);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v10, v23, g[1], sink);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v7, v20, g[2]);
+      const double v19 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a17, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v15, x[0], v16, a17, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v15, v19, g[2]);
+      const double v20 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * v7;
+      const double v21 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, v12)) : 0.0;
+      const double v22 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, v11)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v12, v22, g[0]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v21)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v10, v23, g[1], sink);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v7, v20, g[2]);
     } else {
       (void)g;
     }
@@ -697,8 +715,9 @@ struct inv_gamma_lpdf_family {
     pre[0] = v12;
   }
   template <bool kGrad>
-  static double v18(const double* x, const double* pre, double* g) {
+  static double v18(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v10 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
     const double v11 = ir::unary_value((ir::UnaryOp)0, 0u, v10);
@@ -711,17 +730,17 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)3, a17, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v15, x[0], v16, a17, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v15, v19, g[2]);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * v7;
-      const double v21 = ir::binary_value((ir::BinaryOp)2, a17, pre[0]);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, v11);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[0], v22, g[0]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, v21);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v10, v23, g[1], sink);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v7, v20, g[2]);
+      const double v19 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a17, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v15, x[0], v16, a17, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v15, v19, g[2]);
+      const double v20 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * v7;
+      const double v21 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[0])) : 0.0;
+      const double v22 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, v11)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[0], v22, g[0]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v21)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v10, v23, g[1], sink);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v7, v20, g[2]);
     } else {
       (void)g;
     }
@@ -736,8 +755,9 @@ struct inv_gamma_lpdf_family {
     pre[1] = v11;
   }
   template <bool kGrad>
-  static double v19(const double* x, const double* pre, double* g) {
+  static double v19(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v12 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
     const double v13 = ir::binary_value((ir::BinaryOp)2, pre[1], v12);
@@ -749,17 +769,17 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)3, a17, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v15, x[0], v16, a17, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v15, v19, g[2]);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * v7;
-      const double v21 = ir::binary_value((ir::BinaryOp)2, a17, v12);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, pre[1]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v12, v22, g[0]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, v21);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[0], v23, g[1], sink);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v7, v20, g[2]);
+      const double v19 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a17, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v15, x[0], v16, a17, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v15, v19, g[2]);
+      const double v20 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * v7;
+      const double v21 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, v12)) : 0.0;
+      const double v22 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[1])) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v12, v22, g[0]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v21)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[0], v23, g[1], sink);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v7, v20, g[2]);
     } else {
       (void)g;
     }
@@ -778,8 +798,9 @@ struct inv_gamma_lpdf_family {
     pre[3] = v13;
   }
   template <bool kGrad>
-  static double v20(const double* x, const double* pre, double* g) {
+  static double v20(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v14 = (x[1]) * (v7) + (pre[3]);
     const double v15 = ir::unary_value((ir::UnaryOp)0, 0u, x[2]);
@@ -789,17 +810,17 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)3, a17, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v15, x[0], v16, a17, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v15, v19, g[2]);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * v7;
-      const double v21 = ir::binary_value((ir::BinaryOp)2, a17, pre[2]);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, pre[1]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[2], v22, g[0]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, v21);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[0], v23, g[1], sink);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v7, v20, g[2]);
+      const double v19 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a17, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v15, x[0], v16, a17, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v15, v19, g[2]);
+      const double v20 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * v7;
+      const double v21 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[2])) : 0.0;
+      const double v22 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[1])) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[2], v22, g[0]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v21)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[0], v23, g[1], sink);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v7, v20, g[2]);
     } else {
       (void)g;
     }
@@ -814,8 +835,9 @@ struct inv_gamma_lpdf_family {
     pre[1] = v15;
   }
   template <bool kGrad>
-  static double v21(const double* x, const double* pre, double* g) {
+  static double v21(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v10 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
     const double v11 = ir::unary_value((ir::UnaryOp)0, 0u, v10);
     const double v12 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
@@ -827,17 +849,17 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)3, a17, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[1], x[0], v16, a17, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[1], v19, g[2]);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * pre[0];
-      const double v21 = ir::binary_value((ir::BinaryOp)2, a17, v12);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, v11);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v12, v22, g[0]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, v21);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v10, v23, g[1], sink);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v20, g[2]);
+      const double v19 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a17, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[1], x[0], v16, a17, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[1], v19, g[2]);
+      const double v20 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * pre[0];
+      const double v21 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, v12)) : 0.0;
+      const double v22 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, v11)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v12, v22, g[0]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v21)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v10, v23, g[1], sink);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v20, g[2]);
     } else {
       (void)g;
     }
@@ -856,8 +878,9 @@ struct inv_gamma_lpdf_family {
     pre[3] = v16;
   }
   template <bool kGrad>
-  static double v22(const double* x, const double* pre, double* g) {
+  static double v22(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v10 = ir::binary_value((ir::BinaryOp)0, x[1], 0x1.0000000000000p+0);
     const double v11 = ir::unary_value((ir::UnaryOp)0, 0u, v10);
     const double v13 = ir::binary_value((ir::BinaryOp)2, v11, pre[1]);
@@ -867,17 +890,17 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)3, a17, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[2], x[0], pre[3], a17, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[2], v19, g[2]);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * pre[0];
-      const double v21 = ir::binary_value((ir::BinaryOp)2, a17, pre[1]);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, v11);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[1], v22, g[0]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, v21);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v10, v23, g[1], sink);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v20, g[2]);
+      const double v19 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a17, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[2], x[0], pre[3], a17, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[2], v19, g[2]);
+      const double v20 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * pre[0];
+      const double v21 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[1])) : 0.0;
+      const double v22 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, v11)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[1], v22, g[0]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v21)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v10, v23, g[1], sink);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v20, g[2]);
     } else {
       (void)g;
     }
@@ -896,8 +919,9 @@ struct inv_gamma_lpdf_family {
     pre[3] = v15;
   }
   template <bool kGrad>
-  static double v23(const double* x, const double* pre, double* g) {
+  static double v23(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v12 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
     const double v13 = ir::binary_value((ir::BinaryOp)2, pre[2], v12);
     const double v14 = (x[1]) * (pre[0]) + (v13);
@@ -907,17 +931,17 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a17 = 0.0;
       a17 += 1.0;
-      const double v19 = ir::binary_value((ir::BinaryOp)3, a17, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[3], x[0], v16, a17, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[3], v19, g[2]);
-      const double v20 = ir::binary_value((ir::BinaryOp)2, a17, x[1]);
-      g[1] += a17 * pre[0];
-      const double v21 = ir::binary_value((ir::BinaryOp)2, a17, v12);
-      const double v22 = ir::binary_value((ir::BinaryOp)2, a17, pre[2]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v12, v22, g[0]);
-      const double v23 = ir::unary_value((ir::UnaryOp)0, 0u, v21);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[1], v23, g[1], sink);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v20, g[2]);
+      const double v19 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a17, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[3], x[0], v16, a17, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[3], v19, g[2]);
+      const double v20 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a17, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a17 * pre[0];
+      const double v21 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a17, v12)) : 0.0;
+      const double v22 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a17, pre[2])) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v12, v22, g[0]);
+      const double v23 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v21)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[1], v23, g[1], sink);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v20, g[2]);
     } else {
       (void)g;
     }
@@ -925,8 +949,9 @@ struct inv_gamma_lpdf_family {
   }
   // inv_gamma_element_15, every op per element
   template <bool kGrad>
-  static double v24(const double* x, const double* pre, double* g) {
+  static double v24(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
     const double v8 = ir::unary_value((ir::UnaryOp)0, 0u, v7);
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -942,19 +967,19 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a20 = 0.0;
       a20 += 1.0;
-      const double v22 = ir::binary_value((ir::BinaryOp)3, a20, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v18, x[0], v19, a20, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v18, v22, g[2]);
-      const double v23 = ir::binary_value((ir::BinaryOp)2, a20, v15);
-      const double v24 = ir::binary_value((ir::BinaryOp)2, a20, v14);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v24, g[0]);
-      const double v25 = ir::unary_value((ir::UnaryOp)0, 0u, v23);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v25, g[1], sink);
-      const double v26 = ir::binary_value((ir::BinaryOp)2, a20, x[1]);
-      g[1] += a20 * v9;
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v26, g[2]);
-      const double v27 = ir::unary_value((ir::UnaryOp)0, 0u, a20);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v27, g[1]);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a20, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v18, x[0], v19, a20, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v18, v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a20, v15)) : 0.0;
+      const double v24 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a20, v14)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v24, g[0]);
+      const double v25 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v23)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v25, g[1], sink);
+      const double v26 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a20, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a20 * v9;
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v26, g[2]);
+      const double v27 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a20)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v27, g[1]);
     } else {
       (void)g;
     }
@@ -967,8 +992,9 @@ struct inv_gamma_lpdf_family {
     pre[0] = v15;
   }
   template <bool kGrad>
-  static double v25(const double* x, const double* pre, double* g) {
+  static double v25(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
     const double v8 = ir::unary_value((ir::UnaryOp)0, 0u, v7);
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
@@ -983,19 +1009,19 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a20 = 0.0;
       a20 += 1.0;
-      const double v22 = ir::binary_value((ir::BinaryOp)3, a20, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v18, x[0], v19, a20, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v18, v22, g[2]);
-      const double v23 = ir::binary_value((ir::BinaryOp)2, a20, pre[0]);
-      const double v24 = ir::binary_value((ir::BinaryOp)2, a20, v14);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[0], v24, g[0]);
-      const double v25 = ir::unary_value((ir::UnaryOp)0, 0u, v23);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v25, g[1], sink);
-      const double v26 = ir::binary_value((ir::BinaryOp)2, a20, x[1]);
-      g[1] += a20 * v9;
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v26, g[2]);
-      const double v27 = ir::unary_value((ir::UnaryOp)0, 0u, a20);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v27, g[1]);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a20, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v18, x[0], v19, a20, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v18, v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a20, pre[0])) : 0.0;
+      const double v24 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a20, v14)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[0], v24, g[0]);
+      const double v25 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v23)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v25, g[1], sink);
+      const double v26 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a20, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a20 * v9;
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v26, g[2]);
+      const double v27 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a20)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v27, g[1]);
     } else {
       (void)g;
     }
@@ -1014,8 +1040,9 @@ struct inv_gamma_lpdf_family {
     pre[3] = v14;
   }
   template <bool kGrad>
-  static double v26(const double* x, const double* pre, double* g) {
+  static double v26(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v11 = (x[1]) * (v9) + (pre[1]);
     const double v15 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
@@ -1027,19 +1054,19 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a20 = 0.0;
       a20 += 1.0;
-      const double v22 = ir::binary_value((ir::BinaryOp)3, a20, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v18, x[0], v19, a20, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v18, v22, g[2]);
-      const double v23 = ir::binary_value((ir::BinaryOp)2, a20, v15);
-      const double v24 = ir::binary_value((ir::BinaryOp)2, a20, pre[3]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v24, g[0]);
-      const double v25 = ir::unary_value((ir::UnaryOp)0, 0u, v23);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[2], v25, g[1], sink);
-      const double v26 = ir::binary_value((ir::BinaryOp)2, a20, x[1]);
-      g[1] += a20 * v9;
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v26, g[2]);
-      const double v27 = ir::unary_value((ir::UnaryOp)0, 0u, a20);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v27, g[1]);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a20, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v18, x[0], v19, a20, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v18, v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a20, v15)) : 0.0;
+      const double v24 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a20, pre[3])) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v24, g[0]);
+      const double v25 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v23)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[2], v25, g[1], sink);
+      const double v26 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a20, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a20 * v9;
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v26, g[2]);
+      const double v27 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a20)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v27, g[1]);
     } else {
       (void)g;
     }
@@ -1060,8 +1087,9 @@ struct inv_gamma_lpdf_family {
     pre[4] = v15;
   }
   template <bool kGrad>
-  static double v27(const double* x, const double* pre, double* g) {
+  static double v27(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v9 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v11 = (x[1]) * (v9) + (pre[1]);
     const double v17 = (pre[3]) * (pre[4]) + (v11);
@@ -1072,19 +1100,19 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a20 = 0.0;
       a20 += 1.0;
-      const double v22 = ir::binary_value((ir::BinaryOp)3, a20, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, v18, x[0], v19, a20, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v18, v22, g[2]);
-      const double v23 = ir::binary_value((ir::BinaryOp)2, a20, pre[4]);
-      const double v24 = ir::binary_value((ir::BinaryOp)2, a20, pre[3]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[4], v24, g[0]);
-      const double v25 = ir::unary_value((ir::UnaryOp)0, 0u, v23);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[2], v25, g[1], sink);
-      const double v26 = ir::binary_value((ir::BinaryOp)2, a20, x[1]);
-      g[1] += a20 * v9;
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v26, g[2]);
-      const double v27 = ir::unary_value((ir::UnaryOp)0, 0u, a20);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v27, g[1]);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a20, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, v18, x[0], v19, a20, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], v18, v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a20, pre[4])) : 0.0;
+      const double v24 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a20, pre[3])) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[4], v24, g[0]);
+      const double v25 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v23)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[2], v25, g[1], sink);
+      const double v26 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a20, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a20 * v9;
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], v9, v26, g[2]);
+      const double v27 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a20)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v27, g[1]);
     } else {
       (void)g;
     }
@@ -1099,8 +1127,9 @@ struct inv_gamma_lpdf_family {
     pre[1] = v18;
   }
   template <bool kGrad>
-  static double v28(const double* x, const double* pre, double* g) {
+  static double v28(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
     const double v8 = ir::unary_value((ir::UnaryOp)0, 0u, v7);
     const double v11 = (x[1]) * (pre[0]) + (v8);
@@ -1114,19 +1143,19 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a20 = 0.0;
       a20 += 1.0;
-      const double v22 = ir::binary_value((ir::BinaryOp)3, a20, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[1], x[0], v19, a20, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[1], v22, g[2]);
-      const double v23 = ir::binary_value((ir::BinaryOp)2, a20, v15);
-      const double v24 = ir::binary_value((ir::BinaryOp)2, a20, v14);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v24, g[0]);
-      const double v25 = ir::unary_value((ir::UnaryOp)0, 0u, v23);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v25, g[1], sink);
-      const double v26 = ir::binary_value((ir::BinaryOp)2, a20, x[1]);
-      g[1] += a20 * pre[0];
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v26, g[2]);
-      const double v27 = ir::unary_value((ir::UnaryOp)0, 0u, a20);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v27, g[1]);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a20, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[1], x[0], v19, a20, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[1], v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a20, v15)) : 0.0;
+      const double v24 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a20, v14)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v24, g[0]);
+      const double v25 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v23)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v25, g[1], sink);
+      const double v26 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a20, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a20 * pre[0];
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v26, g[2]);
+      const double v27 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a20)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v27, g[1]);
     } else {
       (void)g;
     }
@@ -1145,8 +1174,9 @@ struct inv_gamma_lpdf_family {
     pre[3] = v19;
   }
   template <bool kGrad>
-  static double v29(const double* x, const double* pre, double* g) {
+  static double v29(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v7 = ir::unary_value((ir::UnaryOp)31, 360u, x[1]);
     const double v8 = ir::unary_value((ir::UnaryOp)0, 0u, v7);
     const double v11 = (x[1]) * (pre[0]) + (v8);
@@ -1158,19 +1188,19 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a20 = 0.0;
       a20 += 1.0;
-      const double v22 = ir::binary_value((ir::BinaryOp)3, a20, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[2], x[0], pre[3], a20, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[2], v22, g[2]);
-      const double v23 = ir::binary_value((ir::BinaryOp)2, a20, pre[1]);
-      const double v24 = ir::binary_value((ir::BinaryOp)2, a20, v14);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[1], v24, g[0]);
-      const double v25 = ir::unary_value((ir::UnaryOp)0, 0u, v23);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v25, g[1], sink);
-      const double v26 = ir::binary_value((ir::BinaryOp)2, a20, x[1]);
-      g[1] += a20 * pre[0];
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v26, g[2]);
-      const double v27 = ir::unary_value((ir::UnaryOp)0, 0u, a20);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v27, g[1]);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a20, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[2], x[0], pre[3], a20, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[2], v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a20, pre[1])) : 0.0;
+      const double v24 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a20, v14)) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], pre[1], v24, g[0]);
+      const double v25 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v23)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, v13, v25, g[1], sink);
+      const double v26 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a20, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a20 * pre[0];
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[0], v26, g[2]);
+      const double v27 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a20)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], v7, v27, g[1]);
     } else {
       (void)g;
     }
@@ -1195,8 +1225,9 @@ struct inv_gamma_lpdf_family {
     pre[6] = v18;
   }
   template <bool kGrad>
-  static double v30(const double* x, const double* pre, double* g) {
+  static double v30(const double* x, const double* pre, double* g, unsigned act) {
     (void)pre;
+    (void)act;
     const double v15 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
     const double v17 = (pre[5]) * (v15) + (pre[3]);
     const double v19 = ir::binary_value((ir::BinaryOp)3, pre[6], x[0]);
@@ -1205,19 +1236,19 @@ struct inv_gamma_lpdf_family {
       double sink = 0.0;
       double a20 = 0.0;
       a20 += 1.0;
-      const double v22 = ir::binary_value((ir::BinaryOp)3, a20, x[0]);
-      ir::binary_pullback((ir::BinaryOp)3, 0, pre[6], x[0], v19, a20, sink, g[0]);
-      ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[6], v22, g[2]);
-      const double v23 = ir::binary_value((ir::BinaryOp)2, a20, v15);
-      const double v24 = ir::binary_value((ir::BinaryOp)2, a20, pre[5]);
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v24, g[0]);
-      const double v25 = ir::unary_value((ir::UnaryOp)0, 0u, v23);
-      ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[4], v25, g[1], sink);
-      const double v26 = ir::binary_value((ir::BinaryOp)2, a20, x[1]);
-      g[1] += a20 * pre[2];
-      ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[2], v26, g[2]);
-      const double v27 = ir::unary_value((ir::UnaryOp)0, 0u, a20);
-      ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v27, g[1]);
+      const double v22 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)3, a20, x[0])) : 0.0;
+      if (act & 0x1u) ir::binary_pullback((ir::BinaryOp)3, 0, pre[6], x[0], v19, a20, sink, g[0]);
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)0, 0u, x[2], pre[6], v22, g[2]);
+      const double v23 = (act & 0x2u) ? (ir::binary_value((ir::BinaryOp)2, a20, v15)) : 0.0;
+      const double v24 = (act & 0x1u) ? (ir::binary_value((ir::BinaryOp)2, a20, pre[5])) : 0.0;
+      if (act & 0x1u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[0], v15, v24, g[0]);
+      const double v25 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, v23)) : 0.0;
+      if (act & 0x2u) ir::binary_pullback((ir::BinaryOp)0, 0, x[1], 0x1.0000000000000p+0, pre[4], v25, g[1], sink);
+      const double v26 = (act & 0x4u) ? (ir::binary_value((ir::BinaryOp)2, a20, x[1])) : 0.0;
+      if (act & 0x2u) g[1] += a20 * pre[2];
+      if (act & 0x4u) ir::unary_pullback((ir::UnaryOp)2, 0u, x[2], pre[2], v26, g[2]);
+      const double v27 = (act & 0x2u) ? (ir::unary_value((ir::UnaryOp)0, 0u, a20)) : 0.0;
+      if (act & 0x2u) ir::unary_pullback((ir::UnaryOp)31, 360u, x[1], pre[0], v27, g[1]);
     } else {
       (void)g;
     }
@@ -1311,73 +1342,74 @@ struct inv_gamma_lpdf_family {
     (void)x;
     (void)pre;
   }
-  // The kept terms of one element at x, partials added into g.
+  // The kept terms of one element at x, the partials of the autodiff
+  // arguments (bits of act) added into g.
   template <bool kGrad>
   static double element(unsigned v, const double* x, const double* pre,
-                        double* g) {
+                        double* g, unsigned act) {
     switch (v) {
       case 0u:
-        return v0<kGrad>(x, pre, g);
+        return v0<kGrad>(x, pre, g, act);
       case 1u:
-        return v1<kGrad>(x, pre, g);
+        return v1<kGrad>(x, pre, g, act);
       case 2u:
-        return v2<kGrad>(x, pre, g);
+        return v2<kGrad>(x, pre, g, act);
       case 3u:
-        return v3<kGrad>(x, pre, g);
+        return v3<kGrad>(x, pre, g, act);
       case 4u:
-        return v4<kGrad>(x, pre, g);
+        return v4<kGrad>(x, pre, g, act);
       case 5u:
-        return v5<kGrad>(x, pre, g);
+        return v5<kGrad>(x, pre, g, act);
       case 6u:
-        return v6<kGrad>(x, pre, g);
+        return v6<kGrad>(x, pre, g, act);
       case 7u:
-        return v7<kGrad>(x, pre, g);
+        return v7<kGrad>(x, pre, g, act);
       case 8u:
-        return v8<kGrad>(x, pre, g);
+        return v8<kGrad>(x, pre, g, act);
       case 9u:
-        return v9<kGrad>(x, pre, g);
+        return v9<kGrad>(x, pre, g, act);
       case 10u:
-        return v10<kGrad>(x, pre, g);
+        return v10<kGrad>(x, pre, g, act);
       case 11u:
-        return v11<kGrad>(x, pre, g);
+        return v11<kGrad>(x, pre, g, act);
       case 12u:
-        return v12<kGrad>(x, pre, g);
+        return v12<kGrad>(x, pre, g, act);
       case 13u:
-        return v13<kGrad>(x, pre, g);
+        return v13<kGrad>(x, pre, g, act);
       case 14u:
-        return v14<kGrad>(x, pre, g);
+        return v14<kGrad>(x, pre, g, act);
       case 15u:
-        return v15<kGrad>(x, pre, g);
+        return v15<kGrad>(x, pre, g, act);
       case 16u:
-        return v16<kGrad>(x, pre, g);
+        return v16<kGrad>(x, pre, g, act);
       case 17u:
-        return v17<kGrad>(x, pre, g);
+        return v17<kGrad>(x, pre, g, act);
       case 18u:
-        return v18<kGrad>(x, pre, g);
+        return v18<kGrad>(x, pre, g, act);
       case 19u:
-        return v19<kGrad>(x, pre, g);
+        return v19<kGrad>(x, pre, g, act);
       case 20u:
-        return v20<kGrad>(x, pre, g);
+        return v20<kGrad>(x, pre, g, act);
       case 21u:
-        return v21<kGrad>(x, pre, g);
+        return v21<kGrad>(x, pre, g, act);
       case 22u:
-        return v22<kGrad>(x, pre, g);
+        return v22<kGrad>(x, pre, g, act);
       case 23u:
-        return v23<kGrad>(x, pre, g);
+        return v23<kGrad>(x, pre, g, act);
       case 24u:
-        return v24<kGrad>(x, pre, g);
+        return v24<kGrad>(x, pre, g, act);
       case 25u:
-        return v25<kGrad>(x, pre, g);
+        return v25<kGrad>(x, pre, g, act);
       case 26u:
-        return v26<kGrad>(x, pre, g);
+        return v26<kGrad>(x, pre, g, act);
       case 27u:
-        return v27<kGrad>(x, pre, g);
+        return v27<kGrad>(x, pre, g, act);
       case 28u:
-        return v28<kGrad>(x, pre, g);
+        return v28<kGrad>(x, pre, g, act);
       case 29u:
-        return v29<kGrad>(x, pre, g);
+        return v29<kGrad>(x, pre, g, act);
       case 30u:
-        return v30<kGrad>(x, pre, g);
+        return v30<kGrad>(x, pre, g, act);
     }
     return 0.0;
   }

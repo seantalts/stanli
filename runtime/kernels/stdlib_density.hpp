@@ -167,8 +167,8 @@ void density_fwd(KernelCtx& ctx) {
   const auto element = [&]() {
     std::fill(g, g + K, 0.0);
     if (keep == 0) return 0.0;
-    return grad ? F::template element<true>(variant, x, pre, g)
-                : F::template element<false>(variant, x, pre, g);
+    return grad ? F::template element<true>(variant, x, pre, g, mode.active)
+                : F::template element<false>(variant, x, pre, g, mode.active);
   };
   constexpr double kNegInf = -std::numeric_limits<double>::infinity();
   if (mode.elementwise) {

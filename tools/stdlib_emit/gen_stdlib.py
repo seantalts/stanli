@@ -511,6 +511,15 @@ def emit_variant(fam, el, vid, hoist, L):
         decl.add(i)
         return f"a{i}"
     T = lambda i: cell(reads[i]) if i in reads else V(i)
+    # Per pullback line: the cells and values it writes and reads, to find
+    # the arguments that it feeds (see `reach` below).
+    meta = []
+    vals = set()
+
+    def note(op, writes_cells, writes_val=None):
+        rc = {reads[i] for i in op["ins"] if i in reads}
+        rv = {i for i in op["ins"] if i in vals}
+        meta.append((set(writes_cells), writes_val, rc, rv))
     for op in el["bwd"]:
         k, ins, sub = op["kind"], op["ins"], op["sub"]
         if k == "AdjRead":
@@ -522,39 +531,71 @@ def emit_variant(fam, el, vid, hoist, L):
         line = value_op(op, T)
         if line is not None:
             grad.append(line)
+            vals.add(op["outs"][0])
+            note(op, (), op["outs"][0])
             continue
         if k != "AdjAccum":
             die(f"{el['name']}: unsupported pullback op {k}")
         if sub == 7:                          # Lp: the seed
             grad.append(f"{cell(ins[0])} += 1.0;")
+            note(op, [ins[0]])
         elif sub == 2:                        # Index into the parameters
             # The element's cell already is g[k]: the pullback added to it.
             if reads.get(ins[1]) not in el["argat"]:
                 k_ = int(prog["pool"][el["consts"][ins[2]]])
                 grad.append(f"g[{k_}] += {T(ins[1])};")
+                note(op, [("arg", k_)])
         elif sub == 9:                        # UnaryRule (dst, x, y, seed)
             dst, x, y, seed = ins
             grad.append(f"ir::unary_pullback((ir::UnaryOp){op['aux'] & 0xFFFF}, "
                         f"{op['aux'] >> 16}u, {V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
+            note(op, [dst])
         elif sub == 10:                       # BinaryRule (da, db, a, b, y, seed)
             da, db, a, b, y, seed = ins
             ca = cell(da) if (op["aux"] >> 16) & 1 else "sink"
             cb = cell(db) if (op["aux"] >> 17) & 1 else "sink"
             grad.append(f"ir::binary_pullback((ir::BinaryOp){op['aux'] & 0xFFFF}, "
                         f"{op['law']}, {V(a)}, {V(b)}, {V(y)}, {T(seed)}, {ca}, {cb});")
+            note(op, [c for c, bit in ((da, 16), (db, 17)) if (op["aux"] >> bit) & 1])
         elif sub == 11:                       # TernaryRule, Fma
             da, db, dc, a, b, c, y, seed = ins
             aux = op["aux"]
             s = "-=" if aux & (1 << 19) else "+="
             t = T(seed)
-            if (aux >> 16) & 1:
-                grad.append(f"{cell(da)} {s} {t} * {V(b)};")
-            if (aux >> 17) & 1:
-                grad.append(f"{cell(db)} {s} {t} * {V(a)};")
-            if (aux >> 18) & 1:
-                grad.append(f"{cell(dc)} {'-=' if aux & (1 << 20) else '+='} {t};")
+            for d_, bit, line in ((da, 16, f"{cell(da)} {s} {t} * {V(b)};"),
+                                  (db, 17, f"{cell(db)} {s} {t} * {V(a)};"),
+                                  (dc, 18, f"{cell(dc)} {'-=' if aux & (1 << 20) else '+='} {t};")):
+                if (aux >> bit) & 1:
+                    grad.append(line)
+                    note(op, [d_])
         else:
             die(f"{el['name']}: unsupported AdjAccum mode {sub}")
+    # The arguments that each line's result flows to, from the last line
+    # back. A line runs only when one of them is autodiff (`act`); the
+    # partials of autodiff arguments are computed as before.
+    full = (1 << len(args)) - 1
+    reach_cell, reach_val, guarded = {}, {}, []
+    for line, (wc, wv, rc, rv) in reversed(list(zip(grad, meta))):
+        r = reach_val.get(wv, 0) if wv is not None else 0
+        for c in wc:
+            if isinstance(c, tuple):
+                r |= 1 << c[1]
+            elif c in el["argat"]:
+                r |= 1 << el["argat"][c]
+            else:
+                r |= reach_cell.get(c, 0)
+        for c in rc:
+            reach_cell[c] = reach_cell.get(c, 0) | r
+        for v in rv:
+            reach_val[v] = reach_val.get(v, 0) | r
+        if r == 0:
+            continue
+        if r != full:
+            m = re.match(r'const double (v\d+) = (.*);$', line)
+            line = (f"const double {m.group(1)} = (act & {hex(r)}u) ? ({m.group(2)}) : 0.0;"
+                    if m else f"if (act & {hex(r)}u) {line}")
+        guarded.append(line)
+    grad = list(reversed(guarded))
     fn = f"v{vid}"
     if pre_slots:
         L.append("  template <bool kGrad>")
@@ -568,14 +609,16 @@ def emit_variant(fam, el, vid, hoist, L):
             L.append("    }")
         L.append("  }")
     L.append("  template <bool kGrad>")
-    L.append(f"  static double {fn}(const double* x, const double* pre, double* g) {{")
+    L.append(f"  static double {fn}(const double* x, const double* pre, double* g, unsigned act) {{")
     L.append("    (void)pre;")
+    L.append("    (void)act;")
     L += ["    " + b for b in body]
     L.append("    if constexpr (kGrad) {")
     if any("sink" in g_ for g_ in grad):
         L.append("      double sink = 0.0;")
     for i in sorted(decl):
-        L.append(f"      double a{i} = 0.0;")
+        if any(re.search(rf'\ba{i}\b', g_) for g_ in grad):
+            L.append(f"      double a{i} = 0.0;")
     L += ["      " + g_ for g_ in grad]
     L.append("    } else {")
     L.append("      (void)g;")
@@ -677,14 +720,15 @@ def emit_family(fam, env):
     L.append("    (void)x;")
     L.append("    (void)pre;")
     L.append("  }")
-    L.append("  // The kept terms of one element at x, partials added into g.")
+    L.append("  // The kept terms of one element at x, the partials of the autodiff")
+    L.append("  // arguments (bits of act) added into g.")
     L.append("  template <bool kGrad>")
     L.append("  static double element(unsigned v, const double* x, const double* pre,")
-    L.append("                        double* g) {")
+    L.append("                        double* g, unsigned act) {")
     L.append("    switch (v) {")
     for vid in variants.values():
         L.append(f"      case {vid}u:")
-        L.append(f"        return v{vid}<kGrad>(x, pre, g);")
+        L.append(f"        return v{vid}<kGrad>(x, pre, g, act);")
     L.append("    }")
     L.append("    return 0.0;")
     L.append("  }")
