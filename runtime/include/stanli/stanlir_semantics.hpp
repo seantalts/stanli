@@ -25,6 +25,17 @@ namespace ir {
 
 // Table rows of STANLI_SCALAR_UNARY_LIST (stanlir_interp.cpp).
 double table_value(uint32_t opcode, double x);
+// table_value and table_pullback for an opcode known at compile time (the
+// emitted kernels of runtime/stdlib): the same row, inlined.
+template <uint32_t code>
+inline double table_value_of(double x) {
+  return UnaryRule<code>::value(x);
+}
+template <uint32_t code>
+inline void table_pullback_of(double x, double y, double seed, double& acc) {
+  if (unary_has_pullback(UnaryRule<code>::topology, x))
+    acc += UnaryRule<code>::delta(x, y, seed);
+}
 void table_pullback(uint32_t opcode, double x, double y, double seed,
                     double& acc);
 

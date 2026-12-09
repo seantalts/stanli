@@ -47,6 +47,7 @@ OPL = re.compile(r'^(\s*)(.*?)=\s*(\w+)\.(\d+) law=(\d+) flags=(\d+) aux=(\d+)'
                  r'(?: \((OP_\w+)\))?(.*)$')
 REGION = re.compile(r'^(\s*)region \d+ args(.*)$')
 CMP = ["<", "<=", ">", ">=", "==", "!="]
+TABLE = 31          # UnaryOp::Table
 MSG_ERROR = ["Domain", "Runtime", "InvalidArgument", "OutOfRange"]
 
 
@@ -278,6 +279,9 @@ class Code:
 def value_op(op, V):
     """The C++ of a pure op of values, or None."""
     k, ins, o = op["kind"], op["ins"], (op["outs"][0] if op["outs"] else None)
+    if k == "Unary" and op["sub"] == TABLE:
+        # A row of the scalar unary table, its opcode known here: inlined.
+        return f"const double v{o} = ir::table_value_of<{op['aux']}u>({V(ins[0])});"
     if k == "Unary":
         return (f"const double v{o} = ir::unary_value((ir::UnaryOp){op['sub']}, "
                 f"{op['aux']}u, {V(ins[0])});")
@@ -547,7 +551,11 @@ def emit_variant(fam, el, vid, hoist, L):
                 note(op, [("arg", k_)])
         elif sub == 9:                        # UnaryRule (dst, x, y, seed)
             dst, x, y, seed = ins
-            grad.append(f"ir::unary_pullback((ir::UnaryOp){op['aux'] & 0xFFFF}, "
+            if (op["aux"] & 0xFFFF) == TABLE:
+                grad.append(f"ir::table_pullback_of<{op['aux'] >> 16}u>("
+                            f"{V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
+            else:
+                grad.append(f"ir::unary_pullback((ir::UnaryOp){op['aux'] & 0xFFFF}, "
                         f"{op['aux'] >> 16}u, {V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
             note(op, [dst])
         elif sub == 10:                       # BinaryRule (da, db, a, b, y, seed)

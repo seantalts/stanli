@@ -165,6 +165,7 @@ struct UnaryRule;
   template <>                                                                \
   struct UnaryRule<code> {                                                   \
     static constexpr UnaryTopology topology = TOPOLOGY;                      \
+    static double value(double x) { return (VAL); }                          \
     static double delta(double x, double y, double seed) { return (DELTA); } \
   };
 STANLI_SCALAR_UNARY_LIST(STANLI_DEFINE_UNARY_RULE)
