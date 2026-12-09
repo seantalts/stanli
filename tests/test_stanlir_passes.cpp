@@ -2211,6 +2211,12 @@ int count_kernel(const Prog& p, uint16_t opcode, int* elementwise = nullptr) {
   return n;
 }
 
+// Table rows with a domain on (0, 1) or the real line, so that the points
+// below exercise their values and pullbacks.
+constexpr uint16_t kTableRows[] = {
+    OP_LOG1P_EXP, OP_LOG_INV_LOGIT, OP_LOG1M_INV_LOGIT, OP_PHI,
+    OP_ERF,       OP_LOG1M_EXP,     OP_INV_CLOGLOG,     OP_ATAN};
+
 // Long Unary ops run as vector kernels where a kernel has the op's bits.
 void test_vectorize_unary_kernels() {
   const int n = 20;
@@ -2227,6 +2233,14 @@ void test_vectorize_unary_kernels() {
          {UnaryOp::Exp, UnaryOp::Tanh, UnaryOp::Sqrt, UnaryOp::Square,
           UnaryOp::Log1m, UnaryOp::Log, UnaryOp::InvLogit, UnaryOp::Logit})
       b.target_add(b.reduce(ReduceOp::Sum, mul(b, b.unary(op, x), wv)));
+    // Rows of the scalar unary table, as lowering writes them.
+    for (uint16_t row : kTableRows) {
+      Type t = p.m.type(x);
+      t.flags &= kStaticVar;
+      const ValueId y =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {x}, t, row);
+      b.target_add(b.reduce(ReduceOp::Sum, mul(b, y, wv)));
+    }
     // Too short for a kernel.
     b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, s)));
     return p;
@@ -2254,12 +2268,19 @@ void test_vectorize_unary_kernels() {
                    count(p, OpKind::Unary, op), 0);
     expect_count(tag + "short exp stays", count(p, OpKind::Unary, UnaryOp::Exp),
                  1);
-    // The vector inv_logit and logit kernels have other bits; the packet
-    // log, a last bit off libm on some arguments, outside Strict.
-    expect_count(tag + "inv_logit stays",
-                 count(p, OpKind::Unary, UnaryOp::InvLogit), 1);
-    expect_count(tag + "logit stays", count(p, OpKind::Unary, UnaryOp::Logit),
-                 1);
+    // inv_logit and logit take their kernels' exact variants, and every
+    // table row its own kernel, in every mode; the packet log outside Strict.
+    expect_count(tag + "no inv_logit unary",
+                 count(p, OpKind::Unary, UnaryOp::InvLogit), 0);
+    expect_count(tag + "no logit unary",
+                 count(p, OpKind::Unary, UnaryOp::Logit), 0);
+    expect_count(tag + "inv_logit kernel", count_kernel(p, OP_INV_LOGIT), 1);
+    expect_count(tag + "logit kernel", count_kernel(p, OP_LOGIT), 1);
+    expect_count(tag + "no table unary",
+                 count(p, OpKind::Unary, UnaryOp::Table), 0);
+    for (uint16_t row : kTableRows)
+      expect_count(tag + "table kernel " + std::to_string(row),
+                   count_kernel(p, row), 1);
     expect_count(tag + "log", count(p, OpKind::Unary, UnaryOp::Log),
                  mode == FpMode::Strict ? 1 : 0);
     expect_count(tag + "log kernel", count_kernel(p, OP_LOGV),
@@ -2274,8 +2295,78 @@ void test_vectorize_unary_kernels() {
   // A callback keeps its Unary ops.
   Prog cb = program(FunctionRole::Callback);
   pass_vectorize_for_interp(cb.m, cb.fn);
-  expect_count("callback keeps unary ops", count(cb, OpKind::Unary), 9);
+  expect_count("callback keeps unary ops", count(cb, OpKind::Unary),
+               9 + (int)std::size(kTableRows));
   expect_count("callback has no tanh kernel", count_kernel(cb, OP_TANHV), 0);
+}
+
+// Long log_sum_exp, log_diff_exp, multiply_log and log_mix ops, with full
+// and broadcast operands, run as one OP_SPECIAL_ELEMENTWISE call each, whose
+// values and pullbacks are the scalar rules' bits.
+void test_vectorize_special_kernels() {
+  const int n = 20;
+  const auto program = [&](FunctionRole role) {
+    Prog p;
+    Builder b(p.m);
+    p.fn = b.begin_function(role);
+    const ValueId x = b.param(Type::vec(n));
+    const ValueId y = b.param(Type::vec(n));
+    const ValueId th = b.param(Type::vec(n));
+    const ValueId s = b.param(Type::scalar());
+    const auto mix = [&](ValueId t, ValueId a, ValueId c) {
+      Type ty = Type::vec(n);
+      ty.flags = kStaticVar;
+      return b.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix, {t, a, c},
+                     ty);
+    };
+    std::vector<ValueId> terms = {
+        b.binary(BinaryOp::LogSumExp, x, y),
+        b.binary(BinaryOp::LogSumExp, s, y),
+        b.binary(BinaryOp::LogDiffExp, x, b.binary(BinaryOp::Sub, x, th)),
+        b.binary(BinaryOp::MultiplyLog, x, th),
+        mix(th, x, y),
+        mix(th, s, y),
+        // An operand twice: the op keeps its own pullback.
+        b.binary(BinaryOp::MultiplyLog, th, th),
+    };
+    for (ValueId v : terms) b.target_add(b.reduce(ReduceOp::Sum, v));
+    return p;
+  };
+  std::vector<std::vector<double>> pts(3);
+  for (int k = 0; k < 3 * n + 1; ++k) {
+    const int j = k % n;
+    const double xs = 0.37 * j - 2.1, ys = std::cos(0.9 * j) * 3.0,
+                 ts = 0.02 + 0.045 * j;
+    const double v = k < n ? xs : k < 2 * n ? ys : k < 3 * n ? ts : 0.7;
+    pts[0].push_back(v);
+    pts[1].push_back(k == 3 * n ? -40.0 : v);
+    // A theta above 1 makes log_mix throw.
+    pts[2].push_back(k == 2 * n + 4 ? 1.5 : v);
+  }
+  const Prog before = program(FunctionRole::LogProb);
+  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Strict ? "strict "
+                            : mode == FpMode::Fast ? "fast "
+                                                   : "default ";
+    Prog p = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(p.m, p.fn, o);
+    expect_count(tag + "special kernels",
+                 count_kernel(p, OP_SPECIAL_ELEMENTWISE), 6);
+    expect_count(tag + "only the shared-operand special stays",
+                 count(p, OpKind::Binary, BinaryOp::LogSumExp) +
+                     count(p, OpKind::Binary, BinaryOp::LogDiffExp) +
+                     count(p, OpKind::Binary, BinaryOp::MultiplyLog),
+                 1);
+    expect_count(tag + "no log_mix", count(p, OpKind::Ternary), 0);
+    check_parity(tag + "special kernels", before, p, pts);
+    check_parity(tag + "special kernels native", before, p, pts, 0.0, true);
+  }
+  Prog cb = program(FunctionRole::Callback);
+  pass_vectorize_for_interp(cb.m, cb.fn);
+  expect_count("callback keeps specials",
+               count_kernel(cb, OP_SPECIAL_ELEMENTWISE), 0);
 }
 
 // A loop of density terms over indexed elements, as `y[i] ~ normal(alpha[g[i]]
@@ -4067,6 +4158,7 @@ int main() {
       {"vectorize_active_scalar_order", test_vectorize_active_scalar_order},
       {"vectorize_scalar_kernels", test_vectorize_scalar_kernels},
       {"vectorize_unary_kernels", test_vectorize_unary_kernels},
+      {"vectorize_special_kernels", test_vectorize_special_kernels},
       {"vectorize_density_loops", test_vectorize_density_loops},
       {"vectorize_interleaved_store", test_vectorize_interleaved_store},
       {"vectorize_unrolled_inner_loop", test_vectorize_unrolled_inner_loop},

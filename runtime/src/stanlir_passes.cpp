@@ -29,6 +29,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/stanli_jit.h>
 #include <stanli/stanlir_passes.hpp>
 
 #include <algorithm>
@@ -5064,17 +5065,25 @@ constexpr int64_t kKnownLanesMax = int64_t{1} << 16;
 // throws as the Unary op does. OP_LOGV is Eigen's packet log, a last bit
 // off libm on some arguments: Default and Fast take it (the default tier
 // allows vectorized math), Strict keeps CmdStan's libm log. OP_INV_LOGIT and
-// OP_LOGIT compute other bits than the Unary ops (e / (1 + e) for a vector; a
-// pullback that divides by x * (1 - x)), so no mode takes them.
+// OP_LOGIT take their kUnaryScalarExact variants, which compute the Unary
+// op's value and pullback. A table row (UnaryOp::Table, the opcode in aux)
+// takes its own kernel, which the same STANLI_SCALAR_UNARY_LIST row generates.
 struct UnaryKernel {
   uint16_t opcode;
   uint8_t reads;
   bool may_throw;
+  uint8_t variant = 0;
 };
 
-bool unary_kernel(UnaryOp op, FpMode mode, UnaryKernel* k) {
+bool unary_kernel(const Op& op, FpMode mode, UnaryKernel* k) {
   constexpr uint8_t kIn = 0x01, kOut = 0x40;
-  switch (op) {
+  if ((UnaryOp)op.sub == UnaryOp::Table) {
+    if (!is_table_unary(op.aux)) return false;
+    *k = {(uint16_t)op.aux, kIn | kOut, false};
+    return true;
+  }
+  if (op.aux != 0) return false;
+  switch ((UnaryOp)op.sub) {
     case UnaryOp::Exp:
       *k = {OP_EXPV, kOut, false};
       return true;
@@ -5090,6 +5099,12 @@ bool unary_kernel(UnaryOp op, FpMode mode, UnaryKernel* k) {
     case UnaryOp::Log1m:
       *k = {OP_LOG1M, kIn, true};
       return true;
+    case UnaryOp::InvLogit:
+      *k = {OP_INV_LOGIT, kIn | kOut, false, kUnaryScalarExact};
+      return true;
+    case UnaryOp::Logit:
+      *k = {OP_LOGIT, kIn, false, kUnaryScalarExact};
+      return true;
     case UnaryOp::Log:
       if (mode == FpMode::Strict) return false;
       *k = {OP_LOGV, kIn, false};
@@ -5099,10 +5114,29 @@ bool unary_kernel(UnaryOp op, FpMode mode, UnaryKernel* k) {
   }
 }
 
+// The STANLI_JIT_SPECIAL_* id of a Binary or Ternary special, or -1.
+int special_id(const Op& op) {
+  if (op.kind == OpKind::Ternary)
+    return (TernaryOp)op.sub == TernaryOp::LogMix ? STANLI_JIT_SPECIAL_LOG_MIX
+                                                  : -1;
+  if (op.kind != OpKind::Binary) return -1;
+  switch ((BinaryOp)op.sub) {
+    case BinaryOp::LogSumExp:
+      return STANLI_JIT_SPECIAL_LOG_SUM_EXP;
+    case BinaryOp::LogDiffExp:
+      return STANLI_JIT_SPECIAL_LOG_DIFF_EXP;
+    case BinaryOp::MultiplyLog:
+      return STANLI_JIT_SPECIAL_MULTIPLY_LOG;
+    default:
+      return -1;
+  }
+}
+
 // Rewrites each Unary op on kUnaryKernelMinLen or more real elements that
-// unary_kernel maps into a call of the vector kernel, which keeps the op's
-// operands and results. A Callback function keeps its Unary ops: the exact
-// callback runner takes no kernel calls (exact_direct_callback).
+// unary_kernel maps into a call of the vector kernel, and each such Binary or
+// Ternary special (special_id) into one OP_SPECIAL_ELEMENTWISE call, which
+// keeps the op's operands and results. A Callback function keeps its ops:
+// the exact callback runner takes no kernel calls (exact_direct_callback).
 int vectorize_unary(Module& m, uint32_t fn_idx, FpMode mode) {
   if (m.functions[fn_idx].role == FunctionRole::Callback) return 0;
   vector<uint32_t> ops;
@@ -5111,20 +5145,42 @@ int vectorize_unary(Module& m, uint32_t fn_idx, FpMode mode) {
   int n = 0;
   for (uint32_t oi : ops) {
     const Op op = m.ops[oi];
-    if (op.kind != OpKind::Unary || op.n_in != 1 || op.n_out != 1 ||
-        op.aux != 0)
-      continue;
-    const ValueId x = m.in(op, 0), y = m.out(op, 0);
-    UnaryKernel k;
-    if (!f64(m, x) || !f64(m, y) || len(m, y) < kUnaryKernelMinLen ||
-        len(m, x) != len(m, y) || !unary_kernel((UnaryOp)op.sub, mode, &k))
-      continue;
+    if (op.n_out != 1) continue;
+    const ValueId y = m.out(op, 0);
+    if (!f64(m, y) || len(m, y) < kUnaryKernelMinLen) continue;
     KernelSite s;
-    if (!bind_kernel_site(k.opcode, 0, {len(m, x)}, len(m, y), {}, nullptr, &s))
+    const int id = special_id(op);
+    if (op.kind == OpKind::Unary && op.n_in == 1) {
+      const ValueId x = m.in(op, 0);
+      UnaryKernel k;
+      if (!f64(m, x) || len(m, x) != len(m, y) || !unary_kernel(op, mode, &k))
+        continue;
+      if (!bind_kernel_site(k.opcode, k.variant, {len(m, x)}, len(m, y), {},
+                            nullptr, &s))
+        continue;
+      s.may_throw = k.may_throw || (op.flags & kMayThrow);
+      s.primal_read_mask = k.reads;
+      s.adjoint_mask = 0x01;
+    } else if (id >= 0 && op.n_in == (op.kind == OpKind::Ternary ? 3 : 2)) {
+      vector<int64_t> lens;
+      bool ok = true;
+      for (int k = 0; k < op.n_in; ++k) {
+        const ValueId x = m.in(op, k);
+        ok = ok && f64(m, x) && (len(m, x) == 1 || len(m, x) == len(m, y));
+        // The kernel would add both partials of a value that two operands
+        // share to one cell in its own order; the op adds them otherwise.
+        for (int j = 0; j < k; ++j) ok = ok && m.in(op, j) != x;
+        lens.push_back(len(m, x));
+      }
+      if (!ok || !bind_kernel_site(OP_SPECIAL_ELEMENTWISE, 0, lens, len(m, y),
+                                   {id}, nullptr, &s))
+        continue;
+      s.may_throw = (op.flags & kMayThrow) != 0;
+      s.primal_read_mask = (uint8_t)(((1u << op.n_in) - 1u) | 0x40u);
+      s.adjoint_mask = (uint8_t)((1u << op.n_in) - 1u);
+    } else {
       continue;
-    s.may_throw = k.may_throw || (op.flags & kMayThrow);
-    s.primal_read_mask = k.reads;
-    s.adjoint_mask = 0x01;
+    }
     m.sites.push_back(std::move(s));
     Op& w = m.ops[oi];
     w.kind = OpKind::CallKernel;

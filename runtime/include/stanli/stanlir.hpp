@@ -492,6 +492,13 @@ double reduce_row_value(ReduceOp op, const double* x, int64_t n);
 void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
                          double t, double* c);
 
+// log1m, log_sum_exp, log_diff_exp, multiply_log and log_mix by
+// STANLI_JIT_SPECIAL_* id: the value, and the partials times t added to
+// adj[0..2], as the interpreter and generated code compute them.
+double special_value(uint32_t id, double a, double b, double c);
+void special_pullback(uint32_t id, double a, double b, double c, double y,
+                      double t, double* adj);
+
 // OP_DOT's forward value for a[0, n) and b[0, n) and its variant (0 or
 // kDotEigen); the kernel itself calls this function.
 double dot_value(const double* a, const double* b, int64_t n,
