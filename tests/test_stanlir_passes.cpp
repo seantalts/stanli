@@ -2585,7 +2585,7 @@ void test_vectorize_rating_scale_loops() {
         expect_count(tag + "no glm yet",
                      count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 0);
         // The rows call adds the rows' terms before the target does.
-        check_parity(tag + "rows", before, p, pts, 1e-13);
+        check_parity(tag + "rows", before, p, pts, 1e-13, true);
         expect_count(tag + "glm fused", pass_fuse_categorical_glm(p.m, p.fn),
                      1);
         expect_count(tag + "one glm",
@@ -2616,7 +2616,7 @@ void test_vectorize_rating_scale_loops() {
     expect_count("bad outcome not fused", pass_fuse_categorical_glm(p.m, p.fn),
                  0);
     expect_count("bad outcome rows call", count_categorical_rows(p), 1);
-    check_parity("bad outcome", before, p, pts, 1e-13);
+    check_parity("bad outcome", before, p, pts, 1e-13, true);
   }
 }
 
@@ -2653,7 +2653,7 @@ struct RowsCase {
   bool propto = false;
   bool alias = false;       // the cumsum has a second reader
   double head = 0.0;        // the first logit of each row
-  int bad_outcome = -1;     // an outcome to put in row n / 2
+  double bad_outcome = -1;  // an outcome to put in row n / 2
   bool k_mismatch = false;  // the softmax groups rows of another width
   bool nan_kappa = false;   // kappa is data, with a NaN element
   bool unread = false;      // no TargetAdd reads the rows call
@@ -2732,6 +2732,30 @@ Prog rows_program(const RowsCase& c) {
       data);
 }
 
+// The most elements of a value that only ops outside every function body
+// define.
+int largest_unreached_value(const Module& m) {
+  std::vector<uint8_t> reached(m.ops.size(), 0), live(m.types.size(), 0);
+  std::function<void(uint32_t)> mark = [&](uint32_t r) {
+    for (ValueId a : m.regions[r].args) live[a.v] = 1;
+    for (uint32_t oi : m.regions[r].ops) {
+      const ir::Op& op = m.ops[oi];
+      reached[oi] = 1;
+      for (int k = 0; k < op.n_in; ++k) live[m.in(op, k).v] = 1;
+      for (int k = 0; k < op.n_out; ++k) live[m.out(op, k).v] = 1;
+      for (int k = 0; k < op.n_regions; ++k) mark(op.first_region + k);
+    }
+  };
+  for (const ir::Function& f : m.functions)
+    if (f.body != kNone) mark(f.body);
+  int64_t most = 0;
+  for (size_t oi = 0; oi < m.ops.size(); ++oi)
+    for (int k = 0; !reached[oi] && k < m.ops[oi].n_out; ++k)
+      if (!live[m.out(m.ops[oi], k).v])
+        most = std::max(most, m.type(m.out(m.ops[oi], k)).size());
+  return (int)most;
+}
+
 // pass_fuse_categorical_glm on rows built directly: it takes the rows of a
 // rating scale model, with or without the softmax and with propto, and
 // declines when the cumsum has another reader, a row's first logit is not
@@ -2778,10 +2802,17 @@ void test_categorical_glm_rows() {
   c = RowsCase{};
   c.head = 0.5;
   declines("nonzero head", c, params);
-  for (int y : {kRowsM + 2, 0}) {
+  for (double y : {kRowsM + 2.0, 0.0, 1.5}) {
     c = RowsCase{};
     c.bad_outcome = y;
     declines("outcome " + std::to_string(y), c, params);
+  }
+  {
+    // The rows that the GLM replaced keep one element each.
+    Prog p = rows_program(RowsCase{});
+    expect_count("rows fused", pass_fuse_categorical_glm(p.m, p.fn), 1);
+    expect_true("unread values keep one element",
+                largest_unreached_value(p.m) <= 1);
   }
   c = RowsCase{};
   c.k_mismatch = true;
