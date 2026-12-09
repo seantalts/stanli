@@ -717,6 +717,23 @@ void run_message(const Module& m, int32_t kind, uint32_t aux,
   index_error((int64_t)raw - 1, size);
 }
 
+// log_sum_exp of a short vector as Stan Math defines it (the maximum, then
+// that plus the log of the exponentials' sum), with std::exp per element and
+// the sum in order: one libm call per element, where Eigen's array exp and
+// redux cost more than the arithmetic on a few elements. Its pullback is
+// t * std::exp(x[k] - y) per element.
+constexpr int64_t kShortLogSumExp = 8;
+double short_log_sum_exp(const double* x, int64_t n) {
+  if (n == 0) return -std::numeric_limits<double>::infinity();
+  double m = x[0];
+  for (int64_t k = 1; k < n; ++k)
+    if (x[k] > m) m = x[k];
+  if (!std::isfinite(m)) return m;
+  double s = 0;
+  for (int64_t k = 0; k < n; ++k) s += std::exp(x[k] - m);
+  return m + std::log(s);
+}
+
 // ReduceOp `op` over xv[0, n), with the op's law and aux.
 double reduce_value(ReduceOp op, uint8_t law, uint32_t aux, const double* xv,
                     int64_t n) {
@@ -747,6 +764,7 @@ double reduce_value(ReduceOp op, uint8_t law, uint32_t aux, const double* xv,
       return r;
     }
     case ReduceOp::LogSumExp:
+      if (n <= kShortLogSumExp) return short_log_sum_exp(xv, n);
       return stan::math::log_sum_exp(
           Eigen::Map<const Eigen::VectorXd>(xv, (Eigen::Index)n));
     default:
@@ -773,6 +791,10 @@ void reduce_pullback(ReduceOp op, const double* x, int64_t n, double y,
       }
       return;
     case ReduceOp::LogSumExp: {
+      if (n <= kShortLogSumExp) {
+        for (int64_t k = 0; k < n; ++k) c[k] += t * std::exp(x[k] - y);
+        return;
+      }
       // Stan Math's reverse mode (and OP_LOG_SUM_EXP) takes the partials as
       // one Eigen array exp, whose packet exp can round a last bit away
       // from std::exp. The partials go through an aligned stack buffer in
