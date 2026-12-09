@@ -2041,7 +2041,9 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
 void InterpRunner::callback_jacobian(const JacobianIo& io) {
   if (ad_.bwd_fn == kNone)
     throw std::logic_error("StanLIR: the program has no reverse function");
-  if (direct_.jac && JitRunner::current(direct_)) {
+  // One fork check for the whole Jacobian.
+  bool native = direct_ && JitRunner::current(direct_);
+  if (native && direct_.jac) {
     // The entry loads the inputs and sets the tape, lp, lp_adj and mode.
     prepare_eval(0, false);
     if (direct_.jac(&frame_, direct_.base, &io) != 0) throw_failure();
@@ -2052,7 +2054,18 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
   for (size_t p = 0; p < param_vals_.size(); ++p)
     copy_values(vals_.data() + param_vals_[p].off, io.inputs[p],
                 param_vals_[p].len);
-  STANLI_RUN_DIRECT(fwd, ad_.fwd_fn);
+  if (native) {
+    if (direct_.fwd(&frame_, direct_.base) != 0) throw_failure();
+  } else if (direct_) {
+    // Installed before a fork: run() installs the code again, and direct_
+    // takes its new entries.
+    direct_ = JitDirect();
+    run_or_throw(ad_.fwd_fn);
+    direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
+    native = direct_ && JitRunner::current(direct_);
+  } else {
+    run_or_throw(ad_.fwd_fn);
+  }
   frame_.reverse_ready = true;
   if (double* out = io.results)
     for (const CellAt& r : result_vals_) {
@@ -2061,9 +2074,9 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
     }
   if (!jac_zero_ready_) {
     const Function& fwd = m_.functions[ad_.fwd_fn];
-    std::vector<ValueId> io = fwd.params;
-    io.insert(io.end(), fwd.results.begin(), fwd.results.end());
-    jac_zero_ = touched_adjoint_ranges(m_, ad_.bwd_fn, io);
+    std::vector<ValueId> ends = fwd.params;
+    ends.insert(ends.end(), fwd.results.begin(), fwd.results.end());
+    jac_zero_ = touched_adjoint_ranges(m_, ad_.bwd_fn, ends);
     jac_zero_ready_ = true;
   }
   double* const adj = adj_.data();
@@ -2084,7 +2097,11 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
       frame_.lp_adj = 0.0;
       frame_.mode = 0;
       if (r.off >= 0) adj[r.off + k] = 1.0;
-      STANLI_RUN_DIRECT(bwd, ad_.bwd_fn);
+      if (native) {
+        if (direct_.bwd(&frame_, direct_.base) != 0) throw_failure();
+      } else {
+        run_or_throw(ad_.bwd_fn);
+      }
       for (size_t p = 0; p < param_cells_.size(); ++p) {
         double* dst = io.cols[p];
         if (!dst) continue;
