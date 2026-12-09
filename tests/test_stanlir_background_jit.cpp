@@ -11,6 +11,7 @@
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -103,7 +104,8 @@ struct Hold {
 bool runnable() {
   const char* off = std::getenv("STANLI_DISABLE_JIT");
   if (off && off[0] == '1') return false;
-  if (!jit_available() || !background_jit_supported()) {
+  if (!jit_available() || !background_jit_supported() ||
+      jit_cores_available() < 2) {
     std::printf("SKIP: no background compiles in this build\n");
     return false;
   }
@@ -196,7 +198,8 @@ void test_threads_race() {
   const Grad want = reference(1.25);
   CompileCount count;
   auto prog = heavy_program();
-  const int n_threads = 16;
+  // Fewer runners than cores, so that the compile goes to the worker.
+  const int n_threads = std::max(1, std::min(16, jit_cores_available() - 1));
   std::vector<std::unique_ptr<StanLirRunner>> runners;
   for (int t = 0; t < n_threads; ++t)
     runners.push_back(std::make_unique<StanLirRunner>(prog, true));
@@ -247,6 +250,34 @@ void test_inline_mode() {
     expect_true(std::string(var) + ": the first gradient runs the code",
                 r.engine() == Engine::Native);
     test_unsetenv(var);
+  }
+}
+
+// With a runner for every core the process may use (sampler chains that
+// fill the machine), no core is idle for the worker, so the runner that
+// reaches the count compiles inline and the others keep interpreting.
+void test_inline_when_cores_are_busy() {
+  if (!runnable()) return;
+  const Grad want = reference(0.25);
+  auto prog = heavy_program();
+  const int cores = jit_cores_available();
+  expect_true("at least one core", cores >= 1);
+  std::vector<std::unique_ptr<StanLirRunner>> runners;
+  for (int k = 0; k < cores; ++k)
+    runners.push_back(std::make_unique<StanLirRunner>(prog, true));
+  Hold hold;  // a queued compile would stay queued
+  expect_true("busy cores: bits", gradient(*runners[0], 0.25) == want);
+  expect_true("busy cores: the first gradient runs the code",
+              runners[0]->engine() == Engine::Native);
+  // One runner fewer than the cores leaves the worker a core.
+  auto spare = heavy_program();
+  std::vector<std::unique_ptr<StanLirRunner>> fewer;
+  for (int k = 0; k + 1 < cores; ++k)
+    fewer.push_back(std::make_unique<StanLirRunner>(spare, true));
+  if (!fewer.empty()) {
+    expect_true("a spare core: bits", gradient(*fewer[0], 0.25) == want);
+    expect_true("a spare core: the compile goes to the worker",
+                fewer[0]->engine() == Engine::Interp);
   }
 }
 
@@ -314,6 +345,7 @@ int main() {
       {"destroy_during_compile", test_destroy_during_compile},
       {"threads_race", test_threads_race},
       {"inline_mode", test_inline_mode},
+      {"inline_when_cores_are_busy", test_inline_when_cores_are_busy},
 #ifndef _WIN32
       {"fork", test_fork},
 #endif

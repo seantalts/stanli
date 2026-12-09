@@ -246,6 +246,10 @@ bool background_jit_supported() noexcept;
 // Waits until the worker of this process runs no compile and has none
 // queued (or, while held, none that it may start).
 void wait_for_background_jit();
+// The cores this process may run on (its affinity mask on Linux, the
+// hardware threads elsewhere). A program compiles in the background only
+// while it has fewer runners than this, so that the worker has a core.
+int jit_cores_available() noexcept;
 // While held, the worker starts no queued compile; for tests that need a
 // compile to stay queued.
 void hold_background_jit(bool hold);

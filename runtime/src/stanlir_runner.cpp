@@ -10,7 +10,12 @@
 #include <deque>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #if defined(STANLI_HAS_JIT) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <pthread.h>
@@ -136,6 +141,8 @@ struct JitSlot : std::enable_shared_from_this<JitSlot> {
   std::string label[2];
   uint32_t after[2] = {1, 1};
   bool background = false;
+  // Runners of the program that have not attached all of its code yet.
+  std::atomic<int> runners{0};
   JitPart part[2];
 
   void publish(JitGroup g, std::shared_ptr<const JitRunner> code) {
@@ -170,7 +177,13 @@ struct JitSlot : std::enable_shared_from_this<JitSlot> {
     if (owner == me || !q.owner.compare_exchange_strong(owner, me))
       return nullptr;  // another thread of this process compiles it
     // owner != 0: the compile began before a fork, so compile it here.
-    if (owner == 0 && background && queue_compile(shared_from_this(), g))
+    // The worker needs a core that no runner of the program keeps busy:
+    // when the runners fill the cores (sampler chains on every core), the
+    // worker would slow them all while each interprets, so this runner
+    // compiles inline and the others keep interpreting.
+    if (owner == 0 && background &&
+        runners.load(std::memory_order_relaxed) < jit_cores_available() &&
+        queue_compile(shared_from_this(), g))
       return nullptr;
     compile(g);
     return q.result.load(std::memory_order_acquire);
@@ -362,7 +375,9 @@ class InterpBackend final : public RunnerBackend {
         values_group_(separate_values(*program_) ? kValuesGroup : kMainGroup) {
     // Without a separate values group, the main group's code serves both.
     attached_[kValuesGroup] = values_group_ == kMainGroup;
+    if (slot_) slot_->runners.fetch_add(1, std::memory_order_relaxed);
   }
+  ~InterpBackend() override { release_slot(); }
 
   Engine engine() const override {
     return interp_.jit() ? Engine::Native : Engine::Interp;
@@ -458,7 +473,13 @@ class InterpBackend final : public RunnerBackend {
         interp_.set_values_jit(r->jit);
     }
     attached_[g] = true;
-    if (attached_[kMainGroup] && attached_[kValuesGroup]) slot_.reset();
+    if (attached_[kMainGroup] && attached_[kValuesGroup]) release_slot();
+  }
+
+  void release_slot() {
+    if (!slot_) return;
+    slot_->runners.fetch_sub(1, std::memory_order_relaxed);
+    slot_.reset();
   }
 
   std::shared_ptr<const StanLirProgram> program_;
@@ -469,6 +490,15 @@ class InterpBackend final : public RunnerBackend {
 };
 
 }  // namespace
+
+int jit_cores_available() noexcept {
+#ifdef __linux__
+  cpu_set_t set;
+  if (sched_getaffinity(0, sizeof set, &set) == 0) return CPU_COUNT(&set);
+#endif
+  const unsigned n = std::thread::hardware_concurrency();
+  return n > 0 ? (int)n : 1;
+}
 
 bool background_jit_supported() noexcept {
 #ifdef STANLI_BACKGROUND_JIT
