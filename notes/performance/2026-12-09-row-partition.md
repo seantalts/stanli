@@ -52,13 +52,38 @@ N = 10^4 and 10^3: 0.99x to 1.26x. With 24 busy background processes,
 4 chains at tpc 2 to 6 ran 1.11x to 1.24x faster than tpc 1 (before the
 throttle, ss lost: 0.74x at tpc 4). Draws hashed the same for every tpc.
 
-Linux (i9-13900K): only intermediate builds were timed; tpc 1 was 0.98x
-to 1.13x before the 8-lane group sums. The final Linux runs did not
-complete.
+Linux (i9-13900K, GCC 13), e02b4f48 (on phase2b 54a0aa98), exclusive lock,
+3 draws, tpc 1:
+
+| model | N = 10^5 vs base-main | vs phase2b | N = 10^4 vs base-main | vs phase2b |
+|---|---:|---:|---:|---:|
+| sw_re_bern | 1.013x | 1.012x | 1.004x | 1.001x |
+| i319_pois_re | 1.053x | 1.043x | 1.025x | 1.024x |
+| i319_negbin_re | 1.067x | 1.065x | 1.079x | 1.070x |
+| vb_item_bern | 1.031x | 1.027x | 1.009x | 1.009x |
+| ss_slope_gauss | 1.138x | 1.122x | 1.032x | 1.037x |
+
+4 chains, stanli_run wall time vs base-main at tpc 1 / 2 / 4: sw 0.96 /
+1.82 / 2.05x, negbin 1.00 / 1.95 / 2.08x, ss 1.17 / 2.12 / 2.30x, pois
+1.14 / 2.12 / 2.15x, vb 1.05 / 2.01 / 2.12x (tpc 4 is close to tpc 2: four
+chains share 8 P-cores). With 24 busy processes: sw 1.28 / 1.79 / 1.80x,
+ss 1.20 / 1.96 / 1.76x. Draw hashes were the same for every tpc.
+
+Small corpus models (refer points; 7fe6afe0 vs phase2b 17a4d3e2,
+2-3 ABBA rounds), Mac / Linux slot: sw_re_bern (N = 40) 0.95x / 0.965x,
+i319_pois_re (N = 236) 1.13x / 0.96x, kidscore_momiq 1.00x / 0.92x,
+eight_schools_centered 1.00x / 1.03x, ldaK5 1.00x / 0.99x. With rdtsc
+around the kernel on Linux, the fused GLM of sw_re_bern costs about 110
+cycles more per gradient (fwd +82, bwd +29, of about 2500); that of
+i319_pois_re costs less than phase2b's. kidscore_momiq runs no changed
+kernel (the same lowered program, no fused GLM), so its Linux loss is code
+layout.
 
 ## Limits
 
 - Strict mode keeps the unfused GLM and never partitions.
+- A fused GLM below the threshold keeps a fixed cost of about 110 cycles
+  per gradient (sw_re_bern at N = 40: 3 to 5% slower).
 - Calls between 100 and 200 us of estimated work are partitioned but never
   dispatched; that band was not timed separately.
 - The bits change once for calls above the threshold (chunk-order sums);
