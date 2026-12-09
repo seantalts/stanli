@@ -1806,7 +1806,9 @@ void ReverseAd::plan_unit_seeds() {
 // definition of a member that does not continue another member in place,
 // the cell goes back to zero before the earlier members accumulate.
 void ReverseAd::release_defs(uint32_t oi) {
-  const Op& op = m_.ops[oi];
+  // A copy, not a reference: emit appends to m_.ops, which can reallocate
+  // it while the loop below still reads the op.
+  const Op op = m_.ops[oi];
   if (is_control(op.kind) || op.kind == OpKind::Yield) return;
   for (int k = 0; k < op.n_out; ++k) {
     const ValueId y = m_.out(op, k);
