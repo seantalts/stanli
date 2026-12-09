@@ -11,6 +11,7 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
 
 #include <cmath>
@@ -426,23 +427,28 @@ KernelSite vector_site(uint16_t opcode, int64_t len) {
 
 // A partial credit model unrolled over n responses, as lowering leaves
 // gpcm_latent_reg_irt's pcm: response k of person j = k % persons to item
-// i = k % 2 adds categorical(y | softmax(cumsum(append_row(0,
+// i = k % items adds categorical(y | softmax(cumsum(append_row(0,
 // theta[j] * alpha[i] - beta[pos_i : pos_i + m_i - 1])))), or with `logit`
-// categorical_logit of the cumsum. The two items interleave and have 2 and
-// 3 thresholds.
-Prog partial_credit(int n, int persons, bool logit) {
-  const int widths[2] = {2, 3};
+// categorical_logit of the cumsum. The items interleave; item i has
+// widths[i] thresholds. With `print`, a print after the first half of the
+// responses ends the lanes before it.
+Prog partial_credit(int n, int persons, bool logit,
+                    const std::vector<int>& widths, bool print = false) {
+  const int items = (int)widths.size();
+  std::vector<int> pos(1, 0);
+  for (int w : widths) pos.push_back(pos.back() + w);
   return build([&](Builder& b) {
     const ValueId theta = b.param(Type::vec(persons));
-    const ValueId alpha = b.param(Type::vec(2));
-    const ValueId beta = b.param(Type::vec(widths[0] + widths[1]));
+    const ValueId alpha = b.param(Type::vec(items));
+    const ValueId beta = b.param(Type::vec(pos.back()));
     const uint8_t variant =
         (uint8_t)(kCategoricalArgAutodiff | kCategoricalScalarOutcome |
                   (logit ? kCategoricalLogit : 0u));
     for (int k = 0; k < n; ++k) {
-      const int i = k % 2, m = widths[i];
+      if (print && k == n / 2) b.print("half");
+      const int i = k % items, m = widths[(size_t)i];
       std::vector<int32_t> idx;
-      for (int t = 0; t < m; ++t) idx.push_back(i * widths[0] + t);
+      for (int t = 0; t < m; ++t) idx.push_back(pos[(size_t)i] + t);
       const ValueId p =
           b.binary(BinaryOp::Mul, b.extract(theta, {i32(b, k % persons)}),
                    b.extract(alpha, {i32(b, i)}));
@@ -466,46 +472,77 @@ Prog partial_credit(int n, int persons, bool logit) {
   });
 }
 
+int count_kernel(const Prog& p, uint16_t opcode, uint8_t variant_bit = 0) {
+  int n = 0;
+  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+    const ir::Op& op = p.m.ops[oi];
+    if (op.kind == OpKind::CallKernel && p.m.sites[op.aux].opcode == opcode &&
+        (p.m.sites[op.aux].variant & variant_bit) == variant_bit)
+      ++n;
+  }
+  return n;
+}
+
+// Outside Strict, the reroller batches the lanes of each width, across the
+// interleaving of items, into one call of the categorical's rows form over
+// grouped cumsum (and softmax) calls. pass_fuse_categorical_glm then splits
+// those rows by their thresholds into one categorical_logit_glm per item,
+// whose rows are the item's persons. A print ends the lanes before it.
 void test_partial_credit_items() {
-  const int n = 80, persons = 40, params = persons + 2 + 5;
-  const std::vector<std::vector<double>> pts = {point(params, 0.5, 0.0),
-                                                point(params, 1.5, 1.0)};
-  for (bool logit : {false, true}) {
-    const std::string tag = logit ? "logit " : "softmax ";
-    const Prog before = partial_credit(n, persons, logit);
-    {
-      // One categorical_logit_glm per item, whose rows are the persons.
+  const int persons = 40;
+  struct Shape {
+    const char* name;
+    std::vector<int> widths;
+    bool print;
+    int rows_calls, glms;
+  };
+  const Shape shapes[] = {{"two widths ", {2, 3}, false, 2, 2},
+                          {"one width ", {2, 2}, false, 1, 2},
+                          {"print ", {2, 3}, true, 4, 4}};
+  for (const Shape& sh : shapes)
+    for (bool logit : {false, true}) {
+      const std::string tag =
+          sh.name + std::string(logit ? "logit " : "softmax ");
+      // More than kPlainSumMax lanes of each width on each side of the print.
+      const int n = sh.print ? 160 : 80;
+      const int params = persons + 2 + sh.widths[0] + sh.widths[1];
+      const std::vector<std::vector<double>> pts = {point(params, 0.5, 0.0),
+                                                    point(params, 1.5, 1.0)};
+      const Prog before =
+          partial_credit(n, persons, logit, sh.widths, sh.print);
       Prog p = before;
-      expect_count(tag + "items rewritten",
-                   pass_reroll_densities(p.m, p.fn, FpMode::Default), 2);
-      expect_count(tag + "target adds", count(p, OpKind::TargetAdd), 2);
-      int glm = 0, cumsum = 0, other = 0;
-      for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
-        const ir::Op& op = p.m.ops[oi];
-        if (op.kind != OpKind::CallKernel) continue;
-        const uint16_t opcode = p.m.sites[op.aux].opcode;
-        if (opcode == OP_CATEGORICAL_LOGIT_GLM_LPMF)
-          ++glm;
-        else if (opcode == OP_CUMSUM)
-          ++cumsum;
-        else
-          ++other;
-      }
-      expect_count(tag + "glm calls", glm, 2);
-      expect_count(tag + "cumsum calls", cumsum, 2);
-      expect_count(tag + "other calls", other, 0);
+      expect_count(tag + "rerolled",
+                   pass_reroll_densities(p.m, p.fn, FpMode::Default),
+                   sh.rows_calls);
+      expect_count(tag + "rows calls",
+                   count_kernel(p, OP_CATEGORICAL, kCategoricalRows),
+                   sh.rows_calls);
+      expect_count(tag + "scalar categoricals", count_kernel(p, OP_CATEGORICAL),
+                   sh.rows_calls);
+      expect_count(tag + "grouped cumsums", count_kernel(p, OP_CUMSUM),
+                   sh.rows_calls);
+      expect_count(tag + "target adds", count(p, OpKind::TargetAdd),
+                   sh.rows_calls);
+      // The rows call adds the rows' terms before the target does, and the
+      // Gathers of shared values add their adjoints in their own order.
+      check_parity(tag + "rows", before, p, pts, 1e-13, 1e-13);
+      expect_count(tag + "fused", pass_fuse_categorical_glm(p.m, p.fn),
+                   sh.rows_calls);
+      expect_count(tag + "glm calls",
+                   count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), sh.glms);
+      expect_count(tag + "no categorical", count_kernel(p, OP_CATEGORICAL), 0);
+      expect_count(tag + "no softmax", count_kernel(p, OP_SOFTMAX), 0);
       // The GLM computes each row's logits as alpha + x * beta and
       // normalizes them once, which rounds differently.
       check_parity(tag + "partial credit", before, p, pts, 1e-13, 1e-12);
-    }
-    {
       // Strict keeps each response's own chain.
-      Prog p = before;
+      Prog s = before;
       expect_count(tag + "strict items kept",
-                   pass_reroll_densities(p.m, p.fn, FpMode::Strict), 0);
-      expect_count(tag + "strict target adds", count(p, OpKind::TargetAdd), n);
+                   pass_reroll_densities(s.m, s.fn, FpMode::Strict), 0);
+      expect_count(tag + "strict target adds", count(s, OpKind::TargetAdd), n);
+      expect_count(tag + "strict not fused",
+                   pass_fuse_categorical_glm(s.m, s.fn), 0);
     }
-  }
 }
 
 // Compound terms, as an unrolled occupancy model leaves them (Mh_model,

@@ -171,6 +171,21 @@ void pass_dense_blas(Module& m, uint32_t fn_idx, PassStats* stats = nullptr);
 void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
                                PassStats* stats = nullptr);
 
+// The site of `s`'s call over `rows` rows, when `s` has a rows form that
+// vectorize_loops and pass_reroll_densities batch trips into: OP_CUMSUM,
+// OP_SOFTMAX and OP_LOG_SOFTMAX of a vector of w elements become their
+// grouped form over rows * w elements (idata [rows, w, 0]), which cannot
+// throw; the scalar-outcome OP_CATEGORICAL of a vector of w elements
+// becomes its kCategoricalRows form, which reads rows outcomes and rows * w
+// elements and adds the rows' terms in order.
+bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out);
+
+// The concatenation of pieces of rows (piece k holds `rows` rows of
+// widths[k] elements, end to end) as rows of their total width: the
+// indices of a Gather from the pieces' Concat.
+std::vector<int32_t> rows_concat_index(int64_t rows,
+                                       const std::vector<int64_t>& widths);
+
 // Folds If ops with a constant condition, For loops with zero or one trip
 // and While loops whose first condition is constant false; prunes dead loop
 // carried values; propagates copies; removes dead ops.

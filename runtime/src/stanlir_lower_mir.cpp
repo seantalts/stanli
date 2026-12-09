@@ -8504,6 +8504,12 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
     pass_vectorize_for_interp(m, fn);
     stage("vectorize_for_interp");
   }
+  // The rows that pass_reroll_densities and the loop vectorizer batch from
+  // the trips of a rating scale or partial credit model.
+  if (!passes.strict) {
+    pass_fuse_categorical_glm(m, fn);
+    stage("fuse_categorical_glm");
+  }
   const FuseGlmOptions glm = fuse_glm_options_from_env();
   if (glm.enabled && !passes.strict) {
     pass_fuse_glm_gather(m, fn, glm);

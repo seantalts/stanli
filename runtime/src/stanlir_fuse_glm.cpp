@@ -1,10 +1,12 @@
-// fuse_glm_gather, the StanLIR form of a fused GLM site, and the StanLIR
-// loop vectorizer (stanli/stanlir_fuse_glm.hpp).
+// fuse_glm_gather, the StanLIR form of a fused GLM site, and the
+// categorical GLM rows (stanli/stanlir_fuse_glm.hpp).
 #include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
+#include <stanli/density_registry.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
+#include <stanli/stanlir_passes.hpp>
 
 #include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
@@ -13,7 +15,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -502,14 +506,15 @@ class IrGlmFuser {
   IrGlmFuser(ir::Module& m, uint32_t fn, const FuseGlmOptions& opt)
       : m_(m), fn_(fn), opt_(opt) {}
 
-  int run() {
+  // With `rows`, pass_fuse_categorical_glm's rewrite.
+  int run(bool rows = false) {
     index();
     std::vector<uint32_t> sites;
     for (uint32_t oi : order_)
       if (m_.ops[oi].kind == OpKind::CallKernel) sites.push_back(oi);
     int fused = 0;
     for (uint32_t oi : sites)
-      if (fuse_one(oi)) {
+      if (rows ? fuse_rows(oi) : fuse_one(oi)) {
         ++fused;
         index();
       }
@@ -1092,6 +1097,119 @@ class IrGlmFuser {
     }
   }
 
+  // One row's share of the rows call: where its q and thresholds come from.
+  struct Row {
+    int64_t q = 0;
+    std::vector<int64_t> t;
+  };
+  // A leaf value and element indices into it.
+  struct Elems {
+    ValueId v;
+    std::vector<int64_t> at;
+  };
+
+  const ir::Op* op_of(ValueId v) const {
+    return def(v) == ir::kNone ? nullptr : &m_.ops[def(v)];
+  }
+  const double* const_values(ValueId v) const {
+    const ir::Op* d = op_of(v);
+    return d && d->kind == OpKind::Const ? &m_.pool[d->aux] : nullptr;
+  }
+  // Whether v holds finite values whenever it is data: a constant or the
+  // module's data.
+  bool finite_if_data(ValueId v) const {
+    const ir::Op* d = op_of(v);
+    const double* p = nullptr;
+    if (d && d->kind == OpKind::Const) p = &m_.pool[d->aux];
+    if (d && d->kind == OpKind::Arg &&
+        (int64_t)d->aux + len(v) <= (int64_t)m_.data_pool.size())
+      p = m_.data_pool.data() + d->aux;
+    for (int64_t k = 0; p && k < len(v); ++k)
+      if (!std::isfinite(p[k])) return false;
+    return true;
+  }
+
+  // Element e of v, followed through Gathers by constant indices, Reshapes
+  // and, with `concats`, Concats, to the element of a value that no such op
+  // defines.
+  bool trace(ValueId v, int64_t e, ValueId* leaf, int64_t* at,
+             bool concats = false) const {
+    for (;;) {
+      if (e < 0 || e >= len(v)) return false;
+      const ir::Op* d = op_of(v);
+      if (d && d->kind == OpKind::Gather && d->n_in == 2) {
+        const double* idx = const_values(m_.in(*d, 1));
+        if (!idx) return false;
+        e = (d->law & ir::kGatherRun) ? (int64_t)idx[0] + e : (int64_t)idx[e];
+        v = m_.in(*d, 0);
+      } else if (concats && d && d->kind == OpKind::Concat) {
+        int k = 0;
+        while (k < d->n_in && e >= len(m_.in(*d, k))) e -= len(m_.in(*d, k++));
+        if (k == d->n_in) return false;
+        v = m_.in(*d, k);
+      } else if (d && d->kind == OpKind::Reshape && d->n_in == 1) {
+        v = m_.in(*d, 0);
+      } else {
+        *leaf = v;
+        *at = e;
+        return true;
+      }
+    }
+  }
+  // The elements of op's operand k that rows `rs` read at q[r].
+  bool trace_rows(ValueId v, const std::vector<Row>& rows,
+                  const std::vector<int64_t>& rs, Elems* out) const {
+    for (int64_t r : rs) {
+      ValueId leaf;
+      int64_t at;
+      if (!trace(v, len(v) == 1 ? 0 : rows[(size_t)r].q, &leaf, &at) ||
+          (out->v.valid() && leaf != out->v))
+        return false;
+      out->v = leaf;
+      out->at.push_back(at);
+    }
+    return m_.type(out->v).elem == Elem::F64;
+  }
+  // The input of the grouped `opcode` call over n rows of w that defines v
+  // and that only the next op reads.
+  ValueId grouped_input(ValueId v, uint16_t opcode, int64_t n,
+                        int64_t w) const {
+    const ir::Op* d = op_of(v);
+    if (!d || d->kind != OpKind::CallKernel ||
+        (KernelCall)d->sub != KernelCall::Forward || d->n_in != 1 ||
+        uses_[v.v] != 1)
+      return ValueId{};
+    const KernelSite& s = m_.sites[d->aux];
+    if (s.opcode != opcode ||
+        s.idata != std::vector<int32_t>{(int32_t)n, (int32_t)w, 0})
+      return ValueId{};
+    return m_.in(*d, 0);
+  }
+
+  // v's elements `e.at`: v itself when they are all of it, a Gather of them
+  // (of a run when they follow each other), or with `scalar` the one
+  // element. They are in range: the rows call read them.
+  ValueId gather(Builder& b, const Elems& e, bool scalar = false) {
+    const Type& vt = m_.type(e.v);
+    Type t = scalar ? Type::scalar(vt.elem)
+                    : Type::vec((int32_t)e.at.size(), vt.elem);
+    t.flags = (uint8_t)(vt.flags & ir::kStaticVar);
+    bool run = true;
+    for (size_t k = 0; run && k < e.at.size(); ++k)
+      run = e.at[k] == e.at[0] + (int64_t)k;
+    if ((scalar && len(e.v) == 1) ||
+        (!scalar && run && e.at[0] == 0 && (int64_t)e.at.size() == len(e.v) &&
+         vt.rank == 1))
+      return e.v;
+    const ValueId at0 = b.constant_i32((int32_t)e.at[0]);
+    if (scalar) return b.emit1(OpKind::Extract, 0, {e.v, at0}, t);
+    if (run)
+      return b.emit1(OpKind::Gather, 0, {e.v, at0}, t, 0, ir::kGatherRun);
+    std::vector<int32_t> idx(e.at.begin(), e.at.end());
+    return b.emit1(OpKind::Gather, 0, {e.v, b.constant_ivec(idx)}, t);
+  }
+
+  bool fuse_rows(uint32_t oi);
   bool fuse_one(uint32_t oi);
   bool emit_loop_form(uint32_t glm_oi, const IrPeel& P, GlmFamily family,
                       const GlmArgs& A, const GlmLayout& layout,
@@ -1388,6 +1506,179 @@ bool IrGlmFuser::emit_loop_form(uint32_t glm_oi, const IrPeel& P,
   return true;
 }
 
+// pass_fuse_categorical_glm's rewrite of the rows call `oi`.
+bool IrGlmFuser::fuse_rows(uint32_t oi) {
+  const ir::Op cat = m_.ops[oi];
+  if (cat.kind != OpKind::CallKernel ||
+      (KernelCall)cat.sub != KernelCall::Forward || cat.n_in != 2 ||
+      cat.n_out != 1)
+    return false;
+  const KernelSite& site = m_.sites[cat.aux];
+  // A copy: adding sites below may move m_.sites.
+  const uint8_t variant = site.variant;
+  constexpr uint8_t rows_form =
+      kCategoricalScalarOutcome | kCategoricalRows | kCategoricalArgAutodiff;
+  if ((variant & rows_form) != rows_form || site.udata || site.stateful ||
+      site.dyn_lengths)
+    return false;
+  // The rows call goes only to a TargetAdd, which the GLMs' TargetAdds
+  // replace.
+  const ValueId lp = m_.out(cat, 0);
+  uint32_t ta = ir::kNone;
+  for (uint32_t r : m_.regions[op_region_[oi]].ops)
+    if (m_.ops[r].kind == OpKind::TargetAdd && m_.in(m_.ops[r], 0) == lp)
+      ta = r;
+  if (uses_[lp.v] != 1 || ta == ir::kNone) return false;
+  const ValueId ys = m_.in(cat, 0);
+  const int64_t n = len(ys), w = n ? len(m_.in(cat, 1)) / n : 0;
+  const double* yp = const_values(ys);
+  if (!yp || w < 2 || n * w != len(m_.in(cat, 1))) return false;
+  // A copy: adding constants below may move m_.pool.
+  const std::vector<double> y(yp, yp + n);
+  for (double o : y)
+    if (!(o >= 1 && o <= (double)w) || o != std::trunc(o)) return false;
+  ValueId z = m_.in(cat, 1);
+  if (!(variant & kCategoricalLogit)) z = grouped_input(z, OP_SOFTMAX, n, w);
+  const ValueId c = z.valid() ? grouped_input(z, OP_CUMSUM, n, w) : z;
+  if (!c.valid()) return false;
+  // Row r of c: 0, then d[e] = Q[q(r)] - V[t(r, j)] for one Sub d.
+  ValueId d, Q, V;
+  std::vector<Row> rows((size_t)n);
+  for (int64_t r = 0; r < n; ++r) {
+    ValueId leaf;
+    int64_t at;
+    const double* zero = nullptr;
+    if (!trace(c, r * w, &leaf, &at, true) || !(zero = const_values(leaf)) ||
+        zero[at] != 0.0)
+      return false;
+    for (int64_t j = 1; j < w; ++j) {
+      if (!trace(c, r * w + j, &leaf, &at, true)) return false;
+      if (!d.valid()) {
+        d = leaf;
+        const ir::Op* sub = op_of(d);
+        if (!sub || sub->kind != OpKind::Binary ||
+            (BinaryOp)sub->sub != BinaryOp::Sub || sub->n_in != 2)
+          return false;
+      }
+      ValueId q, v;
+      int64_t qa, va;
+      const ir::Op& sub = *op_of(d);
+      // A scalar operand of the Sub broadcasts.
+      const ValueId a = m_.in(sub, 0), s = m_.in(sub, 1);
+      if (leaf != d || !trace(a, len(a) == 1 ? 0 : at, &q, &qa) ||
+          !trace(s, len(s) == 1 ? 0 : at, &v, &va) || (Q.valid() && q != Q) ||
+          (V.valid() && v != V) || (j > 1 && qa != rows[(size_t)r].q))
+        return false;
+      Q = q;
+      V = v;
+      rows[(size_t)r].q = qa;
+      rows[(size_t)r].t.push_back(va);
+    }
+  }
+  if (m_.type(Q).elem != Elem::F64 || m_.type(V).elem != Elem::F64 ||
+      !finite_if_data(Q) || !finite_if_data(V))
+    return false;
+  // The rows that share their thresholds, in the order of their first row.
+  std::map<std::vector<int64_t>, size_t> group_of;
+  std::vector<std::vector<int64_t>> groups;
+  for (int64_t r = 0; r < n; ++r) {
+    const auto it = group_of.emplace(rows[(size_t)r].t, groups.size());
+    if (it.second) groups.emplace_back();
+    groups[it.first->second].push_back(r);
+  }
+  const uint32_t at_cat = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  const uint32_t at_ta = (uint32_t)m_.regions.size();
+  m_.regions.emplace_back();
+  Builder b(m_);
+  const auto give_up = [&] {
+    m_.regions[at_cat].ops.clear();
+    m_.regions[at_ta].ops.clear();
+    return false;
+  };
+  // A copy: emitting ops below may move m_.ops.
+  const ir::Op q_def = op_of(Q) ? *op_of(Q) : ir::Op{};
+  const bool product =
+      q_def.n_in == 2 &&
+      ((q_def.kind == OpKind::Binary && (BinaryOp)q_def.sub == BinaryOp::Mul) ||
+       (q_def.kind == OpKind::CallKernel &&
+        m_.sites[q_def.aux].opcode == OP_MUL));
+  std::vector<double> steps((size_t)w);
+  for (int64_t j = 0; j < w; ++j) steps[(size_t)j] = (double)j;
+  b.set_region(at_cat);
+  const ValueId zero = b.constant_vec({0.0}), step = b.constant_vec(steps);
+  for (const std::vector<int64_t>& g : groups) {
+    b.set_region(at_cat);
+    // x and beta: q's rows and [0, 1, ..., m], or, when q is a product with
+    // one factor equal in every row of the group, the other factor's rows
+    // and that factor times [0, 1, ..., m].
+    Elems x, slope;
+    if (product) {
+      Elems f[2];
+      bool one[2], same[2];
+      for (int k = 0; k < 2; ++k) {
+        one[k] = trace_rows(m_.in(q_def, k), rows, g, &f[k]);
+        same[k] = one[k];
+        for (int64_t a : f[k].at) same[k] = same[k] && a == f[k].at[0];
+        // Data that is not finite: the categorical call raises its error.
+        if (one[k] && !finite_if_data(f[k].v)) return give_up();
+      }
+      for (int k = 0; k < 2; ++k)
+        if (same[k] && one[1 - k] && !same[1 - k] &&
+            m_.type(f[k].v).rank <= 1) {
+          slope = f[k];
+          x = f[1 - k];
+        }
+    }
+    if (!x.v.valid()) {
+      x = Elems{Q, {}};
+      for (int64_t r : g) x.at.push_back(rows[(size_t)r].q);
+    }
+    const ValueId xs = gather(b, x);
+    const ValueId thresholds = gather(b, Elems{V, rows[(size_t)g[0]].t});
+    KernelSite cs;
+    if (!bind_kernel_site(OP_CUMSUM, 0, {w}, w, {}, nullptr, &cs))
+      return give_up();
+    cs.adjoint_mask = m_.type(thresholds).has(ir::kStaticVar) ? 1 : 0;
+    cs.may_throw = false;
+    const ValueId sums =
+        b.call_kernel(b.add_site(std::move(cs)), {b.concat({zero, thresholds})},
+                      {Type::vec((int32_t)w)})[0];
+    const ValueId alpha = b.unary(UnaryOp::Neg, sums);
+    ValueId beta = step;
+    if (slope.v.valid())
+      beta = b.binary(BinaryOp::Mul, gather(b, slope, true), beta);
+    const ValueId ins[3] = {xs, alpha, beta};
+    uint8_t mask = 0;
+    for (int k = 0; k < 3; ++k)
+      if (m_.type(ins[k]).has(ir::kStaticVar)) mask |= (uint8_t)(1u << k);
+    std::vector<int32_t> idata;
+    for (int64_t r : g) idata.push_back((int32_t)y[(size_t)r]);
+    idata.insert(idata.end(), {(int32_t)g.size(), 1, 0});
+    KernelSite glm;
+    if (!bind_kernel_site(OP_CATEGORICAL_LOGIT_GLM_LPMF,
+                          DensityMode{(uint8_t)(mask ? 0x7u : 0u), false,
+                                      (variant & kCategoricalPropto) != 0}
+                              .byte(),
+                          {(int64_t)g.size(), w, w}, 1, std::move(idata),
+                          nullptr, &glm))
+      return give_up();
+    glm.adjoint_mask = mask;
+    const ValueId term = b.call_kernel(b.add_site(std::move(glm)),
+                                       {xs, alpha, beta}, {Type::scalar()})[0];
+    b.set_region(at_ta);
+    b.emit(OpKind::TargetAdd, 0, {term}, {}, 0, 0, m_.ops[ta].flags);
+  }
+  // The scratch regions stay, empty: regions made after them may follow.
+  std::vector<uint32_t> with_cat = std::move(m_.regions[at_cat].ops),
+                        with_ta = std::move(m_.regions[at_ta].ops);
+  m_.regions[at_cat].ops.clear();
+  m_.regions[at_ta].ops.clear();
+  splice(m_, op_region_[ta], ta, with_ta);
+  splice(m_, op_region_[oi], oi, with_cat);
+  return true;
+}
+
 }  // namespace
 
 int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
@@ -1400,383 +1691,43 @@ int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
   return IrGlmFuser(m, fn_idx, options).run();
 }
 
-// ===========================================================================
-// Loop vectorization
-
-namespace {
-
-using ir::Module;
-using ir::OpKind;
-using ir::Region;
-
-class Vectorizer {
- public:
-  Vectorizer(Module& m, uint32_t fn) : m_(m), fn_(fn) {}
-  VectorizeStats run();
-
- private:
-  struct Loop {
-    uint32_t op = ir::kNone;
-    int64_t N = 0;
+int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx) {
+  if (fn_idx >= m.functions.size()) return 0;
+  const ir::FunctionRole role = m.functions[fn_idx].role;
+  if (role == ir::FunctionRole::Fwd || role == ir::FunctionRole::Bwd ||
+      role == ir::FunctionRole::Jvp || role == ir::FunctionRole::Callback)
+    return 0;
+  static const FuseGlmOptions kRows;
+  const int n = IrGlmFuser(m, fn_idx, kRows).run(true);
+  if (!n) return 0;
+  ir::pass_dce_and_cleanup(m, fn_idx);
+  // The rows have no reader left, but every value keeps storage and every
+  // constant keeps room in the pool (compact_pool's block for the constants
+  // that no body reaches) whether read or not: a value that only unreached
+  // ops define keeps one element.
+  std::vector<uint8_t> reached(m.ops.size(), 0), live(m.types.size(), 0);
+  std::function<void(uint32_t)> mark = [&](uint32_t r) {
+    for (ir::ValueId a : m.regions[r].args) live[a.v] = 1;
+    for (uint32_t oi : m.regions[r].ops) {
+      const ir::Op& op = m.ops[oi];
+      reached[oi] = 1;
+      for (int k = 0; k < op.n_in; ++k) live[m.in(op, k).v] = 1;
+      for (int k = 0; k < op.n_out; ++k) live[m.out(op, k).v] = 1;
+      for (int k = 0; k < op.n_regions; ++k) mark(op.first_region + k);
+    }
   };
-  void index();
-  bool const_i32(ValueId v, int64_t* out) const;
-  bool const_ivec(ValueId v, std::vector<int64_t>* out) const;
-  bool loop_of(uint32_t oi, Loop* loop) const;
-  bool eligible(const Loop& loop) const;
-  void fuse_in(uint32_t region);
-  bool vectorize(uint32_t region, size_t pos, const Loop& loop);
-  void walk(uint32_t region);
-
-  Module& m_;
-  uint32_t fn_;
-  std::vector<uint32_t> def_;  // value -> op index, or kNone
-  VectorizeStats stats_;
-};
-
-void Vectorizer::index() {
-  def_.assign(m_.types.size(), ir::kNone);
-  for (uint32_t oi = 0; oi < m_.ops.size(); ++oi) {
-    const ir::Op& op = m_.ops[oi];
-    for (int k = 0; k < op.n_out; ++k) def_[m_.out(op, k).v] = oi;
+  for (const ir::Function& f : m.functions) {
+    if (f.body != ir::kNone) mark(f.body);
+    for (ir::ValueId v : f.params) live[v.v] = 1;
+    for (ir::ValueId v : f.results) live[v.v] = 1;
   }
-}
-
-bool Vectorizer::const_i32(ValueId v, int64_t* out) const {
-  if (v.v >= def_.size() || def_[v.v] == ir::kNone) return false;
-  const ir::Op& op = m_.ops[def_[v.v]];
-  const Type& t = m_.type(v);
-  if (op.kind != OpKind::Const || t.elem != Elem::I32 || t.size() != 1)
-    return false;
-  *out = (int64_t)m_.pool[op.aux];
-  return true;
-}
-
-bool Vectorizer::const_ivec(ValueId v, std::vector<int64_t>* out) const {
-  if (v.v >= def_.size() || def_[v.v] == ir::kNone) return false;
-  const ir::Op& op = m_.ops[def_[v.v]];
-  const Type& t = m_.type(v);
-  if (op.kind != OpKind::Const || t.elem != Elem::I32) return false;
-  out->resize((size_t)t.size());
-  for (int64_t k = 0; k < t.size(); ++k)
-    (*out)[(size_t)k] = (int64_t)m_.pool[op.aux + (size_t)k];
-  return true;
-}
-
-// A For over the constant range [0, N) that carries nothing.
-bool Vectorizer::loop_of(uint32_t oi, Loop* loop) const {
-  const ir::Op& op = m_.ops[oi];
-  if (op.kind != OpKind::For || op.law != 0 || op.n_regions != 1 ||
-      op.n_in != 2 || op.n_out != 0)
-    return false;
-  int64_t lo, hi;
-  if (!const_i32(m_.in(op, 0), &lo) || !const_i32(m_.in(op, 1), &hi) ||
-      lo != 0 || hi < 0 || hi >= (int64_t)INT32_MAX - 1)
-    return false;
-  loop->op = oi;
-  loop->N = hi + 1;
-  return true;
-}
-
-// Whether the body is elementwise in the sense of vectorize_stanlir_loops.
-bool Vectorizer::eligible(const Loop& loop) const {
-  const ir::Op& fop = m_.ops[loop.op];
-  const Region& body = m_.region(fop, 0);
-  if (body.args.size() != 1 || body.ops.empty()) return false;
-  const ValueId iv = body.args[0];
-  const int64_t N = loop.N;
-  // 0 invariant, 1 the induction variable, 2 one value per row.
-  std::unordered_map<uint32_t, int> kind;
-  kind[iv.v] = 1;
-  const auto kind_of = [&](ValueId v) {
-    const auto it = kind.find(v.v);
-    return it == kind.end() ? 0 : it->second;
-  };
-  for (size_t pos = 0; pos < body.ops.size(); ++pos) {
-    const ir::Op& op = m_.ops[body.ops[pos]];
-    if (op.kind == OpKind::Yield)
-      return pos + 1 == body.ops.size() && op.n_in == 0;
-    if (op.n_regions != 0) return false;
-    // Every value read is a scalar (invariant or per row).
-    for (int k = 0; k < op.n_in; ++k) {
-      const ValueId v = m_.in(op, k);
-      if (op.kind == OpKind::Extract && k == 0) continue;
-      if (m_.type(v).size() != 1) return false;
-    }
-    int out_kind = 0;
-    switch (op.kind) {
-      case OpKind::Const:
-        if (m_.type(m_.out(op)).size() != 1) return false;
-        break;
-      case OpKind::Extract: {
-        const ValueId x = m_.in(op, 0);
-        if (kind_of(x) != 0) return false;
-        const Type& t = m_.type(x);
-        int per_row = 0;
-        for (int k = 1; k < op.n_in; ++k) per_row += kind_of(m_.in(op, k)) != 0;
-        if (per_row == 0) break;
-        if (op.n_in == 2) {
-          const ValueId i0 = m_.in(op, 1);
-          if (kind_of(i0) == 1) {
-            if (t.rank != 1 || t.size() != N) return false;
-          } else {
-            // A gather: its index must be a constant vector in range.
-            const ir::Op& d = m_.ops[def_[i0.v]];
-            if (d.kind != OpKind::Extract || d.n_in != 2 ||
-                kind_of(m_.in(d, 1)) != 1)
-              return false;
-            std::vector<int64_t> idx;
-            if (!const_ivec(m_.in(d, 0), &idx)) return false;
-            for (int64_t j : idx)
-              if (j < 0 || j >= t.size()) return false;
-          }
-        } else if (op.n_in == 3 && t.rank == 2) {
-          // X[n, c] or X[r, n] with a constant r or c.
-          const ValueId i0 = m_.in(op, 1), i1 = m_.in(op, 2);
-          int64_t c;
-          if (kind_of(i0) == 1 && const_i32(i1, &c)) {
-            if (t.dims[0] != N || c < 0 || c >= t.dims[1]) return false;
-          } else if (kind_of(i1) == 1 && const_i32(i0, &c)) {
-            if (t.dims[1] != N || c < 0 || c >= t.dims[0]) return false;
-          } else {
-            return false;
-          }
-        } else {
-          return false;
-        }
-        out_kind = 2;
-        break;
+  for (size_t oi = 0; oi < m.ops.size(); ++oi)
+    for (int k = 0; !reached[oi] && k < m.ops[oi].n_out; ++k)
+      if (!live[m.out(m.ops[oi], k).v]) {
+        ir::Type& t = m.types[m.out(m.ops[oi], k).v];
+        t = ir::Type::scalar(t.elem);
       }
-      case OpKind::Unary:
-      case OpKind::Binary:
-      case OpKind::Ternary:
-      case OpKind::Cmp:
-      case OpKind::Select:
-      case OpKind::Cast:
-        if (op.flags & ir::kMayThrow) return false;
-        if (op.kind == OpKind::Cast && (ir::CastOp)op.sub != ir::CastOp::ToF64)
-          return false;
-        for (int k = 0; k < op.n_in; ++k)
-          if (kind_of(m_.in(op, k)) != 0) out_kind = 2;
-        break;
-      case OpKind::TargetAdd:
-        break;
-      default:
-        return false;
-    }
-    for (int k = 0; k < op.n_out; ++k) kind[m_.out(op, k).v] = out_kind;
-  }
-  return false;
-}
-
-// Merge each eligible loop with the eligible loop that follows it over the
-// same range, when only constants sit between them and the second body
-// reads none of those constants.
-void Vectorizer::fuse_in(uint32_t region) {
-  for (size_t pos = 0; pos < m_.regions[region].ops.size(); ++pos) {
-    Loop first;
-    if (!loop_of(m_.regions[region].ops[pos], &first) || !eligible(first))
-      continue;
-    for (;;) {
-      const std::vector<uint32_t>& ops = m_.regions[region].ops;
-      size_t next = pos + 1;
-      std::unordered_set<uint32_t> between;
-      while (next < ops.size() && m_.ops[ops[next]].kind == OpKind::Const) {
-        between.insert(m_.out(m_.ops[ops[next]]).v);
-        ++next;
-      }
-      Loop second;
-      if (next >= ops.size() || !loop_of(ops[next], &second) ||
-          second.N != first.N || !eligible(second))
-        break;
-      Region& b2 = m_.regions[m_.ops[second.op].first_region];
-      bool reads_between = false;
-      for (uint32_t oi : b2.ops) {
-        const ir::Op& op = m_.ops[oi];
-        for (int k = 0; k < op.n_in; ++k)
-          reads_between |= between.count(m_.in(op, k).v) != 0;
-      }
-      if (reads_between) break;
-      Region& b1 = m_.regions[m_.ops[first.op].first_region];
-      const ValueId iv1 = b1.args[0], iv2 = b2.args[0];
-      std::vector<uint32_t> moved(b2.ops.begin(), b2.ops.end() - 1);
-      for (uint32_t oi : moved) {
-        const ir::Op& op = m_.ops[oi];
-        for (int k = 0; k < op.n_in; ++k)
-          if (m_.operands[op.first_in + (uint32_t)k] == iv2)
-            m_.operands[op.first_in + (uint32_t)k] = iv1;
-      }
-      b1.ops.insert(b1.ops.end() - 1, moved.begin(), moved.end());
-      b2.ops.clear();
-      m_.regions[region].ops.erase(m_.regions[region].ops.begin() +
-                                   (std::ptrdiff_t)next);
-      ++stats_.loops_fused;
-    }
-  }
-}
-
-bool Vectorizer::vectorize(uint32_t region, size_t pos, const Loop& loop) {
-  const ir::Op fop = m_.ops[loop.op];
-  const Region body = m_.region(fop, 0);
-  const ValueId iv = body.args[0];
-  const int64_t N = loop.N;
-  // Emit into a scratch region, then splice it in place of the loop.
-  const uint32_t tmp = (uint32_t)m_.regions.size();
-  m_.regions.emplace_back();
-  Builder b(m_);
-  b.set_region(tmp);
-  std::unordered_map<uint32_t, ValueId> vec;  // body value -> new value
-  std::unordered_map<uint32_t, bool> per_row;
-  ValueId iota;
-  const auto map_in = [&](ValueId v) {
-    if (v == iv) {
-      if (!iota.valid()) {
-        std::vector<int32_t> r((size_t)N);
-        for (int64_t k = 0; k < N; ++k) r[(size_t)k] = (int32_t)k;
-        iota = b.constant_ivec(r);
-      }
-      return iota;
-    }
-    const auto it = vec.find(v.v);
-    return it == vec.end() ? v : it->second;
-  };
-  const auto is_row = [&](ValueId v) {
-    if (v == iv) return true;
-    const auto it = per_row.find(v.v);
-    return it != per_row.end() && it->second;
-  };
-  for (uint32_t oi : body.ops) {
-    // A copy: the Builder appends to m_.ops and m_.types.
-    const ir::Op op = m_.ops[oi];
-    if (op.kind == OpKind::Yield) break;
-    const ValueId y = op.n_out ? m_.out(op) : ValueId{};
-    const Type ty = op.n_out ? m_.type(y) : Type{};
-    switch (op.kind) {
-      case OpKind::Const:
-        vec[y.v] =
-            b.emit1(OpKind::Const, op.sub, {}, ty, op.aux, op.law, op.flags);
-        per_row[y.v] = false;
-        break;
-      case OpKind::Extract: {
-        const ValueId x = m_.in(op, 0);
-        bool row = false;
-        for (int k = 1; k < op.n_in; ++k) row |= is_row(m_.in(op, k));
-        if (!row) {
-          std::vector<ValueId> ins;
-          for (int k = 0; k < op.n_in; ++k) ins.push_back(map_in(m_.in(op, k)));
-          vec[y.v] = b.emit1(OpKind::Extract, op.sub, ins, ty, op.aux, op.law,
-                             op.flags);
-          per_row[y.v] = false;
-          break;
-        }
-        const Type t = m_.type(x);
-        ValueId out;
-        if (op.n_in == 2 && m_.in(op, 1) == iv) {
-          out = x;  // x[n] for every n is x itself
-        } else if (op.n_in == 2) {
-          out = b.gather(x, map_in(m_.in(op, 1)));
-        } else {
-          const ValueId i0 = m_.in(op, 1), i1 = m_.in(op, 2);
-          int64_t c = 0;
-          std::vector<int32_t> idx((size_t)N);
-          if (i0 == iv) {
-            const_i32(i1, &c);
-            for (int64_t n = 0; n < N; ++n)
-              idx[(size_t)n] = (int32_t)(c * t.dims[0] + n);
-          } else {
-            const_i32(i0, &c);
-            for (int64_t n = 0; n < N; ++n)
-              idx[(size_t)n] = (int32_t)(c + n * t.dims[0]);
-          }
-          out = b.gather(x, b.constant_ivec(idx));
-        }
-        vec[y.v] = out;
-        per_row[y.v] = true;
-        break;
-      }
-      case OpKind::Unary:
-      case OpKind::Binary:
-      case OpKind::Ternary:
-      case OpKind::Cmp:
-      case OpKind::Select:
-      case OpKind::Cast: {
-        bool row = false;
-        std::vector<ValueId> ins;
-        for (int k = 0; k < op.n_in; ++k) {
-          row |= is_row(m_.in(op, k));
-          ins.push_back(map_in(m_.in(op, k)));
-        }
-        Type t = ty;
-        if (row) {
-          t.rank = 1;
-          t.dims = {{(int32_t)N, 1, 1, 1}};
-        }
-        vec[y.v] = b.emit1(op.kind, op.sub, ins, t, op.aux, op.law, op.flags);
-        per_row[y.v] = row;
-        break;
-      }
-      case OpKind::TargetAdd: {
-        const ValueId x = m_.in(op, 0);
-        ValueId v = map_in(x);
-        // The same scalar N times: one addition per element, as before.
-        if (!is_row(x)) v = b.broadcast(v, Type::vec((int32_t)N));
-        b.target_add(v);
-        break;
-      }
-      default:
-        throw std::logic_error("vectorize_stanlir_loops: ineligible op");
-    }
-  }
-  std::vector<uint32_t>& ops = m_.regions[region].ops;
-  std::vector<uint32_t> repl = m_.regions[tmp].ops;
-  m_.regions[tmp].ops.clear();
-  ops.erase(ops.begin() + (std::ptrdiff_t)pos);
-  ops.insert(ops.begin() + (std::ptrdiff_t)pos, repl.begin(), repl.end());
-  ++stats_.loops_vectorized;
-  return true;
-}
-
-void Vectorizer::walk(uint32_t region) {
-  fuse_in(region);
-  index();
-  for (size_t pos = 0; pos < m_.regions[region].ops.size(); ++pos) {
-    const uint32_t oi = m_.regions[region].ops[pos];
-    Loop loop;
-    if (loop_of(oi, &loop) && eligible(loop)) {
-      const size_t before = m_.regions[region].ops.size();
-      vectorize(region, pos, loop);
-      index();
-      // Continue after the ops that replaced the loop.
-      pos += m_.regions[region].ops.size() - before;
-      continue;
-    }
-    const ir::Op op = m_.ops[oi];
-    for (int k = 0; k < op.n_regions; ++k) walk(op.first_region + (uint32_t)k);
-  }
-}
-
-VectorizeStats Vectorizer::run() {
-  if (fn_ >= m_.functions.size())
-    throw std::invalid_argument("vectorize_stanlir_loops: no such function");
-  index();
-  walk(m_.functions[fn_].body);
-  return stats_;
-}
-
-}  // namespace
-
-VectorizeStats vectorize_stanlir_loops(ir::Module& m, uint32_t fn) {
-  return Vectorizer(m, fn).run();
-}
-
-VectorizeStats vectorize_stanlir_loops(ir::Module& m) {
-  VectorizeStats total;
-  for (uint32_t fn = 0; fn < m.functions.size(); ++fn) {
-    const VectorizeStats st = vectorize_stanlir_loops(m, fn);
-    total.loops_vectorized += st.loops_vectorized;
-    total.loops_fused += st.loops_fused;
-  }
-  return total;
+  return n;
 }
 
 }  // namespace stanli
