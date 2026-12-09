@@ -388,7 +388,7 @@ def emit_check(fam, c, env, L):
             argat[op["outs"][0]] = fam["args"].index(params[int(prog["pool"][consts[op["ins"][1]]])])
     V = Code(prog["pool"], consts, argat, ops)
     L.append(f"  // {fn}({', '.join(params)}, idx)")
-    L.append(f"  static void {fn}(const double* x, double idx) {{")
+    L.append(f"  [[gnu::always_inline]] static void {fn}(const double* x, double idx) {{")
     body = []
     emit_block(ops, V, prog, fam, "    ", body)
     L += body
@@ -662,6 +662,13 @@ def emit_family(fam, env):
     L.append(f"  static constexpr bool kSupport = {'true' if fam['support'] else 'false'};")
     for c in range(nc):
         emit_check(fam, c, env, L)
+    L.append("  template <int c>")
+    L.append("  [[gnu::always_inline]] static void check(const double* x, double idx) {")
+    for c, (fn, _) in enumerate(fam["checks"]):
+        L.append(f"    {'if' if c == 0 else 'else if'} constexpr (c == {c}) {fn}(x, idx);")
+    L.append("    (void)x;")
+    L.append("    (void)idx;")
+    L.append("  }")
     L.append("  static void check(int c, const double* x, double idx) {")
     L.append("    switch (c) {")
     for c, (fn, _) in enumerate(fam["checks"]):
@@ -682,40 +689,63 @@ def emit_family(fam, env):
         keeps.add((1 << len(masks)) - 1)
         keeps.add(sum(1 << t for t, m in enumerate(masks) if m & active))
     keeps = sorted(k for k in keeps if k)
-    # One element function per kept set: the terms of one element, summed
-    # in order and lowered together, so the pipeline shares what the terms
-    # have in common and the pullback combines every path to an argument
-    # within the element. Then one variant of it per distinct set of ops
-    # that the arguments of length 1 move to the prologue.
-    variants, table, n_pre = {}, {}, 0
+    # A call with more than one element splits its kept terms by stage
+    # (P1): a term that reads only arguments of length 1 is the same at
+    # every element, so it runs once and counts N times, as Stan Math's
+    # sum(...) * N / size(...) does; the other terms run per element. Each
+    # set of terms is one function of one element, summed in order and
+    # lowered together, so the pipeline shares what the terms have in
+    # common and the pullback combines every path to an argument within
+    # the element. Per element, the ops that read only arguments of length
+    # 1 move to a prologue, one variant per distinct set of such ops. A
+    # call of one element, and each element of an elementwise call, runs
+    # every kept term per element.
+    full = (1 << K) - 1
+    NONE = 0xFFFF
+    lowered, variants, n_pre = {}, {}, 0
+    etab, ctab = {}, {}
+
+    def variant_of(terms, scalars):
+        nonlocal n_pre
+        if terms not in lowered:
+            lowered[terms] = lower_element(fam, terms, env)
+            lowered[terms]["deps"] = deps(lowered[terms])
+        el = lowered[terms]
+        h = hoisted(el, el["deps"], scalars) if scalars != full else frozenset()
+        key = (terms, h)
+        if key not in variants:
+            variants[key] = len(variants)
+            L.append(f"  // {el['name']}, " +
+                     (f"{len(h)} ops once per call" if h else "every op per element"))
+            n_pre = max(n_pre, emit_variant(fam, el, variants[key], h, L))
+        return variants[key]
     for keep in keeps:
-        el = lower_element(fam, keep, env)
-        d = deps(el)
         for scalars in range(1 << K):
-            # Every argument of length 1 is a call of one element: nothing
-            # to share across elements.
-            h = hoisted(el, d, scalars) if scalars != (1 << K) - 1 else frozenset()
-            key = (keep, h)
-            if key not in variants:
-                variants[key] = len(variants)
-                L.append(f"  // {el['name']}, " +
-                         (f"{len(h)} ops once per call" if h else "every op per element"))
-                n_pre = max(n_pre, emit_variant(fam, el, variants[key], h, L))
-            table[(keep, scalars)] = variants[key]
+            if scalars == full:
+                etab[(keep, scalars)], ctab[(keep, scalars)] = variant_of(keep, full), NONE
+                continue
+            once = sum(1 << t for t, m in enumerate(masks) if (m & ~scalars) == 0)
+            ek, ck = keep & ~once, keep & once
+            etab[(keep, scalars)] = variant_of(ek, scalars) if ek else NONE
+            ctab[(keep, scalars)] = variant_of(ck, full) if ck else NONE
     L.append(f"  static constexpr int kPre = {max(n_pre, 1)};")
-    L.append("  // The variant for the kept terms and the arguments of length 1.")
-    L.append("  static unsigned variant(unsigned keep, unsigned scalars) {")
-    L.append("    switch (keep) {")
-    for keep in keeps:
-        L.append(f"      case {keep}u: {{")
-        row = [table[(keep, s)] for s in range(1 << K)]
-        L.append(f"        static constexpr unsigned v[{len(row)}] = {{"
-                 + ", ".join(map(str, row)) + "};")
-        L.append("        return v[scalars];")
-        L.append("      }")
-    L.append("    }")
-    L.append(f"    return {len(variants)};")
-    L.append("  }")
+    L.append(f"  static constexpr unsigned kNone = {NONE};")
+    for fn_, tab, what in (("variant", etab, "the terms that run per element"),
+                           ("call_variant", ctab, "the terms that run once per call")):
+        L.append(f"  // The variant of {what}, for the kept terms and the")
+        L.append("  // arguments of length 1 (all of them: a call of one element).")
+        L.append(f"  static unsigned {fn_}(unsigned keep, unsigned scalars) {{")
+        L.append("    switch (keep) {")
+        for keep in keeps:
+            L.append(f"      case {keep}u: {{")
+            row = [tab[(keep, s_)] for s_ in range(1 << K)]
+            L.append(f"        static constexpr unsigned v[{len(row)}] = {{"
+                     + ", ".join(map(str, row)) + "};")
+            L.append("        return v[scalars];")
+            L.append("      }")
+        L.append("    }")
+        L.append("    return kNone;")
+        L.append("  }")
     L.append("  // Once per call: the values of the variant that read only arguments")
     L.append("  // of length 1, at x.")
     L.append("  template <bool kGrad>")
@@ -740,6 +770,28 @@ def emit_family(fam, env):
         L.append(f"        return v{vid}<kGrad>(x, pre, g, act);")
     L.append("    }")
     L.append("    return 0.0;")
+    L.append("  }")
+    L.append("  // Each variant as a type, for visit: fn(E<v>{}) compiles a loop over the")
+    L.append("  // elements once per variant, and dispatches once per call.")
+    for (terms, h), vid in variants.items():
+        L.append(f"  struct E{vid} {{")
+        L.append("    template <bool kGrad>")
+        L.append("    [[gnu::always_inline]] static double run(const double* x, const double* pre,")
+        L.append("                                             double* g, unsigned act) {")
+        L.append(f"      return v{vid}<kGrad>(x, pre, g, act);")
+        L.append("    }")
+        L.append("    template <bool kGrad>")
+        L.append("    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {")
+        L.append(f"      {'v%d_prologue<kGrad>(x, pre);' % vid if h else '(void)x; (void)pre;'}")
+        L.append("    }")
+        L.append("  };")
+    L.append("  template <class Fn>")
+    L.append("  static void visit(unsigned v, Fn&& fn) {")
+    L.append("    switch (v) {")
+    for vid in variants.values():
+        L.append(f"      case {vid}u:")
+        L.append(f"        return fn(E{vid}{{}});")
+    L.append("    }")
     L.append("  }")
     L.append("};")
     return "\n".join(L) + "\n"

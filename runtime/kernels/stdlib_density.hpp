@@ -36,6 +36,8 @@
 #include <initializer_list>
 #include <limits>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace stanli {
@@ -90,6 +92,12 @@ struct CompensatedSum {
   }
 };
 
+// fn(std::integral_constant<int, c>{}) for each check c of F, in order.
+template <class F, class Fn, int... cs>
+inline void for_each_check(std::integer_sequence<int, cs...>, Fn&& fn) {
+  (fn(std::integral_constant<int, cs>{}), ...);
+}
+
 template <class F>
 void density_fwd(KernelCtx& ctx) {
   constexpr int K = F::kArgs;
@@ -122,8 +130,9 @@ void density_fwd(KernelCtx& ctx) {
   // 1-based index when that argument is a vector; a check of an empty
   // argument checks nothing. Elementwise, each element is checked as one
   // scalar call checks it.
-  if (!mode.elementwise && run_checks) {
-    for (int c = 0; c < F::kChecks; ++c) {
+  if (!mode.elementwise && run_checks)
+    for_each_check<F>(std::make_integer_sequence<int, F::kChecks>{}, [&](auto C) {
+      constexpr int c = decltype(C)::value;
       int64_t len = 1;
       for (int k = 0; k < K; ++k)
         if ((F::kCheckArgs[c] >> k) & 1) len = a[k].len == 1 ? len : a[k].len;
@@ -134,39 +143,35 @@ void density_fwd(KernelCtx& ctx) {
         for (int k = 0; k < K; ++k)
           if ((F::kCheckArgs[c] >> k) & 1)
             x[k] = a[k].data[a[k].len == 1 ? 0 : n];
-        F::check(c, x, named_vector ? (double)(n + 1) : 0.0);
+        F::template check<c>(x, named_vector ? (double)(n + 1) : 0.0);
       }
-    }
-  }
+    });
   const auto outside_support = [&]() {
     return F::kSupport && F::support(x) == -std::numeric_limits<double>::infinity();
   };
-  // The ops that read only arguments of length 1 run once per call, in
-  // the prologue, when there is more than one element; the element runs
-  // the rest, in the order of the lowered element, so the values are those
-  // of an element that ran every op. An elementwise call stands for one
-  // scalar call per element and must give its bits, NaN signs included,
-  // which the C++ compiler does not keep between two differently compiled
-  // copies of an op; it runs every op per element, as a scalar call does.
-  unsigned scalars = 0;
-  const int64_t elements = mode.elementwise ? 1 : N;
-  if (elements > 1)
+  // A summed call of more than one element runs the kept terms that read
+  // only arguments of length 1 once and counts them N times (call_variant),
+  // and the others per element (variant), whose ops that read only
+  // arguments of length 1 run once, in the prologue, before the first
+  // element. A call of one element runs every kept term, as does each
+  // element of an elementwise call, which stands for one scalar call per
+  // element and must give its bits, NaN signs included; the C++ compiler
+  // does not keep NaN signs between two differently compiled copies of an
+  // op.
+  const unsigned all_scalar = (1u << K) - 1;
+  unsigned scalars = all_scalar;
+  if (!mode.elementwise && N > 1) {
+    scalars = 0;
     for (int k = 0; k < K; ++k) scalars |= (a[k].len == 1 ? 1u : 0u) << k;
-  const unsigned variant = keep ? F::variant(keep, scalars) : 0;
-  // The prologue runs just before the first element of a summed call,
-  // after the checks and the support have passed, so that it raises
-  // nothing that the elements would not.
+  }
+  const unsigned variant = keep ? F::variant(keep, scalars) : F::kNone;
+  const unsigned once = keep ? F::call_variant(keep, scalars) : F::kNone;
   double pre[F::kPre];
-  const auto prologue = [&]() {
-    if (keep && elements > 1)
-      grad ? F::template prologue<true>(variant, x, pre)
-           : F::template prologue<false>(variant, x, pre);
-  };
   // One element at x: its kept terms, lowered and emitted together, with
   // every term's partials added into g.
   const auto element = [&]() {
     std::fill(g, g + K, 0.0);
-    if (keep == 0) return 0.0;
+    if (variant == F::kNone) return 0.0;
     return grad ? F::template element<true>(variant, x, pre, g, mode.active)
                 : F::template element<false>(variant, x, pre, g, mode.active);
   };
@@ -177,7 +182,8 @@ void density_fwd(KernelCtx& ctx) {
     for (int64_t n = 0; n < M; ++n) {
       load(n);
       if (run_checks)
-        for (int c = 0; c < F::kChecks; ++c) F::check(c, x, 0.0);
+        for_each_check<F>(std::make_integer_sequence<int, F::kChecks>{},
+                          [&](auto C) { F::template check<decltype(C)::value>(x, 0.0); });
       if (keep != 0 && outside_support()) {
         ctx.out.data[n] = kNegInf;
         if (grad) {
@@ -229,19 +235,62 @@ void density_fwd(KernelCtx& ctx) {
     }
   }
   load(0);
-  prologue();
   CompensatedSum lp, gs[K];
-  for (int64_t n = 0; n < N; ++n) {
-    load(n);
-    lp.add(element());
-    if (!grad) continue;
-    for (int k = 0; k < K; ++k) {
-      if (a[k].len == 1)
-        gs[k].add(g[k]);
-      else
-        ctx.scratch[off[k] + n] = g[k];
-    }
+  if (once != F::kNone) {
+    // The terms that are the same at every element: once, times N.
+    std::fill(g, g + K, 0.0);
+    const double v =
+        grad ? F::template element<true>(once, x, pre, g, mode.active)
+             : F::template element<false>(once, x, pre, g, mode.active);
+    lp.add((double)N * v);
+    if (grad)
+      for (int k = 0; k < K; ++k)
+        if (a[k].len == 1) gs[k].add((double)N * g[k]);
   }
+  if (variant == F::kNone && grad)
+    for (int k = 0; k < K; ++k)
+      if (a[k].len != 1) std::fill(ctx.scratch + off[k], ctx.scratch + off[k] + N, 0.0);
+  // The elements, in a loop compiled for the variant. Its prologue runs
+  // after the checks and the support have passed, so that it raises nothing
+  // that the elements would not.
+  // The accumulators, arguments and partials are locals of the loop, so
+  // that the stores of partials to the scratch cannot alias them.
+  const auto loop = [&](auto E, auto G) {
+    using V = decltype(E);
+    constexpr bool kGrad = decltype(G)::value;
+    V::template prologue<kGrad>(x, pre);
+    CompensatedSum l = lp, s[K];
+    double xv[K], gv[K];
+    const double* data[K];
+    int64_t step[K];
+    double* __restrict out[K];
+    for (int k = 0; k < K; ++k) {
+      s[k] = gs[k];
+      data[k] = a[k].data;
+      step[k] = a[k].len == 1 ? 0 : 1;
+      out[k] = ctx.scratch + off[k];
+    }
+    const unsigned act = mode.active;
+    for (int64_t n = 0; n < N; ++n) {
+      for (int k = 0; k < K; ++k) xv[k] = data[k][n * step[k]];
+      for (int k = 0; k < K; ++k) gv[k] = 0.0;
+      l.add(V::template run<kGrad>(xv, pre, gv, act));
+      if constexpr (kGrad) {
+        for (int k = 0; k < K; ++k) {
+          if (step[k] == 0)
+            s[k].add(gv[k]);
+          else
+            out[k][n] = gv[k];
+        }
+      }
+    }
+    lp = l;
+    for (int k = 0; k < K; ++k) gs[k] = s[k];
+  };
+  if (variant != F::kNone)
+    F::visit(variant, [&](auto E) {
+      grad ? loop(E, std::true_type{}) : loop(E, std::false_type{});
+    });
   ctx.out.data[0] = lp.value();
   if (!grad) return;
   for (int k = 0; k < K; ++k)
