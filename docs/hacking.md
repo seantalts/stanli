@@ -233,7 +233,9 @@ Step by step:
    build with the JIT, a worker thread compiles the program while the
    runners keep interpreting, and each runner switches to the Cranelift
    code at the start of its next evaluation once the code is ready. Both
-   give the same bits. `STANLI_DISABLE_JIT=1` keeps the interpreter. Copies of an `Executor`
+   give the same bits. When the program has as many runners as the process
+   has cores (chains on every core), the runner that reaches the count
+   compiles instead, so that the worker does not take a core from them. `STANLI_DISABLE_JIT=1` keeps the interpreter. Copies of an `Executor`
    share the program and keep their own parameters, outputs and runner.
 
 7. **Forward, then reverse.** The forward function computes the log
