@@ -1548,20 +1548,29 @@ Prog run_dot_program(int64_t n, int32_t sa, int32_t sb, uint8_t variant,
         // A container that no parameter or Arg is, so the Bwd cannot read it
         // in place.
         const ValueId scaled = mul(b, th, b.constant(1.5));
+        // Name each run before the dot: compilers evaluate a call's
+        // arguments in different orders, and the pass depends on which run
+        // comes first (see case 4).
         switch (case_kind) {
-          case 0:  // an active run and a data run: both fuse
-            b.target_add(dot(b.gather_run(th, ia, (int32_t)n),
-                             b.gather_run(d, ib, (int32_t)n)));
+          case 0: {  // an active run and a data run: both fuse
+            const ValueId x = b.gather_run(th, ia, (int32_t)n);
+            const ValueId y = b.gather_run(d, ib, (int32_t)n);
+            b.target_add(dot(x, y));
             break;
-          case 1:  // two runs of a parameter, both active: both fuse
-            b.target_add(dot(b.gather_run(th, ib, (int32_t)n),
-                             b.gather_run(th, ia, (int32_t)n)));
+          }
+          case 1: {  // two runs of a parameter, both active: both fuse
+            const ValueId x = b.gather_run(th, ib, (int32_t)n);
+            const ValueId y = b.gather_run(th, ia, (int32_t)n);
+            b.target_add(dot(x, y));
             break;
-          case 2:  // a run of a computed container against an active run:
-                   // the container's run is read by the Bwd, so it stays
-            b.target_add(dot(b.gather_run(scaled, ia, (int32_t)n),
-                             b.gather_run(th, ib, (int32_t)n)));
+          }
+          case 2: {  // a run of a computed container against an active run:
+                     // the container's run is read by the Bwd, so it stays
+            const ValueId x = b.gather_run(scaled, ia, (int32_t)n);
+            const ValueId y = b.gather_run(th, ib, (int32_t)n);
+            b.target_add(dot(x, y));
             break;
+          }
           case 3: {  // a run against a whole vector computed before it
             const ValueId e =
                 b.unary(UnaryOp::Exp, b.gather_run(d, ib, (int32_t)n));

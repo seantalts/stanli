@@ -326,17 +326,15 @@ int64_t run_start(double raw, int64_t n, int64_t size) {
 }
 
 // A contracted multiply-add (kFmaContracted): one rounding where the
-// hardware fuses, two where it cannot, never a software fma. The JIT
-// (rust/stanli_jit, make_isa) fuses on x86-64 when CPUID reports FMA3 and
-// AVX, even in a baseline SSE2 build, so the interpreter asks the CPU the
-// same question to give the same bits.
+// hardware fuses, two where it cannot. The JIT (rust/stanli_jit, make_isa)
+// fuses on x86-64 when CPUID reports FMA3 and AVX, even in a baseline SSE2
+// build, so the interpreter asks the CPU the same question to give the same
+// bits. It then calls libm's fma, which rounds once as the instruction does;
+// compiling the instruction into this file would put an FMA instruction in
+// the baseline library (tools/check_isa_baseline.py).
 #if !defined(__aarch64__) && !defined(__FMA__) && defined(__x86_64__) && \
     (defined(__clang__) || defined(__GNUC__))
 #define STANLI_INTERP_RUNTIME_FMA 1
-__attribute__((target("fma"))) double hardware_fma(double a, double b,
-                                                   double c) {
-  return std::fma(a, b, c);
-}
 bool cpu_has_fma() {
   __builtin_cpu_init();
   return __builtin_cpu_supports("fma") && __builtin_cpu_supports("avx");
@@ -348,7 +346,7 @@ inline double contracted_fma(double a, double b, double c) {
   return std::fma(a, b, c);
 #elif defined(STANLI_INTERP_RUNTIME_FMA)
   static const bool has_fma = cpu_has_fma();
-  return has_fma ? hardware_fma(a, b, c) : a * b + c;
+  return has_fma ? std::fma(a, b, c) : a * b + c;
 #else
   return a * b + c;
 #endif

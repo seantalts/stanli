@@ -1407,7 +1407,13 @@ void test_callback_parity() {
                     pair(fun("log_mix", {lit_real(0.3), y1(), y2()}),
                          fun("log1m", {fun("inv_logit", {y1()})})),
                     [](double a, double b, double) {
-                      return std::vector<double>{sm::log_mix(0.3, a, b),
+                      // Read theta at run time, as the program does. With a
+                      // constant theta the compiler folds log(0.3) and
+                      // log1m(0.3) correctly rounded, and the libm that the
+                      // program calls can differ in the last bit (Windows).
+                      volatile double theta_in = 0.3;
+                      const double theta = theta_in;
+                      return std::vector<double>{sm::log_mix(theta, a, b),
                                                  sm::log1m(sm::inv_logit(a))};
                     }});
   for (const Body& body : bodies) {
