@@ -1956,6 +1956,9 @@ void test_values_compile_lazily() {
   // program's JitPolicy::min_runs-th values run: chains that each evaluate
   // log_prob<double> once never compile it, while a caller of log_density
   // or of a standalone function interprets min_runs - 1 evaluations once.
+  // Inline, so that the run count alone decides (test_stanlir_background_jit
+  // covers the worker).
+  set_jit_compile_default(JitCompile::Inline);
   compiles.clear();
   const auto heavy_program = [](bool gradient) {
     auto m = std::make_shared<Module>();
@@ -2025,6 +2028,7 @@ void test_values_compile_lazily() {
   v.forward_values(&x, nullptr);
   expect_eq("a heavy values-only program compiles at once",
             (double)compiles.size(), 1.0);
+  set_jit_compile_default(JitCompile::Background);
   set_diagnostic_sink(nullptr);
   test_unsetenv("STANLI_JIT_STATS");
 }

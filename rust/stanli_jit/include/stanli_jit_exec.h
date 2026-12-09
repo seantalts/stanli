@@ -101,6 +101,11 @@ int32_t stanli_jit_exec_entry(const stanli_jit_exec* exec, uint32_t entry_idx,
  * check that stanli_jit_exec_run makes before every call. */
 int32_t stanli_jit_exec_current(const stanli_jit_exec* exec);
 
+/* A value that differs between this process and any process forked from
+ * it: the fork epoch, with the pid where fork tracking is unavailable.
+ * Never 0. */
+uint64_t stanli_jit_process_token(void);
+
 /* Unmaps the code. NULL is allowed. */
 void stanli_jit_exec_free(stanli_jit_exec* exec);
 

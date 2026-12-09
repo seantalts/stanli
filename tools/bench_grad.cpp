@@ -1,6 +1,10 @@
 // Per-gradient latency at fixed points, or file-to-bound-executor latency
-// with --prep (no warmup; one gradient after the timed preparation).
+// with --prep (no warmup; one gradient after the timed preparation, or
+// --gradients N,N,... of them). The timed modes compile StanLIR programs
+// inline, so that warmup ends with compiled code; --prep compiles as a
+// sampler does, in the background.
 #include <stanli/compile.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/model_adapter.hpp>
 
@@ -46,6 +50,7 @@ int benchmark_main(int argc, char** argv) {
   bool fast_math = false;
   stanli::ParallelWriteArray parallel_wa = stanli::ParallelWriteArray::Auto;
   std::vector<char*> kept;
+  std::vector<long> checkpoints;
   for (int i = 0; i < argc; ++i) {
     const std::string arg = argv[i];
     if (i >= 4 && arg == "--fast-math") {
@@ -63,6 +68,17 @@ int benchmark_main(int argc, char** argv) {
                      "bench_grad: --parallel-wa is auto, off or force\n");
         return 2;
       }
+    } else if (i >= 4 && arg == "--gradients" && i + 1 < argc) {
+      std::stringstream list(argv[++i]);
+      for (std::string tok; std::getline(list, tok, ',');)
+        checkpoints.push_back(std::atol(tok.c_str()));
+      for (size_t k = 0; k < checkpoints.size(); ++k)
+        if (checkpoints[k] <= 0 ||
+            (k && checkpoints[k] <= checkpoints[k - 1])) {
+          std::fprintf(stderr,
+                       "bench_grad: --gradients takes increasing counts\n");
+          return 2;
+        }
     } else {
       kept.push_back(argv[i]);
     }
@@ -72,7 +88,8 @@ int benchmark_main(int argc, char** argv) {
   if (argc < 4) {
     std::fprintf(stderr,
                  "usage: bench_grad model.mir data.json N|--prep|--timed "
-                 "[--fast-math] [--parallel-wa=auto|off|force] [--warmup-ms N "
+                 "[--fast-math] [--parallel-wa=auto|off|force] "
+                 "[--gradients N,N,... (with --prep)] [--warmup-ms N "
                  "--measure-ms N --points N | "
                  "--points-file PATH]\n");
     return 2;
@@ -80,6 +97,8 @@ int benchmark_main(int argc, char** argv) {
   const bool prep_only = std::string(argv[3]) == "--prep";
   const bool timed = std::string(argv[3]) == "--timed";
   const int N = prep_only || timed ? 0 : std::atoi(argv[3]);
+  if (!prep_only)
+    stanli::ir::set_jit_compile_default(stanli::ir::JitCompile::Inline);
   if (!prep_only && !timed && N <= 0) {
     std::fprintf(stderr, "bench_grad: N must be positive\n");
     return 2;
@@ -166,17 +185,26 @@ int benchmark_main(int argc, char** argv) {
     report_driver(total_ns, -1, 0);
     const long long prep_rss = peak_rss_bytes();
     double first_gradient_s = std::nan("");
+    std::vector<double> at(checkpoints.size(), std::nan(""));
     try {
       const Time g0 = Clock::now();
       one();
       first_gradient_s =
           std::chrono::duration<double>(Clock::now() - g0).count();
+      long done = 1;
+      for (size_t k = 0; k < checkpoints.size(); ++k) {
+        for (; done < checkpoints[k]; ++done) one();
+        at[k] = std::chrono::duration<double>(Clock::now() - g0).count();
+      }
     } catch (const std::exception&) {
     }
     // <prep seconds> <n_params> <peak RSS bytes after prep, -1 if unknown>
-    // <first gradient seconds, nan if it threw>.
-    std::printf("%.9f %lld %lld %.9f\n", total_ns / 1e9, (long long)n, prep_rss,
+    // <first gradient seconds, nan if it threw>, then the seconds from the
+    // start of the first gradient to the end of each --gradients count.
+    std::printf("%.9f %lld %lld %.9f", total_ns / 1e9, (long long)n, prep_rss,
                 first_gradient_s);
+    for (double t : at) std::printf(" %.9f", t);
+    std::printf("\n");
     return 0;
   }
   if (timed) {

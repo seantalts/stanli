@@ -2452,3 +2452,25 @@ fn short_log_sum_exp_runs_inline() {
         }
     }
 }
+
+/// The process token is stable within a process and differs in a forked
+/// child, which is how the runtime tells that a compile started by the
+/// parent's worker thread will never finish in the child.
+#[test]
+fn process_token_changes_in_a_fork_child() {
+    let t = crate::stanli_jit_process_token();
+    assert_ne!(t, 0);
+    assert_eq!(crate::stanli_jit_process_token(), t);
+    #[cfg(unix)]
+    unsafe {
+        let pid = libc::fork();
+        assert!(pid >= 0);
+        if pid == 0 {
+            let child = crate::stanli_jit_process_token();
+            libc::_exit(if child != t && child != 0 { 0 } else { 1 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+}

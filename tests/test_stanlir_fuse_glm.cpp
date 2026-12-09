@@ -1238,6 +1238,8 @@ IrRun run_ir(const std::shared_ptr<ir::StanLirProgram>& p,
              const std::vector<double>& x, bool native,
              bool* native_ran = nullptr) {
   IrRun out;
+  // Inline, so that the third run is native whenever the JIT compiles.
+  ir::set_jit_compile_default(ir::JitCompile::Inline);
   try {
     ir::StanLirRunner r(p, native);
     for (int k = 0; k < (native ? 3 : 1); ++k) {
@@ -1249,6 +1251,7 @@ IrRun run_ir(const std::shared_ptr<ir::StanLirProgram>& p,
   } catch (const std::exception& e) {
     out.error = e.what();
   }
+  ir::set_jit_compile_default(ir::JitCompile::Background);
   return out;
 }
 

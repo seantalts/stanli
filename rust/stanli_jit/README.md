@@ -20,8 +20,8 @@ which the StanLIR loop engine uses by default; its other client is
 - [`include/stanli_jit_exec.h`](include/stanli_jit_exec.h) is this crate's
   own companion header. It declares `stanli_jit_available`,
   `stanli_jit_exec_install`, `stanli_jit_exec_run`,
-  `stanli_jit_exec_entry`, `stanli_jit_exec_current` and
-  `stanli_jit_exec_free`, which put a compiled `stanli_jit_code` into W^X
+  `stanli_jit_exec_entry`, `stanli_jit_exec_current`,
+  `stanli_jit_exec_free` and `stanli_jit_process_token`, which put a compiled `stanli_jit_code` into W^X
   memory and run one of its entries. `stanli_jit_exec_entry` gives an
   entry's address to a caller that runs it many times, such as a solver
   callback; that caller checks `stanli_jit_exec_current` once per batch of
@@ -34,8 +34,9 @@ which the StanLIR loop engine uses by default; its other client is
   the Fwd entry once and the Bwd entry once per result element, zeroes the
   adjoint ranges that the SLR1 buffer lists before each sweep, and writes
   each row where the io says; the runtime computes those ranges with
-  `touched_adjoint_ranges`.
-- `src/lib.rs` implements these nine functions, and they are the only
+  `touched_adjoint_ranges`. `stanli_jit_process_token` returns a value that
+  changes in the child of every fork.
+- `src/lib.rs` implements these ten functions, and they are the only
   global symbols of the prelinked archive.
 
 ## How a compile works
@@ -118,6 +119,11 @@ The runtime then keeps using the interpreter.
 
 ### Known differences from the interpreter
 
+The runtime compiles a program on a worker thread while its runners
+interpret, and each runner switches to the compiled code at the start of
+an evaluation once the code is ready, so which evaluations run compiled
+code depends on timing. That is sound only because both paths give the
+same bits. `test_jit_bits` checks it over the whole corpus (TESTING.md).
 The differential tests should allow for these:
 
 - Tape underflow and a missing data pointer report the interpreter's text
@@ -170,7 +176,11 @@ The differential tests should allow for these:
   the process id too only when registering the handler failed, because
   `getpid` is a system call on macOS. A raw `clone` that skips the atfork
   handlers is therefore not detected when the handler is registered. The child installs the `stanli_jit_code` again; it never unmaps
-  the parent's mapping.
+  the parent's mapping. The runtime's worker thread does not exist in a
+  child, so a compile that the parent queued or was running is compiled
+  again in the child, on the thread that runs the program.
+  `stanli_jit_process_token` tells the child that the compile was not its
+  own.
 - **Caps.** `STANLI_JIT_MAX_IR_BYTES` bounds the input, and the crate
   refuses more than 256 MiB of generated code.
 

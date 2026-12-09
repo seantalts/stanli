@@ -429,7 +429,7 @@ if(STANLI_ENABLE_JIT)
   # Measured on macOS arm64: without this step libstanli.dylib defined
   # Rust's ___muldc3 in place of libSystem's.
   set(_stanli_jit_api compile code_free version available exec_install
-      exec_run exec_entry exec_current exec_free)
+      exec_run exec_entry exec_current exec_free process_token)
   set(_stanli_jit_object ${_stanli_jit_out}/stanli_jit_prelinked.o)
   set(_stanli_jit_final ${_stanli_jit_cargo_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}stanli_jit_prelinked${CMAKE_STATIC_LIBRARY_SUFFIX})
   set(_stanli_jit_prelink ${CMAKE_C_COMPILER} -r -nostdlib)
@@ -1769,6 +1769,7 @@ set(STANLI_TESTS
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
   test_stanlir test_stanlir_passes test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_background_jit
   test_stanlir_reroll
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
@@ -1811,6 +1812,16 @@ if(STANLI_FAST_TEST_TUS)
 endif()
 add_test(NAME test_capi COMMAND test_capi
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+# Unloading the library while its JIT worker compiles (dlclose, as R does).
+if(STANLI_ENABLE_JIT AND STANLI_EMBED_STANC AND NOT WIN32)
+  add_executable(test_jit_unload tests/test_jit_unload.cpp)
+  target_link_libraries(test_jit_unload PRIVATE ${CMAKE_DL_LIBS}
+                        Threads::Threads)
+  add_dependencies(test_jit_unload stanli_shared)
+  add_test(NAME test_jit_unload
+           COMMAND test_jit_unload $<TARGET_FILE:stanli_shared>)
+  set_tests_properties(test_jit_unload PROPERTIES TIMEOUT 120)
+endif()
 # Its cases that run chains in threads need STAN_THREADS, which
 # STANLI_THREADS defines outside Emscripten, and it fails when the library
 # disagrees.
