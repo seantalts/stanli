@@ -3567,45 +3567,59 @@ Prog data_table_program(int32_t bad_j) {
       {1.5, 2.0, 3.25, 4.0, 0.5, 7.0});
 }
 
-void test_loop_data_tables() {
-  const Prog before = data_table_program(5);
+// The recorder on `before`; `n` gets the number of loops replaced.
+Prog recorded(const Prog& before, int* n = nullptr,
+              const LoopTableOptions& topt = {}, PassStats* st = nullptr) {
   Prog p = before;
-  PassStats st;
-  const int n = pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, &st);
-  // The inner loop's sqrt and the outer loop's log * lgamma; y[J[i]] only
-  // indexes and stays.
-  expect_count("tabled values", n, 2);
-  expect_count("stats", st.data_tables, 2);
+  const int k = pass_loop_data_tables(p.m, p.fn, PassOptions{}, topt, st);
+  if (n) *n = k;
+  return p;
+}
+
+// The same bits as `before` at every point, interpreted and in generated
+// code.
+void check_bits(const std::string& name, const Prog& before, const Prog& p,
+                const std::vector<std::vector<double>>& points) {
+  check_parity(name, before, p, points);
+  check_parity(name + ", generated code", before, p, points, 0.0, true);
+}
+
+void test_loop_data_tables() {
+  const std::vector<std::vector<double>> pts{{0.3}, {-1.5}, {kInf}, {kNaN}};
+  const Prog before = data_table_program(5);
+  int n = 0;
+  const Prog p = recorded(before, &n);
+  // Everything but the products with th is known: log, lgamma, sqrt and
+  // the index check go, and the loops become one loop over table rows.
+  expect_count("recorded", n, 1);
   expect_count("no log", count(p, OpKind::Unary, UnaryOp::Log), 0);
   expect_count("no lgamma", count(p, OpKind::Unary, UnaryOp::Lgamma), 0);
   expect_count("no sqrt", count(p, OpKind::Unary, UnaryOp::Sqrt), 0);
-  expect_count("loops stay", count(p, OpKind::For), 2);
   expect_count("index check proved", count(p, OpKind::CheckIndex), 0);
-  // The same bits: the table holds what the loop computed.
-  check_parity("data tables", before, p, {{0.3}, {-1.5}, {kInf}, {kNaN}});
+  check_bits("data tables", before, p, pts);
 
-  // A trip whose data-only slice throws (J[6] = 9 > 6) keeps the outer
-  // loop as it is; the inner loop still gets its table.
+  // A trip that throws (J[6] = 9 > 6) leaves the outer loop as it is; the
+  // inner loop, which does not depend on it, is still recorded.
   const Prog bad = data_table_program(9);
-  Prog pb = bad;
-  expect_count("throwing trip: inner only",
-               pass_loop_data_tables(pb.m, pb.fn, PassOptions{}), 1);
+  const Prog pb = recorded(bad, &n);
+  expect_count("throwing trip: inner only", n, 1);
   expect_count("throwing trip: check kept", count(pb, OpKind::CheckIndex), 1);
   expect_count("throwing trip: log kept",
                count(pb, OpKind::Unary, UnaryOp::Log), 1);
-  check_parity("data tables, throwing trip", bad, pb, {{0.3}});
+  check_bits("data tables, throwing trip", bad, pb, {{0.3}});
 
-  // Without data, y is not known: nothing is tabled.
+  // Without data, y is not known: log and lgamma stay.
   Prog nd = before;
   nd.m.data_pool.clear();
-  expect_count("no data", pass_loop_data_tables(nd.m, nd.fn, PassOptions{}), 0);
-  // Over the size limit: nothing is tabled.
-  Prog cap = before;
+  const Prog pn = recorded(nd, &n);
+  expect_true("no data: log kept", count(pn, OpKind::Unary, UnaryOp::Log) > 0);
+  check_parity("data tables, no data", nd, pn, {{0.3}});
+  // Over the size limit: nothing is recorded.
   LoopTableOptions small;
   small.cap_bytes = 8;
-  expect_count("cap",
-               pass_loop_data_tables(cap.m, cap.fn, PassOptions{}, small), 0);
-  // A value that depends on the parameter is never tabled.
+  recorded(before, &n, small);
+  expect_count("cap", n, 0);
+  // Only the trip index is known: the table loop would save nothing.
   const Prog act = build([](Builder& b) {
     const ValueId th = b.param(Type::scalar());
     const auto acc = b.for_loop(
@@ -3616,8 +3630,8 @@ void test_loop_data_tables() {
         });
     b.target_add(acc[0]);
   });
-  Prog pa = act;
-  expect_count("active", pass_loop_data_tables(pa.m, pa.fn, PassOptions{}), 0);
+  recorded(act, &n);
+  expect_count("active", n, 0);
 }
 
 // The shape of dogs: for (i in 0:3) { cnt += y[i * 3 : i * 3 + 2];
@@ -3702,93 +3716,47 @@ int carried_slots(const Prog& p) {
 
 void test_loop_carried_tables() {
   const auto pts = carried_points();
-  const auto tables = [](const Prog& before, FpMode mode) {
-    Prog p = before;
-    pass_loop_data_tables(p.m, p.fn, mode_options(mode));
-    return p;
-  };
-  // Default: cnt becomes a table, the product moves before the loop as one
-  // op over all trips, and the loop that is left only copies: a Gather.
-  {
-    const Prog before = carried_copy_program(Scale::Param, false, false);
-    const Prog p = tables(before, FpMode::Default);
-    expect_count("copy loop gone", count(p, OpKind::For), 0);
-    expect_count("one product", count(p, OpKind::Binary, BinaryOp::Mul), 2);
-    expect_true("copy is a gather", count(p, OpKind::Gather) >= 1);
-    // th[0]'s adjoint is one sum over all trips.
-    check_parity("carried copy", before, p, pts, 1e-14);
-    check_parity("carried copy native", before, p, pts, 1e-14, true);
-  }
-  // Strict with an active scalar: cnt is still tabled (the same bits), but
-  // the product stays in the loop, which keeps its copy target.
-  {
-    const Prog before = carried_copy_program(Scale::Param, false, false);
-    const Prog p = tables(before, FpMode::Strict);
-    expect_count("strict: loop kept", count(p, OpKind::For), 1);
-    expect_count("strict: only p carried", carried_slots(p), 1);
-    check_parity("strict carried", before, p, pts);
-  }
-  // Strict with slices only: every element is computed as before, and each
-  // copy has one source element, so the loop becomes a Gather.
-  {
-    const Prog before = carried_copy_program(Scale::Slice, false, false);
-    const Prog p = tables(before, FpMode::Strict);
-    expect_count("strict slices: loop gone", count(p, OpKind::For), 0);
-    check_parity("strict slices", before, p, pts);
-  }
-  // A source element that feeds two elements: Strict keeps the copy loop,
-  // whose adjoints the Gather would add in its own order; Default takes it.
-  {
-    const Prog before = carried_copy_program(Scale::Slice, true, false);
-    const Prog s = tables(before, FpMode::Strict);
-    expect_count("strict duplicate: loop kept", count(s, OpKind::For), 1);
-    check_parity("strict duplicate", before, s, pts);
-    const Prog d = tables(before, FpMode::Default);
-    expect_count("duplicate: loop gone", count(d, OpKind::For), 0);
-    check_parity("duplicate", before, d, pts, 1e-14);
-  }
+  int n = 0;
+  // Its index arithmetic costs no more than table reads would: the loop
+  // stays, and so do its bits.
+  for (Scale scale : {Scale::Param, Scale::Slice})
+    for (bool dup : {false, true}) {
+      const Prog before = carried_copy_program(scale, dup, false);
+      check_bits("carried", before, recorded(before), pts);
+    }
   // A checked Stan Math call stays in its trip, so that a trip that rejects
   // its argument does so after the trips before it have run.
-  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+  {
     const Prog before =
         carried_copy_program(Scale::Slice, false, false, false, true);
-    const Prog p = tables(before, mode);
-    const uint32_t body = p.m.functions[p.fn].body;
-    expect_count("checked: loop kept", count(p, OpKind::For), 1);
-    expect_count("checked: log1m not hoisted",
-                 count_in(p.m, body, OpKind::Unary, (int)UnaryOp::Log1m, false),
-                 0);
-    check_parity("checked", before, p, pts);
+    check_bits("checked", before, recorded(before), pts);
   }
   // A trip that throws leaves the loop as it is.
   {
     const Prog before = carried_copy_program(Scale::Param, false, true);
-    const Prog p = tables(before, FpMode::Default);
-    expect_count("throwing trip: loop kept", count(p, OpKind::For), 1);
+    const Prog p = recorded(before, &n);
+    expect_count("throwing trip: kept", n, 0);
     expect_count("throwing trip: slots kept", carried_slots(p), 2);
-    check_parity("throwing trip", before, p, {pts[0]});
+    check_bits("throwing trip", before, p, {pts[0]});
   }
-  // A data slot that is read after the loop becomes its final constant.
   {
     const Prog before = carried_copy_program(Scale::Param, false, false, true);
-    const Prog p = tables(before, FpMode::Default);
-    expect_count("read slot: loop gone", count(p, OpKind::For), 0);
-    check_parity("read slot", before, p, pts, 1e-14);
+    check_bits("read slot", before, recorded(before), pts);
   }
-  // With a constant scale, nothing in the loop depends on parameters: such
-  // a loop is constant folding's, and this pass leaves it alone.
-  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+  // With a constant scale only the unread slice of th is unknown: the loop
+  // carries nothing, and its results are constants.
+  {
     const Prog before = carried_copy_program(Scale::Constant, false, false);
-    const Prog p = tables(before, mode);
-    expect_count("constant scale: slots kept", carried_slots(p), 2);
-    check_parity("constant scale", before, p, pts);
+    const Prog p = recorded(before, &n);
+    expect_count("constant scale: nothing carried", carried_slots(p), 0);
+    check_bits("constant scale", before, p, pts);
   }
   // Without data, cnt is unknown: nothing changes.
   {
     Prog nd = carried_copy_program(Scale::Param, false, false);
     nd.m.data_pool.clear();
-    pass_loop_data_tables(nd.m, nd.fn, mode_options(FpMode::Default));
-    expect_count("no data: slots kept", carried_slots(nd), 2);
+    const Prog p = recorded(nd, &n);
+    expect_count("no data: slots kept", carried_slots(p), 2);
   }
 }
 
@@ -3986,108 +3954,230 @@ Prog keyed_program() {
       key);
 }
 
+// The constant upper bound of the first For in region r, or -1.
+double first_for_hi(const Module& m, uint32_t r) {
+  for (uint32_t oi : m.regions[r].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == OpKind::For)
+      for (const ir::Op& c : m.ops)
+        if (c.kind == OpKind::Const && c.n_out == 1 &&
+            m.out(c, 0) == m.in(op, 1))
+          return m.pool[c.aux];
+    for (int k = 0; k < op.n_regions; ++k) {
+      const double hi = first_for_hi(m, op.first_region + (uint32_t)k);
+      if (hi >= 0) return hi;
+    }
+  }
+  return -1;
+}
+double first_for_hi(const Prog& p) {
+  return first_for_hi(p.m, p.m.functions[p.fn].body);
+}
+
 void test_loop_compaction() {
   std::vector<double> sparse(20, 0.0);
   sparse[3] = 2.0;
   sparse[14] = 0.5;
   sparse[19] = 1.0;
   const std::vector<std::vector<double>> points{{0.3}, {1.7}, {-0.2}, {kNaN}};
+  int n = 0;
 
+  // The guard is known: the loop runs the 3 trips that do something.
   const Prog before = compaction_program(sparse, false, false);
-  Prog p = before;
-  PassStats st;
-  pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, &st);
-  expect_count("compacted", st.compacted_loops, 1);
-  check_parity("compaction", before, p, points);
+  const Prog p = recorded(before, &n);
+  expect_count("compacted", n, 1);
+  expect_true("compacted: 3 rows", first_for_hi(p) == 2);
+  expect_count("compacted: no guard", count(p, OpKind::Cmp), 0);
+  check_bits("compaction", before, p, points);
 
-  // No active trip: the loop runs zero times.
+  // No trip does anything: the loop goes.
   const Prog none =
       compaction_program(std::vector<double>(20, 0.0), false, false);
-  Prog pn = none;
-  PassStats sn;
-  pass_loop_data_tables(pn.m, pn.fn, PassOptions{}, {}, &sn);
-  expect_count("zero active trips: compacted", sn.compacted_loops, 1);
-  check_parity("compaction, zero active trips", none, pn, points);
+  const Prog pn = recorded(none, &n);
+  expect_count("zero active trips: no loop", count(pn, OpKind::For), 0);
+  check_bits("compaction, zero active trips", none, pn, points);
 
-  // Every trip active: nothing to skip.
+  // Every trip does something: the guard still goes.
   const Prog full =
       compaction_program(std::vector<double>(20, 1.0), false, false);
-  Prog pf = full;
-  PassStats sf;
-  pass_loop_data_tables(pf.m, pf.fn, PassOptions{}, {}, &sf);
-  expect_count("all active: kept", sf.compacted_loops, 0);
+  const Prog pf = recorded(full, &n);
+  expect_count("all active: no guard", count(pf, OpKind::Cmp), 0);
+  check_bits("compaction, all active", full, pf, points);
 
-  // A print before the guard runs on every trip: the loop stays.
+  // A print on a path that data decides runs as it is: the loop stays.
   const Prog printing = compaction_program(sparse, true, false);
-  Prog pp = printing;
-  PassStats sp;
-  pass_loop_data_tables(pp.m, pp.fn, PassOptions{}, {}, &sp);
-  expect_count("effect outside the guard: kept", sp.compacted_loops, 0);
-  check_parity("compaction, effect outside the guard", printing, pp, points);
+  const Prog pp = recorded(printing, &n);
+  expect_count("print on a known path: kept", n, 0);
+  check_bits("compaction, print", printing, pp, points);
 
-  // A trip whose index check fails: the probe throws and the loop stays, so
-  // it still throws at run time.
+  // A trip whose index check fails: the recording throws and the loop
+  // stays, so it still throws at run time.
   const Prog bad = compaction_program(sparse, false, true);
-  Prog pb = bad;
-  PassStats sb;
-  pass_loop_data_tables(pb.m, pb.fn, PassOptions{}, {}, &sb);
-  expect_count("throwing probe: kept", sb.compacted_loops, 0);
-  check_parity("compaction, throwing probe", bad, pb, points);
+  const Prog pb = recorded(bad, &n);
+  expect_count("throwing recording: kept", n, 0);
+  check_bits("compaction, throwing recording", bad, pb, points);
 
-  // The inner guard depends on the outer trip: one range of the trip table
-  // per outer trip.
+  // The inner guard depends on the outer trip: one loop over the 3 hits.
   const Prog keyed = keyed_program();
-  Prog pk = keyed;
-  PassStats sk;
-  pass_loop_data_tables(pk.m, pk.fn, PassOptions{}, {}, &sk);
-  expect_count("keyed: compacted", sk.compacted_loops, 1);
-  check_parity("compaction, keyed by the outer trip", keyed, pk, points);
+  const Prog pk = recorded(keyed, &n);
+  expect_count("keyed: recorded", n, 1);
+  expect_count("keyed: one loop", count(pk, OpKind::For), 1);
+  expect_true("keyed: 3 rows", first_for_hi(pk) == 2);
+  check_bits("compaction, keyed by the outer trip", keyed, pk, points);
 }
 
 // for (i in 1:20) { tab = {...2000 values...}; if (tab[i] != 0) acc += log(th
 // * i) * tab[i]; }: the guard reads a large constant that the body defines.
-// The probe evaluates the ops that do not depend on the trip once, not once
-// per trip.
-void test_loop_probe_invariants() {
+// The recorder evaluates it once, not once per trip.
+void test_loop_record_invariants() {
   std::vector<double> tab(2000, 0.0);
   tab[3] = 2.0;
   tab[14] = 0.5;
-  const auto program = [&] {
-    return build([&](Builder& b) {
-      const ValueId th = b.param(Type::scalar());
-      const auto acc = b.for_loop(
-          i32(b, 1), i32(b, 20), {b.constant(0.0)},
-          [&](ValueId i, const std::vector<ValueId>& c) {
-            const ValueId t = b.constant_vec(tab);
-            const ValueId one = i32(b, 1);
-            const ValueId i0 = b.binary(BinaryOp::ISub, i, one);
-            const ValueId yi = b.extract(t, {i0});
-            const ValueId on = b.cmp(CmpOp::Ne, yi, b.constant(0.0));
-            return b.if_else(
-                on,
-                [&] {
-                  const ValueId l = b.unary(
-                      UnaryOp::Log, mul(b, th, b.cast(CastOp::ToF64, i)));
-                  return std::vector<ValueId>{add(b, c[0], mul(b, l, yi))};
-                },
-                [&] { return std::vector<ValueId>{c[0]}; });
-          });
-      b.target_add(acc[0]);
-    });
-  };
-  const Prog before = program();
-  Prog p = before;
+  const Prog before = build([&](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto acc = b.for_loop(
+        i32(b, 1), i32(b, 20), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId t = b.constant_vec(tab);
+          const ValueId i0 = b.binary(BinaryOp::ISub, i, i32(b, 1));
+          const ValueId yi = b.extract(t, {i0});
+          const ValueId on = b.cmp(CmpOp::Ne, yi, b.constant(0.0));
+          return b.if_else(
+              on,
+              [&] {
+                const ValueId l =
+                    b.unary(UnaryOp::Log, mul(b, th, b.cast(CastOp::ToF64, i)));
+                return std::vector<ValueId>{add(b, c[0], mul(b, l, yi))};
+              },
+              [&] { return std::vector<ValueId>{c[0]}; });
+        });
+    b.target_add(acc[0]);
+  });
   PassStats st;
-  pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, &st);
-  expect_count("invariant probe: compacted", st.compacted_loops, 1);
-  // Per trip: the trip index, i - 1 and the Extract, Cmp and If of the
-  // guard chain; once: the table, the constants 1 and 0.0.
+  int n = 0;
+  const Prog p = recorded(before, &n, {}, &st);
+  expect_count("invariant: recorded", n, 1);
+  // Per trip: i - 1, the Extract and the Cmp, and in the 2 taken arms the
+  // Cast; each constant once.
   expect_true(
-      "invariant probe: evaluations (" + std::to_string(st.probe_evals) + ")",
-      st.probe_evals <= 20 * 4 + 4);
-  check_parity("invariant probe", before, p, {{0.3}, {1.7}, {kNaN}});
-  check_parity("invariant probe, generated code", before, p, {{0.3}, {1.7}},
-               0.0, true);
+      "invariant: evaluations (" + std::to_string(st.record_visits) + ")",
+      st.record_visits <= 20 * 3 + 2 + 10);
+  check_bits("invariant", before, p, {{0.3}, {1.7}, {kNaN}});
+}
+
+// Work on a known value that a table loop saves.
+ValueId known_chain(Builder& b, ValueId x) {
+  for (UnaryOp u : {UnaryOp::Log1p, UnaryOp::Exp, UnaryOp::Sqrt, UnaryOp::Log1p,
+                    UnaryOp::Exp})
+    x = b.unary(u, x);
+  return x;
+}
+
+// A loop binds its carried values all at once, before it sets its trip
+// index: `prev = i` carries the trip index into the next trip, and `(x, y) =
+// (y, x)` swaps two carried values. Binding them one at a time would read
+// the new index, or the value just bound.
+void test_loop_record_binding() {
+  const std::vector<std::vector<double>> pts{{0.3}, {-1.25}, {kNaN}};
+  int n = 0;
+  const Prog prev = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto r = b.for_loop(
+        i32(b, 1), i32(b, 6), {b.constant(0.0), i32(b, 0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId e = known_chain(b, b.cast(CastOp::ToF64, c[1]));
+          return std::vector<ValueId>{add(b, c[0], mul(b, th, e)), i};
+        });
+    b.target_add(r[0]);
+  });
+  const Prog pp = recorded(prev, &n);
+  expect_count("prev = i: recorded", n, 1);
+  check_bits("prev = i", prev, pp, pts);
+
+  const Prog swap = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto r = b.for_loop(
+        i32(b, 1), i32(b, 5),
+        {b.constant(0.0), b.constant(1.5), b.constant(4.0)},
+        [&](ValueId, const std::vector<ValueId>& c) {
+          const ValueId e = known_chain(b, c[1]);
+          return std::vector<ValueId>{add(b, c[0], mul(b, th, e)), c[2], c[1]};
+        });
+    b.target_add(r[0]);
+  });
+  const Prog ps = recorded(swap, &n);
+  expect_count("swap: recorded", n, 1);
+  check_bits("swap", swap, ps, pts);
+}
+
+// Control that parameters decide stays: an If on th keeps both arms (one
+// rejects), and a While on th inside a trip is copied whole.
+void test_loop_record_residual_control() {
+  std::vector<double> y{1.5, 0.0, 2.25, 0.0, 3.0, 0.5};
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId yv = b.data(Type::vec(6), 0);
+        const auto acc = b.for_loop(
+            i32(b, 0), i32(b, 5), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId yi = b.extract(yv, {i});
+              const ValueId g =
+                  b.unary(UnaryOp::Lgamma, add(b, yi, b.constant(1.0)));
+              const ValueId neg = b.cmp(CmpOp::Lt, th, b.constant(-5.0));
+              const ValueId t = b.if_else(
+                  neg,
+                  [&] {
+                    b.reject("th too small", {th});
+                    return std::vector<ValueId>{b.constant(0.0)};
+                  },
+                  [&] { return std::vector<ValueId>{mul(b, th, g)}; })[0];
+              // s = th; while (s < yi) s += 1;
+              const ValueId s = b.while_loop(
+                  {th},
+                  [&](const std::vector<ValueId>& w) {
+                    return std::make_pair(b.cmp(CmpOp::Lt, w[0], yi), w);
+                  },
+                  [&](const std::vector<ValueId>& w) {
+                    return std::vector<ValueId>{add(b, w[0], b.constant(1.0))};
+                  })[0];
+              return std::vector<ValueId>{add(b, add(b, c[0], t), s)};
+            });
+        b.target_add(acc[0]);
+      },
+      y);
+  int n = 0;
+  const Prog p = recorded(before, &n);
+  expect_count("residual: recorded", n, 1);
+  expect_count("residual: no lgamma", count(p, OpKind::Unary, UnaryOp::Lgamma),
+               0);
+  expect_true("residual: reject kept", count(p, OpKind::Reject) > 0);
+  expect_true("residual: while kept", count(p, OpKind::While) > 0);
+  check_bits("residual control", before, p, {{0.3}, {-1.25}, {-10.0}, {kNaN}});
+}
+
+// A loop that the vectorizer takes stays for it.
+void test_loop_record_vector_loop() {
+  std::vector<double> y{1.5, 2.0, 2.25, 4.0, 3.0, 0.5};
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId yv = b.data(Type::vec(6), 0);
+        b.for_loop(
+            i32(b, 0), i32(b, 5), {},
+            [&](ValueId i, const std::vector<ValueId>&) {
+              ValueId x = b.extract(yv, {i});
+              for (UnaryOp u : {UnaryOp::Log, UnaryOp::Exp, UnaryOp::Sqrt})
+                x = b.unary(u, x);
+              b.target_add(mul(b, th, x));
+              return std::vector<ValueId>{};
+            });
+      },
+      y);
+  int n = 0;
+  const Prog p = recorded(before, &n);
+  expect_count("vector loop: kept", n, 0);
+  expect_count("vector loop: still a loop", count(p, OpKind::For), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -4258,7 +4348,10 @@ int main() {
       {"ifs_to_selects", test_ifs_to_selects},
       {"distinct_data_operands", test_distinct_data_operands},
       {"loop_compaction", test_loop_compaction},
-      {"loop_probe_invariants", test_loop_probe_invariants},
+      {"loop_record_invariants", test_loop_record_invariants},
+      {"loop_record_binding", test_loop_record_binding},
+      {"loop_record_residual_control", test_loop_record_residual_control},
+      {"loop_record_vector_loop", test_loop_record_vector_loop},
       {"fuse_run_dots", test_fuse_run_dots},
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},

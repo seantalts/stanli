@@ -837,6 +837,11 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
 
 // Runs a function of `m` on `frame`: 0, or 1 with frame.exception set.
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
+// Runs op `oi` alone (a control op with its regions), as function fn_idx's
+// interpreter would, on `frame`: the compile-time evaluation of single ops.
+// Returns 0, or 1 with frame.exception set.
+int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
+                     uint32_t oi) noexcept;
 
 class JitRunner;
 

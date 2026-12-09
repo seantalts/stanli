@@ -204,7 +204,8 @@ Step by step:
 5. **The passes rewrite each program, and AD differentiates it.**
    `run_model_passes` in `stanlir_lower_mir.cpp` sets the order. For
    `log_prob`, fast mode first unrolls small density loops, and every mode
-   then precomputes per-trip data tables (`pass_loop_data_tables`). Both
+   then records its loops once with data known and parameters unknown, and
+   replaces each by a loop over table rows (`pass_loop_data_tables`). Both
    programs then go through `run_stanlir_passes`: dead-code removal,
    splitting of target sums, store forwarding, constant folding and
    loop-invariant hoisting, common-subexpression elimination, the fusion

@@ -803,6 +803,9 @@ class Exec {
   Exec(const Module& m, const Function& fn, IrFrame& f, Skips skips = {})
       : m_(m), fn_(fn), f_(f), skips_(skips) {}
 
+  // One op outside any region walk (interpret_op).
+  int32_t run_one(const Op& op) { return exec(op); }
+
   // Runs a region up to its Yield; `yield` is that op or null.
   int32_t run_region(const Region& r, const Op*& yield) {
     yield = nullptr;
@@ -1671,6 +1674,17 @@ int32_t interpret_with(const Module& m, uint32_t fn_idx, IrFrame& frame,
   }
 }
 }  // namespace
+
+int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
+                     uint32_t oi) noexcept {
+  try {
+    Exec e(m, m.functions[fn_idx], frame);
+    return e.run_one(m.ops[oi]);
+  } catch (...) {
+    frame.exception = std::current_exception();
+    return 1;
+  }
+}
 
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept {
   return interpret_with(m, fn_idx, frame, Skips{});

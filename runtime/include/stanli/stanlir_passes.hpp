@@ -83,12 +83,12 @@ struct PassStats {
   // (collapse_idempotent_loops).
   int loops_collapsed = 0;
   int ops_removed = 0;
-  int data_tables = 0;
-  int compacted_loops = 0;
+  // Loops that pass_loop_data_tables replaced by table loops.
+  int recorded_loops = 0;
   int dots_fused = 0;
   int target_terms_summed = 0;
-  // Top-level ops that pass_loop_data_tables evaluated at compile time.
-  int64_t probe_evals = 0;
+  // Ops that pass_loop_data_tables evaluated at compile time.
+  int64_t record_visits = 0;
 };
 
 // Fast: a scalar sum a + b + ... whose partial sums nothing else reads
@@ -218,29 +218,28 @@ int64_t compact_pool(Module& m);
 struct LoopTableOptions {
   // Largest total size of the tables, over every loop of the function.
   int64_t cap_bytes = int64_t{64} << 20;
-  // Largest number of op evaluations (trips times data-only ops) that one
-  // loop may spend at compile time.
+  // Largest number of op visits that the recordings of one function may
+  // spend at compile time.
   int64_t max_evals = int64_t{1} << 24;
 };
 
-// The per-trip data table pass on StanLIR: the compile-time probe of loops
-// with constant bounds. First, active-trip compaction: a For loop whose body
-// does all its work under one guard If, where the guard can only hold when
-// data-only values of the trip are nonzero and its else branch passes the
-// carried values through, runs only the trips where those values are
-// nonzero, in ascending order, reading the trip index from a table. It
-// applies when that skips at least half the trips; a loop with no active
-// trip runs zero times. Then the tables: in a For loop with constant
-// bounds, a scalar that depends only on the trip index, constants and data
-// (the Arg data that pass_const_fold_and_licm reads), and that takes more
-// than indexing to compute, is computed for every trip at compile time with
-// the interpreter. The loop then reads it from a constant table at the
-// trip index. The values have the bits that the loop would compute, so the
-// log density and its gradient do not change. A loop where any trip of the
-// data-only slice throws stays as it is, so it throws at run time; so does a
-// loop over LoopTableOptions' limits. Innermost loops go first. Not part of
-// run_stanlir_passes. Returns the number of values tabled plus the number
-// of loops compacted.
+// The recorder. The function runs once at compile time, from the top, with
+// constants, data and the trip indices of loops with known bounds known and
+// parameters unknown; known ops run in the interpreter. Each For with known
+// bounds is recorded: every op with an unknown operand is recorded, with its
+// known operands as values, in the order the loop runs it. The trips of the
+// loops at one nesting depth are blocks (deeper loops are unrolled into
+// them), and blocks that record the same ops on the same operand wiring
+// share a shape. The loop becomes one For over the blocks that record
+// something, in trip order, that selects each block's shape from a constant
+// table and reads the known operands that change between blocks from
+// constant tables. Index checks and other known ops go. The recorded ops
+// keep their order and operands, so the log density and its gradient keep
+// their bits. A loop whose recording throws, or meets a print, reject or
+// RNG call on a path that data decides, stays as it is; so does a loop over
+// LoopTableOptions' limits, one that the loop vectorizer takes, and one
+// whose table loop would not run at most half its ops. Not part of
+// run_stanlir_passes. Returns the number of loops replaced.
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);
