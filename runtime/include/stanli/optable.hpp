@@ -303,7 +303,6 @@ namespace stanli {
   X(OP_EXPONENTIAL_LPDF, exponential_lpdf, 2, 3)       \
   X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)           \
   X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)         \
-  X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)               \
   X(OP_LOGISTIC_LPDF, logistic_lpdf, 3, 3)
 
 #define STANLI_SCALAR_DENSITY_LIST_REST_A(X)                         \
@@ -324,11 +323,21 @@ namespace stanli {
   X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2) \
   X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4, 2)
 
-#define STANLI_SCALAR_DENSITY_LIST(X)    \
+// The densities whose kernel comes from the Stan standard library
+// (runtime/stdlib, kernels/stdlib_densities.cpp) rather than from an
+// instantiation of Stan Math. They keep every other property of the list.
+#define STANLI_STDLIB_DENSITY_LIST(X) X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)
+
+// The densities whose kernel instantiates Stan Math (densities_*.cpp).
+#define STANLI_GRID_DENSITY_LIST(X)      \
   STANLI_SCALAR_DENSITY_LIST_COMMON_A(X) \
   STANLI_SCALAR_DENSITY_LIST_COMMON_B(X) \
   STANLI_SCALAR_DENSITY_LIST_REST_A(X)   \
   STANLI_SCALAR_DENSITY_LIST_REST_B(X)
+
+#define STANLI_SCALAR_DENSITY_LIST(X) \
+  STANLI_GRID_DENSITY_LIST(X)         \
+  STANLI_STDLIB_DENSITY_LIST(X)
 
 // Discrete densities: an integer outcome that rides in idata instead of
 // on a propagator edge, plus NReal real arguments that behave exactly like

@@ -579,6 +579,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_rest_b.cpp
   runtime/kernels/densities_cdf_a.cpp
   runtime/kernels/densities_cdf_b.cpp
+  runtime/kernels/stdlib_densities.cpp
   runtime/kernels/probability_fns.cpp
   runtime/kernels/legacy_fns.cpp
   runtime/kernels/matrix_fns.cpp
@@ -1785,6 +1786,7 @@ foreach(STANLI_TEST IN LISTS STANLI_TESTS)
 endforeach()
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 stanli_add_test(test_micro)
+stanli_add_test(test_stdlib_density OPTIMIZED)
 if(STANLI_STAN_DENSITY_ORACLE)
   stanli_add_test(test_density_fused OPTIMIZED)
   # CI selects the tests of an oracle build by label (ctest -L).
@@ -2294,6 +2296,12 @@ if(Python3_Interpreter_FOUND)
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
   endif()
+  # The committed C++ of the standard-library densities (runtime/stdlib/gen)
+  # is what this build's pipeline emits from runtime/stdlib/*.stan.
+  add_test(NAME test_stdlib_generated
+           COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/gen_stdlib.py
+                   ${CMAKE_BINARY_DIR} --check
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_check_interp
            COMMAND ${Python3_EXECUTABLE} tests/test_check_interp.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
