@@ -384,7 +384,6 @@ enum OpFlags : uint8_t {
   kEffect = 1u << 0,
   kMayThrow = 1u << 1,
   kNoAdjoint = 1u << 2,
-  kParallelSafe = 1u << 3,
   // The model computes this op's value but nothing reads it. Stan Math
   // still evaluates it, so it may reject its arguments, and runs its
   // pullback with a zero adjoint, which turns a non-finite partial into a
