@@ -2276,6 +2276,13 @@ if(Python3_Interpreter_FOUND)
                    --check $<TARGET_FILE:stanli_check> --jobs 4
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(test_interp_oracle PROPERTIES PROCESSORS 4 TIMEOUT 600)
+  if(STANLI_ENABLE_JIT)
+    add_test(NAME test_jit_bits
+             COMMAND ${Python3_EXECUTABLE} tools/check_jit_bits.py
+                     --check $<TARGET_FILE:stanli_check> --jobs 4
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
+  endif()
   add_test(NAME test_check_interp
            COMMAND ${Python3_EXECUTABLE} tests/test_check_interp.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

@@ -6714,6 +6714,36 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
   return done;
 }
 
+// Marks kForBlock on each For loop whose trips the interpreter may run in
+// blocks (exec_block_for): the loop carries no values, its body holds no
+// loop, print or RNG draw, and every value that the body defines is a
+// scalar. The trips then share nothing but the target and the adjoints of
+// values from outside the loop.
+int mark_block_loops(Module& m, uint32_t fn_idx) {
+  if (m.functions[fn_idx].role != FunctionRole::LogProb) return 0;
+  int n = 0;
+  walk_region(m, m.functions[fn_idx].body, [&](uint32_t li, uint32_t) {
+    Op& loop = m.ops[li];
+    if (loop.kind != OpKind::For || (loop.law & kForReverse) ||
+        loop.n_out != 0 || loop.n_regions != 1 ||
+        m.region(loop, 0).args.size() != 1)
+      return;
+    bool ok = true;
+    walk_region(m, loop.first_region, [&](uint32_t oi, uint32_t) {
+      const Op& op = m.ops[oi];
+      if (is_loop(op.kind) || op.kind == OpKind::Print ||
+          op.kind == OpKind::Rng || op.kind == OpKind::FatalError ||
+          (op.kind == OpKind::CallKernel && stateful_kernel(m, op)))
+        ok = false;
+      for (int k = 0; k < op.n_out; ++k) ok = ok && len(m, m.out(op, k)) == 1;
+    });
+    if (!ok) return;
+    loop.law |= kForBlock;
+    ++n;
+  });
+  return n;
+}
+
 void vectorize_for_interp(Module& m, uint32_t fn_idx, FpMode mode,
                           PassStats* stats) {
   if (m.functions[fn_idx].role != FunctionRole::Callback &&
@@ -6756,6 +6786,7 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, FpMode mode,
   }
   distinct_data_operands(m, fn_idx);
   vectorize_unary(m, fn_idx);
+  mark_block_loops(m, fn_idx);
 }
 
 }  // namespace

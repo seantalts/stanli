@@ -1167,12 +1167,17 @@ fn pure_op(o: &Op) -> Option<bool> {
     }
 }
 
+/// The longest log_sum_exp that runs inline, forward and pullback: the
+/// interpreter's kShortLogSumExp, below which it uses short_log_sum_exp.
+const SHORT_LSE_MAX: i64 = 8;
+
 /// Whether Reduce `o` over `n` elements runs the interpreter's
 /// reduce_value through FN_REDUCE_VALUE rather than inline code.
 fn reduce_callout(o: &Op, n: i64) -> bool {
     match o.sub {
         REDUCE_SUM => o.law != 0 || n > PLAIN_SUM_MAX,
         REDUCE_MAX | REDUCE_MIN => o.law != 0,
+        REDUCE_LOG_SUM_EXP => n > SHORT_LSE_MAX,
         _ => true,
     }
 }
@@ -1185,7 +1190,9 @@ fn passes_pointers(m: &Module, o: &Op) -> bool {
         op::RNG | op::REJECT | op::FATAL_ERROR | op::PRINT => true,
         op::REDUCE => o.n_in >= 1 && reduce_callout(o, m.ty(m.input(o, 0)).len),
         op::ADJ_ACCUM => {
-            (o.sub == adj::REDUCE_RULE && o.aux == REDUCE_LOG_SUM_EXP as u32)
+            (o.sub == adj::REDUCE_RULE
+                && o.aux == REDUCE_LOG_SUM_EXP as u32
+                && m.ty(m.input(o, 0)).len > SHORT_LSE_MAX)
                 || o.sub == adj::DOT_RULE
         }
         op::DOT_RUN => true,
@@ -1489,21 +1496,22 @@ pub(crate) fn straight_kernel_calls(m: &Module) -> usize {
 }
 
 /// Whether For or While `o` is a light loop (see `Promo`): its regions
-/// call no kernel and hold fewer than `LIGHT_OPS` ops.
+/// pass no pointer to a callout other than a kernel and hold fewer than
+/// `LIGHT_OPS` ops.
 fn light_loop(m: &Module, o: &Op) -> bool {
     light_regions(m, (0..o.n_regions as usize).map(|k| m.region_of(o, k)))
 }
 
 /// Whether the whole body of function `f` is light, as a light loop's
-/// regions are: it calls no kernel and holds fewer than `LIGHT_OPS` ops.
+/// regions are (`light_regions`).
 /// Such a body (a solver callback's right-hand side, typically) keeps its
 /// promoted scalars in variables from its entry (see `Promo`).
 fn light_body(m: &Module, f: &crate::slr1::Func) -> bool {
     light_regions(m, std::iter::once(f.body))
 }
 
-/// Whether regions `rs` call no kernel and hold fewer than `LIGHT_OPS` ops
-/// together.
+/// Whether regions `rs` pass no pointer to a callout other than a kernel
+/// and hold fewer than `LIGHT_OPS` ops together.
 fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
     fn calls(m: &Module, r: u32, depth: u32) -> bool {
         let ri = r as usize;
@@ -1512,7 +1520,7 @@ fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
         }
         m.regions[ri].ops.iter().any(|&oi| {
             let io = m.ops[oi as usize];
-            passes_pointers(m, &io)
+            (passes_pointers(m, &io) && io.kind != op::CALL_KERNEL)
                 || (0..io.n_regions as usize).any(|k| calls(m, m.region_of(&io, k), depth + 1))
         })
     }
@@ -1803,9 +1811,10 @@ const EXACT_F64_INT: i64 = 1 << 53;
 /// body that defines them, and the loop never stores them. Failing paths
 /// leave promoted slots stale: a failed call's values are not used.
 ///
-/// Light loops call no kernel: a variable that lived across kernel calls
-/// would be spilled around each one, cost a store per iteration anyway, and
-/// lengthen register allocation with the size of the function.
+/// A light loop may call kernels: a kernel reads and writes only its
+/// operands, which are pinned to memory, so the variables of the other
+/// slots stay valid across the call (register allocation spills the ones
+/// that a call clobbers).
 #[derive(Default)]
 struct Promo {
     slots: HashSet<(Sp, i64)>,
@@ -4553,6 +4562,50 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.st(ym, Ix::C(0), r);
             return Ok(());
         }
+        if o.sub == REDUCE_LOG_SUM_EXP {
+            // The interpreter's short_log_sum_exp: the first largest
+            // element m, m itself when it is not finite, else m + log of the
+            // in-order sum of exp(x - m).
+            let r = if n == 0 {
+                self.fconst(f64::NEG_INFINITY)
+            } else {
+                let mv = self.b.declare_var(F64);
+                let x0 = self.ld(xm, Ix::C(0));
+                self.b.def_var(mv, x0);
+                for k in 1..n {
+                    let xk = self.ld(xm, Ix::C(k));
+                    let cur = self.b.use_var(mv);
+                    let gt = self.b.ins().fcmp(FloatCC::GreaterThan, xk, cur);
+                    let nx = self.b.ins().select(gt, xk, cur);
+                    self.b.def_var(mv, nx);
+                }
+                let m = self.b.use_var(mv);
+                let out = self.b.declare_var(F64);
+                self.b.def_var(out, m);
+                let fin = self.b.create_block();
+                let done = self.b.create_block();
+                let d = self.b.ins().fsub(m, m);
+                let zero = self.fconst(0.0);
+                let finite = self.b.ins().fcmp(FloatCC::Equal, d, zero);
+                self.b.ins().brif(finite, fin, &[], done, &[]);
+                self.b.switch_to_block(fin);
+                let mut sum = self.fconst(0.0);
+                for k in 0..n {
+                    let xk = self.ld(xm, Ix::C(k));
+                    let z = self.b.ins().fsub(xk, m);
+                    let e = self.call_un(fns::EXP, z);
+                    sum = self.b.ins().fadd(sum, e);
+                }
+                let lg = self.call_un(fns::LOG, sum);
+                let r = self.b.ins().fadd(m, lg);
+                self.b.def_var(out, r);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+                self.b.use_var(out)
+            };
+            self.st(ym, Ix::C(0), r);
+            return Ok(());
+        }
         let r = match o.sub {
             REDUCE_SUM => {
                 // sum_grouped in order, up to kPlainSumMax elements.
@@ -6131,13 +6184,30 @@ impl<'a, 'b> Lower<'a, 'b> {
                         self.b.ins().jump(header, &[]);
                         self.b.switch_to_block(done);
                     }
+                    // c[k] += t * exp(x[k] - y), as short_log_sum_exp's
+                    // pullback.
+                    REDUCE_LOG_SUM_EXP if o.aux <= 0xFFFF && n <= SHORT_LSE_MAX => {
+                        if self.len(x) < n {
+                            return bad(oi, o, "input shorter than the cell");
+                        }
+                        let (xm, ym) = (self.vm(x), self.vm(y));
+                        let yv = self.ld(ym, Ix::C(0));
+                        for k in 0..n {
+                            let xk = self.ld(xm, Ix::C(k));
+                            let z = self.b.ins().fsub(xk, yv);
+                            let e = self.call_un(fns::EXP, z);
+                            let p = self.b.ins().fmul(t, e);
+                            self.acc(c, Ix::C(k), p);
+                        }
+                    }
                     REDUCE_LOG_SUM_EXP if o.aux <= 0xFFFF => {
                         if self.len(x) < n {
                             return bad(oi, o, "input shorter than the cell");
                         }
-                        // The interpreter's reduce_pullback: one Eigen array
-                        // exp, whose packets can round differently from
-                        // std::exp. `plan` pins x and the cell to memory.
+                        // The interpreter's reduce_pullback past
+                        // SHORT_LSE_MAX: one Eigen array exp, whose packets
+                        // can round differently from std::exp. `plan` pins x
+                        // and the cell to memory.
                         let ym = self.vm(y);
                         let yv = self.ld(ym, Ix::C(0));
                         let xp = self.vptr(x);
