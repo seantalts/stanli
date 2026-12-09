@@ -328,6 +328,39 @@ namespace stanli {
 // instantiation of Stan Math. They keep every other property of the list.
 #define STANLI_STDLIB_DENSITY_LIST(X) X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)
 
+// For each standard-library density: where Stan Math runs its argument
+// checks relative to its early returns of 0, for an empty argument and for
+// a propto call with no autodiff argument (StdlibChecks), and the arguments
+// by the names that its runtime/stdlib source gives them, in Stan's order.
+// tools/stdlib_emit/gen_stdlib.py reads this table (execution_manifest
+// --stdlib-table) and fails on any mismatch with the functions in the
+// source.
+#define STANLI_STDLIB_DENSITY_ARGS(X) X(weibull_lpdf, First, y, alpha, sigma)
+
+// First: before both returns. AfterEmpty: after the return for an empty
+// argument, before the propto one. AfterBoth: after both.
+enum class StdlibChecks : uint8_t { First, AfterEmpty, AfterBoth };
+struct StdlibDensityArgs {
+  const char* fn;
+  StdlibChecks checks;
+  const char* names;  // "y, alpha, sigma"
+  constexpr int count() const {
+    int n = 1;
+    for (const char* c = names; *c; ++c) n += *c == ',';
+    return n;
+  }
+};
+#define STANLI_STDLIB_ARGS_ROW(fn, checks, ...) \
+  StdlibDensityArgs{#fn, StdlibChecks::checks, #__VA_ARGS__},
+inline constexpr StdlibDensityArgs kStdlibDensityArgs[] = {
+    STANLI_STDLIB_DENSITY_ARGS(STANLI_STDLIB_ARGS_ROW)};
+#undef STANLI_STDLIB_ARGS_ROW
+constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
+  for (const StdlibDensityArgs& r : kStdlibDensityArgs)
+    if (fn == r.fn) return &r;
+  return nullptr;
+}
+
 // The densities whose kernel instantiates Stan Math (densities_*.cpp).
 #define STANLI_GRID_DENSITY_LIST(X)      \
   STANLI_SCALAR_DENSITY_LIST_COMMON_A(X) \

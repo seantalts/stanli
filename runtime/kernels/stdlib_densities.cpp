@@ -9,6 +9,13 @@ namespace stdlib {
 
 #include "../stdlib/gen/weibull.inc"
 
+// Each family of the list has its row of the table, with its arity.
+#define STANLI_CHECK_STDLIB(code, fn, n, tier)                        \
+  static_assert(stdlib_args(#fn) && stdlib_args(#fn)->count() == n && \
+                fn##_family::kArgs == n);
+STANLI_STDLIB_DENSITY_LIST(STANLI_CHECK_STDLIB)
+#undef STANLI_CHECK_STDLIB
+
 }  // namespace stdlib
 
 void register_stdlib_density_kernels() {
