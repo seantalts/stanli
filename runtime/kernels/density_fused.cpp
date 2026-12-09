@@ -292,7 +292,11 @@ double sum_terms(const E& e, double* buf, Eigen::Index n) {
     return e;
   } else {
     using Packet = typename Eigen::internal::packet_traits<double>::type;
-    constexpr int P = Eigen::internal::unpacket_traits<Packet>::size;
+    // packet_traits gives the lane count of Packet without naming the
+    // vector type as a class template argument, which GCC warns drops its
+    // attributes (-Wignored-attributes).
+    constexpr int P = Eigen::internal::packet_traits<double>::size;
+    static_assert(sizeof(Packet) == P * sizeof(double));
     using Eval = Eigen::internal::evaluator<E>;
     if constexpr ((Eval::Flags & Eigen::PacketAccessBit) != 0 && P <= 4 &&
                   4 % P == 0) {

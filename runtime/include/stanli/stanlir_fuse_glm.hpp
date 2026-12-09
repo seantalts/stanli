@@ -132,9 +132,9 @@ struct FuseGlmOptions {
   FusedGlmForm form = FusedGlmForm::Kernel;
 };
 
-// The options the environment selects: STANLI_DISABLE_FUSED_GLM=1 (a
-// developer switch) and STANLI_STRICT=1 (read in every build) turn the pass
-// off; STANLI_FUSED_GLM_DIAG=1 (a developer switch) prints each site.
+// The options the environment selects: STANLI_DISABLE_FUSED_GLM=1 turns
+// this pass and pass_fuse_categorical_glm off; STANLI_FUSED_GLM_DIAG=1
+// prints each site. Both are developer switches.
 FuseGlmOptions fuse_glm_options_from_env();
 
 // ---- the StanLIR form ------------------------------------------------------
@@ -209,7 +209,7 @@ FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec);
 // whose alpha matches neither form fuses with no gathers, with
 // alpha as its base. The kernel form adds the terms in the fused kernel's
 // order and the loop form in build_fused_glm_module's, so neither gives the
-// GLM op's bits: neither form is for the strict tier. The loop form applies
+// GLM op's bits. The loop form applies
 // without propto, when the GLM's value goes only to a TargetAdd with no
 // effect between them, X is a matrix and Stan Math accepts the integer
 // outcomes. Like build_fused_glm_module it does not repeat Stan Math's

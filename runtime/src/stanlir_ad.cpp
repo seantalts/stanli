@@ -34,12 +34,14 @@
 // share one cell; the reverse sweep zeroes it where one version's adjoint
 // ends and the next one's begins, and a transfer between versions in one
 // cell is skipped.
+#include <stanli/message_sink.hpp>
 #include <stanli/stanlir.hpp>
 
 // dens::density_bwd, whose summed pullback gen_kernel can emit inline.
 #include "../kernels/densities_impl.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -969,9 +971,13 @@ uint32_t storage_root(const Module& m, uint32_t v) {
 }
 }  // namespace
 
-bool strict_math() {
+void note_strict_env_ignored() {
+  static std::atomic<bool> said{false};
   const char* v = std::getenv("STANLI_STRICT");
-  return v && *v && std::strcmp(v, "0") != 0;
+  if (!v || !*v || std::strcmp(v, "0") == 0 || said.exchange(true)) return;
+  emit_message(
+      "stanli: STANLI_STRICT is ignored: the strict numeric tier was "
+      "removed, and every result is held to the true value (TESTING.md)");
 }
 
 void contract_fma(Module& m) {
@@ -1073,6 +1079,49 @@ void layout_values(Module& m) {
   for (size_t v = 0; v < nv; ++v)
     m.val_offset[v] = m.val_offset[storage_root(m, (uint32_t)v)];
   m.n_vals = n;
+}
+
+std::vector<AdjRange> touched_adjoint_ranges(const Module& m, uint32_t fn,
+                                             const std::vector<ValueId>& also) {
+  const Function& f = m.functions[fn];
+  std::vector<AdjRange> cells;
+  const auto add = [&](ValueId v) {
+    if (v.v >= f.val_to_adj_cell.size()) return;
+    const uint32_t c = f.val_to_adj_cell[v.v];
+    if (c == kNone) return;
+    const int64_t begin = f.adj_cell_offset[c];
+    const int64_t len = m.type(v).size();
+    if (len > 0) cells.push_back({begin, begin + len});
+  };
+  for (ValueId v : f.params) add(v);
+  for (ValueId v : f.results) add(v);
+  for (ValueId v : also) add(v);
+  std::vector<uint32_t> todo;
+  if (f.body != kNone) todo.push_back(f.body);
+  while (!todo.empty()) {
+    const Region& r = m.regions[todo.back()];
+    todo.pop_back();
+    for (ValueId a : r.args) add(a);
+    for (uint32_t oi : r.ops) {
+      const Op& op = m.ops[oi];
+      for (int k = 0; k < op.n_in; ++k) add(m.in(op, k));
+      for (int k = 0; k < op.n_out; ++k) add(m.out(op, k));
+      for (int k = 0; k < op.n_regions; ++k)
+        todo.push_back(op.first_region + (uint32_t)k);
+    }
+  }
+  std::sort(cells.begin(), cells.end(),
+            [](const AdjRange& a, const AdjRange& b) {
+              return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
+            });
+  std::vector<AdjRange> merged;
+  for (const AdjRange& c : cells) {
+    if (!merged.empty() && c.begin <= merged.back().end)
+      merged.back().end = std::max(merged.back().end, c.end);
+    else
+      merged.push_back(c);
+  }
+  return merged;
 }
 
 // ---------------------------------------------------------------------------
@@ -2479,7 +2528,12 @@ void ReverseAd::gen_for(uint32_t oi, ValueMap& map) {
   gen_region(body_idx, tr, map);
   b_.emit(OpKind::Yield, 0, {}, {});
   b_.set_region(parent);
-  b_.emit(OpKind::For, 0, {trip}, {}, 0, kForReverse, 0, 1, rr);
+  // A loop that the interpreter runs in blocks is reversed in the same
+  // blocks (exec_block_for); aux names the forward body plus one, whose
+  // values' adjoint cells belong to one trip.
+  const bool block = (op.law & kForBlock) != 0;
+  b_.emit(OpKind::For, 0, {trip}, {}, block ? body_idx + 1 : 0,
+          (uint8_t)(kForReverse | (op.law & kForBlock)), 0, 1, rr);
   for (int k = 0; k < n; ++k) {
     const ValueId init = m_.in(op, 2 + k), a = args[(size_t)k];
     if (same_cell(init, a)) continue;
@@ -2618,7 +2672,8 @@ AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
     run_cleanup_passes(m, fn_idx);
   else
     compute_activity(m, fn_idx);
-  if (opt.contract_fma && !strict_math()) contract_fma(m);
+  note_strict_env_ignored();
+  if (opt.contract_fma) contract_fma(m);
   ReverseAd ad(m, fn_idx, opt);
   return ad.run();
 }
@@ -2657,16 +2712,17 @@ class Writer {
 
 std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
                                     uint32_t bwd_fn, uint32_t wa_fn,
-                                    uint32_t jvp_fn) {
+                                    uint32_t jvp_fn,
+                                    const std::vector<AdjRange>* jacobian) {
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before serializing");
   Writer w;
   w.u32(STANLI_SLR1_MAGIC);
   w.u32(STANLI_SLR1_VERSION);
   w.u32(STANLI_JIT_ABI_VERSION);
-  const uint32_t entries[STANLI_JIT_ENTRY_COUNT] = {fwd_fn, bwd_fn, wa_fn,
-                                                    jvp_fn};
-  w.u32(STANLI_JIT_ENTRY_COUNT);
+  const uint32_t entries[STANLI_SLR1_ENTRY_COUNT] = {fwd_fn, bwd_fn, wa_fn,
+                                                     jvp_fn};
+  w.u32(STANLI_SLR1_ENTRY_COUNT);
   for (uint32_t e : entries) w.u32(e);
   const stanli_jit_frame_offsets off = make_frame_offsets();
   static_assert(sizeof(off) % sizeof(uint32_t) == 0, "offsets are uint32s");
@@ -2779,6 +2835,15 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
     // Tuple layouts render through the runtime callout only.
     w.u8(spec.items.empty() ? 0 : 1);
   }
+  // SLR1 v3: whether to compile the Jacobian entry, and the adjoint cells
+  // that it zeroes before each sweep.
+  w.u8(jacobian ? 1 : 0);
+  w.u32(jacobian ? (uint32_t)jacobian->size() : 0u);
+  if (jacobian)
+    for (const AdjRange& z : *jacobian) {
+      w.i64(z.begin);
+      w.i64(z.end);
+    }
   return std::move(w.out);
 }
 

@@ -50,8 +50,8 @@
 static_assert(sizeof(stanli_jit_frame_offsets) == 51 * sizeof(uint32_t),
               "51 offset words");
 static_assert(STANLI_JIT_FN_COUNT == 50, "50 callouts");
-static_assert(STANLI_JIT_ABI_VERSION == 2 && STANLI_SLR1_VERSION == 2,
-              "ABI 2, SLR1 v2");
+static_assert(STANLI_JIT_ABI_VERSION == 4 && STANLI_SLR1_VERSION == 3,
+              "ABI 4, SLR1 v3");
 
 namespace {
 
@@ -181,6 +181,7 @@ struct TestFrame {
   void* owner;  // Owner*
   void* const* states;
   const void* module;  // the builder's messages
+  uint64_t ctx_bound;
 };
 
 stanli_jit_frame_offsets make_offsets() {
@@ -218,6 +219,7 @@ stanli_jit_frame_offsets make_offsets() {
   SJ_F(multi_sweep, multi_sweep);
   SJ_F(states, states);
   SJ_F(module, module);
+  SJ_F(ctx_bound, ctx_bound);
   o.ctx_size = (uint32_t)sizeof(TestCtx);
   SJ_C(ctx_in, in);
   SJ_C(ctx_n_in, n_in);
@@ -748,7 +750,7 @@ class Slr1Builder {
   std::vector<TSite> sites;
   std::vector<std::string> messages;
   uint32_t cur = kNone;
-  uint32_t entries[STANLI_JIT_ENTRY_COUNT] = {kNone, kNone, kNone, kNone};
+  uint32_t entries[STANLI_SLR1_ENTRY_COUNT] = {kNone, kNone, kNone, kNone};
 
   uint32_t value(TType t) {
     types.push_back(t);
@@ -971,7 +973,7 @@ class Slr1Builder {
     w.u32(STANLI_SLR1_MAGIC);
     w.u32(STANLI_SLR1_VERSION);
     w.u32(STANLI_JIT_ABI_VERSION);
-    w.u32(STANLI_JIT_ENTRY_COUNT);
+    w.u32(STANLI_SLR1_ENTRY_COUNT);
     for (uint32_t e : entries) w.u32(e);
     uint32_t words[sizeof(off) / 4];
     std::memcpy(words, &off, sizeof off);
@@ -1060,6 +1062,8 @@ class Slr1Builder {
       w.u32(0);  // no shapes
       w.u8(0);   // no tuples
     }
+    w.u8(0);   // no Jacobian entry
+    w.u32(0);  // no zero ranges
     return std::move(w.out);
   }
 };
@@ -1105,19 +1109,36 @@ struct Machine {
   Owner own;
   std::vector<double> vals, adj, data;
   std::vector<TestCtx> ctxs;
+  std::vector<uint32_t> ctx_site;  // the site of each context
   std::vector<const void*> site_fns;
   const Slr1Builder* b;
+
+  // A site's udata, in its context and in those of its calls.
+  void set_udata(uint32_t site, const void* p) {
+    for (size_t k = 0; k < ctxs.size(); ++k)
+      if (ctx_site[k] == site) ctxs[k].udata = p;
+  }
 
   explicit Machine(const Slr1Builder& bld) : b(&bld) {
     vals.assign((size_t)bld.n_vals + 1, 0.0);
     adj.assign((size_t)bld.max_n_adj() + 1, 0.0);
-    ctxs.resize(bld.sites.size());
-    for (size_t k = 0; k < bld.sites.size(); ++k) {
-      const TSite& s = bld.sites[k];
+    // One context per site, then one per kernel-call op (the runtime's
+    // layout, kernel_call_ops).
+    std::vector<uint32_t> site_of;
+    for (uint32_t k = 0; k < bld.sites.size(); ++k) site_of.push_back(k);
+    for (const TOp& o : bld.ops)
+      if (o.kind == kCallKernel || o.kind == kRng) site_of.push_back(o.aux);
+    ctxs.resize(site_of.size());
+    for (const TSite& s : bld.sites) {
       site_fns.push_back(fp(s.forward));
       site_fns.push_back(fp(s.backward));
+    }
+    for (size_t k = 0; k < ctxs.size(); ++k) {
       // The runtime installs the site constants that SLR1 does not carry.
       std::memset(&ctxs[k], 0, sizeof(TestCtx));
+      ctx_site.push_back(site_of[k]);
+      if (site_of[k] >= bld.sites.size()) continue;
+      const TSite& s = bld.sites[site_of[k]];
       ctxs[k].idata = s.idata.empty() ? nullptr : s.idata.data();
       ctxs[k].n_idata = (int64_t)s.idata.size();
       ctxs[k].udata = &bld;
@@ -1973,7 +1994,7 @@ void test_site_fast_paths() {
       // fraction truncates, as in the kernel.
       for (double at : {0.0, 3.0, 2.5, -0.0}) {
         Machine m(s.b);
-        m.ctxs[0].udata = &ref;
+        m.set_udata(0, &ref);
         m.set_data({at});
         m.reset();
         g_site_calls = 0;
@@ -1985,7 +2006,7 @@ void test_site_fast_paths() {
       // Anything else goes to the kernel, which throws.
       for (double at : {4.0, -1.0, std::nan(""), 1e300, -1e300}) {
         Machine m(s.b);
-        m.ctxs[0].udata = &ref;
+        m.set_udata(0, &ref);
         m.set_data({at});
         m.reset();
         g_site_calls = 0;
@@ -1994,7 +2015,7 @@ void test_site_fast_paths() {
         CHECK(error_of(1, m) == "table read out of range");
       }
       Machine m(s.b);
-      m.ctxs[0].udata = nullptr;  // no table bound: the kernel decides
+      m.set_udata(0, nullptr);  // no table bound: the kernel decides
       m.set_data({0.0});
       m.reset();
       g_site_calls = 0;

@@ -11,7 +11,6 @@
 // The other half is the fallback: return paths with incompatible logical
 // shapes and malformed geometry still refuse, with a reason.
 #include "callback_oracle.hpp"
-#include "env_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/callback.hpp>
@@ -539,10 +538,6 @@ void test_callback_array_boundary() {
 
 int main() {
   using namespace stanli;
-  // The compiled callbacks must give the reference evaluator's bits (same
-  // ops, same order), which only the strict tier promises: the default
-  // tier contracts multiply-adds.
-  if (!std::getenv("STANLI_STRICT")) test_setenv("STANLI_STRICT", "1");
 
   mir::Program prog =
       stanli::decode_program(slurp("tests/fixtures/odefns.mir"));

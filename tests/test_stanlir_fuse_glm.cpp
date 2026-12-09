@@ -925,16 +925,9 @@ void family_matrix(GlmFamily fam) {
   }
 }
 
-// The environment switches. STANLI_STRICT is read in every build; the
-// others need developer switches.
+// The environment switches, which need developer switches.
 void check_env() {
   expect_true("fusion on by default", fuse_glm_options_from_env().enabled);
-  {
-    test_setenv("STANLI_STRICT", "1");
-    expect_true("STANLI_STRICT turns fusion off",
-                !fuse_glm_options_from_env().enabled);
-    test_unsetenv("STANLI_STRICT");
-  }
   if (!skip_without_debug_switches("STANLI_DISABLE_FUSED_GLM")) {
     test_setenv("STANLI_DISABLE_FUSED_GLM", "1");
     expect_true("STANLI_DISABLE_FUSED_GLM turns fusion off",
@@ -1388,7 +1381,7 @@ void check_stanlir_pass() {
         c.gathers = g;
         c.contract = contract;
         c.name = "stanlir " + f + " g" + std::to_string(g) +
-                 (contract ? " fma" : " strict");
+                 (contract ? " fma" : " no fma");
         check_ir(c, g);
         if (g == 2) {
           c.grouped = true;
@@ -1438,7 +1431,7 @@ void check_stanlir_pass() {
           c.grouped = grouped;
           c.vector_form = true;
           c.name = "stanlir vector " + f + " g" + std::to_string(g) +
-                   (contract ? " fma" : " strict") +
+                   (contract ? " fma" : " no fma") +
                    (grouped ? " grouped" : "");
           check_ir(c, g);
         }
@@ -1482,8 +1475,9 @@ void check_stanlir_pass() {
 // of different lengths (lowering unrolls the loop and pass_reroll_densities
 // batches the trips), and a loop over a linear predictor vectorized by hand.
 // Each prepared program computes its categorical terms with
-// categorical_logit_glm. Strict keeps the categorical calls; the log density
-// and the gradient of the two programs agree to rounding.
+// categorical_logit_glm. With STANLI_DISABLE_FUSED_GLM=1 (a developer
+// switch) the program keeps the categorical calls; the log density and the
+// gradient of the two programs agree to rounding.
 int count_opcode(const ir::Module& m, uint32_t region, uint16_t opcode) {
   int n = 0;
   for (uint32_t oi : m.regions[region].ops) {
@@ -1518,20 +1512,21 @@ void check_rating_scale_models() {
         DataMap::from_json_file("tests/fixtures/" + tag + ".json");
     const std::string mir = slurp("tests/fixtures/" + tag + ".mir");
     CompiledModel fused = compile_model(mir, data);
-    test_setenv("STANLI_STRICT", "1");
-    CompiledModel strict = compile_model(mir, data);
-    test_unsetenv("STANLI_STRICT");
     const ir::Module& fm = *fused.program.program->module;
-    const ir::Module& sm = *strict.program.program->module;
     expect_true(tag + " has categorical_logit_glm",
                 count_opcode(fm, OP_CATEGORICAL_LOGIT_GLM_LPMF) > 0);
     expect_true(tag + " has no categorical",
                 count_opcode(fm, OP_CATEGORICAL) == 0);
-    expect_true(tag + " strict has no categorical_logit_glm",
+    if (skip_without_debug_switches("STANLI_DISABLE_FUSED_GLM")) continue;
+    test_setenv("STANLI_DISABLE_FUSED_GLM", "1");
+    CompiledModel unfused = compile_model(mir, data);
+    test_unsetenv("STANLI_DISABLE_FUSED_GLM");
+    const ir::Module& sm = *unfused.program.program->module;
+    expect_true(tag + " unfused has no categorical_logit_glm",
                 count_opcode(sm, OP_CATEGORICAL_LOGIT_GLM_LPMF) == 0);
-    expect_true(tag + " strict has categorical",
+    expect_true(tag + " unfused has categorical",
                 count_opcode(sm, OP_CATEGORICAL) > 0);
-    Executor fx(std::move(fused.program)), sx(std::move(strict.program));
+    Executor fx(std::move(fused.program)), sx(std::move(unfused.program));
     const int64_t n = fx.n_params();
     expect_true(tag + " same parameters", sx.n_params() == n);
     std::vector<double> fg((size_t)n), sg((size_t)n);

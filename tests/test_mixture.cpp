@@ -588,55 +588,107 @@ static void check_softmax(int N) {
   stan::math::recover_memory();
 }
 
-// OP_REDUCE_ROWS: row r of a flat row-major input takes the interpreter's
-// reduce_row_value and reduce_row_pullback, bit for bit, at widths around
-// Eigen's packet sizes, with a -inf entry and a tie.
+// OP_REDUCE_ROWS: row r of the input, element k at r * row_stride +
+// k * col_stride (idata {K, law, aux, row_stride, col_stride}), takes the
+// interpreter's reduce_row_value and reduce_row_pullback, bit for bit, for
+// every ReduceOp and a grouped sum, at widths around Eigen's packet sizes,
+// with a -inf entry and a tie, in row-major and in column-major layout.
 static void check_reduce_rows() {
+  using stanli::ir::ReduceOp;
   const Kernel* k = find_kernel(OP_REDUCE_ROWS);
   expect_true("reduce rows registered", k != nullptr);
   if (!k) return;
-  for (stanli::ir::ReduceOp op :
-       {stanli::ir::ReduceOp::LogSumExp, stanli::ir::ReduceOp::Sum})
-    for (int K : {1, 2, 5, 7, 16, 65}) {
-      const int R = 3;
-      std::vector<double> x((size_t)(R * K)), y((size_t)R), seed((size_t)R),
-          adj((size_t)(R * K), 0.25), want_adj = adj;
-      for (int i = 0; i < R * K; ++i)
-        x[(size_t)i] = 0.37 * std::sin(1.3 * i) * (1 + i % 4) - 0.2;
-      if (K > 2) {
-        x[1] = -std::numeric_limits<double>::infinity();
-        x[(size_t)K + 2] = x[(size_t)K + 1];
+  const std::pair<ReduceOp, int> cases[] = {{ReduceOp::Sum, 0},
+                                            {ReduceOp::Sum, 3 /* pairwise */},
+                                            {ReduceOp::Max, 0},
+                                            {ReduceOp::Min, 0},
+                                            {ReduceOp::LogSumExp, 0}};
+  for (const auto& [op, law] : cases)
+    for (bool cols : {false, true})
+      for (int K : {1, 2, 5, 7, 16, 65}) {
+        const int R = 3;
+        std::vector<double> x((size_t)(R * K)), y((size_t)R), seed((size_t)R),
+            adj((size_t)(R * K), 0.25), want_adj = adj;
+        for (int i = 0; i < R * K; ++i)
+          x[(size_t)i] = 0.37 * std::sin(1.3 * i) * (1 + i % 4) - 0.2;
+        const int rs = cols ? 1 : K, cs = cols ? R : 1;
+        if (K > 2) {
+          x[(size_t)cs] = -std::numeric_limits<double>::infinity();
+          x[(size_t)(rs + 2 * cs)] = x[(size_t)(rs + cs)];
+        }
+        for (int r = 0; r < R; ++r) seed[(size_t)r] = 0.5 - 0.75 * r;
+        const int32_t idata[5] = {K, law, 0, rs, cs};
+        KernelCtx c;
+        c.variant = (uint8_t)op;
+        c.idata = idata;
+        c.n_idata = 5;
+        c.n_in = 1;
+        c.in[0] = Desc{x.data(), (int64_t)x.size()};
+        c.out = Desc{y.data(), R};
+        k->forward(c);
+        c.in_adj[0] = Desc{adj.data(), (int64_t)adj.size()};
+        c.out_adj_vec = Desc{seed.data(), R};
+        k->backward(c);
+        const std::string tag =
+            "op " + std::to_string((int)op) + " law " + std::to_string(law) +
+            (cols ? " cols" : " rows") + " K=" + std::to_string(K);
+        for (int r = 0; r < R; ++r) {
+          std::vector<double> row((size_t)K), radj((size_t)K);
+          for (int q = 0; q < K; ++q) {
+            row[(size_t)q] = x[(size_t)(r * rs + q * cs)];
+            radj[(size_t)q] = want_adj[(size_t)(r * rs + q * cs)];
+          }
+          const double v =
+              stanli::ir::reduce_row_value(op, (uint8_t)law, 0, row.data(), K);
+          expect_eq_or_both_nan(tag + " value", y[(size_t)r], v);
+          stanli::ir::reduce_row_pullback(op, row.data(), K, v, seed[(size_t)r],
+                                          radj.data());
+          for (int q = 0; q < K; ++q)
+            want_adj[(size_t)(r * rs + q * cs)] = radj[(size_t)q];
+        }
+        for (size_t i = 0; i < adj.size(); ++i)
+          expect_eq_or_both_nan(tag + " adj", adj[i], want_adj[i]);
       }
-      for (int r = 0; r < R; ++r) seed[(size_t)r] = 0.5 - 0.75 * r;
-      const int32_t width = K;
-      KernelCtx c;
-      c.variant = (uint8_t)op;
-      c.idata = &width;
-      c.n_idata = 1;
-      c.n_in = 1;
-      c.in[0] = Desc{x.data(), (int64_t)x.size()};
-      c.out = Desc{y.data(), R};
-      k->forward(c);
-      c.in_adj[0] = Desc{adj.data(), (int64_t)adj.size()};
-      c.out_adj_vec = Desc{seed.data(), R};
-      k->backward(c);
-      const std::string tag =
-          std::string(op == stanli::ir::ReduceOp::Sum ? "sum" : "lse") +
-          " K=" + std::to_string(K);
-      for (int r = 0; r < R; ++r) {
-        const double* row = x.data() + (size_t)(r * K);
-        const double v = stanli::ir::reduce_row_value(op, row, K);
-        expect_eq_or_both_nan(tag + " value", y[(size_t)r], v);
-        stanli::ir::reduce_row_pullback(op, row, K, v, seed[(size_t)r],
-                                        want_adj.data() + (size_t)(r * K));
+}
+
+// A short log_sum_exp (up to 8 elements) is the maximum plus the log of the
+// in-order sum of std::exp(x - max), one libm call per element, and its
+// pullback adds t * std::exp(x - y) per element, bit for bit.
+static void check_short_log_sum_exp() {
+  const auto op = stanli::ir::ReduceOp::LogSumExp;
+  uint64_t state = 12345;
+  const auto uniform = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(state >> 11) * 0x1.0p-53;
+  };
+  int value_bits = 0, adj_bits = 0;
+  for (int K = 1; K <= 8; ++K)
+    for (int rep = 0; rep < 4000; ++rep) {
+      double x[8], c[8], want[8];
+      for (int i = 0; i < K; ++i) {
+        x[i] = 40 * uniform() - 30;
+        c[i] = want[i] = uniform() - 0.5;
       }
-      for (size_t i = 0; i < adj.size(); ++i)
-        expect_eq_or_both_nan(tag + " adj", adj[i], want_adj[i]);
+      const double v = stanli::ir::reduce_row_value(op, 0, 0, x, K);
+      double m = x[0];
+      for (int i = 1; i < K; ++i) m = x[i] > m ? x[i] : m;
+      double s = 0;
+      for (int i = 0; i < K; ++i) s += std::exp(x[i] - m);
+      value_bits += v != m + std::log(s);
+      const double t = uniform() - 0.25;
+      stanli::ir::reduce_row_pullback(op, x, K, v, t, c);
+      for (int i = 0; i < K; ++i) {
+        want[i] += t * std::exp(x[i] - v);
+        adj_bits += c[i] != want[i];
+      }
     }
+  expect_eq("short lse value bits", value_bits, 0);
+  expect_eq("short lse pullback bits", adj_bits, 0);
 }
 
 int main() {
   const int64_t N = 4;
+  check_short_log_sum_exp();
 
   // -- var reference, every shape combination --
   auto lse2 = [](const std::vector<var>& a) {
