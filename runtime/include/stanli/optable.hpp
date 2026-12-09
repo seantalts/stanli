@@ -679,7 +679,11 @@ inline void div_partials_replay(double u, double a, double b, double* da,
                                 double* db) {
   *da = u / b;
   const double b2 = b * b;
-  *db = (std::isfinite(b2) && b2 != 0.0) ? -(u * a) / b2 : -(u / b) * (a / b);
+  // Both forms, then a select (no branch, so that a loop of these
+  // vectorizes); the same value as choosing first.
+  const double squared = -(u * a) / b2;
+  const double split = -(u / b) * (a / b);
+  *db = (std::isfinite(b2) & (b2 != 0.0)) ? squared : split;
 }
 
 inline void div_partials(double u, double b, double out, double* da,
