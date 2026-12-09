@@ -1247,16 +1247,20 @@ void fused_glm_fwd(KernelCtx& ctx) {
     A.theta_bad = theta_bad;
   };
   const RowPlan plan = row_plan(glm_row_cost(s.family, N, K, s.n_gathers));
-  // Serial bits: one chunk runs the loop exactly as before the partition.
-  thread_local std::vector<FwdSums> sums;
+  // Serial bits: one chunk runs the loop exactly as before the partition,
+  // with its sums on the stack.
   const int64_t P = plan.chunks;
-  if ((int64_t)sums.size() < P) sums.resize((size_t)P);
-  cols.assign((size_t)(P * ncols), Pair2());
-  for (int64_t c = 0; c < P; ++c) {
-    sums[(size_t)c] = FwdSums();
-    sums[(size_t)c].cols = cols.data() + c * ncols;
+  if (ncols > 0) cols.assign((size_t)(P * ncols), Pair2());
+  FwdSums one;
+  FwdSums* all = &one;
+  if (P > 1) {
+    thread_local std::vector<FwdSums> pool;
+    if ((int64_t)pool.size() < P) pool.resize((size_t)P);
+    all = pool.data();
+    for (int64_t c = 0; c < P; ++c) all[c] = FwdSums();
   }
-  sums[0].nb_phi = nb_phi;
+  for (int64_t c = 0; c < P; ++c) all[c].cols = cols.data() + c * ncols;
+  all[0].nb_phi = nb_phi;
   thread_local std::vector<GroupEntry> entries[2];
   if (P > 1 && record && s.active(s.bits.alpha)) {
     for (int k = 0; k < s.n_gathers && k < 2; ++k) {
@@ -1269,7 +1273,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
       part[k] = true;
       if ((int64_t)entries[k].size() < N) entries[k].resize((size_t)N);
       for (int64_t c = 0; c < P; ++c)
-        sums[(size_t)c].entries[k] = entries[k].data() + plan.begin(c);
+        all[c].entries[k] = entries[k].data() + plan.begin(c);
     }
   }
   if (P > 1 && record) {
@@ -1283,16 +1287,15 @@ void fused_glm_fwd(KernelCtx& ctx) {
               ((s.Z2 && !(f & kFusedGlmZ2Data)) || !part[1]));
   }
   if (P == 1) {
-    rows(0, N, sums[0]);
+    rows(0, N, one);
   } else {
-    FwdSums* all = sums.data();
     auto chunk = [&](int64_t c) { rows(plan.begin(c), plan.end(c), all[c]); };
     row_for(ctx, plan, chunk);
   }
   // Chunk sums, lane by lane in chunk order, then finished as one.
-  FwdSums& A = sums[0];
+  FwdSums& A = all[0];
   for (int64_t c = 1; c < P; ++c) {
-    const FwdSums& o = sums[(size_t)c];
+    const FwdSums& o = all[c];
     for (int l = 0; l < 4; ++l) {
       A.total.a[l] += o.total.a[l];
       A.dsum.a[l] += o.dsum.a[l];
@@ -1307,7 +1310,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
     if (o.nb_phi.any) A.nb_phi.add(o.nb_phi.v);
     A.theta_bad = A.theta_bad || o.theta_bad;
   }
-  S = A.total.finish(N, sums[(size_t)P - 1].tail);
+  S = A.total.finish(N, all[P - 1].tail);
   dsum_v = A.dsum.finish(N, sc.d + N / 4 * 4);
   col1 = A.col1;
   nb_yt = A.nb_yt;
@@ -1326,7 +1329,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
     err.assign((size_t)G, 0.0);
     std::fill(out, out + G, 0.0);
     for (int64_t c = 0; c < P; ++c) {
-      const FwdSums& o = sums[(size_t)c];
+      const FwdSums& o = all[c];
       for (int64_t e = 0; e < o.n_entries[k]; ++e) {
         const GroupEntry& g = o.entries[k][e];
         two_sum_into(out[g.group], g.sum, err[(size_t)g.group]);

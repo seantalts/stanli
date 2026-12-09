@@ -129,6 +129,13 @@ RowCost reduce_rows_cost(const int* idata, int64_t, const int64_t* in_len,
 // f(lo, hi) over the call's rows, in chunks when they are many.
 template <typename F>
 void over_rows(KernelCtx& ctx, F&& f) {
+  // Without a team, or with little work, one pass (the common case, and
+  // the same bits).
+  if (ctx.eval_state == nullptr || ctx.eval_state->reduce == nullptr ||
+      6.0 * (double)ctx.in[0].len < kRowDispatchMinNs) {
+    f(0, ctx.out.len);
+    return;
+  }
   const RowPlan plan = row_plan(
       reduce_rows_cost(ctx.idata, ctx.n_idata, &ctx.in[0].len, ctx.n_in));
   if (!row_dispatches(ctx, plan)) {
