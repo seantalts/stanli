@@ -31,6 +31,7 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_stage.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -3544,6 +3545,7 @@ class Recorder {
       const uint32_t body = m_.functions[fn_].body;
       // A copy: the evaluator adds a region.
       const vector<uint32_t> ops = m_.regions[body].ops;
+      stage_ = std::make_unique<StageMap>(m_, fn_);
       ev_ = std::make_unique<FoldEvaluator>(
           m_, data_, ops, st_ ? &st_->record_visits : nullptr);
       bind_.assign(m_.types.size(), kUnbound);
@@ -3663,7 +3665,14 @@ class Recorder {
     if (!pure_kind(m_, o) && o.kind != OpKind::CheckIndex) return false;
     for (int j = 0; j < o.n_in; ++j)
       if (bind_[m_.in(o, j).v] != kKnown) return false;
+    for (int j = 0; j < o.n_out; ++j)
+      if (!data_stage(m_.out(o, j))) return false;
     return true;
+  }
+  // Whether v may be evaluated at prep: its stage (StageMap) is before
+  // Gradient.
+  bool data_stage(ValueId v) const {
+    return stage_->of(v).kind != Stage::Gradient;
   }
   // A control op whose subtree is pure and reads only known values: the
   // evaluator runs it whole.
@@ -4031,7 +4040,8 @@ class Recorder {
         }
       case OpKind::If: {
         double c = 0;
-        if (!known_scalar(m_.in(o, 0), &c)) return residual_if(oi, depth);
+        if (!known_scalar(m_.in(o, 0), &c) || !data_stage(m_.in(o, 0)))
+          return residual_if(oi, depth);
         ++resolved_;
         const Op* y = nullptr;
         if (!region(o.first_region + (c != 0.0 ? 0u : 1u), depth, &y))
@@ -4671,6 +4681,7 @@ class Recorder {
   int64_t data_size_ = 0;
   int64_t budget_ = 0, cap_ = 0;
   std::unique_ptr<FoldEvaluator> ev_;
+  std::unique_ptr<StageMap> stage_;
   vector<int32_t> bind_;
   vector<uint32_t> stamp_;  // the recording that bound each value
   uint32_t epoch_ = 0;
