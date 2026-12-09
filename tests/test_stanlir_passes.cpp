@@ -2825,8 +2825,9 @@ void test_vectorize_row_reductions() {
     pts[0].push_back(0.2 + 0.05 * k);
     pts[1].push_back(1.3 + 0.37 * std::sin(1.7 * k));
   }
-  for (ReduceOp red : {ReduceOp::LogSumExp, ReduceOp::Sum}) {
-    const std::string tag = red == ReduceOp::Sum ? "sum " : "lse ";
+  for (ReduceOp red :
+       {ReduceOp::LogSumExp, ReduceOp::Sum, ReduceOp::Max, ReduceOp::Min}) {
+    const std::string tag = "reduce " + std::to_string((int)red) + " ";
     const Prog before = row_reduce_program(n, red, false);
     for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
       Prog p = before;
@@ -2854,7 +2855,8 @@ void test_vectorize_row_reductions() {
 
 // A loop that vectorize_loops leaves alone leaves the module as it was: the
 // ops and constants of the attempt (here a row lane of q - kappa, before the
-// max that no rule takes) would otherwise stay in the pool.
+// read of one of its elements, which no rule takes) would otherwise stay in
+// the pool.
 void test_vectorize_attempt_leaves_nothing() {
   const int n = 50, m = 4;
   const Prog before = build([&](Builder& b) {
@@ -2864,7 +2866,7 @@ void test_vectorize_attempt_leaves_nothing() {
                [&](ValueId i, const std::vector<ValueId>&) {
                  const ValueId d =
                      b.binary(BinaryOp::Sub, b.extract(q, {i}), kappa);
-                 b.target_add(b.reduce(ReduceOp::Max, d));
+                 b.target_add(b.extract(d, {i32(b, 0)}));
                  return std::vector<ValueId>{};
                });
   });

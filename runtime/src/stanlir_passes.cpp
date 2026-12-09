@@ -5386,7 +5386,12 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
 // - a call that has a rows form (rows_site): cumsum and softmax of a row
 //   lane, as one grouped call, and a categorical density of a lane outcome
 //   and a row lane that only the TargetAdd reads, as one call of its rows
-//   form, which adds the rows' terms in trip order before the target does.
+//   form, which adds the rows' terms in trip order before the target does;
+// - single-element Inserts at known positions that fill a loop-invariant
+//   vector (an unrolled inner loop), as the row of the stored lanes;
+// - a Reduce of a row lane (any ReduceOp, law and aux), as one call of
+//   OP_REDUCE_ROWS, which reduces each row with the interpreter's
+//   reduce_value.
 //
 // Every op of a vectorized body that may throw, except the last one in
 // body order, must throw on every trip or on none: a density call whose
@@ -5755,17 +5760,17 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
         return 1;
       }
       if (op.kind == OpKind::Reduce && op.n_in == 1 && len(m, out0) == 1 &&
-          op.law == 0 && op.aux == 0 &&
-          ((ReduceOp)op.sub == ReduceOp::LogSumExp ||
-           (ReduceOp)op.sub == ReduceOp::Sum)) {
+          op.sub < (uint16_t)ReduceOp::Count_) {
         // A reduction of each trip's row: one OP_REDUCE_ROWS call, whose
         // row r is reduce_value of trip r's row, as the trip computed it.
         const auto rt = rows.find(m.in(op, 0).v);
         if (rt == rows.end()) return -1;
         const int64_t w = len(m, m.in(op, 0));
         KernelSite rs;
-        if (!bind_kernel_site(OP_REDUCE_ROWS, (uint8_t)op.sub, {trip * w}, trip,
-                              {(int32_t)w}, nullptr, &rs))
+        if (!bind_kernel_site(
+                OP_REDUCE_ROWS, (uint8_t)op.sub, {trip * w}, trip,
+                {(int32_t)w, (int32_t)op.law, (int32_t)op.aux, (int32_t)w, 1},
+                nullptr, &rs))
           return 0;
         rs.may_throw = false;
         rs.adjoint_mask = 0x1;

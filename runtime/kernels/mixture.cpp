@@ -19,6 +19,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace stanli {
 namespace {
@@ -78,29 +79,63 @@ void lse_rows_bwd(KernelCtx& ctx) {
   }
 }
 
-// ---- a StanLIR reduction over packed rows -----------------------------------
-// One flat row-major input of out.len rows, idata[0] = row width K; variant
-// = the ReduceOp (Sum in order, or LogSumExp). Each row takes the
-// interpreter's reduce_value and its pullback reduce_pullback, so a row has
-// the bits of the Reduce op that a loop trip ran on it.
+// ---- a StanLIR reduction over rows ---------------------------------------
+// variant = the ReduceOp; idata = {K, law, aux, row_stride, col_stride}:
+// out.len rows of K elements, element k of row r at r * row_stride +
+// k * col_stride, so the rows may be the rows of a row-major block
+// (row_stride K, col_stride 1) or of a column-major one (1, rows), where
+// each lane is one column. Each row takes the interpreter's reduce_value
+// and reduce_pullback, so a row has the bits of the Reduce op that a loop
+// trip ran on it. A strided row is copied to a buffer first.
+struct RowsOf {
+  ir::ReduceOp op;
+  uint8_t law;
+  uint32_t aux;
+  int64_t K, rs, cs;
+  explicit RowsOf(const KernelCtx& c)
+      : op((ir::ReduceOp)c.variant),
+        law((uint8_t)c.idata[1]),
+        aux((uint32_t)c.idata[2]),
+        K(c.idata[0]),
+        rs(c.idata[3]),
+        cs(c.idata[4]) {
+    assert(c.n_idata == 5 && K > 0 && c.in[0].len == c.out.len * K);
+  }
+};
+
 void reduce_rows_fwd(KernelCtx& ctx) {
-  assert(ctx.n_idata == 1);
-  const int64_t K = ctx.idata[0];
-  assert(K > 0 && ctx.in[0].len == ctx.out.len * K);
-  const auto op = (ir::ReduceOp)ctx.variant;
-  for (int64_t r = 0; r < ctx.out.len; ++r)
-    ctx.out.data[r] = ir::reduce_row_value(op, ctx.in[0].data + r * K, K);
+  const RowsOf w(ctx);
+  std::vector<double> buf(w.cs == 1 ? 0 : (size_t)w.K);
+  for (int64_t r = 0; r < ctx.out.len; ++r) {
+    const double* x = ctx.in[0].data + r * w.rs;
+    if (w.cs != 1) {
+      for (int64_t k = 0; k < w.K; ++k) buf[(size_t)k] = x[k * w.cs];
+      x = buf.data();
+    }
+    ctx.out.data[r] = ir::reduce_row_value(w.op, w.law, w.aux, x, w.K);
+  }
 }
 
 void reduce_rows_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  assert(ctx.n_idata == 1);
-  const int64_t K = ctx.idata[0];
-  const auto op = (ir::ReduceOp)ctx.variant;
-  for (int64_t r = 0; r < ctx.out.len; ++r)
-    ir::reduce_row_pullback(op, ctx.in[0].data + r * K, K, ctx.out.data[r],
-                            ctx.out_adj_vec.data[r],
-                            ctx.in_adj[0].data + r * K);
+  const RowsOf w(ctx);
+  std::vector<double> xb(w.cs == 1 ? 0 : (size_t)w.K), cb(xb.size());
+  for (int64_t r = 0; r < ctx.out.len; ++r) {
+    const double* x = ctx.in[0].data + r * w.rs;
+    double* c = ctx.in_adj[0].data + r * w.rs;
+    if (w.cs == 1) {
+      ir::reduce_row_pullback(w.op, x, w.K, ctx.out.data[r],
+                              ctx.out_adj_vec.data[r], c);
+      continue;
+    }
+    for (int64_t k = 0; k < w.K; ++k) {
+      xb[(size_t)k] = x[k * w.cs];
+      cb[(size_t)k] = c[k * w.cs];
+    }
+    ir::reduce_row_pullback(w.op, xb.data(), w.K, ctx.out.data[r],
+                            ctx.out_adj_vec.data[r], cb.data());
+    for (int64_t k = 0; k < w.K; ++k) c[k * w.cs] = cb[(size_t)k];
+  }
 }
 
 // ---- plain sum over packed rows -------------------------------------------
