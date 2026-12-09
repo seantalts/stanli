@@ -1741,9 +1741,9 @@ class ReverseAd {
   ValueId comp_value(ValueId v);
   // Folds across loop trips (kCompensated): an addition, inside the reverse
   // of a loop, to the cell of a value from outside the loop, whose cell no
-  // value inside the loop shares. Such a cell gets a compensation cell;
-  // the loop's reverse zeroes it before the outermost loop that adds to it
-  // and adds it to the cell after each loop that adds to it.
+  // value inside the loop shares. Such a cell gets a compensation cell,
+  // zeroed before and added to the cell after the outermost loop of the
+  // nest that the value is outside of.
   static bool adj_writes(AdjMode mode, uint32_t aux, uint8_t law, int k) {
     switch (mode) {
       case AdjMode::BinaryRule:
@@ -1836,11 +1836,12 @@ bool ReverseAd::fold(ValueId v) {
     if (std::find(cells.begin(), cells.end(), c) == cells.end())
       cells.push_back(c);
   };
-  note(inner.flush, cell);
-  // Zeroed before the outermost open loop that v is outside of.
+  // Zeroed before, and added to the cell after, the outermost open loop
+  // that v is outside of: the fold runs across every trip of the nest.
   for (OpenLoop& l : loops_)
     if (!inside(info_.def_region[v.v], l.body)) {
       note(l.zero, cell);
+      note(l.flush, cell);
       break;
     }
   return true;
