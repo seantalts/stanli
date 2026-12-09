@@ -43,7 +43,7 @@ struct weibull_lpdf_family {
     const double v14 = ir::binary_value((ir::BinaryOp)2, x[1], v13);
     const double v15 = ir::unary_value((ir::UnaryOp)1, 0u, v14);
     const double v16 = ir::unary_value((ir::UnaryOp)0, 0u, v15);
-    const double v17 = ir::contracted_fma(v8, v9, v16);
+    const double v17 = (v8) * (v9) + (v16);
     if constexpr (kGrad) {
       double sink = 0.0;
       double a17 = 0.0;
@@ -75,7 +75,7 @@ struct weibull_lpdf_family {
     const double v13 = ir::binary_value((ir::BinaryOp)2, x[1], v12);
     const double v14 = ir::unary_value((ir::UnaryOp)1, 0u, v13);
     const double v15 = ir::unary_value((ir::UnaryOp)0, 0u, v14);
-    const double v16 = ir::contracted_fma(v7, v8, v15);
+    const double v16 = (v7) * (v8) + (v15);
     if constexpr (kGrad) {
       double sink = 0.0;
       double a16 = 0.0;
@@ -104,7 +104,7 @@ struct weibull_lpdf_family {
     const double v11 = ir::unary_value((ir::UnaryOp)0, 0u, x[1]);
     const double v12 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v13 = ir::binary_value((ir::BinaryOp)2, v11, v12);
-    const double v14 = ir::contracted_fma(v8, v9, v13);
+    const double v14 = (v8) * (v9) + (v13);
     const double v15 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
     const double v16 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v17 = ir::binary_value((ir::BinaryOp)1, v15, v16);
@@ -142,10 +142,10 @@ struct weibull_lpdf_family {
     const double v7 = ir::unary_value((ir::UnaryOp)2, 0u, x[1]);
     const double v9 = ir::binary_value((ir::BinaryOp)1, x[1], 0x1.0000000000000p+0);
     const double v10 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
-    const double v12 = ir::contracted_fma(v9, v10, v7);
+    const double v12 = (v9) * (v10) + (v7);
     const double v13 = ir::unary_value((ir::UnaryOp)0, 0u, x[1]);
     const double v14 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
-    const double v16 = ir::contracted_fma(v13, v14, v12);
+    const double v16 = (v13) * (v14) + (v12);
     const double v17 = ir::unary_value((ir::UnaryOp)2, 0u, x[0]);
     const double v18 = ir::unary_value((ir::UnaryOp)2, 0u, x[2]);
     const double v19 = ir::binary_value((ir::BinaryOp)1, v17, v18);

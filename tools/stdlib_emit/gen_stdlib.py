@@ -144,9 +144,13 @@ def emit_term(fam, term, targs, lp):
         if k == "Ternary" and op["sub"] == 0:
             a, b, c = (V(i) for i in ins)
             if op["aux"] & 1:
+                # A multiply-add that the passes contracted: two roundings
+                # here on every platform. Fusing it would call libm's fma in
+                # the baseline x86-64 build; the library's StanLIR, once
+                # inlined, must be lowered without contraction to match.
                 a = f"-({a})" if op["aux"] & 2 else a
                 c = f"-({c})" if op["aux"] & 4 else c
-                return f"const double v{o} = ir::contracted_fma({a}, {b}, {c});"
+                return f"const double v{o} = ({a}) * ({b}) + ({c});"
             return f"const double v{o} = std::fma({a}, {b}, {c});"
         return None
     for op in fwd:

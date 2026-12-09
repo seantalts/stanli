@@ -118,6 +118,21 @@ void density_fwd(KernelCtx& ctx) {
     }
     return;
   }
+  // One element and every argument of length 1: the call of a scalar
+  // density, often one per trip of a loop, without the loop's bookkeeping.
+  if (N == 1 && !empty) {
+    load(0);
+    if (keep == 0 || F::outside_support(x)) {
+      ctx.out.data[0] = keep == 0 ? 0.0 : kNegInf;
+      if (grad) std::fill(ctx.scratch, ctx.scratch + K + 1, 0.0);
+      return;
+    }
+    ctx.out.data[0] = element();
+    if (!grad) return;
+    std::copy(g, g + K, ctx.scratch);
+    ctx.scratch[K] = mode.active != 0 ? 1.0 : 0.0;
+    return;
+  }
   int64_t off[K], n_partials = 0;
   for (int k = 0; k < K; ++k) {
     off[k] = n_partials;
