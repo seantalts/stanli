@@ -1860,18 +1860,26 @@ void test_collapse_idempotent_loops() {
   check_parity("two loops, passes twice", two, t, tpts);
 }
 
-// A kernel call over a runtime range (KernelSite kDynamicRange): generated
-// code applies the range inline when lo..hi is empty or in [1, capacity],
-// and calls the dynamic-length path, which throws the interpreter's error,
-// otherwise. prod(v[lo:hi]) with lo, hi read from parameters.
+// A kernel call over a runtime range (KernelSite kDynamicRange), with the
+// bound checks that Lowerer::runtime_range emits before it: generated code
+// points the kernel at elements lo..hi (none when hi < lo) and calls it
+// directly. prod(v[lo:hi]) with lo, hi read from parameters.
 void test_ranged_kernel_native() {
   const Prog p = build([](Builder& b) {
     const ValueId v = b.param(Type::vec(6));
     const ValueId bounds = b.param(Type::vec(2), true, false);
-    const ValueId lo = b.cast(
-        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)})));
-    const ValueId hi = b.cast(
-        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)})));
+    const ValueId lo_i = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)}));
+    const ValueId hi_i = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)}));
+    b.if_else(
+        b.cmp(CmpOp::Le, lo_i, hi_i),
+        [&] {
+          b.check_index(lo_i, 6, "vector[min_max] min indexing");
+          b.check_index(hi_i, 6, "vector[min_max] max indexing");
+          return std::vector<ValueId>{};
+        },
+        [&] { return std::vector<ValueId>{}; });
+    const ValueId lo = b.cast(CastOp::ToF64, lo_i);
+    const ValueId hi = b.cast(CastOp::ToF64, hi_i);
     KernelSite site;
     if (!bind_kernel_site(OP_PROD_VEC, 2, {6, 1, 1}, 1, {}, nullptr, &site))
       throw std::logic_error("prod_vec is not registered");

@@ -5089,11 +5089,12 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.b.ins().load(PTR, fixed(), p, 0)
         };
         let frame = self.frame;
-        // A runtime range (KernelSite kDynamicRange): what
-        // apply_dynamic_range does, inline, when the bounds are integers and
-        // lo..hi is empty or lies in [1, capacity]; any other bounds take
-        // FN_CALL_KERNEL_DYN, which raises the interpreter's error.
-        let ranged_ok = if dyn_lengths & DYN_RANGE != 0 {
+        // A runtime range (KernelSite kDynamicRange): the ranged inputs and
+        // their adjoints become elements lo..hi, none when hi < lo, and the
+        // kernel is called directly. The lowering (Lowerer::runtime_range)
+        // checks a non-empty range against the vector before the call.
+        let ranged = dyn_lengths & DYN_RANGE != 0;
+        if ranged {
             let e = dyn_extent_in as usize;
             if e + 1 >= ins.len() {
                 return bad(oi, o, "a range needs its bounds");
@@ -5102,24 +5103,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             let hi_f = self.b.ins().load(F64, mem(), ins[e + 1].0, 0);
             let lo = self.b.ins().fcvt_to_sint_sat(I64, lo_f);
             let hi = self.b.ins().fcvt_to_sint_sat(I64, hi_f);
-            let lo_back = self.i_to_f(lo);
-            let hi_back = self.i_to_f(hi);
-            let lo_int = self.b.ins().fcmp(FloatCC::Equal, lo_back, lo_f);
-            let hi_int = self.b.ins().fcmp(FloatCC::Equal, hi_back, hi_f);
-            let ints = self.b.ins().band(lo_int, hi_int);
             let some = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, hi, lo);
-            let lo_ok = self
-                .b
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, lo, 1);
-            let hi_ok = self
-                .b
-                .ins()
-                .icmp_imm_s(IntCC::SignedLessThanOrEqual, hi, dyn_capacity);
-            let inside = self.b.ins().band(lo_ok, hi_ok);
-            let empty = self.b.ins().bnot(some);
-            let bounds = self.b.ins().bor(empty, inside);
-            let ok = self.b.ins().band(ints, bounds);
             let zero = self.iconst(0);
             let lo1 = self.b.ins().iadd_imm_s(lo, -1);
             let begin = self.b.ins().select(some, lo1, zero);
@@ -5127,69 +5111,25 @@ impl<'a, 'b> Lower<'a, 'b> {
             let span1 = self.b.ins().iadd_imm_s(span, 1);
             let n = self.b.ins().select(some, span1, zero);
             let shift = self.b.ins().ishl_imm_s(begin, 3);
-            for k in 0..e {
-                if (dyn_lengths >> k) & 1 == 0 {
-                    continue;
-                }
-                let at = o_.ctx_in + 16 * k as u32;
+            for k in (0..e).filter(|k| (dyn_lengths >> k) & 1 != 0) {
+                let at = (o_.ctx_in + 16 * k as u32) as i32;
                 let p = self.b.ins().iadd(ins[k].0, shift);
-                self.b.ins().store(mem(), p, ctx, at as i32);
-                self.b.ins().store(mem(), n, ctx, at as i32 + 8);
+                self.b.ins().store(mem(), p, ctx, at);
+                self.b.ins().store(mem(), n, ctx, at + 8);
                 if backward && adj_live.get(k).copied().unwrap_or(false) {
-                    let at = o_.ctx_in_adj + 16 * k as u32;
+                    let at = (o_.ctx_in_adj + 16 * k as u32) as i32;
                     let q = self.b.ins().iadd(in_adj[k].0, shift);
-                    self.b.ins().store(mem(), q, ctx, at as i32);
-                    self.b.ins().store(mem(), n, ctx, at as i32 + 8);
+                    self.b.ins().store(mem(), q, ctx, at);
+                    self.b.ins().store(mem(), n, ctx, at + 8);
                 }
             }
             let ne = self.b.ins().iconst(I32, e as i64);
             self.b.ins().store(mem(), ne, ctx, o_.ctx_n_in as i32);
-            Some(ok)
-        } else {
-            None
-        };
+        }
         // A kernel sees only its context, never the frame's tapes, so the
         // tape variables stay valid across the call (stanli_jit.h); the
         // failure path stores them.
-        let st = if let Some(ok) = ranged_ok {
-            let fast = self.b.create_block();
-            let slow = self.b.create_block();
-            let done = self.b.create_block();
-            self.b.append_block_param(done, I32);
-            self.b.ins().brif(ok, fast, &[], slow, &[]);
-            self.b.switch_to_block(fast);
-            let f = self.fn_ptr(fns::CALL_KERNEL);
-            let c1 = self
-                .b
-                .ins()
-                .call_indirect(self.sigs.kernel, f, &[ctx, kfn, frame]);
-            let r1 = self.b.inst_results(c1)[0];
-            self.b.ins().jump(done, &[r1.into()]);
-            self.b.switch_to_block(slow);
-            // The dynamic-length callout reads the whole inputs again.
-            for (k, &(p, n)) in ins.iter().enumerate() {
-                self.desc(ctx, o_.ctx_in + 16 * k as u32, p, n);
-            }
-            for (k, &(p, n)) in in_adj.iter().enumerate() {
-                self.desc(ctx, o_.ctx_in_adj + 16 * k as u32, p, n);
-            }
-            let nall = self.b.ins().iconst(I32, ins.len() as i64);
-            self.b.ins().store(mem(), nall, ctx, o_.ctx_n_in as i32);
-            let f = self.fn_ptr(fns::CALL_KERNEL_DYN);
-            let bits = dyn_lengths as i64
-                | ((dyn_extent_in as u8 as i64) << 8)
-                | if backward { 0 } else { DYN_FORWARD };
-            let d = self.b.ins().iconst(I32, bits);
-            let cap = self.iconst(dyn_capacity);
-            let c2 =
-                self.b
-                    .ins()
-                    .call_indirect(self.sigs.kernel_dyn, f, &[ctx, kfn, frame, d, cap]);
-            let r2 = self.b.inst_results(c2)[0];
-            self.b.ins().jump(done, &[r2.into()]);
-            self.b.switch_to_block(done);
-            self.b.block_params(done)[0]
-        } else if dyn_lengths != 0 {
+        let st = if dyn_lengths != 0 && !ranged {
             // apply_dynamic_length, the forward's tail fill and the call.
             let f = self.fn_ptr(fns::CALL_KERNEL_DYN);
             let bits = dyn_lengths as i64
