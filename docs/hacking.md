@@ -230,8 +230,10 @@ Step by step:
    call. The runner interprets a program until the program has run a
    number of times that its static work decides: once for a long program
    or a loop of unknown length, 16 times for a short one. Then, in a
-   build with the JIT, it switches to the program's Cranelift code.
-   `STANLI_DISABLE_JIT=1` keeps the interpreter. Copies of an `Executor`
+   build with the JIT, a worker thread compiles the program while the
+   runners keep interpreting, and each runner switches to the Cranelift
+   code at the start of its next evaluation once the code is ready. Both
+   give the same bits. `STANLI_DISABLE_JIT=1` keeps the interpreter. Copies of an `Executor`
    share the program and keep their own parameters, outputs and runner.
 
 7. **Forward, then reverse.** The forward function computes the log
@@ -482,9 +484,13 @@ code after the number of runs described in
 [Life of a gradient](#life-of-a-gradient), and falls back to the
 interpreter, with a recorded reason, when the build, the process or the
 program rules generated code out. `STANLI_DISABLE_JIT=1` interprets every
-program, `STANLI_JIT_FORCE=1` compiles every program, and
-`STANLI_JIT_STATS=1` prints one line per compilation and a summary at exit.
-These three work in every build. The README of the crate lists where the
+program, `STANLI_JIT_FORCE=1` compiles every program before its first run,
+`STANLI_JIT_SYNC=1` compiles on the thread that reaches the run count
+instead of on the worker thread, and `STANLI_JIT_STATS=1` prints one line
+per compilation and a summary at exit. These four work in every build. A
+solver callback, and every program on Windows, compiles on the calling
+thread. `bench_grad` compiles on the calling thread too, except with
+`--prep`, so that its warm timings measure compiled code. The README of the crate lists where the
 generated code and the interpreter can differ.
 
 ODE right-hand sides have two paths. For active sensitivities, the
@@ -795,9 +801,9 @@ builds ON. Tests that set a switch carry the CTest label `debug_switches`. In
 an OFF build a case that needs a switch skips itself and the rest of the test
 runs; tests where no case can run are disabled. `ctest -L debug_switches` runs
 them all in an ON build. See [Tests that need developer switches](#tests-that-need-developer-switches). `STANLI_NO_INTERPRETER`, `STANLI_ISA`, `STANLI_NO_FUSED_DENSITY`
-and the three JIT switches (`STANLI_DISABLE_JIT`,
-`STANLI_JIT_FORCE`, `STANLI_JIT_STATS`) are not developer switches and work
-in every build.
+and the four JIT switches (`STANLI_DISABLE_JIT`,
+`STANLI_JIT_FORCE`, `STANLI_JIT_SYNC`, `STANLI_JIT_STATS`) are not developer
+switches and work in every build.
 
 `tools/build_jobs.sh` caps parallelism by CPU count and usable RAM: 4 GiB
 per concurrent Stan Math compile on macOS and Windows, 6 GiB elsewhere,
