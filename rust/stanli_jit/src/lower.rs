@@ -124,16 +124,10 @@ const UNROLL: i64 = 4;
 /// many times and the copies hold fewer than `UNROLL_OPS` ops.
 const UNROLL_TRIPS: i128 = 8;
 const UNROLL_OPS: usize = 64;
-/// A counted loop whose body has fewer than `PEEL_OPS` ops gets a separate
-/// last iteration (see `counted_loop`), up to `PEEL_DEPTH` nested loops. In
-/// a light loop (see `Promo`), the body must also hold fewer than
-/// `PEEL_NESTED_OPS` ops in nested loops: there the fast copy saves the
-/// stores of promoted slots once per iteration, which is little next to
-/// the nested loops that peeling copies (three times when they are peeled
-/// as well).
+/// A counted loop whose body has fewer than `PEEL_OPS` ops and nests no
+/// loop gets a separate last iteration (see `counted_loop`). Peeling an
+/// outer loop would copy the loops it nests as well.
 const PEEL_OPS: usize = 256;
-const PEEL_NESTED_OPS: usize = 16;
-const PEEL_DEPTH: u32 = 2;
 // The body sizes (ops) of the loops that compiles on this thread peeled,
 // for the tests.
 #[cfg(test)]
@@ -1048,7 +1042,6 @@ fn build(
             tape,
             tape_used: false,
             ghost: false,
-            peel_depth: 0,
             peel: target.peel,
             reserved_ahead: false,
             foreign: None,
@@ -1677,29 +1670,18 @@ fn count_uses(m: &Module, r: u32, uses: &mut [u32], on_stack: &mut Vec<bool>, de
     on_stack[ri] = false;
 }
 
-/// Ops in the bodies of the loops nested in region `r`, up to `cap`.
-fn nested_loop_ops(m: &Module, r: u32, cap: usize, depth: u32) -> usize {
-    let ri = r as usize;
-    if ri >= m.regions.len() || depth >= MAX_DEPTH {
-        return cap;
-    }
-    let mut n = 0;
-    for &oi in &m.regions[ri].ops {
-        let o = m.ops[oi as usize];
-        let is_loop = o.kind == op::FOR || o.kind == op::WHILE;
-        for k in 0..o.n_regions as usize {
-            let rk = m.region_of(&o, k);
-            n += if is_loop {
-                region_size(m, rk, cap, depth + 1)
-            } else {
-                nested_loop_ops(m, rk, cap, depth + 1)
-            };
-            if n >= cap {
-                return cap;
-            }
-        }
-    }
-    n
+/// Whether region `r` or a region nested in it holds a For or While.
+fn nests_loop(m: &Module, r: u32, depth: u32) -> bool {
+    m.regions.get(r as usize).is_none_or(|reg| {
+        depth >= MAX_DEPTH
+            || reg.ops.iter().any(|&oi| {
+                let o = m.ops[oi as usize];
+                o.kind == op::FOR
+                    || o.kind == op::WHILE
+                    || (0..o.n_regions as usize)
+                        .any(|k| nests_loop(m, m.region_of(&o, k), depth + 1))
+            })
+    })
 }
 
 /// Ops in region `r` and its nested regions, up to `cap`.
@@ -1916,8 +1898,6 @@ struct Lower<'a, 'b> {
     /// Writes of a deferred Select arm (see `lazy_select`): they define the
     /// variables only. The final iteration computes and stores both arms.
     ghost: bool,
-    /// Loops being peeled around the current point.
-    peel_depth: u32,
     /// Whether peeling and lazy Selects are on (see `Target::peel`).
     peel: bool,
     /// Integer constants in slots that this function never writes, found
@@ -5291,10 +5271,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         body: &mut dyn FnMut(&mut Self, Value) -> Result<(), Fail>,
     ) -> Result<(), Fail> {
         let peel = self.peel
-            && self.peel_depth < PEEL_DEPTH
             && region_size(self.m, body_region, PEEL_OPS, 0) < PEEL_OPS
-            && (self.light_depth == 0
-                || nested_loop_ops(self.m, body_region, PEEL_NESTED_OPS, 0) < PEEL_NESTED_OPS);
+            && !nests_loop(self.m, body_region, 0);
         if !peel {
             return self.count_loop(trip, &mut |l, t| {
                 let Ix::D(t) = t else { unreachable!() };
@@ -5306,7 +5284,6 @@ impl<'a, 'b> Lower<'a, 'b> {
             let n = region_size(self.m, body_region, usize::MAX, 0);
             PEELED.with(|p| p.borrow_mut().push(n));
         }
-        self.peel_depth += 1;
         let last = self.b.ins().iadd_imm_s(trip, -1);
         self.count_loop(last, &mut |l, t| {
             let Ix::D(t) = t else { unreachable!() };
@@ -5317,13 +5294,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         let any = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, trip, 0);
         self.b.ins().brif(any, fin, &[], after, &[]);
         self.b.switch_to_block(fin);
-        // The last iteration runs once: loops inside it are not peeled.
-        let depth = std::mem::replace(&mut self.peel_depth, PEEL_DEPTH);
         self.iteration(false, body_region, |l| body(l, last))?;
-        self.peel_depth = depth;
         self.b.ins().jump(after, &[]);
         self.b.switch_to_block(after);
-        self.peel_depth -= 1;
         Ok(())
     }
 
