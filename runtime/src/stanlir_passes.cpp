@@ -7715,6 +7715,9 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       for (int64_t k : read) ok = ok && !written.count(k);
     }
     if (!ok) continue;
+    // Earlier rewrites in this walk may have moved the loop: its place now.
+    vector<uint32_t>& pops = m.regions[I.op_region[oi]].ops;
+    const auto at = std::find(pops.begin(), pops.end(), oi);
     int64_t lo = 0, hi = 0;
     if (for_bounds(m, I, loop, &lo, &hi)) {
       if (hi <= lo) continue;  // no trip or one already
@@ -7723,11 +7726,20 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       vector<ValueId> ins{c.second, c.second};
       for (int k = 2; k < loop.n_in; ++k) ins.push_back(m.in(loop, k));
       set_ins(m, oi, ins);
-      vector<uint32_t>& pops = m.regions[I.op_region[oi]].ops;
-      pops.insert(pops.begin() + I.op_pos[oi], c.first);
+      pops.insert(at, c.first);
     } else {
-      // At most one trip: hi' = hi > lo ? lo : hi.
+      // At most one trip: hi' = hi > lo ? lo : hi, unless the loop has that
+      // form already (an earlier round).
       const ValueId l = m.in(loop, 0), h = m.in(loop, 1);
+      const uint32_t hs = I.def(h);
+      if (hs != kNone && m.ops[hs].kind == OpKind::Select &&
+          m.in(m.ops[hs], 1) == l) {
+        const uint32_t hc = I.def(m.in(m.ops[hs], 0));
+        if (hc != kNone && m.ops[hc].kind == OpKind::Cmp &&
+            (CmpOp)m.ops[hc].sub == CmpOp::Gt && m.in(m.ops[hc], 1) == l &&
+            m.in(m.ops[hc], 0) == m.in(m.ops[hs], 2))
+          continue;
+      }
       Type b1 = Type::scalar();
       b1.elem = Elem::I1;
       const ValueId gt = add_value(m, b1);
@@ -7736,8 +7748,7 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       const ValueId h1 = add_value(m, m.type(h));
       const uint32_t sel = add_op(m, OpKind::Select, 0, {gt, l, h}, {h1});
       m.operands[m.ops[oi].first_in + 1] = h1;
-      vector<uint32_t>& pops = m.regions[I.op_region[oi]].ops;
-      pops.insert(pops.begin() + I.op_pos[oi], {cmp, sel});
+      pops.insert(at, {cmp, sel});
     }
     ++n;
   }

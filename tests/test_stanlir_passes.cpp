@@ -1812,6 +1812,52 @@ void test_collapse_idempotent_loops() {
   Prog z = none;
   run_stanlir_passes(z.m, z.fn, mode_options(FpMode::Default));
   check_parity("zero-trip loop", none, z, pts);
+
+  // Two collapsible loops in one region with runtime upper bounds, the
+  // second's defined just before it: the ops that collapsing the first
+  // inserts move the second, and the second's new bound must still follow
+  // its bound's definition. A second run of the passes changes nothing.
+  const Prog two = build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(15));
+    const ValueId n = b.param(Type::scalar(), true, false);
+    // body(j): x[j] = 1 - sum(x[0..j-1]).
+    auto body = [&](int32_t j) {
+      std::vector<int32_t> first(head.begin(), head.begin() + j);
+      const ValueId at = b.constant_ivec(first);
+      return [&b, at, j](ValueId, const std::vector<ValueId>& c) {
+        const ValueId v = b.binary(BinaryOp::Sub, b.constant(1.0),
+                                   b.reduce(ReduceOp::Sum, b.gather(c[0], at)));
+        return std::vector<ValueId>{b.insert(c[0], {b.constant_i32(j)}, v)};
+      };
+    };
+    const ValueId one1 = i32(b, 1);
+    const ValueId hi1 = b.cast(CastOp::ToI32, n);
+    const auto r1 = b.for_loop(one1, hi1, {th}, body(14));
+    const ValueId one = i32(b, 1);
+    // A bound of its own, defined just before the loop.
+    const ValueId hi = b.cast(CastOp::ToI32, mul(b, n, b.constant(2.0)));
+    const auto r2 = b.for_loop(one, hi, {r1[0]}, body(5));
+    b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, r2[0])));
+  });
+  std::vector<std::vector<double>> tpts;
+  for (double n : {0.0, 1.0, 5.0}) {
+    std::vector<double> p = x;
+    p.push_back(n);
+    tpts.push_back(p);
+  }
+  Prog t = two;
+  const PassStats ts =
+      run_stanlir_passes(t.m, t.fn, mode_options(FpMode::Default));
+  expect_count("both loops collapsed", ts.loops_collapsed, 2);
+  check_parity("two loops", two, t, tpts);
+  const size_t ops_once = t.m.ops.size(), pool_once = t.m.pool.size();
+  const PassStats again =
+      run_stanlir_passes(t.m, t.fn, mode_options(FpMode::Default));
+  expect_count("second run collapses nothing", again.loops_collapsed, 0);
+  expect_count("second run adds no ops", (int)t.m.ops.size(), (int)ops_once);
+  expect_count("second run adds no constants", (int)t.m.pool.size(),
+               (int)pool_once);
+  check_parity("two loops, passes twice", two, t, tpts);
 }
 
 // A kernel call over a runtime range (KernelSite kDynamicRange): generated
