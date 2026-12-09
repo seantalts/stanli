@@ -7455,6 +7455,12 @@ Val Lowerer::call(const mir::Expr& e) {
         case OP_LMULTIPLY:
           bop = BinaryOp::MultiplyLog;
           break;
+        case OP_ATAN2:
+          bop = BinaryOp::Atan2;
+          break;
+        case OP_HYPOT:
+          bop = BinaryOp::Hypot;
+          break;
         default:
           break;
       }
