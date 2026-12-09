@@ -136,11 +136,13 @@ class RunnerBackend {
   // The forward-only generated-quantities function.
   virtual void write_array(const double* in, double* out, WaRng* rng) = 0;
   virtual void set_print_sink(std::string* sink) = 0;
-  // A callback's outputs and Jacobian d out / d in, row-major (n_outputs x
-  // n_inputs), from one forward and one reverse sweep per output. Returns
-  // false when the backend leaves that to forward and reverse.
-  virtual bool jacobian(const double* in, double* out, double* jac) {
-    (void)in, (void)out, (void)jac;
+  // The outputs of the last forward, again (a gradient leaves them unread).
+  virtual void read_outputs(double* out) const = 0;
+  // A callback's outputs and Jacobian rows d out / d in, as `io` says
+  // (InterpRunner::callback_jacobian). Returns false when the backend
+  // leaves that to forward and reverse.
+  virtual bool jacobian(const JacobianIo& io) {
+    (void)io;
     return false;
   }
   // The team that the program's reduce_sum kernels run their children on.
@@ -196,6 +198,7 @@ class StanLirRunner {
   void reverse(const double* out_adj, double lp_adj, double* in_adj) {
     backend_->reverse(out_adj, lp_adj, in_adj);
   }
+  void read_outputs(double* out) const { backend_->read_outputs(out); }
   void reverse_continue(const double* out_adj, double lp_adj, double* in_adj) {
     backend_->reverse_continue(out_adj, lp_adj, in_adj);
   }
@@ -213,11 +216,17 @@ class StanLirRunner {
   void callback_backward(const double* seeds, double* grad) {
     backend_->reverse(seeds, 0.0, grad);
   }
-  // The full Jacobian d out / d in, row-major (n_outputs x n_inputs), from
-  // one forward and one reverse sweep per output.
-  void callback_jacobian(const double* in, double* out, double* jac);
+  // The outputs and the Jacobian rows d out / d in from one forward and one
+  // reverse sweep per output, as `io` says (InterpRunner::
+  // callback_jacobian); its parameters are the program's inputs.
+  void callback_jacobian(const JacobianIo& io) {
+    if (!backend_->jacobian(io)) jacobian_by_sweeps(io);
+  }
 
  private:
+  // callback_jacobian for a backend without its own.
+  void jacobian_by_sweeps(const JacobianIo& io);
+
   std::shared_ptr<const StanLirProgram> program_;
   std::unique_ptr<RunnerBackend> backend_;
 };

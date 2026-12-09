@@ -9,11 +9,6 @@
 //
 // Floating-point modes. No pass keeps the sign of a zero result (x + 0 -> x
 // may turn -0.0 into +0.0). Beyond that:
-//   - Strict keeps the bits of every value and of every gradient: no FMA,
-//     no change to how the target is summed, and no rewrite that changes how
-//     the adjoint of a parameter-dependent value is accumulated (CSE, LICM,
-//     identities and store forwarding then apply only to values that no
-//     parameter reaches, which have no adjoint).
 //   - Default keeps the order in which the target is summed but may fuse
 //     a * b + c into an FMA, may scale a repeated target term and may
 //     reassociate adjoint sums (merging or hoisting parameter-dependent
@@ -25,6 +20,8 @@
 #include <stanli/stanlir.hpp>
 
 #include <cstdint>
+#include <functional>
+#include <vector>
 
 namespace stanli {
 namespace ir {
@@ -32,7 +29,6 @@ namespace ir {
 enum class FpMode : uint8_t {
   Default,
   Fast,
-  Strict,
 };
 
 struct PassOptions {
@@ -49,7 +45,7 @@ struct PassOptions {
   // Counts the Inserts that build_reverse_ad's coalesce_versions can update
   // in place; the IR is not changed (see pass_forward_stores_and_inplace).
   bool inplace_coalesce = true;
-  bool fuse_fma = true;  // off in FpMode::Strict whatever this says
+  bool fuse_fma = true;  // FpMode::Fast only
   bool dense_blas = true;
   bool vectorize_for_interp = false;
   bool dce = true;
@@ -94,11 +90,11 @@ struct PassStats {
 // Fast: a scalar sum a + b + ... whose partial sums nothing else reads
 // becomes one TargetAdd per term, without the terms that are the constant
 // +0.0. Default and Fast: k TargetAdds of one value in one region become one
-// TargetAdd of k * value. Strict: no change.
+// TargetAdd of k * value.
 void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
                             PassStats* stats = nullptr);
 
-// Strict and default modes. A run of more than kPlainSumMax TargetAdds in
+// Default mode. A run of more than kPlainSumMax TargetAdds in
 // the function's top-level region becomes one TargetAdd of the sum of their
 // terms, placed where the last one was. Each term must be a scalar call of
 // one density kernel (the same opcode and variant), read only by its own
@@ -107,8 +103,7 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
 // calls that lowering unrolled, for instance because the call needs its
 // integer outcome at compile time. The graph engine rerolled such a loop
 // into one vector call, which adds its terms with pairwise_sum
-// (pairwise_sum.hpp), and the tests/ulp_ledger.json bounds of those models
-// were measured on that sum. The sum here is pairwise_sum's, op for op,
+// (pairwise_sum.hpp). The sum here is pairwise_sum's, op for op,
 // which is what the vector bernoulli_logit_lpmf adds. Some other vector
 // densities group a long sum in blocks (sum_of_terms in density_fused.cpp),
 // so their targets can differ in the last bits. A term that a value
@@ -121,7 +116,7 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
 int pass_sum_density_runs(Module& m, uint32_t fn_idx,
                           PassStats* stats = nullptr);
 // Runs of scalar density terms become one vector call (stanlir_reroll.cpp).
-int pass_reroll_densities(Module& m, uint32_t fn_idx, FpMode mode);
+int pass_reroll_densities(Module& m, uint32_t fn_idx);
 
 // A GP covariance kernel (OP_GP_COV, square form) whose result then gets one
 // scalar added to each diagonal element, in an unrolled chain or a For loop
@@ -185,11 +180,36 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
 // elements and adds the rows' terms in order.
 bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out);
 
-// The concatenation of pieces of rows (piece k holds `rows` rows of
-// widths[k] elements, end to end) as rows of their total width: the
-// indices of a Gather from the pieces' Concat.
-std::vector<int32_t> rows_concat_index(int64_t rows,
-                                       const std::vector<int64_t>& widths);
+// Emits the rows form of ops for `rows` trips (or unrolled lanes) of
+// w-element vectors laid end to end, trip-major: the one implementation
+// that vectorize_loops and pass_reroll_densities share. `op` appends one
+// op of one result (kind, sub, operands, result type, aux, law, flags) and
+// `ivec` one constant index vector, each where its caller emits.
+struct RowEmitter {
+  using EmitOp =
+      std::function<ValueId(OpKind, uint16_t, const std::vector<ValueId>&, Type,
+                            uint32_t, uint8_t, uint8_t)>;
+  using EmitIvec = std::function<ValueId(const std::vector<int32_t>&)>;
+  Module& m;
+  int64_t rows;
+  EmitOp op;
+  EmitIvec ivec;
+
+  // x spread over rows of w: a vector of rows lanes, each repeated w
+  // times (`lanes`), or a vector of w elements repeated for every row.
+  ValueId spread(ValueId x, int64_t w, bool lanes);
+  // The rows (of type `out`) of the Concat of pieces of rows of widths[k]
+  // elements, and the same from the pieces' Concat `all`.
+  ValueId concat(const std::vector<ValueId>& pieces,
+                 const std::vector<int64_t>& widths, Type out);
+  ValueId concat_rows(ValueId all, const std::vector<int64_t>& widths);
+  // Elementwise op `o` of row operands `ins`, rows of type `out`.
+  ValueId elementwise(const Op& o, const std::vector<ValueId>& ins, Type out);
+  // Kernel call `o` as one call of its rows form `site` on `ins`; the
+  // call keeps kMayThrow only when the rows form may throw.
+  ValueId call(const Op& o, KernelSite site, const std::vector<ValueId>& ins,
+               Type out);
+};
 
 // Folds If ops with a constant condition, For loops with zero or one trip
 // and While loops whose first condition is constant false; prunes dead loop
@@ -251,8 +271,7 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
 // and each copy folds the branch, so the condition is tested once instead
 // of once per trip; the folding then reaches the flags with which an
 // inlined function returns early, and the conditions that those decide.
-// The pass moves no arithmetic, so the strict mode keeps the bits of every
-// value and gradient. In the other modes, the passes that may contract or
+// The pass moves no arithmetic, but the passes that may contract or
 // regroup arithmetic see the copies and can round differently. Copies are
 // bounded per loop and per function. Returns the number of loops
 // unswitched.

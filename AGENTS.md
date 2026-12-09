@@ -4,18 +4,18 @@ Stanli should make real Stan models quick to install, load, and run while
 remaining faithful to Stan and useful to the surrounding ecosystem. Judge
 changes against all of these priorities:
 
-- **Numerical fidelity.** The contract has three tiers
-  ([TESTING.md](TESTING.md#three-tiers)). **Strict**: within **10 ULP** of
-  CmdStan, computed in CmdStan's order; CI enforces it on the shipped build
-  today. **Default**: within `max(20 * 2^-53 * S, |CmdStan - truth|)` of the
+- **Numerical fidelity.** The goal is to be accurate, not to match Stan
+  Math. The contract has two tiers ([TESTING.md](TESTING.md#three-tiers)).
+  **Default**: within `max(20 * 2^-53 * S, |CmdStan - truth|)` of the
   80-digit value from `tools/hp`, where `S` scales the value by its
-  condition (`tools/hp/contract.py`), or within 10 ULP of CmdStan, so the
-  strict tier is nested in it; it allows FMA, vectorized reductions
-  and reassociation. **Fast** (`--fast-math`): 1e-12 relative error plus the
-  sampling checks. A change that meets the default tier but not the strict
-  tier cannot merge until CI runs the default gate on every platform. Use
-  CmdStan as the independent oracle for semantics in every tier: preserve
-  rejection behavior, shapes, names, and non-finite classifications. Keep
+  condition (`tools/hp/contract.py`), or within 10 ULP of CmdStan, wherever
+  the ledger stores that value; and within 1e-9 relative error of CmdStan
+  for every value. It allows FMA, vectorized reductions and reassociation,
+  and CI enforces it on the shipped build. **Fast** (`--fast-math`): 1e-12
+  relative error plus the sampling checks. The strict tier is gone, and
+  `STANLI_STRICT` is ignored. Use CmdStan as the independent oracle for
+  semantics in every tier: preserve rejection behavior, shapes, names, and
+  non-finite classifications. Keep
   existing tighter checks where practical. Measure and explain exceptions,
   especially cancellation, ill-conditioned problems (condition number above
   2^19) and the method error of solvers and series; do not widen tolerances
@@ -165,9 +165,9 @@ A PR that changes a file that can move a value of the corpus replay (the
 runtime, compiler, pins, build files, `stanli_check`, the replay script and
 its modules, the ULP ledger, the references or a local corpus model; the
 `changes` job in
-`wheels.yml` lists them) also replays the corpus on macOS arm64, the one
-platform where the ULP ledger applies. That job builds only `stanli_check`
-and restores main's arm64 compiler cache.
+`wheels.yml` lists them) also replays the corpus on macOS arm64, where most
+CmdStan references and true-value bounds were recorded. That job builds only
+`stanli_check` and restores main's arm64 compiler cache.
 Keep the required status present for documentation-only changes and fail it
 if a required source-change check fails or is unexpectedly skipped. A PR that
 changes only the R package (`r/`, except the bundled compiler in `r/inst/js`)

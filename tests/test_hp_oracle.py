@@ -117,9 +117,9 @@ class Gate(unittest.TestCase):
         r = contract.check(0.1, t)
         self.assertEqual(r["err"], float(abs(Fraction(0.1) - contract.to_fraction(t))))
 
-    def test_strict_tier_is_nested_in_the_default_tier(self):
+    def test_a_value_within_10_ulp_of_cmdstan_passes(self):
         # CmdStan is 24 ULP from t, outside K U S (19.5 ULP at t = 1000), and
-        # y is 8 ULP from CmdStan: 32 ULP from t. The strict tier accepts y.
+        # y is 8 ULP from CmdStan: 32 ULP from t. The second clause accepts y.
         t = 1000.0
         ulp = math.ulp(t)
         c = t + 24 * ulp
@@ -128,7 +128,7 @@ class Gate(unittest.TestCase):
         self.assertEqual(contract.check(y, t)["verdict"], "fail")
         r = contract.check(y, t, cmdstan=c)
         self.assertEqual(r["verdict"], "cmdstan")
-        self.assertEqual(r["reason"], "strict")
+        self.assertEqual(r["reason"], "cmdstan_ulps")
         # The edge: 10 ULP from CmdStan, away from t, passes; 11 does not.
         self.assertEqual(contract.check(c + 10 * ulp, t, cmdstan=c)["verdict"], "cmdstan")
         self.assertEqual(contract.check(c + 11 * ulp, t, cmdstan=c)["verdict"], "fail")

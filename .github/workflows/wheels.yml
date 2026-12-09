@@ -4,7 +4,7 @@
 # Windows x64 wheel, run CTest and the recorded CmdStan oracle, and check
 # installed Python/R packages and the shared native/JavaScript compiler. A
 # PR that can change a value of the corpus replay also replays it on macOS
-# arm64, where the ULP ledger applies.
+# arm64, where most CmdStan references were recorded.
 # Performance comparisons, sanitizers, and the extra platform builds run after
 # merge and on demand.
 # Shipped Linux and Windows builds retain their established GCC toolchains.
@@ -579,9 +579,6 @@ jobs:
           # Default tier: Pro-FMA + Cranelift JIT under PR #752 contract (k=20, kappa_max=2^19).
           python3 tools/verify_refs.py deps/posteriordb \
             --check build-rel/stanli_check --jobs 4
-          # Strict tier: STANLI_STRICT=1 enforcing 10-ULP CmdStan parity ledger.
-          python3 tools/verify_refs.py deps/posteriordb --strict \
-            --check build-rel/stanli_check --jobs 4
 
       # The same replay with every model compiled in fast mode, held to the
       # fast-mode gate in TESTING.md: fast mode may reorder sums and use
@@ -997,9 +994,9 @@ jobs:
         run: CCACHE_DIR="$PWD/.ccache-oracle" ccache -s
 
   # The corpus replay on macOS arm64, for pull requests that can change a
-  # value it checks. CI enforces the 10 ULP rule only on that platform,
-  # because the ULP ledger has measurements only from there, so without
-  # this job such a change could pass its PR checks and then fail on main.
+  # value it checks. Most CmdStan references and the true values' bounds
+  # were recorded there, so without this job such a change could pass its
+  # PR checks on Linux and then fail on main.
   # It builds only stanli_check and restores main's arm64 compiler cache
   # without saving one, and it runs the replay exactly as the arm64 leg of
   # build does after merge. Keep its cache key, runner, deployment target
@@ -1108,9 +1105,6 @@ jobs:
 
       - name: Corpus verification against CmdStan references
         run: python3 tools/verify_refs.py deps/posteriordb --check build-rel/stanli_check --jobs 4
-
-      - name: Strict-mode corpus verification against CmdStan references
-        run: python3 tools/verify_refs.py deps/posteriordb --strict --check build-rel/stanli_check --jobs 4
 
   # The R package tests, against a real runtime. They skip without
   # one, so this is the integration job where they actually run; r.yml has the

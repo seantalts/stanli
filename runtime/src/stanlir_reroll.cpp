@@ -36,18 +36,18 @@
 // into each element of a container (`phi[i] = ...` unrolled): the container
 // is the vector of the stored values.
 //
-// Outside FpMode::Strict, lanes that compute equal values (the same pure op
+// Lanes that compute equal values (the same pure op
 // of equal operands, by value numbering) share one copy: a value equal in
 // every lane is one scalar, and lanes with few distinct values gather them
 // from one concatenation. A gather of a gather by constant indices reads the
 // first gather's source.
 //
-// Outside FpMode::Strict, a run whose lanes compute few distinct terms (the
+// A run whose lanes compute few distinct terms (the
 // same outcome and equal arguments, ch12_m12_4's 9,930 lanes of 7 terms)
 // stays scalar: pass_cse merges the equal calls and pass_split_target_sums
 // adds each distinct term once, times its count.
 //
-// Outside FpMode::Strict, a run may also be the TargetAdds of a call that
+// A run may also be the TargetAdds of a call that
 // has a rows form (rows_site: the scalar-outcome categorical), whose lanes
 // read a vector of w elements. Its lanes are those of one call shape
 // between two barriers, wherever they lie (an unrolled loop over responses
@@ -59,14 +59,6 @@
 // have a grouped form (cumsum, softmax). pass_fuse_categorical_glm may then
 // rewrite such rows as categorical_logit_glm calls.
 //
-// FpMode::Strict keeps the adjoint of every parameter-dependent value
-// accumulating as the scalar program does: lanes never share a value that
-// each computed, a lane that reads one element of a container reads it
-// through a gather (whose pullback adds the lanes' adjoints in turn), and an
-// op whose operand is one parameter-dependent value for every lane stays
-// scalar, its lanes concatenated. The vector density kernel may still round
-// an element's derivative differently from the scalar kernel, within the
-// strict tier's 10 ULP.
 #include <stanli/message_sink.hpp>
 #include <stanli/debug_switch.hpp>
 #include <stanli/density_registry.hpp>
@@ -93,7 +85,7 @@ namespace {
 constexpr size_t kMaxLanes = 0xFFFF;
 // Lane expressions deeper than this are concatenated from their lanes.
 constexpr int kMaxDepth = 48;
-// Outside strict mode, a run stays scalar for pass_cse when its lanes
+// A run stays scalar for pass_cse when its lanes
 // compute at most this many distinct terms, each at least kRepeatsMin
 // times on average (Reroller::repeats).
 constexpr size_t kRepeatedLanesMax = 64;
@@ -114,12 +106,8 @@ void walk(const Module& m, uint32_t r, const std::function<void(uint32_t)>& f) {
 
 class Reroller {
  public:
-  Reroller(Module& m, uint32_t fn, FpMode mode)
-      : m_(m),
-        fn_(fn),
-        body_(m.functions[fn].body),
-        strict_(mode == FpMode::Strict),
-        b_(m) {
+  Reroller(Module& m, uint32_t fn)
+      : m_(m), fn_(fn), body_(m.functions[fn].body), b_(m) {
     b_.set_region(body_);
     trace_ = debug_env("STANLI_REROLL_TRACE") != nullptr;
   }
@@ -145,11 +133,9 @@ class Reroller {
         index();
       }
     }
-    if (!strict_) {
-      Splice splice;
-      for (const Compound& c : find_compounds()) done += rewrite(c, splice);
-      if (!splice.gone.empty()) apply(splice);
-    }
+    Splice splice;
+    for (const Compound& c : find_compounds()) done += rewrite(c, splice);
+    if (!splice.gone.empty()) apply(splice);
     return done;
   }
 
@@ -272,14 +258,13 @@ class Reroller {
     return 1;
   }
 
-  // Outside FpMode::Strict, whether a run's lanes compute few distinct
+  // Whether a run's lanes compute few distinct
   // terms: the same outcome and equal arguments (by value numbering) in
   // most lanes. pass_cse then merges the equal calls, and
   // pass_split_target_sums adds each distinct term once, times its count,
   // which costs far less than a vector call that evaluates every lane
   // (ch12_m12_4: 9,930 lanes of 7 terms).
   bool repeats(const Run& run) {
-    if (strict_) return false;
     std::set<std::vector<int64_t>> distinct;
     std::vector<int64_t> key;
     for (size_t q : run.at) {
@@ -405,8 +390,8 @@ class Reroller {
            t.size_class == SizeClass::Static;
   }
 
-  // The site of the density call that is a TargetAdd's whole term. Outside
-  // Strict, `rows` tells whether it is a call that has a rows form.
+  // The site of the density call that is a TargetAdd's whole term. `rows`
+  // tells whether it is a call that has a rows form.
   bool density_term(const Op& ta, uint32_t* site, bool* rows) const {
     if (ta.kind != OpKind::TargetAdd || ta.n_in != 1) return false;
     const ValueId x = m_.in(ta, 0);
@@ -418,8 +403,7 @@ class Reroller {
     const KernelSite& s = m_.sites[call.aux];
     *site = call.aux;
     KernelSite r;
-    *rows = !strict_ && !(call.flags & kEffect) && rows_site(s, 1, &r) &&
-            r.out_len == 1;
+    *rows = !(call.flags & kEffect) && rows_site(s, 1, &r) && r.out_len == 1;
     if (*rows) return true;
     if (!has_op_trait(s.opcode, op_trait::kMergeableAnyDensity) ||
         has_int_groups(s.opcode) || s.udata || s.stateful ||
@@ -557,6 +541,29 @@ class Reroller {
     t.flags = (uint8_t)(flags & kStaticVar);
     return t;
   }
+  uint8_t static_var(const std::vector<ValueId>& xs) const {
+    uint8_t f = 0;
+    for (ValueId x : xs) f |= (uint8_t)(m_.type(x).flags & kStaticVar);
+    return f;
+  }
+  // The rows of n lanes, emitted in the current region (RowEmitter).
+  RowEmitter rows_of(size_t n) {
+    return RowEmitter{
+        m_, (int64_t)n,
+        [this](OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,
+               Type t, uint32_t aux, uint8_t law, uint8_t flags) {
+          if (kind == OpKind::Gather) {
+            ++gathers_;
+            flags = kMayThrow;
+          } else {
+            ++vector_ops_;
+          }
+          return b_.emit1(kind, sub, ins, t, aux, law, flags);
+        },
+        [this](const std::vector<int32_t>& idx) {
+          return b_.constant_ivec(idx);
+        }};
+  }
 
   // A number for each value that names its value: values with one number
   // are the same pure op of values with one number (or one constant), so
@@ -623,23 +630,21 @@ class Reroller {
 
   Lanes leaf(const std::vector<ValueId>& xs) {
     ++leaves_;
-    if (!strict_) {
-      // Lanes that compute few distinct values: each once, then a gather.
-      std::unordered_map<uint32_t, int32_t> rep;
-      std::vector<ValueId> reps;
-      std::vector<int32_t> which;
-      for (ValueId x : xs) {
-        const uint32_t k = number(x);
-        if (k == kNone) break;
-        const auto it = rep.emplace(k, (int32_t)reps.size());
-        if (it.second) reps.push_back(x);
-        which.push_back(it.first->second);
-      }
-      if (which.size() == xs.size() && reps.size() * 2 <= xs.size()) {
-        if (reps.size() == 1) return Lanes{reps[0], true};
-        const ValueId distinct = b_.concat(reps);
-        return Lanes{b_.gather(distinct, b_.constant_ivec(which)), false};
-      }
+    // Lanes that compute few distinct values: each once, then a gather.
+    std::unordered_map<uint32_t, int32_t> rep;
+    std::vector<ValueId> reps;
+    std::vector<int32_t> which;
+    for (ValueId x : xs) {
+      const uint32_t k = number(x);
+      if (k == kNone) break;
+      const auto it = rep.emplace(k, (int32_t)reps.size());
+      if (it.second) reps.push_back(x);
+      which.push_back(it.first->second);
+    }
+    if (which.size() == xs.size() && reps.size() * 2 <= xs.size()) {
+      if (reps.size() == 1) return Lanes{reps[0], true};
+      const ValueId distinct = b_.concat(reps);
+      return Lanes{b_.gather(distinct, b_.constant_ivec(which)), false};
     }
     return Lanes{b_.concat(xs), false};
   }
@@ -647,7 +652,7 @@ class Reroller {
   // The lanes' elements of one container, when every lane is an Extract of
   // it at constant indices.
   // The container that x reads one element of, at a constant linear index:
-  // an Extract, or outside Strict a Gather of one element.
+  // an Extract, or a Gather of one element.
   bool element_of(ValueId x, ValueId* base, int32_t* i) const {
     const Op* op = def(x);
     if (!op || def_pos_[x.v] < 0) return false;
@@ -657,9 +662,8 @@ class Reroller {
     if (op->kind == OpKind::Extract)
       return op->n_in == 1 + bt.rank && linear_index(*op, 1, bt, i);
     double j;
-    if (strict_ || op->kind != OpKind::Gather || op->law != 0 ||
-        op->n_in != 2 || m_.type(x).size() != 1 ||
-        !const_scalar(m_.in(*op, 1), &j) ||
+    if (op->kind != OpKind::Gather || op->law != 0 || op->n_in != 2 ||
+        m_.type(x).size() != 1 || !const_scalar(m_.in(*op, 1), &j) ||
         !(j >= 0 && j < (double)bt.size()) || j != (double)(int32_t)j)
       return false;
     *i = (int32_t)j;
@@ -682,36 +686,34 @@ class Reroller {
     const int64_t n = (int64_t)idx.size();
     bool same = true;
     for (int64_t k = 1; k < n; ++k) same &= idx[(size_t)k] == idx[0];
-    if (same && !strict_) {
+    if (same) {
       // One element, read once: the first lane's own read.
       *out = Lanes{xs[0], true};
       return true;
     }
     ++gathers_;
     // A gather of a gather by constant indices reads the first gather's
-    // source once. Strict keeps the two steps, whose pullbacks add the
-    // adjoints of repeated indices in their own order.
-    if (!strict_)
-      if (const Op* g = def(base))
-        if (g->kind == OpKind::Gather && g->law == 0 && g->n_in == 2)
-          if (const Op* c = def(m_.in(*g, 1)))
-            if (c->kind == OpKind::Const &&
-                m_.type(m_.in(*g, 1)).size() == bt.size()) {
-              const ValueId src = m_.in(*g, 0);
-              const int64_t src_len = m_.type(src).size();
-              bool ok = m_.type(src).size_class == SizeClass::Static &&
-                        m_.type(src).elem == Elem::F64;
-              std::vector<int32_t> composed;
-              for (int32_t i : idx) {
-                const double j = m_.pool[c->aux + (uint32_t)i];
-                ok &= j >= 0 && j < (double)src_len;
-                composed.push_back((int32_t)j);
-              }
-              if (ok) {
-                base = src;
-                idx = std::move(composed);
-              }
+    // source once.
+    if (const Op* g = def(base))
+      if (g->kind == OpKind::Gather && g->law == 0 && g->n_in == 2)
+        if (const Op* c = def(m_.in(*g, 1)))
+          if (c->kind == OpKind::Const &&
+              m_.type(m_.in(*g, 1)).size() == bt.size()) {
+            const ValueId src = m_.in(*g, 0);
+            const int64_t src_len = m_.type(src).size();
+            bool ok = m_.type(src).size_class == SizeClass::Static &&
+                      m_.type(src).elem == Elem::F64;
+            std::vector<int32_t> composed;
+            for (int32_t i : idx) {
+              const double j = m_.pool[c->aux + (uint32_t)i];
+              ok &= j >= 0 && j < (double)src_len;
+              composed.push_back((int32_t)j);
             }
+            if (ok) {
+              base = src;
+              idx = std::move(composed);
+            }
+          }
     const Type st = m_.type(base);
     bool run = true;
     for (int64_t k = 1; k < n; ++k) run &= idx[(size_t)k] == idx[0] + k;
@@ -719,12 +721,10 @@ class Reroller {
       *out = Lanes{base, false};
       return true;
     }
-    if (!strict_) {
-      const auto hit = gather_memo_.find({base.v, idx});
-      if (hit != gather_memo_.end()) {
-        *out = Lanes{hit->second, false};
-        return true;
-      }
+    const auto hit = gather_memo_.find({base.v, idx});
+    if (hit != gather_memo_.end()) {
+      *out = Lanes{hit->second, false};
+      return true;
     }
     ValueId v;
     if (run && st.rank == 1) {
@@ -738,7 +738,7 @@ class Reroller {
       }
       v = b_.gather(flat, b_.constant_ivec(idx));
     }
-    if (!strict_) gather_memo_.emplace(std::make_pair(base.v, idx), v);
+    gather_memo_.emplace(std::make_pair(base.v, idx), v);
     *out = Lanes{v, false};
     return true;
   }
@@ -814,16 +814,9 @@ class Reroller {
       args.push_back(a);
     }
     if (all_invariant) {
-      // The same op of the same values in every lane. Strict keeps each
-      // lane's copy, which has its own adjoint.
-      if (strict_) return leaf(xs);
+      // The same op of the same values in every lane.
       return Lanes{xs[0], true};
     }
-    // Strict: a value that every lane reads gets its adjoint from each lane
-    // in turn, which a vector op would add in another order.
-    if (strict_)
-      for (const Lanes& a : args)
-        if (a.invariant && m_.type(a.v).has(kStaticVar)) return leaf(xs);
     std::vector<ValueId> ins;
     uint8_t flags = 0;
     for (const Lanes& a : args) {
@@ -841,7 +834,7 @@ class Reroller {
     return Lanes{y, false};
   }
 
-  // ---- Compound terms (outside FpMode::Strict) ----
+  // ---- Compound terms ----
   //
   // A TargetAdd whose term combines density calls with elementwise ops, as
   // an unrolled loop over a data-dependent branch leaves them:
@@ -867,8 +860,7 @@ class Reroller {
   // equal values (by number()) is one scalar call that the vector ops
   // broadcast. The lanes' terms are then summed pairwise, as main's graph
   // engine summed such a vector, into one TargetAdd. That adds the terms,
-  // and the adjoints of shared values, in another order, which Strict
-  // does not allow.
+  // and the adjoints of shared values, in another order.
   //
   // Each vector call evaluates every lane where the scalar program
   // evaluated them lane by lane, so a call whose arguments are out of their
@@ -1182,11 +1174,7 @@ class Reroller {
   // Each lane's scalar of `a`, once for each of its w elements.
   ValueId repeat(const Lanes& a, size_t n, int64_t w) {
     if (a.invariant || w == 1) return a.v;
-    std::vector<int32_t> idx;
-    for (size_t l = 0; l < n; ++l)
-      for (int64_t j = 0; j < w; ++j) idx.push_back((int32_t)l);
-    ++gathers_;
-    return b_.gather(a.v, b_.constant_ivec(idx));
+    return rows_of(n).spread(a.v, w, true);
   }
 
   ValueId wide_values(const std::vector<ValueId>& xs, int64_t w,
@@ -1198,13 +1186,7 @@ class Reroller {
       const Type& t = m_.type(x);
       return t.rank == 1 ? x : b_.reshape(x, vec_type(t.size(), t.flags));
     };
-    if (equal) {
-      std::vector<int32_t> idx;
-      for (size_t l = 0; l < n; ++l)
-        for (int64_t j = 0; j < w; ++j) idx.push_back((int32_t)j);
-      ++gathers_;
-      return b_.gather(flat(xs[0]), b_.constant_ivec(idx));
-    }
+    if (equal) return rows_of(n).spread(flat(xs[0]), w, false);
     {
       std::vector<double> c;
       bool all = true;
@@ -1253,12 +1235,11 @@ class Reroller {
   // the same op, read only there: an elementwise op of scalars (each lane's
   // repeated w times) and vectors of w elements, a Concat of such pieces
   // (one Gather of their concatenation), or a call that has a grouped form
-  // (rows_site). Outside Strict.
+  // (rows_site).
   ValueId wide_op(const std::vector<ValueId>& xs, int64_t w, int depth) {
     const size_t n = xs.size();
     const Op* f = def(xs[0]);
-    if (strict_ || !f || depth >= kMaxDepth || f->n_out != 1 ||
-        f->n_regions != 0)
+    if (!f || depth >= kMaxDepth || f->n_out != 1 || f->n_regions != 0)
       return ValueId{};
     // A copy: emitting ops below may move m_.ops.
     const Op first = *f;
@@ -1291,21 +1272,21 @@ class Reroller {
       if (!in.valid()) return ValueId{};
       // The lanes' calls cannot throw either: dead code removal drops them.
       for (ValueId x : xs) m_.ops[def_op_[x.v]].flags &= ~kMayThrow;
-      ++vector_ops_;
-      return b_.call_kernel(b_.add_site(std::move(rows)), {in},
-                            {Type::vec((int32_t)(n * w))})[0];
+      return rows_of(n).call(first, std::move(rows), {in},
+                             vec_type((int64_t)n * w, static_var({in})));
     }
     if (first.kind == OpKind::Concat) {
       std::vector<ValueId> pieces;
       std::vector<int64_t> widths;
+      int64_t total = 0;
       for (int k = 0; k < first.n_in; ++k) {
         pieces.push_back(wide_lanes(column(k), width(k), depth + 1));
         widths.push_back(width(k));
+        total += (int64_t)n * width(k);
         if (!pieces.back().valid()) return ValueId{};
       }
-      ++gathers_;
-      return b_.gather(b_.concat(pieces),
-                       b_.constant_ivec(rows_concat_index((int64_t)n, widths)));
+      return rows_of(n).concat(pieces, widths,
+                               vec_type(total, static_var(pieces)));
     }
     if (!elementwise(first)) return ValueId{};
     std::vector<ValueId> ins;
@@ -1326,9 +1307,7 @@ class Reroller {
       flags |= m_.type(v).flags;
       ins.push_back(v);
     }
-    ++vector_ops_;
-    return b_.emit1(first.kind, first.sub, ins, vec_type((int64_t)n * w, flags),
-                    first.aux, first.law, first.flags);
+    return rows_of(n).elementwise(first, ins, vec_type((int64_t)n * w, flags));
   }
 
   // A rows run as one call of the rows form: the lanes' outcomes, and their
@@ -1350,8 +1329,10 @@ class Reroller {
         y.invariant
             ? b_.broadcast(y.v, vec_type((int64_t)n, m_.type(y.v).flags))
             : y.v;
-    const ValueId lp = b_.call_kernel(b_.add_site(std::move(rows)), {yv, z},
-                                      {Type::scalar()})[0];
+    const Op call0 = *def(m_.in(m_.ops[body_ops_[run.at[0]]], 0));
+    Type term = Type::scalar();
+    term.flags = static_var({yv, z});
+    const ValueId lp = rows_of(n).call(call0, std::move(rows), {yv, z}, term);
     b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0,
             m_.ops[body_ops_[run.at.back()]].flags);
     return true;
@@ -1492,7 +1473,6 @@ class Reroller {
   Module& m_;
   uint32_t fn_;
   uint32_t body_;
-  bool strict_;
   Builder b_;
   bool trace_ = false;
   std::vector<uint32_t> body_ops_;
@@ -1511,9 +1491,9 @@ class Reroller {
 
 }  // namespace
 
-int pass_reroll_densities(Module& m, uint32_t fn_idx, FpMode mode) {
+int pass_reroll_densities(Module& m, uint32_t fn_idx) {
   if (m.functions[fn_idx].body == kNone) return 0;
-  Reroller r(m, fn_idx, mode);
+  Reroller r(m, fn_idx);
   const int runs = r.run();
   if (runs) pass_dce_and_cleanup(m, fn_idx);
   return runs;

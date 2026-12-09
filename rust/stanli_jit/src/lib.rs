@@ -158,9 +158,9 @@ fn empty_code() -> Code {
 #[no_mangle]
 pub extern "C" fn stanli_jit_version() -> *const c_char {
     #[cfg(target_arch = "aarch64")]
-    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 2, ABI 2, cranelift 0.138.1, aarch64)";
+    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 3, ABI 4, cranelift 0.138.1, aarch64)";
     #[cfg(target_arch = "x86_64")]
-    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 2, ABI 2, cranelift 0.138.1, x86_64)";
+    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 3, ABI 4, cranelift 0.138.1, x86_64)";
     guard_or(c"".as_ptr(), || S.as_ptr())
 }
 
@@ -379,6 +379,10 @@ pub unsafe extern "C" fn stanli_jit_exec_run(
         };
         if off == NO_ENTRY {
             return EXEC_ERR_NO_ENTRY;
+        }
+        // The Jacobian entry takes its io as well (stanli_jit_exec_entry).
+        if entry_idx as usize == slr1::ENTRY_JACOBIAN {
+            return EXEC_ERR_INVALID;
         }
         // The generated code cannot panic, and the callouts that it makes
         // are noexcept C functions. Its second argument is the code's base

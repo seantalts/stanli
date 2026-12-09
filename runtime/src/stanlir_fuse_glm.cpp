@@ -159,8 +159,6 @@ GlmArgs glm_args(GlmFamily f) {
 
 FuseGlmOptions fuse_glm_options_from_env() {
   FuseGlmOptions o;
-  // STANLI_STRICT is a mode, not a developer switch: every build reads it.
-  if (env_on(std::getenv("STANLI_STRICT"))) o.enabled = false;
   if (env_on(debug_env("STANLI_DISABLE_FUSED_GLM"))) o.enabled = false;
   o.diagnostics = env_on(debug_env("STANLI_FUSED_GLM_DIAG"));
   return o;

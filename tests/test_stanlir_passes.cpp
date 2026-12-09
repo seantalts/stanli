@@ -5,7 +5,7 @@
 // and compares, at several points, the log density, the full gradient,
 // log_prob<double>, the printed text and any exception. Comparisons are
 // bitwise (+0 equal to -0, NaN equal to NaN) where the pass promises the
-// same bits (FpMode::Strict and the value-preserving passes), and within a
+// same bits (the value-preserving passes), and within a
 // stated relative tolerance where it may regroup sums or fuse into an FMA.
 #include "expect.hpp"
 
@@ -35,7 +35,7 @@
 using namespace stanli;
 using namespace stanli::ir;
 
-// stanlir_passes.cpp; run_model_passes calls it last, outside Strict.
+// stanlir_passes.cpp; run_model_passes calls it last.
 namespace stanli::ir {
 int pass_gather_kernels(Module& m, uint32_t fn_idx);
 }
@@ -372,17 +372,17 @@ void test_const_fold_scalar_and_vector() {
   check_parity("const_fold fast", before, p,
                {{0.7}, {-2.0}, {kInf}, {kNaN}, {0.0}}, 1e-15);
 
-  // Strict: the same bits. Identities apply only where the value they
+  // Default: the same bits. Identities apply only where the value they
   // forward has no other use.
   Prog s = before;
   s.m.data_pool.clear();
-  pass_const_fold_and_licm(s.m, s.fn, mode_options(FpMode::Strict));
+  pass_const_fold_and_licm(s.m, s.fn, mode_options(FpMode::Default));
   pass_dce_and_cleanup(s.m, s.fn);
   s.m.data_pool = {3.0};
-  expect_count("strict exp folded", count(s, OpKind::Unary, UnaryOp::Exp), 0);
-  expect_count("strict keeps th + 0 (th has other uses)",
+  expect_count("default exp folded", count(s, OpKind::Unary, UnaryOp::Exp), 0);
+  expect_count("default keeps th + 0 (th has other uses)",
                count(s, OpKind::Binary, BinaryOp::Add), 1);
-  check_parity("const_fold strict", before, s,
+  check_parity("const_fold default", before, s,
                {{0.7}, {-2.0}, {kInf}, {kNaN}, {-0.0}});
 }
 
@@ -411,7 +411,7 @@ void test_const_fold_kernel_calls() {
     });
     Prog p = before;
     PassStats st;
-    pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Strict), &st);
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default), &st);
     pass_dce_and_cleanup(p.m, p.fn);
     expect_count(tag + "kernel calls left", count(p, OpKind::CallKernel),
                  bad ? 1 : 0);
@@ -444,9 +444,9 @@ void test_const_fold_condition_chain() {
         });
     b.target_add(acc[0]);
   });
-  for (const FpMode mode : {FpMode::Strict, FpMode::Default}) {
+  {
     Prog p = before;
-    pass_const_fold_and_licm(p.m, p.fn, mode_options(mode));
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default));
     pass_dce_and_cleanup(p.m, p.fn);
     expect_count("condition casts gone", count(p, OpKind::Cast, CastOp::ToI32),
                  0);
@@ -497,12 +497,12 @@ Prog data_loop_program() {
 
 void test_const_fold_data_only_in_loops() {
   const Prog before = data_loop_program();
-  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+  {
     Prog p = before;
     PassStats st;
-    pass_const_fold_and_licm(p.m, p.fn, mode_options(mode), &st);
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default), &st);
     pass_dce_and_cleanup(p.m, p.fn, &st);
-    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+    const std::string tag = "default ";
     expect_count(tag + "data loop folded", count(p, OpKind::For), 1);
     expect_count(tag + "no If left", count(p, OpKind::If), 0);
     expect_count(tag + "log folded", count(p, OpKind::Unary, UnaryOp::Log), 0);
@@ -625,19 +625,19 @@ void test_licm_for_and_while() {
   // multiply: regrouped, so compared within a tolerance.
   check_parity("licm fast", before, p, {{0.3, 1.7}, {-1.1, 0.2}}, 1e-13);
 
-  // Strict keeps parameter-dependent values in the loop, and the bits.
+  // Default keeps parameter-dependent values in the loop, and the bits.
   Prog s = before;
-  PassOptions so = mode_options(FpMode::Strict);
+  PassOptions so = mode_options(FpMode::Default);
   so.const_fold = false;
   pass_const_fold_and_licm(s.m, s.fn, so);
   const ir::Op* sf = nth_loop(s, OpKind::For, 0);
-  expect_true("strict loop present", sf != nullptr);
+  expect_true("default loop present", sf != nullptr);
   if (sf)
     expect_count(
-        "strict exp stays",
+        "default exp stays",
         count_in(s.m, sf->first_region, OpKind::Unary, (int)UnaryOp::Exp, true),
         1);
-  check_parity("licm strict", before, s, {{0.3, 1.7}, {-1.1, 0.2}});
+  check_parity("licm default", before, s, {{0.3, 1.7}, {-1.1, 0.2}});
 
   // A guaranteed trip lets a throwing op that comes first move out.
   const Prog thr = build([](Builder& b) {
@@ -697,7 +697,7 @@ void test_licm_for_and_while() {
   });
   Prog tl = tab;
   PassStats tst;
-  pass_const_fold_and_licm(tl.m, tl.fn, mode_options(FpMode::Strict), &tst);
+  pass_const_fold_and_licm(tl.m, tl.fn, mode_options(FpMode::Default), &tst);
   const ir::Op* tlf = nth_loop(tl, OpKind::For, 0);
   expect_true("table loop present", tlf != nullptr);
   if (tlf)
@@ -796,15 +796,6 @@ void test_cse_nested_scopes_and_pr755() {
   check_parity("cse default", before, p, {{0.2, 0.9}, {1.5, 0.4}, {0.5, 0.5}},
                1e-14);
 
-  // Strict merges nothing that a parameter reaches.
-  Prog s = before;
-  pass_cse(s.m, s.fn, mode_options(FpMode::Strict));
-  pass_dce_and_cleanup(s.m, s.fn);
-  expect_count("strict exp stays", count(s, OpKind::Unary, UnaryOp::Exp), 3);
-  expect_count("strict fmax stays", count(s, OpKind::Binary, BinaryOp::Fmax),
-               3);
-  check_parity("cse strict", before, s, {{0.2, 0.9}, {1.5, 0.4}, {0.5, 0.5}});
-
   // A repeated CheckIndex of one index under the first one goes.
   const Prog ci = build(
       [](Builder& b) {
@@ -822,7 +813,7 @@ void test_cse_nested_scopes_and_pr755() {
       },
       {2.0});
   Prog cp = ci;
-  pass_cse(cp.m, cp.fn, mode_options(FpMode::Strict));
+  pass_cse(cp.m, cp.fn, mode_options(FpMode::Default));
   expect_count("dominated CheckIndex removed", count(cp, OpKind::CheckIndex),
                1);
   check_parity("cse check_index", ci, cp, {{0.3}, {-0.3}});
@@ -937,15 +928,6 @@ void test_target_sums_split_and_scale() {
   {
     Prog p = before;
     PassStats st;
-    pass_split_target_sums(p.m, p.fn, mode_options(FpMode::Strict), &st);
-    expect_count("strict: target adds unchanged", count(p, OpKind::TargetAdd),
-                 3);
-    expect_count("strict: nothing split", st.target_terms_split, 0);
-    check_parity("target strict", before, p, pts);
-  }
-  {
-    Prog p = before;
-    PassStats st;
     pass_split_target_sums(p.m, p.fn, mode_options(FpMode::Default), &st);
     // Default keeps the sum, and scales the repeated term: t, 2 * s.
     expect_count("default target adds", count(p, OpKind::TargetAdd), 2);
@@ -1012,44 +994,32 @@ void test_cse_whole_terms() {
   const Prog before = whole_terms_program();
   const std::vector<std::vector<double>> pts = {
       {0.4, 1.3}, {-2.2, 0.05}, {7.0, 30.0}, {kNaN, 1.0}};
-  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
-    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+  {
+    const std::string tag = "default ";
     Prog p = before;
     PassStats st;
-    pass_cse(p.m, p.fn, mode_options(mode), &st);
+    pass_cse(p.m, p.fn, mode_options(FpMode::Default), &st);
     pass_dce_and_cleanup(p.m, p.fn);
     const int calls = count(p, OpKind::CallKernel);
     const int exps = count(p, OpKind::Unary, UnaryOp::Exp);
     const int logs = count(p, OpKind::Unary, UnaryOp::Log);
     const int sines = count(p, OpKind::Unary, UnaryOp::Sin);
     const int cosines = count(p, OpKind::Unary, UnaryOp::Cos);
-    if (mode == FpMode::Strict) {
-      expect_count(tag + "calls", calls, 4);
-      expect_count(tag + "exps", exps, 5);
-      expect_count(tag + "sines", sines, 2);
-      expect_count(tag + "cosines", cosines, 2);
-      check_parity(tag + "whole terms", before, p, pts);
-    } else {
-      expect_count(tag + "calls", calls, 1);
-      expect_count(tag + "exps", exps, 3);
-      expect_count(tag + "logs", logs, 1);
-      expect_count(tag + "sines", sines, 1);
-      expect_count(tag + "cosines", cosines, 2);
-      expect_count(tag + "muls: 2 * th[1], 3 * th[2] twice, sin, cos twice",
-                   count(p, OpKind::Binary, BinaryOp::Mul), 6);
-      expect_count(tag + "target adds kept", count(p, OpKind::TargetAdd), 16);
-      check_parity(tag + "whole terms", before, p, pts, 1e-15);
-    }
+    expect_count(tag + "calls", calls, 1);
+    expect_count(tag + "exps", exps, 3);
+    expect_count(tag + "logs", logs, 1);
+    expect_count(tag + "sines", sines, 1);
+    expect_count(tag + "cosines", cosines, 2);
+    expect_count(tag + "muls: 2 * th[1], 3 * th[2] twice, sin, cos twice",
+                 count(p, OpKind::Binary, BinaryOp::Mul), 6);
+    expect_count(tag + "target adds kept", count(p, OpKind::TargetAdd), 16);
+    check_parity(tag + "whole terms", before, p, pts, 1e-15);
     // The whole pipeline then scales the TargetAdds of one term.
     Prog q = before;
-    const PassStats all = run_stanlir_passes(q.m, q.fn, mode_options(mode));
-    if (mode == FpMode::Strict) {
-      expect_count(tag + "nothing scaled", all.target_terms_scaled, 0);
-      check_parity(tag + "whole terms pipeline", before, q, pts);
-    } else {
-      expect_true(tag + "scaled", all.target_terms_scaled >= 5);
-      check_parity(tag + "whole terms pipeline", before, q, pts, 1e-14);
-    }
+    const PassStats all =
+        run_stanlir_passes(q.m, q.fn, mode_options(FpMode::Default));
+    expect_true(tag + "scaled", all.target_terms_scaled >= 5);
+    check_parity(tag + "whole terms pipeline", before, q, pts, 1e-14);
   }
 }
 
@@ -1143,7 +1113,7 @@ void test_cse_mixed_terms() {
 // merged pullback adds what the second added, and no op between the two
 // adds to an adjoint. With a term between them, which reads the
 // parameters, the merge would move the product's pullback past that
-// term's, and Strict keeps both.
+// term's, and Default keeps both.
 void test_cse_adjoint_free_copies() {
   KernelSite gemm;
   if (!bind_kernel_site(OP_GEMM, 0, {4, 4}, 4, {2, 2, 2}, nullptr, &gemm))
@@ -1162,17 +1132,14 @@ void test_cse_adjoint_free_copies() {
           b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, g)));
         },
         {0.5, -1.25, 2.0, 3.5});
-    for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
-      Prog p = before;
-      pass_cse(p.m, p.fn, mode_options(mode));
-      pass_dce_and_cleanup(p.m, p.fn);
-      const std::string at =
-          tag + (mode == FpMode::Strict ? "strict" : "default");
-      expect_count(at + " products", count(p, OpKind::CallKernel),
-                   between ? 2 : 1);
-      check_parity(at + " adjoint-free copies", before, p,
-                   {{0.1, -0.7, 1.3, 2.0}, {kNaN, 1.0, 0.5, -3.0}});
-    }
+    Prog p = before;
+    pass_cse(p.m, p.fn, mode_options(FpMode::Default));
+    pass_dce_and_cleanup(p.m, p.fn);
+    const std::string at = tag + "default";
+    expect_count(at + " products", count(p, OpKind::CallKernel),
+                 between ? 2 : 1);
+    check_parity(at + " adjoint-free copies", before, p,
+                 {{0.1, -0.7, 1.3, 2.0}, {kNaN, 1.0, 0.5, -3.0}});
   }
 }
 
@@ -1217,20 +1184,17 @@ void test_hoist_counted_terms() {
   for (bool none : {false, true}) {
     const std::string tag = none ? "no trip " : "";
     const Prog before = counted_term_program(none);
-    for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
-      Prog p = before;
-      run_stanlir_passes(p.m, p.fn, mode_options(mode));
-      const bool strict = mode == FpMode::Strict;
-      const std::string at = tag + (strict ? "strict" : "default");
-      expect_count(at + " loops", count(p, OpKind::For), strict ? 1 : 0);
-      expect_count(at + " log_mix terms", count(p, OpKind::Ternary),
-                   strict || !none ? 1 : 0);
-      // With no trip, exp(th[2]) is dead and goes, as dead ops do, so a
-      // NaN th[2] no longer reaches its gradient through a zero adjoint.
-      std::vector<std::vector<double>> pts = {{0.3, -0.2}, {kNaN, 0.5}};
-      if (!none) pts.push_back({1.5, kNaN});
-      check_parity(at + " counted term", before, p, pts, strict ? 0.0 : 1e-14);
-    }
+    Prog p = before;
+    run_stanlir_passes(p.m, p.fn, mode_options(FpMode::Default));
+    const std::string at = tag + "default";
+    expect_count(at + " loops", count(p, OpKind::For), 0);
+    expect_count(at + " log_mix terms", count(p, OpKind::Ternary),
+                 none ? 0 : 1);
+    // With no trip, exp(th[2]) is dead and goes, as dead ops do, so a
+    // NaN th[2] no longer reaches its gradient through a zero adjoint.
+    std::vector<std::vector<double>> pts = {{0.3, -0.2}, {kNaN, 0.5}};
+    if (!none) pts.push_back({1.5, kNaN});
+    check_parity(at + " counted term", before, p, pts, 1e-14);
   }
 }
 
@@ -1425,15 +1389,15 @@ void test_store_forward_and_dead_stores() {
   expect_true("inserts fewer",
               count(p, OpKind::Insert) < count(before, OpKind::Insert));
   check_parity("store forward fast", before, p, {{0.4}, {-1.3}, {kNaN}}, 1e-15);
-  // Strict forwards only values without an adjoint.
+  // Default forwards only values without an adjoint.
   Prog s = before;
-  PassOptions so = mode_options(FpMode::Strict);
+  PassOptions so = mode_options(FpMode::Default);
   pass_const_fold_and_licm(s.m, s.fn, so);
   pass_forward_stores_and_inplace(s.m, s.fn, so);
   pass_dce_and_cleanup(s.m, s.fn);
-  expect_count("strict: overwritten store still goes",
+  expect_count("default: overwritten store still goes",
                count(s, OpKind::Unary, UnaryOp::Sin), 1);
-  check_parity("store forward strict", before, s, {{0.4}, {-1.3}, {kNaN}});
+  check_parity("store forward default", before, s, {{0.4}, {-1.3}, {kNaN}});
 
   // An overwritten store whose index may be out of range goes only when
   // nothing with an effect runs between the two stores.
@@ -1497,10 +1461,8 @@ void test_fuse_fma_modes() {
   const Prog hand = fma_program(true);
   const std::vector<std::vector<double>> pts = {
       {0.1, 3.0, 0.3, 0.2, -1.0, 7.0}, {1e8, 1e-8 + 1.0, -1e8, 1, 2, 3}};
-  for (FpMode mode : {FpMode::Default, FpMode::Fast, FpMode::Strict}) {
-    const std::string tag = mode == FpMode::Strict ? "strict "
-                            : mode == FpMode::Fast ? "fast "
-                                                   : "default ";
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Fast ? "fast " : "default ";
     Prog p = before;
     PassStats st;
     const PassOptions o = mode_options(mode);
@@ -1770,7 +1732,7 @@ void test_dce_constant_if_zero_for_dead_carried() {
 
   // The proof pass removes the CheckIndex of a constant in range.
   Prog q = before;
-  pass_const_fold_and_licm(q.m, q.fn, mode_options(FpMode::Strict));
+  pass_const_fold_and_licm(q.m, q.fn, mode_options(FpMode::Default));
   pass_dce_and_cleanup(q.m, q.fn);
   expect_count("check of 2 in [1, 3] removed", count(q, OpKind::CheckIndex), 0);
   expect_count("print still kept", count(q, OpKind::Print), 1);
@@ -1830,13 +1792,6 @@ void test_collapse_idempotent_loops() {
     // Equal as numbers; a zero component may differ in sign (see the pass).
     check_parity("collapse", before, p, pts);
   }
-  // Strict keeps the loop: the sign of a zero gradient component is
-  // visible through the gradient.
-  Prog s = before;
-  const PassStats ss =
-      run_stanlir_passes(s.m, s.fn, mode_options(FpMode::Strict));
-  expect_count("strict keeps the loop", ss.loops_collapsed, 0);
-  expect_count("strict For", count(s, OpKind::For), 1);
   // Negative: a trip reads the written position or the induction variable;
   // an active op whose partial can be infinite (sqrt at 0: the dropped
   // trips' 0 * inf is the loop's NaN adjoint); no trip at all.
@@ -1857,20 +1812,74 @@ void test_collapse_idempotent_loops() {
   Prog z = none;
   run_stanlir_passes(z.m, z.fn, mode_options(FpMode::Default));
   check_parity("zero-trip loop", none, z, pts);
+
+  // Two collapsible loops in one region with runtime upper bounds, the
+  // second's defined just before it: the ops that collapsing the first
+  // inserts move the second, and the second's new bound must still follow
+  // its bound's definition. A second run of the passes changes nothing.
+  const Prog two = build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(15));
+    const ValueId n = b.param(Type::scalar(), true, false);
+    // body(j): x[j] = 1 - sum(x[0..j-1]).
+    auto body = [&](int32_t j) {
+      std::vector<int32_t> first(head.begin(), head.begin() + j);
+      const ValueId at = b.constant_ivec(first);
+      return [&b, at, j](ValueId, const std::vector<ValueId>& c) {
+        const ValueId v = b.binary(BinaryOp::Sub, b.constant(1.0),
+                                   b.reduce(ReduceOp::Sum, b.gather(c[0], at)));
+        return std::vector<ValueId>{b.insert(c[0], {b.constant_i32(j)}, v)};
+      };
+    };
+    const ValueId one1 = i32(b, 1);
+    const ValueId hi1 = b.cast(CastOp::ToI32, n);
+    const auto r1 = b.for_loop(one1, hi1, {th}, body(14));
+    const ValueId one = i32(b, 1);
+    // A bound of its own, defined just before the loop.
+    const ValueId hi = b.cast(CastOp::ToI32, mul(b, n, b.constant(2.0)));
+    const auto r2 = b.for_loop(one, hi, {r1[0]}, body(5));
+    b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, r2[0])));
+  });
+  std::vector<std::vector<double>> tpts;
+  for (double n : {0.0, 1.0, 5.0}) {
+    std::vector<double> p = x;
+    p.push_back(n);
+    tpts.push_back(p);
+  }
+  Prog t = two;
+  const PassStats ts =
+      run_stanlir_passes(t.m, t.fn, mode_options(FpMode::Default));
+  expect_count("both loops collapsed", ts.loops_collapsed, 2);
+  check_parity("two loops", two, t, tpts);
+  const size_t ops_once = t.m.ops.size(), pool_once = t.m.pool.size();
+  const PassStats again =
+      run_stanlir_passes(t.m, t.fn, mode_options(FpMode::Default));
+  expect_count("second run collapses nothing", again.loops_collapsed, 0);
+  expect_count("second run adds no ops", (int)t.m.ops.size(), (int)ops_once);
+  expect_count("second run adds no constants", (int)t.m.pool.size(),
+               (int)pool_once);
+  check_parity("two loops, passes twice", two, t, tpts);
 }
 
-// A kernel call over a runtime range (KernelSite kDynamicRange): generated
-// code applies the range inline when lo..hi is empty or in [1, capacity],
-// and calls the dynamic-length path, which throws the interpreter's error,
-// otherwise. prod(v[lo:hi]) with lo, hi read from parameters.
+// A kernel call over a runtime range (KernelSite kDynamicRange), with the
+// bound checks that Lowerer::runtime_range emits before it: generated code
+// points the kernel at elements lo..hi (none when hi < lo) and calls it
+// directly. prod(v[lo:hi]) with lo, hi read from parameters.
 void test_ranged_kernel_native() {
   const Prog p = build([](Builder& b) {
     const ValueId v = b.param(Type::vec(6));
     const ValueId bounds = b.param(Type::vec(2), true, false);
-    const ValueId lo = b.cast(
-        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)})));
-    const ValueId hi = b.cast(
-        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)})));
+    const ValueId lo_i = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)}));
+    const ValueId hi_i = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)}));
+    b.if_else(
+        b.cmp(CmpOp::Le, lo_i, hi_i),
+        [&] {
+          b.check_index(lo_i, 6, "vector[min_max] min indexing");
+          b.check_index(hi_i, 6, "vector[min_max] max indexing");
+          return std::vector<ValueId>{};
+        },
+        [&] { return std::vector<ValueId>{}; });
+    const ValueId lo = b.cast(CastOp::ToF64, lo_i);
+    const ValueId hi = b.cast(CastOp::ToF64, hi_i);
     KernelSite site;
     if (!bind_kernel_site(OP_PROD_VEC, 2, {6, 1, 1}, 1, {}, nullptr, &site))
       throw std::logic_error("prod_vec is not registered");
@@ -1943,7 +1952,7 @@ void test_vectorize_for_interp() {
   });
   Prog p = before;
   PassStats st;
-  const PassOptions o = mode_options(FpMode::Strict);
+  const PassOptions o = mode_options(FpMode::Default);
   pass_const_fold_and_licm(p.m, p.fn, o);
   pass_vectorize_for_interp(p.m, p.fn, &st);
   pass_dce_and_cleanup(p.m, p.fn);
@@ -1999,8 +2008,7 @@ int count_kernel(const Prog& p, uint16_t opcode, int* elementwise);
 // keeps the native op's bits, and the scalar's adjoint is the pairwise sum
 // of the lanes' contributions (pairwise_sum.hpp), within a few ULP of the
 // loop's descending sum for these well-conditioned terms. b[2] is read
-// once, before the loop. Short loops keep the Binary ops; Strict keeps
-// the loop.
+// once, before the loop. Short loops keep the Binary ops.
 void test_vectorize_scalar_kernels() {
   for (int trip : {64, 6}) {
     std::vector<double> data;
@@ -2048,14 +2056,6 @@ void test_vectorize_scalar_kernels() {
                  long_loop ? 1e-14 : 0.0);
     check_parity(tag + "scalar kernels native", before, p, pts,
                  long_loop ? 1e-14 : 0.0, true);
-    Prog q = before;
-    run_stanlir_passes(q.m, q.fn, [] {
-      PassOptions o = mode_options(FpMode::Strict);
-      o.vectorize_for_interp = true;
-      return o;
-    }());
-    expect_count(tag + "strict keeps loop", count(q, OpKind::For), 1);
-    check_parity(tag + "strict scalar kernels", before, q, pts);
   }
 }
 
@@ -2066,12 +2066,11 @@ void test_vectorize_scalar_kernels() {
 // error that the loop raised first, and the gradient keeps the loop's
 // bits. `nan_y`: y[5] is NaN, so trip 5 fails unless an earlier call does.
 // An autoregression: for (t in 4:16) { mu = a; for (k in 1:3) mu += b[k] *
-// y[t - k]; target += normal_lpdf(y[t] | mu, 0.5); }. Outside Strict the
-// three-trip inner loop is unrolled, so the outer loop vectorizes, and the
+// y[t - k]; target += normal_lpdf(y[t] | mu, 0.5); }. The three-trip
+// inner loop is unrolled, so the outer loop vectorizes, and the
 // shifted reads of y fold into constants once they are whole vectors.
 // Each b[k] is read once, before the loop, and the terms become one vector
-// normal_lpdf call, whose error names the element that failed. Strict
-// keeps both loops.
+// normal_lpdf call, whose error names the element that failed.
 void test_vectorize_unrolled_inner_loop() {
   std::vector<double> y;
   for (int k = 0; k < 16; ++k) y.push_back(std::sin(0.7 * k) + 0.1 * k);
@@ -2105,39 +2104,23 @@ void test_vectorize_unrolled_inner_loop() {
       y);
   const std::vector<std::vector<double>> pts = {
       {0.1, 0.5, -0.3, 0.2}, {kNaN, 0.5, -0.3, 0.2}, {1.0, 2.0, 3.0, -4.0}};
-  for (bool strict : {true, false}) {
-    Prog p = before;
-    PassStats st;
-    if (strict) {
-      // pass_vectorize_for_interp takes Strict from the environment.
-      run_stanlir_passes(p.m, p.fn, [] {
-        PassOptions o = mode_options(FpMode::Strict);
-        o.vectorize_for_interp = true;
-        return o;
-      }());
-    } else {
-      pass_vectorize_for_interp(p.m, p.fn, &st);
-      pass_dce_and_cleanup(p.m, p.fn);
-      expect_count("unrolled loops vectorized", st.loops_vectorized, 1);
-      // a and b[1..3]; no element of y.
-      expect_count("no data reads left", count(p, OpKind::Extract), 4);
-      expect_count("no gathers", count(p, OpKind::Gather), 0);
-    }
-    expect_count(std::string(strict ? "strict" : "default") + " loops",
-                 count(p, OpKind::For), strict ? 2 : 0);
-    if (strict) {
-      check_parity("strict unrolled inner loop", before, p, pts);
-      continue;
-    }
-    check_parity("default unrolled inner loop", before, p, {pts[0], pts[2]},
-                 1e-14);
-    const auto a = compile(before), c = compile(p);
-    const Outcome want = evaluate(*a, pts[1]), got = evaluate(*c, pts[1]);
-    expect_true("default nan throws", want.threw && got.threw);
-    expect_true(
-        "default nan domain error",
-        got.error.rfind("St12domain_error: normal_lpdf: Location", 0) == 0);
-  }
+  Prog p = before;
+  PassStats st;
+  pass_vectorize_for_interp(p.m, p.fn, &st);
+  pass_dce_and_cleanup(p.m, p.fn);
+  expect_count("unrolled loops vectorized", st.loops_vectorized, 1);
+  // a and b[1..3]; no element of y.
+  expect_count("no data reads left", count(p, OpKind::Extract), 4);
+  expect_count("no gathers", count(p, OpKind::Gather), 0);
+  expect_count("default loops", count(p, OpKind::For), 0);
+  check_parity("default unrolled inner loop", before, p, {pts[0], pts[2]},
+               1e-14);
+  const auto a = compile(before), c = compile(p);
+  const Outcome want = evaluate(*a, pts[1]), got = evaluate(*c, pts[1]);
+  expect_true("default nan throws", want.threw && got.threw);
+  expect_true(
+      "default nan domain error",
+      got.error.rfind("St12domain_error: normal_lpdf: Location", 0) == 0);
 }
 
 // for (t in 0:7) target += (y[t] - mu) / sigma - log(sigma), with mu and
@@ -2333,10 +2316,8 @@ void test_vectorize_unary_kernels() {
     pts[1].push_back(k == 7 ? 1.5 : 0.5 - 0.02 * k);  // log1m(1.5) throws
   }
   const Prog before = program(FunctionRole::LogProb);
-  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
-    const std::string tag = mode == FpMode::Strict ? "strict "
-                            : mode == FpMode::Fast ? "fast "
-                                                   : "default ";
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Fast ? "fast " : "default ";
     Prog p = before;
     PassOptions o = mode_options(mode);
     o.vectorize_for_interp = true;
@@ -2351,7 +2332,7 @@ void test_vectorize_unary_kernels() {
     expect_count(tag + "short exp stays", count(p, OpKind::Unary, UnaryOp::Exp),
                  1);
     // inv_logit and logit take their kernels' exact variants, and every
-    // table row its own kernel, in every mode; the packet log outside Strict.
+    // table row its own kernel, in every mode; log the packet log.
     expect_count(tag + "no inv_logit unary",
                  count(p, OpKind::Unary, UnaryOp::InvLogit), 0);
     expect_count(tag + "no logit unary",
@@ -2363,16 +2344,9 @@ void test_vectorize_unary_kernels() {
     for (uint16_t row : kTableRows)
       expect_count(tag + "table kernel " + std::to_string(row),
                    count_kernel(p, row), 1);
-    expect_count(tag + "log", count(p, OpKind::Unary, UnaryOp::Log),
-                 mode == FpMode::Strict ? 1 : 0);
-    expect_count(tag + "log kernel", count_kernel(p, OP_LOGV),
-                 mode == FpMode::Strict ? 0 : 1);
-    if (mode != FpMode::Strict) {
-      check_parity(tag + "unary kernels", before, p, pts, 1e-15);
-    } else {
-      check_parity(tag + "unary kernels", before, p, pts);
-      check_parity(tag + "unary kernels native", before, p, pts, 0.0, true);
-    }
+    expect_count(tag + "log", count(p, OpKind::Unary, UnaryOp::Log), 0);
+    expect_count(tag + "log kernel", count_kernel(p, OP_LOGV), 1);
+    check_parity(tag + "unary kernels", before, p, pts, 1e-15);
   }
   // A callback keeps its Unary ops.
   Prog cb = program(FunctionRole::Callback);
@@ -2426,10 +2400,8 @@ void test_vectorize_special_kernels() {
     pts[2].push_back(k == 2 * n + 4 ? 1.5 : v);
   }
   const Prog before = program(FunctionRole::LogProb);
-  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
-    const std::string tag = mode == FpMode::Strict ? "strict "
-                            : mode == FpMode::Fast ? "fast "
-                                                   : "default ";
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Fast ? "fast " : "default ";
     Prog p = before;
     PassOptions o = mode_options(mode);
     o.vectorize_for_interp = true;
@@ -2573,23 +2545,18 @@ void test_block_loops() {
         if (k == 140) *m = std::nan("");
       }),
   };
-  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
-    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
-    Prog p = before;
-    PassOptions o = mode_options(mode);
-    o.vectorize_for_interp = true;
-    run_stanlir_passes(p.m, p.fn, o);
-    int marked = 0;
-    for (const ir::Op& op : p.m.ops)
-      if (op.kind == OpKind::For && (op.law & kForBlock)) ++marked;
-    // Strict keeps the scalar loop's order of additions.
-    expect_count(tag + "block loops", marked, mode == FpMode::Strict ? 0 : 1);
-    const uint64_t runs = interp_block_runs();
-    check_parity(tag + "block loop", before, p, pts);
-    if (mode != FpMode::Strict)
-      expect_true(tag + "interpreter ran blocks", interp_block_runs() > runs);
-    check_parity(tag + "block loop native", before, p, pts, 0.0, true);
-  }
+  Prog p = before;
+  PassOptions o = mode_options(FpMode::Default);
+  o.vectorize_for_interp = true;
+  run_stanlir_passes(p.m, p.fn, o);
+  int marked = 0;
+  for (const ir::Op& op : p.m.ops)
+    if (op.kind == OpKind::For && (op.law & kForBlock)) ++marked;
+  expect_count("block loops", marked, 1);
+  const uint64_t runs = interp_block_runs();
+  check_parity("block loop", before, p, pts);
+  expect_true("interpreter ran blocks", interp_block_runs() > runs);
+  check_parity("block loop native", before, p, pts, 0.0, true);
 }
 
 // Block loops with parameters that every trip reads: their adjoints add up
@@ -2669,14 +2636,13 @@ Prog density_loop_program(const std::vector<double>& groups, bool sigma_param,
 }
 
 // A loop's density terms over gathered elements become one density call.
-// Outside Strict, a term that only its TargetAdd reads becomes the vector
+// A term that only its TargetAdd reads becomes the vector
 // call, which adds the terms in its own order, as pass_reroll_densities'
 // call does; a term that something else reads first (`weighted`) becomes
 // the elementwise form, whose lanes the TargetAdd adds in trip order.
 void test_vectorize_density_loops() {
-  std::vector<double> groups, perm;
+  std::vector<double> groups;
   for (int i = 0; i < 24; ++i) groups.push_back(1 + (i * 3) % 5);
-  for (int i = 0; i < 5; ++i) perm.push_back(1 + (i * 2) % 5);
   const std::vector<std::vector<double>> pts = {
       {0.1, -0.4, 0.8, 1.2, -1.0, 1.3},
       {2.0, 0.5, -0.3, 0.0, 0.25, 0.7},
@@ -2714,30 +2680,6 @@ void test_vectorize_density_loops() {
         if (!want.threw) expect_match(tag + "lp bits", got.lp, want.lp, 0.0);
       }
     }
-    // Strict keeps the loop: sigma is active, and alphas are read on more
-    // than one trip.
-    Prog s;
-    expect_count(tag + "strict keeps loop",
-                 vectorized(before, FpMode::Strict, &s), 0);
-    expect_count(tag + "strict loop", count(s, OpKind::For), 1);
-    check_parity(tag + "strict density loop", before, s, pts);
-  }
-  {
-    // A constant sigma and distinct groups: Strict vectorizes too, with
-    // the same bits in value and gradient.
-    const Prog before = density_loop_program(perm, false, false);
-    Prog p;
-    expect_count("strict exact loop vectorized",
-                 vectorized(before, FpMode::Strict, &p), 1);
-    expect_count("strict exact no loop", count(p, OpKind::For), 0);
-    int elt = 0;
-    count_kernel(p, OP_NORMAL_LPDF, &elt);
-    expect_count("strict exact elementwise density", elt, 1);
-    const std::vector<std::vector<double>> five = {
-        {0.1, -0.4, 0.8, 1.2, -1.0}, {kNaN, 0.5, -0.3, kInf, 0.25}};
-    check_parity("strict exact density loop", before, p, five);
-    check_parity("strict exact density loop native", before, p, five, 0.0,
-                 true);
   }
   {
     // A group out of range on one trip keeps the loop, which throws there.
@@ -2944,7 +2886,7 @@ std::vector<std::vector<double>> rating_scale_points(int params) {
   return pts;
 }
 
-// Outside Strict, vectorize_loops batches the trips of a rating scale model
+// vectorize_loops batches the trips of a rating scale model
 // mechanically: the per-trip vectors become rows, the cumsum and softmax
 // calls their grouped forms, and the categorical calls one call of its rows
 // form. pass_fuse_categorical_glm then rewrites the rows as one
@@ -2990,15 +2932,6 @@ void test_vectorize_rating_scale_loops() {
         // The GLM normalizes each row's logits in its own order.
         check_parity(tag + "rating scale", before, p, pts, 1e-12, true);
       }
-      Prog s;
-      expect_count(tag + "strict keeps loop",
-                   vectorized(before, FpMode::Strict, &s), 0);
-      expect_count(tag + "strict categorical", count_kernel(s, OP_CATEGORICAL),
-                   1);
-      expect_count(tag + "strict has no rows", count_categorical_rows(s), 0);
-      expect_count(tag + "strict not fused",
-                   pass_fuse_categorical_glm(s.m, s.fn), 0);
-      check_parity(tag + "strict rating scale", before, s, pts);
     }
   {
     // An outcome out of range on one trip: the rows call throws as the
@@ -3014,13 +2947,13 @@ void test_vectorize_rating_scale_loops() {
   }
 }
 
-// Outside Strict, a trip that builds a fixed-width row element by element
+// A trip that builds a fixed-width row element by element
 // and reduces it (ldaK's `gamma[k] = log(theta[doc[n], k]) + log(phi[k,
 // w[n]]); target += log_sum_exp(gamma)`) becomes rows: the trips' rows
 // form one trip-major vector, and the reduction one OP_REDUCE_ROWS call
 // that reduces each row with the interpreter's own reduce_value, so every
 // row keeps the bits that its trip computed.
-Prog row_reduce_program(int n, ReduceOp red, bool strict_shape) {
+Prog row_reduce_program(int n, ReduceOp red, bool read_row) {
   const int docs = 6, K = 3, V = 7;
   return build([=](Builder& b) {
     const ValueId theta = b.param(Type::vec(docs * K));
@@ -3053,8 +2986,8 @@ Prog row_reduce_program(int n, ReduceOp red, bool strict_shape) {
               });
           // A read of the row after its reduction keeps the loop.
           const ValueId r = b.reduce(red, row[0]);
-          b.target_add(strict_shape ? add(b, r, b.extract(row[0], {i32(b, 0)}))
-                                    : r);
+          b.target_add(read_row ? add(b, r, b.extract(row[0], {i32(b, 0)}))
+                                : r);
           return std::vector<ValueId>{};
         });
   });
@@ -3067,8 +3000,9 @@ void test_vectorize_row_reductions() {
     pts[0].push_back(0.2 + 0.05 * k);
     pts[1].push_back(1.3 + 0.37 * std::sin(1.7 * k));
   }
-  for (ReduceOp red : {ReduceOp::LogSumExp, ReduceOp::Sum}) {
-    const std::string tag = red == ReduceOp::Sum ? "sum " : "lse ";
+  for (ReduceOp red :
+       {ReduceOp::LogSumExp, ReduceOp::Sum, ReduceOp::Max, ReduceOp::Min}) {
+    const std::string tag = "reduce " + std::to_string((int)red) + " ";
     const Prog before = row_reduce_program(n, red, false);
     for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
       Prog p = before;
@@ -3078,17 +3012,19 @@ void test_vectorize_row_reductions() {
                    run_stanlir_passes(p.m, p.fn, o).loops_vectorized, 1);
       expect_count(tag + "no loop", count(p, OpKind::For), 0);
       expect_count(tag + "one rows call", count_kernel(p, OP_REDUCE_ROWS), 1);
+      // The rows stay column-major, the elements' lanes end to end: no
+      // index table reorders them.
+      int row_gathers = 0;
+      for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+        const ir::Op& op = p.m.ops[oi];
+        row_gathers += op.kind == OpKind::Gather &&
+                       p.m.type(p.m.out(op, 0)).size() == (int64_t)n * 3;
+      }
+      expect_count(tag + "no row gather", row_gathers, 0);
       // Each row reduces as its trip did; the target's terms and a gathered
       // element's adjoints may add in another order (Default and Fast).
       check_parity(tag + "rows", before, p, pts, 1e-13, true);
     }
-    Prog s = before;
-    PassOptions o = mode_options(FpMode::Strict);
-    o.vectorize_for_interp = true;
-    run_stanlir_passes(s.m, s.fn, o);
-    expect_count(tag + "strict keeps loop", count(s, OpKind::For) >= 1, 1);
-    expect_count(tag + "strict has no rows", count_kernel(s, OP_REDUCE_ROWS),
-                 0);
     // A row that outlives its trip's reduction is not a row lane.
     const Prog read = row_reduce_program(n, red, true);
     Prog q = read;
@@ -3103,7 +3039,8 @@ void test_vectorize_row_reductions() {
 
 // A loop that vectorize_loops leaves alone leaves the module as it was: the
 // ops and constants of the attempt (here a row lane of q - kappa, before the
-// max that no rule takes) would otherwise stay in the pool.
+// read of one of its elements, which no rule takes) would otherwise stay in
+// the pool.
 void test_vectorize_attempt_leaves_nothing() {
   const int n = 50, m = 4;
   const Prog before = build([&](Builder& b) {
@@ -3113,7 +3050,7 @@ void test_vectorize_attempt_leaves_nothing() {
                [&](ValueId i, const std::vector<ValueId>&) {
                  const ValueId d =
                      b.binary(BinaryOp::Sub, b.extract(q, {i}), kappa);
-                 b.target_add(b.reduce(ReduceOp::Max, d));
+                 b.target_add(b.extract(d, {i32(b, 0)}));
                  return std::vector<ValueId>{};
                });
   });
@@ -3312,7 +3249,7 @@ void test_categorical_glm_rows() {
 
 // A chain of updates to one element in a loop body, as the unrolled
 // accumulation lp[s] = lp[s] + f(t) leaves it. Each Extract reads the value
-// that the Insert before it stored, which no other op reads, so even Strict
+// that the Insert before it stored, which no other op reads, so Default
 // forwards it: the stored value's adjoint gets the same terms in the same
 // order. The overwritten stores then go.
 void test_store_forward_exact_chain() {
@@ -3337,10 +3274,10 @@ void test_store_forward_exact_chain() {
   });
   const std::vector<std::vector<double>> pts = {
       {0.4, -1.3}, {1e3, -1e3}, {kNaN, 0.5}};
-  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+  {
     Prog p = before;
     PassStats st;
-    const PassOptions o = mode_options(mode);
+    const PassOptions o = mode_options(FpMode::Default);
     pass_const_fold_and_licm(p.m, p.fn, o);
     pass_forward_stores_and_inplace(p.m, p.fn, o, &st);
     pass_dce_and_cleanup(p.m, p.fn);
@@ -3350,7 +3287,7 @@ void test_store_forward_exact_chain() {
     check_parity("exact chain", before, p, pts);
   }
   {
-    // A second reader of the stored value keeps the Extract in Strict: the
+    // A second reader of the stored value keeps the Extract in Default: the
     // value's adjoint would add the two readers' terms in another order.
     const Prog shared = build([](Builder& b) {
       const ValueId th = b.param(Type::scalar());
@@ -3363,7 +3300,7 @@ void test_store_forward_exact_chain() {
     });
     Prog p = shared;
     PassStats st;
-    pass_forward_stores_and_inplace(p.m, p.fn, mode_options(FpMode::Strict),
+    pass_forward_stores_and_inplace(p.m, p.fn, mode_options(FpMode::Default),
                                     &st);
     expect_count("shared value kept", count(p, OpKind::Extract), 1);
     check_parity("shared value", shared, p, {{0.3}, {-2.0}});
@@ -3439,7 +3376,7 @@ Prog shared_normal_program() {
   });
 }
 
-// Outside Strict, a chain of more than kPlainSumMax density terms added to
+// A chain of more than kPlainSumMax density terms added to
 // one value becomes the density's vector call over the terms' lanes
 // (reroll_add_chains), whose rate argument concatenates the lanes' values.
 void test_reroll_add_chains() {
@@ -3462,12 +3399,6 @@ void test_reroll_add_chains() {
     // The vector call adds its terms in its own order.
     check_parity("add chain", before, p, pts, 1e-13);
     check_parity("add chain native", before, p, pts, 1e-13, true);
-  }
-  {
-    Prog s;
-    run(before, FpMode::Strict, &s);
-    expect_count("strict chain kept", count_kernel(s, OP_POISSON_LPMF), 40);
-    check_parity("strict add chain", before, s, pts);
   }
   {
     // A print between the terms keeps them: the calls would move past it.
@@ -3592,10 +3523,8 @@ void test_full_pipeline_complex_model() {
   const Prog before = pipeline_program();
   const std::vector<std::vector<double>> pts = {
       {0.5, 1.2}, {4.0, 0.8}, {1.0, 200.0}, {kNaN, 1.0}, {-0.7, 0.3}};
-  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
-    const std::string tag = mode == FpMode::Strict ? "strict "
-                            : mode == FpMode::Fast ? "fast "
-                                                   : "default ";
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Fast ? "fast " : "default ";
     Prog p = before;
     PassOptions o = mode_options(mode);
     o.vectorize_for_interp = true;
@@ -3609,7 +3538,7 @@ void test_full_pipeline_complex_model() {
                  count(p, OpKind::CheckIndex), 0);
     expect_true(tag + "data folded", st.data_folded >= 1);
     if (mode != FpMode::Fast) {
-      // Default mode keeps CmdStan's order, as Strict does.
+      // Default mode fuses no multiply-adds in the passes.
       expect_count(tag + "no fma", st.fma_fused, 0);
       check_parity(tag + "pipeline", before, p, pts);
     } else {
@@ -3891,40 +3820,28 @@ void test_loop_carried_tables() {
     check_parity("carried copy", before, p, pts, 1e-14);
     check_parity("carried copy native", before, p, pts, 1e-14, true);
   }
-  // Strict with an active scalar: cnt is still tabled (the same bits), but
-  // the product stays in the loop, which keeps its copy target.
-  {
-    const Prog before = carried_copy_program(Scale::Param, false, false);
-    const Prog p = tables(before, FpMode::Strict);
-    expect_count("strict: loop kept", count(p, OpKind::For), 1);
-    expect_count("strict: only p carried", carried_slots(p), 1);
-    check_parity("strict carried", before, p, pts);
-  }
-  // Strict with slices only: every element is computed as before, and each
-  // copy has one source element, so the loop becomes a Gather.
+  // Slices only: every element is computed as before, and each copy has
+  // one source element, so the loop becomes a Gather with the same bits.
   {
     const Prog before = carried_copy_program(Scale::Slice, false, false);
-    const Prog p = tables(before, FpMode::Strict);
-    expect_count("strict slices: loop gone", count(p, OpKind::For), 0);
-    check_parity("strict slices", before, p, pts);
+    const Prog p = tables(before, FpMode::Default);
+    expect_count("slices: loop gone", count(p, OpKind::For), 0);
+    check_parity("slices", before, p, pts);
   }
-  // A source element that feeds two elements: Strict keeps the copy loop,
-  // whose adjoints the Gather would add in its own order; Default takes it.
+  // A source element that feeds two elements: the Gather adds its adjoints
+  // in its own order.
   {
     const Prog before = carried_copy_program(Scale::Slice, true, false);
-    const Prog s = tables(before, FpMode::Strict);
-    expect_count("strict duplicate: loop kept", count(s, OpKind::For), 1);
-    check_parity("strict duplicate", before, s, pts);
     const Prog d = tables(before, FpMode::Default);
     expect_count("duplicate: loop gone", count(d, OpKind::For), 0);
     check_parity("duplicate", before, d, pts, 1e-14);
   }
   // A checked Stan Math call stays in its trip, so that a trip that rejects
   // its argument does so after the trips before it have run.
-  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+  {
     const Prog before =
         carried_copy_program(Scale::Slice, false, false, false, true);
-    const Prog p = tables(before, mode);
+    const Prog p = tables(before, FpMode::Default);
     const uint32_t body = p.m.functions[p.fn].body;
     expect_count("checked: loop kept", count(p, OpKind::For), 1);
     expect_count("checked: log1m not hoisted",
@@ -3949,9 +3866,9 @@ void test_loop_carried_tables() {
   }
   // With a constant scale, nothing in the loop depends on parameters: such
   // a loop is constant folding's, and this pass leaves it alone.
-  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+  {
     const Prog before = carried_copy_program(Scale::Constant, false, false);
-    const Prog p = tables(before, mode);
+    const Prog p = tables(before, FpMode::Default);
     expect_count("constant scale: slots kept", carried_slots(p), 2);
     check_parity("constant scale", before, p, pts);
   }
@@ -3998,7 +3915,7 @@ void test_ifs_to_selects() {
   const Prog before = choice_program();
   const std::vector<std::vector<double>> pts = {
       {0.3, -0.7}, {kInf, 0.5}, {0.25, kNaN}, {800.0, -kInf}};
-  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
     Prog p = before;
     run_stanlir_passes(p.m, p.fn, mode_options(mode));
     // The If that only chooses is two Selects; the other stays.
@@ -4058,10 +3975,6 @@ void test_distinct_data_operands() {
     // t's adjoint adds the equal values' terms first.
     check_parity("distinct pow", before, p, pts, 1e-13);
     check_parity("distinct pow native", before, p, pts, 1e-13, true);
-    // Strict keeps the order of t's adjoint.
-    const Prog s = run(before, FpMode::Strict);
-    expect_count("strict pow kept", (int)binary_len(s, BinaryOp::Pow), 64);
-    check_parity("strict pow", before, s, pts);
   }
   {
     // A product costs less than the Gather; many distinct values do not
@@ -4358,10 +4271,8 @@ void test_unswitch_loops() {
   const Prog before = unswitch_program();
   const std::vector<std::vector<double>> points = {
       {0.4, 0.8}, {0.3, -0.5}, {0.2, 0.0}, {-0.1, 2.5}};
-  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
-    const std::string tag = mode == FpMode::Strict    ? "strict "
-                            : mode == FpMode::Default ? "default "
-                                                      : "fast ";
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Default ? "default " : "fast ";
     Prog p = before;
     const PassStats st = run_stanlir_passes(p.m, p.fn, mode_options(mode));
     expect_true(tag + "loops unswitched", st.loops_unswitched >= 2);
@@ -4369,15 +4280,15 @@ void test_unswitch_loops() {
     expect_true(tag + "only the per-trip test stays in each inner loop",
                 innermost_ifs(p.m, p.m.functions[p.fn].body, 1, &loops));
     expect_true(tag + "one inner loop per case", loops >= 4);
-    // Unswitching moves no arithmetic: strict keeps every bit, in the
+    // Unswitching moves no arithmetic: Default keeps every bit, in the
     // interpreter and in generated code.
-    const double rtol = mode == FpMode::Strict ? 0.0 : 1e-13;
+    const double rtol = mode == FpMode::Default ? 0.0 : 1e-13;
     check_parity(tag + "unswitch", before, p, points, rtol);
     check_parity(tag + "unswitch native", before, p, points, rtol, true);
   }
   // Off: nothing moves.
   Prog q = before;
-  PassOptions off = mode_options(FpMode::Strict);
+  PassOptions off = mode_options(FpMode::Default);
   off.unswitch = false;
   const PassStats st = run_stanlir_passes(q.m, q.fn, off);
   expect_count("unswitch off", st.loops_unswitched, 0);
