@@ -2,6 +2,7 @@
 #ifndef STANLI_OPTABLE_HPP
 #define STANLI_OPTABLE_HPP
 
+#include <stanli/row_kernel.hpp>
 #include <stanli/kernel_types.hpp>
 
 #include <cmath>
@@ -302,7 +303,6 @@ namespace stanli {
   X(OP_EXPONENTIAL_LPDF, exponential_lpdf, 2, 3)       \
   X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)           \
   X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)         \
-  X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)               \
   X(OP_LOGISTIC_LPDF, logistic_lpdf, 3, 3)
 
 #define STANLI_SCALAR_DENSITY_LIST_REST_A(X)                         \
@@ -323,11 +323,54 @@ namespace stanli {
   X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2) \
   X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4, 2)
 
-#define STANLI_SCALAR_DENSITY_LIST(X)    \
+// The densities whose kernel comes from the Stan standard library
+// (runtime/stdlib, kernels/stdlib_densities.cpp) rather than from an
+// instantiation of Stan Math. They keep every other property of the list.
+#define STANLI_STDLIB_DENSITY_LIST(X) X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)
+
+// For each standard-library density: where Stan Math runs its argument
+// checks relative to its early returns of 0, for an empty argument and for
+// a propto call with no autodiff argument (StdlibChecks), and the arguments
+// by the names that its runtime/stdlib source gives them, in Stan's order.
+// tools/stdlib_emit/gen_stdlib.py reads this table (execution_manifest
+// --stdlib-table) and fails on any mismatch with the functions in the
+// source.
+#define STANLI_STDLIB_DENSITY_ARGS(X) X(weibull_lpdf, First, y, alpha, sigma)
+
+// First: before both returns. AfterEmpty: after the return for an empty
+// argument, before the propto one. AfterBoth: after both.
+enum class StdlibChecks : uint8_t { First, AfterEmpty, AfterBoth };
+struct StdlibDensityArgs {
+  const char* fn;
+  StdlibChecks checks;
+  const char* names;  // "y, alpha, sigma"
+  constexpr int count() const {
+    int n = 1;
+    for (const char* c = names; *c; ++c) n += *c == ',';
+    return n;
+  }
+};
+#define STANLI_STDLIB_ARGS_ROW(fn, checks, ...) \
+  StdlibDensityArgs{#fn, StdlibChecks::checks, #__VA_ARGS__},
+inline constexpr StdlibDensityArgs kStdlibDensityArgs[] = {
+    STANLI_STDLIB_DENSITY_ARGS(STANLI_STDLIB_ARGS_ROW)};
+#undef STANLI_STDLIB_ARGS_ROW
+constexpr const StdlibDensityArgs* stdlib_args(std::string_view fn) {
+  for (const StdlibDensityArgs& r : kStdlibDensityArgs)
+    if (fn == r.fn) return &r;
+  return nullptr;
+}
+
+// The densities whose kernel instantiates Stan Math (densities_*.cpp).
+#define STANLI_GRID_DENSITY_LIST(X)      \
   STANLI_SCALAR_DENSITY_LIST_COMMON_A(X) \
   STANLI_SCALAR_DENSITY_LIST_COMMON_B(X) \
   STANLI_SCALAR_DENSITY_LIST_REST_A(X)   \
   STANLI_SCALAR_DENSITY_LIST_REST_B(X)
+
+#define STANLI_SCALAR_DENSITY_LIST(X) \
+  STANLI_GRID_DENSITY_LIST(X)         \
+  STANLI_STDLIB_DENSITY_LIST(X)
 
 // Discrete densities: an integer outcome that rides in idata instead of
 // on a propagator edge, plus NReal real arguments that behave exactly like
@@ -1167,6 +1210,11 @@ struct Kernel {
   // keeps the old description; comparing these exposes the mismatch.
   void (*fwd_micro_forward)(KernelCtx&) = nullptr;
   void (*cached_micro_backward)(KernelCtx&) = nullptr;
+  // A row-separable kernel (row_kernel.hpp) declares its rows and cost per
+  // row from a call's idata and input lengths; its forward and backward cut
+  // the rows by row_plan of the same. Null for every other kernel.
+  RowCost (*row_cost)(const int* idata, int64_t n_idata, const int64_t* in_len,
+                      int n_in) = nullptr;
 };
 
 inline Kernel with_cached_micro(Kernel k, CachedMicroFn micro) {

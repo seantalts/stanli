@@ -177,6 +177,7 @@ int main(int argc, char** argv) {
     // The CSV carries the whole section; refuse rather than write short rows.
     if (cm.write_array) cm.write_array->require();
     const auto reductions = (std::ptrdiff_t)cm.reduce_sum_chunks.size();
+    const auto row_sites = (std::ptrdiff_t)cm.row_chunks.size();
     stanli::Executor ex(std::move(cm.program));
     // One executor per chain: the arenas are per-evaluation mutable
     // state, and cloning shares the compiled program rather than lowering the
@@ -185,22 +186,23 @@ int main(int argc, char** argv) {
     auto clones = stanli::clone_executors(ex, n_chains - 1);
     std::vector<stanli::Executor*> execs{&ex};
     for (auto& c : clones) execs.push_back(c.get());
-    // Only retained reductions need worker teams. Each executor owns its
-    // mutable child state and borrows one persistent per-chain team.
+    // Only retained reductions and chunked row kernels need worker teams.
+    // Each executor owns its mutable child state and borrows one persistent
+    // per-chain team.
     std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> reduce_teams;
     if (threads_per_chain == 1 && !cm.reduce_sum_notice.empty())
       std::fprintf(stderr, "stanli_run: %s\n", cm.reduce_sum_notice.c_str());
     if (threads_per_chain > 1) {
       std::fprintf(stderr,
-                   "stanli_run: %td retained reductions; up to %lld active "
-                   "sampling threads\n",
-                   reductions,
+                   "stanli_run: %td retained reductions, %td chunked row "
+                   "kernels; up to %lld active sampling threads\n",
+                   reductions, row_sites,
                    static_cast<long long>(std::min(n_threads, n_chains)) *
-                       (reductions ? threads_per_chain : 1));
+                       (reductions || row_sites ? threads_per_chain : 1));
       for (const auto& reason : cm.reduce_sum_fallbacks)
         std::fprintf(stderr, "stanli_run: serial reduce_sum: %s\n",
                      reason.c_str());
-      if (reductions)
+      if (reductions || row_sites)
         for (auto* executor : execs) {
           reduce_teams.push_back(
               std::make_unique<stanli::ReduceExecutionContext>(

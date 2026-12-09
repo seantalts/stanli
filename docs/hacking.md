@@ -231,8 +231,12 @@ Step by step:
    call. The runner interprets a program until the program has run a
    number of times that its static work decides: once for a long program
    or a loop of unknown length, 16 times for a short one. Then, in a
-   build with the JIT, it switches to the program's Cranelift code.
-   `STANLI_DISABLE_JIT=1` keeps the interpreter. Copies of an `Executor`
+   build with the JIT, a worker thread compiles the program while the
+   runners keep interpreting, and each runner switches to the Cranelift
+   code at the start of its next evaluation once the code is ready. Both
+   give the same bits. When the program has as many runners as the process
+   has cores (chains on every core), the runner that reaches the count
+   compiles instead, so that the worker does not take a core from them. `STANLI_DISABLE_JIT=1` keeps the interpreter. Copies of an `Executor`
    share the program and keep their own parameters, outputs and runner.
 
 7. **Forward, then reverse.** The forward function computes the log
@@ -261,6 +265,7 @@ To follow three small models through these layers, read
 | [`runtime/src/stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp) | Reverse-mode AD on StanLIR, and the SLR1 serialization that the JIT reads. |
 | [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp), [`rust/stanli_jit/`](../rust/stanli_jit/README.md) | Running a program: the `Executor`, the runner, the interpreter, and the Cranelift JIT. |
 | [`runtime/src/reduce_sum.cpp`](../runtime/src/reduce_sum.cpp), [`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp), [`whiten.cpp`](../runtime/src/whiten.cpp) | `reduce_sum` child programs and their deterministic parallel loops; the change of variables for Laplace whitening (`whiten_program`). |
+| [`runtime/src/row_kernel.cpp`](../runtime/src/row_kernel.cpp) | The fixed row partition of row-separable kernels (`row_plan`, `Kernel::row_cost`) and the dispatch of their chunks to a chain's team (`row_for`). |
 | [`runtime/kernels/`](../runtime/kernels/) | The kernels: [`densities.cpp`](../runtime/kernels/densities.cpp), [`elementwise.cpp`](../runtime/kernels/elementwise.cpp), [`constrain.cpp`](../runtime/kernels/constrain.cpp), and friends. [`ode.cpp`](../runtime/kernels/ode.cpp) owns the canonical Stan Math solves and the direct all-double coupled RK path. [`matrix_fns.cpp`](../runtime/kernels/matrix_fns.cpp) and [`legacy_fns.cpp`](../runtime/kernels/legacy_fns.cpp) wrap stan-math functions that have no native kernel yet. |
 | [`runtime/include/stanli/mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp) | The MIR interpreter: runs MIR directly, without lowering it. stanli uses it for transformed data at load time, for constrained inits ([`init_interp.cpp`](../runtime/src/init_interp.cpp)), for standalone functions that return a tuple or that the lowerer refuses ([`function.cpp`](../runtime/src/function.cpp)), and in `stanli_check --interp`. |
 | [`runtime/src/rng_draw.cpp`](../runtime/src/rng_draw.cpp) | The RNG draws that the compiled `write_array` and transformed data share. `write_array` has no interpreter: generated quantities lower to StanLIR, or the model is refused. |
@@ -483,9 +488,19 @@ code after the number of runs described in
 [Life of a gradient](#life-of-a-gradient), and falls back to the
 interpreter, with a recorded reason, when the build, the process or the
 program rules generated code out. `STANLI_DISABLE_JIT=1` interprets every
-program, `STANLI_JIT_FORCE=1` compiles every program, and
-`STANLI_JIT_STATS=1` prints one line per compilation and a summary at exit.
-These three work in every build. The README of the crate lists where the
+program, `STANLI_JIT_FORCE=1` compiles every program before its first run,
+`STANLI_JIT_SYNC=1` compiles on the thread that reaches the run count
+instead of on the worker thread, and `STANLI_JIT_STATS=1` prints one line
+per compilation and a summary at exit. These four work in every build. A
+solver callback, and every program on Windows, compiles on the calling
+thread. On Windows the JIT is opt-in, and a worker thread has no safe end
+yet: FreeLibrary (R's `dyn.unload`) runs the DLL's exit handlers under the
+loader lock, and a thread needs that lock to exit, so joining the worker
+there deadlocks. The known way out is a worker that holds a reference to
+its own DLL and ends with `FreeLibraryAndExitThread`; it is not built or
+tested yet. At process exit Windows ends the other threads first, so only
+unloading is the problem. `bench_grad` compiles on the calling thread too, except with
+`--prep`, so that its warm timings measure compiled code. The README of the crate lists where the
 generated code and the interpreter can differ.
 
 ODE right-hand sides have two paths. For active sensitivities, the
@@ -796,9 +811,9 @@ builds ON. Tests that set a switch carry the CTest label `debug_switches`. In
 an OFF build a case that needs a switch skips itself and the rest of the test
 runs; tests where no case can run are disabled. `ctest -L debug_switches` runs
 them all in an ON build. See [Tests that need developer switches](#tests-that-need-developer-switches). `STANLI_NO_INTERPRETER`, `STANLI_ISA`, `STANLI_NO_FUSED_DENSITY`
-and the three JIT switches (`STANLI_DISABLE_JIT`,
-`STANLI_JIT_FORCE`, `STANLI_JIT_STATS`) are not developer switches and work
-in every build.
+and the four JIT switches (`STANLI_DISABLE_JIT`,
+`STANLI_JIT_FORCE`, `STANLI_JIT_SYNC`, `STANLI_JIT_STATS`) are not developer
+switches and work in every build.
 
 `tools/build_jobs.sh` caps parallelism by CPU count and usable RAM: 4 GiB
 per concurrent Stan Math compile on macOS and Windows, 6 GiB elsewhere,

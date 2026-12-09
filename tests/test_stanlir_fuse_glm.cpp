@@ -18,7 +18,11 @@
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
+#include <stanli/dense_blas.hpp>
 #include <stanli/density_layout.hpp>
+#include <stanli/reduce_sum.hpp>
+#include <stanli/row_kernel.hpp>
+#include <stanli/threading.hpp>
 #include "oplist.hpp"
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -74,6 +78,8 @@ struct Case {
   // that eta (and, for bernoulli, |ytheta|) is exactly the target.
   double eta_target = std::numeric_limits<double>::quiet_NaN();
   Bad bad = kGood;
+  // Groups in order (J never decreases), as in data sorted by group.
+  bool sorted_j = false;
 };
 
 bool has_aux(GlmFamily f) {
@@ -138,8 +144,13 @@ Values values_of(const Case& c) {
   }
   for (int64_t n = 0; n < N; ++n) {
     // Duplicate groups, not in order.
-    v.J1.push_back(c.identity1 ? (int)n : (int)((n * 5 + n / 3) % c.G1));
-    v.J2.push_back((int)((n * 3 + 1) % c.G2));
+    if (c.sorted_j) {
+      v.J1.push_back(c.identity1 ? (int)n : (int)(n * c.G1 / N));
+      v.J2.push_back((int)(n * c.G2 / N));
+    } else {
+      v.J1.push_back(c.identity1 ? (int)n : (int)((n * 5 + n / 3) % c.G1));
+      v.J2.push_back((int)((n * 3 + 1) % c.G2));
+    }
     if (c.fam == GlmFamily::NormalId)
       v.y_real.push_back(2.0 * std::sin(0.21 * n + 0.3) + 0.4);
     else if (c.fam == GlmFamily::BernoulliLogit)
@@ -350,7 +361,21 @@ Built build_fused(const Case& c, const Values& v) {
   idata.insert(idata.end(), glm.idata, glm.idata + glm.n_idata);
   idata.push_back(static_cast<int>(c.fam));
   idata.push_back(c.gathers);
-  idata.push_back(c.grouped ? kFusedGlmGroupedTerms : 0);
+  // Let row_plan decide, so that a RowSplitScope can cut small calls.
+  int flags = kFusedGlmRowPlan | (c.grouped ? kFusedGlmGroupedTerms : 0);
+  if (c.gathers >= 1)
+    flags |= fused_glm_sorted_flag(v.J1.data(), (int64_t)v.J1.size(),
+                                   kFusedGlmSortedJ1);
+  if (c.gathers >= 2)
+    flags |= fused_glm_sorted_flag(v.J2.data(), (int64_t)v.J2.size(),
+                                   kFusedGlmSortedJ2);
+  // Data as the lowering marks it: whatever is not a parameter.
+  if (!c.base_param && c.base_vec) flags |= kFusedGlmBaseData;
+  if (c.gathers >= 1 && c.z1 != kNoZ && !c.z1_param) flags |= kFusedGlmZ1Data;
+  if (c.gathers >= 2 && c.z2 != kNoZ && !c.z2_param) flags |= kFusedGlmZ2Data;
+  flags |=
+      fused_glm_outcome_flag(c.fam, v.y_int.data(), (int64_t)v.y_int.size());
+  idata.push_back(flags);
   idata.push_back(static_cast<int>(glm.n_idata));
   idata.push_back(glm.variant);
   for (int r = 0; r < kFusedGlmRoles; ++r) {
@@ -597,6 +622,9 @@ std::vector<double> as_gradient(const Case& c, const Values& v, const Built& b,
 
 // ---- one case ---------------------------------------------------------------
 int cases_run = 0;
+// Set while the matrix runs with forced row chunks (row_kernel.hpp): the
+// chunks add in another order, so no case is bitwise against Stan Math.
+bool chunked = false;
 
 // The largest finite distance from Stan Math per family and path, with
 // the case that reached it, how many cases were beyond 20 ULP and how many
@@ -686,7 +714,8 @@ void check(const Case& c) {
 #if defined(__aarch64__)
   // These two families form every term and sum as Stan Math does (Eigen 5
   // with two-lane packets), so their log density is the unfused op's.
-  if (c.fam == GlmFamily::NormalId || c.fam == GlmFamily::NegBinomial2Log)
+  if (!chunked &&
+      (c.fam == GlmFamily::NormalId || c.fam == GlmFamily::NegBinomial2Log))
     expect_true(c.name + ": lp bitwise", f.lp == a.lp);
 #endif
   {
@@ -923,6 +952,120 @@ void family_matrix(GlmFamily fam) {
     c.aux_vec = true;
     check_fd(c);
   }
+}
+
+// Sorted groups, which the chunked forward sums per group.
+void sorted_cases(GlmFamily fam) {
+  const std::string F = glm_family_name(fam);
+  for (int gathers = 1; gathers <= 2; ++gathers)
+    for (ZKind z : {kNoZ, kScalarZ, kVectorZ})
+      for (int64_t N : {16, 97, 1000}) {
+        Case c = base_case(F + " sorted g" + std::to_string(gathers) + " Z" +
+                               std::to_string(z) + " N" + std::to_string(N),
+                           fam);
+        c.gathers = gathers;
+        c.sorted_j = true;
+        c.z1 = c.z2 = z;
+        c.N = N;
+        c.G1 = std::min<int64_t>(7, N);
+        c.G2 = std::min<int64_t>(5, N);
+        check(c);
+      }
+}
+
+// The same cases with the rows cut into chunks, which add their sums lane by
+// lane in chunk order and the gathers' adjoints per group.
+void check_chunked() {
+  const GlmFamily fams[] = {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog,
+                            GlmFamily::NormalId, GlmFamily::NegBinomial2Log};
+  for (int64_t chunks : {2, 3, 7}) {
+    RowSplitScope force(chunks);
+    chunked = true;
+    for (GlmFamily fam : fams) {
+      family_matrix(fam);
+      sorted_cases(fam);
+    }
+    chunked = false;
+  }
+  // A fixed partition gives the same bits on every run.
+  for (GlmFamily fam : fams) {
+    Case c = base_case(std::string(glm_family_name(fam)) + " repeat", fam);
+    c.gathers = 2;
+    c.sorted_j = true;
+    c.N = 1000;
+    const Values v = values_of(c);
+    RowSplitScope force(5);
+    Built a = build_fused(c, v), b = build_fused(c, v);
+    const Run ra = run(a.g, a, v), rb = run(b.g, b, v);
+    bool same = same_bits(ra.lp, rb.lp) && ra.grad.size() == rb.grad.size();
+    for (size_t i = 0; same && i < ra.grad.size(); ++i)
+      same = same_bits(ra.grad[i], rb.grad[i]);
+    expect_true(c.name + ": same bits", same);
+  }
+}
+
+// With a chain team (EvalState::reduce), a call whose work passes
+// kRowDispatchMinNs runs its chunks on the team's threads; the bits must be
+// those of the same chunks on one thread, for every team size.
+void check_team_bits() {
+  if (!thread_safe_build()) return;
+  const GlmFamily fams[] = {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog,
+                            GlmFamily::NormalId, GlmFamily::NegBinomial2Log};
+  for (GlmFamily fam : fams)
+    for (int sorted = 0; sorted <= 1; ++sorted) {
+      Case c = base_case(std::string(glm_family_name(fam)) + " team" +
+                             (sorted ? " sorted" : ""),
+                         fam);
+      c.gathers = 2;
+      c.sorted_j = sorted;
+      c.N = 60000;
+      c.G1 = 300;
+      c.G2 = 40;
+      c.z1 = kVectorZ;
+      c.z1_param = true;  // a backward over the rows, in chunks
+      c.base_param = true;
+      const Values v = values_of(c);
+      std::vector<Run> runs;
+      for (int threads : {1, 2, 4, 8}) {
+        Built b = build_fused(c, v);
+        OpListRunner ex(b.g);
+        fill_all(ex, b, v);
+        ReduceExecutionContext team(threads);
+        ex.executor().set_reduce_context(&team);
+        Run r;
+        r.grad.assign((size_t)ex.n_params(), 0.0);
+        r.lp = ex.gradient(r.grad.data());
+        runs.push_back(std::move(r));
+      }
+      if (performance_cores() >= 2)
+        expect_true(c.name + ": the team ran chunks",
+                    row_dispatch_counts().team > 0);
+      for (size_t t = 1; t < runs.size(); ++t) {
+        bool same = same_bits(runs[t].lp, runs[0].lp) &&
+                    runs[t].grad.size() == runs[0].grad.size();
+        for (size_t i = 0; same && i < runs[0].grad.size(); ++i)
+          same = same_bits(runs[t].grad[i], runs[0].grad[i]);
+        expect_true(c.name + ": same bits with team " + std::to_string(t),
+                    same);
+      }
+      // Against the same op in one piece, within the default tier.
+      Run whole;
+      {
+        RowSplitScope one(1);
+        Built b = build_fused(c, v);
+        whole = run(b.g, b, v);
+      }
+      // The one-piece op adds neg_binomial_2_log_glm's row sums one row
+      // after another, as Stan Math does, so it is itself only within
+      // about N * 2^-53 * S of the exact sum; the chunks add them in
+      // another order.
+      const double S = term_scale(c, v);
+      const double tol = (double)(c.N + 20) * std::ldexp(1.0, -53) * S;
+      if (!(std::fabs(runs[0].lp - whole.lp) <= tol))
+        report_mismatch(c.name + ": chunked lp", runs[0].lp, whole.lp,
+                        "outside (N + 20) * 2^-53 * S");
+      expect_grad(c.name + ": chunked", runs[0].grad, whole.grad);
+    }
 }
 
 // The environment switches, which need developer switches.
@@ -1238,6 +1381,8 @@ IrRun run_ir(const std::shared_ptr<ir::StanLirProgram>& p,
              const std::vector<double>& x, bool native,
              bool* native_ran = nullptr) {
   IrRun out;
+  // Inline, so that the third run is native whenever the JIT compiles.
+  ir::set_jit_compile_default(ir::JitCompile::Inline);
   try {
     ir::StanLirRunner r(p, native);
     for (int k = 0; k < (native ? 3 : 1); ++k) {
@@ -1249,6 +1394,7 @@ IrRun run_ir(const std::shared_ptr<ir::StanLirProgram>& p,
   } catch (const std::exception& e) {
     out.error = e.what();
   }
+  ir::set_jit_compile_default(ir::JitCompile::Background);
   return out;
 }
 
@@ -1549,6 +1695,11 @@ int main() {
   family_matrix(GlmFamily::PoissonLog);
   family_matrix(GlmFamily::NormalId);
   family_matrix(GlmFamily::NegBinomial2Log);
+  for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::PoissonLog,
+                        GlmFamily::NormalId, GlmFamily::NegBinomial2Log})
+    sorted_cases(fam);
+  check_chunked();
+  check_team_bits();
   check_env();
   check_stanlir_pass();
   irglm::check_vectorize_then_fuse();

@@ -644,7 +644,7 @@ inline void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
 // Declarations of everything the shards define, so registration in
 // densities.cpp can name them without seeing their bodies.
 #define STANLI_DECLARE_FWD(code, fn, ...) void fn##_fwd_gen(KernelCtx&);
-STANLI_SCALAR_DENSITY_LIST(STANLI_DECLARE_FWD)
+STANLI_GRID_DENSITY_LIST(STANLI_DECLARE_FWD)
 STANLI_INT_DENSITY_LIST(STANLI_DECLARE_FWD)
 STANLI_SCALAR_CDF_LIST(STANLI_DECLARE_FWD)
 STANLI_INT_CDF_LIST(STANLI_DECLARE_FWD)

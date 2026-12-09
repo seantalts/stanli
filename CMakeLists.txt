@@ -429,7 +429,7 @@ if(STANLI_ENABLE_JIT)
   # Measured on macOS arm64: without this step libstanli.dylib defined
   # Rust's ___muldc3 in place of libSystem's.
   set(_stanli_jit_api compile code_free version available exec_install
-      exec_run exec_entry exec_current exec_free)
+      exec_run exec_entry exec_current exec_free process_token)
   set(_stanli_jit_object ${_stanli_jit_out}/stanli_jit_prelinked.o)
   set(_stanli_jit_final ${_stanli_jit_cargo_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}stanli_jit_prelinked${CMAKE_STATIC_LIBRARY_SUFFIX})
   set(_stanli_jit_prelink ${CMAKE_C_COMPILER} -r -nostdlib)
@@ -524,6 +524,11 @@ file(GLOB SUNDIALS_SRC
   ${_sundials}/src/sunnonlinsol/fixedpoint/*.c)
 list(FILTER SUNDIALS_SRC EXCLUDE REGEX "sundials_profiler\\.c$")
 list(FILTER SUNDIALS_SRC EXCLUDE REGEX "/f(nvector|sunmatrix|sunlinsol|sunnonlinsol)")
+# The serial vector again at fixed lengths 1 to 4, with SUNDIALS' own flags
+# (runtime/kernels/fixed_nvector_body.h).
+list(APPEND SUNDIALS_SRC
+  runtime/kernels/fixed_nvector_n1.c runtime/kernels/fixed_nvector_n2.c
+  runtime/kernels/fixed_nvector_n3.c runtime/kernels/fixed_nvector_n4.c)
 add_library(sundials STATIC ${SUNDIALS_SRC})
 target_include_directories(sundials PUBLIC ${_sundials}/include
                            PRIVATE ${_sundials}/src ${_sundials}/src/sundials)
@@ -579,6 +584,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_rest_b.cpp
   runtime/kernels/densities_cdf_a.cpp
   runtime/kernels/densities_cdf_b.cpp
+  runtime/kernels/stdlib_densities.cpp
   runtime/kernels/probability_fns.cpp
   runtime/kernels/legacy_fns.cpp
   runtime/kernels/matrix_fns.cpp
@@ -591,6 +597,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/algebra.cpp
   runtime/kernels/quadrature.cpp
   runtime/kernels/ode.cpp
+  runtime/kernels/fixed_nvector.cpp
   runtime/kernels/dae.cpp
   runtime/kernels/ode_adjoint.cpp
   runtime/src/higher_order_eval.cpp
@@ -625,6 +632,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/laplace.cpp
   runtime/src/reduce_sum.cpp
   runtime/src/stanlir_parfor.cpp
+  runtime/src/row_kernel.cpp
   runtime/src/blas_threads.cpp
   runtime/src/dense_blas.cpp
   runtime/src/init_interp.cpp
@@ -1762,7 +1770,8 @@ set(STANLI_TESTS
   test_native_matrix_pullbacks test_gp_cross
   test_dlm_obs
   test_data test_e2e test_sampling
-  test_ode_prog test_mir_program_conformance
+  test_ode_prog test_mir_program_conformance test_fixed_nvector
+  test_ode_adjoint_direct
   test_structured_checks
   test_mir_unary_fallback test_mir_binary_fallback test_mir_reduction_fallback
   test_fast_math test_pass_dump
@@ -1770,11 +1779,12 @@ set(STANLI_TESTS
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
   test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_background_jit
   test_stanlir_reroll
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_udf_activity
-  test_reduce_sum
+  test_reduce_sum test_row_kernel
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
   test_init_interp test_constrain_structured test_csr_times_vector
   test_hmm_marginal
@@ -1784,6 +1794,7 @@ foreach(STANLI_TEST IN LISTS STANLI_TESTS)
 endforeach()
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 stanli_add_test(test_micro)
+stanli_add_test(test_stdlib_density OPTIMIZED)
 if(STANLI_STAN_DENSITY_ORACLE)
   stanli_add_test(test_density_fused OPTIMIZED)
   # CI selects the tests of an oracle build by label (ctest -L).
@@ -1812,6 +1823,16 @@ if(STANLI_FAST_TEST_TUS)
 endif()
 add_test(NAME test_capi COMMAND test_capi
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+# Unloading the library while its JIT worker compiles (dlclose, as R does).
+if(STANLI_ENABLE_JIT AND STANLI_EMBED_STANC AND NOT WIN32)
+  add_executable(test_jit_unload tests/test_jit_unload.cpp)
+  target_link_libraries(test_jit_unload PRIVATE ${CMAKE_DL_LIBS}
+                        Threads::Threads)
+  add_dependencies(test_jit_unload stanli_shared)
+  add_test(NAME test_jit_unload
+           COMMAND test_jit_unload $<TARGET_FILE:stanli_shared>)
+  set_tests_properties(test_jit_unload PROPERTIES TIMEOUT 120)
+endif()
 # Its cases that run chains in threads need STAN_THREADS, which
 # STANLI_THREADS defines outside Emscripten, and it fails when the library
 # disagrees.
@@ -2276,6 +2297,19 @@ if(Python3_Interpreter_FOUND)
                    --check $<TARGET_FILE:stanli_check> --jobs 4
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(test_interp_oracle PROPERTIES PROCESSORS 4 TIMEOUT 600)
+  if(STANLI_ENABLE_JIT)
+    add_test(NAME test_jit_bits
+             COMMAND ${Python3_EXECUTABLE} tools/check_jit_bits.py
+                     --check $<TARGET_FILE:stanli_check> --jobs 4
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
+  endif()
+  # The committed C++ of the standard-library densities (runtime/stdlib/gen)
+  # is what this build's pipeline emits from runtime/stdlib/*.stan.
+  add_test(NAME test_stdlib_generated
+           COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/gen_stdlib.py
+                   ${CMAKE_BINARY_DIR} --check
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_check_interp
            COMMAND ${Python3_EXECUTABLE} tests/test_check_interp.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

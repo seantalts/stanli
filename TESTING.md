@@ -254,6 +254,21 @@ same caveats about libm and the system BLAS apply. On other operating systems,
 results can differ wherever the libms differ. To reproduce a run bit for bit,
 use the same build on the same machine.
 
+**JIT and interpreter.** A program runs in the interpreter until its
+Cranelift code is ready, so the two must give the same bits.
+`test_jit_bits` (`tools/check_jit_bits.py`, in builds with the JIT) runs
+every corpus model at five points, once with every program compiled
+(`STANLI_JIT_FORCE=1`) and once interpreted (`STANLI_DISABLE_JIT=1`), and
+compares lp, the gradient, the write_array values and the error messages
+as text with 17 significant digits. NaN prints without its sign, which is
+the one difference that the JIT allows (rust/stanli_jit/README.md). It
+replays posteriordb too when `deps/posteriordb` holds a checkout.
+`test_stanlir_background_jit` checks the switch itself: a runner switches
+only between evaluations, every gradient before and after it has the
+interpreter's bits, and a program can be destroyed, many threads can reach
+the run count at once, and a process can fork while a compile is queued or
+running. `test_jit_unload` unloads the library while a compile runs.
+
 <a id="numerical-policy"></a>
 <a id="the-rule"></a>
 

@@ -96,6 +96,7 @@
    "fixtures/rmw_recurrence",
    "fixtures/rmw_terms16",
    "fixtures/rmw_terms25",
+   "fixtures/row_split_glm",
    "fixtures/runtime_break_data_loop",
    "fixtures/runtime_extrema_grouping",
    "fixtures/runtime_int_scan_restore",
@@ -483,6 +484,7 @@
  {
   "cause": "solver tolerance: the ODE, DAE and algebra solvers on doubles and on vars differ by about their tolerance",
   "models": [
+   "fixtures/ode_adjoint_direct",
    "fixtures/solver_udf_activity",
    "fixtures/solver_udf_activity_data",
    "fixtures/solver_udf_activity_mixed",

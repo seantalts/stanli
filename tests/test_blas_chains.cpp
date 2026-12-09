@@ -293,6 +293,9 @@ void check_model(const char* name, const char* code, const std::string& data,
 
 int main(int argc, char** argv) {
   if (!require_embedded_stanc("test_blas_chains")) return 1;
+  // The counts below are of BLAS threads: compile StanLIR programs on the
+  // chains' own threads rather than on the JIT's worker thread.
+  test_setenv("STANLI_JIT_SYNC", "1");
   if (!stanli_thread_safe()) {
     std::fprintf(stderr,
                  "FAIL this library runs chains sequentially, but CMake "

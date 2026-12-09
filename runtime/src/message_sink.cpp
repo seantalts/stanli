@@ -37,14 +37,15 @@ std::atomic<bool>& captured_pending() {
   return pending;
 }
 
+// Never destroyed: a JIT worker thread may print while the process exits.
 std::mutex& diagnostic_mutex() {
-  static std::mutex m;
-  return m;
+  static std::mutex* m = new std::mutex();
+  return *m;
 }
 
 MessageSink& current_diagnostic_sink() {
-  static MessageSink s;
-  return s;
+  static MessageSink* s = new MessageSink();
+  return *s;
 }
 
 }  // namespace

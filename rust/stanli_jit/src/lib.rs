@@ -158,9 +158,9 @@ fn empty_code() -> Code {
 #[no_mangle]
 pub extern "C" fn stanli_jit_version() -> *const c_char {
     #[cfg(target_arch = "aarch64")]
-    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 3, ABI 4, cranelift 0.138.1, aarch64)";
+    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 4, ABI 5, cranelift 0.138.1, aarch64)";
     #[cfg(target_arch = "x86_64")]
-    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 3, ABI 4, cranelift 0.138.1, x86_64)";
+    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 4, ABI 5, cranelift 0.138.1, x86_64)";
     guard_or(c"".as_ptr(), || S.as_ptr())
 }
 
@@ -442,6 +442,13 @@ pub unsafe extern "C" fn stanli_jit_exec_current(exec: *const Exec) -> i32 {
     }
     let e = unsafe { &*exec };
     i32::from(e.mem.origin().is_current())
+}
+
+/// A value that differs between this process and any process forked from
+/// it (`memory::process_token`).
+#[no_mangle]
+pub extern "C" fn stanli_jit_process_token() -> u64 {
+    memory::process_token()
 }
 
 /// Frees an exec.

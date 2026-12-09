@@ -388,13 +388,19 @@ enum OpFlags : uint8_t {
   kEffect = 1u << 0,
   kMayThrow = 1u << 1,
   kNoAdjoint = 1u << 2,
-  kParallelSafe = 1u << 3,
   // The model computes this op's value but nothing reads it. Stan Math
   // still evaluates it, so it may reject its arguments, and runs its
   // pullback with a zero adjoint, which turns a non-finite partial into a
   // NaN gradient. mark_unread_ops sets it with kMayThrow, which keeps the
   // op where it is; its outputs are activity sinks (compute_activity).
   kKeepUnread = 1u << 4,
+  // An AdjAccum or a kernel's backward inside a loop: each addition that it
+  // makes to a cell with a compensation cell (Function::comp_cell) is a
+  // compensated (Knuth two-sum) addition into the pair. The fold across a
+  // loop's trips is then the same in every engine: trip by trip, each
+  // trip's additions in op order, each compensated; after the loop the
+  // compensation is added to the cell (an AdjAccum Whole) and zeroed.
+  kCompensated = 1u << 5,
 };
 
 struct Op {
@@ -443,6 +449,9 @@ struct Function {
   std::vector<uint32_t> val_to_adj_cell;
   std::vector<int64_t> adj_cell_offset;
   int64_t n_adj = 0;
+  // Per adjoint cell: the cell that holds the compensation of the additions
+  // that kCompensated ops make to it, or kNone (empty: none has one).
+  std::vector<uint32_t> comp_cell;
 };
 
 using MakeStateFn = KernelState* (*)(const stanli::Op&, const Slot*);
@@ -656,6 +665,10 @@ struct IrFrame {
   // fields of its kernel calls' own contexts in ctxs. Cleared whenever an
   // address that those fields hold changes.
   uint64_t ctx_bound = 0;
+  // The compensation of the target's kCompensated additions (a TargetAdd in
+  // a loop, or of several terms): added to lp when the function that made
+  // them returns.
+  double lp_comp = 0.0;
 };
 
 static_assert(std::is_standard_layout<TapeArena>::value,

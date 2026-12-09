@@ -5,9 +5,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+
+#ifdef __linux__
+#include <sched.h>
+#endif
+
+#if defined(STANLI_HAS_JIT) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <pthread.h>
+#include <signal.h>
+#endif
 
 namespace stanli {
 namespace ir {
@@ -38,7 +51,8 @@ std::atomic<NativeBackendFactory> g_native_factory{nullptr};
 // compile. A solver calls its callback hundreds of times in the first
 // gradient, so a callback compiles on its first run, and a region map,
 // which runs a whole loop per call, waits at most 4 runs. The count never
-// depends on timing or data, and both paths give the same bits.
+// depends on timing or data. When the compiled code arrives does (the
+// worker below), and both paths give the same bits.
 uint32_t compile_after_runs(const StanLirProgram& p, const JitPolicy& policy) {
   if (policy.mode != JitMode::Auto) return 1;
   // The reverse sweep mirrors the forward's loops (its trip counts come off
@@ -91,57 +105,88 @@ bool separate_values(const StanLirProgram& p) {
 // each run log_prob<double> once while they initialize, never compile it.
 enum JitGroup { kMainGroup = 0, kValuesGroup = 1 };
 
-// A group's compiled code, made once at the group's
+// A group's compiled code, made once when the group reaches its
 // compile_after_runs()-th run and shared by every runner of the program
 // (chains, solver copies, reduce_sum workers), possibly on other threads.
 // It lives in StanLirProgram::native_code.
-struct JitPart {
-  std::mutex mu;
-  std::atomic<int64_t> runs{0};
-  std::atomic<bool> done{false};
-  std::shared_ptr<const JitRunner> jit;  // set under mu before done
+//
+// Only atomics guard it, no lock: the child of a fork must be able to take
+// over a compile that the parent's worker held, and a lock held by a
+// thread that the child does not have would stay locked there.
+struct JitResult {
+  std::shared_ptr<const JitRunner> jit;  // null: interpret
 };
 
-struct JitSlot {
+struct JitPart {
+  std::atomic<int64_t> runs{0};
+  // The jit_process_token() of the process whose thread compiles the
+  // group, 0 before. Another value than this process's means the compile
+  // started before a fork and will never finish here.
+  std::atomic<uint64_t> owner{0};
+  std::atomic<const JitResult*> result{nullptr};  // set once
+  ~JitPart() { delete result.load(); }
+};
+
+struct JitSlot;
+// Queues group g of `slot` on this process's worker thread; false when the
+// caller must compile it (no worker in this build or this process).
+bool queue_compile(std::shared_ptr<JitSlot> slot, JitGroup g);
+
+struct JitSlot : std::enable_shared_from_this<JitSlot> {
   JitPolicy policy;
+  // What a compile reads, owned here so that a queued compile outlives
+  // the program.
+  std::shared_ptr<const Module> module;
+  JitEntries entries[2];
+  std::string label[2];
   uint32_t after[2] = {1, 1};
+  bool background = false;
+  // Runners of the program that have not attached all of its code yet.
+  std::atomic<int> runners{0};
   JitPart part[2];
 
-  // Counts a run of group g and compiles the group at the threshold. A
-  // thread that finds another one compiling keeps interpreting.
-  std::shared_ptr<const JitRunner> on_run(const StanLirProgram& p, JitGroup g) {
-    JitPart& q = part[g];
-    if (q.done.load(std::memory_order_acquire)) return q.jit;
-    if (q.runs.fetch_add(1, std::memory_order_relaxed) + 1 < (int64_t)after[g])
-      return nullptr;
-    std::unique_lock<std::mutex> lock(q.mu, std::try_to_lock);
-    if (!lock.owns_lock()) return nullptr;
-    if (!q.done.load(std::memory_order_relaxed)) {
-      JitEntries e;
-      std::string label = std::string("stanlir ") + kind_name(p.kind);
-      if (g == kMainGroup) {
-        e.fwd = p.ad.fwd_fn;
-        e.bwd = p.ad.bwd_fn;
-        e.write_array = p.wa_fn;
-        // The crate ignores a function's role, so the plain function takes
-        // the remaining slot when no other group runs it.
-        if (!separate_values(p)) e.jvp = p.plain_fn;
-        // A solver takes a callback's Jacobian through one entry.
-        e.jacobian = p.kind == ProgramKind::Callback && p.multi_sweep &&
-                     p.ad.fwd_fn != kNone && p.ad.bwd_fn != kNone;
-      } else {
-        e.fwd = p.plain_fn;
-        label += " values";
-      }
-      try {
-        q.jit = JitRunner::compile(*p.module, e, policy, label);
-      } catch (...) {
-        q.jit = nullptr;  // out of memory: keep interpreting
-      }
-      if (q.jit && !q.jit->compiled()) q.jit = nullptr;
-      q.done.store(true, std::memory_order_release);
+  void publish(JitGroup g, std::shared_ptr<const JitRunner> code) {
+    auto* r = new JitResult{std::move(code)};
+    const JitResult* none = nullptr;
+    if (!part[g].result.compare_exchange_strong(none, r,
+                                                std::memory_order_acq_rel))
+      delete r;
+  }
+
+  void compile(JitGroup g) {
+    std::shared_ptr<const JitRunner> code;
+    try {
+      code = JitRunner::compile(*module, entries[g], policy, label[g]);
+    } catch (...) {
+      code = nullptr;  // out of memory: keep interpreting
     }
-    return q.jit;
+    if (code && !code->compiled()) code = nullptr;
+    publish(g, std::move(code));
+  }
+
+  // Counts a run of group g. Returns the group's result once there is one;
+  // null while the runner should interpret. At the threshold one thread
+  // claims the compile and queues it, or runs it before its own run.
+  const JitResult* on_run(JitGroup g) {
+    JitPart& q = part[g];
+    if (const JitResult* r = q.result.load(std::memory_order_acquire)) return r;
+    const int64_t n = q.runs.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n < (int64_t)after[g]) return nullptr;
+    const uint64_t me = jit_process_token();
+    uint64_t owner = q.owner.load(std::memory_order_acquire);
+    if (owner == me || !q.owner.compare_exchange_strong(owner, me))
+      return nullptr;  // another thread of this process compiles it
+    // owner != 0: the compile began before a fork, so compile it here.
+    // The worker needs a core that no runner of the program keeps busy:
+    // when the runners fill the cores (sampler chains on every core), the
+    // worker would slow them all while each interprets, so this runner
+    // compiles inline and the others keep interpreting.
+    if (owner == 0 && background &&
+        runners.load(std::memory_order_relaxed) < jit_cores_available() &&
+        queue_compile(shared_from_this(), g))
+      return nullptr;
+    compile(g);
+    return q.result.load(std::memory_order_acquire);
   }
 };
 
@@ -152,11 +197,12 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
   std::lock_guard<std::mutex> lock(mu);
   if (!program.native_code) {
     auto slot = std::make_shared<JitSlot>();
+    slot->policy.compile = jit_compile_default();
     slot->policy.apply_env();
+    slot->module = program.module;
     if (slot->policy.mode == JitMode::Off || !jit_compiled_in()) {
       // Remember the decision: an empty slot that never compiles.
-      for (JitPart& q : slot->part)
-        q.done.store(true, std::memory_order_relaxed);
+      for (JitGroup g : {kMainGroup, kValuesGroup}) slot->publish(g, nullptr);
       if (slot->policy.mode == JitMode::Off && slot->policy.stats)
         (void)JitRunner::compile(
             *program.module, JitEntries{}, slot->policy,
@@ -170,11 +216,154 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
         slot->policy.mode == JitMode::Auto
             ? std::max(slot->after[kMainGroup], slot->policy.min_runs)
             : slot->after[kMainGroup];
+    // A solver runs its callback hundreds of times in the gradient that
+    // reaches the count, and the callback's small compile would wait behind
+    // the main program's on the shared worker.
+    slot->background = slot->policy.mode == JitMode::Auto &&
+                       slot->policy.compile == JitCompile::Background &&
+                       program.kind != ProgramKind::Callback;
+    const std::string label = std::string("stanlir ") + kind_name(program.kind);
+    JitEntries& e = slot->entries[kMainGroup];
+    e.fwd = program.ad.fwd_fn;
+    e.bwd = program.ad.bwd_fn;
+    e.write_array = program.wa_fn;
+    // The crate ignores a function's role, so the plain function takes the
+    // remaining slot when no other group runs it.
+    if (!separate_values(program)) e.jvp = program.plain_fn;
+    // A solver takes a callback's Jacobian through one entry.
+    e.jacobian = program.kind == ProgramKind::Callback && program.multi_sweep &&
+                 program.ad.fwd_fn != kNone && program.ad.bwd_fn != kNone;
+    slot->entries[kValuesGroup].fwd = program.plain_fn;
+    slot->label[kMainGroup] = label;
+    slot->label[kValuesGroup] = label + " values";
     program.native_code = std::static_pointer_cast<const void>(slot);
   }
   return std::const_pointer_cast<JitSlot>(
       std::static_pointer_cast<const JitSlot>(program.native_code));
 }
+
+#if defined(STANLI_HAS_JIT) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#define STANLI_BACKGROUND_JIT 1
+
+// One worker thread per process compiles queued groups in order. One rather
+// than one per program: a sampler's chains already keep the cores busy, and
+// there is one thread to join at exit or unload and one owner to check
+// after a fork. The thread exists in the process that started it (`token`);
+// in a forked child that has the parent's worker, every compile runs inline
+// and the worker's lock and thread are never touched. Windows compiles
+// inline (docs/hacking.md says why).
+struct JitWorker {
+  explicit JitWorker(uint64_t t) : token(t) {}
+  const uint64_t token;
+  std::mutex mu;
+  std::condition_variable wake, idle;
+  std::deque<std::pair<std::shared_ptr<JitSlot>, JitGroup>> jobs;
+  bool started = false, stop = false, busy = false, held = false;
+  pthread_t thread{};
+
+  void loop() {
+    std::unique_lock<std::mutex> lock(mu);
+    for (;;) {
+      wake.wait(lock, [&] { return stop || (!held && !jobs.empty()); });
+      if (stop) return;
+      auto job = std::move(jobs.front());
+      jobs.pop_front();
+      busy = true;
+      lock.unlock();
+      // A program that only the queue holds is gone: nobody needs its code.
+      if (job.first.use_count() > 1) job.first->compile(job.second);
+      job.first.reset();
+      lock.lock();
+      busy = false;
+      idle.notify_all();
+    }
+  }
+};
+
+// Never deleted: a forked child may still point at its parent's.
+std::atomic<JitWorker*> g_worker{nullptr};
+
+// This process's worker, or null in a forked child of a process that had
+// one. With `make`, the first call makes it.
+JitWorker* this_worker(bool make) {
+  const uint64_t me = jit_process_token();
+  JitWorker* w = g_worker.load(std::memory_order_acquire);
+  if (w || !make) return w && w->token == me ? w : nullptr;
+  auto* fresh = new JitWorker(me);
+  if (g_worker.compare_exchange_strong(w, fresh, std::memory_order_acq_rel))
+    return fresh;
+  delete fresh;
+  return w->token == me ? w : nullptr;
+}
+
+// At exit, or when the library that holds this code unloads (atexit
+// handlers of a shared library run at dlclose): drop the queue and join the
+// compile in flight, so no thread runs this code after it is gone. A
+// compile reads only what its slot owns, so the join takes at most one
+// compile.
+void stop_worker() {
+  JitWorker* w = this_worker(false);
+  if (!w) return;
+  std::deque<std::pair<std::shared_ptr<JitSlot>, JitGroup>> dropped;
+  bool join = false;
+  {
+    std::lock_guard<std::mutex> lock(w->mu);
+    if (w->stop) return;
+    w->stop = true;
+    dropped.swap(w->jobs);
+    join = w->started;
+  }
+  w->wake.notify_all();
+  w->idle.notify_all();
+  if (join) pthread_join(w->thread, nullptr);
+}
+
+void* worker_main(void* w) {
+  static_cast<JitWorker*>(w)->loop();
+  return nullptr;
+}
+
+bool start_thread(JitWorker& w) {
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0) return false;
+  // Compiles run on callers' 8 MB main-thread stacks today; macOS gives a
+  // new thread 512 KB.
+  pthread_attr_setstacksize(&attr, size_t(8) << 20);
+  // Signals go to the host's threads (R and Python handle SIGINT there).
+  sigset_t all, old;
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, &old);
+  const int rc = pthread_create(&w.thread, &attr, worker_main, &w);
+  pthread_sigmask(SIG_SETMASK, &old, nullptr);
+  pthread_attr_destroy(&attr);
+  return rc == 0;
+}
+
+bool queue_compile(std::shared_ptr<JitSlot> slot, JitGroup g) {
+  if (!jit_available()) return false;
+  // The exit handlers run in reverse order of registration: register the
+  // stats summary first, so that it prints after the join.
+  if (slot->policy.stats) jit_register_stats_summary();
+  static std::atomic<bool> at_exit{false};
+  if (!at_exit.exchange(true)) std::atexit(stop_worker);
+  JitWorker* w = this_worker(true);
+  if (!w) return false;
+  std::lock_guard<std::mutex> lock(w->mu);
+  if (w->stop) return false;
+  if (!w->started) {
+    if (!start_thread(*w)) return false;
+    w->started = true;
+  }
+  w->jobs.emplace_back(std::move(slot), g);
+  w->wake.notify_one();
+  return true;
+}
+
+#else
+
+bool queue_compile(std::shared_ptr<JitSlot>, JitGroup) { return false; }
+
+#endif
 
 class InterpBackend final : public RunnerBackend {
  public:
@@ -186,7 +375,9 @@ class InterpBackend final : public RunnerBackend {
         values_group_(separate_values(*program_) ? kValuesGroup : kMainGroup) {
     // Without a separate values group, the main group's code serves both.
     attached_[kValuesGroup] = values_group_ == kMainGroup;
+    if (slot_) slot_->runners.fetch_add(1, std::memory_order_relaxed);
   }
+  ~InterpBackend() override { release_slot(); }
 
   Engine engine() const override {
     return interp_.jit() ? Engine::Native : Engine::Interp;
@@ -269,17 +460,26 @@ class InterpBackend final : public RunnerBackend {
  private:
   // Counts a run of group g, and attaches the group's compiled code once
   // there is some. Reverse sweeps follow a forward, so only forwards count.
+  // Only the start of an evaluation calls it, so a runner never switches
+  // within one, and a reverse sweep reads the tape of its own forward.
   void on_run(JitGroup g = kMainGroup) {
     if (!slot_ || attached_[g]) return;
-    if (std::shared_ptr<const JitRunner> code = slot_->on_run(*program_, g)) {
+    const JitResult* r = slot_->on_run(g);
+    if (!r) return;
+    if (r->jit) {
       if (g == kMainGroup)
-        interp_.set_jit(std::move(code));
+        interp_.set_jit(r->jit);
       else
-        interp_.set_values_jit(std::move(code));
+        interp_.set_values_jit(r->jit);
     }
-    if (slot_->part[g].done.load(std::memory_order_acquire))
-      attached_[g] = true;
-    if (attached_[kMainGroup] && attached_[kValuesGroup]) slot_.reset();
+    attached_[g] = true;
+    if (attached_[kMainGroup] && attached_[kValuesGroup]) release_slot();
+  }
+
+  void release_slot() {
+    if (!slot_) return;
+    slot_->runners.fetch_sub(1, std::memory_order_relaxed);
+    slot_.reset();
   }
 
   std::shared_ptr<const StanLirProgram> program_;
@@ -290,6 +490,49 @@ class InterpBackend final : public RunnerBackend {
 };
 
 }  // namespace
+
+int jit_cores_available() noexcept {
+#ifdef __linux__
+  cpu_set_t set;
+  if (sched_getaffinity(0, sizeof set, &set) == 0) return CPU_COUNT(&set);
+#endif
+  const unsigned n = std::thread::hardware_concurrency();
+  return n > 0 ? (int)n : 1;
+}
+
+bool background_jit_supported() noexcept {
+#ifdef STANLI_BACKGROUND_JIT
+  return jit_available();
+#else
+  return false;
+#endif
+}
+
+void wait_for_background_jit() {
+#ifdef STANLI_BACKGROUND_JIT
+  JitWorker* w = this_worker(false);
+  if (!w) return;
+  std::unique_lock<std::mutex> lock(w->mu);
+  w->idle.wait(lock, [&] {
+    return w->stop || (!w->busy && (w->held || w->jobs.empty()));
+  });
+#endif
+}
+
+void hold_background_jit(bool hold) {
+#ifdef STANLI_BACKGROUND_JIT
+  JitWorker* w = this_worker(true);
+  if (!w) return;
+  {
+    std::lock_guard<std::mutex> lock(w->mu);
+    w->held = hold;
+  }
+  w->wake.notify_all();
+  w->idle.notify_all();
+#else
+  (void)hold;
+#endif
+}
 
 void set_native_backend_factory(NativeBackendFactory factory) {
   g_native_factory.store(factory);

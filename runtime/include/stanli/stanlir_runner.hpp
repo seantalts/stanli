@@ -13,15 +13,18 @@
 //
 // The engine: a registered native backend when one accepts the program,
 // otherwise the interpreter, which switches to the program's Cranelift code
-// (JitRunner, rust/stanli_jit) once the program has run a number of times
-// that its static work decides (estimate_work, jit_compile_after): once for
-// a solver callback, a loop of unknown length or a long program, and
-// JitPolicy::min_runs times for a short one (stanlir_runner.cpp,
-// compile_after_runs). The count depends only on the program's ops and
-// its runs, never on timing or data, and both
-// paths give the same bits. STANLI_DISABLE_JIT=1, STANLI_JIT_FORCE=1 and
-// STANLI_JIT_STATS=1 apply (JitPolicy::apply_env); a build without the
-// crate, or a process that refuses executable memory, interprets.
+// (JitRunner, rust/stanli_jit). The program compiles once it has run a
+// number of times that its static work decides (estimate_work,
+// jit_compile_after): once for a solver callback, a loop of unknown length
+// or a long program, and JitPolicy::min_runs times for a short one
+// (stanlir_runner.cpp, compile_after_runs). The compile runs on a worker
+// thread while the runners keep interpreting, and each runner takes the
+// code at the start of its next evaluation, so the switch point depends
+// on timing; both paths give the same bits (test_jit_bits). JitCompile
+// says where the compile runs. STANLI_DISABLE_JIT=1, STANLI_JIT_FORCE=1,
+// STANLI_JIT_SYNC=1 and STANLI_JIT_STATS=1 apply (JitPolicy::apply_env); a
+// build without the crate, or a process that refuses executable memory,
+// interprets.
 #ifndef STANLI_STANLIR_RUNNER_HPP
 #define STANLI_STANLIR_RUNNER_HPP
 
@@ -235,6 +238,21 @@ class StanLirRunner {
 // native code.
 std::unique_ptr<RunnerBackend> make_interp_backend(
     std::shared_ptr<const StanLirProgram> program);
+
+// Whether this build and process compile in the background
+// (JitCompile::Background): a JIT build on a platform other than Windows
+// and WebAssembly, in a process that can map executable memory.
+bool background_jit_supported() noexcept;
+// Waits until the worker of this process runs no compile and has none
+// queued (or, while held, none that it may start).
+void wait_for_background_jit();
+// The cores this process may run on (its affinity mask on Linux, the
+// hardware threads elsewhere). A program compiles in the background only
+// while it has fewer runners than this, so that the worker has a core.
+int jit_cores_available() noexcept;
+// While held, the worker starts no queued compile; for tests that need a
+// compile to stay queued.
+void hold_background_jit(bool hold);
 
 }  // namespace ir
 }  // namespace stanli

@@ -451,6 +451,141 @@ void check_touched(const std::string& what, const Model& M,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Adjoints as values: a scalar temporary has no adjoint cell.
+
+// The first For op directly in `region`, or kNone.
+uint32_t first_for(const Module& m, uint32_t region) {
+  for (uint32_t oi : m.regions[region].ops)
+    if (m.ops[oi].kind == OpKind::For) return oi;
+  return kNone;
+}
+
+// Doubles pushed on the f64 tape per run of `region` (not nested ones).
+int64_t pushed_doubles(const Module& m, uint32_t region) {
+  int64_t n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == OpKind::TapePushF64)
+      for (int k = 0; k < op.n_in; ++k) n += m.type(m.in(op, k)).size();
+  }
+  return n;
+}
+
+// Adjoint-cell ops (AdjAccum, AdjZero, AdjRead) directly in `region`.
+int adjoint_ops(const Module& m, uint32_t region) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const OpKind k = m.ops[oi].kind;
+    n += k == OpKind::AdjAccum || k == OpKind::AdjZero || k == OpKind::AdjRead;
+  }
+  return n;
+}
+
+// The gradient on the interpreter and, where this process can compile, on
+// native code: both must give the same bits.
+std::vector<double> gradient_both(const std::string& what, const Model& M,
+                                  const std::vector<double>& x) {
+  auto r = runner(M);
+  const std::vector<double> g = gradient(*r, x);
+  if (jit_available()) {
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = M.ad.fwd_fn;
+    e.bwd = M.ad.bwd_fn;
+    const auto code = JitRunner::compile(M.m, e, policy, what);
+    expect_true(what + " compiles", code->compiled());
+    auto n = runner(M);
+    n->set_jit(code);
+    const std::vector<double> gn = gradient(*n, x);
+    bool same = gn.size() == g.size();
+    for (size_t k = 0; same && k < g.size(); ++k) same = same_bits(g[k], gn[k]);
+    expect_true(what + " native gradient matches the interpreter", same);
+  }
+  return g;
+}
+
+void test_adjoints_as_values() {
+  // t = log(exp(x0) + x1 * x2) * x0 - x1: every temporary is a scalar that
+  // one straight-line region defines and uses up.
+  auto M = make([&](Builder& b) {
+    const ValueId x = b.param(Type::vec(3));
+    const ValueId x0 = b.extract(x, {b.constant_i32(0)});
+    const ValueId x1 = b.extract(x, {b.constant_i32(1)});
+    const ValueId x2 = b.extract(x, {b.constant_i32(2)});
+    const ValueId s = b.binary(BinaryOp::Add, b.unary(UnaryOp::Exp, x0),
+                               b.binary(BinaryOp::Mul, x1, x2));
+    const ValueId l = b.unary(UnaryOp::Log, s);
+    b.target_add(b.binary(BinaryOp::Sub, b.binary(BinaryOp::Mul, l, x0), x1));
+  });
+  const Function& bwd = M->m.functions[M->ad.bwd_fn];
+  // Cells for x and for the value that the target reads, nothing else.
+  expect_true("straight line: cells for x and the target only", bwd.n_adj == 4);
+  expect_true("straight line: no AdjZero",
+              count_kind(M->m, bwd.body, OpKind::AdjZero) == 0);
+  expect_true("straight line: one AdjRead",
+              count_kind(M->m, bwd.body, OpKind::AdjRead) == 1);
+  const std::vector<double> x = {0.3, 1.7, -0.25};
+  const std::vector<double> g = gradient_both("straight line", *M, x);
+  const long double e = expl(x[0]), s = e + (long double)x[1] * x[2];
+  const long double l = logl(s);
+  expect_ulp("straight line d/dx0", g[0], (double)(e / s * x[0] + l), 4);
+  expect_ulp("straight line d/dx1", g[1], (double)(x[0] * x[2] / s - 1), 4);
+  expect_ulp("straight line d/dx2", g[2], (double)(x[0] * x[1] / s), 4);
+}
+
+void test_loop_adjoints() {
+  // lp = sum_i log(exp(a x_i) + exp(b x_i)) over data x.
+  const std::vector<double> xs = {0.5, -1.25, 2.0, 0.75, -0.3};
+  auto M = make([&](Builder& b) {
+    b.module().data_pool = xs;
+    const ValueId a = b.param(Type::scalar());
+    const ValueId bb = b.param(Type::scalar());
+    const ValueId xd = b.data(Type::vec((int32_t)xs.size()), 0);
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32((int32_t)xs.size() - 1),
+        {b.constant(0.0)}, [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId xi = b.extract(xd, {i});
+          const ValueId s =
+              b.binary(BinaryOp::Add,
+                       b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, a, xi)),
+                       b.unary(UnaryOp::Exp, b.binary(BinaryOp::Mul, bb, xi)));
+          return std::vector<ValueId>{
+              b.binary(BinaryOp::Add, c[0], b.unary(UnaryOp::Log, s))};
+        });
+    b.target_add(out[0]);
+  });
+  const Module& m = M->m;
+  const uint32_t ff = first_for(m, m.functions[M->ad.fwd_fn].body);
+  const uint32_t bf = first_for(m, m.functions[M->ad.bwd_fn].body);
+  expect_true("loop: both sweeps loop", ff != kNone && bf != kNone);
+  if (ff == kNone || bf == kNone) return;
+  // The trip index, both exps and their sum, as before.
+  const int64_t pushed = pushed_doubles(m, m.ops[ff].first_region);
+  expect_true("loop: four doubles per trip, got " + std::to_string(pushed),
+              pushed == 4);
+  // The carried sum's cell (read, zeroed, added to) and the two parameters;
+  // no temporary has a cell.
+  const int adj = adjoint_ops(m, m.ops[bf].first_region);
+  expect_true(
+      "loop: at most 5 adjoint-cell ops per trip, got " + std::to_string(adj),
+      adj <= 5);
+  expect_true("loop: AdjZero only for the carried sum",
+              count_kind(m, m.ops[bf].first_region, OpKind::AdjZero) <= 1);
+  const std::vector<double> p = {0.4, -0.9};
+  const std::vector<double> g = gradient_both("loop", *M, p);
+  long double ga = 0, gb = 0;
+  for (double x : xs) {
+    const long double e1 = expl(p[0] * (long double)x),
+                      e2 = expl(p[1] * (long double)x);
+    ga += x * e1 / (e1 + e2);
+    gb += x * e2 / (e1 + e2);
+  }
+  expect_ulp("loop d/da", g[0], (double)ga, 8);
+  expect_ulp("loop d/db", g[1], (double)gb, 8);
+}
+
 void test_touched_adjoint_ranges() {
   // A multi-sweep callback: a loop that updates its state in place.
   AdOptions opt;
@@ -1967,16 +2102,20 @@ void test_cleanup_and_slr1() {
               read_u32(slr, 36 + 4 * n_words) == m.types.size());
   expect_true("SLR1 deterministic",
               serialize_slr1(m, ad.fwd_fn, ad.bwd_fn) == slr);
-  // SLR1 v3 ends with the Jacobian request and its zero ranges.
-  const size_t n = slr.size();
+  // SLR1 v3 adds the Jacobian request and its zero ranges; v4 then ends
+  // with each function's compensation cells.
+  size_t comp_bytes = 0;
+  for (const Function& f : m.functions)
+    comp_bytes += 4 + 4 * f.comp_cell.size();
+  const size_t n = slr.size() - comp_bytes;
   expect_true("SLR1 no Jacobian request",
               n > 5 && slr[n - 5] == 0 && read_u32(slr, n - 4) == 0);
   const std::vector<AdjRange> zero{{0, 3}, {5, 6}};
   const std::vector<uint8_t> jac =
       serialize_slr1(m, ad.fwd_fn, ad.bwd_fn, kNone, kNone, &zero);
   expect_true("SLR1 Jacobian request",
-              jac.size() == n + 32 &&
-                  std::equal(slr.begin(), slr.end() - 5, jac.begin()) &&
+              jac.size() == slr.size() + 32 &&
+                  std::equal(slr.begin(), slr.begin() + (n - 5), jac.begin()) &&
                   jac[n - 5] == 1 && read_u32(jac, n - 4) == 2 &&
                   read_u32(jac, n) == 0 && read_u32(jac, n + 8) == 3 &&
                   read_u32(jac, n + 16) == 5 && read_u32(jac, n + 24) == 6);
@@ -2145,6 +2284,8 @@ int main() {
       {"while_trips", test_while_trips},
       {"multi_sweep_callback", test_multi_sweep_callback},
       {"touched_adjoint_ranges", test_touched_adjoint_ranges},
+      {"adjoints_as_values", test_adjoints_as_values},
+      {"loop_adjoints", test_loop_adjoints},
       {"reentrant_nested_frame", test_reentrant_nested_frame},
       {"errors", test_errors},
       {"static_var_activity", test_static_var_activity},

@@ -28,13 +28,15 @@
 //! { u8 error; u32 n, { u32 len, u8 bytes[len] } chunks[n];
 //!   u32 n, { u8 flags; u32 n, i64 dims[n] } shapes[n]; u8 tuple } per message
 //! u8 jacobian, u32 n_zero, { i64 begin, end } per zeroed adjoint range
+//! { u32 n, u32 comp_cell[n] } per function (n is 0 or n_adj_cells)
 //! ```
 //!
 //! Version 2 added the parameter activity bytes, the site's adjoint mask
 //! and dynamic-length contract, and the message templates. Version 3 added
 //! the request for the Jacobian entry of the pair in entries 0 and 1 (whose
 //! backward must be multi-sweep), with the adjoint cells that it zeroes
-//! before each sweep. The generator
+//! before each sweep. Version 4 added each function's compensation cells
+//! (Function::comp_cell) for the kCompensated ops. The generator
 //! hands every message to the runtime's FN_MESSAGE_SPEC callout, so it
 //! checks the templates' structure and keeps none of them.
 //!
@@ -48,8 +50,8 @@ use crate::{ERR_BAD_ABI, ERR_BAD_IR, ERR_TOO_LARGE};
 pub type Fail = (i32, String);
 
 pub const SLR1_MAGIC: u32 = 0x3152_4C53;
-pub const SLR1_VERSION: u32 = 3;
-pub const ABI_VERSION: u32 = 4;
+pub const SLR1_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 /// The functions that the header names (STANLI_SLR1_ENTRY_COUNT).
 pub const SLR1_ENTRY_COUNT: usize = 4;
 /// Entry points of the compiled code (STANLI_JIT_ENTRY_COUNT): the four
@@ -218,10 +220,13 @@ pub struct FrameOffsets {
     /// IrFrame::ctx_bound (u64): bit `f` is set once function `f` has
     /// filled its bound kernel contexts (`lower::bound_ctx`) in this frame.
     pub ctx_bound: u32,
+    /// IrFrame::lp_comp (f64): the compensation of the function's
+    /// kCompensated TargetAdds.
+    pub lp_comp: u32,
 }
 
 pub const FRAME_OFFSET_WORDS: usize = std::mem::size_of::<FrameOffsets>() / 4;
-const _: () = assert!(FRAME_OFFSET_WORDS == 51);
+const _: () = assert!(FRAME_OFFSET_WORDS == 52);
 
 /// A value's type. Every element is stored as a double, whatever its
 /// `Elem`, so the generator needs only the shape and the storage.
@@ -241,6 +246,8 @@ pub struct Op {
     pub kind: u16,
     pub sub: u16,
     pub law: u8,
+    /// OpFlags (stanlir.hpp); generated code reads kCompensated.
+    pub flags: u8,
     pub n_in: u16,
     pub n_out: u16,
     pub n_regions: u16,
@@ -269,6 +276,9 @@ pub struct Func {
     pub n_adj: i64,
     pub adj_cell_offset: Vec<i64>,
     pub val_to_adj_cell: Vec<u32>,
+    /// Per adjoint cell, the cell that holds the compensation of the
+    /// kCompensated additions to it, or NONE (empty: none has one).
+    pub comp_cell: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -384,7 +394,7 @@ impl<'a> Reader<'a> {
 /// can address: each field lies inside its struct with room for its width.
 fn check_offsets(o: &FrameOffsets) -> Result<(), Fail> {
     let abi = |m: String| -> Result<(), Fail> { Err((ERR_BAD_ABI, m)) };
-    let frame: [(&str, u32, u32); 31] = [
+    let frame: [(&str, u32, u32); 32] = [
         ("vals", o.vals, 8),
         ("n_vals", o.n_vals, 8),
         ("adj", o.adj, 8),
@@ -416,6 +426,7 @@ fn check_offsets(o: &FrameOffsets) -> Result<(), Fail> {
         ("states", o.states, 8),
         ("module", o.module, 8),
         ("ctx_bound", o.ctx_bound, 8),
+        ("lp_comp", o.lp_comp, 8),
     ];
     for (name, at, width) in frame {
         if at as u64 + width as u64 > o.frame_size as u64 || at % width != 0 {
@@ -583,7 +594,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         let kind = r.u16("an op")?;
         let sub = r.u16("an op")?;
         let law = r.u8("an op")?;
-        let _flags = r.u8("an op")?;
+        let flags = r.u8("an op")?;
         let n_in = r.u16("an op")?;
         let n_out = r.u16("an op")?;
         let n_regions = r.u16("an op")?;
@@ -595,6 +606,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
             kind,
             sub,
             law,
+            flags,
             n_in,
             n_out,
             n_regions,
@@ -690,6 +702,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
             n_adj,
             adj_cell_offset,
             val_to_adj_cell,
+            comp_cell: Vec::new(),
         });
     }
     let mut any_entry = false;
@@ -816,6 +829,24 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         }
         _ => return bad(format!("Jacobian request byte {wants_jacobian}")),
     };
+    for (fi, f) in functions.iter_mut().enumerate() {
+        let n = r.count(4, "compensation cells")?;
+        if n != 0 && n != f.adj_cell_offset.len() {
+            return bad(format!(
+                "function {fi}: {n} compensation entries for {} cells",
+                f.adj_cell_offset.len()
+            ));
+        }
+        for _ in 0..n {
+            let c = r.u32("a compensation cell")?;
+            if c != NONE && c as usize >= f.adj_cell_offset.len() {
+                return bad(format!(
+                    "function {fi}: compensation cell {c} does not exist"
+                ));
+            }
+            f.comp_cell.push(c);
+        }
+    }
     if r.at != buf.len() {
         return bad(format!(
             "{} trailing bytes after the SLR1 module",

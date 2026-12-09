@@ -281,6 +281,9 @@ const DYN_FORWARD: i64 = 1 << 16;
 const DYN_RANGE: u8 = 1 << 7;
 
 // ReduceOp, CastOp, KernelCall.
+/// OpFlags::kCompensated (stanlir.hpp): the op's additions to a cell that
+/// has a compensation cell are compensated (`Lower::fold_add`).
+const K_COMPENSATED: u8 = 1 << 5;
 const REDUCE_SUM: u16 = 0;
 const REDUCE_MAX: u16 = 1;
 const REDUCE_MIN: u16 = 2;
@@ -1029,6 +1032,7 @@ fn build(
             tmp: None,
             fail,
             uses_adj: false,
+            folds: Vec::new(),
             promo: if light {
                 plans.whole.clone()
             } else {
@@ -1076,6 +1080,20 @@ fn build(
         if l.tape_used {
             l.sync_tape();
         }
+        // A function's own target compensation (kCompensated TargetAdds) is
+        // added to lp when it returns, and lp_comp gets back its caller's
+        // value; a failure zeroes it, as the interpreter does.
+        let whole = matches!(body, FnBody::Whole) && folds_target(m, f.body, 0);
+        let outer_comp = l.b.declare_var(F64);
+        if whole {
+            let (lp_at, comp_at) = (l.o.lp as i32, l.o.lp_comp as i32);
+            let lp = l.b.ins().load(F64, mem(), l.frame, lp_at);
+            let comp = l.b.ins().load(F64, mem(), l.frame, comp_at);
+            let sum = l.b.ins().fadd(lp, comp);
+            l.b.ins().store(mem(), sum, l.frame, lp_at);
+            let outer = l.b.use_var(outer_comp);
+            l.b.ins().store(mem(), outer, l.frame, comp_at);
+        }
         let ok = l.b.ins().iconst(I32, 0);
         l.b.ins().return_(&[ok]);
 
@@ -1083,12 +1101,23 @@ fn build(
         if l.tape_used {
             l.sync_tape();
         }
+        if whole {
+            let zero = l.fconst(0.0);
+            l.b.ins().store(mem(), zero, l.frame, l.o.lp_comp as i32);
+        }
         let one = l.b.ins().iconst(I32, 1);
         l.b.ins().return_(&[one]);
 
         // The entry checks that the frame has room for what the module
         // addresses, loads the variables, then starts the body.
         l.b.switch_to_block(checks);
+        if whole {
+            let comp_at = l.o.lp_comp as i32;
+            let outer = l.b.ins().load(F64, mem(), l.frame, comp_at);
+            l.b.def_var(outer_comp, outer);
+            let zero = l.fconst(0.0);
+            l.b.ins().store(mem(), zero, l.frame, comp_at);
+        }
         if l.tape_used {
             l.reload_tape();
         }
@@ -1496,21 +1525,22 @@ pub(crate) fn straight_kernel_calls(m: &Module) -> usize {
 }
 
 /// Whether For or While `o` is a light loop (see `Promo`): its regions
-/// call no kernel and hold fewer than `LIGHT_OPS` ops.
+/// pass no pointer to a callout other than a kernel and hold fewer than
+/// `LIGHT_OPS` ops.
 fn light_loop(m: &Module, o: &Op) -> bool {
     light_regions(m, (0..o.n_regions as usize).map(|k| m.region_of(o, k)))
 }
 
 /// Whether the whole body of function `f` is light, as a light loop's
-/// regions are: it calls no kernel and holds fewer than `LIGHT_OPS` ops.
+/// regions are (`light_regions`).
 /// Such a body (a solver callback's right-hand side, typically) keeps its
 /// promoted scalars in variables from its entry (see `Promo`).
 fn light_body(m: &Module, f: &crate::slr1::Func) -> bool {
     light_regions(m, std::iter::once(f.body))
 }
 
-/// Whether regions `rs` call no kernel and hold fewer than `LIGHT_OPS` ops
-/// together.
+/// Whether regions `rs` pass no pointer to a callout other than a kernel
+/// and hold fewer than `LIGHT_OPS` ops together.
 fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
     fn calls(m: &Module, r: u32, depth: u32) -> bool {
         let ri = r as usize;
@@ -1519,7 +1549,7 @@ fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
         }
         m.regions[ri].ops.iter().any(|&oi| {
             let io = m.ops[oi as usize];
-            passes_pointers(m, &io)
+            (passes_pointers(m, &io) && io.kind != op::CALL_KERNEL)
                 || (0..io.n_regions as usize).any(|k| calls(m, m.region_of(&io, k), depth + 1))
         })
     }
@@ -1580,6 +1610,14 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
                 for k in 0..o.n_out as usize {
                     self.touch(self.m.output(&o, k), in_loop, pin);
                 }
+                // A scalar cell's compensation lives where the cell does.
+                if in_loop {
+                    for (_, len, comp) in fold_targets(self.m, self.f, &o) {
+                        if len == 1 {
+                            self.loop_slots.insert((Sp::Adj, comp));
+                        }
+                    }
+                }
                 let looping = in_loop
                     || ((o.kind == op::FOR || o.kind == op::WHILE) && light_loop(self.m, &o));
                 for k in 0..o.n_regions as usize {
@@ -1614,6 +1652,59 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
         })
         .collect();
     Promo { slots, multi_vals }
+}
+
+/// The cells that kCompensated op `o` of function `f` adds to and that have
+/// a compensation cell, as (start, length, compensation start) in `adj`.
+fn fold_targets(m: &Module, f: &crate::slr1::Func, o: &Op) -> Vec<(i64, i64, i64)> {
+    if o.flags & K_COMPENSATED == 0 || f.comp_cell.is_empty() {
+        return Vec::new();
+    }
+    let dsts: Vec<usize> = match o.kind {
+        op::ADJ_ACCUM => match o.sub {
+            adj::ASSIGN => vec![],
+            adj::BINARY_RULE => (0..2).filter(|k| (o.aux >> (16 + k)) & 1 != 0).collect(),
+            adj::TERNARY_RULE => (0..3).filter(|k| (o.aux >> (16 + k)) & 1 != 0).collect(),
+            adj::DOT_RULE => (0..2).filter(|k| (o.law >> k) & 1 != 0).collect(),
+            _ => vec![0],
+        },
+        op::CALL_KERNEL => (0..o.law as usize).collect(),
+        _ => vec![],
+    };
+    let mut out = Vec::new();
+    for k in dsts.into_iter().filter(|&k| k < o.n_in as usize) {
+        let v = m.input(o, k);
+        let cell = f.val_to_adj_cell.get(v as usize).copied().unwrap_or(NONE);
+        let comp = f.comp_cell.get(cell as usize).copied().unwrap_or(NONE);
+        if cell == NONE || comp == NONE {
+            continue;
+        }
+        let (Some(&a), Some(&b)) = (
+            f.adj_cell_offset.get(cell as usize),
+            f.adj_cell_offset.get(comp as usize),
+        ) else {
+            continue;
+        };
+        let t = (a, m.ty(v).len, b);
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Whether region `r` (or a nested one) has a kCompensated TargetAdd: only
+/// then does the function keep its own lp_comp (see `build`); without one,
+/// adding a zero lp_comp at the return would change nothing.
+fn folds_target(m: &Module, r: u32, depth: u32) -> bool {
+    if r as usize >= m.regions.len() || depth >= MAX_DEPTH {
+        return false;
+    }
+    m.regions[r as usize].ops.iter().any(|&oi| {
+        let o = m.ops[oi as usize];
+        (o.kind == op::TARGET_ADD && o.flags & K_COMPENSATED != 0)
+            || (0..o.n_regions as usize).any(|k| folds_target(m, m.region_of(&o, k), depth + 1))
+    })
 }
 
 /// Scalar `vals` slots that region `r` writes: its arguments, its ops'
@@ -1810,9 +1901,10 @@ const EXACT_F64_INT: i64 = 1 << 53;
 /// body that defines them, and the loop never stores them. Failing paths
 /// leave promoted slots stale: a failed call's values are not used.
 ///
-/// Light loops call no kernel: a variable that lived across kernel calls
-/// would be spilled around each one, cost a store per iteration anyway, and
-/// lengthen register allocation with the size of the function.
+/// A light loop may call kernels: a kernel reads and writes only its
+/// operands, which are pinned to memory, so the variables of the other
+/// slots stay valid across the call (register allocation spills the ones
+/// that a call clobbers).
 #[derive(Default)]
 struct Promo {
     slots: HashSet<(Sp, i64)>,
@@ -1905,6 +1997,9 @@ struct Lower<'a, 'b> {
     tmp: Option<cranelift_codegen::ir::StackSlot>,
     fail: Block,
     uses_adj: bool,
+    /// While lowering a kCompensated op: the cells that it adds to and that
+    /// have a compensation cell, as (start, length, compensation start).
+    folds: Vec<(i64, i64, i64)>,
     promo: std::rc::Rc<Promo>,
     /// Variables of promoted slots.
     vars: HashMap<(Sp, i64), Variable>,
@@ -2149,7 +2244,16 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         self.addr(m, Ix::C(0))
     }
+    /// Element `i` of `m`. Inside a kCompensated op, a cell that the op adds
+    /// to and that has a compensation cell reads as -0.0: the op's rule
+    /// then computes its term from -0.0, and `st` folds the term in.
     fn ld(&mut self, m: Mem, i: Ix) -> Value {
+        if self.fold_comp(m).is_some() {
+            return self.fconst(-0.0);
+        }
+        self.ld_raw(m, i)
+    }
+    fn ld_raw(&mut self, m: Mem, i: Ix) -> Value {
         if let Some(key) = self.slot_of(m, i) {
             let v = self.var_of(key);
             return self.b.use_var(v);
@@ -2157,7 +2261,16 @@ impl<'a, 'b> Lower<'a, 'b> {
         let (p, k) = self.addr(m, i);
         self.b.ins().load(F64, mem(), p, k)
     }
+    /// Stores `x` into element `i` of `m`; inside a kCompensated op, adds the
+    /// term `x` to a cell that has a compensation cell (`fold_add`).
     fn st(&mut self, m: Mem, i: Ix, x: Value) {
+        if let Some(comp) = self.fold_comp(m) {
+            self.fold_add(m, comp, i, x);
+            return;
+        }
+        self.st_raw(m, i, x)
+    }
+    fn st_raw(&mut self, m: Mem, i: Ix, x: Value) {
         debug_assert!(
             !matches!(m.sp, Sp::Pool | Sp::Data),
             "a store to a value read from its source"
@@ -2195,6 +2308,90 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let (p, k) = self.addr(m, i);
         self.b.ins().store(mem(), x, p, k);
+    }
+    /// The compensation of cell memory `m` while lowering a kCompensated op
+    /// that adds to it (`Lower::folds`), or None.
+    fn fold_comp(&self, m: Mem) -> Option<Mem> {
+        if m.sp != Sp::Adj || self.folds.is_empty() {
+            return None;
+        }
+        let &(start, len, comp) = self
+            .folds
+            .iter()
+            .find(|&&(start, len, _)| m.off >= start && m.off < start + len)?;
+        let _ = len;
+        Some(Mem {
+            off: comp + (m.off - start),
+            ..m
+        })
+    }
+    /// The interpreter's fold_add: c[i] += x with Knuth's two-sum, the
+    /// rounding error added to e[i] while the sum stays finite.
+    fn fold_add(&mut self, c: Mem, e: Mem, i: Ix, x: Value) {
+        let cv = self.ld_raw(c, i);
+        let ev = self.ld_raw(e, i);
+        let (sum, ev) = self.two_sum(cv, x, ev);
+        self.st_raw(e, i, ev);
+        self.st_raw(c, i, sum);
+    }
+    /// (c + x, e + the rounding error of c + x), or e unchanged when c + x is
+    /// not finite.
+    fn two_sum(&mut self, c: Value, x: Value, e: Value) -> (Value, Value) {
+        let sum = self.b.ins().fadd(c, x);
+        let x_part = self.b.ins().fsub(sum, c);
+        let c_part = self.b.ins().fsub(sum, x_part);
+        let dc = self.b.ins().fsub(c, c_part);
+        let dx = self.b.ins().fsub(x, x_part);
+        let err = self.b.ins().fadd(dc, dx);
+        let e2 = self.b.ins().fadd(e, err);
+        let zz = self.b.ins().fsub(sum, sum);
+        let fin = self.b.ins().fcmp(FloatCC::Equal, zz, zz);
+        let e2 = self.b.ins().select(fin, e2, e);
+        (sum, e2)
+    }
+    /// A buffer of `n` doubles of -0.0 above the f64 tape's top, for a
+    /// callout that adds into a cell which a kCompensated op folds into (the
+    /// interpreter's fold_begin). Nothing is pushed: the top stays.
+    fn fold_buffer(&mut self, n: i64) -> Result<Value, Fail> {
+        let o_ = self.o;
+        let start = self.load_i64(o_.tape_f64_top);
+        let need = self.b.ins().iadd_imm_s(start, n);
+        self.reserve(0, need)?;
+        let data = self.field_mut(o_.tape_f64);
+        let sh = self.b.ins().ishl_imm_s(start, 3);
+        let base = self.b.ins().iadd(data, sh);
+        let buf = Mem::raw(base, 0);
+        self.each(n, &mut |l, i| {
+            let z = l.fconst(-0.0);
+            l.st(buf, i, z);
+            Ok(())
+        })?;
+        Ok(base)
+    }
+    /// Folds buf[k] into c[at + k] for k in [0, n), in order (the
+    /// interpreter's fold_end); `at` 0 when None.
+    fn fold_from(&mut self, buf: Value, c: Mem, at: Option<Value>, n: i64) -> Result<(), Fail> {
+        let src = Mem::raw(buf, 0);
+        self.each(n, &mut |l, k| {
+            let x = l.ld(src, k);
+            let i = match at {
+                None => k,
+                Some(a) => {
+                    let kv = match k {
+                        Ix::C(c) => l.iconst(c),
+                        Ix::D(v) => v,
+                    };
+                    Ix::D(l.b.ins().iadd(a, kv))
+                }
+            };
+            l.st(c, i, x);
+            Ok(())
+        })
+    }
+    /// The cells that kCompensated op `o` adds to and that have a
+    /// compensation cell (`fold_targets`).
+    fn fold_targets(&self, o: &Op) -> Vec<(i64, i64, i64)> {
+        fold_targets(self.m, self.f, o)
     }
     fn unmark(&mut self, slot: i64) {
         self.marks.remove(&slot);
@@ -2566,6 +2763,11 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// Whether no element of `m[0..n]` lives in a promoted slot, so that
     /// vector loads and stores may address its memory directly.
     fn unpromoted(&self, m: Mem, n: i64) -> bool {
+        // A cell that a kCompensated op folds into takes its additions one
+        // at a time (`fold_add`), never through a bulk or paired path.
+        if self.fold_comp(m).is_some() {
+            return false;
+        }
         m.sp == Sp::Other
             || self.light_depth == 0
             || (0..n).all(|c| self.slot_of(m, Ix::C(c)).is_none())
@@ -3813,7 +4015,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                 }
             }
             op::REDUCE => self.reduce(oi, o)?,
-            op::CALL_KERNEL | op::RNG => self.kernel(oi, o)?,
+            op::CALL_KERNEL | op::RNG => {
+                self.folds = self.fold_targets(o);
+                let r = self.kernel(oi, o);
+                self.folds.clear();
+                r?
+            }
             op::FOR | op::WHILE => self.lower_loop(oi, o)?,
             op::IF => self.lower_if(oi, o)?,
             op::YIELD => {}
@@ -3826,15 +4033,39 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let s = self.b.declare_var(F64);
                 let lp = self.b.ins().load(F64, mem(), self.frame, self.o.lp as i32);
                 self.b.def_var(s, lp);
+                // A kCompensated TargetAdd folds each element into
+                // (lp, lp_comp) (`two_sum`).
+                let folded = o.flags & K_COMPENSATED != 0;
+                let e = self.b.declare_var(F64);
+                if folded {
+                    let ev = self
+                        .b
+                        .ins()
+                        .load(F64, mem(), self.frame, self.o.lp_comp as i32);
+                    self.b.def_var(e, ev);
+                }
                 self.each(self.len(x), &mut |l, i| {
                     let v = l.ld(xm, i);
                     let cur = l.b.use_var(s);
-                    let next = l.b.ins().fadd(cur, v);
+                    let next = if folded {
+                        let ev = l.b.use_var(e);
+                        let (next, ev) = l.two_sum(cur, v, ev);
+                        l.b.def_var(e, ev);
+                        next
+                    } else {
+                        l.b.ins().fadd(cur, v)
+                    };
                     l.b.def_var(s, next);
                     Ok(())
                 })?;
                 let lp = self.b.use_var(s);
                 self.b.ins().store(mem(), lp, self.frame, self.o.lp as i32);
+                if folded {
+                    let ev = self.b.use_var(e);
+                    self.b
+                        .ins()
+                        .store(mem(), ev, self.frame, self.o.lp_comp as i32);
+                }
             }
             op::REJECT | op::FATAL_ERROR => {
                 let kind = if o.kind == op::REJECT { 1 } else { 2 };
@@ -3979,7 +4210,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let ym = self.vm(self.m.output(o, 0));
                 self.st(ym, Ix::C(0), r);
             }
-            op::ADJ_ACCUM => self.adj_accum(oi, o)?,
+            op::ADJ_ACCUM => {
+                self.folds = self.fold_targets(o);
+                let r = self.adj_accum(oi, o);
+                self.folds.clear();
+                r?
+            }
             op::ADJ_ZERO => {
                 need(1, 0)?;
                 let v = self.m.input(o, 0);
@@ -4828,6 +5064,32 @@ impl<'a, 'b> Lower<'a, 'b> {
         if lens.iter().sum::<i64>() + 1 != len {
             return bad(oi, o, "a density pullback's scratch holds its partials");
         }
+        // kCompensated: the inputs whose cell has a compensation add into a
+        // buffer of -0.0 (one per cell), folded in after the pullback. The
+        // buffer lies above the top before the pop, clear of the scratch.
+        let mut bufs: Vec<(Mem, i64, Value)> = Vec::new();
+        if !self.folds.is_empty() {
+            let mut wants: Vec<(Mem, i64)> = Vec::new();
+            for (k, &lk) in lens.iter().enumerate() {
+                let orig = self.m.input(o, k);
+                if (variant >> k) & 1 != 0 && (mask >> k) & 1 != 0 && self.has_cell(orig) {
+                    let c = self.cell(oi, o, orig)?;
+                    if self.fold_comp(c).is_some() && !wants.iter().any(|w| w.0.off == c.off) {
+                        wants.push((c, lk));
+                    }
+                }
+            }
+            let total: i64 = wants.iter().map(|w| w.1).sum();
+            if total > 0 {
+                let base = self.fold_buffer(total)?;
+                let mut at = 0;
+                for (c, lk) in wants {
+                    let p = self.b.ins().iadd_imm_s(base, at * 8);
+                    bufs.push((c, lk, p));
+                    at += lk;
+                }
+            }
+        }
         let scratch = self.scratch_back(o.sub == CALL_DENSITY_BACKWARD_READ, len)?;
         let s = Mem::raw(scratch, 0);
         let flag = self.ld(s, Ix::C(len - 1));
@@ -4849,7 +5111,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         for (k, &lk) in lens.iter().enumerate() {
             let orig = self.m.input(o, k);
             if (variant >> k) & 1 != 0 && (mask >> k) & 1 != 0 && self.has_cell(orig) {
-                let c = self.cell(oi, o, orig)?;
+                let mut c = self.cell(oi, o, orig)?;
+                if let Some(b) = bufs.iter().find(|b| b.0.off == c.off) {
+                    c = Mem::raw(b.2, 0);
+                }
                 let p = s.shift(off);
                 let mut one = |l: &mut Self, i: Ix| {
                     let x = l.ld(p, i);
@@ -4884,6 +5149,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.pop_scope();
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
+        for (c, lk, buf) in bufs {
+            self.fold_from(buf, c, None, lk)?;
+        }
         Ok(())
     }
 
@@ -5125,9 +5393,52 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let CtxShape {
             ins,
-            in_adj,
+            mut in_adj,
             adj_live,
         } = shape;
+
+        // A kCompensated backward adds into a buffer of -0.0 per input whose
+        // cell has a compensation; after the call each element is one term
+        // (the interpreter's fold_begin and fold_end). Inputs that share a
+        // cell share its buffer.
+        let mut redirects: Vec<(Mem, i64, Value)> = Vec::new();
+        if backward && !self.folds.is_empty() {
+            let (n, _) = kernel_arity(oi, o)?;
+            let mut wants: Vec<(usize, Mem, i64)> = Vec::new();
+            for k in 0..n {
+                let orig = self.m.input(o, k);
+                if !self.has_cell(orig) || (site.adjoint_mask >> k) & 1 == 0 {
+                    continue;
+                }
+                let c = self.cell(oi, o, orig)?;
+                if self.fold_comp(c).is_some() {
+                    wants.push((k, c, self.len(orig)));
+                }
+            }
+            let mut total = 0;
+            let mut at: Vec<(i64, i64)> = Vec::new();
+            for &(_, c, l) in &wants {
+                if !at.iter().any(|&(off, _)| off == c.off) {
+                    at.push((c.off, total));
+                    total += l;
+                }
+            }
+            if total > 0 {
+                let base = self.fold_buffer(total)?;
+                for &(k, c, l) in &wants {
+                    let start = at.iter().find(|&&(off, _)| off == c.off).unwrap().1;
+                    let p = self.b.ins().iadd_imm_s(base, start * 8);
+                    let field = o_.ctx_in_adj + 16 * k as u32;
+                    self.b.ins().store(mem(), p, ctx, field as i32);
+                    if let Some(e) = in_adj.get_mut(k) {
+                        e.0 = p;
+                    }
+                    if !redirects.iter().any(|r| r.0.off == c.off) {
+                        redirects.push((c, l, p));
+                    }
+                }
+            }
+        }
 
         // Scratch on the f64 tape.
         let mut saved = None;
@@ -5229,6 +5540,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.b.inst_results(c)[0]
         };
         self.check(st);
+        for (c, l, buf) in redirects {
+            self.fold_from(buf, c, None, l)?;
+        }
         // The kernel wrote its outputs through pointers.
         for k in 0..o.n_out as usize {
             let y = self.m.output(o, k);
@@ -5425,6 +5739,14 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         for v in vals {
             self.touched_value(v, keys, seen);
+        }
+        // The compensation of a scalar cell that a kCompensated op folds
+        // into (promoted with the cell, see `plan`).
+        for (_, len, comp) in fold_targets(m, self.f, o) {
+            let key = (Sp::Adj, comp);
+            if len == 1 && self.promo.slots.contains(&key) && seen.insert(key) {
+                keys.push(key);
+            }
         }
         for ri in inner {
             on_stack[ri] = true;
@@ -6119,15 +6441,24 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let om = self.vm(self.m.input(o, other_start));
                     let ov = self.ld(om, Ix::C(0));
                     let s1 = self.as_i64(ov);
-                    let cp = self.cell_ptr(oi, o, dst)?;
-                    let sh = self.b.ins().ishl_imm_s(s0, 3);
-                    let cp = self.b.ins().iadd(cp, sh);
+                    let c = self.cell(oi, o, dst)?;
+                    let folded = self.fold_comp(c).is_some();
+                    let cp = if folded {
+                        self.fold_buffer(n)?
+                    } else {
+                        let cp = self.cell_ptr(oi, o, dst)?;
+                        let sh = self.b.ins().ishl_imm_s(s0, 3);
+                        self.b.ins().iadd(cp, sh)
+                    };
                     let xp = self.run_ptr(self.m.input(o, other), s1);
                     let f = self.fn_ptr(fns::DOT_PULLBACK);
                     let nv = self.iconst(n);
                     self.b
                         .ins()
                         .call_indirect(self.sigs.dot_pb, f, &[cp, xp, nv, t]);
+                    if folded {
+                        self.fold_from(cp, c, Some(s0), n)?;
+                    }
                 }
             }
             adj::REDUCE_RULE => {
@@ -6209,13 +6540,21 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let ym = self.vm(y);
                         let yv = self.ld(ym, Ix::C(0));
                         let xp = self.vptr(x);
-                        let cp = self.cell_ptr(oi, o, dst)?;
+                        let folded = self.fold_comp(c).is_some();
+                        let cp = if folded {
+                            self.fold_buffer(n)?
+                        } else {
+                            self.cell_ptr(oi, o, dst)?
+                        };
                         let f = self.fn_ptr(fns::REDUCE_PULLBACK);
                         let k = self.b.ins().iconst(I32, REDUCE_LOG_SUM_EXP as i64);
                         let nv = self.iconst(n);
                         self.b
                             .ins()
                             .call_indirect(self.sigs.reduce_pb, f, &[k, xp, nv, yv, t, cp]);
+                        if folded {
+                            self.fold_from(cp, c, None, n)?;
+                        }
                     }
                     _ => return bad(oi, o, format!("unknown reduction {}", o.aux)),
                 }

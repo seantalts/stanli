@@ -25,3 +25,9 @@ unused experimental backend.
 Raw prototype/import/integration measurements are in
 [the artifact inventory](../artifacts/README.md). Browse only the relevant stage;
 prototype feasibility is not evidence for every shipped workload or platform.
+
+Within-chain parallelism without reduce_sum: row-separable kernels (the
+fused GLM first) cut large calls into a fixed row partition and run the
+chunks on the chain's team when spare cores allow, with draws that do not
+depend on threads_per_chain. See the
+[row partition results](../../../notes/performance/2026-12-09-row-partition.md).

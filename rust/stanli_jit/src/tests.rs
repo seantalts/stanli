@@ -42,6 +42,7 @@ struct OpRec {
     first_out: u32,
     first_region: u32,
     aux: u32,
+    flags: u8,
 }
 
 struct FnRec {
@@ -53,6 +54,8 @@ struct FnRec {
     n_adj: i64,
     cells: Vec<i64>,
     val_to_cell: Vec<u32>,
+    /// Function::comp_cell (empty: no cell has a compensation).
+    comp: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -136,6 +139,7 @@ impl Builder {
             first_out,
             first_region,
             aux,
+            flags: 0,
         });
         let oi = (self.ops.len() - 1) as u32;
         let r = *self.cur.last().unwrap();
@@ -168,6 +172,7 @@ impl Builder {
             n_adj: 0,
             cells: Vec::new(),
             val_to_cell: Vec::new(),
+            comp: Vec::new(),
         });
         (self.functions.len() - 1) as u32
     }
@@ -325,7 +330,7 @@ impl Builder {
             u16_(&mut w, o.kind);
             u16_(&mut w, o.sub);
             u8_(&mut w, o.law);
-            u8_(&mut w, 0);
+            u8_(&mut w, o.flags);
             u16_(&mut w, o.n_in);
             u16_(&mut w, o.n_out);
             u16_(&mut w, o.n_regions);
@@ -408,6 +413,12 @@ impl Builder {
             i64_(&mut w, b);
             i64_(&mut w, e);
         }
+        for f in &self.functions {
+            u32_(&mut w, f.comp.len() as u32);
+            for &c in &f.comp {
+                u32_(&mut w, c);
+            }
+        }
         w
     }
 }
@@ -448,6 +459,7 @@ struct Frame {
     states: usize,
     module: usize,
     ctx_bound: u64,
+    lp_comp: f64,
 }
 
 /// A frame and the buffers that it points to. `f` comes first so that a
@@ -521,6 +533,7 @@ fn offsets() -> FrameOffsets {
         desc_size: 16,
         scratch_alignment: 8,
         ctx_bound: o(offset_of!(Frame, ctx_bound)),
+        lp_comp: o(offset_of!(Frame, lp_comp)),
     }
 }
 
@@ -1390,6 +1403,7 @@ fn abi_matches_the_header() {
             offset_of!(FrameOffsets, scratch_alignment),
         ),
         ("ctx_bound", offset_of!(FrameOffsets, ctx_bound)),
+        ("lp_comp", offset_of!(FrameOffsets, lp_comp)),
     ];
     for (k, (name, at)) in rust.iter().enumerate() {
         assert_eq!(fields[k], *name, "header word {k}");
@@ -2451,4 +2465,158 @@ fn short_log_sum_exp_runs_inline() {
             assert_eq!(f.adj[k].to_bits(), c.to_bits(), "{xs:?} adjoint {k}");
         }
     }
+}
+
+/// The process token is stable within a process and differs in a forked
+/// child, which is how the runtime tells that a compile started by the
+/// parent's worker thread will never finish in the child.
+#[test]
+fn process_token_changes_in_a_fork_child() {
+    let t = crate::stanli_jit_process_token();
+    assert_ne!(t, 0);
+    assert_eq!(crate::stanli_jit_process_token(), t);
+    #[cfg(unix)]
+    unsafe {
+        let pid = libc::fork();
+        assert!(pid >= 0);
+        if pid == 0 {
+            let child = crate::stanli_jit_process_token();
+            libc::_exit(if child != t && child != 0 { 0 } else { 1 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+}
+
+// ---- loops that call kernels -------------------------------------------------
+
+static mut SEEN_SLOT: usize = 0;
+
+extern "C" fn cb_kernel_peek(_: *mut u8, _: *mut u8, frame: *mut u8) -> i32 {
+    let t = tf(frame);
+    // SAFETY: the test sets SEEN_SLOT to a slot of the frame's vals.
+    let at = unsafe { SEEN_SLOT };
+    let v = t.vals[at];
+    t.errors.push(format!("{v}"));
+    0
+}
+
+/// A loop whose body calls a kernel keeps the scalars that no kernel reads
+/// in registers, as a light loop does: the kernel sees the slot of such a
+/// scalar as it was before the loop.
+#[test]
+fn a_loop_that_calls_a_kernel_keeps_scalars_in_registers() {
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let zero = b.konst(0.0);
+    let two = b.konst(2.0);
+    let three = b.konst(3.0);
+    let mut kept = 0;
+    let ys = b.for_loop(zero, two, &[zero], |b, i, carried| {
+        let s = b.binary(B_ADD, carried[0], i);
+        kept = s;
+        let y = b.scalar();
+        b.emit(op::CALL_KERNEL, 0, 0, &[x], &[y], 0, 0, 0);
+        let t = b.binary(B_MUL, s, three);
+        vec![t]
+    });
+    b.target_add(ys[0]);
+    b.entries[0] = fwd;
+    unsafe { SEEN_SLOT = b.types[kept as usize].2 as usize };
+    let mut table = callouts();
+    table[fns::CALL_KERNEL as usize] =
+        cb_kernel_peek as extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32 as usize;
+    let j = jit(&b.serialize(&offsets()), 2);
+    let mut t = TestFrame::new(&b, 0, vec![1.0], &table);
+    assert_eq!(t.run(&j, 0), 0);
+    assert_eq!(t.errors, vec!["0", "0", "0"]);
+    // s takes 0, 1 and 5 over the trips, and t is three times s.
+    assert_eq!(t.f.lp, 15.0);
+}
+
+// ---- compensated folds ---------------------------------------------------------
+
+const K_COMPENSATED: u8 = 1 << 5;
+
+/// The interpreter's fold_add (stanlir_interp.cpp).
+fn fold_add(c: &mut f64, x: f64, e: &mut f64) {
+    let s = *c + x;
+    let x_part = s - *c;
+    let err = (*c - (s - x_part)) + (x - x_part);
+    if s.is_finite() {
+        *e += err;
+    }
+    *c = s;
+}
+
+/// A kCompensated AdjAccum in a loop adds each term to the cell with Knuth's
+/// two-sum and the rounding error to the cell's compensation cell; a
+/// kCompensated TargetAdd does the same with lp and lp_comp, and the
+/// function adds lp_comp to lp when it returns, giving lp_comp back the
+/// value it had on entry.
+#[test]
+fn compensated_folds_match_the_interpreter() {
+    const N: usize = 64;
+    // A large first term and small ones that a plain sum drops.
+    let data: Vec<f64> = noise(5, N)
+        .iter()
+        .enumerate()
+        .map(|(k, v)| if k == 0 { 1e16 } else { 1.0 + 0.25 * v })
+        .collect();
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let d = b.arg(N as i32, 0);
+    let zero = b.konst(0.0);
+    let last = b.konst((N - 1) as f64);
+    b.for_loop(zero, last, &[], |b, i, _| {
+        let x = b.extract(d, i);
+        b.target_add(x);
+        b.ops.last_mut().unwrap().flags = K_COMPENSATED;
+        vec![]
+    });
+    let bwd = b.begin_function();
+    let s = b.scalar();
+    let sc = b.scalar();
+    let d2 = b.arg(N as i32, 0);
+    let z2 = b.konst(0.0);
+    let l2 = b.konst((N - 1) as f64);
+    b.for_loop(z2, l2, &[], |b, i, _| {
+        let x = b.extract(d2, i);
+        b.adj(A_WHOLE, &[s, x]);
+        b.ops.last_mut().unwrap().flags = K_COMPENSATED;
+        vec![]
+    });
+    b.cells(bwd, &[s, sc]);
+    b.functions[bwd as usize].comp = vec![1, NONE];
+    b.entries[0] = fwd;
+    b.entries[1] = bwd;
+    let n_adj = b.functions[bwd as usize].n_adj;
+    let (mut c, mut e) = (0.0, 0.0);
+    for &x in &data {
+        fold_add(&mut c, x, &mut e);
+    }
+    // The cell and its compensation enter the loop with values that an
+    // enclosing loop left there: a scalar compensation that lives in a
+    // register across the loop starts from memory.
+    let (c0, e0) = (2.0, 0.125);
+    let (mut cb, mut eb) = (c0, e0);
+    for &x in &data {
+        fold_add(&mut cb, x, &mut eb);
+    }
+    let j = jit(&b.serialize(&offsets()), 2);
+    let table = callouts();
+    let mut t = TestFrame::new(&b, n_adj, data.clone(), &table);
+    t.f.lp_comp = 0.25;
+    assert_eq!(t.run(&j, 0), 0);
+    assert_eq!(t.f.lp.to_bits(), (c + e).to_bits());
+    assert_eq!(t.f.lp_comp, 0.25);
+    t.adj[0] = c0;
+    t.adj[1] = e0;
+    assert_eq!(t.run(&j, 1), 0);
+    assert_eq!(t.adj[0].to_bits(), cb.to_bits());
+    assert_eq!(t.adj[1].to_bits(), eb.to_bits());
+    assert_ne!(c + e, data.iter().sum::<f64>(), "the data should round");
 }
