@@ -99,9 +99,10 @@ def read_table(manifest):
             die(f"{fn}: {len(args)} argument names for arity {arity}")
         table[fn] = dict(args=args, checks=m.group(3), bounds={})
     for fn, check, fmt in bounds:
-        if fn not in table:
-            die(f"a bound format names {fn}, which is not in the table")
-        table[fn]["bounds"][check] = fmt
+        # A row for a family not registered (its source in runtime/stdlib/
+        # pending) waits for it.
+        if fn in table:
+            table[fn]["bounds"][check] = fmt
     return table
 
 
