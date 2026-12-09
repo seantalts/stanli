@@ -77,16 +77,17 @@ int32_t stanli_jit_exec_run(const stanli_jit_exec* exec, uint32_t entry_idx,
 typedef int32_t (*stanli_jit_entry_fn)(stanli_jit_frame* frame,
                                        const void* base);
 
-/* The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN): with the frame prepared
- * as for a forward (empty tape, mode 0, lp_adj set), it runs the forward
- * entry once, then for each element r of the forward's results in order:
- * zeroes the adjoint cells that the backward can touch, adds 1 to the
- * element's cell (if it has one), rewinds the tape cursors, runs the
- * backward entry and writes row r into `sink`. Returns what the entries
- * return; on 1 the rows after the failure are not written. */
+/* The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN). It copies io->inputs
+ * into the forward's parameters, empties the tape, sets lp and lp_adj to 0
+ * and mode to 0, and runs the forward entry once. Then, for each element r
+ * of the forward's results in order, it zeroes the adjoint cells that the
+ * SLR1 buffer lists, sets the element's cell (if it has one) to 1, rewinds
+ * the tape cursors, runs the backward entry and writes row r where `io`
+ * says. Returns what the entries return; on 1 the rows from the failure on
+ * are not written. */
 typedef int32_t (*stanli_jit_jacobian_fn)(stanli_jit_frame* frame,
                                           const void* base,
-                                          const stanli_jit_jacobian_sink* sink);
+                                          const stanli_jit_jacobian_io* io);
 
 /* For a caller that runs one entry many times (a solver callback): the
  * address of entry `entry_idx` in *fn and the base that it takes in *base.

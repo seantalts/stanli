@@ -358,7 +358,7 @@ CallbackValue evaluate_callback(
     stride[k] = n_in;
     at += p.ins[k].len;
   }
-  run.jacobian(ins, stanli::ir::JacobianSink{out.f.data(), cols, stride});
+  run.jacobian(stanli::ir::JacobianIo{ins, out.f.data(), cols, stride});
   out.d_theta.assign(out.f.size() * n_theta, 0.0);
   if (p.callback.n_theta)
     for (size_t r = 0; r < out.f.size(); ++r)

@@ -848,11 +848,11 @@ class JitRunner;
 // JitRunner::run's per-call entry search and fork check
 // (JitRunner::direct). Each entry takes the frame and `base` and returns
 // what JitRunner::run returns.
-using JacobianSink = stanli_jit_jacobian_sink;
+using JacobianIo = stanli_jit_jacobian_io;
 struct JitDirect {
   using EntryFn = int32_t (*)(IrFrame* frame, const void* base);
   using JacobianFn = int32_t (*)(IrFrame* frame, const void* base,
-                                 const JacobianSink* sink);
+                                 const JacobianIo* io);
   const void* exec = nullptr;
   EntryFn fwd = nullptr;
   EntryFn bwd = nullptr;
@@ -886,14 +886,14 @@ class InterpRunner {
   // seed. Multi-sweep pairs allow any number of backward sweeps.
   void callback_forward(const double* params, double* results);
   void callback_backward(const double* seeds, double* grad);
-  // callback_forward on the parameters (inputs[p] holds parameter p's
-  // values), then the Jacobian rows, written where `sink` says: row r from
-  // one reverse sweep with result element r's adjoint 1 and every other
-  // cell that the sweep can touch 0 (touched_adjoint_ranges), which gives
-  // the bits of callback_backward seeded with that element. A single-sweep
-  // pair allows one result element. Native code runs it through the pair's
-  // Jacobian entry when there is one.
-  void callback_jacobian(const double* const* inputs, const JacobianSink& sink);
+  // callback_forward on io.inputs, then the Jacobian rows, written where
+  // `io` says: row r from one reverse sweep with result element r's
+  // adjoint 1 and every other cell that the sweep can touch 0
+  // (touched_adjoint_ranges), which gives the bits of callback_backward
+  // seeded with that element. A single-sweep pair allows one result
+  // element. Native code runs it through the pair's Jacobian entry when
+  // there is one.
+  void callback_jacobian(const JacobianIo& io);
   // One reverse sweep seeded with `seeds` on the results (null: zero) and
   // `lp_adj` on the accumulated target; writes the parameter gradient.
   void reverse(const double* seeds, double lp_adj, double* grad);
@@ -922,6 +922,9 @@ class InterpRunner {
 
  private:
   void prepare(int32_t mode, bool values_only);
+  // The part of prepare outside the frame's tape, lp and mode, which the
+  // Jacobian entry sets itself.
+  void prepare_eval(int32_t mode, bool values_only);
   void load_params(const Function& fn, const double* params);
   // Fills the Args' slots of prefill_ when frame_.data is the module's
   // data, and records which data they hold (see Prefill).

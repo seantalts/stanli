@@ -1880,15 +1880,19 @@ int64_t InterpRunner::n_results() const {
 }
 
 void InterpRunner::prepare(int32_t mode, bool values_only) {
-  // set_data may have bound other data, or the module's again.
-  if (prefill_ && frame_.data != prefill_->data) fill_args();
+  prepare_eval(mode, values_only);
   frame_.tape.reset();
   frame_.lp = 0.0;
+  frame_.mode = mode;
+}
+
+void InterpRunner::prepare_eval(int32_t mode, bool values_only) {
+  // set_data may have bound other data, or the module's again.
+  if (prefill_ && frame_.data != prefill_->data) fill_args();
   frame_.reverse_ready = false;
   // Cleared only when set: releasing an exception_ptr costs a call even
   // when it is empty.
   if (frame_.exception) frame_.exception = nullptr;
-  frame_.mode = mode;
   eval_.values_only = values_only;
   eval_.no_reverse = values_only;
   eval_.unit_reverse_follows = mode == 0;
@@ -2034,23 +2038,23 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
   }
 }
 
-void InterpRunner::callback_jacobian(const double* const* inputs,
-                                     const JacobianSink& sink) {
+void InterpRunner::callback_jacobian(const JacobianIo& io) {
   if (ad_.bwd_fn == kNone)
     throw std::logic_error("StanLIR: the program has no reverse function");
-  prepare(0, false);
-  for (size_t p = 0; p < param_vals_.size(); ++p)
-    copy_values(vals_.data() + param_vals_[p].off, inputs[p],
-                param_vals_[p].len);
-  frame_.lp_adj = 0.0;
   if (direct_.jac && JitRunner::current(direct_)) {
-    if (direct_.jac(&frame_, direct_.base, &sink) != 0) throw_failure();
+    // The entry loads the inputs and sets the tape, lp, lp_adj and mode.
+    prepare_eval(0, false);
+    if (direct_.jac(&frame_, direct_.base, &io) != 0) throw_failure();
     frame_.reverse_ready = true;
     return;
   }
+  prepare(0, false);
+  for (size_t p = 0; p < param_vals_.size(); ++p)
+    copy_values(vals_.data() + param_vals_[p].off, io.inputs[p],
+                param_vals_[p].len);
   STANLI_RUN_DIRECT(fwd, ad_.fwd_fn);
   frame_.reverse_ready = true;
-  if (double* out = sink.results)
+  if (double* out = io.results)
     for (const CellAt& r : result_vals_) {
       copy_values(out, vals_.data() + r.off, r.len);
       out += r.len;
@@ -2082,9 +2086,9 @@ void InterpRunner::callback_jacobian(const double* const* inputs,
       if (r.off >= 0) adj[r.off + k] = 1.0;
       STANLI_RUN_DIRECT(bwd, ad_.bwd_fn);
       for (size_t p = 0; p < param_cells_.size(); ++p) {
-        double* dst = sink.cols[p];
+        double* dst = io.cols[p];
         if (!dst) continue;
-        dst += row * sink.row_stride[p];
+        dst += row * io.row_stride[p];
         const CellAt& c = param_cells_[p];
         if (c.off >= 0)
           copy_values(dst, adj + c.off, c.len);

@@ -414,7 +414,7 @@ void quadrature_eval_direct(KernelCtx& ctx, const QuadratureSpec& spec) {
       double* cols[4] = {nullptr, nullptr, n_th ? ws.row.data() : nullptr,
                          nullptr};
       const int64_t stride[4] = {0, 0, (int64_t)n_th, 0};
-      cb.jacobian(inputs, ir::JacobianSink{&fx, cols, stride});
+      cb.jacobian(ir::JacobianIo{inputs, &fx, cols, stride});
       return fx;
     };
 

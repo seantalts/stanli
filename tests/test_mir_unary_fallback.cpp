@@ -248,7 +248,7 @@ Observation program(const std::string& name, double x, double seed) {
     run.packed_inputs(ins);
     double* cols[4] = {nullptr, nullptr, &d_theta, nullptr};
     const int64_t stride[4] = {0, 0, 1, 0};
-    run.jacobian(ins, stanli::ir::JacobianSink{&f_value, cols, stride});
+    run.jacobian(stanli::ir::JacobianIo{ins, &f_value, cols, stride});
     return std::pair{f_value, d_theta};
   });
 }

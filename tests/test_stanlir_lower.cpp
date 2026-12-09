@@ -1193,9 +1193,9 @@ Jac fused_full(Runner& r, const std::vector<int64_t>& lens,
     stride.push_back(n_in);
     at += len;
   }
-  const JacobianSink sink{j.out.data(), cols.data(), stride.data()};
   const std::vector<const double*> ins = split(lens, in);
-  r.callback_jacobian(ins.data(), sink);
+  r.callback_jacobian(
+      JacobianIo{ins.data(), j.out.data(), cols.data(), stride.data()});
   return j;
 }
 
@@ -1215,9 +1215,9 @@ void check_partial(const std::string& what, InterpRunner& r,
     cols[p] = blocks[p].data();
     stride[p] = lens[p] + 1;
   }
-  const JacobianSink sink{nullptr, cols.data(), stride.data()};
   const std::vector<const double*> ins = split(lens, in);
-  r.callback_jacobian(ins.data(), sink);
+  r.callback_jacobian(
+      JacobianIo{ins.data(), nullptr, cols.data(), stride.data()});
   bool ok = true;
   int64_t at = 0;
   for (size_t p = 0; p < lens.size(); at += lens[p], ++p) {
@@ -1249,8 +1249,7 @@ void full_jacobian(StanLirRunner& r, const double* in, double* out,
     ins.push_back(in);
     in += li.len;
   }
-  r.callback_jacobian(ins.data(),
-                      JacobianSink{out, cols.data(), stride.data()});
+  r.callback_jacobian(JacobianIo{ins.data(), out, cols.data(), stride.data()});
 }
 
 void check_fused(const std::string& name,
@@ -1558,15 +1557,14 @@ void test_nested_runner() {
   std::vector<double> jo(2, 0.0), jj(8, 0.0);
   double* cols[3] = {jj.data(), jj.data() + 1, jj.data() + 3};
   const int64_t stride[3] = {4, 4, 4};
-  const JacobianSink sink{jo.data(), cols, stride};
   const double t0 = 0, y[2] = {1, 2}, bad_theta = -1;
   const double* bad_in[3] = {&t0, y, &bad_theta};
-  expect_true(
-      "fused reject",
-      throws<std::domain_error>([&] { fused.callback_jacobian(bad_in, sink); },
-                                "theta must be nonnegative"));
+  const JacobianIo rejected{bad_in, jo.data(), cols, stride};
+  expect_true("fused reject", throws<std::domain_error>(
+                                  [&] { fused.callback_jacobian(rejected); },
+                                  "theta must be nonnegative"));
   const double* good_in[3] = {&in[0], &in[1], &in[3]};
-  fused.callback_jacobian(good_in, sink);
+  fused.callback_jacobian(JacobianIo{good_in, jo.data(), cols, stride});
   close("fused after reject", jj[7], -1.0);
 }
 
@@ -1749,19 +1747,19 @@ void test_fused_jacobian_single_sweep() {
     std::vector<double> out((size_t)n_out), jac((size_t)(2 * n_out));
     double* cols[1] = {jac.data()};
     const int64_t stride[1] = {2};
-    const JacobianSink sink{out.data(), cols, stride};
     const double x_in[2] = {1.5, -2.0};
     const double* in[1] = {x_in};
+    const JacobianIo io{in, out.data(), cols, stride};
     const std::string tag = "single sweep " + std::to_string(n_out);
     if (n_out == 1) {
-      r.callback_jacobian(in, sink);
+      r.callback_jacobian(io);
       expect_eq(tag + " value", out[0], -3.0);
       expect_eq(tag + " d/dx0", jac[0], -2.0);
       expect_eq(tag + " d/dx1", jac[1], 1.5);
     } else {
       expect_true(tag + " refuses the second row",
                   throws<std::logic_error>(
-                      [&] { r.callback_jacobian(in, sink); },
+                      [&] { r.callback_jacobian(io); },
                       "a reverse sweep needs a successful forward first"));
     }
   }

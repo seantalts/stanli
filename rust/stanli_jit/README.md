@@ -29,11 +29,11 @@ which the StanLIR loop engine uses by default; its other client is
   Bwd, WriteArray, Jvp and, since ABI 3, the Jacobian of the Fwd/Bwd pair).
   An entry that the module lacks has the offset `STANLI_JIT_NO_ENTRY`
   (`UINT64_MAX`), and running it returns `STANLI_JIT_EXEC_ERR_NO_ENTRY`.
-  The Jacobian entry takes a `stanli_jit_jacobian_sink` as a third
-  argument, so only `stanli_jit_exec_entry` reaches it. It calls the Fwd
-  entry once and the Bwd entry once per result element, zeroes the adjoint
-  ranges that the SLR1 buffer lists before each sweep, and writes each row
-  where the sink says; the runtime computes those ranges with
+  The Jacobian entry takes a `stanli_jit_jacobian_io` as a third argument,
+  so only `stanli_jit_exec_entry` reaches it. It loads the inputs, calls
+  the Fwd entry once and the Bwd entry once per result element, zeroes the
+  adjoint ranges that the SLR1 buffer lists before each sweep, and writes
+  each row where the io says; the runtime computes those ranges with
   `touched_adjoint_ranges`.
 - `src/lib.rs` implements these nine functions, and they are the only
   global symbols of the prelinked archive.

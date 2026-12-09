@@ -333,7 +333,7 @@ class DirectRkDerivative {
       if (n_th) cols[2] = workspace_.J_theta.data();
     }
     workspace_.callback.jacobian(
-        inputs, ir::JacobianSink{workspace_.f.data(), cols, stride});
+        ir::JacobianIo{inputs, workspace_.f.data(), cols, stride});
   }
 
  private:

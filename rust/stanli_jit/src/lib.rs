@@ -380,7 +380,7 @@ pub unsafe extern "C" fn stanli_jit_exec_run(
         if off == NO_ENTRY {
             return EXEC_ERR_NO_ENTRY;
         }
-        // The Jacobian entry takes a sink as well (stanli_jit_exec_entry).
+        // The Jacobian entry takes its io as well (stanli_jit_exec_entry).
         if entry_idx as usize == slr1::ENTRY_JACOBIAN {
             return EXEC_ERR_INVALID;
         }

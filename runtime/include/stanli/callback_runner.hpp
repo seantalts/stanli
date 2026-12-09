@@ -65,12 +65,10 @@ class CallbackRunner {
   // Values only: f(t, y, y', theta, x_r).
   void values(double* f) { runner().forward_values(in.data(), f); }
 
-  // f, and the Jacobian rows d f / d input written where `sink` says.
-  // inputs[p] holds input p's values. The inputs are t, y, [y',] theta and
-  // x_r; theta and x_r are present only when they hold values.
-  void jacobian(const double* const* inputs, const ir::JacobianSink& sink) {
-    runner().callback_jacobian(inputs, sink);
-  }
+  // f, and the Jacobian rows d f / d input, as `io` says. The inputs are
+  // t, y, [y',] theta and x_r; theta and x_r are present only when they
+  // hold values.
+  void jacobian(const ir::JacobianIo& io) { runner().callback_jacobian(io); }
   // Each input's values in `in`, in order: inputs[p] for p below the
   // program's input count.
   void packed_inputs(const double** inputs) const {
@@ -161,7 +159,7 @@ void run_callback(CallbackRunner& cb, const TT& t, const TY* y, const TYP* yp,
     if (L.n_theta) cols[param] = cb.grad.data() + 1 + L.n_y + L.n_yp;
     const double* inputs[5];
     cb.packed_inputs(inputs);
-    cb.jacobian(inputs, ir::JacobianSink{cb.out.data(), cols, stride});
+    cb.jacobian(ir::JacobianIo{inputs, cb.out.data(), cols, stride});
     std::vector<double> row(operands.size());
     for (int64_t r = 0; r < n_out; ++r) {
       for (size_t k = 0; k < operands.size(); ++k)

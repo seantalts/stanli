@@ -491,15 +491,18 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
 }
 
 /// Elements up to this many are zeroed or copied by inline stores in the
-/// Jacobian driver; longer runs call the bulk callouts.
-const DRIVER_INLINE: i64 = 16;
+/// Jacobian driver; longer runs call the bulk callouts. A callback's
+/// adjoint array is often a few dozen cells, where a call to memset costs
+/// more than the stores.
+const DRIVER_INLINE: i64 = 64;
 
 /// The Jacobian entry (`STANLI_JIT_ENTRY_JACOBIAN`, see stanli_jit_exec.h)
 /// of the pair in entries 0 and 1, whose code starts at `fwd_at` and
-/// `bwd_at`: `(frame, code_base, sink) -> status`. It calls the two entries
-/// as a parent calls a chunk, so their code, value placement and checks are
-/// the entries' own; the driver adds the loop over the result elements, the
-/// zeroing of `zero` before each sweep and the writes into the sink.
+/// `bwd_at`: `(frame, code_base, io) -> status`. It calls the two entries as
+/// a parent calls a chunk, so their code, value placement and checks are
+/// the entries' own; the driver adds the loads of the inputs, the loop over
+/// the result elements, the zeroing of `zero` before each sweep and the
+/// writes of the rows.
 fn jacobian_driver(
     m: &Module,
     target: &Target,
@@ -535,7 +538,7 @@ fn jacobian_driver(
         let status = b.append_block_param(fail, I32);
         b.set_cold_block(fail);
         b.switch_to_block(start);
-        let [frame, base, sink] = [0, 1, 2].map(|k| b.block_params(start)[k]);
+        let [frame, base, io] = [0, 1, 2].map(|k| b.block_params(start)[k]);
         let o = m.off;
         // Runs the entry at `at`; a nonzero status returns it.
         let call = |b: &mut FunctionBuilder, at: u64| {
@@ -581,11 +584,36 @@ fn jacobian_driver(
             }
         };
 
-        call(&mut b, fwd_at);
         let vals = b.ins().load(PTR, fixed(), frame, o.vals as i32);
         let adj = b.ins().load(PTR, fixed(), frame, o.adj as i32);
+        // The inputs, an empty tape, lp = lp_adj = 0 and mode 0, as the
+        // runtime's forward sets them.
+        let inputs = b.ins().load(PTR, mem(), io, 0);
+        for (pi, &p) in fwd.params.iter().enumerate() {
+            let t = m.ty(p);
+            let src = b.ins().load(PTR, mem(), inputs, 8 * pi as i32);
+            let dst = b.ins().iadd_imm_s(vals, 8 * t.off);
+            fill(&mut b, dst, Some(src), t.len);
+        }
+        let zero_i = b.ins().iconst(I64, 0);
+        for f in [
+            o.tape_f64_top,
+            o.tape_f64_cursor,
+            o.tape_bit_top,
+            o.tape_bit_cursor,
+            o.tape_trip_top,
+            o.tape_trip_cursor,
+        ] {
+            b.ins().store(mem(), zero_i, frame, f as i32);
+        }
+        let zero_f = b.ins().f64const(Ieee64::with_bits(0));
+        b.ins().store(mem(), zero_f, frame, o.lp as i32);
+        b.ins().store(mem(), zero_f, frame, o.lp_adj as i32);
+        let zero_32 = b.ins().iconst(I32, 0);
+        b.ins().store(mem(), zero_32, frame, o.mode as i32);
+        call(&mut b, fwd_at);
         // The forward's results.
-        let results = b.ins().load(PTR, mem(), sink, 0);
+        let results = b.ins().load(PTR, mem(), io, 8);
         let copy_results = b.create_block();
         let sweeps = b.create_block();
         b.ins().brif(results, copy_results, &[], sweeps, &[]);
@@ -601,8 +629,8 @@ fn jacobian_driver(
         b.ins().jump(sweeps, &[]);
         b.switch_to_block(sweeps);
         // Each parameter's row 0 and row stride in bytes (null: skipped).
-        let cols = b.ins().load(PTR, mem(), sink, 8);
-        let strides = b.ins().load(PTR, mem(), sink, 16);
+        let cols = b.ins().load(PTR, mem(), io, 16);
+        let strides = b.ins().load(PTR, mem(), io, 24);
         let mut sinks = Vec::with_capacity(fwd.params.len());
         for p in 0..fwd.params.len() as i32 {
             let dst = b.ins().load(PTR, mem(), cols, 8 * p);

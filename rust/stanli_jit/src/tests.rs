@@ -2170,18 +2170,21 @@ fn jacobian_entry_matches_one_sweep_per_row() {
             want.extend_from_slice(&t.adj[p_cell as usize..p_cell as usize + 2]);
         }
         assert_eq!(want, vec![-1.5, 0.75, 1.5, 0.0, 0.0, 1.0]);
-        // The entry refuses exec_run: it needs a sink.
+        // The entry refuses exec_run: it needs its io.
         assert_eq!(t.run(&j, ENTRY_JACOBIAN as u32), crate::EXEC_ERR_INVALID);
-        // The Jacobian entry, from a dirty adjoint array, into padded rows
-        // with the results.
+        // The Jacobian entry, from dirty values and adjoints, into padded
+        // rows with the results.
         let mut u = TestFrame::new(&b, n_adj, Vec::new(), &table);
-        u.vals[0..2].copy_from_slice(&p);
+        u.vals.iter_mut().for_each(|v| *v = 5.0);
         u.adj.iter_mut().for_each(|a| *a = 9.0);
+        u.f.lp = 3.0;
         let mut results = [0.0; 3];
         let mut rows = [7.0; 9];
         let cols = [rows.as_mut_ptr()];
         let strides = [3i64];
-        let sink = [
+        let inputs = [p.as_ptr()];
+        let io = [
+            inputs.as_ptr() as usize,
             results.as_mut_ptr() as usize,
             cols.as_ptr() as usize,
             strides.as_ptr() as usize,
@@ -2193,9 +2196,11 @@ fn jacobian_entry_matches_one_sweep_per_row() {
         assert_eq!(rc, 0);
         let entry: extern "C" fn(*mut u8, *const u8, *const usize) -> i32 =
             unsafe { std::mem::transmute(f) };
-        let rc = entry(&mut *u as *mut TestFrame as *mut u8, base, sink.as_ptr());
+        let rc = entry(&mut *u as *mut TestFrame as *mut u8, base, io.as_ptr());
         assert_eq!(rc, 0);
         assert_eq!(results, [-1.125, 0.5625, -1.5]);
+        assert_eq!(u.vals[0..2], p);
+        assert_eq!((u.f.lp, u.f.lp_adj, u.f.mode), (0.0, 0.0, 0));
         for r in 0..3 {
             assert_eq!(rows[3 * r..3 * r + 2], want[2 * r..2 * r + 2], "row {r}");
             assert_eq!(rows[3 * r + 2], 7.0, "padding of row {r}");

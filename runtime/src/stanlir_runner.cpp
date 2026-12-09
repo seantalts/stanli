@@ -216,12 +216,11 @@ class InterpBackend final : public RunnerBackend {
     interp_.set_reduce_context(context);
   }
 
-  bool jacobian(const double* const* inputs,
-                const JacobianSink& sink) override {
+  bool jacobian(const JacobianIo& io) override {
     if (program_->ad.fwd_fn == kNone || program_->ad.bwd_fn == kNone)
       throw std::logic_error("StanLIR: the program has no gradient function");
     on_run();
-    interp_.callback_jacobian(inputs, sink);
+    interp_.callback_jacobian(io);
     return true;
   }
 
@@ -269,17 +268,15 @@ StanLirRunner::StanLirRunner(std::shared_ptr<const StanLirProgram> program,
     backend_ = std::make_unique<InterpBackend>(program_, allow_native);
 }
 
-void StanLirRunner::callback_jacobian(const double* const* inputs,
-                                      const JacobianSink& sink) {
-  if (backend_->jacobian(inputs, sink)) return;
+void StanLirRunner::jacobian_by_sweeps(const JacobianIo& io) {
   const int64_t n_in = program_->n_inputs();
   const int64_t n_out = program_->n_outputs();
   std::vector<double> in, out((size_t)n_out), seed((size_t)n_out, 0.0),
       grad((size_t)n_in);
   for (size_t p = 0; p < program_->ins.size(); ++p)
-    in.insert(in.end(), inputs[p], inputs[p] + program_->ins[p].len);
+    in.insert(in.end(), io.inputs[p], io.inputs[p] + program_->ins[p].len);
   callback_forward(in.data(), out.data());
-  if (sink.results) std::copy(out.begin(), out.end(), sink.results);
+  if (io.results) std::copy(out.begin(), out.end(), io.results);
   for (int64_t r = 0; r < n_out; ++r) {
     seed[(size_t)r] = 1.0;
     callback_backward(seed.data(), grad.data());
@@ -287,8 +284,8 @@ void StanLirRunner::callback_jacobian(const double* const* inputs,
     const double* g = grad.data();
     for (size_t p = 0; p < program_->ins.size(); ++p) {
       const int64_t len = program_->ins[p].len;
-      if (double* dst = sink.cols[p])
-        std::copy(g, g + len, dst + r * sink.row_stride[p]);
+      if (double* dst = io.cols[p])
+        std::copy(g, g + len, dst + r * io.row_stride[p]);
       g += len;
     }
   }

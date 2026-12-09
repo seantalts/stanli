@@ -165,17 +165,19 @@ typedef struct stanli_jit_frame_offsets {
   uint32_t reserved;
 } stanli_jit_frame_offsets;
 
-/* Where the Jacobian entry (and the interpreter's callback Jacobian) writes.
- * `results` receives the forward's results in order (NULL: not written).
- * For parameter p of the forward function, in order, element j of row r
- * (the derivatives of the r-th result element) goes to
- * cols[p][r * row_stride[p] + j]; a NULL cols[p] skips the parameter. A
- * parameter without an adjoint cell gets zeros. */
-typedef struct stanli_jit_jacobian_sink {
+/* What the Jacobian entry (and the interpreter's callback Jacobian) reads
+ * and writes. inputs[p] holds the values of parameter p of the forward
+ * function, in order. `results` receives the forward's results in order
+ * (NULL: not written). For parameter p, element j of row r (the derivatives
+ * of the r-th result element) goes to cols[p][r * row_stride[p] + j]; a
+ * NULL cols[p] skips the parameter. A parameter without an adjoint cell
+ * gets zeros. */
+typedef struct stanli_jit_jacobian_io {
+  const double* const* inputs;
   double* results;
   double* const* cols;
   const int64_t* row_stride;
-} stanli_jit_jacobian_sink;
+} stanli_jit_jacobian_io;
 
 /* Runtime callouts. IrFrame::fns points to a table of STANLI_JIT_FN_COUNT
  * function pointers in this order; stanli_jit_default_fns() returns the
