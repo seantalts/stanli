@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -1795,7 +1796,10 @@ void test_dce_constant_if_zero_for_dead_carried() {
 void test_collapse_idempotent_loops() {
   std::vector<int32_t> head(14);
   for (int k = 0; k < 14; ++k) head[(size_t)k] = k;
-  auto make = [&](int32_t lo, int32_t hi, int32_t read_last, bool use_iv) {
+  // trip t: x[14] = 1 - sum(f(x[0..13])), f the identity or (with `root`)
+  // sqrt, whose partial is infinite at 0.
+  auto make = [&](int32_t lo, int32_t hi, int32_t read_last, bool use_iv,
+                  bool root) {
     return build([=](Builder& b) {
       const ValueId th = b.param(Type::vec(15));
       std::vector<int32_t> idx = head;
@@ -1804,39 +1808,57 @@ void test_collapse_idempotent_loops() {
       const auto r = b.for_loop(
           i32(b, lo), i32(b, hi), {th},
           [&](ValueId i, const std::vector<ValueId>& c) {
+            ValueId g = b.gather(c[0], at);
+            if (root) g = b.unary(UnaryOp::Sqrt, g);
             ValueId v = b.binary(BinaryOp::Sub, b.constant(1.0),
-                                 b.reduce(ReduceOp::Sum, b.gather(c[0], at)));
+                                 b.reduce(ReduceOp::Sum, g));
             if (use_iv) v = add(b, v, b.cast(CastOp::ToF64, i));
             return std::vector<ValueId>{b.insert(c[0], {i32(b, 14)}, v)};
           });
       b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, r[0])));
     });
   };
-  const std::vector<std::vector<double>> pts{{0.1, -0.2, 0.3, 0.05, 0.4, -0.1,
-                                              0.2, 0.0, 0.15, -0.3, 0.25, 0.1,
-                                              -0.05, 0.2, 0.7}};
-  const Prog before = make(1, 14, 13, false);
-  Prog p = before;
-  const PassStats st =
-      run_stanlir_passes(p.m, p.fn, mode_options(FpMode::Strict));
-  expect_count("idempotent loop collapsed", st.loops_collapsed, 1);
-  expect_count("no For left", count(p, OpKind::For), 0);
-  check_parity("collapse", before, p, pts);
-  // Negative: a trip reads the written position, the iv, or runs no trip.
-  for (const auto& [what, prog] :
-       {std::make_pair("reads the written element", make(1, 14, 14, false)),
-        std::make_pair("reads the induction variable",
-                       make(1, 14, 13, true))}) {
-    Prog q = prog;
-    run_stanlir_passes(q.m, q.fn, mode_options(FpMode::Strict));
-    expect_count(std::string(what) + ": loop kept", count(q, OpKind::For), 1);
-    check_parity(what, prog, q, pts);
+  std::vector<double> x{0.1,  -0.2, 0.3,  0.05, 0.4,   -0.1, 0.2, 0.0,
+                        0.15, -0.3, 0.25, 0.1,  -0.05, 0.2,  0.7};
+  const std::vector<std::vector<double>> pts{x};
+  const Prog before = make(1, 14, 13, false, false);
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    Prog p = before;
+    const PassStats st = run_stanlir_passes(p.m, p.fn, mode_options(mode));
+    expect_count("idempotent loop collapsed", st.loops_collapsed, 1);
+    expect_count("no For left", count(p, OpKind::For), 0);
+    // Equal as numbers; a zero component may differ in sign (see the pass).
+    check_parity("collapse", before, p, pts);
   }
-  const Prog none = make(3, 2, 13, false);
+  // Strict keeps the loop: the sign of a zero gradient component is
+  // visible through the gradient.
+  Prog s = before;
+  const PassStats ss =
+      run_stanlir_passes(s.m, s.fn, mode_options(FpMode::Strict));
+  expect_count("strict keeps the loop", ss.loops_collapsed, 0);
+  expect_count("strict For", count(s, OpKind::For), 1);
+  // Negative: a trip reads the written position or the induction variable;
+  // an active op whose partial can be infinite (sqrt at 0: the dropped
+  // trips' 0 * inf is the loop's NaN adjoint); no trip at all.
+  std::vector<double> zero = x;
+  zero[7] = 0.0;
+  for (const auto& [what, prog] :
+       {std::make_pair("reads the written element",
+                       make(1, 14, 14, false, false)),
+        std::make_pair("reads the induction variable",
+                       make(1, 14, 13, true, false)),
+        std::make_pair("sqrt partial", make(1, 14, 13, false, true))}) {
+    Prog q = prog;
+    run_stanlir_passes(q.m, q.fn, mode_options(FpMode::Default));
+    expect_count(std::string(what) + ": loop kept", count(q, OpKind::For), 1);
+    check_parity(what, prog, q, {x, zero});
+  }
+  const Prog none = make(3, 2, 13, false, false);
   Prog z = none;
-  run_stanlir_passes(z.m, z.fn, mode_options(FpMode::Strict));
+  run_stanlir_passes(z.m, z.fn, mode_options(FpMode::Default));
   check_parity("zero-trip loop", none, z, pts);
 }
+
 
 // ---------------------------------------------------------------------------
 // Vectorizing simple loops for the interpreter
