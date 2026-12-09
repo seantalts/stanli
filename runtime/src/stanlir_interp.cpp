@@ -828,6 +828,10 @@ struct Skips {
   const uint8_t* skip = nullptr;
   size_t n = 0;
   const double* data = nullptr;
+  // Per value: the Const or Arg op whose source generated code reads the
+  // value from (Prefill), or -1.
+  const int32_t* source = nullptr;
+  size_t n_source = 0;
 };
 
 // The state of a block loop (exec_block_for): the bank offset of each
@@ -959,6 +963,21 @@ class ExecT {
     if constexpr (kBlk)
       if (blk_->lane < 0 && blk_->coff[v.v] >= 0) return blk_->n;
     return m_.types[v.v].size();
+  }
+  // A kernel's operand. Generated code reads a value that the runner fills
+  // once from the pool or the data in place, and a kernel's result can
+  // depend on its operand's address (Accelerate's transposed DGEMV rounds
+  // differently by the matrix address modulo 256 bytes), so kernels get
+  // the address that generated code passes.
+  double* K(ValueId v) const {
+    if constexpr (kBlk)
+      if (blk_->voff[v.v] >= 0) return V(v);
+    if (v.v < skips_.n_source && skips_.source[v.v] >= 0) {
+      const Op& op = m_.ops[(size_t)skips_.source[v.v]];
+      const double* base = op.kind == OpKind::Const ? f_.pool : f_.data;
+      if (base) return const_cast<double*>(base + op.aux);
+    }
+    return V(v);
   }
   ValueId in(const Op& op, int k) const { return m_.in(op, k); }
   ValueId out(const Op& op, int k = 0) const { return m_.out(op, k); }
@@ -1537,7 +1556,7 @@ int32_t ExecT<kBlk>::exec_kernel(const Op& op) {
   if (!backward) {
     const int n = op.n_in;
     if (n > 6) throw std::logic_error("StanLIR: a kernel takes at most 6");
-    for (int k = 0; k < n; ++k) ctx.in[k] = Desc{V(in(op, k)), L(in(op, k))};
+    for (int k = 0; k < n; ++k) ctx.in[k] = Desc{K(in(op, k)), L(in(op, k))};
     ctx.n_in = n;
     ctx.out = Desc{V(out(op, 0)), L(out(op, 0))};
     ctx.out2 =
@@ -1580,7 +1599,7 @@ int32_t ExecT<kBlk>::exec_kernel(const Op& op) {
   const int k_out = (op.n_in - 2 * n) / 2;
   for (int k = 0; k < n; ++k) {
     const ValueId orig = in(op, k), val = in(op, n + k);
-    ctx.in[k] = Desc{V(val), L(val)};
+    ctx.in[k] = Desc{K(val), L(val)};
     const bool receives = has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
     ctx.in_adj[k] = Desc{receives ? adj_target(orig) : nullptr, L(orig)};
   }
@@ -2704,7 +2723,8 @@ struct InterpRunner::Prefill {
     int64_t len;
     uint32_t src;
   };
-  std::vector<uint8_t> skip;  // per op, as Skips::skip
+  std::vector<uint8_t> skip;    // per op, as Skips::skip
+  std::vector<int32_t> source;  // per value, as Skips::source
   std::vector<Fill> args;
   // The module's data while it is bound and the Args' slots hold it; null
   // otherwise.
@@ -2867,6 +2887,14 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
       else
         skip[oi] = 0;  // outside the module's data: the op copies
     }
+    // Generated code reads values of two or more elements in place.
+    for (size_t oi = 0; oi < skip.size(); ++oi) {
+      if (!skip[oi]) continue;
+      const ValueId y = m.out(m.ops[oi], 0);
+      if (m.types[y.v].size() < 2) continue;
+      if (prefill_->source.empty()) prefill_->source.assign(m.types.size(), -1);
+      prefill_->source[y.v] = (int32_t)oi;
+    }
     prefill_->skip = std::move(skip);
     fill_args();
   }
@@ -2986,6 +3014,8 @@ void InterpRunner::run_or_throw(uint32_t fn) {
     skips.skip = prefill_->skip.data();
     skips.n = prefill_->skip.size();
     skips.data = prefill_->data;
+    skips.source = prefill_->source.data();
+    skips.n_source = prefill_->source.size();
   }
   const JitRunner* code =
       values_jit_ && fn == lp_fn_ ? values_jit_.get() : jit_.get();
