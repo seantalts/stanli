@@ -34,12 +34,14 @@
 // share one cell; the reverse sweep zeroes it where one version's adjoint
 // ends and the next one's begins, and a transfer between versions in one
 // cell is skipped.
+#include <stanli/message_sink.hpp>
 #include <stanli/stanlir.hpp>
 
 // dens::density_bwd, whose summed pullback gen_kernel can emit inline.
 #include "../kernels/densities_impl.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -969,9 +971,13 @@ uint32_t storage_root(const Module& m, uint32_t v) {
 }
 }  // namespace
 
-bool strict_math() {
+void note_strict_env_ignored() {
+  static std::atomic<bool> said{false};
   const char* v = std::getenv("STANLI_STRICT");
-  return v && *v && std::strcmp(v, "0") != 0;
+  if (!v || !*v || std::strcmp(v, "0") == 0 || said.exchange(true)) return;
+  emit_message(
+      "stanli: STANLI_STRICT is ignored: the strict numeric tier was "
+      "removed, and every result is held to the true value (TESTING.md)");
 }
 
 void contract_fma(Module& m) {
@@ -2618,7 +2624,8 @@ AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
     run_cleanup_passes(m, fn_idx);
   else
     compute_activity(m, fn_idx);
-  if (opt.contract_fma && !strict_math()) contract_fma(m);
+  note_strict_env_ignored();
+  if (opt.contract_fma) contract_fma(m);
   ReverseAd ad(m, fn_idx, opt);
   return ad.run();
 }

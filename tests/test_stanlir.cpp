@@ -7,6 +7,7 @@
 
 #include <stanli/density_layout.hpp>
 #include <stanli/kernel_types.hpp>
+#include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
@@ -675,7 +676,9 @@ void test_expm1_pullback_reads_x() {
 //   y = th; three trips of { y = y*a + d; y = y - a*d; y = a*y - d }
 //   target += y
 // The plain and Fwd functions fuse the same three pairs, so a values-only
-// forward gives the gradient's bits. STANLI_STRICT=1 fuses none.
+// forward gives the gradient's bits. STANLI_STRICT, which selected a tier
+// without contraction, is ignored: the same bits, and one notice on the
+// message sink however many programs are built.
 void test_fma_contraction() {
   const auto build = [] {
     return make([&](Builder& b) {
@@ -728,19 +731,28 @@ void test_fma_contraction() {
 #else
   const bool fuse = false;
 #endif
-  for (bool strict : {false, true}) {
-    if (strict)
-      test_setenv("STANLI_STRICT", "1");
+  // The notice comes once per process, so an STANLI_STRICT already set
+  // when the suite started may have used it up.
+  const bool ambient = std::getenv("STANLI_STRICT") != nullptr;
+  std::vector<std::string> notes;
+  set_message_sink([&](const char* text, std::size_t len) {
+    notes.emplace_back(text, len);
+  });
+  double lp_unset = 0;
+  std::vector<double> g_unset;
+  for (const char* env : {(const char*)nullptr, "1", "1"}) {
+    if (env)
+      test_setenv("STANLI_STRICT", env);
     else
       test_unsetenv("STANLI_STRICT");
     const auto M = build();
-    const std::string at = strict ? "strict fma " : "fma ";
-    const int want = strict ? 0 : 3;
-    expect_eq(at + "plain count", fmas(*M, M->lp), want);
-    expect_eq(at + "Fwd count", fmas(*M, M->ad.fwd_fn), want);
+    const std::string at =
+        std::string("fma ") + (env ? "STANLI_STRICT=1 " : "");
+    expect_eq(at + "plain count", fmas(*M, M->lp), 3);
+    expect_eq(at + "Fwd count", fmas(*M, M->ad.fwd_fn), 3);
     auto r = runner(*M);
     double g_want[3];
-    const double lp_want = reference(fuse && !strict, g_want);
+    const double lp_want = reference(fuse, g_want);
     double lp = 0;
     const std::vector<double> g = gradient(*r, x, &lp);
     expect_ulp(at + "lp", lp, lp_want, 0);
@@ -749,8 +761,19 @@ void test_fma_contraction() {
       expect_close(at + "grad[" + std::to_string(k) + "]", g[k], g_want[k],
                    1e-13);
     check_fd(at + "fd", *r, x);
+    if (!env) {
+      lp_unset = lp;
+      g_unset = g;
+    } else {
+      expect_true(at + "same bits as unset", lp == lp_unset && g == g_unset);
+    }
   }
   test_unsetenv("STANLI_STRICT");
+  set_message_sink(nullptr);
+  int strict_notes = 0;
+  for (const std::string& n : notes)
+    strict_notes += n.find("STANLI_STRICT") != std::string::npos;
+  if (!ambient) expect_eq("one STANLI_STRICT notice", strict_notes, 1);
 }
 
 void test_select_negative_zero() {

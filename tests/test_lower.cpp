@@ -961,7 +961,7 @@ static void test_udf_packed_branch() {
   lp.grad();
   // The gradient sums 64 terms per parameter. The var loop adds them in
   // CmdStan's observation order, so it is the reference. a is within the
-  // project's 2 ULP. b is held to the strict tier's 10 ULP of CmdStan: it
+  // project's 2 ULP. b is held to 10 ULP: it
   // measured 6 ULP from the var loop, a difference in rounding that was not
   // traced to one op. A 60-digit mpmath evaluation at (a0, b0) gives
   // 351.17603325812319 and 50.908421919336608; the var loop is 14.8 and
@@ -2467,17 +2467,10 @@ int main() {
   }
 
   // For loops unroll: scalar-loop normal model vs per-term var reference.
-  // The strict tier keeps Stan's order, so it is held bitwise. The default
-  // tier vectorizes the loop, which sums the adjoint of mu, a scalar that
-  // every trip reads, in another grouping (pass_vectorize_for_interp), so
-  // the gradient is held to the project's ULP budget there.
-  const char* const strict_env = std::getenv("STANLI_STRICT");
-  const std::string strict_saved = strict_env ? strict_env : "";
-  for (const bool strict : {true, false}) {
-    if (strict)
-      test_setenv("STANLI_STRICT", "1", 1);
-    else
-      test_unsetenv("STANLI_STRICT");
+  // The program vectorizes the loop, which sums the adjoint of mu, a scalar
+  // that every trip reads, in another grouping (pass_vectorize_for_interp),
+  // so the gradient is held to the project's ULP budget.
+  {
     DataMap d;
     d.set_int("N", 3);
     d.set_real_array("y", {1.0, 2.0, 3.0});
@@ -2485,10 +2478,6 @@ int main() {
     Executor lex(std::move(lm.program));
     lex.params_data()[0] = 0.4;
     double g = 0, lp = lex.gradient(&g);
-    if (strict_env)
-      test_setenv("STANLI_STRICT", strict_saved.c_str(), 1);
-    else
-      test_unsetenv("STANLI_STRICT");
 
     using stan::math::var;
     var mu = 0.4;
@@ -2497,12 +2486,8 @@ int main() {
     for (int n = 0; n < 3; ++n)
       acc = acc + stan::math::normal_lpdf<true>(yv[n], mu, 1.0);
     acc.grad();
-    const std::string tier = strict ? " strict" : " default";
-    expect_eq("loopy lp" + tier, lp, acc.val());
-    if (strict)
-      expect_eq("loopy dmu" + tier, g, mu.adj());
-    else
-      expect_ulp("loopy dmu" + tier, g, mu.adj());
+    expect_eq("loopy lp", lp, acc.val());
+    expect_ulp("loopy dmu", g, mu.adj());
     stan::math::recover_memory();
   }
 

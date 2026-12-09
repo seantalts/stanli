@@ -132,9 +132,9 @@ struct FuseGlmOptions {
   FusedGlmForm form = FusedGlmForm::Kernel;
 };
 
-// The options the environment selects: STANLI_DISABLE_FUSED_GLM=1 (a
-// developer switch) and STANLI_STRICT=1 (read in every build) turn the pass
-// off; STANLI_FUSED_GLM_DIAG=1 (a developer switch) prints each site.
+// The options the environment selects: STANLI_DISABLE_FUSED_GLM=1 turns
+// this pass and pass_fuse_categorical_glm off; STANLI_FUSED_GLM_DIAG=1
+// prints each site. Both are developer switches.
 FuseGlmOptions fuse_glm_options_from_env();
 
 // ---- the StanLIR form ------------------------------------------------------

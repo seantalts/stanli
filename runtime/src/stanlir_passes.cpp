@@ -6837,10 +6837,8 @@ bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out) {
 }
 
 void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats) {
-  // Called without PassOptions (the whole-model lowering, after GLM fusion):
-  // the mode that STANLI_STRICT selects, and Default otherwise.
-  vectorize_for_interp(m, fn_idx,
-                       strict_math() ? FpMode::Strict : FpMode::Default, stats);
+  // Called without PassOptions (the whole-model lowering, after GLM fusion).
+  vectorize_for_interp(m, fn_idx, FpMode::Default, stats);
 }
 
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
