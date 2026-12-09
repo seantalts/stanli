@@ -1057,7 +1057,6 @@ fn build(
             lazy_plans: Default::default(),
             light_depth: 0,
             light_base: 0,
-            site_uses: Vec::new(),
             chunks,
             facts,
             local_slots: Default::default(),
@@ -1105,6 +1104,9 @@ fn build(
             l.o.n_vals,
             b"StanLIR: the frame has fewer value slots than the module",
         );
+        if matches!(body, FnBody::Whole) {
+            l.fill_ctxs(fi)?;
+        }
         if l.uses_adj {
             l.check_frame(
                 f.n_adj,
@@ -1226,6 +1228,11 @@ struct SlotFacts {
     /// (`Sp::Pool`) or the data (`Sp::Data`) at the given offset, instead
     /// of from `vals` (see `sources`).
     sources: HashMap<u32, (Sp, i64)>,
+    /// Per op, the index of its own KernelCtx among the frame's contexts
+    /// after the per-site ones: CallKernel and Rng ops count from 0 in op
+    /// order, as the runtime lays them out (`IrFrame::ctxs`).
+    op_ctx: Vec<u32>,
+    n_op_ctxs: u32,
 }
 
 /// The outputs of Const and Arg ops whose `vals` slots hold a copy of the
@@ -1370,10 +1377,20 @@ fn slot_facts(m: &Module) -> SlotFacts {
             *in_slot.entry(t.off).or_default() += 1;
         }
     }
+    let mut op_ctx = vec![NONE; m.ops.len()];
+    let mut n_op_ctxs = 0;
+    for (k, o) in m.ops.iter().enumerate() {
+        if o.kind == op::CALL_KERNEL || o.kind == op::RNG {
+            op_ctx[k] = n_op_ctxs;
+            n_op_ctxs += 1;
+        }
+    }
     SlotFacts {
         escapes: w.escapes,
         in_slot,
         sources: sources(m),
+        op_ctx,
+        n_op_ctxs,
     }
 }
 
@@ -1851,27 +1868,28 @@ struct Scope {
     marked: Vec<i64>,
 }
 
-/// The KernelCtx fields that the calls of one kernel site set (see
-/// `Lower::kernel_call`).
-#[derive(Clone, Copy, Default)]
-struct SiteUse {
-    /// in[0, n_in) and in_adj[0, n_in_adj).
-    n_in: usize,
-    n_in_adj: usize,
-    out2: bool,
-    /// out_adj_vec and out_adj.
-    out_adj: bool,
-    out2_adj: bool,
+/// What `ctx_fill` stored: the operand descriptors, and per input whether
+/// it receives an adjoint.
+#[derive(Default)]
+struct CtxShape {
+    ins: Vec<(Value, i64)>,
+    in_adj: Vec<(Value, i64)>,
+    adj_live: Vec<bool>,
 }
 
-impl SiteUse {
-    const ALL: SiteUse = SiteUse {
-        n_in: 6,
-        n_in_adj: 6,
-        out2: true,
-        out_adj: true,
-        out2_adj: true,
-    };
+/// A backward kernel call's input count n and output count k: its operands
+/// are the original inputs (n), their primals (n), the original outputs (k)
+/// and their primals (k), with n = law.
+fn kernel_arity(oi: u32, o: &Op) -> Result<(usize, usize), Fail> {
+    let n = o.law as usize;
+    if n > 6 {
+        return bad(oi, o, "a kernel takes at most 6 inputs");
+    }
+    let rest = (o.n_in as usize).checked_sub(2 * n).unwrap_or(1);
+    if !rest.is_multiple_of(2) || rest < 2 {
+        return bad(oi, o, "backward operands are not 2n + 2k");
+    }
+    Ok((n, rest / 2))
 }
 
 /// An element index, constant or computed.
@@ -1952,8 +1970,6 @@ struct Lower<'a, 'b> {
     op_insts: Option<Vec<usize>>,
     /// The address of the code buffer, the second argument.
     code_base: Value,
-    /// Per kernel site, the context fields that its calls set.
-    site_uses: Vec<SiteUse>,
 }
 
 type Body<'c, 'a, 'b> = dyn FnMut(&mut Lower<'a, 'b>, Ix) -> Result<(), Fail> + 'c;
@@ -4625,18 +4641,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         if density_pullback(o) {
             return self.density_backward(oi, o);
         }
-        if let Some(site) = self.m.sites.get(o.aux as usize) {
-            if o.sub == CALL_FORWARD && site.scratch_len == 0 && site.dyn_lengths == 0 {
-                match site.opcode {
-                    SITE_TABLE_READ if o.n_in == 1 && o.n_out == 1 => {
-                        return self.table_read(oi, o);
-                    }
-                    SITE_LOOP_BOUNDS if o.n_in == 2 && o.n_out == 2 => {
-                        return self.loop_bounds(oi, o);
-                    }
-                    _ => {}
-                }
-            }
+        if !self.calls_kernel(o) {
+            return if o.n_in == 1 {
+                self.table_read(oi, o)
+            } else {
+                self.loop_bounds(oi, o)
+            };
         }
         self.kernel_call(oi, o)
     }
@@ -4738,43 +4748,6 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         Ok(())
-    }
-
-    /// The KernelCtx fields that some call of site `k` sets (see
-    /// `kernel_call`), found over the whole module on first need.
-    fn site_use(&mut self, k: usize) -> SiteUse {
-        if self.site_uses.is_empty() {
-            let m = self.m;
-            let mut uses = vec![SiteUse::default(); m.sites.len()];
-            for o in &m.ops {
-                if (o.kind != op::CALL_KERNEL && o.kind != op::RNG) || density_pullback(o) {
-                    continue;
-                }
-                let Some(u) = uses.get_mut(o.aux as usize) else {
-                    continue;
-                };
-                let backward = o.kind == op::CALL_KERNEL
-                    && (o.sub == CALL_BACKWARD_POP || o.sub == CALL_BACKWARD_READ);
-                if !backward {
-                    u.n_in = u.n_in.max(o.n_in as usize);
-                    u.out2 |= o.n_out > 1;
-                } else {
-                    let n = o.law as usize;
-                    let k_out = (o.n_in as usize).saturating_sub(2 * n) / 2;
-                    u.n_in = u.n_in.max(n);
-                    u.n_in_adj = u.n_in_adj.max(n);
-                    u.out_adj = true;
-                    u.out2 |= k_out > 1;
-                    u.out2_adj |= k_out > 1;
-                }
-            }
-            for u in &mut uses {
-                u.n_in = u.n_in.min(6);
-                u.n_in_adj = u.n_in_adj.min(6);
-            }
-            self.site_uses = uses;
-        }
-        self.site_uses.get(k).copied().unwrap_or(SiteUse::ALL)
     }
 
     /// The scratch block of `len` doubles that a forward left on the f64
@@ -4884,39 +4857,32 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(())
     }
 
-    fn kernel_call(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
-        let site_ix = o.aux as usize;
-        let Some(site) = self.m.sites.get(site_ix) else {
-            return bad(oi, o, format!("kernel site {site_ix} does not exist"));
-        };
-        let (variant, unit_seed, len) = (site.variant, site.unit_seed, site.scratch_len);
-        let (stateful, adjoint_mask) = (site.stateful, site.adjoint_mask);
-        let (dyn_lengths, dyn_extent_in, dyn_capacity) =
-            (site.dyn_lengths, site.dyn_extent_in, site.dyn_capacity);
-        let call = o.sub;
-        if call > CALL_BACKWARD_READ {
-            return bad(oi, o, format!("unknown kernel call {call}"));
-        }
-        let backward = call == CALL_BACKWARD_POP || call == CALL_BACKWARD_READ;
+    /// The KernelCtx of kernel-call op `oi`: every CallKernel and Rng op
+    /// has one of its own, after the frame's per-site contexts
+    /// (`SlotFacts::op_ctx`).
+    fn op_ctx(&mut self, oi: u32) -> Value {
+        let k = self.m.sites.len() as i64 + self.facts.op_ctx[oi as usize] as i64;
+        let ctxs = self.field(self.o.ctxs);
+        self.b.ins().iadd_imm_s(ctxs, k * self.o.ctx_size as i64)
+    }
+
+    /// Stores the fields of `ctx` that kernel call `o` sets and that stay
+    /// the same from call to call: the variant, the state, and the
+    /// descriptors of the operands and their adjoints, which address
+    /// `vals`, `adj`, the data or the pool at fixed offsets. The other
+    /// fields keep the zeros of a fresh KernelCtx.
+    fn ctx_fill(&mut self, oi: u32, o: &Op, ctx: Value) -> Result<CtxShape, Fail> {
         let o_ = self.o;
-        // KernelCtx& ctx = frame.ctxs[site]. The interpreter resets it to
-        // KernelCtx{} and sets the fields that its call names. Generated code
-        // stores, of the fields that the frame offsets name, those that some
-        // call of this site sets (`site_use`): with this call's value, or
-        // the reset value when this call leaves the field unset. A field that
-        // no call of the site sets keeps its reset value. idata, n_idata and
-        // udata are site constants that the runtime installs in ctxs[site]
-        // once (SLR1 does not carry udata).
-        let u = self.site_use(site_ix);
-        let ctxs = self.field(o_.ctxs);
-        let ctx = self
-            .b
-            .ins()
-            .iadd_imm_s(ctxs, site_ix as i64 * o_.ctx_size as i64);
+        let site = &self.m.sites[o.aux as usize];
+        let (variant, unit_seed) = (site.variant, site.unit_seed);
+        let (stateful, adjoint_mask) = (site.stateful, site.adjoint_mask);
+        let backward = o.sub == CALL_BACKWARD_POP || o.sub == CALL_BACKWARD_READ;
         let v8 = self.b.ins().iconst(types::I8, variant as i64);
         self.b.ins().store(mem(), v8, ctx, o_.ctx_variant as i32);
-        let u8v = self.b.ins().iconst(types::I8, (unit_seed != 0) as i64);
-        self.b.ins().store(mem(), u8v, ctx, o_.ctx_unit_seed as i32);
+        if unit_seed != 0 {
+            let one = self.b.ins().iconst(types::I8, 1);
+            self.b.ins().store(mem(), one, ctx, o_.ctx_unit_seed as i32);
+        }
         let es = self.field(o_.eval_state);
         self.b.ins().store(mem(), es, ctx, o_.ctx_eval_state as i32);
         if stateful {
@@ -4928,19 +4894,15 @@ impl<'a, 'b> Lower<'a, 'b> {
             let null = self.iconst(0);
             self.b.ins().brif(states, have, &[], done, &[null.into()]);
             self.b.switch_to_block(have);
-            let at = self.b.ins().iadd_imm_s(states, site_ix as i64 * 8);
+            let at = self.b.ins().iadd_imm_s(states, o.aux as i64 * 8);
             let st = self.b.ins().load(PTR, mem(), at, 0);
             self.b.ins().jump(done, &[st.into()]);
             self.b.switch_to_block(done);
             let st = self.b.block_params(done)[0];
             self.b.ins().store(mem(), st, ctx, o_.ctx_state as i32);
         }
-        let null = self.iconst(0);
-        let fzero = self.fconst(0.0);
-        let mut ins: Vec<(Value, i64)> = Vec::new();
-        let mut in_adj: Vec<(Value, i64)> = Vec::new();
-        let mut adj_live: Vec<bool> = Vec::new();
-        let (out, out2, out_adj_vec, out_adj, out2_adj);
+        let mut shape = CtxShape::default();
+        let (out, out2);
         if !backward {
             let n = o.n_in as usize;
             if n > 6 {
@@ -4951,34 +4913,16 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             for k in 0..n {
                 let v = self.m.input(o, k);
-                ins.push((self.vptr(v), self.len(v)));
+                shape.ins.push((self.vptr(v), self.len(v)));
             }
-            let y = self.m.output(o, 0);
-            out = (self.vptr(y), self.len(y));
-            out2 = if o.n_out > 1 {
-                let y2 = self.m.output(o, 1);
-                (self.vptr(y2), self.len(y2))
-            } else {
-                (null, 0)
-            };
-            out_adj_vec = (null, 0);
-            out_adj = fzero;
-            out2_adj = fzero;
+            out = self.m.output(o, 0);
+            out2 = (o.n_out > 1).then(|| self.m.output(o, 1));
         } else {
-            // orig inputs (n), primal inputs (n), orig outputs (k), primal
-            // outputs (k), with n = law.
-            let n = o.law as usize;
-            if n > 6 {
-                return bad(oi, o, "a kernel takes at most 6 inputs");
-            }
-            let rest = (o.n_in as usize).checked_sub(2 * n).unwrap_or(1);
-            if !rest.is_multiple_of(2) || rest < 2 {
-                return bad(oi, o, "backward operands are not 2n + 2k");
-            }
-            let k_out = rest / 2;
+            let (n, k_out) = kernel_arity(oi, o)?;
+            let null = self.iconst(0);
             for k in 0..n {
                 let (orig, val) = (self.m.input(o, k), self.m.input(o, n + k));
-                ins.push((self.vptr(val), self.len(val)));
+                shape.ins.push((self.vptr(val), self.len(val)));
                 // Only the inputs in the site's adjoint mask receive one.
                 let live = self.has_cell(orig) && (adjoint_mask >> k) & 1 != 0;
                 let p = if live {
@@ -4986,70 +4930,174 @@ impl<'a, 'b> Lower<'a, 'b> {
                 } else {
                     null
                 };
-                in_adj.push((p, self.len(orig)));
-                adj_live.push(live);
+                shape.in_adj.push((p, self.len(orig)));
+                shape.adj_live.push(live);
             }
-            let (out0, val0) = (self.m.input(o, 2 * n), self.m.input(o, 2 * n + k_out));
-            out = (self.vptr(val0), self.len(val0));
-            if self.has_cell(out0) {
-                let c = self.cell(oi, o, out0)?;
-                let p = self.b.ins().iadd_imm_s(c.base, c.off * 8);
-                out_adj_vec = (p, self.len(out0));
-                // The interpreter passes 0 for an empty output, whose
-                // cell has no first element.
-                out_adj = if self.len(out0) > 0 {
-                    self.ld(c, Ix::C(0))
-                } else {
-                    fzero
-                };
+            let out0 = self.m.input(o, 2 * n);
+            out = self.m.input(o, 2 * n + k_out);
+            out2 = (k_out > 1).then(|| self.m.input(o, 2 * n + k_out + 1));
+            let p = if self.has_cell(out0) {
+                self.cell_ptr(oi, o, out0)?
             } else {
-                out_adj_vec = (null, self.len(out0));
-                out_adj = fzero;
-            }
-            if k_out > 1 {
-                let (out1, val1) = (
-                    self.m.input(o, 2 * n + 1),
-                    self.m.input(o, 2 * n + k_out + 1),
-                );
-                out2 = (self.vptr(val1), self.len(val1));
-                out2_adj = if self.has_cell(out1) && self.len(out1) > 0 {
-                    let c = self.cell(oi, o, out1)?;
-                    self.ld(c, Ix::C(0))
-                } else {
-                    fzero
-                };
-            } else {
-                out2 = (null, 0);
-                out2_adj = fzero;
-            }
+                null
+            };
+            self.desc(ctx, o_.ctx_out_adj_vec, p, self.len(out0));
         }
-        for k in 0..u.n_in.max(ins.len()) {
-            let (p, n) = ins.get(k).copied().unwrap_or((null, 0));
+        for (k, &(p, n)) in shape.ins.iter().enumerate() {
             self.desc(ctx, o_.ctx_in + 16 * k as u32, p, n);
         }
-        for k in 0..u.n_in_adj.max(in_adj.len()) {
-            let (p, n) = in_adj.get(k).copied().unwrap_or((null, 0));
+        for (k, &(p, n)) in shape.in_adj.iter().enumerate() {
             self.desc(ctx, o_.ctx_in_adj + 16 * k as u32, p, n);
         }
-        let n_in = self.b.ins().iconst(I32, ins.len() as i64);
+        let n_in = self.b.ins().iconst(I32, shape.ins.len() as i64);
         self.b.ins().store(mem(), n_in, ctx, o_.ctx_n_in as i32);
-        self.desc(ctx, o_.ctx_out, out.0, out.1);
-        if u.out2 {
-            self.desc(ctx, o_.ctx_out2, out2.0, out2.1);
+        let p = self.vptr(out);
+        self.desc(ctx, o_.ctx_out, p, self.len(out));
+        if let Some(y) = out2 {
+            let p = self.vptr(y);
+            self.desc(ctx, o_.ctx_out2, p, self.len(y));
         }
-        if u.out_adj {
-            self.desc(ctx, o_.ctx_out_adj_vec, out_adj_vec.0, out_adj_vec.1);
+        Ok(shape)
+    }
+
+    /// The kernel calls of the function, each with a context of its own
+    /// whose call-invariant fields the entry stores once per frame.
+    fn filled_ops(&self) -> Vec<u32> {
+        fn walk(l: &Lower, r: u32, depth: u32, out: &mut Vec<u32>) {
+            let m = l.m;
+            if r as usize >= m.regions.len() || depth >= MAX_DEPTH {
+                return;
+            }
+            for &oi in &m.regions[r as usize].ops {
+                let o = m.ops[oi as usize];
+                // A builtin site falls back to `kernel_call`.
+                if (o.kind == op::CALL_KERNEL || o.kind == op::RNG)
+                    && !density_pullback(&o)
+                    && m.sites
+                        .get(o.aux as usize)
+                        .is_some_and(|s| s.dyn_lengths == 0)
+                {
+                    out.push(oi);
+                }
+                for k in 0..o.n_regions as usize {
+                    walk(l, m.region_of(&o, k), depth + 1, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, self.f.body, 0, &mut out);
+        out
+    }
+
+    /// Whether kernel-call op `o` reaches `kernel_call`, rather than the
+    /// inline pullback or a builtin site (`kernel`).
+    fn calls_kernel(&self, o: &Op) -> bool {
+        if density_pullback(o) {
+            return false;
+        }
+        let Some(site) = self.m.sites.get(o.aux as usize) else {
+            return true;
+        };
+        !(o.kind == op::CALL_KERNEL
+            && o.sub == CALL_FORWARD
+            && site.scratch_len == 0
+            && site.dyn_lengths == 0
+            && ((site.opcode == SITE_TABLE_READ && o.n_in == 1 && o.n_out == 1)
+                || (site.opcode == SITE_LOOP_BOUNDS && o.n_in == 2 && o.n_out == 2)))
+    }
+
+    /// Stores the call-invariant context fields of every kernel call of the
+    /// function, on the entry's first run in a frame (`IrFrame::ctx_bound`
+    /// bit `fi`; a function past bit 63 stores them on every run). The
+    /// runtime clears the bits when it changes an address that they hold.
+    fn fill_ctxs(&mut self, fi: u32) -> Result<(), Fail> {
+        let ops = self.filled_ops();
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let n = self.m.sites.len() as i64 + self.facts.n_op_ctxs as i64;
+        let o_ = self.o;
+        self.check_frame(
+            n,
+            o_.n_ctxs,
+            b"StanLIR: the frame has fewer kernel contexts than the module",
+        );
+        let after = self.b.create_block();
+        let bit = (fi < 64).then(|| 1i64 << fi);
+        if let Some(bit) = bit {
+            let fill = self.b.create_block();
+            let bound = self
+                .b
+                .ins()
+                .load(I64, mem(), self.frame, o_.ctx_bound as i32);
+            let set = self.b.ins().band_imm_s(bound, bit);
+            self.b.ins().brif(set, after, &[], fill, &[]);
+            self.b.switch_to_block(fill);
+        }
+        for oi in ops {
+            let o = self.m.ops[oi as usize];
+            let ctx = self.op_ctx(oi);
+            self.ctx_fill(oi, &o, ctx)?;
+        }
+        if let Some(bit) = bit {
+            let bound = self
+                .b
+                .ins()
+                .load(I64, mem(), self.frame, o_.ctx_bound as i32);
+            let set = self.b.ins().bor_imm_s(bound, bit);
             self.b
                 .ins()
-                .store(mem(), out_adj, ctx, o_.ctx_out_adj as i32);
+                .store(mem(), set, self.frame, o_.ctx_bound as i32);
         }
-        if u.out2_adj {
-            self.b
-                .ins()
-                .store(mem(), out2_adj, ctx, o_.ctx_out2_adj as i32);
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(after);
+        Ok(())
+    }
+
+    fn kernel_call(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
+        let site_ix = o.aux as usize;
+        let Some(site) = self.m.sites.get(site_ix) else {
+            return bad(oi, o, format!("kernel site {site_ix} does not exist"));
+        };
+        let len = site.scratch_len;
+        let (dyn_lengths, dyn_extent_in, dyn_capacity) =
+            (site.dyn_lengths, site.dyn_extent_in, site.dyn_capacity);
+        let call = o.sub;
+        if call > CALL_BACKWARD_READ {
+            return bad(oi, o, format!("unknown kernel call {call}"));
         }
-        // Every call of the site has the same scratch length, so ctx.scratch
-        // is set below or keeps its reset null.
+        let backward = call == CALL_BACKWARD_POP || call == CALL_BACKWARD_READ;
+        let o_ = self.o;
+        // The op's own KernelCtx (`op_ctx`). The entry stores the fields
+        // that stay the same from call to call once per frame
+        // (`fill_ctxs`). A dynamic-length call stores them on every call,
+        // because its callout rewrites the lengths. Every call stores what
+        // changes: the output adjoints and the scratch.
+        let ctx = self.op_ctx(oi);
+        let shape = if dyn_lengths != 0 {
+            self.ctx_fill(oi, o, ctx)?
+        } else {
+            CtxShape::default()
+        };
+        if backward {
+            let (n, k_out) = kernel_arity(oi, o)?;
+            let outs = [(2 * n, o_.ctx_out_adj), (2 * n + 1, o_.ctx_out2_adj)];
+            for &(at, field) in outs.iter().take(k_out.min(2)) {
+                let y = self.m.input(o, at);
+                // The interpreter passes 0 for an empty output, whose cell
+                // has no first element; the field keeps its zero then.
+                if self.has_cell(y) && self.len(y) > 0 {
+                    let c = self.cell(oi, o, y)?;
+                    let x = self.ld(c, Ix::C(0));
+                    self.b.ins().store(mem(), x, ctx, field as i32);
+                }
+            }
+        }
+        let CtxShape {
+            ins,
+            in_adj,
+            adj_live,
+        } = shape;
 
         // Scratch on the f64 tape.
         let mut saved = None;
