@@ -489,7 +489,13 @@ program, `STANLI_JIT_FORCE=1` compiles every program before its first run,
 instead of on the worker thread, and `STANLI_JIT_STATS=1` prints one line
 per compilation and a summary at exit. These four work in every build. A
 solver callback, and every program on Windows, compiles on the calling
-thread. `bench_grad` compiles on the calling thread too, except with
+thread. On Windows the JIT is opt-in, and a worker thread has no safe end
+yet: FreeLibrary (R's `dyn.unload`) runs the DLL's exit handlers under the
+loader lock, and a thread needs that lock to exit, so joining the worker
+there deadlocks. The known way out is a worker that holds a reference to
+its own DLL and ends with `FreeLibraryAndExitThread`; it is not built or
+tested yet. At process exit Windows ends the other threads first, so only
+unloading is the problem. `bench_grad` compiles on the calling thread too, except with
 `--prep`, so that its warm timings measure compiled code. The README of the crate lists where the
 generated code and the interpreter can differ.
 

@@ -237,9 +237,8 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
 // there is one thread to join at exit or unload and one owner to check
 // after a fork. The thread exists in the process that started it (`token`);
 // in a forked child that has the parent's worker, every compile runs inline
-// and the worker's lock and thread are never touched. Windows interprets
-// inline only: it has no fork, but a DLL that FreeLibrary unloads cannot
-// join a thread from its destructors.
+// and the worker's lock and thread are never touched. Windows compiles
+// inline (docs/hacking.md says why).
 struct JitWorker {
   explicit JitWorker(uint64_t t) : token(t) {}
   const uint64_t token;
