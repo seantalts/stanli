@@ -4,10 +4,13 @@
 // form and against central finite differences of the values-only function.
 // The callback cases compare their values bit for bit with Stan Math's
 // double overloads and their Jacobians with the analytic ones.
+#include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -1528,6 +1531,128 @@ void test_direct_and_mask() {
 
 // --- the runner seam
 
+// A gradient compiles the AD pair alone: the values-only function compiles
+// at its own first run, so a sampler that never calls it never pays for it.
+// Both give the interpreter's bits.
+void test_values_compile_lazily() {
+  if (!jit_available()) return;
+  test_setenv("STANLI_JIT_FORCE", "1");
+  test_setenv("STANLI_JIT_STATS", "1");
+  std::vector<std::string> compiles;
+  set_diagnostic_sink([&](const char* text, std::size_t len) {
+    const std::string line(text, len);
+    if (line.find(" compiled ops=") != std::string::npos)
+      compiles.push_back(line);
+  });
+  const auto prog = dot_program(true, 0x1);
+  const auto plain = dot_program(true, 0x1);
+  StanLirRunner jit(prog, true), interp(plain, false);
+  const double in[3] = {0.5, -1.25, 2.0};
+  const double seed = 1;
+  double d_jit = 0, d_interp = 0, g_jit[3], g_interp[3];
+  jit.forward(in, &d_jit);
+  jit.reverse(&seed, 0.0, g_jit);
+  interp.forward(in, &d_interp);
+  interp.reverse(&seed, 0.0, g_interp);
+  expect_eq("the gradient compiles once", (double)compiles.size(), 1.0);
+  expect_true("the gradient runs generated code",
+              jit.engine() == Engine::Native);
+  expect_true("gradient same bits",
+              d_jit == d_interp && g_jit[0] == g_interp[0] &&
+                  g_jit[1] == g_interp[1] && g_jit[2] == g_interp[2]);
+  double v_jit = 0, v_interp = 0;
+  jit.forward_values(in, &v_jit);
+  interp.forward_values(in, &v_interp);
+  expect_eq("the values function compiles at its first run",
+            (double)compiles.size(), 2.0);
+  expect_true("values same bits", v_jit == v_interp);
+  jit.forward_values(in, &v_jit);
+  jit.forward(in, &d_jit);
+  expect_eq("each compiles once", (double)compiles.size(), 2.0);
+  // A solver calls a callback's values and its Jacobian alike: one compile.
+  {
+    compiles.clear();
+    const FunDef f = oscillator();
+    const FunMap funs{{"osc", &f}};
+    std::vector<CallbackArg> args(1);
+    args[0].is_param = true;
+    args[0].len = 1;
+    const LowerResult cb = compile_ode_callback(f, funs, 2, args);
+    expect_true("oscillator lowers", cb.ok);
+    if (cb.ok) {
+      StanLirRunner r(cb.program, true);
+      const double in[3] = {0.25, -0.5, 1.5};
+      double out[2], jac[6];
+      r.forward_values(in, out);
+      r.callback_jacobian(in, out, jac);
+      expect_eq("a callback compiles one group", (double)compiles.size(), 1.0);
+    }
+  }
+  test_unsetenv("STANLI_JIT_FORCE");
+  // Under the default policy, a program with enough work per run compiles
+  // its main group at the first gradient, while the values group waits for
+  // a runner's second run: a sampler evaluates log_prob<double> once per
+  // chain while it initializes.
+  compiles.clear();
+  const auto heavy_program = [](bool gradient) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId y = b.param(Type::scalar());
+    const ValueId c = b.constant(0.999);
+    for (int k = 0; k < 2 * (int)kJitEagerWork; ++k)
+      y = b.binary(BinaryOp::Mul, y, c);
+    b.target_add(y);
+    b.set_results({});
+    auto p = make_program(m, fn, gradient, false);
+    p->ins = {LiveIn{"x", 1, true, true}};
+    return p;
+  };
+  auto heavy = heavy_program(true);
+  StanLirRunner h(heavy, true);
+  const double x = 1.5;
+  double gx = 0;
+  h.gradient(nullptr, &x, nullptr, &gx);
+  expect_eq("a heavy gradient compiles at once", (double)compiles.size(), 1.0);
+  // Several runners (chains) that each evaluate the values once, as a
+  // sampler's initialization does, compile nothing; a runner that
+  // evaluates them again compiles them, as a caller of log_density does.
+  StanLirRunner h2(heavy, true), h3(heavy, true);
+  h.forward_values(&x, nullptr);
+  h2.forward_values(&x, nullptr);
+  h3.forward_values(&x, nullptr);
+  expect_eq("values run once per runner do not compile",
+            (double)compiles.size(), 1.0);
+  h2.forward_values(&x, nullptr);
+  expect_eq("values compile at a runner's second run", (double)compiles.size(),
+            2.0);
+  const double v1 = h.forward_values(&x, nullptr);
+  const double v3 = h3.forward_values(&x, nullptr);
+  expect_true("runners share the values code",
+              compiles.size() == 2 && h.engine() == Engine::Native && v1 == v3);
+  // Runners made for one call each (a standalone function call) compile
+  // the values once the program has run them JitPolicy::min_runs times.
+  compiles.clear();
+  auto once = heavy_program(true);
+  const uint32_t min_runs = JitPolicy{}.min_runs;
+  for (uint32_t k = 1; k < min_runs; ++k)
+    StanLirRunner(once, true).forward_values(&x, nullptr);
+  expect_eq("single-call runners wait for min_runs runs",
+            (double)compiles.size(), 0.0);
+  StanLirRunner(once, true).forward_values(&x, nullptr);
+  expect_eq("single-call runners compile at min_runs runs",
+            (double)compiles.size(), 1.0);
+  // A program without a gradient runs its plain function alone, and
+  // compiles it as before: at the first run when the work is heavy.
+  compiles.clear();
+  StanLirRunner v(heavy_program(false), true);
+  v.forward_values(&x, nullptr);
+  expect_eq("a heavy values-only program compiles at once",
+            (double)compiles.size(), 1.0);
+  set_diagnostic_sink(nullptr);
+  test_unsetenv("STANLI_JIT_STATS");
+}
+
 void test_reentrant_runners() {
   // Two activations of one program interleave without sharing a frame, and
   // an exception in one leaves the other's tape intact.
@@ -1573,6 +1698,124 @@ void test_kernel_call() {
   for (int k = 0; k < 3; ++k) close("kernel call grad", g[k], 2 * v[k]);
 }
 
+// prod(v[k:j]) and log_sum_exp(v[k:4]) with a runtime k: one kernel call over
+// the range (KernelSite kDynamicRange), no masked full-length copy.
+//   for (j in 1:4) p = p + prod(v[k:j]);   l = log_sum_exp(v[k:4])
+// A range with j < k is empty: prod 1. k = 0 fails Stan's min check.
+void test_runtime_range_kernels() {
+  auto range = [](Expr lo, Expr hi) {
+    Expr ix;
+    ix.kind = Expr::IndexBetween;
+    ix.args = {std::move(lo), std::move(hi)};
+    return ix;
+  };
+  Stmt s = block(
+      {assign("p", lit_real(0)),
+       for_("j", lit_int(1), lit_int(4),
+            {assign("p", add(var("p"),
+                             fun("prod",
+                                 {index(var("v", kVec),
+                                        {range(var("k", kInt), var("j", kInt))},
+                                        kVec)})))}),
+       assign("l", fun("log_sum_exp",
+                       {index(var("v", kVec),
+                              {range(var("k", kInt), lit_int(4))}, kVec)}))});
+  std::map<std::string, OuterValue> ext{{"v", vector_in(4)},
+                                        {"k", int_in()},
+                                        {"p", scalar_in()},
+                                        {"l", scalar_in()}};
+  std::map<std::string, std::vector<double>> vals{
+      {"v", {0.5, 2.0, -1.5, 3.0}}, {"k", {2}}, {"p", {0}}, {"l", {0}}};
+  Island is = lower(s, ext, vals, {"p", "l"});
+  if (!lowered("runtime_range_kernels", is)) return;
+  const Module& m = *is.res.program->module;
+  int ranged_prod = 0, ranged_lse = 0;
+  for (const KernelSite& site : m.sites)
+    if (site.dyn_lengths & kDynamicRange) {
+      ranged_prod += site.opcode == OP_PROD_VEC;
+      ranged_lse += site.opcode == OP_LOG_SUM_EXP;
+      expect_true("ranged site reads its bounds",
+                  (site.primal_read_mask & 0x6u) == 0x6u);
+    }
+  // The j loop unrolls: one ranged prod per trip.
+  expect_eq("ranged prod sites", ranged_prod, 4);
+  expect_eq("ranged log_sum_exp sites", ranged_lse, 1);
+  int selects = 0;
+  for (const ir::Op& op : m.ops) selects += op.kind == OpKind::Select;
+  expect_true("no masked copy of the vector", selects == 0);
+  const Run r = run(is, is.inputs(), {1.0, 1.0});
+  // j = 1: empty (1); j = 2: 2; j = 3: 2 * -1.5; j = 4: 2 * -1.5 * 3.
+  close("ranged prod", r.out[0], 1 + 2 - 3 - 9);
+  close("ranged log_sum_exp", r.out[1],
+        std::log(std::exp(2.0) + std::exp(-1.5) + std::exp(3.0)));
+  check_fd("runtime_range_kernels", is, is.inputs(), {1.0, 1.0});
+  Island bad = is;
+  bad.values["k"] = {0};
+  expect_true("range min out of range",
+              throws<std::out_of_range>(
+                  [&] { run(bad, bad.inputs(), {1.0, 1.0}); }, "min"));
+  Island empty = is;
+  empty.values["k"] = {5};
+  const Run e = run(empty, empty.inputs(), {1.0, 1.0});
+  close("all prods empty", e.out[0], 4.0);
+  expect_true("empty log_sum_exp is -inf",
+              std::isinf(e.out[1]) && e.out[1] < 0);
+}
+
+// w = v; w[3:10] = u: a slice assignment writes its 8 cells with one
+// multi-index Insert that may update w in place, instead of gathering a new
+// 40-element container from w and u.
+void test_slice_assign_in_place() {
+  Stmt s =
+      block({decl("w", "SVector", {lit_int(40)}), assign("w", var("v", kVec)),
+             assign("w", var("u", kVec), {between(3, 10)}),
+             assign("a", fun("sum", {fun("exp", {var("w", kVec)}, kVec)}))});
+  std::map<std::string, OuterValue> ext{
+      {"v", vector_in(40)}, {"u", vector_in(8)}, {"a", scalar_in()}};
+  std::vector<double> v(40), u(8);
+  for (int k = 0; k < 40; ++k) v[(size_t)k] = 0.01 * k - 0.2;
+  for (int k = 0; k < 8; ++k) u[(size_t)k] = 0.5 - 0.1 * k;
+  Island is = lower(s, ext, {{"v", v}, {"u", u}, {"a", {0}}}, {"a"});
+  if (!lowered("slice_assign_in_place", is)) return;
+  const Module& m = *is.res.program->module;
+  int gathers = 0, concats = 0, multi = 0;
+  for (uint32_t oi = 0; oi < m.ops.size(); ++oi) {
+    const ir::Op& op = m.ops[oi];
+    gathers += op.kind == OpKind::Gather;
+    concats += op.kind == OpKind::Concat;
+    multi += op.kind == OpKind::Insert && op.n_in == 3 &&
+             m.type(m.in(op, 1)).rank >= 1;
+  }
+  expect_eq("no gather rebuild", gathers, 0);
+  expect_eq("no concat rebuild", concats, 0);
+  expect_eq("one multi-index insert", multi, 1);
+  double want = 0;
+  for (int k = 0; k < 40; ++k)
+    want += std::exp(k >= 2 && k < 10 ? u[(size_t)(k - 2)] : v[(size_t)k]);
+  const Run r = run(is, is.inputs(), {1.0});
+  close("slice assign value", r.out[0], want);
+  check_fd("slice_assign_in_place", is, is.inputs(), {1.0});
+  // A slice of more than half the container keeps the one gather, which
+  // copies it once instead of copying and then writing most of it again.
+  Stmt big =
+      block({decl("w", "SVector", {lit_int(40)}), assign("w", var("v", kVec)),
+             assign("w", var("u", kVec), {between(3, 32)}),
+             assign("a", fun("sum", {fun("exp", {var("w", kVec)}, kVec)}))});
+  std::vector<double> u30(30);
+  for (int k = 0; k < 30; ++k) u30[(size_t)k] = 0.3 - 0.02 * k;
+  Island bis = lower(
+      big, {{"v", vector_in(40)}, {"u", vector_in(30)}, {"a", scalar_in()}},
+      {{"v", v}, {"u", u30}, {"a", {0}}}, {"a"});
+  if (!lowered("slice_assign_most", bis)) return;
+  int big_multi = 0;
+  for (const ir::Op& op : bis.res.program->module->ops)
+    big_multi +=
+        op.kind == OpKind::Insert && op.n_in == 3 &&
+        bis.res.program->module->type(bis.res.program->module->in(op, 1))
+                .rank >= 1;
+  expect_eq("most of the container: no multi-index insert", big_multi, 0);
+  check_fd("slice_assign_most", bis, bis.inputs(), {1.0});
+}
 }  // namespace
 
 // A whole model rolls its loops first. A loop whose rolled body refuses
@@ -1664,7 +1907,10 @@ int main() {
       {"callback_parity", test_callback_parity},
       {"direct_and_mask", test_direct_and_mask},
       {"reentrant_runners", test_reentrant_runners},
+      {"values_compile_lazily", test_values_compile_lazily},
       {"kernel_call", test_kernel_call},
+      {"runtime_range_kernels", test_runtime_range_kernels},
+      {"slice_assign_in_place", test_slice_assign_in_place},
   };
   for (const auto& c : cases) {
     const int before = failures;

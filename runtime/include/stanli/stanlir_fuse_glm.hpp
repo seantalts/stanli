@@ -11,11 +11,9 @@
 // family's terms, and the sums for the reverse pass in one blocked pass over
 // X, so the reverse pass never reads X again.
 //
-// Three other entry points share the description of a fused site:
-//   - build_fused_glm_stanlir_program writes the same computation as a
-//     StanLIR For loop, for the StanLIR interpreter and JIT;
-//   - vectorize_stanlir_loops turns elementwise StanLIR For loops into
-//     vector ops.
+// build_fused_glm_stanlir_program writes the same computation as a StanLIR
+// For loop, for the StanLIR interpreter and JIT. pass_fuse_categorical_glm
+// writes the rows of a rating scale model as categorical_logit_glm calls.
 #ifndef STANLI_STANLIR_FUSE_GLM_HPP
 #define STANLI_STANLIR_FUSE_GLM_HPP
 
@@ -182,8 +180,7 @@ struct FusedGlmSpec {
 std::shared_ptr<ir::StanLirProgram> build_fused_glm_stanlir_program(
     const FusedGlmSpec& spec);
 
-// The plain (pre-AD) module and function of the same program, for callers
-// that transform it further (vectorize_stanlir_loops) before running AD.
+// The plain (pre-AD) module and function of the same program.
 struct FusedGlmModule {
   std::shared_ptr<ir::Module> module;
   uint32_t fn = ir::kNone;
@@ -221,25 +218,31 @@ FusedGlmModule build_fused_glm_module(const FusedGlmSpec& spec);
 int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
                          const FuseGlmOptions& options);
 
-// ---- StanLIR loop vectorization --------------------------------------------
-struct VectorizeStats {
-  int loops_vectorized = 0;
-  int loops_fused = 0;
-};
-
-// In function fn (before AD): fuse adjacent For loops over the same
-// constant [0, N) range whose bodies have no carried values, and turn each
-// For loop over [0, N) whose body is elementwise into vector ops. A body is
-// elementwise when every op is an Extract of a length-N vector at the
-// induction variable, an Extract of a loop-invariant vector at an index
-// that is itself such an Extract (a gather), a Unary, Binary, Cmp or Select
-// of those, or a TargetAdd, and the loop carries no values. The vector form
-// adds the target in the same order, element by element, so the log
-// density is unchanged bit for bit. Loops that do not qualify are left as
-// they are.
-VectorizeStats vectorize_stanlir_loops(ir::Module& m, uint32_t fn);
-// Every function of the module.
-VectorizeStats vectorize_stanlir_loops(ir::Module& m);
+// The rows of a rating scale or partial credit model as
+// categorical_logit_glm calls. vectorize_loops and pass_reroll_densities
+// batch the trips of such a model mechanically into n rows of K = m + 1
+// logits, row r the cumulative sum of (0, q[r] - t_r):
+//
+//   lp = categorical_rows(y | [softmax_rows](cumsum_rows(C)))
+//   target += lp
+//
+// where C, after Gathers by constant indices and Concats, holds 0 then
+// D[e] = Q[i(r)] - V[t(r, j)] in row r, for one Sub D over two leaves Q
+// and V. Since cumsum is linear, row r's logits are j * q[r] -
+// cumsum(concat(0, t_r))[j], so the rows that share their thresholds t_r
+// are the rows of categorical_logit_glm(y | q, -cumsum(concat(0, t_r)),
+// [0, 1, ..., m]). Each group of rows becomes one such call, with its own
+// TargetAdd in place of the rows call's. When q[r] is a product whose
+// factor is one element s for every row of a group, the call takes the
+// other factor as x and s * [0, 1, ..., m] as beta. The rewrite needs the
+// outcomes known and in [1, K], a first logit of exactly 0 in every row,
+// cumsum and softmax read only by the next op, the rows call read only by
+// its TargetAdd, and Q, V and the factors finite where they are data, so
+// that the categorical call would raise no error of its own that the GLM
+// does not. The GLM normalizes each row in its own order, so the value
+// moves by rounding: callers run it outside Strict only. Returns the
+// number of rows calls rewritten.
+int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx);
 
 }  // namespace stanli
 

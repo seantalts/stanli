@@ -100,6 +100,7 @@ namespace stanli {
   X(OP_LOG_SUM_EXP)                   \
   X(OP_LOG_SUM_EXP_ROWS)              \
   X(OP_SUM_ROWS)                      \
+  X(OP_REDUCE_ROWS)                   \
   X(OP_LSE2)                          \
   X(OP_LOG_DIFF_EXP)                  \
   X(OP_LOG_MIX)                       \
@@ -238,7 +239,6 @@ namespace stanli {
   X(OP_SVD)                           \
   X(OP_MULTINOMIAL_SOFTMAX_LPMF)      \
   X(OP_LINSPACED_INT_DYNAMIC)         \
-  X(OP_LOG_SUM_EXP_RANGE)             \
   X(OP_DIAG_MULTIPLY)                 \
   X(OP_FREE_STRUCTURED)
 
@@ -633,6 +633,10 @@ inline void div_partials(double u, double b, double out, double* da,
 // within 3 ULP over |u| <= 750. For u < 0, y is the smaller factor itself.
 // Only u >= 0.75 pays for the exp.
 inline constexpr double kLogisticSlopeFromTail = 0.75;
+// Variant bit of OP_INV_LOGIT and OP_LOGIT: every element takes the bits of
+// the StanLIR Unary op, stan::math::inv_logit's value and logit's pullback
+// seed / (x - x * x), so that a vector call can replace the Unary op.
+inline constexpr uint8_t kUnaryScalarExact = 1;
 inline double logistic_slope_from_tail(double u) {
   const double t = std::exp(-u);
   const double q = t / (1.0 + t);
@@ -823,7 +827,11 @@ inline double logistic_slope(double u, double y) {
 // Ops that only graph passes emit, never lowering. They sit before the
 // accelerated list, which the executor recognizes by its first opcode.
 // OP_FUSED_GLM_GATHER: fuse_glm_gather (stanlir_fuse_glm.hpp).
-#define STANLI_PASS_OPCODE_LIST(X) X(OP_FUSED_GLM_GATHER)
+// OP_SPECIAL_ELEMENTWISE: vectorize_unary (stanlir_passes.cpp), a StanLIR
+// log_sum_exp, log_diff_exp, multiply_log or log_mix on containers.
+#define STANLI_PASS_OPCODE_LIST(X) \
+  X(OP_FUSED_GLM_GATHER)           \
+  X(OP_SPECIAL_ELEMENTWISE)
 
 // The large-size forms of dense kernels, which call the system BLAS and
 // LAPACK in a STANLI_ACCELERATE build (stanli/dense_blas.hpp). Only

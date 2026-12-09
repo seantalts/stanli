@@ -485,6 +485,20 @@ struct KernelSite {
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
 bool is_table_unary(uint32_t opcode);
 
+// The Reduce op `op` (law 0, aux 0) over x[0, n), and its pullback with
+// result y and seed t into c[0, n): the interpreter's own reduce_value and
+// reduce_pullback, which OP_REDUCE_ROWS applies to each row.
+double reduce_row_value(ReduceOp op, const double* x, int64_t n);
+void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
+                         double t, double* c);
+
+// log1m, log_sum_exp, log_diff_exp, multiply_log and log_mix by
+// STANLI_JIT_SPECIAL_* id: the value, and the partials times t added to
+// adj[0..2], as the interpreter and generated code compute them.
+double special_value(uint32_t id, double a, double b, double c);
+void special_pullback(uint32_t id, double a, double b, double c, double y,
+                      double t, double* adj);
+
 // OP_DOT's forward value for a[0, n) and b[0, n) and its variant (0 or
 // kDotEigen); the kernel itself calls this function.
 double dot_value(const double* a, const double* b, int64_t n,
@@ -889,7 +903,10 @@ class InterpRunner {
   // bits. `code` must have been compiled from this runner's module; null
   // goes back to the interpreter.
   void set_jit(std::shared_ptr<const JitRunner> code);
-  const JitRunner* jit() const { return jit_.get(); }
+  // Runs the plain function (forward_double) through `code`, which was
+  // compiled for it alone, instead of set_jit's code.
+  void set_values_jit(std::shared_ptr<const JitRunner> code);
+  const JitRunner* jit() const { return jit_ ? jit_.get() : values_jit_.get(); }
   int64_t n_params() const;
   int64_t n_results() const;
 
@@ -930,6 +947,7 @@ class InterpRunner {
   EvalState eval_;
   IrFrame frame_;
   std::shared_ptr<const JitRunner> jit_;
+  std::shared_ptr<const JitRunner> values_jit_;
   // jit_'s entries for the AD pair, which callback_jacobian calls directly;
   // empty without native code for both functions.
   JitDirect direct_;

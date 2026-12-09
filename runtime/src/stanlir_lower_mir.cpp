@@ -811,21 +811,24 @@ class Lowerer {
   // recorded values the elements there (int_read_domain). The sets may hold
   // more values than the run takes; an SSA value never changes, so the
   // record stays true wherever it is read.
-  std::map<uint32_t, std::set<long>> value_sets_;
-  // value_sets_[key], whose earlier state is recorded while a LoopSnapshot
-  // is open.
-  std::set<long>& value_set(uint32_t key) {
-    if (open_snapshots_ > 0) {
-      const auto found = value_sets_.find(key);
-      value_set_log_.emplace_back(
-          key, found == value_sets_.end()
-                   ? std::nullopt
-                   : std::optional<std::set<long>>(found->second));
-    }
-    return value_sets_[key];
+  // The sets are shared and never change once recorded, so that a
+  // snapshot's log and a read keep a pointer rather than a copy.
+  using IntSet = std::shared_ptr<const std::set<long>>;
+  std::map<uint32_t, IntSet> value_sets_;
+  // The recorded values of an unknown scalar integer, or null.
+  const std::set<long>* recorded_values(const Val& v) const {
+    if (!v.is_int || !v.scalar() || v.known) return nullptr;
+    const auto found = value_sets_.find(v.v.v);
+    return found == value_sets_.end() ? nullptr : found->second.get();
   }
-  std::vector<std::pair<uint32_t, std::optional<std::set<long>>>>
-      value_set_log_;
+  // Records `values` as value_sets_[key]; the earlier state is logged while
+  // a LoopSnapshot is open.
+  void set_value_set(uint32_t key, std::set<long> values) {
+    IntSet& at = value_sets_[key];
+    if (open_snapshots_ > 0) value_set_log_.emplace_back(key, at);
+    at = std::make_shared<const std::set<long>>(std::move(values));
+  }
+  std::vector<std::pair<uint32_t, IntSet>> value_set_log_;
   static constexpr size_t kMaxExtentVersions = 8;
   // The largest set recorded, and the most index combinations that
   // int_read_domain visits.
@@ -862,7 +865,18 @@ class Lowerer {
   std::optional<Val> extern_value(const mir::Expr& e);
   // source_expression_layout, with the known integer locals as literals.
   ExpressionLayout known_layout(const mir::Expr& e);
-  // prod of a var vector's range with runtime bounds, as a masked product.
+  // `v[lo:hi]` of a vector whose bounds are runtime integers: the base
+  // vector and the bounds, after Stan's checks of a non-empty range.
+  struct RuntimeRange {
+    Val base;
+    ValueId lo, hi;
+  };
+  std::optional<RuntimeRange> runtime_range(const mir::Expr& arg);
+  // A kernel whose input 0 is the range `r` (KernelSite kDynamicRange).
+  Val ranged_kernel(uint16_t opcode, const RuntimeRange& r, Val out,
+                    uint8_t variant, uint8_t adjoint_mask,
+                    const std::string& name);
+  // prod of a var vector's range with runtime bounds.
   std::optional<Val> prod_of_runtime_range(const mir::Expr& arg);
   // `read`: the region needs the caller's value. An outer name that the
   // region first overwrites whole, unconditionally, needs only its view.
@@ -929,6 +943,11 @@ class Lowerer {
   Val call(const mir::Expr& e);
   Val user_call(const mir::Expr& e, const mir::FunDef& f, bool void_call);
   bool autodiff(const mir::Expr& e) const;
+  // Whether any argument of the call is autodiff.
+  bool any_autodiff(const mir::Expr& call) const;
+  // Whether a choice that follows the operand's C++ type takes the var
+  // form: autodiff in log_prob, the MIR adlevel in write_array.
+  bool var_operand(const mir::Expr& e) const;
   long int_of(const mir::Expr& e);
   bool try_int(const mir::Expr& e, long* out);
   // An integer expression as c + sum(k_v * v) over unknown integer SSA
@@ -997,7 +1016,7 @@ class Lowerer {
   // `len` values of `base` from storage offset `at`, viewed as `shape`.
   Val sub_range(const Val& base, int64_t at, int64_t len, Val shape);
   // log_sum_exp(v[lo:hi]) of a vector whose slice bounds are runtime
-  // integers (OP_LOG_SUM_EXP_RANGE); nothing for any other call.
+  // integers, as a ranged OP_LOG_SUM_EXP; nothing for any other call.
   std::optional<Val> log_sum_exp_range(const mir::Expr& e);
   Val elementwise_unary(UnaryOp op, uint32_t aux, const Val& a, bool integer);
   Val elementwise_binary(BinaryOp op, const Val& a, const Val& b, uint8_t law,
@@ -2008,7 +2027,7 @@ void Lowerer::restore_snapshot(LoopSnapshot& at) {
   for (size_t k = value_set_log_.size(); k-- > at.value_set_log;) {
     auto& entry = value_set_log_[k];
     if (entry.second)
-      value_sets_[entry.first] = std::move(*entry.second);
+      value_sets_[entry.first] = std::move(entry.second);
     else
       value_sets_.erase(entry.first);
   }
@@ -2415,7 +2434,7 @@ bool Lowerer::int_values(const Val& v, std::set<long>* out) const {
   }
   const auto found = value_sets_.find(v.v.v);
   if (found == value_sets_.end()) return false;
-  out->insert(found->second.begin(), found->second.end());
+  out->insert(found->second->begin(), found->second->end());
   return true;
 }
 
@@ -3024,10 +3043,10 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
   if (base.scalar()) refuse("indexed assignment to a scalar");
   ValueId x = materialize(base);
   const ValueId r = sel.collapsed ? ValueId{} : materialize(rhs);
-  // A slice of many cells at static offsets: one gather from the old
-  // values followed by the new ones, instead of an insert per cell. A
-  // later cell wins over an earlier one at the same offset, as it does
-  // when the inserts run in order.
+  // A slice of many cells at static offsets: one op instead of an insert
+  // per cell. Repeated offsets take a gather from the old values followed
+  // by the new ones, where a later cell wins over an earlier one at the same
+  // offset, as it does when the inserts run in order.
   if (!sel.collapsed && !sel.shift.valid() && !sel.cell_shift.valid() &&
       !base.is_int && cells >= kSliceGatherMin) {
     const int64_t len = base.len;
@@ -3044,12 +3063,28 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     bool identity = whole;
     for (int64_t j = 0; identity && j < len; ++j)
       if (from[(size_t)j] != len + j) identity = false;
+    // Distinct offsets that write at most half of x: one multi-index Insert
+    // writes the cells, and coalesce_versions lets it update x in place, so
+    // the cost follows the slice, not the container. A larger slice keeps
+    // the gather, which copies x once.
+    bool distinct = true;
+    {
+      std::vector<int64_t> at = sel.offsets;
+      std::sort(at.begin(), at.end());
+      distinct = std::adjacent_find(at.begin(), at.end()) == at.end();
+    }
     ValueId y;
     if (identity) {
       y = r;
     } else if (whole) {
       for (int32_t& f : from) f -= (int32_t)len;
       y = b_.gather(r, b_.constant_ivec(from));
+    } else if (distinct && 2 * cells <= len) {
+      std::vector<int32_t> at;
+      at.reserve((size_t)cells);
+      for (int64_t k = 0; k < cells; ++k)
+        at.push_back((int32_t)sel.offsets[(size_t)k]);
+      y = b_.insert(x, {b_.constant_ivec(at)}, r);
     } else {
       y = b_.gather(b_.concat({x, r}), b_.constant_ivec(from));
     }
@@ -3609,7 +3644,7 @@ Val Lowerer::expr(const mir::Expr& e) {
           [&] { return counted_arm(e.args[2]); });
       if (bounded && !r.known && r.scalar() && r.is_int &&
           values.size() <= kMaxIntDomain)
-        value_set(r.v.v) = std::move(values);
+        set_value_set(r.v.v, std::move(values));
       break;
     }
     case mir::Expr::EAnd:
@@ -3645,8 +3680,8 @@ Val Lowerer::expr(const mir::Expr& e) {
   // ops that compute it, and their index checks, stay.
   if (!r.known && r.is_int && r.scalar()) {
     const auto found = value_sets_.find(r.v.v);
-    if (found != value_sets_.end() && found->second.size() == 1)
-      r = known_scalar((double)*found->second.begin(), true);
+    if (found != value_sets_.end() && found->second->size() == 1)
+      r = known_scalar((double)*found->second->begin(), true);
   }
   if (r.is_int && e.unsized.leaf != mir::UnsizedLeaf::Int &&
       e.unsized.leaf != mir::UnsizedLeaf::Unknown)
@@ -3882,11 +3917,15 @@ void Lowerer::int_read_domain(const Val& base, const std::vector<Val>& index,
   std::vector<std::vector<int64_t>> axes(dims.size());
   size_t visits = 1;
   for (size_t k = 0; k < dims.size(); ++k) {
-    std::set<long> values;
-    if (!int_values(index[k], &values)) return;
+    std::set<long> one;
+    const std::set<long>* values = recorded_values(index[k]);
+    if (!values) {
+      if (!int_values(index[k], &one)) return;
+      values = &one;
+    }
     // An index out of range throws (its CheckIndex stays), so the read
     // has no value there.
-    for (long i : values)
+    for (long i : *values)
       if (i >= 1 && i <= dims[k]) axes[k].push_back(i - 1);
     if (axes[k].empty()) return;
     visits *= axes[k].size();
@@ -3904,16 +3943,17 @@ void Lowerer::int_read_domain(const Val& base, const std::vector<Val>& index,
     while (k > 0 && ++at[k - 1] == axes[k - 1].size()) at[--k] = 0;
     if (k == 0) break;
   }
-  value_set(read.v.v) = std::move(out);
+  set_value_set(read.v.v, std::move(out));
 }
 
 void Lowerer::loop_index_domain(ValueId i, const Val& lo, const Val& hi) {
   if (!lo.known || !hi.known || hi.kv[0] < lo.kv[0] ||
       hi.kv[0] - lo.kv[0] >= (double)kMaxIntDomain)
     return;
-  std::set<long>& trips = value_set(i.v);
+  std::set<long> trips;
   for (long t = (long)lo.kv[0]; t <= (long)hi.kv[0]; ++t)
     trips.insert(trips.end(), t);
+  set_value_set(i.v, std::move(trips));
 }
 
 // Stan's indexing over graph storage: array axes outer-major, then the
@@ -4420,6 +4460,16 @@ bool Lowerer::autodiff(const mir::Expr& e) const {
   });
 }
 
+bool Lowerer::var_operand(const mir::Expr& e) const {
+  return opts.in_write_array ? !e.data_only : autodiff(e);
+}
+
+bool Lowerer::any_autodiff(const mir::Expr& call) const {
+  for (const mir::Expr& a : call.args)
+    if (autodiff(a)) return true;
+  return false;
+}
+
 // A CallKernel on the graph kernel `opcode`, bound exactly as the graph
 // executor binds an op with these slot lengths.
 Val Lowerer::kernel(uint16_t opcode, const std::vector<Val>& args, Val out,
@@ -4855,27 +4905,12 @@ Val Lowerer::map_rect(const mir::Expr& e) {
 
 std::optional<Val> Lowerer::log_sum_exp_range(const mir::Expr& e) {
   if (e.fn_lib != mir::Expr::Lib::StanLib || e.name != "log_sum_exp" ||
-      e.args.size() != 1 || e.args[0].kind != mir::Expr::Indexed)
+      e.args.size() != 1)
     return std::nullopt;
-  const mir::Expr& slice = e.args[0];
-  if (slice.args.size() != 2 || slice.args[1].kind != mir::Expr::IndexBetween ||
-      slice.args[1].args.size() != 2 ||
-      !(mir::is_unsized(slice.args[0], mir::UnsizedLeaf::Vector) ||
-        mir::is_unsized(slice.args[0], mir::UnsizedLeaf::RowVector)))
-    return std::nullopt;
-  long lo_known, hi_known;
-  if (try_int(slice.args[1].args[0], &lo_known) &&
-      try_int(slice.args[1].args[1], &hi_known))
-    return std::nullopt;  // a static slice
-  const Val base = expr(slice.args[0]);
-  const Val lo = expr(slice.args[1].args[0]);
-  const Val hi = expr(slice.args[1].args[1]);
-  if (base.scalar() || !lo.scalar() || !hi.scalar() || !lo.is_int || !hi.is_int)
-    refuse("log_sum_exp: malformed runtime slice");
-  if (base.len == 0) refuse("log_sum_exp: runtime slice of an empty vector");
-  Val out;
-  return kernel(OP_LOG_SUM_EXP_RANGE, {base, to_real(lo), to_real(hi)}, out, 0,
-                autodiff(slice.args[0]) ? 0x1 : 0x0, {}, e.name);
+  const std::optional<RuntimeRange> r = runtime_range(e.args[0]);
+  if (!r) return std::nullopt;
+  return ranged_kernel(OP_LOG_SUM_EXP, *r, Val{}, 0,
+                       autodiff(e.args[0].args[0]) ? 0x1 : 0x0, e.name);
 }
 
 Val Lowerer::rng(const mir::Expr& e) {
@@ -5685,7 +5720,7 @@ Val Lowerer::matrix_builtin(const mir::Expr& e, const BuiltinSpec& spec,
                              : e.name + " returns a tuple");
   bool active = false;
   for (const mir::Expr& a : e.args)
-    if (!a.data_only && !opts.in_write_array) active = true;
+    if (autodiff(a)) active = true;
   Val out = shaped(Val{}, map.result);
   if (out.scalar()) out.len = 1;
   std::vector<int32_t> idata(map.idata.begin(), map.idata.end());
@@ -5716,9 +5751,7 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec,
   }
   BuiltinLayout layout;
   try {
-    layout =
-        builtin_layout(spec, shapes, e.name,
-                       !opts.in_write_array && mir::any_argument_active(e));
+    layout = builtin_layout(spec, shapes, e.name, any_autodiff(e));
   } catch (const std::invalid_argument& error) {
     refuse(builtin_error_message(e.name, error));
   }
@@ -5764,7 +5797,8 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec,
              (int32_t)layout.integer_matrix_cols};
   uint8_t activity = spec.activity_mask;
   for (size_t k = 0; k < args.size(); ++k)
-    if (e.args[k].data_only || args[k].is_int) activity &= (uint8_t)~(1u << k);
+    if (!var_operand(e.args[k]) || args[k].is_int)
+      activity &= (uint8_t)~(1u << k);
   uint8_t variant = 0;
   if (spec.opcode == OP_ORDERING) {
     variant = (uint8_t)spec.ordering;
@@ -6077,7 +6111,10 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
     const mir::Expr& a = e.args[k];
     args.push_back(expr(a));
     vars.push_back(!args.back().is_int && autodiff(a));
-    if (a.data_only) {
+    // A data actual: a data name, or an expression of the caller's data
+    // formals (`2 * c` where c is one), which literalize_locals rewrites
+    // into data names.
+    if (a.data_only || !autodiff(a)) {
       mir::Expr literal = a;
       if (literalize_locals(&literal))
         formal_exprs.emplace(f.arg_names[k], std::move(literal));
@@ -6186,7 +6223,7 @@ Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
   // Matrix<var>, vector<var> and std::vector<var> reduce in ascending
   // order; a data container keeps the grouping of its source expression's
   // double evaluator (Lowering::reduction_grouping).
-  const bool active = !opts.in_write_array && !e.args[0].data_only;
+  const bool active = autodiff(e.args[0]);
   SumGrouping grouping = SumGrouping::InOrder;
   int64_t phase = 0;
   if (!integer && !active) {
@@ -6222,7 +6259,7 @@ Val Lowerer::view_mismatch(const mir::Expr& e, const Val& a, const Val& b) {
       b.kind != ViewKind::Array) {
     // The rev overloads of add and subtract name their arguments a and b.
     const std::string op = matrix_operator;
-    const bool rev = (!e.args[0].data_only || !e.args[1].data_only) &&
+    const bool rev = (var_operand(e.args[0]) || var_operand(e.args[1])) &&
                      (op == "add" || op == "subtract");
     const auto [ra, ca] = extents(a);
     const auto [rb, cb] = extents(b);
@@ -6546,6 +6583,7 @@ class LowererCalls final : public RegionCalls {
   RegionValue value(const mir::Expr& e) override {
     return region_value(L_.expr(e));
   }
+  bool autodiff(const mir::Expr& e) override { return L_.autodiff(e); }
   ValueId materialize(const RegionValue& v) override {
     return L_.materialize(from_region(v));
   }
@@ -6575,53 +6613,78 @@ class LowererCalls final : public RegionCalls {
 };
 }  // namespace
 
-std::optional<Val> Lowerer::prod_of_runtime_range(const mir::Expr& arg) {
-  // prod(v[lo:hi]) of a var vector whose bounds are runtime integers: the
-  // in-order product of all of v with the elements outside [lo, hi] read
-  // as 1. Multiplying by 1 is exact both ways, so the value and the
-  // adjoints are those of the in-order product of the slice that Stan
-  // Math takes of a Matrix<var>.
-  if (opts.in_write_array || arg.data_only || arg.kind != mir::Expr::Indexed ||
-      arg.args.size() != 2 || arg.args[1].kind != mir::Expr::IndexBetween ||
-      arg.args[1].args.size() != 2 || arg.args[0].unsized.depth != 0 ||
-      (arg.args[0].unsized.leaf != mir::UnsizedLeaf::Vector &&
-       arg.args[0].unsized.leaf != mir::UnsizedLeaf::RowVector))
+std::optional<Lowerer::RuntimeRange> Lowerer::runtime_range(
+    const mir::Expr& arg) {
+  if (arg.kind != mir::Expr::Indexed || arg.args.size() != 2 ||
+      arg.args[1].kind != mir::Expr::IndexBetween ||
+      arg.args[1].args.size() != 2 ||
+      !(mir::is_unsized(arg.args[0], mir::UnsizedLeaf::Vector) ||
+        mir::is_unsized(arg.args[0], mir::UnsizedLeaf::RowVector)))
     return std::nullopt;
   long known_lo = 0, known_hi = 0;
   if (try_int(arg.args[1].args[0], &known_lo) &&
       try_int(arg.args[1].args[1], &known_hi))
-    return std::nullopt;
-  const Val base = to_real(expr(arg.args[0]));
-  if (base.scalar() || base.len <= 0) return std::nullopt;
+    return std::nullopt;  // a static slice
+  RuntimeRange r;
+  r.base = to_real(expr(arg.args[0]));
+  if (r.base.scalar() || r.base.len <= 0) return std::nullopt;
   const Val lo = expr(arg.args[1].args[0]);
   const Val hi = expr(arg.args[1].args[1]);
   if (!lo.scalar() || !lo.is_int || !hi.scalar() || !hi.is_int)
     refuse("a range bound must be an int");
-  const ValueId lo_v = materialize(lo), hi_v = materialize(hi);
+  r.lo = materialize(lo);
+  r.hi = materialize(hi);
   // Stan checks both bounds of a non-empty range.
   runtime_if(
-      b_.cmp(CmpOp::Le, lo_v, hi_v),
+      b_.cmp(CmpOp::Le, r.lo, r.hi),
       [&] {
-        b_.check_index(lo_v, base.len, "vector[min_max] min indexing");
-        b_.check_index(hi_v, base.len, "vector[min_max] max indexing");
+        b_.check_index(r.lo, r.base.len, "vector[min_max] min indexing");
+        b_.check_index(r.hi, r.base.len, "vector[min_max] max indexing");
       },
       [] {});
-  std::vector<int32_t> iota((size_t)base.len);
-  for (int64_t k = 0; k < base.len; ++k) iota[(size_t)k] = (int32_t)(k + 1);
-  const ValueId at = b_.constant_ivec(iota);
-  const Type vec = Type::vec((int32_t)base.len);
-  Type ivec = vec;
-  ivec.elem = Elem::I32;
-  const ValueId inside =
-      b_.binary(BinaryOp::And, b_.cmp(CmpOp::Ge, at, b_.broadcast(lo_v, ivec)),
-                b_.cmp(CmpOp::Le, at, b_.broadcast(hi_v, ivec)));
-  Val masked = base;
-  masked.kind = ViewKind::Vector;
-  masked.known = false;
-  masked.kv.clear();
-  masked.v =
-      b_.select(inside, materialize(base), b_.broadcast(b_.constant(1.0), vec));
-  return kernel(OP_PROD_VEC, {masked}, Val{}, 2, 0x1, {}, "prod");
+  return r;
+}
+
+Val Lowerer::ranged_kernel(uint16_t opcode, const RuntimeRange& r, Val out,
+                           uint8_t variant, uint8_t adjoint_mask,
+                           const std::string& name) {
+  // The kernel sees elements lo..hi of input 0 as its whole input
+  // (apply_dynamic_range); the bounds are inputs 1 and 2, read again by the
+  // backward to place the adjoint.
+  KernelSite site;
+  if (!bind_kernel_site(opcode, variant, {r.base.len, 1, 1}, 1, {}, nullptr,
+                        &site))
+    refuse(name + ": graph kernel is unavailable");
+  uint8_t reads = site.primal_read_mask;
+  if (site.primal_reads) {
+    const BackwardPrimalReads pr = site.primal_reads(variant);
+    reads = (uint8_t)((pr.input_mask & 0x3Fu) | (pr.output_mask << 6));
+    site.primal_reads = nullptr;
+  }
+  site.primal_read_mask = (uint8_t)(reads | 0x6u);
+  site.adjoint_mask = adjoint_mask & 0x1u;
+  site.dyn_lengths = (uint8_t)(0x1u | kDynamicRange);
+  site.dyn_extent_in = 1;
+  site.dyn_capacity = r.base.len;
+  const uint32_t at = b_.add_site(std::move(site));
+  const ValueId lo = b_.cast(CastOp::ToF64, r.lo);
+  const ValueId hi = b_.cast(CastOp::ToF64, r.hi);
+  out.v =
+      b_.call_kernel(at, {materialize(r.base), lo, hi}, {Type::scalar()})[0];
+  out.known = false;
+  out.kv.clear();
+  return out;
+}
+
+std::optional<Val> Lowerer::prod_of_runtime_range(const mir::Expr& arg) {
+  // prod(v[lo:hi]) of a var vector whose bounds are runtime integers: the
+  // in-order product of the slice, as Stan Math takes it of a Matrix<var>.
+  if (!autodiff(arg) || arg.kind != mir::Expr::Indexed ||
+      arg.args.size() != 2 || arg.args[0].unsized.depth != 0)
+    return std::nullopt;
+  const std::optional<RuntimeRange> r = runtime_range(arg);
+  if (!r) return std::nullopt;
+  return ranged_kernel(OP_PROD_VEC, *r, Val{}, 2, 0x1, "prod");
 }
 
 ExpressionLayout Lowerer::known_layout(const mir::Expr& e) {
@@ -7214,8 +7277,7 @@ Val Lowerer::call(const mir::Expr& e) {
     try {
       std::vector<FunctionArgumentShape> shapes{shape_of(a, false)};
       if (paired->arity == 2) shapes.push_back(shape_of(b, false));
-      (void)builtin_layout(*paired, shapes, e.name,
-                           !opts.in_write_array && mir::any_argument_active(e));
+      (void)builtin_layout(*paired, shapes, e.name, any_autodiff(e));
     } catch (const std::invalid_argument& error) {
       refuse(builtin_error_message(e.name, error));
     }
@@ -7228,7 +7290,7 @@ Val Lowerer::call(const mir::Expr& e) {
     // takes variant 1.
     // A double dot_product is Eigen's dot() (kDotEigen); Eigen 5 folds it
     // with four fused multiply-add packet accumulators.
-    const bool active = !opts.in_write_array && mir::any_argument_active(e);
+    const bool active = any_autodiff(e);
     const uint8_t variant =
         paired->arity == 1 && active && mir::eigen_leaf(e.args[0]) ? 1
         : paired->arity == 2 && !active                            ? kDotEigen
@@ -7268,15 +7330,13 @@ Val Lowerer::call(const mir::Expr& e) {
         reduction->opcode != OP_LOG_SUM_EXP) {
       const Val a = to_real(expr(e.args[0]));
       try {
-        (void)builtin_layout(
-            *reduction, {shape_of(a, false)}, e.name,
-            !opts.in_write_array && mir::any_argument_active(e));
+        (void)builtin_layout(*reduction, {shape_of(a, false)}, e.name,
+                             any_autodiff(e));
       } catch (const std::invalid_argument& error) {
         refuse(builtin_error_message(e.name, error));
       }
       std::pair<SumGrouping, int64_t> grouping{SumGrouping::InOrder, 0};
-      if (reduction->opcode == OP_MEAN &&
-          (opts.in_write_array || e.args[0].data_only))
+      if (reduction->opcode == OP_MEAN && !autodiff(e.args[0]))
         grouping = sum_grouping(mir::eigen_leaf(e.args[0]) &&
                                         e.args[0].unsized.depth == 0
                                     ? mir::source_expression_layout(e.args[0])
@@ -7286,7 +7346,7 @@ Val Lowerer::call(const mir::Expr& e) {
         idata.push_back((int32_t)grouping.second);
       const bool var_array = reduction->opcode == OP_VARIANCE &&
                              e.args[0].unsized.depth == 1 &&
-                             !opts.in_write_array && !e.args[0].data_only;
+                             autodiff(e.args[0]);
       return kernel(reduction->opcode, {a}, Val{},
                     var_array ? kVarianceOfVarArray : (uint8_t)grouping.first,
                     reduction->activity_mask, std::move(idata), e.name);
@@ -7330,8 +7390,7 @@ Val Lowerer::call(const mir::Expr& e) {
       }
       // A double container's log is Eigen's packet log in Stan Math
       // (packet_unary.hpp); a var's is libm's, element by element.
-      if (op == OP_LOGV && !a.scalar() && a.len > 1 &&
-          (opts.in_write_array || e.args[0].data_only)) {
+      if (op == OP_LOGV && !a.scalar() && a.len > 1 && !autodiff(e.args[0])) {
         int64_t unit = a.len;
         if (a.kind == ViewKind::Array && !a.dims.empty()) {
           const size_t rank = leaf_rank(a.leaf);
@@ -7427,13 +7486,13 @@ Val Lowerer::call(const mir::Expr& e) {
             if (std::optional<Val> r = var_pow(a, b)) return *r;
           bop = BinaryOp::Pow;
           law = mir::pow_zero_base_law(e.args[0], e.args[1],
-                                       !e.args[1].data_only);
+                                       var_operand(e.args[1]));
           break;
         case OP_FMAX:
         case OP_FMIN:
           bop = op == OP_FMAX ? BinaryOp::Fmax : BinaryOp::Fmin;
-          law = (uint8_t)((e.args[0].data_only ? 0 : 1) |
-                          (e.args[1].data_only ? 0 : 2));
+          law = (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
+                          (var_operand(e.args[1]) ? 2 : 0));
           break;
         case OP_LSE2:
           bop = BinaryOp::LogSumExp;
@@ -7443,6 +7502,12 @@ Val Lowerer::call(const mir::Expr& e) {
           break;
         case OP_LMULTIPLY:
           bop = BinaryOp::MultiplyLog;
+          break;
+        case OP_ATAN2:
+          bop = BinaryOp::Atan2;
+          break;
+        case OP_HYPOT:
+          bop = BinaryOp::Hypot;
           break;
         default:
           break;
@@ -7527,8 +7592,8 @@ Val Lowerer::call(const mir::Expr& e) {
         refuse(e.name + ": " + error.what());
       }
       const size_t dividend = solve->solve_left ? 1 : 0;
-      const bool divisor_active = !e.args[1 - dividend].data_only;
-      const bool dividend_active = !e.args[dividend].data_only;
+      const bool divisor_active = var_operand(e.args[1 - dividend]);
+      const bool dividend_active = var_operand(e.args[dividend]);
       const bool dm = args[dividend].kind == ViewKind::Matrix;
       Val out = shaped(Val{}, map.result);
       const uint8_t variant =
@@ -7630,12 +7695,10 @@ Val Lowerer::call(const mir::Expr& e) {
       Val out = shaped(Val{}, map.result);
       if (out.scalar()) out.len = 1;
       if (map.kind == BuiltinProductMap::Kind::Inner)
-        return kernel(
-            OP_DOT, {a, b}, out,
-            opts.in_write_array || !mir::any_argument_active(e) ? kDotEigen : 0,
-            0x3, {}, e.name);
-      if (map.kind == BuiltinProductMap::Kind::MatVec && e.args[0].data_only &&
-          b.kind == ViewKind::Vector)
+        return kernel(OP_DOT, {a, b}, out, !any_autodiff(e) ? kDotEigen : 0,
+                      0x3, {}, e.name);
+      if (map.kind == BuiltinProductMap::Kind::MatVec &&
+          !var_operand(e.args[0]) && b.kind == ViewKind::Vector)
         return kernel(OP_MATVEC, {a, b}, out, 0, 0x2,
                       {(int32_t)map.m, (int32_t)map.k}, e.name);
       return kernel(OP_GEMM, {a, b}, out, 0, 0x3,
@@ -7732,11 +7795,12 @@ Val Lowerer::call(const mir::Expr& e) {
       op = integer ? BinaryOp::IDiv : BinaryOp::Div;
     else if (e.name == "Pow__" || e.name == "pow") {
       op = BinaryOp::Pow;
-      law = mir::pow_zero_base_law(e.args[0], e.args[1], !e.args[1].data_only);
+      law =
+          mir::pow_zero_base_law(e.args[0], e.args[1], var_operand(e.args[1]));
     } else if (e.name == "fmax" || e.name == "fmin") {
       op = e.name == "fmax" ? BinaryOp::Fmax : BinaryOp::Fmin;
-      law = (uint8_t)((e.args[0].data_only ? 0 : 1) |
-                      (e.args[1].data_only ? 0 : 2));
+      law = (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
+                      (var_operand(e.args[1]) ? 2 : 0));
     } else if (e.name == "log_sum_exp") {
       op = BinaryOp::LogSumExp;
     } else if (e.name == "log_diff_exp") {
@@ -7764,8 +7828,7 @@ Val Lowerer::call(const mir::Expr& e) {
     if (e.name == "sum") {
       // A double Eigen value sums with its evaluator's grouping (Stan
       // Math's m.sum()); Matrix<var> and std::vector add in order.
-      if (!integer && !a.scalar() &&
-          (opts.in_write_array || e.args[0].data_only) &&
+      if (!integer && !a.scalar() && !autodiff(e.args[0]) &&
           mir::eigen_leaf(e.args[0]) && e.args[0].unsized.depth == 0) {
         const ExpressionLayout layout = known_layout(e.args[0]);
         if (layout.known()) {
@@ -7782,7 +7845,7 @@ Val Lowerer::call(const mir::Expr& e) {
       // (bit 0), packets (0), or packets at a known phase (bit 2).
       const Val x = to_real(a);
       if (x.len == 0) return known_scalar(1.0, false);
-      const bool active = !opts.in_write_array && !e.args[0].data_only;
+      const bool active = autodiff(e.args[0]);
       uint8_t variant = 2;
       std::vector<int32_t> idata;
       if (!active) {
@@ -7812,7 +7875,7 @@ Val Lowerer::call(const mir::Expr& e) {
       // (bit 0) and vars (bit 1) alike.
       const Val x = to_real(a);
       if (x.len == 0) return known_scalar(1.0, false);
-      const bool active = !opts.in_write_array && !e.args[0].data_only;
+      const bool active = autodiff(e.args[0]);
       return kernel(OP_PROD_VEC, {x}, Val{}, active ? 2 : 1, 0x1, {}, "prod");
     }
     if (e.name == "log_sum_exp") {
@@ -8485,6 +8548,12 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   if (passes.vectorize_for_interp) {
     pass_vectorize_for_interp(m, fn);
     stage("vectorize_for_interp");
+  }
+  // The rows that pass_reroll_densities and the loop vectorizer batch from
+  // the trips of a rating scale or partial credit model.
+  if (!passes.strict) {
+    pass_fuse_categorical_glm(m, fn);
+    stage("fuse_categorical_glm");
   }
   const FuseGlmOptions glm = fuse_glm_options_from_env();
   if (glm.enabled && !passes.strict) {
