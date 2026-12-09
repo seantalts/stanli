@@ -484,6 +484,20 @@ struct KernelSite {
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
 bool is_table_unary(uint32_t opcode);
 
+// The Reduce op `op` (law 0, aux 0) over x[0, n), and its pullback with
+// result y and seed t into c[0, n): the interpreter's own reduce_value and
+// reduce_pullback, which OP_REDUCE_ROWS applies to each row.
+double reduce_row_value(ReduceOp op, const double* x, int64_t n);
+void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
+                         double t, double* c);
+
+// log1m, log_sum_exp, log_diff_exp, multiply_log and log_mix by
+// STANLI_JIT_SPECIAL_* id: the value, and the partials times t added to
+// adj[0..2], as the interpreter and generated code compute them.
+double special_value(uint32_t id, double a, double b, double c);
+void special_pullback(uint32_t id, double a, double b, double c, double y,
+                      double t, double* adj);
+
 // OP_DOT's forward value for a[0, n) and b[0, n) and its variant (0 or
 // kDotEigen); the kernel itself calls this function.
 double dot_value(const double* a, const double* b, int64_t n,
@@ -814,11 +828,28 @@ bool strict_math();
 void contract_fma(Module& m);
 // Lays out the values.
 void layout_values(Module& m);
+// A run [begin, end) of IrFrame::adj.
+struct AdjRange {
+  int64_t begin = 0;
+  int64_t end = 0;
+};
+// The adjoint cells that a run of function `fn` (a Bwd function) can read
+// or write: the cells of its parameters, its results, the values that its
+// ops name as inputs or outputs at any depth and its regions' arguments,
+// plus the cells of `also` (the values whose cells a caller seeds or reads,
+// such as the forward's parameters and results). Sorted, disjoint and
+// merged. A sweep that starts with these cells at zero gives the bits it
+// gives from an all-zero array, and leaves every other cell as it was.
+std::vector<AdjRange> touched_adjoint_ranges(
+    const Module& m, uint32_t fn, const std::vector<ValueId>& also = {});
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt = {});
-std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
-                                    uint32_t bwd_fn = kNone,
-                                    uint32_t wa_fn = kNone,
-                                    uint32_t jvp_fn = kNone);
+// `jacobian`, when not null, asks for STANLI_JIT_ENTRY_JACOBIAN of the pair
+// (fwd_fn, bwd_fn) and holds the adjoint cells that it zeroes before each
+// sweep (touched_adjoint_ranges).
+std::vector<uint8_t> serialize_slr1(
+    const Module& m, uint32_t fwd_fn, uint32_t bwd_fn = kNone,
+    uint32_t wa_fn = kNone, uint32_t jvp_fn = kNone,
+    const std::vector<AdjRange>* jacobian = nullptr);
 
 // Runs a function of `m` on `frame`: 0, or 1 with frame.exception set.
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
@@ -830,11 +861,16 @@ class JitRunner;
 // JitRunner::run's per-call entry search and fork check
 // (JitRunner::direct). Each entry takes the frame and `base` and returns
 // what JitRunner::run returns.
+using JacobianIo = stanli_jit_jacobian_io;
 struct JitDirect {
   using EntryFn = int32_t (*)(IrFrame* frame, const void* base);
+  using JacobianFn = int32_t (*)(IrFrame* frame, const void* base,
+                                 const JacobianIo* io);
   const void* exec = nullptr;
   EntryFn fwd = nullptr;
   EntryFn bwd = nullptr;
+  // The pair's Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN), when compiled.
+  JacobianFn jac = nullptr;
   const void* base = nullptr;
   explicit operator bool() const { return fwd != nullptr; }
 };
@@ -863,9 +899,14 @@ class InterpRunner {
   // seed. Multi-sweep pairs allow any number of backward sweeps.
   void callback_forward(const double* params, double* results);
   void callback_backward(const double* seeds, double* grad);
-  // callback_forward, then the Jacobian rows: row r (n_params() wide, at
-  // jac + r * n_params()) from one reverse sweep seeded with output r.
-  void callback_jacobian(const double* params, double* results, double* jac);
+  // callback_forward on io.inputs, then the Jacobian rows, written where
+  // `io` says: row r from one reverse sweep with result element r's
+  // adjoint 1 and every other cell that the sweep can touch 0
+  // (touched_adjoint_ranges), which gives the bits of callback_backward
+  // seeded with that element. A single-sweep pair allows one result
+  // element. Native code runs it through the pair's Jacobian entry when
+  // there is one.
+  void callback_jacobian(const JacobianIo& io);
   // One reverse sweep seeded with `seeds` on the results (null: zero) and
   // `lp_adj` on the accumulated target; writes the parameter gradient.
   void reverse(const double* seeds, double lp_adj, double* grad);
@@ -888,12 +929,18 @@ class InterpRunner {
   // bits. `code` must have been compiled from this runner's module; null
   // goes back to the interpreter.
   void set_jit(std::shared_ptr<const JitRunner> code);
-  const JitRunner* jit() const { return jit_.get(); }
+  // Runs the plain function (forward_double) through `code`, which was
+  // compiled for it alone, instead of set_jit's code.
+  void set_values_jit(std::shared_ptr<const JitRunner> code);
+  const JitRunner* jit() const { return jit_ ? jit_.get() : values_jit_.get(); }
   int64_t n_params() const;
   int64_t n_results() const;
 
  private:
   void prepare(int32_t mode, bool values_only);
+  // The part of prepare outside the frame's tape, lp and mode, which the
+  // Jacobian entry sets itself.
+  void prepare_eval(int32_t mode, bool values_only);
   void load_params(const Function& fn, const double* params);
   // Fills the Args' slots of prefill_ when frame_.data is the module's
   // data, and records which data they hold (see Prefill).
@@ -901,9 +948,6 @@ class InterpRunner {
   void run_or_throw(uint32_t fn);
   void run_backward(const double* seeds, double lp_adj, double* grad,
                     bool continue_params = false);
-  // callback_jacobian through direct_: the same sweeps, without the
-  // per-run entry search and fork check.
-  void jacobian_direct(const double* params, double* results, double* jac);
   [[noreturn]] void throw_failure();
 
   const Module& m_;
@@ -929,9 +973,15 @@ class InterpRunner {
   EvalState eval_;
   IrFrame frame_;
   std::shared_ptr<const JitRunner> jit_;
-  // jit_'s entries for the AD pair, which callback_jacobian calls directly;
-  // empty without native code for both functions.
+  std::shared_ptr<const JitRunner> values_jit_;
+  // jit_'s entries for the AD pair, which forward, the reverse sweeps and
+  // callback_jacobian call directly; empty without native code for both
+  // functions.
   JitDirect direct_;
+  // The cells that callback_jacobian zeroes before each sweep, computed at
+  // its first call.
+  std::vector<AdjRange> jac_zero_;
+  bool jac_zero_ready_ = false;
   // The Const and Arg outputs that vals_ holds from construction on, whose
   // ops the interpreter skips (stanlir_interp.cpp); null for none.
   struct Prefill;

@@ -466,12 +466,20 @@ void tanhv_bwd(KernelCtx& ctx) {
 
 // rev cumulative_sum: sequential prefix sums forward; backward walks
 // descending, accumulating a running suffix into the result adjoint itself
-// (safe here: the output slot's adjoint is dead after this op).
+// (safe here: the output slot's adjoint is dead after this op). With idata
+// [groups, width, 0], as OP_SOFTMAX's grouped layout, each of the groups
+// rows of width elements, stored end to end, is its own cumulative sum.
+int64_t cumsum_width(const KernelCtx& ctx) {
+  return ctx.n_idata == 3 ? ctx.idata[1] : ctx.out.len;
+}
 void cumsum_fwd(KernelCtx& ctx) {
-  double acc = 0.0;
-  for (int64_t i = 0; i < ctx.out.len; ++i) {
-    acc += ctx.in[0].data[i];
-    ctx.out.data[i] = acc;
+  const int64_t width = cumsum_width(ctx);
+  for (int64_t row = 0; width > 0 && row < ctx.out.len; row += width) {
+    double acc = 0.0;
+    for (int64_t i = row; i < row + width; ++i) {
+      acc += ctx.in[0].data[i];
+      ctx.out.data[i] = acc;
+    }
   }
 }
 void cumsum_bwd(KernelCtx& ctx) {
@@ -481,12 +489,14 @@ void cumsum_bwd(KernelCtx& ctx) {
     return;
   }
   double* radj = ctx.out_adj_vec.data;
-  const int64_t n = ctx.out.len;
-  for (int64_t i = n - 1; i > 0; --i) {
-    ctx.in_adj[0].data[i] += radj[i];
-    radj[i - 1] += radj[i];
+  const int64_t width = cumsum_width(ctx);
+  for (int64_t row = 0; width > 0 && row < ctx.out.len; row += width) {
+    for (int64_t i = row + width - 1; i > row; --i) {
+      ctx.in_adj[0].data[i] += radj[i];
+      radj[i - 1] += radj[i];
+    }
+    ctx.in_adj[0].data[row] += radj[row];
   }
-  ctx.in_adj[0].data[0] += radj[0];
 }
 
 template <bool Ascending>
@@ -567,8 +577,9 @@ void logv_bwd(KernelCtx& ctx) {
 // multiplies inheriting it. So the scalar functor is spelled out.
 void invlogit_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.out.len;
-  if (n == 1) {
-    ctx.out.data[0] = stan::math::inv_logit(ctx.in[0].data[0]);
+  if (n == 1 || (ctx.variant & kUnaryScalarExact)) {
+    for (int64_t i = 0; i < n; ++i)
+      ctx.out.data[i] = stan::math::inv_logit(ctx.in[0].data[i]);
   } else {
     const double* x = ctx.in[0].data;
     for (int64_t i = 0; i < n; ++i) {
@@ -658,7 +669,10 @@ void logitv_bwd(KernelCtx& ctx) {
   for (int64_t i = 0; i < ctx.out.len; ++i) {
     const double x = ctx.in[0].data[i];
     const double d = ctx.out.len == 1 ? ctx.out_adj : ctx.out_adj_vec.data[i];
-    ctx.in_adj[0].data[i] += d / (x * (1.0 - x));
+    if (ctx.variant & kUnaryScalarExact)
+      ctx.in_adj[0].data[i] += d / (x - x * x);
+    else
+      ctx.in_adj[0].data[i] += d / (x * (1.0 - x));
   }
 }
 

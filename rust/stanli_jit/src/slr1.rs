@@ -27,10 +27,14 @@
 //! u32 n_messages, { u32 len, u8 bytes[len] } per message
 //! { u8 error; u32 n, { u32 len, u8 bytes[len] } chunks[n];
 //!   u32 n, { u8 flags; u32 n, i64 dims[n] } shapes[n]; u8 tuple } per message
+//! u8 jacobian, u32 n_zero, { i64 begin, end } per zeroed adjoint range
 //! ```
 //!
 //! Version 2 added the parameter activity bytes, the site's adjoint mask
-//! and dynamic-length contract, and the message templates. The generator
+//! and dynamic-length contract, and the message templates. Version 3 added
+//! the request for the Jacobian entry of the pair in entries 0 and 1 (whose
+//! backward must be multi-sweep), with the adjoint cells that it zeroes
+//! before each sweep. The generator
 //! hands every message to the runtime's FN_MESSAGE_SPEC callout, so it
 //! checks the templates' structure and keeps none of them.
 //!
@@ -44,9 +48,14 @@ use crate::{ERR_BAD_ABI, ERR_BAD_IR, ERR_TOO_LARGE};
 pub type Fail = (i32, String);
 
 pub const SLR1_MAGIC: u32 = 0x3152_4C53;
-pub const SLR1_VERSION: u32 = 2;
-pub const ABI_VERSION: u32 = 2;
-pub const ENTRY_COUNT: usize = 4;
+pub const SLR1_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 3;
+/// The functions that the header names (STANLI_SLR1_ENTRY_COUNT).
+pub const SLR1_ENTRY_COUNT: usize = 4;
+/// Entry points of the compiled code (STANLI_JIT_ENTRY_COUNT): the four
+/// functions and the Jacobian driver.
+pub const ENTRY_COUNT: usize = 5;
+pub const ENTRY_JACOBIAN: usize = 4;
 /// Reserved site opcodes (stanli_jit.h): runtime kernels whose contract
 /// generated code may compute inline.
 pub const SITE_TABLE_READ: u16 = 0xFFFF;
@@ -248,6 +257,9 @@ pub struct Region {
 #[derive(Debug, Default)]
 pub struct Func {
     pub body: u32,
+    /// A backward that reads its tape below cursors, so that it can run
+    /// any number of times after one forward.
+    pub multi_sweep: bool,
     /// The function's parameters and results (`Function::params` and
     /// `Function::results`), which the caller writes or reads in `vals`.
     pub params: Vec<u32>,
@@ -281,7 +293,10 @@ pub struct Site {
 
 #[derive(Debug)]
 pub struct Module {
-    pub entries: [u32; ENTRY_COUNT],
+    pub entries: [u32; SLR1_ENTRY_COUNT],
+    /// The adjoint ranges `[begin, end)` that the Jacobian entry zeroes
+    /// before each sweep, when the buffer asks for that entry.
+    pub jacobian: Option<Vec<(i64, i64)>>,
     pub off: FrameOffsets,
     pub types: Vec<Ty>,
     pub n_vals: i64,
@@ -483,12 +498,12 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         ));
     }
     let n_entries = r.u32("the entry count")?;
-    if n_entries as usize != ENTRY_COUNT {
+    if n_entries as usize != SLR1_ENTRY_COUNT {
         return abi(format!(
-            "{n_entries} entry points; the ABI has {ENTRY_COUNT}"
+            "{n_entries} entry points; the ABI has {SLR1_ENTRY_COUNT}"
         ));
     }
-    let mut entries = [NONE; ENTRY_COUNT];
+    let mut entries = [NONE; SLR1_ENTRY_COUNT];
     for e in entries.iter_mut() {
         *e = r.u32("the entry functions")?;
     }
@@ -628,7 +643,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
     for fi in 0..n_functions {
         let body = r.u32("a function")?;
         let _role = r.u8("a function")?;
-        let _multi_sweep = r.u8("a function")?;
+        let multi_sweep = r.u8("a function")? != 0;
         let params = r.u32s("function parameters")?;
         // Function::param_active. Activity is settled before AD: an
         // inactive parameter has no adjoint cell in the post-AD module, so
@@ -666,6 +681,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         }
         functions.push(Func {
             body,
+            multi_sweep,
             params,
             results,
             n_adj,
@@ -767,6 +783,36 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
         }
         let _tuple = r.u8("a message template")?;
     }
+    let wants_jacobian = r.u8("the Jacobian request")?;
+    let n_zero = r.count(16, "Jacobian zero ranges")?;
+    let mut zero = Vec::with_capacity(n_zero);
+    for _ in 0..n_zero {
+        zero.push((r.i64("a zero range")?, r.i64("a zero range")?));
+    }
+    let jacobian = match wants_jacobian {
+        0 if n_zero == 0 => None,
+        0 => return bad(format!("{n_zero} zero ranges without a Jacobian request")),
+        1 => {
+            let (fwd, bwd) = (entries[0], entries[1]);
+            if fwd == NONE || bwd == NONE || !functions[bwd as usize].multi_sweep {
+                return bad(
+                    "the Jacobian entry needs a multi-sweep pair in entries 0 and 1".into(),
+                );
+            }
+            let n_adj = functions[bwd as usize].n_adj;
+            let mut end = 0;
+            for &(b, e) in &zero {
+                if b < end || e <= b || e > n_adj {
+                    return bad(format!(
+                        "Jacobian zero range [{b}, {e}) is not sorted, disjoint and within {n_adj} adjoint cells"
+                    ));
+                }
+                end = e;
+            }
+            Some(zero)
+        }
+        _ => return bad(format!("Jacobian request byte {wants_jacobian}")),
+    };
     if r.at != buf.len() {
         return bad(format!(
             "{} trailing bytes after the SLR1 module",
@@ -775,6 +821,7 @@ pub fn decode(buf: &[u8]) -> Result<Module, Fail> {
     }
     Ok(Module {
         entries,
+        jacobian,
         off,
         types,
         n_vals,

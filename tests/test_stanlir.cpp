@@ -12,6 +12,7 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -37,13 +38,18 @@ struct Model {
   AdResult ad;
 };
 
+// With `pad`, the function first defines that many unread constants, and
+// Module::ops has no spare capacity when build_reverse_ad starts.
 std::unique_ptr<Model> make(const std::function<void(Builder&)>& body,
                             AdOptions opt = {},
-                            FunctionRole role = FunctionRole::LogProb) {
+                            FunctionRole role = FunctionRole::LogProb,
+                            int pad = 0) {
   auto M = std::make_unique<Model>();
   Builder b(M->m);
   M->lp = b.begin_function(role);
+  for (int k = 0; k < pad; ++k) b.constant(0.0);
   body(b);
+  if (pad) M->m.ops.shrink_to_fit();
   M->ad = build_reverse_ad(M->m, M->lp, opt);
   return M;
 }
@@ -344,6 +350,154 @@ void test_multi_sweep_callback() {
     expect_close("callback fd row " + std::to_string(row) + " p1", jac[row][1],
                  fd[1], 1e-6);
   }
+}
+
+// ---------------------------------------------------------------------------
+// touched_adjoint_ranges: a sweep that starts from zero in the ranges and
+// from a poison everywhere else gives the bits of a sweep from an all-zero
+// array, and leaves the poison where it was.
+
+// The forward's parameters and results, whose cells a caller seeds or reads.
+std::vector<ValueId> io_values(const Model& M) {
+  const Function& fwd = M.m.functions[M.ad.fwd_fn];
+  std::vector<ValueId> v = fwd.params;
+  v.insert(v.end(), fwd.results.begin(), fwd.results.end());
+  return v;
+}
+
+int64_t cell_offset(const Model& M, ValueId v) {
+  const Function& bwd = M.m.functions[M.ad.bwd_fn];
+  const uint32_t c =
+      v.v < bwd.val_to_adj_cell.size() ? bwd.val_to_adj_cell[v.v] : kNone;
+  return c == kNone ? -1 : bwd.adj_cell_offset[c];
+}
+
+// One sweep of `r`'s backward after its forward, seeded with `seeds` on the
+// results and `lp_adj`, starting from zero in `zero` and from the poison
+// elsewhere (`zero` null: everywhere zero). Returns the parameter adjoints
+// and leaves the adjoint array in `adj`.
+std::vector<double> sweep_from(const Model& M, InterpRunner& r,
+                               const std::vector<double>& seeds, double lp_adj,
+                               const std::vector<AdjRange>* zero,
+                               std::vector<double>* adj) {
+  IrFrame& f = r.frame();
+  const double poison = std::numeric_limits<double>::signaling_NaN();
+  for (int64_t k = 0; k < f.n_adj; ++k) f.adj[k] = zero ? poison : 0.0;
+  if (zero)
+    for (const AdjRange& z : *zero)
+      for (int64_t k = z.begin; k < z.end; ++k) f.adj[k] = 0.0;
+  const Function& fwd = M.m.functions[M.ad.fwd_fn];
+  size_t s = 0;
+  for (ValueId v : fwd.results) {
+    const int64_t off = cell_offset(M, v);
+    for (int64_t k = 0; k < M.m.type(v).size(); ++k, ++s)
+      if (off >= 0) f.adj[off + k] += seeds[s];
+  }
+  f.tape.rewind_cursors();
+  f.lp_adj = lp_adj;
+  f.mode = 0;
+  if (interpret(M.m, M.ad.bwd_fn, f) != 0) std::rethrow_exception(f.exception);
+  std::vector<double> g;
+  for (ValueId v : fwd.params) {
+    const int64_t off = cell_offset(M, v);
+    for (int64_t k = 0; k < M.m.type(v).size(); ++k)
+      g.push_back(off >= 0 ? f.adj[off + k] : 0.0);
+  }
+  adj->assign(f.adj, f.adj + f.n_adj);
+  return g;
+}
+
+void check_touched(const std::string& what, const Model& M,
+                   const std::vector<double>& x,
+                   const std::vector<std::vector<double>>& seeds,
+                   double lp_adj) {
+  const std::vector<AdjRange> z =
+      touched_adjoint_ranges(M.m, M.ad.bwd_fn, io_values(M));
+  const int64_t n_adj = M.m.functions[M.ad.bwd_fn].n_adj;
+  bool ordered = true;
+  for (size_t k = 0; k < z.size(); ++k) {
+    ordered &= z[k].begin >= 0 && z[k].begin < z[k].end && z[k].end <= n_adj;
+    if (k > 0) ordered &= z[k].begin > z[k - 1].end;
+  }
+  expect_true(what + " ranges sorted, disjoint and inside the array", ordered);
+  expect_true(what + " ranges not empty", !z.empty());
+  auto r = runner(M);
+  for (size_t s = 0; s < seeds.size(); ++s) {
+    std::vector<double> adj0, adj1;
+    // A single-sweep pair pops its tape, so each sweep gets a forward.
+    r->forward(x.data());
+    const std::vector<double> want =
+        sweep_from(M, *r, seeds[s], lp_adj, nullptr, &adj0);
+    r->forward(x.data());
+    const std::vector<double> got =
+        sweep_from(M, *r, seeds[s], lp_adj, &z, &adj1);
+    const std::string tag = what + " seed " + std::to_string(s);
+    bool same = want.size() == got.size();
+    for (size_t k = 0; same && k < want.size(); ++k)
+      same = same_bits(want[k], got[k]);
+    expect_true(tag + " gradient bits", same);
+    // Every cell outside the ranges keeps its poison.
+    bool kept = true;
+    size_t at = 0;
+    for (int64_t k = 0; k < n_adj; ++k) {
+      while (at < z.size() && z[at].end <= k) ++at;
+      const bool inside = at < z.size() && z[at].begin <= k;
+      if (!inside)
+        kept &= same_bits(adj1[(size_t)k],
+                          std::numeric_limits<double>::signaling_NaN());
+    }
+    expect_true(tag + " cells outside untouched", kept);
+  }
+}
+
+void test_touched_adjoint_ranges() {
+  // A multi-sweep callback: a loop that updates its state in place.
+  AdOptions opt;
+  opt.multi_sweep = true;
+  auto cb = make(
+      [&](Builder& b) {
+        const ValueId p0 = b.param(Type::scalar());
+        const ValueId p1 = b.param(Type::scalar());
+        const ValueId zero = b.constant_i32(0), one = b.constant_i32(1);
+        const auto s = b.for_loop(
+            b.constant_i32(0), b.constant_i32(4), {b.concat({p0, p1})},
+            [&](ValueId, const std::vector<ValueId>& c) {
+              const ValueId a = b.extract(c[0], {zero});
+              const ValueId bb = b.extract(c[0], {one});
+              const ValueId na =
+                  b.binary(BinaryOp::Add, a, b.binary(BinaryOp::Mul, p0, bb));
+              const ValueId nb =
+                  b.binary(BinaryOp::Sub, bb, b.unary(UnaryOp::Sin, a));
+              return std::vector<ValueId>{
+                  b.insert(b.insert(c[0], {zero}, na), {one}, nb)};
+            });
+        const ValueId r0 = b.extract(s[0], {zero});
+        b.set_results({r0, b.binary(BinaryOp::Mul, r0, p1)});
+      },
+      opt, FunctionRole::Callback);
+  check_touched("callback", *cb, {0.7, 1.9}, {{1, 0}, {0, 1}, {0.5, -2}}, 0.0);
+  // A log density with a branch, a while loop and an inactive parameter.
+  auto lp = make([&](Builder& b) {
+    const ValueId x = b.param(Type::vec(3));
+    const ValueId d = b.param(Type::scalar(), true, false);
+    const ValueId x0 = b.extract(x, {b.constant_i32(0)});
+    const ValueId x1 = b.extract(x, {b.constant_i32(1)});
+    const auto y = b.if_else(
+        b.cmp(CmpOp::Gt, x0, d),
+        [&] { return std::vector<ValueId>{b.unary(UnaryOp::Exp, x1)}; },
+        [&] { return std::vector<ValueId>{b.unary(UnaryOp::Log, x1)}; });
+    const auto w = b.while_loop(
+        {y[0]},
+        [&](const std::vector<ValueId>& c) {
+          return std::make_pair(b.cmp(CmpOp::Lt, c[0], b.constant(20.0)),
+                                std::vector<ValueId>{c[0]});
+        },
+        [&](const std::vector<ValueId>& c) {
+          return std::vector<ValueId>{b.binary(BinaryOp::Mul, c[0], x0)};
+        });
+    b.target_add(b.binary(BinaryOp::Add, w[0], b.reduce(ReduceOp::Sum, x)));
+  });
+  check_touched("log density", *lp, {1.5, 0.25, -3, 0.5}, {{}}, 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1134,78 +1288,82 @@ struct WhileVecIds {
 };
 
 std::unique_ptr<Model> while_vec_model(int trips, const WhileVecShape& sh,
-                                       WhileVecIds* ids) {
-  return make([&](Builder& b) {
-    const ValueId th0 = b.param(Type::scalar());
-    const ValueId th1 = b.param(Type::scalar());
-    const Type vec4 = Type::vec(4);
-    const ValueId v0 = b.binary(BinaryOp::Mul, b.broadcast(th0, vec4),
-                                b.constant_vec({0.5, 1.0, 1.5, 2.0}));
-    ids->init = v0;
-    const ValueId n = b.constant_i32(trips);
-    const auto run_while = [&](ValueId v_in) {
-      return b.while_loop(
-          {b.constant_i32(0), v_in},
-          [&](const std::vector<ValueId>& x) {
-            ids->bvec = x[1];
-            const ValueId e =
-                b.binary(BinaryOp::Mul, th1, b.extract(x[1], {x[0]}));
-            const ValueId go = b.cmp(CmpOp::Lt, x[0], n);
-            ValueId v = x[1];
-            if (sh.insert_before) {
-              const auto r = b.if_else(
-                  go,
-                  [&] {
-                    const ValueId val = b.binary(
-                        BinaryOp::Add,
-                        b.binary(BinaryOp::Mul,
-                                 b.unary(UnaryOp::Sin, b.extract(v, {x[0]})),
-                                 th1),
-                        e);
-                    return std::vector<ValueId>{b.insert(v, {x[0]}, val)};
-                  },
-                  [&] { return std::vector<ValueId>{v}; });
-              v = r[0];
-            }
-            return std::make_pair(go, std::vector<ValueId>{v, x[0], e});
-          },
-          [&](const std::vector<ValueId>& y) {
-            ids->avec = y[0];
-            ValueId v = y[0];
-            if (!sh.insert_before) {
-              const ValueId val = b.binary(
-                  BinaryOp::Add,
-                  b.binary(BinaryOp::Mul,
-                           b.unary(UnaryOp::Sin, b.extract(v, {y[1]})), th1),
-                  y[2]);
-              v = b.insert(v, {y[1]}, val);
-            }
-            ids->yvec = v;
-            return std::vector<ValueId>{
-                b.binary(BinaryOp::IAdd, y[1], b.constant_i32(1)), v};
-          });
-    };
-    std::vector<ValueId> outs;
-    if (sh.in_for) {
-      const auto f = b.for_loop(b.constant_i32(1), b.constant_i32(2),
-                                {v0, b.constant(0.0)},
-                                [&](ValueId, const std::vector<ValueId>& c) {
-                                  const auto w = run_while(c[0]);
-                                  return std::vector<ValueId>{w[0], w[2]};
-                                });
-      outs = {f[0], ValueId{}, f[1]};
-    } else {
-      outs = run_while(v0);
-    }
-    ids->out = outs[0];
-    b.target_add(b.reduce(
-        ReduceOp::Sum,
-        sh.square ? b.binary(BinaryOp::Mul, outs[0], outs[0]) : outs[0]));
-    b.target_add(outs[2]);
-    if (sh.init_read_after)
-      b.target_add(b.binary(BinaryOp::Mul, b.reduce(ReduceOp::Sum, v0),
-                            b.constant(0.25)));
-  });
+                                       WhileVecIds* ids, int pad = 0) {
+  return make(
+      [&](Builder& b) {
+        const ValueId th0 = b.param(Type::scalar());
+        const ValueId th1 = b.param(Type::scalar());
+        const Type vec4 = Type::vec(4);
+        const ValueId v0 = b.binary(BinaryOp::Mul, b.broadcast(th0, vec4),
+                                    b.constant_vec({0.5, 1.0, 1.5, 2.0}));
+        ids->init = v0;
+        const ValueId n = b.constant_i32(trips);
+        const auto run_while = [&](ValueId v_in) {
+          return b.while_loop(
+              {b.constant_i32(0), v_in},
+              [&](const std::vector<ValueId>& x) {
+                ids->bvec = x[1];
+                const ValueId e =
+                    b.binary(BinaryOp::Mul, th1, b.extract(x[1], {x[0]}));
+                const ValueId go = b.cmp(CmpOp::Lt, x[0], n);
+                ValueId v = x[1];
+                if (sh.insert_before) {
+                  const auto r = b.if_else(
+                      go,
+                      [&] {
+                        const ValueId val = b.binary(
+                            BinaryOp::Add,
+                            b.binary(
+                                BinaryOp::Mul,
+                                b.unary(UnaryOp::Sin, b.extract(v, {x[0]})),
+                                th1),
+                            e);
+                        return std::vector<ValueId>{b.insert(v, {x[0]}, val)};
+                      },
+                      [&] { return std::vector<ValueId>{v}; });
+                  v = r[0];
+                }
+                return std::make_pair(go, std::vector<ValueId>{v, x[0], e});
+              },
+              [&](const std::vector<ValueId>& y) {
+                ids->avec = y[0];
+                ValueId v = y[0];
+                if (!sh.insert_before) {
+                  const ValueId val = b.binary(
+                      BinaryOp::Add,
+                      b.binary(BinaryOp::Mul,
+                               b.unary(UnaryOp::Sin, b.extract(v, {y[1]})),
+                               th1),
+                      y[2]);
+                  v = b.insert(v, {y[1]}, val);
+                }
+                ids->yvec = v;
+                return std::vector<ValueId>{
+                    b.binary(BinaryOp::IAdd, y[1], b.constant_i32(1)), v};
+              });
+        };
+        std::vector<ValueId> outs;
+        if (sh.in_for) {
+          const auto f = b.for_loop(
+              b.constant_i32(1), b.constant_i32(2), {v0, b.constant(0.0)},
+              [&](ValueId, const std::vector<ValueId>& c) {
+                const auto w = run_while(c[0]);
+                return std::vector<ValueId>{w[0], w[2]};
+              });
+          outs = {f[0], ValueId{}, f[1]};
+        } else {
+          outs = run_while(v0);
+        }
+        ids->out = outs[0];
+        b.target_add(b.reduce(
+            ReduceOp::Sum,
+            sh.square ? b.binary(BinaryOp::Mul, outs[0], outs[0]) : outs[0]));
+        b.target_add(outs[2]);
+        if (sh.init_read_after)
+          b.target_add(b.binary(BinaryOp::Mul, b.reduce(ReduceOp::Sum, v0),
+                                b.constant(0.25)));
+      },
+      {}, FunctionRole::LogProb, pad);
 }
 
 void test_while_version_coalescing() {
@@ -1279,6 +1437,28 @@ void test_while_version_coalescing() {
         }
       }
     }
+}
+
+// build_reverse_ad zeroes the adjoint cell of a versioned value after the
+// op that defines it (release_defs). It held that op by reference while it
+// emitted the AdjZero, which can move Module::ops, and then read the op's
+// output count from freed memory (AddressSanitizer, MallocScribble). The
+// padding moves the growth of Module::ops onto each emission in turn; the
+// gradient stays that of the unpadded program.
+void test_release_defs_moving_ops() {
+  const WhileVecShape sh{false, false, false, false};
+  const std::vector<double> th = {0.7, -0.4};
+  WhileVecIds ids;
+  double want_lp = 0;
+  const std::vector<double> want =
+      gradient(*runner(*while_vec_model(3, sh, &ids)), th, &want_lp);
+  for (int pad = 1; pad <= 256; ++pad) {
+    auto M = while_vec_model(3, sh, &ids, pad);
+    double lp = 0;
+    const std::vector<double> g = gradient(*runner(*M), th, &lp);
+    expect_true("pad " + std::to_string(pad) + " lp", lp == want_lp);
+    expect_true("pad " + std::to_string(pad) + " gradient", g == want);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1745,7 +1925,7 @@ void test_cleanup_and_slr1() {
                                 std::memcmp(slr.data(), "SLR1", 4) == 0);
   expect_true("SLR1 version", read_u32(slr, 4) == STANLI_SLR1_VERSION);
   expect_true("SLR1 abi", read_u32(slr, 8) == STANLI_JIT_ABI_VERSION);
-  expect_true("SLR1 entries", read_u32(slr, 12) == STANLI_JIT_ENTRY_COUNT &&
+  expect_true("SLR1 entries", read_u32(slr, 12) == STANLI_SLR1_ENTRY_COUNT &&
                                   read_u32(slr, 16) == ad.fwd_fn &&
                                   read_u32(slr, 20) == ad.bwd_fn &&
                                   read_u32(slr, 24) == kNone &&
@@ -1764,6 +1944,19 @@ void test_cleanup_and_slr1() {
               read_u32(slr, 36 + 4 * n_words) == m.types.size());
   expect_true("SLR1 deterministic",
               serialize_slr1(m, ad.fwd_fn, ad.bwd_fn) == slr);
+  // SLR1 v3 ends with the Jacobian request and its zero ranges.
+  const size_t n = slr.size();
+  expect_true("SLR1 no Jacobian request",
+              n > 5 && slr[n - 5] == 0 && read_u32(slr, n - 4) == 0);
+  const std::vector<AdjRange> zero{{0, 3}, {5, 6}};
+  const std::vector<uint8_t> jac =
+      serialize_slr1(m, ad.fwd_fn, ad.bwd_fn, kNone, kNone, &zero);
+  expect_true("SLR1 Jacobian request",
+              jac.size() == n + 32 &&
+                  std::equal(slr.begin(), slr.end() - 5, jac.begin()) &&
+                  jac[n - 5] == 1 && read_u32(jac, n - 4) == 2 &&
+                  read_u32(jac, n) == 0 && read_u32(jac, n + 8) == 3 &&
+                  read_u32(jac, n + 16) == 5 && read_u32(jac, n + 24) == 6);
   // The offsets address the real fields.
   IrFrame f;
   f.lp = 12.5;
@@ -1928,6 +2121,7 @@ int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
       {"multi_sweep_callback", test_multi_sweep_callback},
+      {"touched_adjoint_ranges", test_touched_adjoint_ranges},
       {"reentrant_nested_frame", test_reentrant_nested_frame},
       {"errors", test_errors},
       {"static_var_activity", test_static_var_activity},
@@ -1942,6 +2136,7 @@ int main() {
       {"filled_values", test_filled_values},
       {"cleanup_and_slr1", test_cleanup_and_slr1},
       {"while_version_coalescing", test_while_version_coalescing},
+      {"release_defs_moving_ops", test_release_defs_moving_ops},
       {"unit_seed_marking", test_unit_seed_marking},
       {"density_pullback_inline", test_density_pullback_inline},
       {"density_pullback_long", test_density_pullback_long},

@@ -7,7 +7,8 @@
 //! frame (values, adjoints, lp, tape and errors) to match bit for bit.
 
 use crate::slr1::{
-    op, FrameOffsets, ABI_VERSION, FRAME_OFFSET_WORDS, NONE, SLR1_MAGIC, SLR1_VERSION,
+    op, FrameOffsets, ABI_VERSION, ENTRY_COUNT, ENTRY_JACOBIAN, FRAME_OFFSET_WORDS, NONE,
+    SLR1_ENTRY_COUNT, SLR1_MAGIC, SLR1_VERSION,
 };
 use crate::{fns, Code, Exec, Options};
 use std::mem::offset_of;
@@ -45,6 +46,8 @@ struct OpRec {
 
 struct FnRec {
     body: u32,
+    /// Function::params, all active.
+    params: Vec<u32>,
     /// Function::results.
     results: Vec<u32>,
     n_adj: i64,
@@ -67,6 +70,10 @@ struct Builder {
     sites: Vec<SiteRec>,
     messages: Vec<Vec<u8>>,
     entries: [u32; 4],
+    /// The Jacobian request: the zero ranges, when the module asks for one.
+    jacobian: Option<Vec<(i64, i64)>>,
+    /// Function k is a multi-sweep backward when multi_sweep[k] is set.
+    multi_sweep: Vec<bool>,
     /// The region that new ops go to.
     cur: Vec<u32>,
 }
@@ -148,6 +155,7 @@ impl Builder {
         self.cur = vec![body];
         self.functions.push(FnRec {
             body,
+            params: Vec::new(),
             results: Vec::new(),
             n_adj: 0,
             cells: Vec::new(),
@@ -333,11 +341,17 @@ impl Builder {
             }
         }
         u32_(&mut w, self.functions.len() as u32);
-        for f in &self.functions {
+        for (fi, f) in self.functions.iter().enumerate() {
             u32_(&mut w, f.body);
             u8_(&mut w, 0);
-            u8_(&mut w, 0);
-            u32_(&mut w, 0); // params
+            u8_(&mut w, u8::from(self.multi_sweep.get(fi) == Some(&true)));
+            u32_(&mut w, f.params.len() as u32);
+            for &p in &f.params {
+                u32_(&mut w, p);
+            }
+            for _ in &f.params {
+                u8_(&mut w, 1); // active
+            }
             u32_(&mut w, f.results.len() as u32);
             for &r in &f.results {
                 u32_(&mut w, r);
@@ -378,6 +392,13 @@ impl Builder {
             u32_(&mut w, 0); // chunks
             u32_(&mut w, 0); // shapes
             u8_(&mut w, 0); // tuple
+        }
+        let zero = self.jacobian.clone().unwrap_or_default();
+        u8_(&mut w, u8::from(self.jacobian.is_some()));
+        u32_(&mut w, zero.len() as u32);
+        for (b, e) in zero {
+            i64_(&mut w, b);
+            i64_(&mut w, e);
         }
         w
     }
@@ -1284,6 +1305,13 @@ fn abi_matches_the_header() {
     }
     assert!(ours.contains(&format!("#define STANLI_JIT_ABI_VERSION {ABI_VERSION}u")));
     assert!(ours.contains(&format!("#define STANLI_SLR1_VERSION {SLR1_VERSION}u")));
+    assert!(ours.contains(&format!(
+        "#define STANLI_JIT_ENTRY_JACOBIAN {ENTRY_JACOBIAN}\n"
+    )));
+    assert!(ours.contains(&format!("#define STANLI_JIT_ENTRY_COUNT {ENTRY_COUNT}\n")));
+    assert!(ours.contains(&format!(
+        "#define STANLI_SLR1_ENTRY_COUNT {SLR1_ENTRY_COUNT}\n"
+    )));
 
     let fields = c_names(
         &ours,
@@ -2063,4 +2091,239 @@ fn kernel_calls_outside_loops_are_capped() {
     );
     let (rc, msg) = compile_status(&kernel_calls(64, false));
     assert_eq!(rc, 0, "{msg}");
+}
+
+/// The body sizes of the loops that compiling `b` at opt level 2 peels.
+fn peeled(b: &Builder) -> Vec<usize> {
+    crate::lower::PEELED.with(|p| p.borrow_mut().clear());
+    let (rc, msg) = compile_status(b);
+    assert_eq!(rc, 0, "{msg}");
+    crate::lower::PEELED.with(|p| p.borrow().clone())
+}
+
+/// Peeling copies a loop's body with the loops that it nests, so a loop
+/// is peeled only when its nested loops are small; the nested loops inside
+/// its fast copy are peeled as well. Every case computes the bits of the
+/// plain lowering.
+#[test]
+fn loops_that_nest_large_loops_are_not_peeled() {
+    let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
+    for (inner_extra, want) in [(0, vec![8, 4]), (16, vec![20])] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let nb = b.arg(1, xs.len() as u32);
+        let lo = b.konst(0.0);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let inner = b.for_loop(lo, hi, &[c[0]], |b, jv, d| {
+                let mut p = b.extract(x, jv);
+                for _ in 0..inner_extra {
+                    p = b.binary(B_MUL, p, xi);
+                }
+                p = b.binary(B_MUL, xi, p);
+                vec![b.binary(B_ADD, d[0], p)]
+            });
+            vec![b.binary(B_ADD, inner[0], xi)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        let mut data = xs.to_vec();
+        data.push((xs.len() - 1) as f64);
+        // The inner body holds Extract, Mul, Add, Yield and the extra Muls;
+        // the outer body adds Extract, For, Add and Yield.
+        assert_eq!(peeled(&b), want, "{inner_extra} extra ops");
+        same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+    }
+}
+
+/// Outside light loops, a loop that nests a large loop is still peeled:
+/// its fast copy defers Select arms, which the nested size does not bound.
+/// A kernel call makes the outer loop not light.
+#[test]
+fn loops_outside_light_regions_keep_peeling() {
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.arg(6, 0);
+    let nb = b.arg(1, 6);
+    let lo = b.konst(0.0);
+    let hi = b.extract(nb, lo);
+    let z = b.konst(0.0);
+    b.for_loop(lo, hi, &[z], |b, iv, c| {
+        let xi = b.extract(x, iv);
+        let y = b.scalar();
+        b.emit(op::CALL_KERNEL, 0, 0, &[xi], &[y], 0, 0, 0);
+        let inner = b.for_loop(lo, hi, &[c[0]], |b, jv, d| {
+            let mut p = b.extract(x, jv);
+            for _ in 0..16 {
+                p = b.binary(B_MUL, p, y);
+            }
+            vec![b.binary(B_ADD, d[0], p)]
+        });
+        vec![inner[0]]
+    });
+    b.entries[0] = fwd;
+    // The inner body: Extract, 16 Muls, Add and Yield. The outer body adds
+    // Extract, CallKernel, For and Yield. The inner loop is peeled in the
+    // outer's fast copy.
+    assert_eq!(peeled(&b), vec![23, 19]);
+}
+
+// ---- the Jacobian entry ----------------------------------------------------
+
+const OP_ADJ_READ: u16 = 37;
+const OP_ADJ_ACCUM: u16 = 35;
+
+/// f(p) = [p0 * p1, p0 * p0, p1] over p = [p0, p1]: a forward without a
+/// tape and a multi-sweep backward that reads each result's adjoint. Its
+/// rows run through the Jacobian entry and, as the runtime ran them
+/// before, through one backward entry call per row from an all-zero
+/// adjoint array.
+fn jacobian_pair(zero: Option<Vec<(i64, i64)>>) -> (Builder, i64) {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let p = b.vec(2);
+    let i0 = b.konst(0.0);
+    let i1 = b.konst(1.0);
+    let p0 = b.extract(p, i0);
+    let p1 = b.extract(p, i1);
+    let y0 = b.binary(B_MUL, p0, p1);
+    let y1 = b.binary(B_MUL, p0, p0);
+    let y2 = b.emit1(op::COPY, 0, &[p1], 1);
+    b.functions[fwd as usize].params = vec![p];
+    b.functions[fwd as usize].results = vec![y0, y1, y2];
+    let bwd = b.begin_function();
+    let s0 = b.emit1(OP_ADJ_READ, 0, &[y0], 1);
+    let s1 = b.emit1(OP_ADJ_READ, 0, &[y1], 1);
+    let s2 = b.emit1(OP_ADJ_READ, 0, &[y2], 1);
+    // d/dp0 = s0 * p1 + 2 * s1 * p0, d/dp1 = s0 * p0 + s2.
+    let a = b.binary(B_MUL, s0, p1);
+    let two = b.konst(2.0);
+    let t = b.binary(B_MUL, s1, p0);
+    let c = b.binary(B_MUL, two, t);
+    let g0 = b.binary(B_ADD, a, c);
+    let d = b.binary(B_MUL, s0, p0);
+    let g1 = b.binary(B_ADD, d, s2);
+    b.emit(OP_ADJ_ACCUM, A_INDEX, 0, &[p, g0, i0], &[], 0, 0, 0);
+    b.emit(OP_ADJ_ACCUM, A_INDEX, 0, &[p, g1, i1], &[], 0, 0, 0);
+    b.functions[bwd as usize].params = vec![p];
+    b.cells(bwd, &[y2, p, y0, y1]);
+    let (cells, map, n_adj) = {
+        let f = &b.functions[bwd as usize];
+        (f.cells.clone(), f.val_to_cell.clone(), f.n_adj)
+    };
+    let fr = &mut b.functions[fwd as usize];
+    fr.cells = cells;
+    fr.val_to_cell = map;
+    fr.n_adj = n_adj;
+    b.multi_sweep = vec![false, true];
+    b.entries[0] = fwd;
+    b.entries[1] = bwd;
+    b.jacobian = zero;
+    (b, n_adj)
+}
+
+#[test]
+fn jacobian_entry_matches_one_sweep_per_row() {
+    let (b, n_adj) = jacobian_pair(Some(vec![(0, 5)]));
+    let off = offsets();
+    let slr = b.serialize(&off);
+    let table = callouts();
+    let p = [0.75, -1.5];
+    let cell = |v: u32| b.functions[1].cells[b.functions[1].val_to_cell[v as usize] as usize];
+    let p_cell = cell(b.functions[0].params[0]);
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        // One backward per row, each from zero, through exec_run.
+        let mut t = TestFrame::new(&b, n_adj, Vec::new(), &table);
+        t.vals[0..2].copy_from_slice(&p);
+        assert_eq!(t.run(&j, 0), 0);
+        let mut want = Vec::new();
+        for &y in &b.functions[0].results.clone() {
+            t.adj.iter_mut().for_each(|a| *a = 0.0);
+            t.adj[cell(y) as usize] = 1.0;
+            assert_eq!(t.run(&j, 1), 0);
+            want.extend_from_slice(&t.adj[p_cell as usize..p_cell as usize + 2]);
+        }
+        assert_eq!(want, vec![-1.5, 0.75, 1.5, 0.0, 0.0, 1.0]);
+        // The entry refuses exec_run: it needs its io.
+        assert_eq!(t.run(&j, ENTRY_JACOBIAN as u32), crate::EXEC_ERR_INVALID);
+        // The Jacobian entry, from dirty values and adjoints, into padded
+        // rows with the results.
+        let mut u = TestFrame::new(&b, n_adj, Vec::new(), &table);
+        u.vals.iter_mut().for_each(|v| *v = 5.0);
+        u.adj.iter_mut().for_each(|a| *a = 9.0);
+        u.f.lp = 3.0;
+        let mut results = [0.0; 3];
+        let mut rows = [7.0; 9];
+        let cols = [rows.as_mut_ptr()];
+        let strides = [3i64];
+        let inputs = [p.as_ptr()];
+        let io = [
+            inputs.as_ptr() as usize,
+            results.as_mut_ptr() as usize,
+            cols.as_ptr() as usize,
+            strides.as_ptr() as usize,
+        ];
+        let (mut f, mut base) = (std::ptr::null(), std::ptr::null());
+        let rc = unsafe {
+            crate::stanli_jit_exec_entry(j.exec, ENTRY_JACOBIAN as u32, &mut f, &mut base)
+        };
+        assert_eq!(rc, 0);
+        let entry: extern "C" fn(*mut u8, *const u8, *const usize) -> i32 =
+            unsafe { std::mem::transmute(f) };
+        let rc = entry(&mut *u as *mut TestFrame as *mut u8, base, io.as_ptr());
+        assert_eq!(rc, 0);
+        assert_eq!(results, [-1.125, 0.5625, -1.5]);
+        assert_eq!(u.vals[0..2], p);
+        assert_eq!((u.f.lp, u.f.lp_adj, u.f.mode), (0.0, 0.0, 0));
+        for r in 0..3 {
+            assert_eq!(rows[3 * r..3 * r + 2], want[2 * r..2 * r + 2], "row {r}");
+            assert_eq!(rows[3 * r + 2], 7.0, "padding of row {r}");
+        }
+    }
+}
+
+#[test]
+fn jacobian_requests_are_checked() {
+    let off = offsets();
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: 0,
+        opt_level: 1,
+        reserved: 0,
+    };
+    let compile = |b: &Builder| {
+        let slr = b.serialize(&off);
+        let mut code: Code = crate::empty_code();
+        let rc = unsafe {
+            crate::stanli_jit_compile(
+                slr.as_ptr(),
+                slr.len(),
+                &opt,
+                &mut code,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let has = code.entry_offset[ENTRY_JACOBIAN] != crate::NO_ENTRY;
+        unsafe { crate::stanli_jit_code_free(&mut code) };
+        (rc, has)
+    };
+    assert_eq!(compile(&jacobian_pair(None).0), (0, false));
+    assert_eq!(compile(&jacobian_pair(Some(vec![(0, 5)])).0), (0, true));
+    for bad in [
+        vec![(0, 6)],
+        vec![(2, 2)],
+        vec![(3, 5), (0, 2)],
+        vec![(-1, 2)],
+    ] {
+        assert_eq!(compile(&jacobian_pair(Some(bad)).0).0, crate::ERR_BAD_IR);
+    }
+    let (mut single, _) = jacobian_pair(Some(vec![(0, 5)]));
+    single.multi_sweep = vec![false, false];
+    assert_eq!(compile(&single).0, crate::ERR_BAD_IR);
 }

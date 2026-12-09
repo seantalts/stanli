@@ -11,6 +11,7 @@
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
 
 #include <stan/math.hpp>
 
@@ -48,44 +49,6 @@ void lse_bwd(KernelCtx& ctx) {
       ctx.out_adj * Eigen::Map<const Eigen::ArrayXd>(ctx.scratch, n);
 }
 
-// ---- log_sum_exp over a runtime slice --------------------------------------
-// log_sum_exp(x[lo:hi]) with integer bounds known only at run time: in[1]
-// and in[2] hold lo and hi. The slice takes the exact OP_LOG_SUM_EXP path;
-// an empty slice (hi < lo) is -inf, as Stan's empty log_sum_exp is.
-struct LseRange {
-  int64_t begin = 0, len = 0;
-};
-
-LseRange lse_range(const KernelCtx& ctx) {
-  const double lo = ctx.in[1].data[0], hi = ctx.in[2].data[0];
-  if (!std::isfinite(lo) || !std::isfinite(hi) || std::trunc(lo) != lo ||
-      std::trunc(hi) != hi)
-    throw std::out_of_range("log_sum_exp: slice bounds are not integers");
-  if (hi < lo) return {};
-  if (lo < 1 || hi > static_cast<double>(ctx.in[0].len))
-    throw std::out_of_range("log_sum_exp: slice index out of range");
-  return {static_cast<int64_t>(lo) - 1, static_cast<int64_t>(hi - lo) + 1};
-}
-
-void lse_range_fwd(KernelCtx& ctx) {
-  const LseRange r = lse_range(ctx);
-  if (r.len == 0) {
-    ctx.out.data[0] = -std::numeric_limits<double>::infinity();
-    return;
-  }
-  ctx.out.data[0] =
-      lse_fwd_partials(ctx.in[0].data + r.begin, r.len, ctx.scratch + r.begin);
-}
-
-void lse_range_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  const LseRange r = lse_range(ctx);
-  if (r.len == 0) return;
-  Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[0].data + r.begin, r.len) +=
-      ctx.out_adj *
-      Eigen::Map<const Eigen::ArrayXd>(ctx.scratch + r.begin, r.len);
-}
-
 // ---- log_sum_exp over packed rows -----------------------------------------
 // One flat row-major input, idata[0] = row width K, and one scalar output per
 // row. Each row takes the exact scalar OP_LOG_SUM_EXP path above. Reduction is
@@ -113,6 +76,31 @@ void lse_rows_bwd(KernelCtx& ctx) {
     Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[0].data + off, K) +=
         scale * Eigen::Map<const Eigen::ArrayXd>(ctx.scratch + off, K);
   }
+}
+
+// ---- a StanLIR reduction over packed rows -----------------------------------
+// One flat row-major input of out.len rows, idata[0] = row width K; variant
+// = the ReduceOp (Sum in order, or LogSumExp). Each row takes the
+// interpreter's reduce_value and its pullback reduce_pullback, so a row has
+// the bits of the Reduce op that a loop trip ran on it.
+void reduce_rows_fwd(KernelCtx& ctx) {
+  assert(ctx.n_idata == 1);
+  const int64_t K = ctx.idata[0];
+  assert(K > 0 && ctx.in[0].len == ctx.out.len * K);
+  const auto op = (ir::ReduceOp)ctx.variant;
+  for (int64_t r = 0; r < ctx.out.len; ++r)
+    ctx.out.data[r] = ir::reduce_row_value(op, ctx.in[0].data + r * K, K);
+}
+
+void reduce_rows_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  assert(ctx.n_idata == 1);
+  const int64_t K = ctx.idata[0];
+  const auto op = (ir::ReduceOp)ctx.variant;
+  for (int64_t r = 0; r < ctx.out.len; ++r)
+    ir::reduce_row_pullback(op, ctx.in[0].data + r * K, K, ctx.out.data[r],
+                            ctx.out_adj_vec.data[r],
+                            ctx.in_adj[0].data + r * K);
 }
 
 // ---- plain sum over packed rows -------------------------------------------
@@ -243,15 +231,57 @@ void log_mix_fwd(KernelCtx& ctx) {
   });
 }
 
+// ---- StanLIR specials on containers -----------------------------------------
+// OP_SPECIAL_ELEMENTWISE: idata[0] is a STANLI_JIT_SPECIAL_* id, the inputs
+// (2, or 3 for log_mix) are each one element or n, and out[i] is the special
+// of element i. The forward and the pullback are the interpreter's own
+// (special_value, special_pullback) and the pullback runs in the
+// interpreter's order, i ascending and each partial added straight to its
+// cell, so the call has the bits of the StanLIR Binary or Ternary op it
+// replaces, a broadcast operand included.
+void special_ew_fwd(KernelCtx& ctx) {
+  const uint32_t id = (uint32_t)ctx.idata[0];
+  const int64_t n = ctx.out.len;
+  const auto at = [&](int k, int64_t i) {
+    return k < ctx.n_in ? ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i] : 0.0;
+  };
+  for (int64_t i = 0; i < n; ++i)
+    ctx.out.data[i] = ir::special_value(id, at(0, i), at(1, i), at(2, i));
+}
+
+void special_ew_bwd(KernelCtx& ctx) {
+  const uint32_t id = (uint32_t)ctx.idata[0];
+  const int64_t n = ctx.out.len;
+  const auto at = [&](int k, int64_t i) {
+    return k < ctx.n_in ? ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i] : 0.0;
+  };
+  double* cell[3] = {nullptr, nullptr, nullptr};
+  for (int k = 0; k < ctx.n_in && k < 3; ++k) cell[k] = ctx.in_adj[k].data;
+  for (int64_t i = 0; i < n; ++i) {
+    double* c[3];
+    double adj[3];
+    for (int k = 0; k < 3; ++k) {
+      c[k] = cell[k] ? cell[k] + (ctx.in_adj[k].len == 1 ? 0 : i) : nullptr;
+      adj[k] = c[k] ? *c[k] : 0.0;
+    }
+    ir::special_pullback(id, at(0, i), at(1, i), at(2, i), ctx.out.data[i],
+                         ctx.out_adj_vec.data[i], adj);
+    for (int k = 0; k < 3; ++k)
+      if (c[k]) *c[k] = adj[k];
+  }
+}
+
 }  // namespace
 
 void register_mixture_kernels() {
+  register_kernel(OP_SPECIAL_ELEMENTWISE,
+                  Kernel{special_ew_fwd, special_ew_bwd, nullptr});
   register_kernel(OP_LOG_SUM_EXP, Kernel{lse_fwd, lse_bwd, lse_scratch});
-  register_kernel(OP_LOG_SUM_EXP_RANGE,
-                  Kernel{lse_range_fwd, lse_range_bwd, lse_scratch});
   register_kernel(OP_LOG_SUM_EXP_ROWS,
                   Kernel{lse_rows_fwd, lse_rows_bwd, lse_scratch});
   register_kernel(OP_SUM_ROWS, Kernel{sum_rows_fwd, sum_rows_bwd, nullptr});
+  register_kernel(OP_REDUCE_ROWS,
+                  Kernel{reduce_rows_fwd, reduce_rows_bwd, nullptr});
   register_kernel(
       OP_LSE2, with_cached_micro(Kernel{lse2_fwd, mix_bwd<2>, mix_scratch<2>},
                                  mix_micro<2>));

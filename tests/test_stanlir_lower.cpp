@@ -4,10 +4,13 @@
 // form and against central finite differences of the values-only function.
 // The callback cases compare their values bit for bit with Stan Math's
 // double overloads and their Jacobians with the analytic ones.
+#include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -15,6 +18,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1128,6 +1132,203 @@ void test_more_review() {
   }
 }
 
+// --- the fused callback Jacobian
+//
+// InterpRunner::callback_jacobian runs one forward, then one reverse sweep
+// per result element, and writes the rows where a sink says. The oracle is
+// the runner's public sweeps, which is how it computed the Jacobian before:
+// callback_forward, then callback_backward seeded with one result element
+// at a time from an all-zero adjoint array. The two agree bit for bit on the
+// interpreter and on native code, and the two engines agree with each other.
+
+bool same_bits(const std::vector<double>& a, const std::vector<double>& b) {
+  return a.size() == b.size() &&
+         (a.empty() ||
+          std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
+}
+
+struct Jac {
+  std::vector<double> out, jac;
+};
+
+Jac oracle_jacobian(InterpRunner& r, const std::vector<double>& in) {
+  const int64_t n_in = r.n_params(), n_out = r.n_results();
+  Jac j;
+  j.out.assign((size_t)n_out, 0.0);
+  j.jac.assign((size_t)(n_out * n_in), 0.0);
+  r.callback_forward(in.data(), j.out.data());
+  std::vector<double> seed((size_t)n_out, 0.0);
+  for (int64_t k = 0; k < n_out; ++k) {
+    seed[(size_t)k] = 1.0;
+    r.callback_backward(seed.data(), j.jac.data() + k * n_in);
+    seed[(size_t)k] = 0.0;
+  }
+  return j;
+}
+
+// Each parameter's values in the packed input.
+std::vector<const double*> split(const std::vector<int64_t>& lens,
+                                 const std::vector<double>& in) {
+  std::vector<const double*> ins;
+  const double* at = in.data();
+  for (int64_t len : lens) {
+    ins.push_back(at);
+    at += len;
+  }
+  return ins;
+}
+
+// Whole rows of an n_out x n_in matrix: each parameter's columns start at
+// its offset in the row.
+template <typename Runner>
+Jac fused_full(Runner& r, const std::vector<int64_t>& lens,
+               const std::vector<double>& in, int64_t n_out) {
+  const int64_t n_in = (int64_t)in.size();
+  Jac j;
+  j.out.assign((size_t)n_out, 0.0);
+  j.jac.assign((size_t)(n_out * n_in), 0.0);
+  std::vector<double*> cols;
+  std::vector<int64_t> stride;
+  int64_t at = 0;
+  for (int64_t len : lens) {
+    cols.push_back(j.jac.data() + at);
+    stride.push_back(n_in);
+    at += len;
+  }
+  const std::vector<const double*> ins = split(lens, in);
+  r.callback_jacobian(
+      JacobianIo{ins.data(), j.out.data(), cols.data(), stride.data()});
+  return j;
+}
+
+// Every other parameter, each in a block of its own whose rows have one
+// padding element, and no results: the padding keeps its fill and each
+// block holds the oracle's columns.
+void check_partial(const std::string& what, InterpRunner& r,
+                   const std::vector<int64_t>& lens,
+                   const std::vector<double>& in, const Jac& want) {
+  const int64_t n_in = (int64_t)in.size(), n_out = r.n_results();
+  const double fill = 7.25;
+  std::vector<std::vector<double>> blocks(lens.size());
+  std::vector<double*> cols(lens.size(), nullptr);
+  std::vector<int64_t> stride(lens.size(), 0);
+  for (size_t p = 0; p < lens.size(); p += 2) {
+    blocks[p].assign((size_t)(n_out * (lens[p] + 1)), fill);
+    cols[p] = blocks[p].data();
+    stride[p] = lens[p] + 1;
+  }
+  const std::vector<const double*> ins = split(lens, in);
+  r.callback_jacobian(
+      JacobianIo{ins.data(), nullptr, cols.data(), stride.data()});
+  bool ok = true;
+  int64_t at = 0;
+  for (size_t p = 0; p < lens.size(); at += lens[p], ++p) {
+    if (!cols[p]) continue;
+    for (int64_t row = 0; row < n_out; ++row) {
+      const double* b = blocks[p].data() + row * stride[p];
+      ok &= std::memcmp(b, want.jac.data() + row * n_in + at,
+                        (size_t)lens[p] * sizeof(double)) == 0;
+      ok &= ::same_bits(b[lens[p]], fill);
+    }
+  }
+  expect_true(what + " partial sink", ok);
+}
+
+// out and the whole n_out x n_in Jacobian, row-major.
+void full_jacobian(StanLirRunner& r, const double* in, double* out,
+                   double* jac) {
+  const int64_t n_in = r.program().n_inputs();
+  std::vector<double*> cols;
+  std::vector<int64_t> stride;
+  int64_t at = 0;
+  for (const LiveIn& li : r.program().ins) {
+    cols.push_back(jac + at);
+    stride.push_back(n_in);
+    at += li.len;
+  }
+  std::vector<const double*> ins;
+  for (const LiveIn& li : r.program().ins) {
+    ins.push_back(in);
+    in += li.len;
+  }
+  r.callback_jacobian(JacobianIo{ins.data(), out, cols.data(), stride.data()});
+}
+
+void check_fused(const std::string& name,
+                 const std::shared_ptr<const StanLirProgram>& program,
+                 const std::vector<std::vector<double>>& inputs) {
+  const Module& m = *program->module;
+  const AdResult ad = program->ad;
+  std::vector<int64_t> lens;
+  for (ValueId p : m.functions[ad.fwd_fn].params)
+    lens.push_back(m.type(p).size());
+  std::vector<Jac> by_engine[2];
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag = name + (native ? " native" : " interp");
+    InterpRunner oracle(m, ad, program->plain_fn);
+    InterpRunner fused(m, ad, program->plain_fn);
+    if (native) {
+      JitPolicy policy;
+      policy.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = ad.fwd_fn;
+      e.bwd = ad.bwd_fn;
+      e.jvp = program->plain_fn;
+      e.jacobian = true;
+      const auto code = JitRunner::compile(m, e, policy, tag);
+      if (!code->compiled()) {
+        ++failures;
+        std::printf("FAIL %s compiles: %s\n", tag.c_str(),
+                    code->fallback().c_str());
+        break;
+      }
+      expect_true(tag + " has a Jacobian entry",
+                  code->direct(ad.fwd_fn, ad.bwd_fn).jac != nullptr);
+      oracle.set_jit(code);
+      fused.set_jit(code);
+    }
+    for (size_t k = 0; k < inputs.size(); ++k) {
+      const std::vector<double>& in = inputs[k];
+      const std::string at = tag + " input " + std::to_string(k);
+      const Jac want = oracle_jacobian(oracle, in);
+      const Jac got = fused_full(fused, lens, in, fused.n_results());
+      expect_true(at + " results", same_bits(got.out, want.out));
+      expect_true(at + " rows", same_bits(got.jac, want.jac));
+      check_partial(at, fused, lens, in, want);
+      // Leave other adjoints, tape cursors and values behind: a sweep with
+      // another seed, then a values-only forward.
+      std::vector<double> seed((size_t)fused.n_results()), g(in.size());
+      for (size_t s = 0; s < seed.size(); ++s)
+        seed[s] = 0.375 * (double)(s + 1);
+      fused.callback_backward(seed.data(), g.data());
+      fused.forward_double(in.data());
+      const Jac again = fused_full(fused, lens, in, fused.n_results());
+      expect_true(at + " rows after other sweeps",
+                  same_bits(again.jac, want.jac));
+      by_engine[native].push_back(got);
+    }
+  }
+  if (!by_engine[1].empty())
+    for (size_t k = 0; k < inputs.size(); ++k) {
+      const std::string at = name + " input " + std::to_string(k);
+      expect_true(at + " native results match the interpreter",
+                  same_bits(by_engine[1][k].out, by_engine[0][k].out));
+      expect_true(at + " native rows match the interpreter",
+                  same_bits(by_engine[1][k].jac, by_engine[0][k].jac));
+    }
+  // The runner seam, with the program's own JIT slot.
+  StanLirRunner r(program, true);
+  const Jac want = by_engine[0].empty() ? Jac{} : by_engine[0][0];
+  const Jac got = fused_full(r, lens, inputs[0], program->n_outputs());
+  expect_true(name + " runner rows", same_bits(got.jac, want.jac));
+  JitPolicy env;
+  env.apply_env();
+  if (jit_available() && env.mode != JitMode::Off)
+    expect_true(name + " runner runs native code",
+                r.engine() == Engine::Native);
+}
+
 // --- callbacks
 
 FunDef oscillator() {
@@ -1164,7 +1365,7 @@ void test_ode_callback() {
   // inputs: t, y[2], theta
   const std::vector<double> in{0.25, 0.7, -1.3, 2.5};
   std::vector<double> out(2), jac(2 * 4);
-  r.callback_jacobian(in.data(), out.data(), jac.data());
+  full_jacobian(r, in.data(), out.data(), jac.data());
   close("ode f0", out[0], -1.3);
   close("ode f1", out[1], -2.5 * 0.7);
   const double want[2][4] = {{0, 0, 1, 0}, {0, -2.5, 0, -0.7}};
@@ -1178,6 +1379,7 @@ void test_ode_callback() {
   r.callback_backward(seed, g1.data());
   r.callback_backward(seed, g2.data());
   for (int j = 0; j < 4; ++j) expect_eq("ode sweep repeat", g1[j], g2[j]);
+  check_fused("ode", res.program, {in, {-3.5, 0.0, -0.0, 1e-300}});
 }
 
 void test_dae_algebra_quadrature() {
@@ -1218,13 +1420,14 @@ void test_dae_algebra_quadrature() {
       // t, y[2], yp[2], k
       const std::vector<double> in{0, 1.5, -2, 0.25, 0.5, 3};
       std::vector<double> out(2), jac(12);
-      r.callback_jacobian(in.data(), out.data(), jac.data());
+      full_jacobian(r, in.data(), out.data(), jac.data());
       close("dae r0", out[0], 0.25 + 4.5);
       close("dae r1", out[1], 0.5 - 6);
       const double want[2][6] = {{0, 3, 0, 1, 0, 1.5}, {0, 0, 3, 0, 1, -2}};
       for (int i = 0; i < 2; ++i)
         for (int j = 0; j < 6; ++j)
           close("dae jac", jac[(size_t)(i * 6 + j)], want[i][j]);
+      check_fused("dae", res.program, {in});
     }
   }
   {
@@ -1239,12 +1442,13 @@ void test_dae_algebra_quadrature() {
       StanLirRunner r(res.program, false);
       const std::vector<double> in{0, 1, 2, 0.5, 0.25};
       std::vector<double> out(2), jac(10);
-      r.callback_jacobian(in.data(), out.data(), jac.data());
+      full_jacobian(r, in.data(), out.data(), jac.data());
       close("algebra f0", out[0], 0.5);
       const double want[2][5] = {{0, 1, 0, -1, 0}, {0, 0, 1, 0, -1}};
       for (int i = 0; i < 2; ++i)
         for (int j = 0; j < 5; ++j)
           close("algebra jac", jac[(size_t)(i * 5 + j)], want[i][j]);
+      check_fused("algebra", res.program, {in});
     }
   }
   {
@@ -1260,10 +1464,11 @@ void test_dae_algebra_quadrature() {
       const double x = 0.8, th = 1.25;
       const std::vector<double> in{x, 0.0, th};
       std::vector<double> out(1), jac(3);
-      r.callback_jacobian(in.data(), out.data(), jac.data());
+      full_jacobian(r, in.data(), out.data(), jac.data());
       close("integrand", out[0], x * std::exp(-th * x));
       close("integrand d/dtheta", jac[2], -x * x * std::exp(-th * x));
       expect_eq("integrand d/dx unused", jac[0] + 0.0, 0.0);
+      check_fused("integrand", res.program, {in, {0.0, 1.0, -2.0}});
     }
   }
 }
@@ -1348,6 +1553,21 @@ void test_nested_runner() {
   double fo[2];
   state->run->callback_forward(in, fo);
   close("inner alone", fo[1], -3.0);
+  check_fused("inner", inner.program, {{0, 1, 2, 3}, {0.5, -1, 0.25, 0}});
+  // A rejected forward throws and writes no row; the next call works.
+  StanLirRunner fused(inner.program, true);
+  std::vector<double> jo(2, 0.0), jj(8, 0.0);
+  double* cols[3] = {jj.data(), jj.data() + 1, jj.data() + 3};
+  const int64_t stride[3] = {4, 4, 4};
+  const double t0 = 0, y[2] = {1, 2}, bad_theta = -1;
+  const double* bad_in[3] = {&t0, y, &bad_theta};
+  const JacobianIo rejected{bad_in, jo.data(), cols, stride};
+  expect_true("fused reject", throws<std::domain_error>(
+                                  [&] { fused.callback_jacobian(rejected); },
+                                  "theta must be nonnegative"));
+  const double* good_in[3] = {&in[0], &in[1], &in[3]};
+  fused.callback_jacobian(JacobianIo{good_in, jo.data(), cols, stride});
+  close("fused after reject", jj[7], -1.0);
 }
 
 void test_callback_parity() {
@@ -1438,7 +1658,7 @@ void test_callback_parity() {
     for (const double th : {0.75, 2.0}) {
       const std::vector<double> in{0.5, 1.25, -0.375, th};
       std::vector<double> out(2), jac(8);
-      r.callback_jacobian(in.data(), out.data(), jac.data());
+      full_jacobian(r, in.data(), out.data(), jac.data());
       const std::vector<double> lout = body.want(in[1], in[2], th);
       for (int k = 0; k < 2; ++k)
         expect_eq(
@@ -1450,6 +1670,99 @@ void test_callback_parity() {
       for (int k = 0; k < 2; ++k)
         expect_eq(std::string("values ") + body.name, vals[(size_t)k],
                   out[(size_t)k]);
+    }
+    check_fused(std::string("parity ") + body.name, res.program,
+                {{0.5, 1.25, -0.375, 0.75}, {0.5, 1.25, -0.375, 2.0}});
+  }
+}
+
+// A right-hand side with a data while loop, a loop over the states with a
+// branch, an in-place container update and a reduction, as ODE models
+// write them (an interpolation table in x_r).
+void test_fused_jacobian_loops() {
+  const auto at = [](const char* v, Expr i, UnsizedView t = kVec,
+                     bool data = false) {
+    return index(var(v, t, data), {single(std::move(i))});
+  };
+  const Expr k = var("k", kInt), i = var("i", kInt);
+  FunDef f;
+  f.name = "rhs";
+  f.arg_names = {"t", "y", "theta", "xr"};
+  f.arg_views = {kReal, kVec, kVec, kVec};
+  f.arg_data_only = {true, false, false, true};
+  f.results = {kVec};
+  f.body = {
+      decl("i", "SInt"),
+      assign("i", lit_int(1)),
+      while_(cmp("Less__", at("xr", i, kVec, true), var("t", kReal, true)),
+             {assign("i", add(i, lit_int(1), kInt))}),
+      decl("d", "SVector", {lit_int(3)}),
+      for_("k", lit_int(1), lit_int(3),
+           {if_(cmp("Greater__", at("y", k), lit_real(0)),
+                {assign("d",
+                        mul(mul(at("theta", k), at("y", k)),
+                            at("xr", i, kVec, true)),
+                        {single(k)})},
+                {assign("d",
+                        mul(fun("PMinus__", {at("theta", k)}),
+                            fun("exp", {at("y", k)})),
+                        {single(k)})})}),
+      assign("d",
+             add(at("d", lit_int(1)),
+                 mul(fun("sum", {var("y", kVec)}), at("theta", lit_int(2)))),
+             {single(lit_int(1))}),
+      ret(var("d", kVec))};
+  const FunMap funs{{"rhs", &f}};
+  std::vector<CallbackArg> args(2);
+  args[0].is_param = true;
+  args[0].len = 3;
+  args[1].len = 4;
+  const LowerResult res = compile_ode_callback(f, funs, 3, args);
+  if (!res.ok) {
+    ++failures;
+    std::printf("FAIL loops callback refused: %s\n", res.why.c_str());
+    return;
+  }
+  // t, y[3], theta[3], xr[4]
+  check_fused("loops", res.program,
+              {{0.2, 0.5, -1.0, 2.0, 1.5, 0.25, -0.75, 0.1, 0.4, 0.9, 5.0},
+               {1.0, -0.5, 1.0, 0.0, 0.5, 2.0, 3.0, 0.1, 0.4, 0.9, 5.0},
+               {4.0, 1e-3, -1e-3, 7.0, 1.0, 1.0, 1.0, 0.1, 0.4, 0.9, 5.0}});
+}
+
+// A single-sweep pair pops its tape: one result element works, a second
+// one has no forward left, as before.
+void test_fused_jacobian_single_sweep() {
+  for (int n_out : {1, 2}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(2));
+    const ValueId x0 = b.extract(x, {b.constant_i32(0)});
+    const ValueId x1 = b.extract(x, {b.constant_i32(1)});
+    std::vector<ValueId> results{b.binary(BinaryOp::Mul, x0, x1)};
+    if (n_out == 2) results.push_back(b.unary(UnaryOp::Exp, x0));
+    b.set_results(results);
+    auto p = make_program(m, fn, true, false);
+    p->ins = {LiveIn{"x", 2, true, true}};
+    InterpRunner r(*m, p->ad, p->plain_fn);
+    std::vector<double> out((size_t)n_out), jac((size_t)(2 * n_out));
+    double* cols[1] = {jac.data()};
+    const int64_t stride[1] = {2};
+    const double x_in[2] = {1.5, -2.0};
+    const double* in[1] = {x_in};
+    const JacobianIo io{in, out.data(), cols, stride};
+    const std::string tag = "single sweep " + std::to_string(n_out);
+    if (n_out == 1) {
+      r.callback_jacobian(io);
+      expect_eq(tag + " value", out[0], -3.0);
+      expect_eq(tag + " d/dx0", jac[0], -2.0);
+      expect_eq(tag + " d/dx1", jac[1], 1.5);
+    } else {
+      expect_true(tag + " refuses the second row",
+                  throws<std::logic_error>(
+                      [&] { r.callback_jacobian(io); },
+                      "a reverse sweep needs a successful forward first"));
     }
   }
 }
@@ -1528,6 +1841,128 @@ void test_direct_and_mask() {
 
 // --- the runner seam
 
+// A gradient compiles the AD pair alone: the values-only function compiles
+// at its own first run, so a sampler that never calls it never pays for it.
+// Both give the interpreter's bits.
+void test_values_compile_lazily() {
+  if (!jit_available()) return;
+  test_setenv("STANLI_JIT_FORCE", "1");
+  test_setenv("STANLI_JIT_STATS", "1");
+  std::vector<std::string> compiles;
+  set_diagnostic_sink([&](const char* text, std::size_t len) {
+    const std::string line(text, len);
+    if (line.find(" compiled ops=") != std::string::npos)
+      compiles.push_back(line);
+  });
+  const auto prog = dot_program(true, 0x1);
+  const auto plain = dot_program(true, 0x1);
+  StanLirRunner jit(prog, true), interp(plain, false);
+  const double in[3] = {0.5, -1.25, 2.0};
+  const double seed = 1;
+  double d_jit = 0, d_interp = 0, g_jit[3], g_interp[3];
+  jit.forward(in, &d_jit);
+  jit.reverse(&seed, 0.0, g_jit);
+  interp.forward(in, &d_interp);
+  interp.reverse(&seed, 0.0, g_interp);
+  expect_eq("the gradient compiles once", (double)compiles.size(), 1.0);
+  expect_true("the gradient runs generated code",
+              jit.engine() == Engine::Native);
+  expect_true("gradient same bits",
+              d_jit == d_interp && g_jit[0] == g_interp[0] &&
+                  g_jit[1] == g_interp[1] && g_jit[2] == g_interp[2]);
+  double v_jit = 0, v_interp = 0;
+  jit.forward_values(in, &v_jit);
+  interp.forward_values(in, &v_interp);
+  expect_eq("the values function compiles at its first run",
+            (double)compiles.size(), 2.0);
+  expect_true("values same bits", v_jit == v_interp);
+  jit.forward_values(in, &v_jit);
+  jit.forward(in, &d_jit);
+  expect_eq("each compiles once", (double)compiles.size(), 2.0);
+  // A solver calls a callback's values and its Jacobian alike: one compile.
+  {
+    compiles.clear();
+    const FunDef f = oscillator();
+    const FunMap funs{{"osc", &f}};
+    std::vector<CallbackArg> args(1);
+    args[0].is_param = true;
+    args[0].len = 1;
+    const LowerResult cb = compile_ode_callback(f, funs, 2, args);
+    expect_true("oscillator lowers", cb.ok);
+    if (cb.ok) {
+      StanLirRunner r(cb.program, true);
+      const double in[4] = {0.25, -0.5, 1.5, 2.0};
+      double out[2], jac[8];
+      r.forward_values(in, out);
+      full_jacobian(r, in, out, jac);
+      expect_eq("a callback compiles one group", (double)compiles.size(), 1.0);
+    }
+  }
+  test_unsetenv("STANLI_JIT_FORCE");
+  // Under the default policy, a program with enough work per run compiles
+  // its main group at the first gradient, while the values group waits for
+  // a runner's second run: a sampler evaluates log_prob<double> once per
+  // chain while it initializes.
+  compiles.clear();
+  const auto heavy_program = [](bool gradient) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId y = b.param(Type::scalar());
+    const ValueId c = b.constant(0.999);
+    for (int k = 0; k < 2 * (int)kJitEagerWork; ++k)
+      y = b.binary(BinaryOp::Mul, y, c);
+    b.target_add(y);
+    b.set_results({});
+    auto p = make_program(m, fn, gradient, false);
+    p->ins = {LiveIn{"x", 1, true, true}};
+    return p;
+  };
+  auto heavy = heavy_program(true);
+  StanLirRunner h(heavy, true);
+  const double x = 1.5;
+  double gx = 0;
+  h.gradient(nullptr, &x, nullptr, &gx);
+  expect_eq("a heavy gradient compiles at once", (double)compiles.size(), 1.0);
+  // Several runners (chains) that each evaluate the values once, as a
+  // sampler's initialization does, compile nothing; a runner that
+  // evaluates them again compiles them, as a caller of log_density does.
+  StanLirRunner h2(heavy, true), h3(heavy, true);
+  h.forward_values(&x, nullptr);
+  h2.forward_values(&x, nullptr);
+  h3.forward_values(&x, nullptr);
+  expect_eq("values run once per runner do not compile",
+            (double)compiles.size(), 1.0);
+  h2.forward_values(&x, nullptr);
+  expect_eq("values compile at a runner's second run", (double)compiles.size(),
+            2.0);
+  const double v1 = h.forward_values(&x, nullptr);
+  const double v3 = h3.forward_values(&x, nullptr);
+  expect_true("runners share the values code",
+              compiles.size() == 2 && h.engine() == Engine::Native && v1 == v3);
+  // Runners made for one call each (a standalone function call) compile
+  // the values once the program has run them JitPolicy::min_runs times.
+  compiles.clear();
+  auto once = heavy_program(true);
+  const uint32_t min_runs = JitPolicy{}.min_runs;
+  for (uint32_t k = 1; k < min_runs; ++k)
+    StanLirRunner(once, true).forward_values(&x, nullptr);
+  expect_eq("single-call runners wait for min_runs runs",
+            (double)compiles.size(), 0.0);
+  StanLirRunner(once, true).forward_values(&x, nullptr);
+  expect_eq("single-call runners compile at min_runs runs",
+            (double)compiles.size(), 1.0);
+  // A program without a gradient runs its plain function alone, and
+  // compiles it as before: at the first run when the work is heavy.
+  compiles.clear();
+  StanLirRunner v(heavy_program(false), true);
+  v.forward_values(&x, nullptr);
+  expect_eq("a heavy values-only program compiles at once",
+            (double)compiles.size(), 1.0);
+  set_diagnostic_sink(nullptr);
+  test_unsetenv("STANLI_JIT_STATS");
+}
+
 void test_reentrant_runners() {
   // Two activations of one program interleave without sharing a frame, and
   // an exception in one leaves the other's tape intact.
@@ -1573,6 +2008,124 @@ void test_kernel_call() {
   for (int k = 0; k < 3; ++k) close("kernel call grad", g[k], 2 * v[k]);
 }
 
+// prod(v[k:j]) and log_sum_exp(v[k:4]) with a runtime k: one kernel call over
+// the range (KernelSite kDynamicRange), no masked full-length copy.
+//   for (j in 1:4) p = p + prod(v[k:j]);   l = log_sum_exp(v[k:4])
+// A range with j < k is empty: prod 1. k = 0 fails Stan's min check.
+void test_runtime_range_kernels() {
+  auto range = [](Expr lo, Expr hi) {
+    Expr ix;
+    ix.kind = Expr::IndexBetween;
+    ix.args = {std::move(lo), std::move(hi)};
+    return ix;
+  };
+  Stmt s = block(
+      {assign("p", lit_real(0)),
+       for_("j", lit_int(1), lit_int(4),
+            {assign("p", add(var("p"),
+                             fun("prod",
+                                 {index(var("v", kVec),
+                                        {range(var("k", kInt), var("j", kInt))},
+                                        kVec)})))}),
+       assign("l", fun("log_sum_exp",
+                       {index(var("v", kVec),
+                              {range(var("k", kInt), lit_int(4))}, kVec)}))});
+  std::map<std::string, OuterValue> ext{{"v", vector_in(4)},
+                                        {"k", int_in()},
+                                        {"p", scalar_in()},
+                                        {"l", scalar_in()}};
+  std::map<std::string, std::vector<double>> vals{
+      {"v", {0.5, 2.0, -1.5, 3.0}}, {"k", {2}}, {"p", {0}}, {"l", {0}}};
+  Island is = lower(s, ext, vals, {"p", "l"});
+  if (!lowered("runtime_range_kernels", is)) return;
+  const Module& m = *is.res.program->module;
+  int ranged_prod = 0, ranged_lse = 0;
+  for (const KernelSite& site : m.sites)
+    if (site.dyn_lengths & kDynamicRange) {
+      ranged_prod += site.opcode == OP_PROD_VEC;
+      ranged_lse += site.opcode == OP_LOG_SUM_EXP;
+      expect_true("ranged site reads its bounds",
+                  (site.primal_read_mask & 0x6u) == 0x6u);
+    }
+  // The j loop unrolls: one ranged prod per trip.
+  expect_eq("ranged prod sites", ranged_prod, 4);
+  expect_eq("ranged log_sum_exp sites", ranged_lse, 1);
+  int selects = 0;
+  for (const ir::Op& op : m.ops) selects += op.kind == OpKind::Select;
+  expect_true("no masked copy of the vector", selects == 0);
+  const Run r = run(is, is.inputs(), {1.0, 1.0});
+  // j = 1: empty (1); j = 2: 2; j = 3: 2 * -1.5; j = 4: 2 * -1.5 * 3.
+  close("ranged prod", r.out[0], 1 + 2 - 3 - 9);
+  close("ranged log_sum_exp", r.out[1],
+        std::log(std::exp(2.0) + std::exp(-1.5) + std::exp(3.0)));
+  check_fd("runtime_range_kernels", is, is.inputs(), {1.0, 1.0});
+  Island bad = is;
+  bad.values["k"] = {0};
+  expect_true("range min out of range",
+              throws<std::out_of_range>(
+                  [&] { run(bad, bad.inputs(), {1.0, 1.0}); }, "min"));
+  Island empty = is;
+  empty.values["k"] = {5};
+  const Run e = run(empty, empty.inputs(), {1.0, 1.0});
+  close("all prods empty", e.out[0], 4.0);
+  expect_true("empty log_sum_exp is -inf",
+              std::isinf(e.out[1]) && e.out[1] < 0);
+}
+
+// w = v; w[3:10] = u: a slice assignment writes its 8 cells with one
+// multi-index Insert that may update w in place, instead of gathering a new
+// 40-element container from w and u.
+void test_slice_assign_in_place() {
+  Stmt s =
+      block({decl("w", "SVector", {lit_int(40)}), assign("w", var("v", kVec)),
+             assign("w", var("u", kVec), {between(3, 10)}),
+             assign("a", fun("sum", {fun("exp", {var("w", kVec)}, kVec)}))});
+  std::map<std::string, OuterValue> ext{
+      {"v", vector_in(40)}, {"u", vector_in(8)}, {"a", scalar_in()}};
+  std::vector<double> v(40), u(8);
+  for (int k = 0; k < 40; ++k) v[(size_t)k] = 0.01 * k - 0.2;
+  for (int k = 0; k < 8; ++k) u[(size_t)k] = 0.5 - 0.1 * k;
+  Island is = lower(s, ext, {{"v", v}, {"u", u}, {"a", {0}}}, {"a"});
+  if (!lowered("slice_assign_in_place", is)) return;
+  const Module& m = *is.res.program->module;
+  int gathers = 0, concats = 0, multi = 0;
+  for (uint32_t oi = 0; oi < m.ops.size(); ++oi) {
+    const ir::Op& op = m.ops[oi];
+    gathers += op.kind == OpKind::Gather;
+    concats += op.kind == OpKind::Concat;
+    multi += op.kind == OpKind::Insert && op.n_in == 3 &&
+             m.type(m.in(op, 1)).rank >= 1;
+  }
+  expect_eq("no gather rebuild", gathers, 0);
+  expect_eq("no concat rebuild", concats, 0);
+  expect_eq("one multi-index insert", multi, 1);
+  double want = 0;
+  for (int k = 0; k < 40; ++k)
+    want += std::exp(k >= 2 && k < 10 ? u[(size_t)(k - 2)] : v[(size_t)k]);
+  const Run r = run(is, is.inputs(), {1.0});
+  close("slice assign value", r.out[0], want);
+  check_fd("slice_assign_in_place", is, is.inputs(), {1.0});
+  // A slice of more than half the container keeps the one gather, which
+  // copies it once instead of copying and then writing most of it again.
+  Stmt big =
+      block({decl("w", "SVector", {lit_int(40)}), assign("w", var("v", kVec)),
+             assign("w", var("u", kVec), {between(3, 32)}),
+             assign("a", fun("sum", {fun("exp", {var("w", kVec)}, kVec)}))});
+  std::vector<double> u30(30);
+  for (int k = 0; k < 30; ++k) u30[(size_t)k] = 0.3 - 0.02 * k;
+  Island bis = lower(
+      big, {{"v", vector_in(40)}, {"u", vector_in(30)}, {"a", scalar_in()}},
+      {{"v", v}, {"u", u30}, {"a", {0}}}, {"a"});
+  if (!lowered("slice_assign_most", bis)) return;
+  int big_multi = 0;
+  for (const ir::Op& op : bis.res.program->module->ops)
+    big_multi +=
+        op.kind == OpKind::Insert && op.n_in == 3 &&
+        bis.res.program->module->type(bis.res.program->module->in(op, 1))
+                .rank >= 1;
+  expect_eq("most of the container: no multi-index insert", big_multi, 0);
+  check_fd("slice_assign_most", bis, bis.inputs(), {1.0});
+}
 }  // namespace
 
 // A whole model rolls its loops first. A loop whose rolled body refuses
@@ -1662,9 +2215,14 @@ int main() {
       {"dae_algebra_quadrature", test_dae_algebra_quadrature},
       {"nested_runner", test_nested_runner},
       {"callback_parity", test_callback_parity},
+      {"fused_jacobian_loops", test_fused_jacobian_loops},
+      {"fused_jacobian_single_sweep", test_fused_jacobian_single_sweep},
       {"direct_and_mask", test_direct_and_mask},
       {"reentrant_runners", test_reentrant_runners},
+      {"values_compile_lazily", test_values_compile_lazily},
       {"kernel_call", test_kernel_call},
+      {"runtime_range_kernels", test_runtime_range_kernels},
+      {"slice_assign_in_place", test_slice_assign_in_place},
   };
   for (const auto& c : cases) {
     const int before = failures;

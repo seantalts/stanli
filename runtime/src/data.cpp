@@ -86,8 +86,12 @@ DataMap DataMap::from_json(const std::string& text) {
 }
 
 DataMap DataMap::from_json_file(const std::string& path) {
-  std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
-      std::fopen(path.c_str(), "rb"), &std::fclose);
+  // A deleter type rather than decltype(&std::fclose): glibc declares
+  // fclose with attributes that GCC warns a template argument drops.
+  struct CloseFile {
+    void operator()(std::FILE* f) const { std::fclose(f); }
+  };
+  std::unique_ptr<std::FILE, CloseFile> file(std::fopen(path.c_str(), "rb"));
   if (!file) throw std::runtime_error("data: cannot open " + path);
   char buffer[65536];
   rapidjson::FileReadStream input(file.get(), buffer, sizeof(buffer));

@@ -16,12 +16,14 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -1786,6 +1788,136 @@ void test_dce_constant_if_zero_for_dead_carried() {
   check_parity("failing check", bad, bq, {{0.5}});
 }
 
+// A For loop whose every trip computes the same values runs once: its body
+// reads the carried container only at positions that no trip writes, and
+// writes constant positions with values made only from those reads and
+// loop invariants (mr_ss's `for (t ...) pr[15] = 1 - sum(pr[1:14])`).
+// Trip 1 leaves what every later trip leaves, so the loop keeps trip 1.
+void test_collapse_idempotent_loops() {
+  std::vector<int32_t> head(14);
+  for (int k = 0; k < 14; ++k) head[(size_t)k] = k;
+  // trip t: x[14] = 1 - sum(f(x[0..13])), f the identity or (with `root`)
+  // sqrt, whose partial is infinite at 0.
+  auto make = [&](int32_t lo, int32_t hi, int32_t read_last, bool use_iv,
+                  bool root) {
+    return build([=](Builder& b) {
+      const ValueId th = b.param(Type::vec(15));
+      std::vector<int32_t> idx = head;
+      idx.back() = read_last;
+      const ValueId at = b.constant_ivec(idx);
+      const auto r = b.for_loop(
+          i32(b, lo), i32(b, hi), {th},
+          [&](ValueId i, const std::vector<ValueId>& c) {
+            ValueId g = b.gather(c[0], at);
+            if (root) g = b.unary(UnaryOp::Sqrt, g);
+            ValueId v = b.binary(BinaryOp::Sub, b.constant(1.0),
+                                 b.reduce(ReduceOp::Sum, g));
+            if (use_iv) v = add(b, v, b.cast(CastOp::ToF64, i));
+            return std::vector<ValueId>{b.insert(c[0], {i32(b, 14)}, v)};
+          });
+      b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, r[0])));
+    });
+  };
+  std::vector<double> x{0.1,  -0.2, 0.3,  0.05, 0.4,   -0.1, 0.2, 0.0,
+                        0.15, -0.3, 0.25, 0.1,  -0.05, 0.2,  0.7};
+  const std::vector<std::vector<double>> pts{x};
+  const Prog before = make(1, 14, 13, false, false);
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    Prog p = before;
+    const PassStats st = run_stanlir_passes(p.m, p.fn, mode_options(mode));
+    expect_count("idempotent loop collapsed", st.loops_collapsed, 1);
+    expect_count("no For left", count(p, OpKind::For), 0);
+    // Equal as numbers; a zero component may differ in sign (see the pass).
+    check_parity("collapse", before, p, pts);
+  }
+  // Strict keeps the loop: the sign of a zero gradient component is
+  // visible through the gradient.
+  Prog s = before;
+  const PassStats ss =
+      run_stanlir_passes(s.m, s.fn, mode_options(FpMode::Strict));
+  expect_count("strict keeps the loop", ss.loops_collapsed, 0);
+  expect_count("strict For", count(s, OpKind::For), 1);
+  // Negative: a trip reads the written position or the induction variable;
+  // an active op whose partial can be infinite (sqrt at 0: the dropped
+  // trips' 0 * inf is the loop's NaN adjoint); no trip at all.
+  std::vector<double> zero = x;
+  zero[7] = 0.0;
+  for (const auto& [what, prog] :
+       {std::make_pair("reads the written element",
+                       make(1, 14, 14, false, false)),
+        std::make_pair("reads the induction variable",
+                       make(1, 14, 13, true, false)),
+        std::make_pair("sqrt partial", make(1, 14, 13, false, true))}) {
+    Prog q = prog;
+    run_stanlir_passes(q.m, q.fn, mode_options(FpMode::Default));
+    expect_count(std::string(what) + ": loop kept", count(q, OpKind::For), 1);
+    check_parity(what, prog, q, {x, zero});
+  }
+  const Prog none = make(3, 2, 13, false, false);
+  Prog z = none;
+  run_stanlir_passes(z.m, z.fn, mode_options(FpMode::Default));
+  check_parity("zero-trip loop", none, z, pts);
+}
+
+// A kernel call over a runtime range (KernelSite kDynamicRange): generated
+// code applies the range inline when lo..hi is empty or in [1, capacity],
+// and calls the dynamic-length path, which throws the interpreter's error,
+// otherwise. prod(v[lo:hi]) with lo, hi read from parameters.
+void test_ranged_kernel_native() {
+  const Prog p = build([](Builder& b) {
+    const ValueId v = b.param(Type::vec(6));
+    const ValueId bounds = b.param(Type::vec(2), true, false);
+    const ValueId lo = b.cast(
+        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)})));
+    const ValueId hi = b.cast(
+        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)})));
+    KernelSite site;
+    if (!bind_kernel_site(OP_PROD_VEC, 2, {6, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("prod_vec is not registered");
+    site.primal_reads = nullptr;
+    site.primal_read_mask = 0x47;
+    site.adjoint_mask = 0x1;
+    site.dyn_lengths = (uint8_t)(0x1u | kDynamicRange);
+    site.dyn_extent_in = 1;
+    site.dyn_capacity = 6;
+    const uint32_t at = b.add_site(std::move(site));
+    const ValueId pr = b.call_kernel(at, {v, lo, hi}, {Type::scalar()})[0];
+    b.target_add(mul(b, pr, b.constant(1.5)));
+  });
+  const std::vector<double> v{0.5, -1.25, 2.0, 0.75, 3.0, -0.4};
+  std::vector<std::vector<double>> pts;
+  for (const auto& [lo, hi] : std::vector<std::pair<double, double>>{
+           {2, 4}, {1, 6}, {6, 6}, {5, 3}, {0, 3}, {3, 7}, {9, 2}}) {
+    std::vector<double> x = v;
+    x.push_back(lo);
+    x.push_back(hi);
+    pts.push_back(x);
+  }
+  bool ran = false;
+  auto a = compile(p);
+  auto c = compile(p, true, &ran);
+  if (jit_available()) expect_true("ranged call runs generated code", ran);
+  for (size_t k = 0; k < pts.size(); ++k) {
+    const Outcome want = evaluate(*a, pts[k]);
+    const Outcome got = evaluate(*c, pts[k]);
+    const std::string at = "ranged point " + std::to_string(k);
+    expect_true(at + " throws alike", got.threw == want.threw);
+    expect_true(at + " same error", got.error == want.error);
+    if (got.threw || want.threw) continue;
+    expect_true(at + " lp bits", std::memcmp(&got.lp, &want.lp, 8) == 0);
+    for (size_t i = 0; i < want.grad.size(); ++i)
+      expect_true(at + " grad bits " + std::to_string(i),
+                  std::memcmp(&got.grad[i], &want.grad[i], 8) == 0);
+  }
+  // lo = 2, hi = 4: 1.5 * (-1.25 * 2 * 0.75); out of range throws.
+  const Outcome two = evaluate(*c, pts[0]);
+  expect_match("ranged value", two.lp, 1.5 * (-1.25 * 2.0 * 0.75), 0.0);
+  expect_true("empty range is 1", evaluate(*c, pts[3]).lp == 1.5);
+  expect_true("lo 0 throws", evaluate(*c, pts[4]).threw);
+  expect_true("hi past capacity throws", evaluate(*c, pts[5]).threw);
+  expect_true("hi < lo is empty", evaluate(*c, pts[6]).lp == 1.5);
+}
+
 // ---------------------------------------------------------------------------
 // Vectorizing simple loops for the interpreter
 
@@ -2159,6 +2291,12 @@ int count_kernel(const Prog& p, uint16_t opcode, int* elementwise = nullptr) {
   return n;
 }
 
+// Table rows with a domain on (0, 1) or the real line, so that the points
+// below exercise their values and pullbacks.
+constexpr uint16_t kTableRows[] = {
+    OP_LOG1P_EXP, OP_LOG_INV_LOGIT, OP_LOG1M_INV_LOGIT, OP_PHI,
+    OP_ERF,       OP_LOG1M_EXP,     OP_INV_CLOGLOG,     OP_ATAN};
+
 // Long Unary ops run as vector kernels where a kernel has the op's bits.
 void test_vectorize_unary_kernels() {
   const int n = 20;
@@ -2175,6 +2313,14 @@ void test_vectorize_unary_kernels() {
          {UnaryOp::Exp, UnaryOp::Tanh, UnaryOp::Sqrt, UnaryOp::Square,
           UnaryOp::Log1m, UnaryOp::Log, UnaryOp::InvLogit, UnaryOp::Logit})
       b.target_add(b.reduce(ReduceOp::Sum, mul(b, b.unary(op, x), wv)));
+    // Rows of the scalar unary table, as lowering writes them.
+    for (uint16_t row : kTableRows) {
+      Type t = p.m.type(x);
+      t.flags &= kStaticVar;
+      const ValueId y =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {x}, t, row);
+      b.target_add(b.reduce(ReduceOp::Sum, mul(b, y, wv)));
+    }
     // Too short for a kernel.
     b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, s)));
     return p;
@@ -2202,17 +2348,24 @@ void test_vectorize_unary_kernels() {
                    count(p, OpKind::Unary, op), 0);
     expect_count(tag + "short exp stays", count(p, OpKind::Unary, UnaryOp::Exp),
                  1);
-    // The vector inv_logit and logit kernels have other bits; the packet log
-    // only in Fast.
-    expect_count(tag + "inv_logit stays",
-                 count(p, OpKind::Unary, UnaryOp::InvLogit), 1);
-    expect_count(tag + "logit stays", count(p, OpKind::Unary, UnaryOp::Logit),
-                 1);
+    // inv_logit and logit take their kernels' exact variants, and every
+    // table row its own kernel, in every mode; the packet log outside Strict.
+    expect_count(tag + "no inv_logit unary",
+                 count(p, OpKind::Unary, UnaryOp::InvLogit), 0);
+    expect_count(tag + "no logit unary",
+                 count(p, OpKind::Unary, UnaryOp::Logit), 0);
+    expect_count(tag + "inv_logit kernel", count_kernel(p, OP_INV_LOGIT), 1);
+    expect_count(tag + "logit kernel", count_kernel(p, OP_LOGIT), 1);
+    expect_count(tag + "no table unary",
+                 count(p, OpKind::Unary, UnaryOp::Table), 0);
+    for (uint16_t row : kTableRows)
+      expect_count(tag + "table kernel " + std::to_string(row),
+                   count_kernel(p, row), 1);
     expect_count(tag + "log", count(p, OpKind::Unary, UnaryOp::Log),
-                 mode == FpMode::Fast ? 0 : 1);
+                 mode == FpMode::Strict ? 1 : 0);
     expect_count(tag + "log kernel", count_kernel(p, OP_LOGV),
-                 mode == FpMode::Fast ? 1 : 0);
-    if (mode == FpMode::Fast) {
+                 mode == FpMode::Strict ? 0 : 1);
+    if (mode != FpMode::Strict) {
       check_parity(tag + "unary kernels", before, p, pts, 1e-15);
     } else {
       check_parity(tag + "unary kernels", before, p, pts);
@@ -2222,8 +2375,78 @@ void test_vectorize_unary_kernels() {
   // A callback keeps its Unary ops.
   Prog cb = program(FunctionRole::Callback);
   pass_vectorize_for_interp(cb.m, cb.fn);
-  expect_count("callback keeps unary ops", count(cb, OpKind::Unary), 9);
+  expect_count("callback keeps unary ops", count(cb, OpKind::Unary),
+               9 + (int)std::size(kTableRows));
   expect_count("callback has no tanh kernel", count_kernel(cb, OP_TANHV), 0);
+}
+
+// Long log_sum_exp, log_diff_exp, multiply_log and log_mix ops, with full
+// and broadcast operands, run as one OP_SPECIAL_ELEMENTWISE call each, whose
+// values and pullbacks are the scalar rules' bits.
+void test_vectorize_special_kernels() {
+  const int n = 20;
+  const auto program = [&](FunctionRole role) {
+    Prog p;
+    Builder b(p.m);
+    p.fn = b.begin_function(role);
+    const ValueId x = b.param(Type::vec(n));
+    const ValueId y = b.param(Type::vec(n));
+    const ValueId th = b.param(Type::vec(n));
+    const ValueId s = b.param(Type::scalar());
+    const auto mix = [&](ValueId t, ValueId a, ValueId c) {
+      Type ty = Type::vec(n);
+      ty.flags = kStaticVar;
+      return b.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix, {t, a, c},
+                     ty);
+    };
+    std::vector<ValueId> terms = {
+        b.binary(BinaryOp::LogSumExp, x, y),
+        b.binary(BinaryOp::LogSumExp, s, y),
+        b.binary(BinaryOp::LogDiffExp, x, b.binary(BinaryOp::Sub, x, th)),
+        b.binary(BinaryOp::MultiplyLog, x, th),
+        mix(th, x, y),
+        mix(th, s, y),
+        // An operand twice: the op keeps its own pullback.
+        b.binary(BinaryOp::MultiplyLog, th, th),
+    };
+    for (ValueId v : terms) b.target_add(b.reduce(ReduceOp::Sum, v));
+    return p;
+  };
+  std::vector<std::vector<double>> pts(3);
+  for (int k = 0; k < 3 * n + 1; ++k) {
+    const int j = k % n;
+    const double xs = 0.37 * j - 2.1, ys = std::cos(0.9 * j) * 3.0,
+                 ts = 0.02 + 0.045 * j;
+    const double v = k < n ? xs : k < 2 * n ? ys : k < 3 * n ? ts : 0.7;
+    pts[0].push_back(v);
+    pts[1].push_back(k == 3 * n ? -40.0 : v);
+    // A theta above 1 makes log_mix throw.
+    pts[2].push_back(k == 2 * n + 4 ? 1.5 : v);
+  }
+  const Prog before = program(FunctionRole::LogProb);
+  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Strict ? "strict "
+                            : mode == FpMode::Fast ? "fast "
+                                                   : "default ";
+    Prog p = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(p.m, p.fn, o);
+    expect_count(tag + "special kernels",
+                 count_kernel(p, OP_SPECIAL_ELEMENTWISE), 6);
+    expect_count(tag + "only the shared-operand special stays",
+                 count(p, OpKind::Binary, BinaryOp::LogSumExp) +
+                     count(p, OpKind::Binary, BinaryOp::LogDiffExp) +
+                     count(p, OpKind::Binary, BinaryOp::MultiplyLog),
+                 1);
+    expect_count(tag + "no log_mix", count(p, OpKind::Ternary), 0);
+    check_parity(tag + "special kernels", before, p, pts);
+    check_parity(tag + "special kernels native", before, p, pts, 0.0, true);
+  }
+  Prog cb = program(FunctionRole::Callback);
+  pass_vectorize_for_interp(cb.m, cb.fn);
+  expect_count("callback keeps specials",
+               count_kernel(cb, OP_SPECIAL_ELEMENTWISE), 0);
 }
 
 // A loop of density terms over indexed elements, as `y[i] ~ normal(alpha[g[i]]
@@ -2464,8 +2687,11 @@ void test_vectorize_mixture_loops() {
 // jj[i] to item ii[i] adds categorical(y[i] + 1 | softmax(cumsum(
 // append_row(0, theta[jj[i]] * alpha[ii[i]] - beta[ii[i]] - kappa)))), or
 // with `logit` categorical_logit of the cumsum. `bad` makes one outcome
-// out of range.
-Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad) {
+// out of range. With `hand`, the program computes q = theta[jj] .* alpha[ii]
+// - beta[ii] as one vector before the loop, as a model vectorized by hand
+// does, and each trip reads q[i].
+Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad,
+                          bool hand = false) {
   const int m = 3;
   std::vector<int32_t> jj, ii, ys;
   for (int i = 0; i < n; ++i) {
@@ -2494,14 +2720,23 @@ Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad) {
     cat.adjoint_mask = 2;
     const uint32_t s_cs = b.add_site(cs), s_sm = b.add_site(sm),
                    s_cat = b.add_site(cat);
+    ValueId qs;
+    if (hand)
+      qs = b.binary(BinaryOp::Sub,
+                    mul(b, b.gather(theta, jv), b.gather(alpha, iv)),
+                    b.gather(beta, iv));
     b.for_loop(
         i32(b, 0), i32(b, n - 1), {},
         [&](ValueId i, const std::vector<ValueId>&) {
-          const ValueId j = b.extract(jv, {i}), t = b.extract(iv, {i});
-          const ValueId q =
-              b.binary(BinaryOp::Sub,
-                       mul(b, b.extract(theta, {j}), b.extract(alpha, {t})),
-                       b.extract(beta, {t}));
+          ValueId q;
+          if (hand) {
+            q = b.extract(qs, {i});
+          } else {
+            const ValueId j = b.extract(jv, {i}), t = b.extract(iv, {i});
+            q = b.binary(BinaryOp::Sub,
+                         mul(b, b.extract(theta, {j}), b.extract(alpha, {t})),
+                         b.extract(beta, {t}));
+          }
           const ValueId z = b.concat(
               {b.constant_vec({0.0}), b.binary(BinaryOp::Sub, q, kappa)});
           ValueId c = b.call_kernel(s_cs, {z}, {Type::vec(m + 1)})[0];
@@ -2515,54 +2750,392 @@ Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad) {
   });
 }
 
-// Outside Strict, the trips of a rating scale model become one
-// categorical_logit_glm call (vectorize_loops' cat_trip), whose rows are
-// the trips' logits j * q - cumsum(append_row(0, kappa))[j].
-void test_vectorize_rating_scale_loops() {
-  const int n = 60, persons = 12, items = 4;
-  const int params = persons + 2 * items + 3;
+// The calls of OP_CATEGORICAL's rows form.
+int count_categorical_rows(const Prog& p) {
+  int n = 0;
+  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+    const ir::Op& op = p.m.ops[oi];
+    if (op.kind == OpKind::CallKernel &&
+        p.m.sites[op.aux].opcode == OP_CATEGORICAL &&
+        (p.m.sites[op.aux].variant & kCategoricalRows))
+      ++n;
+  }
+  return n;
+}
+
+std::vector<std::vector<double>> rating_scale_points(int params) {
   std::vector<std::vector<double>> pts(2);
   for (int k = 0; k < params; ++k) {
     pts[0].push_back(0.3 * std::sin(1.3 * k) + 0.4);
     pts[1].push_back(1.1 * std::cos(0.7 * k) - 0.2);
   }
+  return pts;
+}
+
+// Outside Strict, vectorize_loops batches the trips of a rating scale model
+// mechanically: the per-trip vectors become rows, the cumsum and softmax
+// calls their grouped forms, and the categorical calls one call of its rows
+// form. pass_fuse_categorical_glm then rewrites the rows as one
+// categorical_logit_glm call, whose rows are the trips' logits
+// j * q - cumsum(append_row(0, kappa))[j]. A loop over a q computed by hand
+// as one vector takes the same two steps.
+void test_vectorize_rating_scale_loops() {
+  const int n = 60, persons = 12, items = 4;
+  const std::vector<std::vector<double>> pts =
+      rating_scale_points(persons + 2 * items + 3);
   const auto vectorized = [&](const Prog& before, FpMode mode, Prog* out) {
     *out = before;
     PassOptions o = mode_options(mode);
     o.vectorize_for_interp = true;
     return run_stanlir_passes(out->m, out->fn, o).loops_vectorized;
   };
-  for (bool logit : {false, true}) {
-    const std::string tag = logit ? "logit " : "softmax ";
-    const Prog before = rating_scale_program(n, persons, items, logit, false);
-    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
-      Prog p;
-      expect_count(tag + "rating scale vectorized",
-                   vectorized(before, mode, &p), 1);
-      expect_count(tag + "no loop", count(p, OpKind::For), 0);
-      expect_count(tag + "one glm",
-                   count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
-      expect_count(tag + "no categorical", count_kernel(p, OP_CATEGORICAL), 0);
-      expect_count(tag + "no softmax", count_kernel(p, OP_SOFTMAX), 0);
-      // The GLM normalizes each row's logits in its own order.
-      check_parity(tag + "rating scale", before, p, pts, 1e-12);
+  for (bool hand : {false, true})
+    for (bool logit : {false, true}) {
+      const std::string tag =
+          std::string(hand ? "hand " : "") + (logit ? "logit " : "softmax ");
+      const Prog before =
+          rating_scale_program(n, persons, items, logit, false, hand);
+      for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+        Prog p;
+        expect_count(tag + "rating scale vectorized",
+                     vectorized(before, mode, &p), 1);
+        expect_count(tag + "no loop", count(p, OpKind::For), 0);
+        expect_count(tag + "rows call", count_categorical_rows(p), 1);
+        expect_count(tag + "grouped cumsum", count_kernel(p, OP_CUMSUM), 1);
+        expect_count(tag + "grouped softmax", count_kernel(p, OP_SOFTMAX),
+                     logit ? 0 : 1);
+        expect_count(tag + "no glm yet",
+                     count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 0);
+        // The rows call adds the rows' terms before the target does.
+        check_parity(tag + "rows", before, p, pts, 1e-13, true);
+        expect_count(tag + "glm fused", pass_fuse_categorical_glm(p.m, p.fn),
+                     1);
+        expect_count(tag + "one glm",
+                     count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
+        expect_count(tag + "no categorical", count_kernel(p, OP_CATEGORICAL),
+                     0);
+        expect_count(tag + "no softmax", count_kernel(p, OP_SOFTMAX), 0);
+        // The GLM normalizes each row's logits in its own order.
+        check_parity(tag + "rating scale", before, p, pts, 1e-12, true);
+      }
+      Prog s;
+      expect_count(tag + "strict keeps loop",
+                   vectorized(before, FpMode::Strict, &s), 0);
+      expect_count(tag + "strict categorical", count_kernel(s, OP_CATEGORICAL),
+                   1);
+      expect_count(tag + "strict has no rows", count_categorical_rows(s), 0);
+      expect_count(tag + "strict not fused",
+                   pass_fuse_categorical_glm(s.m, s.fn), 0);
+      check_parity(tag + "strict rating scale", before, s, pts);
     }
-    Prog s;
-    expect_count(tag + "strict keeps loop",
-                 vectorized(before, FpMode::Strict, &s), 0);
-    expect_count(tag + "strict categorical", count_kernel(s, OP_CATEGORICAL),
-                 1);
-    check_parity(tag + "strict rating scale", before, s, pts);
-  }
   {
-    // An outcome out of range on one trip keeps the loop, which throws.
+    // An outcome out of range on one trip: the rows call throws as the
+    // loop did, at the same row, and the GLM does not take the rows.
     const Prog before = rating_scale_program(n, persons, items, false, true);
     Prog p;
-    expect_count("bad outcome keeps loop",
-                 vectorized(before, FpMode::Default, &p), 0);
-    expect_count("bad outcome loop", count(p, OpKind::For), 1);
-    check_parity("bad outcome", before, p, pts);
+    expect_count("bad outcome vectorized",
+                 vectorized(before, FpMode::Default, &p), 1);
+    expect_count("bad outcome not fused", pass_fuse_categorical_glm(p.m, p.fn),
+                 0);
+    expect_count("bad outcome rows call", count_categorical_rows(p), 1);
+    check_parity("bad outcome", before, p, pts, 1e-13, true);
   }
+}
+
+// Outside Strict, a trip that builds a fixed-width row element by element
+// and reduces it (ldaK's `gamma[k] = log(theta[doc[n], k]) + log(phi[k,
+// w[n]]); target += log_sum_exp(gamma)`) becomes rows: the trips' rows
+// form one trip-major vector, and the reduction one OP_REDUCE_ROWS call
+// that reduces each row with the interpreter's own reduce_value, so every
+// row keeps the bits that its trip computed.
+Prog row_reduce_program(int n, ReduceOp red, bool strict_shape) {
+  const int docs = 6, K = 3, V = 7;
+  return build([=](Builder& b) {
+    const ValueId theta = b.param(Type::vec(docs * K));
+    const ValueId phi = b.param(Type::vec(K * V));
+    std::vector<int32_t> doc((size_t)n), word((size_t)n);
+    for (int t = 0; t < n; ++t) {
+      doc[(size_t)t] = (t * 5 + 1) % docs;
+      word[(size_t)t] = (t * 3 + 2) % V;
+    }
+    const ValueId dc = b.constant_ivec(doc), wc = b.constant_ivec(word);
+    const ValueId init = b.broadcast(b.constant(std::nan("")), Type::vec(K));
+    b.for_loop(
+        i32(b, 0), i32(b, n - 1), {},
+        [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId d = b.extract(dc, {i});
+          const ValueId w = b.extract(wc, {i});
+          const auto row = b.for_loop(
+              i32(b, 0), i32(b, K - 1), {init},
+              [&](ValueId k, const std::vector<ValueId>& c) {
+                const ValueId t = b.extract(
+                    theta,
+                    {b.binary(BinaryOp::IAdd,
+                              b.binary(BinaryOp::IMul, d, i32(b, K)), k)});
+                const ValueId p = b.extract(
+                    phi, {b.binary(BinaryOp::IAdd,
+                                   b.binary(BinaryOp::IMul, k, i32(b, V)), w)});
+                const ValueId v =
+                    add(b, b.unary(UnaryOp::Log, t), b.unary(UnaryOp::Log, p));
+                return std::vector<ValueId>{b.insert(c[0], {k}, v)};
+              });
+          // A read of the row after its reduction keeps the loop.
+          const ValueId r = b.reduce(red, row[0]);
+          b.target_add(strict_shape ? add(b, r, b.extract(row[0], {i32(b, 0)}))
+                                    : r);
+          return std::vector<ValueId>{};
+        });
+  });
+}
+
+void test_vectorize_row_reductions() {
+  const int n = 40;
+  std::vector<std::vector<double>> pts(2);
+  for (int k = 0; k < 6 * 3 + 3 * 7; ++k) {
+    pts[0].push_back(0.2 + 0.05 * k);
+    pts[1].push_back(1.3 + 0.37 * std::sin(1.7 * k));
+  }
+  for (ReduceOp red : {ReduceOp::LogSumExp, ReduceOp::Sum}) {
+    const std::string tag = red == ReduceOp::Sum ? "sum " : "lse ";
+    const Prog before = row_reduce_program(n, red, false);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog p = before;
+      PassOptions o = mode_options(mode);
+      o.vectorize_for_interp = true;
+      expect_count(tag + "rows vectorized",
+                   run_stanlir_passes(p.m, p.fn, o).loops_vectorized, 1);
+      expect_count(tag + "no loop", count(p, OpKind::For), 0);
+      expect_count(tag + "one rows call", count_kernel(p, OP_REDUCE_ROWS), 1);
+      // Each row reduces as its trip did; the target's terms and a gathered
+      // element's adjoints may add in another order (Default and Fast).
+      check_parity(tag + "rows", before, p, pts, 1e-13, true);
+    }
+    Prog s = before;
+    PassOptions o = mode_options(FpMode::Strict);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(s.m, s.fn, o);
+    expect_count(tag + "strict keeps loop", count(s, OpKind::For) >= 1, 1);
+    expect_count(tag + "strict has no rows", count_kernel(s, OP_REDUCE_ROWS),
+                 0);
+    // A row that outlives its trip's reduction is not a row lane.
+    const Prog read = row_reduce_program(n, red, true);
+    Prog q = read;
+    PassOptions od = mode_options(FpMode::Default);
+    od.vectorize_for_interp = true;
+    run_stanlir_passes(q.m, q.fn, od);
+    expect_count(tag + "read row: no rows call",
+                 count_kernel(q, OP_REDUCE_ROWS), 0);
+    check_parity(tag + "read row", read, q, pts, 0.0, true);
+  }
+}
+
+// A loop that vectorize_loops leaves alone leaves the module as it was: the
+// ops and constants of the attempt (here a row lane of q - kappa, before the
+// max that no rule takes) would otherwise stay in the pool.
+void test_vectorize_attempt_leaves_nothing() {
+  const int n = 50, m = 4;
+  const Prog before = build([&](Builder& b) {
+    const ValueId q = b.param(Type::vec(n));
+    const ValueId kappa = b.param(Type::vec(m));
+    b.for_loop(i32(b, 0), i32(b, n - 1), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId d =
+                     b.binary(BinaryOp::Sub, b.extract(q, {i}), kappa);
+                 b.target_add(b.reduce(ReduceOp::Max, d));
+                 return std::vector<ValueId>{};
+               });
+  });
+  Prog p = before;
+  pass_vectorize_for_interp(p.m, p.fn);
+  expect_count("loop kept", count(p, OpKind::For), 1);
+  expect_count("no ops left", (int)p.m.ops.size(), (int)before.m.ops.size());
+  expect_count("no constants left", (int)p.m.pool.size(),
+               (int)before.m.pool.size());
+}
+
+// The rows that the mechanical passes make of a rating scale model, built
+// directly: n rows of K = m + 1 logits, row r the cumulative sum of
+// (0, q[r] - kappa), with q = theta[jj] .* alpha[ii] - beta[ii]. Each field
+// breaks one condition of pass_fuse_categorical_glm.
+struct RowsCase {
+  bool logit = false;
+  bool propto = false;
+  bool alias = false;       // the cumsum has a second reader
+  double head = 0.0;        // the first logit of each row
+  double bad_outcome = -1;  // an outcome to put in row n / 2
+  bool k_mismatch = false;  // the softmax groups rows of another width
+  bool nan_kappa = false;   // kappa is data, with a NaN element
+  bool unread = false;      // no TargetAdd reads the rows call
+  bool product = false;     // q = theta[jj] * alpha[1]
+  bool nan_theta = false;   // with product: theta is data, with a NaN
+};
+constexpr int kRowsN = 40, kRowsPersons = 9, kRowsItems = 3, kRowsM = 3;
+
+Prog rows_program(const RowsCase& c) {
+  const int n = kRowsN, m = kRowsM, k = m + 1;
+  std::vector<int32_t> jj, ii, rep, tile, cidx;
+  std::vector<double> ys;
+  for (int r = 0; r < n; ++r) {
+    jj.push_back((r * 7) % kRowsPersons);
+    ii.push_back((r * 2) % kRowsItems);
+    ys.push_back(1 + (r * 5) % k);
+    cidx.push_back(0);
+    for (int j = 0; j < m; ++j) {
+      rep.push_back(r);
+      tile.push_back(j);
+      cidx.push_back(1 + r * m + j);
+    }
+  }
+  if (c.bad_outcome >= 0) ys[n / 2] = c.bad_outcome;
+  std::vector<double> data;
+  if (c.nan_kappa) data = {0.5, kNaN, -0.25};
+  if (c.nan_theta)
+    for (int j = 0; j < kRowsPersons; ++j)
+      data.push_back(j == 4 ? kNaN : 0.1 * j);
+  return build(
+      [&](Builder& b) {
+        const ValueId theta = c.nan_theta ? b.data(Type::vec(kRowsPersons), 0)
+                                          : b.param(Type::vec(kRowsPersons));
+        const ValueId alpha = b.param(Type::vec(kRowsItems));
+        const ValueId beta = b.param(Type::vec(kRowsItems));
+        const ValueId kappa =
+            c.nan_kappa ? b.data(Type::vec(m), 0) : b.param(Type::vec(m));
+        const ValueId iv = b.constant_ivec(ii);
+        const ValueId thetas = b.gather(theta, b.constant_ivec(jj));
+        const ValueId q =
+            c.product
+                ? mul(b, thetas, b.extract(alpha, {i32(b, 1)}))
+                : b.binary(BinaryOp::Sub, mul(b, thetas, b.gather(alpha, iv)),
+                           b.gather(beta, iv));
+        const ValueId d =
+            b.binary(BinaryOp::Sub, b.gather(q, b.constant_ivec(rep)),
+                     b.gather(kappa, b.constant_ivec(tile)));
+        const ValueId rows =
+            b.gather(b.concat({b.constant(c.head), d}), b.constant_ivec(cidx));
+        KernelSite cs, sm, cat;
+        const uint8_t variant =
+            (uint8_t)(kCategoricalArgAutodiff | kCategoricalScalarOutcome |
+                      kCategoricalRows | (c.logit ? kCategoricalLogit : 0u) |
+                      (c.propto ? kCategoricalPropto : 0u));
+        const int sm_width = c.k_mismatch ? 2 : k;
+        if (!bind_kernel_site(OP_CUMSUM, 0, {n * k}, n * k, {n, k, 0}, nullptr,
+                              &cs) ||
+            !bind_kernel_site(OP_SOFTMAX, 0, {n * k}, n * k,
+                              {n * k / sm_width, sm_width, 0}, nullptr, &sm) ||
+            !bind_kernel_site(OP_CATEGORICAL, variant, {n, n * k}, 1, {},
+                              nullptr, &cat))
+          throw std::runtime_error("no categorical kernels");
+        cs.adjoint_mask = sm.adjoint_mask = 1;
+        cs.may_throw = sm.may_throw = false;
+        cat.adjoint_mask = 2;
+        const ValueId z =
+            b.call_kernel(b.add_site(cs), {rows}, {Type::vec(n * k)})[0];
+        ValueId arg = z;
+        if (!c.logit)
+          arg = b.call_kernel(b.add_site(sm), {z}, {Type::vec(n * k)})[0];
+        const ValueId lp = b.call_kernel(
+            b.add_site(cat), {b.constant_vec(ys), arg}, {Type::scalar()})[0];
+        if (!c.unread) b.target_add(lp);
+        if (c.alias) b.target_add(b.reduce(ReduceOp::Sum, z));
+      },
+      data);
+}
+
+// The most elements of a value that only ops outside every function body
+// define.
+int largest_unreached_value(const Module& m) {
+  std::vector<uint8_t> reached(m.ops.size(), 0), live(m.types.size(), 0);
+  std::function<void(uint32_t)> mark = [&](uint32_t r) {
+    for (ValueId a : m.regions[r].args) live[a.v] = 1;
+    for (uint32_t oi : m.regions[r].ops) {
+      const ir::Op& op = m.ops[oi];
+      reached[oi] = 1;
+      for (int k = 0; k < op.n_in; ++k) live[m.in(op, k).v] = 1;
+      for (int k = 0; k < op.n_out; ++k) live[m.out(op, k).v] = 1;
+      for (int k = 0; k < op.n_regions; ++k) mark(op.first_region + k);
+    }
+  };
+  for (const ir::Function& f : m.functions)
+    if (f.body != kNone) mark(f.body);
+  int64_t most = 0;
+  for (size_t oi = 0; oi < m.ops.size(); ++oi)
+    for (int k = 0; !reached[oi] && k < m.ops[oi].n_out; ++k)
+      if (!live[m.out(m.ops[oi], k).v])
+        most = std::max(most, m.type(m.out(m.ops[oi], k)).size());
+  return (int)most;
+}
+
+// pass_fuse_categorical_glm on rows built directly: it takes the rows of a
+// rating scale model, with or without the softmax and with propto, and
+// declines when the cumsum has another reader, a row's first logit is not
+// 0, an outcome is out of range or not an integer, the softmax groups rows
+// of another width, the thresholds or a factor of q are data that is not
+// finite (the categorical call then raises its own error), or no TargetAdd
+// reads the rows call, which may throw and so stays. A factor of q that is
+// one element for every row moves into beta.
+void test_categorical_glm_rows() {
+  const int params = kRowsPersons + 2 * kRowsItems + kRowsM;
+  const std::vector<std::vector<double>> pts = rating_scale_points(params);
+  for (bool logit : {false, true})
+    for (bool propto : {false, true})
+      for (bool product : {false, true}) {
+        RowsCase c;
+        c.logit = logit;
+        c.propto = propto;
+        c.product = product;
+        const std::string tag = std::string(logit ? "logit" : "softmax") +
+                                (propto ? " propto " : " ") +
+                                (product ? "product " : "");
+        const Prog before = rows_program(c);
+        Prog p = before;
+        expect_count(tag + "rows fused", pass_fuse_categorical_glm(p.m, p.fn),
+                     1);
+        expect_count(tag + "glm",
+                     count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
+        expect_count(tag + "categorical removed",
+                     count_kernel(p, OP_CATEGORICAL), 0);
+        check_parity(tag + "rows glm", before, p, pts, 1e-12, true);
+      }
+  const auto declines = [&](const std::string& what, const RowsCase& c,
+                            int n_params) {
+    const Prog before = rows_program(c);
+    Prog p = before;
+    expect_count(what + " declined", pass_fuse_categorical_glm(p.m, p.fn), 0);
+    expect_count(what + " keeps categorical", count_kernel(p, OP_CATEGORICAL),
+                 1);
+    check_parity(what, before, p, rating_scale_points(n_params));
+  };
+  RowsCase c;
+  c.alias = true;
+  declines("aliased cumsum", c, params);
+  c = RowsCase{};
+  c.head = 0.5;
+  declines("nonzero head", c, params);
+  for (double y : {kRowsM + 2.0, 0.0, 1.5}) {
+    c = RowsCase{};
+    c.bad_outcome = y;
+    declines("outcome " + std::to_string(y), c, params);
+  }
+  {
+    // The rows that the GLM replaced keep one element each.
+    Prog p = rows_program(RowsCase{});
+    expect_count("rows fused", pass_fuse_categorical_glm(p.m, p.fn), 1);
+    expect_true("unread values keep one element",
+                largest_unreached_value(p.m) <= 1);
+  }
+  c = RowsCase{};
+  c.k_mismatch = true;
+  declines("width mismatch", c, params);
+  c = RowsCase{};
+  c.nan_kappa = true;
+  declines("nan threshold data", c, params - kRowsM);
+  c = RowsCase{};
+  c.unread = true;
+  declines("unread rows call", c, params);
+  c = RowsCase{};
+  c.product = true;
+  c.nan_theta = true;
+  declines("nan factor data", c, params - kRowsPersons);
 }
 
 // A chain of updates to one element in a loop body, as the unrolled
@@ -3471,6 +4044,52 @@ void test_loop_compaction() {
   check_parity("compaction, keyed by the outer trip", keyed, pk, points);
 }
 
+// for (i in 1:20) { tab = {...2000 values...}; if (tab[i] != 0) acc += log(th
+// * i) * tab[i]; }: the guard reads a large constant that the body defines.
+// The probe evaluates the ops that do not depend on the trip once, not once
+// per trip.
+void test_loop_probe_invariants() {
+  std::vector<double> tab(2000, 0.0);
+  tab[3] = 2.0;
+  tab[14] = 0.5;
+  const auto program = [&] {
+    return build([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const auto acc = b.for_loop(
+          i32(b, 1), i32(b, 20), {b.constant(0.0)},
+          [&](ValueId i, const std::vector<ValueId>& c) {
+            const ValueId t = b.constant_vec(tab);
+            const ValueId one = i32(b, 1);
+            const ValueId i0 = b.binary(BinaryOp::ISub, i, one);
+            const ValueId yi = b.extract(t, {i0});
+            const ValueId on = b.cmp(CmpOp::Ne, yi, b.constant(0.0));
+            return b.if_else(
+                on,
+                [&] {
+                  const ValueId l = b.unary(
+                      UnaryOp::Log, mul(b, th, b.cast(CastOp::ToF64, i)));
+                  return std::vector<ValueId>{add(b, c[0], mul(b, l, yi))};
+                },
+                [&] { return std::vector<ValueId>{c[0]}; });
+          });
+      b.target_add(acc[0]);
+    });
+  };
+  const Prog before = program();
+  Prog p = before;
+  PassStats st;
+  pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, &st);
+  expect_count("invariant probe: compacted", st.compacted_loops, 1);
+  // Per trip: the trip index, i - 1 and the Extract, Cmp and If of the
+  // guard chain; once: the table, the constants 1 and 0.0.
+  expect_true(
+      "invariant probe: evaluations (" + std::to_string(st.probe_evals) + ")",
+      st.probe_evals <= 20 * 4 + 4);
+  check_parity("invariant probe", before, p, {{0.3}, {1.7}, {kNaN}});
+  check_parity("invariant probe, generated code", before, p, {{0.3}, {1.7}},
+               0.0, true);
+}
+
 // ---------------------------------------------------------------------------
 // Loop unswitching
 
@@ -3611,12 +4230,16 @@ int main() {
       {"gp_cov_fusion", test_gp_cov_fusion},
       {"store_forward_and_dead_stores", test_store_forward_and_dead_stores},
       {"fuse_fma_modes", test_fuse_fma_modes},
+      {"collapse_idempotent_loops", test_collapse_idempotent_loops},
+      {"ranged_kernel_native", test_ranged_kernel_native},
       {"dce_constant_if_zero_for_dead_carried",
        test_dce_constant_if_zero_for_dead_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},
+      {"vectorize_row_reductions", test_vectorize_row_reductions},
       {"vectorize_active_scalar_order", test_vectorize_active_scalar_order},
       {"vectorize_scalar_kernels", test_vectorize_scalar_kernels},
       {"vectorize_unary_kernels", test_vectorize_unary_kernels},
+      {"vectorize_special_kernels", test_vectorize_special_kernels},
       {"vectorize_density_loops", test_vectorize_density_loops},
       {"vectorize_interleaved_store", test_vectorize_interleaved_store},
       {"vectorize_unrolled_inner_loop", test_vectorize_unrolled_inner_loop},
@@ -3624,6 +4247,9 @@ int main() {
       {"vectorize_unroll_rejected", test_vectorize_unroll_rejected},
       {"vectorize_mixture_loops", test_vectorize_mixture_loops},
       {"vectorize_rating_scale_loops", test_vectorize_rating_scale_loops},
+      {"categorical_glm_rows", test_categorical_glm_rows},
+      {"vectorize_attempt_leaves_nothing",
+       test_vectorize_attempt_leaves_nothing},
       {"store_forward_exact_chain", test_store_forward_exact_chain},
       {"reroll_add_chains", test_reroll_add_chains},
       {"full_pipeline_complex_model", test_full_pipeline_complex_model},
@@ -3632,6 +4258,7 @@ int main() {
       {"ifs_to_selects", test_ifs_to_selects},
       {"distinct_data_operands", test_distinct_data_operands},
       {"loop_compaction", test_loop_compaction},
+      {"loop_probe_invariants", test_loop_probe_invariants},
       {"fuse_run_dots", test_fuse_run_dots},
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},

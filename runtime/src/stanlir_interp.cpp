@@ -9,6 +9,7 @@
 #include <stanli/stanlir_jit_runner.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <cstddef>
@@ -1305,7 +1306,7 @@ int32_t Exec::exec_kernel(const Op& op) {
     ctx.out_adj_vec = Desc{nullptr, 0};
     ctx.out2_adj = 0.0;
     if (site.dyn_lengths) {
-      apply_dynamic_length(ctx);
+      apply_dynamic_length(ctx, true);
       // The tail past the live length is not a value; keep it defined.
       const int64_t cap = L(out(op, 0));
       std::fill(ctx.out.data + ctx.out.len, ctx.out.data + cap, 0.0);
@@ -1364,7 +1365,7 @@ int32_t Exec::exec_kernel(const Op& op) {
     ctx.out2_adj = 0.0;
   }
   if (site.dyn_lengths) {
-    apply_dynamic_length(ctx);
+    apply_dynamic_length(ctx, false);
   }
   const int64_t len = site.scratch_len;
   if (len > 0) {
@@ -1649,6 +1650,14 @@ void Exec::exec_adj_accum(const Op& op) {
 
 }  // namespace
 
+double reduce_row_value(ReduceOp op, const double* x, int64_t n) {
+  return reduce_value(op, 0, 0, x, n);
+}
+void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
+                         double t, double* c) {
+  reduce_pullback(op, x, n, y, t, c);
+}
+
 namespace {
 int32_t interpret_with(const Module& m, uint32_t fn_idx, IrFrame& frame,
                        Skips skips) noexcept {
@@ -1880,15 +1889,19 @@ int64_t InterpRunner::n_results() const {
 }
 
 void InterpRunner::prepare(int32_t mode, bool values_only) {
-  // set_data may have bound other data, or the module's again.
-  if (prefill_ && frame_.data != prefill_->data) fill_args();
+  prepare_eval(mode, values_only);
   frame_.tape.reset();
   frame_.lp = 0.0;
+  frame_.mode = mode;
+}
+
+void InterpRunner::prepare_eval(int32_t mode, bool values_only) {
+  // set_data may have bound other data, or the module's again.
+  if (prefill_ && frame_.data != prefill_->data) fill_args();
   frame_.reverse_ready = false;
   // Cleared only when set: releasing an exception_ptr costs a call even
   // when it is empty.
   if (frame_.exception) frame_.exception = nullptr;
-  frame_.mode = mode;
   eval_.values_only = values_only;
   eval_.no_reverse = values_only;
   eval_.unit_reverse_follows = mode == 0;
@@ -1950,6 +1963,11 @@ void InterpRunner::set_jit(std::shared_ptr<const JitRunner> code) {
   }
 }
 
+void InterpRunner::set_values_jit(std::shared_ptr<const JitRunner> code) {
+  values_jit_ = std::move(code);
+  if (values_jit_) JitRunner::bind_sites(m_, frame_);
+}
+
 void InterpRunner::throw_failure() {
   frame_.reverse_ready = false;
   std::exception_ptr e = frame_.exception;
@@ -1967,8 +1985,10 @@ void InterpRunner::run_or_throw(uint32_t fn) {
     skips.n = prefill_->skip.size();
     skips.data = prefill_->data;
   }
+  const JitRunner* code =
+      values_jit_ && fn == lp_fn_ ? values_jit_.get() : jit_.get();
   const int32_t status =
-      jit_ ? jit_->run(m_, fn, frame_) : interpret_with(m_, fn, frame_, skips);
+      code ? code->run(m_, fn, frame_) : interpret_with(m_, fn, frame_, skips);
   if (status != 0) throw_failure();
 }
 
@@ -2031,6 +2051,97 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
     else if (!continue_params)
       std::fill(grad, grad + p.len, 0.0);
     grad += p.len;
+  }
+}
+
+void InterpRunner::callback_jacobian(const JacobianIo& io) {
+  if (ad_.bwd_fn == kNone)
+    throw std::logic_error("StanLIR: the program has no reverse function");
+  // One fork check for the whole Jacobian.
+  bool native = direct_ && JitRunner::current(direct_);
+  if (native && direct_.jac) {
+    // The entry loads the inputs and sets the tape, lp, lp_adj and mode.
+    prepare_eval(0, false);
+    if (direct_.jac(&frame_, direct_.base, &io) != 0) throw_failure();
+    frame_.reverse_ready = true;
+    return;
+  }
+  prepare(0, false);
+  for (size_t p = 0; p < param_vals_.size(); ++p)
+    copy_values(vals_.data() + param_vals_[p].off, io.inputs[p],
+                param_vals_[p].len);
+  if (native) {
+    if (direct_.fwd(&frame_, direct_.base) != 0) throw_failure();
+  } else if (direct_) {
+    // Installed before a fork: run() installs the code again, and direct_
+    // takes its new entries.
+    direct_ = JitDirect();
+    run_or_throw(ad_.fwd_fn);
+    direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
+    native = direct_ && JitRunner::current(direct_);
+  } else {
+    run_or_throw(ad_.fwd_fn);
+  }
+  frame_.reverse_ready = true;
+  if (double* out = io.results)
+    for (const CellAt& r : result_vals_) {
+      copy_values(out, vals_.data() + r.off, r.len);
+      out += r.len;
+    }
+  if (!jac_zero_ready_) {
+    const Function& fwd = m_.functions[ad_.fwd_fn];
+    std::vector<ValueId> ends = fwd.params;
+    ends.insert(ends.end(), fwd.results.begin(), fwd.results.end());
+    jac_zero_ = touched_adjoint_ranges(m_, ad_.bwd_fn, ends);
+    jac_zero_ready_ = true;
+  }
+  double* const adj = adj_.data();
+  int64_t row = 0;
+  for (const CellAt& r : result_cells_) {
+    for (int64_t k = 0; k < r.len; ++k, ++row) {
+      if (!frame_.reverse_ready)
+        throw std::logic_error(
+            "StanLIR: a reverse sweep needs a successful forward first");
+      // The sweep reads and writes no cell outside jac_zero_, so this is
+      // the sweep from an all-zero array. A callback's array is often a few
+      // dozen cells, where stores cost less than a call to memset; the
+      // compiler fence (no instruction) keeps the compiler from turning
+      // the loop into one.
+      for (const AdjRange& z : jac_zero_) {
+        double* d = adj + z.begin;
+        const int64_t n = z.end - z.begin;
+        if (n > 64) {
+          std::memset(d, 0, (size_t)n * sizeof(double));
+          continue;
+        }
+        for (int64_t k = 0; k < n; ++k) {
+          d[k] = 0.0;
+          std::atomic_signal_fence(std::memory_order_seq_cst);
+        }
+      }
+      if (frame_.multi_sweep)
+        frame_.tape.rewind_cursors();
+      else
+        frame_.reverse_ready = false;
+      frame_.lp_adj = 0.0;
+      frame_.mode = 0;
+      if (r.off >= 0) adj[r.off + k] = 1.0;
+      if (native) {
+        if (direct_.bwd(&frame_, direct_.base) != 0) throw_failure();
+      } else {
+        run_or_throw(ad_.bwd_fn);
+      }
+      for (size_t p = 0; p < param_cells_.size(); ++p) {
+        double* dst = io.cols[p];
+        if (!dst) continue;
+        dst += row * io.row_stride[p];
+        const CellAt& c = param_cells_[p];
+        if (c.off >= 0)
+          copy_values(dst, adj + c.off, c.len);
+        else
+          for (int64_t j = 0; j < c.len; ++j) dst[j] = 0.0;
+      }
+    }
   }
 }
 
@@ -2101,96 +2212,6 @@ void InterpRunner::callback_forward(const double* params, double* results) {
 
 void InterpRunner::callback_backward(const double* seeds, double* grad) {
   run_backward(seeds, 0.0, grad);
-}
-
-void InterpRunner::jacobian_direct(const double* params, double* results,
-                                   double* jac) {
-  // callback_jacobian's steps, in its order, with the entries called
-  // directly. A solver calls this a few hundred times per gradient on a
-  // program of a few dozen scalar ops, where JitRunner::run's dispatch, and
-  // calls to memset and memcpy for a few doubles, cost as much as the code.
-  prepare(0, false);
-  for (const CellAt& p : param_vals_) {
-    copy_values(vals_.data() + p.off, params, p.len);
-    params += p.len;
-  }
-  if (direct_.fwd(&frame_, direct_.base) != 0) throw_failure();
-  frame_.reverse_ready = true;
-  for (const CellAt& r : result_vals_) {
-    copy_values(results, vals_.data() + r.off, r.len);
-    results += r.len;
-  }
-  const bool multi_sweep = frame_.multi_sweep;
-  double* const adj = adj_.data();
-  const size_t n_adj = adj_.size();
-  for (const CellAt& r : result_cells_) {
-    for (int64_t k = 0; k < r.len; ++k) {
-      if (!frame_.reverse_ready)
-        throw std::logic_error(
-            "StanLIR: a reverse sweep needs a successful forward first");
-      std::memset(adj, 0, n_adj * sizeof(double));
-      if (multi_sweep)
-        frame_.tape.rewind_cursors();
-      else
-        frame_.reverse_ready = false;
-      frame_.lp_adj = 0.0;
-      frame_.mode = 0;
-      if (r.off >= 0) adj[r.off + k] = 1.0;
-      if (direct_.bwd(&frame_, direct_.base) != 0) throw_failure();
-      for (const CellAt& p : param_cells_) {
-        if (p.off >= 0)
-          copy_values(jac, adj + p.off, p.len);
-        else
-          for (int64_t j = 0; j < p.len; ++j) jac[j] = 0.0;
-        jac += p.len;
-      }
-    }
-  }
-}
-
-void InterpRunner::callback_jacobian(const double* params, double* results,
-                                     double* jac) {
-  if (direct_) {
-    if (JitRunner::current(direct_)) {
-      jacobian_direct(params, results, jac);
-      return;
-    }
-    // Installed before a fork: run() below installs the code again, and
-    // the next call takes its new entries.
-    direct_ = JitDirect();
-    callback_forward(params, results);
-    direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
-  } else {
-    callback_forward(params, results);
-  }
-  const Function& bwd = m_.functions[ad_.bwd_fn];
-  int64_t width = 0;
-  for (const CellAt& p : param_cells_) width += p.len;
-  // One sweep per output, as run_backward(e_r) runs it: adj_ starts at
-  // zero and the output's cell holds the seed 1.
-  for (const CellAt& r : result_cells_) {
-    for (int64_t k = 0; k < r.len; ++k) {
-      if (!frame_.reverse_ready)
-        throw std::logic_error(
-            "StanLIR: a reverse sweep needs a successful forward first");
-      std::fill(adj_.begin(), adj_.end(), 0.0);
-      if (bwd.multi_sweep)
-        frame_.tape.rewind_cursors();
-      else
-        frame_.reverse_ready = false;
-      frame_.lp_adj = 0.0;
-      frame_.mode = 0;
-      if (r.off >= 0) adj_[(size_t)(r.off + k)] = 1.0;
-      run_or_throw(ad_.bwd_fn);
-      double* row = jac;
-      for (const CellAt& p : param_cells_) {
-        for (int64_t j = 0; j < p.len; ++j)
-          row[j] = p.off >= 0 ? adj_[(size_t)(p.off + j)] : 0.0;
-        row += p.len;
-      }
-      jac += width;
-    }
-  }
 }
 
 }  // namespace ir
@@ -2377,7 +2398,7 @@ extern "C" int32_t jit_call_kernel_dyn(void* ctx, const void* fn,
     c->dyn_extent_in = (int8_t)((dyn >> 8) & 0xFFu);
     c->dyn_capacity = capacity;
     const int64_t cap = c->out.len;
-    stanli::apply_dynamic_length(*c);
+    stanli::apply_dynamic_length(*c, (dyn & (1u << 16)) != 0);
     // The tail past the live length is not a value; keep it defined.
     if (dyn & (1u << 16))
       std::fill(c->out.data + c->out.len, c->out.data + cap, 0.0);

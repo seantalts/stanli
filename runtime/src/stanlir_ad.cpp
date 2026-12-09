@@ -259,10 +259,14 @@ uint32_t Builder::pool_offset(const std::vector<double>& x) {
     m_.pool.insert(m_.pool.end(), x.begin(), x.end());
     return at;
   }
+  // The key hashes at most 64 evenly spaced elements: the memcmp below
+  // decides equality, so a weaker key only costs a comparison, and a
+  // large table is pooled often (each read of a known data array).
   uint64_t h = 1469598103934665603ull ^ x.size();
-  for (double v : x) {
+  const size_t step = x.size() / 64 + 1;
+  for (size_t k = 0; k < x.size(); k += step) {
     uint64_t bits;
-    std::memcpy(&bits, &v, sizeof bits);
+    std::memcpy(&bits, &x[k], sizeof bits);
     h = (h ^ bits) * 1099511628211ull;
   }
   std::vector<uint32_t>& seen = pooled_[h];
@@ -1071,6 +1075,49 @@ void layout_values(Module& m) {
   m.n_vals = n;
 }
 
+std::vector<AdjRange> touched_adjoint_ranges(const Module& m, uint32_t fn,
+                                             const std::vector<ValueId>& also) {
+  const Function& f = m.functions[fn];
+  std::vector<AdjRange> cells;
+  const auto add = [&](ValueId v) {
+    if (v.v >= f.val_to_adj_cell.size()) return;
+    const uint32_t c = f.val_to_adj_cell[v.v];
+    if (c == kNone) return;
+    const int64_t begin = f.adj_cell_offset[c];
+    const int64_t len = m.type(v).size();
+    if (len > 0) cells.push_back({begin, begin + len});
+  };
+  for (ValueId v : f.params) add(v);
+  for (ValueId v : f.results) add(v);
+  for (ValueId v : also) add(v);
+  std::vector<uint32_t> todo;
+  if (f.body != kNone) todo.push_back(f.body);
+  while (!todo.empty()) {
+    const Region& r = m.regions[todo.back()];
+    todo.pop_back();
+    for (ValueId a : r.args) add(a);
+    for (uint32_t oi : r.ops) {
+      const Op& op = m.ops[oi];
+      for (int k = 0; k < op.n_in; ++k) add(m.in(op, k));
+      for (int k = 0; k < op.n_out; ++k) add(m.out(op, k));
+      for (int k = 0; k < op.n_regions; ++k)
+        todo.push_back(op.first_region + (uint32_t)k);
+    }
+  }
+  std::sort(cells.begin(), cells.end(),
+            [](const AdjRange& a, const AdjRange& b) {
+              return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
+            });
+  std::vector<AdjRange> merged;
+  for (const AdjRange& c : cells) {
+    if (!merged.empty() && c.begin <= merged.back().end)
+      merged.back().end = std::max(merged.back().end, c.end);
+    else
+      merged.push_back(c);
+  }
+  return merged;
+}
+
 // ---------------------------------------------------------------------------
 // Version coalescing
 //
@@ -1806,7 +1853,8 @@ void ReverseAd::plan_unit_seeds() {
 // definition of a member that does not continue another member in place,
 // the cell goes back to zero before the earlier members accumulate.
 void ReverseAd::release_defs(uint32_t oi) {
-  const Op& op = m_.ops[oi];
+  // A copy: emitting the AdjZero may move m_.ops.
+  const Op op = m_.ops[oi];
   if (is_control(op.kind) || op.kind == OpKind::Yield) return;
   for (int k = 0; k < op.n_out; ++k) {
     const ValueId y = m_.out(op, k);
@@ -2652,16 +2700,17 @@ class Writer {
 
 std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
                                     uint32_t bwd_fn, uint32_t wa_fn,
-                                    uint32_t jvp_fn) {
+                                    uint32_t jvp_fn,
+                                    const std::vector<AdjRange>* jacobian) {
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before serializing");
   Writer w;
   w.u32(STANLI_SLR1_MAGIC);
   w.u32(STANLI_SLR1_VERSION);
   w.u32(STANLI_JIT_ABI_VERSION);
-  const uint32_t entries[STANLI_JIT_ENTRY_COUNT] = {fwd_fn, bwd_fn, wa_fn,
-                                                    jvp_fn};
-  w.u32(STANLI_JIT_ENTRY_COUNT);
+  const uint32_t entries[STANLI_SLR1_ENTRY_COUNT] = {fwd_fn, bwd_fn, wa_fn,
+                                                     jvp_fn};
+  w.u32(STANLI_SLR1_ENTRY_COUNT);
   for (uint32_t e : entries) w.u32(e);
   const stanli_jit_frame_offsets off = make_frame_offsets();
   static_assert(sizeof(off) % sizeof(uint32_t) == 0, "offsets are uint32s");
@@ -2774,6 +2823,15 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
     // Tuple layouts render through the runtime callout only.
     w.u8(spec.items.empty() ? 0 : 1);
   }
+  // SLR1 v3: whether to compile the Jacobian entry, and the adjoint cells
+  // that it zeroes before each sweep.
+  w.u8(jacobian ? 1 : 0);
+  w.u32(jacobian ? (uint32_t)jacobian->size() : 0u);
+  if (jacobian)
+    for (const AdjRange& z : *jacobian) {
+      w.i64(z.begin);
+      w.i64(z.end);
+    }
   return std::move(w.out);
 }
 

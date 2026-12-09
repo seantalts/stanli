@@ -811,21 +811,24 @@ class Lowerer {
   // recorded values the elements there (int_read_domain). The sets may hold
   // more values than the run takes; an SSA value never changes, so the
   // record stays true wherever it is read.
-  std::map<uint32_t, std::set<long>> value_sets_;
-  // value_sets_[key], whose earlier state is recorded while a LoopSnapshot
-  // is open.
-  std::set<long>& value_set(uint32_t key) {
-    if (open_snapshots_ > 0) {
-      const auto found = value_sets_.find(key);
-      value_set_log_.emplace_back(
-          key, found == value_sets_.end()
-                   ? std::nullopt
-                   : std::optional<std::set<long>>(found->second));
-    }
-    return value_sets_[key];
+  // The sets are shared and never change once recorded, so that a
+  // snapshot's log and a read keep a pointer rather than a copy.
+  using IntSet = std::shared_ptr<const std::set<long>>;
+  std::map<uint32_t, IntSet> value_sets_;
+  // The recorded values of an unknown scalar integer, or null.
+  const std::set<long>* recorded_values(const Val& v) const {
+    if (!v.is_int || !v.scalar() || v.known) return nullptr;
+    const auto found = value_sets_.find(v.v.v);
+    return found == value_sets_.end() ? nullptr : found->second.get();
   }
-  std::vector<std::pair<uint32_t, std::optional<std::set<long>>>>
-      value_set_log_;
+  // Records `values` as value_sets_[key]; the earlier state is logged while
+  // a LoopSnapshot is open.
+  void set_value_set(uint32_t key, std::set<long> values) {
+    IntSet& at = value_sets_[key];
+    if (open_snapshots_ > 0) value_set_log_.emplace_back(key, at);
+    at = std::make_shared<const std::set<long>>(std::move(values));
+  }
+  std::vector<std::pair<uint32_t, IntSet>> value_set_log_;
   static constexpr size_t kMaxExtentVersions = 8;
   // The largest set recorded, and the most index combinations that
   // int_read_domain visits.
@@ -862,7 +865,18 @@ class Lowerer {
   std::optional<Val> extern_value(const mir::Expr& e);
   // source_expression_layout, with the known integer locals as literals.
   ExpressionLayout known_layout(const mir::Expr& e);
-  // prod of a var vector's range with runtime bounds, as a masked product.
+  // `v[lo:hi]` of a vector whose bounds are runtime integers: the base
+  // vector and the bounds, after Stan's checks of a non-empty range.
+  struct RuntimeRange {
+    Val base;
+    ValueId lo, hi;
+  };
+  std::optional<RuntimeRange> runtime_range(const mir::Expr& arg);
+  // A kernel whose input 0 is the range `r` (KernelSite kDynamicRange).
+  Val ranged_kernel(uint16_t opcode, const RuntimeRange& r, Val out,
+                    uint8_t variant, uint8_t adjoint_mask,
+                    const std::string& name);
+  // prod of a var vector's range with runtime bounds.
   std::optional<Val> prod_of_runtime_range(const mir::Expr& arg);
   // `read`: the region needs the caller's value. An outer name that the
   // region first overwrites whole, unconditionally, needs only its view.
@@ -1002,7 +1016,7 @@ class Lowerer {
   // `len` values of `base` from storage offset `at`, viewed as `shape`.
   Val sub_range(const Val& base, int64_t at, int64_t len, Val shape);
   // log_sum_exp(v[lo:hi]) of a vector whose slice bounds are runtime
-  // integers (OP_LOG_SUM_EXP_RANGE); nothing for any other call.
+  // integers, as a ranged OP_LOG_SUM_EXP; nothing for any other call.
   std::optional<Val> log_sum_exp_range(const mir::Expr& e);
   Val elementwise_unary(UnaryOp op, uint32_t aux, const Val& a, bool integer);
   Val elementwise_binary(BinaryOp op, const Val& a, const Val& b, uint8_t law,
@@ -2013,7 +2027,7 @@ void Lowerer::restore_snapshot(LoopSnapshot& at) {
   for (size_t k = value_set_log_.size(); k-- > at.value_set_log;) {
     auto& entry = value_set_log_[k];
     if (entry.second)
-      value_sets_[entry.first] = std::move(*entry.second);
+      value_sets_[entry.first] = std::move(entry.second);
     else
       value_sets_.erase(entry.first);
   }
@@ -2420,7 +2434,7 @@ bool Lowerer::int_values(const Val& v, std::set<long>* out) const {
   }
   const auto found = value_sets_.find(v.v.v);
   if (found == value_sets_.end()) return false;
-  out->insert(found->second.begin(), found->second.end());
+  out->insert(found->second->begin(), found->second->end());
   return true;
 }
 
@@ -3029,10 +3043,10 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
   if (base.scalar()) refuse("indexed assignment to a scalar");
   ValueId x = materialize(base);
   const ValueId r = sel.collapsed ? ValueId{} : materialize(rhs);
-  // A slice of many cells at static offsets: one gather from the old
-  // values followed by the new ones, instead of an insert per cell. A
-  // later cell wins over an earlier one at the same offset, as it does
-  // when the inserts run in order.
+  // A slice of many cells at static offsets: one op instead of an insert
+  // per cell. Repeated offsets take a gather from the old values followed
+  // by the new ones, where a later cell wins over an earlier one at the same
+  // offset, as it does when the inserts run in order.
   if (!sel.collapsed && !sel.shift.valid() && !sel.cell_shift.valid() &&
       !base.is_int && cells >= kSliceGatherMin) {
     const int64_t len = base.len;
@@ -3049,12 +3063,28 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     bool identity = whole;
     for (int64_t j = 0; identity && j < len; ++j)
       if (from[(size_t)j] != len + j) identity = false;
+    // Distinct offsets that write at most half of x: one multi-index Insert
+    // writes the cells, and coalesce_versions lets it update x in place, so
+    // the cost follows the slice, not the container. A larger slice keeps
+    // the gather, which copies x once.
+    bool distinct = true;
+    {
+      std::vector<int64_t> at = sel.offsets;
+      std::sort(at.begin(), at.end());
+      distinct = std::adjacent_find(at.begin(), at.end()) == at.end();
+    }
     ValueId y;
     if (identity) {
       y = r;
     } else if (whole) {
       for (int32_t& f : from) f -= (int32_t)len;
       y = b_.gather(r, b_.constant_ivec(from));
+    } else if (distinct && 2 * cells <= len) {
+      std::vector<int32_t> at;
+      at.reserve((size_t)cells);
+      for (int64_t k = 0; k < cells; ++k)
+        at.push_back((int32_t)sel.offsets[(size_t)k]);
+      y = b_.insert(x, {b_.constant_ivec(at)}, r);
     } else {
       y = b_.gather(b_.concat({x, r}), b_.constant_ivec(from));
     }
@@ -3614,7 +3644,7 @@ Val Lowerer::expr(const mir::Expr& e) {
           [&] { return counted_arm(e.args[2]); });
       if (bounded && !r.known && r.scalar() && r.is_int &&
           values.size() <= kMaxIntDomain)
-        value_set(r.v.v) = std::move(values);
+        set_value_set(r.v.v, std::move(values));
       break;
     }
     case mir::Expr::EAnd:
@@ -3650,8 +3680,8 @@ Val Lowerer::expr(const mir::Expr& e) {
   // ops that compute it, and their index checks, stay.
   if (!r.known && r.is_int && r.scalar()) {
     const auto found = value_sets_.find(r.v.v);
-    if (found != value_sets_.end() && found->second.size() == 1)
-      r = known_scalar((double)*found->second.begin(), true);
+    if (found != value_sets_.end() && found->second->size() == 1)
+      r = known_scalar((double)*found->second->begin(), true);
   }
   if (r.is_int && e.unsized.leaf != mir::UnsizedLeaf::Int &&
       e.unsized.leaf != mir::UnsizedLeaf::Unknown)
@@ -3887,11 +3917,15 @@ void Lowerer::int_read_domain(const Val& base, const std::vector<Val>& index,
   std::vector<std::vector<int64_t>> axes(dims.size());
   size_t visits = 1;
   for (size_t k = 0; k < dims.size(); ++k) {
-    std::set<long> values;
-    if (!int_values(index[k], &values)) return;
+    std::set<long> one;
+    const std::set<long>* values = recorded_values(index[k]);
+    if (!values) {
+      if (!int_values(index[k], &one)) return;
+      values = &one;
+    }
     // An index out of range throws (its CheckIndex stays), so the read
     // has no value there.
-    for (long i : values)
+    for (long i : *values)
       if (i >= 1 && i <= dims[k]) axes[k].push_back(i - 1);
     if (axes[k].empty()) return;
     visits *= axes[k].size();
@@ -3909,16 +3943,17 @@ void Lowerer::int_read_domain(const Val& base, const std::vector<Val>& index,
     while (k > 0 && ++at[k - 1] == axes[k - 1].size()) at[--k] = 0;
     if (k == 0) break;
   }
-  value_set(read.v.v) = std::move(out);
+  set_value_set(read.v.v, std::move(out));
 }
 
 void Lowerer::loop_index_domain(ValueId i, const Val& lo, const Val& hi) {
   if (!lo.known || !hi.known || hi.kv[0] < lo.kv[0] ||
       hi.kv[0] - lo.kv[0] >= (double)kMaxIntDomain)
     return;
-  std::set<long>& trips = value_set(i.v);
+  std::set<long> trips;
   for (long t = (long)lo.kv[0]; t <= (long)hi.kv[0]; ++t)
     trips.insert(trips.end(), t);
+  set_value_set(i.v, std::move(trips));
 }
 
 // Stan's indexing over graph storage: array axes outer-major, then the
@@ -4870,27 +4905,12 @@ Val Lowerer::map_rect(const mir::Expr& e) {
 
 std::optional<Val> Lowerer::log_sum_exp_range(const mir::Expr& e) {
   if (e.fn_lib != mir::Expr::Lib::StanLib || e.name != "log_sum_exp" ||
-      e.args.size() != 1 || e.args[0].kind != mir::Expr::Indexed)
+      e.args.size() != 1)
     return std::nullopt;
-  const mir::Expr& slice = e.args[0];
-  if (slice.args.size() != 2 || slice.args[1].kind != mir::Expr::IndexBetween ||
-      slice.args[1].args.size() != 2 ||
-      !(mir::is_unsized(slice.args[0], mir::UnsizedLeaf::Vector) ||
-        mir::is_unsized(slice.args[0], mir::UnsizedLeaf::RowVector)))
-    return std::nullopt;
-  long lo_known, hi_known;
-  if (try_int(slice.args[1].args[0], &lo_known) &&
-      try_int(slice.args[1].args[1], &hi_known))
-    return std::nullopt;  // a static slice
-  const Val base = expr(slice.args[0]);
-  const Val lo = expr(slice.args[1].args[0]);
-  const Val hi = expr(slice.args[1].args[1]);
-  if (base.scalar() || !lo.scalar() || !hi.scalar() || !lo.is_int || !hi.is_int)
-    refuse("log_sum_exp: malformed runtime slice");
-  if (base.len == 0) refuse("log_sum_exp: runtime slice of an empty vector");
-  Val out;
-  return kernel(OP_LOG_SUM_EXP_RANGE, {base, to_real(lo), to_real(hi)}, out, 0,
-                autodiff(slice.args[0]) ? 0x1 : 0x0, {}, e.name);
+  const std::optional<RuntimeRange> r = runtime_range(e.args[0]);
+  if (!r) return std::nullopt;
+  return ranged_kernel(OP_LOG_SUM_EXP, *r, Val{}, 0,
+                       autodiff(e.args[0].args[0]) ? 0x1 : 0x0, e.name);
 }
 
 Val Lowerer::rng(const mir::Expr& e) {
@@ -6593,53 +6613,78 @@ class LowererCalls final : public RegionCalls {
 };
 }  // namespace
 
-std::optional<Val> Lowerer::prod_of_runtime_range(const mir::Expr& arg) {
-  // prod(v[lo:hi]) of a var vector whose bounds are runtime integers: the
-  // in-order product of all of v with the elements outside [lo, hi] read
-  // as 1. Multiplying by 1 is exact both ways, so the value and the
-  // adjoints are those of the in-order product of the slice that Stan
-  // Math takes of a Matrix<var>.
-  if (!autodiff(arg) || arg.kind != mir::Expr::Indexed ||
-      arg.args.size() != 2 || arg.args[1].kind != mir::Expr::IndexBetween ||
-      arg.args[1].args.size() != 2 || arg.args[0].unsized.depth != 0 ||
-      (arg.args[0].unsized.leaf != mir::UnsizedLeaf::Vector &&
-       arg.args[0].unsized.leaf != mir::UnsizedLeaf::RowVector))
+std::optional<Lowerer::RuntimeRange> Lowerer::runtime_range(
+    const mir::Expr& arg) {
+  if (arg.kind != mir::Expr::Indexed || arg.args.size() != 2 ||
+      arg.args[1].kind != mir::Expr::IndexBetween ||
+      arg.args[1].args.size() != 2 ||
+      !(mir::is_unsized(arg.args[0], mir::UnsizedLeaf::Vector) ||
+        mir::is_unsized(arg.args[0], mir::UnsizedLeaf::RowVector)))
     return std::nullopt;
   long known_lo = 0, known_hi = 0;
   if (try_int(arg.args[1].args[0], &known_lo) &&
       try_int(arg.args[1].args[1], &known_hi))
-    return std::nullopt;
-  const Val base = to_real(expr(arg.args[0]));
-  if (base.scalar() || base.len <= 0) return std::nullopt;
+    return std::nullopt;  // a static slice
+  RuntimeRange r;
+  r.base = to_real(expr(arg.args[0]));
+  if (r.base.scalar() || r.base.len <= 0) return std::nullopt;
   const Val lo = expr(arg.args[1].args[0]);
   const Val hi = expr(arg.args[1].args[1]);
   if (!lo.scalar() || !lo.is_int || !hi.scalar() || !hi.is_int)
     refuse("a range bound must be an int");
-  const ValueId lo_v = materialize(lo), hi_v = materialize(hi);
+  r.lo = materialize(lo);
+  r.hi = materialize(hi);
   // Stan checks both bounds of a non-empty range.
   runtime_if(
-      b_.cmp(CmpOp::Le, lo_v, hi_v),
+      b_.cmp(CmpOp::Le, r.lo, r.hi),
       [&] {
-        b_.check_index(lo_v, base.len, "vector[min_max] min indexing");
-        b_.check_index(hi_v, base.len, "vector[min_max] max indexing");
+        b_.check_index(r.lo, r.base.len, "vector[min_max] min indexing");
+        b_.check_index(r.hi, r.base.len, "vector[min_max] max indexing");
       },
       [] {});
-  std::vector<int32_t> iota((size_t)base.len);
-  for (int64_t k = 0; k < base.len; ++k) iota[(size_t)k] = (int32_t)(k + 1);
-  const ValueId at = b_.constant_ivec(iota);
-  const Type vec = Type::vec((int32_t)base.len);
-  Type ivec = vec;
-  ivec.elem = Elem::I32;
-  const ValueId inside =
-      b_.binary(BinaryOp::And, b_.cmp(CmpOp::Ge, at, b_.broadcast(lo_v, ivec)),
-                b_.cmp(CmpOp::Le, at, b_.broadcast(hi_v, ivec)));
-  Val masked = base;
-  masked.kind = ViewKind::Vector;
-  masked.known = false;
-  masked.kv.clear();
-  masked.v =
-      b_.select(inside, materialize(base), b_.broadcast(b_.constant(1.0), vec));
-  return kernel(OP_PROD_VEC, {masked}, Val{}, 2, 0x1, {}, "prod");
+  return r;
+}
+
+Val Lowerer::ranged_kernel(uint16_t opcode, const RuntimeRange& r, Val out,
+                           uint8_t variant, uint8_t adjoint_mask,
+                           const std::string& name) {
+  // The kernel sees elements lo..hi of input 0 as its whole input
+  // (apply_dynamic_range); the bounds are inputs 1 and 2, read again by the
+  // backward to place the adjoint.
+  KernelSite site;
+  if (!bind_kernel_site(opcode, variant, {r.base.len, 1, 1}, 1, {}, nullptr,
+                        &site))
+    refuse(name + ": graph kernel is unavailable");
+  uint8_t reads = site.primal_read_mask;
+  if (site.primal_reads) {
+    const BackwardPrimalReads pr = site.primal_reads(variant);
+    reads = (uint8_t)((pr.input_mask & 0x3Fu) | (pr.output_mask << 6));
+    site.primal_reads = nullptr;
+  }
+  site.primal_read_mask = (uint8_t)(reads | 0x6u);
+  site.adjoint_mask = adjoint_mask & 0x1u;
+  site.dyn_lengths = (uint8_t)(0x1u | kDynamicRange);
+  site.dyn_extent_in = 1;
+  site.dyn_capacity = r.base.len;
+  const uint32_t at = b_.add_site(std::move(site));
+  const ValueId lo = b_.cast(CastOp::ToF64, r.lo);
+  const ValueId hi = b_.cast(CastOp::ToF64, r.hi);
+  out.v =
+      b_.call_kernel(at, {materialize(r.base), lo, hi}, {Type::scalar()})[0];
+  out.known = false;
+  out.kv.clear();
+  return out;
+}
+
+std::optional<Val> Lowerer::prod_of_runtime_range(const mir::Expr& arg) {
+  // prod(v[lo:hi]) of a var vector whose bounds are runtime integers: the
+  // in-order product of the slice, as Stan Math takes it of a Matrix<var>.
+  if (!autodiff(arg) || arg.kind != mir::Expr::Indexed ||
+      arg.args.size() != 2 || arg.args[0].unsized.depth != 0)
+    return std::nullopt;
+  const std::optional<RuntimeRange> r = runtime_range(arg);
+  if (!r) return std::nullopt;
+  return ranged_kernel(OP_PROD_VEC, *r, Val{}, 2, 0x1, "prod");
 }
 
 ExpressionLayout Lowerer::known_layout(const mir::Expr& e) {
@@ -8503,6 +8548,12 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   if (passes.vectorize_for_interp) {
     pass_vectorize_for_interp(m, fn);
     stage("vectorize_for_interp");
+  }
+  // The rows that pass_reroll_densities and the loop vectorizer batch from
+  // the trips of a rating scale or partial credit model.
+  if (!passes.strict) {
+    pass_fuse_categorical_glm(m, fn);
+    stage("fuse_categorical_glm");
   }
   const FuseGlmOptions glm = fuse_glm_options_from_env();
   if (glm.enabled && !passes.strict) {

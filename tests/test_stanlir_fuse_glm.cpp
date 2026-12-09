@@ -1,5 +1,6 @@
-// OP_FUSED_GLM_GATHER, build_fused_glm_stanlir_program,
-// vectorize_stanlir_loops and pass_fuse_glm_gather.
+// OP_FUSED_GLM_GATHER, build_fused_glm_stanlir_program, pass_fuse_glm_gather
+// and, for the rating scale models of tests/fixtures, the prepared programs
+// that pass_fuse_categorical_glm gives.
 //
 // Each kernel case builds the op list that lowering produces for a brms GLM
 // (ADD, GATHER and MUL ops for alpha, then the GLM op) and compares three
@@ -12,11 +13,11 @@
 // Stan Math, so the log density is compared with the default tier's bound,
 // 20 * 2^-53 * S with S the sum of the absolute values of the terms, and
 // gradients relative to the largest gradient entry. Rejections must carry
-// the same message as the unfused op. vectorize_stanlir_loops must leave
-// the log density unchanged bit for bit.
+// the same message as the unfused op.
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/compile.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/reduce_sum.hpp>
@@ -25,6 +26,7 @@
 #include "oplist.hpp"
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -32,9 +34,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1087,127 +1091,6 @@ void check_env() {
   }
 }
 
-// ---- vectorize_stanlir_loops
-// ---------------------------------------------------
-struct IrResult {
-  double lp = 0;
-  std::vector<double> grad;
-};
-
-IrResult run_module(ir::Module m, uint32_t fn, const std::vector<double>& x) {
-  const ir::AdResult ad = ir::build_reverse_ad(m, fn);
-  ir::InterpRunner r(m, ad, fn);
-  IrResult out;
-  out.lp = r.forward(x.data());
-  out.grad.assign(x.size(), 0.0);
-  r.backward(out.grad.data());
-  return out;
-}
-
-void expect_vectorized_same(const std::string& what, const ir::Module& m,
-                            uint32_t fn, const std::vector<double>& x,
-                            int min_vectorized, int fused = -1) {
-  ir::Module v = m;
-  const VectorizeStats st = vectorize_stanlir_loops(v, fn);
-  expect_true(
-      what + ": loops vectorized (" + std::to_string(st.loops_vectorized) + ")",
-      st.loops_vectorized >= min_vectorized);
-  if (fused >= 0)
-    expect_true(what + ": loops fused (" + std::to_string(st.loops_fused) + ")",
-                st.loops_fused == fused);
-  int fors = 0;
-  for (uint32_t oi : v.regions[v.functions[fn].body].ops)
-    fors += v.ops[oi].kind == ir::OpKind::For;
-  const IrResult a = run_module(m, fn, x);
-  const IrResult b = run_module(v, fn, x);
-  expect_true(what + ": lp bit for bit (" + std::to_string(a.lp) + " vs " +
-                  std::to_string(b.lp) + ")",
-              same_bits(a.lp, b.lp));
-  expect_grad(what, b.grad, a.grad, 1e-13);
-  (void)fors;
-}
-
-void check_vectorize() {
-  // The fused GLM programs.
-  for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::NormalId,
-                        GlmFamily::PoissonLog, GlmFamily::NegBinomial2Log}) {
-    for (int gathers = 0; gathers <= 2; ++gathers) {
-      Case c = base_case(std::string("vectorize ") + glm_family_name(fam) +
-                             " g" + std::to_string(gathers),
-                         fam);
-      c.gathers = gathers;
-      c.z1 = kVectorZ;
-      c.z1_param = true;
-      c.x_param = true;
-      c.N = 57;
-      const Values v = values_of(c);
-      const FusedGlmModule fm = build_fused_glm_module(spec_of(c, v));
-      const Built b = build(c, v);
-      std::vector<std::pair<int, int64_t>> where;
-      const std::vector<double> x = program_inputs(c, v, b, &where);
-      expect_vectorized_same(c.name, *fm.module, fm.fn, x, 1);
-    }
-  }
-  using ir::BinaryOp;
-  using ir::Builder;
-  using ir::Type;
-  using ir::UnaryOp;
-  using ir::ValueId;
-  const int32_t N = 9;
-  std::vector<double> x;
-  for (int k = 0; k < 2 * N + 1; ++k) x.push_back(0.3 + 0.1 * k);
-  {
-    // Two adjacent loops over the same range, a matrix column and a
-    // broadcast scalar: fused, then vectorized.
-    ir::Module m;
-    Builder b(m);
-    const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
-    const ValueId u = b.param(Type::vec(N));
-    const ValueId w = b.param(Type::mat(N, 1));
-    const ValueId s = b.param(Type::scalar());
-    b.for_loop(
-        b.constant_i32(0), b.constant_i32(N - 1), {},
-        [&](ValueId n, const std::vector<ValueId>&) {
-          const ValueId un = b.extract(u, {n});
-          b.target_add(b.binary(BinaryOp::Mul, b.unary(UnaryOp::Log, un), s));
-          return std::vector<ValueId>{};
-        });
-    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
-               [&](ValueId n, const std::vector<ValueId>&) {
-                 const ValueId wn = b.extract(w, {n, b.constant_i32(0)});
-                 b.target_add(b.unary(UnaryOp::Exp, wn));
-                 b.target_add(s);  // the same scalar every row
-                 return std::vector<ValueId>{};
-               });
-    expect_vectorized_same("adjacent loops", m, fn, x, 1, 1);
-    ir::Module all = m;
-    expect_true("every function",
-                vectorize_stanlir_loops(all).loops_fused == 1);
-  }
-  {
-    // A loop that carries an accumulator is left alone.
-    ir::Module m;
-    Builder b(m);
-    const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
-    const ValueId u = b.param(Type::vec(N));
-    const auto acc =
-        b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {b.constant(0.0)},
-                   [&](ValueId n, const std::vector<ValueId>& c) {
-                     return std::vector<ValueId>{
-                         b.binary(BinaryOp::Add, c[0], b.extract(u, {n}))};
-                   });
-    b.target_add(b.unary(UnaryOp::Log, acc[0]));
-    ir::Module v = m;
-    const VectorizeStats st = vectorize_stanlir_loops(v, fn);
-    expect_true("carried loop left alone",
-                st.loops_vectorized == 0 && st.loops_fused == 0);
-    const std::vector<double> xs(x.begin(), x.begin() + N);
-    const IrResult a = run_module(m, fn, xs);
-    const IrResult c = run_module(v, fn, xs);
-    expect_true("carried loop: same lp", same_bits(a.lp, c.lp));
-  }
-}
-
 // ---- pass_fuse_glm_gather ---------------------------------------------------
 // Functions in the shape that lowering gives brms's GLMs:
 //   mu = rep_vector(0, N) + Intercept;
@@ -1735,6 +1618,77 @@ void check_stanlir_pass() {
   }
 }
 
+// The rating scale and partial credit models of tests/fixtures, in the three
+// shapes that reach pass_fuse_categorical_glm: the rsm function in a rolled
+// loop (vectorize_loops batches its trips), the pcm function over segments
+// of different lengths (lowering unrolls the loop and pass_reroll_densities
+// batches the trips), and a loop over a linear predictor vectorized by hand.
+// Each prepared program computes its categorical terms with
+// categorical_logit_glm. Strict keeps the categorical calls; the log density
+// and the gradient of the two programs agree to rounding.
+int count_opcode(const ir::Module& m, uint32_t region, uint16_t opcode) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == ir::OpKind::CallKernel && m.sites[op.aux].opcode == opcode)
+      ++n;
+    for (int k = 0; k < op.n_regions; ++k)
+      n += count_opcode(m, op.first_region + (uint32_t)k, opcode);
+  }
+  return n;
+}
+int count_opcode(const ir::Module& m, uint16_t opcode) {
+  int n = 0;
+  for (const ir::Function& f : m.functions)
+    if (f.body != ir::kNone) n += count_opcode(m, f.body, opcode);
+  return n;
+}
+
+std::string slurp(const std::string& path) {
+  std::ifstream f(path);
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+void check_rating_scale_models() {
+  for (const char* name :
+       {"rating_scale_glm_loop", "rating_scale_glm_vectorized",
+        "partial_credit_glm_unrolled"}) {
+    const std::string tag = name;
+    const DataMap data =
+        DataMap::from_json_file("tests/fixtures/" + tag + ".json");
+    const std::string mir = slurp("tests/fixtures/" + tag + ".mir");
+    CompiledModel fused = compile_model(mir, data);
+    test_setenv("STANLI_STRICT", "1");
+    CompiledModel strict = compile_model(mir, data);
+    test_unsetenv("STANLI_STRICT");
+    const ir::Module& fm = *fused.program.program->module;
+    const ir::Module& sm = *strict.program.program->module;
+    expect_true(tag + " has categorical_logit_glm",
+                count_opcode(fm, OP_CATEGORICAL_LOGIT_GLM_LPMF) > 0);
+    expect_true(tag + " has no categorical",
+                count_opcode(fm, OP_CATEGORICAL) == 0);
+    expect_true(tag + " strict has no categorical_logit_glm",
+                count_opcode(sm, OP_CATEGORICAL_LOGIT_GLM_LPMF) == 0);
+    expect_true(tag + " strict has categorical",
+                count_opcode(sm, OP_CATEGORICAL) > 0);
+    Executor fx(std::move(fused.program)), sx(std::move(strict.program));
+    const int64_t n = fx.n_params();
+    expect_true(tag + " same parameters", sx.n_params() == n);
+    std::vector<double> fg((size_t)n), sg((size_t)n);
+    for (int64_t k = 0; k < n; ++k)
+      fx.params_data()[k] = sx.params_data()[k] = 0.4 * std::sin(1.7 * k);
+    const double flp = fx.gradient(fg.data()), slp = sx.gradient(sg.data());
+    expect_true(tag + " lp", std::fabs(flp - slp) <= 1e-12 * std::fabs(slp));
+    double scale = 0, worst = 0;
+    for (int64_t k = 0; k < n; ++k) scale = std::max(scale, std::fabs(sg[k]));
+    for (int64_t k = 0; k < n; ++k)
+      worst = std::max(worst, std::fabs(fg[k] - sg[k]));
+    expect_true(tag + " gradient", worst <= 1e-12 * scale);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1748,9 +1702,9 @@ int main() {
   check_chunked();
   check_team_bits();
   check_env();
-  check_vectorize();
   check_stanlir_pass();
   irglm::check_vectorize_then_fuse();
+  check_rating_scale_models();
   std::printf("%d cases\n", cases_run);
   print_ulp_stats();
   return finish("test_stanlir_fuse_glm");

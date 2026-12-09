@@ -3,6 +3,7 @@
 #include <stanli/debug_switch.hpp>
 
 #include <atomic>
+#include <cstdarg>
 #include <cstdio>
 #include <mutex>
 #include <utility>
@@ -105,6 +106,23 @@ void emit_diagnostic(const std::string& text) {
   line += '\n';
   std::fwrite(line.data(), 1, line.size(), stderr);
 #endif
+}
+
+void emit_diagnosticf(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  va_list again;
+  va_copy(again, ap);
+  const int n = std::vsnprintf(nullptr, 0, fmt, ap);
+  va_end(ap);
+  std::string text;
+  if (n > 0) {
+    text.resize(static_cast<std::size_t>(n) + 1);
+    std::vsnprintf(&text[0], text.size(), fmt, again);
+    text.resize(static_cast<std::size_t>(n));
+  }
+  va_end(again);
+  emit_diagnostic(text);
 }
 
 void debug_switch_ignored(const char* name) {

@@ -87,6 +87,9 @@ struct JitEntries {
   uint32_t bwd = kNone;
   uint32_t write_array = kNone;
   uint32_t jvp = kNone;
+  // Also STANLI_JIT_ENTRY_JACOBIAN for the pair (fwd, bwd), which must be
+  // multi-sweep (InterpRunner::callback_jacobian).
+  bool jacobian = false;
 };
 
 // The static work of one run of a module's functions, read from the ops
