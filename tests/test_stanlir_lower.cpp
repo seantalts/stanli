@@ -646,6 +646,58 @@ void test_indexing() {
               }));
 }
 
+// A[k][j] reads the one element that A[k, j] reads: no copy of the row A[k]
+// (a Gather that the backward scatters back, zeros and all), the same value,
+// gradient and index errors.
+void test_chained_single_index() {
+  OuterValue arr;
+  arr.kind = ViewKind::Array;
+  arr.leaf = ViewKind::Vector;
+  arr.dims = {2, 3};
+  arr.len = 6;
+  const std::map<std::string, OuterValue> ext{
+      {"A", arr}, {"k", int_in()}, {"j", int_in()}, {"a", scalar_in()}};
+  const std::map<std::string, std::vector<double>> vals{
+      {"A", {1, 2, 3, 4, 5, 6}}, {"k", {2}}, {"j", {3}}, {"a", {0}}};
+  const auto read = [](bool chained) {
+    Expr e =
+        chained
+            ? index(index(var("A", kVecArr), {single(var("k", kInt))}, kVec),
+                    {single(var("j", kInt))})
+            : index(var("A", kVecArr),
+                    {single(var("k", kInt)), single(var("j", kInt))});
+    return block({assign("a", mul(e, e))});
+  };
+  Island chained = lower(read(true), ext, vals, {"a"});
+  Island flat = lower(read(false), ext, vals, {"a"});
+  if (!lowered("chained index", chained) || !lowered("flat index", flat))
+    return;
+  int gathers = 0;
+  for (const ir::Op& op : chained.res.program->module->ops)
+    gathers += op.kind == OpKind::Gather;
+  expect_eq("chained index: no row gather", gathers, 0);
+  const Run r = run(chained, chained.inputs(), {1.0});
+  close("chained index value", r.out[0], 36);
+  check_fd("chained index", chained, chained.inputs(), {1.0});
+  const auto message = [](Island is, const char* name, double v) {
+    is.values[name] = {v};
+    try {
+      run(is, is.inputs(), {1.0});
+    } catch (const std::out_of_range& e) {
+      return std::string(e.what());
+    } catch (...) {
+      return std::string("other exception");
+    }
+    return std::string("no exception");
+  };
+  for (const auto& [name, v] : std::vector<std::pair<const char*, double>>{
+           {"k", 3}, {"k", 0}, {"j", 4}, {"j", 0}}) {
+    const std::string got = message(chained, name, v);
+    expect_true(std::string("chained index error: ") + got,
+                got == message(flat, name, v) && got != "no exception");
+  }
+}
+
 void test_kernels() {
   // target += normal_lpdf(y | mu, sigma); d = dot_product(v, v);
   // u = M * v2;  t = sum(u)
@@ -1895,6 +1947,7 @@ int main() {
       {"function_return", test_function_return},
       {"target_messages", test_target_messages},
       {"indexing", test_indexing},
+      {"chained_single_index", test_chained_single_index},
       {"kernels", test_kernels},
       {"checks_and_matrix_functions", test_checks_and_matrix_functions},
       {"more_checks_and_kernels", test_more_checks_and_kernels},
