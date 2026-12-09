@@ -3427,48 +3427,21 @@ namespace {
 // ---------------------------------------------------------------------------
 // The recorder (pass_loop_data_tables)
 //
-// The function runs once at compile time, from the top, on a lattice of
-// known and unknown values. Constants, data and the trip indices of loops
-// with known bounds are known; parameters and every value that reads an
-// unknown value are not. Known ops run in the interpreter one at a time, on
-// one frame laid out once for the whole function. Outside the loops nothing
-// changes. A For with known bounds is recorded: each trip of the loops at
-// one nesting depth (the cut) is a block, in which every op with an unknown
-// operand is recorded with its known operands as values. Loops below the
-// cut are unrolled into the block. Blocks that record the same ops with the
-// same operand wiring share a shape. The For becomes one For over the
-// blocks that record something, in trip order. Its body selects the shape
-// by reading constant I1 tables (the reverse sweep recomputes such reads
-// instead of saving a bit per branch) and reads the known operands that
-// change from block to block from constant tables, or computes them when
-// they are affine integers.
-//
-// Proof obligations:
+// See pass_loop_data_tables in stanlir_passes.hpp. Proof obligations:
 // - The recorded slice reads no unknown value and has no effect: known ops
-//   are pure, and a print, reject, fatal error or RNG call on a known path
-//   leaves the loop as it is.
-// - Trip order is kept: the recorded ops run in their original order on
-//   the same operands, so the log density and its gradient keep their
-//   bits. An If on an unknown condition stays an If with both arms
-//   recorded. A For with unknown bounds, a While with an unknown condition,
-//   an If whose arms hold a loop, and a loop that the vectorizer takes stay
-//   whole (copied).
-// - A known op that throws at compile time leaves the loop as it is, so it
-//   still throws at run time. One in an If arm that may not run is
-//   recorded instead.
-// - The tables count against LoopTableOptions::cap_bytes.
+//   are pure, and an effect on a path that data decides leaves the loop.
+// - Recorded ops keep their order and operands, so the bits stay.
+// - A known op that throws leaves the loop as it is (one in an If arm that
+//   may not run is recorded instead).
+// - Tables count against LoopTableOptions::cap_bytes.
 // Invariants:
-// - A loop binds all its carried values at once, from their values at the
-//   end of the trip before, and only then sets its trip index: a loop may
-//   yield its own trip index or another carried value into a carried
-//   position.
-// - One evaluator serves the whole function and is never rebuilt; the
-//   rewrites happen after the walk.
-// - A known value at the end of a block needs no slot write: blocks read
-//   known values as constants, and a slot becomes unknown only at the end
-//   of a block that writes an unknown value to it. A block that records
-//   nothing and leaves every unknown slot as it was is dropped.
-// - Equal known containers share one table.
+// - A loop binds all its carried values at once, from the trip before, and
+//   only then sets its trip index: a loop may yield its own trip index or
+//   another carried value into a carried position.
+// - One evaluator serves the whole function; the rewrites come after.
+// - Blocks read known values as constants, so a known value at a block's
+//   end needs no slot write; a block that records nothing and leaves every
+//   unknown slot as it was is dropped.
 
 int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats);
 uint32_t clone_op(Module& m, uint32_t oi,
@@ -3549,7 +3522,7 @@ struct RecPlan {
   vector<vector<Col>> cols;
   vector<vector<int32_t>> entries;
   vector<int32_t> order;
-  bool ranks = false, peel = false;
+  bool ranks = false;
 };
 
 class Recorder {
@@ -3616,7 +3589,7 @@ class Recorder {
       case OpKind::For:
         if (!(o.law & kForReverse) && o.n_regions == 1 &&
             known_scalar(m_.in(o, 0), &c) && known_scalar(m_.in(o, 1), &c) &&
-            !vector_loop(oi) && record(oi, r))
+            record(oi, r))
           return;
         break;
       case OpKind::If:
@@ -3661,6 +3634,12 @@ class Recorder {
   }
 
   // ---- the lattice ----
+
+  // A function call (a unary op or a kernel), which a table saves; moving,
+  // indexing and plain arithmetic are not worth a table read.
+  bool computes(const Op& o) const {
+    return o.kind == OpKind::Unary || o.kind == OpKind::CallKernel;
+  }
 
   void set_known(ValueId v) {
     bind_[v.v] = kKnown;
@@ -3747,15 +3726,22 @@ class Recorder {
   bool record(uint32_t nest, uint32_t parent) {
     const Op& fo = m_.ops[nest];
     int depth = 0;
+    bool branches = false;
     std::function<void(uint32_t, int)> scan = [&](uint32_t r, int d) {
       for (uint32_t oi : m_.regions[r].ops) {
         const Op& o = m_.ops[oi];
         if (o.kind == OpKind::For) depth = std::max(depth, d + 1);
+        branches = branches || o.kind == OpKind::If ||
+                   o.kind == OpKind::While || computes(o);
         for (int k = 0; k < o.n_regions; ++k)
           scan(o.first_region + (uint32_t)k, d + (o.kind == OpKind::For));
       }
     };
     scan(fo.first_region, 0);
+    // Without a branch or arithmetic there is nothing for data to decide,
+    // unless the loop is known whole; a loop that the vectorizer takes
+    // stays for it.
+    if ((!branches && !known_whole(nest)) || vector_loop(nest)) return false;
     // The emitted body may be at most about twice the loop's own code and
     // values (weight): a cut that unrolls more than that grows the program
     // and its frame, and the bound also stops such a recording early.
@@ -3773,7 +3759,7 @@ class Recorder {
       slot_cur_.clear();
       shape_of_.clear();
       fail_ = Fail::None;
-      visits_ = copied_ = 0;
+      visits_ = resolved_ = recorded_ = body_ = 0;
       rec_depth_ = INT_MAX;
       limit_ = budget_;
       block_ = -1;
@@ -3971,6 +3957,7 @@ class Recorder {
       acts = true;
     }
     if (!acts) {
+      ++resolved_;
       plan_.known.resize(plan_.known_at.back());
       plan_.known_at.pop_back();
     } else {
@@ -3987,6 +3974,8 @@ class Recorder {
       for (int32_t s : shape_of_[h])
         if (plan_.shapes[(size_t)s] == cur_) shape = s;
       if (shape < 0) {
+        // The shapes together may not outgrow the loop's code.
+        if ((body_ += cur_.weight) > max_body_) return fail();
         shape = (int32_t)plan_.shapes.size();
         shape_of_[h].push_back(shape);
         plan_.shapes.push_back(std::move(cur_));
@@ -4044,6 +4033,7 @@ class Recorder {
       case OpKind::If: {
         double c = 0;
         if (!known_scalar(m_.in(o, 0), &c)) return residual_if(oi, depth);
+        ++resolved_;
         const Op* y = nullptr;
         if (!region(o.first_region + (c != 0.0 ? 0u : 1u), depth, &y))
           return false;
@@ -4064,6 +4054,17 @@ class Recorder {
         return instance(oi) >= 0;
       case OpKind::Rng:
         return fail(Fail::Stop);
+      case OpKind::TargetAdd: {
+        // Adding a known +0.0 changes nothing: the target starts at +0.0,
+        // and in round-to-nearest no sum of terms makes it -0.0.
+        const ValueId x = m_.in(o, 0);
+        const double* p = bind_[x.v] == kKnown ? ev_->value(x) : nullptr;
+        bool zero = p != nullptr;
+        for (int64_t e = 0; zero && e < len(m_, x); ++e)
+          zero = p[e] == 0.0 && !std::signbit(p[e]);
+        if (zero) return ++resolved_, true;
+        break;
+      }
       default:
         break;
     }
@@ -4077,6 +4078,7 @@ class Recorder {
       }
       if (ev_->run_one(oi)) {
         for (int j = 0; j < o.n_out; ++j) set_known(m_.out(o, j));
+        resolved_ += computes(o);
         return true;
       }
       // It throws: on a known path the loop throws too; in an arm that may
@@ -4111,6 +4113,11 @@ class Recorder {
     for (size_t j = 0; j < k; ++j) cur[j] = m_.in(o, (int)j + 2);
     const bool cut = depth == target_ && arm_ < 0;
     for (double t = lo; t <= hi; t += 1.0) {
+      // Two trips that resolve nothing, or record more than half of what
+      // they visit, show a table loop that does not pay: stop rather than
+      // record the rest.
+      if (depth == 0 && t > lo + 1 && (!resolved_ || 2 * recorded_ > visits_))
+        return fail(Fail::Stop);
       if (!bind_all(args, cur)) return false;
       ev_->set(body.args[0], &t);
       set_known(body.args[0]);
@@ -4176,6 +4183,7 @@ class Recorder {
       cur_.ins.push_back(in);
     }
     cur_.insts.push_back(x);
+    ++recorded_;
     const int32_t at = (int32_t)cur_.insts.size() - 1;
     const Op& o = m_.ops[oi];
     for (int j = 0; j < o.n_out; ++j) {
@@ -4202,7 +4210,6 @@ class Recorder {
   bool opaque(uint32_t oi) {
     if (add_inst(oi, reads(oi), true) < 0) return false;
     cur_.inner += weight(oi);
-    copied_ += weight(oi);
     return true;
   }
 
@@ -4303,7 +4310,7 @@ class Recorder {
       const RecShape& first = p.shapes[sh];
       const vector<ValueId> type = columns(first);
       const vector<int32_t>& es = entries_[sh];
-      int64_t cost = (int64_t)first.insts.size() + 1 + first.inner;
+      int64_t cost = (int64_t)first.insts.size() + 1;
       body += first.weight;
       copies += first.inner;
       cols_[sh].resize((size_t)first.n_known);
@@ -4343,18 +4350,14 @@ class Recorder {
       after += (int64_t)es.size() * cost;
     }
     // The dispatch: each shape but the last costs a read and a branch.
-    // A first block of a shape of its own (one that reads carried values
-    // as known constants, say) runs before the loop.
-    p.peel = S > 1 && entries_[(size_t)p.shape[0]].size() == 1;
-    order_.clear();
-    for (size_t sh = 0; sh < S; ++sh)
-      if (!p.peel || (int32_t)sh != p.shape[0]) order_.push_back((int32_t)sh);
+    order_.resize(S);
+    for (size_t sh = 0; sh < S; ++sh) order_[sh] = (int32_t)sh;
     std::stable_sort(order_.begin(), order_.end(), [&](int32_t x, int32_t y) {
       return entries_[(size_t)x].size() > entries_[(size_t)y].size();
     });
     const size_t D = order_.size();
     // Shapes used once or twice each are an unrolled copy, not a table.
-    if (N > 0 && 2 * D > (size_t)(N - p.peel) + 1) return false;
+    if (N > 0 && 2 * D > (size_t)N + 1) return false;
     for (size_t pos = 0; pos < D; ++pos)
       after += 2 * (int64_t)std::min(pos + 1, D - 1) *
                (int64_t)entries_[(size_t)order_[pos]].size();
@@ -4364,9 +4367,12 @@ class Recorder {
       after += N;
     }
     for (const auto& r : p.results) tables += (int64_t)r.known.size();
-    // The table loop must run fewer ops than the loop did, within the code
-    // and table limits; copied control ops may not grow the program.
-    if (after >= visits_ + copied_ || body > max_body_ ||
+    // The recording must resolve control that data decide (a branch or a
+    // block that does nothing) or save a function call, and the table loop
+    // must run fewer ops than the loop did (copied control ops run as
+    // before, so neither side counts them), within the code and table
+    // limits; copied control ops may not grow the program.
+    if ((!resolved_ && N > 0) || after >= visits_ || body > max_body_ ||
         copies > max_copied_ || tables > cap_)
       return false;
     cap_ -= tables;
@@ -4419,12 +4425,6 @@ class Recorder {
     }
     vector<uint32_t> loop_ops;
     ValueId rank = k;
-    if (p.peel && !p.ranks) {
-      const double one = 1;
-      rank = add_value(m_, ti);
-      loop_ops.push_back(add_op(m_, OpKind::Binary, (uint16_t)BinaryOp::ISub,
-                                {k, constant(ti, &one)}, {rank}));
-    }
     if (p.ranks) {
       vector<double> x((size_t)N, 0.0);
       for (const auto& es : p.entries)
@@ -4630,16 +4630,9 @@ class Recorder {
         };
     vector<uint32_t>& pops = m_.regions[p.parent].ops;
     const auto at = std::find(pops.begin(), pops.end(), p.nest);
-    size_t pos = (size_t)(at - pops.begin());
+    const size_t pos = (size_t)(at - pops.begin());
     pops.erase(at);
-    if (p.peel) {
-      vector<uint32_t> pre;
-      inits = emit_shape((size_t)p.shape[0], inits, pre);
-      vector<uint32_t>& ops = m_.regions[p.parent].ops;
-      ops.insert(ops.begin() + (std::ptrdiff_t)pos, pre.begin(), pre.end());
-      pos += pre.size();
-    }
-    if (N > (int64_t)p.peel) {
+    if (N > 0) {
       const uint32_t body_r = (uint32_t)m_.regions.size();
       m_.regions.emplace_back();
       const vector<ValueId> end = dispatch(0, args, loop_ops);
@@ -4648,7 +4641,7 @@ class Recorder {
       a.insert(a.end(), args.begin(), args.end());
       m_.regions[body_r].args = std::move(a);
       m_.regions[body_r].ops = std::move(loop_ops);
-      const double lo = p.peel ? 1 : 0, hi = (double)(N - 1);
+      const double lo = 0, hi = (double)(N - 1);
       vector<ValueId> ins{constant(ti, &lo), constant(ti, &hi)};
       ins.insert(ins.end(), inits.begin(), inits.end());
       const uint32_t fl = add_op(m_, OpKind::For, 0, ins, outs);
@@ -4703,19 +4696,20 @@ class Recorder {
   RecPlan plan_;
   int target_ = 0, depth_ = 0, rec_depth_ = INT_MAX;
   int64_t max_body_ = 0, visits_ = 0, limit_ = 0;
-  // The weight that copied control ops run in the original loop, and the
-  // most that the shapes' copies of them may weigh together.
-  int64_t copied_ = 0, max_copied_ = 0;
+  // The most that the shapes' copies of control ops may weigh together;
+  // the control and work that the recording resolved, the ops it recorded
+  // and the weight of its shapes.
+  int64_t max_copied_ = 0, resolved_ = 0, recorded_ = 0, body_ = 0;
   Fail fail_ = Fail::None;
   vector<Sym> syms_;
   std::unordered_map<uint32_t, int32_t> alias_;
   std::unordered_map<uint32_t, int32_t> slot_index_;
   vector<int32_t> slot_cur_;
   std::unordered_map<uint64_t, vector<int32_t>> shape_of_;
+  bool soft_ = false, unknown_cond_ = false;
   RecShape cur_;
   int32_t block_ = -1, arm_ = -1, n_known_ = 0;
   vector<std::pair<int32_t, int32_t>> start_;  // the slot of each unknown
-  bool soft_ = false, unknown_cond_ = false;
   vector<int32_t> binds_;
   vector<double> snap_;
   vector<size_t> snap_at_;

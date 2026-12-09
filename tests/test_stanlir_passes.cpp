@@ -3599,10 +3599,10 @@ void test_loop_data_tables() {
   check_bits("data tables", before, p, pts);
 
   // A trip that throws (J[6] = 9 > 6) leaves the outer loop as it is; the
-  // inner loop, which does not depend on it, is still recorded.
+  // inner loop alone saves too little.
   const Prog bad = data_table_program(9);
   const Prog pb = recorded(bad, &n);
-  expect_count("throwing trip: inner only", n, 1);
+  expect_count("throwing trip: kept", n, 0);
   expect_count("throwing trip: check kept", count(pb, OpKind::CheckIndex), 1);
   expect_count("throwing trip: log kept",
                count(pb, OpKind::Unary, UnaryOp::Log), 1);
@@ -3743,12 +3743,12 @@ void test_loop_carried_tables() {
     const Prog before = carried_copy_program(Scale::Param, false, false, true);
     check_bits("read slot", before, recorded(before), pts);
   }
-  // With a constant scale only the unread slice of th is unknown: the loop
-  // carries nothing, and its results are constants.
+  // With a constant scale nothing depends on parameters: such a loop is
+  // constant folding's, and this pass leaves it alone.
   {
     const Prog before = carried_copy_program(Scale::Constant, false, false);
     const Prog p = recorded(before, &n);
-    expect_count("constant scale: nothing carried", carried_slots(p), 0);
+    expect_count("constant scale: slots kept", carried_slots(p), 2);
     check_bits("constant scale", before, p, pts);
   }
   // Without data, cnt is unknown: nothing changes.
@@ -4067,9 +4067,9 @@ void test_loop_record_invariants() {
 
 // Work on a known value that a table loop saves.
 ValueId known_chain(Builder& b, ValueId x) {
-  for (UnaryOp u : {UnaryOp::Log1p, UnaryOp::Exp, UnaryOp::Sqrt, UnaryOp::Log1p,
-                    UnaryOp::Exp})
-    x = b.unary(u, x);
+  for (int k = 0; k < 3; ++k)
+    for (UnaryOp u : {UnaryOp::Log1p, UnaryOp::Exp, UnaryOp::Sqrt})
+      x = b.unary(u, x);
   return x;
 }
 
@@ -4122,8 +4122,8 @@ void test_loop_record_residual_control() {
             i32(b, 0), i32(b, 5), {b.constant(0.0)},
             [&](ValueId i, const std::vector<ValueId>& c) {
               const ValueId yi = b.extract(yv, {i});
-              const ValueId g =
-                  b.unary(UnaryOp::Lgamma, add(b, yi, b.constant(1.0)));
+              const ValueId g = known_chain(
+                  b, b.unary(UnaryOp::Lgamma, add(b, yi, b.constant(1.0))));
               const ValueId neg = b.cmp(CmpOp::Lt, th, b.constant(-5.0));
               const ValueId t = b.if_else(
                   neg,
