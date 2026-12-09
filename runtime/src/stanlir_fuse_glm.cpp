@@ -505,14 +505,15 @@ class IrGlmFuser {
   IrGlmFuser(ir::Module& m, uint32_t fn, const FuseGlmOptions& opt)
       : m_(m), fn_(fn), opt_(opt) {}
 
-  int run() {
+  // With `rows`, pass_fuse_categorical_glm's rewrite.
+  int run(bool rows = false) {
     index();
     std::vector<uint32_t> sites;
     for (uint32_t oi : order_)
       if (m_.ops[oi].kind == OpKind::CallKernel) sites.push_back(oi);
     int fused = 0;
     for (uint32_t oi : sites)
-      if (fuse_one(oi)) {
+      if (rows ? fuse_rows(oi) : fuse_one(oi)) {
         ++fused;
         index();
       }
@@ -1095,6 +1096,118 @@ class IrGlmFuser {
     }
   }
 
+  // One row's share of the rows call: where its q and thresholds come from.
+  struct Row {
+    int64_t q = 0;
+    std::vector<int64_t> t;
+  };
+  // A leaf value and element indices into it.
+  struct Elems {
+    ValueId v;
+    std::vector<int64_t> at;
+  };
+
+  const ir::Op* op_of(ValueId v) const {
+    return def(v) == ir::kNone ? nullptr : &m_.ops[def(v)];
+  }
+  const double* const_values(ValueId v) const {
+    const ir::Op* d = op_of(v);
+    return d && d->kind == OpKind::Const ? &m_.pool[d->aux] : nullptr;
+  }
+  // Whether v holds finite values whenever it is data: a constant or the
+  // module's data.
+  bool finite_if_data(ValueId v) const {
+    const ir::Op* d = op_of(v);
+    const double* p = nullptr;
+    if (d && d->kind == OpKind::Const) p = &m_.pool[d->aux];
+    if (d && d->kind == OpKind::Arg &&
+        (int64_t)d->aux + len(v) <= (int64_t)m_.data_pool.size())
+      p = m_.data_pool.data() + d->aux;
+    for (int64_t k = 0; p && k < len(v); ++k)
+      if (!std::isfinite(p[k])) return false;
+    return true;
+  }
+
+  // Element e of v, followed through Gathers by constant indices, Reshapes
+  // and, with `concats`, Concats, to the element of a value that no such op
+  // defines.
+  bool trace(ValueId v, int64_t e, ValueId* leaf, int64_t* at,
+             bool concats = false) const {
+    for (;;) {
+      if (e < 0 || e >= len(v)) return false;
+      const ir::Op* d = op_of(v);
+      if (d && d->kind == OpKind::Gather && d->n_in == 2) {
+        const double* idx = const_values(m_.in(*d, 1));
+        if (!idx) return false;
+        e = (d->law & ir::kGatherRun) ? (int64_t)idx[0] + e : (int64_t)idx[e];
+        v = m_.in(*d, 0);
+      } else if (concats && d && d->kind == OpKind::Concat) {
+        int k = 0;
+        while (k < d->n_in && e >= len(m_.in(*d, k))) e -= len(m_.in(*d, k++));
+        if (k == d->n_in) return false;
+        v = m_.in(*d, k);
+      } else if (d && d->kind == OpKind::Reshape && d->n_in == 1) {
+        v = m_.in(*d, 0);
+      } else {
+        *leaf = v;
+        *at = e;
+        return true;
+      }
+    }
+  }
+  // The elements of op's operand k that rows `rs` read at q[r].
+  bool trace_rows(ValueId v, const std::vector<Row>& rows,
+                  const std::vector<int64_t>& rs, Elems* out) const {
+    for (int64_t r : rs) {
+      ValueId leaf;
+      int64_t at;
+      if (!trace(v, len(v) == 1 ? 0 : rows[(size_t)r].q, &leaf, &at) ||
+          (out->v.valid() && leaf != out->v))
+        return false;
+      out->v = leaf;
+      out->at.push_back(at);
+    }
+    return m_.type(out->v).elem == Elem::F64;
+  }
+  // The input of the grouped `opcode` call over n rows of w that defines v
+  // and that only the next op reads.
+  ValueId grouped_input(ValueId v, uint16_t opcode, int64_t n,
+                        int64_t w) const {
+    const ir::Op* d = op_of(v);
+    if (!d || d->kind != OpKind::CallKernel ||
+        (KernelCall)d->sub != KernelCall::Forward || d->n_in != 1 ||
+        uses_[v.v] != 1)
+      return ValueId{};
+    const KernelSite& s = m_.sites[d->aux];
+    if (s.opcode != opcode ||
+        s.idata != std::vector<int32_t>{(int32_t)n, (int32_t)w, 0})
+      return ValueId{};
+    return m_.in(*d, 0);
+  }
+
+  // v's elements `e.at`: v itself when they are all of it, a Gather of them
+  // (of a run when they follow each other), or with `scalar` the one
+  // element. They are in range: the rows call read them.
+  ValueId gather(Builder& b, const Elems& e, bool scalar = false) {
+    const Type& vt = m_.type(e.v);
+    Type t = scalar ? Type::scalar(vt.elem)
+                    : Type::vec((int32_t)e.at.size(), vt.elem);
+    t.flags = (uint8_t)(vt.flags & ir::kStaticVar);
+    const ValueId at0 = b.constant_i32((int32_t)e.at[0]);
+    if (scalar)
+      return len(e.v) == 1 ? e.v : b.emit1(OpKind::Extract, 0, {e.v, at0}, t);
+    bool run = true;
+    for (size_t k = 0; run && k < e.at.size(); ++k)
+      run = e.at[k] == e.at[0] + (int64_t)k;
+    if (run && e.at[0] == 0 && (int64_t)e.at.size() == len(e.v) && vt.rank == 1)
+      return e.v;
+    if (run)
+      return b.emit1(OpKind::Gather, 0, {e.v, at0}, t, 0, ir::kGatherRun);
+    std::vector<int32_t> idx(e.at.begin(), e.at.end());
+    return b.emit1(OpKind::Gather, 0, {e.v, b.constant_ivec(idx)}, t);
+  }
+
+  bool fuse_rows(uint32_t oi);
   bool fuse_one(uint32_t oi);
   bool emit_loop_form(uint32_t glm_oi, const IrPeel& P, GlmFamily family,
                       const GlmArgs& A, const GlmLayout& layout,
@@ -1391,196 +1504,8 @@ bool IrGlmFuser::emit_loop_form(uint32_t glm_oi, const IrPeel& P,
   return true;
 }
 
-}  // namespace
-
-int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
-                         const FuseGlmOptions& options) {
-  if (!options.enabled || fn_idx >= m.functions.size()) return 0;
-  const ir::FunctionRole role = m.functions[fn_idx].role;
-  if (role == ir::FunctionRole::Fwd || role == ir::FunctionRole::Bwd ||
-      role == ir::FunctionRole::Jvp)
-    return 0;
-  return IrGlmFuser(m, fn_idx, options).run();
-}
-
-// ===========================================================================
-// Rating scale rows (pass_fuse_categorical_glm)
-
-namespace {
-
-using ir::KernelCall;
-using ir::KernelSite;
-using ir::OpKind;
-
-class CategoricalGlm {
- public:
-  CategoricalGlm(ir::Module& m, uint32_t fn) : m_(m), fn_(fn) {}
-
-  int run() {
-    index();
-    std::vector<uint32_t> calls;
-    for (uint32_t oi : order_)
-      if (m_.ops[oi].kind == OpKind::CallKernel &&
-          m_.sites[m_.ops[oi].aux].opcode == OP_CATEGORICAL)
-        calls.push_back(oi);
-    int n = 0;
-    for (uint32_t oi : calls)
-      if (rewrite(oi)) {
-        ++n;
-        index();
-      }
-    if (n) ir::pass_dce_and_cleanup(m_, fn_);
-    return n;
-  }
-
- private:
-  // One row's share of the rows call: where its q and thresholds come from.
-  struct Row {
-    int64_t q = 0;
-    std::vector<int64_t> t;
-  };
-  // A leaf value and element indices into it.
-  struct Elems {
-    ValueId v;
-    std::vector<int64_t> at;
-  };
-
-  int64_t len(ValueId v) const { return m_.type(v).size(); }
-  const ir::Op* def(ValueId v) const {
-    return def_[v.v] == ir::kNone ? nullptr : &m_.ops[def_[v.v]];
-  }
-  const double* const_values(ValueId v) const {
-    const ir::Op* d = def(v);
-    return d && d->kind == OpKind::Const ? &m_.pool[d->aux] : nullptr;
-  }
-  // Whether v holds finite values whenever it is data: a constant or the
-  // module's data.
-  bool finite_if_data(ValueId v) const {
-    const ir::Op* d = def(v);
-    const double* p = nullptr;
-    if (d && d->kind == OpKind::Const) p = &m_.pool[d->aux];
-    if (d && d->kind == OpKind::Arg &&
-        (int64_t)d->aux + len(v) <= (int64_t)m_.data_pool.size())
-      p = m_.data_pool.data() + d->aux;
-    for (int64_t k = 0; p && k < len(v); ++k)
-      if (!std::isfinite(p[k])) return false;
-    return true;
-  }
-
-  void index() {
-    def_.assign(m_.types.size(), ir::kNone);
-    uses_.assign(m_.types.size(), 0);
-    reader_.assign(m_.types.size(), ir::kNone);
-    op_region_.assign(m_.ops.size(), ir::kNone);
-    order_.clear();
-    walk(m_.functions[fn_].body);
-    for (ValueId r : m_.functions[fn_].results) ++uses_[r.v];
-  }
-  void walk(uint32_t r) {
-    for (uint32_t oi : m_.regions[r].ops) {
-      const ir::Op& op = m_.ops[oi];
-      order_.push_back(oi);
-      op_region_[oi] = r;
-      for (int k = 0; k < op.n_in; ++k) {
-        ++uses_[m_.in(op, k).v];
-        reader_[m_.in(op, k).v] = oi;
-      }
-      for (int k = 0; k < op.n_out; ++k) def_[m_.out(op, k).v] = oi;
-      for (int k = 0; k < op.n_regions; ++k) walk(op.first_region + k);
-    }
-  }
-
-  // Element e of v, followed through Gathers by constant indices, Reshapes,
-  // the broadcast of a scalar and, with `concats`, Concats, to the element
-  // of a value that no such op defines.
-  bool trace(ValueId v, int64_t e, ValueId* leaf, int64_t* at,
-             bool concats = false) const {
-    for (;;) {
-      if (e < 0 || e >= len(v)) return false;
-      const ir::Op* d = def(v);
-      if (d && d->kind == OpKind::Gather && d->n_in == 2) {
-        const double* idx = const_values(m_.in(*d, 1));
-        if (!idx) return false;
-        e = (d->law & ir::kGatherRun) ? (int64_t)idx[0] + e : (int64_t)idx[e];
-        v = m_.in(*d, 0);
-      } else if (concats && d && d->kind == OpKind::Concat) {
-        int k = 0;
-        while (k < d->n_in && e >= len(m_.in(*d, k))) e -= len(m_.in(*d, k++));
-        if (k == d->n_in) return false;
-        v = m_.in(*d, k);
-      } else if (d && d->kind == OpKind::Reshape && d->n_in == 1) {
-        v = m_.in(*d, 0);
-      } else if (d && d->kind == OpKind::Broadcast && d->n_in == 1 &&
-                 len(m_.in(*d, 0)) == 1) {
-        v = m_.in(*d, 0);
-        e = 0;
-      } else {
-        *leaf = v;
-        *at = e;
-        return true;
-      }
-    }
-  }
-  // The elements of op's operand k that rows `rs` read at q[r].
-  bool trace_rows(ValueId v, const std::vector<Row>& rows,
-                  const std::vector<int64_t>& rs, Elems* out) const {
-    for (int64_t r : rs) {
-      ValueId leaf;
-      int64_t at;
-      if (!trace(v, len(v) == 1 ? 0 : rows[(size_t)r].q, &leaf, &at) ||
-          (out->v.valid() && leaf != out->v))
-        return false;
-      out->v = leaf;
-      out->at.push_back(at);
-    }
-    return m_.type(out->v).elem == Elem::F64;
-  }
-  // The input of the grouped `opcode` call over n rows of w that defines v
-  // and that only the next op reads.
-  ValueId grouped_input(ValueId v, uint16_t opcode, int64_t n,
-                        int64_t w) const {
-    const ir::Op* d = def(v);
-    if (!d || d->kind != OpKind::CallKernel ||
-        (KernelCall)d->sub != KernelCall::Forward || d->n_in != 1 ||
-        uses_[v.v] != 1)
-      return ValueId{};
-    const KernelSite& s = m_.sites[d->aux];
-    if (s.opcode != opcode ||
-        s.idata != std::vector<int32_t>{(int32_t)n, (int32_t)w, 0})
-      return ValueId{};
-    return m_.in(*d, 0);
-  }
-
-  // v's elements `e.at`: v itself when they are all of it, a Gather of them
-  // (of a run when they follow each other), or with `scalar` the one
-  // element. They are in range: the rows call read them.
-  ValueId gather(Builder& b, const Elems& e, bool scalar = false) {
-    const Type& vt = m_.type(e.v);
-    Type t = scalar ? Type::scalar(vt.elem)
-                    : Type::vec((int32_t)e.at.size(), vt.elem);
-    t.flags = (uint8_t)(vt.flags & ir::kStaticVar);
-    const ValueId at0 = b.constant_i32((int32_t)e.at[0]);
-    if (scalar)
-      return len(e.v) == 1 ? e.v : b.emit1(OpKind::Extract, 0, {e.v, at0}, t);
-    bool run = true;
-    for (size_t k = 0; run && k < e.at.size(); ++k)
-      run = e.at[k] == e.at[0] + (int64_t)k;
-    if (run && e.at[0] == 0 && (int64_t)e.at.size() == len(e.v) && vt.rank == 1)
-      return e.v;
-    if (run)
-      return b.emit1(OpKind::Gather, 0, {e.v, at0}, t, 0, ir::kGatherRun);
-    std::vector<int32_t> idx(e.at.begin(), e.at.end());
-    return b.emit1(OpKind::Gather, 0, {e.v, b.constant_ivec(idx)}, t);
-  }
-
-  bool rewrite(uint32_t oi);
-
-  ir::Module& m_;
-  const uint32_t fn_;
-  std::vector<uint32_t> def_, uses_, reader_, op_region_, order_;
-};
-
-bool CategoricalGlm::rewrite(uint32_t oi) {
+// pass_fuse_categorical_glm's rewrite of the rows call `oi`.
+bool IrGlmFuser::fuse_rows(uint32_t oi) {
   const ir::Op cat = m_.ops[oi];
   if (cat.kind != OpKind::CallKernel ||
       (KernelCall)cat.sub != KernelCall::Forward || cat.n_in != 2 ||
@@ -1595,10 +1520,11 @@ bool CategoricalGlm::rewrite(uint32_t oi) {
   // The rows call goes only to a TargetAdd, which the GLMs' TargetAdds
   // replace.
   const ValueId lp = m_.out(cat, 0);
-  const uint32_t ta = reader_[lp.v];
-  if (uses_[lp.v] != 1 || ta == ir::kNone ||
-      m_.ops[ta].kind != OpKind::TargetAdd || op_region_[ta] != op_region_[oi])
-    return false;
+  uint32_t ta = ir::kNone;
+  for (uint32_t r : m_.regions[op_region_[oi]].ops)
+    if (m_.ops[r].kind == OpKind::TargetAdd && m_.in(m_.ops[r], 0) == lp)
+      ta = r;
+  if (uses_[lp.v] != 1 || ta == ir::kNone) return false;
   const ValueId ys = m_.in(cat, 0);
   const int64_t n = len(ys), w = n ? len(m_.in(cat, 1)) / n : 0;
   const double* y = const_values(ys);
@@ -1625,14 +1551,14 @@ bool CategoricalGlm::rewrite(uint32_t oi) {
       if (!trace(c, r * w + j, &leaf, &at, true)) return false;
       if (!d.valid()) {
         d = leaf;
-        const ir::Op* sub = def(d);
+        const ir::Op* sub = op_of(d);
         if (!sub || sub->kind != OpKind::Binary ||
             (BinaryOp)sub->sub != BinaryOp::Sub || sub->n_in != 2)
           return false;
       }
       ValueId q, v;
       int64_t qa, va;
-      const ir::Op& sub = *def(d);
+      const ir::Op& sub = *op_of(d);
       // A scalar operand of the Sub broadcasts.
       const ValueId a = m_.in(sub, 0), s = m_.in(sub, 1);
       if (leaf != d || !trace(a, len(a) == 1 ? 0 : at, &q, &qa) ||
@@ -1666,7 +1592,7 @@ bool CategoricalGlm::rewrite(uint32_t oi) {
     m_.regions[at_ta].ops.clear();
     return false;
   };
-  const ir::Op* q_def = def(Q);
+  const ir::Op* q_def = op_of(Q);
   const bool product = q_def && q_def->n_in == 2 &&
                        ((q_def->kind == OpKind::Binary &&
                          (BinaryOp)q_def->sub == BinaryOp::Mul) ||
@@ -1749,13 +1675,26 @@ bool CategoricalGlm::rewrite(uint32_t oi) {
 
 }  // namespace
 
+int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
+                         const FuseGlmOptions& options) {
+  if (!options.enabled || fn_idx >= m.functions.size()) return 0;
+  const ir::FunctionRole role = m.functions[fn_idx].role;
+  if (role == ir::FunctionRole::Fwd || role == ir::FunctionRole::Bwd ||
+      role == ir::FunctionRole::Jvp)
+    return 0;
+  return IrGlmFuser(m, fn_idx, options).run();
+}
+
 int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size()) return 0;
   const ir::FunctionRole role = m.functions[fn_idx].role;
   if (role == ir::FunctionRole::Fwd || role == ir::FunctionRole::Bwd ||
       role == ir::FunctionRole::Jvp || role == ir::FunctionRole::Callback)
     return 0;
-  return CategoricalGlm(m, fn_idx).run();
+  static const FuseGlmOptions kRows;
+  const int n = IrGlmFuser(m, fn_idx, kRows).run(true);
+  if (n) ir::pass_dce_and_cleanup(m, fn_idx);
+  return n;
 }
 
 }  // namespace stanli

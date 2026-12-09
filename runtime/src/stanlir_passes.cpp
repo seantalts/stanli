@@ -5520,9 +5520,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       return c.second;
     };
     // v read as w elements per trip: a row lane, a lane repeated w times, a
-    // loop-invariant vector of w elements once per trip, or a scalar that
-    // the op broadcasts.
-    auto row_operand = [&](ValueId v, int64_t w, ValueId* out) {
+    // loop-invariant vector of w elements once per trip, or a scalar, which
+    // the op broadcasts unless it needs the `whole` rows.
+    auto row_operand = [&](ValueId v, int64_t w, ValueId* out,
+                           bool whole = false) {
       const auto rt = rows.find(v.v);
       if (rt != rows.end()) {
         *out = rt->second;
@@ -5531,7 +5532,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       ValueId x = v;
       if (len(m, v) == 1) {
         if (!operand(v, &x, true)) return false;
-        if (len(m, x) == 1) {
+        if (len(m, x) == 1 && !whole) {
           *out = x;
           return true;
         }
@@ -5540,10 +5541,11 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       }
       ValueId& g = spread_rows[{x.v, w}];
       if (!g.valid()) {
-        const bool repeat = len(m, v) == 1;
         vector<double> idx((size_t)(trip * w));
         for (int64_t e = 0; e < trip * w; ++e)
-          idx[(size_t)e] = (double)(repeat ? e / w : e % w);
+          idx[(size_t)e] = (double)(len(m, v) != 1   ? e % w
+                                    : len(m, x) == 1 ? 0
+                                                     : e / w);
         g = add_value(m, row_type(m.type(x), w));
         emitted.push_back(
             add_op(m, OpKind::Gather, 0, {x, emit_const(idx, Elem::I32)}, {g}));
@@ -5617,48 +5619,26 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
           return 1;
         }
         case OpKind::Concat: {
-          // Piece k: its source, the source's offset in their concatenation,
-          // its width and the step from one trip's elements to the next.
-          vector<ValueId> srcs;
-          vector<int64_t> off, wid, step;
-          int64_t total = 0;
-          uint8_t flags = 0;
+          vector<ValueId> pieces;
+          vector<int64_t> widths;
           for (int k = 0; k < op.n_in; ++k) {
             const ValueId u = m.in(op, k);
             ValueId x;
-            const auto rt = rows.find(u.v);
-            if (rt != rows.end()) {
-              x = rt->second;
-            } else if (len(m, u) == 1) {
-              if (!operand(u, &x, false)) return 0;
-            } else if (outside(u)) {
-              x = u;
-            } else {
+            if (!row_operand(u, len(m, u), &x, true) ||
+                m.type(x).elem != Elem::F64)
               return 0;
-            }
-            if (m.type(x).elem != Elem::F64 ||
-                (len(m, x) != len(m, u) && len(m, x) != trip * len(m, u)))
-              return 0;
-            srcs.push_back(x);
-            off.push_back(total);
-            wid.push_back(len(m, u));
-            step.push_back(len(m, x) == len(m, u) ? 0 : len(m, u));
-            total += len(m, x);
-            flags |= m.type(x).flags;
+            pieces.push_back(x);
+            widths.push_back(len(m, u));
           }
-          Type st = Type::vec((int32_t)total);
-          st.flags = (uint8_t)(flags & kStaticVar);
-          const ValueId all = add_value(m, st);
-          emitted.push_back(add_op(m, OpKind::Concat, 0, srcs, {all}));
-          vector<double> idx;
-          idx.reserve((size_t)(trip * w));
-          for (int64_t t = 0; t < trip; ++t)
-            for (size_t k = 0; k < srcs.size(); ++k)
-              for (int64_t j = 0; j < wid[k]; ++j)
-                idx.push_back((double)(off[k] + t * step[k] + j));
-          const ValueId r = add_value(m, row_type(st, w));
-          emitted.push_back(add_op(m, OpKind::Gather, 0,
-                                   {all, emit_const(idx, Elem::I32)}, {r}));
+          const ValueId all = add_value(m, row_type(ot, w));
+          emitted.push_back(add_op(m, OpKind::Concat, 0, pieces, {all}));
+          const vector<int32_t> idx = rows_concat_index(trip, widths);
+          const ValueId r = add_value(m, row_type(ot, w));
+          emitted.push_back(add_op(
+              m, OpKind::Gather, 0,
+              {all,
+               emit_const(vector<double>(idx.begin(), idx.end()), Elem::I32)},
+              {r}));
           rows[out0.v] = r;
           return 1;
         }
@@ -6563,6 +6543,18 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, FpMode mode,
 }
 
 }  // namespace
+
+vector<int32_t> rows_concat_index(int64_t rows, const vector<int64_t>& widths) {
+  vector<int32_t> idx;
+  for (int64_t r = 0; r < rows; ++r) {
+    int64_t off = 0;
+    for (int64_t w : widths) {
+      for (int64_t j = 0; j < w; ++j) idx.push_back((int32_t)(off + r * w + j));
+      off += rows * w;
+    }
+  }
+  return idx;
+}
 
 bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out) {
   if (!s.idata.empty() || s.udata || s.stateful || s.dyn_lengths || rows < 1 ||

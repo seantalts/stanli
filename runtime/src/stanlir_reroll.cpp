@@ -404,8 +404,9 @@ class Reroller {
            t.size_class == SizeClass::Static;
   }
 
-  // The site of the density call that is a TargetAdd's whole term.
-  bool density_term(const Op& ta, uint32_t* site) const {
+  // The site of the density call that is a TargetAdd's whole term. Outside
+  // Strict, `rows` tells whether it is a call that has a rows form.
+  bool density_term(const Op& ta, uint32_t* site, bool* rows) const {
     if (ta.kind != OpKind::TargetAdd || ta.n_in != 1) return false;
     const ValueId x = m_.in(ta, 0);
     if (!scalar_f64(x) || uses_[x.v] != 1 || def_pos_[x.v] < 0) return false;
@@ -414,6 +415,11 @@ class Reroller {
         call.sub != (uint16_t)KernelCall::Forward || call.n_out != 1)
       return false;
     const KernelSite& s = m_.sites[call.aux];
+    *site = call.aux;
+    KernelSite r;
+    *rows = !strict_ && !(call.flags & kEffect) && rows_site(s, 1, &r) &&
+            r.out_len == 1;
+    if (*rows) return true;
     if (!has_op_trait(s.opcode, op_trait::kMergeableAnyDensity) ||
         has_int_groups(s.opcode) || s.udata || s.stateful ||
         s.dyn_lengths != 0 || DensityMode::of(s.variant).elementwise)
@@ -427,7 +433,6 @@ class Reroller {
     for (int k = 0; k < call.n_in; ++k)
       if (m_.type(m_.in(call, k)).size() != 1 && (header == 0 || k == 0))
         return false;
-    *site = call.aux;
     return true;
   }
 
@@ -481,23 +486,6 @@ class Reroller {
     return depth;
   }
 
-  // Outside Strict, the site of the call with a rows form that is a
-  // TargetAdd's whole term, read only there.
-  bool rows_term(const Op& ta, uint32_t* site) const {
-    if (strict_ || ta.kind != OpKind::TargetAdd || ta.n_in != 1) return false;
-    const ValueId x = m_.in(ta, 0);
-    if (!scalar_f64(x) || uses_[x.v] != 1 || def_pos_[x.v] < 0) return false;
-    const Op& call = m_.ops[def_op_[x.v]];
-    KernelSite rows;
-    if (call.kind != OpKind::CallKernel ||
-        call.sub != (uint16_t)KernelCall::Forward || call.n_out != 1 ||
-        (call.flags & kEffect) || !rows_site(m_.sites[call.aux], 1, &rows) ||
-        rows.out_len != 1)
-      return false;
-    *site = call.aux;
-    return true;
-  }
-
   std::vector<Run> find_runs() const {
     const std::vector<int64_t> depth = depths();
     std::vector<Run> runs;
@@ -521,16 +509,17 @@ class Reroller {
       const Op& op = m_.ops[body_ops_[p]];
       if (op.kind == OpKind::TargetAdd) {
         uint32_t site = 0;
-        if (rows_term(op, &site)) {
-          const KernelSite& s = m_.sites[site];
-          std::vector<int64_t> key{depth[(size_t)def_pos_[m_.in(op, 0).v]],
-                                   s.opcode, s.variant, s.adjoint_mask, s.n_in};
-          key.insert(key.end(), s.in_len.begin(), s.in_len.end());
-          Run& r = open[key];
-          if (r.at.empty()) r = Run{{}, site, true};
-          r.at.push_back(p);
-        }
-        if (!density_term(op, &site)) {
+        bool rows = false;
+        if (!density_term(op, &site, &rows) || rows) {
+          if (rows) {
+            const KernelSite& s = m_.sites[site];
+            std::vector<int64_t> key{depth[(size_t)def_pos_[m_.in(op, 0).v]],
+                                     s.opcode, s.variant, s.adjoint_mask};
+            key.insert(key.end(), s.in_len.begin(), s.in_len.end());
+            Run& r = open[key];
+            if (r.at.empty()) r = Run{{}, site, true};
+            r.at.push_back(p);
+          }
           close();
           continue;
         }
@@ -657,7 +646,7 @@ class Reroller {
   // The lanes' elements of one container, when every lane is an Extract of
   // it at constant indices.
   // The container that x reads one element of, at a constant linear index:
-  // an Extract, or a Gather of one element.
+  // an Extract, or outside Strict a Gather of one element.
   bool element_of(ValueId x, ValueId* base, int32_t* i) const {
     const Op* op = def(x);
     if (!op || def_pos_[x.v] < 0) return false;
@@ -667,8 +656,9 @@ class Reroller {
     if (op->kind == OpKind::Extract)
       return op->n_in == 1 + bt.rank && linear_index(*op, 1, bt, i);
     double j;
-    if (op->kind != OpKind::Gather || op->law != 0 || op->n_in != 2 ||
-        m_.type(x).size() != 1 || !const_scalar(m_.in(*op, 1), &j) ||
+    if (strict_ || op->kind != OpKind::Gather || op->law != 0 ||
+        op->n_in != 2 || m_.type(x).size() != 1 ||
+        !const_scalar(m_.in(*op, 1), &j) ||
         !(j >= 0 && j < (double)bt.size()) || j != (double)(int32_t)j)
       return false;
     *i = (int32_t)j;
@@ -1305,39 +1295,16 @@ class Reroller {
                             {Type::vec((int32_t)(n * w))})[0];
     }
     if (first.kind == OpKind::Concat) {
-      std::vector<ValueId> srcs;
-      std::vector<int64_t> off, wid, step;
-      int64_t total = 0;
+      std::vector<ValueId> pieces;
+      std::vector<int64_t> widths;
       for (int k = 0; k < first.n_in; ++k) {
-        const std::vector<ValueId> col = column(k);
-        const int64_t wk = width(k);
-        ValueId x;
-        bool same = true;
-        for (ValueId c : col) same = same && c == col[0];
-        if (wk == 1) {
-          const Lanes a = lanes(col, depth + 1);
-          x = a.v;
-          step.push_back(a.invariant ? 0 : 1);
-        } else if (same) {
-          x = col[0];
-          step.push_back(0);
-        } else {
-          x = wide_lanes(col, wk, depth + 1);
-          step.push_back(wk);
-        }
-        if (!x.valid() || m_.type(x).elem != Elem::F64) return ValueId{};
-        srcs.push_back(x);
-        off.push_back(total);
-        wid.push_back(wk);
-        total += m_.type(x).size();
+        pieces.push_back(wide_lanes(column(k), width(k), depth + 1));
+        widths.push_back(width(k));
+        if (!pieces.back().valid()) return ValueId{};
       }
-      std::vector<int32_t> idx;
-      for (size_t l = 0; l < n; ++l)
-        for (size_t k = 0; k < srcs.size(); ++k)
-          for (int64_t j = 0; j < wid[k]; ++j)
-            idx.push_back((int32_t)(off[k] + (int64_t)l * step[k] + j));
       ++gathers_;
-      return b_.gather(b_.concat(srcs), b_.constant_ivec(idx));
+      return b_.gather(b_.concat(pieces),
+                       b_.constant_ivec(rows_concat_index((int64_t)n, widths)));
     }
     if (!elementwise(first)) return ValueId{};
     std::vector<ValueId> ins;
