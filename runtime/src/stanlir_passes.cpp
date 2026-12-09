@@ -5284,6 +5284,18 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       continue;
     const int64_t trip = hi - lo + 1;
     if (trip < 2 || trip > INT_MAX) continue;
+    // A loop that stays leaves nothing of the attempt in the module, whose
+    // pool would otherwise keep the attempt's constants.
+    const size_t n_types = m.types.size(), n_ops = m.ops.size(),
+                 n_operands = m.operands.size(), n_pool = m.pool.size(),
+                 n_sites = m.sites.size();
+    const auto keep_loop = [&] {
+      m.types.resize(n_types);
+      m.ops.resize(n_ops);
+      m.operands.resize(n_operands);
+      m.pool.resize(n_pool);
+      m.sites.resize(n_sites);
+    };
     const Region& body = m.region(loop, 0);
     // An index, not a pointer: emitting ops below grows Module::ops.
     const Op* y0 = yield_of(m, body);
@@ -6118,7 +6130,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
     if (interleave_throwing)
       ok = ok && throwers.size() + (size_t)interleave_throwing <= 1;
     for (size_t k = 0; ok && k + 1 < throwers.size(); ++k) ok = throwers[k];
-    if (!ok) continue;
+    if (!ok) {
+      keep_loop();
+      continue;
+    }
     // Every carried value is one container written whole; each carried
     // argument is read only by its Insert.
     for (int k = 0; ok && k < loop.n_out; ++k) {
@@ -6140,7 +6155,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
     }
     for (const auto& u : I.users[iv.v])
       if (I.op_region[u.first] != loop.first_region) ok = false;
-    if (!ok) continue;
+    if (!ok) {
+      keep_loop();
+      continue;
+    }
     for (int k = 0; k < loop.n_out; ++k) {
       const ValueId out = m.out(loop, k);
       const ValueId v = slot_value[(size_t)k];

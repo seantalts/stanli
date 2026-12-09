@@ -2620,6 +2620,30 @@ void test_vectorize_rating_scale_loops() {
   }
 }
 
+// A loop that vectorize_loops leaves alone leaves the module as it was: the
+// ops and constants of the attempt (here a row lane of q - kappa, before the
+// sum that no rule takes) would otherwise stay in the pool.
+void test_vectorize_attempt_leaves_nothing() {
+  const int n = 50, m = 4;
+  const Prog before = build([&](Builder& b) {
+    const ValueId q = b.param(Type::vec(n));
+    const ValueId kappa = b.param(Type::vec(m));
+    b.for_loop(i32(b, 0), i32(b, n - 1), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 const ValueId d =
+                     b.binary(BinaryOp::Sub, b.extract(q, {i}), kappa);
+                 b.target_add(b.reduce(ReduceOp::Sum, d));
+                 return std::vector<ValueId>{};
+               });
+  });
+  Prog p = before;
+  pass_vectorize_for_interp(p.m, p.fn);
+  expect_count("loop kept", count(p, OpKind::For), 1);
+  expect_count("no ops left", (int)p.m.ops.size(), (int)before.m.ops.size());
+  expect_count("no constants left", (int)p.m.pool.size(),
+               (int)before.m.pool.size());
+}
+
 // The rows that the mechanical passes make of a rating scale model, built
 // directly: n rows of K = m + 1 logits, row r the cumulative sum of
 // (0, q[r] - kappa), with q = theta[jj] .* alpha[ii] - beta[ii]. Each field
@@ -3834,6 +3858,8 @@ int main() {
       {"vectorize_mixture_loops", test_vectorize_mixture_loops},
       {"vectorize_rating_scale_loops", test_vectorize_rating_scale_loops},
       {"categorical_glm_rows", test_categorical_glm_rows},
+      {"vectorize_attempt_leaves_nothing",
+       test_vectorize_attempt_leaves_nothing},
       {"store_forward_exact_chain", test_store_forward_exact_chain},
       {"reroll_add_chains", test_reroll_add_chains},
       {"full_pipeline_complex_model", test_full_pipeline_complex_model},
