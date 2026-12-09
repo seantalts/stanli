@@ -1859,6 +1859,64 @@ void test_collapse_idempotent_loops() {
   check_parity("zero-trip loop", none, z, pts);
 }
 
+// A kernel call over a runtime range (KernelSite kDynamicRange): generated
+// code applies the range inline when lo..hi is empty or in [1, capacity],
+// and calls the dynamic-length path, which throws the interpreter's error,
+// otherwise. prod(v[lo:hi]) with lo, hi read from parameters.
+void test_ranged_kernel_native() {
+  const Prog p = build([](Builder& b) {
+    const ValueId v = b.param(Type::vec(6));
+    const ValueId bounds = b.param(Type::vec(2), true, false);
+    const ValueId lo = b.cast(
+        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)})));
+    const ValueId hi = b.cast(
+        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)})));
+    KernelSite site;
+    if (!bind_kernel_site(OP_PROD_VEC, 2, {6, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("prod_vec is not registered");
+    site.primal_reads = nullptr;
+    site.primal_read_mask = 0x47;
+    site.adjoint_mask = 0x1;
+    site.dyn_lengths = (uint8_t)(0x1u | kDynamicRange);
+    site.dyn_extent_in = 1;
+    site.dyn_capacity = 6;
+    const uint32_t at = b.add_site(std::move(site));
+    const ValueId pr = b.call_kernel(at, {v, lo, hi}, {Type::scalar()})[0];
+    b.target_add(mul(b, pr, b.constant(1.5)));
+  });
+  const std::vector<double> v{0.5, -1.25, 2.0, 0.75, 3.0, -0.4};
+  std::vector<std::vector<double>> pts;
+  for (const auto& [lo, hi] : std::vector<std::pair<double, double>>{
+           {2, 4}, {1, 6}, {6, 6}, {5, 3}, {0, 3}, {3, 7}, {9, 2}}) {
+    std::vector<double> x = v;
+    x.push_back(lo);
+    x.push_back(hi);
+    pts.push_back(x);
+  }
+  bool ran = false;
+  auto a = compile(p);
+  auto c = compile(p, true, &ran);
+  if (jit_available()) expect_true("ranged call runs generated code", ran);
+  for (size_t k = 0; k < pts.size(); ++k) {
+    const Outcome want = evaluate(*a, pts[k]);
+    const Outcome got = evaluate(*c, pts[k]);
+    const std::string at = "ranged point " + std::to_string(k);
+    expect_true(at + " throws alike", got.threw == want.threw);
+    expect_true(at + " same error", got.error == want.error);
+    if (got.threw || want.threw) continue;
+    expect_true(at + " lp bits", std::memcmp(&got.lp, &want.lp, 8) == 0);
+    for (size_t i = 0; i < want.grad.size(); ++i)
+      expect_true(at + " grad bits " + std::to_string(i),
+                  std::memcmp(&got.grad[i], &want.grad[i], 8) == 0);
+  }
+  // lo = 2, hi = 4: 1.5 * (-1.25 * 2 * 0.75); out of range throws.
+  const Outcome two = evaluate(*c, pts[0]);
+  expect_match("ranged value", two.lp, 1.5 * (-1.25 * 2.0 * 0.75), 0.0);
+  expect_true("empty range is 1", evaluate(*c, pts[3]).lp == 1.5);
+  expect_true("lo 0 throws", evaluate(*c, pts[4]).threw);
+  expect_true("hi past capacity throws", evaluate(*c, pts[5]).threw);
+  expect_true("hi < lo is empty", evaluate(*c, pts[6]).lp == 1.5);
+}
 
 // ---------------------------------------------------------------------------
 // Vectorizing simple loops for the interpreter
@@ -4082,6 +4140,7 @@ int main() {
       {"store_forward_and_dead_stores", test_store_forward_and_dead_stores},
       {"fuse_fma_modes", test_fuse_fma_modes},
       {"collapse_idempotent_loops", test_collapse_idempotent_loops},
+      {"ranged_kernel_native", test_ranged_kernel_native},
       {"dce_constant_if_zero_for_dead_carried",
        test_dce_constant_if_zero_for_dead_carried},
       {"vectorize_for_interp", test_vectorize_for_interp},
