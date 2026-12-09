@@ -196,12 +196,12 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v0_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double a9[kB] = {};
     (void)gb;
-    for (int i = 0; i < kB; ++i) {
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v28 = 0.0;
       [[maybe_unused]] double v29 = 0.0;
       [[maybe_unused]] double v30 = 0.0;
@@ -275,12 +275,12 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v1_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double a9[kB] = {};
     (void)gb;
-    for (int i = 0; i < kB; ++i) {
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v28 = 0.0;
       [[maybe_unused]] double v29 = 0.0;
       [[maybe_unused]] double v30 = 0.0;
@@ -350,12 +350,12 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v2_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double a9[kB] = {};
     (void)gb;
-    for (int i = 0; i < kB; ++i) {
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v28 = 0.0;
       [[maybe_unused]] double v29 = 0.0;
       [[maybe_unused]] double v30 = 0.0;
@@ -416,15 +416,15 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v3_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a11[kB] = {};
     [[maybe_unused]] alignas(64) double a29[kB] = {};
     (void)gb;
-    block_log(xb[2], v9);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[2], v9, nb);
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v31 = 0.0;
       [[maybe_unused]] double v32 = 0.0;
       [[maybe_unused]] double v33 = 0.0;
@@ -511,15 +511,15 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v4_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a11[kB] = {};
     [[maybe_unused]] alignas(64) double a29[kB] = {};
     (void)gb;
-    block_log(xb[2], v9);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[2], v9, nb);
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v31 = 0.0;
       [[maybe_unused]] double v32 = 0.0;
       [[maybe_unused]] double v33 = 0.0;
@@ -567,15 +567,15 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v5_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a10[kB] = {};
     (void)gb;
-    block_log(xb[2], v9);
+    block_log(xb[2], v9, nb);
     STANLI_LANES
-    for (int i = 0; i < kB; ++i) {
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v12 = 0.0;
       const double v10 = ir::unary_value((ir::UnaryOp)0, 0u, v9[i]);
       lpb[i] = v10;
@@ -640,15 +640,15 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v6_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a11[kB] = {};
     [[maybe_unused]] alignas(64) double a29[kB] = {};
     (void)gb;
-    block_log(xb[2], v9);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[2], v9, nb);
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v31 = 0.0;
       [[maybe_unused]] double v32 = 0.0;
       [[maybe_unused]] double v33 = 0.0;
@@ -714,14 +714,14 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v7_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a12[kB] = {};
     (void)gb;
-    block_log(xb[3], v9);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[3], v9, nb);
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v32 = 0.0;
       [[maybe_unused]] double v33 = 0.0;
       [[maybe_unused]] double v34 = 0.0;
@@ -806,14 +806,14 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v8_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a12[kB] = {};
     (void)gb;
-    block_log(xb[3], v9);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[3], v9, nb);
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v32 = 0.0;
       [[maybe_unused]] double v33 = 0.0;
       [[maybe_unused]] double v34 = 0.0;
@@ -861,14 +861,14 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v9_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a11[kB] = {};
     (void)gb;
-    block_log(xb[3], v9);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[3], v9, nb);
+    for (int i = 0; i < nb; ++i) {
       const double v10 = ir::unary_value((ir::UnaryOp)29, 0u, xb[3][i]);
       const double v11 = ir::binary_value((ir::BinaryOp)0, v9[i], v10);
       lpb[i] = v11;
@@ -926,7 +926,7 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v10_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
@@ -934,9 +934,9 @@ struct skew_double_exponential_lpdf_family {
     [[maybe_unused]] alignas(64) double a15[kB] = {};
     [[maybe_unused]] alignas(64) double a33[kB] = {};
     (void)gb;
-    block_log(xb[2], v9);
-    block_log(xb[3], v11);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[2], v9, nb);
+    block_log(xb[3], v11, nb);
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v35 = 0.0;
       [[maybe_unused]] double v36 = 0.0;
       [[maybe_unused]] double v37 = 0.0;
@@ -1034,7 +1034,7 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v11_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
@@ -1042,9 +1042,9 @@ struct skew_double_exponential_lpdf_family {
     [[maybe_unused]] alignas(64) double a15[kB] = {};
     [[maybe_unused]] alignas(64) double a33[kB] = {};
     (void)gb;
-    block_log(xb[2], v9);
-    block_log(xb[3], v11);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[2], v9, nb);
+    block_log(xb[3], v11, nb);
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v35 = 0.0;
       [[maybe_unused]] double v36 = 0.0;
       [[maybe_unused]] double v37 = 0.0;
@@ -1103,16 +1103,16 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v12_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double v11[kB];
     [[maybe_unused]] alignas(64) double a14[kB] = {};
     (void)gb;
-    block_log(xb[2], v9);
-    block_log(xb[3], v11);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[2], v9, nb);
+    block_log(xb[3], v11, nb);
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v16 = 0.0;
       const double v10 = ir::unary_value((ir::UnaryOp)0, 0u, v9[i]);
       const double v12 = ir::unary_value((ir::UnaryOp)29, 0u, xb[3][i]);
@@ -1141,12 +1141,12 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v13_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     (void)gb;
     STANLI_LANES
-    for (int i = 0; i < kB; ++i) {
+    for (int i = 0; i < nb; ++i) {
       lpb[i] = 0x1.62e42fefa39efp-1;
     }
   }
@@ -1172,15 +1172,15 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v14_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a12[kB] = {};
     (void)gb;
-    block_log(xb[2], v9);
+    block_log(xb[2], v9, nb);
     STANLI_LANES
-    for (int i = 0; i < kB; ++i) {
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v14 = 0.0;
       const double v10 = ir::unary_value((ir::UnaryOp)0, 0u, v9[i]);
       const double v12 = ir::binary_value((ir::BinaryOp)0, 0x1.62e42fefa39efp-1, v10);
@@ -1213,14 +1213,14 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v15_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double a13[kB] = {};
     (void)gb;
-    block_log(xb[3], v9);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[3], v9, nb);
+    for (int i = 0; i < nb; ++i) {
       const double v10 = ir::unary_value((ir::UnaryOp)29, 0u, xb[3][i]);
       const double v11 = ir::binary_value((ir::BinaryOp)0, v9[i], v10);
       const double v13 = ir::binary_value((ir::BinaryOp)0, 0x1.62e42fefa39efp-1, v11);
@@ -1258,16 +1258,16 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v16_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
     [[maybe_unused]] alignas(64) double v13[kB];
     [[maybe_unused]] alignas(64) double a16[kB] = {};
     (void)gb;
-    block_log(xb[2], v9);
-    block_log(xb[3], v13);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[2], v9, nb);
+    block_log(xb[3], v13, nb);
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v18 = 0.0;
       const double v10 = ir::unary_value((ir::UnaryOp)0, 0u, v9[i]);
       const double v12 = ir::binary_value((ir::BinaryOp)0, 0x1.62e42fefa39efp-1, v10);
@@ -1332,7 +1332,7 @@ struct skew_double_exponential_lpdf_family {
   template <bool kGrad, unsigned kSkip>
   [[gnu::noinline]] static void v17_block(const double* const* xb, const double* pre,
                          double* __restrict lpb, double (*__restrict gb)[kB],
-                         unsigned act) {
+                         unsigned act, int nb) {
     (void)pre;
     (void)act;
     [[maybe_unused]] alignas(64) double v9[kB];
@@ -1340,9 +1340,9 @@ struct skew_double_exponential_lpdf_family {
     [[maybe_unused]] alignas(64) double a17[kB] = {};
     [[maybe_unused]] alignas(64) double a35[kB] = {};
     (void)gb;
-    block_log(xb[2], v9);
-    block_log(xb[3], v13);
-    for (int i = 0; i < kB; ++i) {
+    block_log(xb[2], v9, nb);
+    block_log(xb[3], v13, nb);
+    for (int i = 0; i < nb; ++i) {
       [[maybe_unused]] double v37 = 0.0;
       [[maybe_unused]] double v38 = 0.0;
       [[maybe_unused]] double v39 = 0.0;
@@ -1514,8 +1514,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v0_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v0_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1530,8 +1530,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v1_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v1_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1546,8 +1546,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v2_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v2_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1562,8 +1562,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v3_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v3_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1578,8 +1578,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v4_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v4_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1594,8 +1594,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v5_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v5_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1610,8 +1610,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v6_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v6_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1626,8 +1626,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v7_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v7_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1642,8 +1642,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v8_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v8_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1658,8 +1658,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v9_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v9_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1674,8 +1674,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v10_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v10_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1690,8 +1690,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v11_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v11_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1706,8 +1706,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v12_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v12_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1722,8 +1722,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v13_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v13_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1738,8 +1738,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v14_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v14_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1754,8 +1754,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v15_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v15_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1770,8 +1770,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v16_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v16_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {
@@ -1786,8 +1786,8 @@ struct skew_double_exponential_lpdf_family {
     }
     template <bool kGrad, unsigned kSkip>
     static void block(const double* const* xb, const double* pre, double* lpb,
-                      double (*gb)[kB], unsigned act) {
-      v17_block<kGrad, kSkip>(xb, pre, lpb, gb, act);
+                      double (*gb)[kB], unsigned act, int nb) {
+      v17_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);
     }
     template <bool kGrad>
     [[gnu::always_inline]] static void prologue(const double* x, double* pre) {

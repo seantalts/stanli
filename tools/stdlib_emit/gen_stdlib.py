@@ -797,7 +797,7 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
     L.append("  template <bool kGrad, unsigned kSkip>")
     L.append(f"  [[gnu::noinline]] static void {fn}_block(const double* const* xb, const double* pre,")
     L.append("                         double* __restrict lpb, double (*__restrict gb)[kB],")
-    L.append("                         unsigned act) {")
+    L.append("                         unsigned act, int nb) {")
     L.append("    (void)pre;")
     L.append("    (void)act;")
     decl_at = len(L)
@@ -823,7 +823,7 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
             m = re.match(r'const double (v\d+) = ir::unary_value\(\(ir::UnaryOp\)(\d+), 0u, (\w+(?:\[\d+\])?)\);$', st)
             if m and int(m.group(2)) in UNARY_PACKET:
                 src = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', m.group(3))
-                pk = f"{UNARY_PACKET[int(m.group(2))]}({src}, {m.group(1)});"
+                pk = f"{UNARY_PACKET[int(m.group(2))]}({src}, {m.group(1)}, nb);"
                 items.append(("packet", f"if constexpr (kGrad) {pk}" if tag else pk, st))
                 continue
             g = re.match(r'if \((act & 0x[0-9a-f]+u)\) (.*)$', st)
@@ -901,7 +901,7 @@ def emit_block_schedule(L, fn, body, grad, decl, result, K):
                 pad = ind + "  "
             if all(lanes_ok(st[5:] if st.startswith("GRAD:") else st) for st in sts):
                 L.append(f"{pad}STANLI_LANES")
-            L.append(f"{pad}for (int i = 0; i < kB; ++i) {{")
+            L.append(f"{pad}for (int i = 0; i < nb; ++i) {{")
             grad_local = sorted({v for st in sts if st.startswith("GRAD:")
                                  for v in re.findall(r'const double (v\d+) = ', st)} & local,
                                 key=lambda v_: int(v_[1:]))
@@ -1087,8 +1087,8 @@ def emit_family(fam, env):
         L.append("    }")
         L.append("    template <bool kGrad, unsigned kSkip>")
         L.append("    static void block(const double* const* xb, const double* pre, double* lpb,")
-        L.append("                      double (*gb)[kB], unsigned act) {")
-        L.append(f"      v{vid}_block<kGrad, kSkip>(xb, pre, lpb, gb, act);")
+        L.append("                      double (*gb)[kB], unsigned act, int nb) {")
+        L.append(f"      v{vid}_block<kGrad, kSkip>(xb, pre, lpb, gb, act, nb);")
         L.append("    }")
         L.append("    template <bool kGrad>")
         L.append("    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {")

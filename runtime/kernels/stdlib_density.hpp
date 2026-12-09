@@ -106,20 +106,32 @@ constexpr int kB = 64;
 #define STANLI_LANES
 #endif
 
-// log and exp of a block's lanes through Eigen's packet functions.
-inline void block_log(const double* in, double* out) {
-  Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
-  y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).log();
+// log and exp of a block's first nb lanes through Eigen's packet functions,
+// a whole block as a fixed-size array.
+inline void block_log(const double* in, double* out, int nb) {
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).log();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log();
 }
-inline void block_exp(const double* in, double* out) {
-  Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
-  y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).exp();
+inline void block_exp(const double* in, double* out, int nb) {
+  if (nb == kB) {
+    Eigen::Map<Eigen::Array<double, kB, 1>> y(out);
+    y = Eigen::Map<const Eigen::Array<double, kB, 1>>(in).exp();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd> y(out, nb);
+  y = Eigen::Map<const Eigen::ArrayXd>(in, nb).exp();
 }
 
-// The sum of a block's kB lanes: Eigen's reduction of a fixed-size array,
-// a tree over its packets (at most about log2(kB) roundings per lane).
-inline double block_sum(const double* v) {
-  return Eigen::Map<const Eigen::Array<double, kB, 1>>(v).sum();
+// The sum of a block's first m lanes: Eigen's reduction, a tree over its
+// packets.
+inline double block_sum(const double* v, int m) {
+  if (m == kB) return Eigen::Map<const Eigen::Array<double, kB, 1>>(v).sum();
+  return Eigen::Map<const Eigen::ArrayXd>(v, m).sum();
 }
 
 // fn(std::integral_constant<int, c>{}) for each check c of F, in order.
@@ -335,38 +347,38 @@ void density_fwd(KernelCtx& ctx) {
     for (int k = 0; k < K; ++k) s[k] = gs[k];
     const unsigned act = mode.active;
     for (int64_t n0 = 0; n0 < N; n0 += kB) {
+      // m elements, computed over nb lanes (m rounded up to a multiple of
+      // 4), so that a short call does not run a whole block.
       const int m = (int)std::min<int64_t>(kB, N - n0);
+      const int nb = std::min(kB, (m + 3) & ~3);
       for (int k = 0; k < K; ++k) {
         if (a[k].len == 1) {
           xb[k] = xbuf[k];
-        } else if (m == kB) {
+        } else if (m == nb) {
           xb[k] = a[k].data + n0;
         } else {
           std::copy(a[k].data + n0, a[k].data + n0 + m, xbuf[k]);
-          std::fill(xbuf[k] + m, xbuf[k] + kB, a[k].data[n0]);
+          std::fill(xbuf[k] + m, xbuf[k] + nb, a[k].data[n0]);
           xb[k] = xbuf[k];
         }
       }
       if constexpr (kGrad)
         for (int k = 0; k < K; ++k)
-          if ((act >> k) & 1) std::fill(gb[k], gb[k] + kB, 0.0);
+          if ((act >> k) & 1) std::fill(gb[k], gb[k] + nb, 0.0);
       if (kGrad && !(act & 1u))
-        V::template block<kGrad, 1u>(xb, pre, lpb, gb, act);
+        V::template block<kGrad, 1u>(xb, pre, lpb, gb, act, nb);
       else
-        V::template block<kGrad, 0u>(xb, pre, lpb, gb, act);
-      std::fill(lpb + m, lpb + kB, 0.0);
-      l.add(block_sum(lpb));
+        V::template block<kGrad, 0u>(xb, pre, lpb, gb, act, nb);
+      l.add(block_sum(lpb, m));
       if constexpr (kGrad) {
         // An argument that is not autodiff has no partial: its scratch is
         // not read.
         for (int k = 0; k < K; ++k) {
           if (!((act >> k) & 1)) continue;
-          if (a[k].len == 1) {
-            std::fill(gb[k] + m, gb[k] + kB, 0.0);
-            s[k].add(block_sum(gb[k]));
-          } else {
+          if (a[k].len == 1)
+            s[k].add(block_sum(gb[k], m));
+          else
             std::copy(gb[k], gb[k] + m, ctx.scratch + off[k] + n0);
-          }
         }
       }
     }
