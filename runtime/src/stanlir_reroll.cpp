@@ -67,6 +67,7 @@
 // scalar, its lanes concatenated. The vector density kernel may still round
 // an element's derivative differently from the scalar kernel, within the
 // strict tier's 10 ULP.
+#include <stanli/message_sink.hpp>
 #include <stanli/debug_switch.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/kernel_types.hpp>
@@ -76,7 +77,6 @@
 #include <stanli/stanlir_passes.hpp>
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -215,9 +215,9 @@ class Reroller {
   int rewrite(const Run& run, Splice& splice) {
     if (repeats(run)) {
       if (trace_)
-        std::fprintf(stderr,
-                     "reroll: %s x%zu left to CSE: few distinct lanes\n",
-                     opcode_name(m_.sites[run.site].opcode), run.at.size());
+        ::stanli::emit_diagnosticf(
+            "reroll: %s x%zu left to CSE: few distinct lanes",
+            opcode_name(m_.sites[run.site].opcode), run.at.size());
       return 0;
     }
     const Pending p = start();
@@ -231,10 +231,10 @@ class Reroller {
       splice.gone.insert((size_t)def_pos_[m_.in(m_.ops[body_ops_[q]], 0).v]);
     }
     if (trace_)
-      std::fprintf(stderr,
-                   "reroll: %s x%zu leaves=%d gathers=%d vector_ops=%d\n",
-                   opcode_name(m_.sites[run.site].opcode), run.at.size(),
-                   leaves_, gathers_, vector_ops_);
+      ::stanli::emit_diagnosticf(
+          "reroll: %s x%zu leaves=%d gathers=%d vector_ops=%d",
+          opcode_name(m_.sites[run.site].opcode), run.at.size(), leaves_,
+          gathers_, vector_ops_);
     return 1;
   }
 
@@ -265,10 +265,10 @@ class Reroller {
       t = Type::scalar(t.elem);
     }
     if (trace_)
-      std::fprintf(stderr,
-                   "reroll: insert chain x%zu leaves=%d gathers=%d "
-                   "vector_ops=%d\n",
-                   chain.at.size(), leaves_, gathers_, vector_ops_);
+      ::stanli::emit_diagnosticf(
+          "reroll: insert chain x%zu leaves=%d gathers=%d "
+          "vector_ops=%d",
+          chain.at.size(), leaves_, gathers_, vector_ops_);
     return 1;
   }
 
@@ -1115,10 +1115,10 @@ class Reroller {
       for (size_t q : own) splice.gone.insert(q);
     }
     if (trace_)
-      std::fprintf(stderr,
-                   "reroll: compound term x%zu leaves=%d gathers=%d "
-                   "vector_ops=%d\n",
-                   c.at.size(), leaves_, gathers_, vector_ops_);
+      ::stanli::emit_diagnosticf(
+          "reroll: compound term x%zu leaves=%d gathers=%d "
+          "vector_ops=%d",
+          c.at.size(), leaves_, gathers_, vector_ops_);
     return 1;
   }
 
