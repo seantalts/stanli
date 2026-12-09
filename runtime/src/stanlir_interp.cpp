@@ -4,7 +4,6 @@
 #include <stanli/builtin_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/int_arith.hpp>
-#include <stanli/pairwise_sum.hpp>
 #include <stanli/rejection.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -829,6 +828,10 @@ struct Skips {
   const uint8_t* skip = nullptr;
   size_t n = 0;
   const double* data = nullptr;
+  // Per value: the Const or Arg op whose source generated code reads the
+  // value from (Prefill), or -1.
+  const int32_t* source = nullptr;
+  size_t n_source = 0;
 };
 
 // The state of a block loop (exec_block_for): the bank offset of each
@@ -845,8 +848,60 @@ struct BlockRun {
   std::vector<uint8_t> plan;  // run_block's choice for each op
   std::vector<std::exception_ptr> err;
   // The cells of size one from outside the loop that the reverse sweep
-  // adds to, one lane each in the bank (shadow) and their own (real).
-  std::vector<std::pair<double*, double*>> shadows;
+  // adds to: one lane each in the bank (a shadow), and their own cell.
+  struct Shadow {
+    ValueId v;
+    double* lanes;
+    double* cell;
+  };
+  std::vector<Shadow> shadows;
+  std::vector<uint8_t> is_shadow;  // per value (0 between loops)
+  bool flushing = false;
+  // Every addition to a cell from outside the loop, recorded in the order
+  // that the block's ops make them and applied after the block trip by
+  // trip, so that each cell gets its terms in the scalar loop's order:
+  // a shadow's lanes after an op (kLanes), the additions of an op run lane
+  // by lane (kHeld, lane l's in held[ranges[at + l], ranges[at + l + 1])),
+  // and an op that adds only to such cells, run then (kLater).
+  enum RecKind : uint8_t { kLanes, kHeld, kLater };
+  struct Rec {
+    RecKind kind;
+    double* cell;
+    size_t vals, mask, at;
+    const Op* op;
+  };
+  struct Held {
+    double* cell;
+    double* vals;
+    int64_t len;
+  };
+  std::vector<Rec> recs;
+  std::vector<double> rec_vals;
+  std::vector<uint8_t> rec_masks;
+  std::vector<size_t> ranges;
+  std::vector<Held> held;
+  // Storage for held additions that stays put while an op runs.
+  std::vector<std::unique_ptr<double[]>> chunks;
+  size_t chunk = 0, used = 0;
+  static constexpr size_t kChunk = 4096;
+  double* hold(int64_t len) {
+    if (len > (int64_t)kChunk) {
+      chunks.insert(chunks.begin() + (ptrdiff_t)chunk,
+                    std::make_unique<double[]>((size_t)len));
+      return chunks[chunk++].get();
+    }
+    if (chunk < chunks.size() && used + (size_t)len > kChunk) {
+      ++chunk;
+      used = 0;
+    }
+    if (chunk == chunks.size()) {
+      chunks.push_back(std::make_unique<double[]>(kChunk));
+      used = 0;
+    }
+    double* p = chunks[chunk].get() + used;
+    used += (size_t)len;
+    return p;
+  }
   // The block's target terms, added after it trip by trip as the scalar
   // loop adds them.
   // (value, offset of its mask in target_masks)
@@ -857,7 +912,6 @@ struct BlockRun {
   std::vector<uint32_t> set, planned, regions, read;
   std::vector<ValueId> added, shadowed, region_values;
   std::vector<uint8_t> all;
-  std::vector<CompensatedSum> shadow_sums;
   std::vector<double> saved;
 };
 
@@ -909,6 +963,21 @@ class ExecT {
     if constexpr (kBlk)
       if (blk_->lane < 0 && blk_->coff[v.v] >= 0) return blk_->n;
     return m_.types[v.v].size();
+  }
+  // A kernel's operand. Generated code reads a value that the runner fills
+  // once from the pool or the data in place, and a kernel's result can
+  // depend on its operand's address (Accelerate's transposed DGEMV rounds
+  // differently by the matrix address modulo 256 bytes), so kernels get
+  // the address that generated code passes.
+  double* K(ValueId v) const {
+    if constexpr (kBlk)
+      if (blk_->voff[v.v] >= 0) return V(v);
+    if (v.v < skips_.n_source && skips_.source[v.v] >= 0) {
+      const Op& op = m_.ops[(size_t)skips_.source[v.v]];
+      const double* base = op.kind == OpKind::Const ? f_.pool : f_.data;
+      if (base) return const_cast<double*>(base + op.aux);
+    }
+    return V(v);
   }
   ValueId in(const Op& op, int k) const { return m_.in(op, k); }
   ValueId out(const Op& op, int k = 0) const { return m_.out(op, k); }
@@ -1021,8 +1090,33 @@ class ExecT {
   bool block_extract_ok(const Op& op) const;
   bool block_extract(const Op& op, const uint8_t* mask);
   void block_masked_cells(const Op& op, const uint8_t* mask);
+  bool block_later(const Op& op) const;
+  void flush_block(ExecT<true>& lanes);
+  void record_shadows(const Op& op, const uint8_t* mask);
   bool block_local(ValueId v) const { return blk_->voff[v.v] >= 0; }
   bool block_cell(ValueId v) const { return blk_->coff[v.v] >= 0; }
+  double* real_cell(ValueId v) const {
+    if (!has_cell(v))
+      throw std::logic_error("StanLIR: adjoint of a value without a cell");
+    return f_.adj + fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
+  }
+  // The cell that an op adds v's adjoint to. In a block loop, an op that
+  // runs per lane adds to a cell from outside the loop through a held copy,
+  // which reaches the cell after the block in trip order (exec_block_for).
+  double* adj_target(ValueId v) {
+    if constexpr (!kBlk) {
+      return C(v);
+    } else {
+      Block& b = *blk_;
+      if (b.flushing || b.lane < 0 || (block_cell(v) && !b.is_shadow[v.v]))
+        return C(v);
+      const int64_t len = m_.types[v.v].size();
+      double* t = b.hold(len);
+      std::fill_n(t, len, -0.0);
+      b.held.push_back({real_cell(v), t, len});
+      return t;
+    }
+  }
   void exec_density_backward(const Op& op);
   int32_t exec_for(const Op& op);
   int32_t exec_while(const Op& op);
@@ -1429,7 +1523,7 @@ void ExecT<kBlk>::exec_density_backward(const Op& op) {
     const int64_t lk = L(in(op, n + k));
     if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
         has_cell(orig)) {
-      double* c = C(orig);
+      double* c = adj_target(orig);
       for (int64_t i = 0; i < lk; ++i) c[i] += seed * scratch[off + i];
     }
     off += lk;
@@ -1462,7 +1556,7 @@ int32_t ExecT<kBlk>::exec_kernel(const Op& op) {
   if (!backward) {
     const int n = op.n_in;
     if (n > 6) throw std::logic_error("StanLIR: a kernel takes at most 6");
-    for (int k = 0; k < n; ++k) ctx.in[k] = Desc{V(in(op, k)), L(in(op, k))};
+    for (int k = 0; k < n; ++k) ctx.in[k] = Desc{K(in(op, k)), L(in(op, k))};
     ctx.n_in = n;
     ctx.out = Desc{V(out(op, 0)), L(out(op, 0))};
     ctx.out2 =
@@ -1505,9 +1599,9 @@ int32_t ExecT<kBlk>::exec_kernel(const Op& op) {
   const int k_out = (op.n_in - 2 * n) / 2;
   for (int k = 0; k < n; ++k) {
     const ValueId orig = in(op, k), val = in(op, n + k);
-    ctx.in[k] = Desc{V(val), L(val)};
+    ctx.in[k] = Desc{K(val), L(val)};
     const bool receives = has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
-    ctx.in_adj[k] = Desc{receives ? C(orig) : nullptr, L(orig)};
+    ctx.in_adj[k] = Desc{receives ? adj_target(orig) : nullptr, L(orig)};
   }
   ctx.n_in = n;
   const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
@@ -1634,11 +1728,18 @@ bool ExecT<kBlk>::block_vector(const Op& op) const {
         return false;
     return true;
   };
+  // The cells that the op adds to, each once: an op that adds to one cell
+  // twice runs per lane, where each addition is held by itself.
   const auto cells = [&](int first, int count) {
-    for (int k = first; k < first + count; ++k)
-      if (!block_cell(in(op, k)) &&
-          !(op.kind == OpKind::AdjAccum && !adj_writes(op, k)))
-        return false;
+    for (int k = first; k < first + count; ++k) {
+      const bool writes = op.kind != OpKind::AdjAccum || adj_writes(op, k);
+      if (!writes) continue;
+      if (!block_cell(in(op, k))) return false;
+      for (int j = first; j < k; ++j)
+        if ((op.kind != OpKind::AdjAccum || adj_writes(op, j)) &&
+            in(op, j).v == in(op, k).v)
+          return false;
+    }
     return true;
   };
   for (int k = 0; k < op.n_out; ++k)
@@ -1688,9 +1789,12 @@ bool ExecT<kBlk>::block_vector(const Op& op) const {
 template <bool kBlk>
 void ExecT<kBlk>::block_lanes(const Op& op, const uint8_t* mask) {
   Block& b = *blk_;
+  const size_t first = b.held.size(), at = b.ranges.size();
+  b.ranges.resize(at + 2 * (size_t)b.n, first);
   for (int64_t i = 0; i < b.n; ++i) {
     const int64_t l = b.reverse ? b.n - 1 - i : i;
     if (!mask[(size_t)l] || b.dead[(size_t)l]) continue;
+    b.ranges[at + 2 * (size_t)l] = b.held.size();
     b.lane = l;
     int32_t rc;
     try {
@@ -1700,12 +1804,49 @@ void ExecT<kBlk>::block_lanes(const Op& op, const uint8_t* mask) {
       f_.exception = std::current_exception();
     }
     b.lane = -1;
+    b.ranges[at + 2 * (size_t)l + 1] = b.held.size();
     if (rc != 0) {
       b.err[(size_t)l] = f_.exception;
       f_.exception = nullptr;
       b.dead[(size_t)l] = 1;
       ++b.ndead;
     }
+  }
+  if (b.held.size() == first)
+    b.ranges.resize(at);
+  else
+    b.recs.push_back({Block::kHeld, nullptr, 0, 0, at, &op});
+}
+
+// An adjoint op that adds only to cells from outside the loop that are not
+// shadows runs after the block, lane by lane in trip order, on the cells
+// themselves.
+template <bool kBlk>
+bool ExecT<kBlk>::block_later(const Op& op) const {
+  if (op.kind != OpKind::AdjAccum) return false;
+  int writes = 0;
+  for (int k = 0; k < 3 && k < op.n_in; ++k)
+    if (adj_writes(op, k)) {
+      if (block_cell(in(op, k))) return false;
+      ++writes;
+    }
+  return writes > 0;
+}
+
+// After an adjoint op over the block's lanes: the lanes of each shadow that
+// it added to, recorded for the cell in this op's place, then cleared.
+template <bool kBlk>
+void ExecT<kBlk>::record_shadows(const Op& op, const uint8_t* mask) {
+  Block& b = *blk_;
+  for (int k = 0; k < 3 && k < op.n_in; ++k) {
+    const ValueId v = in(op, k);
+    if (!adj_writes(op, k) || !b.is_shadow[v.v]) continue;
+    double* lanes = C(v);
+    b.recs.push_back({Block::kLanes, real_cell(v), b.rec_vals.size(),
+                      b.rec_masks.size(), 0, &op});
+    b.rec_vals.insert(b.rec_vals.end(), lanes, lanes + b.n);
+    b.rec_masks.insert(b.rec_masks.end(), mask, mask + b.n);
+    std::fill_n(lanes, b.n, -0.0);
   }
 }
 
@@ -1904,6 +2045,7 @@ const Op* ExecT<kBlk>::run_block(const Region& r, const uint8_t* mask) {
     kTarget,
     kTape,
     kExtract,
+    kLater,
     kVector,
     kLanes
   };
@@ -1925,6 +2067,7 @@ const Op* ExecT<kBlk>::run_block(const Region& r, const uint8_t* mask) {
              : op.kind == OpKind::TargetAdd && block_local(in(op, 0)) ? kTarget
              : block_tape_ok(op)                                      ? kTape
              : op.kind == OpKind::Extract && block_extract_ok(op)     ? kExtract
+             : block_later(op)                                        ? kLater
              : block_vector(op)                                       ? kVector
                                                                       : kLanes;
     }
@@ -1947,11 +2090,17 @@ const Op* ExecT<kBlk>::run_block(const Region& r, const uint8_t* mask) {
       case kExtract:
         if (!block_extract(op, mask)) block_lanes(op, mask);
         break;
+      case kLater:
+        b.recs.push_back(
+            {Block::kLater, nullptr, 0, b.rec_masks.size(), 0, &op});
+        b.rec_masks.insert(b.rec_masks.end(), mask, mask + b.n);
+        break;
       case kVector: {
         if (live < b.n &&
             (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjAccum)) {
           // Over the whole block, then the other lanes' cells put back.
           block_masked_cells(op, mask);
+          if (op.kind == OpKind::AdjAccum) record_shadows(op, mask);
           break;
         }
         // An op that fails on some lane (a checked log1p, say) runs again
@@ -1965,6 +2114,8 @@ const Op* ExecT<kBlk>::run_block(const Region& r, const uint8_t* mask) {
         if (failed) {
           f_.exception = nullptr;
           block_lanes(op, mask);
+        } else if (op.kind == OpKind::AdjAccum) {
+          record_shadows(op, mask);
         }
         break;
       }
@@ -1975,6 +2126,50 @@ const Op* ExecT<kBlk>::run_block(const Region& r, const uint8_t* mask) {
     if (b.ndead != dead_before) live = -1;
   }
   return nullptr;
+}
+
+// The block's recorded additions to cells from outside the loop, lane by
+// lane in trip order (exec_block_for). The ops that run now (kLater) see
+// the shadows' own cells.
+template <bool kBlk>
+void ExecT<kBlk>::flush_block(ExecT<true>& lanes) {
+  Block& b = *lanes.blk_;
+  for (const auto& sh : b.shadows) b.coff[sh.v.v] = -1;
+  b.flushing = true;
+  struct Restore {
+    Block& b;
+    ~Restore() {
+      b.flushing = false;
+      b.lane = -1;
+    }
+  } restore{b};
+  for (int64_t i = 0; i < b.n; ++i) {
+    const int64_t l = b.reverse ? b.n - 1 - i : i;
+    if (b.dead[(size_t)l]) continue;
+    for (const Block::Rec& r : b.recs) {
+      switch (r.kind) {
+        case Block::kLanes:
+          if (b.rec_masks[r.mask + (size_t)l])
+            *r.cell += b.rec_vals[r.vals + (size_t)l];
+          break;
+        case Block::kHeld:
+          for (size_t h = b.ranges[r.at + 2 * (size_t)l],
+                      e = b.ranges[r.at + 2 * (size_t)l + 1];
+               h < e; ++h) {
+            const Block::Held& a = b.held[h];
+            for (int64_t k = 0; k < a.len; ++k) a.cell[k] += a.vals[k];
+          }
+          break;
+        case Block::kLater:
+          if (!b.rec_masks[r.mask + (size_t)l]) break;
+          b.lane = l;
+          lanes.exec_out_of_line(*r.op);
+          b.lane = -1;
+          break;
+      }
+    }
+  }
+  for (const auto& sh : b.shadows) b.coff[sh.v.v] = sh.lanes - b.cbank.data();
 }
 
 template <bool kBlk>
@@ -1991,6 +2186,7 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
   if (b.voff.size() < m_.types.size()) {
     b.voff.resize(m_.types.size(), -1);
     b.coff.resize(m_.types.size(), -1);
+    b.is_shadow.resize(m_.types.size(), 0);
   }
   if (b.plan.size() < m_.ops.size()) b.plan.resize(m_.ops.size(), 0);
   b.set.clear();
@@ -2012,7 +2208,10 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
     Block& b;
     size_t& depth;
     ~Reset() {
-      for (uint32_t v : b.set) b.voff[v] = b.coff[v] = -1;
+      for (uint32_t v : b.set) {
+        b.voff[v] = b.coff[v] = -1;
+        b.is_shadow[v] = 0;
+      }
       for (uint32_t oi : b.planned) b.plan[oi] = 0;
       std::fill(b.err.begin(), b.err.end(), nullptr);
       --depth;
@@ -2116,14 +2315,12 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
   }
   b.vbank.assign((size_t)(nv * B), 0.0);
   b.cbank.assign((size_t)(nc * B), 0.0);
-  for (ValueId v : shadowed)
-    b.shadows.push_back(
-        {b.cbank.data() + b.coff[v.v],
-         f_.adj + fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]]});
+  for (ValueId v : shadowed) {
+    b.shadows.push_back({v, b.cbank.data() + b.coff[v.v], real_cell(v)});
+    b.is_shadow[v.v] = 1;
+  }
   ExecT<true> lanes(m_, fn_, f_, skips_);
   lanes.blk_ = &b;
-  std::vector<CompensatedSum>& shadow_sums = b.shadow_sums;
-  shadow_sums.assign(b.shadows.size(), CompensatedSum());
   const int64_t nb = (trip + B - 1) / B;
   for (int64_t k = 0; k < nb; ++k) {
     const int64_t s = (b.reverse ? nb - 1 - k : k) * B;
@@ -2132,7 +2329,15 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
     b.ndead = 0;
     // A block with a failed lane ends the loop; Reset clears err.
     if (b.err.size() < (size_t)b.n) b.err.resize((size_t)b.n);
-    for (const auto& sh : b.shadows) std::fill_n(sh.first, b.n, 0.0);
+    // -0.0, so that adding a lane that no op wrote leaves a cell's bits.
+    for (const auto& sh : b.shadows) std::fill_n(sh.lanes, b.n, -0.0);
+    b.recs.clear();
+    b.rec_vals.clear();
+    b.rec_masks.clear();
+    b.ranges.clear();
+    b.held.clear();
+    b.chunk = 0;
+    b.used = 0;
     b.targets.clear();
     b.target_masks.clear();
     if (!b.reverse) {
@@ -2142,17 +2347,14 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
     g_block_runs.fetch_add(1, std::memory_order_relaxed);
     b.all.assign((size_t)b.n, 1);
     lanes.run_block(body, b.all.data());
-    // The target terms in trip order, as the scalar loop and generated code
-    // add them (a compensated sum here alone would make the two engines
-    // disagree wherever terms cancel). Each shadow's lanes go into a
-    // compensated sum in trip order, which reaches its cell after the loop.
+    // The target terms and the additions to cells from outside the loop,
+    // trip by trip and within a trip in the ops' order: the scalar loop's
+    // order of every addition, so generated code gives the same bits.
     for (int64_t l = 0; l < b.n; ++l)
       if (!b.dead[(size_t)l])
         for (const auto& t : b.targets)
           if (b.target_masks[t.second + (size_t)l]) f_.lp += t.first[l];
-    for (size_t k = 0; k < b.shadows.size(); ++k)
-      for (int64_t l = b.n; l-- > 0;)
-        if (!b.dead[(size_t)l]) shadow_sums[k].add(b.shadows[k].first[l]);
+    if (!b.recs.empty()) flush_block(lanes);
     // The first failing trip in the scalar loop's order.
     for (int64_t i = 0; i < b.n; ++i) {
       const int64_t l = b.reverse ? b.n - 1 - i : i;
@@ -2162,8 +2364,6 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
       }
     }
   }
-  for (size_t k = 0; k < b.shadows.size(); ++k)
-    *b.shadows[k].second += shadow_sums[k].result();
   if (op.law & kLoopPushTrip) f_.tape.push_trip(trip);
   return 0;
 }
@@ -2207,7 +2407,7 @@ void ExecT<kBlk>::exec_adj_accum(const Op& op) {
   switch (mode) {
     case AdjMode::Whole: {
       const ValueId dst = in(op, 0), src = in(op, 1);
-      double* c = C(dst);
+      double* c = adj_target(dst);
       const double* s = V(src);
       const int64_t ld = LC(dst), ls = L(src);
       if (ld == ls) {
@@ -2228,19 +2428,20 @@ void ExecT<kBlk>::exec_adj_accum(const Op& op) {
     }
     case AdjMode::Index: {
       const ValueId dst = in(op, 0);
-      C(dst)[flat_index(op, 2, op.n_in - 2, m_.type(dst))] += V(in(op, 1))[0];
+      adj_target(dst)[flat_index(op, 2, op.n_in - 2, m_.type(dst))] +=
+          V(in(op, 1))[0];
       return;
     }
     case AdjMode::Slice: {
       const ValueId dst = in(op, 0), src = in(op, 1);
-      double* c = C(dst);
+      double* c = adj_target(dst);
       for (int64_t n = 0, len = L(dst); n < len; ++n)
         c[n] += V(src)[op.aux + n];
       return;
     }
     case AdjMode::Scatter: {
       const ValueId dst = in(op, 0), src = in(op, 1), idx = in(op, 2);
-      double* c = C(dst);
+      double* c = adj_target(dst);
       const int64_t n_idx = L(idx), ls = L(src), size = L(dst);
       if (op.law & kGatherRun) {
         // Distinct cells: the order of the additions does not matter.
@@ -2282,7 +2483,7 @@ void ExecT<kBlk>::exec_adj_accum(const Op& op) {
     }
     case AdjMode::GatherFrom: {
       const ValueId dst = in(op, 0), src = in(op, 1), idx = in(op, 2);
-      double* c = C(dst);
+      double* c = adj_target(dst);
       const int64_t size = L(src), ld = L(dst);
       for (int64_t n = 0, n_idx = L(idx); n < n_idx; ++n)
         c[ld == 1 ? 0 : n] += V(src)[checked_index(V(idx)[n], size)];
@@ -2290,7 +2491,7 @@ void ExecT<kBlk>::exec_adj_accum(const Op& op) {
     }
     case AdjMode::InsertPull: {
       const ValueId dst = in(op, 0), xp = in(op, 1);
-      double* cv = C(dst);
+      double* cv = adj_target(dst);
       double* cx = C(xp);
       const int64_t lv = L(dst), size = L(xp);
       if (op.n_in == 3 && m_.type(in(op, 2)).rank >= 1) {
@@ -2309,13 +2510,13 @@ void ExecT<kBlk>::exec_adj_accum(const Op& op) {
     }
     case AdjMode::Lp: {
       const ValueId dst = in(op, 0);
-      double* c = C(dst);
+      double* c = adj_target(dst);
       for (int64_t n = 0, len = LC(dst); n < len; ++n) c[n] += f_.lp_adj;
       return;
     }
     case AdjMode::SelectRoute: {
       const ValueId dst = in(op, 0), c = in(op, 1), seed = in(op, 2);
-      double* cd = C(dst);
+      double* cd = adj_target(dst);
       const int64_t lc = L(c), ld = LC(dst);
       const bool want = op.aux != 0;
       const double *cv = V(c), *sv = V(seed);
@@ -2326,7 +2527,7 @@ void ExecT<kBlk>::exec_adj_accum(const Op& op) {
     case AdjMode::UnaryRule: {
       const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2);
       const ValueId seed = in(op, 3);
-      double* c = C(dst);
+      double* c = adj_target(dst);
       // In a block loop, x or y of one element broadcasts (a value from
       // outside the loop, or an operand that the rule does not read).
       const int64_t lx = kBlk ? L(x) : 0, ly = kBlk ? L(y) : 0;
@@ -2341,8 +2542,8 @@ void ExecT<kBlk>::exec_adj_accum(const Op& op) {
       const ValueId b = in(op, 3), y = in(op, 4), seed = in(op, 5);
       const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
       const BinaryOp bop = (BinaryOp)(op.aux & 0xFFFFu);
-      double* ca = act_a ? C(da) : nullptr;
-      double* cb = act_b ? C(db) : nullptr;
+      double* ca = act_a ? adj_target(da) : nullptr;
+      double* cb = act_b ? adj_target(db) : nullptr;
       // In a block loop a cell may hold lanes where its value does not
       // (exec_block_for), so the cells and the values have their own
       // lengths.
@@ -2401,9 +2602,9 @@ void ExecT<kBlk>::exec_adj_accum(const Op& op) {
                     lcc = kBlk ? LC(in(op, 2)) : lc, ly = kBlk ? L(y) : 0;
       const double *av = V(a), *bv = V(b), *cv = V(c), *yv = V(y),
                    *sv = V(seed);
-      double* ca = ((op.aux >> 16) & 1u) ? C(in(op, 0)) : nullptr;
-      double* cb = ((op.aux >> 17) & 1u) ? C(in(op, 1)) : nullptr;
-      double* cc = ((op.aux >> 18) & 1u) ? C(in(op, 2)) : nullptr;
+      double* ca = ((op.aux >> 16) & 1u) ? adj_target(in(op, 0)) : nullptr;
+      double* cb = ((op.aux >> 17) & 1u) ? adj_target(in(op, 1)) : nullptr;
+      double* cc = ((op.aux >> 18) & 1u) ? adj_target(in(op, 2)) : nullptr;
       const bool mix = (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
       for (int64_t n = 0, len = L(seed); n < len; ++n) {
         const double t = sv[n];
@@ -2441,7 +2642,7 @@ void ExecT<kBlk>::exec_adj_accum(const Op& op) {
     case AdjMode::ReduceRule: {
       const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2);
       const double t = V(in(op, 3))[0];
-      double* c = C(dst);
+      double* c = adj_target(dst);
       const int64_t n = L(dst);
       reduce_pullback((ReduceOp)op.aux, V(x), n, V(y)[0], t, c);
       return;
@@ -2453,8 +2654,10 @@ void ExecT<kBlk>::exec_adj_accum(const Op& op) {
       // The forward checked both runs.
       const int64_t sa = (int64_t)V(in(op, 3))[0];
       const int64_t sb = (int64_t)V(in(op, 5))[0];
-      if (op.law & 1u) dot_pullback(C(in(op, 0)) + sa, V(b) + sb, n, t);
-      if (op.law & 2u) dot_pullback(C(in(op, 1)) + sb, V(a) + sa, n, t);
+      if (op.law & 1u)
+        dot_pullback(adj_target(in(op, 0)) + sa, V(b) + sb, n, t);
+      if (op.law & 2u)
+        dot_pullback(adj_target(in(op, 1)) + sb, V(a) + sa, n, t);
       return;
     }
     case AdjMode::Count_:
@@ -2520,7 +2723,8 @@ struct InterpRunner::Prefill {
     int64_t len;
     uint32_t src;
   };
-  std::vector<uint8_t> skip;  // per op, as Skips::skip
+  std::vector<uint8_t> skip;    // per op, as Skips::skip
+  std::vector<int32_t> source;  // per value, as Skips::source
   std::vector<Fill> args;
   // The module's data while it is bound and the Args' slots hold it; null
   // otherwise.
@@ -2683,6 +2887,14 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
       else
         skip[oi] = 0;  // outside the module's data: the op copies
     }
+    // Generated code reads values of two or more elements in place.
+    for (size_t oi = 0; oi < skip.size(); ++oi) {
+      if (!skip[oi]) continue;
+      const ValueId y = m.out(m.ops[oi], 0);
+      if (m.types[y.v].size() < 2) continue;
+      if (prefill_->source.empty()) prefill_->source.assign(m.types.size(), -1);
+      prefill_->source[y.v] = (int32_t)oi;
+    }
     prefill_->skip = std::move(skip);
     fill_args();
   }
@@ -2802,6 +3014,8 @@ void InterpRunner::run_or_throw(uint32_t fn) {
     skips.skip = prefill_->skip.data();
     skips.n = prefill_->skip.size();
     skips.data = prefill_->data;
+    skips.source = prefill_->source.data();
+    skips.n_source = prefill_->source.size();
   }
   const JitRunner* code =
       values_jit_ && fn == lp_fn_ ? values_jit_.get() : jit_.get();

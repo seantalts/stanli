@@ -2186,6 +2186,8 @@ void test_vectorize_invariant_op_in_loop() {
   Prog p = before;
   pass_vectorize_for_interp(p.m, p.fn);
   expect_count("loop with an invariant log", count(p, OpKind::For), 1);
+  check_parity("loop with an invariant log", before, p,
+               {{0.1, 0.5}, {-2.0, -0.3}});
   check_accuracy("loop with an invariant log", before, p,
                  {{0.1, 0.5}, {-2.0, -0.3}},
                  {{-0.3001629757529360284768634, -4.852245277701067388830396,
@@ -2600,8 +2602,8 @@ void test_block_loops() {
 }
 
 // Block loops with parameters that every trip reads: their adjoints add up
-// one lane per trip and then over the lanes, in another order than the
-// scalar loop's, so the gradient may round differently.
+// in the scalar loop's order, trip by trip, so the gradient has the scalar
+// loop's bits, and the JIT's.
 void test_block_loops_shared() {
   const int n = 150;
   const Prog before = branching_loop_program(n, true);
@@ -2622,23 +2624,18 @@ void test_block_loops_shared() {
   o.vectorize_for_interp = true;
   run_stanlir_passes(p.m, p.fn, o);
   const uint64_t runs = interp_block_runs();
-  // The trips that fail: the same first error.
-  check_parity("shared block loop errors", before, p, {point(9), point(131)});
+  const std::vector<std::vector<double>> pts = {point(-1), point(9),
+                                                point(131)};
+  check_parity("shared block loop", before, p, pts);
   expect_true("shared block loop ran blocks", interp_block_runs() > runs);
-  // Each trip's own parameters get one addition each, the same bits; g's
-  // get one per trip and branch, as accurate as the scalar loop's sum.
-  // True values: mpmath at 60 digits (the lp is -inf, from the trips with
-  // s <= 0).
+  check_parity("shared block loop native", before, p, pts, 0.0, true);
+  // g's adjoints against mpmath (60 digits; the lp is -inf, from the trips
+  // with s <= 0): as close as the scalar loop's sum, which they equal.
   auto a = compile(before);
   auto c = compile(p);
   const Outcome want = evaluate(*a, point(-1));
   const Outcome got = evaluate(*c, point(-1));
-  expect_true("shared block loop runs", !got.threw && !want.threw);
   if (got.threw || want.threw) return;
-  expect_match("shared block loop lp", got.lp, want.lp, 0.0);
-  for (int k = 0; k < 3 * n; ++k)
-    expect_match("shared block loop grad[" + std::to_string(k) + "]",
-                 got.grad[(size_t)k], want.grad[(size_t)k], 0.0);
   expect_as_accurate("shared block loop d/dg0", got.grad[3 * (size_t)n],
                      want.grad[3 * (size_t)n], 829.6581168584170225568127);
   expect_as_accurate("shared block loop d/dg1", got.grad[3 * (size_t)n + 1],
@@ -2840,15 +2837,13 @@ void test_vectorize_mixture_loops() {
     expect_count("first lane scale keeps loop",
                  vectorized(before, FpMode::Default, &p), 0);
     expect_count("first lane scale loop", count(p, OpKind::For), 1);
-    // The loop runs in blocks: the finite points against the true values,
-    // the others for their errors.
+    check_parity("first lane scale", before, p, pts);
+    // And as close to the true values as the scalar loop.
     check_accuracy("first lane scale", before, p, {pts[0], pts[1]},
                    {{-90.64422827612478543406815, -1.564507334998707097885157,
                      -2.647999480366565131116681, -1.461198655508932874341231},
                     {-119.5051509857924866416337, 7.976646469713013213396717,
                      -4.104319077976444064774648, 46.07846169874291474665063}});
-    check_parity("first lane scale errors", before, p,
-                 {pts[2], pts[3], pts[4]});
   }
   {
     // A NaN outcome makes the first call fail on one trip only.
