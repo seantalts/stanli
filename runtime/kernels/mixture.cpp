@@ -48,44 +48,6 @@ void lse_bwd(KernelCtx& ctx) {
       ctx.out_adj * Eigen::Map<const Eigen::ArrayXd>(ctx.scratch, n);
 }
 
-// ---- log_sum_exp over a runtime slice --------------------------------------
-// log_sum_exp(x[lo:hi]) with integer bounds known only at run time: in[1]
-// and in[2] hold lo and hi. The slice takes the exact OP_LOG_SUM_EXP path;
-// an empty slice (hi < lo) is -inf, as Stan's empty log_sum_exp is.
-struct LseRange {
-  int64_t begin = 0, len = 0;
-};
-
-LseRange lse_range(const KernelCtx& ctx) {
-  const double lo = ctx.in[1].data[0], hi = ctx.in[2].data[0];
-  if (!std::isfinite(lo) || !std::isfinite(hi) || std::trunc(lo) != lo ||
-      std::trunc(hi) != hi)
-    throw std::out_of_range("log_sum_exp: slice bounds are not integers");
-  if (hi < lo) return {};
-  if (lo < 1 || hi > static_cast<double>(ctx.in[0].len))
-    throw std::out_of_range("log_sum_exp: slice index out of range");
-  return {static_cast<int64_t>(lo) - 1, static_cast<int64_t>(hi - lo) + 1};
-}
-
-void lse_range_fwd(KernelCtx& ctx) {
-  const LseRange r = lse_range(ctx);
-  if (r.len == 0) {
-    ctx.out.data[0] = -std::numeric_limits<double>::infinity();
-    return;
-  }
-  ctx.out.data[0] =
-      lse_fwd_partials(ctx.in[0].data + r.begin, r.len, ctx.scratch + r.begin);
-}
-
-void lse_range_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  const LseRange r = lse_range(ctx);
-  if (r.len == 0) return;
-  Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[0].data + r.begin, r.len) +=
-      ctx.out_adj *
-      Eigen::Map<const Eigen::ArrayXd>(ctx.scratch + r.begin, r.len);
-}
-
 // ---- log_sum_exp over packed rows -----------------------------------------
 // One flat row-major input, idata[0] = row width K, and one scalar output per
 // row. Each row takes the exact scalar OP_LOG_SUM_EXP path above. Reduction is
@@ -247,8 +209,6 @@ void log_mix_fwd(KernelCtx& ctx) {
 
 void register_mixture_kernels() {
   register_kernel(OP_LOG_SUM_EXP, Kernel{lse_fwd, lse_bwd, lse_scratch});
-  register_kernel(OP_LOG_SUM_EXP_RANGE,
-                  Kernel{lse_range_fwd, lse_range_bwd, lse_scratch});
   register_kernel(OP_LOG_SUM_EXP_ROWS,
                   Kernel{lse_rows_fwd, lse_rows_bwd, lse_scratch});
   register_kernel(OP_SUM_ROWS, Kernel{sum_rows_fwd, sum_rows_bwd, nullptr});

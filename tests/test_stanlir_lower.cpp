@@ -1573,6 +1573,69 @@ void test_kernel_call() {
   for (int k = 0; k < 3; ++k) close("kernel call grad", g[k], 2 * v[k]);
 }
 
+// prod(v[k:j]) and log_sum_exp(v[k:4]) with a runtime k: one kernel call over
+// the range (KernelSite kDynamicRange), no masked full-length copy.
+//   for (j in 1:4) p = p + prod(v[k:j]);   l = log_sum_exp(v[k:4])
+// A range with j < k is empty: prod 1. k = 0 fails Stan's min check.
+void test_runtime_range_kernels() {
+  auto range = [](Expr lo, Expr hi) {
+    Expr ix;
+    ix.kind = Expr::IndexBetween;
+    ix.args = {std::move(lo), std::move(hi)};
+    return ix;
+  };
+  Stmt s = block(
+      {assign("p", lit_real(0)),
+       for_("j", lit_int(1), lit_int(4),
+            {assign("p", add(var("p"),
+                             fun("prod",
+                                 {index(var("v", kVec),
+                                        {range(var("k", kInt), var("j", kInt))},
+                                        kVec)})))}),
+       assign("l", fun("log_sum_exp",
+                       {index(var("v", kVec),
+                              {range(var("k", kInt), lit_int(4))}, kVec)}))});
+  std::map<std::string, OuterValue> ext{{"v", vector_in(4)},
+                                        {"k", int_in()},
+                                        {"p", scalar_in()},
+                                        {"l", scalar_in()}};
+  std::map<std::string, std::vector<double>> vals{
+      {"v", {0.5, 2.0, -1.5, 3.0}}, {"k", {2}}, {"p", {0}}, {"l", {0}}};
+  Island is = lower(s, ext, vals, {"p", "l"});
+  if (!lowered("runtime_range_kernels", is)) return;
+  const Module& m = *is.res.program->module;
+  int ranged_prod = 0, ranged_lse = 0;
+  for (const KernelSite& site : m.sites)
+    if (site.dyn_lengths & kDynamicRange) {
+      ranged_prod += site.opcode == OP_PROD_VEC;
+      ranged_lse += site.opcode == OP_LOG_SUM_EXP;
+      expect_true("ranged site reads its bounds",
+                  (site.primal_read_mask & 0x6u) == 0x6u);
+    }
+  // The j loop unrolls: one ranged prod per trip.
+  expect_eq("ranged prod sites", ranged_prod, 4);
+  expect_eq("ranged log_sum_exp sites", ranged_lse, 1);
+  int selects = 0;
+  for (const ir::Op& op : m.ops) selects += op.kind == OpKind::Select;
+  expect_true("no masked copy of the vector", selects == 0);
+  const Run r = run(is, is.inputs(), {1.0, 1.0});
+  // j = 1: empty (1); j = 2: 2; j = 3: 2 * -1.5; j = 4: 2 * -1.5 * 3.
+  close("ranged prod", r.out[0], 1 + 2 - 3 - 9);
+  close("ranged log_sum_exp", r.out[1],
+        std::log(std::exp(2.0) + std::exp(-1.5) + std::exp(3.0)));
+  check_fd("runtime_range_kernels", is, is.inputs(), {1.0, 1.0});
+  Island bad = is;
+  bad.values["k"] = {0};
+  expect_true("range min out of range",
+              throws<std::out_of_range>(
+                  [&] { run(bad, bad.inputs(), {1.0, 1.0}); }, "min"));
+  Island empty = is;
+  empty.values["k"] = {5};
+  const Run e = run(empty, empty.inputs(), {1.0, 1.0});
+  close("all prods empty", e.out[0], 4.0);
+  expect_true("empty log_sum_exp is -inf",
+              std::isinf(e.out[1]) && e.out[1] < 0);
+}
 }  // namespace
 
 // A whole model rolls its loops first. A loop whose rolled body refuses
@@ -1665,6 +1728,7 @@ int main() {
       {"direct_and_mask", test_direct_and_mask},
       {"reentrant_runners", test_reentrant_runners},
       {"kernel_call", test_kernel_call},
+      {"runtime_range_kernels", test_runtime_range_kernels},
   };
   for (const auto& c : cases) {
     const int before = failures;

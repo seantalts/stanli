@@ -160,6 +160,12 @@ inline constexpr uint8_t kEigFromPair = 1u;
 
 // Bit 6 of a dynamic-length mask names the output; bits 0..5 name inputs.
 inline constexpr uint8_t kDynamicLengthOutput = 1u << 6;
+// Bit 7: the flagged inputs are runtime ranges `x[lo:hi]` of their slots.
+// in[dyn_extent_in] holds lo and in[dyn_extent_in + 1] holds hi, both
+// 1-based; each flagged input (and its adjoint) becomes the view of
+// elements lo..hi, empty when hi < lo. The lowering has already checked
+// the bounds in Stan's order.
+inline constexpr uint8_t kDynamicRange = 1u << 7;
 static_assert(sizeof(Op::in) / sizeof(Op::in[0]) == 6,
               "a dynamic-length mask has one bit per input");
 
@@ -218,7 +224,37 @@ inline SolverActivity solver_activity(const Op& op) {
   return SolverActivity::of(op.variant);
 }
 
-inline void apply_dynamic_length(KernelCtx& c) {
+inline void apply_dynamic_range(KernelCtx& c, bool forward) {
+  assert(c.in[c.dyn_extent_in].len == 1 && c.in[c.dyn_extent_in + 1].len == 1);
+  const double lo = c.in[c.dyn_extent_in].data[0];
+  const double hi = c.in[c.dyn_extent_in + 1].data[0];
+  int64_t begin = 0, len = 0;
+  if (hi >= lo) {
+    if (!(lo >= 1) || !(hi <= static_cast<double>(c.dyn_capacity)) ||
+        lo != static_cast<double>(static_cast<int64_t>(lo)) ||
+        hi != static_cast<double>(static_cast<int64_t>(hi)))
+      throw std::domain_error("logical range exceeds graph capacity");
+    begin = static_cast<int64_t>(lo) - 1;
+    len = static_cast<int64_t>(hi) - begin;
+  }
+  for (size_t k = 0; k < sizeof(c.in) / sizeof(c.in[0]); ++k)
+    if (c.dyn_lengths & (1u << k)) {
+      if (c.in[k].data) c.in[k].data += begin;
+      c.in[k].len = len;
+      if (!forward) {
+        if (c.in_adj[k].data) c.in_adj[k].data += begin;
+        c.in_adj[k].len = len;
+      }
+    }
+  c.n_in = c.dyn_extent_in;
+}
+
+// `forward`: a forward call, whose in_adj the kernel does not read.
+inline void apply_dynamic_length(KernelCtx& c, bool forward) {
+  if (c.dyn_lengths & kDynamicRange) {
+    apply_dynamic_range(c, forward);
+    return;
+  }
   assert(c.in[c.dyn_extent_in].len == 1);
   const double raw = c.in[c.dyn_extent_in].data[0];
   const int64_t live = static_cast<int64_t>(raw);

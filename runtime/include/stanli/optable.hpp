@@ -238,7 +238,6 @@ namespace stanli {
   X(OP_SVD)                           \
   X(OP_MULTINOMIAL_SOFTMAX_LPMF)      \
   X(OP_LINSPACED_INT_DYNAMIC)         \
-  X(OP_LOG_SUM_EXP_RANGE)             \
   X(OP_DIAG_MULTIPLY)                 \
   X(OP_FREE_STRUCTURED)
 
