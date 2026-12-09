@@ -5740,6 +5740,14 @@ impl<'a, 'b> Lower<'a, 'b> {
         for v in vals {
             self.touched_value(v, keys, seen);
         }
+        // The compensation of a scalar cell that a kCompensated op folds
+        // into (promoted with the cell, see `plan`).
+        for (_, len, comp) in fold_targets(m, self.f, o) {
+            let key = (Sp::Adj, comp);
+            if len == 1 && self.promo.slots.contains(&key) && seen.insert(key) {
+                keys.push(key);
+            }
+        }
         for ri in inner {
             on_stack[ri] = true;
             for &qi in &m.regions[ri].ops {

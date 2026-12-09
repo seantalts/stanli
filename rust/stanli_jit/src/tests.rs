@@ -2598,6 +2598,14 @@ fn compensated_folds_match_the_interpreter() {
     for &x in &data {
         fold_add(&mut c, x, &mut e);
     }
+    // The cell and its compensation enter the loop with values that an
+    // enclosing loop left there: a scalar compensation that lives in a
+    // register across the loop starts from memory.
+    let (c0, e0) = (2.0, 0.125);
+    let (mut cb, mut eb) = (c0, e0);
+    for &x in &data {
+        fold_add(&mut cb, x, &mut eb);
+    }
     let j = jit(&b.serialize(&offsets()), 2);
     let table = callouts();
     let mut t = TestFrame::new(&b, n_adj, data.clone(), &table);
@@ -2605,8 +2613,10 @@ fn compensated_folds_match_the_interpreter() {
     assert_eq!(t.run(&j, 0), 0);
     assert_eq!(t.f.lp.to_bits(), (c + e).to_bits());
     assert_eq!(t.f.lp_comp, 0.25);
+    t.adj[0] = c0;
+    t.adj[1] = e0;
     assert_eq!(t.run(&j, 1), 0);
-    assert_eq!(t.adj[0].to_bits(), c.to_bits());
-    assert_eq!(t.adj[1].to_bits(), e.to_bits());
+    assert_eq!(t.adj[0].to_bits(), cb.to_bits());
+    assert_eq!(t.adj[1].to_bits(), eb.to_bits());
     assert_ne!(c + e, data.iter().sum::<f64>(), "the data should round");
 }
