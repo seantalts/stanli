@@ -929,6 +929,11 @@ class Lowerer {
   Val call(const mir::Expr& e);
   Val user_call(const mir::Expr& e, const mir::FunDef& f, bool void_call);
   bool autodiff(const mir::Expr& e) const;
+  // Whether any argument of the call is autodiff.
+  bool any_autodiff(const mir::Expr& call) const;
+  // Whether a choice that follows the operand's C++ type takes the var
+  // form: autodiff in log_prob, the MIR adlevel in write_array.
+  bool var_operand(const mir::Expr& e) const;
   long int_of(const mir::Expr& e);
   bool try_int(const mir::Expr& e, long* out);
   // An integer expression as c + sum(k_v * v) over unknown integer SSA
@@ -4420,6 +4425,16 @@ bool Lowerer::autodiff(const mir::Expr& e) const {
   });
 }
 
+bool Lowerer::var_operand(const mir::Expr& e) const {
+  return opts.in_write_array ? !e.data_only : autodiff(e);
+}
+
+bool Lowerer::any_autodiff(const mir::Expr& call) const {
+  for (const mir::Expr& a : call.args)
+    if (autodiff(a)) return true;
+  return false;
+}
+
 // A CallKernel on the graph kernel `opcode`, bound exactly as the graph
 // executor binds an op with these slot lengths.
 Val Lowerer::kernel(uint16_t opcode, const std::vector<Val>& args, Val out,
@@ -5685,7 +5700,7 @@ Val Lowerer::matrix_builtin(const mir::Expr& e, const BuiltinSpec& spec,
                              : e.name + " returns a tuple");
   bool active = false;
   for (const mir::Expr& a : e.args)
-    if (!a.data_only && !opts.in_write_array) active = true;
+    if (autodiff(a)) active = true;
   Val out = shaped(Val{}, map.result);
   if (out.scalar()) out.len = 1;
   std::vector<int32_t> idata(map.idata.begin(), map.idata.end());
@@ -5716,9 +5731,7 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec,
   }
   BuiltinLayout layout;
   try {
-    layout =
-        builtin_layout(spec, shapes, e.name,
-                       !opts.in_write_array && mir::any_argument_active(e));
+    layout = builtin_layout(spec, shapes, e.name, any_autodiff(e));
   } catch (const std::invalid_argument& error) {
     refuse(builtin_error_message(e.name, error));
   }
@@ -5764,7 +5777,8 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec,
              (int32_t)layout.integer_matrix_cols};
   uint8_t activity = spec.activity_mask;
   for (size_t k = 0; k < args.size(); ++k)
-    if (e.args[k].data_only || args[k].is_int) activity &= (uint8_t)~(1u << k);
+    if (!var_operand(e.args[k]) || args[k].is_int)
+      activity &= (uint8_t)~(1u << k);
   uint8_t variant = 0;
   if (spec.opcode == OP_ORDERING) {
     variant = (uint8_t)spec.ordering;
@@ -6186,7 +6200,7 @@ Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
   // Matrix<var>, vector<var> and std::vector<var> reduce in ascending
   // order; a data container keeps the grouping of its source expression's
   // double evaluator (Lowering::reduction_grouping).
-  const bool active = !opts.in_write_array && !e.args[0].data_only;
+  const bool active = autodiff(e.args[0]);
   SumGrouping grouping = SumGrouping::InOrder;
   int64_t phase = 0;
   if (!integer && !active) {
@@ -6222,7 +6236,7 @@ Val Lowerer::view_mismatch(const mir::Expr& e, const Val& a, const Val& b) {
       b.kind != ViewKind::Array) {
     // The rev overloads of add and subtract name their arguments a and b.
     const std::string op = matrix_operator;
-    const bool rev = (!e.args[0].data_only || !e.args[1].data_only) &&
+    const bool rev = (var_operand(e.args[0]) || var_operand(e.args[1])) &&
                      (op == "add" || op == "subtract");
     const auto [ra, ca] = extents(a);
     const auto [rb, cb] = extents(b);
@@ -6582,7 +6596,7 @@ std::optional<Val> Lowerer::prod_of_runtime_range(const mir::Expr& arg) {
   // as 1. Multiplying by 1 is exact both ways, so the value and the
   // adjoints are those of the in-order product of the slice that Stan
   // Math takes of a Matrix<var>.
-  if (opts.in_write_array || arg.data_only || arg.kind != mir::Expr::Indexed ||
+  if (!autodiff(arg) || arg.kind != mir::Expr::Indexed ||
       arg.args.size() != 2 || arg.args[1].kind != mir::Expr::IndexBetween ||
       arg.args[1].args.size() != 2 || arg.args[0].unsized.depth != 0 ||
       (arg.args[0].unsized.leaf != mir::UnsizedLeaf::Vector &&
@@ -7215,8 +7229,7 @@ Val Lowerer::call(const mir::Expr& e) {
     try {
       std::vector<FunctionArgumentShape> shapes{shape_of(a, false)};
       if (paired->arity == 2) shapes.push_back(shape_of(b, false));
-      (void)builtin_layout(*paired, shapes, e.name,
-                           !opts.in_write_array && mir::any_argument_active(e));
+      (void)builtin_layout(*paired, shapes, e.name, any_autodiff(e));
     } catch (const std::invalid_argument& error) {
       refuse(builtin_error_message(e.name, error));
     }
@@ -7229,7 +7242,7 @@ Val Lowerer::call(const mir::Expr& e) {
     // takes variant 1.
     // A double dot_product is Eigen's dot() (kDotEigen); Eigen 5 folds it
     // with four fused multiply-add packet accumulators.
-    const bool active = !opts.in_write_array && mir::any_argument_active(e);
+    const bool active = any_autodiff(e);
     const uint8_t variant =
         paired->arity == 1 && active && mir::eigen_leaf(e.args[0]) ? 1
         : paired->arity == 2 && !active                            ? kDotEigen
@@ -7269,15 +7282,13 @@ Val Lowerer::call(const mir::Expr& e) {
         reduction->opcode != OP_LOG_SUM_EXP) {
       const Val a = to_real(expr(e.args[0]));
       try {
-        (void)builtin_layout(
-            *reduction, {shape_of(a, false)}, e.name,
-            !opts.in_write_array && mir::any_argument_active(e));
+        (void)builtin_layout(*reduction, {shape_of(a, false)}, e.name,
+                             any_autodiff(e));
       } catch (const std::invalid_argument& error) {
         refuse(builtin_error_message(e.name, error));
       }
       std::pair<SumGrouping, int64_t> grouping{SumGrouping::InOrder, 0};
-      if (reduction->opcode == OP_MEAN &&
-          (opts.in_write_array || e.args[0].data_only))
+      if (reduction->opcode == OP_MEAN && !autodiff(e.args[0]))
         grouping = sum_grouping(mir::eigen_leaf(e.args[0]) &&
                                         e.args[0].unsized.depth == 0
                                     ? mir::source_expression_layout(e.args[0])
@@ -7287,7 +7298,7 @@ Val Lowerer::call(const mir::Expr& e) {
         idata.push_back((int32_t)grouping.second);
       const bool var_array = reduction->opcode == OP_VARIANCE &&
                              e.args[0].unsized.depth == 1 &&
-                             !opts.in_write_array && !e.args[0].data_only;
+                             autodiff(e.args[0]);
       return kernel(reduction->opcode, {a}, Val{},
                     var_array ? kVarianceOfVarArray : (uint8_t)grouping.first,
                     reduction->activity_mask, std::move(idata), e.name);
@@ -7331,8 +7342,7 @@ Val Lowerer::call(const mir::Expr& e) {
       }
       // A double container's log is Eigen's packet log in Stan Math
       // (packet_unary.hpp); a var's is libm's, element by element.
-      if (op == OP_LOGV && !a.scalar() && a.len > 1 &&
-          (opts.in_write_array || e.args[0].data_only)) {
+      if (op == OP_LOGV && !a.scalar() && a.len > 1 && !autodiff(e.args[0])) {
         int64_t unit = a.len;
         if (a.kind == ViewKind::Array && !a.dims.empty()) {
           const size_t rank = leaf_rank(a.leaf);
@@ -7428,13 +7438,13 @@ Val Lowerer::call(const mir::Expr& e) {
             if (std::optional<Val> r = var_pow(a, b)) return *r;
           bop = BinaryOp::Pow;
           law = mir::pow_zero_base_law(e.args[0], e.args[1],
-                                       !e.args[1].data_only);
+                                       var_operand(e.args[1]));
           break;
         case OP_FMAX:
         case OP_FMIN:
           bop = op == OP_FMAX ? BinaryOp::Fmax : BinaryOp::Fmin;
-          law = (uint8_t)((e.args[0].data_only ? 0 : 1) |
-                          (e.args[1].data_only ? 0 : 2));
+          law = (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
+                          (var_operand(e.args[1]) ? 2 : 0));
           break;
         case OP_LSE2:
           bop = BinaryOp::LogSumExp;
@@ -7528,8 +7538,8 @@ Val Lowerer::call(const mir::Expr& e) {
         refuse(e.name + ": " + error.what());
       }
       const size_t dividend = solve->solve_left ? 1 : 0;
-      const bool divisor_active = !e.args[1 - dividend].data_only;
-      const bool dividend_active = !e.args[dividend].data_only;
+      const bool divisor_active = var_operand(e.args[1 - dividend]);
+      const bool dividend_active = var_operand(e.args[dividend]);
       const bool dm = args[dividend].kind == ViewKind::Matrix;
       Val out = shaped(Val{}, map.result);
       const uint8_t variant =
@@ -7631,12 +7641,10 @@ Val Lowerer::call(const mir::Expr& e) {
       Val out = shaped(Val{}, map.result);
       if (out.scalar()) out.len = 1;
       if (map.kind == BuiltinProductMap::Kind::Inner)
-        return kernel(
-            OP_DOT, {a, b}, out,
-            opts.in_write_array || !mir::any_argument_active(e) ? kDotEigen : 0,
-            0x3, {}, e.name);
-      if (map.kind == BuiltinProductMap::Kind::MatVec && e.args[0].data_only &&
-          b.kind == ViewKind::Vector)
+        return kernel(OP_DOT, {a, b}, out, !any_autodiff(e) ? kDotEigen : 0,
+                      0x3, {}, e.name);
+      if (map.kind == BuiltinProductMap::Kind::MatVec &&
+          !var_operand(e.args[0]) && b.kind == ViewKind::Vector)
         return kernel(OP_MATVEC, {a, b}, out, 0, 0x2,
                       {(int32_t)map.m, (int32_t)map.k}, e.name);
       return kernel(OP_GEMM, {a, b}, out, 0, 0x3,
@@ -7733,11 +7741,12 @@ Val Lowerer::call(const mir::Expr& e) {
       op = integer ? BinaryOp::IDiv : BinaryOp::Div;
     else if (e.name == "Pow__" || e.name == "pow") {
       op = BinaryOp::Pow;
-      law = mir::pow_zero_base_law(e.args[0], e.args[1], !e.args[1].data_only);
+      law =
+          mir::pow_zero_base_law(e.args[0], e.args[1], var_operand(e.args[1]));
     } else if (e.name == "fmax" || e.name == "fmin") {
       op = e.name == "fmax" ? BinaryOp::Fmax : BinaryOp::Fmin;
-      law = (uint8_t)((e.args[0].data_only ? 0 : 1) |
-                      (e.args[1].data_only ? 0 : 2));
+      law = (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
+                      (var_operand(e.args[1]) ? 2 : 0));
     } else if (e.name == "log_sum_exp") {
       op = BinaryOp::LogSumExp;
     } else if (e.name == "log_diff_exp") {
@@ -7765,8 +7774,7 @@ Val Lowerer::call(const mir::Expr& e) {
     if (e.name == "sum") {
       // A double Eigen value sums with its evaluator's grouping (Stan
       // Math's m.sum()); Matrix<var> and std::vector add in order.
-      if (!integer && !a.scalar() &&
-          (opts.in_write_array || e.args[0].data_only) &&
+      if (!integer && !a.scalar() && !autodiff(e.args[0]) &&
           mir::eigen_leaf(e.args[0]) && e.args[0].unsized.depth == 0) {
         const ExpressionLayout layout = known_layout(e.args[0]);
         if (layout.known()) {
@@ -7783,7 +7791,7 @@ Val Lowerer::call(const mir::Expr& e) {
       // (bit 0), packets (0), or packets at a known phase (bit 2).
       const Val x = to_real(a);
       if (x.len == 0) return known_scalar(1.0, false);
-      const bool active = !opts.in_write_array && !e.args[0].data_only;
+      const bool active = autodiff(e.args[0]);
       uint8_t variant = 2;
       std::vector<int32_t> idata;
       if (!active) {
@@ -7813,7 +7821,7 @@ Val Lowerer::call(const mir::Expr& e) {
       // (bit 0) and vars (bit 1) alike.
       const Val x = to_real(a);
       if (x.len == 0) return known_scalar(1.0, false);
-      const bool active = !opts.in_write_array && !e.args[0].data_only;
+      const bool active = autodiff(e.args[0]);
       return kernel(OP_PROD_VEC, {x}, Val{}, active ? 2 : 1, 0x1, {}, "prod");
     }
     if (e.name == "log_sum_exp") {

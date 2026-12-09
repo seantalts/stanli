@@ -35,6 +35,8 @@ O0_FIXTURES = {
     "call_argument_cache",
     "gq_udf_return_layout",
     "island_guard_chain_refusals",
+    "kernel_udf_activity",
+    "kernel_udf_activity_data",
     "gq_rng_udf_effect",
     "gq_runtime_int_index",
     "gq_udf_branch_rng",

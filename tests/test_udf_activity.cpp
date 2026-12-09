@@ -1,8 +1,11 @@
-// A solver call inside a user function takes its variant and adjoint mask
+// A kernel call inside a user function takes its variant and adjoint mask
 // from the types that CmdStan instantiates the function with, which come
 // from the call's actual arguments, not from the formals' declarations. A
 // formal that is not declared data but receives data, transformed data or
 // a literal is data inside the body, as it is in CmdStan.
+//
+// kernel_udf_activity.stan and its _data twin do the same for library
+// functions whose variant or mask depends on the arguments' types.
 //
 // solver_udf_activity.stan calls each solver family through functions
 // whose formals are not declared data; solver_udf_activity_data.stan is the
@@ -82,7 +85,7 @@ std::vector<SolverSite> solver_sites(const ModelProgram& g) {
 CompiledModel compile_fixture(const std::string& name) {
   return compile_model(
       slurp("tests/fixtures/" + name + ".mir"),
-      DataMap::from_json_file("tests/fixtures/solver_udf_activity.json"));
+      DataMap::from_json_file("tests/fixtures/" + name + ".json"));
 }
 
 int count(const std::vector<SolverSite>& sites, uint16_t opcode,
@@ -139,6 +142,48 @@ void check_against_annotated() {
   }
 }
 
+// Every kernel site of the two programs, in order, has the same opcode,
+// variant and adjoint mask, and the log density and gradient agree bitwise.
+void check_same_program(const std::string& name) {
+  CompiledModel plain = compile_fixture(name);
+  CompiledModel data = compile_fixture(name + "_data");
+  const auto got = testutil::direct_sites(plain.program);
+  const auto want = testutil::direct_sites(data.program);
+  expect_true(name + ": same number of kernel sites",
+              got.size() == want.size());
+  for (size_t k = 0; k < got.size() && k < want.size(); ++k)
+    expect_true(name + " site " + std::to_string(k) + ": opcode " +
+                    std::to_string(got[k]->opcode) + " variant " +
+                    std::to_string(got[k]->variant) + " mask " +
+                    std::to_string(got[k]->adjoint_mask) +
+                    ", annotated opcode " + std::to_string(want[k]->opcode) +
+                    " variant " + std::to_string(want[k]->variant) + " mask " +
+                    std::to_string(want[k]->adjoint_mask),
+                got[k]->opcode == want[k]->opcode &&
+                    got[k]->variant == want[k]->variant &&
+                    got[k]->adjoint_mask == want[k]->adjoint_mask);
+  Executor a(std::move(plain.program));
+  Executor b(std::move(data.program));
+  const int64_t n = a.n_params();
+  expect_true(name + ": same parameters", n == b.n_params());
+  if (n != b.n_params()) return;
+  std::vector<double> ga((size_t)n), gb((size_t)n);
+  for (double q : {-0.4, 0.1, 0.7}) {
+    for (int64_t i = 0; i < n; ++i) {
+      a.params_data()[i] = q + 0.1 * (double)i;
+      b.params_data()[i] = q + 0.1 * (double)i;
+    }
+    const double la = a.gradient(ga.data());
+    const double lb = b.gradient(gb.data());
+    const std::string at = " at " + std::to_string(q);
+    expect_true(name + ": finite log density" + at, std::isfinite(la));
+    expect_eq(name + ": log density" + at, la, lb);
+    for (int64_t i = 0; i < n; ++i)
+      expect_eq(name + ": gradient " + std::to_string(i) + at, ga[(size_t)i],
+                gb[(size_t)i]);
+  }
+}
+
 void check_mixed_calls() {
   CompiledModel m = compile_fixture("solver_udf_activity_mixed");
   const std::vector<SolverSite> sites = solver_sites(m.program);
@@ -179,5 +224,7 @@ void check_mixed_calls() {
 int main() {
   check_against_annotated();
   check_mixed_calls();
-  return finish("test_solver_activity");
+  check_same_program("solver_udf_activity");
+  check_same_program("kernel_udf_activity");
+  return finish("test_udf_activity");
 }
