@@ -1071,6 +1071,49 @@ void layout_values(Module& m) {
   m.n_vals = n;
 }
 
+std::vector<AdjRange> touched_adjoint_ranges(const Module& m, uint32_t fn,
+                                             const std::vector<ValueId>& also) {
+  const Function& f = m.functions[fn];
+  std::vector<AdjRange> cells;
+  const auto add = [&](ValueId v) {
+    if (v.v >= f.val_to_adj_cell.size()) return;
+    const uint32_t c = f.val_to_adj_cell[v.v];
+    if (c == kNone) return;
+    const int64_t begin = f.adj_cell_offset[c];
+    const int64_t len = m.type(v).size();
+    if (len > 0) cells.push_back({begin, begin + len});
+  };
+  for (ValueId v : f.params) add(v);
+  for (ValueId v : f.results) add(v);
+  for (ValueId v : also) add(v);
+  std::vector<uint32_t> todo;
+  if (f.body != kNone) todo.push_back(f.body);
+  while (!todo.empty()) {
+    const Region& r = m.regions[todo.back()];
+    todo.pop_back();
+    for (ValueId a : r.args) add(a);
+    for (uint32_t oi : r.ops) {
+      const Op& op = m.ops[oi];
+      for (int k = 0; k < op.n_in; ++k) add(m.in(op, k));
+      for (int k = 0; k < op.n_out; ++k) add(m.out(op, k));
+      for (int k = 0; k < op.n_regions; ++k)
+        todo.push_back(op.first_region + (uint32_t)k);
+    }
+  }
+  std::sort(cells.begin(), cells.end(),
+            [](const AdjRange& a, const AdjRange& b) {
+              return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
+            });
+  std::vector<AdjRange> merged;
+  for (const AdjRange& c : cells) {
+    if (!merged.empty() && c.begin <= merged.back().end)
+      merged.back().end = std::max(merged.back().end, c.end);
+    else
+      merged.push_back(c);
+  }
+  return merged;
+}
+
 // ---------------------------------------------------------------------------
 // Version coalescing
 //

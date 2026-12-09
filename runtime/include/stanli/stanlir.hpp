@@ -815,6 +815,20 @@ bool strict_math();
 void contract_fma(Module& m);
 // Lays out the values.
 void layout_values(Module& m);
+// A run [begin, end) of IrFrame::adj.
+struct AdjRange {
+  int64_t begin = 0;
+  int64_t end = 0;
+};
+// The adjoint cells that a run of function `fn` (a Bwd function) can read
+// or write: the cells of its parameters, its results, the values that its
+// ops name as inputs or outputs at any depth and its regions' arguments,
+// plus the cells of `also` (the values whose cells a caller seeds or reads,
+// such as the forward's parameters and results). Sorted, disjoint and
+// merged. A sweep that starts with these cells at zero gives the bits it
+// gives from an all-zero array, and leaves every other cell as it was.
+std::vector<AdjRange> touched_adjoint_ranges(
+    const Module& m, uint32_t fn, const std::vector<ValueId>& also = {});
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt = {});
 std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
                                     uint32_t bwd_fn = kNone,
