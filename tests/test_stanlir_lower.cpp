@@ -1891,10 +1891,10 @@ void test_values_compile_lazily() {
     expect_true("oscillator lowers", cb.ok);
     if (cb.ok) {
       StanLirRunner r(cb.program, true);
-      const double in[3] = {0.25, -0.5, 1.5};
-      double out[2], jac[6];
+      const double in[4] = {0.25, -0.5, 1.5, 2.0};
+      double out[2], jac[8];
       r.forward_values(in, out);
-      r.callback_jacobian(in, out, jac);
+      full_jacobian(r, in, out, jac);
       expect_eq("a callback compiles one group", (double)compiles.size(), 1.0);
     }
   }
