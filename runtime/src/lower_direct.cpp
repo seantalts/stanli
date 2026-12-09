@@ -568,9 +568,9 @@ class DirectHost {
       for (const ir::KernelSite& site : r.program->module->sites) {
         const Kernel* k = find_kernel(site.opcode);
         if (!k || !k->row_cost) continue;
-        const RowPlan plan = row_plan(
-            k->row_cost(site.idata.data(), (int64_t)site.idata.size(),
-                        site.in_len.data(), site.n_in));
+        const RowPlan plan =
+            row_plan(k->row_cost(site.idata.data(), (int64_t)site.idata.size(),
+                                 site.in_len.data(), site.n_in));
         if (plan.chunks > 1) cm.row_chunks.push_back(plan.chunks);
       }
   }

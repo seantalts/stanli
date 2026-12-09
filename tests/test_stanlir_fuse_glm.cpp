@@ -17,6 +17,7 @@
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/dense_blas.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/row_kernel.hpp>
@@ -367,7 +368,8 @@ Built build_fused(const Case& c, const Values& v) {
   if (!c.base_param && c.base_vec) flags |= kFusedGlmBaseData;
   if (c.gathers >= 1 && c.z1 != kNoZ && !c.z1_param) flags |= kFusedGlmZ1Data;
   if (c.gathers >= 2 && c.z2 != kNoZ && !c.z2_param) flags |= kFusedGlmZ2Data;
-  flags |= fused_glm_outcome_flag(c.fam, v.y_int.data(), (int64_t)v.y_int.size());
+  flags |=
+      fused_glm_outcome_flag(c.fam, v.y_int.data(), (int64_t)v.y_int.size());
   idata.push_back(flags);
   idata.push_back(static_cast<int>(glm.n_idata));
   idata.push_back(glm.variant);
@@ -1030,8 +1032,9 @@ void check_team_bits() {
         r.lp = ex.gradient(r.grad.data());
         runs.push_back(std::move(r));
       }
-      expect_true(c.name + ": the team ran chunks",
-                row_dispatch_counts().team > 0);
+      if (performance_cores() >= 2)
+        expect_true(c.name + ": the team ran chunks",
+                    row_dispatch_counts().team > 0);
       for (size_t t = 1; t < runs.size(); ++t) {
         bool same = same_bits(runs[t].lp, runs[0].lp) &&
                     runs[t].grad.size() == runs[0].grad.size();

@@ -729,8 +729,12 @@ int64_t group_len(const FusedGlmLayout& L, int role) {
 Scratch scratch_of(double* p, const FusedGlmLayout& L, int64_t N, int64_t K) {
   const int64_t naux = aux_len(L);
   double* valid = p + N + K + 1 + naux;
-  return {p,         p + N,     p + N + K,
-          p + N + K + 1, valid, valid + 1,
+  return {p,
+          p + N,
+          p + N + K,
+          p + N + K + 1,
+          valid,
+          valid + 1,
           valid + 1 + group_len(L, kRoleR1)};
 }
 
@@ -808,6 +812,10 @@ struct Seq {
 // d[n] * Z[n] per group while d is in cache, so that the backward needs one
 // multiply per group instead of a pass over the rows.
 constexpr int64_t kChunkAlign = 8;
+// The fewest rows per group, on average, for which the forward sums d * Z
+// per group (sorted groups only); with fewer, the backward scatters as
+// before.
+constexpr int64_t kGroupRowsMin = 32;
 
 // Kernel::row_cost: the rows, and the estimated forward plus backward cost
 // of one row in nanoseconds, a constant per family and shape (row_plan's
@@ -846,8 +854,8 @@ struct GroupRun {
 // lane l taking rows 8t + l (enough independent additions to keep the
 // floating-point units busy), then the lanes added pairwise.
 template <int ZKind>  // 0: no z, 1: z per row, 2: one z
-[[gnu::always_inline]] inline double run_sum_k(const double* x,
-                                               const double* z, int64_t n) {
+[[gnu::always_inline]] inline double run_sum_k(const double* x, const double* z,
+                                               int64_t n) {
   double l[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   const double zz = ZKind == 2 ? z[0] : 1.0;
   const auto term = [&](int64_t i) {
@@ -896,10 +904,9 @@ struct FwdSums {
     while (i < m) {
       const int g = J[i];
       const int64_t j = std::upper_bound(J + i + 1, J + m, g) - J;
-      const double v =
-          !z       ? run_sum_k<0>(x + i, nullptr, j - i)
-          : z_step ? run_sum_k<1>(x + i, z + i, j - i)
-                   : run_sum_k<2>(x + i, z, j - i);
+      const double v = !z       ? run_sum_k<0>(x + i, nullptr, j - i)
+                       : z_step ? run_sum_k<1>(x + i, z + i, j - i)
+                                : run_sum_k<2>(x + i, z, j - i);
       if (g != r.group) {
         close_run(k);
         r.group = g;
@@ -1000,9 +1007,9 @@ void fused_glm_fwd(KernelCtx& ctx) {
     // on every row.
     const Site s_in = s;
     const Scratch sc_in = sc;
-    const bool record_in = record, propto_in = propto,
-               beta_sums_in = beta_sums, aux_partial_in = aux_partial,
-               inc_phi_in = inc_phi, inc_xab_in = inc_xab, keep_d_in = keep_d;
+    const bool record_in = record, propto_in = propto, beta_sums_in = beta_sums,
+               aux_partial_in = aux_partial, inc_phi_in = inc_phi,
+               inc_xab_in = inc_xab, keep_d_in = keep_d;
     const double inv_sigma_in = inv_sigma, log_phi_in = log_phi,
                  dg_phi_in = dg_phi;
     const int32_t* rank_in = rank;
@@ -1016,9 +1023,9 @@ void fused_glm_fwd(KernelCtx& ctx) {
 #endif
     const Site& s = s_in;
     const Scratch& sc = sc_in;
-    const bool record = record_in, propto = propto_in,
-               beta_sums = beta_sums_in, aux_partial = aux_partial_in,
-               inc_phi = inc_phi_in, inc_xab = inc_xab_in, keep_d = keep_d_in;
+    const bool record = record_in, propto = propto_in, beta_sums = beta_sums_in,
+               aux_partial = aux_partial_in, inc_phi = inc_phi_in,
+               inc_xab = inc_xab_in, keep_d = keep_d_in;
     const double inv_sigma = inv_sigma_in, log_phi = log_phi_in,
                  dg_phi = dg_phi_in;
     const int32_t* rank = rank_in;
@@ -1050,23 +1057,24 @@ void fused_glm_fwd(KernelCtx& ctx) {
         case GlmFamily::BernoulliLogit: {
           const int* y = s.y_int + b;
           int64_t i = 0;
-  #ifdef STANLI_FGLM_NEON
+#ifdef STANLI_FGLM_NEON
           {
             const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
             for (; i + 2 <= m; i += 2) {
               const float64x2_t sg = vsubq_f64(
-                  vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
+                  vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))),
+                  one);
               vst1q_f64(sign + i, sg);
               vst1q_f64(eta + i, vmulq_f64(sg, vaddq_f64(vld1q_f64(eta + i),
                                                          vld1q_f64(al + i))));
             }
           }
-  #endif
+#endif
           for (; i < m; ++i) {
             sign[i] = 2.0 * y[i] - 1.0;
             eta[i] = sign[i] * (eta[i] + al[i]);
           }
-  #ifdef STANLI_FGLM_NEON
+#ifdef STANLI_FGLM_NEON
           if (bern_block) {
             const double* x[4];
             for (int64_t c = 0; c < bern_cols; ++c) x[c] = s.X + c * N + b;
@@ -1078,13 +1086,13 @@ void fused_glm_fwd(KernelCtx& ctx) {
               break;
             }
           } else
-  #endif
+#endif
           {
-  #ifdef STANLI_FGLM_TABLES
+#ifdef STANLI_FGLM_TABLES
             fglm::elements<true>(eta, sign, lp, d, m);
-  #else
+#else
             fglm::elements<false>(eta, sign, lp, d, m);
-  #endif
+#endif
           }
           for (int64_t i = 0; i < m; ++i)
             if (!(std::fabs(eta[i]) <= fglm::kCutoff))
@@ -1094,7 +1102,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
         case GlmFamily::PoissonLog: {
           const int* y = s.y_int + b;
           int64_t i0 = 0;
-  #if defined(STANLI_FGLM_NEON)
+#if defined(STANLI_FGLM_NEON)
           for (; i0 + 2 <= m; i0 += 2) {
             const float64x2_t theta =
                 vaddq_f64(vld1q_f64(eta + i0), vld1q_f64(al + i0));
@@ -1110,7 +1118,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
             vst1q_f64(lp + i0, vsubq_f64(vmulq_f64(yd, theta), e));
             vst1q_f64(d + i0, vsubq_f64(yd, e));
           }
-  #endif
+#endif
           for (int64_t i = i0; i < m; ++i) {
             const double theta = eta[i] + al[i];
             const double e = fast_exp(theta);
@@ -1253,7 +1261,10 @@ void fused_glm_fwd(KernelCtx& ctx) {
     for (int k = 0; k < s.n_gathers && k < 2; ++k) {
       const bool sorted =
           (s.L.flags & (k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1)) != 0;
-      if (!sorted) continue;
+      // Per-group sums pay only when a group has rows enough: each group
+      // costs a binary search and a compensated addition.
+      const int64_t G = k ? s.G2 : s.G1;
+      if (!sorted || N < kGroupRowsMin * G) continue;
       part[k] = true;
       if ((int64_t)entries[k].size() < N) entries[k].resize((size_t)N);
       for (int64_t c = 0; c < P; ++c)
@@ -1274,9 +1285,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
     rows(0, N, sums[0]);
   } else {
     FwdSums* all = sums.data();
-    auto chunk = [&](int64_t c) {
-      rows(plan.begin(c), plan.end(c), all[c]);
-    };
+    auto chunk = [&](int64_t c) { rows(plan.begin(c), plan.end(c), all[c]); };
     row_for(ctx, plan, chunk);
   }
   // Chunk sums, lane by lane in chunk order, then finished as one.
@@ -1417,13 +1426,12 @@ void fused_glm_bwd(KernelCtx& ctx) {
                           (flags & kFusedGlmZ2Data) != 0};
   double* const base_adj =
       alpha && s.base_vec && !base_data ? ctx.in_adj[2].data : nullptr;
-  double* const z_adj[2] = {
-      alpha && s.n_gathers >= 1 && s.z1_vec && !z_data[0]
-          ? role_adj(ctx, R[kRoleZ1])
-          : nullptr,
-      alpha && s.n_gathers >= 2 && s.z2_vec && !z_data[1]
-          ? role_adj(ctx, R[kRoleZ2])
-          : nullptr};
+  double* const z_adj[2] = {alpha && s.n_gathers >= 1 && s.z1_vec && !z_data[0]
+                                ? role_adj(ctx, R[kRoleZ1])
+                                : nullptr,
+                            alpha && s.n_gathers >= 2 && s.z2_vec && !z_data[1]
+                                ? role_adj(ctx, R[kRoleZ2])
+                                : nullptr};
   // The adjoints that are one per row, for rows [lo, hi). Rows are
   // disjoint, so chunks of them give the same bits in any order.
   const auto rows = [&](int64_t lo, int64_t hi) {
@@ -1448,7 +1456,8 @@ void fused_glm_bwd(KernelCtx& ctx) {
     }
   };
   const int valid_bits = static_cast<int>(*sc.valid);
-  // The forward keeps d only when an adjoint of a row needs it (kFusedGlm*Data).
+  // The forward keeps d only when an adjoint of a row needs it
+  // (kFusedGlm*Data).
   const bool have_d = (valid_bits & 8) != 0;
   const auto need_d = [&](bool needed) {
     if (needed && !have_d)
@@ -1476,39 +1485,39 @@ void fused_glm_bwd(KernelCtx& ctx) {
   if (double* adj = ctx.in_adj[2].data)
     if (!s.base_vec && !base_data) scalar_bwd(adj);
   if (double* adj = role_adj(ctx, R[kRoleA])) scalar_bwd(adj);
-  const auto gather_bwd =
-      [&](const FusedGlmRoleRef& rr, const FusedGlmRoleRef& zr, const double* r,
-          const double* Z, bool z_vec, const int* J, int64_t G,
-          const double* part, bool zdata) {
-        if (double* adj = role_adj(ctx, rr); adj && part) {
-          // The forward's sum(d * Z) per group.
-          for (int64_t j = 0; j < G; ++j) adj[j] += w * part[j];
-        } else if (double* adj = role_adj(ctx, rr)) {
-          need_d(true);
-          // MUL's backward, then GATHER's (elementwise.cpp gather_bwd).
-          const auto g = [&](int64_t n) {
-            return Z ? v(n) * Z[z_vec ? n : 0] : v(n);
-          };
-          if (N > kPlainSumMax * G) {
-            scatter_add(adj, G, N, [J](int64_t n) { return J[n]; }, g);
-          } else {
-            int64_t n = 0;
-            while (n < N) {
-              const int group = J[n];
-              double sum = g(n);
-              int64_t j = n + 1;
-              while (j < N && J[j] == group) sum += g(j++);
-              adj[group] += sum;
-              n = j;
-            }
-          }
-        }
-        // A vector Z's adjoint is one per row (above).
-        if (double* adj = role_adj(ctx, zr); adj && !z_vec && !zdata) {
-          need_d(true);
-          add_sum(adj[0], N, [&](int64_t n) { return v(n) * r[J[n]]; });
-        }
+  const auto gather_bwd = [&](const FusedGlmRoleRef& rr,
+                              const FusedGlmRoleRef& zr, const double* r,
+                              const double* Z, bool z_vec, const int* J,
+                              int64_t G, const double* part, bool zdata) {
+    if (double* adj = role_adj(ctx, rr); adj && part) {
+      // The forward's sum(d * Z) per group.
+      for (int64_t j = 0; j < G; ++j) adj[j] += w * part[j];
+    } else if (double* adj = role_adj(ctx, rr)) {
+      need_d(true);
+      // MUL's backward, then GATHER's (elementwise.cpp gather_bwd).
+      const auto g = [&](int64_t n) {
+        return Z ? v(n) * Z[z_vec ? n : 0] : v(n);
       };
+      if (N > kPlainSumMax * G) {
+        scatter_add(adj, G, N, [J](int64_t n) { return J[n]; }, g);
+      } else {
+        int64_t n = 0;
+        while (n < N) {
+          const int group = J[n];
+          double sum = g(n);
+          int64_t j = n + 1;
+          while (j < N && J[j] == group) sum += g(j++);
+          adj[group] += sum;
+          n = j;
+        }
+      }
+    }
+    // A vector Z's adjoint is one per row (above).
+    if (double* adj = role_adj(ctx, zr); adj && !z_vec && !zdata) {
+      need_d(true);
+      add_sum(adj[0], N, [&](int64_t n) { return v(n) * r[J[n]]; });
+    }
+  };
   if (s.n_gathers >= 1)
     gather_bwd(R[kRoleR1], R[kRoleZ1], s.r1, s.Z1, s.z1_vec, s.L.J1, s.G1,
                valid_bits & 2 ? sc.part1 : nullptr, z_data[0]);

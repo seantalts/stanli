@@ -1208,8 +1208,8 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   // A value that only data defines (an Arg or a Const) has no adjoint.
   const auto is_data_value = [&](ValueId v) {
     const uint32_t d = def(v);
-    return d != ir::kNone && (m_.ops[d].kind == OpKind::Arg ||
-                              m_.ops[d].kind == OpKind::Const);
+    return d != ir::kNone &&
+           (m_.ops[d].kind == OpKind::Arg || m_.ops[d].kind == OpKind::Const);
   };
   const uint32_t tmp = (uint32_t)m_.regions.size();
   m_.regions.emplace_back();

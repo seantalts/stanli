@@ -21,7 +21,8 @@ namespace {
 
 void check_partition(const RowPlan& p, const std::string& what) {
   expect_true(what + ": first chunk starts at 0", p.begin(0) == 0);
-  expect_true(what + ": last chunk ends at rows", p.end(p.chunks - 1) == p.rows);
+  expect_true(what + ": last chunk ends at rows",
+              p.end(p.chunks - 1) == p.rows);
   for (int64_t c = 0; c < p.chunks; ++c) {
     expect_true(what + ": chunk " + std::to_string(c) + " not empty",
                 p.end(c) > p.begin(c));
@@ -58,7 +59,8 @@ void check_plan() {
     const RowPlan f = row_plan(97, 1.0, 8);
     expect_true("forced: 5 chunks", f.chunks == 5);
     check_partition(f, "forced");
-    expect_true("forced, too short: one chunk", row_plan(15, 1.0, 8).chunks == 1);
+    expect_true("forced, too short: one chunk",
+                row_plan(15, 1.0, 8).chunks == 1);
     RowSplitScope inner(0);
     expect_true("nested scope 0: rule again", row_plan(97, 1.0, 8).chunks == 1);
   }
@@ -77,7 +79,8 @@ void check_for() {
   expect_true("row_for runs every chunk once", once);
   // The lowest failing chunk's exception reaches the caller.
   auto fail = [&](int64_t c) {
-    if (c == 2 || c == 4) throw std::runtime_error("chunk " + std::to_string(c));
+    if (c == 2 || c == 4)
+      throw std::runtime_error("chunk " + std::to_string(c));
   };
   std::string what;
   try {
@@ -99,9 +102,10 @@ void check_team() {
       std::vector<std::atomic<int>> runs(37);
       auto count = [&](int64_t c) { runs[(size_t)c].fetch_add(1); };
       using F = decltype(count);
-      team.run(runs.size(), &count,
-               [](void* s, size_t c) { (*static_cast<F*>(s))((int64_t)c); },
-               max_threads);
+      team.run(
+          runs.size(), &count,
+          [](void* s, size_t c) { (*static_cast<F*>(s))((int64_t)c); },
+          max_threads);
       bool once = true;
       for (auto& r : runs) once = once && r.load() == 1;
       expect_true("team runs every chunk once, max_threads " +
@@ -114,9 +118,10 @@ void check_team() {
     using G = decltype(fail);
     std::string what;
     try {
-      team.run(37, &fail,
-               [](void* s, size_t c) { (*static_cast<G*>(s))((int64_t)c); },
-               max_threads);
+      team.run(
+          37, &fail,
+          [](void* s, size_t c) { (*static_cast<G*>(s))((int64_t)c); },
+          max_threads);
     } catch (const std::exception& e) {
       what = e.what();
     }

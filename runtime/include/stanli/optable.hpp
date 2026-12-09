@@ -1163,8 +1163,8 @@ struct Kernel {
   // A row-separable kernel (row_kernel.hpp) declares its rows and cost per
   // row from a call's idata and input lengths; its forward and backward cut
   // the rows by row_plan of the same. Null for every other kernel.
-  RowCost (*row_cost)(const int* idata, int64_t n_idata,
-                      const int64_t* in_len, int n_in) = nullptr;
+  RowCost (*row_cost)(const int* idata, int64_t n_idata, const int64_t* in_len,
+                      int n_in) = nullptr;
 };
 
 inline Kernel with_cached_micro(Kernel k, CachedMicroFn micro) {

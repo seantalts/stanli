@@ -66,7 +66,8 @@ enum FusedGlmFlag : int {
   // alpha = base + (t1 + t2) rather than (base + t1) + t2.
   kFusedGlmGroupedTerms = 1 << 0,
   // J1 (J2) never decreases, as when the rows are sorted by group: the
-  // kernel then sums a gather's adjoint per group in its forward.
+  // kernel then sums a gather's adjoint per group in its forward, finding
+  // each group's rows by binary search, which needs the order.
   kFusedGlmSortedJ1 = 1 << 1,
   kFusedGlmSortedJ2 = 1 << 2,
   // The base, Z1 or Z2 is data (an Arg or a Const): it never gets an
@@ -86,8 +87,7 @@ enum FusedGlmFlag : int {
 inline int fused_glm_outcome_flag(GlmFamily family, const int* y, int64_t n) {
   if (family == GlmFamily::NormalId || y == nullptr) return 0;
   for (int64_t i = 0; i < n; ++i)
-    if (y[i] < 0 || (family == GlmFamily::BernoulliLogit && y[i] > 1))
-      return 0;
+    if (y[i] < 0 || (family == GlmFamily::BernoulliLogit && y[i] > 1)) return 0;
   return kFusedGlmOutcomesValid;
 }
 

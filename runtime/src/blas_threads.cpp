@@ -13,6 +13,8 @@
 #include <sys/sysctl.h>
 #endif
 #ifdef __linux__
+#include <sched.h>
+
 #include <fstream>
 #include <string>
 #endif
@@ -66,14 +68,12 @@ int count_cpu_list(const char* path) {
   size_t at = 0;
   while (at < list.size()) {
     const size_t comma = list.find(',', at);
-    const std::string part =
-        list.substr(at, comma == std::string::npos ? std::string::npos
-                                                   : comma - at);
+    const std::string part = list.substr(
+        at, comma == std::string::npos ? std::string::npos : comma - at);
     const size_t dash = part.find('-');
     const int lo = std::atoi(part.c_str());
-    const int hi = dash == std::string::npos
-                       ? lo
-                       : std::atoi(part.c_str() + dash + 1);
+    const int hi =
+        dash == std::string::npos ? lo : std::atoi(part.c_str() + dash + 1);
     if (hi >= lo) n += hi - lo + 1;
     if (comma == std::string::npos) break;
     at = comma + 1;
@@ -92,7 +92,12 @@ int linux_performance_cores() {
     const unsigned hc = std::thread::hardware_concurrency();
     logical = hc > 0 ? static_cast<int>(hc) : 1;
   }
-  return std::max(1, logical / smt);
+  int cores = std::max(1, logical / smt);
+  // sysfs counts every CPU; a CPU mask (taskset, a container) may allow fewer.
+  cpu_set_t mask;
+  if (sched_getaffinity(0, sizeof mask, &mask) == 0)
+    cores = std::min(cores, std::max(1, CPU_COUNT(&mask)));
+  return cores;
 }
 #endif
 
@@ -110,8 +115,8 @@ int windows_performance_cores() {
     return 0;
   int best = -1, count = 0;
   for (DWORD at = 0; at < len;) {
-    auto* p =
-        reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + at);
+    auto* p = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(
+        buf.data() + at);
     if (p->Relationship == RelationProcessorCore) {
       const int cls = p->Processor.EfficiencyClass;
       if (cls > best) {

@@ -4821,7 +4821,11 @@ void test_row_split_threads() {
   for (const bool interp : {false, true}) {
     if (interp) test_setenv("STANLI_DISABLE_JIT", "1");
     std::vector<double> first;
-    for (const int tpc : {1, 2, 4, 8}) {
+    // Chains one at a time, so that each may take min(tpc, P-cores)
+    // threads (row_threads); then 4 chains at once at tpc 4, which the gate
+    // shares out between them.
+    const std::pair<int, int> runs[] = {{1, 1}, {2, 1}, {4, 1}, {8, 1}, {4, 4}};
+    for (const auto& [tpc, chain_threads] : runs) {
       stanli_model_opts mo;
       stanli_model_opts_init(&mo);
       mo.threads_per_chain = tpc;
@@ -4829,13 +4833,16 @@ void test_row_split_threads() {
       stanli_model* m = stanli_model_new_with_opts(mir.c_str(), data.c_str(),
                                                    &mo, err, sizeof err);
       const std::string what = std::string(interp ? "interpreter" : "JIT") +
-                               ", threads_per_chain " + std::to_string(tpc);
-      expect_true("row split model builds (" + what + "): " + err, m != nullptr);
+                               ", threads_per_chain " + std::to_string(tpc) +
+                               ", " + std::to_string(chain_threads) +
+                               " chain threads";
+      expect_true("row split model builds (" + what + "): " + err,
+                  m != nullptr);
       if (m == nullptr) break;
       stanli_sample_opts opts;
       stanli_sample_opts_init(&opts);
       opts.chains = 4;
-      opts.num_threads = 4;
+      opts.num_threads = chain_threads;
       opts.warmup = 15;
       opts.samples = 5;
       opts.max_depth = 4;

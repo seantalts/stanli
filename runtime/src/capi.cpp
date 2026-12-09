@@ -199,7 +199,8 @@ struct stanli_model {
   // Whether a chain's team could run anything: a reduce_sum, or a chunked
   // row kernel with threads_per_chain > 1.
   bool wants_team() const {
-    return reduce_sum_count > 0 || (threads_per_chain > 1 && row_chunk_count > 0);
+    return reduce_sum_count > 0 ||
+           (threads_per_chain > 1 && row_chunk_count > 0);
   }
   std::vector<std::string> reduce_sum_fallbacks;
   std::unique_ptr<stanli::Executor> ex;

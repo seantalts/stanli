@@ -140,11 +140,13 @@ int benchmark_main(int argc, char** argv) {
     ~ReportRows() {
       if (!std::getenv("STANLI_BENCH_THREADS")) return;
       const stanli::RowDispatchCounts c = stanli::row_dispatch_counts();
-      std::fprintf(stderr, "bench_grad: row chunks on a team %lld, serial %lld\n",
+      std::fprintf(stderr,
+                   "bench_grad: row chunks on a team %lld, serial %lld\n",
                    (long long)c.team, (long long)c.serial);
     }
   } report_rows;
-  if (const char* t = std::getenv("STANLI_BENCH_THREADS"); t && std::atoi(t) > 1) {
+  if (const char* t = std::getenv("STANLI_BENCH_THREADS");
+      t && std::atoi(t) > 1) {
     team = std::make_unique<stanli::ReduceExecutionContext>(std::atoi(t));
     ex.set_reduce_context(team.get());
   }
