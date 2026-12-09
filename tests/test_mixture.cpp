@@ -669,7 +669,7 @@ static void check_short_log_sum_exp() {
         x[i] = 40 * uniform() - 30;
         c[i] = want[i] = uniform() - 0.5;
       }
-      const double v = stanli::ir::reduce_row_value(op, x, K);
+      const double v = stanli::ir::reduce_row_value(op, 0, 0, x, K);
       double m = x[0];
       for (int i = 1; i < K; ++i) m = x[i] > m ? x[i] : m;
       double s = 0;
