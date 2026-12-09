@@ -635,8 +635,44 @@ static void check_reduce_rows() {
     }
 }
 
+// A short log_sum_exp (up to 8 elements) is the maximum plus the log of the
+// in-order sum of std::exp(x - max), one libm call per element, and its
+// pullback adds t * std::exp(x - y) per element, bit for bit.
+static void check_short_log_sum_exp() {
+  const auto op = stanli::ir::ReduceOp::LogSumExp;
+  uint64_t state = 12345;
+  const auto uniform = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(state >> 11) * 0x1.0p-53;
+  };
+  int value_bits = 0, adj_bits = 0;
+  for (int K = 1; K <= 8; ++K)
+    for (int rep = 0; rep < 4000; ++rep) {
+      double x[8], c[8], want[8];
+      for (int i = 0; i < K; ++i) {
+        x[i] = 40 * uniform() - 30;
+        c[i] = want[i] = uniform() - 0.5;
+      }
+      const double v = stanli::ir::reduce_row_value(op, x, K);
+      double m = x[0];
+      for (int i = 1; i < K; ++i) m = x[i] > m ? x[i] : m;
+      double s = 0;
+      for (int i = 0; i < K; ++i) s += std::exp(x[i] - m);
+      value_bits += v != m + std::log(s);
+      const double t = uniform() - 0.25;
+      stanli::ir::reduce_row_pullback(op, x, K, v, t, c);
+      for (int i = 0; i < K; ++i) {
+        want[i] += t * std::exp(x[i] - v);
+        adj_bits += c[i] != want[i];
+      }
+    }
+  expect_eq("short lse value bits", value_bits, 0);
+  expect_eq("short lse pullback bits", adj_bits, 0);
+}
+
 int main() {
   const int64_t N = 4;
+  check_short_log_sum_exp();
 
   // -- var reference, every shape combination --
   auto lse2 = [](const std::vector<var>& a) {
