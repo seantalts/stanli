@@ -138,7 +138,7 @@ std::vector<Active> pack_callback_arguments(
     const mir::Expr& arg = exprs[i];
     RhsArg binding;
     if (arg.unsized.leaf == mir::UnsizedLeaf::Int) {
-      if (!is_data(i) && !runtime_values) {
+      if (!runtime_values && !is_data(i)) {
         fail("integer callback argument " + std::to_string(i - begin + 1) +
              " is not data");
         continue;
@@ -156,7 +156,7 @@ std::vector<Active> pack_callback_arguments(
         fail("integer callback argument must be known at compile time");
         continue;
       }
-    } else if (is_data(i) && !runtime_values) {
+    } else if (!runtime_values && is_data(i)) {
       std::vector<double> values = get_reals(i, binding);
       if (values.size() >
           static_cast<size_t>(std::numeric_limits<int>::max())) {

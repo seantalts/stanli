@@ -6091,7 +6091,10 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
     const mir::Expr& a = e.args[k];
     args.push_back(expr(a));
     vars.push_back(!args.back().is_int && autodiff(a));
-    if (a.data_only) {
+    // A data actual: a data name, or an expression of the caller's data
+    // formals (`2 * c` where c is one), which literalize_locals rewrites
+    // into data names.
+    if (a.data_only || !autodiff(a)) {
       mir::Expr literal = a;
       if (literalize_locals(&literal))
         formal_exprs.emplace(f.arg_names[k], std::move(literal));

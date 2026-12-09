@@ -45,6 +45,35 @@ functions {
              data array[] int x_i) {
     return integrate_1d(bump, a, b, theta, x_r, x_i, 1e-8);
   }
+  array[] real decay_legacy(real t, array[] real y, array[] real theta,
+                            array[] real x_r, array[] int x_i) {
+    return {-theta[1] * (y[1] - x_r[1]), -theta[1] * (y[2] - x_r[2])};
+  }
+  vector shift_legacy(vector x, vector y, array[] real x_r, array[] int x_i) {
+    return x - y;
+  }
+  // The legacy forms take t0, ts, x_r and x_i as data.
+  real legacy(array[] real y0, data real t0, data array[] real ts,
+              array[] real theta, data array[] real x_r,
+              data array[] int x_i) {
+    return sum(integrate_ode_rk45(decay_legacy, y0, t0, ts, theta, x_r,
+                                  x_i)[size(ts)])
+           + sum(integrate_ode_bdf(decay_legacy, y0, t0, ts, theta, x_r,
+                                   x_i)[1]);
+  }
+  real legacy_algebra(vector guess, vector y, data array[] real x_r,
+                      data array[] int x_i) {
+    return sum(algebra_solver(shift_legacy, guess, y, x_r, x_i));
+  }
+  // A data argument derived from a formal and passed on to another
+  // function.
+  real inner(vector y0, real t0, array[] real ts, real k,
+             vector c) {
+    return sum(ode_rk45(decay, y0, t0, ts, k, c)[size(ts)]);
+  }
+  real outer(vector y0, array[] real ts, real k, vector c) {
+    return inner(y0, 0, ts, k, 2 * c[1:2]);
+  }
 }
 data {
   vector[2] y0;
@@ -63,4 +92,7 @@ model {
   target += daes(c, rep_vector(0, 2), 0, ts, k, c);
   target += algebras(y0, k, c);
   target += quads(0, 1.5, {k}, x_r, x_i);
+  target += legacy(to_array_1d(y0), 0, ts, {k}, to_array_1d(c), x_i);
+  target += legacy_algebra(rep_vector(k, 2), c, x_r, x_i);
+  target += outer(y0, ts, k, c);
 }

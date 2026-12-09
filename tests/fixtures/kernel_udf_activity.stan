@@ -11,6 +11,18 @@ functions {
     total += log_sum_exp(x + v) + sum(append_row(x, v));
     return total;
   }
+  real dens(vector y, real mu, real sigma) {
+    return normal_lpdf(y | mu, sigma) + student_t_lpdf(y | 4, mu, sigma);
+  }
+  void add_lp(vector x, real s, vector v) {
+    vector[3] scaled = x * s;
+    target += dot_product(scaled, v);
+    x ~ normal(v[1], s);
+  }
+  real local_sum(vector x, real s) {
+    vector[3] scaled = x * s;
+    return sum(scaled) + max(scaled) + prod(scaled);
+  }
 }
 data {
   vector[3] x;
@@ -23,4 +35,7 @@ parameters {
 model {
   v ~ lognormal(0, 1);
   target += kernels(x, A, r, 1.5, v);
+  target += dens(x, v[1], 1.5);
+  add_lp(x, 1.5, v);
+  target += local_sum(x, 1.5) * v[2];
 }

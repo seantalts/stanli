@@ -101,9 +101,9 @@ void check_against_annotated() {
   CompiledModel data = compile_fixture("solver_udf_activity_data");
   const std::vector<SolverSite> got = solver_sites(plain.program);
   const std::vector<SolverSite> want = solver_sites(data.program);
-  expect_true("the annotated model has 14 solver sites, got " +
+  expect_true("the annotated model has 18 solver sites, got " +
                   std::to_string(want.size()),
-              want.size() == 14);
+              want.size() == 18);
   expect_true("both models have the same solver sites",
               got.size() == want.size());
   for (size_t k = 0; k < got.size() && k < want.size(); ++k)
@@ -111,20 +111,25 @@ void check_against_annotated() {
                     ", annotated " + describe(want[k]),
                 got[k] == want[k]);
 
-  // Only k is a parameter: each ODE has theta active and data y0, t0 and
-  // ts, so the explicit solvers take their direct paths.
-  expect_true("eight ODE sites with only theta active",
-              count(got, OP_ODE, 0x2) == 8);
+  // Only k is a parameter: each ODE (eight variadic, two legacy, one
+  // through two functions) has theta active and data y0, t0 and ts, so the
+  // explicit solvers take their direct paths.
+  expect_true("eleven ODE sites with only theta active",
+              count(got, OP_ODE, 0x2) == 11);
   expect_true("adjoint ODE with only theta active",
               count(got, OP_ODE_ADJOINT, 0x8) == 1);
   expect_true("two DAE sites with only theta active",
               count(got, OP_DAE, 0x4) == 2);
   expect_true("two algebra sites with an active theta",
               count(got, OP_ALGEBRA_SOLVER, 0x1) == 2);
+  expect_true("legacy algebra site with data parameters",
+              count(got, OP_ALGEBRA_SOLVER, 0x0) == 1);
   expect_true("quadrature with data bounds",
               count(got, OP_QUADRATURE, 0x4) == 1);
+  // The legacy algebra solver always passes y in theta.
   for (const SolverSite& s : got)
-    expect_true("only k travels in theta: " + describe(s), s.theta_len == 1);
+    if (s.opcode != OP_ALGEBRA_SOLVER || s.variant != 0)
+      expect_true("only k travels in theta: " + describe(s), s.theta_len == 1);
 
   Executor a(std::move(plain.program));
   Executor b(std::move(data.program));
@@ -162,6 +167,22 @@ void check_same_program(const std::string& name) {
                 got[k]->opcode == want[k]->opcode &&
                     got[k]->variant == want[k]->variant &&
                     got[k]->adjoint_mask == want[k]->adjoint_mask);
+  // The ops too: a Binary op's law (pow, fmax) follows the operands' types.
+  const auto got_ops = testutil::direct_ops(plain.program);
+  const auto want_ops = testutil::direct_ops(data.program);
+  expect_true(name + ": same number of ops", got_ops.size() == want_ops.size());
+  for (size_t k = 0; k < got_ops.size() && k < want_ops.size(); ++k) {
+    const ir::Op& x = *got_ops[k];
+    const ir::Op& y = *want_ops[k];
+    expect_true(
+        name + " op " + std::to_string(k) + ": kind " +
+            std::to_string((int)x.kind) + " sub " + std::to_string(x.sub) +
+            " law " + std::to_string(x.law) + ", annotated kind " +
+            std::to_string((int)y.kind) + " sub " + std::to_string(y.sub) +
+            " law " + std::to_string(y.law),
+        x.kind == y.kind && x.sub == y.sub && x.law == y.law &&
+            x.flags == y.flags && x.n_in == y.n_in && x.n_out == y.n_out);
+  }
   Executor a(std::move(plain.program));
   Executor b(std::move(data.program));
   const int64_t n = a.n_params();
