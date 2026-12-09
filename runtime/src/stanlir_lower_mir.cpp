@@ -3061,10 +3061,9 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     bool identity = whole;
     for (int64_t j = 0; identity && j < len; ++j)
       if (from[(size_t)j] != len + j) identity = false;
-    // Distinct offsets that write at most half of x: one multi-index Insert
-    // writes the cells, and coalesce_versions lets it update x in place, so
-    // the cost follows the slice, not the container. A larger slice keeps
-    // the gather, which copies x once.
+    // Distinct offsets: one multi-index Insert writes the cells, and
+    // coalesce_versions lets it update x in place, so the cost follows the
+    // slice, not the container.
     bool distinct = true;
     {
       std::vector<int64_t> at = sel.offsets;
@@ -3077,7 +3076,7 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     } else if (whole) {
       for (int32_t& f : from) f -= (int32_t)len;
       y = b_.gather(r, b_.constant_ivec(from));
-    } else if (distinct && 2 * cells <= len) {
+    } else if (distinct) {
       std::vector<int32_t> at;
       at.reserve((size_t)cells);
       for (int64_t k = 0; k < cells; ++k)
@@ -3878,6 +3877,24 @@ std::vector<long> Lowerer::ints_of(const mir::Expr& e) {
 
 Val Lowerer::indexed(const mir::Expr& e) {
   if (e.args.empty()) refuse("malformed index expression");
+  // x[i][j] where x[i] takes array axes with single indices reads what
+  // x[i, j] reads, checking the same indices in the same order with the
+  // same messages (each label depends only on the axis it checks): one
+  // element, not a copy of the row x[i] whose backward scatters its unread
+  // cells' zero adjoints back into x.
+  const mir::Expr& inner = e.args[0];
+  if (inner.kind == mir::Expr::Indexed && !inner.args.empty() &&
+      inner.args.size() - 1 <= (size_t)inner.args[0].unsized.depth &&
+      std::all_of(inner.args.begin() + 1, inner.args.end(),
+                  [](const mir::Expr& ix) {
+                    return ix.kind == mir::Expr::IndexSingle;
+                  })) {
+    mir::Expr merged = inner;
+    merged.args.insert(merged.args.end(), e.args.begin() + 1, e.args.end());
+    merged.unsized = e.unsized;
+    merged.data_only = e.data_only;
+    return indexed(merged);
+  }
   const mir::Expr& base_e = e.args[0];
   // The host evaluates the read only once the region has resolved its
   // indices: an index that reads a local the region assigns (a loop

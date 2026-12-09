@@ -250,6 +250,10 @@ class InterpBackend final : public RunnerBackend {
     interp_.set_print_sink(sink);
   }
 
+  void read_outputs(double* out) const override {
+    interp_.read_results(program_->ad.fwd_fn, out);
+  }
+
   void set_reduce_context(ReduceExecutionContext* context) override {
     interp_.set_reduce_context(context);
   }

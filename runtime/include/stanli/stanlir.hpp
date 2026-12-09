@@ -485,10 +485,11 @@ struct KernelSite {
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
 bool is_table_unary(uint32_t opcode);
 
-// The Reduce op `op` (law 0, aux 0) over x[0, n), and its pullback with
-// result y and seed t into c[0, n): the interpreter's own reduce_value and
-// reduce_pullback, which OP_REDUCE_ROWS applies to each row.
-double reduce_row_value(ReduceOp op, const double* x, int64_t n);
+// The Reduce op `op` with law `law` and aux `aux` over x[0, n), and its
+// pullback with result y and seed t into c[0, n): the interpreter's own
+// reduce_value and reduce_pullback, which OP_REDUCE_ROWS applies to each row.
+double reduce_row_value(ReduceOp op, uint8_t law, uint32_t aux, const double* x,
+                        int64_t n);
 void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
                          double t, double* c);
 
@@ -644,6 +645,10 @@ struct IrFrame {
   KernelState* const* states = nullptr;
   // The Module being run; the message-template callout reads it.
   const void* module = nullptr;
+  // Bit f: function f's generated code has stored the call-invariant
+  // fields of its kernel calls' own contexts in ctxs. Cleared whenever an
+  // address that those fields hold changes.
+  uint64_t ctx_bound = 0;
 };
 
 static_assert(std::is_standard_layout<TapeArena>::value,
@@ -652,6 +657,9 @@ static_assert(std::is_standard_layout<IrFrame>::value,
               "the JIT reads IrFrame by offset");
 
 stanli_jit_frame_offsets make_frame_offsets();
+// The CallKernel and Rng ops of `m`. Each has a KernelCtx of its own in
+// IrFrame::ctxs, after the one per KernelSite, in op order.
+size_t kernel_call_ops(const Module& m);
 
 // ---------------------------------------------------------------------------
 // Construction
@@ -886,7 +894,10 @@ class InterpRunner {
   InterpRunner(const InterpRunner&) = delete;
   InterpRunner& operator=(const InterpRunner&) = delete;
 
-  void set_data(const double* data) { frame_.data = data; }
+  void set_data(const double* data) {
+    if (data != frame_.data) frame_.ctx_bound = 0;
+    frame_.data = data;
+  }
   void set_print_sink(std::string* sink) { frame_.print_sink = sink; }
 
   // LogProb: the Fwd, recording the tape; returns lp.

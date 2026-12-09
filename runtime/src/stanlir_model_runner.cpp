@@ -6,11 +6,27 @@
 #include <stanli/whiten.hpp>
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace stanli {
+
+namespace {
+// The parallel_blas option's scope. A model without the option runs with
+// the thread's default (no Accelerate threads), which no executor call
+// changes, so it skips the thread-local writes.
+class BlasScopeIf {
+ public:
+  explicit BlasScopeIf(bool parallel_blas) {
+    if (parallel_blas) scope_.emplace(true);
+  }
+
+ private:
+  std::optional<ParallelBlasScope> scope_;
+};
+}  // namespace
 
 void ensure_kernels_registered();  // kernel_registry.cpp
 
@@ -80,6 +96,10 @@ double* Executor::slot_data_(int slot) const {
   if (slot == 0) return self->in_.data();
   if (slot < 1 || (size_t)slot > at_.size())
     throw std::out_of_range("no such slot of a whole-model program");
+  if (outs_pending_) {
+    runner_->read_outputs(self->out_.data());
+    outs_pending_ = false;
+  }
   return self->out_.data() + at_[(size_t)slot - 1];
 }
 
@@ -113,8 +133,9 @@ void Executor::run_forward_only() {
 
 void Executor::run_forward_only(EvalState state) {
   reverse_ready_ = false;
-  const ParallelBlasScope parallel_blas(model_->parallel_blas);
+  const BlasScopeIf parallel_blas(model_->parallel_blas);
   runner_->set_reduce_context(state.reduce);
+  outs_pending_ = false;
   if (model_->program->wa_fn != ir::kNone)
     runner_->write_array(params_(), out_.data(), state.wa_rng);
   else
@@ -132,8 +153,9 @@ double Executor::forward() {
   if (model_->forward_only)
     throw std::logic_error("a forward-only program has no log density");
   reverse_ready_ = false;
-  const ParallelBlasScope parallel_blas(model_->parallel_blas);
+  const BlasScopeIf parallel_blas(model_->parallel_blas);
   runner_->set_reduce_context(reduce_context_);
+  outs_pending_ = false;
   lp_ = runner_->forward(params_(), out_.data());
   reverse_ready_ = true;
   return lp_;
@@ -146,10 +168,14 @@ double Executor::gradient(double* grad_out) {
   // forward() and reverse(grad_out, 1) in one call: a failed forward
   // leaves the reverse gate closed, and the sweep consumes it.
   reverse_ready_ = false;
-  const ParallelBlasScope parallel_blas(model_->parallel_blas);
+  const BlasScopeIf parallel_blas(model_->parallel_blas);
   double* grad = grad_out ? grad_out : grad_.data();
+  // The outputs stay in the runner until a slot is read; a failed gradient
+  // leaves out_ as it was.
+  outs_pending_ = false;
   const double lp =
-      runner_->gradient(reduce_context_, params_(), out_.data(), grad);
+      runner_->gradient(reduce_context_, params_(), nullptr, grad);
+  outs_pending_ = true;
   unwhiten_(grad);
   return lp;
 }
@@ -160,7 +186,7 @@ void Executor::reverse(double* grad_out, double seed) {
   if (!reverse_ready_)
     throw std::logic_error("reverse requires a fresh forward");
   reverse_ready_ = false;
-  const ParallelBlasScope parallel_blas(model_->parallel_blas);
+  const BlasScopeIf parallel_blas(model_->parallel_blas);
   double* grad = grad_out ? grad_out : grad_.data();
   runner_->reverse(nullptr, seed, grad);
   unwhiten_(grad);
