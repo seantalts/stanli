@@ -85,13 +85,10 @@ bool separate_values(const StanLirProgram& p) {
 // The functions that a program compiles together. A gradient, a forward, a
 // callback Jacobian and write_array run the main group; forward_values
 // runs the values group when the program has a separate plain function,
-// and the main group otherwise. Each group compiles at the
-// compile_after_runs()-th run of the program. The values group waits
-// longer, for JitPolicy::min_runs runs of the program or one runner's
-// second run, whichever comes first: a sampler runs log_prob<double> once
-// per chain while it initializes, a caller of log_density runs it again
-// and again on one runner, and a standalone function call makes a runner
-// for each call.
+// and the main group otherwise. The main group compiles at the
+// compile_after_runs()-th run of the program; the values group at the
+// JitPolicy::min_runs-th at the earliest, so that sampler chains, which
+// each run log_prob<double> once while they initialize, never compile it.
 enum JitGroup { kMainGroup = 0, kValuesGroup = 1 };
 
 // A group's compiled code, made once at the group's
@@ -108,19 +105,14 @@ struct JitPart {
 struct JitSlot {
   JitPolicy policy;
   uint32_t after[2] = {1, 1};
-  // The run of the values group at which a runner that has run it before
-  // may compile it (see JitGroup).
-  uint32_t values_early = 1;
   JitPart part[2];
 
   // Counts a run of group g and compiles the group at the threshold. A
   // thread that finds another one compiling keeps interpreting.
-  std::shared_ptr<const JitRunner> on_run(const StanLirProgram& p, JitGroup g,
-                                          bool again = false) {
+  std::shared_ptr<const JitRunner> on_run(const StanLirProgram& p, JitGroup g) {
     JitPart& q = part[g];
     if (q.done.load(std::memory_order_acquire)) return q.jit;
-    const int64_t n = q.runs.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n < (int64_t)after[g] && !(again && n >= (int64_t)values_early))
+    if (q.runs.fetch_add(1, std::memory_order_relaxed) + 1 < (int64_t)after[g])
       return nullptr;
     std::unique_lock<std::mutex> lock(q.mu, std::try_to_lock);
     if (!lock.owns_lock()) return nullptr;
@@ -174,7 +166,6 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
     slot->policy.min_ops = 1;
     slot->policy.loop_min_ops = 1;
     slot->after[kMainGroup] = compile_after_runs(program, slot->policy);
-    slot->values_early = slot->after[kMainGroup];
     slot->after[kValuesGroup] =
         slot->policy.mode == JitMode::Auto
             ? std::max(slot->after[kMainGroup], slot->policy.min_runs)
@@ -276,9 +267,7 @@ class InterpBackend final : public RunnerBackend {
   // there is some. Reverse sweeps follow a forward, so only forwards count.
   void on_run(JitGroup g = kMainGroup) {
     if (!slot_ || attached_[g]) return;
-    const bool again = g == kValuesGroup && ++values_runs_ >= 2;
-    if (std::shared_ptr<const JitRunner> code =
-            slot_->on_run(*program_, g, again)) {
+    if (std::shared_ptr<const JitRunner> code = slot_->on_run(*program_, g)) {
       if (g == kMainGroup)
         interp_.set_jit(std::move(code));
       else
@@ -294,8 +283,6 @@ class InterpBackend final : public RunnerBackend {
   std::shared_ptr<JitSlot> slot_;
   JitGroup values_group_;
   bool attached_[2] = {false, false};
-  // This runner's runs of the values group (see JitGroup).
-  uint32_t values_runs_ = 0;
 };
 
 }  // namespace

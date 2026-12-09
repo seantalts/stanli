@@ -1900,9 +1900,10 @@ void test_values_compile_lazily() {
   }
   test_unsetenv("STANLI_JIT_FORCE");
   // Under the default policy, a program with enough work per run compiles
-  // its main group at the first gradient, while the values group waits for
-  // a runner's second run: a sampler evaluates log_prob<double> once per
-  // chain while it initializes.
+  // its main group at the first gradient. Its values group compiles at the
+  // program's JitPolicy::min_runs-th values run: chains that each evaluate
+  // log_prob<double> once never compile it, while a caller of log_density
+  // or of a standalone function interprets min_runs - 1 evaluations once.
   compiles.clear();
   const auto heavy_program = [](bool gradient) {
     auto m = std::make_shared<Module>();
@@ -1918,40 +1919,53 @@ void test_values_compile_lazily() {
     p->ins = {LiveIn{"x", 1, true, true}};
     return p;
   };
-  auto heavy = heavy_program(true);
-  StanLirRunner h(heavy, true);
   const double x = 1.5;
   double gx = 0;
-  h.gradient(nullptr, &x, nullptr, &gx);
-  expect_eq("a heavy gradient compiles at once", (double)compiles.size(), 1.0);
-  // Several runners (chains) that each evaluate the values once, as a
-  // sampler's initialization does, compile nothing; a runner that
-  // evaluates them again compiles them, as a caller of log_density does.
-  StanLirRunner h2(heavy, true), h3(heavy, true);
-  h.forward_values(&x, nullptr);
-  h2.forward_values(&x, nullptr);
-  h3.forward_values(&x, nullptr);
-  expect_eq("values run once per runner do not compile",
-            (double)compiles.size(), 1.0);
-  h2.forward_values(&x, nullptr);
-  expect_eq("values compile at a runner's second run", (double)compiles.size(),
-            2.0);
-  const double v1 = h.forward_values(&x, nullptr);
-  const double v3 = h3.forward_values(&x, nullptr);
-  expect_true("runners share the values code",
-              compiles.size() == 2 && h.engine() == Engine::Native && v1 == v3);
-  // Runners made for one call each (a standalone function call) compile
-  // the values once the program has run them JitPolicy::min_runs times.
-  compiles.clear();
-  auto once = heavy_program(true);
+  const auto values_compiles = [&](const std::function<void()>& run) {
+    compiles.clear();
+    run();
+    return (double)compiles.size();
+  };
   const uint32_t min_runs = JitPolicy{}.min_runs;
-  for (uint32_t k = 1; k < min_runs; ++k)
-    StanLirRunner(once, true).forward_values(&x, nullptr);
-  expect_eq("single-call runners wait for min_runs runs",
-            (double)compiles.size(), 0.0);
-  StanLirRunner(once, true).forward_values(&x, nullptr);
-  expect_eq("single-call runners compile at min_runs runs",
-            (double)compiles.size(), 1.0);
+  // A log_density caller: one runner, called again and again.
+  {
+    auto p = heavy_program(true);
+    StanLirRunner h(p, true);
+    expect_eq("a heavy gradient compiles at once",
+              values_compiles([&] { h.gradient(nullptr, &x, nullptr, &gx); }),
+              1.0);
+    expect_eq("values runs before min_runs interpret", values_compiles([&] {
+                for (uint32_t k = 1; k < min_runs; ++k)
+                  h.forward_values(&x, nullptr);
+              }),
+              0.0);
+    expect_eq("the min_runs-th values run compiles",
+              values_compiles([&] { h.forward_values(&x, nullptr); }), 1.0);
+  }
+  // Four chains that each evaluate the values once.
+  {
+    auto p = heavy_program(true);
+    StanLirRunner c1(p, true), c2(p, true), c3(p, true), c4(p, true);
+    expect_eq("four chains' values runs compile nothing", values_compiles([&] {
+                for (StanLirRunner* c : {&c1, &c2, &c3, &c4})
+                  c->forward_values(&x, nullptr);
+              }),
+              0.0);
+  }
+  // Runners made for one call each (standalone function calls).
+  {
+    auto p = heavy_program(true);
+    expect_eq("single-call runners before min_runs interpret",
+              values_compiles([&] {
+                for (uint32_t k = 1; k < min_runs; ++k)
+                  StanLirRunner(p, true).forward_values(&x, nullptr);
+              }),
+              0.0);
+    expect_eq("the min_runs-th single-call runner compiles",
+              values_compiles(
+                  [&] { StanLirRunner(p, true).forward_values(&x, nullptr); }),
+              1.0);
+  }
   // A program without a gradient runs its plain function alone, and
   // compiles it as before: at the first run when the work is heavy.
   compiles.clear();
