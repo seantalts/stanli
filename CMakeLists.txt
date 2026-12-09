@@ -524,6 +524,11 @@ file(GLOB SUNDIALS_SRC
   ${_sundials}/src/sunnonlinsol/fixedpoint/*.c)
 list(FILTER SUNDIALS_SRC EXCLUDE REGEX "sundials_profiler\\.c$")
 list(FILTER SUNDIALS_SRC EXCLUDE REGEX "/f(nvector|sunmatrix|sunlinsol|sunnonlinsol)")
+# The serial vector again at fixed lengths 1 to 4, with SUNDIALS' own flags
+# (runtime/kernels/fixed_nvector_body.h).
+list(APPEND SUNDIALS_SRC
+  runtime/kernels/fixed_nvector_n1.c runtime/kernels/fixed_nvector_n2.c
+  runtime/kernels/fixed_nvector_n3.c runtime/kernels/fixed_nvector_n4.c)
 add_library(sundials STATIC ${SUNDIALS_SRC})
 target_include_directories(sundials PUBLIC ${_sundials}/include
                            PRIVATE ${_sundials}/src ${_sundials}/src/sundials)
@@ -579,6 +584,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/densities_rest_b.cpp
   runtime/kernels/densities_cdf_a.cpp
   runtime/kernels/densities_cdf_b.cpp
+  runtime/kernels/stdlib_densities.cpp
   runtime/kernels/probability_fns.cpp
   runtime/kernels/legacy_fns.cpp
   runtime/kernels/matrix_fns.cpp
@@ -591,6 +597,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/algebra.cpp
   runtime/kernels/quadrature.cpp
   runtime/kernels/ode.cpp
+  runtime/kernels/fixed_nvector.cpp
   runtime/kernels/dae.cpp
   runtime/kernels/ode_adjoint.cpp
   runtime/src/higher_order_eval.cpp
@@ -1762,7 +1769,7 @@ set(STANLI_TESTS
   test_native_matrix_pullbacks test_gp_cross
   test_dlm_obs
   test_data test_e2e test_sampling
-  test_ode_prog test_mir_program_conformance
+  test_ode_prog test_mir_program_conformance test_fixed_nvector
   test_structured_checks
   test_mir_unary_fallback test_mir_binary_fallback test_mir_reduction_fallback
   test_fast_math test_pass_dump
@@ -1785,6 +1792,7 @@ foreach(STANLI_TEST IN LISTS STANLI_TESTS)
 endforeach()
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 stanli_add_test(test_micro)
+stanli_add_test(test_stdlib_density OPTIMIZED)
 if(STANLI_STAN_DENSITY_ORACLE)
   stanli_add_test(test_density_fused OPTIMIZED)
   # CI selects the tests of an oracle build by label (ctest -L).
@@ -2294,6 +2302,12 @@ if(Python3_Interpreter_FOUND)
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
   endif()
+  # The committed C++ of the standard-library densities (runtime/stdlib/gen)
+  # is what this build's pipeline emits from runtime/stdlib/*.stan.
+  add_test(NAME test_stdlib_generated
+           COMMAND ${Python3_EXECUTABLE} tools/stdlib_emit/gen_stdlib.py
+                   ${CMAKE_BINARY_DIR} --check
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_check_interp
            COMMAND ${Python3_EXECUTABLE} tests/test_check_interp.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
