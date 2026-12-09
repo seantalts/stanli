@@ -1083,7 +1083,7 @@ fn build(
         // A function's own target compensation (kCompensated TargetAdds) is
         // added to lp when it returns, and lp_comp gets back its caller's
         // value; a failure zeroes it, as the interpreter does.
-        let whole = matches!(body, FnBody::Whole);
+        let whole = matches!(body, FnBody::Whole) && folds_target(m, f.body, 0);
         let outer_comp = l.b.declare_var(F64);
         if whole {
             let (lp_at, comp_at) = (l.o.lp as i32, l.o.lp_comp as i32);
@@ -1610,6 +1610,14 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
                 for k in 0..o.n_out as usize {
                     self.touch(self.m.output(&o, k), in_loop, pin);
                 }
+                // A scalar cell's compensation lives where the cell does.
+                if in_loop {
+                    for (_, len, comp) in fold_targets(self.m, self.f, &o) {
+                        if len == 1 {
+                            self.loop_slots.insert((Sp::Adj, comp));
+                        }
+                    }
+                }
                 let looping = in_loop
                     || ((o.kind == op::FOR || o.kind == op::WHILE) && light_loop(self.m, &o));
                 for k in 0..o.n_regions as usize {
@@ -1644,6 +1652,59 @@ fn plan(m: &Module, f: &crate::slr1::Func, multi_vals: Vec<(i64, i64)>, light: b
         })
         .collect();
     Promo { slots, multi_vals }
+}
+
+/// The cells that kCompensated op `o` of function `f` adds to and that have
+/// a compensation cell, as (start, length, compensation start) in `adj`.
+fn fold_targets(m: &Module, f: &crate::slr1::Func, o: &Op) -> Vec<(i64, i64, i64)> {
+    if o.flags & K_COMPENSATED == 0 || f.comp_cell.is_empty() {
+        return Vec::new();
+    }
+    let dsts: Vec<usize> = match o.kind {
+        op::ADJ_ACCUM => match o.sub {
+            adj::ASSIGN => vec![],
+            adj::BINARY_RULE => (0..2).filter(|k| (o.aux >> (16 + k)) & 1 != 0).collect(),
+            adj::TERNARY_RULE => (0..3).filter(|k| (o.aux >> (16 + k)) & 1 != 0).collect(),
+            adj::DOT_RULE => (0..2).filter(|k| (o.law >> k) & 1 != 0).collect(),
+            _ => vec![0],
+        },
+        op::CALL_KERNEL => (0..o.law as usize).collect(),
+        _ => vec![],
+    };
+    let mut out = Vec::new();
+    for k in dsts.into_iter().filter(|&k| k < o.n_in as usize) {
+        let v = m.input(o, k);
+        let cell = f.val_to_adj_cell.get(v as usize).copied().unwrap_or(NONE);
+        let comp = f.comp_cell.get(cell as usize).copied().unwrap_or(NONE);
+        if cell == NONE || comp == NONE {
+            continue;
+        }
+        let (Some(&a), Some(&b)) = (
+            f.adj_cell_offset.get(cell as usize),
+            f.adj_cell_offset.get(comp as usize),
+        ) else {
+            continue;
+        };
+        let t = (a, m.ty(v).len, b);
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Whether region `r` (or a nested one) has a kCompensated TargetAdd: only
+/// then does the function keep its own lp_comp (see `build`); without one,
+/// adding a zero lp_comp at the return would change nothing.
+fn folds_target(m: &Module, r: u32, depth: u32) -> bool {
+    if r as usize >= m.regions.len() || depth >= MAX_DEPTH {
+        return false;
+    }
+    m.regions[r as usize].ops.iter().any(|&oi| {
+        let o = m.ops[oi as usize];
+        (o.kind == op::TARGET_ADD && o.flags & K_COMPENSATED != 0)
+            || (0..o.n_regions as usize).any(|k| folds_target(m, m.region_of(&o, k), depth + 1))
+    })
 }
 
 /// Scalar `vals` slots that region `r` writes: its arguments, its ops'
@@ -2328,49 +2389,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         })
     }
     /// The cells that kCompensated op `o` adds to and that have a
-    /// compensation cell, as (start, length, compensation start) in `adj`.
+    /// compensation cell (`fold_targets`).
     fn fold_targets(&self, o: &Op) -> Vec<(i64, i64, i64)> {
-        if o.flags & K_COMPENSATED == 0 || self.f.comp_cell.is_empty() {
-            return Vec::new();
-        }
-        let dsts: Vec<usize> = match o.kind {
-            op::ADJ_ACCUM => match o.sub {
-                adj::ASSIGN => vec![],
-                adj::BINARY_RULE => (0..2).filter(|k| (o.aux >> (16 + k)) & 1 != 0).collect(),
-                adj::TERNARY_RULE => (0..3).filter(|k| (o.aux >> (16 + k)) & 1 != 0).collect(),
-                adj::DOT_RULE => (0..2).filter(|k| (o.law >> k) & 1 != 0).collect(),
-                _ => vec![0],
-            },
-            op::CALL_KERNEL => (0..o.law as usize).collect(),
-            _ => vec![],
-        };
-        let mut out = Vec::new();
-        for k in dsts {
-            if k >= o.n_in as usize {
-                continue;
-            }
-            let v = self.m.input(o, k);
-            let Some(&cell) = self.f.val_to_adj_cell.get(v as usize) else {
-                continue;
-            };
-            let Some(&comp) = self.f.comp_cell.get(cell as usize) else {
-                continue;
-            };
-            if cell == NONE || comp == NONE {
-                continue;
-            }
-            let (Some(&a), Some(&b)) = (
-                self.f.adj_cell_offset.get(cell as usize),
-                self.f.adj_cell_offset.get(comp as usize),
-            ) else {
-                continue;
-            };
-            let t = (a, self.len(v), b);
-            if !out.contains(&t) {
-                out.push(t);
-            }
-        }
-        out
+        fold_targets(self.m, self.f, o)
     }
     fn unmark(&mut self, slot: i64) {
         self.marks.remove(&slot);
