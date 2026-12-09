@@ -469,9 +469,6 @@ ULP_LEDGER_SCHEMA = 4
 # The bound in scaled ULP that a true value allows when its entry's own
 # bound is smaller.
 DEFAULT_ULP_BOUND = 10
-# A replay that measures no more than this fraction of a ledger bound says
-# that the bound can be tightened.
-ULP_TIGHTEN_FRACTION = 0.5
 
 
 def scaled_ulp(a, b, scale):
@@ -799,22 +796,6 @@ def load_ulp_ledger(path=ULP_LEDGER_PATH):
     if problems:
         raise SystemExit(f"{path}: " + "; ".join(problems[:5]))
     return ledger
-
-
-def truth_notes(model, truth, truth_measured):
-    """Notes for true-value entries whose bound is over the default and
-    that this replay beats by a wide margin."""
-    notes = []
-    for label, entry in sorted((truth or {}).items()):
-        got = (truth_measured or {}).get(label)
-        if got is not None and entry["bound"] > DEFAULT_ULP_BOUND \
-                and got <= entry["bound"] * ULP_TIGHTEN_FRACTION:
-            notes.append(f"TRUE VALUE {model} {label}: measured {got:.1f} "
-                         f"from the true value, recorded bound "
-                         f"{entry['bound']}; rerun tools/hp/ledger_accuracy.py "
-                         f"--write-true-values on {entry['platform']} to "
-                         f"lower it")
-    return notes
 
 
 def run_check(cmd, timeout=None):
@@ -1566,8 +1547,6 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
     if failures:
         return (model, gate_status(failures), worst, worst_ulp, total,
                 gate_detail(failures), notes)
-    if truth:
-        notes += truth_notes(model, truth, truth_measured)
     return (model, "OK", worst, worst_ulp, total, "", notes)
 
 

@@ -769,17 +769,6 @@ class TrueValueLedgerTest(unittest.TestCase):
         self.assertEqual(ledger["schema"], 4)
         self.assertTrue(verify_refs.truth_section(ledger, "main"))
 
-    def test_a_wide_margin_from_the_true_value_is_reported(self):
-        truth = {"lp": true_entry("lp", {"lp": (-3.5, 3.5)}, 30),
-                 "grad[1]": true_entry("grad[1]", {"grad[1]": (1.0, 1.0)}, 8)}
-        notes = verify_refs.truth_notes("m", truth,
-                                        {"lp": 15.0, "grad[1]": 0.0})
-        self.assertEqual(len(notes), 1)
-        self.assertIn("TRUE VALUE m lp: measured 15.0 from the true value, "
-                      "recorded bound 30", notes[0])
-        self.assertIn("ledger_accuracy.py --write-true-values", notes[0])
-
-
 class PlatformTruthBoundTest(unittest.TestCase):
     """A true value may have a larger bound on a platform whose libm puts
     stanli farther from it, written from replay logs."""

@@ -187,6 +187,16 @@ class LedgerTrueValues(unittest.TestCase):
         _, why = self.entry("grad[2]", ["grad[2]"], h=h)
         self.assertEqual(why, "grad[2] at point 0: directional derivatives only")
 
+    def test_a_refresh_never_raises_a_bound(self):
+        # stanli is 1 ULP of 2 from the true value at both points.
+        entry, why = self.entry("grad[2]", ["grad[2]"], bound=1)
+        self.assertIsNone(why)
+        self.assertEqual(entry["bound"], 1)
+        entry, why = self.entry("grad[2]", ["grad[2]"], bound=0)
+        self.assertIsNone(entry)
+        self.assertEqual(why, "stanli is 1 scaled ULP from the true value at some "
+                              "point, more than the entry's bound of 0")
+
     def test_stanli_farther_than_cmdstan_is_not_refreshed(self):
         # stanli 40 ULP of 2 from the true value, CmdStan 30.
         got = {p: row[:2] + [2.0 + 70 * math.ulp(2.0)] + row[3:]

@@ -250,10 +250,11 @@ Refreshes the existing entries of the ledger's `true_values`, which the
 corpus replay checks stanli against
 ([TESTING.md](../../TESTING.md#true-values)). Each entry keeps the values
 that it lists. They get their 80-digit values from `HP_DIR` again, and the
-bound becomes the largest distance of stanli from them over the points. An
-entry that cannot be refreshed keeps what it had, and the run prints why:
-no 80-digit run, directional derivatives only, a point that CmdStan
-rejects, or stanli more than 5 ULP farther from a true value than CmdStan.
+bound becomes the largest distance of stanli from them over the points. A
+refresh never raises a bound. An entry that cannot be refreshed keeps what
+it had, and the run prints why: no 80-digit run, directional derivatives
+only, a point that CmdStan rejects, stanli farther from a true value than
+the old bound, or stanli more than 5 ULP farther from it than CmdStan.
 `--only` limits the run to some models. A refreshed entry keeps its
 `platform_bounds`, which `tools/verify_refs.py --truth-bounds-from` writes
 from replay logs of other platforms. The tool adds no entries.

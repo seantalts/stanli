@@ -21,7 +21,8 @@ CmdStan.
 --write-true-values refreshes the existing true values of the main corpus
 (TESTING.md, "True values") from HP_DIR: each entry keeps the values that it
 lists, gets their 80-digit values again, and a bound that is the largest
-distance of stanli from them over the points. It keeps the bounds that
+distance of stanli from them over the points. A refresh never raises a
+bound. It keeps the bounds that
 other platforms measured (platform_bounds). An entry that cannot be
 refreshed keeps what it had, and the run prints why. It adds no entries.
 
@@ -184,8 +185,9 @@ def truth_entry(model, label, old, h, ref, got):
 
     The entry keeps the values that `old` lists at each point. Each gets its
     80-digit value and scale from h again, and the bound is the largest
-    distance of stanli from them. An entry where stanli is more than 5
-    scaled ULP farther from a true value than CmdStan is not refreshed.
+    distance of stanli from them. A refresh never raises a bound: an entry
+    where stanli is farther from a true value than the old bound, or more
+    than 5 scaled ULP farther from it than CmdStan, is not refreshed.
     """
     excluded = no_true_value(model, label)
     if excluded is not None:
@@ -217,7 +219,11 @@ def truth_entry(model, label, old, h, ref, got):
         if ds > dc + 5.0:
             return None, ("stanli is worse than CmdStan at point %d (%s: stanli %.1f vs "
                           "CmdStan %.1f scaled ULP from truth)" % (p, n, ds, dc))
-    entry = {"bound": math.ceil(max(d[0] for d in dist.values())),
+    bound = math.ceil(max(d[0] for d in dist.values()))
+    if bound > old["bound"]:
+        return None, ("stanli is %d scaled ULP from the true value at some point, more "
+                      "than the entry's bound of %d" % (bound, old["bound"]))
+    entry = {"bound": bound,
              "method": old["method"], "platform": v.native_platform(), "points": points}
     # Bounds that a replay on another platform measured
     # (verify_refs.py --truth-bounds-from) stay with the entry.

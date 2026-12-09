@@ -81,8 +81,9 @@ calibration over the corpus is in
 [`tools/hp/README.md`](tools/hp/README.md) quote from that calibration was
 measured against CmdStan, on MIR that `deps/stanc3/stanc` compiled from stanc3
 `1083383`. `deps/pins.env` pins `6909f36`. No stanli arm was built or scored
-for it: that needs a build against the pinned `6909f36`, and until one has
-been scored, the shipped build has not been checked against the default gate.
+for that calibration: that needs a build against the pinned `6909f36`. The
+replay checks the shipped build against the default gate only on the values
+that the ledger stores true values for.
 
 Why `kappa_max = 2^19`: `k * u * kappa_max` is 1.16e-9, close to the 1e-9
 that the corpus benchmark ([`tools/numerical_gates.py`](tools/numerical_gates.py))
@@ -323,7 +324,8 @@ at least 10 ULP of the true value.**
 - <!--gen:testing_truth_entries-->455<!--/gen--> entries of <!--gen:testing_truth_models-->89<!--/gen--> models store true
   values. The bounds of <!--gen:testing_truth_over-->15<!--/gen--> of them are over 10.
 - `tools/hp/ledger_accuracy.py --write-true-values` refreshes the existing
-  entries ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)). It adds none.
+  entries ([`tools/hp`](tools/hp/README.md#the-ulp-ledger)). It never raises
+  a bound, and it adds no entries.
 
 <a id="the-ulp-gate"></a>
 
