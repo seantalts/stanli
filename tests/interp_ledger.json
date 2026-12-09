@@ -483,6 +483,9 @@
  {
   "cause": "solver tolerance: the ODE, DAE and algebra solvers on doubles and on vars differ by about their tolerance",
   "models": [
+   "fixtures/solver_udf_activity",
+   "fixtures/solver_udf_activity_data",
+   "fixtures/solver_udf_activity_mixed",
    "fixtures/zero_size_kernels"
   ],
   "state": "solver_disagree"
