@@ -123,19 +123,22 @@ bool solver_callback_has_effect(uint16_t opcode, const void* udata);
 
 // Backend-neutral classification and packing of retained callback arguments.
 // A backend supplies only value acquisition and receives the RhsArg/x_r
-// ordering and validation that the callback compiler expects.
-template <typename Active, typename GetActive, typename GetReals,
-          typename GetInts, typename Fail>
+// ordering and validation that the callback compiler expects. `is_data(i)`
+// says whether argument i is data at the call, so that its values are
+// constants of the callback.
+template <typename Active, typename IsData, typename GetActive,
+          typename GetReals, typename GetInts, typename Fail>
 std::vector<Active> pack_callback_arguments(
     RetainedCallback& retained, const std::vector<mir::Expr>& exprs,
-    size_t begin, size_t end, GetActive&& get_active, GetReals&& get_reals,
-    GetInts&& get_ints, Fail&& fail, bool runtime_values = false) {
+    size_t begin, size_t end, IsData&& is_data, GetActive&& get_active,
+    GetReals&& get_reals, GetInts&& get_ints, Fail&& fail,
+    bool runtime_values = false) {
   std::vector<Active> active;
   for (size_t i = begin; i < end; ++i) {
     const mir::Expr& arg = exprs[i];
     RhsArg binding;
     if (arg.unsized.leaf == mir::UnsizedLeaf::Int) {
-      if (!arg.data_only && !runtime_values) {
+      if (!is_data(i) && !runtime_values) {
         fail("integer callback argument " + std::to_string(i - begin + 1) +
              " is not data");
         continue;
@@ -153,7 +156,7 @@ std::vector<Active> pack_callback_arguments(
         fail("integer callback argument must be known at compile time");
         continue;
       }
-    } else if (arg.data_only && !runtime_values) {
+    } else if (is_data(i) && !runtime_values) {
       std::vector<double> values = get_reals(i, binding);
       if (values.size() >
           static_cast<size_t>(std::numeric_limits<int>::max())) {

@@ -6546,6 +6546,7 @@ class LowererCalls final : public RegionCalls {
   RegionValue value(const mir::Expr& e) override {
     return region_value(L_.expr(e));
   }
+  bool autodiff(const mir::Expr& e) override { return L_.autodiff(e); }
   ValueId materialize(const RegionValue& v) override {
     return L_.materialize(from_region(v));
   }

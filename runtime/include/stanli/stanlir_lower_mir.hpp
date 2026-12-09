@@ -158,6 +158,11 @@ class RegionCalls {
   virtual ~RegionCalls() = default;
   // Lowers an argument of the call in the region.
   virtual RegionValue value(const mir::Expr& e) = 0;
+  // Whether CmdStan instantiates the argument as a var here
+  // (mir::instantiated_autodiff). Inside an inlined function a formal has
+  // the type of the call's actual argument, so a formal that receives data,
+  // transformed data or a literal is data, whatever its declaration.
+  virtual bool autodiff(const mir::Expr& e) = 0;
   // The value as a StanLIR value; a known one becomes a constant.
   virtual ValueId materialize(const RegionValue& v) = 0;
   virtual Builder& builder() = 0;
