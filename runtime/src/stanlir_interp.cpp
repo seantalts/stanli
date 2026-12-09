@@ -9,6 +9,7 @@
 #include <stanli/stanlir_jit_runner.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <cstddef>
@@ -2087,9 +2088,22 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
         throw std::logic_error(
             "StanLIR: a reverse sweep needs a successful forward first");
       // The sweep reads and writes no cell outside jac_zero_, so this is
-      // the sweep from an all-zero array.
-      for (const AdjRange& z : jac_zero_)
-        zero_values(adj + z.begin, (size_t)(z.end - z.begin));
+      // the sweep from an all-zero array. A callback's array is often a few
+      // dozen cells, where stores cost less than a call to memset; the
+      // compiler fence (no instruction) keeps the compiler from turning
+      // the loop into one.
+      for (const AdjRange& z : jac_zero_) {
+        double* d = adj + z.begin;
+        const int64_t n = z.end - z.begin;
+        if (n > 64) {
+          std::memset(d, 0, (size_t)n * sizeof(double));
+          continue;
+        }
+        for (int64_t k = 0; k < n; ++k) {
+          d[k] = 0.0;
+          std::atomic_signal_fence(std::memory_order_seq_cst);
+        }
+      }
       if (frame_.multi_sweep)
         frame_.tape.rewind_cursors();
       else
