@@ -829,7 +829,8 @@ CHEAP_PULLBACK = {0, 1, 2, 9, 10}  # and Exp, Log: a multiply or divide
 def lanes_ok(st):
     """Whether a statement is arithmetic that vectorizes across lanes (no
     libm call of a scalar special function)."""
-    if "table_" in st:
+    # A table row calls libm, except Inv's, which is arithmetic.
+    if re.search(r'table_(value|pullback)_of<(?!OP_INV>)', st):
         return False
     for op in re.findall(r'unary_value_of<\(ir::UnaryOp\)(\d+)>', st):
         if int(op) not in CHEAP_VALUE:

@@ -922,6 +922,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v14, gb[2][i]);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v16 = 0.0;
         if constexpr (kGrad) v16 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9[i]);
@@ -982,6 +983,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v14, gb[2][i]);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v16 = 0.0;
         if constexpr (kGrad) v16 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, v9[i]);
@@ -1041,6 +1043,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], pre[0], v14, gb[2][i]);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v16 = 0.0;
         if constexpr (kGrad) v16 = ir::binary_value_of<(ir::BinaryOp)2>(1.0, pre[1]);
@@ -1135,6 +1138,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[2][i], v7[i], v11, gb[2][i]);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v12 = 0.0;
         if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(a9[i], v7[i]);
@@ -1187,6 +1191,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[2][i], pre[0], v11, gb[2][i]);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v12 = 0.0;
         if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(a9[i], pre[0]);
@@ -1260,6 +1265,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v21, gb[1][i], sink);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v18 = 0.0;
         [[maybe_unused]] double v20 = 0.0;
@@ -1332,6 +1338,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v8, v21, gb[1][i], sink);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v18 = 0.0;
         [[maybe_unused]] double v20 = 0.0;
@@ -1405,6 +1412,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, pre[0], v21, gb[1][i], sink);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v18 = 0.0;
         [[maybe_unused]] double v20 = 0.0;
@@ -1460,6 +1468,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)0>(0u, xb[2][i], v7[i], v11, gb[2][i]);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v12 = 0.0;
         if constexpr (kGrad) v12 = ir::binary_value_of<(ir::BinaryOp)2>(a9[i], v7[i]);
@@ -1597,6 +1606,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v8[i], v21, gb[1][i], sink);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v18 = 0.0;
         [[maybe_unused]] double v20 = 0.0;
@@ -1729,6 +1739,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, pre[0], v21, gb[1][i], sink);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v18 = 0.0;
         [[maybe_unused]] double v20 = 0.0;
@@ -1812,6 +1823,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v22, gb[2][i]);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v21 = 0.0;
         [[maybe_unused]] double v24 = 0.0;
@@ -1896,6 +1908,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v22, gb[2][i]);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v21 = 0.0;
         [[maybe_unused]] double v24 = 0.0;
@@ -1981,6 +1994,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::unary_pullback_of<(ir::UnaryOp)2>(0u, xb[2][i], v7[i], v22, gb[2][i]);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v21 = 0.0;
         [[maybe_unused]] double v24 = 0.0;
@@ -2069,6 +2083,7 @@ struct inv_gamma_lpdf_family {
       if constexpr (kGrad) ir::binary_pullback_of<(ir::BinaryOp)0>(0, xb[1][i], 0x1.0000000000000p+0, v10[i], v25, gb[1][i], sink);
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v21 = 0.0;
         [[maybe_unused]] double v24 = 0.0;
@@ -2224,6 +2239,7 @@ struct inv_gamma_lpdf_family {
       lpb[i] = v21;
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v24 = 0.0;
         if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)2>(a21[i], v18[i]);
@@ -2336,6 +2352,7 @@ struct inv_gamma_lpdf_family {
       lpb[i] = v21;
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v24 = 0.0;
         if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)2>(a21[i], v18[i]);
@@ -2448,6 +2465,7 @@ struct inv_gamma_lpdf_family {
       lpb[i] = v21;
     }
     if (act & 1u) {
+      STANLI_LANES
       for (int i = 0; i < nb; ++i) {
         [[maybe_unused]] double v24 = 0.0;
         if constexpr (kGrad) v24 = ir::binary_value_of<(ir::BinaryOp)2>(a21[i], pre[1]);
