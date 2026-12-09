@@ -101,7 +101,13 @@ int linux_performance_cores() {
 }
 #endif
 
-#ifdef _WIN32
+// GetLogicalProcessorInformationEx needs Windows 7 headers; an older target
+// falls back to hardware_concurrency.
+#if defined(_WIN32) && defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0601
+#define STANLI_WIN_CORES 1
+#endif
+
+#ifdef STANLI_WIN_CORES
 // Physical cores of the highest efficiency class (performance cores on a
 // hybrid CPU, every core otherwise).
 int windows_performance_cores() {
@@ -148,7 +154,7 @@ int performance_cores() {
 #ifdef __linux__
     return linux_performance_cores();
 #endif
-#ifdef _WIN32
+#ifdef STANLI_WIN_CORES
     if (const int w = windows_performance_cores(); w > 0) return w;
 #endif
     const unsigned hc = std::thread::hardware_concurrency();
