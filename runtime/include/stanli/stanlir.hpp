@@ -889,7 +889,10 @@ class InterpRunner {
   // bits. `code` must have been compiled from this runner's module; null
   // goes back to the interpreter.
   void set_jit(std::shared_ptr<const JitRunner> code);
-  const JitRunner* jit() const { return jit_.get(); }
+  // Runs the plain function (forward_double) through `code`, which was
+  // compiled for it alone, instead of set_jit's code.
+  void set_values_jit(std::shared_ptr<const JitRunner> code);
+  const JitRunner* jit() const { return jit_ ? jit_.get() : values_jit_.get(); }
   int64_t n_params() const;
   int64_t n_results() const;
 
@@ -930,6 +933,7 @@ class InterpRunner {
   EvalState eval_;
   IrFrame frame_;
   std::shared_ptr<const JitRunner> jit_;
+  std::shared_ptr<const JitRunner> values_jit_;
   // jit_'s entries for the AD pair, which callback_jacobian calls directly;
   // empty without native code for both functions.
   JitDirect direct_;

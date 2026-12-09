@@ -4,10 +4,13 @@
 // form and against central finite differences of the values-only function.
 // The callback cases compare their values bit for bit with Stan Math's
 // double overloads and their Jacobians with the analytic ones.
+#include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -1528,6 +1531,128 @@ void test_direct_and_mask() {
 
 // --- the runner seam
 
+// A gradient compiles the AD pair alone: the values-only function compiles
+// at its own first run, so a sampler that never calls it never pays for it.
+// Both give the interpreter's bits.
+void test_values_compile_lazily() {
+  if (!jit_available()) return;
+  test_setenv("STANLI_JIT_FORCE", "1");
+  test_setenv("STANLI_JIT_STATS", "1");
+  std::vector<std::string> compiles;
+  set_diagnostic_sink([&](const char* text, std::size_t len) {
+    const std::string line(text, len);
+    if (line.find(" compiled ops=") != std::string::npos)
+      compiles.push_back(line);
+  });
+  const auto prog = dot_program(true, 0x1);
+  const auto plain = dot_program(true, 0x1);
+  StanLirRunner jit(prog, true), interp(plain, false);
+  const double in[3] = {0.5, -1.25, 2.0};
+  const double seed = 1;
+  double d_jit = 0, d_interp = 0, g_jit[3], g_interp[3];
+  jit.forward(in, &d_jit);
+  jit.reverse(&seed, 0.0, g_jit);
+  interp.forward(in, &d_interp);
+  interp.reverse(&seed, 0.0, g_interp);
+  expect_eq("the gradient compiles once", (double)compiles.size(), 1.0);
+  expect_true("the gradient runs generated code",
+              jit.engine() == Engine::Native);
+  expect_true("gradient same bits",
+              d_jit == d_interp && g_jit[0] == g_interp[0] &&
+                  g_jit[1] == g_interp[1] && g_jit[2] == g_interp[2]);
+  double v_jit = 0, v_interp = 0;
+  jit.forward_values(in, &v_jit);
+  interp.forward_values(in, &v_interp);
+  expect_eq("the values function compiles at its first run",
+            (double)compiles.size(), 2.0);
+  expect_true("values same bits", v_jit == v_interp);
+  jit.forward_values(in, &v_jit);
+  jit.forward(in, &d_jit);
+  expect_eq("each compiles once", (double)compiles.size(), 2.0);
+  // A solver calls a callback's values and its Jacobian alike: one compile.
+  {
+    compiles.clear();
+    const FunDef f = oscillator();
+    const FunMap funs{{"osc", &f}};
+    std::vector<CallbackArg> args(1);
+    args[0].is_param = true;
+    args[0].len = 1;
+    const LowerResult cb = compile_ode_callback(f, funs, 2, args);
+    expect_true("oscillator lowers", cb.ok);
+    if (cb.ok) {
+      StanLirRunner r(cb.program, true);
+      const double in[3] = {0.25, -0.5, 1.5};
+      double out[2], jac[6];
+      r.forward_values(in, out);
+      r.callback_jacobian(in, out, jac);
+      expect_eq("a callback compiles one group", (double)compiles.size(), 1.0);
+    }
+  }
+  test_unsetenv("STANLI_JIT_FORCE");
+  // Under the default policy, a program with enough work per run compiles
+  // its main group at the first gradient, while the values group waits for
+  // a runner's second run: a sampler evaluates log_prob<double> once per
+  // chain while it initializes.
+  compiles.clear();
+  const auto heavy_program = [](bool gradient) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId y = b.param(Type::scalar());
+    const ValueId c = b.constant(0.999);
+    for (int k = 0; k < 2 * (int)kJitEagerWork; ++k)
+      y = b.binary(BinaryOp::Mul, y, c);
+    b.target_add(y);
+    b.set_results({});
+    auto p = make_program(m, fn, gradient, false);
+    p->ins = {LiveIn{"x", 1, true, true}};
+    return p;
+  };
+  auto heavy = heavy_program(true);
+  StanLirRunner h(heavy, true);
+  const double x = 1.5;
+  double gx = 0;
+  h.gradient(nullptr, &x, nullptr, &gx);
+  expect_eq("a heavy gradient compiles at once", (double)compiles.size(), 1.0);
+  // Several runners (chains) that each evaluate the values once, as a
+  // sampler's initialization does, compile nothing; a runner that
+  // evaluates them again compiles them, as a caller of log_density does.
+  StanLirRunner h2(heavy, true), h3(heavy, true);
+  h.forward_values(&x, nullptr);
+  h2.forward_values(&x, nullptr);
+  h3.forward_values(&x, nullptr);
+  expect_eq("values run once per runner do not compile",
+            (double)compiles.size(), 1.0);
+  h2.forward_values(&x, nullptr);
+  expect_eq("values compile at a runner's second run", (double)compiles.size(),
+            2.0);
+  const double v1 = h.forward_values(&x, nullptr);
+  const double v3 = h3.forward_values(&x, nullptr);
+  expect_true("runners share the values code",
+              compiles.size() == 2 && h.engine() == Engine::Native && v1 == v3);
+  // Runners made for one call each (a standalone function call) compile
+  // the values once the program has run them JitPolicy::min_runs times.
+  compiles.clear();
+  auto once = heavy_program(true);
+  const uint32_t min_runs = JitPolicy{}.min_runs;
+  for (uint32_t k = 1; k < min_runs; ++k)
+    StanLirRunner(once, true).forward_values(&x, nullptr);
+  expect_eq("single-call runners wait for min_runs runs",
+            (double)compiles.size(), 0.0);
+  StanLirRunner(once, true).forward_values(&x, nullptr);
+  expect_eq("single-call runners compile at min_runs runs",
+            (double)compiles.size(), 1.0);
+  // A program without a gradient runs its plain function alone, and
+  // compiles it as before: at the first run when the work is heavy.
+  compiles.clear();
+  StanLirRunner v(heavy_program(false), true);
+  v.forward_values(&x, nullptr);
+  expect_eq("a heavy values-only program compiles at once",
+            (double)compiles.size(), 1.0);
+  set_diagnostic_sink(nullptr);
+  test_unsetenv("STANLI_JIT_STATS");
+}
+
 void test_reentrant_runners() {
   // Two activations of one program interleave without sharing a frame, and
   // an exception in one leaves the other's tape intact.
@@ -1664,6 +1789,7 @@ int main() {
       {"callback_parity", test_callback_parity},
       {"direct_and_mask", test_direct_and_mask},
       {"reentrant_runners", test_reentrant_runners},
+      {"values_compile_lazily", test_values_compile_lazily},
       {"kernel_call", test_kernel_call},
   };
   for (const auto& c : cases) {

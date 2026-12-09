@@ -1950,6 +1950,11 @@ void InterpRunner::set_jit(std::shared_ptr<const JitRunner> code) {
   }
 }
 
+void InterpRunner::set_values_jit(std::shared_ptr<const JitRunner> code) {
+  values_jit_ = std::move(code);
+  if (values_jit_) JitRunner::bind_sites(m_, frame_);
+}
+
 void InterpRunner::throw_failure() {
   frame_.reverse_ready = false;
   std::exception_ptr e = frame_.exception;
@@ -1967,8 +1972,10 @@ void InterpRunner::run_or_throw(uint32_t fn) {
     skips.n = prefill_->skip.size();
     skips.data = prefill_->data;
   }
+  const JitRunner* code =
+      values_jit_ && fn == lp_fn_ ? values_jit_.get() : jit_.get();
   const int32_t status =
-      jit_ ? jit_->run(m_, fn, frame_) : interpret_with(m_, fn, frame_, skips);
+      code ? code->run(m_, fn, frame_) : interpret_with(m_, fn, frame_, skips);
   if (status != 0) throw_failure();
 }
 
