@@ -1670,6 +1670,26 @@ void test_slice_assign_in_place() {
   const Run r = run(is, is.inputs(), {1.0});
   close("slice assign value", r.out[0], want);
   check_fd("slice_assign_in_place", is, is.inputs(), {1.0});
+  // A slice of more than half the container keeps the one gather, which
+  // copies it once instead of copying and then writing most of it again.
+  Stmt big =
+      block({decl("w", "SVector", {lit_int(40)}), assign("w", var("v", kVec)),
+             assign("w", var("u", kVec), {between(3, 32)}),
+             assign("a", fun("sum", {fun("exp", {var("w", kVec)}, kVec)}))});
+  std::vector<double> u30(30);
+  for (int k = 0; k < 30; ++k) u30[(size_t)k] = 0.3 - 0.02 * k;
+  Island bis = lower(
+      big, {{"v", vector_in(40)}, {"u", vector_in(30)}, {"a", scalar_in()}},
+      {{"v", v}, {"u", u30}, {"a", {0}}}, {"a"});
+  if (!lowered("slice_assign_most", bis)) return;
+  int big_multi = 0;
+  for (const ir::Op& op : bis.res.program->module->ops)
+    big_multi +=
+        op.kind == OpKind::Insert && op.n_in == 3 &&
+        bis.res.program->module->type(bis.res.program->module->in(op, 1))
+                .rank >= 1;
+  expect_eq("most of the container: no multi-index insert", big_multi, 0);
+  check_fd("slice_assign_most", bis, bis.inputs(), {1.0});
 }
 }  // namespace
 
