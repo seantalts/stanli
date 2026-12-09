@@ -2845,6 +2845,15 @@ void test_vectorize_row_reductions() {
                    run_stanlir_passes(p.m, p.fn, o).loops_vectorized, 1);
       expect_count(tag + "no loop", count(p, OpKind::For), 0);
       expect_count(tag + "one rows call", count_kernel(p, OP_REDUCE_ROWS), 1);
+      // The rows stay column-major, the elements' lanes end to end: no
+      // index table reorders them.
+      int row_gathers = 0;
+      for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+        const ir::Op& op = p.m.ops[oi];
+        row_gathers += op.kind == OpKind::Gather &&
+                       p.m.type(p.m.out(op, 0)).size() == (int64_t)n * 3;
+      }
+      expect_count(tag + "no row gather", row_gathers, 0);
       // Each row reduces as its trip did; the target's terms and a gathered
       // element's adjoints may add in another order (Default and Fast).
       check_parity(tag + "rows", before, p, pts, 1e-13, true);

@@ -103,14 +103,27 @@ struct RowsOf {
   }
 };
 
+// A row's K elements in a contiguous buffer: the row itself when it is
+// contiguous, else a copy in `small` (K <= 16) or `big`.
+struct RowBuf {
+  double small[16];
+  std::vector<double> big;
+  double* get(int64_t K) {
+    if (K <= 16) return small;
+    big.resize((size_t)K);
+    return big.data();
+  }
+};
+
 void reduce_rows_fwd(KernelCtx& ctx) {
   const RowsOf w(ctx);
-  std::vector<double> buf(w.cs == 1 ? 0 : (size_t)w.K);
+  RowBuf rb;
+  double* buf = w.cs == 1 ? nullptr : rb.get(w.K);
   for (int64_t r = 0; r < ctx.out.len; ++r) {
     const double* x = ctx.in[0].data + r * w.rs;
-    if (w.cs != 1) {
-      for (int64_t k = 0; k < w.K; ++k) buf[(size_t)k] = x[k * w.cs];
-      x = buf.data();
+    if (buf) {
+      for (int64_t k = 0; k < w.K; ++k) buf[k] = x[k * w.cs];
+      x = buf;
     }
     ctx.out.data[r] = ir::reduce_row_value(w.op, w.law, w.aux, x, w.K);
   }
@@ -119,22 +132,24 @@ void reduce_rows_fwd(KernelCtx& ctx) {
 void reduce_rows_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const RowsOf w(ctx);
-  std::vector<double> xb(w.cs == 1 ? 0 : (size_t)w.K), cb(xb.size());
+  RowBuf xr, cr;
+  double* xb = w.cs == 1 ? nullptr : xr.get(w.K);
+  double* cb = w.cs == 1 ? nullptr : cr.get(w.K);
   for (int64_t r = 0; r < ctx.out.len; ++r) {
     const double* x = ctx.in[0].data + r * w.rs;
     double* c = ctx.in_adj[0].data + r * w.rs;
-    if (w.cs == 1) {
+    if (!xb) {
       ir::reduce_row_pullback(w.op, x, w.K, ctx.out.data[r],
                               ctx.out_adj_vec.data[r], c);
       continue;
     }
     for (int64_t k = 0; k < w.K; ++k) {
-      xb[(size_t)k] = x[k * w.cs];
-      cb[(size_t)k] = c[k * w.cs];
+      xb[k] = x[k * w.cs];
+      cb[k] = c[k * w.cs];
     }
-    ir::reduce_row_pullback(w.op, xb.data(), w.K, ctx.out.data[r],
-                            ctx.out_adj_vec.data[r], cb.data());
-    for (int64_t k = 0; k < w.K; ++k) c[k * w.cs] = cb[(size_t)k];
+    ir::reduce_row_pullback(w.op, xb, w.K, ctx.out.data[r],
+                            ctx.out_adj_vec.data[r], cb);
+    for (int64_t k = 0; k < w.K; ++k) c[k * w.cs] = cb[k];
   }
 }
 

@@ -5661,9 +5661,30 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
     // v read as w elements per trip: a row lane, a lane repeated w times, a
     // loop-invariant vector of w elements once per trip, or a scalar, which
     // the op broadcasts unless it needs the `whole` rows.
+    // Rows that an unrolled inner loop filled, column-major: the lanes of
+    // its elements end to end, so element k of row r is at k * trip + r.
+    // OP_REDUCE_ROWS reads them in place; any other reader takes them
+    // trip-major through one Gather (trip_major).
+    std::unordered_map<uint32_t, ValueId> column_rows;
+    auto trip_major = [&](ValueId v) {
+      const auto rt = rows.find(v.v);
+      if (rt != rows.end()) return rt;
+      const auto ct = column_rows.find(v.v);
+      if (ct == column_rows.end()) return rt;
+      const int64_t w = len(m, ct->second) / trip;
+      const vector<int32_t> idx =
+          rows_concat_index(trip, vector<int64_t>((size_t)w, 1));
+      const ValueId r = add_value(m, m.type(ct->second));
+      emitted.push_back(add_op(
+          m, OpKind::Gather, 0,
+          {ct->second,
+           emit_const(vector<double>(idx.begin(), idx.end()), Elem::I32)},
+          {r}));
+      return rows.emplace(v.v, r).first;
+    };
     auto row_operand = [&](ValueId v, int64_t w, ValueId* out,
                            bool whole = false) {
-      const auto rt = rows.find(v.v);
+      const auto rt = trip_major(v);
       if (rt != rows.end()) {
         *out = rt->second;
         return len(m, *out) == trip * w;
@@ -5748,29 +5769,24 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
         }
         const ValueId all = add_value(m, row_type(ot, w));
         emitted.push_back(add_op(m, OpKind::Concat, 0, pieces, {all}));
-        const vector<int32_t> idx =
-            rows_concat_index(trip, vector<int64_t>((size_t)w, 1));
-        const ValueId r = add_value(m, row_type(ot, w));
-        emitted.push_back(add_op(
-            m, OpKind::Gather, 0,
-            {all,
-             emit_const(vector<double>(idx.begin(), idx.end()), Elem::I32)},
-            {r}));
-        rows[out0.v] = r;
+        column_rows[out0.v] = all;
         return 1;
       }
       if (op.kind == OpKind::Reduce && op.n_in == 1 && len(m, out0) == 1 &&
           op.sub < (uint16_t)ReduceOp::Count_) {
         // A reduction of each trip's row: one OP_REDUCE_ROWS call, whose
         // row r is reduce_value of trip r's row, as the trip computed it.
-        const auto rt = rows.find(m.in(op, 0).v);
-        if (rt == rows.end()) return -1;
         const int64_t w = len(m, m.in(op, 0));
+        const auto ct = column_rows.find(m.in(op, 0).v);
+        const bool cols = ct != column_rows.end();
+        const auto rt = cols ? rows.end() : rows.find(m.in(op, 0).v);
+        if (!cols && rt == rows.end()) return -1;
+        const ValueId x = cols ? ct->second : rt->second;
         KernelSite rs;
-        if (!bind_kernel_site(
-                OP_REDUCE_ROWS, (uint8_t)op.sub, {trip * w}, trip,
-                {(int32_t)w, (int32_t)op.law, (int32_t)op.aux, (int32_t)w, 1},
-                nullptr, &rs))
+        if (!bind_kernel_site(OP_REDUCE_ROWS, (uint8_t)op.sub, {trip * w}, trip,
+                              {(int32_t)w, (int32_t)op.law, (int32_t)op.aux,
+                               cols ? 1 : (int32_t)w, cols ? (int32_t)trip : 1},
+                              nullptr, &rs))
           return 0;
         rs.may_throw = false;
         rs.adjoint_mask = 0x1;
@@ -5778,8 +5794,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
         const ValueId r = add_value(
             m, lane_type(Elem::F64, (uint8_t)(ot.flags & kStaticVar)));
         emitted.push_back(add_op(m, OpKind::CallKernel,
-                                 (uint16_t)KernelCall::Forward, {rt->second},
-                                 {r}, (uint32_t)m.sites.size() - 1, 0, 0));
+                                 (uint16_t)KernelCall::Forward, {x}, {r},
+                                 (uint32_t)m.sites.size() - 1, 0, 0));
         vec[out0.v] = r;
         return 1;
       }
