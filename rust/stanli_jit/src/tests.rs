@@ -2362,3 +2362,93 @@ fn jacobian_requests_are_checked() {
     single.multi_sweep = vec![false, false];
     assert_eq!(compile(&single).0, crate::ERR_BAD_IR);
 }
+
+// ---- short log_sum_exp -----------------------------------------------------
+
+const R_LOG_SUM_EXP: u16 = 3;
+const A_REDUCE_RULE: u16 = 12;
+
+/// The interpreter's short_log_sum_exp (stanlir_interp.cpp), with the
+/// callouts' exp and log.
+fn short_lse(x: &[f64]) -> f64 {
+    let Some(&first) = x.first() else {
+        return f64::NEG_INFINITY;
+    };
+    let mut m = first;
+    for &v in &x[1..] {
+        if v > m {
+            m = v;
+        }
+    }
+    if !m.is_finite() {
+        return m;
+    }
+    let mut s = 0.0;
+    for &v in x {
+        s += (v - m).exp();
+    }
+    m + s.ln()
+}
+
+extern "C" fn cb_reduce_pullback(_: u32, _: *const f64, _: i64, _: f64, _: f64, _: *mut f64) {
+    // Records nothing it could report: a frame is not passed. The test
+    // detects the call by the adjoints it leaves unchanged.
+}
+
+/// A log_sum_exp of at most 8 elements runs inline, forward and pullback,
+/// with the interpreter's short_log_sum_exp and its rule c[k] += t * exp(x[k]
+/// - y), bit for bit, and without a reduction callout.
+#[test]
+fn short_log_sum_exp_runs_inline() {
+    let inf = f64::INFINITY;
+    let mut cases: Vec<Vec<f64>> = vec![
+        vec![0.3, -1.2, 2.5, 0.0],
+        vec![-inf, -inf, -inf, -inf],
+        vec![1.0, inf, 0.0, 2.0],
+        vec![f64::NAN, 1.0, 2.0, 3.0],
+        vec![1.0, f64::NAN, 2.0, 3.0],
+        vec![700.0, -700.0, 5.0, 1.0],
+    ];
+    for n in [1, 2, 5, 8] {
+        cases.push(noise(n as u64, n).iter().map(|v| 30.0 * v).collect());
+    }
+    let mut table = callouts();
+    table[fns::REDUCE_PULLBACK as usize] =
+        cb_reduce_pullback as extern "C" fn(u32, *const f64, i64, f64, f64, *mut f64) as usize;
+    for xs in &cases {
+        let n = xs.len() as i32;
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(n, 0);
+        let y = b.scalar();
+        b.emit(op::REDUCE, R_LOG_SUM_EXP, 0, &[x], &[y], 0, 0, 0);
+        b.target_add(y);
+        let bwd = b.begin_function();
+        let t = b.konst(0.75);
+        b.emit(
+            op::ADJ_ACCUM,
+            A_REDUCE_RULE,
+            0,
+            &[x, x, y, t],
+            &[],
+            0,
+            0,
+            R_LOG_SUM_EXP as u32,
+        );
+        b.cells(bwd, &[x]);
+        b.entries[0] = fwd;
+        b.entries[1] = bwd;
+        let n_adj = b.functions[bwd as usize].n_adj;
+        let j = jit(&b.serialize(&offsets()), 2);
+        let mut f = TestFrame::new(&b, n_adj, xs.clone(), &table);
+        assert_eq!(f.run(&j, 0), 0);
+        assert_eq!(f.run(&j, 1), 0);
+        assert!(f.errors.is_empty(), "{xs:?}: {:?}", f.errors);
+        let want = short_lse(xs);
+        assert_eq!(f.f.lp.to_bits(), want.to_bits(), "{xs:?}");
+        for (k, &v) in xs.iter().enumerate() {
+            let c = 0.0 + 0.75 * (v - want).exp();
+            assert_eq!(f.adj[k].to_bits(), c.to_bits(), "{xs:?} adjoint {k}");
+        }
+    }
+}
