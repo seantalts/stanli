@@ -3554,15 +3554,23 @@ class Recorder {
       outside(body);
       ev_.reset();
     }
-    if (plans_.empty()) return 0;
+    if (plans_.empty() && folds_.empty() && checks_.empty()) return 0;
     Remap rm;
     vector<uint32_t> entry;
     for (RecPlan& p : plans_) emit(p, rm, entry);
+    for (const auto& f : folds_) {
+      const auto c = new_const(m_, m_.type(f.first), f.second.data());
+      entry.push_back(c.first);
+      rm.set(f.first, c.second);
+    }
+    vector<uint8_t> drop(m_.ops.size(), 0);
+    for (uint32_t oi : checks_) drop[oi] = 1;
+    drop_ops(m_, fn_, drop);
     vector<uint32_t>& eops = m_.regions[m_.functions[fn_].body].ops;
     eops.insert(eops.begin(), entry.begin(), entry.end());
     apply_remap(m_, fn_, rm);
     if (st_) st_->recorded_loops += (int)plans_.size();
-    return (int)plans_.size();
+    return (int)(plans_.size() + folds_.size() + checks_.size());
   }
 
  private:
@@ -3603,6 +3611,7 @@ class Recorder {
             if (bind_[x.v] == kKnown) {
               ev_->set(out, ev_->value(x));
               set_known(out);
+              fold(out);
             } else {
               bind_[out.v] = kSelf;
             }
@@ -3612,13 +3621,21 @@ class Recorder {
         break;
       case OpKind::While:
         if (known_whole(oi) && ev_->run_one(oi)) {
-          for (int j = 0; j < o.n_out; ++j) set_known(m_.out(o, j));
+          for (int j = 0; j < o.n_out; ++j) fold(m_.out(o, j));
           return;
         }
         break;
       default:
         if (known_op(o) && ev_->run_one(oi)) {
-          for (int j = 0; j < o.n_out; ++j) set_known(m_.out(o, j));
+          // Data-stage work outside the recorded loops moves to prep: its
+          // results become constants, and the op goes, an index check or an
+          // op that may throw included, since it passed.
+          bool moves = o.kind != OpKind::Arg && o.kind != OpKind::Const;
+          for (int j = 0; j < o.n_out; ++j) {
+            set_known(m_.out(o, j));
+            moves = moves && fold(m_.out(o, j));
+          }
+          if (moves) checks_.push_back(oi);
         } else {
           for (int j = 0; j < o.n_out; ++j) bind_[m_.out(o, j).v] = kSelf;
         }
@@ -3632,6 +3649,16 @@ class Recorder {
       outside(rr);
     }
     for (int j = 0; j < o.n_out; ++j) bind_[m_.out(o, j).v] = kSelf;
+  }
+
+  // A known value outside the recorded loops, to become a constant.
+  bool fold(ValueId v) {
+    set_known(v);
+    const double* x = ev_->value(v);
+    if (cap_ < len(m_, v)) return false;
+    cap_ -= len(m_, v);
+    folds_.emplace_back(v, vector<double>(x, x + len(m_, v)));
+    return true;
   }
 
   // ---- the lattice ----
@@ -4691,6 +4718,8 @@ class Recorder {
   bool vec_done_ = false;
   std::unordered_set<uint32_t> vec_;
   vector<RecPlan> plans_;
+  vector<std::pair<ValueId, vector<double>>> folds_;
+  vector<uint32_t> checks_;
   // The constants of the table loops: literals by value (or container) and
   // type, and the constants that copied control ops hold, by pool offset.
   static vector<int64_t> type_key(const Type& t, int64_t x) {
@@ -4733,11 +4762,6 @@ class Recorder {
 
 int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt, PassStats* stats) {
-  bool loops = false;
-  walk_region(m, m.functions[fn_idx].body, [&](uint32_t oi, uint32_t) {
-    loops = loops || m.ops[oi].kind == OpKind::For;
-  });
-  if (!loops) return 0;
   const int n = Recorder(m, fn_idx, opt, topt, stats).run();
   if (n) {
     const int removed = dead_code(m, fn_idx);

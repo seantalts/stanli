@@ -4318,6 +4318,34 @@ void test_loop_record_residual_control() {
   check_bits("residual control", before, p, {{0.3}, {-1.25}, {-10.0}, {kNaN}});
 }
 
+// Data-stage work outside loops (index checks on data indices, a gather of
+// data, a call on data) runs once at prep; the parameter's work stays.
+void test_loop_record_top_level() {
+  std::vector<double> y{1.5, 2.0, 2.25, 4.0, 3.0, 0.5, 1.25, 2.75};
+  const Prog before = build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::vec(8));
+        const ValueId yv = b.data(Type::vec(8), 0);
+        const ValueId J = b.data(Type::vec(8, Elem::I32), 8);
+        for (int k = 0; k < 8; ++k) b.check_index(b.extract(J, {i32(b, k)}), 8);
+        const ValueId g = b.gather(yv, b.binary(BinaryOp::ISub, J, i32(b, 1)));
+        b.target_add(
+            b.reduce(ReduceOp::Sum, mul(b, th, b.unary(UnaryOp::Log, g))));
+      },
+      [&] {
+        std::vector<double> d = y;
+        for (int k = 0; k < 8; ++k) d.push_back((k * 3) % 8 + 1);
+        return d;
+      }());
+  const Prog p = recorded(before);
+  expect_count("top level: checks go", count(p, OpKind::CheckIndex), 0);
+  expect_count("top level: no log", count(p, OpKind::Unary, UnaryOp::Log), 0);
+  expect_count("top level: no gather", count(p, OpKind::Gather), 0);
+  std::vector<double> x(8);
+  for (int k = 0; k < 8; ++k) x[(size_t)k] = 0.25 * k - 0.5;
+  check_bits("top level", before, p, {x});
+}
+
 // A loop that the vectorizer takes stays for it.
 void test_loop_record_vector_loop() {
   std::vector<double> y{1.5, 2.0, 2.25, 4.0, 3.0, 0.5};
@@ -4514,6 +4542,7 @@ int main() {
       {"loop_record_binding", test_loop_record_binding},
       {"loop_record_residual_control", test_loop_record_residual_control},
       {"loop_record_vector_loop", test_loop_record_vector_loop},
+      {"loop_record_top_level", test_loop_record_top_level},
       {"fuse_run_dots", test_fuse_run_dots},
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},

@@ -32,6 +32,10 @@ struct RhsArg {
   // integer constants use Stan's serialized order. Empty means the legacy
   // one-dimensional scalar-array convention, inferred from the value count.
   std::vector<int64_t> dims;
+  // The values of a real data argument (not is_param) in graph order, when
+  // the call site knows them: the callback binds them as constants, and
+  // they no longer travel in x_r.
+  std::vector<double> reals;
 };
 
 }  // namespace stanli

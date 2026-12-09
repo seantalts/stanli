@@ -41,10 +41,10 @@ class StageMap {
 
  private:
   const Module& m_;
-  std::vector<uint8_t> kind_;     // per value
-  std::vector<uint64_t> loops_;   // per value: bit d-1 for each depth d
-  std::vector<uint32_t> loop_at_; // per value: the loop at its depth
-  std::vector<uint32_t> owner_;   // depth -> loop op, while walking
+  std::vector<uint8_t> kind_;      // per value
+  std::vector<uint64_t> loops_;    // per value: bit d-1 for each depth d
+  std::vector<uint32_t> loop_at_;  // per value: the loop at its depth
+  std::vector<uint32_t> owner_;    // depth -> loop op, while walking
   void walk(uint32_t r, uint16_t depth);
   void op(uint32_t oi, uint16_t depth);
   void join(ValueId to, ValueId from, uint64_t drop);

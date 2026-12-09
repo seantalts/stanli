@@ -165,6 +165,7 @@ std::vector<Active> pack_callback_arguments(
         continue;
       }
       binding.len = static_cast<int>(values.size());
+      binding.reals = values;
       retained.x_r.insert(retained.x_r.end(), values.begin(), values.end());
     } else {
       auto value = get_active(i, binding);

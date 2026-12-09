@@ -79,25 +79,25 @@ void test_loops() {
       [&](Builder& b) {
         const ValueId th = b.param(Type::scalar());
         const ValueId y = b.data(Type::vec(3), 0);
-        const auto r = b.for_loop(
-            i32(b, 0), i32(b, 2), {b.constant(0.0), b.constant(1.0)},
-            [&](ValueId i, const std::vector<ValueId>& c) {
-              i_ = i;
-              pass = c[1];
-              yi = b.extract(y, {i});
-              a = b.binary(BinaryOp::Mul, yi, th);
-              const auto in = b.for_loop(
-                  i32(b, 0), i32(b, 2), {c[0]},
-                  [&](ValueId j, const std::vector<ValueId>& d) {
-                    j_ = j;
-                    yj = b.extract(y, {j});
-                    const ValueId t = b.binary(BinaryOp::Mul, a, yj);
-                    return std::vector<ValueId>{
-                        b.binary(BinaryOp::Add, d[0], t)};
-                  });
-              inner_acc = in[0];
-              return std::vector<ValueId>{in[0], c[1]};
-            });
+        const auto r =
+            b.for_loop(i32(b, 0), i32(b, 2), {b.constant(0.0), b.constant(1.0)},
+                       [&](ValueId i, const std::vector<ValueId>& c) {
+                         i_ = i;
+                         pass = c[1];
+                         yi = b.extract(y, {i});
+                         a = b.binary(BinaryOp::Mul, yi, th);
+                         const auto in = b.for_loop(
+                             i32(b, 0), i32(b, 2), {c[0]},
+                             [&](ValueId j, const std::vector<ValueId>& d) {
+                               j_ = j;
+                               yj = b.extract(y, {j});
+                               const ValueId t = b.binary(BinaryOp::Mul, a, yj);
+                               return std::vector<ValueId>{
+                                   b.binary(BinaryOp::Add, d[0], t)};
+                             });
+                         inner_acc = in[0];
+                         return std::vector<ValueId>{in[0], c[1]};
+                       });
         outer_out = r[0];
         b.target_add(r[0]);
         b.target_add(r[1]);
@@ -125,13 +125,13 @@ void test_carried_fixpoint() {
   ValueId u, v, out_u;
   const Prog p = build([&](Builder& b) {
     const ValueId th = b.param(Type::scalar());
-    const auto r = b.for_loop(
-        i32(b, 0), i32(b, 2), {b.constant(0.0), b.constant(1.0)},
-        [&](ValueId, const std::vector<ValueId>& c) {
-          u = c[0];
-          v = c[1];
-          return std::vector<ValueId>{c[1], th};
-        });
+    const auto r =
+        b.for_loop(i32(b, 0), i32(b, 2), {b.constant(0.0), b.constant(1.0)},
+                   [&](ValueId, const std::vector<ValueId>& c) {
+                     u = c[0];
+                     v = c[1];
+                     return std::vector<ValueId>{c[1], th};
+                   });
     out_u = r[0];
     b.target_add(r[0]);
   });
@@ -165,9 +165,8 @@ void test_if_and_while() {
                   b.binary(BinaryOp::Add, c[0], b.constant(1.0))};
             });
         wout = r[0];
-        b.target_add(b.binary(BinaryOp::Mul, b.binary(BinaryOp::Add, pick,
-                                                      r[0]),
-                              th));
+        b.target_add(
+            b.binary(BinaryOp::Mul, b.binary(BinaryOp::Add, pick, r[0]), th));
       },
       {0.5});
   const StageMap s(p.m, p.fn);

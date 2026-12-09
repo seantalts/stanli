@@ -646,18 +646,12 @@ int main() {
                 (bool)mixed_rk45_spec->direct_rk &&
                     mixed_rk45_spec->direct_rk_why.empty() &&
                     mixed_rk45_spec->direct_rk_enabled);
-    expect_true("mixed-data RK45 exposes one real datum and three parameters",
-                mixed_rk45_spec->x_r.size() == 1 &&
-                    mixed_rk45_spec->prog->callback.n_xr == 1 &&
+    // Its finite real datum is a constant of the callback now: nothing
+    // travels in x_r, and the three parameters stay in theta.
+    expect_true("mixed-data RK45 binds its real datum as a constant",
+                mixed_rk45_spec->x_r.empty() &&
+                    mixed_rk45_spec->prog->callback.n_xr == 0 &&
                     mixed_rk45_spec->prog->callback.n_theta == 3);
-    if (mixed_rk45_spec->x_r.size() == 1 &&
-        mixed_rk45_spec->prog->callback.n_xr == 1 &&
-        mixed_rk45_spec->prog->callback.n_theta == 3) {
-      OdeSpec invalid = *mixed_rk45_spec;
-      invalid.x_r[0] = std::numeric_limits<double>::quiet_NaN();
-      check_error_parity(invalid, "RK45 nonfinite real data", test_y0,
-                         {0.2, 0.35, 0.4});
-    }
   }
   if (ckrk_spec) {
     expect_true("branchless CKRK has a direct derivative payload",
