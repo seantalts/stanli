@@ -122,9 +122,22 @@ const UNROLL: i64 = 4;
 const UNROLL_TRIPS: i128 = 8;
 const UNROLL_OPS: usize = 64;
 /// A counted loop whose body has fewer than `PEEL_OPS` ops gets a separate
-/// last iteration (see `counted_loop`), up to `PEEL_DEPTH` nested loops.
+/// last iteration (see `counted_loop`), up to `PEEL_DEPTH` nested loops. In
+/// a light loop (see `Promo`), the body must also hold fewer than
+/// `PEEL_NESTED_OPS` ops in nested loops: there the fast copy saves the
+/// stores of promoted slots once per iteration, which is little next to
+/// the nested loops that peeling copies (three times when they are peeled
+/// as well). On ctsem's light loop nests it bought no speed.
 const PEEL_OPS: usize = 256;
+const PEEL_NESTED_OPS: usize = 16;
 const PEEL_DEPTH: u32 = 2;
+// The body sizes (ops) of the loops that compiles on this thread peeled,
+// for the tests.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PEELED: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 /// A function of more Cranelift instructions than this is split into
 /// chunks (see `compile`). Compiling one takes roughly 1.5 KB per
 /// instruction at its peak, and register allocation grows faster than the
@@ -1441,6 +1454,31 @@ fn count_uses(m: &Module, r: u32, uses: &mut [u32], on_stack: &mut Vec<bool>, de
         }
     }
     on_stack[ri] = false;
+}
+
+/// Ops in the bodies of the loops nested in region `r`, up to `cap`.
+fn nested_loop_ops(m: &Module, r: u32, cap: usize, depth: u32) -> usize {
+    let ri = r as usize;
+    if ri >= m.regions.len() || depth >= MAX_DEPTH {
+        return cap;
+    }
+    let mut n = 0;
+    for &oi in &m.regions[ri].ops {
+        let o = m.ops[oi as usize];
+        let is_loop = o.kind == op::FOR || o.kind == op::WHILE;
+        for k in 0..o.n_regions as usize {
+            let rk = m.region_of(&o, k);
+            n += if is_loop {
+                region_size(m, rk, cap, depth + 1)
+            } else {
+                nested_loop_ops(m, rk, cap, depth + 1)
+            };
+            if n >= cap {
+                return cap;
+            }
+        }
+    }
+    n
 }
 
 /// Ops in region `r` and its nested regions, up to `cap`.
@@ -4930,12 +4968,19 @@ impl<'a, 'b> Lower<'a, 'b> {
     ) -> Result<(), Fail> {
         let peel = self.peel
             && self.peel_depth < PEEL_DEPTH
-            && region_size(self.m, body_region, PEEL_OPS, 0) < PEEL_OPS;
+            && region_size(self.m, body_region, PEEL_OPS, 0) < PEEL_OPS
+            && (self.light_depth == 0
+                || nested_loop_ops(self.m, body_region, PEEL_NESTED_OPS, 0) < PEEL_NESTED_OPS);
         if !peel {
             return self.count_loop(trip, &mut |l, t| {
                 let Ix::D(t) = t else { unreachable!() };
                 l.iteration(false, body_region, |l| body(l, t))
             });
+        }
+        #[cfg(test)]
+        if self.op_insts.is_none() {
+            let n = region_size(self.m, body_region, usize::MAX, 0);
+            PEELED.with(|p| p.borrow_mut().push(n));
         }
         self.peel_depth += 1;
         let last = self.b.ins().iadd_imm_s(trip, -1);
