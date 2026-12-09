@@ -8490,7 +8490,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   // keeps the scalar calls for pass_collapse, which evaluates each distinct
   // row once.
   if (!forward_only && opt.fp_mode != FpMode::Fast) {
-    pass_reroll_densities(m, fn, opt.fp_mode);
+    pass_reroll_densities(m, fn);
     stage("reroll_densities");
   }
   run_stanlir_passes(m, fn, opt);

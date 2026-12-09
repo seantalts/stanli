@@ -9,11 +9,6 @@
 //
 // Floating-point modes. No pass keeps the sign of a zero result (x + 0 -> x
 // may turn -0.0 into +0.0). Beyond that:
-//   - Strict keeps the bits of every value and of every gradient: no FMA,
-//     no change to how the target is summed, and no rewrite that changes how
-//     the adjoint of a parameter-dependent value is accumulated (CSE, LICM,
-//     identities and store forwarding then apply only to values that no
-//     parameter reaches, which have no adjoint).
 //   - Default keeps the order in which the target is summed but may fuse
 //     a * b + c into an FMA, may scale a repeated target term and may
 //     reassociate adjoint sums (merging or hoisting parameter-dependent
@@ -32,7 +27,6 @@ namespace ir {
 enum class FpMode : uint8_t {
   Default,
   Fast,
-  Strict,
 };
 
 struct PassOptions {
@@ -49,7 +43,7 @@ struct PassOptions {
   // Counts the Inserts that build_reverse_ad's coalesce_versions can update
   // in place; the IR is not changed (see pass_forward_stores_and_inplace).
   bool inplace_coalesce = true;
-  bool fuse_fma = true;  // off in FpMode::Strict whatever this says
+  bool fuse_fma = true;  // FpMode::Fast only
   bool dense_blas = true;
   bool vectorize_for_interp = false;
   bool dce = true;
@@ -94,11 +88,11 @@ struct PassStats {
 // Fast: a scalar sum a + b + ... whose partial sums nothing else reads
 // becomes one TargetAdd per term, without the terms that are the constant
 // +0.0. Default and Fast: k TargetAdds of one value in one region become one
-// TargetAdd of k * value. Strict: no change.
+// TargetAdd of k * value.
 void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
                             PassStats* stats = nullptr);
 
-// Strict and default modes. A run of more than kPlainSumMax TargetAdds in
+// Default mode. A run of more than kPlainSumMax TargetAdds in
 // the function's top-level region becomes one TargetAdd of the sum of their
 // terms, placed where the last one was. Each term must be a scalar call of
 // one density kernel (the same opcode and variant), read only by its own
@@ -121,7 +115,7 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
 int pass_sum_density_runs(Module& m, uint32_t fn_idx,
                           PassStats* stats = nullptr);
 // Runs of scalar density terms become one vector call (stanlir_reroll.cpp).
-int pass_reroll_densities(Module& m, uint32_t fn_idx, FpMode mode);
+int pass_reroll_densities(Module& m, uint32_t fn_idx);
 
 // A GP covariance kernel (OP_GP_COV, square form) whose result then gets one
 // scalar added to each diagonal element, in an unrolled chain or a For loop
@@ -251,8 +245,7 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
 // and each copy folds the branch, so the condition is tested once instead
 // of once per trip; the folding then reaches the flags with which an
 // inlined function returns early, and the conditions that those decide.
-// The pass moves no arithmetic, so the strict mode keeps the bits of every
-// value and gradient. In the other modes, the passes that may contract or
+// The pass moves no arithmetic, but the passes that may contract or
 // regroup arithmetic see the copies and can round differently. Copies are
 // bounded per loop and per function. Returns the number of loops
 // unswitched.
