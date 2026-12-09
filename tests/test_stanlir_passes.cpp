@@ -1812,20 +1812,74 @@ void test_collapse_idempotent_loops() {
   Prog z = none;
   run_stanlir_passes(z.m, z.fn, mode_options(FpMode::Default));
   check_parity("zero-trip loop", none, z, pts);
+
+  // Two collapsible loops in one region with runtime upper bounds, the
+  // second's defined just before it: the ops that collapsing the first
+  // inserts move the second, and the second's new bound must still follow
+  // its bound's definition. A second run of the passes changes nothing.
+  const Prog two = build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(15));
+    const ValueId n = b.param(Type::scalar(), true, false);
+    // body(j): x[j] = 1 - sum(x[0..j-1]).
+    auto body = [&](int32_t j) {
+      std::vector<int32_t> first(head.begin(), head.begin() + j);
+      const ValueId at = b.constant_ivec(first);
+      return [&b, at, j](ValueId, const std::vector<ValueId>& c) {
+        const ValueId v = b.binary(BinaryOp::Sub, b.constant(1.0),
+                                   b.reduce(ReduceOp::Sum, b.gather(c[0], at)));
+        return std::vector<ValueId>{b.insert(c[0], {b.constant_i32(j)}, v)};
+      };
+    };
+    const ValueId one1 = i32(b, 1);
+    const ValueId hi1 = b.cast(CastOp::ToI32, n);
+    const auto r1 = b.for_loop(one1, hi1, {th}, body(14));
+    const ValueId one = i32(b, 1);
+    // A bound of its own, defined just before the loop.
+    const ValueId hi = b.cast(CastOp::ToI32, mul(b, n, b.constant(2.0)));
+    const auto r2 = b.for_loop(one, hi, {r1[0]}, body(5));
+    b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, r2[0])));
+  });
+  std::vector<std::vector<double>> tpts;
+  for (double n : {0.0, 1.0, 5.0}) {
+    std::vector<double> p = x;
+    p.push_back(n);
+    tpts.push_back(p);
+  }
+  Prog t = two;
+  const PassStats ts =
+      run_stanlir_passes(t.m, t.fn, mode_options(FpMode::Default));
+  expect_count("both loops collapsed", ts.loops_collapsed, 2);
+  check_parity("two loops", two, t, tpts);
+  const size_t ops_once = t.m.ops.size(), pool_once = t.m.pool.size();
+  const PassStats again =
+      run_stanlir_passes(t.m, t.fn, mode_options(FpMode::Default));
+  expect_count("second run collapses nothing", again.loops_collapsed, 0);
+  expect_count("second run adds no ops", (int)t.m.ops.size(), (int)ops_once);
+  expect_count("second run adds no constants", (int)t.m.pool.size(),
+               (int)pool_once);
+  check_parity("two loops, passes twice", two, t, tpts);
 }
 
-// A kernel call over a runtime range (KernelSite kDynamicRange): generated
-// code applies the range inline when lo..hi is empty or in [1, capacity],
-// and calls the dynamic-length path, which throws the interpreter's error,
-// otherwise. prod(v[lo:hi]) with lo, hi read from parameters.
+// A kernel call over a runtime range (KernelSite kDynamicRange), with the
+// bound checks that Lowerer::runtime_range emits before it: generated code
+// points the kernel at elements lo..hi (none when hi < lo) and calls it
+// directly. prod(v[lo:hi]) with lo, hi read from parameters.
 void test_ranged_kernel_native() {
   const Prog p = build([](Builder& b) {
     const ValueId v = b.param(Type::vec(6));
     const ValueId bounds = b.param(Type::vec(2), true, false);
-    const ValueId lo = b.cast(
-        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)})));
-    const ValueId hi = b.cast(
-        CastOp::ToF64, b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)})));
+    const ValueId lo_i = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)}));
+    const ValueId hi_i = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)}));
+    b.if_else(
+        b.cmp(CmpOp::Le, lo_i, hi_i),
+        [&] {
+          b.check_index(lo_i, 6, "vector[min_max] min indexing");
+          b.check_index(hi_i, 6, "vector[min_max] max indexing");
+          return std::vector<ValueId>{};
+        },
+        [&] { return std::vector<ValueId>{}; });
+    const ValueId lo = b.cast(CastOp::ToF64, lo_i);
+    const ValueId hi = b.cast(CastOp::ToF64, hi_i);
     KernelSite site;
     if (!bind_kernel_site(OP_PROD_VEC, 2, {6, 1, 1}, 1, {}, nullptr, &site))
       throw std::logic_error("prod_vec is not registered");
@@ -2779,8 +2833,9 @@ void test_vectorize_row_reductions() {
     pts[0].push_back(0.2 + 0.05 * k);
     pts[1].push_back(1.3 + 0.37 * std::sin(1.7 * k));
   }
-  for (ReduceOp red : {ReduceOp::LogSumExp, ReduceOp::Sum}) {
-    const std::string tag = red == ReduceOp::Sum ? "sum " : "lse ";
+  for (ReduceOp red :
+       {ReduceOp::LogSumExp, ReduceOp::Sum, ReduceOp::Max, ReduceOp::Min}) {
+    const std::string tag = "reduce " + std::to_string((int)red) + " ";
     const Prog before = row_reduce_program(n, red, false);
     for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
       Prog p = before;
@@ -2790,6 +2845,15 @@ void test_vectorize_row_reductions() {
                    run_stanlir_passes(p.m, p.fn, o).loops_vectorized, 1);
       expect_count(tag + "no loop", count(p, OpKind::For), 0);
       expect_count(tag + "one rows call", count_kernel(p, OP_REDUCE_ROWS), 1);
+      // The rows stay column-major, the elements' lanes end to end: no
+      // index table reorders them.
+      int row_gathers = 0;
+      for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+        const ir::Op& op = p.m.ops[oi];
+        row_gathers += op.kind == OpKind::Gather &&
+                       p.m.type(p.m.out(op, 0)).size() == (int64_t)n * 3;
+      }
+      expect_count(tag + "no row gather", row_gathers, 0);
       // Each row reduces as its trip did; the target's terms and a gathered
       // element's adjoints may add in another order (Default and Fast).
       check_parity(tag + "rows", before, p, pts, 1e-13, true);
@@ -2808,7 +2872,8 @@ void test_vectorize_row_reductions() {
 
 // A loop that vectorize_loops leaves alone leaves the module as it was: the
 // ops and constants of the attempt (here a row lane of q - kappa, before the
-// max that no rule takes) would otherwise stay in the pool.
+// read of one of its elements, which no rule takes) would otherwise stay in
+// the pool.
 void test_vectorize_attempt_leaves_nothing() {
   const int n = 50, m = 4;
   const Prog before = build([&](Builder& b) {
@@ -2818,7 +2883,7 @@ void test_vectorize_attempt_leaves_nothing() {
                [&](ValueId i, const std::vector<ValueId>&) {
                  const ValueId d =
                      b.binary(BinaryOp::Sub, b.extract(q, {i}), kappa);
-                 b.target_add(b.reduce(ReduceOp::Max, d));
+                 b.target_add(b.extract(d, {i32(b, 0)}));
                  return std::vector<ValueId>{};
                });
   });

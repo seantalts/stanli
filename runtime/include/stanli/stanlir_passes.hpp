@@ -20,6 +20,8 @@
 #include <stanli/stanlir.hpp>
 
 #include <cstdint>
+#include <functional>
+#include <vector>
 
 namespace stanli {
 namespace ir {
@@ -178,11 +180,36 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
 // elements and adds the rows' terms in order.
 bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out);
 
-// The concatenation of pieces of rows (piece k holds `rows` rows of
-// widths[k] elements, end to end) as rows of their total width: the
-// indices of a Gather from the pieces' Concat.
-std::vector<int32_t> rows_concat_index(int64_t rows,
-                                       const std::vector<int64_t>& widths);
+// Emits the rows form of ops for `rows` trips (or unrolled lanes) of
+// w-element vectors laid end to end, trip-major: the one implementation
+// that vectorize_loops and pass_reroll_densities share. `op` appends one
+// op of one result (kind, sub, operands, result type, aux, law, flags) and
+// `ivec` one constant index vector, each where its caller emits.
+struct RowEmitter {
+  using EmitOp =
+      std::function<ValueId(OpKind, uint16_t, const std::vector<ValueId>&, Type,
+                            uint32_t, uint8_t, uint8_t)>;
+  using EmitIvec = std::function<ValueId(const std::vector<int32_t>&)>;
+  Module& m;
+  int64_t rows;
+  EmitOp op;
+  EmitIvec ivec;
+
+  // x spread over rows of w: a vector of rows lanes, each repeated w
+  // times (`lanes`), or a vector of w elements repeated for every row.
+  ValueId spread(ValueId x, int64_t w, bool lanes);
+  // The rows (of type `out`) of the Concat of pieces of rows of widths[k]
+  // elements, and the same from the pieces' Concat `all`.
+  ValueId concat(const std::vector<ValueId>& pieces,
+                 const std::vector<int64_t>& widths, Type out);
+  ValueId concat_rows(ValueId all, const std::vector<int64_t>& widths);
+  // Elementwise op `o` of row operands `ins`, rows of type `out`.
+  ValueId elementwise(const Op& o, const std::vector<ValueId>& ins, Type out);
+  // Kernel call `o` as one call of its rows form `site` on `ins`; the
+  // call keeps kMayThrow only when the rows form may throw.
+  ValueId call(const Op& o, KernelSite site, const std::vector<ValueId>& ins,
+               Type out);
+};
 
 // Folds If ops with a constant condition, For loops with zero or one trip
 // and While loops whose first condition is constant false; prunes dead loop

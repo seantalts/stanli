@@ -3061,10 +3061,9 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     bool identity = whole;
     for (int64_t j = 0; identity && j < len; ++j)
       if (from[(size_t)j] != len + j) identity = false;
-    // Distinct offsets that write at most half of x: one multi-index Insert
-    // writes the cells, and coalesce_versions lets it update x in place, so
-    // the cost follows the slice, not the container. A larger slice keeps
-    // the gather, which copies x once.
+    // Distinct offsets: one multi-index Insert writes the cells, and
+    // coalesce_versions lets it update x in place, so the cost follows the
+    // slice, not the container.
     bool distinct = true;
     {
       std::vector<int64_t> at = sel.offsets;
@@ -3077,7 +3076,7 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     } else if (whole) {
       for (int32_t& f : from) f -= (int32_t)len;
       y = b_.gather(r, b_.constant_ivec(from));
-    } else if (distinct && 2 * cells <= len) {
+    } else if (distinct) {
       std::vector<int32_t> at;
       at.reserve((size_t)cells);
       for (int64_t k = 0; k < cells; ++k)

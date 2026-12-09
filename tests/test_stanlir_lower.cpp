@@ -2157,8 +2157,7 @@ void test_slice_assign_in_place() {
   const Run r = run(is, is.inputs(), {1.0});
   close("slice assign value", r.out[0], want);
   check_fd("slice_assign_in_place", is, is.inputs(), {1.0});
-  // A slice of more than half the container keeps the one gather, which
-  // copies it once instead of copying and then writing most of it again.
+  // A slice of most of the container takes the Insert too.
   Stmt big =
       block({decl("w", "SVector", {lit_int(40)}), assign("w", var("v", kVec)),
              assign("w", var("u", kVec), {between(3, 32)}),
@@ -2175,7 +2174,7 @@ void test_slice_assign_in_place() {
         op.kind == OpKind::Insert && op.n_in == 3 &&
         bis.res.program->module->type(bis.res.program->module->in(op, 1))
                 .rank >= 1;
-  expect_eq("most of the container: no multi-index insert", big_multi, 0);
+  expect_eq("most of the container: one multi-index insert", big_multi, 1);
   check_fd("slice_assign_most", bis, bis.inputs(), {1.0});
 }
 }  // namespace

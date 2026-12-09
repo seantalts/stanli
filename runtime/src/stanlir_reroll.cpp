@@ -541,6 +541,29 @@ class Reroller {
     t.flags = (uint8_t)(flags & kStaticVar);
     return t;
   }
+  uint8_t static_var(const std::vector<ValueId>& xs) const {
+    uint8_t f = 0;
+    for (ValueId x : xs) f |= (uint8_t)(m_.type(x).flags & kStaticVar);
+    return f;
+  }
+  // The rows of n lanes, emitted in the current region (RowEmitter).
+  RowEmitter rows_of(size_t n) {
+    return RowEmitter{
+        m_, (int64_t)n,
+        [this](OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,
+               Type t, uint32_t aux, uint8_t law, uint8_t flags) {
+          if (kind == OpKind::Gather) {
+            ++gathers_;
+            flags = kMayThrow;
+          } else {
+            ++vector_ops_;
+          }
+          return b_.emit1(kind, sub, ins, t, aux, law, flags);
+        },
+        [this](const std::vector<int32_t>& idx) {
+          return b_.constant_ivec(idx);
+        }};
+  }
 
   // A number for each value that names its value: values with one number
   // are the same pure op of values with one number (or one constant), so
@@ -1151,11 +1174,7 @@ class Reroller {
   // Each lane's scalar of `a`, once for each of its w elements.
   ValueId repeat(const Lanes& a, size_t n, int64_t w) {
     if (a.invariant || w == 1) return a.v;
-    std::vector<int32_t> idx;
-    for (size_t l = 0; l < n; ++l)
-      for (int64_t j = 0; j < w; ++j) idx.push_back((int32_t)l);
-    ++gathers_;
-    return b_.gather(a.v, b_.constant_ivec(idx));
+    return rows_of(n).spread(a.v, w, true);
   }
 
   ValueId wide_values(const std::vector<ValueId>& xs, int64_t w,
@@ -1167,13 +1186,7 @@ class Reroller {
       const Type& t = m_.type(x);
       return t.rank == 1 ? x : b_.reshape(x, vec_type(t.size(), t.flags));
     };
-    if (equal) {
-      std::vector<int32_t> idx;
-      for (size_t l = 0; l < n; ++l)
-        for (int64_t j = 0; j < w; ++j) idx.push_back((int32_t)j);
-      ++gathers_;
-      return b_.gather(flat(xs[0]), b_.constant_ivec(idx));
-    }
+    if (equal) return rows_of(n).spread(flat(xs[0]), w, false);
     {
       std::vector<double> c;
       bool all = true;
@@ -1259,21 +1272,21 @@ class Reroller {
       if (!in.valid()) return ValueId{};
       // The lanes' calls cannot throw either: dead code removal drops them.
       for (ValueId x : xs) m_.ops[def_op_[x.v]].flags &= ~kMayThrow;
-      ++vector_ops_;
-      return b_.call_kernel(b_.add_site(std::move(rows)), {in},
-                            {Type::vec((int32_t)(n * w))})[0];
+      return rows_of(n).call(first, std::move(rows), {in},
+                             vec_type((int64_t)n * w, static_var({in})));
     }
     if (first.kind == OpKind::Concat) {
       std::vector<ValueId> pieces;
       std::vector<int64_t> widths;
+      int64_t total = 0;
       for (int k = 0; k < first.n_in; ++k) {
         pieces.push_back(wide_lanes(column(k), width(k), depth + 1));
         widths.push_back(width(k));
+        total += (int64_t)n * width(k);
         if (!pieces.back().valid()) return ValueId{};
       }
-      ++gathers_;
-      return b_.gather(b_.concat(pieces),
-                       b_.constant_ivec(rows_concat_index((int64_t)n, widths)));
+      return rows_of(n).concat(pieces, widths,
+                               vec_type(total, static_var(pieces)));
     }
     if (!elementwise(first)) return ValueId{};
     std::vector<ValueId> ins;
@@ -1294,9 +1307,7 @@ class Reroller {
       flags |= m_.type(v).flags;
       ins.push_back(v);
     }
-    ++vector_ops_;
-    return b_.emit1(first.kind, first.sub, ins, vec_type((int64_t)n * w, flags),
-                    first.aux, first.law, first.flags);
+    return rows_of(n).elementwise(first, ins, vec_type((int64_t)n * w, flags));
   }
 
   // A rows run as one call of the rows form: the lanes' outcomes, and their
@@ -1318,8 +1329,10 @@ class Reroller {
         y.invariant
             ? b_.broadcast(y.v, vec_type((int64_t)n, m_.type(y.v).flags))
             : y.v;
-    const ValueId lp = b_.call_kernel(b_.add_site(std::move(rows)), {yv, z},
-                                      {Type::scalar()})[0];
+    const Op call0 = *def(m_.in(m_.ops[body_ops_[run.at[0]]], 0));
+    Type term = Type::scalar();
+    term.flags = static_var({yv, z});
+    const ValueId lp = rows_of(n).call(call0, std::move(rows), {yv, z}, term);
     b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0,
             m_.ops[body_ops_[run.at.back()]].flags);
     return true;
