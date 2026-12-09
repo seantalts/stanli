@@ -1102,7 +1102,7 @@ class ExecT {
   // exec for the block loop's callers, so that exec stays inlined in
   // run_region, the interpreter's main loop.
   [[gnu::noinline]] int32_t exec_out_of_line(const Op& op) { return exec(op); }
-  int32_t exec_kernel(const Op& op);
+  [[gnu::always_inline]] int32_t exec_kernel(const Op& op);
   int32_t exec_block_for(const Op& op);
   const Op* run_block(const Region& r, const uint8_t* mask);
   void block_if(const Op& op, const uint8_t* mask);
@@ -1127,8 +1127,6 @@ class ExecT {
   // runs per lane adds to a cell from outside the loop through a held copy,
   // which reaches the cell after the block in trip order (exec_block_for).
   double* adj_target(ValueId v) {
-    for (const Redirect& r : redirect_)
-      if (r.v == v.v) return r.scratch;
     if constexpr (!kBlk) {
       return C(v);
     } else {
@@ -1138,8 +1136,9 @@ class ExecT {
       // One held copy per cell for the op on this lane, so that its
       // contribution to the cell is one term (fold_op).
       double* const cell = real_cell(v);
-      for (size_t h = b.op_held; h < b.held.size(); ++h)
-        if (b.held[h].cell == cell) return b.held[h].vals;
+      if (b.op_folds)
+        for (size_t h = b.op_held; h < b.held.size(); ++h)
+          if (b.held[h].cell == cell) return b.held[h].vals;
       const int64_t len = m_.types[v.v].size();
       double* t = b.hold(len);
       std::fill_n(t, len, -0.0);
@@ -1156,20 +1155,10 @@ class ExecT {
     const uint32_t comp = fn_.comp_cell[cell];
     return comp == kNone ? nullptr : f_.adj + fn_.adj_cell_offset[comp];
   }
-  // A kCompensated op (kCompensated in stanlir.hpp) on cells themselves:
-  // its additions to each cell that has a compensation go to a scratch
-  // copy, and each element's contribution then into the cell compensated.
-  struct Redirect {
-    uint32_t v;
-    double *cell, *comp, *scratch;
-    int64_t len;
-  };
-  std::vector<Redirect> redirect_;
-  std::vector<double> redirect_buf_;
-  bool fold_begin(const Op& op, int first, int count);
-  bool fold_each(const Op& op);
-  void fold_end();
-  void exec_density_backward(const Op& op);
+  // A kCompensated kernel backward (exec_kernel_fold).
+  [[gnu::noinline]] int32_t exec_kernel_fold(const Op& op);
+  [[gnu::noinline]] bool fold_each(const Op& op);
+  [[gnu::always_inline]] void exec_density_backward(const Op& op);
   int32_t exec_for(const Op& op);
   int32_t exec_while(const Op& op);
   int32_t exec_if(const Op& op);
@@ -1401,12 +1390,8 @@ inline int32_t ExecT<kBlk>::exec(const Op& op) {
     }
     case OpKind::CallKernel:
     case OpKind::Rng: {
-      if (!(op.flags & kCompensated)) return exec_kernel(op);
-      // The first op.law operands receive the kernel's adjoints.
-      const bool folding = fold_begin(op, 0, op.law);
-      const int32_t rc = exec_kernel(op);
-      if (folding) fold_end();
-      return rc;
+      if (op.flags & kCompensated) return exec_kernel_fold(op);
+      return exec_kernel(op);
     }
     case OpKind::For:
       return exec_for(op);
@@ -1564,7 +1549,7 @@ void ExecT<kBlk>::exec_insert(const Op& op) {
 // does; the inputs go in order, so a cell that two of them share gets
 // their updates in the kernel's order.
 template <bool kBlk>
-void ExecT<kBlk>::exec_density_backward(const Op& op) {
+inline void ExecT<kBlk>::exec_density_backward(const Op& op) {
   const KernelSite& site = m_.sites[op.aux];
   const int n = op.law;
   const int64_t len = site.scratch_len;
@@ -1592,38 +1577,64 @@ void ExecT<kBlk>::exec_density_backward(const Op& op) {
   }
 }
 
-// Starts a kCompensated op on cells themselves (not a block's lanes or
-// held copies, which exec_block_for adds compensated after the block):
-// each written operand in [first, first + count) whose cell has a
-// compensation gets a scratch copy of -0.0 (an op's contribution to an
-// element is then its additions in its order, exactly). False: nothing to
-// redirect.
+// A kCompensated kernel backward on cells themselves (not a block's held
+// copies, which exec_block_for adds compensated after the block): each
+// receiving input (the first op.law operands) whose cell has a
+// compensation is set aside and zeroed (-0.0), the kernel adds its
+// contribution, and each element of that is one compensated term.
 template <bool kBlk>
-bool ExecT<kBlk>::fold_begin(const Op& op, int first, int count) {
-  if constexpr (kBlk)
-    if (!blk_->flushing) return false;
-  redirect_.clear();
+int32_t ExecT<kBlk>::exec_kernel_fold(const Op& op) {
+  bool folds = true;
+  if constexpr (kBlk) folds = blk_->flushing || blk_->lane < 0;
+  // No allocation per call: this runs once per trip of a loop.
+  struct Saved {
+    double *cell, *comp, *keep;
+    int64_t len;
+  };
+  constexpr int kMaxSaved = 8;
+  Saved saved[kMaxSaved];
+  int n_saved = 0;
   int64_t total = 0;
-  for (int k = first; k < first + count && k < op.n_in; ++k) {
+  for (int k = 0; folds && k < op.law && k < op.n_in; ++k) {
     const ValueId v = in(op, k);
-    if (op.kind == OpKind::AdjAccum && !adj_writes(op, k)) continue;
     double* comp = comp_of(v);
     if (!comp) continue;
+    if constexpr (kBlk)
+      if (block_cell(v)) continue;
     bool seen = false;
-    for (const Redirect& r : redirect_) seen = seen || r.v == v.v;
+    for (int j = 0; j < n_saved; ++j) seen = seen || saved[j].comp == comp;
     if (seen) continue;
+    if (n_saved == kMaxSaved)
+      throw std::logic_error("StanLIR: too many compensated kernel inputs");
     const int64_t len = m_.types[v.v].size();
-    redirect_.push_back({v.v, real_cell(v), comp, nullptr, len});
+    saved[n_saved++] = {real_cell(v), comp, nullptr, len};
     total += len;
   }
-  if (redirect_.empty()) return false;
-  redirect_buf_.assign((size_t)total, -0.0);
-  int64_t at = 0;
-  for (Redirect& r : redirect_) {
-    r.scratch = redirect_buf_.data() + at;
-    at += r.len;
+  if (n_saved == 0) return exec_kernel(op);
+  double small[64];
+  std::unique_ptr<double[]> big;
+  double* keep = small;
+  if (total > 64) {
+    big.reset(new double[(size_t)total]);
+    keep = big.get();
   }
-  return true;
+  for (int j = 0; j < n_saved; ++j) {
+    Saved& sv = saved[j];
+    sv.keep = keep;
+    keep += sv.len;
+    std::copy_n(sv.cell, sv.len, sv.keep);
+    std::fill_n(sv.cell, sv.len, -0.0);
+  }
+  const int32_t rc = exec_kernel(op);
+  for (int j = 0; j < n_saved; ++j) {
+    const Saved& sv = saved[j];
+    for (int64_t i = 0; i < sv.len; ++i) {
+      const double term = sv.cell[i];
+      sv.cell[i] = sv.keep[i];
+      if (rc == 0) fold_add(sv.cell[i], term, sv.comp[i]);
+    }
+  }
+  return rc;
 }
 
 // A kCompensated adjoint op on cells themselves (not a block's lanes or
@@ -1646,7 +1657,9 @@ bool ExecT<kBlk>::fold_each(const Op& op) {
         c[i] += x;
     }
   };
-  const auto acc = [&](int k) { return Acc{C(in(op, k)), comp_of(in(op, k))}; };
+  const auto acc = [&](int k) __attribute__((always_inline)) {
+    return Acc{C(in(op, k)), comp_of(in(op, k))};
+  };
   switch (mode) {
     case AdjMode::Whole: {
       const Acc c = acc(0);
@@ -1757,13 +1770,46 @@ bool ExecT<kBlk>::fold_each(const Op& op) {
                     seed = in(op, 5);
       const int64_t la = L(a), lb = L(b);
       const BinaryOp bop = (BinaryOp)(op.aux & 0xFFFFu);
-      for (int64_t n = 0, len = L(seed); n < len; ++n) {
-        const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n;
-        double ta = -0.0, tb = -0.0;
-        binary_pullback(bop, op.law, V(a)[ia], V(b)[ib], V(y)[n], V(seed)[n],
-                        ta, tb);
-        if (act_a) ca(ia, ta);
-        if (act_b) cb(ib, tb);
+      const double *av = V(a), *bv = V(b), *yv = V(y), *sv = V(seed);
+      // The terms as exec_adj_accum adds them: -0.0 + t for the common
+      // rules, then binary_pullback.
+      const auto loop = [&](auto rule) __attribute__((always_inline)) {
+        for (int64_t n = 0, len = L(seed); n < len; ++n) {
+          const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n;
+          double ta = -0.0, tb = -0.0;
+          rule(av[ia], bv[ib], yv[n], sv[n], ta, tb);
+          if (act_a) ca(ia, ta);
+          if (act_b) cb(ib, tb);
+        }
+      };
+      switch (bop) {
+        case BinaryOp::Add:
+          loop([](double, double, double, double t, double& ta, double& tb) {
+            ta += t;
+            tb += t;
+          });
+          break;
+        case BinaryOp::Sub:
+          loop([](double, double, double, double t, double& ta, double& tb) {
+            ta += t;
+            tb -= t;
+          });
+          break;
+        case BinaryOp::Mul:
+          loop(
+              [](double a, double b, double, double t, double& ta, double& tb) {
+                ta += t * b;
+                tb += t * a;
+              });
+          break;
+        default: {
+          const uint8_t law = op.law;
+          loop([bop, law](double a, double b, double y, double t, double& ta,
+                          double& tb) {
+            binary_pullback(bop, law, a, b, y, t, ta, tb);
+          });
+          break;
+        }
       }
       return true;
     }
@@ -1771,29 +1817,32 @@ bool ExecT<kBlk>::fold_each(const Op& op) {
       const ValueId a = in(op, 3), b = in(op, 4), c = in(op, 5);
       const ValueId y = in(op, 6), seed = in(op, 7);
       const int64_t la = L(a), lb = L(b), lc = L(c);
-      const bool act[3] = {((op.aux >> 16) & 1u) != 0,
-                           ((op.aux >> 17) & 1u) != 0,
-                           ((op.aux >> 18) & 1u) != 0};
-      const Acc cs[3] = {act[0] ? acc(0) : Acc{nullptr, nullptr},
-                         act[1] ? acc(1) : Acc{nullptr, nullptr},
-                         act[2] ? acc(2) : Acc{nullptr, nullptr}};
+      const double *av = V(a), *bv = V(b), *cv = V(c), *yv = V(y),
+                   *sv = V(seed);
+      const Acc none{nullptr, nullptr};
+      const Acc ca = ((op.aux >> 16) & 1u) ? acc(0) : none;
+      const Acc cb = ((op.aux >> 17) & 1u) ? acc(1) : none;
+      const Acc cc = ((op.aux >> 18) & 1u) ? acc(2) : none;
       const bool mix = (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
+      const bool neg_p = (op.aux & kRuleNegProduct) != 0;
+      const bool neg_c = (op.aux & kRuleNegAddend) != 0;
       for (int64_t n = 0, len = L(seed); n < len; ++n) {
-        const double t = V(seed)[n];
-        const int64_t ix[3] = {la == 1 ? 0 : n, lb == 1 ? 0 : n,
-                               lc == 1 ? 0 : n};
-        double d[3] = {-0.0, -0.0, -0.0};
+        const double t = sv[n];
+        const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n,
+                      ic = lc == 1 ? 0 : n;
         if (mix) {
-          special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, V(a)[ix[0]], V(b)[ix[1]],
-                           V(c)[ix[2]], V(y)[n], t, d);
-        } else {
-          const double pa = t * V(b)[ix[1]], pb = t * V(a)[ix[0]];
-          d[0] = (op.aux & kRuleNegProduct) ? -0.0 - pa : -0.0 + pa;
-          d[1] = (op.aux & kRuleNegProduct) ? -0.0 - pb : -0.0 + pb;
-          d[2] = (op.aux & kRuleNegAddend) ? -0.0 - t : -0.0 + t;
+          double d[3] = {-0.0, -0.0, -0.0};
+          special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, av[ia], bv[ib], cv[ic],
+                           yv[n], t, d);
+          if (ca.c) ca(ia, d[0]);
+          if (cb.c) cb(ib, d[1]);
+          if (cc.c) cc(ic, d[2]);
+          continue;
         }
-        for (int k = 0; k < 3; ++k)
-          if (act[k]) cs[k](ix[k], d[k]);
+        const double pa = t * bv[ib], pb = t * av[ia];
+        if (ca.c) ca(ia, neg_p ? -0.0 - pa : -0.0 + pa);
+        if (cb.c) cb(ib, neg_p ? -0.0 - pb : -0.0 + pb);
+        if (cc.c) cc(ic, neg_c ? -0.0 - t : -0.0 + t);
       }
       return true;
     }
@@ -1831,15 +1880,7 @@ bool ExecT<kBlk>::fold_each(const Op& op) {
 }
 
 template <bool kBlk>
-void ExecT<kBlk>::fold_end() {
-  for (const Redirect& r : redirect_)
-    for (int64_t i = 0; i < r.len; ++i)
-      fold_add(r.cell[i], r.scratch[i], r.comp[i]);
-  redirect_.clear();
-}
-
-template <bool kBlk>
-int32_t ExecT<kBlk>::exec_kernel(const Op& op) {
+inline int32_t ExecT<kBlk>::exec_kernel(const Op& op) {
   if (op.kind == OpKind::CallKernel &&
       op.sub >= (uint16_t)KernelCall::DensityBackwardPop) {
     exec_density_backward(op);

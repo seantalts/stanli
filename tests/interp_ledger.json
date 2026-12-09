@@ -490,12 +490,5 @@
    "fixtures/zero_size_kernels"
   ],
   "state": "solver_disagree"
- },
- {
-  "cause": "cancellation fixture: terms of +-1e300 and O(1) parts. The compiled path folds the target over the loop's trips compensated (kCompensated): -28.44 at point 0. The MIR interpreter adds in trip order and loses each partial sum before a +-1e300 pair: -3.79. The value from the doubles at 500 digits is -29.61",
-  "models": [
-   "fixtures/region_map_cancel"
-  ],
-  "state": "disagree"
  }
 ]

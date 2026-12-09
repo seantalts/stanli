@@ -22,16 +22,10 @@
 #include <stanli/rhs_arg.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <limits>
-
 #include <stan/math.hpp>
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -187,23 +181,8 @@ void check(const std::string& name, const stanli::mir::FunDef& f,
       for (auto v : yv) reference.push_back(bits(v.adj()));
       for (auto v : tv2) reference.push_back(bits(v.adj()));
     }
-    // The program's folds across loop trips are compensated (kCompensated),
-    // the var reference's sequential: equal bits but for those, which may
-    // round apart by a few ULP.
-    bool close = got.gradient.size() == reference.size();
-    for (size_t k = 0; close && k < reference.size(); ++k) {
-      double a, b;
-      std::memcpy(&a, &got.gradient[k], sizeof a);
-      std::memcpy(&b, &reference[k], sizeof b);
-      const double scale = std::max(std::fabs(b), 1e-300);
-      close = a == b || (std::isnan(a) && std::isnan(b)) ||
-              std::fabs(a - b) <=
-                  4 * std::numeric_limits<double>::epsilon() * scale;
-      if (!close)
-        std::printf("FAIL %s: gradient %zu %.17g, var %.17g\n", name.c_str(), k,
-                    a, b);
-    }
-    expect_true(name + ": weighted callback gradient within 4 ulp", close);
+    expect_true(name + ": weighted callback gradient bits",
+                got.gradient == reference);
   }
 }
 

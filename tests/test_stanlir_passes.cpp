@@ -2456,11 +2456,8 @@ void test_vectorize_special_kernels() {
                      count(p, OpKind::Binary, BinaryOp::MultiplyLog),
                  1);
     expect_count(tag + "no log_mix", count(p, OpKind::Ternary), 0);
-    // The kernels sum the broadcast scalar's terms themselves, which the
-    // program's compensated fold (kCompensated) does not describe: its
-    // gradient may differ in the last bits.
-    check_parity(tag + "special kernels", before, p, pts, 1e-14);
-    check_parity(tag + "special kernels native", before, p, pts, 1e-14, true);
+    check_parity(tag + "special kernels", before, p, pts);
+    check_parity(tag + "special kernels native", before, p, pts, 0.0, true);
   }
   Prog cb = program(FunctionRole::Callback);
   pass_vectorize_for_interp(cb.m, cb.fn);

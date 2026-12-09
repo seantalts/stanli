@@ -927,11 +927,7 @@ static void test_udf_tail_branch() {
     Executor ex(cm.program);
     ex.params_data()[0] = mu0;
     double grad = 0;
-    // The target's fold over observations is compensated: against the
-    // 60-digit value (mpmath), not the var loop's sequential sum.
-    const double truth =
-        mu0 > 0 ? -42698.66056448894900938671 : -38348.78611090873212984913;
-    expect_ulp("udf tail branch lp" + at, ex.gradient(&grad), truth);
+    expect_ulp("udf tail branch lp" + at, ex.gradient(&grad), lp.val());
     expect_ulp("udf tail branch grad" + at, grad, mu.adj(), 10);
     stan::math::recover_memory();
   }
@@ -970,10 +966,8 @@ static void test_udf_packed_branch() {
   // traced to one op. A 60-digit mpmath evaluation at (a0, b0) gives
   // 351.17603325812319 and 50.908421919336608; the var loop is 14.8 and
   // 9.4 ULP from those values.
-  // The folds over observations are compensated, so the gradient is held
-  // to those 60-digit values (b measured 3 ULP).
-  expect_ulp("udf packed branch grad a", grad[0], 351.17603325812319);
-  expect_ulp("udf packed branch grad b", grad[1], 50.908421919336608, 4);
+  expect_ulp("udf packed branch grad a", grad[0], a.adj());
+  expect_ulp("udf packed branch grad b", grad[1], b.adj(), 10);
   stan::math::recover_memory();
 }
 
@@ -2257,10 +2251,7 @@ static void test_udf_param_branch() {
     ex.params_data()[0] = mu0;
     double grad = 0;
     const std::string at = " at mu=" + std::to_string(mu0);
-    // A compensated fold: against the 60-digit value (mpmath).
-    const double truth =
-        mu0 > 0 ? -42567.23836608804700798665 : -38289.17869025696434036523;
-    expect_ulp("udf param branch lp" + at, ex.gradient(&grad), truth);
+    expect_ulp("udf param branch lp" + at, ex.gradient(&grad), lp.val());
     expect_ulp("udf param branch grad" + at, grad, mu.adj());
     stan::math::recover_memory();
   }
@@ -2527,14 +2518,8 @@ int main() {
     for (int n = 0; n < 10; ++n)
       reference += stan::math::normal_lpdf<true>(x, 0.0, 1.0);
     reference.grad();
-    // The target's fold across the loop's trips is compensated
-    // (kCompensated): within one ULP of the true value, where Stan's
-    // sequential sum can be further.
-    expect_true_lp("invariant loop lp", lp, -0.800000000000000088817842, 1);
-    // The loop's fold across trips is compensated (kCompensated): the
-    // gradient is within one ULP of its true value (Fraction / mpmath),
-    // where Stan's sequential sum can be further.
-    expect_true_lp("invariant loop grad", grad, -4.000000000000000222, 1);
+    expect_eq("invariant loop lp", lp, reference.val());
+    expect_eq("invariant loop grad", grad, x.adj());
     stan::math::recover_memory();
 
     Executor local_ex(std::move(local_terms.program));
@@ -2549,10 +2534,8 @@ int main() {
       reference += 0.25 * x;
     }
     reference.grad();
-    expect_true_lp("invariant local terms lp", local_lp,
-                   -2.200000000000000299760217, 1);
-    expect_true_lp("invariant local terms grad", grad, -13.500000000000000888,
-                   1);
+    expect_eq("invariant local terms lp", local_lp, reference.val());
+    expect_eq("invariant local terms grad", grad, x.adj());
     stan::math::recover_memory();
   }
 
@@ -3384,11 +3367,8 @@ int main() {
     var acc = (((((t1 + t2) + t3) + t4) + t5) + t6);
     acc.grad();
     expect_eq("idx lp", lp, acc.val());
-    // v[2] is gathered twice: its adjoint is a compensated fold, within one
-    // ULP of the true -3.5 * v[2] + 1.
     for (int i = 0; i < 3; ++i)
-      if (i != 1) expect_eq("idx gv" + std::to_string(i), grad[i], v(i).adj());
-    expect_true_lp("idx gv1", grad[1], 3.4499999999999998889776975, 1);
+      expect_eq("idx gv" + std::to_string(i), grad[i], v(i).adj());
     for (int i = 0; i < 6; ++i)
       expect_eq("idx gM" + std::to_string(i), grad[3 + i], M(i).adj());
     stan::math::recover_memory();
@@ -4007,8 +3987,7 @@ int main() {
     expect_true_lp("repm lp", lp, -16.20364548181574482087251, 1);
     for (int i = 0; i < 3; ++i)
       expect_eq("repm ga" + std::to_string(i), grad[i], a(i).adj());
-    // Six copies of s: a compensated fold, within one ULP of -1.5 * s.
-    expect_true_lp("repm gs", grad[3], -0.15000000000000000832667, 1);
+    expect_eq("repm gs", grad[3], s.adj());
     stan::math::recover_memory();
   }
 
@@ -4413,14 +4392,10 @@ int main() {
     acc += stan::math::sum(stan::math::pow(x, 1));
     for (double e : {1.0, 3.0, 2.0, 0.5}) acc += stan::math::pow(t, e);
     acc.grad();
-    // Target terms of several elements fold compensated: within two ULP of
-    // the true value (mpmath; each term rounds by itself).
-    expect_true_lp("pow data exponent lp", lp, 8416.581895486179553939192, 2);
+    expect_eq("pow data exponent lp", lp, acc.val());
     for (int k = 0; k < 5; ++k)
       expect_eq("pow data exponent g" + std::to_string(k), grad[k], x(k).adj());
-    // Four terms in t: a compensated fold, within one ULP of the true value.
-    expect_true_lp("pow data exponent gt", grad[5], 9.108529009653515035077214,
-                   1);
+    expect_eq("pow data exponent gt", grad[5], t.adj());
     stan::math::recover_memory();
   }
 
@@ -4701,9 +4676,7 @@ int main() {
         stan::math::normal_lpdf<true>(stan::math::to_vector(h2), 0.0, 1.0) +
         stan::math::normal_lpdf<true>(theta, 0.0, 1.0);
     acc.grad();
-    // A target term of several elements folds compensated: within one ULP
-    // of the true value.
-    expect_true_lp("idxassign lp", lp, -1.539999999999999960031971, 1);
+    expect_eq("idxassign lp", lp, acc.val());
     expect_eq("idxassign g0", grad[0], theta.adj());
     stan::math::recover_memory();
   }

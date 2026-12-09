@@ -41,6 +41,7 @@
 #include "../kernels/densities_impl.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -1589,6 +1590,68 @@ namespace {
 
 using ValueMap = std::unordered_map<uint32_t, ValueId>;
 
+// The fewest terms (per element of the cell) whose sum folds compensated
+// (kCompensated). Measured on the UDF density pilots against 80-digit
+// values, a sequential sum is off by up to 12 ULP at 64 terms, 27 at 128
+// and 210 at 1000; a compensated one stays within 4. The line sits where
+// the LDA loop (400 terms per element, 4110 ULP sequential) and the pilots
+// (1000) fold, and where the cost of folding a sum stays under 1%.
+constexpr int64_t kFoldMinTerms = 256;
+
+// A For loop's trip count, or a bound on it, from what preparation knows:
+// constant and data bounds, and a bound that reads an element of a
+// constant or data array (`for (i in 1:J[n])`: at most max(J) trips).
+// -1 when neither is known.
+int64_t static_trips(const Module& m, const std::vector<uint32_t>& def_op,
+                     const Op& loop) {
+  if (loop.kind != OpKind::For || loop.n_in < 2) return -1;
+  // The smallest (want_max false) or largest value that v can take.
+  std::function<bool(ValueId, bool, double*)> range;
+  range = [&](ValueId v, bool want_max, double* x) {
+    if (v.v >= def_op.size() || def_op[v.v] == kNone) return false;
+    const Op& d = m.ops[def_op[v.v]];
+    const auto values = [&](const double* p, int64_t n) {
+      if (!p || n < 1) return false;
+      double r = p[0];
+      for (int64_t k = 1; k < n; ++k)
+        r = want_max ? std::max(r, p[k]) : std::min(r, p[k]);
+      *x = r;
+      return true;
+    };
+    const int64_t n = m.type(v).size();
+    switch (d.kind) {
+      case OpKind::Const:
+        return d.aux + n <= m.pool.size() && values(m.pool.data() + d.aux, n);
+      case OpKind::Arg:
+        return d.aux + n <= m.data_pool.size() &&
+               values(m.data_pool.data() + d.aux, n);
+      case OpKind::Cast:
+        return d.sub != (uint16_t)CastOp::ToI1 &&
+               range(m.in(d, 0), want_max, x);
+      case OpKind::Extract: {
+        // Any element of the array.
+        const ValueId a = m.in(d, 0);
+        if (a.v >= def_op.size() || def_op[a.v] == kNone) return false;
+        const Op& da = m.ops[def_op[a.v]];
+        const int64_t na = m.type(a).size();
+        if (da.kind == OpKind::Const)
+          return da.aux + na <= m.pool.size() &&
+                 values(m.pool.data() + da.aux, na);
+        if (da.kind == OpKind::Arg)
+          return da.aux + na <= m.data_pool.size() &&
+                 values(m.data_pool.data() + da.aux, na);
+        return false;
+      }
+      default:
+        return false;
+    }
+  };
+  double lo, hi;
+  if (!range(m.in(loop, 0), false, &lo) || !range(m.in(loop, 1), true, &hi))
+    return -1;
+  return std::max<int64_t>(0, (int64_t)hi - (int64_t)lo + 1);
+}
+
 class ReverseAd {
  public:
   ReverseAd(Module& m, uint32_t fn_idx, AdOptions opt)
@@ -1673,6 +1736,7 @@ class ReverseAd {
     return b_.new_value(t);
   }
   ValueId adj_read(ValueId v) {
+    settle(v);
     return b_.emit1(OpKind::AdjRead, 0, {v}, [&] {
       Type t = m_.type(v);
       t.flags = 0;
@@ -1682,63 +1746,39 @@ class ReverseAd {
   void accum(AdjMode mode, const std::vector<ValueId>& ins, uint32_t aux = 0,
              uint8_t law = 0) {
     uint8_t flags = kEffect;
-    bool across_trips = false;
+    if (mode == AdjMode::InsertPull) settle(ins[1]);  // it reads that cell
     if (mode != AdjMode::Assign)
       for (int k = 0; k < 3 && k < (int)ins.size(); ++k)
-        if (adj_writes(mode, aux, law, k) && fold(ins[(size_t)k])) {
+        if (adj_writes(mode, aux, law, k) &&
+            (fold(ins[(size_t)k]) || many(mode, ins, k)))
           flags |= kCompensated;
-          across_trips = true;
-        }
-    // An op that adds many terms to one element (a vectorized loop's sum
-    // into a scalar's cell, a broadcast operand's rule, a scatter) folds
-    // them the same way, and the compensation goes into the cell right
-    // after it, unless a loop's fold already takes it.
-    std::vector<ValueId> comps;
-    if (!across_trips && mode != AdjMode::Assign) {
-      int seed = -1;
-      switch (mode) {
-        case AdjMode::Whole:
-          seed = 1;
-          break;
-        case AdjMode::GatherFrom:
-        case AdjMode::SelectRoute:
-          seed = 2;
-          break;
-        case AdjMode::UnaryRule:
-          seed = 3;
-          break;
-        case AdjMode::BinaryRule:
-          seed = 5;
-          break;
-        case AdjMode::TernaryRule:
-          seed = 7;
-          break;
-        default:
-          break;
-      }
-      for (int k = 0; k < 3 && k < (int)ins.size(); ++k) {
-        if (!adj_writes(mode, aux, law, k)) continue;
-        const bool many = mode == AdjMode::Scatter ||
-                          (seed >= 0 && m_.type(ins[(size_t)k]).size() == 1 &&
-                           m_.type(ins[(size_t)seed]).size() > 1);
-        if (!many) continue;
-        const ValueId c = comp_value(ins[(size_t)k]);
-        if (c.v == kNone) continue;
-        flags |= kCompensated;
-        comps.push_back(ins[(size_t)k]);
-        comps.push_back(c);
-      }
-    }
     b_.emit(OpKind::AdjAccum, (uint16_t)mode, ins, {}, aux, law, flags);
-    for (size_t k = 0; k < comps.size(); k += 2) {
-      b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
-              {comps[k], adj_read(comps[k + 1])}, {}, 0, 0, kEffect);
-      b_.emit(OpKind::AdjZero, 0, {comps[k + 1]}, {}, 0, 0, kEffect);
-    }
   }
   // The value of v's cell's compensation cell, made on first use; kNone
   // when v has no cell.
   ValueId comp_value(ValueId v);
+  // An adjoint op outside every loop that adds at least kFoldMinTerms terms
+  // to one element (a vectorized loop's sum into a scalar's cell: a
+  // broadcast operand's rule, a scatter, a sum): it folds them
+  // compensated, and the compensation reaches the cell when the cell is
+  // next read (settle), before a loop, or at the end of the Bwd.
+  bool many(AdjMode mode, const std::vector<ValueId>& ins, int k);
+  std::vector<std::pair<ValueId, ValueId>> pending_;  // (cell value, comp)
+  void settle(ValueId v);
+  void settle_all() {
+    for (const auto& p : pending_) flush_comp(p.first, p.second);
+    pending_.clear();
+  }
+  void flush_comp(ValueId cell_v, ValueId comp) {
+    const ValueId c = b_.emit1(OpKind::AdjRead, 0, {comp}, [&] {
+      Type t = m_.type(comp);
+      t.flags = 0;
+      return t;
+    }());
+    b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {cell_v, c}, {}, 0, 0,
+            kEffect);
+    b_.emit(OpKind::AdjZero, 0, {comp}, {}, 0, 0, kEffect);
+  }
   // Folds across loop trips (kCompensated): an addition, inside the reverse
   // of a loop, to the cell of a value from outside the loop, whose cell no
   // value inside the loop shares. Such a cell gets a compensation cell,
@@ -1766,6 +1806,7 @@ class ReverseAd {
   bool fold(ValueId v);
   struct OpenLoop {
     uint32_t body;
+    int64_t trips;                      // known at preparation, or -1
     std::vector<uint32_t> flush, zero;  // adjoint cells
   };
   std::vector<OpenLoop> loops_;  // the loops whose reverse is being emitted
@@ -1820,7 +1861,66 @@ ValueId ReverseAd::comp_value(ValueId v) {
   return it->second;
 }
 
+bool ReverseAd::many(AdjMode mode, const std::vector<ValueId>& ins, int k) {
+  if (!loops_.empty() || m_.functions[fn_idx_].role == FunctionRole::Callback)
+    return false;
+  int seed = -1;
+  switch (mode) {
+    case AdjMode::Whole:
+      seed = 1;
+      break;
+    case AdjMode::Scatter:
+      seed = 1;
+      break;
+    case AdjMode::GatherFrom:
+    case AdjMode::SelectRoute:
+      seed = 2;
+      break;
+    case AdjMode::UnaryRule:
+      seed = 3;
+      break;
+    case AdjMode::BinaryRule:
+      seed = 5;
+      break;
+    case AdjMode::TernaryRule:
+      seed = 7;
+      break;
+    default:
+      return false;
+  }
+  const ValueId dst = ins[(size_t)k];
+  const int64_t terms = m_.type(ins[(size_t)seed]).size();
+  if (terms < kFoldMinTerms) return false;
+  // One element gets every term (a scatter's targets are its own business
+  // unless the cell has one element).
+  if (m_.type(dst).size() != 1) return false;
+  const ValueId comp = comp_value(dst);
+  if (comp.v == kNone) return false;
+  for (const auto& p : pending_)
+    if (p.second.v == comp.v) return true;
+  pending_.push_back({dst, comp});
+  return true;
+}
+
+void ReverseAd::settle(ValueId v) {
+  const Function& fn = m_.functions[fn_idx_];
+  if (v.v >= fn.val_to_adj_cell.size() || fn.val_to_adj_cell[v.v] == kNone)
+    return;
+  const uint32_t cell = fn.val_to_adj_cell[v.v];
+  for (size_t k = 0; k < pending_.size(); ++k) {
+    const ValueId cv = pending_[k].first;
+    if (fn.val_to_adj_cell[cv.v] != cell) continue;
+    flush_comp(cv, pending_[k].second);
+    pending_.erase(pending_.begin() + (ptrdiff_t)k);
+    return;
+  }
+}
+
 bool ReverseAd::fold(ValueId v) {
+  // A callback (an ODE right-hand side, an algebraic system) runs its
+  // loops over a few state elements, many times per gradient: its sums
+  // stay sequential, the rule's cost without its accuracy.
+  if (m_.functions[fn_idx_].role == FunctionRole::Callback) return false;
   if (loops_.empty() || v.v >= info_.defined.size() || !info_.defined[v.v] ||
       !active(m_, v) || va_[v.v])
     return false;
@@ -1831,6 +1931,25 @@ bool ReverseAd::fold(ValueId v) {
   OpenLoop& inner = loops_.back();
   for (uint32_t u : members_[cell])
     if (inside(info_.def_region[u], inner.body)) return false;
+  // The terms: one per trip of each loop of the nest that v is outside of.
+  // Fewer than kFoldMinTerms, all known at preparation, stay sequential.
+  int64_t terms = 1;
+  bool outside = false;
+  for (const OpenLoop& l : loops_) {
+    outside = outside || !inside(info_.def_region[v.v], l.body);
+    if (!outside) continue;
+    if (l.trips < 0 || terms < 0) {
+      terms = -1;
+    } else {
+      terms =
+          std::min<int64_t>(terms * std::max<int64_t>(l.trips, 0), INT32_MAX);
+    }
+  }
+  // A cell of several elements (a vector that the loop indexes) gets the
+  // terms spread over its elements: compensated when they average at least
+  // kFoldMinTerms per element.
+  const int64_t size = std::max<int64_t>(1, m_.type(v).size());
+  if (terms >= 0 && terms < kFoldMinTerms * size) return false;
   comp_value(v);
   const auto note = [](std::vector<uint32_t>& cells, uint32_t c) {
     if (std::find(cells.begin(), cells.end(), c) == cells.end())
@@ -2816,19 +2935,30 @@ void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
           kEffect | kMayThrow | fold_flag);
 }
 
-// kCompensated on each TargetAdd inside a loop, and on one that adds several
-// terms: the target's fold across trips and terms is compensated
-// (IrFrame::lp_comp), whichever engine runs it.
+// kCompensated on each TargetAdd that adds at least kFoldMinTerms terms
+// over its loops' trips and its own elements (known at preparation; a loop
+// whose trip count is not known counts as many): the target's fold is then
+// compensated (IrFrame::lp_comp), whichever engine runs it.
 void mark_target_folds(Module& m, uint32_t fn_idx) {
+  if (m.functions[fn_idx].role == FunctionRole::Callback) return;
   const FnInfo info = analyze(m, fn_idx);
+  std::vector<uint32_t> loop_of(m.regions.size(), kNone);  // body -> loop op
+  for (uint32_t oi : info.ops)
+    if (is_loop(m.ops[oi].kind))
+      for (int k = 0; k < m.ops[oi].n_regions; ++k)
+        loop_of[m.ops[oi].first_region + (uint32_t)k] = oi;
   for (uint32_t oi : info.ops) {
     Op& op = m.ops[oi];
     if (op.kind != OpKind::TargetAdd) continue;
-    bool fold = m.type(m.in(op, 0)).size() > 1;
-    for (uint32_t r = info.op_region[oi]; !fold && r != kNone;
-         r = info.region_parent[r])
-      fold = info.region_repeated[r] != 0;
-    if (fold) op.flags |= kCompensated;
+    int64_t terms = m.type(m.in(op, 0)).size();
+    for (uint32_t r = info.op_region[oi]; r != kNone && terms >= 0;
+         r = info.region_parent[r]) {
+      if (loop_of[r] == kNone) continue;
+      const Op& loop = m.ops[loop_of[r]];
+      const int64_t t = static_trips(m, info.def_op, loop);
+      terms = t < 0 ? -1 : std::min<int64_t>(terms * t, INT32_MAX);
+    }
+    if (terms < 0 || terms >= kFoldMinTerms) op.flags |= kCompensated;
   }
 }
 
@@ -2841,6 +2971,7 @@ std::vector<ValueId> yield_values(const Module& m, uint32_t r) {
 }
 
 void ReverseAd::gen_for(uint32_t oi, ValueMap& map) {
+  settle_all();
   const Op op = m_.ops[oi];
   const uint32_t body_idx = op.first_region;
   const std::vector<ValueId> all_args = m_.regions[body_idx].args;
@@ -2874,7 +3005,7 @@ void ReverseAd::gen_for(uint32_t oi, ValueMap& map) {
   std::vector<Transfer> tr;
   for (int k = 0; k < n; ++k)
     tr.push_back({args[(size_t)k], yields[(size_t)k]});
-  loops_.push_back({body_idx, {}, {}});
+  loops_.push_back({body_idx, static_trips(m_, info_.def_op, op), {}, {}});
   gen_region(body_idx, tr, map);
   b_.emit(OpKind::Yield, 0, {}, {});
   b_.set_region(parent);
@@ -2905,6 +3036,7 @@ void ReverseAd::gen_for(uint32_t oi, ValueMap& map) {
 }
 
 void ReverseAd::gen_while(uint32_t oi, ValueMap& map) {
+  settle_all();
   const Op op = m_.ops[oi];
   const uint32_t rb = op.first_region, ra = op.first_region + 1;
   const std::vector<ValueId> bargs = m_.regions[rb].args;
@@ -3012,6 +3144,7 @@ AdResult ReverseAd::run() {
   // Bwd.
   res.bwd_fn = b_.begin_function(FunctionRole::Bwd);
   gen_region(src.body, {}, {});
+  settle_all();
   {
     Function& bwd = m_.functions[res.bwd_fn];
     const Function& s = m_.functions[fn_idx_];
