@@ -5,12 +5,15 @@
 
 #include <stanli/dense_blas.hpp>
 #include <stanli/kernel_types.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/row_kernel.hpp>
 #include <stanli/stanlir_parfor.hpp>
 #include <stanli/threading.hpp>
 
 #include <atomic>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -153,11 +156,55 @@ void check_team() {
               row_dispatch_counts().serial >= before.serial + 1);
 }
 
+// OP_REDUCE_ROWS cuts its rows into chunks; rows are independent, so a team
+// gives the bits of one thread.
+void check_reduce_rows() {
+  const Kernel* k = find_kernel(OP_REDUCE_ROWS);
+  expect_true("OP_REDUCE_ROWS declares its rows", k && k->row_cost);
+  if (!k || !k->row_cost) return;
+  const int64_t N = 100000, K = 5;
+  std::vector<double> x((size_t)(N * K));
+  for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.37 * (double)i) * 3;
+  const int idata[1] = {(int)K};
+  const auto run = [&](ReduceExecutionContext* team, std::vector<double>* adj) {
+    std::vector<double> out((size_t)N), seed((size_t)N);
+    for (int64_t r = 0; r < N; ++r) seed[(size_t)r] = 1.0 + 0.01 * (double)r;
+    adj->assign(x.size(), 0.0);
+    EvalState eval;
+    eval.reduce = team;
+    KernelCtx c;
+    c.in[0] = Desc{x.data(), N * K};
+    c.n_in = 1;
+    c.out = Desc{out.data(), N};
+    c.idata = idata;
+    c.n_idata = 1;
+    c.variant = (uint8_t)ir::ReduceOp::LogSumExp;
+    c.eval_state = &eval;
+    k->forward(c);
+    c.out_adj_vec = Desc{seed.data(), N};
+    c.in_adj[0] = Desc{adj->data(), N * K};
+    k->backward(c);
+    return out;
+  };
+  std::vector<double> a0, a4;
+  const std::vector<double> one = run(nullptr, &a0);
+  if (!thread_safe_build()) return;
+  ReduceExecutionContext team(4);
+  const int64_t before = row_dispatch_counts().team;
+  const std::vector<double> four = run(&team, &a4);
+  expect_true("OP_REDUCE_ROWS: same values with a team", one == four);
+  expect_true("OP_REDUCE_ROWS: same adjoints with a team", a0 == a4);
+  if (performance_cores() >= 2)
+    expect_true("OP_REDUCE_ROWS ran on the team",
+                row_dispatch_counts().team >= before + 2);
+}
+
 }  // namespace
 
 int main() {
   check_plan();
   check_for();
   check_team();
+  check_reduce_rows();
   return finish("test_row_kernel");
 }

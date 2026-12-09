@@ -11,10 +11,12 @@
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/row_kernel.hpp>
 #include <stanli/stanlir.hpp>
 
 #include <stan/math.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <limits>
@@ -83,13 +85,37 @@ void lse_rows_bwd(KernelCtx& ctx) {
 // = the ReduceOp (Sum in order, or LogSumExp). Each row takes the
 // interpreter's reduce_value and its pullback reduce_pullback, so a row has
 // the bits of the Reduce op that a loop trip ran on it.
+// Kernel::row_cost: one row per output, about 6 ns per element (an
+// exponential for log_sum_exp, less for the others). Rows are independent,
+// so chunks of them give the same bits in any order.
+RowCost reduce_rows_cost(const int* idata, int64_t, const int64_t* in_len,
+                         int) {
+  const int64_t K = std::max(1, idata[0]);
+  return {in_len[0] / K, 6.0 * (double)K, 1};
+}
+
+// f(lo, hi) over the call's rows, in chunks when they are many.
+template <typename F>
+void over_rows(KernelCtx& ctx, int64_t rows, F&& f) {
+  const RowPlan plan = row_plan(
+      reduce_rows_cost(ctx.idata, ctx.n_idata, &ctx.in[0].len, ctx.n_in));
+  if (plan.chunks == 1) {
+    f(0, rows);
+    return;
+  }
+  auto chunk = [&](int64_t c) { f(plan.begin(c), plan.end(c)); };
+  row_for(ctx, plan, chunk);
+}
+
 void reduce_rows_fwd(KernelCtx& ctx) {
   assert(ctx.n_idata == 1);
   const int64_t K = ctx.idata[0];
   assert(K > 0 && ctx.in[0].len == ctx.out.len * K);
   const auto op = (ir::ReduceOp)ctx.variant;
-  for (int64_t r = 0; r < ctx.out.len; ++r)
-    ctx.out.data[r] = ir::reduce_row_value(op, ctx.in[0].data + r * K, K);
+  over_rows(ctx, ctx.out.len, [&](int64_t lo, int64_t hi) {
+    for (int64_t r = lo; r < hi; ++r)
+      ctx.out.data[r] = ir::reduce_row_value(op, ctx.in[0].data + r * K, K);
+  });
 }
 
 void reduce_rows_bwd(KernelCtx& ctx) {
@@ -97,10 +123,12 @@ void reduce_rows_bwd(KernelCtx& ctx) {
   assert(ctx.n_idata == 1);
   const int64_t K = ctx.idata[0];
   const auto op = (ir::ReduceOp)ctx.variant;
-  for (int64_t r = 0; r < ctx.out.len; ++r)
-    ir::reduce_row_pullback(op, ctx.in[0].data + r * K, K, ctx.out.data[r],
-                            ctx.out_adj_vec.data[r],
-                            ctx.in_adj[0].data + r * K);
+  over_rows(ctx, ctx.out.len, [&](int64_t lo, int64_t hi) {
+    for (int64_t r = lo; r < hi; ++r)
+      ir::reduce_row_pullback(op, ctx.in[0].data + r * K, K, ctx.out.data[r],
+                              ctx.out_adj_vec.data[r],
+                              ctx.in_adj[0].data + r * K);
+  });
 }
 
 // ---- plain sum over packed rows -------------------------------------------
@@ -280,8 +308,9 @@ void register_mixture_kernels() {
   register_kernel(OP_LOG_SUM_EXP_ROWS,
                   Kernel{lse_rows_fwd, lse_rows_bwd, lse_scratch});
   register_kernel(OP_SUM_ROWS, Kernel{sum_rows_fwd, sum_rows_bwd, nullptr});
-  register_kernel(OP_REDUCE_ROWS,
-                  Kernel{reduce_rows_fwd, reduce_rows_bwd, nullptr});
+  Kernel reduce_rows{reduce_rows_fwd, reduce_rows_bwd, nullptr};
+  reduce_rows.row_cost = reduce_rows_cost;
+  register_kernel(OP_REDUCE_ROWS, reduce_rows);
   register_kernel(
       OP_LSE2, with_cached_micro(Kernel{lse2_fwd, mix_bwd<2>, mix_scratch<2>},
                                  mix_micro<2>));
