@@ -485,6 +485,13 @@ struct KernelSite {
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
 bool is_table_unary(uint32_t opcode);
 
+// The Reduce op `op` (law 0, aux 0) over x[0, n), and its pullback with
+// result y and seed t into c[0, n): the interpreter's own reduce_value and
+// reduce_pullback, which OP_REDUCE_ROWS applies to each row.
+double reduce_row_value(ReduceOp op, const double* x, int64_t n);
+void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
+                         double t, double* c);
+
 // OP_DOT's forward value for a[0, n) and b[0, n) and its variant (0 or
 // kDotEigen); the kernel itself calls this function.
 double dot_value(const double* a, const double* b, int64_t n,

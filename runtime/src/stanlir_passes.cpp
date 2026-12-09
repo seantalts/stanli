@@ -5649,12 +5649,97 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
       *out = g;
       return true;
     };
+    // A row that the trip builds element by element: Inserts at known
+    // positions into a loop-invariant init, by the value of each version,
+    // with the lane (or loop-invariant scalar) stored at each position.
+    struct PartialRow {
+      vector<ValueId> elem;
+    };
+    std::unordered_map<uint32_t, PartialRow> partial;
     // 1 when op computes a row lane or a rows call, 0 when it would but
     // cannot, -1 when it is not such an op.
     auto row_op = [&](const Op& op) -> int {
       if (strict || !kernels || op.n_out != 1) return -1;
       const ValueId out0 = m.out(op, 0);
       const Type ot = m.type(out0);  // a copy: add_value grows m.types
+      if (op.kind == OpKind::Insert) {
+        // A row element by element (an unrolled inner loop): once every
+        // position holds a lane or a loop-invariant scalar, the trips' rows
+        // are one Gather of the elements' lanes in trip-major order.
+        const ValueId x = m.in(op, 0);
+        const auto pt = partial.find(x.v);
+        const int64_t w = len(m, x);
+        if (pt == partial.end() &&
+            !(outside(x) && w >= 2 && f64(m, x) && ot.rank == 1))
+          return -1;
+        if (!single_element_insert(m, op) || op.n_in != 3 ||
+            m.type(m.in(op, 2)).elem != Elem::F64)
+          return 0;
+        const vector<double>* at = known_of(m.in(op, 1));
+        if (!at || !std::all_of(at->begin(), at->end(), [&](double j) {
+              return j == (*at)[0] && j >= 0 && j < (double)w;
+            }))
+          return 0;
+        ValueId v;
+        if (!operand(m.in(op, 2), &v, true)) return 0;
+        PartialRow row = pt == partial.end()
+                             ? PartialRow{vector<ValueId>((size_t)w)}
+                             : pt->second;
+        row.elem[(size_t)(*at)[0]] = v;
+        partial[out0.v] = row;
+        if (!std::all_of(row.elem.begin(), row.elem.end(),
+                         [](ValueId e) { return e.valid(); }))
+          return 1;
+        vector<ValueId> pieces;
+        for (ValueId e : row.elem) {
+          if (len(m, e) == 1) {
+            Type bt = Type::vec((int32_t)trip, Elem::F64);
+            bt.flags = (uint8_t)(m.type(e).flags & kStaticVar);
+            const ValueId b = add_value(m, bt);
+            emitted.push_back(add_op(m, OpKind::Broadcast, 0, {e}, {b}));
+            e = b;
+          } else if (len(m, e) != trip) {
+            return 0;
+          }
+          pieces.push_back(e);
+        }
+        const ValueId all = add_value(m, row_type(ot, w));
+        emitted.push_back(add_op(m, OpKind::Concat, 0, pieces, {all}));
+        const vector<int32_t> idx =
+            rows_concat_index(trip, vector<int64_t>((size_t)w, 1));
+        const ValueId r = add_value(m, row_type(ot, w));
+        emitted.push_back(add_op(
+            m, OpKind::Gather, 0,
+            {all,
+             emit_const(vector<double>(idx.begin(), idx.end()), Elem::I32)},
+            {r}));
+        rows[out0.v] = r;
+        return 1;
+      }
+      if (op.kind == OpKind::Reduce && op.n_in == 1 && len(m, out0) == 1 &&
+          op.law == 0 && op.aux == 0 &&
+          ((ReduceOp)op.sub == ReduceOp::LogSumExp ||
+           (ReduceOp)op.sub == ReduceOp::Sum)) {
+        // A reduction of each trip's row: one OP_REDUCE_ROWS call, whose
+        // row r is reduce_value of trip r's row, as the trip computed it.
+        const auto rt = rows.find(m.in(op, 0).v);
+        if (rt == rows.end()) return -1;
+        const int64_t w = len(m, m.in(op, 0));
+        KernelSite rs;
+        if (!bind_kernel_site(OP_REDUCE_ROWS, (uint8_t)op.sub, {trip * w}, trip,
+                              {(int32_t)w}, nullptr, &rs))
+          return 0;
+        rs.may_throw = false;
+        rs.adjoint_mask = 0x1;
+        m.sites.push_back(std::move(rs));
+        const ValueId r = add_value(
+            m, lane_type(Elem::F64, (uint8_t)(ot.flags & kStaticVar)));
+        emitted.push_back(add_op(m, OpKind::CallKernel,
+                                 (uint16_t)KernelCall::Forward, {rt->second},
+                                 {r}, (uint32_t)m.sites.size() - 1, 0, 0));
+        vec[out0.v] = r;
+        return 1;
+      }
       KernelSite rs;
       if (op.kind == OpKind::CallKernel &&
           (KernelCall)op.sub == KernelCall::Forward && !(op.flags & kEffect) &&

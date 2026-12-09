@@ -1649,6 +1649,14 @@ void Exec::exec_adj_accum(const Op& op) {
 
 }  // namespace
 
+double reduce_row_value(ReduceOp op, const double* x, int64_t n) {
+  return reduce_value(op, 0, 0, x, n);
+}
+void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
+                         double t, double* c) {
+  reduce_pullback(op, x, n, y, t, c);
+}
+
 namespace {
 int32_t interpret_with(const Module& m, uint32_t fn_idx, IrFrame& frame,
                        Skips skips) noexcept {

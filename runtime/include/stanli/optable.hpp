@@ -100,6 +100,7 @@ namespace stanli {
   X(OP_LOG_SUM_EXP)                   \
   X(OP_LOG_SUM_EXP_ROWS)              \
   X(OP_SUM_ROWS)                      \
+  X(OP_REDUCE_ROWS)                   \
   X(OP_LSE2)                          \
   X(OP_LOG_DIFF_EXP)                  \
   X(OP_LOG_MIX)                       \

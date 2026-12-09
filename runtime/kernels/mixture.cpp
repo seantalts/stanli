@@ -11,6 +11,7 @@
 #include <stanli/extrema_grouping.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
 
 #include <stan/math.hpp>
 
@@ -75,6 +76,31 @@ void lse_rows_bwd(KernelCtx& ctx) {
     Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[0].data + off, K) +=
         scale * Eigen::Map<const Eigen::ArrayXd>(ctx.scratch + off, K);
   }
+}
+
+// ---- a StanLIR reduction over packed rows -----------------------------------
+// One flat row-major input of out.len rows, idata[0] = row width K; variant
+// = the ReduceOp (Sum in order, or LogSumExp). Each row takes the
+// interpreter's reduce_value and its pullback reduce_pullback, so a row has
+// the bits of the Reduce op that a loop trip ran on it.
+void reduce_rows_fwd(KernelCtx& ctx) {
+  assert(ctx.n_idata == 1);
+  const int64_t K = ctx.idata[0];
+  assert(K > 0 && ctx.in[0].len == ctx.out.len * K);
+  const auto op = (ir::ReduceOp)ctx.variant;
+  for (int64_t r = 0; r < ctx.out.len; ++r)
+    ctx.out.data[r] = ir::reduce_row_value(op, ctx.in[0].data + r * K, K);
+}
+
+void reduce_rows_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  assert(ctx.n_idata == 1);
+  const int64_t K = ctx.idata[0];
+  const auto op = (ir::ReduceOp)ctx.variant;
+  for (int64_t r = 0; r < ctx.out.len; ++r)
+    ir::reduce_row_pullback(op, ctx.in[0].data + r * K, K, ctx.out.data[r],
+                            ctx.out_adj_vec.data[r],
+                            ctx.in_adj[0].data + r * K);
 }
 
 // ---- plain sum over packed rows -------------------------------------------
@@ -212,6 +238,8 @@ void register_mixture_kernels() {
   register_kernel(OP_LOG_SUM_EXP_ROWS,
                   Kernel{lse_rows_fwd, lse_rows_bwd, lse_scratch});
   register_kernel(OP_SUM_ROWS, Kernel{sum_rows_fwd, sum_rows_bwd, nullptr});
+  register_kernel(OP_REDUCE_ROWS,
+                  Kernel{reduce_rows_fwd, reduce_rows_bwd, nullptr});
   register_kernel(
       OP_LSE2, with_cached_micro(Kernel{lse2_fwd, mix_bwd<2>, mix_scratch<2>},
                                  mix_micro<2>));
