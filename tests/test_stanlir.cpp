@@ -561,11 +561,11 @@ void test_recompute_in_loops() {
   const uint32_t bf = first_for(m, m.functions[M->ad.bwd_fn].body);
   expect_true("loop: both sweeps loop", ff != kNone && bf != kNone);
   if (ff == kNone || bf == kNone) return;
-  // The trip index (for the data read) and the sum s; the exps recompute
-  // from a, b and x_i, one exp each.
+  // The trip index, for the data read; a * x_i, the exps and their sum
+  // recompute from a, b and x_i, one op each.
   const int64_t pushed = pushed_doubles(m, m.ops[ff].first_region);
-  expect_true("loop: two doubles per trip, got " + std::to_string(pushed),
-              pushed == 2);
+  expect_true("loop: one double per trip, got " + std::to_string(pushed),
+              pushed == 1);
   // The carried sum's cell (read, zeroed, added to) and the two parameters;
   // no temporary has a cell.
   const int adj = adjoint_ops(m, m.ops[bf].first_region);

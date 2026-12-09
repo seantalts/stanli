@@ -1610,14 +1610,7 @@ class ReverseAd {
   bool pullback(const Op& op) const;
   void mark_reads(const Op& op);
   bool remat_op(uint32_t oi) const;
-  // R2: what recomputing an op costs (recompute_cost), and the users'
-  // recomputation costs that recomputing value x adds to (fits).
-  struct Cost {
-    int libm = 0;
-    int arith = 0;
-  };
-  bool recompute_cost(const Op& op, Cost* c) const;
-  bool fits(ValueId x, Cost add, bool apply);
+  bool cheap_op(const Op& op) const;
   bool plan_remat();
   bool has_reverse(uint32_t oi) const;
   void plan_saves();
@@ -1706,7 +1699,6 @@ class ReverseAd {
   // Rematerialization: values the Bwd recomputes instead of saving, and Ifs
   // whose condition it recomputes instead of pushing a bit.
   std::vector<uint8_t> remat_, if_remat_;
-  std::vector<Cost> cost_;  // per recomputed value: its recomputation tree
   std::vector<uint32_t> uf_;
   std::vector<uint8_t> versioned_;           // in a cell class of plan_versions
   std::vector<std::vector<ValueId>> saves_;  // per region
@@ -2140,93 +2132,33 @@ bool ReverseAd::remat_op(uint32_t oi) const {
   }
 }
 
-// R2, the one cost rule: a loop body's reverse recomputes a value instead of
-// popping it when the tree of ops it recomputes (the value's op and its
-// operands that are recomputed too, down to popped, loop-invariant or
-// table values) calls libm at most once and does at most four arithmetic
-// ops. The same op on the same operand bits gives the same bits, and a
-// pure op that succeeded in the forward cannot fail on the same operands.
-// Table reads and integer index arithmetic (remat_op) cost nothing.
-constexpr int kRecomputeLibm = 1;
-constexpr int kRecomputeArith = 4;
-
-bool ReverseAd::recompute_cost(const Op& op, Cost* c) const {
-  *c = Cost{};
+// R2, the one cost rule: a loop body's reverse recomputes a needed value
+// instead of popping it when its op is one scalar arithmetic op or one libm
+// call (a pure Unary, Binary, Ternary, Cmp, Select or Cast) and its
+// operands are available there: popped, defined outside the loop, or
+// recomputed in turn. Each recomputed value is one op, so the reverse
+// recomputes at most what the forward computed. The same op on the same
+// operand bits gives the same bits, and a pure op that succeeded in the
+// forward cannot fail on the same operands. Table reads and integer index
+// arithmetic (remat_op) recompute too.
+bool ReverseAd::cheap_op(const Op& op) const {
   if (op.n_out != 1 || op.n_regions != 0 || (op.flags & kEffect)) return false;
   switch (op.kind) {
     case OpKind::Unary:
-      switch ((UnaryOp)op.sub) {
-        case UnaryOp::Neg:
-        case UnaryOp::Square:
-        case UnaryOp::Fabs:
-        case UnaryOp::Floor:
-        case UnaryOp::Ceil:
-        case UnaryOp::Trunc:
-        case UnaryOp::Round:
-        case UnaryOp::INeg:
-        case UnaryOp::IAbs:
-        case UnaryOp::Not:
-          c->arith = 1;
-          break;
-        default:
-          c->libm = 1;
-      }
-      break;
     case OpKind::Binary:
-      switch ((BinaryOp)op.sub) {
-        case BinaryOp::Pow:
-        case BinaryOp::Atan2:
-        case BinaryOp::Hypot:
-        case BinaryOp::LogSumExp:
-        case BinaryOp::LogDiffExp:
-        case BinaryOp::MultiplyLog:
-          c->libm = 1;
-          break;
-        default:
-          c->arith = 1;
-      }
-      break;
     case OpKind::Ternary:
-      if (op.sub == (uint16_t)TernaryOp::Fma)
-        c->arith = 1;
-      else
-        c->libm = 1;
-      break;
     case OpKind::Cmp:
     case OpKind::Select:
     case OpKind::Cast:
-      c->arith = 1;
-      break;
+      return m_.type(m_.out(op)).rank == 0;
     default:
       return false;
   }
-  return m_.type(m_.out(op)).size() == 1;
 }
 
-// Whether adding `add` to the recomputation of every recomputed user of x
-// (and theirs, transitively) stays within the rule; with `apply`, adds it.
-bool ReverseAd::fits(ValueId x, Cost add, bool apply) {
-  for (const auto& u : info_.uses[x.v]) {
-    const Op& op = m_.ops[u.first];
-    if (op.n_out != 1) continue;
-    const ValueId y = m_.out(op);
-    if (!remat_[y.v]) continue;
-    Cost& c = cost_[y.v];
-    if (!apply && (c.libm + add.libm > kRecomputeLibm ||
-                   c.arith + add.arith > kRecomputeArith))
-      return false;
-    if (!fits(y, add, apply)) return false;
-    if (apply) {
-      c.libm += add.libm;
-      c.arith += add.arith;
-    }
-  }
-  return true;
-}
-
-// Marks needed values inside a loop that the reverse recomputes (remat_op,
-// or the cost rule above), and marks their operands needed in turn.
-// Returns whether anything changed.
+// Marks needed values inside a loop that the reverse recomputes (remat_op
+// or cheap_op), and marks their operands needed in turn. Returns whether
+// anything changed.
 bool ReverseAd::plan_remat() {
   bool any = false, changed = true;
   while (changed) {
@@ -2236,25 +2168,10 @@ bool ReverseAd::plan_remat() {
       if (op.n_out != 1) continue;
       const ValueId y = m_.out(op);
       if (!needed_[y.v] || remat_[y.v] ||
-          !info_.region_repeated[info_.op_region[oi]])
+          !info_.region_repeated[info_.op_region[oi]] ||
+          !(remat_op(oi) || cheap_op(op)))
         continue;
-      Cost c;
-      if (!remat_op(oi)) {
-        if (!recompute_cost(op, &c)) continue;
-        for (int k = 0; k < op.n_in; ++k) {
-          const ValueId x = m_.in(op, k);
-          if (remat_[x.v]) {
-            c.libm += cost_[x.v].libm;
-            c.arith += cost_[x.v].arith;
-          }
-        }
-        if (c.libm > kRecomputeLibm || c.arith > kRecomputeArith ||
-            !fits(y, c, false))
-          continue;
-        fits(y, c, true);
-      }
       remat_[y.v] = 1;
-      cost_[y.v] = c;
       for (int k = 0; k < op.n_in; ++k) needed_[m_.in(op, k).v] = 1;
       changed = any = true;
     }
@@ -2916,7 +2833,6 @@ AdResult ReverseAd::run() {
   pb_.assign(no, 0);
   rev_.assign(no, 0);
   remat_.assign(nv, 0);
-  cost_.assign(nv, Cost{});
   if_remat_.assign(no, 0);
   versioned_.assign(nv, 0);
   plan_unit_seeds();
