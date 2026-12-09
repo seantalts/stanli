@@ -2,6 +2,7 @@
 #ifndef STANLI_OPTABLE_HPP
 #define STANLI_OPTABLE_HPP
 
+#include <stanli/row_kernel.hpp>
 #include <stanli/kernel_types.hpp>
 
 #include <cmath>
@@ -1167,6 +1168,11 @@ struct Kernel {
   // keeps the old description; comparing these exposes the mismatch.
   void (*fwd_micro_forward)(KernelCtx&) = nullptr;
   void (*cached_micro_backward)(KernelCtx&) = nullptr;
+  // A row-separable kernel (row_kernel.hpp) declares its rows and cost per
+  // row from a call's idata and input lengths; its forward and backward cut
+  // the rows by row_plan of the same. Null for every other kernel.
+  RowCost (*row_cost)(const int* idata, int64_t n_idata, const int64_t* in_len,
+                      int n_in) = nullptr;
 };
 
 inline Kernel with_cached_micro(Kernel k, CachedMicroFn micro) {

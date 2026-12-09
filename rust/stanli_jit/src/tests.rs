@@ -2474,3 +2474,51 @@ fn process_token_changes_in_a_fork_child() {
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     }
 }
+
+// ---- loops that call kernels -------------------------------------------------
+
+static mut SEEN_SLOT: usize = 0;
+
+extern "C" fn cb_kernel_peek(_: *mut u8, _: *mut u8, frame: *mut u8) -> i32 {
+    let t = tf(frame);
+    // SAFETY: the test sets SEEN_SLOT to a slot of the frame's vals.
+    let at = unsafe { SEEN_SLOT };
+    let v = t.vals[at];
+    t.errors.push(format!("{v}"));
+    0
+}
+
+/// A loop whose body calls a kernel keeps the scalars that no kernel reads
+/// in registers, as a light loop does: the kernel sees the slot of such a
+/// scalar as it was before the loop.
+#[test]
+fn a_loop_that_calls_a_kernel_keeps_scalars_in_registers() {
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let zero = b.konst(0.0);
+    let two = b.konst(2.0);
+    let three = b.konst(3.0);
+    let mut kept = 0;
+    let ys = b.for_loop(zero, two, &[zero], |b, i, carried| {
+        let s = b.binary(B_ADD, carried[0], i);
+        kept = s;
+        let y = b.scalar();
+        b.emit(op::CALL_KERNEL, 0, 0, &[x], &[y], 0, 0, 0);
+        let t = b.binary(B_MUL, s, three);
+        vec![t]
+    });
+    b.target_add(ys[0]);
+    b.entries[0] = fwd;
+    unsafe { SEEN_SLOT = b.types[kept as usize].2 as usize };
+    let mut table = callouts();
+    table[fns::CALL_KERNEL as usize] =
+        cb_kernel_peek as extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32 as usize;
+    let j = jit(&b.serialize(&offsets()), 2);
+    let mut t = TestFrame::new(&b, 0, vec![1.0], &table);
+    assert_eq!(t.run(&j, 0), 0);
+    assert_eq!(t.errors, vec!["0", "0", "0"]);
+    // s takes 0, 1 and 5 over the trips, and t is three times s.
+    assert_eq!(t.f.lp, 15.0);
+}

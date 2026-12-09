@@ -25,8 +25,9 @@
 // a run before they sleep, because a gradient evaluation dispatches a
 // forward and a reverse run within microseconds of each other, and waking a
 // sleeping thread costs tens of microseconds on macOS. The caller runs
-// chunks too, and it waits only for the chunks, not for every worker to
-// wake: a worker that wakes after the last chunk is claimed does nothing.
+// chunks too, and it waits only for chunks that a worker has started: a
+// worker that wakes late, or that is busy elsewhere, holds nothing up, and
+// when no worker comes the caller runs every chunk itself.
 #ifndef STANLI_STANLIR_PARFOR_HPP
 #define STANLI_STANLIR_PARFOR_HPP
 
@@ -79,11 +80,15 @@ class ParForTeam {
   ParForTeam& operator=(const ParForTeam&) = delete;
   int threads() const;
   // Runs work(state, i) exactly once for every i in [0, count), on the
-  // calling thread and the workers. Returns when every chunk has finished.
-  // If chunks throw, the other chunks still run, and run() then rethrows
-  // the exception of the lowest such i. A team runs one call at a time:
-  // reentry, from a chunk or from another thread, throws std::logic_error.
-  void run(size_t count, void* state, void (*work)(void*, size_t));
+  // calling thread and at most max_threads - 1 workers. Returns when every
+  // chunk has finished. Workers take chunks as they come; the caller runs
+  // whatever no worker has taken and waits only for chunks that a worker
+  // is running. If chunks throw, the other chunks still run, and run() then
+  // rethrows the exception of the lowest such i. A team runs one call at a
+  // time: reentry, from a chunk or from another thread, throws
+  // std::logic_error.
+  void run(size_t count, void* state, void (*work)(void*, size_t),
+           int max_threads = 1 << 20);
 
  private:
   struct Impl;

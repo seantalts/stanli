@@ -2,6 +2,7 @@
 
 #include <stanli/dense_blas.hpp>
 #include <stanli/message_sink.hpp>
+#include <stanli/row_kernel.hpp>
 #include <stanli/model_adapter.hpp>
 #include <stanli/rng_draw.hpp>
 
@@ -600,6 +601,7 @@ std::vector<ChainResult> run_nuts_chains(
             }
             progress_ready.notify_one();
           };
+        const ActiveChainScope running;
         run_one(c, one_progress, {});
       }
       {

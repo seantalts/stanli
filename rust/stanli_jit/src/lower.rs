@@ -1496,21 +1496,22 @@ pub(crate) fn straight_kernel_calls(m: &Module) -> usize {
 }
 
 /// Whether For or While `o` is a light loop (see `Promo`): its regions
-/// call no kernel and hold fewer than `LIGHT_OPS` ops.
+/// pass no pointer to a callout other than a kernel and hold fewer than
+/// `LIGHT_OPS` ops.
 fn light_loop(m: &Module, o: &Op) -> bool {
     light_regions(m, (0..o.n_regions as usize).map(|k| m.region_of(o, k)))
 }
 
 /// Whether the whole body of function `f` is light, as a light loop's
-/// regions are: it calls no kernel and holds fewer than `LIGHT_OPS` ops.
+/// regions are (`light_regions`).
 /// Such a body (a solver callback's right-hand side, typically) keeps its
 /// promoted scalars in variables from its entry (see `Promo`).
 fn light_body(m: &Module, f: &crate::slr1::Func) -> bool {
     light_regions(m, std::iter::once(f.body))
 }
 
-/// Whether regions `rs` call no kernel and hold fewer than `LIGHT_OPS` ops
-/// together.
+/// Whether regions `rs` pass no pointer to a callout other than a kernel
+/// and hold fewer than `LIGHT_OPS` ops together.
 fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
     fn calls(m: &Module, r: u32, depth: u32) -> bool {
         let ri = r as usize;
@@ -1519,7 +1520,7 @@ fn light_regions(m: &Module, rs: impl Iterator<Item = u32>) -> bool {
         }
         m.regions[ri].ops.iter().any(|&oi| {
             let io = m.ops[oi as usize];
-            passes_pointers(m, &io)
+            (passes_pointers(m, &io) && io.kind != op::CALL_KERNEL)
                 || (0..io.n_regions as usize).any(|k| calls(m, m.region_of(&io, k), depth + 1))
         })
     }
@@ -1810,9 +1811,10 @@ const EXACT_F64_INT: i64 = 1 << 53;
 /// body that defines them, and the loop never stores them. Failing paths
 /// leave promoted slots stale: a failed call's values are not used.
 ///
-/// Light loops call no kernel: a variable that lived across kernel calls
-/// would be spilled around each one, cost a store per iteration anyway, and
-/// lengthen register allocation with the size of the function.
+/// A light loop may call kernels: a kernel reads and writes only its
+/// operands, which are pinned to memory, so the variables of the other
+/// slots stay valid across the call (register allocation spills the ones
+/// that a call clobbers).
 #[derive(Default)]
 struct Promo {
     slots: HashSet<(Sp, i64)>,

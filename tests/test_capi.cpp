@@ -4787,6 +4787,86 @@ void test_output_columns() {
   stanli_model_free(without);
 }
 
+namespace {
+// A GLM over enough rows that its kernel cuts them into chunks
+// (row_kernel.hpp), and a chain's team runs the chunks with
+// threads_per_chain > 1: the draws of 4 chains must not depend on
+// threads_per_chain, with generated code and with the interpreter.
+std::string row_split_data(int N, int K, int G) {
+  std::ostringstream o;
+  o.precision(17);
+  o << "{\"N\":" << N << ",\"K\":" << K << ",\"G\":" << G << ",\"X\":[";
+  for (int n = 0; n < N; ++n) {
+    o << (n ? ",[" : "[");
+    for (int k = 0; k < K; ++k)
+      o << (k ? "," : "") << std::sin(0.37 * n + 1.3 * k) * (k + 1) * 0.5;
+    o << "]";
+  }
+  o << "],\"y\":[";
+  for (int n = 0; n < N; ++n)
+    o << (n ? "," : "") << (std::sin(0.11 * n) + 0.3 * std::cos(n * 0.7) > 0);
+  o << "],\"g\":[";
+  for (int n = 0; n < N; ++n) o << (n ? "," : "") << 1 + (int64_t)n * G / N;
+  o << "],\"Z\":[";
+  for (int n = 0; n < N; ++n)
+    o << (n ? "," : "") << 1.0 + 0.25 * std::sin(0.05 * n);
+  o << "]}";
+  return o.str();
+}
+
+void test_row_split_threads() {
+  if (!stanli_thread_safe()) return;
+  const std::string mir = slurp("tests/fixtures/row_split_glm.mir");
+  const std::string data = row_split_data(50000, 3, 40);
+  for (const bool interp : {false, true}) {
+    if (interp) test_setenv("STANLI_DISABLE_JIT", "1");
+    std::vector<double> first;
+    // Chains one at a time, so that each may take min(tpc, P-cores)
+    // threads (row_threads); then 4 chains at once at tpc 4, which the gate
+    // shares out between them.
+    const std::pair<int, int> runs[] = {{1, 1}, {2, 1}, {4, 1}, {8, 1}, {4, 4}};
+    for (const auto& [tpc, chain_threads] : runs) {
+      // The interpreter, slower, takes two points of the sweep.
+      if (interp && (tpc == 2 || tpc == 8 || chain_threads > 1)) continue;
+      stanli_model_opts mo;
+      stanli_model_opts_init(&mo);
+      mo.threads_per_chain = tpc;
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(mir.c_str(), data.c_str(),
+                                                   &mo, err, sizeof err);
+      const std::string what = std::string(interp ? "interpreter" : "JIT") +
+                               ", threads_per_chain " + std::to_string(tpc) +
+                               ", " + std::to_string(chain_threads) +
+                               " chain threads";
+      expect_true("row split model builds (" + what + "): " + err,
+                  m != nullptr);
+      if (m == nullptr) break;
+      stanli_sample_opts opts;
+      stanli_sample_opts_init(&opts);
+      opts.chains = 4;
+      opts.num_threads = chain_threads;
+      // Short chains: the test is about bits, and sanitizer builds run it.
+      opts.warmup = 6;
+      opts.samples = 3;
+      opts.max_depth = 3;
+      opts.seed = 11;
+      std::vector<double> draws((size_t)(4 * 3 * stanli_n_unconstrained(m)));
+      const int rc = stanli_sample_multi_metric(
+          m, &opts, nullptr, 0, draws.data(), nullptr, nullptr, nullptr,
+          nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+      expect_true("row split model samples (" + what + "): " + err, rc == 0);
+      if (first.empty())
+        first = draws;
+      else
+        expect_true("row split draws do not depend on threads (" + what + ")",
+                    draws == first);
+      stanli_model_free(m);
+    }
+    if (interp) test_unsetenv("STANLI_DISABLE_JIT");
+  }
+}
+}  // namespace
+
 int main() {
   if (!embedded_stanc_matches_build() || !thread_safety_matches_build())
     return 1;
@@ -4814,6 +4894,7 @@ int main() {
   test_parallel_blas_option();
   test_source_include_paths();
   test_reduce_sum_threads();
+  test_row_split_threads();
   test_transformed_data_seed();
   expect_interpreter_policy("tests/fixtures/wanames.mir", nullptr);
   expect_interpreter_policy("tests/fixtures/wa_literal_write.mir", nullptr);
