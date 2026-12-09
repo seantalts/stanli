@@ -146,19 +146,47 @@ void over_rows(KernelCtx& ctx, F&& f) {
   row_for(ctx, plan, chunk);
 }
 
+// Rows [lo, hi), with every operand in a local: a lambda's captures would
+// be loaded again after each store.
+void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
+              int64_t hi) {
+  RowBuf rb;
+  double* buf = w.cs == 1 ? nullptr : rb.get(w.K);
+  for (int64_t r = lo; r < hi; ++r) {
+    const double* x = in + r * w.rs;
+    if (buf) {
+      for (int64_t k = 0; k < w.K; ++k) buf[k] = x[k * w.cs];
+      x = buf;
+    }
+    out[r] = ir::reduce_row_value(w.op, w.law, w.aux, x, w.K);
+  }
+}
+
+void rows_bwd(const RowsOf w, const double* in, const double* out,
+              const double* out_adj, double* in_adj, int64_t lo, int64_t hi) {
+  RowBuf xr, cr;
+  double* xb = w.cs == 1 ? nullptr : xr.get(w.K);
+  double* cb = w.cs == 1 ? nullptr : cr.get(w.K);
+  for (int64_t r = lo; r < hi; ++r) {
+    const double* x = in + r * w.rs;
+    double* c = in_adj + r * w.rs;
+    if (!xb) {
+      ir::reduce_row_pullback(w.op, x, w.K, out[r], out_adj[r], c);
+      continue;
+    }
+    for (int64_t k = 0; k < w.K; ++k) {
+      xb[k] = x[k * w.cs];
+      cb[k] = c[k * w.cs];
+    }
+    ir::reduce_row_pullback(w.op, xb, w.K, out[r], out_adj[r], cb);
+    for (int64_t k = 0; k < w.K; ++k) c[k * w.cs] = cb[k];
+  }
+}
+
 void reduce_rows_fwd(KernelCtx& ctx) {
   const RowsOf w(ctx);
   over_rows(ctx, [&](int64_t lo, int64_t hi) {
-    RowBuf rb;
-    double* buf = w.cs == 1 ? nullptr : rb.get(w.K);
-    for (int64_t r = lo; r < hi; ++r) {
-      const double* x = ctx.in[0].data + r * w.rs;
-      if (buf) {
-        for (int64_t k = 0; k < w.K; ++k) buf[k] = x[k * w.cs];
-        x = buf;
-      }
-      ctx.out.data[r] = ir::reduce_row_value(w.op, w.law, w.aux, x, w.K);
-    }
+    rows_fwd(w, ctx.in[0].data, ctx.out.data, lo, hi);
   });
 }
 
@@ -166,25 +194,8 @@ void reduce_rows_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const RowsOf w(ctx);
   over_rows(ctx, [&](int64_t lo, int64_t hi) {
-    RowBuf xr, cr;
-    double* xb = w.cs == 1 ? nullptr : xr.get(w.K);
-    double* cb = w.cs == 1 ? nullptr : cr.get(w.K);
-    for (int64_t r = lo; r < hi; ++r) {
-      const double* x = ctx.in[0].data + r * w.rs;
-      double* c = ctx.in_adj[0].data + r * w.rs;
-      if (!xb) {
-        ir::reduce_row_pullback(w.op, x, w.K, ctx.out.data[r],
-                                ctx.out_adj_vec.data[r], c);
-        continue;
-      }
-      for (int64_t k = 0; k < w.K; ++k) {
-        xb[k] = x[k * w.cs];
-        cb[k] = c[k * w.cs];
-      }
-      ir::reduce_row_pullback(w.op, xb, w.K, ctx.out.data[r],
-                              ctx.out_adj_vec.data[r], cb);
-      for (int64_t k = 0; k < w.K; ++k) c[k * w.cs] = cb[k];
-    }
+    rows_bwd(w, ctx.in[0].data, ctx.out.data, ctx.out_adj_vec.data,
+             ctx.in_adj[0].data, lo, hi);
   });
 }
 
