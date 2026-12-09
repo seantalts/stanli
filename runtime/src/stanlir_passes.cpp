@@ -5570,7 +5570,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
     auto row_op = [&](const Op& op) -> int {
       if (strict || !kernels || op.n_out != 1) return -1;
       const ValueId out0 = m.out(op, 0);
-      const Type& ot = m.type(out0);
+      const Type ot = m.type(out0);  // a copy: add_value grows m.types
       KernelSite rs;
       if (op.kind == OpKind::CallKernel &&
           (KernelCall)op.sub == KernelCall::Forward && !(op.flags & kEffect) &&

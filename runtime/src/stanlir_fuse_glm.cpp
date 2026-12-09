@@ -1194,14 +1194,15 @@ class IrGlmFuser {
     Type t = scalar ? Type::scalar(vt.elem)
                     : Type::vec((int32_t)e.at.size(), vt.elem);
     t.flags = (uint8_t)(vt.flags & ir::kStaticVar);
-    const ValueId at0 = b.constant_i32((int32_t)e.at[0]);
-    if (scalar)
-      return len(e.v) == 1 ? e.v : b.emit1(OpKind::Extract, 0, {e.v, at0}, t);
     bool run = true;
     for (size_t k = 0; run && k < e.at.size(); ++k)
       run = e.at[k] == e.at[0] + (int64_t)k;
-    if (run && e.at[0] == 0 && (int64_t)e.at.size() == len(e.v) && vt.rank == 1)
+    if ((scalar && len(e.v) == 1) ||
+        (!scalar && run && e.at[0] == 0 && (int64_t)e.at.size() == len(e.v) &&
+         vt.rank == 1))
       return e.v;
+    const ValueId at0 = b.constant_i32((int32_t)e.at[0]);
+    if (scalar) return b.emit1(OpKind::Extract, 0, {e.v, at0}, t);
     if (run)
       return b.emit1(OpKind::Gather, 0, {e.v, at0}, t, 0, ir::kGatherRun);
     std::vector<int32_t> idx(e.at.begin(), e.at.end());
@@ -1513,9 +1514,11 @@ bool IrGlmFuser::fuse_rows(uint32_t oi) {
       cat.n_out != 1)
     return false;
   const KernelSite& site = m_.sites[cat.aux];
+  // A copy: adding sites below may move m_.sites.
+  const uint8_t variant = site.variant;
   constexpr uint8_t rows_form =
       kCategoricalScalarOutcome | kCategoricalRows | kCategoricalArgAutodiff;
-  if ((site.variant & rows_form) != rows_form || site.udata || site.stateful ||
+  if ((variant & rows_form) != rows_form || site.udata || site.stateful ||
       site.dyn_lengths)
     return false;
   // The rows call goes only to a TargetAdd, which the GLMs' TargetAdds
@@ -1528,14 +1531,14 @@ bool IrGlmFuser::fuse_rows(uint32_t oi) {
   if (uses_[lp.v] != 1 || ta == ir::kNone) return false;
   const ValueId ys = m_.in(cat, 0);
   const int64_t n = len(ys), w = n ? len(m_.in(cat, 1)) / n : 0;
-  const double* y = const_values(ys);
-  if (!y || w < 2 || n * w != len(m_.in(cat, 1))) return false;
-  for (int64_t r = 0; r < n; ++r)
-    if (!(y[r] >= 1 && y[r] <= (double)w) || y[r] != std::trunc(y[r]))
-      return false;
+  const double* yp = const_values(ys);
+  if (!yp || w < 2 || n * w != len(m_.in(cat, 1))) return false;
+  // A copy: adding constants below may move m_.pool.
+  const std::vector<double> y(yp, yp + n);
+  for (double o : y)
+    if (!(o >= 1 && o <= (double)w) || o != std::trunc(o)) return false;
   ValueId z = m_.in(cat, 1);
-  if (!(site.variant & kCategoricalLogit))
-    z = grouped_input(z, OP_SOFTMAX, n, w);
+  if (!(variant & kCategoricalLogit)) z = grouped_input(z, OP_SOFTMAX, n, w);
   const ValueId c = z.valid() ? grouped_input(z, OP_CUMSUM, n, w) : z;
   if (!c.valid()) return false;
   // Row r of c: 0, then d[e] = Q[q(r)] - V[t(r, j)] for one Sub d.
@@ -1593,14 +1596,17 @@ bool IrGlmFuser::fuse_rows(uint32_t oi) {
     m_.regions[at_ta].ops.clear();
     return false;
   };
-  const ir::Op* q_def = op_of(Q);
-  const bool product = q_def && q_def->n_in == 2 &&
-                       ((q_def->kind == OpKind::Binary &&
-                         (BinaryOp)q_def->sub == BinaryOp::Mul) ||
-                        (q_def->kind == OpKind::CallKernel &&
-                         m_.sites[q_def->aux].opcode == OP_MUL));
+  // A copy: emitting ops below may move m_.ops.
+  const ir::Op q_def = op_of(Q) ? *op_of(Q) : ir::Op{};
+  const bool product =
+      q_def.n_in == 2 &&
+      ((q_def.kind == OpKind::Binary && (BinaryOp)q_def.sub == BinaryOp::Mul) ||
+       (q_def.kind == OpKind::CallKernel &&
+        m_.sites[q_def.aux].opcode == OP_MUL));
   std::vector<double> steps((size_t)w);
   for (int64_t j = 0; j < w; ++j) steps[(size_t)j] = (double)j;
+  b.set_region(at_cat);
+  const ValueId zero = b.constant_vec({0.0}), step = b.constant_vec(steps);
   for (const std::vector<int64_t>& g : groups) {
     b.set_region(at_cat);
     // x and beta: q's rows and [0, 1, ..., m], or, when q is a product with
@@ -1611,7 +1617,7 @@ bool IrGlmFuser::fuse_rows(uint32_t oi) {
       Elems f[2];
       bool one[2], same[2];
       for (int k = 0; k < 2; ++k) {
-        one[k] = trace_rows(m_.in(*q_def, k), rows, g, &f[k]);
+        one[k] = trace_rows(m_.in(q_def, k), rows, g, &f[k]);
         same[k] = one[k];
         for (int64_t a : f[k].at) same[k] = same[k] && a == f[k].at[0];
         // Data that is not finite: the categorical call raises its error.
@@ -1636,11 +1642,10 @@ bool IrGlmFuser::fuse_rows(uint32_t oi) {
     cs.adjoint_mask = m_.type(thresholds).has(ir::kStaticVar) ? 1 : 0;
     cs.may_throw = false;
     const ValueId sums =
-        b.call_kernel(b.add_site(std::move(cs)),
-                      {b.concat({b.constant_vec({0.0}), thresholds})},
+        b.call_kernel(b.add_site(std::move(cs)), {b.concat({zero, thresholds})},
                       {Type::vec((int32_t)w)})[0];
     const ValueId alpha = b.unary(UnaryOp::Neg, sums);
-    ValueId beta = b.constant_vec(steps);
+    ValueId beta = step;
     if (slope.v.valid())
       beta = b.binary(BinaryOp::Mul, gather(b, slope, true), beta);
     const ValueId ins[3] = {xs, alpha, beta};
@@ -1648,12 +1653,12 @@ bool IrGlmFuser::fuse_rows(uint32_t oi) {
     for (int k = 0; k < 3; ++k)
       if (m_.type(ins[k]).has(ir::kStaticVar)) mask |= (uint8_t)(1u << k);
     std::vector<int32_t> idata;
-    for (int64_t r : g) idata.push_back((int32_t)y[r]);
+    for (int64_t r : g) idata.push_back((int32_t)y[(size_t)r]);
     idata.insert(idata.end(), {(int32_t)g.size(), 1, 0});
     KernelSite glm;
     if (!bind_kernel_site(OP_CATEGORICAL_LOGIT_GLM_LPMF,
                           DensityMode{(uint8_t)(mask ? 0x7u : 0u), false,
-                                      (site.variant & kCategoricalPropto) != 0}
+                                      (variant & kCategoricalPropto) != 0}
                               .byte(),
                           {(int64_t)g.size(), w, w}, 1, std::move(idata),
                           nullptr, &glm))
