@@ -2102,16 +2102,20 @@ void test_cleanup_and_slr1() {
               read_u32(slr, 36 + 4 * n_words) == m.types.size());
   expect_true("SLR1 deterministic",
               serialize_slr1(m, ad.fwd_fn, ad.bwd_fn) == slr);
-  // SLR1 v3 ends with the Jacobian request and its zero ranges.
-  const size_t n = slr.size();
+  // SLR1 v3 adds the Jacobian request and its zero ranges; v4 then ends
+  // with each function's compensation cells.
+  size_t comp_bytes = 0;
+  for (const Function& f : m.functions)
+    comp_bytes += 4 + 4 * f.comp_cell.size();
+  const size_t n = slr.size() - comp_bytes;
   expect_true("SLR1 no Jacobian request",
               n > 5 && slr[n - 5] == 0 && read_u32(slr, n - 4) == 0);
   const std::vector<AdjRange> zero{{0, 3}, {5, 6}};
   const std::vector<uint8_t> jac =
       serialize_slr1(m, ad.fwd_fn, ad.bwd_fn, kNone, kNone, &zero);
   expect_true("SLR1 Jacobian request",
-              jac.size() == n + 32 &&
-                  std::equal(slr.begin(), slr.end() - 5, jac.begin()) &&
+              jac.size() == slr.size() + 32 &&
+                  std::equal(slr.begin(), slr.begin() + (n - 5), jac.begin()) &&
                   jac[n - 5] == 1 && read_u32(jac, n - 4) == 2 &&
                   read_u32(jac, n) == 0 && read_u32(jac, n + 8) == 3 &&
                   read_u32(jac, n + 16) == 5 && read_u32(jac, n + 24) == 6);

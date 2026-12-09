@@ -208,6 +208,7 @@ stanli_jit_frame_offsets make_frame_offsets() {
   o.desc_size = (uint32_t)sizeof(Desc);
   o.scratch_alignment = (uint32_t)kScratchAlignment;
   o.ctx_bound = byte_offset(f, f.ctx_bound);
+  o.lp_comp = byte_offset(f, f.lp_comp);
   return o;
 }
 
@@ -3966,7 +3967,7 @@ static_assert(STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
                   STANLI_JIT_FN_BULK_SCATTER_ADD == 49 &&
                   STANLI_JIT_FN_COUNT == 50,
               "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
-static_assert(sizeof(stanli_jit_frame_offsets) == 51 * sizeof(uint32_t),
+static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
               "frame offsets changed: update rust/stanli_jit/src/slr1.rs");
 static_assert(offsetof(stanli_jit_frame_offsets, states) == 29 * 4 &&
                   offsetof(stanli_jit_frame_offsets, module) == 30 * 4 &&

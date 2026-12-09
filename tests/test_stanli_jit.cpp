@@ -47,11 +47,11 @@
 #define SJ_NOINLINE
 #endif
 
-static_assert(sizeof(stanli_jit_frame_offsets) == 51 * sizeof(uint32_t),
-              "51 offset words");
+static_assert(sizeof(stanli_jit_frame_offsets) == 52 * sizeof(uint32_t),
+              "52 offset words");
 static_assert(STANLI_JIT_FN_COUNT == 50, "50 callouts");
-static_assert(STANLI_JIT_ABI_VERSION == 4 && STANLI_SLR1_VERSION == 3,
-              "ABI 4, SLR1 v3");
+static_assert(STANLI_JIT_ABI_VERSION == 5 && STANLI_SLR1_VERSION == 4,
+              "ABI 5, SLR1 v4");
 
 namespace {
 
@@ -182,6 +182,7 @@ struct TestFrame {
   void* const* states;
   const void* module;  // the builder's messages
   uint64_t ctx_bound;
+  double lp_comp;
 };
 
 stanli_jit_frame_offsets make_offsets() {
@@ -220,6 +221,7 @@ stanli_jit_frame_offsets make_offsets() {
   SJ_F(states, states);
   SJ_F(module, module);
   SJ_F(ctx_bound, ctx_bound);
+  SJ_F(lp_comp, lp_comp);
   o.ctx_size = (uint32_t)sizeof(TestCtx);
   SJ_C(ctx_in, in);
   SJ_C(ctx_n_in, n_in);
@@ -1064,6 +1066,7 @@ class Slr1Builder {
     }
     w.u8(0);   // no Jacobian entry
     w.u32(0);  // no zero ranges
+    for (size_t k = 0; k < functions.size(); ++k) w.u32(0);  // no comp cells
     return std::move(w.out);
   }
 };

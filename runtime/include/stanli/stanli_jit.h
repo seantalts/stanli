@@ -22,10 +22,10 @@
 extern "C" {
 #endif
 
-#define STANLI_JIT_ABI_VERSION 4u
+#define STANLI_JIT_ABI_VERSION 5u
 /* "SLR1" read as a little-endian uint32_t. */
 #define STANLI_SLR1_MAGIC 0x31524C53u
-#define STANLI_SLR1_VERSION 3u
+#define STANLI_SLR1_VERSION 4u
 
 /* Reserved kernel site opcodes (the SLR1 site record's opcode). Generated
  * code may compute these runtime kernels inline and call the kernel only
@@ -163,6 +163,7 @@ typedef struct stanli_jit_frame_offsets {
   uint32_t desc_size;         /* sizeof(Desc): {double* data; int64_t len;} */
   uint32_t scratch_alignment; /* in doubles */
   uint32_t ctx_bound; /* uint64_t: functions whose bound contexts are filled */
+  uint32_t lp_comp;   /* double: compensation of kCompensated TargetAdds */
 } stanli_jit_frame_offsets;
 
 /* What the Jacobian entry (and the interpreter's callback Jacobian) reads

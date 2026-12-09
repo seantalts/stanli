@@ -3208,6 +3208,12 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
       w.i64(z.begin);
       w.i64(z.end);
     }
+  // SLR1 v4: per function, the compensation cell of each adjoint cell
+  // (Function::comp_cell; kNone: none), empty when no cell has one.
+  for (const Function& f : m.functions) {
+    w.u32((uint32_t)f.comp_cell.size());
+    for (uint32_t c : f.comp_cell) w.u32(c);
+  }
   return std::move(w.out);
 }
 

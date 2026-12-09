@@ -94,7 +94,7 @@ backward, rewind the tape cursors.
 
 ### What it cannot lower
 
-ABI 4 lowers every op of the IR. Where the interpreter's result comes from
+ABI 5 lowers every op of the IR. Where the interpreter's result comes from
 C++ that the generator must not re-derive, the code calls that C++ through
 a callout: `FN_UNARY_VALUE` and `FN_UNARY_PULLBACK` (Stan Math functions
 such as `inv_logit`, `log1m` and `lgamma`'s digamma rule, and the graph's
