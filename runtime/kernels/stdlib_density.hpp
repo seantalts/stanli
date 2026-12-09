@@ -168,8 +168,12 @@ using PrologueFn = void (*)(const double* x, double* pre);
   if (below)
     for (int i = 0; i < nb; ++i)
       out[i] = ir::unary_value_of<ir::UnaryOp::Log1p>(ir::kLog1pChecked, in[i]);
+#if defined(__x86_64__) && !defined(__AVX2__)
+  for (int i = 0; i < nb; ++i) out[i] = std::log1p(in[i]);
+#else
   Eigen::Map<Eigen::ArrayXd> y(out, nb);
   y = Eigen::Map<const Eigen::ArrayXd>(in, nb).log1p();
+#endif
 }
 
 // The sum of a block's first m lanes: Eigen's reduction, a tree over its
