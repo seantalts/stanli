@@ -811,21 +811,24 @@ class Lowerer {
   // recorded values the elements there (int_read_domain). The sets may hold
   // more values than the run takes; an SSA value never changes, so the
   // record stays true wherever it is read.
-  std::map<uint32_t, std::set<long>> value_sets_;
-  // value_sets_[key], whose earlier state is recorded while a LoopSnapshot
-  // is open.
-  std::set<long>& value_set(uint32_t key) {
-    if (open_snapshots_ > 0) {
-      const auto found = value_sets_.find(key);
-      value_set_log_.emplace_back(
-          key, found == value_sets_.end()
-                   ? std::nullopt
-                   : std::optional<std::set<long>>(found->second));
-    }
-    return value_sets_[key];
+  // The sets are shared and never change once recorded, so that a
+  // snapshot's log and a read keep a pointer rather than a copy.
+  using IntSet = std::shared_ptr<const std::set<long>>;
+  std::map<uint32_t, IntSet> value_sets_;
+  // The recorded values of an unknown scalar integer, or null.
+  const std::set<long>* recorded_values(const Val& v) const {
+    if (!v.is_int || !v.scalar() || v.known) return nullptr;
+    const auto found = value_sets_.find(v.v.v);
+    return found == value_sets_.end() ? nullptr : found->second.get();
   }
-  std::vector<std::pair<uint32_t, std::optional<std::set<long>>>>
-      value_set_log_;
+  // Records `values` as value_sets_[key]; the earlier state is logged while
+  // a LoopSnapshot is open.
+  void set_value_set(uint32_t key, std::set<long> values) {
+    IntSet& at = value_sets_[key];
+    if (open_snapshots_ > 0) value_set_log_.emplace_back(key, at);
+    at = std::make_shared<const std::set<long>>(std::move(values));
+  }
+  std::vector<std::pair<uint32_t, IntSet>> value_set_log_;
   static constexpr size_t kMaxExtentVersions = 8;
   // The largest set recorded, and the most index combinations that
   // int_read_domain visits.
@@ -2013,7 +2016,7 @@ void Lowerer::restore_snapshot(LoopSnapshot& at) {
   for (size_t k = value_set_log_.size(); k-- > at.value_set_log;) {
     auto& entry = value_set_log_[k];
     if (entry.second)
-      value_sets_[entry.first] = std::move(*entry.second);
+      value_sets_[entry.first] = std::move(entry.second);
     else
       value_sets_.erase(entry.first);
   }
@@ -2420,7 +2423,7 @@ bool Lowerer::int_values(const Val& v, std::set<long>* out) const {
   }
   const auto found = value_sets_.find(v.v.v);
   if (found == value_sets_.end()) return false;
-  out->insert(found->second.begin(), found->second.end());
+  out->insert(found->second->begin(), found->second->end());
   return true;
 }
 
@@ -3614,7 +3617,7 @@ Val Lowerer::expr(const mir::Expr& e) {
           [&] { return counted_arm(e.args[2]); });
       if (bounded && !r.known && r.scalar() && r.is_int &&
           values.size() <= kMaxIntDomain)
-        value_set(r.v.v) = std::move(values);
+        set_value_set(r.v.v, std::move(values));
       break;
     }
     case mir::Expr::EAnd:
@@ -3650,8 +3653,8 @@ Val Lowerer::expr(const mir::Expr& e) {
   // ops that compute it, and their index checks, stay.
   if (!r.known && r.is_int && r.scalar()) {
     const auto found = value_sets_.find(r.v.v);
-    if (found != value_sets_.end() && found->second.size() == 1)
-      r = known_scalar((double)*found->second.begin(), true);
+    if (found != value_sets_.end() && found->second->size() == 1)
+      r = known_scalar((double)*found->second->begin(), true);
   }
   if (r.is_int && e.unsized.leaf != mir::UnsizedLeaf::Int &&
       e.unsized.leaf != mir::UnsizedLeaf::Unknown)
@@ -3887,11 +3890,15 @@ void Lowerer::int_read_domain(const Val& base, const std::vector<Val>& index,
   std::vector<std::vector<int64_t>> axes(dims.size());
   size_t visits = 1;
   for (size_t k = 0; k < dims.size(); ++k) {
-    std::set<long> values;
-    if (!int_values(index[k], &values)) return;
+    std::set<long> one;
+    const std::set<long>* values = recorded_values(index[k]);
+    if (!values) {
+      if (!int_values(index[k], &one)) return;
+      values = &one;
+    }
     // An index out of range throws (its CheckIndex stays), so the read
     // has no value there.
-    for (long i : values)
+    for (long i : *values)
       if (i >= 1 && i <= dims[k]) axes[k].push_back(i - 1);
     if (axes[k].empty()) return;
     visits *= axes[k].size();
@@ -3909,16 +3916,17 @@ void Lowerer::int_read_domain(const Val& base, const std::vector<Val>& index,
     while (k > 0 && ++at[k - 1] == axes[k - 1].size()) at[--k] = 0;
     if (k == 0) break;
   }
-  value_set(read.v.v) = std::move(out);
+  set_value_set(read.v.v, std::move(out));
 }
 
 void Lowerer::loop_index_domain(ValueId i, const Val& lo, const Val& hi) {
   if (!lo.known || !hi.known || hi.kv[0] < lo.kv[0] ||
       hi.kv[0] - lo.kv[0] >= (double)kMaxIntDomain)
     return;
-  std::set<long>& trips = value_set(i.v);
+  std::set<long> trips;
   for (long t = (long)lo.kv[0]; t <= (long)hi.kv[0]; ++t)
     trips.insert(trips.end(), t);
+  set_value_set(i.v, std::move(trips));
 }
 
 // Stan's indexing over graph storage: array axes outer-major, then the

@@ -3735,6 +3735,52 @@ void test_loop_compaction() {
   check_parity("compaction, keyed by the outer trip", keyed, pk, points);
 }
 
+// for (i in 1:20) { tab = {...2000 values...}; if (tab[i] != 0) acc += log(th
+// * i) * tab[i]; }: the guard reads a large constant that the body defines.
+// The probe evaluates the ops that do not depend on the trip once, not once
+// per trip.
+void test_loop_probe_invariants() {
+  std::vector<double> tab(2000, 0.0);
+  tab[3] = 2.0;
+  tab[14] = 0.5;
+  const auto program = [&] {
+    return build([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const auto acc = b.for_loop(
+          i32(b, 1), i32(b, 20), {b.constant(0.0)},
+          [&](ValueId i, const std::vector<ValueId>& c) {
+            const ValueId t = b.constant_vec(tab);
+            const ValueId one = i32(b, 1);
+            const ValueId i0 = b.binary(BinaryOp::ISub, i, one);
+            const ValueId yi = b.extract(t, {i0});
+            const ValueId on = b.cmp(CmpOp::Ne, yi, b.constant(0.0));
+            return b.if_else(
+                on,
+                [&] {
+                  const ValueId l = b.unary(
+                      UnaryOp::Log, mul(b, th, b.cast(CastOp::ToF64, i)));
+                  return std::vector<ValueId>{add(b, c[0], mul(b, l, yi))};
+                },
+                [&] { return std::vector<ValueId>{c[0]}; });
+          });
+      b.target_add(acc[0]);
+    });
+  };
+  const Prog before = program();
+  Prog p = before;
+  PassStats st;
+  pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, &st);
+  expect_count("invariant probe: compacted", st.compacted_loops, 1);
+  // Per trip: the trip index, i - 1 and the Extract, Cmp and If of the
+  // guard chain; once: the table, the constants 1 and 0.0.
+  expect_true(
+      "invariant probe: evaluations (" + std::to_string(st.probe_evals) + ")",
+      st.probe_evals <= 20 * 4 + 4);
+  check_parity("invariant probe", before, p, {{0.3}, {1.7}, {kNaN}});
+  check_parity("invariant probe, generated code", before, p, {{0.3}, {1.7}},
+               0.0, true);
+}
+
 // ---------------------------------------------------------------------------
 // Loop unswitching
 
@@ -3899,6 +3945,7 @@ int main() {
       {"ifs_to_selects", test_ifs_to_selects},
       {"distinct_data_operands", test_distinct_data_operands},
       {"loop_compaction", test_loop_compaction},
+      {"loop_probe_invariants", test_loop_probe_invariants},
       {"fuse_run_dots", test_fuse_run_dots},
       {"gather_kernels", test_gather_kernels},
       {"unswitch_loops", test_unswitch_loops},

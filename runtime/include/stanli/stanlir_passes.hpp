@@ -84,6 +84,8 @@ struct PassStats {
   int compacted_loops = 0;
   int dots_fused = 0;
   int target_terms_summed = 0;
+  // Top-level ops that pass_loop_data_tables evaluated at compile time.
+  int64_t probe_evals = 0;
 };
 
 // Fast: a scalar sum a + b + ... whose partial sums nothing else reads

@@ -225,11 +225,30 @@ int drop_ops(Module& m, uint32_t fn_idx, const vector<uint8_t>& drop) {
 // ---------------------------------------------------------------------------
 // Structure of one function
 
+// The (op, operand) reads of each value, grouped by value: users[v] is a
+// view of value v's reads, in pre-order.
+struct UserLists {
+  using Use = std::pair<uint32_t, int>;
+  struct View {
+    const Use* b;
+    const Use* e;
+    const Use* begin() const { return b; }
+    const Use* end() const { return e; }
+    size_t size() const { return (size_t)(e - b); }
+    const Use& operator[](size_t k) const { return b[k]; }
+  };
+  vector<uint32_t> start;  // per value, into list; one more at the end
+  vector<Use> list;
+  View operator[](size_t v) const {
+    return {list.data() + start[v], list.data() + start[v + 1]};
+  }
+};
+
 struct FnInfo {
   vector<uint32_t> def_op, def_region;
   vector<uint8_t> is_arg, is_param, active;
   vector<uint32_t> uses;
-  vector<vector<std::pair<uint32_t, int>>> users;
+  UserLists users;
   vector<uint32_t> region_parent, region_owner;
   vector<uint8_t> in_fn;
   vector<uint32_t> op_region, op_pos;
@@ -270,11 +289,7 @@ void info_walk(const Module& m, FnInfo& in, uint32_t r, uint32_t parent,
     in.ops.push_back(oi);
     in.op_region[oi] = r;
     in.op_pos[oi] = pos;
-    for (int k = 0; k < op.n_in; ++k) {
-      const ValueId v = m.in(op, k);
-      ++in.uses[v.v];
-      in.users[v.v].push_back({oi, k});
-    }
+    for (int k = 0; k < op.n_in; ++k) ++in.uses[m.in(op, k).v];
     for (int k = 0; k < op.n_out; ++k) {
       const ValueId y = m.out(op, k);
       in.def_op[y.v] = oi;
@@ -353,9 +368,16 @@ void derivative_edges(const Module& m, const vector<uint32_t>& ops,
 // The edges of derivative_edges, flooded from the active parameters.
 void info_activity(const Module& m, uint32_t fn_idx, FnInfo& in) {
   const size_t nv = m.types.size();
-  vector<vector<uint32_t>> fwd(nv);
-  derivative_edges(m, in.ops,
-                   [&](ValueId a, ValueId b) { fwd[a.v].push_back(b.v); });
+  // The edges grouped by source value (a counting sort; two walks).
+  vector<uint32_t> start(nv + 1, 0);
+  derivative_edges(m, in.ops, [&](ValueId a, ValueId) { ++start[a.v + 1]; });
+  for (size_t v = 0; v < nv; ++v) start[v + 1] += start[v];
+  vector<uint32_t> to(start[nv]);
+  {
+    vector<uint32_t> at(start.begin(), start.end() - 1);
+    derivative_edges(m, in.ops,
+                     [&](ValueId a, ValueId b) { to[at[a.v]++] = b.v; });
+  }
   const Function& fn = m.functions[fn_idx];
   vector<uint32_t> stack;
   for (size_t k = 0; k < fn.params.size(); ++k) {
@@ -369,8 +391,8 @@ void info_activity(const Module& m, uint32_t fn_idx, FnInfo& in) {
   while (!stack.empty()) {
     const uint32_t v = stack.back();
     stack.pop_back();
-    for (uint32_t w : fwd[v])
-      if (!in.active[w]) {
+    for (uint32_t e = start[v]; e < start[v + 1]; ++e)
+      if (const uint32_t w = to[e]; !in.active[w]) {
         in.active[w] = 1;
         stack.push_back(w);
       }
@@ -386,7 +408,7 @@ FnInfo analyze(const Module& m, uint32_t fn_idx) {
   in.is_param.assign(nv, 0);
   in.active.assign(nv, 0);
   in.uses.assign(nv, 0);
-  in.users.assign(nv, {});
+
   in.region_parent.assign(nr, kNone);
   in.region_owner.assign(nr, kNone);
   in.in_fn.assign(nr, 0);
@@ -400,6 +422,22 @@ FnInfo analyze(const Module& m, uint32_t fn_idx) {
   }
   for (ValueId r : fn.results) ++in.uses[r.v];
   info_walk(m, in, fn.body, kNone, kNone);
+  // users: a counting sort of the operand reads by value, in pre-order.
+  in.users.start.assign(nv + 1, 0);
+  for (uint32_t oi : in.ops) {
+    const Op& op = m.ops[oi];
+    for (int k = 0; k < op.n_in; ++k) ++in.users.start[m.in(op, k).v + 1];
+  }
+  for (size_t v = 0; v < nv; ++v) in.users.start[v + 1] += in.users.start[v];
+  in.users.list.resize(in.users.start[nv]);
+  {
+    vector<uint32_t> at(in.users.start.begin(), in.users.start.end() - 1);
+    for (uint32_t oi : in.ops) {
+      const Op& op = m.ops[oi];
+      for (int k = 0; k < op.n_in; ++k)
+        in.users.list[at[m.in(op, k).v]++] = {oi, k};
+    }
+  }
   info_activity(m, fn_idx, in);
   return in;
 }
@@ -1013,9 +1051,11 @@ int scalarize_uniform_constants(Module& m, uint32_t fn_idx) {
 // afterwards; nothing may be appended to the pool meanwhile.
 class FoldEvaluator {
  public:
-  // `ops`: every op that run() may be given.
-  FoldEvaluator(Module& m, const double* data, const vector<uint32_t>& ops)
-      : m_(m) {
+  // `ops`: every op that run() may be given. `evals`, when given, counts
+  // the ops that run() evaluates.
+  FoldEvaluator(Module& m, const double* data, const vector<uint32_t>& ops,
+                int64_t* evals = nullptr)
+      : m_(m), evals_(evals) {
     saved_storage_ = m.storage_of;
     saved_offset_ = m.val_offset;
     saved_n_ = m.n_vals;
@@ -1045,6 +1085,7 @@ class FoldEvaluator {
   }
   // The gradient path (values_only off), whose bits the Fwd computes.
   bool run(const vector<uint32_t>& ops) {
+    if (evals_) *evals_ += (int64_t)ops.size();
     m_.regions[region_].ops = ops;
     const double none = 0.0;
     try {
@@ -1098,6 +1139,7 @@ class FoldEvaluator {
   }
 
   Module& m_;
+  int64_t* evals_ = nullptr;
   vector<uint8_t> used_;
   uint32_t fn_ = kNone, region_ = kNone;
   vector<uint32_t> saved_storage_;
@@ -3435,11 +3477,31 @@ DataSlice data_slice(const Module& m, const FnInfo& I, uint32_t body,
   return ds;
 }
 
+// Splits `ops` (in program order) into the ops that read, directly or
+// inside their regions, a value of `seeds` or of an earlier op that does,
+// and the others, which compute the same values on every trip of a probe.
+// A FoldEvaluator keeps each value in storage of its own, so it may run the
+// others once before the trips: their values persist, and a throw from one
+// of them leaves the loop alone as a throw on the first trip would.
+void split_by_trip(const Module& m, const vector<uint32_t>& ops,
+                   const vector<ValueId>& seeds, vector<uint32_t>* once,
+                   vector<uint32_t>* per_trip) {
+  std::unordered_set<uint32_t> variant;
+  for (ValueId v : seeds) variant.insert(v.v);
+  for (uint32_t oi : ops) {
+    const Op& op = m.ops[oi];
+    bool v = false;
+    for (ValueId r : all_reads(m, op)) v = v || variant.count(r.v);
+    if (v)
+      for (int j = 0; j < op.n_out; ++j) variant.insert(m.out(op, j).v);
+    (v ? per_trip : once)->push_back(oi);
+  }
+}
+
 // One For loop's tables; returns the number of values tabled.
-int table_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
+int table_loop(Module& m, const FnInfo& I, uint32_t for_oi,
                const PassOptions& opt, int64_t* cap_doubles, int64_t cap_evals,
                PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx);
   const Op fo = m.ops[for_oi];
   int64_t lo = 0, hi = 0;
   if (!for_bounds(m, I, fo, &lo, &hi) || hi <= lo) return 0;
@@ -3509,11 +3571,14 @@ int table_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
     vector<uint32_t> run{iv_op};
     run.insert(run.end(), sources.begin(), sources.end());
     run.insert(run.end(), cone.begin(), cone.end());
-    FoldEvaluator ev(m, data, run);
+    FoldEvaluator ev(m, data, run, st ? &st->probe_evals : nullptr);
+    vector<uint32_t> once = sources, trip{iv_op};
+    split_by_trip(m, cone, {iv}, &once, &trip);
+    if (!ev.run(once)) return 0;
     for (int64_t t = 0; t < T; ++t) {
       m.pool[iv_at] = (double)(lo + t);
       // A trip that throws keeps the loop as it is: it throws at run time.
-      if (!ev.run(run)) return 0;
+      if (!ev.run(trip)) return 0;
       for (size_t k = 0; k < tabled.size(); ++k)
         table[k][(size_t)t] = ev.value(tabled[k])[0];
     }
@@ -3606,10 +3671,9 @@ bool data_subtree(const Module& m, const Op& op) {
   return true;
 }
 
-int table_carried(Module& m, uint32_t fn_idx, uint32_t for_oi,
+int table_carried(Module& m, uint32_t fn_idx, const FnInfo& I, uint32_t for_oi,
                   const PassOptions& opt, int64_t* cap_doubles,
                   int64_t cap_evals, PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx);
   if (for_oi >= I.op_region.size() || I.op_region[for_oi] == kNone) return 0;
   const Op fo = m.ops[for_oi];
   int64_t lo = 0, hi = 0;
@@ -3748,14 +3812,21 @@ int table_carried(Module& m, uint32_t fn_idx, uint32_t for_oi,
       init.push_back(add_op(m, OpKind::Copy, 0, {m.in(fo, (int)s + 2)}, {a}));
       if (y != a) next.push_back(add_op(m, OpKind::Copy, 0, {y}, {a}));
     }
+    vector<uint32_t> body_data;
     for (size_t p = 0; p + 1 < ops.size(); ++p)
-      if (data_op[p]) trip.push_back(ops[p]);
+      if (data_op[p]) body_data.push_back(ops[p]);
     vector<uint32_t> all = sources;
     all.insert(all.end(), init.begin(), init.end());
     all.insert(all.end(), next.begin(), next.end());
-    all.insert(all.end(), trip.begin(), trip.end());
-    FoldEvaluator ev(m, data, all);
-    if (!ev.run(sources)) return 0;
+    all.push_back(iv_op);
+    all.insert(all.end(), body_data.begin(), body_data.end());
+    FoldEvaluator ev(m, data, all, st ? &st->probe_evals : nullptr);
+    vector<ValueId> seeds{iv};
+    for (size_t s = 0; s < k; ++s)
+      if (slot[s]) seeds.push_back(args[s + 1]);
+    vector<uint32_t> once = sources;
+    split_by_trip(m, body_data, seeds, &once, &trip);
+    if (!ev.run(once)) return 0;
     for (size_t f = 0; f < frontier.size(); ++f)
       table[f].reserve((size_t)(T * len(m, frontier[f])));
     for (int64_t t = 0; t < T; ++t) {
@@ -4309,10 +4380,9 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
 // trips run the original body, so values and their order of evaluation do
 // not change. With no active trip the loop runs zero times. Only a loop
 // that skips at least half its trips changes. Returns 1 when it changes.
-int compact_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
+int compact_loop(Module& m, const FnInfo& I, uint32_t for_oi,
                  const PassOptions& opt, int64_t* cap_doubles,
                  int64_t cap_evals, bool outer, PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx);
   const Op fo = m.ops[for_oi];
   if (fo.law != 0) return 0;
   int64_t lo = 0, hi = 0;
@@ -4546,7 +4616,14 @@ int compact_loop(Module& m, uint32_t fn_idx, uint32_t for_oi,
     }
     run.insert(run.end(), sources.begin(), sources.end());
     run.insert(run.end(), probe.begin(), probe.end());
-    FoldEvaluator ev(m, data, run);
+    FoldEvaluator ev(m, data, run, st ? &st->probe_evals : nullptr);
+    vector<uint32_t> once = sources;
+    vector<uint32_t> trip(run.begin(), run.begin() + (outer ? 2 : 1));
+    vector<ValueId> seeds{iv};
+    if (outer) seeds.push_back(oiv);
+    split_by_trip(m, probe, seeds, &once, &trip);
+    if (!ev.run(once)) return 0;
+    run = std::move(trip);
     for (int64_t w = 0; w < TO; ++w) {
       if (outer) {
         m.pool[oiv_at] = (double)(olo + w);
@@ -4632,8 +4709,15 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt, PassStats* stats) {
   int total = 0;
   // Innermost loops first: a table of an inner loop makes its body cheap,
-  // and an outer loop's data-only slice then ends at the inner For.
-  const FnInfo I = analyze(m, fn_idx);
+  // and an outer loop's data-only slice then ends at the inner For. The
+  // function's structure is analyzed again only after a step changes it: a
+  // step that declines may add constants and values that no region holds,
+  // which no later step looks up.
+  FnInfo I = analyze(m, fn_idx);
+  const auto changed = [&](int rc) {
+    if (rc) I = analyze(m, fn_idx);
+    return rc;
+  };
   vector<uint32_t> loops;
   for (uint32_t oi : I.ops)
     if (m.ops[oi].kind == OpKind::For && !(m.ops[oi].law & kForReverse))
@@ -4644,8 +4728,8 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
   int compacted = 0;
   for (auto it = loops.rbegin(); it != loops.rend(); ++it)
     for (bool outer : {false, true})
-      if (compact_loop(m, fn_idx, *it, opt, &budget, topt.max_evals, outer,
-                       stats)) {
+      if (changed(compact_loop(m, I, *it, opt, &budget, topt.max_evals, outer,
+                               stats))) {
         ++compacted;
         break;
       }
@@ -4653,19 +4737,19 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
   // still have scalars for table_loop.
   int carried = 0;
   for (auto it = loops.rbegin(); it != loops.rend(); ++it)
-    carried +=
-        table_carried(m, fn_idx, *it, opt, &budget, topt.max_evals, stats);
+    carried += changed(
+        table_carried(m, fn_idx, I, *it, opt, &budget, topt.max_evals, stats));
   if (carried) {
     // Their data ops went with them: only loops still in the function.
-    const FnInfo J = analyze(m, fn_idx);
     vector<uint32_t> kept;
-    for (uint32_t oi : J.ops)
+    for (uint32_t oi : I.ops)
       if (m.ops[oi].kind == OpKind::For && !(m.ops[oi].law & kForReverse))
         kept.push_back(oi);
     loops = std::move(kept);
   }
   for (auto it = loops.rbegin(); it != loops.rend(); ++it)
-    total += table_loop(m, fn_idx, *it, opt, &budget, topt.max_evals, stats);
+    total +=
+        changed(table_loop(m, I, *it, opt, &budget, topt.max_evals, stats));
   // A loop that table_carried left with trip slices of its tables: the
   // elementwise work on them moves out of the loop, and a loop that then
   // only moves elements becomes one Gather.
