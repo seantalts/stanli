@@ -820,11 +820,11 @@ class Exec {
   }
 
  private:
-  __attribute__((always_inline)) double* V(ValueId v) const {
-    if (__builtin_expect(blk_ != nullptr, 0)) return block_V(v);
+  [[gnu::always_inline]] double* V(ValueId v) const {
+    if (blk_ != nullptr) return block_V(v);
     return f_.vals + m_.val_offset[v.v];
   }
-  __attribute__((noinline)) double* block_V(ValueId v) const {
+  [[gnu::noinline]] double* block_V(ValueId v) const {
     const int64_t o = blk_->voff[v.v];
     if (o >= 0)
       return blk_->vbank.data() + o + std::max<int64_t>(blk_->lane, 0);
@@ -833,15 +833,14 @@ class Exec {
   // In a block loop, a value of the body holds one element per lane: an op
   // that runs over the block sees the block's lanes, one that runs per lane
   // sees its lane's element.
-  __attribute__((always_inline)) int64_t L(ValueId v) const {
-    if (__builtin_expect(blk_ != nullptr, 0) && blk_->lane < 0 &&
-        blk_->voff[v.v] >= 0)
+  [[gnu::always_inline]] int64_t L(ValueId v) const {
+    if (blk_ != nullptr && blk_->lane < 0 && blk_->voff[v.v] >= 0)
       return blk_->n;
     return m_.types[v.v].size();
   }
   // The length of v's adjoint cell, which in a block loop may hold lanes
   // when v itself does not (a shadow, exec_block_for).
-  int64_t LC(ValueId v) const {
+  [[gnu::always_inline]] int64_t LC(ValueId v) const {
     if (blk_ && blk_->lane < 0 && blk_->coff[v.v] >= 0) return blk_->n;
     return m_.types[v.v].size();
   }
@@ -851,8 +850,8 @@ class Exec {
     return v.v < fn_.val_to_adj_cell.size() &&
            fn_.val_to_adj_cell[v.v] != kNone;
   }
-  __attribute__((always_inline)) double* C(ValueId v) const {
-    if (__builtin_expect(blk_ != nullptr, 0) && blk_->coff[v.v] >= 0)
+  [[gnu::always_inline]] double* C(ValueId v) const {
+    if (blk_ != nullptr && blk_->coff[v.v] >= 0)
       return blk_->cbank.data() + blk_->coff[v.v] +
              std::max<int64_t>(blk_->lane, 0);
     if (!has_cell(v))
@@ -940,12 +939,10 @@ class Exec {
     std::memcpy(dst, f_.tape.f64 + pos, (size_t)n * sizeof(double));
   }
 
-  __attribute__((always_inline)) int32_t exec(const Op& op);
+  [[gnu::always_inline]] int32_t exec(const Op& op);
   // exec for the block loop's callers, so that exec stays inlined in
   // run_region, the interpreter's main loop.
-  __attribute__((noinline)) int32_t exec_out_of_line(const Op& op) {
-    return exec(op);
-  }
+  [[gnu::noinline]] int32_t exec_out_of_line(const Op& op) { return exec(op); }
   int32_t exec_kernel(const Op& op);
   int32_t exec_block_for(const Op& op);
   const Op* run_block(const Region& r, const uint8_t* mask);
@@ -962,9 +959,9 @@ class Exec {
   void exec_density_backward(const Op& op);
   int32_t exec_for(const Op& op);
   int32_t exec_while(const Op& op);
-  int32_t exec_if(const Op& op);
+  [[gnu::always_inline]] int32_t exec_if(const Op& op);
   void exec_insert(const Op& op);
-  void exec_adj_accum(const Op& op);
+  [[gnu::always_inline]] void exec_adj_accum(const Op& op);
 
   // Whether the frame holds op's output already (Skips).
   bool filled(const Op& op) const {
@@ -1001,6 +998,8 @@ class Exec {
   Skips skips_;
   std::vector<double> buf_;
   Block* blk_ = nullptr;
+  std::vector<int64_t> block_voff_, block_coff_;
+  std::vector<uint8_t> block_plan_;
 };
 
 inline int32_t Exec::exec(const Op& op) {
@@ -1496,8 +1495,20 @@ int32_t Exec::exec_kernel(const Op& op) {
   return stanli_ir_call(&ctx, site.backward, &f_);
 }
 
+// A block loop's trips per block, at most, and at least to run in blocks.
+constexpr int64_t kBlockLanes = 64;
+constexpr int64_t kMaxBlockLanes = 256;
+constexpr int64_t kMinBlockTrips = 8;
+
 int32_t Exec::exec_for(const Op& op) {
-  if ((op.law & kForBlock) && !blk_) return exec_block_for(op);
+  if ((op.law & kForBlock) && !blk_) {
+    // Few trips run as the scalar loop, in both sweeps alike.
+    const int64_t trip =
+        (op.law & kForReverse)
+            ? (int64_t)V(in(op, 0))[0]
+            : (int64_t)V(in(op, 1))[0] - (int64_t)V(in(op, 0))[0] + 1;
+    if (trip >= kMinBlockTrips) return exec_block_for(op);
+  }
   const Region& body = m_.region(op, 0);
   const Op* y = nullptr;
   if (op.law & kForReverse) {
@@ -1537,8 +1548,6 @@ int32_t Exec::exec_for(const Op& op) {
 // summed into it after the block. A lane that throws stops computing; after
 // the block, the error of the first lane in trip order is the loop's.
 
-constexpr int64_t kBlockLanes = 64;
-constexpr int64_t kMaxBlockLanes = 256;
 std::atomic<uint64_t> g_block_runs{0};
 
 // Whether operand k of an adjoint op is a cell that it adds to: a rule's
@@ -1918,9 +1927,18 @@ int32_t Exec::exec_block_for(const Op& op) {
       throw std::logic_error("StanLIR: a block loop carries values");
   }
   const int64_t B = kBlockLanes;
-  b.voff.assign(m_.types.size(), -1);
-  b.plan.assign(m_.ops.size(), 0);
-  b.coff.assign(m_.types.size(), -1);
+  // The value and cell maps and the op plans live in the Exec, so that a
+  // loop run again (inside another loop) does not size them again; the
+  // entries that this loop sets are cleared when it ends.
+  if (block_voff_.empty()) {
+    block_voff_.assign(m_.types.size(), -1);
+    block_coff_.assign(m_.types.size(), -1);
+    block_plan_.assign(m_.ops.size(), 0);
+  }
+  b.voff.swap(block_voff_);
+  b.coff.swap(block_coff_);
+  b.plan.swap(block_plan_);
+  std::vector<uint32_t> set;
   int64_t nv = 0, nc = 0;
   const auto scalar = [&](ValueId v) {
     if (m_.types[v.v].size() != 1)
@@ -1934,6 +1952,7 @@ int32_t Exec::exec_block_for(const Op& op) {
       if (b.voff[a.v] < 0) {
         scalar(a);
         b.voff[a.v] = nv++ * B;
+        set.push_back(a.v);
       }
     for (uint32_t oi : r.ops) {
       const Op& x = m_.ops[oi];
@@ -1946,11 +1965,13 @@ int32_t Exec::exec_block_for(const Op& op) {
         if (b.voff[y.v] < 0) {
           scalar(y);
           b.voff[y.v] = nv++ * B;
+          set.push_back(y.v);
         }
       }
       if (x.kind == OpKind::AdjZero && b.coff[in(x, 0).v] < 0) {
         scalar(in(x, 0));
         b.coff[in(x, 0).v] = nc++ * B;
+        set.push_back(in(x, 0).v);
       }
     }
   }
@@ -1971,6 +1992,7 @@ int32_t Exec::exec_block_for(const Op& op) {
         if (b.coff[v.v] < 0 && has_cell(v)) {
           scalar(v);
           b.coff[v.v] = nc++ * B;
+          set.push_back(v.v);
         }
     }
   }
@@ -1979,7 +2001,7 @@ int32_t Exec::exec_block_for(const Op& op) {
   // block, unless the sweep also reads it.
   std::vector<ValueId> shadowed;
   if (b.reverse) {
-    std::vector<uint8_t> read(m_.types.size(), 0);
+    std::vector<uint32_t> read;
     std::vector<ValueId> added;
     std::vector<uint32_t> rs{op.first_region};
     while (!rs.empty()) {
@@ -1989,16 +2011,18 @@ int32_t Exec::exec_block_for(const Op& op) {
         const Op& x = m_.ops[oi];
         for (int k = 0; k < x.n_regions; ++k)
           rs.push_back(x.first_region + (uint32_t)k);
-        if (x.kind == OpKind::AdjRead) read[in(x, 0).v] = 1;
+        if (x.kind == OpKind::AdjRead) read.push_back(in(x, 0).v);
         if (x.kind == OpKind::AdjAccum)
           for (int k = 0; k < 3 && k < x.n_in; ++k)
             if (adj_writes(x, k)) added.push_back(in(x, k));
       }
     }
+    std::sort(read.begin(), read.end());
     for (ValueId v : added)
-      if (!read[v.v] && b.coff[v.v] < 0 && has_cell(v) &&
-          m_.types[v.v].size() == 1) {
+      if (!std::binary_search(read.begin(), read.end(), v.v) &&
+          b.coff[v.v] < 0 && has_cell(v) && m_.types[v.v].size() == 1) {
         b.coff[v.v] = nc++ * B;
+        set.push_back(v.v);
         shadowed.push_back(v);
       }
   }
@@ -2009,9 +2033,17 @@ int32_t Exec::exec_block_for(const Op& op) {
         {b.cbank.data() + b.coff[v.v],
          f_.adj + fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]]});
   struct Reset {
-    Block*& p;
-    ~Reset() { p = nullptr; }
-  } reset{blk_};
+    Exec& e;
+    Block& b;
+    const std::vector<uint32_t>& set;
+    ~Reset() {
+      e.blk_ = nullptr;
+      for (uint32_t v : set) b.voff[v] = b.coff[v] = -1;
+      b.voff.swap(e.block_voff_);
+      b.coff.swap(e.block_coff_);
+      b.plan.swap(e.block_plan_);
+    }
+  } reset{*this, b, set};
   blk_ = &b;
   const int64_t nb = (trip + B - 1) / B;
   for (int64_t k = 0; k < nb; ++k) {
@@ -2075,7 +2107,7 @@ int32_t Exec::exec_while(const Op& op) {
   return 0;
 }
 
-int32_t Exec::exec_if(const Op& op) {
+inline int32_t Exec::exec_if(const Op& op) {
   const bool c = V(in(op, 0))[0] != 0.0;
   const Op* y = nullptr;
   if (run_region(m_.region(op, c ? 0 : 1), y) != 0) return 1;
@@ -2084,7 +2116,7 @@ int32_t Exec::exec_if(const Op& op) {
   return 0;
 }
 
-void Exec::exec_adj_accum(const Op& op) {
+inline void Exec::exec_adj_accum(const Op& op) {
   const AdjMode mode = (AdjMode)op.sub;
   switch (mode) {
     case AdjMode::Whole: {

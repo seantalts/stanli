@@ -2456,7 +2456,10 @@ void test_vectorize_special_kernels() {
 //   if (s <= 0) term = -inf;
 //   else if (y - d <= 0) term = log(s * s) - 3;
 //   else term = normal_lpdf(y - d | m, s) + log1p(0.1 * m) + log(y - d);
-Prog branching_loop_program(int n) {
+// With `shared`, a last parameter g of two elements moves every trip:
+// m + g[0] and s * exp(g[1]) in place of m and s, and y - d - 0.1 * g[0] in
+// place of y - d.
+Prog branching_loop_program(int n, bool shared = false) {
   std::vector<double> y;
   for (int k = 0; k < n; ++k) y.push_back(1.0 + 0.05 * k);
   return build(
@@ -2465,6 +2468,12 @@ Prog branching_loop_program(int n) {
         const ValueId sg = b.param(Type::vec(n));
         const ValueId nd = b.param(Type::vec(n));
         const ValueId yv = b.data(Type::vec(n), 0);
+        ValueId g0 = b.constant(0.0), g1 = b.constant(1.0);
+        if (shared) {
+          const ValueId g = b.param(Type::vec(2));
+          g0 = b.extract(g, {i32(b, 0)});
+          g1 = b.unary(UnaryOp::Exp, b.extract(g, {i32(b, 1)}));
+        }
         KernelSite site;
         if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode::all_active(3).byte(),
                               {1, 1, 1}, 1, {}, nullptr, &site))
@@ -2474,8 +2483,12 @@ Prog branching_loop_program(int n) {
             i32(b, 0), i32(b, n - 1), {},
             [&](ValueId i, const std::vector<ValueId>&) {
               const ValueId yi = b.extract(yv, {i});
-              const ValueId m = b.extract(mu, {i});
-              const ValueId s = b.extract(sg, {i});
+              ValueId m = b.extract(mu, {i});
+              ValueId s = b.extract(sg, {i});
+              if (shared) {
+                m = b.binary(BinaryOp::Add, m, g0);
+                s = mul(b, s, g1);
+              }
               const ValueId d = b.extract(nd, {i});
               const ValueId bad = b.cmp(CmpOp::Le, s, b.constant(0.0));
               const auto term = b.if_else(
@@ -2485,7 +2498,10 @@ Prog branching_loop_program(int n) {
                         b.constant(-std::numeric_limits<double>::infinity())};
                   },
                   [&] {
-                    const ValueId t = b.binary(BinaryOp::Sub, yi, d);
+                    ValueId t = b.binary(BinaryOp::Sub, yi, d);
+                    if (shared)
+                      t = b.binary(BinaryOp::Sub, t,
+                                   mul(b, b.constant(0.1), g0));
                     const ValueId early = b.cmp(CmpOp::Le, t, b.constant(0.0));
                     return b.if_else(
                         early,
@@ -2574,6 +2590,35 @@ void test_block_loops() {
       expect_true(tag + "interpreter ran blocks", interp_block_runs() > runs);
     check_parity(tag + "block loop native", before, p, pts, 0.0, true);
   }
+}
+
+// Block loops with parameters that every trip reads: their adjoints add up
+// one lane per trip and then over the lanes, in another order than the
+// scalar loop's, so the gradient may round differently.
+void test_block_loops_shared() {
+  const int n = 150;
+  const Prog before = branching_loop_program(n, true);
+  const auto point = [&](int bad_trip) {
+    std::vector<double> x(3 * (size_t)n + 2);
+    for (int k = 0; k < n; ++k) {
+      x[(size_t)k] = 0.3 * std::sin(1.3 * k);
+      x[(size_t)(n + k)] = k % 7 == 3 ? -0.5 : 0.5 + 0.002 * k;
+      x[(size_t)(2 * n + k)] = k % 5 == 0 ? 20.0 : 0.4;
+    }
+    if (bad_trip >= 0) x[(size_t)bad_trip] = -50.0;  // log1p(-5) throws
+    x[3 * (size_t)n] = 0.2;
+    x[3 * (size_t)n + 1] = 0.1;
+    return x;
+  };
+  Prog p = before;
+  PassOptions o = mode_options(FpMode::Default);
+  o.vectorize_for_interp = true;
+  run_stanlir_passes(p.m, p.fn, o);
+  const uint64_t runs = interp_block_runs();
+  // 150 terms per sum: at most 150 roundings apart.
+  check_parity("shared block loop", before, p,
+               {point(-1), point(9), point(131)}, 150 * 0x1p-52);
+  expect_true("shared block loop ran blocks", interp_block_runs() > runs);
 }
 
 // A loop of density terms over indexed elements, as `y[i] ~ normal(alpha[g[i]]
@@ -4368,6 +4413,7 @@ int main() {
       {"vectorize_unary_kernels", test_vectorize_unary_kernels},
       {"vectorize_special_kernels", test_vectorize_special_kernels},
       {"block_loops", test_block_loops},
+      {"block_loops_shared", test_block_loops_shared},
       {"vectorize_density_loops", test_vectorize_density_loops},
       {"vectorize_interleaved_store", test_vectorize_interleaved_store},
       {"vectorize_unrolled_inner_loop", test_vectorize_unrolled_inner_loop},
