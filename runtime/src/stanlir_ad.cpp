@@ -2479,7 +2479,12 @@ void ReverseAd::gen_for(uint32_t oi, ValueMap& map) {
   gen_region(body_idx, tr, map);
   b_.emit(OpKind::Yield, 0, {}, {});
   b_.set_region(parent);
-  b_.emit(OpKind::For, 0, {trip}, {}, 0, kForReverse, 0, 1, rr);
+  // A loop that the interpreter runs in blocks is reversed in the same
+  // blocks (exec_block_for); aux names the forward body plus one, whose
+  // values' adjoint cells belong to one trip.
+  const bool block = (op.law & kForBlock) != 0;
+  b_.emit(OpKind::For, 0, {trip}, {}, block ? body_idx + 1 : 0,
+          (uint8_t)(kForReverse | (op.law & kForBlock)), 0, 1, rr);
   for (int k = 0; k < n; ++k) {
     const ValueId init = m_.in(op, 2 + k), a = args[(size_t)k];
     if (same_cell(init, a)) continue;

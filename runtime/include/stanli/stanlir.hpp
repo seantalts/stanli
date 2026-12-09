@@ -271,6 +271,10 @@ enum ForLaw : uint8_t {
   kForReverse = 1u << 0,
   // Push the trip count on the trip stack after the loop (For, While).
   kLoopPushTrip = 1u << 1,
+  // The trips are independent but for the target and adjoint sums: the
+  // interpreter may run the body over a block of trips at once
+  // (mark_block_loops). Generated code ignores it.
+  kForBlock = 1u << 2,
 };
 // Op::law of If: push the condition on the bit stack after the branch.
 inline constexpr uint8_t kIfPushBit = 1u << 1;
@@ -484,6 +488,9 @@ struct KernelSite {
 
 // Whether `opcode` is a row of STANLI_SCALAR_UNARY_LIST (UnaryOp::Table).
 bool is_table_unary(uint32_t opcode);
+
+// How many blocks of trips the interpreter has run (kForBlock), process-wide.
+uint64_t interp_block_runs();
 
 // The Reduce op `op` (law 0, aux 0) over x[0, n), and its pullback with
 // result y and seed t into c[0, n): the interpreter's own reduce_value and

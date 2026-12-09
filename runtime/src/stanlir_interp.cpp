@@ -9,12 +9,14 @@
 #include <stanli/stanlir_jit_runner.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <cstddef>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <sstream>
 #include <stdexcept>
@@ -818,8 +820,23 @@ class Exec {
   }
 
  private:
-  double* V(ValueId v) const { return f_.vals + m_.val_offset[v.v]; }
-  int64_t L(ValueId v) const { return m_.types[v.v].size(); }
+  double* V(ValueId v) const {
+    if (blk_) {
+      const int64_t o = blk_->voff[v.v];
+      if (o >= 0)
+        return blk_->vbank.data() + o + std::max<int64_t>(blk_->lane, 0);
+    }
+    return f_.vals + m_.val_offset[v.v];
+  }
+  // In a block loop, a value of the body holds one element per lane: an op
+  // that runs over the block sees the block's lanes, one that runs per lane
+  // sees its lane's element.
+  int64_t L(ValueId v) const {
+    if (blk_ && blk_->lane < 0 &&
+        (blk_->voff[v.v] >= 0 || blk_->coff[v.v] >= 0))
+      return blk_->n;
+    return m_.types[v.v].size();
+  }
   ValueId in(const Op& op, int k) const { return m_.in(op, k); }
   ValueId out(const Op& op, int k = 0) const { return m_.out(op, k); }
   bool has_cell(ValueId v) const {
@@ -827,6 +844,11 @@ class Exec {
            fn_.val_to_adj_cell[v.v] != kNone;
   }
   double* C(ValueId v) const {
+    if (blk_) {
+      const int64_t o = blk_->coff[v.v];
+      if (o >= 0)
+        return blk_->cbank.data() + o + std::max<int64_t>(blk_->lane, 0);
+    }
     if (!has_cell(v))
       throw std::logic_error("StanLIR: adjoint of a value without a cell");
     return f_.adj + fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
@@ -914,6 +936,33 @@ class Exec {
 
   int32_t exec(const Op& op);
   int32_t exec_kernel(const Op& op);
+  int32_t exec_block_for(const Op& op);
+  const Op* run_block(const Region& r, const uint8_t* mask);
+  void block_if(const Op& op, const uint8_t* mask);
+  void block_lanes(const Op& op, const uint8_t* mask);
+  bool block_vector(const Op& op) const;
+  bool block_tape_ok(const Op& op) const;
+  void block_tape(const Op& op, const uint8_t* mask);
+  bool block_extract_ok(const Op& op) const;
+  bool block_extract(const Op& op, const uint8_t* mask);
+  void block_masked_cells(const Op& op, const uint8_t* mask);
+  bool block_deferred(const Op& op) const;
+  bool block_local(ValueId v) const { return blk_->voff[v.v] >= 0; }
+  // The adjoint cells of v that a pullback adds to: in a block loop's
+  // reverse sweep, a cell of a value from outside the loop gets the
+  // additions after the block, in trip order (exec_block_for).
+  double* adj_target(ValueId v) {
+    double* c = C(v);
+    if (!blk_ || !blk_->reverse || blk_->lane < 0 || blk_->flushing ||
+        block_cell(v))
+      return c;
+    const int64_t len = m_.types[v.v].size();
+    double* t = blk_->hold(len);
+    std::fill_n(t, len, 0.0);
+    blk_->adds_now.push_back({c, t, len});
+    return t;
+  }
+  bool block_cell(ValueId v) const { return blk_->coff[v.v] >= 0; }
   void exec_density_backward(const Op& op);
   int32_t exec_for(const Op& op);
   int32_t exec_while(const Op& op);
@@ -927,11 +976,72 @@ class Exec {
     return oi < skips_.n && skips_.skip[oi] != 0;
   }
 
+  // The state of a block loop (exec_block_for): the bank offset of each
+  // value and adjoint cell of the body (-1 for the others), the block's lane
+  // count, the lane that a per-lane op runs on (-1: all), the lanes that
+  // threw and their errors, and the ops whose effect on shared state runs
+  // after the block, lane by lane in trip order.
+  struct Block {
+    int64_t n = 0, lane = -1;
+    bool reverse = false, flushing = false;
+    std::vector<int64_t> voff, coff;
+    std::vector<double> vbank, cbank;
+    std::vector<uint8_t> dead;
+    size_t ndead = 0;
+    std::vector<uint8_t> plan;  // run_block's choice for each op
+    std::vector<std::exception_ptr> err;
+    // An op to run after the block, or (op null) the additions that a
+    // per-lane op made to shared cells, held aside per lane.
+    struct Add {
+      double* cell;
+      double* value;
+      int64_t len;
+    };
+    // Storage for held additions, reused block after block; pointers into
+    // a chunk stay valid while it lives.
+    std::vector<std::unique_ptr<double[]>> chunks;
+    size_t chunk = 0, used = 0;
+    static constexpr size_t kChunk = 4096;
+    double* hold(int64_t len) {
+      if (len > (int64_t)kChunk) {
+        chunks.insert(chunks.begin() + (ptrdiff_t)chunk,
+                      std::make_unique<double[]>((size_t)len));
+        return chunks[chunk++].get();
+      }
+      if (chunk < chunks.size() && used + (size_t)len > kChunk) {
+        ++chunk;
+        used = 0;
+      }
+      if (chunk == chunks.size()) {
+        chunks.push_back(std::make_unique<double[]>(kChunk));
+        used = 0;
+      }
+      double* p = chunks[chunk].get() + used;
+      used += (size_t)len;
+      return p;
+    }
+    struct Later {
+      const Op* op;
+      std::vector<uint8_t> mask;
+      std::vector<std::vector<Add>> adds;
+      // A one-element addition per lane, worked out before the flush:
+      // cell[l] += value[l * stride].
+      std::vector<double*> cell;
+      const double* value = nullptr;
+      int64_t stride = 0;
+    };
+    std::vector<Later> later;
+    std::vector<Add> adds_now;
+    std::vector<double> saved;
+  };
+
   const Module& m_;
   const Function& fn_;
   IrFrame& f_;
   Skips skips_;
   std::vector<double> buf_;
+  Block* blk_ = nullptr;
+  void block_direct(Block::Later& later);
 };
 
 int32_t Exec::exec(const Op& op) {
@@ -959,12 +1069,33 @@ int32_t Exec::exec(const Op& op) {
     }
     case OpKind::Binary: {
       const ValueId a = in(op, 0), b = in(op, 1), y = out(op);
-      const int64_t la = L(a), lb = L(b);
+      const int64_t sa = L(a) == 1 ? 0 : 1, sb = L(b) == 1 ? 0 : 1;
       const double *av = V(a), *bv = V(b);
       double* yv = V(y);
-      for (int64_t n = 0, len = L(y); n < len; ++n)
-        yv[n] = binary_value((BinaryOp)op.sub, av[la == 1 ? 0 : n],
-                             bv[lb == 1 ? 0 : n]);
+      const int64_t len = L(y);
+      // The arithmetic of the elements, the switch out of the loop.
+      const auto map = [&](auto f) {
+        for (int64_t n = 0; n < len; ++n) yv[n] = f(av[n * sa], bv[n * sb]);
+      };
+      switch ((BinaryOp)op.sub) {
+        case BinaryOp::Add:
+          map([](double x, double z) { return x + z; });
+          break;
+        case BinaryOp::Sub:
+          map([](double x, double z) { return x - z; });
+          break;
+        case BinaryOp::Mul:
+          map([](double x, double z) { return x * z; });
+          break;
+        case BinaryOp::Div:
+          map([](double x, double z) { return x / z; });
+          break;
+        default: {
+          const BinaryOp bop = (BinaryOp)op.sub;
+          map([bop](double x, double z) { return binary_value(bop, x, z); });
+          break;
+        }
+      }
       return 0;
     }
     case OpKind::Ternary: {
@@ -986,45 +1117,71 @@ int32_t Exec::exec(const Op& op) {
     }
     case OpKind::Cmp: {
       const ValueId a = in(op, 0), b = in(op, 1), y = out(op);
-      const int64_t la = L(a), lb = L(b);
+      const int64_t sa = L(a) == 1 ? 0 : 1, sb = L(b) == 1 ? 0 : 1;
+      const double *av = V(a), *bv = V(b);
       double* yv = V(y);
-      for (int64_t n = 0, len = L(y); n < len; ++n) {
-        const bool r = cmp_value((CmpOp)op.sub, V(a)[la == 1 ? 0 : n],
-                                 V(b)[lb == 1 ? 0 : n]);
-        yv[n] = r ? 1.0 : 0.0;
+      const int64_t len = L(y);
+      const auto map = [&](auto f) {
+        for (int64_t n = 0; n < len; ++n)
+          yv[n] = f(av[n * sa], bv[n * sb]) ? 1.0 : 0.0;
+      };
+      switch ((CmpOp)op.sub) {
+        case CmpOp::Lt:
+          map([](double x, double z) { return x < z; });
+          break;
+        case CmpOp::Le:
+          map([](double x, double z) { return x <= z; });
+          break;
+        case CmpOp::Gt:
+          map([](double x, double z) { return x > z; });
+          break;
+        case CmpOp::Ge:
+          map([](double x, double z) { return x >= z; });
+          break;
+        case CmpOp::Eq:
+          map([](double x, double z) { return x == z; });
+          break;
+        case CmpOp::Ne:
+          map([](double x, double z) { return x != z; });
+          break;
+        default:
+          throw std::logic_error("StanLIR: bad comparison");
       }
       return 0;
     }
     case OpKind::Select: {
       const ValueId c = in(op, 0), a = in(op, 1), b = in(op, 2), y = out(op);
-      const int64_t lc = L(c), la = L(a), lb = L(b);
+      const int64_t sc = L(c) == 1 ? 0 : 1, sa = L(a) == 1 ? 0 : 1,
+                    sb = L(b) == 1 ? 0 : 1;
+      const double *cv = V(c), *av = V(a), *bv = V(b);
       double* yv = V(y);
-      for (int64_t n = 0, len = L(y); n < len; ++n) {
-        const bool take_a = V(c)[lc == 1 ? 0 : n] != 0.0;
-        yv[n] = take_a ? V(a)[la == 1 ? 0 : n] : V(b)[lb == 1 ? 0 : n];
-      }
+      for (int64_t n = 0, len = L(y); n < len; ++n)
+        yv[n] = cv[n * sc] != 0.0 ? av[n * sa] : bv[n * sb];
       return 0;
     }
     case OpKind::Cast: {
       const ValueId x = in(op, 0), y = out(op);
-      for (int64_t n = 0, len = L(y); n < len; ++n) {
-        const double v = V(x)[n];
-        switch ((CastOp)op.sub) {
-          case CastOp::ToF64:
-            V(y)[n] = v;
-            break;
-          case CastOp::ToI32:
+      const double* xv = V(x);
+      double* yv = V(y);
+      const int64_t len = L(y);
+      switch ((CastOp)op.sub) {
+        case CastOp::ToF64:
+          for (int64_t n = 0; n < len; ++n) yv[n] = xv[n];
+          break;
+        case CastOp::ToI32:
+          for (int64_t n = 0; n < len; ++n) {
+            const double v = xv[n];
             if (!(v >= (double)INT_MIN && v <= (double)INT_MAX))
               throw std::domain_error(
                   "StanLIR: real value out of the range of int");
-            V(y)[n] = std::trunc(v);
-            break;
-          case CastOp::ToI1:
-            V(y)[n] = v != 0.0 ? 1.0 : 0.0;
-            break;
-          default:
-            throw std::logic_error("StanLIR: bad cast");
-        }
+            yv[n] = std::trunc(v);
+          }
+          break;
+        case CastOp::ToI1:
+          for (int64_t n = 0; n < len; ++n) yv[n] = xv[n] != 0.0 ? 1.0 : 0.0;
+          break;
+        default:
+          throw std::logic_error("StanLIR: bad cast");
       }
       return 0;
     }
@@ -1264,7 +1421,7 @@ void Exec::exec_density_backward(const Op& op) {
     const int64_t lk = L(in(op, n + k));
     if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
         has_cell(orig)) {
-      double* c = C(orig);
+      double* c = adj_target(orig);
       for (int64_t i = 0; i < lk; ++i) c[i] += seed * scratch[off + i];
     }
     off += lk;
@@ -1341,7 +1498,7 @@ int32_t Exec::exec_kernel(const Op& op) {
     const ValueId orig = in(op, k), val = in(op, n + k);
     ctx.in[k] = Desc{V(val), L(val)};
     const bool receives = has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
-    ctx.in_adj[k] = Desc{receives ? C(orig) : nullptr, L(orig)};
+    ctx.in_adj[k] = Desc{receives ? adj_target(orig) : nullptr, L(orig)};
   }
   ctx.n_in = n;
   const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
@@ -1380,6 +1537,7 @@ int32_t Exec::exec_kernel(const Op& op) {
 }
 
 int32_t Exec::exec_for(const Op& op) {
+  if ((op.law & kForBlock) && !blk_) return exec_block_for(op);
   const Region& body = m_.region(op, 0);
   const Op* y = nullptr;
   if (op.law & kForReverse) {
@@ -1399,6 +1557,583 @@ int32_t Exec::exec_for(const Op& op) {
     assign_from(y, 0, carried, n_carried, true);
   }
   assign(carried, outs_at(op), n_carried, false);
+  if (op.law & kLoopPushTrip) f_.tape.push_trip(trip);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Block loops
+//
+// A For marked kForBlock (mark_block_loops) runs its body over a block of
+// kBlockLanes trips at a time: each op once over the block's lanes, where
+// it is elementwise on lane values, and once per lane otherwise; an If runs
+// each side over the lanes that take it, and skips a side that no lane
+// takes. The reverse sweep's loop (ReverseAd copies the mark) runs the same
+// blocks in the opposite order, each op's lanes descending, so every tape
+// pop meets its push. The target and the adjoints of values from outside the
+// loop get their additions after the block, lane by lane in trip order, as
+// the scalar loop adds them; values and gradients are the scalar loop's bit
+// for bit. A lane that throws stops computing; after the block, the error of
+// the first lane in trip order is the loop's.
+
+constexpr int64_t kBlockLanes = 64;
+constexpr int64_t kMaxBlockLanes = 256;
+std::atomic<uint64_t> g_block_runs{0};
+
+// Whether operand k of an adjoint op is a cell that it adds to: a rule's
+// inactive operands have none.
+bool adj_writes(const Op& op, int k) {
+  switch ((AdjMode)op.sub) {
+    case AdjMode::BinaryRule:
+      return k < 2 && ((op.aux >> (16 + k)) & 1u);
+    case AdjMode::TernaryRule:
+      return k < 3 && ((op.aux >> (16 + k)) & 1u);
+    case AdjMode::DotRule:
+      return k < 2 && ((op.law >> k) & 1u);
+    default:
+      return k == 0;
+  }
+}
+
+// Elementwise over the lanes (one call for the block): pure ops whose
+// values are lanes of the body or, where the op broadcasts, scalars from
+// outside it, and the adjoint ops on the body's cells.
+bool Exec::block_vector(const Op& op) const {
+  const auto lanes = [&](int first, int count) {
+    for (int k = first; k < first + count; ++k)
+      if (!block_local(in(op, k))) return false;
+    return true;
+  };
+  const auto lanes_or_scalars = [&](int first, int count) {
+    for (int k = first; k < first + count; ++k)
+      if (!block_local(in(op, k)) && m_.types[in(op, k).v].size() != 1)
+        return false;
+    return true;
+  };
+  const auto cells = [&](int first, int count) {
+    for (int k = first; k < first + count; ++k)
+      if (!block_cell(in(op, k)) &&
+          !(op.kind == OpKind::AdjAccum && !adj_writes(op, k)))
+        return false;
+    return true;
+  };
+  for (int k = 0; k < op.n_out; ++k)
+    if (!block_local(out(op, k))) return false;
+  switch (op.kind) {
+    case OpKind::Unary:
+    case OpKind::Cast:
+      return !(op.flags & kMayThrow) && lanes(0, op.n_in);
+    case OpKind::Binary:
+    case OpKind::Ternary:
+    case OpKind::Cmp:
+    case OpKind::Select:
+      return !(op.flags & kMayThrow) && lanes_or_scalars(0, op.n_in) &&
+             !(op.kind == OpKind::Binary &&
+               ((BinaryOp)op.sub == BinaryOp::IDiv ||
+                (BinaryOp)op.sub == BinaryOp::IMod ||
+                (BinaryOp)op.sub == BinaryOp::TripCount));
+    case OpKind::AdjZero:
+      return op.n_in == 1 && cells(0, 1);
+    case OpKind::AdjRead:
+      return op.n_in == 1 && cells(0, 1);
+    case OpKind::AdjAccum:
+      switch ((AdjMode)op.sub) {
+        case AdjMode::Whole:
+        case AdjMode::Assign:
+          return cells(0, 1) && lanes(1, 1);
+        case AdjMode::Lp:
+          return cells(0, 1);
+        case AdjMode::SelectRoute:
+          return cells(0, 1) && lanes_or_scalars(1, 1) && lanes(2, 1);
+        case AdjMode::UnaryRule:
+          return cells(0, 1) && lanes_or_scalars(1, 2) && lanes(3, 1);
+        case AdjMode::BinaryRule:
+          return cells(0, 2) && lanes_or_scalars(2, 3) && lanes(5, 1);
+        case AdjMode::TernaryRule:
+          return cells(0, 3) && lanes_or_scalars(3, 4) && lanes(7, 1);
+        default:
+          return false;
+      }
+    default:
+      return false;
+  }
+}
+
+// Ops that add only to shared state: the target, and adjoint cells of
+// values from outside the loop. They run after the block, in trip order.
+bool Exec::block_deferred(const Op& op) const {
+  if (op.kind == OpKind::TargetAdd) return true;
+  if (op.kind != OpKind::AdjAccum) return false;
+  // Only an op whose every cell is shared waits: one that also adds to a
+  // trip's own cells runs in place, its shared additions held aside
+  // (adj_target).
+  for (int k = 0; k < 3 && k < op.n_in; ++k)
+    if (adj_writes(op, k) && block_cell(in(op, k))) return false;
+  return true;
+}
+
+void Exec::block_lanes(const Op& op, const uint8_t* mask) {
+  Block& b = *blk_;
+  Block::Later held{nullptr, {}, {}};
+  for (int64_t i = 0; i < b.n; ++i) {
+    const int64_t l = b.reverse ? b.n - 1 - i : i;
+    if (!mask[(size_t)l] || b.dead[(size_t)l]) continue;
+    b.lane = l;
+    int32_t rc;
+    try {
+      rc = exec(op);
+    } catch (...) {
+      rc = 1;
+      f_.exception = std::current_exception();
+    }
+    b.lane = -1;
+    if (!b.adds_now.empty()) {
+      held.adds.resize((size_t)b.n);
+      held.adds[(size_t)l] = std::move(b.adds_now);
+      b.adds_now.clear();
+    }
+    if (rc != 0) {
+      b.err[(size_t)l] = f_.exception;
+      f_.exception = nullptr;
+      b.dead[(size_t)l] = 1;
+      ++b.ndead;
+    }
+  }
+  if (!held.adds.empty()) {
+    held.mask.assign(mask, mask + b.n);
+    b.later.push_back(std::move(held));
+  }
+}
+
+void Exec::block_if(const Op& op, const uint8_t* mask) {
+  Block& b = *blk_;
+  const ValueId c = in(op, 0);
+  const double* cv = V(c);
+  const int64_t sc = block_local(c) ? 1 : 0;
+  uint8_t mt[kMaxBlockLanes], me[kMaxBlockLanes];
+  bool any_t = false, any_e = false;
+  const uint8_t* dead = b.dead.data();
+  for (int64_t l = 0; l < b.n; ++l) {
+    const bool on = mask[l] && !dead[l];
+    const bool t = cv[l * sc] != 0.0;
+    mt[l] = on && t;
+    me[l] = on && !t;
+    any_t |= on && t;
+    any_e |= on && !t;
+  }
+  const Region& rt = m_.region(op, 0);
+  const Region& re = m_.region(op, 1);
+  const auto yield_of = [&](const Region& r) -> const Op* {
+    return !r.ops.empty() && m_.ops[r.ops.back()].kind == OpKind::Yield
+               ? &m_.ops[r.ops.back()]
+               : nullptr;
+  };
+  // The reverse sweep pops what the forward pushed last first: the else
+  // side, then the then side.
+  const Op *yt = yield_of(rt), *ye = yield_of(re);
+  if (!b.reverse && any_t) yt = run_block(rt, mt);
+  if (any_e) ye = run_block(re, me);
+  if (b.reverse && any_t) yt = run_block(rt, mt);
+  for (int k = 0; k < op.n_out; ++k) {
+    if (!yt || !ye) throw std::logic_error("StanLIR: if without yields");
+    const ValueId vt = in(*yt, k), ve = in(*ye, k);
+    const double *xt = V(vt), *xe = V(ve);
+    const int64_t st = block_local(vt) ? 1 : 0, se = block_local(ve) ? 1 : 0;
+    double* y = V(out(op, k));
+    for (int64_t l = 0, n = b.n; l < n; ++l) {
+      if (dead[l]) continue;
+      if (mt[l])
+        y[l] = xt[l * st];
+      else if (me[l])
+        y[l] = xe[l * se];
+    }
+  }
+  if (op.law & kIfPushBit)
+    for (int64_t l = 0, n = b.n; l < n; ++l)
+      if ((mt[l] || me[l]) && !dead[l]) f_.tape.push_bit(mt[l] != 0);
+}
+
+// Tape pushes and pops of lane values, lane by lane in the block's order
+// (pushes ascending in the forward, pops descending in the reverse sweep).
+bool Exec::block_tape_ok(const Op& op) const {
+  switch (op.kind) {
+    case OpKind::TapePushF64:
+      for (int k = 0; k < op.n_in; ++k)
+        if (m_.types[in(op, k).v].size() != 1) return false;
+      return true;
+    case OpKind::TapePopF64:
+      for (int k = 0; k < op.n_out; ++k)
+        if (!block_local(out(op, k))) return false;
+      return true;
+    case OpKind::TapePopBit:
+      return block_local(out(op));
+    default:
+      return false;
+  }
+}
+
+void Exec::block_tape(const Op& op, const uint8_t* mask) {
+  Block& b = *blk_;
+  const int64_t n = b.n;
+  uint8_t on[kMaxBlockLanes];
+  int64_t count = 0;
+  for (int64_t l = 0; l < n; ++l) {
+    on[l] = mask[l] && !b.dead[(size_t)l];
+    count += on[l];
+  }
+  const auto live = [&](int64_t l) { return on[l] != 0; };
+  switch (op.kind) {
+    case OpKind::TapePushF64: {
+      f_.tape.reserve_f64(f_.tape.f64_top + b.n * op.n_in);
+      double* top = f_.tape.f64 + f_.tape.f64_top;
+      for (int k = 0; k < op.n_in; ++k) {
+        const ValueId v = in(op, k);
+        const double* x = V(v);
+        const int64_t step = block_local(v) ? 1 : 0;
+        double* t = top + k;
+        for (int64_t l = 0; l < n; ++l)
+          if (live(l)) {
+            *t = x[l * step];
+            t += op.n_in;
+          }
+      }
+      f_.tape.f64_top += count * op.n_in;
+      return;
+    }
+    case OpKind::TapePopF64: {
+      const int64_t popped = count;
+      int64_t& pos = f_.tape.f64_top;
+      if (pos < popped * op.n_out)
+        throw std::logic_error("StanLIR: f64 tape underflow");
+      pos -= popped * op.n_out;
+      // The lowest live lane pushed first, so it sits lowest on the tape.
+      for (int k = 0; k < op.n_out; ++k) {
+        double* y = V(out(op, k));
+        const double* t = f_.tape.f64 + pos + k;
+        for (int64_t l = 0; l < n; ++l)
+          if (live(l)) {
+            y[l] = *t;
+            t += op.n_out;
+          }
+      }
+      return;
+    }
+    case OpKind::TapePopBit: {
+      double* y = V(out(op));
+      int64_t& pos = f_.tape.bit_top;
+      if (pos < count) throw std::logic_error("StanLIR: bit tape underflow");
+      pos -= count;
+      for (int64_t l = 0, at = pos; l < n; ++l)
+        if (live(l)) y[l] = f_.tape.bit_at(at++) ? 1.0 : 0.0;
+      return;
+    }
+    default:
+      throw std::logic_error("StanLIR: not a tape op");
+  }
+}
+
+// x[i] of a vector from outside the loop at a lane index; false (the op runs
+// lane by lane, which raises each lane's error) when some index is out of
+// range.
+bool Exec::block_extract_ok(const Op& op) const {
+  return op.n_in == 2 && !block_local(in(op, 0)) && block_local(in(op, 1)) &&
+         block_local(out(op)) && m_.types[in(op, 0).v].rank <= 1;
+}
+
+bool Exec::block_extract(const Op& op, const uint8_t* mask) {
+  Block& b = *blk_;
+  const ValueId x = in(op, 0), idx = in(op, 1), y = out(op);
+  const int64_t size = m_.types[x.v].size();
+  const double* xv = V(x);
+  const double* iv = V(idx);
+  double* yv = V(y);
+  for (int64_t l = 0; l < b.n; ++l) {
+    if (!mask[(size_t)l] || b.dead[(size_t)l]) continue;
+    const double raw = iv[l];
+    if (!(raw >= 0.0 && raw < (double)size) || raw != std::trunc(raw))
+      return false;
+    yv[l] = xv[(int64_t)raw];
+  }
+  return true;
+}
+
+// An adjoint op on the lanes of `mask` alone: the op runs over the block,
+// and the cells that it writes get the other lanes' elements back.
+void Exec::block_masked_cells(const Op& op, const uint8_t* mask) {
+  Block& b = *blk_;
+  int dsts = 1;
+  if (op.kind == OpKind::AdjAccum) {
+    if ((AdjMode)op.sub == AdjMode::BinaryRule) dsts = 2;
+    if ((AdjMode)op.sub == AdjMode::TernaryRule) dsts = 3;
+  }
+  std::vector<double*> cells;
+  for (int k = 0; k < dsts && k < op.n_in; ++k)
+    if ((op.kind != OpKind::AdjAccum || adj_writes(op, k)) &&
+        block_cell(in(op, k)))
+      cells.push_back(C(in(op, k)));
+  std::vector<double>& saved = b.saved;
+  saved.resize(cells.size() * (size_t)b.n);
+  for (size_t c = 0; c < cells.size(); ++c)
+    std::copy_n(cells[c], b.n, saved.data() + c * (size_t)b.n);
+  if (exec(op) != 0) throw std::logic_error("StanLIR: block adjoint op failed");
+  for (size_t c = 0; c < cells.size(); ++c)
+    for (int64_t l = 0; l < b.n; ++l)
+      if (!mask[(size_t)l] || b.dead[(size_t)l])
+        cells[c][l] = saved[c * (size_t)b.n + (size_t)l];
+}
+
+// A held adjoint addition of one element per lane (to a scalar, or to
+// x[i] at a lane's index) as a cell and a value for each lane. Leaves
+// `later` as it is when some lane's index is out of range: the op then
+// runs lane by lane and raises that lane's error.
+void Exec::block_direct(Block::Later& later) {
+  Block& b = *blk_;
+  const Op& op = *later.op;
+  if (op.kind != OpKind::AdjAccum) return;
+  const auto mode = (AdjMode)op.sub;
+  const ValueId dst = in(op, 0);
+  if ((mode != AdjMode::Whole && mode != AdjMode::Index) || op.n_in < 2 ||
+      block_cell(dst))
+    return;
+  const ValueId src = in(op, 1);
+  if (m_.types[src.v].size() != 1) return;
+  double* c = C(dst);
+  std::vector<double*> cell((size_t)b.n, nullptr);
+  if (mode == AdjMode::Whole && L(dst) == 1) {
+    std::fill(cell.begin(), cell.end(), c);
+  } else if (mode == AdjMode::Index && op.n_in == 3 &&
+             m_.types[dst.v].rank <= 1) {
+    const ValueId idx = in(op, 2);
+    const double* iv = V(idx);
+    const int64_t step = block_local(idx) ? 1 : 0, size = L(dst);
+    for (int64_t l = 0; l < b.n; ++l) {
+      if (!later.mask[(size_t)l] || b.dead[(size_t)l]) continue;
+      const double raw = iv[l * step];
+      if (!(raw >= 0.0 && raw < (double)size) || raw != std::trunc(raw)) return;
+      cell[(size_t)l] = c + (int64_t)raw;
+    }
+  } else {
+    return;
+  }
+  later.cell = std::move(cell);
+  later.value = V(src);
+  later.stride = block_local(src) ? 1 : 0;
+}
+
+const Op* Exec::run_block(const Region& r, const uint8_t* mask) {
+  Block& b = *blk_;
+  // How each op runs depends only on the loop, so it is worked out once.
+  enum Plan : uint8_t {
+    kUnplanned,
+    kIf,
+    kConst,
+    kLater,
+    kTape,
+    kExtract,
+    kVector,
+    kLanes
+  };
+  int64_t live = -1;
+  for (uint32_t oi : r.ops) {
+    const Op& op = m_.ops[oi];
+    if (op.kind == OpKind::Yield) return &op;
+    if (live < 0) {
+      live = 0;
+      for (int64_t l = 0; l < b.n; ++l)
+        live += mask[(size_t)l] && !b.dead[(size_t)l];
+    }
+    if (live == 0) continue;
+    uint8_t& plan = b.plan[oi];
+    if (plan == kUnplanned) {
+      plan = op.kind == OpKind::If                                ? kIf
+             : op.kind == OpKind::Const && block_local(out(op))   ? kConst
+             : block_deferred(op)                                 ? kLater
+             : block_tape_ok(op)                                  ? kTape
+             : op.kind == OpKind::Extract && block_extract_ok(op) ? kExtract
+             : block_vector(op)                                   ? kVector
+                                                                  : kLanes;
+    }
+    const size_t dead_before = b.ndead;
+    switch (plan) {
+      case kIf:
+        block_if(op, mask);
+        break;
+      case kConst:
+        // Not from the prefilled frame: the lanes live in the block's bank.
+        std::fill_n(V(out(op)), b.n, m_.pool[op.aux]);
+        break;
+      case kLater:
+        b.later.push_back({&op, std::vector<uint8_t>(mask, mask + b.n), {}});
+        break;
+      case kTape:
+        block_tape(op, mask);
+        break;
+      case kExtract:
+        if (!block_extract(op, mask)) block_lanes(op, mask);
+        break;
+      case kVector: {
+        if (live < b.n &&
+            (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjAccum)) {
+          // Over the whole block, then the other lanes' cells put back.
+          block_masked_cells(op, mask);
+          break;
+        }
+        // An op that fails on some lane (a checked log1p, say) runs again
+        // lane by lane, which gives each lane its own error.
+        bool failed = false;
+        try {
+          failed = exec(op) != 0;
+        } catch (...) {
+          failed = true;
+        }
+        if (failed) {
+          f_.exception = nullptr;
+          block_lanes(op, mask);
+        }
+        break;
+      }
+      default:
+        block_lanes(op, mask);
+        break;
+    }
+    if (b.ndead != dead_before) live = -1;
+  }
+  return nullptr;
+}
+
+int32_t Exec::exec_block_for(const Op& op) {
+  const Region& body = m_.region(op, 0);
+  Block b;
+  b.reverse = (op.law & kForReverse) != 0;
+  int64_t lo = 0, trip;
+  if (b.reverse) {
+    trip = (int64_t)V(in(op, 0))[0];
+  } else {
+    lo = (int64_t)V(in(op, 0))[0];
+    trip = std::max<int64_t>(0, (int64_t)V(in(op, 1))[0] - lo + 1);
+    if (body.args.size() != 1 || op.n_out != 0)
+      throw std::logic_error("StanLIR: a block loop carries values");
+  }
+  const int64_t B = kBlockLanes;
+  b.voff.assign(m_.types.size(), -1);
+  b.plan.assign(m_.ops.size(), 0);
+  b.coff.assign(m_.types.size(), -1);
+  int64_t nv = 0, nc = 0;
+  const auto scalar = [&](ValueId v) {
+    if (m_.types[v.v].size() != 1)
+      throw std::logic_error("StanLIR: a block loop's value is not a scalar");
+  };
+  std::vector<uint32_t> regions{op.first_region};
+  while (!regions.empty()) {
+    const Region& r = m_.regions[regions.back()];
+    regions.pop_back();
+    for (ValueId a : r.args)
+      if (b.voff[a.v] < 0) {
+        scalar(a);
+        b.voff[a.v] = nv++ * B;
+      }
+    for (uint32_t oi : r.ops) {
+      const Op& x = m_.ops[oi];
+      if (x.kind == OpKind::For || x.kind == OpKind::While)
+        throw std::logic_error("StanLIR: a block loop holds a loop");
+      for (int k = 0; k < x.n_regions; ++k)
+        regions.push_back(x.first_region + (uint32_t)k);
+      for (int k = 0; k < x.n_out; ++k) {
+        const ValueId y = out(x, k);
+        if (b.voff[y.v] < 0) {
+          scalar(y);
+          b.voff[y.v] = nv++ * B;
+        }
+      }
+      if (x.kind == OpKind::AdjZero && b.coff[in(x, 0).v] < 0) {
+        scalar(in(x, 0));
+        b.coff[in(x, 0).v] = nc++ * B;
+      }
+    }
+  }
+  // In the reverse sweep, the cells of the forward body's values.
+  if (b.reverse && op.aux > 0) {
+    std::vector<uint32_t> fwd{op.aux - 1};
+    while (!fwd.empty()) {
+      const Region& r = m_.regions[fwd.back()];
+      fwd.pop_back();
+      std::vector<ValueId> vs(r.args.begin(), r.args.end());
+      for (uint32_t oi : r.ops) {
+        const Op& x = m_.ops[oi];
+        for (int k = 0; k < x.n_regions; ++k)
+          fwd.push_back(x.first_region + (uint32_t)k);
+        for (int k = 0; k < x.n_out; ++k) vs.push_back(out(x, k));
+      }
+      for (ValueId v : vs)
+        if (b.coff[v.v] < 0 && has_cell(v)) {
+          scalar(v);
+          b.coff[v.v] = nc++ * B;
+        }
+    }
+  }
+  b.vbank.assign((size_t)(nv * B), 0.0);
+  b.cbank.assign((size_t)(nc * B), 0.0);
+  struct Reset {
+    Block*& p;
+    ~Reset() { p = nullptr; }
+  } reset{blk_};
+  blk_ = &b;
+  const int64_t nb = (trip + B - 1) / B;
+  for (int64_t k = 0; k < nb; ++k) {
+    const int64_t s = (b.reverse ? nb - 1 - k : k) * B;
+    b.n = std::min(B, trip - s);
+    b.dead.assign((size_t)b.n, 0);
+    b.ndead = 0;
+    b.err.assign((size_t)b.n, nullptr);
+    b.later.clear();
+    b.chunk = 0;
+    b.used = 0;
+    if (!b.reverse) {
+      double* iv = b.vbank.data() + b.voff[body.args[0].v];
+      for (int64_t l = 0; l < b.n; ++l) iv[l] = (double)(lo + s + l);
+    }
+    g_block_runs.fetch_add(1, std::memory_order_relaxed);
+    const std::vector<uint8_t> all((size_t)b.n, 1);
+    run_block(body, all.data());
+    for (Block::Later& later : b.later)
+      if (later.op) block_direct(later);
+    // The shared additions, lane by lane in trip order.
+    b.flushing = true;
+    for (int64_t i = 0; i < b.n; ++i) {
+      const int64_t l = b.reverse ? b.n - 1 - i : i;
+      if (b.dead[(size_t)l]) continue;
+      for (const Block::Later& later : b.later) {
+        if (!later.mask[(size_t)l]) continue;
+        if (!later.cell.empty()) {
+          *later.cell[(size_t)l] += later.value[l * later.stride];
+          continue;
+        }
+        if (!later.op) {
+          if ((size_t)l < later.adds.size())
+            for (const Block::Add& a : later.adds[(size_t)l])
+              for (int64_t i = 0; i < a.len; ++i) a.cell[i] += a.value[i];
+          continue;
+        }
+        b.lane = l;
+        try {
+          exec(*later.op);
+        } catch (...) {
+          b.lane = -1;
+          throw;
+        }
+        b.lane = -1;
+      }
+    }
+    b.flushing = false;
+    // The first failing trip in the scalar loop's order.
+    for (int64_t i = 0; i < b.n; ++i) {
+      const int64_t l = b.reverse ? b.n - 1 - i : i;
+      if (b.err[(size_t)l]) {
+        f_.exception = b.err[(size_t)l];
+        return 1;
+      }
+    }
+  }
   if (op.law & kLoopPushTrip) f_.tape.push_trip(trip);
   return 0;
 }
@@ -1439,7 +2174,7 @@ void Exec::exec_adj_accum(const Op& op) {
   switch (mode) {
     case AdjMode::Whole: {
       const ValueId dst = in(op, 0), src = in(op, 1);
-      double* c = C(dst);
+      double* c = adj_target(dst);
       const double* s = V(src);
       const int64_t ld = L(dst), ls = L(src);
       if (ld == ls) {
@@ -1541,13 +2276,13 @@ void Exec::exec_adj_accum(const Op& op) {
     }
     case AdjMode::Lp: {
       const ValueId dst = in(op, 0);
-      double* c = C(dst);
+      double* c = adj_target(dst);
       for (int64_t n = 0, len = L(dst); n < len; ++n) c[n] += f_.lp_adj;
       return;
     }
     case AdjMode::SelectRoute: {
       const ValueId dst = in(op, 0), c = in(op, 1), seed = in(op, 2);
-      double* cd = C(dst);
+      double* cd = adj_target(dst);
       const int64_t lc = L(c), ld = L(dst);
       const bool want = op.aux != 0;
       for (int64_t n = 0, len = L(seed); n < len; ++n)
@@ -1558,10 +2293,14 @@ void Exec::exec_adj_accum(const Op& op) {
     case AdjMode::UnaryRule: {
       const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2);
       const ValueId seed = in(op, 3);
-      double* c = C(dst);
+      double* c = adj_target(dst);
+      // x or y of one element broadcasts (a block loop's value from
+      // outside it, or an operand that the rule does not read).
+      const int64_t lx = L(x), ly = L(y);
       for (int64_t n = 0, len = L(seed); n < len; ++n)
-        unary_pullback((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16, V(x)[n],
-                       V(y)[n], V(seed)[n], c[n]);
+        unary_pullback((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16,
+                       V(x)[lx == 1 ? 0 : n], V(y)[ly == 1 ? 0 : n], V(seed)[n],
+                       c[n]);
       return;
     }
     case AdjMode::BinaryRule: {
@@ -1569,16 +2308,16 @@ void Exec::exec_adj_accum(const Op& op) {
       const ValueId b = in(op, 3), y = in(op, 4), seed = in(op, 5);
       const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
       const BinaryOp bop = (BinaryOp)(op.aux & 0xFFFFu);
-      double* ca = act_a ? C(da) : nullptr;
-      double* cb = act_b ? C(db) : nullptr;
+      double* ca = act_a ? adj_target(da) : nullptr;
+      double* cb = act_b ? adj_target(db) : nullptr;
       const int64_t la = L(a), lb = L(b);
       double sink_a = 0.0, sink_b = 0.0;
       for (int64_t n = 0, len = L(seed); n < len; ++n) {
         const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n;
         double& ra = ca ? ca[ia] : sink_a;
         double& rb = cb ? cb[ib] : sink_b;
-        binary_pullback(bop, op.law, V(a)[ia], V(b)[ib], V(y)[n], V(seed)[n],
-                        ra, rb);
+        binary_pullback(bop, op.law, V(a)[ia], V(b)[ib],
+                        V(y)[L(y) == 1 ? 0 : n], V(seed)[n], ra, rb);
       }
       return;
     }
@@ -1587,9 +2326,9 @@ void Exec::exec_adj_accum(const Op& op) {
       const ValueId a = in(op, 3), b = in(op, 4), c = in(op, 5);
       const ValueId y = in(op, 6), seed = in(op, 7);
       const int64_t la = L(a), lb = L(b), lc = L(c);
-      double* ca = ((op.aux >> 16) & 1u) ? C(in(op, 0)) : nullptr;
-      double* cb = ((op.aux >> 17) & 1u) ? C(in(op, 1)) : nullptr;
-      double* cc = ((op.aux >> 18) & 1u) ? C(in(op, 2)) : nullptr;
+      double* ca = ((op.aux >> 16) & 1u) ? adj_target(in(op, 0)) : nullptr;
+      double* cb = ((op.aux >> 17) & 1u) ? adj_target(in(op, 1)) : nullptr;
+      double* cc = ((op.aux >> 18) & 1u) ? adj_target(in(op, 2)) : nullptr;
       const bool mix = (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
       for (int64_t n = 0, len = L(seed); n < len; ++n) {
         const double t = V(seed)[n];
@@ -1599,7 +2338,7 @@ void Exec::exec_adj_accum(const Op& op) {
           double adj[3] = {ca ? ca[ia] : 0.0, cb ? cb[ib] : 0.0,
                            cc ? cc[ic] : 0.0};
           special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, V(a)[ia], V(b)[ib],
-                           V(c)[ic], V(y)[n], t, adj);
+                           V(c)[ic], V(y)[L(y) == 1 ? 0 : n], t, adj);
           if (ca) ca[ia] = adj[0];
           if (cb) cb[ib] = adj[1];
           if (cc) cc[ic] = adj[2];
@@ -1625,7 +2364,7 @@ void Exec::exec_adj_accum(const Op& op) {
     case AdjMode::ReduceRule: {
       const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2);
       const double t = V(in(op, 3))[0];
-      double* c = C(dst);
+      double* c = adj_target(dst);
       const int64_t n = L(dst);
       reduce_pullback((ReduceOp)op.aux, V(x), n, V(y)[0], t, c);
       return;
@@ -1671,6 +2410,8 @@ int32_t interpret_with(const Module& m, uint32_t fn_idx, IrFrame& frame,
   }
 }
 }  // namespace
+
+uint64_t interp_block_runs() { return g_block_runs.load(); }
 
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept {
   return interpret_with(m, fn_idx, frame, Skips{});

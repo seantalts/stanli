@@ -2449,6 +2449,129 @@ void test_vectorize_special_kernels() {
                count_kernel(cb, OP_SPECIAL_ELEMENTWISE), 0);
 }
 
+// A loop over observations whose body branches on its parameters, as an
+// inlined early-return density writes it:
+//   if (s <= 0) term = -inf;
+//   else if (y - d <= 0) term = log(s * s) - 3;
+//   else term = normal_lpdf(y - d | m, s) + log1p(0.1 * m) + log(y - d);
+Prog branching_loop_program(int n) {
+  std::vector<double> y;
+  for (int k = 0; k < n; ++k) y.push_back(1.0 + 0.05 * k);
+  return build(
+      [&](Builder& b) {
+        const ValueId mu = b.param(Type::vec(n));
+        const ValueId sg = b.param(Type::vec(n));
+        const ValueId nd = b.param(Type::vec(n));
+        const ValueId yv = b.data(Type::vec(n), 0);
+        KernelSite site;
+        if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode::all_active(3).byte(),
+                              {1, 1, 1}, 1, {}, nullptr, &site))
+          throw std::logic_error("no OP_NORMAL_LPDF kernel");
+        const uint32_t s_site = b.add_site(site);
+        b.for_loop(
+            i32(b, 0), i32(b, n - 1), {},
+            [&](ValueId i, const std::vector<ValueId>&) {
+              const ValueId yi = b.extract(yv, {i});
+              const ValueId m = b.extract(mu, {i});
+              const ValueId s = b.extract(sg, {i});
+              const ValueId d = b.extract(nd, {i});
+              const ValueId bad = b.cmp(CmpOp::Le, s, b.constant(0.0));
+              const auto term = b.if_else(
+                  bad,
+                  [&] {
+                    return std::vector<ValueId>{
+                        b.constant(-std::numeric_limits<double>::infinity())};
+                  },
+                  [&] {
+                    const ValueId t = b.binary(BinaryOp::Sub, yi, d);
+                    const ValueId early = b.cmp(CmpOp::Le, t, b.constant(0.0));
+                    return b.if_else(
+                        early,
+                        [&] {
+                          return std::vector<ValueId>{
+                              b.binary(BinaryOp::Sub,
+                                       b.unary(UnaryOp::Log, mul(b, s, s)),
+                                       b.constant(3.0))};
+                        },
+                        [&] {
+                          const ValueId u =
+                              b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1p,
+                                      {mul(b, b.constant(0.1), m)},
+                                      Type::scalar(), kLog1pChecked);
+                          const ValueId lp = b.call_kernel(s_site, {t, m, s},
+                                                           {Type::scalar()})[0];
+                          return std::vector<ValueId>{b.binary(
+                              BinaryOp::Add, b.binary(BinaryOp::Add, lp, u),
+                              b.unary(UnaryOp::Log, t))};
+                        });
+                  });
+              b.target_add(term[0]);
+              return std::vector<ValueId>{};
+            });
+      },
+      y);
+}
+
+// A loop whose trips are independent runs in blocks of trips in the
+// interpreter (kForBlock): every op runs over the block's lanes, an If over
+// the lanes on each side, the reverse sweep over the block in the opposite
+// order. Values, gradients and the first error (trip order) are the scalar
+// loop's, bit for bit: here 150 trips, three blocks of 64, 64 and 22.
+void test_block_loops() {
+  const int n = 150;
+  const Prog before = branching_loop_program(n);
+  const auto point =
+      [&](const std::function<void(int, double*, double*, double*)>& edit) {
+        std::vector<double> x(3 * (size_t)n);
+        for (int k = 0; k < n; ++k) {
+          double m = 0.3 * std::sin(1.3 * k), s = 0.5 + 0.002 * k,
+                 d = k % 5 == 0 ? 20.0 : 0.4;
+          if (k % 7 == 3) s = -0.5;
+          edit(k, &m, &s, &d);
+          x[(size_t)k] = m;
+          x[(size_t)(n + k)] = s;
+          x[(size_t)(2 * n + k)] = d;
+        }
+        return x;
+      };
+  const std::vector<std::vector<double>> pts = {
+      point([](int, double*, double*, double*) {}),
+      // y - d == 0 on trip 4: the early branch, where log(y - d) is -inf.
+      point([](int k, double*, double*, double* d) {
+        if (k == 4) *d = 1.2;
+      }),
+      // Trip 3's normal_lpdf fails, and trip 7's log1p (an earlier op):
+      // the scalar loop stops at trip 3.
+      point([](int k, double* m, double* s, double*) {
+        if (k == 3) {
+          *m = std::nan("");
+          *s = 0.7;
+        }
+        if (k == 7) *m = -50.0;
+      }),
+      // A failure in the second block only, and one in the last.
+      point([](int k, double* m, double*, double*) {
+        if (k == 100) *m = -50.0;
+        if (k == 140) *m = std::nan("");
+      }),
+  };
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+    Prog p = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(p.m, p.fn, o);
+    int marked = 0;
+    for (const ir::Op& op : p.m.ops)
+      if (op.kind == OpKind::For && (op.law & kForBlock)) ++marked;
+    expect_count(tag + "one block loop", marked, 1);
+    const uint64_t runs = interp_block_runs();
+    check_parity(tag + "block loop", before, p, pts);
+    expect_true(tag + "interpreter ran blocks", interp_block_runs() > runs);
+    check_parity(tag + "block loop native", before, p, pts, 0.0, true);
+  }
+}
+
 // A loop of density terms over indexed elements, as `y[i] ~ normal(alpha[g[i]]
 // + 0.5 * x[i], sigma)`, with g a constant array of 1-based groups. With
 // `sigma_param`, sigma is an active parameter; without, the constant 1.5.
@@ -4240,6 +4363,7 @@ int main() {
       {"vectorize_scalar_kernels", test_vectorize_scalar_kernels},
       {"vectorize_unary_kernels", test_vectorize_unary_kernels},
       {"vectorize_special_kernels", test_vectorize_special_kernels},
+      {"block_loops", test_block_loops},
       {"vectorize_density_loops", test_vectorize_density_loops},
       {"vectorize_interleaved_store", test_vectorize_interleaved_store},
       {"vectorize_unrolled_inner_loop", test_vectorize_unrolled_inner_loop},
