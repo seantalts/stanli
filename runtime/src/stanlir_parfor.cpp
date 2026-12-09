@@ -130,13 +130,15 @@ struct ParForTeam::Impl {
       std::atomic_flag& busy;
       ~Release() { busy.clear(std::memory_order_release); }
     } release{busy_};
-    const int helpers =
+    const int wanted =
         std::min<int>((int)workers_.size(), std::max(max_threads, 1) - 1);
+    const int helpers = throttle_.helpers(wanted);
     // One chunk, or no helpers: nothing to share.
     if (helpers <= 0 || count <= 1) {
       for (size_t i = 0; i < count; ++i) run_chunk(work, state, i);
       return;
     }
+    const auto start = std::chrono::steady_clock::now();
     if (count >= (size_t(1) << 32))
       throw std::invalid_argument("parallel run has too many chunks");
     // The fields of this run, published by the release store of claim_.
@@ -154,8 +156,9 @@ struct ParForTeam::Impl {
       for (int w = 1; w <= helpers; ++w)
         if (sleeping_[(size_t)w]) wake_[(size_t)w]->notify_one();
     }
-    consume(gen);
+    const size_t own = consume(gen);
     // Every chunk is claimed; wait for those that others are running.
+    const auto claimed_all = std::chrono::steady_clock::now();
     const auto finished = [&] {
       return finished_.load(std::memory_order_acquire) == count;
     };
@@ -163,6 +166,12 @@ struct ParForTeam::Impl {
       cpu_relax();
       if (!finished()) std::this_thread::yield();
     }
+    const auto end = std::chrono::steady_clock::now();
+    // The helpers did not help when the caller ran every chunk itself, or
+    // when it spent most of the run waiting for a chunk that a worker had
+    // taken (a worker that the system had descheduled).
+    throttle_.record(helpers, wanted,
+                     own == count || (end - claimed_all) * 2 > (end - start));
     for (const auto& error : errors_)
       if (error) std::rethrow_exception(error);
   }
@@ -170,13 +179,15 @@ struct ParForTeam::Impl {
  private:
   // Claims and runs chunks of run `gen` until none is left. Returns at once
   // when another run has been posted since.
-  void consume(uint64_t gen) {
+  // Returns the number of chunks this thread ran.
+  size_t consume(uint64_t gen) {
+    size_t ran = 0;
     for (;;) {
       uint64_t c = claim_.load(std::memory_order_acquire);
       for (;;) {
         if ((c >> 32) != gen ||
             (c & 0xffffffffu) >= count_.load(std::memory_order_relaxed))
-          return;
+          return ran;
         if (claim_.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel,
                                          std::memory_order_acquire))
           break;
@@ -190,6 +201,7 @@ struct ParForTeam::Impl {
         errors_[i] = std::current_exception();
       }
       finished_.fetch_add(1, std::memory_order_acq_rel);
+      ++ran;
     }
   }
 
@@ -254,6 +266,39 @@ struct ParForTeam::Impl {
   void (*work_)(void*, size_t) = nullptr;
   std::atomic<size_t> count_{0};
   uint64_t generation_ = 0;
+  // How many workers a run may take, adapted to how runs went: two runs in
+  // a row in which the workers did not help (the machine is busy with
+  // other work) take one fewer, and after kProbe runs that went well, or
+  // kProbe runs without workers, the next run tries one more. Only the
+  // caller's thread touches it. It changes which thread runs a chunk, never
+  // the chunks, so the results stay the same.
+  struct Throttle {
+    static constexpr int kProbe = 64;
+    int cap = 1 << 20;
+    int bad = 0, good = 0, idle = 0;
+    int helpers(int wanted) {
+      if (cap <= 0 && ++idle >= kProbe) {
+        idle = 0;
+        cap = 1;
+      }
+      return std::min(wanted, cap);
+    }
+    void record(int used, int wanted, bool unhelpful) {
+      if (unhelpful) {
+        good = 0;
+        if (++bad >= 2) {
+          bad = 0;
+          cap = used - 1;
+        }
+        return;
+      }
+      bad = 0;
+      if (used < wanted && used >= cap && ++good >= kProbe) {
+        good = 0;
+        cap = used + 1;
+      }
+    }
+  } throttle_;
   std::vector<std::exception_ptr> errors_;
   // Each on its own cache line: the claim word is written for every chunk,
   // the finished count once per chunk.

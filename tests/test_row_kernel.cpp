@@ -3,9 +3,14 @@
 // chunk once and reports the lowest failing chunk.
 #include "expect.hpp"
 
+#include <stanli/dense_blas.hpp>
 #include <stanli/kernel_types.hpp>
+#include <stanli/reduce_sum.hpp>
 #include <stanli/row_kernel.hpp>
+#include <stanli/stanlir_parfor.hpp>
+#include <stanli/threading.hpp>
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -83,10 +88,71 @@ void check_for() {
   expect_true("lowest failing chunk (" + what + ")", what == "chunk 2");
 }
 
+// A team takes chunks as its workers come: every chunk runs once, for any
+// number of workers that a run may take, and the lowest failing chunk's
+// exception reaches the caller.
+void check_team() {
+  if (!thread_safe_build()) return;
+  ir::ParForTeam team(4);
+  for (int max_threads : {1, 2, 3, 4, 100}) {
+    for (int rep = 0; rep < 50; ++rep) {
+      std::vector<std::atomic<int>> runs(37);
+      auto count = [&](int64_t c) { runs[(size_t)c].fetch_add(1); };
+      using F = decltype(count);
+      team.run(runs.size(), &count,
+               [](void* s, size_t c) { (*static_cast<F*>(s))((int64_t)c); },
+               max_threads);
+      bool once = true;
+      for (auto& r : runs) once = once && r.load() == 1;
+      expect_true("team runs every chunk once, max_threads " +
+                      std::to_string(max_threads),
+                  once);
+    }
+    auto fail = [&](int64_t c) {
+      if (c == 5 || c == 30) throw std::runtime_error(std::to_string(c));
+    };
+    using G = decltype(fail);
+    std::string what;
+    try {
+      team.run(37, &fail,
+               [](void* s, size_t c) { (*static_cast<G*>(s))((int64_t)c); },
+               max_threads);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    expect_true("team: lowest failing chunk (" + what + ")", what == "5");
+  }
+  // row_for hands a large call to the evaluation's team.
+  ReduceExecutionContext chain(4);
+  EvalState eval;
+  eval.reduce = &chain;
+  KernelCtx ctx;
+  ctx.eval_state = &eval;
+  const RowPlan p = row_plan(1000000, 10.0, 8);  // 10 ms of work
+  std::vector<std::atomic<int>> runs((size_t)p.chunks);
+  auto count = [&](int64_t c) { runs[(size_t)c].fetch_add(1); };
+  const RowDispatchCounts before = row_dispatch_counts();
+  row_for(ctx, p, count);
+  bool once = true;
+  for (auto& r : runs) once = once && r.load() == 1;
+  expect_true("row_for on a team runs every chunk once", once);
+  if (performance_cores() >= 2)
+    expect_true("row_for dispatched to the team",
+                row_dispatch_counts().team == before.team + 1);
+  // Below kRowDispatchMinNs it stays on this thread.
+  RowSplitScope force(4);
+  const RowPlan small = row_plan(1000, 1.0, 8);
+  auto none = [&](int64_t) {};
+  row_for(ctx, small, none);
+  expect_true("a small call stays serial",
+              row_dispatch_counts().serial >= before.serial + 1);
+}
+
 }  // namespace
 
 int main() {
   check_plan();
   check_for();
+  check_team();
   return finish("test_row_kernel");
 }
