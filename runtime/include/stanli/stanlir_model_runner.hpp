@@ -116,6 +116,9 @@ class Executor {
   std::shared_ptr<const ModelProgram> model_;
   std::unique_ptr<ir::StanLirRunner> runner_;
   std::vector<double> in_, out_, grad_;
+  // A gradient leaves its outputs in the runner; out_ gets them when a slot
+  // is first read.
+  mutable bool outs_pending_ = false;
   // With a whitened model: q for the program, and scratch for the reverse
   // map.
   std::vector<double> q_, w_;

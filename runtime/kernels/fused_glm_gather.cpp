@@ -27,7 +27,7 @@
 // inside a vector alpha (fused_glm_bwd). bernoulli_logit_glm and
 // poisson_log_glm keep a table-driven exp and log1p (fused_glm_math.hpp),
 // each within about one ULP, and differ from Stan Math by a few ULP for
-// that reason. STANLI_STRICT=1 keeps the unfused ops. When a domain check
+// that reason. When a domain check
 // fails or a sum is not finite, the kernel rebuilds alpha and calls Stan
 // Math's own double-typed function, so the error message and the order of
 // the checks are Stan Math's.

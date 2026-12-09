@@ -21,6 +21,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace stanli {
 namespace {
@@ -80,14 +81,45 @@ void lse_rows_bwd(KernelCtx& ctx) {
   }
 }
 
-// ---- a StanLIR reduction over packed rows -----------------------------------
-// One flat row-major input of out.len rows, idata[0] = row width K; variant
-// = the ReduceOp (Sum in order, or LogSumExp). Each row takes the
-// interpreter's reduce_value and its pullback reduce_pullback, so a row has
-// the bits of the Reduce op that a loop trip ran on it.
+// ---- a StanLIR reduction over rows ---------------------------------------
+// variant = the ReduceOp; idata = {K, law, aux, row_stride, col_stride}:
+// out.len rows of K elements, element k of row r at r * row_stride +
+// k * col_stride, so the rows may be the rows of a row-major block
+// (row_stride K, col_stride 1) or of a column-major one (1, rows), where
+// each lane is one column. Each row takes the interpreter's reduce_value
+// and reduce_pullback, so a row has the bits of the Reduce op that a loop
+// trip ran on it. A strided row is copied to a buffer first.
+struct RowsOf {
+  ir::ReduceOp op;
+  uint8_t law;
+  uint32_t aux;
+  int64_t K, rs, cs;
+  explicit RowsOf(const KernelCtx& c)
+      : op((ir::ReduceOp)c.variant),
+        law((uint8_t)c.idata[1]),
+        aux((uint32_t)c.idata[2]),
+        K(c.idata[0]),
+        rs(c.idata[3]),
+        cs(c.idata[4]) {
+    assert(c.n_idata == 5 && K > 0 && c.in[0].len == c.out.len * K);
+  }
+};
+
+// A row's K elements in a contiguous buffer: the row itself when it is
+// contiguous, else a copy in `small` (K <= 16) or `big`.
+struct RowBuf {
+  double small[16];
+  std::vector<double> big;
+  double* get(int64_t K) {
+    if (K <= 16) return small;
+    big.resize((size_t)K);
+    return big.data();
+  }
+};
+
 // Kernel::row_cost: one row per output, about 6 ns per element (an
-// exponential for log_sum_exp, less for the others). Rows are independent,
-// so chunks of them give the same bits in any order.
+// exponential for log_sum_exp, less for the others). Rows touch disjoint
+// elements, so chunks of them give the same bits in any order.
 RowCost reduce_rows_cost(const int* idata, int64_t, const int64_t* in_len,
                          int) {
   const int64_t K = std::max(1, idata[0]);
@@ -96,11 +128,11 @@ RowCost reduce_rows_cost(const int* idata, int64_t, const int64_t* in_len,
 
 // f(lo, hi) over the call's rows, in chunks when they are many.
 template <typename F>
-void over_rows(KernelCtx& ctx, int64_t rows, F&& f) {
+void over_rows(KernelCtx& ctx, F&& f) {
   const RowPlan plan = row_plan(
       reduce_rows_cost(ctx.idata, ctx.n_idata, &ctx.in[0].len, ctx.n_in));
   if (plan.chunks == 1) {
-    f(0, rows);
+    f(0, ctx.out.len);
     return;
   }
   auto chunk = [&](int64_t c) { f(plan.begin(c), plan.end(c)); };
@@ -108,26 +140,44 @@ void over_rows(KernelCtx& ctx, int64_t rows, F&& f) {
 }
 
 void reduce_rows_fwd(KernelCtx& ctx) {
-  assert(ctx.n_idata == 1);
-  const int64_t K = ctx.idata[0];
-  assert(K > 0 && ctx.in[0].len == ctx.out.len * K);
-  const auto op = (ir::ReduceOp)ctx.variant;
-  over_rows(ctx, ctx.out.len, [&](int64_t lo, int64_t hi) {
-    for (int64_t r = lo; r < hi; ++r)
-      ctx.out.data[r] = ir::reduce_row_value(op, ctx.in[0].data + r * K, K);
+  const RowsOf w(ctx);
+  over_rows(ctx, [&](int64_t lo, int64_t hi) {
+    RowBuf rb;
+    double* buf = w.cs == 1 ? nullptr : rb.get(w.K);
+    for (int64_t r = lo; r < hi; ++r) {
+      const double* x = ctx.in[0].data + r * w.rs;
+      if (buf) {
+        for (int64_t k = 0; k < w.K; ++k) buf[k] = x[k * w.cs];
+        x = buf;
+      }
+      ctx.out.data[r] = ir::reduce_row_value(w.op, w.law, w.aux, x, w.K);
+    }
   });
 }
 
 void reduce_rows_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  assert(ctx.n_idata == 1);
-  const int64_t K = ctx.idata[0];
-  const auto op = (ir::ReduceOp)ctx.variant;
-  over_rows(ctx, ctx.out.len, [&](int64_t lo, int64_t hi) {
-    for (int64_t r = lo; r < hi; ++r)
-      ir::reduce_row_pullback(op, ctx.in[0].data + r * K, K, ctx.out.data[r],
-                              ctx.out_adj_vec.data[r],
-                              ctx.in_adj[0].data + r * K);
+  const RowsOf w(ctx);
+  over_rows(ctx, [&](int64_t lo, int64_t hi) {
+    RowBuf xr, cr;
+    double* xb = w.cs == 1 ? nullptr : xr.get(w.K);
+    double* cb = w.cs == 1 ? nullptr : cr.get(w.K);
+    for (int64_t r = lo; r < hi; ++r) {
+      const double* x = ctx.in[0].data + r * w.rs;
+      double* c = ctx.in_adj[0].data + r * w.rs;
+      if (!xb) {
+        ir::reduce_row_pullback(w.op, x, w.K, ctx.out.data[r],
+                                ctx.out_adj_vec.data[r], c);
+        continue;
+      }
+      for (int64_t k = 0; k < w.K; ++k) {
+        xb[k] = x[k * w.cs];
+        cb[k] = c[k * w.cs];
+      }
+      ir::reduce_row_pullback(w.op, xb, w.K, ctx.out.data[r],
+                              ctx.out_adj_vec.data[r], cb);
+      for (int64_t k = 0; k < w.K; ++k) c[k * w.cs] = cb[k];
+    }
   });
 }
 

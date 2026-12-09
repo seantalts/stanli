@@ -165,7 +165,7 @@ void check_reduce_rows() {
   const int64_t N = 100000, K = 5;
   std::vector<double> x((size_t)(N * K));
   for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.37 * (double)i) * 3;
-  const int idata[1] = {(int)K};
+  const int idata[5] = {(int)K, 0, 0, (int)K, 1};  // row-major rows
   const auto run = [&](ReduceExecutionContext* team, std::vector<double>* adj) {
     std::vector<double> out((size_t)N), seed((size_t)N);
     for (int64_t r = 0; r < N; ++r) seed[(size_t)r] = 1.0 + 0.01 * (double)r;
@@ -177,7 +177,7 @@ void check_reduce_rows() {
     c.n_in = 1;
     c.out = Desc{out.data(), N};
     c.idata = idata;
-    c.n_idata = 1;
+    c.n_idata = 5;
     c.variant = (uint8_t)ir::ReduceOp::LogSumExp;
     c.eval_state = &eval;
     k->forward(c);

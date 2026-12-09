@@ -92,33 +92,7 @@ class WriteArrayScale(unittest.TestCase):
         self.assertEqual(metrics.ulps_from_truth(math.nan, Fraction(1), 1.0), math.inf)
 
 
-class LedgerWriteArray(unittest.TestCase):
-    """How ledger_accuracy.py picks the write_array value that an entry covers."""
-
-    @staticmethod
-    def point(values):
-        return {"values": [0.0], "wa": {"names": ",".join(values), "values": [repr(x) for x in values.values()]}}
-
-    def setUp(self):
-        sys.path.insert(0, str(REPO / "tools"))
-        import ledger_accuracy
-        self.la = ledger_accuracy
-        self.ref = {0: self.point({"y.1": 100.0, "y.2": 1.0, "m": 3.0}),
-                    1: self.point({"y.1": 100.0, "y.2": 2.0, "m": 3.0})}
-
-    def test_kind_entry_covers_the_columns_without_their_own(self):
-        cols = self.la.wa_columns("wa", {"wa": {}, "wa m": {}}, self.la.wa_ref(self.ref[0]))
-        self.assertEqual(cols, ["y.1", "y.2"])
-        self.assertEqual(self.la.wa_columns("wa m", {}, self.la.wa_ref(self.ref[0])), ["m"])
-
-    def test_picks_the_column_farthest_from_cmdstan_in_its_own_ulps(self):
-        got = {0: [0.0, {"y.1": 100.0, "y.2": 1.0 + 2 ** -45, "m": 3.0}],
-               1: [0.0, {"y.1": 100.0 + 2 ** -40, "y.2": 2.0, "m": 3.0 + 2 ** -40}]}
-        u, p, c, sc = self.la.pick_wa("wa", {"wa": {}, "wa m": {}}, self.ref, got)
-        # One ULP of 100 is 2**-46, so y.1 at point 1 is 64 of its ULPs
-        # away. y.2 at point 0 is 128 of its own.
-        self.assertEqual((u, p, c, sc), (128, 0, "y.2", 1.0))
-
+class LedgerTruthMeasure(unittest.TestCase):
     def test_nonfinite_truth_is_not_scored(self):
         self.assertIsNone(metrics.exact("nan"))
         self.assertIsNone(metrics.exact("-Infinity"))
@@ -126,8 +100,8 @@ class LedgerWriteArray(unittest.TestCase):
 
 
 class LedgerTrueValues(unittest.TestCase):
-    """How ledger_accuracy.py --write-true-values decides which entries get
-    true values, and what it stores."""
+    """How ledger_accuracy.py --write-true-values refreshes an entry of the
+    ledger's true_values, and what it stores."""
 
     def setUp(self):
         sys.path.insert(0, str(REPO / "tools"))
@@ -150,62 +124,40 @@ class LedgerTrueValues(unittest.TestCase):
         row = [-3.5, 1.0, 2.0 + 29 * u, {"a": 0.5, "b": 4.0}]
         self.got = {0: row, 1: row[:3] + [{"a": 0.0, "b": 4.0}]}
 
-    def entry(self, label, reason, h=None):
-        entries = {label: {"bound": 30, "closer": "stanli", "reason": reason}}
-        return self.la.truth_entry("m", label, entries, h or self.h, self.ref, self.got)
+    @staticmethod
+    def old(label, names, points=("0", "1"), **extra):
+        """An existing entry that lists `names` at `points`, with stale values."""
+        method = "fd" if label.startswith("grad") else "direct"
+        return {"bound": 30, "method": method, "platform": "P",
+                "points": {p: {n: {"value": "0", "scale": 1.0} for n in names}
+                           for p in points}, **extra}
 
-    def test_a_model_on_the_exclusion_list_gets_no_true_value(self):
-        entries = {"grad[2]": {"bound": 30, "closer": "stanli",
-                               "reason": "at point 0: stanli 29, CmdStan 0 scaled ULP"}}
+    def entry(self, label, names, points=("0", "1"), h=None, ref=None, got=None,
+              model="m", **extra):
+        return self.la.truth_entry(model, label, self.old(label, names, points, **extra),
+                                   h or self.h, ref or self.ref, got or self.got)
+
+    def test_a_model_on_the_exclusion_list_is_not_refreshed(self):
         model = [m for m, why in self.la.NO_TRUE_VALUE.items()
                  if isinstance(why, str)][0]
-        entry, why = self.la.truth_entry(model, "grad[2]", entries, self.h, self.ref, self.got)
+        entry, why = self.entry("grad[2]", ["grad[2]"], model=model)
         self.assertIsNone(entry)
         self.assertEqual(why, self.la.NO_TRUE_VALUE[model])
 
     def test_single_labels_of_a_model_can_be_excluded(self):
         # A pattern names the values that get no true value; the model's
         # other values still get theirs.
-        entries = {"grad[2]": {"bound": 30, "closer": "stanli",
-                               "reason": "at point 0: stanli 1, CmdStan 30"}}
-        excluded = {"m": {"grad[*": "amplifies a libm rounding"}}
-        with mock.patch.dict(self.la.NO_TRUE_VALUE, excluded):
-            entry, why = self.la.truth_entry("m", "grad[2]", entries, self.h,
-                                             self.ref, self.got)
+        with mock.patch.dict(self.la.NO_TRUE_VALUE, {"m": {"grad[*": "amplifies a libm rounding"}}):
+            entry, why = self.entry("grad[2]", ["grad[2]"])
             self.assertIsNone(entry)
             self.assertEqual(why, "amplifies a libm rounding")
         with mock.patch.dict(self.la.NO_TRUE_VALUE, {"m": {"wa *": "other"}}):
-            entry, why = self.la.truth_entry("m", "grad[2]", entries, self.h,
-                                             self.ref, self.got)
+            entry, why = self.entry("grad[2]", ["grad[2]"])
             self.assertIsNone(why)
             self.assertEqual(entry["bound"], 1)
 
-    def test_reasons_state_their_distances_in_four_phrasings(self):
-        stated = self.la.stated
-        self.assertEqual(stated("grad[10]", "at point 1: stanli 1, CmdStan 15 scaled ULP"),
-                         (1, "grad[10]", "1", "15"))
-        self.assertEqual(stated("grad", "at point 2 (grad[7]): stanli 0, CmdStan 157"),
-                         (2, "grad[7]", "0", "157"))
-        self.assertEqual(stated("wa", "at point 0: log_lik.9 is 0.6 (stanli) and 43.4 (CmdStan)"),
-                         (0, "wa log_lik.9", "0.6", "43.4"))
-        self.assertEqual(stated("grad[17]", "at point 0 stanli is 8413 and CmdStan 8470 scaled"),
-                         (0, "grad[17]", "8413", "8470"))
-        self.assertEqual(stated("lp", "over the three points stanli is at most 0.9 and CmdStan "
-                                      "at most 44.1 scaled ULP from the true value"),
-                         (None, "lp", "0.9", "44.1"))
-        self.assertEqual(stated("grad[2]", "over the three points stanli is at most 0.9 and "
-                                           "CmdStan at most 13.2 scaled ULP from the true "
-                                           "value in the gradient")[1], "grad")
-        self.assertIsNone(stated("lp", "cholesky_decompose runs LAPACK"))
-
-    def test_a_distance_agrees_within_one_unit_of_its_last_digit(self):
-        self.assertTrue(self.la.agrees(109.46, "110"))
-        self.assertTrue(self.la.agrees(15.8, "15.8"))
-        self.assertFalse(self.la.agrees(0.4, "4"))
-        self.assertFalse(self.la.agrees(12.1, "13.2"))
-
-    def test_an_entry_gets_every_point_that_cmdstan_accepts(self):
-        entry, why = self.entry("grad[2]", "at point 0: stanli 1, CmdStan 30")
+    def test_an_entry_is_refreshed_at_the_points_that_it_lists(self):
+        entry, why = self.entry("grad[2]", ["grad[2]"])
         self.assertIsNone(why)
         self.assertEqual(entry["bound"], 1)
         self.assertEqual(entry["method"], "fd")
@@ -213,21 +165,45 @@ class LedgerTrueValues(unittest.TestCase):
         stored = entry["points"]["0"]["grad[2]"]
         self.assertEqual(stored["scale"], 2.0)
         self.assertEqual(metrics.exact(stored["value"]), self.true)
+        entry, _ = self.entry("grad[2]", ["grad[2]"], points=("1",))
+        self.assertEqual(set(entry["points"]), {"1"})
 
-    def test_a_reason_that_disagrees_leaves_the_entry_without_true_values(self):
-        _, why = self.entry("grad[2]", "at point 0: stanli 1, CmdStan 20")
-        self.assertTrue(why.startswith("stale reference: CmdStan is 30.0"), why)
-        _, why = self.entry("grad[2]", "at point 0: stanli 5, CmdStan 30")
-        self.assertTrue(why.startswith("stanli moved: it is 1.0"), why)
-        _, why = self.entry("grad[2]", "no numbers here")
-        self.assertEqual(why, "the reason states no distances")
+    def test_platform_bounds_stay_with_the_entry(self):
+        entry, _ = self.entry("grad[2]", ["grad[2]"],
+                              platform_bounds={"Linux x86_64": 40})
+        self.assertEqual(entry["platform_bounds"], {"Linux x86_64": 40})
+        entry, _ = self.entry("grad[2]", ["grad[2]"])
+        self.assertNotIn("platform_bounds", entry)
+
+    def test_a_point_that_cmdstan_rejects_is_not_refreshed(self):
+        entry, why = self.entry("grad[2]", ["grad[2]"], points=("0", "2"))
+        self.assertIsNone(entry)
+        self.assertEqual(why, "CmdStan rejects point 2")
 
     def test_directional_gradients_do_not_qualify(self):
         h = {"points": {p: {**o, "method": "directional"} for p, o in self.h["points"].items()}}
         for o in h["points"].values():
             del o["grad"]
-        _, why = self.entry("grad[2]", "at point 0: stanli 1, CmdStan 30", h)
-        self.assertEqual(why, "directional derivatives only")
+        _, why = self.entry("grad[2]", ["grad[2]"], h=h)
+        self.assertEqual(why, "grad[2] at point 0: directional derivatives only")
+
+    def test_a_refresh_never_raises_a_bound(self):
+        # stanli is 1 ULP of 2 from the true value at both points.
+        entry, why = self.entry("grad[2]", ["grad[2]"], bound=1)
+        self.assertIsNone(why)
+        self.assertEqual(entry["bound"], 1)
+        entry, why = self.entry("grad[2]", ["grad[2]"], bound=0)
+        self.assertIsNone(entry)
+        self.assertEqual(why, "stanli is 1 scaled ULP from the true value at some "
+                              "point, more than the entry's bound of 0")
+
+    def test_stanli_farther_than_cmdstan_is_not_refreshed(self):
+        # stanli 40 ULP of 2 from the true value, CmdStan 30.
+        got = {p: row[:2] + [2.0 + 70 * math.ulp(2.0)] + row[3:]
+               for p, row in self.got.items()}
+        entry, why = self.entry("grad[2]", ["grad[2]"], got=got)
+        self.assertIsNone(entry)
+        self.assertTrue(why.startswith("stanli is worse than CmdStan at point 0"), why)
 
     def test_a_write_array_true_value_uses_the_value_s_own_scale(self):
         ref = {"points": {p: {**rp, "wa": {"names": "y.1,y.2", "values": ["1000", "0.5"]}}
@@ -235,21 +211,19 @@ class LedgerTrueValues(unittest.TestCase):
         hp = {p: {**o, "wa": {"names": ["y.1", "y.2"], "values": ["1000", "0.5"]}}
               for p, o in self.h["points"].items()}
         got = {p: row[:3] + [{"y.1": 1000.0, "y.2": 0.5}] for p, row in self.got.items()}
-        entries = {"wa y.2": {"bound": 30, "closer": "stanli",
-                              "reason": "at point 0 y.2 is 0.0 (stanli) and 0.0 (CmdStan)"}}
-        entry, why = self.la.truth_entry("m", "wa y.2", entries, {"points": hp}, ref, got)
+        entry, why = self.entry("wa y.2", ["wa y.2"], h={"points": hp}, ref=ref, got=got)
         self.assertIsNone(why)
+        self.assertEqual(entry["method"], "direct")
         self.assertEqual(entry["points"]["0"]["wa y.2"]["scale"], 0.5)
 
-    def test_an_output_with_zero_scale_keeps_the_cmdstan_gate_at_that_point(self):
-        entry, why = self.entry("wa a", "at point 0 a is 0.0 (stanli) and 0.0 (CmdStan)")
+    def test_an_output_with_zero_scale_is_not_refreshed(self):
+        # wa a is exactly 0 in CmdStan and in the true value at point 1.
+        entry, why = self.entry("wa a", ["wa a"], points=("0",))
         self.assertIsNone(why)
-        self.assertEqual(set(entry["points"]), {"0"})
-        self.assertEqual(entry["method"], "direct")
-        entry, _ = self.entry("wa", "at point 0: b is 0.0 (stanli) and 0.0 (CmdStan)")
-        self.assertEqual({p: set(x) for p, x in entry["points"].items()},
-                         {"0": {"wa a", "wa b"}, "1": {"wa b"}})
-
+        self.assertEqual(entry["points"]["0"]["wa a"]["scale"], 0.5)
+        entry, why = self.entry("wa a", ["wa a"])
+        self.assertIsNone(entry)
+        self.assertEqual(why, "wa a at point 1: " + self.la.ZERO_SCALE)
 
     def test_an_output_that_cmdstan_rounds_to_zero_is_scaled_by_its_true_value(self):
         # CmdStan's value is exactly 0 where the true value is 1.39e-16, as
@@ -262,13 +236,19 @@ class LedgerTrueValues(unittest.TestCase):
         hp = {p: {**o, "wa": {"names": ["y"], "values": [str(Decimal(t))]}}
               for p, o in self.h["points"].items()}
         got = {p: row[:3] + [{"y": t}] for p, row in self.got.items()}
-        entries = {"wa y": {"bound": 30, "closer": "stanli",
-                            "reason": "at point 0 y is 0.0 (stanli) and 5629499534213120 (CmdStan)"}}
-        entry, why = self.la.truth_entry("m", "wa y", entries, {"points": hp}, ref, got)
+        entry, why = self.entry("wa y", ["wa y"], h={"points": hp}, ref=ref, got=got)
         self.assertIsNone(why)
         self.assertEqual(set(entry["points"]), {"0", "1"})
         self.assertEqual(entry["points"]["0"]["wa y"]["scale"], t)
         self.assertEqual(entry["bound"], 0)
+
+    def test_scoring_reports_the_value_farthest_from_its_true_value(self):
+        entry, _ = self.entry("grad", ["grad[1]", "grad[2]"])
+        far = self.la.farthest(entry, self.ref, self.got)
+        self.assertEqual((far["value"], far["stanli"], far["cmdstan"]),
+                         ("grad[2]", 1.0, 30.0))
+        self.assertEqual(self.la.farthest(entry, self.ref, {})["stanli"], math.inf)
+
 
 class Directions(unittest.TestCase):
     def test_unit_length_and_deterministic(self):

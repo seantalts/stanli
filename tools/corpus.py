@@ -30,8 +30,8 @@ CHECK = default_check_bin()
 VERIFY_JSON = REPO / "docs" / "internal" / "artifacts" / "verification.json"
 
 
-# Why these models differ from CmdStan. The ULP ledger's reasons and
-# MISMATCH_OUTPUTS in tools/verify_refs.py refer to these.
+# Why these models differ from CmdStan. MISMATCH_OUTPUTS in
+# tools/verify_refs.py refers to these.
 NOTES = {
     "dogs":
         "CmdStan sums Bernoulli terms one call per iteration; stanli's "

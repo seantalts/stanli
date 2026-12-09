@@ -647,6 +647,58 @@ void test_indexing() {
               }));
 }
 
+// A[k][j] reads the one element that A[k, j] reads: no copy of the row A[k]
+// (a Gather that the backward scatters back, zeros and all), the same value,
+// gradient and index errors.
+void test_chained_single_index() {
+  OuterValue arr;
+  arr.kind = ViewKind::Array;
+  arr.leaf = ViewKind::Vector;
+  arr.dims = {2, 3};
+  arr.len = 6;
+  const std::map<std::string, OuterValue> ext{
+      {"A", arr}, {"k", int_in()}, {"j", int_in()}, {"a", scalar_in()}};
+  const std::map<std::string, std::vector<double>> vals{
+      {"A", {1, 2, 3, 4, 5, 6}}, {"k", {2}}, {"j", {3}}, {"a", {0}}};
+  const auto read = [](bool chained) {
+    Expr e =
+        chained
+            ? index(index(var("A", kVecArr), {single(var("k", kInt))}, kVec),
+                    {single(var("j", kInt))})
+            : index(var("A", kVecArr),
+                    {single(var("k", kInt)), single(var("j", kInt))});
+    return block({assign("a", mul(e, e))});
+  };
+  Island chained = lower(read(true), ext, vals, {"a"});
+  Island flat = lower(read(false), ext, vals, {"a"});
+  if (!lowered("chained index", chained) || !lowered("flat index", flat))
+    return;
+  int gathers = 0;
+  for (const ir::Op& op : chained.res.program->module->ops)
+    gathers += op.kind == OpKind::Gather;
+  expect_eq("chained index: no row gather", gathers, 0);
+  const Run r = run(chained, chained.inputs(), {1.0});
+  close("chained index value", r.out[0], 36);
+  check_fd("chained index", chained, chained.inputs(), {1.0});
+  const auto message = [](Island is, const char* name, double v) {
+    is.values[name] = {v};
+    try {
+      run(is, is.inputs(), {1.0});
+    } catch (const std::out_of_range& e) {
+      return std::string(e.what());
+    } catch (...) {
+      return std::string("other exception");
+    }
+    return std::string("no exception");
+  };
+  for (const auto& [name, v] : std::vector<std::pair<const char*, double>>{
+           {"k", 3}, {"k", 0}, {"j", 4}, {"j", 0}}) {
+    const std::string got = message(chained, name, v);
+    expect_true(std::string("chained index error: ") + got,
+                got == message(flat, name, v) && got != "no exception");
+  }
+}
+
 void test_kernels() {
   // target += normal_lpdf(y | mu, sigma); d = dot_product(v, v);
   // u = M * v2;  t = sum(u)
@@ -1900,9 +1952,10 @@ void test_values_compile_lazily() {
   }
   test_unsetenv("STANLI_JIT_FORCE");
   // Under the default policy, a program with enough work per run compiles
-  // its main group at the first gradient, while the values group waits for
-  // a runner's second run: a sampler evaluates log_prob<double> once per
-  // chain while it initializes.
+  // its main group at the first gradient. Its values group compiles at the
+  // program's JitPolicy::min_runs-th values run: chains that each evaluate
+  // log_prob<double> once never compile it, while a caller of log_density
+  // or of a standalone function interprets min_runs - 1 evaluations once.
   compiles.clear();
   const auto heavy_program = [](bool gradient) {
     auto m = std::make_shared<Module>();
@@ -1918,40 +1971,53 @@ void test_values_compile_lazily() {
     p->ins = {LiveIn{"x", 1, true, true}};
     return p;
   };
-  auto heavy = heavy_program(true);
-  StanLirRunner h(heavy, true);
   const double x = 1.5;
   double gx = 0;
-  h.gradient(nullptr, &x, nullptr, &gx);
-  expect_eq("a heavy gradient compiles at once", (double)compiles.size(), 1.0);
-  // Several runners (chains) that each evaluate the values once, as a
-  // sampler's initialization does, compile nothing; a runner that
-  // evaluates them again compiles them, as a caller of log_density does.
-  StanLirRunner h2(heavy, true), h3(heavy, true);
-  h.forward_values(&x, nullptr);
-  h2.forward_values(&x, nullptr);
-  h3.forward_values(&x, nullptr);
-  expect_eq("values run once per runner do not compile",
-            (double)compiles.size(), 1.0);
-  h2.forward_values(&x, nullptr);
-  expect_eq("values compile at a runner's second run", (double)compiles.size(),
-            2.0);
-  const double v1 = h.forward_values(&x, nullptr);
-  const double v3 = h3.forward_values(&x, nullptr);
-  expect_true("runners share the values code",
-              compiles.size() == 2 && h.engine() == Engine::Native && v1 == v3);
-  // Runners made for one call each (a standalone function call) compile
-  // the values once the program has run them JitPolicy::min_runs times.
-  compiles.clear();
-  auto once = heavy_program(true);
+  const auto values_compiles = [&](const std::function<void()>& run) {
+    compiles.clear();
+    run();
+    return (double)compiles.size();
+  };
   const uint32_t min_runs = JitPolicy{}.min_runs;
-  for (uint32_t k = 1; k < min_runs; ++k)
-    StanLirRunner(once, true).forward_values(&x, nullptr);
-  expect_eq("single-call runners wait for min_runs runs",
-            (double)compiles.size(), 0.0);
-  StanLirRunner(once, true).forward_values(&x, nullptr);
-  expect_eq("single-call runners compile at min_runs runs",
-            (double)compiles.size(), 1.0);
+  // A log_density caller: one runner, called again and again.
+  {
+    auto p = heavy_program(true);
+    StanLirRunner h(p, true);
+    expect_eq("a heavy gradient compiles at once",
+              values_compiles([&] { h.gradient(nullptr, &x, nullptr, &gx); }),
+              1.0);
+    expect_eq("values runs before min_runs interpret", values_compiles([&] {
+                for (uint32_t k = 1; k < min_runs; ++k)
+                  h.forward_values(&x, nullptr);
+              }),
+              0.0);
+    expect_eq("the min_runs-th values run compiles",
+              values_compiles([&] { h.forward_values(&x, nullptr); }), 1.0);
+  }
+  // Four chains that each evaluate the values once.
+  {
+    auto p = heavy_program(true);
+    StanLirRunner c1(p, true), c2(p, true), c3(p, true), c4(p, true);
+    expect_eq("four chains' values runs compile nothing", values_compiles([&] {
+                for (StanLirRunner* c : {&c1, &c2, &c3, &c4})
+                  c->forward_values(&x, nullptr);
+              }),
+              0.0);
+  }
+  // Runners made for one call each (standalone function calls).
+  {
+    auto p = heavy_program(true);
+    expect_eq("single-call runners before min_runs interpret",
+              values_compiles([&] {
+                for (uint32_t k = 1; k < min_runs; ++k)
+                  StanLirRunner(p, true).forward_values(&x, nullptr);
+              }),
+              0.0);
+    expect_eq("the min_runs-th single-call runner compiles",
+              values_compiles(
+                  [&] { StanLirRunner(p, true).forward_values(&x, nullptr); }),
+              1.0);
+  }
   // A program without a gradient runs its plain function alone, and
   // compiles it as before: at the first run when the work is heavy.
   compiles.clear();
@@ -2105,8 +2171,7 @@ void test_slice_assign_in_place() {
   const Run r = run(is, is.inputs(), {1.0});
   close("slice assign value", r.out[0], want);
   check_fd("slice_assign_in_place", is, is.inputs(), {1.0});
-  // A slice of more than half the container keeps the one gather, which
-  // copies it once instead of copying and then writing most of it again.
+  // A slice of most of the container takes the Insert too.
   Stmt big =
       block({decl("w", "SVector", {lit_int(40)}), assign("w", var("v", kVec)),
              assign("w", var("u", kVec), {between(3, 32)}),
@@ -2123,7 +2188,7 @@ void test_slice_assign_in_place() {
         op.kind == OpKind::Insert && op.n_in == 3 &&
         bis.res.program->module->type(bis.res.program->module->in(op, 1))
                 .rank >= 1;
-  expect_eq("most of the container: no multi-index insert", big_multi, 0);
+  expect_eq("most of the container: one multi-index insert", big_multi, 1);
   check_fd("slice_assign_most", bis, bis.inputs(), {1.0});
 }
 }  // namespace
@@ -2205,6 +2270,7 @@ int main() {
       {"function_return", test_function_return},
       {"target_messages", test_target_messages},
       {"indexing", test_indexing},
+      {"chained_single_index", test_chained_single_index},
       {"kernels", test_kernels},
       {"checks_and_matrix_functions", test_checks_and_matrix_functions},
       {"more_checks_and_kernels", test_more_checks_and_kernels},

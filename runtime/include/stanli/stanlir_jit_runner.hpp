@@ -157,7 +157,9 @@ class JitRunner {
   // throws.
   int32_t run(const Module& m, uint32_t fn, IrFrame& frame) const noexcept;
 
-  // Stores each site's idata and udata in frame.ctxs.
+  // Stores each site's idata and udata in its context in frame.ctxs, and in
+  // the context of each CallKernel and Rng op, which follow the sites'
+  // contexts in op order (kernel_call_ops).
   static void bind_sites(const Module& m, IrFrame& frame) noexcept;
 
   // The native entries of an AD pair (JitDirect). Empty when either

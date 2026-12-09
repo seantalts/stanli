@@ -150,6 +150,14 @@ impl Builder {
         self.emit(kind, sub, 0, ins, &[y], 0, 0, 0);
         y
     }
+    /// The CallKernel and Rng ops, each of which has a context of its own
+    /// after the per-site ones.
+    fn kernel_ops(&self) -> usize {
+        self.ops
+            .iter()
+            .filter(|o| o.kind == op::CALL_KERNEL || o.kind == op::RNG)
+            .count()
+    }
     fn begin_function(&mut self) -> u32 {
         let body = self.region(Vec::new());
         self.cur = vec![body];
@@ -439,6 +447,7 @@ struct Frame {
     multi_sweep: u8,
     states: usize,
     module: usize,
+    ctx_bound: u64,
 }
 
 /// A frame and the buffers that it points to. `f` comes first so that a
@@ -511,7 +520,7 @@ fn offsets() -> FrameOffsets {
         ctx_unit_seed: 312,
         desc_size: 16,
         scratch_alignment: 8,
-        reserved: 0,
+        ctx_bound: o(offset_of!(Frame, ctx_bound)),
     }
 }
 
@@ -811,12 +820,14 @@ impl TestFrame {
         t.f.data = t.data.as_ptr() as usize;
         t.f.pool = b.pool.as_ptr() as usize;
         t.f.fns = fns_table.as_ptr() as usize;
+        // The per-site contexts, then one per kernel-call op.
         let n_sites = b.sites.len();
-        t.ctxs = vec![0; n_sites * CTX_SIZE as usize / 8];
+        let n_ctxs = n_sites + b.kernel_ops();
+        t.ctxs = vec![0; n_ctxs * CTX_SIZE as usize / 8];
         t.site_fns = vec![0; 2 * n_sites];
         t.states = (0..n_sites).map(|k| 0x1000 + 8 * k).collect();
         t.f.ctxs = t.ctxs.as_mut_ptr() as usize;
-        t.f.n_ctxs = n_sites as i64;
+        t.f.n_ctxs = n_ctxs as i64;
         t.f.site_fns = t.site_fns.as_ptr() as usize;
         t.f.states = t.states.as_ptr() as usize;
         t
@@ -1378,7 +1389,7 @@ fn abi_matches_the_header() {
             "scratch_alignment",
             offset_of!(FrameOffsets, scratch_alignment),
         ),
-        ("reserved", offset_of!(FrameOffsets, reserved)),
+        ("ctx_bound", offset_of!(FrameOffsets, ctx_bound)),
     ];
     for (k, (name, at)) in rust.iter().enumerate() {
         assert_eq!(fields[k], *name, "header word {k}");
@@ -1697,11 +1708,63 @@ fn kernel_sites_follow_their_contract() {
             "kernel".to_string()
         ]
     );
-    assert_eq!(t.ctx_u64(1, CTX_STATE as usize), 0x1000 + 8);
-    let in_adj = |k: usize| t.ctx_u64(1, CTX_IN_ADJ + 16 * k);
+    // The second kernel-call op's context follows the two per-site ones and
+    // the first op's.
+    let ctx = 3;
+    assert_eq!(t.ctx_u64(ctx, CTX_STATE as usize), 0x1000 + 8);
+    let in_adj = |k: usize| t.ctx_u64(ctx, CTX_IN_ADJ + 16 * k);
     assert_eq!(in_adj(0), 0, "input 0 is outside the adjoint mask");
     assert_ne!(in_adj(1), 0, "input 1 receives an adjoint");
-    assert_ne!(t.ctx_u64(1, CTX_IN), 0);
+    assert_ne!(t.ctx_u64(ctx, CTX_IN), 0);
+}
+
+extern "C" fn cb_kernel_in0(ctx: *mut u8, _: *mut u8, frame: *mut u8) -> i32 {
+    // SAFETY: ctx points to a test KernelCtx, whose first word is in[0].data.
+    let d = unsafe { *(ctx as *const u64) };
+    tf(frame).errors.push(format!("in0={d:#x}"));
+    0
+}
+
+/// A kernel call has a context of its own, whose call-invariant fields the
+/// entry stores on its first run in a frame. Later runs store only what
+/// changes from call to call, so the kernel sees what the first run left
+/// there until the runtime clears `ctx_bound`.
+#[test]
+fn bound_kernel_contexts_are_filled_once_per_frame() {
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.arg(1, 0);
+    let y = b.scalar();
+    b.emit(op::CALL_KERNEL, 1, 0, &[x], &[y], 0, 0, 0);
+    b.target_add(y);
+    b.entries[0] = fwd;
+    let slr = b.serialize(&offsets());
+    let mut table = callouts();
+    table[fns::CALL_KERNEL as usize] =
+        cb_kernel_in0 as extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32 as usize;
+    let j = jit(&slr, 2);
+    let n_adj = b.functions[0].n_adj;
+    let mut t = TestFrame::new(&b, n_adj, vec![2.0], &table);
+    // The op's context comes after the one per-site context.
+    let bound = 1;
+    let at = (bound * CTX_SIZE as usize + CTX_IN) / 8;
+    assert_eq!(t.run(&j, 0), 0);
+    let real = t.ctxs[at];
+    assert_ne!(real, 0);
+    assert_ne!(t.f.ctx_bound, 0);
+    t.ctxs[at] = 0xdead0;
+    assert_eq!(t.run(&j, 0), 0);
+    t.f.ctx_bound = 0;
+    assert_eq!(t.run(&j, 0), 0);
+    assert_eq!(
+        t.errors,
+        vec![
+            format!("in0={real:#x}"),
+            "in0=0xdead0".to_string(),
+            format!("in0={real:#x}")
+        ]
+    );
 }
 
 /// An entry from `stanli_jit_exec_entry`, called directly, leaves the same
@@ -1862,7 +1925,8 @@ fn immutable_consts_and_args_are_read_in_place() {
     let j = jit(&b.serialize(&offsets()), 2);
     let mut t = TestFrame::new(&b, 0, Vec::new(), &table);
     assert_eq!(t.run(&j, 0), 1);
-    assert_eq!(t.ctx_u64(0, CTX_IN) as usize, b.pool.as_ptr() as usize);
+    // The op's own context follows the site's.
+    assert_eq!(t.ctx_u64(1, CTX_IN) as usize, b.pool.as_ptr() as usize);
 }
 
 /// A Const whose slots an Insert's result shares is copied on every run:
@@ -2101,15 +2165,16 @@ fn peeled(b: &Builder) -> Vec<usize> {
     crate::lower::PEELED.with(|p| p.borrow().clone())
 }
 
-/// Peeling copies a loop's body with the loops that it nests, so a loop
-/// is peeled only when its nested loops are small; the nested loops inside
-/// its fast copy are peeled as well. Every case computes the bits of the
-/// plain lowering.
+/// Peeling copies a loop's body, so only loops that nest no loop are
+/// peeled: a copy of an outer loop would copy the loops it nests. This
+/// holds inside and outside light regions (a kernel call makes a loop not
+/// light). Every case computes the bits of the plain lowering.
 #[test]
-fn loops_that_nest_large_loops_are_not_peeled() {
+fn only_loops_that_nest_no_loop_are_peeled() {
     let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
-    for (inner_extra, want) in [(0, vec![8, 4]), (16, vec![20])] {
+    for light in [true, false] {
         let mut b = Builder::new();
+        b.sites = vec![SiteRec::default()];
         let fwd = b.begin_function();
         let x = b.arg(xs.len() as i32, 0);
         let nb = b.arg(1, xs.len() as u32);
@@ -2117,59 +2182,29 @@ fn loops_that_nest_large_loops_are_not_peeled() {
         let hi = b.extract(nb, lo);
         let z = b.konst(0.0);
         let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
-            let xi = b.extract(x, iv);
+            let mut xi = b.extract(x, iv);
+            if !light {
+                let y = b.scalar();
+                b.emit(op::CALL_KERNEL, 0, 0, &[xi], &[y], 0, 0, 0);
+                xi = y;
+            }
             let inner = b.for_loop(lo, hi, &[c[0]], |b, jv, d| {
-                let mut p = b.extract(x, jv);
-                for _ in 0..inner_extra {
-                    p = b.binary(B_MUL, p, xi);
-                }
-                p = b.binary(B_MUL, xi, p);
+                let xj = b.extract(x, jv);
+                let p = b.binary(B_MUL, xi, xj);
                 vec![b.binary(B_ADD, d[0], p)]
             });
             vec![b.binary(B_ADD, inner[0], xi)]
         });
         b.target_add(out[0]);
         b.entries[0] = fwd;
-        let mut data = xs.to_vec();
-        data.push((xs.len() - 1) as f64);
-        // The inner body holds Extract, Mul, Add, Yield and the extra Muls;
-        // the outer body adds Extract, For, Add and Yield.
-        assert_eq!(peeled(&b), want, "{inner_extra} extra ops");
-        same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+        // The inner body: Extract, Mul, Add and Yield.
+        assert_eq!(peeled(&b), vec![4], "light {light}");
+        if light {
+            let mut data = xs.to_vec();
+            data.push((xs.len() - 1) as f64);
+            same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+        }
     }
-}
-
-/// Outside light loops, a loop that nests a large loop is still peeled:
-/// its fast copy defers Select arms, which the nested size does not bound.
-/// A kernel call makes the outer loop not light.
-#[test]
-fn loops_outside_light_regions_keep_peeling() {
-    let mut b = Builder::new();
-    b.sites = vec![SiteRec::default()];
-    let fwd = b.begin_function();
-    let x = b.arg(6, 0);
-    let nb = b.arg(1, 6);
-    let lo = b.konst(0.0);
-    let hi = b.extract(nb, lo);
-    let z = b.konst(0.0);
-    b.for_loop(lo, hi, &[z], |b, iv, c| {
-        let xi = b.extract(x, iv);
-        let y = b.scalar();
-        b.emit(op::CALL_KERNEL, 0, 0, &[xi], &[y], 0, 0, 0);
-        let inner = b.for_loop(lo, hi, &[c[0]], |b, jv, d| {
-            let mut p = b.extract(x, jv);
-            for _ in 0..16 {
-                p = b.binary(B_MUL, p, y);
-            }
-            vec![b.binary(B_ADD, d[0], p)]
-        });
-        vec![inner[0]]
-    });
-    b.entries[0] = fwd;
-    // The inner body: Extract, 16 Muls, Add and Yield. The outer body adds
-    // Extract, CallKernel, For and Yield. The inner loop is peeled in the
-    // outer's fast copy.
-    assert_eq!(peeled(&b), vec![23, 19]);
 }
 
 // ---- the Jacobian entry ----------------------------------------------------

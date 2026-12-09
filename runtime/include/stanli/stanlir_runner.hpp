@@ -136,6 +136,8 @@ class RunnerBackend {
   // The forward-only generated-quantities function.
   virtual void write_array(const double* in, double* out, WaRng* rng) = 0;
   virtual void set_print_sink(std::string* sink) = 0;
+  // The outputs of the last forward, again (a gradient leaves them unread).
+  virtual void read_outputs(double* out) const = 0;
   // A callback's outputs and Jacobian rows d out / d in, as `io` says
   // (InterpRunner::callback_jacobian). Returns false when the backend
   // leaves that to forward and reverse.
@@ -196,6 +198,7 @@ class StanLirRunner {
   void reverse(const double* out_adj, double lp_adj, double* in_adj) {
     backend_->reverse(out_adj, lp_adj, in_adj);
   }
+  void read_outputs(double* out) const { backend_->read_outputs(out); }
   void reverse_continue(const double* out_adj, double lp_adj, double* in_adj) {
     backend_->reverse_continue(out_adj, lp_adj, in_adj);
   }

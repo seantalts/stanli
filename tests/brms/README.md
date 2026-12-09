@@ -18,12 +18,12 @@ log density and full gradient in `docs/internal/artifacts/corpus-refs.json.gz`, 
 [`tools/verify_refs.py`](../../tools/verify_refs.py) in CI on every push.
 The shared [inventory](../../tools/corpus_inventory.py) resolves model names,
 source/data paths and provenance for numerical replay and benchmarks.
-Darwin arm64 and Linux x86_64 each have a CmdStan recording of these models,
-and on those two platforms the shared replay holds every log density,
-gradient entry and recorded per-draw output at all three reference points to
-**10 ULP** of it, or to the bound of its entry in the
-[ULP ledger](../../TESTING.md#the-rule). Other platforms keep the documented
-scaled-error checks. Rejections and non-finite classifications
+Darwin arm64 and Linux x86_64 each have a CmdStan recording of these models.
+The shared replay holds every log density, gradient entry and recorded
+per-draw output at all three reference points to 1e-9 relative error of it,
+and to its true value where the ledger stores one
+([TESTING.md](../../TESTING.md#the-rule)). Other platforms replay the
+Darwin arm64 recording. Rejections and non-finite classifications
 must agree everywhere. This is a recorded regression contract, not a bound for
 every possible data set or parameter value.
 
@@ -91,9 +91,8 @@ centred data is closer to the exact centring than CmdStan's. The cancelling
 sum turns that small difference into several to hundreds of ULP of the
 entry's own size, and each platform's own rounding of the sum does the same.
 In 14 models the vectorized random-effect loops also add the adjoint sums in
-a different order, with the same effect. The ULP gate counts a gradient
-entry in ULP of the largest gradient entry
-([TESTING.md](../../TESTING.md#the-ulp-gate)). Counted that way, every such
+a different order, with the same effect. Counted in ULP of the largest
+gradient entry ([TESTING.md](../../TESTING.md#the-ulp-gate)), every such
 entry is within 10 ULP of CmdStan.
 
 Against the largest entry, stanli is at most 7 ULP from CmdStan on macOS

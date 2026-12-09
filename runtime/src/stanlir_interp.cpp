@@ -145,6 +145,13 @@ uint32_t byte_offset(const T& base, const M& member) {
 }
 }  // namespace
 
+size_t kernel_call_ops(const Module& m) {
+  size_t n = 0;
+  for (const Op& op : m.ops)
+    n += op.kind == OpKind::CallKernel || op.kind == OpKind::Rng;
+  return n;
+}
+
 stanli_jit_frame_offsets make_frame_offsets() {
   stanli_jit_frame_offsets o{};
   const IrFrame f;
@@ -199,6 +206,7 @@ stanli_jit_frame_offsets make_frame_offsets() {
   o.ctx_unit_seed = byte_offset(c, c.unit_seed);
   o.desc_size = (uint32_t)sizeof(Desc);
   o.scratch_alignment = (uint32_t)kScratchAlignment;
+  o.ctx_bound = byte_offset(f, f.ctx_bound);
   return o;
 }
 
@@ -1650,8 +1658,9 @@ void Exec::exec_adj_accum(const Op& op) {
 
 }  // namespace
 
-double reduce_row_value(ReduceOp op, const double* x, int64_t n) {
-  return reduce_value(op, 0, 0, x, n);
+double reduce_row_value(ReduceOp op, uint8_t law, uint32_t aux, const double* x,
+                        int64_t n) {
+  return reduce_value(op, law, aux, x, n);
 }
 void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
                          double t, double* c) {
@@ -1808,7 +1817,7 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     param_vals_ = values(m.functions[ad.fwd_fn].params);
     result_vals_ = values(m.functions[ad.fwd_fn].results);
   }
-  ctxs_.resize(m.sites.size());
+  ctxs_.resize(m.sites.size() + kernel_call_ops(m));
   states_.resize(m.sites.size());
   state_ptrs_.assign(m.sites.size(), nullptr);
   for (size_t k = 0; k < m.sites.size(); ++k) {
@@ -2609,10 +2618,11 @@ static_assert(sizeof(stanli_jit_frame_offsets) == 51 * sizeof(uint32_t),
 static_assert(offsetof(stanli_jit_frame_offsets, states) == 29 * 4 &&
                   offsetof(stanli_jit_frame_offsets, module) == 30 * 4 &&
                   offsetof(stanli_jit_frame_offsets, ctx_state) == 41 * 4 &&
-                  offsetof(stanli_jit_frame_offsets, reserved) == 50 * 4,
+                  offsetof(stanli_jit_frame_offsets, ctx_bound) == 50 * 4,
               "frame offset words moved: update rust/stanli_jit/src/slr1.rs");
 static_assert(offsetof(IrFrame, states) % alignof(void*) == 0 &&
                   offsetof(IrFrame, module) % alignof(void*) == 0 &&
+                  offsetof(IrFrame, ctx_bound) % alignof(uint64_t) == 0 &&
                   offsetof(KernelCtx, state) % alignof(void*) == 0,
               "generated code loads these pointers aligned");
 

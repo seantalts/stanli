@@ -65,7 +65,11 @@ std::unique_ptr<Built> build(size_t n, const IrBody& body,
   }
   body(builder, params);
   if (unread) mark_unread_ops(b->m, b->fn, false);
-  b->ad = build_reverse_ad(b->m, b->fn);
+  // Stan Math's var code rounds a * b + c twice; this suite checks the
+  // reverse sweep, not multiply-add contraction (test_stanlir does).
+  AdOptions opt;
+  opt.contract_fma = false;
+  b->ad = build_reverse_ad(b->m, b->fn, opt);
   return b;
 }
 

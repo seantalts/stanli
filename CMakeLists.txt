@@ -1783,11 +1783,6 @@ foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
-# These two hold values bit for bit to references computed in CmdStan's
-# order without FMA, which is the strict tier's contract; the default tier
-# contracts multiply-adds.
-set_tests_properties(test_adjoint test_odevariadic PROPERTIES
-                     ENVIRONMENT "STANLI_STRICT=1")
 stanli_add_test(test_micro)
 if(STANLI_STAN_DENSITY_ORACLE)
   stanli_add_test(test_density_fused OPTIMIZED)
@@ -2149,12 +2144,6 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus functions
                    --check $<TARGET_FILE:stanli_check>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  # The replay holds every value to 10 ULP of CmdStan, which is the strict
-  # tier's gate. The default tier contracts multiply-adds, and probe()'s
-  # weighted sums cancel: rng_functions' observed[23] is 0.057 from terms
-  # near 1 and 2, and moves 16 ULP with FMA.
-  set_tests_properties(test_function_models PROPERTIES
-                       ENVIRONMENT "STANLI_STRICT=1")
   if(STANLI_THREADS)
     add_test(NAME test_reduce_sum_cli
              COMMAND ${Python3_EXECUTABLE} tests/test_reduce_sum_cli.py
@@ -2346,7 +2335,7 @@ endif()
 list(APPEND STANLI_DEBUG_SWITCH_TESTS
   test_execution_report test_sampler_parity test_lower
   test_structured_checks
-  test_fast_math
+  test_fast_math test_stanlir_fuse_glm
   test_solve_reuse test_cross_path test_write_array
   test_odevariadic test_algebra test_brmsmono
   test_wa_parallel_switches test_pass_dump_switches

@@ -158,9 +158,9 @@ fn empty_code() -> Code {
 #[no_mangle]
 pub extern "C" fn stanli_jit_version() -> *const c_char {
     #[cfg(target_arch = "aarch64")]
-    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 3, ABI 3, cranelift 0.138.1, aarch64)";
+    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 3, ABI 4, cranelift 0.138.1, aarch64)";
     #[cfg(target_arch = "x86_64")]
-    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 3, ABI 3, cranelift 0.138.1, x86_64)";
+    const S: &std::ffi::CStr = c"stanli_jit 0.3.0 (SLR1 3, ABI 4, cranelift 0.138.1, x86_64)";
     guard_or(c"".as_ptr(), || S.as_ptr())
 }
 
