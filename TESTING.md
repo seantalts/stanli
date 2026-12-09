@@ -18,7 +18,7 @@ a result is checked against, the changes that it allows, and its gate.
 
 | tier | checked against | allows | gate | status |
 | --- | --- | --- | --- | --- |
-| `strict` | CmdStan's value, computed in CmdStan's order | nothing that moves a value more than 10 ULP from CmdStan | [the rule](#the-rule): 10 ULP from CmdStan, or the ledger's bound | CI enforces it on the shipped build today. There is no switch for it yet, because the default build meets it. |
+| `strict` | CmdStan's value, computed in CmdStan's order | nothing that moves a value more than 10 ULP from CmdStan | [the rule](#the-rule): 10 ULP from CmdStan, or the ledger's bound | CI enforces it on the shipped build today. `STANLI_STRICT=1` in the environment selects it at run time (see [multiply-add contraction](#multiply-add-contraction)). |
 | `default` | the true value, from an 80-digit evaluation ([`tools/hp`](tools/hp/README.md)) | any change that keeps every value within the gate: FMA, vectorized or blocked reductions, SIMD kernels, reassociation and other algebraic rewrites | [the default gate](#the-default-tier) | defined here and executable in [`tools/hp/contract.py`](tools/hp/contract.py); CI does not run it yet |
 | `fast` | CmdStan's value, and the true value | approximate transcendental functions and closed forms over observations | [fast mode](#fast-mode): 1e-12 relative error, and the sampling checks | opt-in, `--fast-math` |
 
@@ -233,7 +233,24 @@ not compared results across CPU models, so the same bits on every CPU of a
 platform is not measured, and not promised.
 
 The strict tier uses CmdStan's order, with no FMA contraction
-(`-ffp-contract=off`) and no kernels of stanli's own chosen at run time. The
+(`-ffp-contract=off`) and no kernels of stanli's own chosen at run time.
+
+<a id="multiply-add-contraction"></a>
+
+**Multiply-add contraction.** In the default tier, StanLIR turns a multiply
+whose only use is an add or a subtract in the same region into one fused
+multiply-add: `a*b + c`, `c - a*b` and `a*b - c`. It contracts once per
+program, after cleanup and before AD, so a values-only evaluation and a
+gradient evaluation fuse the same pairs and give the same bits. The JIT
+fuses on aarch64, and on x86-64 when the CPU has FMA and AVX. The
+interpreter fuses when the compiler targets FMA (`__aarch64__` or
+`__FMA__`); otherwise both compute `(a*b) + c` with two roundings, never
+with a software `fma`. A baseline x86-64 build on an FMA CPU therefore gives
+different bits in the interpreter and the JIT. Lowering also folds `x + 0.0`
+and `x - 0.0` to `x`, so the default tier does not keep the sign of a zero
+there. `STANLI_STRICT=1` turns both off. The test suites that compare
+program variants bit for bit (`test_cross_path`, `test_ode_prog`) set it
+unless the environment already sets `STANLI_STRICT`. The
 same caveats about libm and the system BLAS apply. On other operating systems,
 results can differ wherever the libms differ. To reproduce a run bit for bit,
 use the same build on the same machine.
@@ -282,9 +299,11 @@ This rule applies to every model in every corpus. Some details:
 <a id="true-values"></a>
 
 **Some ledger entries also store the true value at each point. For those
-values, the run checks stanli against the true value and does not check the
-distance from CmdStan. stanli must be within 10 ULP of the true value, or
-within the entry's own bound if that is larger.**
+values, the run checks stanli against the true value instead of CmdStan's
+ledger bound. stanli must be within 10 ULP of the true value, or within the
+entry's own bound if that is larger. A value within 10 ULP of CmdStan also
+passes, because it meets the strict tier: a value that equals CmdStan's
+never fails because an earlier stanli build was closer to the true value.**
 
 - The bound of a true value is the largest distance of stanli from it that we
   measured over the three points. `tools/verify_refs.py` can lower it, but
@@ -305,6 +324,10 @@ within the entry's own bound if that is larger.**
   platform bound.
 - A change that moves stanli closer to the true value can move it away from
   CmdStan. With a true value, such a change passes.
+- A change that moves stanli to within 10 ULP of CmdStan passes too, even
+  if the entry's bound records a build that was closer to the true value.
+  `tools/verify_refs.py` (`truth_gate`) skips such a value and prints no
+  `TRUTH_MEASURED` line for it, so its bound does not change.
 - Only an entry whose `closer` is `stanli` can store true values. A gradient
   entry also needs a full finite-difference gradient from the 80-digit
   evaluation at every point that CmdStan accepts. The distances that the
@@ -378,7 +401,7 @@ corpora use no true values, so they excuse nothing.
 
 | limit | applies to | macOS arm64 | Linux x86-64 | other platforms |
 | --- | --- | --- | --- | --- |
-| 10 ULP or the ledger bound, from the true value | the values whose ledger entries store true values | yes | yes, or the platform's own bound | yes, or the platform's own bound |
+| 10 ULP or the ledger bound, from the true value, or 10 ULP from CmdStan | the values whose ledger entries store true values | yes | yes, or the platform's own bound | yes, or the platform's own bound |
 | 10 ULP or the ledger bound, from CmdStan | every other value | every model | brms models and the `fixtures` corpus | the `fixtures` corpus |
 | 1e-9 relative error | every value of every model, except a value within 10 ULP of its own true value | yes | yes | yes |
 | rejections and non-finite values match | every point | yes | yes | yes |
@@ -1030,8 +1053,8 @@ To run the post-merge jobs on a branch, use
 
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
-| [cross-path matrix](#comparing-stanlis-execution-paths) | every fixture at 3 points and the 22 cogmod models at 13, under 19 execution configurations | each other, in every bit, with a ledger | PR on Linux x86-64, in the build with developer switches. Post-merge under AddressSanitizer and on Windows ARM64 | transformed data, which has one engine, and an error that every path shares |
-| [posteriordb cross-path](#comparing-stanlis-execution-paths) | the posteriordb models under the same configurations plus one pass-off set | each other, within 1e-11 | by hand after pass changes | an error present in both cells |
+| [cross-path matrix](#comparing-stanlis-execution-paths) | every fixture at 3 points and the 22 cogmod models at 13, under 3 configurations of the StanLIR path | each other, in every bit, with a ledger | PR on Linux x86-64, in the build with developer switches. Post-merge under AddressSanitizer and on Windows ARM64 | transformed data, which has one engine, and an error that every path shares |
+| [posteriordb cross-path](#comparing-stanlis-execution-paths) | the posteriordb models under the same configurations | each other, within 1e-11 | by hand after pass changes | an error present in both cells |
 | [compiler producer parity](#stan-language-coverage) | compact MIR bytes from the native, JavaScript and Windows (`stanli-compile.exe`) compilers | each other, byte for byte | PR | numerical behavior |
 | [interpreter oracle](#the-interpreter-oracle) | every fixture, lit case and regression model at 5 points: log density, gradient at 2 of them, `write_array`, printed output and errors | the MIR interpreter on `--passes none` MIR, with a ledger | PR (CTest) | solver models below the solver's tolerance, gradients of models with more than 200 parameters, and a bug that the interpreter shares |
 | Rethinking regeneration | the 62 Rethinking fixtures, regenerated from the book's code with pinned `rethinking` | the checked-in files, byte for byte | nightly, and pushes to `main` that touch them | |
@@ -1088,8 +1111,8 @@ The tables leave out a few things:
   `test_dev_setup`
 - two measurements that cannot fail a run: the R time to first posterior, and
   a webR canary that only warns
-- four harnesses that CI never runs: `fn_sweep.py`, `ode_sweep.py`,
-  `transform_sweep.py` and `collapse_census.py` in [`harnesses`](harnesses)
+- three harnesses that CI never runs: `fn_sweep.py`, `ode_sweep.py` and
+  `transform_sweep.py` in [`harnesses`](harnesses)
 
 The sections below say more about some of the checks.
 
@@ -1133,10 +1156,10 @@ test is 16 ULP, for the adjoints of the matrix solves. The largest budget in a
 lowering test is 40 ULP, for a chain of matrix pullbacks.
 
 stanli adds up `sum()` and `mean()` of more than 32 values with compensation.
-It adds up the sums that it builds from a loop's terms pairwise. Stan Math
-adds in order. [`tests/test_sum_accuracy.cpp`](tests/test_sum_accuracy.cpp)
-compares stanli's sums with the exact sum of the same doubles. These sums are
-why stanli is closer to the true value in most ledger entries.
+Stan Math adds in order. [`tests/test_sum_accuracy.cpp`](tests/test_sum_accuracy.cpp)
+compares stanli's sums with the exact sum of the same doubles. When we last
+measured, these sums were why stanli was closer to the true value in most
+ledger entries.
 
 Seven common densities have fused kernels. A default CMake build also keeps
 the Stan Math code that they replace.
@@ -1144,34 +1167,30 @@ the Stan Math code that they replace.
 two over every activity mask, shape, edge value and rejection message. Normal
 and cauchy may differ by 2 ULP. The other five must match in every bit.
 
-[`tests/test_pass_safety.cpp`](tests/test_pass_safety.cpp) compares gradients
-before and after the graph passes on 400 random graphs.
-
 When we add a regression test, we first check that it fails against the
 source from before the fix.
 
 ### Comparing stanli's execution paths
 
-stanli can run a model in three ways: graph lowering, the MIR interpreter and
-the register program. Each one implements Stan's operations separately, so
-one can be wrong while another is right.
+stanli can run a model in two ways: as StanLIR programs, which is how every
+model runs, and in the MIR interpreter, which `stanli_check --interp` uses.
+The two implement Stan's operations separately, so one can be wrong while
+the other is right. [The interpreter oracle](#the-interpreter-oracle)
+compares them.
 
 [`tests/cross_path.hpp`](tests/cross_path.hpp) compiles a model once for each
-of 19 configurations and compares the results at three points. Every bit must
+of its configurations of the StanLIR path (the default, and runs with
+`STANLI_NO_ODE_DIRECT_RK` and with `STANLI_NO_DATA_PRELOAD`) and compares
+the results at three points. Every bit must
 match. [`tests/cross_path_ledger.json`](tests/cross_path_ledger.json) lists
 the exceptions, each with a cause and a bound in ULP. A full run fails if an
 entry excuses nothing.
 
-The ledger has <!--gen:testing_cross_entries-->64<!--/gen--> entries. Most allow 1 to 10 ULP
-for sums that the region map and the lane passes add in a different order.
-Two `cm_rdm` entries allow 2,526 ULP on Windows for a rounding difference
-there.
-
-Another <!--gen:testing_cross_unbounded-->10<!--/gen--> entries allow any distance. They cover
-one open bug. On Windows x86-64, a gradient entry of
+The ledger has <!--gen:testing_cross_entries-->2<!--/gen--> entries, and <!--gen:testing_cross_unbounded-->2<!--/gen--> of them allow any
+distance. They cover one open bug. On Windows x86-64, a gradient entry of
 `higher_order_all_contexts` and one of `ode_adjoint_region` were far off in
-some runs. We do not know the cause. One of these entries names no platform,
-so it allows any distance on every platform.
+some runs of the comparison between the default and `no_ode_direct_rk`. We
+do not know the cause.
 
 The matrix runs over every fixture, and over the 22 cogmod models at 13
 points. It needs [developer switches](#developer-switches), so it runs only
@@ -1180,14 +1199,13 @@ in a build that has them.
 <a id="mir-loop-vectorization-measurement"></a>
 After you change a pass, run `stanli_check --cross --cross-corpus
 --cross-rel-tol 1e-11` over posteriordb by hand.
-[`runtime/src/OPTIMIZATIONS.md`](runtime/src/OPTIMIZATIONS.md) has the steps.
 
 ### The interpreter oracle
 
 `stanli_check --interp` runs a whole model through the MIR interpreter on
 doubles. It takes the gradient by finite differences and prints an error
 estimate for each component on a `GRAD_ERR` line. The interpreter reads
-the MIR directly and does not use the graph passes or kernels of the
+the MIR directly and does not use the StanLIR programs or kernels of the
 compiled path.
 
 [`tools/check_interp.py`](tools/check_interp.py) runs each model in
@@ -1252,8 +1270,9 @@ fast mode is about as close to the true value as CmdStan there. The
 ill-conditioned models and the known mismatches keep the limits from the big
 table.
 
-[`tests/test_collapse.cpp`](tests/test_collapse.cpp) compares every graph that
-fast mode rewrites with the graph it came from.
+[`tests/test_stanlir_collapse.cpp`](tests/test_stanlir_collapse.cpp) builds
+log densities, collapses a copy of each, and requires the log density and
+every gradient component of the two to agree to rounding.
 [docs/fast-mode.md](docs/fast-mode.md#how-accurate) has the measured accuracy.
 
 ### Samplers and other algorithms
@@ -1311,13 +1330,13 @@ The native, JavaScript and Windows (`stanli-compile.exe`) compilers must emit th
 
 ### Developer switches
 
-About 60 `STANLI_*` environment variables turn a pass off or force an engine.
-We call them developer switches. Shipped builds compile them out
+Fourteen `STANLI_*` environment variables turn a pass off, force a path or
+print a diagnostic. We call them developer switches. Shipped builds compile them out
 (`STANLI_DEBUG_SWITCHES=OFF`).
 
 A test that needs a switch has the CTest label `debug_switches`. In a shipped
 build, such a test skips the cases that need the switch. CMake disables the
-cross-path matrix and eight other tests there, because almost all of their
+cross-path matrix and a few other tests there, because almost all of their
 cases need one.
 
 These tests run in builds that have the switches. For pull requests, that is a
@@ -1427,8 +1446,5 @@ values in it. The big table shows 0 in their outputs column.
 - The `cmdstan_replay` references do not record a CmdStan revision. A change
   of pin does not fail that corpus.
 - Nothing tests the R interrupt path.
-- The data-loop memo has one test,
-  [`tests/test_data_loop_memo.py`](tests/test_data_loop_memo.py), and no
-  cross-path fixture.
 - A new release can move a value by its last bits, within the rule. The
   release notes give the largest distance that we measured.

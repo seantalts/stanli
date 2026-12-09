@@ -9,7 +9,7 @@
 // conj is a compiled model with transformed data, a transformed parameter and
 // generated quantities, and its posterior is known in closed form. Sampling it
 // runs thousands of gradient calls on one executor. State that one call leaves
-// for the next, such as memo caches, in-place buffers or islands, can be wrong
+// for the next, such as memo caches or reused buffers, can be wrong
 // while every pointwise check passes. Replay tests evaluate fixed points, and
 // sampler parity gives both samplers the same executor, so neither sees it.
 #include <stanli/compile.hpp>
@@ -100,7 +100,7 @@ void test_conjugate() {
 
   CompiledModel cm = compile_model(slurp("tests/fixtures/conj.mir"), data);
   if (!cm.write_array) {
-    std::printf("FAIL conj: no write_array graph was compiled\n");
+    std::printf("FAIL conj: no write_array program was compiled\n");
     ++failures;
     return;
   }
@@ -113,8 +113,7 @@ void test_conjugate() {
   for (int i = 1; i <= N; ++i) want_hdr += ",resid." + std::to_string(i);
   expect_eq_str("conj csv header", header(cm.write_array->columns), want_hdr);
 
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
 
   NutsConfig cfg;
   cfg.seed = 20260806;
@@ -122,8 +121,7 @@ void test_conjugate() {
   cfg.samples = 2000;
   auto draws = run_nuts(ex, cfg);
 
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   if (wex.n_params() != ex.n_params()) {
     std::printf("FAIL conj: write_array takes %lld params, log_prob %lld\n",
                 (long long)wex.n_params(), (long long)ex.n_params());
@@ -212,8 +210,7 @@ void test_trajectory_depth() {
   DataMap data = DataMap::from_json_file("tests/fixtures/ar1.json");
   const int K = data.at("K").i[0];
   CompiledModel cm = compile_model(slurp("tests/fixtures/ar1.mir"), data);
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
 
   NutsConfig cfg;
   cfg.seed = 424242;

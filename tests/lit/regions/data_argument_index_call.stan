@@ -1,9 +1,8 @@
 // STANLI-LIT: PASS
 // STANLI-LIT-EXPECT: OK
 // STANLI-LIT-DATA: {"N": 6, "D": [[0.0, 0.5, 1.25, 2.0, 3.5, 4.0], [0.5, 0.0, 0.75, 1.5, 3.0, 3.5], [1.25, 0.75, 0.0, 0.75, 2.25, 2.75], [2.0, 1.5, 0.75, 0.0, 1.5, 2.0], [3.5, 3.0, 2.25, 1.5, 0.0, 0.5], [4.0, 3.5, 2.75, 2.0, 0.5, 0.0]]}
-// STANLI-LIT-DUMP: log_prob:reduce
-// STANLI-LIT-CHECK: ops=74 slots=125
-// STANLI-LIT-CHECK-NOT: INDEX
+// Its checks of the legacy graph engine's pass dumps were removed with
+// that engine; the case now checks the result only.
 // A call that reads a data matrix through a formal without the data
 // qualifier folds the reads like its inlined body in
 // data_argument_index_inline.stan; keep their checks identical. The overload

@@ -22,8 +22,8 @@ try:
     import numpy as np
     import scipy.sparse
 except ImportError as exc:
-    print(f"SKIP {pathlib.Path(__file__).name}: needs numpy and scipy ({exc})")
-    sys.exit(0)
+    # wheels.yml installs both before it runs this file.
+    sys.exit(f"FAIL {pathlib.Path(__file__).name}: needs numpy and scipy ({exc})")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 

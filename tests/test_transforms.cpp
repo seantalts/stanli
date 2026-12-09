@@ -3,9 +3,9 @@
 // *_constrain var path.
 #include "expect.hpp"
 
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
 
 #include <stan/math.hpp>
 #include <cfloat>
@@ -156,13 +156,13 @@ static void check_lu_case(const LuCaseTruth& t, double lp, const double* grad,
   }
 }
 
-// Graph: lp = sum(constrained) + jac, via OP_SUM_VEC then OP_ADD_N.
+// OpList: lp = sum(constrained) + jac, via OP_SUM_VEC then OP_ADD_N.
 static void run_case(const std::string& tag, uint16_t opcode, int n,
                      const double* x0, double lb, double ub) {
   using namespace stanli;
   using stan::math::var;
 
-  Graph g;
+  OpList g;
   const int x = g.add_slot(n, true);
   const int b1 = g.add_slot(1, false);
   const int b2 = g.add_slot(1, false);
@@ -185,7 +185,7 @@ static void run_case(const std::string& tag, uint16_t opcode, int n,
   g.add_op(OP_ADD_N, {s, jac}, lp);
   g.result_slot = lp;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (int i = 0; i < n; ++i) ex.param_ptr(x)[i] = x0[i];
   ex.value_ptr(b1)[0] = lb;
   ex.value_ptr(b2)[0] = ub;
@@ -240,7 +240,7 @@ static void run_bound_case(const std::string& tag, uint16_t opcode, int n,
   using stan::math::var;
   const bool lu = opcode == OP_CONSTRAIN_LU;
 
-  Graph g;
+  OpList g;
   const int x = g.add_slot(n, true);
   const int b1 = g.add_slot(nb, true);
   const int b2 = g.add_slot(lu ? nb : 1, true);
@@ -268,7 +268,7 @@ static void run_bound_case(const std::string& tag, uint16_t opcode, int n,
     g.add_op(OP_ADD_N, {s}, lp);
   g.result_slot = lp;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (int i = 0; i < n; ++i) ex.param_ptr(x)[i] = x0[i];
   for (int i = 0; i < nb; ++i) ex.param_ptr(b1)[i] = b1v[i];
   for (int i = 0; i < (lu ? nb : 1); ++i) ex.param_ptr(b2)[i] = b2v[i];
@@ -329,7 +329,7 @@ static void run_mixed_lu_case(const std::string& tag, int n, const double* x0,
   using namespace stanli;
   using stan::math::var;
 
-  Graph g;
+  OpList g;
   const int x = g.add_slot(n, true);
   const int lb = g.add_slot(nlb, true);
   const int ub = g.add_slot(nub, true);
@@ -360,7 +360,7 @@ static void run_mixed_lu_case(const std::string& tag, int n, const double* x0,
     g.add_op(OP_ADD_N, {s}, lp);
   g.result_slot = lp;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (int i = 0; i < n; ++i) ex.param_ptr(x)[i] = x0[i];
   for (int i = 0; i < nlb; ++i) ex.param_ptr(lb)[i] = lbv[i];
   for (int i = 0; i < nub; ++i) ex.param_ptr(ub)[i] = ubv[i];
@@ -401,7 +401,7 @@ static void run_mixed_lu_case(const std::string& tag, int n, const double* x0,
 
 static void test_out2_is_result() {
   using namespace stanli;
-  Graph g;
+  OpList g;
   const int x = g.add_slot(1, true);
   const int lb = g.add_slot(1, false);
   const int constrained = g.add_slot(1, false);
@@ -416,7 +416,7 @@ static void test_out2_is_result() {
   g.ops.push_back(op);
   g.result_slot = jac;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   *ex.param_ptr(x) = 0.7;
   *ex.value_ptr(lb) = -2.0;
   double grad = 0.0;
@@ -1097,7 +1097,7 @@ static void test_long_jacobian_sums() {
 }
 
 // A callable bound transform (lower_bound_jacobian, ...) runs on the graph
-// kernel, or through run_program_transform in an island or the interpreter,
+// kernel, or through run_transform_call in an island or the interpreter,
 // and both must give the same bits: the values, the log Jacobian and, on
 // vars, the adjoints of x and of each bound. The cases cover a scalar and a
 // container longer than kPairwiseBlock, shared and per-element bounds,
@@ -1145,7 +1145,7 @@ static void check_paths(const PathCase& c) {
   k.backward(ctx);
   // The register program: x, the bounds, the result and the Jacobian in one
   // register file.
-  Program::Transform tr;
+  TransformCall tr;
   tr.kind = c.kind;
   tr.direction = TransformDirection::Jacobian;
   tr.n_in = two ? 3 : 2;
@@ -1167,7 +1167,7 @@ static void check_paths(const PathCase& c) {
   };
   std::vector<double> dreg(tr.jac + 1, 0.0);
   fill(dreg.data());
-  run_program_transform(tr, dreg.data());
+  run_transform_call(tr, dreg.data());
   const std::string tag = std::string("paths ") + c.name;
   for (int64_t i = 0; i < n; ++i)
     expect_eq(tag + " double value " + std::to_string(i), dreg[tr.out + i],
@@ -1177,7 +1177,7 @@ static void check_paths(const PathCase& c) {
     stan::math::nested_rev_autodiff nested;
     std::vector<var> vreg(tr.jac + 1, var(0.0));
     fill(vreg.data());
-    run_program_transform(tr, vreg.data());
+    run_transform_call(tr, vreg.data());
     var objective = jac_adj * vreg[tr.jac];
     for (int64_t i = 0; i < n; ++i)
       objective = objective + dout[i] * vreg[tr.out + i];

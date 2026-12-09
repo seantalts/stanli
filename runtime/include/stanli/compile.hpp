@@ -1,18 +1,18 @@
-// The graph compiler: portable or legacy transformed-MIR text -> executable
-// graph, sized against a concrete dataset. Scope: straight-line log_prob;
-// unsupported constructs raise CompileError naming the construct.
+// The model compiler: portable or legacy transformed-MIR text -> one StanLIR
+// program for log_prob and one for write_array, sized against a concrete
+// dataset. Unsupported constructs raise CompileError naming the construct.
 //
 // Generated lower/upper checks keep their source phase: prepare_data checks
-// run at construction, while log_prob/write_array checks stay ordered graph
-// effects. Structural value checks remain an explicit compatibility seam.
+// run at construction, while log_prob/write_array checks stay ordered
+// effects of the programs.
 #ifndef STANLI_COMPILE_HPP
 #define STANLI_COMPILE_HPP
 
 #include <stanli/data.hpp>
 #include <stanli/init_interp.hpp>
-#include <stanli/graph.hpp>
 #include <stanli/message.hpp>
 #include <stanli/mir.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <optional>
 #include <map>
@@ -24,8 +24,6 @@
 #include <memory>
 
 namespace stanli {
-
-class WaInterp;
 
 struct CompileError : std::runtime_error {
   explicit CompileError(const std::string& what) : std::runtime_error(what) {}
@@ -42,7 +40,7 @@ struct StanMathCompileError : CompileError {
 };
 
 struct CompiledModel {
-  Graph graph;
+  ModelProgram program;
   std::vector<std::string> param_names;  // declaration order (flat)
   // Output variables that carry declaration annotations, by name, in
   // declaration order; unannotated variables are absent.
@@ -147,8 +145,8 @@ struct CompiledModel {
 
   // Materialize constrained declarations in the MIR interpreter's logical
   // first-index-fast layout. Hosts must use this boundary instead of handing
-  // arena storage directly to WaInterp: arrays use different physical order
-  // on the two sides.
+  // arena storage directly to an interpreter: arrays use different physical
+  // order on the two sides.
   std::map<std::string, DataMap::Entry> constrained_env(
       const Executor& ex) const {
     std::map<std::string, DataMap::Entry> env;
@@ -256,50 +254,36 @@ struct CompiledModel {
   const ParamView& leaf_view(const ParamLeaf& leaf) const {
     return leaf.column >= 0 ? views[(size_t)leaf.column] : leaf.own;
   }
-  // Slot fills for data + constants, applied after Executor construction.
-  std::vector<std::pair<int, std::vector<double>>> fills;
-
-  void bind(Executor& ex) const {
-    for (const auto& f : fills) {
-      ex.set_values(f.first, f.second.data(), f.second.size());
-    }
-  }
-
-  // CmdStan's write_array: a second, forward-only graph over the same
+  // CmdStan's write_array: a second, forward-only program over the same
   // unconstrained draw that produces every CSV column -- constrained
   // parameters, transformed parameters, generated quantities -- in CmdStan's
-  // column order. The log_prob graph deliberately does not compute these:
+  // column order. The log_prob program deliberately does not compute these:
   // nothing in the target depends on a transformed parameter that the target
   // does not already read, and generated quantities never reach it at all.
   struct WriteArray {
-    Graph graph;
+    ModelProgram program;
     std::vector<ParamView> columns;  // CSV order
     // Index into `columns` where each section starts. Everything before
     // n_tp_start is a constrained parameter, [n_tp_start, n_gq_start) is a
     // transformed parameter, the rest is a generated quantity.
     size_t n_tp_start = 0;
     size_t n_gq_start = 0;
-    std::vector<std::pair<int, std::vector<double>>> fills;
-    int64_t n_unconstrained = 0;  // must agree with the log_prob graph's
-    // Set when lowering stopped early (an unsupported RNG family or
-    // draw-dependent branch, say), to what stopped it. `columns` then holds
-    // the prefix that did lower -- silently short CSV rows would be worse.
+    int64_t n_unconstrained = 0;  // must agree with the log_prob program's
+    // Why the section could not be lowered, when it could not. There is no
+    // interpreted write_array, so `columns` is then empty and `program` holds
+    // nothing; log_prob still runs. Anything that writes draws must call
+    // require() first: a CSV without the transformed parameters and
+    // generated quantities would be silently short.
     std::optional<std::string> truncated;
-    // Set alongside `truncated`: the per-draw interpreter that runs the
-    // whole section, unsupported RNG draws and draw-dependent branches
-    // included.
-    // Drivers prefer it over the truncated graph (see wa_interp.hpp);
-    // the graph remains the fast path whenever lowering completes.
-    std::shared_ptr<WaInterp> interp;
+    // Throws the CompileError that names why the section could not be
+    // lowered, when it could not.
+    void require() const {
+      if (truncated)
+        throw CompileError("write_array cannot be compiled: " + *truncated);
+    }
     // Lowered on a second thread, beside the log_prob lowering. For tests;
     // nothing branches on it.
     bool lowered_in_parallel = false;
-
-    void bind(Executor& ex) const {
-      for (const auto& f : fills) {
-        ex.set_values(f.first, f.second.data(), f.second.size());
-      }
-    }
   };
   std::optional<WriteArray> write_array;
 
@@ -321,6 +305,9 @@ struct CompiledModel {
   bool execution_report = false;
   // Reasons opt-in within-chain reduction sites kept ordinary lowering.
   std::vector<std::string> reduce_sum_fallbacks;
+  // The number of chunks of each reduce_sum that runs as an OP_REDUCE_SUM
+  // kernel over chunk programs, which a chain's team may run in parallel.
+  std::vector<int64_t> reduce_sum_chunks;
   // Set when a serial compile has a reduce_sum that threads_per_chain > 1
   // might split.
   std::string reduce_sum_notice;
@@ -333,9 +320,9 @@ struct CompiledModel {
 
 // `seed` is the model-construction seed: transformed data's RNG calls draw
 // from create_rng(seed, 0), exactly as CmdStan's generated constructor does.
-// The section runs once here and its values are baked into both graphs, so
+// The section runs once here and its values are baked into both programs, so
 // a different seed means a different compiled model. Generated-quantities
-// draws are unrelated; those streams are the caller's (see wa_interp.hpp).
+// draws are unrelated; those streams are the caller's (see rng_draw.hpp).
 // The default matches the reference drivers and BridgeStan's convention.
 // Native opt-in. Retained fixed-shape reductions reuse caller-owned teams;
 // unsupported/small calls keep whole-slice lowering. See reduce_sum.hpp.
@@ -380,10 +367,6 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
 // the compile error STANLI_NO_INTERPRETER turns it into.
 std::string interpreter_error(const CompiledModel& cm);
 std::string interpreter_warning(const CompiledModel& cm);
-// The error a host raises when the interpreter threw `failure` at every
-// probe point, leaving no columns to report.
-std::string interpreter_probe_error(const CompiledModel& cm,
-                                    const std::string& failure);
 
 // The unconstrained point for constrained `inits` keyed by parameter name,
 // written to `out` (n_unconstrained values). Throws std::runtime_error saying

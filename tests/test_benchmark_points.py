@@ -131,8 +131,6 @@ class FileTests(unittest.TestCase):
             bp.entry_for(doc, "m", digest("s"), digest("other"))
 
     def test_the_committed_file_loads_with_a_build_on_every_entry(self):
-        if not bp.DEFAULT_PATH.exists():
-            self.skipTest("no committed points file")
         doc = bp.load(bp.DEFAULT_PATH)
         self.assertEqual(doc["schema"], 3)
         self.assertNotIn("stanli_build_id", doc["settings"])
@@ -188,8 +186,8 @@ class FileTests(unittest.TestCase):
                     bp.load(self.path)
 
     def test_the_committed_file_covers_every_corpus_model(self):
-        if not bp.DEFAULT_PATH.exists():
-            self.skipTest("no committed points file")
+        # posteriordb is optional: CI's ctest runs before the job restores
+        # it, and the static checks never fetch it.
         if not (REPO / "deps/posteriordb/posterior_database").is_dir():
             self.skipTest("posteriordb is not checked out")
         doc = bp.load(bp.DEFAULT_PATH)
@@ -353,7 +351,13 @@ def stanli_library():
     return next((c for c in candidates if c.exists()), None)
 
 
-PROBE = toolchain.vectorize_probe()
+PROBE = (pathlib.Path(os.environ["STANLI_VECTORIZE_PROBE"])
+         if os.environ.get("STANLI_VECTORIZE_PROBE") else toolchain.vectorize_probe())
+# CTest names the library and the probe of a build that has both, so there a
+# missing one fails. Run by hand or in the static checks, which build
+# nothing, the class skips without them.
+GENERATOR_REQUIRED = bool(os.environ.get("STANLI_LIB") and
+                          os.environ.get("STANLI_VECTORIZE_PROBE"))
 GOOD = """data { int<lower=0> N; vector[N] y; }
 parameters { real mu; real<lower=0> sigma; }
 model {
@@ -366,9 +370,12 @@ BROKEN = GOOD.replace("y ~ normal(mu, sigma);", "target += log(-square(mu) - 1);
 DATA = '{"N": 3, "y": [0.1, -0.2, 0.3]}'
 
 
-@unittest.skipUnless(stanli_library() and PROBE.exists(), "needs a built libstanli and the vectorize probe")
+@unittest.skipUnless(GENERATOR_REQUIRED or (stanli_library() and PROBE.exists()),
+                     "needs a built libstanli and the vectorize probe")
 class GeneratorTests(unittest.TestCase):
     def setUp(self):
+        self.assertIsNotNone(stanli_library(), f"no library at {os.environ.get('STANLI_LIB')}")
+        self.assertTrue(PROBE.exists(), f"no vectorize probe at {PROBE}")
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)

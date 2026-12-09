@@ -1,5 +1,5 @@
 // MIR<double>/MIR<var> binary builtins vs the graph kernel table.
-#include "graph_helpers.hpp"
+#include "oplist.hpp"
 
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>

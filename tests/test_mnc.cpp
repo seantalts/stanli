@@ -6,7 +6,7 @@
 #include "density_ops.hpp"
 #include "expect.hpp"
 
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 
@@ -230,9 +230,9 @@ void compare_direct(const std::string& tag, const Inputs& x, uint8_t variant,
                 L_active ? dL0[i] + want.dL[i] : dL0[i]);
 }
 
-stanli::Graph fast_graph(int n) {
+stanli::OpList fast_list(int n) {
   using namespace stanli;
-  Graph g;
+  OpList g;
   const int y = g.add_slot(n, false);
   const int mu = g.add_slot(n, false);
   const int L = g.add_slot(n * n, true);
@@ -250,7 +250,7 @@ stanli::Graph fast_graph(int n) {
 
 class Runner {
  public:
-  explicit Runner(int n) : n_(n), ex_(fast_graph(n)) {}
+  explicit Runner(int n) : n_(n), ex_(fast_list(n)) {}
 
   Result gradient(const Inputs& x, double seed) {
     fill(x, seed);
@@ -278,7 +278,7 @@ class Runner {
   }
 
   int n_;
-  stanli::Executor ex_;
+  stanli::OpListRunner ex_;
 };
 
 void compare_runner(const std::string& tag, const Result& got,
@@ -366,7 +366,7 @@ void check_multi_normal(const std::string& tag, int n, int m, uint8_t variant,
   const bool ay = mask & 1u, am = mask & 2u, aS = mask & 4u;
   const bool propto = (variant & 0x80u) != 0;
 
-  Graph g;
+  OpList g;
   const int y = g.add_slot(n * m, ay);
   const int mu_size = vectorized_mu ? n * m : n;
   const int mu = g.add_slot(mu_size, am);
@@ -383,7 +383,7 @@ void check_multi_normal(const std::string& tag, int n, int m, uint8_t variant,
   g.add_op(OP_MUL, {density, seed_slot}, total);
   g.result_slot = total;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   auto fill = [&](int slot, bool param, const double* src, int len) {
     double* p = param ? ex.param_ptr(slot) : ex.value_ptr(slot);
     std::copy(src, src + len, p);
@@ -812,9 +812,10 @@ int main() {
 
   // The executor's route through the single-vector direct path: value-only
   // and gradient calls, reuse, and every mask and propto setting. n=64 is
-  // the BLAS threshold's size; a graph built here skips lowering, so it runs
-  // the plain kernel. test_dense_blas checks that lowering keeps every mask
-  // except the propto L-only form off the BLAS kernel.
+  // the BLAS threshold's size; an op list built here skips the passes that
+  // lowering runs, so it runs the plain kernel. test_dense_blas checks that
+  // lowering keeps every mask except the propto L-only form off the BLAS
+  // kernel.
   for (int n : {1, 2, 3, 4, 5, 8, 64})
     for (unsigned mask = 0; mask < 8; ++mask)
       for (bool propto : {false, true})

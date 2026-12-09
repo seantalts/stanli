@@ -1,14 +1,18 @@
-// Symmetric eigendecomposition kernels retain the decomposition their
+// Symmetric eigendecomposition kernels retain the decomposition that their
 // pullbacks need.  Pin the forward values and native pullbacks against the
 // exact stan-math calls, including reuse of one Executor: stale eigenvectors
 // or eigenvalues in scratch produce a plausible but wrong second gradient.
+// Also checks the pair that pass_eigen_share forms: an owner that writes
+// both halves of the decomposition and a reader (kEigFromPair) that copies
+// them must give the bytes of two separate solves.
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
-#include <stanli/eigen_share.hpp>
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
+#include "stanlir_census.hpp"
+#include <stanli/stanlir_passes.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 
@@ -61,10 +65,10 @@ struct Result {
   std::vector<double> grad;
 };
 
-stanli::Graph one_eigen_graph(uint16_t opcode, int n) {
+stanli::OpList one_eigen_graph(uint16_t opcode, int n) {
   using namespace stanli;
   const int out_len = opcode == OP_EIGENVALUES_SYM ? n : n * n;
-  Graph g;
+  OpList g;
   const int a = g.add_slot(n * n, true);
   const int w = g.add_slot(out_len, false);
   const int out = g.add_slot(out_len, false);
@@ -112,7 +116,7 @@ class Runner {
 
   uint16_t opcode_;
   int n_;
-  stanli::Executor ex_;
+  stanli::OpListRunner ex_;
 };
 
 std::vector<double> reference_grad(uint16_t opcode, const MatD& a,
@@ -214,13 +218,17 @@ void check_scratch_sizes() {
     check(kV->scratch_size(vecs, slots) == 0, "zero eigenvectors scratch");
 }
 
-// ---- one decomposition shared by a pair (eigen_share.cpp) -----------------
+// ---- one decomposition shared by a pair (pass_eigen_share) ---------------
 
 // Slots: A (parameter), the weights of the values and of the vectors, the two
-// outputs, two dot products and their sum.
-stanli::Graph pair_graph(int n, bool values_first) {
+// outputs, two dot products and their sum. With `shared`, the list has the
+// form that pass_eigen_share gives the pair: the first op also writes the
+// other half of the decomposition to slot 8, and the second op reads
+// {A, vectors, values} with variant kEigFromPair instead of solving again,
+// and takes an adjoint for A only.
+stanli::OpList pair_graph(int n, bool values_first, bool shared = false) {
   using namespace stanli;
-  Graph g;
+  OpList g;
   const int a = g.add_slot(n * n, true);
   const int w_values = g.add_slot(n, false);
   const int w_vectors = g.add_slot(n * n, false);
@@ -228,12 +236,31 @@ stanli::Graph pair_graph(int n, bool values_first) {
   const int vectors = g.add_slot(n * n, false);
   const int d1 = g.add_slot(1, false), d2 = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
-  if (values_first) {
-    g.add_op(OP_EIGENVALUES_SYM, {a}, values, {n});
-    g.add_op(OP_EIGENVECTORS_SYM, {a}, vectors, {n});
+  if (!shared) {
+    if (values_first) {
+      g.add_op(OP_EIGENVALUES_SYM, {a}, values, {n});
+      g.add_op(OP_EIGENVECTORS_SYM, {a}, vectors, {n});
+    } else {
+      g.add_op(OP_EIGENVECTORS_SYM, {a}, vectors, {n});
+      g.add_op(OP_EIGENVALUES_SYM, {a}, values, {n});
+    }
   } else {
-    g.add_op(OP_EIGENVECTORS_SYM, {a}, vectors, {n});
-    g.add_op(OP_EIGENVALUES_SYM, {a}, values, {n});
+    const int hidden = g.add_slot(values_first ? n * n : n, false);
+    if (values_first) {
+      const int owner = g.add_op(OP_EIGENVALUES_SYM, {a}, values, {n});
+      g.ops[(size_t)owner].out2 = hidden;
+      const int reader =
+          g.add_op(OP_EIGENVECTORS_SYM, {a, hidden, values}, vectors, {n});
+      g.ops[(size_t)reader].variant = kEigFromPair;
+      g.adjoint_masks[reader] = 1;
+    } else {
+      const int owner = g.add_op(OP_EIGENVECTORS_SYM, {a}, vectors, {n});
+      g.ops[(size_t)owner].out2 = hidden;
+      const int reader =
+          g.add_op(OP_EIGENVALUES_SYM, {a, vectors, hidden}, values, {n});
+      g.ops[(size_t)reader].variant = kEigFromPair;
+      g.adjoint_masks[reader] = 1;
+    }
   }
   g.add_op(OP_DOT, {values, w_values}, d1);
   g.add_op(OP_DOT, {vectors, w_vectors}, d2);
@@ -249,7 +276,7 @@ struct PairRun {
   std::string error;
 };
 
-PairRun run_pair(stanli::Executor& ex, const MatD& a) {
+PairRun run_pair(stanli::OpListRunner& ex, const MatD& a) {
   const int n = (int)a.rows();
   const std::vector<double> wv = weights(n), wV = weights(n * n);
   for (int i = 0; i < n * n; ++i) ex.params_data()[i] = a.data()[i];
@@ -290,23 +317,54 @@ void expect_same_run(const std::string& name, const PairRun& got,
         name + ": error '" + got.error + "' against '" + want.error + "'");
 }
 
-int readers(const stanli::Graph& g) {
-  int count = 0;
-  for (const auto& op : g.ops)
-    count += (op.opcode == stanli::OP_EIGENVALUES_SYM ||
-              op.opcode == stanli::OP_EIGENVECTORS_SYM) &&
-             (op.variant & stanli::kEigFromPair) != 0;
-  return count;
-}
-
-// The fields that the pass may change, plus the slot count.
-std::vector<int64_t> signature(const stanli::Graph& g) {
-  std::vector<int64_t> sig{(int64_t)g.slots.size()};
-  for (const auto& op : g.ops) {
-    sig.insert(sig.end(), {op.opcode, op.variant, op.out, op.out2, op.n_in});
-    sig.insert(sig.end(), op.in, op.in + 6);
+// One StanLIR function with two symmetric eigensolves of size n: `first`,
+// then the other function of the matrix (the same function again with
+// `same_opcode`), both on one parameter matrix or, with `two_matrices`, on
+// two. Runs pass_eigen_share on it and returns the number of pairs that the
+// pass formed; `*readers` counts the kernel calls that read the shared
+// decomposition (kEigFromPair).
+int eigen_share_pairs(int n, uint16_t first, bool two_matrices, int* readers,
+                      bool same_opcode = false) {
+  using namespace stanli;
+  ensure_kernels_registered();
+  const uint16_t second = same_opcode                   ? first
+                          : first == OP_EIGENVALUES_SYM ? OP_EIGENVECTORS_SYM
+                                                        : OP_EIGENVALUES_SYM;
+  ir::Module m;
+  ir::Builder b(m);
+  const uint32_t fn = b.begin_function(ir::FunctionRole::LogProb);
+  const auto type_of = [](int64_t len) {
+    return len == 1 ? ir::Type::scalar() : ir::Type::vec((int32_t)len);
+  };
+  const ir::ValueId x = b.param(type_of((int64_t)n * n), true, true);
+  const ir::ValueId y =
+      two_matrices ? b.param(type_of((int64_t)n * n), true, true) : x;
+  std::vector<ir::ValueId> results;
+  for (int k = 0; k < 2; ++k) {
+    const uint16_t opcode = k == 0 ? first : second;
+    const int64_t out_len = opcode == OP_EIGENVALUES_SYM ? n : n * n;
+    ir::KernelSite site;
+    if (!ir::bind_kernel_site(opcode, 0, {(int64_t)n * n}, out_len, {n},
+                              nullptr, &site)) {
+      check(false, std::string("bind ") + opcode_name(opcode));
+      return -1;
+    }
+    site.adjoint_mask = 1;
+    const ir::ValueId in = k == 0 ? x : y;
+    results.push_back(b.call_kernel(b.add_site(std::move(site)), {in},
+                                    {type_of(out_len)})[0]);
   }
-  return sig;
+  b.set_results(results);
+  ir::PassStats stats;
+  ir::pass_eigen_share(m, fn, &stats);
+  *readers = 0;
+  for (const ir::Op& op : m.ops)
+    if (op.kind == ir::OpKind::CallKernel &&
+        (m.sites[op.aux].opcode == OP_EIGENVALUES_SYM ||
+         m.sites[op.aux].opcode == OP_EIGENVECTORS_SYM) &&
+        (m.sites[op.aux].variant & kEigFromPair) != 0 && op.n_in == 3)
+      ++*readers;
+  return stats.eigen_shared;
 }
 
 void check_shared_pair() {
@@ -322,19 +380,14 @@ void check_shared_pair() {
   for (const bool values_first : {true, false}) {
     const std::string order = values_first ? "values first" : "vectors first";
     for (const int n : {3, 30}) {
-      Graph shared = pair_graph(n, values_first);
-      check(share_symmetric_eigensolves(shared) == 1,
-            order + " n=" + std::to_string(n) + ": one reader");
-      const Op& owner = shared.ops[0];
-      const Op& reader = shared.ops[1];
-      check(owner.out2 >= 0 && reader.n_in == 3 &&
-                reader.variant == kEigFromPair && reader.in[0] == owner.in[0],
-            order + ": owner has out2, reader reads it");
-      check(shared.slots[(size_t)owner.out2].len ==
-                (values_first ? (int64_t)n * n : (int64_t)n),
-            order + ": out2 holds the half the owner keeps in scratch");
-      Executor with(std::move(shared));
-      Executor without(pair_graph(n, values_first));
+      int readers = 0;
+      check(eigen_share_pairs(
+                n, values_first ? OP_EIGENVALUES_SYM : OP_EIGENVECTORS_SYM,
+                false, &readers) == 1 &&
+                readers == 1,
+            order + " n=" + std::to_string(n) + ": the pass forms one pair");
+      OpListRunner with(pair_graph(n, values_first, true));
+      OpListRunner without(pair_graph(n, values_first));
       const std::string name = order + " n=" + std::to_string(n);
       if (n == 3) {
         // a, b, a on the same executors: the reader must not keep a copy of
@@ -366,59 +419,19 @@ void check_shared_pair() {
     }
   }
 
-  // What the pass refuses: each graph must come back unchanged.
-  const auto refuses = [](const std::string& what, Graph g) {
-    const std::vector<int64_t> before = signature(g);
-    check(share_symmetric_eigensolves(g) == 0 && signature(g) == before,
-          "refuses " + what);
+  // What the pass refuses.
+  const auto refuses = [](const std::string& what, int n, uint16_t first,
+                          bool two_matrices, bool same_opcode = false) {
+    int readers = -1;
+    check(
+        eigen_share_pairs(n, first, two_matrices, &readers, same_opcode) == 0 &&
+            readers == 0,
+        "refuses " + what);
   };
-  for (const int n : {0, 1}) {
-    Graph g;
-    const int a = g.add_slot(n * n, true);
-    const int v = g.add_slot(n, false), V = g.add_slot(n * n, false);
-    g.add_op(OP_EIGENVALUES_SYM, {a}, v, {n});
-    g.add_op(OP_EIGENVECTORS_SYM, {a}, V, {n});
-    g.result_slot = v;
-    refuses("n = " + std::to_string(n), g);
-  }
-  {
-    // A store to A between the two: A has two writers.
-    Graph g;
-    const int p = g.add_slot(9, true), a = g.add_slot(9, false);
-    const int v = g.add_slot(3, false), V = g.add_slot(9, false);
-    g.add_op(OP_EXPV, {p}, a);
-    g.add_op(OP_EIGENVALUES_SYM, {a}, v, {3});
-    g.add_op(OP_EXPV, {p}, a);
-    g.add_op(OP_EIGENVECTORS_SYM, {a}, V, {3});
-    g.result_slot = v;
-    refuses("a write to A between the two", g);
-  }
-  {
-    Graph g;
-    const int a = g.add_slot(9, true), b = g.add_slot(9, true);
-    const int v = g.add_slot(3, false), V = g.add_slot(9, false);
-    g.add_op(OP_EIGENVALUES_SYM, {a}, v, {3});
-    g.add_op(OP_EIGENVECTORS_SYM, {b}, V, {3});
-    g.result_slot = v;
-    refuses("two different matrices", g);
-  }
-  {
-    // The first op's output has a second writer, so it cannot be an owner.
-    Graph g = pair_graph(3, true);
-    g.add_op(OP_EXPV, {1}, g.ops[0].out);
-    refuses("an owner whose output has two writers", g);
-  }
-  {
-    Graph g = pair_graph(3, true);
-    g.ops[1].primal_source = g.ops[1].out;
-    refuses("an op whose primal CSE shares", g);
-  }
-  {
-    Graph g = pair_graph(3, true);
-    g.ops[1].opcode = OP_EIGENVALUES_SYM;
-    g.slots[(size_t)g.ops[1].out].len = 3;
-    refuses("two ops with the same opcode", g);
-  }
+  for (const int n : {0, 1})
+    refuses("n = " + std::to_string(n), n, OP_EIGENVALUES_SYM, false);
+  refuses("two different matrices", 3, OP_EIGENVALUES_SYM, true);
+  refuses("two ops with the same opcode", 3, OP_EIGENVALUES_SYM, false, true);
 }
 
 // ---- the same, through lowering of a Stan model ---------------------------
@@ -430,66 +443,26 @@ std::string slurp(const std::string& path) {
   return ss.str();
 }
 
-struct FixtureRun {
-  std::vector<double> bytes;  // lp and gradient at each point, value_only lp
-  int readers = 0;
-  int wa_readers = 0;
-  int loops = 0;
-};
-
-FixtureRun run_fixture(const std::string& stem, bool share,
-                       const char* structured) {
+// The calls that read a shared decomposition in a compiled model's log
+// density program, before autodiff.
+int fixture_readers(const std::string& stem) {
   using namespace stanli;
-  if (!share) test_setenv("STANLI_NO_EIGEN_SHARE", "1", 1);
-  if (structured) test_setenv("STANLI_STRUCTURED_LOOPS", structured, 1);
-  CompiledModel cm;
-  try {
-    cm = compile_model(
-        slurp("tests/fixtures/" + stem + ".mir"),
-        DataMap::from_json(slurp("tests/fixtures/" + stem + ".json")));
-  } catch (...) {
-    test_unsetenv("STANLI_NO_EIGEN_SHARE");
-    test_unsetenv("STANLI_STRUCTURED_LOOPS");
-    throw;
-  }
-  test_unsetenv("STANLI_NO_EIGEN_SHARE");
-  test_unsetenv("STANLI_STRUCTURED_LOOPS");
-  FixtureRun out;
-  out.readers = readers(cm.graph);
-  if (cm.write_array) out.wa_readers = readers(cm.write_array->graph);
-  for (const auto& op : cm.graph.ops) out.loops += op.opcode == OP_LOOP;
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
-  const int64_t n = ex.n_params();
-  std::vector<double> grad((size_t)n);
-  for (const double scale : {0.1, -0.35}) {
-    for (int64_t k = 0; k < n; ++k)
-      ex.params_data()[k] = scale * std::sin(0.7 * (double)(k + 1));
-    out.bytes.push_back(ex.gradient(grad.data()));
-    out.bytes.insert(out.bytes.end(), grad.begin(), grad.end());
-    out.bytes.push_back(ex.forward_value_only());
-  }
-  return out;
+  const CompiledModel cm = compile_model(
+      slurp("tests/fixtures/" + stem + ".mir"),
+      DataMap::from_json(slurp("tests/fixtures/" + stem + ".json")));
+  int count = 0;
+  for (const ir::KernelSite* site : testutil::direct_sites(cm.program))
+    count += (site->opcode == OP_EIGENVALUES_SYM ||
+              site->opcode == OP_EIGENVECTORS_SYM) &&
+             (site->variant & kEigFromPair) != 0;
+  return count;
 }
 
-void check_fixture(const std::string& stem, int want_readers,
-                   const char* structured = nullptr) {
-  // STANLI_STRUCTURED_LOOPS is a developer switch: a build without the
-  // switches ignores it, so the forced-loop case has nothing to check there.
-  if (structured && !debug_switches_available()) return;
-  const std::string name =
-      stem + (structured ? std::string(" structured=") + structured : "");
-  const FixtureRun on = run_fixture(stem, true, structured);
-  check(on.readers == want_readers, name + ": " + std::to_string(on.readers) +
-                                        " readers, want " +
-                                        std::to_string(want_readers));
-  check(on.wa_readers == 0, name + ": the write_array graph is unchanged");
-  if (structured) check(on.loops > 0, name + ": the loop stays one op");
-  if (!debug_switches_available()) return;
-  const FixtureRun off = run_fixture(stem, false, structured);
-  check(off.readers == 0, name + ": STANLI_NO_EIGEN_SHARE turns it off");
-  check(same_bytes(on.bytes, off.bytes),
-        name + ": lp and gradient bytes with the pass on and off");
+void check_fixture(const std::string& stem, int want_readers) {
+  const int readers = fixture_readers(stem);
+  check(readers == want_readers, stem + ": " + std::to_string(readers) +
+                                     " readers, want " +
+                                     std::to_string(want_readers));
 }
 
 }  // namespace
@@ -543,7 +516,6 @@ int main() {
   check_fixture("eigen_pair", 1);
   check_fixture("eigen_pair_store", 0);
   check_fixture("eigen_pair_loop", 0);
-  check_fixture("eigen_pair_loop", 0, "force");
 
   return finish("test_eigen");
 }

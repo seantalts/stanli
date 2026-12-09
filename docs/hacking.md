@@ -10,58 +10,68 @@ Companion documents:
 - [`docs/how-it-works.md`](how-it-works.md) explains the design and why
   an interpreter can outrun a compiled model. If you are here for the
   performance story rather than to change the code, start there.
-- [`runtime/src/OPTIMIZATIONS.md`](../runtime/src/OPTIMIZATIONS.md)
-  explains each graph optimization in plain language, with the
-  measurements behind it.
+- [`docs/internal/archive/graph-engine-optimizations.md`](internal/archive/graph-engine-optimizations.md)
+  is history: the passes of the op-graph engine that StanLIR replaced, with
+  the measurements behind them. None of it describes the current code.
 - [`docs/benchmarks.md`](benchmarks.md) has the numbers.
-- [`docs/lowering-walkthrough.md`](lowering-walkthrough.md) traces
-  three small models through every layer described here: the normal
-  vectorized path, a parameter branch, and a recurrence with its
-  generated backward.
+- [`docs/lowering-walkthrough.md`](lowering-walkthrough.md) follows
+  three small models through the layers described here: a regression, a
+  branch on a parameter, and a recurrence.
 - [`TESTING.md`](../TESTING.md) is the inventory of every oracle: what
   each one checks, what it gates, what it cannot see, and the known
   limits. Read it before changing anything a gate depends on.
 
 ## The idea, and five words for it
 
-stanli never generates machine code. Every operation a Stan model can
-perform (`normal_lpdf`, a matrix product, `exp` over a vector) is
-compiled once, into the stanli library itself. Loading a model produces
-a description: a list saying which of those precompiled operations to
-run, in what order, on which values. Evaluating the model means walking
-the list. A program that executes another program stored as data is
-called an interpreter, and that is what stanli is.
+stanli never generates C++ for a model. Every library operation that a
+Stan model can call (`normal_lpdf`, a matrix product, `exp` over a
+vector) is compiled once, into the stanli library itself. Loading a
+model translates it into a program in stanli's own small language,
+StanLIR: arithmetic, loops and branches, plus calls of those
+precompiled operations. Evaluating the model means running that
+program. stanli's interpreter runs it, and a build that includes the
+Cranelift JIT also translates a program that runs often into machine
+code (see [StanLIR programs](#stanlir-programs)).
 
 Five terms cover most of the vocabulary in this document and in the
 code:
 
-- An **op** is one entry in the list. It holds an **opcode** (a number
-  saying which operation to perform) plus references to the values it
-  reads and the value it writes.
-- A **kernel** is the precompiled C++ function that does one opcode's
-  actual work. Ops are data; kernels are code.
-- A **slot** is one value in the model: a scalar, vector, or matrix.
-  All values live in one large array of doubles allocated up front
-  (the **arena**), and a slot is an offset and a length into it.
+- A **kernel** is the precompiled C++ function that does the work of
+  one library operation. Each kernel has an **opcode**, a number that
+  names it. [`optable.hpp`](../runtime/include/stanli/optable.hpp) lists
+  every opcode once.
+- **StanLIR** is the language of the programs. A StanLIR program is a
+  list of **ops**: arithmetic on typed values, `For`, `While` and `If`
+  ops that hold nested lists of ops, and `CallKernel` ops that call a
+  kernel. [`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp) defines
+  it.
 - **Lowering** is the translation from the Stan compiler's output into
-  the op list. Compiler people call any translation from a richer form
-  into a simpler one "lowering", and call the simpler form an **IR**
-  (intermediate representation). The op graph is stanli's IR.
-- A **pass** is a function that walks the op list and rewrites it into
-  an equivalent but faster list. stanli's passes are the subject of
-  [OPTIMIZATIONS.md](../runtime/src/OPTIMIZATIONS.md).
+  StanLIR. Compiler people call any translation from a richer form into
+  a simpler one "lowering", and call the simpler form an **IR**
+  (intermediate representation). StanLIR is stanli's IR.
+- A **pass** is a function that rewrites a program into an equivalent
+  program that runs faster.
+  [`stanlir_passes.hpp`](../runtime/include/stanli/stanlir_passes.hpp)
+  describes each one and what it may change in each floating-point mode.
+- An **adjoint** is the derivative of the log density with respect to one
+  value. The reverse sweep (below) computes the adjoints.
 
 Gradients come from reverse-mode automatic differentiation, the same
-technique CmdStan uses. Run the list forward and you have the log
-density. Then walk it backward: each op is handed the derivative of the
-log density with respect to its own output (called the output's
-**adjoint**) and converts it, by the chain rule, into contributions to
-its inputs' adjoints. When the walk reaches the top, the adjoints of
-the parameter slots are the gradient. The record that reverse mode
-walks backward is called the **tape**. CmdStan builds a fresh tape on
-every gradient evaluation; in stanli the op list *is* the tape, built
-once at load. That one fact drives much of the design, and it comes up
-repeatedly below.
+technique CmdStan uses. Run the program forward and you have the log
+density. Then go back through it: each op is handed the adjoint of its
+output and converts it, by the chain rule, into contributions to the
+adjoints of its inputs. At the start of the program, the adjoints of
+the parameters are the gradient. The record of values that reverse mode
+reads on the way back is called the **tape**. CmdStan builds a fresh
+tape on every gradient evaluation, and that tape also records which
+operations ran. stanli writes the reverse program once, at load:
+[`stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp) turns the program for
+the log density into a forward function, which also saves the values that the
+reverse sweep needs, and a backward function. At each gradient the
+forward function pushes those values onto a tape, and the backward
+function reads them back. The tape holds values only, because the
+backward function already contains the steps that use them, and its
+storage stays allocated from one evaluation to the next.
 
 ## Life of a gradient
 
@@ -75,18 +85,21 @@ compiler/ocaml/stanli_pipeline.ml + portable_mir.ml
 decode_program (compact portable MIR)
   |  decoded into mir::Stmt / mir::Expr structs
   v
-lower.cpp
-  |  MIR statements emitted as ops
-  v  Graph: Slot[] + Op[]
-graph passes
-  |  the list rewritten shorter (in-place updates, store-to-load
-  |  forwarding, constant folding, loop re-rolling, islands)
+compile_model (lower.cpp, lower_direct.cpp, lower_host.cpp)
+  |  data bound, transformed data run once, parameters laid out
   v
-Executor::bind_()
-  |  arena offsets assigned, kernels resolved, contexts built
+ir::lower_mir_model (stanlir_lower_mir.cpp)
+  |  one StanLIR program for log_prob, one for write_array
   v
-forward sweep   = log density
-reverse sweep   = gradient
+StanLIR passes, then reverse-mode AD
+  |  folding, CSE, per-trip data tables, GLM fusion, ...;
+  |  log_prob gets a forward and a backward function
+  v
+Executor (stanlir_model_runner.hpp) -> ir::StanLirRunner
+  |  the interpreter, or Cranelift code once the program has run enough
+  v
+forward function    = log density
+backward function   = gradient
 ```
 
 Step by step:
@@ -147,17 +160,18 @@ Step by step:
    JavaScript compiler through V8, or QuickJSR when V8 is missing. A failure from the selected compiler is
    surfaced without trying another.
 
-3. **[`lower.cpp`](../runtime/src/lower.cpp) turns MIR into the op
-   graph.** Along the way: transformed data is evaluated once, at
-   load, using the MIR interpreter described below; loops whose bounds
-   are data are unrolled, one copy of the body per iteration (the
-   re-rolling pass will undo this); `~` statements are lowered with
-   CmdStan's dropped-constant rules (see "the variant byte" below);
-   and any statement whose control flow depends on a parameter is
-   compiled for the register machine (its own section below).
+3. **[`compile_model`](../runtime/src/lower.cpp) prepares the data.** It
+   hands the decoded program to
+   [`lower_direct.cpp`](../runtime/src/lower_direct.cpp). The host there
+   ([`lower_host.cpp`](../runtime/src/lower_host.cpp)) binds the data,
+   runs transformed data once in the MIR interpreter described below,
+   evaluates sizes and data-only expressions, lays out the unconstrained
+   parameters, names the output columns, and prepares the calls of ODE,
+   DAE, algebra and quadrature solvers
+   ([`lower_solver_hooks.cpp`](../runtime/src/lower_solver_hooks.cpp)).
    `write_array` is lowered from the prepared data, so in a build with
-   threads and a model with enough to lower on both sides it runs on a
-   second thread beside the log density and is joined before
+   threads and a model with enough to lower on both sides it is lowered on a
+   second thread beside the log density and joined before
    `compile_model` returns. `CompileOptions::parallel_write_array` (and
    `parallel_write_array` in the C ABI's `stanli_model_opts`, or
    `bench_grad --parallel-wa=`) chooses: `Off` lowers the two one after the
@@ -165,48 +179,91 @@ Step by step:
    developer switch decides: `STANLI_PARALLEL_WA=0` is `Off`, `1` or `force`
    is `Force`, and any other value but `auto` is `Off`.
 
-4. **The passes rewrite the list.** In pipeline order: in-place
-   updates, store-to-load forwarding, constant folding, loop
-   re-rolling, islands, and finally `reduce_terms`, which sums all the
-   target contributions into one slot. Each pass is one file, one
-   section of [OPTIMIZATIONS.md](../runtime/src/OPTIMIZATIONS.md), and
-   one environment switch that turns it off.
+4. **[`lower_mir_model`](../runtime/src/stanlir_lower_mir.cpp) writes one
+   StanLIR program for each entry point.** The `log_prob` program reads
+   the parameters with their Jacobians, then runs transformed parameters
+   and the model block. The `write_array` program reads the parameters
+   without Jacobians, then runs transformed parameters and generated
+   quantities, forward only. A loop stays a loop: a `For`, or a `While`
+   when its bound may change in the body or the body can leave early.
+   When the lowerer cannot lower a loop body in that form, it lowers the
+   model again with that loop unrolled. A call of a library function
+   becomes a `CallKernel` op for the kernel that the function registry
+   names. `~` statements follow CmdStan's dropped-constant rules (see
+   "the variant byte" below). A `reduce_sum` in `log_prob` gets child
+   programs for its partial sums
+   ([`reduce_sum.hpp`](../runtime/include/stanli/reduce_sum.hpp),
+   [native-reduce-sum.md](native-reduce-sum.md)). When the lowerer does
+   not cover some code, it refuses the model with the reason. For code in
+   `write_array` only, `compile_model` keeps `log_prob` and records the
+   reason in `WriteArray::truncated`; the C API, BridgeStan and
+   `stanli_run` then refuse the model with that reason, because their
+   draws must carry every column, and `stanli_check` reports it at each
+   point.
 
-5. **[`executor.cpp`](../runtime/src/executor.cpp) binds the graph.**
-   `bind_()` assigns every slot its arena offset, allocates the
-   arenas, resolves each opcode to its kernel's function pointers, and
-   builds each op a `KernelCtx`: the small struct of raw pointers the
-   kernel will read. All of this happens once. Afterwards a gradient
-   evaluation looks nothing up, and the executor allocates nothing; some
-   kernels still allocate Eigen temporaries inside Stan Math code.
+5. **The passes rewrite each program, and AD differentiates it.**
+   `run_model_passes` in `stanlir_lower_mir.cpp` sets the order. For
+   `log_prob`, fast mode first unrolls small density loops, and every mode
+   then precomputes per-trip data tables (`pass_loop_data_tables`). Both
+   programs then go through `run_stanlir_passes`: dead-code removal,
+   splitting of target sums, store forwarding, constant folding and
+   loop-invariant hoisting, common-subexpression elimination, the fusion
+   of a GP covariance kernel with the jitter on its diagonal, shared
+   eigendecompositions and the selection of Accelerate kernels. `log_prob`
+   then gets the fused GLM pass
+   ([`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp)), the
+   observation collapse in fast mode
+   ([`stanlir_collapse.cpp`](../runtime/src/stanlir_collapse.cpp)), and,
+   when the build has no JIT or `STANLI_DISABLE_JIT` is set, a pass that
+   turns simple loops into vector ops for the interpreter. In the default
+   tier, stanli then turns a multiply whose only use is an add or a
+   subtract in the same region, together with that add, into one fused
+   multiply-add, in both programs; `STANLI_STRICT=1` keeps CmdStan's
+   order ([TESTING.md](../TESTING.md#three-tiers)). Last, reverse-mode AD
+   ([`stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp)) builds the forward
+   and backward functions of `log_prob`.
 
-6. **Forward, then reverse.** The forward sweep walks the list; each
-   kernel computes its output and may stash partial derivatives in its
-   scratch space. The reverse sweep walks the list backward; each
-   kernel folds its output's adjoint into its inputs' adjoints.
-   Parameter slots come first in the arena, in declaration order, so
-   the finished gradient is one contiguous vector.
+6. **The [`Executor`](../runtime/include/stanli/stanlir_model_runner.hpp)
+   runs the program.** It holds the parameters, the outputs and the
+   gradient, and runs the program with one `ir::StanLirRunner`
+   ([`stanlir_runner.hpp`](../runtime/include/stanli/stanlir_runner.hpp)),
+   which owns the frame of values, the tape and a context for each kernel
+   call. The runner interprets a program until the program has run a
+   number of times that its static work decides: once for a long program
+   or a loop of unknown length, 16 times for a short one. Then, in a
+   build with the JIT, it switches to the program's Cranelift code.
+   `STANLI_DISABLE_JIT=1` keeps the interpreter. Copies of an `Executor`
+   share the program and keep their own parameters, outputs and runner.
 
-To watch all of this happen to real models,
-[lowering-walkthrough.md](lowering-walkthrough.md) traces three small
-ones through every stage, op list and register programs included.
+7. **Forward, then reverse.** The forward function computes the log
+   density and pushes onto the tape what the backward function needs. A
+   kernel call may also save partial derivatives in its scratch space on
+   the tape. The backward function runs the ops in reverse order, and each
+   kernel call adds its output's adjoint, through the chain rule, into
+   its inputs' adjoints. The unconstrained parameters are the program's
+   first input, in declaration order, so the finished gradient is one
+   contiguous vector.
+
+To follow three small models through these layers, read
+[lowering-walkthrough.md](lowering-walkthrough.md).
 
 ## Layout
 
 | Path | Owns |
 |---|---|
-| [`runtime/include/stanli/`](../runtime/include/stanli/) | Public headers. [`graph.hpp`](../runtime/include/stanli/graph.hpp) defines the IR: `Slot` and `Op` over flat arenas. |
+| [`runtime/include/stanli/`](../runtime/include/stanli/) | Public headers. [`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp) defines the IR; [`kernel_types.hpp`](../runtime/include/stanli/kernel_types.hpp) defines what a kernel sees. |
 | [`compiler/portable_ir/SCHEMA.md`](../compiler/portable_ir/SCHEMA.md), [`compiler/ocaml/`](../compiler/ocaml/) | The stanli-owned portable MIR contract, shared optimization policy, and typed-OCaml encoder. |
 | [`compiler/native/`](../compiler/native/), [`compiler/js/`](../compiler/js/) | Thin native callback, js_of_ocaml, and Windows CLI entry points around the shared OCaml pipeline. |
-| [`runtime/src/lower.cpp`](../runtime/src/lower.cpp) | Lowering: transformed MIR in, op graph out. |
 | [`runtime/src/mir_decode.cpp`](../runtime/src/mir_decode.cpp), [`portable_mir_reader.cpp`](../runtime/src/portable_mir_reader.cpp), [`mir_reader.cpp`](../runtime/src/mir_reader.cpp) | Decodes compact portable MIR into the MIR representation, then resolves names and validates it. |
-| [`runtime/src/inplace.cpp`](../runtime/src/inplace.cpp), [`constfold.cpp`](../runtime/src/constfold.cpp), [`reroll.cpp`](../runtime/src/reroll.cpp), [`island.cpp`](../runtime/src/island.cpp) | The graph passes, in pipeline order. |
-| [`runtime/src/executor.cpp`](../runtime/src/executor.cpp) | Runs the op list. `STANLI_PROFILE=1` prints per-opcode time accounting. |
+| [`runtime/src/lower.cpp`](../runtime/src/lower.cpp), [`lower_direct.cpp`](../runtime/src/lower_direct.cpp), [`lower_host.cpp`](../runtime/src/lower_host.cpp), [`lower_solver_hooks.cpp`](../runtime/src/lower_solver_hooks.cpp) | `compile_model`: prepares the data, lays out the parameters and output columns, and asks the StanLIR lowerer for the two programs. |
+| [`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp), [`callback_compile.cpp`](../runtime/src/callback_compile.cpp) | The one MIR-to-StanLIR lowerer, for whole models, solver callbacks and standalone functions. |
+| [`runtime/src/stanlir_passes.cpp`](../runtime/src/stanlir_passes.cpp), [`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp), [`stanlir_collapse.cpp`](../runtime/src/stanlir_collapse.cpp) | The StanLIR passes. |
+| [`runtime/src/stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp) | Reverse-mode AD on StanLIR, and the SLR1 serialization that the JIT reads. |
+| [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp), [`rust/stanli_jit/`](../rust/stanli_jit/README.md) | Running a program: the `Executor`, the runner, the interpreter, and the Cranelift JIT. |
+| [`runtime/src/reduce_sum.cpp`](../runtime/src/reduce_sum.cpp), [`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp), [`whiten.cpp`](../runtime/src/whiten.cpp) | `reduce_sum` child programs and their deterministic parallel loops; the change of variables for Laplace whitening (`whiten_program`). |
 | [`runtime/kernels/`](../runtime/kernels/) | The kernels: [`densities.cpp`](../runtime/kernels/densities.cpp), [`elementwise.cpp`](../runtime/kernels/elementwise.cpp), [`constrain.cpp`](../runtime/kernels/constrain.cpp), and friends. [`ode.cpp`](../runtime/kernels/ode.cpp) owns the canonical Stan Math solves and the direct all-double coupled RK path. [`matrix_fns.cpp`](../runtime/kernels/matrix_fns.cpp) and [`legacy_fns.cpp`](../runtime/kernels/legacy_fns.cpp) wrap stan-math functions that have no native kernel yet. |
-| [`runtime/include/stanli/mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp) | The MIR interpreter: runs MIR directly, without lowering to ops. Used where the op graph cannot go: transformed data at load time, unsupported ODE right-hand-side fallbacks, interpreted `write_array`. |
-| [`runtime/src/wa_interp.cpp`](../runtime/src/wa_interp.cpp) | Interpreted per-draw generated quantities for unsupported/container-result RNGs and dynamic geometry. Fixed-shape draw-dependent branches, checked one-level runtime indexing, and Viterbi backtracking compile; all 119 compiling corpus models currently have graph-backed write arrays. |
-| [`runtime/include/stanli/program.hpp`](../runtime/include/stanli/program.hpp), [`mir_prog.hpp`](../runtime/include/stanli/mir_prog.hpp) | The register machine and its MIR front end. Its `DENSITY` instruction covers the 27 scalar continuous densities through [`program_density.hpp`](../runtime/include/stanli/program_density.hpp), one table shared with the MIR interpreter; its `CALL` instruction runs a graph kernel over a range of registers. |
-| [`runtime/src/adjoint.cpp`](../runtime/src/adjoint.cpp) | `gen_adjoint`: differentiates a register program into a second register program, so an island's backward is a second cheap pass rather than a replay under stan-math's `var`. Owns the checkpoint analysis (save a register before a later write destroys a value a derivative rule needs). `STANLI_NO_NATIVE_ADJ=1` restores the replay, which is the oracle it is tested against ([`test_adjoint.cpp`](../tests/test_adjoint.cpp)). |
+| [`runtime/include/stanli/mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp) | The MIR interpreter: runs MIR directly, without lowering it. stanli uses it for transformed data at load time, for constrained inits ([`init_interp.cpp`](../runtime/src/init_interp.cpp)), for standalone functions that return a tuple or that the lowerer refuses ([`function.cpp`](../runtime/src/function.cpp)), and in `stanli_check --interp`. |
+| [`runtime/src/rng_draw.cpp`](../runtime/src/rng_draw.cpp) | The RNG draws that the compiled `write_array` and transformed data share. `write_array` has no interpreter: generated quantities lower to StanLIR, or the model is refused. |
 | [`runtime/src/nuts.cpp`](../runtime/src/nuts.cpp) | The sampler: Stan's own `adapt_diag_e_nuts`, configured to match CmdStan exactly. |
 | [`runtime/src/capi.cpp`](../runtime/src/capi.cpp), [`capi.h`](../runtime/include/stanli/capi.h) | The C ABI. [`python/stanli/__init__.py`](../python/stanli/__init__.py) is a thin ctypes wrapper over it. |
 | [`runtime/src/stanc_embed_c.cpp`](../runtime/src/stanc_embed_c.cpp), [`tools/stanc_embed/`](../tools/stanc_embed/) | The native OCaml-runtime bridge plus exact-source overlay, provenance, and the Windows cross-build and native embed tooling. |
@@ -229,81 +286,51 @@ The tools you will reach for most:
   preparation without warmup. It prints the preparation seconds, the
   parameter count, peak RSS in bytes after preparation (-1 where the
   platform has no getrusage), and the seconds of one gradient.
-  `STANLI_PROFILE_PREP=1` splits that path into
-  JSON/MIR parsing, every lowering pass, Executor construction, and binding.
-  For compile timing, use `graph=compile stage=total`: the enclosing driver
-  call also includes emitting the buffered profile rows.
-- [`dump_ops`](../tools/dump_ops.cpp): print the op list a model
-  lowered to. Usually the first thing to look at. Under each `LOOP` op it
-  prints the loop body: the ops in control order, indented, in the same line
-  format and with their storage class, between lines that show the `for`,
-  `while`, `if` and `alias` structure. It prints the log density graph; pass
-  `--write-array` after the op limit for the generated-quantities graph.
-- `dump_ops model.mir data.json --execution-json`: JSON describing the
-  final selected graph, nested register calls, structured sites, solver
-  callback admission, write-array fallback and constrained initialization.
-  It also captures interpreter constructions and selected preparation probes.
-  `--forbid-mir` adds a strict diagnostic refusal, including preparation; it
-  is intentionally stronger than the existing `STANLI_NO_INTERPRETER` policy.
-  Constructions and probe entries are not instruction/evaluation counts.
+  `STANLI_PROFILE_PREP=1` prints `stanli_prep` rows to stderr: the
+  runtime's MIR parsing and its whole compilation (`graph=compile`), and
+  `bench_grad`'s own steps (`graph=driver`: reading and parsing the data and
+  the MIR, compilation, `Executor` construction and warmup). For compile
+  timing, use `graph=compile stage=total`: the enclosing driver row also
+  includes the time to print the buffered rows.
+- [`execution_manifest`](../tools/execution_manifest.cpp)
+  `model.mir data.json`: JSON that says which engine runs each part of
+  `log_prob` and `write_array`, which kernels each program calls, how each
+  solver callback runs, and which parts ran in the MIR interpreter while
+  the model compiled. `--forbid-mir` refuses to construct the MIR
+  interpreter at all, which is stricter than `STANLI_NO_INTERPRETER`.
+  `--execution-report` also emits the compiler's own manifest. The
+  interpreter entries count constructions, not instructions or
+  evaluations. With `--program` instead, it prints the prepared `log_prob`
+  and `write_array` programs as text: every op of every function with its
+  operands and value types, every kernel call with its immediates, and the
+  constants. This is usually the first thing to look at, and two builds
+  that prepare the same programs print the same text.
 - `STANLI_EXECUTION_REPORT=1`: emit the same manifest through the diagnostic
-  sink at model compilation. `CompileOptions::execution_report`,
-  `execution_report` in `stanli_model_opts`, `dump_ops --execution-report`
-  and `stanli_function_set_execution_report` for a standalone function handle
-  turn it on without the environment. The C API and BridgeStan emit a separate host
-  selection event after write-array discovery, distinguishing an attached
-  fallback from successful output discovery. Standalone function handles
-  created with this flag emit interpreter construction traces on calls.
-  The flag does not add clocks or counters inside graph/register instructions.
-  C++ diagnostic callers can scope `ExecutionTrace` around initialization,
-  write-array or callback evaluation; scopes are thread-local and nested
-  scopes observe inclusive counts. Call `trace.check()` after any speculative
-  catches when using its strict policy.
-
-  Schema version 1 reports retained structure, not measured path frequency.
-  Region `native_adj` describes generated derivative instructions, not machine
-  code. Kernel derivative metadata belongs to the registered implementation;
-  most kernels currently say `unclassified`, while graph softmax/log-softmax
-  explicitly report `nested_tape`. Missing metadata never proves tape freedom.
-  Logical shapes erased by lowering are `null`; flattened buffer sizes remain
-  available. Dynamic solver/replay decisions are marked conditional. Structured
-  sites on different branches are all listed, not claimed to have executed.
-  Only the selected write-array route is listed; a partial/unselected graph
-  is not added to its executing coverage. Use existing inclusive profiles for
-  time attribution, and do not sum overlapping parent/child times.
+  sink when a model compiles. `CompileOptions::execution_report`,
+  `execution_report` in `stanli_model_opts`, `execution_manifest
+  --execution-report` and `stanli_function_set_execution_report` for a
+  standalone function handle turn it on without the environment. The C API
+  and BridgeStan also emit a separate event that says which `write_array`
+  they selected. The report describes the compiled structure; it adds no
+  clocks or counters to evaluation. C++ diagnostic callers can open an
+  `ExecutionTrace` scope around initialization, `write_array` or callback
+  evaluation. Scopes are thread-local, and a nested scope counts what its
+  inner scopes count. Call `trace.check()` after any speculative catches
+  when you use its strict policy. A kernel's `derivative` field comes from
+  the registered kernel; most kernels say `unclassified`, and a missing
+  value never proves that a kernel builds no tape.
 - `STANLI_DUMP_PASSES=<dir>`: a developer switch read by anything that
-  compiles a model. It writes the graph after every lowering pass to
-  `<dir>/NN-<graph>-<stage>.txt`, numbered so `ls` sorts in pass order, plus
-  the input MIR document as `00-mir.txt` (an encoded `STANLI5:` document).
-  Diff two consecutive files to see exactly
-  what one pass did. A pass that throws still leaves
-  `NN-<graph>-FAILED-after-<stage>.txt` with the graph it died on.
-
-  ```
-  STANLI_DUMP_PASSES=/tmp/d ./build/stanli_check model.stan data.json
-  diff /tmp/d/05-log_prob-constfold.txt /tmp/d/06-log_prob-reroll.txt
-  ```
-
-  `STANLI_DUMP_PASSES=-` writes to stdout instead, each dump bracketed by
-  `;; <graph>:<stage>` and `;; end <graph>:<stage>`. No printed op or header
-  line can begin with `;`, so a consumer can slice one stage back out.
-
-  `STANLI_DUMP_STAGES=<list>` narrows the selection to a comma-separated set;
-  unset or `all` is every stage. An entry is a bare stage name, which matches
-  that stage in every graph, or `graph:stage`, which matches one. The input
-  MIR is the stage `mir`. Sequence numbers still count the stages the filter
-  dropped, so `05-log_prob-constfold.txt` is `05` under any selection.
-  `stanli_check` takes the same two as `--dump-passes=<list>` and
-  `--dump-dir=<dir>`; without a directory it dumps to stdout. It hands them
-  to the runtime as `CompileOptions::dump_passes` and `dump_stages`, which a
-  C++ caller can set directly, and refuses them with `--paths` or `--cross`.
-
-  ```
-  ./build/stanli_check model.stan data.json --dump-passes=log_prob:reroll
-  ```
-
-- [`dump_islands`](../tools/dump_islands.cpp): print every island's
-  forward and adjoint programs, instruction by instruction.
+  compiles a model. Today it writes only the input MIR, as
+  `<dir>/00-mir.txt` (an encoded `STANLI5:` document).
+  `STANLI_DUMP_PASSES=-` writes it to stdout instead, between the lines
+  `;; mir` and `;; end mir`. The StanLIR passes have a hook for a dump
+  after each stage (`ModelPasses::after_stage` in
+  [`stanlir_lower_mir.hpp`](../runtime/include/stanli/stanlir_lower_mir.hpp)),
+  but `compile_model` does not connect it yet; `execution_manifest
+  --program` prints the programs after all passes. `STANLI_DUMP_STAGES=<list>` selects stages by name; the MIR is
+  the stage `mir`. `stanli_check` takes the same two as
+  `--dump-passes=<list>` and `--dump-dir=<dir>`, and hands them to the
+  runtime as `CompileOptions::dump_passes` and `dump_stages`.
 - [`verify_refs.py`](../tools/verify_refs.py): replay the whole model
   corpus against recorded CmdStan values and report write_array coverage.
   Runs in CI; `--wa-headers` compares column names with a live CmdStan.
@@ -312,92 +339,42 @@ The tools you will reach for most:
 - [`sampler_trace.py`](../tools/sampler_trace.py): compare sampler
   behavior against CmdStan.
 
-For orientation, start with [`graph.hpp`](../runtime/include/stanli/graph.hpp)
+For orientation, start with [`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp)
 (the IR) and [`optable.hpp`](../runtime/include/stanli/optable.hpp) (every
-opcode, listed once). Lowering begins in [`lower.cpp`](../runtime/src/lower.cpp)
-and continues in the `lower_*.cpp` files beside it, split by statements,
-expressions, function calls and higher-order calls; a change to what a model
-compiles to usually belongs there. [`executor.cpp`](../runtime/src/executor.cpp)
-runs the result. What the op graph cannot express goes to the register machine
-([`program.hpp`](../runtime/include/stanli/program.hpp),
-[`mir_prog.hpp`](../runtime/include/stanli/mir_prog.hpp)) or the
+opcode, listed once). [`runtime/src/README.md`](../runtime/src/README.md)
+maps the source files. Lowering begins in
+[`lower.cpp`](../runtime/src/lower.cpp) (`compile_model`) and
+[`lower_direct.cpp`](../runtime/src/lower_direct.cpp), and the StanLIR
+itself comes from
+[`stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp); a change
+to what a model compiles to usually belongs there.
+[`stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp) runs
+the result. Transformed data and constrained inits go through the
 [MIR interpreter](../runtime/include/stanli/mir_interp.hpp). The kernels are
 repetitive by design: read one and you have read them all. Several files are
 large, so run `wc -l` before opening one.
 
 ## The IR
 
-Four types in [`graph.hpp`](../runtime/include/stanli/graph.hpp), kept
+A compiled model is one StanLIR program for `log_prob` and one for
+`write_array` (see [StanLIR programs](#stanlir-programs) below). The types
+that a kernel sees are in
+[`kernel_types.hpp`](../runtime/include/stanli/kernel_types.hpp), kept
 deliberately small:
 
-- `Slot`: a value. An arena offset, a length, and whether it is a
-  parameter. Parameter slots come first, in declaration order.
-- `Op`: an opcode, up to six input slots, one output (occasionally
-  two: a constraint transform also produces its Jacobian term),
-  integer immediates (`idata`: index arrays, dimensions, outcome
-  counts), and an opaque payload (`udata`: e.g. ODE specifications).
-  Scratch offsets exist only while binding; the bound `KernelCtx` retains
-  the scratch pointer, so graphs and executor copies do not store offsets.
-- `Graph`: the slots, the ops, and the pools that own the
-  `idata`/`udata` arrays. Construction uses separate mutable integer arrays;
-  initial Executor construction packs live owned arrays into one immutable
-  buffer shared by Graph/Executor copies. Numerical arenas remain private.
+- `Slot`: a flat buffer, described by a length.
+- `Op`: an opcode, up to six inputs, one output (occasionally two: a
+  constraint transform also produces its Jacobian term), integer
+  immediates (`idata`: index arrays, dimensions, outcome counts), and an
+  opaque payload (`udata`: e.g. ODE specifications). A kernel's
+  `scratch_size` reads its sizes from an `Op` and its `Slot`s.
 - `KernelCtx`: what a kernel sees at run time. A raw `double*` and a
   length for each input, the output, and each adjoint, plus scratch.
-  Assembled once at bind, never rebuilt.
 
-For metadata changes, build `bench_executor_clone` explicitly in separate
-baseline and candidate Release build directories. Keep the baseline binary
-unchanged, and clean-build the candidate after changing a layout header.
-The model-independent scalar ADD and INDEX chains report graph construction,
-integer finalization, binding, clone and gradient times, retained integer
-elements/buffers, exact `Op` storage, and current/peak RSS in MiB.
-Each clone is checked against an exact value and gradient before timing.
-
-```sh
-cmake --build build-base --target bench_executor_clone -j4
-cmake --build build-candidate --target bench_executor_clone -j4
-python3 tools/bench_executor_clone.py \
-  build-base/bench_executor_clone build-candidate/bench_executor_clone \
-  --ops 25000 --executors 1 8 32 --samples 12 --reps 20 \
-  --json build-candidate/clone-layout.json
-python3 tools/bench_executor_clone.py \
-  build-base/bench_executor_clone build-candidate/bench_executor_clone \
-  --workload index --ops 100000 --executors 1 8 --dead-payloads 100000 \
-  --samples 12 --reps 20 --json build-candidate/clone-integers.json
-```
-
-The driver alternates fresh processes and reports medians and interquartile
-ranges. RSS is descriptive: allocator retention and page rounding can mask
-small live-storage savings. The ADD chain is a metadata stress case, not a
-prediction of model-wide speedups; also run `bench_opcost` for density kernels
-and `bench_grad` for a compiled-model canary. Timing runs should not overlap
-builds or other benchmarks. INDEX gives each operation a live one-integer
-payload; `--dead-payloads` adds unused four-integer arrays to either workload.
-Include `finalize_ms` in setup comparisons: pooling is not free, even when
-subsequent clones are cheaper. Per-graph storage counters include shared
-integers, so summing them across clones overcounts physical storage.
-
-### Integer payload ownership
-
-`Graph::compact_idata()` is a finalization boundary, not a lowering pass.
-Rewrite passes can hold pending Ops outside `graph.ops`, so compacting before
-they return would invalidate their views. Ordinary owned `Op::idata` views
-must name a construction buffer's exact base. Finalization validates those
-views and lengths, packs each live buffer once, and releases dead arrays and
-the outer pool capacity. All allocation precedes publication/rebinding.
-
-Borrowed, interior, or invalid views cause the whole compaction to decline
-without changing ownership. This preserves constant-folding subgraphs that
-borrow parent metadata. Custom opaque payloads must own their integers rather
-than borrow Graph-pool storage; finalization only rebinds views in `graph.ops`.
-Even non-null zero-length views are conservatively retained or declined.
-
-Compaction is one-shot once a shared buffer exists. Copying or extending a
-finalized Graph is supported: copies share that buffer and deep-copy/rebind
-any newly appended mutable arrays. Subsequent compaction leaves those new
-arrays alone, so it never invalidates existing finalized views. Kernels keep
-the same raw `const int*` access, with no extra hot-loop indirection.
+Each kernel call in a StanLIR program is a `CallKernel` op whose
+`KernelSite` ([`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp)) holds
+the opcode, the variant byte, the immediates, the payload and the bound
+lengths. `bind_kernel_site` sizes a site from the registered kernel.
 
 ### The variant byte
 
@@ -424,7 +401,7 @@ against CmdStan notices.
 
 ## The kernel contract
 
-A kernel is three function pointers
+A kernel is, at its core, three function pointers
 ([`optable.hpp`](../runtime/include/stanli/optable.hpp)):
 
 ```cpp
@@ -455,92 +432,81 @@ The rules:
   touched by any other op. The usual use: `forward` stashes partial
   derivatives there so `backward` does not have to recompute them.
 
-## The register machine
+## StanLIR programs
 
-The op list is fixed when the model loads. Two kinds of Stan code
-cannot live under that rule:
+A StanLIR program ([`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp))
+is a structured IR with typed values. `For`, `While` and `If` ops hold
+their bodies as nested regions, so a loop stays a loop and a branch on a
+parameter picks its arm anew at every evaluation. One lowerer,
+[`stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp), turns
+MIR into StanLIR for every front end below. Reverse-mode AD
+([`stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp)) then rewrites a
+program into a forward function, which records what the reverse pass
+needs, and a backward function. Because the IR keeps its branches, the
+backward reverses the arm that actually ran, as stan-math's autodiff
+does for the code that CmdStan generates. The interpreter
+([`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), behind
+`StanLirRunner` in
+[`stanlir_runner.hpp`](../runtime/include/stanli/stanlir_runner.hpp))
+runs both functions on plain doubles. A library function without a
+StanLIR form becomes a `CallKernel` op, which runs the kernel's own
+forward and backward. Each derivative rule of a StanLIR op transcribes
+the matching stan-math derivative expression for expression;
+[`test_adjoint.cpp`](../tests/test_adjoint.cpp) holds the interpreter to
+stan-math's `var` bit for bit.
 
-- An ODE right-hand side must remain a callable function, because the
-  solver decides at run time when, and how many times, to call it.
-- `if (theta > 0) { ... }`, where `theta` is a parameter, picks its
-  branch anew at every evaluation. A fixed list cannot contain "one of
-  these two, decided later".
+Four front ends produce these programs:
 
-Both are handled by compiling the code in question, at load time, into
-a program for a second, much simpler interpreter: a flat instruction
-list over a numbered array of storage cells, i.e. a small register
-machine ([`program.hpp`](../runtime/include/stanli/program.hpp)). One
-function executes these programs, `run_program<T>`, templated on the
-scalar type. With `T = double` it computes plain values. With `T =`
-stan-math's `var`, the same instructions run under stan-math's own
-autodiff, which builds its usual tape and yields the derivatives of
-whichever branch actually executed. That is the same arithmetic
-CmdStan's generated C++ performs for the same statement, so the
-derivatives agree by construction.
-
-Five front ends produce these programs:
-
-- `compile_rhs` ([`ode_prog.cpp`](../runtime/src/ode_prog.cpp)) for
-  ODE right-hand sides.
-- `carve_islands` ([`island.cpp`](../runtime/src/island.cpp)) for long
-  stretches of scalar ops that no pass could vectorize (an HMM
-  recursion, say). This one is an optimization with a cost model:
-  `STANLI_NO_ISLAND=1` turns it off, and `STANLI_ISLAND_ALWAYS=1`
-  makes it skip the cost estimate.
-- `lower_runtime_ifelse` / `lower_runtime_ternary`
-  ([`lower_stmt.cpp`](../runtime/src/lower_stmt.cpp)) for control flow
-  whose condition is unavailable while the graph is built (`if`, `while`
-  and the ternary operator). This includes genuine parameter branches and
-  data-only predicates computed in graph-local storage. It is not an
-  optimization: without it those models do not compile.
-- `lower_region_map` ([`lower_region_map.cpp`](../runtime/src/lower_region_map.cpp))
-  for long loops with parameter-dependent control whose body only adds to
-  the target.
-- Standalone Stan functions
+- `lower_mir_model`, for a whole model's `log_prob` and `write_array`
+  (see [Life of a gradient](#life-of-a-gradient)).
+- `compile_callback_program`
+  ([`callback_compile.cpp`](../runtime/src/callback_compile.cpp)), through
+  `compile_ode_callback` and its siblings, for ODE and DAE right-hand
+  sides, algebraic systems and 1D integrands. A solver calls such a
+  program at times that it picks while it integrates. When the lowerer
+  refuses a callback body in the model, the model is refused with the
+  reason.
+- The children of `reduce_sum`
+  ([`reduce_sum.hpp`](../runtime/include/stanli/reduce_sum.hpp)): one
+  program for each chunk of the partial sums.
+- `compile_standalone_function`, for standalone Stan functions
   ([`function.cpp`](../runtime/src/function.cpp)), called from the C API
-  and R and Python bindings.
+  and the R and Python bindings.
 
-The machine's instruction set covers ordinary arithmetic, every scalar
-continuous density (the `DENSITY` instruction, backed by one table
-shared with the MIR interpreter,
-[`program_density.hpp`](../runtime/include/stanli/program_density.hpp)),
-and, for any other scalar-result operation, a `CALL` instruction that
-runs the graph's own kernel over a range of registers. A register
-program can therefore say anything the graph can say about scalars,
-and one unsupported function no longer splits a region in half.
+[`stanli_jit.h`](../runtime/include/stanli/stanli_jit.h) defines the C ABI
+and the SLR1 serialization that the Cranelift JIT
+([`rust/stanli_jit/`](../rust/stanli_jit/README.md)) reads. On macOS and
+Linux, CMake builds the JIT when `cargo` and `rustc` are on the `PATH`; the
+browser builds have none, and on Windows it is opt-in
+(`-DSTANLI_ENABLE_JIT=ON`). The runner switches a program to generated
+code after the number of runs described in
+[Life of a gradient](#life-of-a-gradient), and falls back to the
+interpreter, with a recorded reason, when the build, the process or the
+program rules generated code out. `STANLI_DISABLE_JIT=1` interprets every
+program, `STANLI_JIT_FORCE=1` compiles every program, and
+`STANLI_JIT_STATS=1` prints one line per compilation and a summary at exit.
+These three work in every build. The README of the crate lists where the
+generated code and the interpreter can differ.
 
-Parameter-dependent control flow uses the `var` replay described above.
-Islands instead get a *generated* backward: `gen_adjoint`
-([`adjoint.cpp`](../runtime/src/adjoint.cpp)) reads the forward
-instruction list once, at load, and writes a second instruction list
-that computes the derivatives directly, on plain doubles, allocating
-nothing. Each derivative rule transcribes the matching stan-math
-derivative expression for expression, so the two agree to the last bit
-on almost every region, and `STANLI_NO_NATIVE_ADJ=1` switches back to
-the replay, which is the oracle the generated programs are tested
-against ([`test_adjoint.cpp`](../tests/test_adjoint.cpp)). One
-exception: an island that branches on a parameter keeps the replay,
-because reversing a branch needs the if/else shape the flat
-instruction list has already thrown away.
-
-ODE right-hand sides use both mechanisms. For active sensitivities, the
-canonical path still replays the compiled RHS under stan-math's `var`, and its
-Stan Math solve remains the oracle for every solver and shape. A narrower,
-default-on RK45/CKRK path clones a branchless compiled RHS and generates a
-backward for that clone. At each solver callback
+ODE right-hand sides have two paths. For active sensitivities, the
+canonical path runs the compiled right-hand side as a stan-math `var`
+function, and its Stan Math solve remains the oracle for every solver and
+shape. A narrower, default-on RK45/CKRK path runs the same program's reverse
+function to get local Jacobians. At each solver callback
 it computes `f`, `J_y`, and `J_theta` on doubles, then advances one coupled
 state containing the primal system and the active initial-state and parameter
 sensitivity lanes. The coupled vector uses the same Boost tableau, controller,
 error norm, observation schedule, and scalar accumulation order as the pinned
 Stan Math implementation. Its observer writes values and the complete solution
-Jacobian directly into the ODE op's output and scratch; the graph backward is
-unchanged.
+Jacobian directly into the ODE kernel's output and scratch; the kernel's
+backward is unchanged.
 
-This ODE path fails closed. Only an explicit exact-grouping opcode whitelist is
-eligible; runtime branches, `DOT`, signed-zero-sensitive `FMAX`/`FMIN`, calls,
-and any unfamiliar instruction retain the canonical solve. BDF, Adams,
-data-only solves, and malformed runtime shapes do too. The canonical program
-is not modified when the derivative clone receives checkpoint saves.
+This ODE path fails closed. `exact_direct_callback`
+([`stanlir_lower_mir.hpp`](../runtime/include/stanli/stanlir_lower_mir.hpp))
+admits only programs whose every op rounds as its `var` overload does: kernel
+calls, signed-zero-sensitive `fmax`/`fmin`, Table unaries outside the core
+list and reductions that are not in order retain the canonical solve. BDF,
+Adams, data-only solves, and malformed runtime shapes do too.
 `STANLI_NO_ODE_DIRECT_RK=1`, set before the model is loaded, selects the oracle
 without suppressing payload construction or eligibility diagnostics. Selection
 is recorded in the ODE specification at lowering, so gradient evaluation does
@@ -586,41 +552,37 @@ compare the sampler diagnostic columns distributionally.
 
 ## Where the bugs have lived
 
-The bugs worth recording share a shape: the graph looked right, the op
-count did not change, and the numbers were silently wrong.
+The bugs worth recording share a shape: the program looked right, its
+size did not change, and the numbers were silently wrong.
 
-- **A destructive write whose producer or an earlier reader re-reads
-  values in backward.** The in-place pass turns "copy the vector, then
-  modify it" into "modify it in place", which destroys the old value.
-  The reverse sweep runs after all forward writes, so this is safe only
-  if neither the op that produced the current version nor any earlier
-  reader needs the destroyed input or output values. The allowlist
-  `backward_ignores_values` names the ops whose backward only routes
-  adjoints or reads scratch; both sides of that proof must be on it, and
-  [`test_pass_safety.cpp`](../tests/test_pass_safety.cpp) pins the
-  property for each one. Before this rule existed, eight corpus models
-  were wrong by up to 1.7e+05 relative, with their op counts
-  unchanged.
+- **A destructive write whose old value the backward still needs.** The
+  op-graph engine that StanLIR replaced had an in-place pass that turned
+  "copy the vector, then modify it" into "modify it in place", which
+  destroys the old value. The reverse sweep runs after all forward
+  writes, so such a write is safe only if no backward step reads the
+  destroyed value. Before the engine checked this, eight corpus models
+  were wrong by up to 1.7e+05 relative, with their op counts unchanged.
+  Any StanLIR pass that lets a new value reuse the storage of an old one
+  needs the same proof.
 - **Propto inside the register machine.** Which constants `~` drops
   depends on which arguments are parameters (see the variant byte).
-  The register machine binds every value the same way and cannot make
-  that distinction, so a `~` statement inside a parameter-conditional
-  region is rejected, with a message telling the user to write
-  `target += normal_lpdf(y | mu, 1)` instead. The bug this refusal
-  prevents had a perfect gradient and an lp off by exactly
-  log(2*pi)/2.
-- **One slot both read and written by a region.** When an island's
-  input slot is also its output slot, the producer's adjoint gets
-  accumulated twice (measured effect: a gradient component off by
-  exactly 1.0). An input that is also an output gets a fresh slot.
+  The register machine that StanLIR replaced bound every value the same
+  way and could not make that distinction, so it rejected a `~`
+  statement inside a parameter-conditional region and told the user to
+  write `target += normal_lpdf(y | mu, 1)` instead. StanLIR plans each
+  density from the activity of its arguments and accepts the statement.
+  The bug that the refusal prevented had a perfect gradient and an lp
+  off by exactly log(2*pi)/2.
 - **Reordered sums.** See the kernel contract. Cheap to do by
   accident, invisible in the corpus check, caught only by the ULP
   tests.
-- **Modes that skip work.** `forward_value_only()` lets a kernel skip
-  stashing partials. It is safe only because `gradient()` always runs
-  a complete forward sweep first, so the skipped partials can never be
-  consumed. If you add a mode that skips work, write down why the
-  skipped work cannot survive into a reverse sweep.
+- **Modes that skip work.** `forward_value_only()` runs the program
+  without saving what the backward function needs. It is safe because
+  it closes the reverse gate: `reverse()` refuses to run without a fresh
+  `forward()`, and `gradient()` always runs a complete forward first, so
+  the skipped work can never be consumed. If you add a mode that skips
+  work, write down why the skipped work cannot survive into a reverse
+  sweep.
 
 Any change that claims a safety property is expected to come with a
 mutation test: break the guard on purpose, watch the test fail, put
@@ -635,28 +597,33 @@ and a green run that tested nothing.
 First decide where the function needs to run.
 
 **Interpreter only.** A function that appears only in transformed
-data, ODE right-hand sides, or generated quantities never needs an op
-or a kernel, because none of those places need stanli's gradient. Add
-a branch to `eval_fun` in
+data never needs a kernel, because transformed data runs once, in the
+MIR interpreter, and needs no gradient. Add a branch to `eval_fun` in
 [`mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp), or for
-`_rng` functions to `rng_fun` in
-[`wa_interp.cpp`](../runtime/src/wa_interp.cpp). Both fail loudly on
-anything unhandled, and `python3 tools/verify_refs.py deps/posteriordb
+`_rng` functions to
+[`rng_draw.cpp`](../runtime/src/rng_draw.cpp). Generated quantities
+and solver callbacks (ODE right-hand sides, for example) have no
+interpreter, so a function that they call needs a kernel or a StanLIR
+form. The interpreter fails loudly on anything
+unhandled, and `python3 tools/verify_refs.py deps/posteriordb
 --wa-report --check build-rel/stanli_check` reports what the corpus needs
 that is still missing.
 
-**An op.** Anything the log density touches must become an op, because
-ops are the only path with a backward.
+**A kernel.** Anything in the log density needs a StanLIR form or a
+kernel, because those are the only paths with a backward. A function
+that StanLIR does not compute itself becomes a `CallKernel` op.
 
 For a density, a distribution function (the `_cdf` family), or a
-scalar math function, an op is one line: add the function to the
+scalar math function, a kernel is one line: add the function to the
 matching X-macro list in
 [`optable.hpp`](../runtime/include/stanli/optable.hpp)
 (`STANLI_SCALAR_DENSITY_LIST` and friends). An X-macro is a C
 preprocessor idiom: the list is written once and expanded several
 times with different definitions of `X`, so that one line generates
-the opcode, the kernel, its registration, and the lowering entry
-together, and they cannot drift apart. Then check the result against
+the opcode, the kernel, its registration, and its entry in the
+function registry
+([`function_registry.cpp`](../runtime/src/function_registry.cpp)) that the
+lowerer reads, so they cannot drift apart. Then check the result against
 CmdStan: `harnesses/fn_sweep.py deps/cmdstan --filter yourfn`
 generates a one-function model, compiles and runs it under CmdStan,
 and reports the worst ULP difference.
@@ -683,14 +650,16 @@ Everything else takes four steps:
    runs stan-math's own autodiff inside the kernel, so it is correct
    by construction, and it can be replaced with a native kernel if it
    ever shows up in a profile.
-2. A lowering branch in the matching `lower_*_fn` group in
-   [`lower.cpp`](../runtime/src/lower.cpp).
+2. An entry in `function_specs()` in
+   [`function_registry.cpp`](../runtime/src/function_registry.cpp) (a
+   `builtin(...)` entry, for example), which tells the lowerer which
+   opcode a Stan function name and its argument shapes call.
 3. A test in the matching `tests/test_*.cpp`, asserting parity against
    the same stan-math call on `var` (the house pattern is in
    [`test_lower.cpp`](../tests/test_lower.cpp)).
-4. Run `build-rel/dump_ops model.stan data.json` and read what
-   actually lowered. The passes rewrite aggressively, and the op list
-   is the only ground truth.
+4. Run `build-rel/execution_manifest model.mir data.json --program` and
+   check that the program calls the new kernel where you expect it. The passes
+   rewrite aggressively, so check what actually lowered.
 
 ## C++ entry points
 
@@ -812,19 +781,24 @@ ctest --test-dir build --parallel "$build_jobs"
 ```
 
 The runtime's `STANLI_*` environment variables that turn a pass off, force
-an engine, set a tuning limit or print a diagnostic, such as those in
-[OPTIMIZATIONS.md](../runtime/src/OPTIMIZATIONS.md), are developer switches,
+an engine, set a tuning limit or print a diagnostic are developer switches,
 read through `debug_env()` in
-[`debug_switch.hpp`](../runtime/include/stanli/debug_switch.hpp). Build and
-tool variables such as `STANLI_JOBS` and `STANLI_PROFILE` are not. CMake's
+[`debug_switch.hpp`](../runtime/include/stanli/debug_switch.hpp). Examples
+are `STANLI_NO_COLLAPSE`, `STANLI_NO_DATA_PRELOAD`,
+`STANLI_NO_ODE_DIRECT_RK`, `STANLI_NO_QUADRATURE_DIRECT`,
+`STANLI_DISABLE_FUSED_GLM`, `STANLI_NO_ACCELERATE`, `STANLI_PARALLEL_WA`,
+`STANLI_DUMP_PASSES` and `STANLI_EXECUTION_REPORT`. Build and tool
+variables such as `STANLI_JOBS` are not. CMake's
 `STANLI_DEBUG_SWITCHES` compiles them in. It defaults to OFF, which is what
 the wheels, the R runtime and the browser builds ship: there a set switch is
 ignored, with a one-time notice. `tools/dev_setup.sh` configures both of its
 builds ON. Tests that set a switch carry the CTest label `debug_switches`. In
 an OFF build a case that needs a switch skips itself and the rest of the test
 runs; tests where no case can run are disabled. `ctest -L debug_switches` runs
-them all in an ON build. See [Tests that need developer switches](#tests-that-need-developer-switches). `STANLI_NO_INTERPRETER`, `STANLI_ISA` and `STANLI_NO_FUSED_DENSITY` are not
-developer switches and work in every build.
+them all in an ON build. See [Tests that need developer switches](#tests-that-need-developer-switches). `STANLI_NO_INTERPRETER`, `STANLI_ISA`, `STANLI_NO_FUSED_DENSITY`,
+`STANLI_STRICT` and the three JIT switches (`STANLI_DISABLE_JIT`,
+`STANLI_JIT_FORCE`, `STANLI_JIT_STATS`) are not developer switches and work
+in every build.
 
 `tools/build_jobs.sh` caps parallelism by CPU count and usable RAM: 4 GiB
 per concurrent Stan Math compile on macOS and Windows, 6 GiB elsewhere,
@@ -873,7 +847,7 @@ references with [`tools/verify_sample.py`](../tools/verify_sample.py), and
 regenerate the docs.
 
 If the change touches raw pointers, an `Eigen::Map` over a buffer
-somebody else sized, or the island register file, run the suite with
+somebody else sized, or the interpreter's frame or tape, run the suite with
 AddressSanitizer as well. CI does this after merges and nightly, and it is
 one flag locally. Its compiler uses much more memory than Release, and the
 build compiles Stan source through `stanli-compile`, which
@@ -926,12 +900,12 @@ prints a notice, then is ignored, in an OFF build.
 
 On macOS, `STANLI_ACCELERATE` (on by default on Apple silicon, off by
 default on Intel Macs, unavailable on other systems) links Apple's
-Accelerate framework. A pass at the end of lowering gives a
+Accelerate framework. A StanLIR pass (`pass_dense_blas`) gives a
 matrix product, a matrix-vector product with data, a Cholesky factor, a
 `multi_normal_cholesky` with data `y` and `mu`, a `multi_normal` of one
 vector with an active covariance, or a `normal_id_glm` with data `y` and `X`
-and an active `beta` an accelerated opcode when the op is at least as large
-as that operation's threshold; the kernel then calls BLAS or LAPACK. Every smaller op runs the same code as a build with
+and an active `beta` an accelerated kernel when the call is at least as large
+as that operation's threshold; the kernel then calls BLAS or LAPACK. Every smaller call runs the same code as a build with
 `-DSTANLI_ACCELERATE=OFF`, and so do Linux, Windows and the browser builds.
 The thresholds and the sweep behind them are in
 [`notes/performance/2026-11-26-accelerate-thresholds.md`](../notes/performance/2026-11-26-accelerate-thresholds.md).
@@ -958,12 +932,12 @@ thresholds to n = 4096 with threads on (`--kernel-shapes`, `--sweep`,
 rounding level ([the thresholds note](../notes/performance/2026-11-26-accelerate-thresholds.md#threads)),
 so with `parallel_blas` on, results can differ by rounding from those with
 it off, and with the number of chains that run in parallel. The
-lowered program carries the option, and the program dump names it. On macOS
-11 to 14, which lack `BLASSetThreading`, the selection pass keeps every op
-on the plain kernels (`kAccelerateWithoutThreadControl` in
+compiled program carries the option (`ModelProgram::parallel_blas`). On
+macOS 11 to 14, which lack `BLASSetThreading`, the selection pass keeps
+every call on the plain kernels (`kAccelerateWithoutThreadControl` in
 `runtime/include/stanli/dense_blas.hpp`), so those systems get no speedup
 and the results of a build without the option. In a build with developer
-switches, `STANLI_NO_ACCELERATE` keeps every op on the plain kernels and
+switches, `STANLI_NO_ACCELERATE` keeps every call on the plain kernels and
 `STANLI_PERFORMANCE_CORES` sets the core count that `parallel_blas` uses.
 `stanli_accelerated_kernels()` in the C API says whether the pass can
 select the accelerated kernels in this process. Where it cannot,
@@ -978,11 +952,11 @@ For sampler changes, use
 generated-quantities coverage, run the verifier with `--wa-report`.
 For a live CmdStan column-name comparison, use `--wa-headers deps/cmdstan`.
 Both modes default to `build-rel/stanli_check`. For any
-performance claim, measure with `STANLI_PROFILE=1` before and after for
-evaluation work, or `STANLI_PROFILE_PREP=1` for compilation and binding;
+performance claim, measure before and after with `bench_grad` for
+evaluation work, or with `STANLI_PROFILE_PREP=1` for compilation;
 [`docs/benchmarks.md`](benchmarks.md) has the harnesses. When the question is
-what a pass did rather than what it cost, `STANLI_DUMP_PASSES=<dir>` writes
-one graph dump per stage for diffing.
+what a pass did rather than what it cost, compare the output of
+`execution_manifest --program` before and after the change.
 
 ### Updating the ULP ledger
 
@@ -1119,27 +1093,20 @@ only if its checks hold without it. Some cases that compare a run with and
 without a switch are like that today: they pass by comparing the default with
 itself, and only an ON build tests them.
 
-Thirteen tests and the 22 cogmod runs of the cross-path matrix
-(`test_cross_path_cm_*`) are disabled in an OFF build, because almost every
-case in them needs a switch. They are in `STANLI_DEBUG_SWITCH_ONLY_TESTS`, and CTest
-reports `Not Run (Disabled)`: `test_cross_path`, `test_structured_loop`,
-`test_region_map`, `test_wa_parallel_switches`, `test_pass_dump_switches`,
-`test_prep_profile_reroll_dispositions`, `test_prep_work`, `test_ctsem_engine`
-and `test_data_loop_memo`. The four `test_structured_loop_large_*` cases are
-also disabled.
-CTest reports those 35 as disabled in an OFF build.
-
-The structured-loop suite runs its four large-graph cases in separate
-processes. They share the `structured_large_graph` CTest resource lock, so
-parallel runs release one case's graphs before starting another. The ordinary
-suite and the switch-free forward suite remain separate. Running
-`test_structured_loop` directly without arguments still runs every case.
+Some tests are disabled in an OFF build, because almost every case in
+them needs a switch. They are in `STANLI_DEBUG_SWITCH_ONLY_TESTS` in
+[`CMakeLists.txt`](../CMakeLists.txt), and CTest reports them as
+`Not Run (Disabled)`: `test_cross_path`, `test_wa_parallel_switches`,
+`test_pass_dump_switches`, the 22 cogmod runs of the cross-path matrix
+(`test_cross_path_cm_*`), and, except on Windows,
+`test_blas_chains_*_parallel_*`. That list is the authority when it and
+this paragraph disagree.
 
 CI runs CTest in the shipped OFF `build-rel/` on every platform, so the
 switch-free cases of the pass, lowering, write_array and sampler-parity tests
 run on macOS, Linux aarch64 and Windows x64 as well. The `oracle` job of
 `wheels.yml` builds ON on Linux x86-64 and runs `ctest -L debug_switches`, which
-is where the skipped cases and the thirteen disabled tests run. The
+is where the skipped cases and the disabled tests run. The
 AddressSanitizer job and the Windows ARM64 setup job, which run after a merge,
 also build ON. Locally:
 
@@ -1163,7 +1130,7 @@ The cross-path, sampler and recording tools use release-build targets:
 ```sh
 ./tools/dev_setup.sh --conformance   # sweep stack and .venv-conformance
 cmake --build build-rel --parallel "$(tools/build_jobs.sh)" \
-  --target stanli_check dump_ops stanli_shared
+  --target stanli_check execution_manifest stanli_shared
 build-rel/stanli_check model.stan data.json --cross        # cross-path
 python3 tools/check_corpus_sampling.py --build build-rel   # sampling smoke
 python3 tools/sampler_trace.py deps/cmdstan deps/posteriordb eight_schools_noncentered

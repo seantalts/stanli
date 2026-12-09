@@ -1,16 +1,18 @@
 // A deterministic text account of everything compile_model produces, for
-// comparing two constructions of one model: the log_prob graph, the
-// write_array graph, columns and names, the interpreter fallback notes and
-// the warning built from them, and the values both graphs and the
-// interpreter give at a fixed point. Graph bodies are hashed field by field
-// (not through pointers), so two runs that lowered the same program agree
-// and any difference in ops, slots, immediates or fills shows in the hash.
+// comparing two constructions of one model: the log_prob program, the
+// write_array program, columns and names, the interpreter fallback notes and
+// the warning built from them, and the values both programs give at a fixed
+// point. Programs are hashed field by field (not through pointers), so two
+// runs that lowered the same program agree and any difference in ops,
+// constants, sites or immediates shows in the hash.
 #ifndef STANLI_TESTS_LOWERING_DIGEST_HPP
 #define STANLI_TESTS_LOWERING_DIGEST_HPP
 
 #include <stanli/compile.hpp>
-#include <stanli/graph.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+#include <stanli/stanlir_runner.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -50,49 +52,56 @@ inline std::string hex(uint64_t v) {
   return buf;
 }
 
-inline uint64_t graph_hash(const Graph& g) {
+// The program's module, field by field: values, ops and their operands,
+// constants, kernel sites and their immediates, plus the buffer lengths.
+inline uint64_t program_hash(const ModelProgram& mp) {
   Fnv f;
-  f.pod(g.slots.size());
-  for (const Slot& s : g.slots) {
-    f.pod(s.offset);
-    f.pod(s.len);
-    f.pod(s.is_param);
+  f.pod(mp.slot_lens.size());
+  for (int64_t n : mp.slot_lens) f.pod(n);
+  if (!mp.program || !mp.program->module) return f.h;
+  const ir::Module& m = *mp.program->module;
+  f.pod(m.types.size());
+  for (const ir::Type& t : m.types) {
+    f.pod(t.elem);
+    f.pod(t.rank);
+    f.pod(t.layout);
+    f.pod(t.flags);
+    f.pod(t.size_class);
+    f.pod(t.dims);
   }
-  f.pod(g.ops.size());
-  for (const Op& op : g.ops) {
-    f.pod(op.opcode);
-    f.pod(op.variant);
-    f.pod(op.out);
-    f.pod(op.out2);
-    f.bytes(op.in, sizeof op.in);
+  f.pod(m.ops.size());
+  for (const ir::Op& op : m.ops) {
+    f.pod(op.kind);
+    f.pod(op.sub);
+    f.pod(op.aux);
+    f.pod(op.law);
+    f.pod(op.flags);
     f.pod(op.n_in);
-    f.pod(op.n_idata);
-    for (int64_t k = 0; k < op.n_idata; ++k) f.pod(op.idata[k]);
-    f.pod(op.dyn_capacity);
-    f.pod(op.dyn_extent_in);
-    f.pod(op.dyn_lengths);
-    f.pod(op.primal_source);
-    f.pod(op.udata != nullptr);
+    f.pod(op.n_out);
+    f.pod(op.n_regions);
   }
-  f.pod(g.udata_pool.size());
-  f.pod(g.result_slot);
+  f.pod(m.operands.size());
+  for (ir::ValueId v : m.operands) f.pod(v.v);
+  f.pod(m.pool.size());
+  for (double v : m.pool) f.pod(v);
+  f.pod(m.data_pool.size());
+  for (double v : m.data_pool) f.pod(v);
+  f.pod(m.idata.size());
+  for (int32_t v : m.idata) f.pod(v);
+  f.pod(m.sites.size());
+  for (const ir::KernelSite& site : m.sites) {
+    f.pod(site.opcode);
+    f.pod(site.variant);
+    f.pod(site.adjoint_mask);
+    f.pod(site.idata.size());
+    for (int32_t v : site.idata) f.pod(v);
+    f.pod(site.udata != nullptr);
+  }
   return f.h;
 }
 
-inline uint64_t fills_hash(
-    const std::vector<std::pair<int, std::vector<double>>>& fills) {
-  Fnv f;
-  f.pod(fills.size());
-  for (const auto& fill : fills) {
-    f.pod(fill.first);
-    f.pod(fill.second.size());
-    for (double v : fill.second) {
-      uint64_t bits;
-      std::memcpy(&bits, &v, sizeof bits);
-      f.pod(bits);
-    }
-  }
-  return f.h;
+inline size_t program_ops(const ModelProgram& mp) {
+  return mp.program && mp.program->module ? mp.program->module->ops.size() : 0;
 }
 
 inline void put_views(std::ostringstream& o, const char* tag,
@@ -119,9 +128,9 @@ inline std::string describe(const CompiledModel& cm) {
     o << "\n";
   }
   put_views(o, "view", cm.views);
-  o << "log_prob graph " << graph_hash(cm.graph)
-    << " ops=" << cm.graph.ops.size() << " slots=" << cm.graph.slots.size()
-    << " fills=" << fills_hash(cm.fills) << "\n";
+  o << "log_prob program " << program_hash(cm.program)
+    << " ops=" << program_ops(cm.program)
+    << " slots=" << cm.program.slot_lens.size() << "\n";
   o << "fallbacks";
   for (const auto& n : cm.interpreter_fallbacks) o << " [" << n << "]";
   o << "\nreduce_sum_fallbacks";
@@ -139,12 +148,12 @@ inline std::string describe(const CompiledModel& cm) {
     return o.str();
   }
   const auto& w = *cm.write_array;
-  o << "write_array graph " << graph_hash(w.graph)
-    << " ops=" << w.graph.ops.size() << " slots=" << w.graph.slots.size()
-    << " fills=" << fills_hash(w.fills) << "\n";
+  o << "write_array program " << program_hash(w.program)
+    << " ops=" << program_ops(w.program)
+    << " slots=" << w.program.slot_lens.size() << "\n";
   o << "wa n_unconstrained " << w.n_unconstrained << " n_tp_start "
     << w.n_tp_start << " n_gq_start " << w.n_gq_start << " truncated ["
-    << w.truncated.value_or("") << "] interp=" << (w.interp != nullptr) << "\n";
+    << w.truncated.value_or("") << "]\n";
   put_views(o, "col", w.columns);
   o << "csv";
   for (const auto& n : CompiledModel::csv_names(w.columns)) o << " " << n;
@@ -174,8 +183,7 @@ inline std::string describe_values_at(const CompiledModel& cm, int variant) {
   std::ostringstream o;
   o << "point " << variant << "\n";
   try {
-    Executor ex(Graph(cm.graph));
-    cm.bind(ex);
+    Executor ex(cm.program);
     const int64_t n = ex.n_params();
     for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = point(i, variant);
     std::vector<double> grad(static_cast<size_t>(n), 0.0);
@@ -185,21 +193,13 @@ inline std::string describe_values_at(const CompiledModel& cm, int variant) {
     o << "\ngrad";
     for (double g : grad) put_bits(o, g);
     o << "\n";
-    if (cm.write_array && cm.write_array->interp) {
-      WaRng rng(1234);
-      const std::vector<double> row =
-          cm.write_array->interp->eval(cm.constrained_env(ex), rng);
-      o << "wa_interp";
-      for (double v : row) put_bits(o, v);
-      o << "\n";
-    } else if (cm.write_array && !cm.write_array->columns.empty()) {
-      Executor wex(Graph(cm.write_array->graph));
-      cm.write_array->bind(wex);
+    if (cm.write_array && !cm.write_array->columns.empty()) {
+      Executor wex(cm.write_array->program);
       for (int64_t i = 0; i < wex.n_params(); ++i)
         wex.params_data()[i] = point(i, variant);
       WaRng rng(1234);
       wex.run_forward_only(EvalState{&rng});
-      o << "wa_graph";
+      o << "wa_program";
       for (const auto& c : cm.write_array->columns) {
         const double* p = wex.value_ptr(c.slot);
         for (int64_t i = 0; i < c.len; ++i) put_bits(o, p[i]);
@@ -212,7 +212,7 @@ inline std::string describe_values_at(const CompiledModel& cm, int variant) {
   return o.str();
 }
 
-// Evaluation at three fixed points. A graph or interpreter that throws is
+// Evaluation at three fixed points. A program that throws is
 // part of the account, not a reason to stop: both runs must throw the same
 // thing.
 inline std::string describe_values(const CompiledModel& cm) {

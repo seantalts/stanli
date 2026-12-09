@@ -1,4 +1,4 @@
-// gumbel_rng / dirichlet_rng / beta_binomial_rng via the WaInterp fallback.
+// gumbel_rng / dirichlet_rng / beta_binomial_rng in generated quantities.
 data {
   int<lower=1> N;
 }

@@ -1906,13 +1906,13 @@ class Model:
     @property
     @_one_call_at_a_time
     def reduce_sum_count(self):
-        """Number of retained native parallel reductions in the prepared graph."""
+        """Number of retained native parallel reductions in the prepared program."""
         return _lib.stanli_reduce_sum_count(self._handle)
 
     @property
     @_one_call_at_a_time
     def reduce_sum_fallbacks(self):
-        """Graph-lowering refusal reasons; opaque runtime regions are not inventoried."""
+        """Reasons why lowering ran a reduce_sum serially."""
         m = self._handle
         return [_lib.stanli_reduce_sum_fallback(m, i).decode()
                 for i in range(_lib.stanli_n_reduce_sum_fallbacks(m))]

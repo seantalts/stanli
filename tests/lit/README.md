@@ -33,33 +33,12 @@ point, comma separated, which makes `stanli_check` print them:
 // STANLI-LIT-WANAMES: g:1,g:2.1,g:2.2
 ```
 
-## Checking a lowering pass
+## Pass dumps
 
-A case can additionally assert the shape of one pass dump. `STANLI-LIT-DUMP`
-names the stage; the runner asks `stanli_check` for it on stdout and matches
-the `CHECK` directives against that stage's dump alone. The ordinary result
-expectation still applies.
-
-```stan
-// STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: OK
-// STANLI-LIT-DUMP: log_prob:reroll
-// STANLI-LIT-CHECK: s{{[0-9]+}}[1] = INDEX s{{[0-9]+}}[5,P] idata=[4]
-// STANLI-LIT-CHECK-NEXT: s{{[0-9]+}}[15] = FMA s{{[0-9]+}}[1] s{{[0-9]+}}[15] s{{[0-9]+}}[15]
-// STANLI-LIT-CHECK-NEXT: s{{[0-9]+}}[1] = NORMAL_LPDF.v=0x86 s{{[0-9]+}}[15] s{{[0-9]+}}[15] s{{[0-9]+}}[1]
-```
-
-- `CHECK` searches forward from the line after the previous match.
-- `CHECK-NEXT` must match the immediately following line.
-- `CHECK-NOT` must match nothing between the checks surrounding it, or
-  nothing in the rest of the dump when no check follows it.
-- A pattern is matched literally except inside `{{...}}`, whose contents are
-  a regular expression. Slot numbers are model-dependent, so write them as
-  `{{[0-9]+}}` rather than pinning them.
-- Matching is a search within a line, not a whole-line match.
-
-Write the checks from real output rather than from expectation: `--discover`
-prints the sliced dump for the named stage.
+Cases used to match `STANLI-LIT-CHECK` directives against a pass dump of the
+legacy graph engine (`STANLI-LIT-DUMP`). Those dumps were deleted with that
+engine, and the runner now refuses both directives. Use
+`execution_manifest --program` to read a prepared StanLIR program.
 
 `stanli_check` compiles each case through the embedded stanc3 pipeline, the
 same compiler `stanli_run` and the Python and R packages use, so a case sees
@@ -118,7 +97,7 @@ tests/lit/run.py --discover tests/lit/issue_257/to_array_1d.stan \
 
 `--interp` runs the case through the MIR interpreter alone
 (`stanli_check --interp`, the reference evaluator) against the same
-expectation. Pass dump checks are skipped there.
+expectation.
 
 ```sh
 tests/lit/run.py --interp tests/lit/issue_257/to_array_1d.stan \

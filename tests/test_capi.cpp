@@ -5,6 +5,7 @@
 // carry row/column indices in column-major order. This test is intentionally
 // at the ABI boundary so a second flattening policy in capi.cpp cannot drift.
 #include "../runtime/ext/bridgestan.h"
+#include "build_expectations.hpp"
 #include "env_helpers.hpp"
 
 #include <stanli/capi.h>
@@ -1965,22 +1966,63 @@ void expect_interpreter_policy(const char* fixture,
   stanli_model_free(model);
 }
 
-// When the interpreter throws at every probe point there are no columns for
-// transformed parameters or generated quantities. Construction fails rather
-// than returning a model whose draws silently lack them (#523).
-void test_interpreter_probe_failure() {
-  const std::string mir = slurp("tests/fixtures/execution_rng_reject.mir");
+// A solver callback in log_prob that StanLIR cannot express refuses the
+// model under every option: no solver op calls back into the MIR
+// interpreter.
+void expect_callback_refused(const char* fixture, const char* callback,
+                             const char* reason) {
+  const std::string mir = slurp(fixture);
+  const std::string tag(fixture);
   char err[8192]{};
   stanli_model* model =
       stanli_model_new_with_opts(mir.c_str(), "{}", nullptr, err, sizeof err);
   const std::string error(err);
-  expect_true("probe failure refuses the model", model == nullptr);
+  expect_true(tag + " refused by default", model == nullptr);
   if (model != nullptr) stanli_model_free(model);
-  expect_true("probe failure error carries the interpreter's error: " + error,
-              error.find("Shape parameter") != std::string::npos);
+  expect_true(tag + " error names the callback: " + error,
+              error.find(callback) != std::string::npos);
+  expect_true(tag + " error carries the reason: " + error,
+              error.find(reason) != std::string::npos &&
+                  error.find("StanLIR") != std::string::npos);
+}
+
+// A draw whose generated quantities reject (gamma_rng with a negative
+// shape) does not stop the model from loading: write_array is compiled, so
+// its columns are known, and each row fails when it runs, as in CmdStan.
+void test_rejecting_write_array_loads() {
+  const std::string mir = slurp("tests/fixtures/execution_rng_reject.mir");
+  char err[8192]{};
+  stanli_model* model =
+      stanli_model_new_with_opts(mir.c_str(), "{}", nullptr, err, sizeof err);
+  expect_true(std::string("rejecting write_array loads: ") + err,
+              model != nullptr);
+  if (model == nullptr) return;
+  expect_true("rejecting write_array has its columns",
+              stanli_wa_n_columns(model) == 3);
+  std::vector<double> row((size_t)stanli_wa_n_columns(model));
+  const double q = 0.1;
+  stanli_wa_seed(model, 1);
+  expect_true("each write_array row rejects",
+              stanli_wa_row(model, &q, row.data()) != 0);
+  stanli_model_free(model);
+}
+
+// A write_array statement that neither the graph nor a StanLIR region can
+// hold refuses the model under every option: write_array has no
+// interpreter.
+void expect_write_array_refused(const char* fixture, const char* reason) {
+  const std::string mir = slurp(fixture);
+  const std::string tag(fixture);
+  char err[8192]{};
+  stanli_model* model =
+      stanli_model_new_with_opts(mir.c_str(), "{}", nullptr, err, sizeof err);
+  const std::string error(err);
+  expect_true(tag + " refused by default", model == nullptr);
+  if (model != nullptr) stanli_model_free(model);
   expect_true(
-      "probe failure error points at the issue tracker: " + error,
-      error.find("github.com/seantalts/stanli/issues") != std::string::npos);
+      tag + " error carries the reason: " + error,
+      error.find("write_array cannot be compiled") != std::string::npos &&
+          error.find(reason) != std::string::npos);
 }
 
 // Null options build with seed 1; only the same construction seed reproduces
@@ -2064,8 +2106,10 @@ void test_reduce_sum_threads() {
   }
   expect_true("threaded ABI reduction construction", parallel != nullptr);
   if (serial && parallel) {
-    expect_true("ABI serial reduction count",
-                stanli_reduce_sum_count(serial) == 0);
+    // The partition does not depend on threads_per_chain, so a one-thread
+    // model retains the same reduction and runs its chunks in order.
+    expect_true("ABI one-thread model retains the reduction",
+                stanli_reduce_sum_count(serial) == 1);
     expect_true("ABI retained native reduction",
                 stanli_reduce_sum_count(parallel) == 1);
     expect_true("ABI accepted reduction has no refusal",
@@ -2076,8 +2120,8 @@ void test_reduce_sum_threads() {
                 stanli_grad(serial, &q, &slp, &sg) == 0);
     expect_true("ABI threaded gradient succeeds",
                 stanli_grad(parallel, &q, &plp, &pg) == 0);
-    expect_near("ABI reduction density", plp, slp);
-    expect_near("ABI reduction gradient", pg, sg);
+    expect_true("ABI reduction density does not depend on threads", plp == slp);
+    expect_true("ABI reduction gradient does not depend on threads", pg == sg);
     expect_near("ABI reduction analytic gradient", pg, 50000 - 100001 * q);
     stanli_sample_opts opts;
     stanli_sample_opts_init(&opts);
@@ -3580,38 +3624,29 @@ void test_bridgestan_constrain_skips_blocks() {
       "skip_blocks.stan");
   expect_true("skip-blocks model compiles: " + c.error, c.ok);
   if (!c.ok) return;
-  for (bool interpreted : {false, true}) {
-    if (interpreted && !debug_switches_available()) continue;
-    if (interpreted) test_setenv("STANLI_WA_FORCE_INTERP", "1");
-    char message[256] = "";
-    char* payload = stanli_bridgestan_data(nullptr, c.mir.c_str(), "skip",
-                                           message, sizeof message);
-    char* err = nullptr;
-    bs_model* m = payload ? bs_model_construct(payload, 1, &err) : nullptr;
-    stanli_string_free(payload);
-    if (interpreted) test_unsetenv("STANLI_WA_FORCE_INTERP");
-    expect_true(std::string("skip-blocks model constructs: ") + message +
-                    (err ? err : ""),
-                m != nullptr);
+  char message[256] = "";
+  char* payload = stanli_bridgestan_data(nullptr, c.mir.c_str(), "skip",
+                                         message, sizeof message);
+  char* err = nullptr;
+  bs_model* m = payload ? bs_model_construct(payload, 1, &err) : nullptr;
+  stanli_string_free(payload);
+  expect_true(std::string("skip-blocks model constructs: ") + message +
+                  (err ? err : ""),
+              m != nullptr);
+  bs_free_error_msg(err);
+  err = nullptr;
+  if (m == nullptr) return;
+  for (double mu : {1.0, 0.5}) {
+    double theta = 0;
+    const int rc =
+        bs_param_constrain(m, false, false, &mu, &theta, nullptr, &err);
+    expect_true("constrain without tp or gq at mu = " + std::to_string(mu) +
+                    ": " + (err ? err : ""),
+                rc == 0 && theta == mu);
     bs_free_error_msg(err);
     err = nullptr;
-    if (m == nullptr) continue;
-    const std::string tag = interpreted ? " (interpreter)" : " (graph)";
-    // The interpreter reads the parameters from the log_prob graph, so it
-    // still runs the model block.
-    for (double mu : {1.0, 0.5}) {
-      if (interpreted && mu == 0.5) continue;
-      double theta = 0;
-      const int rc =
-          bs_param_constrain(m, false, false, &mu, &theta, nullptr, &err);
-      expect_true("constrain without tp or gq at mu = " + std::to_string(mu) +
-                      tag + ": " + (err ? err : ""),
-                  rc == 0 && theta == mu);
-      bs_free_error_msg(err);
-      err = nullptr;
-    }
-    bs_model_destruct(m);
   }
+  bs_model_destruct(m);
 }
 
 // An array of tuples as parameters, nested and constrained. The names, the
@@ -4262,9 +4297,10 @@ void test_branch_sized_locals() {
     stanli_model_free(m);
   }
 
-  // The read at the top of the loop is compiled for the empty v of the
-  // first trip, and the statement after it gives v three elements for the
-  // later trips. CmdStan gives lp 4.375 at mu = 0.5; stanli reports v.
+  // The statement after the read at the top of the loop gives v three
+  // elements, so stanli compiles v with three elements and the first trip
+  // reads it unassigned. CmdStan gives lp 4.375 at mu = 0.5; stanli
+  // reports v.
   stanli_model* m = from_stan(
       "parameters { real mu; }\n"
       "model {\n  vector[0] v;\n  real acc = 0;\n  real k = 0;\n"
@@ -4277,8 +4313,7 @@ void test_branch_sized_locals() {
   const int rc = stanli_grad_err(m, &mu, &lp, &grad, err, sizeof err);
   expect_true(std::string("a loop that sizes v after reading it: ") + err,
               rc == STANLI_EVAL_FAILED &&
-                  std::string(err).find(
-                      ": v was assigned on an earlier trip of a loop") !=
+                  std::string(err).find(": v was not assigned on this path") !=
                       std::string::npos);
   stanli_model_free(m);
 
@@ -4484,9 +4519,9 @@ void test_models_on_separate_threads() {
 // Under STAN_THREADS each thread has its own autodiff stack, and a thread
 // that a binding starts has none. lkj_corr_cholesky uses the stack even in a
 // double evaluation, so the bound on b needs it to unconstrain an init. The
-// oversized local sends write_array to the interpreter, and construction
-// then evaluates the model to probe it. Each call runs on a new thread of its
-// own and must match the main thread.
+// oversized local makes write_array lower that branch as one large StanLIR
+// region. Each call runs on a new thread of its own and must match the main
+// thread.
 void test_evaluation_on_new_threads() {
   if (!stanli_has_embedded_stanc()) return;
   const char* code = R"(
@@ -4753,6 +4788,8 @@ void test_output_columns() {
 }
 
 int main() {
+  if (!embedded_stanc_matches_build() || !thread_safety_matches_build())
+    return 1;
   test_output_columns();
   test_single_chain_arguments();
   test_models_on_separate_threads();
@@ -4780,11 +4817,12 @@ int main() {
   test_transformed_data_seed();
   expect_interpreter_policy("tests/fixtures/wanames.mir", nullptr);
   expect_interpreter_policy("tests/fixtures/wa_literal_write.mir", nullptr);
-  expect_interpreter_policy("tests/fixtures/interp_fallback_region.mir",
-                            "oversized shape");
-  expect_interpreter_policy("tests/fixtures/interp_fallback_ode.mir",
-                            "the ODE right-hand side rhs");
-  test_interpreter_probe_failure();
+  expect_write_array_refused("tests/fixtures/interp_fallback_region.mir",
+                             "csr_extract_w: the number of nonzero entries");
+  expect_callback_refused("tests/fixtures/interp_fallback_ode.mir",
+                          "the ODE right-hand side rhs",
+                          "csr_extract_w: the number of nonzero entries");
+  test_rejecting_write_array_loads();
   expect_unconstrain_inits_round_trip();
   expect_init_shapes_follow_cmdstan();
   expect_scalar_init_for_length_one();

@@ -4,4 +4,4 @@ model {
 }
 
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: COMPILE_FAIL eigenvalues_sym: needs a square matrix
+// STANLI-LIT-EXPECT: COMPILE_FAIL log_prob cannot be compiled: eigenvalues_sym: needs a square matrix

@@ -4,8 +4,10 @@
 // Shape dispatch is runtime: len==1 broadcasts.
 #include <stanli/builtin_registry.hpp>
 #include <stanli/extrema_grouping.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
 
 #include <stan/math/prim.hpp>
@@ -360,7 +362,8 @@ void dot_fwd(KernelCtx& ctx) {
     ctx.out.data[0] = sum;
     return;
   }
-  ctx.out.data[0] = (in_a(ctx, 0) * in_a(ctx, 1)).sum();
+  ctx.out.data[0] =
+      ir::dot_value(ctx.in[0].data, ctx.in[1].data, ctx.in[0].len, ctx.variant);
 }
 void dot_bwd(KernelCtx& ctx) {
   if (ctx.variant == 1) {
@@ -383,7 +386,7 @@ void dot_bwd(KernelCtx& ctx) {
 // backward accumulates both terms, the same convention OP_DOT's dot_self
 // call relies on.
 // Variant kGroupDotAsDot reduces each contiguous group with OP_DOT's own
-// expression, so a re-rolled run of scalar dots keeps their values.
+// expression, so a vectorized run of scalar dots keeps their values.
 void group_dot_fwd(KernelCtx& ctx) {
   const int64_t groups = ctx.idata[0], width = ctx.idata[1];
   const int64_t gs = ctx.idata[2], cs = ctx.idata[3];
@@ -529,7 +532,18 @@ void ordering_bwd(KernelCtx&) {}
 
 // Eigen's packet log, a ulp off libm on some arguments. The matching packet
 // exp is NOT taken: it puts kronecker_gp over its reference gate.
-void logv_fwd(KernelCtx& ctx) { out_a(ctx) = in_a(ctx, 0).log(); }
+// Variant kPacketUnaryVariant: one packet run per Eigen object of idata[0]
+// elements (packet_unary.hpp). Variant 0 keeps the whole input as one run.
+void logv_fwd(KernelCtx& ctx) {
+  if (ctx.variant == kPacketUnaryVariant) {
+    const int64_t unit = ctx.n_idata > 0 ? ctx.idata[0] : ctx.out.len;
+    for (int64_t at = 0; at < ctx.out.len; at += unit)
+      packet_log(ctx.in[0].data + at, ctx.out.data + at,
+                 std::min(unit, ctx.out.len - at));
+    return;
+  }
+  out_a(ctx) = in_a(ctx, 0).log();
+}
 void logv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   if (ctx.out.len == 1)
@@ -821,7 +835,7 @@ bool unary_list_micro(const KernelCtx& ctx, std::vector<BwdMicro>& out) {
 
 // Generated from STANLI_SCALAR_UNARY_LIST (optable.hpp): the value in the
 // forward, the ordered delta and its pullback topology in the backward.
-// Shape-preserving and elementwise, so a re-rolled vector arrives here as one
+// Shape-preserving and elementwise, so a vectorized loop arrives here as one
 // op. Skipping disconnected pullbacks is observably different from 0*dout for
 // non-finite upstream adjoints.
 #define STANLI_DEFINE_UNARY(code, name, VAL, DELTA, TOPOLOGY)                \
@@ -973,5 +987,17 @@ void register_eltwise_kernels() {
   register_kernel(OP_REP_VEC_DYNAMIC,
                   Kernel{repv_dynamic_fwd, repv_dynamic_bwd, nullptr});
 }
+
+namespace ir {
+
+double dot_value(const double* a, const double* b, int64_t n,
+                 uint32_t variant) noexcept {
+  if (variant == kDotEigen)
+    return Eigen::Map<const Eigen::VectorXd>(a, n).dot(
+        Eigen::Map<const Eigen::VectorXd>(b, n));
+  return (CMapA(a, n) * CMapA(b, n)).sum();
+}
+
+}  // namespace ir
 
 }  // namespace stanli

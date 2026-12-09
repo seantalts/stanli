@@ -1,4 +1,4 @@
-// Affine change of variables for an existing model graph (experimental).
+// Affine change of variables for an existing model (experimental).
 //
 // With q the original unconstrained vector, a point q_hat, and a sparse lower
 // triangular L with fill-reducing permutation P, the whitened model has
@@ -14,7 +14,7 @@
 #ifndef STANLI_WHITEN_HPP
 #define STANLI_WHITEN_HPP
 
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -62,13 +62,11 @@ std::shared_ptr<const WhitenSpec> make_whiten_spec(
     const int64_t* row_idx, const double* values, int64_t nnz, int64_t k,
     const double* c, const double* b, const double* w);
 
-// The graph of the model over z. Slot indices of the input are preserved and
-// the former parameter slots become written values, so the result binds over
-// the same shared data as the input (see Executor's data-source constructor).
-// Throws std::invalid_argument when the parameter count is not spec.n.
-Graph whiten_graph(const Graph& inner, std::shared_ptr<const WhitenSpec> spec);
-
-void register_whiten_kernel();
+// The model over z: the same program, whose executor maps z to q before
+// each evaluation and the gradient back to z after it. Throws
+// std::invalid_argument when the parameter count is not spec.n.
+ModelProgram whiten_program(const ModelProgram& inner,
+                            std::shared_ptr<const WhitenSpec> spec);
 
 }  // namespace stanli
 

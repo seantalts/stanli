@@ -188,7 +188,7 @@ endif()
 # through the environment. The tests that use them carry the debug_switches
 # label (STANLI_DEBUG_SWITCH_TESTS below). In an OFF build a case that needs a
 # switch skips itself (tests/env_helpers.hpp), and a test whose every case
-# needs one is disabled (STANLI_DEBUG_SWITCH_ONLY_TESTS); tools/dev_setup.sh
+# needs one is built but not registered with CTest; tools/dev_setup.sh
 # configures ON. STANLI_NO_INTERPRETER, STANLI_ISA and
 # STANLI_NO_FUSED_DENSITY are not developer switches.
 option(STANLI_DEBUG_SWITCHES
@@ -197,7 +197,6 @@ if(NOT STANLI_DEBUG_SWITCHES)
   target_compile_definitions(stanmath INTERFACE STANLI_NO_DEBUG_SWITCHES=1)
 endif()
 set(STANLI_DEBUG_SWITCH_TESTS)
-set(STANLI_DEBUG_SWITCH_ONLY_TESTS)
 
 # Chains in threads. stan-math's autodiff stack is a plain static unless
 # STAN_THREADS is defined, in which case it is thread_local (__thread on
@@ -321,6 +320,191 @@ if(EMSCRIPTEN AND STANLI_WASM_SIDE)
   add_compile_definitions(SUNDIALS_STATIC_DEFINE)
 endif()
 
+# The Cranelift JIT (rust/stanli_jit, StanLIR milestone 0B): a Rust static
+# library behind the runtime's C ABI (rust/stanli_jit/include/stanli_jit.h, a
+# copy of runtime/include/stanli/stanli_jit.h, and stanli_jit_exec.h). The
+# browser builds have no JIT. On macOS and Linux it defaults to ON when cargo
+# and rustc are on the PATH and to OFF otherwise; on Windows it is opt-in. An
+# explicit -DSTANLI_ENABLE_JIT=ON without them is an error rather than a
+# silently different binary.
+set(_stanli_jit_possible ON)
+if(EMSCRIPTEN OR STANLI_WASM_SIDE)
+  set(_stanli_jit_possible OFF)
+endif()
+if(_stanli_jit_possible)
+  find_program(STANLI_CARGO cargo)
+  find_program(STANLI_RUSTC rustc)
+endif()
+set(_stanli_jit_default OFF)
+if(_stanli_jit_possible AND STANLI_CARGO AND STANLI_RUSTC AND NOT WIN32)
+  set(_stanli_jit_default ON)
+endif()
+# Windows is opt-in until it has been built and tested: a runner's cargo
+# usually targets MSVC rather than MinGW, and the prelink step below needs
+# relocatable linking, which lld does not offer for COFF.
+set(_stanli_jit_why "cargo/rustc not found; install Rust to build the Cranelift JIT")
+if(WIN32 AND STANLI_CARGO AND STANLI_RUSTC)
+  set(_stanli_jit_why "not yet supported on Windows by default; pass -DSTANLI_ENABLE_JIT=ON to try it")
+endif()
+# A value that this file chose (rather than the user) is re-derived on every
+# configure, so installing or removing cargo later changes the default.
+if(DEFINED STANLI_ENABLE_JIT AND DEFINED _STANLI_ENABLE_JIT_AUTO
+   AND NOT STANLI_ENABLE_JIT STREQUAL _STANLI_ENABLE_JIT_AUTO)
+  unset(_STANLI_ENABLE_JIT_AUTO CACHE)  # the user changed it
+endif()
+if(NOT DEFINED STANLI_ENABLE_JIT OR DEFINED _STANLI_ENABLE_JIT_AUTO)
+  set(STANLI_ENABLE_JIT ${_stanli_jit_default} CACHE BOOL
+      "Build the Cranelift JIT (needs cargo and rustc)" FORCE)
+  set(_STANLI_ENABLE_JIT_AUTO ${_stanli_jit_default} CACHE INTERNAL "")
+  if(NOT _stanli_jit_default AND _stanli_jit_possible)
+    message(STATUS "STANLI_ENABLE_JIT: OFF (${_stanli_jit_why})")
+  endif()
+elseif(STANLI_ENABLE_JIT AND NOT _stanli_jit_possible)
+  message(WARNING "STANLI_ENABLE_JIT is not supported for Emscripten builds; "
+                  "turning it OFF")
+  set(STANLI_ENABLE_JIT OFF CACHE BOOL
+      "Build the Cranelift JIT (needs cargo and rustc)" FORCE)
+elseif(STANLI_ENABLE_JIT AND NOT (STANLI_CARGO AND STANLI_RUSTC))
+  message(FATAL_ERROR
+    "-DSTANLI_ENABLE_JIT=ON needs cargo and rustc, which were not found "
+    "(STANLI_CARGO=${STANLI_CARGO}, STANLI_RUSTC=${STANLI_RUSTC}). Install "
+    "Rust (https://rustup.rs) or configure with -DSTANLI_ENABLE_JIT=OFF.")
+endif()
+if(NOT _stanli_jit_possible)
+  set(STANLI_ENABLE_JIT OFF)
+endif()
+
+if(STANLI_ENABLE_JIT)
+  set(_stanli_jit_dir ${CMAKE_CURRENT_SOURCE_DIR}/rust/stanli_jit)
+  # Empty builds for the host. macOS cross builds pick the triple from
+  # CMAKE_OSX_ARCHITECTURES so the Rust objects match the C++ ones.
+  set(STANLI_RUST_TARGET "" CACHE STRING
+      "Rust target triple for the JIT crate (empty: the host)")
+  set(_stanli_rust_target "${STANLI_RUST_TARGET}")
+  list(LENGTH CMAKE_OSX_ARCHITECTURES _stanli_osx_arch_count)
+  if(_stanli_osx_arch_count GREATER 1)
+    message(FATAL_ERROR "STANLI_ENABLE_JIT does not support universal builds "
+                        "(CMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}); "
+                        "build each architecture separately")
+  endif()
+  if(NOT _stanli_rust_target AND APPLE)
+    if(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+      set(_stanli_rust_target x86_64-apple-darwin)
+    elseif(CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+      set(_stanli_rust_target aarch64-apple-darwin)
+    endif()
+  endif()
+  set(_stanli_jit_cargo_dir ${CMAKE_BINARY_DIR}/rust)
+  set(_stanli_jit_args build --release --locked
+      --manifest-path ${_stanli_jit_dir}/Cargo.toml
+      --target-dir ${_stanli_jit_cargo_dir})
+  if(_stanli_rust_target)
+    list(APPEND _stanli_jit_args --target ${_stanli_rust_target})
+    set(_stanli_jit_out ${_stanli_jit_cargo_dir}/${_stanli_rust_target}/release)
+  else()
+    set(_stanli_jit_out ${_stanli_jit_cargo_dir}/release)
+  endif()
+  set(_stanli_jit_lib
+      ${_stanli_jit_out}/${CMAKE_STATIC_LIBRARY_PREFIX}stanli_jit${CMAKE_STATIC_LIBRARY_SUFFIX})
+  # Without the deployment target, the Rust objects would claim a newer
+  # macOS than the C++ objects that they are linked with. Cargo's [env]
+  # passes it to rustc; a `cmake -E env` wrapper would also work, but it
+  # closes make's jobserver descriptors before cargo starts.
+  set(_stanli_jit_config)
+  if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(_stanli_jit_config --config
+        "env.MACOSX_DEPLOYMENT_TARGET=\"${CMAKE_OSX_DEPLOYMENT_TARGET}\"")
+  endif()
+  # Let cargo share make's job slots (CMake 3.28+).
+  set(_stanli_jit_jobserver)
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
+    set(_stanli_jit_jobserver JOB_SERVER_AWARE TRUE)
+  endif()
+  # Prelink the Rust archive into one object in which only the nine
+  # stanli_jit_* entry points of stanli_jit.h and stanli_jit_exec.h stay
+  # global. Rust's archive carries its own copies of C
+  # runtime helpers (compiler_builtins: __muldc3, __divdc3, ...). Linked
+  # as-is, it comes before compiler-rt/libgcc on the link line, so the C++
+  # runtime's complex arithmetic would silently switch to Rust's helpers.
+  # Measured on macOS arm64: without this step libstanli.dylib defined
+  # Rust's ___muldc3 in place of libSystem's.
+  set(_stanli_jit_api compile code_free version available exec_install
+      exec_run exec_entry exec_current exec_free)
+  set(_stanli_jit_object ${_stanli_jit_out}/stanli_jit_prelinked.o)
+  set(_stanli_jit_final ${_stanli_jit_cargo_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}stanli_jit_prelinked${CMAKE_STATIC_LIBRARY_SUFFIX})
+  set(_stanli_jit_prelink ${CMAKE_C_COMPILER} -r -nostdlib)
+  if(APPLE)
+    set(_stanli_jit_exports ${_stanli_jit_cargo_dir}/stanli_jit_exports.txt)
+    set(_stanli_jit_list "")
+    foreach(_f IN LISTS _stanli_jit_api)
+      string(APPEND _stanli_jit_list "_stanli_jit_${_f}\n")
+      list(APPEND _stanli_jit_prelink "-Wl,-u,_stanli_jit_${_f}")
+    endforeach()
+    file(WRITE ${_stanli_jit_exports} "${_stanli_jit_list}")
+    if(CMAKE_OSX_ARCHITECTURES)
+      list(APPEND _stanli_jit_prelink -arch ${CMAKE_OSX_ARCHITECTURES})
+    endif()
+    if(CMAKE_OSX_DEPLOYMENT_TARGET)
+      # Otherwise the driver stamps the object with the build machine's OS.
+      list(APPEND _stanli_jit_prelink
+           -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET})
+    endif()
+    # ld64 -r makes the symbols missing from the list static.
+    list(APPEND _stanli_jit_prelink
+         -Wl,-exported_symbols_list,${_stanli_jit_exports}
+         -o ${_stanli_jit_object} ${_stanli_jit_lib})
+    set(_stanli_jit_localize)
+  else()
+    foreach(_f IN LISTS _stanli_jit_api)
+      list(APPEND _stanli_jit_prelink "-Wl,-u,stanli_jit_${_f}")
+    endforeach()
+    list(APPEND _stanli_jit_prelink -o ${_stanli_jit_object} ${_stanli_jit_lib})
+    if(NOT CMAKE_OBJCOPY)
+      message(FATAL_ERROR "STANLI_ENABLE_JIT needs objcopy (CMAKE_OBJCOPY)")
+    endif()
+    set(_stanli_jit_keep)
+    foreach(_f IN LISTS _stanli_jit_api)
+      list(APPEND _stanli_jit_keep "--keep-global-symbol=stanli_jit_${_f}")
+    endforeach()
+    set(_stanli_jit_localize COMMAND ${CMAKE_OBJCOPY} ${_stanli_jit_keep}
+        ${_stanli_jit_object})
+  endif()
+  file(GLOB _stanli_jit_sources CONFIGURE_DEPENDS ${_stanli_jit_dir}/src/*.rs)
+  add_custom_command(
+    OUTPUT ${_stanli_jit_final}
+    COMMAND ${STANLI_CARGO} ${_stanli_jit_config} ${_stanli_jit_args}
+    COMMAND ${_stanli_jit_prelink}
+    ${_stanli_jit_localize}
+    COMMAND ${CMAKE_COMMAND} -E rm -f ${_stanli_jit_final}
+    COMMAND ${CMAKE_AR} qc ${_stanli_jit_final} ${_stanli_jit_object}
+    COMMAND ${CMAKE_RANLIB} ${_stanli_jit_final}
+    DEPENDS ${_stanli_jit_sources} ${_stanli_jit_dir}/Cargo.toml
+            ${_stanli_jit_dir}/Cargo.lock
+    COMMENT "Building the Cranelift JIT (rust/stanli_jit) with cargo"
+    ${_stanli_jit_jobserver}
+    VERBATIM)
+  add_custom_target(stanli_jit_cargo DEPENDS ${_stanli_jit_final})
+  add_library(stanli_jit STATIC IMPORTED GLOBAL)
+  # The native libraries that the prelinked object still needs. macOS needs
+  # only libSystem, which every link has; cargo's native-static-libs list
+  # adds iconv, which the prelinked object does not reference. Linux
+  # unwinding comes from the C++ runtime's libgcc_eh, which stanli_shared
+  # already links statically.
+  if(APPLE)
+    set(_stanli_jit_native)
+  elseif(WIN32)
+    set(_stanli_jit_native ws2_32 userenv bcrypt ntdll)
+  else()
+    set(_stanli_jit_native dl pthread m)
+  endif()
+  set_target_properties(stanli_jit PROPERTIES
+    IMPORTED_LOCATION ${_stanli_jit_final}
+    INTERFACE_INCLUDE_DIRECTORIES ${_stanli_jit_dir}/include
+    INTERFACE_LINK_LIBRARIES "${_stanli_jit_native}")
+  add_dependencies(stanli_jit stanli_jit_cargo)
+  message(STATUS "STANLI_ENABLE_JIT: ON (${STANLI_CARGO})")
+endif()
+
 # The distributable shared library: C ABI + all kernels, TBB stubbed
 # (single-threaded until the payload ships real TBB).
 # SUNDIALS (CVODES) for the ODE integrators: the same translation units
@@ -381,13 +565,15 @@ set_source_files_properties(runtime/src/build_id.cpp PROPERTIES
 # used to make a clean native build do the expensive half of its work twice.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/execution_report.cpp
-  runtime/src/executor.cpp
+  runtime/src/kernel_registry.cpp
+  runtime/src/stanlir_model_runner.cpp
   runtime/kernels/elementwise.cpp
   runtime/kernels/densities.cpp
   runtime/kernels/density_fused.cpp
   runtime/kernels/densities_common.cpp
   runtime/kernels/densities_lpmf.cpp
   runtime/kernels/densities_glm.cpp
+  runtime/kernels/fused_glm_gather.cpp
   runtime/kernels/densities_common_b.cpp
   runtime/kernels/densities_rest.cpp
   runtime/kernels/densities_rest_b.cpp
@@ -407,30 +593,17 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/ode.cpp
   runtime/kernels/dae.cpp
   runtime/kernels/ode_adjoint.cpp
-  runtime/src/ode_prog.cpp
-  runtime/src/mir_prog.cpp
-  runtime/src/mir_prog_fold.cpp
-  runtime/src/mir_prog_index.cpp
-  runtime/src/mir_prog_expr.cpp
-  runtime/src/mir_prog_call.cpp
-  runtime/src/mir_prog_stmt.cpp
   runtime/src/higher_order_eval.cpp
-  runtime/src/program.cpp
+  runtime/src/callback_compile.cpp
   runtime/src/program_transform.cpp
   runtime/kernels/constrain.cpp
   runtime/kernels/eltwise_expr.cpp
   runtime/kernels/mixture.cpp
   runtime/kernels/message.cpp
   runtime/kernels/rng.cpp
-  runtime/kernels/island.cpp
-  runtime/kernels/region_map.cpp
-  runtime/kernels/region_map_lanes.cpp
-  runtime/src/island.cpp
-  runtime/src/adjoint.cpp
   runtime/src/builtin_registry.cpp
   runtime/src/density_registry.cpp
   runtime/src/function_registry.cpp
-  runtime/src/program_density.cpp
   runtime/src/nuts.cpp
   runtime/src/walnuts.cpp
   runtime/src/diagnose.cpp
@@ -444,41 +617,36 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/portable_mir_reader.cpp
   runtime/src/mir_tuples.cpp
   runtime/src/lower.cpp
-  runtime/src/lower_expr.cpp
-  runtime/src/lower_stmt.cpp
-  runtime/src/lower_region_map.cpp
-  runtime/src/lower_structured_loop.cpp
-  runtime/src/lower_funapp.cpp
-  runtime/src/lower_higher_order.cpp
-  runtime/src/structured_loop.cpp
+  runtime/src/lower_direct.cpp
+  runtime/src/lower_host.cpp
+  runtime/src/lower_solver_hooks.cpp
   runtime/src/whiten.cpp
   runtime/src/sparse_factor.cpp
   runtime/src/laplace.cpp
   runtime/src/reduce_sum.cpp
+  runtime/src/stanlir_parfor.cpp
   runtime/src/blas_threads.cpp
   runtime/src/dense_blas.cpp
   runtime/src/init_interp.cpp
   runtime/src/unconstrain.cpp
-  runtime/src/wa_interp.cpp
+  runtime/src/rng_draw.cpp
+  runtime/src/stanlir_ad.cpp
+  runtime/src/stanlir_interp.cpp
+  runtime/src/stanlir_passes.cpp
+  runtime/src/stanlir_lower_mir.cpp
+  runtime/src/stanlir_runner.cpp
+  runtime/src/stanlir_jit_runner.cpp
   runtime/src/message_sink.cpp
   runtime/src/executor_pool.cpp
-  runtime/src/reroll.cpp
-  runtime/src/inplace.cpp
-  runtime/src/constfold.cpp
-  runtime/src/cse.cpp
-  runtime/src/eigen_share.cpp
-  runtime/src/gp_cov_fusion.cpp
-  runtime/src/target_sums.cpp
-  runtime/src/graph_print.cpp
-  runtime/src/partition.cpp
+  runtime/src/stanlir_fuse_glm.cpp
+  runtime/src/stanlir_reroll.cpp
   runtime/src/data.cpp
   runtime/src/data_var_context.cpp
-  runtime/src/forward_binding.cpp
   # Fast-mode observation collapse. Last, so that adding to it does not move
   # the code the default path runs.
-  runtime/src/collapse.cpp
   runtime/src/collapse_linear.cpp
-  runtime/kernels/collapse_kernels.cpp)
+  runtime/kernels/collapse_kernels.cpp
+  runtime/src/stanlir_collapse.cpp)
 
 if(NOT EMSCRIPTEN)
   list(APPEND STANLI_RUNTIME_SOURCES runtime/src/bridgestan_abi.cpp)
@@ -487,6 +655,13 @@ endif()
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
+if(STANLI_ENABLE_JIT)
+  # stanlir_jit_runner.cpp calls the crate under STANLI_HAS_JIT and includes
+  # stanli_jit_exec.h. Every library built from these objects links
+  # stanli_jit below.
+  target_link_libraries(stanli_runtime_objects PRIVATE stanli_jit)
+  target_compile_definitions(stanli_runtime_objects PRIVATE STANLI_HAS_JIT=1)
+endif()
 if(NOT EMSCRIPTEN)
   # Preserve Threads::Threads' compile requirements (notably -pthread on
   # Linux) now that these sources are compiled outside their final targets.
@@ -620,6 +795,27 @@ elseif(UNIX)
   target_link_options(stanli_shared PRIVATE
     -static-libstdc++ -static-libgcc)
 endif()
+if(STANLI_ENABLE_JIT)
+  # The archive holds one prelinked object in which every Rust and Cranelift
+  # symbol is already local. Its seven stanli_jit_* entry points, which
+  # stanlir_jit_runner.cpp calls, match the stanli_* export pattern, so the
+  # link hides them: ld64 loads the archive with -load_hidden, and ELF
+  # linkers drop its symbols from the exports with --exclude-libs.
+  if(APPLE)
+    add_dependencies(stanli_shared stanli_jit_cargo)
+    target_link_options(stanli_shared PRIVATE
+      "LINKER:-load_hidden,$<TARGET_FILE:stanli_jit>")
+    set_property(TARGET stanli_shared APPEND PROPERTY LINK_DEPENDS
+      $<TARGET_FILE:stanli_jit>)
+  else()
+    target_link_libraries(stanli_shared PRIVATE stanli_jit)
+    if(NOT WIN32)
+      target_link_options(stanli_shared PRIVATE
+        "LINKER:--exclude-libs,$<TARGET_FILE_NAME:stanli_jit>")
+    endif()
+  endif()
+  target_compile_definitions(stanli_shared PRIVATE STANLI_HAS_JIT=1)
+endif()
 
 # In-process stanc3: link the OCaml-compiled embed object
 # (tools/stanc_embed/build.sh produces deps/stanc3/embed/<key>/stanc_embed.o,
@@ -733,6 +929,13 @@ if(NOT EMSCRIPTEN)
   target_compile_definitions(stanli PUBLIC BRIDGESTAN_EXPORT=1)
 endif()
 target_link_libraries(stanli PUBLIC stanmath sundials)
+if(STANLI_ENABLE_JIT)
+  # PRIVATE: consumers get the archive on their link line (CMake carries a
+  # static library's private links as link-only), but not its include path
+  # or the definition, so toggling the JIT does not recompile every test.
+  target_link_libraries(stanli PRIVATE stanli_jit)
+  target_compile_definitions(stanli PRIVATE STANLI_HAS_JIT=1)
+endif()
 if(NOT EMSCRIPTEN)
   # ${CMAKE_DL_LIBS}: the embedded OCaml runtime uses dlopen. Not under
   # Emscripten, whose libc already carries it.
@@ -776,6 +979,9 @@ if(STANLI_SHARED_TEST_RUNTIME AND NOT STANLI_SANITIZE AND
   if(APPLE)
     target_link_options(stanli_test_runtime PRIVATE
                         -Wl,-undefined,dynamic_lookup)
+  endif()
+  if(STANLI_ENABLE_JIT)
+    target_link_libraries(stanli_test_runtime PRIVATE stanli_jit)
   endif()
   set(STANLI_TEST_RUNTIME_TARGET stanli_test_runtime)
 endif()
@@ -966,8 +1172,10 @@ endif()
 # Single-threaded tests stub the one TBB symbol stan-math's rev core needs.
 # OPTIMIZED is for a test whose own code dominates its run time: it builds at
 # -O2 without the shared PCH, which costs a little compile time.
+# DEBUG_SWITCHES_ONLY: every case of the test sets a developer switch, so a
+# build without the switches compiles it but does not register it.
 function(stanli_add_test NAME)
-  cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED" "" "ARGS")
+  cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED;DEBUG_SWITCHES_ONLY" "" "ARGS")
   add_executable(${NAME} tests/${NAME}.cpp
     $<TARGET_OBJECTS:stanli_tbb_stub>)
   add_dependencies(${NAME} stanli_mir_fixtures)
@@ -989,6 +1197,9 @@ function(stanli_add_test NAME)
       VERBATIM)
   endif()
   # Tests run from the repo root so fixture paths are stable.
+  if(_test_DEBUG_SWITCHES_ONLY AND NOT STANLI_DEBUG_SWITCHES)
+    return()
+  endif()
   add_test(NAME ${NAME} COMMAND ${NAME} ${_test_ARGS}
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endfunction()
@@ -1151,24 +1362,36 @@ add_test(NAME test_check_external_compiler
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_external_compiler.cmake)
 file(GLOB STANLI_COGMOD_SOURCES
      "${CMAKE_CURRENT_SOURCE_DIR}/tests/cogmod/cm_*.stan")
-foreach(_stanli_cogmod_source IN LISTS STANLI_COGMOD_SOURCES)
-  get_filename_component(_stanli_cogmod "${_stanli_cogmod_source}" NAME_WE)
-  add_test(NAME test_cross_path_${_stanli_cogmod}
-           COMMAND stanli_check tests/cogmod/${_stanli_cogmod}.stan
-                   tests/cogmod/${_stanli_cogmod}.json --cross
-                   --cross-points 13
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_cross_path_${_stanli_cogmod} PROPERTIES
-    PASS_REGULAR_EXPRESSION "CROSS OK "
-    FAIL_REGULAR_EXPRESSION "CROSS (FAIL|SKIP)")
-  list(APPEND STANLI_DEBUG_SWITCH_TESTS test_cross_path_${_stanli_cogmod})
-  list(APPEND STANLI_DEBUG_SWITCH_ONLY_TESTS test_cross_path_${_stanli_cogmod})
-endforeach()
+# The cross-path matrix forces each engine through developer switches, so it
+# is registered only in a build that reads them.
+if(STANLI_DEBUG_SWITCHES)
+  foreach(_stanli_cogmod_source IN LISTS STANLI_COGMOD_SOURCES)
+    get_filename_component(_stanli_cogmod "${_stanli_cogmod_source}" NAME_WE)
+    add_test(NAME test_cross_path_${_stanli_cogmod}
+             COMMAND stanli_check tests/cogmod/${_stanli_cogmod}.stan
+                     tests/cogmod/${_stanli_cogmod}.json --cross
+                     --cross-points 13
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_cross_path_${_stanli_cogmod} PROPERTIES
+      PASS_REGULAR_EXPRESSION "CROSS OK "
+      FAIL_REGULAR_EXPRESSION "CROSS (FAIL|SKIP)")
+    list(APPEND STANLI_DEBUG_SWITCH_TESTS test_cross_path_${_stanli_cogmod})
+  endforeach()
+endif()
 add_executable(bench_grad tools/bench_grad.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
 add_executable(test_benchmark_timer tests/test_benchmark_timer.cpp)
 target_compile_options(test_benchmark_timer PRIVATE -ffp-contract=off)
 add_test(NAME test_benchmark_timer COMMAND test_benchmark_timer)
+if(STANLI_ENABLE_JIT)
+  # Self-contained: the JIT crate's C ABI only, no Stan runtime. No FP
+  # contraction, so the scalar GLM reference rounds like the JIT, which never
+  # fuses a multiply-add.
+  add_executable(test_stanli_jit tests/test_stanli_jit.cpp)
+  target_link_libraries(test_stanli_jit PRIVATE stanli_jit)
+  target_compile_options(test_stanli_jit PRIVATE -ffp-contract=off)
+  add_test(NAME test_stanli_jit COMMAND test_stanli_jit)
+endif()
 target_link_libraries(bench_grad PRIVATE stanli)
 add_dependencies(bench_grad stanli_mir_fixtures)
 add_executable(bench_mir_decode tools/bench_mir_decode.cpp
@@ -1204,22 +1427,6 @@ set_tests_properties(test_prep_profile PROPERTIES
   ENVIRONMENT "STANLI_PROFILE_PREP=1"
   PASS_REGULAR_EXPRESSION
     "stanli_prep graph=driver stage=total ns=[0-9]+")
-add_test(NAME test_prep_profile_reroll_dispositions
-         COMMAND bench_grad tests/fixtures/ar1.mir
-                 tests/fixtures/ar1.json --prep
-         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-set_tests_properties(test_prep_profile_reroll_dispositions PROPERTIES
-  ENVIRONMENT "STANLI_PROFILE_PREP=1"
-  PASS_REGULAR_EXPRESSION
-    "packed_rows=[0-9]+ term_density=[0-9]+ element_density=[0-9]+ term_widen=[0-9]+ element_store=[0-9]+")
-add_executable(bench_opcost tools/bench_opcost.cpp
-  $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_link_libraries(bench_opcost PRIVATE stanli)
-# Developer-only Executor metadata/clone evaluator. Fresh baseline/candidate
-# processes make its peak-RSS output comparable across layout changes.
-add_executable(bench_executor_clone EXCLUDE_FROM_ALL
-  tools/bench_executor_clone.cpp tests/tbb_stub.cpp)
-target_link_libraries(bench_executor_clone PRIVATE stanli)
 # Crossover sweep behind the thresholds of the accelerated dense kernels.
 add_executable(bench_dense_blas EXCLUDE_FROM_ALL
   tools/bench_dense_blas.cpp tests/tbb_stub.cpp)
@@ -1242,13 +1449,10 @@ if(APPLE)
   target_link_libraries(stress_blas_threads_new_lapack PRIVATE
     "-framework Accelerate")
 endif()
-add_test(NAME test_bench_opcost_smoke COMMAND bench_opcost --smoke)
-set_tests_properties(test_bench_opcost_smoke PROPERTIES
-  PASS_REGULAR_EXPRESSION "sink=")
-add_executable(dump_ops tools/dump_ops.cpp
+add_executable(execution_manifest tools/execution_manifest.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_link_libraries(dump_ops PRIVATE stanli)
-add_dependencies(dump_ops stanli_mir_fixtures)
+target_link_libraries(execution_manifest PRIVATE stanli)
+add_dependencies(execution_manifest stanli_mir_fixtures)
 if(NOT EMSCRIPTEN)
   add_test(NAME scalar_rng_reference
     COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus fixtures
@@ -1317,16 +1521,10 @@ if(NOT EMSCRIPTEN)
               --check $<TARGET_FILE:stanli_check> --model ${fixture}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endforeach()
-  foreach(engine auto register structured)
-    add_test(NAME hypergeometric_1f0_${engine}_reference
-      COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus fixtures
-              --check $<TARGET_FILE:stanli_check> --model hypergeometric_1f0
-      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  endforeach()
-  set_tests_properties(hypergeometric_1f0_register_reference PROPERTIES
-    ENVIRONMENT "STANLI_STRUCTURED_LOOPS=0")
-  set_tests_properties(hypergeometric_1f0_structured_reference PROPERTIES
-    ENVIRONMENT "STANLI_BOUNDED_SPECIALIZATION=0")
+  add_test(NAME hypergeometric_1f0_reference
+    COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus fixtures
+            --check $<TARGET_FILE:stanli_check> --model hypergeometric_1f0
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME rng_udf_effect_reference
     COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus fixtures
             --check $<TARGET_FILE:stanli_check> --model gq_rng_udf_effect
@@ -1350,19 +1548,10 @@ if(NOT EMSCRIPTEN)
       COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus fixtures
               --check $<TARGET_FILE:stanli_check> --model ${exit_fixture}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    if(exit_fixture MATCHES "^structured_callback_")
-      set_tests_properties(${exit_fixture}_reference PROPERTIES
-        ENVIRONMENT "STANLI_STRUCTURED_LOOPS=force")
-      list(APPEND STANLI_DEBUG_SWITCH_TESTS ${exit_fixture}_reference)
-    endif()
   endforeach()
   add_test(NAME callback_geometry
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_callback_geometry.py
-            $<TARGET_FILE:stanli_check> $<TARGET_FILE:dump_ops>
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME dump_ops_loops
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dump_ops_loops.py
-            $<TARGET_FILE:dump_ops>
+            $<TARGET_FILE:stanli_check> $<TARGET_FILE:execution_manifest>
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # Native hosts initialize the sanitizer runtime before the C ABI library;
   # an ordinary Python interpreter cannot load that library with ctypes.
@@ -1371,12 +1560,9 @@ if(NOT EMSCRIPTEN)
   add_dependencies(capi_execution_report stanli_mir_fixtures)
   add_test(NAME execution_report_cli
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_execution_report_cli.py
-            $<TARGET_FILE:dump_ops> $<TARGET_FILE:capi_execution_report>
+            $<TARGET_FILE:execution_manifest> $<TARGET_FILE:capi_execution_report>
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
-add_executable(dump_islands tools/dump_islands.cpp
-  $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_link_libraries(dump_islands PRIVATE stanli)
 add_executable(dump_function_specs tools/dump_function_specs.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
 target_link_libraries(dump_function_specs PRIVATE stanli)
@@ -1557,6 +1743,9 @@ add_dependencies(stanli_accelerate_model_mir stanli_check)
 stanli_add_test(test_dense_blas OPTIMIZED ARGS "${STANLI_ACCELERATE_MODEL_MIR}")
 add_dependencies(test_dense_blas stanli_accelerate_model_mir)
 list(APPEND STANLI_DEBUG_SWITCH_TESTS test_dense_blas)
+# Its STANLI_DISABLE_FUSED_GLM and STANLI_FUSED_GLM_DIAG cases skip
+# themselves without the switches; the rest runs in every build.
+list(APPEND STANLI_DEBUG_SWITCH_TESTS test_stanlir_fuse_glm)
 
 set(STANLI_TESTS
   test_execution_report test_json_writer test_rng
@@ -1567,21 +1756,20 @@ set(STANLI_TESTS
   test_model_adapter test_sampler_parity
   test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
   test_sum_accuracy
-  test_lower test_region_map test_copy_prop test_dynamic_index
+  test_lower test_dynamic_index
   test_lower_views
   test_native_matrix_pullbacks test_gp_cross
   test_dlm_obs
-  test_data test_e2e
-  test_reroll test_profile test_inplace test_pass_safety test_sampling
+  test_data test_e2e test_sampling
   test_ode_prog test_mir_program_conformance
   test_structured_checks
   test_mir_unary_fallback test_mir_binary_fallback test_mir_reduction_fallback
-  test_constfold test_collapse test_cse test_fast_math test_graph_print test_pass_dump
-  test_add_n_binding
+  test_fast_math test_pass_dump
   test_function_registry test_function_shape
-  test_partition
-  test_solve test_solve_forwards test_solve_reuse test_cross_path
-  test_write_array test_wa_parallel test_pool test_bridgestan test_mixture test_island
+  test_solve test_solve_forwards test_solve_reuse
+  test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
+  test_stanlir test_stanlir_passes test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_reroll
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_reduce_sum
@@ -1592,41 +1780,27 @@ set(STANLI_TESTS
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()
-# Large unrolled graphs need separate processes to release their allocations
-# before the next case. Serialize only these cases with each other, so a
-# parallel sanitizer run does not keep several large graphs live at once.
-stanli_add_test(test_structured_loop ARGS --without-large-loops)
+stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
+# These two hold values bit for bit to references computed in CmdStan's
+# order without FMA, which is the strict tier's contract; the default tier
+# contracts multiply-adds.
+set_tests_properties(test_adjoint test_odevariadic PROPERTIES
+                     ENVIRONMENT "STANLI_STRICT=1")
 stanli_add_test(test_micro)
-set(STANLI_STRUCTURED_LARGE_TESTS)
-foreach(_case recursion refused sized scratch)
-  set(_test test_structured_loop_large_${_case})
-  add_test(NAME ${_test} COMMAND test_structured_loop --large-loop-case ${_case}
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(${_test} PROPERTIES RESOURCE_LOCK structured_large_graph)
-  list(APPEND STANLI_STRUCTURED_LARGE_TESTS ${_test})
-endforeach()
-# The bounded output-loop path is shipped behavior and must also run in
-# builds that disable the developer switches used by the rest of this suite.
-add_test(NAME test_structured_loop_forward
-         COMMAND test_structured_loop --forward-without-history
-         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 if(STANLI_STAN_DENSITY_ORACLE)
   stanli_add_test(test_density_fused OPTIMIZED)
   # CI selects the tests of an oracle build by label (ctest -L).
   set_property(TEST test_density_fused APPEND PROPERTY LABELS stan_math_oracle)
 endif()
-# The parts of these two that check the environment switches themselves.
-foreach(_stanli_split test_wa_parallel test_pass_dump)
-  add_test(NAME ${_stanli_split}_switches COMMAND ${_stanli_split} --switches
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-endforeach()
+# The parts of these two that check the environment switches themselves,
+# which only a build that reads the switches can run.
+if(STANLI_DEBUG_SWITCHES)
+  foreach(_stanli_split test_wa_parallel test_pass_dump)
+    add_test(NAME ${_stanli_split}_switches COMMAND ${_stanli_split} --switches
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  endforeach()
+endif()
 set_tests_properties(test_ode_prog PROPERTIES TIMEOUT 180)
-target_link_libraries(test_region_map PRIVATE stanli_stanc_process)
-target_include_directories(test_region_map PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_dependencies(test_region_map stanli_check)
-target_compile_definitions(test_region_map PRIVATE
-  STANLI_TEST_STANLI_CHECK="$<TARGET_FILE:stanli_check>"
-  STANLI_TEST_O1_PASSES="${STANLI_FIXTURE_O1_PASSES}")
 
 # The C ABI lives only in the shared library. Test it through that shipped
 # boundary rather than compiling capi.cpp into the C++ unit-test library.
@@ -1641,55 +1815,81 @@ if(STANLI_FAST_TEST_TUS)
 endif()
 add_test(NAME test_capi COMMAND test_capi
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+# Its cases that run chains in threads need STAN_THREADS, which
+# STANLI_THREADS defines outside Emscripten, and it fails when the library
+# disagrees.
+if(STANLI_THREADS AND NOT EMSCRIPTEN)
+  target_compile_definitions(test_capi PRIVATE STANLI_TEST_EXPECT_THREAD_SAFE=1)
+else()
+  target_compile_definitions(test_capi PRIVATE STANLI_TEST_EXPECT_THREAD_SAFE=0)
+endif()
 
 # Parallel chains with dense linear algebra, through the shipped library.
-# getrusage and the thread count are POSIX-only. Without the accelerated
-# kernels (stanli_accelerated_kernels), test_blas_determinism and
-# test_blas_determinism_parallel_blas_plain run and the others skip.
+# getrusage and the thread count are POSIX-only. Every variant compiles Stan
+# source, so it needs the embedded compiler, and each one is registered only
+# in a build that has what it checks; the test fails when the library lacks
+# it. The accelerated kernels run with STANLI_ACCELERATE on macOS 15 or later
+# (Darwin 24), where tests/accelerated_kernels.hpp expects them. Without
+# them, test_blas_determinism and its _parallel_blas_plain variant run; with
+# them, its _parallel_blas variant and test_blas_chains_* run instead, the
+# latter only with threaded chains and their _parallel_* runs only with the
+# developer switch STANLI_PERFORMANCE_CORES.
+set(STANLI_TEST_ACCELERATED_KERNELS OFF)
+if(STANLI_ACCELERATE AND CMAKE_HOST_APPLE AND NOT CMAKE_CROSSCOMPILING AND
+   CMAKE_HOST_SYSTEM_VERSION VERSION_GREATER_EQUAL 24)
+  set(STANLI_TEST_ACCELERATED_KERNELS ON)
+endif()
 if(NOT WIN32)
   # The same gradient in many processes at once gives the same bits.
   add_executable(test_blas_determinism tests/test_blas_determinism.cpp)
   target_link_libraries(test_blas_determinism PRIVATE stanli_shared
                         Threads::Threads)
-  add_test(NAME test_blas_determinism COMMAND test_blas_determinism
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_blas_determinism PROPERTIES SKIP_RETURN_CODE 77)
-  add_test(NAME test_blas_determinism_parallel_blas
-           COMMAND test_blas_determinism --parallel-blas
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_blas_determinism_parallel_blas PROPERTIES
-                       SKIP_RETURN_CODE 77)
-  add_test(NAME test_blas_determinism_parallel_blas_plain
-           COMMAND test_blas_determinism --parallel-blas-plain
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_blas_determinism_parallel_blas_plain PROPERTIES
-                       SKIP_RETURN_CODE 77)
   add_executable(test_blas_chains tests/test_blas_chains.cpp)
   target_link_libraries(test_blas_chains PRIVATE stanli_shared Threads::Threads)
-  foreach(_model gp product)
-    add_test(NAME test_blas_chains_${_model} COMMAND test_blas_chains ${_model}
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_blas_chains_${_model} PROPERTIES
-                         SKIP_RETURN_CODE 77)
-    foreach(_cores free filled)
-      set(_name test_blas_chains_${_model}_parallel_${_cores})
-      add_test(NAME ${_name} COMMAND test_blas_chains ${_model} ${_cores}
-               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-      set_tests_properties(${_name} PROPERTIES SKIP_RETURN_CODE 77)
-      list(APPEND STANLI_DEBUG_SWITCH_TESTS ${_name})
-      list(APPEND STANLI_DEBUG_SWITCH_ONLY_TESTS ${_name})
-    endforeach()
+  foreach(_target test_blas_determinism test_blas_chains)
+    target_compile_definitions(${_target} PRIVATE
+      STANLI_TEST_EXPECT_EMBEDDED_STANC=$<BOOL:${STANLI_EMBED_OBJECT}>)
   endforeach()
+  if(STANLI_EMBED_OBJECT)
+    add_test(NAME test_blas_determinism COMMAND test_blas_determinism
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    if(STANLI_TEST_ACCELERATED_KERNELS)
+      add_test(NAME test_blas_determinism_parallel_blas
+               COMMAND test_blas_determinism --parallel-blas
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    else()
+      add_test(NAME test_blas_determinism_parallel_blas_plain
+               COMMAND test_blas_determinism --parallel-blas-plain
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
+  endif()
+  if(STANLI_EMBED_OBJECT AND STANLI_TEST_ACCELERATED_KERNELS AND STANLI_THREADS)
+    foreach(_model gp product)
+      add_test(NAME test_blas_chains_${_model} COMMAND test_blas_chains ${_model}
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      if(STANLI_DEBUG_SWITCHES)
+        foreach(_cores free filled)
+          set(_name test_blas_chains_${_model}_parallel_${_cores})
+          add_test(NAME ${_name} COMMAND test_blas_chains ${_model} ${_cores}
+                   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+          list(APPEND STANLI_DEBUG_SWITCH_TESTS ${_name})
+        endforeach()
+      endif()
+    endforeach()
+  endif()
 endif()
 
-# The Laplace whitening builder, through the same boundary.
+# The Laplace whitening builder, through the same boundary. Its models are
+# Stan source, so only a build with the embedded compiler registers it.
 add_executable(test_laplace_capi tests/test_laplace_capi.cpp)
 target_link_libraries(test_laplace_capi PRIVATE stanli_shared)
 if(STANLI_FAST_TEST_TUS)
   target_compile_options(test_laplace_capi PRIVATE -O0)
 endif()
-add_test(NAME test_laplace_capi COMMAND test_laplace_capi
-         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+if(STANLI_EMBED_OBJECT)
+  add_test(NAME test_laplace_capi COMMAND test_laplace_capi
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
 
 # Fuzz targets for input that arrives from callers as bytes or sizes: the
 # whitening member of the BridgeStan manifest, the low-rank whitening and
@@ -1741,6 +1941,13 @@ if(STANLI_FAST_TEST_TUS)
 endif()
 add_test(NAME test_function COMMAND test_function
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+# These C ABI tests compile Stan source in the cases that need the embedded
+# compiler, and the first three check the error path without it. Each one
+# fails when the library disagrees with the build about which it has.
+foreach(_target test_capi test_capi_algorithms test_function test_laplace_capi)
+  target_compile_definitions(${_target} PRIVATE
+    STANLI_TEST_EXPECT_EMBEDDED_STANC=$<BOOL:${STANLI_EMBED_OBJECT}>)
+endforeach()
 if(Python3_Interpreter_FOUND)
   add_executable(capi_function_reference tests/capi_function_reference.cpp)
   target_link_libraries(capi_function_reference PRIVATE stanli_shared)
@@ -1748,6 +1955,19 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME standalone_function_reference
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_function_reference.py
             $<TARGET_FILE:capi_function_reference>)
+endif()
+
+# Every checkout under deps/ that is present, deps/stanc3/*.src and the
+# stamps of the embedded compiler this build links agree with deps/pins.env
+# (tools/toolchain.py check_deps). Outside the Python 3.11 block below: a
+# drifted dependency must fail every build that runs ctest.
+add_test(NAME test_deps_pins
+         COMMAND ${Python3_EXECUTABLE} tests/test_deps_pins.py
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+if(STANLI_EMBED_OBJECT)
+  get_filename_component(_stanli_embed_dir "${STANLI_EMBED_OBJECT}" DIRECTORY)
+  set_tests_properties(test_deps_pins PROPERTIES
+    ENVIRONMENT "STANLI_EMBED_DIR=${_stanli_embed_dir}")
 endif()
 
 # The conformance gate has its own failure modes (parser drift, a broad policy
@@ -1794,19 +2014,25 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_benchmark_points
            COMMAND ${Python3_EXECUTABLE} tests/test_benchmark_points.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # The point generator's tests load this build's library into Python and
+  # run the vectorize probe built beside the embedded object; with both
+  # named, a missing one fails them. Not in a sanitizer build, whose library
+  # an ordinary interpreter cannot load, nor on Windows, where the tests do
+  # not look for a DLL.
+  if(STANLI_EMBED_OBJECT AND NOT STANLI_SANITIZE AND NOT WIN32)
+    get_filename_component(_stanli_embed_dir "${STANLI_EMBED_OBJECT}" DIRECTORY)
+    set_tests_properties(test_benchmark_points PROPERTIES ENVIRONMENT
+      "STANLI_LIB=$<TARGET_FILE:stanli_shared>;STANLI_VECTORIZE_PROBE=${_stanli_embed_dir}/stanli-vectorize-probe")
+  endif()
   add_test(NAME test_corpus_inventory
            COMMAND ${Python3_EXECUTABLE} tests/test_corpus_inventory.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_toolchain
            COMMAND ${Python3_EXECUTABLE} tests/test_toolchain.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_ctsem_engine
-           COMMAND ${Python3_EXECUTABLE} tests/test_ctsem_engine.py
-                   $<TARGET_FILE:stanli_check>
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_data_loop_memo
-           COMMAND ${Python3_EXECUTABLE} tests/test_data_loop_memo.py
-                   $<TARGET_FILE:stanli_check>
+  add_test(NAME test_ctsem_program
+           COMMAND ${Python3_EXECUTABLE} tests/test_ctsem_program.py
+                   $<TARGET_FILE:stanli_check> $<TARGET_FILE:execution_manifest>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # Only the preparation timings need to run alone; compiling the models
   # is most of the work and can share the machine.
@@ -1835,11 +2061,6 @@ if(Python3_Interpreter_FOUND)
                    $<TARGET_FILE:bench_grad> $<TARGET_FILE:stanli_check>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(test_prep_loop_body PROPERTIES RUN_SERIAL TRUE)
-  add_test(NAME test_prep_work
-           COMMAND ${Python3_EXECUTABLE} tests/test_prep_work.py
-                   $<TARGET_FILE:bench_grad> $<TARGET_FILE:stanli_check>
-                   $<TARGET_FILE:stanli_run>
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_missing_data
            COMMAND ${Python3_EXECUTABLE} tests/test_missing_data.py
                    $<TARGET_FILE:bench_grad> $<TARGET_FILE:stanli_check>
@@ -1926,6 +2147,12 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus functions
                    --check $<TARGET_FILE:stanli_check>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # The replay holds every value to 10 ULP of CmdStan, which is the strict
+  # tier's gate. The default tier contracts multiply-adds, and probe()'s
+  # weighted sums cancel: rng_functions' observed[23] is 0.057 from terms
+  # near 1 and 2, and moves 16 ULP with FMA.
+  set_tests_properties(test_function_models PROPERTIES
+                       ENVIRONMENT "STANLI_STRICT=1")
   if(STANLI_THREADS)
     add_test(NAME test_reduce_sum_cli
              COMMAND ${Python3_EXECUTABLE} tests/test_reduce_sum_cli.py
@@ -2111,40 +2338,25 @@ endif()
 # Tests that set developer switches, to turn a pass off for a differential
 # check, force an engine, or read a diagnostic. They carry the debug_switches
 # label (ctest -L debug_switches). An OFF build ignores the switches, so a
-# case that needs one skips itself there; the tests listed as switch-only
-# have no case left to run and are disabled in an OFF build.
+# case that needs one skips itself there; a test with no case left to run
+# (test_cross_path, the cross-path matrix, the --switches runs and the
+# test_blas_chains_*_parallel_* runs) is not registered in an OFF build.
 list(APPEND STANLI_DEBUG_SWITCH_TESTS
-  test_execution_report test_sampler_parity test_lower test_region_map
-  test_reroll test_inplace test_pass_safety test_structured_checks
-  test_structured_loop ${STANLI_STRUCTURED_LARGE_TESTS}
-  test_constfold test_collapse test_cse test_fast_math
-  test_partition test_solve_reuse test_cross_path test_write_array
-  test_island test_odevariadic test_algebra test_brmsmono
+  test_execution_report test_sampler_parity test_lower
+  test_structured_checks
+  test_fast_math
+  test_solve_reuse test_cross_path test_write_array
+  test_odevariadic test_algebra test_brmsmono
   test_wa_parallel_switches test_pass_dump_switches
-  test_prep_profile_reroll_dispositions test_write_array_semantics
-  hypergeometric_1f0_register_reference
-  hypergeometric_1f0_structured_reference callback_geometry
-  test_run_rng test_ctsem_engine test_data_loop_memo test_prep_work
-  test_eigen)
-list(APPEND STANLI_DEBUG_SWITCH_ONLY_TESTS
-  test_region_map test_structured_loop ${STANLI_STRUCTURED_LARGE_TESTS}
-  test_cross_path
-  test_wa_parallel_switches test_pass_dump_switches
-  test_prep_profile_reroll_dispositions test_ctsem_engine
-  test_data_loop_memo test_prep_work)
+  test_write_array_semantics
+  callback_geometry
+  test_run_rng test_eigen)
 foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_TESTS)
   if(TEST ${_stanli_switch_test})
     set_property(TEST ${_stanli_switch_test} APPEND PROPERTY
                  LABELS debug_switches)
   endif()
 endforeach()
-if(NOT STANLI_DEBUG_SWITCHES)
-  foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_ONLY_TESTS)
-    if(TEST ${_stanli_switch_test})
-      set_property(TEST ${_stanli_switch_test} PROPERTY DISABLED TRUE)
-    endif()
-  endforeach()
-endif()
 
 # ctest starts the tests with the highest COST first. Without timing data
 # from an earlier run in the same build tree, which is the case in CI, all
@@ -2167,16 +2379,11 @@ set(STANLI_LONG_TESTS
   test_wa_parallel 60
   test_density_fused 60
   test_interp_oracle 50
-  test_structured_loop_large_refused 45
   test_write_array 45
-  test_ctsem_engine 45
   test_cross_path 40
-  test_prep_work 40
   test_lower 35
   test_cross_path_cm_ddm 35
-  test_structured_loop_large_sized 30
   test_mir_decode 30
-  test_region_map 30
   test_laplace 30
   test_density_signature_model_generation 30)
 list(LENGTH STANLI_LONG_TESTS _stanli_long_count)

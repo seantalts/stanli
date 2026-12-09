@@ -8,7 +8,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/model_adapter.hpp>
 #include <stanli/nuts.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <stan/callbacks/structured_writer.hpp>
 #include <stan/io/array_var_context.hpp>
@@ -43,21 +43,21 @@ std::unique_ptr<stanli::Executor> make_executor(bool schools) {
   using namespace stanli;
   if (schools) {
     auto m = testmodels::eight_schools();
-    auto ex = std::make_unique<Executor>(std::move(m.graph));
-    testmodels::fill_eight_schools_data(m, *ex);
-    return ex;
+    OpListRunner runner(std::move(m.graph));
+    testmodels::fill_eight_schools_data(m, runner);
+    return std::make_unique<Executor>(runner.executor());
   }
-  Graph g;
+  OpList g;
   const int x = g.add_slot(4, true);
   const int zero = g.add_slot(1, false);
   const int one = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
   stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
   g.result_slot = lp;
-  auto ex = std::make_unique<Executor>(std::move(g));
-  ex->value_ptr(zero)[0] = 0.0;
-  ex->value_ptr(one)[0] = 1.0;
-  return ex;
+  OpListRunner runner(std::move(g));
+  runner.value_ptr(zero)[0] = 0.0;
+  runner.value_ptr(one)[0] = 1.0;
+  return std::make_unique<Executor>(runner.executor());
 }
 
 // The reference side of an explicit start: Stan's initialize reads it by
@@ -451,7 +451,7 @@ struct RngModel : stanli::ExecutorModel {
   }
 };
 
-bool compare_rng(bool interpreted, int mode, int scenario) {
+bool compare_rng(int mode, int scenario) {
   using namespace stanli;
   const bool vector = mode != 0;
   const bool reject = mode == 2;
@@ -461,27 +461,11 @@ bool compare_rng(bool interpreted, int mode, int scenario) {
   std::ifstream f(std::string("tests/fixtures/") + fixture + ".mir");
   std::ostringstream source;
   source << f.rdbuf();
-  if (interpreted)
-    test_setenv("STANLI_WA_FORCE_INTERP", "1");
-  else
-    test_unsetenv("STANLI_WA_FORCE_INTERP");
   auto cm = compile_model(source.str(), DataMap{});
-  test_unsetenv("STANLI_WA_FORCE_INTERP");
-  Executor ours(std::move(cm.graph));
-  cm.bind(ours);
+  Executor ours(std::move(cm.program));
   Executor reference(ours);
-  auto wi = cm.write_array->interp;
-  std::unique_ptr<Executor> wa;
-  if (!wi) {
-    wa = std::make_unique<Executor>(std::move(cm.write_array->graph));
-    cm.write_array->bind(*wa);
-  }
+  auto wa = std::make_unique<Executor>(std::move(cm.write_array->program));
   auto evaluate = [&](const double* q, WaRng& rng) {
-    if (wi) {
-      ours.params_data()[0] = q[0];
-      ours.run_forward_only();
-      return wi->eval(cm.constrained_env(ours), rng);
-    }
     wa->params_data()[0] = q[0];
     wa->run_forward_only(EvalState{&rng});
     std::vector<double> row;
@@ -491,23 +475,12 @@ bool compare_rng(bool interpreted, int mode, int scenario) {
             std::as_const(*wa).value_ptr(col.slot)[col.storage_index(i)]);
     return row;
   };
-  // A rejected first discovery must not duplicate the columns on retry.
   WaRng probe(123);
-  if (wi && reject) {
-    const double bad = -1.0;
-    try {
-      evaluate(&bad, probe);
-      return false;
-    } catch (const std::domain_error&) {
-    }
-  }
   const double good = 1.0;
   evaluate(&good, probe);
-  const auto names =
-      CompiledModel::csv_names(wi ? wi->columns() : cm.write_array->columns);
-  if (names.size() != (vector ? 6u : 9u) || (!!wi != interpreted && !reject)) {
-    std::printf("FAIL RNG backend/column discovery %s interp=%d width=%zu\n",
-                fixture, interpreted, names.size());
+  const auto names = CompiledModel::csv_names(cm.write_array->columns);
+  if (names.size() != (vector ? 6u : 9u)) {
+    std::printf("FAIL RNG columns %s width=%zu\n", fixture, names.size());
     return false;
   }
   NutsConfig cfg;
@@ -570,18 +543,14 @@ bool compare_rng(bool interpreted, int mode, int scenario) {
       return false;
     for (size_t c = 0; c < width; ++c)
       if (std::memcmp(&row[c], &writer.rows[r][c], sizeof(double))) {
-        std::printf(
-            "FAIL RNG %s interp=%d case=%d row=%zu col=%zu: %.17g != %.17g\n",
-            fixture, interpreted, scenario, r, c, row[c], writer.rows[r][c]);
+        std::printf("FAIL RNG %s case=%d row=%zu col=%zu: %.17g != %.17g\n",
+                    fixture, scenario, r, c, row[c], writer.rows[r][c]);
         return false;
       }
   }
   if (!successes || (reject && !failures)) return false;
-  std::printf(
-      "PASS RNG %s backend=%s forced_interp=%d case=%d: %zu rows bitwise, %zu "
-      "rejections\n",
-      fixture, wi ? "interpreter" : "graph", interpreted, scenario,
-      draws.size(), failures);
+  std::printf("PASS RNG %s case=%d: %zu rows bitwise, %zu rejections\n",
+              fixture, scenario, draws.size(), failures);
   return true;
 }
 
@@ -620,11 +589,8 @@ int main() {
       if (!compare_metric(schools, k, index++)) ++failures;
     }
   if (!check_invalid_inputs()) ++failures;
-  for (bool interpreted : {false, true}) {
-    if (interpreted && !debug_switches_available()) continue;
-    for (int mode = 0; mode < 3; ++mode)
-      for (int scenario = 0; scenario < 4; ++scenario)
-        if (!compare_rng(interpreted, mode, scenario)) ++failures;
-  }
+  for (int mode = 0; mode < 3; ++mode)
+    for (int scenario = 0; scenario < 4; ++scenario)
+      if (!compare_rng(mode, scenario)) ++failures;
   return failures != 0;
 }

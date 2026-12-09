@@ -26,6 +26,7 @@ paths and hashes in raw records unchanged.
 | [Corpus benchmark protocol, version 4](../benchmarks.md#how-we-measure) | Timed boundaries, numerical gate, repetition and publication rules. |
 | [Benchmarks](../benchmarks.md) | Published model comparisons; accepted pairs, incomplete cases and limits. |
 | [brms performance and numerics](../../notes/performance/2026-09-16-brms-performance.md) | Human-facing guide or maintained technical contract. |
+| [2026-12-07 · reduce_sum on a fixed ParFor partition](../../notes/performance/2026-12-07-reduce-sum-parfor.md) | Determinism, 4-chain contention and preparation root causes; H3 results; open costs at one thread per chain and in preparation for very long slices. |
 | [Build and pull-request latency](../../notes/performance/build-performance.md) | Human-facing guide or maintained technical contract. |
 | [lp\_\_ and dropped constants](../lp-constant.md) | Human-facing guide or maintained technical contract. |
 | [Every model](../../TESTING.md#every-model) | Each corpus model with the limit on its log density, gradient and outputs. Generated from the references and the ULP ledger. |
@@ -94,6 +95,8 @@ paths and hashes in raw records unchanged.
 
 | Document | Contents / use |
 | --- | --- |
+| [2026-12-06 · StanLIR milestone 0B: Cranelift JIT crate](../../notes/execution/2026-12-06-stanlir-jit-crate.md) | Dated results, proof limits and linked evidence: SLR1/ABI 1 alignment with 0A, bitwise conformance with `InterpRunner`, bitwise GLM check, speed against clang, size, the `__muldc3` link hazard. |
+| [stanli_jit crate guide](../../rust/stanli_jit/README.md) | C ABI and SLR1 decoding, ops it cannot lower, differences from the interpreter, Fable A3 platform choices, prelink step, Windows UCRT64 considerations, open items. |
 | [2026-09-29 · Bounded nested real arrays](../../notes/execution/2026-09-29-bounded-nested-arrays.md) | Fixed inner shapes with changing outer length, multi-axis indexing and sum proofs, remaining layout limits, native/oracle evidence. |
 | [2026-09-29 · Bounded refusal cost](../../notes/execution/2026-09-29-bounded-refusal-cost.md) | Early resource refusal, unchanged coverage, setup and complete-inference comparisons, intermediate and excluded runs. |
 | [2026-09-29 · Shared hypergeometric support](../../notes/execution/2026-09-29-hypergeometric-1f0.md) | Function/context gap refresh, shared scalar kernel, upstream error/derivative behavior, numerical and native evidence. |
@@ -167,6 +170,7 @@ paths and hashes in raw records unchanged.
 | [2026-09-29 · Remaining uses of the MIR interpreter](../../notes/execution/2026-09-29-mir-interpreter-remaining-uses.md) | Source audit after #407/#408: production entry points, remaining refusals, existing-engine opportunities and diagnostic limits. |
 | [2026-09-29 · Local fallbacks and a route to broad Stan coverage](../../notes/execution/2026-09-29-local-fallback-and-coverage-strategy.md) | Strategic proposal: contain fallbacks, extend existing engines, define compatibility and performance gates. |
 | [2026-09-29 · Fable review: local fallback and long-term coverage](../../notes/execution/2026-09-29-fable-local-fallback-review.md) | Read-only strategic review, lead's source corrections and full returned text. |
+| [2026-12-07 · StanLIR MIR lowerer and runner (M1 phase 1)](../../notes/execution/2026-12-07-stanlir-mir-lowerer.md) | The StanLIR program/runner seam, MIR lowering model, callback and graph-run lowering, the refusal list, test evidence and open risks. |
 
 ## Loops and ctsem
 
@@ -233,7 +237,7 @@ paths and hashes in raw records unchanged.
 | [2026-10-08 · Lane fusion asked `beta_binomial_lpmf` for a form it did not have](../../notes/execution/2026-10-08-beta-binomial-lane-fusion.md) | Bug record: wrong gradients (and log density for weighted terms) in default mode, releases 0.9.1 through 0.19.1, for loops that use `beta_binomial_lpmf` without adding it straight to the target; affected shapes, evidence on released wheels, the regression test. |
 | [2026-10-09 · Stan's other inference algorithms: fixed_param, Laplace, Pathfinder, ADVI](../../notes/execution/2026-10-09-other-inference-algorithms.md) | Design and results: which Stan service each algorithm calls, the model adapter that makes that possible, the C API and R functions, the brms backend, agreement with `rstan::vb()` under one seed, each algorithm against NUTS on seven brms models, limits, and why multi-path Pathfinder is held (out-of-bounds read in Stan 2.40's `multi.hpp`, line 348). |
 | [runtime/include/stanli](../../runtime/include/stanli/README.md) | Public C++ header map. |
-| [Graph optimizations and performance work](../../runtime/src/OPTIMIZATIONS.md) | Production optimization proofs, refusal boundaries and historical evidence. |
+| [Graph optimizations and performance work (archived)](archive/graph-engine-optimizations.md) | The deleted op-graph engine: its passes, proofs, refusal boundaries and measured evidence. Historical. |
 | [runtime/src](../../runtime/src/README.md) | Runtime source ownership and execution components. |
 
 ## Numerics and performance history

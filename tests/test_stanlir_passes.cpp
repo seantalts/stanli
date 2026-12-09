@@ -1,0 +1,3650 @@
+// StanLIR optimization passes (stanli/stanlir_passes.hpp). Each case builds
+// a function, runs passes on a copy, and checks two things: the passes did
+// the work they claim (op counts), and the program still computes the same
+// results. The oracle differentiates both versions with build_reverse_ad
+// and compares, at several points, the log density, the full gradient,
+// log_prob<double>, the printed text and any exception. Comparisons are
+// bitwise (+0 equal to -0, NaN equal to NaN) where the pass promises the
+// same bits (FpMode::Strict and the value-preserving passes), and within a
+// stated relative tolerance where it may regroup sums or fuse into an FMA.
+#include "expect.hpp"
+
+#include <stanli/dense_blas.hpp>
+#include <stanli/density_registry.hpp>
+#include <stanli/kernel_types.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/packet_unary.hpp>
+#include <stanli/pairwise_sum.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_passes.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <typeinfo>
+#include <vector>
+
+using namespace stanli;
+using namespace stanli::ir;
+
+// stanlir_passes.cpp; run_model_passes calls it last, outside Strict.
+namespace stanli::ir {
+int pass_gather_kernels(Module& m, uint32_t fn_idx);
+}
+
+namespace {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr double kInf = std::numeric_limits<double>::infinity();
+
+struct Prog {
+  Module m;
+  uint32_t fn = kNone;
+};
+
+Prog build(const std::function<void(Builder&)>& body,
+           const std::vector<double>& data = {}) {
+  Prog p;
+  p.m.data_pool = data;
+  Builder b(p.m);
+  p.fn = b.begin_function(FunctionRole::LogProb);
+  body(b);
+  return p;
+}
+
+// A boolean constant (Builder has integer and real ones).
+ValueId const_i1(Builder& b, bool x) {
+  Module& m = b.module();
+  const uint32_t at = (uint32_t)m.pool.size();
+  m.pool.push_back(x ? 1.0 : 0.0);
+  Type t = Type::scalar(Elem::I1);
+  t.flags = kData;
+  return b.emit1(OpKind::Const, 0, {}, t, at);
+}
+
+ValueId add(Builder& b, ValueId x, ValueId y) {
+  return b.binary(BinaryOp::Add, x, y);
+}
+ValueId mul(Builder& b, ValueId x, ValueId y) {
+  return b.binary(BinaryOp::Mul, x, y);
+}
+ValueId i32(Builder& b, int32_t k) { return b.constant_i32(k); }
+
+int count_in(const Module& m, uint32_t region, OpKind kind, int sub,
+             bool nested) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == kind && (sub < 0 || op.sub == sub)) ++n;
+    if (nested)
+      for (int r = 0; r < op.n_regions; ++r)
+        n += count_in(m, op.first_region + (uint32_t)r, kind, sub, true);
+  }
+  return n;
+}
+
+int count(const Prog& p, OpKind kind, int sub = -1) {
+  return count_in(p.m, p.m.functions[p.fn].body, kind, sub, true);
+}
+template <typename E>
+int count(const Prog& p, OpKind kind, E sub) {
+  return count(p, kind, (int)sub);
+}
+
+int total_ops(const Module& m, uint32_t region) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind != OpKind::Yield) ++n;
+    for (int r = 0; r < op.n_regions; ++r)
+      n += total_ops(m, op.first_region + (uint32_t)r);
+  }
+  return n;
+}
+int total_ops(const Prog& p) {
+  return total_ops(p.m, p.m.functions[p.fn].body);
+}
+
+// The first op of `kind` in pre-order, or null.
+const ir::Op* find_op(const Module& m, uint32_t region, OpKind kind) {
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == kind) return &op;
+    for (int r = 0; r < op.n_regions; ++r)
+      if (const ir::Op* x = find_op(m, op.first_region + (uint32_t)r, kind))
+        return x;
+  }
+  return nullptr;
+}
+const ir::Op* find_op(const Prog& p, OpKind kind) {
+  return find_op(p.m, p.m.functions[p.fn].body, kind);
+}
+
+void expect_count(const std::string& what, int got, int want) {
+  if (got != want) {
+    ++failures;
+    std::printf("FAIL %s: %d, want %d\n", what.c_str(), got, want);
+  }
+}
+
+// A readable listing of a function, for diagnosing a failing case.
+void dump_region(const Module& m, uint32_t r, int depth, std::string& out) {
+  for (uint32_t oi : m.regions[r].ops) {
+    const ir::Op& op = m.ops[oi];
+    out += std::string((size_t)depth * 2, ' ') + "op" + std::to_string(oi) +
+           " kind=" + std::to_string((int)op.kind) +
+           " sub=" + std::to_string(op.sub) +
+           " flags=" + std::to_string(op.flags) + " in:";
+    for (int k = 0; k < op.n_in; ++k)
+      out += " v" + std::to_string(m.in(op, k).v);
+    out += " out:";
+    for (int k = 0; k < op.n_out; ++k)
+      out += " v" + std::to_string(m.out(op, k).v);
+    out += "\n";
+    for (int k = 0; k < op.n_regions; ++k) {
+      const Region& reg = m.regions[op.first_region + (uint32_t)k];
+      out += std::string((size_t)depth * 2 + 2, ' ') + "region args:";
+      for (ValueId a : reg.args) out += " v" + std::to_string(a.v);
+      out += "\n";
+      dump_region(m, op.first_region + (uint32_t)k, depth + 2, out);
+    }
+  }
+}
+[[maybe_unused]] void dump(const Prog& p) {
+  std::string s;
+  dump_region(p.m, p.m.functions[p.fn].body, 0, s);
+  std::printf("%s", s.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// The differential oracle
+
+struct Compiled {
+  std::unique_ptr<Module> m;
+  AdResult ad;
+  std::unique_ptr<InterpRunner> r;
+  std::string sink;
+};
+
+// With `native`, the runner runs generated code (when the JIT is built and
+// can compile the module; *native_ran says whether it did).
+std::unique_ptr<Compiled> compile(const Prog& p, bool native = false,
+                                  bool* native_ran = nullptr) {
+  auto c = std::make_unique<Compiled>();
+  c->m = std::make_unique<Module>(p.m);
+  c->ad = build_reverse_ad(*c->m, p.fn);
+  c->r = std::make_unique<InterpRunner>(*c->m, c->ad, p.fn);
+  c->r->set_print_sink(&c->sink);
+  if (native_ran) *native_ran = false;
+  if (native && jit_available()) {
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = c->ad.fwd_fn;
+    e.bwd = c->ad.bwd_fn;
+    auto code = JitRunner::compile(*c->m, e, policy, "test");
+    if (code && code->compiled()) {
+      c->r->set_jit(code);
+      if (native_ran) *native_ran = true;
+    } else if (code) {
+      std::printf("note: JIT fallback: %s\n", code->fallback().c_str());
+    }
+  }
+  return c;
+}
+
+struct Outcome {
+  bool threw = false;
+  std::string error, prints;
+  double lp = 0;
+  std::vector<double> grad;
+  bool threw_double = false;
+  std::string error_double, prints_double;
+  double lp_double = 0;
+};
+
+std::string describe(const std::exception& e) {
+  return std::string(typeid(e).name()) + ": " + e.what();
+}
+
+Outcome evaluate(Compiled& c, const std::vector<double>& x) {
+  Outcome o;
+  c.sink.clear();
+  try {
+    o.lp = c.r->forward(x.data());
+    o.grad.assign(x.size(), 0.0);
+    c.r->backward(o.grad.data());
+  } catch (const std::exception& e) {
+    o.threw = true;
+    o.error = describe(e);
+  }
+  o.prints = c.sink;
+  c.sink.clear();
+  try {
+    o.lp_double = c.r->forward_double(x.data());
+  } catch (const std::exception& e) {
+    o.threw_double = true;
+    o.error_double = describe(e);
+  }
+  o.prints_double = c.sink;
+  return o;
+}
+
+// Equal as numbers (so +0 == -0), or both NaN; with rtol > 0, within rtol
+// relative to max(1, |want|).
+bool matches(double got, double want, double rtol) {
+  if (std::isnan(got) || std::isnan(want))
+    return std::isnan(got) && std::isnan(want);
+  if (got == want) return true;
+  if (rtol <= 0 || std::isinf(got) || std::isinf(want)) return false;
+  return std::fabs(got - want) <= rtol * std::max(1.0, std::fabs(want));
+}
+
+void expect_match(const std::string& what, double got, double want,
+                  double rtol) {
+  if (!matches(got, want, rtol))
+    report_mismatch(what, got, want,
+                    rtol > 0 ? "not within tolerance" : "bits differ");
+}
+
+// The optimized program `after` against `before` at every point; rtol 0
+// asks for the same bits.
+void check_parity(const std::string& name, const Prog& before,
+                  const Prog& after,
+                  const std::vector<std::vector<double>>& points,
+                  double rtol = 0.0, bool native = false) {
+  auto a = compile(before);
+  bool ran = false;
+  auto b = compile(after, native, &ran);
+  if (native && jit_available())
+    expect_true(name + " runs generated code", ran);
+  for (size_t p = 0; p < points.size(); ++p) {
+    const std::string at = name + " point " + std::to_string(p);
+    const Outcome want = evaluate(*a, points[p]);
+    const Outcome got = evaluate(*b, points[p]);
+    expect_true(at + " throws alike", got.threw == want.threw);
+    if (got.error != want.error) {
+      ++failures;
+      std::printf("FAIL %s error: '%s' want '%s'\n", at.c_str(),
+                  got.error.c_str(), want.error.c_str());
+    }
+    if (got.prints != want.prints) {
+      ++failures;
+      std::printf("FAIL %s prints: '%s' want '%s'\n", at.c_str(),
+                  got.prints.c_str(), want.prints.c_str());
+    }
+    if (!got.threw && !want.threw) {
+      expect_match(at + " lp", got.lp, want.lp, rtol);
+      for (size_t k = 0; k < want.grad.size(); ++k)
+        expect_match(at + " grad[" + std::to_string(k) + "]", got.grad[k],
+                     want.grad[k], rtol);
+    }
+    expect_true(at + " double throws alike",
+                got.threw_double == want.threw_double);
+    if (got.error_double != want.error_double) {
+      ++failures;
+      std::printf("FAIL %s double error: '%s' want '%s'\n", at.c_str(),
+                  got.error_double.c_str(), want.error_double.c_str());
+    }
+    expect_true(at + " double prints alike",
+                got.prints_double == want.prints_double);
+    if (!got.threw_double && !want.threw_double)
+      expect_match(at + " lp_double", got.lp_double, want.lp_double, rtol);
+  }
+}
+
+PassOptions mode_options(FpMode mode) {
+  PassOptions o;
+  o.fp_mode = mode;
+  return o;
+}
+
+// ---------------------------------------------------------------------------
+// Constant folding and identities
+
+Prog const_fold_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId six = mul(b, b.constant(2.0), b.constant(3.0));
+    const ValueId w = b.unary(UnaryOp::Exp, b.constant_vec({0.5, 1.0, 1.5}));
+    const ValueId zero = b.constant(0.0), one = b.constant(1.0);
+    const ValueId a = add(b, th, zero);
+    const ValueId bb = mul(b, one, a);
+    const ValueId c = b.binary(BinaryOp::Div, bb, one);
+    const ValueId d = b.unary(UnaryOp::Neg, b.unary(UnaryOp::Neg, c));
+    const ValueId t = b.cmp(CmpOp::Lt, b.constant(1.0), b.constant(2.0));
+    // The untaken operand's pullback must not multiply its zero adjoint by
+    // an infinite value (0 * inf would make the reference gradient NaN; the
+    // folded program drops that op, as run_cleanup_passes drops dead ops).
+    const ValueId e = b.select(t, d, add(b, th, b.constant(1.0)));
+    b.target_add(mul(b, e, six));
+    b.target_add(b.reduce(ReduceOp::Sum, mul(b, w, th)));
+    // x * 0 and x - x are NaN for an infinite x: both stay.
+    b.target_add(mul(b, th, zero));
+    b.target_add(b.binary(BinaryOp::Sub, th, th));
+    // Exact integer identities on data.
+    const ValueId n = b.data(Type::scalar(Elem::I32), 0);
+    const ValueId n0 = b.binary(BinaryOp::IAdd, n, i32(b, 0));
+    const ValueId z = b.binary(BinaryOp::IMul, n0, i32(b, 0));
+    const ValueId k = b.binary(BinaryOp::IMul, i32(b, 1), n0);
+    const ValueId s = b.binary(BinaryOp::ISub, k, z);
+    b.target_add(mul(b, b.cast(CastOp::ToF64, s), th));
+  });
+}
+
+void test_const_fold_scalar_and_vector() {
+  // Without data, n stays a run-time value.
+  Prog before = const_fold_program();
+  before.m.data_pool.clear();
+  Prog p = before;
+  before.m.data_pool = {3.0};
+  PassStats st;
+  pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Fast), &st);
+  pass_dce_and_cleanup(p.m, p.fn, &st);
+  p.m.data_pool = {3.0};
+  expect_count("exp folded", count(p, OpKind::Unary, UnaryOp::Exp), 0);
+  expect_count("neg(neg) gone", count(p, OpKind::Unary, UnaryOp::Neg), 0);
+  expect_count("select folded", count(p, OpKind::Select), 0);
+  expect_count("cmp folded", count(p, OpKind::Cmp), 0);
+  expect_count("div by 1 gone", count(p, OpKind::Binary, BinaryOp::Div), 0);
+  // e * six, w * th, th * 0 and cast(s) * th remain.
+  expect_count("muls", count(p, OpKind::Binary, BinaryOp::Mul), 4);
+  expect_count("x - x stays", count(p, OpKind::Binary, BinaryOp::Sub), 1);
+  expect_count("x + 0 gone, untaken th + 1 gone",
+               count(p, OpKind::Binary, BinaryOp::Add), 0);
+  // IAdd(n, 0) and IMul(1, n) go; IMul(n, 0) becomes 0 and n - 0 goes.
+  expect_count("int ops",
+               count(p, OpKind::Binary, BinaryOp::IAdd) +
+                   count(p, OpKind::Binary, BinaryOp::IMul) +
+                   count(p, OpKind::Binary, BinaryOp::ISub),
+               0);
+  expect_true("const_folded counted", st.const_folded >= 3);
+  expect_true("identities counted", st.algebraic_rewrites >= 5);
+  expect_true("ops shrink", total_ops(p) < total_ops(before));
+  check_parity("const_fold fast", before, p,
+               {{0.7}, {-2.0}, {kInf}, {kNaN}, {0.0}}, 1e-15);
+
+  // Strict: the same bits. Identities apply only where the value they
+  // forward has no other use.
+  Prog s = before;
+  s.m.data_pool.clear();
+  pass_const_fold_and_licm(s.m, s.fn, mode_options(FpMode::Strict));
+  pass_dce_and_cleanup(s.m, s.fn);
+  s.m.data_pool = {3.0};
+  expect_count("strict exp folded", count(s, OpKind::Unary, UnaryOp::Exp), 0);
+  expect_count("strict keeps th + 0 (th has other uses)",
+               count(s, OpKind::Binary, BinaryOp::Add), 1);
+  check_parity("const_fold strict", before, s,
+               {{0.7}, {-2.0}, {kInf}, {kNaN}, {-0.0}});
+}
+
+// Ne(Cast<ToI32>(b), 0) for an I1 b, the chain that lowering emits for a
+// Stan condition that is a comparison, becomes b, and the cast goes.
+// A density's CDF on constant arguments, as brms writes the truncation of
+// a half-t prior (student_t_lccdf(0 | 3, 0, 2.5)), is computed once at
+// compile time. A call that throws on its constants stays, so the runtime
+// still rejects as CmdStan does.
+void test_const_fold_kernel_calls() {
+  KernelSite site;
+  if (!bind_kernel_site(OP_STUDENT_T_LCCDF, 0, {1, 1, 1, 1}, 1, {}, nullptr,
+                        &site))
+    throw std::logic_error("no OP_STUDENT_T_LCCDF kernel");
+  for (bool bad : {false, true}) {
+    const std::string tag = bad ? "throwing " : "";
+    const Prog before = build([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const uint32_t s = b.add_site(site);
+      const ValueId c =
+          b.call_kernel(s,
+                        {b.constant(0.0), b.constant(3.0), b.constant(0.0),
+                         b.constant(bad ? -2.5 : 2.5)},
+                        {Type::scalar()})[0];
+      b.target_add(b.binary(BinaryOp::Sub, mul(b, th, th), c));
+    });
+    Prog p = before;
+    PassStats st;
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Strict), &st);
+    pass_dce_and_cleanup(p.m, p.fn);
+    expect_count(tag + "kernel calls left", count(p, OpKind::CallKernel),
+                 bad ? 1 : 0);
+    check_parity(tag + "folded kernel call", before, p, {{0.5}, {-3.0}});
+  }
+}
+
+void test_const_fold_condition_chain() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto acc = b.for_loop(
+        i32(b, 0), i32(b, 4), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId x = mul(b, th, b.cast(CastOp::ToF64, i));
+          const ValueId gt = b.cmp(CmpOp::Gt, x, b.constant(1.0));
+          const ValueId le = b.cmp(CmpOp::Le, x, b.constant(-0.5));
+          // Both operand orders.
+          const ValueId c1 =
+              b.cmp(CmpOp::Ne, b.cast(CastOp::ToI32, gt), i32(b, 0));
+          const ValueId c2 =
+              b.cmp(CmpOp::Ne, i32(b, 0), b.cast(CastOp::ToI32, le));
+          const auto r = b.if_else(
+              c1, [&] { return std::vector<ValueId>{mul(b, x, x)}; },
+              [&] {
+                return b.if_else(
+                    c2, [&] { return std::vector<ValueId>{add(b, x, th)}; },
+                    [&] { return std::vector<ValueId>{x}; });
+              });
+          return std::vector<ValueId>{add(b, c[0], r[0])};
+        });
+    b.target_add(acc[0]);
+  });
+  for (const FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    Prog p = before;
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(mode));
+    pass_dce_and_cleanup(p.m, p.fn);
+    expect_count("condition casts gone", count(p, OpKind::Cast, CastOp::ToI32),
+                 0);
+    expect_count("Ne 0 gone", count(p, OpKind::Cmp, CmpOp::Ne), 0);
+    check_parity("condition chain", before, p,
+                 {{0.3}, {0.7}, {-0.4}, {kInf}, {kNaN}});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Data-only values, inside loops and branches
+
+Prog data_loop_program() {
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId y = b.data(Type::vec(5), 0);
+        // All data: a loop with a branch.
+        const auto acc = b.for_loop(
+            i32(b, 0), i32(b, 4), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId yi = b.extract(y, {i});
+              const ValueId big = b.cmp(CmpOp::Gt, yi, b.constant(2.5));
+              const auto r = b.if_else(
+                  big,
+                  [&] {
+                    return std::vector<ValueId>{b.unary(UnaryOp::Log, yi)};
+                  },
+                  [&] {
+                    return std::vector<ValueId>{mul(b, yi, b.constant(2.0))};
+                  });
+              return std::vector<ValueId>{add(b, c[0], r[0])};
+            });
+        b.target_add(mul(b, acc[0], th));
+        // A data-only value inside a loop that reads the parameter.
+        const auto lp = b.for_loop(
+            i32(b, 0), i32(b, 2), {b.constant(0.0)},
+            [&](ValueId j, const std::vector<ValueId>& c) {
+              const ValueId q =
+                  b.unary(UnaryOp::Sqrt, b.reduce(ReduceOp::Sum, y));
+              const ValueId t = mul(b, mul(b, q, th), b.cast(CastOp::ToF64, j));
+              return std::vector<ValueId>{add(b, c[0], t)};
+            });
+        b.target_add(lp[0]);
+      },
+      {1.0, 2.0, 3.0, 4.0, 5.0});
+}
+
+void test_const_fold_data_only_in_loops() {
+  const Prog before = data_loop_program();
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    Prog p = before;
+    PassStats st;
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(mode), &st);
+    pass_dce_and_cleanup(p.m, p.fn, &st);
+    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+    expect_count(tag + "data loop folded", count(p, OpKind::For), 1);
+    expect_count(tag + "no If left", count(p, OpKind::If), 0);
+    expect_count(tag + "log folded", count(p, OpKind::Unary, UnaryOp::Log), 0);
+    expect_count(tag + "sqrt folded", count(p, OpKind::Unary, UnaryOp::Sqrt),
+                 0);
+    expect_true(tag + "data folded counted", st.data_folded >= 2);
+    expect_true(tag + "ops shrink", total_ops(p) < total_ops(before));
+    // Folding data-only values touches no adjoint: the same bits.
+    check_parity(tag + "data fold", before, p, {{0.3}, {-1.5}, {kInf}});
+  }
+  // Without data, only the constants fold.
+  Prog nd = before;
+  nd.m.data_pool.clear();
+  pass_const_fold_and_licm(nd.m, nd.fn, mode_options(FpMode::Default));
+  expect_count("no data: loops stay", count(nd, OpKind::For), 2);
+
+  // A data read that throws at compile time stays, so it throws at run
+  // time; the rest still folds.
+  const Prog bad = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId y = b.data(Type::vec(3), 0);
+        const ValueId n = b.data(Type::scalar(Elem::I32), 3);
+        const ValueId good = b.unary(UnaryOp::Log, b.reduce(ReduceOp::Sum, y));
+        b.target_add(mul(b, good, th));
+        b.target_add(mul(b, b.extract(y, {n}), th));  // index 7: out of range
+      },
+      {1.0, 2.0, 3.0, 7.0});
+  Prog fb = bad;
+  PassStats st;
+  pass_const_fold_and_licm(fb.m, fb.fn, mode_options(FpMode::Default), &st);
+  pass_dce_and_cleanup(fb.m, fb.fn);
+  expect_count("throwing extract kept", count(fb, OpKind::Extract), 1);
+  expect_count("good value folded", count(fb, OpKind::Unary, UnaryOp::Log), 0);
+  check_parity("data fold with a throwing read", bad, fb, {{0.5}});
+}
+
+// ---------------------------------------------------------------------------
+// Loop-invariant code motion
+
+Prog licm_program() {
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId sg = b.param(Type::scalar());
+        const auto f =
+            b.for_loop(i32(b, 1), i32(b, 100), {b.constant(0.0)},
+                       [&](ValueId i, const std::vector<ValueId>& c) {
+                         const ValueId e = b.unary(UnaryOp::Exp, th);
+                         const ValueId l = b.unary(UnaryOp::Log, sg);
+                         const ValueId el = mul(b, e, l);
+                         return std::vector<ValueId>{add(
+                             b, c[0], mul(b, el, b.cast(CastOp::ToF64, i)))};
+                       });
+        b.target_add(f[0]);
+        const auto w = b.while_loop(
+            {i32(b, 0), b.constant(0.0)},
+            [&](const std::vector<ValueId>& c) {
+              const ValueId go = b.cmp(CmpOp::Lt, c[0], i32(b, 10));
+              return std::make_pair(go, c);
+            },
+            [&](const std::vector<ValueId>& c) {
+              const ValueId s = b.unary(UnaryOp::Sin, th);
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::IAdd, c[0], i32(b, 1)), add(b, c[1], s)};
+            });
+        b.target_add(w[1]);
+        // A loop that may run zero times: 7 / n would throw for n = 0, so
+        // it must not move out of the loop.
+        const ValueId n = b.data(Type::scalar(Elem::I32), 0);
+        const auto z = b.for_loop(i32(b, 1), n, {b.constant(0.0)},
+                                  [&](ValueId, const std::vector<ValueId>& c) {
+                                    const ValueId q =
+                                        b.binary(BinaryOp::IDiv, i32(b, 7), n);
+                                    return std::vector<ValueId>{
+                                        add(b, c[0], b.cast(CastOp::ToF64, q))};
+                                  });
+        b.target_add(mul(b, z[0], th));
+      },
+      {0.0});
+}
+
+const ir::Op* nth_loop(const Prog& p, OpKind kind, int k) {
+  int seen = 0;
+  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+    const ir::Op& op = p.m.ops[oi];
+    if (op.kind == kind && seen++ == k) return &op;
+  }
+  return nullptr;
+}
+
+void test_licm_for_and_while() {
+  const Prog before = licm_program();
+  PassOptions opt = mode_options(FpMode::Fast);
+  opt.const_fold = false;  // keep n a run-time value
+  Prog p = before;
+  PassStats st;
+  pass_const_fold_and_licm(p.m, p.fn, opt, &st);
+  const ir::Op* f = nth_loop(p, OpKind::For, 0);
+  const ir::Op* w = nth_loop(p, OpKind::While, 0);
+  const ir::Op* z = nth_loop(p, OpKind::For, 1);
+  expect_true("loops present", f && w && z);
+  if (!f || !w || !z) return;
+  const uint32_t fb = f->first_region;
+  expect_count("exp hoisted",
+               count_in(p.m, fb, OpKind::Unary, (int)UnaryOp::Exp, true), 0);
+  expect_count("log hoisted",
+               count_in(p.m, fb, OpKind::Unary, (int)UnaryOp::Log, true), 0);
+  expect_count("for body: cast, mul, add", total_ops(p.m, fb), 3);
+  expect_count("sin hoisted out of the after region",
+               count_in(p.m, w->first_region + 1, OpKind::Unary,
+                        (int)UnaryOp::Sin, true),
+               0);
+  expect_count(
+      "idiv stays in a loop that may not run",
+      count_in(p.m, z->first_region, OpKind::Binary, (int)BinaryOp::IDiv, true),
+      1);
+  expect_true("hoists counted", st.licm_hoisted >= 5);
+  // Hoisting exp(theta) sums its 100 adjoint contributions before one
+  // multiply: regrouped, so compared within a tolerance.
+  check_parity("licm fast", before, p, {{0.3, 1.7}, {-1.1, 0.2}}, 1e-13);
+
+  // Strict keeps parameter-dependent values in the loop, and the bits.
+  Prog s = before;
+  PassOptions so = mode_options(FpMode::Strict);
+  so.const_fold = false;
+  pass_const_fold_and_licm(s.m, s.fn, so);
+  const ir::Op* sf = nth_loop(s, OpKind::For, 0);
+  expect_true("strict loop present", sf != nullptr);
+  if (sf)
+    expect_count(
+        "strict exp stays",
+        count_in(s.m, sf->first_region, OpKind::Unary, (int)UnaryOp::Exp, true),
+        1);
+  check_parity("licm strict", before, s, {{0.3, 1.7}, {-1.1, 0.2}});
+
+  // A guaranteed trip lets a throwing op that comes first move out.
+  const Prog thr = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto f2 = b.for_loop(
+        i32(b, 1), i32(b, 3), {b.constant(0.0)},
+        [&](ValueId, const std::vector<ValueId>& c) {
+          const ValueId k = b.cast(CastOp::ToI32, th);  // may throw
+          return std::vector<ValueId>{add(b, c[0], b.cast(CastOp::ToF64, k))};
+        });
+    b.target_add(mul(b, f2[0], th));
+  });
+  Prog t = thr;
+  pass_const_fold_and_licm(t.m, t.fn, mode_options(FpMode::Default));
+  const ir::Op* tf = nth_loop(t, OpKind::For, 0);
+  expect_true("throwing loop present", tf != nullptr);
+  if (tf)
+    expect_count("may-throw cast hoisted from a loop that runs",
+                 count_in(t.m, tf->first_region, OpKind::Cast, -1, true), 0);
+  check_parity("licm may-throw", thr, t, {{2.5}, {kNaN}, {1e300}}, 1e-15);
+
+  // Constants in the branches of Ifs in a loop body (here a 20-element
+  // table and the constants of a nested If) leave the loop; the JIT and
+  // the interpreter would otherwise copy the table from the pool on every
+  // trip that takes the branch. The carried vector that the branch
+  // updates in place keeps its values.
+  const Prog tab = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    std::vector<double> t(20);
+    for (int k = 0; k < 20; ++k) t[(size_t)k] = 0.25 * k - 1.0;
+    const auto f3 = b.for_loop(
+        i32(b, 1), i32(b, 8), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId i0 = b.binary(BinaryOp::ISub, i, i32(b, 1));
+          const ValueId go = b.cmp(CmpOp::Gt, i, i32(b, 2));
+          return b.if_else(
+              go,
+              [&] {
+                const ValueId table = b.constant_vec(t);
+                const ValueId v = mul(b, b.extract(table, {i0}), th);
+                const ValueId k = b.binary(BinaryOp::IMod, i0, i32(b, 4));
+                const ValueId odd = b.cmp(CmpOp::Eq, k, i32(b, 1));
+                const auto w = b.if_else(
+                    odd,
+                    [&] {
+                      const ValueId two = b.constant_vec({2.0, 3.0});
+                      return std::vector<ValueId>{
+                          mul(b, v, b.extract(two, {i32(b, 1)}))};
+                    },
+                    [&] { return std::vector<ValueId>{v}; });
+                return std::vector<ValueId>{
+                    b.insert(c[0], {k}, add(b, b.extract(c[0], {k}), w[0]))};
+              },
+              [&] { return std::vector<ValueId>{c[0]}; });
+        });
+    b.target_add(b.reduce(ReduceOp::Sum, f3[0]));
+  });
+  Prog tl = tab;
+  PassStats tst;
+  pass_const_fold_and_licm(tl.m, tl.fn, mode_options(FpMode::Strict), &tst);
+  const ir::Op* tlf = nth_loop(tl, OpKind::For, 0);
+  expect_true("table loop present", tlf != nullptr);
+  if (tlf)
+    expect_count("constants in branches leave the loop",
+                 count_in(tl.m, tlf->first_region, OpKind::Const, -1, true), 0);
+  check_parity("licm branch constants", tab, tl, {{0.3}, {-1.7}, {kNaN}});
+}
+
+// ---------------------------------------------------------------------------
+// CSE
+
+Prog cse_program() {
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId ph = b.param(Type::scalar());
+        const ValueId dv = b.data(Type::scalar(), 0);
+        const ValueId a = b.unary(UnaryOp::Exp, th);
+        const ValueId c = b.cmp(CmpOp::Lt, th, ph);
+        const auto r = b.if_else(
+            c,
+            [&] {
+              const ValueId b2 = b.unary(UnaryOp::Exp, th);  // reuses a
+              const ValueId x = b.unary(UnaryOp::Log, ph);
+              return std::vector<ValueId>{add(b, b2, x)};
+            },
+            [&] {
+              // A sibling branch: no sharing with the then branch.
+              return std::vector<ValueId>{b.unary(UnaryOp::Log, ph)};
+            });
+        const auto f =
+            b.for_loop(i32(b, 0), i32(b, 2), {b.constant(0.0)},
+                       [&](ValueId, const std::vector<ValueId>& acc) {
+                         return std::vector<ValueId>{
+                             add(b, acc[0], b.unary(UnaryOp::Exp, th))};
+                       });
+        const auto w = b.while_loop(
+            {i32(b, 0), b.constant(0.0)},
+            [&](const std::vector<ValueId>& cv) {
+              const ValueId y = b.unary(UnaryOp::Log, ph);
+              return std::make_pair(
+                  b.cmp(CmpOp::Lt, cv[0], i32(b, 3)),
+                  std::vector<ValueId>{cv[0], add(b, cv[1], y)});
+            },
+            [&](const std::vector<ValueId>& cv) {
+              const ValueId y2 = b.unary(UnaryOp::Log, ph);  // reuses y
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::IAdd, cv[0], i32(b, 1)),
+                  add(b, cv[1], y2)};
+            });
+        const ValueId s1 = add(b, th, ph), s2 = add(b, ph, th);
+        // fmax routes a tie by operand order and by which operand is a var.
+        const ValueId m1 = b.binary(BinaryOp::Fmax, th, dv);
+        const ValueId m2 = b.binary(BinaryOp::Fmax, dv, th);
+        const ValueId m3 = b.binary(BinaryOp::Fmax, th, dv);
+        const ValueId v = mul(b, b.broadcast(th, Type::vec(3)),
+                              b.constant_vec({1.0, 2.0, 3.0}));
+        const ValueId e1 = b.extract(v, {i32(b, 0)});
+        const ValueId e2 = b.extract(v, {i32(b, 0)});
+        ValueId t = add(b, a, r[0]);
+        t = add(b, t, f[0]);
+        t = add(b, t, w[1]);
+        t = add(b, t, mul(b, s1, s2));
+        t = add(b, t, add(b, add(b, m1, m2), m3));
+        t = add(b, t, mul(b, e1, e2));
+        b.target_add(t);
+      },
+      {0.5});
+}
+
+void test_cse_nested_scopes_and_pr755() {
+  const Prog before = cse_program();
+  Prog p = before;
+  PassStats st;
+  pass_cse(p.m, p.fn, mode_options(FpMode::Fast), &st);
+  pass_dce_and_cleanup(p.m, p.fn);
+  expect_count("exp: one, reused in the branch and the loop",
+               count(p, OpKind::Unary, UnaryOp::Exp), 1);
+  // build_reverse_ad passes values from a While's before region to its
+  // after region only through the before Yield, so the after region keeps
+  // its own log.
+  expect_count("log: then, else, while-before, while-after",
+               count(p, OpKind::Unary, UnaryOp::Log), 4);
+  const ir::Op* w = find_op(p, OpKind::While);
+  expect_true("while present", w != nullptr);
+  if (w)
+    expect_count("after region keeps its own log",
+                 count_in(p.m, w->first_region + 1, OpKind::Unary,
+                          (int)UnaryOp::Log, true),
+                 1);
+  expect_count("fmax with other operand order or law stays",
+               count(p, OpKind::Binary, BinaryOp::Fmax), 2);
+  expect_count("active static reads stay apart (PR #755)",
+               count(p, OpKind::Extract), 2);
+  expect_true("cse counted", st.cse_eliminated >= 5);
+  check_parity("cse default", before, p, {{0.2, 0.9}, {1.5, 0.4}, {0.5, 0.5}},
+               1e-14);
+
+  // Strict merges nothing that a parameter reaches.
+  Prog s = before;
+  pass_cse(s.m, s.fn, mode_options(FpMode::Strict));
+  pass_dce_and_cleanup(s.m, s.fn);
+  expect_count("strict exp stays", count(s, OpKind::Unary, UnaryOp::Exp), 3);
+  expect_count("strict fmax stays", count(s, OpKind::Binary, BinaryOp::Fmax),
+               3);
+  check_parity("cse strict", before, s, {{0.2, 0.9}, {1.5, 0.4}, {0.5, 0.5}});
+
+  // A repeated CheckIndex of one index under the first one goes.
+  const Prog ci = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId k = b.data(Type::scalar(Elem::I32), 0);
+        b.check_index(k, 3);
+        const auto r = b.if_else(
+            b.cmp(CmpOp::Gt, th, b.constant(0.0)),
+            [&] {
+              b.check_index(k, 3);
+              return std::vector<ValueId>{b.unary(UnaryOp::Exp, th)};
+            },
+            [&] { return std::vector<ValueId>{th}; });
+        b.target_add(r[0]);
+      },
+      {2.0});
+  Prog cp = ci;
+  pass_cse(cp.m, cp.fn, mode_options(FpMode::Strict));
+  expect_count("dominated CheckIndex removed", count(cp, OpKind::CheckIndex),
+               1);
+  check_parity("cse check_index", ci, cp, {{0.3}, {-0.3}});
+}
+
+// ---------------------------------------------------------------------------
+// Eigen share
+
+void test_eigen_share_flat_and_nested() {
+  const int n = 3;
+  KernelSite vals_site, vecs_site;
+  const bool bound = bind_kernel_site(OP_EIGENVALUES_SYM, 0, {n * n}, n, {n},
+                                      nullptr, &vals_site) &&
+                     bind_kernel_site(OP_EIGENVECTORS_SYM, 0, {n * n}, n * n,
+                                      {n}, nullptr, &vecs_site);
+  expect_true("eigen kernels registered", bound);
+  if (!bound) return;
+  auto program = [&](bool nested) {
+    return build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(6));
+      std::vector<ValueId> e;
+      for (int k = 0; k < 6; ++k) e.push_back(b.extract(x, {i32(b, k)}));
+      const ValueId flat =
+          b.concat({e[0], e[1], e[2], e[1], e[3], e[4], e[2], e[4], e[5]});
+      const ValueId a = b.reshape(flat, Type::mat(n, n));
+      const uint32_t sv = b.add_site(vals_site), sw = b.add_site(vecs_site);
+      const ValueId vals = b.call_kernel(sv, {a}, {Type::vec(n)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum,
+                            mul(b, vals, b.constant_vec({1.0, 2.0, 3.0}))));
+      const ValueId w =
+          b.constant_vec({0.3, -0.2, 0.5, 0.1, 0.7, -0.4, 0.9, 0.2, -0.6});
+      if (!nested) {
+        const ValueId vecs = b.call_kernel(sw, {a}, {Type::mat(n, n)})[0];
+        b.target_add(b.reduce(ReduceOp::Sum, mul(b, vecs, w)));
+        return;
+      }
+      const auto f = b.for_loop(
+          i32(b, 0), i32(b, 1), {b.constant(0.0)},
+          [&](ValueId, const std::vector<ValueId>& c) {
+            const ValueId vecs = b.call_kernel(sw, {a}, {Type::mat(n, n)})[0];
+            return std::vector<ValueId>{
+                add(b, c[0], b.reduce(ReduceOp::Sum, mul(b, vecs, w)))};
+          });
+      b.target_add(f[0]);
+    });
+  };
+  auto solves = [](const Prog& p, int* readers) {
+    int s = 0;
+    *readers = 0;
+    std::function<void(uint32_t)> walk = [&](uint32_t r) {
+      for (uint32_t oi : p.m.regions[r].ops) {
+        const ir::Op& op = p.m.ops[oi];
+        if (op.kind == OpKind::CallKernel) {
+          const KernelSite& site = p.m.sites[op.aux];
+          if (site.opcode == OP_EIGENVALUES_SYM ||
+              site.opcode == OP_EIGENVECTORS_SYM) {
+            if (site.variant & kEigFromPair)
+              ++*readers;
+            else
+              ++s;
+          }
+        }
+        for (int k = 0; k < op.n_regions; ++k)
+          walk(op.first_region + (uint32_t)k);
+      }
+    };
+    walk(p.m.functions[p.fn].body);
+    return s;
+  };
+  const std::vector<std::vector<double>> points = {
+      {2.0, 0.3, 0.1, 1.5, 0.2, 1.0}, {1.0, -0.4, 0.25, 3.0, 0.6, -2.0}};
+  for (bool nested : {false, true}) {
+    const std::string tag = nested ? "nested " : "flat ";
+    const Prog before = program(nested);
+    Prog p = before;
+    PassStats st;
+    pass_eigen_share(p.m, p.fn, &st);
+    int readers = 0;
+    expect_count(tag + "solves before", solves(before, &readers), 2);
+    expect_count(tag + "solves after", solves(p, &readers), 1);
+    expect_count(tag + "readers", readers, 1);
+    expect_count(tag + "eigen_shared", st.eigen_shared, 1);
+    // The reader copies the owner's bytes: the same bits everywhere.
+    check_parity(tag + "eigen share", before, p, points);
+  }
+  // A non-symmetric input throws from the owner, as from both solves.
+  const Prog before = program(false);
+  Prog p = before;
+  pass_eigen_share(p.m, p.fn);
+  check_parity("eigen share symmetric check", before, p,
+               {{1.0, 0.0, 0.0, 1.0, 0.0, kNaN}});
+}
+
+// ---------------------------------------------------------------------------
+// Target sums
+
+Prog target_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId a = mul(b, th, th);
+    const ValueId s = b.unary(UnaryOp::Sin, th);
+    const ValueId t = add(b, add(b, a, s), b.constant(0.0));
+    b.target_add(t);
+    b.target_add(s);
+    b.target_add(s);
+  });
+}
+
+void test_target_sums_split_and_scale() {
+  const Prog before = target_program();
+  const std::vector<std::vector<double>> pts = {{0.4}, {-2.2}, {kInf}};
+  {
+    Prog p = before;
+    PassStats st;
+    pass_split_target_sums(p.m, p.fn, mode_options(FpMode::Strict), &st);
+    expect_count("strict: target adds unchanged", count(p, OpKind::TargetAdd),
+                 3);
+    expect_count("strict: nothing split", st.target_terms_split, 0);
+    check_parity("target strict", before, p, pts);
+  }
+  {
+    Prog p = before;
+    PassStats st;
+    pass_split_target_sums(p.m, p.fn, mode_options(FpMode::Default), &st);
+    // Default keeps the sum, and scales the repeated term: t, 2 * s.
+    expect_count("default target adds", count(p, OpKind::TargetAdd), 2);
+    expect_count("default scaled", st.target_terms_scaled, 1);
+    expect_count("default not split", st.target_terms_split, 0);
+    check_parity("target default", before, p, pts, 1e-15);
+  }
+  {
+    Prog p = before;
+    PassStats st;
+    pass_split_target_sums(p.m, p.fn, mode_options(FpMode::Fast), &st);
+    // Fast: a, s from the sum (+0 dropped), then s three times: a, 3 * s.
+    expect_count("fast target adds", count(p, OpKind::TargetAdd), 2);
+    expect_true("fast split", st.target_terms_split >= 3);
+    expect_count("fast scaled", st.target_terms_scaled, 2);
+    expect_count("fast adds gone", count(p, OpKind::Binary, BinaryOp::Add), 0);
+    check_parity("target fast", before, p, pts, 1e-15);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Repeated target terms in Default mode
+
+// Copies of target terms, as an unrolled loop over repeated data leaves
+// them. Each copy computes its term from its own reads of the parameters.
+Prog whole_terms_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    KernelSite site;
+    if (!bind_kernel_site(OP_NORMAL_LPDF, 0, {1, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("no OP_NORMAL_LPDF kernel");
+    const uint32_t s = b.add_site(site);
+    auto x = [&](int k) { return b.extract(th, {i32(b, k)}); };
+    // Four copies of normal_lpdf(2 * th[1] | 0.25, 1.5): one call stays.
+    for (int k = 0; k < 4; ++k) {
+      const ValueId y = mul(b, x(0), b.constant(2.0));
+      b.target_add(b.call_kernel(s, {y, b.constant(0.25), b.constant(1.5)},
+                                 {Type::scalar()})[0]);
+    }
+    // Three copies of exp(th[2]) + log(th[2]): the Add passes its seed to
+    // both terms, so one tree stays.
+    for (int k = 0; k < 3; ++k)
+      b.target_add(
+          add(b, b.unary(UnaryOp::Exp, x(1)), b.unary(UnaryOp::Log, x(1))));
+    // 3 * th[2] is a term and is read by exp: its adjoint is not whole, so
+    // that exp does not merge with the copy that has its own 3 * th[2].
+    const ValueId u = mul(b, x(1), b.constant(3.0));
+    b.target_add(u);
+    b.target_add(b.unary(UnaryOp::Exp, u));
+    b.target_add(b.unary(UnaryOp::Exp, mul(b, x(1), b.constant(3.0))));
+    // sin(th[1]) * th[1] and cos(th[1]) * th[1] are terms, and the sine is
+    // read only by its Mul, so the two copies merge. Each cosine is a term
+    // and is read by a Mul, so both stay, and so do the Muls that read them.
+    for (int k = 0; k < 2; ++k) {
+      b.target_add(mul(b, b.unary(UnaryOp::Sin, x(0)), x(0)));
+      const ValueId c = b.unary(UnaryOp::Cos, x(0));
+      b.target_add(c);
+      b.target_add(mul(b, c, x(0)));
+    }
+  });
+}
+
+void test_cse_whole_terms() {
+  const Prog before = whole_terms_program();
+  const std::vector<std::vector<double>> pts = {
+      {0.4, 1.3}, {-2.2, 0.05}, {7.0, 30.0}, {kNaN, 1.0}};
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+    Prog p = before;
+    PassStats st;
+    pass_cse(p.m, p.fn, mode_options(mode), &st);
+    pass_dce_and_cleanup(p.m, p.fn);
+    const int calls = count(p, OpKind::CallKernel);
+    const int exps = count(p, OpKind::Unary, UnaryOp::Exp);
+    const int logs = count(p, OpKind::Unary, UnaryOp::Log);
+    const int sines = count(p, OpKind::Unary, UnaryOp::Sin);
+    const int cosines = count(p, OpKind::Unary, UnaryOp::Cos);
+    if (mode == FpMode::Strict) {
+      expect_count(tag + "calls", calls, 4);
+      expect_count(tag + "exps", exps, 5);
+      expect_count(tag + "sines", sines, 2);
+      expect_count(tag + "cosines", cosines, 2);
+      check_parity(tag + "whole terms", before, p, pts);
+    } else {
+      expect_count(tag + "calls", calls, 1);
+      expect_count(tag + "exps", exps, 3);
+      expect_count(tag + "logs", logs, 1);
+      expect_count(tag + "sines", sines, 1);
+      expect_count(tag + "cosines", cosines, 2);
+      expect_count(tag + "muls: 2 * th[1], 3 * th[2] twice, sin, cos twice",
+                   count(p, OpKind::Binary, BinaryOp::Mul), 6);
+      expect_count(tag + "target adds kept", count(p, OpKind::TargetAdd), 16);
+      check_parity(tag + "whole terms", before, p, pts, 1e-15);
+    }
+    // The whole pipeline then scales the TargetAdds of one term.
+    Prog q = before;
+    const PassStats all = run_stanlir_passes(q.m, q.fn, mode_options(mode));
+    if (mode == FpMode::Strict) {
+      expect_count(tag + "nothing scaled", all.target_terms_scaled, 0);
+      check_parity(tag + "whole terms pipeline", before, q, pts);
+    } else {
+      expect_true(tag + "scaled", all.target_terms_scaled >= 5);
+      check_parity(tag + "whole terms pipeline", before, q, pts, 1e-14);
+    }
+  }
+}
+
+// Six copies of log1p(th[1]^2) as terms. With `loop`, a For loop also
+// adds exp(th[1]) on each of its 6 trips, so th[1] sums its adjoint from 6
+// contributions that cannot merge as well as from the copies; th[2] has
+// copies of its own term and nothing else.
+Prog mixed_terms_program(bool loop) {
+  return build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    auto x = [&](int k) { return b.extract(th, {i32(b, k)}); };
+    for (int k = 0; k < 6; ++k) {
+      b.target_add(b.unary(UnaryOp::Log1p, b.unary(UnaryOp::Square, x(0))));
+      b.target_add(b.unary(UnaryOp::Exp, x(1)));
+    }
+    if (loop)
+      b.for_loop(i32(b, 1), i32(b, 6), {},
+                 [&](ValueId, const std::vector<ValueId>&) {
+                   b.target_add(b.unary(UnaryOp::Exp, x(0)));
+                   return std::vector<ValueId>{};
+                 });
+  });
+}
+
+// Six copies of log1p(th[0]^2), and `reads` distinct terms th[0] * c that
+// do not merge, optionally with a loop over th[lo..hi] as well. The copies
+// merge when they make up most of th[0]'s contributions, and stay apart
+// when the reads that do not merge outnumber them, or when a loop reads
+// th[0]. A loop that reads only other elements does not stop them.
+void test_cse_mixed_ratio() {
+  const auto program = [](int reads, int lo, int hi) {
+    return build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(4));
+      auto x = [&](int k) { return b.extract(th, {i32(b, k)}); };
+      for (int k = 0; k < 6; ++k)
+        b.target_add(b.unary(UnaryOp::Log1p, b.unary(UnaryOp::Square, x(0))));
+      for (int k = 0; k < reads; ++k)
+        b.target_add(mul(b, x(0), b.constant(k + 2.0)));
+      if (lo >= 0)
+        b.for_loop(i32(b, lo), i32(b, hi), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     b.target_add(b.unary(UnaryOp::Exp, b.extract(th, {i})));
+                     return std::vector<ValueId>{};
+                   });
+    });
+  };
+  const std::vector<std::vector<double>> pts = {{0.4, 1.3, -0.2, 0.7},
+                                                {-2.2, 0.05, 1.5, -1.0}};
+  struct Case {
+    const char* name;
+    int reads, lo, hi, log1ps;
+  };
+  for (const Case& c : {Case{"mostly copies", 5, -1, -1, 1},
+                        Case{"mostly other reads", 8, -1, -1, 6},
+                        Case{"loop over other elements", 0, 1, 3, 1},
+                        Case{"loop over th[0]", 0, 0, 3, 6}}) {
+    const Prog before = program(c.reads, c.lo, c.hi);
+    Prog p = before;
+    pass_cse(p.m, p.fn, mode_options(FpMode::Default));
+    pass_dce_and_cleanup(p.m, p.fn);
+    expect_count(std::string(c.name) + " log1ps",
+                 count(p, OpKind::Unary, UnaryOp::Log1p), c.log1ps);
+    check_parity(c.name, before, p, pts, 1e-15);
+  }
+}
+
+void test_cse_mixed_terms() {
+  const std::vector<std::vector<double>> pts = {
+      {0.4, 1.3}, {-2.2, 0.05}, {7.0, -3.0}};
+  for (bool loop : {false, true}) {
+    const std::string tag = loop ? "with loop " : "without loop ";
+    const Prog before = mixed_terms_program(loop);
+    Prog p = before;
+    pass_cse(p.m, p.fn, mode_options(FpMode::Default));
+    pass_dce_and_cleanup(p.m, p.fn);
+    // The copies that only th[2] reaches merge either way. The copies that
+    // th[1] reaches merge only when nothing else adds to th[1]'s adjoint
+    // more than a few times: a loop that does keeps CmdStan's order.
+    expect_count(tag + "exps", count(p, OpKind::Unary, UnaryOp::Exp),
+                 loop ? 2 : 1);
+    expect_count(tag + "log1ps", count(p, OpKind::Unary, UnaryOp::Log1p),
+                 loop ? 6 : 1);
+    check_parity(tag + "mixed terms", before, p, pts, 1e-15);
+  }
+}
+
+// Two copies of a product of a parameter matrix, the first of which
+// nothing reads, as lowering leaves a copy of an expression that it then
+// does not use. It stays only because a kernel call may throw. The second
+// merges into it in every mode: the first copy's adjoint is zero, so the
+// merged pullback adds what the second added, and no op between the two
+// adds to an adjoint. With a term between them, which reads the
+// parameters, the merge would move the product's pullback past that
+// term's, and Strict keeps both.
+void test_cse_adjoint_free_copies() {
+  KernelSite gemm;
+  if (!bind_kernel_site(OP_GEMM, 0, {4, 4}, 4, {2, 2, 2}, nullptr, &gemm))
+    throw std::logic_error("no OP_GEMM kernel");
+  for (bool between : {false, true}) {
+    const std::string tag = between ? "term between " : "";
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::mat(2, 2));
+          const ValueId x = b.data(Type::mat(2, 2), 0);
+          const uint32_t s0 = b.add_site(gemm), s1 = b.add_site(gemm);
+          b.call_kernel(s0, {x, th}, {Type::mat(2, 2)});
+          if (between)
+            b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, th)));
+          const ValueId g = b.call_kernel(s1, {x, th}, {Type::mat(2, 2)})[0];
+          b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, g)));
+        },
+        {0.5, -1.25, 2.0, 3.5});
+    for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+      Prog p = before;
+      pass_cse(p.m, p.fn, mode_options(mode));
+      pass_dce_and_cleanup(p.m, p.fn);
+      const std::string at =
+          tag + (mode == FpMode::Strict ? "strict" : "default");
+      expect_count(at + " products", count(p, OpKind::CallKernel),
+                   between ? 2 : 1);
+      check_parity(at + " adjoint-free copies", before, p,
+                   {{0.1, -0.7, 1.3, 2.0}, {kNaN, 1.0, 0.5, -3.0}});
+    }
+  }
+}
+
+// for (i in 1:12) if (y[i] == 0) target += log_mix(p, 0, -exp(a)): a term
+// that does not depend on the trip, added on the trips whose data select
+// it. Default mode adds it once, times the number of such trips; with a
+// NaN parameter the term's error is the one that the first such trip
+// raised. `none`: no trip selects it, and nothing is added.
+Prog counted_term_program(bool none) {
+  std::vector<double> y = {0, 1, 0, 2, 0, 0, 3, 0, 1, 0, 0, 4};
+  if (none)
+    for (double& v : y) v += 1;
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::vec(2));
+        const ValueId p =
+            b.unary(UnaryOp::InvLogit, b.extract(th, {i32(b, 0)}));
+        const ValueId l = b.unary(
+            UnaryOp::Neg, b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)})));
+        const ValueId x = b.data(Type::vec(12), 0);
+        b.target_add(b.unary(UnaryOp::Log1m, p));
+        b.for_loop(i32(b, 0), i32(b, 11), {},
+                   [&](ValueId i, const std::vector<ValueId>&) {
+                     const ValueId yi =
+                         b.cast(CastOp::ToI32, b.extract(x, {i}));
+                     b.if_else(
+                         b.cmp(CmpOp::Eq, yi, i32(b, 0)),
+                         [&]() {
+                           b.target_add(b.emit1(
+                               OpKind::Ternary, (uint16_t)TernaryOp::LogMix,
+                               {p, b.constant(0.0), l}, Type::scalar()));
+                           return std::vector<ValueId>{};
+                         },
+                         [&]() { return std::vector<ValueId>{}; });
+                     return std::vector<ValueId>{};
+                   });
+      },
+      y);
+}
+
+void test_hoist_counted_terms() {
+  for (bool none : {false, true}) {
+    const std::string tag = none ? "no trip " : "";
+    const Prog before = counted_term_program(none);
+    for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+      Prog p = before;
+      run_stanlir_passes(p.m, p.fn, mode_options(mode));
+      const bool strict = mode == FpMode::Strict;
+      const std::string at = tag + (strict ? "strict" : "default");
+      expect_count(at + " loops", count(p, OpKind::For), strict ? 1 : 0);
+      expect_count(at + " log_mix terms", count(p, OpKind::Ternary),
+                   strict || !none ? 1 : 0);
+      // With no trip, exp(th[2]) is dead and goes, as dead ops do, so a
+      // NaN th[2] no longer reaches its gradient through a zero adjoint.
+      std::vector<std::vector<double>> pts = {{0.3, -0.2}, {kNaN, 0.5}};
+      if (!none) pts.push_back({1.5, kNaN});
+      check_parity(at + " counted term", before, p, pts, strict ? 0.0 : 1e-14);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Runs of scalar density terms
+
+// 40 scalar normal_lpdf terms, each added to the target on its own, as an
+// unrolled loop leaves them. With `carried`, each location adds the one
+// before it, as a recurrence does.
+Prog density_run_program(bool carried) {
+  return build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(40));
+    KernelSite site;
+    if (!bind_kernel_site(OP_NORMAL_LPDF, 0, {1, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("no OP_NORMAL_LPDF kernel");
+    const uint32_t s = b.add_site(site);
+    const ValueId sigma = b.constant(1.5);
+    ValueId mu = b.constant(0.25);
+    for (int k = 0; k < 40; ++k) {
+      const ValueId x = b.extract(th, {i32(b, k)});
+      const ValueId y = mul(b, x, b.constant(1.0 + 0.125 * k));
+      if (carried) mu = add(b, mu, x);
+      b.target_add(b.call_kernel(s, {y, mu, sigma}, {Type::scalar()})[0]);
+    }
+  });
+}
+
+void test_sum_density_runs() {
+  std::vector<double> pt(40);
+  for (int k = 0; k < 40; ++k) pt[(size_t)k] = 0.3 * k - 5.0;
+  {
+    const Prog before = density_run_program(false);
+    Prog p = before;
+    PassStats st;
+    expect_count("density run summed", pass_sum_density_runs(p.m, p.fn, &st),
+                 1);
+    expect_count("density run terms", st.target_terms_summed, 40);
+    expect_count("density run target adds", count(p, OpKind::TargetAdd), 1);
+    // The terms' adjoints are 1 in either order, so the gradient keeps its
+    // bits; the value moves by rounding only.
+    check_parity("density run", before, p, {pt}, 1e-14);
+    const auto a = compile(before), c = compile(p);
+    const Outcome want = evaluate(*a, pt), got = evaluate(*c, pt);
+    for (size_t k = 0; k < want.grad.size(); ++k)
+      expect_match("density run grad[" + std::to_string(k) + "] bits",
+                   got.grad[k], want.grad[k], 0.0);
+  }
+  {
+    // A carried location makes each term one level deeper than the one
+    // before, so no run forms and CmdStan's order stays.
+    const Prog before = density_run_program(true);
+    Prog p = before;
+    expect_count("recurrence not summed", pass_sum_density_runs(p.m, p.fn), 0);
+    expect_count("recurrence target adds", count(p, OpKind::TargetAdd), 40);
+    check_parity("recurrence", before, p, {pt});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GP covariance with a diagonal update
+
+void test_gp_cov_fusion() {
+  const int n = 4, d = 1;
+  KernelSite gp;
+  const bool bound = bind_kernel_site(
+      OP_GP_COV, (uint8_t)GpCovMode{kGpExpQuad, false, false}.byte(),
+      {n * d, 1, 1}, n * n, {n, d}, nullptr, &gp);
+  expect_true("gp kernel registered", bound);
+  if (!bound) return;
+  const std::vector<double> xs = {0.0, 0.5, 1.3, 2.0};
+  auto program = [&](bool unrolled, bool jitter_param) {
+    return build(
+        [&](Builder& b) {
+          const ValueId alpha = b.param(Type::scalar());
+          const ValueId rho = b.param(Type::scalar());
+          const ValueId delta =
+              jitter_param ? b.param(Type::scalar()) : ValueId{};
+          const ValueId x = b.data(Type::vec(n * d), 0);
+          const uint32_t site = b.add_site(gp);
+          const ValueId k =
+              b.call_kernel(site, {x, alpha, rho}, {Type::mat(n, n)})[0];
+          ValueId kd;
+          if (unrolled) {
+            kd = k;
+            for (int j = 0; j < n; ++j) {
+              const ValueId r = b.extract(kd, {i32(b, j), i32(b, j)});
+              const ValueId jit = jitter_param ? delta : b.constant(1e-3);
+              kd = b.insert(kd, {i32(b, j), i32(b, j)}, add(b, r, jit));
+            }
+          } else {
+            kd = b.for_loop(
+                i32(b, 1), i32(b, n), {k},
+                [&](ValueId i, const std::vector<ValueId>& c) {
+                  const ValueId im = b.binary(BinaryOp::ISub, i, i32(b, 1));
+                  const ValueId r = b.extract(c[0], {im, im});
+                  const ValueId jit = jitter_param ? delta : b.constant(1e-3);
+                  return std::vector<ValueId>{
+                      b.insert(c[0], {im, im}, add(b, jit, r))};
+                })[0];
+          }
+          std::vector<double> wv;
+          for (int j = 0; j < n * n; ++j) wv.push_back(0.1 * (j % 5) - 0.15);
+          b.target_add(b.reduce(ReduceOp::Sum, mul(b, kd, b.constant_vec(wv))));
+        },
+        xs);
+  };
+  for (bool unrolled : {false, true})
+    for (bool jp : {false, true}) {
+      const std::string tag = std::string(unrolled ? "unrolled " : "loop ") +
+                              (jp ? "param jitter " : "const jitter ");
+      const Prog before = program(unrolled, jp);
+      Prog p = before;
+      // The proofs that the indices are in range come first, as in the
+      // pipeline.
+      pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default));
+      pass_dce_and_cleanup(p.m, p.fn);
+      PassStats st;
+      pass_fuse_gp_diagonal_updates(p.m, p.fn, &st);
+      pass_dce_and_cleanup(p.m, p.fn);
+      expect_count(tag + "fused", st.gp_diag_fused, 1);
+      expect_count(tag + "no loop", count(p, OpKind::For), 0);
+      expect_count(tag + "no inserts", count(p, OpKind::Insert), 0);
+      const ir::Op* kop = find_op(p, OpKind::CallKernel);
+      expect_true(tag + "kernel takes the jitter", kop && kop->n_in == 4);
+      std::vector<std::vector<double>> pts = {{1.2, 0.7}, {0.5, 2.0}};
+      if (jp)
+        for (auto& v : pts) v.push_back(0.01);
+      // The kernel sums the jitter's adjoint over the diagonal in its own
+      // order.
+      check_parity(tag + "gp fusion", before, p, pts, 1e-14);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Store forwarding
+
+Prog store_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId base = b.broadcast(b.constant(0.5), Type::vec(3));
+    const ValueId a = b.unary(UnaryOp::Exp, th);
+    const ValueId v1 = b.insert(base, {i32(b, 0)}, a);
+    const ValueId e0 = b.extract(v1, {i32(b, 0)});  // -> a
+    const ValueId e1 = b.extract(v1, {i32(b, 1)});  // -> base[1] -> 0.5
+    // Overwritten store.
+    const ValueId w1 = b.insert(v1, {i32(b, 2)}, b.unary(UnaryOp::Sin, th));
+    const ValueId w2 = b.insert(w1, {i32(b, 2)}, b.unary(UnaryOp::Cos, th));
+    b.target_add(b.reduce(ReduceOp::Sum, w2));
+    b.target_add(mul(b, e0, e1));
+    // In a loop: write element i, read it back.
+    const auto f = b.for_loop(i32(b, 0), i32(b, 2), {base, b.constant(0.0)},
+                              [&](ValueId i, const std::vector<ValueId>& c) {
+                                const ValueId x =
+                                    mul(b, th, b.cast(CastOp::ToF64, i));
+                                const ValueId u = b.insert(c[0], {i}, x);
+                                const ValueId r = b.extract(u, {i});
+                                return std::vector<ValueId>{
+                                    u, add(b, c[1], b.unary(UnaryOp::Exp, r))};
+                              });
+    b.target_add(f[1]);
+    b.target_add(b.reduce(ReduceOp::Sum, f[0]));
+    // In a branch: every element written, so one Concat.
+    const auto r = b.if_else(
+        b.cmp(CmpOp::Gt, th, b.constant(0.0)),
+        [&] {
+          ValueId z = b.broadcast(b.constant(0.0), Type::vec(3));
+          z = b.insert(z, {i32(b, 1)}, a);
+          z = b.insert(z, {i32(b, 0)}, th);
+          z = b.insert(z, {i32(b, 2)}, b.unary(UnaryOp::Sin, th));
+          return std::vector<ValueId>{z};
+        },
+        [&] { return std::vector<ValueId>{base}; });
+    b.target_add(
+        b.reduce(ReduceOp::Sum, mul(b, r[0], b.constant_vec({1, 2, 3}))));
+  });
+}
+
+void test_store_forward_and_dead_stores() {
+  const Prog before = store_program();
+  Prog p = before;
+  PassStats st;
+  PassOptions o = mode_options(FpMode::Fast);
+  pass_const_fold_and_licm(p.m, p.fn, o);  // index proofs
+  pass_forward_stores_and_inplace(p.m, p.fn, o, &st);
+  pass_dce_and_cleanup(p.m, p.fn);
+  expect_true("forwarded", st.stores_forwarded >= 3);
+  expect_true("dead stores", st.dead_stores_elided >= 2);
+  expect_count("sin of the overwritten store gone",
+               count(p, OpKind::Unary, UnaryOp::Sin), 1);
+  expect_count("extracts gone", count(p, OpKind::Extract), 0);
+  expect_count("one concat", count(p, OpKind::Concat), 1);
+  expect_true("inserts fewer",
+              count(p, OpKind::Insert) < count(before, OpKind::Insert));
+  check_parity("store forward fast", before, p, {{0.4}, {-1.3}, {kNaN}}, 1e-15);
+  // Strict forwards only values without an adjoint.
+  Prog s = before;
+  PassOptions so = mode_options(FpMode::Strict);
+  pass_const_fold_and_licm(s.m, s.fn, so);
+  pass_forward_stores_and_inplace(s.m, s.fn, so);
+  pass_dce_and_cleanup(s.m, s.fn);
+  expect_count("strict: overwritten store still goes",
+               count(s, OpKind::Unary, UnaryOp::Sin), 1);
+  check_parity("store forward strict", before, s, {{0.4}, {-1.3}, {kNaN}});
+
+  // An overwritten store whose index may be out of range goes only when
+  // nothing with an effect runs between the two stores.
+  const Prog guard = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId k = b.data(Type::scalar(Elem::I32), 0);
+        const ValueId base = b.broadcast(th, Type::vec(2));
+        const ValueId w1 = b.insert(base, {k}, b.constant(1.0));
+        b.print("between ", {th});
+        const ValueId w2 = b.insert(w1, {k}, b.constant(2.0));
+        b.target_add(b.reduce(ReduceOp::Sum, w2));
+      },
+      {5.0});
+  Prog g = guard;
+  PassOptions go = mode_options(FpMode::Fast);
+  go.const_fold = false;
+  pass_forward_stores_and_inplace(g.m, g.fn, go);
+  expect_count("store kept across a print", count(g, OpKind::Insert), 2);
+  check_parity("store guard", guard, g, {{0.5}});
+}
+
+// ---------------------------------------------------------------------------
+// FMA
+
+Prog fma_program(bool fused_by_hand) {
+  return build([fused_by_hand](Builder& b) {
+    const ValueId a = b.param(Type::scalar());
+    const ValueId x = b.param(Type::scalar());
+    const ValueId c = b.param(Type::scalar());
+    const ValueId v = b.param(Type::vec(3));
+    auto ab = [&] { return mul(b, a, x); };
+    ValueId y1, y2, y3, y4, y5;
+    if (fused_by_hand) {
+      y1 = b.fma(a, x, c);
+      y2 = b.fma(a, x, c);
+      y3 = b.fma(a, x, b.unary(UnaryOp::Neg, c));
+      y4 = b.fma(b.unary(UnaryOp::Neg, a), x, c);
+      y5 = b.fma(v, a, b.constant(0.25));
+    } else {
+      y1 = add(b, ab(), c);
+      y2 = add(b, c, ab());
+      y3 = b.binary(BinaryOp::Sub, ab(), c);
+      y4 = b.binary(BinaryOp::Sub, c, ab());
+      y5 = add(b, mul(b, v, a), b.constant(0.25));
+    }
+    b.target_add(y1);
+    b.target_add(y2);
+    b.target_add(y3);
+    b.target_add(y4);
+    b.target_add(b.reduce(ReduceOp::Sum, y5));
+    // A product with a second use is not fused.
+    const ValueId p = mul(b, x, c);
+    b.target_add(add(b, p, a));
+    b.target_add(p);
+  });
+}
+
+void test_fuse_fma_modes() {
+  const Prog before = fma_program(false);
+  const Prog hand = fma_program(true);
+  const std::vector<std::vector<double>> pts = {
+      {0.1, 3.0, 0.3, 0.2, -1.0, 7.0}, {1e8, 1e-8 + 1.0, -1e8, 1, 2, 3}};
+  for (FpMode mode : {FpMode::Default, FpMode::Fast, FpMode::Strict}) {
+    const std::string tag = mode == FpMode::Strict ? "strict "
+                            : mode == FpMode::Fast ? "fast "
+                                                   : "default ";
+    Prog p = before;
+    PassStats st;
+    const PassOptions o = mode_options(mode);
+    // As run_stanlir_passes: only Fast mode contracts.
+    pass_fuse_fma(p.m, p.fn, o.fuse_fma && mode == FpMode::Fast, &st);
+    const int want = mode == FpMode::Fast ? 5 : 0;
+    expect_count(tag + "fma count", count(p, OpKind::Ternary, TernaryOp::Fma),
+                 want);
+    expect_count(tag + "fma_fused", st.fma_fused, want);
+    if (mode != FpMode::Fast) {
+      check_parity(tag + "fma", before, p, pts);
+    } else {
+      // The same bits as the same program written with fma by hand.
+      check_parity(tag + "fma vs hand-fused", hand, p, pts);
+      // And close to the unfused program away from cancellation.
+      check_parity(tag + "fma vs unfused", before, p, {pts[0]}, 1e-14);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dot products of runs
+
+// target += dot(theta[sa:sa+n], d[sb:sb+n]) and friends, for runtime starts
+// read from data (sa odd and even) and lengths 1..9 and 17.
+Prog run_dot_program(int64_t n, int32_t sa, int32_t sb, uint8_t variant,
+                     int case_kind) {
+  const int64_t len = 40;
+  std::vector<double> data((size_t)len);
+  for (int64_t k = 0; k < len; ++k)
+    data[(size_t)k] = std::sin(0.7 * (double)k + 0.3) * 1e3 + (double)k / 7;
+  data.push_back((double)sa);
+  data.push_back((double)sb);
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::vec((int32_t)len));
+        const ValueId d = b.data(Type::vec((int32_t)len), 0);
+        const ValueId ia = b.data(Type::scalar(Elem::I32), len);
+        const ValueId ib = b.data(Type::scalar(Elem::I32), len + 1);
+        KernelSite site;
+        if (!bind_kernel_site(OP_DOT, variant, {n, n}, 1, {}, nullptr, &site))
+          throw std::logic_error("no OP_DOT kernel");
+        const uint32_t s = b.add_site(site);
+        auto dot = [&](ValueId x, ValueId y) {
+          return b.call_kernel(s, {x, y}, {Type::scalar()})[0];
+        };
+        // A container that no parameter or Arg is, so the Bwd cannot read it
+        // in place.
+        const ValueId scaled = mul(b, th, b.constant(1.5));
+        // Name each run before the dot: compilers evaluate a call's
+        // arguments in different orders, and the pass depends on which run
+        // comes first (see case 4).
+        switch (case_kind) {
+          case 0: {  // an active run and a data run: both fuse
+            const ValueId x = b.gather_run(th, ia, (int32_t)n);
+            const ValueId y = b.gather_run(d, ib, (int32_t)n);
+            b.target_add(dot(x, y));
+            break;
+          }
+          case 1: {  // two runs of a parameter, both active: both fuse
+            const ValueId x = b.gather_run(th, ib, (int32_t)n);
+            const ValueId y = b.gather_run(th, ia, (int32_t)n);
+            b.target_add(dot(x, y));
+            break;
+          }
+          case 2: {  // a run of a computed container against an active run:
+                     // the container's run is read by the Bwd, so it stays
+            const ValueId x = b.gather_run(scaled, ia, (int32_t)n);
+            const ValueId y = b.gather_run(th, ib, (int32_t)n);
+            b.target_add(dot(x, y));
+            break;
+          }
+          case 3: {  // a run against a whole vector computed before it
+            const ValueId e =
+                b.unary(UnaryOp::Exp, b.gather_run(d, ib, (int32_t)n));
+            b.target_add(dot(b.gather_run(th, ia, (int32_t)n), e));
+            break;
+          }
+          default: {  // the same, computed after the run: the run's check
+                      // cannot move past the other run's, so nothing fuses
+            const ValueId g = b.gather_run(th, ia, (int32_t)n);
+            b.target_add(
+                dot(g, b.unary(UnaryOp::Exp, b.gather_run(d, ib, (int32_t)n))));
+            break;
+          }
+        }
+      },
+      data);
+}
+
+void test_fuse_run_dots() {
+  std::vector<double> x0(40), x1(40);
+  for (int k = 0; k < 40; ++k) {
+    x0[(size_t)k] = 0.1 * k - 1.3;
+    x1[(size_t)k] = std::cos(1.1 * k) * 1e-3 + 1e2 * (k % 3);
+  }
+  const std::vector<std::vector<double>> pts = {x0, x1};
+  for (uint8_t variant : {uint8_t{0}, kDotEigen})
+    for (int kind = 0; kind < 5; ++kind)
+      for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 17})
+        for (int32_t sa : {0, 1, 2, 3, 5}) {
+          const int32_t sb = (int32_t)(40 - n - sa % 3);
+          const std::string tag = "run dot v" + std::to_string(variant) +
+                                  " case " + std::to_string(kind) + " n" +
+                                  std::to_string(n) + " sa" +
+                                  std::to_string(sa);
+          const Prog before = run_dot_program(n, sa, sb, variant, kind);
+          Prog p = before;
+          PassStats st;
+          const int fused = pass_fuse_run_dots(p.m, p.fn, true, &st);
+          const int want = kind == 4 ? 0 : 1;
+          expect_count(tag + " fused", fused, want);
+          expect_count(tag + " dots_fused", st.dots_fused, want);
+          expect_count(tag + " DotRun", count(p, OpKind::DotRun), want);
+          // Case 2 keeps the computed container's run, cases 3 and 4 the
+          // data run under exp; the rest fuse every run.
+          expect_count(tag + " Gathers left", count(p, OpKind::Gather),
+                       kind == 4   ? 2
+                       : kind >= 2 ? 1
+                                   : 0);
+          check_parity(tag, before, p, pts);
+          check_parity(tag + " native", before, p, pts, 0.0, true);
+        }
+  // A run past the end throws the Gather's error, from the dot.
+  for (int kind : {0, 1}) {
+    const Prog before = run_dot_program(5, 37, 2, 0, kind);
+    Prog p = before;
+    expect_count("run dot out of range fused",
+                 pass_fuse_run_dots(p.m, p.fn, true), 1);
+    check_parity("run dot out of range", before, p, pts);
+    check_parity("run dot out of range native", before, p, pts, 0.0, true);
+  }
+  // Without a gradient, the computed container's run fuses too.
+  {
+    Prog p = run_dot_program(4, 3, 7, 0, 2);
+    expect_count("run dot values only", pass_fuse_run_dots(p.m, p.fn, false),
+                 1);
+    expect_count("run dot values only Gathers", count(p, OpKind::Gather), 0);
+  }
+}
+
+// Long Gathers of an active container at constant indices, sorted (as an
+// index by group) and unsorted, become calls of OP_GATHER, whose pullback
+// sums each element's adjoints in another order. A short Gather, a run
+// Gather, a Gather of data and a Gather with an index out of range stay.
+int count_kernel(const Prog& p, uint16_t opcode, int* elementwise);
+
+void test_gather_kernels() {
+  std::vector<double> x;
+  for (int k = 0; k < 40; ++k) x.push_back(0.4 + 0.05 * k);
+  for (bool bad : {false, true}) {
+    const Prog before = build(
+        [bad](Builder& b) {
+          const ValueId th = b.param(Type::vec(20));
+          const ValueId xd = b.data(Type::vec(40), 0);
+          std::vector<int32_t> sorted, mixed, small, inactive;
+          for (int k = 0; k < 40; ++k) {
+            sorted.push_back(k * 20 / 40);
+            mixed.push_back((k * 7 + 3) % 20);
+            inactive.push_back((k * 3) % 40);
+          }
+          if (bad) mixed[17] = 20;
+          for (int k = 0; k < 5; ++k) small.push_back(19 - 2 * k);
+          const auto term = [&](ValueId v, ValueId w) {
+            b.target_add(
+                b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, mul(b, v, w))));
+          };
+          term(b.gather(th, b.constant_ivec(sorted)), xd);
+          term(b.gather(th, b.constant_ivec(mixed)),
+               b.gather(xd, b.constant_ivec(inactive)));
+          term(b.gather(th, b.constant_ivec(small)),
+               b.gather_run(th, i32(b, 3), 5));
+          term(b.gather_run(th, i32(b, 1), 18),
+               b.gather_run(th, i32(b, 2), 18));
+        },
+        x);
+    std::vector<std::vector<double>> pts;
+    for (int q = 0; q < 3; ++q) {
+      std::vector<double> t;
+      for (int k = 0; k < 20; ++k) t.push_back(std::sin(1.3 * k + q) * (q + 1));
+      pts.push_back(t);
+    }
+    const std::string tag = bad ? "gather kernels bad index" : "gather kernels";
+    Prog p = before;
+    const int made = pass_gather_kernels(p.m, p.fn);
+    expect_count(tag + " made", made, bad ? 1 : 2);
+    expect_count(tag + " kernels", count_kernel(p, OP_GATHER, nullptr),
+                 bad ? 1 : 2);
+    expect_count(tag + " Gathers left", count(p, OpKind::Gather), bad ? 6 : 5);
+    check_parity(tag, before, p, pts, 1e-14);
+    check_parity(tag + " native", before, p, pts, 1e-14, true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DCE and control folding
+
+void test_dce_constant_if_zero_for_dead_carried() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto r = b.if_else(
+        const_i1(b, true),
+        [&] { return std::vector<ValueId>{b.unary(UnaryOp::Exp, th)}; },
+        [&] {
+          b.reject("never reached");
+          return std::vector<ValueId>{th};
+        });
+    const auto z =
+        b.for_loop(i32(b, 5), i32(b, 2), {th},
+                   [&](ValueId, const std::vector<ValueId>& c) {
+                     return std::vector<ValueId>{mul(b, c[0], b.constant(2.0))};
+                   });
+    const auto o =
+        b.for_loop(i32(b, 7), i32(b, 7), {b.constant(1.0)},
+                   [&](ValueId i, const std::vector<ValueId>& c) {
+                     return std::vector<ValueId>{
+                         mul(b, mul(b, c[0], th), b.cast(CastOp::ToF64, i))};
+                   });
+    const auto dl =
+        b.for_loop(i32(b, 0), i32(b, 3), {b.constant(0.0), b.constant(0.0)},
+                   [&](ValueId, const std::vector<ValueId>& c) {
+                     return std::vector<ValueId>{add(b, c[0], th),
+                                                 add(b, c[1], b.constant(1.0))};
+                   });
+    const auto wl = b.while_loop(
+        {i32(b, 0), b.constant(0.0), b.constant(0.0)},
+        [&](const std::vector<ValueId>& c) {
+          return std::make_pair(b.cmp(CmpOp::Lt, c[0], i32(b, 2)), c);
+        },
+        [&](const std::vector<ValueId>& c) {
+          return std::vector<ValueId>{b.binary(BinaryOp::IAdd, c[0], i32(b, 1)),
+                                      add(b, c[1], th),
+                                      add(b, c[2], b.unary(UnaryOp::Cos, th))};
+        });
+    b.unary(UnaryOp::Sin, th);  // dead
+    b.print("theta = ", {th});
+    b.check_index(i32(b, 2), 3);
+    b.if_else(
+        b.cmp(CmpOp::Gt, th, b.constant(5.0)),
+        [&] {
+          b.reject("theta too large: ", {th});
+          return std::vector<ValueId>{};
+        },
+        [&] { return std::vector<ValueId>{}; });
+    b.target_add(
+        add(b, add(b, add(b, r[0], z[0]), add(b, o[0], dl[0])), wl[1]));
+  });
+  Prog p = before;
+  PassStats st;
+  pass_dce_and_cleanup(p.m, p.fn, &st);
+  expect_count("constant If, empty and one-trip loops folded",
+               st.branches_folded, 3);
+  expect_count("one If left", count(p, OpKind::If), 1);
+  expect_count("one For left", count(p, OpKind::For), 1);
+  const ir::Op* f = find_op(p, OpKind::For);
+  expect_true("dead carried value pruned", f && f->n_out == 1);
+  const ir::Op* w = find_op(p, OpKind::While);
+  expect_true("dead while carry pruned", w && w->n_out == 2 && w->n_in == 2);
+  expect_count("carried_pruned", st.carried_pruned, 3);
+  expect_count("dead sin removed", count(p, OpKind::Unary, UnaryOp::Sin), 0);
+  expect_count("cos in a dead carry removed",
+               count(p, OpKind::Unary, UnaryOp::Cos), 0);
+  expect_count("print kept", count(p, OpKind::Print), 1);
+  expect_count("reachable reject kept", count(p, OpKind::Reject), 1);
+  expect_count("check_index kept", count(p, OpKind::CheckIndex), 1);
+  check_parity("dce", before, p, {{0.5}, {-0.25}, {6.0}, {kNaN}});
+
+  // The proof pass removes the CheckIndex of a constant in range.
+  Prog q = before;
+  pass_const_fold_and_licm(q.m, q.fn, mode_options(FpMode::Strict));
+  pass_dce_and_cleanup(q.m, q.fn);
+  expect_count("check of 2 in [1, 3] removed", count(q, OpKind::CheckIndex), 0);
+  expect_count("print still kept", count(q, OpKind::Print), 1);
+  check_parity("dce after proofs", before, q, {{0.5}, {6.0}});
+
+  // A failing check stays.
+  const Prog bad = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    b.check_index(i32(b, 4), 3);
+    b.target_add(th);
+  });
+  Prog bq = bad;
+  run_stanlir_passes(bq.m, bq.fn);
+  expect_count("failing check kept", count(bq, OpKind::CheckIndex), 1);
+  check_parity("failing check", bad, bq, {{0.5}});
+}
+
+// ---------------------------------------------------------------------------
+// Vectorizing simple loops for the interpreter
+
+void test_vectorize_for_interp() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(4));
+    const auto acc = b.for_loop(
+        i32(b, 0), i32(b, 3), {b.constant_vec({0, 0, 0, 0})},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId x = b.extract(th, {i});
+          const ValueId y = mul(b, b.unary(UnaryOp::Exp, x), b.constant(2.0));
+          return std::vector<ValueId>{b.insert(c[0], {i}, y)};
+        });
+    b.target_add(b.reduce(ReduceOp::Sum,
+                          mul(b, acc[0], b.constant_vec({1, -2, 3, 0.5}))));
+    b.for_loop(
+        i32(b, 1), i32(b, 4), {}, [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId im = b.binary(BinaryOp::ISub, i, i32(b, 1));
+          const ValueId x = b.extract(th, {im});
+          b.target_add(b.unary(UnaryOp::Log1p, b.unary(UnaryOp::Square, x)));
+          return std::vector<ValueId>{};
+        });
+  });
+  Prog p = before;
+  PassStats st;
+  const PassOptions o = mode_options(FpMode::Strict);
+  pass_const_fold_and_licm(p.m, p.fn, o);
+  pass_vectorize_for_interp(p.m, p.fn, &st);
+  pass_dce_and_cleanup(p.m, p.fn);
+  expect_count("loops vectorized", st.loops_vectorized, 2);
+  expect_count("no loops left", count(p, OpKind::For), 0);
+  expect_count("no element reads", count(p, OpKind::Extract), 0);
+  check_parity("vectorize", before, p,
+               {{0.1, -0.5, 2.0, 0.0}, {kNaN, 1.0, -kInf, 3.0}});
+}
+
+// A loop that divides data by an active scalar. Division has no
+// elementwise kernel, so the vectorized loop reads the scalar through a
+// Gather, whose pullback adds the trips' contributions in the loop's
+// descending order, and the gradient keeps the loop's bits.
+void test_vectorize_active_scalar_order() {
+  std::vector<double> data;
+  for (int k = 0; k < 64; ++k)
+    data.push_back((k % 2 ? -1.0 : 1.0) * (1.0 + 1e-3 * k) * 1e8 + 0.1 * k);
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::vec(2));
+        const ValueId s = b.extract(th, {i32(b, 0)});
+        const ValueId u = b.extract(th, {i32(b, 1)});
+        const ValueId x = b.data(Type::vec(64), 0);
+        std::vector<double> zeros(64, 0.0);
+        const auto acc =
+            b.for_loop(i32(b, 0), i32(b, 63), {b.constant_vec(zeros)},
+                       [&](ValueId i, const std::vector<ValueId>& c) {
+                         const ValueId y = b.binary(
+                             BinaryOp::Div,
+                             b.binary(BinaryOp::Div, b.extract(x, {i}), s), u);
+                         return std::vector<ValueId>{b.insert(c[0], {i}, y)};
+                       });
+        b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, acc[0])));
+      },
+      data);
+  Prog p = before;
+  PassStats st;
+  pass_vectorize_for_interp(p.m, p.fn, &st);
+  pass_dce_and_cleanup(p.m, p.fn);
+  expect_count("loops vectorized", st.loops_vectorized, 1);
+  expect_count("one Gather per scalar", count(p, OpKind::Gather), 2);
+  check_parity("active scalar order", before, p,
+               {{0.3, -1.7}, {1e-3, 2.5}, {-4.0, 1e6}});
+}
+
+int count_kernel(const Prog& p, uint16_t opcode, int* elementwise);
+
+// y[i] = s * x[i] + u and z[i] = x[i] * b[2] - x[i], with active scalars s
+// and u and an element b[2] that every trip reads. Each add, subtract and
+// multiply of more than kPairwiseBlock lanes becomes its elementwise
+// kernel, which takes a loop-invariant scalar without a Gather: each lane
+// keeps the native op's bits, and the scalar's adjoint is the pairwise sum
+// of the lanes' contributions (pairwise_sum.hpp), within a few ULP of the
+// loop's descending sum for these well-conditioned terms. b[2] is read
+// once, before the loop. Short loops keep the Binary ops; Strict keeps
+// the loop.
+void test_vectorize_scalar_kernels() {
+  for (int trip : {64, 6}) {
+    std::vector<double> data;
+    for (int k = 0; k < trip; ++k) data.push_back(0.5 + 0.03 * k);
+    const Prog before = build(
+        [trip](Builder& b) {
+          const ValueId th = b.param(Type::vec(5));
+          const ValueId s = b.extract(th, {i32(b, 0)});
+          const ValueId u = b.extract(th, {i32(b, 1)});
+          const ValueId x = b.data(Type::vec(trip), 0);
+          std::vector<double> zeros((size_t)trip, 0.0);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, trip - 1),
+              {b.constant_vec(zeros), b.constant_vec(zeros)},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId xi = b.extract(x, {i});
+                const ValueId y = add(b, mul(b, s, xi), u);
+                const ValueId z = b.binary(
+                    BinaryOp::Sub, mul(b, xi, b.extract(th, {i32(b, 2)})), xi);
+                return std::vector<ValueId>{b.insert(c[0], {i}, y),
+                                            b.insert(c[1], {i}, z)};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, acc[0])));
+          b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, acc[1])));
+        },
+        data);
+    const std::string tag = "trip " + std::to_string(trip) + " ";
+    const std::vector<std::vector<double>> pts = {
+        {0.3, -1.7, 0.2, 0, 0}, {1.1, 2.5, -0.4, 0, 0}, {-4.0, 0.5, 1.5, 0, 0}};
+    Prog p = before;
+    PassStats st;
+    pass_vectorize_for_interp(p.m, p.fn, &st);
+    pass_dce_and_cleanup(p.m, p.fn);
+    expect_count(tag + "loops vectorized", st.loops_vectorized, 1);
+    const bool long_loop = trip > (int)kPairwiseBlock;
+    expect_count(tag + "mul kernels", count_kernel(p, OP_MUL, nullptr),
+                 long_loop ? 2 : 0);
+    expect_count(tag + "add kernels", count_kernel(p, OP_ADD, nullptr),
+                 long_loop ? 1 : 0);
+    expect_count(tag + "sub kernels", count_kernel(p, OP_SUB, nullptr),
+                 long_loop ? 1 : 0);
+    // b[2] is one Extract before the loop, not a Gather of it per trip.
+    expect_count(tag + "gathers", count(p, OpKind::Gather), long_loop ? 0 : 3);
+    check_parity(tag + "scalar kernels", before, p, pts,
+                 long_loop ? 1e-14 : 0.0);
+    check_parity(tag + "scalar kernels native", before, p, pts,
+                 long_loop ? 1e-14 : 0.0, true);
+    Prog q = before;
+    run_stanlir_passes(q.m, q.fn, [] {
+      PassOptions o = mode_options(FpMode::Strict);
+      o.vectorize_for_interp = true;
+      return o;
+    }());
+    expect_count(tag + "strict keeps loop", count(q, OpKind::For), 1);
+    check_parity(tag + "strict scalar kernels", before, q, pts);
+  }
+}
+
+// log_omega[k, n] = normal_lpdf(y[n] | mu[k], sigma) for three states, as
+// an HMM's emission matrix is written: each trip stores three calls into
+// a column of a 3 x N matrix. The loop becomes one elementwise call over
+// all 3 * N elements in the loop's order, so a failing call raises the
+// error that the loop raised first, and the gradient keeps the loop's
+// bits. `nan_y`: y[5] is NaN, so trip 5 fails unless an earlier call does.
+// An autoregression: for (t in 4:16) { mu = a; for (k in 1:3) mu += b[k] *
+// y[t - k]; target += normal_lpdf(y[t] | mu, 0.5); }. Outside Strict the
+// three-trip inner loop is unrolled, so the outer loop vectorizes, and the
+// shifted reads of y fold into constants once they are whole vectors.
+// Each b[k] is read once, before the loop, and the terms become one vector
+// normal_lpdf call, whose error names the element that failed. Strict
+// keeps both loops.
+void test_vectorize_unrolled_inner_loop() {
+  std::vector<double> y;
+  for (int k = 0; k < 16; ++k) y.push_back(std::sin(0.7 * k) + 0.1 * k);
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::vec(4));
+        const ValueId x = b.data(Type::vec(16), 0);
+        KernelSite site;
+        if (!bind_kernel_site(OP_NORMAL_LPDF, 0, {1, 1, 1}, 1, {}, nullptr,
+                              &site))
+          throw std::logic_error("no OP_NORMAL_LPDF kernel");
+        const uint32_t s = b.add_site(site);
+        const ValueId a = b.extract(th, {i32(b, 0)});
+        b.for_loop(
+            i32(b, 3), i32(b, 15), {},
+            [&](ValueId t, const std::vector<ValueId>&) {
+              const auto mu = b.for_loop(
+                  i32(b, 1), i32(b, 3), {a},
+                  [&](ValueId k, const std::vector<ValueId>& c) {
+                    const ValueId bk = b.extract(th, {k});
+                    const ValueId lag =
+                        b.extract(x, {b.binary(BinaryOp::ISub, t, k)});
+                    return std::vector<ValueId>{add(b, c[0], mul(b, bk, lag))};
+                  });
+              b.target_add(
+                  b.call_kernel(s, {b.extract(x, {t}), mu[0], b.constant(0.5)},
+                                {Type::scalar()})[0]);
+              return std::vector<ValueId>{};
+            });
+      },
+      y);
+  const std::vector<std::vector<double>> pts = {
+      {0.1, 0.5, -0.3, 0.2}, {kNaN, 0.5, -0.3, 0.2}, {1.0, 2.0, 3.0, -4.0}};
+  for (bool strict : {true, false}) {
+    Prog p = before;
+    PassStats st;
+    if (strict) {
+      // pass_vectorize_for_interp takes Strict from the environment.
+      run_stanlir_passes(p.m, p.fn, [] {
+        PassOptions o = mode_options(FpMode::Strict);
+        o.vectorize_for_interp = true;
+        return o;
+      }());
+    } else {
+      pass_vectorize_for_interp(p.m, p.fn, &st);
+      pass_dce_and_cleanup(p.m, p.fn);
+      expect_count("unrolled loops vectorized", st.loops_vectorized, 1);
+      // a and b[1..3]; no element of y.
+      expect_count("no data reads left", count(p, OpKind::Extract), 4);
+      expect_count("no gathers", count(p, OpKind::Gather), 0);
+    }
+    expect_count(std::string(strict ? "strict" : "default") + " loops",
+                 count(p, OpKind::For), strict ? 2 : 0);
+    if (strict) {
+      check_parity("strict unrolled inner loop", before, p, pts);
+      continue;
+    }
+    check_parity("default unrolled inner loop", before, p, {pts[0], pts[2]},
+                 1e-14);
+    const auto a = compile(before), c = compile(p);
+    const Outcome want = evaluate(*a, pts[1]), got = evaluate(*c, pts[1]);
+    expect_true("default nan throws", want.threw && got.threw);
+    expect_true(
+        "default nan domain error",
+        got.error.rfind("St12domain_error: normal_lpdf: Location", 0) == 0);
+  }
+}
+
+// for (t in 0:7) target += (y[t] - mu) / sigma - log(sigma), with mu and
+// sigma parameters. log(sigma) reads only the loop-invariant sigma: it is
+// not a lane, so vectorize_loops leaves the loop rather than computing
+// one log per lane.
+void test_vectorize_invariant_op_in_loop() {
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::vec(2));
+        const ValueId y = b.data(Type::vec(8), 0);
+        const ValueId mu = b.extract(th, {i32(b, 0)});
+        const ValueId sigma = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)}));
+        b.for_loop(i32(b, 0), i32(b, 7), {},
+                   [&](ValueId t, const std::vector<ValueId>&) {
+                     const ValueId z = b.binary(
+                         BinaryOp::Div,
+                         b.binary(BinaryOp::Sub, b.extract(y, {t}), mu), sigma);
+                     b.target_add(b.binary(BinaryOp::Sub, z,
+                                           b.unary(UnaryOp::Log, sigma)));
+                     return std::vector<ValueId>{};
+                   });
+      },
+      {0.3, -1.2, 2.5, 0.0, 1.1, -0.7, 4.0, 0.9});
+  Prog p = before;
+  pass_vectorize_for_interp(p.m, p.fn);
+  expect_count("loop with an invariant log", count(p, OpKind::For), 1);
+  check_parity("loop with an invariant log", before, p,
+               {{0.1, 0.5}, {-2.0, -0.3}});
+}
+
+// An outer loop that carries a recurrence, acc = 0.5 * acc + mu, cannot
+// vectorize, so the unrolling of its three-trip inner loop is dropped:
+// both loops stay.
+void test_vectorize_unroll_rejected() {
+  std::vector<double> y;
+  for (int k = 0; k < 12; ++k) y.push_back(std::cos(0.3 * k));
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::vec(3));
+        const ValueId x = b.data(Type::vec(12), 0);
+        const auto acc = b.for_loop(
+            i32(b, 3), i32(b, 11), {b.constant(0.0)},
+            [&](ValueId t, const std::vector<ValueId>& a) {
+              const auto mu = b.for_loop(
+                  i32(b, 0), i32(b, 2), {b.constant(0.0)},
+                  [&](ValueId k, const std::vector<ValueId>& c) {
+                    const ValueId lag =
+                        b.extract(x, {b.binary(BinaryOp::ISub, t, k)});
+                    return std::vector<ValueId>{
+                        add(b, c[0], mul(b, b.extract(th, {k}), lag))};
+                  });
+              return std::vector<ValueId>{
+                  add(b, mul(b, a[0], b.constant(0.5)), mu[0])};
+            });
+        b.target_add(acc[0]);
+      },
+      y);
+  Prog p = before;
+  PassStats st;
+  pass_vectorize_for_interp(p.m, p.fn, &st);
+  expect_count("recurrence loops vectorized", st.loops_vectorized, 0);
+  expect_count("recurrence loops", count(p, OpKind::For), 2);
+  check_parity("recurrence with an inner loop", before, p,
+               {{0.1, 0.5, -0.3}, {1.0, 2.0, 3.0}});
+}
+
+int count_kernel(const Prog& p, uint16_t opcode, int* elementwise);
+
+Prog interleaved_store_program(bool nan_y) {
+  std::vector<double> y;
+  for (int k = 0; k < 12; ++k) y.push_back(0.3 * k - 1.1);
+  if (nan_y) y[5] = kNaN;
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::vec(4));
+        const ValueId x = b.data(Type::vec(12), 0);
+        KernelSite site;
+        if (!bind_kernel_site(OP_NORMAL_LPDF, 0, {1, 1, 1}, 1, {}, nullptr,
+                              &site))
+          throw std::logic_error("no OP_NORMAL_LPDF kernel");
+        const ValueId sigma = b.extract(th, {i32(b, 3)});
+        std::vector<double> zeros(36, 0.0);
+        const ValueId init = b.reshape(b.constant_vec(zeros), Type::mat(3, 12));
+        const auto omega = b.for_loop(
+            i32(b, 0), i32(b, 11), {init},
+            [&](ValueId n, const std::vector<ValueId>& c) {
+              const ValueId yn = b.extract(x, {n});
+              const ValueId col = b.binary(BinaryOp::IMul, n, i32(b, 3));
+              ValueId acc = c[0];
+              for (int k = 0; k < 3; ++k) {
+                const ValueId mu = b.extract(th, {i32(b, k)});
+                const ValueId lp = b.call_kernel(
+                    b.add_site(site), {yn, mu, sigma}, {Type::scalar()})[0];
+                const ValueId at = b.binary(BinaryOp::IAdd, col, i32(b, k));
+                acc = b.insert(acc, {at}, lp);
+              }
+              return std::vector<ValueId>{acc};
+            });
+        b.target_add(
+            b.reduce(ReduceOp::Sum,
+                     mul(b, b.unary(UnaryOp::Exp, omega[0]), b.constant(0.5))));
+      },
+      y);
+}
+
+void test_vectorize_interleaved_store() {
+  for (bool nan_y : {false, true}) {
+    const std::string tag = nan_y ? "nan y " : "";
+    const Prog before = interleaved_store_program(nan_y);
+    Prog p = before;
+    PassStats st;
+    pass_vectorize_for_interp(p.m, p.fn, &st);
+    pass_dce_and_cleanup(p.m, p.fn);
+    expect_count(tag + "loops vectorized", st.loops_vectorized, 1);
+    expect_count(tag + "no loops left", count(p, OpKind::For), 0);
+    int elementwise = 0;
+    expect_count(tag + "one call",
+                 count_kernel(p, OP_NORMAL_LPDF, &elementwise), 1);
+    expect_count(tag + "elementwise", elementwise, 1);
+    // A NaN mean of the second state fails on trip 0, before y[5] does.
+    check_parity(tag + "interleaved store", before, p,
+                 {{0.1, -0.4, 0.8, 1.5},
+                  {0.0, kNaN, 1.0, 2.0},
+                  {kNaN, 0.0, 1.0, 2.0},
+                  {0.0, 0.0, 1.0, -1.0}});
+  }
+}
+
+// Calls of kernel `opcode` in the function, and how many of them run the
+// elementwise form of a density.
+int count_kernel(const Prog& p, uint16_t opcode, int* elementwise = nullptr) {
+  int n = 0;
+  if (elementwise) *elementwise = 0;
+  std::vector<uint32_t> stack{p.m.functions[p.fn].body};
+  while (!stack.empty()) {
+    const Region& r = p.m.regions[stack.back()];
+    stack.pop_back();
+    for (uint32_t oi : r.ops) {
+      const ir::Op& op = p.m.ops[oi];
+      for (int k = 0; k < op.n_regions; ++k)
+        stack.push_back(op.first_region + (uint32_t)k);
+      if (op.kind != OpKind::CallKernel || p.m.sites[op.aux].opcode != opcode)
+        continue;
+      ++n;
+      if (elementwise &&
+          (p.m.sites[op.aux].variant & DensityMode::kElementwiseBit))
+        ++*elementwise;
+    }
+  }
+  return n;
+}
+
+// Long Unary ops run as vector kernels where a kernel has the op's bits.
+void test_vectorize_unary_kernels() {
+  const int n = 20;
+  const auto program = [&](FunctionRole role) {
+    Prog p;
+    Builder b(p.m);
+    p.fn = b.begin_function(role);
+    const ValueId x = b.param(Type::vec(n));
+    const ValueId s = b.param(Type::vec(8));
+    std::vector<double> w;
+    for (int k = 0; k < n; ++k) w.push_back(0.25 * k - 1.5);
+    const ValueId wv = b.constant_vec(w);
+    for (UnaryOp op :
+         {UnaryOp::Exp, UnaryOp::Tanh, UnaryOp::Sqrt, UnaryOp::Square,
+          UnaryOp::Log1m, UnaryOp::Log, UnaryOp::InvLogit, UnaryOp::Logit})
+      b.target_add(b.reduce(ReduceOp::Sum, mul(b, b.unary(op, x), wv)));
+    // Too short for a kernel.
+    b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Exp, s)));
+    return p;
+  };
+  std::vector<std::vector<double>> pts(2);
+  for (int k = 0; k < n + 8; ++k) {
+    pts[0].push_back(0.03 + 0.045 * k);               // in (0, 1)
+    pts[1].push_back(k == 7 ? 1.5 : 0.5 - 0.02 * k);  // log1m(1.5) throws
+  }
+  const Prog before = program(FunctionRole::LogProb);
+  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Strict ? "strict "
+                            : mode == FpMode::Fast ? "fast "
+                                                   : "default ";
+    Prog p = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(p.m, p.fn, o);
+    for (uint16_t code : {OP_EXPV, OP_TANHV, OP_SQRT, OP_SQUARE, OP_LOG1M})
+      expect_count(tag + "kernel " + std::to_string(code),
+                   count_kernel(p, code), 1);
+    for (UnaryOp op :
+         {UnaryOp::Tanh, UnaryOp::Sqrt, UnaryOp::Square, UnaryOp::Log1m})
+      expect_count(tag + "no unary " + std::to_string((int)op),
+                   count(p, OpKind::Unary, op), 0);
+    expect_count(tag + "short exp stays", count(p, OpKind::Unary, UnaryOp::Exp),
+                 1);
+    // The vector inv_logit and logit kernels have other bits; the packet log
+    // only in Fast.
+    expect_count(tag + "inv_logit stays",
+                 count(p, OpKind::Unary, UnaryOp::InvLogit), 1);
+    expect_count(tag + "logit stays", count(p, OpKind::Unary, UnaryOp::Logit),
+                 1);
+    expect_count(tag + "log", count(p, OpKind::Unary, UnaryOp::Log),
+                 mode == FpMode::Fast ? 0 : 1);
+    expect_count(tag + "log kernel", count_kernel(p, OP_LOGV),
+                 mode == FpMode::Fast ? 1 : 0);
+    if (mode == FpMode::Fast) {
+      check_parity(tag + "unary kernels", before, p, pts, 1e-15);
+    } else {
+      check_parity(tag + "unary kernels", before, p, pts);
+      check_parity(tag + "unary kernels native", before, p, pts, 0.0, true);
+    }
+  }
+  // A callback keeps its Unary ops.
+  Prog cb = program(FunctionRole::Callback);
+  pass_vectorize_for_interp(cb.m, cb.fn);
+  expect_count("callback keeps unary ops", count(cb, OpKind::Unary), 9);
+  expect_count("callback has no tanh kernel", count_kernel(cb, OP_TANHV), 0);
+}
+
+// A loop of density terms over indexed elements, as `y[i] ~ normal(alpha[g[i]]
+// + 0.5 * x[i], sigma)`, with g a constant array of 1-based groups. With
+// `sigma_param`, sigma is an active parameter; without, the constant 1.5.
+// With `weighted`, each term is scaled by w[i] first.
+Prog density_loop_program(const std::vector<double>& groups, bool sigma_param,
+                          bool weighted) {
+  const int n = (int)groups.size(), k = 5;
+  std::vector<double> data;
+  for (int i = 0; i < n; ++i) data.push_back(std::sin(1.7 * i) + 0.1 * i);
+  for (int i = 0; i < n; ++i) data.push_back(0.3 * i - 2.0);
+  for (int i = 0; i < n; ++i) data.push_back(0.5 + 0.05 * i);
+  return build(
+      [&](Builder& b) {
+        const ValueId alpha = b.param(Type::vec(k));
+        const ValueId sigma =
+            sigma_param ? b.param(Type::scalar()) : b.constant(1.5);
+        const ValueId y = b.data(Type::vec(n), 0);
+        const ValueId x = b.data(Type::vec(n), n);
+        const ValueId w = b.data(Type::vec(n), 2 * n);
+        const ValueId g = b.constant_vec(groups);
+        KernelSite s;
+        const uint8_t active = sigma_param ? 6 : 2;
+        if (!bind_kernel_site(OP_NORMAL_LPDF, active, {1, 1, 1}, 1, {}, nullptr,
+                              &s))
+          throw std::runtime_error("no normal_lpdf kernel");
+        s.adjoint_mask = active;
+        const uint32_t site = b.add_site(s);
+        b.for_loop(
+            i32(b, 0), i32(b, n - 1), {},
+            [&](ValueId i, const std::vector<ValueId>&) {
+              const ValueId g1 = b.cast(CastOp::ToI32, b.extract(g, {i}));
+              b.check_index(g1, k);
+              const ValueId gi = b.binary(BinaryOp::ISub, g1, i32(b, 1));
+              const ValueId mu =
+                  add(b, b.extract(alpha, {gi}),
+                      mul(b, b.extract(x, {i}), b.constant(0.5)));
+              ValueId d = b.call_kernel(site, {b.extract(y, {i}), mu, sigma},
+                                        {Type::scalar()})[0];
+              if (weighted) d = mul(b, b.extract(w, {i}), d);
+              b.target_add(d);
+              return std::vector<ValueId>{};
+            });
+        b.target_add(b.reduce(ReduceOp::Sum, alpha));
+      },
+      data);
+}
+
+// A loop's density terms over gathered elements become one density call.
+// Outside Strict, a term that only its TargetAdd reads becomes the vector
+// call, which adds the terms in its own order, as pass_reroll_densities'
+// call does; a term that something else reads first (`weighted`) becomes
+// the elementwise form, whose lanes the TargetAdd adds in trip order.
+void test_vectorize_density_loops() {
+  std::vector<double> groups, perm;
+  for (int i = 0; i < 24; ++i) groups.push_back(1 + (i * 3) % 5);
+  for (int i = 0; i < 5; ++i) perm.push_back(1 + (i * 2) % 5);
+  const std::vector<std::vector<double>> pts = {
+      {0.1, -0.4, 0.8, 1.2, -1.0, 1.3},
+      {2.0, 0.5, -0.3, 0.0, 0.25, 0.7},
+      {0.1, 0.2, 0.3, 0.4, 0.5, -1.0}};  // sigma < 0 throws
+  const auto vectorized = [&](const Prog& before, FpMode mode, Prog* out) {
+    *out = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    const PassStats st = run_stanlir_passes(out->m, out->fn, o);
+    return st.loops_vectorized;
+  };
+  for (bool weighted : {false, true}) {
+    const std::string tag = weighted ? "weighted " : "";
+    const Prog before = density_loop_program(groups, true, weighted);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog p;
+      expect_count(tag + "loop vectorized", vectorized(before, mode, &p), 1);
+      int elt = 0;
+      expect_count(tag + "no loop", count(p, OpKind::For), 0);
+      expect_count(tag + "one density", count_kernel(p, OP_NORMAL_LPDF, &elt),
+                   1);
+      expect_count(tag + "elementwise density", elt, weighted ? 1 : 0);
+      expect_count(tag + "gather", count(p, OpKind::Gather), 1);
+      expect_count(tag + "no check", count(p, OpKind::CheckIndex), 0);
+      // The adjoints of sigma and of the groups' alphas sum in another
+      // order, and so do the vector call's terms.
+      check_parity(tag + "density loop", before, p, pts, 1e-14);
+      check_parity(tag + "density loop native", before, p, pts, 1e-14, true);
+      if (!weighted) continue;
+      // The elementwise form keeps each term's bits and adds them in trip
+      // order.
+      const auto a = compile(before), c = compile(p);
+      for (const auto& pt : pts) {
+        const Outcome want = evaluate(*a, pt), got = evaluate(*c, pt);
+        if (!want.threw) expect_match(tag + "lp bits", got.lp, want.lp, 0.0);
+      }
+    }
+    // Strict keeps the loop: sigma is active, and alphas are read on more
+    // than one trip.
+    Prog s;
+    expect_count(tag + "strict keeps loop",
+                 vectorized(before, FpMode::Strict, &s), 0);
+    expect_count(tag + "strict loop", count(s, OpKind::For), 1);
+    check_parity(tag + "strict density loop", before, s, pts);
+  }
+  {
+    // A constant sigma and distinct groups: Strict vectorizes too, with
+    // the same bits in value and gradient.
+    const Prog before = density_loop_program(perm, false, false);
+    Prog p;
+    expect_count("strict exact loop vectorized",
+                 vectorized(before, FpMode::Strict, &p), 1);
+    expect_count("strict exact no loop", count(p, OpKind::For), 0);
+    int elt = 0;
+    count_kernel(p, OP_NORMAL_LPDF, &elt);
+    expect_count("strict exact elementwise density", elt, 1);
+    const std::vector<std::vector<double>> five = {
+        {0.1, -0.4, 0.8, 1.2, -1.0}, {kNaN, 0.5, -0.3, kInf, 0.25}};
+    check_parity("strict exact density loop", before, p, five);
+    check_parity("strict exact density loop native", before, p, five, 0.0,
+                 true);
+  }
+  {
+    // A group out of range on one trip keeps the loop, which throws there.
+    std::vector<double> bad = groups;
+    bad[17] = 6;
+    const Prog before = density_loop_program(bad, true, false);
+    Prog p;
+    expect_count("bad index keeps loop",
+                 vectorized(before, FpMode::Default, &p), 0);
+    expect_count("bad index loop", count(p, OpKind::For), 1);
+    check_parity("bad index", before, p, pts);
+  }
+}
+
+// A mixture loop, as normal_mixture's: each trip adds log_mix(theta,
+// normal(y[i] | mu[0], s0), normal(y[i] | mu[1], s1)). Both density calls
+// may throw. `lane_scale` 1 or 2 makes s1 or s2 the trip's element of
+// positive data instead of the scale parameter s.
+Prog mixture_loop_program(const std::vector<double>& y, int lane_scale) {
+  const int n = (int)y.size();
+  std::vector<double> data = y;
+  for (int i = 0; i < n; ++i) data.push_back(0.5 + 0.1 * i);
+  return build(
+      [&](Builder& b) {
+        const ValueId mu = b.param(Type::vec(2));
+        const ValueId s = b.param(Type::scalar());
+        const ValueId theta = b.constant(0.3);
+        const ValueId yd = b.data(Type::vec(n), 0);
+        const ValueId sd = b.data(Type::vec(n), n);
+        const auto site = [&](bool scale_active) {
+          const uint8_t active = scale_active ? 6 : 2;
+          KernelSite k;
+          if (!bind_kernel_site(OP_NORMAL_LPDF, active, {1, 1, 1}, 1, {},
+                                nullptr, &k))
+            throw std::runtime_error("no normal_lpdf kernel");
+          k.adjoint_mask = active;
+          return b.add_site(k);
+        };
+        const uint32_t s1 = site(lane_scale != 1), s2 = site(lane_scale != 2);
+        b.for_loop(
+            i32(b, 0), i32(b, n - 1), {},
+            [&](ValueId i, const std::vector<ValueId>&) {
+              const ValueId yi = b.extract(yd, {i});
+              const ValueId si = b.extract(sd, {i});
+              const ValueId a = b.call_kernel(
+                  s1,
+                  {yi, b.extract(mu, {i32(b, 0)}), lane_scale == 1 ? si : s},
+                  {Type::scalar()})[0];
+              const ValueId c = b.call_kernel(
+                  s2,
+                  {yi, b.extract(mu, {i32(b, 1)}), lane_scale == 2 ? si : s},
+                  {Type::scalar()})[0];
+              Type t = Type::scalar();
+              t.flags = kStaticVar;
+              b.target_add(b.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix,
+                                   {theta, a, c}, t));
+              return std::vector<ValueId>{};
+            });
+        b.target_add(b.reduce(ReduceOp::Sum, mu));
+      },
+      data);
+}
+
+// A loop body may hold several ops that may throw when every one but the
+// last throws on every trip or on none: a density call whose lanes are
+// finite data where it accepts any finite value, and loop-invariant
+// scalars elsewhere. The vectorized body then raises the loop's first
+// error.
+void test_vectorize_mixture_loops() {
+  std::vector<double> y;
+  for (int i = 0; i < 40; ++i) y.push_back(std::sin(0.7 * i) * 3.0);
+  const std::vector<std::vector<double>> pts = {
+      {-1.0, 2.0, 1.3},
+      {0.5, -0.25, 0.8},
+      {0.5, -0.25, -1.0},  // the scale parameter throws on every trip
+      {0.5, kNaN, 1.0},    // so does the second location
+      {kInf, 0.0, 1.0}};   // and the first
+  const auto vectorized = [&](const Prog& before, FpMode mode, Prog* out) {
+    *out = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    return run_stanlir_passes(out->m, out->fn, o).loops_vectorized;
+  };
+  for (int lane_scale : {0, 2}) {
+    const std::string tag = "mixture " + std::to_string(lane_scale) + " ";
+    const Prog before = mixture_loop_program(y, lane_scale);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog p;
+      expect_count(tag + "vectorized", vectorized(before, mode, &p), 1);
+      expect_count(tag + "no loop", count(p, OpKind::For), 0);
+      expect_count(tag + "densities", count_kernel(p, OP_NORMAL_LPDF), 2);
+      check_parity(tag + "parity", before, p, pts, 1e-14);
+      check_parity(tag + "parity native", before, p, pts, 1e-14, true);
+    }
+  }
+  {
+    // The first call reads the trip's scale: it may fail on some trips
+    // only, so the second, which can fail on all, must not run first.
+    const Prog before = mixture_loop_program(y, 1);
+    Prog p;
+    expect_count("first lane scale keeps loop",
+                 vectorized(before, FpMode::Default, &p), 0);
+    expect_count("first lane scale loop", count(p, OpKind::For), 1);
+    check_parity("first lane scale", before, p, pts);
+  }
+  {
+    // A NaN outcome makes the first call fail on one trip only.
+    std::vector<double> bad = y;
+    bad[17] = kNaN;
+    const Prog before = mixture_loop_program(bad, 0);
+    Prog p;
+    expect_count("nan data keeps loop", vectorized(before, FpMode::Default, &p),
+                 0);
+    check_parity("nan data", before, p, pts);
+  }
+}
+
+// A rating scale model, as grsm_latent_reg_irt's rsm: response i of person
+// jj[i] to item ii[i] adds categorical(y[i] + 1 | softmax(cumsum(
+// append_row(0, theta[jj[i]] * alpha[ii[i]] - beta[ii[i]] - kappa)))), or
+// with `logit` categorical_logit of the cumsum. `bad` makes one outcome
+// out of range.
+Prog rating_scale_program(int n, int persons, int items, bool logit, bool bad) {
+  const int m = 3;
+  std::vector<int32_t> jj, ii, ys;
+  for (int i = 0; i < n; ++i) {
+    jj.push_back((i * 7) % persons);
+    ii.push_back((i * 3) % items);
+    ys.push_back((i * 5) % (m + 1));
+  }
+  if (bad) ys[n / 2] = m + 1;
+  return build([&](Builder& b) {
+    const ValueId theta = b.param(Type::vec(persons));
+    const ValueId alpha = b.param(Type::vec(items));
+    const ValueId beta = b.param(Type::vec(items));
+    const ValueId kappa = b.param(Type::vec(m));
+    const ValueId jv = b.constant_ivec(jj), iv = b.constant_ivec(ii),
+                  yv = b.constant_ivec(ys);
+    const uint8_t variant =
+        (uint8_t)(kCategoricalArgAutodiff | kCategoricalScalarOutcome |
+                  (logit ? kCategoricalLogit : 0u));
+    KernelSite cs, sm, cat;
+    if (!bind_kernel_site(OP_CUMSUM, 0, {m + 1}, m + 1, {}, nullptr, &cs) ||
+        !bind_kernel_site(OP_SOFTMAX, 0, {m + 1}, m + 1, {}, nullptr, &sm) ||
+        !bind_kernel_site(OP_CATEGORICAL, variant, {1, m + 1}, 1, {}, nullptr,
+                          &cat))
+      throw std::runtime_error("no categorical kernels");
+    cs.adjoint_mask = sm.adjoint_mask = 1;
+    cat.adjoint_mask = 2;
+    const uint32_t s_cs = b.add_site(cs), s_sm = b.add_site(sm),
+                   s_cat = b.add_site(cat);
+    b.for_loop(
+        i32(b, 0), i32(b, n - 1), {},
+        [&](ValueId i, const std::vector<ValueId>&) {
+          const ValueId j = b.extract(jv, {i}), t = b.extract(iv, {i});
+          const ValueId q =
+              b.binary(BinaryOp::Sub,
+                       mul(b, b.extract(theta, {j}), b.extract(alpha, {t})),
+                       b.extract(beta, {t}));
+          const ValueId z = b.concat(
+              {b.constant_vec({0.0}), b.binary(BinaryOp::Sub, q, kappa)});
+          ValueId c = b.call_kernel(s_cs, {z}, {Type::vec(m + 1)})[0];
+          if (!logit) c = b.call_kernel(s_sm, {c}, {Type::vec(m + 1)})[0];
+          const ValueId y =
+              b.cast(CastOp::ToF64,
+                     b.binary(BinaryOp::IAdd, b.extract(yv, {i}), i32(b, 1)));
+          b.target_add(b.call_kernel(s_cat, {y, c}, {Type::scalar()})[0]);
+          return std::vector<ValueId>{};
+        });
+  });
+}
+
+// Outside Strict, the trips of a rating scale model become one
+// categorical_logit_glm call (vectorize_loops' cat_trip), whose rows are
+// the trips' logits j * q - cumsum(append_row(0, kappa))[j].
+void test_vectorize_rating_scale_loops() {
+  const int n = 60, persons = 12, items = 4;
+  const int params = persons + 2 * items + 3;
+  std::vector<std::vector<double>> pts(2);
+  for (int k = 0; k < params; ++k) {
+    pts[0].push_back(0.3 * std::sin(1.3 * k) + 0.4);
+    pts[1].push_back(1.1 * std::cos(0.7 * k) - 0.2);
+  }
+  const auto vectorized = [&](const Prog& before, FpMode mode, Prog* out) {
+    *out = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    return run_stanlir_passes(out->m, out->fn, o).loops_vectorized;
+  };
+  for (bool logit : {false, true}) {
+    const std::string tag = logit ? "logit " : "softmax ";
+    const Prog before = rating_scale_program(n, persons, items, logit, false);
+    for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+      Prog p;
+      expect_count(tag + "rating scale vectorized",
+                   vectorized(before, mode, &p), 1);
+      expect_count(tag + "no loop", count(p, OpKind::For), 0);
+      expect_count(tag + "one glm",
+                   count_kernel(p, OP_CATEGORICAL_LOGIT_GLM_LPMF), 1);
+      expect_count(tag + "no categorical", count_kernel(p, OP_CATEGORICAL), 0);
+      expect_count(tag + "no softmax", count_kernel(p, OP_SOFTMAX), 0);
+      // The GLM normalizes each row's logits in its own order.
+      check_parity(tag + "rating scale", before, p, pts, 1e-12);
+    }
+    Prog s;
+    expect_count(tag + "strict keeps loop",
+                 vectorized(before, FpMode::Strict, &s), 0);
+    expect_count(tag + "strict categorical", count_kernel(s, OP_CATEGORICAL),
+                 1);
+    check_parity(tag + "strict rating scale", before, s, pts);
+  }
+  {
+    // An outcome out of range on one trip keeps the loop, which throws.
+    const Prog before = rating_scale_program(n, persons, items, false, true);
+    Prog p;
+    expect_count("bad outcome keeps loop",
+                 vectorized(before, FpMode::Default, &p), 0);
+    expect_count("bad outcome loop", count(p, OpKind::For), 1);
+    check_parity("bad outcome", before, p, pts);
+  }
+}
+
+// A chain of updates to one element in a loop body, as the unrolled
+// accumulation lp[s] = lp[s] + f(t) leaves it. Each Extract reads the value
+// that the Insert before it stored, which no other op reads, so even Strict
+// forwards it: the stored value's adjoint gets the same terms in the same
+// order. The overwritten stores then go.
+void test_store_forward_exact_chain() {
+  const Prog before = build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    const ValueId t0 = b.extract(th, {i32(b, 0)});
+    const ValueId t1 = b.extract(th, {i32(b, 1)});
+    const auto acc = b.for_loop(
+        i32(b, 0), i32(b, 3), {b.constant_vec({0.25, 0.5, -1.0, 2.0})},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          ValueId cur = c[0];
+          ValueId e = b.extract(cur, {i});
+          for (int k = 1; k <= 5; ++k) {
+            const ValueId f = b.unary(
+                UnaryOp::Exp, mul(b, k % 2 ? t0 : t1, b.constant(0.1 * k)));
+            cur = b.insert(cur, {i}, add(b, e, f));
+            e = b.extract(cur, {i});
+          }
+          return std::vector<ValueId>{cur};
+        });
+    b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, acc[0])));
+  });
+  const std::vector<std::vector<double>> pts = {
+      {0.4, -1.3}, {1e3, -1e3}, {kNaN, 0.5}};
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    Prog p = before;
+    PassStats st;
+    const PassOptions o = mode_options(mode);
+    pass_const_fold_and_licm(p.m, p.fn, o);
+    pass_forward_stores_and_inplace(p.m, p.fn, o, &st);
+    pass_dce_and_cleanup(p.m, p.fn);
+    expect_true("exact chain forwarded", st.stores_forwarded >= 4);
+    expect_count("one store left", count(p, OpKind::Insert), 1);
+    expect_count("one read left", count(p, OpKind::Extract), 3);
+    check_parity("exact chain", before, p, pts);
+  }
+  {
+    // A second reader of the stored value keeps the Extract in Strict: the
+    // value's adjoint would add the two readers' terms in another order.
+    const Prog shared = build([](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId base = b.constant_vec({1.0, 2.0});
+      const ValueId v = b.unary(UnaryOp::Exp, th);
+      const ValueId u = b.insert(base, {i32(b, 0)}, v);
+      const ValueId e = b.extract(u, {i32(b, 0)});
+      b.target_add(mul(b, e, b.unary(UnaryOp::Sin, v)));
+      b.target_add(b.reduce(ReduceOp::Sum, u));
+    });
+    Prog p = shared;
+    PassStats st;
+    pass_forward_stores_and_inplace(p.m, p.fn, mode_options(FpMode::Strict),
+                                    &st);
+    expect_count("shared value kept", count(p, OpKind::Extract), 1);
+    check_parity("shared value", shared, p, {{0.3}, {-2.0}});
+  }
+}
+
+// A changepoint model, as stanguide_changepoint's: for each s, lp[s] adds
+// poisson_lpmf(D[t] | t < s ? e : l) over t, a chain of `terms` scalar
+// density calls in the loop body. `print_at` >= 0 prints before that term.
+// With `hoist`, the body makes the calls first, last term first, and prints
+// after the first that it makes, so the print comes before term 0's call.
+Prog changepoint_program(int terms, int print_at, bool hoist = false) {
+  const int trips = 6;
+  return build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    const ValueId e = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 0)}));
+    const ValueId l = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)}));
+    const auto lp = b.for_loop(
+        i32(b, 0), i32(b, trips - 1),
+        {b.broadcast(b.constant(-std::log(6.0)), Type::vec(trips))},
+        [&](ValueId s, const std::vector<ValueId>& c) {
+          const auto term = [&](int t) {
+            const ValueId rate = b.if_else(
+                b.cmp(CmpOp::Lt, i32(b, (t * trips) / terms), s),
+                [&] { return std::vector<ValueId>{e}; },
+                [&] { return std::vector<ValueId>{l}; })[0];
+            KernelSite site;
+            if (!bind_kernel_site(OP_POISSON_LPMF,
+                                  DensityMode{1, false, false}.byte(), {1}, 1,
+                                  {(t * 7) % 5}, nullptr, &site))
+              throw std::runtime_error("no poisson_lpmf kernel");
+            site.adjoint_mask = 1;
+            return b.call_kernel(b.add_site(std::move(site)), {rate},
+                                 {Type::scalar()})[0];
+          };
+          ValueId acc = b.extract(c[0], {s});
+          std::vector<ValueId> ts((size_t)terms);
+          if (hoist) {
+            for (int t = terms - 1; t >= 0; --t) {
+              ts[(size_t)t] = term(t);
+              if (t == terms - 1) b.print("at ", {acc});
+            }
+          }
+          for (int t = 0; t < terms; ++t) {
+            if (!hoist && t == print_at) b.print("at ", {acc});
+            acc = add(b, acc, hoist ? ts[(size_t)t] : term(t));
+          }
+          return std::vector<ValueId>{b.insert(c[0], {s}, acc)};
+        });
+    b.target_add(b.reduce(ReduceOp::LogSumExp, lp[0]));
+  });
+}
+
+// 40 calls of normal_lpdf(e | 0, 1) added to one value: every argument is
+// shared, so a vector call over them would hold one term, not 40.
+Prog shared_normal_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId e = b.unary(UnaryOp::Exp, th);
+    const ValueId zero = b.constant(0.0), one = b.constant(1.0);
+    ValueId acc = b.unary(UnaryOp::Sin, th);
+    for (int t = 0; t < 40; ++t) {
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{1, false, false}.byte(),
+                            {1, 1, 1}, 1, {}, nullptr, &site))
+        throw std::runtime_error("no normal_lpdf kernel");
+      site.adjoint_mask = 1;
+      acc = add(b, acc,
+                b.call_kernel(b.add_site(std::move(site)), {e, zero, one},
+                              {Type::scalar()})[0]);
+    }
+    b.target_add(acc);
+  });
+}
+
+// Outside Strict, a chain of more than kPlainSumMax density terms added to
+// one value becomes the density's vector call over the terms' lanes
+// (reroll_add_chains), whose rate argument concatenates the lanes' values.
+void test_reroll_add_chains() {
+  const std::vector<std::vector<double>> pts = {
+      {0.3, 1.2}, {-1.0, 0.5}, {2.0, -3.0}};
+  const auto run = [](const Prog& before, FpMode mode, Prog* out) {
+    *out = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(out->m, out->fn, o);
+  };
+  const Prog before = changepoint_program(40, -1);
+  for (FpMode mode : {FpMode::Default, FpMode::Fast}) {
+    Prog p;
+    run(before, mode, &p);
+    expect_count("chain: one poisson call", count_kernel(p, OP_POISSON_LPMF),
+                 1);
+    expect_count("chain: lanes concatenated", count(p, OpKind::Concat), 1);
+    expect_count("chain: loop kept", count(p, OpKind::For), 1);
+    // The vector call adds its terms in its own order.
+    check_parity("add chain", before, p, pts, 1e-13);
+    check_parity("add chain native", before, p, pts, 1e-13, true);
+  }
+  {
+    Prog s;
+    run(before, FpMode::Strict, &s);
+    expect_count("strict chain kept", count_kernel(s, OP_POISSON_LPMF), 40);
+    check_parity("strict add chain", before, s, pts);
+  }
+  {
+    // A print between the terms keeps them: the calls would move past it.
+    const Prog printed = changepoint_program(40, 20);
+    Prog p;
+    run(printed, FpMode::Default, &p);
+    expect_count("printed chain kept", count_kernel(p, OP_POISSON_LPMF), 40);
+    check_parity("printed chain", printed, p, pts);
+  }
+  {
+    // A chain of kPlainSumMax terms or fewer stays.
+    const Prog short_chain = changepoint_program((int)kPlainSumMax, -1);
+    Prog p;
+    run(short_chain, FpMode::Default, &p);
+    expect_count("short chain kept", count_kernel(p, OP_POISSON_LPMF),
+                 (int)kPlainSumMax);
+  }
+  {
+    // A print before term 0's call but after another term's keeps them.
+    const Prog hoisted = changepoint_program(40, -1, true);
+    Prog p;
+    run(hoisted, FpMode::Default, &p);
+    expect_count("hoisted chain kept", count_kernel(p, OP_POISSON_LPMF), 40);
+    check_parity("hoisted chain", hoisted, p, pts);
+  }
+  {
+    // Calls that share every argument and have no outcomes in idata keep
+    // their n terms. CSE, which would merge them, is off.
+    const Prog shared = shared_normal_program();
+    Prog p = shared;
+    PassOptions o = mode_options(FpMode::Default);
+    o.vectorize_for_interp = true;
+    o.cse = false;
+    run_stanlir_passes(p.m, p.fn, o);
+    expect_count("shared chain kept", count_kernel(p, OP_NORMAL_LPDF), 40);
+    check_parity("shared chain", shared, p, {{0.3}, {-1.0}});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The whole pipeline
+
+void scale_fwd(KernelCtx& c) {
+  for (int64_t k = 0; k < c.out.len; ++k) c.out.data[k] = 2.0 * c.in[0].data[k];
+}
+void scale_bwd(KernelCtx& c) {
+  if (!c.in_adj[0].data) return;
+  for (int64_t k = 0; k < c.out_adj_vec.len; ++k)
+    c.in_adj[0].data[k] += 2.0 * c.out_adj_vec.data[k];
+}
+
+Prog pipeline_program() {
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId sg = b.param(Type::scalar());
+        const ValueId y = b.data(Type::vec(4), 0);
+        KernelSite ks;
+        ks.forward = scale_fwd;
+        ks.backward = scale_bwd;
+        ks.n_in = 1;
+        ks.may_throw = false;
+        const uint32_t site = b.add_site(ks);
+        const ValueId dsum = b.reduce(ReduceOp::Sum, y);
+        const auto f = b.for_loop(
+            i32(b, 0), i32(b, 3), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              b.check_index(b.binary(BinaryOp::IAdd, i, i32(b, 1)), 4);
+              const ValueId yi = b.extract(y, {i});
+              const ValueId mu = add(b, mul(b, th, sg), yi);
+              const ValueId e = b.unary(UnaryOp::Exp, th);
+              const ValueId dd = b.binary(BinaryOp::Sub, yi, mu);
+              return std::vector<ValueId>{add(
+                  b, c[0], mul(b, mul(b, dd, dd), add(b, e, b.constant(0.0))))};
+            });
+        const auto w = b.while_loop(
+            {i32(b, 0), b.constant(0.0)},
+            [&](const std::vector<ValueId>& c) {
+              return std::make_pair(b.cmp(CmpOp::Lt, c[0], i32(b, 2)), c);
+            },
+            [&](const std::vector<ValueId>& c) {
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::IAdd, c[0], i32(b, 1)),
+                  add(b, c[1], b.unary(UnaryOp::Log, sg))};
+            });
+        b.if_else(
+            b.cmp(CmpOp::Gt, th, b.constant(3.0)),
+            [&] {
+              b.print("big theta ", {th});
+              return std::vector<ValueId>{};
+            },
+            [&] { return std::vector<ValueId>{}; });
+        b.if_else(
+            b.cmp(CmpOp::Gt, sg, b.constant(100.0)),
+            [&] {
+              b.reject("sigma too large: ", {sg});
+              return std::vector<ValueId>{};
+            },
+            [&] { return std::vector<ValueId>{}; });
+        const ValueId e1 = b.unary(UnaryOp::Exp, th);
+        const ValueId e2 = b.unary(UnaryOp::Exp, th);
+        const ValueId fm = add(b, mul(b, th, sg), dsum);
+        const ValueId kv = b.call_kernel(site, {b.broadcast(th, Type::vec(2))},
+                                         {Type::vec(2)})[0];
+        const ValueId v = b.insert(b.broadcast(b.constant(0.0), Type::vec(3)),
+                                   {i32(b, 1)}, th);
+        const ValueId ev = b.extract(v, {i32(b, 1)});
+        const ValueId dead = b.unary(UnaryOp::Cos, th);
+        (void)dead;
+        b.target_add(f[0]);
+        b.target_add(w[1]);
+        b.target_add(mul(b, e1, e2));
+        b.target_add(fm);
+        b.target_add(b.reduce(ReduceOp::Sum, kv));
+        b.target_add(mul(b, ev, b.constant(1.0)));
+        b.target_add(b.reduce(ReduceOp::Sum, v));
+      },
+      {1.0, 2.0, 3.0, 4.0});
+}
+
+void test_full_pipeline_complex_model() {
+  const Prog before = pipeline_program();
+  const std::vector<std::vector<double>> pts = {
+      {0.5, 1.2}, {4.0, 0.8}, {1.0, 200.0}, {kNaN, 1.0}, {-0.7, 0.3}};
+  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Strict ? "strict "
+                            : mode == FpMode::Fast ? "fast "
+                                                   : "default ";
+    Prog p = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    const PassStats st = run_stanlir_passes(p.m, p.fn, o);
+    expect_true(tag + "fewer ops", total_ops(p) < total_ops(before));
+    expect_count(tag + "dead cos gone", count(p, OpKind::Unary, UnaryOp::Cos),
+                 0);
+    expect_count(tag + "print kept", count(p, OpKind::Print), 1);
+    expect_count(tag + "reject kept", count(p, OpKind::Reject), 1);
+    expect_count(tag + "in-range CheckIndex removed",
+                 count(p, OpKind::CheckIndex), 0);
+    expect_true(tag + "data folded", st.data_folded >= 1);
+    if (mode != FpMode::Fast) {
+      // Default mode keeps CmdStan's order, as Strict does.
+      expect_count(tag + "no fma", st.fma_fused, 0);
+      check_parity(tag + "pipeline", before, p, pts);
+    } else {
+      expect_true(tag + "fma", st.fma_fused >= 1);
+      expect_true(tag + "cse", st.cse_eliminated >= 1);
+      expect_true(tag + "licm", st.licm_hoisted >= 1);
+      expect_count(tag + "one exp", count(p, OpKind::Unary, UnaryOp::Exp), 1);
+      check_parity(tag + "pipeline", before, p, pts, 1e-13);
+    }
+    // The passes are idempotent on their own output, apart from counting.
+    Prog again = p;
+    run_stanlir_passes(again.m, again.fn, o);
+    expect_count(tag + "fixed point", total_ops(again), total_ops(p));
+  }
+  // Differentiated functions are left alone.
+  Prog d = before;
+  const AdResult ad = build_reverse_ad(d.m, d.fn);
+  const size_t ops = d.m.ops.size();
+  const PassStats none = run_stanlir_passes(d.m, ad.fwd_fn);
+  expect_true("fwd untouched", d.m.ops.size() == ops && none.ops_removed == 0);
+
+  // The stats pointer only counts: each pass makes the same program with
+  // and without one.
+  auto run_each = [](Prog& q, PassStats* st) {
+    PassOptions o = mode_options(FpMode::Default);
+    o.vectorize_for_interp = true;
+    pass_dce_and_cleanup(q.m, q.fn, st);
+    pass_split_target_sums(q.m, q.fn, o, st);
+    pass_forward_stores_and_inplace(q.m, q.fn, o, st);
+    pass_const_fold_and_licm(q.m, q.fn, o, st);
+    pass_cse(q.m, q.fn, o, st);
+    pass_fuse_gp_diagonal_updates(q.m, q.fn, st);
+    pass_eigen_share(q.m, q.fn, st);
+    pass_vectorize_for_interp(q.m, q.fn, st);
+    pass_fuse_fma(q.m, q.fn, true, st);
+    pass_dense_blas(q.m, q.fn, st);
+    pass_dce_and_cleanup(q.m, q.fn, st);
+  };
+  Prog with = before, without = before;
+  PassStats counted;
+  run_each(with, &counted);
+  run_each(without, nullptr);
+  std::string a, b;
+  dump_region(with.m, with.m.functions[with.fn].body, 0, a);
+  dump_region(without.m, without.m.functions[without.fn].body, 0, b);
+  expect_true("same program without stats", a == b);
+  expect_true("passes did something", total_ops(with) < total_ops(before));
+
+  // Dense BLAS: a small product keeps its plain kernel; a large one gets
+  // the accelerated kernel where this build and system enable it.
+  for (int n : {2, 40}) {
+    KernelSite mm;
+    if (!bind_kernel_site(OP_GEMM, 0, {n * n, n * n}, n * n, {n, n, n}, nullptr,
+                          &mm)) {
+      expect_true("gemm kernel registered", false);
+      break;
+    }
+    std::vector<double> bv, x;
+    for (int k = 0; k < n * n; ++k) {
+      bv.push_back(0.01 * (k % 7) - 0.02);
+      x.push_back(0.1 * ((k * 3) % 11) - 0.5);
+    }
+    const Prog prod = build([&](Builder& b) {
+      const ValueId a = b.param(Type::mat(n, n));
+      const uint32_t s = b.add_site(mm);
+      const ValueId c =
+          b.call_kernel(s, {a, b.constant_vec(bv)}, {Type::mat(n, n)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum, mul(b, c, c)));
+    });
+    Prog q = prod;
+    PassStats st;
+    pass_dense_blas(q.m, q.fn, &st);
+    const int want = n >= 32 && accelerated_kernels_active() ? 1 : 0;
+    expect_count("dense blas rewrites n=" + std::to_string(n),
+                 st.dense_blas_rewrites, want);
+    // BLAS may group the products differently from Eigen.
+    check_parity("dense blas n=" + std::to_string(n), prod, q, {x},
+                 want ? 1e-12 : 0.0);
+  }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Per-trip data tables
+
+// for (i in 1:6) acc += log(y[i]) * lgamma(y[i] + i) * th + y[J[i]] * th,
+// with an inner loop that sums (sqrt(y[k] * k) + y[k] * i) * th over k in
+// 0:2.
+Prog data_table_program(int32_t bad_j) {
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId y = b.data(Type::vec(6), 0);
+        const ValueId J =
+            b.constant_ivec({2, 1, 4, 3, 6, bad_j});  // 1-based groups
+        const auto acc = b.for_loop(
+            i32(b, 1), i32(b, 6), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId i0 = b.binary(BinaryOp::ISub, i, i32(b, 1));
+              const ValueId yi = b.extract(y, {i0});
+              const ValueId g = b.unary(UnaryOp::Lgamma,
+                                        add(b, yi, b.cast(CastOp::ToF64, i)));
+              const ValueId w = mul(b, b.unary(UnaryOp::Log, yi), g);
+              const ValueId j = b.extract(J, {i0});
+              b.check_index(j, 6);
+              const ValueId yj =
+                  b.extract(y, {b.binary(BinaryOp::ISub, j, i32(b, 1))});
+              const auto inner = b.for_loop(
+                  i32(b, 0), i32(b, 2), {b.constant(0.0)},
+                  [&](ValueId k, const std::vector<ValueId>& d) {
+                    // sqrt(y[k] * k) depends on the inner trip only;
+                    // y[k] * i also on the outer one, so it stays.
+                    const ValueId yk = b.extract(y, {k});
+                    const ValueId q = b.unary(
+                        UnaryOp::Sqrt, mul(b, yk, b.cast(CastOp::ToF64, k)));
+                    const ValueId r = mul(b, yk, b.cast(CastOp::ToF64, i));
+                    return std::vector<ValueId>{
+                        add(b, d[0], mul(b, add(b, q, r), th))};
+                  });
+              const ValueId t =
+                  add(b, add(b, mul(b, w, th), mul(b, yj, th)), inner[0]);
+              return std::vector<ValueId>{add(b, c[0], t)};
+            });
+        b.target_add(acc[0]);
+      },
+      {1.5, 2.0, 3.25, 4.0, 0.5, 7.0});
+}
+
+void test_loop_data_tables() {
+  const Prog before = data_table_program(5);
+  Prog p = before;
+  PassStats st;
+  const int n = pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, &st);
+  // The inner loop's sqrt and the outer loop's log * lgamma; y[J[i]] only
+  // indexes and stays.
+  expect_count("tabled values", n, 2);
+  expect_count("stats", st.data_tables, 2);
+  expect_count("no log", count(p, OpKind::Unary, UnaryOp::Log), 0);
+  expect_count("no lgamma", count(p, OpKind::Unary, UnaryOp::Lgamma), 0);
+  expect_count("no sqrt", count(p, OpKind::Unary, UnaryOp::Sqrt), 0);
+  expect_count("loops stay", count(p, OpKind::For), 2);
+  expect_count("index check proved", count(p, OpKind::CheckIndex), 0);
+  // The same bits: the table holds what the loop computed.
+  check_parity("data tables", before, p, {{0.3}, {-1.5}, {kInf}, {kNaN}});
+
+  // A trip whose data-only slice throws (J[6] = 9 > 6) keeps the outer
+  // loop as it is; the inner loop still gets its table.
+  const Prog bad = data_table_program(9);
+  Prog pb = bad;
+  expect_count("throwing trip: inner only",
+               pass_loop_data_tables(pb.m, pb.fn, PassOptions{}), 1);
+  expect_count("throwing trip: check kept", count(pb, OpKind::CheckIndex), 1);
+  expect_count("throwing trip: log kept",
+               count(pb, OpKind::Unary, UnaryOp::Log), 1);
+  check_parity("data tables, throwing trip", bad, pb, {{0.3}});
+
+  // Without data, y is not known: nothing is tabled.
+  Prog nd = before;
+  nd.m.data_pool.clear();
+  expect_count("no data", pass_loop_data_tables(nd.m, nd.fn, PassOptions{}), 0);
+  // Over the size limit: nothing is tabled.
+  Prog cap = before;
+  LoopTableOptions small;
+  small.cap_bytes = 8;
+  expect_count("cap",
+               pass_loop_data_tables(cap.m, cap.fn, PassOptions{}, small), 0);
+  // A value that depends on the parameter is never tabled.
+  const Prog act = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto acc = b.for_loop(
+        i32(b, 1), i32(b, 4), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId x = mul(b, b.cast(CastOp::ToF64, i), th);
+          return std::vector<ValueId>{add(b, c[0], b.unary(UnaryOp::Exp, x))};
+        });
+    b.target_add(acc[0]);
+  });
+  Prog pa = act;
+  expect_count("active", pass_loop_data_tables(pa.m, pa.fn, PassOptions{}), 0);
+}
+
+// The shape of dogs: for (i in 0:3) { cnt += y[i * 3 : i * 3 + 2];
+// v = scale * cnt; p[perm(i, k)] = v[k] for k < 3 } with cnt a carried
+// data vector, scale a scalar (th[0] or a constant) or a slice of th, and
+// p a carried copy target, then target += sum(p .* p). `dup` also copies
+// each v[k] to p[12 + ...] (a source element that feeds two elements);
+// `bad_trip` checks an index that trip 2 fails; `read_cnt` adds cnt[0] to
+// the target as well, so that a data slot is read after the loop.
+// `checked` applies log1m to the slice of th, an op that may reject its
+// argument although nothing flags it kMayThrow.
+enum class Scale { Param, Constant, Slice };
+
+Prog carried_copy_program(Scale scale, bool dup, bool bad_trip,
+                          bool read_cnt = false, bool checked = false) {
+  constexpr int T = 4, L = 3, N = T * L;
+  std::vector<double> y(N);
+  for (int e = 0; e < N; ++e) y[(size_t)e] = 1 + (e * 5) % 7;
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::vec(N));
+        const ValueId yv = b.data(Type::vec(N), 0);
+        const ValueId sc = scale == Scale::Param ? b.extract(th, {i32(b, 0)})
+                                                 : b.constant(0.75);
+        std::vector<int32_t> j(T, 1);
+        if (bad_trip) j[2] = 9;
+        const ValueId J = b.constant_ivec(j);
+        const int width = dup ? 2 * N : N;
+        const auto out = b.for_loop(
+            i32(b, 0), i32(b, T - 1),
+            {b.constant_vec(std::vector<double>(L, 0.0)),
+             b.constant_vec(std::vector<double>((size_t)width, 0.0))},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              if (bad_trip) b.check_index(b.extract(J, {i}), T);
+              const ValueId at = b.binary(BinaryOp::IMul, i, i32(b, L));
+              const ValueId cnt = add(b, c[0], b.gather_run(yv, at, L));
+              ValueId slice = b.gather_run(th, at, L);
+              if (checked) slice = b.unary(UnaryOp::Log1m, slice);
+              const ValueId v =
+                  scale == Scale::Slice ? mul(b, cnt, slice) : mul(b, sc, cnt);
+              ValueId p = c[1];
+              for (int k = 0; k < L; ++k) {
+                const ValueId e = b.extract(v, {i32(b, k)});
+                // Element k of trip i goes to k * T + i (a transpose).
+                const ValueId to = b.binary(BinaryOp::IAdd, i32(b, k * T), i);
+                p = b.insert(p, {to}, e);
+                if (dup)
+                  p = b.insert(p, {b.binary(BinaryOp::IAdd, to, i32(b, N))}, e);
+              }
+              return std::vector<ValueId>{cnt, p};
+            });
+        b.target_add(b.reduce(ReduceOp::Sum, mul(b, out[1], out[1])));
+        if (read_cnt) b.target_add(b.extract(out[0], {i32(b, 0)}));
+      },
+      y);
+}
+
+std::vector<std::vector<double>> carried_points() {
+  std::vector<std::vector<double>> pts;
+  for (double s : {0.3, -1.25, kInf, kNaN}) {
+    std::vector<double> x(12);
+    for (int e = 0; e < 12; ++e) x[(size_t)e] = s + 0.125 * e;
+    pts.push_back(x);
+  }
+  return pts;
+}
+
+// The For ops of a function, and the number of values that they carry.
+int carried_slots(const Prog& p) {
+  int n = 0;
+  std::function<void(uint32_t)> walk = [&](uint32_t r) {
+    for (uint32_t oi : p.m.regions[r].ops) {
+      const ir::Op& op = p.m.ops[oi];
+      if (op.kind == OpKind::For) n += op.n_out;
+      for (int k = 0; k < op.n_regions; ++k)
+        walk(op.first_region + (uint32_t)k);
+    }
+  };
+  walk(p.m.functions[p.fn].body);
+  return n;
+}
+
+void test_loop_carried_tables() {
+  const auto pts = carried_points();
+  const auto tables = [](const Prog& before, FpMode mode) {
+    Prog p = before;
+    pass_loop_data_tables(p.m, p.fn, mode_options(mode));
+    return p;
+  };
+  // Default: cnt becomes a table, the product moves before the loop as one
+  // op over all trips, and the loop that is left only copies: a Gather.
+  {
+    const Prog before = carried_copy_program(Scale::Param, false, false);
+    const Prog p = tables(before, FpMode::Default);
+    expect_count("copy loop gone", count(p, OpKind::For), 0);
+    expect_count("one product", count(p, OpKind::Binary, BinaryOp::Mul), 2);
+    expect_true("copy is a gather", count(p, OpKind::Gather) >= 1);
+    // th[0]'s adjoint is one sum over all trips.
+    check_parity("carried copy", before, p, pts, 1e-14);
+    check_parity("carried copy native", before, p, pts, 1e-14, true);
+  }
+  // Strict with an active scalar: cnt is still tabled (the same bits), but
+  // the product stays in the loop, which keeps its copy target.
+  {
+    const Prog before = carried_copy_program(Scale::Param, false, false);
+    const Prog p = tables(before, FpMode::Strict);
+    expect_count("strict: loop kept", count(p, OpKind::For), 1);
+    expect_count("strict: only p carried", carried_slots(p), 1);
+    check_parity("strict carried", before, p, pts);
+  }
+  // Strict with slices only: every element is computed as before, and each
+  // copy has one source element, so the loop becomes a Gather.
+  {
+    const Prog before = carried_copy_program(Scale::Slice, false, false);
+    const Prog p = tables(before, FpMode::Strict);
+    expect_count("strict slices: loop gone", count(p, OpKind::For), 0);
+    check_parity("strict slices", before, p, pts);
+  }
+  // A source element that feeds two elements: Strict keeps the copy loop,
+  // whose adjoints the Gather would add in its own order; Default takes it.
+  {
+    const Prog before = carried_copy_program(Scale::Slice, true, false);
+    const Prog s = tables(before, FpMode::Strict);
+    expect_count("strict duplicate: loop kept", count(s, OpKind::For), 1);
+    check_parity("strict duplicate", before, s, pts);
+    const Prog d = tables(before, FpMode::Default);
+    expect_count("duplicate: loop gone", count(d, OpKind::For), 0);
+    check_parity("duplicate", before, d, pts, 1e-14);
+  }
+  // A checked Stan Math call stays in its trip, so that a trip that rejects
+  // its argument does so after the trips before it have run.
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    const Prog before =
+        carried_copy_program(Scale::Slice, false, false, false, true);
+    const Prog p = tables(before, mode);
+    const uint32_t body = p.m.functions[p.fn].body;
+    expect_count("checked: loop kept", count(p, OpKind::For), 1);
+    expect_count("checked: log1m not hoisted",
+                 count_in(p.m, body, OpKind::Unary, (int)UnaryOp::Log1m, false),
+                 0);
+    check_parity("checked", before, p, pts);
+  }
+  // A trip that throws leaves the loop as it is.
+  {
+    const Prog before = carried_copy_program(Scale::Param, false, true);
+    const Prog p = tables(before, FpMode::Default);
+    expect_count("throwing trip: loop kept", count(p, OpKind::For), 1);
+    expect_count("throwing trip: slots kept", carried_slots(p), 2);
+    check_parity("throwing trip", before, p, {pts[0]});
+  }
+  // A data slot that is read after the loop becomes its final constant.
+  {
+    const Prog before = carried_copy_program(Scale::Param, false, false, true);
+    const Prog p = tables(before, FpMode::Default);
+    expect_count("read slot: loop gone", count(p, OpKind::For), 0);
+    check_parity("read slot", before, p, pts, 1e-14);
+  }
+  // With a constant scale, nothing in the loop depends on parameters: such
+  // a loop is constant folding's, and this pass leaves it alone.
+  for (FpMode mode : {FpMode::Strict, FpMode::Default}) {
+    const Prog before = carried_copy_program(Scale::Constant, false, false);
+    const Prog p = tables(before, mode);
+    expect_count("constant scale: slots kept", carried_slots(p), 2);
+    check_parity("constant scale", before, p, pts);
+  }
+  // Without data, cnt is unknown: nothing changes.
+  {
+    Prog nd = carried_copy_program(Scale::Param, false, false);
+    nd.m.data_pool.clear();
+    pass_loop_data_tables(nd.m, nd.fn, mode_options(FpMode::Default));
+    expect_count("no data: slots kept", carried_slots(nd), 2);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ifs that only choose, and ops on few distinct data values
+
+// for (s in 0:5) acc += a * b, where (a, b) = s > 2 ? (exp(th0), th0) :
+// (th1, th1) is an If of two outputs that only chooses, and c = s > 3 ?
+// exp(th1) : th0 computes in a branch.
+Prog choice_program() {
+  return build([](Builder& b) {
+    const ValueId th = b.param(Type::vec(2));
+    const ValueId t0 = b.extract(th, {i32(b, 0)});
+    const ValueId t1 = b.extract(th, {i32(b, 1)});
+    const ValueId e0 = b.unary(UnaryOp::Exp, t0);
+    const auto acc = b.for_loop(
+        i32(b, 0), i32(b, 5), {b.constant(0.0)},
+        [&](ValueId s, const std::vector<ValueId>& c) {
+          const auto ab = b.if_else(
+              b.cmp(CmpOp::Lt, i32(b, 2), s),
+              [&] { return std::vector<ValueId>{e0, t0}; },
+              [&] { return std::vector<ValueId>{t1, t1}; });
+          const ValueId cc = b.if_else(
+              b.cmp(CmpOp::Lt, i32(b, 3), s),
+              [&] { return std::vector<ValueId>{b.unary(UnaryOp::Exp, t1)}; },
+              [&] { return std::vector<ValueId>{t0}; })[0];
+          return std::vector<ValueId>{
+              add(b, c[0], mul(b, mul(b, ab[0], ab[1]), cc))};
+        });
+    b.target_add(acc[0]);
+  });
+}
+
+void test_ifs_to_selects() {
+  const Prog before = choice_program();
+  const std::vector<std::vector<double>> pts = {
+      {0.3, -0.7}, {kInf, 0.5}, {0.25, kNaN}, {800.0, -kInf}};
+  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+    Prog p = before;
+    run_stanlir_passes(p.m, p.fn, mode_options(mode));
+    // The If that only chooses is two Selects; the other stays.
+    expect_count("choice: one If left", count(p, OpKind::If), 1);
+    expect_count("choice: selects", count(p, OpKind::Select), 2);
+    // The Select gives the same value and adjoint as the If, even where
+    // the value not taken is infinite or NaN.
+    if (mode != FpMode::Fast) {
+      check_parity("choice", before, p, pts);
+      check_parity("choice native", before, p, pts, 0.0, true);
+    }
+  }
+}
+
+// target += sum(f(th0, k)) for a constant k of 64 elements with
+// `distinct` different values.
+Prog few_values_program(BinaryOp op, int distinct) {
+  return build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(1));
+    const ValueId t = b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 0)}));
+    std::vector<double> k(64);
+    for (int e = 0; e < 64; ++e) k[(size_t)e] = (e * 7) % distinct;
+    b.target_add(b.reduce(ReduceOp::Sum, b.binary(op, t, b.constant_vec(k))));
+  });
+}
+
+// The length of the first Binary `op` of p.
+int64_t binary_len(const Prog& p, BinaryOp op) {
+  std::function<int64_t(uint32_t)> walk = [&](uint32_t r) -> int64_t {
+    for (uint32_t oi : p.m.regions[r].ops) {
+      const ir::Op& o = p.m.ops[oi];
+      if (o.kind == OpKind::Binary && o.sub == (uint16_t)op)
+        return p.m.type(p.m.out(o, 0)).size();
+    }
+    return -1;
+  };
+  return walk(p.m.functions[p.fn].body);
+}
+
+void test_distinct_data_operands() {
+  const std::vector<std::vector<double>> pts = {
+      {0.3}, {-2.0}, {kInf}, {-kInf}, {kNaN}};
+  const auto run = [](const Prog& before, FpMode mode) {
+    Prog p = before;
+    PassOptions o = mode_options(mode);
+    o.vectorize_for_interp = true;
+    run_stanlir_passes(p.m, p.fn, o);
+    return p;
+  };
+  {
+    // pow(t, k) for 3 distinct k: 3 calls of pow and a Gather.
+    const Prog before = few_values_program(BinaryOp::Pow, 3);
+    const Prog p = run(before, FpMode::Default);
+    expect_count("pow on distinct values", (int)binary_len(p, BinaryOp::Pow),
+                 3);
+    expect_count("pow gathered", count(p, OpKind::Gather), 1);
+    // t's adjoint adds the equal values' terms first.
+    check_parity("distinct pow", before, p, pts, 1e-13);
+    check_parity("distinct pow native", before, p, pts, 1e-13, true);
+    // Strict keeps the order of t's adjoint.
+    const Prog s = run(before, FpMode::Strict);
+    expect_count("strict pow kept", (int)binary_len(s, BinaryOp::Pow), 64);
+    check_parity("strict pow", before, s, pts);
+  }
+  {
+    // A product costs less than the Gather; many distinct values do not
+    // pay either.
+    const Prog mul_p =
+        run(few_values_program(BinaryOp::Mul, 3), FpMode::Default);
+    expect_count("mul kept", (int)binary_len(mul_p, BinaryOp::Mul), 64);
+    const Prog many =
+        run(few_values_program(BinaryOp::Pow, 20), FpMode::Default);
+    expect_count("many values kept", (int)binary_len(many, BinaryOp::Pow), 64);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Active-trip compaction
+
+// for (i in 1:20) if (y[i] != 0) acc += log(th * i) * y[i]; with an optional
+// print before the guard, and an optional index check of J[i] that some trip
+// fails.
+Prog compaction_program(const std::vector<double>& y, bool print,
+                        bool bad_index) {
+  std::vector<double> data = y;
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId yv = b.data(Type::vec(20), 0);
+        std::vector<int32_t> j(20, 1);
+        if (bad_index) j[7] = 40;
+        const ValueId J = b.constant_ivec(j);
+        const auto acc = b.for_loop(
+            i32(b, 1), i32(b, 20), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId i0 = b.binary(BinaryOp::ISub, i, i32(b, 1));
+              if (print) b.print("trip", {i});
+              if (bad_index) b.check_index(b.extract(J, {i0}), 20);
+              const ValueId yi = b.extract(yv, {i0});
+              const ValueId on = b.cmp(CmpOp::Ne, yi, b.constant(0.0));
+              return b.if_else(
+                  on,
+                  [&] {
+                    const ValueId l = b.unary(
+                        UnaryOp::Log, mul(b, th, b.cast(CastOp::ToF64, i)));
+                    return std::vector<ValueId>{add(b, c[0], mul(b, l, yi))};
+                  },
+                  [&] { return std::vector<ValueId>{c[0]}; });
+            });
+        b.target_add(acc[0]);
+      },
+      data);
+}
+
+// for (w in 1:4) { done = 0; for (r in 1:20) if (done == 0) if (key[r] == w)
+// { acc += th * r; done = 1; } }: the inner guard depends on the outer trip.
+Prog keyed_program() {
+  std::vector<double> key(20, 0.0);
+  key[2] = 1;
+  key[5] = 3;
+  key[11] = 1;
+  key[17] = 4;
+  return build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId kv = b.data(Type::vec(20), 0);
+        const auto outer = b.for_loop(
+            i32(b, 1), i32(b, 4), {b.constant(0.0)},
+            [&](ValueId w, const std::vector<ValueId>& oc) {
+              const auto inner = b.for_loop(
+                  i32(b, 1), i32(b, 20), {oc[0], i32(b, 0)},
+                  [&](ValueId r, const std::vector<ValueId>& c) {
+                    const ValueId fresh = b.cmp(CmpOp::Eq, c[1], i32(b, 0));
+                    return b.if_else(
+                        fresh,
+                        [&] {
+                          const ValueId kr = b.extract(
+                              kv, {b.binary(BinaryOp::ISub, r, i32(b, 1))});
+                          const ValueId hit =
+                              b.cmp(CmpOp::Eq, kr, b.cast(CastOp::ToF64, w));
+                          return b.if_else(
+                              hit,
+                              [&] {
+                                const ValueId t =
+                                    mul(b, th, b.cast(CastOp::ToF64, r));
+                                return std::vector<ValueId>{add(b, c[0], t),
+                                                            i32(b, 1)};
+                              },
+                              [&] { return std::vector<ValueId>{c[0], c[1]}; });
+                        },
+                        [&] { return std::vector<ValueId>{c[0], c[1]}; });
+                  });
+              return std::vector<ValueId>{inner[0]};
+            });
+        b.target_add(outer[0]);
+      },
+      key);
+}
+
+void test_loop_compaction() {
+  std::vector<double> sparse(20, 0.0);
+  sparse[3] = 2.0;
+  sparse[14] = 0.5;
+  sparse[19] = 1.0;
+  const std::vector<std::vector<double>> points{{0.3}, {1.7}, {-0.2}, {kNaN}};
+
+  const Prog before = compaction_program(sparse, false, false);
+  Prog p = before;
+  PassStats st;
+  pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, &st);
+  expect_count("compacted", st.compacted_loops, 1);
+  check_parity("compaction", before, p, points);
+
+  // No active trip: the loop runs zero times.
+  const Prog none =
+      compaction_program(std::vector<double>(20, 0.0), false, false);
+  Prog pn = none;
+  PassStats sn;
+  pass_loop_data_tables(pn.m, pn.fn, PassOptions{}, {}, &sn);
+  expect_count("zero active trips: compacted", sn.compacted_loops, 1);
+  check_parity("compaction, zero active trips", none, pn, points);
+
+  // Every trip active: nothing to skip.
+  const Prog full =
+      compaction_program(std::vector<double>(20, 1.0), false, false);
+  Prog pf = full;
+  PassStats sf;
+  pass_loop_data_tables(pf.m, pf.fn, PassOptions{}, {}, &sf);
+  expect_count("all active: kept", sf.compacted_loops, 0);
+
+  // A print before the guard runs on every trip: the loop stays.
+  const Prog printing = compaction_program(sparse, true, false);
+  Prog pp = printing;
+  PassStats sp;
+  pass_loop_data_tables(pp.m, pp.fn, PassOptions{}, {}, &sp);
+  expect_count("effect outside the guard: kept", sp.compacted_loops, 0);
+  check_parity("compaction, effect outside the guard", printing, pp, points);
+
+  // A trip whose index check fails: the probe throws and the loop stays, so
+  // it still throws at run time.
+  const Prog bad = compaction_program(sparse, false, true);
+  Prog pb = bad;
+  PassStats sb;
+  pass_loop_data_tables(pb.m, pb.fn, PassOptions{}, {}, &sb);
+  expect_count("throwing probe: kept", sb.compacted_loops, 0);
+  check_parity("compaction, throwing probe", bad, pb, points);
+
+  // The inner guard depends on the outer trip: one range of the trip table
+  // per outer trip.
+  const Prog keyed = keyed_program();
+  Prog pk = keyed;
+  PassStats sk;
+  pass_loop_data_tables(pk.m, pk.fn, PassOptions{}, {}, &sk);
+  expect_count("keyed: compacted", sk.compacted_loops, 1);
+  check_parity("compaction, keyed by the outer trip", keyed, pk, points);
+}
+
+// ---------------------------------------------------------------------------
+// Loop unswitching
+
+// The shape of an inlined function with early returns, called in a loop:
+// an outer loop over data status[j] and an inner loop whose body tests
+// status[j] == 0 and a test of a parameter made before both loops, neither
+// of which changes per trip, then tests a value that changes per trip.
+Prog unswitch_program() {
+  return build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::vec(2));
+        const ValueId status = b.data(Type::vec(3), 0);
+        const ValueId t0 = b.extract(th, {i32(b, 0)});
+        const ValueId t1 = b.extract(th, {i32(b, 1)});
+        const ValueId pos = b.cmp(CmpOp::Gt, t1, b.constant(0.0));
+        const auto outer = b.for_loop(
+            i32(b, 0), i32(b, 2), {b.constant(0.0)},
+            [&](ValueId j, const std::vector<ValueId>& co) {
+              const ValueId sj = b.extract(status, {j});
+              const ValueId is0 = b.cmp(CmpOp::Eq, sj, b.constant(0.0));
+              const auto inner = b.for_loop(
+                  i32(b, 1), i32(b, 6), {b.constant(0.0)},
+                  [&](ValueId i, const std::vector<ValueId>& c) {
+                    const ValueId xi = mul(b, b.cast(CastOp::ToF64, i), t0);
+                    // dH == 0 ? negative_infinity() : log(dH) + eta
+                    const ValueId l = b.if_else(
+                        pos,
+                        [&] {
+                          return std::vector<ValueId>{
+                              add(b, b.unary(UnaryOp::Log, t1), xi)};
+                        },
+                        [&] {
+                          return std::vector<ValueId>{b.constant(-kInf)};
+                        })[0];
+                    // if (status == 0) return -exp(l);
+                    const auto r = b.if_else(
+                        is0,
+                        [&] {
+                          return std::vector<ValueId>{
+                              b.unary(UnaryOp::Neg, b.unary(UnaryOp::Exp, l)),
+                              i32(b, 1)};
+                        },
+                        [&] {
+                          return std::vector<ValueId>{b.constant(0.0),
+                                                      i32(b, 0)};
+                        });
+                    const ValueId done = b.cmp(CmpOp::Ne, r[1], i32(b, 0));
+                    // return log1p(t0 * t0) + xi - exp(l);
+                    const ValueId v = b.if_else(
+                        done, [&] { return std::vector<ValueId>{r[0]}; },
+                        [&] {
+                          const ValueId h =
+                              b.unary(UnaryOp::Log1p, mul(b, t0, t0));
+                          return std::vector<ValueId>{
+                              b.binary(BinaryOp::Sub, add(b, h, xi),
+                                       b.unary(UnaryOp::Exp, l))};
+                        })[0];
+                    // Changes per trip: stays in the loop.
+                    const ValueId big = b.cmp(CmpOp::Gt, xi, b.constant(1.0));
+                    const ValueId w = b.if_else(
+                        big,
+                        [&] {
+                          return std::vector<ValueId>{
+                              mul(b, v, b.constant(2.0))};
+                        },
+                        [&] { return std::vector<ValueId>{v}; })[0];
+                    return std::vector<ValueId>{add(b, c[0], w)};
+                  });
+              return std::vector<ValueId>{add(b, co[0], inner[0])};
+            });
+        b.target_add(outer[0]);
+      },
+      {0.0, 1.0, 0.0});
+}
+
+// Whether every innermost For body of region `r` holds exactly `n_if` Ifs.
+bool innermost_ifs(const Module& m, uint32_t r, int n_if, int* loops) {
+  bool ok = true;
+  for (uint32_t oi : m.regions[r].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == OpKind::For &&
+        count_in(m, op.first_region, OpKind::For, -1, true) == 0) {
+      ++*loops;
+      ok = ok && count_in(m, op.first_region, OpKind::If, -1, true) == n_if;
+      continue;
+    }
+    for (int k = 0; k < op.n_regions; ++k)
+      ok = innermost_ifs(m, op.first_region + (uint32_t)k, n_if, loops) && ok;
+  }
+  return ok;
+}
+
+void test_unswitch_loops() {
+  const Prog before = unswitch_program();
+  const std::vector<std::vector<double>> points = {
+      {0.4, 0.8}, {0.3, -0.5}, {0.2, 0.0}, {-0.1, 2.5}};
+  for (FpMode mode : {FpMode::Strict, FpMode::Default, FpMode::Fast}) {
+    const std::string tag = mode == FpMode::Strict    ? "strict "
+                            : mode == FpMode::Default ? "default "
+                                                      : "fast ";
+    Prog p = before;
+    const PassStats st = run_stanlir_passes(p.m, p.fn, mode_options(mode));
+    expect_true(tag + "loops unswitched", st.loops_unswitched >= 2);
+    int loops = 0;
+    expect_true(tag + "only the per-trip test stays in each inner loop",
+                innermost_ifs(p.m, p.m.functions[p.fn].body, 1, &loops));
+    expect_true(tag + "one inner loop per case", loops >= 4);
+    // Unswitching moves no arithmetic: strict keeps every bit, in the
+    // interpreter and in generated code.
+    const double rtol = mode == FpMode::Strict ? 0.0 : 1e-13;
+    check_parity(tag + "unswitch", before, p, points, rtol);
+    check_parity(tag + "unswitch native", before, p, points, rtol, true);
+  }
+  // Off: nothing moves.
+  Prog q = before;
+  PassOptions off = mode_options(FpMode::Strict);
+  off.unswitch = false;
+  const PassStats st = run_stanlir_passes(q.m, q.fn, off);
+  expect_count("unswitch off", st.loops_unswitched, 0);
+}
+
+int main() {
+  const std::pair<const char*, void (*)()> cases[] = {
+      {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
+      {"const_fold_condition_chain", test_const_fold_condition_chain},
+      {"const_fold_kernel_calls", test_const_fold_kernel_calls},
+      {"const_fold_data_only_in_loops", test_const_fold_data_only_in_loops},
+      {"licm_for_and_while", test_licm_for_and_while},
+      {"cse_nested_scopes_and_pr755", test_cse_nested_scopes_and_pr755},
+      {"eigen_share_flat_and_nested", test_eigen_share_flat_and_nested},
+      {"target_sums_split_and_scale", test_target_sums_split_and_scale},
+      {"cse_whole_terms", test_cse_whole_terms},
+      {"cse_mixed_terms", test_cse_mixed_terms},
+      {"cse_mixed_ratio", test_cse_mixed_ratio},
+      {"cse_adjoint_free_copies", test_cse_adjoint_free_copies},
+      {"hoist_counted_terms", test_hoist_counted_terms},
+      {"sum_density_runs", test_sum_density_runs},
+      {"gp_cov_fusion", test_gp_cov_fusion},
+      {"store_forward_and_dead_stores", test_store_forward_and_dead_stores},
+      {"fuse_fma_modes", test_fuse_fma_modes},
+      {"dce_constant_if_zero_for_dead_carried",
+       test_dce_constant_if_zero_for_dead_carried},
+      {"vectorize_for_interp", test_vectorize_for_interp},
+      {"vectorize_active_scalar_order", test_vectorize_active_scalar_order},
+      {"vectorize_scalar_kernels", test_vectorize_scalar_kernels},
+      {"vectorize_unary_kernels", test_vectorize_unary_kernels},
+      {"vectorize_density_loops", test_vectorize_density_loops},
+      {"vectorize_interleaved_store", test_vectorize_interleaved_store},
+      {"vectorize_unrolled_inner_loop", test_vectorize_unrolled_inner_loop},
+      {"vectorize_invariant_op_in_loop", test_vectorize_invariant_op_in_loop},
+      {"vectorize_unroll_rejected", test_vectorize_unroll_rejected},
+      {"vectorize_mixture_loops", test_vectorize_mixture_loops},
+      {"vectorize_rating_scale_loops", test_vectorize_rating_scale_loops},
+      {"store_forward_exact_chain", test_store_forward_exact_chain},
+      {"reroll_add_chains", test_reroll_add_chains},
+      {"full_pipeline_complex_model", test_full_pipeline_complex_model},
+      {"loop_data_tables", test_loop_data_tables},
+      {"loop_carried_tables", test_loop_carried_tables},
+      {"ifs_to_selects", test_ifs_to_selects},
+      {"distinct_data_operands", test_distinct_data_operands},
+      {"loop_compaction", test_loop_compaction},
+      {"fuse_run_dots", test_fuse_run_dots},
+      {"gather_kernels", test_gather_kernels},
+      {"unswitch_loops", test_unswitch_loops},
+  };
+  for (const auto& c : cases) {
+    const int before = failures;
+    try {
+      c.second();
+    } catch (const std::exception& e) {
+      ++failures;
+      std::printf("FAIL %s threw: %s\n", c.first, e.what());
+    }
+    std::printf("%s %s\n", failures == before ? "ok" : "FAILED", c.first);
+  }
+  return finish("test_stanlir_passes");
+}

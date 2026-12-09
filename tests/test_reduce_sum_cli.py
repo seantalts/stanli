@@ -10,7 +10,7 @@ binary = str(Path(sys.argv[1]).resolve())
 repo = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / 'data.json'
-    n = 16384
+    n = 32768
     path.write_text(json.dumps(dict(N=n, P=3, active_slice=0, kind=1,
                                    chunk=0, start=1, end=n,
                                    x=[.1]*n, y=[.3]*n)))
@@ -22,6 +22,10 @@ with tempfile.TemporaryDirectory() as directory:
                               capture_output=True, text=True, check=True, timeout=60)
     serial, parallel = run(1), run(2)
     assert serial.stdout == parallel.stdout, 'chain scheduling changed draws'
+    one = subprocess.run(command + ['--num-threads', '2', '--threads-per-chain', '1'],
+                         capture_output=True, text=True, check=True, timeout=60)
+    assert 'on one thread' in one.stderr, 'the later --threads-per-chain wins'
+    assert one.stdout == parallel.stdout, 'threads_per_chain changed draws'
     assert len(parallel.stdout.strip().splitlines()) == 11, 'missing header/draws'
     assert '1 retained reductions; up to 8 active sampling threads' in parallel.stderr
     invalid = subprocess.run(command + ['--threads-per-chain', '0'],
@@ -37,6 +41,7 @@ with tempfile.TemporaryDirectory() as directory:
             capture_output=True, text=True, check=True, timeout=60).stderr
     # The hint needs twice the smallest chunk worth splitting off. The model
     # is four vector ops per element, which reaches that above 18750.
-    assert 'reduce_sum over 32768 elements runs on one thread' in single(2 * n)
-    assert 'runs on one thread' not in single(64)
+    assert ('reduce_sum over 32768 elements runs its 8 chunks on one thread'
+            in single(n))
+    assert 'on one thread' not in single(64)
 print('PASS: within-chain CLI teams, sampling, CSV, and validation')

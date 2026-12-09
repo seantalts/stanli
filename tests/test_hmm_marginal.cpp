@@ -1,6 +1,6 @@
 #include "expect.hpp"
 
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
 
 #include <stan/math.hpp>
@@ -224,9 +224,9 @@ void run_oracle_check(const std::string& name, const HmmCase& c,
   }
 }
 
-stanli::Graph build_hmm_graph(int K, int T, bool lo_param, bool g_param,
+stanli::OpList build_hmm_list(int K, int T, bool lo_param, bool g_param,
                               bool r_param) {
-  stanli::Graph g;
+  stanli::OpList g;
   const int s_lo = g.add_slot(K * T, lo_param);
   const int s_g = g.add_slot(K * K, g_param);
   const int s_r = g.add_slot(K, r_param);
@@ -462,7 +462,8 @@ void test_error_handling() {
 void test_executor_reuse_and_multithread() {
   using namespace stanli;
   constexpr int K = 4, T = 20;
-  Executor ex(build_hmm_graph(K, T, true, true, true));
+  // Every input is a parameter, so the list has no data to fill.
+  Executor ex(lower_oplist(build_hmm_list(K, T, true, true, true), {}));
 
   const auto eval_exec = [](Executor& e, const HmmCase& c,
                             std::vector<double>& grad_out) {

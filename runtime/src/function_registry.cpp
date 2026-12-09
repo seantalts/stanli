@@ -675,7 +675,7 @@ const std::vector<FunctionSpec>& function_specs() {
     builtin("int_step", predicate_builtin(BuiltinPredicate::IntStep, 1));
     // The scalar RNG families. The container draws (multi_normal_rng,
     // dirichlet_rng, categorical_rng and the LibraryRng table in
-    // wa_interp.cpp) stay on their own paths.
+    // rng_draw.cpp) stay on their own paths.
     builtin("poisson_log_rng", rng_builtin(ScalarRng::PoissonLog));
     builtin("uniform_rng", rng_builtin(ScalarRng::Uniform));
     builtin("bernoulli_rng", rng_builtin(ScalarRng::Bernoulli));

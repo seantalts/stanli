@@ -23,55 +23,49 @@ def equal(a, b):
 with tempfile.TemporaryDirectory() as directory:
     data = Path(directory) / "data.json"
     data.write_text("{}")
-    for interpreted in (False, True):
-        if interpreted:
-            os.environ["STANLI_WA_FORCE_INTERP"] = "1"
-        else:
-            os.environ.pop("STANLI_WA_FORCE_INTERP", None)
-        for fixture in ("gq_scalar_rng", "gq_rng_stream", "gq_rng_stream_reject"):
-            mir = ROOT / "tests/fixtures" / (fixture + ".mir")
-            serial = None
-            for threads in (1, 2):
-                reference = subprocess.run([capi, str(mir), str(threads)],
-                                           capture_output=True, timeout=60)
-                assert reference.returncode == 0, reference.stderr.decode()
-                expected = list(csv.reader(io.StringIO(reference.stdout.decode())))
-                rows = (30 + 2) // 3 + (41 + 2) // 3
-                count = 2 * rows
-                assert len(expected) == count
-                width = len(expected[0]) - 7
-                assert width > 0
-                source = mir.with_name(fixture + ".stan")
-                command = [cli, str(source), str(data), "--seed", "23",
-                           "--chains", "2", "--num-threads", str(threads),
-                           "--warmup", "30", "--samples", "41", "--thin", "3",
-                           "--save-warmup", "--max-depth", "5", "--init-radius", "0",
-                           "--sampler-stats"]
-                if fixture != "gq_rng_stream_reject":
-                    command.append("--summary")
-                result = subprocess.run(command, capture_output=True, timeout=60)
-                assert result.returncode == 0, result.stderr.decode()
-                records = list(csv.reader(io.StringIO(result.stdout.decode())))
-                assert len(records) == count + 1
-                assert len(records[0]) == width + 7
-                for i, (record, want) in enumerate(zip(records[1:], expected)):
-                    assert len(record) == len(want) == width + 7
-                    assert all(equal(float(a), float(b)) for a, b in zip(record, want)), (fixture, interpreted, threads, i)
-                if serial is None:
-                    serial = result.stdout
-                else:
-                    assert result.stdout == serial, "parallel output changed chain ordering or RNG"
-                # Stats and summary flags must be observational.
-                bare_command = [x for x in command if x not in ("--sampler-stats", "--summary")]
-                bare = subprocess.run(bare_command, capture_output=True, check=True, timeout=60)
-                stripped = list(csv.reader(io.StringIO(bare.stdout.decode())))
-                assert stripped == [row[7:] for row in records]
-            print(f"PASS CLI/C API RNG: {fixture}, interpreted={interpreted}")
+    for fixture in ("gq_scalar_rng", "gq_rng_stream", "gq_rng_stream_reject"):
+        mir = ROOT / "tests/fixtures" / (fixture + ".mir")
+        serial = None
+        for threads in (1, 2):
+            reference = subprocess.run([capi, str(mir), str(threads)],
+                                       capture_output=True, timeout=60)
+            assert reference.returncode == 0, reference.stderr.decode()
+            expected = list(csv.reader(io.StringIO(reference.stdout.decode())))
+            rows = (30 + 2) // 3 + (41 + 2) // 3
+            count = 2 * rows
+            assert len(expected) == count
+            width = len(expected[0]) - 7
+            assert width > 0
+            source = mir.with_name(fixture + ".stan")
+            command = [cli, str(source), str(data), "--seed", "23",
+                       "--chains", "2", "--num-threads", str(threads),
+                       "--warmup", "30", "--samples", "41", "--thin", "3",
+                       "--save-warmup", "--max-depth", "5", "--init-radius", "0",
+                       "--sampler-stats"]
+            if fixture != "gq_rng_stream_reject":
+                command.append("--summary")
+            result = subprocess.run(command, capture_output=True, timeout=60)
+            assert result.returncode == 0, result.stderr.decode()
+            records = list(csv.reader(io.StringIO(result.stdout.decode())))
+            assert len(records) == count + 1
+            assert len(records[0]) == width + 7
+            for i, (record, want) in enumerate(zip(records[1:], expected)):
+                assert len(record) == len(want) == width + 7
+                assert all(equal(float(a), float(b)) for a, b in zip(record, want)), (fixture, interpreted, threads, i)
+            if serial is None:
+                serial = result.stdout
+            else:
+                assert result.stdout == serial, "parallel output changed chain ordering or RNG"
+            # Stats and summary flags must be observational.
+            bare_command = [x for x in command if x not in ("--sampler-stats", "--summary")]
+            bare = subprocess.run(bare_command, capture_output=True, check=True, timeout=60)
+            stripped = list(csv.reader(io.StringIO(bare.stdout.decode())))
+            assert stripped == [row[7:] for row in records]
+        print(f"PASS CLI/C API RNG: {fixture}")
 
-    # All header probes reject. The CLI must discover the schema at a later
-    # real draw, pad earlier failures, and preserve the reference RNG schedule.
-    # Rejection occurs after the only RNG call, so it cannot change that trace.
-    os.environ["STANLI_WA_FORCE_INTERP"] = "1"
+    # Draws whose generated quantities reject write NaN columns, and the
+    # rejection, after the only RNG call, leaves the reference RNG schedule
+    # unchanged.
     template = """parameters { real x; }
 model { x ~ normal(0, 1); }
 generated quantities {
@@ -109,4 +103,4 @@ generated quantities {
                 assert actual == expected
                 succeeded += 1
         assert failed and succeeded and float(a[1][offset]) < 1
-    print("PASS late interpreter columns and rejected prefixes, with/without stats")
+    print("PASS rejected generated quantities, with/without stats")

@@ -12,7 +12,7 @@ Embedded paths describe the original run and may refer to earlier locations.
 | `verification.json` | Recording-time status/deviations used by `tools/corpus.py`, `tools/gen_docs.py` and `tools/gen_web_models.py`; not a fresh replay result. |
 | `accuracy.json` | For each corpus model, the mean and largest distance of CmdStan and of stanli from the 80-digit value, in ULP. `tools/hp/accuracy.py` records it and `tools/gen_docs.py` writes the columns of TESTING.md's table from it. |
 | `conformance-baseline.json.gz` | Signature conformance baseline, read by the conformance harness and function-model generator. |
-| `corpus-bench.tsv` | Historical benchmark source cited by `runtime/src/OPTIMIZATIONS.md`; no maintained reader. |
+| `corpus-bench.tsv` | Historical benchmark source cited by `docs/internal/archive/graph-engine-optimizations.md`; no maintained reader. |
 | `corpus-bench-o1vec.tsv`, `corpus-bench-o1vec.manifest.json` | Historical optimized-reference comparison and provenance; no maintained reader. |
 | `educational-bench-o1.tsv`, `educational-bench-o1.manifest.json`, `educational-bench-o1.metadata.json` | Imported-model optimized-reference measurements and metadata; no maintained reader. |
 | `native-reduce-sum-probe.json`, `native-reduce-sum-imports.json`, `native-reduce-sum-integration.json` | Successive prototype/import/integration experiments; [parallelism guide](../research/parallelism.md) explains their distinct scopes. |

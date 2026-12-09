@@ -1,5 +1,6 @@
 #include "expect.hpp"
 #include "env_helpers.hpp"
+#include "stanlir_census.hpp"
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/optable.hpp>
@@ -17,19 +18,22 @@ namespace {
 
 using namespace stanli;
 
+// Kernel calls of the log density's StanLIR program. A call inside a loop
+// runs once per trip, so the Bernoulli calls are counted apart there.
 struct Run {
   size_t ops = 0;
   int bernoulli = 0;
+  int bernoulli_in_loops = 0;
   int normal = 0;
+  int normal_in_loops = 0;
   int quadratic = 0;
   double lp = 0;
   std::vector<double> grad;
 };
 
-int count_opcode(const Graph& g, uint16_t opcode) {
-  int n = 0;
-  for (const Op& op : g.ops) n += op.opcode == opcode;
-  return n;
+int count_opcode(const ModelProgram& g, uint16_t opcode) {
+  const testutil::CallCount c = testutil::count_direct_calls(g, opcode);
+  return c.outside + c.inside;
 }
 
 Run run(const std::string& name, const CompileOptions& options) {
@@ -37,12 +41,16 @@ Run run(const std::string& name, const CompileOptions& options) {
   const DataMap data = DataMap::from_json(slurp(stem + ".json"));
   CompiledModel cm = compile_model(slurp(stem + ".mir"), data, 1, options);
   Run r;
-  r.ops = cm.graph.ops.size();
-  r.bernoulli = count_opcode(cm.graph, OP_BERNOULLI_LPMF);
-  r.normal = count_opcode(cm.graph, OP_NORMAL_LPDF);
-  r.quadratic = count_opcode(cm.graph, OP_LINEAR_GAUSSIAN_LPDF);
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  r.ops = testutil::direct_ops(cm.program).size();
+  const testutil::CallCount bernoulli =
+      testutil::count_direct_calls(cm.program, OP_BERNOULLI_LPMF);
+  r.bernoulli = bernoulli.outside;
+  r.bernoulli_in_loops = bernoulli.inside;
+  r.normal = count_opcode(cm.program, OP_NORMAL_LPDF);
+  r.normal_in_loops =
+      testutil::count_direct_calls(cm.program, OP_NORMAL_LPDF).inside;
+  r.quadratic = count_opcode(cm.program, OP_LINEAR_GAUSSIAN_LPDF);
+  Executor ex(std::move(cm.program));
   const int64_t n = ex.n_params();
   r.grad.assign((size_t)n, 0.0);
   for (int64_t i = 0; i < n; ++i)
@@ -75,30 +83,52 @@ void test_active_duplicates_merge() {
   const Run slow = run("fast_math_cse", off);
   const Run fast = run("fast_math_cse", on);
   expect_true("default options match explicit false", same_bits(base, slow));
-  // Every duplicate here ends at the target, so default merges them too
-  // (cse.cpp); test_cse covers the duplicates only fast mode merges.
-  expect_true("default merges Bernoulli duplicates", slow.bernoulli == 2);
-  expect_true("fast merges Bernoulli duplicates", fast.bernoulli == 2);
-  expect_true("fast graph is no larger", fast.ops <= slow.ops);
+  // Default keeps CmdStan's order: the loop stays, and each trip evaluates
+  // its branch's Bernoulli call and pulls its gradient back on its own
+  // (merging them would add their adjoints in another order). Fast mode
+  // unrolls the twelve trips (pass_unroll_density_loops), so the branches
+  // fold on the data and CSE leaves two Bernoulli evaluations.
+  expect_true("default keeps a Bernoulli call per branch in the loop",
+              slow.bernoulli == 0 && slow.bernoulli_in_loops == 2);
+  expect_true("fast merges Bernoulli duplicates",
+              fast.bernoulli == 2 && fast.bernoulli_in_loops == 0);
+  expect_true("fast program is no larger", fast.ops <= slow.ops);
   expect_true("fast cse gradient matches default", close(fast, slow));
 }
 
-// The fusion on its own: the observation collapse would go on to replace
-// the fused density, so it is switched off here.
+// The fusion on its own. The strict tier keeps the loop and its scalar
+// density call, which runs once per trip, in CmdStan's order. The default
+// tier vectorizes the loop into one call (pass_vectorize_for_interp). Fast
+// mode unrolls the small density loop (pass_unroll_density_loops) for the
+// observation collapse, which test_observations_collapse checks; with the
+// collapse switched off, its gradient still agrees.
 void test_shared_parameter_fuses() {
   SKIP_WITHOUT_DEBUG_SWITCHES();
   CompileOptions off, on;
   on.fast_math = true;
   const Run base = run("fast_math_shared", CompileOptions{});
   const Run slow = run("fast_math_shared", off);
+  test_setenv("STANLI_STRICT", "1");
+  const Run strict = run("fast_math_shared", off);
+  test_unsetenv("STANLI_STRICT");
   test_setenv("STANLI_NO_COLLAPSE", "1");
   const Run fast = run("fast_math_shared", on);
   test_unsetenv("STANLI_NO_COLLAPSE");
   expect_true("default options match explicit false", same_bits(base, slow));
-  expect_true("default keeps every scalar density", slow.normal == 16);
-  expect_true("fast fuses the loop", fast.normal == 1);
-  expect_true("fast graph is smaller", fast.ops < slow.ops);
-  expect_true("fast fused gradient matches default", close(fast, slow));
+  expect_true("strict keeps the scalar density in the loop",
+              strict.normal == 1 && strict.normal_in_loops == 1);
+  expect_true("default fuses the loop",
+              slow.normal == 1 && slow.normal_in_loops == 0);
+  expect_true("default program is smaller than strict", slow.ops < strict.ops);
+  expect_true("default fused gradient matches strict", close(slow, strict));
+  expect_true("fast gradient without the collapse matches default",
+              close(fast, slow));
+  // With the collapse, as fast mode ships, the sixteen terms become one
+  // quadratic form, in a program no larger than default's fused loop.
+  const Run collapsed = run("fast_math_shared", on);
+  expect_true("fast fuses the loop",
+              collapsed.normal == 0 && collapsed.quadratic == 1);
+  expect_true("fast program is no larger", collapsed.ops <= slow.ops);
 }
 
 // Sixteen observations whose locations are mu * x[n] + mu: once fused, one

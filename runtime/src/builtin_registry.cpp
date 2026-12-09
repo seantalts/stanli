@@ -316,11 +316,23 @@ std::string builtin_error_message(const std::string& function,
   return function + ": " + error.what();
 }
 
+// Separates the function name from the suffix in an index_check_label.
+constexpr char kIndexLabelSuffix = '\x1f';
+
+std::string index_check_label(const char* function, const char* suffix) {
+  return std::string(function) + kIndexLabelSuffix + suffix;
+}
+
 std::string index_out_of_range_message(const char* function, int64_t size,
                                        int64_t index) {
+  const std::string label = function;
+  const size_t split = label.find(kIndexLabelSuffix);
+  const std::string name = label.substr(0, split);
+  const std::string suffix =
+      split == std::string::npos ? std::string() : label.substr(split + 1);
   try {
-    stan::math::out_of_range(function, static_cast<int>(size),
-                             static_cast<int>(index));
+    stan::math::out_of_range(name.c_str(), static_cast<int>(size),
+                             static_cast<int>(index), suffix.c_str());
   } catch (const std::out_of_range& error) {
     return error.what();
   }
@@ -354,6 +366,34 @@ RangeSelection resolve_range_selector(SelectorSite site, int64_t extent,
   return out;
 }
 
+const char* range_selector_label(SelectorSite site, bool upfrom, bool upper,
+                                 bool assign) {
+  switch (site) {
+    case SelectorSite::Vector:
+      return assign ? (upfrom  ? "vector[min] assign"
+                       : upper ? "vector[min_max] max assign"
+                               : "vector[min_max] min assign")
+                    : (upfrom  ? "vector[min] indexing"
+                       : upper ? "vector[min_max] max indexing"
+                               : "vector[min_max] min indexing");
+    case SelectorSite::MatrixRow:
+      return upfrom  ? (assign ? "matrix[min] assign row"
+                               : "matrix[min] row indexing")
+             : upper ? "matrix[min_max] max row indexing"
+                     : "matrix[min_max] min row indexing";
+    case SelectorSite::MatrixColumn:
+      return assign ? (upfrom  ? "matrix[..., min] assign column"
+                       : upper ? "matrix[..., min_max] assign max column"
+                               : "matrix[..., min_max] assign min column")
+                    : (upfrom  ? "matrix[..., min] column indexing"
+                       : upper ? "matrix[..., min_max] max column indexing"
+                               : "matrix[..., min_max] min column indexing");
+    case SelectorSite::Array:
+      break;
+  }
+  return assign ? "array[multi, ...] assign" : "array[..., ...] index";
+}
+
 RangeSelectorError range_selector_error(const RangeSelection& selection,
                                         SelectorSite site, bool upfrom,
                                         bool assign, int64_t extent) {
@@ -362,35 +402,8 @@ RangeSelectorError range_selector_error(const RangeSelection& selection,
                 std::to_string(selection.count) +
                 ", but must be greater than or equal to 0.000000",
             false};
-  const bool upper = selection.bad_upper;
-  const char* label = nullptr;
-  switch (site) {
-    case SelectorSite::Vector:
-      label = assign ? (upfrom  ? "vector[min] assign"
-                        : upper ? "vector[min_max] max assign"
-                                : "vector[min_max] min assign")
-                     : (upfrom  ? "vector[min] indexing"
-                        : upper ? "vector[min_max] max indexing"
-                                : "vector[min_max] min indexing");
-      break;
-    case SelectorSite::MatrixRow:
-      label = upfrom  ? (assign ? "matrix[min] assign row"
-                                : "matrix[min] row indexing")
-              : upper ? "matrix[min_max] max row indexing"
-                      : "matrix[min_max] min row indexing";
-      break;
-    case SelectorSite::MatrixColumn:
-      label = assign ? (upfrom  ? "matrix[..., min] assign column"
-                        : upper ? "matrix[..., min_max] assign max column"
-                                : "matrix[..., min_max] assign min column")
-                     : (upfrom  ? "matrix[..., min] column indexing"
-                        : upper ? "matrix[..., min_max] max column indexing"
-                                : "matrix[..., min_max] min column indexing");
-      break;
-    case SelectorSite::Array:
-      label = assign ? "array[multi, ...] assign" : "array[..., ...] index";
-      break;
-  }
+  const char* label =
+      range_selector_label(site, upfrom, selection.bad_upper, assign);
   return {index_out_of_range_message(label, extent, selection.bad_index), true};
 }
 

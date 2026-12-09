@@ -1,0 +1,2651 @@
+// The portable StanLIR interpreter, the tape storage, and the noexcept
+// runtime callouts that generated code shares with it.
+#include <stanli/adjoint_rules.hpp>
+#include <stanli/builtin_registry.hpp>
+#include <stanli/extrema_grouping.hpp>
+#include <stanli/int_arith.hpp>
+#include <stanli/rejection.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
+
+#include <algorithm>
+#include <climits>
+#include <cstdlib>
+#include <cstddef>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <sstream>
+#include <stdexcept>
+#include <type_traits>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
+
+namespace stanli {
+namespace ir {
+
+// ---------------------------------------------------------------------------
+// TapeArena
+
+namespace {
+
+// The tape lives in malloc storage so that growing it can use realloc,
+// which can extend a large block in place or move it by remapping pages
+// (mremap on Linux, vm_copy on macOS) instead of copying it into a second
+// buffer. On ctsem_ctsm_post4_100 that removed about half of the peak that
+// the old copy-and-free growth added (235 MB to 225 MB; a tape sized up
+// front peaks at 215 MB).
+template <typename T>
+T* tape_alloc(int64_t n) {
+  void* p = std::malloc((size_t)n * sizeof(T));
+  if (!p) throw std::bad_alloc();
+  return static_cast<T*>(p);
+}
+
+template <typename T>
+void tape_free(T* p) noexcept {
+  std::free(p);
+}
+
+template <typename T>
+void tape_regrow(T*& data, int64_t& cap, int64_t need) {
+  int64_t n = std::max<int64_t>({need, cap * 2, 64});
+  void* fresh = std::realloc(data, (size_t)n * sizeof(T));
+  if (!fresh) throw std::bad_alloc();
+  data = static_cast<T*>(fresh);
+  cap = n;
+}
+
+void tape_free_aligned(double* p) noexcept {
+#ifdef _WIN32
+  _aligned_free(p);
+#else
+  std::free(p);
+#endif
+}
+
+// TapeArena::f64 must be 64-byte aligned so aligned scratch slabs
+// (kScratchAlignment = 8 doubles) land on 64-byte boundaries on every
+// platform (glibc malloc/realloc only guarantees 16-byte alignment).
+void tape_regrow_aligned(double*& data, int64_t& cap, int64_t need) {
+  int64_t n = std::max<int64_t>({need, cap * 2, 64});
+  size_t bytes = (size_t)n * sizeof(double);
+  void* fresh = nullptr;
+#ifdef _WIN32
+  fresh = _aligned_malloc(bytes, 64);
+  if (!fresh) throw std::bad_alloc();
+#else
+  if (posix_memalign(&fresh, 64, bytes) != 0 || !fresh) throw std::bad_alloc();
+#endif
+  if (data && cap > 0) std::memcpy(fresh, data, (size_t)cap * sizeof(double));
+  tape_free_aligned(data);
+  data = static_cast<double*>(fresh);
+  cap = n;
+}
+
+}  // namespace
+
+void TapeArena::swap(TapeArena& o) noexcept {
+  std::swap(f64, o.f64);
+  std::swap(f64_top, o.f64_top);
+  std::swap(f64_cap, o.f64_cap);
+  std::swap(f64_cursor, o.f64_cursor);
+  std::swap(bits, o.bits);
+  std::swap(bit_top, o.bit_top);
+  std::swap(bit_cap, o.bit_cap);
+  std::swap(bit_cursor, o.bit_cursor);
+  std::swap(trips, o.trips);
+  std::swap(trip_top, o.trip_top);
+  std::swap(trip_cap, o.trip_cap);
+  std::swap(trip_cursor, o.trip_cursor);
+}
+
+void TapeArena::release() noexcept {
+  tape_free_aligned(f64);
+  tape_free(bits);
+  tape_free(trips);
+  f64 = nullptr;
+  bits = nullptr;
+  trips = nullptr;
+  f64_cap = bit_cap = trip_cap = 0;
+  reset();
+}
+
+void TapeArena::grow(int which, int64_t need) {
+  switch (which) {
+    case 0:
+      if (need > f64_cap) tape_regrow_aligned(f64, f64_cap, need);
+      break;
+    case 1:
+      if (need > bit_cap) {
+        int64_t words = bit_cap / 64;
+        tape_regrow(bits, words, (need + 63) / 64);
+        bit_cap = words * 64;
+      }
+      break;
+    case 2:
+      if (need > trip_cap) tape_regrow(trips, trip_cap, need);
+      break;
+    default:
+      throw std::logic_error("StanLIR: unknown tape stack");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Frame offsets
+
+namespace {
+template <typename T, typename M>
+uint32_t byte_offset(const T& base, const M& member) {
+  return (uint32_t)(reinterpret_cast<const char*>(&member) -
+                    reinterpret_cast<const char*>(&base));
+}
+}  // namespace
+
+stanli_jit_frame_offsets make_frame_offsets() {
+  stanli_jit_frame_offsets o{};
+  const IrFrame f;
+  const KernelCtx c;
+  o.frame_size = (uint32_t)sizeof(IrFrame);
+  o.vals = byte_offset(f, f.vals);
+  o.n_vals = byte_offset(f, f.n_vals);
+  o.adj = byte_offset(f, f.adj);
+  o.n_adj = byte_offset(f, f.n_adj);
+  o.data = byte_offset(f, f.data);
+  o.pool = byte_offset(f, f.pool);
+  o.tape_f64 = byte_offset(f, f.tape.f64);
+  o.tape_f64_top = byte_offset(f, f.tape.f64_top);
+  o.tape_f64_cap = byte_offset(f, f.tape.f64_cap);
+  o.tape_f64_cursor = byte_offset(f, f.tape.f64_cursor);
+  o.tape_bits = byte_offset(f, f.tape.bits);
+  o.tape_bit_top = byte_offset(f, f.tape.bit_top);
+  o.tape_bit_cap = byte_offset(f, f.tape.bit_cap);
+  o.tape_bit_cursor = byte_offset(f, f.tape.bit_cursor);
+  o.tape_trips = byte_offset(f, f.tape.trips);
+  o.tape_trip_top = byte_offset(f, f.tape.trip_top);
+  o.tape_trip_cap = byte_offset(f, f.tape.trip_cap);
+  o.tape_trip_cursor = byte_offset(f, f.tape.trip_cursor);
+  o.ctxs = byte_offset(f, f.ctxs);
+  o.n_ctxs = byte_offset(f, f.n_ctxs);
+  o.fns = byte_offset(f, f.fns);
+  o.site_fns = byte_offset(f, f.site_fns);
+  o.eval_state = byte_offset(f, f.eval_state);
+  o.lp = byte_offset(f, f.lp);
+  o.lp_adj = byte_offset(f, f.lp_adj);
+  o.mode = byte_offset(f, f.mode);
+  o.reverse_ready = byte_offset(f, f.reverse_ready);
+  o.multi_sweep = byte_offset(f, f.multi_sweep);
+  o.states = byte_offset(f, f.states);
+  o.module = byte_offset(f, f.module);
+  o.ctx_size = (uint32_t)sizeof(KernelCtx);
+  o.ctx_in = byte_offset(c, c.in);
+  o.ctx_n_in = byte_offset(c, c.n_in);
+  o.ctx_out = byte_offset(c, c.out);
+  o.ctx_variant = byte_offset(c, c.variant);
+  o.ctx_scratch = byte_offset(c, c.scratch);
+  o.ctx_idata = byte_offset(c, c.idata);
+  o.ctx_n_idata = byte_offset(c, c.n_idata);
+  o.ctx_udata = byte_offset(c, c.udata);
+  o.ctx_eval_state = byte_offset(c, c.eval_state);
+  o.ctx_state = byte_offset(c, c.state);
+  o.ctx_out2 = byte_offset(c, c.out2);
+  o.ctx_in_adj = byte_offset(c, c.in_adj);
+  o.ctx_out_adj = byte_offset(c, c.out_adj);
+  o.ctx_out_adj_vec = byte_offset(c, c.out_adj_vec);
+  o.ctx_out2_adj = byte_offset(c, c.out2_adj);
+  o.ctx_unit_seed = byte_offset(c, c.unit_seed);
+  o.desc_size = (uint32_t)sizeof(Desc);
+  o.scratch_alignment = (uint32_t)kScratchAlignment;
+  return o;
+}
+
+// ---------------------------------------------------------------------------
+// The interpreter
+
+// The rows of STANLI_SCALAR_UNARY_LIST, by graph opcode: the same value and
+// pullback expressions the graph kernels and the register programs use.
+double table_value(uint32_t opcode, double x) {
+  switch (opcode) {
+#define STANLI_IR_TABLE_VALUE(code, name, VAL, DELTA, TOPOLOGY) \
+  case code:                                                    \
+    return (VAL);
+    STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_VALUE)
+#undef STANLI_IR_TABLE_VALUE
+    default:
+      break;
+  }
+  throw std::logic_error("StanLIR: opcode " + std::to_string(opcode) +
+                         " is not a scalar unary table row");
+}
+
+void dot_pullback(double* c, const double* x, int64_t n, double seed) noexcept {
+  for (int64_t k = 0; k < n; ++k) c[k] += 0.0 + seed * x[k];
+}
+
+bool is_table_unary(uint32_t opcode) {
+  switch (opcode) {
+#define STANLI_IR_TABLE_CASE(code, name, VAL, DELTA, TOPOLOGY) case code:
+    STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_CASE)
+#undef STANLI_IR_TABLE_CASE
+    return true;
+    default:
+      return false;
+  }
+}
+
+void table_pullback(uint32_t opcode, double x, double y, double seed,
+                    double& acc) {
+  switch (opcode) {
+#define STANLI_IR_TABLE_PULLBACK(code, name, VAL, DELTA, TOPOLOGY) \
+  case code:                                                       \
+    if (unary_has_pullback(UnaryRule<code>::topology, x))          \
+      acc += UnaryRule<code>::delta(x, y, seed);                   \
+    return;
+    STANLI_SCALAR_UNARY_LIST(STANLI_IR_TABLE_PULLBACK)
+#undef STANLI_IR_TABLE_PULLBACK
+    default:
+      break;
+  }
+  throw std::logic_error("StanLIR: opcode " + std::to_string(opcode) +
+                         " is not a scalar unary table row");
+}
+
+double special_value(uint32_t id, double a, double b, double c) {
+  switch (id) {
+    case STANLI_JIT_SPECIAL_LOG1M:
+      return stan::math::log1m(a);
+    case STANLI_JIT_SPECIAL_LOG_SUM_EXP:
+      return stan::math::log_sum_exp(a, b);
+    case STANLI_JIT_SPECIAL_LOG_DIFF_EXP:
+      return stan::math::log_diff_exp(a, b);
+    case STANLI_JIT_SPECIAL_MULTIPLY_LOG:
+      return stan::math::multiply_log(a, b);
+    case STANLI_JIT_SPECIAL_LOG_MIX:
+      return stan::math::log_mix(a, b, c);
+    default:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad special function");
+}
+
+// The partials of special_value, times t, into adj[0..2]. Each is the rule
+// in adjoint_rules.hpp.
+void special_pullback(uint32_t id, double a, double b, double c, double y,
+                      double t, double* adj) {
+  (void)y;
+  switch (id) {
+    case STANLI_JIT_SPECIAL_LOG1M:
+      adj[0] += t / (a - 1.0);
+      return;
+    case STANLI_JIT_SPECIAL_LOG_SUM_EXP:
+      lse2_rule(t, a, b, adj[0], adj[1]);
+      return;
+    case STANLI_JIT_SPECIAL_LOG_DIFF_EXP:
+      log_diff_exp_rule(t, a, b, adj[0], adj[1]);
+      return;
+    case STANLI_JIT_SPECIAL_MULTIPLY_LOG:
+      lmultiply_rule(t, a, b, adj[0], adj[1]);
+      return;
+    case STANLI_JIT_SPECIAL_LOG_MIX:
+      log_mix_rule(t, a, b, c, adj[0], adj[1], adj[2]);
+      return;
+    default:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad special function");
+}
+
+namespace {
+
+[[noreturn]] void index_error(int64_t index, int64_t size) {
+  throw std::out_of_range(
+      "index " + std::to_string(index + 1) +
+      " out of range; expecting index to be between 1 and " +
+      std::to_string(size));
+}
+
+// A stored integer as an index into `size` elements.
+int64_t checked_index(double raw, int64_t size) {
+  if (!(raw >= -9.0e15 && raw <= 9.0e15) || raw != std::trunc(raw))
+    throw std::domain_error("StanLIR: index is not an integer");
+  const int64_t i = (int64_t)raw;
+  if (i < 0 || i >= size) index_error(i, size);
+  return i;
+}
+
+int to_int(double x) { return static_cast<int>(x); }
+
+// The start of a run of n elements of a value of `size` (kGatherRun),
+// checked as a run Gather checks it: the start, then the end.
+int64_t run_start(double raw, int64_t n, int64_t size) {
+  const int64_t start = checked_index(raw, size);
+  if (n > size - start) checked_index((double)size, size);
+  return start;
+}
+
+// A contracted multiply-add (kFmaContracted): one rounding where the
+// hardware fuses, two where it cannot. The JIT (rust/stanli_jit, make_isa)
+// fuses on x86-64 when CPUID reports FMA3 and AVX, even in a baseline SSE2
+// build, so the interpreter asks the CPU the same question to give the same
+// bits. It then calls libm's fma, which rounds once as the instruction does;
+// compiling the instruction into this file would put an FMA instruction in
+// the baseline library (tools/check_isa_baseline.py).
+#if !defined(__aarch64__) && !defined(__FMA__) && defined(__x86_64__) && \
+    (defined(__clang__) || defined(__GNUC__))
+#define STANLI_INTERP_RUNTIME_FMA 1
+bool cpu_has_fma() {
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("fma") && __builtin_cpu_supports("avx");
+}
+#endif
+
+inline double contracted_fma(double a, double b, double c) {
+#if defined(__aarch64__) || defined(__FMA__)
+  return std::fma(a, b, c);
+#elif defined(STANLI_INTERP_RUNTIME_FMA)
+  static const bool has_fma = cpu_has_fma();
+  return has_fma ? std::fma(a, b, c) : a * b + c;
+#else
+  return a * b + c;
+#endif
+}
+
+double unary_value(UnaryOp op, uint32_t aux, double x) {
+  switch (op) {
+    case UnaryOp::Neg:
+      return -x;
+    case UnaryOp::Exp:
+      return std::exp(x);
+    case UnaryOp::Log:
+      return std::log(x);
+    case UnaryOp::Log1p:
+      return aux == kLog1pChecked ? stan::math::log1p(x) : std::log1p(x);
+    case UnaryOp::Expm1:
+      return std::expm1(x);
+    case UnaryOp::Sin:
+      return std::sin(x);
+    case UnaryOp::Cos:
+      return std::cos(x);
+    case UnaryOp::Tan:
+      return std::tan(x);
+    case UnaryOp::Sqrt:
+      return std::sqrt(x);
+    case UnaryOp::Square:
+      return x * x;
+    case UnaryOp::Fabs:
+      return std::fabs(x);
+    case UnaryOp::Tanh:
+      return std::tanh(x);
+    case UnaryOp::Sinh:
+      return std::sinh(x);
+    case UnaryOp::Cosh:
+      return std::cosh(x);
+    case UnaryOp::Atan:
+      return std::atan(x);
+    case UnaryOp::Asin:
+      return std::asin(x);
+    case UnaryOp::Acos:
+      return std::acos(x);
+    case UnaryOp::Lgamma:
+      return stan::math::lgamma(x);
+    case UnaryOp::Erf:
+      return std::erf(x);
+    case UnaryOp::Erfc:
+      return std::erfc(x);
+    case UnaryOp::Floor:
+      return std::floor(x);
+    case UnaryOp::Ceil:
+      return std::ceil(x);
+    case UnaryOp::Trunc:
+      return std::trunc(x);
+    case UnaryOp::Round:
+      return std::round(x);
+    case UnaryOp::Inv:
+      return 1.0 / x;
+    case UnaryOp::InvLogit:
+      return stan::math::inv_logit(x);
+    case UnaryOp::Logit:
+      return stan::math::logit(x);
+    case UnaryOp::INeg:
+      return (double)int_negate(to_int(x));
+    case UnaryOp::Not:
+      return x == 0.0 ? 1.0 : 0.0;
+    case UnaryOp::Log1m:
+      return special_value(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0);
+    case UnaryOp::IAbs: {
+      const int v = to_int(x);
+      return (double)(v < 0 ? -v : v);
+    }
+    case UnaryOp::Table:
+      return table_value(aux, x);
+    case UnaryOp::Count_:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad unary op");
+}
+
+// Where the graph has a table row for an op, the pullback is that row, so
+// that StanLIR and the graph kernel agree bitwise (Inv, Expm1, Erf, Erfc,
+// Atan, Asin and Acos group their arithmetic differently from the textbook
+// form).
+void unary_pullback(UnaryOp op, uint32_t aux, double x, double y, double t,
+                    double& acc) {
+  switch (op) {
+    case UnaryOp::Neg:
+      acc -= t;
+      break;
+    case UnaryOp::Exp:
+      acc += t * y;
+      break;
+    case UnaryOp::Log:
+      acc += t / x;
+      break;
+    case UnaryOp::Log1p:
+      acc += t / (1.0 + x);
+      break;
+    case UnaryOp::Expm1:
+      table_pullback(OP_EXPM1, x, y, t, acc);
+      break;
+    case UnaryOp::Sin:
+      acc += t * std::cos(x);
+      break;
+    case UnaryOp::Cos:
+      acc += t * -std::sin(x);
+      break;
+    case UnaryOp::Tan:
+      acc += t * (1.0 + y * y);
+      break;
+    case UnaryOp::Sqrt:
+      if (y != 0.0) acc += t / (2.0 * y);
+      break;
+    case UnaryOp::Square:
+      acc += t * 2.0 * x;
+      break;
+    case UnaryOp::Fabs:
+      fabs_rule(t, x, acc);
+      break;
+    case UnaryOp::Tanh: {
+      const double ch = std::cosh(x);
+      acc += t / (ch * ch);
+      break;
+    }
+    case UnaryOp::Sinh:
+      acc += t * std::cosh(x);
+      break;
+    case UnaryOp::Cosh:
+      acc += t * std::sinh(x);
+      break;
+    case UnaryOp::Atan:
+      table_pullback(OP_ATAN, x, y, t, acc);
+      break;
+    case UnaryOp::Asin:
+      table_pullback(OP_ASIN, x, y, t, acc);
+      break;
+    case UnaryOp::Acos:
+      table_pullback(OP_ACOS, x, y, t, acc);
+      break;
+    case UnaryOp::Lgamma:
+      acc += t * stan::math::digamma(x);
+      break;
+    case UnaryOp::Erf:
+      table_pullback(OP_ERF, x, y, t, acc);
+      break;
+    case UnaryOp::Erfc:
+      table_pullback(OP_ERFC, x, y, t, acc);
+      break;
+    case UnaryOp::Inv:
+      table_pullback(OP_INV, x, y, t, acc);
+      break;
+    case UnaryOp::Log1m: {
+      double adj[3] = {acc, 0.0, 0.0};
+      special_pullback(STANLI_JIT_SPECIAL_LOG1M, x, 0.0, 0.0, y, t, adj);
+      acc = adj[0];
+      break;
+    }
+    case UnaryOp::Table:
+      table_pullback(aux, x, y, t, acc);
+      break;
+    case UnaryOp::InvLogit:
+      acc += t * logistic_slope(x, y);
+      break;
+    case UnaryOp::Logit:
+      acc += t / (x - x * x);
+      break;
+    default:
+      break;
+  }
+}
+
+double binary_value(BinaryOp op, double a, double b) {
+  switch (op) {
+    case BinaryOp::Add:
+      return a + b;
+    case BinaryOp::Sub:
+      return a - b;
+    case BinaryOp::Mul:
+      return a * b;
+    case BinaryOp::Div:
+      return a / b;
+    case BinaryOp::Pow:
+      return std::pow(a, b);
+    case BinaryOp::Fmax:
+      return std::fmax(a, b);
+    case BinaryOp::Fmin:
+      return std::fmin(a, b);
+    case BinaryOp::Atan2:
+      return std::atan2(a, b);
+    case BinaryOp::Hypot:
+      return std::hypot(a, b);
+    case BinaryOp::IAdd:
+      return (double)int_arith(IntOp::Add, to_int(a), to_int(b));
+    case BinaryOp::ISub:
+      return (double)int_arith(IntOp::Sub, to_int(a), to_int(b));
+    case BinaryOp::IMul:
+      return (double)int_arith(IntOp::Mul, to_int(a), to_int(b));
+    case BinaryOp::IDiv:
+      return (double)int_arith(IntOp::Div, to_int(a), to_int(b));
+    case BinaryOp::IMod:
+      return (double)int_arith(IntOp::Mod, to_int(a), to_int(b));
+    case BinaryOp::And:
+      return (a != 0.0 && b != 0.0) ? 1.0 : 0.0;
+    case BinaryOp::Or:
+      return (a != 0.0 || b != 0.0) ? 1.0 : 0.0;
+    case BinaryOp::TripCount:
+      return (double)std::max<int64_t>(0, (int64_t)b - (int64_t)a + 1);
+    case BinaryOp::LogSumExp:
+      return special_value(STANLI_JIT_SPECIAL_LOG_SUM_EXP, a, b, 0.0);
+    case BinaryOp::LogDiffExp:
+      return special_value(STANLI_JIT_SPECIAL_LOG_DIFF_EXP, a, b, 0.0);
+    case BinaryOp::MultiplyLog:
+      return special_value(STANLI_JIT_SPECIAL_MULTIPLY_LOG, a, b, 0.0);
+    case BinaryOp::Count_:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad binary op");
+}
+
+void binary_pullback(BinaryOp op, uint8_t law, double a, double b, double y,
+                     double t, double& ca, double& cb) {
+  switch (op) {
+    case BinaryOp::Add:
+      ca += t;
+      cb += t;
+      break;
+    case BinaryOp::Sub:
+      ca += t;
+      cb -= t;
+      break;
+    case BinaryOp::Mul:
+      ca += t * b;
+      cb += t * a;
+      break;
+    case BinaryOp::Div: {
+      double da, db;
+      if (law == kDivSafeGrouping)
+        div_partials(t, b, y, &da, &db);
+      else
+        div_partials_replay(t, a, b, &da, &db);
+      ca += da;
+      cb += db;
+      break;
+    }
+    case BinaryOp::Pow:
+      pow_rule(law, t, a, b, y, ca, cb);
+      break;
+    case BinaryOp::Fmax:
+      extremum_rule(true, law, t, a, b, ca, cb);
+      break;
+    case BinaryOp::Fmin:
+      extremum_rule(false, law, t, a, b, ca, cb);
+      break;
+    case BinaryOp::Atan2: {
+      const double d = a * a + b * b;
+      ca += t * b / d;
+      cb += -t * a / d;
+      break;
+    }
+    case BinaryOp::Hypot:
+      ca += t * a / y;
+      cb += t * b / y;
+      break;
+    case BinaryOp::LogSumExp:
+    case BinaryOp::LogDiffExp:
+    case BinaryOp::MultiplyLog: {
+      const uint32_t id =
+          op == BinaryOp::LogSumExp    ? STANLI_JIT_SPECIAL_LOG_SUM_EXP
+          : op == BinaryOp::LogDiffExp ? STANLI_JIT_SPECIAL_LOG_DIFF_EXP
+                                       : STANLI_JIT_SPECIAL_MULTIPLY_LOG;
+      double adj[3] = {ca, cb, 0.0};
+      special_pullback(id, a, b, 0.0, y, t, adj);
+      ca = adj[0];
+      cb = adj[1];
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+bool cmp_value(CmpOp op, double a, double b) {
+  switch (op) {
+    case CmpOp::Lt:
+      return a < b;
+    case CmpOp::Le:
+      return a <= b;
+    case CmpOp::Gt:
+      return a > b;
+    case CmpOp::Ge:
+      return a >= b;
+    case CmpOp::Eq:
+      return a == b;
+    case CmpOp::Ne:
+      return a != b;
+    case CmpOp::Count_:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad comparison");
+}
+
+void append_value(std::ostringstream& s, const double* x, int64_t n) {
+  if (n == 1) {
+    s << x[0];
+    return;
+  }
+  s << '[';
+  for (int64_t k = 0; k < n; ++k) s << (k ? "," : "") << x[k];
+  s << ']';
+}
+
+// The text of message `aux` with `n` operands (operand k: lens[k] values
+// at values[k]), rendered through its template when it has one.
+std::string op_message(const Module& m, uint32_t aux, size_t n,
+                       const double* const* values, const int64_t* lens) {
+  if (aux < m.message_specs.size() && !m.message_specs[aux].chunks.empty()) {
+    const MessageSpec& spec = m.message_specs[aux];
+    return render_message(
+        spec, n,
+        [&](size_t k) -> const MessageShape& { return spec.shapes.at(k); },
+        [&](size_t k, int64_t i) { return values[k][i]; });
+  }
+  if (aux >= m.messages.size())
+    throw std::logic_error("StanLIR: message " + std::to_string(aux) +
+                           " does not exist");
+  std::ostringstream s;
+  s << m.messages[aux];
+  for (size_t k = 0; k < n; ++k) append_value(s, values[k], lens[k]);
+  return s.str();
+}
+
+// Reject (kind 1), FatalError (2) or Print (0) of that message.
+void run_message(const Module& m, int32_t kind, uint32_t aux,
+                 const std::string& text, std::string* print_sink) {
+  if (kind == 0) {
+    if (print_sink)
+      *print_sink += text + "\n";
+    else
+      execute_message(MessageAction::Print, text);
+    return;
+  }
+  if (kind == 2) throw FatalError(text);
+  const bool has_spec =
+      aux < m.message_specs.size() && !m.message_specs[aux].chunks.empty();
+  throw_message(has_spec ? m.message_specs[aux].error : MessageError::Domain,
+                text);
+}
+
+// CheckIndex failing for `raw` against `size`; `sub` is the op's sub.
+[[noreturn]] void check_index_fail(const Module& m, double raw, int64_t size,
+                                   uint32_t sub) {
+  if (raw != raw) throw std::domain_error("StanLIR: index is NaN");
+  if (sub) {
+    if (sub - 1u >= m.messages.size())
+      throw std::logic_error("StanLIR: CheckIndex label does not exist");
+    throw std::out_of_range(index_out_of_range_message(
+        m.messages[sub - 1u].c_str(), size, (int64_t)raw));
+  }
+  index_error((int64_t)raw - 1, size);
+}
+
+// ReduceOp `op` over xv[0, n), with the op's law and aux.
+double reduce_value(ReduceOp op, uint8_t law, uint32_t aux, const double* xv,
+                    int64_t n) {
+  switch (op) {
+    case ReduceOp::Sum:
+      return sum_grouped(xv, n, (SumGrouping)law, (int64_t)aux);
+    case ReduceOp::Max:
+    case ReduceOp::Min: {
+      const bool mx = op == ReduceOp::Max;
+      const SumGrouping grouping = (SumGrouping)law;
+      if (n > 0 && grouping == SumGrouping::Phased) {
+        // A data container read at an offset into its owner: replay
+        // Eigen's packets from that phase.
+        return extrema_phased(xv, n, (int64_t)aux, mx);
+      }
+      if (n > 0 && grouping == SumGrouping::Packet) {
+        // Stan Math reduces a data container with Eigen's packets.
+        const Eigen::Map<const Eigen::VectorXd> input(xv, (Eigen::Index)n);
+        const auto owning =
+            input.unaryExpr(Eigen::internal::core_cast_op<double, double>());
+        return mx ? stan::math::max(owning) : stan::math::min(owning);
+      }
+      double r = mx ? -std::numeric_limits<double>::infinity()
+                    : std::numeric_limits<double>::infinity();
+      if (n > 0) r = xv[0];
+      for (int64_t k = 1; k < n; ++k)
+        if (mx ? xv[k] > r : xv[k] < r) r = xv[k];
+      return r;
+    }
+    case ReduceOp::LogSumExp:
+      return stan::math::log_sum_exp(
+          Eigen::Map<const Eigen::VectorXd>(xv, (Eigen::Index)n));
+    default:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad reduction");
+}
+
+// The pullback of reduce_value with result y and seed t, into c[0, n).
+void reduce_pullback(ReduceOp op, const double* x, int64_t n, double y,
+                     double t, double* c) {
+  switch (op) {
+    case ReduceOp::Sum:
+      for (int64_t k = 0; k < n; ++k) c[k] += t;
+      return;
+    case ReduceOp::Max:
+    case ReduceOp::Min:
+      for (int64_t k = 0; k < n; ++k) {
+        const double xv = x[k];
+        if (xv == y || (std::isnan(xv) && std::isnan(y))) {
+          c[k] += t;
+          break;
+        }
+      }
+      return;
+    case ReduceOp::LogSumExp: {
+      // Stan Math's reverse mode (and OP_LOG_SUM_EXP) takes the partials as
+      // one Eigen array exp, whose packet exp can round a last bit away
+      // from std::exp. The partials go through an aligned stack buffer in
+      // chunks whose length is a multiple of every packet size, so the
+      // same elements take the packet exp and the scalar tail as in one
+      // aligned ArrayXd of length n, without allocating on every call.
+      constexpr int64_t kChunk = 64;
+      alignas(64) double partials[kChunk];
+      for (int64_t at = 0; at < n; at += kChunk) {
+        const int64_t m = std::min(kChunk, n - at);
+        Eigen::Map<Eigen::ArrayXd, Eigen::AlignedMax>(partials,
+                                                      (Eigen::Index)m) =
+            (Eigen::Map<const Eigen::ArrayXd>(x + at, (Eigen::Index)m) - y)
+                .exp();
+        for (int64_t k = 0; k < m; ++k) c[at + k] += t * partials[k];
+      }
+      return;
+    }
+    default:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad reduction");
+}
+
+// The Const and Arg ops whose outputs a runner's vals hold already (see
+// InterpRunner::Prefill): skip[op] is 1 for a Const and 2 for an Arg, whose
+// slots hold the data at `data` (null: none). Empty for a frame that
+// nothing filled.
+struct Skips {
+  const uint8_t* skip = nullptr;
+  size_t n = 0;
+  const double* data = nullptr;
+};
+
+class Exec {
+ public:
+  Exec(const Module& m, const Function& fn, IrFrame& f, Skips skips = {})
+      : m_(m), fn_(fn), f_(f), skips_(skips) {}
+
+  // Runs a region up to its Yield; `yield` is that op or null.
+  int32_t run_region(const Region& r, const Op*& yield) {
+    yield = nullptr;
+    for (uint32_t oi : r.ops) {
+      const Op& op = m_.ops[oi];
+      if (op.kind == OpKind::Yield) {
+        yield = &op;
+        return 0;
+      }
+      if (exec(op) != 0) return 1;
+    }
+    return 0;
+  }
+
+ private:
+  double* V(ValueId v) const { return f_.vals + m_.val_offset[v.v]; }
+  int64_t L(ValueId v) const { return m_.types[v.v].size(); }
+  ValueId in(const Op& op, int k) const { return m_.in(op, k); }
+  ValueId out(const Op& op, int k = 0) const { return m_.out(op, k); }
+  bool has_cell(ValueId v) const {
+    return v.v < fn_.val_to_adj_cell.size() &&
+           fn_.val_to_adj_cell[v.v] != kNone;
+  }
+  double* C(ValueId v) const {
+    if (!has_cell(v))
+      throw std::logic_error("StanLIR: adjoint of a value without a cell");
+    return f_.adj + fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
+  }
+
+  // The element that indices in[first, first + count) select in `x`, which
+  // has the type of `t`.
+  int64_t flat_index(const Op& op, int first, int count, const Type& t) const {
+    const int64_t size = t.size();
+    if (count == 1 && t.rank != 1 && L(in(op, first)) == 1)
+      return checked_index(V(in(op, first))[0], size);
+    if (count != t.rank)
+      throw std::logic_error("StanLIR: index count does not match rank");
+    int64_t flat = 0, stride = 1;
+    for (int j = 0; j < count; ++j) {
+      const int d = t.layout == 0 ? j : count - 1 - j;
+      const int64_t i =
+          checked_index(V(in(op, first + d))[0], t.dims[(size_t)d]);
+      flat += i * stride;
+      stride *= t.dims[(size_t)d];
+    }
+    return flat;
+  }
+
+  // Copies src[k] to dst[k] for k < n. A pair that shares storage needs no
+  // copy. With `parallel`, a source may also be another pair's
+  // destination (a loop body yields its own arguments), so the sources are
+  // read before any destination is written.
+  void assign(const ValueId* src, const ValueId* dst, size_t n, bool parallel) {
+    if (!parallel) {
+      for (size_t k = 0; k < n; ++k) {
+        const double* from = V(src[k]);
+        double* to = V(dst[k]);
+        if (from != to)
+          std::memcpy(to, from, (size_t)L(dst[k]) * sizeof(double));
+      }
+      return;
+    }
+    buf_.clear();
+    for (size_t k = 0; k < n; ++k)
+      if (V(src[k]) != V(dst[k]))
+        buf_.insert(buf_.end(), V(src[k]), V(src[k]) + L(src[k]));
+    size_t at = 0;
+    for (size_t k = 0; k < n; ++k) {
+      if (V(src[k]) == V(dst[k])) continue;
+      const int64_t len = L(dst[k]);
+      std::memcpy(V(dst[k]), buf_.data() + at, (size_t)len * sizeof(double));
+      at += (size_t)len;
+    }
+  }
+  // yields[first..] into dst[0, n).
+  void assign_from(const Op* y, int first, const ValueId* dst, size_t n,
+                   bool parallel) {
+    if (!y || (size_t)(y->n_in - first) != n)
+      throw std::logic_error("StanLIR: yield arity mismatch");
+    assign(&m_.operands[y->first_in + (uint32_t)first], dst, n, parallel);
+  }
+  const ValueId* ins_at(const Op& op, int first) const {
+    return &m_.operands[op.first_in + (uint32_t)first];
+  }
+  const ValueId* outs_at(const Op& op) const {
+    return &m_.operands[op.first_out];
+  }
+
+  std::string message(const Op& op) const {
+    std::vector<const double*> values((size_t)op.n_in);
+    std::vector<int64_t> lens((size_t)op.n_in);
+    for (int k = 0; k < op.n_in; ++k) {
+      values[(size_t)k] = V(in(op, k));
+      lens[(size_t)k] = L(in(op, k));
+    }
+    return op_message(m_, op.aux, (size_t)op.n_in, values.data(), lens.data());
+  }
+
+  // Tape reads for the Bwd: pop moves the top, read moves the cursor.
+  int64_t& f64_pos(bool read) {
+    return read ? f_.tape.f64_cursor : f_.tape.f64_top;
+  }
+  void take_f64(bool read, double* dst, int64_t n) {
+    int64_t& pos = f64_pos(read);
+    if (pos < n) throw std::logic_error("StanLIR: f64 tape underflow");
+    pos -= n;
+    std::memcpy(dst, f_.tape.f64 + pos, (size_t)n * sizeof(double));
+  }
+
+  int32_t exec(const Op& op);
+  int32_t exec_kernel(const Op& op);
+  void exec_density_backward(const Op& op);
+  int32_t exec_for(const Op& op);
+  int32_t exec_while(const Op& op);
+  int32_t exec_if(const Op& op);
+  void exec_insert(const Op& op);
+  void exec_adj_accum(const Op& op);
+
+  // Whether the frame holds op's output already (Skips).
+  bool filled(const Op& op) const {
+    const size_t oi = (size_t)(&op - m_.ops.data());
+    return oi < skips_.n && skips_.skip[oi] != 0;
+  }
+
+  const Module& m_;
+  const Function& fn_;
+  IrFrame& f_;
+  Skips skips_;
+  std::vector<double> buf_;
+};
+
+int32_t Exec::exec(const Op& op) {
+  switch (op.kind) {
+    case OpKind::Const: {
+      if (filled(op)) return 0;
+      const ValueId y = out(op);
+      std::memcpy(V(y), m_.pool.data() + op.aux, (size_t)L(y) * sizeof(double));
+      return 0;
+    }
+    case OpKind::Arg: {
+      if (!f_.data) throw std::logic_error("StanLIR: no data bound");
+      if (f_.data == skips_.data && filled(op)) return 0;
+      const ValueId y = out(op);
+      std::memcpy(V(y), f_.data + op.aux, (size_t)L(y) * sizeof(double));
+      return 0;
+    }
+    case OpKind::Unary: {
+      const ValueId x = in(op, 0), y = out(op);
+      const double* xv = V(x);
+      double* yv = V(y);
+      for (int64_t n = 0, len = L(y); n < len; ++n)
+        yv[n] = unary_value((UnaryOp)op.sub, op.aux, xv[n]);
+      return 0;
+    }
+    case OpKind::Binary: {
+      const ValueId a = in(op, 0), b = in(op, 1), y = out(op);
+      const int64_t la = L(a), lb = L(b);
+      const double *av = V(a), *bv = V(b);
+      double* yv = V(y);
+      for (int64_t n = 0, len = L(y); n < len; ++n)
+        yv[n] = binary_value((BinaryOp)op.sub, av[la == 1 ? 0 : n],
+                             bv[lb == 1 ? 0 : n]);
+      return 0;
+    }
+    case OpKind::Ternary: {
+      const ValueId a = in(op, 0), b = in(op, 1), c = in(op, 2), y = out(op);
+      const int64_t la = L(a), lb = L(b), lc = L(c);
+      double* yv = V(y);
+      const bool mix = (TernaryOp)op.sub == TernaryOp::LogMix;
+      const bool contracted = !mix && (op.aux & kFmaContracted);
+      for (int64_t n = 0, len = L(y); n < len; ++n) {
+        double av = V(a)[la == 1 ? 0 : n], bv = V(b)[lb == 1 ? 0 : n],
+               cv = V(c)[lc == 1 ? 0 : n];
+        if (contracted && (op.aux & kFmaNegProduct)) av = -av;
+        if (contracted && (op.aux & kFmaNegAddend)) cv = -cv;
+        yv[n] = mix ? special_value(STANLI_JIT_SPECIAL_LOG_MIX, av, bv, cv)
+                : contracted ? contracted_fma(av, bv, cv)
+                             : std::fma(av, bv, cv);
+      }
+      return 0;
+    }
+    case OpKind::Cmp: {
+      const ValueId a = in(op, 0), b = in(op, 1), y = out(op);
+      const int64_t la = L(a), lb = L(b);
+      double* yv = V(y);
+      for (int64_t n = 0, len = L(y); n < len; ++n) {
+        const bool r = cmp_value((CmpOp)op.sub, V(a)[la == 1 ? 0 : n],
+                                 V(b)[lb == 1 ? 0 : n]);
+        yv[n] = r ? 1.0 : 0.0;
+      }
+      return 0;
+    }
+    case OpKind::Select: {
+      const ValueId c = in(op, 0), a = in(op, 1), b = in(op, 2), y = out(op);
+      const int64_t lc = L(c), la = L(a), lb = L(b);
+      double* yv = V(y);
+      for (int64_t n = 0, len = L(y); n < len; ++n) {
+        const bool take_a = V(c)[lc == 1 ? 0 : n] != 0.0;
+        yv[n] = take_a ? V(a)[la == 1 ? 0 : n] : V(b)[lb == 1 ? 0 : n];
+      }
+      return 0;
+    }
+    case OpKind::Cast: {
+      const ValueId x = in(op, 0), y = out(op);
+      for (int64_t n = 0, len = L(y); n < len; ++n) {
+        const double v = V(x)[n];
+        switch ((CastOp)op.sub) {
+          case CastOp::ToF64:
+            V(y)[n] = v;
+            break;
+          case CastOp::ToI32:
+            if (!(v >= (double)INT_MIN && v <= (double)INT_MAX))
+              throw std::domain_error(
+                  "StanLIR: real value out of the range of int");
+            V(y)[n] = std::trunc(v);
+            break;
+          case CastOp::ToI1:
+            V(y)[n] = v != 0.0 ? 1.0 : 0.0;
+            break;
+          default:
+            throw std::logic_error("StanLIR: bad cast");
+        }
+      }
+      return 0;
+    }
+    case OpKind::Extract: {
+      const ValueId x = in(op, 0);
+      V(out(op))[0] = V(x)[flat_index(op, 1, op.n_in - 1, m_.type(x))];
+      return 0;
+    }
+    case OpKind::Insert:
+      exec_insert(op);
+      return 0;
+    case OpKind::Gather: {
+      const ValueId x = in(op, 0), idx = in(op, 1), y = out(op);
+      const int64_t size = L(x);
+      if (op.law & kGatherRun) {
+        const int64_t start = checked_index(V(idx)[0], size), len = L(y);
+        if (len > size - start) checked_index((double)size, size);
+        std::memcpy(V(y), V(x) + start, (size_t)len * sizeof(double));
+        return 0;
+      }
+      for (int64_t n = 0, len = L(y); n < len; ++n)
+        V(y)[n] = V(x)[checked_index(V(idx)[n], size)];
+      return 0;
+    }
+    case OpKind::ScatterAdd: {
+      const ValueId base = in(op, 0), idx = in(op, 1), v = in(op, 2);
+      const ValueId y = out(op);
+      const int64_t size = L(y), n_idx = L(idx), lv = L(v);
+      if (V(y) != V(base))
+        std::memcpy(V(y), V(base), (size_t)size * sizeof(double));
+      for (int64_t k = 0; k < n_idx; ++k) {
+        const int64_t n = (op.law & kDescending) ? n_idx - 1 - k : k;
+        V(y)[checked_index(V(idx)[n], size)] += V(v)[lv == 1 ? 0 : n];
+      }
+      return 0;
+    }
+    case OpKind::Broadcast: {
+      const ValueId x = in(op, 0), y = out(op);
+      std::fill(V(y), V(y) + L(y), V(x)[0]);
+      return 0;
+    }
+    case OpKind::Reshape:
+    case OpKind::Copy: {
+      const ValueId x = in(op, 0), y = out(op);
+      if (L(x) != L(y)) throw std::logic_error("StanLIR: copy size mismatch");
+      if (V(x) != V(y)) std::memcpy(V(y), V(x), (size_t)L(y) * sizeof(double));
+      return 0;
+    }
+    case OpKind::Concat: {
+      double* yv = V(out(op));
+      for (int k = 0; k < op.n_in; ++k) {
+        const ValueId x = in(op, k);
+        std::memcpy(yv, V(x), (size_t)L(x) * sizeof(double));
+        yv += L(x);
+      }
+      return 0;
+    }
+    case OpKind::Reduce: {
+      const ValueId x = in(op, 0);
+      const double* xv = V(x);
+      const int64_t n = L(x);
+      const double r = reduce_value((ReduceOp)op.sub, op.law, op.aux, xv, n);
+      V(out(op))[0] = r;
+      return 0;
+    }
+    case OpKind::CallKernel:
+    case OpKind::Rng:
+      return exec_kernel(op);
+    case OpKind::For:
+      return exec_for(op);
+    case OpKind::While:
+      return exec_while(op);
+    case OpKind::If:
+      return exec_if(op);
+    case OpKind::Yield:
+      return 0;
+    case OpKind::TargetAdd: {
+      const ValueId x = in(op, 0);
+      // One addition per element, in order, as the register program adds
+      // each element of `target += v` to its target register.
+      for (int64_t n = 0, len = L(x); n < len; ++n) f_.lp += V(x)[n];
+      return 0;
+    }
+    case OpKind::Reject:
+      run_message(m_, 1, op.aux, message(op), f_.print_sink);
+      return 1;  // not reached: run_message throws
+    case OpKind::FatalError:
+      run_message(m_, 2, op.aux, message(op), f_.print_sink);
+      return 1;  // not reached
+    case OpKind::Print:
+      run_message(m_, 0, op.aux, message(op), f_.print_sink);
+      return 0;
+    case OpKind::CheckIndex: {
+      const double raw = V(in(op, 0))[0];
+      const int64_t size = (int64_t)op.aux;
+      if (!(raw >= 1.0 && raw <= (double)size))
+        check_index_fail(m_, raw, size, op.sub);
+      return 0;
+    }
+    case OpKind::TapePushF64:
+      for (int k = 0; k < op.n_in; ++k)
+        f_.tape.push_f64(V(in(op, k)), L(in(op, k)));
+      return 0;
+    case OpKind::TapePushBit:
+      f_.tape.push_bit(V(in(op, 0))[0] != 0.0);
+      return 0;
+    case OpKind::TapePushTrip:
+      f_.tape.push_trip((int64_t)V(in(op, 0))[0]);
+      return 0;
+    case OpKind::TapePopF64:
+    case OpKind::TapeReadF64: {
+      const bool read = op.kind == OpKind::TapeReadF64;
+      int64_t total = 0;
+      for (int k = 0; k < op.n_out; ++k) total += L(out(op, k));
+      int64_t& pos = f64_pos(read);
+      if (pos < total) throw std::logic_error("StanLIR: f64 tape underflow");
+      pos -= total;
+      const double* src = f_.tape.f64 + pos;
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId y = out(op, k);
+        std::memcpy(V(y), src, (size_t)L(y) * sizeof(double));
+        src += L(y);
+      }
+      return 0;
+    }
+    case OpKind::TapePopBit:
+    case OpKind::TapeReadBit: {
+      int64_t& pos =
+          op.kind == OpKind::TapeReadBit ? f_.tape.bit_cursor : f_.tape.bit_top;
+      if (pos < 1) throw std::logic_error("StanLIR: bit tape underflow");
+      --pos;
+      V(out(op))[0] = f_.tape.bit_at(pos) ? 1.0 : 0.0;
+      return 0;
+    }
+    case OpKind::TapePopTrip:
+    case OpKind::TapeReadTrip: {
+      int64_t& pos = op.kind == OpKind::TapeReadTrip ? f_.tape.trip_cursor
+                                                     : f_.tape.trip_top;
+      if (pos < 1) throw std::logic_error("StanLIR: trip tape underflow");
+      --pos;
+      V(out(op))[0] = (double)f_.tape.trips[pos];
+      return 0;
+    }
+    case OpKind::AdjAccum:
+      exec_adj_accum(op);
+      return 0;
+    case OpKind::AdjZero: {
+      const ValueId v = in(op, 0);
+      double* c = C(v);
+      if (op.n_in == 1) {
+        std::fill(c, c + L(v), 0.0);
+      } else if (op.n_in == 2 && m_.type(in(op, 1)).rank >= 1) {
+        const ValueId idx = in(op, 1);
+        for (int64_t k = 0, n = L(idx); k < n; ++k)
+          c[checked_index(V(idx)[k], L(v))] = 0.0;
+      } else {
+        c[flat_index(op, 1, op.n_in - 1, m_.type(v))] = 0.0;
+      }
+      return 0;
+    }
+    case OpKind::AdjRead: {
+      const ValueId v = in(op, 0), y = out(op);
+      const double* c = C(v);
+      if (op.n_in == 1)
+        std::memcpy(V(y), c, (size_t)L(y) * sizeof(double));
+      else
+        V(y)[0] = c[flat_index(op, 1, op.n_in - 1, m_.type(v))];
+      return 0;
+    }
+    case OpKind::DotRun: {
+      const ValueId a = in(op, 0), b = in(op, 2);
+      const int64_t n = (int64_t)op.aux;
+      const int64_t sa = run_start(V(in(op, 1))[0], n, L(a));
+      const int64_t sb = run_start(V(in(op, 3))[0], n, L(b));
+      V(out(op))[0] = dot_value(V(a) + sa, V(b) + sb, n, op.sub);
+      return 0;
+    }
+    case OpKind::Count_:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad op kind");
+}
+
+void Exec::exec_insert(const Op& op) {
+  const ValueId x = in(op, 0), v = in(op, op.n_in - 1), y = out(op);
+  const int n_idx = op.n_in - 2;
+  const int64_t size = L(x), lv = L(v);
+  const bool multi = n_idx == 1 && m_.type(in(op, 1)).rank >= 1;
+  if (multi) {
+    const ValueId idx = in(op, 1);
+    const int64_t n = L(idx);
+    if (lv != n && lv != 1)
+      throw std::invalid_argument("StanLIR: assignment size mismatch");
+    std::vector<int64_t> at((size_t)n);
+    for (int64_t k = 0; k < n; ++k)
+      at[(size_t)k] = checked_index(V(idx)[k], size);
+    if (op.law & kInsertSaveOld) {
+      f_.tape.reserve_f64(f_.tape.f64_top + n);
+      for (int64_t k = 0; k < n; ++k)
+        f_.tape.f64[f_.tape.f64_top + k] = V(x)[at[(size_t)k]];
+      f_.tape.f64_top += n;
+    }
+    if (V(y) != V(x)) std::memcpy(V(y), V(x), (size_t)size * sizeof(double));
+    for (int64_t k = 0; k < n; ++k) V(y)[at[(size_t)k]] = V(v)[lv == 1 ? 0 : k];
+  } else {
+    const int64_t at = flat_index(op, 1, n_idx, m_.type(x));
+    if (op.law & kInsertSaveOld) f_.tape.push_f64(V(x) + at, 1);
+    if (V(y) != V(x)) std::memcpy(V(y), V(x), (size_t)size * sizeof(double));
+    V(y)[at] = V(v)[0];
+  }
+}
+
+// KernelCall::DensityBackwardPop and DensityBackwardRead: what
+// dens::density_bwd does for the summed variant, without its context. A
+// one-element input adds seed * partial as accumulate_partial does, and a
+// longer one adds it element by element, as density_bwd's Eigen expression
+// does; the inputs go in order, so a cell that two of them share gets
+// their updates in the kernel's order.
+void Exec::exec_density_backward(const Op& op) {
+  const KernelSite& site = m_.sites[op.aux];
+  const int n = op.law;
+  const int64_t len = site.scratch_len;
+  int64_t& pos = f64_pos((KernelCall)op.sub == KernelCall::DensityBackwardRead);
+  if (pos < len + 1) throw std::logic_error("StanLIR: scratch underflow");
+  TapeArena& tape = f_.tape;
+  const int64_t pad = (int64_t)tape.f64[pos - 1];
+  const double* scratch = tape.f64 + (pos - 1 - len);
+  pos -= len + 1 + pad;
+  // The flag follows the partials (density_bwd's scratch[n_partials]).
+  if (scratch[len - 1] == 0.0) return;
+  const ValueId out0 = in(op, 2 * n);
+  const double seed = has_cell(out0) ? C(out0)[0] : 0.0;
+  const DensityMode mode = DensityMode::of(site.variant);
+  int64_t off = 0;
+  for (int k = 0; k < n; ++k) {
+    const ValueId orig = in(op, k);
+    const int64_t lk = L(in(op, n + k));
+    if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
+        has_cell(orig)) {
+      double* c = C(orig);
+      for (int64_t i = 0; i < lk; ++i) c[i] += seed * scratch[off + i];
+    }
+    off += lk;
+  }
+}
+
+int32_t Exec::exec_kernel(const Op& op) {
+  if (op.kind == OpKind::CallKernel &&
+      op.sub >= (uint16_t)KernelCall::DensityBackwardPop) {
+    exec_density_backward(op);
+    return 0;
+  }
+  const KernelSite& site = m_.sites[op.aux];
+  KernelCtx& ctx = f_.ctxs[op.aux];
+  ctx.variant = site.variant;
+  ctx.idata = site.idata.empty() ? nullptr : site.idata.data();
+  ctx.n_idata = (int64_t)site.idata.size();
+  ctx.udata = site.udata.get();
+  ctx.eval_state = f_.eval_state;
+  ctx.unit_seed = site.unit_seed ? 1 : 0;
+  ctx.state = f_.states ? f_.states[op.aux] : nullptr;
+  ctx.dyn_lengths = site.dyn_lengths;
+  ctx.dyn_extent_in = site.dyn_lengths ? site.dyn_extent_in : (int8_t)-1;
+  ctx.dyn_capacity = site.dyn_lengths ? site.dyn_capacity : 0;
+  const KernelCall call = (KernelCall)op.sub;
+  const bool backward =
+      call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
+  TapeArena& tape = f_.tape;
+  if (!backward) {
+    const int n = op.n_in;
+    if (n > 6) throw std::logic_error("StanLIR: a kernel takes at most 6");
+    for (int k = 0; k < n; ++k) ctx.in[k] = Desc{V(in(op, k)), L(in(op, k))};
+    ctx.n_in = n;
+    ctx.out = Desc{V(out(op, 0)), L(out(op, 0))};
+    ctx.out2 =
+        op.n_out > 1 ? Desc{V(out(op, 1)), L(out(op, 1))} : Desc{nullptr, 0};
+    ctx.out_adj = 0.0;
+    ctx.out_adj_vec = Desc{nullptr, 0};
+    ctx.out2_adj = 0.0;
+    if (site.dyn_lengths) {
+      apply_dynamic_length(ctx);
+      // The tail past the live length is not a value; keep it defined.
+      const int64_t cap = L(out(op, 0));
+      std::fill(ctx.out.data + ctx.out.len, ctx.out.data + cap, 0.0);
+    }
+    const int64_t len = site.scratch_len;
+    const int64_t saved_top = tape.f64_top;
+    int64_t pad = 0;
+    if (len > 0) {
+      const int64_t start = tape.f64_top;
+      pad = (kScratchAlignment - start % kScratchAlignment) % kScratchAlignment;
+      tape.reserve_f64(start + pad + len + 1);
+      ctx.scratch = tape.f64 + start + pad;
+    } else {
+      ctx.scratch = nullptr;
+    }
+    const int32_t status = stanli_ir_call(&ctx, site.forward, &f_);
+    if (status != 0) return status;
+    if (len > 0) {
+      if (call == KernelCall::ForwardSaveScratch) {
+        tape.f64[saved_top + pad + len] = (double)pad;
+        tape.f64_top = saved_top + pad + len + 1;
+      } else {
+        tape.f64_top = saved_top;
+      }
+    }
+    return 0;
+  }
+  // operands: orig inputs (n), primal inputs (n), orig outputs (k), primal
+  // outputs (k), with n = law.
+  const int n = op.law;
+  const int k_out = (op.n_in - 2 * n) / 2;
+  for (int k = 0; k < n; ++k) {
+    const ValueId orig = in(op, k), val = in(op, n + k);
+    ctx.in[k] = Desc{V(val), L(val)};
+    const bool receives = has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
+    ctx.in_adj[k] = Desc{receives ? C(orig) : nullptr, L(orig)};
+  }
+  ctx.n_in = n;
+  const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
+  ctx.out = Desc{V(val0), L(val0)};
+  // out_adj and out2_adj hold the first element of a scalar output's cell;
+  // an empty output has none, and kernels read only out_adj_vec for it.
+  if (has_cell(out0)) {
+    ctx.out_adj_vec = Desc{C(out0), L(out0)};
+    ctx.out_adj = L(out0) > 0 ? C(out0)[0] : 0.0;
+  } else {
+    ctx.out_adj_vec = Desc{nullptr, L(out0)};
+    ctx.out_adj = 0.0;
+  }
+  if (k_out > 1) {
+    const ValueId out1 = in(op, 2 * n + 1), val1 = in(op, 2 * n + k_out + 1);
+    ctx.out2 = Desc{V(val1), L(val1)};
+    ctx.out2_adj = has_cell(out1) && L(out1) > 0 ? C(out1)[0] : 0.0;
+  } else {
+    ctx.out2 = Desc{nullptr, 0};
+    ctx.out2_adj = 0.0;
+  }
+  if (site.dyn_lengths) {
+    apply_dynamic_length(ctx);
+  }
+  const int64_t len = site.scratch_len;
+  if (len > 0) {
+    int64_t& pos = f64_pos(call == KernelCall::BackwardRead);
+    if (pos < len + 1) throw std::logic_error("StanLIR: scratch underflow");
+    const int64_t pad = (int64_t)tape.f64[pos - 1];
+    ctx.scratch = tape.f64 + (pos - 1 - len);
+    pos -= len + 1 + pad;
+  } else {
+    ctx.scratch = nullptr;
+  }
+  return stanli_ir_call(&ctx, site.backward, &f_);
+}
+
+int32_t Exec::exec_for(const Op& op) {
+  const Region& body = m_.region(op, 0);
+  const Op* y = nullptr;
+  if (op.law & kForReverse) {
+    const int64_t trip = (int64_t)V(in(op, 0))[0];
+    for (int64_t t = trip - 1; t >= 0; --t)
+      if (run_region(body, y) != 0) return 1;
+    return 0;
+  }
+  const int64_t lo = (int64_t)V(in(op, 0))[0], hi = (int64_t)V(in(op, 1))[0];
+  const int64_t trip = std::max<int64_t>(0, hi - lo + 1);
+  const size_t n_carried = body.args.size() - 1;
+  const ValueId* carried = body.args.data() + 1;
+  assign(ins_at(op, 2), carried, n_carried, false);
+  for (int64_t t = 0; t < trip; ++t) {
+    V(body.args[0])[0] = (double)(lo + t);
+    if (run_region(body, y) != 0) return 1;
+    assign_from(y, 0, carried, n_carried, true);
+  }
+  assign(carried, outs_at(op), n_carried, false);
+  if (op.law & kLoopPushTrip) f_.tape.push_trip(trip);
+  return 0;
+}
+
+int32_t Exec::exec_while(const Op& op) {
+  const Region& before = m_.region(op, 0);
+  const Region& after = m_.region(op, 1);
+  assign(ins_at(op, 0), before.args.data(), before.args.size(), false);
+  int64_t n = 0;
+  const Op* y = nullptr;
+  for (;;) {
+    if (run_region(before, y) != 0) return 1;
+    if (!y || y->n_in < 1) throw std::logic_error("StanLIR: while condition");
+    if (V(in(*y, 0))[0] == 0.0) {
+      assign_from(y, 1, outs_at(op), op.n_out, false);
+      break;
+    }
+    assign_from(y, 1, after.args.data(), after.args.size(), false);
+    if (run_region(after, y) != 0) return 1;
+    assign_from(y, 0, before.args.data(), before.args.size(), true);
+    ++n;
+  }
+  if (op.law & kLoopPushTrip) f_.tape.push_trip(n);
+  return 0;
+}
+
+int32_t Exec::exec_if(const Op& op) {
+  const bool c = V(in(op, 0))[0] != 0.0;
+  const Op* y = nullptr;
+  if (run_region(m_.region(op, c ? 0 : 1), y) != 0) return 1;
+  if (op.n_out > 0) assign_from(y, 0, outs_at(op), op.n_out, false);
+  if (op.law & kIfPushBit) f_.tape.push_bit(c);
+  return 0;
+}
+
+void Exec::exec_adj_accum(const Op& op) {
+  const AdjMode mode = (AdjMode)op.sub;
+  switch (mode) {
+    case AdjMode::Whole: {
+      const ValueId dst = in(op, 0), src = in(op, 1);
+      double* c = C(dst);
+      const double* s = V(src);
+      const int64_t ld = L(dst), ls = L(src);
+      if (ld == ls) {
+        for (int64_t n = 0; n < ld; ++n) c[n] += s[n];
+      } else if (ld == 1) {
+        for (int64_t n = 0; n < ls; ++n) c[0] += s[n];
+      } else if (ls == 1) {
+        for (int64_t n = 0; n < ld; ++n) c[n] += s[0];
+      } else {
+        throw std::logic_error("StanLIR: adjoint size mismatch");
+      }
+      return;
+    }
+    case AdjMode::Assign: {
+      const ValueId dst = in(op, 0), src = in(op, 1);
+      std::memcpy(C(dst), V(src), (size_t)L(dst) * sizeof(double));
+      return;
+    }
+    case AdjMode::Index: {
+      const ValueId dst = in(op, 0);
+      C(dst)[flat_index(op, 2, op.n_in - 2, m_.type(dst))] += V(in(op, 1))[0];
+      return;
+    }
+    case AdjMode::Slice: {
+      const ValueId dst = in(op, 0), src = in(op, 1);
+      double* c = C(dst);
+      for (int64_t n = 0, len = L(dst); n < len; ++n)
+        c[n] += V(src)[op.aux + n];
+      return;
+    }
+    case AdjMode::Scatter: {
+      const ValueId dst = in(op, 0), src = in(op, 1), idx = in(op, 2);
+      double* c = C(dst);
+      const int64_t n_idx = L(idx), ls = L(src), size = L(dst);
+      if (op.law & kGatherRun) {
+        // Distinct cells: the order of the additions does not matter.
+        const int64_t start = checked_index(V(idx)[0], size);
+        if (ls > size - start) checked_index((double)size, size);
+        for (int64_t n = 0; n < ls; ++n) c[start + n] += V(src)[n];
+        return;
+      }
+      // A run of equal indices adds to a register and stores once: each
+      // cell gets the same additions in the same order, bit for bit,
+      // without a store-to-load round trip per element (sorted group
+      // indices put a group's rows next to each other).
+      const double* iv = V(idx);
+      const double* sv = V(src);
+      const bool desc = (op.law & kDescending) != 0;
+      int64_t prev = -1;
+      double acc = 0.0;
+      for (int64_t k = 0; k < n_idx; ++k) {
+        const int64_t n = desc ? n_idx - 1 - k : k;
+        const double raw = iv[n];
+        // A bad index raises after the run so far is stored, as adding
+        // one element at a time leaves the cells.
+        if (!(raw >= 0.0 && raw < (double)size && raw == std::trunc(raw))) {
+          if (prev >= 0) c[prev] = acc;
+          checked_index(raw, size);
+        }
+        const int64_t at = (int64_t)raw;
+        const double x = sv[ls == 1 ? 0 : n];
+        if (at == prev) {
+          acc += x;
+        } else {
+          if (prev >= 0) c[prev] = acc;
+          acc = c[at] + x;
+          prev = at;
+        }
+      }
+      if (prev >= 0) c[prev] = acc;
+      return;
+    }
+    case AdjMode::GatherFrom: {
+      const ValueId dst = in(op, 0), src = in(op, 1), idx = in(op, 2);
+      double* c = C(dst);
+      const int64_t size = L(src), ld = L(dst);
+      for (int64_t n = 0, n_idx = L(idx); n < n_idx; ++n)
+        c[ld == 1 ? 0 : n] += V(src)[checked_index(V(idx)[n], size)];
+      return;
+    }
+    case AdjMode::InsertPull: {
+      const ValueId dst = in(op, 0), xp = in(op, 1);
+      double* cv = C(dst);
+      double* cx = C(xp);
+      const int64_t lv = L(dst), size = L(xp);
+      if (op.n_in == 3 && m_.type(in(op, 2)).rank >= 1) {
+        const ValueId idx = in(op, 2);
+        for (int64_t k = L(idx) - 1; k >= 0; --k) {
+          const int64_t at = checked_index(V(idx)[k], size);
+          cv[lv == 1 ? 0 : k] += cx[at];
+          cx[at] = 0.0;
+        }
+      } else {
+        const int64_t at = flat_index(op, 2, op.n_in - 2, m_.type(xp));
+        cv[0] += cx[at];
+        cx[at] = 0.0;
+      }
+      return;
+    }
+    case AdjMode::Lp: {
+      const ValueId dst = in(op, 0);
+      double* c = C(dst);
+      for (int64_t n = 0, len = L(dst); n < len; ++n) c[n] += f_.lp_adj;
+      return;
+    }
+    case AdjMode::SelectRoute: {
+      const ValueId dst = in(op, 0), c = in(op, 1), seed = in(op, 2);
+      double* cd = C(dst);
+      const int64_t lc = L(c), ld = L(dst);
+      const bool want = op.aux != 0;
+      for (int64_t n = 0, len = L(seed); n < len; ++n)
+        if ((V(c)[lc == 1 ? 0 : n] != 0.0) == want)
+          cd[ld == 1 ? 0 : n] += V(seed)[n];
+      return;
+    }
+    case AdjMode::UnaryRule: {
+      const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2);
+      const ValueId seed = in(op, 3);
+      double* c = C(dst);
+      for (int64_t n = 0, len = L(seed); n < len; ++n)
+        unary_pullback((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16, V(x)[n],
+                       V(y)[n], V(seed)[n], c[n]);
+      return;
+    }
+    case AdjMode::BinaryRule: {
+      const ValueId da = in(op, 0), db = in(op, 1), a = in(op, 2);
+      const ValueId b = in(op, 3), y = in(op, 4), seed = in(op, 5);
+      const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
+      const BinaryOp bop = (BinaryOp)(op.aux & 0xFFFFu);
+      double* ca = act_a ? C(da) : nullptr;
+      double* cb = act_b ? C(db) : nullptr;
+      const int64_t la = L(a), lb = L(b);
+      double sink_a = 0.0, sink_b = 0.0;
+      for (int64_t n = 0, len = L(seed); n < len; ++n) {
+        const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n;
+        double& ra = ca ? ca[ia] : sink_a;
+        double& rb = cb ? cb[ib] : sink_b;
+        binary_pullback(bop, op.law, V(a)[ia], V(b)[ib], V(y)[n], V(seed)[n],
+                        ra, rb);
+      }
+      return;
+    }
+    case AdjMode::TernaryRule: {
+      // Fma: a*b + c. LogMix: log_mix_rule.
+      const ValueId a = in(op, 3), b = in(op, 4), c = in(op, 5);
+      const ValueId y = in(op, 6), seed = in(op, 7);
+      const int64_t la = L(a), lb = L(b), lc = L(c);
+      double* ca = ((op.aux >> 16) & 1u) ? C(in(op, 0)) : nullptr;
+      double* cb = ((op.aux >> 17) & 1u) ? C(in(op, 1)) : nullptr;
+      double* cc = ((op.aux >> 18) & 1u) ? C(in(op, 2)) : nullptr;
+      const bool mix = (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
+      for (int64_t n = 0, len = L(seed); n < len; ++n) {
+        const double t = V(seed)[n];
+        const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n,
+                      ic = lc == 1 ? 0 : n;
+        if (mix) {
+          double adj[3] = {ca ? ca[ia] : 0.0, cb ? cb[ib] : 0.0,
+                           cc ? cc[ic] : 0.0};
+          special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, V(a)[ia], V(b)[ib],
+                           V(c)[ic], V(y)[n], t, adj);
+          if (ca) ca[ia] = adj[0];
+          if (cb) cb[ib] = adj[1];
+          if (cc) cc[ic] = adj[2];
+          continue;
+        }
+        // A contracted -(a * b) + c or a * b - c negates the terms.
+        if (op.aux & kRuleNegProduct) {
+          if (ca) ca[ia] -= t * V(b)[ib];
+          if (cb) cb[ib] -= t * V(a)[ia];
+        } else {
+          if (ca) ca[ia] += t * V(b)[ib];
+          if (cb) cb[ib] += t * V(a)[ia];
+        }
+        if (cc) {
+          if (op.aux & kRuleNegAddend)
+            cc[ic] -= t;
+          else
+            cc[ic] += t;
+        }
+      }
+      return;
+    }
+    case AdjMode::ReduceRule: {
+      const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2);
+      const double t = V(in(op, 3))[0];
+      double* c = C(dst);
+      const int64_t n = L(dst);
+      reduce_pullback((ReduceOp)op.aux, V(x), n, V(y)[0], t, c);
+      return;
+    }
+    case AdjMode::DotRule: {
+      const int64_t n = (int64_t)op.aux;
+      const ValueId a = in(op, 2), b = in(op, 4);
+      const double t = V(in(op, 6))[0];
+      // The forward checked both runs.
+      const int64_t sa = (int64_t)V(in(op, 3))[0];
+      const int64_t sb = (int64_t)V(in(op, 5))[0];
+      if (op.law & 1u) dot_pullback(C(in(op, 0)) + sa, V(b) + sb, n, t);
+      if (op.law & 2u) dot_pullback(C(in(op, 1)) + sb, V(a) + sa, n, t);
+      return;
+    }
+    case AdjMode::Count_:
+      break;
+  }
+  throw std::logic_error("StanLIR: bad adjoint mode");
+}
+
+}  // namespace
+
+namespace {
+int32_t interpret_with(const Module& m, uint32_t fn_idx, IrFrame& frame,
+                       Skips skips) noexcept {
+  try {
+    const Function& fn = m.functions[fn_idx];
+    Exec e(m, fn, frame, skips);
+    const Op* y = nullptr;
+    return e.run_region(m.regions[fn.body], y);
+  } catch (...) {
+    frame.exception = std::current_exception();
+    return 1;
+  }
+}
+}  // namespace
+
+int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept {
+  return interpret_with(m, fn_idx, frame, Skips{});
+}
+
+// ---------------------------------------------------------------------------
+// Values filled once
+
+// The outputs of Const and Arg ops whose vals slots hold a copy of the pool
+// or the data that never changes: written by that op alone in the whole
+// module (no other op output, no region argument), no other value of the
+// module overlaps the slots, and no function has the value as a parameter
+// or result, which the caller writes or reads. A Const must lie inside the
+// pool, and an Arg inside the module's data. No op writes such slots (an op
+// writes only its outputs, and a kernel only its outputs and adjoints), and
+// the runner holds the module, its pool and its data as const. So the
+// runner fills the slots once, on construction, and the interpreter skips
+// their ops. An Arg is skipped only while the module's own data is bound:
+// a caller that binds other data with set_data may change it in place
+// between runs, so its Args copy it on every run.
+//
+// The JIT (rust/stanli_jit, lower.rs `sources`) applies the same rule to
+// values of two or more elements and reads them from the pool or the data
+// on every run; these slots hold them for readers outside generated code.
+struct InterpRunner::Prefill {
+  struct Fill {
+    int64_t off;
+    int64_t len;
+    uint32_t src;
+  };
+  std::vector<uint8_t> skip;  // per op, as Skips::skip
+  std::vector<Fill> args;
+  // The module's data while it is bound and the Args' slots hold it; null
+  // otherwise.
+  const double* data = nullptr;
+};
+
+namespace {
+// Per op of `m`: 1 for a Const and 2 for an Arg whose output the rule above
+// lets a runner fill once; 0 otherwise. Empty when there is none.
+std::vector<uint8_t> fill_once_ops(const Module& m) {
+  const size_t nv = m.types.size();
+  std::vector<uint8_t> writers(nv, 0);
+  const auto bump = [&](ValueId v, int n) {
+    if (v.v < nv) writers[v.v] = (uint8_t)std::min(2, writers[v.v] + n);
+  };
+  for (const Op& op : m.ops)
+    for (int k = 0; k < op.n_out; ++k) bump(m.out(op, k), 1);
+  for (const Region& r : m.regions)
+    for (ValueId a : r.args) bump(a, 1);
+  for (const Function& f : m.functions) {
+    for (ValueId p : f.params) bump(p, 2);
+    for (ValueId r : f.results) bump(r, 2);
+  }
+  // Values that share a slot with another value.
+  std::vector<uint32_t> by_start;
+  for (uint32_t v = 0; v < (uint32_t)nv; ++v)
+    if (m.types[v].size() > 0) by_start.push_back(v);
+  std::sort(by_start.begin(), by_start.end(), [&](uint32_t a, uint32_t b) {
+    return m.val_offset[a] < m.val_offset[b];
+  });
+  std::vector<uint8_t> overlaps(nv, 0);
+  int64_t reach = std::numeric_limits<int64_t>::min();
+  for (size_t i = 0; i < by_start.size(); ++i) {
+    const uint32_t v = by_start[i];
+    const int64_t off = m.val_offset[v], end = off + m.types[v].size();
+    if (off < reach ||
+        (i + 1 < by_start.size() && m.val_offset[by_start[i + 1]] < end))
+      overlaps[v] = 1;
+    reach = std::max(reach, end);
+  }
+  std::vector<uint8_t> skip;
+  for (size_t oi = 0; oi < m.ops.size(); ++oi) {
+    const Op& op = m.ops[oi];
+    if ((op.kind != OpKind::Const && op.kind != OpKind::Arg) || op.n_out < 1)
+      continue;
+    const ValueId y = m.out(op, 0);
+    const int64_t len = m.types[y.v].size();
+    if (len < 1 || writers[y.v] != 1 || overlaps[y.v] ||
+        m.val_offset[y.v] + len > m.n_vals)
+      continue;
+    if (op.kind == OpKind::Const &&
+        (int64_t)op.aux + len > (int64_t)m.pool.size())
+      continue;
+    if (skip.empty()) skip.assign(m.ops.size(), 0);
+    skip[oi] = op.kind == OpKind::Const ? 1 : 2;
+  }
+  return skip;
+}
+}  // namespace
+
+void InterpRunner::fill_args() {
+  Prefill& p = *prefill_;
+  const bool own = frame_.data && frame_.data == m_.data_pool.data();
+  // Filled again whenever the module's data comes back: while other data
+  // was bound, the Arg ops copied that data into these slots.
+  if (own)
+    for (const Prefill::Fill& a : p.args)
+      std::memcpy(vals_.data() + a.off, frame_.data + a.src,
+                  (size_t)a.len * sizeof(double));
+  p.data = own ? frame_.data : nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// InterpRunner
+
+InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
+                           uint32_t wa_fn)
+    : m_(m), ad_(ad), lp_fn_(logprob_fn), wa_fn_(wa_fn) {
+  if (m.val_offset.size() != m.types.size())
+    throw std::logic_error("StanLIR: call layout_values before running");
+  vals_.assign((size_t)m.n_vals, 0.0);
+  if (ad.bwd_fn != kNone) {
+    const Function& bwd = m.functions[ad.bwd_fn];
+    adj_.assign((size_t)bwd.n_adj, 0.0);
+    const auto cells = [&](const std::vector<ValueId>& vs) {
+      std::vector<CellAt> out;
+      for (ValueId v : vs) {
+        const uint32_t c =
+            v.v < bwd.val_to_adj_cell.size() ? bwd.val_to_adj_cell[v.v] : kNone;
+        out.push_back({c == kNone ? -1 : (int64_t)bwd.adj_cell_offset[c],
+                       m.type(v).size()});
+      }
+      return out;
+    };
+    param_cells_ = cells(m.functions[ad.fwd_fn].params);
+    result_cells_ = cells(m.functions[ad.fwd_fn].results);
+    const auto values = [&](const std::vector<ValueId>& vs) {
+      std::vector<CellAt> out;
+      for (ValueId v : vs)
+        out.push_back({(int64_t)m.val_offset[v.v], m.type(v).size()});
+      return out;
+    };
+    param_vals_ = values(m.functions[ad.fwd_fn].params);
+    result_vals_ = values(m.functions[ad.fwd_fn].results);
+  }
+  ctxs_.resize(m.sites.size());
+  states_.resize(m.sites.size());
+  state_ptrs_.assign(m.sites.size(), nullptr);
+  for (size_t k = 0; k < m.sites.size(); ++k) {
+    const KernelSite& s = m.sites[k];
+    site_fns_.push_back(reinterpret_cast<const void*>(s.forward));
+    site_fns_.push_back(reinterpret_cast<const void*>(s.backward));
+    if (s.make_state) {
+      // The Op and slot lengths that make_state sizes its state from.
+      stanli::Op op;
+      op.opcode = s.opcode;
+      op.variant = s.variant;
+      op.n_in = s.n_in;
+      op.out = s.n_in;
+      op.idata = s.idata.empty() ? nullptr : s.idata.data();
+      op.n_idata = (int64_t)s.idata.size();
+      op.udata = s.udata.get();
+      std::vector<Slot> slots((size_t)s.n_in + 1);
+      for (int j = 0; j < s.n_in; ++j) {
+        op.in[j] = j;
+        slots[(size_t)j].len = s.in_len[(size_t)j];
+      }
+      slots.back().len = s.out_len;
+      states_[k].reset(s.make_state(op, slots.data()));
+      state_ptrs_[k] = states_[k].get();
+    }
+  }
+  frame_.vals = vals_.data();
+  frame_.n_vals = (int64_t)vals_.size();
+  frame_.adj = adj_.data();
+  frame_.n_adj = (int64_t)adj_.size();
+  frame_.data = m.data_pool.empty() ? nullptr : m.data_pool.data();
+  frame_.pool = m.pool.data();
+  frame_.ctxs = ctxs_.data();
+  frame_.n_ctxs = (int64_t)ctxs_.size();
+  frame_.fns = stanli_jit_default_fns();
+  frame_.site_fns = site_fns_.data();
+  frame_.eval_state = &eval_;
+  frame_.multi_sweep = ad.bwd_fn != kNone && m.functions[ad.bwd_fn].multi_sweep;
+  frame_.states = state_ptrs_.data();
+  frame_.module = &m;
+  std::vector<uint8_t> skip = fill_once_ops(m);
+  if (!skip.empty()) {
+    prefill_ = std::make_shared<Prefill>();
+    for (size_t oi = 0; oi < skip.size(); ++oi) {
+      if (!skip[oi]) continue;
+      const Op& op = m.ops[oi];
+      const ValueId y = m.out(op, 0);
+      const int64_t off = m.val_offset[y.v], len = m.types[y.v].size();
+      if (skip[oi] == 1)
+        std::memcpy(vals_.data() + off, m.pool.data() + op.aux,
+                    (size_t)len * sizeof(double));
+      else if ((size_t)op.aux + (size_t)len <= m.data_pool.size())
+        prefill_->args.push_back({off, len, op.aux});
+      else
+        skip[oi] = 0;  // outside the module's data: the op copies
+    }
+    prefill_->skip = std::move(skip);
+    fill_args();
+  }
+}
+
+int64_t InterpRunner::n_params() const {
+  const uint32_t fn = ad_.fwd_fn != kNone ? ad_.fwd_fn
+                      : lp_fn_ != kNone   ? lp_fn_
+                                          : wa_fn_;
+  int64_t n = 0;
+  for (ValueId p : m_.functions[fn].params) n += m_.type(p).size();
+  return n;
+}
+
+int64_t InterpRunner::n_results() const {
+  const uint32_t fn = ad_.fwd_fn != kNone ? ad_.fwd_fn
+                      : lp_fn_ != kNone   ? lp_fn_
+                                          : wa_fn_;
+  int64_t n = 0;
+  for (ValueId r : m_.functions[fn].results) n += m_.type(r).size();
+  return n;
+}
+
+void InterpRunner::prepare(int32_t mode, bool values_only) {
+  // set_data may have bound other data, or the module's again.
+  if (prefill_ && frame_.data != prefill_->data) fill_args();
+  frame_.tape.reset();
+  frame_.lp = 0.0;
+  frame_.reverse_ready = false;
+  // Cleared only when set: releasing an exception_ptr costs a call even
+  // when it is empty.
+  if (frame_.exception) frame_.exception = nullptr;
+  frame_.mode = mode;
+  eval_.values_only = values_only;
+  eval_.no_reverse = values_only;
+  eval_.unit_reverse_follows = mode == 0;
+  eval_.wa_rng = nullptr;
+}
+
+namespace {
+// Callbacks copy a few scalars per call, where a call to memcpy costs more
+// than the copy.
+inline void copy_values(double* dst, const double* src, int64_t n) {
+  if (n <= 4) {
+    for (int64_t k = 0; k < n; ++k) dst[k] = src[k];
+  } else {
+    std::memcpy(dst, src, (size_t)n * sizeof(double));
+  }
+}
+// The same for zeroing: small models' adjoint arrays hold a few doubles.
+inline void zero_values(double* dst, size_t n) {
+  if (n <= 16) {
+    for (size_t k = 0; k < n; ++k) dst[k] = 0.0;
+  } else {
+    std::memset(dst, 0, n * sizeof(double));
+  }
+}
+}  // namespace
+
+// Runs fn through direct_'s entry `entry` when its code is current, and
+// through run_or_throw otherwise. A fork leaves direct_'s entries stale:
+// run_or_throw installs the code again, and direct_ takes the new entries.
+#define STANLI_RUN_DIRECT(entry, fn)                                  \
+  do {                                                                \
+    if (direct_ && JitRunner::current(direct_)) {                     \
+      if (direct_.entry(&frame_, direct_.base) != 0) throw_failure(); \
+    } else if (direct_) {                                             \
+      direct_ = JitDirect();                                          \
+      run_or_throw(fn);                                               \
+      direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);                 \
+    } else {                                                          \
+      run_or_throw(fn);                                               \
+    }                                                                 \
+  } while (0)
+
+void InterpRunner::load_params(const Function& fn, const double* params) {
+  for (ValueId p : fn.params) {
+    const int64_t len = m_.type(p).size();
+    copy_values(vals_.data() + m_.val_offset[p.v], params, len);
+    params += len;
+  }
+}
+
+void InterpRunner::set_jit(std::shared_ptr<const JitRunner> code) {
+  jit_ = std::move(code);
+  direct_ = JitDirect();
+  // Generated code reads each site's idata and udata from the frame.
+  if (jit_) {
+    JitRunner::bind_sites(m_, frame_);
+    if (ad_.fwd_fn != kNone && ad_.bwd_fn != kNone)
+      direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
+  }
+}
+
+void InterpRunner::throw_failure() {
+  frame_.reverse_ready = false;
+  std::exception_ptr e = frame_.exception;
+  frame_.exception = nullptr;
+  if (!e) throw std::logic_error("StanLIR: failure without an exception");
+  std::rethrow_exception(e);
+}
+
+void InterpRunner::run_or_throw(uint32_t fn) {
+  Skips skips;
+  if (prefill_) {
+    // A backward runs without prepare; set_data may have come between.
+    if (frame_.data != prefill_->data) fill_args();
+    skips.skip = prefill_->skip.data();
+    skips.n = prefill_->skip.size();
+    skips.data = prefill_->data;
+  }
+  const int32_t status =
+      jit_ ? jit_->run(m_, fn, frame_) : interpret_with(m_, fn, frame_, skips);
+  if (status != 0) throw_failure();
+}
+
+double InterpRunner::forward(const double* params) {
+  prepare(0, false);
+  if (ad_.bwd_fn != kNone) {
+    // param_vals_ holds the forward's parameters (the constructor's).
+    for (const CellAt& p : param_vals_) {
+      copy_values(vals_.data() + p.off, params, p.len);
+      params += p.len;
+    }
+    STANLI_RUN_DIRECT(fwd, ad_.fwd_fn);
+  } else {
+    load_params(m_.functions[ad_.fwd_fn], params);
+    run_or_throw(ad_.fwd_fn);
+  }
+  frame_.reverse_ready = true;
+  return frame_.lp;
+}
+
+void InterpRunner::run_backward(const double* seeds, double lp_adj,
+                                double* grad, bool continue_params) {
+  if (!frame_.reverse_ready)
+    throw std::logic_error(
+        "StanLIR: a reverse sweep needs a successful forward first");
+  zero_values(adj_.data(), adj_.size());
+  if (frame_.multi_sweep)
+    frame_.tape.rewind_cursors();
+  else
+    frame_.reverse_ready = false;
+  frame_.lp_adj = lp_adj;
+  frame_.mode = 0;
+  // adj_ is zero here, so each seed adds to its cell: a cell that several
+  // parameters or results share gets their sum, in this order.
+  if (continue_params) {
+    // The parameters' adjoints so far come first: everything this sweep
+    // adds to them happens after them, as in the caller's own order.
+    const double* start = grad;
+    for (const CellAt& p : param_cells_) {
+      if (p.off >= 0) {
+        double* c = adj_.data() + p.off;
+        for (int64_t k = 0; k < p.len; ++k) c[k] += start[k];
+      }
+      start += p.len;
+    }
+  }
+  if (seeds) {
+    for (const CellAt& r : result_cells_) {
+      if (r.off >= 0) {
+        double* c = adj_.data() + r.off;
+        for (int64_t k = 0; k < r.len; ++k) c[k] += seeds[k];
+      }
+      seeds += r.len;
+    }
+  }
+  STANLI_RUN_DIRECT(bwd, ad_.bwd_fn);
+  for (const CellAt& p : param_cells_) {
+    if (p.off >= 0)
+      copy_values(grad, adj_.data() + p.off, p.len);
+    else if (!continue_params)
+      std::fill(grad, grad + p.len, 0.0);
+    grad += p.len;
+  }
+}
+
+#undef STANLI_RUN_DIRECT
+
+void InterpRunner::backward(double* grad) { run_backward(nullptr, 1.0, grad); }
+
+void InterpRunner::reverse(const double* seeds, double lp_adj, double* grad) {
+  run_backward(seeds, lp_adj, grad);
+}
+
+void InterpRunner::reverse_continue(const double* seeds, double lp_adj,
+                                    double* grad) {
+  run_backward(seeds, lp_adj, grad, true);
+}
+
+void InterpRunner::read_results(uint32_t fn, double* out) const {
+  if (fn == ad_.fwd_fn && ad_.bwd_fn != kNone) {
+    // result_vals_ holds the forward's results (the constructor's).
+    for (const CellAt& r : result_vals_) {
+      copy_values(out, vals_.data() + r.off, r.len);
+      out += r.len;
+    }
+    return;
+  }
+  for (ValueId r : m_.functions[fn].results) {
+    const int64_t len = m_.type(r).size();
+    std::memcpy(out, vals_.data() + m_.val_offset[r.v],
+                (size_t)len * sizeof(double));
+    out += len;
+  }
+}
+
+double InterpRunner::forward_double(const double* params) {
+  const uint32_t fn = lp_fn_ != kNone ? lp_fn_ : ad_.fwd_fn;
+  prepare(1, true);
+  load_params(m_.functions[fn], params);
+  run_or_throw(fn);
+  frame_.tape.reset();
+  return frame_.lp;
+}
+
+void InterpRunner::write_array(const double* params, double* out, WaRng* rng) {
+  if (wa_fn_ == kNone)
+    throw std::logic_error("StanLIR: no write_array function");
+  prepare(2, true);
+  eval_.wa_rng = rng;
+  const Function& fn = m_.functions[wa_fn_];
+  load_params(fn, params);
+  run_or_throw(wa_fn_);
+  frame_.tape.reset();
+  for (ValueId r : fn.results) {
+    const int64_t len = m_.type(r).size();
+    std::memcpy(out, vals_.data() + m_.val_offset[r.v],
+                (size_t)len * sizeof(double));
+    out += len;
+  }
+}
+
+void InterpRunner::callback_forward(const double* params, double* results) {
+  forward(params);
+  for (ValueId r : m_.functions[ad_.fwd_fn].results) {
+    const int64_t len = m_.type(r).size();
+    copy_values(results, vals_.data() + m_.val_offset[r.v], len);
+    results += len;
+  }
+}
+
+void InterpRunner::callback_backward(const double* seeds, double* grad) {
+  run_backward(seeds, 0.0, grad);
+}
+
+void InterpRunner::jacobian_direct(const double* params, double* results,
+                                   double* jac) {
+  // callback_jacobian's steps, in its order, with the entries called
+  // directly. A solver calls this a few hundred times per gradient on a
+  // program of a few dozen scalar ops, where JitRunner::run's dispatch, and
+  // calls to memset and memcpy for a few doubles, cost as much as the code.
+  prepare(0, false);
+  for (const CellAt& p : param_vals_) {
+    copy_values(vals_.data() + p.off, params, p.len);
+    params += p.len;
+  }
+  if (direct_.fwd(&frame_, direct_.base) != 0) throw_failure();
+  frame_.reverse_ready = true;
+  for (const CellAt& r : result_vals_) {
+    copy_values(results, vals_.data() + r.off, r.len);
+    results += r.len;
+  }
+  const bool multi_sweep = frame_.multi_sweep;
+  double* const adj = adj_.data();
+  const size_t n_adj = adj_.size();
+  for (const CellAt& r : result_cells_) {
+    for (int64_t k = 0; k < r.len; ++k) {
+      if (!frame_.reverse_ready)
+        throw std::logic_error(
+            "StanLIR: a reverse sweep needs a successful forward first");
+      std::memset(adj, 0, n_adj * sizeof(double));
+      if (multi_sweep)
+        frame_.tape.rewind_cursors();
+      else
+        frame_.reverse_ready = false;
+      frame_.lp_adj = 0.0;
+      frame_.mode = 0;
+      if (r.off >= 0) adj[r.off + k] = 1.0;
+      if (direct_.bwd(&frame_, direct_.base) != 0) throw_failure();
+      for (const CellAt& p : param_cells_) {
+        if (p.off >= 0)
+          copy_values(jac, adj + p.off, p.len);
+        else
+          for (int64_t j = 0; j < p.len; ++j) jac[j] = 0.0;
+        jac += p.len;
+      }
+    }
+  }
+}
+
+void InterpRunner::callback_jacobian(const double* params, double* results,
+                                     double* jac) {
+  if (direct_) {
+    if (JitRunner::current(direct_)) {
+      jacobian_direct(params, results, jac);
+      return;
+    }
+    // Installed before a fork: run() below installs the code again, and
+    // the next call takes its new entries.
+    direct_ = JitDirect();
+    callback_forward(params, results);
+    direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
+  } else {
+    callback_forward(params, results);
+  }
+  const Function& bwd = m_.functions[ad_.bwd_fn];
+  int64_t width = 0;
+  for (const CellAt& p : param_cells_) width += p.len;
+  // One sweep per output, as run_backward(e_r) runs it: adj_ starts at
+  // zero and the output's cell holds the seed 1.
+  for (const CellAt& r : result_cells_) {
+    for (int64_t k = 0; k < r.len; ++k) {
+      if (!frame_.reverse_ready)
+        throw std::logic_error(
+            "StanLIR: a reverse sweep needs a successful forward first");
+      std::fill(adj_.begin(), adj_.end(), 0.0);
+      if (bwd.multi_sweep)
+        frame_.tape.rewind_cursors();
+      else
+        frame_.reverse_ready = false;
+      frame_.lp_adj = 0.0;
+      frame_.mode = 0;
+      if (r.off >= 0) adj_[(size_t)(r.off + k)] = 1.0;
+      run_or_throw(ad_.bwd_fn);
+      double* row = jac;
+      for (const CellAt& p : param_cells_) {
+        for (int64_t j = 0; j < p.len; ++j)
+          row[j] = p.off >= 0 ? adj_[(size_t)(p.off + j)] : 0.0;
+        row += p.len;
+      }
+      jac += width;
+    }
+  }
+}
+
+}  // namespace ir
+}  // namespace stanli
+
+// ---------------------------------------------------------------------------
+// C callouts
+
+using stanli::KernelCtx;
+using stanli::ir::IrFrame;
+using stanli::ir::KernelFn;
+
+extern "C" int32_t stanli_ir_call(KernelCtx* ctx, KernelFn fn,
+                                  IrFrame* frame) noexcept {
+  try {
+    if (!fn) throw std::logic_error("StanLIR: kernel without an entry");
+    fn(*ctx);
+    return 0;
+  } catch (...) {
+    frame->exception = std::current_exception();
+    return 1;
+  }
+}
+
+extern "C" int32_t stanli_ir_grow(IrFrame* frame, int32_t which,
+                                  int64_t need) noexcept {
+  try {
+    frame->tape.grow(which, need);
+    return 0;
+  } catch (...) {
+    frame->exception = std::current_exception();
+    return 1;
+  }
+}
+
+namespace {
+
+IrFrame* as_frame(stanli_jit_frame* f) { return reinterpret_cast<IrFrame*>(f); }
+
+int32_t store_error(stanli_jit_frame* f, std::exception_ptr e) noexcept {
+  as_frame(f)->exception = std::move(e);
+  return 1;
+}
+
+extern "C" int32_t jit_call_kernel(void* ctx, const void* fn,
+                                   stanli_jit_frame* frame) noexcept {
+  return stanli_ir_call(static_cast<KernelCtx*>(ctx),
+                        reinterpret_cast<KernelFn>(const_cast<void*>(fn)),
+                        as_frame(frame));
+}
+extern "C" int32_t jit_tape_grow(stanli_jit_frame* frame, int32_t which,
+                                 int64_t need) noexcept {
+  return stanli_ir_grow(as_frame(frame), which, need);
+}
+extern "C" int32_t jit_reject(stanli_jit_frame* frame, const char* text,
+                              size_t len) noexcept {
+  try {
+    throw std::domain_error(std::string(text, len));
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+extern "C" int32_t jit_print(stanli_jit_frame* frame, const char* text,
+                             size_t len) noexcept {
+  try {
+    IrFrame* f = as_frame(frame);
+    if (f->print_sink) f->print_sink->append(text, len).append("\n");
+    return 0;
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+extern "C" int32_t jit_div_zero(stanli_jit_frame* frame) noexcept {
+  try {
+    (void)stanli::int_arith(stanli::IntOp::Div, 1, 0);
+    throw std::domain_error("integer division by zero");
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+extern "C" int32_t jit_index_err(stanli_jit_frame* frame, int64_t index,
+                                 int64_t size) noexcept {
+  try {
+    stanli::ir::index_error(index, size);
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+
+#define STANLI_JIT_UNARY_CALLOUTS(X) \
+  X(exp, std::exp)                   \
+  X(log, std::log)                   \
+  X(log1p, std::log1p)               \
+  X(expm1, std::expm1)               \
+  X(sin, std::sin)                   \
+  X(cos, std::cos)                   \
+  X(tan, std::tan)                   \
+  X(sqrt, std::sqrt)                 \
+  X(lgamma, stan::math::lgamma)      \
+  X(erf, std::erf)                   \
+  X(erfc, std::erfc)                 \
+  X(floor, std::floor)               \
+  X(ceil, std::ceil)                 \
+  X(trunc, std::trunc)               \
+  X(round, std::round)               \
+  X(fabs, std::fabs)                 \
+  X(tanh, std::tanh)                 \
+  X(sinh, std::sinh)                 \
+  X(cosh, std::cosh)                 \
+  X(atan, std::atan)                 \
+  X(asin, std::asin)                 \
+  X(acos, std::acos)
+
+#define STANLI_JIT_DEFINE_UNARY(name, fn) \
+  extern "C" double jit_##name(double x) noexcept { return fn(x); }
+STANLI_JIT_UNARY_CALLOUTS(STANLI_JIT_DEFINE_UNARY)
+#undef STANLI_JIT_DEFINE_UNARY
+
+extern "C" double jit_pow(double x, double y) noexcept {
+  return std::pow(x, y);
+}
+
+extern "C" int32_t jit_table_value(stanli_jit_frame* frame, uint32_t opcode,
+                                   double x, double* y) noexcept {
+  try {
+    *y = stanli::ir::table_value(opcode, x);
+    return 0;
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+// The pullbacks have no frame: a throw can only be a bad opcode or id, which
+// the generator never emits, so it poisons the adjoint with NaN.
+extern "C" double jit_table_pullback(uint32_t opcode, double x, double y,
+                                     double seed, double acc) noexcept {
+  try {
+    stanli::ir::table_pullback(opcode, x, y, seed, acc);
+  } catch (...) {
+    acc = std::numeric_limits<double>::quiet_NaN();
+  }
+  return acc;
+}
+extern "C" int32_t jit_special_value(stanli_jit_frame* frame, uint32_t id,
+                                     double a, double b, double c,
+                                     double* y) noexcept {
+  try {
+    *y = stanli::ir::special_value(id, a, b, c);
+    return 0;
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+extern "C" void jit_special_pullback(uint32_t id, double a, double b, double c,
+                                     double y, double seed,
+                                     double* adj) noexcept {
+  try {
+    stanli::ir::special_pullback(id, a, b, c, y, seed, adj);
+  } catch (...) {
+    adj[0] = adj[1] = adj[2] = std::numeric_limits<double>::quiet_NaN();
+  }
+}
+extern "C" int32_t jit_message_spec(stanli_jit_frame* frame, int32_t kind,
+                                    uint32_t message, uint32_t n_values,
+                                    const double* const* values,
+                                    const int64_t* lens) noexcept {
+  try {
+    IrFrame* f = as_frame(frame);
+    const auto* m = static_cast<const stanli::ir::Module*>(f->module);
+    if (!m) throw std::logic_error("StanLIR: the frame has no module");
+    const std::string text =
+        stanli::ir::op_message(*m, message, n_values, values, lens);
+    stanli::ir::run_message(*m, kind, message, text, f->print_sink);
+    return 0;
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+extern "C" int32_t jit_call_kernel_dyn(void* ctx, const void* fn,
+                                       stanli_jit_frame* frame, uint32_t dyn,
+                                       int64_t capacity) noexcept {
+  auto* c = static_cast<KernelCtx*>(ctx);
+  try {
+    c->dyn_lengths = (uint8_t)(dyn & 0xFFu);
+    c->dyn_extent_in = (int8_t)((dyn >> 8) & 0xFFu);
+    c->dyn_capacity = capacity;
+    const int64_t cap = c->out.len;
+    stanli::apply_dynamic_length(*c);
+    // The tail past the live length is not a value; keep it defined.
+    if (dyn & (1u << 16))
+      std::fill(c->out.data + c->out.len, c->out.data + cap, 0.0);
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+  return jit_call_kernel(ctx, fn, frame);
+}
+extern "C" int32_t jit_check_index(stanli_jit_frame* frame, double raw,
+                                   int64_t size, uint32_t sub) noexcept {
+  try {
+    const auto* m =
+        static_cast<const stanli::ir::Module*>(as_frame(frame)->module);
+    if (!m) throw std::logic_error("StanLIR: the frame has no module");
+    stanli::ir::check_index_fail(*m, raw, size, sub);
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+extern "C" int32_t jit_unary_value(stanli_jit_frame* frame, uint32_t op,
+                                   double x, double* y) noexcept {
+  try {
+    *y = stanli::ir::unary_value((stanli::ir::UnaryOp)(op & 0xFFFFu), op >> 16,
+                                 x);
+    return 0;
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+extern "C" double jit_unary_pullback(uint32_t op, double x, double y,
+                                     double seed, double acc) noexcept {
+  try {
+    stanli::ir::unary_pullback((stanli::ir::UnaryOp)(op & 0xFFFFu), op >> 16, x,
+                               y, seed, acc);
+  } catch (...) {
+    acc = std::numeric_limits<double>::quiet_NaN();
+  }
+  return acc;
+}
+extern "C" int32_t jit_binary_value(stanli_jit_frame* frame, uint32_t op,
+                                    double a, double b, double* y) noexcept {
+  try {
+    *y = stanli::ir::binary_value((stanli::ir::BinaryOp)op, a, b);
+    return 0;
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+extern "C" void jit_binary_pullback(uint32_t op, uint32_t law, double a,
+                                    double b, double y, double seed,
+                                    double* adj) noexcept {
+  try {
+    stanli::ir::binary_pullback((stanli::ir::BinaryOp)op, (uint8_t)law, a, b, y,
+                                seed, adj[0], adj[1]);
+  } catch (...) {
+    adj[0] = adj[1] = std::numeric_limits<double>::quiet_NaN();
+  }
+}
+extern "C" int32_t jit_reduce_value(stanli_jit_frame* frame, uint32_t op,
+                                    uint32_t law, uint32_t aux, const double* x,
+                                    int64_t n, double* y) noexcept {
+  try {
+    *y = stanli::ir::reduce_value((stanli::ir::ReduceOp)op, (uint8_t)law, aux,
+                                  x, n);
+    return 0;
+  } catch (...) {
+    return store_error(frame, std::current_exception());
+  }
+}
+extern "C" void jit_reduce_pullback(uint32_t op, const double* x, int64_t n,
+                                    double y, double seed,
+                                    double* adj) noexcept {
+  try {
+    stanli::ir::reduce_pullback((stanli::ir::ReduceOp)op, x, n, y, seed, adj);
+  } catch (...) {
+    for (int64_t k = 0; k < n; ++k)
+      adj[k] = std::numeric_limits<double>::quiet_NaN();
+  }
+}
+
+extern "C" double jit_dot_value(const double* a, const double* b, int64_t n,
+                                uint32_t variant) noexcept {
+  return stanli::ir::dot_value(a, b, n, variant);
+}
+extern "C" void jit_dot_pullback(double* adj, const double* x, int64_t n,
+                                 double seed) noexcept {
+  stanli::ir::dot_pullback(adj, x, n, seed);
+}
+
+// Bulk moves for long values. Each element gets the bits that the
+// interpreter's element-by-element loop gives it; the compiler may
+// vectorize these loops because the ranges do not overlap.
+extern "C" void jit_bulk_zero(double* dst, int64_t n) noexcept {
+  std::memset(dst, 0, static_cast<size_t>(n) * sizeof(double));
+}
+extern "C" void jit_bulk_copy(double* dst, const double* src,
+                              int64_t n) noexcept {
+  std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(double));
+}
+extern "C" void jit_bulk_fill(double* dst, double val, int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) dst[k] = val;
+}
+extern "C" void jit_bulk_add_adj(double* __restrict dst,
+                                 const double* __restrict src,
+                                 int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) dst[k] += src[k];
+}
+// idx[k] as an index into `size` elements when checked_index accepts it;
+// -1 otherwise (generated code then raises checked_index's error).
+inline int64_t bulk_index(double raw, int64_t size) {
+  if (!(raw >= 0.0 && raw < static_cast<double>(size))) return -1;
+  const int64_t i = static_cast<int64_t>(raw);
+  return static_cast<double>(i) == raw ? i : -1;
+}
+extern "C" int64_t jit_bulk_gather(double* __restrict dst,
+                                   const double* __restrict src, int64_t size,
+                                   const double* __restrict idx,
+                                   int64_t n) noexcept {
+  for (int64_t k = 0; k < n; ++k) {
+    const int64_t i = bulk_index(idx[k], size);
+    if (i < 0) return k;
+    dst[k] = src[i];
+  }
+  return n;
+}
+extern "C" int64_t jit_bulk_scatter_add(double* __restrict dst,
+                                        const double* __restrict src,
+                                        int64_t size,
+                                        const double* __restrict idx,
+                                        int64_t n) noexcept {
+  // A run of equal indices adds to a register and stores once, with the
+  // same additions per cell in the same order (as the interpreter's
+  // AdjMode::Scatter).
+  int64_t prev = -1;
+  double acc = 0.0;
+  for (int64_t k = 0; k < n; ++k) {
+    const int64_t i = bulk_index(idx[k], size);
+    if (i < 0) {
+      if (prev >= 0) dst[prev] = acc;
+      return k;
+    }
+    if (i == prev) {
+      acc += src[k];
+    } else {
+      if (prev >= 0) dst[prev] = acc;
+      acc = dst[i] + src[k];
+      prev = i;
+    }
+  }
+  if (prev >= 0) dst[prev] = acc;
+  return n;
+}
+
+template <typename F>
+const void* fn_ptr(F* f) {
+  return reinterpret_cast<const void*>(f);
+}
+
+}  // namespace
+
+// Each callout has its ABI type, and the table and offsets have the sizes
+// that rust/stanli_jit checks (src/tests.rs, abi_layout).
+#define STANLI_JIT_CHECK_FN(fn, type)                            \
+  static_assert(std::is_convertible<decltype(&fn), type>::value, \
+                #fn " does not have the ABI type " #type)
+STANLI_JIT_CHECK_FN(jit_call_kernel, stanli_jit_call_kernel_fn);
+STANLI_JIT_CHECK_FN(jit_tape_grow, stanli_jit_tape_grow_fn);
+STANLI_JIT_CHECK_FN(jit_reject, stanli_jit_message_fn);
+STANLI_JIT_CHECK_FN(jit_print, stanli_jit_message_fn);
+STANLI_JIT_CHECK_FN(jit_div_zero, stanli_jit_div_zero_fn);
+STANLI_JIT_CHECK_FN(jit_index_err, stanli_jit_index_err_fn);
+STANLI_JIT_CHECK_FN(jit_exp, stanli_jit_unary_fn);
+STANLI_JIT_CHECK_FN(jit_pow, stanli_jit_binary_fn);
+STANLI_JIT_CHECK_FN(jit_table_value, stanli_jit_table_value_fn);
+STANLI_JIT_CHECK_FN(jit_table_pullback, stanli_jit_table_pullback_fn);
+STANLI_JIT_CHECK_FN(jit_special_value, stanli_jit_special_value_fn);
+STANLI_JIT_CHECK_FN(jit_special_pullback, stanli_jit_special_pullback_fn);
+STANLI_JIT_CHECK_FN(jit_message_spec, stanli_jit_message_spec_fn);
+STANLI_JIT_CHECK_FN(jit_call_kernel_dyn, stanli_jit_call_kernel_dyn_fn);
+STANLI_JIT_CHECK_FN(jit_check_index, stanli_jit_check_index_fn);
+STANLI_JIT_CHECK_FN(jit_unary_value, stanli_jit_unary_value_fn);
+STANLI_JIT_CHECK_FN(jit_unary_pullback, stanli_jit_unary_pullback_fn);
+STANLI_JIT_CHECK_FN(jit_binary_value, stanli_jit_binary_value_fn);
+STANLI_JIT_CHECK_FN(jit_binary_pullback, stanli_jit_binary_pullback_fn);
+STANLI_JIT_CHECK_FN(jit_reduce_value, stanli_jit_reduce_value_fn);
+STANLI_JIT_CHECK_FN(jit_reduce_pullback, stanli_jit_reduce_pullback_fn);
+STANLI_JIT_CHECK_FN(jit_dot_value, stanli_jit_dot_value_fn);
+STANLI_JIT_CHECK_FN(jit_dot_pullback, stanli_jit_dot_pullback_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_zero, stanli_jit_bulk_zero_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_copy, stanli_jit_bulk_copy_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_fill, stanli_jit_bulk_fill_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_add_adj, stanli_jit_bulk_add_adj_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_gather, stanli_jit_bulk_index_fn);
+STANLI_JIT_CHECK_FN(jit_bulk_scatter_add, stanli_jit_bulk_index_fn);
+#undef STANLI_JIT_CHECK_FN
+static_assert(STANLI_JIT_FN_ACOS == 28 && STANLI_JIT_FN_TABLE_VALUE == 29 &&
+                  STANLI_JIT_FN_MESSAGE_SPEC == 33 &&
+                  STANLI_JIT_FN_CALL_KERNEL_DYN == 34 &&
+                  STANLI_JIT_FN_REDUCE_PULLBACK == 41 &&
+                  STANLI_JIT_FN_DOT_PULLBACK == 43 &&
+                  STANLI_JIT_FN_BULK_ZERO == 44 &&
+                  STANLI_JIT_FN_BULK_ADD_ADJ == 47 &&
+                  STANLI_JIT_FN_BULK_SCATTER_ADD == 49 &&
+                  STANLI_JIT_FN_COUNT == 50,
+              "callout ids changed: update rust/stanli_jit/src/lib.rs fns");
+static_assert(sizeof(stanli_jit_frame_offsets) == 51 * sizeof(uint32_t),
+              "frame offsets changed: update rust/stanli_jit/src/slr1.rs");
+static_assert(offsetof(stanli_jit_frame_offsets, states) == 29 * 4 &&
+                  offsetof(stanli_jit_frame_offsets, module) == 30 * 4 &&
+                  offsetof(stanli_jit_frame_offsets, ctx_state) == 41 * 4 &&
+                  offsetof(stanli_jit_frame_offsets, reserved) == 50 * 4,
+              "frame offset words moved: update rust/stanli_jit/src/slr1.rs");
+static_assert(offsetof(IrFrame, states) % alignof(void*) == 0 &&
+                  offsetof(IrFrame, module) % alignof(void*) == 0 &&
+                  offsetof(KernelCtx, state) % alignof(void*) == 0,
+              "generated code loads these pointers aligned");
+
+extern "C" const void* const* stanli_jit_default_fns() noexcept {
+  static const void* const table[STANLI_JIT_FN_COUNT] = {
+      fn_ptr(&jit_call_kernel),
+      fn_ptr(&jit_tape_grow),
+      fn_ptr(&jit_reject),
+      fn_ptr(&jit_print),
+      fn_ptr(&jit_div_zero),
+      fn_ptr(&jit_index_err),
+      fn_ptr(&jit_exp),
+      fn_ptr(&jit_log),
+      fn_ptr(&jit_log1p),
+      fn_ptr(&jit_expm1),
+      fn_ptr(&jit_sin),
+      fn_ptr(&jit_cos),
+      fn_ptr(&jit_tan),
+      fn_ptr(&jit_sqrt),
+      fn_ptr(&jit_pow),
+      fn_ptr(&jit_lgamma),
+      fn_ptr(&jit_erf),
+      fn_ptr(&jit_erfc),
+      fn_ptr(&jit_floor),
+      fn_ptr(&jit_ceil),
+      fn_ptr(&jit_trunc),
+      fn_ptr(&jit_round),
+      fn_ptr(&jit_fabs),
+      fn_ptr(&jit_tanh),
+      fn_ptr(&jit_sinh),
+      fn_ptr(&jit_cosh),
+      fn_ptr(&jit_atan),
+      fn_ptr(&jit_asin),
+      fn_ptr(&jit_acos),
+      fn_ptr(&jit_table_value),
+      fn_ptr(&jit_table_pullback),
+      fn_ptr(&jit_special_value),
+      fn_ptr(&jit_special_pullback),
+      fn_ptr(&jit_message_spec),
+      fn_ptr(&jit_call_kernel_dyn),
+      fn_ptr(&jit_check_index),
+      fn_ptr(&jit_unary_value),
+      fn_ptr(&jit_unary_pullback),
+      fn_ptr(&jit_binary_value),
+      fn_ptr(&jit_binary_pullback),
+      fn_ptr(&jit_reduce_value),
+      fn_ptr(&jit_reduce_pullback),
+      fn_ptr(&jit_dot_value),
+      fn_ptr(&jit_dot_pullback),
+      fn_ptr(&jit_bulk_zero),
+      fn_ptr(&jit_bulk_copy),
+      fn_ptr(&jit_bulk_fill),
+      fn_ptr(&jit_bulk_add_adj),
+      fn_ptr(&jit_bulk_gather),
+      fn_ptr(&jit_bulk_scatter_add)};
+  return table;
+}

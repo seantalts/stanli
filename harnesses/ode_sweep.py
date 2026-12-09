@@ -188,10 +188,9 @@ def output_line(stdout, prefix):
 
 
 def compare_legacy_write_array(exe, check, stan, data):
-    """Force the interpreter and compare every output column at three points."""
+    """Compare every output column at three points."""
     worst, n_cmp = 0.0, 0
     env = os.environ.copy()
-    env["STANLI_WA_FORCE_INTERP"] = "1"
     for point in range(3):
         ref = run([exe, data, point])
         got = run([check, stan, data, "--point", point, "--wa-values"],

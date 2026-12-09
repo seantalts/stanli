@@ -1,5 +1,5 @@
 // neg_binomial_2_lpmf / multi_normal_lpdf as value-returning densities in a
-// runtime-control region -- WaInterp only.
+// runtime-control region, lowered as a StanLIR region.
 data {
   int<lower=1> K;
   array[2] int<lower=0> counts;

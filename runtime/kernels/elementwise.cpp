@@ -1,7 +1,7 @@
 // Native elementwise / structural ops with hand-written vjps.
 #include "add_n_fold.hpp"
 #include <stanli/extrema_grouping.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
 
@@ -35,7 +35,7 @@ void add_n_bwd(KernelCtx& ctx) {
 
 // OP_MATVEC: out = X * beta, X data laid out COLUMN-major (Stan/Eigen
 // convention), idata = {rows, cols}. X as a parameter is out of scope.
-// Inside a retained loop the output may carry a live row count below the
+// With dynamic lengths the output may carry a live row count below the
 // capacity in idata, with X's live entries packed at the front.
 void matvec_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.dyn_lengths ? ctx.out.len : ctx.idata[0];
@@ -98,8 +98,8 @@ void segment_sum_bwd(KernelCtx& ctx) {
 // the same ascending scalar order even for a contiguous named vector.
 // Bit 2 carries a known nonzero phase for a contiguous direct view.
 // Eigen's redux normally chooses its packet boundary from the input address.
-// Graph slots share one arena, so that would make the arithmetic grouping
-// depend on every slot laid out before this one.  The explicit same-type
+// Values share one arena, so that would make the arithmetic grouping
+// depend on every value laid out before this one.  The explicit same-type
 // CwiseUnary expression has no DirectAccessBit but retains packet access:
 // first_default_aligned is consequently lane zero, matching the Eigen value
 // CmdStan passes to stan::math::prod without allocating a copy here.
@@ -139,6 +139,41 @@ void prod_vec_bwd_fallback(KernelCtx& ctx) {
     ctx.in_adj[0].data[i] += input(i).adj();
 }
 
+// The products of prod_vec_bwd below without its checks, when no check can
+// fail: every |x| lies in [2^-K, 2^K] with K = 900 / n and |dout| in
+// [2^-64, 2^64], so each prefix, suffix and partial is a product of at most
+// n factors and stays a finite normal far from either limit. The products
+// are formed in the same order as below, so the adjoints are the same bits.
+// NaN fails both comparisons. Returns whether it added the adjoints.
+bool prod_vec_bwd_in_range(const double* x, int64_t n, double dout,
+                           double* adj) {
+  constexpr int64_t kMax = 128;
+  if (n > kMax) return false;
+  const double ad = std::fabs(dout);
+  if (!(ad >= 0x1p-64 && ad <= 0x1p64)) return false;
+  const double hi = std::ldexp(1.0, static_cast<int>(900 / n));
+  const double lo = 1.0 / hi;
+  bool ok = true;
+  for (int64_t i = 0; i < n; ++i) {
+    const double a = std::fabs(x[i]);
+    ok &= (a >= lo) & (a <= hi);
+  }
+  if (!ok) return false;
+  double pre[kMax];
+  double p = 1.0;
+  for (int64_t i = 0; i < n; ++i) {
+    pre[i] = p;
+    p *= x[i];
+  }
+  double s = dout;
+  for (int64_t i = n; i-- > 0;) {
+    pre[i] *= s;
+    s *= x[i];
+  }
+  for (int64_t i = 0; i < n; ++i) adj[i] += pre[i];
+  return true;
+}
+
 void prod_vec_bwd(KernelCtx& ctx) {
   double* adj = ctx.in_adj[0].data;
   if (!adj) return;
@@ -150,6 +185,7 @@ void prod_vec_bwd(KernelCtx& ctx) {
     return;
   }
   const double* x = ctx.in[0].data;
+  if (prod_vec_bwd_in_range(x, n, dout, adj)) return;
   constexpr double kMinNormal = std::numeric_limits<double>::min();
   if (!std::isfinite(dout) || (dout != 0.0 && std::fabs(dout) < kMinNormal)) {
     prod_vec_bwd_fallback(ctx);
@@ -419,8 +455,8 @@ void gather_fwd(KernelCtx& ctx) {
     ctx.out.data[k] = ctx.in[0].data[ctx.idata[k]];
 }
 // A source element that receives many adjoints, as theta does in
-// log(theta[doc[n], k]) once reroll merges the loop over n, needs a
-// compensated sum.
+// log(theta[doc[n], k]) once the loop over n becomes one vector gather, needs
+// a compensated sum.
 STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   double* in_adj = ctx.in_adj[0].data;

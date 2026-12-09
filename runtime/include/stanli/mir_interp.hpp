@@ -6,8 +6,8 @@
 // concrete values before any op is emitted) and on data-only conditions,
 // size expressions and admission probes inside log_prob. The solver kernels
 // (ODE, DAE, algebra solver, quadrature) run it on `double` and on `var` to
-// evaluate a callback at whatever points the solver picks, when ode_prog
-// could not compile the body (see ode_prog.cpp for the fast path). The
+// evaluate a callback at whatever points the solver picks, when the StanLIR
+// lowerer could not compile the body (callback_compile.cpp). The
 // interpreted write_array, standalone Stan functions, and constrained
 // initialization use it too. One interpreter means one definition of
 // indexing, broadcasting, statement semantics, and the function vocabulary;
@@ -35,7 +35,8 @@
 #include <stanli/assign_size.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/program.hpp>
+#include <stanli/int_arith.hpp>
+#include <stanli/kernel_call.hpp>
 #include <stanli/structured_check.hpp>
 
 #include <stan/math.hpp>
@@ -861,13 +862,21 @@ class MirInterp {
 
   FunctionArgumentShape function_argument_shape(const mir::Expr& source,
                                                 const Value& value) const {
+    return function_argument_shape(source, value.is_int, value.dims,
+                                   static_cast<int64_t>(value.r.size()));
+  }
+  // The same shape from the facts it depends on, so that a caller can
+  // describe a named value without copying its storage.
+  FunctionArgumentShape function_argument_shape(
+      const mir::Expr& source, bool is_int, const std::vector<int64_t>& dims,
+      int64_t storage) const {
     const FunctionArgumentKind kind =
-        source.unsized.leaf == mir::UnsizedLeaf::Int || value.is_int
+        source.unsized.leaf == mir::UnsizedLeaf::Int || is_int
             ? FunctionArgumentKind::Integer
             : FunctionArgumentKind::Real;
     FunctionContainerKind container = FunctionContainerKind::Scalar;
     FunctionContainerKind leaf = FunctionContainerKind::Scalar;
-    std::vector<int64_t> dimensions = value.dims;
+    std::vector<int64_t> dimensions = dims;
     if (source.unsized.depth != 0) {
       container = FunctionContainerKind::Array;
       if (source.unsized.leaf == mir::UnsizedLeaf::Vector)
@@ -891,19 +900,19 @@ class MirInterp {
       else if (mir::is_unsized(source, mir::UnsizedLeaf::RowVector))
         container = FunctionContainerKind::RowVector;
       else if (mir::is_unsized(source, mir::UnsizedLeaf::Matrix) ||
-               value.dims.size() == 2)
+               dims.size() == 2)
         container = FunctionContainerKind::Matrix;
       else
-        container = value.dims.empty() && value.r.size() == 1
+        container = dims.empty() && storage == 1
                         ? FunctionContainerKind::Scalar
                         : FunctionContainerKind::Vector;
       if (container == FunctionContainerKind::Matrix && dimensions.size() != 2)
-        dimensions = value.dims;
+        dimensions = dims;
       if (container == FunctionContainerKind::Vector && dimensions.empty())
-        dimensions = {static_cast<int64_t>(value.r.size())};
+        dimensions = {storage};
     }
     return make_function_shape(kind, container, leaf, std::move(dimensions),
-                               static_cast<int64_t>(value.r.size()));
+                               storage);
   }
 
   // Invoke a probability function through its registered policy. Most use
@@ -946,7 +955,7 @@ class MirInterp {
         plan_arguments.push_back(std::move(argument));
       }
     } catch (const std::exception& error) {
-      fail(e.name + ": " + error.what(), e.raw);
+      fail_builtin(e.name, error, e.raw);
     }
     DensityCallPlan plan;
     try {
@@ -1124,7 +1133,7 @@ class MirInterp {
                                  std::vector<int> idata,
                                  std::vector<std::vector<T>> inputs,
                                  int64_t out_len) {
-    Program::Call call;
+    KernelCall call;
     call.opcode = opcode;
     call.variant = variant;
     call.input_adjoint_mask = adjoint_mask;
@@ -1256,7 +1265,7 @@ class MirInterp {
       // index): exactly the rejection CmdStan throws, so pass it through.
       throw;
     } catch (const std::invalid_argument& error) {
-      fail(e.name + ": " + error.what(), e.raw);
+      fail_builtin(e.name, error, e.raw);
     }
     Value o;
     o.dims = built.dimensions;
@@ -1323,7 +1332,7 @@ class MirInterp {
           spec, function_argument_shape(e.args[0], a),
           function_argument_shape(e.args[spec.arity == 2 ? 1 : 0], b));
     } catch (const std::invalid_argument& error) {
-      fail(e.name + ": " + error.what(), e.raw);
+      fail_builtin(e.name, error, e.raw);
     }
     uint8_t activity = 0;
     if constexpr (!std::is_same_v<T, double>) {
@@ -1364,7 +1373,7 @@ class MirInterp {
         shapes.push_back(function_argument_shape(e.args[k], values[k]));
       map = builtin_matrix_map(spec, shapes);
     } catch (const std::invalid_argument& error) {
-      fail(e.name + ": " + error.what(), e.raw);
+      fail_builtin(e.name, error, e.raw);
     }
     uint8_t activity = 0;
     bool active = false;
@@ -1679,6 +1688,15 @@ class MirInterp {
     if (dynamic_cast<const StanMathError*>(&error))
       reject(MessageError::InvalidArgument,
              builtin_error_message(function, error), raw);
+    // A Stan Math check (check_size_match, ...) that the resolver ran
+    // names the function itself ("append_col: rows of A ...",
+    // "to_matrix(matrix): ..."): CmdStan raises it as is when the
+    // statement runs, as the compiled program does.
+    const std::string what = error.what();
+    if (what.size() > function.size() &&
+        what.compare(0, function.size(), function) == 0 &&
+        (what[function.size()] == ':' || what[function.size()] == '('))
+      reject(MessageError::InvalidArgument, what, raw);
     fail(builtin_error_message(function, error), raw);
   }
 
@@ -2089,7 +2107,7 @@ class MirInterp {
   // unit_vector_constrain as Stan Math's var overload computes it, which
   // unlike the double one does not check the norm, for a double evaluation
   // that stands in for CmdStan's var one (set_model_types).
-  static void unchecked_unit_vector(const Program::Transform& tr, T* reg) {
+  static void unchecked_unit_vector(const TransformCall& tr, T* reg) {
     using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
     T lp = 0.0;
     for (int b = 0; b < tr.batch; ++b) {
@@ -2856,7 +2874,7 @@ class MirInterp {
           e.args[0].unsized.leaf == mir::UnsizedLeaf::Matrix;
       if (a.dims.size() < outer_rank + (input_matrix ? 2u : 1u))
         fail(e.name + ": incomplete input dimensions", e.raw);
-      Program::Transform tr;
+      TransformCall tr;
       tr.kind = transform.kind;
       tr.direction = transform.direction;
       tr.n_in = 1;
@@ -2886,7 +2904,7 @@ class MirInterp {
       reg.resize(reg.size() + (size_t)tr.out_len);
       tr.jac = (int32_t)reg.size();
       reg.emplace_back(T(0));
-      run_program_transform(tr, reg.data());
+      run_transform_call(tr, reg.data());
       o.r.assign(reg.begin() + tr.out, reg.begin() + tr.out + tr.out_len);
       if (outer_rank > 0)
         o.r = serialized_container_order(o.r, o.dims, outer_rank);
@@ -2897,7 +2915,7 @@ class MirInterp {
       std::vector<Value> a;
       a.reserve(e.args.size());
       for (const mir::Expr& arg : e.args) a.push_back(eval(arg));
-      Program::Transform tr;
+      TransformCall tr;
       tr.kind = transform.kind;
       tr.direction = transform.direction;
       tr.n_in = transform.structured ? 1 : (int8_t)transform.arity;
@@ -2996,7 +3014,7 @@ class MirInterp {
           autodiff(e.args[0]))
         unchecked_unit_vector(tr, reg.data());
       else
-        run_program_transform(tr, reg.data());
+        run_transform_call(tr, reg.data());
       if (transform.direction == TransformDirection::Jacobian &&
           jacobian_sink_ != nullptr)
         *jacobian_sink_ += reg[(size_t)tr.jac];
@@ -3171,7 +3189,7 @@ class MirInterp {
                                   indexes, SliceStorageOrder::FirstIndexFast);
         }
       } catch (const std::invalid_argument& error) {
-        fail(e.name + ": " + error.what(), e.raw);
+        fail_builtin(e.name, error, e.raw);
       }
       const bool integer = a.is_int &&
                            map.result.value == FunctionArgumentKind::Integer &&
@@ -3519,22 +3537,26 @@ class MirInterp {
                 ? shaped_builtin_spec(e.name == "FnLength" ? "size" : e.name, 1,
                                       BuiltinShapePolicy::ShapeQuery)
                 : nullptr) {
-      Value a = eval(e.args[0]);
-      if (a.is_int && a.r.size() != a.i.size()) {
-        // Integer values may carry only the int mirror; the shape helper
-        // reads storage off the real side.
-        a.r.clear();
-        a.r.reserve(a.i.size());
-        for (int value : a.i) a.r.push_back(T((double)value));
-      }
-      if (a.dims.empty() && e.args[0].unsized.depth != 0)
-        a.dims = {static_cast<int64_t>(a.r.size())};
+      // A shape query reads only the extents of its argument. Read a named
+      // value in place: a copy costs O(size) per query, and a loop whose
+      // bound is size(x) re-evaluates that bound on every iteration.
+      const Value* named =
+          e.args[0].kind == mir::Expr::Var ? lookup(e.args[0].name) : nullptr;
+      Value owned;
+      if (named == nullptr) owned = eval(e.args[0]);
+      const Value& a = named != nullptr ? *named : owned;
+      // Integer values may carry only the int mirror.
+      const int64_t storage = static_cast<int64_t>(
+          a.is_int && a.r.size() != a.i.size() ? a.i.size() : a.r.size());
+      std::vector<int64_t> dims = a.dims;
+      if (dims.empty() && e.args[0].unsized.depth != 0) dims = {storage};
       std::vector<int64_t> answer;
       try {
-        answer =
-            builtin_shape_query(*query, function_argument_shape(e.args[0], a));
+        answer = builtin_shape_query(
+            *query,
+            function_argument_shape(e.args[0], a.is_int, dims, storage));
       } catch (const std::invalid_argument& error) {
-        fail(e.name + ": " + error.what(), e.raw);
+        fail_builtin(e.name, error, e.raw);
       }
       r.is_int = true;
       if (query->shape_query == BuiltinShapeQueryKind::Dims)

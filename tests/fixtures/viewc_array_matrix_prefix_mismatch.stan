@@ -8,4 +8,4 @@ model {
 }
 
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: COMPILE_FAIL assignment logical view mismatch for a
+// STANLI-LIT-EXPECT: EVAL_FAIL matrix[omni] assign rows: assigning variable a (2) and right hand side rows (3) must match in size

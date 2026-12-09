@@ -1,0 +1,104 @@
+// Deterministic parallel loops over a fixed partition (StanLIR milestone 4,
+// part 2).
+//
+// A parallel reduction gives the same bits on every run only if three
+// things do not depend on how many threads run it or on which thread runs
+// which chunk:
+//
+// 1. the partition. parfor_partition cuts [0, n) from n, the grain and a
+//    fixed cap alone. The thread count is not an input;
+// 2. the order of the reduction. Each chunk writes its own partial result,
+//    and parfor_sum adds the partials in one fixed pairwise order;
+// 3. the error that the caller sees. When chunks throw, parfor rethrows the
+//    exception of the chunk with the lowest index, whichever finished first.
+//
+// Each chunk also runs under one BLAS policy on every thread
+// (ParallelChainsScope::kUnknownParallelism, which keeps Accelerate
+// single-threaded), so that a chunk computes the same bits on the calling
+// thread and on a worker.
+//
+// Threads claim chunks dynamically, which balances uneven chunks. Only the
+// assignment of chunks to threads varies from run to run, and by 1-3 above
+// the result does not depend on it.
+//
+// A ParForTeam owns its worker threads. Workers spin for a short time after
+// a run before they sleep, because a gradient evaluation dispatches a
+// forward and a reverse run within microseconds of each other, and waking a
+// sleeping thread costs tens of microseconds on macOS. The caller runs
+// chunks too, and it waits only for the chunks, not for every worker to
+// wake: a worker that wakes after the last chunk is claimed does nothing.
+#ifndef STANLI_STANLIR_PARFOR_HPP
+#define STANLI_STANLIR_PARFOR_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace stanli::ir {
+
+// At most this many chunks for a partition whose chunk count Stan leaves to
+// the implementation (reduce_sum, not reduce_sum_static), unless chunks
+// would then exceed kParForMaxChunkLen. It gives 4 chunks per thread at 8
+// threads per chain, enough to balance uneven chunks, while the cost of
+// preparing each chunk (about 0.5 ms) stays small.
+inline constexpr int64_t kParForMaxChunks = 32;
+
+// At most this many elements per chunk. A kernel that calls Stan Math
+// allocates its temporaries on every evaluation, one double per element of
+// its chunk. macOS's allocator serves blocks of up to 32 KiB (4096 doubles)
+// from per-thread size classes, but larger blocks take one process-wide
+// lock: with 16 threads, an allocation and a free of 33 KiB took 25 us
+// against 3 us at 32 KiB, and 4 chains of normal_id_glm over 10^5 rows ran
+// no faster with 4 threads each than with 1 until chunks had 4096 rows.
+inline constexpr int64_t kParForMaxChunkLen = 4096;
+
+// Chunk p of n elements covers [begin(p), end(p)). Chunk sizes differ by at
+// most one element.
+struct ParForPartition {
+  int64_t n = 0;
+  int64_t chunks = 1;
+  int64_t begin(int64_t p) const { return n * p / chunks; }
+  int64_t end(int64_t p) const { return n * (p + 1) / chunks; }
+};
+
+// ceil(n / grain) chunks, but at most max_chunks, except that no chunk is
+// longer than max_len; and at least one chunk. That is
+// max(ceil(n / max_len), min(ceil(n / grain), max_chunks)). Depends on
+// nothing else. Throws std::invalid_argument for a negative n or for a
+// grain, max_chunks or max_len below 1.
+ParForPartition parfor_partition(int64_t n, int64_t grain,
+                                 int64_t max_chunks = kParForMaxChunks,
+                                 int64_t max_len = kParForMaxChunkLen);
+
+// A team of threads - 1 workers plus the calling thread.
+class ParForTeam {
+ public:
+  explicit ParForTeam(int threads);
+  ~ParForTeam();
+  ParForTeam(const ParForTeam&) = delete;
+  ParForTeam& operator=(const ParForTeam&) = delete;
+  int threads() const;
+  // Runs work(state, i) exactly once for every i in [0, count), on the
+  // calling thread and the workers. Returns when every chunk has finished.
+  // If chunks throw, the other chunks still run, and run() then rethrows
+  // the exception of the lowest such i. A team runs one call at a time:
+  // reentry, from a chunk or from another thread, throws std::logic_error.
+  void run(size_t count, void* state, void (*work)(void*, size_t));
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// run() on `team`, or on the calling thread alone in index order when
+// `team` is null. Both select the same exception: the serial loop stops at
+// the first chunk that throws, which has the lowest index.
+void parfor(ParForTeam* team, size_t count, void* state,
+            void (*work)(void*, size_t));
+
+// The partials summed in one fixed pairwise order (pairwise_sum).
+double parfor_sum(const double* partial, size_t count);
+
+}  // namespace stanli::ir
+
+#endif

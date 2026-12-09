@@ -38,7 +38,7 @@ void record_interpreter_event(const std::string& phase, const char* event);
 bool execution_trace_active();
 bool execution_reporting_enabled();
 void report_execution_function(const std::string& name, bool compiled,
-                               const std::string& refusal, int registers);
+                               const std::string& refusal, int64_t values);
 
 // Inspect only the final selected model, before its graphs are moved into
 // Executors. This does not execute/probe the model, predict dynamic paths, or
@@ -50,7 +50,6 @@ std::string execution_trace_report(const ExecutionTrace& trace);
 // Optional host-selection event through the existing diagnostic sink. No
 // environment lookup is added to evaluation/gradient loops.
 void report_execution_host(const char* host, const CompiledModel& cm,
-                           bool interpreter, bool bound_graph,
-                           const char* neither, const std::string& reason);
+                           bool compiled, const char* neither);
 }  // namespace stanli
 #endif

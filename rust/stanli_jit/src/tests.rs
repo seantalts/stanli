@@ -1,0 +1,2066 @@
+//! Differential tests of the lowering's loop optimizations.
+//!
+//! Opt level 0 lowers loops plainly: no peeled last iteration, no deferred
+//! Select arms and no loop copies chosen by constant checks. The runtime's
+//! conformance suite checks that lowering against the interpreter. These
+//! tests run the same modules at opt levels 0 and 2 and require the whole
+//! frame (values, adjoints, lp, tape and errors) to match bit for bit.
+
+use crate::slr1::{
+    op, FrameOffsets, ABI_VERSION, FRAME_OFFSET_WORDS, NONE, SLR1_MAGIC, SLR1_VERSION,
+};
+use crate::{fns, Code, Exec, Options};
+use std::mem::offset_of;
+
+// UnaryOp, BinaryOp, CmpOp and AdjMode values (stanlir.hpp).
+const U_NEG: u16 = 0;
+const U_EXP: u16 = 1;
+const U_LOG1P: u16 = 3;
+const U_INV: u16 = 24;
+const B_ADD: u16 = 0;
+const B_SUB: u16 = 1;
+const B_MUL: u16 = 2;
+const B_IADD: u16 = 9;
+const B_ISUB: u16 = 10;
+const B_IMUL: u16 = 11;
+const C_GT: u16 = 2;
+const A_WHOLE: u16 = 0;
+const A_INDEX: u16 = 2;
+
+// ---- SLR1 writer -----------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct OpRec {
+    kind: u16,
+    sub: u16,
+    law: u8,
+    n_in: u16,
+    n_out: u16,
+    n_regions: u16,
+    first_in: u32,
+    first_out: u32,
+    first_region: u32,
+    aux: u32,
+}
+
+struct FnRec {
+    body: u32,
+    /// Function::results.
+    results: Vec<u32>,
+    n_adj: i64,
+    cells: Vec<i64>,
+    val_to_cell: Vec<u32>,
+}
+
+#[derive(Default)]
+struct Builder {
+    /// (rank, len, val_offset) per value.
+    types: Vec<(u8, i32, i64)>,
+    n_vals: i64,
+    ops: Vec<OpRec>,
+    operands: Vec<u32>,
+    regions: Vec<(Vec<u32>, Vec<u32>)>,
+    functions: Vec<FnRec>,
+    pool: Vec<f64>,
+    /// (opcode, n_in, stateful, adjoint_mask, dyn_lengths, dyn_extent_in,
+    /// dyn_capacity) per kernel site.
+    sites: Vec<SiteRec>,
+    messages: Vec<Vec<u8>>,
+    entries: [u32; 4],
+    /// The region that new ops go to.
+    cur: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SiteRec {
+    stateful: bool,
+    adjoint_mask: u8,
+    dyn_lengths: u8,
+    dyn_extent_in: i8,
+    dyn_capacity: i64,
+}
+
+impl Builder {
+    fn new() -> Builder {
+        Builder {
+            entries: [NONE; 4],
+            ..Default::default()
+        }
+    }
+    fn value(&mut self, len: i32, rank: u8) -> u32 {
+        self.types.push((rank, len, self.n_vals));
+        self.n_vals += len as i64;
+        (self.types.len() - 1) as u32
+    }
+    fn scalar(&mut self) -> u32 {
+        self.value(1, 0)
+    }
+    fn vec(&mut self, len: i32) -> u32 {
+        self.value(len, 1)
+    }
+    fn region(&mut self, args: Vec<u32>) -> u32 {
+        self.regions.push((args, Vec::new()));
+        (self.regions.len() - 1) as u32
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &mut self,
+        kind: u16,
+        sub: u16,
+        law: u8,
+        ins: &[u32],
+        outs: &[u32],
+        first_region: u32,
+        n_regions: u16,
+        aux: u32,
+    ) {
+        let first_in = self.operands.len() as u32;
+        self.operands.extend_from_slice(ins);
+        let first_out = self.operands.len() as u32;
+        self.operands.extend_from_slice(outs);
+        self.ops.push(OpRec {
+            kind,
+            sub,
+            law,
+            n_in: ins.len() as u16,
+            n_out: outs.len() as u16,
+            n_regions,
+            first_in,
+            first_out,
+            first_region,
+            aux,
+        });
+        let oi = (self.ops.len() - 1) as u32;
+        let r = *self.cur.last().unwrap();
+        self.regions[r as usize].1.push(oi);
+    }
+    fn emit1(&mut self, kind: u16, sub: u16, ins: &[u32], len: i32) -> u32 {
+        let y = if len == 1 {
+            self.scalar()
+        } else {
+            self.vec(len)
+        };
+        self.emit(kind, sub, 0, ins, &[y], 0, 0, 0);
+        y
+    }
+    fn begin_function(&mut self) -> u32 {
+        let body = self.region(Vec::new());
+        self.cur = vec![body];
+        self.functions.push(FnRec {
+            body,
+            results: Vec::new(),
+            n_adj: 0,
+            cells: Vec::new(),
+            val_to_cell: Vec::new(),
+        });
+        (self.functions.len() - 1) as u32
+    }
+    /// Gives each of `vs` an adjoint cell in function `f`.
+    fn cells(&mut self, f: u32, vs: &[u32]) {
+        let fr = &mut self.functions[f as usize];
+        for &v in vs {
+            let len = self.types[v as usize].1 as i64;
+            if fr.val_to_cell.len() <= v as usize {
+                fr.val_to_cell.resize(v as usize + 1, NONE);
+            }
+            fr.val_to_cell[v as usize] = fr.cells.len() as u32;
+            fr.cells.push(fr.n_adj);
+            fr.n_adj += len;
+        }
+    }
+    fn konst(&mut self, x: f64) -> u32 {
+        self.pool.push(x);
+        let y = self.scalar();
+        let at = (self.pool.len() - 1) as u32;
+        self.emit(op::CONST, 0, 0, &[], &[y], 0, 0, at);
+        y
+    }
+    /// A Const vector of `xs`, appended to the pool.
+    fn konst_vec(&mut self, xs: &[f64]) -> u32 {
+        let at = self.pool.len() as u32;
+        self.pool.extend_from_slice(xs);
+        let y = self.vec(xs.len() as i32);
+        self.emit(op::CONST, 0, 0, &[], &[y], 0, 0, at);
+        y
+    }
+    /// A new value of `v`'s type in `v`'s slots, as version coalescing
+    /// gives an Insert's result.
+    fn same_slots(&mut self, v: u32) -> u32 {
+        let t = self.types[v as usize];
+        self.types.push(t);
+        (self.types.len() - 1) as u32
+    }
+    fn arg(&mut self, len: i32, at: u32) -> u32 {
+        let y = self.vec(len);
+        self.emit(op::ARG, 0, 0, &[], &[y], 0, 0, at);
+        y
+    }
+    fn unary(&mut self, sub: u16, x: u32) -> u32 {
+        self.emit1(op::UNARY, sub, &[x], 1)
+    }
+    fn binary(&mut self, sub: u16, a: u32, b: u32) -> u32 {
+        self.emit1(op::BINARY, sub, &[a, b], 1)
+    }
+    fn cmp(&mut self, sub: u16, a: u32, b: u32) -> u32 {
+        self.emit1(op::CMP, sub, &[a, b], 1)
+    }
+    fn select(&mut self, c: u32, a: u32, b: u32) -> u32 {
+        self.emit1(op::SELECT, 0, &[c, a, b], 1)
+    }
+    fn extract(&mut self, x: u32, i: u32) -> u32 {
+        self.emit1(op::EXTRACT, 0, &[x, i], 1)
+    }
+    fn target_add(&mut self, x: u32) {
+        self.emit(op::TARGET_ADD, 0, 0, &[x], &[], 0, 0, 0);
+    }
+    fn push(&mut self, x: u32) {
+        self.emit(op::TAPE_PUSH_F64, 0, 0, &[x], &[], 0, 0, 0);
+    }
+    fn pop(&mut self) -> u32 {
+        let y = self.scalar();
+        self.emit(op::TAPE_POP_F64, 0, 0, &[], &[y], 0, 0, 0);
+        y
+    }
+    fn adj(&mut self, mode: u16, ins: &[u32]) {
+        self.emit(op::ADJ_ACCUM, mode, 0, ins, &[], 0, 0, 0);
+    }
+    fn yield_(&mut self, vs: &[u32]) {
+        self.emit(op::YIELD, 0, 0, vs, &[], 0, 0, 0);
+    }
+    /// for (iv = lo; iv <= hi; ++iv), carrying `init`; returns the outputs.
+    fn for_loop(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        init: &[u32],
+        body: impl FnOnce(&mut Builder, u32, &[u32]) -> Vec<u32>,
+    ) -> Vec<u32> {
+        let iv = self.scalar();
+        let carried: Vec<u32> = init.iter().map(|_| self.scalar()).collect();
+        let mut args = vec![iv];
+        args.extend(&carried);
+        let r = self.region(args);
+        self.cur.push(r);
+        let ys = body(self, iv, &carried);
+        self.yield_(&ys);
+        self.cur.pop();
+        let outs: Vec<u32> = init.iter().map(|_| self.scalar()).collect();
+        let mut ins = vec![lo, hi];
+        ins.extend(init);
+        self.emit(op::FOR, 0, 0, &ins, &outs, r, 1, 0);
+        outs
+    }
+    fn if_else(
+        &mut self,
+        c: u32,
+        n_out: usize,
+        then: impl FnOnce(&mut Builder) -> Vec<u32>,
+        els: impl FnOnce(&mut Builder) -> Vec<u32>,
+    ) -> Vec<u32> {
+        let rt = self.region(Vec::new());
+        let re = self.region(Vec::new());
+        assert_eq!(re, rt + 1);
+        self.cur.push(rt);
+        let ys = then(self);
+        self.yield_(&ys);
+        self.cur.pop();
+        self.cur.push(re);
+        let ys = els(self);
+        self.yield_(&ys);
+        self.cur.pop();
+        let outs: Vec<u32> = (0..n_out).map(|_| self.scalar()).collect();
+        self.emit(op::IF, 0, 0, &[c], &outs, rt, 2, 0);
+        outs
+    }
+
+    fn serialize(&self, off: &FrameOffsets) -> Vec<u8> {
+        let mut w: Vec<u8> = Vec::new();
+        let u8_ = |w: &mut Vec<u8>, x: u8| w.push(x);
+        let u16_ = |w: &mut Vec<u8>, x: u16| w.extend_from_slice(&x.to_le_bytes());
+        let u32_ = |w: &mut Vec<u8>, x: u32| w.extend_from_slice(&x.to_le_bytes());
+        let i64_ = |w: &mut Vec<u8>, x: i64| w.extend_from_slice(&x.to_le_bytes());
+        u32_(&mut w, SLR1_MAGIC);
+        u32_(&mut w, SLR1_VERSION);
+        u32_(&mut w, ABI_VERSION);
+        u32_(&mut w, 4);
+        for e in self.entries {
+            u32_(&mut w, e);
+        }
+        u32_(&mut w, FRAME_OFFSET_WORDS as u32);
+        // SAFETY: FrameOffsets is repr(C) and made of exactly 51 u32s.
+        let words: [u32; FRAME_OFFSET_WORDS] = unsafe { std::mem::transmute(*off) };
+        for x in words {
+            u32_(&mut w, x);
+        }
+        u32_(&mut w, self.types.len() as u32);
+        for &(rank, len, at) in &self.types {
+            for x in [0, rank, 0, 0, 0] {
+                u8_(&mut w, x);
+            }
+            let dims = [if rank == 0 { 0 } else { len }, 0, 0, 0];
+            for d in dims {
+                u32_(&mut w, d as u32);
+            }
+            i64_(&mut w, at);
+        }
+        i64_(&mut w, self.n_vals);
+        u32_(&mut w, self.ops.len() as u32);
+        for o in &self.ops {
+            u16_(&mut w, o.kind);
+            u16_(&mut w, o.sub);
+            u8_(&mut w, o.law);
+            u8_(&mut w, 0);
+            u16_(&mut w, o.n_in);
+            u16_(&mut w, o.n_out);
+            u16_(&mut w, o.n_regions);
+            for x in [o.first_in, o.first_out, o.first_region, o.aux] {
+                u32_(&mut w, x);
+            }
+        }
+        u32_(&mut w, self.operands.len() as u32);
+        for &x in &self.operands {
+            u32_(&mut w, x);
+        }
+        u32_(&mut w, self.regions.len() as u32);
+        for (args, ops) in &self.regions {
+            u32_(&mut w, args.len() as u32);
+            for &a in args {
+                u32_(&mut w, a);
+            }
+            u32_(&mut w, ops.len() as u32);
+            for &o in ops {
+                u32_(&mut w, o);
+            }
+        }
+        u32_(&mut w, self.functions.len() as u32);
+        for f in &self.functions {
+            u32_(&mut w, f.body);
+            u8_(&mut w, 0);
+            u8_(&mut w, 0);
+            u32_(&mut w, 0); // params
+            u32_(&mut w, f.results.len() as u32);
+            for &r in &f.results {
+                u32_(&mut w, r);
+            }
+            i64_(&mut w, f.n_adj);
+            u32_(&mut w, f.cells.len() as u32);
+            for &c in &f.cells {
+                i64_(&mut w, c);
+            }
+            u32_(&mut w, f.val_to_cell.len() as u32);
+            for &c in &f.val_to_cell {
+                u32_(&mut w, c);
+            }
+        }
+        u32_(&mut w, self.pool.len() as u32);
+        for &x in &self.pool {
+            i64_(&mut w, x.to_bits() as i64);
+        }
+        u32_(&mut w, self.sites.len() as u32);
+        for st in &self.sites {
+            u16_(&mut w, 1); // opcode
+            for x in [0, 0, 6, 1, st.stateful as u8, 1, 0x3F, 3, st.adjoint_mask] {
+                u8_(&mut w, x);
+            }
+            u8_(&mut w, st.dyn_lengths);
+            u8_(&mut w, st.dyn_extent_in as u8);
+            i64_(&mut w, st.dyn_capacity);
+            i64_(&mut w, 0); // scratch_len
+            u32_(&mut w, 0); // idata
+        }
+        u32_(&mut w, self.messages.len() as u32);
+        for m in &self.messages {
+            u32_(&mut w, m.len() as u32);
+            w.extend_from_slice(m);
+        }
+        for _ in &self.messages {
+            u8_(&mut w, 0); // error class
+            u32_(&mut w, 0); // chunks
+            u32_(&mut w, 0); // shapes
+            u8_(&mut w, 0); // tuple
+        }
+        w
+    }
+}
+
+// ---- frame and callouts ----------------------------------------------------
+
+#[repr(C)]
+#[derive(Default)]
+struct Frame {
+    vals: usize,
+    n_vals: i64,
+    adj: usize,
+    n_adj: i64,
+    data: usize,
+    pool: usize,
+    tape_f64: usize,
+    f64_top: i64,
+    f64_cap: i64,
+    f64_cursor: i64,
+    tape_bits: usize,
+    bit_top: i64,
+    bit_cap: i64,
+    bit_cursor: i64,
+    tape_trips: usize,
+    trip_top: i64,
+    trip_cap: i64,
+    trip_cursor: i64,
+    ctxs: usize,
+    n_ctxs: i64,
+    fns: usize,
+    site_fns: usize,
+    eval_state: usize,
+    lp: f64,
+    lp_adj: f64,
+    mode: i32,
+    reverse_ready: u8,
+    multi_sweep: u8,
+    states: usize,
+    module: usize,
+}
+
+/// A frame and the buffers that it points to. `f` comes first so that a
+/// callout can cast the frame pointer back to the whole struct.
+#[repr(C)]
+#[derive(Default)]
+struct TestFrame {
+    f: Frame,
+    vals: Vec<f64>,
+    adj: Vec<f64>,
+    data: Vec<f64>,
+    tape: Vec<f64>,
+    ctxs: Vec<u64>,
+    site_fns: Vec<usize>,
+    states: Vec<usize>,
+    grows: u32,
+    errors: Vec<String>,
+}
+
+fn offsets() -> FrameOffsets {
+    let o = |x: usize| x as u32;
+    FrameOffsets {
+        frame_size: o(std::mem::size_of::<Frame>()),
+        vals: o(offset_of!(Frame, vals)),
+        n_vals: o(offset_of!(Frame, n_vals)),
+        adj: o(offset_of!(Frame, adj)),
+        n_adj: o(offset_of!(Frame, n_adj)),
+        data: o(offset_of!(Frame, data)),
+        pool: o(offset_of!(Frame, pool)),
+        tape_f64: o(offset_of!(Frame, tape_f64)),
+        tape_f64_top: o(offset_of!(Frame, f64_top)),
+        tape_f64_cap: o(offset_of!(Frame, f64_cap)),
+        tape_f64_cursor: o(offset_of!(Frame, f64_cursor)),
+        tape_bits: o(offset_of!(Frame, tape_bits)),
+        tape_bit_top: o(offset_of!(Frame, bit_top)),
+        tape_bit_cap: o(offset_of!(Frame, bit_cap)),
+        tape_bit_cursor: o(offset_of!(Frame, bit_cursor)),
+        tape_trips: o(offset_of!(Frame, tape_trips)),
+        tape_trip_top: o(offset_of!(Frame, trip_top)),
+        tape_trip_cap: o(offset_of!(Frame, trip_cap)),
+        tape_trip_cursor: o(offset_of!(Frame, trip_cursor)),
+        ctxs: o(offset_of!(Frame, ctxs)),
+        n_ctxs: o(offset_of!(Frame, n_ctxs)),
+        fns: o(offset_of!(Frame, fns)),
+        site_fns: o(offset_of!(Frame, site_fns)),
+        eval_state: o(offset_of!(Frame, eval_state)),
+        lp: o(offset_of!(Frame, lp)),
+        lp_adj: o(offset_of!(Frame, lp_adj)),
+        mode: o(offset_of!(Frame, mode)),
+        reverse_ready: o(offset_of!(Frame, reverse_ready)),
+        multi_sweep: o(offset_of!(Frame, multi_sweep)),
+        states: o(offset_of!(Frame, states)),
+        module: o(offset_of!(Frame, module)),
+        ctx_size: CTX_SIZE,
+        ctx_in: 0,
+        ctx_n_in: 96,
+        ctx_out: 104,
+        ctx_variant: 120,
+        ctx_scratch: 128,
+        ctx_idata: 136,
+        ctx_n_idata: 144,
+        ctx_udata: 152,
+        ctx_eval_state: 160,
+        ctx_state: CTX_STATE,
+        ctx_out2: 168,
+        ctx_in_adj: 184,
+        ctx_out_adj: 280,
+        ctx_out_adj_vec: 288,
+        ctx_out2_adj: 304,
+        ctx_unit_seed: 312,
+        desc_size: 16,
+        scratch_alignment: 8,
+        reserved: 0,
+    }
+}
+
+// The test KernelCtx: the runtime's layout up to ctx_unit_seed, with
+// `state` after it.
+const CTX_SIZE: u32 = 336;
+const CTX_STATE: u32 = 320;
+const CTX_IN: usize = 0;
+const CTX_N_IN: usize = 96;
+const CTX_IN_ADJ: usize = 184;
+
+fn tf(frame: *mut u8) -> &'static mut TestFrame {
+    // SAFETY: every frame that these tests pass is a TestFrame.
+    unsafe { &mut *(frame as *mut TestFrame) }
+}
+
+extern "C" fn cb_kernel(_: *mut u8, _: *mut u8, frame: *mut u8) -> i32 {
+    tf(frame).errors.push("kernel".into());
+    1
+}
+/// TapeArena::grow for the f64 stack.
+extern "C" fn cb_grow(frame: *mut u8, which: i32, need: i64) -> i32 {
+    let t = tf(frame);
+    if which != 0 {
+        t.errors.push("grow of another stack".into());
+        return 1;
+    }
+    if need > t.f.f64_cap {
+        let n = need.max(t.f.f64_cap * 2).max(64);
+        t.tape.resize(n as usize, 0.0);
+        t.f.tape_f64 = t.tape.as_mut_ptr() as usize;
+        t.f.f64_cap = n;
+        t.grows += 1;
+    }
+    0
+}
+extern "C" fn cb_msg(frame: *mut u8, p: *const u8, n: i64) -> i32 {
+    // SAFETY: generated code passes its message buffer and length.
+    let s = unsafe { std::slice::from_raw_parts(p, n as usize) };
+    tf(frame)
+        .errors
+        .push(String::from_utf8_lossy(s).into_owned());
+    1
+}
+extern "C" fn cb_div0(frame: *mut u8) -> i32 {
+    tf(frame).errors.push("division by zero".into());
+    1
+}
+extern "C" fn cb_index(frame: *mut u8, i: i64, n: i64) -> i32 {
+    tf(frame).errors.push(format!("index {i} of {n}"));
+    1
+}
+macro_rules! un_fn {
+    ($name:ident, $f:expr) => {
+        extern "C" fn $name(x: f64) -> f64 {
+            let f: fn(f64) -> f64 = $f;
+            f(x)
+        }
+    };
+}
+un_fn!(cb_exp, f64::exp);
+un_fn!(cb_log, f64::ln);
+un_fn!(cb_log1p, f64::ln_1p);
+un_fn!(cb_expm1, f64::exp_m1);
+un_fn!(cb_sin, f64::sin);
+un_fn!(cb_cos, f64::cos);
+un_fn!(cb_floor, f64::floor);
+extern "C" fn cb_pow(x: f64, y: f64) -> f64 {
+    x.powf(y)
+}
+
+fn callouts() -> Vec<usize> {
+    type Un = extern "C" fn(f64) -> f64;
+    let un = |f: Un| f as usize;
+    let mut t = vec![un(cb_exp); fns::COUNT as usize];
+    t[fns::CALL_KERNEL as usize] =
+        cb_kernel as extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32 as usize;
+    t[fns::TAPE_GROW as usize] = cb_grow as extern "C" fn(*mut u8, i32, i64) -> i32 as usize;
+    let msg = cb_msg as extern "C" fn(*mut u8, *const u8, i64) -> i32 as usize;
+    t[fns::REJECT as usize] = msg;
+    t[fns::PRINT as usize] = msg;
+    t[fns::DIV_ZERO as usize] = cb_div0 as extern "C" fn(*mut u8) -> i32 as usize;
+    t[fns::INDEX_ERR as usize] = cb_index as extern "C" fn(*mut u8, i64, i64) -> i32 as usize;
+    t[fns::LOG as usize] = un(cb_log);
+    t[fns::LOG1P as usize] = un(cb_log1p);
+    t[fns::EXPM1 as usize] = un(cb_expm1);
+    t[fns::SIN as usize] = un(cb_sin);
+    t[fns::COS as usize] = un(cb_cos);
+    t[fns::POW as usize] = cb_pow as extern "C" fn(f64, f64) -> f64 as usize;
+    for id in [fns::FLOOR, fns::CEIL, fns::TRUNC, fns::ROUND] {
+        t[id as usize] = un(cb_floor);
+    }
+    t[fns::MESSAGE_SPEC as usize] = cb_message
+        as extern "C" fn(*mut u8, i32, u32, u32, *const *const f64, *const i64) -> i32
+        as usize;
+    t[fns::CALL_KERNEL_DYN as usize] =
+        cb_kernel_dyn as extern "C" fn(*mut u8, *mut u8, *mut u8, u32, i64) -> i32 as usize;
+    t[fns::CHECK_INDEX as usize] =
+        cb_check_index as extern "C" fn(*mut u8, f64, i64, u32) -> i32 as usize;
+    t[fns::UNARY_VALUE as usize] =
+        cb_unary_value as extern "C" fn(*mut u8, u32, f64, *mut f64) -> i32 as usize;
+    t[fns::BINARY_VALUE as usize] =
+        cb_binary_value as extern "C" fn(*mut u8, u32, f64, f64, *mut f64) -> i32 as usize;
+    t[fns::REDUCE_VALUE as usize] = cb_reduce_value
+        as extern "C" fn(*mut u8, u32, u32, u32, *const f64, i64, *mut f64) -> i32
+        as usize;
+    t[fns::BULK_ZERO as usize] = cb_bulk_zero as extern "C" fn(*mut f64, i64) as usize;
+    t[fns::BULK_COPY as usize] = cb_bulk_copy as extern "C" fn(*mut f64, *const f64, i64) as usize;
+    t[fns::BULK_FILL as usize] = cb_bulk_fill as extern "C" fn(*mut f64, f64, i64) as usize;
+    t[fns::BULK_ADD_ADJ as usize] =
+        cb_bulk_add_adj as extern "C" fn(*mut f64, *const f64, i64) as usize;
+    type Index = extern "C" fn(*mut f64, *const f64, i64, *const f64, i64) -> i64;
+    t[fns::BULK_GATHER as usize] = cb_bulk_gather as Index as usize;
+    t[fns::BULK_SCATTER_ADD as usize] = cb_bulk_scatter_add as Index as usize;
+    t
+}
+
+/// `raw` as an index into `size` elements, as the interpreter accepts it.
+fn bulk_index(raw: f64, size: i64) -> Option<usize> {
+    (raw >= 0.0 && raw < size as f64 && raw == raw.trunc()).then_some(raw as usize)
+}
+extern "C" fn cb_bulk_gather(
+    dst: *mut f64,
+    src: *const f64,
+    size: i64,
+    idx: *const f64,
+    n: i64,
+) -> i64 {
+    for k in 0..n as usize {
+        // SAFETY: generated code passes n indices and outputs and size inputs.
+        let Some(i) = bulk_index(unsafe { *idx.add(k) }, size) else {
+            return k as i64;
+        };
+        unsafe { *dst.add(k) = *src.add(i) };
+    }
+    n
+}
+extern "C" fn cb_bulk_scatter_add(
+    dst: *mut f64,
+    src: *const f64,
+    size: i64,
+    idx: *const f64,
+    n: i64,
+) -> i64 {
+    for k in 0..n as usize {
+        // SAFETY: generated code passes n indices and sources and size cells.
+        let Some(i) = bulk_index(unsafe { *idx.add(k) }, size) else {
+            return k as i64;
+        };
+        unsafe { *dst.add(i) += *src.add(k) };
+    }
+    n
+}
+
+// Bulk callouts, as the runtime's.
+extern "C" fn cb_bulk_zero(dst: *mut f64, n: i64) {
+    // SAFETY: generated code passes n elements at dst.
+    unsafe { std::slice::from_raw_parts_mut(dst, n as usize) }.fill(0.0);
+}
+extern "C" fn cb_bulk_copy(dst: *mut f64, src: *const f64, n: i64) {
+    // SAFETY: generated code passes n elements at each, not overlapping.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, n as usize) };
+}
+extern "C" fn cb_bulk_fill(dst: *mut f64, val: f64, n: i64) {
+    // SAFETY: generated code passes n elements at dst.
+    unsafe { std::slice::from_raw_parts_mut(dst, n as usize) }.fill(val);
+}
+extern "C" fn cb_bulk_add_adj(dst: *mut f64, src: *const f64, n: i64) {
+    // SAFETY: generated code passes n elements at each, not overlapping.
+    let (d, s) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(dst, n as usize),
+            std::slice::from_raw_parts(src, n as usize),
+        )
+    };
+    for (a, b) in d.iter_mut().zip(s) {
+        *a += *b;
+    }
+}
+
+// ABI 2 callouts. Each records its arguments; the value callouts compute a
+// recognizable result, and fail (status 1) for a negative input.
+
+extern "C" fn cb_message(
+    frame: *mut u8,
+    kind: i32,
+    message: u32,
+    n: u32,
+    values: *const *const f64,
+    lens: *const i64,
+) -> i32 {
+    let mut text = format!("message kind={kind} id={message}");
+    for k in 0..n as usize {
+        // SAFETY: generated code passes n pointers and n lengths.
+        let (p, len) = unsafe { (*values.add(k), *lens.add(k)) };
+        let xs = unsafe { std::slice::from_raw_parts(p, len as usize) };
+        text += &format!(" {xs:?}");
+    }
+    tf(frame).errors.push(text);
+    (kind != 0) as i32
+}
+extern "C" fn cb_kernel_dyn(ctx: *mut u8, _: *mut u8, frame: *mut u8, dyn_: u32, cap: i64) -> i32 {
+    // SAFETY: ctx is the site's context in the test frame.
+    let n_in = unsafe { *(ctx.add(CTX_N_IN) as *const i32) };
+    tf(frame)
+        .errors
+        .push(format!("kernel_dyn dyn={dyn_:#x} cap={cap} n_in={n_in}"));
+    0
+}
+extern "C" fn cb_check_index(frame: *mut u8, raw: f64, size: i64, sub: u32) -> i32 {
+    tf(frame)
+        .errors
+        .push(format!("check_index raw={raw} size={size} sub={sub}"));
+    1
+}
+extern "C" fn cb_unary_value(frame: *mut u8, op: u32, x: f64, y: *mut f64) -> i32 {
+    tf(frame).errors.push(format!("unary {op:#x} {x}"));
+    if x < 0.0 {
+        return 1;
+    }
+    // SAFETY: y is the generated code's result slot.
+    unsafe { *y = x + (op >> 16) as f64 };
+    0
+}
+extern "C" fn cb_binary_value(frame: *mut u8, op: u32, a: f64, b: f64, y: *mut f64) -> i32 {
+    tf(frame).errors.push(format!("binary {op} {a} {b}"));
+    unsafe { *y = a * 10.0 + b };
+    0
+}
+extern "C" fn cb_reduce_value(
+    frame: *mut u8,
+    op: u32,
+    law: u32,
+    aux: u32,
+    x: *const f64,
+    n: i64,
+    y: *mut f64,
+) -> i32 {
+    // SAFETY: x points at the reduced value's n slots.
+    let xs = unsafe { std::slice::from_raw_parts(x, n as usize) };
+    tf(frame)
+        .errors
+        .push(format!("reduce op={op} law={law} aux={aux} {xs:?}"));
+    unsafe { *y = xs.iter().rev().sum() };
+    0
+}
+
+struct Jit {
+    exec: *mut Exec,
+}
+
+impl Drop for Jit {
+    fn drop(&mut self) {
+        unsafe { crate::stanli_jit_exec_free(self.exec) };
+    }
+}
+
+fn jit(slr: &[u8], level: u32) -> Jit {
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: 0,
+        opt_level: level,
+        reserved: 0,
+    };
+    let mut code: Code = crate::empty_code();
+    let mut err = [0u8; 512];
+    let rc = unsafe {
+        crate::stanli_jit_compile(
+            slr.as_ptr(),
+            slr.len(),
+            &opt,
+            &mut code,
+            err.as_mut_ptr() as *mut std::ffi::c_char,
+            err.len(),
+        )
+    };
+    assert_eq!(rc, 0, "compile: {}", String::from_utf8_lossy(&err));
+    let mut exec = std::ptr::null_mut();
+    let rc = unsafe { crate::stanli_jit_exec_install(&code, &mut exec, std::ptr::null_mut(), 0) };
+    unsafe { crate::stanli_jit_code_free(&mut code) };
+    assert_eq!(rc, 0, "install");
+    Jit { exec }
+}
+
+impl TestFrame {
+    fn new(b: &Builder, n_adj: i64, data: Vec<f64>, fns_table: &[usize]) -> Box<TestFrame> {
+        let mut t = Box::new(TestFrame {
+            vals: vec![0.0; b.n_vals as usize],
+            adj: vec![0.0; n_adj.max(1) as usize],
+            data,
+            ..Default::default()
+        });
+        t.f.vals = t.vals.as_mut_ptr() as usize;
+        t.f.n_vals = b.n_vals;
+        t.f.adj = t.adj.as_mut_ptr() as usize;
+        t.f.n_adj = n_adj;
+        t.f.data = t.data.as_ptr() as usize;
+        t.f.pool = b.pool.as_ptr() as usize;
+        t.f.fns = fns_table.as_ptr() as usize;
+        let n_sites = b.sites.len();
+        t.ctxs = vec![0; n_sites * CTX_SIZE as usize / 8];
+        t.site_fns = vec![0; 2 * n_sites];
+        t.states = (0..n_sites).map(|k| 0x1000 + 8 * k).collect();
+        t.f.ctxs = t.ctxs.as_mut_ptr() as usize;
+        t.f.n_ctxs = n_sites as i64;
+        t.f.site_fns = t.site_fns.as_ptr() as usize;
+        t.f.states = t.states.as_ptr() as usize;
+        t
+    }
+    /// Field `at` (bytes) of site `k`'s context.
+    fn ctx_u64(&self, k: usize, at: usize) -> u64 {
+        self.ctxs[(k * CTX_SIZE as usize + at) / 8]
+    }
+    fn run(&mut self, j: &Jit, entry: u32) -> i32 {
+        unsafe { crate::stanli_jit_exec_run(j.exec, entry, self as *mut TestFrame as *mut u8) }
+    }
+    /// Everything that the generated code may change, as bits.
+    fn state(&self) -> (Vec<u64>, Vec<u64>, u64, Vec<u64>, i64, Vec<String>) {
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<u64>>();
+        (
+            bits(&self.vals),
+            bits(&self.adj),
+            self.f.lp.to_bits(),
+            bits(&self.tape[..self.f.f64_top.max(0) as usize]),
+            self.f.f64_top,
+            self.errors.clone(),
+        )
+    }
+}
+
+/// Runs `entries` in order at opt levels 0 and 2 on fresh frames that
+/// `setup` prepares, and requires the same frames and return codes.
+fn same_at_levels(
+    b: &Builder,
+    n_adj: i64,
+    data: &[f64],
+    setup: &dyn Fn(&mut TestFrame),
+    entries: &[u32],
+) -> Vec<i32> {
+    let off = offsets();
+    let slr = b.serialize(&off);
+    let table = callouts();
+    let mut results = Vec::new();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(b, n_adj, data.to_vec(), &table);
+        setup(&mut t);
+        let rcs: Vec<i32> = entries.iter().map(|&e| t.run(&j, e)).collect();
+        results.push((rcs, t.state(), t.grows));
+    }
+    let (r0, s0, g0) = &results[0];
+    let (r2, s2, g2) = &results[1];
+    assert_eq!(r0, r2, "return codes differ");
+    assert_eq!(s0.5, s2.5, "errors differ");
+    if r0.iter().any(|&rc| rc != 0) {
+        // A failed call leaves promoted slots as they were (see `Promo`);
+        // its values are not used.
+        return r0.clone();
+    }
+    assert_eq!(s0.4, s2.4, "tape tops differ");
+    assert_eq!(g0, g2, "tape grows differ");
+    assert!(s0.0 == s2.0, "vals differ: {:?}", diffs(&s0.0, &s2.0));
+    assert!(s0.1 == s2.1, "adj differ: {:?}", diffs(&s0.1, &s2.1));
+    assert_eq!(s0.2, s2.2, "lp differs");
+    assert!(s0.3 == s2.3, "tape differs");
+    r0.clone()
+}
+
+/// The slots where `a` and `b` differ, with both values.
+fn diffs(a: &[u64], b: &[u64]) -> Vec<(usize, f64, f64)> {
+    (0..a.len().min(b.len()))
+        .filter(|&k| a[k] != b[k])
+        .map(|k| (k, f64::from_bits(a[k]), f64::from_bits(b[k])))
+        .collect()
+}
+
+// ---- modules ---------------------------------------------------------------
+
+/// A Bernoulli-logit GLM with one group effect, as in the C++ benchmark:
+/// Fwd pushes eta[n] and selects between two libm chains; Bwd pops them and
+/// reads constants that Fwd defined. Returns the module, the Bwd adjoint
+/// count and the data length.
+fn glm(n: i32, k: i32, g: i32) -> (Builder, i64, usize) {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let alpha = b.scalar();
+    let beta = b.vec(k);
+    let r = b.vec(g);
+    let x = b.arg(n * k, 0);
+    let z = b.arg(n, (n * k) as u32);
+    let y = b.arg(n, (n * k + n) as u32);
+    let jj = b.arg(n, (n * k + 2 * n) as u32);
+    let zero = b.konst(0.0);
+    let nm1 = b.konst((n - 1) as f64);
+    let km1 = b.konst((k - 1) as f64);
+    let kc = b.konst(k as f64);
+    let fz = b.konst(0.0);
+    let lp = b.for_loop(zero, nm1, &[fz], |b, nv, c| {
+        let base = b.binary(B_IMUL, nv, kc);
+        let e = b.for_loop(zero, km1, &[alpha], |b, kv, ce| {
+            let i = b.binary(B_IADD, base, kv);
+            let xi = b.extract(x, i);
+            let bk = b.extract(beta, kv);
+            let m = b.binary(B_MUL, xi, bk);
+            vec![b.binary(B_ADD, ce[0], m)]
+        })[0];
+        let jn = b.extract(jj, nv);
+        let rj = b.extract(r, jn);
+        let zn = b.extract(z, nv);
+        let rz = b.binary(B_MUL, rj, zn);
+        let e2 = b.binary(B_ADD, e, rz);
+        b.push(e2);
+        let yn = b.extract(y, nv);
+        let ye = b.binary(B_MUL, yn, e2);
+        let z0 = b.konst(0.0);
+        let pos = b.cmp(C_GT, e2, z0);
+        let ne = b.unary(U_NEG, e2);
+        let ex = b.unary(U_EXP, ne);
+        let l1 = b.unary(U_LOG1P, ex);
+        let hi = b.binary(B_ADD, e2, l1);
+        let ex2 = b.unary(U_EXP, e2);
+        let lo = b.unary(U_LOG1P, ex2);
+        let sel = b.select(pos, hi, lo);
+        let d = b.binary(B_SUB, ye, sel);
+        vec![b.binary(B_ADD, c[0], d)]
+    })[0];
+    b.target_add(lp);
+
+    let bwd = b.begin_function();
+    let one = b.konst(1.0);
+    b.for_loop(zero, nm1, &[], |b, mi, _| {
+        let nv = b.binary(B_ISUB, nm1, mi);
+        let e = b.pop();
+        let ne = b.unary(U_NEG, e);
+        let ex = b.unary(U_EXP, ne);
+        let den = b.binary(B_ADD, one, ex);
+        let il = b.unary(U_INV, den);
+        let yn = b.extract(y, nv);
+        let gr = b.binary(B_SUB, yn, il);
+        b.adj(A_WHOLE, &[alpha, gr]);
+        let base = b.binary(B_IMUL, nv, kc);
+        b.for_loop(zero, km1, &[], |b, kv, _| {
+            let i = b.binary(B_IADD, base, kv);
+            let xi = b.extract(x, i);
+            let v = b.binary(B_MUL, gr, xi);
+            b.adj(A_INDEX, &[beta, v, kv]);
+            vec![]
+        });
+        let zn = b.extract(z, nv);
+        let v = b.binary(B_MUL, gr, zn);
+        let jn = b.extract(jj, nv);
+        b.adj(A_INDEX, &[r, v, jn]);
+        vec![]
+    });
+    b.cells(bwd, &[alpha, beta, r]);
+    b.entries[0] = fwd;
+    b.entries[1] = bwd;
+    let n_adj = b.functions[bwd as usize].n_adj;
+    let _ = (alpha, beta, r);
+    (b, n_adj, (n * k + 3 * n) as usize)
+}
+
+/// Deterministic pseudo-random doubles in [-1, 1).
+fn noise(seed: u64, n: usize) -> Vec<f64> {
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        })
+        .collect()
+}
+
+fn glm_data(n: i32, k: i32, g: i32, seed: u64, scale: f64) -> Vec<f64> {
+    let (n, k) = (n as usize, k as usize);
+    let mut d = noise(seed, n * k + n);
+    for x in d.iter_mut() {
+        *x *= scale;
+    }
+    let ys = noise(seed + 1, n);
+    d.extend(ys.iter().map(|&u| if u > 0.0 { 1.0 } else { 0.0 }));
+    let js = noise(seed + 2, n);
+    d.extend(
+        js.iter()
+            .map(|&u| ((u + 1.0) * 0.5 * g as f64).floor().min(g as f64 - 1.0)),
+    );
+    d
+}
+
+/// Sets the GLM's parameters (values 0, 1..=k, k+1..=k+g of `vals`).
+fn glm_params(t: &mut TestFrame, k: i32, g: i32, seed: u64) {
+    let p = noise(seed, (1 + k + g) as usize);
+    t.vals[..p.len()].copy_from_slice(&p);
+}
+
+#[test]
+fn glm_fwd_bwd_match_across_levels() {
+    for &(n, seed, scale) in &[
+        (1, 1, 1.0),
+        (2, 2, 1.0),
+        (3, 3, 4.0),
+        (17, 4, 3.0),
+        (64, 5, 8.0),
+        (200, 6, 0.5),
+    ] {
+        let (k, g) = (5, 7);
+        let (b, n_adj, _) = glm(n, k, g);
+        let data = glm_data(n, k, g, seed, scale);
+        let rcs = same_at_levels(
+            &b,
+            n_adj,
+            &data,
+            &|t| glm_params(t, k, g, seed + 9),
+            &[0, 1],
+        );
+        assert_eq!(rcs, vec![0, 0]);
+    }
+}
+
+#[test]
+fn glm_bwd_without_fwd_constants() {
+    // Bwd alone, after something overwrote the constants that Fwd defines:
+    // the loop copy that assumes them must not run.
+    let (n, k, g) = (6, 5, 4);
+    let (b, n_adj, _) = glm(n, k, g);
+    let data = glm_data(n, k, g, 11, 2.0);
+    // Value ids of the Const ops zero, nm1, km1 and kc follow the four
+    // data args (alpha, beta, r, x, z, y, jj are values 0..=6).
+    let slot = |v: usize| b.types[v].2 as usize;
+    for (zero, nm1, km1, kc) in [
+        (0.0, 5.0, 4.0, 5.0),
+        (0.0, 3.0, 2.0, 5.0),
+        (1.0, 5.0, 4.0, 4.0),
+    ] {
+        let setup = |t: &mut TestFrame| {
+            glm_params(t, k, g, 3);
+            // A tape of n values, as Fwd would have left it.
+            let e = noise(5, n as usize);
+            cb_grow(t as *mut TestFrame as *mut u8, 0, n as i64);
+            t.tape[..n as usize].copy_from_slice(&e);
+            t.f.f64_top = n as i64;
+            t.data = data.clone();
+            t.f.data = t.data.as_ptr() as usize;
+            for (v, x) in [(7, zero), (8, nm1), (9, km1), (10, kc)] {
+                t.vals[slot(v)] = x;
+            }
+            // The data args, as Fwd's Arg ops copy them.
+            for v in 3..=6 {
+                let (_, len, at) = b.types[v];
+                let from = [
+                    0,
+                    (n * k) as usize,
+                    (n * k + n) as usize,
+                    (n * k + 2 * n) as usize,
+                ][v - 3];
+                t.vals[at as usize..at as usize + len as usize]
+                    .copy_from_slice(&data[from..from + len as usize]);
+            }
+        };
+        same_at_levels(&b, n_adj, &data, &setup, &[1]);
+    }
+}
+
+/// A loop whose If writes a slot in some iterations only, a lazy Select
+/// whose last iteration takes either arm, and an index computed from the
+/// induction variable that goes out of range when `hi` is too large.
+fn branchy(hi: f64, last_pos: bool) -> (Builder, Vec<f64>) {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let n = 9;
+    let x = b.arg(n, 0);
+    let lo = b.konst(0.0);
+    let hi = b.konst(hi);
+    let two = b.konst(2.0);
+    let z = b.konst(0.0);
+    let one = b.konst(1.0);
+    let out = b.for_loop(lo, hi, &[z, z], |b, iv, c| {
+        let xi = b.extract(x, iv);
+        let pos = b.cmp(C_GT, xi, z);
+        // Written only when x[i] > 0.
+        let w = b.if_else(
+            pos,
+            1,
+            |b| {
+                let e = b.unary(U_EXP, xi);
+                vec![b.binary(B_MUL, e, two)]
+            },
+            |b| vec![b.binary(B_ADD, c[1], one)],
+        )[0];
+        let ne = b.unary(U_NEG, xi);
+        let a1 = b.unary(U_EXP, ne);
+        let a = b.unary(U_LOG1P, a1);
+        let b1 = b.unary(U_EXP, xi);
+        let bb = b.unary(U_LOG1P, b1);
+        let s = b.select(pos, a, bb);
+        b.push(s);
+        let acc = b.binary(B_ADD, c[0], s);
+        vec![acc, w]
+    });
+    let t = b.binary(B_ADD, out[0], out[1]);
+    b.target_add(t);
+    b.entries[0] = fwd;
+    let mut data = noise(21, n as usize);
+    data[n as usize - 1] = if last_pos { 0.5 } else { -0.5 };
+    data[4] = -0.0;
+    (b, data)
+}
+
+#[test]
+fn branches_and_lazy_selects_match_across_levels() {
+    for hi in [-1.0, 0.0, 1.0, 2.0, 4.0, 7.0, 8.0] {
+        for last_pos in [false, true] {
+            let (b, data) = branchy(hi, last_pos);
+            let rcs = same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+            assert_eq!(rcs, vec![0]);
+        }
+    }
+    // x has 9 elements: i = 9 is out of range in both.
+    let (b, data) = branchy(9.0, true);
+    let rcs = same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+    assert_eq!(rcs, vec![1]);
+}
+
+/// A lazy Select candidate inside an If arm, which the last iteration may
+/// skip: the arm's chains must hold the values of the last iteration that
+/// ran it.
+#[test]
+fn select_in_a_branch_matches_across_levels() {
+    for last_taken in [false, true] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let n = 12;
+        let x = b.arg(n, 0);
+        let lo = b.konst(0.0);
+        let hi = b.konst((n - 1) as f64);
+        let z = b.konst(0.0);
+        let half = b.konst(0.5);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let big = b.cmp(C_GT, xi, half);
+            let v = b.if_else(
+                big,
+                1,
+                |b| {
+                    let pos = b.cmp(C_GT, xi, z);
+                    let ne = b.unary(U_NEG, xi);
+                    let a1 = b.unary(U_EXP, ne);
+                    let a = b.unary(U_LOG1P, a1);
+                    let b1 = b.unary(U_EXP, xi);
+                    let bb = b.unary(U_LOG1P, b1);
+                    vec![b.select(pos, a, bb)]
+                },
+                |b| vec![b.binary(B_MUL, xi, half)],
+            )[0];
+            vec![b.binary(B_ADD, c[0], v)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        let mut data = noise(31, n as usize);
+        data[3] = 0.9;
+        data[n as usize - 1] = if last_taken { 0.75 } else { 0.25 };
+        let rcs = same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+        assert_eq!(rcs, vec![0]);
+    }
+}
+
+/// Long and short copies of data into values.
+#[test]
+fn copies_match_across_levels() {
+    for n in [1, 4, 5, 15, 16, 17, 31, 100] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(n, 3);
+        let i = b.konst((n - 1) as f64);
+        let last = b.extract(x, i);
+        b.target_add(last);
+        b.entries[0] = fwd;
+        let data = noise(n as u64, n as usize + 3);
+        let rcs = same_at_levels(&b, 0, &data, &|_| {}, &[0]);
+        assert_eq!(rcs, vec![0]);
+    }
+}
+
+/// Long gathers, scatter-adds and broadcasts (the bulk callouts) give the
+/// interpreter's element-by-element results, and a bad index stops them
+/// with its error after the elements before it.
+#[test]
+fn bulk_index_ops_match_the_interpreter() {
+    const SIZE: i32 = 40;
+    const N: i32 = 20;
+    // x | base | idx
+    let build = || {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(SIZE, 0);
+        let base = b.arg(SIZE, SIZE as u32);
+        let idx = b.arg(N, 2 * SIZE as u32);
+        let y = b.vec(N);
+        b.emit(op::GATHER, 0, 0, &[x, idx], &[y], 0, 0, 0);
+        let z = b.vec(SIZE);
+        b.emit(op::SCATTER_ADD, 0, 0, &[base, idx, y], &[z], 0, 0, 0);
+        let c = b.konst(-0.0);
+        let w = b.vec(N);
+        b.emit(op::BROADCAST, 0, 0, &[c], &[w], 0, 0, 0);
+        let one = b.konst(1.0);
+        b.target_add(one);
+        b.entries[0] = fwd;
+        (b, y, z, w)
+    };
+    let x = noise(7, SIZE as usize);
+    let base = noise(8, SIZE as usize);
+    // Repeated indices add in order.
+    let good: Vec<f64> = (0..N).map(|k| ((k * 7 + 3) % SIZE) as f64).collect();
+    let mut idx = good.clone();
+    idx[3] = idx[11];
+    let data = [x.clone(), base.clone(), idx.clone()].concat();
+    let (b, y, z, w) = build();
+    let (rc, t) = run_once(&b, &data, &|_| {});
+    assert_eq!(rc, 0);
+    let at = |v: u32, k: usize| t.vals[b.types[v as usize].2 as usize + k];
+    let mut want_z = base.clone();
+    for (k, &raw) in idx.iter().enumerate() {
+        let i = raw as usize;
+        assert_eq!(at(y, k).to_bits(), x[i].to_bits());
+        want_z[i] += x[i];
+        assert_eq!(at(w, k).to_bits(), (-0.0f64).to_bits());
+    }
+    for (k, want) in want_z.iter().enumerate() {
+        assert_eq!(at(z, k).to_bits(), want.to_bits());
+    }
+
+    for (bad, err) in [
+        (SIZE as f64, format!("index {SIZE} of {SIZE}")),
+        (-1.0, format!("index -1 of {SIZE}")),
+        (2.5, "StanLIR: index is not an integer".to_string()),
+        (f64::NAN, "StanLIR: index is not an integer".to_string()),
+    ] {
+        let mut idx = good.clone();
+        idx[9] = bad;
+        let data = [x.clone(), base.clone(), idx].concat();
+        let (b, y, _, _) = build();
+        let (rc, t) = run_once(&b, &data, &|_| {});
+        assert_eq!(rc, 1, "{bad}");
+        assert_eq!(t.errors, vec![err], "{bad}");
+        assert_eq!(t.f.lp, 0.0);
+        let off = b.types[y as usize].2 as usize;
+        for k in 0..9 {
+            assert_eq!(t.vals[off + k].to_bits(), x[good[k] as usize].to_bits());
+        }
+        assert_eq!(
+            t.vals[off + 9],
+            0.0,
+            "{bad}: nothing at or after the bad index"
+        );
+    }
+}
+
+// ---- ABI 2 -----------------------------------------------------------------
+
+/// The field names of a C struct or enum in `text`, in order.
+fn c_names(text: &str, start: &str, end: &str, prefix: &str) -> Vec<String> {
+    let at = text.find(start).expect("declaration") + start.len();
+    let body = &text[at..at + text[at..].find(end).expect("end")];
+    body.lines()
+        .map(|l| l.split("/*").next().unwrap().trim())
+        .filter_map(|l| {
+            let l = l.strip_prefix(prefix)?;
+            let name: String = l
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect()
+}
+
+/// The crate's header is the runtime's, and FrameOffsets and `fns` follow
+/// its field and callout order word for word.
+#[test]
+fn abi_matches_the_header() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let ours = std::fs::read_to_string(format!("{dir}/include/stanli_jit.h")).unwrap();
+    let runtime = format!("{dir}/../../runtime/include/stanli/stanli_jit.h");
+    if let Ok(theirs) = std::fs::read_to_string(&runtime) {
+        assert!(
+            ours == theirs,
+            "include/stanli_jit.h differs from {runtime}"
+        );
+    }
+    assert!(ours.contains(&format!("#define STANLI_JIT_ABI_VERSION {ABI_VERSION}u")));
+    assert!(ours.contains(&format!("#define STANLI_SLR1_VERSION {SLR1_VERSION}u")));
+
+    let fields = c_names(
+        &ours,
+        "typedef struct stanli_jit_frame_offsets {",
+        "} stanli_jit_frame_offsets;",
+        "uint32_t ",
+    );
+    assert_eq!(fields.len(), FRAME_OFFSET_WORDS);
+    // Every Rust field sits at its header word.
+    let rust: [(&str, usize); FRAME_OFFSET_WORDS] = [
+        ("frame_size", offset_of!(FrameOffsets, frame_size)),
+        ("vals", offset_of!(FrameOffsets, vals)),
+        ("n_vals", offset_of!(FrameOffsets, n_vals)),
+        ("adj", offset_of!(FrameOffsets, adj)),
+        ("n_adj", offset_of!(FrameOffsets, n_adj)),
+        ("data", offset_of!(FrameOffsets, data)),
+        ("pool", offset_of!(FrameOffsets, pool)),
+        ("tape_f64", offset_of!(FrameOffsets, tape_f64)),
+        ("tape_f64_top", offset_of!(FrameOffsets, tape_f64_top)),
+        ("tape_f64_cap", offset_of!(FrameOffsets, tape_f64_cap)),
+        ("tape_f64_cursor", offset_of!(FrameOffsets, tape_f64_cursor)),
+        ("tape_bits", offset_of!(FrameOffsets, tape_bits)),
+        ("tape_bit_top", offset_of!(FrameOffsets, tape_bit_top)),
+        ("tape_bit_cap", offset_of!(FrameOffsets, tape_bit_cap)),
+        ("tape_bit_cursor", offset_of!(FrameOffsets, tape_bit_cursor)),
+        ("tape_trips", offset_of!(FrameOffsets, tape_trips)),
+        ("tape_trip_top", offset_of!(FrameOffsets, tape_trip_top)),
+        ("tape_trip_cap", offset_of!(FrameOffsets, tape_trip_cap)),
+        (
+            "tape_trip_cursor",
+            offset_of!(FrameOffsets, tape_trip_cursor),
+        ),
+        ("ctxs", offset_of!(FrameOffsets, ctxs)),
+        ("n_ctxs", offset_of!(FrameOffsets, n_ctxs)),
+        ("fns", offset_of!(FrameOffsets, fns)),
+        ("site_fns", offset_of!(FrameOffsets, site_fns)),
+        ("eval_state", offset_of!(FrameOffsets, eval_state)),
+        ("lp", offset_of!(FrameOffsets, lp)),
+        ("lp_adj", offset_of!(FrameOffsets, lp_adj)),
+        ("mode", offset_of!(FrameOffsets, mode)),
+        ("reverse_ready", offset_of!(FrameOffsets, reverse_ready)),
+        ("multi_sweep", offset_of!(FrameOffsets, multi_sweep)),
+        ("states", offset_of!(FrameOffsets, states)),
+        ("module", offset_of!(FrameOffsets, module)),
+        ("ctx_size", offset_of!(FrameOffsets, ctx_size)),
+        ("ctx_in", offset_of!(FrameOffsets, ctx_in)),
+        ("ctx_n_in", offset_of!(FrameOffsets, ctx_n_in)),
+        ("ctx_out", offset_of!(FrameOffsets, ctx_out)),
+        ("ctx_variant", offset_of!(FrameOffsets, ctx_variant)),
+        ("ctx_scratch", offset_of!(FrameOffsets, ctx_scratch)),
+        ("ctx_idata", offset_of!(FrameOffsets, ctx_idata)),
+        ("ctx_n_idata", offset_of!(FrameOffsets, ctx_n_idata)),
+        ("ctx_udata", offset_of!(FrameOffsets, ctx_udata)),
+        ("ctx_eval_state", offset_of!(FrameOffsets, ctx_eval_state)),
+        ("ctx_state", offset_of!(FrameOffsets, ctx_state)),
+        ("ctx_out2", offset_of!(FrameOffsets, ctx_out2)),
+        ("ctx_in_adj", offset_of!(FrameOffsets, ctx_in_adj)),
+        ("ctx_out_adj", offset_of!(FrameOffsets, ctx_out_adj)),
+        ("ctx_out_adj_vec", offset_of!(FrameOffsets, ctx_out_adj_vec)),
+        ("ctx_out2_adj", offset_of!(FrameOffsets, ctx_out2_adj)),
+        ("ctx_unit_seed", offset_of!(FrameOffsets, ctx_unit_seed)),
+        ("desc_size", offset_of!(FrameOffsets, desc_size)),
+        (
+            "scratch_alignment",
+            offset_of!(FrameOffsets, scratch_alignment),
+        ),
+        ("reserved", offset_of!(FrameOffsets, reserved)),
+    ];
+    for (k, (name, at)) in rust.iter().enumerate() {
+        assert_eq!(fields[k], *name, "header word {k}");
+        assert_eq!(*at, 4 * k, "FrameOffsets::{name} is not at word {k}");
+    }
+
+    let ids = c_names(
+        &ours,
+        "typedef enum stanli_jit_fn_id {",
+        "} stanli_jit_fn_id;",
+        "STANLI_JIT_FN_",
+    );
+    let want: [(&str, u32); 51] = [
+        ("CALL_KERNEL", fns::CALL_KERNEL),
+        ("TAPE_GROW", fns::TAPE_GROW),
+        ("REJECT", fns::REJECT),
+        ("PRINT", fns::PRINT),
+        ("DIV_ZERO", fns::DIV_ZERO),
+        ("INDEX_ERR", fns::INDEX_ERR),
+        ("EXP", fns::EXP),
+        ("LOG", fns::LOG),
+        ("LOG1P", fns::LOG1P),
+        ("EXPM1", fns::EXPM1),
+        ("SIN", fns::SIN),
+        ("COS", fns::COS),
+        ("TAN", fns::TAN),
+        ("SQRT", fns::SQRT),
+        ("POW", fns::POW),
+        ("LGAMMA", fns::LGAMMA),
+        ("ERF", fns::ERF),
+        ("ERFC", fns::ERFC),
+        ("FLOOR", fns::FLOOR),
+        ("CEIL", fns::CEIL),
+        ("TRUNC", fns::TRUNC),
+        ("ROUND", fns::ROUND),
+        ("FABS", fns::FABS),
+        ("TANH", fns::TANH),
+        ("SINH", fns::SINH),
+        ("COSH", fns::COSH),
+        ("ATAN", fns::ATAN),
+        ("ASIN", fns::ASIN),
+        ("ACOS", fns::ACOS),
+        ("TABLE_VALUE", fns::TABLE_VALUE),
+        ("TABLE_PULLBACK", fns::TABLE_PULLBACK),
+        ("SPECIAL_VALUE", fns::SPECIAL_VALUE),
+        ("SPECIAL_PULLBACK", fns::SPECIAL_PULLBACK),
+        ("MESSAGE_SPEC", fns::MESSAGE_SPEC),
+        ("CALL_KERNEL_DYN", fns::CALL_KERNEL_DYN),
+        ("CHECK_INDEX", fns::CHECK_INDEX),
+        ("UNARY_VALUE", fns::UNARY_VALUE),
+        ("UNARY_PULLBACK", fns::UNARY_PULLBACK),
+        ("BINARY_VALUE", fns::BINARY_VALUE),
+        ("BINARY_PULLBACK", fns::BINARY_PULLBACK),
+        ("REDUCE_VALUE", fns::REDUCE_VALUE),
+        ("REDUCE_PULLBACK", fns::REDUCE_PULLBACK),
+        ("DOT_VALUE", fns::DOT_VALUE),
+        ("DOT_PULLBACK", fns::DOT_PULLBACK),
+        ("BULK_ZERO", fns::BULK_ZERO),
+        ("BULK_COPY", fns::BULK_COPY),
+        ("BULK_FILL", fns::BULK_FILL),
+        ("BULK_ADD_ADJ", fns::BULK_ADD_ADJ),
+        ("BULK_GATHER", fns::BULK_GATHER),
+        ("BULK_SCATTER_ADD", fns::BULK_SCATTER_ADD),
+        ("COUNT", fns::COUNT),
+    ];
+    assert_eq!(ids.len(), want.len());
+    for (k, (name, id)) in want.iter().enumerate() {
+        assert_eq!(ids[k], *name, "callout {k}");
+        assert_eq!(*id as usize, k, "fns::{name}");
+    }
+}
+
+/// Runs entry 0 once at opt level 2 and returns its status and frame.
+fn run_once(b: &Builder, data: &[f64], setup: &dyn Fn(&mut TestFrame)) -> (i32, Box<TestFrame>) {
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j = jit(&slr, 2);
+    let mut t = TestFrame::new(b, 0, data.to_vec(), &table);
+    setup(&mut t);
+    let rc = t.run(&j, 0);
+    (rc, t)
+}
+
+/// A light loop keeps the scalars that only its body defines in variables
+/// and never stores them (`Lower::local_slots`), in a counted loop and in
+/// an unrolled one; the carried value, the result and the tape are as the
+/// interpreter leaves them.
+#[test]
+fn loop_temporaries_stay_in_registers() {
+    const SENTINEL: f64 = 12345.5;
+    let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
+    for (bound_from_data, level) in [(true, 0), (true, 2), (false, 0), (false, 2)] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let lo = b.konst(0.0);
+        // A bound read from the data gives a counted loop; a constant one
+        // of 6 trips is unrolled.
+        let hi = if bound_from_data {
+            let nb = b.arg(1, xs.len() as u32);
+            b.extract(nb, lo)
+        } else {
+            b.konst((xs.len() - 1) as f64)
+        };
+        let z = b.konst(0.0);
+        let two = b.konst(2.0);
+        let mut temps = Vec::new();
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let u = b.binary(B_MUL, xi, xi);
+            let w = b.binary(B_MUL, u, two);
+            b.push(w);
+            temps = vec![u, w];
+            vec![b.binary(B_ADD, c[0], w)]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        let mut data = xs.to_vec();
+        data.push((xs.len() - 1) as f64);
+        let slr = b.serialize(&offsets());
+        let table = callouts();
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, 0, data, &table);
+        for &v in &temps {
+            t.vals[b.types[v as usize].2 as usize] = SENTINEL;
+        }
+        assert_eq!(t.run(&j, 0), 0);
+        let mut acc = 0.0f64;
+        let mut pushed = Vec::new();
+        for xi in xs {
+            let w = xi * xi * 2.0;
+            pushed.push(w);
+            acc += w;
+        }
+        let tag = format!("bound_from_data {bound_from_data} level {level}");
+        assert_eq!(t.f.lp.to_bits(), acc.to_bits(), "{tag}: lp");
+        assert_eq!(
+            t.vals[b.types[out[0] as usize].2 as usize].to_bits(),
+            acc.to_bits(),
+            "{tag}: result"
+        );
+        assert_eq!(&t.tape[..t.f.f64_top as usize], &pushed[..], "{tag}: tape");
+        for &v in &temps {
+            let at = b.types[v as usize].2 as usize;
+            assert_eq!(t.vals[at], SENTINEL, "{tag}: value {v} was stored");
+        }
+    }
+}
+
+/// TargetAdd adds each element to lp in order, as the interpreter does,
+/// not their sum.
+#[test]
+fn target_add_adds_each_element() {
+    let xs = [1e16, 1.0, -1e16, 1.0, 3.0];
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.arg(xs.len() as i32, 0);
+    b.target_add(x);
+    b.entries[0] = fwd;
+    let (rc, t) = run_once(&b, &xs, &|t| t.f.lp = 0.5);
+    assert_eq!(rc, 0);
+    let mut want = 0.5f64;
+    for v in xs {
+        want += v;
+    }
+    assert_eq!(t.f.lp.to_bits(), want.to_bits());
+    let sum_first = 0.5 + xs.iter().sum::<f64>();
+    assert_ne!(
+        want.to_bits(),
+        sum_first.to_bits(),
+        "the test must tell them apart"
+    );
+}
+
+/// CheckIndex passes 1..=size and calls FN_CHECK_INDEX otherwise (NaN too).
+#[test]
+fn check_index_fails_through_the_runtime() {
+    for (raw, ok) in [
+        (1.0, true),
+        (3.0, true),
+        (2.5, true),
+        (0.0, false),
+        (4.0, false),
+        (f64::NAN, false),
+    ] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let i = b.konst(raw);
+        b.emit(op::CHECK_INDEX, 2, 0, &[i], &[], 0, 0, 3);
+        let one = b.konst(1.0);
+        b.target_add(one);
+        b.entries[0] = fwd;
+        let (rc, t) = run_once(&b, &[0.0], &|_| {});
+        if ok {
+            assert_eq!(rc, 0, "{raw}");
+            assert!(t.errors.is_empty());
+            assert_eq!(t.f.lp, 1.0);
+        } else {
+            assert_eq!(rc, 1, "{raw}");
+            assert_eq!(
+                t.errors,
+                vec![format!("check_index raw={raw} size=3 sub=2")]
+            );
+            assert_eq!(t.f.lp, 0.0, "nothing after the failed check runs");
+        }
+    }
+}
+
+/// Reject, FatalError and Print go to FN_MESSAGE_SPEC with each operand's
+/// slots and length.
+#[test]
+fn messages_pass_their_operands() {
+    for (kind, k) in [(op::PRINT, 0), (op::REJECT, 1), (op::FATAL_ERROR, 2)] {
+        let mut b = Builder::new();
+        b.messages = vec![b"a".to_vec(), b"b".to_vec()];
+        let fwd = b.begin_function();
+        let v = b.arg(3, 0);
+        let s = b.konst(7.5);
+        b.emit(kind, 0, 0, &[v, s], &[], 0, 0, 1);
+        let one = b.konst(1.0);
+        b.target_add(one);
+        b.entries[0] = fwd;
+        let (rc, t) = run_once(&b, &[1.0, 2.0, 3.0], &|_| {});
+        assert_eq!(
+            t.errors,
+            vec![format!("message kind={k} id=1 [1.0, 2.0, 3.0] [7.5]")]
+        );
+        assert_eq!(rc, (k != 0) as i32);
+        assert_eq!(t.f.lp, if k == 0 { 1.0 } else { 0.0 });
+    }
+}
+
+/// Ops whose bits come from the interpreter call its functions: a table
+/// unary passes its row in bits 16..31, a failing call stops the entry,
+/// and log_sum_exp and grouped reductions go to the runtime.
+#[test]
+fn runtime_values_are_called_out() {
+    const U_TABLE: u16 = 31;
+    const B_LSE: u16 = 17;
+    for x0 in [2.0, -2.0] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.konst(x0);
+        let y = b.scalar();
+        b.emit(op::UNARY, U_TABLE, 0, &[x], &[y], 0, 0, 40);
+        let z = b.binary(B_LSE, y, x);
+        let v = b.arg(4, 0);
+        let r = b.scalar();
+        b.emit(op::REDUCE, 0, 2, &[v], &[r], 0, 0, 1); // grouped sum
+        b.target_add(z);
+        b.target_add(r);
+        b.entries[0] = fwd;
+        let (rc, t) = run_once(&b, &[1.0, 2.0, 3.0, 4.0], &|_| {});
+        if x0 < 0.0 {
+            assert_eq!(rc, 1);
+            assert_eq!(t.errors, vec![format!("unary {:#x} -2", 31 | (40 << 16))]);
+            continue;
+        }
+        assert_eq!(rc, 0);
+        assert_eq!(
+            t.errors,
+            vec![
+                format!("unary {:#x} 2", 31 | (40 << 16)),
+                "binary 17 42 2".to_string(),
+                "reduce op=0 law=2 aux=1 [1.0, 2.0, 3.0, 4.0]".to_string(),
+            ]
+        );
+        assert_eq!(t.f.lp, (42.0 * 10.0 + 2.0) + 10.0);
+    }
+}
+
+/// A site with dyn_lengths calls FN_CALL_KERNEL_DYN with its contract; a
+/// stateful site gets frame.states[site]; a backward call passes no
+/// adjoint buffer for an input outside the adjoint mask.
+#[test]
+fn kernel_sites_follow_their_contract() {
+    let mut b = Builder::new();
+    b.sites = vec![
+        SiteRec {
+            dyn_lengths: 0b101,
+            dyn_extent_in: 1,
+            dyn_capacity: 8,
+            ..Default::default()
+        },
+        SiteRec {
+            stateful: true,
+            adjoint_mask: 0b10,
+            ..Default::default()
+        },
+    ];
+    let fwd = b.begin_function();
+    let v = b.arg(8, 0);
+    let n = b.konst(5.0);
+    let y = b.vec(8);
+    b.emit(op::CALL_KERNEL, 0, 0, &[v, n], &[y], 0, 0, 0);
+    // Site 1's backward: inputs (a, b), primal (a, b), out, primal out.
+    let a = b.scalar();
+    let c = b.scalar();
+    let o = b.scalar();
+    b.cells(fwd, &[a, c, o]);
+    b.emit(op::CALL_KERNEL, 2, 2, &[a, c, a, c, o, o], &[], 0, 0, 1);
+    b.entries[0] = fwd;
+    let slr = b.serialize(&offsets());
+    let table = callouts();
+    let j = jit(&slr, 2);
+    let n_adj = b.functions[0].n_adj;
+    let mut t = TestFrame::new(&b, n_adj, (0..8).map(|k| k as f64).collect(), &table);
+    // Site 1 reaches the plain kernel callout, which fails: the entry stops
+    // there, after storing its context.
+    let rc = t.run(&j, 0);
+    assert_eq!(rc, 1);
+    assert_eq!(
+        t.errors,
+        vec![
+            "kernel_dyn dyn=0x10105 cap=8 n_in=2".to_string(),
+            "kernel".to_string()
+        ]
+    );
+    assert_eq!(t.ctx_u64(1, CTX_STATE as usize), 0x1000 + 8);
+    let in_adj = |k: usize| t.ctx_u64(1, CTX_IN_ADJ + 16 * k);
+    assert_eq!(in_adj(0), 0, "input 0 is outside the adjoint mask");
+    assert_ne!(in_adj(1), 0, "input 1 receives an adjoint");
+    assert_ne!(t.ctx_u64(1, CTX_IN), 0);
+}
+
+/// An entry from `stanli_jit_exec_entry`, called directly, leaves the same
+/// frame as `stanli_jit_exec_run`; the function is straight-line, so its
+/// body is light (`lower::light_body`) and keeps its scalars in variables.
+#[test]
+fn direct_entry_matches_exec_run() {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let x = b.arg(3, 0);
+    let i0 = b.konst(0.0);
+    let i1 = b.konst(1.0);
+    let x0 = b.extract(x, i0);
+    let x1 = b.extract(x, i1);
+    let p = b.binary(B_MUL, x0, x1);
+    let e = b.unary(U_EXP, p);
+    let s = b.binary(B_ADD, e, x0);
+    let d = b.binary(B_SUB, s, x1);
+    b.target_add(d);
+    b.entries[0] = fwd;
+    let data = noise(7, 3);
+    let off = offsets();
+    let slr = b.serialize(&off);
+    let table = callouts();
+    let j = jit(&slr, 2);
+
+    let mut by_run = TestFrame::new(&b, 0, data.clone(), &table);
+    assert_eq!(by_run.run(&j, 0), 0);
+
+    let mut f: *const u8 = std::ptr::null();
+    let mut base: *const u8 = std::ptr::null();
+    let rc = unsafe { crate::stanli_jit_exec_entry(j.exec, 0, &mut f, &mut base) };
+    assert_eq!(rc, crate::OK);
+    assert!(!f.is_null() && !base.is_null());
+    assert_eq!(unsafe { crate::stanli_jit_exec_current(j.exec) }, 1);
+    let entry: extern "C" fn(*mut u8, *const u8) -> i32 = unsafe { std::mem::transmute(f) };
+    let mut direct = TestFrame::new(&b, 0, data.clone(), &table);
+    // Twice: a second call starts from the frame that the first left.
+    for _ in 0..2 {
+        direct.f.lp = 0.0;
+        assert_eq!(entry(&mut *direct as *mut TestFrame as *mut u8, base), 0);
+    }
+    assert_eq!(by_run.state(), direct.state());
+    let want = (data[0] * data[1]).exp() + data[0] - data[1];
+    assert_eq!(direct.f.lp.to_bits(), want.to_bits());
+
+    // The module has no Bwd entry; bad arguments are refused.
+    let rc = unsafe { crate::stanli_jit_exec_entry(j.exec, 1, &mut f, &mut base) };
+    assert_eq!(rc, crate::EXEC_ERR_NO_ENTRY);
+    let rc = unsafe { crate::stanli_jit_exec_entry(j.exec, 99, &mut f, &mut base) };
+    assert_eq!(rc, crate::EXEC_ERR_NO_ENTRY);
+    let rc = unsafe { crate::stanli_jit_exec_entry(std::ptr::null(), 0, &mut f, &mut base) };
+    assert_eq!(rc, crate::EXEC_ERR_INVALID);
+    assert_eq!(
+        unsafe { crate::stanli_jit_exec_current(std::ptr::null()) },
+        0
+    );
+}
+
+// ---- values read from the pool and the data --------------------------------
+
+/// Fwd (entry 0) reads a Const vector `c` and an Arg vector `x` through an
+/// elementwise op, an extract, a gather, a reduce and a branch that yields
+/// `c`; a second function (entry 1) reads both without defining them.
+/// With `pinned`, they and the gather's indices are results of Fwd, which
+/// keeps them in `vals`. Returns the module and those three values.
+fn sourced(pinned: bool) -> (Builder, Vec<u32>) {
+    const N: i32 = 20;
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let c = b.konst_vec(&noise(3, N as usize));
+    let x = b.arg(N, 0);
+    let idx = b.arg(5, N as u32);
+    let p = b.emit1(op::BINARY, B_MUL, &[c, x], N);
+    let s = b.scalar();
+    b.emit(op::REDUCE, 0, 0, &[p], &[s], 0, 0, 0);
+    b.target_add(s);
+    let i3 = b.konst(3.0);
+    let e = b.extract(c, i3);
+    b.target_add(e);
+    let g = b.vec(5);
+    b.emit(op::GATHER, 0, 0, &[c, idx], &[g], 0, 0, 0);
+    b.target_add(g);
+    let one = b.konst(1.0);
+    let zero = b.konst(0.0);
+    let cond = b.cmp(C_GT, one, zero);
+    let rt = b.region(Vec::new());
+    let re = b.region(Vec::new());
+    b.cur.push(rt);
+    b.yield_(&[c]);
+    b.cur.pop();
+    b.cur.push(re);
+    b.yield_(&[x]);
+    b.cur.pop();
+    let picked = b.vec(N);
+    b.emit(op::IF, 0, 0, &[cond], &[picked], rt, 2, 0);
+    b.target_add(picked);
+    if pinned {
+        b.functions[fwd as usize].results = vec![c, x, idx];
+    }
+    let second = b.begin_function();
+    let q = b.emit1(op::BINARY, B_ADD, &[c, x], N);
+    b.target_add(q);
+    b.entries[0] = fwd;
+    b.entries[1] = second;
+    (b, vec![c, x, idx])
+}
+
+#[test]
+fn immutable_consts_and_args_are_read_in_place() {
+    let data = [
+        noise(4, 20),
+        (0..5).map(|k| ((k * 7 + 2) % 20) as f64).collect(),
+    ]
+    .concat();
+    let table = callouts();
+    for level in [0, 2] {
+        let (b, vs) = sourced(false);
+        let (r, _) = sourced(true);
+        let slr = b.serialize(&offsets());
+        let rslr = r.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let mut aliased = crate::lower::sourced_values(&m);
+        aliased.sort();
+        assert_eq!(aliased, vs);
+        let rm = crate::slr1::decode(&rslr).unwrap();
+        assert!(crate::lower::sourced_values(&rm).is_empty());
+
+        // Every slot starts as NaN: a read of c or x from vals would show.
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, 0, data.clone(), &table);
+        t.vals.fill(f64::NAN);
+        assert_eq!(t.run(&j, 0), 0);
+        assert_eq!(t.run(&j, 1), 0);
+        let rj = jit(&rslr, level);
+        let mut want = TestFrame::new(&r, 0, data.clone(), &table);
+        assert_eq!(want.run(&rj, 0), 0);
+        assert_eq!(want.run(&rj, 1), 0);
+        assert!(t.f.lp.is_finite());
+        assert_eq!(t.f.lp.to_bits(), want.f.lp.to_bits(), "level {level}");
+        assert_eq!(t.errors, want.errors);
+        // Nothing copied them into vals.
+        for &v in &vs {
+            let (_, len, off) = b.types[v as usize];
+            let slots = &t.vals[off as usize..off as usize + len as usize];
+            assert!(slots.iter().all(|s| s.is_nan()), "value {v} was copied");
+        }
+    }
+
+    // A kernel gets a pointer into the pool.
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let c = b.konst_vec(&[1.0, 2.0, 3.0]);
+    let y = b.vec(3);
+    b.emit(op::CALL_KERNEL, 0, 0, &[c], &[y], 0, 0, 0);
+    b.entries[0] = fwd;
+    let j = jit(&b.serialize(&offsets()), 2);
+    let mut t = TestFrame::new(&b, 0, Vec::new(), &table);
+    assert_eq!(t.run(&j, 0), 1);
+    assert_eq!(t.ctx_u64(0, CTX_IN) as usize, b.pool.as_ptr() as usize);
+}
+
+/// A Const whose slots an Insert's result shares is copied on every run:
+/// the second run reads the constant, not what the first run inserted.
+#[test]
+fn a_const_that_an_insert_overwrites_is_copied_every_run() {
+    let mut b = Builder::new();
+    let fwd = b.begin_function();
+    let c = b.konst_vec(&[5.0, 6.0, 7.0, 8.0]);
+    let i0 = b.konst(0.0);
+    let e = b.extract(c, i0);
+    let one = b.konst(1.0);
+    let e1 = b.binary(B_ADD, e, one);
+    let y = b.same_slots(c);
+    b.emit(op::INSERT, 0, 0, &[c, i0, e1], &[y], 0, 0, 0);
+    let r = b.extract(y, i0);
+    b.target_add(r);
+    b.entries[0] = fwd;
+    let slr = b.serialize(&offsets());
+    assert!(crate::lower::sourced_values(&crate::slr1::decode(&slr).unwrap()).is_empty());
+    let table = callouts();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, 0, Vec::new(), &table);
+        for _ in 0..2 {
+            t.f.lp = 0.0;
+            assert_eq!(t.run(&j, 0), 0);
+            assert_eq!(t.f.lp, 6.0, "level {level}");
+        }
+    }
+}
+
+// ---- scatter runs and the kernel-call cap ----------------------------------
+
+const A_SCATTER: u16 = 4;
+const DESCENDING: u8 = 1;
+
+/// A Scatter adjoint into a cell of `size` from `src` (length `ls`) at
+/// `idx`, in a function of its own; the cell starts at `base`. Returns the
+/// status, the adjoints and the errors.
+/// With `const_idx`, the indices are a pooled constant instead of data.
+fn scatter(
+    base: &[f64],
+    src: &[f64],
+    idx: &[f64],
+    law: u8,
+    const_idx: bool,
+) -> (i32, Vec<f64>, Vec<String>) {
+    let size = base.len() as i32;
+    let mut b = Builder::new();
+    let bwd = b.begin_function();
+    let dst = b.vec(size);
+    let s = b.arg(src.len() as i32, 0);
+    let i = if const_idx {
+        b.konst_vec(idx)
+    } else {
+        b.arg(idx.len() as i32, src.len() as u32)
+    };
+    b.emit(op::ADJ_ACCUM, A_SCATTER, law, &[dst, s, i], &[], 0, 0, 0);
+    b.cells(bwd, &[dst]);
+    b.entries[0] = bwd;
+    let n_adj = b.functions[bwd as usize].n_adj;
+    let data = [src, idx].concat();
+    let setup = |t: &mut TestFrame| t.adj[..base.len()].copy_from_slice(base);
+    let rc = same_at_levels(&b, n_adj, &data, &setup, &[0])[0];
+    let j = jit(&b.serialize(&offsets()), 2);
+    let table = callouts();
+    let mut t = TestFrame::new(&b, n_adj, data.clone(), &table);
+    setup(&mut t);
+    assert_eq!(t.run(&j, 0), rc);
+    (rc, t.adj[..base.len()].to_vec(), t.errors.clone())
+}
+
+/// What the interpreter leaves: each element added to its cell in order,
+/// up to the first bad index.
+fn scatter_want(base: &[f64], src: &[f64], idx: &[f64], desc: bool) -> Vec<f64> {
+    let mut c = base.to_vec();
+    let n = idx.len();
+    for k in 0..n {
+        let at = if desc { n - 1 - k } else { k };
+        let raw = idx[at];
+        if !(raw >= 0.0 && raw < c.len() as f64 && raw == raw.trunc()) {
+            break;
+        }
+        c[raw as usize] += src[if src.len() == 1 { 0 } else { at }];
+    }
+    c
+}
+
+/// The Scatter adjoint keeps a run of equal indices in a register and
+/// stores it when the index changes; the cells match adding each element
+/// in turn, bit for bit, ascending and descending, from a vector or a
+/// scalar, with runs and with indices that come back after a gap, and with
+/// indices from the data or from a pooled constant.
+#[test]
+fn scatter_runs_match_adding_in_order() {
+    const SIZE: usize = 12;
+    let base = noise(21, SIZE);
+    // Short of BULK_MIN, so the inline loop runs even ascending.
+    let idx: Vec<f64> = [3, 3, 3, 0, 0, 7, 3, 11, 11, 5, 5, 5, 5, 2]
+        .iter()
+        .map(|&k| k as f64)
+        .collect();
+    let src = noise(22, idx.len());
+    for (s, law, const_idx) in [
+        (src.clone(), 0, false),
+        (src.clone(), DESCENDING, false),
+        (vec![0.37], 0, false),
+        (vec![-1.5], DESCENDING, false),
+        (src.clone(), 0, true),
+        (src.clone(), DESCENDING, true),
+    ] {
+        let (rc, got, errs) = scatter(&base, &s, &idx, law, const_idx);
+        assert_eq!((rc, errs), (0, vec![]), "law {law}");
+        let want = scatter_want(&base, &s, &idx, law == DESCENDING);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "law {law} ls {}", s.len());
+    }
+}
+
+/// A bad index in the middle of a run stops the Scatter adjoint: the run
+/// so far is stored, and nothing at or after the bad index is added.
+#[test]
+fn scatter_runs_store_the_run_before_a_bad_index() {
+    const SIZE: usize = 8;
+    let base = noise(23, SIZE);
+    let src = noise(24, 10);
+    for (bad, err) in [
+        (SIZE as f64, format!("index {SIZE} of {SIZE}")),
+        (-1.0, format!("index -1 of {SIZE}")),
+        (2.5, "StanLIR: index is not an integer".to_string()),
+    ] {
+        for law in [0, DESCENDING] {
+            let mut idx: Vec<f64> = [1, 4, 4, 4, 4, 4, 6, 6, 0, 0]
+                .iter()
+                .map(|&k| k as f64)
+                .collect();
+            idx[if law == DESCENDING { 3 } else { 5 }] = bad;
+            let (rc, got, errs) = scatter(&base, &src, &idx, law, false);
+            assert_eq!(rc, 1, "{bad} law {law}");
+            assert_eq!(errs, vec![err.clone()], "{bad} law {law}");
+            let want = scatter_want(&base, &src, &idx, law == DESCENDING);
+            for k in 0..SIZE {
+                assert_eq!(
+                    got[k].to_bits(),
+                    want[k].to_bits(),
+                    "{bad} law {law} cell {k}"
+                );
+            }
+        }
+    }
+}
+
+/// The status and message of compiling `b`.
+fn compile_status(b: &Builder) -> (i32, String) {
+    let slr = b.serialize(&offsets());
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: 0,
+        opt_level: 2,
+        reserved: 0,
+    };
+    let mut code: Code = crate::empty_code();
+    let mut err = [0u8; 512];
+    let rc = unsafe {
+        crate::stanli_jit_compile(
+            slr.as_ptr(),
+            slr.len(),
+            &opt,
+            &mut code,
+            err.as_mut_ptr() as *mut std::ffi::c_char,
+            err.len(),
+        )
+    };
+    unsafe { crate::stanli_jit_code_free(&mut code) };
+    let len = err.iter().position(|&c| c == 0).unwrap_or(err.len());
+    (rc, String::from_utf8_lossy(&err[..len]).into_owned())
+}
+
+/// A module of `n` kernel calls, straight or in a loop body.
+fn kernel_calls(n: usize, in_loop: bool) -> Builder {
+    let mut b = Builder::new();
+    b.sites = vec![SiteRec::default()];
+    let fwd = b.begin_function();
+    let x = b.konst(1.0);
+    let call = |b: &mut Builder| {
+        for _ in 0..n {
+            let y = b.scalar();
+            b.emit(op::CALL_KERNEL, 0, 0, &[x], &[y], 0, 0, 0);
+        }
+    };
+    if in_loop {
+        let lo = b.konst(0.0);
+        let hi = b.konst(1.0);
+        b.for_loop(lo, hi, &[], |b, _, _| {
+            call(b);
+            vec![]
+        });
+    } else {
+        call(&mut b);
+    }
+    b.entries[0] = fwd;
+    b
+}
+
+/// A module with more kernel calls outside loops than the cap is refused
+/// as too large before anything is compiled; calls in a loop body do not
+/// count.
+#[test]
+fn kernel_calls_outside_loops_are_capped() {
+    let cap = crate::lower::MAX_STRAIGHT_KERNEL_CALLS;
+    let (rc, msg) = compile_status(&kernel_calls(cap + 1, false));
+    assert_eq!(rc, crate::ERR_TOO_LARGE, "{msg}");
+    assert!(
+        msg.contains(&format!("{} kernel calls outside loops", cap + 1)),
+        "{msg}"
+    );
+    let slr = |b: &Builder| crate::slr1::decode(&b.serialize(&offsets())).unwrap();
+    assert_eq!(
+        crate::lower::straight_kernel_calls(&slr(&kernel_calls(cap, false))),
+        cap
+    );
+    assert_eq!(
+        crate::lower::straight_kernel_calls(&slr(&kernel_calls(cap + 1, true))),
+        0
+    );
+    let (rc, msg) = compile_status(&kernel_calls(64, false));
+    assert_eq!(rc, 0, "{msg}");
+}

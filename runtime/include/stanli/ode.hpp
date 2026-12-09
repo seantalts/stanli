@@ -40,6 +40,10 @@ struct OdeSpec : RetainedCallback {
   // deprecated Stan Math wrappers delegate to, avoiding their per-callback
   // std::vector/Eigen adapter.
   bool legacy = false;
+  // True when the model called the *_tol form. Stan's messages name the
+  // function that the model called, so an ode_rk45 call reports "ode_rk45"
+  // although both forms run ode_rk45_tol.
+  bool with_tolerance = false;
   // The right-hand side's arguments after (t, y), in declaration order.
   // The deprecated interface always fills this with exactly three --
   // theta, x_r, x_i -- and the variadic ode_* interface with however many
@@ -49,12 +53,13 @@ struct OdeSpec : RetainedCallback {
   // ranges. Without it the fallback could only serve the deprecated
   // shape, and a right-hand side the compiler cannot take would lose
   // coverage rather than lose speed.
-  // The right-hand side, compiled. Falls back to the MIR interpreter when
-  // `prog.ok` is false; `prog.why` says what stopped it.
-  // Branchless double-forward/generated-reverse derivative payload for the
-  // direct coupled RK45/CKRK path. Null is an ordinary structural refusal;
-  // `prog` remains the exact nested-autodiff oracle and fallback.
-  std::shared_ptr<const IslandProg> direct_rk;
+  // The right-hand side, compiled into `prog` (RetainedCallback); the MIR
+  // interpreter serves it when the compiler refused (`prog_why`).
+  // The same program again when its double forward and reverse round
+  // exactly as stan-math's var evaluation does (exact_direct_callback), so
+  // the direct coupled RK45/CKRK and CVODES paths may use its Jacobian.
+  // Null is an ordinary refusal; `direct_rk_why` says why.
+  std::shared_ptr<const ir::StanLirProgram> direct_rk;
   std::string direct_rk_why;
   // Selection is fixed at lowering so the repeated kernel does no environment
   // lookup. STANLI_NO_ODE_DIRECT_RK leaves the payload present for a clean

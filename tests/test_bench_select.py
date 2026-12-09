@@ -10,61 +10,55 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import bench_select as select
 
-OPS = """slots=9 ops=3 result=8
-    0 CONCAT2    v=00 out=s3(len4) in=s1(l2),s2(l2)
-    1 CONCAT2    v=00 out=s4(len6) in=s3(l4),s2(l2)
-    2 TRANSPOSE  v=00 out=s5(len6) in=s4(l6)
+# Text in the format of execution_manifest --program.
+OPS = """program log_prob forward_only=0 parallel_blas=0 slots 2 4
+function 0 role=0 params %0 results %3
+  region 0 args
+    %1:e0r1l0f3s0[4] = CallKernel.0 law=0 flags=2 aux=0 (OP_CONCAT2) %0 %0
+    %2:e0r1l0f3s0[6] = CallKernel.0 law=0 flags=2 aux=1 (OP_CONCAT2) %1 %0
+    %3:e0r1l0f3s0[6] = CallKernel.0 law=0 flags=2 aux=2 (OP_TRANSPOSE) %2
+site 0 OP_CONCAT2 variant=0 mask=3 unit=0 udata=0 in 2 2 out 4 idata
 """
-NEW_OPS = """slots=9 ops=3 result=8
-    0 REP_MAT    v=00 out=s3(len6) in=s1(l1)
-    1 SET_SLICE_STRIDED_INPLACE v=00 out=s3(len6) in=s3(l6),s2(l2)
-    2 SET_SLICE_STRIDED_INPLACE v=00 out=s3(len6) in=s3(l6),s1(l2)
+NEW_OPS = OPS.replace("(OP_CONCAT2) %0 %0", "(OP_REP_MAT) %0").replace(
+    "(OP_CONCAT2) %1 %0", "(OP_SET_SLICE_STRIDED) %1 %0").replace(
+    "(OP_TRANSPOSE) %2", "(OP_SET_SLICE_STRIDED) %2 %0")
+
+LOOP_OPS = """program log_prob forward_only=0 parallel_blas=0 slots 1 1
+function 0 role=0 params %0 results %4
+  region 0 args
+    %1:e0r0l0f3s0 = For.0 law=0 flags=0 aux=0 %0
+      region 1 args %2:e1r0l0f4s0
+        %3:e0r1l0f3s0[4] = CallKernel.0 law=0 flags=2 aux=0 (OP_MATRIX_EXP) %0
+    %4:e0r0l0f3s0 = CallKernel.0 law=0 flags=2 aux=1 (OP_INDEX) %1
 """
 
-LOOP_OPS = """slots=7 ops=2 result=6
-    0 LOOP       v=00 out=s3(len2) in=s0(l1,P),s2(l1)
-          body slots=9 ops=3 outputs=s3
-              seq
-                  while cond=s6
-                      seq
-                        0 COMPARE    v=02 out=s6(len1) in=s1(l1),s5(l1) storage=transient active=0
-                       10 MATRIX_EXP v=00 out=s21(len4) in=s20(l4) idata=[2] storage=retained active=1
-                          alias dst=s19 src=s21
-    1 INDEX      v=00 out=s4(len1) in=s3(l2) idata=[0]
-"""
 
-
-def program(ops=OPS, islands="graph: 3 ops, 9 slots\n", mir="aa", wa_ops=OPS):
-    return dict(mir=mir, ops=ops, wa_ops=wa_ops, islands=islands)
+def program(ops=OPS, mir="aa", wa_ops=OPS):
+    return dict(mir=mir, ops=ops, wa_ops=wa_ops)
 
 
 class OpcodeTests(unittest.TestCase):
-    def test_counts_the_opcode_column_and_skips_the_header(self):
+    def test_counts_kernel_calls_and_skips_the_site_table(self):
         self.assertEqual(select.opcode_counts(OPS), {"CONCAT2": 2, "TRANSPOSE": 1})
 
     def test_model_prints_before_the_dump_are_ignored(self):
         printed = "Number of groups: 1\n\nGroup 1: [1,2]\n" + OPS
         self.assertEqual(select.opcode_counts(printed), {"CONCAT2": 2, "TRANSPOSE": 1})
 
+    def test_the_two_programs_split_at_the_write_array_header(self):
+        wa = OPS.replace("program log_prob", "program write_array")
+        self.assertEqual(select.split_programs(OPS + wa), (OPS, wa))
+        self.assertEqual(select.split_programs(OPS), (OPS, ""))
+
     def test_named_opcodes_match_whole_names_with_or_without_the_prefix(self):
-        ops = "slots=1 ops=1 result=0\n    0 CATEGORICAL_LOGIT v=00 out=s0(len1) in=\n"
+        ops = "    %1:e0r0l0f3s0 = CallKernel.0 law=0 flags=2 aux=0 (OP_CATEGORICAL_LOGIT) %0\n"
         self.assertEqual(select.used_opcodes(ops, ["OP_CATEGORICAL"]), [])
         self.assertEqual(select.used_opcodes(ops, ["CATEGORICAL_LOGIT"]), ["CATEGORICAL_LOGIT"])
 
-    def test_opcodes_called_from_an_island_count_as_used(self):
-        islands = "  FORWARD:\n    3  CALL      OP_LGAMMA r4 <- r2\n"
-        self.assertEqual(select.used_opcodes("slots=1 ops=0 result=0\n", ["OP_LGAMMA"],
-                                             islands), ["LGAMMA"])
-
-    def test_opcodes_inside_a_retained_loop_body_count(self):
-        self.assertEqual(select.opcode_counts(LOOP_OPS),
-                         {"LOOP": 1, "COMPARE": 1, "MATRIX_EXP": 1, "INDEX": 1})
+    def test_opcodes_inside_a_loop_body_count(self):
+        self.assertEqual(select.opcode_counts(LOOP_OPS), {"MATRIX_EXP": 1, "INDEX": 1})
         self.assertEqual(select.used_opcodes(LOOP_OPS, ["OP_MATRIX_EXP", "OP_ADD"]),
                          ["MATRIX_EXP"])
-
-    def test_control_lines_of_a_loop_body_are_not_opcodes(self):
-        self.assertNotIn("while", select.opcode_counts(LOOP_OPS))
-        self.assertNotIn("alias", select.opcode_counts(LOOP_OPS))
 
     def test_opcode_names_come_from_the_op_table(self):
         table = "  X(OP_ADD_N)                         \\\n  X(OP_CATEGORICAL)   \\\n"
@@ -83,21 +77,21 @@ class ChangeTests(unittest.TestCase):
     def test_summary_names_the_opcode_count_changes(self):
         self.assertEqual(select.program_change(program(), program(ops=NEW_OPS)),
                          "ops 3 -> 3: -CONCAT2 x2, -TRANSPOSE, +REP_MAT, "
-                         "+SET_SLICE_STRIDED_INPLACE x2")
+                         "+SET_SLICE_STRIDED x2")
 
     def test_a_change_only_inside_a_loop_body_is_a_program_change(self):
         replaced = LOOP_OPS.replace("MATRIX_EXP", "QUAD_FORM_SYM")
         self.assertEqual(select.program_change(program(LOOP_OPS), program(replaced)),
-                         "ops 4 -> 4: -MATRIX_EXP, +QUAD_FORM_SYM")
-        moved = LOOP_OPS.replace("storage=retained", "storage=transient")
+                         "ops 2 -> 2: -MATRIX_EXP, +QUAD_FORM_SYM")
+        moved = LOOP_OPS.replace("(OP_MATRIX_EXP) %0", "(OP_MATRIX_EXP) %2")
         self.assertEqual(select.program_change(program(LOOP_OPS), program(moved)),
-                         "ops 4 -> 4: same opcodes, different operands")
+                         "ops 2 -> 2: same opcodes, different operands")
 
-    def test_a_change_only_in_the_write_array_graph_is_a_program_change(self):
+    def test_a_change_only_in_the_write_array_program_is_a_program_change(self):
         replaced = LOOP_OPS.replace("MATRIX_EXP", "QUAD_FORM_SYM")
         self.assertEqual(select.program_change(program(wa_ops=LOOP_OPS),
                                                program(wa_ops=replaced)),
-                         "write_array ops 4 -> 4: -MATRIX_EXP, +QUAD_FORM_SYM")
+                         "write_array ops 2 -> 2: -MATRIX_EXP, +QUAD_FORM_SYM")
         self.assertEqual(select.program_change(program(wa_ops=""), program()),
                          "write_array ops 0 -> 3: +CONCAT2 x2, +TRANSPOSE")
         both = select.program_change(program(), program(ops=NEW_OPS, wa_ops=NEW_OPS))
@@ -109,18 +103,13 @@ class ChangeTests(unittest.TestCase):
                                                 ["OP_MATRIX_EXP", "OP_ADD"]),
                          ["MATRIX_EXP"])
 
-    def test_a_model_without_a_write_array_graph_dumps_nothing(self):
-        self.assertEqual(select.write_array_ops(1, "", "model has no write_array graph\n"),
-                         ("", None))
-        self.assertEqual(select.write_array_ops(0, OPS, ""), (OPS, None))
-        self.assertEqual(select.write_array_ops(1, "", "boom\n"), (None, "exit 1"))
-
-    def test_operand_and_island_and_mir_differences_are_reported(self):
-        moved = OPS.replace("s1(l2),s2", "s2(l2),s1")
+    def test_operand_and_mir_differences_are_reported(self):
+        moved = OPS.replace("(OP_CONCAT2) %1 %0", "(OP_CONCAT2) %0 %1")
         self.assertEqual(select.program_change(program(), program(ops=moved)),
                          "ops 3 -> 3: same opcodes, different operands")
-        self.assertEqual(select.program_change(program(), program(islands="graph: 4\n")),
-                         "islands differ")
+        site = OPS.replace("mask=3", "mask=1")
+        self.assertEqual(select.program_change(program(), program(ops=site)),
+                         "ops 3 -> 3: same opcodes, different operands")
         self.assertEqual(select.program_change(program(), program(mir="bb")),
                          "MIR differs; programs identical")
 
@@ -153,8 +142,6 @@ class ControlTests(unittest.TestCase):
             "oncobayes2_blrm_exnex_combo3"))
 
     def test_every_control_is_quiet_in_the_published_run(self):
-        if not SUMMARY.exists():
-            self.skipTest("no published corpus run")
         spread = relative_spread(SUMMARY)
         limit = max(MAX_SPREAD, MAX_SPREAD_MULTIPLE * statistics.median(spread.values()))
         for name in select.CONTROLS:
@@ -169,13 +156,13 @@ class SelectionTests(unittest.TestCase):
             changes={"a": "ops 3 -> 2: -TRANSPOSE"},
             opcode_users={"a": ["CATEGORICAL"], "b": ["CATEGORICAL"]},
             prep_flags={"c": "preparation 10.0 -> 20.0 ms"},
-            failures={"d": "base dump_ops failed (exit -6)"},
+            failures={"d": "base manifest failed (exit -6)"},
             controls=["e"])
         self.assertEqual(chosen, {
             "a": ["program: ops 3 -> 2: -TRANSPOSE", "uses CATEGORICAL"],
             "b": ["uses CATEGORICAL"],
             "c": ["preparation 10.0 -> 20.0 ms"],
-            "d": ["unresolved: base dump_ops failed (exit -6)"],
+            "d": ["unresolved: base manifest failed (exit -6)"],
             "e": ["control"]})
 
     def test_unknown_controls_are_rejected(self):

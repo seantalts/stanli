@@ -1,10 +1,11 @@
-// Logistic GLM: graph log_prob + gradient vs an all-var reference in the
+// Logistic GLM: op-list log_prob + gradient vs an all-var reference in the
 // same op order, at three fixed parameter vectors. case0-2 (OP_MATVEC): 10
 // ULP. The rest: bitwise.
 #include "expect.hpp"
 #include "models.hpp"
 #include <stanli/density_registry.hpp>
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
+#include <stanli/pairwise_sum.hpp>
 
 #include <stan/math.hpp>
 #include <cmath>
@@ -26,7 +27,7 @@ static void check_empty_glm(uint16_t opcode, const std::string& name) {
   using stan::math::var;
   constexpr int K = 2;
 
-  Graph g;
+  OpList g;
   const int X_slot = g.add_slot(0, false);
   const int alpha_slot = g.add_slot(1, true);
   const int beta_slot = g.add_slot(K, true);
@@ -44,7 +45,7 @@ static void check_empty_glm(uint16_t opcode, const std::string& name) {
   g.add_op(OP_MUL, {lp_slot, infinity_slot}, scaled_slot);
   g.result_slot = scaled_slot;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   ex.value_ptr(infinity_slot)[0] = std::numeric_limits<double>::infinity();
   ex.params_data()[0] = 0.4;
   ex.params_data()[1] = -0.3;
@@ -105,7 +106,7 @@ static void check_glm(const std::string& tag, uint16_t opcode, bool propto,
   append_glm_layout(idata, rows, cols, 0);
 
   const double seed = -0.73;
-  Graph g;
+  OpList g;
   const int Xs = g.add_slot(rows * cols, x_active);
   const int as = g.add_slot(alpha_len, true);
   const int bs = g.add_slot(cols, true);
@@ -121,7 +122,7 @@ static void check_glm(const std::string& tag, uint16_t opcode, bool propto,
   g.add_op(OP_MUL, {lp, ss}, total);
   g.result_slot = total;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   std::copy(X.begin(), X.end(), x_active ? ex.param_ptr(Xs) : ex.value_ptr(Xs));
   std::copy(a.begin(), a.end(), ex.param_ptr(as));
   std::copy(b.begin(), b.end(), ex.param_ptr(bs));
@@ -213,7 +214,7 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
   for (int i = 0; i < alpha_len; ++i) a[(size_t)i] = 0.15 - 0.08 * i;
   for (int i = 0; i < beta_len; ++i) b[(size_t)i] = 0.2 + 0.11 * i;
 
-  Graph g;
+  OpList g;
   const int Xs = g.add_slot(rows * cols, true);
   const int as = g.add_slot(alpha_len, true);
   const int bs = g.add_slot(beta_len, true);
@@ -225,7 +226,7 @@ static void check_tail_glm(const std::string& tag, uint16_t opcode, bool propto,
   g.add_op(OP_MUL, {lp, ss}, total);
   g.result_slot = total;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   std::copy(X.begin(), X.end(), ex.param_ptr(Xs));
   std::copy(a.begin(), a.end(), ex.param_ptr(as));
   std::copy(b.begin(), b.end(), ex.param_ptr(bs));
@@ -385,7 +386,7 @@ static void check_tail_glms() {
 // two logit contributions before adding that existing 0.1 changes one bit.
 static void test_categorical_existing_adjoint() {
   using namespace stanli;
-  Graph g;
+  OpList g;
   const int beta = g.add_slot(3, true);
   const int outcome = g.add_slot(1, false);
   const int cat = g.add_slot(1, false);
@@ -401,7 +402,7 @@ static void test_categorical_existing_adjoint() {
   g.add_op(OP_ADD, {cat, linear}, total);
   g.result_slot = total;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   std::fill(ex.params_data(), ex.params_data() + 3, -2.0);
   ex.value_ptr(outcome)[0] = 1.0;
   ex.value_ptr(scale)[0] = 0.1;
@@ -428,7 +429,7 @@ static void test_categorical_existing_adjoint() {
 // exact Stan tape it replaces.
 static void test_categorical_native_scalar() {
   using namespace stanli;
-  Graph g;
+  OpList g;
   const int theta = g.add_slot(3, true);
   const int outcome = g.add_slot(1, false);
   const int cat = g.add_slot(1, false);
@@ -447,7 +448,7 @@ static void test_categorical_native_scalar() {
   g.add_op(OP_ADD, {scaled_cat, linear}, total);
   g.result_slot = total;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   const double point[3] = {0.2, 0.7, 0.1};
   std::copy(std::begin(point), std::end(point), ex.params_data());
   ex.value_ptr(outcome)[0] = 2.0;
@@ -796,7 +797,7 @@ static void test_categorical_logit_rows_bits() {
 // unselected probability also pins Stan Math's disconnected-log topology.
 static void test_categorical_array_scaled() {
   using namespace stanli;
-  Graph g;
+  OpList g;
   const int theta = g.add_slot(2, true);
   const int outcomes = g.add_slot(6, false);
   const int cat = g.add_slot(1, false);
@@ -807,7 +808,7 @@ static void test_categorical_array_scaled() {
   g.add_op(OP_MUL, {cat, scale}, total);
   g.result_slot = total;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   ex.params_data()[0] = 1.0;
   ex.params_data()[1] = 0.0;
   std::fill(ex.value_ptr(outcomes), ex.value_ptr(outcomes) + 6, 1.0);
@@ -848,14 +849,14 @@ static void test_categorical_glm_long_sum() {
   const double alpha[cats] = {100, 99.75, 99.5, 99.125};
   const double beta[cats] = {0, 0.3125, 0.625, 0.9375};
 
-  Graph g;
+  OpList g;
   const int Xs = g.add_slot(rows, true);
   const int as = g.add_slot(cats, true);
   const int bs = g.add_slot(cats, true);
   const int lp = g.add_slot(1, false);
   g.add_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {Xs, as, bs}, lp, idata);
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   std::copy(X.begin(), X.end(), ex.param_ptr(Xs));
   std::copy(alpha, alpha + cats, ex.param_ptr(as));
   std::copy(beta, beta + cats, ex.param_ptr(bs));
@@ -948,7 +949,7 @@ static void test_ordered_logistic_glm_data_x_edges() {
     std::vector<double> cuts((size_t)n_cuts);
     for (int k = 0; k < n_cuts; ++k) cuts[(size_t)k] = -1.1 + 0.8 * k;
 
-    Graph g;
+    OpList g;
     const int xs = g.add_slot(rows * cols, false);
     const int bs = g.add_slot(cols, beta_param);
     const int cs = g.add_slot(n_cuts, cuts_param);
@@ -960,7 +961,7 @@ static void test_ordered_logistic_glm_data_x_edges() {
         static_cast<uint8_t>((propto ? 0x80u : 0u) | mask);
     g.result_slot = lp;
 
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     if (!X.empty()) std::copy(X.begin(), X.end(), ex.value_ptr(xs));
     if (!beta.empty())
       std::copy(beta.begin(), beta.end(),
@@ -1045,7 +1046,7 @@ static void test_ordered_logistic_glm_data_x_edges() {
     std::vector<int> idata;
     for (int i = 0; i < rows; ++i) idata.push_back(1 + (i % (n_cuts + 1)));
     append_glm_layout(idata, rows, cols, 0);
-    Graph g;
+    OpList g;
     const int xs = g.add_slot(rows * cols, false);
     const int bs = g.add_slot(cols, true);
     const int cs = g.add_slot(n_cuts, true);
@@ -1054,15 +1055,17 @@ static void test_ordered_logistic_glm_data_x_edges() {
         g.add_op(OP_ORDERED_LOGISTIC_GLM_LPMF, {xs, bs, cs}, lp, idata);
     g.ops[(size_t)op].variant = 0x06u;
     g.result_slot = lp;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     for (int i = 0; i < rows * cols; ++i)
       ex.value_ptr(xs)[i] = std::sin(0.3 * i);
-    auto load_base = [&](Executor& e) {
-      e.param_ptr(bs)[0] = 0.4;
-      e.param_ptr(bs)[1] = -0.3;
-      e.param_ptr(cs)[0] = -1.0;
-      e.param_ptr(cs)[1] = 0.2;
-      e.param_ptr(cs)[2] = 1.4;
+    // The parameter vector holds the 2 coefficients, then the 3 cut points.
+    auto load_base = [&](auto& e) {
+      double* p = e.params_data();
+      p[0] = 0.4;
+      p[1] = -0.3;
+      p[2] = -1.0;
+      p[3] = 0.2;
+      p[4] = 1.4;
     };
     load_base(ex);
     double g0[5] = {};
@@ -1111,7 +1114,7 @@ static void test_ordered_logistic_glm_data_x_edges() {
     double tg[4][5] = {};
     for (int t = 0; t < 4; ++t) {
       threads.emplace_back([&, t] {
-        Executor copy(ex);
+        Executor copy(ex.executor());
         load_base(copy);
         for (int iter = 0; iter < 50; ++iter) tv[t] = copy.gradient(tg[t]);
       });
@@ -1128,7 +1131,7 @@ static void test_ordered_logistic_glm_data_x_edges() {
 int main() {
   using namespace stanli;
   auto m = testmodels::logistic_glm();
-  Executor ex(std::move(m.graph));
+  OpListRunner ex(std::move(m.graph));
   testmodels::fill_logistic_glm_data(m, ex);
   const int NP = 4;
 

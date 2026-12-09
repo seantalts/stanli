@@ -34,6 +34,7 @@
 #include <optional>
 #include <set>
 #include <functional>
+#include <iterator>
 #include <new>
 #include <sstream>
 #include <stdexcept>
@@ -451,25 +452,28 @@ void test_errors(const std::vector<Fixture>& fixtures) {
   const Fixture* both = find(fixtures, "wapar_both_error");
   if (!lp || !wa || !both) return;
   const int before = live_threads();
-  const std::string lp_message = "append_row column mismatch";
-  const std::string no_path = "STANLI_NO_INTERPRETER is set";
+  const std::string lp_message =
+      "log_prob cannot be compiled: an extent or index is not an integer known "
+      "at compile time";
 
   // log_prob fails; write_array lowers cleanly beside it.
   same_thrown_both_ways(*lp, "log_prob error", lp_message);
-  // write_array falls back to the interpreter: a note on the model, and under
-  // STANLI_NO_INTERPRETER the construction error.
+  // write_array has no interpreter fallback: this model's run-time integer
+  // density lowers completely, so it constructs the same way in parallel,
+  // in sequence and under STANLI_NO_INTERPRETER, with no fallback noted.
   {
     const Run par = construct_parallel(*wa);
     const Run seq = construct_sequential(*wa);
-    expect_same("write_array fallback: parallel vs sequential", par.text,
-                seq.text);
-    expect(
-        par.text.find("fallbacks [generated quantities") != std::string::npos,
-        "write_array fallback is noted");
+    expect_same("write_array without fallback: parallel vs sequential",
+                par.text, seq.text);
+    expect(par.text.find("fallbacks [") == std::string::npos,
+           "write_array needs no fallback");
     expect(par.parallel == kThreaded,
-           "the fallback model lowered on the second thread");
+           "the write_array model lowered on the second thread");
     EnvGuard strict("STANLI_NO_INTERPRETER", "1");
-    same_thrown_both_ways(*wa, "STANLI_NO_INTERPRETER", no_path);
+    const Run strict_run = construct_parallel(*wa);
+    expect_same("STANLI_NO_INTERPRETER constructs the same model",
+                strict_run.text, par.text);
   }
   // Both sides have something to say: the log_prob error is the one a
   // sequential construction reaches first, with or without the strict switch.
@@ -554,7 +558,7 @@ void test_worker() {
 }
 
 // The BridgeStan facade builds its model through the same compile_model, then
-// derives the column names, the interpreter probe and the warning from it.
+// derives the column names and any messages from it.
 struct BsRun {
   std::string text;
   std::vector<std::string> messages;
@@ -651,9 +655,11 @@ void test_bridgestan_facade(const std::vector<Fixture>& fixtures) {
       refs.push_back(std::move(r));
     }
   }
-  bool saw_warning = false;
-  for (const Reference& r : refs) saw_warning |= !r.messages.empty();
-  expect(saw_warning, "the facade announces an interpreter fallback");
+  // The interpreter fallback and its warning are gone, so a model may announce
+  // nothing. What is checked is that the parallel policy announces the same
+  // messages as the sequential one.
+  expect(refs.size() == std::size(kFacadeModels),
+         "every facade model is in the fixtures");
   EnvGuard force("STANLI_PARALLEL_WA", "1");
   for (const Reference& r : refs) {
     std::vector<std::string> messages;

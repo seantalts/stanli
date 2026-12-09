@@ -190,6 +190,9 @@ def _limbs_of_doubles(a, beta):
     if not np.all(np.isfinite(a)):
         return None
     m, ex = np.frexp(a)
+    # frexp returns int32 exponents; widen them so the int64 sentinels below
+    # stay in range under NumPy 2's type promotion rules.
+    ex = ex.astype(np.int64)
     nz = a != 0
     mant = np.where(nz, np.ldexp(np.abs(m), 53), 0.0).astype(np.int64)
     low = np.where(nz, mant & -mant, 1)

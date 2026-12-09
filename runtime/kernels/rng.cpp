@@ -12,9 +12,9 @@
 // with vector and matrix arguments. The stream is evaluation state, not
 // graph/model state, so callers can interleave independent chains through one
 // compiled model without sharing or resetting a stream.
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <algorithm>
 #include <cstddef>

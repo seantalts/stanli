@@ -4,9 +4,9 @@
 #include "expect.hpp"
 
 #include <stanli/builtin_registry.hpp>
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
 
 #include <stan/math.hpp>
 
@@ -759,7 +759,7 @@ void test_executor_reuse_and_threads() {
     const DlmInputs d0 = make_random_inputs(r, T, n, v_matrix, 6001);
     const std::vector<double> packed0 = d0.pack();
 
-    Graph g;
+    OpList g;
     const int y_slot = g.add_slot(r * T, true);
     const int p_slot = g.add_slot(static_cast<int64_t>(packed0.size()), true);
     const int out_slot = g.add_slot(1, false);
@@ -768,7 +768,8 @@ void test_executor_reuse_and_threads() {
     g.ops.back().variant = static_cast<uint8_t>(1u | kMatrixActiveForward);
     g.result_slot = out_slot;
 
-    Executor ex(g);
+    // Both inputs are parameters, so the list has no data to fill.
+    Executor ex(lower_oplist(g, {}));
     const size_t n_params = static_cast<size_t>(r * T + packed0.size());
 
     // Multi-call reuse with varying inputs + interleaved forward_value_only.
@@ -845,7 +846,7 @@ void test_program_call_var_replay() {
     const int32_t y_len = static_cast<int32_t>(d.y.size());
     const int32_t p_len = static_cast<int32_t>(packed.size());
 
-    Program::Call call;
+    KernelCall call;
     call.opcode = OP_GAUSSIAN_DLM_OBS_LPDF;
     call.variant = 0;
     call.input_adjoint_mask = 3u;

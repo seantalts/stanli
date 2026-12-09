@@ -548,7 +548,7 @@ The implementation story is intentionally elsewhere. For a conceptual
 overview, read [How stanli works](../../docs/how-it-works.md). For graph re-rolling, lane
 partitioning, generated adjoints, tape islands, the compiled ODE right-hand
 side, and their targeted A/B measurements, read
-[Graph optimizations and performance work](../../runtime/src/OPTIMIZATIONS.md).
+[Graph optimizations and performance work](../../docs/internal/archive/graph-engine-optimizations.md).
 
 ## New measurements
 

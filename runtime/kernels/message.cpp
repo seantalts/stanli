@@ -15,14 +15,14 @@
 // the runtime values of the op's inputs, assembled at forward time
 // because that is the only time the values exist. CmdStan formats a
 // vector as `[1,2,3]` and a scalar bare, and so does this.
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/message.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 #include <stanli/rejection.hpp>
-#include <stanli/program.hpp>
+#include <stanli/kernel_call.hpp>
 #include <stanli/structured_check.hpp>
 
 #include <stan/math/prim/err/check_cholesky_factor.hpp>
@@ -438,9 +438,11 @@ void check_bound_value(const double* values, int64_t len, const double* bound,
     gather(values, leaf, y_leaf);
     if (!scalar_bound) gather(bound, leaf, b_leaf);
     std::string element_name = name;
-    for (size_t d = 0; d < outer_rank; ++d)
-      element_name += (d == 0 ? "[" : ", ") + std::to_string(index[d] + 1);
-    if (outer_rank > 0) element_name += "]";
+    if (geometry.name_outer) {
+      for (size_t d = 0; d < outer_rank; ++d)
+        element_name += (d == 0 ? "[" : ", ") + std::to_string(index[d] + 1);
+      if (outer_rank > 0) element_name += "]";
+    }
     using Vec = Eigen::Map<const Eigen::VectorXd>;
     using Mat = Eigen::Map<const Eigen::MatrixXd>;
     const auto with_bound = [&](const auto& y, auto make) {
@@ -700,6 +702,73 @@ void all_integer_density_fwd(KernelCtx& ctx) {
 
 void all_integer_density_bwd(KernelCtx&) {}
 
+// OP_RUNTIME_INT_DENSITY (density_registry.hpp): plan the call on the
+// integers this evaluation holds, then run the registered kernel forward.
+void runtime_int_density_fwd(KernelCtx& ctx) {
+  const auto& call = *static_cast<const RuntimeIntDensity*>(ctx.udata);
+  const DensitySpec& spec = *call.spec;
+  std::vector<DensityCallArgument> arguments;
+  arguments.reserve(call.arguments.size());
+  for (const RuntimeIntDensity::Argument& a : call.arguments) {
+    if (!a.integer) {
+      arguments.push_back(a.plan);
+      continue;
+    }
+    std::vector<int> values((size_t)a.len);
+    for (int64_t k = 0; k < a.len; ++k)
+      values[(size_t)k] = static_cast<int>(ctx.in[0].data[a.offset + k]);
+    arguments.push_back(
+        integer_density_argument(std::move(values), a.scalar, a.data_only));
+  }
+  DensityCallPlan plan;
+  try {
+    plan = density_call_plan(spec, arguments, call.propto);
+  } catch (const DensitySizeError& error) {
+    throw std::invalid_argument(call.name + ": " + error.what());
+  }
+  if (spec.evaluation == DensityEvaluationPolicy::AllInteger) {
+    ctx.out.data[0] = evaluate_packed_all_integer_density(
+        spec.all_integer, plan.idata.data(), (int64_t)plan.idata.size(),
+        AllIntegerMode::of(plan.variant).propto);
+    return;
+  }
+  if (plan.empty_result) {
+    ctx.out.data[0] = 0.0;
+    return;
+  }
+  KernelCall inner;
+  inner.opcode = spec.opcode;
+  inner.variant = plan.variant;
+  inner.input_adjoint_mask = 0;
+  int32_t next = 0;
+  const int reals = ctx.n_in - 1 + (plan.data_term ? 1 : 0);
+  inner.n_in = (int8_t)reals;
+  for (int k = 0; k < reals; ++k) {
+    inner.in[k] = next;
+    inner.in_len[k] = k + 1 < ctx.n_in ? (int32_t)ctx.in[k + 1].len : 1;
+    next += inner.in_len[k];
+  }
+  inner.out = next;
+  inner.out_len = 1;
+  next += 1;
+  inner.idata = std::move(plan.idata);
+  if (!bind_call(inner))
+    throw std::logic_error(call.name + ": graph kernel is unavailable");
+  inner.scratch_len = (int32_t)kernel_call_scratch(
+      find_kernel(spec.opcode)->scratch_size, inner.opcode, inner.variant,
+      inner.n_in, inner.in_len, inner.out_len, inner.idata.data(),
+      (int64_t)inner.idata.size(), nullptr);
+  inner.scratch = next;
+  next += inner.scratch_len;
+  std::vector<double> registers((size_t)next, 0.0);
+  for (int k = 0; k + 1 < ctx.n_in; ++k)
+    std::copy(ctx.in[k + 1].data, ctx.in[k + 1].data + ctx.in[k + 1].len,
+              registers.begin() + inner.in[k]);
+  if (plan.data_term) registers[(size_t)inner.in[reals - 1]] = *plan.data_term;
+  run_call(inner, registers.data(), ctx.eval_state);
+  ctx.out.data[0] = registers[(size_t)inner.out];
+}
+
 }  // namespace
 
 void register_message_kernels() {
@@ -714,6 +783,8 @@ void register_message_kernels() {
   register_kernel(
       OP_ALL_INTEGER_DENSITY,
       Kernel{all_integer_density_fwd, all_integer_density_bwd, nullptr});
+  register_kernel(OP_RUNTIME_INT_DENSITY,
+                  Kernel{runtime_int_density_fwd, nullptr, nullptr});
   register_kernel(OP_REJECT, Kernel{reject_fwd, nullptr, nullptr});
   register_kernel(OP_PRINT, Kernel{print_fwd, nullptr, nullptr});
 }

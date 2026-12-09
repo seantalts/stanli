@@ -4,7 +4,7 @@
 // includes Eigen.
 #include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/kernel_types.hpp>
 
 #ifdef STANLI_ACCELERATE
 #include <atomic>
@@ -28,7 +28,7 @@ void dtrtri_(const char* uplo, const char* diag, const int* n, double* a,
 // one gave the right inverse in every call that we tested, though with
 // threads not always the single-threaded bits. The symbol exists
 // from macOS 13.3, so it is a weak import and the library still loads on
-// macOS 11. Only accelerated ops call it, and accelerate_dense_ops gives ops
+// macOS 11. Only accelerated ops call it, and pass_dense_blas gives ops
 // those opcodes only where BLASSetThreading exists (macOS 15 and later).
 void dpotri_new(const char* uplo, const int* n, double* a, const int* lda,
                 int* info) __asm("_dpotri$NEWLAPACK")
@@ -56,7 +56,7 @@ namespace {
 
 std::atomic<uint64_t> g_calls{0};
 
-// The classic interface takes 32-bit integers. Graph sizes are int64_t, and
+// The classic interface takes 32-bit integers. Kernel lengths are int64_t, and
 // a dimension past INT_MAX would be truncated silently.
 int dim(int64_t v) {
   if (v < 0 || v > 2147483647)
@@ -211,29 +211,6 @@ bool accelerated_kernels_active(bool thread_control_available) {
 #else
   (void)thread_control_available;
   return false;
-#endif
-}
-
-int accelerate_dense_ops(Graph& g) {
-  return accelerate_dense_ops(g, blas_thread_control_available());
-}
-
-int accelerate_dense_ops(Graph& g, bool thread_control_available) {
-#ifdef STANLI_ACCELERATE
-  if (!accelerated_kernels_active(thread_control_available)) return 0;
-  int changed = 0;
-  for (Op& op : g.ops) {
-    const uint16_t to = blas::accelerated_opcode(op, g.slots.data());
-    if (to != op.opcode) {
-      op.opcode = to;
-      ++changed;
-    }
-  }
-  return changed;
-#else
-  (void)g;
-  (void)thread_control_available;
-  return 0;
 #endif
 }
 

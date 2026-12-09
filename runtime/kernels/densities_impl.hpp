@@ -14,8 +14,9 @@
 #ifndef STANLI_KERNELS_DENSITIES_IMPL_HPP
 #define STANLI_KERNELS_DENSITIES_IMPL_HPP
 
-// Deliberately depend on the kernel-facing layouts rather than graph.hpp:
-// otherwise any Graph or Executor edit reinstantiates every density shard.
+// Deliberately depend on the kernel-facing layouts rather than on the
+// program and runner headers: otherwise any edit to those reinstantiates
+// every density shard.
 #include "density_fused.hpp"
 
 #include <stanli/kernel_types.hpp>
@@ -227,9 +228,9 @@ template <int NArgs, int Tier, unsigned VecMask = 0, typename FProp,
 void density_fwd_v(KernelCtx& ctx, FProp&& fp, FFull&& ff) {
   // A density with a vector-only argument has no elementwise form to
   // instantiate -- the per-lane binding hands every argument over as a
-  // scalar, which is exactly what VecMask exists to forbid. reroll.cpp
-  // never fuses these (they are in neither of its opt-in lists), so the
-  // bit cannot arrive; refuse rather than write one element of N.
+  // scalar, which is exactly what VecMask exists to forbid. No lowering
+  // emits the elementwise mode for these, so the bit cannot arrive; refuse
+  // rather than write one element of N.
   if constexpr (VecMask != 0) {
     if (density_mode(ctx).elementwise)
       throw std::runtime_error(
@@ -401,16 +402,16 @@ int64_t density_scratch(const Op& op, const Slot* slots) {
   }
 
 // Distribution functions: one form, no propto, and no elementwise
-// variant either. reroll.cpp only ever fuses opcodes it opts in by name,
-// and cdfs are not among them, so the elementwise mode cannot arrive -- writing
+// variant either. No lowering emits the elementwise mode for a cdf, so it
+// cannot arrive -- writing
 // this separately from density_fwd_v is what keeps the per-lane binding
 // from being instantiated for 75 functions that will never use it. It is
 // not merely wasted code: some cdfs do not survive being handed a bare
 // scalar rvar where their vector overload expects a container.
 template <int NArgs, typename F>
 void cdf_fwd(KernelCtx& ctx, F&& f) {
-  // Cannot happen today -- reroll.cpp opts densities into the fusion by
-  // opcode and cdfs are in neither list -- but the failure if it ever did
+  // Cannot happen today -- no lowering emits the elementwise mode for a cdf
+  // -- but the failure if it ever did
   // would be silent: out would be len N and only element 0 written. Say
   // so instead. The branch costs nothing next to an incomplete beta.
   if (density_mode(ctx).elementwise)

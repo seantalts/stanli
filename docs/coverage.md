@@ -81,7 +81,7 @@ gradient entry in ULP of the largest entry
 Boost's gamma sampler. The macOS `tan` is 0.97 ULP from the true value at one
 draw, and Linux and Windows round it correctly, which moves a correlation near
 0.25 by 16 ULP of its own size. The gate counts an output in ULP of its own
-size, so these values need ledger entries on Linux and Windows. The second difference is between stanli and Stan Math. In the graph kernel
+size, so these values need ledger entries on Linux and Windows. The second difference is between stanli and Stan Math. In the kernel
 for `logit`, stanli divides the incoming adjoint by `x * (1 - x)` where Stan
 Math multiplies it by `1 / (x - x * x)`. Near `x = 1` the second form loses
 digits to cancellation. Against exact arithmetic stanli is within one ULP at
@@ -98,12 +98,12 @@ The name metric in the table above does not show these gaps:
   nine-argument forms are refused because the kernel layout has five inputs
   (six unexpected-unsupported signatures and two generator gaps).
 - `wiener_lcdf_unnorm` and `wiener_lccdf_unnorm` with all-real arguments have
-  no graph operation and are refused.
+  no kernel and are refused.
 - `gp_dot_prod_cov` is refused. The other five GP kernels work in every
   form that Stan has, square and cross-covariance: exponentiated quadratic,
   Matern 3/2, Matern 5/2, exponential and periodic.
-- Complex arguments and results are refused by policy. The graph holds real
-  and integer values only.
+- Complex arguments and results are refused by policy. A StanLIR program holds
+  real and integer values only.
 - Tuples work in data, parameters, locals, generated quantities and user
   functions; stanli replaces each with one variable per component before
   running the model. Three library functions return tuples stanli computes:
@@ -215,7 +215,7 @@ focused fixtures cover the implemented forms.
 ## How functions enter the runtime
 
 A Stan function reaches the runtime in one of three ways. It can lower to
-existing graph operations when that preserves the value, the validation checks
+existing StanLIR operations when that preserves the value, the validation checks
 and Stan's `propto` behavior. It can reuse an existing kernel layout when its
 shapes and activity rules match one. Otherwise a runtime operation calls the
 Stan Math template directly. That operation records partials into scratch space

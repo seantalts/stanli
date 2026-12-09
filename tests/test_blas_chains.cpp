@@ -14,12 +14,16 @@
 // the chains fill them.
 //
 // Without the accelerated kernels these models run the plain kernels, no
-// BLAS thread can start, and parallel_blas changes nothing, so every mode
-// skips; test_multichain checks that chains in threads draw what each
-// chain draws alone.
+// BLAS thread can start, and parallel_blas changes nothing, so CMake does not
+// register this test there; test_multichain checks that chains in threads
+// draw what each chain draws alone. CMake registers it only with the
+// embedded compiler, threaded chains and the accelerated kernels, and the
+// free and filled modes only with developer switches, so a library without
+// any of these fails it.
 //
 // Arguments: gp|product default|free|filled.
 #include "accelerated_kernels.hpp"
+#include "build_expectations.hpp"
 #include "env_helpers.hpp"
 
 #include <stanli/capi.h>
@@ -288,13 +292,12 @@ void check_model(const char* name, const char* code, const std::string& data,
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (!stanli_has_embedded_stanc()) {
-    std::printf("SKIP: this build does not embed stanc\n");
-    return 77;
-  }
+  if (!require_embedded_stanc("test_blas_chains")) return 1;
   if (!stanli_thread_safe()) {
-    std::printf("SKIP: this build runs chains sequentially\n");
-    return 77;
+    std::fprintf(stderr,
+                 "FAIL this library runs chains sequentially, but CMake "
+                 "registers test_blas_chains only with STANLI_THREADS\n");
+    return 1;
   }
   // Adaptation notices and early rejections are expected with short runs.
   stanli_capture_messages(1);
@@ -312,15 +315,19 @@ int main(int argc, char** argv) {
   const int state = accelerated_kernels_state();
   if (state < 0) return 1;
   if (state == 0) {
-    std::printf(
-        "SKIP: no accelerated dense kernels here, so no BLAS thread can "
-        "start and parallel_blas changes nothing\n");
-    return 77;
+    std::fprintf(stderr,
+                 "FAIL the accelerated dense kernels are off, but CMake "
+                 "registers test_blas_chains only where they run\n");
+    return 1;
   }
   if (mode != Mode::Default) {
     if (!debug_switches_available()) {
-      std::printf("SKIP: STANLI_PERFORMANCE_CORES needs developer switches\n");
-      return 77;
+      std::fprintf(stderr,
+                   "FAIL the %s mode sets STANLI_PERFORMANCE_CORES, a "
+                   "developer switch this build ignores; CMake registers it "
+                   "only with STANLI_DEBUG_SWITCHES\n",
+                   mode_name.c_str());
+      return 1;
     }
     test_setenv("STANLI_PERFORMANCE_CORES", mode == Mode::Free ? "64" : "4");
   }

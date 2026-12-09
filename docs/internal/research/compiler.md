@@ -1,7 +1,7 @@
 # Compiler, layout and preparation research
 
 Read the [contributor map](../../hacking.md), [lowering walkthrough](../../lowering-walkthrough.md)
-and [optimization contracts](../../../runtime/src/OPTIMIZATIONS.md) for current
+and [optimization contracts](../archive/graph-engine-optimizations.md) for current
 code ownership and eligibility. Historical plans describe how those contracts
 evolved; verify completion in source rather than executing old task lists.
 

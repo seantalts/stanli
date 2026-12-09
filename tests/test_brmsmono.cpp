@@ -10,14 +10,10 @@
 // every model with an `mo()` term failed to compile. The corpus models
 // sw_mono and s2_mo_simo_prior carry the same function and are replayed
 // against CmdStan, which pins the folded constant. What stays here is
-// what that replay cannot see: island activation and destination
-// forwarding on this fixture, and repeated evaluation at one point.
+// what that replay cannot see: repeated evaluation at one point.
 #include <stanli/compile.hpp>
-#include <stanli/island.hpp>
-#include <stanli/optable.hpp>
 
 #include "expect.hpp"
-#include "env_helpers.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -32,49 +28,7 @@ int main() {
   DataMap data = DataMap::from_json_file("tests/fixtures/brmsmono.json");
   const std::string mir = slurp("tests/fixtures/brmsmono.mir");
   CompiledModel cm = compile_model(mir, data);
-  auto island_count = [](const Graph& g) {
-    int n = 0;
-    for (const Op& op : g.ops)
-      if (op.opcode == OP_ISLAND) ++n;
-    return n;
-  };
-  // Destination forwarding makes this marginal program look cheaper but the
-  // resulting newly activated island measures slower than the graph. It may
-  // optimize an explicitly forced island, but must not change the default
-  // activation decision used to price the feature.
-  expect_true("destination forwarding does not activate a marginal island",
-              island_count(cm.graph) == 0);
-  // CSE shares the loop's sum calls, and a shared call stays on the graph,
-  // which leaves no run long enough to carve. Without CSE the loop is one
-  // run, priced just above its ops.
-  test_setenv("STANLI_NO_CSE", "1", 1);
-  CompiledModel unshared = compile_model(mir, data);
-  test_setenv("STANLI_ISLAND_ALWAYS", "1", 1);
-  CompiledModel forced = compile_model(mir, data);
-  test_setenv("STANLI_NO_PROGRAM_DEST_FORWARD", "1", 1);
-  CompiledModel unforwarded = compile_model(mir, data);
-  test_unsetenv("STANLI_NO_PROGRAM_DEST_FORWARD");
-  test_unsetenv("STANLI_ISLAND_ALWAYS");
-  test_unsetenv("STANLI_NO_CSE");
-  if (debug_switches_available()) {
-    expect_true("destination forwarding does not activate the unshared run",
-                island_count(unshared.graph) == 0);
-    expect_true("marginal island remains available when forced",
-                island_count(forced.graph) == 1);
-  }
-  auto island_instructions = [](const Graph& g) {
-    size_t n = 0;
-    for (const Op& op : g.ops)
-      if (op.opcode == OP_ISLAND)
-        n += static_cast<const IslandProg*>(op.udata)->code.size();
-    return n;
-  };
-  if (debug_switches_available())
-    expect_true("forced island still receives destination forwarding",
-                island_instructions(forced.graph) <
-                    island_instructions(unforwarded.graph));
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
 
   // Intercept, sigma, bsp_1, and simo_1 (a simplex[2], so 1 free).
   const int64_t n = ex.n_params();

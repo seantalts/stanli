@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """write_array cases checked against what CmdStan's write_array does.
 
-Each case runs through the compiled write_array graph, with the interpreter
-fallback refused, and again through the MIR interpreter, and both must give
-the expected row or the expected error.
+Each case runs through the compiled write_array, which has no interpreter
+fallback, and must give the expected row or the expected error. A model
+that write_array cannot compile is refused when it loads.
 """
 import json
 import os
@@ -52,8 +52,8 @@ model {
 }
 """, {}, {"error": "unit_vector_constrain: norm is 0, but must be positive "
                    "finite"}),
-    # Not CmdStan's behavior: stanli cannot evaluate laplace_latent_rng, and
-    # says so rather than naming the function argument as unknown.
+    # Not CmdStan's behavior: stanli cannot compile laplace_latent_rng, and
+    # refuses the model rather than naming the function argument as unknown.
     ("unsupported_higher_order_call", """
 functions {
   real ll(vector theta, real eta) {
@@ -72,12 +72,11 @@ model {
 generated quantities {
   vector[2] theta = laplace_latent_rng(ll, (eta,), 1, K, (2,));
 }
-""", {}, {"error": "unsupported", "interp_only": True}),
+""", {}, {"error": "laplace_latent_rng"}),
     # Scalar cells of a matrix and of a 2-D array, read and updated in a
-    # retained loop, take the short path for one cell (fixed_scalar_cell).
-    # s = 2 * sum_i i * i (i + 1) / 2 = 6734 for N = 12. The second case
-    # reads one column past the end and must report Stan's message.
-    ("retained_loop_matrix_cells", """
+    # loop. s = 2 * sum_i i * i (i + 1) / 2 = 6734 for N = 12. The second
+    # case reads one column past the end and must report Stan's message.
+    ("loop_matrix_cells", """
 data {
   int<lower=1> N;
 }
@@ -105,9 +104,8 @@ generated quantities {
     }
   }
 }
-""", {"N": 12}, {"names": ["mu", "s"], "s": 6734.0,
-                  "env": {"STANLI_STRUCTURED_LOOPS": "force"}}),
-    ("retained_loop_matrix_cell_out_of_range", """
+""", {"N": 12}, {"names": ["mu", "s"], "s": 6734.0}),
+    ("loop_matrix_cell_out_of_range", """
 data {
   int<lower=1> N;
 }
@@ -137,28 +135,25 @@ generated quantities {
 }
 """, {"N": 12}, {"error": "matrix[uni,uni] column indexing: accessing "
                   "element out of range. index 13 out of range; expecting "
-                  "index to be between 1 and 12",
-                  "env": {"STANLI_STRUCTURED_LOOPS": "force"}}),
+                  "index to be between 1 and 12"}),
 ]
 
 
-def run(source, data, interp, extra_env):
+def run(source, data, extra_env):
     with tempfile.TemporaryDirectory(prefix="wa_semantics_") as tmp:
         model = pathlib.Path(tmp) / "model.stan"
         model.write_text(source)
         data_file = pathlib.Path(tmp) / "data.json"
         data_file.write_text(json.dumps(data))
         env = dict(os.environ)
-        env.pop("STANLI_WA_FORCE_INTERP", None)
-        env.pop("STANLI_NO_INTERPRETER", None)
-        env["STANLI_WA_FORCE_INTERP" if interp else "STANLI_NO_INTERPRETER"] = "1"
+        env["STANLI_NO_INTERPRETER"] = "1"
         env.update(extra_env)
         proc = subprocess.run(
             [check, str(model), str(data_file), "--point", "1",
              "--wa-values"], capture_output=True, text=True, timeout=120,
             env=env)
     lines = {}
-    for line in proc.stdout.splitlines():
+    for line in (proc.stdout + proc.stderr).splitlines():
         head, _, tail = line.partition(" ")
         lines[head] = tail
     return lines
@@ -166,24 +161,25 @@ def run(source, data, interp, extra_env):
 
 failures = 0
 for name, source, data, want in CASES:
-    for interp in (True,) if want.get("interp_only") else (False, True):
-        label = f"{name} ({'interp' if interp else 'graph'})"
-        got = run(source, data, interp, want.get("env", {}))
-        names = got.get("WANAMES", "")
-        if "error" in want:
-            ok = names.startswith("FAIL") and want["error"] in names
-        elif names.startswith("FAIL") or "WAVALS" not in got:
-            ok = False
-        else:
-            columns = names.split(",")
-            values = dict(zip(columns, map(float, got["WAVALS"].split())))
-            ok = columns == want["names"] and all(
-                values[k] == v for k, v in want.items()
-                if k not in ("names", "env"))
-        if not ok:
-            failures += 1
-            print(f"FAIL {label}: want {want}, got WANAMES {names!r} "
-                  f"WAVALS {got.get('WAVALS')!r}")
-        else:
-            print(f"ok {label}")
+    label = name
+    got = run(source, data, want.get("env", {}))
+    names = got.get("WANAMES", "")
+    if "error" in want:
+        refused = got.get("COMPILE_FAIL", "")
+        ok = (names.startswith("FAIL") and want["error"] in names) or (
+            want["error"] in refused)
+    elif names.startswith("FAIL") or "WAVALS" not in got:
+        ok = False
+    else:
+        columns = names.split(",")
+        values = dict(zip(columns, map(float, got["WAVALS"].split())))
+        ok = columns == want["names"] and all(
+            values[k] == v for k, v in want.items()
+            if k not in ("names", "env"))
+    if not ok:
+        failures += 1
+        print(f"FAIL {label}: want {want}, got WANAMES {names!r} "
+              f"WAVALS {got.get('WAVALS')!r}")
+    else:
+        print(f"ok {label}")
 sys.exit(1 if failures else 0)

@@ -29,13 +29,14 @@ import check_compare  # noqa: E402
 import check_status  # noqa: E402
 import cmdstan_ref  # noqa: E402
 import toolchain  # noqa: E402
-from bench_select import NO_WRITE_ARRAY, opcode_counts  # noqa: E402
+from bench_select import opcode_counts  # noqa: E402
 from lane_declines import first_per_position  # noqa: E402
 
 THREAD_ENV = {k: "1" for k in ("STAN_NUM_THREADS", "OMP_NUM_THREADS",
                                "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                                "VECLIB_MAXIMUM_THREADS")}
 ALL_OPS = "1000000000"
+NO_WRITE_ARRAY = "model has no write_array graph"
 REGION_OPS = ("LOOP", "REGION_MAP", "ISLAND")
 # Executor::program_bytes (runtime/src/executor.cpp): per op an Op (80 B),
 # a KernelCtx (336 B), a forward entry (8 B) and, unless the graph is

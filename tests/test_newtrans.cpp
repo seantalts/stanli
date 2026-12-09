@@ -43,8 +43,7 @@ int main() {
 
   DataMap data = DataMap::from_json_file("tests/fixtures/newtrans.json");
   CompiledModel cm = compile_model(slurp("tests/fixtures/newtrans.mir"), data);
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
 
   // ---- 1. the unconstrained size --------------------------------------
   // a(1) + b(3) + c(1) + d(1) + mu_p(3) + sg_p(3) + e(3)
@@ -208,8 +207,7 @@ int main() {
   {
     DataMap none;
     CompiledModel sm = compile_model(slurp("tests/fixtures/stzmat.mir"), none);
-    Executor sx(std::move(sm.graph));
-    sm.bind(sx);
+    Executor sx(std::move(sm.program));
     expect_true("sum_to_zero_matrix[4,5] is (4-1)*(5-1) free, got " +
                     std::to_string(sx.n_params()),
                 sx.n_params() == 12);
@@ -263,8 +261,7 @@ int main() {
     DataMap none;
     CompiledModel sm =
         compile_model(slurp("tests/fixtures/stochastic.mir"), none);
-    Executor sx(std::move(sm.graph));
-    sm.bind(sx);
+    Executor sx(std::move(sm.program));
     expect_true("stochastic parameters have 9 + 9 + 2 * 4 free, got " +
                     std::to_string(sx.n_params()),
                 sx.n_params() == 26);

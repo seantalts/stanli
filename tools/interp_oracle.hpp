@@ -7,8 +7,9 @@
 // through Stan's deserializer with the Jacobian, in CmdStan's unconstrained
 // order, as the declared container type with its bounds. The gradient is a
 // central finite difference of that value, so no derivative comes from
-// stanli's kernels. The constrained values then feed WaInterp for the
-// write_array row. Nothing here reads the compiled graph.
+// stanli's kernels. Nothing here reads the compiled graph. Generated
+// quantities are not interpreted: the MIR interpreter runs only transformed
+// data and the log density here, so the oracle has no write_array row.
 #ifndef STANLI_TOOLS_INTERP_ORACLE_HPP
 #define STANLI_TOOLS_INTERP_ORACLE_HPP
 
@@ -20,7 +21,7 @@
 #include <stanli/mir_decode.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/unconstrain.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include "../runtime/src/mir_tuples.hpp"
 
@@ -490,7 +491,6 @@ struct Model {
   std::shared_ptr<const mir::Program> prog;
   std::map<std::string, const mir::FunDef*> funs;
   std::shared_ptr<const std::map<std::string, Entry>> shared_env;
-  std::unique_ptr<WaInterp> wa;
   int64_t n_free = 0;
   // The unconstrained value the deserializer reads k-th is free_order[k] of
   // CmdStan's unconstrained vector. They differ for an array of tuples,
@@ -728,18 +728,6 @@ inline std::unique_ptr<Model> prepare(const std::string& mir_text,
   m->shared_env =
       std::make_shared<const std::map<std::string, Entry>>(std::move(env));
   lay_out_parameters(*m);
-  if (!prog->generate_quantities.empty()) {
-    std::map<std::string, Entry> flags;
-    for (const char* flag :
-         {"emit_transformed_parameters__", "emit_generated_quantities__"}) {
-      Entry one;
-      one.is_int = true;
-      one.i = {1};
-      one.r = {1.0};
-      flags[flag] = one;
-    }
-    m->wa = std::make_unique<WaInterp>(prog, m->shared_env, std::move(flags));
-  }
   return m;
 }
 

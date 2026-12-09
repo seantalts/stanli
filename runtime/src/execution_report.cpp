@@ -3,12 +3,11 @@
 #include <stanli/compile.hpp>
 #include <stanli/algebra.hpp>
 #include <stanli/dae.hpp>
-#include <stanli/island.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/quadrature.hpp>
 #include <stanli/reduce_sum.hpp>
-#include <stanli/structured_loop.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/json_writer.hpp>
@@ -36,7 +35,9 @@ struct Report {
   }
   void start(const char* kind) {
     w.StartObject();
-    number("schema_version", 1);
+    // 2: StanLIR replaced the register programs ("stanlir" engines and
+    // derivatives, "values" for a standalone function's frame).
+    number("schema_version", 2);
     str("kind", kind);
   }
   std::string finish() {
@@ -61,21 +62,20 @@ struct Report {
     w.EndArray();
     flag("strict_violation", t->violation);
   }
-  void program(const Program& p, const std::string& id, bool reverse,
+  void program(const ir::StanLirProgram& p, const std::string& id, bool reverse,
                int depth) {
-    number("registers", p.n_regs);
-    number("instructions", p.code.size());
+    const ir::Module& m = *p.module;
+    number("values", m.n_vals);
+    number("instructions", m.ops.size());
     w.Key("kernel_calls");
     w.StartArray();
-    for (size_t i = 0; i < p.code.size(); ++i) {
-      const auto& ins = p.code[i];
-      if (ins.code != Program::CALL) continue;
-      const auto& c = p.calls.at(static_cast<size_t>(ins.a));
+    for (size_t i = 0; i < m.sites.size(); ++i) {
+      const ir::KernelSite& c = m.sites[i];
       w.StartObject();
       str("site", id + "/call/" + std::to_string(i));
       str("operation", opcode_name(c.opcode));
       number("variant", c.variant);
-      number("input_adjoint_mask", c.input_adjoint_mask);
+      number("input_adjoint_mask", c.adjoint_mask);
       number("output_elements", c.out_len);
       str("value_engine", "kernel_call");
       const Kernel* registered = find_kernel(c.opcode);
@@ -83,7 +83,7 @@ struct Report {
       str("derivative", !reverse ? "not_used"
                         : same   ? registered->derivative_mechanism
                                  : "unclassified");
-      payload(c.opcode, c.udata_owner.get(), id + "/call/" + std::to_string(i),
+      payload(c.opcode, c.udata.get(), id + "/call/" + std::to_string(i),
               reverse, depth + 1);
       w.EndObject();
     }
@@ -94,33 +94,22 @@ struct Report {
     w.Key("callback");
     w.StartObject();
     str("name", name);
-    str("value_engine", c.prog.ok ? "register_program" : "mir_interpreter");
-    str("refusal", c.prog.why);
+    str("value_engine", c.prog ? "stanlir" : "mir_interpreter");
+    str("refusal", c.prog_why);
     str("derivative", !reverse ? "not_used" : "solver_dependent");
-    flag("fresh_interpreter_per_call", !c.prog.ok);
-    if (c.prog.ok) program(c.prog, id + "/callback", reverse, depth);
+    flag("fresh_interpreter_per_call", !c.prog);
+    if (c.prog) program(*c.prog, id + "/callback", reverse, depth);
     w.EndObject();
   }
-  void island(const IslandProg& p, const std::string& id, bool reverse,
-              int depth) {
-    str("value_engine", "register_program");
-    str("derivative", !reverse       ? "not_used"
-                      : p.native_adj ? "generated_reverse_program"
-                                     : "var_replay");
-    flag("native_adj", p.native_adj);
-    number("adjoint_instructions", p.adj.code.size());
+  // A StanLIR program: its engine, its derivative and its kernel calls.
+  void stanlir(const ir::StanLirProgram& p, const std::string& id, bool reverse,
+               int depth) {
+    const bool gradient = p.ad.fwd_fn != ir::kNone;
+    str("value_engine", "stanlir");
+    str("derivative", !reverse   ? "not_used"
+                      : gradient ? "stanlir_reverse"
+                                 : "none");
     program(p, id, reverse, depth);
-  }
-  void control(const StructuredLoop& loop, const StructuredLoop::Node& node,
-               const std::string& id, bool reverse, int depth) {
-    using Node = StructuredLoop::Node;
-    if (node.kind == Node::KernelCall) {
-      op(loop.body, loop.body.ops.at(static_cast<size_t>(node.op)), id,
-         reverse && node.active, depth);
-    }
-    for (size_t i = 0; i < node.children.size(); ++i)
-      control(loop, node.children[i], id + "/" + std::to_string(i), reverse,
-              depth);
   }
   void payload(uint16_t code, const void* data, const std::string& id,
                bool reverse, int depth) {
@@ -129,26 +118,17 @@ struct Report {
       str("children_status", "depth_limit");
       return;
     }
-    if (code == OP_ISLAND || code == OP_REGION_MAP) {
-      w.Key("region");
-      w.StartObject();
-      island(*static_cast<const IslandProg*>(data), id, reverse, depth);
-      w.EndObject();
-    } else if (code == OP_LOOP) {
-      const auto& loop = *static_cast<const StructuredLoop*>(data);
-      str("control_engine", "structured_loop");
-      str("control_selection", "runtime");
-      w.Key("retained_sites");
-      w.StartArray();
-      control(loop, loop.root, id + "/body", reverse, depth + 1);
-      w.EndArray();
-    } else if (code == OP_REDUCE_SUM) {
+    if (code == OP_REDUCE_SUM) {
       const auto& reduction = *static_cast<const ReduceSumSpec*>(data);
       w.Key("children");
       w.StartArray();
-      for (size_t i = 0; i < reduction.children.size(); ++i)
-        graph(reduction.children[i].graph, id + "/child/" + std::to_string(i),
-              reverse, depth + 1);
+      for (size_t i = 0; i < reduction.children.size(); ++i) {
+        w.StartObject();
+        str("site", id + "/child/" + std::to_string(i));
+        stanlir(*reduction.children[i].program,
+                id + "/child/" + std::to_string(i), reverse, depth + 1);
+        w.EndObject();
+      }
       w.EndArray();
     } else if (code == OP_ODE) {
       const auto& c = *static_cast<const OdeSpec*>(data);
@@ -172,37 +152,15 @@ struct Report {
       callback(c, c.callback_name, id, reverse, depth);
     }
   }
-  void op(const Graph& g, const Op& o, const std::string& id, bool reverse,
-          int depth) {
+  // A whole-model program, or null when the model has none.
+  void model(const ModelProgram& mp, const std::string& id, bool reverse) {
+    if (!mp.program) {
+      w.Null();
+      return;
+    }
     w.StartObject();
     str("site", id);
-    str("operation", opcode_name(o.opcode));
-    number("variant", o.variant);
-    str("value_engine", "bound_graph_kernel");
-    const auto* k = find_kernel(o.opcode);
-    str("derivative", !reverse ? "not_used"
-                      : k      ? k->derivative_mechanism
-                               : "unclassified");
-    number("output_elements", o.out < 0 ? 0 : g.slots.at(o.out).len);
-    // Slot lengths do not preserve full logical shapes or transitive activity.
-    w.Key("logical_shape");
-    w.Null();
-    w.Key("input_elements");
-    w.StartArray();
-    for (int i = 0; i < o.n_in; ++i) w.Int64(g.slots.at(o.in[i]).len);
-    w.EndArray();
-    payload(o.opcode, o.udata, id, reverse, depth + 1);
-    w.EndObject();
-  }
-  void graph(const Graph& g, const std::string& id, bool reverse,
-             int depth = 0) {
-    w.StartObject();
-    str("site", id);
-    w.Key("operations");
-    w.StartArray();
-    for (size_t i = 0; i < g.ops.size(); ++i)
-      op(g, g.ops[i], id + "/op/" + std::to_string(i), reverse, depth);
-    w.EndArray();
+    stanlir(*mp.program, id, reverse, 0);
     w.EndObject();
   }
 };
@@ -246,21 +204,21 @@ std::string execution_report(const CompiledModel& model,
   r.str("evidence", "selected_structure_not_execution_counts");
   r.trace(trace);
   r.w.Key("log_prob");
-  r.graph(model.graph, "log_prob", true);
+  r.model(model.program, "log_prob", true);
   r.w.Key("write_array");
   if (!model.write_array)
     r.w.Null();
   else {
     const auto& wa = *model.write_array;
     r.w.StartObject();
-    r.str("value_engine", wa.interp ? "mir_interpreter" : "bound_graph");
-    r.str("status", wa.interp ? "attached_unprobed" : "lowered");
+    r.str("value_engine", wa.truncated ? "unavailable" : "stanlir");
+    r.str("status", wa.truncated ? "refused" : "lowered");
     r.str("refusal", wa.truncated.value_or(""));
-    // Partial or forced-interpreter graphs are not the driver-selected path.
-    if (!wa.interp) {
-      r.w.Key("graph");
-      r.graph(wa.graph, "write_array", false);
-    }
+    r.w.Key("program");
+    if (wa.truncated)
+      r.w.Null();
+    else
+      r.model(wa.program, "write_array", false);
     r.w.EndObject();
   }
   r.w.Key("transform_inits");
@@ -281,33 +239,27 @@ std::string execution_report(const CompiledModel& model,
   return r.finish();
 }
 void report_execution_host(const char* host, const CompiledModel& cm,
-                           bool interpreter, bool bound_graph,
-                           const char* neither, const std::string& reason) {
+                           bool compiled, const char* neither) {
   if (!cm.execution_report) return;
-  const char* value_engine = interpreter   ? "mir_interpreter"
-                             : bound_graph ? "bound_graph"
-                                           : neither;
-  const char* probe_status = cm.write_array && cm.write_array->interp
-                                 ? (interpreter ? "passed" : "failed")
-                                 : "not_required";
+  const char* value_engine = compiled ? "stanlir" : neither;
   Report r;
   r.start("execution_host_selection");
   r.str("host", host);
   r.str("phase", "write_array");
   r.str("value_engine", value_engine);
-  r.str("probe_status", probe_status);
-  r.str("reason", reason);
+  r.str("probe_status", "not_required");
+  r.str("reason", "");
   emit_diagnostic(r.finish());
 }
 void report_execution_function(const std::string& name, bool compiled,
-                               const std::string& refusal, int registers) {
+                               const std::string& refusal, int64_t values) {
   Report r;
   r.start("execution_function_selection");
   r.str("function", name);
   r.str("phase", "standalone_function");
-  r.str("value_engine", compiled ? "register_program" : "mir_interpreter");
+  r.str("value_engine", compiled ? "stanlir" : "mir_interpreter");
   r.str("refusal", refusal);
-  r.number("registers", registers);
+  r.number("values", values);
   emit_diagnostic(r.finish());
 }
 bool execution_reporting_enabled() {

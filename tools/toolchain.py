@@ -158,6 +158,156 @@ def require_pinned_toolchain(cmdstan_dir, stanc_path=None, allow_unpinned=False,
     return dict(mismatches=mismatches, stanc_sha256=stanc_sha)
 
 
+# Every local checkout that deps/pins.env pins: the path under the repository,
+# the pin, and the setup command that puts it back (None when only git does).
+# A checkout that is absent is not checked; one that is present must be the
+# top of a git checkout at its pin. Only HEAD is compared: deps/fetch.sh
+# patches deps/math, and dune subst edits deps/stanc3-src.
+CHECKOUTS = (
+    ("deps/math", "MATH_SHA", "./deps/fetch.sh"),
+    ("deps/stan", "STAN_SHA", "./deps/fetch.sh"),
+    ("deps/fmt", "FMT_SHA", "./deps/fetch.sh"),
+    ("deps/cmdstan", "CMDSTAN_SHA", SETUP_COMMAND),
+    ("deps/cmdstan/stan", "STAN_SHA", SETUP_COMMAND),
+    ("deps/cmdstan/stan/lib/stan_math", "MATH_SHA", SETUP_COMMAND),
+    ("deps/bridgestan", "BRIDGESTAN_SHA", SETUP_COMMAND),
+    ("deps/posteriordb", "PDB_SHA", None),
+    ("deps/stanc3-src", "STANC3_SRC_SHA", "tools/dev_setup.sh --no-build"),
+    ("deps/stanc3-upstream-src", "STANC3_UPSTREAM_SHA",
+     "harnesses/conformance/build_stanc.sh"),
+)
+# Compilers built from a pinned stanc3 revision, and the file in which each
+# build records that revision.
+COMPILER_RECORDS = (
+    (("deps/stanc3/stanc", "deps/stanc3/stanc.exe"), "deps/stanc3/stanc.src",
+     "STANC3_SRC_SHA", "tools/dev_setup.sh --no-build"),
+    (("deps/stanc3/stanc-pinned",), "deps/stanc3/stanc-pinned.src",
+     "STANC3_UPSTREAM_SHA", "harnesses/conformance/build_stanc.sh"),
+)
+# The artifacts in one embedded-compiler directory (deps/stanc3/embed/<key>).
+EMBED_ARTIFACTS = ("stanc_embed.o", "stanli-vectorize-probe")
+EMBED_FIX = "tools/dev_setup.sh --embed --no-build"
+
+
+def active_embed_dir():
+    """The embedded-compiler directory for this tree's pins and compiler inputs.
+
+    Unlike embed_dir(), a failure raises instead of naming a directory that
+    does not exist, because a checker that cannot find the directory would
+    otherwise pass without looking at it.
+    """
+    script = "source tools/stanc_embed/provenance.sh && stanc_embed_dir"
+    out = subprocess.check_output(["bash", "-c", script], cwd=REPO, text=True)
+    return pathlib.Path(out.strip())
+
+
+def _checkout_head(path):
+    """HEAD of the git checkout whose top level is path.
+
+    Raises ValueError when path is not the top of a checkout. git searches
+    upward, so without this a plain directory inside stanli's own checkout
+    would report stanli's HEAD. The prefix git prints is relative, which
+    avoids comparing its path spelling with Python's (MSYS git on Windows).
+    """
+    try:
+        prefix = _git(path, "rev-parse", "--show-prefix")
+        head = git_head(path)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError("present but not a git checkout") from exc
+    if prefix.strip():
+        top = _git(path, "rev-parse", "--show-toplevel")
+        raise ValueError(f"present but not a git checkout (git found {top})")
+    return head
+
+
+def _stamp_fields(path):
+    fields = {}
+    for line in pathlib.Path(path).read_text().splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            fields[key] = value
+    return fields
+
+
+def check_deps(root=REPO, pin=None, embed_dir=None):
+    """Compare every present checkout and compiler record with deps/pins.env.
+
+    Returns a list of problems, each a dict with the artifact name, the
+    expected and actual values, and the command that fixes it. Absent
+    checkouts and artifacts are not problems. embed_dir, when given, is the
+    one embedded-compiler directory this tree uses; directories for other
+    keys are caches for other revisions and are not checked.
+    """
+    root = pathlib.Path(root)
+    pin = pins() if pin is None else pin
+    problems = []
+
+    def problem(name, key, found, fix):
+        problems.append(dict(name=name, key=key, expected=pin[key], found=found,
+                             fix=fix))
+
+    for relative, key, fix in CHECKOUTS:
+        path = root / relative
+        if not path.exists() and not path.is_symlink():
+            continue
+        checkout = (f"git -C {relative} fetch origin {pin[key]} && "
+                    f"git -C {relative} checkout --detach {pin[key]}")
+        if not path.is_dir():
+            problem(relative, key, "present but not a directory",
+                    fix or f"remove {relative} and fetch it again")
+            continue
+        try:
+            head = _checkout_head(path)
+        except ValueError as exc:
+            problem(relative, key, str(exc),
+                    fix or f"remove {relative} and fetch it again")
+            continue
+        if head != pin[key]:
+            problem(relative, key, head, checkout + (f", or run {fix}" if fix else ""))
+
+    for executables, record, key, fix in COMPILER_RECORDS:
+        record_path = root / record
+        built = [name for name in executables if (root / name).exists()]
+        if record_path.exists():
+            recorded = record_path.read_text().strip()
+            if recorded != pin[key]:
+                problem(record, key, recorded or "an empty record", fix)
+        elif built:
+            problem(record, key, f"{built[0]} has no {record}", fix)
+
+    if embed_dir is not None:
+        embed_dir = pathlib.Path(embed_dir)
+        for artifact in EMBED_ARTIFACTS:
+            path = embed_dir / artifact
+            stamp = pathlib.Path(str(path) + ".stamp")
+            try:
+                name = stamp.relative_to(root).as_posix()
+            except ValueError:
+                name = str(stamp)
+            if not path.exists():
+                continue
+            if not stamp.exists():
+                problem(name, "STANC3_SRC_SHA", f"{artifact} has no provenance stamp",
+                        EMBED_FIX)
+                continue
+            fields = _stamp_fields(stamp)
+            if fields.get("stanc3_src_sha") != pin["STANC3_SRC_SHA"]:
+                problem(name, "STANC3_SRC_SHA",
+                        fields.get("stanc3_src_sha", "no stanc3_src_sha"), EMBED_FIX)
+            if "OCAML_VERSION" in pin and fields.get("ocaml_version") != pin["OCAML_VERSION"]:
+                problem(name, "OCAML_VERSION",
+                        fields.get("ocaml_version", "no ocaml_version"), EMBED_FIX)
+    return problems
+
+
+def format_problems(problems):
+    lines = [f"{len(problems)} local dependencies do not match deps/pins.env:"]
+    for p in problems:
+        lines.append(f"  {p['name']}: deps/pins.env {p['key']}={p['expected']}, "
+                     f"found {p['found']}\n    fix: {p['fix']}")
+    return "\n".join(lines)
+
+
 def compiler_identity(cmdstan_dir):
     printed = subprocess.check_output(["make", "-s", "-C", str(cmdstan_dir), "print-CXX"],
                                       text=True, stderr=subprocess.DEVNULL)
@@ -181,10 +331,23 @@ def stamp_is_current(cmdstan_dir):
     return stamp.exists() and stamp.read_text() == build_stamp(cmdstan_dir)
 
 
+def check_deps_main(embed_dir=None):
+    """Check this checkout; embed_dir defaults to the active embed directory."""
+    embed_dir = active_embed_dir() if embed_dir is None else pathlib.Path(embed_dir)
+    problems = check_deps(embed_dir=embed_dir)
+    if problems:
+        print(format_problems(problems), file=sys.stderr)
+        return 1
+    print(f"local dependencies match deps/pins.env (embedded compiler: {embed_dir})")
+    return 0
+
+
 def main(argv):
     if argv[1:] == ["make-flags"]:
         print(" ".join(MAKE_FLAGS))
         return 0
+    if argv[1:2] == ["check-deps"]:
+        return check_deps_main(argv[2] if len(argv) > 2 else None)
     command, cmdstan_dir = argv[1], pathlib.Path(argv[2])
     if command == "require":
         try:
@@ -198,7 +361,8 @@ def main(argv):
     if command == "write-stamp":
         (cmdstan_dir / STAMP_NAME).write_text(build_stamp(cmdstan_dir))
         return 0
-    print("usage: toolchain.py require|stamp-current|write-stamp CMDSTAN_DIR | make-flags",
+    print("usage: toolchain.py require|stamp-current|write-stamp CMDSTAN_DIR | make-flags"
+          " | check-deps [EMBED_DIR]",
           file=sys.stderr)
     return 2
 

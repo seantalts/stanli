@@ -1,10 +1,11 @@
-// CompileOptions::dump_passes: one graph dump per lowering pass, so consecutive
-// stages can be diffed. The dumps are a debugging aid, so the property that
-// matters most is that turning them on does not change what is compiled.
+// CompileOptions::dump_passes: a numbered dump of each lowering stage, so
+// consecutive stages can be diffed. Direct lowering dumps one stage, the
+// input MIR. The dumps are a debugging aid, so the property that matters
+// most is that turning them on does not change what is compiled.
 #include "env_helpers.hpp"
+#include "lowering_digest.hpp"
 #include "stdout_capture.hpp"
 #include <stanli/compile.hpp>
-#include <stanli/graph_print.hpp>
 
 #include <algorithm>
 #include <cstdio>
@@ -38,28 +39,7 @@ static std::vector<std::string> listing(const std::filesystem::path& dir) {
   return names;
 }
 
-static const char* kExpected[] = {"00-mir.txt",
-                                  "01-log_prob-bind_data.txt",
-                                  "02-log_prob-lower.txt",
-                                  "03-log_prob-inplace.txt",
-                                  "04-log_prob-store_forward.txt",
-                                  "05-log_prob-constfold.txt",
-                                  "06-log_prob-reroll.txt",
-                                  "07-log_prob-post_reroll_inplace.txt",
-                                  "08-log_prob-partition.txt",
-                                  "09-log_prob-post_partition_inplace.txt",
-                                  "10-log_prob-elide_stores.txt",
-                                  "11-log_prob-cse.txt",
-                                  "12-log_prob-island.txt",
-                                  "13-log_prob-reduce.txt",
-                                  "14-write_array-lower.txt",
-                                  "15-write_array-inplace.txt",
-                                  "16-write_array-store_forward.txt",
-                                  "17-write_array-constfold.txt",
-                                  "18-write_array-reroll.txt",
-                                  "19-write_array-post_reroll_inplace.txt",
-                                  "20-write_array-cse.txt",
-                                  "21-write_array-finalize.txt"};
+static const char* kExpected[] = {"00-mir.txt"};
 
 stanli::CompiledModel compile_dumping(const std::string& mir,
                                       const stanli::DataMap& data,
@@ -76,9 +56,9 @@ int environment_switches(const std::string& mir, const stanli::DataMap& data,
                          const std::filesystem::path& root) {
   const std::filesystem::path typed = root / "typed";
   const std::filesystem::path from_env = root / "env";
-  compile_dumping(mir, data, typed.string(), "log_prob:reroll,constfold");
+  compile_dumping(mir, data, typed.string(), "mir,log_prob:lower");
   test_setenv("STANLI_DUMP_PASSES", from_env.string().c_str(), 1);
-  test_setenv("STANLI_DUMP_STAGES", "log_prob:reroll,constfold", 1);
+  test_setenv("STANLI_DUMP_STAGES", "mir,log_prob:lower", 1);
   stanli::compile_model(mir, data);
   test_unsetenv("STANLI_DUMP_PASSES");
   test_unsetenv("STANLI_DUMP_STAGES");
@@ -92,8 +72,6 @@ int environment_switches(const std::string& mir, const stanli::DataMap& data,
 int main(int argc, char** argv) {
   using namespace stanli;
 
-  // Constant folding removes nine of this model's sixteen ops, so the
-  // store_forward and constfold dumps differ in the graph itself.
   const DataMap data =
       DataMap::from_json_file("tests/fixtures/arr2d_rowrange.json");
   const std::string mir = slurp("tests/fixtures/arr2d_rowrange.mir");
@@ -121,11 +99,6 @@ int main(int argc, char** argv) {
 
   expect("00-mir.txt is the input mir", slurp(on_dir / "00-mir.txt") == mir);
 
-  const std::string before = slurp(on_dir / "04-log_prob-store_forward.txt");
-  const std::string after = slurp(on_dir / "05-log_prob-constfold.txt");
-  expect("constfold changes the graph", before.substr(0, before.find('\n')) !=
-                                            after.substr(0, after.find('\n')));
-
   compile_model(mir, data);
   expect("no dumps without the option", listing(on_dir) == want);
 
@@ -135,29 +108,17 @@ int main(int argc, char** argv) {
     return listing(dir);
   };
 
-  // Numbering counts the stages the filter dropped, so a documented
-  // `diff 05 06` keeps naming the same two passes under any selection.
-  expect("one stage keeps its unfiltered number",
-         listing_with("constfold", "constfold") ==
-             std::vector<std::string>{"05-log_prob-constfold.txt",
-                                      "17-write_array-constfold.txt"});
-  expect("bare stage name matches every graph",
-         listing_with("reroll", "reroll") ==
-             std::vector<std::string>{"06-log_prob-reroll.txt",
-                                      "18-write_array-reroll.txt"});
-  expect("qualified stage name matches one graph",
-         listing_with("log_prob:reroll", "qualified") ==
-             std::vector<std::string>{"06-log_prob-reroll.txt"});
+  // A filter keeps the stages that it names and drops the rest.
   expect("mir is selectable",
-         listing_with("mir,constfold", "mir") ==
-             std::vector<std::string>{"00-mir.txt", "05-log_prob-constfold.txt",
-                                      "17-write_array-constfold.txt"});
+         listing_with("mir,log_prob:lower", "mir") == want);
+  expect("a stage that is not reached selects nothing",
+         listing_with("log_prob:lower", "unreached").empty());
   expect("all selects every stage", listing_with("all", "all") == want);
 
   std::string captured;
   {
     stanli_test::StdoutCapture capture;
-    compile_dumping(mir, data, "-", "reroll");
+    compile_dumping(mir, data, "-", "mir");
     captured = capture.finish();
   }
 
@@ -166,15 +127,16 @@ int main(int argc, char** argv) {
   for (std::string line; std::getline(lines, line);)
     if (line.rfind(";; ", 0) == 0) banners.push_back(line);
   expect("stdout banners are balanced",
-         banners == std::vector<std::string>{
-                        ";; log_prob:reroll", ";; end log_prob:reroll",
-                        ";; write_array:reroll", ";; end write_array:reroll"});
+         banners == std::vector<std::string>{";; mir", ";; end mir"});
   expect("stdout mode makes no directory", !std::filesystem::exists("-"));
 
-  std::string a, b;
-  print_graph(a, plain.graph);
-  print_graph(b, dumped.graph);
-  expect("dumping does not change the compiled graph", a == b && !a.empty());
+  // describe hashes both programs field by field, and describe_values
+  // evaluates them at fixed points.
+  const std::string a = lowering_digest::describe(plain) +
+                        lowering_digest::describe_values(plain);
+  const std::string b = lowering_digest::describe(dumped) +
+                        lowering_digest::describe_values(dumped);
+  expect("dumping does not change the compiled programs", a == b && !a.empty());
 
   std::filesystem::remove_all(root);
   if (failures == 0) std::printf("test_pass_dump OK\n");

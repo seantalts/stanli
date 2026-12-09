@@ -2,7 +2,7 @@
 // Reverse mode reruns the solve on a nested tape and contracts every solution
 // with the graph's output adjoints, allowing Stan Math to perform one adjoint
 // integration instead of storing a dense forward-sensitivity Jacobian.
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
@@ -20,7 +20,7 @@ using stan::math::var;
 struct AdjointRhs {
   const OdeAdjointSpec* spec;
   EvalState* eval_state = nullptr;
-  mutable RhsWorkspace workspace;
+  mutable CallbackRunner runner{spec->prog};
 
   template <typename T_time, typename T_y, typename T_param>
   Eigen::Matrix<
@@ -34,18 +34,13 @@ struct AdjointRhs {
     using T_state = typename std::decay_t<T_y>::Scalar;
     const Eigen::Matrix<T_state, Eigen::Dynamic, 1> state = y;
     Eigen::Matrix<T, Eigen::Dynamic, 1> out(state.size());
-    if (spec->prog.ok) {
-      run_rhs_into<T>(spec->prog, t, state.data(), theta.data(), theta.size(),
-                      x_r.data(), out.data(), workspace.get<T>(), eval_state);
+    if (spec->prog) {
+      run_callback<T>(runner, t, state.data(),
+                      static_cast<const double*>(nullptr), theta.data(),
+                      x_r.data(), out.data());
       return out;
     }
-
-    const std::vector<T> rhs = interpret_packed_callback<T>(
-        *spec->funs(), "adjoint ODE function", *spec->rhs(),
-        {{T(t)}, std::vector<T>(state.data(), state.data() + state.size())},
-        spec->args, theta.data(), x_r.data());
-    for (size_t i = 0; i < rhs.size(); ++i) out((Eigen::Index)i) = rhs[i];
-    return out;
+    missing_callback_program("adjoint ODE function");
   }
 };
 

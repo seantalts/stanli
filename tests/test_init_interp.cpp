@@ -56,8 +56,7 @@ void round_trip(stanli::CompiledModel& cm, int variant) {
     return;
   }
 
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   const int64_t n = ex.n_params();
   const std::vector<double> q = free_point(n, variant);
   for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = q[(size_t)i];
@@ -108,8 +107,7 @@ void refusals(stanli::CompiledModel& cm) {
   if (!cm.transform_inits || !cm.transform_inits->interp) return;
   const InitInterp& interp = *cm.transform_inits->interp;
 
-  Executor ex(cm.graph);
-  cm.bind(ex);
+  Executor ex(cm.program);
   const int64_t n = ex.n_params();
   const std::vector<double> q = free_point(n, 0);
   for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = q[(size_t)i];

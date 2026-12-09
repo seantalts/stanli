@@ -1,8 +1,8 @@
 // The densities that reduce through var arithmetic run one nested tape in the
-// forward and another in the backward. When preparation proves that an op's
-// output reaches the target through plain additions (Op::unit_seed), the
-// forward grads its own tape with a seed of 1 and the backward adds the kept
-// adjoints if out_adj is exactly 1; any other seed replays. These tests pin
+// forward and another in the backward. When an op's output reaches the target
+// through plain additions (Op::unit_seed), the forward grads its own tape
+// with a seed of 1 and the backward adds the kept adjoints if out_adj is
+// exactly 1; any other seed replays. These tests pin
 //  - the fast path against the replay, bit for bit, for every converted
 //    opcode, over seeds, activity masks, disconnected and aliased adjoints,
 //    and adjoints that already hold values (including -0.0);
@@ -11,15 +11,12 @@
 //    no-reverse, or plain) and a rejected forward replay;
 //  - the same rejections and messages with and without the mark;
 //  - Stan Math's own gradient for the densities that the target models use;
-//  - the preparation proof (mark_unit_seed_ops) on hand-built graphs, and an
-//    executor gradient with and without the mark.
+//  - an executor gradient and reverse sweeps of an unmarked density op.
 #include "density_ops.hpp"
 #include "expect.hpp"
-#include "graph_helpers.hpp"
+#include "oplist.hpp"
 
-#include <stanli/graph.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/target_sums.hpp>
 
 #include <stan/math.hpp>
 
@@ -27,7 +24,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -634,142 +630,18 @@ void rejections() {
   check(r.ready == 0.0, "rejected forward clears a stale flag");
 }
 
-// ---- the preparation proof ----------------------------------------------
-struct Proof {
-  Graph g;
-  int density_op = -1;
-  int density = -1;
-};
-
-// A scalar density of a parameter, plus a second term, as reduce_terms
-// writes it; `shape` rewires the density's use.
-Proof proof_graph(const std::function<void(Proof&, int other)>& shape) {
-  Proof p;
-  const int L = p.g.add_slot(9, false);
-  const int eta = p.g.add_slot(1, true);
-  p.density = p.g.add_slot(1, false);
-  p.density_op = testutil::add_density(p.g, OP_LKJ_CORR_CHOL_LPDF, {L, eta},
-                                       p.density, {3});
-  const int other = p.g.add_slot(1, false);
-  p.g.add_op(OP_NEG, {eta}, other);
-  shape(p, other);
-  return p;
-}
-
-void proof_tests() {
-  const auto marked = [](const Proof& p) {
-    return p.g.ops[(size_t)p.density_op].unit_seed != 0;
-  };
-  {
-    Proof p = proof_graph([](Proof& p, int other) {
-      testutil::reduce_into_result(p.g, {other, p.density});
-    });
-    check(mark_unit_seed_ops(p.g, {}) > 0 && marked(p),
-          "target += d through ADD_N is marked");
-  }
-  {
-    Proof p = proof_graph([](Proof& p, int) { p.g.result_slot = p.density; });
-    mark_unit_seed_ops(p.g, {});
-    check(marked(p), "the result itself is marked");
-  }
-  {
-    Proof p = proof_graph([](Proof& p, int other) {
-      const int s = p.g.add_slot(1, false);
-      p.g.add_op(OP_ADD, {other, p.density}, s);
-      p.g.result_slot = s;
-    });
-    mark_unit_seed_ops(p.g, {});
-    check(marked(p), "a plain scalar ADD passes the seed");
-  }
-  {
-    Proof p = proof_graph([](Proof& p, int other) {
-      const int two = p.g.add_slot(1, false);
-      const int w = p.g.add_slot(1, false);
-      p.g.add_op(OP_MUL, {two, p.density}, w);
-      testutil::reduce_into_result(p.g, {other, w});
-    });
-    mark_unit_seed_ops(p.g, {});
-    check(!marked(p), "target += 2 * d is not marked");
-  }
-  {
-    Proof p = proof_graph([](Proof& p, int other) {
-      const int n = p.g.add_slot(1, false);
-      p.g.add_op(OP_NEG, {p.density}, n);
-      testutil::reduce_into_result(p.g, {other, n});
-    });
-    mark_unit_seed_ops(p.g, {});
-    check(!marked(p), "target += -d is not marked");
-  }
-  {
-    Proof p = proof_graph([](Proof& p, int other) {
-      const int s = p.g.add_slot(1, false);
-      p.g.add_op(OP_ADD_N, {other, p.density, p.density}, s);
-      p.g.result_slot = s;
-    });
-    mark_unit_seed_ops(p.g, {});
-    check(!marked(p), "d added twice is not marked");
-  }
-  {
-    Proof p = proof_graph([](Proof& p, int other) {
-      const int e = p.g.add_slot(1, false);
-      p.g.add_op(OP_NEG, {p.density}, e);
-      testutil::reduce_into_result(p.g, {other, p.density, e});
-    });
-    mark_unit_seed_ops(p.g, {});
-    check(!marked(p), "d also read elsewhere is not marked");
-  }
-  {
-    Proof p = proof_graph([](Proof& p, int other) {
-      testutil::reduce_into_result(p.g, {other, p.density});
-    });
-    mark_unit_seed_ops(p.g, {p.density});
-    check(!marked(p), "a root is not marked");
-  }
-  {
-    Proof p = proof_graph([](Proof& p, int other) {
-      testutil::reduce_into_result(p.g, {other, p.density});
-    });
-    p.g.ops[(size_t)p.density_op].primal_source = p.density;
-    mark_unit_seed_ops(p.g, {});
-    check(!marked(p), "a shared primal is not marked");
-  }
-  {
-    // A weighted sum below a unit sum: the inner terms are not unit.
-    Proof p = proof_graph([](Proof& p, int other) {
-      const int inner = p.g.add_slot(1, false);
-      p.g.add_op(OP_ADD_N, {other, p.density}, inner);
-      const int two = p.g.add_slot(1, false);
-      const int w = p.g.add_slot(1, false);
-      p.g.add_op(OP_MUL, {two, inner}, w);
-      p.g.result_slot = w;
-    });
-    mark_unit_seed_ops(p.g, {});
-    check(!marked(p), "a term under a weighted sum is not marked");
-  }
-  {
-    // Marks are recomputed, not accumulated.
-    Proof p = proof_graph([](Proof& p, int other) {
-      const int n = p.g.add_slot(1, false);
-      p.g.add_op(OP_NEG, {p.density}, n);
-      testutil::reduce_into_result(p.g, {other, n});
-    });
-    p.g.ops[(size_t)p.density_op].unit_seed = 1;
-    mark_unit_seed_ops(p.g, {});
-    check(!marked(p), "a stale mark is cleared");
-  }
-}
-
-// ---- the executor, marked against unmarked --------------------------------
+// ---- the executor ---------------------------------------------------------
 // target += multi_student_t(y | nu, mu, Sigma), with y, nu and mu parameters
-// and Sigma data, plus a second term; optionally weighted by 2.
+// and Sigma data, plus a second term; optionally weighted by 2. The StanLIR
+// lowering does not mark density sites unit_seed, so these ops always replay.
 struct Model {
-  Graph g;
+  OpList g;
   testutil::Fills fills;
 };
-Model mst_model(bool weighted, bool mark) {
+Model mst_model(bool weighted) {
   const int K = 3;
   Model m;
-  Graph& g = m.g;
+  OpList& g = m.g;
   const int y = g.add_slot(K, true);
   const int nu = g.add_slot(1, true);
   const int mu = g.add_slot(K, true);
@@ -789,7 +661,6 @@ Model mst_model(bool weighted, bool mark) {
     g.add_op(OP_MUL, {two, lp}, term);
   }
   testutil::reduce_into_result(g, {other, term});
-  if (mark) mark_unit_seed_ops(g, {});
   return m;
 }
 
@@ -797,7 +668,7 @@ double param_at(int64_t i) {
   return i == 3 ? 5.5 : 0.3 + 0.7 * std::sin(1.3 * (double)i);
 }
 
-void bind_inputs(Executor& e, const testutil::Fills& fills) {
+void bind_inputs(OpListRunner& e, const testutil::Fills& fills) {
   for (const auto& f : fills) {
     double* p = e.value_ptr(f.first);
     for (size_t j = 0; j < f.second.size(); ++j) p[j] = f.second[j];
@@ -809,34 +680,20 @@ void executor_tests() {
   for (bool weighted : {false, true}) {
     const std::string tag =
         std::string("executor weighted=") + (weighted ? "1" : "0");
-    Model plain = mst_model(weighted, false),
-          marked = mst_model(weighted, true);
-    check(marked.g.ops[0].unit_seed == (weighted ? 0 : 1), tag + " marking");
+    Model m = mst_model(weighted);
     // run_grad also checks that a second gradient repeats the first.
-    const std::vector<double> a =
-        testutil::run_grad(plain.g, plain.fills, param_at);
-    const std::vector<double> b =
-        testutil::run_grad(marked.g, marked.fills, param_at);
-    check(a.size() == b.size(), tag + " gradient sizes");
-    for (size_t i = 0; i < a.size() && i < b.size(); ++i)
-      expect_bits(tag + " [" + std::to_string(i) + "]", b[i], a[i]);
-    // A sweep with another seed replays; a values-only forward before the
-    // full one keeps nothing.
-    for (double seed : {2.0, -1.0, 0.0, 1.0}) {
-      Executor ea(plain.g), eb(marked.g);
-      bind_inputs(ea, plain.fills);
-      bind_inputs(eb, marked.fills);
-      std::vector<double> ga((size_t)ea.n_params()), gb(ga.size());
-      expect_bits(tag + " value-only forward", eb.forward_value_only(),
-                  ea.forward_value_only());
-      expect_bits(tag + " forward", eb.forward(), ea.forward());
-      ea.reverse(ga.data(), seed);
-      eb.reverse(gb.data(), seed);
-      for (size_t i = 0; i < ga.size(); ++i)
-        expect_bits(tag + " reverse " + seed_name(seed) + " [" +
-                        std::to_string(i) + "]",
-                    gb[i], ga[i]);
-    }
+    const std::vector<double> a = testutil::run_grad(m.g, m.fills, param_at);
+    // A values-only forward before the full one keeps nothing, and a
+    // reverse with a seed of 1 gives the gradient's bits.
+    OpListRunner e(m.g);
+    bind_inputs(e, m.fills);
+    std::vector<double> g((size_t)e.n_params());
+    expect_bits(tag + " value-only forward", e.forward_value_only(), a[0]);
+    expect_bits(tag + " forward", e.forward(), a[0]);
+    e.reverse(g.data(), 1.0);
+    check(g.size() + 1 == a.size(), tag + " gradient sizes");
+    for (size_t i = 0; i < g.size() && i + 1 < a.size(); ++i)
+      expect_bits(tag + " reverse [" + std::to_string(i) + "]", g[i], a[i + 1]);
   }
 }
 
@@ -873,7 +730,6 @@ int main() {
   }
   stan_math_oracle();
   rejections();
-  proof_tests();
   executor_tests();
   return finish("test_unit_seed");
 }

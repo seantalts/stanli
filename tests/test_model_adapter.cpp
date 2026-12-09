@@ -44,13 +44,13 @@ int main() {
   // A rejected point is -inf. An internal invariant failing is a bug, and
   // it reaches the caller instead of passing as a rejection.
   {
-    Graph g;
+    OpList g;
     const int x = g.add_slot(1, true);
     const int lp = g.add_slot(1, false);
     g.add_op(OP_CATEGORICAL, {x}, lp);  // malformed: one input
     g.result_slot = lp;
-    Executor ex(std::move(g));
-    ExecutorModel model(ex);
+    OpListRunner ex(std::move(g));
+    ExecutorModel model(ex.executor());
     Eigen::VectorXd q(1);
     q(0) = 0.5;
     bool escaped = false;
@@ -85,10 +85,10 @@ int main() {
 
   {
     auto m = testmodels::eight_schools();
-    Executor ex(std::move(m.graph));
+    OpListRunner ex(std::move(m.graph));
     testmodels::fill_eight_schools_data(m, ex);
     const int NP = 10;
-    ExecutorModel model(ex);
+    ExecutorModel model(ex.executor());
 
     const double qs[3][NP] = {
         {4.0, 1.0, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8},
@@ -132,8 +132,7 @@ int main() {
     const std::string mir = slurp("tests/fixtures/rejectprint.mir");
     DataMap d = DataMap::from_json("{\"N\": 200, \"lim\": 2.5}");
     CompiledModel cm = compile_model(mir, d);
-    Executor ex(std::move(cm.graph));
-    cm.bind(ex);
+    Executor ex(std::move(cm.program));
     ExecutorModel model(ex);
     const int64_t n = ex.n_params();
 

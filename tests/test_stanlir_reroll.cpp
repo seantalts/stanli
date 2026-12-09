@@ -1,0 +1,684 @@
+// pass_reroll_densities (stanlir_reroll.cpp): runs of scalar density terms
+// that an unrolled loop leaves become one vector call. Each case builds a
+// function, rerolls a copy, checks the shape of the result (op counts) and
+// compares the two programs' log density and gradient with the reverse-mode
+// AD of both. The vector call sums its terms in another order than the
+// scalar TargetAdds, so the lp may move by rounding; each element's adjoint
+// keeps its bits unless a case says otherwise.
+#include "expect.hpp"
+
+#include <stanli/density_registry.hpp>
+#include <stanli/kernel_types.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_passes.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <typeinfo>
+#include <vector>
+
+using namespace stanli;
+using namespace stanli::ir;
+
+namespace {
+
+struct Prog {
+  Module m;
+  uint32_t fn = kNone;
+};
+
+Prog build(const std::function<void(Builder&)>& body,
+           const std::vector<double>& data = {}) {
+  Prog p;
+  p.m.data_pool = data;
+  Builder b(p.m);
+  p.fn = b.begin_function(FunctionRole::LogProb);
+  body(b);
+  return p;
+}
+
+ValueId i32(Builder& b, int32_t k) { return b.constant_i32(k); }
+
+int count_in(const Module& m, uint32_t region, OpKind kind) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == kind) ++n;
+    for (int r = 0; r < op.n_regions; ++r)
+      n += count_in(m, op.first_region + (uint32_t)r, kind);
+  }
+  return n;
+}
+int count(const Prog& p, OpKind kind) {
+  return count_in(p.m, p.m.functions[p.fn].body, kind);
+}
+
+void expect_count(const std::string& what, int got, int want) {
+  if (got != want) {
+    ++failures;
+    std::printf("FAIL %s: %d, want %d\n", what.c_str(), got, want);
+  }
+}
+
+struct Compiled {
+  std::unique_ptr<Module> m;
+  AdResult ad;
+  std::unique_ptr<InterpRunner> r;
+};
+
+std::unique_ptr<Compiled> compile(const Prog& p) {
+  auto c = std::make_unique<Compiled>();
+  c->m = std::make_unique<Module>(p.m);
+  c->ad = build_reverse_ad(*c->m, p.fn);
+  c->r = std::make_unique<InterpRunner>(*c->m, c->ad, p.fn);
+  return c;
+}
+
+struct Outcome {
+  bool threw = false;
+  std::string type;
+  double lp = 0;
+  std::vector<double> grad;
+};
+
+Outcome evaluate(Compiled& c, const std::vector<double>& x) {
+  Outcome o;
+  try {
+    o.lp = c.r->forward(x.data());
+    o.grad.assign(x.size(), 0.0);
+    c.r->backward(o.grad.data());
+  } catch (const std::exception& e) {
+    o.threw = true;
+    o.type = typeid(e).name();
+  }
+  return o;
+}
+
+// `after` against `before` at each point: the lp within `rtol` relative
+// (0: the same bits), each gradient element within `grad_rtol`, and an
+// exception of the same type where `before` throws. A vector call reports
+// which element is out of its support, so the messages may differ.
+void check_parity(const std::string& name, const Prog& before,
+                  const Prog& after,
+                  const std::vector<std::vector<double>>& points, double rtol,
+                  double grad_rtol = 0.0) {
+  auto a = compile(before);
+  auto b = compile(after);
+  for (size_t p = 0; p < points.size(); ++p) {
+    const std::string at = name + " point " + std::to_string(p);
+    const Outcome want = evaluate(*a, points[p]);
+    const Outcome got = evaluate(*b, points[p]);
+    expect_true(at + " throws alike", got.threw == want.threw);
+    expect_true(at + " throws the same type", got.type == want.type);
+    if (got.threw || want.threw) continue;
+    const auto close = [](double x, double y, double tol) {
+      if (tol == 0.0) return same_bits(x, y) || x == y;
+      return std::fabs(x - y) <= tol * std::max(1.0, std::fabs(y));
+    };
+    if (!close(got.lp, want.lp, rtol))
+      report_mismatch(at + " lp", got.lp, want.lp, "lp differs");
+    for (size_t k = 0; k < want.grad.size(); ++k)
+      if (!close(got.grad[k], want.grad[k], grad_rtol))
+        report_mismatch(at + " grad[" + std::to_string(k) + "]", got.grad[k],
+                        want.grad[k], "gradient differs");
+  }
+}
+
+KernelSite site_for(uint16_t opcode, uint8_t variant,
+                    const std::vector<int64_t>& lens,
+                    std::vector<int32_t> idata) {
+  KernelSite s;
+  if (!bind_kernel_site(opcode, variant, lens, 1, std::move(idata), nullptr,
+                        &s))
+    throw std::logic_error("no kernel for opcode " + std::to_string(opcode));
+  return s;
+}
+
+int kernel_calls(const Prog& p, uint16_t opcode, int64_t* out_len = nullptr) {
+  int n = 0;
+  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+    const ir::Op& op = p.m.ops[oi];
+    if (op.kind != OpKind::CallKernel || p.m.sites[op.aux].opcode != opcode)
+      continue;
+    ++n;
+    if (out_len) *out_len = p.m.type(p.m.out(op, 0)).size();
+  }
+  return n;
+}
+
+std::vector<double> point(int n, double scale, double shift) {
+  std::vector<double> x((size_t)n);
+  for (int k = 0; k < n; ++k) x[(size_t)k] = scale * std::sin(0.7 * k + shift);
+  return x;
+}
+
+// n poisson_log_lpmf(y_k | theta[k] * c_k) terms, one TargetAdd each, as an
+// unrolled loop over integer outcomes leaves them. With `carried`, each
+// rate also adds the one before it, as a recurrence does.
+Prog poisson_run(int n, bool carried) {
+  return build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(n));
+    const uint8_t variant = DensityMode{1, false, false}.byte();
+    ValueId prev = b.constant(0.0);
+    for (int k = 0; k < n; ++k) {
+      const uint32_t s =
+          b.add_site(site_for(OP_POISSON_LOG_LPMF, variant, {1}, {k % 5}));
+      ValueId eta = b.binary(BinaryOp::Mul, b.extract(th, {i32(b, k)}),
+                             b.constant(0.5 + 0.03125 * k));
+      if (carried) {
+        eta = b.binary(BinaryOp::Add, eta, prev);
+        prev = eta;
+      }
+      b.target_add(b.call_kernel(s, {eta}, {Type::scalar()})[0]);
+    }
+  });
+}
+
+void test_run_becomes_vector_call() {
+  const int n = 40;
+  const std::vector<std::vector<double>> pts = {point(n, 0.5, 0.0),
+                                                point(n, 1.5, 1.0)};
+  for (FpMode mode : {FpMode::Default, FpMode::Strict}) {
+    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+    const Prog before = poisson_run(n, false);
+    Prog p = before;
+    expect_count(tag + "runs rerolled", pass_reroll_densities(p.m, p.fn, mode),
+                 1);
+    expect_count(tag + "kernel calls", count(p, OpKind::CallKernel), 1);
+    expect_count(tag + "target adds", count(p, OpKind::TargetAdd), 1);
+    // The outcomes, in lane order, are the vector call's idata.
+    const ir::Op* call = nullptr;
+    for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops)
+      if (p.m.ops[oi].kind == OpKind::CallKernel) call = &p.m.ops[oi];
+    expect_true(tag + "vector call found", call != nullptr);
+    if (call) {
+      const KernelSite& s = p.m.sites[call->aux];
+      expect_count(tag + "outcomes", (int)s.idata.size(), n);
+      for (int k = 0; k < n && k < (int)s.idata.size(); ++k)
+        expect_count(tag + "outcome " + std::to_string(k), s.idata[(size_t)k],
+                     k % 5);
+    }
+    // The vector kernel computes exp(eta) for all lanes at once, which may
+    // round an element's derivative a few ULP away from the scalar
+    // kernel's (the graph engine's reroll made the same call).
+    check_parity(tag + "poisson run", before, p, pts, 1e-14, 1e-15);
+  }
+}
+
+void test_recurrence_and_short_runs_stay() {
+  const int n = 40;
+  {
+    // Each term is one level deeper than the one before: CmdStan's order
+    // stays, as pass_sum_density_runs keeps it.
+    Prog p = poisson_run(n, true);
+    expect_count("recurrence not rerolled",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+    expect_count("recurrence target adds", count(p, OpKind::TargetAdd), n);
+  }
+  {
+    // kPlainSumMax terms or fewer are added one by one, in CmdStan's order.
+    Prog p = poisson_run(32, false);
+    expect_count("short run not rerolled",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+    expect_count("short run target adds", count(p, OpKind::TargetAdd), 32);
+  }
+}
+
+void test_print_ends_run() {
+  // A print between lanes 20 and 21: the lanes before it must be evaluated
+  // (and may reject) before it prints, so each side is its own run, and
+  // neither has more than kPlainSumMax terms.
+  const int n = 40;
+  Prog p = build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(n));
+    const uint8_t variant = DensityMode{1, false, false}.byte();
+    for (int k = 0; k < n; ++k) {
+      if (k == n / 2) b.print("halfway");
+      const uint32_t s =
+          b.add_site(site_for(OP_POISSON_LOG_LPMF, variant, {1}, {k % 3}));
+      b.target_add(
+          b.call_kernel(s, {b.extract(th, {i32(b, k)})}, {Type::scalar()})[0]);
+    }
+  });
+  expect_count("print ends the run",
+               pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+  expect_count("print target adds", count(p, OpKind::TargetAdd), n);
+}
+
+void test_vector_argument() {
+  // normal_lpdf(y | theta[k], 1) with one vector y in every lane: each lane
+  // adds 8 terms, which one call over the lanes' locations would not. It is
+  // not a run but a compound term of width 8: the elementwise call over
+  // the lanes' 8 elements each, then each lane's sum.
+  const int n = 40, len = 8;
+  std::vector<double> data;
+  for (int k = 0; k < len; ++k) data.push_back(0.25 * k);
+  Prog p = build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::vec(n));
+        const ValueId y = b.data(Type::vec(len), 0);
+        const uint8_t variant = DensityMode{2, false, false}.byte();
+        for (int k = 0; k < n; ++k) {
+          const uint32_t s =
+              b.add_site(site_for(OP_NORMAL_LPDF, variant, {len, 1, 1}, {}));
+          b.target_add(
+              b.call_kernel(s, {y, b.extract(th, {i32(b, k)}), b.constant(1.0)},
+                            {Type::scalar()})[0]);
+        }
+      },
+      data);
+  const Prog before = p;
+  expect_count("vector argument rerolled",
+               pass_reroll_densities(p.m, p.fn, FpMode::Default), 1);
+  expect_count("vector argument target adds", count(p, OpKind::TargetAdd), 1);
+  int64_t elements = 0;
+  expect_count("vector argument calls",
+               kernel_calls(p, OP_NORMAL_LPDF, &elements), 1);
+  expect_count("vector argument elements", (int)elements, n * len);
+  expect_count("vector argument row sums", kernel_calls(p, OP_SUM_ROWS), 1);
+  check_parity("vector argument", before, p,
+               {point(n, 0.5, 0.0), point(n, 1.5, 1.0)}, 1e-13, 1e-13);
+  {
+    // Strict keeps the lanes.
+    Prog q = before;
+    expect_count("strict vector argument not rerolled",
+                 pass_reroll_densities(q.m, q.fn, FpMode::Strict), 0);
+    expect_count("strict vector argument target adds",
+                 count(q, OpKind::TargetAdd), n);
+  }
+}
+
+// normal_lpdf(x_k | mu * w_k, sigma_k) with data x and w, a shared location
+// parameter mu, and a scale parameter per lane.
+Prog shared_parameter_run(int n) {
+  std::vector<double> data;
+  for (int k = 0; k < n; ++k) data.push_back(0.1 * k - 1.0);
+  for (int k = 0; k < n; ++k) data.push_back(1.0 + 0.0625 * k);
+  return build(
+      [&](Builder& b) {
+        const ValueId theta = b.param(Type::vec(n + 1));
+        const ValueId x = b.data(Type::vec(n), 0);
+        const ValueId w = b.data(Type::vec(n), n);
+        const ValueId mu = b.extract(theta, {i32(b, n)});
+        const uint8_t variant = DensityMode{6, false, false}.byte();
+        for (int k = 0; k < n; ++k) {
+          const uint32_t s =
+              b.add_site(site_for(OP_NORMAL_LPDF, variant, {1, 1, 1}, {}));
+          const ValueId loc =
+              b.binary(BinaryOp::Mul, mu, b.extract(w, {i32(b, k)}));
+          const ValueId scale = b.extract(theta, {i32(b, k)});
+          b.target_add(b.call_kernel(s, {b.extract(x, {i32(b, k)}), loc, scale},
+                                     {Type::scalar()})[0]);
+        }
+      },
+      data);
+}
+
+void test_shared_parameter() {
+  const int n = 40;
+  std::vector<double> good = point(n + 1, 0.25, 0.5);
+  for (int k = 0; k < n; ++k) good[(size_t)k] = 0.5 + 0.01 * k;
+  std::vector<double> bad = good;
+  bad[7] = -0.5;  // lane 7's scale is out of its support
+  const std::vector<std::vector<double>> pts = {good, bad};
+  {
+    const Prog before = shared_parameter_run(n);
+    Prog p = before;
+    expect_count("default shared rerolled",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 1);
+    // mu * w is one vector multiply.
+    expect_count("default concats", count(p, OpKind::Concat), 0);
+    expect_count("default target adds", count(p, OpKind::TargetAdd), 1);
+    // mu's adjoint is a sum of n terms in another order.
+    check_parity("default shared", before, p, pts, 1e-14, 1e-14);
+  }
+  {
+    // Strict: mu's adjoint must come from each lane in turn, so the
+    // products stay scalar and only the density call is one vector call.
+    const Prog before = shared_parameter_run(n);
+    Prog p = before;
+    expect_count("strict shared rerolled",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Strict), 1);
+    expect_count("strict concats", count(p, OpKind::Concat), 1);
+    expect_count("strict target adds", count(p, OpKind::TargetAdd), 1);
+    check_parity("strict shared", before, p, pts, 1e-14);
+  }
+}
+
+// A container filled one element at a time (an Insert per element), then
+// read whole by a vector density.
+Prog insert_chain(int n) {
+  return build([&](Builder& b) {
+    const ValueId theta = b.param(Type::vec(n));
+    ValueId v = b.broadcast(b.constant(0.0), Type::vec(n));
+    for (int k = n - 1; k >= 0; --k) {
+      const ValueId e = b.unary(UnaryOp::Exp, b.extract(theta, {i32(b, k)}));
+      v = b.insert(v, {i32(b, k)}, b.binary(BinaryOp::Mul, e, b.constant(2.0)));
+    }
+    const uint32_t s = b.add_site(site_for(
+        OP_NORMAL_LPDF, DensityMode{1, false, false}.byte(), {n, 1, 1}, {}));
+    b.target_add(b.call_kernel(s, {v, b.constant(1.0), b.constant(2.0)},
+                               {Type::scalar()})[0]);
+  });
+}
+
+void test_insert_chain() {
+  const int n = 40;
+  const std::vector<std::vector<double>> pts = {point(n, 0.75, 0.0)};
+  for (FpMode mode : {FpMode::Default, FpMode::Strict}) {
+    const std::string tag = mode == FpMode::Strict ? "strict " : "default ";
+    const Prog before = insert_chain(n);
+    Prog p = before;
+    expect_count(tag + "chain rewritten",
+                 pass_reroll_densities(p.m, p.fn, mode), 1);
+    expect_count(tag + "inserts", count(p, OpKind::Insert), 0);
+    // Each element is computed as before, and the density is the same call.
+    check_parity(tag + "insert chain", before, p, pts, 0.0);
+  }
+}
+
+void test_repeated_lanes_stay() {
+  // Every lane reads theta[0] and has one of two outcomes: two distinct
+  // terms. Default mode leaves them to pass_cse, which adds each once,
+  // times its count. Strict mode merges nothing, so the run becomes one
+  // vector call.
+  const int n = 40;
+  const auto run = [&] {
+    return build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(2));
+      const uint8_t variant = DensityMode{1, false, false}.byte();
+      for (int k = 0; k < n; ++k) {
+        const uint32_t s =
+            b.add_site(site_for(OP_POISSON_LOG_LPMF, variant, {1}, {k % 2}));
+        b.target_add(b.call_kernel(s, {b.extract(th, {i32(b, 0)})},
+                                   {Type::scalar()})[0]);
+      }
+    });
+  };
+  {
+    Prog p = run();
+    expect_count("repeated lanes not rerolled",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+    expect_count("repeated lanes target adds", count(p, OpKind::TargetAdd), n);
+  }
+  {
+    Prog p = run();
+    expect_count("strict repeated lanes rerolled",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Strict), 1);
+    expect_count("strict repeated lanes target adds",
+                 count(p, OpKind::TargetAdd), 1);
+  }
+}
+
+KernelSite vector_site(uint16_t opcode, int64_t len) {
+  KernelSite s;
+  if (!bind_kernel_site(opcode, 0, {len}, len, {}, nullptr, &s))
+    throw std::logic_error("no kernel for opcode " + std::to_string(opcode));
+  s.adjoint_mask = 1;
+  return s;
+}
+
+// A partial credit model unrolled over n responses, as lowering leaves
+// gpcm_latent_reg_irt's pcm: response k of person j = k % persons to item
+// i = k % 2 adds categorical(y | softmax(cumsum(append_row(0,
+// theta[j] * alpha[i] - beta[pos_i : pos_i + m_i - 1])))), or with `logit`
+// categorical_logit of the cumsum. The two items interleave and have 2 and
+// 3 thresholds.
+Prog partial_credit(int n, int persons, bool logit) {
+  const int widths[2] = {2, 3};
+  return build([&](Builder& b) {
+    const ValueId theta = b.param(Type::vec(persons));
+    const ValueId alpha = b.param(Type::vec(2));
+    const ValueId beta = b.param(Type::vec(widths[0] + widths[1]));
+    const uint8_t variant =
+        (uint8_t)(kCategoricalArgAutodiff | kCategoricalScalarOutcome |
+                  (logit ? kCategoricalLogit : 0u));
+    for (int k = 0; k < n; ++k) {
+      const int i = k % 2, m = widths[i];
+      std::vector<int32_t> idx;
+      for (int t = 0; t < m; ++t) idx.push_back(i * widths[0] + t);
+      const ValueId p =
+          b.binary(BinaryOp::Mul, b.extract(theta, {i32(b, k % persons)}),
+                   b.extract(alpha, {i32(b, i)}));
+      const ValueId seg = b.gather(beta, b.constant_ivec(idx));
+      const ValueId z =
+          b.concat({b.constant_vec({0.0}), b.binary(BinaryOp::Sub, p, seg)});
+      ValueId c = b.call_kernel(b.add_site(vector_site(OP_CUMSUM, m + 1)), {z},
+                                {Type::vec(m + 1)})[0];
+      if (!logit)
+        c = b.call_kernel(b.add_site(vector_site(OP_SOFTMAX, m + 1)), {c},
+                          {Type::vec(m + 1)})[0];
+      KernelSite cat;
+      if (!bind_kernel_site(OP_CATEGORICAL, variant, {1, m + 1}, 1, {}, nullptr,
+                            &cat))
+        throw std::logic_error("no categorical kernel");
+      cat.adjoint_mask = 2;
+      const double y = 1 + (k * 7) % (m + 1);
+      b.target_add(b.call_kernel(b.add_site(std::move(cat)), {b.constant(y), c},
+                                 {Type::scalar()})[0]);
+    }
+  });
+}
+
+void test_partial_credit_items() {
+  const int n = 80, persons = 40, params = persons + 2 + 5;
+  const std::vector<std::vector<double>> pts = {point(params, 0.5, 0.0),
+                                                point(params, 1.5, 1.0)};
+  for (bool logit : {false, true}) {
+    const std::string tag = logit ? "logit " : "softmax ";
+    const Prog before = partial_credit(n, persons, logit);
+    {
+      // One categorical_logit_glm per item, whose rows are the persons.
+      Prog p = before;
+      expect_count(tag + "items rewritten",
+                   pass_reroll_densities(p.m, p.fn, FpMode::Default), 2);
+      expect_count(tag + "target adds", count(p, OpKind::TargetAdd), 2);
+      int glm = 0, cumsum = 0, other = 0;
+      for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+        const ir::Op& op = p.m.ops[oi];
+        if (op.kind != OpKind::CallKernel) continue;
+        const uint16_t opcode = p.m.sites[op.aux].opcode;
+        if (opcode == OP_CATEGORICAL_LOGIT_GLM_LPMF)
+          ++glm;
+        else if (opcode == OP_CUMSUM)
+          ++cumsum;
+        else
+          ++other;
+      }
+      expect_count(tag + "glm calls", glm, 2);
+      expect_count(tag + "cumsum calls", cumsum, 2);
+      expect_count(tag + "other calls", other, 0);
+      // The GLM computes each row's logits as alpha + x * beta and
+      // normalizes them once, which rounds differently.
+      check_parity(tag + "partial credit", before, p, pts, 1e-13, 1e-12);
+    }
+    {
+      // Strict keeps each response's own chain.
+      Prog p = before;
+      expect_count(tag + "strict items kept",
+                   pass_reroll_densities(p.m, p.fn, FpMode::Strict), 0);
+      expect_count(tag + "strict target adds", count(p, OpKind::TargetAdd), n);
+    }
+  }
+}
+
+// Compound terms, as an unrolled occupancy model leaves them (Mh_model,
+// Mth_model): lane k adds, by k % 2,
+//
+//   bernoulli(1 | omega) + binomial_logit(y_k | N_k, theta[j])
+//   log_sum_exp(bernoulli(1 | omega)
+//               + bernoulli_logit(z_k | theta[j .. j + 4]), bernoulli(0 |
+//               omega))
+//
+// with omega = theta[0] (unconstrained, so a point may put it out of its
+// support), j = 1 + (k / 2) % 21 for the binomial and the 5-element run
+// gathered from `rows`, a copy of theta[1..25] * 0.5. With `distinct`
+// lanes, lane k reads index k % distinct instead, so lanes repeat. With
+// `bare_rows`, the copy is not a Stan var (kStaticVar), as a loop's
+// output may not be. A print after lane `print_at` (-1: none) separates
+// the lanes before it from those after.
+Prog occupancy(int n, int distinct, bool bare_rows, int print_at) {
+  const int params = 26;
+  return build([&](Builder& b) {
+    const ValueId theta = b.param(Type::vec(params));
+    const ValueId omega = b.extract(theta, {i32(b, 0)});
+    std::vector<int32_t> run;
+    for (int k = 1; k <= 25; ++k) run.push_back(k);
+    const ValueId rows = b.binary(
+        BinaryOp::Mul, b.gather(theta, b.constant_ivec(run)), b.constant(0.5));
+    if (bare_rows) b.module().types[rows.v].flags &= (uint8_t)~kStaticVar;
+    const uint8_t one = DensityMode{1, false, false}.byte();
+    const auto bern = [&](int32_t y) {
+      return b.call_kernel(
+          b.add_site(site_for(OP_BERNOULLI_LPMF, one, {1}, {y})), {omega},
+          {Type::scalar()})[0];
+    };
+    for (int k = 0; k < n; ++k) {
+      if (k == print_at) b.print("halfway");
+      const int lane = distinct > 0 ? k % distinct : k;
+      const int j = 1 + (lane / 2) % 21;
+      if (k % 2 == 0) {
+        const int32_t N = 3 + lane % 4, y = lane % (N + 1);
+        const uint32_t s = b.add_site(
+            site_for(OP_BINOMIAL_LOGIT_LPMF, one, {1}, {1, y, 1, N, 3}));
+        const ValueId t = b.call_kernel(s, {b.extract(theta, {i32(b, j)})},
+                                        {Type::scalar()})[0];
+        b.target_add(b.binary(BinaryOp::Add, bern(1), t));
+      } else {
+        std::vector<int32_t> idx, z;
+        for (int t = 0; t < 5; ++t) {
+          idx.push_back(j - 1 + t);
+          z.push_back((lane + t) % 3 == 0 ? 1 : 0);
+        }
+        const ValueId x = b.gather(rows, b.constant_ivec(idx));
+        const uint32_t s =
+            b.add_site(site_for(OP_BERNOULLI_LOGIT_LPMF, one, {5}, z));
+        const ValueId t = b.call_kernel(s, {x}, {Type::scalar()})[0];
+        b.target_add(b.binary(BinaryOp::LogSumExp,
+                              b.binary(BinaryOp::Add, bern(1), t), bern(0)));
+      }
+    }
+  });
+}
+
+std::vector<std::vector<double>> occupancy_points() {
+  std::vector<double> good = point(26, 0.75, 0.25);
+  good[0] = 0.375;
+  std::vector<double> bad = good;
+  bad[0] = 1.5;  // omega out of [0, 1]: every bernoulli call throws
+  std::vector<double> nan = good;
+  nan[4] = std::nan("");  // binomial_logit rejects a NaN logit
+  return {good, point(26, 0.25, 1.0), bad, nan};
+}
+
+void test_compound_terms() {
+  const int n = 80;
+  const auto pts = occupancy_points();
+  for (bool bare : {false, true}) {
+    const std::string tag = bare ? "bare rows " : "";
+    const Prog before = occupancy(n, 0, bare, -1);
+    Prog p = before;
+    expect_count(tag + "compound shapes rewritten",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 2);
+    expect_count(tag + "compound target adds", count(p, OpKind::TargetAdd), 2);
+    // bernoulli(1 | omega) once per shape, bernoulli(0 | omega) once.
+    expect_count(tag + "bernoulli calls", kernel_calls(p, OP_BERNOULLI_LPMF),
+                 3);
+    int64_t len = 0;
+    expect_count(tag + "binomial calls",
+                 kernel_calls(p, OP_BINOMIAL_LOGIT_LPMF, &len), 1);
+    expect_count(tag + "binomial lanes", (int)len, n / 2);
+    expect_count(tag + "bernoulli_logit calls",
+                 kernel_calls(p, OP_BERNOULLI_LOGIT_LPMF, &len), 1);
+    expect_count(tag + "bernoulli_logit elements", (int)len, 5 * n / 2);
+    expect_count(tag + "row sums", kernel_calls(p, OP_SUM_ROWS, &len), 1);
+    expect_count(tag + "row sum lanes", (int)len, n / 2);
+    // The terms and the shared bernoulli's adjoint are summed in another
+    // order.
+    check_parity(tag + "compound", before, p, pts, 1e-13, 1e-13);
+  }
+  {
+    // Strict keeps CmdStan's order of the terms and of omega's adjoint.
+    Prog p = occupancy(n, 0, false, -1);
+    expect_count("strict compound kept",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Strict), 0);
+    expect_count("strict compound target adds", count(p, OpKind::TargetAdd), n);
+  }
+  {
+    // 40 lanes on each side of a print: no shape has more than
+    // kPlainSumMax lanes between barriers.
+    Prog p = occupancy(n, 0, false, n / 2);
+    expect_count("print splits compound lanes",
+                 pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+    expect_count("print compound target adds", count(p, OpKind::TargetAdd), n);
+  }
+}
+
+void test_compound_repeated_lanes() {
+  // Lanes repeat with period 6: each shape has 3 distinct terms, each
+  // computed once and weighted by its count.
+  const int n = 80;
+  const Prog before = occupancy(n, 6, false, -1);
+  Prog p = before;
+  expect_count("repeated compound rewritten",
+               pass_reroll_densities(p.m, p.fn, FpMode::Default), 2);
+  int64_t len = 0;
+  expect_count("repeated binomial calls",
+               kernel_calls(p, OP_BINOMIAL_LOGIT_LPMF, &len), 1);
+  expect_count("repeated binomial lanes", (int)len, 3);
+  expect_count("repeated bernoulli_logit calls",
+               kernel_calls(p, OP_BERNOULLI_LOGIT_LPMF, &len), 1);
+  expect_count("repeated bernoulli_logit elements", (int)len, 15);
+  check_parity("repeated compound", before, p, occupancy_points(), 1e-13,
+               1e-13);
+}
+
+void test_compound_without_density_stays() {
+  // Terms that are only arithmetic are not density lanes.
+  const int n = 40;
+  Prog p = build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(n));
+    for (int k = 0; k < n; ++k)
+      b.target_add(b.binary(BinaryOp::Mul,
+                            b.unary(UnaryOp::Exp, b.extract(th, {i32(b, k)})),
+                            b.constant(2.0)));
+  });
+  expect_count("arithmetic terms not rerolled",
+               pass_reroll_densities(p.m, p.fn, FpMode::Default), 0);
+  expect_count("arithmetic target adds", count(p, OpKind::TargetAdd), n);
+}
+
+}  // namespace
+
+int main() {
+  const std::pair<const char*, void (*)()> cases[] = {
+      {"run_becomes_vector_call", test_run_becomes_vector_call},
+      {"recurrence_and_short_runs_stay", test_recurrence_and_short_runs_stay},
+      {"print_ends_run", test_print_ends_run},
+      {"vector_argument", test_vector_argument},
+      {"shared_parameter", test_shared_parameter},
+      {"insert_chain", test_insert_chain},
+      {"repeated_lanes_stay", test_repeated_lanes_stay},
+      {"partial_credit_items", test_partial_credit_items},
+      {"compound_terms", test_compound_terms},
+      {"compound_repeated_lanes", test_compound_repeated_lanes},
+      {"compound_without_density_stays", test_compound_without_density_stays},
+  };
+  for (const auto& c : cases) {
+    const int before = failures;
+    try {
+      c.second();
+    } catch (const std::exception& e) {
+      ++failures;
+      std::printf("FAIL %s threw: %s\n", c.first, e.what());
+    }
+    std::printf("%s %s\n", failures == before ? "ok" : "FAILED", c.first);
+  }
+  return finish("test_stanlir_reroll");
+}

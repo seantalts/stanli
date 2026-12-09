@@ -10,7 +10,7 @@
 #ifndef STANLI_MODEL_ADAPTER_HPP
 #define STANLI_MODEL_ADAPTER_HPP
 
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/rejection.hpp>
 
 #include <stan/math.hpp>

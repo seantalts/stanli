@@ -13,9 +13,8 @@
 // compile against the tree the bug lived in and cannot demonstrate that
 // this harness would have caught it. This one compiles on both sides.
 //
-// Q is a transformed parameter so both write_array engines produce it:
-// the graph lowers the whole section, and STANLI_WA_FORCE_INTERP attaches
-// the interpreter beside it.
+// Q is a transformed parameter so that write_array produces it as well as
+// the log density.
 data {
   int N;
   matrix[N, N] A;

@@ -1,5 +1,5 @@
 // STANLI-LIT: XFAIL
-// STANLI-LIT-EXPECT: not known at compile time
+// STANLI-LIT-EXPECT: not an integer known at compile time
 // The while form of carried_int_chain_sizes_vector: a sizes a vector, and
 // the loop's guard reads a parameter. a has no bounded range, so the
 // retained loop cannot hold v, and the register program needs a's value

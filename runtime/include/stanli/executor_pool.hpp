@@ -22,7 +22,7 @@
 #ifndef STANLI_EXECUTOR_POOL_HPP
 #define STANLI_EXECUTOR_POOL_HPP
 
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <cstddef>
 #include <cstdint>

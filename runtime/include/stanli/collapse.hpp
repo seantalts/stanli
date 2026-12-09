@@ -1,12 +1,9 @@
-// Observation collapse (fast mode): with the data in hand, many likelihood
-// terms evaluate the same expression for many observations. This pass finds
-// them and evaluates each distinct row once, weighted by how often it
-// occurs. Design:
+// Observation collapse (fast mode): the report types of the pass
+// (stanli/stanlir_collapse.hpp) and the layouts of the kernels it emits
+// (collapse_kernels.cpp). Design:
 // notes/performance/2026-10-06-sufficient-statistic-collapse.md.
 #ifndef STANLI_COLLAPSE_HPP
 #define STANLI_COLLAPSE_HPP
-
-#include <stanli/graph.hpp>
 
 #include <cstdint>
 #include <map>
@@ -39,8 +36,9 @@ struct CollapseTerm {
 
 struct CollapseReport {
   std::vector<CollapseTerm> terms;
-  // Ops carrying a payload this analysis cannot see into (compiled regions,
-  // retained loops, reductions), by opcode: where a likelihood may be hiding.
+  // Ops carrying a payload that this analysis cannot see into (nested
+  // programs, loops, reductions), by opcode: where a likelihood may be
+  // hiding.
   std::map<uint16_t, int64_t> opaque_ops;
 };
 
@@ -137,31 +135,6 @@ inline constexpr uint8_t kFamilySecondActive = 1 << 1;
 // The term came from a GLM density: its checks and their names.
 inline constexpr uint8_t kFamilyGlm = 1 << 2;
 inline constexpr uint8_t kFamilyPropto = 1 << 7;
-
-// Read-only. `target_terms` are the slots summed into the log density;
-// `fills` are the bind-time data values. Two elements count as equal only
-// if they are the same expression over the same parameter elements and
-// bitwise-equal data, so an op this analysis does not model can only keep
-// rows apart.
-CollapseReport analyze_collapse(
-    const Graph& g,
-    const std::vector<std::pair<int, std::vector<double>>>& fills,
-    const std::vector<int>& target_terms);
-
-// In place. A collapsing vector density keeps one element per distinct row
-// and sums them by weight; scalar target terms with equal values are
-// computed once and multiplied by their count, when that saves more than
-// the multiplies cost. The log
-// density and its gradient change only by rounding. `extra_roots` lists every
-// slot something outside the op graph reads, as for cse(). STANLI_NO_COLLAPSE=1
-// disables the pass.
-CollapseStats collapse_observations(
-    Graph& g, std::vector<std::pair<int, std::vector<double>>>& fills,
-    std::vector<int>& target_terms, const std::vector<int>& extra_roots,
-    CollapseReport* report = nullptr);
-
-// One "COLLAPSE {json}" line per term and per opaque opcode, on stderr.
-void print_collapse_report(const CollapseReport& report, const char* graph);
 
 }  // namespace stanli
 

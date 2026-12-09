@@ -20,8 +20,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/dense_blas.hpp>
-#include <stanli/graph.hpp>
-#include <stanli/graph_print.hpp>
+#include "stanlir_census.hpp"
 #include <stanli/optable.hpp>
 
 #include <Eigen/Dense>
@@ -44,26 +43,41 @@ namespace {
 using Mat = Eigen::MatrixXd;
 using Vec = Eigen::VectorXd;
 
+// The opcode that pass_dense_blas gives one kernel call at these sizes:
+// the accelerated opcode where the accelerated kernels are active, else the
+// call's own opcode. `thread_control` stands for whether BLASSetThreading
+// exists, as in accelerated_kernels_active.
+uint16_t opcode_after_pass(uint16_t opcode, std::vector<int> idata,
+                           std::vector<int64_t> in_lens, int64_t out_len,
+                           uint8_t variant, bool thread_control) {
+  using namespace stanli;
+  std::vector<Slot> slots(in_lens.size() + 1);
+  Op op;
+  op.opcode = opcode;
+  op.variant = variant;
+  op.n_in = (int)in_lens.size();
+  for (size_t k = 0; k < in_lens.size(); ++k) {
+    slots[k].len = in_lens[k];
+    op.in[k] = (int)k;
+  }
+  slots.back().len = out_len;
+  op.out = (int)in_lens.size();
+  op.idata = idata.empty() ? nullptr : idata.data();
+  op.n_idata = (int64_t)idata.size();
+  if (!accelerated_kernels_active(thread_control)) return opcode;
+#ifdef STANLI_ACCELERATE
+  return blas::accelerated_opcode(op, slots.data());
+#else
+  return opcode;
+#endif
+}
+
 uint16_t opcode_after_pass(uint16_t opcode, std::vector<int> idata,
                            std::vector<int64_t> in_lens, int64_t out_len,
                            uint8_t variant = 0) {
-  using namespace stanli;
-  Graph g;
-  std::vector<int> ins;
-  for (int64_t len : in_lens) ins.push_back(g.add_slot(len, false));
-  const int out = g.add_slot(out_len, false);
-  const int at = (int)g.ops.size();
-  if (ins.size() == 1)
-    g.add_op(opcode, {ins[0]}, out, idata);
-  else if (ins.size() == 2)
-    g.add_op(opcode, {ins[0], ins[1]}, out, idata);
-  else
-    g.add_op(opcode, {ins[0], ins[1], ins[2]}, out, idata);
-  for (size_t k = 3; k < ins.size(); ++k) g.ops[at].in[k] = ins[k];
-  g.ops[at].n_in = (int)ins.size();
-  g.ops[at].variant = variant;
-  accelerate_dense_ops(g);
-  return g.ops[at].opcode;
+  return opcode_after_pass(opcode, std::move(idata), std::move(in_lens),
+                           out_len, variant,
+                           stanli::blas_thread_control_available());
 }
 
 #ifdef STANLI_ACCELERATE
@@ -865,9 +879,8 @@ bool accelerated(uint16_t opcode) {
          opcode == OP_NORMAL_ID_GLM_LPDF_BLAS;
 }
 
-// The accelerated opcodes in the log density and write_array graphs of the
-// dense test model, lowered with N x N factors, an N x N by N x P product
-// and an M x K by K matrix-vector product.
+// The data of the dense test model: N x N factors, an N x N by N x P
+// product and an M x K by K matrix-vector product.
 stanli::DataMap dense_model_data(int n, int p, int m, int k) {
   stanli::DataMap d;
   d.set_int("N", n);
@@ -887,7 +900,7 @@ stanli::DataMap dense_model_data(int n, int p, int m, int k) {
   return d;
 }
 
-// The accelerated opcodes in the log density and write_array graphs of the
+// The accelerated opcodes in the log density and write_array programs of the
 // dense test model, lowered with N x N factors, an N x N by N x P product
 // and an M x K by K matrix-vector product.
 std::vector<uint16_t> accelerated_ops(const std::string& mir, int n, int p,
@@ -895,16 +908,18 @@ std::vector<uint16_t> accelerated_ops(const std::string& mir, int n, int p,
   const stanli::CompiledModel cm =
       stanli::compile_model(mir, dense_model_data(n, p, m, k));
   std::vector<uint16_t> found;
-  for (const stanli::Op& op : cm.graph.ops)
-    if (accelerated(op.opcode)) found.push_back(op.opcode);
+  for (const stanli::ir::KernelSite* site :
+       stanli::testutil::direct_sites(cm.program))
+    if (accelerated(site->opcode)) found.push_back(site->opcode);
   if (cm.write_array)
-    for (const stanli::Op& op : cm.write_array->graph.ops)
-      if (accelerated(op.opcode)) found.push_back(op.opcode);
+    for (const stanli::ir::KernelSite* site :
+         stanli::testutil::direct_sites(cm.write_array->program))
+      if (accelerated(site->opcode)) found.push_back(site->opcode);
   return found;
 }
 
-// parallel_blas is a property of the lowered program: both graphs carry the
-// compile option, and the program dump names it.
+// parallel_blas is a property of the lowered program: both programs carry
+// the compile option.
 void parallel_blas_flag(const std::string& mir) {
   using namespace stanli;
   for (bool on : {false, true}) {
@@ -913,13 +928,9 @@ void parallel_blas_flag(const std::string& mir) {
     const CompiledModel cm =
         compile_model(mir, dense_model_data(64, 32, 256, 64), 1, options);
     const std::string what = on ? "parallel_blas on" : "parallel_blas off";
-    expect_true(what + ": log density graph", cm.graph.parallel_blas == on);
-    expect_true(what + ": write_array graph",
-                !cm.write_array || cm.write_array->graph.parallel_blas == on);
-    std::string dump;
-    print_graph(dump, cm.graph, GraphPrintInfo{});
-    expect_true(what + ": program dump",
-                (dump.find("parallel_blas") != std::string::npos) == on);
+    expect_true(what + ": log density program", cm.program.parallel_blas == on);
+    expect_true(what + ": write_array program",
+                !cm.write_array || cm.write_array->program.parallel_blas == on);
   }
 }
 
@@ -976,15 +987,12 @@ void thread_policy() {
               !accelerated_kernels_enabled(false));
   // Without BLASSetThreading (macOS 11 to 14) the pass selects nothing.
   for (bool control : {true, false}) {
-    Graph g;
-    const int a = g.add_slot(64 * 64, false), b = g.add_slot(64 * 64, false);
-    const int o = g.add_slot(64 * 64, false);
-    g.add_op(OP_GEMM, {a, b}, o, {64, 64, 64});
-    accelerate_dense_ops(g, control);
+    const uint16_t got = opcode_after_pass(
+        OP_GEMM, {64, 64, 64}, {64 * 64, 64 * 64}, 64 * 64, 0, control);
     const bool on = std::string(blas_provider()) != "none";
     expect_true(std::string("gemm at 64 ") + (control ? "with" : "without") +
-                    " thread control: " + opcode_name(g.ops[0].opcode),
-                g.ops[0].opcode == (on && control ? OP_GEMM_BLAS : OP_GEMM));
+                    " thread control: " + opcode_name(got),
+                got == (on && control ? OP_GEMM_BLAS : OP_GEMM));
   }
   // Accelerate's own threads: only for a program with parallel_blas, and
   // only while the chains that run in parallel leave cores free.

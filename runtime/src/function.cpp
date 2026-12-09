@@ -12,7 +12,8 @@
 #include <stanli/container_shape.hpp>
 #include <stanli/mir_decode.hpp>
 #include <stanli/mir_interp.hpp>
-#include <stanli/mir_prog.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stanli/message_sink.hpp>
 
 #include <algorithm>
@@ -184,19 +185,26 @@ struct FunctionKey {
 };
 
 struct FunctionPlan {
+  std::shared_ptr<const stanli::ir::StanLirProgram> program;
+  // For each real argument: its index and, when its serialized order differs
+  // from graph order, the graph position of each serialized value.
   struct MappedInput {
     size_t argument;
-    std::vector<int> registers;
+    std::vector<int> order;
   };
-  stanli::Program program;
-  std::vector<std::pair<int, int>> inputs;
-  std::vector<MappedInput> mapped_inputs;
+  std::vector<MappedInput> inputs;
+  // Serialized position k of the result reads graph position result_order[k];
+  // empty when the orders agree.
+  std::vector<int> result_order;
   std::vector<int64_t> result_dims;
-  int passthrough_argument = -1;
   bool integer_result = false;
   bool ok = false;
   std::string refusal;
   size_t storage = 0;
+};
+
+struct Refusal {
+  std::string why;
 };
 
 bool direct_function_view(const stanli::mir::UnsizedView& view) {
@@ -213,14 +221,27 @@ void return_view(const std::vector<stanli::mir::Stmt>& body,
     if (statement.kind == mir::Stmt::Return) {
       const auto next = statement.rhs.unsized;
       if (!statement.has_init || !direct_function_view(next))
-        throw Bail{
+        throw Refusal{
             "standalone return has unsupported or missing type metadata"};
       if (view && (view->depth != next.depth || view->leaf != next.leaf))
-        throw Bail{"standalone return types disagree"};
+        throw Refusal{"standalone return types disagree"};
       view = next;
     }
     return_view(statement.body, view);
   }
+}
+
+// The graph position of each serialized value of a container with `dims`
+// and `depth` array levels, or nothing when the two orders agree.
+std::vector<int> graph_positions(const std::vector<int64_t>& dims, int depth,
+                                 size_t len) {
+  if (depth == 0 || dims.size() <= 1) return {};
+  std::vector<int> positions(len);
+  std::iota(positions.begin(), positions.end(), 0);
+  positions = stanli::serialized_container_order(positions, dims, depth);
+  for (size_t k = 0; k < len; ++k)
+    if (positions[k] != (int)k) return positions;
+  return {};
 }
 
 std::shared_ptr<const FunctionPlan> compile_function(
@@ -232,56 +253,31 @@ std::shared_ptr<const FunctionPlan> compile_function(
   try {
     std::optional<mir::UnsizedView> result_type;
     return_view(definition.body, result_type);
-    if (!result_type) throw Bail{"standalone function has no typed return"};
+    if (!result_type) throw Refusal{"standalone function has no typed return"};
     out->integer_result = result_type->leaf == mir::UnsizedLeaf::Int;
-    std::set<const mir::FunDef*> checked_functions;
-    check_program_integer_contract(definition.body, functions,
-                                   checked_functions);
-    // No interpreter, target, higher-order or external-folding hooks. Failed
-    // compilation cannot execute user code or expose partial side effects.
-    ProgramCompiler compiler{out->program, functions};
-    std::vector<InlineArg> args;
+    std::vector<RhsArg> args;
     for (size_t k = 0; k < values.size(); ++k) {
       const auto& value = values[k];
-      const auto view = definition.arg_views[k];
+      const auto& view = definition.arg_views[k];
       if (!direct_function_view(view))
-        throw Bail{"standalone argument has unsupported type metadata"};
-      InlineArg arg;
-      if (view.leaf == mir::UnsizedLeaf::Int) {
-        arg.is_const_int = true;
-        arg.ints.assign(value.i.begin(), value.i.end());
-        arg.int_dims = value.dims;
-        out->inputs.emplace_back(-1, 0);
-      } else {
-        if (value.r.size() > (size_t)ProgramCompiler::kMaxRegs)
-          throw Bail{"standalone argument exceeds the register limit"};
-        auto& range = arg.real;
-        range.len = (int)value.r.size();
-        range.reg = compiler.alloc(range.len);
-        if (view.depth != 0) {
-          range.kind = ViewKind::Array;
-          range.dims = value.dims;
-          range.leaf =
-              view.leaf == mir::UnsizedLeaf::Matrix      ? ViewKind::Matrix
-              : view.leaf == mir::UnsizedLeaf::Vector    ? ViewKind::Vector
-              : view.leaf == mir::UnsizedLeaf::RowVector ? ViewKind::RowVector
-                                                         : ViewKind::Flat;
-        } else if (view.leaf == mir::UnsizedLeaf::Vector) {
-          range.kind = ViewKind::Vector;
-        } else if (view.leaf == mir::UnsizedLeaf::RowVector) {
-          range.kind = ViewKind::RowVector;
-        } else if (view.leaf == mir::UnsizedLeaf::Matrix) {
-          range.kind = ViewKind::Matrix;
-          range.rows = value.dims[0];
-          range.cols = value.dims[1];
-        }
-        out->inputs.emplace_back(range.reg, range.len);
+        throw Refusal{"standalone argument has unsupported type metadata"};
+      RhsArg arg;
+      arg.is_int = view.leaf == mir::UnsizedLeaf::Int;
+      arg.len = (int)value.r.size();
+      if (arg.is_int) arg.ints.assign(value.i.begin(), value.i.end());
+      if (view.depth != 0) arg.dims = value.dims;
+      if (view.depth == 0 && view.leaf == mir::UnsizedLeaf::Matrix) {
+        arg.rows = value.dims[0];
+        arg.cols = value.dims[1];
       }
       args.push_back(std::move(arg));
     }
-    const Range result = compiler.inline_call(definition, args);
-    if (!ProgramCompiler::unsized_accepts(*result_type, result))
-      throw Bail{"standalone result disagrees with its typed logical view"};
+    // No interpreter, target, higher-order or external-folding hooks. Failed
+    // compilation cannot execute user code or expose partial side effects.
+    ir::LowerResult lowered =
+        ir::compile_standalone_function(definition, functions, args);
+    if (!lowered.ok) throw Refusal{lowered.why};
+    const ir::OuterValue& result = lowered.out_views.at(0);
     if (result.kind == ViewKind::Array)
       out->result_dims =
           result.dims.empty() ? std::vector<int64_t>{result.len} : result.dims;
@@ -290,58 +286,43 @@ std::shared_ptr<const FunctionPlan> compile_function(
     else if (result.kind == ViewKind::Vector ||
              result.kind == ViewKind::RowVector)
       out->result_dims = {result.len};
-    compiler.finish();
-    if (out->program.code.empty()) {
-      for (size_t k = 0; k < out->inputs.size(); ++k) {
-        const auto& view = definition.arg_views[k];
-        if (out->inputs[k] == std::make_pair(result.reg, result.len) &&
-            view.depth == result_type->depth &&
-            view.leaf == result_type->leaf &&
-            values[k].dims == out->result_dims) {
-          // A proved no-op return can use the caller's serialized value
-          // directly. Building and traversing a graph-order register buffer
-          // would add substantial copying for large identity functions.
-          *out = FunctionPlan{};
-          out->passthrough_argument = static_cast<int>(k);
-          out->storage = sizeof(FunctionPlan);
-          out->ok = true;
-          return out;
-        }
-      }
+    const size_t result_rank =
+        static_cast<size_t>(result_type->depth) +
+        (result_type->leaf == mir::UnsizedLeaf::Matrix ? 2
+         : result_type->leaf == mir::UnsizedLeaf::Vector ||
+                 result_type->leaf == mir::UnsizedLeaf::RowVector
+             ? 1
+             : 0);
+    if (out->result_dims.size() != result_rank)
+      throw Refusal{"standalone result disagrees with its typed logical view"};
+    const auto& program = *lowered.program;
+    // Real arguments reach the program by formal name. The lowerer omits
+    // formals that the body never reads.
+    for (const auto& in : program.ins) {
+      size_t k = 0;
+      while (k < definition.arg_names.size() &&
+             definition.arg_names[k] != in.name)
+        ++k;
+      if (k == definition.arg_names.size() ||
+          (size_t)in.len != values[k].r.size())
+        throw Refusal{"standalone live-in does not match an argument"};
+      out->inputs.push_back(
+          {k, graph_positions(values[k].dims, definition.arg_views[k].depth,
+                              values[k].r.size())});
     }
-    for (int i = 0; i < result.len; ++i)
-      out->program.out_regs.push_back(result.reg + i);
-    // Prepare the boundary permutations once. Per-call division/modulo and
-    // temporary containers can outweigh execution for simple large inputs.
-    if (result_type->depth != 0 && out->result_dims.size() > 1)
-      out->program.out_regs = serialized_container_order(
-          out->program.out_regs, out->result_dims, result_type->depth);
-    compact_program(out->program, out->inputs);
-    for (size_t k = 0; k < values.size(); ++k) {
-      auto& input = out->inputs[k];
-      if (input.second == 0 || definition.arg_views[k].depth == 0 ||
-          values[k].dims.size() <= 1)
-        continue;
-      std::vector<int> registers(input.second);
-      std::iota(registers.begin(), registers.end(), input.first);
-      out->mapped_inputs.push_back(
-          {k, serialized_container_order(registers, values[k].dims,
-                                         definition.arg_views[k].depth)});
-      input.second = 0;  // Supplied by the prepared mapping instead of a copy.
-    }
+    if (program.outs.size() != 1 || program.outs[0].len != (int64_t)result.len)
+      throw Refusal{"standalone program has an unexpected result"};
+    out->result_order =
+        graph_positions(out->result_dims, result_type->depth, result.len);
+    out->program = lowered.program;
     out->storage = sizeof(FunctionPlan) +
-                   out->program.code.size() * sizeof(Program::Instr) +
-                   out->program.pool.size() * sizeof(double) +
-                   out->program.n_regs * sizeof(double) +
-                   out->program.out_regs.size() * sizeof(int) +
-                   out->program.calls.size() * sizeof(Program::Call);
-    for (const auto& input : out->mapped_inputs)
-      out->storage += sizeof(FunctionPlan::MappedInput) +
-                      input.registers.size() * sizeof(int);
-    for (const auto& call : out->program.calls)
-      out->storage += call.idata.size() * sizeof(int);
+                   program.module->types.size() * sizeof(double) +
+                   result.len * sizeof(int);
+    for (const auto& input : out->inputs)
+      out->storage +=
+          sizeof(FunctionPlan::MappedInput) + input.order.size() * sizeof(int);
     out->ok = true;
-  } catch (const Bail& failure) {
+  } catch (const Refusal& failure) {
     // Nothing from a refused compilation survives in the cache.
     *out = FunctionPlan{};
     out->refusal = failure.why;
@@ -468,21 +449,31 @@ std::shared_ptr<const FunctionPlan> function_plan(
 stanli::DataMap::Entry run_function(
     const FunctionPlan& plan,
     const std::vector<stanli::DataMap::Entry>& values) {
-  if (plan.passthrough_argument >= 0) return values[plan.passthrough_argument];
-  std::vector<double> registers((size_t)plan.program.n_regs);
-  for (size_t k = 0; k < values.size(); ++k) {
-    const auto [reg, len] = plan.inputs[k];
-    if (len > 0) std::copy_n(values[k].r.begin(), len, registers.begin() + reg);
+  size_t total = 0;
+  for (const auto& input : plan.inputs)
+    total += values[input.argument].r.size();
+  std::vector<double> in(total);
+  size_t at = 0;
+  for (const auto& input : plan.inputs) {
+    const auto& r = values[input.argument].r;
+    if (input.order.empty())
+      std::copy(r.begin(), r.end(), in.begin() + at);
+    else
+      for (size_t k = 0; k < r.size(); ++k) in[at + input.order[k]] = r[k];
+    at += r.size();
   }
-  for (const auto& input : plan.mapped_inputs)
-    for (size_t k = 0; k < input.registers.size(); ++k)
-      registers[input.registers[k]] = values[input.argument].r[k];
-  stanli::run_program(plan.program, registers);
+  stanli::ir::StanLirRunner runner(plan.program);
+  std::vector<double> graph((size_t)plan.program->n_outputs());
+  runner.forward_values(in.data(), graph.data());
   stanli::DataMap::Entry result;
   result.dims = plan.result_dims;
-  result.r.reserve(plan.program.out_regs.size());
-  for (int reg : plan.program.out_regs)
-    result.r.push_back(registers[(size_t)reg]);
+  if (plan.result_order.empty()) {
+    result.r = std::move(graph);
+  } else {
+    result.r.resize(graph.size());
+    for (size_t k = 0; k < graph.size(); ++k)
+      result.r[k] = graph[plan.result_order[k]];
+  }
   if (plan.integer_result) {
     result.is_int = true;
     result.i.reserve(result.r.size());
@@ -518,7 +509,7 @@ stanli_function* stanli_function_new_from_mir(const char* mir_text,
           return_view(f.body, view);
           if (view && view->leaf != stanli::mir::UnsizedLeaf::Int)
             out->real_returns.insert(&f);
-        } catch (const stanli::Bail&) {
+        } catch (const Refusal&) {
         }
       }
     }
@@ -618,8 +609,9 @@ int stanli_function_call(const stanli_function* function,
     }
     const auto plan = function_plan(*function, *selected, values);
     if (function->report_execution)
-      stanli::report_execution_function(selected->name, plan->ok, plan->refusal,
-                                        plan->program.n_regs);
+      stanli::report_execution_function(
+          selected->name, plan->ok, plan->refusal,
+          plan->program ? (int64_t)plan->program->module->types.size() : 0);
     stanli::DataMap::Entry result;
     if (plan->ok) {
       // Execution errors propagate. Never repeat effects through a fallback.

@@ -3,11 +3,11 @@
 // below mirrors the production OCaml layout for malformed-input coverage.
 #include <stanli/compile.hpp>
 #include <stanli/mir_interp.hpp>
-#include <stanli/graph.hpp>
 #include <stanli/mir_decode.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include "../runtime/src/mir_tuples.hpp"
+#include "lowering_digest.hpp"
 #include "portable_mir_writer.hpp"
 #include "../runtime/ext/nlohmann_json.hpp"
 
@@ -421,6 +421,27 @@ bool expect_error(const std::string& text, const std::string& needle,
   return false;
 }
 
+// The program compiles, and its first gradient throws `needle`, as
+// CmdStan's log_prob does when the statement runs.
+bool expect_eval_error(const std::string& text, const std::string& needle,
+                       const std::string& what) {
+  try {
+    DataMap data;
+    CompiledModel model = compile_model(text, data);
+    Executor executor(std::move(model.program));
+    std::fill_n(executor.params_data(), executor.n_params(), 0.25);
+    std::vector<double> gradient(static_cast<size_t>(executor.n_params()));
+    (void)executor.gradient(gradient.data());
+  } catch (const std::exception& error) {
+    const bool found =
+        std::string(error.what()).find(needle) != std::string::npos;
+    check(found, what + " diagnostic: " + error.what());
+    return true;
+  }
+  check(false, what + " was accepted");
+  return false;
+}
+
 bool expect_compile_error(const std::string& text, const std::string& needle,
                           const std::string& what) {
   try {
@@ -469,8 +490,7 @@ void check_nullary_math_constants() {
     call.name = item.first;
     CompiledModel model =
         compile_model(write_v2(target_program(call)), DataMap{});
-    Executor executor(std::move(model.graph));
-    model.bind(executor);
+    Executor executor(std::move(model.program));
     check(executor.gradient(nullptr) == item.second,
           std::string(item.first) + " nullary constant decodes and evaluates");
 
@@ -479,8 +499,7 @@ void check_nullary_math_constants() {
       call.args = {literal(call.name == "log2" ? 8.0 : 1000.0)};
       CompiledModel unary =
           compile_model(write_v2(target_program(call)), DataMap{});
-      Executor unary_executor(std::move(unary.graph));
-      unary.bind(unary_executor);
+      Executor unary_executor(std::move(unary.program));
       check(unary_executor.gradient(nullptr) == 3.0,
             call.name + " unary overload preserved");
       call.args.push_back(literal());
@@ -538,7 +557,7 @@ void check_round_trip(const std::string& path) {
         path + " survives a round trip through the writer");
 }
 
-// The eight schools fixture lowers to the same graph after a round trip
+// The eight schools fixture lowers to the same program after a round trip
 // through the test writer.
 void check_round_trip_lowering() {
   const std::string text = slurp("tests/fixtures/es.mir");
@@ -551,20 +570,18 @@ void check_round_trip_lowering() {
 
   CompiledModel fixture = compile_model(text, data);
   CompiledModel written = compile_model(again, data);
-  check(fixture.graph.ops.size() == written.graph.ops.size(),
-        "round-trip lowering op count");
-  check(fixture.graph.slots.size() == written.graph.slots.size(),
-        "round-trip lowering slot count");
-  check(fixture.fills == written.fills, "round-trip lowering fills");
+  check(lowering_digest::program_hash(fixture.program) ==
+            lowering_digest::program_hash(written.program),
+        "round-trip lowering program");
+  check(fixture.program.slot_lens == written.program.slot_lens,
+        "round-trip lowering slot lengths");
   check(fixture.param_names == written.param_names,
         "round-trip lowering parameter names");
   check(fixture.n_unconstrained == written.n_unconstrained,
         "round-trip lowering parameter count");
 
-  Executor fixture_executor(std::move(fixture.graph));
-  Executor written_executor(std::move(written.graph));
-  fixture.bind(fixture_executor);
-  written.bind(written_executor);
+  Executor fixture_executor(std::move(fixture.program));
+  Executor written_executor(std::move(written.program));
   check(fixture_executor.n_params() == written_executor.n_params(),
         "round-trip executor parameter count");
   const int64_t count = fixture_executor.n_params();
@@ -596,8 +613,7 @@ void check_full_span_assignment_lowering() {
   const auto run_log = [](CompiledModel& model,
                           const std::vector<double>& params,
                           const std::string& what) {
-    Executor executor(std::move(model.graph));
-    model.bind(executor);
+    Executor executor(std::move(model.program));
     check(executor.n_params() == static_cast<int64_t>(params.size()),
           what + " parameter width");
     const size_t n =
@@ -609,7 +625,7 @@ void check_full_span_assignment_lowering() {
   };
 
   // Arrays with vector and row-vector leaves exercise the complete logical
-  // view check in graph lowering, including the leaf orientation carried by
+  // view check in lowering, including the leaf orientation carried by
   // the portable format.
   {
     std::string fixture =
@@ -697,8 +713,12 @@ void check_full_span_assignment_lowering() {
         };
     check(shorten(mismatch.log_prob),
           "full-span mismatch fixture found its assignment");
-    expect_compile_error(write_v2(mismatch), "assignment width mismatch for x",
-                         "full-span row-vector width mismatch");
+    // stanc's C++ drops an lhs whose indexes are all `:` and assigns the
+    // whole variable, so CmdStan reports the row vector's columns.
+    expect_eval_error(write_v2(mismatch),
+                      "vector assign columns: assigning variable x (4) and "
+                      "right hand side columns (3) must match in size",
+                      "full-span row-vector width mismatch");
 
     mir::Program wrong_view = decoded.second;
     std::function<bool(std::vector<mir::Stmt>&)> reorient =
@@ -723,7 +743,7 @@ void check_full_span_assignment_lowering() {
   }
 
   // A transformed-data scalar array reaches MirInterp during concrete data
-  // specialization, then the graph consumes the assigned values.
+  // specialization, then the program consumes the assigned values.
   {
     std::string fixture = slurp("tests/fixtures/rangeclamp.mir");
     check(replace_assignment_with_all(fixture, "xs",
@@ -763,8 +783,8 @@ void check_full_span_assignment_lowering() {
     const CompiledModel fixture_model = compile_model(fixture, data);
     const CompiledModel written_model = compile_model(decoded.first, data);
     check(fixture_model.n_unconstrained == written_model.n_unconstrained &&
-              fixture_model.fills == written_model.fills &&
-              fixture_model.graph.ops.size() == written_model.graph.ops.size(),
+              lowering_digest::program_hash(fixture_model.program) ==
+                  lowering_digest::program_hash(written_model.program),
           "int-array full-span specialization round-trip parity");
   }
 
@@ -796,18 +816,14 @@ void check_full_span_assignment_lowering() {
     check(fixture_model.write_array && written_model.write_array,
           "full-span generated-vector write_array exists");
     if (fixture_model.write_array && written_model.write_array) {
-      check(!fixture_model.write_array->interp &&
-                !fixture_model.write_array->truncated &&
-                !written_model.write_array->interp &&
+      check(!fixture_model.write_array->truncated &&
                 !written_model.write_array->truncated,
             "full-span generated-vector write_array lowers completely");
       check(CompiledModel::csv_names(fixture_model.write_array->columns) ==
                 CompiledModel::csv_names(written_model.write_array->columns),
             "full-span generated-vector output columns");
-      Executor fixture_write(std::move(fixture_model.write_array->graph));
-      Executor written_write(std::move(written_model.write_array->graph));
-      fixture_model.write_array->bind(fixture_write);
-      written_model.write_array->bind(written_write);
+      Executor fixture_write(std::move(fixture_model.write_array->program));
+      Executor written_write(std::move(written_model.write_array->program));
       check(fixture_write.n_params() == static_cast<int64_t>(params.size()) &&
                 written_write.n_params() == static_cast<int64_t>(params.size()),
             "full-span generated-vector write_array parameter width");
@@ -994,8 +1010,7 @@ struct Density {
 
 Density density(const std::string& wire, const DataMap& data, double theta) {
   CompiledModel model = compile_model(wire, data);
-  Executor executor(std::move(model.graph));
-  model.bind(executor);
+  Executor executor(std::move(model.program));
   if (executor.n_params() > 0) executor.params_data()[0] = theta;
   double gradient = 0;
   const double value = executor.gradient(&gradient);
@@ -1056,7 +1071,7 @@ void check_multi_results() {
   // theta^2 + 2 theta at 3, and its derivative 2 theta + 2.
   const Density at_three = density(wire, DataMap{}, 3.0);
   check(at_three.value == 15.0 && at_three.gradient == 8.0,
-        "graph lowering assigns each result of f");
+        "lowering assigns each result of f");
 
   // In a loop, three times.
   mir::Program looped = program;

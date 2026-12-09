@@ -66,9 +66,10 @@ int stanli_has_embedded_stanc(void);
  * data. Generated-quantities draws are separate; see stanli_wa_seed_chain.
  *
  * threads_per_chain must be positive; >1 requires stanli_thread_safe().
- * Eligible reduce_sum calls compile to partitioned graphs, with a persistent
- * worker team owned by this handle. Sampling clones get their own teams.
- * One thread retains the existing serial graph. Ineligible calls stay serial.
+ * Eligible reduce_sum calls compile to parallel loops over fixed chunks, with a
+ * persistent worker team owned by this handle. Sampling clones get their own
+ * teams. One thread runs the same chunks serially. Ineligible calls stay
+ * serial.
  *
  * fast_math opts this model into numerics that may differ from CmdStan in the
  * last bits in exchange for speed. For a model built from Stan source it also
@@ -642,7 +643,7 @@ int64_t stanli_n_stored_draws(const stanli_sample_opts* o);
 
 /* 1 when this build can run chains in real threads. stan-math's autodiff
  * stack is a plain static unless STAN_THREADS is defined, in which case
- * it is thread_local; the legacy kernels and tape islands build NESTED
+ * it is thread_local; the kernels and nested solver programs build NESTED
  * var tapes on it, so without STAN_THREADS two chains in two threads
  * would quietly corrupt each other. When this is 0, num_threads is
  * clamped to 1 rather than honoured -- a slow answer instead of a wrong

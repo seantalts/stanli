@@ -15,6 +15,7 @@
 // swallowing a regression is the floors at the bottom: the number of
 // fixtures that drive, the number that reach each engine, and the number
 // each configuration changes.
+#include "env_helpers.hpp"
 #include "cross_path.hpp"
 
 #include <stanli/mir.hpp>
@@ -147,6 +148,10 @@ void ledger_rule_tests() {
 }  // namespace
 
 int main() {
+  // This suite checks that program variants agree bit for bit, which only
+  // the strict tier promises: contracting multiply-adds (the default tier)
+  // fuses different pairs in different variants.
+  if (!std::getenv("STANLI_STRICT")) test_setenv("STANLI_STRICT", "1");
   using namespace stanli;
   namespace fs = std::filesystem;
 
@@ -173,11 +178,8 @@ int main() {
   expect(!names.empty(), "found fixtures in " + dir);
 
   int driven = 0, skipped = 0, comparisons = 0, declared = 0;
-  int with_islands = 0, with_carved = 0, with_necessity = 0;
-  int with_native_adj = 0, with_replay_adj = 0;
-  int with_wa_graph = 0, with_wa_interp = 0, with_ode = 0;
+  int with_wa_program = 0, with_ode = 0;
   int with_ode_direct_rk = 0, with_ode_interp = 0;
-  int wa_columns_compared = 0, wa_rng_excluded = 0;
   std::vector<std::string> skips;
   std::set<std::string> skipped_names;
   std::map<std::string, int> changed, ran;
@@ -218,32 +220,20 @@ int main() {
     if (!generated.empty() && generated != "{}") ++unit_data_driven;
     comparisons += r.comparisons;
     declared += r.declared;
-    wa_columns_compared += r.wa_compared;
-    wa_rng_excluded += r.wa_rng_excluded;
     expect(r.ok, "cross-path agreement for " + name);
 
-    // Engine coverage is asked of EVERY configuration, not just the
-    // default: on fixtures this small the carver's cost estimate declines
-    // almost everywhere, so carved islands -- and the generated adjoints
-    // that come with them -- exist only under STANLI_ISLAND_ALWAYS. That
-    // is still the carver's compiler and the carver's vocabulary running
-    // over real models, which is the thing worth having covered.
+    // Engine coverage is asked of every configuration, not just the
+    // default.
     const auto any = [&r](int cross::Paths::* field) {
       int best = 0;
       for (const auto& [name, p] : r.by_config)
         if (p.*field > best) best = p.*field;
       return best;
     };
-    if (any(&cross::Paths::islands) > 0) ++with_islands;
-    if (any(&cross::Paths::carved) > 0) ++with_carved;
-    if (r.paths.necessity > 0) ++with_necessity;
-    if (any(&cross::Paths::native_adj) > 0) ++with_native_adj;
-    if (r.paths.islands > r.paths.native_adj) ++with_replay_adj;
     if (any(&cross::Paths::ode) > 0) ++with_ode;
     if (r.paths.ode_direct_rk > 0) ++with_ode_direct_rk;
     if (any(&cross::Paths::ode_interp) > 0) ++with_ode_interp;
-    if (r.paths.wa == "graph+interp") ++with_wa_graph;
-    if (r.paths.wa == "truncated+interp") ++with_wa_interp;
+    if (r.paths.wa == "graph") ++with_wa_program;
     for (const auto& [cfg, did] : r.changed) {
       ++ran[cfg];
       if (did) ++changed[cfg];
@@ -273,79 +263,43 @@ int main() {
   std::printf("  unit data generated for %d fixtures, %d of them drive\n",
               unit_data_fixtures, unit_data_driven);
   std::printf(
-      "  engines: %d with islands (%d necessity, %d carved), %d with a "
-      "generated adjoint, %d with a var replay, %d with an ODE (%d direct "
-      "RK, %d falling back to the interpreter)\n",
-      with_islands, with_necessity, with_carved, with_native_adj,
-      with_replay_adj, with_ode, with_ode_direct_rk, with_ode_interp);
-  std::printf(
-      "  write_array: %d complete graphs, %d truncated, %d columns "
-      "compared against the interpreter, %d excluded as RNG-tainted\n",
-      with_wa_graph, with_wa_interp, wa_columns_compared, wa_rng_excluded);
+      "  engines: %d with an ODE (%d direct RK, %d falling back to the "
+      "interpreter)\n",
+      with_ode, with_ode_direct_rk, with_ode_interp);
+  std::printf("  write_array: %d complete programs\n", with_wa_program);
   // Engine-coverage floors. These are measured values, not aspirations:
   // each is what the corpus reaches today, so a vocabulary regression that
-  // moves work off a path (a carve that stops carving, an ODE right-hand
-  // side that stops compiling, a write_array section that starts
-  // truncating) fails here instead of silently shifting to a slower engine.
+  // moves work off a path (an ODE right-hand side that stops compiling, a
+  // write_array section that starts truncating) fails here instead of
+  // silently shifting to a slower engine.
   expect(driven >= 430, "at least 430 fixtures drive the matrix, got " +
                             std::to_string(driven));
   expect(unit_data_driven >= 65,
          "at least 65 fixtures drive on generated unit data, got " +
              std::to_string(unit_data_driven));
-  expect(with_islands >= 91, "at least 91 fixtures reach an island, got " +
-                                 std::to_string(with_islands));
-  expect(with_necessity >= 84,
-         "at least 84 fixtures reach a necessity island, got " +
-             std::to_string(with_necessity));
-  expect(with_carved >= 7, "at least 7 fixtures reach a carved island, got " +
-                               std::to_string(with_carved));
-  expect(with_native_adj >= 79,
-         "at least 79 fixtures run a generated adjoint, got " +
-             std::to_string(with_native_adj));
   expect(with_ode >= 28, "at least 28 fixtures reach the ODE integrator, got " +
                              std::to_string(with_ode));
   expect(with_ode_direct_rk >= 13,
          "at least 13 fixtures reach the direct RK path, got " +
              std::to_string(with_ode_direct_rk));
-  expect(with_wa_graph >= 428,
+  expect(with_wa_program >= 428,
          "at least 428 fixtures lower their whole write_array section, got " +
-             std::to_string(with_wa_graph));
-  expect(wa_columns_compared >= 3836,
-         "at least 3836 write_array columns are differenced against the "
-         "interpreter, got " +
-             std::to_string(wa_columns_compared));
+             std::to_string(with_wa_program));
 
   // Every configuration has to still switch something: a renamed
   // environment variable would make its comparison compare a configuration
   // with itself, and nothing else in this file would notice. `ran` counts
   // the fixtures a configuration was compared on, `changed` those it
-  // compiled or ran differently from its baseline. region_map_checked only
-  // adds an assertion, so it has no change to show. Nor has no_data_preload
-  // since stanc3 reads each input with one FnReadData statement: the
-  // interpreter then binds the same values the preload does.
+  // compiled or ran differently from its baseline. no_data_preload has no
+  // change to show, since stanc3 reads each input with one FnReadData
+  // statement: the interpreter then binds the same values the preload does.
   struct Floor {
     const char* config;
     int ran, changed;
   };
   const Floor floors[] = {
-      {"no_island", 430, 2},
-      {"island_always", 430, 1},
-      {"no_island_compact", 430, 55},
-      {"island_always_no_compact", 430, 56},
-      {"no_native_adj", 430, 120},
       {"no_ode_direct_rk", 430, 13},
-      {"passes_off", 430, 127},
-      {"no_partition", 430, 1},
-      {"no_cse", 430, 43},
       {"no_data_preload", 430, 0},
-      {"no_region_map", 46, 46},
-      {"region_map_recompute", 46, 46},
-      {"region_map_checked", 46, 0},
-      {"region_map_no_lanes", 46, 46},
-      {"region_map_tile_recompute", 46, 45},
-      {"structured_forced", 430, 191},
-      {"structured_no_memo", 430, 17},
-      {"structured_plain", 430, 191},
   };
   for (const cross::Config& c : cross::configs()) {
     if (c.name == "default") continue;

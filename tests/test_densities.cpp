@@ -1,11 +1,11 @@
-// One-op graphs per density: value and every parameter gradient must match
+// One-op lists per density: value and every parameter gradient must match
 // an in-process var-path evaluation of the same call, bitwise.
 #include "density_ops.hpp"
 #include "expect.hpp"
-#include "graph_helpers.hpp"
+#include "oplist.hpp"
 
 #include <stanli/density_registry.hpp>
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
 
 #include <stan/math.hpp>
@@ -51,7 +51,7 @@ static const int N = 5;
 // The fused elementwise op against the N scalar lane ops it replaces: INDEX
 // each vector argument per lane, run the scalar density with the same
 // mask/propto bits, SET_INDEX the lp into a threaded vector, SUM_VEC. That is
-// the exact graph shape lowering emits for a per-observation loop, so values,
+// the shape that lowering once emitted for a per-observation loop, so values,
 // per-element lps, and every gradient must match bitwise.
 struct EltRun {
   double value;
@@ -64,7 +64,7 @@ static EltRun run_elt_fused(uint16_t opcode, uint8_t variant, int64_t n,
                             const std::vector<bool>& params,
                             std::vector<int> idata) {
   using namespace stanli;
-  Graph g;
+  OpList g;
   std::vector<int> slots;
   int64_t n_par = 0;
   for (size_t i = 0; i < vals.size(); ++i) {
@@ -87,7 +87,7 @@ static EltRun run_elt_fused(uint16_t opcode, uint8_t variant, int64_t n,
   g.add_op(OP_SUM_VEC, {out}, lp);
   g.result_slot = lp;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (size_t i = 0; i < vals.size(); ++i)
     for (size_t j = 0; j < vals[i].size(); ++j)
       ex.value_ptr(slots[i])[j] = vals[i][j];
@@ -104,7 +104,7 @@ static EltRun run_elt_lanes(
     const std::vector<bool>& params,
     const std::function<std::vector<int>(int64_t)>& lane_idata) {
   using namespace stanli;
-  Graph g;
+  OpList g;
   std::vector<int> slots;
   int64_t n_par = 0;
   for (size_t i = 0; i < vals.size(); ++i) {
@@ -146,7 +146,7 @@ static EltRun run_elt_lanes(
   g.add_op(OP_SUM_VEC, {vec}, lp);
   g.result_slot = lp;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (size_t i = 0; i < vals.size(); ++i)
     for (size_t j = 0; j < vals[i].size(); ++j)
       ex.value_ptr(slots[i])[j] = vals[i][j];
@@ -173,7 +173,8 @@ static void check_elt(
 }
 
 // Arguments for a reference call: an active input is a var (vector or
-// scalar), an inactive one data, matching the activity the graph gives it.
+// scalar), an inactive one data, matching the activity that the op list gives
+// it.
 struct DensityArgs {
   using VecV = Eigen::Matrix<stan::math::var, -1, 1>;
   std::vector<std::vector<double>> vals;
@@ -246,7 +247,7 @@ static stanli::testutil::RunResult run_bernoulli_variant(
     uint16_t opcode, uint8_t variant, const std::vector<int>& y,
     const std::vector<double>& theta) {
   using namespace stanli;
-  Graph g;
+  OpList g;
   const int theta_slot = g.add_slot((int64_t)theta.size(), true);
   const int lp = g.add_slot(1, false);
   Op op;
@@ -262,7 +263,7 @@ static stanli::testutil::RunResult run_bernoulli_variant(
   g.ops.push_back(op);
   g.result_slot = lp;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (size_t i = 0; i < theta.size(); ++i) ex.params_data()[i] = theta[i];
   stanli::testutil::RunResult r;
   r.grad.assign(theta.size(), 0.0);
@@ -274,7 +275,7 @@ static stanli::testutil::RunResult run_bernoulli_scaled(
     uint16_t opcode, uint8_t variant, const std::vector<int>& y, double theta,
     double scale) {
   using namespace stanli;
-  Graph g;
+  OpList g;
   const int theta_slot = g.add_slot(1, true);
   const int scale_slot = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
@@ -293,7 +294,7 @@ static stanli::testutil::RunResult run_bernoulli_scaled(
   g.add_op(OP_MUL, {lp, scale_slot}, result);
   g.result_slot = result;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   ex.params_data()[0] = theta;
   ex.value_ptr(scale_slot)[0] = scale;
   stanli::testutil::RunResult r;
@@ -691,11 +692,11 @@ static stanli::testutil::RunResult wiener_reference(const WienerValues& vals,
   return r;
 }
 
-static stanli::Executor wiener_executor(const WienerValues& vals,
-                                        unsigned active, bool propto,
-                                        int* slots) {
+static stanli::OpListRunner wiener_executor(const WienerValues& vals,
+                                            unsigned active, bool propto,
+                                            int* slots) {
   using namespace stanli;
-  Graph g;
+  OpList g;
   for (int k = 0; k < 5; ++k)
     slots[k] = g.add_slot((int64_t)vals[(size_t)k].size(), (active >> k) & 1u);
   const int out = g.add_slot(1, false);
@@ -708,7 +709,7 @@ static stanli::Executor wiener_executor(const WienerValues& vals,
   g.ops.push_back(op);
   g.add_op(OP_ADD_N, {out}, lp);
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (int k = 0; k < 5; ++k)
     for (size_t j = 0; j < vals[(size_t)k].size(); ++j)
       ex.value_ptr(slots[k])[j] = vals[(size_t)k][j];
@@ -722,7 +723,7 @@ static void check_wiener_activity(const std::string& tag,
   int slots[5];
   for (const double seed : {1.0, 2.5}) {
     const auto want = wiener_reference<Y, A, T, B, D>(vals, propto, seed);
-    stanli::Executor ex = wiener_executor(vals, active, propto, slots);
+    stanli::OpListRunner ex = wiener_executor(vals, active, propto, slots);
     std::vector<double> grad(want.grad.size());
     for (int k = 0, at = 0; k < 5; ++k)
       if ((active >> k) & 1u)
@@ -744,7 +745,7 @@ static void check_wiener_activity(const std::string& tag,
       }
     }
   }
-  stanli::Executor ex = wiener_executor(vals, active, propto, slots);
+  stanli::OpListRunner ex = wiener_executor(vals, active, propto, slots);
   for (int k = 0, at = 0; k < 5; ++k)
     if ((active >> k) & 1u)
       for (size_t j = 0; j < vals[(size_t)k].size(); ++j)
@@ -801,11 +802,13 @@ static void check_wiener_single_evaluation() {
     for (const double seed : {1.0, 2.5}) {
       const WienerValues& values = scalar ? one : obs;
       int slots[5];
-      stanli::Executor ex = wiener_executor(values, 0x1eu, false, slots);
+      stanli::OpListRunner ex = wiener_executor(values, 0x1eu, false, slots);
       double* params = ex.params_data();
       for (int k = 1, at = 0; k < 5; ++k) params[at++] = values[(size_t)k][0];
       ex.forward();
-      ex.value_ptr(slots[1])[0] += 0.05;
+      // Slot 1 is the first parameter. Change it in the executor's own
+      // parameter buffer, which the backward sweep would read.
+      ex.executor().params_data()[0] += 0.05;
       double grad[4];
       ex.reverse(grad, seed);
       const auto want = scalar ? wiener_reference<double, var, var, var, var>(
@@ -836,7 +839,7 @@ static void check_ordered_density(bool array_cuts, bool scalar_location,
   for (int i = 0; i < n; ++i) y.push_back(1 + i % (width + 1));
   const auto layout =
       testutil::vectorized_idata(y, width, {nc}, array_cuts ? 1 : 0);
-  Graph g;
+  OpList g;
   const int ls = g.add_slot(n, true), cs = g.add_slot(width * nc, true);
   const int ws = g.add_slot(1, false), out = g.add_slot(1, false);
   const int scaled = g.add_slot(1, false);
@@ -845,7 +848,7 @@ static void check_ordered_density(bool array_cuts, bool scalar_location,
   g.ops.back().variant = propto ? 0x83u : 0x03u;
   g.add_op(OP_MUL, {out, ws}, scaled);
   g.result_slot = scaled;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   ex.value_ptr(ws)[0] = weight;
   stan::math::nested_rev_autodiff nested;
   Eigen::Matrix<var, -1, 1> location(n);
@@ -924,7 +927,7 @@ static void check_multinomial_density() {
           const int n = values.size();
           std::vector<int> counts(n);
           for (int i = 0; i < n; ++i) counts[i] = i == 2 ? 4 : i;
-          Graph g;
+          OpList g;
           const int theta = g.add_slot(n, active), w = g.add_slot(1, false);
           const int out = g.add_slot(1, false), scaled = g.add_slot(1, false);
           const int coefficient = g.add_slot(1, false);
@@ -938,7 +941,7 @@ static void check_multinomial_density() {
           g.ops.back().variant = (propto ? 0x80u : 0u) | (active ? 0x1u : 0u);
           g.add_op(OP_MUL, {out, w}, scaled);
           g.result_slot = scaled;
-          Executor ex(std::move(g));
+          OpListRunner ex(std::move(g));
           std::copy(values.begin(), values.end(), ex.value_ptr(theta));
           ex.value_ptr(w)[0] = weight;
           ex.value_ptr(coefficient)[0] = multinomial_coefficient(
@@ -1009,7 +1012,7 @@ static void check_multinomial_logit_densities() {
               const uint16_t opcode = softmax ? OP_MULTINOMIAL_SOFTMAX_LPMF
                                               : OP_MULTINOMIAL_LOGIT_LPMF;
               const int n = (int)c.x.size();
-              Graph g;
+              OpList g;
               const int x = g.add_slot(n, active), w = g.add_slot(1, false);
               const int out = g.add_slot(1, false),
                         scaled = g.add_slot(1, false);
@@ -1023,7 +1026,7 @@ static void check_multinomial_logit_densities() {
                   (propto ? 0x80u : 0u) | (active ? 0x1u : 0u);
               g.add_op(OP_MUL, {out, w}, scaled);
               g.result_slot = scaled;
-              Executor ex(std::move(g));
+              OpListRunner ex(std::move(g));
               std::copy(c.x.begin(), c.x.end(), ex.value_ptr(x));
               ex.value_ptr(w)[0] = weight;
               ex.value_ptr(coefficient)[0] = multinomial_coefficient(
@@ -1107,7 +1110,7 @@ static void check_dirichlet_recorder() {
         for (double weight : {1.0, -2.75, 0.0}) {
           constexpr int width = 3;
           const int n = arrays ? 2 : 1;
-          Graph g;
+          OpList g;
           const int t = g.add_slot(width * n, true),
                     a = g.add_slot(width, true);
           const int w = g.add_slot(1, false), lp = g.add_slot(1, false);
@@ -1119,7 +1122,7 @@ static void check_dirichlet_recorder() {
           g.ops.back().variant = 0x40u | mask | (propto ? 0x80u : 0u);
           g.add_op(OP_MUL, {lp, w}, scaled);
           g.result_slot = scaled;
-          Executor ex(std::move(g));
+          OpListRunner ex(std::move(g));
           ex.value_ptr(w)[0] = weight;
           stan::math::nested_rev_autodiff nested;
           std::vector<Eigen::Matrix<var, -1, 1>> tv(n);
@@ -1191,7 +1194,7 @@ static void check_probit_alias() {
   using namespace stanli;
   using stan::math::var;
   for (double weight : {1.0, -2.75, 0.0}) {
-    Graph g;
+    OpList g;
     const int input = g.add_slot(3, true), w = g.add_slot(1, false);
     const int lp = g.add_slot(1, false), scaled = g.add_slot(1, false);
     const std::vector<int> outcomes{1, 2, 4};
@@ -1200,7 +1203,7 @@ static void check_probit_alias() {
         testutil::vectorized_idata({1, 2, 4}, 3, {1}, 0));
     g.add_op(OP_MUL, {lp, w}, scaled);
     g.result_slot = scaled;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(w)[0] = weight;
     stan::math::nested_rev_autodiff nested;
     Eigen::Matrix<var, -1, 1> locations(3), cuts(3);
@@ -1233,7 +1236,7 @@ static void check_wiener_fixed_observation() {
       for (double weight : {1.0, -2.75, 0.0, 1e308, 1e-308,
                             std::numeric_limits<double>::infinity()})
         for (double y : {0.201, 0.8, 2.0}) {
-          Graph g;
+          OpList g;
           std::vector<int> slots;
           for (int i = 0; i < 5; ++i)
             slots.push_back(g.add_slot(1, i == 0   ? (active_mask & 1)
@@ -1244,10 +1247,15 @@ static void check_wiener_fixed_observation() {
           stanli::testutil::add_density(
               g, OP_WIENER_LPDF,
               {slots[0], slots[1], slots[2], slots[3], slots[4]}, lp);
-          g.ops.back().variant = propto ? 0x9fu : 0x1fu;
+          // Mark exactly the parameter inputs active. The runner gives no
+          // adjoint buffer to an input that does not depend on a parameter.
+          const unsigned active_bits = 0x16u |
+                                       ((active_mask & 1) ? 0x01u : 0u) |
+                                       ((active_mask & 2) ? 0x08u : 0u);
+          g.ops.back().variant = (uint8_t)(active_bits | (propto ? 0x80u : 0u));
           g.add_op(OP_MUL, {lp, w}, scaled);
           g.result_slot = scaled;
-          Executor ex(std::move(g));
+          OpListRunner ex(std::move(g));
           const double vals[] = {y, 1.4, 0.2, 0.35, -0.4};
           for (int i = 0; i < 5; ++i) ex.value_ptr(slots[i])[0] = vals[i];
           ex.value_ptr(w)[0] = weight;
@@ -1631,14 +1639,14 @@ static void check_ordered_probit_edges() {
   for (int y_val : {1, 2, 3, 4}) {
     const int n = static_cast<int>(locs.size());
     std::vector<int> ys((size_t)n, y_val);
-    Graph g;
+    OpList g;
     const int ls = g.add_slot(n, true), cs = g.add_slot(width, true);
     const int out = g.add_slot(1, false);
     g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
              testutil::vectorized_idata(ys, width, {1}, 0));
     g.ops.back().variant = 0x03u;
     g.result_slot = out;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     std::copy(locs.begin(), locs.end(), ex.param_ptr(ls));
     std::copy(cuts.begin(), cuts.end(), ex.param_ptr(cs));
 
@@ -1679,14 +1687,14 @@ static void check_ordered_probit_edges() {
 
   // 0-len locations (n == 0) must return 0 and zero gradient cleanly.
   {
-    Graph g;
+    OpList g;
     const int ls = g.add_slot(0, true), cs = g.add_slot(2, true);
     const int out = g.add_slot(1, false);
     g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
              testutil::vectorized_idata({}, 2, {1}, 0));
     g.ops.back().variant = 0x03u;
     g.result_slot = out;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.param_ptr(cs)[0] = -0.5;
     ex.param_ptr(cs)[1] = 0.5;
     double grad[2] = {99.0, 99.0};
@@ -1701,19 +1709,21 @@ static void check_ordered_probit_edges() {
   // cloned Executors.
   {
     const std::vector<int> ys = {1, 2, 3, 4};
-    Graph g;
+    OpList g;
     const int ls = g.add_slot(4, true), cs = g.add_slot(3, true);
     const int out = g.add_slot(1, false);
     g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
              testutil::vectorized_idata(ys, 3, {1}, 0));
     g.ops.back().variant = 0x03u;
     g.result_slot = out;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     const double base_l[4] = {-0.7, 0.2, 0.9, 1.8};
     const double base_c[3] = {-1.0, 0.4, 1.6};
-    auto load_base = [&](Executor& e) {
-      for (int i = 0; i < 4; ++i) e.param_ptr(ls)[i] = base_l[i];
-      for (int k = 0; k < 3; ++k) e.param_ptr(cs)[k] = base_c[k];
+    // The parameter vector holds the 4 locations, then the 3 cut points.
+    auto load_base = [&](auto& e) {
+      double* p = e.params_data();
+      for (int i = 0; i < 4; ++i) p[i] = base_l[i];
+      for (int k = 0; k < 3; ++k) p[4 + k] = base_c[k];
     };
     load_base(ex);
     double g_first[7] = {};
@@ -1766,7 +1776,7 @@ static void check_ordered_probit_edges() {
     double tg[4][7] = {};
     for (int t = 0; t < 4; ++t) {
       threads.emplace_back([&, t] {
-        Executor copy(ex);
+        Executor copy(ex.executor());
         load_base(copy);
         for (int iter = 0; iter < 50; ++iter) tv[t] = copy.gradient(tg[t]);
       });
@@ -1781,14 +1791,14 @@ static void check_ordered_probit_edges() {
 
   // Out-of-range outcome throws std::domain_error.
   for (int bad_y : {0, 5}) {
-    Graph g;
+    OpList g;
     const int ls = g.add_slot(1, true), cs = g.add_slot(3, true);
     const int out = g.add_slot(1, false);
     g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
              testutil::vectorized_idata({bad_y}, 3, {1}, 0));
     g.ops.back().variant = 0x03u;
     g.result_slot = out;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.param_ptr(ls)[0] = 0.0;
     ex.param_ptr(cs)[0] = -1.0;
     ex.param_ptr(cs)[1] = 0.0;
@@ -1842,7 +1852,7 @@ int main() {
   // of the contract: a recorder cannot infer them from a build() call that
   // never happens.
   {
-    Graph g;
+    OpList g;
     const int y = g.add_slot(1, true);
     const int alpha = g.add_slot(1, false);
     const int beta = g.add_slot(1, false);
@@ -1850,7 +1860,7 @@ int main() {
     stanli::testutil::add_density(g, OP_INV_GAMMA_LPDF, {y, alpha, beta},
                                   lp_slot);
     g.result_slot = lp_slot;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(alpha)[0] = 2.0;
     ex.value_ptr(beta)[0] = 3.0;
 
@@ -1898,7 +1908,7 @@ int main() {
   // derivative happens to be zero. Squaring -inf sends an infinite adjoint
   // toward the density; Stan leaves y untouched rather than forming inf * 0.
   {
-    Graph g;
+    OpList g;
     const int y = g.add_slot(1, true);
     const int alpha = g.add_slot(1, false);
     const int beta = g.add_slot(1, false);
@@ -1908,7 +1918,7 @@ int main() {
                                   lp_slot);
     g.add_op(OP_SQUARE, {lp_slot}, squared);
     g.result_slot = squared;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(alpha)[0] = 2.0;
     ex.value_ptr(beta)[0] = 3.0;
     ex.params_data()[0] = -1.0;
@@ -1927,10 +1937,10 @@ int main() {
   // Conversely, a normal build remains connected even when its local
   // derivative happens to be zero. At y=beta/(alpha+1), inv_gamma's d/dy is
   // exactly zero; an infinite upstream adjoint therefore produces NaN on
-  // both Stan's edge and the Graph edge. The connectivity flag must not
+  // both Stan's edge and the OpList edge. The connectivity flag must not
   // suppress that multiplication.
   {
-    Graph g;
+    OpList g;
     const int y = g.add_slot(1, true);
     const int alpha = g.add_slot(1, false);
     const int beta = g.add_slot(1, false);
@@ -1941,7 +1951,7 @@ int main() {
                                   lp_slot);
     g.add_op(OP_MUL, {lp_slot, infinity}, scaled);
     g.result_slot = scaled;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(alpha)[0] = 2.0;
     ex.value_ptr(beta)[0] = 3.0;
     ex.value_ptr(infinity)[0] = std::numeric_limits<double>::infinity();
@@ -1985,7 +1995,7 @@ int main() {
   // disconnected when downstream arithmetic sends it an infinite adjoint.
   {
     const std::vector<double> yv{1.5, -1.0, 2.25};
-    Graph g;
+    OpList g;
     const int y = g.add_slot(3, true);
     const int alpha = g.add_slot(1, false);
     const int beta = g.add_slot(1, false);
@@ -2004,7 +2014,7 @@ int main() {
     g.add_op(OP_SQUARE, {lp}, squared);
     g.add_op(OP_SUM_VEC, {squared}, total);
     g.result_slot = total;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.value_ptr(alpha)[0] = 2.0;
     ex.value_ptr(beta)[0] = 3.0;
     for (int i = 0; i < 3; ++i) ex.params_data()[i] = yv[(size_t)i];

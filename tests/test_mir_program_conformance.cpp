@@ -1,15 +1,18 @@
-// The MIR interpreter is the semantic fallback for a compiled register
-// program.  A fast path may refuse an expression, but when it accepts one it
-// must preserve the same Stan value, control flow, and errors.  These cases
-// construct small MIR cases for those rules and check each path independently
-// against the stated language result before comparing the paths with each
-// other.
+// The MIR interpreter is the semantic fallback for a callback that StanLIR
+// compiles (stanlir_lower_mir.hpp). StanLIR may refuse an expression, but
+// when it accepts one it must preserve the same Stan value, control flow,
+// and errors. These cases construct small MIR right-hand sides for those
+// rules and check each path independently against the stated language
+// result before comparing the paths with each other. "Program" below is the
+// compiled StanLIR callback.
 #include "stdout_capture.hpp"
 
 #include <stanli/mir.hpp>
 #include <stanli/mir_interp.hpp>
-#include <stanli/mir_prog.hpp>
-#include <stanli/ode_prog.hpp>
+#include <stanli/callback_runner.hpp>
+#include <stanli/pairwise_sum.hpp>
+#include <stanli/rhs_arg.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +21,8 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -25,10 +30,7 @@
 
 namespace {
 
-using stanli::compile_rhs;
 using stanli::MirInterp;
-using stanli::RhsProgram;
-using stanli::run_rhs;
 using stanli::mir::Expr;
 using stanli::mir::FunDef;
 using stanli::mir::SizedType;
@@ -274,10 +276,12 @@ Observation observe_execution(F&& run) {
   }
 }
 
+// An ODE right-hand side returns one value per state, so y has one
+// element per expected output, each 0.25.
 Observation observe_interpreter(
     const FunDef& entry, const std::map<std::string, const FunDef*>& functions,
-    double t) {
-  const std::vector<double> y{0.25};
+    double t, size_t n_y) {
+  const std::vector<double> y(n_y, 0.25);
   const std::vector<double> theta{0.75};
   const std::vector<double> x_r{1.25};
   const std::vector<int> x_i{2};
@@ -287,17 +291,96 @@ Observation observe_interpreter(
   });
 }
 
+// The inputs that every case reads: t is the case's own, y, theta, x_r and
+// x_i are these unless a case supplies its own.
+struct CallbackInputs {
+  std::vector<double> y{0.25};
+  std::vector<double> theta{0.75};
+  std::vector<double> x_r{1.25};
+  std::vector<int> x_i{2};
+};
+
+// integrate_ode_*'s fixed convention: theta is the autodiff argument, x_r
+// the data one and x_i the integer one.
+stanli::ir::LowerResult compile_callback(
+    const FunDef& entry, const std::map<std::string, const FunDef*>& functions,
+    const CallbackInputs& inputs) {
+  std::vector<stanli::RhsArg> args(3);
+  args[0].is_param = true;
+  args[0].len = (int)inputs.theta.size();
+  args[1].len = (int)inputs.x_r.size();
+  args[2].is_int = true;
+  args[2].ints = inputs.x_i;
+  return stanli::ir::compile_ode_callback(entry, functions,
+                                          (int)inputs.y.size(), args);
+}
+
+// The packed inputs of a compiled callback: t, y, theta, x_r.
+std::vector<double> packed_inputs(const stanli::ir::StanLirProgram& p, double t,
+                                  const CallbackInputs& inputs) {
+  std::vector<double> in{t};
+  in.insert(in.end(), inputs.y.begin(), inputs.y.end());
+  if (p.callback.n_theta)
+    in.insert(in.end(), inputs.theta.begin(), inputs.theta.end());
+  if (p.callback.n_xr)
+    in.insert(in.end(), inputs.x_r.begin(), inputs.x_r.end());
+  if ((int64_t)in.size() != p.n_inputs())
+    throw std::logic_error("callback inputs do not match the program");
+  return in;
+}
+
+// f, and d f / d theta row by row (n_out rows of theta.size()).
+struct CallbackValue {
+  std::vector<double> f;
+  std::vector<double> d_theta;
+};
+
+CallbackValue evaluate_callback(
+    const std::shared_ptr<const stanli::ir::StanLirProgram>& program, double t,
+    const CallbackInputs& inputs, std::string* printed = nullptr) {
+  const stanli::ir::StanLirProgram& p = *program;
+  stanli::CallbackRunner run(program);
+  if (printed) run.runner().set_print_sink(printed);
+  run.in = packed_inputs(p, t, inputs);
+  CallbackValue out;
+  out.f.resize((size_t)p.n_outputs());
+  const int64_t n_in = p.n_inputs();
+  const size_t n_theta = inputs.theta.size();
+  std::vector<double> jac((size_t)(p.n_outputs() * n_in));
+  run.jacobian(out.f.data(), jac.data());
+  out.d_theta.assign(out.f.size() * n_theta, 0.0);
+  if (p.callback.n_theta)
+    for (size_t r = 0; r < out.f.size(); ++r)
+      for (size_t k = 0; k < n_theta; ++k)
+        out.d_theta[r * n_theta + k] =
+            jac[r * (size_t)n_in + 1 + inputs.y.size() + k];
+  return out;
+}
+
+// A case that the callback must compile: its values, or an empty optional
+// after a FAIL line.
+std::optional<CallbackValue> required_callback(
+    const std::string& name, const FunDef& entry,
+    const std::map<std::string, const FunDef*>& functions, double t,
+    const CallbackInputs& inputs) {
+  const stanli::ir::LowerResult r = compile_callback(entry, functions, inputs);
+  if (!r.ok) {
+    ++failures;
+    std::printf("FAIL %-24s callback refused: %s\n", name.c_str(),
+                r.why.c_str());
+    return std::nullopt;
+  }
+  return evaluate_callback(r.program, t, inputs);
+}
+
 ProgramObservation observe_program(
     const FunDef& entry, const std::map<std::string, const FunDef*>& functions,
-    double t) {
-  const std::vector<double> y{0.25};
-  const std::vector<double> theta{0.75};
-  const std::vector<double> x_r{1.25};
-  const std::vector<int> x_i{2};
-  RhsProgram p;
+    double t, size_t n_y) {
+  CallbackInputs inputs;
+  inputs.y.assign(n_y, 0.25);
+  stanli::ir::LowerResult r;
   try {
-    p = compile_rhs(entry, functions, 1, (int)theta.size(), (int)x_r.size(),
-                    x_i);
+    r = compile_callback(entry, functions, inputs);
   } catch (const std::domain_error& e) {
     Observation error{
         Stage::Compile, OutcomeKind::DomainError, {}, {}, e.what()};
@@ -308,23 +391,27 @@ ProgramObservation observe_program(
     return {error, error, false};
   }
 
-  if (!p.ok) {
+  if (!r.ok) {
     Observation refusal{
-        Stage::Compile, OutcomeKind::Refused, {}, {}, std::move(p.why)};
-    const bool empty = p.code.empty() && p.out_regs.empty();
-    return {std::move(refusal), observe_interpreter(entry, functions, t),
-            empty};
+        Stage::Compile, OutcomeKind::Refused, {}, {}, std::move(r.why)};
+    return {std::move(refusal), observe_interpreter(entry, functions, t, n_y),
+            r.program == nullptr};
   }
 
+  // The program's print sink stands in for stdout, after anything that
+  // reached stdout itself.
   Observation accepted{Stage::Compile, OutcomeKind::Accepted, {}, {}, {}};
-  return {std::move(accepted), observe_execution([&] {
-            std::vector<double> value;
-            std::vector<double> rhs_registers;
-            run_rhs<double>(p, t, y.data(), theta.data(), x_r.data(), value,
-                            rhs_registers);
-            return value;
-          }),
-          false};
+  std::string printed;
+  Observation outcome = observe_execution([&] {
+    stanli::CallbackRunner run(r.program);
+    run.runner().set_print_sink(&printed);
+    run.in = packed_inputs(*r.program, t, inputs);
+    std::vector<double> value((size_t)r.program->n_outputs());
+    run.values(value.data());
+    return value;
+  });
+  outcome.stdout_text += printed;
+  return {std::move(accepted), std::move(outcome), false};
 }
 
 bool same_observation(const Observation& a, const Observation& b) {
@@ -383,8 +470,11 @@ void run_observation_case(const std::string& name, const char* semantics,
   std::map<std::string, const FunDef*> table;
   for (const FunDef& f : functions) table[f.name] = &f;
   const FunDef& entry = functions.front();
-  const ProgramObservation program = observe_program(entry, table, t);
-  const Observation interpreter = observe_interpreter(entry, table, t);
+  const size_t n_y = want.kind == OutcomeKind::Value && !want.value.empty()
+                         ? want.value.size()
+                         : 1;
+  const ProgramObservation program = observe_program(entry, table, t, n_y);
+  const Observation interpreter = observe_interpreter(entry, table, t, n_y);
 
   std::printf("CASE %s: %s\n", name.c_str(), semantics);
   if (program.compile.kind == OutcomeKind::Refused)
@@ -561,7 +651,7 @@ void test_uninitialized_real() {
 
 void test_nullary_constants() {
   // All public nullary constants, plus stanc's internal negative-infinity
-  // spelling, share one resolver across ProgramCompiler and MirInterp.
+  // spelling, share one resolver across StanLIR and MirInterp.
   const auto check = [&](const std::string& name, Expr value, double expected) {
     FunDef entry = rhs_function("nullary_" + name + "_rhs",
                                 {return_value(make_array({std::move(value)}))});
@@ -618,7 +708,7 @@ void test_discrete_densities() {
 }
 
 void test_full_span_ode_vector() {
-  // ODE RHS compilation is one production caller of ProgramCompiler. The
+  // An ODE right-hand side compiles to a StanLIR callback. The
   // destination is vector[1], and y supplies a vector view of exactly that
   // width, so the indexed assignment must stay on the compiled path.
   FunDef entry = rhs_function("full_span_vector_rhs",
@@ -629,177 +719,388 @@ void test_full_span_ode_vector() {
            {std::move(entry)}, 1.0, {0.25});
 }
 
+Expr index_cells(Expr base, const std::vector<long>& cell, UnsizedView type) {
+  Expr e;
+  e.kind = Expr::Indexed;
+  e.args.push_back(std::move(base));
+  for (long k : cell) {
+    Expr ix;
+    ix.kind = stanli::mir::Expr::IndexSingle;
+    ix.args.push_back(lit_int(k));
+    e.args.push_back(std::move(ix));
+  }
+  e.unsized = type;
+  return e;
+}
+
+Stmt cell_assignment(std::string name, const std::vector<long>& cell,
+                     Expr rhs) {
+  Stmt s = assignment(std::move(name), std::move(rhs));
+  for (long k : cell) {
+    Expr ix;
+    ix.kind = stanli::mir::Expr::IndexSingle;
+    ix.args.push_back(lit_int(k));
+    s.lhs_idx.push_back(std::move(ix));
+  }
+  return s;
+}
+
+// Every index of a container with these extents, in Stan's order.
+std::vector<std::vector<long>> cells_of(const std::vector<long>& dims) {
+  std::vector<std::vector<long>> cells{{}};
+  for (long extent : dims) {
+    std::vector<std::vector<long>> next;
+    for (const auto& prefix : cells)
+      for (long k = 1; k <= extent; ++k) {
+        next.push_back(prefix);
+        next.back().push_back(k);
+      }
+    cells = std::move(next);
+  }
+  return cells;
+}
+
+Stmt sized_declaration(std::string name, std::string base,
+                       const std::vector<long>& dims,
+                       std::string elem_base = "") {
+  std::vector<Expr> sizes;
+  for (long d : dims) sizes.push_back(lit_int(d));
+  Stmt s = declaration(std::move(name), std::move(base), std::move(sizes));
+  s.decl_type.elem_base = std::move(elem_base);
+  return s;
+}
+
 void test_full_span_program_views() {
-  // Statement islands also use ProgramCompiler and can bind complete array
-  // container views from surrounding graph slots. Build those bindings
-  // directly here so vector, row-vector, scalar-array, and array-container
-  // geometry all execute through the register machine.
-  const auto exercise = [&](const std::string& name, stanli::Range dst,
-                            stanli::Range rhs, std::vector<double> values) {
-    stanli::Program program;
-    std::map<std::string, const FunDef*> functions;
-    stanli::ProgramCompiler compiler{program, functions};
-    dst.reg = compiler.alloc(dst.len);
-    rhs.reg = compiler.alloc(rhs.len);
-    std::vector<double> initial(static_cast<size_t>(dst.len), -1.0);
-    compiler.emit_const(dst.reg, initial.data(), dst.len);
-    compiler.emit_const(rhs.reg, values.data(), rhs.len);
-    compiler.reals["dst"] = dst;
-    compiler.reals["rhs"] = rhs;
-    const UnsizedView rhs_type = rhs.kind == stanli::ViewKind::Vector ? kVector
-                                 : rhs.kind == stanli::ViewKind::RowVector
-                                     ? kRowVector
-                                     : kRealArray;
-    compiler.stmt(full_span_assignment("dst", var("rhs", rhs_type)));
-    compiler.finish();
-    const stanli::Range out = compiler.reals.at("dst");
-    std::vector<double> registers(static_cast<size_t>(program.n_regs));
-    stanli::run_program(program, registers);
-    std::vector<double> got(registers.begin() + out.reg,
-                            registers.begin() + out.reg + out.len);
-    if (got != values) {
-      ++failures;
-      std::printf("FAIL %-24s Program full-span value mismatch\n",
-                  name.c_str());
+  // dst[:] = src copies the whole container, whatever its geometry. Each
+  // case fills src one element at a time, copies it into dst and returns
+  // dst element by element.
+  const auto exercise = [&](const std::string& name, const std::string& base,
+                            const std::vector<long>& dims,
+                            const std::string& elem, UnsizedView type) {
+    std::vector<Stmt> body{sized_declaration("src", base, dims, elem),
+                           sized_declaration("dst", base, dims, elem)};
+    const auto cells = cells_of(dims);
+    std::vector<double> expected;
+    for (size_t k = 0; k < cells.size(); ++k) {
+      expected.push_back(10.0 + (double)k);
+      body.push_back(
+          cell_assignment("src", cells[k], lit_real(expected.back())));
     }
+    body.push_back(full_span_assignment("dst", var("src", type)));
+    std::vector<Expr> outs;
+    for (const auto& cell : cells)
+      outs.push_back(index_cells(var("dst", type), cell, kReal));
+    body.push_back(return_value(make_array(std::move(outs))));
+    run_program_case(name, "dst[:] = src copies every element",
+                     {rhs_function("full_span_rhs", std::move(body))}, 1.0,
+                     expected);
   };
-
-  stanli::Range vector;
-  vector.len = 3;
-  vector.kind = stanli::ViewKind::Vector;
-  exercise("full-span vector view", vector, vector, {1, 2, 3});
-
-  stanli::Range row;
-  row.len = 3;
-  row.kind = stanli::ViewKind::RowVector;
-  exercise("full-span row view", row, row, {4, 5, 6});
-
-  stanli::Range scalar_array;
-  scalar_array.len = 4;
-  scalar_array.kind = stanli::ViewKind::Array;
-  scalar_array.dims = {2, 2};
-  exercise("full-span scalar array", scalar_array, scalar_array,
-           {11, 12, 21, 22});
-
-  stanli::Range container_array;
-  container_array.len = 8;
-  container_array.kind = stanli::ViewKind::Array;
-  container_array.dims = {2, 2, 2};
-  exercise("full-span container array", container_array, container_array,
-           {1, 2, 3, 4, 5, 6, 7, 8});
-
-  stanli::Program mismatch_program;
-  std::map<std::string, const FunDef*> functions;
-  stanli::ProgramCompiler mismatch{mismatch_program, functions};
-  stanli::Range dst{mismatch.alloc(4), 4};
-  dst.kind = stanli::ViewKind::Array;
-  dst.dims = {2, 2};
-  stanli::Range rhs{mismatch.alloc(4), 4};
-  rhs.kind = stanli::ViewKind::Array;
-  rhs.dims = {4};
-  mismatch.reals["dst"] = dst;
-  mismatch.reals["rhs"] = rhs;
-  bool refused = false;
-  try {
-    mismatch.stmt(full_span_assignment("dst", var("rhs", kRealArray)));
-  } catch (const stanli::Bail& error) {
-    refused = error.why.find("logical view mismatch") != std::string::npos;
-  }
-  if (!refused) {
-    ++failures;
-    std::printf("FAIL full-span Program accepted mismatched array geometry\n");
-  }
+  exercise("full-span vector view", "SVector", {3}, "", kVector);
+  exercise("full-span row view", "SRowVector", {3}, "", kRowVector);
+  exercise("full-span scalar array", "SArray", {2, 2}, "SReal",
+           {2, UnsizedLeaf::Real});
+  exercise("full-span container array", "SArray", {2, 2, 2}, "SVector",
+           {2, UnsizedLeaf::Vector});
 }
 
 void test_program_extrema() {
-  // ProgramCompiler must use the same language-level overload classifier as
-  // graph lowering and MirInterp. Exercise every one-argument surface plus
-  // the scalar integer pair, and verify that min/max share one instruction
-  // whose immediate selects the operation.
-  stanli::Program program;
-  std::map<std::string, const FunDef*> functions;
-  stanli::ProgramCompiler compiler{program, functions};
+  // min and max over every one-argument surface, and over an int pair. The
+  // containers hold {3, -2, 7, 1}.
   const double values[] = {3.0, -2.0, 7.0, 1.0};
-
-  auto bind = [&](const std::string& name, UnsizedLeaf leaf, uint8_t depth,
-                  stanli::ViewKind kind) {
-    stanli::Range range{compiler.alloc(4), 4};
-    range.kind = kind;
-    if (kind == stanli::ViewKind::Matrix) {
-      range.rows = 2;
-      range.cols = 2;
-    }
-    if (kind == stanli::ViewKind::Array) {
-      range.dims = {4};
-      range.leaf = stanli::ViewKind::Flat;
-    }
-    compiler.emit_const(range.reg, values, 4);
-    compiler.reals[name] = range;
-    Expr input = var(name, {depth, leaf});
-    input.data_only = leaf != UnsizedLeaf::Int;
-    return input;
+  std::vector<Stmt> body;
+  const auto fill = [&](const std::string& name, const std::string& base,
+                        const std::vector<long>& dims, const std::string& elem,
+                        bool integer) {
+    body.push_back(sized_declaration(name, base, dims, elem));
+    const auto cells = cells_of(dims);
+    for (size_t k = 0; k < cells.size(); ++k)
+      body.push_back(cell_assignment(
+          name, cells[k],
+          integer ? lit_int((long)values[k]) : lit_real(values[k])));
   };
-  auto reduce = [&](const char* name, Expr input, UnsizedLeaf result_leaf) {
-    Expr call = fun(name, {std::move(input)}, {0, result_leaf});
-    return compiler.expr(call).reg;
+  fill("v", "SVector", {4}, "", false);
+  fill("rv", "SRowVector", {4}, "", false);
+  fill("m", "SMatrix", {2, 2}, "", false);
+  fill("ar", "SArray", {4}, "SReal", false);
+  fill("ai", "SArray", {4}, "SInt", true);
+  Expr pair = fun("max", {lit_int(9), lit_int(-4)}, kInt);
+  body.push_back(return_value(
+      make_array({fun("min", {var("v", kVector)}, kReal),
+                  fun("max", {var("rv", kRowVector)}, kReal),
+                  fun("min", {var("m", kMatrix)}, kReal),
+                  fun("max", {var("ar", kRealArray)}, kReal),
+                  fun("min", {var("ai", kIntArray)}, kInt), std::move(pair)})));
+  run_program_case("extrema surfaces", "min and max of each container",
+                   {rhs_function("extrema_rhs", std::move(body))}, 1.0,
+                   {-2.0, 7.0, -2.0, 7.0, -2.0, 9.0});
+}
+
+// to_int(x_r[k]): an integer that only the run knows.
+Expr runtime_int(long k) {
+  return fun("to_int", {index_single(var("x_r", kRealArray), k, kReal)}, kInt);
+}
+
+void test_return_without_function_scope() {
+  const Stmt s = return_value(lit_real(1));
+  const stanli::ir::LowerResult r =
+      stanli::ir::lower_mir_island(&s, nullptr, stanli::ir::MirIslandOptions{});
+  if (r.ok) {
+    ++failures;
+    std::printf("FAIL return without function scope: compiled\n");
+  }
+}
+
+void test_builtin_activity() {
+  // lgamma of theta (a var), of x_r (data) and of x_i (an int): the value
+  // is lgamma's, and only theta's has a derivative, digamma.
+  for (int mode = 0; mode < 3; ++mode) {
+    Expr argument = mode == 0   ? index_single(var("theta", kVector), 1, kReal)
+                    : mode == 1 ? index_single(var("x_r", kRealArray), 1, kReal)
+                                : index_single(var("x_i", kIntArray), 1, kInt);
+    FunDef entry = rhs_function(
+        "lgamma_rhs",
+        {return_value(make_array({fun("lgamma", {argument}, kReal)}))});
+    for (double value : {2., 4.}) {
+      CallbackInputs inputs;
+      inputs.theta = {value};
+      inputs.x_r = {value};
+      inputs.x_i = {(int)value};
+      const auto got =
+          required_callback("builtin activity", entry, {}, 1.0, inputs);
+      if (!got) continue;
+      const double want_grad = mode == 0 ? stan::math::digamma(value) : 0.;
+      if (got->f[0] != stan::math::lgamma(value) ||
+          got->d_theta[0] != want_grad) {
+        ++failures;
+        std::printf("FAIL builtin argument mode %d at %g: %.17g, d %.17g\n",
+                    mode, value, got->f[0], got->d_theta[0]);
+      }
+    }
+  }
+}
+
+void test_constant_fill_bits() {
+  // Literals keep their bit patterns: NaN payloads and the sign of zero.
+  double nan1, nan2;
+  const uint64_t bits1 = UINT64_C(0x7ff8000000000021);
+  const uint64_t bits2 = UINT64_C(0x7ff8000000000022);
+  std::memcpy(&nan1, &bits1, sizeof nan1);
+  std::memcpy(&nan2, &bits2, sizeof nan2);
+  const std::vector<std::vector<double>> cases{
+      {0., 0., 0.}, {-0., -0., -0.}, {1.5, 1.5, 1.5}, {nan1, nan1, nan1},
+      {nan1, nan2}, {0., -0.},       {1., 2., 1.}};
+  for (const auto& values : cases) {
+    std::vector<Expr> literals{lit_real(0.)};
+    for (double v : values) literals.push_back(lit_real(v));
+    FunDef entry = rhs_function(
+        "literal_bits_rhs", {return_value(make_array(std::move(literals)))});
+    CallbackInputs inputs;
+    inputs.y.assign(values.size() + 1, 0.25);
+    const auto got =
+        required_callback("constant fill bits", entry, {}, 1.0, inputs);
+    if (!got) continue;
+    if (got->f.size() != values.size() + 1 ||
+        std::memcmp(got->f.data() + 1, values.data(),
+                    values.size() * sizeof(double)) != 0) {
+      ++failures;
+      std::printf("FAIL constant fill changed a literal bit pattern\n");
+    }
+  }
+}
+
+void test_dynamic_vector_program() {
+  // values[index] = values[1], then log_sum_exp(values[lo:hi]), with index,
+  // lo and hi known only at run time. The write reads values[1] before it
+  // changes anything, and the slice may be empty.
+  using Var = stan::math::var;
+  const auto require = [](bool ok, const char* label) {
+    if (!ok) {
+      ++failures;
+      std::printf("FAIL dynamic vector %s\n", label);
+    }
   };
-
-  std::vector<int> outputs;
-  outputs.push_back(
-      reduce("min", bind("v", UnsizedLeaf::Vector, 0, stanli::ViewKind::Vector),
-             UnsizedLeaf::Real));
-  outputs.push_back(reduce(
-      "max", bind("rv", UnsizedLeaf::RowVector, 0, stanli::ViewKind::RowVector),
-      UnsizedLeaf::Real));
-  outputs.push_back(
-      reduce("min", bind("m", UnsizedLeaf::Matrix, 0, stanli::ViewKind::Matrix),
-             UnsizedLeaf::Real));
-  outputs.push_back(
-      reduce("max", bind("ar", UnsizedLeaf::Real, 1, stanli::ViewKind::Array),
-             UnsizedLeaf::Real));
-  outputs.push_back(
-      reduce("min", bind("ai", UnsizedLeaf::Int, 1, stanli::ViewKind::Array),
-             UnsizedLeaf::Int));
-
-  Expr lhs = lit_int(9);
-  Expr rhs = lit_int(-4);
-  lhs.unsized = rhs.unsized = {0, UnsizedLeaf::Int};
-  Expr pair = fun("max", {std::move(lhs), std::move(rhs)}, kInt);
-  pair.unsized = {0, UnsizedLeaf::Int};
-  outputs.push_back(compiler.expr(pair).reg);
-  compiler.finish();
-
-  int extrema_count = 0;
-  int min_count = 0;
-  int max_count = 0;
-  int packet_count = 0;
-  int scalar_count = 0;
-  for (const auto& instruction : program.code) {
-    if (instruction.code != stanli::Program::EXTREMA_RANGE) continue;
-    ++extrema_count;
-    instruction.b == 0 ? ++min_count : ++max_count;
-    if (instruction.c & stanli::kProgramExtremaScalar)
-      ++scalar_count;
-    else
-      ++packet_count;
+  for (bool row : {false, true}) {
+    const UnsizedView type = row ? kRowVector : kVector;
+    std::vector<Stmt> body{
+        sized_declaration("values", row ? "SRowVector" : "SVector", {8})};
+    for (long k = 1; k <= 8; ++k)
+      body.push_back(cell_assignment(
+          "values", {k}, index_single(var("theta", kVector), k, kReal)));
+    const char* names[] = {"index", "lo", "hi"};
+    for (long k = 0; k < 3; ++k) {
+      body.push_back(declaration(names[k], "SInt"));
+      body.push_back(assignment(names[k], runtime_int(k + 1)));
+    }
+    Stmt set =
+        assignment("values", index_single(var("values", type), 1, kReal));
+    Expr index;
+    index.kind = stanli::mir::Expr::IndexSingle;
+    index.args = {var("index", kInt)};
+    set.lhs_idx = {index};
+    body.push_back(std::move(set));
+    Expr slice;
+    slice.kind = Expr::Indexed;
+    slice.unsized = type;
+    Expr span;
+    span.kind = stanli::mir::Expr::IndexBetween;
+    span.args = {var("lo", kInt), var("hi", kInt)};
+    slice.args = {var("values", type), span};
+    body.push_back(
+        return_value(make_array({fun("log_sum_exp", {slice}, kReal)})));
+    const FunDef entry = rhs_function("dynamic_vector_rhs", std::move(body));
+    CallbackInputs inputs;
+    inputs.theta = {.2, -.5, 1.7, -3., .8, 2.1, -1.2, .4};
+    inputs.x_r = {1, 1, 8};
+    const stanli::ir::LowerResult compiled =
+        compile_callback(entry, {}, inputs);
+    if (!compiled.ok) {
+      ++failures;
+      std::printf("FAIL dynamic vector refused: %s\n", compiled.why.c_str());
+      continue;
+    }
+    // One program across changing writes, extents and an empty slice. There
+    // is deliberately an unread NaN after the final prefix.
+    for (const auto& controls : std::vector<std::vector<double>>{
+             {1, 1, 8}, {3, 2, 6}, {8, 8, 8}, {4, 4, 3}, {3, 1, 2}}) {
+      CallbackInputs at = inputs;
+      at.x_r = controls;
+      if (controls[2] == 2)
+        at.theta[7] = std::numeric_limits<double>::quiet_NaN();
+      const CallbackValue got = evaluate_callback(compiled.program, 1.0, at);
+      stan::math::nested_rev_autodiff nested;
+      Eigen::Matrix<Var, Eigen::Dynamic, 1> reference(8);
+      std::vector<Var> ref_in;
+      for (int k = 0; k < 8; ++k) {
+        ref_in.emplace_back(at.theta[k]);
+        reference[k] = ref_in.back();
+      }
+      reference[(int)controls[0] - 1] = reference[0];
+      const int width = std::max(0, (int)controls[2] - (int)controls[1] + 1);
+      Var expected =
+          stan::math::log_sum_exp(Eigen::Matrix<Var, Eigen::Dynamic, 1>(
+              reference.segment((int)controls[1] - 1, width)));
+      expected.grad();
+      const auto equal = [](double a, double b) {
+        return a == b || (std::isnan(a) && std::isnan(b)) ||
+               std::abs(a - b) <= 1e-14 * std::max(1., std::abs(b));
+      };
+      require(equal(got.f[0], expected.val()), "value");
+      for (int k = 0; k < 8; ++k)
+        require(equal(got.d_theta[k], ref_in[k].adj()),
+                "aliased write gradient");
+    }
+    for (const auto& controls : std::vector<std::vector<double>>{
+             {0, 1, 2}, {9, 1, 2}, {1, 0, 2}, {1, 1, 9}}) {
+      CallbackInputs at = inputs;
+      at.x_r = controls;
+      bool threw = false;
+      try {
+        (void)evaluate_callback(compiled.program, 1.0, at);
+      } catch (const std::out_of_range&) {
+        threw = true;
+      }
+      require(threw, "runtime bounds rejection");
+    }
+    CallbackInputs infinite = inputs;
+    infinite.x_r = {1, 1, std::numeric_limits<double>::infinity()};
+    bool threw = false;
+    try {
+      (void)evaluate_callback(compiled.program, 1.0, infinite);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    require(threw, "to_int of infinity");
   }
-  if (extrema_count != 6 || min_count != 3 || max_count != 3 ||
-      packet_count != 4 || scalar_count != 2) {
-    ++failures;
-    std::printf(
-        "FAIL Program extrema opcode/grouping: total=%d min=%d max=%d "
-        "packet=%d scalar=%d\n",
-        extrema_count, min_count, max_count, packet_count, scalar_count);
-  }
+}
 
-  std::vector<double> registers(static_cast<size_t>(program.n_regs));
-  stanli::run_program(program, registers);
-  const double expected[] = {-2.0, 7.0, -2.0, 7.0, -2.0, 9.0};
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    if (registers[static_cast<size_t>(outputs[i])] == expected[i]) continue;
+// A real sum of more than kPlainSumMax terms is compensated, as the graph's
+// is; a shorter one adds in order. Both keep an adjoint of one for every
+// term.
+void test_program_long_sum() {
+  for (const int n : {static_cast<int>(stanli::kPlainSumMax),
+                      static_cast<int>(stanli::kPlainSumMax) + 1}) {
+    const bool long_sum = n > stanli::kPlainSumMax;
+    const std::string at = " n=" + std::to_string(n);
+    // Pairs of x and nearly -x, so that a plain sum loses digits.
+    CallbackInputs inputs;
+    inputs.theta.resize((size_t)n);
+    std::vector<double>& x = inputs.theta;
+    for (int i = 0; i < n; ++i)
+      x[i] = i % 2        ? -x[i - 1] + 0.001 * i
+             : i + 1 == n ? 0.5
+                          : 1e8 * (1.0 + 0.37 * i);
+    double in_order = 0.0, hi = 0.0, lo = 0.0;
+    for (double v : x) {
+      in_order += v;
+      const double s = hi + v, b = s - hi;
+      lo += (hi - (s - b)) + (v - b);
+      hi = s;
+    }
+    const double want = long_sum ? hi + lo : in_order;
+    FunDef entry = rhs_function(
+        "long_sum_rhs", {return_value(make_array(
+                            {fun("sum", {var("theta", kVector)}, kReal)}))});
+    const auto got =
+        required_callback("program sum" + at, entry, {}, 1.0, inputs);
+    if (!got) continue;
+    bool adjoints = true;
+    for (double d : got->d_theta) adjoints = adjoints && d == 1.0;
+    // The double-double reference is within one ULP of the exact sum.
+    const bool close =
+        long_sum ? std::abs(got->f[0] - want) <=
+                       std::nextafter(std::abs(want), INFINITY) - std::abs(want)
+                 : got->f[0] == want;
+    if (!close || !adjoints) {
+      ++failures;
+      std::printf("FAIL program sum%s: %.17g want %.17g%s\n", at.c_str(),
+                  got->f[0], want, adjoints ? "" : ", adjoints differ from 1");
+    }
+  }
+}
+
+void test_runtime_remainder() {
+  // % of two integers that only the run knows is Stan's modulus, and a zero
+  // divisor is a domain error.
+  FunDef entry = rhs_function(
+      "remainder_rhs",
+      {return_value(make_array(
+          {fun("Modulo__", {runtime_int(1), runtime_int(2)}, kInt)}))});
+  CallbackInputs inputs;
+  inputs.x_r = {7, 3};
+  const stanli::ir::LowerResult compiled = compile_callback(entry, {}, inputs);
+  if (!compiled.ok) {
     ++failures;
-    std::printf("FAIL Program extrema output %zu: got %.17g, want %.17g\n", i,
-                registers[static_cast<size_t>(outputs[i])], expected[i]);
+    std::printf("FAIL runtime remainder refused: %s\n", compiled.why.c_str());
+    return;
+  }
+  for (auto pair : std::vector<std::pair<int, int>>{
+           {7, 3},
+           {-7, 3},
+           {7, -3},
+           {-7, -3},
+           {0, 2},
+           {std::numeric_limits<int>::min(), 2},
+           {std::numeric_limits<int>::max(), -7}}) {
+    CallbackInputs at = inputs;
+    at.x_r = {(double)pair.first, (double)pair.second};
+    const CallbackValue got = evaluate_callback(compiled.program, 1.0, at);
+    if (got.f[0] != stan::math::modulus(pair.first, pair.second)) {
+      ++failures;
+      std::printf("FAIL runtime remainder %d %% %d: %.17g\n", pair.first,
+                  pair.second, got.f[0]);
+    }
+  }
+  bool threw = false;
+  try {
+    CallbackInputs zero = inputs;
+    zero.x_r = {7, 0};
+    (void)evaluate_callback(compiled.program, 1.0, zero);
+  } catch (const std::domain_error&) {
+    threw = true;
+  }
+  if (!threw) {
+    ++failures;
+    std::printf("FAIL runtime remainder by zero did not throw\n");
   }
 }
 
@@ -867,43 +1168,8 @@ void test_data_matrix_times_vector() {
   const Eigen::VectorXd b = Eigen::Map<const Eigen::VectorXd>(beta, 4);
   const Eigen::VectorXd stan = X * b;
   const std::vector<double> want(stan.data(), stan.data() + 3);
-  // The interpreter. The register program refuses this matrix literal.
   run_case("data matrix times vector", "X * b rounds as Eigen's product does",
            {std::move(entry)}, 1.0, want);
-
-  // The register program, with X and b bound as a statement island binds
-  // graph slots.
-  stanli::Program program;
-  std::map<std::string, const FunDef*> functions;
-  stanli::ProgramCompiler compiler{program, functions};
-  stanli::Range x{compiler.alloc(12), 12};
-  x.kind = stanli::ViewKind::Matrix;
-  x.rows = 3;
-  x.cols = 4;
-  compiler.emit_const(x.reg, X.data(), 12);
-  stanli::Range bv{compiler.alloc(4), 4};
-  bv.kind = stanli::ViewKind::Vector;
-  compiler.emit_const(bv.reg, beta, 4);
-  stanli::Range dst{compiler.alloc(3), 3};
-  dst.kind = stanli::ViewKind::Vector;
-  const std::vector<double> initial(3, -1.0);
-  compiler.emit_const(dst.reg, initial.data(), 3);
-  compiler.reals["X"] = x;
-  compiler.reals["b"] = bv;
-  compiler.reals["dst"] = dst;
-  Expr data_matrix = var("X", kMatrix);
-  data_matrix.data_only = true;
-  compiler.stmt(full_span_assignment(
-      "dst",
-      fun("Times__", {std::move(data_matrix), var("b", kVector)}, kVector)));
-  compiler.finish();
-  const stanli::Range out = compiler.reals.at("dst");
-  std::vector<double> registers(static_cast<size_t>(program.n_regs));
-  stanli::run_program(program, registers);
-  const std::vector<double> got(registers.begin() + out.reg,
-                                registers.begin() + out.reg + out.len);
-  expect_observation("data matrix times vector", "Program",
-                     observed_values(got), observed_values(want), 0);
 }
 
 void test_mixed_integer_udf_arguments() {
@@ -1118,397 +1384,6 @@ void test_unknown_nrfunapp_fails_loud() {
       "unsupported statement function FnUnmodeledEffect", "FnUnmodeledEffect");
 }
 
-// Speculative unknown values are common in runtime branches. Probe lazily,
-// preserving real comparisons and geometry even when values are unavailable.
-void test_constant_probes() {
-  stanli::Program p;
-  std::map<std::string, const FunDef*> functions;
-  stanli::ProgramCompiler pc{p, functions};
-  const auto require = [](bool ok, const char* why) {
-    if (!ok) {
-      ++failures;
-      std::printf("FAIL constant probe: %s\n", why);
-    }
-  };
-  long integer = 123;
-  double real = 123;
-  const Expr unknown = var("unknown", kInt);
-  require(!pc.try_cint(unknown, &integer) && integer == 123, "unknown integer");
-  require(!pc.try_creal(var("unknown", kReal), &real) && real == 123,
-          "unknown real");
-  for (auto kind : {Expr::EAnd, Expr::EOr}) {
-    Expr e;
-    e.kind = kind;
-    e.unsized = {0, UnsizedLeaf::Int};
-    const long lhs = kind == Expr::EAnd ? 0 : 1;
-    e.args = {lit_int(lhs), unknown};
-    require(pc.try_cint(e, &integer) && integer == lhs, "lazy dead operand");
-    e.args[0] = lit_int(1 - lhs);
-    require(!pc.try_cint(e, &integer), "required unknown operand");
-  }
-  Expr select;
-  select.kind = Expr::TernaryIf;
-  select.unsized = {0, UnsizedLeaf::Real};
-  select.args = {lit_int(1), lit_real(-0.0), var("unknown", kReal)};
-  require(pc.try_creal(select, &real) && real == 0 && std::signbit(real),
-          "lazy real ternary and signed zero");
-  select.args[0] = lit_int(0);
-  require(!pc.try_creal(select, &real), "selected unknown arm");
-  require(pc.try_cint(fun("Greater__", {lit_real(2.5), lit_int(2)}, kInt),
-                      &integer) &&
-              integer == 1,
-          "fractional comparison must not truncate");
-  require(
-      pc.try_creal(lit_real(std::numeric_limits<double>::quiet_NaN()), &real) &&
-          std::isnan(real),
-      "known NaN is a value");
-  stanli::Range shape;
-  shape.kind = stanli::ViewKind::Vector;
-  shape.len = 7;
-  shape.reg = pc.alloc(shape.len);
-  pc.reals["runtime_values"] = shape;
-  require(pc.try_cint(fun("rows", {var("runtime_values", kVector)}, kInt),
-                      &integer) &&
-              integer == 7,
-          "shape without runtime values");
-}
-
-void test_return_without_function_scope() {
-  stanli::Program p;
-  std::map<std::string, const FunDef*> functions;
-  stanli::ProgramCompiler pc{p, functions};
-  try {
-    pc.stmt(return_value(lit_real(1)));
-    ++failures;
-    std::printf("FAIL return without function scope: compiled\n");
-  } catch (const stanli::Bail&) {
-  } catch (...) {
-    ++failures;
-    std::printf("FAIL return without function scope: wrong exception\n");
-  }
-}
-
-void test_builtin_activity() {
-  for (int mode = 0; mode < 4; ++mode) {
-    stanli::Program p;
-    std::map<std::string, const FunDef*> functions;
-    stanli::ProgramCompiler pc{p, functions};
-    pc.reals["x"] = stanli::Range{pc.alloc(1), 1};
-    Expr argument = var("x", mode == 2 ? kInt : kReal);
-    argument.data_only = mode == 1;
-    argument.promoted = mode == 3;
-    stanli::Range out;
-    try {
-      out = pc.expr(fun("lgamma", {argument}, kReal));
-    } catch (const stanli::Bail& error) {
-      ++failures;
-      std::printf("FAIL builtin argument mode %d: %s\n", mode,
-                  error.why.c_str());
-      continue;
-    }
-    if (p.calls.size() != 1 ||
-        p.calls[0].input_adjoint_mask != (mode == 0 || mode == 3 ? 1 : 0)) {
-      ++failures;
-      std::printf("FAIL builtin argument activity mode %d\n", mode);
-    }
-    for (double value : {2., 4.}) {
-      stan::math::nested_rev_autodiff nested;
-      stan::math::var input = value;
-      std::vector<stan::math::var> reg(p.n_regs);
-      reg[0] = input;
-      stanli::run_program(p, reg);
-      reg[out.reg].grad();
-      const double want_grad =
-          mode == 0 || mode == 3 ? stan::math::digamma(value) : 0.;
-      if (reg[out.reg].val() != stan::math::lgamma(value) ||
-          input.adj() != want_grad) {
-        ++failures;
-        std::printf("FAIL builtin argument derivative mode %d\n", mode);
-      }
-    }
-  }
-}
-
-void test_constant_fill_bits() {
-  double nan1, nan2;
-  const uint64_t bits1 = UINT64_C(0x7ff8000000000021);
-  const uint64_t bits2 = UINT64_C(0x7ff8000000000022);
-  std::memcpy(&nan1, &bits1, sizeof nan1);
-  std::memcpy(&nan2, &bits2, sizeof nan2);
-  const std::vector<std::vector<double>> cases{
-      {0., 0., 0.}, {-0., -0., -0.}, {1.5, 1.5, 1.5}, {nan1, nan1, nan1},
-      {nan1, nan2}, {0., -0.},       {1., 2., 1.}};
-  for (const auto& values : cases) {
-    stanli::Program program;
-    std::map<std::string, const FunDef*> functions;
-    stanli::ProgramCompiler pc{program, functions};
-    (void)pc.konst(0.);  // a later -0 must not reuse this different bit pattern
-    const int dst = pc.alloc((int)values.size());
-    pc.emit_const(dst, values.data(), (int)values.size());
-    bool uniform = true;
-    for (size_t k = 1; k < values.size(); ++k)
-      uniform = uniform && std::memcmp(values.data(), values.data() + k,
-                                       sizeof(double)) == 0;
-    if ((program.code.back().code == stanli::Program::FILL) != uniform)
-      ++failures;
-    std::vector<double> reg(program.n_regs);
-    stanli::run_program(program, reg);
-    stan::math::nested_rev_autodiff nested;
-    std::vector<stan::math::var> vr(program.n_regs);
-    stanli::run_program(program, vr);
-    for (size_t k = 0; k < values.size(); ++k) {
-      const double replayed = vr[dst + k].val();
-      if (std::memcmp(&reg[dst + k], &values[k], sizeof(double)) != 0 ||
-          std::memcmp(&replayed, &values[k], sizeof(double)) != 0) {
-        ++failures;
-        std::printf("FAIL constant fill changed a literal bit pattern\n");
-      }
-    }
-    if (uniform && vr[dst].vi_ != vr[dst + 1].vi_) ++failures;
-  }
-}
-
-void test_dynamic_vector_program() {
-  using Var = stan::math::var;
-  using stanli::Program;
-  using stanli::ProgramCompiler;
-  using stanli::Range;
-  using stanli::ViewKind;
-  const auto require = [](bool ok, const char* label) {
-    if (!ok) {
-      ++failures;
-      std::printf("FAIL dynamic vector %s\n", label);
-    }
-  };
-  for (bool row : {false, true}) {
-    for (bool compact : {false, true}) {
-      Program p;
-      std::map<std::string, const FunDef*> functions;
-      ProgramCompiler pc{p, functions};
-      Range base{pc.alloc(8), 8};
-      base.kind = row ? ViewKind::RowVector : ViewKind::Vector;
-      const UnsizedView type = row ? kRowVector : kVector;
-      pc.reals["values"] = base;
-      std::vector<std::pair<int, int>> seeds{{base.reg, base.len}};
-      for (const char* name : {"index", "lo", "hi"}) {
-        Range r{pc.alloc(1), 1};
-        pc.reals[name] = r;
-        seeds.emplace_back(r.reg, 1);
-      }
-      // RHS aliases the destination vector. Indexing and the RHS must read
-      // their old values before a write changes the selected element.
-      Stmt set =
-          assignment("values", index_single(var("values", type), 1, kReal));
-      Expr index;
-      index.kind = stanli::mir::Expr::IndexSingle;
-      index.args = {var("index", kInt)};
-      set.lhs_idx = {index};
-      pc.stmt(set);
-      Expr slice;
-      slice.kind = Expr::Indexed;
-      slice.unsized = type;
-      Expr span;
-      span.kind = stanli::mir::Expr::IndexBetween;
-      span.args = {var("lo", kInt), var("hi", kInt)};
-      slice.args = {var("values", type), span};
-      const Range result = pc.expr(fun("log_sum_exp", {slice}, kReal));
-      p.out_regs = {result.reg};
-      require(p.code.size() == 2 && p.code[0].code == Program::DYN_SET &&
-                  p.code[1].code == Program::DYN_LSE_RANGE,
-              "compiler selects dynamic operations");
-      if (compact) stanli::compact_program(p, seeds);
-      // Reuse the same program across changing writes, extents and an empty
-      // slice. There is deliberately an unread NaN after the final prefix.
-      for (const auto& controls : std::vector<std::vector<int>>{
-               {1, 1, 8}, {3, 2, 6}, {8, 8, 8}, {4, 4, 3}, {3, 1, 2}}) {
-        stan::math::nested_rev_autodiff nested;
-        std::vector<double> input{.2, -.5, 1.7, -3., .8, 2.1, -1.2, .4};
-        if (controls[2] == 2)
-          input[7] = std::numeric_limits<double>::quiet_NaN();
-        std::vector<double> reg(p.n_regs);
-        std::vector<Var> vr(p.n_regs), vin;
-        Eigen::Matrix<Var, Eigen::Dynamic, 1> reference(8);
-        std::vector<Var> ref_in;
-        for (int k = 0; k < 8; ++k) {
-          reg[seeds[0].first + k] = input[k];
-          vin.emplace_back(input[k]);
-          ref_in.emplace_back(input[k]);
-          vr[seeds[0].first + k] = vin.back();
-          reference[k] = ref_in.back();
-        }
-        for (int k = 0; k < 3; ++k) {
-          reg[seeds[k + 1].first] = controls[k];
-          vr[seeds[k + 1].first] = controls[k];
-        }
-        stanli::run_program(p, reg);
-        stanli::run_program(p, vr);
-        reference[controls[0] - 1] = reference[0];
-        const int width = std::max(0, controls[2] - controls[1] + 1);
-        const Eigen::Matrix<Var, Eigen::Dynamic, 1> selected =
-            reference.segment(controls[1] - 1, width);
-        Var expected = stan::math::log_sum_exp(selected);
-        const auto equal = [](double a, double b) {
-          return a == b || (std::isnan(a) && std::isnan(b)) ||
-                 std::abs(a - b) <= 1e-14 * std::max(1., std::abs(b));
-        };
-        require(equal(reg[p.out_regs[0]], expected.val()), "double oracle");
-        require(equal(vr[p.out_regs[0]].val(), expected.val()), "var oracle");
-        // Both tapes are independent, so one sum seeds both outputs without
-        // requiring a reset of nested autodiff's other variables.
-        (vr[p.out_regs[0]] + expected).grad();
-        for (int k = 0; k < 8; ++k)
-          require(equal(vin[k].adj(), ref_in[k].adj()),
-                  "aliased write gradient");
-      }
-      for (const auto& controls : std::vector<std::vector<double>>{
-               {0, 1, 2},
-               {9, 1, 2},
-               {1.5, 1, 2},
-               {1, 0, 2},
-               {1, 1, 9},
-               {1, 1.5, 2},
-               {1, 1, std::numeric_limits<double>::infinity()}}) {
-        std::vector<double> reg(p.n_regs, .2);
-        for (int k = 0; k < 3; ++k) reg[seeds[k + 1].first] = controls[k];
-        bool threw = false;
-        try {
-          stanli::run_program(p, reg);
-        } catch (const std::out_of_range&) {
-          threw = true;
-        }
-        require(threw, "runtime bounds rejection");
-      }
-      // A standalone dynamically sized slice still refuses; this change is
-      // limited to scalar reductions with a fixed-capacity source.
-      bool refused = false;
-      try {
-        (void)pc.expr(slice);
-      } catch (const stanli::Bail&) {
-        refused = true;
-      }
-      require(refused, "standalone dynamic slice still refuses");
-    }
-  }
-}
-
-// A real sum of more than kPlainSumMax registers calls OP_SUM_VEC's
-// compensated sum, as the graph does; a shorter one stays a chain of ADDs in
-// order. Both forms keep an adjoint of one for every term.
-void test_program_long_sum() {
-  using Var = stan::math::var;
-  using stanli::Program;
-  using stanli::ProgramCompiler;
-  using stanli::Range;
-  using stanli::ViewKind;
-  for (const int n : {static_cast<int>(stanli::kPlainSumMax),
-                      static_cast<int>(stanli::kPlainSumMax) + 1}) {
-    Program p;
-    std::map<std::string, const FunDef*> functions;
-    ProgramCompiler pc{p, functions};
-    Range values{pc.alloc(n), n};
-    values.kind = ViewKind::Vector;
-    pc.reals["values"] = values;
-    const Range result = pc.expr(fun("sum", {var("values", kVector)}, kReal));
-    p.out_regs = {result.reg};
-    const bool long_sum = n > stanli::kPlainSumMax;
-    const bool calls = std::any_of(p.code.begin(), p.code.end(),
-                                   [](const Program::Instr& instr) {
-                                     return instr.code == Program::CALL;
-                                   });
-    const std::string at = " n=" + std::to_string(n);
-    if (calls != long_sum) {
-      ++failures;
-      std::printf("FAIL program sum%s: %s\n", at.c_str(),
-                  long_sum ? "no kernel call" : "unexpected kernel call");
-    }
-    // Pairs of x and nearly -x, so that a plain sum loses digits.
-    std::vector<double> x(n);
-    for (int i = 0; i < n; ++i)
-      x[i] = i % 2        ? -x[i - 1] + 0.001 * i
-             : i + 1 == n ? 0.5
-                          : 1e8 * (1.0 + 0.37 * i);
-    double in_order = 0.0, hi = 0.0, lo = 0.0;
-    for (double v : x) {
-      in_order += v;
-      const double s = hi + v, b = s - hi;
-      lo += (hi - (s - b)) + (v - b);
-      hi = s;
-    }
-    const double want = long_sum ? hi + lo : in_order;
-    stan::math::nested_rev_autodiff nested;
-    std::vector<double> reg(p.n_regs);
-    std::vector<Var> vr(p.n_regs), vin;
-    for (int i = 0; i < n; ++i) {
-      reg[values.reg + i] = x[i];
-      vin.emplace_back(x[i]);
-      vr[values.reg + i] = vin.back();
-    }
-    stanli::run_program(p, reg);
-    stanli::run_program(p, vr);
-    vr[p.out_regs[0]].grad();
-    bool adjoints = true;
-    for (const Var& v : vin) adjoints = adjoints && v.adj() == 1.0;
-    // The double-double reference is within one ULP of the exact sum.
-    const auto close = [&](double got) {
-      return long_sum
-                 ? std::abs(got - want) <=
-                       std::nextafter(std::abs(want), INFINITY) - std::abs(want)
-                 : got == want;
-    };
-    if (!close(reg[p.out_regs[0]]) || !close(vr[p.out_regs[0]].val()) ||
-        !adjoints) {
-      ++failures;
-      std::printf("FAIL program sum%s: double %.17g var %.17g want %.17g%s\n",
-                  at.c_str(), reg[p.out_regs[0]], vr[p.out_regs[0]].val(), want,
-                  adjoints ? "" : ", adjoints differ from 1");
-    }
-  }
-}
-
-void test_runtime_remainder_and_identity_index() {
-  stanli::Program p;
-  std::map<std::string, const FunDef*> functions;
-  stanli::ProgramCompiler pc{p, functions};
-  for (const char* name : {"a", "b"})
-    pc.reals[name] = stanli::Range{pc.alloc(1), 1};
-  const auto out =
-      pc.expr(fun("Modulo__", {var("a", kInt), var("b", kInt)}, kInt));
-  if (p.code.size() != 1 || p.code[0].code != stanli::Program::IMOD) ++failures;
-  for (auto pair : std::vector<std::pair<int, int>>{
-           {7, 3},
-           {-7, 3},
-           {7, -3},
-           {-7, -3},
-           {0, 2},
-           {std::numeric_limits<int>::min(), 2},
-           {std::numeric_limits<int>::max(), -7}}) {
-    std::vector<double> reg(p.n_regs);
-    reg[0] = pair.first;
-    reg[1] = pair.second;
-    stanli::run_program(p, reg);
-    if (reg[out.reg] != stan::math::modulus(pair.first, pair.second))
-      ++failures;
-  }
-  bool threw = false;
-  try {
-    std::vector<double> reg(p.n_regs, 0.);
-    stanli::run_program(p, reg);
-  } catch (const std::domain_error&) {
-    threw = true;
-  }
-  if (!threw) ++failures;
-  stanli::Range values{pc.alloc(3), 3};
-  values.kind = stanli::ViewKind::Vector;
-  pc.reals["values"] = values;
-  Expr identity;
-  identity.kind = Expr::Indexed;
-  identity.unsized = {0, UnsizedLeaf::Vector};
-  identity.args = {var("values", kVector)};
-  const auto same = pc.expr(identity);
-  if (same.reg != values.reg || same.len != 3 || same.kind != values.kind)
-    ++failures;
-}
-
 }  // namespace
 
 int main() {
@@ -1516,8 +1391,7 @@ int main() {
   test_constant_fill_bits();
   test_dynamic_vector_program();
   test_program_long_sum();
-  test_runtime_remainder_and_identity_index();
-  test_constant_probes();
+  test_runtime_remainder();
   test_return_without_function_scope();
   test_short_circuit_or();
   test_short_circuit_and();
@@ -1542,9 +1416,9 @@ int main() {
   test_to_int();
   std::printf("path parity: %d cases compared, %d not compared\n",
               parity_compared, parity_not_compared);
-  if (parity_compared < 39) {
+  if (parity_compared < 47) {
     ++failures;
-    std::printf("FAIL at least 39 cases compare Program with MirInterp\n");
+    std::printf("FAIL at least 47 cases compare Program with MirInterp\n");
   }
   if (failures == 0)
     std::printf("test_mir_program_conformance: all cases passed\n");

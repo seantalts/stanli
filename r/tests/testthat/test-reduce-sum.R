@@ -14,7 +14,9 @@ test_that("native within-chain reductions reach sampling and gradients", {
   skip_without_runtime()
   data <- list(N=100000L, y=seq(-1, 2, length.out=100000))
   m <- stanli_model(code=reduce_source, data=data)
-  expect_equal(m$reduce_sum_count, 0L)
+  # The partition does not depend on threads_per_chain, so a thread-safe
+  # build keeps the reduction with one thread and runs its chunks in order.
+  expect_equal(m$reduce_sum_count, if (stanli_thread_safe()) 1L else 0L)
   args <- list(chains=2, warmup=25, samples=10, refresh=0, seed=123, max_depth=6)
   for (bad in list(0, -1, 1.5, TRUE, "2", NA_real_, Inf, 2^40)) {
     expect_error(stanli_model(code=reduce_source, data=data, threads_per_chain=bad),
@@ -36,8 +38,9 @@ test_that("native within-chain reductions reach sampling and gradients", {
   expect_warning(restored <- do.call(sample_model, c(list(a$model), args,
                                                      list(threads_per_chain=1))),
                  class="deprecatedWarning")
-  expect_equal(restored$model$reduce_sum_count, 0L)
+  expect_equal(restored$model$reduce_sum_count, 1L)
   expect_identical(serial$draws, restored$draws)
+  expect_identical(a$draws, serial$draws)
   # R models remain values: the deprecated rebuild does not mutate its input.
   expect_equal(a$model$threads_per_chain, 4)
   small <- stanli_model(code=reduce_source, data=list(N=3L, y=c(0,1,2)), threads_per_chain=4)
@@ -65,7 +68,7 @@ test_that("sampling uses the thread count the model was built with", {
                                                    list(threads_per_chain=1))),
                  "stanli_model\\(threads_per_chain", class="deprecatedWarning")
   expect_equal(serial$model$threads_per_chain, 1)
-  expect_equal(serial$model$reduce_sum_count, 0L)
+  expect_equal(serial$model$reduce_sum_count, 1L)
   more <- expect_silent(sample_more(kept, samples=5, refresh=0))
   expect_true(identical(more$model$ptr, m$ptr))
   expect_silent(sample_more(kept, samples=5, refresh=0, threads_per_chain=2))

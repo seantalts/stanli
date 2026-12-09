@@ -3,12 +3,12 @@
 //
 //  1. Value and gradient match the stan-math var reference (the C++ stanc3
 //     would generate for the source loop), exactly.
-//  2. The fused op is bit-identical to the unrolled graph it will replace
-//     under re-rolling: INDEX -> scalar op -> SET_INDEX chain -> SUM_VEC.
-//     This includes the broadcast-adjoint accumulation order.
+//  2. The fused op is bit-identical to the same loop unrolled into scalar
+//     ops: INDEX -> scalar op -> SET_INDEX chain -> SUM_VEC. This includes
+//     the broadcast-adjoint accumulation order.
 #include "density_ops.hpp"
 #include "expect.hpp"
-#include "graph_helpers.hpp"
+#include "oplist.hpp"
 
 #include <stan/math.hpp>
 
@@ -72,7 +72,7 @@ static std::vector<double> run_weighted(
     uint16_t opcode, int64_t out_len,
     const std::vector<std::vector<double>>& vals,
     const std::vector<double>& w) {
-  stanli::Graph g;
+  stanli::OpList g;
   std::vector<int> slots;
   int64_t n_par = 0;
   for (const auto& v : vals) {
@@ -90,7 +90,7 @@ static std::vector<double> run_weighted(
   g.add_op(OP_DOT, {out, ws}, lp);
   g.result_slot = lp;
 
-  stanli::Executor ex(std::move(g));
+  stanli::OpListRunner ex(std::move(g));
   for (size_t i = 0; i < vals.size(); ++i)
     for (size_t j = 0; j < vals[i].size(); ++j)
       ex.param_ptr(slots[i])[j] = vals[i][j];
@@ -127,20 +127,20 @@ static void check_partials(const std::string& tag, uint16_t opcode,
   stan::math::recover_memory();
 }
 
-// ---- 2. Against the unrolled graph ----------------------------------------
+// ---- 2. Against the unrolled op list --------------------------------------
 // Reference: the shape lowering emits for
 //   for (n in 1:N) outvec[n] = f(args...[n]);  target += sum(outvec);
 // i.e. per element INDEX each vector arg, run the scalar op, SET_INDEX into
 // a threaded vector; then SUM_VEC. Fused: one op with a len-N out, SUM_VEC.
-struct GraphRun {
+struct OpRun {
   double value;
   std::vector<double> out;  // the len-N intermediate
   std::vector<double> grad;
 };
 
-static GraphRun run_fused(uint16_t opcode, int64_t n,
-                          const std::vector<std::vector<double>>& vals) {
-  stanli::Graph g;
+static OpRun run_fused(uint16_t opcode, int64_t n,
+                       const std::vector<std::vector<double>>& vals) {
+  stanli::OpList g;
   std::vector<int> slots;
   int64_t n_par = 0;
   for (const auto& v : vals) {
@@ -157,20 +157,20 @@ static GraphRun run_fused(uint16_t opcode, int64_t n,
   g.add_op(OP_SUM_VEC, {out}, lp);
   g.result_slot = lp;
 
-  stanli::Executor ex(std::move(g));
+  stanli::OpListRunner ex(std::move(g));
   for (size_t i = 0; i < vals.size(); ++i)
     for (size_t j = 0; j < vals[i].size(); ++j)
       ex.value_ptr(slots[i])[j] = vals[i][j];
-  GraphRun r;
+  OpRun r;
   r.grad.assign(n_par, 0.0);
   r.value = ex.gradient(r.grad.data());
   r.out.assign(ex.value_ptr(out), ex.value_ptr(out) + n);
   return r;
 }
 
-static GraphRun run_unrolled(uint16_t opcode, int64_t n,
-                             const std::vector<std::vector<double>>& vals) {
-  stanli::Graph g;
+static OpRun run_unrolled(uint16_t opcode, int64_t n,
+                          const std::vector<std::vector<double>>& vals) {
+  stanli::OpList g;
   std::vector<int> slots;
   int64_t n_par = 0;
   for (const auto& v : vals) {
@@ -203,11 +203,11 @@ static GraphRun run_unrolled(uint16_t opcode, int64_t n,
   g.add_op(OP_SUM_VEC, {vec}, lp);
   g.result_slot = lp;
 
-  stanli::Executor ex(std::move(g));
+  stanli::OpListRunner ex(std::move(g));
   for (size_t i = 0; i < vals.size(); ++i)
     for (size_t j = 0; j < vals[i].size(); ++j)
       ex.value_ptr(slots[i])[j] = vals[i][j];
-  GraphRun r;
+  OpRun r;
   r.grad.assign(n_par, 0.0);
   r.value = ex.gradient(r.grad.data());
   r.out.assign(ex.value_ptr(vec), ex.value_ptr(vec) + n);
@@ -216,8 +216,8 @@ static GraphRun run_unrolled(uint16_t opcode, int64_t n,
 
 static void check_bitwise(const std::string& tag, uint16_t opcode, int64_t n,
                           const std::vector<std::vector<double>>& vals) {
-  const GraphRun f = run_fused(opcode, n, vals);
-  const GraphRun u = run_unrolled(opcode, n, vals);
+  const OpRun f = run_fused(opcode, n, vals);
+  const OpRun u = run_unrolled(opcode, n, vals);
   expect_eq_or_both_nan(tag + " lp", f.value, u.value);
   for (int64_t i = 0; i < n; ++i)
     expect_eq_or_both_nan(tag + " out" + std::to_string(i), f.out[i], u.out[i]);
@@ -235,7 +235,7 @@ struct RowsRun {
 static RowsRun run_rows(const std::vector<double>& x, int K,
                         const std::vector<double>& weights = {}) {
   const int64_t R = (int64_t)x.size() / K;
-  Graph g;
+  OpList g;
   const int in = g.add_slot((int64_t)x.size(), true);
   const int out = g.add_slot(R, false);
   const int lp = g.add_slot(1, false);
@@ -249,7 +249,7 @@ static RowsRun run_rows(const std::vector<double>& x, int K,
   }
   g.result_slot = lp;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (size_t i = 0; i < x.size(); ++i) ex.param_ptr(in)[i] = x[i];
   for (size_t i = 0; i < weights.size(); ++i)
     ex.value_ptr(weight_slot)[i] = weights[i];
@@ -340,7 +340,7 @@ static void check_rows() {
                            weighted.grad[(size_t)i], wx(i).adj(), 1);
   stan::math::recover_memory();
 
-  Graph shape;
+  OpList shape;
   const int in = shape.add_slot((int64_t)x.size(), true);
   const int out = shape.add_slot(R, false);
   const int oi = shape.add_op(OP_LOG_SUM_EXP_ROWS, {in}, out, {K});
@@ -409,7 +409,7 @@ static void check_rows() {
 static RowsRun run_sum_rows(const std::vector<double>& x, int K,
                             const std::vector<double>& weights = {}) {
   const int64_t R = (int64_t)x.size() / K;
-  Graph g;
+  OpList g;
   const int in = g.add_slot((int64_t)x.size(), true);
   const int out = g.add_slot(R, false);
   const int lp = g.add_slot(1, false);
@@ -423,7 +423,7 @@ static RowsRun run_sum_rows(const std::vector<double>& x, int K,
   }
   g.result_slot = lp;
 
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (size_t i = 0; i < x.size(); ++i) ex.param_ptr(in)[i] = x[i];
   for (size_t i = 0; i < weights.size(); ++i)
     ex.value_ptr(weight_slot)[i] = weights[i];
@@ -436,12 +436,12 @@ static RowsRun run_sum_rows(const std::vector<double>& x, int K,
 
 // One row through OP_SUM_VEC, which is the scalar op the fused form replaces.
 static double sum_vec_value(const std::vector<double>& row) {
-  Graph g;
+  OpList g;
   const int in = g.add_slot((int64_t)row.size(), false);
   const int out = g.add_slot(1, false);
   g.add_op(OP_SUM_VEC, {in}, out);
   g.result_slot = out;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (size_t i = 0; i < row.size(); ++i) ex.value_ptr(in)[i] = row[i];
   return ex.forward();
 }
@@ -474,7 +474,7 @@ static void check_sum_rows() {
     expect_eq_or_both_nan("weighted sum_rows g" + std::to_string(i),
                           weighted.grad[i], weights[i / (size_t)K]);
 
-  Graph shape;
+  OpList shape;
   const int in = shape.add_slot((int64_t)x.size(), true);
   const int out = shape.add_slot(R, false);
   shape.add_op(OP_SUM_ROWS, {in}, out, {K});
@@ -514,12 +514,12 @@ static void check_sum_rows() {
 static void check_log_sum_exp() {
   const int N = 4;
   double vv[N] = {0.3, -1.2, 2.0, 0.4};
-  Graph g;
+  OpList g;
   const int v = g.add_slot(N, true);
   const int lp = g.add_slot(1, false);
   g.add_op(OP_LOG_SUM_EXP, {v}, lp);
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (int i = 0; i < N; ++i) ex.param_ptr(v)[i] = vv[i];
   double grad[N];
   const double val = ex.gradient(grad);
@@ -547,7 +547,7 @@ static void check_softmax(int N) {
     vv[i] = 0.3 * std::sin(1.7 * i) - 0.05 * i;
     yv[i] = 0.4 * std::cos(0.9 * i) * std::cos(0.9 * i) / N;
   }
-  Graph g;
+  OpList g;
   const int v = g.add_slot(N, true);
   const int ys = g.add_slot(N, false);
   const int half = g.add_slot(1, false);
@@ -556,7 +556,7 @@ static void check_softmax(int N) {
   g.add_op(OP_SOFTMAX, {v}, sm);
   stanli::testutil::add_density(g, OP_NORMAL_LPDF, {ys, sm, half}, lp);
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (int i = 0; i < N; ++i) ex.param_ptr(v)[i] = vv[i];
   for (int i = 0; i < N; ++i) ex.value_ptr(ys)[i] = yv[i];
   ex.value_ptr(half)[0] = 0.5;

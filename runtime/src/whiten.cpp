@@ -218,77 +218,21 @@ std::shared_ptr<const WhitenSpec> make_whiten_spec(
   return spec;
 }
 
-namespace {
-
-const WhitenSpec& spec_of(const KernelCtx& ctx) {
-  return *static_cast<const WhitenSpec*>(ctx.udata);
-}
-
-void whiten_fwd(KernelCtx& ctx) {
-  const WhitenSpec& s = spec_of(ctx);
-  double* w = ctx.scratch;
-  std::copy_n(ctx.in[0].data, s.n, w);
-  if (s.has_c()) s.solve_c_transpose(w, w + s.n);
-  s.solve_lower_transpose(w);
-  for (int64_t i = 0; i < s.n; ++i) {
-    const auto at = (size_t)s.perm[(size_t)i];
-    ctx.out.data[at] = s.q_hat[at] + w[i];
-  }
-}
-
-void whiten_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  const WhitenSpec& s = spec_of(ctx);
-  double* w = ctx.scratch;
-  for (int64_t i = 0; i < s.n; ++i)
-    w[i] = ctx.out_adj_vec.data[s.perm[(size_t)i]];
-  s.solve_lower(w);
-  if (s.has_c()) s.solve_c(w, w + s.n);
-  for (int64_t i = 0; i < s.n; ++i) ctx.in_adj[0].data[i] += w[i];
-}
-
-int64_t whiten_scratch(const Op& op, const Slot*) {
-  const auto* s = static_cast<const WhitenSpec*>(op.udata);
-  return s->n + s->k;
-}
-
-}  // namespace
-
-void register_whiten_kernel() {
-  register_kernel(OP_AFFINE_WHITEN,
-                  Kernel{whiten_fwd, whiten_bwd, whiten_scratch, nullptr});
-}
-
-Graph whiten_graph(const Graph& inner, std::shared_ptr<const WhitenSpec> spec) {
-  Graph g(inner);
-  std::vector<int> params;
-  int64_t total = 0;
-  for (size_t i = 0; i < g.slots.size(); ++i)
-    if (g.slots[i].is_param) {
-      params.push_back((int)i);
-      total += g.slots[i].len;
-    }
+ModelProgram whiten_program(const ModelProgram& inner,
+                            std::shared_ptr<const WhitenSpec> spec) {
+  // Slot 0 holds the parameters, now z, and the executor maps them to q
+  // (ModelProgram::whiten).
+  if (inner.whiten)
+    throw std::invalid_argument("the model is already whitened");
+  const int64_t total = inner.slot_lens.empty() ? 0 : inner.slot_lens[0];
   if (total != spec->n)
     throw std::invalid_argument(
         "the model has " + std::to_string(total) +
         " unconstrained parameters but the whitening is for " +
         std::to_string(spec->n));
-  const size_t before = g.ops.size();
-  const int z = g.add_slot(spec->n, true);
-  const int q = g.add_slot(spec->n, false);
-  const int whiten = g.add_op(OP_AFFINE_WHITEN, {z}, q);
-  g.udata_pool.push_back(std::const_pointer_cast<WhitenSpec>(spec));
-  g.ops[(size_t)whiten].udata = spec.get();
-  int64_t offset = 0;
-  for (int slot : params) {
-    const int64_t len = g.slots[(size_t)slot].len;
-    g.slots[(size_t)slot].is_param = false;
-    if (len > 0) g.add_op(OP_SLICE, {q}, slot, {(int)offset});
-    offset += len;
-  }
-  std::rotate(g.ops.begin(), g.ops.begin() + (std::ptrdiff_t)before,
-              g.ops.end());
-  return g;
+  ModelProgram p(inner);
+  p.whiten = std::move(spec);
+  return p;
 }
 
 }  // namespace stanli

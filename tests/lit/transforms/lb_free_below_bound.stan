@@ -1,5 +1,5 @@
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: lb_free: Lower bounded variable is
+// STANLI-LIT-EXPECT: EVAL_FAIL lb_free: Lower bounded variable[1] is
 parameters {
   vector[2] p;
 }

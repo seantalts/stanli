@@ -2,7 +2,7 @@
 // matrix slices, and lexical UDF shadowing must not depend on a slot's length
 // or on global name tables.
 #include <stanli/compile.hpp>
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/mir.hpp>
 #include <stanli/optable.hpp>
 
@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -76,13 +75,6 @@ std::string fixture(const std::string& stem) {
   return slurp("tests/fixtures/" + stem + ".mir");
 }
 
-int count_islands(const stanli::CompiledModel& model) {
-  int islands = 0;
-  for (const stanli::Op& op : model.graph.ops)
-    islands += op.opcode == stanli::OP_ISLAND;
-  return islands;
-}
-
 struct Point {
   std::vector<double> q;
   double lp;
@@ -96,7 +88,6 @@ struct ValueCase {
   std::vector<Point> points;
   std::function<void(stanli::DataMap&)> data = nullptr;
   int n_unconstrained = -1;
-  int islands = -1;
 };
 
 std::vector<double> iota(int n) {
@@ -130,10 +121,7 @@ const std::vector<ValueCase>& value_cases() {
        4},
       {"row ternary",
        "view_row_ternary",
-       {{{0.25}, 133.25, {1}}, {{-0.25}, 138.75, {1}}},
-       nullptr,
-       -1,
-       1},
+       {{{0.25}, 133.25, {1}}, {{-0.25}, 138.75, {1}}}},
       {"matrix ternary",
        "view_matrix_ternary",
        {{{0.25, -0.5, 0.75, -1.0, 1.25, -1.5}, -8.0, {6, 5, 7, 7, 9, 11}},
@@ -141,8 +129,7 @@ const std::vector<ValueCase>& value_cases() {
          11.0,
          {-6, -5, -7, -7, -9, -11}}},
        nullptr,
-       6,
-       2},
+       6},
       // Generated Stan reads nested scalar arrays outer-first, so z[2,1] is
       // q[2]. A leaked matrix view from the callee would instead select q[1].
       {"UDF shadow",
@@ -157,7 +144,7 @@ const std::vector<ValueCase>& value_cases() {
        "view_data_array_layout",
        {{{0.125}, 654321.125, {1}}},
        set_A},
-      {"matrix Times__ island",
+      {"matrix Times__",
        "view_island_matrix_times",
        {{{2.0}, 23.0, {0}}, {{-2.0}, -9.0, {7}}}},
       {"row-matrix product",
@@ -170,7 +157,7 @@ const std::vector<ValueCase>& value_cases() {
       {"append row-vectors",
        "view_append_rows",
        {{{1, 2, 3, 4}, 32.0, {0, 1, 10, 0}}}},
-      {"island UDF return",
+      {"UDF return",
        "view_island_udf_return",
        {{{0.25}, 0.5, {2}}, {{-0.25}, 0.5, {-2}}}},
       {"array container views",
@@ -194,10 +181,10 @@ const std::vector<ValueCase>& value_cases() {
       {"mixed append",
        "viewc_append_mixed_accept",
        {{iota(9), 1579.0, {26, 29, 32, 33, 38, 32, 34, 37, 39}}}},
-      // A break promotes the loop to a runtime-control region, so the
-      // register program compiles the array-of-matrix local rather than
-      // refusing it. Reading x[2][2, 1] = 10 would pick a different cell
-      // under a row-major leaf.
+      // A break inside the loop gives it control flow that depends on run
+      // time values, and the array-of-matrix local inside it must still be
+      // compiled rather than refused. Reading x[2][2, 1] = 10 would pick a
+      // different cell under a row-major leaf.
       {"region array-of-matrix",
        "viewc_region_array_matrix",
        {{{0.25}, 2.5, {10}}}},
@@ -247,10 +234,7 @@ void run_value_case(const ValueCase& c) {
   if (c.n_unconstrained >= 0)
     check(model.n_unconstrained == c.n_unconstrained,
           what + " unconstrained parameter count");
-  if (c.islands >= 0)
-    check(count_islands(model) == c.islands, what + " island count");
-  stanli::Executor ex(std::move(model.graph));
-  model.bind(ex);
+  stanli::Executor ex(std::move(model.program));
   for (size_t p = 0; p < c.points.size(); ++p) {
     const Point& point = c.points[p];
     const std::string at = what + " point " + std::to_string(p);
@@ -283,8 +267,7 @@ void expect_view_refusal(const std::string& stem, const std::string& what) {
 void test_refusals() {
   expect_view_refusal("view_matrix_ternary_mismatch",
                       "equal-width 2x3/3x2 matrix ternary");
-  expect_view_refusal("view_island_flat_array",
-                      "flat container ternary in register island");
+  expect_view_refusal("view_island_flat_array", "flat container ternary");
 }
 
 void test_write_array_receives_data_views() {
@@ -296,10 +279,7 @@ void test_write_array_receives_data_views() {
   if (!model.write_array) return;
   check(!model.write_array->truncated,
         "GQ data-view lowering stays on compiled path");
-  check(!model.write_array->interp,
-        "GQ data-view lowering needs no interpreter fallback");
-  Executor ex(std::move(model.write_array->graph));
-  model.write_array->bind(ex);
+  Executor ex(std::move(model.write_array->program));
   ex.run_forward_only();
   const auto names = CompiledModel::csv_names(model.write_array->columns);
   bool found_picked = false, found_shaped = false;
@@ -324,8 +304,7 @@ void test_empty_data_array_matrix() {
   data.set_real_array("A", {}, {0, 2, 3});
   stanli::CompiledModel model =
       stanli::compile_model(fixture("viewa_data_empty_matrix"), data);
-  stanli::Executor ex(std::move(model.graph));
-  model.bind(ex);
+  stanli::Executor ex(std::move(model.program));
   ex.params_data()[0] = 0.25;
   double grad[1] = {};
   eq("empty data array-matrix lp", ex.gradient(grad), 10.25);
@@ -334,11 +313,8 @@ void test_empty_data_array_matrix() {
   check(model.write_array.has_value(), "empty array-matrix write_array exists");
   if (!model.write_array) return;
   check(!model.write_array->truncated,
-        "empty array-matrix stays on graph write_array path");
-  check(!model.write_array->interp,
-        "empty array-matrix needs no write_array fallback");
-  stanli::Executor wx(std::move(model.write_array->graph));
-  model.write_array->bind(wx);
+        "empty array-matrix stays on compiled write_array path");
+  stanli::Executor wx(std::move(model.write_array->program));
   wx.params_data()[0] = 0.25;
   wx.run_forward_only();
   const std::vector<std::string> names =
@@ -359,18 +335,16 @@ void test_udf_array_matrix_order() {
   stanli::DataMap data;
   data.set_real_array("A", {1, 7, 4, 10, 2, 8, 5, 11, 3, 9, 6, 12}, {2, 2, 3});
   auto model = stanli::compile_model(fixture("viewc_udf_array_matrix"), data);
-  stanli::Executor ex(std::move(model.graph));
-  model.bind(ex);
+  stanli::Executor ex(std::move(model.program));
   ex.params_data()[0] = 0.25;
   double grad[1] = {};
-  eq("UDF array-matrix graph order", ex.gradient(grad), 1301907635241.25);
-  eq("UDF array-matrix graph grad", grad[0], 1.0);
+  eq("UDF array-matrix log_prob order", ex.gradient(grad), 1301907635241.25);
+  eq("UDF array-matrix log_prob grad", grad[0], 1.0);
 
   check(model.write_array.has_value(), "UDF array-matrix write_array exists");
   if (!model.write_array) return;
   check(!model.write_array->truncated, "UDF array-matrix write_array compiled");
-  stanli::Executor wx(std::move(model.write_array->graph));
-  model.write_array->bind(wx);
+  stanli::Executor wx(std::move(model.write_array->program));
   wx.params_data()[0] = 0.25;
   wx.run_forward_only();
   const auto names =
@@ -403,8 +377,7 @@ void test_effectful_data_udf() {
     model = stanli::compile_model(fixture("viewc_effectful_udf"), data);
     check(captured.finish().empty(), "data-only UDF print absent at compile");
   }
-  stanli::Executor ex(std::move(model->graph));
-  model->bind(ex);
+  stanli::Executor ex(std::move(model->program));
   ex.params_data()[0] = 0.25;
   double grad[1] = {};
   for (int i = 0; i < 2; ++i) {
@@ -426,8 +399,7 @@ void effectful_int_udf(const std::string& stem, const std::string& what) {
     check(captured.finish().empty(),
           what + " is not evaluated while compiling");
   }
-  stanli::Executor ex(std::move(model->graph));
-  model->bind(ex);
+  stanli::Executor ex(std::move(model->program));
   ex.params_data()[0] = 0.25;
   double grad[1] = {};
   for (int i = 0; i < 2; ++i) {
@@ -467,8 +439,7 @@ void test_data_size_effect_runs_once() {
   }
   check(printed == "sizing 3\n",
         "data size print fires once, got '" + printed + "'");
-  stanli::Executor ex(std::move(model->graph));
-  model->bind(ex);
+  stanli::Executor ex(std::move(model->program));
   ex.params_data()[0] = 0.5;
   double grad[1] = {};
   stanli_test::StdoutCapture captured;
@@ -515,8 +486,7 @@ void test_data_size_effect_prints_before_dimension_error() {
 void test_empty_destination_checks_outer_size() {
   stanli::CompiledModel model = stanli::compile_model(
       fixture("viewa_empty_assign_mismatch"), stanli::DataMap{});
-  stanli::Executor ex(std::move(model.graph));
-  model.bind(ex);
+  stanli::Executor ex(std::move(model.program));
   ex.params_data()[0] = 0.25;
   double grad[1] = {};
   std::string thrown;
@@ -529,26 +499,6 @@ void test_empty_destination_checks_outer_size() {
             "assign array size: assigning variable two (2) and right hand "
             "side (3) must match in size",
         "array[2] destination rejects three elements, got '" + thrown + "'");
-}
-
-std::string lower_dump(const std::string& stem, const std::string& dir) {
-  std::filesystem::remove_all(dir);
-  auto data = stanli::DataMap::from_json_file(
-      "tests/fixtures/while_fallback_unroll.json");
-  stanli::CompileOptions options;
-  options.dump_passes = dir;
-  stanli::compile_model(fixture(stem), data, 1, options);
-  return slurp(dir + "/02-log_prob-lower.txt");
-}
-
-void test_while_fallback_leaves_no_trace() {
-  const auto root = std::filesystem::temp_directory_path() / "stanli_while_fb";
-  const std::string looped =
-      lower_dump("while_fallback_unroll", (root / "loop").string());
-  const std::string by_hand =
-      lower_dump("while_fallback_unroll_by_hand", (root / "hand").string());
-  check(!looped.empty() && looped == by_hand,
-        "fallback-unrolled while lowers to the hand-unrolled graph");
 }
 
 }  // namespace
@@ -569,8 +519,6 @@ int main() {
            test_data_size_effect_prints_before_dimension_error);
   run_case("empty destination checks its outer size",
            test_empty_destination_checks_outer_size);
-  run_case("while fallback leaves no trace",
-           test_while_fallback_leaves_no_trace);
   if (failures == 0) std::printf("test_lower_views OK\n");
   return failures == 0 ? 0 : 1;
 }

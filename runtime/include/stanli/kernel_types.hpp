@@ -1,6 +1,7 @@
-// Stable data layouts shared by the executor and native kernels. Keep Graph,
-// Executor, and their payload types out: the expensive kernel translation
-// units should not rebuild for changes to graph ownership or execution policy.
+// Stable data layouts shared by the StanLIR runner and native kernels. Keep
+// programs, runners and their payload types out: the expensive kernel
+// translation units should not rebuild for changes to program ownership or
+// execution policy.
 #ifndef STANLI_KERNEL_TYPES_HPP
 #define STANLI_KERNEL_TYPES_HPP
 
@@ -17,8 +18,8 @@ namespace stanli {
 class WaRng;
 class ReduceExecutionContext;
 
-// Mutable state owned by one bound Executor and one operation. Most kernels
-// need none; the retained loop keeps its tape here.
+// Mutable state owned by one runner and one kernel site. Most kernels need
+// none.
 struct KernelState {
   virtual ~KernelState() = default;
   // Called on fresh state when copying an Executor. Reuse is optional: a
@@ -86,9 +87,9 @@ struct Op {
   int64_t dyn_capacity = 0;
   int8_t dyn_extent_in = -1;
   uint8_t dyn_lengths = 0;
-  // Set by mark_unit_seed_ops after the target is reduced: every reverse
-  // sweep gives this op's scalar output the adjoint that the sweep seeds the
-  // result with, which is 1 in a log-density gradient. A kernel may then
+  // Mirrors KernelSite::unit_seed: every reverse sweep gives this op's
+  // scalar output the adjoint that the sweep seeds the result with, which is
+  // 1 in a log-density gradient. A kernel may then
   // take its gradient in the forward, but it must still check out_adj and
   // fall back when the seed is not 1. Zero everywhere else.
   uint8_t unit_seed = 0;
@@ -128,8 +129,8 @@ struct DensityMode {
 // InOrder is how Matrix<var>, std::vector and strided Eigen views reduce.
 // Packet is Eigen's packet grouping for a container whose first element is
 // aligned; Phased is the same for a view that starts `offset` elements into
-// one. Pairwise is for the sums that re-roll and partition build from a
-// loop's target terms, which no Stan expression fixes the order of. None of
+// one. Pairwise is for the sums that the passes build from a loop's target
+// terms, which no Stan expression fixes the order of. None of
 // them depends on the address of the slot. A sum of more than kPlainSumMax
 // terms with any grouping but Pairwise is compensated (compensated_sum).
 enum class SumGrouping : uint8_t {
@@ -151,7 +152,7 @@ struct SolverActivity {
 };
 
 // Op::variant of OP_EIGENVALUES_SYM and OP_EIGENVECTORS_SYM. Set by
-// share_symmetric_eigensolves (stanli/eigen_share.hpp) on the second op of a
+// pass_eigen_share (stanli/stanlir_passes.hpp) on the second op of a
 // pair over one matrix: in = {A, vectors, values} holds the decomposition that
 // the first op computed, and the forward copies it instead of solving again,
 // except under values_only. Zero is today's single-input op.
@@ -236,7 +237,7 @@ inline void apply_dynamic_length(KernelCtx& c) {
   c.n_in = c.dyn_extent_in;
 }
 
-// A matrix-vector product in a retained loop may also have runtime columns,
+// A matrix-vector product with dynamic lengths may also have runtime columns,
 // flagged by idata[flag]. in[3] then holds the column count and in[4] the
 // vector's live length.
 inline int64_t live_product_cols(const KernelCtx& c, int64_t flag) {
@@ -333,8 +334,8 @@ inline constexpr uint8_t kCompareVariantCount = 9;
 
 // One scalar forward step of a kernel whose scalar path is a single IEEE
 // operation, a comparison, or one call of the scalar function that the
-// kernel itself applies per element. The retained loop's frozen stream runs
-// runs of them in place of kernel calls.
+// kernel itself applies per element. A runner may run them in place of
+// kernel calls.
 enum FwdMicroKind : uint8_t {
   kFwdAdd,
   kFwdSub,

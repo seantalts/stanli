@@ -3,10 +3,12 @@
 
 python3 tools/bench_select.py PDB OUT_DIR --base BUILD --candidate BUILD [--opcodes OP_X,...]
 
-Each BUILD is a shipped-configuration build directory with bench_grad, dump_ops
-and dump_islands. Every corpus model is compiled with each arm's own compiler
+Each BUILD is a shipped-configuration build directory with bench_grad and
+execution_manifest. Every corpus model is compiled with each arm's own compiler
 and prepared by each arm's runtime. A model is selected when its prepared
-program (the log-density graph, the write_array graph or the islands) differs, when it runs a named opcode, when its preparation gets slower,
+program (the log-density or the write_array StanLIR program, as
+`execution_manifest --program` prints it) differs, when it runs a named
+opcode, when its preparation gets slower,
 when any step fails in either arm, or when it is a control. OUT_DIR/selection.json
 keeps the evidence, and its "models" field is the --models list for
 harnesses/corpus_bench.py. See docs/benchmarks.md#selected-models.
@@ -34,52 +36,58 @@ CONTROLS = ("i319_pois_re", "sw_ar", "eight_schools_noncentered", "hmm_example",
             "mlumr_survival_mspline_relaxed", "hierarchical_gp", "kronecker_gp",
             "oncobayes2_blrm_exnex_combo3")
 ARMS = ("base", "candidate")
-ALL_OPS = "1000000000"
 THREAD_ENV = {k: "1" for k in ("STAN_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                                "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")}
 
 
-def opcode_counts(ops_text):
-    return Counter(re.findall(r"^ *\d+ (\w+) +v=", ops_text, re.M))
+def opcode_counts(program_text):
+    """Kernel calls by opcode: the "(OP_X)" that execution_manifest --program
+    writes after every CallKernel and Rng op."""
+    return Counter(re.findall(r"\(OP_(\w+)\)", program_text))
 
 
 def short_opcode(name):
     return name[3:] if name.startswith("OP_") else name
 
 
-def used_opcodes(ops_text, wanted, islands_text=""):
-    present = set(opcode_counts(ops_text))
-    present.update(re.findall(r"\bCALL +OP_(\w+)", islands_text))
+def used_opcodes(program_text, wanted):
+    present = set(opcode_counts(program_text))
     return [name for name in map(short_opcode, wanted) if name in present]
 
 
 def program_opcodes(program, wanted):
-    """The named opcodes that either graph of a prepared program runs."""
-    return used_opcodes(program["ops"] + program["wa_ops"], wanted, program["islands"])
+    """The named opcodes that either program of a prepared model runs."""
+    return used_opcodes(program["ops"] + program["wa_ops"], wanted)
+
+
+def split_programs(text):
+    """(log_prob, write_array) sections of execution_manifest --program."""
+    at = text.find("program write_array")
+    if at < 0:
+        return text, ""
+    return text[:at], text[at:]
 
 
 def table_opcodes(optable_text):
     return set(re.findall(r"X\(OP_(\w+)[,)]", optable_text))
 
 
-def ops_change(graph, base_ops, candidate_ops):
+def ops_change(program, base_ops, candidate_ops):
     old, new = opcode_counts(base_ops), opcode_counts(candidate_ops)
     deltas = [(f"-{name}", old[name] - new[name]) for name in old if old[name] > new[name]]
     deltas += [(f"+{name}", new[name] - old[name]) for name in new if new[name] > old[name]]
     text = ", ".join(sign + (f" x{n}" if n > 1 else "") for sign, n in deltas)
-    return (f"{graph} {sum(old.values())} -> {sum(new.values())}: "
+    return (f"{program} {sum(old.values())} -> {sum(new.values())}: "
             + (text or "same opcodes, different operands"))
 
 
 def program_change(base, candidate):
     """One line on how the candidate's prepared program differs, or None."""
-    graphs = [ops_change(graph, base[key], candidate[key])
-              for graph, key in (("ops", "ops"), ("write_array ops", "wa_ops"))
-              if base[key] != candidate[key]]
-    if graphs:
-        return "; ".join(graphs)
-    if base["islands"] != candidate["islands"]:
-        return "islands differ"
+    changes = [ops_change(label, base[key], candidate[key])
+               for label, key in (("ops", "ops"), ("write_array ops", "wa_ops"))
+               if base[key] != candidate[key]]
+    if changes:
+        return "; ".join(changes)
     if base["mir"] != candidate["mir"]:
         return "MIR differs; programs identical"
     return None
@@ -131,19 +139,6 @@ def run(argv, timeout):
     return done.stdout, None
 
 
-NO_WRITE_ARRAY = "model has no write_array graph"
-
-
-def write_array_ops(returncode, stdout, stderr):
-    """(text, failure) of dump_ops --write-array. A model with nothing to
-    write has no graph, which is an empty dump and not a failure."""
-    if returncode == 1 and stderr.strip() == NO_WRITE_ARRAY:
-        return "", None
-    if returncode:
-        return None, f"exit {returncode}"
-    return stdout, None
-
-
 def arm_tools(build):
     build = build.absolute()
     cache = (build / "CMakeCache.txt").read_text()
@@ -152,9 +147,8 @@ def arm_tools(build):
         ["bash", "-c", "source tools/stanc_embed/provenance.sh && stanc_embed_dir"],
         cwd=source, text=True).strip()
     tools = dict(build=build, source=source, probe=pathlib.Path(embed) / "stanli-vectorize-probe",
-                 bench=build / "bench_grad", dump_ops=build / "dump_ops",
-                 dump_islands=build / "dump_islands")
-    for key in ("probe", "bench", "dump_ops", "dump_islands"):
+                 bench=build / "bench_grad", manifest=build / "execution_manifest")
+    for key in ("probe", "bench", "manifest"):
         if not tools[key].exists():
             raise SystemExit(f"missing {tools[key]}")
     return tools
@@ -166,8 +160,7 @@ def identity(tools):
     dirty = subprocess.run(["git", "-C", tools["source"], "status", "--porcelain",
                             "--untracked-files=no"], capture_output=True, text=True).stdout
     return dict(source=str(tools["source"]), head=head, dirty=bool(dirty.strip()),
-                **{k + "_sha256": sha(tools[k]) for k in ("probe", "bench", "dump_ops",
-                                                           "dump_islands")})
+                **{k + "_sha256": sha(tools[k]) for k in ("probe", "bench", "manifest")})
 
 
 def prepare(arm, tools, name, stan, data, out):
@@ -177,24 +170,16 @@ def prepare(arm, tools, name, stan, data, out):
     source, mir = work / f"{name}.stan", work / "model.sexp"
     shutil.copyfile(stan, source)
     steps = (("compile", [tools["probe"], "--vectorize-loops", "on", "--output", mir, source], 900),
-             ("dump_ops", [tools["dump_ops"], mir, data, ALL_OPS], 300),
-             ("dump_islands", [tools["dump_islands"], mir, data], 300))
+             ("manifest", [tools["manifest"], mir, data, "--program"], 300))
     texts = {}
     for step, argv, timeout in steps:
         text, error = run(argv, timeout)
         if error:
             return None, f"{arm} {step} failed ({error})"
         texts[step] = text
-    done, error = run_process([tools["dump_ops"], mir, data, ALL_OPS, "--write-array"], 300)
-    if not error:
-        texts["wa_ops"], error = write_array_ops(done.returncode, done.stdout, done.stderr)
-    if error:
-        return None, f"{arm} dump_ops --write-array failed ({error})"
-    (work / "ops.txt").write_text(texts["dump_ops"])
-    (work / "wa_ops.txt").write_text(texts["wa_ops"])
-    (work / "islands.txt").write_text(texts["dump_islands"])
-    return dict(mir=sha(mir), ops=texts["dump_ops"], wa_ops=texts["wa_ops"],
-                islands=texts["dump_islands"]), None
+    ops, wa_ops = split_programs(texts["manifest"])
+    (work / "program.txt").write_text(texts["manifest"])
+    return dict(mir=sha(mir), ops=ops, wa_ops=wa_ops), None
 
 
 def prep_seconds(tools, mir, data):

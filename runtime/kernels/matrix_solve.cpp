@@ -1,6 +1,6 @@
 // Matrix solve kernels are compiled separately from unrelated matrix and
 // density operations so solve-template changes stay local to this family.
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/packet.hpp>
 #include <stan/math.hpp>

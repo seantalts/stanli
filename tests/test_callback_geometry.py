@@ -23,30 +23,29 @@ def callbacks(node):
             yield from callbacks(value)
 
 
-def main(check, dump_ops):
+def main(check, manifest):
     for family in ("matrix_callback_contexts", "nested_callback_contexts"):
         for suffix in ("", "_fallback"):
             stem = ROOT / "tests/fixtures" / (family + suffix)
             report = json.loads(subprocess.check_output(
-                [dump_ops, str(stem.with_suffix(".mir")),
-                 str(stem.with_suffix(".json")), "--execution-json"], text=True))
+                [manifest, str(stem.with_suffix(".mir")),
+                 str(stem.with_suffix(".json"))], text=True))
             selected = list(callbacks(report["log_prob"]))
             assert Counter(node["operation"] for node in selected) == {
                 "OP_ODE": 2, "OP_DAE": 2, "OP_ALGEBRA_SOLVER": 2,
                 "OP_QUADRATURE": 2, "OP_ODE_ADJOINT": 2}, selected
+            # The _fallback twins size a local at run time; that lowers to
+            # StanLIR too, and no callback runs in the MIR interpreter.
             for node in selected:
                 callback = node["callback"]
-                assert callback["value_engine"] == (
-                    "mir_interpreter" if suffix else "register_program"), callback
-            # Runtime data-only reals stay in the output graph. A refused callback
-            # remains local to the solver instead of rejecting the whole block.
+                assert callback["value_engine"] == "stanlir", callback
+            # Runtime data-only reals stay in the output graph.
             wa = report["write_array"]
             assert wa.get("value_engine") != "mir_interpreter", wa
             wa_callbacks = list(callbacks(wa))
             assert len(wa_callbacks) == 5, wa
             for node in wa_callbacks:
-                assert node["callback"]["value_engine"] == (
-                    "mir_interpreter" if suffix else "register_program"), node
+                assert node["callback"]["value_engine"] == "stanlir", node
                 # Generated quantities solve on data: no input is active.
                 assert node["variant"] == 0, node
     for name in ("ode_runtime_for", "for_bound_semantics", "ode_integer_arithmetic",
@@ -54,13 +53,13 @@ def main(check, dump_ops):
                  "ode_constant_loop", "ode_retained_loop", "ode_nested_for"):
         stem = ROOT / "tests/fixtures" / name
         report = json.loads(subprocess.check_output(
-            [dump_ops, str(stem.with_suffix(".mir")),
-             str(stem.with_suffix(".json")), "--execution-json"], text=True))
+            [manifest, str(stem.with_suffix(".mir")),
+             str(stem.with_suffix(".json"))], text=True))
         for phase in ("log_prob", "write_array"):
             assert report[phase].get("value_engine") != "mir_interpreter", report
             selected = list(callbacks(report[phase]))
             assert selected, (phase, report)
-            assert all(n["callback"]["value_engine"] == "register_program"
+            assert all(n["callback"]["value_engine"] == "stanlir"
                        for n in selected), (phase, selected)
 
     for name in ("gq_callback_runtime_integer", "gq_callback_runtime_control",
@@ -69,8 +68,8 @@ def main(check, dump_ops):
                  "gq_callback_integer_contexts_fallback"):
         stem = ROOT / "tests/fixtures" / name
         report = json.loads(subprocess.check_output(
-            [dump_ops, str(stem.with_suffix(".mir")),
-             str(stem.with_suffix(".json")), "--execution-json"], text=True))
+            [manifest, str(stem.with_suffix(".mir")),
+             str(stem.with_suffix(".json"))], text=True))
         wa = report["write_array"]
         assert wa.get("value_engine") != "mir_interpreter", wa
         selected = list(callbacks(wa))
@@ -78,14 +77,13 @@ def main(check, dump_ops):
                           "gq_callback_runtime_integer": 1, "gq_callback_runtime_control": 1}.get(name, 5)
         assert len(selected) == expected_count, wa
         for node in selected:
-            expected = "mir_interpreter" if name.endswith("_fallback") else "register_program"
-            assert node["callback"]["value_engine"] == expected, node
+            assert node["callback"]["value_engine"] == "stanlir", node
             assert node.get("input_adjoint_mask", 0) == 0, node
 
     stem = ROOT / "tests/fixtures/gq_callback_shared_function"
     report = json.loads(subprocess.check_output(
-        [dump_ops, str(stem.with_suffix(".mir")),
-         str(stem.with_suffix(".json")), "--execution-json"], text=True))
+        [manifest, str(stem.with_suffix(".mir")),
+         str(stem.with_suffix(".json"))], text=True))
     selected = list(callbacks(report["write_array"]))
     assert Counter(n["operation"] for n in selected) == {"OP_ODE": 1, "OP_ALGEBRA_SOLVER": 1}
     for node in selected:
@@ -94,18 +92,18 @@ def main(check, dump_ops):
 
     stem = ROOT / "tests/fixtures/matrix_callback_value_fallback"
     report = json.loads(subprocess.check_output(
-        [dump_ops, str(stem.with_suffix(".mir")),
-         str(stem.with_suffix(".json")), "--execution-json"], text=True))
-    assert report["write_array"]["value_engine"] == "mir_interpreter", report
-    assert "compile time" in report["write_array"]["refusal"], report
+        [manifest, str(stem.with_suffix(".mir")),
+         str(stem.with_suffix(".json"))], text=True))
+    # Its generated quantities size a local at run time too, and lower.
+    assert report["write_array"].get("value_engine") != "mir_interpreter", report
 
     for name in ("ode_matrix_callback", "ode_matrix_callback_flat"):
         stem = ROOT / "tests/fixtures" / name
         report = json.loads(subprocess.check_output(
-            [dump_ops, str(stem.with_suffix(".mir")),
-             str(stem.with_suffix(".json")), "--execution-json"], text=True))
+            [manifest, str(stem.with_suffix(".mir")),
+             str(stem.with_suffix(".json"))], text=True))
         selected = list(callbacks(report["log_prob"]))
-        assert selected and all(n["callback"]["value_engine"] == "register_program" for n in selected)
+        assert selected and all(n["callback"]["value_engine"] == "stanlir" for n in selected)
         assert all(n["direct_rk_enabled"] for n in selected)
         for point in range(3):
             results = []

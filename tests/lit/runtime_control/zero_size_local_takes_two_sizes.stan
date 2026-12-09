@@ -1,5 +1,5 @@
 // STANLI-LIT: XFAIL
-// STANLI-LIT-EXPECT: COMPILE_FAIL runtime-control region: v is given containers of different sizes
+// STANLI-LIT-EXPECT: COMPILE_FAIL log_prob cannot be compiled: v is given containers of different sizes
 // Stan gives a zero-size local the size of its first assignment, so each
 // arm here gives v a different size and CmdStan accepts both. stanli
 // cannot give v a size that depends on a parameter, so it refuses the model.

@@ -7,4 +7,4 @@ model {
 }
 
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: COMPILE_FAIL assignment width mismatch for a
+// STANLI-LIT-EXPECT: EVAL_FAIL vector[negative_min_max] assign: assigning variable a (0) and right hand side (1) must match in size

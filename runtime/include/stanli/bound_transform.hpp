@@ -1,9 +1,8 @@
 // The lower, upper, lower-upper and offset-multiplier transforms, element by
-// element and with their reverse pass, in one place. The graph kernels
-// (runtime/kernels/constrain.cpp) and the register program's callable
-// transforms (runtime/src/program_transform.cpp, which islands and the
-// interpreter run) both call these functions, so a transform gives the same
-// bits on every path.
+// element and with their reverse pass, in one place. The constraint kernels
+// (runtime/kernels/constrain.cpp) and the callable transforms
+// (runtime/src/program_transform.cpp) both call these functions, so a
+// transform gives the same bits on every path.
 //
 // Most of the arithmetic is that of the REV *_constrain overloads. Two
 // things differ from Stan Math, because they are closer to the true value:

@@ -22,8 +22,7 @@
 // yields one Jacobian row without walking its sibling output nodes. After one
 // initial tape reset, only that output and those inputs need clearing between
 // rows; the graph backward later applies the rows in Stan's reverse order.
-#include <stanli/graph.hpp>
-#include <stanli/island.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/packet.hpp>
 #include <stanli/mir_interp.hpp>
 #include <stanli/ode.hpp>
@@ -50,12 +49,12 @@ namespace {
 using stan::math::var;
 
 // Adapter presented to stan-math: evaluates the right-hand side for whatever
-// scalar type the integrator instantiates. The compiled program when there is
-// one, the MIR interpreter when there is not.
+// scalar type the integrator instantiates. The compiled StanLIR program when
+// there is one (callback_runner.hpp), the MIR interpreter when there is not.
 struct MirRhs {
   const OdeSpec* spec;
   EvalState* eval_state = nullptr;
-  mutable RhsWorkspace workspace;
+  mutable CallbackRunner runner{spec->prog};
 
   template <typename T_y, typename T_param>
   std::vector<stan::return_type_t<T_y, T_param>> eval(
@@ -63,21 +62,13 @@ struct MirRhs {
       const std::vector<T_param>& theta, const std::vector<double>& x_r,
       const std::vector<int>& x_i, std::ostream* msgs = nullptr) const {
     using T = stan::return_type_t<T_y, T_param>;
-    if (spec->prog.ok) {
-      // Seed mixed scalar inputs directly into the result-typed register file.
-      // theta.size(), rather than prog.n_th, retains promotion of lowering's
-      // unread no-parameter placeholder in the old tape position.
-      std::vector<T> out;
-      run_rhs<T>(spec->prog, t, y, theta.data(), theta.size(), x_r.data(), out,
-                 workspace.get<T>(), eval_state);
+    if (spec->prog) {
+      std::vector<T> out((size_t)spec->prog->n_outputs());
+      run_callback<T>(runner, t, y, static_cast<const double*>(nullptr),
+                      theta.data(), x_r.data(), out.data());
       return out;
     }
-    // Preserve the interpreter adapter exactly. The modern caller used to
-    // make this state vector before entering MirRhs; doing it here keeps the
-    // fallback's ownership and evaluation path unchanged.
-    std::vector<T_y> state;
-    if (n_y != 0) state.assign(y, y + n_y);
-    return (*this)(t, state, theta, x_r, x_i, msgs);
+    missing_callback_program("ODE function");
   }
 
   template <typename T_y, typename T_param>
@@ -86,20 +77,11 @@ struct MirRhs {
       const std::vector<T_param>& theta, const std::vector<double>& x_r,
       const std::vector<int>& x_i, std::ostream* msgs = nullptr) const {
     using T = stan::return_type_t<T_y, T_param>;
-    if (spec->prog.ok)
-      return eval(t, y.data(), y.size(), theta, x_r, x_i, msgs);
-    return interpret_packed_callback<T>(
-        *spec->funs(), "ODE function", *spec->rhs(),
-        {{T(t)}, std::vector<T>(y.begin(), y.end())}, spec->args, theta.data(),
-        x_r.data());
+    if (spec->prog) return eval(t, y.data(), y.size(), theta, x_r, x_i, msgs);
+    missing_callback_program("ODE function");
   }
 };
 
-// in = {z_init, theta} for fixed times, or {z_init, theta, t0, ts} when
-// modern solve times are runtime operands. Data x_r / x_i and tolerances live
-// in the spec.
-// out = N_ts * S, array-major (time outer, state inner), matching Stan's
-// array[N, S] layout.
 // The modern family's functor convention: an Eigen state in and out, and
 // the variadic arguments after the message stream. It forwards to the
 // same MirRhs, which is where the packed theta/x_r/x_i are split back
@@ -107,7 +89,7 @@ struct MirRhs {
 struct VarRhs {
   const OdeSpec* spec;
   EvalState* eval_state = nullptr;
-  mutable RhsWorkspace workspace;
+  mutable CallbackRunner runner{spec->prog};
 
   template <typename T_y, typename T_param>
   Eigen::Matrix<stan::return_type_t<T_y, T_param>, Eigen::Dynamic, 1>
@@ -116,14 +98,11 @@ struct VarRhs {
              const std::vector<double>& x_r,
              const std::vector<int>& x_i) const {
     using T = stan::return_type_t<T_y, T_param>;
-    if (spec->prog.ok) {
+    if (spec->prog) {
       Eigen::Matrix<T, Eigen::Dynamic, 1> out(
-          (Eigen::Index)spec->prog.out_regs.size());
-      // Write the register outputs directly into Stan Math's required Eigen
-      // return object. The vector-returning MirRhs entry remains the exact
-      // interpreter fallback and compatibility path.
-      run_rhs_into<T>(spec->prog, t, y.data(), theta.data(), theta.size(),
-                      x_r.data(), out.data(), workspace.get<T>(), eval_state);
+          (Eigen::Index)spec->prog->n_outputs());
+      run_callback<T>(runner, t, y.data(), static_cast<const double*>(nullptr),
+                      theta.data(), x_r.data(), out.data());
       return out;
     }
     const std::vector<T> dy = MirRhs{spec, eval_state}.eval(
@@ -147,6 +126,32 @@ long checked_max_steps(const char* function_name, const double* controls,
     stan::math::throw_domain_error(function_name, "max_num_steps", raw,
                                    "is outside the supported step count range");
   return static_cast<long>(raw);
+}
+
+// The Stan function that the model called; its checks and messages use this
+// name.
+const char* direct_rk_function_name(const OdeSpec& spec) {
+  if (spec.legacy) {
+    switch (spec.solver) {
+      case OdeSpec::BDF:
+        return "integrate_ode_bdf";
+      case OdeSpec::ADAMS:
+        return "integrate_ode_adams";
+      default:
+        return "integrate_ode_rk45";
+    }
+  }
+  const bool tol = spec.with_tolerance;
+  switch (spec.solver) {
+    case OdeSpec::BDF:
+      return tol ? "ode_bdf_tol" : "ode_bdf";
+    case OdeSpec::ADAMS:
+      return tol ? "ode_adams_tol" : "ode_adams";
+    case OdeSpec::CKRK:
+      return tol ? "ode_ckrk_tol" : "ode_ckrk";
+    default:
+      return tol ? "ode_rk45_tol" : "ode_rk45";
+  }
 }
 
 // in = {z_init, theta} for fixed times, or {z_init, theta, t0, ts} when
@@ -173,48 +178,35 @@ std::vector<std::vector<stan::return_type_t<T_y0, T_theta, T_t0, T_ts>>> solve(
   // the Eigen convention, so call the same underlying solver implementation
   // with the legacy function name retained for validation and error messages.
   // This changes only container marshalling, not the solver or its defaults.
+  // The ode_* and ode_*_tol wrappers also call *_tol_impl and differ only in
+  // the name that validation and error messages use.
+  const char* name = direct_rk_function_name(s);
   std::vector<Eigen::Matrix<T, Eigen::Dynamic, 1>> res;
-  if (s.legacy) {
-    switch (s.solver) {
-      case OdeSpec::BDF:
-        res = stan::math::ode_bdf_tol_impl("integrate_ode_bdf", f, y0, t0, ts,
-                                           rtol, atol, max_steps, nullptr,
-                                           theta, s.x_r, s.x_i);
-        break;
-      case OdeSpec::ADAMS:
-        res = stan::math::ode_adams_tol_impl("integrate_ode_adams", f, y0, t0,
-                                             ts, rtol, atol, max_steps, nullptr,
-                                             theta, s.x_r, s.x_i);
-        break;
-      default:
-        res = stan::math::ode_rk45_tol_impl("integrate_ode_rk45", f, y0, t0, ts,
-                                            rtol, atol, max_steps, nullptr,
-                                            theta, s.x_r, s.x_i);
-        break;
-    }
-  } else {
-    // Dispatch on the solver the model actually named. Mapping adams onto
-    // bdf (or ckrk onto rk45) agrees to tolerance on an easy system and is
-    // still the wrong integrator for the user who picked one for its
-    // stability, so each gets its own call.
-    switch (s.solver) {
-      case OdeSpec::BDF:
-        res = stan::math::ode_bdf_tol(f, y0, t0, ts, rtol, atol, max_steps,
-                                      nullptr, theta, s.x_r, s.x_i);
-        break;
-      case OdeSpec::ADAMS:
-        res = stan::math::ode_adams_tol(f, y0, t0, ts, rtol, atol, max_steps,
-                                        nullptr, theta, s.x_r, s.x_i);
-        break;
-      case OdeSpec::CKRK:
-        res = stan::math::ode_ckrk_tol(f, y0, t0, ts, rtol, atol, max_steps,
-                                       nullptr, theta, s.x_r, s.x_i);
-        break;
-      default:
-        res = stan::math::ode_rk45_tol(f, y0, t0, ts, rtol, atol, max_steps,
-                                       nullptr, theta, s.x_r, s.x_i);
-        break;
-    }
+  // Dispatch on the solver the model actually named. Mapping adams onto bdf
+  // (or ckrk onto rk45) agrees to tolerance on an easy system and is still
+  // the wrong integrator for the user who picked one for its stability, so
+  // each gets its own call.
+  switch (s.solver) {
+    case OdeSpec::BDF:
+      res =
+          stan::math::ode_bdf_tol_impl(name, f, y0, t0, ts, rtol, atol,
+                                       max_steps, nullptr, theta, s.x_r, s.x_i);
+      break;
+    case OdeSpec::ADAMS:
+      res = stan::math::ode_adams_tol_impl(name, f, y0, t0, ts, rtol, atol,
+                                           max_steps, nullptr, theta, s.x_r,
+                                           s.x_i);
+      break;
+    case OdeSpec::CKRK:
+      res = stan::math::ode_ckrk_tol_impl(name, f, y0, t0, ts, rtol, atol,
+                                          max_steps, nullptr, theta, s.x_r,
+                                          s.x_i);
+      break;
+    default:
+      res = stan::math::ode_rk45_tol_impl(name, f, y0, t0, ts, rtol, atol,
+                                          max_steps, nullptr, theta, s.x_r,
+                                          s.x_i);
+      break;
   }
   std::vector<std::vector<T>> out;
   out.reserve(res.size());
@@ -225,8 +217,8 @@ std::vector<std::vector<stan::return_type_t<T_y0, T_theta, T_t0, T_ts>>> solve(
 // Mutable storage owned by one direct solve and reused by its RK callbacks.
 // OdeSpec stays immutable and can be shared by concurrent solves.
 struct DirectRkWorkspace {
-  std::vector<double> values;
-  std::vector<double> adjoints;
+  CallbackRunner callback;
+  std::vector<double> jacobian;
   std::vector<double> f;
   std::vector<double> J_y;
   std::vector<double> J_theta;
@@ -303,68 +295,61 @@ struct OdeState : KernelState {
 KernelState* make_ode_state(const Op&, const Slot*) { return new OdeState(); }
 
 // Evaluate f, J_y and (when needed) J_theta without constructing a nested
-// autodiff tape. The immutable payload is a clone of the canonical RHS with
-// checkpoint saves for its generated reverse; the exact canonical program
-// remains available to solve() as the oracle.
+// autodiff tape: one forward of the compiled right-hand side, then one
+// reverse sweep per output (callback_runner.hpp). The program is the one
+// the var path runs, accepted for this path by exact_direct_callback.
 class DirectRkDerivative {
  public:
   DirectRkDerivative(const OdeSpec& spec, size_t theta_source,
                      DirectRkWorkspace& workspace,
                      EvalState* eval_state = nullptr)
-      : rhs_(spec.prog),
-        generated_(*spec.direct_rk),
+      : program_(*spec.direct_rk),
         theta_source_(theta_source),
-        workspace_(workspace),
-        eval_state_(eval_state) {}
+        workspace_(workspace) {
+    (void)eval_state;
+    if (!workspace_.callback) workspace_.callback.reset(spec.direct_rk);
+  }
 
   template <bool ThetaAutodiff>
   void evaluate(double t, const double* y, const double* theta,
                 const double* x_r) {
-    workspace_.values.resize((size_t)generated_.n_regs);
-    workspace_.adjoints.resize((size_t)generated_.adj.n_regs);
-    workspace_.f.resize((size_t)rhs_.n_y);
-    workspace_.J_y.resize((size_t)rhs_.n_y * (size_t)rhs_.n_y);
-    if constexpr (ThetaAutodiff) {
-      workspace_.J_theta.resize((size_t)rhs_.n_y * theta_source_);
-      std::fill(workspace_.J_theta.begin(), workspace_.J_theta.end(), 0.0);
+    const ir::CallbackLayout& L = program_.callback;
+    const size_t n_y = (size_t)L.n_y;
+    const size_t n_th = (size_t)L.n_theta;
+    const int64_t n_in = 1 + L.n_y + L.n_yp + L.n_theta + L.n_xr;
+    CallbackRunner& cb = workspace_.callback;
+    cb.in.resize((size_t)n_in);
+    size_t at = 0;
+    cb.in[at++] = t;
+    for (size_t i = 0; i < n_y; ++i) cb.in[at++] = y[i];
+    for (size_t i = 0; i < n_th; ++i) cb.in[at++] = theta[i];
+    for (int64_t i = 0; i < L.n_xr; ++i) cb.in[at++] = x_r[i];
+    workspace_.f.resize(n_y);
+    workspace_.J_y.resize(n_y * n_y);
+    workspace_.jacobian.resize(n_y * (size_t)n_in);
+    cb.jacobian(workspace_.f.data(), workspace_.jacobian.data());
+    for (size_t output = 0; output < n_y; ++output) {
+      const double* row = workspace_.jacobian.data() + output * (size_t)n_in;
+      for (size_t input = 0; input < n_y; ++input)
+        workspace_.J_y[output * n_y + input] = row[1 + input];
     }
-
-    detail::seed_rhs_regs<double>(rhs_, t, y, theta, theta_source_, x_r,
-                                  workspace_.values);
-
-    run_program(static_cast<const Program&>(generated_), workspace_.values,
-                eval_state_);
-    for (size_t i = 0; i < generated_.out_regs.size(); ++i)
-      workspace_.f[i] = workspace_.values[(size_t)generated_.out_regs[i]];
-
-    const AdjProgram& reverse = generated_.adj;
-    for (size_t output = 0; output < generated_.out_regs.size(); ++output) {
-      std::fill(workspace_.adjoints.begin(), workspace_.adjoints.end(), 0.0);
-      const int output_reg = generated_.out_regs[output];
-      workspace_.adjoints[(size_t)reverse.adj_reg[(size_t)output_reg]] = 1.0;
-      run_adjoint(generated_, reverse, workspace_.values.data(),
-                  workspace_.adjoints.data());
-      for (int input = 0; input < rhs_.n_y; ++input) {
-        const int reg = rhs_.y0 + input;
-        workspace_.J_y[output * (size_t)rhs_.n_y + (size_t)input] =
-            workspace_.adjoints[(size_t)reverse.adj_reg[(size_t)reg]];
-      }
-      if constexpr (ThetaAutodiff) {
-        for (int input = 0; input < rhs_.n_th; ++input) {
-          const int reg = rhs_.th0 + input;
-          workspace_.J_theta[output * theta_source_ + (size_t)input] =
-              workspace_.adjoints[(size_t)reverse.adj_reg[(size_t)reg]];
-        }
+    if constexpr (ThetaAutodiff) {
+      // Columns past n_th stay zero: no call writes them.
+      if (workspace_.J_theta.size() != n_y * theta_source_)
+        workspace_.J_theta.assign(n_y * theta_source_, 0.0);
+      for (size_t output = 0; output < n_y; ++output) {
+        const double* row = workspace_.jacobian.data() + output * (size_t)n_in;
+        for (size_t input = 0; input < n_th; ++input)
+          workspace_.J_theta[output * theta_source_ + input] =
+              row[1 + n_y + input];
       }
     }
   }
 
  private:
-  const RhsProgram& rhs_;
-  const IslandProg& generated_;
+  const ir::StanLirProgram& program_;
   size_t theta_source_;
   DirectRkWorkspace& workspace_;
-  EvalState* eval_state_ = nullptr;
 };
 
 // The state layout and arithmetic grouping are the pinned Stan Math coupled
@@ -427,29 +412,6 @@ class DirectRkSystem {
   DirectRkWorkspace& workspace_;
 };
 
-const char* direct_rk_function_name(const OdeSpec& spec) {
-  if (spec.legacy) {
-    switch (spec.solver) {
-      case OdeSpec::BDF:
-        return "integrate_ode_bdf";
-      case OdeSpec::ADAMS:
-        return "integrate_ode_adams";
-      default:
-        return "integrate_ode_rk45";
-    }
-  }
-  switch (spec.solver) {
-    case OdeSpec::BDF:
-      return "ode_bdf_tol";
-    case OdeSpec::ADAMS:
-      return "ode_adams_tol";
-    case OdeSpec::CKRK:
-      return "ode_ckrk_tol";
-    default:
-      return "ode_rk45_tol";
-  }
-}
-
 void validate_direct_rk(const char* function_name, const OdeSpec& spec,
                         const double* y0, size_t states, const double* theta,
                         size_t theta_source, double t0, const double* ts_values,
@@ -477,18 +439,15 @@ void validate_direct_rk(const char* function_name, const OdeSpec& spec,
 template <bool YAutodiff, bool ThetaAutodiff>
 bool direct_rk_shape_ok(const KernelCtx& ctx, const OdeSpec& spec, size_t n_ts,
                         size_t width) {
-  if (ctx.in[0].len <= 0 || ctx.in[1].len < 0 || ctx.out.len < 0 ||
-      spec.prog.n_y < 0 || spec.prog.n_th < 0 || spec.prog.n_xr < 0 ||
-      spec.direct_rk->n_regs < 0 || spec.direct_rk->adj.n_regs < 0)
+  if (ctx.in[0].len <= 0 || ctx.in[1].len < 0 || ctx.out.len < 0 || !spec.prog)
     return false;
+  const ir::CallbackLayout& layout = spec.direct_rk->callback;
   const size_t states = (size_t)ctx.in[0].len;
   const size_t theta_source = (size_t)ctx.in[1].len;
   const size_t max = std::numeric_limits<size_t>::max();
-  if ((size_t)spec.prog.n_y != states ||
-      (size_t)spec.prog.n_th > theta_source ||
-      (size_t)spec.prog.n_xr != spec.x_r.size() ||
-      spec.prog.out_regs.size() != states ||
-      spec.direct_rk->out_regs.size() != states ||
+  if ((size_t)layout.n_y != states || (size_t)layout.n_theta > theta_source ||
+      (size_t)layout.n_xr != spec.x_r.size() ||
+      (size_t)spec.direct_rk->n_outputs() != states ||
       (n_ts != 0 && states > max / n_ts) ||
       (size_t)ctx.out.len != n_ts * states || states > max - theta_source)
     return false;
@@ -608,16 +567,11 @@ struct DirectCvodesCallbacks {
   static int cv_rhs(realtype t, N_Vector y, N_Vector ydot, void* user_data) {
     auto* self = static_cast<DirectCvodesUserData*>(user_data);
     try {
-      const RhsProgram& rhs = self->spec->prog;
       DirectRkWorkspace& ws = *self->workspace;
-      ws.values.resize(static_cast<size_t>(rhs.n_regs));
-      detail::seed_rhs_regs<double>(rhs, t, NV_DATA_S(y), self->theta,
-                                    self->theta_source, self->x_r, ws.values);
-      run_program(static_cast<const Program&>(rhs), ws.values,
-                  self->eval_state);
-      double* out = NV_DATA_S(ydot);
-      for (size_t i = 0; i < self->states; ++i)
-        out[i] = ws.values[static_cast<size_t>(rhs.out_regs[i])];
+      if (!ws.callback) ws.callback.reset(self->spec->direct_rk);
+      run_callback<double>(ws.callback, t, NV_DATA_S(y),
+                           static_cast<const double*>(nullptr), self->theta,
+                           self->x_r, NV_DATA_S(ydot));
       return 0;
     } catch (...) {
       self->saved_exception = std::current_exception();

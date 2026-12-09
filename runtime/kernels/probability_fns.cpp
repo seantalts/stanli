@@ -1,6 +1,6 @@
 // Probability functions with algorithmic reverse-mode implementations in Math.
 #include <stanli/density_registry.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stan/math.hpp>
 

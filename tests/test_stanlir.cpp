@@ -1,0 +1,1962 @@
+// StanLIR: structural reverse AD, the interpreter, cleanup passes and the
+// SLR1 header. Each case checks gradients against an exact reference (a
+// hand-differentiated recurrence or a closed form) and against central
+// finite differences of the plain log density.
+#include "env_helpers.hpp"
+#include "expect.hpp"
+
+#include <stanli/density_layout.hpp>
+#include <stanli/kernel_types.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/stanli_jit.h>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
+
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace stanli;
+using namespace stanli::ir;
+
+namespace {
+
+struct Model {
+  Module m;
+  uint32_t lp = kNone;
+  uint32_t wa = kNone;
+  AdResult ad;
+};
+
+std::unique_ptr<Model> make(const std::function<void(Builder&)>& body,
+                            AdOptions opt = {},
+                            FunctionRole role = FunctionRole::LogProb) {
+  auto M = std::make_unique<Model>();
+  Builder b(M->m);
+  M->lp = b.begin_function(role);
+  body(b);
+  M->ad = build_reverse_ad(M->m, M->lp, opt);
+  return M;
+}
+
+std::unique_ptr<InterpRunner> runner(const Model& M) {
+  return std::make_unique<InterpRunner>(M.m, M.ad, M.lp, M.wa);
+}
+
+std::vector<double> gradient(InterpRunner& r, const std::vector<double>& x,
+                             double* lp = nullptr) {
+  const double v = r.forward(x.data());
+  if (lp) *lp = v;
+  std::vector<double> g(x.size());
+  r.backward(g.data());
+  return g;
+}
+
+std::vector<double> finite_diff(
+    const std::function<double(const std::vector<double>&)>& f,
+    const std::vector<double>& x) {
+  std::vector<double> g(x.size());
+  for (size_t k = 0; k < x.size(); ++k) {
+    const double h = 1e-6 * std::max(1.0, std::fabs(x[k]));
+    std::vector<double> hi = x, lo = x;
+    hi[k] += h;
+    lo[k] -= h;
+    g[k] = (f(hi) - f(lo)) / (2 * h);
+  }
+  return g;
+}
+
+void expect_close(const std::string& what, double got, double want,
+                  double rtol) {
+  if (!(std::fabs(got - want) <= rtol * std::max(1.0, std::fabs(want))))
+    report_mismatch(what, got, want, "not within tolerance");
+}
+
+// Gradient of the Fwd/Bwd pair against finite differences of the plain
+// function.
+void check_fd(const std::string& what, InterpRunner& r,
+              const std::vector<double>& x, double rtol = 1e-6) {
+  const std::vector<double> g = gradient(r, x);
+  const std::vector<double> fd = finite_diff(
+      [&](const std::vector<double>& p) { return r.forward_double(p.data()); },
+      x);
+  for (size_t k = 0; k < x.size(); ++k)
+    expect_close(what + " fd[" + std::to_string(k) + "]", g[k], fd[k], rtol);
+}
+
+template <typename E>
+bool throws(const std::function<void()>& f, const char* contains = nullptr) {
+  try {
+    f();
+  } catch (const E& e) {
+    return !contains ||
+           std::string(e.what()).find(contains) != std::string::npos;
+  } catch (...) {
+    return false;
+  }
+  return false;
+}
+
+KernelSite site_of(KernelFn fwd, KernelFn bwd, int n_in) {
+  KernelSite s;
+  s.forward = fwd;
+  s.backward = bwd;
+  s.n_in = (uint8_t)n_in;
+  return s;
+}
+
+int count_kind(const Module& m, uint32_t region, OpKind kind) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == kind) ++n;
+    for (int r = 0; r < op.n_regions; ++r)
+      n += count_kind(m, op.first_region + (uint32_t)r, kind);
+  }
+  return n;
+}
+
+// The vals slots of the values that a function's ops define.
+void collect_defined(const Module& m, uint32_t region,
+                     std::vector<uint8_t>& mark) {
+  for (ValueId a : m.regions[region].args)
+    for (int64_t k = 0; k < m.type(a).size(); ++k)
+      mark[(size_t)(m.val_offset[a.v] + k)] = 1;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    for (int j = 0; j < op.n_out; ++j) {
+      const ValueId y = m.out(op, j);
+      for (int64_t k = 0; k < m.type(y).size(); ++k)
+        mark[(size_t)(m.val_offset[y.v] + k)] = 1;
+    }
+    for (int r = 0; r < op.n_regions; ++r)
+      collect_defined(m, op.first_region + (uint32_t)r, mark);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. While with 0, 1 and 5 trips; `before` holds a nonlinear active op.
+//
+//   x = theta
+//   while ((y = x + 0.5 sin(x) + 0.3) < c) x = y * w
+//   target += y * y
+
+struct WhileRef {
+  double lp, d_theta, d_w;
+  int64_t trips;
+  std::vector<double> ys;
+};
+
+WhileRef while_reference(double theta, double w, double c, int max_y = 0) {
+  WhileRef r{};
+  double x = theta, dx_t = 1.0, dx_w = 0.0;
+  for (;;) {
+    const double y = x + 0.5 * std::sin(x) + 0.3;
+    const double s = 1.0 + 0.5 * std::cos(x);
+    const double dy_t = dx_t * s, dy_w = dx_w * s;
+    r.ys.push_back(y);
+    if (!(y < c) || (max_y && (int)r.ys.size() > max_y)) {
+      r.lp = y * y;
+      r.d_theta = 2 * y * dy_t;
+      r.d_w = 2 * y * dy_w;
+      return r;
+    }
+    x = y * w;
+    dx_t = dy_t * w;
+    dx_w = dy_w * w + y;
+    ++r.trips;
+  }
+}
+
+void test_while_trips() {
+  const double theta = 0.2, w = 1.3;
+  const WhileRef seq = while_reference(theta, w, 1e300, 8);
+  for (int trips : {0, 1, 5}) {
+    const double c =
+        trips == 0 ? seq.ys[0] - 0.1
+                   : 0.5 * (seq.ys[(size_t)trips - 1] + seq.ys[(size_t)trips]);
+    auto M = make([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId wv = b.param(Type::scalar());
+      const ValueId cv = b.constant(c);
+      const auto out = b.while_loop(
+          {th},
+          [&](const std::vector<ValueId>& x) {
+            const ValueId y =
+                b.binary(BinaryOp::Add,
+                         b.binary(BinaryOp::Add, x[0],
+                                  b.binary(BinaryOp::Mul, b.constant(0.5),
+                                           b.unary(UnaryOp::Sin, x[0]))),
+                         b.constant(0.3));
+            return std::make_pair(b.cmp(CmpOp::Lt, y, cv),
+                                  std::vector<ValueId>{y});
+          },
+          [&](const std::vector<ValueId>& y) {
+            return std::vector<ValueId>{b.binary(BinaryOp::Mul, y[0], wv)};
+          });
+      b.target_add(b.binary(BinaryOp::Mul, out[0], out[0]));
+    });
+    auto r = runner(*M);
+    const WhileRef ref = while_reference(theta, w, c);
+    const std::string tag = "while " + std::to_string(trips) + " trips";
+    expect_true(tag + " reference trips", ref.trips == trips);
+    double lp = 0;
+    const std::vector<double> g = gradient(*r, {theta, w}, &lp);
+    expect_ulp(tag + " lp", lp, ref.lp, 4);
+    expect_ulp(tag + " d/dtheta", g[0], ref.d_theta, 16);
+    expect_ulp(tag + " d/dw", g[1], ref.d_w, 16);
+    // The trip count went on the trip stack and the sweep consumed it.
+    r->forward(std::vector<double>{theta, w}.data());
+    expect_true(tag + " trip pushed", r->frame().tape.trip_top == 1 &&
+                                          r->frame().tape.trips[0] == trips);
+    std::vector<double> g2(2);
+    r->backward(g2.data());
+    expect_true(tag + " tape consumed",
+                r->frame().tape.trip_top == 0 && r->frame().tape.f64_top == 0);
+    check_fd(tag, *r, {theta, w});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. A multi-sweep callback: one Fwd, three Bwd sweeps with different seeds.
+//
+//   s = [p0, p1]
+//   for i in 0..9: a = s[0]; b = s[1];
+//     s[0] = a + h * p0 * b; s[1] = b - h * p1 * sin(a)
+//   results: s[0], s[1], s[0] * s[1]
+
+struct Dual {
+  double v, d0, d1;
+};
+
+void callback_reference(double p0, double p1, double out[3], double jac[3][2]) {
+  const double h = 0.1;
+  Dual a{p0, 1, 0}, b{p1, 0, 1};
+  for (int i = 0; i < 10; ++i) {
+    const Dual na{a.v + h * p0 * b.v, a.d0 + h * (b.v + p0 * b.d0),
+                  a.d1 + h * p0 * b.d1};
+    const double s = std::sin(a.v), co = std::cos(a.v);
+    const Dual nb{b.v - h * p1 * s, b.d0 - h * p1 * co * a.d0,
+                  b.d1 - h * (s + p1 * co * a.d1)};
+    a = na;
+    b = nb;
+  }
+  out[0] = a.v;
+  out[1] = b.v;
+  out[2] = a.v * b.v;
+  jac[0][0] = a.d0;
+  jac[0][1] = a.d1;
+  jac[1][0] = b.d0;
+  jac[1][1] = b.d1;
+  jac[2][0] = a.d0 * b.v + a.v * b.d0;
+  jac[2][1] = a.d1 * b.v + a.v * b.d1;
+}
+
+void test_multi_sweep_callback() {
+  AdOptions opt;
+  opt.multi_sweep = true;
+  auto M = make(
+      [&](Builder& b) {
+        const ValueId p0 = b.param(Type::scalar());
+        const ValueId p1 = b.param(Type::scalar());
+        const ValueId h = b.constant(0.1);
+        const ValueId zero = b.constant_i32(0), one = b.constant_i32(1);
+        const ValueId s0 = b.concat({p0, p1});
+        const auto s = b.for_loop(
+            b.constant_i32(0), b.constant_i32(9), {s0},
+            [&](ValueId, const std::vector<ValueId>& c) {
+              const ValueId a = b.extract(c[0], {zero});
+              const ValueId bb = b.extract(c[0], {one});
+              const ValueId na = b.binary(
+                  BinaryOp::Add, a,
+                  b.binary(BinaryOp::Mul, b.binary(BinaryOp::Mul, h, p0), bb));
+              const ValueId nb = b.binary(
+                  BinaryOp::Sub, bb,
+                  b.binary(BinaryOp::Mul, b.binary(BinaryOp::Mul, h, p1),
+                           b.unary(UnaryOp::Sin, a)));
+              const ValueId s1 = b.insert(c[0], {zero}, na);
+              return std::vector<ValueId>{b.insert(s1, {one}, nb)};
+            });
+        const ValueId r0 = b.extract(s[0], {zero});
+        const ValueId r1 = b.extract(s[0], {one});
+        b.set_results({r0, r1, b.binary(BinaryOp::Mul, r0, r1)});
+      },
+      opt, FunctionRole::Callback);
+  // The carried state is updated in place: one storage slot per trip.
+  int in_place = 0;
+  for (const ir::Op& op : M->m.ops)
+    if (op.kind == OpKind::Insert &&
+        M->m.val_offset[M->m.in(op, 0).v] == M->m.val_offset[M->m.out(op).v])
+      ++in_place;
+  expect_true("callback inserts run in place", in_place >= 2);
+  auto r = runner(*M);
+  const double p[2] = {0.7, 1.9};
+  double out[3], ref_out[3], jac[3][2];
+  callback_reference(p[0], p[1], ref_out, jac);
+  r->callback_forward(p, out);
+  for (int k = 0; k < 3; ++k)
+    expect_ulp("callback result " + std::to_string(k), out[k], ref_out[k], 8);
+  const std::vector<double> vals_before(r->frame().vals,
+                                        r->frame().vals + r->frame().n_vals);
+  std::vector<uint8_t> bwd_slot((size_t)M->m.n_vals, 0);
+  collect_defined(M->m, M->m.functions[M->ad.bwd_fn].body, bwd_slot);
+  const TapeArena& t = r->frame().tape;
+  const int64_t f64_top = t.f64_top, bit_top = t.bit_top, trip_top = t.trip_top;
+  const double seeds[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+  for (int sweep = 0; sweep < 2; ++sweep)
+    for (int row = 0; row < 3; ++row) {
+      double g[2];
+      r->callback_backward(seeds[row], g);
+      const std::string tag =
+          "sweep " + std::to_string(sweep) + " row " + std::to_string(row);
+      expect_ulp(tag + " d/dp0", g[0], jac[row][0], 64);
+      expect_ulp(tag + " d/dp1", g[1], jac[row][1], 64);
+      expect_true(tag + " tape tops intact", t.f64_top == f64_top &&
+                                                 t.bit_top == bit_top &&
+                                                 t.trip_top == trip_top);
+      bool intact = true;
+      for (size_t k = 0; k < vals_before.size(); ++k)
+        if (!bwd_slot[k])
+          intact &= std::memcmp(&vals_before[k], &r->frame().vals[k],
+                                sizeof(double)) == 0;
+      expect_true(tag + " primal values intact", intact);
+    }
+  // Finite differences of each result.
+  for (int row = 0; row < 3; ++row) {
+    auto f = [&](const std::vector<double>& x) {
+      InterpRunner fresh(M->m, M->ad);
+      double o[3];
+      fresh.callback_forward(x.data(), o);
+      return o[row];
+    };
+    const std::vector<double> fd = finite_diff(f, {p[0], p[1]});
+    expect_close("callback fd row " + std::to_string(row) + " p0", jac[row][0],
+                 fd[0], 1e-6);
+    expect_close("callback fd row " + std::to_string(row) + " p1", jac[row][1],
+                 fd[1], 1e-6);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. A kernel that runs a nested StanLIR log density on its own frame.
+
+struct Nested {
+  std::unique_ptr<Model> model;
+  std::unique_ptr<InterpRunner> run;
+};
+
+Nested* nested_of(const KernelCtx& c) {
+  return const_cast<Nested*>(static_cast<const Nested*>(c.udata));
+}
+
+void nested_forward(KernelCtx& c) {
+  c.out.data[0] = nested_of(c)->run->forward(c.in[0].data);
+}
+
+void nested_backward(KernelCtx& c) {
+  Nested* n = nested_of(c);
+  n->run->forward(c.in[0].data);
+  double g = 0;
+  n->run->backward(&g);
+  if (c.in_adj[0].data) c.in_adj[0].data[0] += c.out_adj * g;
+}
+
+void test_reentrant_nested_frame() {
+  auto nested = std::make_shared<Nested>();
+  nested->model = make([](Builder& b) {
+    const ValueId z = b.param(Type::scalar());
+    b.if_else(
+        b.cmp(CmpOp::Lt, z, b.constant(0.0)),
+        [&] {
+          b.reject("z must be nonnegative; found z = ", {z});
+          return std::vector<ValueId>{};
+        },
+        [] { return std::vector<ValueId>{}; });
+    b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                          b.binary(BinaryOp::Mul, z, z)));
+    b.target_add(b.unary(UnaryOp::Log1p, z));
+  });
+  nested->run = runner(*nested->model);
+  auto M = make([&](Builder& b) {
+    KernelSite s = site_of(nested_forward, nested_backward, 1);
+    s.udata = std::shared_ptr<const void>(nested, nested.get());
+    const uint32_t site = b.add_site(s);
+    const ValueId th = b.param(Type::scalar());
+    const auto acc = b.for_loop(
+        b.constant_i32(0), b.constant_i32(2), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId x =
+              b.binary(BinaryOp::Add, th,
+                       b.binary(BinaryOp::Mul, b.cast(CastOp::ToF64, i),
+                                b.constant(0.5)));
+          const ValueId t = b.call_kernel(site, {x}, {Type::scalar()})[0];
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], t)};
+        });
+    b.target_add(acc[0]);
+    b.target_add(b.binary(BinaryOp::Mul, th, th));
+  });
+  auto r = runner(*M);
+  auto expected = [](double th, double* grad) {
+    double lp = th * th, g = 2 * th;
+    for (int i = 0; i < 3; ++i) {
+      const double x = th + 0.5 * i;
+      lp += -0.5 * (x * x) + std::log1p(x);
+      g += -x + 1.0 / (1.0 + x);
+    }
+    *grad = g;
+    return lp;
+  };
+  double want_g = 0;
+  const double want_lp = expected(0.7, &want_g);
+  double lp = 0;
+  std::vector<double> g = gradient(*r, {0.7}, &lp);
+  expect_ulp("nested lp", lp, want_lp, 8);
+  expect_ulp("nested gradient", g[0], want_g, 8);
+  check_fd("nested", *r, {0.7});
+  // The inner rejection surfaces as the outer forward's error, and neither
+  // frame keeps stale state.
+  expect_true("nested rejection propagates",
+              throws<std::domain_error>(
+                  [&] { r->forward(std::vector<double>{-2.0}.data()); },
+                  "z must be nonnegative; found z = -2"));
+  expect_true("outer frame holds no exception", !r->frame().exception);
+  expect_true("inner frame holds no exception",
+              !nested->run->frame().exception);
+  expect_true("no reverse after a rejected forward",
+              throws<std::logic_error>([&] {
+                double gg;
+                r->backward(&gg);
+              }));
+  g = gradient(*r, {0.7}, &lp);
+  expect_ulp("nested lp after rejection", lp, want_lp, 8);
+  expect_ulp("nested gradient after rejection", g[0], want_g, 8);
+  double z = 1.5, gz = 0;
+  const double inner_lp = nested->run->forward(&z);
+  nested->run->backward(&gz);
+  expect_ulp("inner frame alone", inner_lp, -0.5 * (z * z) + std::log1p(z), 4);
+  expect_ulp("inner gradient alone", gz, -z + 1.0 / (1.0 + z), 4);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Errors in the reverse sweep, and rejections inside If, For and While.
+
+void throwing_forward(KernelCtx& c) { c.out.data[0] = 3.0 * c.in[0].data[0]; }
+void throwing_backward(KernelCtx& c) {
+  if (c.in[0].data[0] > 1.0) throw std::domain_error("backward failed here");
+  if (c.in_adj[0].data) c.in_adj[0].data[0] += 3.0 * c.out_adj;
+}
+
+void test_errors() {
+  auto M = make([](Builder& b) {
+    const uint32_t site =
+        b.add_site(site_of(throwing_forward, throwing_backward, 1));
+    const ValueId th = b.param(Type::scalar());
+    const ValueId y = b.call_kernel(site, {th}, {Type::scalar()})[0];
+    b.target_add(b.unary(UnaryOp::Exp, y));
+  });
+  auto r = runner(*M);
+  r->forward(std::vector<double>{2.0}.data());
+  expect_true("backward error rethrown", throws<std::domain_error>(
+                                             [&] {
+                                               double g;
+                                               r->backward(&g);
+                                             },
+                                             "backward failed here"));
+  expect_true("backward error clears the frame", !r->frame().exception);
+  expect_true("no second sweep after a failed one",
+              throws<std::logic_error>([&] {
+                double g;
+                r->backward(&g);
+              }));
+  double lp = 0;
+  const std::vector<double> g = gradient(*r, {0.5}, &lp);
+  expect_ulp("after a failed backward", g[0], 3.0 * std::exp(1.5), 4);
+
+  using Shape = std::function<void(Builder&, ValueId)>;
+  const std::vector<std::pair<const char*, Shape>> shapes = {
+      {"if",
+       [](Builder& b, ValueId th) {
+         b.if_else(
+             b.cmp(CmpOp::Gt, th, b.constant(1.0)),
+             [&] {
+               b.reject("theta too large: ", {th});
+               return std::vector<ValueId>{};
+             },
+             [] { return std::vector<ValueId>{}; });
+         b.target_add(b.binary(BinaryOp::Mul, th, th));
+       }},
+      {"for",
+       [](Builder& b, ValueId th) {
+         const auto acc = b.for_loop(
+             b.constant_i32(0), b.constant_i32(3), {b.constant(0.0)},
+             [&](ValueId i, const std::vector<ValueId>& c) {
+               const ValueId bad = b.binary(
+                   BinaryOp::And, b.cmp(CmpOp::Eq, i, b.constant_i32(2)),
+                   b.cmp(CmpOp::Gt, th, b.constant(1.0)));
+               b.if_else(
+                   bad,
+                   [&] {
+                     b.reject("theta too large: ", {th});
+                     return std::vector<ValueId>{};
+                   },
+                   [] { return std::vector<ValueId>{}; });
+               const ValueId t =
+                   b.binary(BinaryOp::Mul, b.unary(UnaryOp::Exp, th),
+                            b.cast(CastOp::ToF64, i));
+               return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], t)};
+             });
+         b.target_add(acc[0]);
+       }},
+      {"while",
+       [](Builder& b, ValueId th) {
+         const auto x = b.while_loop(
+             {b.constant(1.0)},
+             [&](const std::vector<ValueId>& c) {
+               return std::make_pair(b.cmp(CmpOp::Lt, c[0], b.constant(10.0)),
+                                     std::vector<ValueId>{c[0]});
+             },
+             [&](const std::vector<ValueId>& c) {
+               const ValueId nx =
+                   b.binary(BinaryOp::Add,
+                            b.binary(BinaryOp::Mul, c[0], b.constant(2)), th);
+               const ValueId bad = b.binary(
+                   BinaryOp::And, b.cmp(CmpOp::Gt, nx, b.constant(5.0)),
+                   b.cmp(CmpOp::Gt, th, b.constant(1.0)));
+               b.if_else(
+                   bad,
+                   [&] {
+                     b.reject("theta too large: ", {th});
+                     return std::vector<ValueId>{};
+                   },
+                   [] { return std::vector<ValueId>{}; });
+               return std::vector<ValueId>{nx};
+             });
+         b.target_add(b.unary(UnaryOp::Log, x[0]));
+       }},
+  };
+  for (const auto& shape : shapes) {
+    auto S =
+        make([&](Builder& b) { shape.second(b, b.param(Type::scalar())); });
+    auto rr = runner(*S);
+    const std::string tag = std::string("reject in ") + shape.first;
+    gradient(*rr, {0.5});
+    expect_true(tag + " rejects",
+                throws<std::domain_error>(
+                    [&] { rr->forward(std::vector<double>{1.5}.data()); },
+                    "theta too large: 1.5"));
+    expect_true(tag + " refuses a reverse sweep", throws<std::logic_error>([&] {
+                  double gg;
+                  rr->backward(&gg);
+                }));
+    // The next forward starts from an empty tape.
+    rr->forward(std::vector<double>{0.5}.data());
+    auto fresh = runner(*S);
+    fresh->forward(std::vector<double>{0.5}.data());
+    expect_true(tag + " tape reset",
+                rr->frame().tape.f64_top == fresh->frame().tape.f64_top &&
+                    rr->frame().tape.bit_top == fresh->frame().tape.bit_top &&
+                    rr->frame().tape.trip_top == fresh->frame().tape.trip_top);
+    check_fd(tag, *rr, {0.5});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. kStaticVar decides overload laws; kNeedsAdjoint only prunes.
+
+struct SeenAdj {
+  bool called = false;
+  bool in0 = false, in1 = false;
+  uint8_t variant = 0;
+} g_seen_adj;
+
+void pair_forward(KernelCtx& c) {
+  c.out.data[0] = c.in[0].data[0] * c.in[1].data[0];
+}
+void pair_backward(KernelCtx& c) {
+  g_seen_adj.called = true;
+  g_seen_adj.in0 = c.in_adj[0].data != nullptr;
+  g_seen_adj.in1 = c.in_adj[1].data != nullptr;
+  g_seen_adj.variant = c.variant;
+  if (c.in_adj[0].data) c.in_adj[0].data[0] += c.out_adj * c.in[1].data[0];
+  if (c.in_adj[1].data) c.in_adj[1].data[0] += c.out_adj * c.in[0].data[0];
+}
+
+void test_static_var_activity() {
+  ValueId z, fmax_out;
+  uint32_t pow_op = kNone;
+  auto M = make([&](Builder& b) {
+    KernelSite s = site_of(pair_forward, pair_backward, 2);
+    s.variant = 0x2A;
+    const uint32_t site = b.add_site(s);
+    const ValueId th = b.param(Type::scalar());
+    // A model-block local holding data: statically a var.
+    z = b.constant(2.0);
+    b.mark_static_var(z);
+    fmax_out = b.binary(BinaryOp::Fmax, th, z);
+    b.target_add(fmax_out);
+    const ValueId zero = b.constant(0.0);
+    b.mark_static_var(zero);
+    const ValueId p = b.binary(BinaryOp::Pow, zero, th, kPowZeroBaseScalar);
+    pow_op = (uint32_t)b.module().ops.size() - 1;
+    b.target_add(p);
+    b.target_add(b.call_kernel(site, {th, z}, {Type::scalar()})[0]);
+  });
+  const Module& m = M->m;
+  expect_true("z keeps kStaticVar", m.type(z).has(kStaticVar));
+  expect_true("z needs no adjoint", !m.type(z).has(kNeedsAdjoint));
+  uint8_t fmax_law = 0xFF;
+  for (const ir::Op& op : m.ops)
+    if (op.kind == OpKind::Binary && op.sub == (uint16_t)BinaryOp::Fmax)
+      fmax_law = op.law;
+  expect_true("fmax keeps its var,var law", fmax_law == 3);
+  expect_true("pow keeps its law", m.ops[pow_op].law == kPowZeroBaseScalar);
+  auto r = runner(*M);
+  double lp = 0;
+  // At the tie, fmax(var, var) routes to b (z): theta gets nothing from it.
+  // pow(0, theta) with theta = 2: the zero base adds 0. The kernel: z.
+  const std::vector<double> g = gradient(*r, {2.0}, &lp);
+  expect_eq("fmax tie routes to the static var", g[0], 2.0);
+  expect_true("kernel backward called", g_seen_adj.called);
+  expect_true("active input has an adjoint", g_seen_adj.in0);
+  expect_true("inactive input gets in_adj null", !g_seen_adj.in1);
+  expect_true("variant reaches the kernel", g_seen_adj.variant == 0x2A);
+  // Away from the tie theta wins.
+  const std::vector<double> g3 = gradient(*r, {3.0}, &lp);
+  expect_eq("fmax away from the tie", g3[0], 1.0 + 2.0);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Select routes the adjoint to the taken arm: the untaken arm gets zero,
+// even from an infinite seed (a mask times inf would be NaN). The sign of
+// a zero adjoint is not part of the contract.
+
+// expm1's rule reads x where y <= -0.5 (exp(x) there, y + 1 elsewhere), so
+// the reverse sweep needs each iteration's x, not only its y.
+void test_expm1_pullback_reads_x() {
+  auto M = make([&](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const auto c = b.for_loop(
+        b.constant_i32(0), b.constant_i32(2), {th},  // three trips
+        [&](ValueId, const std::vector<ValueId>& c) {
+          return std::vector<ValueId>{b.binary(
+              BinaryOp::Sub, b.unary(UnaryOp::Expm1, c[0]), b.constant(1.0))};
+        });
+    b.target_add(c[0]);
+  });
+  auto r = runner(*M);
+  double x = -2.0, want_g = 1.0;
+  for (int i = 0; i < 3; ++i) {
+    want_g *= std::exp(x);
+    x = std::expm1(x) - 1.0;
+  }
+  double lp = 0;
+  std::vector<double> g = gradient(*r, {-2.0}, &lp);
+  expect_ulp("expm1 chain lp", lp, x, 0);
+  expect_ulp("expm1 chain gradient", g[0], want_g, 4);
+  check_fd("expm1 chain", *r, {-2.0});
+}
+
+// Multiply-add contraction (contract_fma) on a loop-carried value, in all
+// three forms:
+//   y = th; three trips of { y = y*a + d; y = y - a*d; y = a*y - d }
+//   target += y
+// The plain and Fwd functions fuse the same three pairs, so a values-only
+// forward gives the gradient's bits. STANLI_STRICT=1 fuses none.
+void test_fma_contraction() {
+  const auto build = [] {
+    return make([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId a = b.param(Type::scalar());
+      const ValueId d = b.param(Type::scalar());
+      const auto y = b.for_loop(
+          b.constant_i32(0), b.constant_i32(2), {th},  // three trips
+          [&](ValueId, const std::vector<ValueId>& c) {
+            ValueId v =
+                b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, c[0], a), d);
+            v = b.binary(BinaryOp::Sub, v, b.binary(BinaryOp::Mul, a, d));
+            v = b.binary(BinaryOp::Sub, b.binary(BinaryOp::Mul, a, v), d);
+            return std::vector<ValueId>{v};
+          });
+      b.target_add(y[0]);
+    });
+  };
+  const auto fmas = [](const Model& M, uint32_t fn) {
+    return count_kind(M.m, M.m.functions[fn].body, OpKind::Ternary);
+  };
+  const std::vector<double> x = {0.7, 1.0 + std::ldexp(1.0, -30), -0.4};
+  // The reference, fused as the interpreter fuses, with forward-mode
+  // derivatives in (th, a, d).
+  const auto reference = [&](bool fuse, double* g) {
+    const auto mad = [&](double p, double q, double r) {
+      return fuse ? std::fma(p, q, r) : p * q + r;
+    };
+    const double a = x[1], d = x[2];
+    double y = x[0], dy[3] = {1, 0, 0};
+    for (int i = 0; i < 3; ++i) {
+      const double y1 = mad(y, a, d);
+      const double d1[3] = {dy[0] * a, dy[1] * a + y, dy[2] * a + 1};
+      const double y2 = mad(-a, d, y1);
+      const double d2[3] = {d1[0], d1[1] - d, d1[2] - a};
+      y = mad(a, y2, -d);
+      dy[0] = a * d2[0];
+      dy[1] = a * d2[1] + y2;
+      dy[2] = a * d2[2] - 1;
+    }
+    for (int k = 0; k < 3; ++k) g[k] = dy[k];
+    return y;
+  };
+#if defined(__aarch64__) || defined(__FMA__)
+  const bool fuse = true;
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+  __builtin_cpu_init();
+  const bool fuse =
+      __builtin_cpu_supports("fma") && __builtin_cpu_supports("avx");
+#else
+  const bool fuse = false;
+#endif
+  for (bool strict : {false, true}) {
+    if (strict)
+      test_setenv("STANLI_STRICT", "1");
+    else
+      test_unsetenv("STANLI_STRICT");
+    const auto M = build();
+    const std::string at = strict ? "strict fma " : "fma ";
+    const int want = strict ? 0 : 3;
+    expect_eq(at + "plain count", fmas(*M, M->lp), want);
+    expect_eq(at + "Fwd count", fmas(*M, M->ad.fwd_fn), want);
+    auto r = runner(*M);
+    double g_want[3];
+    const double lp_want = reference(fuse && !strict, g_want);
+    double lp = 0;
+    const std::vector<double> g = gradient(*r, x, &lp);
+    expect_ulp(at + "lp", lp, lp_want, 0);
+    expect_ulp(at + "values-only lp", r->forward_double(x.data()), lp, 0);
+    for (int k = 0; k < 3; ++k)
+      expect_close(at + "grad[" + std::to_string(k) + "]", g[k], g_want[k],
+                   1e-13);
+    check_fd(at + "fd", *r, x);
+  }
+  test_unsetenv("STANLI_STRICT");
+}
+
+void test_select_negative_zero() {
+  for (int taken = 0; taken < 2; ++taken) {
+    auto M = make(
+        [&](Builder& b) {
+          const ValueId a = b.param(Type::scalar());
+          const ValueId bb = b.param(Type::scalar());
+          const ValueId c = b.cast(CastOp::ToI1, b.constant((double)taken));
+          b.set_results({b.select(c, a, bb), bb});
+        },
+        {}, FunctionRole::Callback);
+    auto r = runner(*M);
+    const double p[2] = {1.5, -4.0};
+    double out[2], g[2];
+    r->callback_forward(p, out);
+    expect_eq("select value", out[0], taken ? 1.5 : -4.0);
+    const double seeds[2] = {1.0, -0.0};
+    r->callback_backward(seeds, g);
+    if (taken) {
+      expect_eq("taken arm a", g[0], 1.0);
+      expect_true("untaken arm b is zero", g[1] == 0);
+    } else {
+      expect_eq("untaken arm a", g[0], 0.0);
+      expect_eq("taken arm b", g[1], 1.0);
+    }
+    const double inf = std::numeric_limits<double>::infinity();
+    const double inf_seeds[2] = {inf, 0.0};
+    r->callback_forward(p, out);
+    r->callback_backward(inf_seeds, g);
+    expect_true("an infinite seed leaves the untaken arm zero",
+                taken ? g[1] == 0 : g[0] == 0);
+    expect_true("an infinite seed reaches the taken arm",
+                taken ? g[0] == inf : g[1] == inf);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Duplicate-index Insert, the elements it overwrites, and Gather /
+// ScatterAdd with colliding indices.
+
+void test_duplicate_indices() {
+  {
+    // x' = x; x'[[1, 0, 1]] = v; target += [1, 2, 3] . x'
+    auto M = make([](Builder& b) {
+      const ValueId x = b.param(Type::vec(3));
+      const ValueId v = b.param(Type::vec(3));
+      const ValueId xp = b.insert(x, {b.constant_ivec({1, 0, 1})}, v);
+      b.target_add(b.reduce(
+          ReduceOp::Sum,
+          b.binary(BinaryOp::Mul, xp, b.constant_vec({1.0, 2.0, 3.0}))));
+    });
+    auto r = runner(*M);
+    const std::vector<double> p = {0.1, 0.2, 0.3, 1.0, 2.0, 4.0};
+    double lp = 0;
+    const std::vector<double> g = gradient(*r, p, &lp);
+    expect_eq("dup insert lp", lp, 2.0 * 1 + 4.0 * 2 + 0.3 * 3);
+    const double want[6] = {0, 0, 3, 0, 1, 2};
+    for (int k = 0; k < 6; ++k)
+      expect_eq("dup insert grad " + std::to_string(k), g[(size_t)k], want[k]);
+    check_fd("dup insert", *r, p);
+  }
+  {
+    // x = exp(u); target += sum(x); x[[1, 0, 1]] = v; target += w . x
+    // exp's pullback reads x, which the in-place Insert overwrote.
+    ValueId xv, xpv;
+    auto M = make([&](Builder& b) {
+      const ValueId u = b.param(Type::vec(3));
+      const ValueId v = b.param(Type::vec(3));
+      xv = b.unary(UnaryOp::Exp, u);
+      b.target_add(b.reduce(ReduceOp::Sum, xv));
+      xpv = b.insert(xv, {b.constant_ivec({1, 0, 1})}, v);
+      b.target_add(b.reduce(
+          ReduceOp::Sum,
+          b.binary(BinaryOp::Mul, xpv, b.constant_vec({1.0, 2.0, 3.0}))));
+    });
+    expect_true("insert shares storage",
+                M->m.val_offset[xv.v] == M->m.val_offset[xpv.v]);
+    bool saves = false;
+    for (const ir::Op& op : M->m.ops)
+      if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) saves = true;
+    expect_true("insert saves what it overwrites", saves);
+    auto r = runner(*M);
+    const std::vector<double> p = {0.1, -0.2, 0.3, 1.0, 2.0, 4.0};
+    const std::vector<double> g = gradient(*r, p);
+    const double want[6] = {
+        std::exp(0.1), std::exp(-0.2), std::exp(0.3) * 4.0, 0, 1, 2};
+    for (int k = 0; k < 6; ++k)
+      expect_ulp("undo insert grad " + std::to_string(k), g[(size_t)k], want[k],
+                 2);
+    check_fd("undo insert", *r, p);
+  }
+  {
+    // Gather [2, 2, 2]: the reverse adds in descending n, as Stan unwinds
+    // its uses. Ascending order would give 0 instead of 1.
+    auto M = make([](Builder& b) {
+      const ValueId x = b.param(Type::vec(3));
+      const ValueId y = b.gather(x, b.constant_ivec({2, 2, 2}));
+      b.target_add(b.reduce(
+          ReduceOp::Sum,
+          b.binary(BinaryOp::Mul, y, b.constant_vec({1.0, 1e16, -1e16}))));
+    });
+    auto r = runner(*M);
+    const std::vector<double> g = gradient(*r, {0.5, 0.25, 0.125});
+    expect_eq("gather dup descending", g[2], 1.0);
+    expect_eq("gather untouched", g[0], 0.0);
+  }
+  {
+    // ScatterAdd with three colliding indices, and a Gather of four.
+    auto M = make([](Builder& b) {
+      const ValueId base = b.param(Type::vec(3));
+      const ValueId v = b.param(Type::vec(4));
+      const ValueId y = b.scatter_add(base, b.constant_ivec({1, 1, 1, 0}), v);
+      const ValueId sq = b.binary(BinaryOp::Mul, y, y);
+      const ValueId gth = b.gather(sq, b.constant_ivec({1, 1, 1, 2}));
+      b.target_add(b.reduce(ReduceOp::Sum, gth));
+    });
+    auto r = runner(*M);
+    const std::vector<double> p = {0.5, -1.0, 2.0, 0.1, 0.2, 0.3, 0.4};
+    const std::vector<double> g = gradient(*r, p);
+    const double y1 = -1.0 + 0.1 + 0.2 + 0.3, y2 = 2.0;
+    const double want[7] = {0, 6 * y1, 2 * y2, 6 * y1, 6 * y1, 6 * y1, 0};
+    for (int k = 0; k < 7; ++k)
+      expect_ulp("scatter/gather grad " + std::to_string(k), g[(size_t)k],
+                 want[k], 2);
+    check_fd("scatter/gather", *r, p);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Kernel scratch and pullback inside a For loop.
+
+struct ScratchLog {
+  std::vector<const double*> fwd, bwd;
+  bool aligned = true, consistent = true;
+} g_scratch;
+
+void scratch_forward(KernelCtx& c) {
+  const double x = c.in[0].data[0];
+  c.out.data[0] = 1.5 * x * x;
+  c.scratch[0] = 3.0 * x;
+  c.scratch[1] = x;
+  g_scratch.fwd.push_back(c.scratch);
+  g_scratch.aligned &= reinterpret_cast<uintptr_t>(c.scratch) %
+                           (kScratchAlignment * sizeof(double)) ==
+                       0;
+}
+void scratch_backward(KernelCtx& c) {
+  g_scratch.bwd.push_back(c.scratch);
+  g_scratch.aligned &= reinterpret_cast<uintptr_t>(c.scratch) %
+                           (kScratchAlignment * sizeof(double)) ==
+                       0;
+  // The saved input of this trip matches the trip's scratch.
+  g_scratch.consistent &= c.in[0].data[0] == c.scratch[1];
+  if (c.in_adj[0].data) c.in_adj[0].data[0] += c.out_adj * c.scratch[0];
+}
+BackwardPrimalReads scratch_reads(uint8_t) { return BackwardPrimalReads{1, 0}; }
+
+void test_kernel_scratch_in_loop() {
+  auto M = make([](Builder& b) {
+    KernelSite s = site_of(scratch_forward, scratch_backward, 1);
+    s.scratch_len = 3;
+    s.primal_reads = scratch_reads;
+    const uint32_t site = b.add_site(s);
+    const ValueId th = b.param(Type::scalar());
+    const auto acc = b.for_loop(
+        b.constant_i32(0), b.constant_i32(4), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId x =
+              b.binary(BinaryOp::Mul, th,
+                       b.binary(BinaryOp::Add, b.cast(CastOp::ToF64, i),
+                                b.constant(1.0)));
+          const ValueId t = b.call_kernel(site, {x}, {Type::scalar()})[0];
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], t)};
+        });
+    b.target_add(acc[0]);
+  });
+  auto r = runner(*M);
+  // Keep the tape from moving, so pointers compare exactly.
+  r->frame().tape.reserve_f64(4096);
+  g_scratch = ScratchLog{};
+  const double th = 0.8;
+  double lp = 0;
+  const std::vector<double> g = gradient(*r, {th}, &lp);
+  double want_lp = 0, want_g = 0;
+  for (int i = 1; i <= 5; ++i) {
+    want_lp += 1.5 * (th * i) * (th * i);
+    want_g += 3.0 * (th * i) * i;
+  }
+  expect_ulp("scratch loop lp", lp, want_lp, 4);
+  expect_ulp("scratch loop gradient", g[0], want_g, 4);
+  expect_true("scratch aligned", g_scratch.aligned);
+  expect_true("per-trip primal reads", g_scratch.consistent);
+  bool same = g_scratch.fwd.size() == 5 && g_scratch.bwd.size() == 5;
+  for (size_t k = 0; same && k < 5; ++k)
+    same = g_scratch.fwd[k] == g_scratch.bwd[4 - k];
+  expect_true("backward gets each trip's scratch pointer", same);
+  check_fd("scratch loop", *r, {th});
+}
+
+// ---------------------------------------------------------------------------
+// 9. LogProb, LogProbDouble and WriteArray reach kernels distinctly.
+
+struct ModeSeen {
+  bool values_only = false, no_reverse = false, unit = false;
+  const void* rng = nullptr;
+} g_mode;
+
+void mode_forward(KernelCtx& c) {
+  g_mode.values_only = c.eval_state->values_only;
+  g_mode.no_reverse = c.eval_state->no_reverse;
+  g_mode.unit = c.eval_state->unit_reverse_follows;
+  g_mode.rng = c.eval_state->wa_rng;
+  c.out.data[0] = 2.0 * c.in[0].data[0];
+}
+void mode_backward(KernelCtx& c) {
+  if (c.in_adj[0].data) c.in_adj[0].data[0] += 2.0 * c.out_adj;
+}
+
+void test_modes() {
+  auto M = std::make_unique<Model>();
+  Builder b(M->m);
+  const uint32_t site = b.add_site(site_of(mode_forward, mode_backward, 1));
+  M->wa = b.begin_function(FunctionRole::WriteArray);
+  {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId k = b.call_kernel(site, {th}, {Type::scalar()})[0];
+    b.set_results({th, k, b.binary(BinaryOp::Add, k, b.constant(1.0))});
+  }
+  M->lp = b.begin_function(FunctionRole::LogProb);
+  {
+    const ValueId th = b.param(Type::scalar());
+    b.target_add(b.call_kernel(site, {th}, {Type::scalar()})[0]);
+  }
+  M->ad = build_reverse_ad(M->m, M->lp);
+  auto r = runner(*M);
+  const double th = 1.25;
+  double g = 0;
+  r->forward(&th);
+  expect_true("LogProb mode", r->frame().mode == 0 && !g_mode.values_only &&
+                                  !g_mode.no_reverse && g_mode.unit);
+  r->backward(&g);
+  expect_eq("LogProb gradient", g, 2.0);
+  const double lp = r->forward_double(&th);
+  expect_eq("LogProbDouble value", lp, 2.5);
+  expect_true("LogProbDouble mode",
+              r->frame().mode == 1 && g_mode.values_only && g_mode.no_reverse &&
+                  !g_mode.unit && !g_mode.rng);
+  int token = 0;
+  WaRng* rng = reinterpret_cast<WaRng*>(&token);
+  double out[3];
+  r->write_array(&th, out, rng);
+  expect_true("WriteArray mode", r->frame().mode == 2 && g_mode.values_only &&
+                                     g_mode.no_reverse && !g_mode.unit &&
+                                     g_mode.rng == &token);
+  expect_eq("WriteArray column 0", out[0], 1.25);
+  expect_eq("WriteArray column 1", out[1], 2.5);
+  expect_eq("WriteArray column 2", out[2], 3.5);
+  expect_true("forward_double leaves no reverse",
+              throws<std::logic_error>([&] { r->backward(&g); }));
+}
+
+// ---------------------------------------------------------------------------
+// 10. Nested loops: While inside For, If inside While, and a For whose
+// bound the outer loop carries.
+
+void test_nested_loops() {
+  auto M = make([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId ph = b.param(Type::scalar());
+    const auto outer = b.for_loop(
+        b.constant_i32(0), b.constant_i32(2),
+        {b.constant(0.25), b.constant_i32(0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId bound = b.binary(
+              BinaryOp::Add, b.cast(CastOp::ToF64, i), b.constant(1.0));
+          const auto u = b.while_loop(
+              {c[0]},
+              [&](const std::vector<ValueId>& x) {
+                const ValueId u1 = b.binary(
+                    BinaryOp::Add,
+                    b.binary(BinaryOp::Add, x[0], b.constant(0.4)),
+                    b.binary(BinaryOp::Mul, b.constant(0.1),
+                             b.unary(UnaryOp::Sin,
+                                     b.binary(BinaryOp::Mul, x[0], th))));
+                return std::make_pair(b.cmp(CmpOp::Lt, u1, bound),
+                                      std::vector<ValueId>{u1});
+              },
+              [&](const std::vector<ValueId>& y) {
+                const ValueId half =
+                    b.binary(BinaryOp::Sub, bound, b.constant(0.5));
+                return b.if_else(
+                    b.cmp(CmpOp::Gt, y[0], half),
+                    [&] {
+                      return std::vector<ValueId>{
+                          b.binary(BinaryOp::Mul, y[0], b.constant(1.01))};
+                    },
+                    [&] {
+                      return std::vector<ValueId>{b.binary(
+                          BinaryOp::Add, y[0],
+                          b.binary(BinaryOp::Mul, ph, b.constant(0.01)))};
+                    });
+              });
+          // for (j in 0:k) s *= 1 + 0.1 theta, k carried by the outer loop.
+          const auto s = b.for_loop(
+              b.constant_i32(0), c[1], {u[0]},
+              [&](ValueId, const std::vector<ValueId>& sc) {
+                return std::vector<ValueId>{b.binary(
+                    BinaryOp::Mul, sc[0],
+                    b.binary(BinaryOp::Add, b.constant(1.0),
+                             b.binary(BinaryOp::Mul, b.constant(0.1), th)))};
+              });
+          const ValueId s2 =
+              b.binary(BinaryOp::Add, s[0], b.binary(BinaryOp::Mul, ph, th));
+          return std::vector<ValueId>{
+              s2, b.binary(BinaryOp::IAdd, c[1], b.constant_i32(1))};
+        });
+    b.target_add(b.binary(BinaryOp::Mul, outer[0], outer[0]));
+  });
+  auto r = runner(*M);
+  check_fd("nested loops", *r, {0.7, 0.3}, 1e-6);
+  check_fd("nested loops 2", *r, {1.3, -0.2}, 1e-6);
+  // The data-dependent inner For pushes its trip count every outer trip.
+  r->forward(std::vector<double>{0.7, 0.3}.data());
+  expect_true("trip stack used", r->frame().tape.trip_top >= 6);
+}
+
+// ---------------------------------------------------------------------------
+// 12. A While's carried container shares one storage and one adjoint cell
+// across its versions (VersionCoalescer), with n_in != n_out and the
+// forwarded values in another order than the before region's arguments.
+//
+//   v = th0 * [0.5, 1, 1.5, 2]; k = 0
+//   while (k < trips) {                     // before: e = th1 * v[k]
+//     v[k] = sin(v[k]) * th1 + e; k += 1    // after
+//   }
+//   target += sum(v) + e, or sum(v .* v) + e with `square`
+//
+// `insert_before` does the Insert in the before region instead (on the
+// trips that continue); `init_read_after` reads the initial vector after
+// the loop, which must keep it out of the loop's storage; `in_for` runs the
+// While twice inside a For that carries v. With `square` the reverse sweep
+// reads the result's value, which keeps the result out of the class.
+
+uint32_t storage_root_of(const Module& m, uint32_t v) {
+  while (v < m.storage_of.size() && m.storage_of[v] != v) v = m.storage_of[v];
+  return v;
+}
+
+struct WhileVecShape {
+  bool insert_before = false;
+  bool init_read_after = false;
+  bool in_for = false;
+  bool square = false;
+};
+
+double while_vec_reference(const std::vector<double>& th, int trips,
+                           const WhileVecShape& sh) {
+  double v[4] = {0.5 * th[0], 1.0 * th[0], 1.5 * th[0], 2.0 * th[0]};
+  const double v0[4] = {v[0], v[1], v[2], v[3]};
+  double e = 0;
+  for (int outer = 0; outer < (sh.in_for ? 2 : 1); ++outer) {
+    int k = 0;
+    for (;;) {
+      e = th[1] * v[k];
+      const bool go = k < trips;
+      if (sh.insert_before && go) v[k] = std::sin(v[k]) * th[1] + e;
+      if (!go) break;
+      if (!sh.insert_before) v[k] = std::sin(v[k]) * th[1] + e;
+      ++k;
+    }
+  }
+  double lp = 0;
+  for (double x : v) lp += sh.square ? x * x : x;
+  lp += e;
+  if (sh.init_read_after) {
+    double s0 = 0;
+    for (double x : v0) s0 += x;
+    lp += s0 * 0.25;
+  }
+  return lp;
+}
+
+struct WhileVecIds {
+  ValueId init, bvec, avec, yvec, out;
+};
+
+std::unique_ptr<Model> while_vec_model(int trips, const WhileVecShape& sh,
+                                       WhileVecIds* ids) {
+  return make([&](Builder& b) {
+    const ValueId th0 = b.param(Type::scalar());
+    const ValueId th1 = b.param(Type::scalar());
+    const Type vec4 = Type::vec(4);
+    const ValueId v0 = b.binary(BinaryOp::Mul, b.broadcast(th0, vec4),
+                                b.constant_vec({0.5, 1.0, 1.5, 2.0}));
+    ids->init = v0;
+    const ValueId n = b.constant_i32(trips);
+    const auto run_while = [&](ValueId v_in) {
+      return b.while_loop(
+          {b.constant_i32(0), v_in},
+          [&](const std::vector<ValueId>& x) {
+            ids->bvec = x[1];
+            const ValueId e =
+                b.binary(BinaryOp::Mul, th1, b.extract(x[1], {x[0]}));
+            const ValueId go = b.cmp(CmpOp::Lt, x[0], n);
+            ValueId v = x[1];
+            if (sh.insert_before) {
+              const auto r = b.if_else(
+                  go,
+                  [&] {
+                    const ValueId val = b.binary(
+                        BinaryOp::Add,
+                        b.binary(BinaryOp::Mul,
+                                 b.unary(UnaryOp::Sin, b.extract(v, {x[0]})),
+                                 th1),
+                        e);
+                    return std::vector<ValueId>{b.insert(v, {x[0]}, val)};
+                  },
+                  [&] { return std::vector<ValueId>{v}; });
+              v = r[0];
+            }
+            return std::make_pair(go, std::vector<ValueId>{v, x[0], e});
+          },
+          [&](const std::vector<ValueId>& y) {
+            ids->avec = y[0];
+            ValueId v = y[0];
+            if (!sh.insert_before) {
+              const ValueId val = b.binary(
+                  BinaryOp::Add,
+                  b.binary(BinaryOp::Mul,
+                           b.unary(UnaryOp::Sin, b.extract(v, {y[1]})), th1),
+                  y[2]);
+              v = b.insert(v, {y[1]}, val);
+            }
+            ids->yvec = v;
+            return std::vector<ValueId>{
+                b.binary(BinaryOp::IAdd, y[1], b.constant_i32(1)), v};
+          });
+    };
+    std::vector<ValueId> outs;
+    if (sh.in_for) {
+      const auto f = b.for_loop(b.constant_i32(1), b.constant_i32(2),
+                                {v0, b.constant(0.0)},
+                                [&](ValueId, const std::vector<ValueId>& c) {
+                                  const auto w = run_while(c[0]);
+                                  return std::vector<ValueId>{w[0], w[2]};
+                                });
+      outs = {f[0], ValueId{}, f[1]};
+    } else {
+      outs = run_while(v0);
+    }
+    ids->out = outs[0];
+    b.target_add(b.reduce(
+        ReduceOp::Sum,
+        sh.square ? b.binary(BinaryOp::Mul, outs[0], outs[0]) : outs[0]));
+    b.target_add(outs[2]);
+    if (sh.init_read_after)
+      b.target_add(b.binary(BinaryOp::Mul, b.reduce(ReduceOp::Sum, v0),
+                            b.constant(0.25)));
+  });
+}
+
+void test_while_version_coalescing() {
+  const std::vector<WhileVecShape> shapes = {
+      {false, false, false, false}, {true, false, false, false},
+      {false, true, false, false},  {false, false, true, false},
+      {true, false, true, false},   {false, false, false, true}};
+  const std::vector<double> th = {0.7, -0.4};
+  for (const WhileVecShape& sh : shapes)
+    for (int trips : {0, 1, 3}) {
+      const std::string tag =
+          std::string("while coalesce") + (sh.insert_before ? " before" : "") +
+          (sh.init_read_after ? " init-read" : "") +
+          (sh.in_for ? " in-for" : "") + (sh.square ? " square" : "") +
+          " trips " + std::to_string(trips);
+      WhileVecIds ids;
+      auto M = while_vec_model(trips, sh, &ids);
+      const Module& m = M->m;
+      const uint32_t root = storage_root_of(m, ids.bvec.v);
+      expect_true(tag + ": after args share the loop storage",
+                  storage_root_of(m, ids.avec.v) == root);
+      expect_true(tag + ": after yield shares the loop storage",
+                  storage_root_of(m, ids.yvec.v) == root);
+      if (!sh.square)
+        expect_true(tag + ": result shares the loop storage",
+                    storage_root_of(m, ids.out.v) == root);
+      if (sh.init_read_after)
+        expect_true(tag + ": a live initial value keeps its storage",
+                    storage_root_of(m, ids.init.v) != root);
+      else if (!sh.in_for && !sh.square)
+        expect_true(tag + ": a dead initial value shares the storage",
+                    storage_root_of(m, ids.init.v) == root);
+      const Function& fwd = m.functions[M->ad.fwd_fn];
+      const auto cell = [&](ValueId v) {
+        return v.v < fwd.val_to_adj_cell.size() ? fwd.val_to_adj_cell[v.v]
+                                                : kNone;
+      };
+      expect_true(tag + ": one adjoint cell",
+                  cell(ids.bvec) != kNone && cell(ids.avec) == cell(ids.bvec) &&
+                      cell(ids.yvec) == cell(ids.bvec));
+
+      auto r = runner(*M);
+      double lp = 0;
+      const std::vector<double> g = gradient(*r, th, &lp);
+      expect_ulp(tag + " lp", lp, while_vec_reference(th, trips, sh), 8);
+      const std::vector<double> fd = finite_diff(
+          [&](const std::vector<double>& p) {
+            return while_vec_reference(p, trips, sh);
+          },
+          th);
+      for (size_t k = 0; k < th.size(); ++k)
+        expect_close(tag + " fd[" + std::to_string(k) + "]", g[k], fd[k], 1e-6);
+      expect_true(tag + " tape consumed", r->frame().tape.trip_top == 0 &&
+                                              r->frame().tape.f64_top == 0);
+      // Generated code runs the same storage plan to the same bits.
+      if (jit_available()) {
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = M->ad.fwd_fn;
+        e.bwd = M->ad.bwd_fn;
+        auto code = JitRunner::compile(M->m, e, policy, "while_coalesce");
+        expect_true(tag + " compiles", code && code->compiled());
+        if (code && code->compiled()) {
+          auto rj = runner(*M);
+          rj->set_jit(code);
+          double lpj = 0;
+          const std::vector<double> gj = gradient(*rj, th, &lpj);
+          expect_true(tag + " jit lp", lpj == lp);
+          expect_true(tag + " jit gradient", gj == g);
+        }
+      }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. A kernel call whose output's adjoint is the sweep's seed carries
+// KernelSite::unit_seed (build_reverse_ad), and its forward then keeps the
+// gradient for the backward. lkj_corr_cholesky_lpdf(L | eta) with
+// L = [1, 0; r, sqrt(1 - r^2)]:
+//   direct:  target += lkj
+//   chain:   target += lkj + r
+//   loop:    for 3 trips, target += lkj (each trip)
+//   scaled:  target += 2 * lkj          (no mark)
+//   twice:   target += lkj; target += lkj (no mark)
+//   carried: acc = acc + lkj over 3 trips; target += acc (no mark)
+//   one:     target += lkj * 1          (no mark; the replay's reference)
+
+enum class SeedShape { Direct, Chain, Loop, Scaled, Twice, Carried, One };
+
+struct SeedModel {
+  std::unique_ptr<Model> M;
+  uint32_t site = 0;
+  int64_t plain_scratch = 0;
+};
+
+SeedModel unit_seed_model(SeedShape shape) {
+  SeedModel out;
+  out.M = make([&](Builder& b) {
+    KernelSite site;
+    const bool bound = bind_kernel_site(OP_LKJ_CORR_CHOL_LPDF,
+                                        DensityMode{0x3, false, false}.byte(),
+                                        {4, 1}, 1, {2}, nullptr, &site);
+    expect_true("lkj site binds", bound);
+    out.plain_scratch = site.scratch_len;
+    out.site = b.add_site(site);
+    const ValueId r = b.param(Type::scalar());
+    const ValueId eta = b.param(Type::scalar());
+    const auto factor = [&] {
+      const ValueId d =
+          b.unary(UnaryOp::Sqrt, b.binary(BinaryOp::Sub, b.constant(1.0),
+                                          b.binary(BinaryOp::Mul, r, r)));
+      return b.concat({b.constant(1.0), r, b.constant(0.0), d});
+    };
+    // The loop reads one factor, so that a trip saves nothing on the tape
+    // above the kernel's scratch.
+    const ValueId outer_L = shape == SeedShape::Loop ? factor() : ValueId{};
+    const auto lkj = [&] {
+      const ValueId L = outer_L.valid() ? outer_L : factor();
+      return b.call_kernel(out.site, {L, eta}, {Type::scalar()})[0];
+    };
+    switch (shape) {
+      case SeedShape::Direct:
+        b.target_add(lkj());
+        break;
+      case SeedShape::Chain:
+        b.target_add(b.binary(BinaryOp::Add, lkj(), r));
+        break;
+      case SeedShape::Loop:
+        b.for_loop(b.constant_i32(1), b.constant_i32(3), {},
+                   [&](ValueId, const std::vector<ValueId>&) {
+                     b.target_add(lkj());
+                     return std::vector<ValueId>{};
+                   });
+        break;
+      case SeedShape::Scaled:
+        b.target_add(b.binary(BinaryOp::Mul, lkj(), b.constant(2.0)));
+        break;
+      case SeedShape::Twice: {
+        const ValueId t = lkj();
+        b.target_add(t);
+        b.target_add(t);
+        break;
+      }
+      case SeedShape::Carried: {
+        const auto acc = b.for_loop(
+            b.constant_i32(1), b.constant_i32(3), {b.constant(0.0)},
+            [&](ValueId, const std::vector<ValueId>& c) {
+              return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], lkj())};
+            });
+        b.target_add(acc[0]);
+        break;
+      }
+      case SeedShape::One:
+        b.target_add(b.binary(BinaryOp::Mul, lkj(), b.constant(1.0)));
+        break;
+    }
+  });
+  return out;
+}
+
+double lkj_reference(double r, double eta) {
+  // log density of lkj_corr_cholesky for K = 2: the normalizing constant
+  // of LKJ(eta) for K = 2 plus (K - k - 1 + 2 eta - 2) log L[k][k].
+  const double d = std::sqrt(1 - r * r);
+  const double log_c = -std::log(2.0) * (2 * eta - 1) + std::lgamma(2 * eta) -
+                       2 * std::lgamma(eta);
+  return log_c + (2 * eta - 2) * std::log(d);
+}
+
+void test_unit_seed_marking() {
+  const std::vector<double> x = {0.3, 1.7};
+  struct Case {
+    SeedShape shape;
+    const char* name;
+    bool marked;
+    double lkj_terms;  // the lkj terms that the target adds
+    double r_terms;
+  };
+  const Case cases[] = {
+      {SeedShape::Direct, "direct", true, 1, 0},
+      {SeedShape::Chain, "chain", true, 1, 1},
+      {SeedShape::Loop, "loop", true, 3, 0},
+      {SeedShape::Scaled, "scaled", false, 2, 0},
+      {SeedShape::Twice, "twice", false, 2, 0},
+      {SeedShape::Carried, "carried", false, 3, 0},
+      {SeedShape::One, "one", false, 1, 0},
+  };
+  SeedModel ref = unit_seed_model(SeedShape::One);
+  auto rr = runner(*ref.M);
+  const std::vector<double> g_ref = gradient(*rr, x);
+  for (const Case& c : cases) {
+    const std::string tag = std::string("unit seed ") + c.name;
+    SeedModel sm = unit_seed_model(c.shape);
+    const KernelSite& site = sm.M->m.sites[sm.site];
+    expect_true(tag + (c.marked ? " marked" : " not marked"),
+                site.unit_seed == c.marked);
+    expect_true(tag + " scratch", c.marked
+                                      ? site.scratch_len > sm.plain_scratch
+                                      : site.scratch_len == sm.plain_scratch);
+    for (bool native : {false, true}) {
+      if (native && !jit_available()) continue;
+      const std::string t = tag + (native ? " jit" : " interp");
+      auto r = runner(*sm.M);
+      if (native) {
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = sm.M->ad.fwd_fn;
+        e.bwd = sm.M->ad.bwd_fn;
+        auto code = JitRunner::compile(sm.M->m, e, policy, "unit_seed");
+        expect_true(t + " compiles", code && code->compiled());
+        if (!code || !code->compiled()) continue;
+        r->set_jit(code);
+      }
+      const double lp = r->forward(x.data());
+      // The last call's scratch sits at the top of the tape, under its
+      // padding count and, in the loop, the trip's saved output: its first
+      // element says whether the forward kept the gradient.
+      if (c.marked) {
+        const TapeArena& tape = r->frame().tape;
+        const int64_t saved = c.shape == SeedShape::Loop ? 1 : 0;
+        const int64_t at = tape.f64_top - 1 - saved - site.scratch_len;
+        expect_true(t + " forward kept the gradient",
+                    at >= 0 && tape.f64[at] == 1.0);
+      }
+      std::vector<double> g(x.size());
+      r->backward(g.data());
+      expect_true(t + " tape consumed", r->frame().tape.f64_top == 0 &&
+                                            r->frame().tape.trip_top == 0);
+      expect_ulp(t + " lp", lp,
+                 c.lkj_terms * lkj_reference(x[0], x[1]) + c.r_terms * x[0],
+                 64);
+      const std::vector<double> fd = finite_diff(
+          [&](const std::vector<double>& p) {
+            return c.lkj_terms * lkj_reference(p[0], p[1]) + c.r_terms * p[0];
+          },
+          x);
+      for (size_t k = 0; k < x.size(); ++k)
+        expect_close(t + " fd[" + std::to_string(k) + "]", g[k], fd[k], 1e-6);
+      // The kept gradient is the replay's, bit for bit.
+      if (c.shape == SeedShape::Direct)
+        expect_true(t + " same bits as the replay", g == g_ref);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 10b. The summed density pullback runs inline, without a kernel call.
+
+int count_call(const Module& m, uint32_t region, KernelCall sub) {
+  int n = 0;
+  for (uint32_t oi : m.regions[region].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == OpKind::CallKernel && op.sub == (uint16_t)sub) ++n;
+    for (int r = 0; r < op.n_regions; ++r)
+      n += count_call(m, op.first_region + (uint32_t)r, sub);
+  }
+  return n;
+}
+
+ValueId normal_site(Builder& b, const std::vector<ValueId>& ins, uint8_t active,
+                    uint8_t adjoint_mask = 0) {
+  std::vector<int64_t> lens;
+  for (ValueId v : ins) lens.push_back(b.module().type(v).size());
+  KernelSite s;
+  if (!bind_kernel_site(OP_NORMAL_LPDF,
+                        DensityMode{active, false, false}.byte(), lens, 1, {},
+                        nullptr, &s))
+    throw std::logic_error("no normal_lpdf kernel");
+  s.adjoint_mask = adjoint_mask ? adjoint_mask : active;
+  return b.call_kernel(b.add_site(std::move(s)), ins, {Type::scalar()})[0];
+}
+
+void test_density_pullback_inline() {
+  const std::vector<double> yv = {0.3, -1.1, 2.0};
+  const std::vector<double> x = {0.9, -0.4, 1.3, 0.4};  // th[3], ls
+  const double half_log_2pi = 0.5 * std::log(2 * M_PI);
+  // The log density and its gradient, by hand. The fourth term's sigma is
+  // a parameter that its variant marks inactive: the term adds no partial
+  // for it.
+  double want_lp = 0;
+  std::vector<double> want_g(4, 0.0);
+  const double s = std::exp(x[3]);
+  for (int i = 0; i < 3; ++i) {
+    const double z1 = (yv[i] - x[i]) / s;
+    const double z2 = (x[i] - x[3]) / 1.5;
+    want_lp += 2 * (-0.5 * z1 * z1 - x[3] - half_log_2pi);
+    want_lp += -0.5 * z2 * z2 - std::log(1.5) - half_log_2pi;
+    want_g[i] += 2 * z1 / s - z2 / 1.5;
+    want_g[3] += (z1 * z1 - 1) + z2 / 1.5;
+  }
+  want_lp += -std::log(x[3]) - half_log_2pi;
+  want_g[3] += -1 / x[3];
+
+  std::vector<double> g_first;
+  for (bool multi : {false, true}) {
+    AdOptions opt;
+    opt.multi_sweep = multi;
+    auto M = make(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId ls = b.param(Type::scalar());
+          const ValueId y = b.constant_vec(yv);
+          const ValueId sig = b.unary(UnaryOp::Exp, ls);
+          // Data outcome, vector location, scalar scale.
+          b.target_add(normal_site(b, {y, th, sig}, 0x6));
+          // A scalar location broadcast over a vector outcome.
+          b.target_add(normal_site(b, {th, ls, b.constant(1.5)}, 0x3));
+          // One cell behind all three inputs.
+          b.target_add(normal_site(b, {ls, ls, ls}, 0x7));
+          // An input that the variant marks inactive, though the adjoint
+          // mask lets every input through.
+          b.target_add(normal_site(b, {y, th, sig}, 0x2, 0x7));
+        },
+        opt);
+    const std::string tag = multi ? "multi-sweep" : "single sweep";
+    const uint32_t body = M->m.functions[M->ad.bwd_fn].body;
+    const KernelCall want = multi ? KernelCall::DensityBackwardRead
+                                  : KernelCall::DensityBackwardPop;
+    expect_eq(tag + " inline pullbacks", (double)count_call(M->m, body, want),
+              4.0);
+    expect_eq(tag + " no backward kernel calls",
+              (double)(count_call(M->m, body, KernelCall::BackwardPop) +
+                       count_call(M->m, body, KernelCall::BackwardRead)),
+              0.0);
+    for (bool native : {false, true}) {
+      if (native && !jit_available()) continue;
+      const std::string t = tag + (native ? " jit" : " interp");
+      auto r = runner(*M);
+      if (native) {
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = M->ad.fwd_fn;
+        e.bwd = M->ad.bwd_fn;
+        auto code = JitRunner::compile(M->m, e, policy, "density_pullback");
+        expect_true(t + " compiles", code && code->compiled());
+        if (!code || !code->compiled()) continue;
+        r->set_jit(code);
+      }
+      double lp = 0;
+      const std::vector<double> g = gradient(*r, x, &lp);
+      // A multi-sweep backward reads the tape and leaves it for the next
+      // sweep.
+      expect_true(t + " tape", (r->frame().tape.f64_top == 0) != multi);
+      expect_ulp(t + " lp", lp, want_lp, 64);
+      for (size_t k = 0; k < x.size(); ++k)
+        expect_close(t + " g[" + std::to_string(k) + "]", g[k], want_g[k],
+                     1e-13);
+      // Both sweeps and both engines add the same products in the same
+      // order.
+      if (g_first.empty())
+        g_first = g;
+      else
+        expect_true(t + " same bits", g == g_first);
+    }
+  }
+}
+
+// The JIT adds a long density pullback two lanes at a time: the gradient
+// must keep the interpreter's bits, for odd lengths too.
+void test_density_pullback_long() {
+  for (int n : {17, 37}) {
+    std::vector<double> yv, x;
+    for (int i = 0; i < n; ++i) yv.push_back(std::sin(0.7 * i) * 2.0);
+    for (int i = 0; i < n; ++i) x.push_back(std::cos(0.3 * i) - 0.2);
+    x.push_back(0.35);  // log sigma
+    for (bool multi : {false, true}) {
+      AdOptions opt;
+      opt.multi_sweep = multi;
+      auto M = make(
+          [&](Builder& b) {
+            const ValueId th = b.param(Type::vec(n));
+            const ValueId ls = b.param(Type::scalar());
+            const ValueId y = b.constant_vec(yv);
+            const ValueId sig = b.unary(UnaryOp::Exp, ls);
+            b.target_add(normal_site(b, {y, th, sig}, 0x6));
+            b.target_add(normal_site(b, {th, y, sig}, 0x5));
+          },
+          opt);
+      const std::string tag =
+          "n=" + std::to_string(n) + (multi ? " multi-sweep" : " single sweep");
+      auto r = runner(*M);
+      double lp_interp = 0;
+      const std::vector<double> g_interp = gradient(*r, x, &lp_interp);
+      check_fd("density pullback " + tag, *r, x);
+      if (!jit_available()) continue;
+      JitPolicy policy;
+      policy.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = M->ad.fwd_fn;
+      e.bwd = M->ad.bwd_fn;
+      auto code = JitRunner::compile(M->m, e, policy, "density_pullback_long");
+      expect_true(tag + " compiles", code && code->compiled());
+      if (!code || !code->compiled()) continue;
+      auto rj = runner(*M);
+      rj->set_jit(code);
+      double lp_jit = 0;
+      const std::vector<double> g_jit = gradient(*rj, x, &lp_jit);
+      expect_true(tag + " jit lp same bits", lp_jit == lp_interp);
+      expect_true(tag + " jit gradient same bits", g_jit == g_interp);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Integer division and modulus never trap.
+
+void test_int_guards() {
+  auto M = make([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId a = b.cast(CastOp::ToI32, b.data(Type::scalar(), 0));
+    const ValueId d = b.cast(CastOp::ToI32, b.data(Type::scalar(), 1));
+    const ValueId q = b.binary(BinaryOp::IDiv, a, d);
+    const ValueId rem = b.binary(BinaryOp::IMod, a, d);
+    b.target_add(b.binary(BinaryOp::Add, th, b.cast(CastOp::ToF64, q)));
+    b.target_add(b.cast(CastOp::ToF64, rem));
+  });
+  auto r = runner(*M);
+  const double th = 0.5;
+  std::vector<double> data = {7, 2};
+  r->set_data(data.data());
+  expect_eq("7 / 2 + 7 % 2", r->forward_double(&th), 0.5 + 3 + 1);
+  data = {-7, 2};
+  expect_eq("-7 / 2 + -7 % 2", r->forward_double(&th), 0.5 - 3 - 1);
+  data = {7, 0};
+  expect_true("division by zero",
+              throws<std::domain_error>([&] { r->forward_double(&th); }));
+  data = {(double)INT_MIN, -1};
+  expect_eq("INT_MIN / -1 wraps", r->forward_double(&th),
+            0.5 + (double)INT_MIN + 0);
+  data = {std::numeric_limits<double>::quiet_NaN(), 1};
+  expect_true("NaN to int",
+              throws<std::domain_error>([&] { r->forward_double(&th); }));
+  data = {3e9, 1};
+  expect_true("out of int range",
+              throws<std::domain_error>([&] { r->forward_double(&th); }));
+  // The C callout stores the same error and reports it.
+  IrFrame f;
+  auto div_zero = reinterpret_cast<stanli_jit_div_zero_fn>(
+      const_cast<void*>(stanli_jit_default_fns()[STANLI_JIT_FN_DIV_ZERO]));
+  expect_true("div-zero callout status",
+              div_zero(reinterpret_cast<stanli_jit_frame*>(&f)) == 1);
+  expect_true("div-zero callout error", throws<std::domain_error>([&] {
+                if (f.exception) std::rethrow_exception(f.exception);
+              }));
+  IrFrame f2;
+  auto index_err = reinterpret_cast<stanli_jit_index_err_fn>(
+      const_cast<void*>(stanli_jit_default_fns()[STANLI_JIT_FN_INDEX_ERR]));
+  expect_true("index callout status",
+              index_err(reinterpret_cast<stanli_jit_frame*>(&f2), 5, 3) == 1);
+  expect_true("index callout error", throws<std::out_of_range>([&] {
+                if (f2.exception) std::rethrow_exception(f2.exception);
+              }));
+}
+
+// The runner fills the slots of a Const and of an Arg of the module's own
+// data once, and the interpreter skips their ops; other data that
+// set_data binds is copied on every run, even when it changes in place,
+// and the module's data is filled again when it comes back.
+void test_filled_values() {
+  auto M = make([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId x = b.data(Type::vec(3), 0);
+    const ValueId p = b.binary(BinaryOp::Mul, x, b.constant_vec({1, 2, 4}));
+    b.target_add(b.binary(BinaryOp::Mul, th, b.reduce(ReduceOp::Sum, p)));
+  });
+  M->m.data_pool = {1, 10, 100};
+  auto r = runner(*M);
+  const double th = 1.0;
+  expect_eq("module data", r->forward_double(&th), 421.0);
+  expect_eq("module data again", r->forward_double(&th), 421.0);
+  double lp = 0.0;
+  const std::vector<double> g = gradient(*r, {th}, &lp);
+  expect_eq("gradient lp", lp, 421.0);
+  expect_eq("gradient", g[0], 421.0);
+  std::vector<double> other = {2, 0, 0};
+  r->set_data(other.data());
+  expect_eq("other data", r->forward_double(&th), 2.0);
+  other[0] = 3;
+  expect_eq("other data changed in place", r->forward_double(&th), 3.0);
+  r->set_data(M->m.data_pool.data());
+  expect_eq("module data bound again", r->forward_double(&th), 421.0);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Cleanup passes and the SLR1 header.
+
+uint32_t read_u32(const std::vector<uint8_t>& b, size_t at) {
+  return (uint32_t)b[at] | (uint32_t)b[at + 1] << 8 |
+         (uint32_t)b[at + 2] << 16 | (uint32_t)b[at + 3] << 24;
+}
+
+void test_cleanup_and_slr1() {
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId th = b.param(Type::scalar());
+  const ValueId v = b.param(Type::vec(3));
+  b.unary(UnaryOp::Exp, th);                     // dead and pure
+  b.binary(BinaryOp::Mul, th, b.constant(0.0));  // dead x*0
+  b.extract(v, {b.constant_i32(1)});             // dead, may throw
+  const ValueId c = b.copy(th);
+  const ValueId y = b.binary(BinaryOp::Sub, c, c);  // x - x stays
+  b.print("theta = ", {c});
+  b.target_add(b.binary(BinaryOp::Add, y, b.unary(UnaryOp::Log, c)));
+  const uint32_t body = m.functions[fn].body;
+  run_cleanup_passes(m, fn);
+  expect_true("dead pure exp removed", count_kind(m, body, OpKind::Unary) == 1);
+  expect_true("dead x * 0 removed, live x - x kept",
+              count_kind(m, body, OpKind::Binary) == 2);
+  expect_true("may-throw extract kept",
+              count_kind(m, body, OpKind::Extract) == 1);
+  expect_true("print kept", count_kind(m, body, OpKind::Print) == 1);
+  expect_true("copy propagated", count_kind(m, body, OpKind::Copy) == 0);
+  bool sub_kept = false;
+  for (uint32_t oi : m.regions[body].ops) {
+    const ir::Op& op = m.ops[oi];
+    if (op.kind == OpKind::Binary && op.sub == (uint16_t)BinaryOp::Sub)
+      sub_kept = m.in(op, 0) == th && m.in(op, 1) == th;
+  }
+  expect_true("x - x not folded", sub_kept);
+  const AdResult ad = build_reverse_ad(m, fn);
+  InterpRunner r(m, ad, fn);
+  std::string printed;
+  r.set_print_sink(&printed);
+  const double p[4] = {2.0, 1, 2, 3};
+  double g[4];
+  r.forward(p);
+  r.backward(g);
+  expect_eq("cleanup gradient", g[0], 0.5);
+  expect_true("printed", printed == "theta = 2\n");
+
+  const std::vector<uint8_t> slr = serialize_slr1(m, ad.fwd_fn, ad.bwd_fn);
+  expect_true("SLR1 magic", read_u32(slr, 0) == STANLI_SLR1_MAGIC &&
+                                std::memcmp(slr.data(), "SLR1", 4) == 0);
+  expect_true("SLR1 version", read_u32(slr, 4) == STANLI_SLR1_VERSION);
+  expect_true("SLR1 abi", read_u32(slr, 8) == STANLI_JIT_ABI_VERSION);
+  expect_true("SLR1 entries", read_u32(slr, 12) == STANLI_JIT_ENTRY_COUNT &&
+                                  read_u32(slr, 16) == ad.fwd_fn &&
+                                  read_u32(slr, 20) == ad.bwd_fn &&
+                                  read_u32(slr, 24) == kNone &&
+                                  read_u32(slr, 28) == kNone);
+  const stanli_jit_frame_offsets off = make_frame_offsets();
+  const uint32_t n_words = read_u32(slr, 32);
+  expect_true("SLR1 offsets size",
+              n_words * 4 == sizeof(stanli_jit_frame_offsets));
+  uint32_t words[sizeof(off) / 4];
+  std::memcpy(words, &off, sizeof off);
+  bool same = true;
+  for (uint32_t k = 0; k < n_words && k < sizeof(off) / 4; ++k)
+    same &= read_u32(slr, 36 + 4 * k) == words[k];
+  expect_true("SLR1 offsets round-trip", same);
+  expect_true("SLR1 type count",
+              read_u32(slr, 36 + 4 * n_words) == m.types.size());
+  expect_true("SLR1 deterministic",
+              serialize_slr1(m, ad.fwd_fn, ad.bwd_fn) == slr);
+  // The offsets address the real fields.
+  IrFrame f;
+  f.lp = 12.5;
+  f.tape.f64_top = 77;
+  f.multi_sweep = true;
+  const char* base = reinterpret_cast<const char*>(&f);
+  double lp;
+  int64_t top;
+  std::memcpy(&lp, base + off.lp, sizeof lp);
+  std::memcpy(&top, base + off.tape_f64_top, sizeof top);
+  expect_true("frame offsets address fields",
+              lp == 12.5 && top == 77 && base[off.multi_sweep] == 1 &&
+                  off.frame_size == sizeof(IrFrame) &&
+                  off.ctx_size == sizeof(KernelCtx) &&
+                  off.scratch_alignment == kScratchAlignment);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// 12. ordered_logistic_glm's single-pass path, whose forward cannot see
+// which inputs receive an adjoint: X's partials come from the per-row
+// location derivatives that the scratch keeps. The loop changes beta on
+// every trip, so each backward must read its own trip's beta.
+
+struct OlglmCase {
+  int rows, cols, n_cuts;
+  bool scalar_y, x_active;
+};
+
+// The log density of three trips (beta scaled by 1, 2, 3) and its gradient
+// in x = (X, beta, cuts), by hand in long double.
+double olglm_reference(const OlglmCase& c, const std::vector<int>& y,
+                       const std::vector<double>& x, std::vector<double>& g) {
+  const int R = c.rows, P = c.cols, K = c.n_cuts;
+  const double* X = x.data();
+  const double* beta = X + (size_t)R * P;
+  const double* cut = beta + P;
+  g.assign(x.size(), 0.0);
+  std::vector<long double> gl(x.size(), 0.0L);
+  long double lp = 0;
+  auto sig = [](long double t) { return 1.0L / (1.0L + std::exp(-t)); };
+  for (int trip = 1; trip <= 3; ++trip) {
+    for (int i = 0; i < R; ++i) {
+      long double eta = 0;
+      for (int j = 0; j < P; ++j)
+        eta += (long double)X[(size_t)j * R + i] * (trip * beta[j]);
+      const int k = c.scalar_y ? y[0] : y[(size_t)i];
+      long double d_eta = 0;
+      if (k == 1) {
+        const long double a = sig(eta - cut[0]);
+        lp += std::log(1.0L - a);
+        d_eta = -a;
+        gl[(size_t)R * P + P] += a;
+      } else if (k == K + 1) {
+        const long double b = sig(eta - cut[K - 1]);
+        lp += std::log(b);
+        d_eta = 1.0L - b;
+        gl[(size_t)R * P + P + K - 1] -= 1.0L - b;
+      } else {
+        const long double a = sig(eta - cut[k - 2]), b = sig(eta - cut[k - 1]);
+        lp += std::log(a - b);
+        d_eta = (a * (1 - a) - b * (1 - b)) / (a - b);
+        gl[(size_t)R * P + P + k - 2] -= a * (1 - a) / (a - b);
+        gl[(size_t)R * P + P + k - 1] += b * (1 - b) / (a - b);
+      }
+      for (int j = 0; j < P; ++j) {
+        gl[(size_t)j * R + i] += d_eta * trip * beta[j];
+        gl[(size_t)R * P + j] += d_eta * trip * X[(size_t)j * R + i];
+      }
+    }
+  }
+  for (size_t k = 0; k < x.size(); ++k) g[k] = (double)gl[k];
+  return (double)lp;
+}
+
+void test_ordered_logistic_glm_location_scratch() {
+  const OlglmCase cases[] = {{7, 2, 3, false, true},
+                             {7, 2, 3, false, false},
+                             {5, 3, 1, true, true},
+                             {1100, 2, 2, false, true}};
+  for (const OlglmCase& c : cases) {
+    const int R = c.rows, P = c.cols, K = c.n_cuts;
+    const std::string tag = "olglm rows=" + std::to_string(R) +
+                            (c.scalar_y ? " scalar_y" : "") +
+                            (c.x_active ? " X active" : " X data");
+    std::vector<int> y((size_t)(c.scalar_y ? 1 : R));
+    for (size_t i = 0; i < y.size(); ++i) y[i] = 1 + (int)((i * 7) % (K + 1));
+    if (c.scalar_y) y[0] = K;  // an interior class when K > 1
+    std::vector<int32_t> idata(y.begin(), y.end());
+    std::vector<int> layout;
+    append_glm_layout(layout, R, P, c.scalar_y ? kGlmScalarFirstOutcome : 0);
+    idata.insert(idata.end(), layout.begin(), layout.end());
+    std::vector<double> x;
+    for (int j = 0; j < P; ++j)
+      for (int i = 0; i < R; ++i) x.push_back(std::sin(0.37 * i + 1.3 * j));
+    for (int j = 0; j < P; ++j) x.push_back(0.3 - 0.2 * j);
+    for (int k = 0; k < K; ++k) x.push_back(-0.9 + 0.7 * k);
+    const std::vector<double> Xd(x.begin(), x.begin() + (size_t)R * P);
+
+    auto M = make([&](Builder& b) {
+      const ValueId X =
+          c.x_active ? b.param(Type::vec((int64_t)R * P)) : b.constant_vec(Xd);
+      if (!c.x_active) (void)b.param(Type::vec((int64_t)R * P));
+      const ValueId beta = b.param(Type::vec(P));
+      const ValueId cuts = b.param(Type::vec(K));
+      KernelSite s;
+      if (!bind_kernel_site(OP_ORDERED_LOGISTIC_GLM_LPMF,
+                            DensityMode::all_active(3).byte(),
+                            {(int64_t)R * P, P, K}, 1, idata, nullptr, &s))
+        throw std::logic_error("no ordered_logistic_glm kernel");
+      s.adjoint_mask = c.x_active ? 0x7 : 0x6;
+      const uint32_t site = b.add_site(std::move(s));
+      const auto acc =
+          b.for_loop(b.constant_i32(1), b.constant_i32(3), {b.constant(0.0)},
+                     [&](ValueId i, const std::vector<ValueId>& carried) {
+                       const ValueId scale =
+                           b.broadcast(b.cast(CastOp::ToF64, i), Type::vec(P));
+                       const ValueId bt = b.binary(BinaryOp::Mul, beta, scale);
+                       const ValueId lp = b.call_kernel(site, {X, bt, cuts},
+                                                        {Type::scalar()})[0];
+                       return std::vector<ValueId>{
+                           b.binary(BinaryOp::Add, carried[0], lp)};
+                     });
+      b.target_add(acc[0]);
+    });
+    std::vector<double> want_g;
+    const double want_lp = olglm_reference(c, y, x, want_g);
+    if (!c.x_active)
+      std::fill(want_g.begin(), want_g.begin() + (ptrdiff_t)R * P, 0.0);
+    std::vector<double> g_first;
+    for (bool native : {false, true}) {
+      if (native && !jit_available()) continue;
+      const std::string t = tag + (native ? " jit" : " interp");
+      auto r = runner(*M);
+      if (native) {
+        JitPolicy policy;
+        policy.mode = JitMode::Force;
+        JitEntries e;
+        e.fwd = M->ad.fwd_fn;
+        e.bwd = M->ad.bwd_fn;
+        auto code = JitRunner::compile(M->m, e, policy, "olglm");
+        expect_true(t + " compiles", code && code->compiled());
+        if (!code || !code->compiled()) continue;
+        r->set_jit(code);
+      }
+      double lp = 0;
+      const std::vector<double> g = gradient(*r, x, &lp);
+      expect_close(t + " lp", lp, want_lp, 1e-13);
+      for (size_t k = 0; k < x.size(); ++k)
+        expect_close(t + " g[" + std::to_string(k) + "]", g[k], want_g[k],
+                     1e-12);
+      if (g_first.empty())
+        g_first = g;
+      else
+        expect_true(t + " same bits", g == g_first);
+    }
+  }
+}
+
+int main() {
+  const std::pair<const char*, void (*)()> cases[] = {
+      {"while_trips", test_while_trips},
+      {"multi_sweep_callback", test_multi_sweep_callback},
+      {"reentrant_nested_frame", test_reentrant_nested_frame},
+      {"errors", test_errors},
+      {"static_var_activity", test_static_var_activity},
+      {"expm1_pullback_reads_x", test_expm1_pullback_reads_x},
+      {"fma_contraction", test_fma_contraction},
+      {"select_negative_zero", test_select_negative_zero},
+      {"duplicate_indices", test_duplicate_indices},
+      {"kernel_scratch_in_loop", test_kernel_scratch_in_loop},
+      {"modes", test_modes},
+      {"nested_loops", test_nested_loops},
+      {"int_guards", test_int_guards},
+      {"filled_values", test_filled_values},
+      {"cleanup_and_slr1", test_cleanup_and_slr1},
+      {"while_version_coalescing", test_while_version_coalescing},
+      {"unit_seed_marking", test_unit_seed_marking},
+      {"density_pullback_inline", test_density_pullback_inline},
+      {"density_pullback_long", test_density_pullback_long},
+      {"ordered_logistic_glm_location_scratch",
+       test_ordered_logistic_glm_location_scratch},
+  };
+  for (const auto& c : cases) {
+    const int before = failures;
+    try {
+      c.second();
+    } catch (const std::exception& e) {
+      ++failures;
+      std::printf("FAIL %s threw: %s\n", c.first, e.what());
+    }
+    std::printf("%s %s\n", failures == before ? "ok" : "FAILED", c.first);
+  }
+  return finish("test_stanlir");
+}

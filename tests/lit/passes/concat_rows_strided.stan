@@ -4,14 +4,8 @@
 // one row-major matrix with strided stores, rather than concatenating
 // column-major columns and transposing the result.
 // STANLI-LIT-DATA: {"N": 8, "Y": [1, 3, 2, 2, 3, 1, 1, 3], "x": [0.5, -1.0, 0.25, 2.0, -0.75, 1.5, 0.0, -2.0]}
-// STANLI-LIT-DUMP: log_prob:reroll
-// STANLI-LIT-CHECK-NOT: CONCAT2
-// STANLI-LIT-CHECK-NOT: TRANSPOSE
-// STANLI-LIT-CHECK: s{{[0-9]+}}[24] = REP_MAT s{{[0-9]+}}[1] idata=[3,8,0]
-// STANLI-LIT-CHECK-NEXT: s{{[0-9]+}}[24] = SET_SLICE_STRIDED_INPLACE s{{[0-9]+}}[24] s{{[0-9]+}}[8] idata=[1,3]
-// STANLI-LIT-CHECK-NEXT: s{{[0-9]+}}[24] = SET_SLICE_STRIDED_INPLACE s{{[0-9]+}}[24] s{{[0-9]+}}[8] idata=[2,3]
-// STANLI-LIT-CHECK-NOT: CONCAT2
-// STANLI-LIT-CHECK-NOT: TRANSPOSE
+// Its checks of the legacy graph engine's pass dumps were removed with
+// that engine; the case now checks the result only.
 data {
   int N;
   array[N] int Y;

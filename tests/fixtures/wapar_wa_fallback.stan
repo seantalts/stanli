@@ -1,6 +1,6 @@
-// write_array cannot be lowered (a density evaluated in a loop whose bound
-// depends on a draw), so it is handed to the interpreter; log_prob lowers
-// cleanly.
+// write_array evaluates a density in a loop whose bound depends on a draw.
+// It once fell back to the MIR interpreter; it now lowers to StanLIR like
+// log_prob, so no part of the model needs the interpreter.
 data { array[2] int<lower=0> counts; }
 parameters { vector[2] mu; }
 model { mu ~ normal(0, 1); }

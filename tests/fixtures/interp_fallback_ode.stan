@@ -1,7 +1,7 @@
 functions {
   vector rhs(real t, vector y, real k) {
-    matrix[1100, 1000] big = rep_matrix(k, 1100, 1000);
-    return -big[1, 1] * y;
+    real w = csr_extract_w([[k]])[1];
+    return -w * y;
   }
 }
 transformed data {

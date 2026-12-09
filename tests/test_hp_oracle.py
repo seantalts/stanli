@@ -6,8 +6,8 @@ exact dense product (mpdense.py), QR and CSR products, wiener_lpdf, the
 algebraic solver, integrate_1d and ODE solves.
 
 Only the gate tests run without mpmath. The dense-product tests need numpy
-and skip without it; the classes that compile a model need deps/stanc3/stanc
-and skip without it."""
+and skip without it. The classes that compile a model need deps/stanc3/stanc,
+which configuring the build requires, and fail without it."""
 
 from __future__ import annotations
 
@@ -312,6 +312,8 @@ class Functions(unittest.TestCase):
         mp.dps = self._dps
 
     def close(self, a, b, tol=None):
+        # The default is computed here: a default argument runs when the class
+        # is defined, which raises NameError when mpmath is missing.
         if tol is None:
             tol = mpf(10) ** -50
         self.assertLess(abs(a - b), tol, (a, b))
@@ -577,7 +579,7 @@ class DenseProduct(unittest.TestCase):
         self.assertEqual(float(D.entry(0, 0)), 0.0)
 
 
-@unittest.skipUnless(HAVE_MP and STANC.exists(), "needs mpmath and deps/stanc3/stanc")
+@unittest.skipUnless(HAVE_MP, "mpmath is not installed")
 class Interpreter(unittest.TestCase):
     """Small models through stanc and the interpreter."""
 
@@ -726,14 +728,12 @@ class ReviewFixes(unittest.TestCase):
             hp_eval.run_model(str(d / "m.stan"), args, {}, str(d), res)
         return res
 
-    @unittest.skipUnless(STANC.exists(), "deps/stanc3/stanc is not built")
     def test_method_flags_do_not_leak_between_points(self):
         res = self._run_model("parameters { real x; } model { x ~ normal(0, 1); }",
                               ["0", "1"], seed_methods={"stale_method"})
         for pt in ("0", "1"):
             self.assertNotIn("method_error", res["points"][pt], pt)
 
-    @unittest.skipUnless(STANC.exists(), "deps/stanc3/stanc is not built")
     def test_method_flags_still_reach_the_points_that_call_the_method(self):
         res = self._run_model("""
 functions { real f(real x, real xc, array[] real th, array[] real xr, array[] int xi) {

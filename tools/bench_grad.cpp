@@ -1,7 +1,7 @@
 // Per-gradient latency at fixed points, or file-to-bound-executor latency
 // with --prep (no warmup; one gradient after the timed preparation).
 #include <stanli/compile.hpp>
-#include <stanli/graph.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/model_adapter.hpp>
 
 #include <stan/math.hpp>
@@ -128,11 +128,8 @@ int benchmark_main(int argc, char** argv) {
   }
   data = stanli::DataMap();
   pt = prep_now();
-  stanli::Executor ex(std::move(cm.graph));
+  stanli::Executor ex(std::move(cm.program));
   const int64_t executor_ns = prep_ns(pt);
-  pt = prep_now();
-  cm.bind(ex);
-  const int64_t bind_ns = prep_ns(pt);
   const auto report_driver = [&](int64_t total_ns, int64_t warm_ns,
                                  int warm_evals) {
     if (!prep_profile) return;
@@ -148,8 +145,6 @@ int benchmark_main(int argc, char** argv) {
                  (long long)compile_ns);
     std::fprintf(stderr, "stanli_prep graph=driver stage=executor ns=%lld\n",
                  (long long)executor_ns);
-    std::fprintf(stderr, "stanli_prep graph=driver stage=bind ns=%lld\n",
-                 (long long)bind_ns);
     if (warm_ns >= 0)
       std::fprintf(stderr,
                    "stanli_prep graph=driver stage=warmup ns=%lld evals=%d\n",
@@ -157,10 +152,6 @@ int benchmark_main(int argc, char** argv) {
     std::fprintf(stderr, "stanli_prep graph=driver stage=total ns=%lld\n",
                  (long long)total_ns);
   };
-  // STANLI_PROFILE=1: per-opcode time/count/element accounting on stderr.
-  // Enabled for the measured loop only, so warmup does not pollute it.
-  const char* prof_env = std::getenv("STANLI_PROFILE");
-  const bool profile = prof_env && prof_env[0] != '0';
   const int64_t n = ex.n_params();
   Eigen::VectorXd q = Eigen::Map<const Eigen::VectorXd>(
       stanli_benchmark::evaluation_point(0, n).data(), n);
@@ -215,11 +206,9 @@ int benchmark_main(int argc, char** argv) {
       stanli_benchmark::window(legacy_one, 200'000'000, 1, true).iterations);
   const int64_t warmup_ns = prep_ns(warmup_start);
   const int64_t driver_ns = prep_ns(driver_start);
-  if (profile) ex.set_profile(true);
   auto t0 = std::chrono::steady_clock::now();
   for (int i = 0; i < N; ++i) legacy_one();
   auto t1 = std::chrono::steady_clock::now();
-  if (profile) std::fprintf(stderr, "%s", ex.profile_report().c_str());
   const double ns =
       std::chrono::duration<double, std::nano>(t1 - t0).count() / N;
   // Forward-only, for splitting a cost between the two sweeps.

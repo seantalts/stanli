@@ -7,7 +7,7 @@ model {
 generated quantities {
   real s = 0;
   if (mu > 0) {
-    matrix[1100, 1000] big = rep_matrix(mu, 1100, 1000);
-    s = big[1, 1];
+    real w = csr_extract_w([[mu]])[1];
+    s = w;
   }
 }

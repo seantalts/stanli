@@ -11,6 +11,7 @@ import concurrent.futures
 import contextlib
 import copy
 import io
+import math
 import os
 import pathlib
 import pickle
@@ -895,9 +896,16 @@ def test_sampling_warnings_are_automatic_and_shared():
     assert "Informational" not in healthy, healthy
 
 
+def require_thread_safe():
+    # Every wheel builds with STANLI_THREADS, CMake's default, so a library
+    # that runs chains sequentially fails these tests instead of passing
+    # them unrun.
+    assert stanli.thread_safe(), \
+        "this library runs chains sequentially; wheels build with STANLI_THREADS"
+
+
 def test_unused_threads_per_chain_is_noted_once():
-    if not stanli.thread_safe():
-        return
+    require_thread_safe()
     note = ("Note: threads_per_chain = 2 has no effect on this model, "
             "which has no reduce_sum call to run in parallel.")
     m = stanli.Model(
@@ -1372,6 +1380,8 @@ def test_to_arviz_keeps_dims():
     try:
         import arviz  # noqa: F401
     except ImportError:
+        # arviz is optional and the wheel jobs do not install it.
+        print("skip: arviz not installed, to_arviz not exercised")
         return
     m = stanli.Model(stan_code=SHAPES_SOURCE)
     fit = m.sample(chains=2, seed=1, warmup=100, samples=50, refresh=0)
@@ -1909,7 +1919,10 @@ REDUCE_SUM_SOURCE = (FIXTURES / "reduce_sum_bindings.stan").read_text()
 def test_reduce_sum_threads_per_chain():
     data = {"N": 100000, "y": np.linspace(-1, 2, 100000).tolist()}
     m = stanli.Model(stan_code=REDUCE_SUM_SOURCE, data=data)
-    assert m.threads_per_chain == 1 and m.reduce_sum_count == 0
+    # The partition does not depend on threads_per_chain, so a thread-safe
+    # build keeps the reduction with one thread and runs its chunks in order.
+    one_thread_count = 1 if stanli.thread_safe() else 0
+    assert m.threads_per_chain == 1 and m.reduce_sum_count == one_thread_count
     args = dict(chains=2, warmup=25, samples=10, refresh=0, seed=123,
                 max_depth=6)
     serial = m.sample(**args)
@@ -1936,14 +1949,16 @@ def test_reduce_sum_threads_per_chain():
     assert threaded.reduce_sum_fallbacks == []
     assert first.draws().shape == (2, 10, 2)
     again = m.sample(**args)
-    assert m.threads_per_chain == 1 and m.reduce_sum_count == 0
+    assert m.threads_per_chain == 1 and m.reduce_sum_count == 1
     np.testing.assert_array_equal(serial.draws(), again.draws())
+    np.testing.assert_array_equal(first.draws(), serial.draws())
     # Both source and portable MIR constructors must retain the native op.
     mir = stanli.stan_to_mir(REDUCE_SUM_SOURCE)
     cached = stanli.Model(mir=mir, data=data, threads_per_chain=2)
     assert cached.reduce_sum_count == 1
     static_source = REDUCE_SUM_SOURCE.replace("reduce_sum(", "reduce_sum_static(")
-    static = stanli.Model(stan_code=static_source.replace(", 1000,", ", 25000,"),
+    # Two chunks of 50000 elements: each holds more than the 30 us minimum.
+    static = stanli.Model(stan_code=static_source.replace(", 1000,", ", 50000,"),
                           data=data, threads_per_chain=4)
     assert static.reduce_sum_count == 1
     small = stanli.Model(stan_code=REDUCE_SUM_SOURCE,
@@ -1980,8 +1995,7 @@ def _sample_and_deprecations(m, **kw):
 
 
 def test_sample_keeps_the_models_threads_per_chain():
-    if not stanli.thread_safe():
-        return
+    require_thread_safe()
     m = _reduce_sum_model(2)
     handle = m._m
     for given in ({}, {"threads_per_chain": 2}):
@@ -1994,34 +2008,31 @@ def test_sample_keeps_the_models_threads_per_chain():
 
 
 def test_sample_threads_per_chain_is_deprecated():
-    if not stanli.thread_safe():
-        return
+    require_thread_safe()
     m = _reduce_sum_model(2)
     fit, deprecations = _sample_and_deprecations(
         m, samples=10, **REDUCE_SUM_ARGS, threads_per_chain=1)
     assert len(deprecations) == 1, deprecations
     assert "Model(..., threads_per_chain=1)" in str(deprecations[0].message)
     assert deprecations[0].filename == __file__
-    assert fit.threads_per_chain == 1 and m.reduce_sum_count == 0
+    assert fit.threads_per_chain == 1 and m.reduce_sum_count == 1
     serial = _reduce_sum_model(1).sample(samples=10, **REDUCE_SUM_ARGS)
     assert _same_bits(fit.draws(), serial.draws())
 
 
 def test_continue_from_threads_per_chain_is_deprecated():
-    if not stanli.thread_safe():
-        return
+    require_thread_safe()
     m = _reduce_sum_model(2)
     first = m.sample(samples=10, **REDUCE_SUM_ARGS)
     more, deprecations = _sample_and_deprecations(
         m, continue_from=first, samples=5, refresh=0, threads_per_chain=1)
     assert len(deprecations) == 1, deprecations
     assert "Model(..., threads_per_chain=1)" in str(deprecations[0].message)
-    assert more.threads_per_chain == 1 and m.reduce_sum_count == 0
+    assert more.threads_per_chain == 1 and m.reduce_sum_count == 1
 
 
 def test_reduce_sum_threads_preserve_transformed_data_seed():
-    if not stanli.thread_safe():
-        return
+    require_thread_safe()
     code = REDUCE_SUM_SOURCE.replace(
         "parameters {", "transformed data { real shift = normal_rng(0, 1); } parameters {")
     code = code.replace("mu ~ normal(0, 1)", "mu ~ normal(shift, 1)")
@@ -2527,35 +2538,60 @@ def _build_and_warn(source, data):
     return model, None, notes
 
 
-def test_interpreter_note_is_one_runtime_warning():
+def _neg_binomial_2_lpmf(n, mu, phi):
+    return (math.lgamma(n + phi) - math.lgamma(n + 1) - math.lgamma(phi)
+            + phi * math.log(phi / (mu + phi)) + n * math.log(mu / (mu + phi)))
+
+
+def test_write_array_with_a_draw_dependent_loop_needs_no_interpreter():
+    # write_array has no interpreter fallback: the draw-dependent while loop
+    # lowers to StanLIR, so construction warns about nothing and the
+    # generated quantity has the value of the sum.
     source = (FIXTURES / "wapar_wa_fallback.stan").read_text()
     model, error, notes = _build_and_warn(source, WA_FALLBACK_DATA)
     assert error is None and model is not None, error
-    assert len(notes) == 1 and "MIR interpreter" in notes[0], notes
+    assert notes == [], notes
+    fit = model.sample(chains=1, warmup=10, samples=5)
+    want = sum(_neg_binomial_2_lpmf(n, 2.0, 1.5)
+               for n in WA_FALLBACK_DATA["counts"])
+    got = fit.draws("nb")
+    assert np.allclose(got, want, rtol=1e-13, atol=0), (got, want)
 
 
 def test_construction_errors_raise_runtime_error():
     lp_error = (FIXTURES / "wapar_lp_error.stan").read_text()
     _, error, notes = _build_and_warn(lp_error, None)
-    assert error is not None and "append_row column mismatch" in error, error
+    assert error is not None and "log_prob cannot be compiled: an extent or index is not an integer known at compile time" in error, error
     assert notes == []
-    fallback = (FIXTURES / "wapar_wa_fallback.stan").read_text()
     with mock.patch.dict(os.environ, {"STANLI_NO_INTERPRETER": "1"}):
-        _, error, _ = _build_and_warn(fallback, WA_FALLBACK_DATA)
-    assert error is not None and "STANLI_NO_INTERPRETER" in error, error
+        _, strict_error, _ = _build_and_warn(lp_error, None)
+    assert strict_error == error, (strict_error, error)
 
 
-def test_allow_interpreter_false_refuses_fallback_models():
-    fallback = (FIXTURES / "wapar_wa_fallback.stan").read_text()
+def test_interpreter_switches_construct_the_same_model():
+    # No part of log_prob or write_array runs in the MIR interpreter, so
+    # allow_interpreter=False and STANLI_NO_INTERPRETER=1 refuse nothing and
+    # change nothing.
+    source = (FIXTURES / "wapar_wa_fallback.stan").read_text()
+    q = np.array([0.3, -0.2])
+    reference = stanli.Model(stan_code=source, data=WA_FALLBACK_DATA)
+    want = reference.log_prob_grad(q)
+    strict = stanli.Model(stan_code=source, data=WA_FALLBACK_DATA,
+                          allow_interpreter=False)
+    with mock.patch.dict(os.environ, {"STANLI_NO_INTERPRETER": "1"}):
+        model, error, notes = _build_and_warn(source, WA_FALLBACK_DATA)
+    assert error is None and notes == [], (error, notes)
+    for built in (strict, model):
+        got = built.log_prob_grad(q)
+        assert built.constrained_names == reference.constrained_names
+        assert got[0] == want[0] and (got[1] == want[1]).all()
     try:
-        stanli.Model(stan_code=fallback, data=WA_FALLBACK_DATA,
-                     allow_interpreter=False)
-    except RuntimeError as e:
-        assert "no compiled path" in str(e), str(e)
+        stanli.Model(stan_code=source, data=WA_FALLBACK_DATA,
+                     allow_interpreter=None)
+    except TypeError as e:
+        assert "allow_interpreter" in str(e), str(e)
     else:
-        raise AssertionError("allow_interpreter=False accepted a fallback")
-    clean = "parameters { real x; } model { x ~ normal(0, 1); }"
-    stanli.Model(stan_code=clean, allow_interpreter=False)
+        raise AssertionError("allow_interpreter=None was accepted")
 
 
 def test_mir_that_is_not_portable_is_refused():
@@ -2623,8 +2659,7 @@ def test_models_construct_concurrently_from_python_threads():
             list(pool.map(build, range(6)))
     notes = [str(w.message) for w in caught
              if issubclass(w.category, RuntimeWarning)]
-    assert len(notes) == 6 and len(set(notes)) == 1, notes
-    assert "MIR interpreter" in notes[0]
+    assert notes == [], notes
 
 
 def main():

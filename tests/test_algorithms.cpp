@@ -11,9 +11,9 @@
 #include "density_ops.hpp"
 #include <stanli/algorithms.hpp>
 #include <stanli/compile.hpp>
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/optable.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <stan/math.hpp>
 #include <stan/services/util/create_rng.hpp>
@@ -50,17 +50,14 @@ static void test_fixed_param_stream() {
   DataMap data = DataMap::from_json(slurp("tests/fixtures/alg_noparam.json"));
   CompiledModel cm =
       compile_model(slurp("tests/fixtures/alg_noparam.mir"), data);
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
   expect("noparam has no parameters", ex.n_params() == 0);
-  if (!cm.write_array || cm.write_array->interp ||
-      cm.write_array->columns.empty()) {
+  if (!cm.write_array || cm.write_array->columns.empty()) {
     ++failures;
-    std::printf("FAIL noparam: expected a compiled write_array graph\n");
+    std::printf("FAIL noparam: expected a compiled write_array program\n");
     return;
   }
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   const auto columns = cm.write_array->columns;
 
   AlgorithmHost host;
@@ -105,14 +102,14 @@ static void test_fixed_param_stream() {
 static void test_laplace_stream() {
   using namespace stanli;
   const int D = 3;
-  Graph g;
+  OpList g;
   const int x = g.add_slot(D, true);
   const int zero = g.add_slot(1, false);
   const int one = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
   stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   ex.value_ptr(zero)[0] = 0.0;
   ex.value_ptr(one)[0] = 1.0;
 
@@ -121,7 +118,7 @@ static void test_laplace_stream() {
   cfg.seed = 4242;
   cfg.draws = 200;
   const std::vector<double> mode(D, 0.0);
-  const AlgorithmResult r = run_laplace(ex, host, mode.data(), cfg);
+  const AlgorithmResult r = run_laplace(ex.executor(), host, mode.data(), cfg);
   expect("laplace runs: " + r.message, r.return_code == 0);
   expect("laplace rows", r.rows() == cfg.draws && r.n_columns == D);
   if (r.rows() != cfg.draws || r.n_columns != D) return;
@@ -137,7 +134,7 @@ static void test_laplace_stream() {
     }
     worst_q = std::fmax(worst_q, std::fabs(r.lp_approx[(size_t)m] + norm2 / 2));
     // The model's density at the draw is the same quadratic plus whatever
-    // constant the graph's normal carries.
+    // constant the op list's normal carries.
     const double offset = r.lp[(size_t)m] + norm2 / 2;
     p_lo = m == 0 ? offset : std::fmin(p_lo, offset);
     p_hi = m == 0 ? offset : std::fmax(p_hi, offset);
@@ -156,14 +153,14 @@ static void test_laplace_stream() {
 // writes NaN for it and carries on, as CmdStan does.
 static void test_rejected_row() {
   using namespace stanli;
-  Graph g;
+  OpList g;
   const int x = g.add_slot(1, true);
   const int zero = g.add_slot(1, false);
   const int one = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
   stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   ex.value_ptr(zero)[0] = 0.0;
   ex.value_ptr(one)[0] = 1.0;
 
@@ -180,7 +177,7 @@ static void test_rejected_row() {
   cfg.samples = 3;
   const double init = 0.25;
   cfg.init = &init;
-  const AlgorithmResult r = run_fixed_param(ex, host, cfg);
+  const AlgorithmResult r = run_fixed_param(ex.executor(), host, cfg);
   expect("rejected row: run succeeds: " + r.message, r.return_code == 0);
   expect("rejected row: three rows", r.rows() == 3);
   if (r.rows() != 3) return;
@@ -192,7 +189,7 @@ static void test_rejected_row() {
   // draws of one stream and a rerun that rejects nothing would reproduce
   // row 3 as its row 2.
   calls = -100;  // never reject
-  const AlgorithmResult clean = run_fixed_param(ex, host, cfg);
+  const AlgorithmResult clean = run_fixed_param(ex.executor(), host, cfg);
   expect("clean rerun", clean.return_code == 0 && clean.rows() == 3);
   if (clean.rows() != 3) return;
   expect("the rejected row consumed its draw",
@@ -206,14 +203,14 @@ static void test_rejected_row() {
 static void test_pathfinder_single_only() {
   using namespace stanli;
   const int D = 3;
-  Graph g;
+  OpList g;
   const int x = g.add_slot(D, true);
   const int zero = g.add_slot(1, false);
   const int one = g.add_slot(1, false);
   const int lp = g.add_slot(1, false);
   stanli::testutil::add_density(g, OP_NORMAL_LPDF, {x, zero, one}, lp);
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   ex.value_ptr(zero)[0] = 0.0;
   ex.value_ptr(one)[0] = 1.0;
 
@@ -223,14 +220,15 @@ static void test_pathfinder_single_only() {
   cfg.seed = 99;
   cfg.num_draws = 300;
   expect("pathfinder capacity", pathfinder_max_draws(cfg) == 300);
-  const AlgorithmResult r = run_pathfinder_paths(ex, host, cfg);
+  const AlgorithmResult r = run_pathfinder_paths(ex.executor(), host, cfg);
   expect("single path runs: " + r.message, r.return_code == 0);
   expect("single path rows", r.rows() == 300 && r.n_columns == D &&
                                  r.lp.size() == 300 && r.path.size() == 300);
 
   cfg.num_paths = 4;
   expect("multi-path capacity is zero", pathfinder_max_draws(cfg) == 0);
-  const AlgorithmResult refused = run_pathfinder_paths(ex, host, cfg);
+  const AlgorithmResult refused =
+      run_pathfinder_paths(ex.executor(), host, cfg);
   expect("multi-path is refused",
          refused.return_code != 0 && refused.rows() == 0 &&
              refused.message.find("multi-path Pathfinder is not available") !=

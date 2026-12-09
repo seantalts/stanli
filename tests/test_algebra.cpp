@@ -1,22 +1,22 @@
 // Legacy algebra_solver end to end and at the kernel seam.  This pins the
 // easy-to-miss contract that the initial guess can select a root but receives
 // no adjoint; only the y/theta vector is differentiated.  It also exercises
-// the compiled MIR callback, its interpreter fallback, explicit tolerances,
-// data-only y, and map_rect's zero-job early return from stanc3's mother
-// model.
+// the compiled MIR callback, the refusal of a system without one, explicit
+// tolerances, data-only y, and map_rect's zero-job early return from stanc3's
+// mother model.
 #include <stanli/algebra.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/wa_interp.hpp>
 
 #include "expect.hpp"
-#include "env_helpers.hpp"
+#include "stanlir_census.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -98,27 +98,23 @@ void check_kernel(const stanli::AlgebraSpec& spec, const char* path) {
 
 int main() {
   using namespace stanli;
-  // Attach WaInterp even when this small fixture's write_array graph is
-  // complete.  A real late truncation (mother's case) takes the same path:
-  // the interpreter restarts generate_quantities at statement zero and must
-  // recompute the algebra_solver transformed parameters before writing them.
-  expect_true("force interpreted write_array environment",
-              test_setenv("STANLI_WA_FORCE_INTERP", "1", 1) == 0);
   CompiledModel cm =
       compile_model(slurp("tests/fixtures/algebra.mir"),
                     DataMap::from_json_file("tests/fixtures/algebra.json"));
-  expect_true("clear interpreted write_array environment",
-              test_unsetenv("STANLI_WA_FORCE_INTERP") == 0);
 
+  // The solver calls and rejections of the log density's StanLIR program.
   int n_solver = 0, n_active = 0, n_inactive = 0, n_reject = 0;
   const AlgebraSpec* active_spec = nullptr;
-  for (const Op& op : cm.graph.ops) {
-    if (op.opcode == OP_REJECT) ++n_reject;
-    if (op.opcode != OP_ALGEBRA_SOLVER) continue;
+  for (const ir::Op* op : testutil::direct_ops(cm.program))
+    n_reject +=
+        op->kind == ir::OpKind::Reject || op->kind == ir::OpKind::FatalError;
+  for (const ir::KernelSite* site : testutil::direct_sites(cm.program)) {
+    if (site->opcode != OP_ALGEBRA_SOLVER) continue;
     ++n_solver;
-    if (op.variant & 1u) {
+    if (site->variant & 1u) {
       ++n_active;
-      if (!active_spec) active_spec = static_cast<const AlgebraSpec*>(op.udata);
+      if (!active_spec)
+        active_spec = static_cast<const AlgebraSpec*>(site->udata.get());
     } else {
       ++n_inactive;
     }
@@ -129,8 +125,8 @@ int main() {
   expect_true("empty map_rect never lowers its rejecting UDF", n_reject == 0);
   expect_true("active algebra spec is retained", active_spec != nullptr);
   if (active_spec) {
-    expect_true("algebraic MIR system compiles to a register program",
-                active_spec->prog.ok);
+    expect_true("algebraic MIR system compiles to a StanLIR program",
+                active_spec->prog != nullptr);
     check_kernel(*active_spec, "compiled callback");
 
     AlgebraSpec fallback;
@@ -141,13 +137,21 @@ int main() {
     fallback.relative_tolerance = active_spec->relative_tolerance;
     fallback.function_tolerance = active_spec->function_tolerance;
     fallback.max_num_steps = active_spec->max_num_steps;
-    expect_true("fallback spec deliberately has no register program",
-                !fallback.prog.ok);
-    check_kernel(fallback, "interpreter callback");
+    expect_true("fallback spec deliberately has no StanLIR program",
+                fallback.prog == nullptr);
+    // The kernel has no interpreter fallback: a system without a compiled
+    // program is a lowering bug, and the kernel says so.
+    bool refused = false;
+    try {
+      check_kernel(fallback, "interpreter callback");
+    } catch (const std::logic_error& e) {
+      refused =
+          std::string(e.what()).find("no StanLIR program") != std::string::npos;
+    }
+    expect_true("a system without a StanLIR program is refused", refused);
   }
 
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
   expect_true("guess and theta contribute four parameters", ex.n_params() == 4);
   const std::vector<double> q{0.4, 1.2, 0.3, -0.2};
   for (size_t i = 0; i < q.size(); ++i) ex.params_data()[i] = q[i];
@@ -178,28 +182,35 @@ int main() {
     expect_close("gradient after value-only solve " + std::to_string(i),
                  grad2[i], grad[i]);
 
-  if (debug_switches_available())
-    expect_true("algebra fixture retains interpreted write_array",
-                cm.write_array && cm.write_array->interp);
-  if (cm.write_array && cm.write_array->interp) {
-    WaRng rng(1234);
-    const std::vector<double> row =
-        cm.write_array->interp->eval(cm.constrained_env(ex), rng);
+  // generate_quantities recomputes the algebra_solver transformed
+  // parameters before it writes them, so the compiled write_array must
+  // reproduce the solutions above.
+  expect_true("algebra fixture compiles write_array",
+              cm.write_array && !cm.write_array->truncated);
+  if (cm.write_array) {
     const std::vector<std::string> names =
-        CompiledModel::csv_names(cm.write_array->interp->columns());
+        CompiledModel::csv_names(cm.write_array->columns);
+    std::vector<double> row;
+    Executor wex(cm.write_array->program);
+    for (size_t i = 0; i < q.size(); ++i) wex.params_data()[i] = q[i];
+    wex.run_forward_only();
+    for (const auto& c : cm.write_array->columns) {
+      const double* p = wex.value_ptr(c.slot);
+      for (int64_t k = 0; k < c.len; ++k) row.push_back(p[k]);
+    }
     const auto wa_value = [&](const std::string& name) {
       const auto it = std::find(names.begin(), names.end(), name);
-      expect_true("interpreted write_array has " + name, it != names.end());
-      return it == names.end()
+      expect_true("write_array has " + name, it != names.end());
+      return it == names.end() || row.size() != names.size()
                  ? NAN
                  : row.at(static_cast<size_t>(it - names.begin()));
     };
-    expect_close("interpreted default solve x1", wa_value("z.1"), x1);
-    expect_close("interpreted default solve x2", wa_value("z.2"), x2);
-    expect_close("interpreted tolerance solve x1", wa_value("z_tol.1"), x1);
-    expect_close("interpreted tolerance solve x2", wa_value("z_tol.2"), x2);
-    expect_close("interpreted data solve x1", wa_value("z_data.1"), data_x1);
-    expect_close("interpreted data solve x2", wa_value("z_data.2"), data_x2);
+    expect_close("write_array default solve x1", wa_value("z.1"), x1);
+    expect_close("write_array default solve x2", wa_value("z.2"), x2);
+    expect_close("write_array tolerance solve x1", wa_value("z_tol.1"), x1);
+    expect_close("write_array tolerance solve x2", wa_value("z_tol.2"), x2);
+    expect_close("write_array data solve x1", wa_value("z_data.1"), data_x1);
+    expect_close("write_array data solve x2", wa_value("z_data.2"), data_x2);
   }
 
   return finish("test_algebra");

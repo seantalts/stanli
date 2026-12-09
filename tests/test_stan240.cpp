@@ -1,5 +1,5 @@
 #include "expect.hpp"
-#include "graph_helpers.hpp"
+#include "oplist.hpp"
 #include <stanli/density_registry.hpp>
 #include <stanli/function_registry.hpp>
 #include <stan/math.hpp>

@@ -2,9 +2,9 @@
 // storage. Run the actual selected kernels with null scratch and sentinel
 // adjoints; a forward or reverse that still accesses the old Jacobian fails.
 #include "expect.hpp"
+#include "stanlir_census.hpp"
 
 #include <stanli/compile.hpp>
-#include <stanli/island.hpp>
 #include <stanli/optable.hpp>
 
 #include <cmath>
@@ -129,41 +129,33 @@ int main() {
   auto model =
       compile_model(slurp("tests/fixtures/gq_callback_runtime_values.mir"),
                     DataMap::from_json("{}"));
-  expect_true("runtime callback output graph compiles",
+  expect_true("runtime callback output program compiles",
               model.write_array.has_value());
   if (!model.write_array) return 1;
   std::map<uint16_t, int> seen;
   std::map<int, int> ode_inputs;
-  for (const auto& op : model.write_array->graph.ops) {
-    if (solver(op.opcode)) {
-      check(op);
-      ++seen[op.opcode];
-      if (op.opcode == OP_ODE) ++ode_inputs[op.n_in];
-    }
-    if (op.opcode == OP_ISLAND) {
-      const auto& program = *static_cast<const IslandProg*>(op.udata);
-      for (const auto& call : program.calls) {
-        if (!solver(call.opcode)) continue;
-        expect_true("value-only CALL has no scratch registers",
-                    call.scratch_len == 0);
-        expect_true("value-only CALL has no differentiated inputs",
-                    call.input_adjoint_mask == 0);
-        Op nested;
-        nested.opcode = call.opcode;
-        nested.variant = call.variant;
-        nested.n_in = call.n_in;
-        nested.udata = call.udata_owner.get();
-        check(nested);
-        ++seen[nested.opcode];
-        if (nested.opcode == OP_ODE) ++ode_inputs[nested.n_in];
-      }
-    }
+  // Every solver call of write_array is a kernel site of its program.
+  for (const ir::KernelSite* call :
+       testutil::direct_sites(model.write_array->program)) {
+    if (!solver(call->opcode)) continue;
+    expect_true("value-only CALL has no scratch registers",
+                call->scratch_len == 0);
+    expect_true("value-only CALL has no differentiated inputs",
+                call->adjoint_mask == 0);
+    Op nested;
+    nested.opcode = call->opcode;
+    nested.variant = call->variant;
+    nested.n_in = call->n_in;
+    nested.udata = call->udata.get();
+    check(nested);
+    ++seen[nested.opcode];
+    if (nested.opcode == OP_ODE) ++ode_inputs[nested.n_in];
   }
   expect_true("all five solver families tested", seen.size() == 5);
-  expect_true("ordinary and register ODE tested", seen[OP_ODE] == 2);
-  expect_true("two-input and four-input ODE encodings tested",
-              ode_inputs[2] == 1 && ode_inputs[4] == 1);
-  expect_true("ordinary and register quadrature tested",
-              seen[OP_QUADRATURE] == 2);
+  expect_true("both ODE calls tested", seen[OP_ODE] == 2);
+  // Both ode_rk45 calls use the current signature, so each passes t0 and ts
+  // as runtime inputs.
+  expect_true("both ODE calls pass four runtime inputs", ode_inputs[4] == 2);
+  expect_true("both quadrature calls tested", seen[OP_QUADRATURE] == 2);
   return finish("test_callback_values");
 }

@@ -4,7 +4,7 @@
 // Direct calls into the system BLAS and LAPACK (Apple's Accelerate) for the
 // large dense kernels, in a STANLI_ACCELERATE build. Matrices are
 // column-major doubles with explicit leading dimensions. Eigen itself never
-// calls BLAS: only the ops that accelerate_dense_ops gives an accelerated
+// calls BLAS: only the ops that pass_dense_blas gives an accelerated
 // opcode reach these functions, so every smaller op runs exactly the code of
 // a build without the option.
 
@@ -12,7 +12,6 @@
 
 namespace stanli {
 
-struct Graph;
 struct Op;
 struct Slot;
 
@@ -98,17 +97,9 @@ class BlasCallThreads {
   bool restore_ = false;
 };
 
-// Gives each op of the graph whose sizes are at or above its operation's
-// threshold the accelerated opcode. Does nothing in a build without
-// STANLI_ACCELERATE, when the developer switch STANLI_NO_ACCELERATE is set,
-// or when accelerated_kernels_enabled says no. Returns the number of ops it
-// changed.
-int accelerate_dense_ops(Graph& g);
-// The same with the availability of BLASSetThreading given, for tests.
-int accelerate_dense_ops(Graph& g, bool thread_control_available);
-
-// Whether accelerate_dense_ops would give large ops an accelerated opcode
-// now: false in exactly the cases where it does nothing.
+// Whether large ops get an accelerated opcode now (pass_dense_blas): false
+// in a build without STANLI_ACCELERATE, when the developer switch
+// STANLI_NO_ACCELERATE is set, or when accelerated_kernels_enabled says no.
 bool accelerated_kernels_active();
 bool accelerated_kernels_active(bool thread_control_available);
 

@@ -8,14 +8,14 @@
   **<!--gen:corpus_total_median-->24x<!--/gen--> faster**, mostly because CmdStan builds C++ code
   for each model. Stanli prepares the structure that depends on the data
   once, then reuses that plan and its buffers
-  ([how it works](how-it-works.md#from-stan-source-to-a-bound-operation-graph)).
+  ([how it works](how-it-works.md#from-stan-source-to-a-stanlir-program)).
 - Stanli is as fast as CmdStan, or faster, on <!--gen:corpus_at_par-->400<!--/gen--> of the <!--gen:corpus_n_grad-->402<!--/gen--> models
   that pass the numerical check.
 - Linear and multilevel regressions gain the most
   ([chart by kind of model](#by-kind)). Their observations are
   independent, so Stanli can batch them into vector operations
   ([loop recovery](how-it-works.md#recovering-vector-operations-from-scalar-loops),
-  [optimization details](../runtime/src/OPTIMIZATIONS.md)).
+  [archived notes on the earlier engine's optimizations](internal/archive/graph-engine-optimizations.md)).
 - Models with dense linear algebra, ODE solvers or sequential recurrences
   spend much of their time in Stan Math in both engines, so they gain less.
   Most of them are still faster than CmdStan.
@@ -890,10 +890,10 @@ exact commands, coverage, the phase comparison and links to the raw results.
 
 ### Selected models
 
-A change to graph passes, lowering, preparation or kernels (`runtime/`), or to
-the stanc3 pin (`STANC3_SRC_SHA` in `deps/pins.env`), may time a selected set
-of models. Build `bench_grad`, `dump_ops` and
-`dump_islands` with the shipped configuration for both revisions, then run:
+A change to StanLIR passes, lowering, preparation or kernels (`runtime/`), or
+to the stanc3 pin (`STANC3_SRC_SHA` in `deps/pins.env`), may time a selected
+set of models. Build `bench_grad` and `execution_manifest` with the shipped
+configuration for both revisions, then run:
 
 ```sh
 python3 tools/bench_select.py deps/posteriordb build/select \
@@ -904,24 +904,19 @@ The tool reads the same corpus and data as the benchmark. It compiles every
 model with each revision's own compiler, prepares it with each revision's
 runtime, and selects these models:
 
-- Every model whose prepared program differs: the MIR, the `dump_ops` op list
-  of the log-density graph or of the `write_array` graph (`dump_ops
-  --write-array`; each list includes the ops inside each retained loop body),
-  or the `dump_islands` output. Some models keep their retained loops only in
-  the `write_array` graph, for example `covid19imperial_v2`,
-  `covid19imperial_v3` and `iohmm_reg`.
-- Every model that runs an opcode named with `--opcodes` in either graph or
-  an island. Name each opcode
-  whose kernel the change edits. A kernel change leaves the program as it
-  was, and a tool cannot tell reliably which opcodes a source change touches.
-  Opcodes match by exact name. A retained loop runs some ops under their
-  `_DYNAMIC` names, for example `MATRIX_EXP_DYNAMIC` in the ctsem models, so
-  name those as well.
+- Every model whose prepared program differs: the MIR, or the log-density
+  or `write_array` StanLIR program as `execution_manifest --program` prints
+  it.
+- Every model whose programs call an opcode named with `--opcodes`.
+  Name each opcode whose kernel the change edits. A kernel change leaves the
+  program as it was, and a tool cannot tell reliably which opcodes a source
+  change touches. Opcodes match by exact name.
 - Every model whose preparation gets slower by more than 2% or 5 ms. The
   tool times preparation for every model in both revisions, one process at a
   time with the revisions alternating, and keeps the best of three. A pass
   can get slower without changing its output.
-- Every model that fails to compile, dump or prepare in either revision. It is
+- Every model that fails to compile, print its programs or prepare in either
+  revision. It is
   listed as unresolved, and the full corpus run is then required.
 - The control models below, whose programs normally do not change.
 
@@ -941,8 +936,8 @@ deviation of the paired speedup, as a fraction of the speedup:
 | `hmm_example` | hidden Markov model with a forward-algorithm loop | 1.99% |
 | `one_comp_mm_elim_abs` | ODE solver | 0.75% |
 | `gpcm_latent_reg_irt` | 530 parameters and large data | 0.44% |
-| `cm_lba2` | cogmod model that runs as a region map | 0.16% |
-| `mlumr_survival_mspline_relaxed` | mlumr model with two retained loops (`OP_LOOP`) | 0.18% |
+| `cm_lba2` | cogmod model whose user functions branch on parameters | 0.16% |
+| `mlumr_survival_mspline_relaxed` | mlumr model whose user functions run loops of 300 trips | 0.18% |
 | `hierarchical_gp` | Gaussian process covariance with Cholesky factors, 933 parameters | 3.59% |
 | `kronecker_gp` | dense linear algebra: symmetric eigendecomposition and matrix products | 0.37% |
 | `oncobayes2_blrm_exnex_combo3` | oncobayes2 model: CRAN package code with `multi_normal_cholesky` | 0.30% |
@@ -951,9 +946,9 @@ A control is only useful if its own timing is steadier than the shift it has
 to expose. The first version of this table used `arma11`, a short scalar
 time-series loop. In the initial run it had the largest spread of the 362 timed
 models, 7.6% against a median of 0.62%, so it could not show a 2% to 4% change.
-`sw_ar` replaces it with a model of the same kind. The additional rows fill the
-paths that no earlier control reached: the region map, retained loops, Gaussian
-processes, dense linear algebra and a CRAN package. `tests/test_bench_select.py`
+`sw_ar` replaces it with a model of the same kind. The additional rows cover
+branches on parameters inside user functions, long loops, Gaussian processes,
+dense linear algebra and a CRAN package. `tests/test_bench_select.py`
 fails if any control's spread in the published run exceeds
 `max(4%, 2.5 × corpus median spread)`. The floor was 1.5% until the
 December 2026 run. That run was quieter overall (median spread 0.71%), but

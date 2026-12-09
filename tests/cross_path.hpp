@@ -4,23 +4,18 @@
 // hold stanli against CmdStan. This one compiles ONE model several times
 // -- once per engine configuration -- and demands that the answers agree.
 // The bugs it exists for are the ones where two of stanli's own dispatch
-// surfaces disagree about what a line of Stan means: the graph lowering,
-// the MIR interpreter, and the register program each have their own
-// name-to-operation table, and matrix division was mir_interp.hpp knowing a
-// rule lower.cpp lacked.
+// surfaces disagree about what a line of Stan means.
 //
 // The configurations are the switches in configs() below, each a pure
-// execution choice: the shipped pipeline against islands off and forced,
-// replayed adjoints, the exact ODE oracle, the graph passes off together
-// and singly, the data-input interpreter, the region map off and with its
-// storage plans forced, and the execution choices inside a retained loop.
-// Each one is compared at kDefaultPoints points on one executor, and the
-// driver requires each one to change some model, so a switch that stops
-// switching fails instead of comparing a configuration with itself.
+// execution choice: the shipped pipeline against the exact ODE oracle and
+// against the data-input interpreter. Each one is compared at
+// kDefaultPoints points on one executor, and the driver requires each one
+// to change some model, so a switch that stops switching fails instead of
+// comparing a configuration with itself.
 //
-// The default compile also sets STANLI_WA_FORCE_INTERP, the one new switch:
-// it attaches WaInterp beside a COMPLETE write_array graph, so both engines
-// produce the same CSV row from one model and the rows can be differenced.
+// write_array has one engine, the compiled program, and no second engine to
+// difference it against here; the default configuration still evaluates it
+// at the draw, so a section that throws or stops lowering fails the run.
 //
 // The gate is bitwise for every row. A divergence fails unless
 // tests/cross_path_ledger.json declares it, with a bound and a cause naming
@@ -42,14 +37,11 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
-#include <stanli/graph.hpp>
-#include <stanli/graph_print.hpp>
-#include <stanli/island.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/optable.hpp>
-#include <stanli/region_map.hpp>
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -109,14 +101,23 @@ inline std::string fmt_value(double d) {
 
 // Deterministic and index-generated, so a failure is reproduced by naming
 // the variant rather than by pasting 21 floats. Variant 0 is test_solve's
-// spread point (no two parameters share a value); 1..3 are the three
-// wa_probe_point variants the drivers already walk, which is what gives a
-// model that is out of support at one point a real comparison at another.
+// spread point (no two parameters share a value); 1..3 are three more
+// spreads, which is what gives a model that is out of support at one point
+// a real comparison at another.
 inline constexpr int kDrawVariants = 4;
 
 inline double draw_point(int64_t i, int variant) {
-  if (variant <= 0) return 0.07 * (double)i - 0.6;
-  return wa_probe_point(i, variant - 1);
+  switch (variant) {
+    case 1:
+      return 0.1 + 0.05 * static_cast<double>(i % 7) -
+             0.15 * static_cast<double>(i % 3);
+    case 2:
+      return 0.02 * static_cast<double>((i % 5) - 2);
+    case 3:
+      return 0.0;
+    default:
+      return 0.07 * (double)i - 0.6;
+  }
 }
 
 // Point 0 is the variant's draw; point k > 0 moves every coordinate by a
@@ -168,11 +169,8 @@ inline double check_point(int64_t i, int variant) {
 
 // ---- environment -----------------------------------------------------------
 
-// Region-map variables are read only while lowering or running an
-// OP_REGION_MAP, so a model whose baseline graph has none is not run under
-// such a configuration. Running them on every fixture changes no fixture
-// this skips.
-enum class Requires { Nothing, RegionMap };
+// A configuration that applies only to models with a given operation.
+enum class Requires { Nothing };
 
 // Each variable is NAME or NAME=VALUE; a bare NAME is set to "1". The
 // configuration is compared with `baseline`, or with nothing when that is
@@ -194,8 +192,8 @@ inline const std::vector<Config>& configs();
 inline const std::vector<Config>& corpus_configs();
 
 // Every variable the harness ever sets, so a scope can clear the lot
-// regardless of which config set what. A leftover STANLI_NO_ISLAND from a
-// previous config would silently make the next comparison vacuous.
+// regardless of which config set what. A switch left over from a previous
+// config would silently make the next comparison vacuous.
 inline const std::vector<std::string>& harness_vars() {
   static const std::vector<std::string> v = [] {
     std::set<std::string> names;
@@ -226,72 +224,16 @@ class EnvScope {
 
 inline const std::vector<Config>& configs() {
   static const std::vector<Config> c = {
-      // The default compile is the one that also carries the interpreted
-      // write_array, because row 5 differences two engines inside a single
-      // configuration rather than across two.
-      {"default", {"STANLI_WA_FORCE_INTERP"}},
-      {"no_island", {"STANLI_NO_ISLAND"}},
-      {"island_always", {"STANLI_ISLAND_ALWAYS"}},
-      {"no_island_compact", {"STANLI_NO_ISLAND_COMPACT"}},
-      {"island_always_no_compact",
-       {"STANLI_ISLAND_ALWAYS", "STANLI_NO_ISLAND_COMPACT"},
-       Requires::Nothing,
-       "island_always"},
-      {"no_native_adj", {"STANLI_NO_NATIVE_ADJ"}},
+      {"default", {}},
       {"no_ode_direct_rk", {"STANLI_NO_ODE_DIRECT_RK"}},
-      {"passes_off",
-       {"STANLI_NO_REROLL", "STANLI_NO_PARTITION", "STANLI_NO_INPLACE",
-        "STANLI_NO_CONSTFOLD", "STANLI_NO_CSE"}},
-      {"no_partition", {"STANLI_NO_PARTITION"}},
-      {"no_cse", {"STANLI_NO_CSE"}},
       {"no_data_preload", {"STANLI_NO_DATA_PRELOAD"}},
-      {"no_region_map", {"STANLI_REGION_MAP=0"}, Requires::RegionMap},
-      {"region_map_recompute",
-       {"STANLI_REGION_MAP_SAVE_LIMIT=0", "STANLI_REGION_MAP_CHECK_CLEAN"},
-       Requires::RegionMap},
-      {"region_map_checked",
-       {"STANLI_REGION_MAP_TILE_CELLS=1000000000",
-        "STANLI_REGION_MAP_CHECK_CLEAN"},
-       Requires::RegionMap},
-      {"region_map_no_lanes",
-       {"STANLI_REGION_MAP_LANES=0"},
-       Requires::RegionMap},
-      {"region_map_tile_recompute",
-       {"STANLI_REGION_MAP_TILE_CELLS=0", "STANLI_REGION_MAP_CHECK_CLEAN"},
-       Requires::RegionMap},
-      // Retaining a loop is not bitwise-neutral: forced retention differs
-      // from the default by 1-10 ULP on a dozen fixtures. What must be
-      // exact is every execution choice inside a retained loop, so those
-      // compare against the forced one.
-      {"structured_forced",
-       {"STANLI_STRUCTURED_LOOPS=1", "STANLI_STRUCTURED_FRAMES=1",
-        "STANLI_STRUCTURED_LOOP_DIAGNOSTICS"},
-       Requires::Nothing,
-       ""},
-      {"structured_no_memo",
-       {"STANLI_STRUCTURED_LOOPS=1", "STANLI_STRUCTURED_FRAMES=1",
-        "STANLI_STRUCTURED_LOOP_DIAGNOSTICS", "STANLI_NO_DATA_LOOP_MEMO"},
-       Requires::Nothing,
-       "structured_forced"},
-      {"structured_plain",
-       {"STANLI_STRUCTURED_LOOPS=1", "STANLI_STRUCTURED_FRAMES=0",
-        "STANLI_NO_STRUCTURED_REPLAY", "STANLI_STRUCTURED_COMPILED_RECORDING=0",
-        "STANLI_NO_STRUCTURED_FRAME_INSTANCE",
-        "STANLI_NO_STRUCTURED_CELL_CONSTANTS"},
-       Requires::Nothing,
-       "structured_forced"},
   };
   return c;
 }
 
-// Run only under --cross-corpus, by the posteriordb loop: the pass set the
-// old graph-pass A/B harness turned off together, islands included.
+// Run only under --cross-corpus, by the posteriordb loop. None today.
 inline const std::vector<Config>& corpus_configs() {
-  static const std::vector<Config> c = {
-      {"passes_islands_off",
-       {"STANLI_NO_REROLL", "STANLI_NO_INPLACE", "STANLI_NO_CONSTFOLD",
-        "STANLI_NO_ISLAND"}},
-  };
+  static const std::vector<Config> c;
   return c;
 }
 
@@ -322,37 +264,28 @@ inline std::string env_prefix(const std::string& config_name) {
 
 struct Paths {
   int64_t ops = 0;
-  // FNV-1a of the printed graph, island programs and region-map plans: two
+  // FNV-1a of the programs' operations and kernel calls: two
   // configurations with the same value compiled the same thing.
   uint64_t fingerprint = 0;
-  int region_maps = 0;
-  int loops = 0;
   // The structured-loop diagnostics of every evaluation, hashed, and the
-  // data-loop memo hits they report; zero unless the config turns them on.
+  // body calls that the loops' table pass computed ahead; zero unless the
+  // config turns diagnostics on. No current config does: the legacy engine
+  // that printed them was deleted.
   uint64_t diagnostics = 0;
-  int64_t memo_hits = 0;
-  int islands = 0;
-  // Necessity islands are not distinguishable from carved ones on the
-  // island itself, so the split is derived: it is what survives
-  // STANLI_NO_ISLAND. Zero until the matrix has that second compile.
-  int necessity = 0;
-  int carved = 0;
-  int native_adj = 0;  // islands running their generated backward
+  int64_t table_calls = 0;
   int ode = 0;
   int ode_prog = 0;         // right-hand side compiled
   int ode_direct_rk = 0;    // eligible and enabled coupled RK45/CKRK path
   int ode_interp = 0;       // right-hand side falls back to MirInterp under var
-  std::string wa = "none";  // none | graph | interp | truncated+interp
+  std::string wa = "none";  // none | empty | graph
   size_t wa_columns = 0;
 
   std::string line() const {
     char buf[256];
     std::snprintf(buf, sizeof(buf),
-                  "islands %d (%d necessity, %d carved), native_adj %d/%d, "
-                  "region maps %d, loops %d, wa %s, ode %d (%d program, %d "
+                  "wa %s, ode %d (%d program, %d "
                   "direct RK, %d interp)",
-                  islands, necessity, carved, native_adj, islands, region_maps,
-                  loops, wa.c_str(), ode, ode_prog, ode_direct_rk, ode_interp);
+                  wa.c_str(), ode, ode_prog, ode_direct_rk, ode_interp);
     return buf;
   }
 };
@@ -363,37 +296,38 @@ inline uint64_t fnv1a(const std::string& s,
   return h;
 }
 
-inline void scan_graph(const Graph& g, Paths* p) {
-  p->ops = (int64_t)g.ops.size();
+inline void scan_program(const ModelProgram& mp, Paths* p) {
+  if (!mp.program) return;
+  const ir::Module& m = *mp.program->module;
+  p->ops = (int64_t)m.ops.size();
   std::string text;
-  print_graph(text, g);
-  print_islands(text, g);
-  for (const Op& op : g.ops) {
-    if (op.opcode == OP_REGION_MAP) {
-      ++p->region_maps;
-      const auto* m = static_cast<const RegionMapProg*>(op.udata);
-      text += "\nregion_map recompute=" + std::to_string(m->recompute) +
-              " saved=" + std::to_string(m->saved_cells) +
-              " lanes=" + std::to_string(m->lanes.active) +
-              " tile_recompute=" + std::to_string(m->lanes.tile_recompute) +
-              " " + m->lanes.refusal;
-    } else if (op.opcode == OP_LOOP) {
-      ++p->loops;
-    }
-    if (op.opcode == OP_ISLAND) {
-      ++p->islands;
-      if (static_cast<const IslandProg*>(op.udata)->native_adj) ++p->native_adj;
-    } else if (op.opcode == OP_ODE) {
-      ++p->ode;
-      const auto* spec = static_cast<const OdeSpec*>(op.udata);
-      if (spec->prog.ok)
-        ++p->ode_prog;
-      else
-        ++p->ode_interp;
-      if (spec->direct_rk && spec->direct_rk_enabled) ++p->ode_direct_rk;
-      text += "\node program=" + std::to_string(spec->prog.ok) + " direct_rk=" +
-              std::to_string(spec->direct_rk && spec->direct_rk_enabled);
-    }
+  const auto add = [&text](int64_t x) { text += std::to_string(x) + ","; };
+  for (const ir::Op& op : m.ops) {
+    add((int64_t)op.kind);
+    add(op.sub);
+    add(op.aux);
+    add(op.law);
+    add(op.flags);
+    add(op.n_in);
+    add(op.n_out);
+    text += ";";
+  }
+  for (const ir::KernelSite& site : m.sites) {
+    add(site.opcode);
+    add(site.variant);
+    for (int32_t x : site.idata) add(x);
+    text += "|";
+    if (site.opcode != OP_ODE || !site.udata) continue;
+    ++p->ode;
+    const auto* spec = static_cast<const OdeSpec*>(site.udata.get());
+    if (spec->prog)
+      ++p->ode_prog;
+    else
+      ++p->ode_interp;
+    if (spec->direct_rk && spec->direct_rk_enabled) ++p->ode_direct_rk;
+    text += "\node program=" + std::to_string(spec->prog != nullptr) +
+            " direct_rk=" +
+            std::to_string(spec->direct_rk && spec->direct_rk_enabled);
   }
   p->fingerprint = fnv1a(text);
 }
@@ -420,16 +354,11 @@ struct Run {
   PointRun check;
   Paths paths;
 
-  // Row 5's two engines, filled only for the configuration that asked for
-  // them. Names come from CompiledModel::csv_names on each side, because a
-  // column-set difference is itself a finding.
+  // The write_array row, filled only for the configuration that asked for
+  // it.
   bool have_graph_row = false;
   std::vector<std::string> graph_names;
   std::vector<double> graph_row;
-  bool have_interp_row = false;
-  std::vector<std::string> interp_names;
-  std::vector<double> interp_row;    // seed A
-  std::vector<double> interp_row_b;  // seed B, for RNG-taint detection
   std::string wa_error;
 };
 
@@ -490,20 +419,17 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
     return r;
   }
   r.compiled = true;
-  scan_graph(cm.graph, &r.paths);
-  if (!cm.write_array) {
+  scan_program(cm.program, &r.paths);
+  if (!cm.write_array)
     r.paths.wa = "none";
-  } else if (cm.write_array->interp) {
-    r.paths.wa =
-        !cm.write_array->truncated ? "graph+interp" : "truncated+interp";
-  } else {
-    r.paths.wa = cm.write_array->columns.empty() ? "empty" : "graph";
-  }
+  else
+    r.paths.wa = cm.write_array->truncated         ? "refused"
+                 : cm.write_array->columns.empty() ? "empty"
+                                                   : "graph";
 
   std::unique_ptr<Executor> ex;
   try {
-    ex = std::make_unique<Executor>(std::move(cm.graph));
-    cm.bind(*ex);
+    ex = std::make_unique<Executor>(std::move(cm.program));
   } catch (const std::exception& e) {
     r.eval_error = e.what();
     return r;
@@ -535,7 +461,7 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
     r.check = at([](int64_t i) { return check_point(i, 0); });
     r.has_check = true;
   }
-  r.paths.memo_hits = diagnostics.sum("memo_hits=");
+  r.paths.table_calls = diagnostics.sum("data_only_calls=");
   r.paths.diagnostics = fnv1a(diagnostics.text());
   if (!r.evaluated) return r;
 
@@ -548,12 +474,12 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
         ex->gradient(grad.data());
       }
       auto& wa = *cm.write_array;
-      // The graph side, if any of the section lowered. A truncated graph
-      // still holds a real prefix and the prefix is worth differencing.
-      if (!wa.columns.empty()) {
+      if (wa.truncated)
+        r.wa_error = "graph write_array: write_array cannot be compiled: " +
+                     *wa.truncated;
+      if (!wa.truncated && !wa.columns.empty()) {
         try {
-          Executor wex(std::move(wa.graph));
-          wa.bind(wex);
+          Executor wex(std::move(wa.program));
           for (int64_t i = 0; i < wex.n_params(); ++i)
             wex.params_data()[i] = draw_point(i, variant);
           WaRng graph_rng(1234);
@@ -568,25 +494,7 @@ inline Run evaluate(const std::string& mir_text, const DataMap& data,
           r.wa_error = std::string("graph write_array: ") + e.what();
         }
       }
-      if (wa.interp) {
-        try {
-          // Two seeds, one interpreter: the columns that move between them
-          // are the RNG-tainted ones, and they are excluded rather than
-          // compared. Column DISCOVERY happens on the first eval, so the
-          // second eval is guaranteed the same column list.
-          WaRng rng_a(1234);
-          r.interp_row = wa.interp->eval(cm.constrained_env(*ex), rng_a);
-          r.interp_names = CompiledModel::csv_names(wa.interp->columns());
-          WaRng rng_b(987654321u);
-          r.interp_row_b = wa.interp->eval(cm.constrained_env(*ex), rng_b);
-          r.have_interp_row = true;
-        } catch (const std::exception& e) {
-          r.wa_error += std::string(r.wa_error.empty() ? "" : "; ") +
-                        "interp write_array: " + e.what();
-        }
-      }
-      r.paths.wa_columns =
-          r.have_graph_row ? r.graph_names.size() : r.interp_names.size();
+      r.paths.wa_columns = r.graph_names.size();
     }
   } catch (const std::exception& e) {
     r.wa_error += std::string(r.wa_error.empty() ? "" : "; ") + e.what();
@@ -757,11 +665,7 @@ struct Result {
   int failures = 0;
   int declared = 0;
   int within_tol = 0;
-  // Row 5's accounting, so a fully RNG-tainted section reports zero columns
-  // compared instead of passing vacuously.
-  int wa_compared = 0;
-  int wa_rng_excluded = 0;
-  int wa_name_excluded = 0;
+  // The default configuration evaluated a write_array row.
   bool wa_ran = false;
   Paths paths;  // the default configuration's
   // Per configuration, because "which engines does this model reach" has a
@@ -821,27 +725,11 @@ class Matrix {
           index.find(c.baseline.empty() ? "default" : c.baseline);
       if (base_it == index.end()) continue;
       const Paths& base_paths = runs[base_it->second].paths;
-      if (c.requires_op == Requires::RegionMap && base_paths.region_maps == 0)
-        continue;
       index[c.name] = runs.size();
       runs.push_back(
           evaluate(mir_text, data, c, variant, false, points, opt_.corpus));
       res_.compiled[c.name] = runs.back().compiled;
       res_.by_config[c.name] = runs.back().paths;
-    }
-    // Necessity islands are the ones STANLI_NO_ISLAND leaves standing: it
-    // disables the carver and nothing else, and the carver cannot absorb an
-    // OP_ISLAND (islands do not nest), so the subtraction is exact.
-    if (res_.compiled["no_island"]) {
-      const int necessity = res_.by_config["no_island"].islands;
-      for (auto& [name, p] : res_.by_config) {
-        p.necessity = necessity;
-        p.carved = p.islands - necessity;
-      }
-      res_.paths = res_.by_config["default"];
-      // So the failure blocks below print the split too.
-      for (size_t i = 0; i < runs.size(); ++i)
-        runs[i].paths = res_.by_config[runs[i].config];
     }
 
     for (size_t i = 1; i < runs.size(); ++i) {
@@ -853,7 +741,7 @@ class Matrix {
           base.paths.diagnostics != runs[i].paths.diagnostics;
       if (!baseline.empty()) compare_run(base, runs[i]);
     }
-    if (want("wa")) compare_write_array(runs[0]);
+    if (want("wa")) check_write_array(runs[0]);
     if (opt_.only.empty() && opt_.variant < 0 &&
         opt_.points >= kDefaultPoints && debug_switches_available())
       report_unused_entries();
@@ -922,83 +810,22 @@ class Matrix {
     }
   }
 
-  // Row 5: the write_array graph against the interpreted write_array, same
-  // model, same draw, both engines attached by STANLI_WA_FORCE_INTERP.
-  void compare_write_array(const Run& a) {
-    const std::string pair = "graph/wa_interp";
-    if (!a.have_graph_row && !a.have_interp_row) return;  // no section
-    if (a.have_graph_row && !a.have_interp_row) {
-      // A truncated graph evaluated only a prefix, so success says nothing
-      // about a rejection in the unlowered suffix. Keep complete-graph
-      // outcome comparisons strict; report this incomplete comparison.
-      if (a.paths.wa == "truncated+interp") {
-        line(
-            "CROSS NOTE " + opt_.model +
-            " write_array prefix succeeded but the full interpreter refused: " +
-            a.wa_error);
-        return;
-      }
-      // The graph lowered the section and the interpreter refused it. That
-      // is the loud form of the gap this axis exists to find: a
-      // generated-quantities function one vocabulary table has and another
-      // does not, so the section has one implementation rather than two and
-      // no cross-check at all. Declarable, like any other divergence, but
-      // never silent.
-      if (const LedgerEntry* e = led_.find(opt_.model, "write_array", pair)) {
-        used_.insert(e);
-        ++res_.declared;
-        return;
-      }
-      emit_pair(pair, "write_array", "graph", "produced a row", "wa_interp",
-                a.wa_error.empty() ? "produced no row" : a.wa_error, a.paths);
+  // Row 5: the write_array graph evaluates at the draw. There is no second
+  // write_array engine to difference it against, so this only requires a
+  // row whenever the section lowered and the log density evaluated.
+  void check_write_array(const Run& a) {
+    if (!a.have_graph_row && a.wa_error.empty()) return;  // no section
+    if (a.have_graph_row) {
+      res_.wa_ran = true;
       return;
     }
-    if (!a.have_graph_row) {
-      // The mirror case is not a failure: a section the graph could not
-      // lower at all is reported as truncation on the coverage line, and
-      // the interpreter being its only engine is the thing that line says.
-      line("CROSS NOTE " + opt_.model +
-           " write_array is interpreter-only, no graph row to compare");
+    if (const LedgerEntry* e = led_.find(opt_.model, "write_array", "graph")) {
+      used_.insert(e);
+      ++res_.declared;
       return;
     }
-    res_.wa_ran = true;
-    // Name sets first: an RNG draw feeding an integer size or index moves
-    // the column SET, not just values, and intersecting without saying so
-    // would hide that.
-    std::map<std::string, size_t> gi, ii;
-    for (size_t k = 0; k < a.graph_names.size(); ++k) gi[a.graph_names[k]] = k;
-    for (size_t k = 0; k < a.interp_names.size(); ++k)
-      ii[a.interp_names[k]] = k;
-    std::vector<std::string> only_graph, only_interp;
-    for (const auto& [n, k] : gi)
-      if (!ii.count(n)) only_graph.push_back(n);
-    for (const auto& [n, k] : ii)
-      if (!gi.count(n)) only_interp.push_back(n);
-    res_.wa_name_excluded = (int)(only_graph.size() + only_interp.size());
-    if (res_.wa_name_excluded > 0)
-      line("CROSS NOTE " + opt_.model + " write_array column sets differ: " +
-           std::to_string(only_graph.size()) + " graph-only" +
-           (only_graph.empty() ? "" : " (" + only_graph.front() + " ...)") +
-           ", " + std::to_string(only_interp.size()) + " interp-only" +
-           (only_interp.empty() ? "" : " (" + only_interp.front() + " ...)"));
-
-    for (const auto& [name, k] : gi) {
-      auto it = ii.find(name);
-      if (it == ii.end()) continue;
-      const size_t j = it->second;
-      if (k >= a.graph_row.size() || j >= a.interp_row.size()) continue;
-      // RNG taint: the interpreter drew this column from a stream, so the
-      // two seeds moved it. The graph receives the first interpreter seed,
-      // which tests exact same-stream behavior separately; this matrix still
-      // excludes stochastic values so it compares only deterministic columns.
-      if (!same_bits(a.interp_row[j], a.interp_row_b[j])) {
-        ++res_.wa_rng_excluded;
-        continue;
-      }
-      ++res_.wa_compared;
-      check_values(pair, name, a.graph_row[k], a.interp_row[j], "graph",
-                   "wa_interp", a.paths);
-    }
+    line("CROSS NOTE " + opt_.model +
+         " write_array threw at the draw: " + a.wa_error);
   }
 
   void check(const Run& a, const Run& b, const std::string& pair,
@@ -1075,8 +902,6 @@ class Matrix {
     const std::string right =
         slash == std::string::npos ? pair : pair.substr(slash + 1);
     std::string prefix = env_prefix(right);
-    if (right == "wa_interp" || right == "graph")
-      prefix = "STANLI_WA_FORCE_INTERP=1 ";
     const size_t w =
         name_a.size() > name_b.size() ? name_a.size() : name_b.size();
     line("CROSS FAIL " + opt_.model + " " + quantity + " " +
@@ -1127,41 +952,25 @@ inline Result run_matrix(const std::string& mir_text, const DataMap& data,
 
 // ---- the coverage report ---------------------------------------------------
 
-// `--paths`: which engines a model actually reaches. Two compiles, because
-// the necessity/carved split is the difference the carver makes and there
-// is no per-island flag saying which produced it.
+// `--paths`: which engines a model actually reaches.
 inline Paths path_report(const std::string& mir_text, const DataMap& data,
                          std::string* error) {
   Paths p;
   {
-    EnvScope env({"STANLI_WA_FORCE_INTERP"});
     try {
       CompiledModel cm = compile_model(mir_text, data);
-      scan_graph(cm.graph, &p);
+      scan_program(cm.program, &p);
       if (!cm.write_array)
         p.wa = "none";
-      else if (cm.write_array->interp)
-        p.wa = !cm.write_array->truncated ? "graph+interp" : "truncated+interp";
       else
-        p.wa = cm.write_array->columns.empty() ? "empty" : "graph";
+        p.wa = cm.write_array->truncated         ? "refused"
+               : cm.write_array->columns.empty() ? "empty"
+                                                 : "graph";
       p.wa_columns =
           cm.write_array ? cm.write_array->columns.size() : (size_t)0;
     } catch (const std::exception& e) {
       if (error) *error = e.what();
       return p;
-    }
-  }
-  {
-    EnvScope env({"STANLI_NO_ISLAND"});
-    try {
-      CompiledModel cm = compile_model(mir_text, data);
-      Paths q;
-      scan_graph(cm.graph, &q);
-      p.necessity = q.islands;
-      p.carved = p.islands - q.islands;
-    } catch (const std::exception&) {
-      // The carver-off compile failing is itself worth nothing here; the
-      // matrix reports it as an outcome mismatch.
     }
   }
   return p;

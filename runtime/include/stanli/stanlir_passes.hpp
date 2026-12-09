@@ -1,0 +1,278 @@
+// Compile-time optimization passes on StanLIR, run on one function before
+// build_reverse_ad.
+//
+// Every pass works on the whole function, including the regions of For,
+// While and If ops, and keeps Stan's semantics: an op with kEffect or
+// kMayThrow is removed only when a proof shows that it cannot run or cannot
+// throw, kStaticVar is never changed on a surviving value, and a value keeps
+// its ValueId and Type when its defining op is rewritten.
+//
+// Floating-point modes. No pass keeps the sign of a zero result (x + 0 -> x
+// may turn -0.0 into +0.0). Beyond that:
+//   - Strict keeps the bits of every value and of every gradient: no FMA,
+//     no change to how the target is summed, and no rewrite that changes how
+//     the adjoint of a parameter-dependent value is accumulated (CSE, LICM,
+//     identities and store forwarding then apply only to values that no
+//     parameter reaches, which have no adjoint).
+//   - Default keeps the order in which the target is summed but may fuse
+//     a * b + c into an FMA, may scale a repeated target term and may
+//     reassociate adjoint sums (merging or hoisting parameter-dependent
+//     values).
+//   - Fast also splits sums that are added to the target into one term each.
+#ifndef STANLI_STANLIR_PASSES_HPP
+#define STANLI_STANLIR_PASSES_HPP
+
+#include <stanli/stanlir.hpp>
+
+#include <cstdint>
+
+namespace stanli {
+namespace ir {
+
+enum class FpMode : uint8_t {
+  Default,
+  Fast,
+  Strict,
+};
+
+struct PassOptions {
+  FpMode fp_mode = FpMode::Default;
+  bool const_fold = true;
+  bool licm = true;
+  // Loop unswitching (pass_unswitch_loops).
+  bool unswitch = true;
+  bool cse = true;
+  bool eigen_share = true;
+  bool target_sums = true;
+  bool gp_cov_fusion = true;
+  bool store_forward = true;
+  // Counts the Inserts that build_reverse_ad's coalesce_versions can update
+  // in place; the IR is not changed (see pass_forward_stores_and_inplace).
+  bool inplace_coalesce = true;
+  bool fuse_fma = true;  // off in FpMode::Strict whatever this says
+  bool dense_blas = true;
+  bool vectorize_for_interp = false;
+  bool dce = true;
+  // Data for folding values that depend only on constants and data (Arg).
+  // Without it, Module::data_pool is used when it is not empty; without
+  // either, only values that depend on constants alone are folded.
+  const double* data_ptr = nullptr;
+  int64_t data_size = 0;
+};
+
+struct PassStats {
+  int const_folded = 0;
+  int data_folded = 0;
+  int algebraic_rewrites = 0;
+  int licm_hoisted = 0;
+  int cse_eliminated = 0;
+  int eigen_shared = 0;
+  int target_terms_split = 0;
+  int target_terms_scaled = 0;
+  int gp_diag_fused = 0;
+  int stores_forwarded = 0;
+  int dead_stores_elided = 0;
+  int inplace_coalesced = 0;
+  int fma_fused = 0;
+  int dense_blas_rewrites = 0;
+  int loops_vectorized = 0;
+  int branches_folded = 0;
+  int loops_unswitched = 0;
+  int carried_pruned = 0;
+  int ops_removed = 0;
+  int data_tables = 0;
+  int compacted_loops = 0;
+  int dots_fused = 0;
+  int target_terms_summed = 0;
+};
+
+// Fast: a scalar sum a + b + ... whose partial sums nothing else reads
+// becomes one TargetAdd per term, without the terms that are the constant
+// +0.0. Default and Fast: k TargetAdds of one value in one region become one
+// TargetAdd of k * value. Strict: no change.
+void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                            PassStats* stats = nullptr);
+
+// Strict and default modes. A run of more than kPlainSumMax TargetAdds in
+// the function's top-level region becomes one TargetAdd of the sum of their
+// terms, placed where the last one was. Each term must be a scalar call of
+// one density kernel (the same opcode and variant), read only by its own
+// TargetAdd, and every term must have the same depth: the longest chain of
+// top-level ops that leads to it. Such a run is a loop of scalar density
+// calls that lowering unrolled, for instance because the call needs its
+// integer outcome at compile time. The graph engine rerolled such a loop
+// into one vector call, which adds its terms with pairwise_sum
+// (pairwise_sum.hpp), and the tests/ulp_ledger.json bounds of those models
+// were measured on that sum. The sum here is pairwise_sum's, op for op,
+// which is what the vector bernoulli_logit_lpmf adds. Some other vector
+// densities group a long sum in blocks (sum_of_terms in density_fused.cpp),
+// so their targets can differ in the last bits. A term that a value
+// carried from trip to trip reaches is one level deeper on each trip, so a
+// recurrence stays in CmdStan's order, as it did when the graph engine
+// could not reroll it. A TargetAdd of another term, a change of kernel or
+// of depth, or an op whose regions add to the target ends a run. The terms'
+// adjoints are 1 either way, so the gradient does not change. Returns the
+// number of runs summed.
+int pass_sum_density_runs(Module& m, uint32_t fn_idx,
+                          PassStats* stats = nullptr);
+// Runs of scalar density terms become one vector call (stanlir_reroll.cpp).
+int pass_reroll_densities(Module& m, uint32_t fn_idx, FpMode mode);
+
+// A GP covariance kernel (OP_GP_COV, square form) whose result then gets one
+// scalar added to each diagonal element, in an unrolled chain or a For loop
+// over the diagonal, takes that scalar as its jitter input instead.
+void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
+                                   PassStats* stats = nullptr);
+
+// Proves indices in range (constants, and affine functions of a For index
+// with constant bounds), folds constants, applies exact algebraic
+// identities, evaluates values that depend only on constants and data once
+// at compile time, and hoists loop-invariant ops out of For and While loops.
+void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
+                              const PassOptions& opt,
+                              PassStats* stats = nullptr);
+
+// Scoped common-subexpression elimination: an op reuses an identical op
+// that dominates it (an outer region, an earlier op of its own region, or
+// a While's before region for its after region). Branches of one If do not
+// share.
+void pass_cse(Module& m, uint32_t fn_idx, const PassOptions& opt,
+              PassStats* stats = nullptr);
+
+// eigenvalues_sym and eigenvectors_sym of one matrix: the dominating op
+// also writes the other half (a second output) and the other op copies it
+// (variant kEigFromPair) instead of running its own solver.
+void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats = nullptr);
+
+// Store-to-load forwarding through Insert, Broadcast and Concat, removal of
+// overwritten element stores, and full-extent Insert chains replaced by one
+// Concat. Storage sharing itself stays with coalesce_versions, which
+// build_reverse_ad runs on the functions that it generates.
+void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
+                                     const PassOptions& opt,
+                                     PassStats* stats = nullptr);
+
+// a * b + c, c + a * b, a * b - c and c - a * b become TernaryOp::Fma when
+// the product has no other use, is in the same region and has the result's
+// size. Does nothing when `allow_fma` is false.
+void pass_fuse_fma(Module& m, uint32_t fn_idx, bool allow_fma,
+                   PassStats* stats = nullptr);
+
+// accelerate_dense_ops on CallKernel sites: a large dense op gets the
+// kernel that calls Accelerate. Does nothing in a build without
+// STANLI_ACCELERATE or where the accelerated kernels are off.
+void pass_dense_blas(Module& m, uint32_t fn_idx, PassStats* stats = nullptr);
+
+// A For loop with constant bounds whose body maps elements of loop-invariant
+// containers to the elements of a carried container (or to one TargetAdd)
+// becomes the same elementwise ops on whole containers. For runs without
+// generated code; the adjoint sums of a value read twice per trip may be
+// grouped differently.
+void pass_vectorize_for_interp(Module& m, uint32_t fn_idx,
+                               PassStats* stats = nullptr);
+
+// Folds If ops with a constant condition, For loops with zero or one trip
+// and While loops whose first condition is constant false; prunes dead loop
+// carried values; propagates copies; removes dead ops.
+void pass_dce_and_cleanup(Module& m, uint32_t fn_idx,
+                          PassStats* stats = nullptr);
+
+// Sets kKeepUnread and kMayThrow on each op whose value nothing reads and
+// that Stan would still evaluate to some effect: a Stan Math function that
+// may reject its arguments, or (outside forward-only programs) an op of
+// parameter-dependent values whose pullback may meet a non-finite partial.
+// Call it once on a freshly lowered function, before any pass makes ops
+// dead by rewriting their readers. Returns the number of ops marked.
+int mark_unread_ops(Module& m, uint32_t fn_idx, bool forward_only);
+
+// Drops the constants that no op of any function reads from Module::pool.
+// Passes append a new constant for every value they fold and never free the
+// old one, so a pool can grow to many times what the program reads; the JIT
+// serializes the whole pool (SLR1), and a large one makes it refuse the
+// module. Every Const op that a function body reaches keeps its values at a
+// new offset. A Const that no body reaches is never run; it points at a
+// shared block of zeros so that its offset stays in range. Returns the
+// number of doubles removed.
+int64_t compact_pool(Module& m);
+
+struct LoopTableOptions {
+  // Largest total size of the tables, over every loop of the function.
+  int64_t cap_bytes = int64_t{64} << 20;
+  // Largest number of op evaluations (trips times data-only ops) that one
+  // loop may spend at compile time.
+  int64_t max_evals = int64_t{1} << 24;
+};
+
+// The per-trip data table pass on StanLIR: the compile-time probe of loops
+// with constant bounds. First, active-trip compaction: a For loop whose body
+// does all its work under one guard If, where the guard can only hold when
+// data-only values of the trip are nonzero and its else branch passes the
+// carried values through, runs only the trips where those values are
+// nonzero, in ascending order, reading the trip index from a table. It
+// applies when that skips at least half the trips; a loop with no active
+// trip runs zero times. Then the tables: in a For loop with constant
+// bounds, a scalar that depends only on the trip index, constants and data
+// (the Arg data that pass_const_fold_and_licm reads), and that takes more
+// than indexing to compute, is computed for every trip at compile time with
+// the interpreter. The loop then reads it from a constant table at the
+// trip index. The values have the bits that the loop would compute, so the
+// log density and its gradient do not change. A loop where any trip of the
+// data-only slice throws stays as it is, so it throws at run time; so does a
+// loop over LoopTableOptions' limits. Innermost loops go first. Not part of
+// run_stanlir_passes. Returns the number of values tabled plus the number
+// of loops compacted.
+int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                          const LoopTableOptions& topt = {},
+                          PassStats* stats = nullptr);
+
+// Loop unswitching. A For whose body holds, at its top level, an If on a
+// condition that the loop does not define (data, or a test of a value
+// computed before the loop) becomes If(c) { the loop } else { the loop },
+// and each copy folds the branch, so the condition is tested once instead
+// of once per trip; the folding then reaches the flags with which an
+// inlined function returns early, and the conditions that those decide.
+// The pass moves no arithmetic, so the strict mode keeps the bits of every
+// value and gradient. In the other modes, the passes that may contract or
+// regroup arithmetic see the copies and can round differently. Copies are
+// bounded per loop and per function. Returns the number of loops
+// unswitched.
+int pass_unswitch_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                        PassStats* stats = nullptr);
+
+// Fast mode: a For loop with at most `max_trips` trips, whose bounds are
+// constants or scalar data, whose body calls a density and holds no loop, no
+// stateful kernel and no Rng, and whose trips hold at most `max_ops` ops in
+// all, is unrolled. Its trips then run every op in the same order, effects
+// included, so the values do not change; the later passes see one
+// straight-line copy per trip, so a branch on data folds and fast-mode CSE
+// merges the calls that repeat.
+// Returns the number of loops unrolled.
+int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
+                              const PassOptions& opt, int64_t max_trips = 32,
+                              int64_t max_ops = 4096,
+                              PassStats* stats = nullptr);
+
+// OP_DOT (variant 0 or kDotEigen) of a run Gather (kGatherRun) that only
+// the dot reads, in the same region, becomes one DotRun that reads the run
+// in the Gather's base, so the run is never copied, saved on the tape or
+// scattered back as an adjoint. The value is the same, bit for bit, and so
+// is the gradient. Each side fuses on its own; a side that is not a run, or
+// does not fuse, is a run of its whole value from 0. With `gradient`, a
+// side whose other side may take an adjoint fuses only when its base is a
+// parameter, or an Arg or Const defined outside every loop: the Bwd then
+// reads its elements in the base, which nothing overwrites. The range
+// checks of the runs move to the dot, so no op with an effect, or that may
+// throw, may lie between the first fused Gather and the dot. Run last,
+// right before AD. Returns the number of dots fused.
+int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
+                       PassStats* stats = nullptr);
+
+// Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
+// (already differentiated) are left alone.
+PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
+                             const PassOptions& opt = {});
+
+}  // namespace ir
+}  // namespace stanli
+
+#endif

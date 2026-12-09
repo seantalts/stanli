@@ -736,8 +736,8 @@ STANLI_BINOMIAL_FWD(binomial_logit_fwd, binomial_logit_lpmf, true)
 // the binomial's.
 void beta_binomial_fwd(KernelCtx& ctx) {
   if (density_mode(ctx).elementwise) {
-    // One value per element, as the binomials above: partition and the
-    // observation collapse both ask for it.
+    // One value per element, as the binomials above: the observation
+    // collapse (stanlir_collapse.cpp) asks for it.
     const IntGroups groups = binomial_groups(ctx);
     const IntGroup& g1 = groups.group[0];
     const IntGroup& g2 = groups.group[1];

@@ -4,4 +4,4 @@ model {
 }
 
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: COMPILE_FAIL cholesky_decompose: needs a square matrix
+// STANLI-LIT-EXPECT: COMPILE_FAIL log_prob cannot be compiled: cholesky_decompose: needs a square matrix

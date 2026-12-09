@@ -5,11 +5,11 @@
 // adds the same doubles in double-double arithmetic, which is exact to far
 // below one ULP of the result.
 #include "density_ops.hpp"
-#include "graph_helpers.hpp"
+#include "oplist.hpp"
 #include "expect.hpp"
 
 #include <stanli/extrema_grouping.hpp>
-#include <stanli/graph.hpp>
+#include "oplist.hpp"
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -37,7 +37,7 @@ std::vector<double> terms(int64_t n, double base, int64_t period) {
 }
 
 // lp = sum(w .* t), so each element of t receives adjoint w[i].
-int weighted_sum(Graph& g, int t, int w) {
+int weighted_sum(OpList& g, int t, int w) {
   const int64_t n = g.slots[(size_t)t].len;
   const int prod = g.add_slot(n, false), lp = g.add_slot(1, false);
   g.add_op(OP_MUL, {t, w}, prod);
@@ -75,7 +75,7 @@ void test_broadcast_scalar_adjoints() {
       {"fma x*x+s", OP_FMA, 2, 3, sum_w.value()},
   };
   for (const Case& c : cases) {
-    Graph g;
+    OpList g;
     const int s = g.add_slot(1, true);
     const int xs = g.add_slot(kN, false), ws = g.add_slot(kN, false);
     const int t = g.add_slot(kN, false);
@@ -86,7 +86,7 @@ void test_broadcast_scalar_adjoints() {
     for (int k = 0; k < c.n_in; ++k) op.in[k] = k == c.scalar_at ? s : xs;
     g.ops.push_back(op);
     weighted_sum(g, t, ws);
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     ex.param_ptr(s)[0] = 0.3;
     for (int64_t i = 0; i < kN; ++i) {
       ex.value_ptr(xs)[i] = x[(size_t)i];
@@ -118,12 +118,12 @@ void test_gather_adjoints() {
       idx[(size_t)i] = (int)(c.sorted ? i * c.slots / c.n : i % c.slots);
       want[(size_t)idx[(size_t)i]].add(w[(size_t)i]);
     }
-    Graph g;
+    OpList g;
     const int x = g.add_slot(c.slots, true), xs = g.add_slot(c.n, false);
     const int ws = g.add_slot(c.n, false);
     g.add_op(OP_GATHER, {x}, xs, idx);
     weighted_sum(g, xs, ws);
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     for (int64_t j = 0; j < c.slots; ++j) ex.param_ptr(x)[j] = 0.5 + j;
     for (int64_t i = 0; i < c.n; ++i) ex.value_ptr(ws)[i] = w[(size_t)i];
     std::vector<double> grad((size_t)c.slots);
@@ -142,7 +142,7 @@ void test_elementwise_density_scalar_adjoint() {
   const std::vector<double> y = terms(kN, 0.2, 101);
   ExactSum want;
   for (double v : y) want.add(v);
-  Graph g;
+  OpList g;
   const int ys = g.add_slot(kN, false), mu = g.add_slot(1, true);
   const int sigma = g.add_slot(1, false), out = g.add_slot(kN, false);
   const int lp = g.add_slot(1, false);
@@ -151,7 +151,7 @@ void test_elementwise_density_scalar_adjoint() {
       DensityMode{0x2u, /*elementwise=*/true, /*propto=*/false}.byte();
   g.add_op(OP_SUM_VEC, {out}, lp);
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (int64_t i = 0; i < kN; ++i) ex.value_ptr(ys)[i] = y[(size_t)i];
   ex.param_ptr(mu)[0] = 0.0;
   ex.value_ptr(sigma)[0] = 1.0;
@@ -189,14 +189,14 @@ void test_ordered_logistic_cutpoints() {
       magnitude[k].add(std::abs(c(k).adj()));
     }
   }
-  Graph g;
+  OpList g;
   const int ls = g.add_slot(kN, false), cs = g.add_slot(kCuts, true);
   const int lp = g.add_slot(1, false);
   g.add_op(OP_ORDERED_LOGISTIC_LPMF, {ls, cs}, lp,
            testutil::vectorized_idata(y, kCuts, {1}, 0));
   g.ops.back().variant = 0x02u;
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (int64_t i = 0; i < kN; ++i) ex.value_ptr(ls)[i] = eta[(size_t)i];
   for (int k = 0; k < kCuts; ++k) ex.param_ptr(cs)[k] = cut_values[k];
   std::vector<double> grad(kCuts);
@@ -211,12 +211,12 @@ void test_merged_term_sum() {
   const std::vector<double> x = terms(kN, -0.9, 91);
   ExactSum want;
   for (double v : x) want.add(v);
-  Graph g;
+  OpList g;
   const int xs = g.add_slot(kN, true), lp = g.add_slot(1, false);
   g.add_op(OP_SUM_VEC, {xs}, lp);
   g.ops.back().variant = (uint8_t)SumGrouping::Pairwise;
   g.result_slot = lp;
-  Executor ex(std::move(g));
+  OpListRunner ex(std::move(g));
   for (int64_t i = 0; i < kN; ++i) ex.param_ptr(xs)[i] = x[(size_t)i];
   std::vector<double> grad((size_t)kN);
   const double value = ex.gradient(grad.data());
@@ -256,11 +256,11 @@ void test_sum_and_mean_values() {
       expect_ulp("sum_grouped " + std::to_string((int)grouping) + at,
                  sum_grouped(x.data(), n, grouping, 1), want.value(), 1);
     for (const uint16_t opcode : {OP_SUM_VEC, OP_MEAN}) {
-      Graph g;
+      OpList g;
       const int xs = g.add_slot(n, true), out = g.add_slot(1, false);
       g.add_op(opcode, {xs}, out);
       g.result_slot = out;
-      Executor ex(std::move(g));
+      OpListRunner ex(std::move(g));
       for (int64_t i = 0; i < n; ++i) ex.param_ptr(xs)[i] = x[(size_t)i];
       std::vector<double> grad((size_t)n);
       const double value = ex.gradient(grad.data());
@@ -340,13 +340,13 @@ void check_summed_density(const std::string& name, uint16_t opcode, bool propto,
   }
   const auto run = [&](const std::vector<double>& values,
                        std::vector<double>& grad) {
-    Graph g;
+    OpList g;
     const int a = g.add_slot((int64_t)values.size(), true),
               lp = g.add_slot(1, false);
     g.add_op(opcode, {a}, lp, y);
     g.ops.back().variant = DensityMode{0x1u, false, propto}.byte();
     g.result_slot = lp;
-    Executor ex(std::move(g));
+    OpListRunner ex(std::move(g));
     for (size_t i = 0; i < values.size(); ++i) ex.param_ptr(a)[i] = values[i];
     grad.assign(values.size(), 0.0);
     return ex.gradient(grad.data());

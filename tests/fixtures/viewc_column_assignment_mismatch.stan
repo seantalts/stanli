@@ -6,4 +6,4 @@ model {
 }
 
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: COMPILE_FAIL assignment width mismatch for M
+// STANLI-LIT-EXPECT: EVAL_FAIL vector[omni] assign: assigning variable M (3) and right hand side (2) must match in size

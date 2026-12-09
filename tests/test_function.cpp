@@ -1,6 +1,7 @@
 #include <stanli/function.hpp>
 #include <stanli/capi.h>
 #include <cstdlib>
+#include "build_expectations.hpp"
 #include "expect.hpp"
 #include "stdout_capture.hpp"
 
@@ -41,8 +42,7 @@ stanli::DataMap::Entry compiled_call(stanli::Function& function,
   auto result = function(args);
   const auto report = diagnostic.finish();
   const bool compiled =
-      report.find("\"value_engine\":\"register_program\"") !=
-          std::string::npos &&
+      report.find("\"value_engine\":\"stanlir\"") != std::string::npos &&
       report.find("\"interpreter_events\":[]") != std::string::npos &&
       report.find("\"event\":") == std::string::npos;
   if (!compiled)
@@ -110,6 +110,7 @@ void typed_boundary(const std::string& mir) {
 int main() {
   using stanli::DataMap;
   using stanli::Function;
+  if (!embedded_stanc_matches_build()) return 1;
 
   try {
     const std::string source = slurp("tests/fixtures/standalone_compiled.stan");

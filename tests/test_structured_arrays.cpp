@@ -1,7 +1,7 @@
 // Outer arrays of structured parameter transforms, against literals produced
 // by generated Stan and Reference BridgeStan. This test keeps raw sampler
 // order, constrained serialization order, and unconstrained naming separate
-// across Graph, compiled/direct-interpreted write_array, and BridgeStan.
+// across OpList, compiled/direct-interpreted write_array, and BridgeStan.
 #include "portable_mir_writer.hpp"
 #include "structured_array_oracles.hpp"
 
@@ -11,7 +11,6 @@
 #include <stanli/bridgestan_internal.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/mir.hpp>
-#include <stanli/wa_interp.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -106,7 +105,7 @@ std::vector<double> materialize(
   return out;
 }
 
-void test_graph_and_write_array(int B, const std::string& mir) {
+void test_log_prob_and_write_array(int B, const std::string& mir) {
   using namespace stanli;
   const std::string tag = "B=" + std::to_string(B);
   DataMap data;
@@ -116,8 +115,7 @@ void test_graph_and_write_array(int B, const std::string& mir) {
 
   expect_count(tag + " compiled unconstrained", cm.n_unconstrained,
                oracle::n_unc(B));
-  Executor ex(std::move(cm.graph));
-  cm.bind(ex);
+  Executor ex(std::move(cm.program));
   expect_count(tag + " executor parameters", ex.n_params(), oracle::n_unc(B));
   for (size_t i = 0; i < q.size(); ++i) ex.params_data()[i] = q[i];
   std::vector<double> grad(q.size());
@@ -132,10 +130,9 @@ void test_graph_and_write_array(int B, const std::string& mir) {
     fail(tag + " has no compiled write_array");
     return;
   }
-  if (cm.write_array->truncated.has_value() || cm.write_array->interp)
+  if (cm.write_array->truncated.has_value())
     fail(tag + " unexpectedly fell back from compiled write_array");
-  Executor wex(std::move(cm.write_array->graph));
-  cm.write_array->bind(wex);
+  Executor wex(std::move(cm.write_array->program));
   for (size_t i = 0; i < q.size(); ++i) wex.params_data()[i] = q[i];
   wex.run_forward_only();
   expect_names(tag + " compiled write_array",
@@ -144,29 +141,6 @@ void test_graph_and_write_array(int B, const std::string& mir) {
   expect_values(tag + " compiled write_array",
                 materialize(wex, cm.write_array->columns),
                 oracle::write_values(B));
-
-  auto prog = std::make_shared<mir::Program>(stanli::decode_program(mir));
-  std::map<std::string, DataMap::Entry> base;
-  DataMap::Entry b;
-  b.is_int = true;
-  b.i = {B};
-  b.r = {(double)B};
-  base["B"] = b;
-  for (const char* flag :
-       {"emit_transformed_parameters__", "emit_generated_quantities__"}) {
-    DataMap::Entry one;
-    one.is_int = true;
-    one.i = {1};
-    one.r = {1.0};
-    base[flag] = one;
-  }
-  WaInterp interpreted(prog, std::move(base));
-  WaRng rng(1234);
-  const std::vector<double> row = interpreted.eval(cm.constrained_env(ex), rng);
-  expect_names(tag + " interpreted write_array",
-               CompiledModel::csv_names(interpreted.columns()),
-               oracle::write_names(B));
-  expect_values(tag + " interpreted write_array", row, oracle::write_values(B));
 }
 
 void test_bridgestan(int B, const std::string& mir) {
@@ -327,7 +301,7 @@ int main() {
   const std::string mir = slurp("tests/fixtures/structured_arrays.mir");
   for (int B = 0; B <= 2; ++B) {
     try {
-      test_graph_and_write_array(B, mir);
+      test_log_prob_and_write_array(B, mir);
       test_bridgestan(B, mir);
     } catch (const std::exception& e) {
       fail("B=" + std::to_string(B) + " threw: " + e.what());

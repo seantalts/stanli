@@ -158,11 +158,14 @@ int main() {
   }
   expect(sequential["conj"].find("sample rc 0") != std::string::npos,
          "the reference run samples");
-  expect(sequential["wapar_wa_fallback"].find("MIR interpreter") !=
-             std::string::npos,
-         "the interpreter warning reaches the binding");
-  expect(sequential["wapar_lp_error"].find("append_row column mismatch") !=
-             std::string::npos,
+  expect(sequential["wapar_wa_fallback"].find("MIR interpreter") ==
+                 std::string::npos &&
+             sequential["wapar_wa_fallback"].find("sample rc 0") !=
+                 std::string::npos,
+         "write_array needs no interpreter and the model samples");
+  expect(sequential["wapar_lp_error"].find(
+             "log_prob cannot be compiled: an extent or index is not an "
+             "integer known at compile time") != std::string::npos,
          "the log_prob error reaches the binding");
 
   {
@@ -173,11 +176,11 @@ int main() {
     for (const Model& m : models)
       expect_same("C ABI " + m.name + " under STANLI_NO_INTERPRETER",
                   account(m, STANLI_PARALLEL_WA_FORCE), want[m.name]);
-    expect(want["wapar_wa_fallback"].find("STANLI_NO_INTERPRETER") !=
-               std::string::npos,
-           "the strict switch refuses the fallback model");
-    expect(want["wapar_both_error"].find("append_row column mismatch") !=
-               std::string::npos,
+    expect(want["wapar_wa_fallback"] == sequential["wapar_wa_fallback"],
+           "the strict switch leaves a model without fallback unchanged");
+    expect(want["wapar_both_error"].find(
+               "log_prob cannot be compiled: an extent or index is not an "
+               "integer known at compile time") != std::string::npos,
            "the log_prob error wins when both sides fail");
   }
 

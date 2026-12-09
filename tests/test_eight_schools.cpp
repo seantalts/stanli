@@ -1,8 +1,8 @@
-// Eight schools (non-centered): graph log_prob + full 10-dim gradient vs a
-// var reference coded with the same formulas in the same op order, at three
-// fixed parameter vectors. The gradient is bitwise. The lp is held to its
-// true value: the normal_lpdf kernel adds its elements' terms pairwise,
-// where Stan Math adds each part over the elements first.
+// Eight schools (non-centered): the log_prob and full 10-dim gradient of a
+// hand-built op list vs a var reference coded with the same formulas in the
+// same op order, at three fixed parameter vectors. The gradient is bitwise. The
+// lp is held to its true value: the normal_lpdf kernel adds its elements' terms
+// pairwise, where Stan Math adds each part over the elements first.
 #include "expect.hpp"
 #include "models.hpp"
 
@@ -10,8 +10,9 @@
 #include <cstdio>
 #include <string>
 
-// Reference: same math, all-var (matching kernel all-rvar activity),
-// operations in graph op order.
+// Reference: same math, with var exactly where the kernels' activity bits
+// mark an input that depends on a parameter, and operations in op list
+// order.
 static void reference(const double* q, double* lp_out, double* grad_out) {
   using stan::math::var;
   using stanli::testmodels::EightSchools;
@@ -22,7 +23,6 @@ static void reference(const double* q, double* lp_out, double* grad_out) {
   Eigen::Matrix<var, -1, 1> theta_tilde(J);
   for (int i = 0; i < J; ++i) theta_tilde(i) = q[2 + i];
 
-  var zero = 0.0, one = 1.0, five = 5.0;
   var tau = stan::math::exp(log_tau);
   // Built in descending order so the reverse sweep reaches the elements in
   // ascending order, as the OP_ADD and OP_MUL scalar-broadcast adjoints do.
@@ -30,14 +30,16 @@ static void reference(const double* q, double* lp_out, double* grad_out) {
   for (int i = J - 1; i >= 0; --i) tau_theta_tilde(i) = tau * theta_tilde(i);
   for (int i = J - 1; i >= 0; --i) theta(i) = mu + tau_theta_tilde(i);
 
-  // Promote data to var: the all-rvar kernels instantiate every argument as
-  // an autodiff type, and matching that activity is what makes bitwise
-  // parity achievable (mixed instantiations differ by ULPs via to_ref_if).
-  Eigen::Matrix<var, -1, 1> y(J), sigma(J);
+  // Keep data as double: the density kernels instantiate only the
+  // arguments that depend on a parameter as autodiff types, and matching that
+  // activity is what makes bitwise parity achievable (instantiations with
+  // other activity differ by ULPs via to_ref_if).
+  Eigen::VectorXd y(J), sigma(J);
   for (int i = 0; i < J; ++i) {
     y(i) = EightSchools::kY[i];
     sigma(i) = EightSchools::kSigma[i];
   }
+  const double zero = 0.0, one = 1.0, five = 5.0;
   var lp1 = stan::math::normal_lpdf<false>(y, theta, sigma);
   var lp2 = stan::math::normal_lpdf<false>(theta_tilde, zero, one);
   var lp3 = stan::math::normal_lpdf<false>(mu, zero, five);
@@ -55,7 +57,7 @@ static void reference(const double* q, double* lp_out, double* grad_out) {
 int main() {
   using namespace stanli;
   auto m = testmodels::eight_schools();
-  Executor ex(std::move(m.graph));
+  OpListRunner ex(std::move(m.graph));
   testmodels::fill_eight_schools_data(m, ex);
   const int NP = 10;
 

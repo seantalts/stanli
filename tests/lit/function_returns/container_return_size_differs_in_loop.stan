@@ -1,5 +1,5 @@
 // STANLI-LIT: XFAIL
-// STANLI-LIT-EXPECT: COMPILE_FAIL runtime-control region: the result of g is given containers of different sizes
+// STANLI-LIT-EXPECT: COMPILE_FAIL log_prob cannot be compiled: function returns values of different types
 // As container_return_size_differs, with the first return inside a loop.
 functions {
   vector g(real c) {

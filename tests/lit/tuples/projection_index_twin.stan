@@ -1,10 +1,8 @@
 // STANLI-LIT: PASS
 // STANLI-LIT-EXPECT: OK
 // STANLI-LIT-DATA: {"N": 8, "y": [-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75]}
-// STANLI-LIT-DUMP: log_prob:reduce
-// STANLI-LIT-CHECK: ops=26 
-// STANLI-LIT-CHECK: = GATHER s{{[0-9]+}}[24] idata=[1,4,7,10,13,16,19,22]
-// STANLI-LIT-CHECK: = NORMAL_LPDF.v=0x86 s{{[0-9]+}}[8] s{{[0-9]+}}[8] s{{[0-9]+}}[8]
+// Its checks of the legacy graph engine's pass dumps were removed with
+// that engine; the case now checks the result only.
 // projection_index.stan is this model with a tuple. Both build the same
 // graph, so keep their checks identical.
 data {

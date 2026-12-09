@@ -1,6 +1,6 @@
 #include <stanli/estimate.hpp>
 
-#include <stanli/wa_interp.hpp>
+#include <stanli/rng_draw.hpp>
 
 #include "initialize.hpp"
 #include "service_model.hpp"
