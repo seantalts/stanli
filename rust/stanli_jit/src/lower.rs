@@ -127,7 +127,7 @@ const UNROLL_OPS: usize = 64;
 /// `PEEL_NESTED_OPS` ops in nested loops: there the fast copy saves the
 /// stores of promoted slots once per iteration, which is little next to
 /// the nested loops that peeling copies (three times when they are peeled
-/// as well). On ctsem's light loop nests it bought no speed.
+/// as well).
 const PEEL_OPS: usize = 256;
 const PEEL_NESTED_OPS: usize = 16;
 const PEEL_DEPTH: u32 = 2;
