@@ -10,6 +10,8 @@
 #include "expect.hpp"
 #include "oplist.hpp"
 
+#include <stanli/stanlir.hpp>
+
 #include <stan/math.hpp>
 
 #include <algorithm>
@@ -586,6 +588,53 @@ static void check_softmax(int N) {
   stan::math::recover_memory();
 }
 
+// OP_REDUCE_ROWS: row r of a flat row-major input takes the interpreter's
+// reduce_row_value and reduce_row_pullback, bit for bit, at widths around
+// Eigen's packet sizes, with a -inf entry and a tie.
+static void check_reduce_rows() {
+  const Kernel* k = find_kernel(OP_REDUCE_ROWS);
+  expect_true("reduce rows registered", k != nullptr);
+  if (!k) return;
+  for (stanli::ir::ReduceOp op :
+       {stanli::ir::ReduceOp::LogSumExp, stanli::ir::ReduceOp::Sum})
+    for (int K : {1, 2, 5, 7, 16, 65}) {
+      const int R = 3;
+      std::vector<double> x((size_t)(R * K)), y((size_t)R), seed((size_t)R),
+          adj((size_t)(R * K), 0.25), want_adj = adj;
+      for (int i = 0; i < R * K; ++i)
+        x[(size_t)i] = 0.37 * std::sin(1.3 * i) * (1 + i % 4) - 0.2;
+      if (K > 2) {
+        x[1] = -std::numeric_limits<double>::infinity();
+        x[(size_t)K + 2] = x[(size_t)K + 1];
+      }
+      for (int r = 0; r < R; ++r) seed[(size_t)r] = 0.5 - 0.75 * r;
+      const int32_t width = K;
+      KernelCtx c;
+      c.variant = (uint8_t)op;
+      c.idata = &width;
+      c.n_idata = 1;
+      c.n_in = 1;
+      c.in[0] = Desc{x.data(), (int64_t)x.size()};
+      c.out = Desc{y.data(), R};
+      k->forward(c);
+      c.in_adj[0] = Desc{adj.data(), (int64_t)adj.size()};
+      c.out_adj_vec = Desc{seed.data(), R};
+      k->backward(c);
+      const std::string tag =
+          std::string(op == stanli::ir::ReduceOp::Sum ? "sum" : "lse") +
+          " K=" + std::to_string(K);
+      for (int r = 0; r < R; ++r) {
+        const double* row = x.data() + (size_t)(r * K);
+        const double v = stanli::ir::reduce_row_value(op, row, K);
+        expect_eq_or_both_nan(tag + " value", y[(size_t)r], v);
+        stanli::ir::reduce_row_pullback(op, row, K, v, seed[(size_t)r],
+                                        want_adj.data() + (size_t)(r * K));
+      }
+      for (size_t i = 0; i < adj.size(); ++i)
+        expect_eq_or_both_nan(tag + " adj", adj[i], want_adj[i]);
+    }
+}
+
 int main() {
   const int64_t N = 4;
 
@@ -652,6 +701,7 @@ int main() {
   check_bitwise("unroll lmix vvv", OP_LOG_MIX, N, {TH, A, B});
 
   check_rows();
+  check_reduce_rows();
   check_sum_rows();
 
   check_log_sum_exp();
