@@ -491,6 +491,49 @@ static void run_zero_size_cumsum() {
   expect_eq("cumsum empty adjoint untouched", x_adj, 0.125);
 }
 
+// With idata [groups, width, 0], OP_CUMSUM sums each row on its own: its
+// values and adjoints are those of one call per row, bit for bit.
+static void run_grouped_cumsum() {
+  using namespace stanli;
+  const int64_t rows = 3, width = 4, n = rows * width;
+  std::vector<double> x(n), dout(n);
+  for (int64_t k = 0; k < n; ++k) {
+    x[k] = 0.1 * (double)(k * 7 % 11) - 0.3;
+    dout[k] = 0.25 * (double)(k % 5) + 0.125;
+  }
+  const Kernel& k = *find_kernel(OP_CUMSUM);
+  const int idata[3] = {(int)rows, (int)width, 0};
+  std::vector<double> out(n), x_adj(n, 0.5), radj = dout;
+  KernelCtx ctx;
+  ctx.n_in = 1;
+  ctx.idata = idata;
+  ctx.n_idata = 3;
+  ctx.in[0] = {x.data(), n};
+  ctx.out = {out.data(), n};
+  k.forward(ctx);
+  ctx.in_adj[0] = {x_adj.data(), n};
+  ctx.out_adj_vec = {radj.data(), n};
+  k.backward(ctx);
+  for (int64_t r = 0; r < rows; ++r) {
+    std::vector<double> o(width), a(width, 0.5),
+        d(dout.begin() + r * width, dout.begin() + (r + 1) * width);
+    KernelCtx one;
+    one.n_in = 1;
+    one.in[0] = {x.data() + r * width, width};
+    one.out = {o.data(), width};
+    k.forward(one);
+    one.in_adj[0] = {a.data(), width};
+    one.out_adj_vec = {d.data(), width};
+    k.backward(one);
+    for (int64_t j = 0; j < width; ++j) {
+      const std::string at =
+          " row " + std::to_string(r) + " element " + std::to_string(j);
+      expect_eq("grouped cumsum value" + at, out[r * width + j], o[j]);
+      expect_eq("grouped cumsum adjoint" + at, x_adj[r * width + j], a[j]);
+    }
+  }
+}
+
 // The lower-upper bound transform against its true values, for x out to the
 // tails where inv_logit underflows and for bounds whose result crosses zero.
 // Each row holds x, lb and ub, then the value lb + (ub - lb) * inv_logit(x),
@@ -1359,6 +1402,7 @@ int main() {
   run_zero_size_case("multiplier empty scalar offset", OP_CONSTRAIN_OFFSET_MULT,
                      1, 0);
   run_zero_size_cumsum();
+  run_grouped_cumsum();
   test_lu_true_values();
   {
     const LuRun wide = run_lu_kernel({0.0, 1.0}, -1e308, 1e308, 1.0, 1.0);
