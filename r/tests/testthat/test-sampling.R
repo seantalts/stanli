@@ -624,8 +624,11 @@ test_that("data reaches the model in the right shape", {
   expect_true(is.finite(g$lp))
 })
 
-test_that("a part with no compiled path warns, or errors when refused", {
+test_that("the interpreter switches refuse nothing that compiles", {
   skip_without_runtime()
+  # A large matrix in a draw-dependent branch of generated quantities once
+  # ran in the MIR interpreter. write_array now lowers to StanLIR, so no
+  # option or environment variable warns about or refuses this model.
   code <- "
     parameters { real mu; }
     model { mu ~ normal(0, 1); }
@@ -636,15 +639,18 @@ test_that("a part with no compiled path warns, or errors when refused", {
         s = big[1, 1];
       }
     }"
-  expect_warning(stanli_model(code = code), "interpreter")
+  expect_warning(m <- stanli_model(code = code), NA)
   expect_warning(es_model(), NA)
-  expect_error(stanli_model(code = code, allow_interpreter = FALSE),
-               "no compiled path")
+  want <- log_prob_grad(m, 0.3)
+  expect_warning(strict <- stanli_model(code = code, allow_interpreter = FALSE),
+                 NA)
+  expect_identical(log_prob_grad(strict, 0.3), want)
   expect_error(stanli_model(code = code, allow_interpreter = NA),
                "allow_interpreter")
   Sys.setenv(STANLI_NO_INTERPRETER = "1")
   on.exit(Sys.unsetenv("STANLI_NO_INTERPRETER"), add = TRUE)
-  expect_error(stanli_model(code = code), "STANLI_NO_INTERPRETER")
+  expect_warning(env <- stanli_model(code = code), NA)
+  expect_identical(log_prob_grad(env, 0.3), want)
 })
 
 test_that("rejected generated quantities preserve the chain", {

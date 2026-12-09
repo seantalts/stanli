@@ -11,6 +11,7 @@ import concurrent.futures
 import contextlib
 import copy
 import io
+import math
 import os
 import pathlib
 import pickle
@@ -2537,11 +2538,24 @@ def _build_and_warn(source, data):
     return model, None, notes
 
 
-def test_interpreter_note_is_one_runtime_warning():
+def _neg_binomial_2_lpmf(n, mu, phi):
+    return (math.lgamma(n + phi) - math.lgamma(n + 1) - math.lgamma(phi)
+            + phi * math.log(phi / (mu + phi)) + n * math.log(mu / (mu + phi)))
+
+
+def test_write_array_with_a_draw_dependent_loop_needs_no_interpreter():
+    # write_array has no interpreter fallback: the draw-dependent while loop
+    # lowers to StanLIR, so construction warns about nothing and the
+    # generated quantity has the value of the sum.
     source = (FIXTURES / "wapar_wa_fallback.stan").read_text()
     model, error, notes = _build_and_warn(source, WA_FALLBACK_DATA)
     assert error is None and model is not None, error
-    assert len(notes) == 1 and "MIR interpreter" in notes[0], notes
+    assert notes == [], notes
+    fit = model.sample(chains=1, warmup=10, samples=5)
+    want = sum(_neg_binomial_2_lpmf(n, 2.0, 1.5)
+               for n in WA_FALLBACK_DATA["counts"])
+    got = fit.draws("nb")
+    assert np.allclose(got, want, rtol=1e-13, atol=0), (got, want)
 
 
 def test_construction_errors_raise_runtime_error():
@@ -2549,23 +2563,35 @@ def test_construction_errors_raise_runtime_error():
     _, error, notes = _build_and_warn(lp_error, None)
     assert error is not None and "log_prob cannot be compiled: an extent or index is not an integer known at compile time" in error, error
     assert notes == []
-    fallback = (FIXTURES / "wapar_wa_fallback.stan").read_text()
     with mock.patch.dict(os.environ, {"STANLI_NO_INTERPRETER": "1"}):
-        _, error, _ = _build_and_warn(fallback, WA_FALLBACK_DATA)
-    assert error is not None and "STANLI_NO_INTERPRETER" in error, error
+        _, strict_error, _ = _build_and_warn(lp_error, None)
+    assert strict_error == error, (strict_error, error)
 
 
-def test_allow_interpreter_false_refuses_fallback_models():
-    fallback = (FIXTURES / "wapar_wa_fallback.stan").read_text()
+def test_interpreter_switches_construct_the_same_model():
+    # No part of log_prob or write_array runs in the MIR interpreter, so
+    # allow_interpreter=False and STANLI_NO_INTERPRETER=1 refuse nothing and
+    # change nothing.
+    source = (FIXTURES / "wapar_wa_fallback.stan").read_text()
+    q = np.array([0.3, -0.2])
+    reference = stanli.Model(stan_code=source, data=WA_FALLBACK_DATA)
+    want = reference.log_prob_grad(q)
+    strict = stanli.Model(stan_code=source, data=WA_FALLBACK_DATA,
+                          allow_interpreter=False)
+    with mock.patch.dict(os.environ, {"STANLI_NO_INTERPRETER": "1"}):
+        model, error, notes = _build_and_warn(source, WA_FALLBACK_DATA)
+    assert error is None and notes == [], (error, notes)
+    for built in (strict, model):
+        got = built.log_prob_grad(q)
+        assert built.constrained_names == reference.constrained_names
+        assert got[0] == want[0] and (got[1] == want[1]).all()
     try:
-        stanli.Model(stan_code=fallback, data=WA_FALLBACK_DATA,
-                     allow_interpreter=False)
-    except RuntimeError as e:
-        assert "no compiled path" in str(e), str(e)
+        stanli.Model(stan_code=source, data=WA_FALLBACK_DATA,
+                     allow_interpreter=None)
+    except TypeError as e:
+        assert "allow_interpreter" in str(e), str(e)
     else:
-        raise AssertionError("allow_interpreter=False accepted a fallback")
-    clean = "parameters { real x; } model { x ~ normal(0, 1); }"
-    stanli.Model(stan_code=clean, allow_interpreter=False)
+        raise AssertionError("allow_interpreter=None was accepted")
 
 
 def test_mir_that_is_not_portable_is_refused():
@@ -2633,8 +2659,7 @@ def test_models_construct_concurrently_from_python_threads():
             list(pool.map(build, range(6)))
     notes = [str(w.message) for w in caught
              if issubclass(w.category, RuntimeWarning)]
-    assert len(notes) == 6 and len(set(notes)) == 1, notes
-    assert "MIR interpreter" in notes[0]
+    assert notes == [], notes
 
 
 def main():
