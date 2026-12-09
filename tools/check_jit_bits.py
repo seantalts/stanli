@@ -12,6 +12,11 @@ difference (rust/stanli_jit/README.md). A third run with STANLI_JIT_STATS=1
 checks that the forced run compiled at least one program, so the test never
 compares the interpreter with itself.
 
+On Linux the runs of one model share one CPU: on a CPU with performance and
+efficiency cores, a process that starts on the other kind of core can take
+other BLAS and Eigen blocking and round differently, whichever path runs
+(test_blas_determinism shows the same).
+
     tools/check_jit_bits.py --check STANLI_CHECK [--pdb deps/posteriordb]
                             [--models a,b] [--shard I/N] [--jobs N]
 
@@ -40,23 +45,29 @@ COMPILED = re.compile(r"stanli_jit summary: compiled=(\d+)")
 TIMEOUT = 900
 
 
-def run(check, case, data, env, points):
+def pin_to(cpu):
+    if cpu is None:
+        return None
+    return lambda: os.sched_setaffinity(0, {cpu})
+
+
+def run(check, case, data, env, points, cpu):
     base = {k: v for k, v in os.environ.items() if k not in SWITCHES}
     base["STAN_NUM_THREADS"] = "1"
     argv = [check, str(case.source), str(data), "--points", points,
             "--wa-values"]
     try:
         p = subprocess.run(argv, env={**base, **env}, capture_output=True,
-                           text=True, timeout=TIMEOUT)
+                           text=True, timeout=TIMEOUT, preexec_fn=pin_to(cpu))
     except subprocess.TimeoutExpired:
         return None
     return p
 
 
-def check_model(check, case, tmp):
+def check_model(check, case, tmp, cpu):
     data = materialize_data(case, tmp)
-    jit = run(check, case, data, {"STANLI_JIT_FORCE": "1"}, POINTS)
-    interp = run(check, case, data, {"STANLI_DISABLE_JIT": "1"}, POINTS)
+    jit = run(check, case, data, {"STANLI_JIT_FORCE": "1"}, POINTS, cpu)
+    interp = run(check, case, data, {"STANLI_DISABLE_JIT": "1"}, POINTS, cpu)
     if jit is None or interp is None:
         return f"{case.name}: timeout"
     if jit.returncode != interp.returncode or jit.stdout != interp.stdout:
@@ -68,7 +79,7 @@ def check_model(check, case, tmp):
                 f"(exit {jit.returncode} vs {interp.returncode}), line "
                 f"{first + 1}:\n  jit:    {show(a)}\n  interp: {show(b)}")
     stats = run(check, case, data,
-                {"STANLI_JIT_FORCE": "1", "STANLI_JIT_STATS": "1"}, "0")
+                {"STANLI_JIT_FORCE": "1", "STANLI_JIT_STATS": "1"}, "0", cpu)
     m = COMPILED.search(stats.stderr) if stats else None
     if not m or int(m.group(1)) == 0:
         return f"{case.name}: nothing compiled, so nothing was compared"
@@ -92,10 +103,14 @@ def main():
         cases = {m: cases[m] for m in wanted}
     i, n = (int(x) for x in a.shard.split("/"))
     names = sorted(cases)[i - 1::n]
+    cpus = (sorted(os.sched_getaffinity(0))
+            if hasattr(os, "sched_setaffinity") else [None])
     with tempfile.TemporaryDirectory() as tmp, \
             concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         problems = [p for p in pool.map(
-            lambda m: check_model(a.check, cases[m], tmp), names) if p]
+            lambda k: check_model(a.check, cases[names[k]], tmp,
+                                  cpus[k % len(cpus)]),
+            range(len(names))) if p]
     for p in problems:
         print(p)
     print(f"check_jit_bits: {len(names) - len(problems)} of {len(names)} "
