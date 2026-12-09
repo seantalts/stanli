@@ -165,38 +165,44 @@ void check_reduce_rows() {
   const int64_t N = 100000, K = 5;
   std::vector<double> x((size_t)(N * K));
   for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.37 * (double)i) * 3;
-  const int idata[5] = {(int)K, 0, 0, (int)K, 1};  // row-major rows
-  const auto run = [&](ReduceExecutionContext* team, std::vector<double>* adj) {
-    std::vector<double> out((size_t)N), seed((size_t)N);
-    for (int64_t r = 0; r < N; ++r) seed[(size_t)r] = 1.0 + 0.01 * (double)r;
-    adj->assign(x.size(), 0.0);
-    EvalState eval;
-    eval.reduce = team;
-    KernelCtx c;
-    c.in[0] = Desc{x.data(), N * K};
-    c.n_in = 1;
-    c.out = Desc{out.data(), N};
-    c.idata = idata;
-    c.n_idata = 5;
-    c.variant = (uint8_t)ir::ReduceOp::LogSumExp;
-    c.eval_state = &eval;
-    k->forward(c);
-    c.out_adj_vec = Desc{seed.data(), N};
-    c.in_adj[0] = Desc{adj->data(), N * K};
-    k->backward(c);
-    return out;
-  };
-  std::vector<double> a0, a4;
-  const std::vector<double> one = run(nullptr, &a0);
-  if (!thread_safe_build()) return;
-  ReduceExecutionContext team(4);
-  const int64_t before = row_dispatch_counts().team;
-  const std::vector<double> four = run(&team, &a4);
-  expect_true("OP_REDUCE_ROWS: same values with a team", one == four);
-  expect_true("OP_REDUCE_ROWS: same adjoints with a team", a0 == a4);
-  if (performance_cores() >= 2)
-    expect_true("OP_REDUCE_ROWS ran on the team",
-                row_dispatch_counts().team >= before + 2);
+  // Row-major rows, then the rows of a column-major block (strided).
+  for (const bool strided : {false, true}) {
+    const int idata[5] = {(int)K, 0, 0, strided ? 1 : (int)K,
+                          strided ? (int)N : 1};
+    const std::string tag = strided ? " (strided)" : "";
+    const auto run = [&](ReduceExecutionContext* team,
+                         std::vector<double>* adj) {
+      std::vector<double> out((size_t)N), seed((size_t)N);
+      for (int64_t r = 0; r < N; ++r) seed[(size_t)r] = 1.0 + 0.01 * (double)r;
+      adj->assign(x.size(), 0.0);
+      EvalState eval;
+      eval.reduce = team;
+      KernelCtx c;
+      c.in[0] = Desc{x.data(), N * K};
+      c.n_in = 1;
+      c.out = Desc{out.data(), N};
+      c.idata = idata;
+      c.n_idata = 5;
+      c.variant = (uint8_t)ir::ReduceOp::LogSumExp;
+      c.eval_state = &eval;
+      k->forward(c);
+      c.out_adj_vec = Desc{seed.data(), N};
+      c.in_adj[0] = Desc{adj->data(), N * K};
+      k->backward(c);
+      return out;
+    };
+    std::vector<double> a0, a4;
+    const std::vector<double> one = run(nullptr, &a0);
+    if (!thread_safe_build()) return;
+    ReduceExecutionContext team(4);
+    const int64_t before = row_dispatch_counts().team;
+    const std::vector<double> four = run(&team, &a4);
+    expect_true("OP_REDUCE_ROWS: same values with a team" + tag, one == four);
+    expect_true("OP_REDUCE_ROWS: same adjoints with a team" + tag, a0 == a4);
+    if (performance_cores() >= 2)
+      expect_true("OP_REDUCE_ROWS ran on the team" + tag,
+                  row_dispatch_counts().team >= before + 2);
+  }
 }
 
 }  // namespace
