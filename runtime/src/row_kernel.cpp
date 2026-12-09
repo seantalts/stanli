@@ -14,7 +14,9 @@
 namespace stanli {
 
 namespace {
-thread_local int64_t t_forced_chunks = 0;
+// Set only by tests (RowSplitScope) on one thread; read on every call, so
+// a plain relaxed atomic rather than a thread_local lookup.
+std::atomic<int64_t> g_forced_chunks{0};
 
 int64_t switch_chunks() {
   static const int64_t chunks = [] {
@@ -25,10 +27,13 @@ int64_t switch_chunks() {
 }
 }  // namespace
 
-RowSplitScope::RowSplitScope(int64_t chunks) : previous_(t_forced_chunks) {
-  t_forced_chunks = chunks;
+RowSplitScope::RowSplitScope(int64_t chunks)
+    : previous_(g_forced_chunks.load(std::memory_order_relaxed)) {
+  g_forced_chunks.store(chunks, std::memory_order_relaxed);
 }
-RowSplitScope::~RowSplitScope() { t_forced_chunks = previous_; }
+RowSplitScope::~RowSplitScope() {
+  g_forced_chunks.store(previous_, std::memory_order_relaxed);
+}
 
 RowPlan row_plan(int64_t rows, double ns_per_row, int64_t align) {
   RowPlan p;
@@ -37,7 +42,8 @@ RowPlan row_plan(int64_t rows, double ns_per_row, int64_t align) {
   p.work_ns = double(p.rows) * ns_per_row;
   const int64_t most = p.rows / p.align;  // chunks of at least `align` rows
   int64_t want = 1;
-  const int64_t forced = t_forced_chunks ? t_forced_chunks : switch_chunks();
+  const int64_t scoped = g_forced_chunks.load(std::memory_order_relaxed);
+  const int64_t forced = scoped ? scoped : switch_chunks();
   if (forced > 0) {
     want = most >= 2 ? forced : 1;
   } else if (p.work_ns >= kRowSplitMinNs) {

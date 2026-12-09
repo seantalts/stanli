@@ -1011,8 +1011,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
     // The caller's constants as locals of this call: read through the
     // closure, a double could alias the rows' stores and be loaded again
     // on every row.
-    const Site s_in = s;
-    const Scratch sc_in = sc;
     const bool record_in = record, propto_in = propto, beta_sums_in = beta_sums,
                aux_partial_in = aux_partial, inc_phi_in = inc_phi,
                inc_xab_in = inc_xab, keep_d_in = keep_d;
@@ -1027,8 +1025,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
     const int64_t bern_cols = bern_cols_in;
     const BernoulliBlockFn bern_block = bern_block_in;
 #endif
-    const Site& s = s_in;
-    const Scratch& sc = sc_in;
     const bool record = record_in, propto = propto_in, beta_sums = beta_sums_in,
                aux_partial = aux_partial_in, inc_phi = inc_phi_in,
                inc_xab = inc_xab_in, keep_d = keep_d_in;

@@ -57,17 +57,17 @@ struct RowPlan {
 
 // The partition of `rows` rows at `ns_per_row` each: one chunk below
 // kRowSplitMinNs, otherwise about kRowChunkNs of work per chunk, at most
-// kRowMaxChunks, and no chunk shorter than `align` rows. A RowSplitScope on
-// this thread replaces the chunk count (tests); so does the developer switch
+// kRowMaxChunks, and no chunk shorter than `align` rows. A RowSplitScope
+// replaces the chunk count (tests); so does the developer switch
 // STANLI_ROW_CHUNKS.
 RowPlan row_plan(int64_t rows, double ns_per_row, int64_t align);
 inline RowPlan row_plan(const RowCost& c) {
   return row_plan(c.rows, c.ns_per_row, c.align);
 }
 
-// While it lives, row_plan on this thread cuts every call with at least
-// 2 * align rows into `chunks` chunks (0: no override). For tests that need
-// the chunked path at small sizes.
+// While it lives, row_plan cuts every call with at least 2 * align rows
+// into `chunks` chunks (0: no override), in the whole process. For tests
+// that need the chunked path at small sizes; not for concurrent use.
 class RowSplitScope {
  public:
   explicit RowSplitScope(int64_t chunks);
