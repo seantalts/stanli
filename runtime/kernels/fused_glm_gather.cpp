@@ -1254,16 +1254,23 @@ void fused_glm_fwd(KernelCtx& ctx) {
     cols.assign((size_t)(P * ncols), Pair2());
     col_pool = cols.data();
   }
+  // `one` holds the sums of the whole call; with more than one chunk, the
+  // chunks' sums are combined into it. Its address is never taken, so
+  // with one chunk the compiler keeps it in registers.
   FwdSums one;
-  FwdSums* all = &one;
+  one.cols = col_pool;
+  one.nb_phi = nb_phi;
+  FwdSums* all = nullptr;
   if (P > 1) {
     thread_local std::vector<FwdSums> pool;
     if ((int64_t)pool.size() < P) pool.resize((size_t)P);
     all = pool.data();
-    for (int64_t c = 0; c < P; ++c) all[c] = FwdSums();
+    for (int64_t c = 0; c < P; ++c) {
+      all[c] = FwdSums();
+      all[c].cols = col_pool + c * ncols;
+    }
+    all[0].nb_phi = nb_phi;
   }
-  for (int64_t c = 0; c < P; ++c) all[c].cols = col_pool + c * ncols;
-  all[0].nb_phi = nb_phi;
   thread_local std::vector<GroupEntry> entries[2];
   if (P > 1 && record && s.active(s.bits.alpha)) {
     for (int k = 0; k < s.n_gathers && k < 2; ++k) {
@@ -1296,8 +1303,8 @@ void fused_glm_fwd(KernelCtx& ctx) {
     row_for(ctx, plan, chunk);
   }
   // Chunk sums, lane by lane in chunk order, then finished as one.
-  FwdSums& A = all[0];
   for (int64_t c = 1; c < P; ++c) {
+    FwdSums& A = all[0];
     const FwdSums& o = all[c];
     for (int l = 0; l < 4; ++l) {
       A.total.a[l] += o.total.a[l];
@@ -1313,7 +1320,12 @@ void fused_glm_fwd(KernelCtx& ctx) {
     if (o.nb_phi.any) A.nb_phi.add(o.nb_phi.v);
     A.theta_bad = A.theta_bad || o.theta_bad;
   }
-  S = A.total.finish(N, all[P - 1].tail);
+  if (P > 1) {
+    one = all[0];
+    std::copy(all[P - 1].tail, all[P - 1].tail + 4, one.tail);
+  }
+  const FwdSums& A = one;
+  S = A.total.finish(N, A.tail);
   dsum_v = A.dsum.finish(N, sc.d + N / 4 * 4);
   col1 = A.col1;
   nb_yt = A.nb_yt;
