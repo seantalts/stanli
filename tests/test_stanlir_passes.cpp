@@ -2165,8 +2165,10 @@ void test_vectorize_invariant_op_in_loop() {
   Prog p = before;
   pass_vectorize_for_interp(p.m, p.fn);
   expect_count("loop with an invariant log", count(p, OpKind::For), 1);
+  // The interpreter runs the loop in blocks, which add the trips' adjoints
+  // of sigma in another order.
   check_parity("loop with an invariant log", before, p,
-               {{0.1, 0.5}, {-2.0, -0.3}});
+               {{0.1, 0.5}, {-2.0, -0.3}}, 1e-15);
 }
 
 // An outer loop that carries a recurrence, acc = 0.5 * acc + mu, cannot
@@ -2564,10 +2566,12 @@ void test_block_loops() {
     int marked = 0;
     for (const ir::Op& op : p.m.ops)
       if (op.kind == OpKind::For && (op.law & kForBlock)) ++marked;
-    expect_count(tag + "one block loop", marked, 1);
+    // Strict keeps the scalar loop's order of additions.
+    expect_count(tag + "block loops", marked, mode == FpMode::Strict ? 0 : 1);
     const uint64_t runs = interp_block_runs();
     check_parity(tag + "block loop", before, p, pts);
-    expect_true(tag + "interpreter ran blocks", interp_block_runs() > runs);
+    if (mode != FpMode::Strict)
+      expect_true(tag + "interpreter ran blocks", interp_block_runs() > runs);
     check_parity(tag + "block loop native", before, p, pts, 0.0, true);
   }
 }

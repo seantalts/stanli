@@ -6743,7 +6743,7 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
 // blocks (exec_block_for): the loop carries no values, its body holds no
 // loop, print or RNG draw, and every value that the body defines is a
 // scalar. The trips then share nothing but the target and the adjoints of
-// values from outside the loop, which the interpreter adds in trip order.
+// values from outside the loop.
 int mark_block_loops(Module& m, uint32_t fn_idx) {
   if (m.functions[fn_idx].role != FunctionRole::LogProb) return 0;
   int n = 0;
@@ -6814,7 +6814,9 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, FpMode mode,
   }
   if (mode != FpMode::Strict) distinct_data_operands(m, fn_idx);
   vectorize_unary(m, fn_idx, mode);
-  mark_block_loops(m, fn_idx);
+  // A block loop adds its trips' terms in another order; Strict keeps the
+  // scalar loop's.
+  if (mode != FpMode::Strict) mark_block_loops(m, fn_idx);
 }
 
 }  // namespace
