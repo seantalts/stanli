@@ -7,12 +7,10 @@
 namespace stanli {
 namespace stdlib {
 
-#include "../stdlib/gen/inv_gamma.inc"
-#include "../stdlib/gen/skew_double_exponential.inc"
 #include "../stdlib/gen/weibull.inc"
 
 // Each family of the list has its row of the table, with its arity.
-#define STANLI_CHECK_STDLIB(code, fn, n, tier)                         \
+#define STANLI_CHECK_STDLIB(code, fn, n, tier)                        \
   static_assert(stdlib_args(#fn) && stdlib_args(#fn)->count() == n && \
                 fn##_family::kArgs == n);
 STANLI_STDLIB_DENSITY_LIST(STANLI_CHECK_STDLIB)

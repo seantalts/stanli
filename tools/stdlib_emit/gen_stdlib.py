@@ -16,6 +16,10 @@ functions of one element, found by name:
   <base>_support(args...)         negative infinity where an element is
                                   outside the support (optional)
 
+runtime/stdlib/pending/ holds the sources of families that are written but
+not registered (their grid kernel is still the faster one); this tool does
+not read it.
+
 The family's arguments and the order of its checks against Stan Math's
 early returns come from the table in optable.hpp, which this reads with
 `execution_manifest --stdlib-table`; any mismatch between the table and the

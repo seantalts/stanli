@@ -124,8 +124,8 @@ Call stan_call(const In& in, unsigned active, bool propto) {
         f(as(k, 0.0));
     };
     const auto go = [&](const auto&... a) {
-      lp = var(0.0) + (propto ? R::template f<true>(a...)
-                              : R::template f<false>(a...));
+      lp = var(0.0) +
+           (propto ? R::template f<true>(a...) : R::template f<false>(a...));
     };
     if constexpr (R::K == 3) {
       pick(0, [&](const auto& a) {
@@ -187,7 +187,12 @@ struct ExpModNormal {
   }
   static constexpr double lo[K] = {-2.0, -1.0, 0.3, 0.3},
                           hi[K] = {2.0, 1.0, 2.0, 3.0};
-  static In tail() { return {{0.15352419913494356}, {6.0}, {0.15352419913494356}, {0.80664864657091406}}; }
+  static In tail() {
+    return {{0.15352419913494356},
+            {6.0},
+            {0.15352419913494356},
+            {0.80664864657091406}};
+  }
   static In outside() { return {}; }
   static std::vector<In> bad() {
     return {{{1.0, NAN}, {0.5}, {1.0}, {1.0}},
@@ -314,8 +319,8 @@ void test_family() {
         const Call got = run_kernel(R::kOp, in, mode);
         const Call want = stan_call<R>(in, active, propto);
         check(got.error.empty() && want.error.empty(), tag + " runs");
-        check(same_call(got, want, active), tag + ": " + show(got) +
-                                                " want " + show(want));
+        check(same_call(got, want, active),
+              tag + ": " + show(got) + " want " + show(want));
         // Elementwise: element i is the scalar density at element i.
         if (propto || shape == 0) continue;
         mode.elementwise = true;
@@ -334,7 +339,8 @@ void test_family() {
   const In out = R::outside();
   if (!out.empty()) {
     const unsigned all = (1u << K) - 1;
-    const Call got = run_kernel(R::kOp, out, DensityMode{(uint8_t)all, false, false});
+    const Call got =
+        run_kernel(R::kOp, out, DensityMode{(uint8_t)all, false, false});
     check(got.lp == -INFINITY, name + " outside the support is -inf");
     for (int k = 1; k < K; ++k)
       check(got.grad[(size_t)k][0] == 0.0,
@@ -376,8 +382,8 @@ void test_family() {
                                   " active " + std::to_string(active) +
                                   (propto ? " propto" : "") +
                                   (empty ? " empty" : "");
-          const Call got =
-              run_kernel(R::kOp, in, DensityMode{(uint8_t)active, false, propto});
+          const Call got = run_kernel(
+              R::kOp, in, DensityMode{(uint8_t)active, false, propto});
           const Call want = stan_call<R>(in, active, propto);
           check(same_call(got, want, active),
                 tag + ": " + show(got) + " want " + show(want));

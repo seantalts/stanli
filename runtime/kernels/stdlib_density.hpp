@@ -62,15 +62,13 @@ struct ArgView {
     spec.shapes.back().integer = i;
   }
   const std::vector<double> v(values);
-  throw_message(error,
-                render_message(
-                    spec, v.size(),
-                    [&](size_t k) -> const MessageShape& {
-                      return spec.shapes[k];
-                    },
-                    [&](size_t k, int64_t) { return v[k]; }));
+  throw_message(error, render_message(
+                           spec, v.size(),
+                           [&](size_t k) -> const MessageShape& {
+                             return spec.shapes[k];
+                           },
+                           [&](size_t k, int64_t) { return v[k]; }));
 }
-
 
 // A sum with Knuth's two-sum error term, added in order. The plain sum
 // alongside it decides once a term is not finite (the error term is then
@@ -131,23 +129,26 @@ void density_fwd(KernelCtx& ctx) {
   // argument checks nothing. Elementwise, each element is checked as one
   // scalar call checks it.
   if (!mode.elementwise && run_checks)
-    for_each_check<F>(std::make_integer_sequence<int, F::kChecks>{}, [&](auto C) {
-      constexpr int c = decltype(C)::value;
-      int64_t len = 1;
-      for (int k = 0; k < K; ++k)
-        if ((F::kCheckArgs[c] >> k) & 1) len = a[k].len == 1 ? len : a[k].len;
-      for (int k = 0; k < K; ++k)
-        if ((F::kCheckArgs[c] >> k) & 1 && a[k].len == 0) len = 0;
-      const bool named_vector = a[F::kCheckNames[c]].len != 1;
-      for (int64_t n = 0; n < len; ++n) {
-        for (int k = 0; k < K; ++k)
-          if ((F::kCheckArgs[c] >> k) & 1)
-            x[k] = a[k].data[a[k].len == 1 ? 0 : n];
-        F::template check<c>(x, named_vector ? (double)(n + 1) : 0.0);
-      }
-    });
+    for_each_check<F>(
+        std::make_integer_sequence<int, F::kChecks>{}, [&](auto C) {
+          constexpr int c = decltype(C)::value;
+          int64_t len = 1;
+          for (int k = 0; k < K; ++k)
+            if ((F::kCheckArgs[c] >> k) & 1)
+              len = a[k].len == 1 ? len : a[k].len;
+          for (int k = 0; k < K; ++k)
+            if ((F::kCheckArgs[c] >> k) & 1 && a[k].len == 0) len = 0;
+          const bool named_vector = a[F::kCheckNames[c]].len != 1;
+          for (int64_t n = 0; n < len; ++n) {
+            for (int k = 0; k < K; ++k)
+              if ((F::kCheckArgs[c] >> k) & 1)
+                x[k] = a[k].data[a[k].len == 1 ? 0 : n];
+            F::template check<c>(x, named_vector ? (double)(n + 1) : 0.0);
+          }
+        });
   const auto outside_support = [&]() {
-    return F::kSupport && F::support(x) == -std::numeric_limits<double>::infinity();
+    return F::kSupport &&
+           F::support(x) == -std::numeric_limits<double>::infinity();
   };
   // A summed call of more than one element runs the kept terms that read
   // only arguments of length 1 once and counts them N times (call_variant),
@@ -182,8 +183,9 @@ void density_fwd(KernelCtx& ctx) {
     for (int64_t n = 0; n < M; ++n) {
       load(n);
       if (run_checks)
-        for_each_check<F>(std::make_integer_sequence<int, F::kChecks>{},
-                          [&](auto C) { F::template check<decltype(C)::value>(x, 0.0); });
+        for_each_check<F>(
+            std::make_integer_sequence<int, F::kChecks>{},
+            [&](auto C) { F::template check<decltype(C)::value>(x, 0.0); });
       if (keep != 0 && outside_support()) {
         ctx.out.data[n] = kNegInf;
         if (grad) {
@@ -249,7 +251,8 @@ void density_fwd(KernelCtx& ctx) {
   }
   if (variant == F::kNone && grad)
     for (int k = 0; k < K; ++k)
-      if (a[k].len != 1) std::fill(ctx.scratch + off[k], ctx.scratch + off[k] + N, 0.0);
+      if (a[k].len != 1)
+        std::fill(ctx.scratch + off[k], ctx.scratch + off[k] + N, 0.0);
   // The elements, in a loop compiled for the variant. Its prologue runs
   // after the checks and the support have passed, so that it raises nothing
   // that the elements would not.
