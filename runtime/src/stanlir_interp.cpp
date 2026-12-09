@@ -827,7 +827,15 @@ struct BlockRun {
   std::vector<std::pair<double*, double*>> shadows;
   // The block's target terms, added after it trip by trip as the scalar
   // loop adds them.
-  std::vector<std::pair<const double*, std::vector<uint8_t>>> targets;
+  // (value, offset of its mask in target_masks)
+  std::vector<std::pair<const double*, size_t>> targets;
+  std::vector<uint8_t> target_masks;
+  // Scratch of exec_block_for, kept between loops: the map entries and the
+  // plans that a loop sets (cleared when it ends), and its region walks.
+  std::vector<uint32_t> set, planned, regions, read;
+  std::vector<ValueId> added, shadowed, region_values;
+  std::vector<uint8_t> all;
+  std::vector<CompensatedSum> shadow_sums;
   std::vector<double> saved;
 };
 
@@ -841,7 +849,7 @@ class ExecT {
       : m_(m), fn_(fn), f_(f), skips_(skips) {}
 
   // Runs a region up to its Yield; `yield` is that op or null.
-  int32_t run_region(const Region& r, const Op*& yield) {
+  [[gnu::noinline]] int32_t run_region(const Region& r, const Op*& yield) {
     yield = nullptr;
     for (uint32_t oi : r.ops) {
       const Op& op = m_.ops[oi];
@@ -996,9 +1004,9 @@ class ExecT {
   void exec_density_backward(const Op& op);
   int32_t exec_for(const Op& op);
   int32_t exec_while(const Op& op);
-  [[gnu::always_inline]] int32_t exec_if(const Op& op);
+  int32_t exec_if(const Op& op);
   void exec_insert(const Op& op);
-  [[gnu::always_inline]] void exec_adj_accum(const Op& op);
+  void exec_adj_accum(const Op& op);
 
   // Whether the frame holds op's output already (Skips).
   bool filled(const Op& op) const {
@@ -1016,8 +1024,6 @@ class ExecT {
   Skips skips_;
   std::vector<double> buf_;
   Block* blk_ = nullptr;
-  std::vector<int64_t> block_voff_, block_coff_;
-  std::vector<uint8_t> block_plan_;
 };
 
 template <bool kBlk>
@@ -1051,7 +1057,7 @@ inline int32_t ExecT<kBlk>::exec(const Op& op) {
       double* yv = V(y);
       const int64_t len = L(y);
       // The arithmetic of the elements, the switch out of the loop.
-      const auto map = [&](auto f) {
+      const auto map = [&](auto f) __attribute__((always_inline)) {
         for (int64_t n = 0; n < len; ++n) yv[n] = f(av[n * sa], bv[n * sb]);
       };
       switch ((BinaryOp)op.sub) {
@@ -1099,7 +1105,7 @@ inline int32_t ExecT<kBlk>::exec(const Op& op) {
       const double *av = V(a), *bv = V(b);
       double* yv = V(y);
       const int64_t len = L(y);
-      const auto map = [&](auto f) {
+      const auto map = [&](auto f) __attribute__((always_inline)) {
         for (int64_t n = 0; n < len; ++n)
           yv[n] = f(av[n * sa], bv[n * sb]) ? 1.0 : 0.0;
       };
@@ -1891,6 +1897,7 @@ const Op* ExecT<kBlk>::run_block(const Region& r, const uint8_t* mask) {
     if (live == 0) continue;
     uint8_t& plan = b.plan[oi];
     if (plan == kUnplanned) {
+      b.planned.push_back(oi);
       plan = op.kind == OpKind::If                                    ? kIf
              : op.kind == OpKind::Const && block_local(out(op))       ? kConst
              : op.kind == OpKind::TargetAdd && block_local(in(op, 0)) ? kTarget
@@ -1909,7 +1916,8 @@ const Op* ExecT<kBlk>::run_block(const Region& r, const uint8_t* mask) {
         std::fill_n(V(out(op)), b.n, m_.pool[op.aux]);
         break;
       case kTarget:
-        b.targets.push_back({V(in(op, 0)), {mask, mask + b.n}});
+        b.targets.push_back({V(in(op, 0)), b.target_masks.size()});
+        b.target_masks.insert(b.target_masks.end(), mask, mask + b.n);
         break;
       case kTape:
         block_tape(op, mask);
@@ -1950,7 +1958,23 @@ const Op* ExecT<kBlk>::run_block(const Region& r, const uint8_t* mask) {
 template <bool kBlk>
 int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
   const Region& body = m_.region(op, 0);
-  Block b;
+  // The loop's state comes from a pool per thread (one per nesting depth:
+  // a function that the body calls may run a block loop too), so that
+  // running a loop allocates nothing once the buffers have grown. The maps
+  // and plans are -1 and 0 between loops; a loop clears what it sets.
+  static thread_local std::vector<std::unique_ptr<Block>> pool;
+  static thread_local size_t depth = 0;
+  if (pool.size() <= depth) pool.push_back(std::make_unique<Block>());
+  Block& b = *pool[depth];
+  if (b.voff.size() < m_.types.size()) {
+    b.voff.resize(m_.types.size(), -1);
+    b.coff.resize(m_.types.size(), -1);
+  }
+  if (b.plan.size() < m_.ops.size()) b.plan.resize(m_.ops.size(), 0);
+  b.set.clear();
+  b.planned.clear();
+  b.shadows.clear();
+  b.lane = -1;
   b.reverse = (op.law & kForReverse) != 0;
   int64_t lo = 0, trip;
   if (b.reverse) {
@@ -1962,24 +1986,25 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
       throw std::logic_error("StanLIR: a block loop carries values");
   }
   const int64_t B = kBlockLanes;
-  // The value and cell maps and the op plans live in the Exec, so that a
-  // loop run again (inside another loop) does not size them again; the
-  // entries that this loop sets are cleared when it ends.
-  if (block_voff_.empty()) {
-    block_voff_.assign(m_.types.size(), -1);
-    block_coff_.assign(m_.types.size(), -1);
-    block_plan_.assign(m_.ops.size(), 0);
-  }
-  b.voff.swap(block_voff_);
-  b.coff.swap(block_coff_);
-  b.plan.swap(block_plan_);
-  std::vector<uint32_t> set;
+  struct Reset {
+    Block& b;
+    size_t& depth;
+    ~Reset() {
+      for (uint32_t v : b.set) b.voff[v] = b.coff[v] = -1;
+      for (uint32_t oi : b.planned) b.plan[oi] = 0;
+      std::fill(b.err.begin(), b.err.end(), nullptr);
+      --depth;
+    }
+  } reset{b, depth};
+  ++depth;
+  std::vector<uint32_t>& set = b.set;
   int64_t nv = 0, nc = 0;
   const auto scalar = [&](ValueId v) {
     if (m_.types[v.v].size() != 1)
       throw std::logic_error("StanLIR: a block loop's value is not a scalar");
   };
-  std::vector<uint32_t> regions{op.first_region};
+  std::vector<uint32_t>& regions = b.regions;
+  regions.assign(1, op.first_region);
   while (!regions.empty()) {
     const Region& r = m_.regions[regions.back()];
     regions.pop_back();
@@ -2012,11 +2037,13 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
   }
   // In the reverse sweep, the cells of the forward body's values.
   if (b.reverse && op.aux > 0) {
-    std::vector<uint32_t> fwd{op.aux - 1};
+    std::vector<uint32_t>& fwd = b.regions;
+    fwd.assign(1, op.aux - 1);
     while (!fwd.empty()) {
       const Region& r = m_.regions[fwd.back()];
       fwd.pop_back();
-      std::vector<ValueId> vs(r.args.begin(), r.args.end());
+      std::vector<ValueId>& vs = b.region_values;
+      vs.assign(r.args.begin(), r.args.end());
       for (uint32_t oi : r.ops) {
         const Op& x = m_.ops[oi];
         for (int k = 0; k < x.n_regions; ++k)
@@ -2034,11 +2061,15 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
   // Each cell of size one from outside the loop that the reverse sweep adds
   // to gets a lane per trip (a shadow), summed into the cell after the
   // block, unless the sweep also reads it.
-  std::vector<ValueId> shadowed;
+  std::vector<ValueId>& shadowed = b.shadowed;
+  shadowed.clear();
   if (b.reverse) {
-    std::vector<uint32_t> read;
-    std::vector<ValueId> added;
-    std::vector<uint32_t> rs{op.first_region};
+    std::vector<uint32_t>& read = b.read;
+    std::vector<ValueId>& added = b.added;
+    read.clear();
+    added.clear();
+    std::vector<uint32_t>& rs = b.regions;
+    rs.assign(1, op.first_region);
     while (!rs.empty()) {
       const Region& r = m_.regions[rs.back()];
       rs.pop_back();
@@ -2067,37 +2098,28 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
     b.shadows.push_back(
         {b.cbank.data() + b.coff[v.v],
          f_.adj + fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]]});
-  struct Reset {
-    ExecT& e;
-    Block& b;
-    const std::vector<uint32_t>& set;
-    ~Reset() {
-      for (uint32_t v : set) b.voff[v] = b.coff[v] = -1;
-      b.voff.swap(e.block_voff_);
-      b.coff.swap(e.block_coff_);
-      b.plan.swap(e.block_plan_);
-    }
-  } reset{*this, b, set};
   ExecT<true> lanes(m_, fn_, f_, skips_);
   lanes.blk_ = &b;
-  std::vector<CompensatedSum> shadow_sums(b.shadows.size());
+  std::vector<CompensatedSum>& shadow_sums = b.shadow_sums;
+  shadow_sums.assign(b.shadows.size(), CompensatedSum());
   const int64_t nb = (trip + B - 1) / B;
   for (int64_t k = 0; k < nb; ++k) {
     const int64_t s = (b.reverse ? nb - 1 - k : k) * B;
     b.n = std::min(B, trip - s);
     b.dead.assign((size_t)b.n, 0);
     b.ndead = 0;
-    // A block with a failed lane ends the loop, so err holds no error here.
-    if (b.err.size() != (size_t)b.n) b.err.assign((size_t)b.n, nullptr);
+    // A block with a failed lane ends the loop; Reset clears err.
+    if (b.err.size() < (size_t)b.n) b.err.resize((size_t)b.n);
     for (const auto& sh : b.shadows) std::fill_n(sh.first, b.n, 0.0);
     b.targets.clear();
+    b.target_masks.clear();
     if (!b.reverse) {
       double* iv = b.vbank.data() + b.voff[body.args[0].v];
       for (int64_t l = 0; l < b.n; ++l) iv[l] = (double)(lo + s + l);
     }
     g_block_runs.fetch_add(1, std::memory_order_relaxed);
-    const std::vector<uint8_t> all((size_t)b.n, 1);
-    lanes.run_block(body, all.data());
+    b.all.assign((size_t)b.n, 1);
+    lanes.run_block(body, b.all.data());
     // The target terms in trip order, as the scalar loop and generated code
     // add them (a compensated sum here alone would make the two engines
     // disagree wherever terms cancel). Each shadow's lanes go into a
@@ -2105,7 +2127,7 @@ int32_t ExecT<kBlk>::exec_block_for(const Op& op) {
     for (int64_t l = 0; l < b.n; ++l)
       if (!b.dead[(size_t)l])
         for (const auto& t : b.targets)
-          if (t.second[(size_t)l]) f_.lp += t.first[l];
+          if (b.target_masks[t.second + (size_t)l]) f_.lp += t.first[l];
     for (size_t k = 0; k < b.shadows.size(); ++k)
       for (int64_t l = b.n; l-- > 0;)
         if (!b.dead[(size_t)l]) shadow_sums[k].add(b.shadows[k].first[l]);
@@ -2148,7 +2170,7 @@ int32_t ExecT<kBlk>::exec_while(const Op& op) {
 }
 
 template <bool kBlk>
-inline int32_t ExecT<kBlk>::exec_if(const Op& op) {
+int32_t ExecT<kBlk>::exec_if(const Op& op) {
   const bool c = V(in(op, 0))[0] != 0.0;
   const Op* y = nullptr;
   if (run_region(m_.region(op, c ? 0 : 1), y) != 0) return 1;
@@ -2158,7 +2180,7 @@ inline int32_t ExecT<kBlk>::exec_if(const Op& op) {
 }
 
 template <bool kBlk>
-inline void ExecT<kBlk>::exec_adj_accum(const Op& op) {
+void ExecT<kBlk>::exec_adj_accum(const Op& op) {
   const AdjMode mode = (AdjMode)op.sub;
   switch (mode) {
     case AdjMode::Whole: {
@@ -2283,9 +2305,9 @@ inline void ExecT<kBlk>::exec_adj_accum(const Op& op) {
       const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2);
       const ValueId seed = in(op, 3);
       double* c = C(dst);
-      // x or y of one element broadcasts (a block loop's value from
-      // outside it, or an operand that the rule does not read).
-      const int64_t lx = L(x), ly = L(y);
+      // In a block loop, x or y of one element broadcasts (a value from
+      // outside the loop, or an operand that the rule does not read).
+      const int64_t lx = kBlk ? L(x) : 0, ly = kBlk ? L(y) : 0;
       const double *xv = V(x), *yv = V(y), *sv = V(seed);
       for (int64_t n = 0, len = L(seed); n < len; ++n)
         unary_pullback((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16,
@@ -2299,13 +2321,15 @@ inline void ExecT<kBlk>::exec_adj_accum(const Op& op) {
       const BinaryOp bop = (BinaryOp)(op.aux & 0xFFFFu);
       double* ca = act_a ? C(da) : nullptr;
       double* cb = act_b ? C(db) : nullptr;
-      // A cell may hold lanes where its value does not (exec_block_for), so
-      // the cells and the values have their own lengths.
-      const int64_t la = L(a), lb = L(b), lca = LC(da), lcb = LC(db);
-      const int64_t ly = L(y);
+      // In a block loop a cell may hold lanes where its value does not
+      // (exec_block_for), so the cells and the values have their own
+      // lengths.
+      const int64_t la = L(a), lb = L(b);
+      const int64_t lca = kBlk ? LC(da) : la, lcb = kBlk ? LC(db) : lb;
+      const int64_t ly = kBlk ? L(y) : 0;
       const double *av = V(a), *bv = V(b), *yv = V(y), *sv = V(seed);
       double sink_a = 0.0, sink_b = 0.0;
-      const auto loop = [&](auto rule) {
+      const auto loop = [&](auto rule) __attribute__((always_inline)) {
         for (int64_t n = 0, len = L(seed); n < len; ++n) {
           const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n;
           double& ra = ca ? ca[lca == 1 ? 0 : n] : sink_a;
@@ -2350,8 +2374,9 @@ inline void ExecT<kBlk>::exec_adj_accum(const Op& op) {
       const ValueId a = in(op, 3), b = in(op, 4), c = in(op, 5);
       const ValueId y = in(op, 6), seed = in(op, 7);
       const int64_t la = L(a), lb = L(b), lc = L(c);
-      const int64_t lca = LC(in(op, 0)), lcb = LC(in(op, 1)),
-                    lcc = LC(in(op, 2)), ly = L(y);
+      const int64_t lca = kBlk ? LC(in(op, 0)) : la,
+                    lcb = kBlk ? LC(in(op, 1)) : lb,
+                    lcc = kBlk ? LC(in(op, 2)) : lc, ly = kBlk ? L(y) : 0;
       const double *av = V(a), *bv = V(b), *cv = V(c), *yv = V(y),
                    *sv = V(seed);
       double* ca = ((op.aux >> 16) & 1u) ? C(in(op, 0)) : nullptr;
