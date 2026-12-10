@@ -2148,6 +2148,9 @@ void test_runtime_range_kernels() {
 // propagate NaN past a packet), so the classification is written out here.
 // Without a NaN, the value is Stan Math's and the partials are Stan Math's
 // exp(v[k] - l), NaN for an infinite element of an infinite result.
+// A whole v of up to kShortLogSumExp elements takes the short form that
+// stanlir.hpp states, on both engines with the bits of reduce_row_value and
+// reduce_row_pullback.
 void test_log_sum_exp_nan() {
   const double inf = std::numeric_limits<double>::infinity();
   const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -2166,6 +2169,16 @@ void test_log_sum_exp_nan() {
     w.insert(w.end(), ten.begin(), ten.end());
     cases.push_back(w);
   }
+  uint64_t state = 7;
+  for (int n = 1; n <= (int)kShortLogSumExp; ++n)
+    for (int rep = 0; rep < 8; ++rep) {
+      std::vector<double> v((size_t)n);
+      for (double& e : v) {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        e = 60.0 * ((double)(state >> 11) * 0x1.0p-53) - 40.0;
+      }
+      cases.push_back(v);
+    }
   if (jit_available()) {
     test_setenv("STANLI_JIT_FORCE", "1");
     test_setenv("STANLI_JIT_STATS", "1");
@@ -2214,6 +2227,22 @@ void test_log_sum_exp_nan() {
           expect_true(at + " runs generated code",
                       r.engine() == Engine::Native);
         const double y = out[0];
+        const auto bits = [](double a, double b) {
+          return std::memcmp(&a, &b, sizeof a) == 0 ||
+                 (std::isnan(a) && std::isnan(b));
+        };
+        if (!ranged && n <= kShortLogSumExp) {
+          const double want =
+              reduce_row_value(ReduceOp::LogSumExp, 0, 0, x.data(), n);
+          expect_true(at + " value has reduce_value's bits", bits(y, want));
+          std::vector<double> c((size_t)n, 0.0);
+          reduce_row_pullback(ReduceOp::LogSumExp, x.data(), n, want, w,
+                              c.data());
+          for (int64_t k = 0; k < n; ++k)
+            expect_true(at + " partial " + std::to_string(k) +
+                            " has reduce_pullback's bits",
+                        bits(grad[(size_t)k], c[(size_t)k]));
+        }
         if (any_nan) {
           expect_true(at + " value is NaN", std::isnan(y));
           for (int64_t k = 0; k < n; ++k)

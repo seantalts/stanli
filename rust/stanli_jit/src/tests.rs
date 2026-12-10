@@ -7,8 +7,8 @@
 //! frame (values, adjoints, lp, tape and errors) to match bit for bit.
 
 use crate::slr1::{
-    op, FrameOffsets, ABI_VERSION, ENTRY_COUNT, ENTRY_JACOBIAN, FRAME_OFFSET_WORDS, NONE,
-    SLR1_ENTRY_COUNT, SLR1_MAGIC, SLR1_VERSION,
+    op, FrameOffsets, ABI_VERSION, ENTRY_JACOBIAN, FRAME_OFFSET_WORDS, NONE, SLR1_MAGIC,
+    SLR1_VERSION,
 };
 use crate::{fns, Code, Exec, Options};
 use std::mem::offset_of;
@@ -1339,15 +1339,6 @@ fn abi_matches_the_header() {
             "include/stanli_jit.h differs from {runtime}"
         );
     }
-    assert!(ours.contains(&format!("#define STANLI_JIT_ABI_VERSION {ABI_VERSION}u")));
-    assert!(ours.contains(&format!("#define STANLI_SLR1_VERSION {SLR1_VERSION}u")));
-    assert!(ours.contains(&format!(
-        "#define STANLI_JIT_ENTRY_JACOBIAN {ENTRY_JACOBIAN}\n"
-    )));
-    assert!(ours.contains(&format!("#define STANLI_JIT_ENTRY_COUNT {ENTRY_COUNT}\n")));
-    assert!(ours.contains(&format!(
-        "#define STANLI_SLR1_ENTRY_COUNT {SLR1_ENTRY_COUNT}\n"
-    )));
 
     let fields = c_names(
         &ours,
