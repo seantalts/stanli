@@ -1,0 +1,596 @@
+// Unit tests for MLIR-style inter-pass IR verification (stanlir_verify) and
+// explicit IR contracts (SSA-chained CheckIndex & kRequiresCompensatedAdjoint).
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_verify.hpp>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <string>
+#include <vector>
+
+using namespace stanli::ir;
+
+namespace {
+
+int g_failed = 0;
+
+void expect(bool cond, const std::string& label,
+            const std::string& detail = {}) {
+  if (!cond) {
+    ++g_failed;
+    std::fprintf(stderr, "FAIL: %s%s%s\n", label.c_str(),
+                 detail.empty() ? "" : " — ", detail.c_str());
+  }
+}
+
+void expect_valid(const Module& m, IrStage stage, const std::string& label) {
+  VerifyError err;
+  const bool ok = verify_module(m, stage, &err, label.c_str());
+  expect(ok, label + " (expected valid)", err.message);
+}
+
+void expect_invalid(const Module& m, IrStage stage, const std::string& label,
+                    const std::string& substr) {
+  VerifyError err;
+  const bool ok = verify_module(m, stage, &err, label.c_str());
+  expect(!ok, label + " (expected invalid)");
+  if (!ok && !substr.empty()) {
+    expect(err.message.find(substr) != std::string::npos,
+           label + " (expected substring '" + substr + "')",
+           "got: " + err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Structural bounds
+
+void test_structural_bounds() {
+  // 1. Out-of-range OpId in region.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    b.target_add(x);
+    expect_valid(m, IrStage::High, "bounds: valid baseline");
+    m.region(m.functions[fn].body).ops.push_back(OpId{9999});
+    expect_invalid(m, IrStage::High, "bounds: bad OpId", "OpId");
+  }
+
+  // 2. Out-of-range operand slice.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    b.target_add(x);
+    const OpId oi = m.region(m.functions[fn].body).ops[0];
+    m.set_op_inputs(oi, static_cast<uint32_t>(m.operands.size()), 1);
+    expect_invalid(m, IrStage::High, "bounds: bad operand slice",
+                   "operands bounds");
+  }
+
+  // 3. Out-of-range region slice.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId c = b.cmp(CmpOp::Gt, b.param(Type::scalar()), b.constant(0.0));
+    b.if_else(
+        c, [&] { return std::vector<ValueId>{}; },
+        [&] { return std::vector<ValueId>{}; });
+    const OpId if_oi = m.region(m.functions[fn].body).ops.back();
+    m.set_op_region(if_oi, RegionId{9999}, 2);
+    expect_invalid(m, IrStage::High, "bounds: bad region slice",
+                   "regions bounds");
+  }
+
+  // 4. Out-of-range SiteId on CallKernel.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    b.emit(OpKind::CallKernel, static_cast<uint16_t>(KernelCall::Forward), {x},
+           {}, 42u);
+    expect_invalid(m, IrStage::High, "bounds: bad SiteId", "SiteId");
+  }
+
+  // 5. Out-of-range Const pool offset.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId y = b.new_value(Type::vec(4));
+    b.emit(OpKind::Const, 0, {}, {y}, 999u);
+    expect_invalid(m, IrStage::High, "bounds: bad Const pool", "pool");
+  }
+
+  // 6. Out-of-range message index on Reject.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    b.emit(OpKind::Reject, 0, {}, {}, 77u, 0, kEffect | kMayThrow);
+    expect_invalid(m, IrStage::High, "bounds: bad message index",
+                   "message index");
+  }
+
+  // 7. Out-of-range val_to_adj_cell / comp_cell in PostAD.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    b.target_add(b.unary(UnaryOp::Square, x));
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "bounds: valid PostAD");
+
+    Module m1 = m;
+    m1.functions[ad.bwd_fn].val_to_adj_cell[0] = 999u;
+    expect_invalid(m1, IrStage::PostAD, "bounds: bad val_to_adj_cell",
+                   "val_to_adj_cell");
+
+    Module m2 = m;
+    m2.functions[ad.bwd_fn].comp_cell.assign(
+        m2.functions[ad.bwd_fn].n_adj_cells, 999u);
+    expect_invalid(m2, IrStage::PostAD, "bounds: bad comp_cell", "comp_cell");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stage legality & op table arity
+
+void test_stage_and_arity() {
+  // TapePushF64 forbidden in Stage::High.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    b.emit(OpKind::TapePushF64, 0, {x}, {}, 0, 0, kEffect);
+    expect_invalid(m, IrStage::High, "stage: TapePushF64 in High", "illegal");
+    expect_valid(m, IrStage::PostAD, "stage: TapePushF64 in PostAD");
+  }
+
+  // AdjAccum forbidden in Stage::High.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Whole), {x, x}, {},
+           0, 0, kEffect);
+    expect_invalid(m, IrStage::High, "stage: AdjAccum in High", "illegal");
+  }
+
+  // CheckIndex with 0 outputs fails arity check (must have min_out=1,
+  // max_out=1).
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId idx = b.constant_i32(1);
+    b.emit(OpKind::CheckIndex, 0, {idx}, {}, 5u, 0, kEffect | kMayThrow);
+    expect_invalid(m, IrStage::High, "arity: CheckIndex n_out=0", "n_out=0");
+  }
+
+  // OpKind::Copy legal in High/PostAD, rejected in Core, lowered by
+  // lower_to_core.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::vec(3));
+    ValueId c = b.copy(x);
+    b.target_add(c);
+    expect_valid(m, IrStage::High, "stage: Copy in High");
+    expect_valid(m, IrStage::PostAD, "stage: Copy in PostAD");
+    expect_invalid(m, IrStage::Core, "stage: Copy rejected in Core", "illegal");
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core, "stage: Copy lowered to Core");
+  }
+
+  // OpKind::Reduce and AdjMode::ReduceRule legal in High/PostAD, rejected in
+  // Core, lowered by lower_to_core.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::vec(4));
+    ValueId y = b.reduce(ReduceOp::LogSumExp, x);
+    b.target_add(y);
+    expect_valid(m, IrStage::High, "stage: Reduce in High");
+    expect_invalid(m, IrStage::Core, "stage: Reduce rejected in Core",
+                   "illegal");
+
+    const AdResult ad = build_reverse_ad(m, fn);
+    expect_valid(m, IrStage::PostAD, "stage: Reduce + ReduceRule in PostAD");
+    expect_invalid(m, IrStage::Core,
+                   "stage: Reduce + ReduceRule rejected in Core", "illegal");
+
+    // Verify AdjMode::ReduceRule specifically is rejected in Core even when
+    // checking Bwd alone (no OpKind::Reduce in Bwd).
+    VerifyError err;
+    const bool bwd_ok =
+        verify_function(m, FuncId{ad.bwd_fn}, IrStage::Core, &err, "bwd_core");
+    expect(!bwd_ok, "stage: ReduceRule in Bwd rejected in Core");
+    expect(err.message.find("ReduceRule") != std::string::npos,
+           "stage: ReduceRule error mentions ReduceRule",
+           "got: " + err.message);
+
+    lower_to_core(m);
+    expect_valid(m, IrStage::Core,
+                 "stage: Reduce + ReduceRule lowered to Core");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SSA single-definition & lexical dominance
+
+void test_ssa_dominance() {
+  // 1. Use before definition in same region.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.unary(UnaryOp::Exp, x);
+    ValueId z = b.unary(UnaryOp::Log, y);
+    b.target_add(z);
+    // Swap Exp and Log so Log uses y before Exp defines y.
+    auto& ops = m.region(m.functions[fn].body).ops;
+    std::swap(ops[0], ops[1]);
+    expect_invalid(m, IrStage::High, "ssa: use before def", "dominance");
+  }
+
+  // 2. Cross-branch dominance violation (else uses then's local value).
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId c = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+    ValueId then_local;
+    b.if_else(
+        c,
+        [&] {
+          then_local = b.unary(UnaryOp::Exp, x);
+          return std::vector<ValueId>{then_local};
+        },
+        [&] { return std::vector<ValueId>{then_local}; });
+    expect_invalid(m, IrStage::High, "ssa: cross-branch use", "dominance");
+  }
+
+  // 3. Inner-region local escaping to parent region.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId c = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+    ValueId inner_val;
+    b.if_else(
+        c,
+        [&] {
+          inner_val = b.unary(UnaryOp::Exp, x);
+          return std::vector<ValueId>{};
+        },
+        [&] { return std::vector<ValueId>{}; });
+    b.target_add(inner_val);
+    expect_invalid(m, IrStage::High, "ssa: inner region escape", "dominance");
+  }
+
+  // 4. Duplicate SSA definition.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.unary(UnaryOp::Exp, x);
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log), {x}, {y});
+    expect_invalid(m, IrStage::High, "ssa: duplicate def", "more than once");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Literal legality
+
+void test_literal_legality() {
+  // I32 Const > INT32_MAX.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    const uint32_t at = static_cast<uint32_t>(m.pool.size());
+    m.pool.push_back(1e12);
+    ValueId v = b.new_value(Type::scalar(Elem::I32));
+    b.emit(OpKind::Const, 0, {}, {v}, at);
+    expect_invalid(m, IrStage::High, "literal: I32 overflow", "int32");
+  }
+
+  // I32 Const non-integer.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    const uint32_t at = static_cast<uint32_t>(m.pool.size());
+    m.pool.push_back(2.5);
+    ValueId v = b.new_value(Type::scalar(Elem::I32));
+    b.emit(OpKind::Const, 0, {}, {v}, at);
+    expect_invalid(m, IrStage::High, "literal: I32 fractional", "int32");
+  }
+
+  // I1 Const not 0.0 or 1.0.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    const uint32_t at = static_cast<uint32_t>(m.pool.size());
+    m.pool.push_back(2.0);
+    ValueId v = b.new_value(Type::scalar(Elem::I1));
+    b.emit(OpKind::Const, 0, {}, {v}, at);
+    expect_invalid(m, IrStage::High, "literal: I1 invalid value", "0.0 or 1.0");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Region / Yield well-formedness
+
+void test_yield_wellformedness() {
+  // Missing Yield in If branch.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId c = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+    b.if_else(
+        c, [&] { return std::vector<ValueId>{x}; },
+        [&] { return std::vector<ValueId>{x}; });
+    const Op if_op = m.op(m.region(m.functions[fn].body).ops.back());
+    m.region(if_op.region_id(0)).ops.pop_back();
+    expect_invalid(m, IrStage::High, "yield: missing in If", "Yield");
+  }
+
+  // Yield arity mismatch.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId c = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+    b.if_else(
+        c, [&] { return std::vector<ValueId>{x}; },
+        [&] { return std::vector<ValueId>{x}; });
+    const Op if_op = m.op(m.region(m.functions[fn].body).ops.back());
+    const OpId y_oi = m.region(if_op.region_id(0)).ops.back();
+    m.set_op_inputs(y_oi, m.op(y_oi).first_in, 0);
+    expect_invalid(m, IrStage::High, "yield: arity mismatch", "Yield arity");
+  }
+
+  // Yield type mismatch.
+  {
+    Module m;
+    Builder b(m);
+    b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId c = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+    ValueId k = b.constant_i32(1);
+    b.if_else(
+        c, [&] { return std::vector<ValueId>{x}; },
+        [&] { return std::vector<ValueId>{k}; });
+    expect_invalid(m, IrStage::High, "yield: type mismatch", "type mismatch");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PostAD invariants: MultiSweep TapePop* & kCompensated
+
+void test_postad_invariants() {
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  ValueId x = b.param(Type::scalar());
+  ValueId lo = b.constant_i32(1);
+  ValueId hi = b.constant_i32(10);
+  b.for_loop(lo, hi, {}, [&](ValueId, const std::vector<ValueId>&) {
+    b.target_add(b.unary(UnaryOp::Log, b.unary(UnaryOp::Exp, x)));
+    return std::vector<ValueId>{};
+  });
+  AdOptions opt;
+  opt.multi_sweep = true;
+  const AdResult ad = build_reverse_ad(m, fn, opt);
+  expect_valid(m, IrStage::PostAD, "postad: valid multi_sweep");
+
+  // Inject TapePopF64 into multi_sweep Bwd.
+  {
+    Module bad = m;
+    ValueId tmp = ValueId{static_cast<uint32_t>(bad.types.size())};
+    bad.types.push_back(Type::scalar());
+    Op pop;
+    pop.kind = OpKind::TapePopF64;
+    pop.first_out = static_cast<uint32_t>(bad.operands.size());
+    pop.n_out = 1;
+    bad.operands.push_back(tmp);
+    const OpId pop_id = bad.add_op(pop);
+    bad.region(bad.functions[ad.bwd_fn].body)
+        .ops.insert(bad.region(bad.functions[ad.bwd_fn].body).ops.begin(),
+                    pop_id);
+    expect_invalid(bad, IrStage::PostAD, "postad: MultiSweep TapePopF64",
+                   "multi_sweep");
+  }
+
+  // Stamp kCompensated on an AdjAccum whose target has no comp_cell.
+  {
+    Module bad = m;
+    bad.functions[ad.bwd_fn].comp_cell.clear();
+    bool stamped = false;
+    auto stamp = [&](auto&& self, RegionId r) -> void {
+      for (OpId oi : bad.region(r).ops) {
+        const Op op = bad.op(oi);
+        if (!stamped && op.kind == OpKind::AdjAccum) {
+          bad.or_op_flags(oi, kCompensated);
+          stamped = true;
+        }
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      }
+    };
+    stamp(stamp, bad.functions[ad.bwd_fn].body);
+    expect(stamped, "postad: found AdjAccum to stamp");
+    expect_invalid(bad, IrStage::PostAD, "postad: kCompensated missing comp",
+                   "comp_cell");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit IR Contract 2B: SSA-chained CheckIndex blocks hoisting Extract above
+// CheckIndex
+
+void test_ssa_chained_check_index_blocks_licm() {
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  ValueId theta = b.param(Type::vec(5));
+  // Runtime index not statically provable in [1, 5], after a barrier inside
+  // the loop so CheckIndex cannot be hoisted.
+  ValueId idx_f = b.param(Type::scalar(), false, false);
+  ValueId idx = b.cast(CastOp::ToI32, idx_f);
+  ValueId lo = b.constant_i32(1);
+  ValueId hi = b.constant_i32(4);
+  b.for_loop(lo, hi, {}, [&](ValueId i, const std::vector<ValueId>&) {
+    // Barrier op (Print) so CheckIndex cannot hoist out of the loop.
+    b.print("barrier", {i});
+    ValueId checked = b.check_index(idx, 5, "vector[uni] indexing");
+    ValueId zero_based = b.binary(BinaryOp::ISub, checked, b.constant_i32(1));
+    ValueId elem = b.extract(theta, {zero_based});
+    b.target_add(elem);
+    return std::vector<ValueId>{};
+  });
+
+  expect_valid(m, IrStage::High, "check_index_licm: initial IR valid");
+
+  PassOptions opt;
+  opt.fp_mode = FpMode::Fast;
+  run_stanlir_passes(m, fn, opt);
+  expect_valid(m, IrStage::High, "check_index_licm: post-passes IR valid");
+
+  // Verify Extract is STILL inside the For loop (not hoisted above CheckIndex).
+  const Region& top = m.region(m.functions[fn].body);
+  bool extract_at_top = false;
+  OpId for_oi;
+  for (OpId oi : top.ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::Extract) extract_at_top = true;
+    if (op.kind == OpKind::For) for_oi = oi;
+  }
+  expect(!extract_at_top,
+         "check_index_licm: Extract not hoisted above CheckIndex");
+  expect(for_oi.valid(), "check_index_licm: For loop still present");
+
+  // Manually move ISub + Extract above the For loop: verifier MUST catch the
+  // broken SSA dominance immediately!
+  if (for_oi.valid()) {
+    Module bad = m;
+    const RegionId body = bad.op(for_oi).region_id(0);
+    auto& bops = bad.region(body).ops;
+    auto& tops = bad.region(bad.functions[fn].body).ops;
+    OpId moved_extract;
+    for (auto it = bops.begin(); it != bops.end(); ++it) {
+      if (bad.op(*it).kind == OpKind::Extract) {
+        moved_extract = *it;
+        bops.erase(it);
+        break;
+      }
+    }
+    expect(moved_extract.valid(), "check_index_licm: found Extract in body");
+    if (moved_extract.valid()) {
+      auto for_it = std::find(tops.begin(), tops.end(), for_oi);
+      tops.insert(for_it, moved_extract);
+      expect_invalid(bad, IrStage::High,
+                     "check_index_licm: manual hoist breaks SSA dominance",
+                     "dominance");
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit IR Contract 2C: LICM kRequiresCompensatedAdjoint ↔ ReverseAd::fold
+
+void test_fold_compensation_contract() {
+  Module m;
+  Builder b(m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  ValueId theta = b.param(Type::scalar());
+  ValueId lo = b.constant_i32(1);
+  ValueId hi = b.constant_i32(300);  // >= kFoldMinTerms (256)
+  b.for_loop(lo, hi, {}, [&](ValueId i, const std::vector<ValueId>&) {
+    ValueId inv_val = b.unary(UnaryOp::Exp, theta);
+    ValueId fi = b.cast(CastOp::ToF64, i);
+    b.target_add(b.binary(BinaryOp::Mul, inv_val, fi));
+    return std::vector<ValueId>{};
+  });
+
+  PassOptions opt;
+  opt.fp_mode = FpMode::Default;
+  opt.vectorize_for_interp = false;
+  run_stanlir_passes(m, fn, opt);
+  expect_valid(m, IrStage::High, "fold_contract: post-passes High valid");
+
+  // Confirm LICM hoisted Exp(theta) out of the loop and stamped
+  // kRequiresCompensatedAdjoint.
+  bool found_flagged = false;
+  for (OpId oi : m.region(m.functions[fn].body).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::Unary &&
+        static_cast<UnaryOp>(op.sub) == UnaryOp::Exp &&
+        (op.flags & kRequiresCompensatedAdjoint) != 0) {
+      found_flagged = true;
+    }
+  }
+  expect(found_flagged,
+         "fold_contract: LICM stamped kRequiresCompensatedAdjoint on hoisted "
+         "Exp");
+
+  // Run ReverseAD and confirm PostAD verification passes.
+  const AdResult ad = build_reverse_ad(m, fn);
+  expect_valid(m, IrStage::PostAD, "fold_contract: PostAD valid");
+
+  // Now strip kCompensated from all AdjAccum ops in Bwd: verify_module MUST
+  // catch the violated kRequiresCompensatedAdjoint contract!
+  Module broken = m;
+  auto strip = [&](auto&& self, RegionId r) -> void {
+    for (OpId oi : broken.region(r).ops) {
+      const Op op = broken.op(oi);
+      if (op.kind == OpKind::AdjAccum) broken.clear_op_flags(oi, kCompensated);
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+    }
+  };
+  strip(strip, broken.functions[ad.bwd_fn].body);
+  expect_invalid(broken, IrStage::PostAD,
+                 "fold_contract: uncompensated Bwd loop update caught",
+                 "kRequiresCompensatedAdjoint");
+}
+
+}  // namespace
+
+int main() {
+  test_structural_bounds();
+  test_stage_and_arity();
+  test_ssa_dominance();
+  test_literal_legality();
+  test_yield_wellformedness();
+  test_postad_invariants();
+  test_ssa_chained_check_index_blocks_licm();
+  test_fold_compensation_contract();
+  if (g_failed == 0) {
+    std::printf("test_stanlir_verify: PASS\n");
+    return 0;
+  }
+  std::fprintf(stderr, "test_stanlir_verify: %d failure(s)\n", g_failed);
+  return 1;
+}

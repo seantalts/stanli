@@ -85,44 +85,9 @@ double scope_overhead_ns() {
   return ns;
 }
 
-constexpr const char* kKindNames[] = {
-    "Const",        "Arg",         "Unary",       "Binary",      "Ternary",
-    "Cmp",          "Select",      "Cast",        "Extract",     "Insert",
-    "Gather",       "ScatterAdd",  "Broadcast",   "Reshape",     "Concat",
-    "Reduce",       "CallKernel",  "For",         "While",       "If",
-    "Yield",        "TargetAdd",   "Reject",      "FatalError",  "Print",
-    "Rng",          "TapePushF64", "TapePopF64",  "TapePushBit", "TapePopBit",
-    "TapePushTrip", "TapePopTrip", "TapeReadF64", "TapeReadBit", "TapeReadTrip",
-    "AdjAccum",     "AdjZero",     "AdjRead",     "Copy",        "CheckIndex",
-    "DotRun"};
-static_assert(std::size(kKindNames) == (size_t)OpKind::Count_);
-constexpr const char* kUnaryNames[] = {
-    "Neg",  "Exp",      "Log",   "Log1p", "Expm1", "Sin",   "Cos",   "Tan",
-    "Sqrt", "Square",   "Fabs",  "Tanh",  "Sinh",  "Cosh",  "Atan",  "Asin",
-    "Acos", "Lgamma",   "Erf",   "Erfc",  "Floor", "Ceil",  "Trunc", "Round",
-    "Inv",  "InvLogit", "Logit", "INeg",  "Not",   "Log1m", "IAbs",  "Table"};
-static_assert(std::size(kUnaryNames) == (size_t)UnaryOp::Count_);
-constexpr const char* kBinaryNames[] = {
-    "Add",  "Sub",       "Mul",       "Div",        "Pow",
-    "Fmax", "Fmin",      "Atan2",     "Hypot",      "IAdd",
-    "ISub", "IMul",      "IDiv",      "IMod",       "And",
-    "Or",   "TripCount", "LogSumExp", "LogDiffExp", "MultiplyLog"};
-static_assert(std::size(kBinaryNames) == (size_t)BinaryOp::Count_);
-constexpr const char* kTernaryNames[] = {"Fma", "LogMix"};
-static_assert(std::size(kTernaryNames) == (size_t)TernaryOp::Count_);
-constexpr const char* kCmpNames[] = {"Lt", "Le", "Gt", "Ge", "Eq", "Ne"};
-static_assert(std::size(kCmpNames) == (size_t)CmpOp::Count_);
-constexpr const char* kReduceNames[] = {"Sum", "Max", "Min", "LogSumExp"};
-static_assert(std::size(kReduceNames) == (size_t)ReduceOp::Count_);
-constexpr const char* kCastNames[] = {"ToF64", "ToI32", "ToI1"};
-static_assert(std::size(kCastNames) == (size_t)CastOp::Count_);
-constexpr const char* kAdjNames[] = {
-    "Whole",      "Assign",      "Index",      "Slice",       "Scatter",
-    "GatherFrom", "InsertPull",  "Lp",         "SelectRoute", "UnaryRule",
-    "BinaryRule", "TernaryRule", "ReduceRule", "DotRule"};
-static_assert(std::size(kAdjNames) == (size_t)AdjMode::Count_);
 constexpr const char* kCallNames[] = {"fwd",      "fwd_save", "bwd",
                                       "bwd_read", "dens_bwd", "dens_bwd_read"};
+static_assert(std::size(kCallNames) == kKernelCallCount);
 
 template <size_t N>
 const char* name_of(const char* const (&names)[N], uint32_t k) {
@@ -132,40 +97,40 @@ const char* name_of(const char* const (&names)[N], uint32_t k) {
 // A UnaryOp's name; a Table row's is its graph opcode's (in aux).
 const char* unary_name(uint32_t sub, uint32_t aux) {
   if ((UnaryOp)sub == UnaryOp::Table) return opcode_name((uint16_t)aux);
-  return name_of(kUnaryNames, sub);
+  return unary_op_name((UnaryOp)sub);
 }
 
 // What an op's report row is called: its kind, then its sub-op, kernel or
 // adjoint mode, with " comp" for an op on a compensation cell and
 // " folded" for a kCompensated op.
 std::string op_key(const Module& m, const Op& op, bool comp_cell) {
-  std::string k = kKindNames[(size_t)op.kind];
+  std::string k = op_kind_name(op.kind);
   switch (op.kind) {
     case OpKind::Unary:
       k += std::string(".") + unary_name(op.sub, op.aux);
       break;
     case OpKind::Binary:
-      k += std::string(".") + name_of(kBinaryNames, op.sub);
+      k += std::string(".") + binary_op_name((BinaryOp)op.sub);
       break;
     case OpKind::Ternary:
-      k += std::string(".") + name_of(kTernaryNames, op.sub);
+      k += std::string(".") + ternary_op_name((TernaryOp)op.sub);
       break;
     case OpKind::Cmp:
-      k += std::string(".") + name_of(kCmpNames, op.sub);
+      k += std::string(".") + cmp_op_name((CmpOp)op.sub);
       break;
     case OpKind::Reduce:
-      k += std::string(".") + name_of(kReduceNames, op.sub);
+      k += std::string(".") + reduce_op_name((ReduceOp)op.sub);
       break;
     case OpKind::Cast:
-      k += std::string(".") + name_of(kCastNames, op.sub);
+      k += std::string(".") + cast_op_name((CastOp)op.sub);
       break;
     case OpKind::AdjAccum: {
       const AdjMode mode = (AdjMode)op.sub;
-      k += std::string(".") + name_of(kAdjNames, op.sub);
+      k += std::string(".") + adj_mode_name(mode);
       if (mode == AdjMode::UnaryRule)
         k += std::string(".") + unary_name(op.aux & 0xFFFFu, op.aux >> 16);
       else if (mode == AdjMode::BinaryRule)
-        k += std::string(".") + name_of(kBinaryNames, op.aux & 0xFFFFu);
+        k += std::string(".") + binary_op_name((BinaryOp)(op.aux & 0xFFFFu));
       break;
     }
     case OpKind::AdjZero:
@@ -179,7 +144,37 @@ std::string op_key(const Module& m, const Op& op, bool comp_cell) {
       if (op.kind == OpKind::CallKernel)
         k += std::string(" ") + name_of(kCallNames, op.sub);
       break;
-    default:
+    case OpKind::Const:
+    case OpKind::Arg:
+    case OpKind::Select:
+    case OpKind::Extract:
+    case OpKind::Insert:
+    case OpKind::Gather:
+    case OpKind::ScatterAdd:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+    case OpKind::Concat:
+    case OpKind::For:
+    case OpKind::While:
+    case OpKind::If:
+    case OpKind::Yield:
+    case OpKind::TargetAdd:
+    case OpKind::Reject:
+    case OpKind::FatalError:
+    case OpKind::Print:
+    case OpKind::TapePushF64:
+    case OpKind::TapePopF64:
+    case OpKind::TapePushBit:
+    case OpKind::TapePopBit:
+    case OpKind::TapePushTrip:
+    case OpKind::TapePopTrip:
+    case OpKind::TapeReadF64:
+    case OpKind::TapeReadBit:
+    case OpKind::TapeReadTrip:
+    case OpKind::Copy:
+    case OpKind::CheckIndex:
+    case OpKind::DotRun:
+    case OpKind::Count_:
       break;
   }
   if (comp_cell) k += " comp";
@@ -264,12 +259,32 @@ int64_t op_elems(const Module& m, const Op& op) {
                      : 1;
         case AdjMode::DotRule:
           return (int64_t)op.aux;
-        default:  // a rule: its seed, the last operand
+        case AdjMode::SelectRoute:
+        case AdjMode::UnaryRule:
+        case AdjMode::BinaryRule:
+        case AdjMode::TernaryRule:
+        case AdjMode::Count_:  // a rule: its seed, the last operand
           return size(m.in(op, op.n_in - 1));
       }
-    default:
+      return 0;
+    case OpKind::Const:
+    case OpKind::Arg:
+    case OpKind::Unary:
+    case OpKind::Binary:
+    case OpKind::Ternary:
+    case OpKind::Cmp:
+    case OpKind::Select:
+    case OpKind::Cast:
+    case OpKind::Gather:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+    case OpKind::Concat:
+    case OpKind::Copy:
       return outs();
+    case OpKind::Count_:
+      return 0;
   }
+  return 0;
 }
 
 const char* role_of(const Entry& e, uint32_t fn) {
@@ -282,22 +297,21 @@ const char* role_of(const Entry& e, uint32_t fn) {
 
 struct Walk {
   const Module& m;
-  std::vector<uint32_t> order, loop;  // ops in program order; innermost loop
+  std::vector<OpId> order, loop;  // ops in program order; innermost loop
   std::vector<int> depth;
-  explicit Walk(const Module& mod, uint32_t body)
-      : m(mod), loop(mod.ops.size(), kNone), depth(mod.ops.size(), 0) {
-    region(body, kNone, 0);
+  explicit Walk(const Module& mod, RegionId body)
+      : m(mod), loop(mod.num_ops()), depth(mod.num_ops(), 0) {
+    region(body, OpId{}, 0);
   }
-  void region(uint32_t r, uint32_t in_loop, int d) {
-    for (uint32_t oi : m.regions[r].ops) {
-      const Op& op = m.ops[oi];
+  void region(RegionId r, OpId in_loop, int d) {
+    for (OpId oi : m.region(r).ops) {
+      const Op op = m.op(oi);
       order.push_back(oi);
-      loop[oi] = in_loop;
-      depth[oi] = d;
+      loop[oi.v] = in_loop;
+      depth[oi.v] = d;
       const bool is_loop = op.kind == OpKind::For || op.kind == OpKind::While;
       for (int k = 0; k < op.n_regions; ++k)
-        region(op.first_region + (uint32_t)k, is_loop ? oi : in_loop,
-               is_loop ? d + 1 : d);
+        region(op.region_id(k), is_loop ? oi : in_loop, is_loop ? d + 1 : d);
     }
   }
 };
@@ -307,7 +321,7 @@ struct Walk {
 void fill_stages(const Module& m, uint32_t fn, std::vector<ProfileRow>& rows) {
   const StageMap sm(m, fn);
   for (ProfileRow& r : rows) {
-    const Op& op = m.ops[r.op];
+    const Op op = m.op(OpId{r.op});
     if (op.kind == OpKind::For || op.kind == OpKind::While) continue;
     Stage s;
     const auto join = [&](ValueId v) {
@@ -336,7 +350,7 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
   pf.program_id = program_id;
   pf.role = role_of(e, fn);
   pf.fn = fn;
-  std::vector<OpStat> sum(m.ops.size());
+  std::vector<OpStat> sum(m.num_ops());
   uint64_t ticks = 0, zero_ticks = 0;
   for (const Entry* g : group) {
     const FnStat& f = g->acc->fn[fn];
@@ -374,18 +388,18 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
            comp_cells.count(f.val_to_adj_cell[v.v]) > 0;
   };
   const Walk w(m, f.body);
-  std::vector<int32_t> row_of(m.ops.size(), -1);
-  for (uint32_t oi : w.order) {
-    const OpStat& s = sum[oi];
+  std::vector<int32_t> row_of(m.num_ops(), -1);
+  for (OpId oi : w.order) {
+    const OpStat& s = sum[oi.v];
     if (s.count == 0) continue;
-    const Op& op = m.ops[oi];
+    const Op op = m.op(oi);
     ProfileRow r;
-    r.op = oi;
+    r.op = oi.v;
     r.comp_cell = on_comp_cell(op);
     r.compensated = (op.flags & kCompensated) != 0;
     r.key = op_key(m, op, r.comp_cell);
-    r.loop = w.loop[oi];
-    r.depth = w.depth[oi];
+    r.loop = w.loop[oi.v].v;
+    r.depth = w.depth[oi.v];
     r.count = s.count;
     r.trips = s.trips;
     r.incl_ns = (double)s.ticks * tick;
@@ -395,7 +409,7 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
     r.pop_f64 = s.pop_f64;
     r.push_ctl = s.push_ctl;
     r.pop_ctl = s.pop_ctl;
-    row_of[oi] = (int32_t)pf.ops.size();
+    row_of[oi.v] = (int32_t)pf.ops.size();
     pf.ops.push_back(std::move(r));
   }
   if (f.role != FunctionRole::Bwd) {
@@ -435,7 +449,7 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
   pf.keys = by_key(all);
   // Loops, each with the ops nested in it at any depth.
   for (const ProfileRow& r : pf.ops) {
-    const Op& op = m.ops[r.op];
+    const Op op = m.op(OpId{r.op});
     if (op.kind != OpKind::For && op.kind != OpKind::While) continue;
     ProfileLoop l;
     l.op = r.op;
@@ -446,8 +460,8 @@ ProfileFunction function_profile(const std::vector<const Entry*>& group,
     l.incl_ns = r.incl_ns;
     std::vector<const ProfileRow*> inside;
     for (const ProfileRow& q : pf.ops) {
-      for (uint32_t up = q.loop; up != kNone; up = w.loop[up])
-        if (up == r.op) {
+      for (OpId up{q.loop}; up.valid(); up = w.loop[up.v])
+        if (up.v == r.op) {
           inside.push_back(&q);
           l.ops += q.count;
           break;
@@ -523,7 +537,7 @@ std::shared_ptr<OpProfile> profile_open(std::shared_ptr<const Module> module,
                                         const AdResult& ad, uint32_t plain_fn,
                                         uint32_t wa_fn) {
   auto acc =
-      std::make_shared<OpProfile>(module->ops.size(), module->functions.size());
+      std::make_shared<OpProfile>(module->num_ops(), module->functions.size());
   (void)profile_tick_ns();
   static std::once_flag once;
   std::call_once(once, [] { std::atexit(report_at_exit); });

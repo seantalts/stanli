@@ -69,8 +69,9 @@ inline uint64_t program_hash(const ModelProgram& mp) {
     f.pod(t.size_class);
     f.pod(t.dims);
   }
-  f.pod(m.ops.size());
-  for (const ir::Op& op : m.ops) {
+  f.pod(m.num_ops());
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+    const ir::Op op = m.op(ir::OpId{oi});
     f.pod(op.kind);
     f.pod(op.sub);
     f.pod(op.aux);
@@ -101,7 +102,7 @@ inline uint64_t program_hash(const ModelProgram& mp) {
 }
 
 inline size_t program_ops(const ModelProgram& mp) {
-  return mp.program && mp.program->module ? mp.program->module->ops.size() : 0;
+  return mp.program && mp.program->module ? mp.program->module->num_ops() : 0;
 }
 
 inline void put_views(std::ostringstream& o, const char* tag,

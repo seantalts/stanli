@@ -27,6 +27,7 @@ The table is tests/stdlib_density_points.inc, read by test_stdlib_density.
 """
 import argparse
 import itertools
+import math
 import multiprocessing
 import pathlib
 import sys
@@ -64,9 +65,9 @@ def terms_of(fam, x):
 
 
 # Argument roles, base point and support of each family.
-POS = [1e-8, 1e-3, 0.3, 1.0, 3.0, 1e3, 1e8]
-REAL = [-1e8, -1e3, -3.0, -0.5, 0.0, 0.5, 3.0, 1e3, 1e8]
-SHAPE = [1e-3, 0.05, 0.5, 2.0, 7.0, 20.0, 200.0]
+POS = [1e-12, 1e-8, 1e-3, 0.3, 1.0, 3.0, 1e3, 1e8, 1e12]
+REAL = [-1e12, -1e8, -1e3, -3.0, -0.5, -0.0, 0.0, 0.5, 3.0, 1e3, 1e8, 1e12]
+SHAPE = [1e-3, 0.05, 0.5, 2.0, 7.0, 20.0, 100.0, 200.0]
 UNIT = [1e-8, 0.01, 0.3, 0.5, 0.7, 0.99, 1 - 1e-8]
 NEAR = [1e-12, 1e-8, 1e-5, 3e-5, 1e-3, 0.1]
 
@@ -102,9 +103,10 @@ def candidates(fam):
     # Near pairs at every magnitude of the reference argument, with the
     # shape parameters at moderate and large values.
     for i, j, how in pairs:
-        ref = MAGS["real" if how == "diff" else "pos"]
+        ref = [v for v in MAGS["real" if how == "diff" else "pos"]
+               if not (v == 0.0 and math.copysign(1.0, v) < 0)]
         for rv, d, sign in itertools.product(ref, NEAR, (-1, 1)):
-            for sv in ([None] + [20.0, 200.0] if shapes else [None]):
+            for sv in ([None] + [20.0, 100.0, 200.0] if shapes else [None]):
                 x = list(base)
                 if how == "ratio":
                     x[j] = rv
@@ -123,19 +125,36 @@ def candidates(fam):
                 pts.append(("near" if sv is None else "near_shape", tuple(x)))
     # Large shapes with large |log y| for the positive-y families.
     if roles[0] == "pos" and shapes:
-        for yv, sv in itertools.product([1e-8, 1e8], [20.0, 200.0]):
+        for yv, sv in itertools.product([1e-12, 1e-8, 1e8, 1e12],
+                                        [20.0, 100.0, 200.0]):
             for d in (-3e-5, 3e-5):
                 x = list(base)
                 x[0] = yv
                 x[2] = yv * (1 + d)
                 x[shapes[0]] = sv
                 pts.append(("log_y", tuple(x)))
-    # The edge of the support: y near 0 for a positive y.
+    # The edge of the support: y near 0 (including subnormals).
     if roles[0] == "pos":
-        for yv in (1e-300, 1e-30):
+        for yv in (1e-308, 1e-300, 1e-30):
             x = list(base)
             x[0] = yv
             pts.append(("edge", tuple(x)))
+        # With alpha = 1, weibull's d/dy stays finite at subnormal y = 1e-308.
+        if fam == "weibull":
+            x = list(base)
+            x[0] = 1e-308
+            x[1] = 1.0
+            pts.append(("edge", tuple(x)))
+    elif roles[0] == "real":
+        for yv in (-1e-308, 1e-308):
+            x = list(base)
+            x[0] = yv
+            pts.append(("edge", tuple(x)))
+    elif roles[0] == "above":
+        x = list(base)
+        x[0] = 1e-308
+        x[1] = 0.0
+        pts.append(("edge", tuple(x)))
     return pts
 
 
@@ -147,13 +166,17 @@ def truth_at(fam, x, dps, rel_step):
         terms = terms_of(fam, X)
         lp = mp.fsum(terms)
         A = mp.fsum(abs(t) for t in terms)
+        roles = FAMILIES[fam][0]
         grads, gA = [], []
         for k in range(len(X)):
             def term_k(i, k=k):
                 return lambda v: terms_of(fam, X[:k] + [v] + X[k + 1:])[i]
             # The step is far below the argument's own scale: no step
-            # crosses the support's edge.
-            h = (abs(X[k]) if X[k] != 0 else mpf(1)) * rel_step
+            # crosses the support's edge. For unconstrained real arguments,
+            # floor at 1 so subnormal inputs still perturb sums like m - y.
+            scale = max(abs(X[k]), mpf(1)) if roles[k] == "real" else (
+                abs(X[k]) if X[k] != 0 else mpf(1))
+            h = scale * rel_step
             dk = [mp.diff(term_k(i), X[k], h=h) for i in range(len(terms))]
             grads.append(mp.fsum(dk))
             gA.append(mp.fsum(abs(d) for d in dk))
@@ -185,9 +208,10 @@ def jobs():
     for fam in FAMILIES:
         seen = set()
         for region, x in candidates(fam):
-            if x in seen:
+            key = tuple((v, math.copysign(1.0, v)) for v in x)
+            if key in seen:
                 continue
-            seen.add(x)
+            seen.add(key)
             if fam == "pareto_type_2" and not x[0] > x[1]:
                 continue
             out.append((fam, region, x))
@@ -205,7 +229,10 @@ def rows(n_jobs):
 
 
 def c_double(v):
-    return float.hex(float(v)) if v != 0 else "0.0"
+    fv = float(v)
+    if fv == 0.0:
+        return "-0.0" if math.copysign(1.0, fv) < 0 else "0.0"
+    return float.hex(fv)
 
 
 def render(n_jobs):

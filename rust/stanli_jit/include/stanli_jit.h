@@ -36,8 +36,12 @@ extern "C" {
  *     (int64_t)cursor <= size - len, out = data[cursor, cursor + len).
  *   LOOP_BOUNDS: forward (lo, hi) -> (lo, hi). When both are integers in
  *     int32_t's range, the outputs are the inputs. */
+/*   NOEXCEPT: forward and backward are noexcept (never throw, no scratch,
+ *     no dynamic lengths, no state). Generated code calls
+ *     site_fns[2 * site + backward](ctx) directly without jit_call_kernel. */
 #define STANLI_JIT_SITE_TABLE_READ 0xFFFFu
 #define STANLI_JIT_SITE_LOOP_BOUNDS 0xFFFEu
+#define STANLI_JIT_SITE_NOEXCEPT 0xFFFDu
 
 /* stanli_jit_options.flags */
 #define STANLI_JIT_FLAG_FAST_MODE (1u << 0)
@@ -75,13 +79,8 @@ extern "C" {
  * agree on. The runtime defines its constants from these, and the generator
  * reads this header when it is built (rust/stanli_jit/src/header.rs), so
  * neither holds a copy.
- *   OP_COMPENSATED: the Op::flags bit kCompensated.
- *   PLAIN_SUM_MAX: kPlainSumMax, the longest Sum that adds in order.
- *   SHORT_LOG_SUM_EXP_MAX: kShortLogSumExp, the longest log_sum_exp that
- *     takes the short form (stanlir.hpp). */
+ *   OP_COMPENSATED: the Op::flags bit kCompensated. */
 #define STANLI_SLR1_OP_COMPENSATED (1u << 5)
-#define STANLI_SLR1_PLAIN_SUM_MAX 32
-#define STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX 8
 
 typedef struct stanli_jit_options {
   uint32_t abi_version; /* STANLI_JIT_ABI_VERSION */
@@ -243,15 +242,13 @@ typedef enum stanli_jit_fn_id {
   STANLI_JIT_FN_CALL_KERNEL_DYN, /* stanli_jit_call_kernel_dyn_fn */
   /* The failure of OpKind::CheckIndex (Stan's 1-based index rule). */
   STANLI_JIT_FN_CHECK_INDEX, /* stanli_jit_check_index_fn */
-  /* The interpreter's own unary_value, unary_pullback, binary_value,
-   * binary_pullback and reductions, for ops whose bits the generator must
-   * not compute differently (Stan Math functions and table rows). */
+  /* The interpreter's own unary_value, unary_pullback, binary_value and
+   * binary_pullback, for ops whose bits the generator must not compute
+   * differently (Stan Math functions and table rows). */
   STANLI_JIT_FN_UNARY_VALUE,     /* stanli_jit_unary_value_fn */
   STANLI_JIT_FN_UNARY_PULLBACK,  /* stanli_jit_unary_pullback_fn */
   STANLI_JIT_FN_BINARY_VALUE,    /* stanli_jit_binary_value_fn */
   STANLI_JIT_FN_BINARY_PULLBACK, /* stanli_jit_binary_pullback_fn */
-  STANLI_JIT_FN_REDUCE_VALUE,    /* stanli_jit_reduce_value_fn */
-  STANLI_JIT_FN_REDUCE_PULLBACK, /* stanli_jit_reduce_pullback_fn */
   /* OpKind::DotRun's value and one side of its pullback (AdjMode::DotRule):
    * the interpreter's dot_value and dot_pullback. */
   STANLI_JIT_FN_DOT_VALUE,    /* stanli_jit_dot_value_fn */
@@ -347,15 +344,6 @@ typedef int32_t (*stanli_jit_binary_value_fn)(stanli_jit_frame* frame,
 typedef void (*stanli_jit_binary_pullback_fn)(uint32_t op, uint32_t law,
                                               double a, double b, double y,
                                               double seed, double* adj);
-/* ReduceOp `op` with the op's law (SumGrouping) and aux over x[0, n). */
-typedef int32_t (*stanli_jit_reduce_value_fn)(stanli_jit_frame* frame,
-                                              uint32_t op, uint32_t law,
-                                              uint32_t aux, const double* x,
-                                              int64_t n, double* y);
-/* The reduction's pullback, added into adj[0, n). */
-typedef void (*stanli_jit_reduce_pullback_fn)(uint32_t op, const double* x,
-                                              int64_t n, double y, double seed,
-                                              double* adj);
 typedef double (*stanli_jit_binary_fn)(double x, double y);
 /* OP_DOT's value for a[0, n) and b[0, n) and its variant. */
 typedef double (*stanli_jit_dot_value_fn)(const double* a, const double* b,

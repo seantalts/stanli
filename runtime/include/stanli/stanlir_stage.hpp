@@ -22,7 +22,7 @@ namespace ir {
 // deepest depth: a value that varies with one of them varies with all.
 struct Stage {
   enum Kind : uint8_t { Build, Data, Gradient } kind = Build;
-  uint32_t loop = kNone;
+  OpId loop;
   uint16_t depth = 0;
 };
 
@@ -55,16 +55,16 @@ class StageMap {
   bool active(ValueId v) const;
   // Whether op `oi` must stay where it is: an effect (print, reject, fatal
   // error, RNG, target term) or an op that may throw.
-  bool pinned(uint32_t oi) const;
+  bool pinned(OpId oi) const;
 
  private:
   const Module& m_;
-  std::vector<uint8_t> kind_;      // per value
-  std::vector<uint64_t> loops_;    // per value: bit d-1 for each depth d
-  std::vector<uint32_t> loop_at_;  // per value: the loop at its depth
-  std::array<uint32_t, LoopLevel::kCount> owner_;  // loop ops, while walking
-  void walk(uint32_t r, uint16_t depth);
-  void op(uint32_t oi, uint16_t depth);
+  std::vector<uint8_t> kind_;    // per value
+  std::vector<uint64_t> loops_;  // per value: bit d-1 for each depth d
+  std::vector<OpId> loop_at_;    // per value: the loop at its depth
+  std::vector<OpId> owner_;      // loop ops, while walking
+  void walk(RegionId r, uint16_t depth);
+  void op(OpId oi, uint16_t depth);
   void join(ValueId to, ValueId from, uint64_t drop);
   bool set(ValueId v, uint8_t kind, uint64_t loops);
   bool changed_ = false;

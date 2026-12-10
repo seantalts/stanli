@@ -15,6 +15,7 @@ mod lower;
 mod memory;
 mod perf_map;
 mod slr1;
+mod slr1_gen;
 #[cfg(test)]
 mod tests;
 
@@ -35,61 +36,8 @@ pub const FLAG_FAST_MODE: u32 = define("STANLI_JIT_FLAG_FAST_MODE") as u32;
 pub const FLAG_VECTORIZE: u32 = define("STANLI_JIT_FLAG_VECTORIZE") as u32;
 pub const FLAG_VERIFY_IR: u32 = define("STANLI_JIT_FLAG_VERIFY_IR") as u32;
 
-// stanli_jit_fn_id.
-pub mod fns {
-    pub const CALL_KERNEL: u32 = 0;
-    pub const TAPE_GROW: u32 = 1;
-    pub const REJECT: u32 = 2;
-    pub const PRINT: u32 = 3;
-    pub const DIV_ZERO: u32 = 4;
-    pub const INDEX_ERR: u32 = 5;
-    pub const EXP: u32 = 6;
-    pub const LOG: u32 = 7;
-    pub const LOG1P: u32 = 8;
-    pub const EXPM1: u32 = 9;
-    pub const SIN: u32 = 10;
-    pub const COS: u32 = 11;
-    pub const TAN: u32 = 12;
-    pub const SQRT: u32 = 13;
-    pub const POW: u32 = 14;
-    pub const LGAMMA: u32 = 15;
-    pub const ERF: u32 = 16;
-    pub const ERFC: u32 = 17;
-    pub const FLOOR: u32 = 18;
-    pub const CEIL: u32 = 19;
-    pub const TRUNC: u32 = 20;
-    pub const ROUND: u32 = 21;
-    pub const FABS: u32 = 22;
-    pub const TANH: u32 = 23;
-    pub const SINH: u32 = 24;
-    pub const COSH: u32 = 25;
-    pub const ATAN: u32 = 26;
-    pub const ASIN: u32 = 27;
-    pub const ACOS: u32 = 28;
-    // ABI 2.
-    pub const TABLE_VALUE: u32 = 29;
-    pub const TABLE_PULLBACK: u32 = 30;
-    pub const SPECIAL_VALUE: u32 = 31;
-    pub const SPECIAL_PULLBACK: u32 = 32;
-    pub const MESSAGE_SPEC: u32 = 33;
-    pub const CALL_KERNEL_DYN: u32 = 34;
-    pub const CHECK_INDEX: u32 = 35;
-    pub const UNARY_VALUE: u32 = 36;
-    pub const UNARY_PULLBACK: u32 = 37;
-    pub const BINARY_VALUE: u32 = 38;
-    pub const BINARY_PULLBACK: u32 = 39;
-    pub const REDUCE_VALUE: u32 = 40;
-    pub const REDUCE_PULLBACK: u32 = 41;
-    pub const DOT_VALUE: u32 = 42;
-    pub const DOT_PULLBACK: u32 = 43;
-    pub const BULK_ZERO: u32 = 44;
-    pub const BULK_COPY: u32 = 45;
-    pub const BULK_FILL: u32 = 46;
-    pub const BULK_ADD_ADJ: u32 = 47;
-    pub const BULK_GATHER: u32 = 48;
-    pub const BULK_SCATTER_ADD: u32 = 49;
-    pub const COUNT: u32 = 50;
-}
+// stanli_jit_fn_id (generated from tools/ir_schema/ops.py).
+pub use slr1_gen::fns;
 
 #[repr(C)]
 pub struct Options {

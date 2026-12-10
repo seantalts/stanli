@@ -299,10 +299,11 @@ inline uint64_t fnv1a(const std::string& s,
 inline void scan_program(const ModelProgram& mp, Paths* p) {
   if (!mp.program) return;
   const ir::Module& m = *mp.program->module;
-  p->ops = (int64_t)m.ops.size();
+  p->ops = (int64_t)m.num_ops();
   std::string text;
   const auto add = [&text](int64_t x) { text += std::to_string(x) + ","; };
-  for (const ir::Op& op : m.ops) {
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+    const ir::Op op = m.op(ir::OpId{oi});
     add((int64_t)op.kind);
     add(op.sub);
     add(op.aux);

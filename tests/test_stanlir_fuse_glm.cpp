@@ -24,6 +24,7 @@
 #include <stanli/row_kernel.hpp>
 #include <stanli/threading.hpp>
 #include "oplist.hpp"
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_model_runner.hpp>
@@ -1339,14 +1340,14 @@ GlmFn build_glm_fn(const IrCase& c) {
   return I;
 }
 
-int count_ops(const ir::Module& m, uint32_t r,
+int count_ops(const ir::Module& m, ir::RegionId r,
               const std::function<bool(const ir::Op&)>& f) {
   int n = 0;
-  for (uint32_t oi : m.regions[r].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (ir::OpId oi : m.region(r).ops) {
+    const ir::Op op = m.op(oi);
     if (f(op)) ++n;
     for (int k = 0; k < op.n_regions; ++k)
-      n += count_ops(m, op.first_region + (uint32_t)k, f);
+      n += count_ops(m, op.region_id(k), f);
   }
   return n;
 }
@@ -1366,11 +1367,14 @@ std::shared_ptr<ir::StanLirProgram> program_of(const GlmFn& I) {
   p->kind = ir::ProgramKind::Island;
   p->plain_fn = I.fn;
   p->ad = ir::build_reverse_ad(*m, I.fn);
+  ir::lower_to_core(*m);
   p->ins = I.ins;
   p->has_target = true;
-  for (const ir::Op& op : m->ops)
+  for (uint32_t oi = 0; oi < m->num_ops(); ++oi) {
+    const ir::Op op = m->op(ir::OpId{oi});
     if (op.kind == OpKind::Reject && (op.flags & ir::kEffect))
       p->has_effect = true;
+  }
   p->module = std::move(m);
   return p;
 }
@@ -1624,21 +1628,21 @@ void check_stanlir_pass() {
 // categorical_logit_glm. With STANLI_DISABLE_FUSED_GLM=1 (a developer
 // switch) the program keeps the categorical calls; the log density and the
 // gradient of the two programs agree to rounding.
-int count_opcode(const ir::Module& m, uint32_t region, uint16_t opcode) {
+int count_opcode(const ir::Module& m, ir::RegionId region, uint16_t opcode) {
   int n = 0;
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (ir::OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     if (op.kind == ir::OpKind::CallKernel && m.sites[op.aux].opcode == opcode)
       ++n;
     for (int k = 0; k < op.n_regions; ++k)
-      n += count_opcode(m, op.first_region + (uint32_t)k, opcode);
+      n += count_opcode(m, op.region_id(k), opcode);
   }
   return n;
 }
 int count_opcode(const ir::Module& m, uint16_t opcode) {
   int n = 0;
   for (const ir::Function& f : m.functions)
-    if (f.body != ir::kNone) n += count_opcode(m, f.body, opcode);
+    if (f.body.valid()) n += count_opcode(m, f.body, opcode);
   return n;
 }
 

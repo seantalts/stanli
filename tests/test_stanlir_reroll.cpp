@@ -11,6 +11,7 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
 
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
@@ -46,13 +48,13 @@ Prog build(const std::function<void(Builder&)>& body,
 
 ValueId i32(Builder& b, int32_t k) { return b.constant_i32(k); }
 
-int count_in(const Module& m, uint32_t region, OpKind kind) {
+int count_in(const Module& m, RegionId region, OpKind kind) {
   int n = 0;
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     if (op.kind == kind) ++n;
     for (int r = 0; r < op.n_regions; ++r)
-      n += count_in(m, op.first_region + (uint32_t)r, kind);
+      n += count_in(m, op.region_id(r), kind);
   }
   return n;
 }
@@ -77,6 +79,7 @@ std::unique_ptr<Compiled> compile(const Prog& p) {
   auto c = std::make_unique<Compiled>();
   c->m = std::make_unique<Module>(p.m);
   c->ad = build_reverse_ad(*c->m, p.fn);
+  lower_to_core(*c->m);
   c->r = std::make_unique<InterpRunner>(*c->m, c->ad, p.fn);
   return c;
 }
@@ -143,8 +146,8 @@ KernelSite site_for(uint16_t opcode, uint8_t variant,
 
 int kernel_calls(const Prog& p, uint16_t opcode, int64_t* out_len = nullptr) {
   int n = 0;
-  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
-    const ir::Op& op = p.m.ops[oi];
+  for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+    const ir::Op op = p.m.op(oi);
     if (op.kind != OpKind::CallKernel || p.m.sites[op.aux].opcode != opcode)
       continue;
     ++n;
@@ -193,10 +196,12 @@ void test_run_becomes_vector_call() {
     expect_count(tag + "kernel calls", count(p, OpKind::CallKernel), 1);
     expect_count(tag + "target adds", count(p, OpKind::TargetAdd), 1);
     // The outcomes, in lane order, are the vector call's idata.
-    const ir::Op* call = nullptr;
-    for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops)
-      if (p.m.ops[oi].kind == OpKind::CallKernel) call = &p.m.ops[oi];
-    expect_true(tag + "vector call found", call != nullptr);
+    std::optional<ir::Op> call;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+      const ir::Op op = p.m.op(oi);
+      if (op.kind == OpKind::CallKernel) call = op;
+    }
+    expect_true(tag + "vector call found", call.has_value());
     if (call) {
       const KernelSite& s = p.m.sites[call->aux];
       expect_count(tag + "outcomes", (int)s.idata.size(), n);
@@ -282,8 +287,8 @@ void test_vector_argument() {
   // y and the lanes' locations spread over the rows: Gathers at constant
   // indices in range, which cannot throw.
   int gathers = 0, throwing = 0;
-  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
-    const ir::Op& op = p.m.ops[oi];
+  for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+    const ir::Op op = p.m.op(oi);
     gathers += op.kind == OpKind::Gather;
     throwing += op.kind == OpKind::Gather && (op.flags & kMayThrow);
   }
@@ -452,8 +457,8 @@ Prog partial_credit(int n, int persons, bool logit,
 
 int count_kernel(const Prog& p, uint16_t opcode, uint8_t variant_bit = 0) {
   int n = 0;
-  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
-    const ir::Op& op = p.m.ops[oi];
+  for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+    const ir::Op op = p.m.op(oi);
     if (op.kind == OpKind::CallKernel && p.m.sites[op.aux].opcode == opcode &&
         (p.m.sites[op.aux].variant & variant_bit) == variant_bit)
       ++n;

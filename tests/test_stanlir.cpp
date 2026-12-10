@@ -11,6 +11,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 
 #include <algorithm>
@@ -50,8 +51,9 @@ std::unique_ptr<Model> make(const std::function<void(Builder&)>& body,
   M->lp = b.begin_function(role);
   for (int k = 0; k < pad; ++k) b.constant(0.0);
   body(b);
-  if (pad) M->m.ops.shrink_to_fit();
+  if (pad) M->m.shrink_ops_to_fit();
   M->ad = build_reverse_ad(M->m, M->lp, opt);
+  lower_to_core(M->m);
   return M;
 }
 
@@ -121,32 +123,32 @@ KernelSite site_of(KernelFn fwd, KernelFn bwd, int n_in) {
   return s;
 }
 
-int count_kind(const Module& m, uint32_t region, OpKind kind) {
+int count_kind(const Module& m, RegionId region, OpKind kind) {
   int n = 0;
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     if (op.kind == kind) ++n;
     for (int r = 0; r < op.n_regions; ++r)
-      n += count_kind(m, op.first_region + (uint32_t)r, kind);
+      n += count_kind(m, op.region_id(r), kind);
   }
   return n;
 }
 
 // The vals slots of the values that a function's ops define.
-void collect_defined(const Module& m, uint32_t region,
+void collect_defined(const Module& m, RegionId region,
                      std::vector<uint8_t>& mark) {
-  for (ValueId a : m.regions[region].args)
+  for (ValueId a : m.region(region).args)
     for (int64_t k = 0; k < m.type(a).size(); ++k)
       mark[(size_t)(m.val_offset[a.v] + k)] = 1;
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     for (int j = 0; j < op.n_out; ++j) {
       const ValueId y = m.out(op, j);
       for (int64_t k = 0; k < m.type(y).size(); ++k)
         mark[(size_t)(m.val_offset[y.v] + k)] = 1;
     }
     for (int r = 0; r < op.n_regions; ++r)
-      collect_defined(m, op.first_region + (uint32_t)r, mark);
+      collect_defined(m, op.region_id(r), mark);
   }
 }
 
@@ -300,10 +302,12 @@ void test_multi_sweep_callback() {
       opt, FunctionRole::Callback);
   // The carried state is updated in place: one storage slot per trip.
   int in_place = 0;
-  for (const ir::Op& op : M->m.ops)
+  for (uint32_t oi = 0; oi < M->m.num_ops(); ++oi) {
+    const ir::Op op = M->m.op(OpId{oi});
     if (op.kind == OpKind::Insert &&
         M->m.val_offset[M->m.in(op, 0).v] == M->m.val_offset[M->m.out(op).v])
       ++in_place;
+  }
   expect_true("callback inserts run in place", in_place >= 2);
   auto r = runner(*M);
   const double p[2] = {0.7, 1.9};
@@ -454,18 +458,18 @@ void check_touched(const std::string& what, const Model& M,
 // ---------------------------------------------------------------------------
 // Adjoints as values: a scalar temporary has no adjoint cell.
 
-// The first For op directly in `region`, or kNone.
-uint32_t first_for(const Module& m, uint32_t region) {
-  for (uint32_t oi : m.regions[region].ops)
-    if (m.ops[oi].kind == OpKind::For) return oi;
-  return kNone;
+// The first For op directly in `region`, or invalid OpId.
+OpId first_for(const Module& m, RegionId region) {
+  for (OpId oi : m.region(region).ops)
+    if (m.op(oi).kind == OpKind::For) return oi;
+  return OpId{};
 }
 
 // Doubles pushed on the f64 tape per run of `region` (not nested ones).
-int64_t pushed_doubles(const Module& m, uint32_t region) {
+int64_t pushed_doubles(const Module& m, RegionId region) {
   int64_t n = 0;
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     if (op.kind == OpKind::TapePushF64)
       for (int k = 0; k < op.n_in; ++k) n += m.type(m.in(op, k)).size();
   }
@@ -473,10 +477,10 @@ int64_t pushed_doubles(const Module& m, uint32_t region) {
 }
 
 // Adjoint-cell ops (AdjAccum, AdjZero, AdjRead) directly in `region`.
-int adjoint_ops(const Module& m, uint32_t region) {
+int adjoint_ops(const Module& m, RegionId region) {
   int n = 0;
-  for (uint32_t oi : m.regions[region].ops) {
-    const OpKind k = m.ops[oi].kind;
+  for (OpId oi : m.region(region).ops) {
+    const OpKind k = m.op(oi).kind;
     n += k == OpKind::AdjAccum || k == OpKind::AdjZero || k == OpKind::AdjRead;
   }
   return n;
@@ -557,22 +561,22 @@ void test_loop_adjoints() {
     b.target_add(out[0]);
   });
   const Module& m = M->m;
-  const uint32_t ff = first_for(m, m.functions[M->ad.fwd_fn].body);
-  const uint32_t bf = first_for(m, m.functions[M->ad.bwd_fn].body);
-  expect_true("loop: both sweeps loop", ff != kNone && bf != kNone);
-  if (ff == kNone || bf == kNone) return;
+  const OpId ff = first_for(m, m.functions[M->ad.fwd_fn].body);
+  const OpId bf = first_for(m, m.functions[M->ad.bwd_fn].body);
+  expect_true("loop: both sweeps loop", ff.valid() && bf.valid());
+  if (!ff.valid() || !bf.valid()) return;
   // The trip index, both exps and their sum, as before.
-  const int64_t pushed = pushed_doubles(m, m.ops[ff].first_region);
+  const int64_t pushed = pushed_doubles(m, m.op(ff).region_id(0));
   expect_true("loop: four doubles per trip, got " + std::to_string(pushed),
               pushed == 4);
   // The carried sum's cell (read, zeroed, added to) and the two parameters;
   // no temporary has a cell.
-  const int adj = adjoint_ops(m, m.ops[bf].first_region);
+  const int adj = adjoint_ops(m, m.op(bf).region_id(0));
   expect_true(
       "loop: at most 5 adjoint-cell ops per trip, got " + std::to_string(adj),
       adj <= 5);
   expect_true("loop: AdjZero only for the carried sum",
-              count_kind(m, m.ops[bf].first_region, OpKind::AdjZero) <= 1);
+              count_kind(m, m.op(bf).region_id(0), OpKind::AdjZero) <= 1);
   const std::vector<double> p = {0.4, -0.9};
   const std::vector<double> g = gradient_both("loop", *M, p);
   long double ga = 0, gb = 0;
@@ -882,7 +886,7 @@ void pair_backward(KernelCtx& c) {
 
 void test_static_var_activity() {
   ValueId z, fmax_out;
-  uint32_t pow_op = kNone;
+  OpId pow_op;
   auto M = make([&](Builder& b) {
     KernelSite s = site_of(pair_forward, pair_backward, 2);
     s.variant = 0x2A;
@@ -896,7 +900,7 @@ void test_static_var_activity() {
     const ValueId zero = b.constant(0.0);
     b.mark_static_var(zero);
     const ValueId p = b.binary(BinaryOp::Pow, zero, th, kPowZeroBaseScalar);
-    pow_op = (uint32_t)b.module().ops.size() - 1;
+    pow_op = OpId{(uint32_t)b.module().num_ops() - 1};
     b.target_add(p);
     b.target_add(b.call_kernel(site, {th, z}, {Type::scalar()})[0]);
   });
@@ -904,11 +908,13 @@ void test_static_var_activity() {
   expect_true("z keeps kStaticVar", m.type(z).has(kStaticVar));
   expect_true("z needs no adjoint", !m.type(z).has(kNeedsAdjoint));
   uint8_t fmax_law = 0xFF;
-  for (const ir::Op& op : m.ops)
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+    const ir::Op op = m.op(OpId{oi});
     if (op.kind == OpKind::Binary && op.sub == (uint16_t)BinaryOp::Fmax)
       fmax_law = op.law;
+  }
   expect_true("fmax keeps its var,var law", fmax_law == 3);
-  expect_true("pow keeps its law", m.ops[pow_op].law == kPowZeroBaseScalar);
+  expect_true("pow keeps its law", m.op(pow_op).law == kPowZeroBaseScalar);
   auto r = runner(*M);
   double lp = 0;
   // At the tie, fmax(var, var) routes to b (z): theta gets nothing from it.
@@ -1149,8 +1155,10 @@ void test_duplicate_indices() {
     expect_true("insert shares storage",
                 M->m.val_offset[xv.v] == M->m.val_offset[xpv.v]);
     bool saves = false;
-    for (const ir::Op& op : M->m.ops)
+    for (uint32_t oi = 0; oi < M->m.num_ops(); ++oi) {
+      const ir::Op op = M->m.op(OpId{oi});
       if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) saves = true;
+    }
     expect_true("insert saves what it overwrites", saves);
     auto r = runner(*M);
     const std::vector<double> p = {0.1, -0.2, 0.3, 1.0, 2.0, 4.0};
@@ -1305,6 +1313,7 @@ void test_modes() {
     b.target_add(b.call_kernel(site, {th}, {Type::scalar()})[0]);
   }
   M->ad = build_reverse_ad(M->m, M->lp);
+  lower_to_core(M->m);
   auto r = runner(*M);
   const double th = 1.25;
   double g = 0;
@@ -1399,10 +1408,10 @@ void test_nested_loops() {
 
 // AdjZero and AdjRead ops of a compensation cell of more than one element
 // that run inside a loop of `region`, and the kCompensated ops at any depth.
-void count_comp_ops(const Module& m, const Function& f, uint32_t region,
+void count_comp_ops(const Module& m, const Function& f, RegionId region,
                     int depth, int* big_in_loop, int* compensated) {
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     if (op.flags & kCompensated) ++*compensated;
     if (depth > 0 &&
         (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead)) {
@@ -1415,7 +1424,7 @@ void count_comp_ops(const Module& m, const Function& f, uint32_t region,
     }
     for (int r = 0; r < op.n_regions; ++r)
       count_comp_ops(
-          m, f, op.first_region + (uint32_t)r,
+          m, f, op.region_id(r),
           depth + (op.kind == OpKind::For || op.kind == OpKind::While),
           big_in_loop, compensated);
   }
@@ -1883,13 +1892,13 @@ void test_unit_seed_marking() {
 // ---------------------------------------------------------------------------
 // 10b. The summed density pullback runs inline, without a kernel call.
 
-int count_call(const Module& m, uint32_t region, KernelCall sub) {
+int count_call(const Module& m, RegionId region, KernelCall sub) {
   int n = 0;
-  for (uint32_t oi : m.regions[region].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(region).ops) {
+    const ir::Op op = m.op(oi);
     if (op.kind == OpKind::CallKernel && op.sub == (uint16_t)sub) ++n;
     for (int r = 0; r < op.n_regions; ++r)
-      n += count_call(m, op.first_region + (uint32_t)r, sub);
+      n += count_call(m, op.region_id(r), sub);
   }
   return n;
 }
@@ -1950,7 +1959,7 @@ void test_density_pullback_inline() {
         },
         opt);
     const std::string tag = multi ? "multi-sweep" : "single sweep";
-    const uint32_t body = M->m.functions[M->ad.bwd_fn].body;
+    const RegionId body = M->m.functions[M->ad.bwd_fn].body;
     const KernelCall want = multi ? KernelCall::DensityBackwardRead
                                   : KernelCall::DensityBackwardPop;
     expect_eq(tag + " inline pullbacks", (double)count_call(M->m, body, want),
@@ -2140,7 +2149,7 @@ void test_cleanup_and_slr1() {
   const ValueId y = b.binary(BinaryOp::Sub, c, c);  // x - x stays
   b.print("theta = ", {c});
   b.target_add(b.binary(BinaryOp::Add, y, b.unary(UnaryOp::Log, c)));
-  const uint32_t body = m.functions[fn].body;
+  const RegionId body = m.functions[fn].body;
   run_cleanup_passes(m, fn);
   expect_true("dead pure exp removed", count_kind(m, body, OpKind::Unary) == 1);
   expect_true("dead x * 0 removed, live x - x kept",
@@ -2150,13 +2159,14 @@ void test_cleanup_and_slr1() {
   expect_true("print kept", count_kind(m, body, OpKind::Print) == 1);
   expect_true("copy propagated", count_kind(m, body, OpKind::Copy) == 0);
   bool sub_kept = false;
-  for (uint32_t oi : m.regions[body].ops) {
-    const ir::Op& op = m.ops[oi];
+  for (OpId oi : m.region(body).ops) {
+    const ir::Op op = m.op(oi);
     if (op.kind == OpKind::Binary && op.sub == (uint16_t)BinaryOp::Sub)
       sub_kept = m.in(op, 0) == th && m.in(op, 1) == th;
   }
   expect_true("x - x not folded", sub_kept);
   const AdResult ad = build_reverse_ad(m, fn);
+  lower_to_core(m);
   InterpRunner r(m, ad, fn);
   std::string printed;
   r.set_print_sink(&printed);

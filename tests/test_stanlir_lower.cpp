@@ -10,6 +10,7 @@
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
@@ -414,10 +415,11 @@ void test_loops() {
     if (!lowered(what, is)) return;
     const Module& m = *is.res.program->module;
     size_t fors = 0;
-    for (const ir::Op& op : m.ops) fors += op.kind == OpKind::For;
-    expect_true(what + ": " + std::to_string(m.ops.size()) + " ops, " +
+    for (uint32_t oi = 0; oi < m.num_ops(); ++oi)
+      fors += m.op(OpId{oi}).kind == OpKind::For;
+    expect_true(what + ": " + std::to_string(m.num_ops()) + " ops, " +
                     std::to_string(fors) + " For",
-                n == 20 ? fors == 0 : fors > 0 && m.ops.size() < 1000);
+                n == 20 ? fors == 0 : fors > 0 && m.num_ops() < 1000);
     const double tri = n * (n + 1) / 2.0;
     const Run r = run(is, is.inputs(), {1.0});
     close(what + " value", r.out[0], 1.5 * tri * tri);
@@ -674,8 +676,8 @@ void test_chained_single_index() {
   if (!lowered("chained index", chained) || !lowered("flat index", flat))
     return;
   int gathers = 0;
-  for (const ir::Op& op : chained.res.program->module->ops)
-    gathers += op.kind == OpKind::Gather;
+  for (uint32_t oi = 0; oi < chained.res.program->module->num_ops(); ++oi)
+    gathers += chained.res.program->module->op(OpId{oi}).kind == OpKind::Gather;
   expect_eq("chained index: no row gather", gathers, 0);
   const Run r = run(chained, chained.inputs(), {1.0});
   close("chained index value", r.out[0], 36);
@@ -960,11 +962,13 @@ void test_static_var() {
   if (!lowered("static_var", is)) return;
   const Module& m = *is.res.program->module;
   bool found = false;
-  for (const ir::Op& op : m.ops)
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+    const ir::Op op = m.op(OpId{oi});
     if (op.kind == OpKind::Binary && op.sub == (uint16_t)BinaryOp::Fmax) {
       found = true;
       expect_true("fmax law from MIR", op.law == 1);
     }
+  }
   expect_true("fmax lowered", found);
   const Run r = run(is, is.inputs(), {1.0, 1.0});
   // fmax(1, 1) with x the only var: the tie sends the adjoint to x.
@@ -1013,8 +1017,10 @@ void test_reads_before_write() {
 
 int count_ops(const Module& m, OpKind kind, int sub = -1) {
   int n = 0;
-  for (const ir::Op& op : m.ops)
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+    const ir::Op op = m.op(OpId{oi});
     if (op.kind == kind && (sub < 0 || op.sub == sub)) ++n;
+  }
   return n;
 }
 
@@ -1582,6 +1588,7 @@ void test_nested_runner() {
   auto prog = std::make_shared<StanLirProgram>();
   prog->plain_fn = fn;
   prog->ad = build_reverse_ad(*m, fn);
+  lower_to_core(*m);
   prog->ins = {LiveIn{"p", 3, true, true}};
   prog->module = m;
   StanLirRunner outer(prog, false);
@@ -2121,7 +2128,8 @@ void test_runtime_range_kernels() {
   expect_eq("ranged prod sites", ranged_prod, 4);
   expect_eq("ranged log_sum_exp sites", ranged_lse, 1);
   int selects = 0;
-  for (const ir::Op& op : m.ops) selects += op.kind == OpKind::Select;
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi)
+    selects += m.op(OpId{oi}).kind == OpKind::Select;
   expect_true("no masked copy of the vector", selects == 0);
   const Run r = run(is, is.inputs(), {1.0, 1.0});
   // j = 1: empty (1); j = 2: 2; j = 3: 2 * -1.5; j = 4: 2 * -1.5 * 3.
@@ -2307,8 +2315,8 @@ void test_slice_assign_in_place() {
   if (!lowered("slice_assign_in_place", is)) return;
   const Module& m = *is.res.program->module;
   int gathers = 0, concats = 0, multi = 0;
-  for (uint32_t oi = 0; oi < m.ops.size(); ++oi) {
-    const ir::Op& op = m.ops[oi];
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+    const ir::Op op = m.op(OpId{oi});
     gathers += op.kind == OpKind::Gather;
     concats += op.kind == OpKind::Concat;
     multi += op.kind == OpKind::Insert && op.n_in == 3 &&
@@ -2335,11 +2343,13 @@ void test_slice_assign_in_place() {
       {{"v", v}, {"u", u30}, {"a", {0}}}, {"a"});
   if (!lowered("slice_assign_most", bis)) return;
   int big_multi = 0;
-  for (const ir::Op& op : bis.res.program->module->ops)
+  for (uint32_t oi = 0; oi < bis.res.program->module->num_ops(); ++oi) {
+    const ir::Op op = bis.res.program->module->op(OpId{oi});
     big_multi +=
         op.kind == OpKind::Insert && op.n_in == 3 &&
         bis.res.program->module->type(bis.res.program->module->in(op, 1))
                 .rank >= 1;
+  }
   expect_eq("most of the container: one multi-index insert", big_multi, 1);
   check_fd("slice_assign_most", bis, bis.inputs(), {1.0});
 }
@@ -2397,7 +2407,8 @@ void test_model_loop_refusal() {
     if (!lowered(what, is)) continue;
     const Module& m = *is.res.program->module;
     size_t fors = 0;
-    for (const ir::Op& op : m.ops) fors += op.kind == OpKind::For;
+    for (uint32_t oi = 0; oi < m.num_ops(); ++oi)
+      fors += m.op(OpId{oi}).kind == OpKind::For;
     // The loops over i and k, and the one over n.
     const size_t want_fors = kind == "nested" ? 3 : 2;
     expect_true(what + ": " + std::to_string(fors) + " For", fors >= want_fors);

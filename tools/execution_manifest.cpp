@@ -69,15 +69,15 @@ static_assert(std::size(kOpKindNames) == (size_t)stanli::ir::OpKind::Count_,
               "kOpKindNames must name every OpKind");
 
 void print_region(std::ostringstream& o, const stanli::ir::Module& m,
-                  uint32_t region, int depth) {
+                  stanli::ir::RegionId region, int depth) {
   using namespace stanli::ir;
   const std::string pad((size_t)depth * 2, ' ');
-  const Region& r = m.regions[region];
-  o << pad << "region " << region << " args";
+  const Region& r = m.region(region);
+  o << pad << "region " << region.v << " args";
   for (ValueId a : r.args) o << " %" << a.v << ":" << type_text(m.type(a));
   o << "\n";
-  for (uint32_t oi : r.ops) {
-    const Op& op = m.ops[oi];
+  for (OpId oi : r.ops) {
+    const Op op = m.op(oi);
     o << pad << " ";
     for (uint16_t k = 0; k < op.n_out; ++k) {
       const ValueId v = m.out(op, k);
@@ -91,7 +91,7 @@ void print_region(std::ostringstream& o, const stanli::ir::Module& m,
     for (uint16_t k = 0; k < op.n_in; ++k) o << " %" << m.in(op, k).v;
     o << "\n";
     for (uint16_t k = 0; k < op.n_regions; ++k)
-      print_region(o, m, op.first_region + k, depth + 2);
+      print_region(o, m, op.region_id(k), depth + 2);
   }
 }
 
@@ -138,7 +138,7 @@ std::string program_text(const char* name, const stanli::ModelProgram& mp) {
     o << " results";
     for (ValueId v : fn.results) o << " %" << v.v;
     o << "\n";
-    if (fn.body != kNone) print_region(o, m, fn.body, 1);
+    if (fn.body.valid()) print_region(o, m, fn.body, 1);
   }
   for (size_t k = 0; k < m.sites.size(); ++k) {
     const KernelSite& site = m.sites[k];

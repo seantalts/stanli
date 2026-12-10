@@ -35,18 +35,21 @@ void expect_count(const std::string& what, int got, int want) {
 ValueId i32(Builder& b, int32_t k) { return b.constant_i32(k); }
 
 // The op that defines v.
-uint32_t def(const Prog& p, ValueId v) {
-  for (uint32_t oi = 0; oi < p.m.ops.size(); ++oi)
-    for (int k = 0; k < p.m.ops[oi].n_out; ++k)
-      if (p.m.out(p.m.ops[oi], k) == v) return oi;
-  return kNone;
+OpId def(const Prog& p, ValueId v) {
+  for (uint32_t oi = 0; oi < p.m.num_ops(); ++oi) {
+    const OpId id{oi};
+    const ir::Op op = p.m.op(id);
+    for (int k = 0; k < op.n_out; ++k)
+      if (p.m.out(op, k) == v) return id;
+  }
+  return OpId{};
 }
 
 void expect_stage(const std::string& what, Stage got, Stage::Kind kind,
-                  uint16_t depth, uint32_t loop = kNone) {
+                  uint16_t depth, OpId loop = OpId{}) {
   expect_count(what + " kind", (int)got.kind, (int)kind);
   expect_count(what + " depth", got.depth, depth);
-  if (loop != kNone) expect_true(what + " loop", got.loop == loop);
+  if (loop.valid()) expect_true(what + " loop", got.loop == loop);
 }
 
 void test_kinds() {
@@ -74,7 +77,7 @@ void test_kinds() {
 // for (i) { for (j) { a = y[i] * th; b = y[j]; acc += a * b } }
 void test_loops() {
   ValueId i_, j_, yi, a, yj, inner_acc, outer_out, pass;
-  uint32_t outer = kNone, inner = kNone;
+  OpId outer, inner;
   const Prog p = build(
       [&](Builder& b) {
         const ValueId th = b.param(Type::scalar());
@@ -188,19 +191,21 @@ void test_order_and_pinned() {
   expect_true("gradient < trip", g < t1);
   expect_true("trip < deeper trip", t1 < t2);
   expect_true("irreflexive", !(g < g));
-  uint32_t add = kNone, check = kNone, target = kNone;
+  OpId add, check, target;
   const Prog p = build([&](Builder& b) {
     const ValueId th = b.param(Type::scalar());
     const ValueId k = i32(b, 2);
     b.check_index(k, 3);
     const ValueId x = b.binary(BinaryOp::Add, th, th);
     b.target_add(x);
-    add = (uint32_t)b.module().ops.size() - 2;
+    add = OpId{(uint32_t)b.module().num_ops() - 2};
   });
-  for (uint32_t oi = 0; oi < p.m.ops.size(); ++oi) {
-    if (p.m.ops[oi].kind == OpKind::CheckIndex) check = oi;
-    if (p.m.ops[oi].kind == OpKind::TargetAdd) target = oi;
-    if (p.m.ops[oi].kind == OpKind::Binary) add = oi;
+  for (uint32_t oi = 0; oi < p.m.num_ops(); ++oi) {
+    const OpId id{oi};
+    const ir::Op op = p.m.op(id);
+    if (op.kind == OpKind::CheckIndex) check = id;
+    if (op.kind == OpKind::TargetAdd) target = id;
+    if (op.kind == OpKind::Binary) add = id;
   }
   const StageMap s(p.m, p.fn);
   expect_true("index check pinned", s.pinned(check));
@@ -254,7 +259,7 @@ void test_rng() {
     out = r[0];
     b.target_add(b.binary(BinaryOp::Add, r[0], top));
   });
-  const uint32_t loop = def(p, out);
+  const OpId loop = def(p, out);
   const StageMap s(p.m, p.fn);
   expect_stage("draw outside loops", s.of(top), Stage::Gradient, 0);
   expect_stage("draw in a loop", s.of(x), Stage::Gradient, 1, loop);

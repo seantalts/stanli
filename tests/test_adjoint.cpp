@@ -9,6 +9,7 @@
 #include "expect.hpp"
 
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
 
 #include <stan/math.hpp>
@@ -70,6 +71,7 @@ std::unique_ptr<Built> build(size_t n, const IrBody& body,
   AdOptions opt;
   opt.contract_fma = false;
   b->ad = build_reverse_ad(b->m, b->fn, opt);
+  lower_to_core(b->m);
   return b;
 }
 

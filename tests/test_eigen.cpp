@@ -358,12 +358,14 @@ int eigen_share_pairs(int n, uint16_t first, bool two_matrices, int* readers,
   ir::PassStats stats;
   ir::pass_eigen_share(m, fn, &stats);
   *readers = 0;
-  for (const ir::Op& op : m.ops)
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+    const ir::Op op = m.op(ir::OpId{oi});
     if (op.kind == ir::OpKind::CallKernel &&
         (m.sites[op.aux].opcode == OP_EIGENVALUES_SYM ||
          m.sites[op.aux].opcode == OP_EIGENVECTORS_SYM) &&
         (m.sites[op.aux].variant & kEigFromPair) != 0 && op.n_in == 3)
       ++*readers;
+  }
   return stats.eigen_shared;
 }
 

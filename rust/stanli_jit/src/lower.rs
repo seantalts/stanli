@@ -27,19 +27,24 @@
 //! FN_CHECK_INDEX, FN_MESSAGE_SPEC) and returns STANLI_JIT_ERR_RUNTIME.
 //!
 //! Ops whose bits come from Stan Math or a graph table row (inv_logit,
-//! log1m, log_sum_exp, the table unaries, the grouped reductions, and the
-//! pullbacks that M1 moved to table rows) call the interpreter's own
-//! function through FN_UNARY_VALUE, FN_BINARY_VALUE, FN_REDUCE_VALUE and
-//! their pullbacks, so the two paths cannot drift apart; a value callout
+//! log1m, log_sum_exp, the table unaries, and the pullbacks that M1 moved
+//! to table rows) call the interpreter's own function through
+//! FN_UNARY_VALUE, FN_BINARY_VALUE and their pullbacks, so the two paths
+//! cannot drift apart; a value callout
 //! that throws stores the exception and returns 1. Internal invariant failures that the interpreter
 //! raises as std::logic_error at run time (tape underflow, no data bound)
 //! use FN_REJECT with the same text, so their exception type differs; they
 //! cannot happen for IR that build_reverse_ad produced.
 
-use crate::header::define;
 use crate::slr1::{
     op, Fail, FrameOffsets, Module, Op, ENTRY_COUNT, ENTRY_JACOBIAN, NONE, SITE_LOOP_BOUNDS,
-    SITE_TABLE_READ, SLR1_ENTRY_COUNT,
+    SITE_NOEXCEPT, SITE_TABLE_READ, SLR1_ENTRY_COUNT,
+};
+use crate::slr1_gen::{
+    adj, bin, call, cast, cmp, special, ternary, un, DESCENDING, DIV_SAFE_GROUPING, DYN_FORWARD,
+    DYN_RANGE, FMA_CONTRACTED, FMA_NEG_ADDEND, FMA_NEG_PRODUCT, FOR_REVERSE, GATHER_RUN,
+    IF_PUSH_BIT, INSERT_SAVE_OLD, K_COMPENSATED, LOG1P_CHECKED, LOOP_PUSH_TRIP, RULE_NEG_ADDEND,
+    RULE_NEG_PRODUCT,
 };
 use crate::{fns, Options, ERR_BAD_IR, ERR_INTERNAL, ERR_RELOC, ERR_TOO_LARGE, ERR_UNSUPPORTED};
 use crate::{FLAG_VERIFY_IR, NO_ENTRY};
@@ -167,137 +172,19 @@ pub(crate) const MAX_STRAIGHT_KERNEL_CALLS: usize = 16384;
 const MAX_STACK_BUF: i64 = 1 << 20;
 /// Largest code buffer that a compile may return.
 const MAX_CODE: usize = 256 << 20;
-/// `sum_grouped` sums at most this many elements in order (kPlainSumMax).
-const PLAIN_SUM_MAX: i64 = define("STANLI_SLR1_PLAIN_SUM_MAX") as i64;
 
-// Laws (stanlir.hpp).
-const FOR_REVERSE: u8 = 1 << 0;
-const LOOP_PUSH_TRIP: u8 = 1 << 1;
-const IF_PUSH_BIT: u8 = 1 << 1;
-const INSERT_SAVE_OLD: u8 = 1 << 0;
-const DESCENDING: u8 = 1 << 0;
-/// Op::law of Gather and AdjAccum Scatter (kGatherRun): the index operand
-/// is one start, and element n of the run is start + n.
-const GATHER_RUN: u8 = 1 << 1;
-const DIV_SAFE_GROUPING: u8 = 1;
-
-// UnaryOp.
-mod un {
-    pub const NEG: u16 = 0;
-    pub const EXP: u16 = 1;
-    pub const LOG: u16 = 2;
-    pub const LOG1P: u16 = 3;
-    pub const EXPM1: u16 = 4;
-    pub const SIN: u16 = 5;
-    pub const COS: u16 = 6;
-    pub const TAN: u16 = 7;
-    pub const SQRT: u16 = 8;
-    pub const SQUARE: u16 = 9;
-    pub const FABS: u16 = 10;
-    pub const TANH: u16 = 11;
-    pub const SINH: u16 = 12;
-    pub const COSH: u16 = 13;
-    pub const ATAN: u16 = 14;
-    pub const ASIN: u16 = 15;
-    pub const ACOS: u16 = 16;
-    pub const LGAMMA: u16 = 17;
-    pub const ERF: u16 = 18;
-    pub const ERFC: u16 = 19;
-    pub const FLOOR: u16 = 20;
-    pub const CEIL: u16 = 21;
-    pub const TRUNC: u16 = 22;
-    pub const ROUND: u16 = 23;
-    pub const INV: u16 = 24;
-    pub const INV_LOGIT: u16 = 25;
-    pub const LOGIT: u16 = 26;
-    pub const INEG: u16 = 27;
-    pub const NOT: u16 = 28;
-    pub const LOG1M: u16 = 29;
-    pub const IABS: u16 = 30;
-    pub const TABLE: u16 = 31;
-    pub const COUNT: u16 = 32;
-}
-
-// BinaryOp.
-mod bin {
-    pub const ADD: u16 = 0;
-    pub const SUB: u16 = 1;
-    pub const MUL: u16 = 2;
-    pub const DIV: u16 = 3;
-    pub const POW: u16 = 4;
-    pub const FMAX: u16 = 5;
-    pub const FMIN: u16 = 6;
-    pub const ATAN2: u16 = 7;
-    pub const HYPOT: u16 = 8;
-    pub const IADD: u16 = 9;
-    pub const ISUB: u16 = 10;
-    pub const IMUL: u16 = 11;
-    pub const IDIV: u16 = 12;
-    pub const IMOD: u16 = 13;
-    pub const AND: u16 = 14;
-    pub const OR: u16 = 15;
-    pub const TRIP_COUNT: u16 = 16;
-    pub const LOG_SUM_EXP: u16 = 17;
-    pub const LOG_DIFF_EXP: u16 = 18;
-    pub const MULTIPLY_LOG: u16 = 19;
-    pub const COUNT: u16 = 20;
-}
-
-// AdjMode.
-mod adj {
-    pub const WHOLE: u16 = 0;
-    pub const ASSIGN: u16 = 1;
-    pub const INDEX: u16 = 2;
-    pub const SLICE: u16 = 3;
-    pub const SCATTER: u16 = 4;
-    pub const GATHER_FROM: u16 = 5;
-    pub const INSERT_PULL: u16 = 6;
-    pub const LP: u16 = 7;
-    pub const SELECT_ROUTE: u16 = 8;
-    pub const UNARY_RULE: u16 = 9;
-    pub const BINARY_RULE: u16 = 10;
-    pub const TERNARY_RULE: u16 = 11;
-    pub const REDUCE_RULE: u16 = 12;
-    pub const DOT_RULE: u16 = 13;
-}
-
-// TernaryOp.
-const TERNARY_FMA: u16 = 0;
-/// Op::aux bits of a contracted Fma (stanlir.hpp kFmaContracted,
-/// kFmaNegProduct, kFmaNegAddend).
-const FMA_CONTRACTED: u32 = 1;
-const FMA_NEG_PRODUCT: u32 = 2;
-const FMA_NEG_ADDEND: u32 = 4;
-/// The same negations in a TernaryRule's aux (kRuleNegProduct,
-/// kRuleNegAddend).
-const RULE_NEG_PRODUCT: u32 = 1 << 19;
-const RULE_NEG_ADDEND: u32 = 1 << 20;
-const TERNARY_LOG_MIX: u16 = 1;
-/// stanli_jit_special_id
-const SPECIAL_LOG_MIX: i64 = 4;
-/// Bit 16 of FN_CALL_KERNEL_DYN's `dyn`: a forward call.
-const DYN_FORWARD: i64 = 1 << 16;
-/// KernelSite::dyn_lengths bit 7 (kDynamicRange): the flagged inputs are
-/// the range in[extent]..in[extent + 1] of their slots.
-const DYN_RANGE: u8 = 1 << 7;
-
-// ReduceOp, CastOp, KernelCall.
-/// OpFlags::kCompensated (stanlir.hpp): the op's additions to a cell that
-/// has a compensation cell are compensated (`Lower::fold_add`).
-const K_COMPENSATED: u8 = define("STANLI_SLR1_OP_COMPENSATED") as u8;
-const REDUCE_SUM: u16 = 0;
-const REDUCE_MAX: u16 = 1;
-const REDUCE_MIN: u16 = 2;
-const REDUCE_LOG_SUM_EXP: u16 = 3;
-const CAST_TO_F64: u16 = 0;
-const CAST_TO_I32: u16 = 1;
-const CAST_TO_I1: u16 = 2;
-const CALL_FORWARD: u16 = 0;
-const CALL_FORWARD_SAVE_SCRATCH: u16 = 1;
-const CALL_BACKWARD_POP: u16 = 2;
-const CALL_BACKWARD_READ: u16 = 3;
-const CALL_DENSITY_BACKWARD_POP: u16 = 4;
-const CALL_DENSITY_BACKWARD_READ: u16 = 5;
+const TERNARY_FMA: u16 = ternary::FMA;
+const TERNARY_LOG_MIX: u16 = ternary::LOG_MIX;
+const SPECIAL_LOG_MIX: i64 = special::LOG_MIX as i64;
+const CAST_TO_F64: u16 = cast::TO_F64;
+const CAST_TO_I32: u16 = cast::TO_I32;
+const CAST_TO_I1: u16 = cast::TO_I1;
+const CALL_FORWARD: u16 = call::FORWARD;
+const CALL_FORWARD_SAVE_SCRATCH: u16 = call::FORWARD_SAVE_SCRATCH;
+const CALL_BACKWARD_POP: u16 = call::BACKWARD_POP;
+const CALL_BACKWARD_READ: u16 = call::BACKWARD_READ;
+const CALL_DENSITY_BACKWARD_POP: u16 = call::DENSITY_BACKWARD_POP;
+const CALL_DENSITY_BACKWARD_READ: u16 = call::DENSITY_BACKWARD_READ;
 
 /// A density's summed pullback (KernelCall::DensityBackwardPop and
 /// DensityBackwardRead), which `density_backward` computes inline: it
@@ -328,9 +215,6 @@ pub struct Compiled {
 
 /// The role of an entry slot, in symbol names.
 const ENTRY_NAMES: [&str; ENTRY_COUNT] = ["fwd", "bwd", "write_array", "jvp", "jacobian"];
-
-/// UnaryOp::Log1p's aux for Stan Math's log1p (stanlir.hpp kLog1pChecked).
-const LOG1P_CHECKED: u32 = 1;
 
 // ---- ISA -------------------------------------------------------------------
 
@@ -893,6 +777,7 @@ struct Sigs {
     un: SigRef,
     bin: SigRef,
     kernel: SigRef,
+    kernel_nothrow: SigRef,
     grow: SigRef,
     msg: SigRef,
     div0: SigRef,
@@ -907,8 +792,6 @@ struct Sigs {
     unary_pb: SigRef,
     binary_pb: SigRef,
     special_pb: SigRef,
-    reduce_value: SigRef,
-    reduce_pb: SigRef,
     dot_value: SigRef,
     dot_pb: SigRef,
     /// fns::BULK_ZERO: `(dst, n)`.
@@ -983,6 +866,7 @@ fn build(
             un: b.import_signature(mk(&[F64], F64)),
             bin: b.import_signature(mk(&[F64, F64], F64)),
             kernel: b.import_signature(mk(&[PTR, PTR, PTR], I32)),
+            kernel_nothrow: b.import_signature(mk_void(&[PTR])),
             grow: b.import_signature(mk(&[PTR, I32, I64], I32)),
             msg: b.import_signature(mk(&[PTR, PTR, PTR], I32)),
             div0: b.import_signature(mk(&[PTR], I32)),
@@ -996,8 +880,6 @@ fn build(
             unary_pb: b.import_signature(mk(&[I32, F64, F64, F64, F64], F64)),
             binary_pb: b.import_signature(mk_void(&[I32, I32, F64, F64, F64, F64, PTR])),
             special_pb: b.import_signature(mk_void(&[I32, F64, F64, F64, F64, F64, PTR])),
-            reduce_value: b.import_signature(mk(&[PTR, I32, I32, I32, PTR, I64, PTR], I32)),
-            reduce_pb: b.import_signature(mk_void(&[I32, PTR, I64, F64, F64, PTR])),
             dot_value: b.import_signature(mk(&[PTR, PTR, I64, I32], F64)),
             dot_pb: b.import_signature(mk_void(&[PTR, PTR, I64, F64])),
             bulk_zero: b.import_signature(mk_void(&[PTR, I64])),
@@ -1215,34 +1097,13 @@ fn pure_op(o: &Op) -> Option<bool> {
     }
 }
 
-/// The longest log_sum_exp that runs inline, forward and pullback, in the
-/// short form that stanlir.hpp states (kShortLogSumExp).
-const SHORT_LSE_MAX: i64 = define("STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX") as i64;
-
-/// Whether Reduce `o` over `n` elements runs the interpreter's
-/// reduce_value through FN_REDUCE_VALUE rather than inline code.
-fn reduce_callout(o: &Op, n: i64) -> bool {
-    match o.sub {
-        REDUCE_SUM => o.law != 0 || n > PLAIN_SUM_MAX,
-        REDUCE_MAX | REDUCE_MIN => o.law != 0,
-        REDUCE_LOG_SUM_EXP => n > SHORT_LSE_MAX,
-        _ => true,
-    }
-}
-
 /// Whether op `o` hands the runtime pointers to its operands' slots, so
 /// that `plan` must keep them in memory.
-fn passes_pointers(m: &Module, o: &Op) -> bool {
+fn passes_pointers(_m: &Module, o: &Op) -> bool {
     match o.kind {
         op::CALL_KERNEL => !density_pullback(o),
         op::RNG | op::REJECT | op::FATAL_ERROR | op::PRINT => true,
-        op::REDUCE => o.n_in >= 1 && reduce_callout(o, m.ty(m.input(o, 0)).len),
-        op::ADJ_ACCUM => {
-            (o.sub == adj::REDUCE_RULE
-                && o.aux == REDUCE_LOG_SUM_EXP as u32
-                && m.ty(m.input(o, 0)).len > SHORT_LSE_MAX)
-                || o.sub == adj::DOT_RULE
-        }
+        op::ADJ_ACCUM => o.sub == adj::DOT_RULE,
         op::DOT_RUN => true,
         _ => false,
     }
@@ -2575,12 +2436,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         let t = self.m.ty(v);
         (t.len == 1 && !covered(&self.promo.multi_vals, t.off)).then_some(t.off)
     }
-    /// Writes the double `f` to scalar `y`, together with its native
-    /// integer `s` (i64), where `f` is `s` rounded to a double and `s` lies
-    /// in `r`.
-    fn st_int(&mut self, y: u32, s: Value, f: Value, r: Range) {
-        let ym = self.vm(y);
-        self.st(ym, Ix::C(0), f);
+    /// Records native integer shadow `s` (i64) and its range `r` for scalar
+    /// `y` without rewriting `y`'s double slot.
+    fn set_shadow(&mut self, y: u32, s: Value, r: Range) {
         let Some(slot) = self.shadow_slot(y) else {
             return;
         };
@@ -2597,6 +2455,14 @@ impl<'a, 'b> Lower<'a, 'b> {
         if let Some(sc) = self.scopes.last_mut() {
             sc.marked.push(slot);
         }
+    }
+    /// Writes the double `f` to scalar `y`, together with its native
+    /// integer `s` (i64), where `f` is `s` rounded to a double and `s` lies
+    /// in `r`.
+    fn st_int(&mut self, y: u32, s: Value, f: Value, r: Range) {
+        let ym = self.vm(y);
+        self.st(ym, Ix::C(0), f);
+        self.set_shadow(y, s, r);
     }
     /// The shadow of scalar `v` and its range, where one is exact here.
     fn shadow(&mut self, v: u32) -> Option<(Value, Range)> {
@@ -3998,12 +3864,12 @@ impl<'a, 'b> Lower<'a, 'b> {
             op::CMP => {
                 need(2, 1)?;
                 let cc = match o.sub {
-                    0 => FloatCC::LessThan,
-                    1 => FloatCC::LessThanOrEqual,
-                    2 => FloatCC::GreaterThan,
-                    3 => FloatCC::GreaterThanOrEqual,
-                    4 => FloatCC::Equal,
-                    5 => FloatCC::NotEqual,
+                    cmp::LT => FloatCC::LessThan,
+                    cmp::LE => FloatCC::LessThanOrEqual,
+                    cmp::GT => FloatCC::GreaterThan,
+                    cmp::GE => FloatCC::GreaterThanOrEqual,
+                    cmp::EQ => FloatCC::Equal,
+                    cmp::NE => FloatCC::NotEqual,
                     s => return bad(oi, o, format!("unknown comparison {s}")),
                 };
                 let (a, b, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.output(o, 0));
@@ -4225,7 +4091,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     })?;
                 }
             }
-            op::RESHAPE | op::COPY => {
+            op::RESHAPE => {
                 need(1, 1)?;
                 let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
                 if self.len(x) != self.len(y) {
@@ -4254,7 +4120,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                     at += self.len(x);
                 }
             }
-            op::REDUCE => self.reduce(oi, o)?,
             op::CALL_KERNEL | op::RNG => {
                 self.folds = self.fold_targets(o);
                 let r = self.kernel(oi, o);
@@ -4320,9 +4185,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.check(st);
             }
             op::CHECK_INDEX => {
-                need(1, 0)?;
+                need(1, 1)?;
                 let size = o.aux as i64;
-                let xm = self.vm(self.m.input(o, 0));
+                let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
+                let shadow = self.shadow(x);
+                let xm = self.vm(x);
                 let raw = self.ld(xm, Ix::C(0));
                 // !(raw >= 1 && raw <= size), NaN included.
                 let one = self.fconst(1.0);
@@ -4342,6 +4209,20 @@ impl<'a, 'b> Lower<'a, 'b> {
                     l.b.ins().jump(l.fail, &[]);
                     Ok(())
                 })?;
+                // Aliasing makes x and y share a slot in the common case (zero
+                // copy). Always propagate/tighten any exact integer shadow to
+                // [1, size].
+                if self.m.ty(x).off != self.m.ty(y).off {
+                    let ym = self.vm(y);
+                    self.st(ym, Ix::C(0), raw);
+                }
+                if let Some((s, r)) = shadow {
+                    let lo = r.0.max(1);
+                    let hi = r.1.min(size);
+                    if lo <= hi {
+                        self.set_shadow(y, s, (lo, hi));
+                    }
+                }
             }
             op::DOT_RUN => {
                 // The interpreter's dot_value on the two runs, checked as
@@ -5002,149 +4883,6 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(())
     }
 
-    fn reduce(&mut self, oi: u32, o: &Op) -> Result<(), Fail> {
-        if o.n_in < 1 || o.n_out < 1 {
-            return bad(oi, o, "needs 1 input and 1 output");
-        }
-        let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
-        let n = self.len(x);
-        let (xm, ym) = (self.vm(x), self.vm(y));
-        if o.sub > REDUCE_LOG_SUM_EXP {
-            return bad(oi, o, format!("unknown reduction {}", o.sub));
-        }
-        if reduce_callout(o, n) {
-            // The interpreter's reduce_value: sum_grouped's other groupings
-            // (Eigen packets, phases, pairwise, compensated), Eigen's
-            // extrema and Stan Math's log_sum_exp. `plan` pins x to memory.
-            let slot = self.tmp_slot();
-            let yp = self.b.ins().stack_addr(PTR, slot, 0);
-            let xp = self.vptr(x);
-            let f = self.fn_ptr(fns::REDUCE_VALUE);
-            let frame = self.frame;
-            let sub = self.b.ins().iconst(I32, o.sub as i64);
-            let law = self.b.ins().iconst(I32, o.law as i64);
-            let aux = self.b.ins().iconst(I32, o.aux as i64);
-            let nv = self.iconst(n);
-            let c = self.b.ins().call_indirect(
-                self.sigs.reduce_value,
-                f,
-                &[frame, sub, law, aux, xp, nv, yp],
-            );
-            let st = self.b.inst_results(c)[0];
-            self.check(st);
-            let r = self.b.ins().stack_load(PTR, F64, slot, 0);
-            self.st(ym, Ix::C(0), r);
-            return Ok(());
-        }
-        if o.sub == REDUCE_LOG_SUM_EXP {
-            // The short log_sum_exp that stanlir.hpp states: the first
-            // largest element m; when m is not finite, the first NaN
-            // element or else m; otherwise m + log of the in-order sum of
-            // exp(x - m).
-            let r = if n == 0 {
-                self.fconst(f64::NEG_INFINITY)
-            } else {
-                let mv = self.b.declare_var(F64);
-                let x0 = self.ld(xm, Ix::C(0));
-                self.b.def_var(mv, x0);
-                for k in 1..n {
-                    let xk = self.ld(xm, Ix::C(k));
-                    let cur = self.b.use_var(mv);
-                    let gt = self.b.ins().fcmp(FloatCC::GreaterThan, xk, cur);
-                    let nx = self.b.ins().select(gt, xk, cur);
-                    self.b.def_var(mv, nx);
-                }
-                let m = self.b.use_var(mv);
-                let out = self.b.declare_var(F64);
-                let fin = self.b.create_block();
-                let cold = self.b.create_block();
-                let done = self.b.create_block();
-                let d = self.b.ins().fsub(m, m);
-                let zero = self.fconst(0.0);
-                let finite = self.b.ins().fcmp(FloatCC::Equal, d, zero);
-                self.b.ins().brif(finite, fin, &[], cold, &[]);
-                // Not finite: the first NaN element, else m. Taken from
-                // the last element back, so the first NaN is the one kept.
-                self.b.set_cold_block(cold);
-                self.b.switch_to_block(cold);
-                let mut r = m;
-                for k in (0..n).rev() {
-                    let xk = self.ld(xm, Ix::C(k));
-                    let nan = self.is_nan(xk);
-                    r = self.b.ins().select(nan, xk, r);
-                }
-                self.b.def_var(out, r);
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(fin);
-                let mut sum = self.fconst(0.0);
-                for k in 0..n {
-                    let xk = self.ld(xm, Ix::C(k));
-                    let z = self.b.ins().fsub(xk, m);
-                    let e = self.call_un(fns::EXP, z);
-                    sum = self.b.ins().fadd(sum, e);
-                }
-                let lg = self.call_un(fns::LOG, sum);
-                let r = self.b.ins().fadd(m, lg);
-                self.b.def_var(out, r);
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(done);
-                self.b.use_var(out)
-            };
-            self.st(ym, Ix::C(0), r);
-            return Ok(());
-        }
-        let r = match o.sub {
-            REDUCE_SUM => {
-                // sum_grouped in order, up to kPlainSumMax elements.
-                let s = self.b.declare_var(F64);
-                let zero = self.fconst(0.0);
-                self.b.def_var(s, zero);
-                self.each(n, &mut |l, i| {
-                    let v = l.ld(xm, i);
-                    let cur = l.b.use_var(s);
-                    let next = l.b.ins().fadd(cur, v);
-                    l.b.def_var(s, next);
-                    Ok(())
-                })?;
-                if n == 0 {
-                    self.fconst(0.0)
-                } else {
-                    self.b.use_var(s)
-                }
-            }
-            REDUCE_MAX | REDUCE_MIN => {
-                let mx = o.sub == REDUCE_MAX;
-                let r = self.b.declare_var(F64);
-                let init = if n > 0 {
-                    self.ld(xm, Ix::C(0))
-                } else {
-                    self.fconst(if mx { f64::NEG_INFINITY } else { f64::INFINITY })
-                };
-                self.b.def_var(r, init);
-                if n > 1 {
-                    let xs = xm.shift(1);
-                    self.each(n - 1, &mut |l, i| {
-                        let v = l.ld(xs, i);
-                        let cur = l.b.use_var(r);
-                        let cc = if mx {
-                            FloatCC::GreaterThan
-                        } else {
-                            FloatCC::LessThan
-                        };
-                        let c = l.b.ins().fcmp(cc, v, cur);
-                        let next = l.b.ins().select(c, v, cur);
-                        l.b.def_var(r, next);
-                        Ok(())
-                    })?;
-                }
-                self.b.use_var(r)
-            }
-            s => return bad(oi, o, format!("unknown reduction {s}")),
-        };
-        self.st(ym, Ix::C(0), r);
-        Ok(())
-    }
-
     // ---- kernels ----
 
     fn desc(&mut self, ctx: Value, at: u32, data: Value, len: i64) {
@@ -5771,7 +5509,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         // A kernel sees only its context, never the frame's tapes, so the
         // tape variables stay valid across the call (stanli_jit.h); the
         // failure path stores them.
-        let st = if dyn_lengths != 0 && !ranged {
+        if dyn_lengths != 0 && !ranged {
             // apply_dynamic_length, the forward's tail fill and the call.
             let f = self.fn_ptr(fns::CALL_KERNEL_DYN);
             let bits = dyn_lengths as i64
@@ -5783,16 +5521,21 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .b
                 .ins()
                 .call_indirect(self.sigs.kernel_dyn, f, &[ctx, kfn, frame, d, cap]);
-            self.b.inst_results(c)[0]
+            let st = self.b.inst_results(c)[0];
+            self.check(st);
+        } else if site.opcode == SITE_NOEXCEPT {
+            self.b
+                .ins()
+                .call_indirect(self.sigs.kernel_nothrow, kfn, &[ctx]);
         } else {
             let f = self.fn_ptr(fns::CALL_KERNEL);
             let c = self
                 .b
                 .ins()
                 .call_indirect(self.sigs.kernel, f, &[ctx, kfn, frame]);
-            self.b.inst_results(c)[0]
-        };
-        self.check(st);
+            let st = self.b.inst_results(c)[0];
+            self.check(st);
+        }
         for (c, l, buf) in redirects {
             self.fold_from(buf, c, None, l)?;
         }
@@ -6730,104 +6473,6 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if folded {
                         self.fold_from(cp, c, Some(s0), n)?;
                     }
-                }
-            }
-            adj::REDUCE_RULE => {
-                need(4)?;
-                let (dst, x, y) = (self.m.input(o, 0), self.m.input(o, 1), self.m.input(o, 2));
-                let n = self.len(dst);
-                let c = self.cell(oi, o, dst)?;
-                let tm = self.vm(self.m.input(o, 3));
-                let t = self.ld(tm, Ix::C(0));
-                match o.aux as u16 {
-                    REDUCE_SUM if o.aux <= 0xFFFF => {
-                        self.each(n, &mut |l, i| {
-                            l.acc(c, i, t);
-                            Ok(())
-                        })?;
-                    }
-                    REDUCE_MAX | REDUCE_MIN if o.aux <= 0xFFFF => {
-                        if self.len(x) < n {
-                            return bad(oi, o, "input shorter than the cell");
-                        }
-                        let (xm, ym) = (self.vm(x), self.vm(y));
-                        let r = self.ld(ym, Ix::C(0));
-                        let r_nan = self.is_nan(r);
-                        // The first k with x[k] == r, or both NaN.
-                        let done = self.b.create_block();
-                        let nv = self.iconst(n);
-                        let var = self.b.declare_var(I64);
-                        let zero = self.iconst(0);
-                        self.b.def_var(var, zero);
-                        let header = self.b.create_block();
-                        let body = self.b.create_block();
-                        let hit = self.b.create_block();
-                        let next = self.b.create_block();
-                        self.b.ins().jump(header, &[]);
-                        self.b.switch_to_block(header);
-                        let k = self.b.use_var(var);
-                        let go = self.b.ins().icmp(IntCC::SignedLessThan, k, nv);
-                        self.b.ins().brif(go, body, &[], done, &[]);
-                        self.b.switch_to_block(body);
-                        let xv = self.ld(xm, Ix::D(k));
-                        let eq = self.b.ins().fcmp(FloatCC::Equal, xv, r);
-                        let x_nan = self.is_nan(xv);
-                        let both = self.b.ins().band(x_nan, r_nan);
-                        let m = self.b.ins().bor(eq, both);
-                        self.b.ins().brif(m, hit, &[], next, &[]);
-                        self.b.switch_to_block(hit);
-                        self.acc(c, Ix::D(k), t);
-                        self.b.ins().jump(done, &[]);
-                        self.b.switch_to_block(next);
-                        let k1 = self.b.ins().iadd_imm_s(k, 1);
-                        self.b.def_var(var, k1);
-                        self.b.ins().jump(header, &[]);
-                        self.b.switch_to_block(done);
-                    }
-                    // c[k] += t * exp(x[k] - y): the short log_sum_exp's
-                    // pullback (stanlir.hpp).
-                    REDUCE_LOG_SUM_EXP if o.aux <= 0xFFFF && n <= SHORT_LSE_MAX => {
-                        if self.len(x) < n {
-                            return bad(oi, o, "input shorter than the cell");
-                        }
-                        let (xm, ym) = (self.vm(x), self.vm(y));
-                        let yv = self.ld(ym, Ix::C(0));
-                        for k in 0..n {
-                            let xk = self.ld(xm, Ix::C(k));
-                            let z = self.b.ins().fsub(xk, yv);
-                            let e = self.call_un(fns::EXP, z);
-                            let p = self.b.ins().fmul(t, e);
-                            self.acc(c, Ix::C(k), p);
-                        }
-                    }
-                    REDUCE_LOG_SUM_EXP if o.aux <= 0xFFFF => {
-                        if self.len(x) < n {
-                            return bad(oi, o, "input shorter than the cell");
-                        }
-                        // The interpreter's reduce_pullback past
-                        // SHORT_LSE_MAX: one Eigen array exp, whose packets
-                        // can round differently from std::exp. `plan` pins x
-                        // and the cell to memory.
-                        let ym = self.vm(y);
-                        let yv = self.ld(ym, Ix::C(0));
-                        let xp = self.vptr(x);
-                        let folded = self.fold_comp(c).is_some();
-                        let cp = if folded {
-                            self.fold_buffer(n)?
-                        } else {
-                            self.cell_ptr(oi, o, dst)?
-                        };
-                        let f = self.fn_ptr(fns::REDUCE_PULLBACK);
-                        let k = self.b.ins().iconst(I32, REDUCE_LOG_SUM_EXP as i64);
-                        let nv = self.iconst(n);
-                        self.b
-                            .ins()
-                            .call_indirect(self.sigs.reduce_pb, f, &[k, xp, nv, yv, t, cp]);
-                        if folded {
-                            self.fold_from(cp, c, None, n)?;
-                        }
-                    }
-                    _ => return bad(oi, o, format!("unknown reduction {}", o.aux)),
                 }
             }
             s => return bad(oi, o, format!("unknown adjoint mode {s}")),

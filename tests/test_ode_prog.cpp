@@ -552,8 +552,9 @@ void test_known_x_r(const stanli::mir::FunDef& f, const Funs& funs,
   }
   const auto extracts = [](const Program& p) {
     int n = 0;
-    for (const stanli::ir::Op& op : p->module->ops)
-      n += op.kind == stanli::ir::OpKind::Extract;
+    for (uint32_t oi = 0; oi < p->module->num_ops(); ++oi)
+      n += p->module->op(stanli::ir::OpId{oi}).kind ==
+           stanli::ir::OpKind::Extract;
     return n;
   };
   expect_true("known x_r: no x_r input", known->callback.n_xr == 0);

@@ -12,6 +12,7 @@
 #include <stanli/function_registry.hpp>
 #include "lowering_digest.hpp"
 #include "stanlir_census.hpp"
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
@@ -1169,12 +1170,11 @@ static std::vector<int> op_sequence(const stanli::ModelProgram& mp) {
   using namespace stanli;
   std::vector<int> out;
   const ir::Module* m = mp.program ? mp.program->module.get() : nullptr;
-  for (const ir::Op* op : testutil::direct_ops(mp)) {
-    if (op->kind == ir::OpKind::Const) continue;
-    out.push_back((int)op->kind);
-    if (m &&
-        (op->kind == ir::OpKind::CallKernel || op->kind == ir::OpKind::Rng))
-      out.push_back(1000 + (int)m->sites[op->aux].opcode);
+  for (const ir::Op& op : testutil::direct_ops(mp)) {
+    if (op.kind == ir::OpKind::Const) continue;
+    out.push_back((int)op.kind);
+    if (m && (op.kind == ir::OpKind::CallKernel || op.kind == ir::OpKind::Rng))
+      out.push_back(1000 + (int)m->sites[op.aux].opcode);
   }
   return out;
 }
@@ -2022,9 +2022,9 @@ static void test_structured_dead_after_break() {
   CompiledModel cm = compile_model(
       slurp("tests/fixtures/structured_dead_after_break.mir"), data);
   int lgammas = count_opcode(cm, OP_LGAMMA);
-  for (const ir::Op* op : testutil::direct_ops(cm.program))
-    lgammas += op->kind == ir::OpKind::Unary &&
-               op->sub == (uint16_t)ir::UnaryOp::Lgamma;
+  for (const ir::Op& op : testutil::direct_ops(cm.program))
+    lgammas +=
+        op.kind == ir::OpKind::Unary && op.sub == (uint16_t)ir::UnaryOp::Lgamma;
   check(lgammas == 0,
         "structured dead after break skips unreachable statements");
   const std::vector<double>& y = data.at("y").r;
@@ -2399,10 +2399,14 @@ static void test_block_hold_reuses_long_buffers() {
   o.vectorize_for_interp = true;
   run_stanlir_passes(m, fn, o);
   int blocks = 0;
-  for (const Op& op : m.ops)
+  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+    const Op op = m.op(OpId{oi});
     if (op.kind == OpKind::For && (op.law & kForBlock)) ++blocks;
+  }
   check(blocks == 1, "long held buffers: the loop runs in blocks");
-  InterpRunner r(m, build_reverse_ad(m, fn), fn);
+  const AdResult ad = build_reverse_ad(m, fn);
+  lower_to_core(m);
+  InterpRunner r(m, ad, fn);
   std::vector<double> x(K, 0.5), g(K), g0;
   std::vector<int64_t> bytes;
   const uint64_t runs = interp_block_runs();
@@ -6226,9 +6230,9 @@ int main() {
     const auto container_binaries = [&](stanli::ir::BinaryOp op) {
       const stanli::ir::Module& m = *lm.program.program->module;
       int n = 0;
-      for (const stanli::ir::Op* o : stanli::testutil::direct_ops(lm.program))
-        n += o->kind == stanli::ir::OpKind::Binary && o->sub == (uint16_t)op &&
-             o->n_out == 1 && m.type(m.out(*o, 0)).rank > 0;
+      for (const stanli::ir::Op& o : stanli::testutil::direct_ops(lm.program))
+        n += o.kind == stanli::ir::OpKind::Binary && o.sub == (uint16_t)op &&
+             o.n_out == 1 && m.type(m.out(o, 0)).rank > 0;
       return n;
     };
     check(container_binaries(stanli::ir::BinaryOp::LogSumExp) >= 3,
@@ -8569,27 +8573,26 @@ int main() {
       // The categorical kernel call, and an op of the log density that
       // reads its result.
       const ir::Module& m = *local_model.program.program->module;
-      const std::vector<const ir::Op*> ops =
-          testutil::direct_ops(local_model.program);
+      const std::vector<ir::Op> ops = testutil::direct_ops(local_model.program);
       bool found_exact = false;
       ir::ValueId exact_value{ir::kNone};
       bool found_decomposition = false;
-      for (const ir::Op* op : ops) {
-        if (op->kind != ir::OpKind::CallKernel) continue;
-        const uint16_t opcode = m.sites[op->aux].opcode;
+      for (const ir::Op& op : ops) {
+        if (op.kind != ir::OpKind::CallKernel) continue;
+        const uint16_t opcode = m.sites[op.aux].opcode;
         if (opcode == OP_CATEGORICAL) {
           found_exact = true;
-          exact_value = m.out(*op);
+          exact_value = m.out(op);
         }
         found_decomposition = found_decomposition || opcode == OP_INDEX ||
                               opcode == OP_GATHER || opcode == OP_LOGV ||
                               opcode == OP_LOG_SOFTMAX || opcode == OP_SUM_VEC;
       }
       bool exact_value_used = false;
-      for (const ir::Op* op : ops)
-        for (int i = 0; i < (int)op->n_in; ++i)
+      for (const ir::Op& op : ops)
+        for (int i = 0; i < (int)op.n_in; ++i)
           exact_value_used = exact_value_used ||
-                             (found_exact && m.in(*op, i).v == exact_value.v);
+                             (found_exact && m.in(op, i).v == exact_value.v);
       check(found_exact, label + " exact op");
       check(exact_value_used, label + " exact op owns target value");
       check(!found_decomposition, label + " no unchecked decomposition");

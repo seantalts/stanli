@@ -19,6 +19,7 @@
 #include <stanli/message.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
+#include <stanli/stanlir_ops_gen.hpp>
 
 #include <algorithm>
 #include <array>
@@ -120,225 +121,46 @@ struct Type {
 
 struct ValueId {
   uint32_t v = kNone;
-  bool valid() const { return v != kNone; }
-  bool operator==(ValueId o) const { return v == o.v; }
-  bool operator!=(ValueId o) const { return v != o.v; }
+  constexpr bool valid() const { return v != kNone; }
+  constexpr bool operator==(ValueId o) const { return v == o.v; }
+  constexpr bool operator!=(ValueId o) const { return v != o.v; }
 };
 
-enum class OpKind : uint16_t {
-  Const,       // aux: offset in Module::pool
-  Arg,         // aux: offset in IrFrame::data
-  Unary,       // sub: UnaryOp; elementwise
-  Binary,      // sub: BinaryOp; elementwise, a scalar side broadcasts
-  Ternary,     // sub: TernaryOp
-  Cmp,         // sub: CmpOp -> I1
-  Select,      // (c, a, b): elementwise c ? a : b
-  Cast,        // sub: CastOp
-  Extract,     // (x, i0[, i1..]) -> scalar x[i0, i1, ..]
-  Insert,      // (x, idx.., v) -> x'; law: kInsertSaveOld
-  Gather,      // (x, idx) -> y[n] = x[idx[n]]; law: kGatherRun
-  ScatterAdd,  // (base, idx, v) -> y = base; y[idx[n]] += v[n]
-  Broadcast,   // (scalar) -> container of the output type
-  Reshape,     // (x) -> same elements, new type
-  Concat,      // (a, b, ..) -> elements of a, then b, ..
-  Reduce,      // sub: ReduceOp; law: SumGrouping; aux: phase offset
-  CallKernel,  // sub: KernelCall; aux: site index
-  For,         // see ForLaw
-  While,       // (init..) regions [before, after]
-  If,          // (c) regions [then, else]
-  Yield,       // region terminator
-  TargetAdd,   // lp += x[0]; lp += x[1]; ... (one addition per element)
-  Reject,      // aux: message; operands are printed after it
-  FatalError,  // aux: message
-  Print,       // aux: message
-  Rng,         // like CallKernel, forward only (write_array)
-  TapePushF64,
-  TapePopF64,
-  TapePushBit,
-  TapePopBit,
-  TapePushTrip,
-  TapePopTrip,
-  TapeReadF64,
-  TapeReadBit,
-  TapeReadTrip,
-  AdjAccum,  // sub: AdjMode
-  AdjZero,   // (v[, idx..]): the whole cell or indexed elements
-  AdjRead,   // (v[, idx..]) -> the cell or one indexed element
-  Copy,
-  // (i): Stan's 1-based index i must lie in [1, aux]; otherwise throws
-  // std::out_of_range with Stan Math's message. No result.
-  CheckIndex,
-  // (a, a_start, b, b_start) -> the dot product of the runs
-  // a[a_start, a_start + aux) and b[b_start, b_start + aux), each start an
-  // I32 that is checked as a Gather of kGatherRun checks it, a's run first.
-  // sub: OP_DOT's variant (0, or kDotEigen). The value is dot_value's on
-  // the runs, which is OP_DOT's on the gathered copies, bit for bit.
-  // pass_fuse_run_dots makes it from a run Gather and OP_DOT.
-  DotRun,
-  Count_
+struct OpId {
+  uint32_t v = kNone;
+  constexpr bool valid() const { return v != kNone; }
+  constexpr bool operator==(OpId o) const { return v == o.v; }
+  constexpr bool operator!=(OpId o) const { return v != o.v; }
+  constexpr bool operator<(OpId o) const { return v < o.v; }
 };
 
-// UnaryOp::Log1p's aux: Stan Math's log1p, which throws a domain error for
-// x < -1. Without it (aux 0) the op is std::log1p.
-inline constexpr uint32_t kLog1pChecked = 1;
-// Op::aux of a Ternary Fma that contract_fma made from a multiply and an
-// add. An explicit fma() (aux 0) is always exactly rounded; a contracted
-// one is fused where the hardware has a fused multiply-add and computed as
-// (a * b) + c where it has none.
-inline constexpr uint32_t kFmaContracted = 1;
-// With kFmaContracted: the op is -(a * b) + c (from c - a * b) ...
-inline constexpr uint32_t kFmaNegProduct = 2;
-// ... or a * b - c (from a * b - c).
-inline constexpr uint32_t kFmaNegAddend = 4;
-// The same negations in a TernaryRule's aux (above its active bits).
-inline constexpr uint32_t kRuleNegProduct = 1u << 19;
-inline constexpr uint32_t kRuleNegAddend = 1u << 20;
-
-enum class UnaryOp : uint16_t {
-  Neg,
-  Exp,
-  Log,
-  Log1p,
-  Expm1,
-  Sin,
-  Cos,
-  Tan,
-  Sqrt,
-  Square,
-  Fabs,
-  Tanh,
-  Sinh,
-  Cosh,
-  Atan,
-  Asin,
-  Acos,
-  Lgamma,
-  Erf,
-  Erfc,
-  Floor,
-  Ceil,
-  Trunc,
-  Round,
-  Inv,
-  InvLogit,
-  Logit,
-  INeg,  // I32
-  Not,   // I1
-  Log1m,
-  IAbs,  // I32
-  // aux: a graph opcode of STANLI_SCALAR_UNARY_LIST (optable.hpp); value
-  // and pullback are that table's row, so they match the graph kernel.
-  Table,
-  Count_
+struct RegionId {
+  uint32_t v = kNone;
+  constexpr bool valid() const { return v != kNone; }
+  constexpr bool operator==(RegionId o) const { return v == o.v; }
+  constexpr bool operator!=(RegionId o) const { return v != o.v; }
+  constexpr bool operator<(RegionId o) const { return v < o.v; }
 };
 
-enum class BinaryOp : uint16_t {
-  Add,
-  Sub,
-  Mul,
-  Div,   // law: DivLaw
-  Pow,   // law: PowZeroBaseLaw
-  Fmax,  // law: bit 0 a is a static var, bit 1 b is (extremum_rule)
-  Fmin,
-  Atan2,
-  Hypot,
-  IAdd,  // I32, int_arith
-  ISub,
-  IMul,
-  IDiv,
-  IMod,
-  And,  // I1
-  Or,
-  TripCount,    // (lo, hi) -> max(0, hi - lo + 1), exact in int64
-  LogSumExp,    // stan::math::log_sum_exp(a, b)
-  LogDiffExp,   // stan::math::log_diff_exp(a, b)
-  MultiplyLog,  // stan::math::multiply_log(a, b)
-  Count_
+struct FuncId {
+  uint32_t v = kNone;
+  constexpr bool valid() const { return v != kNone; }
+  constexpr bool operator==(FuncId o) const { return v == o.v; }
+  constexpr bool operator!=(FuncId o) const { return v != o.v; }
+  constexpr bool operator<(FuncId o) const { return v < o.v; }
 };
 
-enum class TernaryOp : uint16_t {
-  Fma,
-  LogMix,  // stan::math::log_mix(theta, lambda1, lambda2)
-  Count_
-};
-enum class CmpOp : uint16_t { Lt, Le, Gt, Ge, Eq, Ne, Count_ };
-enum class ReduceOp : uint16_t { Sum, Max, Min, LogSumExp, Count_ };
-// ToI32 rejects NaN and values outside int's range; it truncates.
-enum class CastOp : uint16_t { ToF64, ToI32, ToI1, Count_ };
-
-enum class KernelCall : uint16_t {
-  Forward = 0,
-  // Forward whose scratch stays on the f64 tape for the backward:
-  // [pad][scratch_len doubles][pad as a double].
-  ForwardSaveScratch = 1,
-  // operands: orig inputs (law of them), primal inputs, orig outputs,
-  // primal outputs. Pops (or, Read, reads) the scratch block.
-  BackwardPop = 2,
-  BackwardRead = 3,
-  // The summed pullback of dens::density_bwd, without the kernel call;
-  // operands and scratch as BackwardPop's and BackwardRead's, one scalar
-  // output. The scratch holds the partials of the inputs in order, then a
-  // flag that is 0 when the result does not depend on any active input.
-  // When the flag is not 0, every input that is active in the site's
-  // variant and adjoint mask, and has a cell, gets cell[i] += seed *
-  // partial[i], where seed is the output's adjoint (0 without a cell).
-  // Only ReverseAd emits these, for a site whose backward it has
-  // identified as that function (summed_density_pullback).
-  DensityBackwardPop = 4,
-  DensityBackwardRead = 5,
+struct SiteId {
+  uint32_t v = kNone;
+  constexpr bool valid() const { return v != kNone; }
+  constexpr bool operator==(SiteId o) const { return v == o.v; }
+  constexpr bool operator!=(SiteId o) const { return v != o.v; }
+  constexpr bool operator<(SiteId o) const { return v < o.v; }
 };
 
-// Op::law of For.
-enum ForLaw : uint8_t {
-  // Reverse: inputs (trip); the body runs trip times with no arguments.
-  kForReverse = 1u << 0,
-  // Push the trip count on the trip stack after the loop (For, While).
-  kLoopPushTrip = 1u << 1,
-  // The trips are independent but for the target and adjoint sums: the
-  // interpreter may run the body over a block of trips at once
-  // (mark_block_loops). Generated code ignores it.
-  kForBlock = 1u << 2,
-};
-// Op::law of If: push the condition on the bit stack after the branch.
-inline constexpr uint8_t kIfPushBit = 1u << 1;
-// Op::law of Insert: push the elements it overwrites (all read before any
-// write) on the f64 tape before writing.
-inline constexpr uint8_t kInsertSaveOld = 1u << 0;
-// Op::law of AdjAccum Scatter and of ScatterAdd: visit n in descending order.
-inline constexpr uint8_t kDescending = 1u << 0;
-// Op::law of Gather and of AdjAccum Scatter: idx is one I32 start s, and
-// element n of the run is s + n (y[n] = x[s + n]; adj[dst][s + n] +=
-// src[n]). A slice at a runtime offset reads a contiguous run, which this
-// copies without an index per element.
-inline constexpr uint8_t kGatherRun = 1u << 1;
-
-// AdjAccum's sub. Operand 0 (and 1, 2 for the rules) name the values whose
-// adjoint cells receive the update; the remaining operands are values.
-enum class AdjMode : uint16_t {
-  Whole,       // (dst, src): adj[dst] += src; a scalar dst sums src in order, a
-               // scalar src broadcasts
-  Assign,      // (dst, src): adj[dst] = src
-  Index,       // (dst, src, i0[, i1..]): adj[dst][i] += src
-  Slice,       // (dst, src): adj[dst][k] += src[aux + k]
-  Scatter,     // (dst, src, idx): adj[dst][idx[n]] += src[n]; law
-               // kDescending, kGatherRun
-  GatherFrom,  // (dst, src, idx): adj[dst][n] += src[idx[n]]
-  InsertPull,  // (dst_v, cell_x', idx): for k descending,
-               // adj[v][k] += adj[x'][idx[k]], then adj[x'][idx[k]] = 0
-  Lp,          // (dst): adj[dst] += IrFrame::lp_adj
-  SelectRoute,  // (dst, c, seed): adj[dst] += seed where (c != 0) == aux
-  UnaryRule,    // (dst, x, y, seed); aux: UnaryOp
-  BinaryRule,   // (dst_a, dst_b, a, b, y, seed); aux: BinaryOp |
-                // a_active << 16 | b_active << 17; law: the op's law
-  TernaryRule,  // (dst_a, dst_b, dst_c, a, b, c, y, seed); aux: TernaryOp |
-                // active bits << 16..18 | kRuleNegProduct | kRuleNegAddend
-  ReduceRule,   // (dst, x, y, seed); aux: ReduceOp
-  // DotRun's pullback: (dst_a, dst_b, a, a_start, b, b_start, seed); aux:
-  // the run length; law bit 0: adj[dst_a][a_start + k] += 0.0 + seed *
-  // b[b_start + k], bit 1: the same for b (dot_pullback).
-  DotRule,
-  Count_
-};
+// OpKind, UnaryOp, BinaryOp, TernaryOp, CmpOp, ReduceOp, CastOp, KernelCall,
+// AdjMode, ForLaw, OpFlags, kOpTraits, and shared law/aux/threshold constants
+// are generated from tools/ir_schema/ops.py into stanlir_ops_gen.hpp.
 
 // The primal values that a pullback reads: bit 0 the first operand (x or
 // a), bit 1 the second (b), bit 2 the result.
@@ -364,9 +186,27 @@ inline uint8_t unary_reads(UnaryOp op) {
     case UnaryOp::Not:
     case UnaryOp::Count_:
       return 0;
-    default:
+    case UnaryOp::Log:
+    case UnaryOp::Log1p:
+    case UnaryOp::Sin:
+    case UnaryOp::Cos:
+    case UnaryOp::Square:
+    case UnaryOp::Fabs:
+    case UnaryOp::Tanh:
+    case UnaryOp::Sinh:
+    case UnaryOp::Cosh:
+    case UnaryOp::Atan:
+    case UnaryOp::Asin:
+    case UnaryOp::Acos:
+    case UnaryOp::Lgamma:
+    case UnaryOp::Erf:
+    case UnaryOp::Erfc:
+    case UnaryOp::Inv:
+    case UnaryOp::Logit:
+    case UnaryOp::Log1m:
       return kReadsA;
   }
+  return kReadsA;
 }
 // Floor, ceil, trunc and round have no pullback (Stan's derivative is 0 and
 // a disconnected operand must not turn an infinite adjoint into NaN).
@@ -381,9 +221,34 @@ inline bool unary_has_pullback(UnaryOp op) {
     case UnaryOp::Not:
     case UnaryOp::Count_:
       return false;
-    default:
+    case UnaryOp::Neg:
+    case UnaryOp::Exp:
+    case UnaryOp::Log:
+    case UnaryOp::Log1p:
+    case UnaryOp::Expm1:
+    case UnaryOp::Sin:
+    case UnaryOp::Cos:
+    case UnaryOp::Tan:
+    case UnaryOp::Sqrt:
+    case UnaryOp::Square:
+    case UnaryOp::Fabs:
+    case UnaryOp::Tanh:
+    case UnaryOp::Sinh:
+    case UnaryOp::Cosh:
+    case UnaryOp::Atan:
+    case UnaryOp::Asin:
+    case UnaryOp::Acos:
+    case UnaryOp::Lgamma:
+    case UnaryOp::Erf:
+    case UnaryOp::Erfc:
+    case UnaryOp::Inv:
+    case UnaryOp::InvLogit:
+    case UnaryOp::Logit:
+    case UnaryOp::Log1m:
+    case UnaryOp::Table:
       return true;
   }
+  return true;
 }
 inline uint8_t binary_reads(BinaryOp op) {
   switch (op) {
@@ -398,37 +263,25 @@ inline uint8_t binary_reads(BinaryOp op) {
     case BinaryOp::LogDiffExp:
     case BinaryOp::MultiplyLog:
       return kReadsA | kReadsB;
-    default:
+    case BinaryOp::Div:
+    case BinaryOp::Pow:
+    case BinaryOp::Hypot:
+    case BinaryOp::IAdd:
+    case BinaryOp::ISub:
+    case BinaryOp::IMul:
+    case BinaryOp::IDiv:
+    case BinaryOp::IMod:
+    case BinaryOp::And:
+    case BinaryOp::Or:
+    case BinaryOp::TripCount:
+    case BinaryOp::Count_:
       return kReadsA | kReadsB | kReadsY;
   }
+  return kReadsA | kReadsB | kReadsY;
 }
 inline uint8_t reduce_reads(ReduceOp op) {
   return op == ReduceOp::Sum ? 0 : (uint8_t)(kReadsA | kReadsY);
 }
-
-enum OpFlags : uint8_t {
-  kNoOpFlags = 0,
-  kEffect = 1u << 0,
-  kMayThrow = 1u << 1,
-  kNoAdjoint = 1u << 2,
-  // The model computes this op's value but nothing reads it. Stan Math
-  // still evaluates it, so it may reject its arguments, and runs its
-  // pullback with a zero adjoint, which turns a non-finite partial into a
-  // NaN gradient. mark_unread_ops sets it with kMayThrow, which keeps the
-  // op where it is; its outputs are activity sinks (compute_activity).
-  kKeepUnread = 1u << 4,
-  // An AdjAccum or a kernel's backward inside a loop: each addition that it
-  // makes to a cell with a compensation cell (Function::comp_cell) is a
-  // compensated (Knuth two-sum) addition into the pair. The fold across a
-  // loop's trips is then the same in every engine: trip by trip, each
-  // trip's additions in op order, each compensated; after the loop the
-  // compensation is added to the cell (an AdjAccum Whole) and zeroed.
-  kCompensated = STANLI_SLR1_OP_COMPENSATED,
-};
-
-// The fewest terms (per element of the cell) whose sum the reverse AD folds
-// compensated (kCompensated); see stanlir_ad.cpp.
-inline constexpr int64_t kFoldMinTerms = 256;
 
 struct Op {
   OpKind kind = OpKind::Const;
@@ -442,7 +295,14 @@ struct Op {
   uint32_t first_out = 0;  // in Module::operands
   uint32_t first_region = 0;
   uint32_t aux = 0;
+
+  constexpr RegionId region_id(int k) const {
+    return RegionId{first_region + static_cast<uint32_t>(k)};
+  }
+  constexpr SiteId site_id() const { return SiteId{aux}; }
 };
+static_assert(std::is_trivially_copyable_v<Op>,
+              "Op is returned by value from Module::op(OpId)");
 
 // Whether operand k of an AdjAccum in `mode`, with the op's aux and law, is
 // a cell that it adds to: a rule's inactive operands have none.
@@ -454,9 +314,21 @@ inline bool adj_writes(AdjMode mode, uint32_t aux, uint8_t law, int k) {
       return k < 3 && ((aux >> (16 + k)) & 1u);
     case AdjMode::DotRule:
       return k < 2 && ((law >> k) & 1u);
-    default:
+    case AdjMode::Whole:
+    case AdjMode::Assign:
+    case AdjMode::Index:
+    case AdjMode::Slice:
+    case AdjMode::Scatter:
+    case AdjMode::GatherFrom:
+    case AdjMode::InsertPull:
+    case AdjMode::Lp:
+    case AdjMode::SelectRoute:
+    case AdjMode::UnaryRule:
+    case AdjMode::ReduceRule:
+    case AdjMode::Count_:
       return k == 0;
   }
+  return k == 0;
 }
 inline bool adj_writes(const Op& op, int k) {
   return adj_writes((AdjMode)op.sub, op.aux, op.law, k);
@@ -464,7 +336,7 @@ inline bool adj_writes(const Op& op, int k) {
 
 struct Region {
   std::vector<ValueId> args;
-  std::vector<uint32_t> ops;
+  std::vector<OpId> ops;
 };
 
 enum class FunctionRole : uint8_t {
@@ -495,7 +367,7 @@ inline bool folds_compensated(FunctionRole role, int64_t terms, int64_t size,
 }
 
 struct Function {
-  uint32_t body = kNone;
+  RegionId body;
   std::vector<ValueId> params;
   std::vector<ValueId> results;
   FunctionRole role = FunctionRole::LogProb;
@@ -563,16 +435,15 @@ bool is_table_unary(uint32_t opcode);
 // How many blocks of trips the interpreter has run (kForBlock), process-wide.
 uint64_t interp_block_runs();
 
-// The short log_sum_exp, of n <= kShortLogSumExp elements x[0, n), which the
-// interpreter (reduce_value, reduce_pullback) and generated code (lower.rs)
-// each compute, with the same bits: n == 0 gives -inf. Otherwise m is
-// x[0], replaced in order of k by each x[k] > m. When m is not finite,
-// the value y is the first NaN element, or m when there is none (a NaN m
-// means x[0] is one); else y = m + log(s), where s adds
+// The short log_sum_exp, of n <= kShortLogSumExp (stanlir_ops_gen.hpp)
+// elements x[0, n), which the interpreter (reduce_value, reduce_pullback) and
+// generated code (lower.rs) each compute, with the same bits: n == 0 gives
+// -inf. Otherwise m is x[0], replaced in order of k by each x[k] > m. When m
+// is not finite, the value y is the first NaN element, or m when there is none
+// (a NaN m means x[0] is one); else y = m + log(s), where s adds
 // exp(x[k] - m) in order of k starting from 0. The pullback with seed t
 // adds t * exp(x[k] - y) to element k, in order of k. Each exp and log is
 // one libm call. A longer log_sum_exp takes Stan Math's form.
-inline constexpr int64_t kShortLogSumExp = STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX;
 
 // The Reduce op `op` with law `law` and aux `aux` over x[0, n), and its
 // pullback with result y and seed t into c[0, n): the interpreter's own
@@ -581,6 +452,17 @@ double reduce_row_value(ReduceOp op, uint8_t law, uint32_t aux, const double* x,
                         int64_t n);
 void reduce_row_pullback(ReduceOp op, const double* x, int64_t n, double y,
                          double t, double* c);
+
+// Specialized noexcept Core kernels for lowered Reduce and ReduceRule ops.
+void reduce_short_lse_fwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_short_lse_bwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_plain_sum_fwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_sum_bwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_plain_max_fwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_plain_min_fwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_extrema_bwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_generic_fwd_kernel(KernelCtx& ctx) noexcept;
+void reduce_generic_bwd_kernel(KernelCtx& ctx) noexcept;
 
 // log1m, log_sum_exp, log_diff_exp, multiply_log and log_mix by
 // STANLI_JIT_SPECIAL_* id: the value, and the partials times t added to
@@ -608,7 +490,6 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
 
 struct Module {
   std::vector<Type> types;  // one per value
-  std::vector<Op> ops;
   std::vector<ValueId> operands;
   std::vector<Region> regions;
   std::vector<Function> functions;
@@ -628,6 +509,39 @@ struct Module {
   std::vector<int64_t> val_offset;
   int64_t n_vals = 0;
 
+  // Ops are encapsulated and returned by value so callers can never hold a
+  // dangling `const Op&` across `add_op(...)` reallocations.
+  Op op(OpId id) const { return ops_[id.v]; }
+  size_t num_ops() const { return ops_.size(); }
+  OpId add_op(const Op& o) {
+    const OpId id{static_cast<uint32_t>(ops_.size())};
+    ops_.push_back(o);
+    return id;
+  }
+  void replace_op(OpId id, const Op& o) { ops_[id.v] = o; }
+  void truncate_ops(size_t n) { ops_.resize(n); }
+  void reserve_ops(size_t n) { ops_.reserve(n); }
+  void shrink_ops_to_fit() { ops_.shrink_to_fit(); }
+  void set_op_flags(OpId id, uint8_t flags) { ops_[id.v].flags = flags; }
+  void or_op_flags(OpId id, uint8_t flags) { ops_[id.v].flags |= flags; }
+  void clear_op_flags(OpId id, uint8_t mask) { ops_[id.v].flags &= ~mask; }
+  void set_op_law(OpId id, uint8_t law) { ops_[id.v].law = law; }
+  void or_op_law(OpId id, uint8_t law) { ops_[id.v].law |= law; }
+  void set_op_aux(OpId id, uint32_t aux) { ops_[id.v].aux = aux; }
+  void set_op_sub(OpId id, uint16_t sub) { ops_[id.v].sub = sub; }
+  void set_op_inputs(OpId id, uint32_t first_in, uint16_t n_in) {
+    ops_[id.v].first_in = first_in;
+    ops_[id.v].n_in = n_in;
+  }
+  void set_op_outputs(OpId id, uint32_t first_out, uint16_t n_out) {
+    ops_[id.v].first_out = first_out;
+    ops_[id.v].n_out = n_out;
+  }
+  void set_op_region(OpId id, RegionId first_region, uint16_t n_regions) {
+    ops_[id.v].first_region = first_region.v;
+    ops_[id.v].n_regions = n_regions;
+  }
+
   const Type& type(ValueId v) const { return types[v.v]; }
   ValueId in(const Op& op, int k) const {
     return operands[op.first_in + (uint32_t)k];
@@ -635,9 +549,19 @@ struct Module {
   ValueId out(const Op& op, int k = 0) const {
     return operands[op.first_out + (uint32_t)k];
   }
+  RegionId region_id(const Op& op, int k) const { return op.region_id(k); }
+  const Region& region(RegionId r) const { return regions[r.v]; }
+  Region& region(RegionId r) { return regions[r.v]; }
   const Region& region(const Op& op, int k) const {
     return regions[op.first_region + (uint32_t)k];
   }
+  const Function& func(FuncId f) const { return functions[f.v]; }
+  Function& func(FuncId f) { return functions[f.v]; }
+  const KernelSite& site(SiteId s) const { return sites[s.v]; }
+  KernelSite& site(SiteId s) { return sites[s.v]; }
+
+ private:
+  std::vector<Op> ops_;
 };
 
 // Value-only stacks for the reverse sweep. Bwd pops (single sweep) or
@@ -823,10 +747,11 @@ class Builder {
   // but it is not an effect: the program need not run for it alone.
   void unsupported_check(const MessageSpec& spec);
   // Throws std::out_of_range unless 1 <= i <= extent (Stan's index rule).
-  // A non-empty `label` is Stan Math's name for the indexing, such as
-  // "vector[uni] indexing", and the message is Stan's; sub holds its
-  // message index plus one.
-  void check_index(ValueId i, int64_t extent, const std::string& label = {});
+  // Returns the SSA-chained checked index (scalar Elem::I32, aliased to i's
+  // storage at layout time so it has zero runtime overhead). A non-empty
+  // `label` is Stan Math's name for the indexing, such as "vector[uni]
+  // indexing", and the message is Stan's; sub holds its message index plus one.
+  ValueId check_index(ValueId i, int64_t extent, const std::string& label = {});
 
   using ForBody = std::function<std::vector<ValueId>(
       ValueId i, const std::vector<ValueId>& carried)>;
@@ -849,14 +774,14 @@ class Builder {
                                const Branch& else_branch);
 
   // Low level: appends an op to the current region.
-  uint32_t emit(OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,
-                const std::vector<ValueId>& outs, uint32_t aux = 0,
-                uint8_t law = 0, uint8_t flags = 0, uint16_t n_regions = 0,
-                uint32_t first_region = 0);
+  OpId emit(OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,
+            const std::vector<ValueId>& outs, uint32_t aux = 0, uint8_t law = 0,
+            uint8_t flags = 0, uint16_t n_regions = 0,
+            RegionId first_region = {});
   ValueId emit1(OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,
                 Type out, uint32_t aux = 0, uint8_t law = 0, uint8_t flags = 0);
-  uint32_t current_region() const { return region_; }
-  void set_region(uint32_t r) { region_ = r; }
+  RegionId current_region() const { return region_; }
+  void set_region(RegionId r) { region_ = r; }
 
   // A point that rollback() returns the module and this builder to: the
   // sizes of the module's tables, the current function and region, and the
@@ -869,7 +794,8 @@ class Builder {
     size_t types = 0, ops = 0, operands = 0, regions = 0, functions = 0;
     size_t pool = 0, sites = 0, messages = 0, message_specs = 0, idata = 0;
     size_t data_pool = 0, storage_of = 0, region_ops = 0;
-    uint32_t fn = kNone, region = kNone;
+    uint32_t fn = kNone;
+    RegionId region;
     Function function;
   };
   Mark mark() const;
@@ -886,7 +812,7 @@ class Builder {
   uint8_t static_var_of(std::initializer_list<ValueId> ins) const;
   Module& m_;
   uint32_t fn_ = kNone;
-  uint32_t region_ = kNone;
+  RegionId region_;
   std::unordered_map<uint64_t, std::vector<uint32_t>> pooled_;
 };
 
@@ -960,7 +886,7 @@ int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
 // interpreter would, on `frame`: the compile-time evaluation of single ops.
 // Returns 0, or 1 with frame.exception set.
 int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
-                     uint32_t oi) noexcept;
+                     OpId oi) noexcept;
 
 class JitRunner;
 
@@ -990,7 +916,7 @@ class OpProfile;
 class InterpRunner {
  public:
   InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn = kNone,
-               uint32_t wa_fn = kNone);
+               uint32_t wa_fn = kNone, bool verify_core = true);
   InterpRunner(const InterpRunner&) = delete;
   InterpRunner& operator=(const InterpRunner&) = delete;
 

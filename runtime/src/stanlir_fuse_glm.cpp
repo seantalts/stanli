@@ -7,6 +7,7 @@
 #include <stanli/density_layout.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_passes.hpp>
 
 #include <stan/math/prim/fun/constants.hpp>
@@ -150,9 +151,11 @@ GlmArgs glm_args(GlmFamily f) {
       return {1, 2, 3, 4, 0, 5};
     case GlmFamily::NegBinomial2Log:
       return {0, 1, 2, 3, -1, 4};
-    default:
+    case GlmFamily::BernoulliLogit:
+    case GlmFamily::PoissonLog:
       return {0, 1, 2, -1, -1, 3};
   }
+  return {0, 1, 2, -1, -1, 3};
 }
 
 }  // namespace
@@ -469,11 +472,14 @@ std::shared_ptr<ir::StanLirProgram> build_fused_glm_stanlir_program(
   p->kind = ir::ProgramKind::Island;
   p->plain_fn = fm.fn;
   p->ad = ir::build_reverse_ad(*fm.module, fm.fn);
+  ir::lower_to_core(*fm.module);
   p->ins = std::move(fm.ins);
   p->has_target = true;
-  for (const ir::Op& op : fm.module->ops)
+  for (uint32_t oi = 0; oi < fm.module->num_ops(); ++oi) {
+    const ir::Op op = fm.module->op(ir::OpId{oi});
     if (op.kind == ir::OpKind::Reject && (op.flags & ir::kEffect))
       p->has_effect = true;
+  }
   p->module = std::move(fm.module);
   return p;
 }
@@ -485,18 +491,20 @@ namespace {
 
 using ir::KernelCall;
 using ir::KernelSite;
+using ir::OpId;
 using ir::OpKind;
+using ir::RegionId;
 
 // The values a matched site reads, and how alpha adds its terms.
 struct IrPeel {
   ValueId base;
-  ValueId a;                     // a scalar added to the base first, or none
-  uint32_t base_op = ir::kNone;  // the OP_ADD that `a` was peeled from
+  ValueId a;     // a scalar added to the base first, or none
+  OpId base_op;  // the OP_ADD that `a` was peeled from
   ValueId r[2], Z[2];
   std::vector<int> J[2];
   int n_gathers = 0;
   bool grouped = false;
-  uint32_t loop = ir::kNone;  // the For that builds alpha, removed
+  OpId loop;  // the For that builds alpha, removed
 };
 
 class IrGlmFuser {
@@ -507,11 +515,11 @@ class IrGlmFuser {
   // With `rows`, pass_fuse_categorical_glm's rewrite.
   int run(bool rows = false) {
     index();
-    std::vector<uint32_t> sites;
-    for (uint32_t oi : order_)
-      if (m_.ops[oi].kind == OpKind::CallKernel) sites.push_back(oi);
+    std::vector<OpId> sites;
+    for (OpId oi : order_)
+      if (m_.op(oi).kind == OpKind::CallKernel) sites.push_back(oi);
     int fused = 0;
-    for (uint32_t oi : sites)
+    for (OpId oi : sites)
       if (rows ? fuse_rows(oi) : fuse_one(oi)) {
         ++fused;
         index();
@@ -521,55 +529,52 @@ class IrGlmFuser {
 
  private:
   int64_t len(ValueId v) const { return m_.type(v).size(); }
-  uint32_t def(ValueId v) const {
-    return v.v < def_.size() ? def_[v.v] : ir::kNone;
-  }
-  bool in_region(ValueId v, uint32_t r) const {
-    return def(v) != ir::kNone && op_region_[def(v)] == r;
+  OpId def(ValueId v) const { return v.v < def_.size() ? def_[v.v] : OpId{}; }
+  bool in_region(ValueId v, RegionId r) const {
+    return def(v).valid() && op_region_[def(v).v] == r;
   }
   // Defined outside region r and its nested regions (or a parameter).
-  bool outside(ValueId v, uint32_t r) const {
-    uint32_t vr = v.v < val_region_.size() ? val_region_[v.v] : ir::kNone;
-    for (int guard = 0; vr != ir::kNone && guard < 1 << 20; ++guard) {
+  bool outside(ValueId v, RegionId r) const {
+    RegionId vr = v.v < val_region_.size() ? val_region_[v.v] : RegionId{};
+    for (int guard = 0; vr.valid() && guard < 1 << 20; ++guard) {
       if (vr == r) return false;
-      vr = region_parent_[vr];
+      vr = region_parent_[vr.v];
     }
     return true;
   }
 
   void index() {
     const size_t nv = m_.types.size();
-    def_.assign(nv, ir::kNone);
-    val_region_.assign(nv, ir::kNone);
+    def_.assign(nv, OpId{});
+    val_region_.assign(nv, RegionId{});
     uses_.assign(nv, 0);
-    op_region_.assign(m_.ops.size(), ir::kNone);
-    region_parent_.assign(m_.regions.size(), ir::kNone);
+    op_region_.assign(m_.num_ops(), RegionId{});
+    region_parent_.assign(m_.regions.size(), RegionId{});
     order_.clear();
-    walk(m_.functions[fn_].body, ir::kNone);
+    walk(m_.functions[fn_].body, RegionId{});
     for (ValueId r : m_.functions[fn_].results) ++uses_[r.v];
   }
-  void walk(uint32_t r, uint32_t parent) {
-    region_parent_[r] = parent;
-    for (ValueId a : m_.regions[r].args) val_region_[a.v] = r;
-    for (uint32_t oi : m_.regions[r].ops) {
-      const ir::Op& op = m_.ops[oi];
+  void walk(RegionId r, RegionId parent) {
+    region_parent_[r.v] = parent;
+    for (ValueId a : m_.region(r).args) val_region_[a.v] = r;
+    for (OpId oi : m_.region(r).ops) {
+      const ir::Op op = m_.op(oi);
       order_.push_back(oi);
-      op_region_[oi] = r;
+      op_region_[oi.v] = r;
       for (int k = 0; k < op.n_in; ++k) ++uses_[m_.in(op, k).v];
       for (int k = 0; k < op.n_out; ++k) {
         def_[m_.out(op, k).v] = oi;
         val_region_[m_.out(op, k).v] = r;
       }
-      for (int k = 0; k < op.n_regions; ++k)
-        walk(op.first_region + (uint32_t)k, r);
+      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k), r);
     }
   }
 
   bool const_scalar(ValueId v, double* x) const {
-    const uint32_t d = def(v);
-    if (d == ir::kNone || m_.ops[d].kind != OpKind::Const || len(v) != 1)
+    const OpId d = def(v);
+    if (!d.valid() || m_.op(d).kind != OpKind::Const || len(v) != 1)
       return false;
-    *x = m_.pool[m_.ops[d].aux];
+    *x = m_.pool[m_.op(d).aux];
     return true;
   }
 
@@ -584,9 +589,9 @@ class IrGlmFuser {
       *out = n;
       return true;
     }
-    const uint32_t d = def(v);
-    if (d == ir::kNone) return false;
-    const ir::Op& op = m_.ops[d];
+    const OpId d = def(v);
+    if (!d.valid()) return false;
+    const ir::Op op = m_.op(d);
     const auto fits = [](int64_t x) {
       return x >= std::numeric_limits<int32_t>::min() &&
              x <= std::numeric_limits<int32_t>::max();
@@ -621,26 +626,64 @@ class IrGlmFuser {
         *out = r;
         return true;
       }
-      default:
+      case OpKind::Arg:
+      case OpKind::Unary:
+      case OpKind::Ternary:
+      case OpKind::Cmp:
+      case OpKind::Select:
+      case OpKind::Insert:
+      case OpKind::Gather:
+      case OpKind::ScatterAdd:
+      case OpKind::Broadcast:
+      case OpKind::Reshape:
+      case OpKind::Concat:
+      case OpKind::Reduce:
+      case OpKind::CallKernel:
+      case OpKind::For:
+      case OpKind::While:
+      case OpKind::If:
+      case OpKind::Yield:
+      case OpKind::TargetAdd:
+      case OpKind::Reject:
+      case OpKind::FatalError:
+      case OpKind::Print:
+      case OpKind::Rng:
+      case OpKind::TapePushF64:
+      case OpKind::TapePopF64:
+      case OpKind::TapePushBit:
+      case OpKind::TapePopBit:
+      case OpKind::TapePushTrip:
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadF64:
+      case OpKind::TapeReadBit:
+      case OpKind::TapeReadTrip:
+      case OpKind::AdjAccum:
+      case OpKind::AdjZero:
+      case OpKind::AdjRead:
+      case OpKind::CheckIndex:
+        return op.n_in == 1 && ival(m_.in(op, 0), iv, n, out, depth + 1);
+      case OpKind::Copy:
+      case OpKind::DotRun:
+      case OpKind::Count_:
         return false;
     }
+    return false;
   }
   // A read of a constant vector at an integer index, as an integer.
   bool fval(ValueId v, ValueId iv, int64_t n, int64_t* out, int depth) const {
-    const uint32_t d = def(v);
-    if (d == ir::kNone || m_.ops[d].kind != OpKind::Extract ||
-        m_.ops[d].n_in != 2)
-      return false;
-    const ir::Op& op = m_.ops[d];
+    const OpId d = def(v);
+    if (!d.valid()) return false;
+    const ir::Op op = m_.op(d);
+    if (op.kind != OpKind::Extract || op.n_in != 2) return false;
     const ValueId c = m_.in(op, 0);
-    const uint32_t cd = def(c);
-    if (cd == ir::kNone || m_.ops[cd].kind != OpKind::Const ||
-        m_.type(c).rank != 1)
-      return false;
+    const OpId cd = def(c);
+    if (!cd.valid()) return false;
+    const ir::Op cop = m_.op(cd);
+    if (cop.kind != OpKind::Const || m_.type(c).rank != 1) return false;
     int64_t i;
     if (!ival(m_.in(op, 1), iv, n, &i, depth + 1) || i < 0 || i >= len(c))
       return false;
-    const double x = m_.pool[m_.ops[cd].aux + (size_t)i];
+    const double x = m_.pool[cop.aux + (size_t)i];
     if (x != std::trunc(x) || std::fabs(x) > 2147483647.0) return false;
     *out = (int64_t)x;
     return true;
@@ -648,7 +691,7 @@ class IrGlmFuser {
 
   // Loop body facts while matching.
   struct Body {
-    uint32_t region = ir::kNone;
+    RegionId region;
     ValueId iv, mu;
     int64_t lo = 0, N = 0;
     std::unordered_set<uint32_t> used;  // ops the match accounts for
@@ -670,9 +713,9 @@ class IrGlmFuser {
   }
   // x[row] for a vector x of length N defined outside the loop.
   bool row_read(const Body& B, ValueId v, ValueId* x) const {
-    const uint32_t d = def(v);
-    if (d == ir::kNone || op_region_[d] != B.region) return false;
-    const ir::Op& op = m_.ops[d];
+    const OpId d = def(v);
+    if (!d.valid() || op_region_[d.v] != B.region) return false;
+    const ir::Op op = m_.op(d);
     if (op.kind != OpKind::Extract || op.n_in != 2) return false;
     const ValueId c = m_.in(op, 0);
     if (m_.type(c).rank != 1 || len(c) != B.N || !row_index(B, m_.in(op, 1)))
@@ -683,9 +726,9 @@ class IrGlmFuser {
   // r[J[row]] (0-based groups in range), r defined outside the loop.
   bool gather_read(const Body& B, ValueId v, ValueId* r,
                    std::vector<int>* J) const {
-    const uint32_t d = def(v);
-    if (d == ir::kNone || op_region_[d] != B.region) return false;
-    const ir::Op& op = m_.ops[d];
+    const OpId d = def(v);
+    if (!d.valid() || op_region_[d.v] != B.region) return false;
+    const ir::Op op = m_.op(d);
     if (op.kind != OpKind::Extract || op.n_in != 2) return false;
     const ValueId c = m_.in(op, 0);
     if (m_.type(c).rank != 1 || m_.type(c).elem != Elem::F64 ||
@@ -735,11 +778,11 @@ class IrGlmFuser {
             int depth = 0) const {
     Node nd;
     nd.v = v;
-    const uint32_t d = def(v);
+    const OpId d = def(v);
     const bool here =
-        d != ir::kNone && op_region_[d] == B.region && len(v) == 1 && depth < 4;
+        d.valid() && op_region_[d.v] == B.region && len(v) == 1 && depth < 4;
     if (here) {
-      const ir::Op& op = m_.ops[d];
+      const ir::Op op = m_.op(d);
       if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add) {
         nd.kind = Node::Sum;
         nd.lhs = parse(B, m_.in(op, 0), nodes, depth + 1);
@@ -771,9 +814,9 @@ class IrGlmFuser {
     return n.kind == Node::Leaf && row_read_carried(B, n.v, &x);
   }
   bool row_read_carried(const Body& B, ValueId v, ValueId* x) const {
-    const uint32_t d = def(v);
-    if (d == ir::kNone || op_region_[d] != B.region) return false;
-    const ir::Op& op = m_.ops[d];
+    const OpId d = def(v);
+    if (!d.valid() || op_region_[d.v] != B.region) return false;
+    const ir::Op op = m_.op(d);
     if (op.kind != OpKind::Extract || op.n_in != 2 || m_.in(op, 0) != B.mu ||
         !row_index(B, m_.in(op, 1)))
       return false;
@@ -793,9 +836,9 @@ class IrGlmFuser {
   // from the base `init`, in one of the shapes B + T1, B + (T1 + T2) and
   // (B + T1) + T2.
   bool peel_loop(ValueId alpha, int64_t N, IrPeel* P) const {
-    const uint32_t fo = def(alpha);
-    if (fo == ir::kNone) return false;
-    const ir::Op& op = m_.ops[fo];
+    const OpId fo = def(alpha);
+    if (!fo.valid()) return false;
+    const ir::Op op = m_.op(fo);
     if (op.kind != OpKind::For || (op.law & ir::kForReverse) || op.n_in != 3 ||
         op.n_out != 1 || op.n_regions != 1 || uses_[alpha.v] != 1)
       return false;
@@ -806,18 +849,18 @@ class IrGlmFuser {
     const ValueId init = m_.in(op, 2);
     if (len(init) != N || m_.type(init).rank != 1) return false;
     Body B;
-    B.region = op.first_region;
-    const ir::Region& R = m_.regions[B.region];
+    B.region = op.region_id(0);
+    const ir::Region& R = m_.region(B.region);
     if (R.args.size() != 2 || R.ops.empty()) return false;
     B.iv = R.args[0];
     B.mu = R.args[1];
     B.lo = (int64_t)lo;
     B.N = N;
-    const ir::Op& y = m_.ops[R.ops.back()];
+    const ir::Op y = m_.op(R.ops.back());
     if (y.kind != OpKind::Yield || y.n_in != 1) return false;
-    const uint32_t ins = def(m_.in(y, 0));
-    if (ins == ir::kNone || op_region_[ins] != B.region) return false;
-    const ir::Op& iop = m_.ops[ins];
+    const OpId ins = def(m_.in(y, 0));
+    if (!ins.valid() || op_region_[ins.v] != B.region) return false;
+    const ir::Op iop = m_.op(ins);
     if (iop.kind != OpKind::Insert || iop.n_in != 3 || m_.in(iop, 0) != B.mu ||
         !row_index(B, m_.in(iop, 1)) || uses_[B.mu.v] != 2)
       return false;
@@ -864,14 +907,14 @@ class IrGlmFuser {
     while (!stack.empty()) {
       const ValueId v = stack.back();
       stack.pop_back();
-      const uint32_t d = def(v);
-      if (d == ir::kNone || op_region_[d] != B.region || !cone.insert(d).second)
+      const OpId d = def(v);
+      if (!d.valid() || op_region_[d.v] != B.region || !cone.insert(d.v).second)
         continue;
-      const ir::Op& o = m_.ops[d];
+      const ir::Op o = m_.op(d);
       for (int k = 0; k < o.n_in; ++k) stack.push_back(m_.in(o, k));
     }
-    for (uint32_t oi : R.ops) {
-      const ir::Op& o = m_.ops[oi];
+    for (OpId oi : R.ops) {
+      const ir::Op o = m_.op(oi);
       if (oi == R.ops.back()) continue;
       if (o.kind == OpKind::CheckIndex) {
         if (o.n_in != 1) return false;
@@ -881,7 +924,7 @@ class IrGlmFuser {
           if (i < 1 || i > (int64_t)o.aux) return false;
         continue;
       }
-      if (!cone.count(oi) || o.n_regions != 0) return false;
+      if (!cone.count(oi.v) || o.n_regions != 0) return false;
       switch (o.kind) {
         case OpKind::Const:
         case OpKind::Binary:
@@ -890,7 +933,42 @@ class IrGlmFuser {
         case OpKind::Extract:
         case OpKind::Insert:
           break;
-        default:
+        case OpKind::Arg:
+        case OpKind::Unary:
+        case OpKind::Cmp:
+        case OpKind::Select:
+        case OpKind::Gather:
+        case OpKind::ScatterAdd:
+        case OpKind::Broadcast:
+        case OpKind::Reshape:
+        case OpKind::Concat:
+        case OpKind::Reduce:
+        case OpKind::CallKernel:
+        case OpKind::For:
+        case OpKind::While:
+        case OpKind::If:
+        case OpKind::Yield:
+        case OpKind::TargetAdd:
+        case OpKind::Reject:
+        case OpKind::FatalError:
+        case OpKind::Print:
+        case OpKind::Rng:
+        case OpKind::TapePushF64:
+        case OpKind::TapePopF64:
+        case OpKind::TapePushBit:
+        case OpKind::TapePopBit:
+        case OpKind::TapePushTrip:
+        case OpKind::TapePopTrip:
+        case OpKind::TapeReadF64:
+        case OpKind::TapeReadBit:
+        case OpKind::TapeReadTrip:
+        case OpKind::AdjAccum:
+        case OpKind::AdjZero:
+        case OpKind::AdjRead:
+        case OpKind::Copy:
+        case OpKind::CheckIndex:
+        case OpKind::DotRun:
+        case OpKind::Count_:
           return false;
       }
     }
@@ -931,12 +1009,12 @@ class IrGlmFuser {
                 int depth = 0) const {
     Node nd;
     nd.v = v;
-    const uint32_t d = def(v);
-    const bool here = d != ir::kNone && len(v) == N && depth < 4 &&
+    const OpId d = def(v);
+    const bool here = d.valid() && len(v) == N && depth < 4 &&
                       m_.type(v).elem == Elem::F64 &&
                       (depth == 0 || uses_[v.v] == 1);
     if (here) {
-      const ir::Op& op = m_.ops[d];
+      const ir::Op op = m_.op(d);
       const BinaryOp bop = binary_of(op);
       if (bop == BinaryOp::Add) {
         nd.kind = Node::Sum;
@@ -966,17 +1044,17 @@ class IrGlmFuser {
   }
   // Gather(r, J) of length N: r a real vector, J constant and in range.
   bool gather_vec(ValueId v, int64_t N, ValueId* r, std::vector<int>* J) const {
-    const uint32_t d = def(v);
-    if (d == ir::kNone || len(v) != N || uses_[v.v] != 1) return false;
-    const ir::Op& op = m_.ops[d];
+    const OpId d = def(v);
+    if (!d.valid() || len(v) != N || uses_[v.v] != 1) return false;
+    const ir::Op op = m_.op(d);
     if (op.kind != OpKind::Gather || op.law != 0 || op.n_in != 2) return false;
     const ValueId c = m_.in(op, 0), idx = m_.in(op, 1);
     if (m_.type(c).rank != 1 || m_.type(c).elem != Elem::F64 || len(c) < 1 ||
         m_.type(idx).elem != Elem::I32 || len(idx) != N)
       return false;
-    const uint32_t id = def(idx);
-    if (id == ir::kNone || m_.ops[id].kind != OpKind::Const) return false;
-    const double* at = m_.pool.data() + m_.ops[id].aux;
+    const OpId id = def(idx);
+    if (!id.valid() || m_.op(id).kind != OpKind::Const) return false;
+    const double* at = m_.pool.data() + m_.op(id).aux;
     J->resize((size_t)N);
     for (int64_t t = 0; t < N; ++t) {
       const double x = at[t];
@@ -1016,8 +1094,8 @@ class IrGlmFuser {
     if (n.kind != Node::Sum || len(n.v) != N) return false;
     for (int k : {n.lhs, n.rhs}) {
       const Node& x = nodes[(size_t)k];
-      const uint32_t d = def(x.v);
-      if (!leaf(x) || (d != ir::kNone && m_.ops[d].kind == OpKind::Gather))
+      const OpId d = def(x.v);
+      if (!leaf(x) || (d.valid() && m_.op(d).kind == OpKind::Gather))
         return false;
     }
     return true;
@@ -1069,9 +1147,9 @@ class IrGlmFuser {
   // base as rep_vector(0.0, N) + Intercept.
   void peel_scalar_add(int64_t N, IrPeel* P) const {
     const ValueId v = P->base;
-    const uint32_t d = def(v);
-    if (d == ir::kNone || len(v) != N || uses_[v.v] != 1) return;
-    const ir::Op& op = m_.ops[d];
+    const OpId d = def(v);
+    if (!d.valid() || len(v) != N || uses_[v.v] != 1) return;
+    const ir::Op op = m_.op(d);
     if (op.n_in != 2 || op.n_out != 1 || op.n_regions != 0) return;
     if (op.kind == OpKind::CallKernel) {
       if ((KernelCall)op.sub != KernelCall::Forward) return;
@@ -1106,17 +1184,19 @@ class IrGlmFuser {
     std::vector<int64_t> at;
   };
 
-  const ir::Op* op_of(ValueId v) const {
-    return def(v) == ir::kNone ? nullptr : &m_.ops[def(v)];
+  std::optional<ir::Op> op_of(ValueId v) const {
+    const OpId d = def(v);
+    if (!d.valid()) return std::nullopt;
+    return m_.op(d);
   }
   const double* const_values(ValueId v) const {
-    const ir::Op* d = op_of(v);
+    const std::optional<ir::Op> d = op_of(v);
     return d && d->kind == OpKind::Const ? &m_.pool[d->aux] : nullptr;
   }
   // Whether v holds finite values whenever it is data: a constant or the
   // module's data.
   bool finite_if_data(ValueId v) const {
-    const ir::Op* d = op_of(v);
+    const std::optional<ir::Op> d = op_of(v);
     const double* p = nullptr;
     if (d && d->kind == OpKind::Const) p = &m_.pool[d->aux];
     if (d && d->kind == OpKind::Arg &&
@@ -1134,7 +1214,7 @@ class IrGlmFuser {
              bool concats = false) const {
     for (;;) {
       if (e < 0 || e >= len(v)) return false;
-      const ir::Op* d = op_of(v);
+      const std::optional<ir::Op> d = op_of(v);
       if (d && d->kind == OpKind::Gather && d->n_in == 2) {
         const double* idx = const_values(m_.in(*d, 1));
         if (!idx) return false;
@@ -1172,7 +1252,7 @@ class IrGlmFuser {
   // and that only the next op reads.
   ValueId grouped_input(ValueId v, uint16_t opcode, int64_t n,
                         int64_t w) const {
-    const ir::Op* d = op_of(v);
+    const std::optional<ir::Op> d = op_of(v);
     if (!d || d->kind != OpKind::CallKernel ||
         (KernelCall)d->sub != KernelCall::Forward || d->n_in != 1 ||
         uses_[v.v] != 1)
@@ -1207,31 +1287,32 @@ class IrGlmFuser {
     return b.emit1(OpKind::Gather, 0, {e.v, b.constant_ivec(idx)}, t);
   }
 
-  bool fuse_rows(uint32_t oi);
-  bool fuse_one(uint32_t oi);
-  bool emit_loop_form(uint32_t glm_oi, const IrPeel& P, GlmFamily family,
+  bool fuse_rows(OpId oi);
+  bool fuse_one(OpId oi);
+  bool emit_loop_form(OpId glm_oi, const IrPeel& P, GlmFamily family,
                       const GlmArgs& A, const GlmLayout& layout,
                       const DensityMode& mode);
 
   ir::Module& m_;
   const uint32_t fn_;
   const FuseGlmOptions& opt_;
-  std::vector<uint32_t> def_, val_region_, uses_, op_region_, region_parent_;
-  std::vector<uint32_t> order_;
+  std::vector<OpId> def_;
+  std::vector<RegionId> val_region_, op_region_, region_parent_;
+  std::vector<uint32_t> uses_;
+  std::vector<OpId> order_;
 };
 
 // Removes op `oi` from region `r`, or replaces it by `with`.
-void splice(ir::Module& m, uint32_t r, uint32_t oi,
-            const std::vector<uint32_t>& with) {
-  std::vector<uint32_t>& ops = m.regions[r].ops;
+void splice(ir::Module& m, RegionId r, OpId oi, const std::vector<OpId>& with) {
+  std::vector<OpId>& ops = m.region(r).ops;
   const auto it = std::find(ops.begin(), ops.end(), oi);
   if (it == ops.end()) throw std::logic_error("fused GLM: op not in region");
   const auto at = ops.erase(it);
   ops.insert(at, with.begin(), with.end());
 }
 
-bool IrGlmFuser::fuse_one(uint32_t oi) {
-  const ir::Op glm = m_.ops[oi];
+bool IrGlmFuser::fuse_one(OpId oi) {
+  const ir::Op glm = m_.op(oi);
   if (glm.kind != OpKind::CallKernel ||
       (KernelCall)glm.sub != KernelCall::Forward || glm.n_out != 1 ||
       glm.n_regions != 0)
@@ -1322,11 +1403,11 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   std::vector<ValueId> ins{X, beta, P.base};
   // A value that only data defines (an Arg or a Const) has no adjoint.
   const auto is_data_value = [&](ValueId v) {
-    const uint32_t d = def(v);
-    return d != ir::kNone &&
-           (m_.ops[d].kind == OpKind::Arg || m_.ops[d].kind == OpKind::Const);
+    const OpId d = def(v);
+    return d.valid() &&
+           (m_.op(d).kind == OpKind::Arg || m_.op(d).kind == OpKind::Const);
   };
-  const uint32_t tmp = (uint32_t)m_.regions.size();
+  const RegionId tmp{(uint32_t)m_.regions.size()};
   m_.regions.emplace_back();
   Builder b(m_);
   b.set_region(tmp);
@@ -1433,7 +1514,7 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   KernelSite fused;
   if (!bind_kernel_site(OP_FUSED_GLM_GATHER, 0, in_len, 1, std::move(idata),
                         std::move(udata), &fused)) {
-    m_.regions[tmp].ops.clear();
+    m_.region(tmp).ops.clear();
     return false;
   }
   fused.may_throw = site.may_throw;
@@ -1441,14 +1522,14 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
   b.emit(OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins,
          {m_.out(glm, 0)}, s, glm.law, glm.flags);
   // The scratch region stays, empty: regions made after it may follow.
-  std::vector<uint32_t> with = std::move(m_.regions[tmp].ops);
-  m_.regions[tmp].ops.clear();
-  splice(m_, op_region_[oi], oi, with);
-  if (P.loop != ir::kNone) splice(m_, op_region_[P.loop], P.loop, {});
+  std::vector<OpId> with = std::move(m_.region(tmp).ops);
+  m_.region(tmp).ops.clear();
+  splice(m_, op_region_[oi.v], oi, with);
+  if (P.loop.valid()) splice(m_, op_region_[P.loop.v], P.loop, {});
   // The add that `a` was peeled from has no reader left. Adding a scalar to
   // a vector of fixed length cannot throw, so dead code removal may drop
   // it, as it drops the rest of the old alpha.
-  if (P.base_op != ir::kNone) m_.ops[P.base_op].flags &= ~ir::kMayThrow;
+  if (P.base_op.valid()) m_.clear_op_flags(P.base_op, ir::kMayThrow);
   if (opt_.diagnostics)
     ::stanli::emit_diagnosticf(
         "[fused_glm] stanlir kernel family=%s gathers=%d N=%lld "
@@ -1462,21 +1543,20 @@ bool IrGlmFuser::fuse_one(uint32_t oi) {
 // the one TargetAdd that reads it. Only without propto (the kernel form
 // decides what propto drops from the activity of its inputs at run time),
 // and only when the GLM's value goes nowhere else.
-bool IrGlmFuser::emit_loop_form(uint32_t glm_oi, const IrPeel& P,
-                                GlmFamily family, const GlmArgs& A,
-                                const GlmLayout& layout,
+bool IrGlmFuser::emit_loop_form(OpId glm_oi, const IrPeel& P, GlmFamily family,
+                                const GlmArgs& A, const GlmLayout& layout,
                                 const DensityMode& mode) {
   if (mode.propto) return false;
-  const ir::Op glm = m_.ops[glm_oi];
+  const ir::Op glm = m_.op(glm_oi);
   const ValueId out = m_.out(glm, 0);
-  const uint32_t r = op_region_[glm_oi];
+  const RegionId r = op_region_[glm_oi.v];
   if (uses_[out.v] != 1) return false;
   // The TargetAdd that reads it, with no effect or check between them.
-  const std::vector<uint32_t>& ops = m_.regions[r].ops;
+  const std::vector<OpId>& ops = m_.region(r).ops;
   const auto at = std::find(ops.begin(), ops.end(), glm_oi);
-  uint32_t ta = ir::kNone;
+  OpId ta;
   for (auto it = at + 1; it != ops.end(); ++it) {
-    const ir::Op& o = m_.ops[*it];
+    const ir::Op o = m_.op(*it);
     if (o.kind == OpKind::TargetAdd && o.n_in == 1 && m_.in(o, 0) == out) {
       ta = *it;
       break;
@@ -1485,7 +1565,7 @@ bool IrGlmFuser::emit_loop_form(uint32_t glm_oi, const IrPeel& P,
         o.kind == OpKind::TargetAdd)
       return false;
   }
-  if (ta == ir::kNone) return false;
+  if (!ta.valid()) return false;
   const ValueId X = m_.in(glm, A.x);
   if (m_.type(X).rank != 2 || m_.type(X).dims[0] != layout.rows) return false;
 
@@ -1534,7 +1614,7 @@ bool IrGlmFuser::emit_loop_form(uint32_t glm_oi, const IrPeel& P,
   if (A.aux >= 0) v.aux = m_.in(glm, A.aux);
   if (A.y >= 0) v.yr = m_.in(glm, A.y);
 
-  const uint32_t tmp = (uint32_t)m_.regions.size();
+  const RegionId tmp{(uint32_t)m_.regions.size()};
   m_.regions.emplace_back();
   Builder b(m_);
   b.set_region(tmp);
@@ -1548,21 +1628,21 @@ bool IrGlmFuser::emit_loop_form(uint32_t glm_oi, const IrPeel& P,
                return std::vector<ValueId>{};
              });
   // The scratch region stays, empty: the loops' regions follow it.
-  std::vector<uint32_t> with = std::move(m_.regions[tmp].ops);
-  m_.regions[tmp].ops.clear();
+  std::vector<OpId> with = std::move(m_.region(tmp).ops);
+  m_.region(tmp).ops.clear();
   splice(m_, r, ta, with);
   splice(m_, r, glm_oi, {});
-  if (P.loop != ir::kNone) splice(m_, op_region_[P.loop], P.loop, {});
+  if (P.loop.valid()) splice(m_, op_region_[P.loop.v], P.loop, {});
   // The add that `a` was peeled from has no reader left. Adding a scalar to
   // a vector of fixed length cannot throw, so dead code removal may drop
   // it, as it drops the rest of the old alpha.
-  if (P.base_op != ir::kNone) m_.ops[P.base_op].flags &= ~ir::kMayThrow;
+  if (P.base_op.valid()) m_.clear_op_flags(P.base_op, ir::kMayThrow);
   return true;
 }
 
 // pass_fuse_categorical_glm's rewrite of the rows call `oi`.
-bool IrGlmFuser::fuse_rows(uint32_t oi) {
-  const ir::Op cat = m_.ops[oi];
+bool IrGlmFuser::fuse_rows(OpId oi) {
+  const ir::Op cat = m_.op(oi);
   if (cat.kind != OpKind::CallKernel ||
       (KernelCall)cat.sub != KernelCall::Forward || cat.n_in != 2 ||
       cat.n_out != 1)
@@ -1578,11 +1658,12 @@ bool IrGlmFuser::fuse_rows(uint32_t oi) {
   // The rows call goes only to a TargetAdd, which the GLMs' TargetAdds
   // replace.
   const ValueId lp = m_.out(cat, 0);
-  uint32_t ta = ir::kNone;
-  for (uint32_t r : m_.regions[op_region_[oi]].ops)
-    if (m_.ops[r].kind == OpKind::TargetAdd && m_.in(m_.ops[r], 0) == lp)
-      ta = r;
-  if (uses_[lp.v] != 1 || ta == ir::kNone) return false;
+  OpId ta;
+  for (OpId r : m_.region(op_region_[oi.v]).ops) {
+    const ir::Op ro = m_.op(r);
+    if (ro.kind == OpKind::TargetAdd && m_.in(ro, 0) == lp) ta = r;
+  }
+  if (uses_[lp.v] != 1 || !ta.valid()) return false;
   const ValueId ys = m_.in(cat, 0);
   const int64_t n = len(ys), w = n ? len(m_.in(cat, 1)) / n : 0;
   const double* yp = const_values(ys);
@@ -1609,14 +1690,14 @@ bool IrGlmFuser::fuse_rows(uint32_t oi) {
       if (!trace(c, r * w + j, &leaf, &at, true)) return false;
       if (!d.valid()) {
         d = leaf;
-        const ir::Op* sub = op_of(d);
+        const std::optional<ir::Op> sub = op_of(d);
         if (!sub || sub->kind != OpKind::Binary ||
             (BinaryOp)sub->sub != BinaryOp::Sub || sub->n_in != 2)
           return false;
       }
       ValueId q, v;
       int64_t qa, va;
-      const ir::Op& sub = *op_of(d);
+      const ir::Op sub = *op_of(d);
       // A scalar operand of the Sub broadcasts.
       const ValueId a = m_.in(sub, 0), s = m_.in(sub, 1);
       if (leaf != d || !trace(a, len(a) == 1 ? 0 : at, &q, &qa) ||
@@ -1640,18 +1721,17 @@ bool IrGlmFuser::fuse_rows(uint32_t oi) {
     if (it.second) groups.emplace_back();
     groups[it.first->second].push_back(r);
   }
-  const uint32_t at_cat = (uint32_t)m_.regions.size();
+  const RegionId at_cat{(uint32_t)m_.regions.size()};
   m_.regions.emplace_back();
-  const uint32_t at_ta = (uint32_t)m_.regions.size();
+  const RegionId at_ta{(uint32_t)m_.regions.size()};
   m_.regions.emplace_back();
   Builder b(m_);
   const auto give_up = [&] {
-    m_.regions[at_cat].ops.clear();
-    m_.regions[at_ta].ops.clear();
+    m_.region(at_cat).ops.clear();
+    m_.region(at_ta).ops.clear();
     return false;
   };
-  // A copy: emitting ops below may move m_.ops.
-  const ir::Op q_def = op_of(Q) ? *op_of(Q) : ir::Op{};
+  const ir::Op q_def = op_of(Q).value_or(ir::Op{});
   const bool product =
       q_def.n_in == 2 &&
       ((q_def.kind == OpKind::Binary && (BinaryOp)q_def.sub == BinaryOp::Mul) ||
@@ -1721,15 +1801,15 @@ bool IrGlmFuser::fuse_rows(uint32_t oi) {
     const ValueId term = b.call_kernel(b.add_site(std::move(glm)),
                                        {xs, alpha, beta}, {Type::scalar()})[0];
     b.set_region(at_ta);
-    b.emit(OpKind::TargetAdd, 0, {term}, {}, 0, 0, m_.ops[ta].flags);
+    b.emit(OpKind::TargetAdd, 0, {term}, {}, 0, 0, m_.op(ta).flags);
   }
   // The scratch regions stay, empty: regions made after them may follow.
-  std::vector<uint32_t> with_cat = std::move(m_.regions[at_cat].ops),
-                        with_ta = std::move(m_.regions[at_ta].ops);
-  m_.regions[at_cat].ops.clear();
-  m_.regions[at_ta].ops.clear();
-  splice(m_, op_region_[ta], ta, with_ta);
-  splice(m_, op_region_[oi], oi, with_cat);
+  std::vector<OpId> with_cat = std::move(m_.region(at_cat).ops),
+                    with_ta = std::move(m_.region(at_ta).ops);
+  m_.region(at_cat).ops.clear();
+  m_.region(at_ta).ops.clear();
+  splice(m_, op_region_[ta.v], ta, with_ta);
+  splice(m_, op_region_[oi.v], oi, with_cat);
   return true;
 }
 
@@ -1764,28 +1844,31 @@ int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx) {
   // constant keeps room in the pool (compact_pool's block for the constants
   // that no body reaches) whether read or not: a value that only unreached
   // ops define keeps one element.
-  std::vector<uint8_t> reached(m.ops.size(), 0), live(m.types.size(), 0);
-  std::function<void(uint32_t)> mark = [&](uint32_t r) {
-    for (ir::ValueId a : m.regions[r].args) live[a.v] = 1;
-    for (uint32_t oi : m.regions[r].ops) {
-      const ir::Op& op = m.ops[oi];
-      reached[oi] = 1;
+  std::vector<uint8_t> reached(m.num_ops(), 0), live(m.types.size(), 0);
+  std::function<void(RegionId)> mark = [&](RegionId r) {
+    for (ir::ValueId a : m.region(r).args) live[a.v] = 1;
+    for (OpId oi : m.region(r).ops) {
+      const ir::Op op = m.op(oi);
+      reached[oi.v] = 1;
       for (int k = 0; k < op.n_in; ++k) live[m.in(op, k).v] = 1;
       for (int k = 0; k < op.n_out; ++k) live[m.out(op, k).v] = 1;
-      for (int k = 0; k < op.n_regions; ++k) mark(op.first_region + k);
+      for (int k = 0; k < op.n_regions; ++k) mark(op.region_id(k));
     }
   };
   for (const ir::Function& f : m.functions) {
-    if (f.body != ir::kNone) mark(f.body);
+    if (f.body.valid()) mark(f.body);
     for (ir::ValueId v : f.params) live[v.v] = 1;
     for (ir::ValueId v : f.results) live[v.v] = 1;
   }
-  for (size_t oi = 0; oi < m.ops.size(); ++oi)
-    for (int k = 0; !reached[oi] && k < m.ops[oi].n_out; ++k)
-      if (!live[m.out(m.ops[oi], k).v]) {
-        ir::Type& t = m.types[m.out(m.ops[oi], k).v];
+  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
+    if (reached[oi]) continue;
+    const ir::Op op = m.op(OpId{oi});
+    for (int k = 0; k < op.n_out; ++k)
+      if (!live[m.out(op, k).v]) {
+        ir::Type& t = m.types[m.out(op, k).v];
         t = ir::Type::scalar(t.elem);
       }
+  }
   return n;
 }
 
