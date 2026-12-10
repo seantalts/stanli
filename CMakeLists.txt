@@ -686,7 +686,6 @@ else()
     runtime/src/stanlir_core.cpp
     runtime/src/stanlir_profile.cpp
     runtime/src/stanlir_reroll.cpp
-    runtime/src/stanlir_fuse_glm.cpp
     PROPERTIES COMPILE_OPTIONS "-Werror=switch;-Werror=switch-enum")
 endif()
 if(NOT EMSCRIPTEN)

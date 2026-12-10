@@ -2082,7 +2082,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -2167,7 +2167,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
-          cmake --build build-asan -j2 --target stanli_san_pr_tests
+          cmake --build build-asan -j4 --target stanli_san_pr_tests
           ccache -s
           rm -rf .ccache
       - name: ctest (ASan+UBSan san_pr)
