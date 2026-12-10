@@ -4621,6 +4621,56 @@ void test_loop_record_residual_control() {
   check_bits("residual control", before, p, {{0.3}, {-1.25}, {-10.0}, {kNaN}});
 }
 
+// An int column n[i] - th that is affine in the trip, in the trips where
+// f[i] is 0 (one shape): every n[i] fits in int, but the column's slope
+// (n = {-2e9, 2e9}), or its value at trip 0 (n[2..3] = {0, 2e9}: 2e9 * i -
+// 4e9), does not. The table loop reads such a column from a table.
+void test_loop_record_linear_range() {
+  const auto program = [](const std::vector<double>& f,
+                          const std::vector<double>& n) {
+    const int32_t T = (int32_t)f.size();
+    std::vector<double> d(f.size(), 1.5);
+    d.insert(d.end(), f.begin(), f.end());
+    d.insert(d.end(), n.begin(), n.end());
+    return build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId yv = b.data(Type::vec(T), 0);
+          const ValueId fv = b.data(Type::vec(T, Elem::I32), T);
+          const ValueId nv = b.data(Type::vec(T, Elem::I32), 2 * T);
+          const ValueId u = b.cast(CastOp::ToI32, th);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, T - 1), {b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId g = known_chain(b, b.extract(yv, {i}));
+                const ValueId s = add(b, c[0], mul(b, th, g));
+                return b.if_else(
+                    b.cmp(CmpOp::Ne, b.extract(fv, {i}), i32(b, 0)),
+                    [&] { return std::vector<ValueId>{s}; },
+                    [&] {
+                      const ValueId di =
+                          b.binary(BinaryOp::ISub, b.extract(nv, {i}), u);
+                      return std::vector<ValueId>{
+                          add(b, s, b.cast(CastOp::ToF64, di))};
+                    });
+              });
+          b.target_add(acc[0]);
+        },
+        d);
+  };
+  for (const auto& [f, nv] :
+       {std::pair<std::vector<double>, std::vector<double>>{{0, 0},
+                                                             {-2e9, 2e9}},
+        {{1, 1, 0, 0}, {0, 0, 0, 2e9}}}) {
+    const Prog before = program(f, nv);
+    int n = 0;
+    const Prog p = recorded(before, &n);
+    const std::string tag = "linear range " + std::to_string(f.size());
+    expect_count(tag + ": recorded", n, 1);
+    check_bits(tag, before, p, {{0.3}, {-1.25}, {2.5}});
+  }
+}
+
 // Data-stage work outside loops (index checks on data indices, a gather of
 // data, a call on data) runs once at prep; the parameter's work stays.
 void test_loop_record_top_level() {
@@ -4846,6 +4896,7 @@ int main() {
       {"loop_record_binding", test_loop_record_binding},
       {"loop_record_residual_control", test_loop_record_residual_control},
       {"loop_record_vector_loop", test_loop_record_vector_loop},
+      {"loop_record_linear_range", test_loop_record_linear_range},
       {"loop_record_top_level", test_loop_record_top_level},
       {"loop_record_recurrence", test_loop_record_recurrence},
       {"fuse_run_dots", test_fuse_run_dots},

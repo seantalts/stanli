@@ -21,10 +21,13 @@
 #include <stanli/stanli_jit.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -35,6 +38,25 @@ namespace stanli {
 namespace ir {
 
 inline constexpr uint32_t kNone = UINT32_MAX;
+
+// x as an integer of type T when T holds the same number (for a floating x:
+// a whole, finite number in T's range); nothing otherwise. A wider value
+// is narrowed through this, or .value() where it cannot fail.
+template <typename T, typename F>
+std::optional<T> narrow(F x) {
+  static_assert(std::is_integral_v<T> && std::is_arithmetic_v<F>);
+  if constexpr (std::is_floating_point_v<F>) {
+    // Both ends of T's range are powers of two, exact in F.
+    const F top = std::ldexp(F(1), std::numeric_limits<T>::digits);
+    const F bottom = std::is_signed_v<T> ? -top : F(0);
+    if (!(x >= bottom && x < top) || x != std::trunc(x)) return std::nullopt;
+    return static_cast<T>(x);
+  } else {
+    const T y = static_cast<T>(x);
+    if (static_cast<F>(y) != x || (y < T{}) != (x < F{})) return std::nullopt;
+    return y;
+  }
+}
 
 // Kernel scratch on the tape starts on a multiple of this many doubles
 // (64 bytes).

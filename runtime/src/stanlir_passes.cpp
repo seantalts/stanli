@@ -486,7 +486,7 @@ bool const_all(const Module& m, const FnInfo& I, ValueId v, double x) {
   return true;
 }
 
-bool fits_i32(int64_t x) { return x >= INT_MIN && x <= INT_MAX; }
+bool fits_i32(int64_t x) { return narrow<int32_t>(x).has_value(); }
 
 // An integer value as coef * iv + off, where iv is the index of a For loop
 // with constant bounds [ivlo, ivhi] (iv = kNone: a constant). Every step
@@ -513,11 +513,10 @@ bool for_bounds(const Module& m, const FnInfo& I, const Op& op, int64_t* lo,
       !const_scalar(m, I, m.in(op, 0), &a) ||
       !const_scalar(m, I, m.in(op, 1), &b))
     return false;
-  if (a != std::trunc(a) || b != std::trunc(b) || !fits_i32((int64_t)a) ||
-      !fits_i32((int64_t)b))
-    return false;
-  *lo = (int64_t)a;
-  *hi = (int64_t)b;
+  const auto x = narrow<int32_t>(a), y = narrow<int32_t>(b);
+  if (!x || !y) return false;
+  *lo = *x;
+  *hi = *y;
   return true;
 }
 
@@ -526,8 +525,9 @@ bool affine_of(const Module& m, const FnInfo& I, ValueId v, Affine* out,
   if (depth > 32 || m.type(v).elem != Elem::I32 || len(m, v) != 1) return false;
   double x;
   if (const_scalar(m, I, v, &x)) {
-    if (x != std::trunc(x) || !fits_i32((int64_t)x)) return false;
-    *out = Affine{kNone, 0, (int64_t)x, 0, 0};
+    const auto k = narrow<int32_t>(x);
+    if (!k) return false;
+    *out = Affine{kNone, 0, *k, 0, 0};
     return true;
   }
   const uint32_t d = I.def(v);
@@ -4489,8 +4489,13 @@ class Recorder {
         if (L == 1 && m_.type(type[(size_t)j]).elem == Elem::I32 &&
             es.size() > 1) {
           // Affine in the entry number.
+          // k * b + a runs in int for each entry k: b, a and k * b at the
+          // first and last entries must fit.
           const double slope = (at(es[1]) - x0) / (double)(es[1] - es[0]);
-          bool affine = slope == std::floor(slope) && x0 == std::floor(x0);
+          bool affine = narrow<int32_t>(slope) &&
+                        narrow<int32_t>(x0 - slope * (double)es[0]) &&
+                        narrow<int32_t>(slope * (double)es.front()) &&
+                        narrow<int32_t>(slope * (double)es.back());
           for (int32_t e : es)
             affine = affine && at(e) == x0 + slope * (double)(e - es[0]);
           if (affine) {
@@ -7354,8 +7359,9 @@ int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
       } else {
         return false;
       }
-      if (x != std::trunc(x) || !fits_i32((int64_t)x)) return false;
-      b[k] = (int64_t)x;
+      const auto y = narrow<int32_t>(x);
+      if (!y) return false;
+      b[k] = *y;
     }
     *lo = b[0];
     *hi = b[1];
@@ -7797,17 +7803,17 @@ bool const_read_positions(const Module& m, const FnInfo& I, const Op& op,
   if (!p) return false;
   if (op.law == kGatherRun) {
     const int64_t n = len(m, m.out(op, 0));
-    if (len(m, idx) != 1 || p[0] != std::trunc(p[0]) || p[0] < 0 ||
-        p[0] + (double)n > (double)t.size())
+    const auto at = narrow<int64_t>(p[0]);
+    if (len(m, idx) != 1 || !at || *at < 0 || *at + n > (int64_t)t.size())
       return false;
-    for (int64_t k = 0; k < n; ++k) pos->insert((int64_t)p[0] + k);
+    for (int64_t k = 0; k < n; ++k) pos->insert(*at + k);
     return true;
   }
   if (op.law != 0) return false;
   for (int64_t k = 0; k < len(m, idx); ++k) {
-    if (p[k] != std::trunc(p[k]) || p[k] < 0 || p[k] >= (double)t.size())
-      return false;
-    pos->insert((int64_t)p[k]);
+    const auto at = narrow<int64_t>(p[k]);
+    if (!at || *at < 0 || *at >= (int64_t)t.size()) return false;
+    pos->insert(*at);
   }
   return true;
 }
@@ -8069,8 +8075,9 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
     vector<int32_t> at((size_t)ny);
     bool ok = true;
     for (int64_t k = 0; ok && k < ny; ++k) {
-      ok = p[k] == std::trunc(p[k]) && p[k] >= 0 && p[k] < (double)size;
-      if (ok) at[(size_t)k] = (int32_t)p[k];
+      const auto j = narrow<int32_t>(p[k]);
+      ok = j && *j >= 0 && *j < size;
+      if (ok) at[(size_t)k] = *j;
     }
     KernelSite s;
     if (!ok ||
