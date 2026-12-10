@@ -816,6 +816,100 @@ std::vector<DD> licm_active_truth(const Prog& p, double th, double sg) {
           dd_div(dd_div(ds, sg), sg)};
 }
 
+// An active invariant w = th * c of `size` elements in a loop of `trips`
+// trips (a For, or a While whose before region holds w), each trip adding
+// w[i % size] * w[i % size]; `nested` puts the loop in a For of 2 trips.
+Prog fold_program(bool is_while, bool nested, int trips, int size,
+                  ValueId* w) {
+  return build([=](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId cv = b.constant_vec(std::vector<double>((size_t)size, 1.5));
+    const auto term = [&](ValueId i, ValueId acc) {
+      *w = mul(b, th, cv);
+      const ValueId x =
+          b.extract(*w, {b.binary(BinaryOp::IMod, i, i32(b, size))});
+      return add(b, acc, mul(b, x, x));
+    };
+    const auto loop = [&](ValueId acc) {
+      if (!is_while)
+        return b.for_loop(i32(b, 0), i32(b, trips - 1), {acc},
+                          [&](ValueId i, const std::vector<ValueId>& c) {
+                            return std::vector<ValueId>{term(i, c[0])};
+                          })[0];
+      return b.while_loop(
+          {i32(b, 0), acc},
+          [&](const std::vector<ValueId>& c) {
+            return std::make_pair(
+                b.cmp(CmpOp::Lt, c[0], i32(b, trips)),
+                std::vector<ValueId>{c[0], term(c[0], c[1])});
+          },
+          [&](const std::vector<ValueId>& c) {
+            return std::vector<ValueId>{b.binary(BinaryOp::IAdd, c[0], i32(b, 1)),
+                                        c[1]};
+          })[1];
+    };
+    ValueId r = b.constant(0.0);
+    if (nested)
+      r = b.for_loop(i32(b, 0), i32(b, 1), {r},
+                     [&](ValueId, const std::vector<ValueId>& c) {
+                       return std::vector<ValueId>{loop(c[0])};
+                     })[0];
+    else
+      r = loop(r);
+    b.target_add(r);
+  });
+}
+
+// LICM moves an active value out of a loop only where the reverse AD folds
+// the sum of its adjoints over the loop's trips compensated: both passes
+// ask one predicate.
+void test_licm_fold_agree() {
+  struct Case {
+    bool is_while, nested;
+    int trips, size;
+  };
+  for (const Case& k : {Case{false, false, 300, 1}, Case{false, false, 300, 5},
+                        Case{false, false, 1300, 5}, Case{false, true, 300, 5},
+                        Case{true, false, 300, 5}, Case{true, true, 300, 5},
+                        Case{true, true, 300, 1}}) {
+    ValueId w;
+    Prog p = fold_program(k.is_while, k.nested, k.trips, k.size, &w);
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default));
+    const auto c = compile(p);
+    const Function& bwd = c->m->functions[c->ad.bwd_fn];
+    const uint32_t cell = c->m->functions[p.fn].val_to_adj_cell.size() > w.v
+                              ? bwd.val_to_adj_cell[w.v]
+                              : kNone;
+    int folded = 0;
+    for (const ir::Op& op : c->m->ops)
+      if ((op.flags & kCompensated) && op.n_in > 0 && cell != kNone &&
+          bwd.val_to_adj_cell[c->m->in(op, 0).v] == cell)
+        ++folded;
+    // Whether w is still defined in the innermost loop.
+    bool kept = false;
+    std::function<void(uint32_t, bool)> walk = [&](uint32_t r, bool inner) {
+      for (uint32_t oi : p.m.regions[r].ops) {
+        const ir::Op& op = p.m.ops[oi];
+        for (int j = 0; j < op.n_out; ++j)
+          kept = kept || (inner && p.m.out(op, j) == w);
+        const bool loop = op.kind == OpKind::For || op.kind == OpKind::While;
+        for (int q = 0; q < op.n_regions; ++q)
+          walk(op.first_region + (uint32_t)q,
+               loop && (!k.nested || r != p.m.functions[p.fn].body));
+      }
+    };
+    walk(p.m.functions[p.fn].body, false);
+    const std::string tag = std::string(k.is_while ? "while" : "for") +
+                            (k.nested ? " nested " : " ") +
+                            std::to_string(k.trips) + "x" +
+                            std::to_string(k.size);
+    std::printf("licm/fold %s: hoisted %d, compensated %d\n", tag.c_str(),
+                !kept, folded);
+    expect_true("licm/fold " + tag + ": hoisted only where folded",
+                kept || folded > 0);
+  }
+}
+
 void test_licm_active_values() {
   const int trips = 400;
   const Prog before = licm_active_program(trips);
@@ -4621,6 +4715,182 @@ void test_loop_record_residual_control() {
   check_bits("residual control", before, p, {{0.3}, {-1.25}, {-10.0}, {kNaN}});
 }
 
+// A While on th that is copied whole into a table loop, with an If on th in
+// its body whose arms hold constants: the recorder shares each constant
+// that it copies, appending one Const op per constant while it walks the
+// copy. The op list is made full at each of the first 300 ops that the
+// recorder adds, so that one run grows it in the middle of that walk.
+void test_loop_record_growth() {
+  std::vector<double> y{1.5, 0.0, 2.25, 0.0, 3.0, 0.5};
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId yv = b.data(Type::vec(6), 0);
+        const auto acc = b.for_loop(
+            i32(b, 0), i32(b, 5), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId yi = b.extract(yv, {i});
+              const ValueId g = known_chain(
+                  b, b.unary(UnaryOp::Lgamma, add(b, yi, b.constant(1.0))));
+              const ValueId s = b.while_loop(
+                  {th},
+                  [&](const std::vector<ValueId>& w) {
+                    return std::make_pair(b.cmp(CmpOp::Lt, w[0], yi), w);
+                  },
+                  [&](const std::vector<ValueId>& w) {
+                    const ValueId big = b.cmp(CmpOp::Gt, w[0], th);
+                    return b.if_else(
+                        big,
+                        [&] {
+                          return std::vector<ValueId>{
+                              add(b, w[0], b.constant(1.0))};
+                        },
+                        [&] {
+                          return std::vector<ValueId>{
+                              add(b, w[0], b.constant(2.0))};
+                        });
+                  })[0];
+              return std::vector<ValueId>{add(b, add(b, c[0], mul(b, th, g)), s)};
+            });
+        b.target_add(acc[0]);
+      },
+      y);
+  for (size_t extra = 1; extra <= 300; ++extra) {
+    Prog p = before;
+    p.m.ops.shrink_to_fit();
+    p.m.ops.reserve(p.m.ops.size() + extra);
+    const int n = pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, nullptr);
+    if (extra > 1) continue;
+    expect_count("growth: recorded", n, 1);
+    expect_true("growth: while kept", count(p, OpKind::While) > 0);
+    check_bits("growth", before, p, {{0.3}, {-1.25}, {kNaN}});
+  }
+}
+
+// An int column n[i] - th that is affine in the trip, in the trips where
+// f[i] is 0 (one shape): every n[i] fits in int, but the column's slope
+// (n = {-2e9, 2e9}), or its value at trip 0 (n[2..3] = {0, 2e9}: 2e9 * i -
+// 4e9), does not. The table loop reads such a column from a table.
+void test_loop_record_linear_range() {
+  const auto program = [](const std::vector<double>& f,
+                          const std::vector<double>& n) {
+    const int32_t T = (int32_t)f.size();
+    std::vector<double> d(f.size(), 1.5);
+    d.insert(d.end(), f.begin(), f.end());
+    d.insert(d.end(), n.begin(), n.end());
+    return build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId yv = b.data(Type::vec(T), 0);
+          const ValueId fv = b.data(Type::vec(T, Elem::I32), T);
+          const ValueId nv = b.data(Type::vec(T, Elem::I32), 2 * T);
+          const ValueId u = b.cast(CastOp::ToI32, th);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, T - 1), {b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId g = known_chain(b, b.extract(yv, {i}));
+                const ValueId s = add(b, c[0], mul(b, th, g));
+                return b.if_else(
+                    b.cmp(CmpOp::Ne, b.extract(fv, {i}), i32(b, 0)),
+                    [&] { return std::vector<ValueId>{s}; },
+                    [&] {
+                      const ValueId di =
+                          b.binary(BinaryOp::ISub, b.extract(nv, {i}), u);
+                      return std::vector<ValueId>{
+                          add(b, s, b.cast(CastOp::ToF64, di))};
+                    });
+              });
+          b.target_add(acc[0]);
+        },
+        d);
+  };
+  for (const auto& [f, nv] :
+       {std::pair<std::vector<double>, std::vector<double>>{{0, 0},
+                                                             {-2e9, 2e9}},
+        {{1, 1, 0, 0}, {0, 0, 0, 2e9}}}) {
+    const Prog before = program(f, nv);
+    int n = 0;
+    const Prog p = recorded(before, &n);
+    const std::string tag = "linear range " + std::to_string(f.size());
+    expect_count(tag + ": recorded", n, 1);
+    check_bits(tag, before, p, {{0.3}, {-1.25}, {2.5}});
+  }
+}
+
+// The recorder's visit budget (max_evals) covers every trip that it walks
+// or runs: a loop of 10^6 trips costs more than a budget of 10^4.
+//  - for (i in 0:2) { s = th; for (j in 0:999999) {}; acc += th * g(y[i]) + s }:
+//    the inner loop's trips do nothing, but the walk visits each.
+//  - if (th > 0) { s = sum of k over a For or While of 10^6 trips }: data
+//    alone decide the loop, in an arm that may not run.
+void test_loop_record_budget() {
+  LoopTableOptions topt;
+  topt.max_evals = 10000;
+  constexpr int32_t kTrips = 1000000;
+  const std::vector<double> y{1.5, 0.5, 2.25};
+  const Prog empty = build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId yv = b.data(Type::vec(3), 0);
+        const auto acc = b.for_loop(
+            i32(b, 0), i32(b, 2), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId g = known_chain(b, b.extract(yv, {i}));
+              const ValueId s = b.for_loop(
+                  i32(b, 0), i32(b, kTrips - 1), {th},
+                  [&](ValueId, const std::vector<ValueId>& d) { return d; })[0];
+              return std::vector<ValueId>{
+                  add(b, add(b, c[0], mul(b, th, g)), s)};
+            });
+        b.target_add(acc[0]);
+      },
+      y);
+  int n = 0;
+  const Prog pe = recorded(empty, &n, topt);
+  expect_count("budget: empty inner loop not recorded", n, 0);
+  check_bits("budget: empty inner loop", empty, pe, {{0.3}});
+
+  for (const bool is_while : {false, true}) {
+    const Prog arm = build([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId pos = b.cmp(CmpOp::Gt, th, b.constant(0.0));
+      const std::vector<ValueId> s = b.if_else(
+          pos,
+          [&] {
+            if (!is_while)
+              return b.for_loop(i32(b, 0), i32(b, kTrips - 1),
+                                {b.constant(0.0)},
+                                [&](ValueId k, const std::vector<ValueId>& c) {
+                                  return std::vector<ValueId>{
+                                      add(b, c[0], b.cast(CastOp::ToF64, k))};
+                                });
+            return b.while_loop(
+                {i32(b, 0), b.constant(0.0)},
+                [&](const std::vector<ValueId>& c) {
+                  return std::make_pair(b.cmp(CmpOp::Lt, c[0], i32(b, kTrips)),
+                                        c);
+                },
+                [&](const std::vector<ValueId>& c) {
+                  return std::vector<ValueId>{
+                      b.binary(BinaryOp::IAdd, c[0], i32(b, 1)),
+                      add(b, c[1], b.cast(CastOp::ToF64, c[0]))};
+                });
+          },
+          [&] {
+            return is_while ? std::vector<ValueId>{i32(b, 0), b.constant(0.0)}
+                            : std::vector<ValueId>{b.constant(0.0)};
+          });
+      b.target_add(mul(b, th, s[is_while ? 1 : 0]));
+    });
+    const std::string tag =
+        std::string("budget: ") + (is_while ? "While" : "For") + " in an arm";
+    const Prog pa = recorded(arm, &n, topt);
+    expect_true(tag + " not run at prep",
+                count(pa, is_while ? OpKind::While : OpKind::For) == 1);
+    check_bits(tag, arm, pa, {{0.3}, {-0.3}});
+  }
+}
+
 // Data-stage work outside loops (index checks on data indices, a gather of
 // data, a call on data) runs once at prep; the parameter's work stays.
 void test_loop_record_top_level() {
@@ -4800,6 +5070,7 @@ int main() {
       {"const_fold_data_only_in_loops", test_const_fold_data_only_in_loops},
       {"licm_for_and_while", test_licm_for_and_while},
       {"licm_active_values", test_licm_active_values},
+      {"licm_fold_agree", test_licm_fold_agree},
       {"cse_nested_scopes_and_pr755", test_cse_nested_scopes_and_pr755},
       {"eigen_share_flat_and_nested", test_eigen_share_flat_and_nested},
       {"target_sums_split_and_scale", test_target_sums_split_and_scale},
@@ -4846,6 +5117,9 @@ int main() {
       {"loop_record_binding", test_loop_record_binding},
       {"loop_record_residual_control", test_loop_record_residual_control},
       {"loop_record_vector_loop", test_loop_record_vector_loop},
+      {"loop_record_growth", test_loop_record_growth},
+      {"loop_record_budget", test_loop_record_budget},
+      {"loop_record_linear_range", test_loop_record_linear_range},
       {"loop_record_top_level", test_loop_record_top_level},
       {"loop_record_recurrence", test_loop_record_recurrence},
       {"fuse_run_dots", test_fuse_run_dots},

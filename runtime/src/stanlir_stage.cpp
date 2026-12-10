@@ -16,8 +16,8 @@ StageMap::StageMap(const Module& m, uint32_t fn_idx)
     : m_(m),
       kind_(m.types.size(), Stage::Build),
       loops_(m.types.size(), 0),
-      loop_at_(m.types.size(), kNone),
-      owner_(65, kNone) {
+      loop_at_(m.types.size(), kNone) {
+  owner_.fill(kNone);
   for (ValueId p : m.functions[fn_idx].params) kind_[p.v] = Stage::Gradient;
   walk(m.functions[fn_idx].body, 0);
 }
@@ -83,6 +83,13 @@ void StageMap::op(uint32_t oi, uint16_t depth) {
       return;
     case OpKind::Yield:
       return;
+    case OpKind::Rng:
+      // A draw differs on every call and on every trip of the loops around
+      // it.
+      for (int j = 0; j < o.n_out; ++j)
+        set(m_.out(o, j), Stage::Gradient,
+            depth ? LoopLevel(depth - 1).through() : 0);
+      break;
     case OpKind::If: {
       for (int k = 0; k < o.n_regions; ++k)
         walk(o.first_region + (uint32_t)k, depth);
@@ -98,9 +105,11 @@ void StageMap::op(uint32_t oi, uint16_t depth) {
     }
     case OpKind::For:
     case OpKind::While: {
-      // This loop's trips: bit `depth`; the loop at depth + 1.
-      const uint64_t bit = depth < 64 ? uint64_t{1} << depth : 0;
-      owner_[depth] = oi;
+      // This loop's trips: its level's bit; the loop at depth + 1.
+      const LoopLevel level(depth);
+      const uint64_t bit = level.bit();
+      const uint32_t owner = owner_[level.index()];
+      owner_[level.index()] = oi;
       const bool outer_changed = changed_;
       bool any = false;
       const bool is_for = o.kind == OpKind::For;
@@ -163,6 +172,7 @@ void StageMap::op(uint32_t oi, uint16_t depth) {
           join(out, m_.in(yb, 0), bit);
         }
       }
+      owner_[level.index()] = owner;
       return;
     }
     default:

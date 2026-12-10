@@ -140,10 +140,13 @@ void set_outs(Module& m, uint32_t oi, const vector<ValueId>& outs) {
   op.n_out = (uint16_t)outs.size();
 }
 
-// A Const op that defines `y` (an existing value) from x[0, size(y)).
+// A Const op that defines `y` (an existing value) from x[0, size(y)). x
+// may point into the pool, which the insertion may move: it is copied
+// first.
 uint32_t const_op_for(Module& m, ValueId y, const double* x) {
   const uint32_t at = (uint32_t)m.pool.size();
-  m.pool.insert(m.pool.end(), x, x + m.type(y).size());
+  const vector<double> v(x, x + m.type(y).size());
+  m.pool.insert(m.pool.end(), v.begin(), v.end());
   return add_op(m, OpKind::Const, 0, {}, {y}, at);
 }
 
@@ -178,8 +181,8 @@ void walk_region(const Module& m, uint32_t r, F&& f) {
   for (uint32_t oi : m.regions[r].ops) {
     f(oi, r);
     const Op& op = m.ops[oi];
-    for (int k = 0; k < op.n_regions; ++k)
-      walk_region(m, op.first_region + (uint32_t)k, f);
+    const uint32_t first = op.first_region, n = op.n_regions;
+    for (uint32_t k = 0; k < n; ++k) walk_region(m, first + k, f);
   }
 }
 
@@ -486,7 +489,7 @@ bool const_all(const Module& m, const FnInfo& I, ValueId v, double x) {
   return true;
 }
 
-bool fits_i32(int64_t x) { return x >= INT_MIN && x <= INT_MAX; }
+bool fits_i32(int64_t x) { return narrow<int32_t>(x).has_value(); }
 
 // An integer value as coef * iv + off, where iv is the index of a For loop
 // with constant bounds [ivlo, ivhi] (iv = kNone: a constant). Every step
@@ -513,11 +516,10 @@ bool for_bounds(const Module& m, const FnInfo& I, const Op& op, int64_t* lo,
       !const_scalar(m, I, m.in(op, 0), &a) ||
       !const_scalar(m, I, m.in(op, 1), &b))
     return false;
-  if (a != std::trunc(a) || b != std::trunc(b) || !fits_i32((int64_t)a) ||
-      !fits_i32((int64_t)b))
-    return false;
-  *lo = (int64_t)a;
-  *hi = (int64_t)b;
+  const auto x = narrow<int32_t>(a), y = narrow<int32_t>(b);
+  if (!x || !y) return false;
+  *lo = *x;
+  *hi = *y;
   return true;
 }
 
@@ -526,8 +528,9 @@ bool affine_of(const Module& m, const FnInfo& I, ValueId v, Affine* out,
   if (depth > 32 || m.type(v).elem != Elem::I32 || len(m, v) != 1) return false;
   double x;
   if (const_scalar(m, I, v, &x)) {
-    if (x != std::trunc(x) || !fits_i32((int64_t)x)) return false;
-    *out = Affine{kNone, 0, (int64_t)x, 0, 0};
+    const auto k = narrow<int32_t>(x);
+    if (!k) return false;
+    *out = Affine{kNone, 0, *k, 0, 0};
     return true;
   }
   const uint32_t d = I.def(v);
@@ -1114,6 +1117,50 @@ class FoldEvaluator {
     f.exception = nullptr;
     return false;
   }
+  // Runs op `oi` as run_one does, a loop or an If op by op, each op run
+  // taking one from *budget; false when an op throws or *budget runs out.
+  bool run_counted(uint32_t oi, int64_t* budget) {
+    if (--*budget < 0) return false;
+    const Op o = m_.ops[oi];
+    if (!is_control(o.kind)) return run_one(oi);
+    // Runs region r with its arguments set to `in`; `in` becomes the values
+    // that its Yield passes on.
+    const auto region = [&](uint32_t r, vector<vector<double>>& in) {
+      for (size_t k = 0; k < in.size(); ++k)
+        set(m_.regions[r].args[k], in[k].data());
+      for (uint32_t x : m_.regions[r].ops)
+        if (m_.ops[x].kind != OpKind::Yield && !run_counted(x, budget))
+          return false;
+      const Op y = *yield_of(m_, m_.regions[r]);
+      in.clear();
+      for (int j = 0; j < y.n_in; ++j) in.push_back(copy(m_.in(y, j)));
+      return true;
+    };
+    vector<vector<double>> cur;
+    const int first = o.kind == OpKind::For ? 2 : o.kind == OpKind::If ? 1 : 0;
+    for (int j = first; j < o.n_in; ++j) cur.push_back(copy(m_.in(o, j)));
+    if (o.kind == OpKind::If) {
+      cur.clear();
+      if (!region(o.first_region + (*value(m_.in(o, 0)) != 0.0 ? 0 : 1), cur))
+        return false;
+    } else if (o.kind == OpKind::For) {
+      const double lo = *value(m_.in(o, 0)), hi = *value(m_.in(o, 1));
+      for (double t = lo; t <= hi; t += 1.0) {
+        cur.insert(cur.begin(), vector<double>{t});
+        if (!region(o.first_region, cur) || --*budget < 0) return false;
+      }
+    } else {
+      for (;;) {
+        if (!region(o.first_region, cur)) return false;
+        const bool go = cur[0][0] != 0.0;
+        cur.erase(cur.begin());
+        if (!go) break;
+        if (!region(o.first_region + 1, cur) || --*budget < 0) return false;
+      }
+    }
+    for (int j = 0; j < o.n_out; ++j) set(m_.out(o, j), cur[(size_t)j].data());
+    return true;
+  }
   // Overwrites the value of `v`.
   void set(ValueId v, const double* x) {
     std::copy(x, x + m_.types[v.v].size(), const_cast<double*>(value(v)));
@@ -1122,6 +1169,9 @@ class FoldEvaluator {
     if (!used_[v.v])
       throw std::logic_error("StanLIR: fold value outside the evaluated ops");
     return runner_->frame().vals + m_.val_offset[v.v];
+  }
+  vector<double> copy(ValueId v) const {
+    return vector<double>(value(v), value(v) + m_.types[v.v].size());
   }
 
  private:
@@ -1341,21 +1391,22 @@ class Licm {
       : m_(m), I_(analyze(m, fn_idx)), mode_(opt.fp_mode), fn_(fn_idx) {}
 
   int run() {
-    region(m_.functions[fn_].body);
+    region(m_.functions[fn_].body, false);
     return hoisted_;
   }
 
  private:
-  void region(uint32_t r) {
+  // `in_loop`: region r is inside a loop.
+  void region(uint32_t r, bool in_loop) {
     const vector<uint32_t> ops = m_.regions[r].ops;
     vector<uint32_t> out;
     for (uint32_t oi : ops) {
       const Op op = m_.ops[oi];
       for (int k = 0; k < op.n_regions; ++k)
-        region(op.first_region + (uint32_t)k);
+        region(op.first_region + (uint32_t)k, in_loop || is_loop(op.kind));
       if (is_loop(op.kind) &&
           !(op.kind == OpKind::For && (op.law & kForReverse))) {
-        const vector<uint32_t> up = hoist(oi);
+        const vector<uint32_t> up = hoist(oi, in_loop);
         out.insert(out.end(), up.begin(), up.end());
       }
       out.push_back(oi);
@@ -1363,8 +1414,9 @@ class Licm {
     m_.regions[r].ops = std::move(out);
   }
 
-  // Hoists what it can out of loop `li`; returns the hoisted ops in order.
-  vector<uint32_t> hoist(uint32_t li) {
+  // Hoists what it can out of loop `li` (inside a loop when `in_loop`);
+  // returns the hoisted ops in order.
+  vector<uint32_t> hoist(uint32_t li, bool in_loop) {
     const Op loop = m_.ops[li];
     std::unordered_set<uint32_t> inside;
     for (int k = 0; k < loop.n_regions; ++k)
@@ -1375,31 +1427,38 @@ class Licm {
           for (int j = 0; j < x.n_out; ++j) inside.insert(m_.out(x, j).v);
         }
       });
-    bool runs_once = false, folds = true;
+    // An active value leaves only a For that runs, whose trips' adjoints
+    // the reverse AD folds compensated (folds_compensated; it folds no
+    // While's). Otherwise the hoisted value's adjoint would be a plain sum
+    // of the trips' adjoints, measured beyond the default tier from about
+    // 100 trips (test_stanlir_passes, licm_active_trips_*), where the
+    // loop's per-trip products are not.
+    bool runs_once = false;
+    std::optional<int64_t> trips;
     if (loop.kind == OpKind::For) {
       int64_t lo, hi;
       runs_once = for_bounds(m_, I_, loop, &lo, &hi) && lo <= hi;
-      // An active value leaves only a loop whose trips' adjoints the
-      // reverse AD folds compensated (at least kFoldMinTerms trips; a While
-      // has an unknown count, which folds). Below that, the hoisted value's
-      // adjoint would be a plain sum of the trips' adjoints, measured
-      // beyond the default tier from about 100 trips (test_stanlir_passes,
-      // licm_active_trips_*), where the loop's per-trip products are not.
-      folds = runs_once && hi - lo + 1 >= kFoldMinTerms;
+      if (runs_once) trips = hi - lo + 1;
     }
+    const auto may_leave = [&](ValueId v) {
+      return !I_.act(v) || mode_ == FpMode::Fast ||
+             (trips && folds_compensated(m_.functions[fn_].role, *trips,
+                                         len(m_, v), in_loop));
+    };
     vector<uint32_t> up;
     for (int k = 0; k < loop.n_regions; ++k) {
       const uint32_t r = loop.first_region + (uint32_t)k;
       // A While's before region runs at least once; its after region and
       // a For body with unknown or empty bounds may not run.
       const bool first_runs = loop.kind == OpKind::While ? k == 0 : runs_once;
-      const bool active_out = loop.kind == OpKind::While ? k == 0 : folds;
       bool barrier = !first_runs;
       vector<uint32_t> keep;
       for (uint32_t oi : m_.regions[r].ops) {
         const Op& op = m_.ops[oi];
-        if (op.kind != OpKind::Yield &&
-            can_hoist(op, inside, barrier, active_out)) {
+        bool leaves = op.kind != OpKind::Yield;
+        for (int j = 0; leaves && j < op.n_out; ++j)
+          leaves = may_leave(m_.out(op, j));
+        if (leaves && can_hoist(op, inside, barrier)) {
           up.push_back(oi);
           for (int j = 0; j < op.n_out; ++j) inside.erase(m_.out(op, j).v);
           ++hoisted_;
@@ -1460,12 +1519,8 @@ class Licm {
   // multiply a zero adjoint by its partial, which is NaN when the partial
   // is infinite (log at 0), where the loop leaves the gradient alone. Fast
   // keeps its regrouping rules.
-  bool active_may_leave(ValueId v, bool runs) const {
-    return !I_.act(v) || mode_ == FpMode::Fast || runs;
-  }
-
   bool can_hoist(const Op& op, const std::unordered_set<uint32_t>& inside,
-                 bool barrier, bool runs) const {
+                 bool barrier) const {
     bool throws = (op.flags & kMayThrow) != 0;
     if (op.kind == OpKind::CheckIndex) {
       throws = true;
@@ -1488,8 +1543,6 @@ class Licm {
         static_read = const_data(m_, I_, m_.in(op, k)) != nullptr;
       if (static_read) return false;
     }
-    for (int j = 0; j < op.n_out; ++j)
-      if (!active_may_leave(m_.out(op, j), runs)) return false;
     for (ValueId v : all_reads(m_, op))
       if (inside.count(v.v)) return false;
     return true;
@@ -3695,7 +3748,7 @@ class Recorder {
         }
         break;
       case OpKind::While:
-        if (known_whole(oi) && ev_->run_one(oi)) {
+        if (known_whole(oi) && ev_->run_counted(oi, &budget_)) {
           for (int j = 0; j < o.n_out; ++j) fold(m_.out(o, j));
           return;
         }
@@ -3884,7 +3937,7 @@ class Recorder {
       block_ = -1;
       arm_ = -1;
       const bool ok = op(nest, 0) && results();
-      budget_ -= visits_;
+      budget_ = limit_ - visits_;
       if (fail_ == Fail::Stop || budget_ <= 0) return false;
       // Whether an op is known does not depend on the cut: a cut at or
       // below the shallowest op that the parameters reach records it
@@ -4237,7 +4290,10 @@ class Recorder {
   // A control op that data decide whole: its work moves to prep, and its
   // ops count toward what the loop ran, inner loops for one trip.
   bool run_known(uint32_t oi) {
-    if (!ev_->run_one(oi)) return fail(Fail::Stop);
+    int64_t left = limit_ - visits_;
+    const bool ran = ev_->run_counted(oi, &left);
+    limit_ = visits_ + left;
+    if (!ran) return fail(Fail::Stop);
     ++resolved_;
     const Op& w = m_.ops[oi];
     double lo = 0, hi = 0;
@@ -4280,6 +4336,8 @@ class Recorder {
       if (depth == 0 && t > lo + 1 &&
           (!resolved_ || 2 * recorded_ > visits_ + whole_ops_))
         return fail(Fail::Stop);
+      // Each trip costs a visit, one with an empty body too.
+      if (visits_ > --limit_) return fail(Fail::Stop);
       if (!bind_all(body.args.data() + 1, k, cur)) return false;
       ev_->set(body.args[0], &t);
       set_known(body.args[0]);
@@ -4489,8 +4547,13 @@ class Recorder {
         if (L == 1 && m_.type(type[(size_t)j]).elem == Elem::I32 &&
             es.size() > 1) {
           // Affine in the entry number.
+          // k * b + a runs in int for each entry k: b, a and k * b at the
+          // first and last entries must fit.
           const double slope = (at(es[1]) - x0) / (double)(es[1] - es[0]);
-          bool affine = slope == std::floor(slope) && x0 == std::floor(x0);
+          bool affine = narrow<int32_t>(slope) &&
+                        narrow<int32_t>(x0 - slope * (double)es[0]) &&
+                        narrow<int32_t>(slope * (double)es.front()) &&
+                        narrow<int32_t>(slope * (double)es.back());
           for (int32_t e : es)
             affine = affine && at(e) == x0 + slope * (double)(e - es[0]);
           if (affine) {
@@ -4705,7 +4768,7 @@ class Recorder {
                   walk_region(
                       m_, m_.ops[no].first_region + (uint32_t)r,
                       [&](uint32_t c, uint32_t) {
-                        const Op& co = m_.ops[c];
+                        const Op co = m_.ops[c];
                         if (co.kind != OpKind::Const) return;
                         const ValueId y = m_.out(co, 0);
                         auto it = cloned_.find(type_key(m_.type(y), co.aux));
@@ -6334,7 +6397,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
         return c.second;
       };
       std::unordered_map<uint32_t, ValueId> lv, wide;
-      ValueId repeat, zeros;
       // A value that every chain reads: a scalar, or one of trip lanes
       // repeated C times (an active scalar that an elementwise op reads, as
       // a Gather of it per lane in Default mode, as above).
@@ -6349,26 +6411,11 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
             *w = u;
             return true;
           }
-          ValueId& g = wide[u.v];
-          if (!g.valid()) {
-            if (!zeros.valid()) zeros = index_const(vector<double>((size_t)n));
-            g = add_value(m, ltype(m.type(u).elem, m.type(u).flags));
-            emitted.push_back(add_op(m, OpKind::Gather, 0, {u, zeros}, {g}));
-          }
-          *w = g;
-          return true;
+        } else if (len(m, u) != trip) {
+          return false;
         }
-        if (len(m, u) != trip) return false;
         ValueId& g = wide[u.v];
-        if (!g.valid()) {
-          if (!repeat.valid()) {
-            vector<double> r((size_t)n);
-            for (int64_t e = 0; e < n; ++e) r[(size_t)e] = (double)(e / il.c);
-            repeat = index_const(r);
-          }
-          g = add_value(m, ltype(m.type(u).elem, m.type(u).flags));
-          emitted.push_back(add_op(m, OpKind::Gather, 0, {u, repeat}, {g}));
-        }
+        if (!g.valid()) g = re.spread(u, il.c, true);
         *w = g;
         return true;
       };
@@ -7354,8 +7401,9 @@ int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
       } else {
         return false;
       }
-      if (x != std::trunc(x) || !fits_i32((int64_t)x)) return false;
-      b[k] = (int64_t)x;
+      const auto y = narrow<int32_t>(x);
+      if (!y) return false;
+      b[k] = *y;
     }
     *lo = b[0];
     *hi = b[1];
@@ -7797,17 +7845,17 @@ bool const_read_positions(const Module& m, const FnInfo& I, const Op& op,
   if (!p) return false;
   if (op.law == kGatherRun) {
     const int64_t n = len(m, m.out(op, 0));
-    if (len(m, idx) != 1 || p[0] != std::trunc(p[0]) || p[0] < 0 ||
-        p[0] + (double)n > (double)t.size())
+    const auto at = narrow<int64_t>(p[0]);
+    if (len(m, idx) != 1 || !at || *at < 0 || *at + n > (int64_t)t.size())
       return false;
-    for (int64_t k = 0; k < n; ++k) pos->insert((int64_t)p[0] + k);
+    for (int64_t k = 0; k < n; ++k) pos->insert(*at + k);
     return true;
   }
   if (op.law != 0) return false;
   for (int64_t k = 0; k < len(m, idx); ++k) {
-    if (p[k] != std::trunc(p[k]) || p[k] < 0 || p[k] >= (double)t.size())
-      return false;
-    pos->insert((int64_t)p[k]);
+    const auto at = narrow<int64_t>(p[k]);
+    if (!at || *at < 0 || *at >= (int64_t)t.size()) return false;
+    pos->insert(*at);
   }
   return true;
 }
@@ -8069,8 +8117,9 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
     vector<int32_t> at((size_t)ny);
     bool ok = true;
     for (int64_t k = 0; ok && k < ny; ++k) {
-      ok = p[k] == std::trunc(p[k]) && p[k] >= 0 && p[k] < (double)size;
-      if (ok) at[(size_t)k] = (int32_t)p[k];
+      const auto j = narrow<int32_t>(p[k]);
+      ok = j && *j >= 0 && *j < size;
+      if (ok) at[(size_t)k] = *j;
     }
     KernelSite s;
     if (!ok ||

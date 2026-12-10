@@ -279,6 +279,16 @@ void test_vector_argument() {
                kernel_calls(p, OP_NORMAL_LPDF, &elements), 1);
   expect_count("vector argument elements", (int)elements, n * len);
   expect_count("vector argument row sums", kernel_calls(p, OP_SUM_ROWS), 1);
+  // y and the lanes' locations spread over the rows: Gathers at constant
+  // indices in range, which cannot throw.
+  int gathers = 0, throwing = 0;
+  for (uint32_t oi : p.m.regions[p.m.functions[p.fn].body].ops) {
+    const ir::Op& op = p.m.ops[oi];
+    gathers += op.kind == OpKind::Gather;
+    throwing += op.kind == OpKind::Gather && (op.flags & kMayThrow);
+  }
+  expect_true("vector argument spreads", gathers > 0);
+  expect_count("vector argument spreads that may throw", throwing, 0);
   check_parity("vector argument", before, p,
                {point(n, 0.5, 0.0), point(n, 1.5, 1.0)}, 1e-13, 1e-13);
 }
