@@ -2543,7 +2543,12 @@ int main() {
 
   // A target-only loop whose body does not read its iterator adds the same
   // density on every trip. The program adds the ten trips, as Stan does, so
-  // the references add one term per trip in loop order. The legacy engine
+  // the lp references add one term per trip in loop order. The gradient may
+  // take the loop-invariant parts out of the loop (LICM of active values),
+  // which sums the trips' adjoints before the partial: it must be at least
+  // as close to the true value as Stan Math's per-trip sum. The true values,
+  // d/dx = 10 * -x and 10 * (-4 x + 0.25) at x = 0.4, round to -4 and -13.5
+  // and lie within half an ULP of them. The legacy engine
   // multiplied one density by the trip count; its graph checks were removed
   // with it.
   {
@@ -2569,7 +2574,8 @@ int main() {
       reference += stan::math::normal_lpdf<true>(x, 0.0, 1.0);
     reference.grad();
     expect_eq("invariant loop lp", lp, reference.val());
-    expect_eq("invariant loop grad", grad, x.adj());
+    check(std::fabs(grad - (-4.0)) <= std::fabs(x.adj() - (-4.0)),
+          "invariant loop grad as close to the true value");
     stan::math::recover_memory();
 
     Executor local_ex(std::move(local_terms.program));
@@ -2585,7 +2591,8 @@ int main() {
     }
     reference.grad();
     expect_eq("invariant local terms lp", local_lp, reference.val());
-    expect_eq("invariant local terms grad", grad, x.adj());
+    check(std::fabs(grad - (-13.5)) <= std::fabs(x.adj() - (-13.5)),
+          "invariant local terms grad as close to the true value");
     stan::math::recover_memory();
   }
 
