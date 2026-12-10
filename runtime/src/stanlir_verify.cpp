@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1160,7 +1161,12 @@ struct Verifier {
   msg += "): ";
   msg += err.message;
   emit_diagnostic(msg);
+#if defined(STANLI_NO_STDIO)
+  // CRAN/R shared libraries forbid abort() (tools/check_no_stdio.sh).
+  throw std::logic_error(msg);
+#else
   std::abort();
+#endif
 }
 
 }  // namespace
