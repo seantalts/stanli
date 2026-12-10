@@ -262,7 +262,13 @@ struct FnInfo {
   uint32_t region_of(ValueId v) const {
     return v.v < def_region.size() ? def_region[v.v] : kNone;
   }
-  bool act(ValueId v) const { return v.v < active.size() && active[v.v]; }
+  bool act(ValueId v) const {
+    if (!has_activity)
+      throw std::logic_error(
+          "StanLIR: activity asked of an analysis without it");
+    return v.v < active.size() && active[v.v];
+  }
+  bool has_activity = false;
   uint32_t n_uses(ValueId v) const { return v.v < uses.size() ? uses[v.v] : 0; }
   // Whether region `r` is `anc` or inside it.
   bool within(uint32_t r, uint32_t anc) const {
@@ -401,7 +407,8 @@ void info_activity(const Module& m, uint32_t fn_idx, FnInfo& in) {
   }
 }
 
-FnInfo analyze(const Module& m, uint32_t fn_idx) {
+// `activity`: whether to compute which values derivatives reach (act).
+FnInfo analyze(const Module& m, uint32_t fn_idx, bool activity = true) {
   FnInfo in;
   const size_t nv = m.types.size(), nr = m.regions.size(), no = m.ops.size();
   in.def_op.assign(nv, kNone);
@@ -440,7 +447,8 @@ FnInfo analyze(const Module& m, uint32_t fn_idx) {
         in.users.list[at[m.in(op, k).v]++] = {oi, k};
     }
   }
-  info_activity(m, fn_idx, in);
+  if (activity) info_activity(m, fn_idx, in);
+  in.has_activity = activity;
   return in;
 }
 
@@ -715,7 +723,7 @@ vector<ValueId> all_reads(const Module& m, const Op& op) {
 // Proofs that an op cannot throw
 
 int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx);
+  const FnInfo I = analyze(m, fn_idx, false);
   vector<uint8_t> drop(m.ops.size(), 0);
   int changed = 0;
   for (uint32_t oi : I.ops) {
@@ -972,7 +980,7 @@ int algebraic_identities(Module& m, uint32_t fn_idx, FpMode mode,
 // A constant vector whose elements are all equal, read by an elementwise
 // op that broadcasts a scalar, becomes a scalar constant there.
 int scalarize_uniform_constants(Module& m, uint32_t fn_idx) {
-  const FnInfo I = analyze(m, fn_idx);
+  const FnInfo I = analyze(m, fn_idx, false);
   std::unordered_map<uint32_t, ValueId> scalar_of;
   vector<std::pair<uint32_t, uint32_t>> inserts;  // (before op, const op)
   int n = 0;
@@ -1166,7 +1174,7 @@ class FoldEvaluator {
 
 int fold_constants(Module& m, uint32_t fn_idx, const PassOptions& opt,
                    PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx);
+  const FnInfo I = analyze(m, fn_idx, false);
   const double* data = opt.data_ptr;
   int64_t data_size = opt.data_size;
   if (!data && !m.data_pool.empty()) {
@@ -1519,7 +1527,7 @@ void liveness(const Module& m, const vector<uint32_t>& ops,
 }
 
 int dead_code(Module& m, uint32_t fn_idx) {
-  const FnInfo I = analyze(m, fn_idx);
+  const FnInfo I = analyze(m, fn_idx, false);
   vector<uint8_t> live_op(m.ops.size(), 0), live_val(m.types.size(), 0);
   for (ValueId r : m.functions[fn_idx].results) live_val[r.v] = 1;
   liveness(m, I.ops, live_op, live_val);
@@ -1530,7 +1538,7 @@ int dead_code(Module& m, uint32_t fn_idx) {
 }
 
 int copy_propagate(Module& m, uint32_t fn_idx) {
-  const FnInfo I = analyze(m, fn_idx);
+  const FnInfo I = analyze(m, fn_idx, false);
   Remap rm;
   int n = 0;
   for (uint32_t oi : I.ops) {
@@ -1547,7 +1555,7 @@ int copy_propagate(Module& m, uint32_t fn_idx) {
 // If with a constant condition; For with zero or one trip; While whose
 // first condition is constant false.
 int fold_control(Module& m, uint32_t fn_idx, PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx);
+  const FnInfo I = analyze(m, fn_idx, false);
   Remap rm;
   int n = 0;
   // Whether `v` is a constant scalar, looking through the renames made so
@@ -1653,7 +1661,7 @@ vector<T> keep_mask(const vector<T>& v, const vector<uint8_t>& keep,
 }
 
 int prune_carried(Module& m, uint32_t fn_idx) {
-  const FnInfo I = analyze(m, fn_idx);
+  const FnInfo I = analyze(m, fn_idx, false);
   int pruned = 0;
   for (uint32_t oi : I.ops) {
     const Op op = m.ops[oi];
@@ -2451,7 +2459,7 @@ int forward_stores(Module& m, uint32_t fn_idx, FpMode mode, PassStats* st) {
 // index may be out of range, provided nothing with an effect runs between
 // the two: the outer one then throws the same error.
 int elide_overwritten_stores(Module& m, uint32_t fn_idx, PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx);
+  const FnInfo I = analyze(m, fn_idx, false);
   vector<uint8_t> drop(m.ops.size(), 0);
   int n = 0;
   for (uint32_t oi : I.ops) {
@@ -2617,7 +2625,7 @@ vector<int64_t> operand_lengths(const Module& m, const Op& op) {
 void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions& opt,
                             PassStats* stats) {
   if (opt.fp_mode == FpMode::Fast) {
-    const FnInfo I = analyze(m, fn_idx);
+    const FnInfo I = analyze(m, fn_idx, false);
     std::unordered_map<uint32_t, vector<uint32_t>> replace;
     auto plain_add = [&](ValueId v) {
       const uint32_t d = I.def(v);
@@ -3728,18 +3736,18 @@ class Recorder {
   // (known_op's class) and reads only known values: the evaluator runs it
   // whole.
   bool known_whole(uint32_t oi) {
-    auto it = whole_.find(oi);
-    if (it == whole_.end()) {
+    int32_t whole = whole_.get(oi);
+    if (whole < 0) {
       const Op& o = m_.ops[oi];
-      bool whole = !(o.kind == OpKind::For && (o.law & kForReverse));
+      whole = !(o.kind == OpKind::For && (o.law & kForReverse));
       for (int k = 0; whole && k < o.n_regions; ++k)
         for (uint32_t x : m_.region(o, k).ops)
           whole = whole &&
                   (class_[x] != kOther || m_.ops[x].kind == OpKind::Yield ||
                    (is_control(m_.ops[x].kind) && known_whole(x)));
-      it = whole_.emplace(oi, whole).first;
+      whole_.put(oi, whole);
     }
-    if (!it->second) return false;
+    if (!whole) return false;
     for (ValueId v : reads(oi))
       if (bind_[v.v] != kKnown) return false;
     return true;
@@ -3752,20 +3760,23 @@ class Recorder {
     return n;
   }
   int64_t weight(uint32_t oi) {
-    auto it = weight_.find(oi);
-    if (it != weight_.end()) return it->second;
+    if (oi < weight_.size() && weight_[oi] >= 0) return weight_[oi];
     const Op& o = m_.ops[oi];
     int64_t w = 1 + out_len(o);
     for (int k = 0; k < o.n_regions; ++k)
       for (uint32_t x : m_.regions[o.first_region + (uint32_t)k].ops)
         w += weight(x);
+    if (oi >= weight_.size()) weight_.resize(oi + 1, -1);
     return weight_[oi] = w;
   }
   const vector<ValueId>& reads(uint32_t oi) {
-    auto it = reads_.find(oi);
-    if (it == reads_.end())
-      it = reads_.emplace(oi, all_reads(m_, m_.ops[oi])).first;
-    return it->second;
+    int32_t at = reads_at_.get(oi);
+    if (at < 0) {
+      at = (int32_t)reads_.size();
+      reads_.push_back(all_reads(m_, m_.ops[oi]));
+      reads_at_.put(oi, at);
+    }
+    return reads_[(size_t)at];
   }
   // The loops that vectorize_loops takes from the function as it is now:
   // the recorder leaves them whole, since a table loop or an unrolled copy
@@ -3859,14 +3870,15 @@ class Recorder {
   int32_t bound(ValueId v) {
     const int32_t b = bind_[v.v];
     if (b != kSelf) return b;
-    auto it = alias_.find(v.v);
-    if (it == alias_.end()) {
+    int32_t a = alias_.get(v.v);
+    if (a < 0) {
       Sym s;
       s.ext = v;
       syms_.push_back(s);
-      it = alias_.emplace(v.v, (int32_t)syms_.size() - 1).first;
+      a = (int32_t)syms_.size() - 1;
+      alias_.put(v.v, a);
     }
-    return it->second;
+    return a;
   }
 
   // How the current block reads `v`.
@@ -3880,13 +3892,12 @@ class Recorder {
       return true;
     }
     if (b == kKnown && block_ >= 0) {
-      const auto it = slot_index_.find(v.v);
-      RecPlan::Slot* sl =
-          it == slot_index_.end() ? nullptr : &plan_.slots[(size_t)it->second];
+      const int32_t at = slot_index_.get(v.v);
+      RecPlan::Slot* sl = at < 0 ? nullptr : &plan_.slots[(size_t)at];
       if (sl && sl->pristine) {
         sl->unknown = true;
         in->kind = RecIn::Slot;
-        in->a = it->second;
+        in->a = at;
         return true;
       }
     }
@@ -3939,9 +3950,9 @@ class Recorder {
   }
 
   int32_t slot_of(ValueId member) {
-    const auto it = slot_index_.find(member.v);
-    if (it != slot_index_.end()) return it->second;
-    slot_index_[member.v] = (int32_t)plan_.slots.size();
+    const int32_t at = slot_index_.get(member.v);
+    if (at >= 0) return at;
+    slot_index_.put(member.v, (int32_t)plan_.slots.size());
     RecPlan::Slot s;
     s.member = member;
     plan_.slots.push_back(s);
@@ -3992,7 +4003,7 @@ class Recorder {
     for (size_t k = 1; k < body.args.size(); ++k) {
       const ValueId a = body.args[k];
       const int32_t b = bind_[a.v];
-      const bool fresh = !slot_index_.count(a.v);
+      const bool fresh = slot_index_.get(a.v) < 0;
       const int32_t s = slot_of(a);
       if (b == kKnown && fresh) {
         const double* x = ev_->value(a);
@@ -4328,18 +4339,18 @@ class Recorder {
   // An If on an unknown condition: both arms, each recorded as it would
   // run. One that holds a loop is copied whole.
   bool residual_if(uint32_t oi, int depth) {
-    auto it = loops_in_.find(oi);
-    if (it == loops_in_.end()) {
-      bool loops = false;
+    int32_t loops = loops_in_.get(oi);
+    if (loops < 0) {
+      loops = 0;
       const Op& o = m_.ops[oi];
       for (int k = 0; k < o.n_regions; ++k)
         walk_region(m_, o.first_region + (uint32_t)k,
                     [&](uint32_t x, uint32_t) {
                       loops = loops || is_loop(m_.ops[x].kind);
                     });
-      it = loops_in_.emplace(oi, loops).first;
+      loops_in_.put(oi, loops);
     }
-    if (it->second) return opaque(oi);
+    if (loops) return opaque(oi);
     const int32_t at = instance(oi);
     if (at < 0) return false;
     const Op& o = m_.ops[oi];
@@ -4788,10 +4799,26 @@ class Recorder {
   vector<int32_t> bind_;
   vector<uint32_t> stamp_;  // the recording that bound each value
   uint32_t epoch_ = 0;
-  std::unordered_map<uint32_t, vector<ValueId>> reads_;
-  std::unordered_map<uint32_t, bool> loops_in_, whole_;
+  // A map from op or value indices to int32_t (-1: none), which clears in
+  // time proportional to its entries.
+  struct IndexMap {
+    vector<int32_t> at;
+    vector<uint32_t> keys;
+    int32_t get(uint32_t k) const { return k < at.size() ? at[k] : -1; }
+    void put(uint32_t k, int32_t x) {
+      if (k >= at.size()) at.resize(k + 1, -1);
+      if (at[k] < 0) keys.push_back(k);
+      at[k] = x;
+    }
+    void clear() {
+      for (uint32_t k : keys) at[k] = -1;
+      keys.clear();
+    }
+  };
+  vector<vector<ValueId>> reads_;
+  IndexMap reads_at_, loops_in_, whole_;
   vector<uint8_t> class_;
-  std::unordered_map<uint32_t, int64_t> weight_;
+  vector<int64_t> weight_;
   bool vec_done_ = false;
   std::unordered_set<uint32_t> vec_;
   vector<RecPlan> plans_;
@@ -4820,8 +4847,7 @@ class Recorder {
   int64_t whole_ops_ = 0;
   Fail fail_ = Fail::None;
   vector<Sym> syms_;
-  std::unordered_map<uint32_t, int32_t> alias_;
-  std::unordered_map<uint32_t, int32_t> slot_index_;
+  IndexMap alias_, slot_index_;
   vector<int32_t> slot_cur_;
   std::unordered_map<uint64_t, vector<int32_t>> shape_of_;
   bool soft_ = false, unknown_cond_ = false;
