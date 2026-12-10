@@ -2854,3 +2854,57 @@ fn division_pullback_divides_only_for_its_grouping() {
         }
     }
 }
+
+/// A pullback whose scalar operand is broadcast over a vector adds into
+/// that operand's cell on every element. The loop carries the sum in a
+/// variable (a block parameter) and stores it once, in the same order of
+/// additions as one at a time.
+#[test]
+fn broadcast_adjoint_is_summed_in_a_variable() {
+    const N: usize = 9;
+    let table = callouts();
+    for level in [0, 2] {
+        let mut b = Builder::new();
+        b.messages = vec![b"m".to_vec()];
+        let bwd = b.begin_function();
+        let x = b.arg(1, 0);
+        let z = b.arg(N as i32, 1);
+        let y = b.arg(N as i32, 1 + N as u32);
+        let seed = b.arg(N as i32, 1 + 2 * N as u32);
+        b.cells(bwd, &[x, z]);
+        b.emit(
+            op::ADJ_ACCUM,
+            10,
+            0,
+            &[x, z, x, z, y, seed],
+            &[],
+            0,
+            0,
+            2 | 3 << 16,
+        );
+        // A print passes pointers to a callout, so the body is not light
+        // and promotes nothing (`light_body`).
+        b.emit(op::PRINT, 0, 0, &[x], &[], 0, 0, 0);
+        b.entries[1] = bwd;
+        let n_adj = b.functions[bwd as usize].n_adj;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, bwd).unwrap();
+        assert!(
+            clif.lines()
+                .any(|l| l.starts_with("block") && l.contains(": f64")),
+            "no variable carries the sum:\n{clif}"
+        );
+        let j = jit(&slr, level);
+        let (zs, ts) = (noise(21, N), noise(22, N));
+        let data = [&[1.5][..], &zs, &[0.0; N], &ts].concat();
+        let mut t = TestFrame::new(&b, n_adj, data, &table);
+        t.adj[0] = 0.25;
+        assert_eq!(t.run(&j, 1), 0);
+        let mut want = 0.25f64;
+        for i in 0..N {
+            want += ts[i] * zs[i];
+        }
+        assert_eq!(t.adj[0].to_bits(), want.to_bits(), "level {level}");
+    }
+}

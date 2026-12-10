@@ -1069,6 +1069,7 @@ fn build(
             uses: None,
             lazy_plans: Default::default(),
             light_depth: 0,
+            held: Vec::new(),
             light_base: 0,
             chunks,
             facts,
@@ -2091,6 +2092,9 @@ struct Lower<'a, 'b> {
     lazy_plans: HashMap<u32, std::rc::Rc<LazyPlan>>,
     /// Light loops around the current point (see `Promo`).
     light_depth: u32,
+    /// One-element cells that a loop of `each_holding` keeps in variables,
+    /// as a light loop keeps its promoted slots.
+    held: Vec<(Sp, i64)>,
     /// The length of `scopes` when the outermost light loop was entered.
     /// Only the scopes above it defer the stores of promoted slots: code
     /// after that loop reads its slots from memory, even when a loop that
@@ -2293,7 +2297,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// A dynamic index into a one-element extent can only be 0: every
     /// dynamic index is checked against its extent before use.
     fn slot_of(&self, m: Mem, i: Ix) -> Option<(Sp, i64)> {
-        if !matches!(m.sp, Sp::Vals | Sp::Adj) || self.light_depth == 0 {
+        if !matches!(m.sp, Sp::Vals | Sp::Adj) || (self.light_depth == 0 && self.held.is_empty()) {
             return None;
         }
         let slot = match i {
@@ -2302,7 +2306,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             Ix::D(_) => return None,
         };
         let key = (m.sp, slot);
-        self.promo.slots.contains(&key).then_some(key)
+        let promoted = self.light_depth > 0 && self.promo.slots.contains(&key);
+        (promoted || self.held.contains(&key)).then_some(key)
     }
     fn var_of(&mut self, key: (Sp, i64)) -> Variable {
         if let Some(&v) = self.vars.get(&key) {
@@ -2369,7 +2374,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         if let Some(key) = self.slot_of(m, i) {
             let v = self.var_of(key);
             self.b.def_var(v, x);
-            if self.ghost {
+            // A held cell is stored once, after its loop (`each_holding`).
+            if self.ghost || self.held.contains(&key) {
                 return;
             }
             let base = self.light_base;
@@ -2865,6 +2871,47 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let n = self.iconst(len);
         self.count_loop(n, body)
+    }
+
+    /// `each`, with the one-element cells of `cells` in variables for the
+    /// loop: a cell that every trip adds into otherwise carries each sum
+    /// through memory to the next trip (a store, then a load of it). The
+    /// additions keep their order, so the sum is the same bit for bit. A
+    /// cell must not be reached through another `Mem` of a different
+    /// length in the loop; promoted and folded cells stay as they are.
+    fn each_holding(
+        &mut self,
+        len: i64,
+        cells: &[Mem],
+        body: &mut Body<'_, 'a, 'b>,
+    ) -> Result<(), Fail> {
+        let mut held = Vec::new();
+        if len > UNROLL {
+            for &c in cells {
+                let key = (c.sp, c.off);
+                let ok = c.len == 1 && matches!(c.sp, Sp::Vals | Sp::Adj);
+                if ok
+                    && !held.iter().any(|h: &(Mem, (Sp, i64))| h.1 == key)
+                    && self.slot_of(c, Ix::C(0)).is_none()
+                    && self.fold_comp(c).is_none()
+                {
+                    let x = self.ld(c, Ix::C(0));
+                    self.held.push(key);
+                    let v = self.var_of(key);
+                    self.b.def_var(v, x);
+                    held.push((c, key));
+                }
+            }
+        }
+        let r = self.each(len, body);
+        for (c, key) in held {
+            let v = self.var_of(key);
+            let x = self.b.use_var(v);
+            self.held.retain(|&h| h != key);
+            self.vars.remove(&key);
+            self.st(c, Ix::C(0), x);
+        }
+        r
     }
 
     /// Whether no element of `m[0..n]` lives in a promoted slot, so that
@@ -6247,7 +6294,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                         })?;
                     }
                 } else if ld == 1 {
-                    self.each(ls, &mut |l, i| {
+                    self.each_holding(ls, &[c], &mut |l, i| {
                         let x = l.ld(s, i);
                         l.acc(c, Ix::C(0), x);
                         Ok(())
@@ -6977,7 +7024,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         let law = o.law;
         let (am, bm, ym, sm) = (self.vm(a), self.vm(b), self.vm(y), self.vm(seed));
-        self.each(n, &mut |l, i| {
+        // A broadcast operand's cell takes an addition on every trip.
+        let clear = |c: Mem, other: Option<Mem>, lo: i64| {
+            other.is_none_or(|d| (d.sp, d.off) == (c.sp, c.off) || Self::apart(c, 1, d, lo))
+        };
+        let held: Vec<Mem> = [(ca, la, cb, lb), (cb, lb, ca, la)]
+            .iter()
+            .filter_map(|&(c, l, d, ld)| c.filter(|&c| l == 1 && clear(c, d, ld)))
+            .collect();
+        self.each_holding(n, &held, &mut |l, i| {
             let (ia, ib) = (bix(la, i), bix(lb, i));
             let av = l.ld(am, ia);
             let bv = l.ld(bm, ib);
