@@ -497,7 +497,7 @@ class InterpBackend final : public RunnerBackend {
 }  // namespace
 
 int jit_cores_available() noexcept {
-#ifdef __linux__
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
   cpu_set_t set;
   if (sched_getaffinity(0, sizeof set, &set) == 0) return CPU_COUNT(&set);
 #endif
