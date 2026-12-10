@@ -2433,6 +2433,78 @@ foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_TESTS)
   endif()
 endforeach()
 
+# Threaded and concurrent C++ tests run under ThreadSanitizer (ctest -L
+# tsan_threaded -LE no_tsan). Keeping this list in CMake replaces hardcoded
+# -R regex allowlists in CI so new threaded tests stay covered automatically.
+set(STANLI_TSAN_THREADED_TESTS
+  test_capi test_pool test_multichain
+  test_wa_parallel test_wa_parallel_switches test_wa_parallel_abi
+  test_bridgestan test_stanlir_background_jit
+  test_row_kernel test_reduce_sum test_stanlir_fuse_glm
+  test_jit_unload)
+foreach(_stanli_tsan_test IN LISTS STANLI_TSAN_THREADED_TESTS)
+  if(TEST ${_stanli_tsan_test})
+    set_property(TEST ${_stanli_tsan_test} APPEND PROPERTY
+                 LABELS tsan_threaded)
+  endif()
+endforeach()
+
+# Tests genuinely incompatible with ThreadSanitizer (Apple Accelerate BLAS
+# fork/timing tests and wall-clock scaling checks).
+set(STANLI_NO_TSAN_TESTS
+  test_blas_determinism test_blas_determinism_parallel_blas
+  test_blas_determinism_parallel_blas_plain
+  test_blas_chains_gp test_blas_chains_product
+  test_blas_chains_gp_parallel_free test_blas_chains_gp_parallel_filled
+  test_blas_chains_product_parallel_free test_blas_chains_product_parallel_filled
+  test_prep_scaling_models test_prep_scaling
+  test_prep_data_calls test_prep_loop_body)
+foreach(_stanli_no_tsan_test IN LISTS STANLI_NO_TSAN_TESTS)
+  if(TEST ${_stanli_no_tsan_test})
+    set_property(TEST ${_stanli_no_tsan_test} APPEND PROPERTY
+                 LABELS no_tsan)
+  endif()
+endforeach()
+
+# Focused StanLIR and runtime unit-test suite for the fast PR sanitizer gate
+# (ctest -L san_pr): catches UAFs, signed overflow, and races before review
+# without running the heavy Stan Math density-oracle shards or full corpus.
+set(STANLI_SAN_PR_TESTS
+  test_stanlir test_stanlir_passes test_stanlir_stage
+  test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
+  test_stanli_jit test_row_kernel test_reduce_sum
+  test_wa_parallel test_stdlib_density)
+foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
+  if(TEST ${_stanli_san_pr_test})
+    set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY
+                 LABELS san_pr)
+  endif()
+endforeach()
+
+# Aggregate build targets matching the CTest sanitizer labels so CI builds
+# exactly the binaries each label runs, respecting STANLI_ENABLE_JIT and
+# STANLI_EMBED_STANC guards.
+set(_stanli_tsan_targets)
+foreach(_stanli_target
+        test_capi test_pool test_multichain
+        test_wa_parallel test_wa_parallel_abi test_bridgestan
+        test_stanlir_background_jit test_row_kernel test_reduce_sum
+        test_stanlir_fuse_glm test_jit_unload)
+  if(TARGET ${_stanli_target})
+    list(APPEND _stanli_tsan_targets ${_stanli_target})
+  endif()
+endforeach()
+add_custom_target(stanli_tsan_tests DEPENDS ${_stanli_tsan_targets})
+
+set(_stanli_san_pr_targets)
+foreach(_stanli_target IN LISTS STANLI_SAN_PR_TESTS)
+  if(TARGET ${_stanli_target})
+    list(APPEND _stanli_san_pr_targets ${_stanli_target})
+  endif()
+endforeach()
+add_custom_target(stanli_san_pr_tests DEPENDS ${_stanli_san_pr_targets})
+
 # ctest starts the tests with the highest COST first. Without timing data
 # from an earlier run in the same build tree, which is the case in CI, all
 # tests cost the same and ctest starts them in the order they are declared,

@@ -75,6 +75,7 @@ jobs:
       heavy: ${{ steps.scope.outputs.heavy }}
       artifact_run: ${{ steps.scope.outputs.artifact_run }}
       mac_replay: ${{ steps.scope.outputs.mac_replay }}
+      san_pr: ${{ steps.scope.outputs.san_pr }}
     steps:
       - uses: actions/checkout@v4
       - name: Select the validation scope
@@ -131,9 +132,19 @@ jobs:
               *) echo false ;;
             esac
           }
+          # Prints true for a path that can introduce memory, UB, or concurrency
+          # bugs in the C++/Rust runtime or generated stdlib/IR code. Each of
+          # these paths is also a full-build path.
+          sanitizes() {
+            case "$1" in
+              runtime/*|rust/*|CMakeLists.txt|tools/ir_schema/*|tools/stdlib_emit/*) echo true ;;
+              *) echo false ;;
+            esac
+          }
           heavy=true
           artifact_run=
           mac_replay=false
+          san_pr=false
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
             changed_files="$RUNNER_TEMP/stanli-changed-files"
@@ -147,6 +158,7 @@ jobs:
                 full) heavy=true ;;
               esac
               if [ "$(replays "$path")" = true ]; then mac_replay=true; fi
+              if [ "$(sanitizes "$path")" = true ]; then san_pr=true; fi
             done < "$changed_files"
             if [ "$heavy" = false ] && [ "$r_changed" = true ]; then
               # A failed lookup only means the PR gets the full build.
@@ -186,6 +198,7 @@ jobs:
           echo "heavy=$heavy" | tee -a "$GITHUB_OUTPUT"
           echo "artifact_run=$artifact_run" | tee -a "$GITHUB_OUTPUT"
           echo "mac_replay=$mac_replay" | tee -a "$GITHUB_OUTPUT"
+          echo "san_pr=$san_pr" | tee -a "$GITHUB_OUTPUT"
 
   # This is intentionally independent of the compiled runtime. In particular,
   # generated prose and the web index should not need a 30-minute C++ build to
@@ -203,8 +216,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - run: python3 -m pip install --disable-pip-version-check 'readme_renderer[md]' PyYAML
+      - run: python3 -m pip install --disable-pip-version-check 'readme_renderer[md]' PyYAML mpmath==1.3.0
       - run: python3 tools/gen_docs.py --check
+      - name: Check the stdlib density reference table is current
+        run: python3 tools/stdlib_emit/density_points.py --check --jobs "$(nproc)"
       - name: Check PR validation routing
         run: python3 tests/test_ci_policy.py
       - name: Check the benchmark and corpus tools
@@ -1672,9 +1687,11 @@ jobs:
   # so on a cache miss both jobs build OCaml at the same time.
   stanc-linux:
     name: stock stanc for the sanitizer jobs
+    needs: changes
     if: >-
-      github.event_name != 'pull_request' &&
-      startsWith(github.ref, 'refs/tags/') == false
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.san_pr == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
@@ -1940,10 +1957,9 @@ jobs:
           # Linux UBSan reports a file and line but no stack by default.
           UBSAN_OPTIONS: print_stacktrace=1
 
-  # The tests that run chains, lower write_array, compile StanLIR in the
-  # background, or split rows and reduce_sum slices across a team, under
-  # ThreadSanitizer. Ten binaries (eleven ctest entries) rather than the suite:
-  # the instrumentation is only informative where a second thread exists.
+  # The threaded and concurrent C++ tests (CTest label tsan_threaded,
+  # excluding no_tsan) under ThreadSanitizer. Selecting by CTest label rather
+  # than a hand-maintained regex keeps new threaded tests covered automatically.
   # (test_jit_unload requires STANLI_EMBED_STANC=ON and is run locally; this
   # job uses the portable compiler without the embedded OCaml runtime.)
   tsan:
@@ -2039,11 +2055,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
-          cmake --build build-tsan -j4 \
-            --target test_capi test_pool test_multichain \
-            test_wa_parallel test_wa_parallel_abi test_bridgestan \
-            test_stanlir_background_jit test_row_kernel test_reduce_sum \
-            test_stanlir_fuse_glm
+          cmake --build build-tsan -j4 --target stanli_tsan_tests
           ccache -s
       - name: Save the completed compiler cache
         if: steps.tsan-cache.outputs.cache-hit != 'true'
@@ -2054,7 +2066,144 @@ jobs:
       - name: ctest
         run: >-
           ctest --test-dir build-tsan --timeout 600 --output-on-failure
-          -R '^(test_capi|test_pool|test_multichain|test_wa_parallel|test_wa_parallel_switches|test_wa_parallel_abi|test_bridgestan|test_stanlir_background_jit|test_row_kernel|test_reduce_sum|test_stanlir_fuse_glm)$'
+          -L tsan_threaded -LE no_tsan
+
+  # Fast PR-time sanitizer gate: runs the focused StanLIR + runtime unit-test
+  # suite under ASan+UBSan (san_pr) and the threaded suite under TSan with JIT
+  # enabled (tsan_threaded) on PRs that touch runtime/Rust/build/codegen.
+  # Restores main's warm ASan and TSan compiler caches without saving.
+  san-pr:
+    name: fast PR sanitizers (ASan+UBSan and TSan)
+    needs: [changes, stanc-linux, browser-compiler]
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.changes.outputs.san_pr == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/pins
+      - name: Install the Clang C/C++ compiler
+        run: |
+          tools/with_retry.sh sh -c \
+            'sudo apt-get update && sudo apt-get install -y clang ccache'
+      - name: Fingerprint the Clang C++ compiler
+        id: toolchain
+        run: |
+          fingerprint=$("$CXX" --version | sha256sum | cut -d' ' -f1)
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+      - name: Fetch pinned dependencies
+        run: ./deps/fetch.sh
+      - name: Set up Rust toolchain for Cranelift JIT
+        uses: dtolnay/rust-toolchain@stable
+      - name: Restore Cargo crates
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-tsan-${{ hashFiles('rust/stanli_jit/Cargo.lock') }}
+          restore-keys: cargo-tsan-
+      - name: Install the pinned compiler from the native build
+        uses: actions/download-artifact@v4
+        with:
+          name: stanc-linux-x86_64
+          path: deps/stanc3
+      - name: Check compiler provenance
+        run: |
+          test "$(cat deps/stanc3/stanc.src)" = "$STANC3_SRC_SHA"
+          chmod +x deps/stanc3/stanc
+          ./deps/stanc3/stanc --version
+      - name: Install the portable compiler from the browser-compiler job
+        uses: actions/download-artifact@v4
+        with:
+          name: browser-compilers
+          path: browser-compilers
+      - name: Stage stanli-compile
+        run: |
+          source tools/stanc_embed/provenance.sh
+          stanli_stancjs_artifact_matches browser-compilers/stanli_compiler_cli \
+            "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
+          install -m 755 browser-compilers/stanli_compiler_cli \
+            deps/stanc3/stanli-compile
+      - name: Swap, so an ASan cache miss degrades instead of OOM-killing
+        run: |
+          sudo fallocate -l 8G /mnt/swapfile-asan
+          sudo chmod 600 /mnt/swapfile-asan
+          sudo mkswap /mnt/swapfile-asan
+          sudo swapon /mnt/swapfile-asan
+      # Restores main's warm ASan ccache into the same .ccache path without
+      # saving, then removes it before restoring main's TSan ccache.
+      - name: Restore the ASan compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: >-
+            ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-
+      - name: Build san_pr targets under ASan+UBSan
+        run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+          ccache -z
+          cmake -B build-asan -DCMAKE_BUILD_TYPE=None \
+            -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
+            -DSTANLI_SANITIZE=address,signed-integer-overflow \
+            -DSTANLI_DEBUG_SWITCHES=ON \
+            -DSTANLI_ENABLE_JIT=OFF \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
+          cmake --build build-asan -j2 --target stanli_san_pr_tests
+          ccache -s
+          rm -rf .ccache
+      - name: ctest (ASan+UBSan san_pr)
+        run: |
+          ctest --test-dir build-asan --timeout 600 --parallel "$(nproc)" \
+            --output-on-failure -L san_pr
+          rm -rf build-asan
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+      - name: Restore the TSan compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: >-
+            ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-tsan-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-
+      - name: Build tsan_threaded targets under TSan (JIT on)
+        run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=300M
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+          ccache -z
+          cmake -B build-tsan -DCMAKE_BUILD_TYPE=None \
+            -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
+            -DSTANLI_SANITIZE=thread -DSTANLI_DEBUG_SWITCHES=ON \
+            -DSTANLI_ENABLE_JIT=ON \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
+          cmake --build build-tsan -j4 --target stanli_tsan_tests
+          ccache -s
+      - name: ctest (TSan tsan_threaded)
+        run: >-
+          ctest --test-dir build-tsan --timeout 600 --output-on-failure
+          -L tsan_threaded -LE no_tsan
 
   # Native build with STANLI_ENABLE_JIT=OFF so the portable StanLIR Region
   # Interpreter stays continuously tested on Linux x86-64 independently of
@@ -2492,7 +2641,7 @@ jobs:
   pr-gate:
     name: manylinux_2_28_x86_64
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, static_checks, build, oracle, mac-replay, windows,
+    needs: [changes, static_checks, build, oracle, mac-replay, san-pr, windows,
             browser-compiler, r-tests, stanc-embed-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -2507,6 +2656,8 @@ jobs:
           ORACLE_RESULT: ${{ needs.oracle.result }}
           MAC_REPLAY: ${{ needs.changes.outputs.mac_replay }}
           MAC_REPLAY_RESULT: ${{ needs.mac-replay.result }}
+          SAN_PR: ${{ needs.changes.outputs.san_pr }}
+          SAN_PR_RESULT: ${{ needs.san-pr.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           COMPILER_RESULT: ${{ needs.browser-compiler.result }}
           R_RESULT: ${{ needs.r-tests.result }}
@@ -2521,6 +2672,15 @@ jobs:
               test "$HEAVY" = true
               test "$MAC_REPLAY_RESULT" = success ;;
             false) test "$MAC_REPLAY_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
+          # The fast PR sanitizer gate runs exactly when the scope selected it,
+          # and only a full build selects it.
+          case "$SAN_PR" in
+            true)
+              test "$HEAVY" = true
+              test "$SAN_PR_RESULT" = success ;;
+            false) test "$SAN_PR_RESULT" = skipped ;;
             *) exit 1 ;;
           esac
           if [ -n "$ARTIFACT_RUN" ]; then
