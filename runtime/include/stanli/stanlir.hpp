@@ -918,6 +918,8 @@ struct JitDirect {
 
 // Owns one IrFrame and runs the functions of an AD pair (and, optionally,
 // the plain log density and a write_array function) on it.
+class OpProfile;
+
 class InterpRunner {
  public:
   InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn = kNone,
@@ -977,6 +979,10 @@ class InterpRunner {
   // compiled for it alone, instead of set_jit's code.
   void set_values_jit(std::shared_ptr<const JitRunner> code);
   const JitRunner* jit() const { return jit_ ? jit_.get() : values_jit_.get(); }
+  // Counts and times every op of every run in `prof` (stanlir_profile.hpp),
+  // which must come from profile_open for this runner's module. Generated
+  // code is not profiled: a profiled runner must not have set_jit's code.
+  void set_profile(std::shared_ptr<OpProfile> prof);
   int64_t n_params() const;
   int64_t n_results() const;
 
@@ -990,6 +996,8 @@ class InterpRunner {
   // data, and records which data they hold (see Prefill).
   void fill_args();
   void run_or_throw(uint32_t fn);
+  // Records n adjoint elements zeroed outside any op, from tick `since`.
+  void note_zeroed(int64_t n, uint64_t since);
   void run_backward(const double* seeds, double lp_adj, double* grad,
                     bool continue_params = false);
   [[noreturn]] void throw_failure();
@@ -1030,6 +1038,7 @@ class InterpRunner {
   // ops the interpreter skips (stanlir_interp.cpp); null for none.
   struct Prefill;
   std::shared_ptr<Prefill> prefill_;
+  std::shared_ptr<OpProfile> prof_;
 };
 
 }  // namespace ir

@@ -2,6 +2,7 @@
 #include <stanli/stanlir_runner.hpp>
 
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_profile.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -376,6 +377,10 @@ class InterpBackend final : public RunnerBackend {
     // Without a separate values group, the main group's code serves both.
     attached_[kValuesGroup] = values_group_ == kMainGroup;
     if (slot_) slot_->runners.fetch_add(1, std::memory_order_relaxed);
+    if (profiling())
+      interp_.set_profile(profile_open(program_->module,
+                                       kind_name(program_->kind), program_->ad,
+                                       program_->plain_fn, program_->wa_fn));
   }
   ~InterpBackend() override { release_slot(); }
 
@@ -552,6 +557,8 @@ StanLirRunner::StanLirRunner(std::shared_ptr<const StanLirProgram> program,
     : program_(std::move(program)) {
   if (!program_ || !program_->module)
     throw std::logic_error("StanLIR: a runner needs a program");
+  // The profiler counts the interpreter's ops, so it keeps native code out.
+  if (profiling()) allow_native = false;
   if (allow_native)
     if (const NativeBackendFactory factory = native_backend_factory())
       backend_ = factory(program_);
