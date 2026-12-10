@@ -71,6 +71,37 @@ ParForPartition parfor_partition(int64_t n, int64_t grain,
                                  int64_t max_chunks = kParForMaxChunks,
                                  int64_t max_len = kParForMaxChunkLen);
 
+// The claim word of a ParForTeam: the generation of the last run that was
+// posted and how many of its chunks no thread has claimed yet. The state
+// machine that it follows is written out in stanlir_parfor.cpp; these two
+// functions are its only transitions, and the team does nothing to the word
+// but apply them.
+struct ParForClaim {
+  uint32_t gen = 0;
+  uint32_t left = 0;
+  static constexpr ParForClaim unpack(uint64_t word) {
+    return {static_cast<uint32_t>(word >> 32), static_cast<uint32_t>(word)};
+  }
+  constexpr uint64_t pack() const { return (uint64_t)gen << 32 | left; }
+};
+
+// Post: closed (left 0) -> the next generation with `count` chunks open.
+// The generation wraps around after 2^32 runs.
+constexpr ParForClaim parfor_post(ParForClaim w, uint32_t count) {
+  return {w.gen + 1, count};
+}
+
+// Claim: for a thread that runs chunks of generation `gen`, a word of that
+// generation with chunks left gives up chunk left - 1 and becomes `next`.
+// Returns false (claims nothing) for a closed word or another generation.
+constexpr bool parfor_claim(ParForClaim w, uint32_t gen, ParForClaim* next,
+                            uint32_t* chunk) {
+  if (w.gen != gen || w.left == 0) return false;
+  *next = {gen, w.left - 1};
+  *chunk = w.left - 1;
+  return true;
+}
+
 // A team of threads - 1 workers plus the calling thread.
 class ParForTeam {
  public:

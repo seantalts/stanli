@@ -13,9 +13,13 @@
 #include <stanli/threading.hpp>
 
 #include <atomic>
+#include <cstdio>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 using namespace stanli;
@@ -156,6 +160,277 @@ void check_team() {
               row_dispatch_counts().serial >= before.serial + 1);
 }
 
+// Many short runs back to back, each with more chunks than the one before
+// (the count climbs from 2 to 64 and starts again), on a team whose workers
+// arrive late. Each run's state lives on the heap and is freed as soon as
+// run() returns, so a worker that runs a chunk of a finished run, or runs a
+// chunk twice, or a run() that returns before its last chunk is done, shows
+// up as a wrong count here and as a use-after-free under AddressSanitizer.
+void check_team_generations() {
+  if (!thread_safe_build()) return;
+  struct Run {
+    std::vector<std::atomic<int>> hits;
+    std::atomic<bool> closed{false};
+    explicit Run(size_t n) : hits(n) {}
+  };
+  static std::atomic<int64_t> stale{0}, on_workers{0};
+  static std::thread::id caller;
+  caller = std::this_thread::get_id();
+  ir::ParForTeam team(6);
+  int64_t wrong = 0;
+  const auto work = [](void* s, size_t c) {
+    auto* run = static_cast<Run*>(s);
+    if (run->closed.load(std::memory_order_relaxed)) stale.fetch_add(1);
+    run->hits[c].fetch_add(1, std::memory_order_relaxed);
+    if (std::this_thread::get_id() != caller) on_workers.fetch_add(1);
+    // About a microsecond of work, so that the workers help and the team
+    // keeps them.
+    volatile double x = 1.0;
+    for (int k = 0; k < 300; ++k) x = x * 1.0000001 + 1e-9;
+  };
+  for (uint64_t g = 0; g < 20000; ++g) {
+    const size_t count = 2 + g % 63;
+    auto run = std::make_unique<Run>(count);
+    team.run(count, run.get(), work);
+    for (auto& h : run->hits) wrong += h.load(std::memory_order_relaxed) != 1;
+    run->closed.store(true, std::memory_order_relaxed);
+  }
+  expect_true("team generations: every chunk of every run once (" +
+                  std::to_string(wrong) + " wrong)",
+              wrong == 0);
+  expect_true("team generations: no chunk after its run returned (" +
+                  std::to_string(stale.load()) + ")",
+              stale.load() == 0);
+  std::printf("team generations: %lld chunks on workers\n",
+              (long long)on_workers.load());
+  expect_true("team generations: workers ran chunks", on_workers.load() > 0);
+}
+
+// The team's protocol (the state machine in stanlir_parfor.cpp), one
+// caller and two workers over two runs of 2 and then 3 chunks, at the grain
+// of its atomic steps: every interleaving of them. A run's fields are
+// written in two halves on either side of zeroing the finished count, so
+// that a thread that reads them while they change sees two runs. A worker
+// may sleep and wake at any time, which the model covers by letting it take
+// its next step at any time.
+namespace claim_model {
+
+using ir::parfor_claim;
+using ir::parfor_post;
+using ir::ParForClaim;
+
+constexpr int kRuns = 2, kThreads = 3;  // thread 0 is the caller
+constexpr uint32_t kCount[kRuns] = {2, 3};
+enum Pc : uint8_t {
+  kWriteFirst,     // caller: the first half of the run's fields
+  kZeroFinished,   // caller: finished = 0
+  kWriteSecond,    // caller: the second half
+  kPost,           // caller: word = parfor_post(word, count)
+  kLoad,           // c = word; claim if it can
+  kCas,            // word == c ? word = next : c = word
+  kReadFirst,      // the chunk reads the run's fields
+  kReadSecond,     //
+  kFinish,         // finished += 1
+  kWait,           // caller: until finished == count, then return
+  kDone,           // caller: both runs returned
+  kIdle,           // worker: until the word's generation changes
+};
+const char* const kPcNames[] = {
+    "write first half", "zero finished", "write second half", "post",
+    "load",             "cas",           "read first half",   "read second half",
+    "finish",           "wait",          "done",              "idle"};
+
+struct Thread {
+  uint8_t pc = kIdle;
+  uint32_t gen = 0;  // the generation it claims from; run gen - 1
+  uint64_t c = 0;    // the word it loaded
+  uint32_t chunk = 0;
+  uint8_t first = 0;  // the first half of the fields, as it read it
+};
+
+struct State {
+  uint64_t word = 0;
+  uint8_t first = 0, second = 0;  // run + 1 whose fields these are
+  uint8_t finished = 0;
+  uint8_t run = 0;  // the caller's run
+  uint8_t hits[kRuns][3] = {};
+  uint8_t returned = 0;  // bit k: run k has returned
+  Thread t[kThreads];
+  std::string key() const {
+    std::string k;
+    const auto put = [&](uint64_t v) { k.append((const char*)&v, sizeof v); };
+    put(word);
+    put(first | second << 8 | finished << 16 | run << 24 |
+        (uint64_t)returned << 32);
+    for (const auto& h : hits)
+      for (uint8_t x : h) put(x);
+    for (const Thread& th : t) {
+      put(th.pc | (uint64_t)th.chunk << 8 | (uint64_t)th.first << 40);
+      put(th.gen);
+      put(th.c);
+    }
+    return k;
+  }
+};
+
+struct Search {
+  std::unordered_set<std::string> seen;
+  std::vector<std::string> path;
+  std::string failure;
+  int64_t terminals = 0;
+
+  // Thread i's next step on s. Returns false when it cannot move.
+  bool step(State& s, int i) {
+    Thread& t = s.t[i];
+    const bool caller = i == 0;
+    const auto fail = [&](const std::string& what) {
+      if (failure.empty()) failure = what;
+    };
+    const auto after_load = [&] {
+      ParForClaim next;
+      uint32_t chunk;
+      const bool can =
+          parfor_claim(ParForClaim::unpack(t.c), t.gen, &next, &chunk);
+      t.pc = can ? kCas : caller ? kWait : kIdle;
+    };
+    const int run = (int)t.gen - 1;
+    switch (t.pc) {
+      case kWriteFirst:
+        s.first = s.run + 1;
+        t.pc = kZeroFinished;
+        return true;
+      case kZeroFinished:
+        s.finished = 0;
+        t.pc = kWriteSecond;
+        return true;
+      case kWriteSecond:
+        s.second = s.run + 1;
+        t.pc = kPost;
+        return true;
+      case kPost: {
+        const ParForClaim w = ParForClaim::unpack(s.word);
+        if (w.left != 0) fail("post on an open word");
+        const ParForClaim open = parfor_post(w, kCount[s.run]);
+        s.word = open.pack();
+        t.gen = open.gen;
+        t.pc = kLoad;
+        return true;
+      }
+      case kLoad:
+        t.c = s.word;
+        after_load();
+        return true;
+      case kCas: {
+        if (s.word != t.c) {
+          t.c = s.word;
+          after_load();
+          return true;
+        }
+        ParForClaim next;
+        parfor_claim(ParForClaim::unpack(t.c), t.gen, &next, &t.chunk);
+        s.word = next.pack();
+        t.pc = kReadFirst;
+        return true;
+      }
+      case kReadFirst:
+        t.first = s.first;
+        t.pc = kReadSecond;
+        return true;
+      case kReadSecond:
+        if (s.returned >> run & 1)
+          fail("a chunk of run " + std::to_string(run) +
+               " ran after the run returned");
+        if (t.first != run + 1 || s.second != run + 1)
+          fail("a chunk of run " + std::to_string(run) +
+               " read another run's fields");
+        if (++s.hits[run][t.chunk] > 1)
+          fail("chunk " + std::to_string(t.chunk) + " of run " +
+               std::to_string(run) + " ran twice");
+        t.pc = kFinish;
+        return true;
+      case kFinish:
+        if (run != s.run)
+          fail("a chunk of run " + std::to_string(run) +
+               " counted toward run " + std::to_string(s.run));
+        ++s.finished;
+        t.pc = kLoad;
+        return true;
+      case kWait:
+        if (s.finished != kCount[s.run]) return false;
+        for (uint32_t c = 0; c < kCount[s.run]; ++c)
+          if (s.hits[s.run][c] != 1)
+            fail("run " + std::to_string(s.run) + " returned before chunk " +
+                 std::to_string(c) + " ran");
+        s.returned |= (uint8_t)(1 << s.run);
+        ++s.run;
+        t.pc = s.run == kRuns ? kDone : kWriteFirst;
+        return true;
+      case kIdle: {
+        const uint32_t gen = ParForClaim::unpack(s.word).gen;
+        if (gen == t.gen) return false;
+        t.gen = gen;
+        t.pc = kLoad;
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  void walk(const State& s) {
+    if (!failure.empty() || !seen.insert(s.key()).second) return;
+    bool moved = false;
+    for (int i = 0; i < kThreads && failure.empty(); ++i) {
+      State next = s;
+      const uint8_t pc = next.t[i].pc;
+      if (!step(next, i)) continue;
+      moved = true;
+      path.push_back(std::to_string(i) + ": " + kPcNames[pc]);
+      if (failure.empty()) walk(next);
+      if (failure.empty()) path.pop_back();
+    }
+    if (moved || !failure.empty()) return;
+    ++terminals;
+    if (s.t[0].pc != kDone) failure = "no thread can move before run 1 returns";
+  }
+};
+
+}  // namespace claim_model
+
+void check_claim_protocol() {
+  using namespace claim_model;
+  using ir::ParForClaim;
+  State start;
+  start.t[0].pc = kWriteFirst;
+  Search search;
+  search.walk(start);
+  std::string trace;
+  for (const std::string& p : search.path) trace += "\n  " + p;
+  expect_true("claim protocol: every interleaving keeps the invariants" +
+                  (search.failure.empty() ? std::string()
+                                          : ": " + search.failure + trace),
+              search.failure.empty());
+  // The search is not empty: the interleavings of three threads reach
+  // thousands of states and end in many different orders.
+  std::printf("claim protocol: %zu states, %lld final states\n",
+              search.seen.size(), (long long)search.terminals);
+  expect_true("claim protocol: states explored", search.seen.size() > 1000);
+  // The generation wraps around, and a claim still needs the word's own.
+  const ParForClaim wrapped = parfor_post({0xffffffffu, 0}, 3);
+  ParForClaim next;
+  uint32_t chunk = 0;
+  expect_true("claim protocol: the generation wraps",
+              wrapped.gen == 0 && wrapped.left == 3);
+  expect_true("claim protocol: a claim after the wrap",
+              parfor_claim(wrapped, 0, &next, &chunk) && chunk == 2 &&
+                  next.left == 2);
+  expect_true("claim protocol: no claim from the generation before",
+              !parfor_claim(wrapped, 0xffffffffu, &next, &chunk));
+  expect_true("claim protocol: the word round-trips",
+              ParForClaim::unpack(wrapped.pack()).gen == 0 &&
+                  ParForClaim::unpack(ParForClaim{7, 9}.pack()).left == 9);
+}
+
 // OP_REDUCE_ROWS cuts its rows into chunks; rows are independent, so a team
 // gives the bits of one thread.
 void check_reduce_rows() {
@@ -211,6 +486,8 @@ int main() {
   check_plan();
   check_for();
   check_team();
+  check_claim_protocol();
+  check_team_generations();
   check_reduce_rows();
   return finish("test_row_kernel");
 }
