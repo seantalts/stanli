@@ -1,13 +1,17 @@
-// The Stan standard-library densities (runtime/stdlib): the emitted kernel
-// against Stan Math, per argument shape, activity mask, propto, the
-// elementwise mode, the support and the argument checks.
+// The Stan standard-library densities (runtime/stdlib): the kernel of each
+// opcode against true values at the points of
+// tools/stdlib_emit/density_points.py (tails and near-cancellation regions
+// included); and against Stan Math per argument shape, activity mask,
+// propto, the elementwise mode, the support and the argument checks.
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
 
 #include <stan/math.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <functional>
 #include <random>
@@ -17,6 +21,8 @@
 using namespace stanli;
 
 namespace {
+#include "stdlib_density_points.inc"
+
 int failures = 0;
 void check(bool ok, const std::string& what) {
   if (!ok) {
@@ -297,6 +303,164 @@ bool same_call(const Call& got, const Call& want, unsigned active) {
   return true;
 }
 
+
+// The opcodes whose kernel is written once in Stan (runtime/stdlib).
+#define STANLI_STDLIB_OPCODE(op, ...) op,
+constexpr uint16_t kStdlibOps[] = {
+    STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_OPCODE)};
+#undef STANLI_STDLIB_OPCODE
+
+// The default tier's bound (tools/hp/contract.py) with no floor: y is
+// within 20 U S of the true value t, S = max(|t|, min(A, 2^19 |t|)), where
+// A is the sum of the magnitudes of the terms (or of their partials) that
+// form t. The ratio is |y - t| / (U S); with S = 0, y must be within 20
+// subnormal steps of 0. A value with A > 2^19 |t| is ill-conditioned: the
+// contract holds it to 20 U A, without the cap, and reports it as such.
+constexpr double kU = 0x1p-53, kBound = 20, kKappaCap = 0x1p19;
+double tier_ratio(double y, double t, double A, bool capped = true) {
+  if (y == t) return 0;
+  if (!std::isfinite(y)) return INFINITY;
+  const double S =
+      std::max(std::fabs(t), capped ? std::min(A, kKappaCap * std::fabs(t)) : A);
+  if (S == 0) return std::fabs(y) / std::numeric_limits<double>::denorm_min();
+  return std::fabs(y - t) / (kU * S);
+}
+enum class Verdict { kPass, kIllConditioned, kOver };
+Verdict verdict(double y, double t, double A) {
+  if (tier_ratio(y, t, A) <= kBound) return Verdict::kPass;
+  if (A > kKappaCap * std::fabs(t) && tier_ratio(y, t, A, false) <= kBound)
+    return Verdict::kIllConditioned;
+  return Verdict::kOver;
+}
+// |y - t| in ULP of t.
+double ulps_from(double y, double t) {
+  const double at = std::fabs(t);
+  const double ulp = at == 0 ? std::numeric_limits<double>::denorm_min()
+                             : std::nextafter(at, INFINITY) - at;
+  return std::fabs(y - t) / ulp;
+}
+
+// The worst error of one engine over a set of values.
+struct Worst {
+  double ulps = 0;
+  int ill = 0, over = 0, nonfinite = 0;
+  void add(double y, double t, double A) {
+    if (!std::isfinite(y)) {
+      ++nonfinite;
+      return;
+    }
+    ulps = std::max(ulps, ulps_from(y, t));
+    const Verdict v = verdict(y, t, A);
+    ill += v == Verdict::kIllConditioned;
+    over += v == Verdict::kOver;
+  }
+};
+
+// Every point of the family in the table, all arguments active: a scalar
+// call, then one summed call of all the points (the block path) with each
+// element's partials and, elementwise, its value.
+//
+// A kernel written in Stan (runtime/stdlib) is held to the bound at every
+// point. A kernel that instantiates Stan Math is held to the bound or to
+// Stan Math's own distance from the true value, whichever is larger (any
+// value where Stan Math's is not finite): what it inherits is Stan Math's
+// accuracy. Prints, per region, the worst distance from the true value in
+// ULP of it, and the counts of values that are ill-conditioned, over the
+// bound and not finite, for the kernel and for Stan Math.
+template <class R>
+void test_accuracy() {
+  constexpr int K = R::K;
+  const std::string name = R::kName;
+  const unsigned all = (1u << K) - 1;
+  const bool stdlib = std::find(std::begin(kStdlibOps), std::end(kStdlibOps),
+                                R::kOp) != std::end(kStdlibOps);
+  std::vector<const DensityPoint*> pts;
+  for (const auto& p : kDensityPoints)
+    if (name == p.family) pts.push_back(&p);
+  check(!pts.empty(), name + " has points");
+  In vin(K);
+  for (const DensityPoint* p : pts)
+    for (int k = 0; k < K; ++k) vin[(size_t)k].push_back(p->x[k]);
+  const Call vec =
+      run_kernel(R::kOp, vin, DensityMode{(uint8_t)all, false, false});
+  const Call elt =
+      run_kernel(R::kOp, vin, DensityMode{(uint8_t)all, true, false});
+  const Call want_vec = stan_call<R>(vin, all, false);
+  check(vec.error.empty() && elt.error.empty() && want_vec.error.empty(),
+        name + " summed call runs");
+  std::vector<std::string> regions;
+  std::vector<int> counts;
+  std::vector<Worst> kernel, stan;
+  for (size_t i = 0; i < pts.size(); ++i) {
+    const DensityPoint& p = *pts[i];
+    size_t r = std::find(regions.begin(), regions.end(), p.region) -
+               regions.begin();
+    if (r == regions.size()) {
+      regions.push_back(p.region);
+      counts.push_back(0);
+      kernel.emplace_back();
+      stan.emplace_back();
+    }
+    ++counts[r];
+    In in(K);
+    for (int k = 0; k < K; ++k) in[(size_t)k] = {p.x[k]};
+    const Call got =
+        run_kernel(R::kOp, in, DensityMode{(uint8_t)all, false, false});
+    const Call want = stan_call<R>(in, all, false);
+    std::string at = name + " " + p.region + " at (";
+    for (int k = 0; k < K; ++k) {
+      char buf[32];
+      std::snprintf(buf, sizeof buf, "%s%.17g", k ? ", " : "", p.x[k]);
+      at += buf;
+    }
+    at += ")";
+    if (!got.error.empty() || !want.error.empty()) {
+      check(false, at + " runs: " + got.error + want.error);
+      continue;
+    }
+    for (int o = 0; o <= K; ++o) {
+      const double t = o == 0 ? p.lp : p.grad[o - 1];
+      const double A = o == 0 ? p.lp_scale : p.grad_scale[o - 1];
+      // The scalar call, then the summed one (Stan Math has no elementwise
+      // value, so its scalar value stands for both).
+      const double ys[2] = {o == 0 ? got.lp : got.grad[(size_t)o - 1][0],
+                            o == 0 ? elt.elt[i] : vec.grad[(size_t)o - 1][i]};
+      const double cs[2] = {
+          o == 0 ? want.lp : want.grad[(size_t)o - 1][0],
+          o == 0 ? want.lp : want_vec.grad[(size_t)o - 1][i]};
+      // Each engine's farther call.
+      const auto farther = [t](const double* v) {
+        return !std::isfinite(v[1]) || std::fabs(v[1] - t) > std::fabs(v[0] - t)
+                   ? v[1]
+                   : v[0];
+      };
+      kernel[r].add(farther(ys), t, A);
+      stan[r].add(farther(cs), t, A);
+      for (int v = 0; v < 2; ++v) {
+        const double c = cs[v];
+        const double ratio = tier_ratio(ys[v], t, A);
+        const bool ok = verdict(ys[v], t, A) != Verdict::kOver ||
+                        (!stdlib && (!std::isfinite(c) ||
+                                     std::fabs(ys[v] - t) <= std::fabs(c - t)));
+        char msg[160];
+        std::snprintf(msg, sizeof msg,
+                      ": %.17g, true %.17g (%.3g of the bound), Stan Math %.17g",
+                      ys[v], t, ratio / kBound, c);
+        check(ok, at + (v ? " summed " : " scalar ") +
+                      (o ? "partial " + std::to_string(o - 1) : "value") + msg);
+      }
+    }
+  }
+  for (size_t r = 0; r < regions.size(); ++r)
+    std::printf(
+        "ACCURACY %-24s %-10s %4d points | kernel %9.3g ULP, %3d ill, %3d "
+        "over, %3d not finite | Stan Math %9.3g ULP, %3d ill, %3d over, %3d "
+        "not finite\n",
+        name.c_str(), regions[r].c_str(), counts[r], kernel[r].ulps,
+        kernel[r].ill, kernel[r].over, kernel[r].nonfinite, stan[r].ulps,
+        stan[r].ill, stan[r].over, stan[r].nonfinite);
+}
+
 template <class R>
 void test_family() {
   constexpr int K = R::K;
@@ -396,6 +560,12 @@ void test_family() {
 }  // namespace
 
 int main() {
+  test_accuracy<Weibull>();
+  test_accuracy<ExpModNormal>();
+  test_accuracy<SkewNormal>();
+  test_accuracy<SkewDoubleExponential>();
+  test_accuracy<ParetoType2>();
+  test_accuracy<InvGamma>();
   test_family<Weibull>();
   test_family<ExpModNormal>();
   test_family<SkewNormal>();
