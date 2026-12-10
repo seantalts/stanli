@@ -2687,3 +2687,47 @@ fn perf_map_file_is_written_on_install() {
         .expect("the forward entry");
     assert!(l.1 > 0 && l.2.starts_with("stanli_jit") && l.2.ends_with("_fwd"));
 }
+
+/// Indices held by Const values are known when the module compiles: a
+/// Gather and an adjoint Scatter by a Const vector, and an AdjAccum Index
+/// by a Const scalar that the forward defined, take the pool's values. Overwriting the pool and the
+/// scalar's slot after compiling shows that no index is read at run time.
+#[test]
+fn constant_indices_are_folded_at_compile_time() {
+    let table = callouts();
+    for level in [0, 2] {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(4, 0);
+        let at = b.pool.len();
+        let idx = b.konst_vec(&[2.0, 0.0, 3.0]);
+        let g = b.vec(3);
+        b.emit(op::GATHER, 0, 0, &[x, idx], &[g], 0, 0, 0);
+        b.target_add(g);
+        let k = b.konst(1.0);
+        let seed = b.konst(5.0);
+        let five = b.binary(B_MUL, seed, seed);
+        let r = b.pool.len();
+        let run = b.konst_vec(&[1.0, 2.0]);
+        let src = b.arg(2, 4);
+        let bwd = b.begin_function();
+        b.cells(bwd, &[x]);
+        b.adj(A_INDEX, &[x, five, k]);
+        b.adj(4, &[x, src, run]);
+        b.entries[0] = fwd;
+        b.entries[1] = bwd;
+        let n_adj = b.functions[bwd as usize].n_adj;
+        let slr = b.serialize(&offsets());
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, n_adj, vec![10.0, 20.0, 30.0, 40.0, 6.0, 7.0], &table);
+        let mut pool = b.pool.clone();
+        pool[at..at + 3].copy_from_slice(&[1.0, 1.0, 1.0]);
+        pool[r..r + 2].copy_from_slice(&[0.0, 0.0]);
+        t.f.pool = pool.as_ptr() as usize;
+        assert_eq!(t.run(&j, 0), 0);
+        assert_eq!(t.f.lp, 80.0, "level {level}: gather");
+        t.vals[b.types[k as usize].2 as usize] = 3.0;
+        assert_eq!(t.run(&j, 1), 0);
+        assert_eq!(t.adj, vec![0.0, 31.0, 7.0, 0.0], "level {level}: index");
+    }
+}
