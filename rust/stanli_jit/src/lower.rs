@@ -7050,7 +7050,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let ny = l.b.ins().fneg(yv);
                         (ret, l.b.ins().fmul(ny, ret))
                     } else {
-                        // div_partials_replay.
+                        // div_partials_replay. Only the grouping that it
+                        // returns is computed: the other costs a division.
                         let da_ = l.b.ins().fdiv(t, bv);
                         let b2 = l.b.ins().fmul(bv, bv);
                         let ab2 = l.b.ins().fabs(b2);
@@ -7059,14 +7060,23 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let z = l.fconst(0.0);
                         let nz = l.b.ins().fcmp(FloatCC::NotEqual, b2, z);
                         let ok = l.b.ins().band(fin, nz);
+                        let (usual, other) = (l.b.create_block(), l.b.create_block());
+                        let join = l.b.create_block();
+                        let pb = l.b.append_block_param(join, F64);
+                        l.b.set_cold_block(other);
+                        l.b.ins().brif(ok, usual, &[], other, &[]);
+                        l.b.switch_to_block(usual);
                         let ua = l.b.ins().fmul(t, av);
                         let nua = l.b.ins().fneg(ua);
                         let p1 = l.b.ins().fdiv(nua, b2);
-                        let ub = l.b.ins().fdiv(t, bv);
-                        let nub = l.b.ins().fneg(ub);
+                        l.b.ins().jump(join, &[p1.into()]);
+                        l.b.switch_to_block(other);
+                        let nub = l.b.ins().fneg(da_);
                         let ab = l.b.ins().fdiv(av, bv);
                         let p2 = l.b.ins().fmul(nub, ab);
-                        (da_, l.b.ins().select(ok, p1, p2))
+                        l.b.ins().jump(join, &[p2.into()]);
+                        l.b.switch_to_block(join);
+                        (da_, pb)
                     };
                     add_a(l, pa);
                     add_b(l, pb);

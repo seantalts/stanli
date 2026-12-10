@@ -2798,3 +2798,59 @@ fn paired_loops_count_elements() {
         assert_eq!(t.f.f64_top, 0);
     }
 }
+
+/// The replayed division pullback (div_partials_replay) computes the
+/// grouping that it returns and branches to the other, instead of dividing
+/// for both and selecting: `db` is `-(t * a) / (b * b)`, or
+/// `-(t / b) * (a / b)` when `b * b` is infinite or zero.
+#[test]
+fn division_pullback_divides_only_for_its_grouping() {
+    let table = callouts();
+    let (av, bv, tv) = ([3.0, 3.0, 5.0], [7.0, 1e200, 1e-200], [0.5, 2.0, 1.5]);
+    for level in [0, 2] {
+        let mut b = Builder::new();
+        let bwd = b.begin_function();
+        let x = b.arg(3, 0);
+        let z = b.arg(3, 3);
+        let y = b.arg(3, 6);
+        let seed = b.arg(3, 9);
+        b.cells(bwd, &[x, z]);
+        b.emit(
+            op::ADJ_ACCUM,
+            10,
+            0,
+            &[x, z, x, z, y, seed],
+            &[],
+            0,
+            0,
+            3 | 3 << 16,
+        );
+        b.entries[1] = bwd;
+        let n_adj = b.functions[bwd as usize].n_adj;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, bwd).unwrap();
+        assert!(!clif.contains("select"), "both groupings:\n{clif}");
+        let j = jit(&slr, level);
+        let data = [&av[..], &bv[..], &[0.0; 3], &tv[..]].concat();
+        let mut t = TestFrame::new(&b, n_adj, data, &table);
+        assert_eq!(t.run(&j, 1), 0);
+        for i in 0..3 {
+            let (a, d, s) = (av[i], bv[i], tv[i]);
+            let b2 = d * d;
+            let db = if b2.abs() < f64::INFINITY && b2 != 0.0 {
+                -(s * a) / b2
+            } else {
+                -(s / d) * (a / d)
+            };
+            // Each cell starts at +0.0 and gets one addition.
+            let (da, db) = (0.0 + s / d, 0.0 + db);
+            assert_eq!(t.adj[i].to_bits(), da.to_bits(), "level {level}: da {i}");
+            assert_eq!(
+                t.adj[3 + i].to_bits(),
+                db.to_bits(),
+                "level {level}: db {i}"
+            );
+        }
+    }
+}
