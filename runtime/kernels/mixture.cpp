@@ -105,17 +105,11 @@ struct RowsOf {
   }
 };
 
-// A row's K elements in a contiguous buffer: the row itself when it is
-// contiguous, else a copy in `small` (K <= 16) or `big`.
-struct RowBuf {
-  double small[16];
-  std::vector<double> big;
-  double* get(int64_t K) {
-    if (K <= 16) return small;
-    big.resize((size_t)K);
-    return big.data();
-  }
-};
+// Strided rows go through a row-major tile of kTileRows rows: one pass
+// copies the tile in, then every row is reduced from contiguous memory, so
+// no row is read back right after its own scattered stores (on x86 a
+// packet load of freshly stored scalars stalls).
+constexpr int64_t kTileRows = 64;
 
 // Kernel::row_cost: one row per output, about 6 ns per element (an
 // exponential for log_sum_exp, less for the others). Rows touch disjoint
@@ -150,36 +144,50 @@ void over_rows(KernelCtx& ctx, F&& f) {
 // be loaded again after each store.
 void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
               int64_t hi) {
-  RowBuf rb;
-  double* buf = w.cs == 1 ? nullptr : rb.get(w.K);
-  for (int64_t r = lo; r < hi; ++r) {
-    const double* x = in + r * w.rs;
-    if (buf) {
-      for (int64_t k = 0; k < w.K; ++k) buf[k] = x[k * w.cs];
-      x = buf;
+  if (w.cs == 1) {
+    for (int64_t r = lo; r < hi; ++r)
+      out[r] = ir::reduce_row_value(w.op, w.law, w.aux, in + r * w.rs, w.K);
+    return;
+  }
+  std::vector<double> tile((size_t)(kTileRows * w.K));
+  for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
+    const int64_t n = std::min(kTileRows, hi - r0);
+    for (int64_t k = 0; k < w.K; ++k) {
+      const double* col = in + r0 * w.rs + k * w.cs;
+      for (int64_t r = 0; r < n; ++r)
+        tile[(size_t)(r * w.K + k)] = col[r * w.rs];
     }
-    out[r] = ir::reduce_row_value(w.op, w.law, w.aux, x, w.K);
+    for (int64_t r = 0; r < n; ++r)
+      out[r0 + r] =
+          ir::reduce_row_value(w.op, w.law, w.aux, tile.data() + r * w.K, w.K);
   }
 }
 
 void rows_bwd(const RowsOf w, const double* in, const double* out,
               const double* out_adj, double* in_adj, int64_t lo, int64_t hi) {
-  RowBuf xr, cr;
-  double* xb = w.cs == 1 ? nullptr : xr.get(w.K);
-  double* cb = w.cs == 1 ? nullptr : cr.get(w.K);
-  for (int64_t r = lo; r < hi; ++r) {
-    const double* x = in + r * w.rs;
-    double* c = in_adj + r * w.rs;
-    if (!xb) {
-      ir::reduce_row_pullback(w.op, x, w.K, out[r], out_adj[r], c);
-      continue;
-    }
+  if (w.cs == 1) {
+    for (int64_t r = lo; r < hi; ++r)
+      ir::reduce_row_pullback(w.op, in + r * w.rs, w.K, out[r], out_adj[r],
+                              in_adj + r * w.rs);
+    return;
+  }
+  std::vector<double> xt((size_t)(kTileRows * w.K)), ct(xt.size());
+  for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
+    const int64_t n = std::min(kTileRows, hi - r0);
     for (int64_t k = 0; k < w.K; ++k) {
-      xb[k] = x[k * w.cs];
-      cb[k] = c[k * w.cs];
+      const int64_t at = r0 * w.rs + k * w.cs;
+      for (int64_t r = 0; r < n; ++r) {
+        xt[(size_t)(r * w.K + k)] = in[at + r * w.rs];
+        ct[(size_t)(r * w.K + k)] = in_adj[at + r * w.rs];
+      }
     }
-    ir::reduce_row_pullback(w.op, xb, w.K, out[r], out_adj[r], cb);
-    for (int64_t k = 0; k < w.K; ++k) c[k * w.cs] = cb[k];
+    for (int64_t r = 0; r < n; ++r)
+      ir::reduce_row_pullback(w.op, xt.data() + r * w.K, w.K, out[r0 + r],
+                              out_adj[r0 + r], ct.data() + r * w.K);
+    for (int64_t k = 0; k < w.K; ++k) {
+      double* col = in_adj + r0 * w.rs + k * w.cs;
+      for (int64_t r = 0; r < n; ++r) col[r * w.rs] = ct[(size_t)(r * w.K + k)];
+    }
   }
 }
 
