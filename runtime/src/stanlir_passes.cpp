@@ -1872,7 +1872,7 @@ class Licm {
         region(op.region_id(k), in_loop || is_loop(op.kind));
       if (is_loop(op.kind) &&
           !(op.kind == OpKind::For && (op.law & kForReverse))) {
-        const vector<OpId> up = hoist(oi, in_loop);
+        const vector<OpId> up = hoist(oi);
         out.insert(out.end(), up.begin(), up.end());
       }
       out.push_back(oi);
@@ -1880,9 +1880,8 @@ class Licm {
     m_.region(r).ops = std::move(out);
   }
 
-  // Hoists what it can out of loop `li` (inside a loop when `in_loop`);
-  // returns the hoisted ops in order.
-  vector<OpId> hoist(OpId li, bool in_loop) {
+  // Hoists what it can out of loop `li`; returns the hoisted ops in order.
+  vector<OpId> hoist(OpId li) {
     const Op loop = m_.op(li);
     std::unordered_set<uint32_t> inside;
     for (int k = 0; k < loop.n_regions; ++k)
@@ -1893,23 +1892,18 @@ class Licm {
           for (int j = 0; j < x.n_out; ++j) inside.insert(m_.out(x, j).v);
         }
       });
-    // An active value leaves only a For that runs, whose trips' adjoints
-    // the reverse AD folds compensated (folds_compensated; it folds no
-    // While's). Otherwise the hoisted value's adjoint would be a plain sum
-    // of the trips' adjoints, measured beyond the default tier from about
-    // 100 trips (test_stanlir_passes, licm_active_trips_*), where the
-    // loop's per-trip products are not.
+    // An active value leaves any For loop known to run at least once
+    // (non-Callback), stamped with kRequiresCompensatedAdjoint so ReverseAd
+    // always accumulates its loop adjoints compensated (regardless of trip
+    // count; While loops are not folded).
     bool runs_once = false;
-    std::optional<int64_t> trips;
     if (loop.kind == OpKind::For) {
       int64_t lo, hi;
       runs_once = for_bounds(m_, I_, loop, &lo, &hi) && lo <= hi;
-      if (runs_once) trips = hi - lo + 1;
     }
     const auto may_leave = [&](ValueId v) {
       return !I_.act(v) || mode_ == FpMode::Fast ||
-             (trips && folds_compensated(m_.functions[fn_].role, *trips,
-                                         len(m_, v), in_loop));
+             (runs_once && m_.functions[fn_].role != FunctionRole::Callback);
     };
     vector<OpId> up;
     for (int k = 0; k < loop.n_regions; ++k) {

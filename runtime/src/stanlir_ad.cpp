@@ -2101,7 +2101,11 @@ bool ReverseAd::fold(ValueId v) {
           std::min<int64_t>(terms * std::max<int64_t>(l.trips, 0), INT32_MAX);
     }
   }
-  if (!folds_compensated(fn.role, terms, m_.type(v).size(),
+  const bool req_comp =
+      fn.role != FunctionRole::Callback && info_.def_op[v.v].valid() &&
+      (m_.op(info_.def_op[v.v]).flags & kRequiresCompensatedAdjoint) != 0;
+  if (!req_comp &&
+      !folds_compensated(fn.role, terms, m_.type(v).size(),
                          inside(info_.def_region[v.v], loops_.front().body)))
     return false;
   comp_value(v);

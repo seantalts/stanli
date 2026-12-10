@@ -665,7 +665,9 @@ void test_licm_for_and_while() {
   // multiply: regrouped, so compared within a tolerance.
   check_parity("licm fast", before, p, {{0.3, 1.7}, {-1.1, 0.2}}, 1e-13);
 
-  // Default keeps parameter-dependent values in the loop, and the bits.
+  // Default hoists active invariants out of non-empty For loops too, stamping
+  // kRequiresCompensatedAdjoint so ReverseAd sums their loop adjoints
+  // compensated (within 1-2 ULP of the unhoisted loop, and closer to truth).
   Prog s = before;
   PassOptions so = mode_options(FpMode::Default);
   so.const_fold = false;
@@ -674,10 +676,10 @@ void test_licm_for_and_while() {
   expect_true("default loop present", sf.has_value());
   if (sf)
     expect_count(
-        "default exp stays",
+        "default exp hoisted",
         count_in(s.m, sf->region_id(0), OpKind::Unary, (int)UnaryOp::Exp, true),
-        1);
-  check_parity("licm default", before, s, {{0.3, 1.7}, {-1.1, 0.2}});
+        0);
+  check_parity("licm default", before, s, {{0.3, 1.7}, {-1.1, 0.2}}, 1e-13);
 
   // A guaranteed trip lets a throwing op that comes first move out.
   const Prog thr = build([](Builder& b) {
@@ -5055,9 +5057,9 @@ void test_unswitch_loops() {
     expect_true(tag + "only the per-trip test stays in each inner loop",
                 innermost_ifs(p.m, p.m.functions[p.fn].body, 1, &loops));
     expect_true(tag + "one inner loop per case", loops >= 4);
-    // Unswitching moves no arithmetic: Default keeps every bit, in the
-    // interpreter and in generated code.
-    const double rtol = mode == FpMode::Default ? 0.0 : 1e-13;
+    // Unswitching moves no arithmetic; LICM may hoist active loop invariants
+    // with compensated adjoints (1-2 ULP), matching in interpreter and JIT.
+    const double rtol = 1e-13;
     check_parity(tag + "unswitch", before, p, points, rtol);
     check_parity(tag + "unswitch native", before, p, points, rtol, true);
   }
