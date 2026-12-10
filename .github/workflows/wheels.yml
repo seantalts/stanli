@@ -2068,12 +2068,12 @@ jobs:
           ctest --test-dir build-tsan --timeout 600 --output-on-failure
           -L tsan_threaded -LE no_tsan
 
-  # Fast PR-time sanitizer gate: runs the focused StanLIR + runtime unit-test
+  # Fast PR-time sanitizer gates: run the focused StanLIR + runtime unit-test
   # suite under ASan+UBSan (san_pr) and the threaded suite under TSan with JIT
-  # enabled (tsan_threaded) on PRs that touch runtime/Rust/build/codegen.
-  # Restores main's warm ASan and TSan compiler caches without saving.
-  san-pr:
-    name: fast PR sanitizers (ASan+UBSan and TSan)
+  # enabled (tsan_threaded) in parallel on PRs touching runtime/Rust/build/codegen.
+  # Each restores main's warm compiler cache without saving.
+  san-pr-asan:
+    name: fast PR ASan+UBSan (san_pr)
     needs: [changes, stanc-linux, browser-compiler]
     if: >-
       github.event_name == 'pull_request' &&
@@ -2082,7 +2082,99 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-    timeout-minutes: 60
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/pins
+      - name: Install the Clang C/C++ compiler
+        run: |
+          tools/with_retry.sh sh -c \
+            'sudo apt-get update && sudo apt-get install -y clang ccache'
+      - name: Fingerprint the Clang C++ compiler
+        id: toolchain
+        run: |
+          fingerprint=$("$CXX" --version | sha256sum | cut -d' ' -f1)
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+      - name: Fetch pinned dependencies
+        run: ./deps/fetch.sh
+      - name: Install the pinned compiler from the native build
+        uses: actions/download-artifact@v4
+        with:
+          name: stanc-linux-x86_64
+          path: deps/stanc3
+      - name: Check compiler provenance
+        run: |
+          test "$(cat deps/stanc3/stanc.src)" = "$STANC3_SRC_SHA"
+          chmod +x deps/stanc3/stanc
+          ./deps/stanc3/stanc --version
+      - name: Install the portable compiler from the browser-compiler job
+        uses: actions/download-artifact@v4
+        with:
+          name: browser-compilers
+          path: browser-compilers
+      - name: Stage stanli-compile
+        run: |
+          source tools/stanc_embed/provenance.sh
+          stanli_stancjs_artifact_matches browser-compilers/stanli_compiler_cli \
+            "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
+          install -m 755 browser-compilers/stanli_compiler_cli \
+            deps/stanc3/stanli-compile
+      - name: Swap, so an ASan cache miss degrades instead of OOM-killing
+        run: |
+          sudo fallocate -l 8G /mnt/swapfile-asan
+          sudo chmod 600 /mnt/swapfile-asan
+          sudo mkswap /mnt/swapfile-asan
+          sudo swapon /mnt/swapfile-asan
+      - name: Restore the ASan compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: >-
+            ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-
+      - name: Build san_pr targets under ASan+UBSan
+        run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+          ccache -z
+          cmake -B build-asan -DCMAKE_BUILD_TYPE=None \
+            -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
+            -DSTANLI_SANITIZE=address,signed-integer-overflow \
+            -DSTANLI_DEBUG_SWITCHES=ON \
+            -DSTANLI_ENABLE_JIT=OFF \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
+          cmake --build build-asan -j4 --target stanli_san_pr_tests
+          ccache -s
+      - name: ctest (ASan+UBSan san_pr)
+        run: >-
+          ctest --test-dir build-asan --timeout 600 --parallel "$(nproc)"
+          --output-on-failure -L san_pr
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+
+  san-pr-tsan:
+    name: fast PR TSan (tsan_threaded, JIT on)
+    needs: [changes, stanc-linux, browser-compiler]
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.changes.outputs.san_pr == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
 
@@ -2138,46 +2230,6 @@ jobs:
             "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" stancjs
           install -m 755 browser-compilers/stanli_compiler_cli \
             deps/stanc3/stanli-compile
-      - name: Swap, so an ASan cache miss degrades instead of OOM-killing
-        run: |
-          sudo fallocate -l 8G /mnt/swapfile-asan
-          sudo chmod 600 /mnt/swapfile-asan
-          sudo mkswap /mnt/swapfile-asan
-          sudo swapon /mnt/swapfile-asan
-      # Restores main's warm ASan ccache into the same .ccache path without
-      # saving, then removes it before restoring main's TSan ccache.
-      - name: Restore the ASan compiler cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .ccache
-          key: >-
-            ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
-          restore-keys: ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-
-      - name: Build san_pr targets under ASan+UBSan
-        run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
-          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
-          ccache -z
-          cmake -B build-asan -DCMAKE_BUILD_TYPE=None \
-            -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
-            -DSTANLI_SANITIZE=address,signed-integer-overflow \
-            -DSTANLI_DEBUG_SWITCHES=ON \
-            -DSTANLI_ENABLE_JIT=OFF \
-            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
-          cmake --build build-asan -j4 --target stanli_san_pr_tests
-          ccache -s
-          rm -rf .ccache
-      - name: ctest (ASan+UBSan san_pr)
-        run: |
-          ctest --test-dir build-asan --timeout 600 --parallel "$(nproc)" \
-            --output-on-failure -L san_pr
-          rm -rf build-asan
-        env:
-          ASAN_OPTIONS: detect_leaks=0
-          UBSAN_OPTIONS: print_stacktrace=1
       - name: Restore the TSan compiler cache
         uses: actions/cache/restore@v4
         with:
@@ -2202,8 +2254,8 @@ jobs:
           ccache -s
       - name: ctest (TSan tsan_threaded)
         run: >-
-          ctest --test-dir build-tsan --timeout 600 --output-on-failure
-          -L tsan_threaded -LE no_tsan
+          ctest --test-dir build-tsan --timeout 600 --parallel "$(nproc)"
+          --output-on-failure -L tsan_threaded -LE no_tsan
 
   # Native build with STANLI_ENABLE_JIT=OFF so the portable StanLIR Region
   # Interpreter stays continuously tested on Linux x86-64 independently of
@@ -2641,8 +2693,9 @@ jobs:
   pr-gate:
     name: manylinux_2_28_x86_64
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, static_checks, build, oracle, mac-replay, san-pr, windows,
-            browser-compiler, r-tests, stanc-embed-windows]
+    needs: [changes, static_checks, build, oracle, mac-replay, san-pr-asan,
+            san-pr-tsan, windows, browser-compiler, r-tests,
+            stanc-embed-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -2657,7 +2710,8 @@ jobs:
           MAC_REPLAY: ${{ needs.changes.outputs.mac_replay }}
           MAC_REPLAY_RESULT: ${{ needs.mac-replay.result }}
           SAN_PR: ${{ needs.changes.outputs.san_pr }}
-          SAN_PR_RESULT: ${{ needs.san-pr.result }}
+          SAN_PR_ASAN_RESULT: ${{ needs.san-pr-asan.result }}
+          SAN_PR_TSAN_RESULT: ${{ needs.san-pr-tsan.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           COMPILER_RESULT: ${{ needs.browser-compiler.result }}
           R_RESULT: ${{ needs.r-tests.result }}
@@ -2674,13 +2728,16 @@ jobs:
             false) test "$MAC_REPLAY_RESULT" = skipped ;;
             *) exit 1 ;;
           esac
-          # The fast PR sanitizer gate runs exactly when the scope selected it,
-          # and only a full build selects it.
+          # The fast PR sanitizer gates run in parallel exactly when the scope
+          # selected them, and only a full build selects them.
           case "$SAN_PR" in
             true)
               test "$HEAVY" = true
-              test "$SAN_PR_RESULT" = success ;;
-            false) test "$SAN_PR_RESULT" = skipped ;;
+              test "$SAN_PR_ASAN_RESULT" = success
+              test "$SAN_PR_TSAN_RESULT" = success ;;
+            false)
+              test "$SAN_PR_ASAN_RESULT" = skipped
+              test "$SAN_PR_TSAN_RESULT" = skipped ;;
             *) exit 1 ;;
           esac
           if [ -n "$ARTIFACT_RUN" ]; then

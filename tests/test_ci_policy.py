@@ -305,27 +305,29 @@ class CiPolicyTest(unittest.TestCase):
         self.assertNotIn("-R ", tsan_ctest)
 
     def test_san_pr_runs_on_selected_pull_requests_and_reuses_caches(self):
-        job = self.jobs["san-pr"]
-        self.assertEqual(sorted(job["needs"]),
-                         ["browser-compiler", "changes", "stanc-linux"])
-        for event in ("pull_request", "push", "workflow_dispatch"):
-            for selected in ("true", "false"):
-                with self.subTest(event=event, selected=selected):
-                    active = event == "pull_request" and selected == "true"
-                    self.assertEqual(enabled(job, event, san_pr=selected), active)
-                    if active:
-                        self.assertTrue(enabled(self.jobs["stanc-linux"], event,
-                                                san_pr=selected))
-                        self.assertTrue(enabled(self.jobs["browser-compiler"],
-                                                event, san_pr=selected))
-        for tag in ("refs/tags/v1.0.0", "refs/tags/npm-v1.0.0"):
-            self.assertFalse(enabled(job, "push", ref=tag, san_pr="true"))
-        # Read-only cache reuse: matches main's ASan and TSan cache keys/paths.
-        uses = [step.get("uses", "") for step in job["steps"]]
-        self.assertFalse(any(use.startswith("actions/cache/save") for use in uses))
-        asan_restore = self.cache_step(job["steps"], "Restore the ASan compiler cache")
+        asan_job = self.jobs["san-pr-asan"]
+        tsan_job = self.jobs["san-pr-tsan"]
+        for name, job in (("san-pr-asan", asan_job), ("san-pr-tsan", tsan_job)):
+            with self.subTest(job=name):
+                self.assertEqual(sorted(job["needs"]),
+                                 ["browser-compiler", "changes", "stanc-linux"])
+                for event in ("pull_request", "push", "workflow_dispatch"):
+                    for selected in ("true", "false"):
+                        active = event == "pull_request" and selected == "true"
+                        self.assertEqual(enabled(job, event, san_pr=selected), active)
+                        if active:
+                            self.assertTrue(enabled(self.jobs["stanc-linux"], event,
+                                                    san_pr=selected))
+                            self.assertTrue(enabled(self.jobs["browser-compiler"],
+                                                    event, san_pr=selected))
+                for tag in ("refs/tags/v1.0.0", "refs/tags/npm-v1.0.0"):
+                    self.assertFalse(enabled(job, "push", ref=tag, san_pr="true"))
+                # Read-only cache reuse.
+                uses = [step.get("uses", "") for step in job["steps"]]
+                self.assertFalse(any(use.startswith("actions/cache/save") for use in uses))
+        asan_restore = self.cache_step(asan_job["steps"], "Restore the ASan compiler cache")
         asan_main = self.cache_step(self.jobs["asan"]["steps"], "Restore the compiler cache")
-        tsan_restore = self.cache_step(job["steps"], "Restore the TSan compiler cache")
+        tsan_restore = self.cache_step(tsan_job["steps"], "Restore the TSan compiler cache")
         tsan_main = self.cache_step(self.jobs["tsan"]["steps"], "Restore the compiler cache")
         for pr_cache, main_cache in ((asan_restore, asan_main),
                                      (tsan_restore, tsan_main)):
@@ -334,10 +336,10 @@ class CiPolicyTest(unittest.TestCase):
             for field in ("key", "restore-keys"):
                 self.assertEqual(self.render(pr_cache["with"][field], {}),
                                  self.render(main_cache["with"][field], {}))
-        asan_build = self.step("san-pr", "Build san_pr targets under ASan+UBSan")["run"]
-        asan_ctest = self.step("san-pr", "ctest (ASan+UBSan san_pr)")["run"]
-        tsan_build = self.step("san-pr", "Build tsan_threaded targets under TSan (JIT on)")["run"]
-        tsan_ctest = self.step("san-pr", "ctest (TSan tsan_threaded)")["run"]
+        asan_build = self.step("san-pr-asan", "Build san_pr targets under ASan+UBSan")["run"]
+        asan_ctest = self.step("san-pr-asan", "ctest (ASan+UBSan san_pr)")["run"]
+        tsan_build = self.step("san-pr-tsan", "Build tsan_threaded targets under TSan (JIT on)")["run"]
+        tsan_ctest = self.step("san-pr-tsan", "ctest (TSan tsan_threaded)")["run"]
         self.assertIn("-DSTANLI_ENABLE_JIT=OFF", asan_build)
         self.assertIn("--target stanli_san_pr_tests", asan_build)
         self.assertIn("-L san_pr", asan_ctest)
@@ -556,7 +558,8 @@ class CiPolicyTest(unittest.TestCase):
             expected = {"changes": "success", "static_checks": "success",
                         "build": "success" if heavy == "true" else "skipped",
                         "oracle": "success" if heavy == "true" else "skipped",
-                        "mac-replay": "skipped", "san-pr": "skipped",
+                        "mac-replay": "skipped", "san-pr-asan": "skipped",
+                        "san-pr-tsan": "skipped",
                         "windows": "success" if heavy == "true" else "skipped",
                         "browser-compiler": "success" if heavy == "true" else "skipped",
                         "r-tests": "success" if heavy == "true" else "skipped",
@@ -574,7 +577,8 @@ class CiPolicyTest(unittest.TestCase):
     def test_required_gate_needs_the_mac_replay_when_it_was_selected(self):
         heavy = {"changes": "success", "static_checks": "success",
                  "build": "success", "oracle": "success",
-                 "mac-replay": "success", "san-pr": "skipped",
+                 "mac-replay": "success", "san-pr-asan": "skipped",
+                 "san-pr-tsan": "skipped",
                  "windows": "success",
                  "browser-compiler": "success", "r-tests": "success",
                  "stanc-embed-windows": "success"}
@@ -596,16 +600,18 @@ class CiPolicyTest(unittest.TestCase):
     def test_required_gate_needs_san_pr_when_selected(self):
         heavy = {"changes": "success", "static_checks": "success",
                  "build": "success", "oracle": "success",
-                 "mac-replay": "skipped", "san-pr": "success",
+                 "mac-replay": "skipped", "san-pr-asan": "success",
+                 "san-pr-tsan": "success",
                  "windows": "success",
                  "browser-compiler": "success", "r-tests": "success",
                  "stanc-embed-windows": "success"}
         self.assertEqual(self.gate("true", heavy, san_pr="true"), 0)
-        for result in ("failure", "cancelled", "skipped", ""):
-            with self.subTest(result=result):
-                self.assertNotEqual(self.gate(
-                    "true", dict(heavy, **{"san-pr": result}),
-                    san_pr="true"), 0)
+        for leg in ("san-pr-asan", "san-pr-tsan"):
+            for result in ("failure", "cancelled", "skipped", ""):
+                with self.subTest(leg=leg, result=result):
+                    self.assertNotEqual(self.gate(
+                        "true", dict(heavy, **{leg: result}),
+                        san_pr="true"), 0)
         self.assertNotEqual(self.gate("true", heavy, san_pr="false"), 0)
         for invalid in ("", "unknown"):
             self.assertNotEqual(self.gate("true", heavy, san_pr=invalid), 0)
@@ -651,7 +657,8 @@ class CiPolicyTest(unittest.TestCase):
     def test_required_gate_for_r_only_needs_the_r_tests(self):
         expected = {"changes": "success", "static_checks": "success",
                     "build": "skipped", "oracle": "skipped",
-                    "mac-replay": "skipped", "san-pr": "skipped",
+                    "mac-replay": "skipped", "san-pr-asan": "skipped",
+                    "san-pr-tsan": "skipped",
                     "windows": "skipped",
                     "browser-compiler": "skipped", "r-tests": "success",
                     "stanc-embed-windows": "skipped"}
