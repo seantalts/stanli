@@ -250,6 +250,99 @@ class LedgerTrueValues(unittest.TestCase):
         self.assertEqual(self.la.farthest(entry, self.ref, {})["stanli"], math.inf)
 
 
+class LedgerNewTrueValues(unittest.TestCase):
+    """How ledger_accuracy.py --add-true-values adds entries for the values
+    of a model that have no true value."""
+
+    setUp = LedgerTrueValues.setUp
+
+    def add(self, have=None, h=None, ref=None, got=None, model="m"):
+        return self.la.new_truth_entries(model, have or {}, h or self.h,
+                                         ref or self.ref, got or self.got)
+
+    def test_every_value_without_a_true_value_gets_one(self):
+        entries, refused = self.add()
+        self.assertEqual(sorted(entries), ["grad", "lp", "wa"])
+        self.assertEqual(entries["grad"]["method"], "fd")
+        self.assertEqual(entries["lp"]["method"], "direct")
+        # Point 2 is one that CmdStan rejects.
+        self.assertEqual(set(entries["grad"]["points"]), {"0", "1"})
+        self.assertEqual(set(entries["grad"]["points"]["0"]), {"grad[1]", "grad[2]"})
+        stored = entries["grad"]["points"]["1"]["grad[2]"]
+        self.assertEqual(metrics.exact(stored["value"]), self.true)
+        self.assertEqual(stored["scale"], 2.0)
+        # wa a is 0 in CmdStan and in the true value at point 1, so it has
+        # no scale there.
+        self.assertEqual(set(entries["wa"]["points"]["0"]), {"wa a", "wa b"})
+        self.assertEqual(set(entries["wa"]["points"]["1"]), {"wa b"})
+        self.assertIn(("wa a", 1, self.la.ZERO_SCALE), refused)
+        # The bound is stanli's largest distance: grad[2] is 1 ULP of 2 away.
+        self.assertEqual(entries["grad"]["bound"], 1)
+        self.assertEqual(entries["lp"]["bound"], 0)
+        ledger = {"schema": 4, "true_values": {"main": {"m": entries}}}
+        self.assertEqual(v_problems(ledger), [])
+
+    def test_values_that_have_an_entry_are_left_alone(self):
+        have = {"lp": {}, "grad[2]": {}, "wa": {}}
+        entries, _ = self.add(have=have)
+        self.assertEqual(sorted(entries), ["grad"])
+        self.assertEqual(set(entries["grad"]["points"]["0"]), {"grad[1]"})
+
+    def test_a_value_that_fails_the_default_contract_gets_none(self):
+        # stanli 40 ULP of 2 from the true value, CmdStan 30: farther than
+        # both the bound (at most 20 ULP of 2) and CmdStan.
+        got = {p: row[:2] + [2.0 + 70 * math.ulp(2.0)] + row[3:]
+               for p, row in self.got.items()}
+        entries, refused = self.add(got=got)
+        self.assertEqual(set(entries["grad"]["points"]["0"]), {"grad[1]"})
+        why = [w for n, p, w in refused if n == "grad[2]" and p == 0][0]
+        self.assertTrue(why.startswith("fails the default contract"), why)
+        self.assertIn("stanli 40.0", why)
+        self.assertIn("CmdStan 30.0", why)
+
+    def test_a_value_that_passes_by_cmdstan_s_distance_sets_no_bound(self):
+        # stanli 15 ULP of 2 from the true value: over the bound (10 ULP of
+        # 2 here), but closer than CmdStan (30). The contract passes it
+        # against CmdStan on every platform, so its distance is not a bound.
+        got = {p: row[:2] + [2.0 + 15 * math.ulp(2.0)] + row[3:]
+               for p, row in self.got.items()}
+        entries, refused = self.add(got=got)
+        self.assertEqual(set(entries["grad"]["points"]["0"]), {"grad[1]", "grad[2]"})
+        self.assertEqual(entries["grad"]["bound"], 0)
+
+    def test_coordinates_of_a_directional_run_get_true_values(self):
+        h = {"points": {p: {k: x for k, x in o.items() if k != "grad"}
+                        for p, o in self.h["points"].items()}}
+        for o in h["points"].values():
+            o["method"] = "directional"
+            o["grad_coord"] = {"2": str(self.true)}
+        entries, _ = self.add(h=h)
+        self.assertEqual(set(entries["grad"]["points"]["0"]), {"grad[2]"})
+        self.assertEqual(entries["grad"]["method"], "fd")
+
+    def test_the_exclusion_list_holds(self):
+        with mock.patch.dict(self.la.NO_TRUE_VALUE, {"m": {"wa *": "amplifies"}}):
+            entries, refused = self.add()
+        self.assertNotIn("wa", entries)
+        self.assertIn(("wa b", None, "amplifies"), refused)
+        model = [m for m, why in self.la.NO_TRUE_VALUE.items()
+                 if isinstance(why, str)][0]
+        entries, refused = self.add(model=model)
+        self.assertEqual(entries, {})
+        self.assertEqual(refused, [(None, None, self.la.NO_TRUE_VALUE[model])])
+
+    def test_a_failed_run_adds_nothing(self):
+        entries, refused = self.add(h={"error": "Unsupported: density wiener"})
+        self.assertEqual(entries, {})
+        self.assertEqual(refused, [(None, None, "Unsupported: density wiener")])
+
+
+def v_problems(ledger):
+    sys.path.insert(0, str(REPO / "tools"))
+    import verify_refs
+    return verify_refs.truth_problems(ledger)
+
+
 class Directions(unittest.TestCase):
     def test_unit_length_and_deterministic(self):
         a = metrics.direction("m:0:1", 50)

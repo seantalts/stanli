@@ -3,7 +3,7 @@
 
   tools/hp/ledger_accuracy.py [HP_DIR] [--check BIN] [--only MODEL ...]
       [--switch NAME ...] [--fast-math] [--json OUT]
-      [--census] [--write-true-values]
+      [--census] [--write-true-values] [--add-true-values]
 
 With no mode, the script runs stanli_check at the points of each entry in
 the ledger's true_values for the main corpus, and reports the value of the
@@ -26,6 +26,14 @@ bound. It keeps the bounds that
 other platforms measured (platform_bounds). An entry that cannot be
 refreshed keeps what it had, and the run prints why. It adds no entries.
 
+--add-true-values adds true values from HP_DIR for the values of the --only
+models of the main corpus that have none: lp, the gradient entries that the
+run has (all of them from a full finite difference, else the coordinates of
+--grad-index and --coord-sample), and the write_array columns of a --wa run.
+A value gets its true value at the points where stanli passes the default
+contract against it; the run prints every value and point that it leaves
+out, and why.
+
 --switch NAME runs stanli_check once more per name with STANLI_NAME=1 set
 (for example NO_REROLL, REGION_MAP=0 for a switch that needs a value, or
 NO_REROLL+NO_PARTITION for several at once), and adds a column per switch.
@@ -43,6 +51,7 @@ from decimal import Decimal
 from fractions import Fraction
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import contract  # noqa: E402
 import metrics  # noqa: E402
 from common import REPO, load_case, v  # noqa: E402
 
@@ -108,9 +117,13 @@ def true_value(name, hpt, rv, cw):
     if name == "lp":
         text, scale = hpt["lp"], abs(rv[0])
     elif name.startswith("grad["):
-        if hpt.get("method") != "fd" or "grad" not in hpt:
+        coord = hpt.get("grad_coord", {}).get(name[5:-1])
+        if coord is not None:
+            text = coord
+        elif hpt.get("method") != "fd" or "grad" not in hpt:
             return None, hpt.get("grad_skipped") or "directional derivatives only"
-        text = hpt["grad"][int(name[5:-1]) - 1]
+        else:
+            text = hpt["grad"][int(name[5:-1]) - 1]
         scale = max([abs(x) for x in rv[1:] if math.isfinite(x)] or [0.0])
     else:
         column = name[3:]
@@ -230,6 +243,116 @@ def truth_entry(model, label, old, h, ref, got):
     if old.get("platform_bounds"):
         entry["platform_bounds"] = dict(old["platform_bounds"])
     return entry, None
+
+
+def value_names(hpt, rv):
+    """The labels of the values at one point that have an 80-digit value:
+    lp, the gradient entries (all of them from a full finite difference,
+    else the sampled coordinates), and the write_array columns."""
+    names = ["lp"]
+    if hpt.get("method") == "fd" and "grad" in hpt:
+        names += ["grad[%d]" % i for i in range(1, len(rv))]
+    else:
+        names += ["grad[%s]" % i for i in sorted(hpt.get("grad_coord", {}), key=int)]
+    names += ["wa " + c for c in (hpt.get("wa") or {}).get("names", [])]
+    return names
+
+
+def new_truth_entries(model, have, h, ref, got):
+    """({label: new true-value entry}, refused) for the values of `model`
+    that no entry in `have` (the model's true_values) covers.
+
+    lp gets an entry of its own; the gradient entries and the write_array
+    columns get one kind entry each ("grad", "wa"), unless the model already
+    has one. A value gets a true value at each point where the 80-digit run
+    has one and stanli passes the default contract (tools/hp/contract.py)
+    against it. The bound of an entry is stanli's largest distance from the
+    true values that pass the contract's own bound; a value that passes only
+    by being no farther than CmdStan passes that way on every platform. refused lists (value label,
+    point, why) for every value or point left out, with None for all."""
+    whole = no_true_value(model, "")
+    if isinstance(NO_TRUE_VALUE.get(model), str):
+        return {}, [(None, None, whole)]
+    if h is None:
+        return {}, [(None, None, "no 80-digit run")]
+    if h.get("error"):
+        return {}, [(None, None, h["error"][:80])]
+    entries, dist, refused = {}, {}, []
+    for ps, rp in sorted(ref["points"].items()):
+        hpt = h.get("points", {}).get(ps)
+        if not rp.get("values") or not hpt:
+            continue
+        p = int(ps)
+        rv = [float(x) for x in rp["values"]]
+        cw = wa_ref(rp)
+        for name in value_names(hpt, rv):
+            label = name if name == "lp" else v.output_kind(name)
+            if name in have or label in have:
+                continue
+            why = no_true_value(model, name)
+            if why is not None:
+                if (name, None, why) not in refused:
+                    refused.append((name, None, why))
+                continue
+            stored, missing = true_value(name, hpt, rv, cw)
+            if stored is None:
+                refused.append((name, p, missing))
+                continue
+            x = stanli_value(name, got.get(p))
+            if x is None:
+                refused.append((name, p, "stanli gave no value"))
+                continue
+            c = cmdstan_value(name, rv, cw)
+            floor = stored[1] if label == "grad" else 0.0
+            res = contract.check(x, stored[0], A=0.0, floor=floor, cmdstan=c)
+            t = metrics.exact(stored[0])
+            ds = metrics.ulps_from_truth(x, t, stored[1])
+            if res["verdict"] not in ("pass", "cmdstan"):
+                dc = (metrics.ulps_from_truth(c, t, stored[1]) if c is not None
+                      else math.inf)
+                refused.append((name, p, "fails the default contract: stanli %.1f, CmdStan "
+                                "%.1f scaled ULP from the true value" % (ds, dc)))
+                continue
+            e = entries.setdefault(label, {
+                "bound": 0, "method": "fd" if label == "grad" else "direct",
+                "platform": v.native_platform(), "points": {}})
+            e["points"].setdefault(ps, {})[name] = {"value": stored[0], "scale": stored[1]}
+            # A value that passes only by CmdStan's distance passes that way
+            # on every platform; its own distance is no bound.
+            if res["verdict"] == "pass":
+                dist[label] = max(dist.get(label, 0.0), ds)
+    for label, e in entries.items():
+        e["bound"] = math.ceil(dist.get(label, 0.0))
+    return entries, refused
+
+
+def add_true_values(a, refs, tmp):
+    """Add true values from HP_DIR for the values of the --only models of the
+    main corpus that have none."""
+    path = pathlib.Path(a.ledger)
+    ledger = v.load_ulp_ledger(path)
+    section = ledger["true_values"].setdefault("main", {})
+    added = 0
+    for model in a.only:
+        f = pathlib.Path(a.hp) / (model + ".json")
+        h = json.loads(f.read_text()) if f.exists() else None
+        stan, dj, ref = load_case(model, tmp, refs)
+        got = ({int(p): run(a.check, stan, dj, int(p), {}, False)
+                for p, rp in ref["points"].items() if rp.get("values")}
+               if h and not h.get("error") else {})
+        entries, refused = new_truth_entries(model, section.get(model, {}), h, ref, got)
+        for label, e in sorted(entries.items()):
+            n = sum(len(vals) for vals in e["points"].values())
+            added += n
+            section.setdefault(model, {})[label] = e
+            print("%-40s %-6s %5d values, bound %d" % (model, label, n, e["bound"]))
+        for name, p, why in refused:
+            print("%-40s %-24s %s no true value: %s" % (
+                model, name or "(all)", "" if p is None else "point %d" % p, why))
+        sys.stdout.flush()
+    path.write_text(json.dumps(ledger, indent=1, sort_keys=True) + "\n")
+    v.load_ulp_ledger(path)
+    print("\n%d values added" % added)
 
 
 def write_true_values(a, refs, tmp):
@@ -354,9 +477,14 @@ def main():
     ap.add_argument("--write-true-values", action="store_true",
                     help="refresh the true values and bounds of the ledger's existing "
                          "true_values entries from HP_DIR")
+    ap.add_argument("--add-true-values", action="store_true",
+                    help="add true values from HP_DIR for the values of the --only "
+                         "models that have none")
     a = ap.parse_args()
-    if (a.census or a.write_true_values) and not a.hp:
-        ap.error("--census and --write-true-values need HP_DIR")
+    if (a.census or a.write_true_values or a.add_true_values) and not a.hp:
+        ap.error("--census, --write-true-values and --add-true-values need HP_DIR")
+    if a.add_true_values and not a.only:
+        ap.error("--add-true-values needs --only")
     refs, _ = v.replay_refs(v.native_platform(), "clang")
     tmp = tempfile.mkdtemp()
     configs = [("default", {})] + [(s, {"STANLI_" + x.split("=")[0]: (x.split("=") + ["1"])[1]
@@ -365,6 +493,8 @@ def main():
         return census(a, configs, refs, tmp)
     if a.write_true_values:
         return write_true_values(a, refs, tmp)
+    if a.add_true_values:
+        return add_true_values(a, refs, tmp)
     truth_values = v.truth_section(v.load_ulp_ledger(pathlib.Path(a.ledger)), "main")
     out = score_entries(a, truth_values, configs, refs, tmp)
     if a.json:
