@@ -1070,6 +1070,7 @@ fn build(
             lazy_plans: Default::default(),
             light_depth: 0,
             held: Vec::new(),
+            peeled_last: false,
             light_base: 0,
             chunks,
             facts,
@@ -1285,8 +1286,9 @@ struct SlotFacts {
 }
 
 /// The outputs of Const and Arg ops whose `vals` slots hold a copy of the
-/// pool or the data that never changes: two or more elements (scalars stay
-/// with the promotion and integer-shadow machinery), written by that op
+/// pool or the data that never changes: any Const, whose reads become
+/// constants (`ld_raw`) and integer shadows (`shadow`), and Args of two or
+/// more elements (scalars stay with the promotion machinery), written by that op
 /// alone in the whole module (no other op output and no region argument),
 /// no other value of the module overlaps the slots, and no function has the
 /// value as a parameter or result, which the caller writes or reads in
@@ -1299,7 +1301,7 @@ struct SlotFacts {
 /// readers outside generated code.
 fn sources(m: &Module) -> HashMap<u32, (Sp, i64)> {
     let mut out = fixed_values(m);
-    out.retain(|&v, _| m.ty(v).len >= 2);
+    out.retain(|&v, &mut (sp, _)| m.ty(v).len >= 2 || sp == Sp::Pool);
     out
 }
 
@@ -1368,11 +1370,11 @@ fn fixed_values(m: &Module) -> HashMap<u32, (Sp, i64)> {
 /// Function `fi` as built for a whole-function compile, in Cranelift's
 /// text form, for tests of the code's shape.
 #[cfg(test)]
-pub(crate) fn function_clif(m: &Module, fi: u32) -> Result<String, Fail> {
+pub(crate) fn function_clif(m: &Module, fi: u32, level: u32) -> Result<String, Fail> {
     let target = make_isa(&crate::Options {
         abi_version: crate::slr1::ABI_VERSION,
         flags: 0,
-        opt_level: 2,
+        opt_level: level,
         reserved: 0,
     })?;
     let f = &m.functions[fi as usize];
@@ -1991,8 +1993,13 @@ fn merge_ranges(mut r: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
 /// One level of region nesting during lowering.
 struct Scope {
     /// A loop body stores its dirty slots at the end of every iteration;
-    /// an `If` arm passes them to the enclosing scope.
+    /// an `If` arm in a loop stores them when it ends, unless the loop is
+    /// `peeled`: then it passes them to the enclosing scope.
     is_loop: bool,
+    /// An iteration of a loop whose last iteration is a separate copy (see
+    /// `counted_loop`): the fast iterations store nothing, and the last
+    /// one stores every slot that any arm of the body may write.
+    peeled: bool,
     /// A loop iteration that a final iteration follows (see
     /// `counted_loop`). It stores nothing: the final iteration's code
     /// writes every slot that the body may write, so its stores leave each
@@ -2095,6 +2102,8 @@ struct Lower<'a, 'b> {
     /// One-element cells that a loop of `each_holding` keeps in variables,
     /// as a light loop keeps its promoted slots.
     held: Vec<(Sp, i64)>,
+    /// The next `iteration` is the last one of a peeled loop.
+    peeled_last: bool,
     /// The length of `scopes` when the outermost light loop was entered.
     /// Only the scopes above it defer the stores of promoted slots: code
     /// after that loop reads its slots from memory, even when a loop that
@@ -2342,6 +2351,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.ld_raw(m, i)
     }
     fn ld_raw(&mut self, m: Mem, i: Ix) -> Value {
+        // The pool is known when the module compiles.
+        if let (Sp::Pool, Ix::C(c)) = (m.sp, i) {
+            if let Some(&x) = self.m.pool.get((m.off + c) as usize) {
+                return self.fconst(x);
+            }
+        }
         if let Some(key) = self.slot_of(m, i) {
             let v = self.var_of(key);
             return self.b.use_var(v);
@@ -2379,7 +2394,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                 return;
             }
             let base = self.light_base;
-            match self.scopes[base..].iter_mut().rev().find(|s| s.is_loop) {
+            // Inside a loop, a write is stored when the innermost scope
+            // around it ends: a trip, or an arm (`pop_scope`).
+            let target = if self.scopes[base..].iter().any(|s| s.is_loop) {
+                self.scopes[base..].last_mut()
+            } else {
+                None
+            };
+            match target {
                 Some(s) => {
                     if s.dirty_set.insert(key) {
                         s.dirty.push(key);
@@ -2577,6 +2599,13 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
     /// The shadow of scalar `v` and its range, where one is exact here.
     fn shadow(&mut self, v: u32) -> Option<(Value, Range)> {
+        // A Const integer (`SlotFacts::consts`), as its op's shadow was.
+        if let Some(&at) = self.facts.consts.get(&v) {
+            let c = self.m.pool.get(at as usize).copied().unwrap_or(0.5);
+            if self.len(v) == 1 && c == c.trunc() && c.abs() <= EXACT_F64_INT as f64 {
+                return Some((self.iconst(c as i64), (c as i64, c as i64)));
+            }
+        }
         let slot = self.shadow_slot(v)?;
         let &r = self.marks.get(&slot)?;
         let s = if r.0 == r.1 {
@@ -2665,6 +2694,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.scopes.push(Scope {
             is_loop,
             fast,
+            peeled: fast,
             body: NONE,
             dirty: Vec::new(),
             dirty_set: Default::default(),
@@ -2685,16 +2715,48 @@ impl<'a, 'b> Lower<'a, 'b> {
             return;
         }
         let base = self.light_base.min(self.scopes.len());
+        // An arm stores what it wrote when it ends. Deferring the stores to
+        // the trip's end would make every join after the arm merge the
+        // variables of those slots, and the loop carry them, even when
+        // nothing after the arm reads them (the arms of a recorded loop,
+        // one per shape, each write their own slots).
+        let peeled = self.scopes[base..]
+            .iter()
+            .rev()
+            .find(|p| p.is_loop)
+            .is_some_and(|p| p.peeled);
+        let (now, defer): (Vec<_>, Vec<_>) = if s.is_loop || peeled {
+            (Vec::new(), s.dirty)
+        } else {
+            (s.dirty, Vec::new())
+        };
+        let local = if now.is_empty() {
+            Default::default()
+        } else {
+            self.local_slots()
+        };
+        for key in now {
+            if self.ghost || local.contains(&key.1) {
+                continue;
+            }
+            let v = self.var_of(key);
+            let x = self.b.use_var(v);
+            let (p, k) = self.slot_addr(key);
+            self.b.ins().store(mem(), x, p, k);
+        }
+        if defer.is_empty() {
+            return;
+        }
         match self.scopes[base..].iter_mut().rev().find(|p| p.is_loop) {
             Some(p) => {
-                for key in s.dirty {
+                for key in defer {
                     if p.dirty_set.insert(key) {
                         p.dirty.push(key);
                     }
                 }
             }
             None => {
-                for key in s.dirty {
+                for key in defer {
                     let v = self.var_of(key);
                     let x = self.b.use_var(v);
                     let (p, k) = self.slot_addr(key);
@@ -5783,6 +5845,11 @@ impl<'a, 'b> Lower<'a, 'b> {
     ) -> Result<(), Fail> {
         self.push_scope(true, fast);
         self.scopes.last_mut().unwrap().body = body;
+        // The last iteration after fast ones (`counted_loop`).
+        if !fast && self.peeled_last {
+            self.scopes.last_mut().unwrap().peeled = true;
+            self.peeled_last = false;
+        }
         f(self)?;
         self.flush_loop();
         self.pop_scope();
@@ -5823,6 +5890,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let any = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, trip, 0);
         self.b.ins().brif(any, fin, &[], after, &[]);
         self.b.switch_to_block(fin);
+        self.peeled_last = true;
         self.iteration(false, body_region, |l| body(l, last))?;
         self.b.ins().jump(after, &[]);
         self.b.switch_to_block(after);

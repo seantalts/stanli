@@ -1912,12 +1912,19 @@ fn immutable_consts_and_args_are_read_in_place() {
         let (r, _) = sourced(true);
         let slr = b.serialize(&offsets());
         let rslr = r.serialize(&offsets());
+        // Scalar Consts are read from the pool too; the rest are vectors.
+        let longer = |m: &crate::slr1::Module| -> Vec<u32> {
+            let mut v: Vec<u32> = crate::lower::sourced_values(m)
+                .into_iter()
+                .filter(|&v| m.ty(v).len >= 2)
+                .collect();
+            v.sort();
+            v
+        };
         let m = crate::slr1::decode(&slr).unwrap();
-        let mut aliased = crate::lower::sourced_values(&m);
-        aliased.sort();
-        assert_eq!(aliased, vs);
+        assert_eq!(longer(&m), vs);
         let rm = crate::slr1::decode(&rslr).unwrap();
-        assert!(crate::lower::sourced_values(&rm).is_empty());
+        assert!(longer(&rm).is_empty());
 
         // Every slot starts as NaN: a read of c or x from vals would show.
         let j = jit(&slr, level);
@@ -1972,7 +1979,8 @@ fn a_const_that_an_insert_overwrites_is_copied_every_run() {
     b.target_add(r);
     b.entries[0] = fwd;
     let slr = b.serialize(&offsets());
-    assert!(crate::lower::sourced_values(&crate::slr1::decode(&slr).unwrap()).is_empty());
+    let sourced = crate::lower::sourced_values(&crate::slr1::decode(&slr).unwrap());
+    assert!(!sourced.contains(&c) && !sourced.contains(&y));
     let table = callouts();
     for level in [0, 2] {
         let j = jit(&slr, level);
@@ -2769,7 +2777,7 @@ fn paired_loops_count_elements() {
         let n_adj = b.functions[bwd as usize].n_adj;
         let slr = b.serialize(&offsets());
         let m = crate::slr1::decode(&slr).unwrap();
-        let clif = crate::lower::function_clif(&m, bwd).unwrap();
+        let clif = crate::lower::function_clif(&m, bwd, 2).unwrap();
         assert!(
             !clif
                 .lines()
@@ -2829,7 +2837,7 @@ fn division_pullback_divides_only_for_its_grouping() {
         let n_adj = b.functions[bwd as usize].n_adj;
         let slr = b.serialize(&offsets());
         let m = crate::slr1::decode(&slr).unwrap();
-        let clif = crate::lower::function_clif(&m, bwd).unwrap();
+        let clif = crate::lower::function_clif(&m, bwd, 2).unwrap();
         assert!(!clif.contains("select"), "both groupings:\n{clif}");
         let j = jit(&slr, level);
         let data = [&av[..], &bv[..], &[0.0; 3], &tv[..]].concat();
@@ -2889,7 +2897,7 @@ fn broadcast_adjoint_is_summed_in_a_variable() {
         let n_adj = b.functions[bwd as usize].n_adj;
         let slr = b.serialize(&offsets());
         let m = crate::slr1::decode(&slr).unwrap();
-        let clif = crate::lower::function_clif(&m, bwd).unwrap();
+        let clif = crate::lower::function_clif(&m, bwd, 2).unwrap();
         assert!(
             clif.lines()
                 .any(|l| l.starts_with("block") && l.contains(": f64")),
@@ -2906,5 +2914,147 @@ fn broadcast_adjoint_is_summed_in_a_variable() {
             want += ts[i] * zs[i];
         }
         assert_eq!(t.adj[0].to_bits(), want.to_bits(), "level {level}");
+    }
+}
+
+/// A scalar Const that a light loop reads is a constant where it is read,
+/// as the pool is known when the module compiles: it is not a variable that
+/// the loop carries and every join in the body merges. Only the carried sum
+/// and the If's result remain block parameters.
+#[test]
+fn constants_are_not_carried_through_loops() {
+    let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
+    {
+        let mut b = Builder::new();
+        let fwd = b.begin_function();
+        let x = b.arg(xs.len() as i32, 0);
+        let lo = b.konst(0.0);
+        let nb = b.arg(1, xs.len() as u32);
+        let hi = b.extract(nb, lo);
+        let z = b.konst(0.0);
+        let two = b.konst(2.0);
+        let one = b.konst(1.0);
+        let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+            let xi = b.extract(x, iv);
+            let pos = b.cmp(C_GT, xi, z);
+            let r = b.if_else(
+                pos,
+                1,
+                |b| {
+                    let u = b.binary(B_MUL, xi, xi);
+                    let w = b.binary(B_MUL, u, two);
+                    let w2 = b.binary(B_ADD, w, u);
+                    vec![w2]
+                },
+                |b| {
+                    let v = b.binary(B_ADD, xi, one);
+                    let v2 = b.binary(B_MUL, v, v);
+                    vec![v2]
+                },
+            );
+            vec![b.binary(B_ADD, c[0], r[0])]
+        });
+        b.target_add(out[0]);
+        b.entries[0] = fwd;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, fwd, 2).unwrap();
+        let most = clif
+            .lines()
+            .filter(|l| l.starts_with("block"))
+            .map(|l| l.matches(": f64").count())
+            .max()
+            .unwrap_or(0);
+        assert!(most <= 2, "{most} f64 block parameters:\n{clif}");
+        let mut data = xs.to_vec();
+        data.push((xs.len() - 1) as f64);
+        let (rc, t) = run_once(&b, &data, &|_| {});
+        assert_eq!(rc, 0);
+        let mut acc = 0.0f64;
+        for xi in xs {
+            acc += if xi > 0.0 {
+                let u = xi * xi;
+                u * 2.0 + u
+            } else {
+                (xi + 1.0) * (xi + 1.0)
+            };
+        }
+        assert_eq!(t.f.lp.to_bits(), acc.to_bits());
+    }
+}
+
+/// A promoted slot that only values defined in If arms occupy is stored at
+/// the end of the arm that writes it, not at the end of the trip: only that
+/// arm can read it, so it needs no variable that every join merges and the
+/// loop carries. Another function reads it afterwards (here entry 1), and
+/// memory holds the last arm's write, as in the interpreter. Opt level 0
+/// keeps the last trip in the loop: a peeled loop's fast trips store
+/// nothing, so their arms defer to the last trip.
+#[test]
+fn arm_slots_are_stored_in_their_arm() {
+    let xs = [0.5, -1.25, 2.0, 3.5, -0.75, 1.5];
+    let mut b = Builder::new();
+    b.messages = vec![b"m".to_vec()];
+    let fwd = b.begin_function();
+    let x = b.arg(xs.len() as i32, 0);
+    let lo = b.konst(0.0);
+    let nb = b.arg(1, xs.len() as u32);
+    let hi = b.extract(nb, lo);
+    let z = b.konst(0.0);
+    let one = b.konst(1.0);
+    let mut arm = Vec::new();
+    let out = b.for_loop(lo, hi, &[z], |b, iv, c| {
+        let xi = b.extract(x, iv);
+        let pos = b.cmp(C_GT, xi, z);
+        let (mut t, mut e) = (Vec::new(), Vec::new());
+        let r = b.if_else(
+            pos,
+            1,
+            |b| {
+                let u = b.binary(B_MUL, xi, xi);
+                let w = b.binary(B_ADD, u, one);
+                t.extend([u, w]);
+                vec![w]
+            },
+            |b| {
+                let v = b.binary(B_ADD, xi, one);
+                let v2 = b.binary(B_MUL, v, v);
+                e.extend([v, v2]);
+                vec![v2]
+            },
+        );
+        arm = [t, e].concat();
+        vec![b.binary(B_ADD, c[0], r[0])]
+    });
+    b.target_add(out[0]);
+    let second = b.begin_function();
+    for &v in &arm {
+        b.target_add(v);
+    }
+    b.entries[0] = fwd;
+    b.entries[1] = second;
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let clif = crate::lower::function_clif(&m, fwd, 0).unwrap();
+    let most = clif
+        .lines()
+        .filter(|l| l.starts_with("block"))
+        .map(|l| l.matches(": f64").count())
+        .max()
+        .unwrap_or(0);
+    assert!(most <= 2, "{most} f64 block parameters:\n{clif}");
+    let mut data = xs.to_vec();
+    data.push((xs.len() - 1) as f64);
+    let table = callouts();
+    for level in [0, 2] {
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, 0, data.clone(), &table);
+        assert_eq!(t.run(&j, 0), 0);
+        let (u, v) = (1.5f64 * 1.5, -0.75f64 + 1.0);
+        let at = |k: usize| t.vals[b.types[arm[k] as usize].2 as usize];
+        let want = [u, u + 1.0, v, v * v];
+        for (k, w) in want.iter().enumerate() {
+            assert_eq!(at(k).to_bits(), w.to_bits(), "level {level}: value {k}");
+        }
     }
 }
