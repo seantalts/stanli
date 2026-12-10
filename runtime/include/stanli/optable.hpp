@@ -301,7 +301,6 @@ namespace stanli {
   X(OP_UNIFORM_LPDF, uniform_lpdf, 3, 3)               \
   X(OP_DOUBLE_EXP_LPDF, double_exponential_lpdf, 3, 3) \
   X(OP_EXPONENTIAL_LPDF, exponential_lpdf, 2, 3)       \
-  X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)           \
   X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)         \
   X(OP_LOGISTIC_LPDF, logistic_lpdf, 3, 3)
 
@@ -326,7 +325,9 @@ namespace stanli {
 // The densities whose kernel comes from the Stan standard library
 // (runtime/stdlib, kernels/stdlib_densities.cpp) rather than from an
 // instantiation of Stan Math. They keep every other property of the list.
-#define STANLI_STDLIB_DENSITY_LIST(X) X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)
+#define STANLI_STDLIB_DENSITY_LIST(X)    \
+  X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3) \
+  X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)
 
 // For each standard-library density: where Stan Math runs its argument
 // checks relative to its early returns of 0, for an empty argument and for
@@ -335,7 +336,9 @@ namespace stanli {
 // tools/stdlib_emit/gen_stdlib.py reads this table (execution_manifest
 // --stdlib-table) and fails on any mismatch with the functions in the
 // source.
-#define STANLI_STDLIB_DENSITY_ARGS(X) X(weibull_lpdf, First, y, alpha, sigma)
+#define STANLI_STDLIB_DENSITY_ARGS(X)     \
+  X(weibull_lpdf, First, y, alpha, sigma) \
+  X(inv_gamma_lpdf, First, y, alpha, beta)
 
 // First: before both returns. AfterEmpty: after the return for an empty
 // argument, before the propto one. AfterBoth: after both.
