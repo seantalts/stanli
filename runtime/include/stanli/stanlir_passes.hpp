@@ -83,6 +83,7 @@ struct PassStats {
   int recorded_loops = 0;
   int dots_fused = 0;
   int target_terms_summed = 0;
+  int stdlib_inlined = 0;
   // Ops that pass_loop_data_tables evaluated at compile time.
   int64_t record_visits = 0;
 };
@@ -305,6 +306,15 @@ int pass_unroll_density_loops(Module& m, uint32_t fn_idx,
 // right before AD. Returns the number of dots fused.
 int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
                        PassStats* stats = nullptr);
+
+// Inlines scalar (N == 1, non-elementwise) calls to standard-library densities
+// (runtime/stdlib) into High-stage StanLIR before reverse AD, then runs
+// constant folding, LICM, CSE, branch folding, and DCE on the function when
+// any call was inlined. Vector (N > 1) and elementwise calls stay on their
+// kernels. Returns the number of calls inlined.
+int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
+                                 const PassOptions& opt,
+                                 PassStats* stats = nullptr);
 
 // Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
 // (already differentiated) are left alone.

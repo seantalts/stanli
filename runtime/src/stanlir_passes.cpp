@@ -40,6 +40,8 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
+#include <limits>
 #include <map>
 #include <set>
 #include <memory>
@@ -898,9 +900,137 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
 // ---------------------------------------------------------------------------
 // Algebraic identities
 
-int algebraic_identities(Module& m, uint32_t fn_idx, FpMode mode,
+struct DataSummary {
+  double lo = INFINITY;
+  double hi = -INFINITY;
+  double abs_lo = INFINITY;
+  double abs_hi = 0.0;
+  bool has_nan = false;
+  bool has_inf = false;
+};
+
+// Known data pointer for a Const or Arg value (matching fold_constants).
+const double* known_data_ptr(const Module& m, const FnInfo& I, ValueId v,
+                             const double* data, int64_t data_size) {
+  if (const double* p = const_data(m, I, v)) return p;
+  const OpId d = I.def(v);
+  if (!d.valid() || !data) return nullptr;
+  const Op op = m.op(d);
+  if (op.kind == OpKind::Arg && (int64_t)op.aux + len(m, v) <= data_size)
+    return data + op.aux;
+  return nullptr;
+}
+
+// Evaluates scalar Cmp(sub, x, c) when x is known to lie in `s` (or |x| in
+// [abs_lo, abs_hi] when `abs_wrapped` is true). Returns 0, 1, or -1 if
+// undetermined.
+int eval_summary_cmp(CmpOp sub, const DataSummary& s, bool abs_wrapped,
+                     double c, bool flipped) {
+  if (std::isnan(c)) return sub == CmpOp::Ne ? 1 : 0;
+  if (s.has_nan) return -1;
+  if (flipped) {
+    switch (sub) {
+      case CmpOp::Lt:
+        sub = CmpOp::Gt;
+        break;
+      case CmpOp::Le:
+        sub = CmpOp::Ge;
+        break;
+      case CmpOp::Gt:
+        sub = CmpOp::Lt;
+        break;
+      case CmpOp::Ge:
+        sub = CmpOp::Le;
+        break;
+      case CmpOp::Eq:
+      case CmpOp::Ne:
+      case CmpOp::Count_:
+        break;
+    }
+  }
+  const double lo = abs_wrapped ? s.abs_lo : s.lo;
+  const double hi = abs_wrapped ? s.abs_hi : s.hi;
+  switch (sub) {
+    case CmpOp::Lt:
+      if (lo >= c) return 0;
+      if (hi < c) return 1;
+      return -1;
+    case CmpOp::Le:
+      if (lo > c) return 0;
+      if (hi <= c) return 1;
+      return -1;
+    case CmpOp::Gt:
+      if (hi <= c) return 0;
+      if (lo > c) return 1;
+      return -1;
+    case CmpOp::Ge:
+      if (hi < c) return 0;
+      if (lo >= c) return 1;
+      return -1;
+    case CmpOp::Eq:
+      if (c < lo || c > hi) return 0;
+      if (lo == hi && lo == c) return 1;
+      return -1;
+    case CmpOp::Ne:
+      if (c < lo || c > hi) return 1;
+      if (lo == hi && lo == c) return 0;
+      return -1;
+    case CmpOp::Count_:
+      return -1;
+  }
+  return -1;
+}
+
+int algebraic_identities(Module& m, uint32_t fn_idx, const PassOptions& opt,
                          PassStats* st) {
+  const FpMode mode = opt.fp_mode;
+  const double* data = opt.data_ptr;
+  int64_t data_size = opt.data_size;
+  if (!data && !m.data_pool.empty()) {
+    data = m.data_pool.data();
+    data_size = (int64_t)m.data_pool.size();
+  }
   const FnInfo I = analyze(m, fn_idx);
+  std::unordered_map<uint32_t, DataSummary> summaries;
+  auto summarize = [&](ValueId base) -> const DataSummary* {
+    const auto it = summaries.find(base.v);
+    if (it != summaries.end()) return &it->second;
+    const int64_t sz = len(m, base);
+    if (sz <= 0) return nullptr;
+    const double* p = known_data_ptr(m, I, base, data, data_size);
+    if (!p) return nullptr;
+    DataSummary s;
+    for (int64_t k = 0; k < sz; ++k) {
+      const double x = p[k];
+      if (std::isnan(x)) {
+        s.has_nan = true;
+        continue;
+      }
+      if (std::isinf(x)) s.has_inf = true;
+      if (x < s.lo) s.lo = x;
+      if (x > s.hi) s.hi = x;
+      const double ax = std::fabs(x);
+      if (ax < s.abs_lo) s.abs_lo = ax;
+      if (ax > s.abs_hi) s.abs_hi = ax;
+    }
+    return &summaries.emplace(base.v, s).first->second;
+  };
+  auto extract_summary = [&](ValueId v,
+                             bool* abs_wrapped) -> const DataSummary* {
+    *abs_wrapped = false;
+    const OpId d = I.def(v);
+    if (!d.valid()) return nullptr;
+    Op op = m.op(d);
+    if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Fabs &&
+        op.n_in == 1) {
+      *abs_wrapped = true;
+      const OpId inner = I.def(m.in(op, 0));
+      if (!inner.valid()) return nullptr;
+      op = m.op(inner);
+    }
+    if (op.kind != OpKind::Extract || op.n_in < 2) return nullptr;
+    return summarize(m.in(op, 0));
+  };
   Remap rm;
   vector<std::pair<OpId, OpId>> const_replace;  // (op, new const op)
   int n = 0;
@@ -1012,18 +1142,54 @@ int algebraic_identities(Module& m, uint32_t fn_idx, FpMode mode,
         // so it cannot throw, and the comparison gives b back. Lowering
         // emits this chain for a Stan condition that is itself a
         // comparison.
-        if ((CmpOp)op.sub != CmpOp::Ne) break;
+        bool folded = false;
+        if ((CmpOp)op.sub == CmpOp::Ne) {
+          for (int side = 0; side < 2; ++side) {
+            const ValueId c = m.in(op, side), z = m.in(op, 1 - side);
+            if (!const_all(m, I, z, 0.0)) continue;
+            const OpId d = I.def(c);
+            if (!d.valid()) continue;
+            const Op cast = m.op(d);
+            if (cast.kind != OpKind::Cast || (CastOp)cast.sub != CastOp::ToI32)
+              continue;
+            const ValueId b = m.in(cast, 0);
+            if (m.type(b).elem != Elem::I1) continue;
+            if (forward_to(y, b)) {
+              folded = true;
+              break;
+            }
+          }
+        }
+        if (folded || len(m, y) != 1 || op.n_in != 2) break;
+        const ValueId a = m.in(op, 0), b = m.in(op, 1);
+        // Scalar comparisons against an Extract from known constant/data:
+        // folds domain/support checks (is_nan, is_inf, y < 0) on observed data.
+        if (a == b &&
+            ((CmpOp)op.sub == CmpOp::Ne || (CmpOp)op.sub == CmpOp::Eq)) {
+          bool abs_w = false;
+          if (const DataSummary* s = extract_summary(a, &abs_w);
+              s && !s->has_nan) {
+            const double val = (CmpOp)op.sub == CmpOp::Ne ? 0.0 : 1.0;
+            const_replace.push_back({oi, const_op_for(m, y, &val)});
+            ++n;
+            break;
+          }
+        }
         for (int side = 0; side < 2; ++side) {
-          const ValueId c = m.in(op, side), z = m.in(op, 1 - side);
-          if (!const_all(m, I, z, 0.0)) continue;
-          const OpId d = I.def(c);
-          if (!d.valid()) continue;
-          const Op cast = m.op(d);
-          if (cast.kind != OpKind::Cast || (CastOp)cast.sub != CastOp::ToI32)
-            continue;
-          const ValueId b = m.in(cast, 0);
-          if (m.type(b).elem != Elem::I1) continue;
-          if (forward_to(y, b)) break;
+          const ValueId lhs = m.in(op, side), rhs = m.in(op, 1 - side);
+          double cv = 0.0;
+          if (!const_scalar(m, I, rhs, &cv)) continue;
+          bool abs_w = false;
+          const DataSummary* s = extract_summary(lhs, &abs_w);
+          if (!s) continue;
+          const int r =
+              eval_summary_cmp((CmpOp)op.sub, *s, abs_w, cv, side == 1);
+          if (r >= 0) {
+            const double val = r ? 1.0 : 0.0;
+            const_replace.push_back({oi, const_op_for(m, y, &val)});
+            ++n;
+            break;
+          }
         }
         break;
       }
@@ -1821,6 +1987,29 @@ class Licm {
   // multiply a zero adjoint by its partial, which is NaN when the partial
   // is infinite (log at 0), where the loop leaves the gradient alone. Fast
   // keeps its regrouping rules.
+  // An If(c) { pure ops; Reject(...); } else {} with 0 outputs: may hoist out
+  // of a loop that runs at least once when no prior effect/throw ran (!barrier)
+  // and every operand it reads is loop-invariant.
+  bool invariant_reject_if(const Op& op) const {
+    if (op.kind != OpKind::If || op.n_out != 0 || op.n_regions != 2)
+      return false;
+    const Region& er = m_.region(op, 1);
+    if (er.ops.size() != 1 || m_.op(er.ops[0]).kind != OpKind::Yield)
+      return false;
+    const Region& tr = m_.region(op, 0);
+    bool has_reject = false;
+    for (OpId oi : tr.ops) {
+      const Op x = m_.op(oi);
+      if (x.kind == OpKind::Yield) continue;
+      if (x.kind == OpKind::Reject) {
+        has_reject = true;
+        continue;
+      }
+      if (!pure_kind(m_, x) || (x.flags & (kEffect | kMayThrow))) return false;
+    }
+    return has_reject;
+  }
+
   bool can_hoist(const Op& op, const std::unordered_set<uint32_t>& inside,
                  bool barrier) const {
     bool throws = (op.flags & kMayThrow) != 0;
@@ -1828,7 +2017,11 @@ class Licm {
       throws = true;
     } else if (is_control(op.kind)) {
       if (op.kind == OpKind::For && (op.law & kForReverse)) return false;
-      if (!pure_subtree(m_, op, false)) return false;
+      if (invariant_reject_if(op)) {
+        throws = true;
+      } else if (!pure_subtree(m_, op, false)) {
+        return false;
+      }
     } else if (!pure_kind(m_, op)) {
       return false;
     }
@@ -3911,7 +4104,7 @@ void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
     int changed = 0;
     changed += prove_no_throw(m, fn_idx, stats);
     if (opt.const_fold) {
-      changed += algebraic_identities(m, fn_idx, opt.fp_mode, stats);
+      changed += algebraic_identities(m, fn_idx, opt, stats);
       changed += fold_constants(m, fn_idx, opt, stats);
       changed += scalarize_uniform_constants(m, fn_idx);
       const int dead = dead_code(m, fn_idx);
@@ -8899,6 +9092,165 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
     ++n;
   }
   return n;
+}
+
+namespace {
+
+ValueId inline_const_i1(Builder& b, bool v) {
+  const double d = v ? 1.0 : 0.0;
+  const uint32_t at = (uint32_t)b.module().pool.size();
+  b.module().pool.push_back(d);
+  Type t = Type::scalar(Elem::I1);
+  t.flags = kData;
+  return b.emit1(OpKind::Const, 0, {}, t, at);
+}
+
+ValueId inline_unary(Builder& b, UnaryOp op, ValueId x, uint32_t aux,
+                     uint8_t law, uint8_t flags) {
+  Type t = Type::scalar(Elem::F64);
+  if (op == UnaryOp::Not) {
+    t.elem = Elem::I1;
+  } else if (op == UnaryOp::INeg || op == UnaryOp::IAbs) {
+    t.elem = Elem::I32;
+  } else {
+    t.flags = (uint8_t)(b.module().type(x).flags & kStaticVar);
+  }
+  return b.emit1(OpKind::Unary, (uint16_t)op, {x}, t, aux, law,
+                 (uint8_t)(flags & kMayThrow));
+}
+
+ValueId inline_binary(Builder& b, BinaryOp op, ValueId a, ValueId x,
+                      uint8_t law, uint8_t flags) {
+  if (op == BinaryOp::Fmax || op == BinaryOp::Fmin) {
+    return b.binary(op, a, x);
+  }
+  Type t = Type::scalar(Elem::F64);
+  if (op == BinaryOp::And || op == BinaryOp::Or) {
+    t.elem = Elem::I1;
+  } else if (op == BinaryOp::IAdd || op == BinaryOp::ISub ||
+             op == BinaryOp::IMul || op == BinaryOp::IDiv ||
+             op == BinaryOp::IMod || op == BinaryOp::TripCount) {
+    t.elem = Elem::I32;
+  } else {
+    t.flags = (uint8_t)((b.module().type(a).flags | b.module().type(x).flags) &
+                        kStaticVar);
+  }
+  uint8_t fl = (uint8_t)(flags & kMayThrow);
+  if (op == BinaryOp::IDiv || op == BinaryOp::IMod) fl |= kMayThrow;
+  return b.emit1(OpKind::Binary, (uint16_t)op, {a, x}, t, 0, law, fl);
+}
+
+ValueId inline_cast(Builder& b, CastOp op, ValueId x, uint8_t flags) {
+  Type t = Type::scalar(Elem::F64);
+  if (op == CastOp::ToF64) {
+    t.flags = (uint8_t)(b.module().type(x).flags & kStaticVar);
+  } else if (op == CastOp::ToI32) {
+    t.elem = Elem::I32;
+  } else {
+    t.elem = Elem::I1;
+  }
+  return b.emit1(OpKind::Cast, (uint16_t)op, {x}, t, 0, 0,
+                 (uint8_t)(flags & kMayThrow));
+}
+
+void inline_reject(Builder& b, MessageError err,
+                   std::initializer_list<const char*> chunks,
+                   std::initializer_list<bool> integer,
+                   std::initializer_list<ValueId> vals) {
+  MessageSpec spec;
+  spec.error = err;
+  for (const char* c : chunks) spec.chunks.emplace_back(c);
+  for (bool i : integer) {
+    spec.shapes.emplace_back();
+    spec.shapes.back().integer = i;
+  }
+  b.message(OpKind::Reject, spec, std::vector<ValueId>(vals));
+}
+
+#include "../stdlib/gen/stdlib_inline.inc"
+
+}  // namespace
+
+int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
+                                 const PassOptions& opt, PassStats* stats) {
+  const FunctionRole role = m.functions.at(fn_idx).role;
+  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
+      role == FunctionRole::Jvp)
+    return 0;
+
+  auto eligible = [&](const Op& op) -> bool {
+    if (op.kind != OpKind::CallKernel ||
+        (KernelCall)op.sub != KernelCall::Forward ||
+        (op.flags & (kEffect | kKeepUnread)) != 0 || op.n_out != 1 ||
+        op.n_regions != 0)
+      return false;
+    const Type& out_t = m.type(m.out(op, 0));
+    if (out_t.size_class != SizeClass::Static || out_t.size() != 1 ||
+        out_t.elem != Elem::F64)
+      return false;
+    const KernelSite& site = m.site(op.site_id());
+    if (site.stateful || site.make_state != nullptr || site.dyn_lengths != 0 ||
+        DensityMode::of(site.variant).elementwise ||
+        !has_stdlib_density_inline(site.opcode))
+      return false;
+    for (int k = 0; k < op.n_in; ++k) {
+      const Type& it = m.type(m.in(op, k));
+      if (it.size_class != SizeClass::Static || it.size() != 1 ||
+          it.elem != Elem::F64)
+        return false;
+    }
+    return true;
+  };
+
+  Builder b(m);
+  int n_inlined = 0;
+  std::function<void(RegionId)> rewrite = [&](RegionId r) {
+    const vector<OpId> orig_ops = m.region(r).ops;
+    m.region(r).ops.clear();
+    for (OpId oi : orig_ops) {
+      const Op op = m.op(oi);
+      if (op.n_regions > 0) {
+        for (int k = 0; k < op.n_regions; ++k) rewrite(op.region_id(k));
+        m.region(r).ops.push_back(oi);
+        continue;
+      }
+      if (eligible(op)) {
+        const KernelSite site = m.site(op.site_id());
+        const DensityMode mode = DensityMode::of(site.variant);
+        const vector<ValueId> ins = ins_of(m, op);
+        const ValueId old_out = m.out(op, 0);
+        b.set_region(r);
+        const ValueId res = emit_stdlib_density_inline(
+            site.opcode, b, ins, mode.active, mode.propto);
+        if (res.valid()) {
+          b.emit(OpKind::Copy, 0, {res}, {old_out});
+          ++n_inlined;
+          continue;
+        }
+      }
+      m.region(r).ops.push_back(oi);
+    }
+  };
+  rewrite(m.functions[fn_idx].body);
+
+  if (n_inlined == 0) return 0;
+
+  PassStats local;
+  PassStats* st = stats ? stats : &local;
+  st->stdlib_inlined += n_inlined;
+  for (int round = 0; round < 2; ++round) {
+    if (opt.const_fold || opt.licm)
+      pass_const_fold_and_licm(m, fn_idx, opt, st);
+    if (opt.dce) pass_dce_and_cleanup(m, fn_idx, st);
+    if (opt.cse) pass_cse(m, fn_idx, opt, st);
+  }
+  st->branches_folded += ifs_to_selects(m, fn_idx);
+  const bool allow_fma = opt.fp_mode == FpMode::Fast && opt.fuse_fma;
+  pass_fuse_fma(m, fn_idx, allow_fma, st);
+  if (opt.dce) pass_dce_and_cleanup(m, fn_idx, st);
+  assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
+                        "inline_stdlib_densities");
+  return n_inlined;
 }
 
 }  // namespace ir

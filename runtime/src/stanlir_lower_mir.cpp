@@ -8609,6 +8609,8 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
   }
   pass_fuse_run_dots(m, fn, true);
   stage("fuse_run_dots");
+  pass_inline_stdlib_densities(m, fn, opt);
+  stage("inline_stdlib_densities");
   pass_gather_kernels(m, fn);
   stage("gather_kernels");
 }
