@@ -1917,10 +1917,6 @@ void ReverseAd::settle(ValueId v) {
 }
 
 bool ReverseAd::fold(ValueId v) {
-  // A callback (an ODE right-hand side, an algebraic system) runs its
-  // loops over a few state elements, many times per gradient: its sums
-  // stay sequential, the rule's cost without its accuracy.
-  if (m_.functions[fn_idx_].role == FunctionRole::Callback) return false;
   if (loops_.empty() || v.v >= info_.defined.size() || !info_.defined[v.v] ||
       !active(m_, v) || va_[v.v])
     return false;
@@ -1945,17 +1941,8 @@ bool ReverseAd::fold(ValueId v) {
           std::min<int64_t>(terms * std::max<int64_t>(l.trips, 0), INT32_MAX);
     }
   }
-  // A cell of several elements (a vector that the loop indexes) gets the
-  // terms spread over its elements: compensated when they average at least
-  // kFoldMinTerms per element.
-  const int64_t size = std::max<int64_t>(1, m_.type(v).size());
-  if (terms >= 0 && terms < kFoldMinTerms * size) return false;
-  // The compensation cell is zeroed and flushed, every element, once per
-  // trip of the loops that v is defined in. Known terms pay for that (at
-  // least kFoldMinTerms per element); unknown ones need not, so a cell of
-  // several elements folds compensated only when v is outside every loop.
-  if (terms < 0 && size > 1 &&
-      inside(info_.def_region[v.v], loops_.front().body))
+  if (!folds_compensated(fn.role, terms, m_.type(v).size(),
+                         inside(info_.def_region[v.v], loops_.front().body)))
     return false;
   comp_value(v);
   const auto note = [](std::vector<uint32_t>& cells, uint32_t c) {

@@ -20,6 +20,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -426,9 +427,7 @@ enum OpFlags : uint8_t {
 };
 
 // The fewest terms (per element of the cell) whose sum the reverse AD folds
-// compensated (kCompensated); see stanlir_ad.cpp. LICM hoists a loop-
-// invariant active value only out of a loop of at least this many trips,
-// where the sum of its trips' adjoints is folded.
+// compensated (kCompensated); see stanlir_ad.cpp.
 inline constexpr int64_t kFoldMinTerms = 256;
 
 struct Op {
@@ -459,6 +458,23 @@ enum class FunctionRole : uint8_t {
   Bwd,
   Jvp
 };
+
+// Whether the reverse AD folds compensated (kCompensated) the adjoints that
+// a value of `size` elements, defined in a function of `role`, receives
+// from `terms` trips of the For loops that it is outside of (-1: a count
+// that preparation does not know); `in_loop`: it is defined inside a loop.
+// A cell of several elements spreads the terms over its elements, and its
+// compensation is zeroed and flushed once per trip of the loops that it is
+// defined in. LICM moves an active value out of a loop only when this holds.
+inline bool folds_compensated(FunctionRole role, int64_t terms, int64_t size,
+                              bool in_loop) {
+  // A callback (an ODE right-hand side, an algebraic system) runs its
+  // loops over a few state elements, many times per gradient: its sums
+  // stay sequential, the rule's cost without its accuracy.
+  if (role == FunctionRole::Callback) return false;
+  size = std::max<int64_t>(1, size);
+  return terms >= 0 ? terms >= kFoldMinTerms * size : size == 1 || !in_loop;
+}
 
 struct Function {
   uint32_t body = kNone;

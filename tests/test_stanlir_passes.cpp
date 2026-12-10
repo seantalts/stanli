@@ -816,6 +816,100 @@ std::vector<DD> licm_active_truth(const Prog& p, double th, double sg) {
           dd_div(dd_div(ds, sg), sg)};
 }
 
+// An active invariant w = th * c of `size` elements in a loop of `trips`
+// trips (a For, or a While whose before region holds w), each trip adding
+// w[i % size] * w[i % size]; `nested` puts the loop in a For of 2 trips.
+Prog fold_program(bool is_while, bool nested, int trips, int size,
+                  ValueId* w) {
+  return build([=](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId cv = b.constant_vec(std::vector<double>((size_t)size, 1.5));
+    const auto term = [&](ValueId i, ValueId acc) {
+      *w = mul(b, th, cv);
+      const ValueId x =
+          b.extract(*w, {b.binary(BinaryOp::IMod, i, i32(b, size))});
+      return add(b, acc, mul(b, x, x));
+    };
+    const auto loop = [&](ValueId acc) {
+      if (!is_while)
+        return b.for_loop(i32(b, 0), i32(b, trips - 1), {acc},
+                          [&](ValueId i, const std::vector<ValueId>& c) {
+                            return std::vector<ValueId>{term(i, c[0])};
+                          })[0];
+      return b.while_loop(
+          {i32(b, 0), acc},
+          [&](const std::vector<ValueId>& c) {
+            return std::make_pair(
+                b.cmp(CmpOp::Lt, c[0], i32(b, trips)),
+                std::vector<ValueId>{c[0], term(c[0], c[1])});
+          },
+          [&](const std::vector<ValueId>& c) {
+            return std::vector<ValueId>{b.binary(BinaryOp::IAdd, c[0], i32(b, 1)),
+                                        c[1]};
+          })[1];
+    };
+    ValueId r = b.constant(0.0);
+    if (nested)
+      r = b.for_loop(i32(b, 0), i32(b, 1), {r},
+                     [&](ValueId, const std::vector<ValueId>& c) {
+                       return std::vector<ValueId>{loop(c[0])};
+                     })[0];
+    else
+      r = loop(r);
+    b.target_add(r);
+  });
+}
+
+// LICM moves an active value out of a loop only where the reverse AD folds
+// the sum of its adjoints over the loop's trips compensated: both passes
+// ask one predicate.
+void test_licm_fold_agree() {
+  struct Case {
+    bool is_while, nested;
+    int trips, size;
+  };
+  for (const Case& k : {Case{false, false, 300, 1}, Case{false, false, 300, 5},
+                        Case{false, false, 1300, 5}, Case{false, true, 300, 5},
+                        Case{true, false, 300, 5}, Case{true, true, 300, 5},
+                        Case{true, true, 300, 1}}) {
+    ValueId w;
+    Prog p = fold_program(k.is_while, k.nested, k.trips, k.size, &w);
+    pass_const_fold_and_licm(p.m, p.fn, mode_options(FpMode::Default));
+    const auto c = compile(p);
+    const Function& bwd = c->m->functions[c->ad.bwd_fn];
+    const uint32_t cell = c->m->functions[p.fn].val_to_adj_cell.size() > w.v
+                              ? bwd.val_to_adj_cell[w.v]
+                              : kNone;
+    int folded = 0;
+    for (const ir::Op& op : c->m->ops)
+      if ((op.flags & kCompensated) && op.n_in > 0 && cell != kNone &&
+          bwd.val_to_adj_cell[c->m->in(op, 0).v] == cell)
+        ++folded;
+    // Whether w is still defined in the innermost loop.
+    bool kept = false;
+    std::function<void(uint32_t, bool)> walk = [&](uint32_t r, bool inner) {
+      for (uint32_t oi : p.m.regions[r].ops) {
+        const ir::Op& op = p.m.ops[oi];
+        for (int j = 0; j < op.n_out; ++j)
+          kept = kept || (inner && p.m.out(op, j) == w);
+        const bool loop = op.kind == OpKind::For || op.kind == OpKind::While;
+        for (int q = 0; q < op.n_regions; ++q)
+          walk(op.first_region + (uint32_t)q,
+               loop && (!k.nested || r != p.m.functions[p.fn].body));
+      }
+    };
+    walk(p.m.functions[p.fn].body, false);
+    const std::string tag = std::string(k.is_while ? "while" : "for") +
+                            (k.nested ? " nested " : " ") +
+                            std::to_string(k.trips) + "x" +
+                            std::to_string(k.size);
+    std::printf("licm/fold %s: hoisted %d, compensated %d\n", tag.c_str(),
+                !kept, folded);
+    expect_true("licm/fold " + tag + ": hoisted only where folded",
+                kept || folded > 0);
+  }
+}
+
 void test_licm_active_values() {
   const int trips = 400;
   const Prog before = licm_active_program(trips);
@@ -4902,6 +4996,7 @@ int main() {
       {"const_fold_data_only_in_loops", test_const_fold_data_only_in_loops},
       {"licm_for_and_while", test_licm_for_and_while},
       {"licm_active_values", test_licm_active_values},
+      {"licm_fold_agree", test_licm_fold_agree},
       {"cse_nested_scopes_and_pr755", test_cse_nested_scopes_and_pr755},
       {"eigen_share_flat_and_nested", test_eigen_share_flat_and_nested},
       {"target_sums_split_and_scale", test_target_sums_split_and_scale},

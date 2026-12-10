@@ -1341,21 +1341,22 @@ class Licm {
       : m_(m), I_(analyze(m, fn_idx)), mode_(opt.fp_mode), fn_(fn_idx) {}
 
   int run() {
-    region(m_.functions[fn_].body);
+    region(m_.functions[fn_].body, false);
     return hoisted_;
   }
 
  private:
-  void region(uint32_t r) {
+  // `in_loop`: region r is inside a loop.
+  void region(uint32_t r, bool in_loop) {
     const vector<uint32_t> ops = m_.regions[r].ops;
     vector<uint32_t> out;
     for (uint32_t oi : ops) {
       const Op op = m_.ops[oi];
       for (int k = 0; k < op.n_regions; ++k)
-        region(op.first_region + (uint32_t)k);
+        region(op.first_region + (uint32_t)k, in_loop || is_loop(op.kind));
       if (is_loop(op.kind) &&
           !(op.kind == OpKind::For && (op.law & kForReverse))) {
-        const vector<uint32_t> up = hoist(oi);
+        const vector<uint32_t> up = hoist(oi, in_loop);
         out.insert(out.end(), up.begin(), up.end());
       }
       out.push_back(oi);
@@ -1363,8 +1364,9 @@ class Licm {
     m_.regions[r].ops = std::move(out);
   }
 
-  // Hoists what it can out of loop `li`; returns the hoisted ops in order.
-  vector<uint32_t> hoist(uint32_t li) {
+  // Hoists what it can out of loop `li` (inside a loop when `in_loop`);
+  // returns the hoisted ops in order.
+  vector<uint32_t> hoist(uint32_t li, bool in_loop) {
     const Op loop = m_.ops[li];
     std::unordered_set<uint32_t> inside;
     for (int k = 0; k < loop.n_regions; ++k)
@@ -1375,31 +1377,38 @@ class Licm {
           for (int j = 0; j < x.n_out; ++j) inside.insert(m_.out(x, j).v);
         }
       });
-    bool runs_once = false, folds = true;
+    // An active value leaves only a For that runs, whose trips' adjoints
+    // the reverse AD folds compensated (folds_compensated; it folds no
+    // While's). Otherwise the hoisted value's adjoint would be a plain sum
+    // of the trips' adjoints, measured beyond the default tier from about
+    // 100 trips (test_stanlir_passes, licm_active_trips_*), where the
+    // loop's per-trip products are not.
+    bool runs_once = false;
+    std::optional<int64_t> trips;
     if (loop.kind == OpKind::For) {
       int64_t lo, hi;
       runs_once = for_bounds(m_, I_, loop, &lo, &hi) && lo <= hi;
-      // An active value leaves only a loop whose trips' adjoints the
-      // reverse AD folds compensated (at least kFoldMinTerms trips; a While
-      // has an unknown count, which folds). Below that, the hoisted value's
-      // adjoint would be a plain sum of the trips' adjoints, measured
-      // beyond the default tier from about 100 trips (test_stanlir_passes,
-      // licm_active_trips_*), where the loop's per-trip products are not.
-      folds = runs_once && hi - lo + 1 >= kFoldMinTerms;
+      if (runs_once) trips = hi - lo + 1;
     }
+    const auto may_leave = [&](ValueId v) {
+      return !I_.act(v) || mode_ == FpMode::Fast ||
+             (trips && folds_compensated(m_.functions[fn_].role, *trips,
+                                         len(m_, v), in_loop));
+    };
     vector<uint32_t> up;
     for (int k = 0; k < loop.n_regions; ++k) {
       const uint32_t r = loop.first_region + (uint32_t)k;
       // A While's before region runs at least once; its after region and
       // a For body with unknown or empty bounds may not run.
       const bool first_runs = loop.kind == OpKind::While ? k == 0 : runs_once;
-      const bool active_out = loop.kind == OpKind::While ? k == 0 : folds;
       bool barrier = !first_runs;
       vector<uint32_t> keep;
       for (uint32_t oi : m_.regions[r].ops) {
         const Op& op = m_.ops[oi];
-        if (op.kind != OpKind::Yield &&
-            can_hoist(op, inside, barrier, active_out)) {
+        bool leaves = op.kind != OpKind::Yield;
+        for (int j = 0; leaves && j < op.n_out; ++j)
+          leaves = may_leave(m_.out(op, j));
+        if (leaves && can_hoist(op, inside, barrier)) {
           up.push_back(oi);
           for (int j = 0; j < op.n_out; ++j) inside.erase(m_.out(op, j).v);
           ++hoisted_;
@@ -1460,12 +1469,8 @@ class Licm {
   // multiply a zero adjoint by its partial, which is NaN when the partial
   // is infinite (log at 0), where the loop leaves the gradient alone. Fast
   // keeps its regrouping rules.
-  bool active_may_leave(ValueId v, bool runs) const {
-    return !I_.act(v) || mode_ == FpMode::Fast || runs;
-  }
-
   bool can_hoist(const Op& op, const std::unordered_set<uint32_t>& inside,
-                 bool barrier, bool runs) const {
+                 bool barrier) const {
     bool throws = (op.flags & kMayThrow) != 0;
     if (op.kind == OpKind::CheckIndex) {
       throws = true;
@@ -1488,8 +1493,6 @@ class Licm {
         static_read = const_data(m_, I_, m_.in(op, k)) != nullptr;
       if (static_read) return false;
     }
-    for (int j = 0; j < op.n_out; ++j)
-      if (!active_may_leave(m_.out(op, j), runs)) return false;
     for (ValueId v : all_reads(m_, op))
       if (inside.count(v.v)) return false;
     return true;
