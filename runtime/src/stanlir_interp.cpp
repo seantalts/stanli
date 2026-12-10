@@ -2828,7 +2828,7 @@ uint64_t interp_block_runs() { return g_block_runs.load(); }
 int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
                      uint32_t oi) noexcept {
   try {
-    ExecT<false> e(m, m.functions[fn_idx], frame);
+    ExecT<false, false> e(m, m.functions[fn_idx], frame);
     return e.run_one(m.ops[oi]);
   } catch (...) {
     frame.exception = std::current_exception();
