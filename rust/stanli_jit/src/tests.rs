@@ -2620,3 +2620,70 @@ fn compensated_folds_match_the_interpreter() {
     assert_eq!(t.adj[1].to_bits(), eb.to_bits());
     assert_ne!(c + e, data.iter().sum::<f64>(), "the data should round");
 }
+
+/// Parses perf map lines `START SIZE name` (hex START and SIZE).
+fn perf_map_lines(text: &str) -> Vec<(u64, u64, String)> {
+    text.lines()
+        .map(|l| {
+            let mut p = l.splitn(3, ' ');
+            let start = u64::from_str_radix(p.next().unwrap(), 16).unwrap();
+            let size = u64::from_str_radix(p.next().unwrap(), 16).unwrap();
+            (start, size, p.next().unwrap().to_string())
+        })
+        .collect()
+}
+
+/// Every placed function gets one line: the entries at their offsets, all
+/// inside the code, none overlapping, each with its own name.
+#[test]
+fn perf_map_names_every_function() {
+    let (b, _, _) = glm(64, 5, 7);
+    let slr = b.serialize(&offsets());
+    let m = crate::slr1::decode(&slr).unwrap();
+    let opt = Options {
+        abi_version: ABI_VERSION,
+        flags: 0,
+        opt_level: 2,
+        reserved: 0,
+    };
+    let c = crate::lower::compile(&m, &opt).unwrap();
+    let base = 0x7f00_0000_0000u64;
+    let mut out = Vec::new();
+    crate::perf_map::write(&mut out, base, 3, &c.symbols).unwrap();
+    let mut lines = perf_map_lines(std::str::from_utf8(&out).unwrap());
+    assert!(lines.len() >= 2, "{lines:?}");
+    for (k, name) in [(0, "fwd"), (1, "bwd")] {
+        let at = base + c.entry_offset[k];
+        let l = lines.iter().find(|l| l.0 == at).expect("an entry line");
+        assert_eq!(l.2, format!("stanli_jit3_{name}"));
+    }
+    lines.sort();
+    for w in lines.windows(2) {
+        assert!(w[0].0 + w[0].1 <= w[1].0, "{w:?}");
+        assert_ne!(w[0].2, w[1].2);
+    }
+    let end = base + c.code.len() as u64;
+    assert!(lines.iter().all(|l| l.1 > 0 && l.0 + l.1 <= end));
+}
+
+/// With STANLI_JIT_PERF_MAP=1 an install appends its functions to
+/// /tmp/perf-<pid>.map at their executable addresses.
+#[cfg(target_os = "linux")]
+#[test]
+fn perf_map_file_is_written_on_install() {
+    let (b, _, _) = glm(3, 5, 7);
+    let slr = b.serialize(&offsets());
+    std::env::set_var("STANLI_JIT_PERF_MAP", "1");
+    let j = jit(&slr, 2);
+    std::env::remove_var("STANLI_JIT_PERF_MAP");
+    let e = unsafe { &*j.exec };
+    let base = e.mem.ptr() as u64;
+    let path = format!("/tmp/perf-{}.map", std::process::id());
+    let lines = perf_map_lines(&std::fs::read_to_string(path).unwrap());
+    let fwd = base + e.entry_offset[0];
+    let l = lines
+        .iter()
+        .find(|l| l.0 == fwd)
+        .expect("the forward entry");
+    assert!(l.1 > 0 && l.2.starts_with("stanli_jit") && l.2.ends_with("_fwd"));
+}

@@ -320,7 +320,13 @@ fn unsupported<T>(oi: u32, o: &Op, msg: impl std::fmt::Display) -> Result<T, Fai
 pub struct Compiled {
     pub code: Vec<u8>,
     pub entry_offset: [u64; ENTRY_COUNT],
+    /// Each placed function: offset, length and a name for profilers
+    /// (`perf_map`).
+    pub symbols: Vec<(u64, u64, String)>,
 }
+
+/// The role of an entry slot, in symbol names.
+const ENTRY_NAMES: [&str; ENTRY_COUNT] = ["fwd", "bwd", "write_array", "jvp", "jacobian"];
 
 /// UnaryOp::Log1p's aux for Stan Math's log1p (stanlir.hpp kLog1pChecked).
 const LOG1P_CHECKED: u32 = 1;
@@ -490,16 +496,18 @@ pub fn compile(m: &Module, opt: &Options) -> Result<Compiled, Fail> {
         }
         let bytes =
             compile_fn(m, fi, &target, FnBody::Whole, &chunks, &facts, &plans).map_err(ctx)?;
-        entry_offset[k] = code.place(bytes)?;
+        entry_offset[k] = code.place(bytes, ENTRY_NAMES[k].into())?;
     }
     if let Some(zero) = &m.jacobian {
         let bytes = jacobian_driver(m, &target, zero, entry_offset[0], entry_offset[1])
             .map_err(|(rc, msg)| (rc, format!("the Jacobian entry: {msg}")))?;
-        entry_offset[ENTRY_JACOBIAN] = code.place(bytes)?;
+        entry_offset[ENTRY_JACOBIAN] = code.place(bytes, ENTRY_NAMES[ENTRY_JACOBIAN].into())?;
     }
+    let symbols = code.symbols();
     Ok(Compiled {
         code: code.join(),
         entry_offset,
+        symbols,
     })
 }
 
@@ -717,14 +725,14 @@ fn jacobian_driver(
 /// keeps a growing buffer's spare capacity out of the compile's peak.
 #[derive(Default)]
 struct Pieces {
-    parts: Vec<(usize, Vec<u8>)>,
+    parts: Vec<(usize, Vec<u8>, String)>,
     len: usize,
 }
 
 impl Pieces {
     /// Places a function's code at the next entry alignment; returns its
     /// offset.
-    fn place(&mut self, bytes: Vec<u8>) -> Result<u64, Fail> {
+    fn place(&mut self, bytes: Vec<u8>, name: String) -> Result<u64, Fail> {
         let at = self.len.next_multiple_of(ENTRY_ALIGN);
         self.len = at + bytes.len();
         if self.len > MAX_CODE {
@@ -733,14 +741,20 @@ impl Pieces {
                 format!("generated code exceeds {MAX_CODE} bytes"),
             ));
         }
-        self.parts.push((at, bytes));
+        self.parts.push((at, bytes, name));
         Ok(at as u64)
+    }
+
+    fn symbols(&self) -> Vec<(u64, u64, String)> {
+        let at =
+            |&(at, ref b, ref n): &(usize, Vec<u8>, String)| (at as u64, b.len() as u64, n.clone());
+        self.parts.iter().map(at).collect()
     }
 
     /// The code, each piece at its offset and zeros between.
     fn join(self) -> Vec<u8> {
         let mut code = Vec::with_capacity(self.len);
-        for (at, bytes) in self.parts {
+        for (at, bytes, _) in self.parts {
             code.resize(at, 0);
             code.extend_from_slice(&bytes);
         }
@@ -861,7 +875,9 @@ impl Planner<'_> {
                 false,
             )?;
             let bytes = finish_fn(func, self.target)?;
-            let offset = self.code.place(bytes)?;
+            let role = (0..SLR1_ENTRY_COUNT).find(|&k| m.entries[k] == self.fi);
+            let role = role.map_or("fn", |k| ENTRY_NAMES[k]);
+            let offset = self.code.place(bytes, format!("{role}_r{r}_ops{a}_{b}"))?;
             self.chunks.entry(r).or_default().push(Chunk {
                 start: a,
                 end: b,
