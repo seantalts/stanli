@@ -5038,8 +5038,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         if o.sub == REDUCE_LOG_SUM_EXP {
             // The short log_sum_exp that stanlir.hpp states: the first
-            // largest element m (the last NaN, if any), m itself when it is
-            // not finite, else m + log of the in-order sum of exp(x - m).
+            // largest element m; when m is not finite, the first NaN
+            // element or else m; otherwise m + log of the in-order sum of
+            // exp(x - m).
             let r = if n == 0 {
                 self.fconst(f64::NEG_INFINITY)
             } else {
@@ -5050,20 +5051,30 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let xk = self.ld(xm, Ix::C(k));
                     let cur = self.b.use_var(mv);
                     let gt = self.b.ins().fcmp(FloatCC::GreaterThan, xk, cur);
-                    let nan = self.is_nan(xk);
-                    let take = self.b.ins().bor(gt, nan);
-                    let nx = self.b.ins().select(take, xk, cur);
+                    let nx = self.b.ins().select(gt, xk, cur);
                     self.b.def_var(mv, nx);
                 }
                 let m = self.b.use_var(mv);
                 let out = self.b.declare_var(F64);
-                self.b.def_var(out, m);
                 let fin = self.b.create_block();
+                let cold = self.b.create_block();
                 let done = self.b.create_block();
                 let d = self.b.ins().fsub(m, m);
                 let zero = self.fconst(0.0);
                 let finite = self.b.ins().fcmp(FloatCC::Equal, d, zero);
-                self.b.ins().brif(finite, fin, &[], done, &[]);
+                self.b.ins().brif(finite, fin, &[], cold, &[]);
+                // Not finite: the first NaN element, else m. Taken from
+                // the last element back, so the first NaN is the one kept.
+                self.b.set_cold_block(cold);
+                self.b.switch_to_block(cold);
+                let mut r = m;
+                for k in (0..n).rev() {
+                    let xk = self.ld(xm, Ix::C(k));
+                    let nan = self.is_nan(xk);
+                    r = self.b.ins().select(nan, xk, r);
+                }
+                self.b.def_var(out, r);
+                self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(fin);
                 let mut sum = self.fconst(0.0);
                 for k in 0..n {
