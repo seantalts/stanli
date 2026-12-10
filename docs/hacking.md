@@ -262,7 +262,7 @@ To follow three small models through these layers, read
 | [`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp), [`callback_compile.cpp`](../runtime/src/callback_compile.cpp) | The one MIR-to-StanLIR lowerer, for whole models, solver callbacks and standalone functions. |
 | [`runtime/src/stanlir_passes.cpp`](../runtime/src/stanlir_passes.cpp), [`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp), [`stanlir_collapse.cpp`](../runtime/src/stanlir_collapse.cpp) | The StanLIR passes. |
 | [`runtime/src/stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp) | Reverse-mode AD on StanLIR, and the SLR1 serialization that the JIT reads. |
-| [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp), [`rust/stanli_jit/`](../rust/stanli_jit/README.md) | Running a program: the `Executor`, the runner, the interpreter, and the Cranelift JIT. |
+| [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp), [`rust/stanli_jit/`](../rust/stanli_jit/README.md), [`stanlir_profile.cpp`](../runtime/src/stanlir_profile.cpp) | Running a program: the `Executor`, the runner, the interpreter, the Cranelift JIT, and the interpreter's op profiler. |
 | [`runtime/src/reduce_sum.cpp`](../runtime/src/reduce_sum.cpp), [`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp), [`whiten.cpp`](../runtime/src/whiten.cpp) | `reduce_sum` child programs and their deterministic parallel loops; the change of variables for Laplace whitening (`whiten_program`). |
 | [`runtime/src/row_kernel.cpp`](../runtime/src/row_kernel.cpp) | The fixed row partition of row-separable kernels (`row_plan`, `Kernel::row_cost`) and the dispatch of their chunks to a chain's team (`row_for`). |
 | [`runtime/kernels/`](../runtime/kernels/) | The kernels: [`densities.cpp`](../runtime/kernels/densities.cpp), [`elementwise.cpp`](../runtime/kernels/elementwise.cpp), [`constrain.cpp`](../runtime/kernels/constrain.cpp), and friends. [`ode.cpp`](../runtime/kernels/ode.cpp) owns the canonical Stan Math solves and the direct all-double coupled RK path. [`matrix_fns.cpp`](../runtime/kernels/matrix_fns.cpp) and [`legacy_fns.cpp`](../runtime/kernels/legacy_fns.cpp) wrap stan-math functions that have no native kernel yet. |
@@ -335,6 +335,53 @@ The tools you will reach for most:
   the stage `mir`. `stanli_check` takes the same two as
   `--dump-passes=<list>` and `--dump-dir=<dir>`, and hands them to the
   runtime as `CompileOptions::dump_passes` and `dump_stages`.
+- `STANLI_PROFILE=1`: a developer switch that profiles the interpreter op
+  by op ([`stanlir_profile.hpp`](../runtime/include/stanli/stanlir_profile.hpp)).
+  Every StanLIR runner built afterwards interprets, without the JIT, and
+  counts for each op of each function how often it ran (an op of a block
+  loop once per live lane), its time with and without the ops nested in it,
+  and the tape elements it pushed and popped, and for each loop its trips.
+  At exit it prints a table per function of each program through the
+  diagnostic sink: `forward`, `reverse`, `values` (`log_prob<double>`) and
+  `write_array`, and a solver callback as a program of its own. The tables
+  list the op keys (kind with sub-op, or kernel opcode and call) and the ops
+  with the most self time, the loops with their trips and the keys inside
+  them, the tape by key, the adjoint array zeroed before each sweep and the
+  `AdjZero` work, and the compensated folds: a key ends in ` folded` for a
+  `kCompensated` op and in ` comp` for an op on a compensation cell. When
+  [`stanlir_stage.hpp`](../runtime/include/stanli/stanlir_stage.hpp) is in
+  the build, each op of a forward function also shows its stage
+  (`data@1` is data stage, varying with a depth-1 loop), and the report
+  lists the build- and data-stage ops that run at gradient rate and the ops
+  in a loop deeper than their stage's. `STANLI_PROFILE_OUT=<file>` also
+  writes the profile as JSON lines. A runner without the switch runs the
+  code it ran before: the interpreter has a second instantiation of its
+  dispatch loop, which `InterpRunner::run_or_throw` picks once per
+  evaluation. Times come from the CPU's counter (the TSC on x86-64,
+  `cntvct_el0` on arm64, 1 GHz on an M3 Ultra), and each op's time
+  includes the profiler's own cost, which the first line of each table
+  states (about 5 ns on an M3 Ultra; a sub-microsecond model runs about
+  1.3x slower). `bench_grad MIR DATA [N] --profile [--points-file P]
+  [--profile-out F]` profiles N gradients (by default, a quarter of a
+  second of them) at the file's first point after one warm-up gradient, in
+  every build. [`tools/profile_report.py`](../tools/profile_report.py)
+  `run MODEL` does that for a corpus model at its reference point, `show`
+  prints a saved profile, and `diff` compares two profiles key by key,
+  which is how to find what a regression added. For example, at the parent
+  of ebb142870 bones_model zeroed, read and flushed a 1768-element
+  compensation cell on each of 442 outer trips:
+
+  ```
+  python3 tools/profile_report.py run bones_model --out base.jsonl
+  # rebuild with the change
+  python3 tools/profile_report.py run bones_model --out cand.jsonl
+  python3 tools/profile_report.py diff base.jsonl cand.jsonl --role reverse
+  island p0 reverse: base 608.604 us/run, candidate 272.202 us/run (2.24x faster)
+    key                                   base count  cand count   base us   cand us  delta us  base elems  cand elems
+    AdjZero comp                               886.0         2.0   124.869     0.069  -124.801     1562938          26
+    AdjAccum.Whole                             443.0         1.0   117.270     0.017  -117.253      781469          13
+    AdjRead comp                               443.0         1.0    86.931     0.012   -86.919      781469          13
+  ```
 - [`verify_refs.py`](../tools/verify_refs.py): replay the whole model
   corpus against recorded CmdStan values and report write_array coverage.
   Runs in CI; `--wa-headers` compares column names with a live CmdStan.
@@ -801,7 +848,7 @@ read through `debug_env()` in
 are `STANLI_NO_COLLAPSE`, `STANLI_NO_DATA_PRELOAD`,
 `STANLI_NO_ODE_DIRECT_RK`, `STANLI_NO_QUADRATURE_DIRECT`,
 `STANLI_DISABLE_FUSED_GLM`, `STANLI_NO_ACCELERATE`, `STANLI_PARALLEL_WA`,
-`STANLI_DUMP_PASSES` and `STANLI_EXECUTION_REPORT`. Build and tool
+`STANLI_DUMP_PASSES`, `STANLI_EXECUTION_REPORT` and `STANLI_PROFILE`. Build and tool
 variables such as `STANLI_JOBS` are not. CMake's
 `STANLI_DEBUG_SWITCHES` compiles them in. It defaults to OFF, which is what
 the wheels, the R runtime and the browser builds ship: there a set switch is
@@ -968,7 +1015,9 @@ generated-quantities coverage, run the verifier with `--wa-report`.
 For a live CmdStan column-name comparison, use `--wa-headers deps/cmdstan`.
 Both modes default to `build-rel/stanli_check`. For any
 performance claim, measure before and after with `bench_grad` for
-evaluation work, or with `STANLI_PROFILE_PREP=1` for compilation;
+evaluation work, or with `STANLI_PROFILE_PREP=1` for compilation; to see
+where an evaluation's time goes, compare `bench_grad --profile` before and
+after (`tools/profile_report.py diff`);
 [`docs/benchmarks.md`](benchmarks.md) has the harnesses. When the question is
 what a pass did rather than what it cost, compare the output of
 `execution_manifest --program` before and after the change.

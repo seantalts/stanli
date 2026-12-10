@@ -159,11 +159,6 @@ class ProfileScope {
   int64_t kid_[4] = {0, 0, 0, 0};
 };
 
-// ProfileScope's stand-in where nothing is profiled.
-struct NoProfileScope {
-  NoProfileScope(OpProfile*, uint32_t, const TapeArena&, uint64_t) {}
-};
-
 // Turns profiling on or off for runners built afterwards, in every build.
 // Without a call, profiling() follows the developer switch STANLI_PROFILE.
 void set_profiling(bool on);

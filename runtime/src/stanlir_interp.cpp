@@ -586,7 +586,8 @@ struct BlockRun {
   std::vector<std::unique_ptr<double[]>> chunks;
   size_t chunk = 0, used = 0;
   static constexpr size_t kChunk = 4096;
-  double* hold(int64_t len) {
+  // Inlined, as when the plain interpreter was its only caller.
+  [[gnu::always_inline]] double* hold(int64_t len) {
     if (len > (int64_t)kChunk) {
       chunks.insert(chunks.begin() + (ptrdiff_t)chunk,
                     std::make_unique<double[]>((size_t)len));
@@ -638,7 +639,10 @@ inline void fold_add(double& c, double x, double& e) {
 // The interpreter. ExecT<true, kProf> runs the ops of a block loop's body
 // (exec_block_for), where a body value holds one element per lane; the
 // accessors of ExecT<false, kProf> do not look for lanes. ExecT<kBlk, true>
-// also counts and times every op in prof_ (stanlir_profile.hpp).
+// also counts and times every op in prof_ (stanlir_profile.hpp). It is a
+// copy of the whole interpreter: sharing the leaf ops' code with
+// ExecT<kBlk, false> would give its helpers a second caller and change what
+// the compiler inlines into the plain dispatch loop.
 template <bool kBlk, bool kProf>
 class ExecT {
  public:
@@ -2144,59 +2148,67 @@ const Op* ExecT<kBlk, kProf>::run_block(const Region& r, const uint8_t* mask) {
                                                                       : kLanes;
     }
     const size_t dead_before = b.ndead;
-    std::conditional_t<kProf, ProfileScope, NoProfileScope> timed(
-        prof_, oi, f_.tape, (uint64_t)live);
-    switch (plan) {
-      case kIf:
-        block_if(op, mask);
-        break;
-      case kConst:
-        // Not from the prefilled frame: the lanes live in the block's bank.
-        std::fill_n(V(out(op)), b.n, m_.pool[op.aux]);
-        break;
-      case kTarget:
-        b.targets.push_back({V(in(op, 0)), b.target_masks.size(),
-                             (op.flags & kCompensated) != 0});
-        b.target_masks.insert(b.target_masks.end(), mask, mask + b.n);
-        break;
-      case kTape:
-        block_tape(op, mask);
-        break;
-      case kExtract:
-        if (!block_extract(op, mask)) block_lanes(op, mask);
-        break;
-      case kLater:
-        b.recs.push_back(
-            {Block::kLater, nullptr, 0, b.rec_masks.size(), 0, &op});
-        b.rec_masks.insert(b.rec_masks.end(), mask, mask + b.n);
-        break;
-      case kVector: {
-        if (live < b.n &&
-            (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjAccum)) {
-          // Over the whole block, then the other lanes' cells put back.
-          block_masked_cells(op, mask);
-          if (op.kind == OpKind::AdjAccum) record_shadows(op, mask);
+    // The profile times the op around this; the plain instantiation runs
+    // it as it is.
+    const auto run = [&]() __attribute__((always_inline)) {
+      switch (plan) {
+        case kIf:
+          block_if(op, mask);
+          break;
+        case kConst:
+          // Not from the prefilled frame: the lanes live in the block's bank.
+          std::fill_n(V(out(op)), b.n, m_.pool[op.aux]);
+          break;
+        case kTarget:
+          b.targets.push_back({V(in(op, 0)), b.target_masks.size(),
+                               (op.flags & kCompensated) != 0});
+          b.target_masks.insert(b.target_masks.end(), mask, mask + b.n);
+          break;
+        case kTape:
+          block_tape(op, mask);
+          break;
+        case kExtract:
+          if (!block_extract(op, mask)) block_lanes(op, mask);
+          break;
+        case kLater:
+          b.recs.push_back(
+              {Block::kLater, nullptr, 0, b.rec_masks.size(), 0, &op});
+          b.rec_masks.insert(b.rec_masks.end(), mask, mask + b.n);
+          break;
+        case kVector: {
+          if (live < b.n &&
+              (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjAccum)) {
+            // Over the whole block, then the other lanes' cells put back.
+            block_masked_cells(op, mask);
+            if (op.kind == OpKind::AdjAccum) record_shadows(op, mask);
+            break;
+          }
+          // An op that fails on some lane (a checked log1p, say) runs again
+          // lane by lane, which gives each lane its own error.
+          bool failed = false;
+          try {
+            failed = exec_out_of_line(op) != 0;
+          } catch (...) {
+            failed = true;
+          }
+          if (failed) {
+            f_.exception = nullptr;
+            block_lanes(op, mask);
+          } else if (op.kind == OpKind::AdjAccum) {
+            record_shadows(op, mask);
+          }
           break;
         }
-        // An op that fails on some lane (a checked log1p, say) runs again
-        // lane by lane, which gives each lane its own error.
-        bool failed = false;
-        try {
-          failed = exec_out_of_line(op) != 0;
-        } catch (...) {
-          failed = true;
-        }
-        if (failed) {
-          f_.exception = nullptr;
+        default:
           block_lanes(op, mask);
-        } else if (op.kind == OpKind::AdjAccum) {
-          record_shadows(op, mask);
-        }
-        break;
+          break;
       }
-      default:
-        block_lanes(op, mask);
-        break;
+    };
+    if constexpr (kProf) {
+      ProfileScope timed(prof_, oi, f_.tape, (uint64_t)live);
+      run();
+    } else {
+      run();
     }
     if (b.ndead != dead_before) live = -1;
   }

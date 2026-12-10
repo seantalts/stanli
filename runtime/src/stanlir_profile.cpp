@@ -6,6 +6,10 @@
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 
+// The stage query lands with the recorder (perf/761-recorder). A build
+// does not depend on a header that is missing, so after it arrives this
+// file needs a rebuild of its own (or a clean build) to show stages; once
+// it is on every branch, include it unconditionally.
 #if __has_include(<stanli/stanlir_stage.hpp>)
 #include <stanli/stanlir_stage.hpp>
 #define STANLI_PROFILE_STAGES 1
@@ -508,8 +512,9 @@ double profile_tick_ns() {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     const uint64_t t1 = profile_ticks();
     const auto c1 = std::chrono::steady_clock::now();
-    const double ns = std::chrono::duration<double, std::nano>(c1 - c0).count();
-    return t1 > t0 ? ns / (double)(t1 - t0) : 1.0;
+    const double elapsed =
+        std::chrono::duration<double, std::nano>(c1 - c0).count();
+    return t1 > t0 ? elapsed / (double)(t1 - t0) : 1.0;
 #else
     return 1.0;
 #endif
@@ -608,15 +613,24 @@ std::string profile_text(const std::vector<ProfileFunction>& fns, int top) {
                      [](const ProfileRow* a, const ProfileRow* b) {
                        return a->self_ns > b->self_ns;
                      });
-    o += fmt("  %-26s %6s %10s%s", "top ops", "op", "loop", cols);
-    for (int k = 0; k < top && k < (int)by_self.size(); ++k) {
-      const ProfileRow& r = *by_self[(size_t)k];
-      std::string head =
+    // An op: its key, index, innermost loop and depth, and its stage
+    // (build, data or grad, at a loop depth) when stages are known.
+    const auto op_head = [&](const ProfileRow& r) {
+      static const char* const kStage[] = {"build", "data", "grad"};
+      std::string h =
           fmt("  %-26.26s %6u %10s", r.key.c_str(), r.op,
               (loop_name(r.loop) + "@" + std::to_string(r.depth)).c_str());
-      if (r.stage >= 0) head += fmt(" s%d@%d", r.stage, r.stage_depth);
-      o += row(r, head);
-    }
+      if (f.has_stage)
+        h += r.stage < 0 ? fmt(" %-8s", "-")
+                         : fmt(" %-8s", (std::string(kStage[r.stage]) + "@" +
+                                         std::to_string(r.stage_depth))
+                                            .c_str());
+      return h;
+    };
+    o += fmt("  %-26s %6s %10s%s%s", "top ops", "op", "loop",
+             f.has_stage ? " stage   " : "", cols);
+    for (int k = 0; k < top && k < (int)by_self.size(); ++k)
+      o += row(*by_self[(size_t)k], op_head(*by_self[(size_t)k]));
     if (!f.loops.empty()) {
       o += "  loops         depth  parent    runs/run   trips/run     ops/run "
            "incl us/run  share  top keys inside (self us/run)\n";
@@ -704,17 +718,11 @@ std::string profile_text(const std::vector<ProfileFunction>& fns, int top) {
         }
         o += fmt("  %s: %.1f ops/run, %.3f us/run (%.1f%%)\n", what, n / runs,
                  ns / runs / 1e3, 100.0 * ns / total);
-        for (int k = 0; k < top && k < (int)rows.size(); ++k) {
-          const ProfileRow& r = *rows[(size_t)k];
-          o += row(
-              r,
-              fmt("    %-24.24s %6u %10s s%d@%d", r.key.c_str(), r.op,
-                  (loop_name(r.loop) + "@" + std::to_string(r.depth)).c_str(),
-                  r.stage, r.stage_depth));
-        }
+        for (int k = 0; k < top && k < (int)rows.size(); ++k)
+          o += row(*rows[(size_t)k], op_head(*rows[(size_t)k]));
       };
-      list("data-stage ops at gradient rate", data);
-      list("ops in a loop deeper than their stage", above);
+      list("data-stage ops (build or data) at gradient rate", data);
+      list("ops in a loop deeper than their stage's", above);
     }
   }
   return o;

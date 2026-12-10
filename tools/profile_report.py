@@ -2,7 +2,7 @@
 """Print, compare and take interpreter op profiles (bench_grad --profile).
 
   profile_report.py run MODEL [--bench build-rel/bench_grad] [--evals N]
-                    [--out FILE] [--top N] [--fast-math]
+                    [--out FILE] [--fast-math]
   profile_report.py show PROFILE.jsonl [--top N] [--role ROLE]
   profile_report.py diff BASE.jsonl CAND.jsonl [--top N] [--role ROLE]
 
@@ -10,8 +10,8 @@ run profiles a corpus model (any name in tools/corpus_inventory.py) or a
 tests/fixtures/NAME.stan at its reference point: it compiles the source with
 the vectorize probe, as the corpus benchmark does, takes the first point of
 the model's reference run from the benchmark points file (the fixed first
-point when there is none), runs `bench_grad MIR DATA --profile` and shows
-the profile it wrote. show prints the tables of a profile. diff compares two
+point when there is none), runs `bench_grad MIR DATA --profile` and prints
+its report. show prints the main tables of a saved profile. diff compares two
 profiles of the same model function by function and op key by op key (kind,
 sub-op or kernel), sorted by the change in self time: the tool for finding
 what a regression added. Counts and times are per run of the function.
@@ -27,6 +27,7 @@ import tempfile
 from collections import defaultdict
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+STAGES = ("build", "data", "grad")
 
 
 def load(path):
@@ -83,11 +84,21 @@ def show(fns, top, role=None):
         keyed = sorted(by_key(f["ops"]).items(), key=lambda kv: -kv[1]["self_ns"])
         for k, r in keyed[:top]:
             print(f"  {k[:36]:36} {cells(r)}")
-        print(f"  {'top ops':26} {'op':>6} {'loop':>10} {head}")
-        for op in sorted(f["ops"], key=lambda o: -o["self_ns"])[:top]:
+        staged = fn["has_stage"]
+
+        def op_head(op):
             loop = f"L{op['loop']}" if op["loop"] >= 0 else "-"
-            print(f"  {op['key'][:26]:26} {op['op']:6} {loop + '@' + str(op['depth']):>10} "
-                  f"{cells(op)}")
+            h = f"  {op['key'][:26]:26} {op['op']:6} {loop + '@' + str(op['depth']):>10}"
+            if staged:
+                stage = (f"{STAGES[op['stage']]}@{op['stage_depth']}"
+                         if op["stage"] >= 0 else "-")
+                h += f" {stage:8}"
+            return h
+
+        by_self = sorted(f["ops"], key=lambda o: -o["self_ns"])
+        print(f"  {'top ops':26} {'op':>6} {'loop':>10}{' stage   ' if staged else ''} {head}")
+        for op in by_self[:top]:
+            print(f"{op_head(op)} {cells(op)}")
         if f["loops"]:
             parent = {l["op"]: l["parent"] for l in f["loops"]}
 
@@ -111,6 +122,17 @@ def show(fns, top, role=None):
                       f"{l['runs'] / runs:10.1f} {l['trips'] / runs:11.1f} "
                       f"{l['ops'] / runs:11.1f} {l['incl_ns'] / runs / 1e3:11.3f} "
                       f"{100 * l['incl_ns'] / total:5.1f}%  {keys}")
+        if staged:
+            for what, rows in (
+                    ("data-stage ops (build or data) at gradient rate",
+                     [o for o in by_self if 0 <= o["stage"] <= 1]),
+                    ("ops in a loop deeper than their stage's",
+                     [o for o in by_self if o["stage"] >= 0 and o["depth"] > o["stage_depth"]])):
+                ns = sum(o["self_ns"] for o in rows)
+                print(f"  {what}: {sum(o['count'] for o in rows) / runs:.1f} ops/run, "
+                      f"{ns / runs / 1e3:.3f} us/run ({100 * ns / total:.1f}%)")
+                for op in rows[:top]:
+                    print(f"{op_head(op)} {cells(op)}")
         print()
 
 
@@ -203,8 +225,10 @@ def run(args):
         if p.returncode != 0:
             sys.exit(f"profile_report: {' '.join(cmd)} failed:\n{p.stderr}")
         point = "the reference run's first point" if points else "the fixed first point"
-        print(f"{args.model} at {point}; {p.stderr.splitlines()[0]}")
-        show(load(out), args.top)
+        print(f"{args.model} at {point}")
+        # bench_grad's report: the tables of show, and the tape, adjoint,
+        # compensation and stage summaries.
+        print(p.stderr, end="")
         if args.out:
             print(f"profile written to {out}")
     finally:
@@ -226,9 +250,8 @@ def main(argv=None):
     d = sub.add_parser("diff")
     d.add_argument("base")
     d.add_argument("cand")
-    for p in (r, s, d):
-        p.add_argument("--top", type=int, default=12)
     for p in (s, d):
+        p.add_argument("--top", type=int, default=12)
         p.add_argument("--role", help="forward, reverse, values or write_array")
     args = ap.parse_args(argv)
     if args.cmd == "run":
