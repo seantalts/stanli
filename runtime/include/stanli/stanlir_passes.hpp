@@ -133,6 +133,12 @@ void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
                               const PassOptions& opt,
                               PassStats* stats = nullptr);
 
+// Post-AD optimization on a joint FunctionRole::FwdBwd function:
+// dominator-scoped CSE across Fwd -> Bwd, LICM out of reverse For loops,
+// CSE of newly hoisted ops, and DCE. Call before layout_values.
+void run_post_ad_passes(Module& m, uint32_t fn_idx,
+                        FpMode mode = FpMode::Default);
+
 // Scoped common-subexpression elimination: an op reuses an identical op
 // that dominates it (an outer region, an earlier op of its own region, or
 // a While's before region for its after region). Branches of one If do not

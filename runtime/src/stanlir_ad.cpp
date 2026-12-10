@@ -36,6 +36,7 @@
 // cell is skipped.
 #include <stanli/message_sink.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 
 // dens::density_bwd, whose summed pullback gen_kernel can emit inline.
@@ -3862,6 +3863,7 @@ AdResult ReverseAd::run() {
       fb.comp_cell = s.comp_cell;
       fb.val_to_adj_cell.resize(m_.types.size(), kNone);
     }
+    run_post_ad_passes(m_, res.fwdbwd_fn, FpMode::Default);
     layout_values(m_);
     return res;
   }

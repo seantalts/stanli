@@ -2,12 +2,14 @@
 // explicit IR contracts (SSA-chained CheckIndex & kRequiresCompensatedAdjoint).
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -844,6 +846,157 @@ void test_ad_reciprocal_cse() {
   }
 }
 
+void test_joint_fwdbwd_verify() {
+  // 1. Joint FwdBwd passes PostAD + Core verification and matches split
+  //    Fwd+Bwd bit-for-bit in both Interpreter and Cranelift JIT.
+  auto make_model = []() {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.param(Type::scalar());
+    ValueId d = b.data(Type::vec(4), 0);
+    m.data_pool = {1.25, -0.5, 2.0, 0.75};
+    ValueId one_plus_x = b.binary(BinaryOp::Add, b.constant(1.0), x);
+    ValueId lp_cond = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+    auto br = b.if_else(
+        lp_cond,
+        [&]() {
+          ValueId s = b.unary(UnaryOp::Log1p, x);
+          return std::vector<ValueId>{b.binary(BinaryOp::Mul, s, y)};
+        },
+        [&]() {
+          ValueId s = b.unary(UnaryOp::Square, y);
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, s, one_plus_x)};
+        });
+    b.target_add(br[0]);
+    b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+               [&](ValueId i, const std::vector<ValueId>&) {
+                 ValueId di = b.extract(d, {i});
+                 ValueId t =
+                     b.binary(BinaryOp::Div, b.binary(BinaryOp::Mul, di, x), y);
+                 b.target_add(t);
+                 return std::vector<ValueId>{};
+               });
+    return std::make_pair(std::move(m), fn);
+  };
+
+  auto [m_split, fn_split] = make_model();
+  const AdResult ad_split = build_reverse_ad(m_split, fn_split);
+  lower_to_core(m_split);
+
+  auto [m_joint, fn_joint] = make_model();
+  AdOptions opt;
+  opt.joint = true;
+  const AdResult ad_joint = build_reverse_ad(m_joint, fn_joint, opt);
+  expect(ad_joint.fwdbwd_fn != kNone && ad_joint.fwd_fn == kNone &&
+             ad_joint.bwd_fn == kNone,
+         "joint FwdBwd populates fwdbwd_fn only");
+  expect(m_joint.functions[ad_joint.fwdbwd_fn].role == FunctionRole::FwdBwd,
+         "joint function has FunctionRole::FwdBwd");
+  expect_valid(m_joint, IrStage::PostAD, "joint FwdBwd PostAD valid");
+  lower_to_core(m_joint);
+  expect_valid(m_joint, IrStage::Core, "joint FwdBwd Core valid");
+
+  InterpRunner r_split(m_split, ad_split, fn_split);
+  InterpRunner r_joint(m_joint, ad_joint, fn_joint);
+
+  const double pts[][2] = {{0.6, 2.5}, {-0.3, 1.75}, {2.0, -1.25}};
+  for (const auto& p : pts) {
+    double gs[2] = {}, gj[2] = {};
+    const double lps = r_split.forward(p);
+    r_split.backward(gs);
+    const double lpj = r_joint.gradient(p, 1.0, gj);
+    expect(std::memcmp(&lps, &lpj, sizeof(double)) == 0,
+           "joint FwdBwd interp lp bit-identical to split");
+    expect(std::memcmp(gs, gj, sizeof(gs)) == 0,
+           "joint FwdBwd interp grad bit-identical to split");
+  }
+
+  if (jit_available()) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = ad_joint.fwdbwd_fn;
+    auto code = JitRunner::compile(m_joint, e, pol, "test_joint_fwdbwd");
+    expect(code && code->compiled(), "joint FwdBwd JIT compiles");
+    InterpRunner r_jit(m_joint, ad_joint, fn_joint);
+    r_jit.set_jit(code);
+    for (const auto& p : pts) {
+      double gs[2] = {}, gj[2] = {};
+      const double lps = r_split.forward(p);
+      r_split.backward(gs);
+      const double lpj = r_jit.gradient(p, 1.0, gj);
+      expect(std::memcmp(&lps, &lpj, sizeof(double)) == 0,
+             "joint FwdBwd JIT lp bit-identical to split");
+      expect(std::memcmp(gs, gj, sizeof(gs)) == 0,
+             "joint FwdBwd JIT grad bit-identical to split");
+    }
+  }
+
+  // 2. Verifier rejects out-of-scope loop-body value read in FwdBwd.
+  {
+    Module bad = m_joint;
+    const Function& fb = bad.functions[ad_joint.fwdbwd_fn];
+    // Find a value defined inside a For body (not a cell operand) and add a
+    // top-level Unary op reading it after the loop.
+    ValueId loop_val;
+    for (OpId oi : bad.region(fb.body).ops) {
+      const Op op = bad.op(oi);
+      if (op.kind == OpKind::For && !(op.law & kForReverse)) {
+        const Region& r = bad.region(op, 0);
+        if (!r.args.empty()) {
+          loop_val = r.args[0];
+          break;
+        }
+      }
+    }
+    expect(loop_val.valid(), "found forward For loop value");
+    Builder b(bad);
+    b.set_region(fb.body);
+    b.unary(UnaryOp::Neg, loop_val);
+    expect_invalid(bad, IrStage::Core,
+                   "FwdBwd out-of-scope loop value rejected",
+                   "SSA dominance violation in FwdBwd");
+  }
+
+  // 3. Verifier checks kRequiresCompensatedAdjoint contract on FwdBwd too.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.unary(UnaryOp::Exp, x);
+    // Stamp kRequiresCompensatedAdjoint on y's defining op.
+    const OpId y_op = m.region(m.functions[fn].body).ops.back();
+    m.or_op_flags(y_op, kRequiresCompensatedAdjoint);
+    b.for_loop(b.constant_i32(1), b.constant_i32(4), {},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 b.target_add(y);
+                 return std::vector<ValueId>{};
+               });
+    AdOptions jopt;
+    jopt.joint = true;
+    const AdResult ad = build_reverse_ad(m, fn, jopt);
+    expect_valid(m, IrStage::PostAD, "FwdBwd compensated contract valid");
+
+    // Strip kCompensated inside FwdBwd; verifier must catch it.
+    Module broken = m;
+    auto strip = [&](auto&& self, RegionId r) -> void {
+      for (OpId oi : broken.region(r).ops) {
+        const Op op = broken.op(oi);
+        if (op.kind == OpKind::AdjAccum)
+          broken.clear_op_flags(oi, kCompensated);
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      }
+    };
+    strip(strip, broken.functions[ad.fwdbwd_fn].body);
+    expect_invalid(broken, IrStage::PostAD,
+                   "FwdBwd missing kCompensated rejected",
+                   "kRequiresCompensatedAdjoint violation");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -856,6 +1009,7 @@ int main() {
   test_ssa_chained_check_index_blocks_licm();
   test_fold_compensation_contract();
   test_ad_reciprocal_cse();
+  test_joint_fwdbwd_verify();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

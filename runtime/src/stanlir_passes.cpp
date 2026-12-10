@@ -206,11 +206,30 @@ void apply_remap(Module& m, uint32_t fn_idx, const Remap& rm) {
   walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
     for (int k = 0; k < op.n_in; ++k) {
+      if (is_cell_operand(op, k)) continue;
       ValueId& v = m.operands[op.first_in + (uint32_t)k];
       v = rm.get(v);
     }
   });
   for (ValueId& r : m.functions[fn_idx].results) r = rm.get(r);
+}
+
+// Values whose storage slot in Module::storage_of is shared with another value
+// (e.g. an in-place Insert or coalesced container version). Post-AD passes
+// never CSE or hoist ops touching aliased storage.
+vector<uint8_t> aliased_storage_values(const Module& m) {
+  const size_t nv = m.types.size();
+  vector<uint8_t> aliased(nv, 0);
+  if (m.storage_of.empty()) return aliased;
+  const auto root = [&](uint32_t v) {
+    while (v < m.storage_of.size() && m.storage_of[v] != v) v = m.storage_of[v];
+    return v;
+  };
+  vector<uint32_t> count(nv, 0);
+  for (uint32_t v = 0; v < (uint32_t)nv; ++v) ++count[root(v)];
+  for (uint32_t v = 0; v < (uint32_t)nv; ++v)
+    if (count[root(v)] > 1) aliased[v] = 1;
+  return aliased;
 }
 
 // Removes the ops marked in `drop` from every region of the function.
@@ -703,6 +722,7 @@ bool stateful_kernel(const Module& m, const Op& op) {
 // nothing else (it may still throw).
 bool pure_kind(const Module& m, const Op& op) {
   if (op.flags & kEffect) return false;
+  if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) return false;
   if (op_has_trait(op.kind, kTraitPure)) return true;
   if (op.kind == OpKind::CallKernel) {
     const KernelSite& s = m.sites[op.aux];
@@ -721,7 +741,10 @@ bool pure_subtree(const Module& m, const Op& op, bool allow_throw) {
       if (x.kind == OpKind::Yield) continue;
       if (!allow_throw && (x.flags & kMayThrow)) return false;
       if (is_control(x.kind)) {
-        if (x.kind == OpKind::For && (x.law & kForReverse)) return false;
+        if (x.kind == OpKind::For && (x.law & (kForReverse | kLoopPushTrip)))
+          return false;
+        if (x.kind == OpKind::While && (x.law & kLoopPushTrip)) return false;
+        if (x.kind == OpKind::If && (x.law & kIfPushBit)) return false;
         if (!pure_subtree(m, x, allow_throw)) return false;
         continue;
       }
@@ -1854,7 +1877,13 @@ int fold_constants(Module& m, uint32_t fn_idx, const PassOptions& opt,
 class Licm {
  public:
   Licm(Module& m, uint32_t fn_idx, const PassOptions& opt)
-      : m_(m), I_(analyze(m, fn_idx)), mode_(opt.fp_mode), fn_(fn_idx) {}
+      : m_(m),
+        post_ad_(m.functions[fn_idx].role == FunctionRole::FwdBwd),
+        I_(analyze(m, fn_idx, !post_ad_)),
+        mode_(opt.fp_mode),
+        fn_(fn_idx) {
+    if (post_ad_) aliased_ = aliased_storage_values(m_);
+  }
 
   int run() {
     region(m_.functions[fn_].body, false);
@@ -1870,8 +1899,11 @@ class Licm {
       const Op op = m_.op(oi);
       for (int k = 0; k < op.n_regions; ++k)
         region(op.region_id(k), in_loop || is_loop(op.kind));
-      if (is_loop(op.kind) &&
-          !(op.kind == OpKind::For && (op.law & kForReverse))) {
+      const bool target_loop =
+          post_ad_ ? (op.kind == OpKind::For && (op.law & kForReverse))
+                   : (is_loop(op.kind) &&
+                      !(op.kind == OpKind::For && (op.law & kForReverse)));
+      if (target_loop) {
         const vector<OpId> up = hoist(oi);
         out.insert(out.end(), up.begin(), up.end());
       }
@@ -1895,13 +1927,16 @@ class Licm {
     // An active value leaves any For loop known to run at least once
     // (non-Callback), stamped with kRequiresCompensatedAdjoint so ReverseAd
     // always accumulates its loop adjoints compensated (regardless of trip
-    // count; While loops are not folded).
+    // count; While loops are not folded). Post-AD on FwdBwd has already
+    // materialized all pullbacks, so pure non-throwing Bwd ops may hoist freely
+    // out of reverse For loops without stamping kRequiresCompensatedAdjoint.
     bool runs_once = false;
-    if (loop.kind == OpKind::For) {
+    if (!post_ad_ && loop.kind == OpKind::For) {
       int64_t lo, hi;
       runs_once = for_bounds(m_, I_, loop, &lo, &hi) && lo <= hi;
     }
     const auto may_leave = [&](ValueId v) {
+      if (post_ad_) return true;
       return !I_.act(v) || mode_ == FpMode::Fast ||
              (runs_once && m_.functions[fn_].role != FunctionRole::Callback);
     };
@@ -1910,7 +1945,8 @@ class Licm {
       const RegionId r = loop.region_id(k);
       // A While's before region runs at least once; its after region and
       // a For body with unknown or empty bounds may not run.
-      const bool first_runs = loop.kind == OpKind::While ? k == 0 : runs_once;
+      const bool first_runs =
+          !post_ad_ && (loop.kind == OpKind::While ? k == 0 : runs_once);
       bool barrier = !first_runs;
       vector<OpId> keep;
       for (OpId oi : m_.region(r).ops) {
@@ -1919,7 +1955,7 @@ class Licm {
         for (int j = 0; leaves && j < op.n_out; ++j)
           leaves = may_leave(m_.out(op, j));
         if (leaves && can_hoist(op, inside, barrier)) {
-          if (mode_ == FpMode::Default) {
+          if (!post_ad_ && mode_ == FpMode::Default) {
             for (int j = 0; j < op.n_out; ++j) {
               if (I_.act(m_.out(op, j))) {
                 m_.or_op_flags(oi, kRequiresCompensatedAdjoint);
@@ -2014,9 +2050,14 @@ class Licm {
                  bool barrier) const {
     bool throws = (op.flags & kMayThrow) != 0;
     if (op.kind == OpKind::CheckIndex) {
+      if (post_ad_) return false;
       throws = true;
     } else if (is_control(op.kind)) {
-      if (op.kind == OpKind::For && (op.law & kForReverse)) return false;
+      if (post_ad_) return false;
+      if (op.kind == OpKind::For && (op.law & (kForReverse | kLoopPushTrip)))
+        return false;
+      if (op.kind == OpKind::While && (op.law & kLoopPushTrip)) return false;
+      if (op.kind == OpKind::If && (op.law & kIfPushBit)) return false;
       if (invariant_reject_if(op)) {
         throws = true;
       } else if (!pure_subtree(m_, op, false)) {
@@ -2026,13 +2067,19 @@ class Licm {
       return false;
     }
     if (throws && barrier) return false;
+    if (post_ad_) {
+      for (int j = 0; j < op.n_out; ++j)
+        if (aliased_[m_.out(op, j).v]) return false;
+      for (int k = 0; k < op.n_in; ++k)
+        if (aliased_[m_.in(op, k).v]) return false;
+    }
     // A static read of an active container (an Extract at constant
     // indices) is a load: moving it saves nothing, and the vectorizer reads
     // such Extracts in the loop as elements at known indices, for a lane
     // Gather or an interleaved chain. As in Cse (PR #755), it stays next
     // to its reader outside Fast.
-    if (mode_ != FpMode::Fast && op.kind == OpKind::Extract && op.n_out == 1 &&
-        I_.act(m_.out(op, 0))) {
+    if (!post_ad_ && mode_ != FpMode::Fast && op.kind == OpKind::Extract &&
+        op.n_out == 1 && I_.act(m_.out(op, 0))) {
       bool static_read = true;
       for (int k = 1; static_read && k < op.n_in; ++k)
         static_read = const_data(m_, I_, m_.in(op, k)) != nullptr;
@@ -2044,9 +2091,11 @@ class Licm {
   }
 
   Module& m_;
+  bool post_ad_;
   FnInfo I_;
   FpMode mode_;
   uint32_t fn_;
+  vector<uint8_t> aliased_;
   int hoisted_ = 0;
 };
 
@@ -2055,6 +2104,13 @@ class Licm {
 
 bool dce_root(const Op& op) {
   if (op.flags & (kEffect | kMayThrow)) return true;
+  if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) return true;
+  if (op.kind == OpKind::For && (op.law & kLoopPushTrip)) return true;
+  if (op.kind == OpKind::While && (op.law & kLoopPushTrip)) return true;
+  if (op.kind == OpKind::If && (op.law & kIfPushBit)) return true;
+  if (op.kind == OpKind::CallKernel &&
+      static_cast<KernelCall>(op.sub) != KernelCall::Forward)
+    return true;
   return (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0;
 }
 
@@ -2142,7 +2198,8 @@ int fold_control(Module& m, uint32_t fn_idx, PassStats* st) {
     for (OpId oi : ops) {
       const Op op = m.op(oi);
       double c;
-      if (op.kind == OpKind::If && op.n_regions == 2 && cval(m.in(op, 0), &c)) {
+      if (op.kind == OpKind::If && op.n_regions == 2 &&
+          !(op.law & kIfPushBit) && cval(m.in(op, 0), &c)) {
         const std::optional<Op> y =
             inline_region(op.region_id(c != 0.0 ? 0 : 1));
         for (int k = 0; y && k < op.n_out && k < y->n_in; ++k)
@@ -2152,7 +2209,7 @@ int fold_control(Module& m, uint32_t fn_idx, PassStats* st) {
         continue;
       }
       double lo, hi;
-      if (op.kind == OpKind::For && !(op.law & kForReverse) &&
+      if (op.kind == OpKind::For && !(op.law & (kForReverse | kLoopPushTrip)) &&
           cval(m.in(op, 0), &lo) && cval(m.in(op, 1), &hi)) {
         const double trip = hi - lo + 1;
         const Region& body = m.region(op, 0);
@@ -2177,7 +2234,8 @@ int fold_control(Module& m, uint32_t fn_idx, PassStats* st) {
           continue;
         }
       }
-      if (op.kind == OpKind::While && op.n_regions == 2) {
+      if (op.kind == OpKind::While && op.n_regions == 2 &&
+          !(op.law & kLoopPushTrip)) {
         const Region& before = m.region(op, 0);
         const std::optional<Op> yb = yield_of(m, before);
         double cond;
@@ -2346,10 +2404,12 @@ uint64_t bits_of(double x) {
   return b;
 }
 
-void push_type(vector<uint64_t>& key, const Type& t) {
-  key.push_back(
-      (uint64_t)t.elem | (uint64_t)t.rank << 8 | (uint64_t)t.layout << 16 |
-      (uint64_t)(t.flags & kStaticVar) << 24 | (uint64_t)t.size_class << 32);
+void push_type(vector<uint64_t>& key, const Type& t,
+               bool include_static_var = true) {
+  const uint64_t flags = include_static_var ? (t.flags & kStaticVar) : 0u;
+  key.push_back((uint64_t)t.elem | (uint64_t)t.rank << 8 |
+                (uint64_t)t.layout << 16 | flags << 24 |
+                (uint64_t)t.size_class << 32);
   for (int k = 0; k < t.rank; ++k) key.push_back((uint64_t)t.dims[(size_t)k]);
 }
 
@@ -2399,15 +2459,26 @@ class Cse {
   enum class Phase { Values, Terms, AllTerms };
   Cse(Module& m, uint32_t fn_idx, const PassOptions& opt)
       : m_(m),
-        I_(analyze(m, fn_idx)),
+        post_ad_(m.functions[fn_idx].role == FunctionRole::FwdBwd),
+        I_(analyze(m, fn_idx, !post_ad_)),
         mode_(opt.fp_mode),
         fn_(fn_idx),
-        drop_(m.num_ops(), 0) {}
+        drop_(m.num_ops(), 0) {
+    if (post_ad_) {
+      aliased_ = aliased_storage_values(m_);
+      cell_ref_.assign(m_.types.size(), 0);
+      for (OpId oi : I_.ops) {
+        const Op op = m_.op(oi);
+        for (int k = 0; k < op.n_in; ++k)
+          if (is_cell_operand(op, k)) cell_ref_[m_.in(op, k).v] = 1;
+      }
+    }
+  }
 
   int run() {
     const RegionId body = m_.functions[fn_].body;
     scope(body);
-    if (mode_ == FpMode::Default && whole_values()) {
+    if (!post_ad_ && mode_ == FpMode::Default && whole_values()) {
       // The term phases rewrite operands in place and record their merges
       // in rm_ and drop_: keep what the value walk left, to run them again
       // when a merge would leave a mixed sum (block_mixed).
@@ -2459,6 +2530,7 @@ class Cse {
       if (drop_[oi.v]) continue;
       const Op op = m_.op(oi);
       for (int k = 0; k < op.n_in; ++k) {
+        if (is_cell_operand(op, k)) continue;
         ValueId& v = m_.operands[op.first_in + (uint32_t)k];
         v = rm_.get(v);
       }
@@ -2481,6 +2553,12 @@ class Cse {
         table_.emplace(key, oi);
         added.push_back(std::move(key));
         continue;
+      }
+      if (post_ad_) {
+        bool cell_pinned = false;
+        for (int j = 0; j < op.n_out; ++j)
+          if (cell_ref_[m_.out(op, j).v]) cell_pinned = true;
+        if (cell_pinned) continue;
       }
       if (guarded && !adjoint_free_merge(found->second, oi)) continue;
       if (op.flags & kRequiresCompensatedAdjoint)
@@ -2790,20 +2868,28 @@ class Cse {
   bool make_key(OpId oi, const Op& op, vector<uint64_t>& key, bool tree = false,
                 bool* guarded = nullptr) const {
     if (op.kind == OpKind::CheckIndex) {
+      if (post_ad_) return false;
       key = {(uint64_t)op.kind, op.sub, op.aux, m_.in(op, 0).v};
       return true;
     }
     if (!pure_kind(m_, op) || op.n_out < 1) return false;
-    bool all_const_idx = op.kind == OpKind::Extract;
-    for (int k = 1; all_const_idx && k < op.n_in; ++k)
-      all_const_idx = const_data(m_, I_, m_.in(op, k)) != nullptr;
-    for (int j = 0; j < op.n_out && !tree; ++j) {
-      const ValueId y = m_.out(op, j);
-      // PR #755: a static read of an active value stays next to its reader.
-      if (all_const_idx && I_.act(y)) return false;
-      if (!may_regroup(I_, mode_, y)) {
-        if (!guarded) return false;
-        *guarded = true;
+    if (post_ad_) {
+      for (int j = 0; j < op.n_out; ++j)
+        if (aliased_[m_.out(op, j).v]) return false;
+      for (int k = 0; k < op.n_in; ++k)
+        if (aliased_[m_.in(op, k).v]) return false;
+    } else {
+      bool all_const_idx = op.kind == OpKind::Extract;
+      for (int k = 1; all_const_idx && k < op.n_in; ++k)
+        all_const_idx = const_data(m_, I_, m_.in(op, k)) != nullptr;
+      for (int j = 0; j < op.n_out && !tree; ++j) {
+        const ValueId y = m_.out(op, j);
+        // PR #755: a static read of an active value stays next to its reader.
+        if (all_const_idx && I_.act(y)) return false;
+        if (!may_regroup(I_, mode_, y)) {
+          if (!guarded) return false;
+          *guarded = true;
+        }
       }
     }
     key.push_back(
@@ -2892,14 +2978,18 @@ class Cse {
     if (commutative(op) && ins.size() == 2 && ins[0] > ins[1])
       std::swap(ins[0], ins[1]);
     for (uint64_t v : ins) key.push_back(v);
-    for (int j = 0; j < op.n_out; ++j) push_type(key, m_.type(m_.out(op, j)));
+    for (int j = 0; j < op.n_out; ++j)
+      push_type(key, m_.type(m_.out(op, j)), !post_ad_);
     return true;
   }
 
   Module& m_;
+  bool post_ad_;
   FnInfo I_;
   FpMode mode_;
   uint32_t fn_;
+  vector<uint8_t> aliased_;
+  vector<uint8_t> cell_ref_;
   Phase phase_ = Phase::Values;
   Remap rm_;
   vector<uint8_t> drop_;
@@ -5691,6 +5781,29 @@ int64_t compact_pool(Module& m) {
   m.pool = std::move(pool);
   m.pool.shrink_to_fit();
   return removed;
+}
+
+void run_post_ad_passes(Module& m, uint32_t fn_idx, FpMode mode) {
+  if (fn_idx >= m.functions.size() ||
+      m.functions[fn_idx].role != FunctionRole::FwdBwd)
+    return;
+  PassOptions opt;
+  opt.fp_mode = mode;
+  {
+    Cse cse(m, fn_idx, opt);
+    cse.run();
+  }
+  int hoisted = 0;
+  {
+    Licm licm(m, fn_idx, opt);
+    hoisted = licm.run();
+  }
+  if (hoisted > 0) {
+    Cse cse(m, fn_idx, opt);
+    cse.run();
+  }
+  dead_code(m, fn_idx);
+  assert_function_valid(m, FuncId{fn_idx}, IrStage::PostAD, "post_ad_passes");
 }
 
 void pass_cse(Module& m, uint32_t fn_idx, const PassOptions& opt,

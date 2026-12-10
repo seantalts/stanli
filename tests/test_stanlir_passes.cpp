@@ -20,6 +20,7 @@
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_verify.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -5443,6 +5444,186 @@ void test_prune_dead_if_outputs() {
                  0.2, 0.3, -0.4, 0.5, 0.6}});
 }
 
+void test_post_ad_cse_and_licm() {
+  auto count_in_region = [](const Module& m, RegionId r, OpKind kind,
+                            int sub = -1) {
+    int n = 0;
+    auto walk = [&](auto&& self, RegionId reg) -> void {
+      for (OpId oi : m.region(reg).ops) {
+        const stanli::ir::Op op = m.op(oi);
+        if (op.kind == kind && (sub < 0 || (int)op.sub == sub)) ++n;
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      }
+    };
+    walk(walk, r);
+    return n;
+  };
+
+  auto check_joint_matches_split =
+      [&](const std::string& name, const Prog& p,
+          const std::vector<std::vector<double>>& pts) {
+        Module ms = p.m;
+        const AdResult ads = build_reverse_ad(ms, p.fn);
+        lower_to_core(ms);
+
+        Module mj = p.m;
+        AdOptions opt;
+        opt.joint = true;
+        const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+        lower_to_core(mj);
+        VerifyError err;
+        if (!verify_module(mj, IrStage::Core, &err, name.c_str())) {
+          ++failures;
+          std::printf("FAIL %s verify: %s\n", name.c_str(),
+                      err.message.c_str());
+          return;
+        }
+
+        InterpRunner rs(ms, ads, p.fn);
+        InterpRunner rj(mj, adj, p.fn);
+        std::shared_ptr<const JitRunner> code;
+        if (jit_available()) {
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          JitEntries e;
+          e.fwd = adj.fwdbwd_fn;
+          code = JitRunner::compile(mj, e, pol, name);
+          if (!code || !code->compiled()) {
+            ++failures;
+            std::printf("FAIL %s JIT compile\n", name.c_str());
+            return;
+          }
+        }
+        InterpRunner rjit(mj, adj, p.fn);
+        if (code) rjit.set_jit(code);
+
+        for (size_t i = 0; i < pts.size(); ++i) {
+          const auto& x = pts[i];
+          std::vector<double> gs(x.size()), gj(x.size()), gjit(x.size());
+          const double lps = rs.forward(x.data());
+          rs.backward(gs.data());
+          const double lpj = rj.gradient(x.data(), 1.0, gj.data());
+          const std::string at = name + " pt " + std::to_string(i);
+          if (std::memcmp(&lps, &lpj, sizeof(double)) != 0 ||
+              std::memcmp(gs.data(), gj.data(), gs.size() * sizeof(double)) !=
+                  0) {
+            ++failures;
+            std::printf("FAIL %s interp mismatch\n", at.c_str());
+          }
+          if (code) {
+            const double lpjit = rjit.gradient(x.data(), 1.0, gjit.data());
+            if (std::memcmp(&lps, &lpjit, sizeof(double)) != 0 ||
+                std::memcmp(gs.data(), gjit.data(),
+                            gs.size() * sizeof(double)) != 0) {
+              ++failures;
+              std::printf("FAIL %s JIT mismatch\n", at.c_str());
+            }
+          }
+        }
+      };
+
+  // 1. Cross Fwd -> Bwd CSE merges Add(1.0, z) emitted by log1p(z)'s value-
+  //    adjoint pullback with Fwd's Add(1.0, z).
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId y = b.param(Type::scalar());
+      ValueId z = mul(b, x, y);
+      ValueId one_plus_z = add(b, b.constant(1.0), z);
+      ValueId l = b.unary(UnaryOp::Log1p, z);
+      b.target_add(add(b, mul(b, l, y), mul(b, one_plus_z, y)));
+    });
+    Module ms = p.m;
+    const AdResult ads = build_reverse_ad(ms, p.fn);
+    const int split_adds = count_in_region(ms, ms.functions[ads.fwd_fn].body,
+                                           OpKind::Binary, (int)BinaryOp::Add) +
+                           count_in_region(ms, ms.functions[ads.bwd_fn].body,
+                                           OpKind::Binary, (int)BinaryOp::Add);
+    expect_count("split Fwd+Bwd has duplicate Add(1.0, z)", split_adds, 3);
+
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    // Fwd computes (1 + z) and Bwd of log1p(z) also needs (1 + z): Post-AD
+    // CSE merges them so the duplicate Add(1.0, z) disappears (3 -> 2).
+    expect_count(
+        "post_ad_cse merges duplicate Add(1.0, z)",
+        count_in_region(mj, fb_body, OpKind::Binary, (int)BinaryOp::Add), 2);
+    check_joint_matches_split("post_ad_cse log1p", p,
+                              {{0.5, 2.0}, {-0.25, -1.5}, {3.0, 0.75}});
+  }
+
+  // 2. Post-AD CSE preserves distinct cell-identity operands when two Fwd ops
+  //    compute identical expressions with separate adjoint cells.
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::scalar());
+      ValueId y = b.param(Type::scalar());
+      ValueId a = add(b, x, y);
+      ValueId c = add(b, x, y);
+      b.target_add(add(b, b.unary(UnaryOp::Exp, a), b.unary(UnaryOp::Sin, c)));
+    });
+    check_joint_matches_split("post_ad_cse cell identity", p,
+                              {{0.4, -0.7}, {1.2, 0.3}, {-0.9, 2.1}});
+  }
+
+  // 3. Post-AD LICM hoists loop-invariant Bwd ops (Inv(y) emitted by repeated
+  //    Div pullbacks) out of For(kForReverse), and Post-AD CSE merges them.
+  {
+    Prog p = build(
+        [](Builder& b) {
+          ValueId x = b.param(Type::scalar());
+          ValueId y = b.param(Type::scalar());
+          ValueId d = b.data(Type::vec(4), 0);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId i, const std::vector<ValueId>&) {
+                       ValueId di = b.extract(d, {i});
+                       ValueId v1 = mul(b, x, di);
+                       ValueId v2 = add(b, v1, di);
+                       ValueId q1 = b.binary(BinaryOp::Div, v1, y);
+                       ValueId q2 = b.binary(BinaryOp::Div, v2, y);
+                       b.target_add(add(b, q1, q2));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        {1.0, 2.0, -0.5, 0.75});
+    Module ms = p.m;
+    const AdResult ads = build_reverse_ad(ms, p.fn);
+    int split_rev_invs = 0;
+    for (OpId oi : ms.region(ms.functions[ads.bwd_fn].body).ops) {
+      const stanli::ir::Op op = ms.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForReverse)) {
+        split_rev_invs = count_in_region(ms, op.region_id(0), OpKind::Unary,
+                                         (int)UnaryOp::Inv);
+      }
+    }
+    expect_count("split Bwd has Inv(y) inside rev For", split_rev_invs, 1);
+
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    int joint_rev_invs = -1;
+    for (OpId oi : mj.region(fb_body).ops) {
+      const stanli::ir::Op op = mj.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForReverse)) {
+        joint_rev_invs = count_in_region(mj, op.region_id(0), OpKind::Unary,
+                                         (int)UnaryOp::Inv);
+      }
+    }
+    expect_count("post_ad_licm hoisted Inv(y) out of rev For", joint_rev_invs,
+                 0);
+    expect_count("post_ad_licm kept single Inv(y) outside rev For",
+                 count_in_region(mj, fb_body, OpKind::Unary, (int)UnaryOp::Inv),
+                 1);
+    check_joint_matches_split("post_ad_licm div loop", p,
+                              {{0.5, 2.5}, {-0.25, 1.75}, {2.0, -3.0}});
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -5513,6 +5694,7 @@ int main() {
       {"inline_stdlib_support_boundary", test_inline_stdlib_support_boundary},
       {"inline_stdlib_domain_errors", test_inline_stdlib_domain_errors},
       {"prune_dead_if_outputs", test_prune_dead_if_outputs},
+      {"post_ad_cse_and_licm", test_post_ad_cse_and_licm},
   };
   for (const auto& c : cases) {
     const int before = failures;
