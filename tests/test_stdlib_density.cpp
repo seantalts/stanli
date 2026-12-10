@@ -303,7 +303,6 @@ bool same_call(const Call& got, const Call& want, unsigned active) {
   return true;
 }
 
-
 // The opcodes whose kernel is written once in Stan (runtime/stdlib).
 #define STANLI_STDLIB_OPCODE(op, ...) op,
 constexpr uint16_t kStdlibOps[] = {
@@ -320,8 +319,8 @@ constexpr double kU = 0x1p-53, kBound = 20, kKappaCap = 0x1p19;
 double tier_ratio(double y, double t, double A, bool capped = true) {
   if (y == t) return 0;
   if (!std::isfinite(y)) return INFINITY;
-  const double S =
-      std::max(std::fabs(t), capped ? std::min(A, kKappaCap * std::fabs(t)) : A);
+  const double S = std::max(std::fabs(t),
+                            capped ? std::min(A, kKappaCap * std::fabs(t)) : A);
   if (S == 0) return std::fabs(y) / std::numeric_limits<double>::denorm_min();
   return std::fabs(y - t) / (kU * S);
 }
@@ -393,8 +392,8 @@ void test_accuracy() {
   std::vector<Worst> kernel, stan;
   for (size_t i = 0; i < pts.size(); ++i) {
     const DensityPoint& p = *pts[i];
-    size_t r = std::find(regions.begin(), regions.end(), p.region) -
-               regions.begin();
+    size_t r =
+        std::find(regions.begin(), regions.end(), p.region) - regions.begin();
     if (r == regions.size()) {
       regions.push_back(p.region);
       counts.push_back(0);
@@ -425,9 +424,8 @@ void test_accuracy() {
       // value, so its scalar value stands for both).
       const double ys[2] = {o == 0 ? got.lp : got.grad[(size_t)o - 1][0],
                             o == 0 ? elt.elt[i] : vec.grad[(size_t)o - 1][i]};
-      const double cs[2] = {
-          o == 0 ? want.lp : want.grad[(size_t)o - 1][0],
-          o == 0 ? want.lp : want_vec.grad[(size_t)o - 1][i]};
+      const double cs[2] = {o == 0 ? want.lp : want.grad[(size_t)o - 1][0],
+                            o == 0 ? want.lp : want_vec.grad[(size_t)o - 1][i]};
       // Each engine's farther call.
       const auto farther = [t](const double* v) {
         return !std::isfinite(v[1]) || std::fabs(v[1] - t) > std::fabs(v[0] - t)
@@ -443,9 +441,10 @@ void test_accuracy() {
                         (!stdlib && (!std::isfinite(c) ||
                                      std::fabs(ys[v] - t) <= std::fabs(c - t)));
         char msg[160];
-        std::snprintf(msg, sizeof msg,
-                      ": %.17g, true %.17g (%.3g of the bound), Stan Math %.17g",
-                      ys[v], t, ratio / kBound, c);
+        std::snprintf(
+            msg, sizeof msg,
+            ": %.17g, true %.17g (%.3g of the bound), Stan Math %.17g", ys[v],
+            t, ratio / kBound, c);
         check(ok, at + (v ? " summed " : " scalar ") +
                       (o ? "partial " + std::to_string(o - 1) : "value") + msg);
       }
@@ -557,6 +556,17 @@ void test_family() {
                 tag + ": " + show(got) + " want " + show(want));
         }
 }
+void test_weibull_overflow() {
+  // Power overflow with zero remainder (p = +inf, c = 0) and quotient overflow
+  // (z = y / sigma = +inf) must both produce -inf, not NaN.
+  for (const In& in :
+       std::vector<In>{{{2.0}, {2000.0}, {1.0}}, {{1e300}, {1.5}, {1e-20}}}) {
+    const Call got =
+        run_kernel(OP_WEIBULL_LPDF, in, DensityMode{0, false, false});
+    check(got.error.empty() && got.lp == -INFINITY,
+          "weibull overflow: " + show(got) + " want -inf");
+  }
+}
 }  // namespace
 
 int main() {
@@ -566,6 +576,7 @@ int main() {
   test_accuracy<SkewDoubleExponential>();
   test_accuracy<ParetoType2>();
   test_accuracy<InvGamma>();
+  test_weibull_overflow();
   test_family<Weibull>();
   test_family<ExpModNormal>();
   test_family<SkewNormal>();

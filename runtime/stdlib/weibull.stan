@@ -42,12 +42,16 @@ functions {
   }
   real weibull_t4(real y, real alpha, real sigma) {
     // (y / sigma)^alpha. The quotient z rounds, and the power multiplies
-    // that rounding by alpha. dz is the rounding error: y - z sigma is
-    // exact in one fma. (z + dz)^alpha = z^alpha exp(alpha dz / z), to
-    // within a rounding. At y = 0, dz is 0 and fmax keeps it from being
-    // divided by 0.
+    // that rounding by alpha. y - z sigma is exact in one fma, so
+    // c = alpha (y - z sigma) / y is alpha times z's relative error, and
+    // (z (1 + dz/z))^alpha = z^alpha (1 + c) to within a rounding while
+    // alpha is below about 1e8. Clamping c to [-0.5, 0.5] keeps (1 + c)
+    // positive and finite even if z overflows to +inf (making fma -inf),
+    // and multiplying p * (1 + c) keeps p = +inf with c = 0 at -inf rather
+    // than NaN. At y = 0 the remainder is 0 and fmax avoids dividing by 0.
     real z = y / sigma;
-    real dz = fma(-z, sigma, y) / sigma;
-    return -pow(z, alpha) * exp(alpha * dz / fmax(z, 4.9406564584124654e-324));
+    real c = alpha * fma(-z, sigma, y) * inv(fmax(y, 4.9406564584124654e-324));
+    real p = pow(z, alpha);
+    return -p * (1.0 + fmin(fmax(c, -0.5), 0.5));
   }
 }
