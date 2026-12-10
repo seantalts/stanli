@@ -46,8 +46,8 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::{
-    types, AbiParam, Block, Function, InstBuilder, MemFlagsData, SigRef, Signature, StackSlotData,
-    StackSlotKind, Type, UserFuncName, Value,
+    types, AbiParam, Block, Function, InstBuilder, InstructionData, MemFlagsData, Opcode, SigRef,
+    Signature, StackSlotData, StackSlotKind, Type, UserFuncName, Value, ValueDef,
 };
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -1364,6 +1364,32 @@ fn fixed_values(m: &Module) -> HashMap<u32, (Sp, i64)> {
     out
 }
 
+/// Function `fi` as built for a whole-function compile, in Cranelift's
+/// text form, for tests of the code's shape.
+#[cfg(test)]
+pub(crate) fn function_clif(m: &Module, fi: u32) -> Result<String, Fail> {
+    let target = make_isa(&crate::Options {
+        abi_version: crate::slr1::ABI_VERSION,
+        flags: 0,
+        opt_level: 2,
+        reserved: 0,
+    })?;
+    let f = &m.functions[fi as usize];
+    let plans = Plans::of(m, f, &multi_vals(m));
+    let facts = slot_facts(m);
+    let (func, _) = build(
+        m,
+        fi,
+        &target,
+        FnBody::Whole,
+        &Chunks::default(),
+        &facts,
+        &plans,
+        false,
+    )?;
+    Ok(func.display().to_string())
+}
+
 /// The values that `sources` reads in place, for tests.
 #[cfg(test)]
 pub(crate) fn sourced_values(m: &Module) -> Vec<u32> {
@@ -2228,14 +2254,40 @@ impl<'a, 'b> Lower<'a, 'b> {
         let (base, bytes) = match i {
             Ix::C(c) => (m.base, (m.off + c) * 8),
             Ix::D(v) => {
-                let sh = self.b.ins().ishl_imm_s(v, 3);
-                (self.b.ins().iadd(m.base, sh), m.off * 8)
+                // `x + c` addresses as `x` with c in the offset, so the
+                // elements near one index share its address arithmetic.
+                let (x, c) = self.split_offset(v);
+                let sh = self.b.ins().ishl_imm_s(x, 3);
+                (self.b.ins().iadd(m.base, sh), (m.off + c) * 8)
             }
         };
         match i32::try_from(bytes) {
             Ok(b) => (base, b),
             Err(_) => (self.b.ins().iadd_imm_s(base, bytes), 0),
         }
+    }
+    /// `v` as `(x, c)` with `v = x + c`, when an iadd of a constant
+    /// defines it; otherwise `(v, 0)`.
+    fn split_offset(&self, v: Value) -> (Value, i64) {
+        let dfg = &self.b.func.dfg;
+        let def = |v: Value| match dfg.value_def(v) {
+            ValueDef::Result(inst, 0) => Some(dfg.insts[inst]),
+            _ => None,
+        };
+        if let Some(InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [x, k],
+        }) = def(v)
+        {
+            if let Some(InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            }) = def(k)
+            {
+                return (x, imm.bits());
+            }
+        }
+        (v, 0)
     }
     /// The slot that element `i` of `m` names, when it is a promoted one.
     /// A dynamic index into a one-element extent can only be 0: every
@@ -2780,6 +2832,11 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// for i in 0..n (n an i64 value; nothing when n <= 0), tested at the
     /// bottom: one branch per trip.
     fn count_loop(&mut self, n: Value, body: &mut Body<'_, 'a, 'b>) -> Result<(), Fail> {
+        self.step_loop(n, 1, body)
+    }
+
+    /// for (i = 0; i < n; i += step).
+    fn step_loop(&mut self, n: Value, step: i64, body: &mut Body<'_, 'a, 'b>) -> Result<(), Fail> {
         let var: Variable = self.b.declare_var(I64);
         let zero = self.iconst(0);
         self.b.def_var(var, zero);
@@ -2790,7 +2847,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.switch_to_block(bodyb);
         let i = self.b.use_var(var);
         body(self, Ix::D(i))?;
-        let next = self.b.ins().iadd_imm_s(i, 1);
+        let next = self.b.ins().iadd_imm_s(i, step);
         self.b.def_var(var, next);
         let more = self.b.ins().icmp(IntCC::SignedLessThan, next, n);
         self.b.ins().brif(more, bodyb, &[], exit, &[]);
@@ -2843,10 +2900,11 @@ impl<'a, 'b> Lower<'a, 'b> {
     ) -> Result<(), Fail> {
         let quads = len / 4;
         if quads > 0 {
-            let n = self.iconst(quads);
-            self.count_loop(n, &mut |l, q| {
-                let Ix::D(q) = q else { unreachable!() };
-                let i = l.b.ins().ishl_imm_s(q, 2);
+            // The loop counts elements, so that `addr` takes both pairs
+            // from one scaled index.
+            let n = self.iconst(quads * 4);
+            self.step_loop(n, 4, &mut |l, i| {
+                let Ix::D(i) = i else { unreachable!() };
                 two(l, Ix::D(i))?;
                 let j = l.b.ins().iadd_imm_s(i, 2);
                 two(l, Ix::D(j))

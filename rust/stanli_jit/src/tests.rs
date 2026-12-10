@@ -88,6 +88,8 @@ struct SiteRec {
     dyn_lengths: u8,
     dyn_extent_in: i8,
     dyn_capacity: i64,
+    variant: u8,
+    scratch_len: i64,
 }
 
 impl Builder {
@@ -386,13 +388,23 @@ impl Builder {
         u32_(&mut w, self.sites.len() as u32);
         for st in &self.sites {
             u16_(&mut w, 1); // opcode
-            for x in [0, 0, 6, 1, st.stateful as u8, 1, 0x3F, 3, st.adjoint_mask] {
+            for x in [
+                st.variant,
+                0,
+                6,
+                1,
+                st.stateful as u8,
+                1,
+                0x3F,
+                3,
+                st.adjoint_mask,
+            ] {
                 u8_(&mut w, x);
             }
             u8_(&mut w, st.dyn_lengths);
             u8_(&mut w, st.dyn_extent_in as u8);
             i64_(&mut w, st.dyn_capacity);
-            i64_(&mut w, 0); // scratch_len
+            i64_(&mut w, st.scratch_len);
             u32_(&mut w, 0); // idata
         }
         u32_(&mut w, self.messages.len() as u32);
@@ -2729,5 +2741,60 @@ fn constant_indices_are_folded_at_compile_time() {
         t.vals[b.types[k as usize].2 as usize] = 3.0;
         assert_eq!(t.run(&j, 1), 0);
         assert_eq!(t.adj, vec![0.0, 31.0, 7.0, 0.0], "level {level}: index");
+    }
+}
+
+/// A density pullback over a long input adds `seed * partial` two lanes at
+/// a time in a loop that counts elements, so both pairs of a trip address
+/// from one index (no trip count scaled by 4). The cell gets the products
+/// that one lane at a time gives.
+#[test]
+fn paired_loops_count_elements() {
+    const L: usize = 21;
+    let table = callouts();
+    for level in [0, 2] {
+        let mut b = Builder::new();
+        b.sites = vec![SiteRec {
+            variant: 1,
+            adjoint_mask: 1,
+            scratch_len: L as i64 + 1,
+            ..Default::default()
+        }];
+        let bwd = b.begin_function();
+        let x = b.vec(L as i32);
+        let y = b.scalar();
+        b.cells(bwd, &[x, y]);
+        b.emit(op::CALL_KERNEL, 4, 1, &[x, x, y, y], &[], 0, 0, 0);
+        b.entries[1] = bwd;
+        let n_adj = b.functions[bwd as usize].n_adj;
+        let slr = b.serialize(&offsets());
+        let m = crate::slr1::decode(&slr).unwrap();
+        let clif = crate::lower::function_clif(&m, bwd).unwrap();
+        assert!(
+            !clif
+                .lines()
+                .any(|l| l.contains("= ishl") && l.ends_with("= 2")),
+            "a trip count is scaled to elements:\n{clif}"
+        );
+        let j = jit(&slr, level);
+        let mut t = TestFrame::new(&b, n_adj, Vec::new(), &table);
+        let partials = noise(11, L);
+        t.tape = [partials.clone(), vec![1.0, 0.0]].concat();
+        t.f.f64_top = t.tape.len() as i64;
+        t.f.tape_f64 = t.tape.as_mut_ptr() as usize;
+        t.f.f64_cap = t.tape.len() as i64;
+        let start = noise(12, L);
+        t.adj[..L].copy_from_slice(&start);
+        t.adj[L] = 0.75;
+        assert_eq!(t.run(&j, 1), 0);
+        for i in 0..L {
+            let want = start[i] + 0.75 * partials[i];
+            assert_eq!(
+                t.adj[i].to_bits(),
+                want.to_bits(),
+                "level {level}: element {i}"
+            );
+        }
+        assert_eq!(t.f.f64_top, 0);
     }
 }
