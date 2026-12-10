@@ -4817,6 +4817,80 @@ void test_loop_record_linear_range() {
   }
 }
 
+// The recorder's visit budget (max_evals) covers every trip that it walks
+// or runs: a loop of 10^6 trips costs more than a budget of 10^4.
+//  - for (i in 0:2) { s = th; for (j in 0:999999) {}; acc += th * g(y[i]) + s }:
+//    the inner loop's trips do nothing, but the walk visits each.
+//  - if (th > 0) { s = sum of k over a For or While of 10^6 trips }: data
+//    alone decide the loop, in an arm that may not run.
+void test_loop_record_budget() {
+  LoopTableOptions topt;
+  topt.max_evals = 10000;
+  constexpr int32_t kTrips = 1000000;
+  const std::vector<double> y{1.5, 0.5, 2.25};
+  const Prog empty = build(
+      [&](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId yv = b.data(Type::vec(3), 0);
+        const auto acc = b.for_loop(
+            i32(b, 0), i32(b, 2), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId g = known_chain(b, b.extract(yv, {i}));
+              const ValueId s = b.for_loop(
+                  i32(b, 0), i32(b, kTrips - 1), {th},
+                  [&](ValueId, const std::vector<ValueId>& d) { return d; })[0];
+              return std::vector<ValueId>{
+                  add(b, add(b, c[0], mul(b, th, g)), s)};
+            });
+        b.target_add(acc[0]);
+      },
+      y);
+  int n = 0;
+  const Prog pe = recorded(empty, &n, topt);
+  expect_count("budget: empty inner loop not recorded", n, 0);
+  check_bits("budget: empty inner loop", empty, pe, {{0.3}});
+
+  for (const bool is_while : {false, true}) {
+    const Prog arm = build([&](Builder& b) {
+      const ValueId th = b.param(Type::scalar());
+      const ValueId pos = b.cmp(CmpOp::Gt, th, b.constant(0.0));
+      const std::vector<ValueId> s = b.if_else(
+          pos,
+          [&] {
+            if (!is_while)
+              return b.for_loop(i32(b, 0), i32(b, kTrips - 1),
+                                {b.constant(0.0)},
+                                [&](ValueId k, const std::vector<ValueId>& c) {
+                                  return std::vector<ValueId>{
+                                      add(b, c[0], b.cast(CastOp::ToF64, k))};
+                                });
+            return b.while_loop(
+                {i32(b, 0), b.constant(0.0)},
+                [&](const std::vector<ValueId>& c) {
+                  return std::make_pair(b.cmp(CmpOp::Lt, c[0], i32(b, kTrips)),
+                                        c);
+                },
+                [&](const std::vector<ValueId>& c) {
+                  return std::vector<ValueId>{
+                      b.binary(BinaryOp::IAdd, c[0], i32(b, 1)),
+                      add(b, c[1], b.cast(CastOp::ToF64, c[0]))};
+                });
+          },
+          [&] {
+            return is_while ? std::vector<ValueId>{i32(b, 0), b.constant(0.0)}
+                            : std::vector<ValueId>{b.constant(0.0)};
+          });
+      b.target_add(mul(b, th, s[is_while ? 1 : 0]));
+    });
+    const std::string tag =
+        std::string("budget: ") + (is_while ? "While" : "For") + " in an arm";
+    const Prog pa = recorded(arm, &n, topt);
+    expect_true(tag + " not run at prep",
+                count(pa, is_while ? OpKind::While : OpKind::For) == 1);
+    check_bits(tag, arm, pa, {{0.3}, {-0.3}});
+  }
+}
+
 // Data-stage work outside loops (index checks on data indices, a gather of
 // data, a call on data) runs once at prep; the parameter's work stays.
 void test_loop_record_top_level() {
@@ -5044,6 +5118,7 @@ int main() {
       {"loop_record_residual_control", test_loop_record_residual_control},
       {"loop_record_vector_loop", test_loop_record_vector_loop},
       {"loop_record_growth", test_loop_record_growth},
+      {"loop_record_budget", test_loop_record_budget},
       {"loop_record_linear_range", test_loop_record_linear_range},
       {"loop_record_top_level", test_loop_record_top_level},
       {"loop_record_recurrence", test_loop_record_recurrence},

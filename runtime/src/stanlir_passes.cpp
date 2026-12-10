@@ -1114,6 +1114,50 @@ class FoldEvaluator {
     f.exception = nullptr;
     return false;
   }
+  // Runs op `oi` as run_one does, a loop or an If op by op, each op run
+  // taking one from *budget; false when an op throws or *budget runs out.
+  bool run_counted(uint32_t oi, int64_t* budget) {
+    if (--*budget < 0) return false;
+    const Op o = m_.ops[oi];
+    if (!is_control(o.kind)) return run_one(oi);
+    // Runs region r with its arguments set to `in`; `in` becomes the values
+    // that its Yield passes on.
+    const auto region = [&](uint32_t r, vector<vector<double>>& in) {
+      for (size_t k = 0; k < in.size(); ++k)
+        set(m_.regions[r].args[k], in[k].data());
+      for (uint32_t x : m_.regions[r].ops)
+        if (m_.ops[x].kind != OpKind::Yield && !run_counted(x, budget))
+          return false;
+      const Op y = *yield_of(m_, m_.regions[r]);
+      in.clear();
+      for (int j = 0; j < y.n_in; ++j) in.push_back(copy(m_.in(y, j)));
+      return true;
+    };
+    vector<vector<double>> cur;
+    const int first = o.kind == OpKind::For ? 2 : o.kind == OpKind::If ? 1 : 0;
+    for (int j = first; j < o.n_in; ++j) cur.push_back(copy(m_.in(o, j)));
+    if (o.kind == OpKind::If) {
+      cur.clear();
+      if (!region(o.first_region + (*value(m_.in(o, 0)) != 0.0 ? 0 : 1), cur))
+        return false;
+    } else if (o.kind == OpKind::For) {
+      const double lo = *value(m_.in(o, 0)), hi = *value(m_.in(o, 1));
+      for (double t = lo; t <= hi; t += 1.0) {
+        cur.insert(cur.begin(), vector<double>{t});
+        if (!region(o.first_region, cur) || --*budget < 0) return false;
+      }
+    } else {
+      for (;;) {
+        if (!region(o.first_region, cur)) return false;
+        const bool go = cur[0][0] != 0.0;
+        cur.erase(cur.begin());
+        if (!go) break;
+        if (!region(o.first_region + 1, cur) || --*budget < 0) return false;
+      }
+    }
+    for (int j = 0; j < o.n_out; ++j) set(m_.out(o, j), cur[(size_t)j].data());
+    return true;
+  }
   // Overwrites the value of `v`.
   void set(ValueId v, const double* x) {
     std::copy(x, x + m_.types[v.v].size(), const_cast<double*>(value(v)));
@@ -1122,6 +1166,9 @@ class FoldEvaluator {
     if (!used_[v.v])
       throw std::logic_error("StanLIR: fold value outside the evaluated ops");
     return runner_->frame().vals + m_.val_offset[v.v];
+  }
+  vector<double> copy(ValueId v) const {
+    return vector<double>(value(v), value(v) + m_.types[v.v].size());
   }
 
  private:
@@ -3698,7 +3745,7 @@ class Recorder {
         }
         break;
       case OpKind::While:
-        if (known_whole(oi) && ev_->run_one(oi)) {
+        if (known_whole(oi) && ev_->run_counted(oi, &budget_)) {
           for (int j = 0; j < o.n_out; ++j) fold(m_.out(o, j));
           return;
         }
@@ -3887,7 +3934,7 @@ class Recorder {
       block_ = -1;
       arm_ = -1;
       const bool ok = op(nest, 0) && results();
-      budget_ -= visits_;
+      budget_ = limit_ - visits_;
       if (fail_ == Fail::Stop || budget_ <= 0) return false;
       // Whether an op is known does not depend on the cut: a cut at or
       // below the shallowest op that the parameters reach records it
@@ -4240,7 +4287,10 @@ class Recorder {
   // A control op that data decide whole: its work moves to prep, and its
   // ops count toward what the loop ran, inner loops for one trip.
   bool run_known(uint32_t oi) {
-    if (!ev_->run_one(oi)) return fail(Fail::Stop);
+    int64_t left = limit_ - visits_;
+    const bool ran = ev_->run_counted(oi, &left);
+    limit_ = visits_ + left;
+    if (!ran) return fail(Fail::Stop);
     ++resolved_;
     const Op& w = m_.ops[oi];
     double lo = 0, hi = 0;
@@ -4283,6 +4333,8 @@ class Recorder {
       if (depth == 0 && t > lo + 1 &&
           (!resolved_ || 2 * recorded_ > visits_ + whole_ops_))
         return fail(Fail::Stop);
+      // Each trip costs a visit, one with an empty body too.
+      if (visits_ > --limit_) return fail(Fail::Stop);
       if (!bind_all(body.args.data() + 1, k, cur)) return false;
       ev_->set(body.args[0], &t);
       set_known(body.args[0]);
