@@ -4,11 +4,13 @@
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_semantics.hpp>
 
 #include <stan/math.hpp>
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <random>
 #include <string>
@@ -302,39 +304,43 @@ void test_family() {
   constexpr int K = R::K;
   const std::string name = R::kName;
   std::mt19937_64 rng(7);
-  const int n = 37;
-  for (int shape = 0; shape < (1 << K); ++shape) {
-    In in(K);
-    for (int k = 0; k < K; ++k) {
-      std::uniform_real_distribution<double> u(R::lo[k], R::hi[k]);
-      in[(size_t)k].resize((shape >> k) & 1 ? (size_t)n : 1);
-      for (double& x : in[(size_t)k]) x = u(rng);
-    }
-    for (unsigned active = 0; active < (1u << K); ++active)
-      for (bool propto : {false, true}) {
-        const std::string tag = name + " shape " + std::to_string(shape) +
-                                " active " + std::to_string(active) +
-                                (propto ? " propto" : "");
-        DensityMode mode{(uint8_t)active, false, propto};
-        const Call got = run_kernel(R::kOp, in, mode);
-        const Call want = stan_call<R>(in, active, propto);
-        check(got.error.empty() && want.error.empty(), tag + " runs");
-        check(same_call(got, want, active),
-              tag + ": " + show(got) + " want " + show(want));
-        // Elementwise: element i is the scalar density at element i.
-        if (propto || shape == 0) continue;
-        mode.elementwise = true;
-        const Call elt = run_kernel(R::kOp, in, mode);
-        for (int i = 0; i < n; ++i) {
-          In one(K);
-          for (int k = 0; k < K; ++k)
-            one[(size_t)k] = {in[(size_t)k][in[(size_t)k].size() == 1 ? 0 : i]};
-          const Call w = stan_call<R>(one, active, false);
-          check(close(elt.elt[(size_t)i], w.lp, 1e-13),
-                tag + " elementwise " + std::to_string(i));
-        }
+  // 37 elements: one partial block of a summed call; 150: two full blocks
+  // and a partial one.
+  for (const int n : {37, 150})
+    for (int shape = 0; shape < (1 << K); ++shape) {
+      In in(K);
+      for (int k = 0; k < K; ++k) {
+        std::uniform_real_distribution<double> u(R::lo[k], R::hi[k]);
+        in[(size_t)k].resize((shape >> k) & 1 ? (size_t)n : 1);
+        for (double& x : in[(size_t)k]) x = u(rng);
       }
-  }
+      for (unsigned active = 0; active < (1u << K); ++active)
+        for (bool propto : {false, true}) {
+          const std::string tag = name + " n " + std::to_string(n) + " shape " +
+                                  std::to_string(shape) + " active " +
+                                  std::to_string(active) +
+                                  (propto ? " propto" : "");
+          DensityMode mode{(uint8_t)active, false, propto};
+          const Call got = run_kernel(R::kOp, in, mode);
+          const Call want = stan_call<R>(in, active, propto);
+          check(got.error.empty() && want.error.empty(), tag + " runs");
+          check(same_call(got, want, active),
+                tag + ": " + show(got) + " want " + show(want));
+          // Elementwise: element i is the scalar density at element i.
+          if (propto || shape == 0) continue;
+          mode.elementwise = true;
+          const Call elt = run_kernel(R::kOp, in, mode);
+          for (int i = 0; i < n; ++i) {
+            In one(K);
+            for (int k = 0; k < K; ++k)
+              one[(size_t)k] = {
+                  in[(size_t)k][in[(size_t)k].size() == 1 ? 0 : i]};
+            const Call w = stan_call<R>(one, active, false);
+            check(close(elt.elt[(size_t)i], w.lp, 1e-13),
+                  tag + " elementwise " + std::to_string(i));
+          }
+        }
+    }
   // Outside the support: -inf and no gradient.
   const In out = R::outside();
   if (!out.empty()) {
@@ -389,9 +395,56 @@ void test_family() {
                 tag + ": " + show(got) + " want " + show(want));
         }
 }
+// The runtime's log_erfc row (the table op that exp_mod_normal and
+// skew_normal call) against true values from mpmath at 60 digits, through
+// the interpreter's table: within 2 ULP in value and derivative, also where
+// erfc(x) is subnormal (x near 26.5) or 0 (x above 27.3).
+void test_log_erfc() {
+  static const double kTruth[][3] = {
+      {-5, 0.6931471805591765795200178, -7.835433265514690985930511e-12},
+      {-1, 0.6112323176780704946426819, -0.225271242628657455193007},
+      {0, 0.0, -1.128379167095512573896159},
+      {0.5, -0.7350111298370844030258793, -1.832705641298698416273959},
+      {1, -1.849605509933248248576018, -2.638967514234791260471501},
+      {3, -10.72036304198111256773089, -6.303753689003234424969789},
+      {5, -27.20088954553743442244204, -10.19270005486368150661706},
+      {10, -102.8798890248448885748048, -20.09902411673460422954445},
+      {20, -403.5693433341042349629688, -40.04987577410839437864288},
+      {25.9, -674.637351895319252634376, -51.83855269460302924558662},
+      {26, -679.8311997631942302623871, -52.03840485196431029760743},
+      {26.1, -685.0450329033093751535708, -52.23825813724999163418163},
+      {26.5, -706.1002204101480866050487, -53.03768230371946533487143},
+      {27, -732.8688865078974109763708, -54.03698640512435979374743},
+      {27.3, -749.1699214034144109631336, -54.63658105197842838561993},
+      {30, -903.9741171106438780796002, -60.03329639875622840567554},
+      {40, -1604.261556653273555659814, -80.02498439935777269842753},
+      {100, -10005.17758512266433257047, -200.0099990002499075440995},
+      {1e5, -10000000012.08529040794493, -200000.000009999999999}};
+  const auto ulps = [](double a, double b) {
+    int64_t x, y;
+    std::memcpy(&x, &a, 8);
+    std::memcpy(&y, &b, 8);
+    if (x < 0) x = INT64_MIN - x;
+    if (y < 0) y = INT64_MIN - y;
+    return x > y ? x - y : y - x;
+  };
+  for (const auto& r : kTruth) {
+    const double y = ir::unary_value(ir::UnaryOp::Table, OP_LOG_ERFC, r[0]);
+    double d = 0;
+    ir::unary_pullback(ir::UnaryOp::Table, OP_LOG_ERFC, r[0], y, 1.0, d);
+    const std::string at = "log_erfc(" + std::to_string(r[0]) + ")";
+    check(ulps(y, r[1]) <= 2, at + " value " + std::to_string(y));
+    check(ulps(d, r[2]) <= 2, at + " derivative " + std::to_string(d));
+  }
+  check(std::isnan(ir::unary_value(ir::UnaryOp::Table, OP_LOG_ERFC, NAN)),
+        "log_erfc(nan)");
+  check(ir::unary_value(ir::UnaryOp::Table, OP_LOG_ERFC, INFINITY) == -INFINITY,
+        "log_erfc(inf)");
+}
 }  // namespace
 
 int main() {
+  test_log_erfc();
   test_family<Weibull>();
   test_family<ExpModNormal>();
   test_family<SkewNormal>();

@@ -52,6 +52,8 @@ OPL = re.compile(r'^(\s*)(.*?)=\s*(\w+)\.(\d+) law=(\d+) flags=(\d+) aux=(\d+)'
 REGION = re.compile(r'^(\s*)region \d+ args(.*)$')
 CMP = ["<", "<=", ">", ">=", "==", "!="]
 TABLE = 31          # UnaryOp::Table
+# UnaryOps whose pullback stanlir_semantics.hpp takes from a table row.
+TABLE_ROWS = {24: "OP_INV"}
 MSG_ERROR = ["Domain", "Runtime", "InvalidArgument", "OutOfRange"]
 
 
@@ -76,8 +78,12 @@ def cstr(s):
 def read_table(manifest):
     out = subprocess.run([str(manifest), "--stdlib-table"], check=True,
                          capture_output=True, text=True).stdout
-    table = {}
+    table, bounds = {}, []
     for line in out.splitlines():
+        b = re.match(r'bound (\w+) check=(\d+) format=(\w+)$', line)
+        if b:
+            bounds.append((b.group(1), int(b.group(2)), b.group(3)))
+            continue
         if line.startswith("unlisted "):
             die(f"{line.split()[1]} has an args row but is not in "
                 "STANLI_STDLIB_DENSITY_LIST")
@@ -91,7 +97,12 @@ def read_table(manifest):
         args = [a.strip() for a in m.group(4).split(",")]
         if len(args) != arity:
             die(f"{fn}: {len(args)} argument names for arity {arity}")
-        table[fn] = dict(args=args, checks=m.group(3))
+        table[fn] = dict(args=args, checks=m.group(3), bounds={})
+    for fn, check, fmt in bounds:
+        # A row for a family not registered (its source in runtime/stdlib/
+        # pending) waits for it.
+        if fn in table:
+            table[fn]["bounds"][check] = fmt
     return table
 
 
@@ -136,7 +147,12 @@ def parse_source(path, table):
                 f"{sorted(d)}")
     if not terms:
         die(f"{path.name}: no terms")
+    for k in table[name]["bounds"]:
+        if k not in checks:
+            die(f"{path.name}: the table formats the bound of check {k}, which "
+                f"{base}_check{k} does not define")
     return dict(base=base, name=name, args=args, checks_order=table[name]["checks"],
+                bounds=table[name]["bounds"],
                 terms=[terms[k] for k in sorted(terms)],
                 checks=[checks[k] for k in sorted(checks)],
                 support=support, functions=funcs)
@@ -161,8 +177,10 @@ def lower(fam, extra, body, params, data, env):
                     "parameters {\n" + "".join(f"  real {a};\n" for a in params) +
                     "}\nmodel {\n" + body + "}\n")
     sexp = work / "probe.sexp"
-    subprocess.run([str(tool), "--vectorize-loops", "on", "--output", str(sexp),
-                    str(stan)], check=True)
+    # --allow-undefined: a function declared without a body is the
+    # runtime's primitive of that name (log_erfc).
+    subprocess.run([str(tool), "--vectorize-loops", "on", "--allow-undefined",
+                    "--output", str(sexp), str(stan)], check=True)
     dj = work / "probe.json"
     dj.write_text(json.dumps(data or {}))
     text = subprocess.run([str(manifest), str(sexp), str(dj), "--program",
@@ -287,10 +305,10 @@ def value_op(op, V):
         # A row of the scalar unary table, its opcode known here: inlined.
         return f"const double v{o} = ir::table_value_of<{op['aux']}u>({V(ins[0])});"
     if k == "Unary":
-        return (f"const double v{o} = ir::unary_value((ir::UnaryOp){op['sub']}, "
+        return (f"const double v{o} = ir::unary_value_of<(ir::UnaryOp){op['sub']}>("
                 f"{op['aux']}u, {V(ins[0])});")
     if k == "Binary":
-        return (f"const double v{o} = ir::binary_value((ir::BinaryOp){op['sub']}, "
+        return (f"const double v{o} = ir::binary_value_of<(ir::BinaryOp){op['sub']}>("
                 f"{V(ins[0])}, {V(ins[1])});")
     if k == "Ternary" and op["sub"] == 0:
         a, b, c = (V(i) for i in ins)
@@ -314,7 +332,8 @@ def value_op(op, V):
             die(f"a cast to int of a value that is not a comparison")
         x = V(ins[0])
         return {0: f"const double v{o} = {x};",
-                1: f"const double v{o} = std::trunc({x});",
+                # A comparison is 0 or 1 already: the cast to int is it.
+                1: f"const double v{o} = {x};",
                 2: f"const double v{o} = ({x} != 0.0) ? 1.0 : 0.0;"}[op["sub"]]
     if k == "Select":
         c, a, b = (V(i) for i in ins)
@@ -347,6 +366,13 @@ def emit_block(ops, V, prog, fam, ind, sink):
         line = value_op(op, V)
         if line is not None:
             sink.append(ind + line)
+        elif k == "If" and op["outs"] and all(pure(r) for _, r in op["regions"]):
+            # Both arms only compute values: both run, and a select picks,
+            # so that a loop over elements has no branch.
+            arms = [emit_block(r, V, prog, fam, ind, sink) for _, r in op["regions"]]
+            for j, o in enumerate(op["outs"]):
+                sink.append(f"{ind}const double v{o} = ({V(op['ins'][0])} != 0.0) ? "
+                            f"{V(arms[0][j])} : {V(arms[1][j])};")
         elif k == "If":
             for o in op["outs"]:
                 sink.append(f"{ind}double v{o};")
@@ -371,7 +397,8 @@ def emit_block(ops, V, prog, fam, ind, sink):
                 f"{ind}reject(MessageError::{MSG_ERROR[msg['error']]}, {{"
                 + ", ".join(cstr(c) for c in msg["chunks"]) + "}, {"
                 + ", ".join("true" if i else "false" for i in msg["integer"])
-                + "}, {" + ", ".join(V(i) for i in op["ins"]) + "});")
+                + "}, {" + ", ".join(V(i) for i in op["ins"]) + "}"
+                + (", true" if getattr(V, "bound_to_string", False) else "") + ");")
         elif k == "Yield":
             result = op["ins"]
         elif k == "TargetAdd":
@@ -379,6 +406,69 @@ def emit_block(ops, V, prog, fam, ind, sink):
         else:
             die(f"{fam['name']}: unsupported op {k} in a check or support")
     return result
+
+
+def pure(ops):
+    """Only value ops (and pure ifs) and a yield: safe to run speculatively."""
+    for op in ops:
+        k = op["kind"]
+        if k in ("Const", "Yield", "Extract", "Unary", "Binary", "Ternary", "Cmp", "Cast", "Select"):
+            if k == "Unary" and op["sub"] not in (0, 10, 9):   # Neg, Fabs, Square
+                return False
+            continue
+        if k == "If" and all(pure(r) for _, r in op["regions"]):
+            continue
+        return False
+    return True
+
+
+def rejects(ops):
+    """Whether running these ops always reaches a Reject."""
+    for op in ops:
+        if op["kind"] == "Reject":
+            return True
+        if op["kind"] == "For" and rejects(op["regions"][0][1]):
+            return True
+    return False
+
+
+def emit_fails(ops, V, prog, fam, ind, sink):
+    """The predicate of a check: true where the check would reject, as
+    straight-line code, or None when the check is not of that form (an if
+    whose then-arm always rejects and whose else-arm never does)."""
+    used = used_values(ops, set())
+    cond = None
+    for op in ops:
+        k = op["kind"]
+        if k in ("Const", "Extract", "Yield"):
+            continue
+        if k == "For":
+            V.names[op["regions"][0][0][0]] = "0.0"
+            c = emit_fails(op["regions"][0][1], V, prog, fam, ind, sink)
+            if c is None:
+                return None
+            cond = c if cond is None else f"({cond}) | ({c})"
+            continue
+        if k == "If" and not op["outs"]:
+            (_, then), (_, other) = op["regions"]
+            if not rejects(then) or any(o["kind"] in ("Reject", "For", "If") for o in other):
+                return None
+            c = f"({V(op['ins'][0])} != 0.0)"
+            cond = c if cond is None else f"({cond}) | {c}"
+            continue
+        if op["outs"] and not any(o in used for o in op["outs"]):
+            continue
+        if k == "If" and op["outs"] and all(pure(r) for _, r in op["regions"]):
+            arms = [emit_block(r, V, prog, fam, ind, sink) for _, r in op["regions"]]
+            for j, o in enumerate(op["outs"]):
+                sink.append(f"{ind}const double v{o} = ({V(op['ins'][0])} != 0.0) ? "
+                            f"{V(arms[0][j])} : {V(arms[1][j])};")
+            continue
+        line = value_op(op, V)
+        if line is None:
+            return None
+        sink.append(ind + line)
+    return cond or "false"
 
 
 def emit_check(fam, c, env, L):
@@ -391,6 +481,22 @@ def emit_check(fam, c, env, L):
         if op["kind"] == "Extract" and op["ins"][0] == 0:
             argat[op["outs"][0]] = fam["args"].index(params[int(prog["pool"][consts[op["ins"][1]]])])
     V = Code(prog["pool"], consts, argat, ops)
+    # The table's typed format of this check's bound (Stan Math's message).
+    V.bound_to_string = fam["bounds"].get(c + 1) == "ToString"
+    pv = Code(prog["pool"], consts, argat, ops)
+    pbody = []
+    pcond = emit_fails(ops, pv, prog, fam, "    ", pbody)
+    L.append(f"  // Whether {fn} rejects at x (true when that is not straight-line).")
+    L.append(f"  [[gnu::always_inline]] static bool {fn}_fails(const double* x) {{")
+    if pcond is None:
+        L.append("    (void)x;")
+        L.append("    return true;")
+    else:
+        L += pbody
+        L.append("    (void)x;")
+        L.append(f"    return {pcond};")
+    L.append("  }")
+    emit_any_lane(L, f"{fn}_fails_block", pbody, pcond)
     L.append(f"  // {fn}({', '.join(params)}, idx)")
     L.append(f"  [[gnu::always_inline]] static void {fn}(const double* x, double idx) {{")
     body = []
@@ -412,11 +518,48 @@ def emit_support(fam, env, L):
             argat[op["outs"][0]] = fam["args"].index(params[int(prog["pool"][consts[op["ins"][1]]])])
     V = Code(prog["pool"], consts, argat, ops)
     L.append(f"  // {fn}({', '.join(params)})")
-    L.append("  static double support(const double* x) {")
+    L.append("  [[gnu::always_inline]] static double support(const double* x) {")
     body = []
     res = emit_block(ops, V, prog, fam, "    ", body)
     L += body
     L.append(f"    return {V(res[0])};")
+    L.append("  }")
+    emit_any_lane(L, "outside_support_block", body,
+                  f"({V(res[0])} == -std::numeric_limits<double>::infinity())")
+
+
+def emit_any_lane(L, name, body, cond):
+    """Whether cond holds at any of a block's first nb lanes: the
+    straight-line body as one loop over the lanes, an OR reduction."""
+    if cond is None:
+        L.append(f"  static bool {name}(const double* const*, int) {{ return true; }}")
+        return
+    if any(re.match(r'\s*(if|double v\d+;|\})', b) or "} else {" in b for b in body):
+        # Not straight-line: the lanes one at a time.
+        L.append(f"  static bool {name}(const double* const* xb, int nb) {{")
+        L.append("    bool any = false;")
+        L.append("    for (int i = 0; i < nb; ++i) {")
+        L.append("      double x[kArgs] = {};")
+        L.append("      for (int k = 0; k < kArgs; ++k) x[k] = xb[k] ? xb[k][i] : 0.0;")
+        L += ["    " + b for b in body]
+        L.append(f"      any |= {cond};")
+        L.append("    }")
+        L.append("    return any;")
+        L.append("  }")
+        return
+    local = set(re.findall(r'const double (v\d+) = ', " ".join(body)))
+    L.append(f"  static bool {name}(const double* const* xb, int nb) {{")
+    L.append("    int any = 0;")
+    L.append("    STANLI_LANES")
+    L.append("    for (int i = 0; i < nb; ++i) {")
+    for b in body:
+        t = to_lanes(b.strip(), local)
+        if re.match(r'v\d+ = ', t):
+            t = "const double " + t
+        L.append(f"      {t}")
+    L.append(f"      any |= ({to_lanes(cond, local)}) ? 1 : 0;")
+    L.append("    }")
+    L.append("    return any != 0;")
     L.append("  }")
 
 
@@ -558,15 +701,20 @@ def emit_variant(fam, el, vid, hoist, L):
             if (op["aux"] & 0xFFFF) == TABLE:
                 grad.append(f"ir::table_pullback_of<{op['aux'] >> 16}u>("
                             f"{V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
+            elif (op["aux"] & 0xFFFF) in TABLE_ROWS:
+                # unary_pullback takes these from the table row of their
+                # opcode, out of line; the row inlined is the same rule.
+                grad.append(f"ir::table_pullback_of<{TABLE_ROWS[op['aux'] & 0xFFFF]}>("
+                            f"{V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
             else:
-                grad.append(f"ir::unary_pullback((ir::UnaryOp){op['aux'] & 0xFFFF}, "
-                        f"{op['aux'] >> 16}u, {V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
+                grad.append(f"ir::unary_pullback_of<(ir::UnaryOp){op['aux'] & 0xFFFF}>("
+                            f"{op['aux'] >> 16}u, {V(x)}, {V(y)}, {T(seed)}, {cell(dst)});")
             note(op, [dst])
         elif sub == 10:                       # BinaryRule (da, db, a, b, y, seed)
             da, db, a, b, y, seed = ins
             ca = cell(da) if (op["aux"] >> 16) & 1 else "sink"
             cb = cell(db) if (op["aux"] >> 17) & 1 else "sink"
-            grad.append(f"ir::binary_pullback((ir::BinaryOp){op['aux'] & 0xFFFF}, "
+            grad.append(f"ir::binary_pullback_of<(ir::BinaryOp){op['aux'] & 0xFFFF}>("
                         f"{op['law']}, {V(a)}, {V(b)}, {V(y)}, {T(seed)}, {ca}, {cb});")
             note(op, [c for c, bit in ((da, 16), (db, 17)) if (op["aux"] >> bit) & 1])
         elif sub == 11:                       # TernaryRule, Fma
@@ -608,6 +756,14 @@ def emit_variant(fam, el, vid, hoist, L):
                     if m else f"if (act & {hex(r)}u) {line}")
         guarded.append(line)
     grad = list(reversed(guarded))
+    # The seed's cell, when the seed is all that is added into it, is 1.0:
+    # its reads become the literal (x * 1.0 is x, so the bits stay).
+    for i in sorted(decl):
+        seeds = [g_ for g_ in grad if g_ == f"a{i} += 1.0;"]
+        writes = [g_ for g_ in grad if re.search(rf'\ba{i}\b(?=\s*[-+]?=)|, a{i}\)', g_)]
+        if len(seeds) == 1 and writes == seeds:
+            grad = [g_ for g_ in grad if g_ != seeds[0]]
+            grad = [re.sub(rf'\ba{i}\b', "1.0", g_) for g_ in grad]
     fn = f"v{vid}"
     if pre_slots:
         L.append("  template <bool kGrad>")
@@ -638,7 +794,211 @@ def emit_variant(fam, el, vid, hoist, L):
     L.append("    }")
     L.append(f"    return {result};")
     L.append("  }")
+    emit_block_schedule(L, fn, body, grad, decl, result, len(args))
     return len(pre_slots)
+
+
+HEX = re.compile(r'-?0x[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?p[+-]?\d+')
+UNARY_PACKET = {1: "block_exp", 2: "block_log"}
+# Packet forms whose op carries an aux: (UnaryOp, aux) -> function.
+UNARY_PACKET_AUX = {(3, 1): "block_log1p"}   # Log1p, kLog1pChecked
+
+
+def to_lanes(stmt, local=frozenset()):
+    """A statement of one element as the statement of lane i of a block:
+    values, adjoint cells, arguments and partials become lane arrays, except
+    the values in `local`, which live in one loop iteration."""
+    lits = []
+
+    def keep(m):
+        lits.append(m.group(0))
+        return f"@{len(lits) - 1}@"
+    t = HEX.sub(keep, stmt)
+    t = re.sub(r'\bconst double (v\d+) = ',
+               lambda m: f"{m.group(1)} = " if m.group(1) in local else f"{m.group(1)}[i] = ", t)
+    t = re.sub(r'\b([va]\d+)\b(?!\[)',
+               lambda m: m.group(1) if m.group(1) in local else f"{m.group(1)}[i]", t)
+    t = re.sub(r'\bx\[(\d+)\]', r'xb[\1][i]', t)
+    t = re.sub(r'\bg\[(\d+)\]', r'gb[\1][i]', t)
+    return re.sub(r'@(\d+)@', lambda m: lits[int(m.group(1))], t)
+
+
+CHEAP_VALUE = {0, 9, 10, 24}           # Neg, Square, Fabs, Inv
+CHEAP_PULLBACK = {0, 1, 2, 9, 10}  # and Exp, Log: a multiply or divide
+
+
+def lanes_ok(st):
+    """Whether a statement is arithmetic that vectorizes across lanes (no
+    libm call of a scalar special function)."""
+    # A table row calls libm, except Inv's, which is arithmetic.
+    if re.search(r'table_(value|pullback)_of<(?!OP_INV>)', st):
+        return False
+    for op in re.findall(r'unary_value_of<\(ir::UnaryOp\)(\d+)>', st):
+        if int(op) not in CHEAP_VALUE:
+            return False
+    for op in re.findall(r'unary_pullback_of<\(ir::UnaryOp\)(\d+)>', st):
+        if int(op) not in CHEAP_PULLBACK:
+            return False
+    # pow, atan2, hypot call libm; a division's pullback picks between two
+    # forms, both of which a vector loop would compute.
+    return not (re.search(r'binary_(value|pullback)_of<\(ir::BinaryOp\)(4|7|8)>', st) or
+                re.search(r'binary_pullback_of<\(ir::BinaryOp\)3>', st))
+
+
+def emit_block_schedule(L, fn, body, grad, decl, result, K):
+    """The block schedule of an element function: every statement as a loop
+    over the kB lanes of structure-of-arrays buffers, which the C++
+    compiler vectorizes, and log and exp through Eigen's packet functions.
+    The element function stays the meaning; only log and exp round
+    differently (packet versus libm), which both engines share."""
+    names = set()
+    for st in body + grad:
+        names.update(re.findall(r'\bconst double (v\d+) = ', st))
+    cells = sorted(i for i in decl if any(re.search(rf'\ba{i}\b', g_) for g_ in grad))
+    L.append("  template <bool kGrad>")
+    L.append(f"  static void {fn}_block(const double* const* xb, const double* pre,")
+    L.append("                         double* __restrict lpb, double (*__restrict gb)[kB],")
+    L.append("                         unsigned act, int nb) {")
+    L.append("    (void)pre;")
+    L.append("    (void)act;")
+    decl_at = len(L)
+
+    def loops(stmts, ind):
+        # Consecutive statements under the same guard share one loop over
+        # the lanes, so that a lane's values stay in registers between
+        # them; a packet log or exp is a loop of its own. A value that only
+        # one loop reads lives in that loop's iteration, not in an array.
+        plan = []
+        group, guard = [], None
+
+        def flush():
+            if group:
+                plan.append(("group", guard, list(group)))
+            group.clear()
+        # Each statement with its guard (None: always), or a packet call.
+        items = []
+        for st in stmts:
+            tag = ""
+            if st.startswith("GRAD:"):
+                tag, st = "GRAD:", st[5:]
+            m = re.match(r'const double (v\d+) = ir::unary_value_of<\(ir::UnaryOp\)(\d+)>\((\d+)u, (\w+(?:\[\d+\])?)\);$', st)
+            packet = None
+            if m:
+                key = (int(m.group(2)), int(m.group(3)))
+                packet = (UNARY_PACKET.get(key[0]) if key[1] == 0
+                          else UNARY_PACKET_AUX.get(key))
+            if packet:
+                src = re.sub(r'^x\[(\d+)\]$', r'xb[\1]', m.group(4))
+                pk = f"{packet}({src}, {m.group(1)}, nb);"
+                items.append(("packet", f"if constexpr (kGrad) {pk}" if tag else pk, st))
+                continue
+            g = re.match(r'if \((act & 0x[0-9a-f]+u)\) (.*)$', st)
+            gv = re.match(r'const double (v\d+) = \((act & 0x[0-9a-f]+u)\) \? \((.*)\) : 0\.0;$', st)
+            # A line keeps its guard only when it feeds one argument (that
+            # argument's partial, often data's); a line that feeds several
+            # runs unguarded, so that fewer loops split.
+            # Lines run unguarded, so that each stretch between packet calls
+            # is one loop; a line that feeds no autodiff argument writes a
+            # partial that the kernel does not read. The one exception is a
+            # line that feeds only the first argument, the variate, which is
+            # data in most calls: the instantiation with kSkip = 1 drops it.
+            only_first = lambda gd: int(re.search(r'0x([0-9a-f]+)', gd).group(1), 16) == 1
+            if gv:
+                items.append(("v" if only_first(gv.group(2)) else None,
+                              tag + f"const double {gv.group(1)} = {gv.group(3)};", st))
+            elif g:
+                items.append(("v" if only_first(g.group(1)) else None, tag + g.group(2), st))
+            else:
+                items.append((None, tag + st, st))
+        # Schedule them so that statements under the same guard are
+        # adjacent, keeping every dependence: a value is read after it is
+        # written, and the accesses to each adjoint cell (accumulators, so
+        # their order fixes the bits) stay in their order.
+        def toks(st):
+            vals_w = set(re.findall(r'\bconst double (v\d+) = ', st))
+            vals = set(re.findall(r'\bv\d+\b', st)) - vals_w
+            cells = set(re.findall(r'\ba\d+\b|\bg\[\d+\]|\bsink\b', st))
+            return vals_w, vals, cells
+        info = [toks(full) for _, _, full in items]
+        n = len(items)
+        deps = [set() for _ in range(n)]
+        for j in range(n):
+            wj, rj, cj = info[j]
+            for i in range(j):
+                wi, ri, ci = info[i]
+                if (wi & rj) or (ci & cj) or items[i][0] == "packet" and (wi & rj):
+                    deps[j].add(i)
+        done, order = set(), []
+        guard_now = object()
+        while len(order) < n:
+            ready = [j for j in range(n) if j not in done and deps[j] <= done]
+            same = [j for j in ready if items[j][0] == guard_now]
+            pick = same[0] if same else ready[0]
+            guard_now = items[pick][0]
+            done.add(pick)
+            order.append(pick)
+        for j in order:
+            kind, st, _ = items[j]
+            if kind == "packet":
+                flush()
+                plan.append(("packet", None, [st]))
+                continue
+            if kind != guard:
+                flush()
+                guard = kind
+            group.append(st)
+        flush()
+        refs = [set(re.findall(r'\bv\d+\b', " ".join(sts))) for _, _, sts in plan]
+        arrays = set()
+        for n_, (what, gd, sts) in enumerate(plan):
+            if what == "packet":
+                L.append(f"{ind}{sts[0]}")
+                arrays |= refs[n_]
+                continue
+            defined = set()
+            for st in sts:
+                defined |= set(re.findall(r'const double (v\d+) = ', st))
+            others = set().union(*(refs[m] for m in range(len(plan)) if m != n_))
+            local = defined - others
+            arrays |= refs[n_] - local
+            pad = ind
+            if gd:
+                L.append(f"{ind}if (act & 1u) {{")
+                pad = ind + "  "
+            if all(lanes_ok(st[5:] if st.startswith("GRAD:") else st) for st in sts):
+                L.append(f"{pad}STANLI_LANES")
+            L.append(f"{pad}for (int i = 0; i < nb; ++i) {{")
+            grad_local = sorted({v for st in sts if st.startswith("GRAD:")
+                                 for v in re.findall(r'const double (v\d+) = ', st)} & local,
+                                key=lambda v_: int(v_[1:]))
+            for v in grad_local:
+                L.append(f"{pad}  [[maybe_unused]] double {v} = 0.0;")
+            if any(re.search(r'\bsink\b', st) for st in sts):
+                # The partial of an operand that is a constant: discarded.
+                L.append(f"{pad}  [[maybe_unused]] double sink = 0.0;")
+            for st in sts:
+                if st.startswith("GRAD:"):
+                    t = to_lanes(st[5:], local)
+                    t = re.sub(r'^const double (v\d+) = ', r'\1 = ', t)
+                    L.append(f"{pad}  if constexpr (kGrad) {t}")
+                else:
+                    t = to_lanes(st, local)
+                    if re.match(r'v\d+ = ', t):
+                        t = "const double " + t
+                    L.append(f"{pad}  {t}")
+            L.append(f"{pad}}}")
+            if gd:
+                L.append(f"{ind}}}")
+        return arrays
+    # The forward and the pullback in one schedule, so that a loop runs both
+    # where it can (a pullback line only when kGrad).
+    for i in cells:
+        L.append(f"    [[maybe_unused]] alignas(64) double a{i}[kB] = {{}};")
+    L.append("    (void)gb;")
+    arrays = loops(body + [f"lpb[i] = {result};"] + ["GRAD:" + g_ for g_ in grad], "    ")
+    L[decl_at:decl_at] = [f"    [[maybe_unused]] alignas(64) double {v}[kB];"
+                          for v in sorted(arrays & names, key=lambda n: int(n[1:]))]
+    L.append("  }")
 
 
 def emit_family(fam, env):
@@ -667,6 +1027,21 @@ def emit_family(fam, env):
     for c in range(nc):
         emit_check(fam, c, env, L)
     L.append("  template <int c>")
+    L.append("  [[gnu::always_inline]] static bool fails(const double* x) {")
+    for c, (fn, _) in enumerate(fam["checks"]):
+        L.append(f"    {'if' if c == 0 else 'else if'} constexpr (c == {c}) return {fn}_fails(x);")
+    L.append("    (void)x;")
+    L.append("    return false;")
+    L.append("  }")
+    L.append("  template <int c>")
+    L.append("  static bool fails_block(const double* const* xb, int nb) {")
+    for c, (fn, _) in enumerate(fam["checks"]):
+        L.append(f"    {'if' if c == 0 else 'else if'} constexpr (c == {c}) return {fn}_fails_block(xb, nb);")
+    L.append("    (void)xb;")
+    L.append("    (void)nb;")
+    L.append("    return false;")
+    L.append("  }")
+    L.append("  template <int c>")
     L.append("  [[gnu::always_inline]] static void check(const double* x, double idx) {")
     for c, (fn, _) in enumerate(fam["checks"]):
         L.append(f"    {'if' if c == 0 else 'else if'} constexpr (c == {c}) {fn}(x, idx);")
@@ -686,6 +1061,7 @@ def emit_family(fam, env):
         emit_support(fam, env, L)
     else:
         L.append("  static double support(const double*) { return 0.0; }")
+        L.append("  static bool outside_support_block(const double* const*, int) { return false; }")
     # The sets of terms that a call keeps: all of them, or with propto the
     # terms that read an autodiff argument, for every activity mask.
     keeps = set()
@@ -707,6 +1083,10 @@ def emit_family(fam, env):
     full = (1 << K) - 1
     NONE = 0xFFFF
     lowered, variants, n_pre = {}, {}, 0
+    # The variants a call of one element (and the terms counted N times) run
+    # one element at a time, and those a summed call runs in blocks: each
+    # dispatch lists only its own, so that the other form is not compiled.
+    scalar_used, block_used = set(), set()
     etab, ctab = {}, {}
 
     def variant_of(terms, scalars):
@@ -727,11 +1107,16 @@ def emit_family(fam, env):
         for scalars in range(1 << K):
             if scalars == full:
                 etab[(keep, scalars)], ctab[(keep, scalars)] = variant_of(keep, full), NONE
+                scalar_used.add(etab[(keep, scalars)])
                 continue
             once = sum(1 << t for t, m in enumerate(masks) if (m & ~scalars) == 0)
             ek, ck = keep & ~once, keep & once
             etab[(keep, scalars)] = variant_of(ek, scalars) if ek else NONE
             ctab[(keep, scalars)] = variant_of(ck, full) if ck else NONE
+            if ek:
+                block_used.add(etab[(keep, scalars)])
+            if ck:
+                scalar_used.add(ctab[(keep, scalars)])
     L.append(f"  static constexpr int kPre = {max(n_pre, 1)};")
     L.append(f"  static constexpr unsigned kNone = {NONE};")
     for fn_, tab, what in (("variant", etab, "the terms that run per element"),
@@ -769,33 +1154,32 @@ def emit_family(fam, env):
     L.append("  static double element(unsigned v, const double* x, const double* pre,")
     L.append("                        double* g, unsigned act) {")
     L.append("    switch (v) {")
-    for vid in variants.values():
+    for vid in sorted(scalar_used):
         L.append(f"      case {vid}u:")
         L.append(f"        return v{vid}<kGrad>(x, pre, g, act);")
     L.append("    }")
     L.append("    return 0.0;")
     L.append("  }")
-    L.append("  // Each variant as a type, for visit: fn(E<v>{}) compiles a loop over the")
-    L.append("  // elements once per variant, and dispatches once per call.")
-    for (terms, h), vid in variants.items():
-        L.append(f"  struct E{vid} {{")
-        L.append("    template <bool kGrad>")
-        L.append("    [[gnu::always_inline]] static double run(const double* x, const double* pre,")
-        L.append("                                             double* g, unsigned act) {")
-        L.append(f"      return v{vid}<kGrad>(x, pre, g, act);")
-        L.append("    }")
-        L.append("    template <bool kGrad>")
-        L.append("    [[gnu::always_inline]] static void prologue(const double* x, double* pre) {")
-        L.append(f"      {'v%d_prologue<kGrad>(x, pre);' % vid if h else '(void)x; (void)pre;'}")
-        L.append("    }")
-        L.append("  };")
-    L.append("  template <class Fn>")
-    L.append("  static void visit(unsigned v, Fn&& fn) {")
+    L.append("  // The block function and the prologue of a variant that a summed")
+    L.append("  // call runs in blocks; one loop over the blocks calls them.")
+    L.append("  template <bool kGrad>")
+    L.append("  static BlockFn block_fn(unsigned v) {")
     L.append("    switch (v) {")
-    for vid in variants.values():
+    for vid in sorted(block_used):
         L.append(f"      case {vid}u:")
-        L.append(f"        return fn(E{vid}{{}});")
+        L.append(f"        return &v{vid}_block<kGrad>;")
     L.append("    }")
+    L.append("    return nullptr;")
+    L.append("  }")
+    L.append("  template <bool kGrad>")
+    L.append("  static PrologueFn prologue_fn(unsigned v) {")
+    L.append("    switch (v) {")
+    for (terms, h), vid in variants.items():
+        if vid in block_used and h:
+            L.append(f"      case {vid}u:")
+            L.append(f"        return &v{vid}_prologue<kGrad>;")
+    L.append("    }")
+    L.append("    return nullptr;")
     L.append("  }")
     L.append("};")
     return "\n".join(L) + "\n"

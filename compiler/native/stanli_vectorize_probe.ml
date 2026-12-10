@@ -1,6 +1,6 @@
 let usage =
   "usage: stanli-vectorize-probe --vectorize-loops off|on [--fast-math] \
-   --output OUT MODEL.stan"
+   [--allow-undefined] --output OUT MODEL.stan"
 
 let fail_usage message =
   prerr_endline message;
@@ -14,6 +14,10 @@ let enabled_value option = function
 
 let fast_math = ref false
 
+(* Functions declared without a body: the runtime's primitives of the same
+   name (runtime/stdlib sources). *)
+let allow_undefined = ref false
+
 let rec parse_args index vectorize output model =
   if index = Array.length Sys.argv then (vectorize, output, model)
   else
@@ -23,6 +27,9 @@ let rec parse_args index vectorize output model =
         parse_args (index + 2) (Some enabled) output model
     | "--fast-math" ->
         fast_math := true;
+        parse_args (index + 1) vectorize output model
+    | "--allow-undefined" ->
+        allow_undefined := true;
         parse_args (index + 1) vectorize output model
     | "--output" when index + 1 < Array.length Sys.argv ->
         parse_args (index + 2) vectorize (Some Sys.argv.(index + 1)) model
@@ -55,7 +62,7 @@ let () =
       prerr_endline message;
       exit 1 in
   let compilation =
-    Stanli_pipeline.compile_mir_with_passes
+    Stanli_pipeline.compile_mir_with_passes ~allow_undefined:!allow_undefined
       ~passes:
         { Stanli_pipeline.vectorize_loops= vectorize
         ; partial_evaluation= !fast_math }

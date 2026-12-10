@@ -35,17 +35,15 @@ enum class ExtremumRoute : uint8_t { kA, kB, kNone, kBothNaN };
 
 inline ExtremumRoute extremum_route(bool maximum, bool a_active, bool b_active,
                                     double x, double y) {
-  if (std::isnan(x) && std::isnan(y)) return ExtremumRoute::kBothNaN;
-  bool a_wins;
-  if (std::isnan(y))
-    a_wins = true;
-  else if (std::isnan(x))
-    a_wins = false;
-  else
-    a_wins = a_active && !b_active ? (maximum ? x >= y : x <= y)
-                                   : (maximum ? x > y : x < y);
-  if (a_wins) return a_active ? ExtremumRoute::kA : ExtremumRoute::kNone;
-  return b_active ? ExtremumRoute::kB : ExtremumRoute::kNone;
+  // Without early returns, so that a loop of these has no branch.
+  const bool x_nan = std::isnan(x), y_nan = std::isnan(y);
+  const bool beats = a_active && !b_active ? (maximum ? x >= y : x <= y)
+                                           : (maximum ? x > y : x < y);
+  const bool a_wins = y_nan || (!x_nan && beats);
+  const ExtremumRoute won =
+      a_wins ? (a_active ? ExtremumRoute::kA : ExtremumRoute::kNone)
+             : (b_active ? ExtremumRoute::kB : ExtremumRoute::kNone);
+  return x_nan && y_nan ? ExtremumRoute::kBothNaN : won;
 }
 
 // fmax/fmin build no node at all: they return whichever operand won,
@@ -63,20 +61,17 @@ inline void extremum_rule(bool maximum, uint8_t law, double t, double x,
                           double y, double& adj_a, double& adj_b) {
   const bool a_active = law == 0 || (law & 0x1u) != 0;
   const bool b_active = law == 0 || (law & 0x2u) != 0;
-  switch (extremum_route(maximum, a_active, b_active, x, y)) {
-    case ExtremumRoute::kBothNaN:
-      if (a_active) adj_a = std::numeric_limits<double>::quiet_NaN();
-      if (b_active) adj_b = std::numeric_limits<double>::quiet_NaN();
-      break;
-    case ExtremumRoute::kA:
-      adj_a += t;
-      break;
-    case ExtremumRoute::kB:
-      adj_b += t;
-      break;
-    case ExtremumRoute::kNone:
-      break;
-  }
+  const ExtremumRoute r = extremum_route(maximum, a_active, b_active, x, y);
+  // As selects rather than branches, so that a loop of these vectorizes;
+  // each adjoint takes the same value as the routed update would give it.
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const bool both_nan = r == ExtremumRoute::kBothNaN;
+  adj_a = both_nan && a_active     ? nan
+          : r == ExtremumRoute::kA ? adj_a + t
+                                   : adj_a;
+  adj_b = both_nan && b_active     ? nan
+          : r == ExtremumRoute::kB ? adj_b + t
+                                   : adj_b;
 }
 
 // At exactly zero stan-math returns a fresh node with no operand, so the
@@ -84,12 +79,11 @@ inline void extremum_rule(bool maximum, uint8_t law, double t, double x,
 // the operand's adjoint outright, which is what makes a sampler reject the
 // draw rather than accept a finite gradient computed from nothing.
 inline void fabs_rule(double t, double x, double& adj_a) {
-  if (std::isnan(x))
-    adj_a = std::numeric_limits<double>::quiet_NaN();
-  else if (x > 0.0)
-    adj_a += t;
-  else if (x < 0.0)
-    adj_a -= t;
+  // As selects rather than branches, so that a loop of these vectorizes.
+  adj_a = std::isnan(x) ? std::numeric_limits<double>::quiet_NaN()
+          : x > 0.0     ? adj_a + t
+          : x < 0.0     ? adj_a - t
+                        : adj_a;
 }
 
 // rev/fun/softmax.hpp for a Matrix<var> argument: in_adj += p * (out_adj -
