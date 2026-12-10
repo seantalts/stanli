@@ -4621,6 +4621,58 @@ void test_loop_record_residual_control() {
   check_bits("residual control", before, p, {{0.3}, {-1.25}, {-10.0}, {kNaN}});
 }
 
+// A While on th that is copied whole into a table loop, with an If on th in
+// its body whose arms hold constants: the recorder shares each constant
+// that it copies, appending one Const op per constant while it walks the
+// copy. The op list is made full at each of the first 300 ops that the
+// recorder adds, so that one run grows it in the middle of that walk.
+void test_loop_record_growth() {
+  std::vector<double> y{1.5, 0.0, 2.25, 0.0, 3.0, 0.5};
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId yv = b.data(Type::vec(6), 0);
+        const auto acc = b.for_loop(
+            i32(b, 0), i32(b, 5), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& c) {
+              const ValueId yi = b.extract(yv, {i});
+              const ValueId g = known_chain(
+                  b, b.unary(UnaryOp::Lgamma, add(b, yi, b.constant(1.0))));
+              const ValueId s = b.while_loop(
+                  {th},
+                  [&](const std::vector<ValueId>& w) {
+                    return std::make_pair(b.cmp(CmpOp::Lt, w[0], yi), w);
+                  },
+                  [&](const std::vector<ValueId>& w) {
+                    const ValueId big = b.cmp(CmpOp::Gt, w[0], th);
+                    return b.if_else(
+                        big,
+                        [&] {
+                          return std::vector<ValueId>{
+                              add(b, w[0], b.constant(1.0))};
+                        },
+                        [&] {
+                          return std::vector<ValueId>{
+                              add(b, w[0], b.constant(2.0))};
+                        });
+                  })[0];
+              return std::vector<ValueId>{add(b, add(b, c[0], mul(b, th, g)), s)};
+            });
+        b.target_add(acc[0]);
+      },
+      y);
+  for (size_t extra = 1; extra <= 300; ++extra) {
+    Prog p = before;
+    p.m.ops.shrink_to_fit();
+    p.m.ops.reserve(p.m.ops.size() + extra);
+    const int n = pass_loop_data_tables(p.m, p.fn, PassOptions{}, {}, nullptr);
+    if (extra > 1) continue;
+    expect_count("growth: recorded", n, 1);
+    expect_true("growth: while kept", count(p, OpKind::While) > 0);
+    check_bits("growth", before, p, {{0.3}, {-1.25}, {kNaN}});
+  }
+}
+
 // An int column n[i] - th that is affine in the trip, in the trips where
 // f[i] is 0 (one shape): every n[i] fits in int, but the column's slope
 // (n = {-2e9, 2e9}), or its value at trip 0 (n[2..3] = {0, 2e9}: 2e9 * i -
@@ -4896,6 +4948,7 @@ int main() {
       {"loop_record_binding", test_loop_record_binding},
       {"loop_record_residual_control", test_loop_record_residual_control},
       {"loop_record_vector_loop", test_loop_record_vector_loop},
+      {"loop_record_growth", test_loop_record_growth},
       {"loop_record_linear_range", test_loop_record_linear_range},
       {"loop_record_top_level", test_loop_record_top_level},
       {"loop_record_recurrence", test_loop_record_recurrence},

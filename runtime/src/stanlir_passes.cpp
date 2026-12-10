@@ -178,8 +178,8 @@ void walk_region(const Module& m, uint32_t r, F&& f) {
   for (uint32_t oi : m.regions[r].ops) {
     f(oi, r);
     const Op& op = m.ops[oi];
-    for (int k = 0; k < op.n_regions; ++k)
-      walk_region(m, op.first_region + (uint32_t)k, f);
+    const uint32_t first = op.first_region, n = op.n_regions;
+    for (uint32_t k = 0; k < n; ++k) walk_region(m, first + k, f);
   }
 }
 
@@ -4710,7 +4710,7 @@ class Recorder {
                   walk_region(
                       m_, m_.ops[no].first_region + (uint32_t)r,
                       [&](uint32_t c, uint32_t) {
-                        const Op& co = m_.ops[c];
+                        const Op co = m_.ops[c];
                         if (co.kind != OpKind::Const) return;
                         const ValueId y = m_.out(co, 0);
                         auto it = cloned_.find(type_key(m_.type(y), co.aux));
