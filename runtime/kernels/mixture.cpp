@@ -33,8 +33,7 @@ int64_t lse_scratch(const Op& op, const Slot* slots) {
 
 // Packet exp rounds up to a last bit away from the scalar-libm var reference.
 double lse_fwd_partials(const double* data, int64_t len, double* partials) {
-  const double value =
-      stan::math::log_sum_exp(Eigen::Map<const Eigen::VectorXd>(data, len));
+  const double value = log_sum_exp_value(data, len);
   Eigen::Map<Eigen::ArrayXd>(partials, len) =
       (Eigen::Map<const Eigen::ArrayXd>(data, len) - value).exp();
   return value;

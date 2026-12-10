@@ -71,6 +71,18 @@ extern "C" {
 #define STANLI_JIT_DEFAULT_MIN_OPS 2000u
 #define STANLI_JIT_MAX_IR_BYTES (16u * 1024u * 1024u)
 
+/* Numbers of the StanLIR program that the runtime and the generator must
+ * agree on. The runtime defines its constants from these, and the generator
+ * reads this header when it is built (rust/stanli_jit/src/header.rs), so
+ * neither holds a copy.
+ *   OP_COMPENSATED: the Op::flags bit kCompensated.
+ *   PLAIN_SUM_MAX: kPlainSumMax, the longest Sum that adds in order.
+ *   SHORT_LOG_SUM_EXP_MAX: kShortLogSumExp, the longest log_sum_exp that
+ *     takes the short form (stanlir.hpp). */
+#define STANLI_SLR1_OP_COMPENSATED (1u << 5)
+#define STANLI_SLR1_PLAIN_SUM_MAX 32
+#define STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX 8
+
 typedef struct stanli_jit_options {
   uint32_t abi_version; /* STANLI_JIT_ABI_VERSION */
   uint32_t flags;       /* STANLI_JIT_FLAG_* */

@@ -10,6 +10,7 @@
 use std::ffi::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+mod header;
 mod lower;
 mod memory;
 mod perf_map;
@@ -19,18 +20,20 @@ mod tests;
 
 // ---- stanli_jit.h ----------------------------------------------------------
 
-pub const OK: i32 = 0;
-pub const ERR_RUNTIME: i32 = 1;
-pub const ERR_BAD_ABI: i32 = 2;
-pub const ERR_BAD_IR: i32 = 3;
-pub const ERR_TOO_LARGE: i32 = 4;
-pub const ERR_RELOC: i32 = 5;
-pub const ERR_UNSUPPORTED: i32 = 6;
-pub const ERR_INTERNAL: i32 = 7;
+use header::define;
 
-pub const FLAG_FAST_MODE: u32 = 1 << 0;
-pub const FLAG_VECTORIZE: u32 = 1 << 1;
-pub const FLAG_VERIFY_IR: u32 = 1 << 2;
+pub const OK: i32 = define("STANLI_JIT_OK") as i32;
+pub const ERR_RUNTIME: i32 = define("STANLI_JIT_ERR_RUNTIME") as i32;
+pub const ERR_BAD_ABI: i32 = define("STANLI_JIT_ERR_BAD_ABI") as i32;
+pub const ERR_BAD_IR: i32 = define("STANLI_JIT_ERR_BAD_IR") as i32;
+pub const ERR_TOO_LARGE: i32 = define("STANLI_JIT_ERR_TOO_LARGE") as i32;
+pub const ERR_RELOC: i32 = define("STANLI_JIT_ERR_RELOC") as i32;
+pub const ERR_UNSUPPORTED: i32 = define("STANLI_JIT_ERR_UNSUPPORTED") as i32;
+pub const ERR_INTERNAL: i32 = define("STANLI_JIT_ERR_INTERNAL") as i32;
+
+pub const FLAG_FAST_MODE: u32 = define("STANLI_JIT_FLAG_FAST_MODE") as u32;
+pub const FLAG_VECTORIZE: u32 = define("STANLI_JIT_FLAG_VECTORIZE") as u32;
+pub const FLAG_VERIFY_IR: u32 = define("STANLI_JIT_FLAG_VERIFY_IR") as u32;
 
 // stanli_jit_fn_id.
 pub mod fns {

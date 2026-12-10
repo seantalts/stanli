@@ -45,24 +45,25 @@
 //! value's storage against `n_vals`. Whether an op makes sense is checked
 //! when it is lowered, and only for ops that a compiled entry can reach.
 
+use crate::header::define;
 use crate::{ERR_BAD_ABI, ERR_BAD_IR, ERR_TOO_LARGE};
 
 pub type Fail = (i32, String);
 
-pub const SLR1_MAGIC: u32 = 0x3152_4C53;
-pub const SLR1_VERSION: u32 = 4;
-pub const ABI_VERSION: u32 = 5;
+pub const SLR1_MAGIC: u32 = define("STANLI_SLR1_MAGIC") as u32;
+pub const SLR1_VERSION: u32 = define("STANLI_SLR1_VERSION") as u32;
+pub const ABI_VERSION: u32 = define("STANLI_JIT_ABI_VERSION") as u32;
 /// The functions that the header names (STANLI_SLR1_ENTRY_COUNT).
-pub const SLR1_ENTRY_COUNT: usize = 4;
+pub const SLR1_ENTRY_COUNT: usize = define("STANLI_SLR1_ENTRY_COUNT") as usize;
 /// Entry points of the compiled code (STANLI_JIT_ENTRY_COUNT): the four
 /// functions and the Jacobian driver.
-pub const ENTRY_COUNT: usize = 5;
-pub const ENTRY_JACOBIAN: usize = 4;
+pub const ENTRY_COUNT: usize = define("STANLI_JIT_ENTRY_COUNT") as usize;
+pub const ENTRY_JACOBIAN: usize = define("STANLI_JIT_ENTRY_JACOBIAN") as usize;
 /// Reserved site opcodes (stanli_jit.h): runtime kernels whose contract
 /// generated code may compute inline.
-pub const SITE_TABLE_READ: u16 = 0xFFFF;
-pub const SITE_LOOP_BOUNDS: u16 = 0xFFFE;
-pub const MAX_IR_BYTES: usize = 16 * 1024 * 1024;
+pub const SITE_TABLE_READ: u16 = define("STANLI_JIT_SITE_TABLE_READ") as u16;
+pub const SITE_LOOP_BOUNDS: u16 = define("STANLI_JIT_SITE_LOOP_BOUNDS") as u16;
+pub const MAX_IR_BYTES: usize = define("STANLI_JIT_MAX_IR_BYTES") as usize;
 pub const NONE: u32 = u32::MAX;
 
 /// Largest element count of one value, and largest `n_vals`. A value slot

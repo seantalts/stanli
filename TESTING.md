@@ -262,7 +262,14 @@ every corpus model at five points, once with every program compiled
 compares lp, the gradient, the write_array values and the error messages
 as text with 17 significant digits. NaN prints without its sign, which is
 the one difference that the JIT allows (rust/stanli_jit/README.md). It
-replays posteriordb too when `deps/posteriordb` holds a checkout.
+does this in the default mode and with `--fast-math`, and it also runs the
+MIR fixtures under `tests/fixtures`. Both runs must exit with 0, and the
+forced run must compile every program that it runs. The cases that cannot
+(fixtures without data, programs that stanli rejects, and programs that the
+JIT does not take) are listed in `tools/check_jit_bits_expected.json` with
+the message or reason, and a listed case that stops failing that way fails
+the test. It replays posteriordb too when `deps/posteriordb` holds a
+checkout.
 `test_stanlir_background_jit` checks the switch itself: a runner switches
 only between evaluations, every gradient before and after it has the
 interpreter's bits, and a program can be destroyed, many threads can reach

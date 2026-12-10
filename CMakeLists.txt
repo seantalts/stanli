@@ -2307,6 +2307,13 @@ if(Python3_Interpreter_FOUND)
                      --check $<TARGET_FILE:stanli_check> --jobs 4
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
+    # The generator reads its numbers from its own copy of the header
+    # (rust/stanli_jit/src/header.rs), so the copy must be the runtime's.
+    add_test(NAME test_jit_header_copy
+             COMMAND ${CMAKE_COMMAND} -E compare_files
+                     runtime/include/stanli/stanli_jit.h
+                     rust/stanli_jit/include/stanli_jit.h
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
   # The committed C++ of the standard-library densities (runtime/stdlib/gen)
   # is what this build's pipeline emits from runtime/stdlib/*.stan.

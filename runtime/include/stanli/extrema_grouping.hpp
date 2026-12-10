@@ -9,6 +9,7 @@
 
 #include <stan/math/prim.hpp>
 
+#include <cmath>
 #include <cstdint>
 #include <utility>
 
@@ -127,6 +128,19 @@ inline double sum_grouped(const double* data, int64_t len, SumGrouping grouping,
   double sum = 0.0;
   for (int64_t i = 0; i < len; ++i) sum += data[i];
   return sum;
+}
+
+// Stan Math's log_sum_exp of data[0, len), except that a NaN element always
+// gives NaN. Eigen's maxCoeff need not propagate a NaN (it can return an
+// infinity found in another packet lane), and Stan Math then returns that
+// infinity without looking at the other elements.
+inline double log_sum_exp_value(const double* data, int64_t len) {
+  const double y =
+      stan::math::log_sum_exp(Eigen::Map<const Eigen::VectorXd>(data, len));
+  if (std::isinf(y))
+    for (int64_t i = 0; i < len; ++i)
+      if (std::isnan(data[i])) return data[i];
+  return y;
 }
 
 }  // namespace stanli

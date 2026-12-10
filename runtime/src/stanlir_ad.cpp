@@ -1784,18 +1784,6 @@ class ReverseAd {
   // value inside the loop shares. Such a cell gets a compensation cell,
   // zeroed before and added to the cell after the outermost loop of the
   // nest that the value is outside of.
-  static bool adj_writes(AdjMode mode, uint32_t aux, uint8_t law, int k) {
-    switch (mode) {
-      case AdjMode::BinaryRule:
-        return k < 2 && ((aux >> (16 + k)) & 1u);
-      case AdjMode::TernaryRule:
-        return k < 3 && ((aux >> (16 + k)) & 1u);
-      case AdjMode::DotRule:
-        return k < 2 && ((law >> k) & 1u);
-      default:
-        return k == 0;
-    }
-  }
   bool inside(uint32_t r, uint32_t body) const {
     while (r != kNone) {
       if (r == body) return true;

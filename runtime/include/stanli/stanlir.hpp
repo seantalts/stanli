@@ -423,7 +423,7 @@ enum OpFlags : uint8_t {
   // loop's trips is then the same in every engine: trip by trip, each
   // trip's additions in op order, each compensated; after the loop the
   // compensation is added to the cell (an AdjAccum Whole) and zeroed.
-  kCompensated = 1u << 5,
+  kCompensated = STANLI_SLR1_OP_COMPENSATED,
 };
 
 // The fewest terms (per element of the cell) whose sum the reverse AD folds
@@ -443,6 +443,24 @@ struct Op {
   uint32_t first_region = 0;
   uint32_t aux = 0;
 };
+
+// Whether operand k of an AdjAccum in `mode`, with the op's aux and law, is
+// a cell that it adds to: a rule's inactive operands have none.
+inline bool adj_writes(AdjMode mode, uint32_t aux, uint8_t law, int k) {
+  switch (mode) {
+    case AdjMode::BinaryRule:
+      return k < 2 && ((aux >> (16 + k)) & 1u);
+    case AdjMode::TernaryRule:
+      return k < 3 && ((aux >> (16 + k)) & 1u);
+    case AdjMode::DotRule:
+      return k < 2 && ((law >> k) & 1u);
+    default:
+      return k == 0;
+  }
+}
+inline bool adj_writes(const Op& op, int k) {
+  return adj_writes((AdjMode)op.sub, op.aux, op.law, k);
+}
 
 struct Region {
   std::vector<ValueId> args;
@@ -544,6 +562,16 @@ bool is_table_unary(uint32_t opcode);
 
 // How many blocks of trips the interpreter has run (kForBlock), process-wide.
 uint64_t interp_block_runs();
+
+// The short log_sum_exp, of n <= kShortLogSumExp elements x[0, n), which the
+// interpreter (reduce_value, reduce_pullback) and generated code (lower.rs)
+// each compute, with the same bits: n == 0 gives -inf. Otherwise m is
+// x[0], replaced in order of k by each x[k] with x[k] > m or x[k] a NaN.
+// When m is not finite the value y is m; else y = m + log(s), where s adds
+// exp(x[k] - m) in order of k starting from 0. The pullback with seed t
+// adds t * exp(x[k] - y) to element k, in order of k. Each exp and log is
+// one libm call. A longer log_sum_exp takes Stan Math's form.
+inline constexpr int64_t kShortLogSumExp = STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX;
 
 // The Reduce op `op` with law `law` and aux `aux` over x[0, n), and its
 // pullback with result y and seed t into c[0, n): the interpreter's own

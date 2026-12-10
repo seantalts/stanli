@@ -36,6 +36,7 @@
 //! use FN_REJECT with the same text, so their exception type differs; they
 //! cannot happen for IR that build_reverse_ad produced.
 
+use crate::header::define;
 use crate::slr1::{
     op, Fail, FrameOffsets, Module, Op, ENTRY_COUNT, ENTRY_JACOBIAN, NONE, SITE_LOOP_BOUNDS,
     SITE_TABLE_READ, SLR1_ENTRY_COUNT,
@@ -167,7 +168,7 @@ const MAX_STACK_BUF: i64 = 1 << 20;
 /// Largest code buffer that a compile may return.
 const MAX_CODE: usize = 256 << 20;
 /// `sum_grouped` sums at most this many elements in order (kPlainSumMax).
-const PLAIN_SUM_MAX: i64 = 32;
+const PLAIN_SUM_MAX: i64 = define("STANLI_SLR1_PLAIN_SUM_MAX") as i64;
 
 // Laws (stanlir.hpp).
 const FOR_REVERSE: u8 = 1 << 0;
@@ -283,7 +284,7 @@ const DYN_RANGE: u8 = 1 << 7;
 // ReduceOp, CastOp, KernelCall.
 /// OpFlags::kCompensated (stanlir.hpp): the op's additions to a cell that
 /// has a compensation cell are compensated (`Lower::fold_add`).
-const K_COMPENSATED: u8 = 1 << 5;
+const K_COMPENSATED: u8 = define("STANLI_SLR1_OP_COMPENSATED") as u8;
 const REDUCE_SUM: u16 = 0;
 const REDUCE_MAX: u16 = 1;
 const REDUCE_MIN: u16 = 2;
@@ -1214,9 +1215,9 @@ fn pure_op(o: &Op) -> Option<bool> {
     }
 }
 
-/// The longest log_sum_exp that runs inline, forward and pullback: the
-/// interpreter's kShortLogSumExp, below which it uses short_log_sum_exp.
-const SHORT_LSE_MAX: i64 = 8;
+/// The longest log_sum_exp that runs inline, forward and pullback, in the
+/// short form that stanlir.hpp states (kShortLogSumExp).
+const SHORT_LSE_MAX: i64 = define("STANLI_SLR1_SHORT_LOG_SUM_EXP_MAX") as i64;
 
 /// Whether Reduce `o` over `n` elements runs the interpreter's
 /// reduce_value through FN_REDUCE_VALUE rather than inline code.
@@ -5036,9 +5037,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             return Ok(());
         }
         if o.sub == REDUCE_LOG_SUM_EXP {
-            // The interpreter's short_log_sum_exp: the first largest
-            // element m, m itself when it is not finite, else m + log of the
-            // in-order sum of exp(x - m).
+            // The short log_sum_exp that stanlir.hpp states: the first
+            // largest element m (the last NaN, if any), m itself when it is
+            // not finite, else m + log of the in-order sum of exp(x - m).
             let r = if n == 0 {
                 self.fconst(f64::NEG_INFINITY)
             } else {
@@ -5049,7 +5050,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let xk = self.ld(xm, Ix::C(k));
                     let cur = self.b.use_var(mv);
                     let gt = self.b.ins().fcmp(FloatCC::GreaterThan, xk, cur);
-                    let nx = self.b.ins().select(gt, xk, cur);
+                    let nan = self.is_nan(xk);
+                    let take = self.b.ins().bor(gt, nan);
+                    let nx = self.b.ins().select(take, xk, cur);
                     self.b.def_var(mv, nx);
                 }
                 let m = self.b.use_var(mv);
@@ -6770,8 +6773,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                         self.b.ins().jump(header, &[]);
                         self.b.switch_to_block(done);
                     }
-                    // c[k] += t * exp(x[k] - y), as short_log_sum_exp's
-                    // pullback.
+                    // c[k] += t * exp(x[k] - y): the short log_sum_exp's
+                    // pullback (stanlir.hpp).
                     REDUCE_LOG_SUM_EXP if o.aux <= 0xFFFF && n <= SHORT_LSE_MAX => {
                         if self.len(x) < n {
                             return bad(oi, o, "input shorter than the cell");
