@@ -36,6 +36,7 @@
 // cell is skipped.
 #include <stanli/message_sink.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_verify.hpp>
 
 // dens::density_bwd, whose summed pullback gen_kernel can emit inline.
 #include "../kernels/densities_impl.hpp"
@@ -128,7 +129,8 @@ void Builder::unsupported_check(const MessageSpec& spec) {
   emit(OpKind::Reject, 0, {}, {}, add_message(spec), 0, kMayThrow);
 }
 
-void Builder::check_index(ValueId i, int64_t extent, const std::string& label) {
+ValueId Builder::check_index(ValueId i, int64_t extent,
+                             const std::string& label) {
   if (extent < 0 || extent > (int64_t)UINT32_MAX)
     throw std::logic_error("StanLIR: index extent out of range");
   uint16_t sub = 0;
@@ -137,8 +139,10 @@ void Builder::check_index(ValueId i, int64_t extent, const std::string& label) {
     if (at >= UINT16_MAX) throw std::logic_error("StanLIR: too many messages");
     sub = (uint16_t)(at + 1);
   }
-  emit(OpKind::CheckIndex, sub, {i}, {}, (uint32_t)extent, 0,
-       kEffect | kMayThrow);
+  Type t = Type::scalar(Elem::I32);
+  t.flags = m_.type(i).flags & kData;
+  return emit1(OpKind::CheckIndex, sub, {i}, t, (uint32_t)extent, 0,
+               kEffect | kMayThrow);
 }
 
 namespace {
@@ -1059,6 +1063,7 @@ void contract_fma(Module& m) {
       uint32_t aux = kFmaContracted;
       if (!is_add) aux |= which == 0 ? kFmaNegAddend : kFmaNegProduct;
       Op fma = add;
+      fma.flags |= (mul.flags & kRequiresCompensatedAdjoint);
       fma.kind = OpKind::Ternary;
       fma.sub = (uint16_t)TernaryOp::Fma;
       fma.aux = aux;
@@ -1088,6 +1093,28 @@ void layout_values(Module& m) {
   const size_t nv = m.types.size();
   for (size_t v = m.storage_of.size(); v < nv; ++v)
     m.storage_of.push_back((uint32_t)v);
+  // Zero-overhead SSA-chained CheckIndex: alias the checked index output to
+  // its input's storage slot unless the input is a Const (keeping Const slots
+  // non-overlapping for prefill / SlotFacts::consts).
+  std::vector<uint8_t> is_const(nv, 0);
+  for (const Region& r : m.regions)
+    for (OpId oi : r.ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Const && op.n_out == 1)
+        is_const[m.out(op, 0).v] = 1;
+    }
+  for (const Region& r : m.regions)
+    for (OpId oi : r.ops) {
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::CheckIndex || op.n_in != 1 || op.n_out != 1)
+        continue;
+      const ValueId in = m.in(op, 0), out = m.out(op, 0);
+      if (m.storage_of[out.v] != out.v || is_const[in.v] ||
+          m.types[out.v].size() != m.types[in.v].size())
+        continue;
+      const uint32_t root = storage_root(m, in.v);
+      if (root != out.v && !is_const[root]) m.storage_of[out.v] = root;
+    }
   m.val_offset.assign(nv, -1);
   // A container starts on a 16-byte boundary, as an Eigen allocation does:
   // an Eigen reduction over an unaligned Map peels scalars up to the first
@@ -2600,6 +2627,7 @@ bool ReverseAd::remat_op(OpId oi) const {
       }
     case OpKind::Const:
     case OpKind::Arg:
+    case OpKind::CheckIndex:
       return true;
     case OpKind::CallKernel:
       return op.sub == (uint16_t)KernelCall::Forward &&
@@ -2639,7 +2667,6 @@ bool ReverseAd::remat_op(OpId oi) const {
     case OpKind::AdjZero:
     case OpKind::AdjRead:
     case OpKind::AdjAccum:
-    case OpKind::CheckIndex:
     case OpKind::Count_:
       return false;
   }
@@ -2849,6 +2876,10 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
   for (OpId oi : std::vector<OpId>(m_.region(r).ops)) {
     const Op op = m_.op(oi);
     if (op.n_out != 1 || !remat_[m_.out(op).v]) continue;
+    if (op.kind == OpKind::CheckIndex) {
+      map[m_.out(op).v] = pv(map, m_.in(op, 0));
+      continue;
+    }
     std::vector<ValueId> ins;
     for (int k = 0; k < op.n_in; ++k) ins.push_back(pv(map, m_.in(op, k)));
     const ValueId y = fresh(m_.out(op));
@@ -3470,7 +3501,12 @@ AdResult ReverseAd::run() {
     bwd.n_adj = s.n_adj;
     bwd.comp_cell = s.comp_cell;
     bwd.val_to_adj_cell.resize(m_.types.size(), kNone);
-    m_.functions[res.fwd_fn].val_to_adj_cell = bwd.val_to_adj_cell;
+    Function& fwd_fn = m_.functions[res.fwd_fn];
+    fwd_fn.n_adj_cells = bwd.n_adj_cells;
+    fwd_fn.val_to_adj_cell = bwd.val_to_adj_cell;
+    fwd_fn.adj_cell_offset = bwd.adj_cell_offset;
+    fwd_fn.n_adj = bwd.n_adj;
+    fwd_fn.comp_cell = bwd.comp_cell;
   }
   layout_values(m_);
   return res;
@@ -3479,6 +3515,8 @@ AdResult ReverseAd::run() {
 }  // namespace
 
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
+  assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
+                        "build_reverse_ad:entry");
   if (opt.run_cleanup)
     run_cleanup_passes(m, fn_idx);
   else
@@ -3486,8 +3524,12 @@ AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
   mark_target_folds(m, fn_idx);
   note_strict_env_ignored();
   if (opt.contract_fma) contract_fma(m);
+  assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
+                        "build_reverse_ad:pre_ad");
   ReverseAd ad(m, fn_idx, opt);
-  return ad.run();
+  AdResult res = ad.run();
+  assert_module_valid(m, IrStage::PostAD, "build_reverse_ad:exit");
+  return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -3526,6 +3568,7 @@ std::vector<uint8_t> serialize_slr1(const Module& m, uint32_t fwd_fn,
                                     uint32_t bwd_fn, uint32_t wa_fn,
                                     uint32_t jvp_fn,
                                     const std::vector<AdjRange>* jacobian) {
+  assert_module_valid(m, IrStage::Core, "serialize_slr1");
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before serializing");
   Writer w;

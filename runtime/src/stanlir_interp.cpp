@@ -7,6 +7,7 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/rejection.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_profile.hpp>
@@ -1161,6 +1162,10 @@ inline int32_t ExecT<kBlk, kProf>::exec(OpId oi, const Op& op) {
       const int64_t size = (int64_t)op.aux;
       if (!(raw >= 1.0 && raw <= (double)size))
         check_index_fail(m_, raw, size, op.sub);
+      if (op.n_out > 0) {
+        double* dst = V(out(op, 0));
+        if (dst != V(in(op, 0))) dst[0] = raw;
+      }
       return 0;
     }
     case OpKind::TapePushF64:
@@ -3068,6 +3073,7 @@ void InterpRunner::fill_args() {
 InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
                            uint32_t wa_fn)
     : m_(m), ad_(ad), lp_fn_(logprob_fn), wa_fn_(wa_fn) {
+  assert_module_valid(m_, IrStage::Core, "InterpRunner");
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before running");
   vals_.assign((size_t)m.n_vals, 0.0);

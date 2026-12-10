@@ -1583,7 +1583,8 @@ fn target_add_adds_each_element() {
     );
 }
 
-/// CheckIndex passes 1..=size and calls FN_CHECK_INDEX otherwise (NaN too).
+/// CheckIndex passes 1..=size (returning the checked index) and calls
+/// FN_CHECK_INDEX otherwise (NaN too).
 #[test]
 fn check_index_fails_through_the_runtime() {
     for (raw, ok) in [
@@ -1594,25 +1595,27 @@ fn check_index_fails_through_the_runtime() {
         (4.0, false),
         (f64::NAN, false),
     ] {
-        let mut b = Builder::new();
-        let fwd = b.begin_function();
-        let i = b.konst(raw);
-        b.emit(op::CHECK_INDEX, 2, 0, &[i], &[], 0, 0, 3);
-        let one = b.konst(1.0);
-        b.target_add(one);
-        b.entries[0] = fwd;
-        let (rc, t) = run_once(&b, &[0.0], &|_| {});
-        if ok {
-            assert_eq!(rc, 0, "{raw}");
-            assert!(t.errors.is_empty());
-            assert_eq!(t.f.lp, 1.0);
-        } else {
-            assert_eq!(rc, 1, "{raw}");
-            assert_eq!(
-                t.errors,
-                vec![format!("check_index raw={raw} size=3 sub=2")]
-            );
-            assert_eq!(t.f.lp, 0.0, "nothing after the failed check runs");
+        for aliased in [false, true] {
+            let mut b = Builder::new();
+            let fwd = b.begin_function();
+            let i = b.konst(raw);
+            let checked = if aliased { b.same_slots(i) } else { b.scalar() };
+            b.emit(op::CHECK_INDEX, 2, 0, &[i], &[checked], 0, 0, 3);
+            b.target_add(checked);
+            b.entries[0] = fwd;
+            let (rc, t) = run_once(&b, &[0.0], &|_| {});
+            if ok {
+                assert_eq!(rc, 0, "{raw} aliased={aliased}");
+                assert!(t.errors.is_empty());
+                assert_eq!(t.f.lp, raw);
+            } else {
+                assert_eq!(rc, 1, "{raw} aliased={aliased}");
+                assert_eq!(
+                    t.errors,
+                    vec![format!("check_index raw={raw} size=3 sub=2")]
+                );
+                assert_eq!(t.f.lp, 0.0, "nothing after the failed check runs");
+            }
         }
     }
 }

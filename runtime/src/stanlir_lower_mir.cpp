@@ -15,6 +15,7 @@
 // (break, continue, return) are I32 pseudo-names in the same scopes, so the
 // If and loop merges carry them like any other variable.
 #include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_verify.hpp>
 #include <stanli/packet_unary.hpp>
 
 #include <stanli/assign_size.hpp>
@@ -4146,8 +4147,8 @@ Lowerer::Selection Lowerer::select(const Val& base,
           pos[k] = {known_position((long)iv.kv[0], ext[k], k, false)};
           break;
         }
-        b_.check_index(iv.v, ext[k], label(k, false));
-        ValueId term = b_.binary(BinaryOp::ISub, iv.v, b_.constant_i32(1));
+        const ValueId checked = b_.check_index(iv.v, ext[k], label(k, false));
+        ValueId term = b_.binary(BinaryOp::ISub, checked, b_.constant_i32(1));
         if (stride[k] != 1)
           term = b_.binary(BinaryOp::IMul, term,
                            b_.constant_i32((int32_t)stride[k]));
@@ -4177,22 +4178,29 @@ Lowerer::Selection Lowerer::select(const Val& base,
           const Val hi_v = expr(ix.args[1]);
           if (lo_v.known || hi_v.known || !lo_v.scalar() || !hi_v.scalar())
             refuse("internal: a range with one known bound");
+          ValueId checked_lo = lo_v.v;
           if (site == SelectorSite::Array) {
             // An array checks each position in order.
             const char* label =
                 range_selector_label(site, false, false, assign);
-            for (int64_t c = 0; c < count; ++c)
-              b_.check_index(c == 0 ? lo_v.v
-                                    : b_.binary(BinaryOp::IAdd, lo_v.v,
-                                                b_.constant_i32((int32_t)c)),
-                             ext[k], label);
+            for (int64_t c = 0; c < count; ++c) {
+              const ValueId chk = b_.check_index(
+                  c == 0 ? lo_v.v
+                         : b_.binary(BinaryOp::IAdd, checked_lo,
+                                     b_.constant_i32((int32_t)c)),
+                  ext[k], label);
+              if (c == 0) checked_lo = chk;
+            }
           } else {
-            b_.check_index(lo_v.v, ext[k],
-                           range_selector_label(site, false, false, assign));
-            b_.check_index(hi_v.v, ext[k],
-                           range_selector_label(site, false, true, assign));
+            checked_lo = b_.check_index(
+                lo_v.v, ext[k],
+                range_selector_label(site, false, false, assign));
+            (void)b_.check_index(
+                hi_v.v, ext[k],
+                range_selector_label(site, false, true, assign));
           }
-          ValueId term = b_.binary(BinaryOp::ISub, lo_v.v, b_.constant_i32(1));
+          ValueId term =
+              b_.binary(BinaryOp::ISub, checked_lo, b_.constant_i32(1));
           if (stride[k] != 1)
             term = b_.binary(BinaryOp::IMul, term,
                              b_.constant_i32((int32_t)stride[k]));
@@ -4232,14 +4240,16 @@ Lowerer::Selection Lowerer::select(const Val& base,
           refuse("a multi-index that is not a one-dimensional array");
         dyn_slot[k] = (int)dyn_values.size();
         const ValueId values = materialize(iv);
+        std::vector<ValueId> checked_elems;
+        checked_elems.reserve((size_t)iv.len);
         for (int64_t j = 0; j < iv.len; ++j) {
-          b_.check_index(
+          checked_elems.push_back(b_.check_index(
               b_.cast(CastOp::ToI32,
                       b_.extract(values, {b_.constant_i32((int32_t)j)})),
-              ext[k], label(k, true));
+              ext[k], label(k, true)));
           pos[k].push_back(j);
         }
-        dyn_values.push_back(values);
+        dyn_values.push_back(iv.len > 0 ? b_.concat(checked_elems) : values);
         break;
       }
       default:
@@ -4360,13 +4370,16 @@ ValueId Lowerer::slice_position_shift(const std::string& name,
   const int64_t rows = matrix.rows, cols = matrix.cols;
   // check_slice_index of position k plus `extra`, against the extent of
   // its axis, when the position is known only at run time.
+  std::vector<ValueId> checked(runtime.size());
   const auto check = [&](size_t k, int64_t extra, const char* suffix) {
     if (!runtime[k].v.valid()) return;
-    ValueId at = runtime[k].v;
+    ValueId at = extra != 0 && checked[k].valid() ? checked[k] : runtime[k].v;
     if (extra != 0)
       at = b_.binary(BinaryOp::IAdd, at, b_.constant_i32((int32_t)extra));
-    b_.check_index(at, slice_position_axis(slice, k) == 1 ? rows : cols,
-                   index_check_label(name.c_str(), suffix));
+    const ValueId res =
+        b_.check_index(at, slice_position_axis(slice, k) == 1 ? rows : cols,
+                       index_check_label(name.c_str(), suffix));
+    if (extra == 0) checked[k] = res;
   };
   switch (slice) {
     case BuiltinSlice::Col:
@@ -4392,7 +4405,8 @@ ValueId Lowerer::slice_position_shift(const std::string& name,
   ValueId shift;
   for (size_t k = 0; k < runtime.size(); ++k) {
     if (!runtime[k].v.valid()) continue;
-    ValueId term = b_.binary(BinaryOp::ISub, runtime[k].v, b_.constant_i32(1));
+    const ValueId idx_v = checked[k].valid() ? checked[k] : runtime[k].v;
+    ValueId term = b_.binary(BinaryOp::ISub, idx_v, b_.constant_i32(1));
     if (slice_position_axis(slice, k) == 2 && rows != 1)
       term = b_.binary(BinaryOp::IMul, term, b_.constant_i32((int32_t)rows));
     shift = shift.valid() ? b_.binary(BinaryOp::IAdd, shift, term) : term;
@@ -6634,14 +6648,20 @@ std::optional<Lowerer::RuntimeRange> Lowerer::runtime_range(
     refuse("a range bound must be an int");
   r.lo = materialize(lo);
   r.hi = materialize(hi);
-  // Stan checks both bounds of a non-empty range.
-  runtime_if(
+  // Stan checks both bounds of a non-empty range; chain the checked bounds
+  // out of the If so downstream ranged kernels depend on the bounds checks.
+  const std::vector<ValueId> checked = b_.if_else(
       b_.cmp(CmpOp::Le, r.lo, r.hi),
       [&] {
-        b_.check_index(r.lo, r.base.len, "vector[min_max] min indexing");
-        b_.check_index(r.hi, r.base.len, "vector[min_max] max indexing");
+        const ValueId lo_c =
+            b_.check_index(r.lo, r.base.len, "vector[min_max] min indexing");
+        const ValueId hi_c =
+            b_.check_index(r.hi, r.base.len, "vector[min_max] max indexing");
+        return std::vector<ValueId>{lo_c, hi_c};
       },
-      [] {});
+      [&] { return std::vector<ValueId>{r.lo, r.hi}; });
+  r.lo = checked[0];
+  r.hi = checked[1];
   return r;
 }
 
@@ -8014,6 +8034,7 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     layout_values(*m);
   }
   compact_pool(*m);
+  assert_module_valid(*m, IrStage::Core, "finish_program");
   p->has_target = has_op(*m, {OpKind::TargetAdd});
   // A Reject without kEffect is an unsupported-program check
   // (Builder::unsupported_check), which may throw but is not an effect.
@@ -8517,6 +8538,7 @@ void run_model_passes(Module& m, uint32_t fn, const ModelPasses& passes,
                       bool forward_only) {
   if (!passes.enabled) return;
   const auto stage = [&](const char* name) {
+    assert_function_valid(m, FuncId{fn}, IrStage::High, name);
     if (passes.after_stage) passes.after_stage(name, m, fn);
   };
   stage("lower");

@@ -504,6 +504,7 @@ enum OpFlags : uint8_t {
   kNoAdjoint = 1u << 2,
   kKeepUnread = 1u << 4,
   kCompensated = 1u << 5,
+  kRequiresCompensatedAdjoint = 1u << 6,
 };
 
 inline constexpr int64_t kFoldMinTerms = 256;
@@ -632,7 +633,7 @@ inline constexpr OpTraits kOpTraits[kOpKindCount] = {
     // Copy
     {kStageHigh | kStagePostAD | kStageCore, kTraitPure, 1, 1, 1, 1, 0},
     // CheckIndex
-    {kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow, 1, 1, 0, 0, 0},
+    {kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow, 1, 1, 1, 1, 0},
     // DotRun
     {kStageHigh | kStagePostAD | kStageCore, kTraitPure | kTraitPassesPointers,
      4, 4, 1, 1, 0},

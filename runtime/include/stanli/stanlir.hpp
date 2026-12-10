@@ -736,10 +736,11 @@ class Builder {
   // but it is not an effect: the program need not run for it alone.
   void unsupported_check(const MessageSpec& spec);
   // Throws std::out_of_range unless 1 <= i <= extent (Stan's index rule).
-  // A non-empty `label` is Stan Math's name for the indexing, such as
-  // "vector[uni] indexing", and the message is Stan's; sub holds its
-  // message index plus one.
-  void check_index(ValueId i, int64_t extent, const std::string& label = {});
+  // Returns the SSA-chained checked index (scalar Elem::I32, aliased to i's
+  // storage at layout time so it has zero runtime overhead). A non-empty
+  // `label` is Stan Math's name for the indexing, such as "vector[uni]
+  // indexing", and the message is Stan's; sub holds its message index plus one.
+  ValueId check_index(ValueId i, int64_t extent, const std::string& label = {});
 
   using ForBody = std::function<std::vector<ValueId>(
       ValueId i, const std::vector<ValueId>& carried)>;

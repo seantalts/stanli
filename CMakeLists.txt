@@ -642,6 +642,7 @@ set(STANLI_RUNTIME_SOURCES
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_passes.cpp
   runtime/src/stanlir_stage.cpp
+  runtime/src/stanlir_verify.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
@@ -663,6 +664,7 @@ set(STANLI_STANLIR_SOURCES
   runtime/src/stanlir_interp.cpp
   runtime/src/stanlir_passes.cpp
   runtime/src/stanlir_stage.cpp
+  runtime/src/stanlir_verify.cpp
   runtime/src/stanlir_lower_mir.cpp
   runtime/src/stanlir_runner.cpp
   runtime/src/stanlir_jit_runner.cpp
@@ -678,6 +680,7 @@ else()
     PROPERTIES COMPILE_OPTIONS "-Werror=switch")
   set_source_files_properties(
     runtime/src/stanlir_stage.cpp
+    runtime/src/stanlir_verify.cpp
     runtime/src/stanlir_profile.cpp
     runtime/src/stanlir_reroll.cpp
     runtime/src/stanlir_fuse_glm.cpp
@@ -1807,7 +1810,7 @@ set(STANLI_TESTS
   test_function_registry test_function_shape
   test_solve test_solve_forwards test_solve_reuse
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
-  test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_background_jit
   test_stanlir_reroll test_stanlir_profile
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
@@ -2470,7 +2473,7 @@ endforeach()
 # (ctest -L san_pr): catches UAFs, signed overflow, and races before review
 # without running the heavy Stan Math density-oracle shards or full corpus.
 set(STANLI_SAN_PR_TESTS
-  test_stanlir test_stanlir_passes test_stanlir_stage
+  test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
   test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
   test_stanli_jit test_row_kernel test_reduce_sum
@@ -2479,6 +2482,8 @@ foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY
                  LABELS san_pr)
+    set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY
+                 ENVIRONMENT "STANLI_VERIFY_IR=1")
   endif()
 endforeach()
 

@@ -344,6 +344,7 @@ pub const OP_FLAG_MAY_THROW: u8 = 1 << 1;
 pub const OP_FLAG_NO_ADJOINT: u8 = 1 << 2;
 pub const OP_FLAG_KEEP_UNREAD: u8 = 1 << 4;
 pub const OP_FLAG_COMPENSATED: u8 = 1 << 5;
+pub const OP_FLAG_REQUIRES_COMPENSATED_ADJOINT: u8 = 1 << 6;
 pub const K_COMPENSATED: u8 = OP_FLAG_COMPENSATED;
 pub const FOLD_MIN_TERMS: i64 = 256;
 pub const PLAIN_SUM_MAX: i64 = 32;

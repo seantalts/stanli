@@ -2459,12 +2459,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         let t = self.m.ty(v);
         (t.len == 1 && !covered(&self.promo.multi_vals, t.off)).then_some(t.off)
     }
-    /// Writes the double `f` to scalar `y`, together with its native
-    /// integer `s` (i64), where `f` is `s` rounded to a double and `s` lies
-    /// in `r`.
-    fn st_int(&mut self, y: u32, s: Value, f: Value, r: Range) {
-        let ym = self.vm(y);
-        self.st(ym, Ix::C(0), f);
+    /// Records native integer shadow `s` (i64) and its range `r` for scalar
+    /// `y` without rewriting `y`'s double slot.
+    fn set_shadow(&mut self, y: u32, s: Value, r: Range) {
         let Some(slot) = self.shadow_slot(y) else {
             return;
         };
@@ -2481,6 +2478,14 @@ impl<'a, 'b> Lower<'a, 'b> {
         if let Some(sc) = self.scopes.last_mut() {
             sc.marked.push(slot);
         }
+    }
+    /// Writes the double `f` to scalar `y`, together with its native
+    /// integer `s` (i64), where `f` is `s` rounded to a double and `s` lies
+    /// in `r`.
+    fn st_int(&mut self, y: u32, s: Value, f: Value, r: Range) {
+        let ym = self.vm(y);
+        self.st(ym, Ix::C(0), f);
+        self.set_shadow(y, s, r);
     }
     /// The shadow of scalar `v` and its range, where one is exact here.
     fn shadow(&mut self, v: u32) -> Option<(Value, Range)> {
@@ -4204,9 +4209,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.check(st);
             }
             op::CHECK_INDEX => {
-                need(1, 0)?;
+                need(1, 1)?;
                 let size = o.aux as i64;
-                let xm = self.vm(self.m.input(o, 0));
+                let (x, y) = (self.m.input(o, 0), self.m.output(o, 0));
+                let shadow = self.shadow(x);
+                let xm = self.vm(x);
                 let raw = self.ld(xm, Ix::C(0));
                 // !(raw >= 1 && raw <= size), NaN included.
                 let one = self.fconst(1.0);
@@ -4226,6 +4233,20 @@ impl<'a, 'b> Lower<'a, 'b> {
                     l.b.ins().jump(l.fail, &[]);
                     Ok(())
                 })?;
+                // Aliasing makes x and y share a slot in the common case (zero
+                // copy). Always propagate/tighten any exact integer shadow to
+                // [1, size].
+                if self.m.ty(x).off != self.m.ty(y).off {
+                    let ym = self.vm(y);
+                    self.st(ym, Ix::C(0), raw);
+                }
+                if let Some((s, r)) = shadow {
+                    let lo = r.0.max(1);
+                    let hi = r.1.min(size);
+                    if lo <= hi {
+                        self.set_shadow(y, s, (lo, hi));
+                    }
+                }
             }
             op::DOT_RUN => {
                 // The interpreter's dot_value on the two runs, checked as

@@ -31,6 +31,8 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir_passes.hpp>
+
+#include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_stage.hpp>
 
 #include <algorithm>
@@ -505,11 +507,18 @@ bool may_regroup(const FnInfo& I, FpMode mode, ValueId v) {
 // Constants and integer ranges
 
 const double* const_data(const Module& m, const FnInfo& I, ValueId v) {
-  const OpId d = I.def(v);
-  if (!d.valid()) return nullptr;
-  const Op op = m.op(d);
-  if (op.kind != OpKind::Const) return nullptr;
-  return m.pool.data() + op.aux;
+  for (int depth = 0; depth < 16; ++depth) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return nullptr;
+    const Op op = m.op(d);
+    if (op.kind == OpKind::Const) return m.pool.data() + op.aux;
+    if (op.kind == OpKind::CheckIndex && op.n_in == 1) {
+      v = m.in(op, 0);
+      continue;
+    }
+    return nullptr;
+  }
+  return nullptr;
 }
 
 bool const_scalar(const Module& m, const FnInfo& I, ValueId v, double* x) {
@@ -589,7 +598,8 @@ bool affine_of(const Module& m, const FnInfo& I, ValueId v, Affine* out,
     return true;
   }
   const Op op = m.op(d);
-  if (op.kind == OpKind::Copy && op.n_in == 1)
+  if ((op.kind == OpKind::Copy || op.kind == OpKind::CheckIndex) &&
+      op.n_in == 1)
     return affine_of(m, I, m.in(op, 0), out, depth + 1);
   if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::INeg) {
     Affine a;
@@ -749,6 +759,7 @@ vector<ValueId> all_reads(const Module& m, const Op& op) {
 int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
   const FnInfo I = analyze(m, fn_idx, false);
   vector<uint8_t> drop(m.num_ops(), 0);
+  Remap rm;
   int changed = 0;
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
@@ -757,6 +768,7 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
         Affine a;
         if (affine_of(m, I, m.in(op, 0), &a) && a.lo() >= 1 &&
             a.hi() <= (int64_t)op.aux) {
+          if (op.n_out == 1) rm.set(m.out(op, 0), m.in(op, 0));
           drop[oi.v] = 1;
           ++changed;
         }
@@ -877,6 +889,7 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
         break;
     }
   }
+  if (!rm.empty()) apply_remap(m, fn_idx, rm);
   const int dropped = drop_ops(m, fn_idx, drop);
   if (st) st->ops_removed += dropped;
   return changed;
@@ -1586,6 +1599,14 @@ class Licm {
         for (int j = 0; leaves && j < op.n_out; ++j)
           leaves = may_leave(m_.out(op, j));
         if (leaves && can_hoist(op, inside, barrier)) {
+          if (mode_ == FpMode::Default) {
+            for (int j = 0; j < op.n_out; ++j) {
+              if (I_.act(m_.out(op, j))) {
+                m_.or_op_flags(oi, kRequiresCompensatedAdjoint);
+                break;
+              }
+            }
+          }
           up.push_back(oi);
           for (int j = 0; j < op.n_out; ++j) inside.erase(m_.out(op, j).v);
           ++hoisted_;
@@ -2099,6 +2120,8 @@ class Cse {
         continue;
       }
       if (guarded && !adjoint_free_merge(found->second, oi)) continue;
+      if (op.flags & kRequiresCompensatedAdjoint)
+        m_.or_op_flags(found->second, kRequiresCompensatedAdjoint);
       const Op keep = m_.op(found->second);
       for (int j = 0; j < op.n_out; ++j) {
         rm_.set(m_.out(op, j), m_.out(keep, j));
@@ -2420,9 +2443,10 @@ class Cse {
         *guarded = true;
       }
     }
-    key.push_back((uint64_t)op.kind | (uint64_t)op.sub << 16 |
-                  (uint64_t)op.law << 32 |
-                  (uint64_t)(op.flags & ~kMayThrow) << 40);
+    key.push_back(
+        (uint64_t)op.kind | (uint64_t)op.sub << 16 | (uint64_t)op.law << 32 |
+        (uint64_t)(op.flags & ~(kMayThrow | kRequiresCompensatedAdjoint))
+            << 40);
     key.push_back((uint64_t)op.n_in | (uint64_t)op.n_out << 16);
     switch (op.kind) {
       case OpKind::Const: {
@@ -6515,6 +6539,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, FpMode mode, PassStats* stats) {
           ok = at && std::all_of(at->begin(), at->end(), [&](double raw) {
                  return raw >= 1.0 && raw <= (double)op.aux;
                });
+          if (ok && op.n_out == 1) known[m.out(op, 0).v] = *at;
           break;
         }
         case OpKind::Binary:
@@ -8546,28 +8571,54 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
       role == FunctionRole::Jvp)
     return st;
+  const auto check = [&](const char* pass_name) {
+    assert_function_valid(m, FuncId{fn_idx}, IrStage::High, pass_name);
+  };
+  check("run_stanlir_passes:entry");
   // FMA rounds once where CmdStan rounds twice: Fast mode only.
   const bool allow_fma = opt.fuse_fma && opt.fp_mode == FpMode::Fast;
-  if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
+  if (opt.dce) {
+    pass_dce_and_cleanup(m, fn_idx, &st);
+    check("dce_and_cleanup");
+  }
   // Before the term phases of Cse, which keep CmdStan's order for an input
   // that such a loop also reads (block_mixed).
   if (opt.target_sums && role == FunctionRole::LogProb &&
-      hoist_counted_terms(m, fn_idx, &st) && opt.dce)
-    pass_dce_and_cleanup(m, fn_idx, &st);
-  if (opt.target_sums && role == FunctionRole::LogProb)
+      hoist_counted_terms(m, fn_idx, &st)) {
+    check("hoist_counted_terms");
+    if (opt.dce) {
+      pass_dce_and_cleanup(m, fn_idx, &st);
+      check("dce_after_hoist_counted_terms");
+    }
+  }
+  if (opt.target_sums && role == FunctionRole::LogProb) {
     pass_split_target_sums(m, fn_idx, opt, &st);
+    check("split_target_sums");
+  }
   for (int round = 0; round < 3; ++round) {
     const PassStats before = st;
     if (opt.store_forward || opt.inplace_coalesce) {
       PassOptions o = opt;
       o.inplace_coalesce = false;  // counted once, at the end
       pass_forward_stores_and_inplace(m, fn_idx, o, &st);
+      check("forward_stores_and_inplace");
     }
-    if (opt.const_fold || opt.licm)
+    if (opt.const_fold || opt.licm) {
       pass_const_fold_and_licm(m, fn_idx, opt, &st);
-    if (opt.licm) collapse_idempotent_loops(m, fn_idx, &st);
-    if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
-    if (opt.cse) pass_cse(m, fn_idx, opt, &st);
+      check("const_fold_and_licm");
+    }
+    if (opt.licm) {
+      collapse_idempotent_loops(m, fn_idx, &st);
+      check("collapse_idempotent_loops");
+    }
+    if (opt.dce) {
+      pass_dce_and_cleanup(m, fn_idx, &st);
+      check("dce_round");
+    }
+    if (opt.cse) {
+      pass_cse(m, fn_idx, opt, &st);
+      check("cse");
+    }
     if (std::memcmp(&before, &st, sizeof st) == 0) break;
   }
   // CSE can make TargetAdds of one value out of TargetAdds of different
@@ -8575,32 +8626,59 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   if (opt.target_sums && role == FunctionRole::LogProb) {
     const PassStats before = st;
     pass_split_target_sums(m, fn_idx, opt, &st);
+    check("split_target_sums_post_cse");
     // Default mode only scales terms, which leaves nothing dead when it
     // scales none.
     if (opt.dce && (opt.fp_mode == FpMode::Fast ||
-                    st.target_terms_scaled != before.target_terms_scaled))
+                    st.target_terms_scaled != before.target_terms_scaled)) {
       pass_dce_and_cleanup(m, fn_idx, &st);
+      check("dce_post_split_target_sums");
+    }
   }
   // After the rounds, so that LICM has moved loop-invariant conditions out
   // of their loops. CSE then merges what the copies compute alike.
-  if (opt.unswitch && pass_unswitch_loops(m, fn_idx, opt, &st) && opt.cse) {
-    pass_cse(m, fn_idx, opt, &st);
-    if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
+  if (opt.unswitch && pass_unswitch_loops(m, fn_idx, opt, &st)) {
+    check("unswitch_loops");
+    if (opt.cse) {
+      pass_cse(m, fn_idx, opt, &st);
+      check("cse_post_unswitch");
+      if (opt.dce) {
+        pass_dce_and_cleanup(m, fn_idx, &st);
+        check("dce_post_unswitch");
+      }
+    }
   }
   // After CSE, which would merge the Selects of equal values and so make
   // density calls share an operand that reroll_add_chains needs distinct.
   st.branches_folded += ifs_to_selects(m, fn_idx);
-  if (opt.gp_cov_fusion) pass_fuse_gp_diagonal_updates(m, fn_idx, &st);
-  if (opt.eigen_share) pass_eigen_share(m, fn_idx, &st);
-  if (opt.vectorize_for_interp)
+  check("ifs_to_selects");
+  if (opt.gp_cov_fusion) {
+    pass_fuse_gp_diagonal_updates(m, fn_idx, &st);
+    check("fuse_gp_diagonal_updates");
+  }
+  if (opt.eigen_share) {
+    pass_eigen_share(m, fn_idx, &st);
+    check("eigen_share");
+  }
+  if (opt.vectorize_for_interp) {
     vectorize_for_interp(m, fn_idx, opt.fp_mode, &st);
+    check("vectorize_for_interp");
+  }
   pass_fuse_fma(m, fn_idx, allow_fma, &st);
-  if (opt.dense_blas) pass_dense_blas(m, fn_idx, &st);
-  if (opt.dce) pass_dce_and_cleanup(m, fn_idx, &st);
+  check("fuse_fma");
+  if (opt.dense_blas) {
+    pass_dense_blas(m, fn_idx, &st);
+    check("dense_blas");
+  }
+  if (opt.dce) {
+    pass_dce_and_cleanup(m, fn_idx, &st);
+    check("dce_final");
+  }
   if (opt.inplace_coalesce) {
     PassOptions o = opt;
     o.store_forward = false;
     pass_forward_stores_and_inplace(m, fn_idx, o, &st);
+    check("inplace_coalesce_final");
   }
   return st;
 }

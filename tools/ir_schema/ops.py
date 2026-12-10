@@ -89,7 +89,7 @@ OPS: Tuple[OpDef, ...] = (
     OpDef(36, "AdjZero", "ADJ_ZERO", POST_AD_STAGES, ("WritesAdj", "SideEffect"), 1, 5, 0, 0),
     OpDef(37, "AdjRead", "ADJ_READ", POST_AD_STAGES, (), 1, 5, 1, 1),
     OpDef(38, "Copy", "COPY", ALL_STAGES, ("Pure",), 1, 1, 1, 1),
-    OpDef(39, "CheckIndex", "CHECK_INDEX", ALL_STAGES, ("MayThrow",), 1, 1, 0, 0),
+    OpDef(39, "CheckIndex", "CHECK_INDEX", ALL_STAGES, ("MayThrow",), 1, 1, 1, 1),
     OpDef(40, "DotRun", "DOT_RUN", ALL_STAGES, ("Pure", "PassesPointers"), 4, 4, 1, 1),
 )
 
@@ -298,6 +298,7 @@ OP_FLAGS: Tuple[Tuple[str, str, int], ...] = (
     ("kNoAdjoint", "NO_ADJOINT", 1 << 2),
     ("kKeepUnread", "KEEP_UNREAD", 1 << 4),
     ("kCompensated", "COMPENSATED", 1 << 5),
+    ("kRequiresCompensatedAdjoint", "REQUIRES_COMPENSATED_ADJOINT", 1 << 6),
 )
 
 # Shared numeric thresholds & ABI flags verified against stanli_jit.h / optable.hpp / kernel_types.hpp.

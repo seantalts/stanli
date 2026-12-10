@@ -1,0 +1,1205 @@
+// MLIR-style inter-pass IR verifier for StanLIR modules.
+#include <stanli/stanlir_verify.hpp>
+
+#include <stanli/message_sink.hpp>
+
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace stanli {
+namespace ir {
+
+namespace {
+
+StageMask stage_mask_of(IrStage stage) {
+  switch (stage) {
+    case IrStage::High:
+      return kStageHigh;
+    case IrStage::PostAD:
+      return kStagePostAD;
+    case IrStage::Core:
+      return kStageCore;
+  }
+  return kStageHigh;
+}
+
+bool env_truthy(const char* v) {
+  if (!v || !*v) return false;
+  if (std::strcmp(v, "1") == 0) return true;
+  std::string s;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(v); *p;
+       ++p)
+    s.push_back(static_cast<char>(std::tolower(*p)));
+  return s == "true" || s == "yes" || s == "on";
+}
+
+bool env_falsy(const char* v) {
+  if (!v || !*v) return false;
+  if (std::strcmp(v, "0") == 0) return true;
+  std::string s;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(v); *p;
+       ++p)
+    s.push_back(static_cast<char>(std::tolower(*p)));
+  return s == "false" || s == "no" || s == "off";
+}
+
+bool is_backward_kernel_call(uint16_t sub) {
+  const KernelCall call = static_cast<KernelCall>(sub);
+  return call == KernelCall::BackwardPop || call == KernelCall::BackwardRead ||
+         call == KernelCall::DensityBackwardPop ||
+         call == KernelCall::DensityBackwardRead;
+}
+
+bool types_compatible(const Type& a, const Type& b) {
+  return a.elem == b.elem && a.size() == b.size();
+}
+
+struct Verifier {
+  const Module& m;
+  IrStage stage;
+  VerifyError* err;
+  const char* context;
+  std::vector<uint8_t> non_bwd_defs;
+  bool non_bwd_defs_built = false;
+
+  bool fail(std::string msg, FuncId fn = {}, RegionId reg = {}, OpId op = {}) {
+    if (err) {
+      if (context && *context) {
+        err->message = std::string(context) + ": " + std::move(msg);
+      } else {
+        err->message = std::move(msg);
+      }
+      err->func = fn;
+      err->region = reg;
+      err->op = op;
+    }
+    return false;
+  }
+
+  bool check_type(ValueId v, FuncId fn, RegionId reg, OpId op) {
+    if (!v.valid() || v.v >= m.types.size())
+      return fail("ValueId " + std::to_string(v.v) + " out of range (types=" +
+                      std::to_string(m.types.size()) + ")",
+                  fn, reg, op);
+    const Type& t = m.types[v.v];
+    if (t.rank > 4)
+      return fail("ValueId " + std::to_string(v.v) + " has invalid rank " +
+                      std::to_string(t.rank),
+                  fn, reg, op);
+    for (int k = 0; k < t.rank; ++k) {
+      if (t.dims[static_cast<size_t>(k)] < 0)
+        return fail("ValueId " + std::to_string(v.v) + " has negative dim " +
+                        std::to_string(t.dims[static_cast<size_t>(k)]),
+                    fn, reg, op);
+    }
+    return true;
+  }
+
+  // Collects all ValueIds defined by non-Bwd functions in `m` so Bwd
+  // verification can distinguish valid Fwd/plain primal references from
+  // undefined ValueIds.
+  void build_non_bwd_defs() {
+    if (non_bwd_defs_built) return;
+    non_bwd_defs_built = true;
+    non_bwd_defs.assign(m.types.size(), 0);
+    std::vector<uint8_t> seen_reg(m.regions.size(), 0);
+    std::vector<RegionId> stack;
+    for (const Function& f : m.functions) {
+      if (f.role == FunctionRole::Bwd) continue;
+      for (ValueId p : f.params)
+        if (p.valid() && p.v < non_bwd_defs.size()) non_bwd_defs[p.v] = 1;
+      if (f.body.valid() && f.body.v < m.regions.size()) stack.push_back(f.body);
+      while (!stack.empty()) {
+        const RegionId r = stack.back();
+        stack.pop_back();
+        if (seen_reg[r.v]) continue;
+        seen_reg[r.v] = 1;
+        const Region& reg = m.regions[r.v];
+        for (ValueId a : reg.args)
+          if (a.valid() && a.v < non_bwd_defs.size()) non_bwd_defs[a.v] = 1;
+        for (OpId oi : reg.ops) {
+          if (!oi.valid() || oi.v >= m.num_ops()) continue;
+          const Op op = m.op(oi);
+          if (static_cast<size_t>(op.first_out) + op.n_out <=
+              m.operands.size()) {
+            for (int k = 0; k < op.n_out; ++k) {
+              const ValueId y = m.out(op, k);
+              if (y.valid() && y.v < non_bwd_defs.size()) non_bwd_defs[y.v] = 1;
+            }
+          }
+          if (op.n_regions > 0 &&
+              static_cast<size_t>(op.first_region) + op.n_regions <=
+                  m.regions.size()) {
+            for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+          }
+        }
+      }
+    }
+  }
+
+  bool has_adj_cell(const Function& f, ValueId v) const {
+    return v.valid() && v.v < f.val_to_adj_cell.size() &&
+           f.val_to_adj_cell[v.v] != kNone &&
+           f.val_to_adj_cell[v.v] < f.n_adj_cells;
+  }
+
+  bool has_comp_cell(const Function& f, ValueId v) const {
+    if (!has_adj_cell(f, v)) return false;
+    const uint32_t cell = f.val_to_adj_cell[v.v];
+    return cell < f.comp_cell.size() && f.comp_cell[cell] != kNone &&
+           f.comp_cell[cell] < f.n_adj_cells;
+  }
+
+  // First pass for a Bwd function: collect every ValueId defined inside Bwd
+  // while checking region bounds and single-definition within Bwd.
+  bool collect_bwd_defs(FuncId fn_id, RegionId r,
+                        std::vector<uint8_t>& visited_reg,
+                        std::vector<uint8_t>& bwd_defs) {
+    if (!r.valid() || r.v >= m.regions.size())
+      return fail("RegionId " + std::to_string(r.v) + " out of range", fn_id,
+                  r);
+    if (visited_reg[r.v])
+      return fail("region " + std::to_string(r.v) +
+                      " visited more than once in function",
+                  fn_id, r);
+    visited_reg[r.v] = 1;
+    const Region& reg = m.regions[r.v];
+    for (ValueId a : reg.args) {
+      if (!check_type(a, fn_id, r, {})) return false;
+      if (bwd_defs[a.v])
+        return fail("SSA violation: ValueId " + std::to_string(a.v) +
+                        " defined more than once",
+                    fn_id, r);
+      bwd_defs[a.v] = 1;
+    }
+    for (OpId oi : reg.ops) {
+      if (!oi.valid() || oi.v >= m.num_ops())
+        return fail("OpId " + std::to_string(oi.v) + " out of range (ops=" +
+                        std::to_string(m.num_ops()) + ")",
+                    fn_id, r, oi);
+      const Op op = m.op(oi);
+      if (static_cast<size_t>(op.first_out) + op.n_out > m.operands.size())
+        return fail("op output slice out of operands bounds", fn_id, r, oi);
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId y = m.out(op, k);
+        if (!check_type(y, fn_id, r, oi)) return false;
+        if (bwd_defs[y.v])
+          return fail("SSA violation: ValueId " + std::to_string(y.v) +
+                          " defined more than once",
+                      fn_id, r, oi);
+        bwd_defs[y.v] = 1;
+      }
+      if (op.n_regions > 0) {
+        if (static_cast<size_t>(op.first_region) + op.n_regions >
+            m.regions.size())
+          return fail("op region slice out of regions bounds", fn_id, r, oi);
+        for (int k = 0; k < op.n_regions; ++k) {
+          if (!collect_bwd_defs(fn_id, op.region_id(k), visited_reg, bwd_defs))
+            return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool verify_yield_types(FuncId fn_id, RegionId reg, OpId op_id,
+                          const char* what, ValueId a, ValueId b) {
+    if (!types_compatible(m.types[a.v], m.types[b.v]))
+      return fail(std::string(what) + " type mismatch (ValueId " +
+                      std::to_string(a.v) + " vs " + std::to_string(b.v) + ")",
+                  fn_id, reg, op_id);
+    return true;
+  }
+
+  bool verify_region(FuncId fn_id, const Function& f, RegionId r, bool is_body,
+                     std::vector<uint8_t>& visited_reg,
+                     std::vector<uint8_t>& defined,
+                     std::vector<uint8_t>& in_scope,
+                     const std::vector<uint8_t>* bwd_defs) {
+    if (!r.valid() || r.v >= m.regions.size())
+      return fail("RegionId " + std::to_string(r.v) + " out of range", fn_id,
+                  r);
+    if (visited_reg[r.v])
+      return fail("region " + std::to_string(r.v) +
+                      " visited more than once in function",
+                  fn_id, r);
+    visited_reg[r.v] = 1;
+
+    const bool is_bwd = (f.role == FunctionRole::Bwd);
+    const Region& reg = m.regions[r.v];
+    std::vector<ValueId> scope_vals;
+    scope_vals.reserve(reg.args.size() + reg.ops.size());
+
+    auto pop_scope = [&]() {
+      for (ValueId v : scope_vals) in_scope[v.v] = 0;
+    };
+
+    for (ValueId a : reg.args) {
+      if (!check_type(a, fn_id, r, {})) {
+        pop_scope();
+        return false;
+      }
+      if (!is_bwd && defined[a.v]) {
+        pop_scope();
+        return fail("SSA violation: region arg ValueId " + std::to_string(a.v) +
+                        " defined more than once",
+                    fn_id, r);
+      }
+      defined[a.v] = 1;
+      in_scope[a.v] = 1;
+      scope_vals.push_back(a);
+    }
+
+    const StageMask sm = stage_mask_of(stage);
+    for (size_t pos = 0; pos < reg.ops.size(); ++pos) {
+      const OpId oi = reg.ops[pos];
+      if (!oi.valid() || oi.v >= m.num_ops()) {
+        pop_scope();
+        return fail("OpId " + std::to_string(oi.v) + " out of range (ops=" +
+                        std::to_string(m.num_ops()) + ")",
+                    fn_id, r, oi);
+      }
+      const Op op = m.op(oi);
+      if (static_cast<size_t>(op.kind) >= kOpKindCount) {
+        pop_scope();
+        return fail("invalid OpKind " +
+                        std::to_string(static_cast<uint16_t>(op.kind)),
+                    fn_id, r, oi);
+      }
+      if (static_cast<size_t>(op.first_in) + op.n_in > m.operands.size()) {
+        pop_scope();
+        return fail("op input slice out of operands bounds", fn_id, r, oi);
+      }
+      if (static_cast<size_t>(op.first_out) + op.n_out > m.operands.size()) {
+        pop_scope();
+        return fail("op output slice out of operands bounds", fn_id, r, oi);
+      }
+      if (op.n_regions > 0 &&
+          static_cast<size_t>(op.first_region) + op.n_regions >
+              m.regions.size()) {
+        pop_scope();
+        return fail("op region slice out of regions bounds", fn_id, r, oi);
+      }
+
+      // Op table stage & arity conformance.
+      if (!op_legal_in(op.kind, sm)) {
+        pop_scope();
+        return fail(std::string("op ") + op_kind_name(op.kind) +
+                        " is illegal in stage " + ir_stage_name(stage),
+                    fn_id, r, oi);
+      }
+      const OpTraits& tr = op_traits(op.kind);
+      if (static_cast<int>(op.n_in) < tr.min_in ||
+          (tr.max_in >= 0 && static_cast<int>(op.n_in) > tr.max_in)) {
+        pop_scope();
+        return fail(std::string("op ") + op_kind_name(op.kind) + " has n_in=" +
+                        std::to_string(op.n_in) + " outside [" +
+                        std::to_string(tr.min_in) + ", " +
+                        std::to_string(tr.max_in) + "]",
+                    fn_id, r, oi);
+      }
+      if (static_cast<int>(op.n_out) < tr.min_out ||
+          (tr.max_out >= 0 && static_cast<int>(op.n_out) > tr.max_out)) {
+        pop_scope();
+        return fail(std::string("op ") + op_kind_name(op.kind) + " has n_out=" +
+                        std::to_string(op.n_out) + " outside [" +
+                        std::to_string(tr.min_out) + ", " +
+                        std::to_string(tr.max_out) + "]",
+                    fn_id, r, oi);
+      }
+      if (static_cast<int>(op.n_regions) != tr.regions) {
+        pop_scope();
+        return fail(std::string("op ") + op_kind_name(op.kind) +
+                        " has n_regions=" + std::to_string(op.n_regions) +
+                        ", expected " + std::to_string(tr.regions),
+                    fn_id, r, oi);
+      }
+
+      // Check all input ValueIds and SSA lexical dominance.
+      for (int k = 0; k < op.n_in; ++k) {
+        const ValueId v = m.in(op, k);
+        if (!check_type(v, fn_id, r, oi)) {
+          pop_scope();
+          return false;
+        }
+        if (is_bwd) {
+          if ((*bwd_defs)[v.v]) {
+            if (!in_scope[v.v]) {
+              pop_scope();
+              return fail("SSA dominance violation in Bwd: ValueId " +
+                              std::to_string(v.v) + " used out of scope",
+                          fn_id, r, oi);
+            }
+          } else if (!non_bwd_defs[v.v] && !has_adj_cell(f, v)) {
+            pop_scope();
+            return fail("undefined ValueId " + std::to_string(v.v) +
+                            " referenced in Bwd",
+                        fn_id, r, oi);
+          }
+        } else {
+          if (!in_scope[v.v]) {
+            pop_scope();
+            return fail("SSA dominance violation: ValueId " +
+                            std::to_string(v.v) + " used before definition or "
+                            "out of lexical scope",
+                        fn_id, r, oi);
+          }
+        }
+      }
+
+      // Check all output ValueId bounds & types before op-specific rules.
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId y = m.out(op, k);
+        if (!check_type(y, fn_id, r, oi)) {
+          pop_scope();
+          return false;
+        }
+      }
+
+      // Op-specific invariants (exhaustive switch for -Werror=switch-enum).
+      const bool compensated = (op.flags & kCompensated) != 0;
+      switch (op.kind) {
+        case OpKind::Const: {
+          if (compensated) {
+            pop_scope();
+            return fail("Const cannot carry kCompensated", fn_id, r, oi);
+          }
+          const ValueId y = m.out(op, 0);
+          const Type& t = m.types[y.v];
+          const int64_t sz = t.size();
+          if (sz < 0 || static_cast<size_t>(op.aux) + static_cast<size_t>(sz) >
+                            m.pool.size()) {
+            pop_scope();
+            return fail("Const pool range [" + std::to_string(op.aux) + ", " +
+                            std::to_string(static_cast<size_t>(op.aux) +
+                                           static_cast<size_t>(sz)) +
+                            ") out of pool bounds (" +
+                            std::to_string(m.pool.size()) + ")",
+                        fn_id, r, oi);
+          }
+          if (t.elem == Elem::I32) {
+            for (int64_t k = 0; k < sz; ++k) {
+              const double x = m.pool[op.aux + static_cast<size_t>(k)];
+              if (!narrow<int32_t>(x).has_value()) {
+                pop_scope();
+                return fail("I32 Const element " + std::to_string(k) +
+                                " is not a finite int32 value (" +
+                                std::to_string(x) + ")",
+                            fn_id, r, oi);
+              }
+            }
+          } else if (t.elem == Elem::I1) {
+            for (int64_t k = 0; k < sz; ++k) {
+              const double x = m.pool[op.aux + static_cast<size_t>(k)];
+              if (!(x == 0.0 || x == 1.0)) {
+                pop_scope();
+                return fail("I1 Const element " + std::to_string(k) +
+                                " is not 0.0 or 1.0 (" + std::to_string(x) +
+                                ")",
+                            fn_id, r, oi);
+              }
+            }
+          }
+          break;
+        }
+        case OpKind::Unary:
+          if (compensated) {
+            pop_scope();
+            return fail("Unary cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.sub >= static_cast<uint16_t>(UnaryOp::Count_)) {
+            pop_scope();
+            return fail("invalid UnaryOp sub " + std::to_string(op.sub), fn_id,
+                        r, oi);
+          }
+          break;
+        case OpKind::Binary:
+          if (compensated) {
+            pop_scope();
+            return fail("Binary cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.sub >= static_cast<uint16_t>(BinaryOp::Count_)) {
+            pop_scope();
+            return fail("invalid BinaryOp sub " + std::to_string(op.sub), fn_id,
+                        r, oi);
+          }
+          break;
+        case OpKind::Ternary:
+          if (compensated) {
+            pop_scope();
+            return fail("Ternary cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.sub >= static_cast<uint16_t>(TernaryOp::Count_)) {
+            pop_scope();
+            return fail("invalid TernaryOp sub " + std::to_string(op.sub),
+                        fn_id, r, oi);
+          }
+          break;
+        case OpKind::Cmp:
+          if (compensated) {
+            pop_scope();
+            return fail("Cmp cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.sub >= static_cast<uint16_t>(CmpOp::Count_)) {
+            pop_scope();
+            return fail("invalid CmpOp sub " + std::to_string(op.sub), fn_id, r,
+                        oi);
+          }
+          break;
+        case OpKind::Reduce:
+          if (compensated) {
+            pop_scope();
+            return fail("Reduce cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.sub >= static_cast<uint16_t>(ReduceOp::Count_)) {
+            pop_scope();
+            return fail("invalid ReduceOp sub " + std::to_string(op.sub), fn_id,
+                        r, oi);
+          }
+          break;
+        case OpKind::Cast:
+          if (compensated) {
+            pop_scope();
+            return fail("Cast cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.sub >= static_cast<uint16_t>(CastOp::Count_)) {
+            pop_scope();
+            return fail("invalid CastOp sub " + std::to_string(op.sub), fn_id,
+                        r, oi);
+          }
+          break;
+        case OpKind::CallKernel: {
+          if (op.aux >= m.sites.size()) {
+            pop_scope();
+            return fail("CallKernel SiteId " + std::to_string(op.aux) +
+                            " out of bounds (sites=" +
+                            std::to_string(m.sites.size()) + ")",
+                        fn_id, r, oi);
+          }
+          if (op.sub >= kKernelCallCount) {
+            pop_scope();
+            return fail("invalid KernelCall sub " + std::to_string(op.sub),
+                        fn_id, r, oi);
+          }
+          const KernelCall call = static_cast<KernelCall>(op.sub);
+          if (stage == IrStage::High && call != KernelCall::Forward) {
+            pop_scope();
+            return fail("non-Forward CallKernel is illegal in stage High",
+                        fn_id, r, oi);
+          }
+          if (f.multi_sweep && (call == KernelCall::BackwardPop ||
+                                call == KernelCall::DensityBackwardPop)) {
+            pop_scope();
+            return fail("multi_sweep function cannot use popping CallKernel",
+                        fn_id, r, oi);
+          }
+          if (compensated) {
+            if (!is_backward_kernel_call(op.sub)) {
+              pop_scope();
+              return fail("only backward CallKernel may carry kCompensated",
+                          fn_id, r, oi);
+            }
+            const int n_fwd_in = static_cast<int>(op.law);
+            if (n_fwd_in > static_cast<int>(op.n_in)) {
+              pop_scope();
+              return fail("backward CallKernel law exceeds n_in", fn_id, r, oi);
+            }
+            bool any_comp = false;
+            for (int k = 0; k < n_fwd_in; ++k) {
+              if (has_comp_cell(f, m.in(op, k))) any_comp = true;
+            }
+            if (!any_comp) {
+              pop_scope();
+              return fail("kCompensated backward CallKernel has no target "
+                          "with valid comp_cell",
+                          fn_id, r, oi);
+            }
+          }
+          break;
+        }
+        case OpKind::Rng:
+          if (compensated) {
+            pop_scope();
+            return fail("Rng cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.aux >= m.sites.size()) {
+            pop_scope();
+            return fail("Rng SiteId " + std::to_string(op.aux) +
+                            " out of bounds (sites=" +
+                            std::to_string(m.sites.size()) + ")",
+                        fn_id, r, oi);
+          }
+          if (op.sub >= kKernelCallCount) {
+            pop_scope();
+            return fail("invalid Rng KernelCall sub " + std::to_string(op.sub),
+                        fn_id, r, oi);
+          }
+          break;
+        case OpKind::Reject:
+        case OpKind::FatalError:
+        case OpKind::Print:
+          if (compensated) {
+            pop_scope();
+            return fail("message op cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.aux >= m.messages.size()) {
+            pop_scope();
+            return fail(std::string(op_kind_name(op.kind)) + " message index " +
+                            std::to_string(op.aux) +
+                            " out of bounds (messages=" +
+                            std::to_string(m.messages.size()) + ")",
+                        fn_id, r, oi);
+          }
+          break;
+        case OpKind::CheckIndex: {
+          if (compensated) {
+            pop_scope();
+            return fail("CheckIndex cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.sub != 0 && static_cast<size_t>(op.sub - 1) >= m.messages.size()) {
+            pop_scope();
+            return fail("CheckIndex message index " +
+                            std::to_string(op.sub - 1) +
+                            " out of bounds (messages=" +
+                            std::to_string(m.messages.size()) + ")",
+                        fn_id, r, oi);
+          }
+          if (m.types[m.in(op, 0).v].size() != 1) {
+            pop_scope();
+            return fail("CheckIndex input must be scalar", fn_id, r, oi);
+          }
+          const Type& out_t = m.types[m.out(op, 0).v];
+          if (out_t.size() != 1 || out_t.elem != Elem::I32) {
+            pop_scope();
+            return fail("CheckIndex output must be scalar I32", fn_id, r, oi);
+          }
+          break;
+        }
+        case OpKind::Yield:
+          if (compensated) {
+            pop_scope();
+            return fail("Yield cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (is_body) {
+            pop_scope();
+            return fail("Yield is not allowed in function body region", fn_id,
+                        r, oi);
+          }
+          if (pos + 1 != reg.ops.size()) {
+            pop_scope();
+            return fail("Yield must be the last op in its region", fn_id, r,
+                        oi);
+          }
+          break;
+        case OpKind::For: {
+          if (compensated) {
+            pop_scope();
+            return fail("For cannot carry kCompensated", fn_id, r, oi);
+          }
+          const RegionId r0 = op.region_id(0);
+          if (!verify_region(fn_id, f, r0, false, visited_reg, defined,
+                             in_scope, bwd_defs)) {
+            pop_scope();
+            return false;
+          }
+          const Region& body = m.regions[r0.v];
+          if (body.ops.empty() || m.op(body.ops.back()).kind != OpKind::Yield) {
+            pop_scope();
+            return fail("For body region must end with Yield", fn_id, r0, oi);
+          }
+          const Op y = m.op(body.ops.back());
+          if ((op.law & kForReverse) != 0) {
+            if (stage == IrStage::High) {
+              pop_scope();
+              return fail("kForReverse For is illegal in stage High", fn_id, r,
+                          oi);
+            }
+            if (op.n_in != 1 || op.n_out != 0) {
+              pop_scope();
+              return fail("kForReverse For must have n_in=1, n_out=0", fn_id, r,
+                          oi);
+            }
+            if (!body.args.empty()) {
+              pop_scope();
+              return fail("kForReverse For body must have 0 args", fn_id, r0,
+                          oi);
+            }
+            if (y.n_in != 0) {
+              pop_scope();
+              return fail("kForReverse For Yield must have 0 operands", fn_id,
+                          r0, body.ops.back());
+            }
+            if ((op.law & kForBlock) != 0 && op.aux != 0 &&
+                op.aux - 1 >= m.regions.size()) {
+              pop_scope();
+              return fail("kForReverse kForBlock forward body RegionId out of "
+                          "range",
+                          fn_id, r, oi);
+            }
+          } else {
+            if (op.n_in < 2) {
+              pop_scope();
+              return fail("forward For must have n_in >= 2 (lo, hi)", fn_id, r,
+                          oi);
+            }
+            const int n_carry = static_cast<int>(op.n_in) - 2;
+            if (static_cast<int>(op.n_out) != n_carry) {
+              pop_scope();
+              return fail("For n_out (" + std::to_string(op.n_out) +
+                              ") must equal n_in - 2 (" +
+                              std::to_string(n_carry) + ")",
+                          fn_id, r, oi);
+            }
+            if (body.args.size() != static_cast<size_t>(1 + n_carry)) {
+              pop_scope();
+              return fail("For body arg count (" +
+                              std::to_string(body.args.size()) +
+                              ") must equal 1 + n_carry (" +
+                              std::to_string(1 + n_carry) + ")",
+                          fn_id, r0, oi);
+            }
+            if (m.types[body.args[0].v].elem != Elem::I32 ||
+                m.types[body.args[0].v].size() != 1) {
+              pop_scope();
+              return fail("For induction variable must be scalar I32", fn_id,
+                          r0, oi);
+            }
+            if (static_cast<int>(y.n_in) != n_carry) {
+              pop_scope();
+              return fail("For Yield arity (" + std::to_string(y.n_in) +
+                              ") must equal n_carry (" +
+                              std::to_string(n_carry) + ")",
+                          fn_id, r0, body.ops.back());
+            }
+            for (int k = 0; k < n_carry; ++k) {
+              const ValueId init_v = m.in(op, 2 + k);
+              const ValueId arg_v = body.args[static_cast<size_t>(1 + k)];
+              const ValueId yld_v = m.in(y, k);
+              const ValueId out_v = m.out(op, k);
+              if (!verify_yield_types(fn_id, r0, oi, "For init/arg", init_v,
+                                      arg_v) ||
+                  !verify_yield_types(fn_id, r0, body.ops.back(),
+                                      "For yield/out", yld_v, out_v) ||
+                  !verify_yield_types(fn_id, r, oi, "For init/out", init_v,
+                                      out_v)) {
+                pop_scope();
+                return false;
+              }
+            }
+          }
+          break;
+        }
+        case OpKind::While: {
+          if (compensated) {
+            pop_scope();
+            return fail("While cannot carry kCompensated", fn_id, r, oi);
+          }
+          const RegionId rb_id = op.region_id(0);
+          const RegionId ra_id = op.region_id(1);
+          if (!verify_region(fn_id, f, rb_id, false, visited_reg, defined,
+                             in_scope, bwd_defs) ||
+              !verify_region(fn_id, f, ra_id, false, visited_reg, defined,
+                             in_scope, bwd_defs)) {
+            pop_scope();
+            return false;
+          }
+          const Region& rb = m.regions[rb_id.v];
+          const Region& ra = m.regions[ra_id.v];
+          if (rb.ops.empty() || m.op(rb.ops.back()).kind != OpKind::Yield) {
+            pop_scope();
+            return fail("While before region must end with Yield", fn_id, rb_id,
+                        oi);
+          }
+          if (ra.ops.empty() || m.op(ra.ops.back()).kind != OpKind::Yield) {
+            pop_scope();
+            return fail("While after region must end with Yield", fn_id, ra_id,
+                        oi);
+          }
+          const Op yb = m.op(rb.ops.back());
+          const Op ya = m.op(ra.ops.back());
+          if (rb.args.size() != op.n_in) {
+            pop_scope();
+            return fail("While before region arg count mismatch", fn_id, rb_id,
+                        oi);
+          }
+          if (yb.n_in != static_cast<uint16_t>(1 + op.n_out)) {
+            pop_scope();
+            return fail("While before Yield arity mismatch", fn_id, rb_id,
+                        rb.ops.back());
+          }
+          if (m.types[m.in(yb, 0).v].size() != 1) {
+            pop_scope();
+            return fail("While condition must be scalar", fn_id, rb_id,
+                        rb.ops.back());
+          }
+          if (ra.args.size() != op.n_out) {
+            pop_scope();
+            return fail("While after region arg count mismatch", fn_id, ra_id,
+                        oi);
+          }
+          if (ya.n_in != op.n_in) {
+            pop_scope();
+            return fail("While after Yield arity mismatch", fn_id, ra_id,
+                        ra.ops.back());
+          }
+          for (int k = 0; k < op.n_in; ++k) {
+            if (!verify_yield_types(fn_id, rb_id, oi, "While init/before-arg",
+                                    m.in(op, k),
+                                    rb.args[static_cast<size_t>(k)]) ||
+                !verify_yield_types(fn_id, ra_id, ra.ops.back(),
+                                    "While after-yield/before-arg",
+                                    m.in(ya, k),
+                                    rb.args[static_cast<size_t>(k)])) {
+              pop_scope();
+              return false;
+            }
+          }
+          for (int j = 0; j < op.n_out; ++j) {
+            if (!verify_yield_types(fn_id, rb_id, rb.ops.back(),
+                                    "While before-yield/out", m.in(yb, 1 + j),
+                                    m.out(op, j)) ||
+                !verify_yield_types(fn_id, ra_id, oi, "While after-arg/out",
+                                    ra.args[static_cast<size_t>(j)],
+                                    m.out(op, j))) {
+              pop_scope();
+              return false;
+            }
+          }
+          break;
+        }
+        case OpKind::If: {
+          if (compensated) {
+            pop_scope();
+            return fail("If cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (m.types[m.in(op, 0).v].size() != 1) {
+            pop_scope();
+            return fail("If condition must be scalar", fn_id, r, oi);
+          }
+          for (int br = 0; br < 2; ++br) {
+            const RegionId br_id = op.region_id(br);
+            if (!verify_region(fn_id, f, br_id, false, visited_reg, defined,
+                               in_scope, bwd_defs)) {
+              pop_scope();
+              return false;
+            }
+            const Region& br_reg = m.regions[br_id.v];
+            if (!br_reg.args.empty()) {
+              pop_scope();
+              return fail("If branch region must have 0 args", fn_id, br_id,
+                          oi);
+            }
+            if (br_reg.ops.empty() ||
+                m.op(br_reg.ops.back()).kind != OpKind::Yield) {
+              pop_scope();
+              return fail("If branch region must end with Yield", fn_id, br_id,
+                          oi);
+            }
+            const Op y = m.op(br_reg.ops.back());
+            if (y.n_in != op.n_out) {
+              pop_scope();
+              return fail("If branch Yield arity (" + std::to_string(y.n_in) +
+                              ") must equal If n_out (" +
+                              std::to_string(op.n_out) + ")",
+                          fn_id, br_id, br_reg.ops.back());
+            }
+            for (int k = 0; k < op.n_out; ++k) {
+              if (!verify_yield_types(fn_id, br_id, br_reg.ops.back(),
+                                      "If branch yield/out", m.in(y, k),
+                                      m.out(op, k))) {
+                pop_scope();
+                return false;
+              }
+            }
+          }
+          break;
+        }
+        case OpKind::TapePopF64:
+        case OpKind::TapePopBit:
+        case OpKind::TapePopTrip:
+          if (compensated) {
+            pop_scope();
+            return fail("TapePop op cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (f.multi_sweep) {
+            pop_scope();
+            return fail(std::string("multi_sweep function cannot use ") +
+                            op_kind_name(op.kind) + " (must use TapeRead*)",
+                        fn_id, r, oi);
+          }
+          break;
+        case OpKind::AdjZero:
+        case OpKind::AdjRead:
+          if (compensated) {
+            pop_scope();
+            return fail(std::string(op_kind_name(op.kind)) +
+                            " cannot carry kCompensated",
+                        fn_id, r, oi);
+          }
+          if (!has_adj_cell(f, m.in(op, 0))) {
+            pop_scope();
+            return fail(std::string(op_kind_name(op.kind)) +
+                            " operand 0 has no valid adjoint cell",
+                        fn_id, r, oi);
+          }
+          break;
+        case OpKind::AdjAccum: {
+          if (op.sub >= static_cast<uint16_t>(AdjMode::Count_)) {
+            pop_scope();
+            return fail("invalid AdjMode sub " + std::to_string(op.sub), fn_id,
+                        r, oi);
+          }
+          bool any_comp = false;
+          for (int k = 0; k < op.n_in; ++k) {
+            if (!adj_writes(op, k)) continue;
+            const ValueId target = m.in(op, k);
+            if (!has_adj_cell(f, target)) {
+              pop_scope();
+              return fail("AdjAccum written operand " + std::to_string(k) +
+                              " has no valid adjoint cell",
+                          fn_id, r, oi);
+            }
+            if (has_comp_cell(f, target)) any_comp = true;
+          }
+          if (compensated && !any_comp) {
+            pop_scope();
+            return fail("kCompensated AdjAccum has no target with valid "
+                        "comp_cell",
+                        fn_id, r, oi);
+          }
+          break;
+        }
+        case OpKind::TargetAdd:
+          // kCompensated is legal on TargetAdd (uses IrFrame::lp_comp).
+          break;
+        case OpKind::Arg:
+        case OpKind::Select:
+        case OpKind::Extract:
+        case OpKind::Insert:
+        case OpKind::Gather:
+        case OpKind::ScatterAdd:
+        case OpKind::Broadcast:
+        case OpKind::Reshape:
+        case OpKind::Concat:
+        case OpKind::Copy:
+        case OpKind::DotRun:
+        case OpKind::TapePushF64:
+        case OpKind::TapePushBit:
+        case OpKind::TapePushTrip:
+        case OpKind::TapeReadF64:
+        case OpKind::TapeReadBit:
+        case OpKind::TapeReadTrip:
+          if (compensated) {
+            pop_scope();
+            return fail(std::string(op_kind_name(op.kind)) +
+                            " cannot carry kCompensated",
+                        fn_id, r, oi);
+          }
+          break;
+        case OpKind::Count_:
+          pop_scope();
+          return fail("invalid OpKind::Count_", fn_id, r, oi);
+      }
+
+      // Define op outputs into current lexical scope.
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId y = m.out(op, k);
+        if (!is_bwd && defined[y.v]) {
+          pop_scope();
+          return fail("SSA violation: ValueId " + std::to_string(y.v) +
+                          " defined more than once",
+                      fn_id, r, oi);
+        }
+        defined[y.v] = 1;
+        in_scope[y.v] = 1;
+        scope_vals.push_back(y);
+      }
+    }
+
+    if (is_body) {
+      for (ValueId res : f.results) {
+        if (!check_type(res, fn_id, r, {})) {
+          pop_scope();
+          return false;
+        }
+        if (is_bwd) {
+          if ((*bwd_defs)[res.v] && !in_scope[res.v]) {
+            pop_scope();
+            return fail("function result ValueId " + std::to_string(res.v) +
+                            " not in body scope",
+                        fn_id, r);
+          }
+        } else if (!in_scope[res.v]) {
+          pop_scope();
+          return fail("function result ValueId " + std::to_string(res.v) +
+                          " not defined in body scope",
+                      fn_id, r);
+        }
+      }
+    }
+
+    pop_scope();
+    return true;
+  }
+
+  bool verify_one_function(FuncId fn_id) {
+    if (!fn_id.valid() || fn_id.v >= m.functions.size())
+      return fail("FuncId " + std::to_string(fn_id.v) + " out of range", fn_id);
+    const Function& f = m.functions[fn_id.v];
+    if (!f.body.valid() || f.body.v >= m.regions.size())
+      return fail("function body RegionId " + std::to_string(f.body.v) +
+                      " out of range",
+                  fn_id, f.body);
+    if (!f.param_active.empty() && f.param_active.size() != f.params.size())
+      return fail("param_active size mismatch", fn_id, f.body);
+
+    if (stage != IrStage::High) {
+      if (!f.val_to_adj_cell.empty()) {
+        if (f.adj_cell_offset.size() != f.n_adj_cells)
+          return fail("adj_cell_offset size (" +
+                          std::to_string(f.adj_cell_offset.size()) +
+                          ") != n_adj_cells (" + std::to_string(f.n_adj_cells) +
+                          ")",
+                      fn_id, f.body);
+        if (f.n_adj < 0)
+          return fail("negative n_adj", fn_id, f.body);
+        for (uint32_t c : f.val_to_adj_cell) {
+          if (c != kNone && c >= f.n_adj_cells)
+            return fail("val_to_adj_cell entry " + std::to_string(c) +
+                            " >= n_adj_cells (" +
+                            std::to_string(f.n_adj_cells) + ")",
+                        fn_id, f.body);
+        }
+        for (uint32_t c = 0; c < f.n_adj_cells; ++c) {
+          if (f.adj_cell_offset[c] < 0 || f.adj_cell_offset[c] > f.n_adj)
+            return fail("adj_cell_offset[" + std::to_string(c) +
+                            "] out of [0, n_adj]",
+                        fn_id, f.body);
+        }
+      }
+      if (!f.comp_cell.empty()) {
+        if (f.comp_cell.size() > f.n_adj_cells)
+          return fail("comp_cell size (" + std::to_string(f.comp_cell.size()) +
+                          ") > n_adj_cells (" + std::to_string(f.n_adj_cells) +
+                          ")",
+                      fn_id, f.body);
+        for (uint32_t cc : f.comp_cell) {
+          if (cc != kNone && cc >= f.n_adj_cells)
+            return fail("comp_cell entry " + std::to_string(cc) +
+                            " >= n_adj_cells (" +
+                            std::to_string(f.n_adj_cells) + ")",
+                        fn_id, f.body);
+        }
+      }
+    }
+
+    std::vector<uint8_t> defined(m.types.size(), 0);
+    std::vector<uint8_t> in_scope(m.types.size(), 0);
+    for (ValueId p : f.params) {
+      if (!check_type(p, fn_id, f.body, {})) return false;
+      if (defined[p.v])
+        return fail("duplicate function parameter ValueId " +
+                        std::to_string(p.v),
+                    fn_id, f.body);
+      defined[p.v] = 1;
+      in_scope[p.v] = 1;
+    }
+
+    std::vector<uint8_t> bwd_defs;
+    if (f.role == FunctionRole::Bwd) {
+      build_non_bwd_defs();
+      bwd_defs.assign(m.types.size(), 0);
+      for (ValueId p : f.params) bwd_defs[p.v] = 1;
+      std::vector<uint8_t> pre_visited(m.regions.size(), 0);
+      if (!collect_bwd_defs(fn_id, f.body, pre_visited, bwd_defs)) return false;
+    }
+
+    std::vector<uint8_t> visited_reg(m.regions.size(), 0);
+    return verify_region(fn_id, f, f.body, true, visited_reg, defined, in_scope,
+                         f.role == FunctionRole::Bwd ? &bwd_defs : nullptr);
+  }
+
+  // Verifies Part 2C contract: any value defined by an op stamped with
+  // OpFlags::kRequiresCompensatedAdjoint whose adjoint cell receives loop
+  // updates in a Bwd function must receive compensated adjoint accumulation.
+  bool verify_compensated_adjoint_contract() {
+    std::vector<ValueId> required_vals;
+    std::vector<uint8_t> seen_reg(m.regions.size(), 0);
+    std::vector<RegionId> stack;
+    for (const Function& f : m.functions) {
+      if (f.role == FunctionRole::Bwd) continue;
+      if (f.body.valid() && f.body.v < m.regions.size()) stack.push_back(f.body);
+    }
+    while (!stack.empty()) {
+      const RegionId r = stack.back();
+      stack.pop_back();
+      if (seen_reg[r.v]) continue;
+      seen_reg[r.v] = 1;
+      for (OpId oi : m.regions[r.v].ops) {
+        const Op op = m.op(oi);
+        if ((op.flags & kRequiresCompensatedAdjoint) != 0) {
+          for (int k = 0; k < op.n_out; ++k) required_vals.push_back(m.out(op, k));
+        }
+        for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+      }
+    }
+    if (required_vals.empty()) return true;
+
+    for (uint32_t fi = 0; fi < static_cast<uint32_t>(m.functions.size());
+         ++fi) {
+      const Function& bwd = m.functions[fi];
+      if (bwd.role != FunctionRole::Bwd) continue;
+      std::unordered_set<uint32_t> req_cells;
+      for (ValueId v : required_vals) {
+        if (has_adj_cell(bwd, v)) req_cells.insert(bwd.val_to_adj_cell[v.v]);
+      }
+      if (req_cells.empty()) continue;
+
+      struct CellUpdate {
+        bool has_compensated = false;
+        OpId uncomp_op;
+        RegionId uncomp_reg;
+      };
+      std::unordered_map<uint32_t, CellUpdate> updates;
+
+      auto walk_bwd = [&](auto&& self, RegionId r, int loop_depth) -> void {
+        for (OpId oi : m.regions[r.v].ops) {
+          const Op op = m.op(oi);
+          if (loop_depth > 0) {
+            auto note = [&](ValueId target) {
+              if (!has_adj_cell(bwd, target)) return;
+              const uint32_t c = bwd.val_to_adj_cell[target.v];
+              if (!req_cells.count(c)) return;
+              CellUpdate& u = updates[c];
+              if ((op.flags & kCompensated) != 0 && has_comp_cell(bwd, target)) {
+                u.has_compensated = true;
+              } else if (!u.uncomp_op.valid()) {
+                u.uncomp_op = oi;
+                u.uncomp_reg = r;
+              }
+            };
+            if (op.kind == OpKind::AdjAccum &&
+                static_cast<AdjMode>(op.sub) != AdjMode::Assign) {
+              for (int k = 0; k < op.n_in; ++k) {
+                if (adj_writes(op, k)) note(m.in(op, k));
+              }
+            } else if (op.kind == OpKind::CallKernel &&
+                       is_backward_kernel_call(op.sub)) {
+              const int n_fwd_in = static_cast<int>(op.law);
+              for (int k = 0; k < n_fwd_in && k < op.n_in; ++k)
+                note(m.in(op, k));
+            }
+          }
+          const int next_depth =
+              loop_depth +
+              ((op.kind == OpKind::For || op.kind == OpKind::While) ? 1 : 0);
+          for (int k = 0; k < op.n_regions; ++k)
+            self(self, op.region_id(k), next_depth);
+        }
+      };
+      walk_bwd(walk_bwd, bwd.body, 0);
+
+      for (const auto& [cell, u] : updates) {
+        if (!u.has_compensated) {
+          return fail("kRequiresCompensatedAdjoint violation: adjoint cell " +
+                          std::to_string(cell) +
+                          " receives loop updates without compensated "
+                          "accumulation",
+                      FuncId{fi}, u.uncomp_reg, u.uncomp_op);
+        }
+      }
+    }
+    return true;
+  }
+};
+
+[[noreturn]] void abort_verification(const Module& m, IrStage stage,
+                                     const char* pass_name,
+                                     const VerifyError& err) {
+  std::string msg = "StanLIR IR verification failed";
+  if (pass_name && *pass_name) {
+    msg += " [";
+    msg += pass_name;
+    msg += "]";
+  }
+  msg += " (stage=";
+  msg += ir_stage_name(stage);
+  if (err.func.valid()) msg += ", fn=" + std::to_string(err.func.v);
+  if (err.region.valid()) msg += ", region=" + std::to_string(err.region.v);
+  if (err.op.valid()) {
+    msg += ", op=" + std::to_string(err.op.v);
+    if (err.op.v < m.num_ops()) {
+      const Op op = m.op(err.op);
+      if (static_cast<size_t>(op.kind) < kOpKindCount) {
+        msg += " (";
+        msg += op_kind_name(op.kind);
+        msg += ")";
+      }
+    }
+  }
+  msg += "): ";
+  msg += err.message;
+  emit_diagnostic(msg);
+  std::abort();
+}
+
+}  // namespace
+
+bool verify_ir_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("STANLI_VERIFY_IR");
+    if (env && *env) {
+      if (env_falsy(env)) return false;
+      if (env_truthy(env)) return true;
+    }
+#if !defined(NDEBUG) || defined(STANLI_VERIFY_IR_DEFAULT)
+    return true;
+#else
+    return false;
+#endif
+  }();
+  return enabled;
+}
+
+bool verify_function(const Module& m, FuncId fn_id, IrStage stage,
+                     VerifyError* err, const char* context) {
+  Verifier v{m, stage, err, context, {}, false};
+  return v.verify_one_function(fn_id);
+}
+
+bool verify_module(const Module& m, IrStage stage, VerifyError* err,
+                   const char* context) {
+  Verifier v{m, stage, err, context, {}, false};
+  for (uint32_t fi = 0; fi < static_cast<uint32_t>(m.functions.size()); ++fi) {
+    if (!v.verify_one_function(FuncId{fi})) return false;
+  }
+  if (stage != IrStage::High) {
+    if (!v.verify_compensated_adjoint_contract()) return false;
+  }
+  return true;
+}
+
+void assert_module_valid(const Module& m, IrStage stage,
+                         const char* pass_name) {
+  if (!verify_ir_enabled()) return;
+  VerifyError err;
+  if (!verify_module(m, stage, &err, pass_name))
+    abort_verification(m, stage, pass_name, err);
+}
+
+void assert_function_valid(const Module& m, FuncId fn_id, IrStage stage,
+                           const char* pass_name) {
+  if (!verify_ir_enabled()) return;
+  VerifyError err;
+  if (!verify_function(m, fn_id, stage, &err, pass_name))
+    abort_verification(m, stage, pass_name, err);
+}
+
+}  // namespace ir
+}  // namespace stanli

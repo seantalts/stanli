@@ -970,7 +970,17 @@ std::vector<std::vector<Ex>> eval_op(Ctx& c, const Op& op, Env* env, Eval& ev) {
     case OpKind::AdjAccum:
     case OpKind::AdjZero:
     case OpKind::AdjRead:
-    case OpKind::CheckIndex:
+    case OpKind::CheckIndex: {
+      const std::vector<Ex>& x = get(m.in(op, 0));
+      if (x.size() == 1 && c.ex.nodes[x[0]].kind == NodeKind::Data &&
+          c.ex.nodes[x[0]].value >= 1.0 &&
+          c.ex.nodes[x[0]].value <= (double)op.aux) {
+        out = x;
+        return outs;
+      }
+      ev.may_throw = true;
+      return opaque_all();
+    }
     case OpKind::DotRun:
     case OpKind::Count_:
       ev.may_throw |= (op.flags & kMayThrow) != 0;
@@ -1973,6 +1983,7 @@ bool analyze_loop(Ctx& c, Analysis& a, uint32_t pos, const char** why) {
           ok = false;
           break;
         }
+        if (b.n_out == 1) env[m.out(b, 0).v] = x;
         continue;
       }
       if (b.kind == OpKind::CallKernel && term_of.count(bi.v)) {

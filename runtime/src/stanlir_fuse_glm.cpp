@@ -658,8 +658,9 @@ class IrGlmFuser {
       case OpKind::AdjAccum:
       case OpKind::AdjZero:
       case OpKind::AdjRead:
-      case OpKind::Copy:
       case OpKind::CheckIndex:
+        return op.n_in == 1 && ival(m_.in(op, 0), iv, n, out, depth + 1);
+      case OpKind::Copy:
       case OpKind::DotRun:
       case OpKind::Count_:
         return false;
