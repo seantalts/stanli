@@ -654,7 +654,9 @@ set(STANLI_RUNTIME_SOURCES
   # the code the default path runs.
   runtime/src/collapse_linear.cpp
   runtime/kernels/collapse_kernels.cpp
-  runtime/src/stanlir_collapse.cpp)
+  runtime/src/stanlir_collapse.cpp
+  # The interpreter's op profiler, off the default path.
+  runtime/src/stanlir_profile.cpp)
 # The emitted kernels select between lanes' values (fmax and fabs rules, the
 # division rule); GCC turns such selects into branches, which stop its
 # vectorizer, unless it may assume that floating-point operations do not
@@ -1762,6 +1764,9 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS test_dense_blas)
 # Its STANLI_DISABLE_FUSED_GLM and STANLI_FUSED_GLM_DIAG cases skip
 # themselves without the switches; the rest runs in every build.
 list(APPEND STANLI_DEBUG_SWITCH_TESTS test_stanlir_fuse_glm)
+# Checks that STANLI_PROFILE turns the profiler on exactly when the switches
+# are compiled in; the rest uses set_profiling.
+list(APPEND STANLI_DEBUG_SWITCH_TESTS test_stanlir_profile)
 
 set(STANLI_TESTS
   test_execution_report test_json_writer test_rng
@@ -1787,7 +1792,7 @@ set(STANLI_TESTS
   test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
   test_stanlir test_stanlir_passes test_stanlir_collapse test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_background_jit
-  test_stanlir_reroll
+  test_stanlir_reroll test_stanlir_profile
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra test_brmsmono
   test_udf_activity

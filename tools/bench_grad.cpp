@@ -2,10 +2,13 @@
 // with --prep (no warmup; one gradient after the timed preparation, or
 // --gradients N,N,... of them). The timed modes compile StanLIR programs
 // inline, so that warmup ends with compiled code; --prep compiles as a
-// sampler does, in the background.
+// sampler does, in the background. --profile, or STANLI_PROFILE=1 with a
+// count, interprets N gradients at the first point and prints the op
+// profile (stanlir_profile.hpp) instead of timings.
 #include <stanli/compile.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/stanlir_profile.hpp>
 #include <stanli/model_adapter.hpp>
 
 #include <stan/math.hpp>
@@ -51,9 +54,22 @@ int benchmark_main(int argc, char** argv) {
   stanli::ParallelWriteArray parallel_wa = stanli::ParallelWriteArray::Auto;
   std::vector<char*> kept;
   std::vector<long> checkpoints;
+  // A tool variable here, read in every build (the runtime reads the same
+  // name as a developer switch).
+  const char* profile_env = std::getenv("STANLI_PROFILE");
+  bool profile = profile_env && profile_env[0] && profile_env[0] != '0';
+  const char* out_env = std::getenv("STANLI_PROFILE_OUT");
+  std::string profile_out = out_env ? out_env : "";
+  std::string points_file;
   for (int i = 0; i < argc; ++i) {
     const std::string arg = argv[i];
-    if (i >= 4 && arg == "--fast-math") {
+    if (i >= 3 && arg == "--profile") {
+      profile = true;
+    } else if (i >= 4 && arg == "--profile-out" && i + 1 < argc) {
+      profile_out = argv[++i];
+    } else if (i >= 4 && profile && arg == "--points-file" && i + 1 < argc) {
+      points_file = argv[++i];
+    } else if (i >= 4 && arg == "--fast-math") {
       fast_math = true;
     } else if (i >= 4 && arg.rfind("--parallel-wa=", 0) == 0) {
       const std::string mode = arg.substr(sizeof("--parallel-wa=") - 1);
@@ -85,21 +101,30 @@ int benchmark_main(int argc, char** argv) {
   }
   argc = static_cast<int>(kept.size());
   argv = kept.data();
-  if (argc < 4) {
+  if (argc < 3 + !profile) {
     std::fprintf(stderr,
                  "usage: bench_grad model.mir data.json N|--prep|--timed "
                  "[--fast-math] [--parallel-wa=auto|off|force] "
                  "[--gradients N,N,... (with --prep)] [--warmup-ms N "
                  "--measure-ms N --points N | "
-                 "--points-file PATH]\n");
+                 "--points-file PATH]\n"
+                 "       bench_grad model.mir data.json [N] --profile "
+                 "[--points-file PATH] [--profile-out PATH]\n");
     return 2;
   }
-  const bool prep_only = std::string(argv[3]) == "--prep";
-  const bool timed = std::string(argv[3]) == "--timed";
-  const int N = prep_only || timed ? 0 : std::atoi(argv[3]);
+  if (profile) {
+    if (argc > 4 || (argc == 4 && std::atoi(argv[3]) <= 0)) {
+      std::fprintf(stderr, "bench_grad: --profile takes a gradient count\n");
+      return 2;
+    }
+    stanli::ir::set_profiling(true);
+  }
+  const bool prep_only = !profile && std::string(argv[3]) == "--prep";
+  const bool timed = !profile && std::string(argv[3]) == "--timed";
+  const int N = prep_only || timed ? 0 : argc > 3 ? std::atoi(argv[3]) : 0;
   if (!prep_only)
     stanli::ir::set_jit_compile_default(stanli::ir::JitCompile::Inline);
-  if (!prep_only && !timed && N <= 0) {
+  if (!profile && !prep_only && !timed && N <= 0) {
     std::fprintf(stderr, "bench_grad: N must be positive\n");
     return 2;
   }
@@ -180,6 +205,38 @@ int benchmark_main(int argc, char** argv) {
   stanli::ExecutorModel model(ex);
   stan::callbacks::logger logger;
   const auto one = [&]() { stan::model::gradient(model, q, lp, grad, logger); };
+  if (profile) {
+    // The first point of the file (the corpus's reference run), or the
+    // fixed first point. One gradient first, so that the profile leaves
+    // out what the first one allocates; then N, or as many as fill about a
+    // quarter of a second.
+    if (!points_file.empty()) {
+      std::ifstream file(points_file);
+      std::ostringstream text;
+      text << file.rdbuf();
+      const auto points = stanli_benchmark::parse_points(text.str());
+      if ((int64_t)points.front().size() != n)
+        throw std::invalid_argument("the point does not fit the model");
+      q = Eigen::Map<const Eigen::VectorXd>(points.front().data(), n);
+    }
+    one();
+    stanli::ir::profile_reset();
+    const Time start = Clock::now();
+    int runs = 0;
+    while (
+        N > 0
+            ? runs < N
+            : runs < 3 ||
+                  std::chrono::duration<double>(Clock::now() - start).count() <
+                      0.25) {
+      one();
+      ++runs;
+    }
+    std::fprintf(stderr, "bench_grad: profile of %d gradients, lp %.17g\n",
+                 runs, lp);
+    stanli::ir::profile_report(profile_out);
+    return 0;
+  }
   if (prep_only) {
     const int64_t total_ns = prep_ns(driver_start);
     report_driver(total_ns, -1, 0);
