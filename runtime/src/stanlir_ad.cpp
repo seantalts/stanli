@@ -430,6 +430,15 @@ ValueId Builder::insert(ValueId x, const std::vector<ValueId>& idx, ValueId v) {
                0, 0, kMayThrow);
 }
 
+ValueId Builder::insert_run(ValueId x, ValueId start, ValueId v) {
+  if (m_.type(start).size() != 1)
+    throw std::logic_error("StanLIR: a run insert takes one start");
+  const Type& t = m_.type(x);
+  return emit1(OpKind::Insert, 0, {x, start, v},
+               plain(t, t.elem, static_var_of({x, v})), 0, kInsertRun,
+               kMayThrow);
+}
+
 ValueId Builder::gather(ValueId x, ValueId idx) {
   return emit1(OpKind::Gather, 0, {x, idx},
                plain(Type::vec((int32_t)m_.type(idx).size()), m_.type(x).elem,
@@ -2982,6 +2991,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   const ValueId y = m_.out(op);
   if (op.kind == OpKind::Insert) {
     const ValueId x = in(0), v = in(op.n_in - 1);
+    const bool is_run = (op.law & kInsertRun) != 0;
     std::vector<ValueId> idx;
     for (int k = 1; k + 1 < op.n_in; ++k) idx.push_back(P(in(k)));
     if (pb_[oi.v]) {
@@ -2989,29 +2999,36 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       if (act(v)) {
         std::vector<ValueId> ins{v, y};
         ins.insert(ins.end(), idx.begin(), idx.end());
-        accum(AdjMode::InsertPull, ins);
+        accum(AdjMode::InsertPull, ins, 0, is_run ? kInsertRun : 0);
       } else if (shared || act(x)) {
         std::vector<ValueId> ins{y};
         ins.insert(ins.end(), idx.begin(), idx.end());
-        b_.emit(OpKind::AdjZero, 0, ins, {}, 0, 0, kEffect);
+        b_.emit(OpKind::AdjZero, 0, ins, {},
+                is_run ? (uint32_t)m_.type(v).size() : 0,
+                is_run ? kInsertRun : 0, kEffect);
       }
       if (act(x) && !shared) accum(AdjMode::Whole, {x, adj_read(y)});
     }
     if (save_old_[oi.v]) {
-      const bool multi = idx.size() == 1 && m_.type(idx[0]).rank >= 1;
-      const Type old_t =
-          multi ? Type::vec((int32_t)m_.type(idx[0]).size()) : Type::scalar();
+      const bool multi =
+          !is_run && idx.size() == 1 && m_.type(idx[0]).rank >= 1;
+      const Type old_t = is_run  ? Type::vec((int32_t)m_.type(v).size())
+                         : multi ? Type::vec((int32_t)m_.type(idx[0]).size())
+                                 : Type::scalar();
       const ValueId old = b_.new_value(old_t);
       b_.emit(pop_kind(OpKind::TapePopF64, OpKind::TapeReadF64), 0, {}, {old},
               0, 0, kEffect);
       std::vector<ValueId> ins{P(y)};
       ins.insert(ins.end(), idx.begin(), idx.end());
       ins.push_back(old);
-      map[x.v] = b_.emit1(OpKind::Insert, 0, ins, [&] {
-        Type t = m_.type(x);
-        t.flags = 0;
-        return t;
-      }());
+      map[x.v] = b_.emit1(
+          OpKind::Insert, 0, ins,
+          [&] {
+            Type t = m_.type(x);
+            t.flags = 0;
+            return t;
+          }(),
+          0, is_run ? kInsertRun : 0);
     }
     return;
   }

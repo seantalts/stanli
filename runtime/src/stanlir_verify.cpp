@@ -854,6 +854,13 @@ struct Verifier {
                             " operand 0 has no valid adjoint cell",
                         fn_id, r, oi);
           }
+          if (op.kind == OpKind::AdjZero && (op.law & kInsertRun)) {
+            if (op.n_in != 2 || m.type(m.in(op, 1)).size() != 1 ||
+                op.aux == 0 || (int64_t)op.aux > m.type(m.in(op, 0)).size()) {
+              pop_scope();
+              return fail("malformed kInsertRun AdjZero", fn_id, r, oi);
+            }
+          }
           break;
         case OpKind::AdjAccum: {
           if (op.sub >= static_cast<uint16_t>(AdjMode::Count_)) {
@@ -891,10 +898,23 @@ struct Verifier {
         case OpKind::TargetAdd:
           // kCompensated is legal on TargetAdd (uses IrFrame::lp_comp).
           break;
+        case OpKind::Insert:
+          if (compensated) {
+            pop_scope();
+            return fail("Insert cannot carry kCompensated", fn_id, r, oi);
+          }
+          if (op.law & kInsertRun) {
+            if (op.n_in != 3 || m.type(m.in(op, 1)).size() != 1 ||
+                m.type(m.in(op, 2)).size() < 1 ||
+                m.type(m.in(op, 2)).size() > m.type(m.in(op, 0)).size()) {
+              pop_scope();
+              return fail("malformed kInsertRun Insert", fn_id, r, oi);
+            }
+          }
+          break;
         case OpKind::Arg:
         case OpKind::Select:
         case OpKind::Extract:
-        case OpKind::Insert:
         case OpKind::Gather:
         case OpKind::ScatterAdd:
         case OpKind::Broadcast:

@@ -815,7 +815,8 @@ std::vector<std::vector<Ex>> eval_op(Ctx& c, const Op& op, Env* env, Eval& ev) {
       out = get(xv);
       const std::vector<Ex>& v = get(m.in(op, op.n_in - 1));
       int64_t flat = -1;
-      if (v.size() == 1 && (count == tx.rank || (count == 1 && tx.rank != 1))) {
+      if (!(op.law & kInsertRun) && v.size() == 1 &&
+          (count == tx.rank || (count == 1 && tx.rank != 1))) {
         std::vector<double> idx;
         bool known = true;
         for (int j = 0; j < count; ++j) {

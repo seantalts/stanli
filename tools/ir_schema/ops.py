@@ -277,6 +277,7 @@ FOR_LAW: Tuple[Tuple[str, str, int], ...] = (
 LAW_CONSTS: Tuple[Tuple[str, str, int], ...] = (
     ("kIfPushBit", "IF_PUSH_BIT", 1 << 1),
     ("kInsertSaveOld", "INSERT_SAVE_OLD", 1 << 0),
+    ("kInsertRun", "INSERT_RUN", 1 << 1),
     ("kDescending", "DESCENDING", 1 << 0),
     ("kGatherRun", "GATHER_RUN", 1 << 1),
 )

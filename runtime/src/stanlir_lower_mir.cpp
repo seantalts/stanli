@@ -3045,56 +3045,100 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
   if (base.scalar()) refuse("indexed assignment to a scalar");
   ValueId x = materialize(base);
   const ValueId r = sel.collapsed ? ValueId{} : materialize(rhs);
-  // A slice of many cells at static offsets: one op instead of an insert
-  // per cell. Repeated offsets take a gather from the old values followed
-  // by the new ones, where a later cell wins over an earlier one at the same
-  // offset, as it does when the inserts run in order.
-  if (!sel.collapsed && !sel.shift.valid() && !sel.cell_shift.valid() &&
-      !base.is_int && cells >= kSliceGatherMin) {
-    const int64_t len = base.len;
-    std::vector<int32_t> from((size_t)len);
-    for (int64_t j = 0; j < len; ++j) from[(size_t)j] = (int32_t)j;
-    bool whole = cells == len;
-    for (int64_t k = 0; k < cells; ++k) {
-      const int64_t at = sel.offsets[(size_t)k];
-      if (at < 0 || at >= len) refuse("internal: slice offset out of range");
-      from[(size_t)at] = (int32_t)(len + k);
+  // Consecutive cells from a static or runtime start: one run Insert instead
+  // of an insert per cell (and no index vector).
+  if (!sel.collapsed && !sel.cell_shift.valid() && cells >= 2) {
+    bool run = true;
+    for (int64_t k = 1; run && k < cells; ++k)
+      run = sel.offsets[(size_t)k] == sel.offsets[0] + k;
+    if (run && !sel.shift.valid() && cells == base.len && sel.offsets[0] == 0) {
+      Val v = base;
+      v.known = false;
+      v.kv.clear();
+      v.v = r;
+      target->val = v;
+      return;
     }
-    for (int64_t j = 0; whole && j < len; ++j)
-      if (from[(size_t)j] < len) whole = false;
-    bool identity = whole;
-    for (int64_t j = 0; identity && j < len; ++j)
-      if (from[(size_t)j] != len + j) identity = false;
-    // Distinct offsets: one multi-index Insert writes the cells, and
-    // coalesce_versions lets it update x in place, so the cost follows the
-    // slice, not the container.
+    if (run &&
+        (sel.shift.valid() || (!base.is_int && cells >= kSliceGatherMin))) {
+      ValueId start;
+      if (!sel.shift.valid()) {
+        start = b_.constant_i32((int32_t)sel.offsets[0]);
+      } else if (sel.offsets[0] == 0) {
+        start = sel.shift;
+      } else {
+        start = b_.binary(BinaryOp::IAdd,
+                          b_.constant_i32((int32_t)sel.offsets[0]), sel.shift);
+      }
+      Val v = base;
+      v.known = false;
+      v.kv.clear();
+      v.v = b_.insert_run(x, start, r);
+      target->val = v;
+      return;
+    }
+  }
+  // A slice of many cells at static or uniformly-shifted offsets: one op
+  // instead of an insert per cell. Repeated static offsets take a gather from
+  // the old values followed by the new ones, where a later cell wins over an
+  // earlier one at the same offset, as it does when the inserts run in order.
+  if (!sel.collapsed && !sel.cell_shift.valid() && !base.is_int &&
+      cells >= kSliceGatherMin) {
     bool distinct = true;
     {
       std::vector<int64_t> at = sel.offsets;
       std::sort(at.begin(), at.end());
       distinct = std::adjacent_find(at.begin(), at.end()) == at.end();
     }
-    ValueId y;
-    if (identity) {
-      y = r;
-    } else if (whole) {
-      for (int32_t& f : from) f -= (int32_t)len;
-      y = b_.gather(r, b_.constant_ivec(from));
-    } else if (distinct) {
-      std::vector<int32_t> at;
-      at.reserve((size_t)cells);
-      for (int64_t k = 0; k < cells; ++k)
-        at.push_back((int32_t)sel.offsets[(size_t)k]);
-      y = b_.insert(x, {b_.constant_ivec(at)}, r);
+    if (sel.shift.valid()) {
+      if (distinct) {
+        Val v = base;
+        v.known = false;
+        v.kv.clear();
+        v.v = b_.insert(x, {offset_vector(sel)}, r);
+        target->val = v;
+        return;
+      }
     } else {
-      y = b_.gather(b_.concat({x, r}), b_.constant_ivec(from));
+      const int64_t len = base.len;
+      std::vector<int32_t> from((size_t)len);
+      for (int64_t j = 0; j < len; ++j) from[(size_t)j] = (int32_t)j;
+      bool whole = cells == len;
+      for (int64_t k = 0; k < cells; ++k) {
+        const int64_t at = sel.offsets[(size_t)k];
+        if (at < 0 || at >= len) refuse("internal: slice offset out of range");
+        from[(size_t)at] = (int32_t)(len + k);
+      }
+      for (int64_t j = 0; whole && j < len; ++j)
+        if (from[(size_t)j] < len) whole = false;
+      bool identity = whole;
+      for (int64_t j = 0; identity && j < len; ++j)
+        if (from[(size_t)j] != len + j) identity = false;
+      // Distinct offsets: one multi-index Insert writes the cells, and
+      // coalesce_versions lets it update x in place, so the cost follows the
+      // slice, not the container.
+      ValueId y;
+      if (identity) {
+        y = r;
+      } else if (whole) {
+        for (int32_t& f : from) f -= (int32_t)len;
+        y = b_.gather(r, b_.constant_ivec(from));
+      } else if (distinct) {
+        std::vector<int32_t> at;
+        at.reserve((size_t)cells);
+        for (int64_t k = 0; k < cells; ++k)
+          at.push_back((int32_t)sel.offsets[(size_t)k]);
+        y = b_.insert(x, {b_.constant_ivec(at)}, r);
+      } else {
+        y = b_.gather(b_.concat({x, r}), b_.constant_ivec(from));
+      }
+      Val v = base;
+      v.known = false;
+      v.kv.clear();
+      v.v = y;
+      target->val = v;
+      return;
     }
-    Val v = base;
-    v.known = false;
-    v.kv.clear();
-    v.v = y;
-    target->val = v;
-    return;
   }
   for (int64_t k = 0; k < cells; ++k) {
     ValueId at = b_.constant_i32((int32_t)sel.offsets[(size_t)k]);

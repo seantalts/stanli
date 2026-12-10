@@ -321,8 +321,8 @@ class Reroller {
     std::vector<Chain> chains;
     const auto insert_at = [&](size_t p) {
       const Op op = m_.op(body_ops_[p]);
-      return op.kind == OpKind::Insert && op.n_out == 1 &&
-             indexable(m_.type(m_.in(op, 0))) &&
+      return op.kind == OpKind::Insert && !(op.law & kInsertRun) &&
+             op.n_out == 1 && indexable(m_.type(m_.in(op, 0))) &&
              op.n_in == 2 + m_.type(m_.in(op, 0)).rank;
     };
     for (size_t p = 0; p < body_ops_.size(); ++p) {

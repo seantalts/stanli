@@ -788,7 +788,13 @@ int prove_no_throw(Module& m, uint32_t fn_idx, PassStats* st) {
         const Type& t = m.type(m.in(op, 0));
         const int n_idx = op.n_in - 2;
         const ValueId v = m.in(op, op.n_in - 1);
-        if (n_idx == 1 && m.type(m.in(op, 1)).rank >= 1) {
+        if (op.law & kInsertRun) {
+          const double* p = const_data(m, I, m.in(op, 1));
+          const int64_t lv = len(m, v);
+          if (!p || lv < 1 || p[0] != std::trunc(p[0]) || p[0] < 0 ||
+              p[0] + (double)lv > (double)t.size())
+            break;
+        } else if (n_idx == 1 && m.type(m.in(op, 1)).rank >= 1) {
           // Several elements: a constant index vector in range, and a value
           // of matching length.
           const double* p = const_data(m, I, m.in(op, 1));
@@ -2741,7 +2747,9 @@ IndexRel compare_index(const Module& m, const FnInfo& I, const Op& a, int fa,
 }
 
 bool single_element_insert(const Module& m, const Op& op) {
-  if (op.kind != OpKind::Insert || op.n_in < 3 || op.n_out != 1) return false;
+  if (op.kind != OpKind::Insert || op.n_in < 3 || op.n_out != 1 ||
+      (op.law & kInsertRun))
+    return false;
   return !(op.n_in == 3 && m.type(m.in(op, 1)).rank >= 1);
 }
 

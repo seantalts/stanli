@@ -717,6 +717,9 @@ class Builder {
   ValueId copy(ValueId x);
   ValueId extract(ValueId x, const std::vector<ValueId>& idx);
   ValueId insert(ValueId x, const std::vector<ValueId>& idx, ValueId v);
+  // An Insert of kInsertRun: writes v into the contiguous run starting at the
+  // I32 scalar start.
+  ValueId insert_run(ValueId x, ValueId start, ValueId v);
   ValueId gather(ValueId x, ValueId idx);
   // A Gather of kGatherRun: the n elements of x from the I32 start on.
   ValueId gather_run(ValueId x, ValueId start, int32_t n);
