@@ -4293,31 +4293,35 @@ class Recorder {
       fail();
       return -1;
     }
-    RecInst x;
+    // Built in place: a copy assembled field by field and then moved as a
+    // whole stalls store forwarding on x86-64.
+    const uint32_t in_at = (uint32_t)cur_.ins.size();
+    cur_.ins.resize(in_at + n_vals);
+    for (uint32_t j = 0; j < n_vals; ++j)
+      if (!read(vals[j], &cur_.ins[in_at + j])) return -1;
+    RecInst& x = cur_.insts.emplace_back();
     x.oi = oi;
     x.parent = arm_ < 0 ? -1 : arm_ / 2;
     x.arm = (uint8_t)(arm_ < 0 ? 0 : arm_ % 2);
     x.opaque = opaque;
-    x.in_at = (uint32_t)cur_.ins.size();
+    x.in_at = in_at;
     x.n_in = n_vals;
-    for (uint32_t j = 0; j < n_vals; ++j) {
-      RecIn in;
-      if (!read(vals[j], &in)) return -1;
-      cur_.ins.push_back(in);
-    }
-    cur_.insts.push_back(x);
     ++recorded_;
     const int32_t at = (int32_t)cur_.insts.size() - 1;
-    const Op& o = m_.ops[oi];
+    local_syms(m_.ops[oi], at);
+    return at;
+  }
+
+  // Binds the results of op `o`, recorded as instance `at` of the current
+  // block.
+  void local_syms(const Op& o, int32_t at) {
     for (int j = 0; j < o.n_out; ++j) {
-      Sym s;
+      Sym& s = syms_.emplace_back();
       s.block = block_;
       s.inst = at;
       s.out = j;
-      syms_.push_back(s);
       set_bind(m_.out(o, j), (int32_t)syms_.size() - 1);
     }
-    return at;
   }
 
   int32_t instance(uint32_t oi) {
@@ -4363,21 +4367,13 @@ class Recorder {
       arm_ = saved;
       if (!ok) return false;
       if (o.n_out > 0 && (!y || y->n_in != o.n_out)) return fail(Fail::Stop);
-      cur_.insts[(size_t)at].yield_at[b] = (uint32_t)cur_.ins.size();
-      for (int j = 0; j < o.n_out; ++j) {
-        RecIn in;
-        if (!read(m_.in(*y, j), &in)) return false;
-        cur_.ins.push_back(in);
-      }
+      const uint32_t in_at = (uint32_t)cur_.ins.size();
+      cur_.insts[(size_t)at].yield_at[b] = in_at;
+      cur_.ins.resize(in_at + (uint32_t)o.n_out);
+      for (int j = 0; j < o.n_out; ++j)
+        if (!read(m_.in(*y, j), &cur_.ins[in_at + (uint32_t)j])) return false;
     }
-    for (int j = 0; j < o.n_out; ++j) {
-      Sym s;
-      s.block = block_;
-      s.inst = at;
-      s.out = j;
-      syms_.push_back(s);
-      set_bind(m_.out(o, j), (int32_t)syms_.size() - 1);
-    }
+    local_syms(o, at);
     return true;
   }
 
